@@ -39,6 +39,8 @@ pub enum AuditError {
     NotRegularFile,
     #[error("the audit log is a symbolic link, which is refused")]
     SymlinkRefused,
+    #[error("the audit log directory is refused: {reason}")]
+    UntrustedDirectory { reason: &'static str },
     #[error("cannot reopen the audit log through /proc/self/fd: /proc is not mounted or not readable")]
     ProcUnavailable,
     #[error("the audit log is owned by uid {owner}, expected {expected}")]

@@ -1,6 +1,8 @@
 use crate::canonical::{render_line, restrict_parameters, seal};
 use crate::error::AuditError;
 use crate::model::{NewEntry, Record, GENESIS_HASH};
+#[cfg(unix)]
+use crate::trusted::open_trusted_parent;
 use crate::types::Slot;
 #[cfg(unix)]
 use crate::types::{FactsReader, Reopener};
@@ -388,7 +390,9 @@ pub fn open_file_log(path: &Path) -> Result<AuditLog<File>, AuditError> {
 
 #[cfg(unix)]
 pub fn open_file_log_with(path: &Path, opener: &Opener) -> Result<AuditLog<File>, AuditError> {
-    open_checked(path, opener).and_then(continue_log)
+    open_trusted_parent(path, rustix::process::geteuid().as_raw())
+        .and_then(|_parent| open_checked(path, opener))
+        .and_then(continue_log)
 }
 
 
