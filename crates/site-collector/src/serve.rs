@@ -1,0 +1,278 @@
+use crate::agent_dir::open_agent_spool;
+use crate::error::{ForwardError, ServeError};
+use crate::forward::{forward_error_kind, forward_once, write_cursor};
+use crate::forward_model::{ForwardLimits, ForwardReport, MAX_AGENT_SPOOL_BYTES};
+use crate::listen::{open_runtime, receive_buffer_len, receive_cycle};
+use crate::listen_model::{ListenerSettings, ListenerStats, Runtime, SharedSocket, MAX_CYCLES};
+use crate::listen_settings::{open_listener_engine_from, service_paths};
+use crate::serve_model::{
+    Hooks, ServiceEvent, ACTOR_ID, DEBOUNCE_MILLIS, EVENT_POLL, FIRST_YEAR, FORWARD_INTERVAL_MS, MAX_EVENTS, MODULE_NAME, PROGRAM, SECONDS_PER_YEAR,
+    SEGMENT_BYTES, TOTAL_BYTES,
+};
+use crate::spool::{open_spool, spool_stats, sync_range};
+use crate::spool_model::SpoolConfig;
+use crate::types::{AuditOpenFn, EventFn, HookFn, Millis};
+use core_audit::log::{append_declared, open_file_log};
+use core_audit::tenant::AUDIT_TENANT;
+use core_config::load::load_file;
+use core_config::reload::{current_config, reload, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
+use core_config::signal::SignalGuard;
+use core_config::types::SharedAuditFn;
+use core_config::watch::watch_files;
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+use std::error::Error;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::{Arc, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use time::OffsetDateTime;
+use tracing::{debug, error, info, warn};
+
+
+pub fn parse_args(args: &[String]) -> Result<PathBuf, ServeError> {
+    match args {
+        [settings] => Ok(PathBuf::from(settings)),
+        _ => Err(ServeError::Usage),
+    }
+}
+
+
+pub fn current_year() -> i32 {
+    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
+    FIRST_YEAR + i32::try_from(seconds / SECONDS_PER_YEAR).unwrap_or(0)
+}
+
+
+pub fn forward_due(now: Millis, last: Option<Millis>) -> bool {
+    last.is_none_or(|at| now.saturating_sub(at) >= FORWARD_INTERVAL_MS)
+}
+
+
+/// One line per forward pass that did anything; a failure names only fixed words, never a frame value.
+pub fn log_forward(outcome: &Result<ForwardReport, ForwardError>) {
+    match outcome {
+        Ok(report) if *report == ForwardReport::default() => {}
+        Ok(report) => {
+            let ForwardReport {
+                forwarded,
+                refused_full,
+                time_substituted,
+                ..
+            } = *report;
+            let problems = report.skipped_unparsable + report.skipped_unknown_version + refused_full;
+            if problems > 0 {
+                warn!(forwarded, problems, refused_full, "forward pass with skipped records");
+            } else {
+                info!(forwarded, time_substituted, "forward pass");
+            }
+        }
+        Err(failure) => {
+            let kind = forward_error_kind(failure);
+            error!(kind, "forward failed");
+        }
+    }
+}
+
+
+/// Receives and forwards until `shutdown` is raised; a cycle in flight, forward included, always runs to its end.
+pub fn receive_and_forward(
+    runtime: &mut Runtime,
+    engine: &ReloadEngine<ListenerSettings>,
+    shared: &SharedSocket,
+    shutdown: &AtomicBool,
+    agent_spool: Option<&Path>,
+    before_forward: &HookFn,
+) {
+    let started = Instant::now();
+    let now = || u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut buffer = vec![0u8; receive_buffer_len(runtime.applied.kind)];
+    let mut recv = |target: &mut [u8]| shared.bound.load().socket.recv_from(target);
+    let mut last_forward: Option<Millis> = None;
+    (0..MAX_CYCLES).take_while(|_| !shutdown.load(Ordering::Relaxed)).for_each(|_| {
+        receive_cycle(runtime, engine, &mut buffer, &mut recv, &now, &current_year);
+        if let (true, Some(path)) = (forward_due(now(), last_forward), agent_spool) {
+            before_forward();
+            last_forward = Some(now());
+            let limits = ForwardLimits {
+                kind: runtime.applied.kind,
+                max_records: current_config(engine).forward_batch_records,
+                agent_spool_max_bytes: MAX_AGENT_SPOOL_BYTES,
+            };
+            let outcome = forward_once(&mut runtime.spool, path, &limits, OffsetDateTime::now_utc(), write_cursor, sync_range);
+            log_forward(&outcome);
+        }
+    });
+}
+
+
+/// Serves events from the injected source: a reload runs here, a stop ends the wait.
+pub fn wait_for_stop(engine: &ReloadEngine<ListenerSettings>, events: &EventFn) {
+    (0..MAX_EVENTS)
+        .map(|_| events(EVENT_POLL))
+        .inspect(|event| {
+            if *event == ServiceEvent::Reload {
+                let outcome = reload(engine);
+                debug!(?outcome, "reload on signal");
+            }
+        })
+        .find(|event| *event == ServiceEvent::Stop);
+}
+
+
+/// Counts the events that arrived after the stop: each is ignored, the round and any reload in flight are never cut.
+pub fn ignored_events(events: &EventFn) -> usize {
+    (0..MAX_EVENTS)
+        .map(|_| events(Duration::ZERO))
+        .take_while(|event| *event != ServiceEvent::Idle)
+        .count()
+}
+
+
+pub fn service_context(settings_file: &Path) -> ReloadContext {
+    ReloadContext {
+        actor_id: ACTOR_ID.to_owned(),
+        tenant: AUDIT_TENANT.to_owned(),
+        module: MODULE_NAME.to_owned(),
+        target: settings_file.display().to_string(),
+        request_id: format!("{ACTOR_ID}-reload"),
+    }
+}
+
+
+/// The counters line written once at exit.
+pub fn log_exit(runtime: &Runtime, ignored: usize) {
+    let stats = format!("{:?}", runtime.stats);
+    let spool = format!("{:?}", spool_stats(&runtime.spool));
+    info!(stats, spool, ignored, "site collector stopped");
+    if ignored > 0 {
+        warn!(ignored, "interrupts received while stopping were ignored");
+    }
+}
+
+
+/// Starts the service from its one argument and serves until the event source reports a stop.
+pub fn run_service(args: &[String], events: &EventFn, hooks: &Hooks) -> Result<ListenerStats, ServeError> {
+    let settings_path = parse_args(args)?;
+    let first: ListenerSettings = load_file(&settings_path)?;
+    let paths = service_paths(&first)?;
+    let agent_spool = paths.agent_spool_file.as_deref().map(open_agent_spool).transpose()?;
+    let audit = (hooks.open_audit)(&paths.audit_file)?;
+    let (opened, shared) = open_listener_engine_from(first, settings_path.clone(), audit, service_context(&settings_path))?;
+    let engine = Arc::new(opened);
+    let spool = open_spool(
+        &paths.spool_dir,
+        SpoolConfig {
+            segment_max_bytes: SEGMENT_BYTES,
+            total_max_bytes: TOTAL_BYTES,
+        },
+    )?;
+    let mut runtime = open_runtime(current_config(&engine), spool)?;
+    let watch = watch_files(
+        Arc::clone(&engine),
+        std::slice::from_ref(&settings_path),
+        Duration::from_millis(DEBOUNCE_MILLIS),
+    )?;
+    let listen = current_config(&engine).listen.clone();
+    info!(listen, "site collector started");
+    let shutdown = AtomicBool::new(false);
+    let spool_file = agent_spool.as_ref().map(|judged| judged.spool_path.as_path());
+    let finished = thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            receive_and_forward(&mut runtime, &engine, &shared, &shutdown, spool_file, hooks.before_forward);
+            runtime
+        });
+        wait_for_stop(&engine, events);
+        shutdown.store(true, Ordering::Relaxed);
+        (hooks.draining)();
+        drop(watch);
+        let _gate = engine.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        (hooks.drained)(&engine.gate);
+        worker.join().map_err(|_| ServeError::WorkerPanicked)
+    })?;
+    log_exit(&finished, ignored_events(events));
+    Ok(finished.stats)
+}
+
+
+pub fn open_audit_file(path: &Path) -> Result<Box<SharedAuditFn>, ServeError> {
+    let log = open_file_log(path)?;
+    Ok(Box::new(move |entry| append_declared(&log, entry, &RELOAD_DECLARED_KEYS)))
+}
+
+
+/// Every signal is registered before the first load: a SIGHUP is a reload, SIGINT and SIGTERM a stop.
+pub fn signal_events() -> io::Result<(Box<EventFn<'static>>, SignalGuard)> {
+    let mut stream = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+    let handle = stream.handle();
+    let (sender, receiver) = channel();
+    thread::spawn(move || {
+        stream.forever().for_each(|signal| {
+            let sent = sender.send(signal).is_ok();
+            debug!(signal, sent, "signal");
+        });
+    });
+    let events = move |interval: Duration| match receiver.recv_timeout(interval) {
+        Ok(SIGHUP) => ServiceEvent::Reload,
+        Ok(_) | Err(RecvTimeoutError::Disconnected) => ServiceEvent::Stop,
+        Err(RecvTimeoutError::Timeout) => ServiceEvent::Idle,
+    };
+    Ok((Box::new(events), SignalGuard { handle }))
+}
+
+
+pub fn error_chain(failure: &dyn Error) -> String {
+    std::iter::successors(Some(failure), |current| (*current).source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
+}
+
+
+pub fn run_main(args: &[String]) -> Result<ListenerStats, ServeError> {
+    let (events, _guard) = signal_events()?;
+    let before_forward = || ();
+    let draining = || info!("stop requested, finishing the round and any reload in flight");
+    let open_audit: &AuditOpenFn = &open_audit_file;
+    run_service(
+        args,
+        &*events,
+        &Hooks {
+            before_forward: &before_forward,
+            draining: &draining,
+            open_audit,
+            drained: &|_gate| (),
+        },
+    )
+}
+
+
+/// The one-line error on the given writer; a failing writer is logged, never swallowed.
+pub fn report_failure(out: &mut dyn Write, failure: &ServeError) {
+    if let Err(write_error) = writeln!(out, "{PROGRAM}: {}", error_chain(failure)) {
+        error!(%write_error, "cannot write the error line");
+    }
+}
+
+
+pub fn exit_code(outcome: Result<ListenerStats, ServeError>) -> ExitCode {
+    match outcome {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(failure) => {
+            report_failure(&mut io::stderr(), &failure);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+
+pub fn main_exit(args: Vec<String>) -> ExitCode {
+    let subscriber = tracing_subscriber::fmt().with_writer(io::stderr).with_ansi(false).finish();
+    let installed = tracing::subscriber::set_global_default(subscriber).is_ok();
+    debug!(installed, "log subscriber");
+    exit_code(run_main(&args))
+}

@@ -1,13 +1,17 @@
-use crate::error::SpoolError;
+use crate::error::{ServeError, SpoolError};
 use crate::flow_model::FlowFrame;
 use crate::model::SourceState;
+use crate::serve_model::ServiceEvent;
 use crate::spool_model::{Segment, Spool};
 use crate::template_model::{ExporterState, Template, TemplateKey};
+use core_config::types::SharedAuditFn;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 
 pub type Millis = u64;
@@ -67,3 +71,15 @@ pub type KeyCountMap = BTreeMap<IpAddr, usize>;
 
 
 pub type LruIndex = BTreeSet<(u64, IpAddr)>;
+
+
+pub type EventFn<'a> = dyn Fn(Duration) -> ServiceEvent + 'a;
+
+
+pub type HookFn<'a> = dyn Fn() + Sync + 'a;
+
+
+pub type AuditOpenFn<'a> = dyn Fn(&Path) -> Result<Box<SharedAuditFn>, ServeError> + Sync + 'a;
+
+
+pub type GateHookFn<'a> = dyn Fn(&Mutex<()>) + Sync + 'a;

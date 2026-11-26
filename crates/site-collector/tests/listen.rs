@@ -96,6 +96,9 @@ fn settings() -> ListenerSettings {
         forward_batch_records: DEFAULT_FORWARD_BATCH_RECORDS,
         drop_unknown: false,
         sources: Vec::new(),
+        audit_file: None,
+        spool_dir: None,
+        agent_spool_file: None,
         bind_failed: Arc::default(),
     }
 }
