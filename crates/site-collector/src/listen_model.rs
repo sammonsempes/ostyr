@@ -6,6 +6,7 @@ use crate::types::Millis;
 use arc_swap::ArcSwap;
 use serde::Deserialize;
 use std::net::{IpAddr, UdpSocket};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 
@@ -113,6 +114,12 @@ pub struct ListenerSettings {
     pub drop_unknown: bool,
     #[serde(default)]
     pub sources: Vec<IpAddr>,
+    #[serde(default)]
+    pub audit_file: Option<String>,
+    #[serde(default)]
+    pub spool_dir: Option<String>,
+    #[serde(default)]
+    pub agent_spool_file: Option<String>,
     #[serde(skip)]
     pub bind_failed: Arc<AtomicBool>,
 }
@@ -158,4 +165,12 @@ pub struct Runtime {
     pub templates: TemplateCache,
     pub applied: Arc<ListenerSettings>,
     pub last_prune_ms: Millis,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServicePaths {
+    pub audit_file: PathBuf,
+    pub spool_dir: PathBuf,
+    pub agent_spool_file: Option<PathBuf>,
 }

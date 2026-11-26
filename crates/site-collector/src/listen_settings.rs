@@ -2,18 +2,18 @@ use crate::admission::validate_config;
 use crate::error::ListenError;
 use crate::flow::validate_flow_limits;
 use crate::forward_model::MAX_FORWARD_BATCH_RECORDS;
-use crate::listen_model::{Bound, ListenerSettings, SharedSocket, READ_TIMEOUT_MS, SETTINGS_SECTION};
+use crate::listen_model::{Bound, ListenerSettings, ServicePaths, SharedSocket, READ_TIMEOUT_MS, SETTINGS_SECTION};
 use crate::model::{BucketLimits, CollectorConfig};
 use crate::types::SourceKeySet;
 use arc_swap::ArcSwap;
 use core_audit::tenant::is_customer_tenant;
 use core_config::load::load_file;
-use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, Subscriber};
+use core_config::reload::{ReloadContext, ReloadEngine, Subscriber};
 use core_config::types::{BoxError, ConfigState, LoaderFn, SharedAuditFn};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 
@@ -89,6 +89,9 @@ pub fn settings_state(settings: &ListenerSettings) -> ConfigState {
         ("forward_batch_records", settings.forward_batch_records.to_string()),
         ("drop_unknown", settings.drop_unknown.to_string()),
         ("sources", format!("{:?}", settings.sources)),
+        ("audit_file", format!("{:?}", settings.audit_file)),
+        ("spool_dir", format!("{:?}", settings.spool_dir)),
+        ("agent_spool_file", format!("{:?}", settings.agent_spool_file)),
     ]
     .into_iter()
     .chain(
@@ -144,11 +147,48 @@ pub fn rebind(shared: &SharedSocket, applied: &ListenerSettings) {
 }
 
 
-pub fn listener_subscriber(shared: Arc<SharedSocket>) -> Subscriber<ListenerSettings> {
+/// The name of the first start-only setting that differs from the one the process started with.
+pub fn start_only_change(started: &ListenerSettings, candidate: &ListenerSettings) -> Option<&'static str> {
+    [
+        ("tenant", started.tenant != candidate.tenant),
+        ("audit_file", started.audit_file != candidate.audit_file),
+        ("spool_dir", started.spool_dir != candidate.spool_dir),
+        ("agent_spool_file", started.agent_spool_file != candidate.agent_spool_file),
+    ]
+    .into_iter()
+    .find_map(|(name, changed)| changed.then_some(name))
+}
+
+
+/// A reload that moves a start-only setting is refused whole, so the old state stays in force.
+pub fn check_reload(shared: &SharedSocket, started: &ListenerSettings, candidate: &ListenerSettings) -> Result<(), ListenError> {
+    start_only_change(started, candidate).map_or(Ok(()), |name| Err(ListenError::StartOnly(name)))?;
+    check_bindable(shared, candidate)
+}
+
+
+/// The service needs an audit file and a spool directory; the three paths are read once, at start.
+pub fn service_paths(settings: &ListenerSettings) -> Result<ServicePaths, ListenError> {
+    let required = |name: &'static str, value: &Option<String>| {
+        value
+            .as_ref()
+            .filter(|text| !text.is_empty())
+            .map(PathBuf::from)
+            .ok_or(ListenError::MissingPath(name))
+    };
+    Ok(ServicePaths {
+        audit_file: required("audit_file", &settings.audit_file)?,
+        spool_dir: required("spool_dir", &settings.spool_dir)?,
+        agent_spool_file: settings.agent_spool_file.as_ref().map(PathBuf::from),
+    })
+}
+
+
+pub fn listener_subscriber(shared: Arc<SharedSocket>, started: Arc<ListenerSettings>) -> Subscriber<ListenerSettings> {
     let for_apply = Arc::clone(&shared);
     Subscriber {
         section: SETTINGS_SECTION.to_owned(),
-        validate: Box::new(move |candidate| check_bindable(&shared, candidate).map_err(BoxError::from)),
+        validate: Box::new(move |candidate| check_reload(&shared, &started, candidate).map_err(BoxError::from)),
         apply: Box::new(move |applied| rebind(&for_apply, applied)),
     }
 }
@@ -160,20 +200,36 @@ pub fn open_listener_engine(
     audit: Box<SharedAuditFn>,
     context: ReloadContext,
 ) -> Result<(ReloadEngine<ListenerSettings>, Arc<SharedSocket>), ListenError> {
-    let engine = open_engine(settings_loader(path), settings_state, Vec::new(), audit, context)?;
-    let first = current_config(&engine);
+    let first = settings_loader(path.clone())()?;
+    open_listener_engine_from(first, path, audit, context)
+}
+
+
+/// `open_listener_engine` over a first read the caller already holds: the start-only baseline and the caller's own paths come from the same read.
+pub fn open_listener_engine_from(
+    first: ListenerSettings,
+    path: PathBuf,
+    audit: Box<SharedAuditFn>,
+    context: ReloadContext,
+) -> Result<(ReloadEngine<ListenerSettings>, Arc<SharedSocket>), ListenError> {
     let address = validate_settings(&first)?;
+    let started = Arc::new(first);
     let shared = Arc::new(SharedSocket {
         bound: ArcSwap::from_pointee(Bound {
-            listen: first.listen.clone(),
+            listen: started.listen.clone(),
             socket: bind_socket(address)?,
         }),
         rebind_failures: AtomicU64::new(0),
-        kind: first.kind,
+        kind: started.kind,
     });
-    let subscribed = ReloadEngine {
-        subscribers: vec![listener_subscriber(Arc::clone(&shared))],
-        ..engine
+    let engine = ReloadEngine {
+        current: ArcSwap::new(Arc::clone(&started)),
+        loader: settings_loader(path),
+        to_state: settings_state,
+        subscribers: vec![listener_subscriber(Arc::clone(&shared), started)],
+        audit,
+        context,
+        gate: Mutex::new(()),
     };
-    Ok((subscribed, shared))
+    Ok((engine, shared))
 }

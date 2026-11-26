@@ -20,6 +20,9 @@ pub mod listen_settings;
 pub mod model;
 pub mod parse;
 pub mod process;
+#[cfg(unix)]
+pub mod serve;
+pub mod serve_model;
 pub mod snmp;
 pub mod spool;
 pub mod spool_model;
