@@ -11,12 +11,14 @@
 
 ## Stopping
 
-A signal received while a delivery is running never cuts it: the delivery finishes its audit record and its `caddy.json` first, then the service exits. A delivery is the validate step, the reload step and a read-back, each under `deadline_seconds`, so a stop can take up to three times that value when Caddy's admin socket hangs.
+A signal received while a delivery is running never cuts it: the delivery finishes its audit record and its `caddy.json` first, then the service exits. A delivery is the validate step, the reload step and a read-back, each under `deadline_seconds`, so one delivery can take up to three times that value when Caddy's admin socket hangs. Reloads queued behind the stop (SIGHUP) never start: a stop seen in the signal queue ends the service before any of them. A reload the file watcher was running or had pending can still take the gate first, so the stop bound is two deliveries: six times `deadline_seconds`.
 
 The unit file `packaging/ostyr-waf.service` sets:
 
 - `KillMode=mixed`: only the main process receives `SIGTERM`; the default `control-group` also signals the `caddy validate` or `caddy reload` child, and the delivery in flight is then refused.
-- `TimeoutStopSec=400`: above three times the largest `deadline_seconds` (120). With a smaller `deadline_seconds`, keep `TimeoutStopSec` above three times your value.
+- `TimeoutStopSec=750`: above six times the largest `deadline_seconds` (120). With a smaller `deadline_seconds`, keep `TimeoutStopSec` above six times your value.
+
+At start, staged files `.apply-<pid>.json` left in `out_dir` by an earlier SIGKILL are removed (that exact name pattern only).
 
 ## Signals at start
 

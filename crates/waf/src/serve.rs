@@ -119,6 +119,12 @@ pub fn reload_on_hangup(engine: &ReloadEngine<Applied>) {
 }
 
 
+/// Each wait returns the signals queued so far as one batch, so a stop queued behind hangups is seen before any of them reloads.
+pub fn signal_batches(events: &Receiver<c_int>) -> impl Iterator<Item = Vec<c_int>> + '_ {
+    std::iter::from_fn(|| events.recv().ok().map(|first| std::iter::once(first).chain(events.try_iter()).collect()))
+}
+
+
 /// Applies the routes, then reloads on a file change or SIGHUP until a stop signal arrives; every signal sent from the first call on is queued.
 pub fn serve_with_program(settings_file: &Path, program: &Path, runner: RunnerFn, source: &SignalSourceFn) -> Result<(), ServeError> {
     let events = source()?;
@@ -137,12 +143,12 @@ pub fn serve_with_program(settings_file: &Path, program: &Path, runner: RunnerFn
     let watched = [PathBuf::from(&running.settings.routes_file), settings_file.to_path_buf()];
     let watcher = watch_files(Arc::clone(&engine), &watched, Duration::from_millis(DEBOUNCE_MILLIS))?;
     info!("ostyr-waf running");
-    events.iter().find(|signal| {
-        let hangup = *signal == SIGHUP;
-        if hangup {
+    signal_batches(&events).find(|batch| {
+        let stop = batch.iter().any(|signal| *signal != SIGHUP);
+        if !stop {
             reload_on_hangup(&engine);
         }
-        !hangup
+        stop
     });
     info!("ostyr-waf stopping");
     drop(watcher);

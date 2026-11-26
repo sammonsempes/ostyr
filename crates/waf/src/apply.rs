@@ -22,7 +22,7 @@ use core_config::trusted_dir::open_trusted_dir;
 use core_config::trusted_program::open_trusted_program;
 use core_config::types::{ConfigState, SharedAuditFn};
 use data_encoding::HEXLOWER;
-use rustix::fs::{fstat, fsync, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode, OFlags, RawMode, CWD};
+use rustix::fs::{fstat, fsync, openat, renameat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags, RawMode, CWD};
 use rustix::io::Errno;
 use rustix::process::{geteuid, getpid};
 use sha2::{Digest, Sha256};
@@ -347,6 +347,32 @@ pub fn publish(directory: &OwnedFd, name: &str) -> Result<(), DeliverError> {
 }
 
 
+/// True for `.apply-<pid>.json`, the exact name of a staged file left by an earlier process.
+pub fn is_stage_name(name: &str) -> bool {
+    name.strip_prefix(STAGE_PREFIX)
+        .and_then(|rest| rest.strip_suffix(STAGE_SUFFIX))
+        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+
+/// The names of the staged files an earlier SIGKILLed process left in the held directory; any other name is not listed.
+pub fn stale_stage_names(directory: &OwnedFd) -> Result<Vec<String>, Errno> {
+    Dir::read_from(directory)
+        .and_then(|entries| {
+            entries
+                .map(|entry| entry.map(|found| found.file_name().to_string_lossy().into_owned()))
+                .collect::<Result<Vec<String>, Errno>>()
+        })
+        .map(|names| names.into_iter().filter(|name| is_stage_name(name)).collect())
+}
+
+
+/// Removes the named files through the held directory.
+pub fn remove_names(directory: &OwnedFd, names: &[String]) -> Result<(), Errno> {
+    names.iter().try_for_each(|name| unlinkat(directory, name.as_str(), AtFlags::empty()))
+}
+
+
 /// Removes the staged file; a failure is logged, never silent.
 pub fn discard(directory: &OwnedFd, name: &str) {
     unlinkat(directory, name, AtFlags::empty()).unwrap_or_else(|errno| error!(%errno, "cannot remove the staged file"));
@@ -422,13 +448,16 @@ pub fn deliver(applied: &Applied, runner: RunnerFn, probe: Option<&AuditProbeFn>
     let out_dir = Path::new(&settings.out_dir);
     let directory = open_trusted_dir(out_dir, geteuid().as_raw())?;
     check_target(&directory)?;
+    let stale = stale_stage_names(&directory)?;
     let name = format!("{STAGE_PREFIX}{}{STAGE_SUFFIX}", getpid().as_raw_nonzero());
     let temporary = format!("{TEMP_PREFIX}{}{TEMP_SUFFIX}", getpid().as_raw_nonzero());
     let touched: Vec<String> = [FINAL_NAME.to_owned(), name.clone(), temporary]
         .into_iter()
         .chain(applied.ca_root.iter().map(|root| root.name.clone()))
+        .chain(stale.iter().cloned())
         .collect();
     probe.iter().try_for_each(|sink| check_sink_apart(&directory, &touched, *sink))?;
+    remove_names(&directory, &stale)?;
     applied
         .ca_root
         .iter()

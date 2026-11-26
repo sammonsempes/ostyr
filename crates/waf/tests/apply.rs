@@ -1733,3 +1733,24 @@ fn staging_replaces_a_stale_name_never_follows_a_link_and_never_opens_an_existin
     assert!(matches!(stage_file(&directory, "subdirectory", b"new"), Err(DeliverError::Write(_))));
     Ok(())
 }
+
+
+#[test]
+fn an_audit_sink_named_like_a_stale_stage_is_refused_and_kept_and_a_stale_stage_goes() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture(ONE_ROUTE)?;
+    let applied = render_applied(&settings_of(&fixture), prog(&fixture), 0)?;
+    let sink = fixture.out.join(".apply-424242.json");
+    fs::write(&sink, "audit")?;
+    let identity = identity_of(&sink)?;
+    let probe: &AuditProbeFn = &move || Ok(identity);
+    let failure = deliver(&applied, fake, Some(probe)).err().ok_or("delivered")?;
+    assert!(matches!(failure, DeliverError::AuditSinkClash));
+    assert_eq!(fs::read_to_string(&sink)?, "audit");
+    fs::remove_file(&sink)?;
+    fs::write(fixture.out.join(".apply-31337.json"), "old")?;
+    fs::write(fixture.out.join(".apply-notapid.json"), "other")?;
+    deliver(&applied, fake, None)?;
+    assert!(!fixture.out.join(".apply-31337.json").exists());
+    assert!(fixture.out.join(".apply-notapid.json").exists());
+    Ok(())
+}

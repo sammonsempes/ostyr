@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use core_audit::tenant::AUDIT_TENANT;
+use rustix::fs::{openat, Mode, OFlags, CWD};
 use signal_hook::consts::{SIGHUP, SIGTERM};
 use std::error::Error;
 use std::fs;
@@ -14,11 +15,12 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::thread::{scope, sleep};
 use std::time::Duration;
-use waf::apply::{check_settings, check_start_only, render_applied};
+use waf::apply::{check_settings, check_start_only, is_stage_name, remove_names, render_applied, stale_stage_names};
 use waf::error::{DeliverError, OpenError, ServeError};
 use waf::model::{ApplySettings, CommandStatus};
 use waf::serve::{
     check_audit_distinct, check_audit_path, error_line, exit_code, open_sink, parse_args, same_file, serve_with_program, service_context,
+    signal_batches,
 };
 
 
@@ -588,4 +590,108 @@ fn an_audit_file_made_the_published_file_after_the_start_refuses_the_next_delive
         fs::remove_file(dir.join("out/caddy.json"))?;
         fs::hard_link(dir.join("audit.log"), dir.join("out/caddy.json"))
     })
+}
+
+
+#[test]
+fn queued_hangups_behind_a_stop_arrive_in_one_batch_so_none_reloads() -> Result<(), Box<dyn Error>> {
+    let (sender, receiver) = channel();
+    [SIGHUP, SIGHUP, SIGTERM].iter().try_for_each(|signal| sender.send(*signal))?;
+    let mut batches = signal_batches(&receiver);
+    assert_eq!(batches.next(), Some(vec![SIGHUP, SIGHUP, SIGTERM]));
+    drop(sender);
+    assert_eq!(batches.next(), None);
+    Ok(())
+}
+
+
+fn editing_fake(handle: &OwnedFd, path: &Path, arguments: &[String], deadline: Duration) -> io::Result<CommandStatus> {
+    path.parent().iter().try_for_each(|dir| replace(&dir.join("routes.yaml"), MARKER_ROUTE))?;
+    fake(handle, path, arguments, deadline)
+}
+
+
+#[test]
+fn a_service_with_queued_hangups_and_a_stop_makes_no_extra_delivery() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    serve_with_program(&fixture.settings_file, &fixture.program, editing_fake, &queue(&[SIGHUP, SIGHUP, SIGTERM]))?;
+    assert_eq!(call_count(&fixture), TWO_CALLS);
+    assert_eq!(applied_count(&fixture), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_hangup_alone_reloads_then_the_stop_ends_the_service() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let (sender, receiver) = channel();
+    let source = feed(receiver, None);
+    scope(|scope| -> Result<(), Box<dyn Error>> {
+        let driver = scope.spawn(|| {
+            finish(
+                &sender,
+                (|| -> io::Result<()> {
+                    wait_until(&|| applied_count(&fixture) >= 1)?;
+                    replace(&fixture.routes, MARKER_ROUTE)?;
+                    send(&sender, SIGHUP)?;
+                    wait_until(&|| call_count(&fixture) >= FOUR_CALLS)?;
+                    send(&sender, SIGTERM)
+                })(),
+            )
+        });
+        serve_with_program(&fixture.settings_file, &fixture.program, fake, &source)?;
+        joined(driver)
+    })
+}
+
+
+#[test]
+fn only_the_exact_stage_name_is_a_stale_stage() -> Result<(), Box<dyn Error>> {
+    assert!(is_stage_name(".apply-123.json"));
+    assert!(!is_stage_name(".apply-.json"));
+    assert!(!is_stage_name(".apply-12a.json"));
+    assert!(!is_stage_name(".apply-123.json.bak"));
+    assert!(!is_stage_name("apply-123.json"));
+    assert!(!is_stage_name("caddy.json"));
+    Ok(())
+}
+
+
+fn open_directory(path: &Path) -> Result<std::os::fd::OwnedFd, Box<dyn Error>> {
+    Ok(openat(CWD, path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?)
+}
+
+
+#[test]
+fn stale_stages_are_listed_exactly_and_removed_and_other_names_stay() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let out = fixture.dir.path().join("out");
+    ["a", ".apply-77.json", ".apply-x.json", "caddy.json"]
+        .iter()
+        .try_for_each(|name| fs::write(out.join(name), ""))?;
+    let handle = open_directory(&out)?;
+    let stale = stale_stage_names(&handle)?;
+    assert_eq!(stale, vec![".apply-77.json".to_owned()]);
+    remove_names(&handle, &stale)?;
+    let mut left: Vec<String> = fs::read_dir(&out)?
+        .map(|entry| entry.map(|found| found.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_, _>>()?;
+    left.sort();
+    assert_eq!(left, vec![".apply-x.json", "a", "caddy.json"]);
+    Ok(())
+}
+
+
+#[test]
+fn a_stale_stage_that_cannot_be_unlinked_or_a_non_directory_is_an_error() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let out = fixture.dir.path().join("out");
+    fs::create_dir(out.join(".apply-5.json"))?;
+    let handle = open_directory(&out)?;
+    assert!(remove_names(&handle, &stale_stage_names(&handle)?).is_err());
+    let file = fixture.dir.path().join("plain");
+    fs::write(&file, "")?;
+    let plain = openat(CWD, &file, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+    assert!(stale_stage_names(&plain).is_err());
+    Ok(())
 }
