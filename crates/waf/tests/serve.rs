@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use core_audit::tenant::AUDIT_TENANT;
+use rustix::fs::{openat, Mode, OFlags, CWD};
 use signal_hook::consts::{SIGHUP, SIGTERM};
 use std::error::Error;
 use std::fs;
@@ -10,15 +11,21 @@ use std::os::raw::c_int;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{scope, sleep};
 use std::time::Duration;
-use waf::apply::{check_settings, check_start_only, render_applied};
+use waf::apply::{
+    check_settings, check_start_only, is_stage_name, open_apply_audited_guarded, remove_names, render_applied, stale_stage_names,
+    stale_stage_names_capped,
+};
 use waf::error::{DeliverError, OpenError, ServeError};
-use waf::model::{ApplySettings, CommandStatus};
+use waf::model::{ApplySettings, CommandStatus, SignalFeed};
 use waf::serve::{
-    check_audit_distinct, check_audit_path, error_line, exit_code, open_sink, parse_args, same_file, serve_with_program, service_context,
+    check_audit_distinct, check_audit_path, error_line, exit_code, forward, open_sink, parse_args, reload_on_hangup, same_file, serve_with_program,
+    service_context, signal_batches,
 };
 
 
@@ -53,6 +60,12 @@ const TWO_CALLS: usize = 2;
 
 
 const FOUR_CALLS: usize = 4;
+
+
+const DOT_ENTRIES: usize = 2;
+
+
+const HANG_GUARD: Duration = Duration::from_secs(120);
 
 
 struct Fixture {
@@ -136,22 +149,27 @@ fn replace_until(path: &Path, text: &str, condition: &dyn Fn() -> bool) -> io::R
 }
 
 
-fn queue(events: &[c_int]) -> impl Fn() -> io::Result<Receiver<c_int>> + '_ {
+fn queue(events: &[c_int]) -> impl Fn() -> io::Result<SignalFeed> + '_ {
     move || {
         let (sender, receiver) = channel();
         events.iter().try_for_each(|event| sender.send(*event)).map_err(io::Error::other)?;
-        Ok(receiver)
+        let stopping = Arc::new(AtomicBool::new(events.iter().any(|event| *event != SIGHUP)));
+        Ok(SignalFeed { events: receiver, stopping })
     }
 }
 
 
-fn feed(receiver: Receiver<c_int>, registered: Option<String>) -> impl Fn() -> io::Result<Receiver<c_int>> {
+fn feed(receiver: Receiver<c_int>, registered: Option<String>) -> impl Fn() -> io::Result<SignalFeed> {
     let slot = Mutex::new(Some(receiver));
     move || {
         registered.iter().try_for_each(|marker| fs::write(marker, ""))?;
         slot.lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()
+            .map(|events| SignalFeed {
+                events,
+                stopping: Arc::new(AtomicBool::new(false)),
+            })
             .ok_or_else(|| io::Error::other("source used twice"))
     }
 }
@@ -588,4 +606,172 @@ fn an_audit_file_made_the_published_file_after_the_start_refuses_the_next_delive
         fs::remove_file(dir.join("out/caddy.json"))?;
         fs::hard_link(dir.join("audit.log"), dir.join("out/caddy.json"))
     })
+}
+
+
+#[test]
+fn queued_hangups_behind_a_stop_arrive_in_one_batch_so_none_reloads() -> Result<(), Box<dyn Error>> {
+    let (sender, receiver) = channel();
+    [SIGHUP, SIGHUP, SIGTERM].iter().try_for_each(|signal| sender.send(*signal))?;
+    let mut batches = signal_batches(&receiver);
+    assert_eq!(batches.next(), Some(vec![SIGHUP, SIGHUP, SIGTERM]));
+    drop(sender);
+    assert_eq!(batches.next(), None);
+    Ok(())
+}
+
+
+fn editing_fake(handle: &OwnedFd, path: &Path, arguments: &[String], deadline: Duration) -> io::Result<CommandStatus> {
+    path.parent().iter().try_for_each(|dir| replace(&dir.join("routes.yaml"), MARKER_ROUTE))?;
+    fake(handle, path, arguments, deadline)
+}
+
+
+#[test]
+fn a_service_with_queued_hangups_and_a_stop_makes_no_extra_delivery() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    serve_with_program(&fixture.settings_file, &fixture.program, editing_fake, &queue(&[SIGHUP, SIGHUP, SIGTERM]))?;
+    assert_eq!(call_count(&fixture), TWO_CALLS);
+    assert_eq!(applied_count(&fixture), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_hangup_alone_reloads_then_the_stop_ends_the_service() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let (sender, receiver) = channel();
+    let source = feed(receiver, None);
+    scope(|scope| -> Result<(), Box<dyn Error>> {
+        let driver = scope.spawn(|| {
+            finish(
+                &sender,
+                (|| -> io::Result<()> {
+                    wait_until(&|| applied_count(&fixture) >= 1)?;
+                    replace(&fixture.routes, MARKER_ROUTE)?;
+                    send(&sender, SIGHUP)?;
+                    wait_until(&|| call_count(&fixture) >= FOUR_CALLS)?;
+                    send(&sender, SIGTERM)
+                })(),
+            )
+        });
+        serve_with_program(&fixture.settings_file, &fixture.program, fake, &source)?;
+        joined(driver)
+    })
+}
+
+
+#[test]
+fn only_the_exact_stage_name_is_a_stale_stage() -> Result<(), Box<dyn Error>> {
+    assert!(is_stage_name(".apply-123.json"));
+    assert!(!is_stage_name(".apply-.json"));
+    assert!(!is_stage_name(".apply-12a.json"));
+    assert!(!is_stage_name(".apply-123.json.bak"));
+    assert!(!is_stage_name("apply-123.json"));
+    assert!(!is_stage_name("caddy.json"));
+    Ok(())
+}
+
+
+fn open_directory(path: &Path) -> Result<std::os::fd::OwnedFd, Box<dyn Error>> {
+    Ok(openat(CWD, path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?)
+}
+
+
+#[test]
+fn stale_stages_are_listed_exactly_and_removed_and_other_names_stay() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let out = fixture.dir.path().join("out");
+    ["a", ".apply-77.json", ".apply-x.json", "caddy.json"]
+        .iter()
+        .try_for_each(|name| fs::write(out.join(name), ""))?;
+    let handle = open_directory(&out)?;
+    let stale = stale_stage_names(&handle)?;
+    assert_eq!(stale, vec![".apply-77.json".to_owned()]);
+    remove_names(&handle, &stale)?;
+    let mut left: Vec<String> = fs::read_dir(&out)?
+        .map(|entry| entry.map(|found| found.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_, _>>()?;
+    left.sort();
+    assert_eq!(left, vec![".apply-x.json", "a", "caddy.json"]);
+    Ok(())
+}
+
+
+#[test]
+fn a_stale_stage_that_cannot_be_unlinked_or_a_non_directory_is_an_error() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let out = fixture.dir.path().join("out");
+    fs::create_dir(out.join(".apply-5.json"))?;
+    let handle = open_directory(&out)?;
+    assert!(remove_names(&handle, &stale_stage_names(&handle)?).is_err());
+    let file = fixture.dir.path().join("plain");
+    fs::write(&file, "")?;
+    let plain = openat(CWD, &file, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())?;
+    assert!(stale_stage_names(&plain).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn a_hangup_never_waits_for_room_and_a_stop_raises_the_flag_before_it_waits() -> Result<(), Box<dyn Error>> {
+    let (sender, receiver) = sync_channel(1);
+    let stopping = Arc::new(AtomicBool::new(false));
+    let (answers, answered) = channel();
+    let hangups = [sender.clone(), sender.clone()];
+    let flag = Arc::clone(&stopping);
+    std::thread::spawn(move || hangups.iter().try_for_each(|queue| answers.send(forward(queue, &flag, SIGHUP))));
+    assert!(answered.recv_timeout(HANG_GUARD)?);
+    assert!(answered.recv_timeout(HANG_GUARD)?);
+    assert!(!stopping.load(Ordering::SeqCst));
+    scope(|scope| -> Result<(), Box<dyn Error>> {
+        let stop = scope.spawn(|| forward(&sender, &stopping, SIGTERM));
+        wait_until(&|| stopping.load(Ordering::SeqCst))?;
+        assert_eq!(receiver.recv_timeout(HANG_GUARD)?, SIGHUP);
+        assert!(stop.join().map_err(|_| "stop thread panicked")?);
+        Ok(())
+    })?;
+    assert_eq!(receiver.recv_timeout(HANG_GUARD)?, SIGTERM);
+    drop(receiver);
+    assert!(!forward(&sender, &stopping, SIGHUP));
+    assert!(!forward(&sender, &stopping, SIGTERM));
+    Ok(())
+}
+
+
+#[test]
+fn a_hangup_after_a_raised_stop_starts_no_delivery_and_without_it_starts_one() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let (sink, probe) = open_sink(&format!("{}/audit.log", fixture.dir.path().display()))?;
+    let engine = open_apply_audited_guarded(
+        &fixture.settings_file,
+        (&fixture.program, fake),
+        (Ok(sink), Some(probe)),
+        service_context(&fixture.settings_file),
+    )?;
+    let before = call_count(&fixture);
+    fs::write(&fixture.routes, MARKER_ROUTE)?;
+    let stopping = AtomicBool::new(true);
+    reload_on_hangup(&engine, &stopping);
+    assert_eq!(call_count(&fixture), before);
+    stopping.store(false, Ordering::SeqCst);
+    reload_on_hangup(&engine, &stopping);
+    assert!(call_count(&fixture) > before);
+    Ok(())
+}
+
+
+#[test]
+fn a_directory_over_the_scan_bound_is_refused_and_one_at_the_bound_is_listed() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let out = fixture.dir.path().join("out");
+    ["one", "two", ".apply-9.json"]
+        .iter()
+        .try_for_each(|name| fs::write(out.join(name), ""))?;
+    let handle = open_directory(&out)?;
+    let entries = fs::read_dir(&out)?.count() + DOT_ENTRIES;
+    assert_eq!(stale_stage_names_capped(&handle, entries)?, vec![".apply-9.json".to_owned()]);
+    assert!(stale_stage_names_capped(&handle, entries - 1).is_err());
+    assert!(stale_stage_names_capped(&handle, 0).is_err());
+    Ok(())
 }

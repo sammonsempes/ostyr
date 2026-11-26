@@ -310,3 +310,11 @@ pub const AUDIT_DECLARED_KEYS: [&str; 7] = ["result", "diff", "reason", "changed
 
 /// Signals queued between the signal thread and the service loop; more arrive coalesced by the kernel and signal-hook.
 pub const SIGNAL_QUEUE: usize = 8;
+
+
+/// Entries of `out_dir` read when the stale stage files are listed; a larger directory refuses the delivery.
+pub const MAX_DIRECTORY_SCAN: usize = 10_000;
+
+
+/// Worst case of the read, parse, render and staging of one delivery under the size caps, measured on the lab (T910E); the stop bound counts it.
+pub const RENDER_BOUND_SECONDS: u64 = 30;

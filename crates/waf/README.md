@@ -11,12 +11,14 @@
 
 ## Stopping
 
-A signal received while a delivery is running never cuts it: the delivery finishes its audit record and its `caddy.json` first, then the service exits. A delivery is the validate step, the reload step and a read-back, each under `deadline_seconds`, so a stop can take up to three times that value when Caddy's admin socket hangs.
+A signal received while a delivery is running never cuts it: the delivery finishes its audit record and its `caddy.json` first, then the service exits. A delivery is the read, parse and render of the files (worst case 30 seconds at the size caps, `RENDER_BOUND_SECONDS`, measured on a lab VM), then the validate step, the reload step and a read-back, each under `deadline_seconds`: one delivery takes at most 30 seconds plus three times `deadline_seconds` when Caddy's admin socket hangs. A stop wins over queued reloads: the signal thread raises a stop flag before it queues the stop, a SIGHUP never waits for room in the queue, and no delivery starts once the flag is up. A reload the file watcher was running or had pending can still take the gate first, so the stop bound is two deliveries: 2 x (30 + 3 x `deadline_seconds`) seconds.
 
 The unit file `packaging/ostyr-waf.service` sets:
 
 - `KillMode=mixed`: only the main process receives `SIGTERM`; the default `control-group` also signals the `caddy validate` or `caddy reload` child, and the delivery in flight is then refused.
-- `TimeoutStopSec=400`: above three times the largest `deadline_seconds` (120). With a smaller `deadline_seconds`, keep `TimeoutStopSec` above three times your value.
+- `TimeoutStopSec=800`: above the stop bound for the largest `deadline_seconds` (120): 2 x (30 + 360) = 780. With a smaller `deadline_seconds`, keep `TimeoutStopSec` above 2 x (30 + 3 x your value); for 5 that is 90.
+
+Before each delivery (the first at start included), staged files `.apply-<pid>.json` left in `out_dir` by an earlier SIGKILL are removed (that exact name pattern only); an `out_dir` with more than 10 000 entries refuses the delivery.
 
 ## Signals at start
 

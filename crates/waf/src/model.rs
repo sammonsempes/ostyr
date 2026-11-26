@@ -2,7 +2,11 @@ use crate::caddy::CaddyConfig;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+use std::os::raw::c_int;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 
 
 /// First pass: only counts the routes, each one is skipped without being materialised.
@@ -186,4 +190,11 @@ pub struct Applied {
 pub enum Delivery {
     Confirmed,
     Late,
+}
+
+
+/// The queued process signals and the flag the signal thread raises before it queues a stop.
+pub struct SignalFeed {
+    pub events: Receiver<c_int>,
+    pub stopping: Arc<AtomicBool>,
 }

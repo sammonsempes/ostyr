@@ -1,13 +1,12 @@
 #[cfg(target_os = "linux")]
 use crate::model::CommandStatus;
+use crate::model::SignalFeed;
 use std::io;
 #[cfg(target_os = "linux")]
 use std::os::fd::OwnedFd;
-use std::os::raw::c_int;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::process::{Child, ExitStatus};
-use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 
@@ -20,8 +19,8 @@ pub type RunnerFn = fn(&OwnedFd, &Path, &[String], Duration) -> io::Result<Comma
 pub type WaitFn = fn(&mut Child, Duration) -> io::Result<Option<ExitStatus>>;
 
 
-/// Registers the process signals and returns their queue; production queues SIGHUP, SIGINT and SIGTERM, tests feed their own.
-pub type SignalSourceFn<'a> = dyn Fn() -> io::Result<Receiver<c_int>> + 'a;
+/// Registers the process signals and returns their queue and stop flag; production queues SIGHUP, SIGINT and SIGTERM, tests feed their own.
+pub type SignalSourceFn<'a> = dyn Fn() -> io::Result<SignalFeed> + 'a;
 
 
 /// Device, inode and link count of the audit sink's own open file.
