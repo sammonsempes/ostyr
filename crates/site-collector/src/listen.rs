@@ -68,7 +68,8 @@ pub fn count_reason(stats: &mut ListenerStats, reason: DropReason) {
         | DropReason::FlowUnsupported
         | DropReason::FlowNoTemplate
         | DropReason::FlowTemplateRefused => bump(&mut stats.dropped_parse),
-        DropReason::SourceRate | DropReason::UnknownRate | DropReason::GlobalRate => bump(&mut stats.dropped_rate),
+        DropReason::SourceRate | DropReason::GlobalRate => bump(&mut stats.dropped_rate),
+        DropReason::UnknownRate => bump(&mut stats.dropped_undeclared_rate),
         DropReason::SourceTableFull => bump(&mut stats.dropped_table_full),
     }
 }

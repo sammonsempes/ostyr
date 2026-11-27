@@ -9,10 +9,12 @@ use serde_json::Value;
 use site_collector::dirfs::open_directory;
 use site_collector::error::ForwardError;
 use site_collector::forward::{
-    build_event, clean_text, cut_text, event_line, event_time, facility_name, file_bytes, forward_once, read_cursor, report_time_substitutions,
-    representable_time, time_out_of_range, valid_hostname, write_cursor,
+    add_reports, batch_was_full, build_event, clean_text, cut_text, event_line, event_time, facility_name, file_bytes, forward_once, forward_pass,
+    read_cursor, report_time_substitutions, representable_time, time_out_of_range, valid_hostname, write_cursor,
 };
-use site_collector::forward_model::{EventLines, ForwardLimits, CURSOR_FILE, CURSOR_TEMPORARY, MAX_FORWARD_MESSAGE_BYTES};
+use site_collector::forward_model::{
+    EventLines, ForwardLimits, ForwardReport, CURSOR_FILE, CURSOR_TEMPORARY, MAX_FORWARD_MESSAGE_BYTES, MAX_PASS_BATCHES,
+};
 use site_collector::listen_model::ListenerKind;
 use site_collector::model::{SdElement, SyslogRecord};
 use site_collector::spool::{append, open_spool, sync_range};
@@ -69,6 +71,15 @@ const FIVE: u64 = 5;
 
 
 const SIX: u64 = 6;
+
+
+const FOUR: u64 = 4;
+
+
+const FIVE_RECORDS: usize = 5;
+
+
+const ONE: usize = 1;
 
 
 const SEVEN: u64 = 7;
@@ -476,4 +487,90 @@ fn crafted_syslog_offsets_are_substituted_and_logged_once() -> TestResult {
         assert_eq!(text_at(events.first().ok_or("no event")?, "/@timestamp"), Some("2027-01-15T08:00:00Z"));
         Ok(())
     })
+}
+
+
+#[test]
+fn a_pass_follows_full_batches_until_the_spool_is_empty() -> TestResult {
+    let mut fixture = fixture()?;
+    feed(&mut fixture, &[GOOD; FIVE_RECORDS])?;
+    let small = ForwardLimits {
+        max_records: LIMIT,
+        ..limits()
+    };
+    let report = forward_pass(&mut fixture.spool, &fixture.agent_spool, &small, now()?, write_cursor, sync_range)?;
+    assert_eq!(report.forwarded, FIVE);
+    assert_eq!(lines_of(&fixture.agent_spool)?.len(), FIVE_RECORDS);
+    let idle = forward_pass(&mut fixture.spool, &fixture.agent_spool, &small, now()?, write_cursor, sync_range)?;
+    assert_eq!(idle, ForwardReport::default());
+    Ok(())
+}
+
+
+#[test]
+fn a_pass_is_bounded_and_stops_on_a_full_agent_spool() -> TestResult {
+    let mut fixture = fixture()?;
+    feed(&mut fixture, &[GOOD; FIVE_RECORDS])?;
+    let tiny = ForwardLimits {
+        max_records: ONE,
+        agent_spool_max_bytes: 1,
+        ..limits()
+    };
+    let first = forward_pass(&mut fixture.spool, &fixture.agent_spool, &tiny, now()?, write_cursor, sync_range)?;
+    assert_eq!((first.forwarded, first.refused_full), (1, 1));
+    let bounded = ForwardLimits {
+        max_records: ONE,
+        ..limits()
+    };
+    let rest = forward_pass(&mut fixture.spool, &fixture.agent_spool, &bounded, now()?, write_cursor, sync_range)?;
+    assert_eq!(rest.forwarded, MAX_PASS_BATCHES.min(FIVE_RECORDS - 1) as u64);
+    Ok(())
+}
+
+
+#[test]
+fn report_sums_and_the_full_batch_test() -> TestResult {
+    let one = ForwardReport {
+        forwarded: 1,
+        skipped_unparsable: TWO as u64,
+        skipped_unknown_version: THREE,
+        refused_full: FOUR,
+        time_substituted: FIVE,
+    };
+    let sum = add_reports(one, one);
+    assert_eq!(
+        (sum.forwarded, sum.skipped_unparsable, sum.skipped_unknown_version),
+        (TWO as u64, FOUR, SIX)
+    );
+    assert_eq!((sum.refused_full, sum.time_substituted), (FOUR * TWO as u64, TEN as u64));
+    let two = ForwardLimits {
+        max_records: LIMIT,
+        ..limits()
+    };
+    assert!(batch_was_full(
+        &ForwardReport {
+            forwarded: 1,
+            skipped_unparsable: 1,
+            ..ForwardReport::default()
+        },
+        &two
+    ));
+    assert!(!batch_was_full(
+        &ForwardReport {
+            forwarded: 1,
+            ..ForwardReport::default()
+        },
+        &two
+    ));
+    assert!(!batch_was_full(
+        &ForwardReport {
+            forwarded: TWO as u64,
+            refused_full: 1,
+            ..ForwardReport::default()
+        },
+        &two
+    ));
+    let none = ForwardLimits { max_records: 0, ..limits() };
+    assert!(!batch_was_full(&ForwardReport::default(), &none));
+    Ok(())
 }

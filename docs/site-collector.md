@@ -1,0 +1,30 @@
+# Site collector service
+
+`ostyr-site-collector <settings.yaml>` receives syslog and NetFlow/IPFIX datagrams (SNMP traps are not served yet, T924) from the local network and hands them to the agent spool as ECS events.
+
+## Settings
+
+The listener settings of the collector, plus three paths read once at start (a change needs a restart: a reload that moves one is refused and audited):
+
+- `audit_file`: the append-only audit file (required).
+- `spool_dir`: the collector's own disk buffer (required, owned by the collector user, not writable by group or others).
+- `agent_spool_file`: the agent's spool file (optional). Its directory must be owned by the user the collector runs as and not writable by group or others; run the collector under the agent's user.
+
+`tenant` and `kind` are start-only too. Everything else (listen address, limits, declared sources) applies on `SIGHUP` or when the file is replaced.
+
+## Stopping
+
+`SIGTERM` or `SIGINT` stops the service. It finishes the round in flight and any settings reload in flight, then logs one `site collector stopped` line with the counters and exits 0. The wait is bounded by one 200 ms socket read plus one forward pass (at most 16 batches of 1000 records of file input and output); a second interrupt during the stop is logged and ignored, never cuts the round.
+
+Set `TimeoutStopSec=30` in the systemd unit: well above the bound, so systemd never kills a round in flight.
+
+## Loss is never silent
+
+Without `agent_spool_file` the start line is a warning (`forwarding=false`): nothing is forwarded and the spool fills and drops. Once per forward pass (every second) the service logs at `warn`, only when a counter rose:
+
+- `the spool is full: records were dropped` (`low`, `high`): the spool cap dropped records.
+- `the spool lost track of segments` (`missing_segments`, `unlink_failures`): a segment file vanished or could not be removed.
+- `datagrams dropped by admission` (`listen` and `drops` printed as `rate: N, table_full: N, unknown: N, parse: N, too_long: N, undeclared_rate: N, flow_records_over_budget: N`): `rate` is the per-source or global rate limit, `table_full` the source table cap, `unknown` a datagram from an undeclared source while `drop_unknown` is set, `parse` a malformed or unsupported datagram, `too_long` an oversized one, `undeclared_rate` the shared bucket of all undeclared sources, `flow_records_over_budget` the NetFlow records of admitted datagrams dropped by the per-record budget (the datagram itself was admitted).
+- `the kernel dropped datagrams of this listener` (`listen`, `lost`): the `drops` column of the listener's own socket row in `/proc/net/udp` or `/proc/net/udp6` (matched by socket inode, so another process's drops are never reported). Reading needs `/proc/net`: under `ProcSubset=pid` the start line says `kernel_reporting=false` and a warning names why; the same warning is logged once if reading stops later, and an info line when it returns.
+
+A forward pass follows full batches, up to 16 per second, so it keeps up with the default admission rate. The interval is measured from the end of a pass.
