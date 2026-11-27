@@ -1,0 +1,287 @@
+mod common;
+
+
+use common::types::TestResult;
+use core_pg::scope::tenant_scope;
+use metric_alerts::fetch::FetchError;
+use metric_alerts::query::MetricQuery;
+use metric_alerts::types::FetchResult;
+use siem_schema::metrics::MetricsTable;
+use sla_report::error::{FigureError, SlaError};
+use sla_report::figures::{age_seconds, effective_gap, figure_query, figure_table, period_figure, results_of, LABEL_CHECK, METRIC_NAME, UP_VALUE};
+use sla_report::model::Period;
+
+
+const START: i64 = 1_792_368_000;
+
+
+const HOUR: i64 = 3600;
+
+
+const DAY: i64 = 86_400;
+
+
+const GAP: i64 = 120;
+
+
+const SECOND_SAMPLE: i64 = 1000;
+
+
+const OBJECTIVE: u32 = 999_000;
+
+
+const HALF_PPM: u32 = 500_000;
+
+
+const UNKNOWN_SECONDS: i64 = 3358;
+
+
+const COVERED_SECONDS: i64 = 121;
+
+
+const SIXTY_DAYS: i64 = 60;
+
+
+const TOO_MANY: u64 = 100_001;
+
+
+const HALF: f64 = 0.5;
+
+
+const TWO: f64 = 2.0;
+
+
+const DOWN_VALUE: f64 = 0.0;
+
+
+const MINUTE: i64 = 60;
+
+
+const T1: u64 = 1;
+
+
+const T2: u64 = 2;
+
+
+const T3: u64 = 3;
+
+
+const T4: u64 = 4;
+
+
+const T5: u64 = 5;
+
+
+const DAYS_OLD_NONE: i64 = 2000;
+
+
+const DAYS_OLD_DAY: i64 = 400;
+
+
+const DAYS_OLD_MINUTE: i64 = 10;
+
+
+fn period() -> Period {
+    Period {
+        tenant: "acme".to_owned(),
+        start: START,
+        end: START + HOUR,
+    }
+}
+
+
+#[test]
+fn names_match_the_synthetic_checks_samples() -> TestResult {
+    assert_eq!(METRIC_NAME, synthetic_checks::samples::METRIC_NAME);
+    assert_eq!(LABEL_CHECK, synthetic_checks::samples::LABEL_CHECK);
+    Ok(())
+}
+
+
+#[test]
+fn age_counts_from_the_period_start_and_never_goes_negative() -> TestResult {
+    assert_eq!(age_seconds(START + DAY, &period()), DAY.unsigned_abs());
+    assert_eq!(age_seconds(START - DAY, &period()), 0);
+    Ok(())
+}
+
+
+#[test]
+fn the_table_is_the_finest_that_holds_the_period_start() -> TestResult {
+    assert_eq!(figure_table(START + DAY, &period())?, MetricsTable::Raw);
+    assert_eq!(figure_table(START + DAYS_OLD_MINUTE * DAY, &period())?, MetricsTable::Minute);
+    assert_eq!(figure_table(START + SIXTY_DAYS * DAY, &period())?, MetricsTable::Hour);
+    assert_eq!(figure_table(START + DAYS_OLD_DAY * DAY, &period())?, MetricsTable::Day);
+    assert!(matches!(figure_table(START + DAYS_OLD_NONE * DAY, &period()), Err(FigureError::Table(_))));
+    Ok(())
+}
+
+
+#[test]
+fn the_query_reads_the_raw_table_and_binds_every_value() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let query = figure_query(&scope, " Web\t1", &period(), START + DAY)?;
+    assert_eq!(query.table, MetricsTable::Raw);
+    assert!(query.sql.contains("FROM `metric_samples`"));
+    assert!(query.sql.contains("min(`value`)"));
+    assert!(query.sql.contains("`metric` = {metric:String}"));
+    assert!(query.sql.contains("`labels`[{label_name:String}] = {label_value:String}"));
+    assert!(query.sql.contains("`tenant` = {tenant:String}"));
+    assert!(query.sql.contains("`@timestamp` < toDateTime64({to:UInt64}, 3, 'UTC')"));
+    assert!(!query.sql.contains("Web"));
+    assert!(!query.sql.contains("lower"));
+    assert!(!query.sql.contains("trim"));
+    let expected = [
+        ("tenant", "acme".to_owned()),
+        ("metric", METRIC_NAME.to_owned()),
+        ("label_name", LABEL_CHECK.to_owned()),
+        ("label_value", " Web\t1".to_owned()),
+        ("from", START.to_string()),
+        ("to", (START + HOUR).to_string()),
+    ];
+    let expected_params: Vec<(String, String)> = expected.iter().map(|(name, value)| ((*name).to_owned(), value.clone())).collect();
+    assert_eq!(query.params, expected_params);
+    Ok(())
+}
+
+
+#[test]
+fn a_rollup_query_takes_the_minimum_of_the_bucket() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let minute = figure_query(&scope, "web", &period(), START + DAYS_OLD_MINUTE * DAY)?;
+    assert!(minute.sql.contains("FROM `metric_rollup_1m`"));
+    assert!(minute.sql.contains("min(`value_min`)"));
+    assert!(minute.sql.contains("`bucket` >="));
+    let hour = figure_query(&scope, "web", &period(), START + SIXTY_DAYS * DAY)?;
+    assert!(hour.sql.contains("FROM `metric_rollup_1h`"));
+    Ok(())
+}
+
+
+#[test]
+fn a_period_before_the_epoch_gives_unsigned_bounds_from_zero() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let before = Period {
+        tenant: "acme".to_owned(),
+        start: -HOUR,
+        end: -1,
+    };
+    let query = figure_query(&scope, "web", &before, 0)?;
+    assert!(query.params.contains(&("from".to_owned(), "0".to_owned())));
+    assert!(query.params.contains(&("to".to_owned(), "0".to_owned())));
+    Ok(())
+}
+
+
+#[test]
+fn an_unretained_period_is_a_table_error() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let result = figure_query(&scope, "web", &period(), START + DAYS_OLD_NONE * DAY);
+    assert!(matches!(result, Err(FigureError::Table(_))));
+    Ok(())
+}
+
+
+#[test]
+fn only_exactly_one_is_up() -> TestResult {
+    let points = [(T1, UP_VALUE), (T2, DOWN_VALUE), (T3, HALF), (T4, f64::NAN), (T5, TWO)];
+    let results = results_of("acme", &points)?;
+    let verdicts: Vec<bool> = results.iter().map(|result| result.ok).collect();
+    assert_eq!(verdicts, [true, false, false, false, false]);
+    assert!(results.iter().all(|result| result.tenant == "acme"));
+    assert_eq!(
+        results.iter().map(|result| result.at).collect::<Vec<i64>>(),
+        [T1.cast_signed(), T2.cast_signed(), T3.cast_signed(), T4.cast_signed(), T5.cast_signed()]
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_sample_time_beyond_i64_is_refused() -> TestResult {
+    let result = results_of("acme", &[(u64::MAX, UP_VALUE)]);
+    assert!(matches!(result, Err(FigureError::Timestamp(_))));
+    Ok(())
+}
+
+
+#[test]
+fn the_gap_grows_by_the_table_resolution() -> TestResult {
+    assert_eq!(effective_gap(GAP, MetricsTable::Raw), GAP + 1);
+    assert_eq!(effective_gap(GAP, MetricsTable::Minute), GAP + MINUTE);
+    assert_eq!(effective_gap(GAP, MetricsTable::Hour), GAP + HOUR);
+    assert_eq!(effective_gap(i64::MAX, MetricsTable::Day), i64::MAX);
+    Ok(())
+}
+
+
+#[test]
+fn a_figure_counts_up_down_and_unknown_time() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let fetch = |_query: &MetricQuery| -> FetchResult {
+        Ok(vec![
+            (START.unsigned_abs(), UP_VALUE),
+            ((START + SECOND_SAMPLE).unsigned_abs(), DOWN_VALUE),
+        ])
+    };
+    let figure = period_figure(&fetch, &scope, "web", &period(), OBJECTIVE, GAP, START + DAY)?;
+    assert_eq!(figure.up_seconds, COVERED_SECONDS);
+    assert_eq!(figure.down_seconds, COVERED_SECONDS);
+    assert_eq!(figure.unknown_seconds, UNKNOWN_SECONDS);
+    assert_eq!(figure.availability_ppm, Some(HALF_PPM));
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_fetch_is_a_fetch_error() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let fetch = |_query: &MetricQuery| -> FetchResult { Err(FetchError::Stopped) };
+    let result = period_figure(&fetch, &scope, "web", &period(), OBJECTIVE, GAP, START + DAY);
+    assert!(matches!(result, Err(FigureError::Fetch(FetchError::Stopped))));
+    Ok(())
+}
+
+
+#[test]
+fn an_unretained_period_sends_no_query() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let fetch = |_query: &MetricQuery| -> FetchResult { Err(FetchError::TooLarge) };
+    let result = period_figure(&fetch, &scope, "web", &period(), OBJECTIVE, GAP, START + DAYS_OLD_NONE * DAY);
+    assert!(matches!(result, Err(FigureError::Table(_))));
+    Ok(())
+}
+
+
+#[test]
+fn a_sample_time_beyond_i64_fails_the_figure() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let fetch = |_query: &MetricQuery| -> FetchResult { Ok(vec![(u64::MAX, UP_VALUE)]) };
+    let result = period_figure(&fetch, &scope, "web", &period(), OBJECTIVE, GAP, START + DAY);
+    assert!(matches!(result, Err(FigureError::Timestamp(_))));
+    Ok(())
+}
+
+
+#[test]
+fn a_period_of_another_tenant_is_refused() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let other = Period {
+        tenant: "other".to_owned(),
+        ..period()
+    };
+    let fetch = |_query: &MetricQuery| -> FetchResult { Ok(vec![(START.unsigned_abs(), UP_VALUE)]) };
+    let result = period_figure(&fetch, &scope, "web", &other, OBJECTIVE, GAP, START + DAY);
+    assert!(matches!(result, Err(FigureError::Sla(SlaError::TenantMismatch { .. }))));
+    Ok(())
+}
+
+
+#[test]
+fn more_points_than_the_fetch_cap_are_refused() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let fetch = |_query: &MetricQuery| -> FetchResult { Ok((0..TOO_MANY).map(|at| (at, UP_VALUE)).collect()) };
+    let result = period_figure(&fetch, &scope, "web", &period(), OBJECTIVE, GAP, START + DAY);
+    assert!(matches!(result, Err(FigureError::Sla(SlaError::TooManyResults { .. }))));
+    Ok(())
+}
