@@ -1,0 +1,309 @@
+#!/usr/bin/env bash
+# Usage: deploy/agent-linux/tests/static-test.sh [--built <stage dir>]      (by hand, as root; it is not part of the gate)
+# Checks of the Linux agent release recipe (T982) by behaviour: build.sh and install.sh run in a scratch harness under target/ with a stub cargo
+# and a stub lab/ebpf-build.sh (the real lab/ebpf-no-panic.sh, the pinned llvm tools and a BPF object made by llc), plus shellcheck and the e2e
+# profile greps. With --built, also checks a stage made by the real build.sh. FILE_BUILD, FILE_INSTALL and FILE_PROFILE point the checks at mutated
+# copies, which must fail named checks.
+set -euo pipefail
+
+TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AGENT_DIR="$(dirname "$TESTS_DIR")"
+REPO_DIR="$(dirname "$(dirname "$AGENT_DIR")")"
+readonly FILE_BUILD="${FILE_BUILD:-$AGENT_DIR/build.sh}"
+readonly FILE_INSTALL="${FILE_INSTALL:-$AGENT_DIR/install.sh}"
+readonly FILE_PROFILE="${FILE_PROFILE:-$REPO_DIR/lab/profiles/e2e-linux.setup.sh}"
+readonly PINNED_NIGHTLY=nightly-2026-11-08
+readonly STAGE_MARKER=.ostyr-agent-linux-stage
+export PATH="$HOME/.cargo/bin:$PATH"
+failures=0
+
+expect() {
+    local description="$1"
+    shift
+    if "$@"; then
+        printf 'ok   %s\n' "$description"
+    else
+        printf 'FAIL %s\n' "$description"
+        failures=$((failures + 1))
+    fi
+}
+
+refused() {
+    ! "$@" >"$HARNESS/last.out" 2>&1
+}
+
+refused_naming() {
+    local needle="$1"
+    shift
+    ! "$@" >"$HARNESS/last.out" 2>&1 && grep -Fq -- "$needle" "$HARNESS/last.out"
+}
+
+absent() {
+    ! grep -Eq -- "$1" "$2"
+}
+
+[ "$(id -u)" -eq 0 ] || { echo "static-test.sh needs root (install.sh checks owners)" >&2; exit 1; }
+mkdir -p "$REPO_DIR/target"
+HARNESS="$(mktemp -d "$REPO_DIR/target/agent-linux-static.XXXXXX")"
+readonly HARNESS
+trap 'rm -rf "$HARNESS"' EXIT
+LLVM_BIN="$(rustc "+$PINNED_NIGHTLY" --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin"
+readonly LLVM_BIN
+readonly FAKE_REPO="$HARNESS/repo"
+readonly FAKE_CARGO_HOME="$HARNESS/cargohome"
+readonly OBJECTS="$HARNESS/objects"
+
+make_object() {
+    local name="$1"
+    local license="$2"
+    local extra="$3"
+    local size="$4"
+    printf 'target triple = "bpf"\n@_license = global [%d x i8] c"%s\\00", section "license"\n%s\ndefine i32 @prog() section "tracepoint/x" {\n%s\n  ret i32 0\n}\n' \
+        $((${#license} + 1)) "$license" "$([ -n "$extra" ] && echo 'declare void @ebpf_panic_reached()')" "$extra" >"$OBJECTS/$name.ll"
+    "$LLVM_BIN/llc" -march=bpf -filetype=obj "$OBJECTS/$name.ll" -o "$OBJECTS/$name.o"
+    if [ "$size" -gt 0 ]; then head -c "$size" /dev/zero >>"$OBJECTS/$name.o"; fi
+}
+
+make_harness() {
+    mkdir -p "$FAKE_REPO/deploy/agent-linux" "$FAKE_REPO/lab" "$FAKE_REPO/crates/ebpf-probes/ebpf" "$FAKE_CARGO_HOME/bin" "$OBJECTS" "$HARNESS/mode"
+    cp "$FILE_BUILD" "$FAKE_REPO/deploy/agent-linux/build.sh"
+    cp "$REPO_DIR/lab/ebpf-no-panic.sh" "$FAKE_REPO/lab/ebpf-no-panic.sh"
+    printf '[package]\nname = "ebpf-probes-kernel"\nlicense = "MIT OR GPL-2.0-only"\n' >"$FAKE_REPO/crates/ebpf-probes/ebpf/Cargo.toml"
+    cat >"$FAKE_REPO/lab/ebpf-build.sh" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+H="$(dirname "$(dirname "$(realpath "$0")")")"
+H="$(dirname "$H")"
+mkdir -p "$2/bpfel-unknown-none/release"
+cp "$H/object.o" "$2/bpfel-unknown-none/release/ebpf-probes-kernel"
+env >"$H/mode/ebpf-build.env"
+STUB
+    cat >"$FAKE_CARGO_HOME/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+set -euo pipefail
+H="$(dirname "$(dirname "$(dirname "$(realpath "$0")")")")"
+printf '%s\n' "$@" >"$H/mode/cargo.args"
+env >"$H/mode/cargo.env"
+target_dir=""
+while [ $# -gt 0 ]; do
+    if [ "$1" = --target-dir ]; then target_dir="$2"; fi
+    shift
+done
+exe="$target_dir/x86_64-unknown-linux-musl/release/ostyr-agent-linux"
+mkdir -p "$(dirname "$exe")"
+if [ -e "$H/mode/no-symbol" ]; then printf 'plain' >"$exe"; else printf 'run_exec_probe' >"$exe"; fi
+chmod 755 "$exe"
+if [ -e "$H/mode/outside" ]; then exe="$H/planted-binary"; printf 'run_exec_probe planted' >"$exe"; fi
+printf '{"reason":"compiler-artifact","target":{"name":"ostyr-agent-linux","kind":["bin"]},"executable":"%s"}\n' "$exe"
+STUB
+    chmod 755 "$FAKE_REPO/lab/ebpf-build.sh" "$FAKE_CARGO_HOME/bin/cargo" "$FAKE_REPO/deploy/agent-linux/build.sh"
+    ln -s "$HOME/.cargo/bin/rustc" "$FAKE_CARGO_HOME/bin/rustc"
+    make_object good 'Dual MIT/GPL' '' 0
+    make_object panic 'Dual MIT/GPL' '  call void @ebpf_panic_reached()' 0
+    make_object big 'Dual MIT/GPL' '' 1100000
+    make_object agpl 'AGPL-3.0-only' '' 0
+    cp "$OBJECTS/good.o" "$HARNESS/object.o"
+}
+
+run_build() {
+    CARGO_HOME="$FAKE_CARGO_HOME" "$FAKE_REPO/deploy/agent-linux/build.sh" "$@"
+}
+
+with_object() {
+    cp "$OBJECTS/$1.o" "$HARNESS/object.o"
+    shift
+    local status=0
+    "$@" || status=$?
+    cp "$OBJECTS/good.o" "$HARNESS/object.o"
+    return "$status"
+}
+
+with_mode() {
+    local mode="$1"
+    shift
+    : >"$HARNESS/mode/$mode"
+    local status=0
+    "$@" || status=$?
+    rm -f "$HARNESS/mode/$mode"
+    return "$status"
+}
+
+with_env() {
+    local assignment="$1"
+    shift
+    (
+        export "${assignment?}"
+        "$@"
+    )
+}
+
+stage_ok() {
+    local stage="$1"
+    [ "$(stat -c %a "$stage/usr/local/bin/ostyr-agent-linux")" = 755 ] && [ "$(stat -c %a "$stage/usr/lib/ostyr/ebpf/exec.o")" = 644 ] &&
+        (cd "$stage" && sha256sum -c --quiet SHA256SUMS) && cmp -s "$OBJECTS/good.o" "$stage/usr/lib/ostyr/ebpf/exec.o"
+}
+
+cargo_args_hold() {
+    grep -Fxq -- --features "$HARNESS/mode/cargo.args" && grep -Fxq ebpf "$HARNESS/mode/cargo.args" && grep -Fxq -- -p "$HARNESS/mode/cargo.args" &&
+        grep -Fxq agent-linux "$HARNESS/mode/cargo.args" && grep -Fxq -- --locked "$HARNESS/mode/cargo.args" && grep -Fxq -- --target-dir "$HARNESS/mode/cargo.args"
+}
+
+cargo_env_is_clean() {
+    ! grep -Eq '^(CARGO_BUILD_|RUSTFLAGS|RUSTC|CARGO_TARGET|CARGO_PROFILE|CARGO_ENCODED)' "$HARNESS/mode/cargo.env" &&
+        ! grep -Eq '^(CARGO_BUILD_|RUSTFLAGS|RUSTC|CARGO_TARGET|CARGO_PROFILE|CARGO_ENCODED)' "$HARNESS/mode/ebpf-build.env"
+}
+
+planted_not_staged() {
+    ! grep -aq planted "$1/usr/local/bin/ostyr-agent-linux"
+}
+
+planted_config() {
+    local path="$1"
+    mkdir -p "$(dirname "$path")"
+    printf '[build]\ntarget-dir = "/nonexistent"\n' >"$path"
+    local status=0
+    run_build "$HARNESS/stage-config" >"$HARNESS/last.out" 2>&1 || status=$?
+    rm -f "$path"
+    [ "$status" -ne 0 ] && grep -Fq "a cargo config file exists: $path" "$HARNESS/last.out"
+}
+
+relative_stage_resolved_against_caller() {
+    mkdir -p "$HARNESS/caller"
+    (cd "$HARNESS/caller" && run_build rel-stage >"$HARNESS/last.out" 2>&1) && [ -f "$HARNESS/caller/rel-stage/$STAGE_MARKER" ]
+}
+
+stage_refused_in() {
+    local directory="$1"
+    local argument="$2"
+    (cd "$directory" && run_build "$argument" >"$HARNESS/last.out" 2>&1) && return 1
+    grep -Fq 'not empty and is not a previous stage' "$HARNESS/last.out"
+}
+
+prepare_nonempty() {
+    mkdir -p "$HARNESS/nonempty/sub"
+    : >"$HARNESS/nonempty/file"
+}
+
+rebuild_over_previous_stage() {
+    run_build "$HARNESS/stage-prev" >/dev/null 2>&1 && run_build "$HARNESS/stage-prev" >/dev/null 2>&1
+}
+
+install_run() {
+    AGENT_INSTALL_ROOT="$HARNESS/root" "$FILE_INSTALL" "$@"
+}
+
+copy_stage() {
+    rm -rf "$HARNESS/$2"
+    cp -a "$1" "$HARNESS/$2"
+}
+
+install_modes_hold() {
+    local root="$HARNESS/root"
+    [ "$(stat -c '%U:%G %a' "$root/usr/lib/ostyr/ebpf/exec.o")" = 'root:root 644' ] && [ "$(stat -c '%U:%G %a' "$root/usr/local/bin/ostyr-agent-linux")" = 'root:root 755' ] &&
+        [ "$(stat -c '%U:%G %a' "$root/usr/lib/ostyr/ebpf")" = 'root:root 755' ] && cmp -s "$OBJECTS/good.o" "$root/usr/lib/ostyr/ebpf/exec.o"
+}
+
+stage_swap_after_copy() {
+    copy_stage "$HARNESS/stage-good" stage-swap
+    mkdir -p "$HARNESS/stubbin"
+    local real_cp
+    real_cp="$(command -v cp)"
+    printf '#!/usr/bin/env bash\n%s "$@"\nprintf swapped >"%s/usr/lib/ostyr/ebpf/exec.o"\n' "$real_cp" "$HARNESS/stage-swap" >"$HARNESS/stubbin/cp"
+    chmod 755 "$HARNESS/stubbin/cp"
+    PATH="$HARNESS/stubbin:$PATH" install_run "$HARNESS/stage-swap" >/dev/null 2>&1 && cmp -s "$OBJECTS/good.o" "$HARNESS/root/usr/lib/ostyr/ebpf/exec.o"
+}
+
+plant_and_install() {
+    local plant="$1"
+    local stage="$HARNESS/stage-plant"
+    copy_stage "$HARNESS/stage-good" stage-plant
+    "$plant" "$stage"
+    install_run "$stage"
+}
+
+plant_user() { chown 1000:1000 "$1/usr/lib/ostyr/ebpf/exec.o"; }
+plant_group_write() { chmod 0664 "$1/usr/lib/ostyr/ebpf/exec.o"; }
+plant_dir_write() { chmod 0775 "$1/usr/lib"; }
+plant_symlink() { rm "$1/usr/lib/ostyr/ebpf/LICENSE-exec.o"; ln -s /etc/passwd "$1/usr/lib/ostyr/ebpf/LICENSE-exec.o"; }
+plant_fifo() { mkfifo "$1/usr/lib/ostyr/ebpf/fifo"; }
+plant_oversize() { truncate -s 200M "$1/usr/lib/ostyr/ebpf/huge"; }
+plant_hardlink() { ln "$1/usr/lib/ostyr/ebpf/exec.o" "$HARNESS/outside-link"; }
+plant_digest() { printf 'x' >>"$1/usr/lib/ostyr/ebpf/exec.o"; }
+
+parent_writable_refused() {
+    mkdir -p "$HARNESS/loose"
+    chmod 0775 "$HARNESS/loose"
+    cp -a "$HARNESS/stage-good" "$HARNESS/loose/stage"
+    ! install_run "$HARNESS/loose/stage" >"$HARNESS/last.out" 2>&1 && grep -Fq 'is group- or other-writable' "$HARNESS/last.out"
+}
+
+symlink_stage_refused() {
+    ln -sfn "$HARNESS/stage-good" "$HARNESS/stage-link"
+    ! install_run "$HARNESS/stage-link" >"$HARNESS/last.out" 2>&1 && grep -Fq 'is a symbolic link' "$HARNESS/last.out"
+}
+
+make_harness
+expect "build.sh passes shellcheck" shellcheck -S warning "$FILE_BUILD"
+expect "install.sh passes shellcheck" shellcheck -S warning "$FILE_INSTALL"
+expect "build.sh builds a stage" run_build "$HARNESS/stage-good"
+expect "the stage holds the binary 0755, the object 0644 and a matching SHA256SUMS" stage_ok "$HARNESS/stage-good"
+expect "cargo got --locked, --features ebpf, -p agent-linux and a --target-dir" cargo_args_hold
+expect "cargo and lab/ebpf-build.sh ran with no redirection variable" with_env CARGO_BUILD_TARGET_DIR=/nonexistent run_build "$HARNESS/stage-env"
+expect "the environment of cargo and ebpf-build holds no redirection variable" cargo_env_is_clean
+expect "RUSTC_WORKSPACE_WRAPPER and CARGO_BUILD_RUSTFLAGS never reach cargo" with_env RUSTC_WORKSPACE_WRAPPER=/bin/false run_build "$HARNESS/stage-env2"
+expect "a reported executable outside the fresh target directory is refused" refused with_mode outside run_build "$HARNESS/stage-outside"
+expect "the planted binary is not staged" planted_not_staged "$HARNESS/stage-env"
+expect "a binary without the loader symbol is refused" refused with_mode no-symbol run_build "$HARNESS/stage-nosymbol"
+expect "an object naming ebpf_panic_reached is refused" refused with_object panic run_build "$HARNESS/stage-panic"
+expect "an object over 1 MiB is refused naming the size" refused_naming 'over 1048576' with_object big run_build "$HARNESS/stage-big"
+expect "an object with an AGPL license section is refused" refused_naming 'license section' with_object agpl run_build "$HARNESS/stage-agpl"
+expect "a planted CARGO_HOME config.toml is refused by name" planted_config "$FAKE_CARGO_HOME/config.toml"
+expect "a planted CARGO_HOME config is refused by name" planted_config "$FAKE_CARGO_HOME/config"
+expect "a planted checkout .cargo/config.toml is refused by name" planted_config "$FAKE_REPO/.cargo/config.toml"
+expect "a planted ancestor .cargo/config.toml is refused by name" planted_config "$HARNESS/.cargo/config.toml"
+expect "EBPF_LLVM_BIN is refused" refused_naming EBPF_LLVM_BIN with_env EBPF_LLVM_BIN=/nonexistent run_build "$HARNESS/stage-llvm"
+expect "an unpinned EBPF_NIGHTLY is refused" refused_naming EBPF_NIGHTLY with_env EBPF_NIGHTLY=nightly-2020-01-01 run_build "$HARNESS/stage-nightly"
+expect "CARGO_TARGET_DIR is refused" refused_naming CARGO_TARGET_DIR with_env CARGO_TARGET_DIR=/nonexistent run_build "$HARNESS/stage-ctd"
+expect "a relative stage is resolved against the caller's directory" relative_stage_resolved_against_caller
+prepare_nonempty
+expect "build.sh . in a non-empty directory is refused" stage_refused_in "$HARNESS/nonempty" .
+expect "build.sh .. is refused" stage_refused_in "$HARNESS/nonempty/sub" ..
+expect "a previous stage is rebuilt over" rebuild_over_previous_stage
+ln -sfn "$HARNESS/stage-good" "$HARNESS/stage-link"
+expect "a stage that is a symbolic link is refused" refused_naming 'symbolic link' run_build "$HARNESS/stage-link"
+
+expect "install.sh installs the stage root:root with the exact modes" install_run "$HARNESS/stage-good"
+expect "the installed files equal the stage" install_modes_hold
+expect "a stage rewritten right after the copy leaves the installed digests equal to the copy" stage_swap_after_copy
+expect "a user-owned stage entry is refused by name" refused_naming 'not owned by root' plant_and_install plant_user
+expect "a group-writable stage file is refused by name" refused_naming 'group- or other-writable' plant_and_install plant_group_write
+expect "a group-writable stage directory is refused by name" refused_naming 'group- or other-writable' plant_and_install plant_dir_write
+expect "a symbolic link in the stage is refused by name" refused_naming 'symbolic link' plant_and_install plant_symlink
+expect "a FIFO in the stage is refused by name" refused_naming 'not a regular file' plant_and_install plant_fifo
+expect "an oversize file in the stage is refused by name" refused_naming 'larger than' plant_and_install plant_oversize
+expect "a hard-linked stage file is refused by name" refused_naming 'hard link' plant_and_install plant_hardlink
+expect "a stage that does not match its SHA256SUMS is refused" refused_naming 'does not match its SHA256SUMS' plant_and_install plant_digest
+expect "a stage under a group-writable parent is refused" parent_writable_refused
+expect "a stage that is a symbolic link is refused by install.sh" symlink_stage_refused
+expect "install.sh never writes a file with cp" absent '(^|[ ;])cp .*(DEST|OBJECT_DIR|BINARY)' "$FILE_INSTALL"
+
+expect "profile names no cargo command for the agent" absent 'cargo build.*(ostyr-agent-linux|agent-linux)' "$FILE_PROFILE"
+expect "profile builds through deploy/agent-linux/build.sh" grep -Fq 'deploy/agent-linux/build.sh' "$FILE_PROFILE"
+expect "profile installs through install.sh from a root-owned stage" grep -Fq 'sudo bash /run/agent-install.sh /run/agent-stage' "$FILE_PROFILE"
+expect "profile never installs the agent from target/" absent 'install .*bin_dir/ostyr-agent-linux' "$FILE_PROFILE"
+expect "profile enables the exec probe" grep -Eq '^  enabled: true' "$FILE_PROFILE"
+
+if [ "${1:-}" = "--built" ]; then
+    stage="${2:?usage: static-test.sh --built <stage dir>}"
+    expect "stage binary is 0755" test "$(stat -c %a "$stage/usr/local/bin/ostyr-agent-linux")" = 755
+    expect "stage object is 0644" test "$(stat -c %a "$stage/usr/lib/ostyr/ebpf/exec.o")" = 644
+    expect "stage SHA256SUMS verifies" bash -c 'cd "$1" && sha256sum -c --quiet SHA256SUMS' _ "$stage"
+    expect "stage binary holds the loader symbol" grep -aq run_exec_probe "$stage/usr/local/bin/ostyr-agent-linux"
+    expect "stage holds the object licence" grep -q 'MIT OR GPL-2.0-only' "$stage/usr/lib/ostyr/ebpf/LICENSE-exec.o"
+fi
+
+if [ "$failures" -ne 0 ]; then
+    echo "$failures check(s) failed" >&2
+    exit 1
+fi
+echo "all checks passed"
