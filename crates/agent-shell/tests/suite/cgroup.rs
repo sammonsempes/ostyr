@@ -643,6 +643,15 @@ fn release_and_collect(hopper: &mut Hopper, skip_lines: usize) -> Result<Vec<Str
 }
 
 
+pub fn is_running(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| {
+        let zombie = status.lines().any(|line| line.starts_with("State:") && line.contains("Z (zombie)"));
+        let single = status.lines().any(|line| line.trim_end() == "Threads:\t1");
+        !(zombie && single)
+    })
+}
+
+
 fn assert_everything_gone(cgroup: &TestCgroup, hopper: &mut Hopper, seen: &[String]) -> TestResult {
     assert_eq!(cgroup_cleanup(&cgroup.host, &cgroup.plan)?, 0);
     let mut rest = String::new();
@@ -653,12 +662,35 @@ fn assert_everything_gone(cgroup: &TestCgroup, hopper: &mut Hopper, seen: &[Stri
         .chain(seen.iter().map(String::as_str))
         .filter_map(|text| text.trim().parse::<u32>().ok())
         .try_for_each(|pid| {
-            if Path::new(&format!("/proc/{pid}")).exists() {
+            if is_running(pid) {
                 Err(format!("process {pid} survived"))
             } else {
                 Ok(())
             }
         })?;
+    Ok(())
+}
+
+
+const ZOMBIE_POLLS: u32 = 500;
+
+
+const ZOMBIE_POLL_MILLIS: u64 = 20;
+
+
+#[test]
+fn an_unreaped_zombie_is_not_a_running_process() -> TestResult {
+    let mut child = Command::new("true").spawn()?;
+    let pid = child.id();
+    let zombie = (0..ZOMBIE_POLLS).any(|_poll| {
+        std::thread::sleep(Duration::from_millis(ZOMBIE_POLL_MILLIS));
+        std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|status| status.contains("Z (zombie)"))
+    });
+    assert!(zombie);
+    assert!(!is_running(pid));
+    child.wait()?;
+    assert!(!is_running(pid));
+    assert!(is_running(std::process::id()));
     Ok(())
 }
 
