@@ -682,8 +682,10 @@ fn run_service_refuses_a_bad_usage_and_a_failing_stop_source() -> TestResult {
     let arguments = ["/absent/synthetic.yaml".to_owned()];
     let first = run_service(&arguments, broken_stop_source).err().ok_or("accepted")?;
     assert!(first.to_string().contains("no signals"), "{first}");
-    let second = run_service(&arguments, broken_stop_source).err().ok_or("accepted")?;
-    assert!(!second.to_string().is_empty());
+    let started = run_service(&arguments, stop_on_signals).err().ok_or("accepted")?;
+    assert!(!started.to_string().is_empty());
+    let second = run_service(&arguments, stop_on_signals).err().ok_or("accepted")?;
+    assert!(second.to_string().contains("global default"), "{second}");
     Ok(())
 }
 

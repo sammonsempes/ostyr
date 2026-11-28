@@ -11,7 +11,9 @@ use crate::probe::{
 use crate::round::{new_runner, reload_checks, run_round, RoundContext, RoundReport, Runner};
 use crate::samples::{probed_of, record, sample_rows, send_round, Probed, SampleTotals};
 use crate::target::guard_address_nat64;
-use crate::types::{Clock, Connect, Handshake, Ping, Resolve, RootedFetch, SendBatches, Sleep, StartRead, StopSource, WallNanos};
+use crate::types::{
+    Clock, Connect, EarlyReload, Handshake, Ping, ReloadGuard, Resolve, RootedFetch, SendBatches, Sleep, StartRead, StopSource, WallNanos,
+};
 use alerts::error::StoreError;
 use alerts::model::Alert;
 use alerts::pg::pg_executor;
@@ -22,7 +24,7 @@ use core_config::error::ConfigError;
 use core_config::load::load_file;
 use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
-use core_config::watch::watch_files;
+use core_config::watch::{stop_watcher, watch_files};
 use core_pg::connect::connect_with_driver;
 use core_pg::error::PgError;
 use core_pg::migrate::migrate;
@@ -627,9 +629,10 @@ pub fn system_resolve(name: &str, left: Duration, cap: usize) -> std::io::Result
 }
 
 
+/// Registers SIGHUP synchronously: a signal that arrives before the engine exists is queued, not lost.
 #[cfg(unix)]
-pub fn keep_signals(engine: &Arc<ReloadEngine<LiveConfig>>) -> std::io::Result<core_config::signal::SignalGuard> {
-    core_config::signal::reload_on_signals(Arc::clone(engine), &[signal_hook::consts::SIGHUP])
+pub fn early_reload() -> std::io::Result<EarlyReload> {
+    core_config::signal::early_signals()
 }
 
 
@@ -638,8 +641,45 @@ pub struct NoSignals;
 
 
 #[cfg(not(unix))]
-pub fn keep_signals(_engine: &Arc<ReloadEngine<LiveConfig>>) -> std::io::Result<NoSignals> {
+pub fn early_reload() -> std::io::Result<EarlyReload> {
     Ok(NoSignals)
+}
+
+
+#[cfg(unix)]
+pub fn keep_signals(early: EarlyReload, engine: &Arc<ReloadEngine<LiveConfig>>) -> ReloadGuard {
+    core_config::signal::reload_on_stream(early.reload, Arc::clone(engine))
+}
+
+
+#[cfg(not(unix))]
+pub fn keep_signals(_early: EarlyReload, _engine: &Arc<ReloadEngine<LiveConfig>>) -> ReloadGuard {
+    NoSignals
+}
+
+
+/// Joins the reload thread; a reload in flight finishes its audit first. True when it ended cleanly.
+#[cfg(unix)]
+pub fn stop_guard(guard: ReloadGuard) -> bool {
+    core_config::signal::stop_signals(guard)
+}
+
+
+#[cfg(not(unix))]
+pub fn stop_guard(_guard: ReloadGuard) -> bool {
+    true
+}
+
+
+/// Stops the reload sources in the fixed order: the watcher, then the SIGHUP worker, then the gate (a reload in flight is over once it is taken).
+pub fn stop_reloads(stop_watch: Box<dyn FnOnce() + '_>, guard: ReloadGuard, engine: &ReloadEngine<LiveConfig>) -> bool {
+    stop_watch();
+    let joined = stop_guard(guard);
+    drop(engine.gate.lock().unwrap_or_else(PoisonError::into_inner));
+    if !joined {
+        warn!("the reload thread did not end cleanly");
+    }
+    joined
 }
 
 
@@ -688,8 +728,8 @@ pub fn run_service(arguments: &[String], stop_source: StopSource) -> Result<Fini
         [file] => Ok(file),
         _ => Err(USAGE),
     }?;
-    tracing::dispatcher::set_global_default(log_dispatch(BoxMakeWriter::new(std::io::stderr)))?;
     let stop = stop_source()?;
+    tracing::dispatcher::set_global_default(log_dispatch(BoxMakeWriter::new(std::io::stderr)))?;
     start(Path::new(settings_file), MAX_ROUNDS, &stop, &std::thread::sleep)
 }
 
@@ -715,14 +755,30 @@ pub fn start(settings_file: &Path, rounds: usize, stop: &AtomicBool, sleep: &Sle
 
 /// `first_read` is the one start read; the audit path and the start-only baseline both come from it, and a test swaps the file inside it.
 pub fn start_with(first_read: StartRead, settings_file: &Path, control: &RunControl, tools: &ProbeTools) -> Result<Finish, Box<dyn Error>> {
+    let early = early_reload()?;
     let baseline = first_read(settings_file)?;
     let scope = tenant_scope(&baseline.tenant)?;
     let mut runner = new_runner(&scope, &baseline.location)?;
     let log = Arc::new(open_file_log(&baseline.audit_file)?);
     let engine = Arc::new(open_live(settings_file, baseline.clone(), boxed_reload_audit(&log))?);
     let watched = [settings_file.to_path_buf(), baseline.checks_file.clone()];
-    let _watch = watch_files(Arc::clone(&engine), &watched, DEBOUNCE)?;
-    let _signals = keep_signals(&engine)?;
+    let watch = watch_files(Arc::clone(&engine), &watched, DEBOUNCE)?;
+    let guard = keep_signals(early, &engine);
+    let outcome = serve_store(&baseline, &mut runner, &engine, &scope, control, tools);
+    stop_reloads(Box::new(move || stop_watcher(watch)), guard, &engine);
+    outcome
+}
+
+
+/// Connects, migrates and serves the rounds: the part of the start that can fail once the reload sources run.
+pub fn serve_store(
+    baseline: &ServiceSettings,
+    runner: &mut Runner,
+    engine: &ReloadEngine<LiveConfig>,
+    scope: &TenantScope,
+    control: &RunControl,
+    tools: &ProbeTools,
+) -> Result<Finish, Box<dyn Error>> {
     let pg = load_pg_settings(&baseline.pg_settings)?;
     let runtime = Builder::new_current_thread().enable_all().build()?;
     let first = runtime.block_on(open_session(&pg))?;
@@ -733,16 +789,16 @@ pub fn start_with(first_read: StartRead, settings_file: &Path, control: &RunCont
         Duration::from_secs(pg.statement_timeout_secs),
     ))?;
     let session = Mutex::new(Some(first));
-    let store = |alerts: &[Alert]| store_alerts(&runtime, &session, &pg, &scope, alerts);
+    let store = |alerts: &[Alert]| store_alerts(&runtime, &session, &pg, scope, alerts);
     match &baseline.clickhouse_settings {
         Some(_file) => info!("samples enabled"),
         None => info!("samples disabled: no clickhouse_settings"),
     }
     info!("serving");
     Ok(serve_rounds(
-        &mut runner,
-        &engine,
-        &scope,
+        runner,
+        engine,
+        scope,
         &store,
         tools,
         control,
