@@ -284,7 +284,13 @@ fn env_of<'a>(
     load: &'a cloud_cost::types::LoadFn<'a>,
     limits: &'a Limits,
 ) -> FetchEnv<'a> {
-    FetchEnv { http, exec, load, limits }
+    FetchEnv {
+        http,
+        exec,
+        load,
+        limits,
+        stop: &|| false,
+    }
 }
 
 
