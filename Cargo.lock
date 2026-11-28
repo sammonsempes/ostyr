@@ -3774,6 +3774,7 @@ dependencies = [
  "core-config",
  "core-pg",
  "core-redact",
+ "k8s-rbac",
  "log",
  "pg-fake",
  "rcgen",
@@ -3792,6 +3793,15 @@ dependencies = [
  "unicode-general-category",
  "ureq 3.5.1",
  "zeroize",
+]
+
+[[package]]
+name = "k8s-rbac"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
