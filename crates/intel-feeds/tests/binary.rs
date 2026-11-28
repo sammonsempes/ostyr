@@ -39,7 +39,10 @@ const INTERVAL_SECONDS: u64 = 60;
 const AUDIT_LINES: usize = 3;
 
 
-const REQUESTS_PER_ROUND: usize = 16;
+const REQUESTS_PER_ROUND: usize = 19;
+
+
+const COPY_AT: usize = 6;
 
 
 const TAXII_PASSWORD: &str = "TAXIIPW-41d0be66";
@@ -131,7 +134,9 @@ fn read_request(stream: &mut TcpStream) -> io::Result<String> {
 
 
 fn reply_body(request: &str) -> String {
-    if request.contains("settings") {
+    if request.contains("EXISTS") {
+        "0\n".to_owned()
+    } else if request.contains("settings") {
         pins(&[], CHECK_MAX_ROWS)
             .iter()
             .map(|(name, _)| format!("{name}\n"))
@@ -232,6 +237,10 @@ fn a_round_loads_the_feeds_then_a_reload_is_audited_and_sigterm_exits_zero() -> 
     assert!(!running.seen.iter().any(|line| line.contains(PASSWORD)));
     let requests = server.join().map_err(|_| "server panicked")??;
     assert_eq!(requests.len(), REQUESTS_PER_ROUND);
+    assert!(requests.first().is_some_and(|request| request.contains("EXISTS")));
+    let copy = requests.get(COPY_AT).ok_or("no copy")?;
+    assert!(copy.contains("INSERT INTO `d`.`t_v2`") && copy.contains("FROM `d`.`t` FINAL"));
+    assert!(requests.iter().skip(COPY_AT + 1).all(|request| !request.contains("FROM `d`.`t` FINAL")));
     let insert = requests.last().ok_or("no request")?;
     assert!(insert.contains("192.0.2.1") && insert.contains("\"tenant\":\"tenant-a\""));
     let (head, body) = insert.split_once("\r\n\r\n").ok_or("no head")?;

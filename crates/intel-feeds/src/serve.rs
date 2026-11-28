@@ -4,7 +4,7 @@ use crate::budget::{read_stored, Stored};
 use crate::config::{feeds_loader, feeds_state, feeds_subscriber, validate_feeds, ClickhouseConfig, FeedConfig, FeedsError, FeedsFile};
 use crate::error::TaxiiError;
 use crate::limits::{MAX_INTERVAL_SECONDS, MAX_ROUNDS, MIN_INTERVAL_SECONDS, ROUND_CAP_EXIT_CODE};
-use crate::load::{load_iocs, LoadError, LoadOutcome};
+use crate::load::{load_iocs, migrate_legacy, LoadError, LoadOutcome};
 use crate::model::Ioc;
 use crate::read::ReadError;
 use crate::round::{run_round, RoundHooks};
@@ -72,6 +72,8 @@ pub enum ServiceError {
     NoClickhouse,
     #[error("a signal handler could not be installed")]
     Signals(#[from] io::Error),
+    #[error("the legacy rows could not be copied: {0}")]
+    Migrate(#[source] LoadError),
 }
 
 
@@ -221,6 +223,15 @@ pub fn open_service(args: &[String]) -> Result<Service, ServiceError> {
 }
 
 
+/// The start step: the legacy table's live rows are copied into the per-feed table before the first round; a refusal stops the start.
+pub fn migrate_start(engine: &ReloadEngine<FeedsFile>) -> Result<(), ServiceError> {
+    let config = current_config(engine);
+    let clickhouse = config.clickhouse.as_ref().ok_or(ServiceError::NoClickhouse)?;
+    let started = Instant::now();
+    migrate_legacy(clickhouse, &|| started.elapsed()).map_err(ServiceError::Migrate)
+}
+
+
 /// What is left of the interval after a round that began at `started`; a clock that went back waits the whole interval.
 pub fn left_of(interval: Duration, started: OffsetDateTime, finished: OffsetDateTime) -> Duration {
     interval.saturating_sub(Duration::from_secs((finished - started).whole_seconds().max(0).unsigned_abs()))
@@ -365,6 +376,7 @@ pub fn run_main(args: &[String]) -> Result<LoopEnd, ServiceError> {
     let hangup = Signals::new([SIGHUP])?;
     let (wait, _stop_guard) = signal_waiter(&STOP_SIGNALS)?;
     let service = open_service(args)?;
+    migrate_start(&service.engine)?;
     let base = service.settings.feeds_file.parent().map_or_else(PathBuf::new, Path::to_path_buf);
     let open = move |path: &Path| open_file(&base.join(path));
     let reload_thread = reload_from(hangup, Arc::clone(&service.engine));

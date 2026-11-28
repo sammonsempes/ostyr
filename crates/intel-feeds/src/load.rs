@@ -3,7 +3,8 @@ use crate::error::pg_category;
 use crate::files::read_trusted;
 use crate::model::Ioc;
 use crate::store::{
-    checked_column_ddl, dictionary_ddl, insert_plan, insert_statement, quote_identifier, settings_for, table_ddl, tlp_column_ddl, Batch, StoreError,
+    checked_column_ddl, dictionary_ddl, drop_statement, exists_statement, feed_table_ddl, insert_plan, insert_statement, migrate_statement,
+    quote_identifier, settings_for, table_ddl, tlp_column_ddl, Batch, StoreError,
 };
 use core_pg::error::PgError;
 use core_pg::password::read_password;
@@ -11,10 +12,12 @@ use serde::Serialize;
 use siem_ingest::clickhouse::{classify_reply, classify_transport, exception_code, new_agent, KEY_HEADER, MAX_CA_BYTES, USER_HEADER};
 use siem_ingest::error::{InsertClass, InsertError};
 use siem_ingest::settings::is_loopback_http;
+use std::io::Read;
 use std::str::Utf8Error;
 use std::time::Duration;
 use thiserror::Error;
 use time::OffsetDateTime;
+use tracing::warn;
 use ureq::Agent;
 
 
@@ -34,6 +37,8 @@ pub enum LoadError {
     Statement(#[from] StoreError),
     #[error("schema statement refused: {0:?}")]
     Schema(InsertClass),
+    #[error("the per-feed table existence check gave no usable answer")]
+    ExistsReply,
 }
 
 
@@ -129,13 +134,11 @@ pub fn post(
 }
 
 
-/// Database and table `IF NOT EXISTS`, the TLP and checked columns `ADD COLUMN IF NOT EXISTS`, the dictionary `CREATE OR REPLACE` (NOT_LOADED until its first lookup).
+/// Database and per-feed table `IF NOT EXISTS`, the dictionary `CREATE OR REPLACE` (NOT_LOADED until its first lookup).
 pub fn schema_statements(config: &ClickhouseConfig) -> Result<Vec<String>, StoreError> {
     Ok(vec![
         format!("CREATE DATABASE IF NOT EXISTS {}", quote_identifier(&config.database)?),
-        table_ddl(&config.database, &config.table)?,
-        tlp_column_ddl(&config.database, &config.table)?,
-        checked_column_ddl(&config.database, &config.table)?,
+        feed_table_ddl(&config.database, &config.table)?,
         dictionary_ddl(
             &config.database,
             &config.table,
@@ -147,12 +150,116 @@ pub fn schema_statements(config: &ClickhouseConfig) -> Result<Vec<String>, Store
 }
 
 
-/// Runs the four statements in order and stops at the first refusal.
-pub fn ensure_schema(agent: &Agent, config: &ClickhouseConfig, password: &str, elapsed: &dyn Fn() -> Duration) -> Result<(), LoadError> {
+/// The start step before the copy: the legacy table `IF NOT EXISTS` with its columns (so the copy has a source on a new deployment), then the per-feed table.
+pub fn prepare_statements(config: &ClickhouseConfig) -> Result<Vec<String>, StoreError> {
+    Ok(vec![
+        format!("CREATE DATABASE IF NOT EXISTS {}", quote_identifier(&config.database)?),
+        table_ddl(&config.database, &config.table)?,
+        tlp_column_ddl(&config.database, &config.table)?,
+        checked_column_ddl(&config.database, &config.table)?,
+        feed_table_ddl(&config.database, &config.table)?,
+    ])
+}
+
+
+/// Runs the statements in order and stops at the first refusal.
+pub fn run_statements(
+    agent: &Agent,
+    config: &ClickhouseConfig,
+    password: &str,
+    statements: Vec<String>,
+    elapsed: &dyn Fn() -> Duration,
+) -> Result<(), LoadError> {
     let budget = Duration::from_millis(config.timeout_ms);
-    schema_statements(config)?.into_iter().try_for_each(|statement| {
+    statements.into_iter().try_for_each(|statement| {
         post(agent, config, password, None, statement, budget.saturating_sub(elapsed())).map_or(Ok(()), |class| Err(LoadError::Schema(class)))
     })
+}
+
+
+/// Runs the schema statements in order and stops at the first refusal.
+pub fn ensure_schema(agent: &Agent, config: &ClickhouseConfig, password: &str, elapsed: &dyn Fn() -> Duration) -> Result<(), LoadError> {
+    run_statements(agent, config, password, schema_statements(config)?, elapsed)
+}
+
+
+/// The most bytes read from the existence answer (`1` or `0` and a line end).
+pub const EXISTS_REPLY_BYTES: u64 = 16;
+
+
+/// Reads whether the per-feed table exists under what is left of the deadline; anything but `1` or `0` is `ExistsReply`.
+pub fn table_exists(agent: &Agent, config: &ClickhouseConfig, password: &str, remaining: Duration) -> Result<bool, LoadError> {
+    if remaining.is_zero() {
+        Err(LoadError::Schema(InsertClass::Timeout))
+    } else {
+        let statement = exists_statement(&config.database, &config.table)?;
+        let response = agent
+            .post(&config.url)
+            .header(USER_HEADER, &config.user)
+            .header(KEY_HEADER, password)
+            .query("query", &statement)
+            .config()
+            .timeout_global(Some(remaining))
+            .http_status_as_error(false)
+            .build()
+            .send(String::new())
+            .map_err(|error| LoadError::Schema(classify_transport(&error)))?;
+        if let Some(class) = classify_reply(response.status(), exception_code(response.headers())) {
+            Err(LoadError::Schema(class))
+        } else {
+            let mut answer = String::new();
+            response
+                .into_body()
+                .into_reader()
+                .take(EXISTS_REPLY_BYTES)
+                .read_to_string(&mut answer)
+                .map_err(|_| LoadError::ExistsReply)?;
+            match answer.trim() {
+                "1" => Ok(true),
+                "0" => Ok(false),
+                _ => Err(LoadError::ExistsReply),
+            }
+        }
+    }
+}
+
+
+/// Copies the legacy live rows; when the copy fails the per-feed table is dropped under a whole deadline of its own (a logged failure of the drop never hides the copy's), so the next start copies again.
+pub fn copy_legacy(agent: &Agent, config: &ClickhouseConfig, password: &str, elapsed: &dyn Fn() -> Duration) -> Result<(), LoadError> {
+    let copied = run_statements(
+        agent,
+        config,
+        password,
+        vec![migrate_statement(&config.database, &config.table)?],
+        elapsed,
+    );
+    if copied.is_err() {
+        let dropped = run_statements(agent, config, password, vec![drop_statement(&config.database, &config.table)?], &|| {
+            Duration::ZERO
+        });
+        if let Err(failure) = dropped {
+            let reason = failure.to_string();
+            warn!(reason, "intel start: the partly copied per-feed table could not be dropped");
+        }
+    }
+    copied
+}
+
+
+/// The start step, once per start: the per-feed table's existence is read first, then the tables are created, then the legacy live rows are copied only when the per-feed table did not exist before this start (a purged table stays purged); a refusal stops the service.
+pub fn migrate_legacy(config: &ClickhouseConfig, elapsed: &dyn Fn() -> Duration) -> Result<(), LoadError> {
+    validate_clickhouse(config)?;
+    let password = read_password(&config.password_file).map_err(LoadError::Password)?;
+    let key = std::str::from_utf8(&password).map_err(LoadError::PasswordEncoding)?;
+    let agent = agent_for(config)?;
+    let budget = Duration::from_millis(config.timeout_ms);
+    let existed = table_exists(&agent, config, key, budget.saturating_sub(elapsed()))?;
+    run_statements(&agent, config, key, prepare_statements(config)?, elapsed)?;
+    if existed {
+        Ok(())
+    } else {
+        copy_legacy(&agent, config, key, elapsed)
+    }
 }
 
 

@@ -1,10 +1,11 @@
 use crate::canon::canonicalise;
 use crate::config::FeedConfig;
 use crate::limits::{DEFAULT_TTL_SECONDS, MAX_BATCH_BYTES, MAX_IDENTIFIER_BYTES, MAX_LOGGED_FEED_NAMES, MAX_READ_ROWS, MAX_ROWS_PER_BATCH};
-use crate::model::Ioc;
-use crate::types::TtlDefaults;
+use crate::model::{Ioc, Source, Tlp};
+use crate::types::{IocKey, TtlDefaults};
 use serde_json::json;
 use siem_ingest::reader_profile::pin_clause;
+use std::collections::BTreeMap;
 use thiserror::Error;
 use time::{Duration, OffsetDateTime};
 use tracing::warn;
@@ -103,6 +104,93 @@ pub fn qualified(database: &str, table: &str) -> Result<String, StoreError> {
 }
 
 
+/// The fixed suffix of the per-feed table: the configured name is the legacy table, never written again.
+pub const TABLE_SUFFIX: &str = "_v2";
+
+
+/// The per-feed table (one row per tenant, type, value and feed): every reader and the writer derive its name here.
+pub fn ioc_table(database: &str, table: &str) -> Result<String, StoreError> {
+    quote_identifier(table)?;
+    if table.len() + TABLE_SUFFIX.len() > MAX_IDENTIFIER_BYTES {
+        Err(StoreError::Identifier(table.to_owned()))
+    } else {
+        qualified(database, &format!("{table}{TABLE_SUFFIX}"))
+    }
+}
+
+
+/// Orders the rows of one value: the most restrictive first (the rank of a TLP, any text outside the five known values ranking as `red`), ties by the smallest feed name.
+pub const WINNER_KEY: &str = "tuple(4 - multiIf(s.tlp = 'clear', 0, s.tlp = 'green', 1, s.tlp = 'amber', 2, s.tlp = 'amber_strict', 3, 4), s.feed)";
+
+
+/// One published row per value: the most restrictive TLP of every live row (`checked` or not), published only when a row is `checked`.
+pub const MERGED_COLUMNS: &str =
+    "argMin(s.feed, {key}) AS `feed`, argMin(s.feed_version, {key}) AS `feed_version`, max(s.confidence) AS `confidence`, \
+     argMin(s.tlp, {key}) AS `tlp`, min(s.first_seen) AS `first_seen`, max(s.last_seen) AS `last_seen`, max(s.expires_at) AS `expires_at`";
+
+
+pub const PUBLISHED: &str = "HAVING max(s.checked) = 1";
+
+
+pub fn merged_columns() -> String {
+    MERGED_COLUMNS.replace("{key}", WINNER_KEY)
+}
+
+
+/// The per-feed table: one row per tenant, type, value and feed, replaced by the version of the load round.
+pub fn feed_table_ddl(database: &str, table: &str) -> Result<String, StoreError> {
+    let target = ioc_table(database, table)?;
+    Ok(format!(
+        "CREATE TABLE IF NOT EXISTS {target} (\n    \
+         `tenant` String,\n    \
+         `ioc_type` LowCardinality(String),\n    \
+         `value` String,\n    \
+         `feed` String,\n    \
+         `feed_version` String,\n    \
+         `confidence` UInt8,\n    \
+         `tlp` LowCardinality(String),\n    \
+         `first_seen` DateTime('UTC'),\n    \
+         `last_seen` DateTime('UTC'),\n    \
+         `expires_at` DateTime('UTC'),\n    \
+         `version` UInt32,\n    \
+         `checked` UInt8 DEFAULT 0\n\
+         )\n\
+         ENGINE = ReplacingMergeTree(`version`)\n\
+         ORDER BY (`tenant`, `ioc_type`, `value`, `feed`)\n\
+         TTL `expires_at` DELETE"
+    ))
+}
+
+
+/// The feed name a legacy row is copied under: the prefix is refused in every feed name, so no feed write can replace such a row.
+pub const LEGACY_FEED_PREFIX: &str = "legacy:";
+
+
+/// The live rows of the legacy table copied into the per-feed table under `legacy:<old feed>`, each keeping its stored merged TLP, `checked` and expiry; the legacy table is left as it is.
+pub fn migrate_statement(database: &str, table: &str) -> Result<String, StoreError> {
+    Ok(format!(
+        "INSERT INTO {target} (`tenant`, `ioc_type`, `value`, `feed`, `feed_version`, `confidence`, `tlp`, `first_seen`, `last_seen`, `expires_at`, \
+         `version`, `checked`) SELECT `tenant`, `ioc_type`, `value`, concat('{LEGACY_FEED_PREFIX}', `feed`), `feed_version`, `confidence`, `tlp`, \
+         `first_seen`, `last_seen`, `expires_at`, `version`, `checked` FROM {legacy} FINAL WHERE `expires_at` > now()",
+        target = ioc_table(database, table)?,
+        legacy = qualified(database, table)?
+    ))
+}
+
+
+/// The read that decides whether the start step copies: only a start that finds no per-feed table copies the legacy rows.
+pub fn exists_statement(database: &str, table: &str) -> Result<String, StoreError> {
+    Ok(format!("EXISTS TABLE {} FORMAT TabSeparated", ioc_table(database, table)?))
+}
+
+
+/// Removes a per-feed table the start step created but could not fill, so the next start copies again.
+pub fn drop_statement(database: &str, table: &str) -> Result<String, StoreError> {
+    Ok(format!("DROP TABLE IF EXISTS {}", ioc_table(database, table)?))
+}
+
+
+/// The legacy table (one row per value, the configured name): created only so the start step can copy its live rows.
 pub fn table_ddl(database: &str, table: &str) -> Result<String, StoreError> {
     let target = qualified(database, table)?;
     Ok(format!(
@@ -145,22 +233,22 @@ pub fn checked_column_ddl(database: &str, table: &str) -> Result<String, StoreEr
 }
 
 
-/// The one `FROM … FINAL WHERE` of the read and of the writer's key query: what the reader counts, the writer counts.
+/// The one `FROM … FINAL WHERE … GROUP BY … HAVING` of the read and of the writer's key query: one group per value, over every live row of the tenant.
 pub fn read_source(database: &str, table: &str) -> Result<String, StoreError> {
     Ok(format!(
-        "FROM {} FINAL WHERE `tenant` = {{tenant:String}} AND `ioc_type` IN ('domain', 'ipv4', 'ipv6', 'cidr') \
-         AND `checked` = 1 AND `expires_at` > toDateTime({{now:UInt32}})",
-        qualified(database, table)?
+        "FROM {} AS s FINAL WHERE s.`tenant` = {{tenant:String}} AND s.`ioc_type` IN ('domain', 'ipv4', 'ipv6', 'cidr') \
+         AND s.`expires_at` > toDateTime({{now:UInt32}}) GROUP BY s.`ioc_type`, s.`value` {PUBLISHED}",
+        ioc_table(database, table)?
     ))
 }
 
 
-/// One tenant's live network and domain IOCs, one more than the cap so the reader can tell a truncated list from a full one; the pins are in its `SETTINGS` clause.
+/// One tenant's live network and domain values, one row each, one more than the cap so the reader can tell a truncated list from a full one; the pins are in its `SETTINGS` clause.
 pub fn read_statement(database: &str, table: &str) -> Result<String, StoreError> {
     let pins = pin_clause(&[], MAX_READ_ROWS as u64 + 1);
     Ok(format!(
-        "SELECT `ioc_type`, `value`, `feed`, `feed_version`, `confidence`, `tlp`, `first_seen`, `last_seen`, `expires_at` \
-         {} ORDER BY `ioc_type`, `value` LIMIT {{limit:UInt64}}{pins} FORMAT JSONEachRow",
+        "SELECT s.`ioc_type` AS `ioc_type`, s.`value` AS `value`, {} {} ORDER BY `ioc_type`, `value` LIMIT {{limit:UInt64}}{pins} FORMAT JSONEachRow",
+        merged_columns(),
         read_source(database, table)?
     ))
 }
@@ -170,7 +258,7 @@ pub fn read_statement(database: &str, table: &str) -> Result<String, StoreError>
 pub fn keys_statement(database: &str, table: &str) -> Result<String, StoreError> {
     let pins = pin_clause(&[], MAX_READ_ROWS as u64 + 1);
     Ok(format!(
-        "SELECT `ioc_type`, `value` {} LIMIT {{limit:UInt64}}{pins} FORMAT JSONEachRow",
+        "SELECT s.`ioc_type` AS `ioc_type`, s.`value` AS `value` {} LIMIT {{limit:UInt64}}{pins} FORMAT JSONEachRow",
         read_source(database, table)?
     ))
 }
@@ -182,7 +270,7 @@ pub fn count_statement(database: &str, table: &str) -> Result<String, StoreError
     Ok(format!(
         "SELECT toUInt32(count()) AS `live` FROM {} FINAL WHERE `tenant` = {{tenant:String}} AND `expires_at` > toDateTime({{now:UInt32}}) \
          LIMIT {{limit:UInt64}}{pins} FORMAT JSONEachRow",
-        qualified(database, table)?
+        ioc_table(database, table)?
     ))
 }
 
@@ -193,17 +281,18 @@ pub fn top_statement(database: &str, table: &str) -> Result<String, StoreError> 
     Ok(format!(
         "SELECT `feed`, toUInt32(count()) AS `live` FROM {} FINAL WHERE `tenant` = {{tenant:String}} AND `expires_at` > toDateTime({{now:UInt32}}) \
          GROUP BY `feed` ORDER BY `live` DESC, `feed` LIMIT {MAX_LOGGED_FEED_NAMES}{pins} FORMAT JSONEachRow",
-        qualified(database, table)?
+        ioc_table(database, table)?
     ))
 }
 
 
-/// The bytes the read reply would hold for the same rows: the JSON size of the three strings plus a fixed overhead per row, clamped to a `UInt32`.
+/// The bytes the read reply would hold for the same values: the JSON size of the value plus the widest feed and version among its rows plus a fixed overhead per row, clamped to a `UInt32`.
 pub fn bytes_statement(database: &str, table: &str) -> Result<String, StoreError> {
     let pins = pin_clause(&[], COUNT_ROWS);
     Ok(format!(
-        "SELECT toUInt32(least(sum(length(toJSONString(`value`)) + length(toJSONString(`feed`)) + length(toJSONString(`feed_version`)) \
-         + {ROW_OVERHEAD}), {BYTES_CLAMP})) AS `bytes` {} LIMIT {{limit:UInt64}}{pins} FORMAT JSONEachRow",
+        "SELECT toUInt32(least(sum(length(toJSONString(`value`)) + `feed_bytes` + `version_bytes` + {ROW_OVERHEAD}), {BYTES_CLAMP})) AS `bytes` FROM \
+         (SELECT s.`value` AS `value`, max(length(toJSONString(s.`feed`))) AS `feed_bytes`, max(length(toJSONString(s.`feed_version`))) AS `version_bytes` \
+         {}) LIMIT {{limit:UInt64}}{pins} FORMAT JSONEachRow",
         read_source(database, table)?
     ))
 }
@@ -237,9 +326,10 @@ pub fn replacement_bytes(feed: &str, version: &str) -> u64 {
 
 /// The dictionary reads the whole table as `user`, a loopback no-password identity over the secure native `port`: no credential is in the DDL text.
 pub fn dictionary_ddl(database: &str, table: &str, dictionary: &str, user: &str, port: u16) -> Result<String, StoreError> {
-    let source = qualified(database, table)?;
+    let source = ioc_table(database, table)?;
     quote_identifier(user)?;
     let target = qualified(database, dictionary)?;
+    let merged = merged_columns().replace('\'', "\\'");
     Ok(format!(
         "CREATE OR REPLACE DICTIONARY {target} (\n    \
          `prefix` String,\n    \
@@ -254,8 +344,9 @@ pub fn dictionary_ddl(database: &str, table: &str, dictionary: &str, user: &str,
          `expires_at` DateTime('UTC')\n\
          )\n\
          PRIMARY KEY `prefix`\n\
-         SOURCE(CLICKHOUSE(USER '{user}' HOST '127.0.0.1' PORT {port} SECURE 1 QUERY 'SELECT `value` AS `prefix`, `tenant`, `value` AS `indicator`, `tlp`, `feed`, `feed_version`, `confidence`, `first_seen`, `last_seen`, `expires_at` \
-         FROM {source} FINAL WHERE `ioc_type` IN (\\'ipv4\\', \\'ipv6\\', \\'cidr\\') AND `checked` = 1 AND `expires_at` > now()'))\n\
+         SOURCE(CLICKHOUSE(USER '{user}' HOST '127.0.0.1' PORT {port} SECURE 1 QUERY 'SELECT s.`value` AS `prefix`, s.`tenant` AS `tenant`, s.`value` AS `indicator`, {merged} \
+         FROM {source} AS s FINAL WHERE s.`ioc_type` IN (\\'ipv4\\', \\'ipv6\\', \\'cidr\\') AND s.`expires_at` > now() \
+         GROUP BY s.`tenant`, s.`value` {PUBLISHED}'))\n\
          LAYOUT(IP_TRIE)\n\
          LIFETIME(MIN 30 MAX 300)"
     ))
@@ -263,20 +354,15 @@ pub fn dictionary_ddl(database: &str, table: &str, dictionary: &str, user: &str,
 
 
 pub fn insert_statement(database: &str, table: &str) -> Result<String, StoreError> {
-    Ok(format!("INSERT INTO {} FORMAT JSONEachRow", qualified(database, table)?))
+    Ok(format!("INSERT INTO {} FORMAT JSONEachRow", ioc_table(database, table)?))
 }
 
 
-/// The IOC's own expiry, else last-seen plus the feed default, else last-seen plus the fallback; seconds since the epoch.
-pub fn expiry_epoch(ioc: &Ioc, settings: &StoreSettings) -> i64 {
+/// The IOC's own expiry, else last-seen plus the default of the feed that carries the row, else last-seen plus the fallback; seconds since the epoch.
+pub fn expiry_epoch(ioc: &Ioc, feed: &str, settings: &StoreSettings) -> i64 {
     ioc.expires_at.map_or_else(
         || {
-            let ttl = ioc
-                .sources
-                .first()
-                .and_then(|source| settings.feed_ttl_seconds.get(&source.feed))
-                .copied()
-                .unwrap_or(settings.fallback_ttl_seconds);
+            let ttl = settings.feed_ttl_seconds.get(feed).copied().unwrap_or(settings.fallback_ttl_seconds);
             ioc.last_seen
                 .checked_add(Duration::seconds(i64::from(ttl)))
                 .map_or(i64::MAX, OffsetDateTime::unix_timestamp)
@@ -297,30 +383,57 @@ pub fn is_canonical(ioc: &Ioc) -> bool {
 }
 
 
-pub fn row_of(ioc: &Ioc, settings: &StoreSettings, now: OffsetDateTime) -> RowOutcome {
-    let expires = expiry_epoch(ioc, settings);
-    match ioc.sources.first() {
-        _ if !is_canonical(ioc) => RowOutcome::NotCanonical,
-        None => RowOutcome::Unsourced,
-        Some(_) if expires <= now.unix_timestamp() => RowOutcome::Expired,
-        Some(source) => RowOutcome::Kept(
-            json!({
-                "tenant": settings.tenant,
-                "ioc_type": ioc.ioc_type,
-                "value": ioc.value,
-                "feed": source.feed,
-                "feed_version": source.version,
-                "confidence": ioc.confidence,
-                "tlp": ioc.tlp,
-                "first_seen": epoch_u32(ioc.first_seen.unix_timestamp()),
-                "last_seen": epoch_u32(ioc.last_seen.unix_timestamp()),
-                "expires_at": epoch_u32(expires),
-                "version": epoch_u32(ioc.last_seen.unix_timestamp()),
-                "checked": 1,
+/// One row of one feed's record: its own times, expiry, confidence and version, with the TLP the round knew for the value (never less restrictive than the record's).
+pub fn row_line(ioc: &Ioc, source: &Source, tlp: Tlp, expires: i64, settings: &StoreSettings, now: OffsetDateTime) -> String {
+    json!({
+        "tenant": settings.tenant,
+        "ioc_type": ioc.ioc_type,
+        "value": ioc.value,
+        "feed": source.feed,
+        "feed_version": source.version,
+        "confidence": ioc.confidence,
+        "tlp": tlp.max(ioc.tlp),
+        "first_seen": epoch_u32(ioc.first_seen.unix_timestamp()),
+        "last_seen": epoch_u32(ioc.last_seen.unix_timestamp()),
+        "expires_at": epoch_u32(expires),
+        "version": epoch_u32(now.unix_timestamp()),
+        "checked": 1,
+    })
+    .to_string()
+}
+
+
+/// One outcome per source of the record: the rows one feed record writes, each judged by its own feed's expiry.
+pub fn row_of(ioc: &Ioc, tlp: Tlp, settings: &StoreSettings, now: OffsetDateTime) -> Vec<RowOutcome> {
+    if !is_canonical(ioc) {
+        vec![RowOutcome::NotCanonical]
+    } else if ioc.sources.is_empty() {
+        vec![RowOutcome::Unsourced]
+    } else {
+        ioc.sources
+            .iter()
+            .map(|source| {
+                let expires = expiry_epoch(ioc, &source.feed, settings);
+                if source.feed.starts_with(LEGACY_FEED_PREFIX) {
+                    RowOutcome::Unsourced
+                } else if expires <= now.unix_timestamp() {
+                    RowOutcome::Expired
+                } else {
+                    RowOutcome::Kept(row_line(ioc, source, tlp, expires, settings, now))
+                }
             })
-            .to_string(),
-        ),
+            .collect()
     }
+}
+
+
+/// The most restrictive TLP the round holds for each value, over every record of every feed.
+pub fn round_tlps(iocs: &[Ioc]) -> BTreeMap<IocKey, Tlp> {
+    iocs.iter().fold(BTreeMap::new(), |mut known, ioc| {
+        let slot = known.entry((ioc.ioc_type, ioc.value.clone())).or_insert(ioc.tlp);
+        *slot = (*slot).max(ioc.tlp);
+        known
+    })
 }
 
 
@@ -346,14 +459,18 @@ pub fn push_line(plan: &mut InsertPlan, line: &str) {
 }
 
 
-/// Past expiries are dropped and logged once for the whole call.
+/// `iocs` are the feed records of the round (one per feed and value): each writes one row per source, and every row carries the most restrictive TLP of its value in the round. Past expiries are dropped and logged once for the whole call.
 pub fn insert_plan(iocs: &[Ioc], settings: &StoreSettings, now: OffsetDateTime) -> InsertPlan {
     let mut plan = InsertPlan::default();
-    iocs.iter().for_each(|ioc| match row_of(ioc, settings, now) {
-        RowOutcome::Kept(line) => push_line(&mut plan, &line),
-        RowOutcome::Expired => plan.expired += 1,
-        RowOutcome::Unsourced => plan.unsourced += 1,
-        RowOutcome::NotCanonical => plan.not_canonical += 1,
+    let tlps = round_tlps(iocs);
+    iocs.iter().for_each(|ioc| {
+        let tlp = tlps.get(&(ioc.ioc_type, ioc.value.clone())).copied().unwrap_or(ioc.tlp);
+        row_of(ioc, tlp, settings, now).into_iter().for_each(|outcome| match outcome {
+            RowOutcome::Kept(line) => push_line(&mut plan, &line),
+            RowOutcome::Expired => plan.expired += 1,
+            RowOutcome::Unsourced => plan.unsourced += 1,
+            RowOutcome::NotCanonical => plan.not_canonical += 1,
+        });
     });
     let left_out = (plan.expired, plan.unsourced, plan.oversized, plan.not_canonical);
     if left_out.0 + left_out.1 + left_out.2 + left_out.3 > 0 {

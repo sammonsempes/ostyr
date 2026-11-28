@@ -105,6 +105,15 @@ pub struct FeedSummary {
 }
 
 
+/// What a round has merged so far: one IOC per value (the budget and the exports), every feed's own record (what the writer stores) and the TLP of each value a left-out feed carried (it restricts, it is never stored).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Merged {
+    pub index: BTreeMap<(IocType, String), Ioc>,
+    pub records: Vec<Ioc>,
+    pub held: BTreeMap<(IocType, String), Tlp>,
+}
+
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Collector {
     pub iocs: Vec<Ioc>,
