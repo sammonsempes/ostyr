@@ -33,6 +33,10 @@ pub const MAX_NAMED_SKIPPED: usize = 8;
 pub const REASON_FILES_CUT: &str = "indicator_files_cut";
 
 
+/// Reason stored on a technical control without a value when the indicator directory itself could not be opened.
+pub const REASON_DIRECTORY_UNREADABLE: &str = "indicator_directory_unreadable";
+
+
 pub const MAX_DIRECTORY_SCAN: usize = 100_000;
 
 
@@ -147,7 +151,7 @@ pub fn indicator_paths(listed: Vec<std::io::Result<PathBuf>>) -> (Vec<PathBuf>, 
 }
 
 
-/// Files beyond the cap are one warning naming the count and the first names; their controls are marked by `mark_files_cut`.
+/// Files beyond the cap are one warning naming the count and the first names; their controls are marked by `mark_without_value`.
 pub fn warn_files_cut(skipped: &[PathBuf]) {
     if !skipped.is_empty() {
         let count = skipped.len();
@@ -159,7 +163,7 @@ pub fn warn_files_cut(skipped: &[PathBuf]) {
 
 
 /// With files cut, a technical control with no value may be fed by a skipped file: its row carries the reason `indicator_files_cut`.
-pub fn mark_files_cut(report: &mut ComplianceReport, framework: &Framework, values: &[IndicatorValue]) {
+pub fn mark_without_value(report: &mut ComplianceReport, framework: &Framework, values: &[IndicatorValue], reason: &str) {
     report.controls.iter_mut().for_each(|row| {
         let fed = framework
             .controls
@@ -168,7 +172,7 @@ pub fn mark_files_cut(report: &mut ComplianceReport, framework: &Framework, valu
             .and_then(|control| control.indicator.as_ref())
             .map(|indicator| values.iter().any(|value| &value.name == indicator));
         if fed == Some(false) {
-            row.reason = Some(REASON_FILES_CUT.to_owned());
+            row.reason = Some(reason.to_owned());
         }
     });
 }
@@ -293,12 +297,12 @@ pub async fn framework_round(
     exec: Executor<'_, '_>,
     declarations: &Declarations,
     framework: &Framework,
-    (indicators, cut, now): (&[IndicatorValue], bool, OffsetDateTime),
+    (indicators, cut, now): (&[IndicatorValue], Option<&str>, OffsetDateTime),
 ) -> Result<(StoreOutcome, usize, usize), RoundFault> {
     let tenant = declarations.settings.tenant.as_str();
     let mut report = report_of(tenant, framework, (indicators, &declarations.manual), now)?;
-    if cut {
-        mark_files_cut(&mut report, framework, indicators);
+    if let Some(reason) = cut {
+        mark_without_value(&mut report, framework, indicators, reason);
     }
     let previous = previous_digests(exec, tenant, &report.framework).await.unwrap_or_else(|fault| {
         warn!(%fault, "previous report unreadable, every control counts as changed");
@@ -313,20 +317,17 @@ pub async fn framework_round(
 /// Every framework of the snapshot is attempted; each outcome is logged by name and counted, a cap is an error line.
 pub async fn run_round_with(exec: Executor<'_, '_>, declarations: &Declarations, gathered: &Gathered, now: OffsetDateTime) -> RoundSummary {
     let mut summary = RoundSummary::default();
+    let files_cut = gathered.beyond_cap > 0 || gathered.scan_cut || gathered.unreadable > 0;
+    let cut = if gathered.unreadable_directory {
+        Some(REASON_DIRECTORY_UNREADABLE)
+    } else if files_cut {
+        Some(REASON_FILES_CUT)
+    } else {
+        None
+    };
     for framework in &declarations.frameworks {
         let name = framework.framework.as_str();
-        match framework_round(
-            exec,
-            declarations,
-            framework,
-            (
-                &gathered.values,
-                gathered.beyond_cap > 0 || gathered.scan_cut || gathered.unreadable > 0,
-                now,
-            ),
-        )
-        .await
-        {
+        match framework_round(exec, declarations, framework, (&gathered.values, cut, now)).await {
             Ok((outcome, changed, no_evidence)) => {
                 let (label, id) = match outcome {
                     StoreOutcome::Stored { id } => ("stored", id),
