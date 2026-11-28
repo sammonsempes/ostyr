@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use stub::serve;
 use tempfile::{tempdir, TempDir};
+use traces_ingest::budget::{Context, SpanBudget};
 use traces_ingest::model::Limits;
 use traces_ingest::receive::{
     error_text, receive_export, Reply, STATUS_BAD_REQUEST, STATUS_INTERNAL, STATUS_OK, STATUS_TOO_LARGE, STATUS_UNAUTHORIZED, STATUS_UNAVAILABLE,
@@ -169,8 +170,24 @@ fn spans(count: u8) -> Vec<u8> {
 }
 
 
+fn context<'a>(sampling: &'a Sampling, budget: &'a SpanBudget) -> Context<'a> {
+    Context {
+        sampling,
+        budget,
+        now_nanos: NOW,
+        monotonic: &|| Duration::ZERO,
+    }
+}
+
+
+fn exchange(settings: &TracesSettings, bytes: &[u8], sampling: &Sampling, admitted: &dyn Fn() -> bool) -> Reply {
+    let budget = SpanBudget::default();
+    receive_export(settings, bytes, "acme", &context(sampling, &budget), admitted, &|| Duration::ZERO)
+}
+
+
 fn go(rig: &Rig, bytes: &[u8], admitted: &dyn Fn() -> bool) -> Reply {
-    receive_export(&rig.settings, &Sampling::default(), bytes, "acme", admitted, NOW, &|| Duration::ZERO)
+    exchange(&rig.settings, bytes, &Sampling::default(), admitted)
 }
 
 
@@ -219,7 +236,7 @@ fn dropped_spans_are_rejected_and_sampled_out_spans_are_not() -> TestResult {
         default_ratio: NO_SAMPLING,
         ..Sampling::default()
     };
-    let sampled = receive_export(&rig.settings, &none, &spans(PAIR), "acme", &|| true, NOW, &|| Duration::ZERO);
+    let sampled = exchange(&rig.settings, &spans(PAIR), &none, &|| true);
     assert_eq!(sampled.status, STATUS_OK);
     assert_eq!(Response::decode(sampled.body.as_slice())?.partial_success, None);
     assert!(untouched(&rig.listener)?);
@@ -273,7 +290,7 @@ fn a_sender_removed_before_the_first_batch_is_401_and_nothing_is_sent() -> TestR
         timeout_ms: SHORT_TIMEOUT_MS,
         ..rig.settings.clone()
     };
-    let reply = receive_export(&quick, &Sampling::default(), &spans(PAIR), "acme", &|| false, NOW, &|| Duration::ZERO);
+    let reply = exchange(&quick, &spans(PAIR), &Sampling::default(), &|| false);
     assert_eq!(reply.status, STATUS_UNAUTHORIZED);
     assert!(untouched(&rig.listener)?);
     Ok(())
@@ -297,8 +314,7 @@ fn a_sender_removed_between_batches_stops_the_sends_and_counts_the_rest() -> Tes
         &quick,
         &spans(SPAN_COUNT),
         "acme",
-        &Sampling::default(),
-        NOW,
+        &context(&Sampling::default(), &SpanBudget::default()),
         &|| Duration::ZERO,
         &admitted,
     )?;
@@ -321,7 +337,7 @@ fn refusals_are_400_and_a_request_over_the_snapshot_limit_is_413() -> TestResult
         },
         ..rig.settings.clone()
     };
-    let big = receive_export(&lowered, &Sampling::default(), &spans(PAIR), "acme", &|| true, NOW, &|| Duration::ZERO);
+    let big = exchange(&lowered, &spans(PAIR), &Sampling::default(), &|| true);
     assert_eq!(big.status, STATUS_TOO_LARGE);
     assert!(untouched(&rig.listener)?);
     Ok(())
@@ -343,13 +359,13 @@ fn a_settings_or_sender_failure_is_a_fixed_500_that_names_no_secret() -> TestRes
         },
         ..rig.settings.clone()
     };
-    let encode = receive_export(&zero, &Sampling::default(), &spans(PAIR), "acme", &|| true, NOW, &|| Duration::ZERO);
+    let encode = exchange(&zero, &spans(PAIR), &Sampling::default(), &|| true);
     assert_eq!(encode.status, STATUS_INTERNAL);
     let bad_table = TracesSettings {
         table: "a b".to_string(),
         ..rig.settings.clone()
     };
-    let statement = receive_export(&bad_table, &Sampling::default(), &spans(PAIR), "acme", &|| true, NOW, &|| Duration::ZERO);
+    let statement = exchange(&bad_table, &spans(PAIR), &Sampling::default(), &|| true);
     assert_eq!(statement.status, STATUS_INTERNAL);
     Ok(())
 }
@@ -390,8 +406,7 @@ fn the_log_text_is_fixed_for_every_run_error() -> TestResult {
         &rig.settings,
         &spans(PAIR),
         "acme",
-        &Sampling::default(),
-        NOW,
+        &context(&Sampling::default(), &SpanBudget::default()),
         &|| Duration::ZERO,
         &|| true,
     )
@@ -405,5 +420,107 @@ fn the_log_text_is_fixed_for_every_run_error() -> TestResult {
     assert_eq!(error_text(&statement), "the settings are refused");
     let encode = RunError::Encode(metrics_ingest::insert::EncodeError::ZeroBatchRows);
     assert_eq!(error_text(&encode), "the batch limits are refused");
+    Ok(())
+}
+
+
+const BUDGET: u64 = 10;
+
+
+const BUDGET_ROWS: usize = 10;
+
+
+const FLOOD_ROWS: usize = 25;
+
+
+const OVER_BUDGET: i64 = 15;
+
+
+const FLOOD: u8 = 25;
+
+
+const WINDOW_SECONDS: u64 = 60;
+
+
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+
+fn budgeted(rig: &Rig) -> TracesSettings {
+    TracesSettings {
+        limits: Limits {
+            max_spans_per_window: BUDGET,
+            window_seconds: WINDOW_SECONDS,
+            max_batch_rows: WIDE_BATCH,
+            ..Limits::default()
+        },
+        ..rig.settings.clone()
+    }
+}
+
+
+fn at(settings: &TracesSettings, body: &[u8], budget: &SpanBudget, now_nanos: u64) -> Reply {
+    let sampling = Sampling::default();
+    let monotonic = || Duration::from_nanos(now_nanos.saturating_sub(NOW));
+    let context = Context {
+        sampling: &sampling,
+        budget,
+        now_nanos,
+        monotonic: &monotonic,
+    };
+    receive_export(settings, body, "acme", &context, &|| true, &|| Duration::ZERO)
+}
+
+
+fn per_request(seen: &[String]) -> Vec<usize> {
+    seen.iter().map(|request| request.matches("\"span_id\"").count()).collect()
+}
+
+
+#[test]
+fn a_window_budget_of_ten_stores_ten_of_twenty_five_and_the_next_window_admits_again() -> TestResult {
+    let rig = rig(WIDE_BATCH)?;
+    let settings = budgeted(&rig);
+    let budget = SpanBudget::default();
+    let server = serve(rig.listener.try_clone()?, vec![OK, OK]);
+    let first = at(&settings, &spans(FLOOD), &budget, NOW);
+    let (rejected, message) = partial(&first)?;
+    assert_eq!((first.status, rejected), (STATUS_OK, OVER_BUDGET));
+    assert!(
+        message.contains(&format!("rate_limited {OVER_BUDGET}")) && message.contains("not stored 0"),
+        "{message}"
+    );
+    let next = at(&settings, &spans(FLOOD), &budget, NOW + WINDOW_SECONDS * NANOS_PER_SECOND);
+    assert_eq!(partial(&next)?.0, OVER_BUDGET);
+    assert_eq!(per_request(&joined(server)?), vec![BUDGET_ROWS, BUDGET_ROWS]);
+    Ok(())
+}
+
+
+#[test]
+fn a_request_wholly_over_the_budget_sends_nothing_and_is_200_with_every_span_rejected() -> TestResult {
+    let rig = rig(WIDE_BATCH)?;
+    let settings = budgeted(&rig);
+    let budget = SpanBudget::default();
+    let server = serve(rig.listener.try_clone()?, vec![OK]);
+    let first = at(&settings, &spans(BUDGET as u8), &budget, NOW);
+    assert_eq!(Response::decode(first.body.as_slice())?.partial_success, None);
+    let second = at(&settings, &spans(PAIR), &budget, NOW + NANOS_PER_SECOND);
+    assert_eq!(second.status, STATUS_OK);
+    assert_eq!(partial(&second)?.0, i64::from(PAIR));
+    assert_eq!(per_request(&joined(server)?), vec![BUDGET_ROWS]);
+    Ok(())
+}
+
+
+#[test]
+fn the_budget_reads_the_snapshot_limits_of_each_request() -> TestResult {
+    let rig = rig(WIDE_BATCH)?;
+    let budget = SpanBudget::default();
+    let server = serve(rig.listener.try_clone()?, vec![OK, OK]);
+    let tight = at(&budgeted(&rig), &spans(FLOOD), &budget, NOW);
+    assert_eq!(partial(&tight)?.0, OVER_BUDGET);
+    let roomy = at(&rig.settings, &spans(FLOOD), &budget, NOW);
+    assert_eq!(Response::decode(roomy.body.as_slice())?.partial_success, None);
+    assert_eq!(per_request(&joined(server)?), vec![BUDGET_ROWS, FLOOD_ROWS]);
     Ok(())
 }

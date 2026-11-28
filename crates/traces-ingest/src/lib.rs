@@ -1,5 +1,6 @@
 //! Bounded OTLP trace decoding into span rows with file-declared head sampling (spec section 20).
 
+pub mod budget;
 pub mod cli;
 pub mod decode;
 pub mod insert;
