@@ -218,6 +218,7 @@ pub struct FeedLimits {
     pub max_entries: usize,
     pub max_entry_bytes: u64,
     pub max_total_bytes: u64,
+    pub max_inflated_bytes: u64,
     pub max_ratio: u64,
     pub ratio_floor_bytes: u64,
     pub max_retained_items: u64,
@@ -257,6 +258,7 @@ pub struct FeedReport {
 pub struct ScanState {
     pub report: FeedReport,
     pub total: u64,
+    pub inflated: u64,
     pub matched: BTreeSet<String>,
     pub entries: usize,
     pub done: bool,

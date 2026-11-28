@@ -4,8 +4,8 @@ use crate::error::FeedError;
 use crate::limits::{
     CENTRAL_SIGNATURE, DESCRIPTOR_FLAG, DESCRIPTOR_LENGTHS, DESCRIPTOR_SIGNATURE, ENCRYPTED_FLAG, EOCD_SIGNATURE, LOCAL_COMPRESSED_AT,
     LOCAL_EXTRA_AT, LOCAL_FIXED_BYTES, LOCAL_FLAGS_AT, LOCAL_METHOD_AT, LOCAL_NAME_AT, LOCAL_SIGNATURE, LOCAL_UNCOMPRESSED_AT, MAGIC_BYTES,
-    MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_COMPRESSION_RATIO, MAX_ENTRY_BYTES, MAX_LOGGED_NAME_CHARS, MAX_RETAINED_ITEMS, MAX_TOTAL_BYTES,
-    METHOD_DEFLATED, METHOD_STORED, RATIO_FLOOR_BYTES, ZIP64_EOCD_SIGNATURE,
+    MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_COMPRESSION_RATIO, MAX_ENTRY_BYTES, MAX_INFLATED_BYTES, MAX_LOGGED_NAME_CHARS, MAX_RETAINED_ITEMS,
+    MAX_TOTAL_BYTES, METHOD_DEFLATED, METHOD_STORED, RATIO_FLOOR_BYTES, ZIP64_EOCD_SIGNATURE,
 };
 use crate::model::{FeedLimits, FeedReport, FeedSettings, LoadedRecord, LocalHeader, OsvRecord, ScanState};
 use crate::osv::parse_record;
@@ -23,6 +23,7 @@ pub fn default_limits() -> FeedLimits {
         max_entries: MAX_ARCHIVE_ENTRIES,
         max_entry_bytes: MAX_ENTRY_BYTES,
         max_total_bytes: MAX_TOTAL_BYTES,
+        max_inflated_bytes: MAX_INFLATED_BYTES,
         max_ratio: MAX_COMPRESSION_RATIO,
         ratio_floor_bytes: RATIO_FLOOR_BYTES,
         max_retained_items: MAX_RETAINED_ITEMS,
@@ -276,17 +277,19 @@ fn scan_entry(input: &mut &[u8], settings: &FeedSettings, limits: &FeedLimits, m
             name: name.clone(),
             max: limits.max_ratio,
         })?;
-        state.total = state.total.saturating_add(size);
-        (state.total <= limits.max_total_bytes)
+        state.inflated = state.inflated.saturating_add(size);
+        (state.inflated <= limits.max_inflated_bytes)
             .then_some(())
-            .ok_or(FeedError::TotalTooLarge { max: limits.max_total_bytes })?;
+            .ok_or(FeedError::InflatedTooLarge {
+                max: limits.max_inflated_bytes,
+            })?;
         let parsed = String::from_utf8(bytes).ok().and_then(|text| parse_record(&text).ok());
         parsed
             .iter()
             .for_each(|record| note_matched(&mut state.matched, &settings.ecosystems, record));
         match parsed {
             Some(record) => match restrict_to_ecosystems(record, &settings.ecosystems) {
-                Some(selected) => keep_licensed(settings, limits, &mut state.report, selected)?,
+                Some(selected) => keep_licensed(settings, limits, &mut state, selected, size)?,
                 None => state.report.dropped_by_ecosystem += 1,
             },
             None => {
@@ -299,10 +302,15 @@ fn scan_entry(input: &mut &[u8], settings: &FeedSettings, limits: &FeedLimits, m
 }
 
 
-/// Counts the record's retained items after the ecosystem selection, then keeps it when its licence is allowed.
-fn keep_licensed(settings: &FeedSettings, limits: &FeedLimits, report: &mut FeedReport, record: OsvRecord) -> Result<(), FeedError> {
+/// Charges the retained bytes and items after the ecosystem selection, then keeps the record when its licence is allowed.
+fn keep_licensed(settings: &FeedSettings, limits: &FeedLimits, state: &mut ScanState, record: OsvRecord, size: u64) -> Result<(), FeedError> {
+    let report = &mut state.report;
     match licence_of(settings, &record.id).filter(|licence| settings.allowed_licences.contains(licence)) {
         Some(licence) => {
+            state.total = state.total.saturating_add(size);
+            (state.total <= limits.max_total_bytes)
+                .then_some(())
+                .ok_or(FeedError::TotalTooLarge { max: limits.max_total_bytes })?;
             report.retained_items = report.retained_items.saturating_add(retained_items(&record));
             (report.retained_items <= limits.max_retained_items)
                 .then_some(())

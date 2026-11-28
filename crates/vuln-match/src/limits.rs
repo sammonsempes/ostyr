@@ -36,6 +36,14 @@ pub const MAX_ENTRY_BYTES: u64 = MAX_RECORD_BYTES as u64;
 pub const MAX_TOTAL_BYTES: u64 = 335_544_320;
 
 
+/// Inflated bytes of every entry of one archive, retained or not: one entry at a time is alive, so this bounds time, not memory.
+pub const MAX_INFLATED_BYTES: u64 = 1_073_741_824;
+
+
+/// Transient of one entry as a multiple of the entry cap: the inflated buffer moves into the text (`from_utf8`), so it is one copy plus the parsed record; measured about 15.4 MiB for one worst 1 MiB entry.
+pub const ENTRY_TRANSIENT_FACTOR: u64 = 16;
+
+
 pub const MAX_COMPRESSION_RATIO: u64 = 200;
 
 

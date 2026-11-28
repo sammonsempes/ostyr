@@ -52,8 +52,10 @@ pub enum FeedError {
     UnsafeName { name: String },
     #[error("entry {name:?} exceeds {max} uncompressed bytes")]
     EntryTooLarge { name: String, max: u64 },
-    #[error("archive exceeds {max} uncompressed bytes in total")]
+    #[error("archive retains more than {max} uncompressed bytes")]
     TotalTooLarge { max: u64 },
+    #[error("archive inflates to more than {max} bytes in total")]
+    InflatedTooLarge { max: u64 },
     #[error("entry {name:?} exceeds the compression ratio of {max}")]
     RatioExceeded { name: String, max: u64 },
 }
