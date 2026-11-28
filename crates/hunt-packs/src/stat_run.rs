@@ -1,4 +1,4 @@
-use crate::run::{failure_line, fetch_reply, HuntOutcome, ReadRequest, RunError};
+use crate::run::{failure_line, fetch_reply, Entities, HuntOutcome, ReadRequest, RunError};
 use crate::stat_model::{stat_pack, StatHunt, Statistic};
 use crate::types::StatRow;
 use hunt_stats::beacon::beaconing;
@@ -6,7 +6,7 @@ use hunt_stats::model::{BeaconLimits, StackLimits};
 use hunt_stats::stack::rare_keys;
 use metric_alerts::fetch::{FetchSettings, FORMAT_SUFFIX};
 use siem_ingest::reader_profile::pin_clause;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::time::{Duration, Instant};
 use tracing::warn;
@@ -30,17 +30,50 @@ pub fn rows_statement(query: &str, limits: &[(&'static str, String)], max_rows: 
 }
 
 
-/// One `entity<TAB>key` line; TSV escapes tabs and newlines inside a value, so more than one tab is not a row.
+/// The character a TabSeparated escape letter stands for, or none for a sequence ClickHouse does not write.
+pub fn unescaped(letter: char) -> Option<char> {
+    match letter {
+        'b' => Some('\u{8}'),
+        'f' => Some('\u{c}'),
+        'r' => Some('\r'),
+        'n' => Some('\n'),
+        't' => Some('\t'),
+        '0' => Some('\0'),
+        '\'' => Some('\''),
+        '\\' => Some('\\'),
+        _ => None,
+    }
+}
+
+
+/// Decodes exactly the escapes ClickHouse writes in TabSeparated (`\b \f \r \n \t \0 \' \\`); any other backslash sequence or a trailing lone backslash is `BadRows`.
+pub fn unescape_tsv(field: &str) -> Result<String, RunError> {
+    let (decoded, pending) = field.chars().try_fold((String::new(), false), |(mut text, escaped), character| {
+        if escaped {
+            text.push(unescaped(character).ok_or(RunError::BadRows)?);
+            Ok((text, false))
+        } else if character == '\\' {
+            Ok((text, true))
+        } else {
+            text.push(character);
+            Ok((text, false))
+        }
+    })?;
+    (!pending).then_some(decoded).ok_or(RunError::BadRows)
+}
+
+
+/// Decoded, then cut at `MAX_FIELD_CHARS` characters (the cut is always after the decode).
+pub fn field_of(raw: &str) -> Result<String, RunError> {
+    unescape_tsv(raw).map(|text| text.chars().take(MAX_FIELD_CHARS).collect())
+}
+
+
+/// One `entity<TAB>key` line; TSV escapes tabs and newlines inside a value, so more than one raw tab is not a row.
 pub fn parse_line(line: &str) -> Result<StatRow, RunError> {
     let (entity, key) = line.split_once('\t').ok_or(RunError::BadRows)?;
-    (!key.contains('\t'))
-        .then(|| {
-            (
-                entity.chars().take(MAX_FIELD_CHARS).collect(),
-                key.chars().take(MAX_FIELD_CHARS).collect(),
-            )
-        })
-        .ok_or(RunError::BadRows)
+    (!key.contains('\t')).then_some(()).ok_or(RunError::BadRows)?;
+    Ok((field_of(entity)?, field_of(key)?))
 }
 
 
@@ -80,19 +113,37 @@ pub fn timestamps_by_entity(rows: &[StatRow]) -> Result<BTreeMap<&str, Vec<i64>>
 }
 
 
-/// The number of rare keys, or of entities whose events beacon.
-pub fn count_matches(hunt: &StatHunt, rows: &[StatRow]) -> Result<u64, RunError> {
+/// The match count and the matched entity names in alert order, each name once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Matched {
+    pub count: u64,
+    pub names: Vec<String>,
+}
+
+
+/// Rarity: the keys' entities, rarest key first then by name; beaconing: the entities at or above the floor, by name.
+pub fn count_matches(hunt: &StatHunt, rows: &[StatRow]) -> Result<Matched, RunError> {
     let capacity = hunt.max_rows as usize;
     match hunt.statistic {
         Statistic::Rarity { max_entities } => {
             let limits = StackLimits {
                 max_rows: capacity,
                 max_keys: capacity,
-                max_examples: 0,
+                max_examples: max_entities,
             };
-            rare_keys(rows, max_entities, &limits)
-                .map(|report| report.keys.len() as u64)
-                .map_err(RunError::Stats)
+            let report = rare_keys(rows, max_entities, &limits).map_err(RunError::Stats)?;
+            let mut seen = BTreeSet::new();
+            let names = report
+                .keys
+                .iter()
+                .flat_map(|key| key.examples.iter())
+                .filter(|name| seen.insert(name.as_str()))
+                .cloned()
+                .collect();
+            Ok(Matched {
+                count: report.keys.len() as u64,
+                names,
+            })
         }
         Statistic::Beaconing { min_regularity_ppm } => {
             let limits = BeaconLimits {
@@ -100,14 +151,21 @@ pub fn count_matches(hunt: &StatHunt, rows: &[StatRow]) -> Result<u64, RunError>
                 ..BeaconLimits::default()
             };
             let floor = i128::from(min_regularity_ppm);
-            timestamps_by_entity(rows)?
-                .values()
-                .map(|seconds| {
-                    beaconing(seconds, &limits)
-                        .map(|score| u64::from(score.is_some_and(|scored| scored.regularity_ppm >= floor)))
+            let names = timestamps_by_entity(rows)?
+                .into_iter()
+                .map(|(name, seconds)| {
+                    beaconing(&seconds, &limits)
+                        .map(|score| score.is_some_and(|scored| scored.regularity_ppm >= floor).then(|| name.to_owned()))
                         .map_err(RunError::Stats)
                 })
-                .sum()
+                .collect::<Result<Vec<Option<String>>, RunError>>()?
+                .into_iter()
+                .flatten()
+                .collect::<Vec<String>>();
+            Ok(Matched {
+                count: names.len() as u64,
+                names,
+            })
         }
     }
 }
@@ -117,17 +175,22 @@ pub fn count_matches(hunt: &StatHunt, rows: &[StatRow]) -> Result<u64, RunError>
 pub fn outcome_of(hunt: &StatHunt, rows: Option<Vec<StatRow>>) -> Result<HuntOutcome, RunError> {
     match rows {
         Some(found) => {
-            let matches = count_matches(hunt, &found)?;
+            let found_matches = count_matches(hunt, &found)?;
             Ok(HuntOutcome {
-                matches,
-                finding: matches > hunt.max_matches,
+                matches: found_matches.count,
+                finding: found_matches.count > hunt.max_matches,
                 bound: None,
+                entities: Some(Entities {
+                    kind: hunt.entity_kind,
+                    names: found_matches.names,
+                }),
             })
         }
         None => Ok(HuntOutcome {
             matches: u64::from(hunt.max_rows) + 1,
             finding: true,
             bound: Some(u64::from(hunt.max_rows)),
+            entities: None,
         }),
     }
 }

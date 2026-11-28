@@ -1,17 +1,24 @@
 mod types;
 
 
+use alerts::error::StoreError;
+use alerts::model::Alert;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, TenantScope};
+use core_pg::transaction::{BEGIN_SQL, ROLLBACK_SQL};
+use hunt_packs::finding_alerts::Publication;
+use hunt_packs::finding_alerts::{Target, MICROS_PER_SECOND};
+use hunt_packs::model::EntityKind;
 use hunt_packs::model::{Baseline, Cost, HuntPack, Source};
-use hunt_packs::run::{HuntOutcome, RunError};
+use hunt_packs::publish::{publish_window, ADD_SQL, LOCK_SQL, PRUNE_SQL, USED_SQL};
+use hunt_packs::run::{Entities, HuntOutcome, RunError};
 use hunt_packs::schedule::{due_runs, RunWindow, ScheduleError};
 use hunt_packs::store::{last_done, record_done, Param, FINDING_CONFLICT, FINDING_INSERTED, FINDING_REPLAY, FINDING_SQL, GET_SQL, SET_SQL};
 use hunt_packs::tick::{
-    check_limits, never_stopped, tick, Hooks, PackStatus, RunRecord, TickError, TickLimits, DEFAULT_MAX_RUNS_PER_TICK, MAX_CLOCK_SKEW,
-    MAX_RUNS_PER_TICK_CEILING, MAX_TENANTS_CEILING,
+    check_limits, never_stopped, publication_of, tick, Hooks, PackStatus, RunRecord, TickError, TickLimits, DEFAULT_MAX_RUNS_PER_TICK,
+    MAX_CLOCK_SKEW, MAX_RUNS_PER_TICK_CEILING, MAX_TENANTS_CEILING,
 };
-use hunt_packs::types::{RunFn, StoppedFn};
+use hunt_packs::types::{ControlFuture, ExecFuture, InsertFuture, PublishFn, PublishFuture, RunFn, StoppedFn};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::{ready, Ready};
@@ -19,7 +26,7 @@ use std::io::Write;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
 use tracing::Dispatch;
-use types::{Calls, Log, Store, TestResult};
+use types::{Calls, Log, Snapshot, Store, TestResult};
 
 
 const HOUR: i64 = 3_600;
@@ -108,6 +115,7 @@ fn recorder(log: &Log, fails: fn(i64) -> bool) -> impl FnMut(&HuntPack, &str, i6
                 matches: 1,
                 finding: (end / HOUR) % EVEN == 0,
                 bound: None,
+                entities: None,
             })
         }
     }
@@ -124,11 +132,88 @@ fn broken_due(_pack: &HuntPack, _last: Option<i64>, _now: i64, _grace: i64, _max
 }
 
 
-fn hooks<'a>(run: &'a mut RunFn<'a>) -> Hooks<'a> {
+fn hooks<'a>(run: &'a mut RunFn<'a>, publish: &'a mut PublishFn<'a>) -> Hooks<'a> {
     Hooks {
         run,
         due: due_runs,
         stopped: &never_stopped,
+        publish,
+    }
+}
+
+
+/// What a publisher fakes: the failing statement, a flag raised on a statement, a stop flag, a failing alert insert and a failing control statement.
+#[derive(Default)]
+struct Wiring {
+    failing: &'static str,
+    raise: Option<(Rc<Cell<bool>>, &'static str)>,
+    stop: Option<Rc<Cell<bool>>>,
+    insert_error: Option<fn() -> StoreError>,
+    control_failing: &'static str,
+}
+
+
+fn publisher(store: &Store, calls: &Calls) -> impl FnMut(Publication) -> PublishFuture {
+    wired(store, calls, Wiring::default())
+}
+
+
+fn pg_failure() -> StoreError {
+    StoreError::Pg(PgError::LegacyRecords)
+}
+
+
+fn refusal() -> StoreError {
+    StoreError::BadSummary
+}
+
+
+/// The one publish closure of the tick tests: the same `publish_window` as production over the in-memory store, with a snapshot restored on ROLLBACK.
+fn wired(store: &Store, calls: &Calls, wiring: Wiring) -> impl FnMut(Publication) -> PublishFuture {
+    let shared = Rc::clone(store);
+    let counter = Rc::clone(calls);
+    let Wiring {
+        failing,
+        raise,
+        stop,
+        insert_error,
+        control_failing,
+    } = wiring;
+    move |publication| -> PublishFuture {
+        let mut inner = fake_full(&shared, &counter, failing, raise.clone());
+        let writes = Rc::clone(&shared);
+        let boundaries = Rc::clone(&shared);
+        let saved: Snapshot = Rc::new(RefCell::new(None));
+        let stop_flag = stop.clone();
+        Box::pin(async move {
+            let mut exec =
+                move |scope: &TenantScope, sql: &'static str, params: Vec<Param>| -> ExecFuture<'static> { Box::pin(inner(scope, sql, params)) };
+            let mut insert = move |scope: &TenantScope, found: Vec<Alert>| -> InsertFuture<'static> {
+                let tenant = tenant_of(scope).to_owned();
+                let fresh = found
+                    .iter()
+                    .filter(|alert| writes.borrow_mut().insert((tenant.clone(), format!("alert#{}", alert.id)), 1).is_none())
+                    .count();
+                Box::pin(ready(insert_error.map_or(Ok(fresh), |make| Err(make()))))
+            };
+            let mut control = move |sql: &'static str| -> ControlFuture<'static> {
+                let seen = boundaries.borrow().get(&("ctl".to_owned(), sql.to_owned())).copied().unwrap_or(0);
+                boundaries.borrow_mut().insert(("ctl".to_owned(), sql.to_owned()), seen + 1);
+                if sql == BEGIN_SQL {
+                    *saved.borrow_mut() = Some(boundaries.borrow().clone());
+                }
+                if sql == ROLLBACK_SQL {
+                    if let Some(before) = saved.borrow_mut().take() {
+                        let rollbacks = before.get(&("ctl".to_owned(), ROLLBACK_SQL.to_owned())).copied().unwrap_or(0);
+                        *boundaries.borrow_mut() = before;
+                        boundaries.borrow_mut().insert(("ctl".to_owned(), ROLLBACK_SQL.to_owned()), rollbacks + 1);
+                    }
+                }
+                Box::pin(ready(if sql == control_failing { Err(PgError::LegacyRecords) } else { Ok(()) }))
+            };
+            let stopped = move || stop_flag.as_ref().is_some_and(|flag| flag.get());
+            publish_window(&mut exec, &mut insert, &mut control, &stopped, &publication).await
+        })
     }
 }
 
@@ -153,6 +238,16 @@ fn answer(store: &Store, scope: &TenantScope, sql: &'static str, params: &[Param
                 (false, false) => vec![FINDING_CONFLICT],
             })
         }
+        (LOCK_SQL, [Param::Text(_)]) => Ok(vec![1]),
+        (USED_SQL, [Param::Text(finding), Param::Int(day)]) => {
+            Ok(map.get(&(tenant, format!("budget#{finding}#{day}"))).copied().into_iter().collect())
+        }
+        (ADD_SQL, [Param::Text(finding), Param::Int(day), Param::Int(added)]) => {
+            let total = map.entry((tenant, format!("budget#{finding}#{day}"))).or_insert(0);
+            *total += *added;
+            Ok(vec![*total])
+        }
+        (PRUNE_SQL, [Param::Int(_)]) => Ok(vec![0]),
         _ => Err(PgError::InvalidTenant),
     }
 }
@@ -224,6 +319,7 @@ fn call(tenant: &str, pack_id: &str, end: i64) -> (String, String, i64) {
 #[tokio::test]
 async fn first_tick_runs_and_records_only_the_latest_window() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = recorder(&log, never);
     let packs = [pack("p", Source::Clickhouse)];
@@ -233,7 +329,7 @@ async fn first_tick_runs_and_records_only_the_latest_window() -> TestResult {
         H5 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     let first = report.packs.first().ok_or("no entry")?;
@@ -249,6 +345,7 @@ async fn first_tick_runs_and_records_only_the_latest_window() -> TestResult {
 #[tokio::test]
 async fn a_catch_up_runs_every_window_oldest_first() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = recorder(&log, never);
     record_done(&mut exec, "a", "p", H2).await?;
@@ -259,7 +356,7 @@ async fn a_catch_up_runs_every_window_oldest_first() -> TestResult {
         H5 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     let ends: Vec<i64> = report.packs.iter().flat_map(|entry| entry.runs.iter().map(|item| item.end)).collect();
@@ -273,12 +370,21 @@ async fn a_catch_up_runs_every_window_oldest_first() -> TestResult {
 #[tokio::test]
 async fn a_failed_window_is_not_recorded_and_is_retried() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut failing = recorder(&log, at_four);
     record_done(&mut exec, "a", "p", H2).await?;
     let packs = [pack("p", Source::Clickhouse)];
     let limits = TickLimits::default();
-    let report = tick(&tenants(&["a"]), &packs, H5 + SLACK, &limits, &mut exec, &mut hooks(&mut failing)).await?;
+    let report = tick(
+        &tenants(&["a"]),
+        &packs,
+        H5 + SLACK,
+        &limits,
+        &mut exec,
+        &mut hooks(&mut failing, &mut publish),
+    )
+    .await?;
     let first = report.packs.first().ok_or("no entry")?;
     assert!(matches!(first.status, PackStatus::RunFailed(_)));
     assert_eq!(first.runs.len(), 1);
@@ -287,7 +393,15 @@ async fn a_failed_window_is_not_recorded_and_is_retried() -> TestResult {
     assert_eq!(stored(&store, "a", "p"), Some(H3));
     log.borrow_mut().clear();
     let mut healthy = recorder(&log, never);
-    let again = tick(&tenants(&["a"]), &packs, H5 + SLACK, &limits, &mut exec, &mut hooks(&mut healthy)).await?;
+    let again = tick(
+        &tenants(&["a"]),
+        &packs,
+        H5 + SLACK,
+        &limits,
+        &mut exec,
+        &mut hooks(&mut healthy, &mut publish),
+    )
+    .await?;
     let ends: Vec<i64> = again.packs.iter().flat_map(|entry| entry.runs.iter().map(|item| item.end)).collect();
     assert_eq!(ends, vec![H4, H5]);
     assert_eq!(*log.borrow(), vec![call("a", "p", H4), call("a", "p", H5)]);
@@ -298,6 +412,7 @@ async fn a_failed_window_is_not_recorded_and_is_retried() -> TestResult {
 #[tokio::test]
 async fn a_runner_that_always_fails_moves_no_state() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = recorder(&log, always);
     record_done(&mut exec, "a", "p", H2).await?;
@@ -308,7 +423,7 @@ async fn a_runner_that_always_fails_moves_no_state() -> TestResult {
         H5 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     assert_eq!(*log.borrow(), vec![call("a", "p", H3)]);
@@ -320,6 +435,7 @@ async fn a_runner_that_always_fails_moves_no_state() -> TestResult {
 #[tokio::test]
 async fn a_poisoned_state_runs_nothing_for_that_pack_only() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = recorder(&log, never);
     record_done(&mut exec, "a", "p", YEAR_9999).await?;
@@ -330,7 +446,7 @@ async fn a_poisoned_state_runs_nothing_for_that_pack_only() -> TestResult {
         H5 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     let poisoned = report.packs.first().ok_or("no entry")?;
@@ -347,6 +463,7 @@ async fn a_poisoned_state_runs_nothing_for_that_pack_only() -> TestResult {
 #[tokio::test]
 async fn a_state_inside_the_clock_skew_is_accepted() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = recorder(&log, never);
     record_done(&mut exec, "a", "p", H5).await?;
@@ -357,7 +474,7 @@ async fn a_state_inside_the_clock_skew_is_accepted() -> TestResult {
         H5 - MAX_CLOCK_SKEW,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     assert_eq!(report.packs.first().ok_or("no entry")?.status, PackStatus::Done);
@@ -369,6 +486,7 @@ async fn a_state_inside_the_clock_skew_is_accepted() -> TestResult {
 #[tokio::test]
 async fn a_state_one_second_past_the_clock_skew_is_in_the_future() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = recorder(&log, never);
     record_done(&mut exec, "a", "p", H5).await?;
@@ -379,7 +497,7 @@ async fn a_state_one_second_past_the_clock_skew_is_in_the_future() -> TestResult
         H5 - MAX_CLOCK_SKEW - 1,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     assert_eq!(report.packs.first().ok_or("no entry")?.status, PackStatus::StateInFuture);
@@ -392,13 +510,30 @@ async fn a_state_one_second_past_the_clock_skew_is_in_the_future() -> TestResult
 #[tokio::test]
 async fn a_clock_going_backwards_records_nothing_backwards() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = recorder(&log, never);
     let packs = [pack("p", Source::Clickhouse)];
     let limits = TickLimits::default();
-    tick(&tenants(&["a"]), &packs, H5 + SLACK, &limits, &mut exec, &mut hooks(&mut run)).await?;
+    tick(
+        &tenants(&["a"]),
+        &packs,
+        H5 + SLACK,
+        &limits,
+        &mut exec,
+        &mut hooks(&mut run, &mut publish),
+    )
+    .await?;
     log.borrow_mut().clear();
-    let back = tick(&tenants(&["a"]), &packs, H4 + SLACK, &limits, &mut exec, &mut hooks(&mut run)).await?;
+    let back = tick(
+        &tenants(&["a"]),
+        &packs,
+        H4 + SLACK,
+        &limits,
+        &mut exec,
+        &mut hooks(&mut run, &mut publish),
+    )
+    .await?;
     assert!(back.packs.iter().all(|entry| entry.runs.is_empty()));
     assert!(log.borrow().is_empty());
     assert_eq!(stored(&store, "a", "p"), Some(H5));
@@ -409,6 +544,7 @@ async fn a_clock_going_backwards_records_nothing_backwards() -> TestResult {
 #[tokio::test]
 async fn an_end_after_now_is_refused_and_nothing_is_recorded() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = recorder(&log, never);
     let packs = [pack("p", Source::Clickhouse)];
@@ -416,6 +552,7 @@ async fn an_end_after_now_is_refused_and_nothing_is_recorded() -> TestResult {
         run: &mut run,
         due: future_due,
         stopped: &never_stopped,
+        publish: &mut publish,
     };
     let report = tick(&tenants(&["a"]), &packs, H5, &TickLimits::default(), &mut exec, &mut future).await?;
     let first = report.packs.first().ok_or("no entry")?;
@@ -430,6 +567,7 @@ async fn an_end_after_now_is_refused_and_nothing_is_recorded() -> TestResult {
 #[tokio::test]
 async fn a_schedule_error_stops_the_pack() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = recorder(&log, never);
     let packs = [pack("p", Source::Clickhouse)];
@@ -437,6 +575,7 @@ async fn a_schedule_error_stops_the_pack() -> TestResult {
         run: &mut run,
         due: broken_due,
         stopped: &never_stopped,
+        publish: &mut publish,
     };
     let report = tick(&tenants(&["a"]), &packs, H5, &TickLimits::default(), &mut exec, &mut broken).await?;
     assert!(matches!(report.packs.first().ok_or("no entry")?.status, PackStatus::ScheduleFailed(_)));
@@ -448,6 +587,7 @@ async fn a_schedule_error_stops_the_pack() -> TestResult {
 #[tokio::test]
 async fn the_per_tick_cap_defers_the_rest() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = recorder(&log, never);
     record_done(&mut exec, "a", "p", H2).await?;
@@ -457,7 +597,15 @@ async fn the_per_tick_cap_defers_the_rest() -> TestResult {
         ..TickLimits::default()
     };
     let before = *calls.borrow();
-    let report = tick(&tenants(&["a"]), &packs, H5 + SLACK, &limits, &mut exec, &mut hooks(&mut run)).await?;
+    let report = tick(
+        &tenants(&["a"]),
+        &packs,
+        H5 + SLACK,
+        &limits,
+        &mut exec,
+        &mut hooks(&mut run, &mut publish),
+    )
+    .await?;
     let first = report.packs.first().ok_or("no entry")?;
     let second = report.packs.get(1).ok_or("no second entry")?;
     assert_eq!(first.status, PackStatus::Deferred);
@@ -476,10 +624,19 @@ async fn the_per_tick_cap_defers_the_rest() -> TestResult {
 #[tokio::test]
 async fn packs_run_in_id_order_and_osquery_is_skipped() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = recorder(&log, never);
     let packs = [pack("b", Source::Clickhouse), pack("o", Source::Osquery), pack("a", Source::Clickhouse)];
-    let report = tick(&tenants(&["t"]), &packs, H5, &TickLimits::default(), &mut exec, &mut hooks(&mut run)).await?;
+    let report = tick(
+        &tenants(&["t"]),
+        &packs,
+        H5,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks(&mut run, &mut publish),
+    )
+    .await?;
     let ids: Vec<&str> = report.packs.iter().map(|entry| entry.pack_id.as_str()).collect();
     assert_eq!(ids, vec!["a", "b"]);
     assert_eq!(report.skipped_osquery, 1);
@@ -492,6 +649,7 @@ async fn packs_run_in_id_order_and_osquery_is_skipped() -> TestResult {
 #[tokio::test]
 async fn two_tenants_are_isolated() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = recorder(&log, never);
     record_done(&mut exec, "a", "p", H4).await?;
@@ -502,7 +660,7 @@ async fn two_tenants_are_isolated() -> TestResult {
         H5 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     let for_b = report.packs.get(1).ok_or("no entry for b")?;
@@ -519,6 +677,7 @@ async fn two_tenants_are_isolated() -> TestResult {
 #[tokio::test]
 async fn tenant_floods_and_limits_are_refused_before_any_statement() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = recorder(&log, never);
     let packs = [pack("p", Source::Clickhouse)];
@@ -526,7 +685,15 @@ async fn tenant_floods_and_limits_are_refused_before_any_statement() -> TestResu
         max_tenants: TWO,
         ..TickLimits::default()
     };
-    let flood = tick(&tenants(&["a", "b", "c"]), &packs, H5, &limits, &mut exec, &mut hooks(&mut run)).await;
+    let flood = tick(
+        &tenants(&["a", "b", "c"]),
+        &packs,
+        H5,
+        &limits,
+        &mut exec,
+        &mut hooks(&mut run, &mut publish),
+    )
+    .await;
     let refused = flood.err().ok_or("accepted")?;
     assert!(matches!(refused, TickError::TooManyTenants { count: THREE, max: TWO }));
     assert_eq!(refused.to_string(), "3 tenants, at most 2 per tick");
@@ -559,6 +726,7 @@ async fn tenant_floods_and_limits_are_refused_before_any_statement() -> TestResu
 #[tokio::test]
 async fn bad_tenants_are_refused_once_before_any_statement_and_the_others_run() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = recorder(&log, never);
     let packs = [pack("p", Source::Clickhouse)];
@@ -568,14 +736,22 @@ async fn bad_tenants_are_refused_once_before_any_statement_and_the_others_run() 
         H5,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     assert_eq!(report.refused_tenants, 1);
     assert_eq!(report.packs.len(), TWO);
     assert_eq!(*log.borrow(), vec![call("a", "p", H5), call("b", "p", H5)]);
     assert_eq!(*calls.borrow(), FOUR);
-    let only_bad = tick(&tenants(&["-x"]), &packs, H5, &TickLimits::default(), &mut exec, &mut hooks(&mut run)).await?;
+    let only_bad = tick(
+        &tenants(&["-x"]),
+        &packs,
+        H5,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks(&mut run, &mut publish),
+    )
+    .await?;
     assert_eq!((only_bad.refused_tenants, only_bad.packs.len()), (1, 0));
     assert_eq!(*calls.borrow(), FOUR);
     Ok(())
@@ -586,6 +762,7 @@ async fn bad_tenants_are_refused_once_before_any_statement_and_the_others_run() 
 async fn store_errors_stop_the_pack() -> TestResult {
     let packs = [pack("p", Source::Clickhouse)];
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut run = recorder(&log, never);
     let mut broken_read = fake_failing(&store, &calls, GET_SQL);
     let read = tick(
@@ -594,7 +771,7 @@ async fn store_errors_stop_the_pack() -> TestResult {
         H5,
         &TickLimits::default(),
         &mut broken_read,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     assert!(matches!(read.packs.first().ok_or("no entry")?.status, PackStatus::StoreFailed(_)));
@@ -606,7 +783,7 @@ async fn store_errors_stop_the_pack() -> TestResult {
         H5,
         &TickLimits::default(),
         &mut broken_write,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     let first = write.packs.first().ok_or("no entry")?;
@@ -626,6 +803,7 @@ fn findings_in(store: &Store) -> usize {
 #[tokio::test]
 async fn a_finding_is_stored_and_the_state_advances() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = recorder(&log, never);
     let packs = [pack("p", Source::Clickhouse)];
@@ -635,7 +813,7 @@ async fn a_finding_is_stored_and_the_state_advances() -> TestResult {
         H4 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     assert_eq!(report.findings_failed, 0);
@@ -647,7 +825,7 @@ async fn a_finding_is_stored_and_the_state_advances() -> TestResult {
         H5 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     assert_eq!(quiet.packs.first().ok_or("no entry")?.status, PackStatus::Done);
@@ -659,6 +837,14 @@ async fn a_finding_is_stored_and_the_state_advances() -> TestResult {
 #[tokio::test]
 async fn a_failed_finding_store_keeps_the_state_and_the_window_runs_again() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = wired(
+        &store,
+        &calls,
+        Wiring {
+            failing: FINDING_SQL,
+            ..Wiring::default()
+        },
+    );
     let mut run = recorder(&log, never);
     let packs = [pack("p", Source::Clickhouse)];
     let mut broken = fake_failing(&store, &calls, FINDING_SQL);
@@ -668,7 +854,7 @@ async fn a_failed_finding_store_keeps_the_state_and_the_window_runs_again() -> T
         H4 + SLACK,
         &TickLimits::default(),
         &mut broken,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     let first = failed.packs.first().ok_or("no entry")?;
@@ -678,13 +864,14 @@ async fn a_failed_finding_store_keeps_the_state_and_the_window_runs_again() -> T
     assert_eq!(stored(&store, "a", "p"), None);
     assert_eq!(findings_in(&store), 0);
     let mut exec = fake(&store, &calls);
+    let mut healthy = publisher(&store, &calls);
     let again = tick(
         &tenants(&["a"]),
         &packs,
         H4 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut healthy),
     )
     .await?;
     assert_eq!(again.packs.first().ok_or("no entry")?.status, PackStatus::Done);
@@ -698,6 +885,7 @@ async fn a_failed_finding_store_keeps_the_state_and_the_window_runs_again() -> T
 #[tokio::test]
 async fn a_replayed_window_inserts_its_finding_once() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = recorder(&log, never);
     let packs = [pack("p", Source::Clickhouse)];
@@ -707,7 +895,7 @@ async fn a_replayed_window_inserts_its_finding_once() -> TestResult {
         H4 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     store.borrow_mut().remove(&("a".to_owned(), "p".to_owned()));
@@ -717,7 +905,7 @@ async fn a_replayed_window_inserts_its_finding_once() -> TestResult {
         H4 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     assert_eq!(log.borrow().len(), TWO);
@@ -764,6 +952,7 @@ async fn a_finding_refused_for_good_records_the_window_once_and_never_reruns_it(
     );
     let _guard = tracing::dispatcher::set_default(&dispatch);
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = recorder(&log, never);
     let packs = [huge_baseline()?];
@@ -773,7 +962,7 @@ async fn a_finding_refused_for_good_records_the_window_once_and_never_reruns_it(
         H4 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     let entry = first.packs.first().ok_or("no entry")?;
@@ -787,7 +976,7 @@ async fn a_finding_refused_for_good_records_the_window_once_and_never_reruns_it(
         H4 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     assert_eq!(again.findings_refused, 0);
@@ -812,12 +1001,14 @@ async fn a_finding_refused_for_good_records_the_window_once_and_never_reruns_it(
 #[tokio::test]
 async fn a_bound_outcome_is_stored_under_the_bound_id_and_the_window_advances() -> TestResult {
     let (store, calls, _log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = |_pack: &HuntPack, _tenant: &str, _end: i64| -> Result<HuntOutcome, RunError> {
         Ok(HuntOutcome {
             matches: BOUND_MATCHES,
             finding: true,
             bound: Some(BOUND_MATCHES - 1),
+            entities: None,
         })
     };
     let packs = [pack("rarity.p", Source::Clickhouse)];
@@ -827,7 +1018,7 @@ async fn a_bound_outcome_is_stored_under_the_bound_id_and_the_window_advances() 
         H4 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     assert_eq!(report.findings_failed, 0);
@@ -841,12 +1032,14 @@ async fn a_bound_outcome_is_stored_under_the_bound_id_and_the_window_advances() 
 #[tokio::test]
 async fn a_finding_that_collides_with_another_hunts_is_refused_counted_and_named_never_stored() -> TestResult {
     let (store, calls, _log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake(&store, &calls);
     let mut run = |pack: &HuntPack, _tenant: &str, _end: i64| -> Result<HuntOutcome, RunError> {
         Ok(HuntOutcome {
             matches: if pack.id == "rarity.x" { BOUND_MATCHES } else { 1 },
             finding: true,
             bound: (pack.id == "rarity.x").then_some(BOUND_MATCHES - 1),
+            entities: None,
         })
     };
     let packs = [pack("rarity.x", Source::Clickhouse), pack("rarity.x.bound", Source::Clickhouse)];
@@ -856,7 +1049,7 @@ async fn a_finding_that_collides_with_another_hunts_is_refused_counted_and_named
         H4 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     assert_eq!((report.findings_refused, report.findings_failed), (1, 0));
@@ -884,6 +1077,7 @@ async fn a_conflict_refusal_line_names_the_finding_id_not_the_scheduler_id() -> 
     );
     let _guard = tracing::dispatcher::set_default(&dispatch);
     let (store, calls, _log) = fresh();
+    let mut publish = publisher(&store, &calls);
     store.borrow_mut().insert(("a".to_owned(), format!("rarity.x.bound@{H4}")), 1);
     let mut exec = fake(&store, &calls);
     let mut run = |pack: &HuntPack, _tenant: &str, _end: i64| -> Result<HuntOutcome, RunError> {
@@ -891,6 +1085,7 @@ async fn a_conflict_refusal_line_names_the_finding_id_not_the_scheduler_id() -> 
             matches: if pack.id == "rarity.x" { BOUND_MATCHES } else { 1 },
             finding: true,
             bound: (pack.id == "rarity.x").then_some(BOUND_MATCHES - 1),
+            entities: None,
         })
     };
     let packs = [pack("rarity.x", Source::Clickhouse)];
@@ -900,7 +1095,7 @@ async fn a_conflict_refusal_line_names_the_finding_id_not_the_scheduler_id() -> 
         H4 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     assert_eq!(report.findings_refused, 1);
@@ -911,8 +1106,13 @@ async fn a_conflict_refusal_line_names_the_finding_id_not_the_scheduler_id() -> 
 }
 
 
-fn hooks_with<'a>(run: &'a mut RunFn<'a>, stopped: &'a StoppedFn<'a>) -> Hooks<'a> {
-    Hooks { run, due: due_runs, stopped }
+fn hooks_with<'a>(run: &'a mut RunFn<'a>, stopped: &'a StoppedFn<'a>, publish: &'a mut PublishFn<'a>) -> Hooks<'a> {
+    Hooks {
+        run,
+        due: due_runs,
+        stopped,
+        publish,
+    }
 }
 
 
@@ -930,6 +1130,7 @@ fn outcome_raising(flag: &Rc<Cell<bool>>, finding: bool) -> impl FnMut(&HuntPack
             matches: 1,
             finding,
             bound: None,
+            entities: None,
         })
     }
 }
@@ -941,6 +1142,7 @@ const MANY_TENANTS: [&str; 10] = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"
 #[tokio::test]
 async fn a_stop_during_the_first_lookup_sends_no_further_statement_over_many_pairs() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let flag = Rc::new(Cell::new(false));
     let mut exec = fake_full(&store, &calls, "", Some((Rc::clone(&flag), "")));
     let mut run = recorder(&log, never);
@@ -952,7 +1154,7 @@ async fn a_stop_during_the_first_lookup_sends_no_further_statement_over_many_pai
         H5 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks_with(&mut run, &reader),
+        &mut hooks_with(&mut run, &reader, &mut publish),
     )
     .await?;
     assert_eq!(*calls.borrow(), 1);
@@ -966,6 +1168,7 @@ async fn a_stop_during_the_first_lookup_sends_no_further_statement_over_many_pai
 #[tokio::test]
 async fn a_stop_during_a_run_skips_its_finding_and_its_record() -> TestResult {
     let (store, calls, _log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let flag = Rc::new(Cell::new(false));
     let mut exec = fake(&store, &calls);
     let mut run = outcome_raising(&flag, true);
@@ -977,7 +1180,7 @@ async fn a_stop_during_a_run_skips_its_finding_and_its_record() -> TestResult {
         H5 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks_with(&mut run, &reader),
+        &mut hooks_with(&mut run, &reader, &mut publish),
     )
     .await?;
     assert_eq!(*calls.borrow(), 1);
@@ -990,6 +1193,7 @@ async fn a_stop_during_a_run_skips_its_finding_and_its_record() -> TestResult {
 #[tokio::test]
 async fn a_stop_during_a_run_without_a_finding_skips_the_record() -> TestResult {
     let (store, calls, _log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let flag = Rc::new(Cell::new(false));
     let mut exec = fake(&store, &calls);
     let mut run = outcome_raising(&flag, false);
@@ -1001,7 +1205,7 @@ async fn a_stop_during_a_run_without_a_finding_skips_the_record() -> TestResult 
         H5 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks_with(&mut run, &reader),
+        &mut hooks_with(&mut run, &reader, &mut publish),
     )
     .await?;
     assert_eq!(*calls.borrow(), 1);
@@ -1015,12 +1219,22 @@ async fn a_stop_during_a_run_without_a_finding_skips_the_record() -> TestResult 
 async fn a_stop_during_the_finding_statement_skips_the_record() -> TestResult {
     let (store, calls, _log) = fresh();
     let flag = Rc::new(Cell::new(false));
-    let mut exec = fake_full(&store, &calls, "", Some((Rc::clone(&flag), "INSERT INTO hunt_pack_findings")));
+    let mut publish = wired(
+        &store,
+        &calls,
+        Wiring {
+            raise: Some((Rc::clone(&flag), "INSERT INTO hunt_pack_findings")),
+            stop: Some(Rc::clone(&flag)),
+            ..Wiring::default()
+        },
+    );
+    let mut exec = fake(&store, &calls);
     let mut run = |_pack: &HuntPack, _tenant: &str, _end: i64| -> Result<HuntOutcome, RunError> {
         Ok(HuntOutcome {
             matches: 1,
             finding: true,
             bound: None,
+            entities: None,
         })
     };
     let packs = [pack("p", Source::Clickhouse)];
@@ -1031,7 +1245,7 @@ async fn a_stop_during_the_finding_statement_skips_the_record() -> TestResult {
         H5 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks_with(&mut run, &reader),
+        &mut hooks_with(&mut run, &reader, &mut publish),
     )
     .await?;
     assert_eq!(*calls.borrow(), TWO);
@@ -1044,6 +1258,7 @@ async fn a_stop_during_the_finding_statement_skips_the_record() -> TestResult {
 #[tokio::test]
 async fn a_stop_between_two_windows_runs_no_further_window() -> TestResult {
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let flag = Rc::new(Cell::new(false));
     let mut seed = fake(&store, &calls);
     record_done(&mut seed, "a", "p", H2).await?;
@@ -1057,7 +1272,7 @@ async fn a_stop_between_two_windows_runs_no_further_window() -> TestResult {
         H5 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks_with(&mut run, &reader),
+        &mut hooks_with(&mut run, &reader, &mut publish),
     )
     .await?;
     assert_eq!(*log.borrow(), vec![call("a", "p", H3)]);
@@ -1080,6 +1295,7 @@ async fn the_summary_counts_every_store_failure_and_the_stopped_packs() -> TestR
     );
     let _guard = tracing::dispatcher::set_default(&dispatch);
     let (store, calls, log) = fresh();
+    let mut publish = publisher(&store, &calls);
     let mut exec = fake_failing(&store, &calls, GET_SQL);
     let mut run = recorder(&log, never);
     let packs = [pack("p", Source::Clickhouse)];
@@ -1089,11 +1305,330 @@ async fn the_summary_counts_every_store_failure_and_the_stopped_packs() -> TestR
         H5 + SLACK,
         &TickLimits::default(),
         &mut exec,
-        &mut hooks(&mut run),
+        &mut hooks(&mut run, &mut publish),
     )
     .await?;
     assert_eq!((report.stores_failed, report.findings_failed, report.stopped), (1, 0, 0));
     let text = String::from_utf8(captured.lock().map_err(|_| "poisoned")?.clone())?;
     assert!(text.contains("1 store failed, 0 refused, 0 stopped"), "{text}");
+    assert!(
+        text.contains("hunt alerts: 0 written, 0 refused, 0 store failed, 0 skipped (alerts_store_down)"),
+        "{text}"
+    );
+    Ok(())
+}
+
+
+fn entity_run(names: &'static [&'static str]) -> impl FnMut(&HuntPack, &str, i64) -> Result<HuntOutcome, RunError> {
+    move |_pack, _tenant, _end| {
+        Ok(HuntOutcome {
+            matches: 1,
+            finding: true,
+            bound: None,
+            entities: Some(Entities {
+                kind: EntityKind::Host,
+                names: names.iter().map(|name| (*name).to_owned()).collect(),
+            }),
+        })
+    }
+}
+
+
+#[tokio::test]
+async fn a_finding_writes_its_alerts_in_the_same_transaction_and_the_tick_counts_them() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&captured);
+    let dispatch = Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || Sink(Arc::clone(&writer)))
+            .finish(),
+    );
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let (store, calls, _log) = fresh();
+    let mut publish = publisher(&store, &calls);
+    let mut exec = fake(&store, &calls);
+    let mut run = entity_run(&["h1", "", "h2"]);
+    let packs = [pack("p", Source::Clickhouse)];
+    let report = tick(
+        &tenants(&["a"]),
+        &packs,
+        H4 + SLACK,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks(&mut run, &mut publish),
+    )
+    .await?;
+    assert_eq!(
+        (report.alerts_inserted, report.alerts_refused, report.alerts_failed, report.alerts_skipped),
+        (TWO, 1, 0, 0)
+    );
+    let entry = report.packs.first().ok_or("no entry")?;
+    assert_eq!(
+        (entry.alerts_inserted, entry.alerts_refused, entry.status == PackStatus::Done),
+        (TWO, 1, true)
+    );
+    assert_eq!(alerts_in(&store), TWO);
+    assert_eq!(stored(&store, "a", "p"), Some(H4));
+    let text = String::from_utf8(captured.lock().map_err(|_| "poisoned")?.clone())?;
+    assert!(
+        text.contains("hunt alerts: 2 written, 1 refused, 0 store failed, 0 skipped (alerts_store_down)"),
+        "{text}"
+    );
+    Ok(())
+}
+
+
+fn alerts_in(store: &Store) -> usize {
+    store.borrow().keys().filter(|(_, key)| key.starts_with("alert#")).count()
+}
+
+
+#[tokio::test]
+async fn a_replayed_window_writes_no_second_alert() -> TestResult {
+    let (store, calls, _log) = fresh();
+    let mut publish = publisher(&store, &calls);
+    let mut exec = fake(&store, &calls);
+    let mut run = entity_run(&["h1"]);
+    let packs = [pack("p", Source::Clickhouse)];
+    tick(
+        &tenants(&["a"]),
+        &packs,
+        H4 + SLACK,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks(&mut run, &mut publish),
+    )
+    .await?;
+    store.borrow_mut().remove(&("a".to_owned(), "p".to_owned()));
+    let again = tick(
+        &tenants(&["a"]),
+        &packs,
+        H4 + SLACK,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks(&mut run, &mut publish),
+    )
+    .await?;
+    assert_eq!(again.alerts_inserted, 0);
+    assert_eq!(alerts_in(&store), 1);
+    assert_eq!(stored(&store, "a", "p"), Some(H4));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_failed_alert_store_rolls_the_finding_back_and_skips_every_later_window_of_the_tick() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&captured);
+    let dispatch = Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || Sink(Arc::clone(&writer)))
+            .finish(),
+    );
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let (store, calls, _log) = fresh();
+    let mut broken = wired(
+        &store,
+        &calls,
+        Wiring {
+            insert_error: Some(pg_failure),
+            ..Wiring::default()
+        },
+    );
+    let mut exec = fake(&store, &calls);
+    let mut run = entity_run(&["h1"]);
+    let packs = [pack("p", Source::Clickhouse), pack("q", Source::Clickhouse)];
+    let report = tick(
+        &tenants(&["a", "b"]),
+        &packs,
+        H4 + SLACK,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks(&mut run, &mut broken),
+    )
+    .await?;
+    let statuses: Vec<&PackStatus> = report.packs.iter().map(|entry| &entry.status).collect();
+    assert!(matches!(statuses.first(), Some(PackStatus::AlertStoreFailed(_))));
+    assert!(statuses.iter().skip(1).all(|status| **status == PackStatus::AlertsStoreDown));
+    assert_eq!((report.alerts_failed, report.alerts_skipped, report.stores_failed), (1, THREE, 1));
+    assert_eq!(statuses.len(), FOUR);
+    assert_eq!(findings_in(&store), 0);
+    assert_eq!(stored(&store, "a", "p"), None);
+    assert_eq!(alerts_in(&store), 0);
+    let text = String::from_utf8(captured.lock().map_err(|_| "poisoned")?.clone())?;
+    assert_eq!(text.matches("hunt alert store failed").count(), 1, "{text}");
+    assert!(
+        text.contains("hunt alerts: 0 written, 0 refused, 1 store failed, 3 skipped (alerts_store_down)"),
+        "{text}"
+    );
+    let mut healthy = publisher(&store, &calls);
+    let next = tick(
+        &tenants(&["a", "b"]),
+        &packs,
+        H4 + SLACK,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks(&mut run, &mut healthy),
+    )
+    .await?;
+    assert!(next.packs.iter().all(|entry| entry.status == PackStatus::Done));
+    assert_eq!(alerts_in(&store), FOUR);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_window_without_a_finding_still_records_while_alerts_are_down() -> TestResult {
+    let (store, calls, log) = fresh();
+    let mut broken = wired(
+        &store,
+        &calls,
+        Wiring {
+            insert_error: Some(pg_failure),
+            ..Wiring::default()
+        },
+    );
+    let mut exec = fake(&store, &calls);
+    let mut run = recorder(&log, never);
+    let packs = [pack("p", Source::Clickhouse), pack("q", Source::Clickhouse)];
+    let report = tick(
+        &tenants(&["a"]),
+        &packs,
+        H5 + SLACK,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks(&mut run, &mut broken),
+    )
+    .await?;
+    assert!(report.packs.iter().all(|entry| entry.status == PackStatus::Done));
+    assert_eq!(report.alerts_skipped, 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_permanent_alert_refusal_is_counted_as_a_finding_refusal_and_the_window_is_recorded() -> TestResult {
+    let (store, calls, _log) = fresh();
+    let mut publish = wired(
+        &store,
+        &calls,
+        Wiring {
+            insert_error: Some(refusal),
+            ..Wiring::default()
+        },
+    );
+    let mut exec = fake(&store, &calls);
+    let mut run = entity_run(&["h1"]);
+    let packs = [pack("p", Source::Clickhouse)];
+    let report = tick(
+        &tenants(&["a"]),
+        &packs,
+        H4 + SLACK,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks(&mut run, &mut publish),
+    )
+    .await?;
+    assert_eq!((report.findings_refused, report.alerts_failed), (1, 0));
+    assert_eq!(stored(&store, "a", "p"), Some(H4));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_begin_or_state_failure_of_the_transaction_is_a_store_failure_and_alerts_stay_up() -> TestResult {
+    let (store, calls, _log) = fresh();
+    let mut begin = wired(
+        &store,
+        &calls,
+        Wiring {
+            control_failing: BEGIN_SQL,
+            ..Wiring::default()
+        },
+    );
+    let mut exec = fake(&store, &calls);
+    let mut run = entity_run(&["h1"]);
+    let packs = [pack("p", Source::Clickhouse)];
+    let first = tick(
+        &tenants(&["a"]),
+        &packs,
+        H4 + SLACK,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks(&mut run, &mut begin),
+    )
+    .await?;
+    assert!(matches!(first.packs.first().ok_or("no entry")?.status, PackStatus::StoreFailed(_)));
+    assert_eq!((first.alerts_failed, first.stores_failed), (0, 1));
+    let mut done = wired(
+        &store,
+        &calls,
+        Wiring {
+            failing: SET_SQL,
+            ..Wiring::default()
+        },
+    );
+    let second = tick(
+        &tenants(&["a"]),
+        &packs,
+        H4 + SLACK,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks(&mut run, &mut done),
+    )
+    .await?;
+    assert!(matches!(second.packs.first().ok_or("no entry")?.status, PackStatus::StoreFailed(_)));
+    assert_eq!(alerts_in(&store), 0);
+    assert_eq!(findings_in(&store), 0);
+    Ok(())
+}
+
+
+#[test]
+fn the_publication_names_its_target_and_needs_a_clock_that_fits_microseconds() -> TestResult {
+    let window = RunWindow { start: H3, end: H4 };
+    let stat = pack("rarity.x", Source::Clickhouse);
+    let named = HuntOutcome {
+        matches: 1,
+        finding: true,
+        bound: None,
+        entities: Some(Entities {
+            kind: EntityKind::User,
+            names: vec!["alice".to_owned()],
+        }),
+    };
+    let publication = publication_of("a", &stat, &window, &named, H5).map_err(|status| format!("{status:?}"))?;
+    assert_eq!(publication.target, Target::Entities(EntityKind::User));
+    assert_eq!(
+        (publication.names.clone(), publication.finding_id.as_str()),
+        (vec!["alice".to_owned()], "rarity.x")
+    );
+    assert_eq!(publication.now_micros, H5 as u64 * MICROS_PER_SECOND);
+    let plain = HuntOutcome {
+        entities: None,
+        ..named.clone()
+    };
+    assert_eq!(
+        publication_of("a", &stat, &window, &plain, H5)
+            .map_err(|status| format!("{status:?}"))?
+            .target,
+        Target::Plain
+    );
+    let bound = HuntOutcome {
+        bound: Some(BOUND_MATCHES),
+        ..named
+    };
+    let over = publication_of("a", &stat, &window, &bound, H5).map_err(|status| format!("{status:?}"))?;
+    assert_eq!((over.target, over.finding_id.as_str()), (Target::Bound, "rarity.x.bound"));
+    assert!(over.names.len() == 1);
+    assert!(matches!(publication_of("a", &stat, &window, &plain, -1), Err(PackStatus::StoreFailed(_))));
+    assert!(matches!(
+        publication_of("a", &stat, &window, &plain, i64::MAX),
+        Err(PackStatus::StoreFailed(_))
+    ));
     Ok(())
 }
