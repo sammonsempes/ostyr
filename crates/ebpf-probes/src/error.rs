@@ -6,6 +6,7 @@ use crate::object::ObjectError;
 use crate::shape::{ProbeSpec, RecordKind, ShapeError};
 use aya::maps::MapError;
 use aya::EbpfError;
+use rustix::io::Errno;
 use std::fmt;
 use std::io;
 
@@ -109,6 +110,32 @@ pub fn program_load_error(probe: &'static str, error: &(dyn std::error::Error + 
         probe,
         errno: errno_of(error),
     }
+}
+
+
+/// BPF_PROG_LOAD attempts before an EAGAIN is the answer: concurrent loads of fexit programs on one kernel function are refused with EAGAIN while another load holds it, and each retry waits `LOAD_RETRY_MILLIS` first.
+pub const MAX_LOAD_ATTEMPTS: u32 = 10;
+
+
+pub const LOAD_RETRY_MILLIS: u64 = 100;
+
+
+fn is_again(outcome: &Result<(), LoadError>) -> bool {
+    matches!(outcome, Err(LoadError::ProgramLoad { errno: Some(code), .. }) if *code == Errno::AGAIN.raw_os_error())
+}
+
+
+/// Runs `attempt` again, after `pause`, while it fails with EAGAIN, at most `MAX_LOAD_ATTEMPTS` times in all; any other outcome is final at once.
+pub fn load_with_retry(attempt: &mut dyn FnMut() -> Result<(), LoadError>, pause: &mut dyn FnMut()) -> Result<(), LoadError> {
+    let first = attempt();
+    (1..MAX_LOAD_ATTEMPTS).fold(first, |outcome, _| {
+        if is_again(&outcome) {
+            pause();
+            attempt()
+        } else {
+            outcome
+        }
+    })
 }
 
 

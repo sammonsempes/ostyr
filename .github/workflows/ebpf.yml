@@ -54,5 +54,7 @@ jobs:
         run: cargo clippy --locked -p agent-linux --all-targets --features ebpf -- -D warnings
       - name: Install the object root-owned at the path the loader reads
         run: sudo install -D -m 644 -o root -g root crates/ebpf-probes/ebpf/target/bpfel-unknown-none/release/ebpf-probes-kernel /usr/lib/ostyr/ebpf/exec.o
+      - name: Print the runner kernel release
+        run: uname -r
       - name: Run the live tests as root, failing when they cannot run
-        run: sudo env "PATH=$PATH" "HOME=$HOME" cargo test --locked -p ebpf-probes --features ebpf-live-test --test live_exec
+        run: sudo env "PATH=$PATH" "HOME=$HOME" cargo test --locked -p ebpf-probes --features ebpf-live-test --test live_exec -- --test-threads=1
