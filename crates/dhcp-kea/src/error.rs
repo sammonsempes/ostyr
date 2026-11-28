@@ -1,3 +1,4 @@
+use core_pg::error::PgError;
 use std::io;
 use std::str::Utf8Error;
 use thiserror::Error;
@@ -91,4 +92,47 @@ pub enum RoundError {
     Pg(#[from] core_pg::error::PgError),
     #[error("the already-alerted lookup failed, the batch is retried next round")]
     LookupFailed,
+}
+
+
+#[derive(Debug, Error)]
+pub enum ServeError {
+    #[error("usage: ostyr-dhcp <settings.yaml>")]
+    Usage,
+    #[error("stopped at the round cap of {rounds} rounds, restart the service")]
+    RoundCap { rounds: usize },
+    #[error("{0}")]
+    Failed(#[source] Box<dyn std::error::Error>),
+}
+
+
+pub const NOT_STORED: &str = "not stored";
+
+
+pub const MAY_BE_STORED: &str = "may be stored";
+
+
+/// A statement the client stopped waiting for may still commit on the server, so its write is "may be stored", never "not stored".
+pub fn pg_outcome(error: &PgError) -> &'static str {
+    if matches!(error, PgError::ClientDeadline { .. }) {
+        MAY_BE_STORED
+    } else {
+        NOT_STORED
+    }
+}
+
+
+pub fn history_outcome(error: &HistoryError) -> &'static str {
+    match error {
+        HistoryError::Pg(source) => pg_outcome(source),
+        _ => NOT_STORED,
+    }
+}
+
+
+pub fn store_outcome(error: &alerts::error::StoreError) -> &'static str {
+    match error {
+        alerts::error::StoreError::Pg(source) => pg_outcome(source),
+        _ => NOT_STORED,
+    }
 }

@@ -1,7 +1,7 @@
 //! IP, MAC and hostname lease history in PostgreSQL (spec section 14, DHCP module): one row per lease interval, caps enforced by the store.
 
 use crate::alerting::{day_of, mac_of, micros_of, MAX_DAY_SECONDS};
-use crate::error::HistoryError;
+use crate::error::{history_outcome, store_outcome, HistoryError};
 use crate::row::{normalise_mac, valid_hostname, Converted, HOSTNAME_RAW_LABEL};
 use alerts::id::alert_id;
 use alerts::model::{Alert, Severity};
@@ -242,17 +242,60 @@ pub async fn store_history(
     } else {
         docs.chunks(MAX_HISTORY_BATCH).collect()
     };
+    let mut failure: Option<HistoryError> = None;
+    let mut committed = 0;
     for group in groups {
-        let params = vec![
-            serde_json::Value::Array(group.to_vec()).to_string(),
-            settings.max_rows.to_string(),
-            settings.retention_days.to_string(),
-            now.to_string(),
-        ];
-        let rows = exec(scope.clone(), STORE_SQL, params).await?;
-        let counts = parse_counts(&rows)?;
-        total = add_counts(total, counts);
+        if failure.is_none() {
+            match store_group(exec, scope, (settings, now), group).await {
+                Ok(counts) => {
+                    total = add_counts(total, counts);
+                    committed += group.len();
+                }
+                Err(error) => failure = Some(error),
+            }
+        }
     }
+    match failure {
+        Some(error) => {
+            log_partial(&total, docs.len() - committed, history_outcome(&error));
+            Err(error)
+        }
+        None => {
+            warn_totals(&total);
+            raise_pressure(exec, scope, &total, now).await;
+            Ok(total)
+        }
+    }
+}
+
+
+/// A failed statement after earlier groups committed: their counts, and how many leases are in the failed and the unsent groups (their outcome is `outcome`).
+pub fn log_partial(committed: &HistoryCounts, unknown: usize, outcome: &str) {
+    let (inserted, duplicate, stale, refused) = (committed.inserted, committed.duplicate, committed.stale, committed.refused);
+    let summary = format!("inserted={inserted} duplicate={duplicate} stale={stale} refused={refused} unknown={unknown}");
+    tracing::warn!(summary, "dhcp history partly stored, the rest of the batch: {outcome}");
+}
+
+
+async fn store_group(
+    exec: Executor<'_, '_>,
+    scope: &TenantScope,
+    (settings, now): (&HistorySettings, i64),
+    group: &[serde_json::Value],
+) -> Result<[u64; COUNT_COLUMNS], HistoryError> {
+    let params = vec![
+        serde_json::Value::Array(group.to_vec()).to_string(),
+        settings.max_rows.to_string(),
+        settings.retention_days.to_string(),
+        now.to_string(),
+    ];
+    let rows = exec(scope.clone(), STORE_SQL, params).await?;
+    parse_counts(&rows)
+}
+
+
+/// One warning per cap or refusal the whole batch hit.
+pub fn warn_totals(total: &HistoryCounts) {
     let refused_full = total.refused_full;
     if refused_full > 0 {
         tracing::warn!(refused_full, "dhcp history cap reached, rows refused");
@@ -265,14 +308,17 @@ pub async fn store_history(
     if evicted > 0 {
         tracing::warn!(evicted, "dhcp history full, oldest rows evicted");
     }
+}
+
+
+async fn raise_pressure(exec: Executor<'_, '_>, scope: &TenantScope, total: &HistoryCounts, now: i64) {
     if total.pressure > 0 {
         let alert = pressure_alert(scope, total.pressure, micros_of(now));
-        let raised = insert_alerts(exec, scope, &[alert]).await;
-        if let Err(error) = raised {
-            tracing::warn!(%error, "dhcp history pressure alert not stored");
+        if let Err(error) = insert_alerts(exec, scope, &[alert]).await {
+            let outcome = store_outcome(&error);
+            tracing::warn!(%error, "dhcp history pressure alert {outcome}");
         }
     }
-    Ok(total)
 }
 
 
