@@ -157,7 +157,7 @@ pub struct SpawnHooks {
 }
 
 
-#[doc = "A file opened by `open_for_verification` (deny-write share mode); the field is crate-private so a plain `File` cannot be passed to the check.\n\n```compile_fail,E0603\nlet file = std::fs::File::open(\"any.exe\").unwrap();\nlet _held = sys_windows::types::VerificationFile(file);\n```\n"]
+#[doc = "A file opened by `open_for_verification` (deny-write share mode); the field is crate-private so a plain `File` cannot be passed to the check.\n\n```compile_fail,E0603\nfn f(file: std::fs::File) { let _held = sys_windows::types::VerificationFile(file); }\n```\n"]
 #[derive(Debug)]
 pub struct VerificationFile(pub(crate) std::fs::File);
 
@@ -256,6 +256,148 @@ pub struct SignerChain {
 
 /// A unit of work run on a worker thread under a deadline.
 pub type Work = Box<dyn FnOnce() -> Result<SignatureOutcome, SignatureError> + Send>;
+
+
+/// How a bounded worker ended without an answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BoundedError {
+    Timeout { millis: u64 },
+    WorkerFailed,
+}
+
+
+/// Starts a boxed job on its own thread; a failure to start one is an error, never a panic.
+pub type SpawnFn = fn(Box<dyn FnOnce() + Send>) -> std::io::Result<()>;
+
+
+/// One registry value as read: name, raw `REG_*` type and the raw bytes (a `REG_EXPAND_SZ` is never expanded).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegistryValue {
+    pub name: String,
+    pub kind: u32,
+    pub data: Vec<u8>,
+}
+
+
+/// One full pass over a key: `LastWriteTime` (FILETIME ticks) before and after, then every value and subkey name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegistryPass {
+    pub before: u64,
+    pub after: u64,
+    pub values: Vec<RegistryValue>,
+    pub subkeys: Vec<String>,
+}
+
+
+/// A consistent read of a key: two equal passes, the key's `LastWriteTime` and its owner and DACL.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RegistrySnapshot {
+    pub last_write: u64,
+    pub values: Vec<RegistryValue>,
+    pub subkeys: Vec<String>,
+    pub descriptor: ParsedDescriptor,
+}
+
+
+/// The state of a service as the service control manager reports it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceState {
+    Stopped,
+    StartPending,
+    StopPending,
+    Running,
+    ContinuePending,
+    PausePending,
+    Paused,
+    Other(u32),
+}
+
+
+/// The start type of a service.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartType {
+    Boot,
+    System,
+    Auto,
+    Demand,
+    Disabled,
+    Other(u32),
+}
+
+
+/// A service: state, start type, service type bits and the raw `ImagePath` (never expanded).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceInfo {
+    pub state: ServiceState,
+    pub start_type: StartType,
+    pub service_type: u32,
+    pub image_path: String,
+}
+
+
+/// A fixed local volume: its volume GUID path, its mount points and its NT device name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FixedVolume {
+    pub guid_path: String,
+    pub mount_points: Vec<String>,
+    pub device: String,
+}
+
+
+/// An instance of a minifilter on a volume (the volume is its NT device name such as `\Device\HarddiskVolume3`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FilterInstance {
+    pub filter: String,
+    pub instance: String,
+    pub altitude: String,
+    pub volume_device: String,
+}
+
+
+/// A loaded minifilter with its altitude.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LoadedFilter {
+    pub name: String,
+    pub altitude: String,
+    pub instances: u32,
+}
+
+
+/// The native machine type of the host (`IsWow64Process2`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeMachine {
+    X86,
+    Amd64,
+    Arm64,
+    Other(u16),
+}
+
+
+#[derive(Debug, Error)]
+pub enum SysmonReadError {
+    #[error("{what} is not a valid name: ASCII letters, digits and `_.-` (key paths also space and backslash), no empty part")]
+    BadName { what: &'static str },
+    #[error("{what}: more than {max} entries")]
+    TooMany { what: &'static str, max: usize },
+    #[error("{what} is larger than {max} units")]
+    TooLarge { what: &'static str, max: usize },
+    #[error("{what} is not valid UTF-16 text")]
+    BadText { what: &'static str },
+    #[error("{what} does not exist")]
+    NotFound { what: &'static str },
+    #[error("{what} has an unreadable layout")]
+    Malformed { what: &'static str },
+    #[error("the key kept changing across {attempts} attempts")]
+    Changing { attempts: usize },
+    #[error("the read did not answer within {millis} ms")]
+    Timeout { millis: u64 },
+    #[error("the read worker failed")]
+    WorkerFailed,
+    #[error("malformed security descriptor: {0}")]
+    Descriptor(#[from] DirAclError),
+    #[error("{operation} failed with code {code:#010x}")]
+    Windows { operation: &'static str, code: u32 },
+}
 
 
 pub const SHA256_BYTES: usize = 32;
