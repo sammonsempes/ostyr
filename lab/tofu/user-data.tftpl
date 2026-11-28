@@ -28,6 +28,10 @@ write_files:
     content: |
       [Service]
       Environment="HTTP_PROXY=${proxy_url}" "HTTPS_PROXY=${proxy_url}" "NO_PROXY=localhost,127.0.0.1"
+  - path: /etc/systemd/system/containerd.service.d/http-proxy.conf
+    content: |
+      [Service]
+      Environment="HTTP_PROXY=${proxy_url}" "HTTPS_PROXY=${proxy_url}" "NO_PROXY=localhost,127.0.0.1"
   - path: /etc/dnf/dnf.conf
     append: true
     content: |
@@ -37,4 +41,7 @@ write_files:
     content: |
       [http]
       proxy = "${proxy_url}"
+runcmd:
+  - systemctl daemon-reload
+  - systemctl try-restart containerd.service docker.service
 %{ endif ~}
