@@ -1097,6 +1097,28 @@ fn unselected_entries_are_not_charged_to_the_retained_total() -> TestResult {
 
 
 #[test]
+fn a_selected_entry_after_unselected_ones_is_charged_only_its_own_bytes() -> TestResult {
+    let selected = ecosystem_record("DSA-12", &[("Debian:12", THREE_VERSIONS)]);
+    let other = ecosystem_record("DSA-11", &[("Debian:11", THREE_VERSIONS)]);
+    let mut files: Vec<(String, &[u8])> = (0..UNSELECTED_ENTRIES)
+        .map(|index| (format!("other{index}.json"), other.as_bytes()))
+        .collect();
+    files.push(("selected.json".to_owned(), selected.as_bytes()));
+    let borrowed: Vec<(&str, &[u8])> = files.iter().map(|(name, content)| (name.as_str(), *content)).collect();
+    let bytes = build_zip(&borrowed, CompressionMethod::Deflated)?;
+    let limits = FeedLimits {
+        max_total_bytes: selected.len() as u64,
+        ..default_limits()
+    };
+    assert!(other.len() as u64 * UNSELECTED_ENTRIES as u64 + selected.len() as u64 > limits.max_total_bytes);
+    let report = load_feed_reader(bytes.as_slice(), &selecting(&bytes, &["Debian:12"]), &limits)?;
+    assert_eq!(report.records.len(), 1);
+    assert_eq!(report.dropped_by_ecosystem, UNSELECTED_ENTRIES);
+    Ok(())
+}
+
+
+#[test]
 fn selected_entries_over_the_retained_total_are_refused_by_name() -> TestResult {
     let (bytes, selected, _) = unselected_beside_selected()?;
     let limits = FeedLimits {

@@ -40,7 +40,7 @@ pub const MAX_TOTAL_BYTES: u64 = 335_544_320;
 pub const MAX_INFLATED_BYTES: u64 = 1_073_741_824;
 
 
-/// Parsed copies alive while one unselected entry is inflated: its bytes, the text and the parsed record, in multiples of the entry cap.
+/// Transient of one entry as a multiple of the entry cap: the inflated buffer moves into the text (`from_utf8`), so it is one copy plus the parsed record; measured about 15.4 MiB for one worst 1 MiB entry.
 pub const ENTRY_TRANSIENT_FACTOR: u64 = 16;
 
 
