@@ -8,7 +8,7 @@ use core_config::load::load_file;
 use intel_feeds::config::{ClickhouseConfig, FeedConfig, FeedsFile};
 use intel_feeds::error::TaxiiError;
 use intel_feeds::load::{BatchFailure, LoadError, LoadOutcome};
-use intel_feeds::model::{FeedSummary, Ioc, Tlp};
+use intel_feeds::model::{FeedSummary, Ioc, IocType, Source, Tags, Tlp};
 use intel_feeds::round::{cursor_key, run_round, RoundHooks, NO_CLICKHOUSE};
 use intel_feeds::taxii::{CursorStatus, PollOutcome};
 use intel_feeds::types::{CursorKey, Cursors};
@@ -42,6 +42,9 @@ const FIVE_PAGES: u32 = 5;
 
 
 const TWO: usize = 2;
+
+
+const RED_CONFIDENCE: u8 = 90;
 
 
 const CLEAN_FEEDS: &str = "feeds:\n  - name: good\n    format: crowdsec\n    path: good.txt\n";
@@ -367,5 +370,66 @@ fn a_changed_tlp_starts_without_a_cursor() -> TestResult {
     assert_eq!(*seen.borrow(), vec![None]);
     assert_eq!(cursors.get(&tx_key(&changed)?), Some(&NEXT));
     assert!(!cursors.contains_key(&tx_key(&loader)?));
+    Ok(())
+}
+
+
+fn red_poll(feed: &FeedConfig, cursor: Option<OffsetDateTime>, now: OffsetDateTime) -> Result<PollOutcome, TaxiiError> {
+    let red = Ioc {
+        ioc_type: IocType::Ipv4,
+        value: "192.0.2.1".to_owned(),
+        sources: vec![Source {
+            feed: "tx".to_owned(),
+            version: "v1".to_owned(),
+        }],
+        first_seen: NOW,
+        last_seen: NOW,
+        confidence: RED_CONFIDENCE,
+        tlp: Tlp::Red,
+        expires_at: Some(NOW + time::Duration::DAY),
+        tags: Tags::default(),
+    };
+    Ok(PollOutcome {
+        iocs: vec![red],
+        ..polled(feed, cursor, now)?
+    })
+}
+
+
+#[test]
+fn the_writer_gets_each_feeds_own_record_while_the_count_stays_per_value() -> TestResult {
+    let seen = RefCell::new(Vec::new());
+    let load = |clickhouse: &ClickhouseConfig, iocs: &[Ioc], feeds: &[FeedConfig], now| {
+        seen.borrow_mut()
+            .extend(iocs.iter().map(|ioc| (ioc.value.clone(), ioc.sources.clone(), ioc.tlp)));
+        stored(clickhouse, iocs, feeds, now)
+    };
+    let hooks = RoundHooks {
+        clock: &|| NOW,
+        open: &open,
+        poll: &red_poll,
+        load: &load,
+        stored: &no_stored,
+    };
+    let report = run_round(&config(true)?, &mut Cursors::new(), &hooks);
+    assert_eq!(report.iocs, TWO);
+    let records = seen.borrow();
+    let feeds_of = |value: &str| -> Vec<(Vec<Source>, Tlp)> {
+        records
+            .iter()
+            .filter(|(found, ..)| found == value)
+            .map(|(_, sources, tlp)| (sources.clone(), *tlp))
+            .collect()
+    };
+    let shared = feeds_of("192.0.2.1");
+    assert_eq!(shared.len(), TWO);
+    assert!(shared.iter().all(|(sources, _)| sources.len() == 1));
+    let names: Vec<&str> = shared
+        .iter()
+        .filter_map(|(sources, _)| sources.first().map(|source| source.feed.as_str()))
+        .collect();
+    assert_eq!(names, vec!["good", "tx"]);
+    assert_eq!(shared.iter().map(|(_, tlp)| *tlp).collect::<Vec<_>>(), vec![Tlp::Amber, Tlp::Red]);
+    assert_eq!(records.len(), THREE);
     Ok(())
 }

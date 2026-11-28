@@ -99,10 +99,10 @@ one_round() {
 
 reset_table() {
     ch "CREATE DATABASE IF NOT EXISTS ostyr" >/dev/null
-    ch "TRUNCATE TABLE IF EXISTS ostyr.iocs" >/dev/null
+    ch "TRUNCATE TABLE IF EXISTS ostyr.iocs_v2" >/dev/null
 }
 
-live_rows() { ch "SELECT count() FROM ostyr.iocs FINAL WHERE tenant = 'tenant-a' AND expires_at > now()"; }
+live_rows() { ch "SELECT count() FROM ostyr.iocs_v2 FINAL WHERE tenant = 'tenant-a' AND expires_at > now()"; }
 
 read_back() {
     local dir=$1
@@ -208,7 +208,7 @@ if wanted bytes; then
         check "round $round: lb left out as stored_ioc_bytes" 1 "$(grep -c 'stored_ioc_bytes' "$d/run.log")"
         check "round $round: intel_read returned 100000 rows" 100000 "$(wc -l <"$d/read.out")"
     done
-    reply="$(ch "SELECT sum(length(formatRow('JSONEachRow', ioc_type, value, feed, feed_version, confidence, tlp, first_seen, last_seen, expires_at))) FROM ostyr.iocs FINAL WHERE tenant = 'tenant-a' AND checked = 1 AND expires_at > now()")"
+    reply="$(ch "SELECT sum(length(formatRow('JSONEachRow', ioc_type, value, feed, feed_version, confidence, tlp, first_seen, last_seen, expires_at))) FROM ostyr.iocs_v2 FINAL WHERE tenant = 'tenant-a' AND checked = 1 AND expires_at > now()")"
     budget="$(sed -n 's/.*stored_ioc_bytes: [0-9]* live rows (\([0-9]*\) bytes).*/\1/p' "$d/run.log" | head -1)"
     echo "real read reply bytes $reply, shipped budget figure (the bytes of the round warning) $budget"
     check "the shipped figure is at least the real reply and within 5 percent (the overhead is the widest row)" 1 "$([[ "${budget:-0}" -ge "$reply" && $((budget - reply)) -lt $((reply / 20)) ]] && echo 1 || echo 0)"

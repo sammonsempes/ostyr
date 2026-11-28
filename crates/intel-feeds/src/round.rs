@@ -4,12 +4,12 @@ use crate::budget::Stored;
 use crate::config::{FeedConfig, FeedFormat, FeedsFile};
 use crate::limits::MAX_LOGGED_FEED_NAMES;
 use crate::load::{summarise, LoadSummary};
-use crate::model::{Collector, FeedSummary, Ioc};
+use crate::model::{Collector, FeedSummary, Merged};
 use crate::read::ReadError;
-use crate::run::{ingest, merge_collected};
+use crate::run::{held_records, ingest, merge_collected};
 use crate::sample::bounded_text;
 use crate::taxii::PollOutcome;
-use crate::types::{ClockFn, CursorKey, Cursors, IocIndex, LoadFn, OpenFn, PollFn, StoredFn};
+use crate::types::{ClockFn, CursorKey, Cursors, LoadFn, OpenFn, PollFn, StoredFn};
 use std::collections::BTreeSet;
 use time::OffsetDateTime;
 use tracing::{info, warn};
@@ -45,7 +45,7 @@ pub fn poll_into(
     now: OffsetDateTime,
     hooks: &RoundHooks,
     cursors: &Cursors,
-    index: &mut IocIndex,
+    merged: &mut Merged,
     advanced: &mut Cursors,
     stored: &Stored,
 ) -> FeedSummary {
@@ -62,7 +62,7 @@ pub fn poll_into(
                     summary: outcome.summary,
                 },
                 now,
-                index,
+                merged,
                 stored,
             );
             if summary.failed.is_none() {
@@ -212,26 +212,27 @@ pub fn run_round(config: &FeedsFile, cursors: &mut Cursors, hooks: &RoundHooks) 
 
 /// Every feed runs whatever the others did, then one load of the merged IOCs; the TAXII cursors move only when the load stored every batch.
 pub fn run_with(config: &FeedsFile, cursors: &mut Cursors, hooks: &RoundHooks, now: OffsetDateTime, stored: &Stored) -> RoundReport {
-    let mut index = IocIndex::new();
+    let mut merged = Merged::default();
     let mut advanced = Cursors::new();
     let summaries: Vec<FeedSummary> = config
         .feeds
         .iter()
         .map(|feed| {
             if feed.format == FeedFormat::Taxii21 {
-                poll_into(feed, now, hooks, cursors, &mut index, &mut advanced, stored)
+                poll_into(feed, now, hooks, cursors, &mut merged, &mut advanced, stored)
             } else {
-                ingest(feed, now, hooks.open, &mut index, stored)
+                ingest(feed, now, hooks.open, &mut merged, stored)
             }
         })
         .collect();
     summaries.iter().for_each(log_feed);
     log_stored_cap(&summaries, stored);
-    let iocs: Vec<Ioc> = index.into_values().collect();
+    let ioc_count = merged.index.len();
+    merged.records.extend(held_records(&merged.held, now));
     let load = config
         .clickhouse
         .as_ref()
-        .map(|clickhouse| summarise(&(hooks.load)(clickhouse, &iocs, &config.feeds, now)));
+        .map(|clickhouse| summarise(&(hooks.load)(clickhouse, &merged.records, &config.feeds, now)));
     let load_error = load
         .as_ref()
         .map_or_else(|| Some(NO_CLICKHOUSE.to_owned()), |summary| summary.error.clone());
@@ -247,7 +248,7 @@ pub fn run_with(config: &FeedsFile, cursors: &mut Cursors, hooks: &RoundHooks, n
             .filter(|summary| summary.failed.is_some())
             .map(|summary| summary.feed.clone())
             .collect(),
-        iocs: iocs.len(),
+        iocs: ioc_count,
         warned: summaries.iter().filter(|summary| summary.warning.is_some()).count(),
         load,
         load_error,
