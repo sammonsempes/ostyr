@@ -197,6 +197,8 @@ check_present() {
     fi
 }
 
+declare -A secret_text=()
+
 check_base64_text() {
     local name="$1" content
     content="$(cat "$SECRETS_DIR/$name"; printf x)"
@@ -205,6 +207,7 @@ check_base64_text() {
         printf 'error: %s is not the 44 base64 characters init.sh writes, remove it and rerun\n' "$SECRETS_DIR/$name" >&2
         exit 1
     fi
+    secret_text[$name]="$content"
 }
 
 make_random_file() {
@@ -214,9 +217,6 @@ make_random_file() {
     fi
     if is_present "$SECRETS_DIR/$name"; then
         check_present "$name" "$size"
-        if [[ "$encoding" == base64 ]]; then
-            check_base64_text "$name"
-        fi
     else
         temporary="$(mktemp "$scratch/$name.XXXXXX")"
         if [[ "$encoding" == base64 ]]; then
@@ -227,6 +227,9 @@ make_random_file() {
         chown -h "$(expected_owner "$name")" "$temporary"
         chmod 0600 "$temporary"
         ln "$temporary" "$SECRETS_DIR/$name"
+    fi
+    if [[ "$encoding" == base64 ]]; then
+        check_base64_text "$name"
     fi
 }
 
@@ -309,10 +312,10 @@ ACCOUNTS
 
 make_nats_conf() {
     local name=nats.conf temporary gateway_password admin_password siem_password metrics_password
-    gateway_password="$(cat "$SECRETS_DIR/nats_gateway_password")"
-    admin_password="$(cat "$SECRETS_DIR/nats_admin_password")"
-    siem_password="$(cat "$SECRETS_DIR/nats_siem_password")"
-    metrics_password="$(cat "$SECRETS_DIR/nats_metrics_password")"
+    gateway_password="${secret_text[nats_gateway_password]}"
+    admin_password="${secret_text[nats_admin_password]}"
+    siem_password="${secret_text[nats_siem_password]}"
+    metrics_password="${secret_text[nats_metrics_password]}"
     temporary="$(mktemp "$scratch/$name.XXXXXX")"
     cat >"$temporary" <<CONF
 server_name: ostyr-nats
@@ -346,7 +349,7 @@ make_clickhouse_users() {
     local name=clickhouse_users temporary user
     local -A hashes=()
     for user in "${CLICKHOUSE_USERS[@]}"; do
-        hashes[$user]="$(printf '%s' "$(cat "$SECRETS_DIR/clickhouse_${user}_password")" | sha256sum | cut -d' ' -f1)"
+        hashes[$user]="$(printf '%s' "${secret_text[clickhouse_${user}_password]}" | sha256sum | cut -d' ' -f1)"
     done
     temporary="$(mktemp "$scratch/$name.XXXXXX")"
     cat >"$temporary" <<CONF
