@@ -15,6 +15,9 @@ use std::str::FromStr;
 use time::{Date, Duration, Month};
 
 
+const SECOND_BUDGET_INDEX_PLUS_ONE: usize = 2;
+
+
 const TENANT: &str = "acme";
 
 
@@ -496,14 +499,42 @@ fn every_invalid_field_is_named() -> Result<(), Box<dyn Error>> {
 #[test]
 fn the_budget_count_is_capped_at_exactly_the_limit() -> Result<(), Box<dyn Error>> {
     let base = budget(Scope::All)?;
-    let exact = Budgets {
-        budgets: vec![base.clone(); MAX_BUDGETS],
+    let numbered = |count: usize| Budgets {
+        budgets: (0..count)
+            .map(|number| Budget {
+                name: format!("b{number}"),
+                ..base.clone()
+            })
+            .collect(),
     };
-    assert!(validate_budgets(&exact).is_ok());
-    let over = Budgets {
-        budgets: vec![base; MAX_BUDGETS + 1],
+    assert!(validate_budgets(&numbered(MAX_BUDGETS)).is_ok());
+    assert!(matches!(
+        validate_budgets(&numbered(MAX_BUDGETS + 1)),
+        Err(CostError::TooManyBudgets { limit: MAX_BUDGETS })
+    ));
+    Ok(())
+}
+
+
+#[test]
+fn a_duplicate_budget_name_is_refused_by_name_whatever_the_scope() -> Result<(), Box<dyn Error>> {
+    let base = budget(Scope::All)?;
+    let other_scope = Budget {
+        scope: Scope::Account("b".to_string()),
+        ..base.clone()
     };
-    assert!(matches!(validate_budgets(&over), Err(CostError::TooManyBudgets { limit: MAX_BUDGETS })));
+    let list = Budgets {
+        budgets: vec![
+            base.clone(),
+            Budget {
+                name: "other".to_string(),
+                ..base.clone()
+            },
+            other_scope,
+        ],
+    };
+    let refusal = validate_budgets(&list);
+    assert!(matches!(&refusal, Err(CostError::DuplicateBudget { index: SECOND_BUDGET_INDEX_PLUS_ONE, name }) if name == "prod"));
     Ok(())
 }
 

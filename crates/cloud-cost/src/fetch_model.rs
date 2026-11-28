@@ -1,6 +1,6 @@
 use crate::fetch_error::{FetchError, Refusal};
 use crate::model::Limits;
-use crate::types::{ExecFn, HttpFn, LoadFn};
+use crate::types::{ExecFn, HttpFn, LoadFn, StopFn};
 use rusty_s3::{Bucket, Credentials};
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -160,6 +160,7 @@ pub struct FetchReport {
     pub transient_refused: usize,
     pub seen_full: usize,
     pub deletes_deferred: usize,
+    pub stopped: usize,
     pub refused: Vec<(String, Refusal)>,
     pub failed_sources: Vec<(String, FetchError)>,
 }
@@ -192,10 +193,11 @@ pub struct SourceRun<'a> {
 }
 
 
-/// The injected world of a round: the HTTP step, the ledger executor, the ClickHouse load and the export limits.
+/// The injected world of a round: the HTTP step, the ledger executor, the ClickHouse load, the export limits and the stop flag.
 pub struct FetchEnv<'a> {
     pub http: &'a HttpFn<'a>,
     pub exec: &'a ExecFn<'a>,
     pub load: &'a LoadFn<'a>,
     pub limits: &'a Limits,
+    pub stop: &'a StopFn<'a>,
 }

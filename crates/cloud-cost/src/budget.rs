@@ -91,7 +91,17 @@ pub fn validate_budgets(budgets: &Budgets) -> Result<(), CostError> {
             .budgets
             .iter()
             .enumerate()
-            .try_for_each(|(index, budget)| budget_problem(budget).map_or(Ok(()), |field| Err(CostError::InvalidBudget { index, field })))
+            .try_for_each(|(index, budget)| budget_problem(budget).map_or(Ok(()), |field| Err(CostError::InvalidBudget { index, field })))?;
+        budgets.budgets.iter().enumerate().try_for_each(|(index, budget)| {
+            if budgets.budgets.iter().take(index).any(|earlier| earlier.name == budget.name) {
+                Err(CostError::DuplicateBudget {
+                    index,
+                    name: budget.name.clone(),
+                })
+            } else {
+                Ok(())
+            }
+        })
     }
 }
 

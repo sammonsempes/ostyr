@@ -7,13 +7,14 @@ use crate::ledger::{
 };
 use crate::listing::{get_body, list_objects, open_bucket, PRESIGN_SECONDS};
 use crate::load::LoadError;
+use crate::outcome::{load_error_class, refusal_wording};
 use crate::source::read_export;
 use core_config::secret_file::open_secret;
 use flate2::read::GzDecoder;
 use log::{info, warn};
 use rusty_s3::{Credentials, S3Action};
 use sha2::{Digest, Sha256};
-use siem_ingest::error::{InsertClass, InsertError};
+use siem_ingest::error::InsertClass;
 use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::path::Path;
@@ -106,10 +107,7 @@ pub fn object_bytes(run: &SourceRun<'_>, object: &ListedObject) -> Result<Vec<u8
 
 /// The fixed class of a failed load when it has one; a server message is never read, so nothing else is kept.
 pub fn load_class(error: &LoadError) -> Option<InsertClass> {
-    match error {
-        LoadError::Replace { class, .. } | LoadError::Schema(class) | LoadError::Agent(InsertError::Class(class)) => Some(*class),
-        _other => None,
-    }
+    load_error_class(error)
 }
 
 
@@ -132,7 +130,7 @@ pub fn fetch_object(run: &SourceRun<'_>, object: &ListedObject, now: u64) -> Res
     if let Some(failure) = outcome.failure {
         Err(Refusal::Load(Some(failure.class)))
     } else {
-        record_loaded(run.env.exec, &run.source.tenant, &run.source.id, object, &export.source, now).map_err(|_error| Refusal::Ledger)
+        record_loaded(run.env.exec, &run.source.tenant, &run.source.id, object, &export.source, now).map_err(|_error| Refusal::LedgerUnknown)
     }
 }
 
@@ -149,7 +147,7 @@ pub fn remembered(refusal: &Refusal) -> Remembered {
         Refusal::Status(_status) => Remembered::Transient("status"),
         Refusal::Transport(_class) => Remembered::Transient("transport"),
         Refusal::Load(_class) => Remembered::Transient("load"),
-        Refusal::Ledger => Remembered::Transient("ledger"),
+        Refusal::Ledger | Refusal::LedgerUnknown => Remembered::Transient("ledger"),
     }
 }
 
@@ -201,6 +199,13 @@ pub fn rewritten_object(run: &SourceRun<'_>, object: &ListedObject, now: u64) ->
 }
 
 
+/// The log line of one refused object: the key digest and the wording of its outcome, an unknown one never worded as a plain failure.
+pub fn refusal_line(digest: &str, refusal: &Refusal) -> String {
+    let wording = refusal_wording(refusal);
+    format!("object {wording}: key digest {digest}, {refusal:?}")
+}
+
+
 /// Every refused object of the round is named, the budget keeps the list short.
 pub fn refuse(mut report: FetchReport, object: &ListedObject, refusal: Refusal) -> FetchReport {
     let digest = key_digest(&object.key);
@@ -208,16 +213,19 @@ pub fn refuse(mut report: FetchReport, object: &ListedObject, refusal: Refusal) 
         Remembered::Permanent(_reason) => report.permanent_refused += 1,
         Remembered::Transient(_reason) => report.transient_refused += 1,
     }
-    warn!("object refused: key digest {digest}, {refusal:?}");
+    let line = refusal_line(&digest, &refusal);
+    warn!("{line}");
     report.refused.push((digest, refusal));
     report
 }
 
 
-/// At most `max_objects_per_run` loads or permanent refusals plus `TRANSIENT_BUDGET` transient ones per round; the rest is `deferred`.
+/// At most `max_objects_per_run` loads or permanent refusals plus `TRANSIENT_BUDGET` transient ones per round; the rest is `deferred`. The stop flag is read only here, before an object starts: an object in flight always finishes its load and its ledger row.
 pub fn handle_object(mut report: FetchReport, run: &SourceRun<'_>, object: &ListedObject, now: u64) -> FetchReport {
     if report.loaded + report.permanent_refused >= run.source.max_objects_per_run || report.transient_refused >= TRANSIENT_BUDGET {
         report.deferred += 1;
+    } else if (run.env.stop)() {
+        report.stopped += 1;
     } else {
         match process_object(run, object, now) {
             ObjectOutcome::Loaded => report.loaded += 1,
@@ -293,13 +301,29 @@ pub fn merge_reports(mut total: FetchReport, found: FetchReport) -> FetchReport 
     total.transient_refused += found.transient_refused;
     total.seen_full += found.seen_full;
     total.deletes_deferred += found.deletes_deferred;
+    total.stopped += found.stopped;
     total.refused.extend(found.refused);
     total.failed_sources.extend(found.failed_sources);
     total
 }
 
 
+/// A stop asked before the source starts counts the source once in `stopped`.
 pub fn fold_source(total: FetchReport, settings: &FetchSettings, source: &FetchSource, env: &FetchEnv<'_>, now: u64) -> FetchReport {
+    if (env.stop)() {
+        let stopped_source = FetchReport {
+            stopped: 1,
+            ..FetchReport::default()
+        };
+        merge_reports(total, stopped_source)
+    } else {
+        fold_started_source(total, settings, source, env, now)
+    }
+}
+
+
+/// A source the stop flag did not skip: its failure is reported, the others go on.
+pub fn fold_started_source(total: FetchReport, settings: &FetchSettings, source: &FetchSource, env: &FetchEnv<'_>, now: u64) -> FetchReport {
     match fetch_source(settings, source, env, now) {
         Ok(found) => {
             let (id, loaded, refused) = (&source.id, found.loaded, found.refused.len());
