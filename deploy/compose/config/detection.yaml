@@ -1,0 +1,20 @@
+audit_file: /var/lib/ostyr-detection/audit.log
+checkpoint_dir: /var/lib/ostyr-detection/checkpoints
+alerts_file: /var/lib/ostyr-detection/alerts.jsonl
+mapping_file: /etc/ostyr/detection-mapping.yaml
+rule_files: [/etc/ostyr/detection-rules.yaml]
+sink: postgres
+postgres:
+  host: postgres
+  database: ostyr
+  user: ostyr_service
+  password_file: /run/secrets/detection_pg_password
+  ca_file: /run/secrets/pg_ca
+ingest:
+  nats_url: "tls://nats:4222"
+  nats_tls_first: true
+  nats_ca_file: /run/secrets/pg_ca
+  nats_user: detection
+  nats_password_file: /run/secrets/nats_detection_password
+  nats_stream: events
+  nats_consumer: detection

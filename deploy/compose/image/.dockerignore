@@ -12,6 +12,8 @@
 !ostyr-siem-ingest
 !ostyr-metrics-ingest
 !ostyr-metric-alerts
+!ostyr-detect
 !siem-state
 !metrics-state
 !metric-alerts-state
+!detection-state

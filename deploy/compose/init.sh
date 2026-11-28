@@ -18,6 +18,7 @@ readonly SCHEMA_UID=65530
 readonly SIEM_UID=65529
 readonly METRICS_UID=65528
 readonly ALERTS_UID=65527
+readonly DETECTION_UID=65526
 readonly CERT_DAYS=825
 readonly KEY_BYTES=32
 readonly ALNUM='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
@@ -39,8 +40,8 @@ readonly NATS_STREAM=events
 readonly NATS_JS_PREFIX=JS.EVENTS.API
 readonly NATS_DEAD_SUBJECT='dead.events.*'
 readonly NATS_PULL_THRESHOLD=60s
-readonly NATS_CONSUMERS=(SIEM:siem_ingest:siem-ingest METRICS:metrics_ingest:metrics-ingest)
-readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts)
+readonly NATS_CONSUMERS=(SIEM:siem_ingest:siem-ingest METRICS:metrics_ingest:metrics-ingest DETECTION:detection:detection)
+readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection)
 readonly CLICKHOUSE_USERS=(schema ingest reader metrics)
 readonly CLICKHOUSE_SUBNET=172.29.63.0/24
 readonly CLICKHOUSE_DATABASE=ostyr
@@ -165,6 +166,7 @@ expected_owner() {
     clickhouse_ingest_password | nats_siem_password) printf '%s:%s' "$SIEM_UID" "$SIEM_UID" ;;
     clickhouse_metrics_password | nats_metrics_password) printf '%s:%s' "$METRICS_UID" "$METRICS_UID" ;;
     metricalerts_pg_password | metricalerts_clickhouse_password) printf '%s:%s' "$ALERTS_UID" "$ALERTS_UID" ;;
+    detection_pg_password | nats_detection_password) printf '%s:%s' "$DETECTION_UID" "$DETECTION_UID" ;;
     *) printf '0:0' ;;
     esac
 }
@@ -172,7 +174,7 @@ expected_owner() {
 expected_mode() {
     case "$1" in
     *.crt) printf '644' ;;
-    playbooks_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password) printf '400' ;;
+    playbooks_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password) printf '400' ;;
     *) printf '600' ;;
     esac
 }
@@ -284,7 +286,7 @@ ACCOUNT
 }
 
 nats_accounts() {
-    local admin_password="$1" gateway_password="$2" siem_password="$3" metrics_password="$4"
+    local admin_password="$1" gateway_password="$2" siem_password="$3" metrics_password="$4" detection_password="$5"
     cat <<ACCOUNTS
 accounts {
     EVENTS {
@@ -292,7 +294,7 @@ accounts {
         users: [{ user: admin, password: "$admin_password" }]
         exports: [
             { service: "events.*", accounts: [GATEWAY] }
-            { service: "$NATS_DEAD_SUBJECT", accounts: [SIEM, METRICS] }
+            { service: "$NATS_DEAD_SUBJECT", accounts: [SIEM, METRICS, DETECTION] }
 $(nats_consumer_exports)
         ]
     }
@@ -306,16 +308,18 @@ $(nats_consumer_exports)
     }
 $(nats_consumer_account SIEM siem_ingest "$siem_password" siem-ingest)
 $(nats_consumer_account METRICS metrics_ingest "$metrics_password" metrics-ingest)
+$(nats_consumer_account DETECTION detection "$detection_password" detection)
 }
 ACCOUNTS
 }
 
 make_nats_conf() {
-    local name=nats.conf temporary gateway_password admin_password siem_password metrics_password
+    local name=nats.conf temporary gateway_password admin_password siem_password metrics_password detection_password
     gateway_password="${secret_text[nats_gateway_password]}"
     admin_password="${secret_text[nats_admin_password]}"
     siem_password="${secret_text[nats_siem_password]}"
     metrics_password="${secret_text[nats_metrics_password]}"
+    detection_password="${secret_text[nats_detection_password]}"
     temporary="$(mktemp "$scratch/$name.XXXXXX")"
     cat >"$temporary" <<CONF
 server_name: ostyr-nats
@@ -330,12 +334,12 @@ tls {
     key_file: /run/secrets/nats_server_key
     handshake_first: true
 }
-$(nats_accounts "$admin_password" "$gateway_password" "$siem_password" "$metrics_password")
+$(nats_accounts "$admin_password" "$gateway_password" "$siem_password" "$metrics_password" "$detection_password")
 CONF
     if is_present "$SECRETS_DIR/$name"; then
         check_present "$name"
         if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then
-            printf 'error: %s is not the file init.sh renders from the four NATS password files, delete it and run init again\n' "$name" >&2
+            printf 'error: %s is not the file init.sh renders from the five NATS password files, delete it and run init again\n' "$name" >&2
             exit 1
         fi
     else
@@ -576,6 +580,7 @@ make_random_file nats_gateway_password base64
 make_random_file nats_admin_password base64
 make_random_file nats_siem_password base64
 make_random_file nats_metrics_password base64
+make_random_file nats_detection_password base64
 make_nats_conf
 for clickhouse_user in "${CLICKHOUSE_USERS[@]}"; do
     make_random_file "clickhouse_${clickhouse_user}_password" base64
@@ -583,4 +588,5 @@ done
 make_clickhouse_users
 make_copy_file metricalerts_pg_password pg_service_password
 make_copy_file metricalerts_clickhouse_password clickhouse_reader_password
+make_copy_file detection_pg_password pg_service_password
 printf 'secrets ready in %s\n' "$SECRETS_DIR"
