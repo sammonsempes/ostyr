@@ -37,4 +37,6 @@ write_files:
     content: |
       [http]
       proxy = "${proxy_url}"
+runcmd:
+  - if systemctl cat docker.service >/dev/null 2>&1; then systemctl daemon-reload && systemctl restart docker.service; fi
 %{ endif ~}
