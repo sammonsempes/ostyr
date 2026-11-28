@@ -14,7 +14,7 @@ use thiserror::Error;
 pub const MIGRATION_NAMESPACE: &str = "hunt_packs";
 
 
-pub const MIGRATIONS: [Migration; 6] = [
+pub const MIGRATIONS: [Migration; 7] = [
     Migration {
         version: "hunt_packs_0001",
         sql: include_str!("../migrations/hunt_packs_0001.sql"),
@@ -38,6 +38,10 @@ pub const MIGRATIONS: [Migration; 6] = [
     Migration {
         version: "hunt_packs_0006",
         sql: include_str!("../migrations/hunt_packs_0006.sql"),
+    },
+    Migration {
+        version: "hunt_packs_0007",
+        sql: include_str!("../migrations/hunt_packs_0007.sql"),
     },
 ];
 

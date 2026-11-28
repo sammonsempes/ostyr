@@ -1,5 +1,5 @@
 use crate::error::shown_id;
-use crate::model::{HuntPack, Source};
+use crate::model::{EntityKind, HuntPack, Source};
 use crate::types::StatementFn;
 use chrono::{DateTime, Datelike, Utc};
 use core_pg::error::PgError;
@@ -52,11 +52,20 @@ pub enum PackRefusal {
 }
 
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The entities a statistical hunt matched, in alert order, and what kind they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entities {
+    pub kind: EntityKind,
+    pub names: Vec<String>,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HuntOutcome {
     pub matches: u64,
     pub finding: bool,
     pub bound: Option<u64>,
+    pub entities: Option<Entities>,
 }
 
 
@@ -307,6 +316,7 @@ pub fn execute_pack_timed(
         matches,
         finding: matches > pack.baseline.max_matches,
         bound: None,
+        entities: None,
     })
 }
 

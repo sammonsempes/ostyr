@@ -3,14 +3,17 @@ mod settings;
 mod types;
 
 
+use alerts::error::StoreError;
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
 use core_config::reload::{current_config, ReloadContext, ReloadEngine};
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, TenantScope};
 use hunt_packs::clock::Reading;
+use hunt_packs::finding_alerts::Publication;
 use hunt_packs::model::{Cost, HuntPack};
 use hunt_packs::packs::{load_packs_partial, MAX_ENTRIES};
+use hunt_packs::publish::{publish_window, PublishError, Stage};
 use hunt_packs::run::{HuntOutcome, RunError};
 use hunt_packs::schedule::due_runs;
 use hunt_packs::service::{reload_round, run_service, settings_digest, tick_round, ServiceReport, SettingsSource};
@@ -18,7 +21,7 @@ use hunt_packs::settings::{open_hunt, HuntSettings};
 use hunt_packs::stat_model::{StatHunt, Statistic};
 use hunt_packs::store::{Param, GET_SQL, SET_SQL};
 use hunt_packs::tick::{never_stopped, Hooks, DEFAULT_MAX_TENANTS};
-use hunt_packs::types::SleepFuture;
+use hunt_packs::types::{ControlFuture, ExecFuture, InsertFuture, PublishFuture, SleepFuture};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::error::Error;
@@ -190,6 +193,34 @@ fn exec_over(store: &Store) -> impl FnMut(&TenantScope, &'static str, Vec<Param>
 }
 
 
+fn idle_publish(_publication: Publication) -> PublishFuture {
+    Box::pin(ready(Err(PublishError {
+        stage: Stage::Done,
+        reason: "no finding is expected".to_owned(),
+        broken: false,
+    })))
+}
+
+
+/// `publish_window` over the in-memory store, a recording-free insert and a control that always succeeds.
+fn publish_over(store: &Rc<Store>) -> impl FnMut(Publication) -> PublishFuture {
+    let shared = Rc::clone(store);
+    move |publication| -> PublishFuture {
+        let held = Rc::clone(&shared);
+        Box::pin(async move {
+            let mut exec = move |scope: &TenantScope, sql: &'static str, params: Vec<Param>| -> ExecFuture<'static> {
+                Box::pin(ready(answer(&held, scope, sql, &params)))
+            };
+            let mut insert = |_scope: &TenantScope, found: Vec<alerts::model::Alert>| -> InsertFuture<'static> {
+                Box::pin(ready(Ok::<usize, StoreError>(found.len())))
+            };
+            let mut control = |_sql: &'static str| -> ControlFuture<'static> { Box::pin(ready(Ok(()))) };
+            publish_window(&mut exec, &mut insert, &mut control, &never_stopped, &publication).await
+        })
+    }
+}
+
+
 async fn drive(rig: &Rig, max_ticks: u64, hang: bool, on_sleep: &mut OnSleep<'_>) -> Result<ServiceReport, Box<dyn Error>> {
     let store: Store = RefCell::new(HashMap::new());
     let mut exec = exec_over(&store);
@@ -200,12 +231,15 @@ async fn drive(rig: &Rig, max_ticks: u64, hang: bool, on_sleep: &mut OnSleep<'_>
             matches: 0,
             finding: false,
             bound: None,
+            entities: None,
         })
     };
+    let mut idle = idle_publish;
     let mut hooks = Hooks {
         run: &mut runner,
         due: due_runs,
         stopped: &never_stopped,
+        publish: &mut idle,
     };
     let mut clock = || Reading {
         wall: rig.wall.get(),
@@ -582,10 +616,12 @@ async fn a_tick_refused_for_its_limits_is_counted() -> TestResult {
     let store: Store = RefCell::new(HashMap::new());
     let mut exec = exec_over(&store);
     let mut runner = |_pack: &HuntPack, _tenant: &str, _end: i64| -> Result<HuntOutcome, RunError> { Err(RunError::Window) };
+    let mut idle = idle_publish;
     let mut hooks = Hooks {
         run: &mut runner,
         due: due_runs,
         stopped: &never_stopped,
+        publish: &mut idle,
     };
     let mut report = ServiceReport::default();
     tick_round(&settings, START, &mut exec, &mut hooks, &mut report).await;
@@ -623,6 +659,7 @@ fn stat_hunt(statistic: Statistic) -> StatHunt {
     StatHunt {
         id: "rare-process".to_owned(),
         statistic,
+        entity_kind: hunt_packs::model::EntityKind::Host,
         query: "SELECT 1 FROM events WHERE tenant = {tenant:String} AND t >= {window_start:DateTime64(3)} AND t < {window_end:DateTime64(3)}"
             .to_owned(),
         schedule_seconds: HOUR as u64,
@@ -658,10 +695,12 @@ async fn statistical_hunts_are_scheduled_beside_the_packs_and_a_clash_is_dropped
         seen.borrow_mut().push((tenant.to_owned(), pack.id.clone(), end));
         Err(RunError::Window)
     };
+    let mut idle = idle_publish;
     let mut hooks = Hooks {
         run: &mut runner,
         due: due_runs,
         stopped: &never_stopped,
+        publish: &mut idle,
     };
     let mut report = ServiceReport::default();
     tick_round(&settings, START, &mut exec, &mut hooks, &mut report).await;
@@ -677,19 +716,22 @@ async fn a_finding_refused_for_good_is_counted_in_the_service_report() -> TestRe
     let rig = rig()?;
     let mut settings = (*current_config(&rig.engine)).clone();
     settings.tenants = vec!["a".to_owned()];
-    let store: Store = RefCell::new(HashMap::new());
+    let store: Rc<Store> = Rc::new(RefCell::new(HashMap::new()));
     let mut exec = exec_over(&store);
+    let mut persisting = publish_over(&store);
     let mut runner = |_pack: &HuntPack, _tenant: &str, _end: i64| -> Result<HuntOutcome, RunError> {
         Ok(HuntOutcome {
             matches: u64::MAX,
             finding: true,
             bound: None,
+            entities: None,
         })
     };
     let mut hooks = Hooks {
         run: &mut runner,
         due: due_runs,
         stopped: &never_stopped,
+        publish: &mut persisting,
     };
     let mut report = ServiceReport::default();
     tick_round(&settings, START, &mut exec, &mut hooks, &mut report).await;

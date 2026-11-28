@@ -158,7 +158,8 @@ fn count_is_read_and_compared_to_the_baseline() -> TestResult {
         HuntOutcome {
             matches: COUNT,
             finding: true,
-            bound: None
+            bound: None,
+            entities: None
         }
     );
     assert!(seen.starts_with("POST /?"), "{seen}");
@@ -171,7 +172,8 @@ fn count_is_read_and_compared_to_the_baseline() -> TestResult {
         HuntOutcome {
             matches: 0,
             finding: false,
-            bound: None
+            bound: None,
+            entities: None
         }
     );
     Ok(())
