@@ -86,6 +86,10 @@ pub enum ListenError {
     BadForwardBatch,
     #[error("the listener kind cannot change on reload: restart the collector")]
     KindChanged,
+    #[error("{0} cannot change on reload: restart the collector")]
+    StartOnly(&'static str),
+    #[error("the settings file must name {0}")]
+    MissingPath(&'static str),
     #[error("the admission limits are invalid")]
     Limits(#[from] ConfigError),
     #[error("the settings file cannot be loaded")]
@@ -131,4 +135,40 @@ pub enum FlowStoreError {
     Encode(#[from] serde_json::Error),
     #[error("a flow record cannot be appended to the spool")]
     Spool(#[from] SpoolError),
+}
+
+
+#[derive(Debug, Error)]
+pub enum ServeError {
+    #[error("usage: ostyr-site-collector <settings-file>")]
+    Usage,
+    #[error("the settings file cannot be loaded")]
+    Settings(#[from] core_config::error::ConfigError),
+    #[error("the settings are refused")]
+    Listen(#[from] ListenError),
+    #[error("the spool cannot be opened")]
+    Spool(#[from] SpoolError),
+    #[error("the agent spool directory is refused")]
+    AgentSpool(#[from] agent_channel::error::AppError),
+    #[error("the audit file cannot be opened")]
+    Audit(#[from] core_audit::error::AuditError),
+    #[error("the settings file cannot be watched")]
+    Watch(#[from] core_config::error::WatchError),
+    #[error("the signals cannot be registered")]
+    Signals(#[from] io::Error),
+    #[error("the receive thread panicked")]
+    WorkerPanicked,
+}
+
+
+#[derive(Debug, Error)]
+pub enum DropsUnavailable {
+    #[error("the inode of the listener socket cannot be read")]
+    Inode(#[source] io::Error),
+    #[error("the kernel UDP socket table cannot be read")]
+    Table(#[source] io::Error),
+    #[error("a row of the kernel UDP socket table holds a bad drops count")]
+    Malformed(#[source] ParseIntError),
+    #[error("the listener socket is not in the kernel UDP socket tables")]
+    NotListed,
 }

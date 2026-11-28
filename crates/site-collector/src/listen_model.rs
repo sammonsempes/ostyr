@@ -6,6 +6,7 @@ use crate::types::Millis;
 use arc_swap::ArcSwap;
 use serde::Deserialize;
 use std::net::{IpAddr, UdpSocket};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 
@@ -113,6 +114,12 @@ pub struct ListenerSettings {
     pub drop_unknown: bool,
     #[serde(default)]
     pub sources: Vec<IpAddr>,
+    #[serde(default)]
+    pub audit_file: Option<String>,
+    #[serde(default)]
+    pub spool_dir: Option<String>,
+    #[serde(default)]
+    pub agent_spool_file: Option<String>,
     #[serde(skip)]
     pub bind_failed: Arc<AtomicBool>,
 }
@@ -127,6 +134,7 @@ pub struct ListenerStats {
     pub dropped_too_long: u64,
     pub dropped_parse: u64,
     pub dropped_unknown: u64,
+    pub dropped_undeclared_rate: u64,
     pub flows_accepted: u64,
     pub flow_records: u64,
     pub flow_records_over_budget: u64,
@@ -139,6 +147,7 @@ pub struct ListenerStats {
 pub struct Bound {
     pub listen: String,
     pub socket: UdpSocket,
+    pub named: AtomicU64,
 }
 
 
@@ -147,6 +156,7 @@ pub struct SharedSocket {
     pub bound: ArcSwap<Bound>,
     pub rebind_failures: AtomicU64,
     pub kind: ListenerKind,
+    pub swap_lost: AtomicU64,
 }
 
 
@@ -158,4 +168,12 @@ pub struct Runtime {
     pub templates: TemplateCache,
     pub applied: Arc<ListenerSettings>,
     pub last_prune_ms: Millis,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServicePaths {
+    pub audit_file: PathBuf,
+    pub spool_dir: PathBuf,
+    pub agent_spool_file: Option<PathBuf>,
 }
