@@ -1,6 +1,7 @@
 //! Metric alert rules (spec section 20): rule files and their pure evaluation over a series.
 
 pub mod alerting;
+pub mod baseline;
 pub mod error;
 pub mod evaluate;
 pub mod fetch;

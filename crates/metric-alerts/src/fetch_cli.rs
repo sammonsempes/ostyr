@@ -1,7 +1,9 @@
+use crate::baseline::scored_of;
 use crate::error::RuleError;
 use crate::fetch::{agent_for, fetch_points, load_fetch_settings, read_key, FetchError};
-use crate::query::{parse_tenant_id, rule_sql};
+use crate::query::{baseline_sql, parse_tenant_id, rule_sql};
 use crate::rules::load_rules;
+use crate::types::Point;
 use siem_schema::metrics::MetricsRetention;
 use std::io::{self, Write};
 use std::path::Path;
@@ -25,19 +27,32 @@ pub enum FetchCliError {
 }
 
 
-/// Runs every rule of the file for the tenant and prints `rule<TAB>ts<TAB>value` per point.
+/// Runs every rule of the file for the tenant and prints `rule<TAB>ts<TAB>value` per point; a baseline rule also prints `rule#history` and `rule#score` lines.
 pub fn run_files(settings: &str, rules: &str, tenant: &str, now: u64, out: &mut dyn Write) -> Result<(), FetchCliError> {
     let fetch_settings = load_fetch_settings(Path::new(settings))?;
     let agent = agent_for(&fetch_settings)?;
     let password = read_key(&fetch_settings)?;
     let scope = parse_tenant_id(tenant)?;
     let remaining = Duration::from_millis(fetch_settings.timeout_ms);
+    let retention = MetricsRetention::default();
     load_rules(Path::new(rules))?.rules.iter().try_for_each(|rule| {
-        let query = rule_sql(rule, &scope, now, &MetricsRetention::default())?;
-        fetch_points(&agent, &fetch_settings, &password, &query, remaining)?
-            .iter()
-            .try_for_each(|(timestamp, value)| writeln!(out, "{}\t{timestamp}\t{value}", rule.id).map_err(FetchCliError::from))
+        let recent = fetch_points(&agent, &fetch_settings, &password, &rule_sql(rule, &scope, now, &retention)?, remaining)?;
+        print_points(out, &rule.id, &recent)?;
+        let history = baseline_sql(rule, &scope, now, &retention)?
+            .map(|asked| fetch_points(&agent, &fetch_settings, &password, &asked, remaining))
+            .transpose()?
+            .unwrap_or_else(Vec::new);
+        print_points(out, &format!("{}#history", rule.id), &history)?;
+        print_points(out, &format!("{}#score", rule.id), &scored_of(&rule.condition, &recent, &history).scores)
     })
+}
+
+
+/// One `label<TAB>ts<TAB>value` line per point.
+pub fn print_points(out: &mut dyn Write, label: &str, points: &[Point]) -> Result<(), FetchCliError> {
+    points
+        .iter()
+        .try_for_each(|(timestamp, value)| writeln!(out, "{label}\t{timestamp}\t{value}").map_err(FetchCliError::from))
 }
 
 

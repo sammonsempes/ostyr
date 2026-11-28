@@ -1,3 +1,4 @@
+use crate::baseline::season_seconds;
 use crate::error::RuleError;
 use crate::model::{Capacity, Condition, Direction, Rule, RuleFile};
 use crate::token::is_token;
@@ -38,6 +39,18 @@ pub const MIN_FIT_POINTS: usize = 2;
 
 
 pub const MAX_FIT_POINTS: usize = 100_000;
+
+
+pub const MIN_BASELINE_SAMPLES: usize = 2;
+
+
+pub const EXCLUSIVE_FLOOR: f64 = 0.0;
+
+
+pub const MIN_BASELINE_SEASONS: u64 = 2;
+
+
+pub const MAX_DEVIATIONS: f64 = 1000.0;
 
 
 pub const MAX_DURATION_SECONDS: u64 = 2_592_000;
@@ -123,6 +136,23 @@ pub fn condition_ok(condition: &Condition) -> bool {
             threshold.is_finite() && clear.is_none_or(|level| level.is_finite() && clear_side_ok(*direction, level, *threshold))
         }
         Condition::Absence { interval } => (1..=MAX_DURATION_SECONDS).contains(interval),
+        Condition::Baseline {
+            season,
+            history,
+            deviations,
+            clear,
+            min_samples,
+            min_scale,
+            ..
+        } => {
+            (season_seconds(*season).saturating_mul(MIN_BASELINE_SEASONS)..=MAX_DURATION_SECONDS).contains(history)
+                && *deviations > EXCLUSIVE_FLOOR
+                && *deviations <= MAX_DEVIATIONS
+                && clear.is_none_or(|level| level.is_finite() && level <= *deviations)
+                && (MIN_BASELINE_SAMPLES..=MAX_FIT_POINTS).contains(min_samples)
+                && min_scale.is_finite()
+                && *min_scale > EXCLUSIVE_FLOOR
+        }
         Condition::Forecast {
             window,
             capacity,

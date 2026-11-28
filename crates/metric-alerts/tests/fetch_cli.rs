@@ -10,7 +10,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
-use stub::reply;
+use std::thread::{spawn, JoinHandle};
+use stub::{read_request, reply, serve_check};
 use tempfile::{tempdir, TempDir};
 
 
@@ -35,6 +36,11 @@ impl Write for Refusing {
 
 
 fn files(port: u16) -> Result<(TempDir, String, String), Box<dyn std::error::Error>> {
+    files_with(port, RULES)
+}
+
+
+fn files_with(port: u16, rules_body: &str) -> Result<(TempDir, String, String), Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     write_secret(dir.path().join("password"), "pw\n")?;
     let settings = dir.path().join("settings.yaml");
@@ -46,7 +52,7 @@ fn files(port: u16) -> Result<(TempDir, String, String), Box<dyn std::error::Err
         ),
     )?;
     let rules = dir.path().join("rules.yaml");
-    fs::write(&rules, RULES)?;
+    fs::write(&rules, rules_body)?;
     let settings_text = text(&settings);
     let rules_text = text(&rules);
     Ok((dir, settings_text, rules_text))
@@ -133,6 +139,97 @@ fn a_failing_writer_is_an_output_error() -> TestResult {
         FetchCliError::Output(io::Error::other("x")).to_string(),
         "the report could not be written"
     );
+    Ok(())
+}
+
+
+const BASELINE_RULES: &str = "rules:\n  - id: cpu\n    metric: host.cpu\n    condition: {kind: baseline, season: day, direction: above, history: 172800, deviations: 3, min_samples: 2, min_scale: 0.5}\n    close_after: 60\n    severity: high\n    runbook: https://r.example.org\n";
+
+
+const RECENT_BODY: &str = "1000000000\t50\n";
+
+
+const HISTORY_BODY: &str = "999827200\t10\n999913600\t10\n";
+
+
+struct FailOn(&'static str);
+
+
+impl Write for FailOn {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if String::from_utf8_lossy(bytes).contains(self.0) {
+            Err(io::Error::other("refused"))
+        } else {
+            Ok(bytes.len())
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+
+fn answer_with(listener: &TcpListener, status: &str, body: &str) -> io::Result<()> {
+    serve_check(listener)?;
+    let (mut stream, _) = listener.accept()?;
+    read_request(&mut stream)?;
+    let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body.as_bytes())
+}
+
+
+fn two_answers(listener: TcpListener, first: &'static str, second_status: &'static str, second: &'static str) -> JoinHandle<io::Result<()>> {
+    spawn(move || {
+        answer_with(&listener, "200 OK", first)?;
+        answer_with(&listener, second_status, second)
+    })
+}
+
+
+fn baseline_run(
+    first: &'static str,
+    second_status: &'static str,
+    second: &'static str,
+    out: &mut dyn Write,
+) -> Result<Result<(), FetchCliError>, Box<dyn std::error::Error>> {
+    let bound = TcpListener::bind("127.0.0.1:0")?;
+    let port = bound.local_addr()?.port();
+    let server = two_answers(bound, first, second_status, second);
+    let (_dir, settings, rules) = files_with(port, BASELINE_RULES)?;
+    let outcome = run_files(&settings, &rules, "acme", NOW, out);
+    server.join().map_err(|_| "server panicked")??;
+    Ok(outcome)
+}
+
+
+#[test]
+fn a_baseline_rule_prints_its_points_its_history_and_its_scores() -> TestResult {
+    let mut out = Vec::new();
+    baseline_run(RECENT_BODY, "200 OK", HISTORY_BODY, &mut out)??;
+    let expected = "cpu\t1000000000\t50\ncpu#history\t999827200\t10\ncpu#history\t999913600\t10\ncpu#score\t1000000000\t80\n";
+    assert_eq!(String::from_utf8(out)?, expected);
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_history_fetch_is_a_typed_error_after_the_recent_points() -> TestResult {
+    let mut out = Vec::new();
+    let outcome = baseline_run(RECENT_BODY, "500 Internal Server Error", "", &mut out)?;
+    assert!(matches!(outcome, Err(FetchCliError::Fetch(_))));
+    assert_eq!(String::from_utf8(out)?, "cpu\t1000000000\t50\n");
+    Ok(())
+}
+
+
+#[test]
+fn a_report_that_cannot_be_written_fails_at_the_history_and_at_the_scores() -> TestResult {
+    let history = baseline_run("", "200 OK", HISTORY_BODY, &mut FailOn("#history"))?;
+    assert!(matches!(history, Err(FetchCliError::Output(_))));
+    let score = baseline_run(RECENT_BODY, "200 OK", HISTORY_BODY, &mut FailOn("#score"))?;
+    assert!(matches!(score, Err(FetchCliError::Output(_))));
     Ok(())
 }
 

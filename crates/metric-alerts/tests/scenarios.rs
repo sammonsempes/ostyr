@@ -3,7 +3,7 @@ mod common;
 
 use common::types::TestResult;
 use core_config::parse::parse_document;
-use metric_alerts::evaluate::evaluate;
+use metric_alerts::evaluate::{evaluate, evaluate_with_capacity, Inputs};
 use metric_alerts::model::Rule;
 use metric_alerts::state::{phase_name, AlertState};
 use metric_alerts::types::{Point, Timestamp};
@@ -24,6 +24,8 @@ pub struct Step {
 pub struct Scenario {
     pub rule: Rule,
     pub points: Vec<Point>,
+    #[serde(default)]
+    pub history: Vec<Point>,
     pub steps: Vec<Step>,
 }
 
@@ -57,7 +59,16 @@ pub fn replay(scenario: &Scenario) -> Vec<(Timestamp, AlertState)> {
         .iter()
         .map(|step| {
             let visible: Vec<Point> = scenario.points.iter().filter(|point| point.0 <= step.at).copied().collect();
-            state = evaluate(&scenario.rule, &visible, &state, step.at);
+            state = evaluate_with_capacity(
+                &scenario.rule,
+                &visible,
+                &Inputs {
+                    capacity: None,
+                    history: &scenario.history,
+                },
+                &state,
+                step.at,
+            );
             (step.at, state)
         })
         .collect()
@@ -161,4 +172,52 @@ fn no_data_leaves_a_threshold_breach_as_it_was() -> TestResult {
     let state = evaluate(&scenario.rule, &[], &AlertState::Firing { since: FIRST_BREACH }, FIRING_AT);
     assert_eq!(state, AlertState::Firing { since: FIRST_BREACH });
     Ok(())
+}
+
+
+#[test]
+fn baseline_a_spike_at_a_quiet_hour_fires_after_for() -> TestResult {
+    check("baseline_spike")
+}
+
+
+#[test]
+fn baseline_the_same_value_at_its_normal_hour_does_not_fire() -> TestResult {
+    check("baseline_normal_hour")
+}
+
+
+#[test]
+fn baseline_flat_history_needs_a_real_jump() -> TestResult {
+    check("baseline_flat")
+}
+
+
+#[test]
+fn baseline_below_direction() -> TestResult {
+    check("baseline_below")
+}
+
+
+#[test]
+fn baseline_hysteresis_uses_the_clear_level() -> TestResult {
+    check("baseline_hysteresis")
+}
+
+
+#[test]
+fn baseline_with_too_few_samples_is_learning() -> TestResult {
+    check("baseline_learning")
+}
+
+
+#[test]
+fn baseline_week_season_fires_on_a_weekday() -> TestResult {
+    check("baseline_week_weekday")
+}
+
+
+#[test]
+fn baseline_week_season_does_not_fire_on_the_weekend_peak() -> TestResult {
+    check("baseline_week_weekend")
 }
