@@ -1,3 +1,4 @@
+use crate::budget::{admit, give_back, Context, SpanBudget};
 use crate::decode::decode_traces;
 use crate::insert::{insert_statement, stream_spans};
 use crate::model::Refusal;
@@ -39,6 +40,7 @@ pub struct RunReport {
     pub batches_sent: usize,
     pub failed_batch: Option<usize>,
     pub unsent_rows: usize,
+    pub rate_limited: u64,
     pub failure: Option<InsertClass>,
     pub revoked: bool,
 }
@@ -63,7 +65,13 @@ pub fn run_insert(
     elapsed: &ElapsedFn,
 ) -> Result<RunReport, RunError> {
     let traces = load_traces_settings(settings_path)?;
-    run_insert_with(&traces, request, tenant, sampling, now_nanos, elapsed, &|| true)
+    let budget = SpanBudget::default();
+    let context = Context {
+        sampling,
+        budget: &budget,
+        now_nanos,
+    };
+    run_insert_with(&traces, request, tenant, &context, elapsed, &|| true)
 }
 
 
@@ -72,14 +80,17 @@ pub fn run_insert_with(
     traces: &TracesSettings,
     request: &[u8],
     tenant: &str,
-    sampling: &Sampling,
-    now_nanos: u64,
+    context: &Context,
     elapsed: &ElapsedFn,
     admitted: &AdmittedFn,
 ) -> Result<RunReport, RunError> {
+    let now_nanos = context.now_nanos;
     let statement = insert_statement(&traces.database, &traces.table)?;
-    let outcome = decode_traces(request, tenant, &traces.limits, sampling, now_nanos);
+    let outcome = decode_traces(request, tenant, &traces.limits, context.sampling, now_nanos);
     let row_count = outcome.rows.len();
+    let admission = admit(context.budget, &traces.limits, now_nanos, row_count);
+    let mut rows = outcome.rows;
+    rows.truncate(admission.allowed);
     let settings = to_metrics_settings(traces);
     let mut link = None;
     let mut planned = 0;
@@ -106,7 +117,12 @@ pub fn run_insert_with(
             failed.get_or_insert(sent);
         }
     };
-    let refused = stream_spans(outcome.rows, &traces.limits, now_nanos, &mut emit)?;
+    let streamed = stream_spans(rows, &traces.limits, now_nanos, &mut emit);
+    let refused_rows = streamed.as_ref().map_or(admission.allowed, |counts| {
+        usize::try_from(counts.values().sum::<u64>()).unwrap_or(usize::MAX)
+    });
+    give_back(context.budget, refused_rows.saturating_add(unsent_rows));
+    let refused = streamed?;
     link.and_then(Result::err).map_or(Ok(()), |error| Err(RunError::Send(error)))?;
     Ok(RunReport {
         tenant: outcome.tenant,
@@ -119,6 +135,7 @@ pub fn run_insert_with(
         batches_sent: sent,
         failed_batch: failed,
         unsent_rows,
+        rate_limited: u64::try_from(admission.limited).unwrap_or(u64::MAX),
         failure,
         revoked,
     })
@@ -142,6 +159,7 @@ pub fn write_report(report: &RunReport, out: &mut dyn Write) -> io::Result<()> {
         .refused
         .iter()
         .try_for_each(|(reason, count)| writeln!(out, "refused {reason} {count}"))?;
+    writeln!(out, "rate_limited {}", report.rate_limited)?;
     writeln!(out, "batches planned {}", report.batches_planned)?;
     writeln!(out, "batches sent {}", report.batches_sent)?;
     report.failed_batch.iter().try_for_each(|index| writeln!(out, "failed batch {index}"))

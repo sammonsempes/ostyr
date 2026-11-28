@@ -15,11 +15,13 @@ use std::path::PathBuf;
 use std::time::Duration;
 use stub::serve;
 use tempfile::{tempdir, TempDir};
+use traces_ingest::budget::{Context, SpanBudget};
 use traces_ingest::insert::RefusedSpan;
 use traces_ingest::insert_cli::{insert_error_text, run_insert_cli, InsertCliError, INSERT_USAGE};
 use traces_ingest::model::{DropReason, Refusal};
-use traces_ingest::run::{run_insert, write_report, RunError, RunReport};
+use traces_ingest::run::{run_insert, run_insert_with, write_report, RunError, RunReport};
 use traces_ingest::sampling::Sampling;
+use traces_ingest::settings::load_traces_settings;
 
 
 const NOW: u64 = 1_700_000_000_000_000_000;
@@ -298,7 +300,10 @@ fn the_report_lists_counts_only() -> TestResult {
     let printed = String::from_utf8(out)?;
     assert!(printed.contains("tenant acme\nrows 1\nsampled_out 0\n"), "{printed}");
     assert!(printed.contains("dropped bad_id 1\n"), "{printed}");
-    assert!(printed.contains("batches planned 1\nbatches sent 0\nfailed batch 0\n"), "{printed}");
+    assert!(
+        printed.contains("rate_limited 0\nbatches planned 1\nbatches sent 0\nfailed batch 0\n"),
+        "{printed}"
+    );
     let refused = go(&rig, &bytes, "-x")?;
     let mut again = Vec::new();
     write_report(&refused, &mut again)?;
@@ -413,6 +418,7 @@ fn every_write_of_the_report_can_fail() -> TestResult {
         batches_sent: 0,
         failed_batch: Some(0),
         unsent_rows: 1,
+        rate_limited: 1,
         failure: None,
         revoked: false,
     };
@@ -426,6 +432,70 @@ fn every_write_of_the_report_can_fail() -> TestResult {
 
 
 const LOWERED_SPANS: usize = 10;
+
+
+fn shared(rig: &Rig, budget: &SpanBudget, bytes: &[u8]) -> Result<RunReport, Box<dyn std::error::Error>> {
+    let settings = load_traces_settings(&rig.settings)?;
+    let sampling = Sampling::default();
+    let context = Context {
+        sampling: &sampling,
+        budget,
+        now_nanos: NOW,
+    };
+    Ok(run_insert_with(&settings, bytes, "acme", &context, &|| Duration::ZERO, &|| true)?)
+}
+
+
+fn used(budget: &SpanBudget) -> Result<u64, Box<dyn std::error::Error>> {
+    Ok(budget.state.lock().map_err(|_| "poisoned")?.used)
+}
+
+
+#[test]
+fn a_failed_batch_gives_its_rows_back_so_a_retry_in_the_window_stores_everything() -> TestResult {
+    let rig = rig()?;
+    let budget = SpanBudget::default();
+    let server = serve(rig.listener.try_clone()?, vec![SERVER_ERROR, OK]);
+    let failed = shared(&rig, &budget, &good())?;
+    assert_eq!((failed.batches_sent, failed.unsent_rows, failed.rate_limited), (0, SPANS, 0));
+    assert_eq!(used(&budget)?, 0);
+    let retried = shared(&rig, &budget, &good())?;
+    assert_eq!((retried.batches_sent, retried.unsent_rows, retried.rate_limited), (1, 0, 0));
+    assert_eq!(used(&budget)?, SPANS as u64);
+    joined(server)?;
+    Ok(())
+}
+
+
+#[test]
+fn refused_rows_are_given_back() -> TestResult {
+    let rig = rig()?;
+    let budget = SpanBudget::default();
+    let old = NOW - YEAR_SECONDS * NANOS_PER_SECOND;
+    let report = shared(&rig, &budget, &request(vec![span(1, old, TRACE_ID_BYTES)]))?;
+    assert_eq!(report.refused.get(&RefusedSpan::TimestampOutOfRange), Some(&1));
+    assert_eq!(used(&budget)?, 0);
+    Ok(())
+}
+
+
+#[test]
+fn an_encode_error_gives_every_charged_row_back() -> TestResult {
+    let rig = rig()?;
+    let budget = SpanBudget::default();
+    let mut settings = load_traces_settings(&rig.settings)?;
+    settings.limits.max_batch_rows = 0;
+    let sampling = Sampling::default();
+    let context = Context {
+        sampling: &sampling,
+        budget: &budget,
+        now_nanos: NOW,
+    };
+    let outcome = run_insert_with(&settings, &good(), "acme", &context, &|| Duration::ZERO, &|| true);
+    assert!(outcome.is_err());
+    assert_eq!(used(&budget)?, 0);
+    Ok(())
+}
 
 
 fn with_limits(rig: &Rig, section: &str) -> TestResult {
