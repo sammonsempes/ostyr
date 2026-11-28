@@ -1,0 +1,32 @@
+[Unit]
+Description=Ostyr remote-desktop relay gate (token check in front of hbbr)
+Wants=network-online.target
+After=network-online.target rustdesk-hbbs.service rustdesk-hbbr.service
+ConditionPathExists=/usr/local/bin/ostyr-rd-gate
+ConditionPathExists=/etc/ostyr/rd-relay-keys.yaml
+
+[Service]
+User=rustdesk
+Group=rustdesk
+StateDirectory=ostyr-rd-gate
+RuntimeDirectory=ostyr-rd-gate
+RuntimeDirectoryMode=0700
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/local/sbin/ostyr-rd-gate-start
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

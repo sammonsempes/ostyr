@@ -2,7 +2,9 @@ use crate::common::types::TestResult;
 use proptest::prelude::*;
 use prost::Message;
 use remote_desktop::error::FrameError;
-use remote_desktop::frame::{decode_request_relay, encode_gate_request, minimal_header_length, read_frame, read_request_relay};
+use remote_desktop::frame::{
+    decode_request_relay, encode_gate_request, minimal_header_length, read_frame, read_frame_async, read_request_relay, read_request_relay_async,
+};
 use remote_desktop::model::{RendezvousMessage, RendezvousUnion, RequestRelay, MAX_FIRST_FRAME_BYTES};
 use std::io::{self, Cursor, Read};
 
@@ -338,7 +340,7 @@ fn no_client_field_reaches_the_gate_request() -> TestResult {
 
 #[test]
 fn the_gate_request_header_is_the_minimal_one_at_every_body_size() -> TestResult {
-    let sizes = [0, 1, SHORT_KEY, MID_KEY, LONG_KEY];
+    let sizes = [1, SHORT_KEY, MID_KEY, LONG_KEY];
     sizes.iter().try_for_each(|extra| -> TestResult {
         let key = "k".repeat(*extra);
         let frame = encode_gate_request("u", &key)?;
@@ -435,4 +437,60 @@ proptest! {
         let two = frame_with_header(&[], LONG_HEADER_LENGTH, small);
         prop_assert_eq!(read_frame(&mut Cursor::new(two)), Err(FrameError::TooLarge));
     }
+}
+
+
+const ALL_EMPTY_FRAME: [u8; 4] = [0x0c, 0x92, 0x01, 0x00];
+
+
+const TRUNCATED_BODY: [u8; 2] = [0x08, 0x01];
+
+
+const OVERSIZED_HEADER: [u8; 3] = [0x02, 0xff, 0x01];
+
+
+const NON_MINIMAL_FRAME: [u8; 3] = [0x05, 0x00, b'a'];
+
+
+const ZERO_FRAME: [u8; 1] = [0x00];
+
+
+fn frame_with(uuid: &str) -> Vec<u8> {
+    crate::common::gate::frame_of(RequestRelay {
+        uuid: uuid.to_owned(),
+        ..RequestRelay::default()
+    })
+}
+
+
+#[test]
+fn an_empty_uuid_or_licence_key_is_refused_on_decode_and_on_encode() -> TestResult {
+    let all_empty = ALL_EMPTY_FRAME;
+    assert_eq!(read_request_relay(&mut Cursor::new(all_empty.to_vec())), Err(FrameError::EmptyField));
+    assert_eq!(encode_gate_request("", "key"), Err(FrameError::EmptyField));
+    assert_eq!(encode_gate_request("uuid", ""), Err(FrameError::EmptyField));
+    assert!(read_request_relay(&mut Cursor::new(frame_with("u"))).is_ok());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_async_reader_reads_exactly_one_frame_and_applies_the_same_refusals() -> TestResult {
+    let mut stream = frame_with("u");
+    stream.extend_from_slice(EXTRA_FRAME);
+    let mut cursor = Cursor::new(stream);
+    let request = read_request_relay_async(&mut cursor).await?;
+    assert_eq!(request.uuid, "u");
+    assert_eq!(cursor.position() as usize, cursor.get_ref().len() - EXTRA_FRAME.len());
+    let mut truncated = Cursor::new(TRUNCATED_BODY.to_vec());
+    assert_eq!(read_frame_async(&mut truncated).await, Err(FrameError::Truncated));
+    let mut empty = Cursor::new(Vec::new());
+    assert_eq!(read_frame_async(&mut empty).await, Err(FrameError::Truncated));
+    let mut oversized = Cursor::new(OVERSIZED_HEADER.to_vec());
+    assert_eq!(read_frame_async(&mut oversized).await, Err(FrameError::TooLarge));
+    let mut non_minimal = Cursor::new(NON_MINIMAL_FRAME.to_vec());
+    assert_eq!(read_frame_async(&mut non_minimal).await, Err(FrameError::NonMinimalHeader));
+    let mut zero = Cursor::new(ZERO_FRAME.to_vec());
+    assert_eq!(read_frame_async(&mut zero).await, Err(FrameError::EmptyBody));
+    Ok(())
 }

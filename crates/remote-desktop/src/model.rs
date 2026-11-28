@@ -130,6 +130,8 @@ pub struct IssueRequest {
     pub conn_type: ConnType,
     #[serde(default)]
     pub viewer_subject: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub lifetime_seconds: u64,
 }
 

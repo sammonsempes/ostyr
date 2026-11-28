@@ -104,6 +104,9 @@ build {
       "${path.root}/rustdesk-relay/rustdesk-hbbr.service",
       "${path.root}/rustdesk-relay/ostyr-rustdesk-start",
       "${path.root}/rustdesk-relay/ostyr-rustdesk.nft",
+      "${path.root}/rustdesk-relay/ostyr-rd-gate.service",
+      "${path.root}/rustdesk-relay/rd-gate.yaml.in",
+      "${path.root}/rustdesk-relay/ostyr-rd-gate-start",
     ]
     destination = "/tmp/"
   }
@@ -124,9 +127,13 @@ build {
       "sudo install -m 644 /tmp/rustdesk-hbbs.service /etc/systemd/system/rustdesk-hbbs.service",
       "sudo install -m 644 /tmp/rustdesk-hbbr.service /etc/systemd/system/rustdesk-hbbr.service",
       "sudo install -m 644 /tmp/ostyr-rustdesk.nft /etc/nftables.conf",
+      "sudo install -m 644 /tmp/ostyr-rd-gate.service /etc/systemd/system/ostyr-rd-gate.service",
+      "sudo install -d -m 755 /etc/ostyr",
+      "sudo install -m 644 /tmp/rd-gate.yaml.in /etc/ostyr/rd-gate.yaml.in",
+      "sudo install -m 755 /tmp/ostyr-rd-gate-start /usr/local/sbin/ostyr-rd-gate-start",
       "sudo nft --check --file /etc/nftables.conf",
       "sudo systemctl enable nftables rustdesk-hbbs rustdesk-hbbr",
-      "rm -f /tmp/hbbs-binary /tmp/hbbr-binary /tmp/rustdesk-hbbs.service /tmp/rustdesk-hbbr.service /tmp/ostyr-rustdesk-start /tmp/ostyr-rustdesk.nft",
+      "rm -f /tmp/hbbs-binary /tmp/hbbr-binary /tmp/rustdesk-hbbs.service /tmp/rustdesk-hbbr.service /tmp/ostyr-rustdesk-start /tmp/ostyr-rustdesk.nft /tmp/ostyr-rd-gate.service /tmp/rd-gate.yaml.in /tmp/ostyr-rd-gate-start",
       "sudo systemctl enable qemu-guest-agent",
       "sudo systemctl enable cloud-init",
       "sudo passwd -l ubuntu",

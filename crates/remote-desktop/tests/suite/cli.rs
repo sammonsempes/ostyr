@@ -714,3 +714,44 @@ fn the_cli_issues_a_device_token_that_only_a_device_session_accepts() -> TestRes
     assert!(request_failure(&seed, &device_json.replace("\"role\":\"device\",", "")));
     Ok(())
 }
+
+
+const SESSION_BYTE: u8 = 0x0a;
+
+
+const TOKEN_KINDS: usize = 2;
+
+
+#[test]
+fn a_given_session_id_is_signed_into_both_tokens_and_a_bad_one_is_refused() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let seed = seed_file(&dir, "seed", &HEXLOWER.encode(&[RELAY_SEED; SEED_LENGTH]), OWNER_ONLY)?;
+    let session = "0a".repeat(remote_desktop::model::SESSION_ID_LENGTH);
+    let request = |role: &str, extra: &str| {
+        format!(
+            "{{\"key_id\":\"relay-1\",\"tenant\":\"{TENANT}\",\"device_peer_id\":\"{PEER}\",\"role\":\"{role}\",{extra}\"session_id\":\"{session}\",\"lifetime_seconds\":{LIFETIME}}}"
+        )
+    };
+    let setup = setup()?;
+    let mut sessions = Vec::new();
+    ["viewer", "device"].iter().try_for_each(|role| -> TestResult {
+        let extra = if *role == "viewer" { "\"viewer_subject\":\"alice\"," } else { "" };
+        let mut out = Vec::new();
+        write_issued(&[&seed, &request(role, extra)], NOW, os_random, &mut out)?;
+        let token = String::from_utf8(out)?;
+        sessions.push(remote_desktop::token::signed_claims(&setup.verifier, token.trim(), NOW)?.session_id);
+        Ok(())
+    })?;
+    assert_eq!(sessions, vec![[SESSION_BYTE; remote_desktop::model::SESSION_ID_LENGTH]; TOKEN_KINDS]);
+    let short = request("device", "").replace(&session, "0a0a");
+    assert!(matches!(
+        write_issued(&[&seed, &short], NOW, os_random, &mut Vec::new()),
+        Err(CliError::SessionLength)
+    ));
+    let not_hex = request("device", "").replace(&session, &"zz".repeat(remote_desktop::model::SESSION_ID_LENGTH));
+    assert!(matches!(
+        write_issued(&[&seed, &not_hex], NOW, os_random, &mut Vec::new()),
+        Err(CliError::Hex(_))
+    ));
+    Ok(())
+}
