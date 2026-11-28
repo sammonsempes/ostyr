@@ -1,6 +1,7 @@
 use crate::correlation::invalid;
 use crate::error::CorrelationError;
 use serde::{Deserialize, Serialize};
+use unicode_general_category::{get_general_category, GeneralCategory};
 
 
 pub const MAX_TITLE_CHARS: usize = 200;
@@ -43,14 +44,20 @@ pub fn parse_level(rule: &str, text: Option<&str>) -> Result<Option<Level>, Corr
 }
 
 
-/// Refuses a title that is empty, too long or holds a control character; the refusal names the rule by `rule`, never by the title.
+/// A control or format character (the bidi controls and the zero-width ones included).
+pub fn unseen(character: char) -> bool {
+    character.is_control() || get_general_category(character) == GeneralCategory::Format
+}
+
+
+/// Refuses a title that is empty, too long or holds a control or format character; the refusal names the rule by `rule`, never by the title.
 pub fn check_title(rule: &str, title: &str) -> Result<(), CorrelationError> {
     if title.trim().is_empty() {
         Err(invalid(rule, "title", "empty".to_string()))
     } else if title.chars().count() > MAX_TITLE_CHARS {
         Err(invalid(rule, "title", "too long".to_string()))
-    } else if title.chars().any(char::is_control) {
-        Err(invalid(rule, "title", "holds a control character".to_string()))
+    } else if title.chars().any(unseen) {
+        Err(invalid(rule, "title", "holds a control or format character".to_string()))
     } else {
         Ok(())
     }

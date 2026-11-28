@@ -20,8 +20,10 @@ sigma-sql = { version = "0.0.0", path = "../sigma-sql" }
 thiserror = "2"
 time = { version = "0.3", features = ["parsing"] }
 tracing = "0.1"
+unicode-general-category = "1"
 
 [target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs", "process"] }
 signal-hook = "0.4.6"
 
 [dev-dependencies]

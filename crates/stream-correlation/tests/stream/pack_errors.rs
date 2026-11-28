@@ -1,0 +1,149 @@
+use crate::pack_support::{error_chain, good_pack, put, refusal};
+use crate::support::{BRUTE_FORCE, LOGIN};
+use crate::types::TestResult;
+use sigma_sql::error::SigmaError;
+use stream_correlation::error::CorrelationError;
+use stream_correlation::level::check_title;
+use stream_correlation::pack::{correlation_class, correlation_rule, rule_parser_refusal, NO_RULE};
+use stream_correlation::pack_reload::pack_refusal;
+
+
+const HOSTILE_ID: &str = "x\\u202e\\u001b[31m\\nMARKERHOSTILE";
+
+
+fn hostile_brute() -> String {
+    BRUTE_FORCE.replace("id: brute-force", &format!("id: \"{HOSTILE_ID}\""))
+}
+
+
+fn hostile_rule(from: &str, to: &str) -> String {
+    [LOGIN, &hostile_brute().replace(from, to)].join("\n---\n")
+}
+
+
+fn assert_one_plain_line(text: &str) {
+    assert!(!text.contains("MARKERHOSTILE"), "{text:?}");
+    assert!(!text.contains(['\u{1b}', '\u{202e}', '\n', '\r']), "{text:?}");
+}
+
+
+fn assert_refusal_is_plain(rules: &str) -> TestResult {
+    let dir = good_pack()?;
+    put(dir.path(), "rules.yml", rules)?;
+    let error = refusal(dir.path())?;
+    let shown = error.to_string();
+    assert_one_plain_line(&shown);
+    assert_one_plain_line(&error_chain(&error));
+    let audit_reason = pack_refusal(error).to_string();
+    assert_one_plain_line(&audit_reason);
+    Ok(())
+}
+
+
+#[test]
+fn a_bad_level_never_shows_the_rule_id_raw() -> TestResult {
+    assert_refusal_is_plain(&hostile_rule("correlation:", "level: bogus\ncorrelation:"))
+}
+
+
+#[test]
+fn a_duplicate_id_never_shows_the_rule_id_raw() -> TestResult {
+    let id = hostile_brute();
+    assert_refusal_is_plain(&[LOGIN, &id, &id].join("\n---\n"))
+}
+
+
+#[test]
+fn a_bad_timespan_never_shows_the_rule_id_raw() -> TestResult {
+    assert_refusal_is_plain(&hostile_rule("timespan: 5m", "timespan: 5x"))
+}
+
+
+#[test]
+fn an_unsupported_key_never_shows_the_rule_id_raw() -> TestResult {
+    assert_refusal_is_plain(&hostile_rule("correlation:", "bogus: 1\ncorrelation:"))
+}
+
+
+#[test]
+fn a_hostile_title_never_reaches_the_refusal() -> TestResult {
+    let title = hostile_brute().replace("title: Brute force", "title: \"Brute\\u202e\\u001b[31m\\nMARKERHOSTILE\"");
+    assert_refusal_is_plain(&[LOGIN, &title].join("\n---\n"))
+}
+
+
+#[test]
+fn format_characters_are_refused_in_a_title() -> TestResult {
+    assert!(check_title("r", "a\u{202e}b").is_err());
+    assert!(check_title("r", "a\u{200b}b").is_err());
+    check_title("r", "plain title")?;
+    Ok(())
+}
+
+
+fn named() -> String {
+    "MARKERHOSTILE\u{1b}".to_string()
+}
+
+
+#[test]
+fn every_parser_error_has_a_fixed_class_and_a_shown_rule() -> TestResult {
+    let cases = vec![
+        CorrelationError::Sigma(SigmaError::Unsupported {
+            rule: named(),
+            construct: named(),
+        }),
+        CorrelationError::Sigma(SigmaError::UnknownModifier {
+            rule: named(),
+            field: named(),
+            modifier: named(),
+        }),
+        CorrelationError::Sigma(SigmaError::UnmappedField {
+            rule: named(),
+            field: named(),
+            category: named(),
+        }),
+        CorrelationError::Sigma(SigmaError::BadCondition {
+            rule: named(),
+            reason: named(),
+        }),
+        CorrelationError::Sigma(SigmaError::MissingSelection {
+            rule: named(),
+            name: named(),
+        }),
+        CorrelationError::Sigma(SigmaError::BadValue {
+            rule: named(),
+            field: named(),
+            reason: named(),
+        }),
+        CorrelationError::Sigma(SigmaError::BadIdentifier(named())),
+        CorrelationError::Unsupported {
+            rule: named(),
+            construct: named(),
+        },
+        CorrelationError::Invalid {
+            rule: named(),
+            field: named(),
+            reason: named(),
+        },
+        CorrelationError::Schema {
+            rule: named(),
+            field_path: named(),
+            class: named(),
+        },
+        CorrelationError::UnknownReference { rule: named() },
+        CorrelationError::Duplicate(named()),
+        CorrelationError::MissingTimestamp,
+        CorrelationError::InFile {
+            file: named(),
+            source: Box::new(CorrelationError::Duplicate(named())),
+        },
+    ];
+    cases
+        .into_iter()
+        .for_each(|error| assert_one_plain_line(&rule_parser_refusal(error).to_string()));
+    assert_eq!(correlation_rule(&CorrelationError::MissingTimestamp), NO_RULE);
+    assert_eq!(correlation_class(&CorrelationError::MissingTimestamp), "invalid rule");
+    assert_eq!(correlation_class(&CorrelationError::Duplicate(named())), "duplicate rule identifier");
+    Ok(())
+}
