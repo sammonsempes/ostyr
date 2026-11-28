@@ -97,6 +97,7 @@ pub struct Store {
     pub cursors: Mutex<BTreeMap<String, String>>,
     pub fail_cursor_read: bool,
     pub fail_cursor_write: bool,
+    pub cursor_error: Option<fn() -> PgError>,
 }
 
 
@@ -156,7 +157,12 @@ pub fn executor<'a>(store: &'a Store) -> impl Fn(TenantScope, &'static str, Vec<
         let late_failure = store.fail_from_lookup.is_some_and(|from| lookups_so_far(store) >= from);
         let cursor_failure = (store.fail_cursor_read && sql == CURSOR_READ_SQL) || (store.fail_cursor_write && sql == CURSOR_WRITE_SQL);
         if store.fail || cursor_failure || (store.fail_lookup && sql == ALERTED_SQL) || (late_failure && sql == ALERTED_SQL) {
-            Box::pin(ready(Err(PgError::InvalidTenant)))
+            let failure = if cursor_failure {
+                store.cursor_error.map_or(PgError::InvalidTenant, |make| make())
+            } else {
+                PgError::InvalidTenant
+            };
+            Box::pin(ready(Err(failure)))
         } else if sql == CURSOR_READ_SQL || sql == CURSOR_WRITE_SQL {
             Box::pin(ready(cursor_statement(store, &scope, sql, &params)))
         } else if sql == ALERTED_SQL {
@@ -365,6 +371,7 @@ fn a_delay_raises_no_alert_and_the_cut_waits() -> TestResult {
 fn key_of(path_digest: &str, started_micros: u64, round: u64) -> RoundKey {
     RoundKey {
         path_digest: path_digest.to_owned(),
+        lease_file: String::new(),
         started_micros,
         round,
     }
@@ -1131,5 +1138,78 @@ fn the_path_digest_follows_the_canonical_path_dot_dot_included_and_a_missing_pat
     assert_eq!(path_digest(&missing), path_digest(&missing));
     assert_ne!(path_digest(&missing), path_digest(&real));
     assert_eq!(path_digest(&real).len(), alerts::id::ID_HEX_LENGTH);
+    Ok(())
+}
+
+
+const DEADLINE_SECONDS: u64 = 5;
+
+
+fn client_deadline() -> PgError {
+    PgError::ClientDeadline { seconds: DEADLINE_SECONDS }
+}
+
+
+#[tokio::test]
+async fn a_cursor_write_the_client_gave_up_on_is_worded_may_be_stored() -> TestResult {
+    std::sync::LazyLock::force(&ANCHOR);
+    let scope = tenant_scope("acme")?;
+    let store = Store {
+        fail_cursor_write: true,
+        cursor_error: Some(client_deadline),
+        ..Store::default()
+    };
+    let exec = executor(&store);
+    let leases = many_leases(SIXTY_THOUSAND + GENUINE)?;
+    store_alerted(&store, &leases, SPOOFED)?;
+    set_cursor(&store, "acme", &WRAPPED_START.to_string())?;
+    let (capture, dispatch) = capture_dispatch()?;
+    let guard = tracing::dispatcher::set_default(&dispatch);
+    run_cursor(&exec, &scope, &leases).await?;
+    drop(guard);
+    let text = captured_text(&capture)?;
+    assert_eq!(text.matches("cursor may be stored").count(), 1, "{text}");
+    assert!(!text.contains("cursor not stored"), "{text}");
+    Ok(())
+}
+
+
+#[test]
+fn a_relative_path_digests_as_its_absolute_form_and_an_empty_path_as_written() -> TestResult {
+    let relative = std::path::Path::new("no-such-dir-t907e/kea-leases4.csv");
+    assert_eq!(path_digest(relative), path_digest(&std::path::absolute(relative)?));
+    assert_ne!(path_digest(relative), path_digest(std::path::Path::new("other-dir/kea-leases4.csv")));
+    let empty = path_digest(std::path::Path::new(""));
+    assert_eq!(empty, path_digest(std::path::Path::new("")));
+    assert_ne!(empty, path_digest(relative));
+    Ok(())
+}
+
+
+#[cfg(unix)]
+#[test]
+fn two_names_that_differ_only_in_invalid_utf8_never_share_a_digest() -> TestResult {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir()?;
+    let first = dir.path().join(OsStr::from_bytes(b"\xff.csv"));
+    let second = dir.path().join(OsStr::from_bytes(b"\xfe.csv"));
+    assert_eq!(first.to_string_lossy(), second.to_string_lossy());
+    assert_ne!(path_digest(&first), path_digest(&second));
+    Ok(())
+}
+
+
+#[test]
+fn the_loss_alert_names_the_configured_lease_file() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let key = RoundKey {
+        lease_file: "/var/lib/kea/kea-leases4.csv".to_owned(),
+        ..RoundKey::default()
+    };
+    let alert = dropped_alert(&scope, THREE_CHUNKS, NOW_MICROS, &key);
+    assert!(alert.summary.text.contains("/var/lib/kea/kea-leases4.csv"), "{}", alert.summary.text);
+    let other = dropped_alert(&scope, THREE_CHUNKS, NOW_MICROS, &RoundKey::default());
+    assert_eq!(alert.id, other.id);
     Ok(())
 }
