@@ -446,6 +446,20 @@ toolchains_dir_refused() {
     [ "$status" -eq 0 ] && [ ! -e "$HARNESS/stage-tcdir" ]
 }
 
+toolchain_symlink_refused() {
+    local prefix="$1"
+    local toolchain
+    toolchain="$(basename "$(ls -d "$BUILDER_HOME/.rustup/toolchains/$prefix"-* | head -n 1)")"
+    rm -rf "$HARNESS/ovl" "$HARNESS/tc-target"
+    mkdir -p "$HARNESS/ovl/upper" "$HARNESS/ovl/work" "$HARNESS/tc-target"
+    chmod 0777 "$HARNESS/tc-target"
+    ln -s "$HARNESS/tc-target" "$HARNESS/ovl/upper/$toolchain"
+    printf '%s %s\noverlay %s %s %s\n' "$FAKE_CARGO_HOME" "$BUILDER_HOME/.cargo" "$BUILDER_HOME/.rustup/toolchains" "$HARNESS/ovl/upper" "$HARNESS/ovl/work" \
+        >"$HARNESS/map-overlay"
+    refused_naming "$BUILDER_HOME/.rustup/toolchains/$toolchain is a symbolic link" run_build_env "$HARNESS/stage-tclink" NS_MAP="$HARNESS/map-overlay" &&
+        [ ! -e "$HARNESS/stage-tclink" ]
+}
+
 settings_refused() {
     local owner="$1"
     local mode="$2"
@@ -634,6 +648,8 @@ expect "a checkout path holding a newline is refused by name before the walk" ch
 expect "a stage path holding a newline is refused by name, nothing made" stage_newline_refused
 expect "a stage whose parent does not exist is refused by name, nothing made" stage_parent_missing_refused
 expect "a stage 70 levels below a uid 1000 directory is refused, nothing staged" stage_not_cut_deep
+expect "a symlinked pinned nightly toolchain is refused naming it" toolchain_symlink_refused "$PINNED_NIGHTLY"
+expect "a symlinked stable toolchain is refused naming it" toolchain_symlink_refused "$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$REPO_DIR/rust-toolchain.toml")"
 expect "a 0777 .rustup/toolchains is refused by name" toolchains_dir_refused 0:0 0777 'is group- or other-writable'
 expect "a uid 1000 .rustup/toolchains is refused by name" toolchains_dir_refused 1000:1000 0755 'is owned by uid 1000'
 expect "a 0666 .rustup/settings.toml is refused by name" settings_refused 0:0 0666 'is group- or other-writable'

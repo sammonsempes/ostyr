@@ -100,6 +100,10 @@ readonly REPO_ANCESTORS
 
 refuse_untrusted_walk() {
     local directory owner mode
+    case "$1" in
+    /*) ;;
+    *) fail "$1 is not an absolute path" ;;
+    esac
     while IFS= read -r directory; do
         [ -d "$directory" ] && [ ! -L "$directory" ] || fail "$directory is missing or is a symbolic link"
         owner="$(stat -c %u "$directory")"
@@ -179,6 +183,7 @@ CHANNEL="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
 readonly CHANNEL
 [ -n "$CHANNEL" ] || fail "rust-toolchain.toml names no channel"
 for toolchain in "$RUSTUP_HOME_DIR/toolchains/$CHANNEL"-* "$RUSTUP_HOME_DIR/toolchains/$PINNED_NIGHTLY"-*; do
+    [ ! -L "$toolchain" ] || fail "the pinned toolchain $toolchain is a symbolic link"
     [ -d "$toolchain" ] || fail "no installed toolchain matches $toolchain"
     refuse_untrusted_tree "$toolchain" -P
 done
