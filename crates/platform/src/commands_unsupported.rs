@@ -1,0 +1,75 @@
+//! The `commands` module needs a unix host (directory handles, file modes): selecting it elsewhere refuses the start.
+#![cfg(windows)]
+
+
+use crate::error::PlatformError;
+use crate::model::Module;
+use axum::Router;
+use core_api::types::{AccessTable, SharedState};
+use core_config::reload::ReloadEngine;
+use core_config::types::SettingsMap;
+use core_pg::migrate::Migration;
+use core_pg::settings::PgSettings;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+use utoipa::openapi::OpenApi as OpenApiDocument;
+
+
+pub const SETTING_COMMANDS_DIR: &str = "commands.dir";
+
+
+pub const SETTING_KEYS_FILE: &str = "commands.keys_file";
+
+
+pub const MIGRATION_NAMESPACE: &str = "command_issue";
+
+
+pub const MIGRATIONS: [Migration; 0] = [];
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandsFiles {
+    pub dir: PathBuf,
+    pub keys: PathBuf,
+    pub seed: PathBuf,
+}
+
+
+#[derive(Clone)]
+pub struct CommandsRuntime;
+
+
+pub fn commands_files_of(_settings: &SettingsMap, modules: &[Module]) -> Result<Option<CommandsFiles>, PlatformError> {
+    if modules.contains(&Module::Commands) {
+        Err(PlatformError::CommandsUnsupported)
+    } else {
+        Ok(None)
+    }
+}
+
+
+pub fn open_commands(
+    _files: &CommandsFiles,
+    _module_file: &std::path::Path,
+    _tenant: &str,
+    _module: &str,
+    _listener: &core_api::types::SharedListener,
+) -> Result<CommandsRuntime, Box<dyn std::error::Error>> {
+    Err(Box::new(PlatformError::CommandsUnsupported))
+}
+
+
+pub fn commands_mounted(_runtime: &CommandsRuntime, _engine: &Arc<ReloadEngine<PgSettings>>, _permits: &Arc<Semaphore>) -> Router<SharedState> {
+    Router::new()
+}
+
+
+pub fn commands_access() -> AccessTable {
+    AccessTable::new()
+}
+
+
+pub fn commands_document() -> OpenApiDocument {
+    OpenApiDocument::new(utoipa::openapi::Info::new("commands", "0"), utoipa::openapi::Paths::new())
+}

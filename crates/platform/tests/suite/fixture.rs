@@ -122,7 +122,7 @@ pub fn config_in(dir: &TempDir) -> Result<ApiConfig, TestError> {
 }
 
 
-fn seed_accounts(config: &ApiConfig) -> Result<(), TestError> {
+pub fn seed_accounts(config: &ApiConfig) -> Result<(), TestError> {
     [READER, ANALYST, AUDITOR, RESPONDER]
         .into_iter()
         .try_for_each(|name| -> Result<(), TestError> {
@@ -206,7 +206,7 @@ fn prepared(modules: &str, permits: &Permits) -> Result<(TempDir, ApiConfig, Par
     let page = page_file_of(&loaded.settings, &selected)?
         .map(|file| load_page_services(&file))
         .transpose()?;
-    let parts = module_parts(&selected, &engine, permits, weights.as_ref(), page.as_ref(), None)?;
+    let parts = module_parts(&selected, &engine, permits, weights.as_ref(), page.as_ref(), None, None)?;
     Ok((dir, config, parts))
 }
 
@@ -223,6 +223,7 @@ pub fn unweighted_parts(modules: &str) -> Result<Result<Parts, PlatformError>, T
         &selected,
         &Arc::new(opened),
         &module_semaphores(&selected),
+        None,
         None,
         None,
         None,
