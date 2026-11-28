@@ -15,6 +15,9 @@ pub type Timestamp = u64;
 pub type Point = (Timestamp, f64);
 
 
+pub type BucketStats = BTreeMap<u64, crate::baseline::BucketStat>;
+
+
 pub type Labels = BTreeMap<String, String>;
 
 

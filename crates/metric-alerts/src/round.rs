@@ -1,12 +1,13 @@
 //! One evaluation round for one tenant: fetch every rule, evaluate it against its previous state, collect the firings.
 
 use crate::alerting::{firing_alerts, store_firing_alerts, Firing};
+use crate::baseline::scored_of;
 use crate::error::RuleError;
-use crate::evaluate::evaluate_with_capacity;
+use crate::evaluate::{evaluate_with_capacity, Inputs};
 use crate::fetch::FetchError;
 use crate::fingerprint::fingerprint;
 use crate::model::{Rule, RuleFile};
-use crate::query::{capacity_sql, latest_value, rule_sql};
+use crate::query::{baseline_sql, capacity_sql, latest_value, rule_sql};
 use crate::recover::{held_since, needs_recovery};
 use crate::state::AlertState;
 use crate::types::{FetchFn, Timestamp};
@@ -63,6 +64,8 @@ pub struct RoundCounts {
     pub fetch_failures: BTreeMap<&'static str, usize>,
     pub capacity_missing: usize,
     pub skipped_by_cap: usize,
+    pub baseline_learning: usize,
+    pub baseline_dropped: usize,
 }
 
 
@@ -89,6 +92,8 @@ pub enum RoundFault {
 pub struct Evaluated {
     pub state: AlertState,
     pub capacity_missing: bool,
+    pub learning: usize,
+    pub dropped: usize,
 }
 
 
@@ -147,12 +152,20 @@ pub fn evaluate_rule(rule: &Rule, context: &RoundContext<'_>, previous: &AlertSt
         .map(|asked| (context.fetch)(asked).map(|rows| latest_value(&rows)))
         .transpose()?
         .flatten();
+    let history = baseline_sql(rule, context.tenant, context.now, context.settings)?
+        .as_ref()
+        .map(|asked| (context.fetch)(asked))
+        .transpose()?
+        .unwrap_or_else(Vec::new);
+    let scored = scored_of(&rule.condition, &series, &history);
     let resumed = candidate
         .filter(|since| held_since(rule, query.table, &series, *since, context.now))
         .map_or(*previous, |since| AlertState::Firing { since });
     Ok(Evaluated {
-        state: evaluate_with_capacity(rule, &series, capacity, &resumed, context.now),
+        state: evaluate_with_capacity(rule, &series, &Inputs { capacity, history: &history }, &resumed, context.now),
         capacity_missing: capacity_query.is_some() && capacity.is_none(),
+        learning: scored.learning,
+        dropped: scored.dropped,
     })
 }
 
@@ -190,6 +203,8 @@ pub fn step_rule(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>) 
             acc.evaluated_keys.insert(key.clone());
             acc.counts.evaluated += 1;
             acc.counts.capacity_missing += usize::from(evaluated.capacity_missing);
+            acc.counts.baseline_learning += evaluated.learning;
+            acc.counts.baseline_dropped += evaluated.dropped;
             evaluated.state
         }
         Err(fault) => {
@@ -235,6 +250,11 @@ pub fn evaluate_round(
     let skipped = done.counts.skipped_by_cap;
     if failed > 0 || skipped > 0 {
         warn!(failed, skipped, "round finished with failed or skipped rules");
+    }
+    let learning = done.counts.baseline_learning;
+    let dropped = done.counts.baseline_dropped;
+    if learning > 0 || dropped > 0 {
+        warn!(learning, dropped, "baseline samples without a baseline or refused");
     }
     states.candidates.retain(|key, _| !done.evaluated_keys.contains(key));
     states.states = done.next;
