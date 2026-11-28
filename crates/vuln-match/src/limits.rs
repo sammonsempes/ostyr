@@ -36,6 +36,14 @@ pub const MAX_ENTRY_BYTES: u64 = MAX_RECORD_BYTES as u64;
 pub const MAX_TOTAL_BYTES: u64 = 335_544_320;
 
 
+/// Inflated bytes of every entry of one archive, retained or not: one entry at a time is alive, so this bounds time, not memory.
+pub const MAX_INFLATED_BYTES: u64 = 1_073_741_824;
+
+
+/// Parsed copies alive while one unselected entry is inflated: its bytes, the text and the parsed record, in multiples of the entry cap.
+pub const ENTRY_TRANSIENT_FACTOR: u64 = 16;
+
+
 pub const MAX_COMPRESSION_RATIO: u64 = 200;
 
 

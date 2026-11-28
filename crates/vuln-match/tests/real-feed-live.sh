@@ -4,7 +4,8 @@
 # the client VM with `feed.ecosystems` (default `Debian:12`), peak RSS is read from /usr/bin/time, a real package inventory is matched and the findings are
 # read back by psql. <feeds-dir> holds all.zip (the Debian archive), kev.json and epss.csv. `UNFILTERED=1` runs without the selection: the archive is then
 # refused loudly by the retained cap. `ROUNDS` (default 3) rounds are waited for, so the peak RSS covers the reload while the previous record set is alive;
-# `ARCHIVE` names another archive in <feeds-dir> (the hostile one); `REFUSED=1` expects the archive refused for a directory entry with data.
+# `ARCHIVE` names another archive in <feeds-dir> (the hostile one); `REFUSED=1` expects the archive refused for a directory entry with data; `REFUSED=<text>`
+# (T914D) expects that exact text in the refusal logged every round, and no finding stored.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -83,14 +84,17 @@ printf '%s' '[{"ecosystem":"Debian:12","name":"openssl","version":"3.0.9-1"},{"e
 /usr/bin/time -v -o "$work/time.txt" /tmp/ostyr-vuln "$work/service.yaml" 2>"$work/service.log" &
 timed_pid=$!
 for attempt in $(seq 1 600); do
-    [[ "$(grep -cE "round done|feed not loaded|archive retains more than|carries data" "$work/service.log" 2>/dev/null || true)" -ge "$ROUNDS" ]] && break
+    [[ "$(grep -cE "round done|feed not loaded|archive retains more than|carries data|inflates to more than|exceeds [0-9]+ uncompressed" "$work/service.log" 2>/dev/null || true)" -ge "$ROUNDS" ]] && break
     sleep 1
 done
 echo "rounds_seen=$(grep -c 'round done' "$work/service.log" || true)"
 sleep 3
 service_pid="$(pgrep -n -x ostyr-vuln || true)"
 if [[ -n "$REFUSED" ]]; then
-    check "the archive is refused for a directory entry with data every round" "1" "$(( $(grep -c "carries data" "$work/service.log" || true) >= 1 ? 1 : 0 ))"
+    grep -iE "osv|archive|entry" "$work/service.log" | cut -c1-300 | head -2
+    expected="carries data"
+    [[ "$REFUSED" == 1 ]] || expected="$REFUSED"
+    check "the archive is refused with [$expected] every round" "1" "$(( $(grep -cF "$expected" "$work/service.log" || true) >= 1 ? 1 : 0 ))"
     check "nothing is scanned without a feed" "0" "$(sql "SELECT count(*) FROM vuln_findings")"
 elif [[ -z "$UNFILTERED" ]]; then
     grep "OSV archive read" "$work/service.log"
