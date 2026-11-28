@@ -3,11 +3,11 @@ use crate::model::{ControlResult, ControlStatus, Framework, Report};
 use crate::render::{action_status_name, status_name};
 use crate::risk::{ActionStatus, Register};
 use crate::risk_eval::action_result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use time::Date;
 
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusCounts {
     pub compliant: usize,
     pub partially_compliant: usize,
@@ -16,7 +16,7 @@ pub struct StatusCounts {
 }
 
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlRow {
     pub id: String,
     pub title: String,
@@ -25,12 +25,12 @@ pub struct ControlRow {
     pub evidence_time: Option<i64>,
     pub risks: Vec<String>,
     pub open_actions: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gap {
     pub control: String,
     pub title: String,
@@ -39,7 +39,7 @@ pub struct Gap {
 }
 
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanItem {
     pub control: String,
     pub risk: String,
@@ -52,7 +52,7 @@ pub struct PlanItem {
 }
 
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComplianceReport {
     pub tenant: String,
     pub framework: String,

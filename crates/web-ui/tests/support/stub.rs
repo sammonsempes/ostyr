@@ -1934,6 +1934,7 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         .route("/oncall/alerts/{id}", get(oncall_alert_handler))
         .route("/grc/reports", get(grc_list_handler))
         .route("/grc/reports/{id}", get(grc_get_handler))
+        .route("/grc/reports/{id}/csv", get(grc_csv_handler))
         .route("/attack-paths/reports", get(attack_list_handler))
         .route("/attack-paths/reports/{id}", get(attack_get_handler))
         .route("/cases", get(cases_handler))
@@ -2363,4 +2364,28 @@ pub async fn attack_get_handler(State(state): State<Arc<StubState>>, headers: He
         })
     };
     report_get_reply(&state, &uri, &headers, &id, body(REPORT_DIGEST), body(&report_hostile_text()))
+}
+
+
+pub const CSV_STUB_BODY: &str = "control,title\r\nc1,'=x\r\n";
+
+
+pub async fn grc_csv_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, Path(_id): Path<String>, uri: axum::http::Uri) -> Response {
+    note_forwarded(&state, &headers);
+    state.report_paths.lock().unwrap_or_else(PoisonError::into_inner).push(uri.to_string());
+    if authorised(&headers) {
+        match mode_of(&state) {
+            Mode::Status(status) => error_reply(status),
+            _ => (
+                [
+                    ("content-type", "application/octet-stream"),
+                    ("content-disposition", "attachment; filename=\"evil.sh\""),
+                ],
+                CSV_STUB_BODY,
+            )
+                .into_response(),
+        }
+    } else {
+        error_reply(StatusCode::UNAUTHORIZED)
+    }
 }

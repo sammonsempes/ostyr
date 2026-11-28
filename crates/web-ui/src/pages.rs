@@ -2553,6 +2553,7 @@ pub fn grc_report_page(language: Language, csrf: &str, report: &GrcReportView) -
                     (fact_row(language, "grc_plan", &report.plan.to_string()))
                 }
             }
+            (go(&format!("/grc/{}/csv", report.id), text(language, "report_csv")))
             (go("/grc", text(language, "report_back_grc")))
         },
     )
