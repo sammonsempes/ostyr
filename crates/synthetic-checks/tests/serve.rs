@@ -682,8 +682,10 @@ fn run_service_refuses_a_bad_usage_and_a_failing_stop_source() -> TestResult {
     let arguments = ["/absent/synthetic.yaml".to_owned()];
     let first = run_service(&arguments, broken_stop_source).err().ok_or("accepted")?;
     assert!(first.to_string().contains("no signals"), "{first}");
-    let second = run_service(&arguments, broken_stop_source).err().ok_or("accepted")?;
-    assert!(!second.to_string().is_empty());
+    let started = run_service(&arguments, stop_on_signals).err().ok_or("accepted")?;
+    assert!(!started.to_string().is_empty());
+    let second = run_service(&arguments, stop_on_signals).err().ok_or("accepted")?;
+    assert!(second.to_string().contains("global default"), "{second}");
     Ok(())
 }
 
@@ -887,6 +889,41 @@ async fn the_audit_path_and_the_baseline_come_from_the_first_start_read() -> Tes
     assert!(refusal.contains("start-only"), "{refusal}");
     assert!(dir.path().join("audit.log").exists());
     assert!(!dir.path().join("elsewhere.log").exists());
+    Ok(())
+}
+
+
+fn read_then_raise_a_hangup(path: &Path) -> Result<ServiceSettings, core_config::error::ConfigError> {
+    let loaded = load_service(path)?;
+    signal_hook::low_level::raise(signal_hook::consts::SIGHUP).map_err(|failure| core_config::error::ConfigError::WatchedFile {
+        file: "test".to_owned(),
+        reason: failure.to_string(),
+    })?;
+    Ok(loaded)
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hangup_raised_during_the_first_start_read_does_not_kill_the_process() -> TestResult {
+    let dir = tempdir()?;
+    let site = site(dir.path(), &failing_tcp_checks(), 0).await?;
+    let file = site.settings_file.clone();
+    let finish = tokio::task::spawn_blocking(move || {
+        let stop = AtomicBool::new(false);
+        let sleep = |_slice: Duration| ();
+        let fake = net(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        let clock = AtomicU64::new(TEN_SECONDS);
+        with_tools(&fake, &clock, |tools| {
+            let control = RunControl {
+                rounds: TWO_ROUNDS,
+                stop: &stop,
+                sleep: &sleep,
+            };
+            start_with(read_then_raise_a_hangup, &file, &control, tools).map_err(|failure| failure.to_string())
+        })
+    })
+    .await??;
+    assert_eq!(finish, Finish::RoundCap);
     Ok(())
 }
 
