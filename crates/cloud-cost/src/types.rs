@@ -52,3 +52,11 @@ pub type LoadStamp = (u64, u64);
 
 /// The time spent so far under one deadline, injected so tests never read the clock.
 pub type ElapsedFn<'a> = dyn Fn() -> std::time::Duration + 'a;
+
+
+/// True once the service was asked to stop: a round reads it between units of work and never inside one.
+pub type StopFn<'a> = dyn Fn() -> bool + 'a;
+
+
+/// One bounded read of the stored daily costs (`read_daily` of the service's settings, or a double in tests).
+pub type ReadFn<'a> = dyn Fn(&crate::read::DailyQuery) -> Result<Vec<crate::read::DailyCost>, crate::read::ReadError> + 'a;

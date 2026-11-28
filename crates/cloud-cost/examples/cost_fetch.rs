@@ -69,6 +69,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         exec: &exec,
         load: &load,
         limits: &limits,
+        stop: &|| false,
     };
     let report = fetch_new(&settings, &env, now);
     let mut out = stdout();
