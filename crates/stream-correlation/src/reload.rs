@@ -55,7 +55,8 @@ pub fn rules_state(rules: &RuleSet) -> ConfigState {
         .correlations
         .iter()
         .map(|rule| (format!("correlation.{}", rule.id), rule.source.clone()));
-    bases.chain(correlations).collect()
+    let evidence = rules.evidence.iter().map(|(key, digest)| (key.clone(), digest.clone()));
+    bases.chain(correlations).chain(evidence).collect()
 }
 
 

@@ -6986,6 +6986,7 @@ dependencies = [
  "glob",
  "ipnet",
  "regex",
+ "rustix 1.1.6",
  "serde",
  "serde-saphyr",
  "serde_json",

@@ -2,6 +2,7 @@ use crate::checkpoint::{load_checkpoint, save_checkpoint};
 use crate::engine::{new_engine, process_event, snapshot, Engine};
 use crate::error::CorrelationError;
 use crate::field::{lookup, scalar_text};
+use crate::pack_reload::open_pack;
 use crate::reload::open_rules;
 use crate::window::State;
 use core_config::reload::ReloadContext;
@@ -28,7 +29,18 @@ pub struct Summary {
 }
 
 
-/// Reloads the checkpoint (a missing file means a first start, a corrupt one is an error) and opens the rules.
+/// A missing checkpoint file means a first start, a corrupt one is an error.
+pub fn restore_state(checkpoint: &Path) -> Result<State, CorrelationError> {
+    let restored = load_checkpoint(checkpoint)?;
+    info!(restored = restored.is_some(), "checkpoint loaded, a missing file is a first start");
+    Ok(restored.unwrap_or_else(|| {
+        info!("no checkpoint, starting from an empty state");
+        State::default()
+    }))
+}
+
+
+/// Reloads the checkpoint and opens the rules.
 pub fn start_engine(
     mapping_file: PathBuf,
     rule_files: Vec<PathBuf>,
@@ -36,13 +48,21 @@ pub fn start_engine(
     audit: Box<SharedAuditFn>,
     context: ReloadContext,
 ) -> Result<Engine, CorrelationError> {
-    let restored = load_checkpoint(checkpoint)?;
-    info!(restored = restored.is_some(), "checkpoint loaded, a missing file is a first start");
-    let state = restored.unwrap_or_else(|| {
-        info!("no checkpoint, starting from an empty state");
-        State::default()
-    });
+    let state = restore_state(checkpoint)?;
     let rules = Arc::new(open_rules(mapping_file, rule_files, audit, context)?);
+    Ok(new_engine(rules, state))
+}
+
+
+/// Same as `start_engine` for a rule pack directory: the corpus gate runs at start and on every reload.
+pub fn start_pack_engine(
+    pack_dir: PathBuf,
+    checkpoint: &Path,
+    audit: Box<SharedAuditFn>,
+    context: ReloadContext,
+) -> Result<Engine, CorrelationError> {
+    let state = restore_state(checkpoint)?;
+    let rules = Arc::new(open_pack(pack_dir, audit, context)?);
     Ok(new_engine(rules, state))
 }
 

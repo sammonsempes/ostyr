@@ -21,6 +21,7 @@ pub const CORRELATION_KEY: &str = "correlation";
 pub struct RuleSet {
     pub bases: Vec<BaseRule>,
     pub correlations: Vec<CorrelationRule>,
+    pub evidence: BTreeMap<String, String>,
 }
 
 
@@ -66,6 +67,12 @@ pub fn split_documents(text: &str) -> Vec<String> {
         .map(|chunk| chunk.join("\n"))
         .filter(|document| !document.trim().is_empty())
         .collect()
+}
+
+
+/// How many documents the files hold after the split, counted before any of them is parsed.
+pub fn count_documents(texts: &RuleTexts) -> usize {
+    texts.values().map(|text| split_documents(text).len()).sum()
 }
 
 
@@ -185,5 +192,9 @@ pub fn parse_ruleset(texts: &RuleTexts, mapping: &FieldMapping) -> Result<RuleSe
         .map(|document| compile_correlation(document, &references, &bases).map_err(|error| in_file(&document.file, error)))
         .collect::<Result<Vec<_>, _>>()?;
     check_unique_ids(&correlations)?;
-    Ok(RuleSet { bases, correlations })
+    Ok(RuleSet {
+        bases,
+        correlations,
+        evidence: BTreeMap::new(),
+    })
 }
