@@ -1,6 +1,7 @@
 use ebpf_probes::drain::{
     decode_batch, finish_drain, kernel_dropped, may_proceed, poll_loop, report_of, sum_per_cpu, wait_after, warning_text, Batch, Decoder,
-    DrainReport, Drained, KernelDropped, EXEC_DECODER, FILE_DECODER, MAX_DRAIN_PER_POLL, POLL_INTERVAL_MILLIS, REASON_UNKNOWN, REASON_WENT_DOWN,
+    DrainReport, Drained, KernelDropped, RecursionMisses, EXEC_DECODER, FILE_DECODER, MAX_DRAIN_PER_POLL, POLL_INTERVAL_MILLIS, REASON_UNKNOWN,
+    REASON_WENT_DOWN,
 };
 use ebpf_probes::limiter::{Limiter, MAX_EXEC_EVENTS_PER_SECOND, NANOS_PER_SECOND};
 use ebpf_probes::record::{ExecRecord, EXEC_RECORD_BYTES, FILE_PATH_BYTES, FILE_RECORD_BYTES, FILE_RECORD_KIND};
@@ -10,6 +11,9 @@ use std::time::Duration;
 
 
 const EXEC_NAME: &str = "exec";
+
+
+const NO_MISSES: RecursionMisses = RecursionMisses::Counted(0);
 
 
 const RING_RECORDS_PER_INTERVAL: usize = 1365;
@@ -106,6 +110,7 @@ fn report(kernel: KernelDropped) -> DrainReport {
         first_refused_len: None,
         limited: 0,
         kernel_dropped: kernel,
+        recursion_misses: NO_MISSES,
         more_pending: false,
     }
 }
@@ -131,8 +136,8 @@ fn a_batch_decodes_in_order_and_reads_at_most_the_cap() -> Result<(), Box<dyn Er
     assert_eq!(batch.records.iter().map(|record| record.pid).collect::<Vec<_>>(), expected);
     assert_eq!(batch.read, READ_CAP);
     assert_eq!(source.count(), usize::try_from(AVAILABLE)? - READ_CAP);
-    assert!(report_of(&batch, READ_CAP, KernelDropped::Counted(0)).more_pending);
-    assert!(!report_of(&batch, READ_CAP + 1, KernelDropped::Counted(0)).more_pending);
+    assert!(report_of(&batch, READ_CAP, KernelDropped::Counted(0), NO_MISSES).more_pending);
+    assert!(!report_of(&batch, READ_CAP + 1, KernelDropped::Counted(0), NO_MISSES).more_pending);
     Ok(())
 }
 
@@ -274,7 +279,7 @@ fn the_report_copies_the_batch_counts() -> Result<(), Box<dyn Error>> {
         limited: LOST_BY_LIMIT,
         ..Batch::<ExecRecord>::default()
     };
-    let made = report_of(&batch, ANY_CAP, KernelDropped::Counted(LOST_BY_KERNEL));
+    let made = report_of(&batch, ANY_CAP, KernelDropped::Counted(LOST_BY_KERNEL), NO_MISSES);
     assert_eq!(
         (made.delivered, made.refused, made.first_refused_len, made.limited),
         (0, REFUSED_RECORDS, Some(FIRST_REFUSED), LOST_BY_LIMIT)
@@ -358,11 +363,11 @@ fn a_finished_drain_carries_the_records_and_at_most_one_warning() -> Result<(), 
     let mut source = vec![raw(1, 1), raw(SECOND_PID, 1)].into_iter();
     let batch = decode_batch(&mut source, &mut limiter, CAP_ONE, &EXEC_DECODER);
     let mut baseline = 0;
-    let (quiet, none) = finish_drain(EXEC_NAME, batch.clone(), CAP_ONE, &mut baseline, Some(0));
+    let (quiet, none) = finish_drain(EXEC_NAME, batch.clone(), CAP_ONE, &mut baseline, Some(0), (&mut 0, Some(0)));
     assert_eq!(quiet.records.len(), 1);
     assert!(quiet.report.more_pending);
     assert_eq!(none, None);
-    let (unknown, warning) = finish_drain(EXEC_NAME, batch.clone(), CAP_ONE, &mut baseline, None);
+    let (unknown, warning) = finish_drain(EXEC_NAME, batch.clone(), CAP_ONE, &mut baseline, None, (&mut 0, Some(0)));
     assert_eq!(unknown.report.kernel_dropped, KernelDropped::Unknown);
     assert!(
         warning
@@ -370,7 +375,7 @@ fn a_finished_drain_carries_the_records_and_at_most_one_warning() -> Result<(), 
             .is_some_and(|text| text.contains(REASON_UNKNOWN) && !text.contains('\n')),
         "{warning:?}"
     );
-    let (lost, lost_warning) = finish_drain(EXEC_NAME, batch, CAP_ONE, &mut baseline, Some(LOST_BY_KERNEL));
+    let (lost, lost_warning) = finish_drain(EXEC_NAME, batch, CAP_ONE, &mut baseline, Some(LOST_BY_KERNEL), (&mut 0, Some(0)));
     assert_eq!(lost.report.kernel_dropped, KernelDropped::Counted(LOST_BY_KERNEL));
     assert_eq!(baseline, LOST_BY_KERNEL);
     assert!(lost_warning.is_some());
@@ -472,7 +477,7 @@ fn a_write_storm_is_limited_by_the_file_budget_and_never_touches_the_exec_limite
     let exec = decode_batch(&mut execs, &mut exec_limiter, ANY_CAP, &EXEC_DECODER);
     assert_eq!((exec.records.len(), exec.limited), (EXEC_PAIR, 0));
     assert_eq!(exec_limiter.dropped, 0);
-    let (_, warning) = finish_drain(FILE_NAME, files, storm, &mut 0, Some(0));
+    let (_, warning) = finish_drain(FILE_NAME, files, storm, &mut 0, Some(0), (&mut 0, Some(0)));
     let expected = format!("file drain lost events: delivered={budget} refused=0 first_refused_len=none limited={OVER_BUDGET}");
     assert!(warning.as_deref().is_some_and(|text| text.starts_with(&expected)), "{warning:?}");
     Ok(())

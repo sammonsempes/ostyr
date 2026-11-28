@@ -84,6 +84,34 @@ impl fmt::Display for KernelDropped {
 }
 
 
+pub const REASON_RECURSION_UNKNOWN: &str = "recursion_misses_unknown";
+
+
+pub const REASON_RECURSION_WENT_DOWN: &str = "recursion_counter_went_down";
+
+
+pub const RECURSION_LOSS_NAME: &str = "file opens skipped by recursion (any mode)";
+
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecursionMisses {
+    Counted(u64),
+    Unknown,
+    CounterWentDown,
+}
+
+
+impl fmt::Display for RecursionMisses {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RecursionMisses::Counted(count) => write!(formatter, "{count}"),
+            RecursionMisses::Unknown => write!(formatter, "{REASON_RECURSION_UNKNOWN}"),
+            RecursionMisses::CounterWentDown => write!(formatter, "{REASON_RECURSION_WENT_DOWN}"),
+        }
+    }
+}
+
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DrainReport {
     pub delivered: usize,
@@ -91,6 +119,7 @@ pub struct DrainReport {
     pub first_refused_len: Option<usize>,
     pub limited: u64,
     pub kernel_dropped: KernelDropped,
+    pub recursion_misses: RecursionMisses,
     pub more_pending: bool,
 }
 
@@ -146,14 +175,32 @@ pub fn kernel_dropped(baseline: &mut u64, current: Option<u64>) -> KernelDropped
 }
 
 
+/// Turns the program's `recursion_misses` into a delta against its own baseline (from 0): unreadable is `Unknown`, never 0; a lower value is `CounterWentDown` and becomes the baseline.
+pub fn recursion_delta(baseline: &mut u64, current: Option<u64>) -> RecursionMisses {
+    match current {
+        None => RecursionMisses::Unknown,
+        Some(value) if value < *baseline => {
+            *baseline = value;
+            RecursionMisses::CounterWentDown
+        }
+        Some(value) => {
+            let delta = value.saturating_sub(*baseline);
+            *baseline = value;
+            RecursionMisses::Counted(delta)
+        }
+    }
+}
+
+
 /// Builds the report; `more_pending` is only information, the caller never polls again at once.
-pub fn report_of<Item>(batch: &Batch<Item>, max_records: usize, kernel: KernelDropped) -> DrainReport {
+pub fn report_of<Item>(batch: &Batch<Item>, max_records: usize, kernel: KernelDropped, recursion: RecursionMisses) -> DrainReport {
     DrainReport {
         delivered: batch.records.len(),
         refused: batch.refused,
         first_refused_len: batch.first_refused_len,
         limited: batch.limited,
         kernel_dropped: kernel,
+        recursion_misses: recursion,
         more_pending: batch.read >= max_records,
     }
 }
@@ -162,12 +209,21 @@ pub fn report_of<Item>(batch: &Batch<Item>, max_records: usize, kernel: KernelDr
 /// One line of counts for the probe `name` when anything was lost, refused or unknown.
 pub fn warning_text(name: &str, report: &DrainReport) -> Option<String> {
     let kernel_lost = report.kernel_dropped != KernelDropped::Counted(0);
-    let lossy = report.limited > 0 || report.refused > 0 || kernel_lost;
+    let recursion_lost = report.recursion_misses != RecursionMisses::Counted(0);
+    let lossy = report.limited > 0 || report.refused > 0 || kernel_lost || recursion_lost;
     let first_refused = report.first_refused_len.map_or_else(|| "none".to_string(), |length| length.to_string());
     lossy.then(|| {
         format!(
-            "{} drain lost events: delivered={} refused={} first_refused_len={} limited={} kernel_dropped={} more_pending={}",
-            name, report.delivered, report.refused, first_refused, report.limited, report.kernel_dropped, report.more_pending
+            "{} drain lost events: delivered={} refused={} first_refused_len={} limited={} kernel_dropped={} {}={} more_pending={}",
+            name,
+            report.delivered,
+            report.refused,
+            first_refused,
+            report.limited,
+            report.kernel_dropped,
+            RECURSION_LOSS_NAME,
+            report.recursion_misses,
+            report.more_pending
         )
     })
 }
@@ -193,9 +249,11 @@ pub fn finish_drain<Item>(
     max_records: usize,
     baseline: &mut u64,
     current: Option<u64>,
+    recursion: (&mut u64, Option<u64>),
 ) -> (Drained<Item>, Option<String>) {
     let kernel = kernel_dropped(baseline, current);
-    let report = report_of(&batch, max_records, kernel);
+    let missed = recursion_delta(recursion.0, recursion.1);
+    let report = report_of(&batch, max_records, kernel, missed);
     let warning = warning_text(name, &report);
     (
         Drained {

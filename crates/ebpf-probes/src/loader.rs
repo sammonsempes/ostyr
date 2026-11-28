@@ -10,6 +10,7 @@ use crate::drain::{
 use crate::error::{
     attach_error, ebpf_error, load_with_retry, program_load_error, settle_probe, split_settled, FileProbeUnavailable, LoadError, LOAD_RETRY_MILLIS,
 };
+use crate::fdinfo::recursion_misses_from_reader;
 use crate::limiter::Limiter;
 use crate::object::{read_object, EXEC_OBJECT_PATH};
 use crate::record::{ExecRecord, FileRecord};
@@ -17,6 +18,7 @@ use crate::shape::{check_object_bytes_for, AttachKind, ProbeSpec, RecordKind, EX
 use aya::maps::{MapData, MapError, PerCpuArray, RingBuf};
 use aya::programs::Program;
 use aya::{Btf, Ebpf, EbpfLoader};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -25,12 +27,20 @@ use std::time::Duration;
 const DROP_SLOT: u32 = 0;
 
 
+pub struct ProgramHandle {
+    pub fd: OwnedFd,
+    pub id: u32,
+}
+
+
 pub struct ProbeState {
     pub spec: ProbeSpec,
     pub ring: RingBuf<MapData>,
     pub drops: PerCpuArray<MapData, u64>,
     pub limiter: Limiter,
     pub baseline: u64,
+    pub recursion_baseline: u64,
+    pub handle: Option<ProgramHandle>,
 }
 
 
@@ -91,6 +101,35 @@ fn take_state(ebpf: &mut Ebpf, spec: &ProbeSpec, file_offsets: Result<FileOffset
         drops,
         limiter: Limiter::default(),
         baseline: 0,
+        recursion_baseline: 0,
+        handle: program_handle(ebpf, spec),
+    })
+}
+
+
+fn program_handle(ebpf: &Ebpf, spec: &ProbeSpec) -> Option<ProgramHandle> {
+    let program = ebpf.program(spec.program)?;
+    let made = program.info().map_err(|error| error.to_string()).and_then(|info| {
+        let duplicate = program
+            .fd()
+            .map_err(|error| error.to_string())
+            .and_then(|fd| fd.as_fd().try_clone_to_owned().map_err(|error| error.to_string()));
+        duplicate.map(|fd| ProgramHandle { fd, id: info.id() })
+    });
+    let name = spec.name;
+    made.map_err(|reason| tracing::warn!("{name}: program fd or id unreadable, recursion misses unknown: {reason}"))
+        .ok()
+}
+
+
+/// The program's own `recursion_misses` from its fdinfo; any failure is `None` (unknown), never 0.
+fn read_recursion_misses(held: Option<&ProgramHandle>) -> Option<u64> {
+    let handle = held?;
+    let path = format!("/proc/self/fdinfo/{}", handle.fd.as_raw_fd());
+    let read = std::fs::File::open(path).and_then(|file| recursion_misses_from_reader(file, handle.id));
+    read.unwrap_or_else(|error| {
+        tracing::warn!("program fdinfo unreadable, recursion misses unknown: {error}");
+        None
     })
 }
 
@@ -220,7 +259,9 @@ fn drain_ring<Item>(state: &mut ProbeState, max_records: usize, decoder: &Decode
     let batch = decode_batch(&mut raw, &mut state.limiter, max_records, decoder);
     let current = read_dropped(&state.drops).ok();
     let name = state.spec.name;
-    let (drained, warning) = finish_drain(name, batch, max_records, &mut state.baseline, current);
+    let missed = read_recursion_misses(state.handle.as_ref());
+    let recursion = (&mut state.recursion_baseline, missed);
+    let (drained, warning) = finish_drain(name, batch, max_records, &mut state.baseline, current, recursion);
     warning.iter().for_each(|text| tracing::warn!("{name}: {text}"));
     drained
 }
@@ -251,7 +292,7 @@ pub fn drain_probes(probe: &mut Probe, max_records: usize) -> Vec<ProbeDrain> {
 pub fn drain_exec(probe: &mut Probe, max_records: usize) -> Drained {
     match probe.states.iter_mut().find(|state| state.spec.name == EXEC_PROBE.name) {
         Some(state) => drain_ring(state, max_records, &EXEC_DECODER),
-        None => finish_drain(EXEC_PROBE.name, Batch::default(), max_records, &mut 0, None).0,
+        None => finish_drain(EXEC_PROBE.name, Batch::default(), max_records, &mut 0, None, (&mut 0, None)).0,
     }
 }
 

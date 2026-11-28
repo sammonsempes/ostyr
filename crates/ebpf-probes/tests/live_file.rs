@@ -1,6 +1,6 @@
 #![cfg(feature = "ebpf-live-test")]
 
-use ebpf_probes::drain::{KernelDropped, MAX_DRAIN_PER_POLL};
+use ebpf_probes::drain::{KernelDropped, RecursionMisses, MAX_DRAIN_PER_POLL};
 use ebpf_probes::loader::{attach_probes, drain_exec, drain_probes, prepare_exec_probe_from_bytes, Probe, ProbeDrained};
 use ebpf_probes::object::{read_object, EXEC_OBJECT_PATH};
 use ebpf_probes::record::FileRecord;
@@ -637,5 +637,87 @@ fn a_write_storm_leaves_a_kernel_drop_count_and_exec_records_keep_flowing() -> R
         "{:?}",
         file.report
     );
+    Ok(())
+}
+
+
+const CONTENDERS: &str = "8";
+
+
+const CONTENDER_OPENS: &str = "20000";
+
+
+const CONTENTION_POLLS: u32 = 2400;
+
+
+const CONTENTION_WAIT_MILLIS: u64 = 50;
+
+
+const CONTENTION_SCRIPT: &str = "import os,sys,threading\n\
+def work(i):\n for _ in range(int(sys.argv[3])): os.close(os.open(sys.argv[1]+'/f'+str(i), 0o101))\n\
+ts=[threading.Thread(target=work,args=(i,)) for i in range(int(sys.argv[2]))]\n\
+[t.start() for t in ts]\n[t.join() for t in ts]";
+
+
+fn file_recursion(loaded: &mut Probe) -> Option<RecursionMisses> {
+    drain_probes(loaded, MAX_DRAIN_PER_POLL)
+        .into_iter()
+        .find_map(|entry| match entry.drained {
+            ProbeDrained::File(drained) => Some(drained.report.recursion_misses),
+            ProbeDrained::Exec(_) => None,
+        })
+}
+
+
+fn bpftool_misses(id: u32) -> Result<Option<u64>, Box<dyn Error>> {
+    let shown = Command::new("bpftool").args(["prog", "show", "id", &id.to_string()]).output()?;
+    let text = String::from_utf8_lossy(&shown.stdout).to_string();
+    writeln!(std::io::stdout(), "bpftool prog show id {id}: {text}")?;
+    let mut words = text.split_whitespace().skip_while(|word| *word != "recursion_misses");
+    words.next();
+    Ok(words.next().map(str::parse::<u64>).transpose()?)
+}
+
+
+#[test]
+fn the_reported_recursion_misses_equal_the_kernel_counter_under_pinned_contention() -> Result<(), Box<dyn Error>> {
+    let directory = scratch("recursion")?;
+    let mut loaded = probe()?;
+    let id = loaded
+        .states
+        .iter()
+        .find(|state| state.spec.name == FILE_PROBE.name)
+        .and_then(|state| state.handle.as_ref().map(|handle| handle.id))
+        .ok_or("no program handle")?;
+    let mut child = Command::new("taskset")
+        .args(["-c", "0", "python3", "-I", "-c", CONTENTION_SCRIPT])
+        .arg(&directory)
+        .args([CONTENDERS, CONTENDER_OPENS])
+        .spawn()?;
+    let mut reports = Vec::new();
+    let finished = (0..CONTENTION_POLLS).find_map(|_| {
+        reports.push(file_recursion(&mut loaded));
+        std::thread::sleep(std::time::Duration::from_millis(CONTENTION_WAIT_MILLIS));
+        child.try_wait().ok().flatten()
+    });
+    reports.push(file_recursion(&mut loaded));
+    let status = finished.ok_or("the contenders did not finish")?;
+    assert!(status.success(), "{status:?}");
+    let unknown = reports.iter().any(|report| !matches!(report, Some(RecursionMisses::Counted(_))));
+    let counted: u64 = reports
+        .iter()
+        .map(|report| match report {
+            Some(RecursionMisses::Counted(count)) => *count,
+            _ => 0,
+        })
+        .sum();
+    let kernel = bpftool_misses(id)?;
+    writeln!(
+        std::io::stdout(),
+        "reported recursion misses {counted} (unknown seen: {unknown}), bpftool {kernel:?}"
+    )?;
+    let old_kernel = kernel_release()?.starts_with(PRE_IO_URING_PREFIX);
+    assert_eq!(unknown, old_kernel);
+    assert!(old_kernel || counted == kernel.unwrap_or(0), "reported {counted}, kernel {kernel:?}");
     Ok(())
 }

@@ -19,7 +19,7 @@ use core_audit::model::Outcome;
 use core_config::load::load_file;
 use core_config::reload::{reload, ReloadOutcome};
 use core_config::types::SharedAuditFn;
-use ebpf_probes::drain::{DrainReport, Drained, KernelDropped};
+use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, RecursionMisses};
 use ebpf_probes::error::LoadError;
 use ebpf_probes::record::{decode_exec, EXEC_RECORD_BYTES};
 use std::fs;
@@ -67,6 +67,7 @@ fn drained(count: usize) -> Result<Drained, Box<dyn std::error::Error>> {
             first_refused_len: None,
             limited: 0,
             kernel_dropped: KernelDropped::Counted(0),
+            recursion_misses: RecursionMisses::Counted(0),
             more_pending: false,
         },
     })
