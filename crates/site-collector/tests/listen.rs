@@ -1,3 +1,5 @@
+#[path = "support/logging.rs"]
+mod logging;
 #[path = "support/types.rs"]
 mod types;
 
@@ -96,6 +98,9 @@ fn settings() -> ListenerSettings {
         forward_batch_records: DEFAULT_FORWARD_BATCH_RECORDS,
         drop_unknown: false,
         sources: Vec::new(),
+        audit_file: None,
+        spool_dir: None,
+        agent_spool_file: None,
         bind_failed: Arc::default(),
     }
 }
@@ -360,6 +365,10 @@ fn the_receive_cycle_handles_every_read_result() -> TestResult {
     receive_cycle(&mut runtime, &engine, &mut buffer, &mut blocked, &now, &year);
     let mut timed_out = |_target: &mut [u8]| Err(io::Error::from(ErrorKind::TimedOut));
     receive_cycle(&mut runtime, &engine, &mut buffer, &mut timed_out, &now, &year);
+    assert_eq!(runtime.stats.receive_errors, 0);
+    let mut interrupted = |_target: &mut [u8]| Err(io::Error::from(ErrorKind::Interrupted));
+    let ((), quiet) = logging::captured(|| receive_cycle(&mut runtime, &engine, &mut buffer, &mut interrupted, &now, &year));
+    assert!(quiet.is_empty(), "{quiet}");
     assert_eq!(runtime.stats.receive_errors, 0);
     let mut broken = |_target: &mut [u8]| Err(io::Error::from(ErrorKind::PermissionDenied));
     receive_cycle(&mut runtime, &engine, &mut buffer, &mut broken, &now, &year);

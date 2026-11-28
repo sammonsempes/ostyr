@@ -68,7 +68,8 @@ pub fn count_reason(stats: &mut ListenerStats, reason: DropReason) {
         | DropReason::FlowUnsupported
         | DropReason::FlowNoTemplate
         | DropReason::FlowTemplateRefused => bump(&mut stats.dropped_parse),
-        DropReason::SourceRate | DropReason::UnknownRate | DropReason::GlobalRate => bump(&mut stats.dropped_rate),
+        DropReason::SourceRate | DropReason::GlobalRate => bump(&mut stats.dropped_rate),
+        DropReason::UnknownRate => bump(&mut stats.dropped_undeclared_rate),
         DropReason::SourceTableFull => bump(&mut stats.dropped_table_full),
     }
 }
@@ -151,7 +152,7 @@ pub fn receive_cycle(
             let (payload, _rest) = buffer.split_at(length.min(buffer.len()));
             handle_datagram(runtime, source, payload, now_ms, year());
         }
-        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
         Err(error) => {
             bump(&mut runtime.stats.receive_errors);
             tracing::error!(%error, "receive on the syslog socket failed");
@@ -159,6 +160,27 @@ pub fn receive_cycle(
         }
     }
     prune_if_due(runtime, now_ms);
+}
+
+
+/// Reads what is already queued on the socket, at most `max` reads, without waiting: returns the reads made, `max` meaning the queue may hold more.
+pub fn drain_queue(runtime: &mut Runtime, buffer: &mut [u8], recv: &mut RecvFn, now: &NowFn, year: &YearFn, max: usize) -> usize {
+    (0..max)
+        .map_while(|_| match recv(buffer) {
+            Ok((length, source)) => {
+                let (payload, _rest) = buffer.split_at(length.min(buffer.len()));
+                handle_datagram(runtime, source, payload, now(), year());
+                Some(())
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => Some(()),
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => None,
+            Err(error) => {
+                bump(&mut runtime.stats.receive_errors);
+                tracing::error!(%error, "receive during the stop drain failed");
+                None
+            }
+        })
+        .count()
 }
 
 

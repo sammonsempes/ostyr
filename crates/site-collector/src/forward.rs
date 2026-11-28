@@ -4,7 +4,7 @@ use crate::event::flow_events;
 use crate::flow_frame::{decode_flow_frame, single_flow_batch};
 use crate::forward_model::{
     EventLines, ForwardLimits, ForwardReport, CURSOR_FILE, CURSOR_MAX_BYTES, CURSOR_TEMPORARY, FACILITY_NAMES, MAX_FORWARD_BATCH_RECORDS,
-    MAX_FORWARD_HOST_BYTES, MAX_FORWARD_MESSAGE_BYTES, MAX_RAW_HOST_BYTES, MODULE, UNKNOWN_FACILITY,
+    MAX_FORWARD_HOST_BYTES, MAX_FORWARD_MESSAGE_BYTES, MAX_PASS_BATCHES, MAX_RAW_HOST_BYTES, MODULE, UNKNOWN_FACILITY,
 };
 use crate::listen_model::ListenerKind;
 use crate::model::{SyslogRecord, FACILITY_WEIGHT, MAX_APP_BYTES};
@@ -275,4 +275,47 @@ pub fn forward_once(
     } else {
         forward_batch(spool, agent_spool, limits, now, write_cursor_to, sync_to, cursor)
     }
+}
+
+
+pub fn add_reports(first: ForwardReport, second: ForwardReport) -> ForwardReport {
+    ForwardReport {
+        forwarded: first.forwarded.saturating_add(second.forwarded),
+        skipped_unparsable: first.skipped_unparsable.saturating_add(second.skipped_unparsable),
+        skipped_unknown_version: first.skipped_unknown_version.saturating_add(second.skipped_unknown_version),
+        refused_full: first.refused_full.saturating_add(second.refused_full),
+        time_substituted: first.time_substituted.saturating_add(second.time_substituted),
+    }
+}
+
+
+/// A batch that read as many records as it may: more are probably waiting.
+pub fn batch_was_full(report: &ForwardReport, limits: &ForwardLimits) -> bool {
+    let handled = report
+        .forwarded
+        .saturating_add(report.skipped_unparsable)
+        .saturating_add(report.skipped_unknown_version);
+    report.refused_full == 0 && handled > 0 && handled >= limits.max_records.min(MAX_FORWARD_BATCH_RECORDS) as u64
+}
+
+
+/// One forward pass: batches follow each other while they come back full, at most `MAX_PASS_BATCHES`, so a pass keeps up with the admission rate.
+pub fn forward_pass(
+    spool: &mut Spool,
+    agent_spool: &Path,
+    limits: &ForwardLimits,
+    now: OffsetDateTime,
+    write_cursor_to: CursorWriter,
+    sync_to: SyncFn,
+) -> Result<ForwardReport, ForwardError> {
+    (0..MAX_PASS_BATCHES)
+        .try_fold((ForwardReport::default(), true), |(total, more), _| {
+            if more {
+                let report = forward_once(spool, agent_spool, limits, now, write_cursor_to, sync_to)?;
+                Ok((add_reports(total, report), batch_was_full(&report, limits)))
+            } else {
+                Ok((total, false))
+            }
+        })
+        .map(|(total, _)| total)
 }
