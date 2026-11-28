@@ -48,7 +48,7 @@ build_dir="$repo_dir/target/$MUSL_TARGET/release/examples"
 log "building the release examples for $MUSL_TARGET"
 (cd "$repo_dir" && cargo build --release --target "$MUSL_TARGET" --examples \
     -p siem-ingest -p detection -p alerts) >&2
-(cd "$repo_dir" && cargo build --release --target "$MUSL_TARGET" --bin ostyr-web-ui --bin ostyr-auth --bin ostyr-event-gateway --bin ostyr-siem-ingest --bin ostyr-relay --bin ostyr-agent-linux --bin ostyr-detect -p agent-linux -p detection -p web-ui -p core-auth -p event-gateway -p siem-ingest -p relay) >&2
+(cd "$repo_dir" && cargo build --release --target "$MUSL_TARGET" --bin ostyr-web-ui --bin ostyr-auth --bin ostyr-event-gateway --bin ostyr-siem-ingest --bin ostyr-relay --bin ostyr-detect -p detection -p web-ui -p core-auth -p event-gateway -p siem-ingest -p relay) >&2
 bin_dir="$repo_dir/target/$MUSL_TARGET/release"
 
 stage="$lab_state/e2e-stage"
@@ -108,7 +108,7 @@ install -m 755 "$bin_dir/ostyr-web-ui" "$stage/datastore/usr/local/bin/ostyr-web
 install -m 755 "$bin_dir/ostyr-siem-ingest" "$stage/datastore/usr/local/bin/ostyr-siem-ingest"
 install -m 755 "$bin_dir/ostyr-event-gateway" "$stage/datastore/usr/local/bin/ostyr-event-gateway"
 install -m 755 "$bin_dir/ostyr-relay" "$stage/datastore/usr/local/bin/ostyr-relay"
-install -m 755 "$bin_dir/ostyr-agent-linux" "$stage/client/usr/local/bin/ostyr-agent-linux"
+"$repo_dir/deploy/agent-linux/build.sh" "$lab_state/agent-stage" >&2
 
 cat >"$datastore_etc/gateway-server.yaml" <<YAML
 listen: "127.0.0.1:$GATEWAY_DIRECT_PORT"
@@ -312,6 +312,8 @@ agent_file: /etc/ostyr/agent.yaml
 export_path: /var/log/tetragon/tetragon.log
 cursor_file: /var/lib/ostyr-agent/source/cursor
 audit_file: /var/lib/ostyr-agent/linux-audit.log
+exec_probe:
+  enabled: true
 sensor:
   window_seconds: 240
   interval_seconds: 30
@@ -454,6 +456,9 @@ ssh -n "${ssh_options[@]}" "$datastore_target" "sudo systemctl daemon-reload && 
 log "installing Tetragon and the Linux agent on the client VM"
 scp "${ssh_options[@]}" "$tetragon_tarball" "$client_target:/tmp/tetragon.tar.gz"
 tar -C "$stage/client" --owner=0 --group=0 -cf - . | ssh "${ssh_options[@]}" "$client_target" "sudo tar -C / -xpf -"
+tar -C "$lab_state/agent-stage" --owner=0 --group=0 -cf - . | ssh "${ssh_options[@]}" "$client_target" "sudo rm -rf /run/agent-stage && sudo install -d -o root -g root -m 0755 /run/agent-stage && sudo tar -C /run/agent-stage --no-same-owner -xpf -"
+ssh "${ssh_options[@]}" "$client_target" "sudo tee /run/agent-install.sh >/dev/null" <"$repo_dir/deploy/agent-linux/install.sh"
+ssh "${ssh_options[@]}" "$client_target" "sudo /bin/bash -p /run/agent-install.sh /run/agent-stage && sudo rm -rf /run/agent-stage /run/agent-install.sh"
 ssh "${ssh_options[@]}" "$client_target" "sudo bash -s" <<'REMOTE'
 set -euo pipefail
 install -d -m 700 /var/lib/ostyr-agent /var/lib/ostyr-agent/source
