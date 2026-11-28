@@ -24,6 +24,32 @@ pub enum SlaError {
 
 
 #[derive(Debug, Error)]
+pub enum FigureError {
+    #[error("no metrics table holds the period")]
+    Table(#[from] siem_schema::error::SchemaError),
+    #[error("the metric store could not be read")]
+    Fetch(#[from] metric_alerts::fetch::FetchError),
+    #[error("a sample time does not fit a 64-bit integer")]
+    Timestamp(#[source] std::num::TryFromIntError),
+    #[error(transparent)]
+    Sla(#[from] SlaError),
+}
+
+
+#[derive(Debug, Error)]
+pub enum StateError {
+    #[error(transparent)]
+    Config(#[from] core_config::error::ConfigError),
+    #[error("the state file has no directory")]
+    NoParent,
+    #[error("cannot encode the state")]
+    Json(#[from] serde_json::Error),
+    #[error("cannot write the state file")]
+    Io(#[from] std::io::Error),
+}
+
+
+#[derive(Debug, Error)]
 pub enum ExportError {
     #[error("cannot write the CSV report")]
     Csv(#[from] csv::Error),
