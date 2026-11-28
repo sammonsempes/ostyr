@@ -3,13 +3,14 @@ use crate::support::scoped_logging;
 use crate::types::TestResult;
 use agent_channel::app::shared_log_audit;
 use agent_channel::model::ExecuteRefusal;
-use agent_command::model::{Action, Command, KeyClass, NONCE_LENGTH};
+use agent_command::model::{Action, Command, KeyClass, BOOT_ID_LENGTH, NONCE_LENGTH};
 use agent_linux::cursor::open_state_dir;
 use agent_linux::dispatch::{
     admin_execute_fn, admin_queue, channel_listed, command_entry, endpoint_socket, kind_name, order_of, read_settings, reason_of, run_admin_worker,
     run_order, run_with_admin, AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE,
 };
 use agent_linux::error::IsolationError;
+use agent_linux::kill::{production_kill_env, read_self_cgroup_file, KillEnv, INVALID_PID};
 use agent_linux::model::{Endpoint, IsolationSettings, StateDir};
 use agent_linux::nft::run_nft_deadline;
 use agent_linux::types::{NftFn, NftFuture};
@@ -28,6 +29,12 @@ use tokio::sync::Notify;
 
 
 const NFT: &str = "/usr/sbin/nft";
+
+
+const KILL_BOOT: &str = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
+
+
+const PID: u32 = 2;
 
 
 const GOOD: &str = "isolation:\n  endpoints:\n    - address: 192.168.102.196\n      port: 8080\n";
@@ -69,6 +76,7 @@ struct Rig {
     state: StateDir,
     audit: Box<SharedAuditFn>,
     restart: Notify,
+    kill: KillEnv,
 }
 
 
@@ -89,6 +97,7 @@ fn rig(settings_text: &str) -> Result<Rig, Box<dyn std::error::Error>> {
         state,
         audit: shared_log_audit(&log),
         restart: Notify::new(),
+        kill: production_kill_env(read_self_cgroup_file),
     })
 }
 
@@ -103,6 +112,7 @@ fn env<'a>(rig: &'a Rig, run: NftFn, channel: &'a [SocketAddr]) -> AdminEnv<'a> 
         settings_file: &rig.settings,
         channel,
         restart: &rig.restart,
+        kill: &rig.kill,
     }
 }
 
@@ -163,7 +173,7 @@ async fn restart_pending(restart: &Notify) -> bool {
 
 
 #[test]
-fn only_the_three_actions_become_orders_and_each_keeps_kind_and_sequence() -> TestResult {
+fn only_the_four_actions_become_orders_and_each_keeps_kind_and_sequence() -> TestResult {
     assert_eq!(order_of(&command(Action::Ping, FIRST)), Some(order(AdminKind::Ping, FIRST)));
     assert_eq!(
         order_of(&command(Action::CollectStatus, SECOND)),
@@ -171,16 +181,48 @@ fn only_the_three_actions_become_orders_and_each_keeps_kind_and_sequence() -> Te
     );
     assert_eq!(order_of(&command(Action::Isolate, THIRD)), Some(order(AdminKind::Isolate, THIRD)));
     assert_eq!(order_of(&command(Action::Uninstall, FIRST)), None);
-    assert_eq!(
-        order_of(&command(
+    let boot = <[u8; BOOT_ID_LENGTH]>::try_from(KILL_BOOT.as_bytes())?;
+    let kill = |process_id: u32, boot_id: &str| {
+        command(
             Action::Kill {
-                process_id: 1,
-                start_ticks: 1,
-                boot_id: "0a1b2c3d-4e5f-6789-abcd-ef0123456789".to_owned()
+                process_id,
+                start_ticks: SECOND,
+                boot_id: boot_id.to_owned(),
             },
-            FIRST
-        )),
-        None
+            THIRD,
+        )
+    };
+    assert_eq!(
+        order_of(&kill(PID, KILL_BOOT)),
+        Some(order(
+            AdminKind::Kill {
+                pid: PID as i32,
+                start_ticks: SECOND,
+                boot_id: boot
+            },
+            THIRD
+        ))
+    );
+    assert_eq!(
+        order_of(&kill(u32::MAX, KILL_BOOT)),
+        Some(order(
+            AdminKind::Kill {
+                pid: INVALID_PID,
+                start_ticks: SECOND,
+                boot_id: boot
+            },
+            THIRD
+        ))
+    );
+    assert_eq!(order_of(&kill(PID, &KILL_BOOT.to_ascii_uppercase())), None);
+    assert_eq!(order_of(&kill(PID, "")), None);
+    assert_eq!(
+        kind_name(AdminKind::Kill {
+            pid: 1,
+            start_ticks: 1,
+            boot_id: boot
+        }),
+        "kill"
     );
     assert_eq!(kind_name(AdminKind::Ping), "ping");
     assert_eq!(kind_name(AdminKind::CollectStatus), "collect_status");
@@ -638,5 +680,103 @@ async fn a_terminate_during_an_isolate_awaits_and_audits_it_before_the_run_retur
         commands_of(&records(&rig)?),
         vec![("command.isolate".to_owned(), "sequence 1".to_owned(), "ok".to_owned(), "-".to_owned())]
     );
+    Ok(())
+}
+
+
+fn kill_command(process_id: u32, sequence: u64) -> Command {
+    command(
+        Action::Kill {
+            process_id,
+            start_ticks: 1,
+            boot_id: KILL_BOOT.to_owned(),
+        },
+        sequence,
+    )
+}
+
+
+#[test]
+fn the_executor_queues_a_kill_as_its_target_never_the_command() -> TestResult {
+    let _logging = scoped_logging();
+    let (sender, mut receiver) = admin_queue();
+    let execute = admin_execute_fn(sender);
+    assert_eq!(execute(kill_command(PID, FIRST)), Ok(()));
+    let queued = receiver.try_recv()?;
+    assert_eq!(queued.sequence, FIRST);
+    assert_eq!(kind_name(queued.kind), "kill");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_worker_settles_a_kill_by_refusing_pid_one_and_audits_the_fixed_word() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let env = env(&rig, never_called, &channel);
+    let (sender, receiver) = admin_queue();
+    sender.try_send(order_of(&kill_command(1, FIRST)).ok_or("order")?)?;
+    drop(sender);
+    run_admin_worker(receiver, &env, &AtomicBool::new(false)).await;
+    let all = records(&rig)?;
+    assert_eq!(
+        commands_of(&all),
+        vec![(
+            "command.kill".to_owned(),
+            "sequence 1".to_owned(),
+            "failed".to_owned(),
+            "protected_pid".to_owned()
+        )]
+    );
+    assert_eq!(
+        all.last().and_then(|record| record.get("justification")).and_then(Value::as_str),
+        Some("1")
+    );
+    assert!(!restart_pending(&rig.restart).await);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_failing_audit_of_a_kill_is_logged_and_the_worker_goes_on() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let failing: Box<SharedAuditFn> = Box::new(|_| Err(core_audit::error::AuditError::LogPoisoned));
+    let broken = AdminEnv {
+        audit: &*failing,
+        ..env(&rig, never_called, &channel)
+    };
+    let (sender, receiver) = admin_queue();
+    sender.try_send(order_of(&kill_command(1, FIRST)).ok_or("order")?)?;
+    drop(sender);
+    run_admin_worker(receiver, &broken, &AtomicBool::new(false)).await;
+    assert!(records(&rig)?.is_empty());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_kill_order_is_never_run_as_an_isolation_order() -> TestResult {
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let env = env(&rig, never_called, &channel);
+    let kill = order_of(&kill_command(1, FIRST)).ok_or("order")?;
+    assert!(matches!(run_order(&env, kill).await, Err(IsolationError::Usage)));
+    Ok(())
+}
+
+
+#[test]
+fn a_flood_of_kills_is_bounded_by_the_queue_and_the_rest_is_busy() -> TestResult {
+    let _logging = scoped_logging();
+    let (sender, receiver) = admin_queue();
+    let execute = admin_execute_fn(sender);
+    (0..ADMIN_QUEUE).for_each(|_slot| assert_eq!(execute(kill_command(PID, FIRST)), Ok(())));
+    assert_eq!(execute(kill_command(PID, SECOND)), Err(ExecuteRefusal::Busy));
+    assert_eq!(execute(kill_command(1, THIRD)), Err(ExecuteRefusal::Busy));
+    drop(receiver);
+    assert_eq!(execute(kill_command(PID, THIRD)), Err(ExecuteRefusal::Busy));
     Ok(())
 }

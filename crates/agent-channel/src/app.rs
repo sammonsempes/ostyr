@@ -26,12 +26,17 @@ pub const PRESENCE_DECLARED_KEY: &str = "silent_seconds";
 pub const TABLE_DECLARED_KEY: &str = "table";
 
 
-/// The parameter keys this crate's records may keep: the reload keys, the presence key and the table state; any other value is stored as `[REDACTED]`.
+/// The kill record keys: the start time of the target, its cgroup state and an errno.
+pub const KILL_DECLARED_KEYS: [&str; 3] = ["start_ticks", "cgroup", "errno"];
+
+
+/// The parameter keys this crate's records may keep: the reload keys, the presence key, the table state and the kill keys; any other value is stored as `[REDACTED]`.
 pub static AGENT_CHANNEL_DECLARED_KEYS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     RELOAD_DECLARED_KEYS
         .iter()
         .copied()
         .chain([PRESENCE_DECLARED_KEY, TABLE_DECLARED_KEY])
+        .chain(KILL_DECLARED_KEYS)
         .collect()
 });
 

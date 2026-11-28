@@ -212,8 +212,8 @@ pub fn dispatch_command(sender: &mpsc::Sender<Command>, executors: &Executors<'_
         Action::Ping => route_supported(sender, executors.ping, command),
         Action::CollectStatus => route_supported(sender, executors.collect_status, command),
         Action::Isolate => route_supported(sender, executors.isolate, command),
-        Action::Kill { .. }
-        | Action::RunScript { .. }
+        Action::Kill { .. } => route_supported(sender, executors.kill, command),
+        Action::RunScript { .. }
         | Action::Update { .. }
         | Action::Uninstall
         | Action::ChangePolicy { .. }

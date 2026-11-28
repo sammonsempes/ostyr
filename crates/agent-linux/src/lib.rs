@@ -6,7 +6,7 @@ pub mod app;
 pub mod capabilities;
 #[cfg(unix)]
 pub mod cursor;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 pub mod dispatch;
 #[cfg(unix)]
 pub mod error;
@@ -22,6 +22,8 @@ pub mod follow;
 pub mod hostmetrics;
 #[cfg(unix)]
 pub mod isolation;
+#[cfg(target_os = "linux")]
+pub mod kill;
 #[cfg(unix)]
 pub mod metrics;
 #[cfg(unix)]

@@ -1,11 +1,13 @@
 use crate::error::IsolationError;
 use crate::isolation::{is_absent, isolate, list_arguments, status_audited, IsolationEnv};
+use crate::kill::{attempt, kill_entry, KillEnv, KillNotes, KillTarget, INVALID_PID};
 use crate::model::{Endpoint, IsolationSettings, LinuxFile, StateDir};
 use crate::settings::invalid_isolation_settings;
 use crate::types::NftFn;
 use agent_channel::model::ExecuteRefusal;
 use agent_channel::types::ExecuteFn;
-use agent_command::model::{Action, Command};
+use agent_command::action::valid_boot_id;
+use agent_command::model::{Action, Command, BOOT_ID_LENGTH};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::parse::{parse_document, read_file};
 use core_config::types::SharedAuditFn;
@@ -50,12 +52,17 @@ pub const REASON_TIMEOUT: &str = "nft_timeout";
 pub const REASON_FAILED: &str = "failed";
 
 
-/// The three actions the Linux agent runs itself besides the shell.
+/// The four actions the Linux agent runs itself besides the shell; a kill carries its target, never the command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdminKind {
     Ping,
     CollectStatus,
     Isolate,
+    Kill {
+        pid: i32,
+        start_ticks: u64,
+        boot_id: [u8; BOOT_ID_LENGTH],
+    },
 }
 
 
@@ -77,6 +84,7 @@ pub struct AdminEnv<'a> {
     pub settings_file: &'a Path,
     pub channel: &'a [SocketAddr],
     pub restart: &'a Notify,
+    pub kill: &'a KillEnv,
 }
 
 
@@ -85,16 +93,34 @@ pub fn kind_name(kind: AdminKind) -> &'static str {
         AdminKind::Ping => "ping",
         AdminKind::CollectStatus => "collect_status",
         AdminKind::Isolate => "isolate",
+        AdminKind::Kill { .. } => "kill",
     }
+}
+
+
+/// The kill of a command: a pid above `i32::MAX` becomes `INVALID_PID` (audited by the worker), a boot id that is not valid is none.
+pub fn kill_kind(process_id: u32, start_ticks: u64, boot_id: &str) -> Option<AdminKind> {
+    let mut copied = [0; BOOT_ID_LENGTH];
+    copied.iter_mut().zip(boot_id.bytes()).for_each(|(slot, byte)| *slot = byte);
+    valid_boot_id(boot_id).then_some(AdminKind::Kill {
+        pid: i32::try_from(process_id).unwrap_or(INVALID_PID),
+        start_ticks,
+        boot_id: copied,
+    })
 }
 
 
 /// The order of a command, none for any other action.
 pub fn order_of(command: &Command) -> Option<AdminOrder> {
-    let kind = match command.action {
+    let kind = match &command.action {
         Action::Ping => Some(AdminKind::Ping),
         Action::CollectStatus => Some(AdminKind::CollectStatus),
         Action::Isolate => Some(AdminKind::Isolate),
+        Action::Kill {
+            process_id,
+            start_ticks,
+            boot_id,
+        } => kill_kind(*process_id, *start_ticks, boot_id),
         _ => None,
     };
     kind.map(|accepted| AdminOrder {
@@ -165,6 +191,7 @@ pub fn isolation_env<'a>(env: &AdminEnv<'a>) -> IsolationEnv<'a> {
 /// Runs one order; the success text is the status line of the audit.
 pub async fn run_order(env: &AdminEnv<'_>, order: AdminOrder) -> Result<String, IsolationError> {
     match order.kind {
+        AdminKind::Kill { .. } => Err(IsolationError::Usage),
         AdminKind::Ping => Ok("pong".to_owned()),
         AdminKind::CollectStatus => {
             let (file, digest) = read_settings(env.settings_file)?;
@@ -250,8 +277,29 @@ pub fn command_entry(tenant: &str, order: AdminOrder, outcome: &Result<String, I
 }
 
 
-/// Runs the order, audits kind, sequence and result, and asks the channel to redial after a successful isolation.
+/// Runs a kill and audits it: the target, the fixed word of the outcome, never peer text.
+pub async fn settle_kill(env: &AdminEnv<'_>, sequence: u64, target: KillTarget) {
+    let mut notes = KillNotes::default();
+    let result = attempt(env.kill, &target, &mut notes).await;
+    let word = result.map_or_else(|refused| refused.word, |done| done);
+    tracing::info!(sequence, word, "kill settled");
+    (env.audit)(kill_entry(env.tenant, sequence, &target, &result, &notes))
+        .inspect_err(|error| tracing::error!(%error, "command audit failed"))
+        .ok();
+}
+
+
+/// Runs the order: a kill through `settle_kill`, any other one through `settle_admin`.
 pub async fn settle_order(env: &AdminEnv<'_>, order: AdminOrder) {
+    match order.kind {
+        AdminKind::Kill { pid, start_ticks, boot_id } => settle_kill(env, order.sequence, KillTarget { pid, start_ticks, boot_id }).await,
+        AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate => settle_admin(env, order).await,
+    }
+}
+
+
+/// Runs the order, audits kind, sequence and result, and asks the channel to redial after a successful isolation.
+pub async fn settle_admin(env: &AdminEnv<'_>, order: AdminOrder) {
     let outcome = run_order(env, order).await;
     let kind = kind_name(order.kind);
     let sequence = order.sequence;

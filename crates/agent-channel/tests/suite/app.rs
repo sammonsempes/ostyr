@@ -1538,6 +1538,7 @@ fn each_supported_action_goes_to_its_own_executor_and_is_recorded_after_admissio
         ping: Some(ping),
         collect_status: Some(collect),
         isolate: Some(isolate),
+        kill: None,
         restart: None,
     };
     assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, Action::Ping)), Ok(()));
@@ -1621,6 +1622,7 @@ fn the_four_new_actions_reach_no_executor_even_when_every_executor_is_present() 
         ping: Some(admit),
         collect_status: Some(admit),
         isolate: Some(admit),
+        kill: Some(admit),
         restart: None,
     };
     let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
@@ -1810,5 +1812,92 @@ async fn a_refused_start_never_fires_the_ready_signal_and_names_the_audit_file()
     .await?;
     assert!(failed.is_err());
     assert!(started_again.await.is_err());
+    Ok(())
+}
+
+
+fn kill_action() -> Action {
+    Action::Kill {
+        process_id: 1,
+        start_ticks: 1,
+        boot_id: "0a1b2c3d-4e5f-6789-abcd-ef0123456789".to_owned(),
+    }
+}
+
+
+#[test]
+fn a_kill_goes_to_the_kill_executor_alone_and_is_recorded_only_after_it_admits() -> TestResult {
+    let _logging = scoped_logging();
+    let (sender, mut receiver) = mpsc::channel(WORKER_ROOM);
+    let kills = AtomicU32::new(0);
+    let kill: &ExecuteFn<'_> = &|_command| {
+        kills.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let others = AtomicU32::new(0);
+    let other: &ExecuteFn<'_> = &|_command| {
+        others.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let executors = Executors {
+        shell: Some(other),
+        ping: Some(other),
+        collect_status: Some(other),
+        isolate: Some(other),
+        kill: Some(kill),
+        restart: None,
+    };
+    assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, kill_action())), Ok(()));
+    assert_eq!((kills.load(Ordering::SeqCst), others.load(Ordering::SeqCst)), (1, 0));
+    assert_eq!(receiver.try_recv()?.sequence, FIRST);
+    let busy: &ExecuteFn<'_> = &|_command| Err(ExecuteRefusal::Busy);
+    let full = Executors {
+        kill: Some(busy),
+        ..Executors::default()
+    };
+    assert_eq!(
+        dispatch_command(&sender, &full, action_command(SECOND, kill_action())),
+        Err(ExecuteRefusal::Busy)
+    );
+    assert!(receiver.try_recv().is_err());
+    let without = Executors {
+        ping: Some(other),
+        ..Executors::default()
+    };
+    assert_eq!(
+        dispatch_command(&sender, &without, action_command(SECOND, kill_action())),
+        Err(ExecuteRefusal::Unsupported)
+    );
+    assert_eq!(others.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+
+#[test]
+fn the_kill_record_keys_survive_the_declared_key_filter() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let log = open_file_log(&dir.path().join("audit"))?;
+    let entry = NewEntry {
+        timestamp: time::OffsetDateTime::now_utc(),
+        actor: Actor {
+            kind: ActorKind::System,
+            id: "m".to_owned(),
+        },
+        tenant: "t".to_owned(),
+        module: "m".to_owned(),
+        action: "command.kill".to_owned(),
+        target: "sequence 1".to_owned(),
+        outcome: Outcome::Failure,
+        request_id: "r".to_owned(),
+        justification: None,
+        parameters: [("start_ticks", "5"), ("cgroup", "name_too_long"), ("errno", "13"), ("other", "x")]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect(),
+    };
+    append_bounded(&log, entry)?;
+    let text = fs::read_to_string(dir.path().join("audit"))?;
+    assert!(text.contains("name_too_long") && text.contains("\"13\"") && text.contains("\"5\""));
+    assert!(!text.contains("\"x\""));
     Ok(())
 }
