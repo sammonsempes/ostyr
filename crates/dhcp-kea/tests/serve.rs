@@ -141,6 +141,14 @@ const TWO: usize = 2;
 const THREE: usize = 3;
 
 
+fn replace_whole(path: &Path, text: &str) -> TestResult {
+    let staged = path.with_extension("staged");
+    fs::write(&staged, text)?;
+    fs::rename(&staged, path)?;
+    Ok(())
+}
+
+
 fn private_file(path: &Path, bytes: &[u8]) -> TestResult {
     fs::write(path, bytes)?;
     fs::set_permissions(path, fs::Permissions::from_mode(OWNER_ONLY))?;
@@ -1811,7 +1819,7 @@ fn stopping_a_file_watch_waits_for_the_reload_it_is_running() -> TestResult {
     });
     let engine = Arc::new(open_service_settings_from(&file, load_settings(&file)?, audit)?);
     let stopper = watch_stopper(Arc::clone(&engine), &file)?;
-    fs::write(&file, settings_text(dir.path(), CHANGED_INTERVAL))?;
+    replace_whole(&file, &settings_text(dir.path(), CHANGED_INTERVAL))?;
     entered_receiver.recv_timeout(HANG_GUARD)?;
     let (done_sender, done_receiver) = channel();
     let stopping = std::thread::spawn(move || done_sender.send(stop_all(vec![stopper])));
@@ -1853,7 +1861,7 @@ async fn stopping_the_sighup_threads_waits_for_the_reload_one_of_them_is_running
     let known_engine = Arc::new(open_known(&current_config(&settings_engine).known_file, reload_audit(&log, &running()))?);
     let early = early_reloads()?;
     let stoppers = signal_stoppers(early, Arc::clone(&settings_engine), known_engine);
-    fs::write(&settings_file, settings_text(dir.path(), CHANGED_INTERVAL))?;
+    replace_whole(&settings_file, &settings_text(dir.path(), CHANGED_INTERVAL))?;
     assert!(Command::new("kill").arg("-HUP").arg(std::process::id().to_string()).status()?.success());
     tokio::task::block_in_place(|| entered_receiver.recv_timeout(HANG_GUARD))?;
     let (done_sender, done_receiver) = channel();
