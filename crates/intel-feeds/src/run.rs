@@ -5,7 +5,7 @@ use crate::error::FeedError;
 use crate::export::export_bundle;
 use crate::formats::parse_feed;
 use crate::limits::{MAX_FEED_FILE_BYTES, MAX_READ_ROWS, MAX_ROUND_IOCS, MAX_STORED_IOCS, READ_BYTES_BOUND};
-use crate::model::{Collector, FeedSummary, Ioc, IocType};
+use crate::model::{Collector, FeedSummary, Ioc, IocType, Merged};
 use crate::store::{replacement_bytes, row_bytes};
 use crate::types::{ExportRun, IocIndex, IocKey, OpenFn};
 use std::collections::{BTreeMap, BTreeSet};
@@ -125,11 +125,12 @@ pub fn read_union(stored: &Stored, index: &IocIndex, fresh: &BTreeSet<IocKey>) -
 }
 
 
-/// The bytes one IOC adds to the RPZ read reply: nothing for a url or a hash, the feed and version only when its key is already stored, else the whole row.
+/// The bytes one IOC adds to the RPZ read reply: nothing for a url or a hash, the feed and version only when its key is already stored, else the whole row; the read row carries the feed of any of its sources, so the widest counts.
 pub fn ioc_bytes(stored: &Stored, ioc: &Ioc) -> u64 {
     let (feed, version) = ioc
         .sources
-        .first()
+        .iter()
+        .max_by_key(|source| replacement_bytes(&source.feed, &source.version))
         .map_or(("", ""), |source| (source.feed.as_str(), source.version.as_str()));
     if !is_read_type(ioc.ioc_type) {
         0
@@ -162,8 +163,8 @@ pub fn union_bytes(stored: &Stored, index: &IocIndex, added: u64) -> u64 {
 }
 
 
-/// Why a feed that would add `fresh` (and `added` read bytes) to the round may not be merged: the table already over its cap, the round total, the stored bounds.
-pub fn refusal(stored: &Stored, index: &IocIndex, fresh: &BTreeSet<IocKey>, added: u64) -> Option<String> {
+/// Why a feed that would add `fresh` keys (`rows` feed records in all with the round's, and `added` read bytes) to the round may not be merged: the table already over its cap, the round total, the stored bounds; stored rows are per feed and value, so the records are counted, not the merged keys.
+pub fn refusal(stored: &Stored, index: &IocIndex, fresh: &BTreeSet<IocKey>, added: u64, rows: usize) -> Option<String> {
     let round = index.len().saturating_add(fresh.len());
     let live = stored.live;
     if stored.exceeded {
@@ -174,7 +175,7 @@ pub fn refusal(stored: &Stored, index: &IocIndex, fresh: &BTreeSet<IocKey>, adde
         Some(format!(
             "round_ioc_cap: the round would hold more than {MAX_ROUND_IOCS} IOCs, feed left out"
         ))
-    } else if read_union(stored, index, fresh) > MAX_READ_ROWS || live.saturating_add(round) > MAX_STORED_IOCS {
+    } else if read_union(stored, index, fresh) > MAX_READ_ROWS || live.saturating_add(rows) > MAX_STORED_IOCS {
         Some(format!(
             "stored_ioc_cap: {live} live rows stored, the feed would take the tenant past the stored bound, feed left out"
         ))
@@ -189,18 +190,32 @@ pub fn refusal(stored: &Stored, index: &IocIndex, fresh: &BTreeSet<IocKey>, adde
 }
 
 
-/// Drops expired IOCs and counts them, merges the rest into `index` and counts the duplicates; a feed over the round or the stored bound is left out whole.
-pub fn merge_collected(collector: Collector, now: OffsetDateTime, index: &mut IocIndex, stored: &Stored) -> FeedSummary {
+/// Drops expired IOCs and counts them, merges the rest into `index` and counts the duplicates, and keeps each one's own record in `records` for the writer (one row per feed and value); a feed over the round or the stored bound is left out whole.
+pub fn merge_collected(collector: Collector, now: OffsetDateTime, merged: &mut Merged, stored: &Stored) -> FeedSummary {
     let Collector { iocs, mut summary } = collector;
-    let reason = refusal(stored, index, &fresh_keys(&iocs, now, index), fresh_bytes(stored, &iocs, now, index));
+    let rows = merged
+        .records
+        .len()
+        .saturating_add(iocs.iter().filter(|ioc| !is_expired(ioc, now)).count());
+    let index = &merged.index;
+    let reason = refusal(
+        stored,
+        index,
+        &fresh_keys(&iocs, now, index),
+        fresh_bytes(stored, &iocs, now, index),
+        rows,
+    );
     if let Some(text) = reason {
         left_out(&summary.feed, &text)
     } else {
         iocs.into_iter().for_each(|ioc| {
             if is_expired(&ioc, now) {
                 summary.expired += 1;
-            } else if insert_ioc(index, ioc) {
-                summary.duplicates += 1;
+            } else {
+                merged.records.push(ioc.clone());
+                if insert_ioc(&mut merged.index, ioc) {
+                    summary.duplicates += 1;
+                }
             }
         });
         summary
@@ -209,12 +224,12 @@ pub fn merge_collected(collector: Collector, now: OffsetDateTime, index: &mut Io
 
 
 /// A feed that cannot be read is reported in its summary and does not stop the others.
-pub fn ingest(feed: &FeedConfig, now: OffsetDateTime, open: &OpenFn, index: &mut IocIndex, stored: &Stored) -> FeedSummary {
+pub fn ingest(feed: &FeedConfig, now: OffsetDateTime, open: &OpenFn, merged: &mut Merged, stored: &Stored) -> FeedSummary {
     match open(&feed.path)
         .map_err(FeedError::Io)
         .and_then(|mut reader| parse_feed(feed, &mut reader, now))
     {
-        Ok(collector) => merge_collected(collector, now, index, stored),
+        Ok(collector) => merge_collected(collector, now, merged, stored),
         Err(failure) => {
             error!(feed = feed.name, %failure, "feed skipped");
             FeedSummary {
@@ -238,10 +253,10 @@ pub fn write_iocs(index: &IocIndex, out: &mut dyn Write) -> io::Result<()> {
 
 /// Parses every feed and deduplicates across feeds.
 pub fn collect_feeds(config: &FeedsFile, now: OffsetDateTime, open: &OpenFn) -> (IocIndex, Vec<FeedSummary>) {
-    let mut index = IocIndex::new();
+    let mut merged = Merged::default();
     let stored = Stored::default();
-    let summaries = config.feeds.iter().map(|feed| ingest(feed, now, open, &mut index, &stored)).collect();
-    (index, summaries)
+    let summaries = config.feeds.iter().map(|feed| ingest(feed, now, open, &mut merged, &stored)).collect();
+    (merged.index, summaries)
 }
 
 

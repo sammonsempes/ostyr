@@ -3,7 +3,8 @@ use crate::error::pg_category;
 use crate::files::read_trusted;
 use crate::model::Ioc;
 use crate::store::{
-    checked_column_ddl, dictionary_ddl, insert_plan, insert_statement, quote_identifier, settings_for, table_ddl, tlp_column_ddl, Batch, StoreError,
+    checked_column_ddl, dictionary_ddl, feed_table_ddl, insert_plan, insert_statement, migrate_statement, quote_identifier, settings_for, table_ddl,
+    tlp_column_ddl, Batch, StoreError,
 };
 use core_pg::error::PgError;
 use core_pg::password::read_password;
@@ -129,13 +130,11 @@ pub fn post(
 }
 
 
-/// Database and table `IF NOT EXISTS`, the TLP and checked columns `ADD COLUMN IF NOT EXISTS`, the dictionary `CREATE OR REPLACE` (NOT_LOADED until its first lookup).
+/// Database and per-feed table `IF NOT EXISTS`, the dictionary `CREATE OR REPLACE` (NOT_LOADED until its first lookup).
 pub fn schema_statements(config: &ClickhouseConfig) -> Result<Vec<String>, StoreError> {
     Ok(vec![
         format!("CREATE DATABASE IF NOT EXISTS {}", quote_identifier(&config.database)?),
-        table_ddl(&config.database, &config.table)?,
-        tlp_column_ddl(&config.database, &config.table)?,
-        checked_column_ddl(&config.database, &config.table)?,
+        feed_table_ddl(&config.database, &config.table)?,
         dictionary_ddl(
             &config.database,
             &config.table,
@@ -147,12 +146,47 @@ pub fn schema_statements(config: &ClickhouseConfig) -> Result<Vec<String>, Store
 }
 
 
-/// Runs the four statements in order and stops at the first refusal.
-pub fn ensure_schema(agent: &Agent, config: &ClickhouseConfig, password: &str, elapsed: &dyn Fn() -> Duration) -> Result<(), LoadError> {
+/// The start step: the legacy table `IF NOT EXISTS` with its columns (so the copy has a source on a new deployment), the per-feed table, then the copy of the legacy live rows; the legacy table is never dropped here.
+pub fn migration_statements(config: &ClickhouseConfig) -> Result<Vec<String>, StoreError> {
+    Ok(vec![
+        format!("CREATE DATABASE IF NOT EXISTS {}", quote_identifier(&config.database)?),
+        table_ddl(&config.database, &config.table)?,
+        tlp_column_ddl(&config.database, &config.table)?,
+        checked_column_ddl(&config.database, &config.table)?,
+        feed_table_ddl(&config.database, &config.table)?,
+        migrate_statement(&config.database, &config.table)?,
+    ])
+}
+
+
+/// Runs the statements in order and stops at the first refusal.
+pub fn run_statements(
+    agent: &Agent,
+    config: &ClickhouseConfig,
+    password: &str,
+    statements: Vec<String>,
+    elapsed: &dyn Fn() -> Duration,
+) -> Result<(), LoadError> {
     let budget = Duration::from_millis(config.timeout_ms);
-    schema_statements(config)?.into_iter().try_for_each(|statement| {
+    statements.into_iter().try_for_each(|statement| {
         post(agent, config, password, None, statement, budget.saturating_sub(elapsed())).map_or(Ok(()), |class| Err(LoadError::Schema(class)))
     })
+}
+
+
+/// Runs the schema statements in order and stops at the first refusal.
+pub fn ensure_schema(agent: &Agent, config: &ClickhouseConfig, password: &str, elapsed: &dyn Fn() -> Duration) -> Result<(), LoadError> {
+    run_statements(agent, config, password, schema_statements(config)?, elapsed)
+}
+
+
+/// Copies the legacy table's live rows into the per-feed table, once at service start; a refusal is an error and the service does not start.
+pub fn migrate_legacy(config: &ClickhouseConfig, elapsed: &dyn Fn() -> Duration) -> Result<(), LoadError> {
+    validate_clickhouse(config)?;
+    let password = read_password(&config.password_file).map_err(LoadError::Password)?;
+    let key = std::str::from_utf8(&password).map_err(LoadError::PasswordEncoding)?;
+    let agent = agent_for(config)?;
+    run_statements(&agent, config, key, migration_statements(config)?, elapsed)
 }
 
 

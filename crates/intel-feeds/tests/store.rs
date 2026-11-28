@@ -4,11 +4,12 @@ mod types;
 
 use intel_feeds::canon::canonicalise;
 use intel_feeds::config::{FeedConfig, FeedFormat, Mapping};
-use intel_feeds::limits::{DEFAULT_TTL_SECONDS, MAX_BATCH_BYTES, MAX_ROWS_PER_BATCH};
+use intel_feeds::limits::{DEFAULT_TTL_SECONDS, MAX_BATCH_BYTES, MAX_IDENTIFIER_BYTES, MAX_ROWS_PER_BATCH};
 use intel_feeds::model::{Ioc, IocType, Source, Tags, Tlp};
 use intel_feeds::store::{
-    checked_column_ddl, dictionary_ddl, epoch_u32, expiry_epoch, insert_plan, insert_statement, push_line, quote_identifier, read_statement, row_of,
-    settings_for, table_ddl, tlp_column_ddl, InsertPlan, RowOutcome, StoreError, StoreSettings,
+    checked_column_ddl, dictionary_ddl, epoch_u32, expiry_epoch, feed_table_ddl, insert_plan, insert_statement, ioc_table, migrate_statement,
+    push_line, quote_identifier, read_statement, round_tlps, row_of, settings_for, table_ddl, tlp_column_ddl, InsertPlan, RowOutcome, StoreError,
+    StoreSettings, TABLE_SUFFIX,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -36,6 +37,12 @@ const EXPIRED_COUNT: u64 = 2;
 
 
 const HALF: usize = 2;
+
+
+const COLUMN_USES: usize = 2;
+
+
+const OWN_CONFIDENCE: u8 = 5;
 
 
 const REFUSED_COUNT: u64 = 5;
@@ -104,14 +111,34 @@ fn table_ddl_golden() -> TestResult {
 }
 
 
+const WINNER: &str = "tuple(4 - multiIf(s.tlp = 'clear', 0, s.tlp = 'green', 1, s.tlp = 'amber', 2, s.tlp = 'amber_strict', 3, 4), s.feed)";
+
+
+fn merged_expected(escape: bool) -> String {
+    let text = format!(
+        "argMin(s.feed, {WINNER}) AS `feed`, argMin(s.feed_version, {WINNER}) AS `feed_version`, max(s.confidence) AS `confidence`, \
+         argMin(s.tlp, {WINNER}) AS `tlp`, min(s.first_seen) AS `first_seen`, max(s.last_seen) AS `last_seen`, max(s.expires_at) AS `expires_at`"
+    );
+    if escape {
+        text.replace('\'', "\\'")
+    } else {
+        text
+    }
+}
+
+
 #[test]
 fn dictionary_ddl_golden() -> TestResult {
-    let expected = "CREATE OR REPLACE DICTIONARY `intel`.`ioc_ip` (\n    `prefix` String,\n    `tenant` String,\n    `indicator` String,\n    `tlp` String,\n    `feed` String,\n    `feed_version` String,\n    \
-        `confidence` UInt8,\n    `first_seen` DateTime('UTC'),\n    `last_seen` DateTime('UTC'),\n    `expires_at` DateTime('UTC')\n)\n\
+    let expected = format!(
+        "CREATE OR REPLACE DICTIONARY `intel`.`ioc_ip` (\n    `prefix` String,\n    `tenant` String,\n    `indicator` String,\n    `tlp` String,\n    `feed` String,\n    \
+        `feed_version` String,\n    `confidence` UInt8,\n    `first_seen` DateTime('UTC'),\n    `last_seen` DateTime('UTC'),\n    `expires_at` DateTime('UTC')\n)\n\
         PRIMARY KEY `prefix`\n\
-        SOURCE(CLICKHOUSE(USER 'ostyr_dict' HOST '127.0.0.1' PORT 9440 SECURE 1 QUERY 'SELECT `value` AS `prefix`, `tenant`, `value` AS `indicator`, `tlp`, `feed`, `feed_version`, `confidence`, `first_seen`, `last_seen`, `expires_at` \
-        FROM `intel`.`ioc` FINAL WHERE `ioc_type` IN (\\'ipv4\\', \\'ipv6\\', \\'cidr\\') AND `checked` = 1 AND `expires_at` > now()'))\n\
-        LAYOUT(IP_TRIE)\nLIFETIME(MIN 30 MAX 300)";
+        SOURCE(CLICKHOUSE(USER 'ostyr_dict' HOST '127.0.0.1' PORT 9440 SECURE 1 QUERY 'SELECT s.`value` AS `prefix`, s.`tenant` AS `tenant`, s.`value` AS `indicator`, {} \
+        FROM `intel`.`ioc_v2` AS s FINAL WHERE s.`ioc_type` IN (\\'ipv4\\', \\'ipv6\\', \\'cidr\\') AND s.`expires_at` > now() \
+        GROUP BY s.`tenant`, s.`value` HAVING max(s.checked) = 1'))\n\
+        LAYOUT(IP_TRIE)\nLIFETIME(MIN 30 MAX 300)",
+        merged_expected(true)
+    );
     assert_eq!(dictionary_ddl("intel", "ioc", "ioc_ip", "ostyr_dict", PORT)?, expected);
     assert!(!expected.contains("PASSWORD"));
     Ok(())
@@ -119,8 +146,41 @@ fn dictionary_ddl_golden() -> TestResult {
 
 
 #[test]
+fn the_feed_table_is_keyed_by_feed_and_named_with_the_suffix() -> TestResult {
+    let expected = "CREATE TABLE IF NOT EXISTS `intel`.`ioc_v2` (\n    `tenant` String,\n    `ioc_type` LowCardinality(String),\n    `value` String,\n    \
+        `feed` String,\n    `feed_version` String,\n    `confidence` UInt8,\n    `tlp` LowCardinality(String),\n    `first_seen` DateTime('UTC'),\n    `last_seen` DateTime('UTC'),\n    \
+        `expires_at` DateTime('UTC'),\n    `version` UInt32,\n    `checked` UInt8 DEFAULT 0\n)\nENGINE = ReplacingMergeTree(`version`)\n\
+        ORDER BY (`tenant`, `ioc_type`, `value`, `feed`)\nTTL `expires_at` DELETE";
+    assert_eq!(feed_table_ddl("intel", "ioc")?, expected);
+    assert_eq!(TABLE_SUFFIX, "_v2");
+    assert_eq!(ioc_table("intel", "ioc")?, "`intel`.`ioc_v2`");
+    assert!(ioc_table("intel", &"a".repeat(MAX_IDENTIFIER_BYTES - TABLE_SUFFIX.len())).is_ok());
+    assert!(matches!(
+        ioc_table("intel", &"a".repeat(MAX_IDENTIFIER_BYTES - TABLE_SUFFIX.len() + 1)),
+        Err(StoreError::Identifier(_))
+    ));
+    assert!(ioc_table("bad name", "ioc").is_err() && ioc_table("intel", "bad name").is_err() && feed_table_ddl("intel", "a b").is_err());
+    Ok(())
+}
+
+
+#[test]
+fn the_migration_copies_the_live_legacy_rows_and_leaves_the_legacy_table() -> TestResult {
+    let statement = migrate_statement("intel", "ioc")?;
+    assert!(statement.starts_with("INSERT INTO `intel`.`ioc_v2` ("));
+    assert!(statement.ends_with("FROM `intel`.`ioc` FINAL WHERE `expires_at` > now()"));
+    assert!(["`tlp`", "`checked`", "`feed`", "`feed_version`", "`version`"]
+        .iter()
+        .all(|column| statement.matches(column).count() == COLUMN_USES));
+    assert!(!statement.contains("DROP") && !statement.contains("TRUNCATE") && !statement.contains("DELETE"));
+    assert!(migrate_statement("intel", "a b").is_err());
+    Ok(())
+}
+
+
+#[test]
 fn insert_statement_golden() -> TestResult {
-    assert_eq!(insert_statement("intel", "ioc")?, "INSERT INTO `intel`.`ioc` FORMAT JSONEachRow");
+    assert_eq!(insert_statement("intel", "ioc")?, "INSERT INTO `intel`.`ioc_v2` FORMAT JSONEachRow");
     Ok(())
 }
 
@@ -162,7 +222,7 @@ fn row_carries_source_dates_and_expiry() -> TestResult {
         "first_seen": SEEN.unix_timestamp(),
         "last_seen": SEEN.unix_timestamp(),
         "expires_at": LATER.unix_timestamp(),
-        "version": SEEN.unix_timestamp(),
+        "version": NOW.unix_timestamp(),
         "checked": 1,
     });
     assert_eq!(row, expected);
@@ -174,22 +234,22 @@ fn row_carries_source_dates_and_expiry() -> TestResult {
 fn ttl_falls_back_to_feed_then_default() -> TestResult {
     let config = settings();
     assert_eq!(
-        expiry_epoch(&ioc("a", None, source("short")), &config),
+        expiry_epoch(&ioc("a", None, source("short")), "short", &config),
         SEEN.unix_timestamp() + i64::from(FEED_TTL)
     );
     assert_eq!(
-        expiry_epoch(&ioc("a", None, source("other")), &config),
+        expiry_epoch(&ioc("a", None, source("other")), "other", &config),
         SEEN.unix_timestamp() + i64::from(DEFAULT_TTL_SECONDS)
     );
     assert_eq!(
-        expiry_epoch(&ioc("a", None, vec![]), &config),
+        expiry_epoch(&ioc("a", None, vec![]), "", &config),
         SEEN.unix_timestamp() + i64::from(DEFAULT_TTL_SECONDS)
     );
     let late = Ioc {
         last_seen: END_OF_TIME,
         ..ioc("a", None, source("other"))
     };
-    assert_eq!(expiry_epoch(&late, &config), i64::MAX);
+    assert_eq!(expiry_epoch(&late, "other", &config), i64::MAX);
     Ok(())
 }
 
@@ -336,14 +396,18 @@ fn tlp_column_and_read_statement_golden() -> TestResult {
         tlp_column_ddl("intel", "ioc")?,
         "ALTER TABLE `intel`.`ioc` ADD COLUMN IF NOT EXISTS `tlp` LowCardinality(String) DEFAULT 'red'"
     );
-    let expected = "SELECT `ioc_type`, `value`, `feed`, `feed_version`, `confidence`, `tlp`, `first_seen`, `last_seen`, `expires_at` \
-        FROM `intel`.`ioc` FINAL WHERE `tenant` = {tenant:String} AND `ioc_type` IN ('domain', 'ipv4', 'ipv6', 'cidr') \
-        AND `checked` = 1 AND `expires_at` > toDateTime({now:UInt32}) ORDER BY `ioc_type`, `value` LIMIT {limit:UInt64} \
+    let expected = format!(
+        "SELECT s.`ioc_type` AS `ioc_type`, s.`value` AS `value`, {} \
+        FROM `intel`.`ioc_v2` AS s FINAL WHERE s.`tenant` = {{tenant:String}} AND s.`ioc_type` IN ('domain', 'ipv4', 'ipv6', 'cidr') \
+        AND s.`expires_at` > toDateTime({{now:UInt32}}) GROUP BY s.`ioc_type`, s.`value` HAVING max(s.checked) = 1 \
+        ORDER BY `ioc_type`, `value` LIMIT {{limit:UInt64}} \
         SETTINGS max_result_rows = 250001, timeout_overflow_mode = 'throw', timeout_overflow_mode_leaf = 'throw', read_overflow_mode = 'throw', \
         read_overflow_mode_leaf = 'throw', group_by_overflow_mode = 'throw', result_overflow_mode = 'throw', sort_overflow_mode = 'throw', \
         set_overflow_mode = 'throw', distinct_overflow_mode = 'throw', join_overflow_mode = 'throw', transfer_overflow_mode = 'throw', limit = 0, \
-        offset = 0, additional_result_filter = '', filter = '', additional_table_filters = {}, date_time_output_format = 'simple' \
-        FORMAT JSONEachRow";
+        offset = 0, additional_result_filter = '', filter = '', additional_table_filters = {{}}, date_time_output_format = 'simple' \
+        FORMAT JSONEachRow",
+        merged_expected(false)
+    );
     assert_eq!(read_statement("intel", "ioc")?, expected);
     assert!(read_statement("intel", "a;b").is_err());
     assert!(tlp_column_ddl("a b", "ioc").is_err());
@@ -366,14 +430,161 @@ fn row_of_refuses_a_non_canonical_ioc() -> TestResult {
     ];
     refused
         .iter()
-        .for_each(|candidate| assert_eq!(row_of(candidate, &settings(), NOW), RowOutcome::NotCanonical));
+        .for_each(|candidate| assert_eq!(row_of(candidate, Tlp::Amber, &settings(), NOW), vec![RowOutcome::NotCanonical]));
     assert!(matches!(
-        row_of(&ioc("good.example", None, source("feed")), &settings(), NOW),
-        RowOutcome::Kept(_)
+        row_of(&ioc("good.example", None, source("feed")), Tlp::Amber, &settings(), NOW).as_slice(),
+        [RowOutcome::Kept(_)]
     ));
     let mut all = refused.to_vec();
     all.push(ioc("good.example", None, source("feed")));
     let plan = insert_plan(&all, &settings(), NOW);
     assert_eq!((plan.not_canonical, plan.rows), (REFUSED_COUNT, 1));
+    Ok(())
+}
+
+
+fn record(value: &str, feed: &str, tlp: Tlp) -> Ioc {
+    Ioc {
+        tlp,
+        ..ioc(value, Some(LATER), source(feed))
+    }
+}
+
+
+fn rows_of(plan: &InsertPlan) -> Result<Vec<Value>, serde_json::Error> {
+    plan.batches
+        .iter()
+        .flat_map(|batch| batch.body.lines())
+        .map(serde_json::from_str::<Value>)
+        .collect()
+}
+
+
+fn field<'a>(row: &'a Value, name: &str) -> Option<&'a str> {
+    row.get(name).and_then(Value::as_str)
+}
+
+
+#[test]
+fn one_row_per_feed_each_carrying_the_most_restrictive_tlp_of_the_round() -> TestResult {
+    let red_first = [record("x.example", "tx", Tlp::Red), record("x.example", "pub", Tlp::Amber)];
+    let red_last = [record("x.example", "pub", Tlp::Amber), record("x.example", "tx", Tlp::Red)];
+    [red_first, red_last].iter().try_for_each(|records| -> TestResult {
+        let plan = insert_plan(records, &settings(), NOW);
+        let rows = rows_of(&plan)?;
+        assert_eq!(rows.len(), HALF);
+        let mut feeds: Vec<_> = rows.iter().filter_map(|row| field(row, "feed")).collect();
+        feeds.sort_unstable();
+        assert_eq!(feeds, vec!["pub", "tx"]);
+        assert!(rows.iter().all(|row| field(row, "tlp") == Some("red")));
+        Ok(())
+    })
+}
+
+
+#[test]
+fn each_row_keeps_its_own_feed_record() -> TestResult {
+    let own = Ioc {
+        confidence: OWN_CONFIDENCE,
+        last_seen: LATER,
+        expires_at: None,
+        ..ioc("x.example", None, source("short"))
+    };
+    let other = Ioc {
+        confidence: CONFIDENCE,
+        ..ioc("x.example", None, source("other"))
+    };
+    let rows = rows_of(&insert_plan(&[own, other], &settings(), NOW))?;
+    let expiry_of = |feed: &str| {
+        rows.iter()
+            .find(|row| field(row, "feed") == Some(feed))
+            .and_then(|row| row.get("expires_at"))
+            .and_then(Value::as_i64)
+    };
+    assert_eq!(expiry_of("short"), Some(LATER.unix_timestamp() + i64::from(FEED_TTL)));
+    assert_eq!(expiry_of("other"), Some(SEEN.unix_timestamp() + i64::from(DEFAULT_TTL_SECONDS)));
+    let confidence_of = |feed: &str| {
+        rows.iter()
+            .find(|row| field(row, "feed") == Some(feed))
+            .and_then(|row| row.get("confidence"))
+            .and_then(Value::as_u64)
+    };
+    assert_eq!(
+        (confidence_of("short"), confidence_of("other")),
+        (Some(u64::from(OWN_CONFIDENCE)), Some(u64::from(CONFIDENCE)))
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_record_with_two_sources_writes_a_row_for_each_and_judges_each_expiry() -> TestResult {
+    let both = Ioc {
+        sources: vec![
+            Source {
+                feed: "short".to_owned(),
+                version: "a".to_owned(),
+            },
+            Source {
+                feed: "other".to_owned(),
+                version: "b".to_owned(),
+            },
+        ],
+        last_seen: SEEN - time::Duration::seconds(i64::from(FEED_TTL) + 1),
+        ..ioc("x.example", None, vec![])
+    };
+    let plan = insert_plan(&[both], &settings(), NOW);
+    assert_eq!((plan.rows, plan.expired), (1, 1));
+    assert_eq!(
+        rows_of(&plan)?.iter().filter_map(|row| field(row, "feed")).collect::<Vec<_>>(),
+        vec!["other"]
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_round_tlp_is_the_maximum_per_value() -> TestResult {
+    let tlps = round_tlps(&[
+        record("a.example", "f", Tlp::Green),
+        record("a.example", "g", Tlp::AmberStrict),
+        record("a.example", "h", Tlp::Amber),
+        record("b.example", "f", Tlp::Clear),
+    ]);
+    assert_eq!(tlps.get(&(IocType::Domain, "a.example".to_owned())), Some(&Tlp::AmberStrict));
+    assert_eq!(tlps.get(&(IocType::Domain, "b.example".to_owned())), Some(&Tlp::Clear));
+    Ok(())
+}
+
+
+#[test]
+fn a_partly_stored_load_never_holds_a_row_less_restrictive_than_the_round() -> TestResult {
+    let records: Vec<Ioc> = (0..=MAX_ROWS_PER_BATCH)
+        .map(|i| {
+            record(
+                "x.example",
+                &format!("feed{i}"),
+                if i == MAX_ROWS_PER_BATCH { Tlp::Red } else { Tlp::Clear },
+            )
+        })
+        .collect();
+    let plan = insert_plan(&records, &settings(), NOW);
+    assert!(plan.batches.len() > 1);
+    let first = plan.batches.first().ok_or("no batch")?;
+    assert!(first.body.lines().all(|line| line.contains("\"tlp\":\"red\"")));
+    Ok(())
+}
+
+
+#[test]
+fn the_writer_names_the_reader_and_the_dictionary_through_one_table_derivation() -> TestResult {
+    let source = ioc_table("d", "t")?;
+    [
+        read_statement("d", "t")?,
+        dictionary_ddl("d", "t", "dict", "u", PORT)?,
+        insert_statement("d", "t")?,
+    ]
+    .iter()
+    .for_each(|text| assert!(text.contains(&source) && !text.contains("`d`.`t`"), "{text}"));
     Ok(())
 }

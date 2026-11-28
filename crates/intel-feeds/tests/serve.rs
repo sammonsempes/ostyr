@@ -7,19 +7,19 @@ mod nostored;
 mod types;
 
 
-use core_audit::log::open_file_log;
+use core_audit::log::{append, genesis_log, open_file_log};
 use core_config::error::ConfigError;
 use core_config::load::load_file;
-use core_config::reload::{current_config, reload, ReloadOutcome};
+use core_config::reload::{current_config, reload, ReloadContext, ReloadOutcome};
 use core_config::types::{LoaderFn, SharedAuditFn};
-use intel_feeds::config::{ClickhouseConfig, FeedConfig, FeedsFile};
+use intel_feeds::config::{open_feeds, ClickhouseConfig, FeedConfig, FeedsFile};
 use intel_feeds::error::TaxiiError;
 use intel_feeds::limits::ROUND_CAP_EXIT_CODE;
 use intel_feeds::load::{LoadError, LoadOutcome};
 use intel_feeds::model::Ioc;
 use intel_feeds::round::RoundHooks;
 use intel_feeds::serve::{
-    check_start_only, exit_code, left_of, open_service, parse_args, production_load, production_poll, record_if_stop, record_stop,
+    check_start_only, exit_code, left_of, migrate_start, open_service, parse_args, production_load, production_poll, record_if_stop, record_stop,
     reload_unless_stopped, serve_rounds, service_engine, signal_waiter, validate_settings, LoopEnd, ServeHooks, ServiceError, ServiceSettings,
 };
 use intel_feeds::taxii::PollOutcome;
@@ -176,6 +176,30 @@ fn no_poll(_feed: &FeedConfig, _cursor: Option<OffsetDateTime>, _now: OffsetDate
 
 fn is_refused<Value>(result: Result<Value, ServiceError>, wanted: &str) -> bool {
     result.err().is_some_and(|error| error.to_string().contains(wanted))
+}
+
+
+#[test]
+fn the_start_step_stops_the_start_when_the_copy_cannot_run() -> TestResult {
+    let rig = make_rig(&standard())?;
+    let service = open_ok(&rig)?;
+    let refused = migrate_start(&service.engine);
+    assert!(matches!(refused, Err(ServiceError::Migrate(LoadError::Password(_)))));
+    assert!(refused
+        .err()
+        .is_some_and(|error| error.to_string().starts_with("the legacy rows could not be copied")));
+    let bare = make_rig(FEEDS_HEAD)?;
+    let context = ReloadContext {
+        actor_id: "intel-feeds".to_owned(),
+        tenant: "example".to_owned(),
+        module: "intel-feeds".to_owned(),
+        target: "feeds.yaml".to_owned(),
+        request_id: "intel-feeds-reload".to_owned(),
+    };
+    let log = genesis_log(io::sink());
+    let engine = open_feeds(bare.dir.path().join("feeds.yaml"), Box::new(move |entry| append(&log, entry)), context)?;
+    assert!(matches!(migrate_start(&engine), Err(ServiceError::NoClickhouse)));
+    Ok(())
 }
 
 

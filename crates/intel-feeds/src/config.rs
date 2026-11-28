@@ -6,7 +6,7 @@ use crate::limits::{
 };
 use crate::model::{IocType, Tlp};
 use crate::retro::{validate_retro, RetroError, RetroSettings};
-use crate::store::{quote_identifier, StoreError};
+use crate::store::{ioc_table, quote_identifier, StoreError};
 use core_config::error::ConfigError;
 use core_config::load::load_file;
 use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, Subscriber};
@@ -356,9 +356,10 @@ pub fn needs_mapping(format: FeedFormat) -> bool {
 pub fn validate_clickhouse(config: &ClickhouseConfig) -> Result<(), ClickhouseError> {
     tenant_scope(&config.tenant).map_err(ClickhouseError::Tenant)?;
     check_url(&config.url)?;
-    [&config.database, &config.table, &config.dictionary, &config.dictionary_user]
+    [&config.database, &config.dictionary, &config.dictionary_user]
         .into_iter()
         .try_for_each(|name| quote_identifier(name).map(drop))?;
+    ioc_table(&config.database, &config.table)?;
     let user_ok = !config.user.is_empty() && config.user.len() <= MAX_USER_BYTES && config.user.chars().all(|character| character.is_ascii_graphic());
     if !user_ok {
         Err(ClickhouseError::User)

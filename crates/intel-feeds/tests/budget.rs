@@ -18,11 +18,11 @@ use intel_feeds::error::{FeedError, TaxiiError};
 use intel_feeds::formats::parse_feed;
 use intel_feeds::limits::{MAX_FEED_IOCS, MAX_ROUND_IOCS};
 use intel_feeds::load::{LoadError, LoadOutcome};
-use intel_feeds::model::{Collector, FeedSummary, Ioc, IocType, Source, Tags, Tlp};
+use intel_feeds::model::{Collector, FeedSummary, Ioc, IocType, Merged, Source, Tags, Tlp};
 use intel_feeds::round::{cursor_key, run_round, RoundHooks};
 use intel_feeds::run::merge_collected;
 use intel_feeds::taxii::{CursorStatus, PollOutcome};
-use intel_feeds::types::{Cursors, IocIndex};
+use intel_feeds::types::Cursors;
 use nostored::no_stored;
 use parsing::parse_text;
 use std::cell::Cell;
@@ -121,20 +121,20 @@ fn a_file_feed_over_the_ioc_cap_fails_whole_and_one_at_the_cap_loads() -> TestRe
 
 #[test]
 fn a_feed_that_would_take_the_round_over_its_total_is_left_out_whole() -> TestResult {
-    let mut index = IocIndex::new();
-    let first = merge_collected(collector("a", 0..MAX_ROUND_IOCS), now(), &mut index, &Stored::default());
+    let mut merged = Merged::default();
+    let first = merge_collected(collector("a", 0..MAX_ROUND_IOCS), now(), &mut merged, &Stored::default());
     assert_eq!(first.failed, None);
-    assert_eq!(index.len(), MAX_ROUND_IOCS);
-    let over = merge_collected(collector("b", MAX_ROUND_IOCS..MAX_ROUND_IOCS + 1), now(), &mut index, &Stored::default());
+    assert_eq!(merged.index.len(), MAX_ROUND_IOCS);
+    let over = merge_collected(collector("b", MAX_ROUND_IOCS..MAX_ROUND_IOCS + 1), now(), &mut merged, &Stored::default());
     assert!(over.failed.is_some_and(|reason| reason.starts_with("round_ioc_cap")));
-    assert_eq!(index.len(), MAX_ROUND_IOCS);
-    let known = merge_collected(collector("c", 0..1), now(), &mut index, &Stored::default());
+    assert_eq!(merged.index.len(), MAX_ROUND_IOCS);
+    let known = merge_collected(collector("c", 0..1), now(), &mut merged, &Stored::default());
     assert_eq!((known.failed, known.duplicates), (None, 1));
     let mut stale = collector("d", MAX_ROUND_IOCS..MAX_ROUND_IOCS + 1);
     stale.iocs.iter_mut().for_each(|item| item.expires_at = Some(now() - Duration::SECOND));
-    let expired = merge_collected(stale, now(), &mut index, &Stored::default());
+    let expired = merge_collected(stale, now(), &mut merged, &Stored::default());
     assert_eq!((expired.failed, expired.expired), (None, 1));
-    assert_eq!(index.len(), MAX_ROUND_IOCS);
+    assert_eq!(merged.index.len(), MAX_ROUND_IOCS);
     Ok(())
 }
 

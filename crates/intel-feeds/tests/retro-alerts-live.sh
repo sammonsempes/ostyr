@@ -101,14 +101,14 @@ echo "--- setup: reader user, events, IOCs"
 ch "CREATE DATABASE IF NOT EXISTS ostyr" >/dev/null
 ch "CREATE USER IF NOT EXISTS retro_reader IDENTIFIED BY 'reader-password-lab'" >/dev/null
 ch "GRANT SELECT ON ostyr.events TO retro_reader" >/dev/null
-ch "GRANT SELECT ON ostyr.iocs TO retro_reader" >/dev/null
+ch "GRANT SELECT ON ostyr.iocs_v2 TO retro_reader" >/dev/null
 ch "GRANT dictGet ON ostyr.ioc_trie TO retro_reader" >/dev/null
 ch "DROP TABLE IF EXISTS ostyr.events_slow" >/dev/null
 ch "DROP TABLE IF EXISTS ostyr.events" >/dev/null
 ch "CREATE TABLE ostyr.events (tenant String, \`@timestamp\` DateTime('UTC'), \`source.ip\` String, \`destination.ip\` String, \`host.name\` String) ENGINE = MergeTree ORDER BY (tenant, \`@timestamp\`)" >/dev/null
 ch "CREATE VIEW ostyr.events_slow AS SELECT * FROM ostyr.events WHERE sleepEachRow(0.5) = 0" >/dev/null
 ch "GRANT SELECT ON ostyr.events_slow TO retro_reader" >/dev/null
-ch "ALTER TABLE ostyr.iocs DELETE WHERE 1 SETTINGS mutations_sync = 2" >/dev/null 2>&1 || true
+ch "ALTER TABLE ostyr.iocs_v2 DELETE WHERE 1 SETTINGS mutations_sync = 2" >/dev/null 2>&1 || true
 now_sql="now() - 60"
 ch "INSERT INTO ostyr.events VALUES
  ('tenant-a', $now_sql, '192.0.2.1', '10.0.0.1', 'web-1'),
@@ -232,7 +232,7 @@ fi
 check "no alert was added by the refused run" "7" "$(sql "SELECT count(*) FROM alerts WHERE tenant = 'tenant-a' AND rule_id = 'intel.retro_match.ip'")"
 
 echo "--- forced timeout: code of the slow view"
-ch "ALTER TABLE ostyr.iocs DELETE WHERE tenant = 'tenant-b' SETTINGS mutations_sync = 2" >/dev/null
+ch "ALTER TABLE ostyr.iocs_v2 DELETE WHERE tenant = 'tenant-b' SETTINGS mutations_sync = 2" >/dev/null
 if /tmp/retro_run reader.yaml ostyr events_slow "$(date -u -d '-10 minutes' +%FT%TZ)" "$(date -u +%FT%TZ)" seconds=1 >slow.out 2>slow.err; then
     echo "FAIL slow view not refused"; failures=$((failures + 1))
 else
@@ -242,7 +242,7 @@ curl -sS -D - -o /dev/null --cacert /etc/ostyr-lab/ca.pem -u "$CLICKHOUSE_USER:$
     --data-binary "SELECT count() FROM ostyr.events_slow" | grep -i 'x-clickhouse-exception-code'
 
 echo "--- a reload that changes the tenant saves under the new tenant (the table then holds tenant-b only)"
-ch "ALTER TABLE ostyr.iocs DELETE WHERE 1 SETTINGS mutations_sync = 2" >/dev/null
+ch "ALTER TABLE ostyr.iocs_v2 DELETE WHERE 1 SETTINGS mutations_sync = 2" >/dev/null
 load_iocs other-tenant.yaml iocs-b.jsonl
 sleep 3
 cp full.yaml tenant-reload.yaml

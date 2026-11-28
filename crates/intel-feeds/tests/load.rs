@@ -6,7 +6,9 @@ mod types;
 
 use intel_feeds::config::{validate_clickhouse, ClickhouseConfig, ClickhouseError};
 use intel_feeds::limits::{MAX_ROWS_PER_BATCH, MAX_TIMEOUT_MS, MAX_USER_BYTES};
-use intel_feeds::load::{agent_for, load_iocs, post, schema_statements, summarise, BatchFailure, LoadError, LoadOutcome};
+use intel_feeds::load::{
+    agent_for, load_iocs, migrate_legacy, migration_statements, post, schema_statements, summarise, BatchFailure, LoadError, LoadOutcome,
+};
 use intel_feeds::model::{Ioc, IocType, Source, Tags, Tlp};
 use intel_feeds::store::{insert_plan, settings_for};
 use siem_ingest::clickhouse::MAX_CA_BYTES;
@@ -41,7 +43,10 @@ const OK: &str = "200 OK";
 const SERVER_ERROR: &str = "500 Internal Server Error";
 
 
-const SCHEMA_REQUESTS: usize = 5;
+const SCHEMA_REQUESTS: usize = 3;
+
+
+const MIGRATION_REQUESTS: usize = 6;
 
 
 const STALL_TIMEOUT_MS: u64 = 100;
@@ -65,7 +70,7 @@ const TWO: usize = 2;
 const DICTIONARY_PORT: u16 = 9440;
 
 
-const DICTIONARY_INDEX: usize = 4;
+const DICTIONARY_INDEX: usize = 2;
 
 
 const CONFIDENCE: u8 = 70;
@@ -162,11 +167,7 @@ fn schema_then_batches_in_order_with_the_key_in_a_header_only() -> TestResult {
     let seen = joined(server)?;
     let first = seen.first().ok_or("no request")?;
     assert!(first.contains("CREATE DATABASE IF NOT EXISTS `ostyr`"));
-    assert!(seen.get(1).ok_or("no table")?.contains("CREATE TABLE IF NOT EXISTS `ostyr`.`iocs`"));
-    assert!(seen
-        .get(TWO)
-        .ok_or("no alter")?
-        .contains("ALTER TABLE `ostyr`.`iocs` ADD COLUMN IF NOT EXISTS `tlp`"));
+    assert!(seen.get(1).ok_or("no table")?.contains("CREATE TABLE IF NOT EXISTS `ostyr`.`iocs_v2`"));
     assert!(seen
         .get(DICTIONARY_INDEX)
         .ok_or("no dictionary")?
@@ -479,6 +480,59 @@ fn schema_statements_are_idempotent_and_post_without_a_statement_sends_the_body(
     let server = serve(rig.listener.try_clone()?, vec![OK]);
     assert_eq!(post(&agent, &rig.config, PASSWORD, None, "SELECT 1".to_owned(), ONE_HOUR), None);
     assert!(joined(server)?.first().is_some_and(|request| request.ends_with("SELECT 1")));
+    Ok(())
+}
+
+
+#[test]
+fn the_start_step_makes_both_tables_and_copies_the_live_legacy_rows_only_once_at_start() -> TestResult {
+    let rig = rig(LONG_TIMEOUT_MS)?;
+    let statements = migration_statements(&rig.config)?;
+    assert_eq!(statements.len(), MIGRATION_REQUESTS);
+    let expected = [
+        "CREATE DATABASE IF NOT EXISTS `ostyr`",
+        "CREATE TABLE IF NOT EXISTS `ostyr`.`iocs` (",
+        "ALTER TABLE `ostyr`.`iocs` ADD COLUMN IF NOT EXISTS `tlp`",
+        "ALTER TABLE `ostyr`.`iocs` ADD COLUMN IF NOT EXISTS `checked`",
+        "CREATE TABLE IF NOT EXISTS `ostyr`.`iocs_v2` (",
+        "INSERT INTO `ostyr`.`iocs_v2`",
+    ];
+    assert!(statements.iter().zip(expected).all(|(statement, prefix)| statement.starts_with(prefix)));
+    assert!(statements.last().is_some_and(|copy| copy.contains("FROM `ostyr`.`iocs` FINAL")));
+    assert!(statements.iter().all(|text| !text.contains("DROP TABLE") && !text.contains("TRUNCATE")));
+    assert!(!schema_statements(&rig.config)?.iter().any(|text| text.starts_with("INSERT")));
+    let server = serve(rig.listener.try_clone()?, vec![OK; MIGRATION_REQUESTS]);
+    migrate_legacy(&rig.config, &idle)?;
+    let seen = joined(server)?;
+    assert!(seen
+        .iter()
+        .zip(statements.iter())
+        .all(|(request, statement)| request.ends_with(statement.as_str())));
+    assert_eq!(seen.len(), MIGRATION_REQUESTS);
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_copy_or_a_bad_setting_stops_the_start_step() -> TestResult {
+    let rig = rig(LONG_TIMEOUT_MS)?;
+    let mut statuses = vec![OK; MIGRATION_REQUESTS];
+    statuses.pop();
+    statuses.push(SERVER_ERROR);
+    let server = serve(rig.listener.try_clone()?, statuses);
+    assert!(matches!(migrate_legacy(&rig.config, &idle), Err(LoadError::Schema(_))));
+    assert_eq!(joined(server)?.len(), MIGRATION_REQUESTS);
+    let bad = ClickhouseConfig {
+        table: "a;b".to_owned(),
+        ..rig.config.clone()
+    };
+    assert!(matches!(migrate_legacy(&bad, &idle), Err(LoadError::Settings(_))));
+    assert!(migration_statements(&bad).is_err());
+    let missing = ClickhouseConfig {
+        password_file: rig.dir.path().join("absent"),
+        ..rig.config.clone()
+    };
+    assert!(matches!(migrate_legacy(&missing, &idle), Err(LoadError::Password(_))));
     Ok(())
 }
 
