@@ -1,12 +1,15 @@
+#[path = "common/guard.rs"]
+mod guard;
 #[path = "common/types.rs"]
 mod types;
 
 
+use guard::accept_guarded;
 use intel_feeds::config::ClickhouseConfig;
 use intel_feeds::read::read_iocs;
 use siem_ingest::reader_profile::{pins, CHECK_MAX_ROWS};
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread::{spawn, JoinHandle};
 use tempfile::tempdir;
@@ -40,7 +43,7 @@ const ROW: &str = r#"{"ioc_type":"domain","value":"secretvalue.example","feed":"
 
 
 fn serve_one(listener: &TcpListener, status: &str, body: &str) -> io::Result<()> {
-    let (mut stream, _): (TcpStream, _) = listener.accept()?;
+    let mut stream = accept_guarded(listener)?;
     let mut received = Vec::new();
     let mut chunk = [ZERO; CHUNK];
     let mut reads = 0;

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Usage: crates/intel-feeds/tests/migrate-live.sh <lab-state-dir>
-# Live check of the T909E start step on a datastore-pair lab (LAB_PROFILE=datastore-pair lab/up.sh <task>): the legacy table is copied through a staging table under the exact
-# grants of the docs, a leftover staging table is dropped, a purge stays purged, and a ClickHouse killed mid-copy never leaves a `<t>_v2` that hides a legacy red row.
+# Live check of the start step on a datastore-pair lab (LAB_PROFILE=datastore-pair lab/up.sh <task>): under the exact grants of the docs the legacy table is copied through
+# this start's own staging table and two full rounds run, a leftover staging table is dropped, a purge stays purged, two starts racing on one table never give a `<t>_v2`
+# with fewer rows than the legacy table, and a ClickHouse killed mid-copy never leaves a `<t>_v2` that hides a legacy red row. Outputs go under `target/migrate-live.*`.
 # Build first: cargo build --release --target x86_64-unknown-linux-musl -p intel-feeds --bins --examples
 set -euo pipefail
 
@@ -36,12 +37,16 @@ check() {
     if [[ "$2" == "$3" ]]; then echo "PASS $1: $3"; else echo "FAIL $1: expected [$2] got [$3]"; echo x >>failures; fi
 }
 legacy_ddl="CREATE TABLE ostyr.iocs (tenant String, ioc_type LowCardinality(String), value String, feed String, feed_version String, confidence UInt8, tlp LowCardinality(String), first_seen DateTime('UTC'), last_seen DateTime('UTC'), expires_at DateTime('UTC'), version UInt32, checked UInt8 DEFAULT 0) ENGINE = ReplacingMergeTree(version) ORDER BY (tenant, ioc_type, value) TTL expires_at DELETE"
+drop_staging() {
+    for leftover in $(ch "SELECT name FROM system.tables WHERE database = 'ostyr' AND startsWith(name, 'iocs_v2_staging')"); do ch "DROP TABLE IF EXISTS ostyr.$leftover SYNC" >/dev/null; done
+}
+staging_tables() { ch "SELECT count() FROM system.tables WHERE database = 'ostyr' AND startsWith(name, 'iocs_v2_staging')"; }
 reset() {
     for leftover in $(ch "SELECT name FROM system.dictionaries WHERE database = 'ostyr'"); do ch "DROP DICTIONARY IF EXISTS ostyr.$leftover" >/dev/null; done
     ch "DROP DICTIONARY IF EXISTS ostyr.ioc_trie" >/dev/null
     ch "DROP TABLE IF EXISTS ostyr.iocs SYNC" >/dev/null
     ch "DROP TABLE IF EXISTS ostyr.iocs_v2 SYNC" >/dev/null
-    ch "DROP TABLE IF EXISTS ostyr.iocs_v2_staging SYNC" >/dev/null
+    drop_staging
     ch "CREATE DATABASE IF NOT EXISTS ostyr" >/dev/null
     ch "$legacy_ddl" >/dev/null
     ch "INSERT INTO ostyr.iocs VALUES ('tenant-a', 'ipv4', '203.0.113.30', 'pub', 'v1', 90, 'red', now(), now(), now() + 86400, toUInt32(now()), 1), ('tenant-a', 'ipv4', '203.0.113.31', 'tx', 'v1', 90, 'red', now(), now(), now() + 86400, toUInt32(now()), 1)"
@@ -73,14 +78,18 @@ YAML
     printf 'feeds_file: %s/feeds/feeds.yaml\naudit_file: %s/audit.jsonl\ninterval_seconds: 60\n' "$work" "$work" >service.yaml
 }
 one_start() {
-    local pid
-    : >run.log
-    timeout 300 /tmp/ostyr-intel service.yaml 2>run.log &
+    local rounds="${1:-1}" settings="${2:-service.yaml}" log="${3:-run.log}" pid
+    : >"$log"
+    timeout 300 /tmp/ostyr-intel "$settings" 2>"$log" &
     pid=$!
-    for _ in $(seq 1 480); do grep -q -E 'intel round|ERROR' run.log && break; sleep 0.5; done
+    for _ in $(seq 1 480); do
+        grep -q ERROR "$log" && break
+        [[ "$(grep -c -E 'intel round (done|failed)' "$log" || true)" -ge "$rounds" ]] && break
+        sleep 0.5
+    done
     kill -TERM "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
-    grep -E 'ERROR|WARN|intel (service|round)' run.log | cut -c1-260 || true
+    grep -E 'ERROR|WARN|intel (service|round)' "$log" | cut -c1-260 || true
 }
 tlp_published() {
     /tmp/intel_read feeds/feeds.yaml >read.out 2>read.err || true
@@ -95,42 +104,46 @@ grants)
     ch "CREATE USER ostyr_mig IDENTIFIED WITH sha256_password BY 'loader-pass-T909E'" >/dev/null
     ch "GRANT CREATE DATABASE ON ostyr.* TO ostyr_mig" >/dev/null
     ch "GRANT SELECT, CREATE TABLE, ALTER ADD COLUMN ON ostyr.iocs TO ostyr_mig" >/dev/null
-    for table in iocs_v2 iocs_v2_staging; do
-        ch "GRANT SELECT, INSERT, CREATE TABLE, DROP TABLE ON ostyr.$table TO ostyr_mig" >/dev/null
-    done
+    ch "GRANT SELECT, INSERT, CREATE TABLE, DROP TABLE ON ostyr.iocs_v2_staging_* TO ostyr_mig" >/dev/null
+    ch "GRANT SELECT, INSERT, CREATE TABLE ON ostyr.iocs_v2 TO ostyr_mig" >/dev/null
     ch "GRANT CREATE DICTIONARY, DROP DICTIONARY, dictGet ON ostyr.ioc_trie TO ostyr_mig" >/dev/null
     echo "grants: $(ch "SHOW GRANTS FOR ostyr_mig" | tr '\n' ';')"
-    echo "=== the loader under the documented grants: a fresh start copies the legacy red rows through staging"
+    echo "=== the loader under the documented grants: a fresh start copies the legacy red rows through staging, then two full rounds run"
     reset
     write_settings ostyr_mig "$work/loader.pw"
-    one_start
+    one_start 2
+    check "two rounds are done under the documented grants" 2 "$(grep -c 'intel round done' run.log || true)"
+    check "no round failed" 0 "$(grep -c 'intel round failed' run.log || true)"
+    check "no error line" 0 "$(grep -c 'ERROR' run.log || true)"
     check "v2 exists after the start" 1 "$(exists_v2)"
-    check "the staging table is gone after the rename" 0 "$(ch "EXISTS TABLE ostyr.iocs_v2_staging")"
+    check "no staging table is left after the rename" 0 "$(staging_tables)"
+    check "the dictionary is loaded" 1 "$(ch "SELECT count() FROM system.dictionaries WHERE database = 'ostyr' AND name = 'ioc_trie'")"
+    check "no replace leftover depends on v2" 0 "$(ch "SELECT count() FROM system.dictionaries WHERE database = 'ostyr' AND name != 'ioc_trie'")"
     check "the legacy red row is kept under its reserved name" 1 "$(ch "SELECT count() FROM ostyr.iocs_v2 FINAL WHERE value = '203.0.113.30' AND feed = 'legacy:pub' AND tlp = 'red'")"
     check "the legacy red value is published red" red "$(tlp_published 203.0.113.30)"
     ;;
 leftover)
     echo "=== a leftover staging table of another schema is dropped and the copy redone"
     reset
-    ch "CREATE TABLE ostyr.iocs_v2_staging (junk String) ENGINE = MergeTree ORDER BY junk" >/dev/null
-    ch "INSERT INTO ostyr.iocs_v2_staging VALUES ('leftover')" >/dev/null
+    ch "CREATE TABLE ostyr.iocs_v2_staging_fedcba9876543210 (junk String) ENGINE = MergeTree ORDER BY junk" >/dev/null
+    ch "INSERT INTO ostyr.iocs_v2_staging_fedcba9876543210 VALUES ('leftover')" >/dev/null
     write_settings "$CLICKHOUSE_USER" "$work/ch.pw"
     one_start
     check "v2 exists" 1 "$(exists_v2)"
     check "v2 has the real schema" 1 "$(ch "SELECT count() FROM system.columns WHERE database = 'ostyr' AND table = 'iocs_v2' AND name = 'feed'")"
-    check "no staging table is left" 0 "$(ch "EXISTS TABLE ostyr.iocs_v2_staging")"
+    check "no staging table is left" 0 "$(staging_tables)"
     check "the legacy red value is red" red "$(tlp_published 203.0.113.30)"
     ;;
 nodrop)
     echo "=== a loader without DROP TABLE on the staging table: the start stops by name, v2 never appears, the next start with the grant copies"
     reset
-    ch "CREATE TABLE ostyr.iocs_v2_staging (junk String) ENGINE = MergeTree ORDER BY junk" >/dev/null
-    ch "REVOKE DROP TABLE ON ostyr.iocs_v2_staging FROM ostyr_mig" >/dev/null
+    ch "CREATE TABLE ostyr.iocs_v2_staging_fedcba9876543210 (junk String) ENGINE = MergeTree ORDER BY junk" >/dev/null
+    ch "REVOKE DROP TABLE ON ostyr.iocs_v2_staging_* FROM ostyr_mig" >/dev/null
     write_settings ostyr_mig "$work/loader.pw"
     one_start
     check "the start stopped on the drop" 1 "$(grep -c 'leftover staging table could not be dropped' run.log || true)"
     check "v2 does not exist" 0 "$(exists_v2)"
-    ch "GRANT DROP TABLE ON ostyr.iocs_v2_staging TO ostyr_mig" >/dev/null
+    ch "GRANT DROP TABLE ON ostyr.iocs_v2_staging_* TO ostyr_mig" >/dev/null
     one_start
     check "v2 exists once the grant is back" 1 "$(exists_v2)"
     check "the legacy red value is red" red "$(tlp_published 203.0.113.30)"
@@ -148,6 +161,28 @@ crash-setup)
     echo "legacy rows: $(ch 'SELECT count() FROM ostyr.iocs')"
     write_settings "$CLICKHOUSE_USER" "$work/ch.pw"
     ;;
+race)
+    sed "s#/audit.jsonl#/audit2.jsonl#" service.yaml >service2.yaml
+    one_start 1 service.yaml raceA.log >raceA.out &
+    first=$!
+    if [[ "$2" == during ]]; then
+        for _ in $(seq 1 600); do
+            [[ "$(ch "SELECT count() FROM system.processes WHERE query LIKE 'INSERT INTO %iocs_v2_staging%' AND query NOT LIKE '%system.processes%'" 2>/dev/null || echo 0)" == 1 ]] && break
+            sleep 0.2
+        done
+    fi
+    one_start 1 service2.yaml raceB.log >raceB.out &
+    second=$!
+    wait "$first" "$second" || true
+    echo "start A:"; cat raceA.out
+    echo "start B:"; cat raceB.out
+    echo "start C (cleans what the others left):"
+    one_start
+    legacy_live="$(ch "SELECT count() FROM ostyr.iocs FINAL WHERE expires_at > now()")"
+    check "v2 exists after the race" 1 "$(exists_v2)"
+    check "v2 holds every live legacy row, never fewer" "$legacy_live" "$(ch "SELECT count() FROM ostyr.iocs_v2 FINAL WHERE feed LIKE 'legacy:%'")"
+    check "no staging table is left" 0 "$(staging_tables)"
+    ;;
 ready)
     ch "SELECT 1" >/dev/null
     ;;
@@ -155,13 +190,14 @@ copying)
     ch "SELECT count() FROM system.processes WHERE query LIKE 'INSERT INTO %iocs_v2_staging%' AND query NOT LIKE '%system.processes%'" 2>/dev/null || echo 0
     ;;
 start)
+    echo "start begun: $(date -u +%FT%T.%6NZ)"
     one_start
     ;;
 crash-check)
     echo "v2 exists: $(exists_v2)"
     echo "v2 rows for 203.0.113.30: $(ch "SELECT feed, tlp, checked FROM ostyr.iocs_v2 FINAL WHERE value = '203.0.113.30' FORMAT TSV" | tr '\n' ';')"
     check "v2 exists after the recovery start" 1 "$(exists_v2)"
-    check "no staging table is left" 0 "$(ch "EXISTS TABLE ostyr.iocs_v2_staging")"
+    check "no staging table is left" 0 "$(staging_tables)"
     check "the legacy red value has one stored row, red" "1 0" "$(ch "SELECT count(), countIf(tlp != 'red') FROM ostyr.iocs_v2 FINAL WHERE value = '203.0.113.30' FORMAT TSV" | tr '\t' ' ')"
     check "every live legacy row was copied" "$ROWS" "$(ch "SELECT count() FROM ostyr.iocs_v2 FINAL WHERE feed LIKE 'legacy:%' AND value LIKE 'x%'")"
     ;;
@@ -169,10 +205,10 @@ cleanup)
     ch "DROP DICTIONARY IF EXISTS ostyr.ioc_trie" >/dev/null || true
     ch "DROP TABLE IF EXISTS ostyr.iocs SYNC" >/dev/null || true
     ch "DROP TABLE IF EXISTS ostyr.iocs_v2 SYNC" >/dev/null || true
-    ch "DROP TABLE IF EXISTS ostyr.iocs_v2_staging SYNC" >/dev/null || true
+    drop_staging || true
     ;;
 failures)
-    echo "failures: $(wc -l <failures 2>/dev/null || echo 0)"
+    if [[ -f failures ]]; then echo "failures: $(wc -l <failures)"; else echo "failures: 0"; fi
     ;;
 esac
 REMOTE
@@ -182,9 +218,17 @@ scenario leftover
 scenario nodrop
 scenario purge
 
+scratch="$(mktemp -d "$here/target/migrate-live.XXXXXX")"
+race_rows="${RACE_ROWS:-3000000}"
+for mode in during together; do
+    echo "=== two starts racing on one legacy table ($mode)"
+    rows="$race_rows" scenario crash-setup
+    rows="$race_rows" scenario race "$mode"
+done
+
 echo "=== ClickHouse killed mid-copy (the T909ES c2 crash)"
 scenario crash-setup
-scenario start >crash-start1.out &
+scenario start >"$scratch/crash-start1.out" &
 start_pid=$!
 for _ in $(seq 1 600); do
     [[ "$(scenario copying | tail -1)" == "1" ]] && break
@@ -193,7 +237,7 @@ done
 store "sudo systemctl kill -s KILL --kill-whom=main clickhouse-server"
 wait "$start_pid" || true
 echo "start 1 (killed mid-copy):"
-cat crash-start1.out
+cat "$scratch/crash-start1.out"
 echo "start 2 while ClickHouse is down:"
 scenario start || true
 store "sudo systemctl start clickhouse-server"

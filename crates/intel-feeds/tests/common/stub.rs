@@ -1,3 +1,4 @@
+use crate::guard::{accept_guarded, READ_GUARD};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::Receiver;
@@ -52,7 +53,7 @@ pub fn serve(listener: TcpListener, statuses: Vec<&'static str>) -> JoinHandle<i
 pub fn serve_bodies(listener: TcpListener, replies: Vec<(&'static str, Vec<u8>)>) -> JoinHandle<io::Result<Vec<String>>> {
     spawn(move || {
         replies.into_iter().try_fold(Vec::new(), |mut seen, (status, body)| {
-            let (mut stream, _) = listener.accept()?;
+            let mut stream = accept_guarded(&listener)?;
             seen.push(read_request(&mut stream)?);
             let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
             stream.write_all(head.as_bytes())?;
@@ -66,8 +67,10 @@ pub fn serve_bodies(listener: TcpListener, replies: Vec<(&'static str, Vec<u8>)>
 /// Accepts one connection, reads the request and holds it open until `release` fires.
 pub fn stall(listener: TcpListener, release: Receiver<()>) -> JoinHandle<io::Result<()>> {
     spawn(move || {
-        let (mut stream, _) = listener.accept()?;
+        let mut stream = accept_guarded(&listener)?;
         read_request(&mut stream)?;
-        release.recv().map_err(io::Error::other)
+        release
+            .recv_timeout(READ_GUARD)
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hang guard: the release signal never came"))
     })
 }
