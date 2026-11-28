@@ -13,7 +13,7 @@ use grc::error::StoreError;
 use grc::round::{
     changed_controls, fault_class, gather_indicators, gather_indicators_bounded, gather_indicators_from_listing, indicator_paths, refusal_class,
     run_round, run_round_with, store_outcome_unknown, Gathered, RoundFault, RoundSummary, MAX_DIRECTORY_ENTRIES, MAX_INDICATOR_FILES,
-    MAX_NAMED_SKIPPED,
+    MAX_NAMED_SKIPPED, REASON_DIRECTORY_UNREADABLE, REASON_FILES_CUT,
 };
 use grc::service::{load_declarations, Declarations};
 use grc::store::{digest_hex, GET_SQL, LIST_FRAMEWORK_SQL, STORE_SQL};
@@ -668,5 +668,43 @@ async fn a_control_with_a_value_is_not_marked_when_other_files_are_cut() -> Test
     };
     assert!(!marked("art21-2-e"));
     assert!(marked("art21-2-i"));
+    Ok(())
+}
+
+
+async fn stored_body_over(site: &Site, gathered: &Gathered) -> Result<String, Box<dyn std::error::Error>> {
+    let script = Script::default();
+    round_over(&script, &declarations(site)?, gathered).await;
+    let body = script
+        .stored
+        .lock()
+        .map_err(|_poisoned| "poisoned")?
+        .first()
+        .cloned()
+        .ok_or("nothing stored")?;
+    Ok(body)
+}
+
+
+#[tokio::test]
+async fn an_unopenable_directory_stores_its_own_reason_and_an_empty_one_stores_none() -> TestResult {
+    let (_dir, site) = fresh()?;
+    let absent = gather_indicators(&site.dir.join("absent"), "acme");
+    assert!(absent.unreadable_directory);
+    let body = stored_body_over(&site, &absent).await?;
+    assert!(body.contains(REASON_DIRECTORY_UNREADABLE), "{body}");
+    assert!(!body.contains(REASON_FILES_CUT), "{body}");
+    let both = Gathered { beyond_cap: 1, ..absent };
+    let both_body = stored_body_over(&site, &both).await?;
+    assert!(
+        both_body.contains(REASON_DIRECTORY_UNREADABLE) && !both_body.contains(REASON_FILES_CUT),
+        "{both_body}"
+    );
+    let empty = gather_indicators(&site.indicators, "acme");
+    let empty_body = stored_body_over(&site, &empty).await?;
+    assert!(
+        !empty_body.contains(REASON_DIRECTORY_UNREADABLE) && !empty_body.contains(REASON_FILES_CUT),
+        "{empty_body}"
+    );
     Ok(())
 }
