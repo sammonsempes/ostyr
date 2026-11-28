@@ -1,4 +1,4 @@
-use ebpf_probes::btf::{lookup_of, parse_structs, Unsupported, MAX_BTF_BYTES, REASON_MISSING, REASON_OVERSIZED, REASON_TRUNCATED};
+use ebpf_probes::btf::{lookup_of, parse_structs, Unsupported, MAX_BTF_BYTES, REASON_AMBIGUOUS, REASON_MISSING, REASON_OVERSIZED, REASON_TRUNCATED};
 use ebpf_probes::btf_file::{
     find_file_offsets, nested_offset, offset_globals, offset_of, read_file_offsets, read_file_offsets_from, FileOffsets, MemberSpec, DENTRY_D_HASH,
     DENTRY_D_PARENT, FILE_F_FLAGS, FILE_F_INODE, FILE_F_MODE, FILE_F_PATH, GLOBAL_COUNT, HLIST_BL_NODE_PPREV, HLIST_STRUCT, INODE_I_INO, INODE_I_SB,
@@ -18,6 +18,9 @@ const KIND_PTR: u32 = 2;
 
 
 const KIND_STRUCT: u32 = 4;
+
+
+const KIND_UNION: u32 = 5;
 
 
 const KIND_TYPEDEF: u32 = 8;
@@ -140,6 +143,7 @@ struct Def {
     name: String,
     size: u32,
     flagged: bool,
+    union: bool,
     members: Vec<(String, u32, u32)>,
 }
 
@@ -193,18 +197,21 @@ fn definitions() -> Vec<Def> {
             name: "path".into(),
             size: SMALL_SIZE,
             flagged: false,
+            union: false,
             members: vec![member("mnt", PTR, 0), member("dentry", PTR, at(EXPECTED.path_dentry))],
         },
         Def {
             name: "hlist_bl_node".into(),
             size: SMALL_SIZE,
             flagged: false,
+            union: false,
             members: vec![member("next", PTR, 0), member("pprev", PTR, at(EXPECTED.path_dentry))],
         },
         Def {
             name: "file".into(),
             size: FILE_SIZE,
             flagged: false,
+            union: false,
             members: vec![
                 member("f_path", PATH_ID, at(EXPECTED.file_path)),
                 member("f_inode", PTR, at(EXPECTED.file_inode)),
@@ -216,18 +223,21 @@ fn definitions() -> Vec<Def> {
             name: "inode".into(),
             size: INODE_SIZE,
             flagged: false,
+            union: false,
             members: vec![member("i_sb", PTR, at(EXPECTED.inode_sb)), member("i_ino", LONG8, at(EXPECTED.inode_ino))],
         },
         Def {
             name: "super_block".into(),
             size: SUPER_BLOCK_SIZE,
             flagged: false,
+            union: false,
             members: vec![member("s_dev", INT4, at(EXPECTED.super_block_dev))],
         },
         Def {
             name: "dentry".into(),
             size: DENTRY_SIZE,
             flagged: false,
+            union: false,
             members: vec![
                 member("d_hash", HLIST_ID, at(EXPECTED.dentry_parent - SMALL_SIZE)),
                 member("d_parent", PTR, at(EXPECTED.dentry_parent)),
@@ -237,24 +247,28 @@ fn definitions() -> Vec<Def> {
             name: "task_struct".into(),
             size: TASK_SIZE,
             flagged: false,
+            union: false,
             members: vec![member("nsproxy", PTR, at(EXPECTED.task_nsproxy))],
         },
         Def {
             name: "nsproxy".into(),
             size: NSPROXY_SIZE,
             flagged: false,
+            union: false,
             members: vec![member("mnt_ns", PTR, at(EXPECTED.nsproxy_mnt_ns))],
         },
         Def {
             name: "mnt_namespace".into(),
             size: MNT_NAMESPACE_SIZE,
             flagged: false,
+            union: false,
             members: vec![member("ns", NS_COMMON_ID, at(EIGHT))],
         },
         Def {
             name: "ns_common".into(),
             size: NS_COMMON_SIZE,
             flagged: false,
+            union: false,
             members: vec![member("inum", INT4, at(SMALL_SIZE))],
         },
     ]
@@ -270,7 +284,8 @@ fn build(definitions: &[Def]) -> Vec<u8> {
     push_type(&mut types, [0, KIND_TYPEDEF << KIND_SHIFT, INT4], &[]);
     definitions.iter().for_each(|def| {
         let name_offset = intern(&mut strings, &def.name);
-        let header = (u32::from(def.flagged) << FLAG_SHIFT) | (KIND_STRUCT << KIND_SHIFT) | def.members.len() as u32;
+        let kind = if def.union { KIND_UNION } else { KIND_STRUCT };
+        let header = (u32::from(def.flagged) << FLAG_SHIFT) | (kind << KIND_SHIFT) | def.members.len() as u32;
         let extra = def
             .members
             .iter()
@@ -697,6 +712,7 @@ fn with_real_copies(target: &mut Vec<Def>) -> Result<(), Box<dyn Error>> {
         name: "hlist_bl_node".into(),
         size: SMALL_SIZE,
         flagged: false,
+        union: false,
         members: vec![member("next", PTR, 0), member("pprev", PTR, at(EXPECTED.path_dentry))],
     });
     edit(target, "file", "f_path", REAL_PATH_ID, at(EXPECTED.file_path))?;
@@ -729,5 +745,145 @@ fn a_used_nested_struct_larger_than_its_outer_is_refused() -> Result<(), Box<dyn
     let mut defs = definitions();
     def_mut(&mut defs, "hlist_bl_node")?.size = DENTRY_SIZE;
     assert_eq!(failure(find_file_offsets(&build(&defs)))?, DENTRY_D_HASH.bad);
+    Ok(())
+}
+
+
+const HOLDER_ID: u32 = 15;
+
+
+const HOLDER_STRUCT_SIZE: u32 = 128;
+
+
+const PAD_BYTES: u32 = 8;
+
+
+const ANONYMOUS: &str = "";
+
+
+fn holder(union: bool, size: u32, members: Vec<(String, u32, u32)>) -> Def {
+    Def {
+        name: ANONYMOUS.into(),
+        size,
+        flagged: false,
+        union,
+        members,
+    }
+}
+
+
+fn move_path_into(holder_def: Def, holder_bits: u32) -> Result<Vec<Def>, Box<dyn Error>> {
+    let mut defs = definitions();
+    defs.push(holder_def);
+    let file = def_mut(&mut defs, "file")?;
+    file.members.retain(|(name, _, _)| name != "f_path");
+    file.members.push(member(ANONYMOUS, HOLDER_ID, holder_bits));
+    Ok(defs)
+}
+
+
+#[test]
+fn a_member_inside_an_anonymous_union_or_struct_is_read_at_its_outer_offset() -> Result<(), Box<dyn Error>> {
+    let in_union = move_path_into(holder(true, SMALL_SIZE, vec![member("f_path", PATH_ID, 0)]), at(EXPECTED.file_path))?;
+    assert_eq!(find_file_offsets(&build(&in_union)), Ok(EXPECTED));
+    let in_struct = move_path_into(
+        holder(
+            false,
+            HOLDER_STRUCT_SIZE,
+            vec![member("pad", INT4, 0), member("f_path", PATH_ID, at(PAD_BYTES))],
+        ),
+        at(EXPECTED.file_path - PAD_BYTES),
+    )?;
+    assert_eq!(find_file_offsets(&build(&in_struct)), Ok(EXPECTED));
+    Ok(())
+}
+
+
+#[test]
+fn a_name_found_directly_and_in_a_holder_is_refused() -> Result<(), Box<dyn Error>> {
+    let mut defs = move_path_into(holder(true, SMALL_SIZE, vec![member("f_path", PATH_ID, 0)]), at(FILE_SIZE - SMALL_SIZE))?;
+    def_mut(&mut defs, "file")?
+        .members
+        .push(member("f_path", PATH_ID, at(EXPECTED.file_path)));
+    assert_eq!(failure(find_file_offsets(&build(&defs)))?, REASON_AMBIGUOUS);
+    Ok(())
+}
+
+
+#[test]
+fn a_name_found_in_two_anonymous_holders_is_refused_in_both_orders() -> Result<(), Box<dyn Error>> {
+    let mut defs = move_path_into(holder(true, SMALL_SIZE, vec![member("f_path", PATH_ID, 0)]), at(EXPECTED.file_path))?;
+    defs.push(holder(true, SMALL_SIZE, vec![member("f_path", PATH_ID, 0)]));
+    def_mut(&mut defs, "file")?
+        .members
+        .push(member(ANONYMOUS, HOLDER_ID + 1, at(FILE_SIZE - SMALL_SIZE)));
+    assert_eq!(failure(find_file_offsets(&build(&defs)))?, REASON_AMBIGUOUS);
+    def_mut(&mut defs, "file")?.members.reverse();
+    assert_eq!(failure(find_file_offsets(&build(&defs)))?, REASON_AMBIGUOUS);
+    Ok(())
+}
+
+
+#[test]
+fn an_anonymous_holder_larger_than_the_rest_of_the_struct_is_refused() -> Result<(), Box<dyn Error>> {
+    let oversized = move_path_into(holder(true, FILE_SIZE, vec![member("f_path", PATH_ID, 0)]), at(EXPECTED.file_path))?;
+    assert_eq!(failure(find_file_offsets(&build(&oversized)))?, FILE_F_PATH.bad);
+    Ok(())
+}
+
+
+#[test]
+fn a_bitfield_size_on_the_holder_member_is_refused() -> Result<(), Box<dyn Error>> {
+    let mut defs = move_path_into(
+        holder(true, SMALL_SIZE, vec![member("f_path", PATH_ID, 0)]),
+        at(EXPECTED.file_path) | (ONE_BIT << BITFIELD_SHIFT),
+    )?;
+    def_mut(&mut defs, "file")?.flagged = true;
+    assert_eq!(failure(find_file_offsets(&build(&defs)))?, FILE_F_PATH.bad);
+    Ok(())
+}
+
+
+#[test]
+fn an_anonymous_holder_without_the_member_leaves_it_missing() -> Result<(), Box<dyn Error>> {
+    let empty_union = move_path_into(holder(true, SMALL_SIZE, vec![member("other", PATH_ID, 0)]), at(EXPECTED.file_path))?;
+    assert_eq!(failure(find_file_offsets(&build(&empty_union)))?, FILE_F_PATH.missing);
+    let pointer_holder = move_path_into(holder(true, SMALL_SIZE, vec![member("f_path", PATH_ID, 0)]), at(EXPECTED.file_path))?;
+    let mut defs = pointer_holder;
+    edit(&mut defs, "file", ANONYMOUS, PTR, at(EXPECTED.file_path))?;
+    assert_eq!(failure(find_file_offsets(&build(&defs)))?, FILE_F_PATH.missing);
+    Ok(())
+}
+
+
+#[test]
+fn an_anonymous_holder_that_does_not_fit_or_is_unaligned_is_refused() -> Result<(), Box<dyn Error>> {
+    let short_union = move_path_into(holder(true, EIGHT, vec![member("f_path", PATH_ID, 0)]), at(EXPECTED.file_path))?;
+    assert_eq!(failure(find_file_offsets(&build(&short_union)))?, FILE_F_PATH.bad);
+    let past_the_end = move_path_into(holder(true, SMALL_SIZE, vec![member("f_path", PATH_ID, 0)]), at(FILE_SIZE - EIGHT))?;
+    assert_eq!(failure(find_file_offsets(&build(&past_the_end)))?, FILE_F_PATH.bad);
+    let unaligned = move_path_into(
+        holder(true, SMALL_SIZE, vec![member("f_path", PATH_ID, 0)]),
+        at(EXPECTED.file_path) + ONE_BIT,
+    )?;
+    assert_eq!(failure(find_file_offsets(&build(&unaligned)))?, FILE_F_PATH.bad);
+    Ok(())
+}
+
+
+#[test]
+fn an_anonymous_holder_of_an_unknown_type_is_refused() -> Result<(), Box<dyn Error>> {
+    let mut defs = move_path_into(holder(true, SMALL_SIZE, vec![member("f_path", PATH_ID, 0)]), at(EXPECTED.file_path))?;
+    edit(&mut defs, "file", ANONYMOUS, NEW_MEMBER_TYPE_BASE * FOUR, at(EXPECTED.file_path))?;
+    assert_eq!(failure(find_file_offsets(&build(&defs)))?, FILE_F_PATH.bad);
+    Ok(())
+}
+
+
+#[test]
+fn an_anonymous_holder_inside_a_flagged_struct_is_read_from_the_flagged_offset() -> Result<(), Box<dyn Error>> {
+    let mut defs = move_path_into(holder(true, SMALL_SIZE, vec![member("f_path", PATH_ID, 0)]), at(EXPECTED.file_path))?;
+    def_mut(&mut defs, "file")?.flagged = true;
+    assert_eq!(find_file_offsets(&build(&defs)), Ok(EXPECTED));
     Ok(())
 }

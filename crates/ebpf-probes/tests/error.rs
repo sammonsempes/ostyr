@@ -6,11 +6,12 @@ use aya::sys::SyscallError;
 use aya::EbpfError;
 use ebpf_probes::btf::Unsupported;
 use ebpf_probes::error::{
-    attach_error, ebpf_error, errno_of, load_error_name, map_error, program_load_error, settle_probe, split_settled, FileProbeUnavailable, LoadError,
-    Settled, OBJECT_PROBE,
+    attach_error, ebpf_error, errno_of, load_error_name, load_with_retry, map_error, program_load_error, settle_probe, split_settled,
+    FileProbeUnavailable, LoadError, Settled, MAX_LOAD_ATTEMPTS, OBJECT_PROBE,
 };
 use ebpf_probes::object::ObjectError;
 use ebpf_probes::shape::{ShapeError, DROPS_NAME, EXEC_PROBE, FILE_PROBE, PROGRAM_NAME, RING_NAME};
+use std::cell::Cell;
 use std::error::Error;
 use std::io;
 
@@ -25,6 +26,12 @@ const NO_ACCESS: i32 = 13;
 
 
 const BUSY: i32 = 16;
+
+
+const AGAIN: i32 = 11;
+
+
+const RECOVERS_ON: u32 = 3;
 
 
 const CAUSED_VARIANTS: usize = 3;
@@ -254,5 +261,55 @@ fn settled_steps_split_into_ready_states_and_named_losses_in_order() -> Result<(
     let (ready, unavailable) = split_settled(vec![Settled::Ready("a"), Settled::Unavailable(lost), Settled::Ready("b")]);
     assert_eq!(ready, ["a", "b"]);
     assert_eq!(unavailable, [lost]);
+    Ok(())
+}
+
+
+fn refused(errno: Option<i32>) -> Result<(), LoadError> {
+    Err(LoadError::ProgramLoad {
+        probe: FILE_PROBE.name,
+        errno,
+    })
+}
+
+
+fn calls_until(outcome: &dyn Fn(u32) -> Result<(), LoadError>) -> (Result<(), LoadError>, u32, u32) {
+    let calls = Cell::new(0);
+    let pauses = Cell::new(0);
+    let result = load_with_retry(
+        &mut || {
+            calls.set(calls.get() + 1);
+            outcome(calls.get())
+        },
+        &mut || pauses.set(pauses.get() + 1),
+    );
+    (result, calls.get(), pauses.get())
+}
+
+
+#[test]
+fn a_load_refused_with_eagain_is_asked_again_up_to_the_bound() -> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        calls_until(&|call| if call < RECOVERS_ON { refused(Some(AGAIN)) } else { Ok(()) }),
+        (Ok(()), RECOVERS_ON, RECOVERS_ON - 1)
+    );
+    assert_eq!(
+        calls_until(&|_| refused(Some(AGAIN))),
+        (refused(Some(AGAIN)), MAX_LOAD_ATTEMPTS, MAX_LOAD_ATTEMPTS - 1)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn any_other_outcome_is_final_at_the_first_call() -> Result<(), Box<dyn Error>> {
+    assert_eq!(calls_until(&|_| Ok(())), (Ok(()), 1, 0));
+    assert_eq!(calls_until(&|_| refused(Some(BUSY))), (refused(Some(BUSY)), 1, 0));
+    assert_eq!(calls_until(&|_| refused(None)), (refused(None), 1, 0));
+    let attach = Err(LoadError::Attach {
+        probe: FILE_PROBE.name,
+        errno: Some(AGAIN),
+    });
+    assert_eq!(calls_until(&|_| attach), (attach, 1, 0));
     Ok(())
 }

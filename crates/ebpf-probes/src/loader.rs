@@ -7,7 +7,9 @@ use crate::capability::{create_unseen_from_reader, OSRELEASE_PATH};
 use crate::drain::{
     decode_batch, finish_drain, may_proceed, poll_loop, sum_per_cpu, Batch, Decoder, Drained, EXEC_DECODER, FILE_DECODER, MAX_DRAIN_PER_POLL,
 };
-use crate::error::{attach_error, ebpf_error, program_load_error, settle_probe, split_settled, FileProbeUnavailable, LoadError};
+use crate::error::{
+    attach_error, ebpf_error, load_with_retry, program_load_error, settle_probe, split_settled, FileProbeUnavailable, LoadError, LOAD_RETRY_MILLIS,
+};
 use crate::limiter::Limiter;
 use crate::object::{read_object, EXEC_OBJECT_PATH};
 use crate::record::{ExecRecord, FileRecord};
@@ -17,6 +19,7 @@ use aya::programs::Program;
 use aya::{Btf, Ebpf, EbpfLoader};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 
 const DROP_SLOT: u32 = 0;
@@ -64,11 +67,16 @@ fn load_program(ebpf: &mut Ebpf, spec: &ProbeSpec) -> Result<(), LoadError> {
 }
 
 
+fn pause_before_retry() {
+    std::thread::sleep(Duration::from_millis(LOAD_RETRY_MILLIS));
+}
+
+
 fn take_state(ebpf: &mut Ebpf, spec: &ProbeSpec, file_offsets: Result<FileOffsets, Unsupported>) -> Result<ProbeState, LoadError> {
     if spec.kind == RecordKind::File {
         file_offsets?;
     }
-    load_program(ebpf, spec)?;
+    load_with_retry(&mut || load_program(ebpf, spec), &mut pause_before_retry)?;
     let ring = ebpf
         .take_map(spec.ring)
         .ok_or(LoadError::TakeMap(spec.ring))
