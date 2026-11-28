@@ -12,28 +12,34 @@ use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::load::load_file as load_settings_file;
 use hunt_packs::model::HuntPack;
 use hunt_packs::packs::load_file;
+use hunt_packs::reload_signal::{early_reload, stop_reload, stop_reload_thread};
 use hunt_packs::serve::{
-    boxed_reload_audit, forward_interrupt, read_clock, reload_context, run_either, run_one, setup_failed, start, start_from, stat_hunt_of,
+    boxed_reload_audit, forward_interrupt, read_clock, reload_context, run_either, run_one, setup_failed, start, start_bound, start_from,
+    stat_hunt_of, stop_bound, STORE_STATEMENTS_PER_RUN,
 };
 use hunt_packs::settings::HuntSettings;
 use hunt_packs::stat_model::{stat_pack, StatHunt, Statistic};
 use hunt_packs::store::GET_SQL;
-use hunt_packs::types::InterruptWait;
+use hunt_packs::types::{InterruptWait, ReloadGuard};
 use metric_alerts::fetch::FetchError;
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
 use pg_fake::types::Handler;
 use rcgen::SanType;
+use signal_hook::consts::SIGHUP;
+use signal_hook::iterator::Signals;
 use std::collections::BTreeMap;
 use std::fs;
 use std::future::ready;
 use std::io::{self, BufRead, BufReader, Read};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use stub::reply;
 use tempfile::tempdir;
 use time::OffsetDateTime;
@@ -55,10 +61,13 @@ const PG_PASSWORD: &str = "p";
 const SERVING_MARKER: &str = "serving";
 
 
+const AUDIT_POLLS: u32 = 3_000;
+
+
+const AUDIT_POLL: Duration = Duration::from_millis(10);
+
+
 const MAX_STATEMENTS: usize = 1_000;
-
-
-const ONE_ROUND: u64 = 1;
 
 
 const NEGATIVE_END: i64 = -1;
@@ -359,7 +368,7 @@ async fn start_returns_its_report_after_its_rounds_and_counts_the_refused_tenant
     let dir = tempdir()?;
     let (fake, ca_pem) = fake_with(accepting()).await?;
     let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
-    let report = start(&settings_file, u64::MAX, after_the_first_round(fake)).await?;
+    let report = start(&settings_file, u64::MAX, after_the_first_round(fake), early_reload()?).await?;
     assert_eq!((report.rounds, report.ticks, report.refused_tenants), (1, 1, 1));
     assert_eq!(fs::read_to_string(dir.path().join("audit.log"))?.lines().count(), 0);
     Ok(())
@@ -373,7 +382,7 @@ async fn start_from_uses_the_caller_read_for_the_audit_path_and_the_baseline() -
     let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
     let mut first = load_settings_file::<HuntSettings>(&settings_file)?;
     first.audit_file = dir.path().join("first-audit.log");
-    start_from(&settings_file, first, u64::MAX, after_the_first_round(fake)).await?;
+    start_from(&settings_file, first, u64::MAX, after_the_first_round(fake), early_reload()?).await?;
     assert!(!dir.path().join("audit.log").exists());
     let audit = fs::read_to_string(dir.path().join("first-audit.log"))?;
     assert_eq!(audit.lines().count(), 1, "{audit}");
@@ -386,10 +395,11 @@ async fn start_from_uses_the_caller_read_for_the_audit_path_and_the_baseline() -
 #[tokio::test(flavor = "multi_thread")]
 async fn start_returns_when_the_interrupt_arrives() -> TestResult {
     let dir = tempdir()?;
-    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let (mut fake, ca_pem) = fake_with(accepting()).await?;
     let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
-    let report = start(&settings_file, u64::MAX, Box::pin(ready(Ok(())))).await?;
-    assert!(report.rounds <= ONE_ROUND);
+    let report = start(&settings_file, u64::MAX, Box::pin(ready(Ok(()))), early_reload()?).await?;
+    assert_eq!(report.rounds, 0);
+    assert!(fake.passwords.try_recv().is_err());
     Ok(())
 }
 
@@ -562,5 +572,146 @@ fn a_statistical_hunt_runs_through_the_statistical_path_and_a_pack_through_the_c
     let sent = count_server.join().map_err(|_| "the stub panicked")??;
     assert_eq!((counted.matches, counted.bound), (0, None));
     assert!(sent.contains("SELECT count() FROM ("), "{sent}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_interrupt_during_the_start_is_the_start_error() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let failed = start(
+        &settings_file,
+        u64::MAX,
+        Box::pin(ready(Err(io::Error::other("no signal")))),
+        early_reload()?,
+    )
+    .await;
+    assert!(failed.is_err());
+    Ok(())
+}
+
+
+fn hand_built_guard(in_flight: bool) -> Result<ReloadGuard, Box<dyn std::error::Error>> {
+    Ok(ReloadGuard {
+        handle: Signals::new([SIGHUP])?.handle(),
+        thread: None,
+        in_flight: Arc::new(AtomicBool::new(in_flight)),
+        drop_join_polls: 1,
+    })
+}
+
+
+fn stop_cleanly(_guard: ReloadGuard) -> bool {
+    true
+}
+
+
+fn stop_unclean(_guard: ReloadGuard) -> bool {
+    false
+}
+
+
+fn stop_panicking(_guard: ReloadGuard) -> bool {
+    resume_unwind(Box::new("stop task failed"))
+}
+
+
+#[tokio::test]
+async fn the_reload_thread_stop_is_logged_and_reports_its_outcome() -> TestResult {
+    assert!(stop_reload(hand_built_guard(false)?, stop_cleanly).await);
+    assert!(!stop_reload(hand_built_guard(false)?, stop_unclean).await);
+    assert!(!stop_reload(hand_built_guard(false)?, stop_panicking).await);
+    assert!(stop_reload_thread(hand_built_guard(false)?));
+    Ok(())
+}
+
+
+async fn wait_for_statement(fake: &mut Fake, needle: &str) -> TestResult {
+    let mut seen = false;
+    let mut attempts = 0;
+    while !seen && attempts < MAX_STATEMENTS {
+        seen = fake.statements.recv().await.ok_or("the fake closed")?.contains(needle);
+        attempts += 1;
+    }
+    assert!(seen);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_and_a_reload_signal_during_a_hung_migration_end_the_start_cleanly() -> TestResult {
+    let dir = tempdir()?;
+    let (mut fake, ca_pem) = fake_with(Arc::new(|sql| {
+        if sql.contains("CREATE TABLE IF NOT EXISTS public.schema_migrations") {
+            Reply::Hang
+        } else {
+            Reply::Done
+        }
+    }))
+    .await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let mut child = spawn_service(&settings_file)?;
+    let mut reader = BufReader::new(child.stderr.take().ok_or("no stderr")?);
+    wait_for_statement(&mut fake, "schema_migrations").await?;
+    signal(&child, "-HUP")?;
+    signal(&child, "-TERM")?;
+    let mut rest = String::new();
+    tokio::task::block_in_place(|| reader.read_to_string(&mut rest))?;
+    let exit = tokio::task::block_in_place(|| child.wait())?;
+    assert!(exit.success(), "{rest}");
+    assert!(rest.contains("stop signal during the start"), "{rest}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_signal_reloads_through_the_audit_and_does_not_stop_the_service() -> TestResult {
+    let dir = tempdir()?;
+    let (mut fake, ca_pem) = fake_with(accepting()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let mut child = spawn_service(&settings_file)?;
+    let mut reader = BufReader::new(child.stderr.take().ok_or("no stderr")?);
+    tokio::task::block_in_place(|| wait_for_serving(&mut reader))?;
+    wait_for_round(&mut fake).await?;
+    let text = fs::read_to_string(&settings_file)?;
+    fs::write(&settings_file, text.replace("tick_seconds: 10", "tick_seconds: 1"))?;
+    signal(&child, "-HUP")?;
+    let audit = dir.path().join("audit.log");
+    let audited = (0..AUDIT_POLLS).any(|_| {
+        std::thread::sleep(AUDIT_POLL);
+        fs::read_to_string(&audit).is_ok_and(|log| log.contains("denied"))
+    });
+    signal(&child, "-TERM")?;
+    tokio::task::block_in_place(|| finish(child, reader))?;
+    assert!(audited);
+    Ok(())
+}
+
+
+const BOUND_RUNS: u32 = 500;
+
+
+const BOUND_TIMEOUT_SECONDS: u64 = 5;
+
+
+const BOUND_STATEMENT_SECONDS: u64 = 10;
+
+
+const BOUND_STATEMENTS: u64 = 3;
+
+
+const BOUND_MIGRATION_SECONDS: u64 = 120;
+
+
+#[test]
+fn the_stop_and_start_bounds_come_from_the_constants() -> TestResult {
+    let timeout = Duration::from_secs(BOUND_TIMEOUT_SECONDS);
+    let per_run = BOUND_TIMEOUT_SECONDS + BOUND_STATEMENT_SECONDS * BOUND_STATEMENTS;
+    let expected = Duration::from_secs(per_run * u64::from(BOUND_RUNS) + BOUND_TIMEOUT_SECONDS);
+    assert_eq!(stop_bound(BOUND_RUNS, timeout, timeout), expected);
+    assert_eq!(start_bound(timeout), Duration::from_secs(BOUND_TIMEOUT_SECONDS + BOUND_MIGRATION_SECONDS));
+    assert_eq!(u64::from(STORE_STATEMENTS_PER_RUN), BOUND_STATEMENTS);
     Ok(())
 }

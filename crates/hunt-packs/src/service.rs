@@ -1,4 +1,5 @@
 use crate::clock::{judge, ClockGuard, Verdict};
+use crate::error::{shown_path, shown_text};
 use crate::packs::load_packs_partial;
 use crate::settings::{tick_limits, HuntSettings};
 use crate::stat_model::merge_stat_packs;
@@ -58,7 +59,7 @@ pub struct ServiceState {
 
 /// SHA-256 of the settings file, read through core-config's capped reader.
 pub fn settings_digest(path: &Path) -> Result<String, ConfigError> {
-    let file = path.display().to_string();
+    let file = shown_path(path);
     let mut handle = File::open(path).map_err(|source| ConfigError::Io { file: file.clone(), source })?;
     let text = read_text_capped(&mut handle, &file, MAX_FILE_BYTES)?;
     Ok(format!("{:x}", Sha256::digest(text.as_bytes())))
@@ -69,7 +70,7 @@ pub fn settings_digest(path: &Path) -> Result<String, ConfigError> {
 pub fn digest_or_none(path: &Path) -> Option<String> {
     settings_digest(path)
         .inspect_err(|error| {
-            let text = error.to_string();
+            let text = shown_text(&error.to_string());
             debug!("hunt settings digest unavailable: {text}");
         })
         .ok()
@@ -103,7 +104,7 @@ where
 {
     match load_packs_partial(&settings.packs_dir) {
         Err(error) => {
-            let text = error.to_string();
+            let text = shown_text(&error.to_string());
             warn!("hunt packs directory unreadable: {text}");
             report.pack_dir_failures += 1;
         }
@@ -120,7 +121,7 @@ where
                     report.findings_refused += done.findings_refused;
                 }
                 Err(error) => {
-                    let text = error.to_string();
+                    let text = shown_text(&error.to_string());
                     warn!("hunt tick refused: {text}");
                     report.tick_failures += 1;
                 }
