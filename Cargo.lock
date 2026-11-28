@@ -7123,6 +7123,7 @@ name = "synthetic-checks"
 version = "0.0.0"
 dependencies = [
  "alerts",
+ "cert-inventory",
  "core-audit",
  "core-config",
  "core-pg",

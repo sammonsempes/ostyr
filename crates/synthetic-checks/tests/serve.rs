@@ -3,6 +3,8 @@
 
 #[path = "common/ch_stub.rs"]
 mod ch_stub;
+#[path = "common/chain.rs"]
+mod chain;
 #[path = "common/private.rs"]
 mod private;
 #[path = "serve_support/types.rs"]
@@ -42,11 +44,11 @@ use synthetic_checks::samples::{SampleTotals, SendFailure};
 use synthetic_checks::serve::{
     apply_live, boxed_reload_audit, explicit_port, failure_label, finish_code, last_refused, literal_target, live_state, load_service, log_round,
     open_live, pause, probe_check, run_probe, run_service, seconds_since_epoch, serve_rounds, skip_refused_literals, start_with, stop_on_signals,
-    store_alerts, system_resolve, validate_service, Applied, Finish, LiveConfig, ProbeTools, Refusals, RunControl, ServiceSettings,
+    store_alerts, store_inventory, system_resolve, validate_service, Applied, Finish, LiveConfig, ProbeTools, Refusals, RunControl, ServiceSettings,
     FAILURE_EXIT_CODE, IDLE_SUMMARY_ROUNDS, PAUSE_SLICE, ROUND_CAP_EXIT_CODE,
 };
 use synthetic_checks::target::METADATA_V4;
-use synthetic_checks::types::{Clock, SendBatches, WallNanos};
+use synthetic_checks::types::{Clock, Leaves, SendBatches, WallNanos};
 use tempfile::tempdir;
 use types::TestResult;
 
@@ -133,6 +135,9 @@ const TWO_CHECKS: usize = 2;
 
 
 const TWO_ROUNDS: usize = 2;
+
+
+const THREE_ROUNDS: usize = 3;
 
 
 const SECRET_HOST: &str = "secret-host.internal";
@@ -396,6 +401,7 @@ struct Net {
     answers: Vec<IpAddr>,
     port_seen: AtomicU64,
     resolves: AtomicUsize,
+    chain: Vec<Vec<u8>>,
 }
 
 
@@ -406,11 +412,20 @@ fn net(answers: Vec<IpAddr>) -> Net {
         answers,
         port_seen: AtomicU64::new(0),
         resolves: AtomicUsize::new(0),
+        chain: vec![CHAIN.to_vec()],
     }
 }
 
 
 const WALL_NOW: u64 = 1_700_000_000_000_000_000;
+
+
+fn no_inventory(
+    _pending: &[synthetic_checks::inventory::Pending],
+    _now: i64,
+) -> Result<Vec<cert_inventory::model::StoreCounts>, cert_inventory::error::InventoryStoreError> {
+    Ok(Vec::new())
+}
 
 
 fn fixed_wall() -> Option<u64> {
@@ -458,7 +473,7 @@ fn with_sample_tools<Output>(
     let ping = |_address: IpAddr, _left: Duration| Ok(());
     let handshake = |socket: SocketAddr, _name: &str, _left: Duration, _certs: usize, _bytes: usize| {
         fake.port_seen.store(u64::from(socket.port()), Ordering::SeqCst);
-        Ok(vec![CHAIN.to_vec()])
+        Ok(fake.chain.clone())
     };
     let clock = || Duration::from_secs(clock_seconds.load(Ordering::SeqCst));
     body(&ProbeTools {
@@ -528,17 +543,29 @@ fn probe_check_counts_refusals_and_logs_no_target() -> TestResult {
     let fake = net(vec![IpAddr::V4(Ipv4Addr::new(PRIVATE_OCTET, 1, SECOND, THIRD))]);
     let refused = Refusals::default();
     let clock = AtomicU64::new(0);
-    let verdict = with_tools(&fake, &clock, |tools| probe_check(&check, &live, tools, &refused));
+    let verdict = with_tools(&fake, &clock, |tools| probe_check(&check, &live, tools, &refused, &Leaves::default()));
     assert!(!verdict);
     assert_eq!(refused.total.load(Ordering::SeqCst), 1);
     assert!(last_refused(&refused, &check));
     let ok_live = live_of(dir.path(), &one_check("tcp", "127.0.0.1:80"))?;
     let ok_check: &Check = ok_live.checks.checks.first().ok_or("no check")?;
-    assert!(with_tools(&fake, &clock, |tools| probe_check(ok_check, &ok_live, tools, &refused)));
+    assert!(with_tools(&fake, &clock, |tools| probe_check(
+        ok_check,
+        &ok_live,
+        tools,
+        &refused,
+        &Leaves::default()
+    )));
     assert!(!last_refused(&refused, &check));
     let http_live = live_of(dir.path(), &one_check("http", "http://127.0.0.1:8080/"))?;
     let http_check = http_live.checks.checks.first().ok_or("no check")?;
-    assert!(with_tools(&fake, &clock, |tools| probe_check(http_check, &http_live, tools, &refused)));
+    assert!(with_tools(&fake, &clock, |tools| probe_check(
+        http_check,
+        &http_live,
+        tools,
+        &refused,
+        &Leaves::default()
+    )));
     assert_eq!(refused.total.load(Ordering::SeqCst), 1);
     Ok(())
 }
@@ -576,7 +603,7 @@ fn a_status_that_is_not_a_success_fails_without_an_error() -> TestResult {
         send: &no_send,
         samples: &SampleTotals::default(),
     };
-    assert!(!probe_check(&check, &live, &tools, &Refusals::default()));
+    assert!(!probe_check(&check, &live, &tools, &Refusals::default(), &Leaves::default()));
     assert_eq!(calls.get(), 1);
     assert_eq!(failure_label(&ProbeError::NoAddress), "failed");
     Ok(())
@@ -779,7 +806,13 @@ struct Hooks {
 
 
 fn drive(settings_file: PathBuf, rounds: usize, hooks: Hooks) -> Result<Finish, String> {
-    let fake = net(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    drive_chain(settings_file, rounds, hooks, vec![CHAIN.to_vec()])
+}
+
+
+fn drive_chain(settings_file: PathBuf, rounds: usize, hooks: Hooks, chain: Vec<Vec<u8>>) -> Result<Finish, String> {
+    let mut fake = net(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+    fake.chain = chain;
     fake.refuse_connect.store(hooks.connect_down, Ordering::SeqCst);
     let clock_seconds = AtomicU64::new(TEN_SECONDS);
     let sleep = |_slice: Duration| {
@@ -944,6 +977,124 @@ fn a_store_call_with_no_database_fails_and_keeps_no_session() -> TestResult {
 
 
 #[test]
+fn an_inventory_store_call_with_no_database_fails_and_keeps_no_session() -> TestResult {
+    let dir = tempdir()?;
+    write_site(dir.path(), CLOSED_PORT, "", &failing_tcp_checks())?;
+    let pg = load_pg_settings(&dir.path().join("pg.yaml"))?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let session = Mutex::new(None);
+    let scope = tenant_scope("acme")?;
+    assert!(store_inventory(&runtime, &session, &pg, &scope, &[], 1).is_err());
+    assert!(session.lock().map_err(|_poisoned| "poisoned")?.is_none());
+    Ok(())
+}
+
+
+fn inventory_handler(cert_stores: Arc<AtomicUsize>, failing: bool) -> Handler {
+    Arc::new(move |sql| {
+        if sql.contains("cert_inventory_room($1)") {
+            cert_stores.fetch_add(1, Ordering::SeqCst);
+            if failing {
+                Reply::Error("insert refused")
+            } else {
+                Reply::Rows(vec![["1", "0", "0"].map(str::to_owned).to_vec()])
+            }
+        } else if sql.contains("jsonb_to_recordset") {
+            Reply::Rows(vec![vec!["1".to_owned()]])
+        } else {
+            Reply::Done
+        }
+    })
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_inventory_session_is_kept_and_reused_by_the_next_call() -> TestResult {
+    let dir = tempdir()?;
+    let pki = make_pki(SanType::IpAddress(loopback()))?;
+    let fake = fake::start(
+        Mode::Tls(pki.server),
+        PG_PASSWORD,
+        inventory_handler(Arc::new(AtomicUsize::new(0)), false),
+    )
+    .await?;
+    write_site(dir.path(), fake.port, &pki.ca_pem, TLS_AND_DOWN)?;
+    let pg_file = dir.path().join("pg.yaml");
+    let reused = tokio::task::spawn_blocking(move || -> Result<(bool, bool), String> {
+        let pg = load_pg_settings(&pg_file).map_err(|failure| failure.to_string())?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|failure| failure.to_string())?;
+        let session = Mutex::new(None);
+        let scope = tenant_scope("acme").map_err(|failure| failure.to_string())?;
+        store_inventory(&runtime, &session, &pg, &scope, &[], 1).map_err(|failure| failure.to_string())?;
+        let kept = session.lock().map_err(|_poisoned| "poisoned")?.is_some();
+        store_inventory(&runtime, &session, &pg, &scope, &[], 1).map_err(|failure| failure.to_string())?;
+        let still = session.lock().map_err(|_poisoned| "poisoned")?.is_some();
+        Ok((kept, still))
+    })
+    .await??;
+    assert_eq!(reused, (true, true));
+    Ok(())
+}
+
+
+const TLS_AND_DOWN: &str = "scope: [127.0.0.0/8]\nchecks:\n  - name: web\n    kind: tls\n    target: 127.0.0.1\n    interval_seconds: 10\n    locations: [paris]\n  - name: down\n    kind: tcp\n    target: 127.0.0.1:80\n    interval_seconds: 10\n    consecutive_failures: 1\n    locations: [paris]\n";
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tls_leaf_goes_through_the_real_session_after_the_inventory_migrations_and_is_stored_once() -> TestResult {
+    let dir = tempdir()?;
+    let pki = make_pki(SanType::IpAddress(loopback()))?;
+    let cert_stores = Arc::new(AtomicUsize::new(0));
+    let mut fake = fake::start(Mode::Tls(pki.server), PG_PASSWORD, inventory_handler(Arc::clone(&cert_stores), false)).await?;
+    let settings_file = write_site(dir.path(), fake.port, &pki.ca_pem, TLS_AND_DOWN)?;
+    let hooks = Hooks {
+        stop: Arc::new(AtomicBool::new(false)),
+        connect_down: true,
+    };
+    let chain = chain::chain_of("web.example", &[])?;
+    let finish = tokio::task::spawn_blocking(move || drive_chain(settings_file, FOUR_ROUNDS, hooks, chain)).await??;
+    assert_eq!(finish, Finish::RoundCap);
+    assert_eq!(cert_stores.load(Ordering::SeqCst), 1);
+    let statements: Vec<String> = (0..MAX_STATEMENTS).map_while(|_i| fake.statements.try_recv().ok()).collect();
+    assert!(
+        statements
+            .iter()
+            .any(|statement| statement.contains("source_kind IN ('scan', 'ct', 'probe')")),
+        "{statements:?}"
+    );
+    assert!(statements.iter().any(|statement| statement.contains("probe/paris/web")), "{statements:?}");
+    let bound = statements
+        .iter()
+        .find(|statement| statement.contains("probe/paris/web"))
+        .ok_or("no insert")?;
+    assert!(bound.contains("PARAMS acme|"), "{bound}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusing_inventory_store_is_retried_every_round_and_the_alerts_are_still_stored() -> TestResult {
+    let dir = tempdir()?;
+    let pki = make_pki(SanType::IpAddress(loopback()))?;
+    let cert_stores = Arc::new(AtomicUsize::new(0));
+    let fake = fake::start(Mode::Tls(pki.server), PG_PASSWORD, inventory_handler(Arc::clone(&cert_stores), true)).await?;
+    let settings_file = write_site(dir.path(), fake.port, &pki.ca_pem, TLS_AND_DOWN)?;
+    let hooks = Hooks {
+        stop: Arc::new(AtomicBool::new(false)),
+        connect_down: true,
+    };
+    let chain = chain::chain_of("web.example", &[])?;
+    let finish = tokio::task::spawn_blocking(move || drive_chain(settings_file, THREE_ROUNDS, hooks, chain)).await??;
+    assert_eq!(finish, Finish::RoundCap);
+    assert_eq!(cert_stores.load(Ordering::SeqCst), THREE_ROUNDS);
+    Ok(())
+}
+
+
+#[test]
 fn serve_rounds_returns_at_the_cap_without_a_store_call_when_nothing_fails() -> TestResult {
     let dir = tempdir()?;
     let settings_file = write_site(dir.path(), CLOSED_PORT, "", &one_check("tcp", "127.0.0.1:80"))?;
@@ -966,7 +1117,7 @@ fn serve_rounds_returns_at_the_cap_without_a_store_call_when_nothing_fails() -> 
             stop: &stop,
             sleep: &sleep,
         };
-        serve_rounds(&mut runner, &engine, &scope, &store, tools, &control, None)
+        serve_rounds(&mut runner, &engine, &scope, (&store, &no_inventory), tools, &control, None)
     });
     assert_eq!(finish, Finish::RoundCap);
     assert_eq!(stores.get(), 0);
@@ -1504,7 +1655,7 @@ fn sampled_rounds(dir: &Path, plan: &SamplePlan, totals: &SampleTotals) -> Resul
             stop: &stop,
             sleep: &sleep,
         };
-        serve_rounds(&mut runner, &engine, &scope, &store, tools, &control, plan.file)
+        serve_rounds(&mut runner, &engine, &scope, (&store, &no_inventory), tools, &control, plan.file)
     });
     assert_eq!(finish, Finish::RoundCap);
     let seen = sends.lock().map_err(|_poisoned| "poisoned")?.clone();

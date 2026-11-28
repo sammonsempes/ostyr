@@ -120,6 +120,7 @@ pub struct ScanOutcome {
 pub enum SourceKind {
     Scan,
     Ct,
+    Probe,
 }
 
 

@@ -2,6 +2,7 @@
 
 use crate::alerting::store_outage_alerts;
 use crate::error::ProbeError;
+use crate::inventory::{log_inventory, note_leaf, round_records, store_pending, store_round};
 use crate::load::{icmp_host, load_checks};
 use crate::model::{Check, CheckFile, CheckKind};
 use crate::probe::{
@@ -12,12 +13,16 @@ use crate::round::{new_runner, reload_checks, run_round, RoundContext, RoundRepo
 use crate::samples::{probed_of, record, sample_rows, send_round, Probed, SampleTotals};
 use crate::target::guard_address_nat64;
 use crate::types::{
-    Clock, Connect, EarlyReload, Handshake, Ping, ReloadGuard, Resolve, RootedFetch, SendBatches, Sleep, StartRead, StopSource, WallNanos,
+    Clock, Connect, EarlyReload, Handshake, InventoryStore, Leaves, Ping, ReloadGuard, Remembered, Resolve, RootedFetch, SendBatches, Sleep,
+    StartRead, StopSource, WallNanos,
 };
 use alerts::error::StoreError;
 use alerts::model::Alert;
 use alerts::pg::pg_executor;
 use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
+use cert_inventory::error::InventoryStoreError;
+use cert_inventory::model::StoreCounts;
+use cert_inventory::store::{DEFAULT_LIMITS, MIGRATIONS as CERT_MIGRATIONS, MIGRATION_NAMESPACE as CERT_NAMESPACE};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
@@ -32,7 +37,7 @@ use core_pg::scope::{tenant_scope, TenantScope};
 use core_pg::settings::{load_settings as load_pg_settings, PgSettings};
 use metric_alerts::token::shown;
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs::File;
 use std::io::Write;
@@ -428,12 +433,13 @@ pub fn run_probe(check: &Check, live: &LiveConfig, tools: &ProbeTools) -> Result
 
 
 /// The runner's `Probe`: success is the probe's own verdict; a failure is logged with the shown check name and a fixed reason, never the target.
-pub fn probe_check(check: &Check, live: &LiveConfig, tools: &ProbeTools, refusals: &Refusals) -> bool {
+pub fn probe_check(check: &Check, live: &LiveConfig, tools: &ProbeTools, refusals: &Refusals, leaves: &Leaves) -> bool {
     let name = shown(&check.name);
     let check_name = name.as_str();
     match run_probe(check, live, tools) {
         Ok(done) => {
             note_refusal(refusals, check, false);
+            note_leaf(leaves, check, &done);
             if !done.succeeded {
                 info!(check_name, "probe did not succeed");
             }
@@ -516,6 +522,35 @@ pub fn store_alerts(
 }
 
 
+/// Stores the leaves through the inventory's own session, so a failing inventory store never touches the outage path; a failed call drops it.
+pub fn store_inventory(
+    runtime: &Runtime,
+    session: &Mutex<Option<Session>>,
+    pg: &PgSettings,
+    scope: &TenantScope,
+    pending: &[crate::inventory::Pending],
+    now: i64,
+) -> Result<Vec<StoreCounts>, InventoryStoreError> {
+    let mut held = session.lock().unwrap_or_else(PoisonError::into_inner);
+    let current = match held.take() {
+        Some(open) => open,
+        None => runtime.block_on(open_session(pg)).map_err(InventoryStoreError::from)?,
+    };
+    let deadline = Duration::from_secs(pg.statement_timeout_secs);
+    let outcome = runtime.block_on(store_pending(
+        &pg_executor(&current.client, deadline),
+        scope,
+        pending,
+        now,
+        &DEFAULT_LIMITS,
+    ));
+    if outcome.is_ok() {
+        *held = Some(current);
+    }
+    outcome
+}
+
+
 /// A clock before the epoch reads 0 and is logged.
 pub fn seconds_since_epoch(reading: Result<Duration, SystemTimeError>) -> u64 {
     match reading {
@@ -564,12 +599,14 @@ pub fn serve_rounds(
     runner: &mut Runner,
     engine: &ReloadEngine<LiveConfig>,
     scope: &TenantScope,
-    store: &crate::types::Store<'_>,
+    stores: (&crate::types::Store<'_>, &InventoryStore<'_>),
     tools: &ProbeTools,
     control: &RunControl,
     samples_file: Option<&Path>,
 ) -> Finish {
+    let (store, inventory) = stores;
     let refusals = Refusals::default();
+    let mut remembered = Remembered::new();
     let mut applied = Applied::default();
     let mut idle = 0;
     let limit = control.rounds.min(MAX_ROUNDS);
@@ -577,8 +614,9 @@ pub fn serve_rounds(
         let live = current_config(engine);
         applied = apply_live(runner, &live, applied);
         let probed: Mutex<Vec<Probed>> = Mutex::new(Vec::new());
+        let leaves: Leaves = Mutex::new(BTreeMap::new());
         let probe = |check: &Check| {
-            let succeeded = probe_check(check, &live, tools, &refusals);
+            let succeeded = probe_check(check, &live, tools, &refusals, &leaves);
             let result = probed_of(&check.name, check.kind, succeeded, tools.wall_nanos);
             probed.lock().unwrap_or_else(PoisonError::into_inner).push(result);
             succeeded
@@ -597,6 +635,11 @@ pub fn serve_rounds(
         let report = run_round(runner, &context);
         let results = std::mem::take(&mut *probed.lock().unwrap_or_else(PoisonError::into_inner));
         send_samples(samples_file, scope, &runner.location, &results, tools);
+        let seen = std::mem::take(&mut *leaves.lock().unwrap_or_else(PoisonError::into_inner));
+        remembered.retain(|name, _fingerprint| live.checks.checks.iter().any(|check| check.kind == CheckKind::Tls && &check.name == name));
+        let (pending, counted) = round_records(&seen, &runner.location, &remembered);
+        let now = i64::try_from(wall_seconds()).unwrap_or(i64::MAX);
+        log_inventory(&store_round(&pending, counted, &mut remembered, inventory, now));
         idle = log_round(&report, refusals.total.load(Ordering::Relaxed), idle);
         pause(control, ROUND_PAUSE);
     });
@@ -788,8 +831,16 @@ pub fn serve_store(
         &ALERT_MIGRATIONS,
         Duration::from_secs(pg.statement_timeout_secs),
     ))?;
+    runtime.block_on(migrate(
+        &first.client,
+        CERT_NAMESPACE,
+        &CERT_MIGRATIONS,
+        Duration::from_secs(pg.statement_timeout_secs),
+    ))?;
     let session = Mutex::new(Some(first));
+    let inventory_session = Mutex::new(None);
     let store = |alerts: &[Alert]| store_alerts(&runtime, &session, &pg, scope, alerts);
+    let inventory = |pending: &[crate::inventory::Pending], now: i64| store_inventory(&runtime, &inventory_session, &pg, scope, pending, now);
     match &baseline.clickhouse_settings {
         Some(_file) => info!("samples enabled"),
         None => info!("samples disabled: no clickhouse_settings"),
@@ -799,7 +850,7 @@ pub fn serve_store(
         runner,
         engine,
         scope,
-        &store,
+        (&store, &inventory),
         tools,
         control,
         baseline.clickhouse_settings.as_deref(),
