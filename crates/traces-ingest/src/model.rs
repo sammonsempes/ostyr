@@ -72,6 +72,12 @@ pub const DEFAULT_MAX_BATCH_BYTES: usize = 4_194_304;
 pub const DEFAULT_RETENTION_SECONDS: u64 = 604_800;
 
 
+pub const DEFAULT_MAX_SPANS_PER_WINDOW: u64 = 600_000;
+
+
+pub const DEFAULT_WINDOW_SECONDS: u64 = 60;
+
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Limits {
@@ -95,6 +101,8 @@ pub struct Limits {
     pub max_batch_rows: usize,
     pub max_batch_bytes: usize,
     pub retention_seconds: u64,
+    pub max_spans_per_window: u64,
+    pub window_seconds: u64,
 }
 
 
@@ -121,6 +129,8 @@ impl Default for Limits {
             max_batch_rows: DEFAULT_MAX_BATCH_ROWS,
             max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
             retention_seconds: DEFAULT_RETENTION_SECONDS,
+            max_spans_per_window: DEFAULT_MAX_SPANS_PER_WINDOW,
+            window_seconds: DEFAULT_WINDOW_SECONDS,
         }
     }
 }

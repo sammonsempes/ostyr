@@ -1,6 +1,6 @@
+use crate::budget::Context;
 use crate::model::Refusal;
 use crate::run::{run_insert_with, RunError, RunReport};
-use crate::sampling::Sampling;
 use crate::settings::TracesSettings;
 use crate::types::AdmittedFn;
 use metrics_ingest::types::ElapsedFn;
@@ -75,18 +75,25 @@ pub fn fixed(status: u16, text: &str, retry_after: bool) -> Reply {
 pub fn partial_text(report: &RunReport, unsent: u64) -> String {
     let dropped: Vec<String> = report.dropped.iter().map(|(reason, count)| format!("{reason} {count}")).collect();
     let refused: Vec<String> = report.refused.iter().map(|(reason, count)| format!("{reason} {count}")).collect();
-    format!("dropped [{}], refused [{}], not stored {unsent}", dropped.join(", "), refused.join(", "))
+    format!(
+        "dropped [{}], refused [{}], rate_limited {}, not stored {unsent}, outcome unknown {}, give_back_expired {}",
+        dropped.join(", "),
+        refused.join(", "),
+        report.rate_limited,
+        report.unknown_rows,
+        report.give_back_expired
+    )
 }
 
 
-/// `rejected_spans` = dropped, encode-refused and the rows of unsent batches; sampled-out spans are not rejected.
+/// `rejected_spans` = dropped, encode-refused, `rate_limited` and the rows of unsent batches; sampled-out spans are not rejected.
 pub fn accepted(report: &RunReport) -> Reply {
     let unsent = u64::try_from(report.unsent_rows).unwrap_or(u64::MAX);
     let rejected = report
         .dropped
         .values()
         .chain(report.refused.values())
-        .fold(unsent, |total, count| total.saturating_add(*count));
+        .fold(unsent.saturating_add(report.rate_limited), |total, count| total.saturating_add(*count));
     let partial = (rejected > 0).then(|| ExportTracePartialSuccess {
         rejected_spans: i64::try_from(rejected).unwrap_or(i64::MAX),
         error_message: partial_text(report, unsent),
@@ -126,16 +133,8 @@ pub fn error_text(error: &RunError) -> String {
 
 
 /// Decodes and stores one export on the given snapshots for the authenticated `tenant`; `admitted` is the sender's live check.
-pub fn receive_export(
-    traces: &TracesSettings,
-    sampling: &Sampling,
-    request: &[u8],
-    tenant: &str,
-    admitted: &AdmittedFn,
-    now_nanos: u64,
-    elapsed: &ElapsedFn,
-) -> Reply {
-    match run_insert_with(traces, request, tenant, sampling, now_nanos, elapsed, admitted) {
+pub fn receive_export(traces: &TracesSettings, request: &[u8], tenant: &str, context: &Context, admitted: &AdmittedFn, elapsed: &ElapsedFn) -> Reply {
+    match run_insert_with(traces, request, tenant, context, elapsed, admitted) {
         Ok(report) => reply_of(&report),
         Err(error) => {
             let reason = error_text(&error);
