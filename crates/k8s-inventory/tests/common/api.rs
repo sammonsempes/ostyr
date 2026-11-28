@@ -207,11 +207,12 @@ pub fn rig(handler: Handler) -> Result<Rig, Box<dyn Error>> {
 }
 
 
-pub fn review_of(seen: &Seen) -> Option<(String, String)> {
+pub fn review_of(seen: &Seen) -> Option<(String, String, String)> {
     let value = serde_json::from_str::<Value>(&seen.body).ok()?;
     let verb = value.pointer("/spec/resourceAttributes/verb")?.as_str()?.to_owned();
+    let group = value.pointer("/spec/resourceAttributes/group")?.as_str()?.to_owned();
     let resource = value.pointer("/spec/resourceAttributes/resource")?.as_str()?.to_owned();
-    Some((verb, resource))
+    Some((verb, group, resource))
 }
 
 

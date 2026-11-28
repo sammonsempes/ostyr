@@ -107,7 +107,7 @@ const TRACE_TOKEN: &str = "TRACE-ONLY-TOKEN-9f3c71";
 
 #[derive(Clone, Copy)]
 pub struct Scenario {
-    allow: fn(&str, &str) -> bool,
+    allow: fn(&str, &str, &str) -> bool,
     pods: fn(&Seen) -> Answer,
     nodes: fn(&Seen) -> Answer,
 }
@@ -118,17 +118,17 @@ fn page(kind: &str, items: Vec<Value>, next: &str) -> Answer {
 }
 
 
-fn view_only(verb: &str, _resource: &str) -> bool {
+fn view_only(verb: &str, _group: &str, _resource: &str) -> bool {
     verb == "list"
 }
 
 
-fn nothing(_verb: &str, _resource: &str) -> bool {
+fn nothing(_verb: &str, _group: &str, _resource: &str) -> bool {
     false
 }
 
 
-fn no_node_list(verb: &str, resource: &str) -> bool {
+fn no_node_list(verb: &str, _group: &str, resource: &str) -> bool {
     verb == "list" && resource == "pods"
 }
 
@@ -271,7 +271,7 @@ fn handler(scenario: Scenario) -> Handler {
         } else if seen.method == "POST" && seen.target == REVIEW_PATH {
             review_of(seen).map_or_else(
                 || answer(BAD_REQUEST, String::new()),
-                |(verb, resource)| review_answer((scenario.allow)(&verb, &resource)),
+                |(verb, group, resource)| review_answer((scenario.allow)(&verb, &group, &resource)),
             )
         } else if seen.target.starts_with(NAMESPACES_PATH) {
             names_answer(&["default", "kube-system"])
@@ -349,11 +349,11 @@ fn a_view_token_lists_three_pages_with_exactly_the_previous_token_and_merges_the
             "/api/v1/nodes?limit=512"
         ]
     );
-    assert_eq!(seen.len(), TWO + 1 + TWO + FOUR);
+    assert_eq!(seen.len(), TWO + 1 + TWO + THREE + FOUR);
     assert!(seen.iter().all(|entry| entry.authorization == format!("Bearer {TOKEN}")));
     assert!(seen
         .iter()
-        .take(TWO + 1 + TWO)
+        .take(TWO + 1 + TWO + THREE)
         .all(|entry| entry.method == "POST" || entry.target.starts_with(NAMESPACES_PATH)));
     Ok(())
 }
@@ -1308,5 +1308,112 @@ fn the_session_helpers_are_reachable_for_a_direct_check() -> TestResult {
     let mut session: Session = open_session(&rig.settings)?;
     check_read_only(&mut session, TWO)?;
     assert_eq!(settings_for(rig.dir.path(), &rig.stub)?.api_url, rig.settings.api_url);
+    Ok(())
+}
+
+
+pub struct ProbeCase {
+    allow: fn(&str, &str, &str) -> bool,
+    verb: &'static str,
+    group: &'static str,
+    resource: &'static str,
+}
+
+
+fn probe_scenario(allowed_probe: fn(&str, &str, &str) -> bool) -> Handler {
+    handler(Scenario {
+        allow: allowed_probe,
+        ..standard()
+    })
+}
+
+
+fn probe_answer_for(target: (&'static str, &'static str, &'static str), reply: fn() -> Answer) -> Handler {
+    let base = handler(standard());
+    Arc::new(move |seen: &Seen| {
+        let is_target = seen.method == "POST"
+            && seen.target == REVIEW_PATH
+            && review_of(seen).is_some_and(|(verb, group, resource)| (verb.as_str(), group.as_str(), resource.as_str()) == target);
+        if is_target {
+            reply()
+        } else {
+            base(seen)
+        }
+    })
+}
+
+
+fn only_star(verb: &str, group: &str, resource: &str) -> bool {
+    verb == "list" || (verb == "*" && group == "*" && resource == "*")
+}
+
+
+fn only_binding_create(verb: &str, group: &str, resource: &str) -> bool {
+    verb == "list" || (verb == "create" && group == "rbac.authorization.k8s.io" && resource == "clusterrolebindings")
+}
+
+
+fn only_impersonate(verb: &str, group: &str, resource: &str) -> bool {
+    verb == "list" || (verb == "impersonate" && group.is_empty() && resource == "users")
+}
+
+
+#[test]
+fn a_probe_answered_true_is_a_writable_credential_naming_that_probe() -> TestResult {
+    let cases = [
+        ProbeCase {
+            allow: only_star,
+            verb: "*",
+            group: "*",
+            resource: "*",
+        },
+        ProbeCase {
+            allow: only_binding_create,
+            verb: "create",
+            group: "rbac.authorization.k8s.io",
+            resource: "clusterrolebindings",
+        },
+        ProbeCase {
+            allow: only_impersonate,
+            verb: "impersonate",
+            group: "",
+            resource: "users",
+        },
+    ];
+    cases.iter().try_for_each(|case| -> TestResult {
+        let (error, listed) = refused_with(probe_scenario(case.allow))?;
+        assert_eq!(offence(&error), (case.verb.to_owned(), case.group.to_owned(), case.resource.to_owned()));
+        assert_eq!(listed, 0);
+        Ok(())
+    })
+}
+
+
+#[test]
+fn every_probe_is_sent_after_the_rules_reviews_and_a_denying_token_inventories() -> TestResult {
+    let rig = rig(handler(standard()))?;
+    assert_eq!(inventory_pods(&run(&rig)?).len(), THREE);
+    let sent = seen_of(&rig.stub)?;
+    let probes = sent.iter().filter_map(review_of).filter(|(verb, _, _)| verb != "list").count();
+    assert_eq!(probes, THREE);
+    let last_rules = sent.iter().rposition(|entry| entry.target == RULES_PATH).ok_or("no rules review")?;
+    let first_probe = sent
+        .iter()
+        .position(|entry| review_of(entry).is_some_and(|(verb, _, _)| verb != "list"))
+        .ok_or("no probe")?;
+    assert!(first_probe > last_rules);
+    Ok(())
+}
+
+
+#[test]
+fn a_probe_with_another_status_or_no_allowed_field_is_refused() -> TestResult {
+    let target = ("impersonate", "", "users");
+    let (status, listed) = refused_with(probe_answer_for(target, || answer(STATUS_SERVER_ERROR, String::new())))?;
+    assert!(matches!(status, FetchError::Status { status: STATUS_SERVER_ERROR }));
+    assert_eq!(listed, 0);
+    let (malformed, listed_again) = refused_with(probe_answer_for(target, || answer(CREATED, "{\"status\":{}}".to_owned())))?;
+    assert!(matches!(malformed, FetchError::ReviewMalformed { .. }));
+    assert_eq!(listed_again, 0);
     Ok(())
 }
