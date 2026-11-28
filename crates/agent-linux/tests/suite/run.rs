@@ -289,13 +289,10 @@ async fn a_group_writable_spool_directory_ends_the_start_before_any_spool_file_e
 }
 
 
-const STOP_SPINS: u32 = 4_000_000;
+const HANG_GUARD_STEPS: u32 = 60_000;
 
 
-const FINISH_YIELDS: u32 = 20_000;
-
-
-const WAIT_ATTEMPTS: u32 = 100_000;
+const STEP: Duration = Duration::from_millis(1);
 
 
 fn probe_until_stopped(
@@ -305,9 +302,9 @@ fn probe_until_stopped(
     _deliver: &mut dyn FnMut(ebpf_probes::drain::Drained),
 ) -> agent_linux::types::ProbeResult {
     attached();
-    (0..STOP_SPINS)
+    (0..HANG_GUARD_STEPS)
         .take_while(|_| !stop.load(Ordering::Relaxed))
-        .for_each(|_| std::thread::yield_now());
+        .for_each(|_| std::thread::sleep(STEP));
     Ok(0)
 }
 
@@ -323,11 +320,10 @@ fn probe_thread_alive() -> bool {
 
 fn joining_pause(delay: Duration) -> PauseFuture {
     if delay == Duration::from_millis(EXEC_PROBE_JOIN_POLL_MILLIS) {
-        (0..STOP_SPINS)
+        (0..HANG_GUARD_STEPS)
             .take_while(|_| probe_thread_alive())
-            .for_each(|_| std::thread::yield_now());
-        (0..FINISH_YIELDS).for_each(|_| std::thread::yield_now());
-        Box::pin(async {})
+            .for_each(|_| std::thread::sleep(STEP));
+        Box::pin(tokio::task::yield_now())
     } else {
         Box::pin(tokio::task::yield_now())
     }
@@ -341,15 +337,17 @@ fn enable_exec_probe(config: &std::path::Path) -> TestResult {
 }
 
 
-async fn wait_for_text(path: PathBuf, needle: &str) -> bool {
+async fn wait_for_text(path: PathBuf, needle: &str) -> TestResult {
     let mut found = false;
     let mut attempts = 0;
-    while !found && attempts < WAIT_ATTEMPTS {
+    while !found && attempts < HANG_GUARD_STEPS {
         found = fs::read_to_string(&path).is_ok_and(|text| text.contains(needle));
-        tokio::task::yield_now().await;
+        tokio::time::sleep(STEP).await;
         attempts += 1;
     }
     found
+        .then_some(())
+        .ok_or_else(|| format!("hang guard: {needle} never appeared in {}", path.display()).into())
 }
 
 
@@ -376,8 +374,9 @@ fn a_producer_failing_after_the_probe_started_still_unloads_it_before_the_agent_
     );
     let holder = async {
         let blocker = tokio::task::spawn_blocking(move || held.recv());
-        wait_for_text(audit_path.clone(), "exec_probe.load").await;
+        let waited = wait_for_text(audit_path.clone(), "exec_probe.load").await;
         release.send(())?;
+        waited?;
         blocker.await??;
         Ok::<(), Box<dyn std::error::Error>>(())
     };
@@ -398,10 +397,16 @@ async fn a_terminate_request_joins_the_probe_and_ends_the_agent_cleanly() -> Tes
     let config = write_files(dir.path())?;
     enable_exec_probe(&config)?;
     let audit_path = dir.path().join("linux-audit");
-    let terminate = async {
-        wait_for_text(audit_path.clone(), "exec_probe.load").await;
+    let waited: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let record = Arc::clone(&waited);
+    let watched = audit_path.clone();
+    let terminate = async move {
+        if let Err(refusal) = wait_for_text(watched, "exec_probe.load").await {
+            *record.lock().unwrap_or_else(PoisonError::into_inner) = Some(refusal.to_string());
+        }
     };
     let ended = run_linux_with(&config, u64::MAX, &joining_pause, no_systemctl, probe_until_stopped, terminate).await?;
+    assert_eq!(*waited.lock().unwrap_or_else(PoisonError::into_inner), None);
     assert_eq!(ended.agent_runs, 0);
     let audit = fs::read_to_string(&audit_path)?;
     assert_eq!(audit.matches("exec_probe.load").count(), 1, "{audit}");
