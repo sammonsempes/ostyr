@@ -17,6 +17,7 @@ use oncall::api::{oncall_access, oncall_document, oncall_router};
 use oncall::api_model::OncallBackend;
 use oncall::error::{ReadError, StoreError};
 use oncall::lifecycle::transition;
+use oncall::model::SilenceSnapshot;
 use oncall::store::timestamps;
 use std::collections::BTreeMap;
 use std::fs;
@@ -80,6 +81,7 @@ pub struct Script {
     pub alerts: Mutex<BTreeMap<String, Vec<Alert>>>,
     pub calls: Mutex<Vec<Call>>,
     pub mode: Mutex<Mode>,
+    pub silences: Mutex<SilenceSnapshot>,
 }
 
 
@@ -169,6 +171,7 @@ pub fn backend_of(script: &Arc<Script>) -> OncallBackend {
     let listing = Arc::clone(script);
     let getting = Arc::clone(script);
     let applying = Arc::clone(script);
+    let silencing = Arc::clone(script);
     OncallBackend {
         list: Arc::new(move |scope: TenantScope, limit| {
             let held = Arc::clone(&listing);
@@ -203,6 +206,7 @@ pub fn backend_of(script: &Arc<Script>) -> OncallBackend {
             Box::pin(async move { apply_in(&held, tenant_of(&scope), id, event, now) })
         }),
         clock,
+        silences: Arc::new(move || Arc::new(lock(&silencing.silences).clone())),
     }
 }
 
@@ -278,6 +282,7 @@ pub fn fixture() -> Result<Fixture, TestError> {
         alerts: Mutex::new(BTreeMap::new()),
         calls: Mutex::new(Vec::new()),
         mode: Mutex::new(Mode::Answer),
+        silences: Mutex::new(SilenceSnapshot::default()),
     });
     let built = build_state_from_files(&config, oncall_access(), vec![oncall_document()])?;
     let mut catalog = (*built.catalog.load_full()).clone();

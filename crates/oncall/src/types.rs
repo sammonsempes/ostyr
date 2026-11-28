@@ -79,3 +79,11 @@ pub type InterruptWait = std::pin::Pin<Box<dyn std::future::Future<Output = std:
 
 /// Appends one declared audit entry, whatever the sink.
 pub type AppendFn<'append> = &'append dyn Fn(core_audit::model::NewEntry) -> Result<(), core_audit::error::AuditError>;
+
+
+/// The current silence snapshot: read lock-free at each request, so a reload is seen whole or not at all.
+pub type SilencesFn = std::sync::Arc<dyn Fn() -> std::sync::Arc<crate::model::SilenceSnapshot> + Send + Sync>;
+
+
+/// Device and inode of a file: two index entries with the same pair name one file.
+pub type FileIdentity = (u64, u64);

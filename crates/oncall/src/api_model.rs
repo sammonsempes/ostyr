@@ -1,4 +1,4 @@
-use crate::types::{ApplyFn, GetFn, ListFn, NowFn};
+use crate::types::{ApplyFn, GetFn, ListFn, NowFn, SilencesFn};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use utoipa::{IntoParams, ToSchema};
@@ -11,6 +11,7 @@ pub struct OncallBackend {
     pub get: GetFn,
     pub apply: ApplyFn,
     pub clock: NowFn,
+    pub silences: SilencesFn,
 }
 
 
@@ -55,4 +56,24 @@ pub struct AlertView {
 pub struct AlertListView {
     pub items: Vec<AlertView>,
     pub skipped: usize,
+}
+
+
+/// A silence as the list shows it: the matchers are not shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct SilenceView {
+    pub name: String,
+    pub author: String,
+    pub reason: String,
+    pub starts_at: String,
+    pub expires_at: String,
+}
+
+
+/// `version` is the digest of the tenant's silence file in force, `None` when the tenant has no silence file; `skipped` counts the live silences that could not be shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct SilenceListView {
+    pub items: Vec<SilenceView>,
+    pub skipped: usize,
+    pub version: Option<String>,
 }

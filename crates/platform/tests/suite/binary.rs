@@ -492,3 +492,37 @@ async fn the_binary_serves_traces_over_tls_and_exits_cleanly_on_the_interrupt() 
     let module_file = write_site(dir.path(), fake.port, &ca_pem, "traces", &extra)?;
     tokio::task::block_in_place(|| serve_tls_then_interrupt(&module_file))
 }
+
+
+const SILENCE_TEXT: &str =
+    "silences:\n  - name: work\n    matchers: [{ label: rule, kind: equal, value: web01 }]\n    author: alice\n    reason: planned\n    \
+     starts_at: 2026-06-01T00:00:00Z\n    expires_at: 2026-06-02T00:00:00Z\n";
+
+
+fn silences_line(dir: &Path, text: &str) -> Result<String, TestError> {
+    fs::write(dir.join("acme-silences.yaml"), text)?;
+    fs::write(
+        dir.join("silences.yaml"),
+        format!("tenants:\n  acme: {}\n", dir.join("acme-silences.yaml").display()),
+    )?;
+    Ok(format!("  oncall.silences_file: {}\n", dir.join("silences.yaml").display()))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_binary_serves_oncall_with_its_silence_files() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = silences_line(dir.path(), SILENCE_TEXT)?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "alerts,oncall", &extra)?;
+    tokio::task::block_in_place(|| serve_then_interrupt(&module_file))
+}
+
+
+#[test]
+fn an_invalid_silence_file_fails_the_start_naming_the_file() -> TestResult {
+    let dir = tempdir()?;
+    let extra = silences_line(dir.path(), "silences: nope\n")?;
+    let module_file = write_site(dir.path(), CLOSED_PORT, "", "oncall", &extra)?;
+    refused_with(&run_to_end(&[&module_file])?, "oncall-silences")
+}
