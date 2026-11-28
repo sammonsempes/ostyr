@@ -4,10 +4,11 @@ use crate::run::HuntOutcome;
 use crate::schedule::{RunWindow, ScheduleError};
 use crate::stat_model::finding_of;
 use crate::store::{is_permanent, last_done, record_done, record_finding, refusal_reason, Param, StateError};
-use crate::types::{DueFn, RunFn};
+use crate::types::{DueFn, RunFn, StoppedFn};
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_scope, TenantScope};
 use std::future::Future;
+use std::ops::Not;
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -51,10 +52,17 @@ impl Default for TickLimits {
 }
 
 
-/// The two injected steps: production binds `run_pack` and `schedule::due_runs`; `run` is a trait object so a test can record its calls.
+/// The injected steps: production binds `run_pack`, `schedule::due_runs` and the stop flag; `run` is a trait object so a test can record its calls.
 pub struct Hooks<'run> {
     pub run: &'run mut RunFn<'run>,
     pub due: DueFn,
+    pub stopped: &'run StoppedFn<'run>,
+}
+
+
+/// The `stopped` hook of a caller that never stops.
+pub fn never_stopped() -> bool {
+    false
 }
 
 
@@ -78,6 +86,7 @@ pub enum PackStatus {
     StoreFailed(String),
     FindingStoreFailed(String),
     ScheduleFailed(String),
+    Stopped,
 }
 
 
@@ -107,6 +116,8 @@ pub struct TickReport {
     pub refused_tenants: usize,
     pub findings_failed: usize,
     pub findings_refused: usize,
+    pub stores_failed: usize,
+    pub stopped: usize,
 }
 
 
@@ -194,12 +205,14 @@ pub async fn persist<Executor, Pending>(
     pack: &HuntPack,
     window: &RunWindow,
     outcome: &HuntOutcome,
+    stopped: &StoppedFn<'_>,
 ) -> Result<Persisted, PackStatus>
 where
     Executor: FnMut(&TenantScope, &'static str, Vec<Param>) -> Pending,
     Pending: Future<Output = Result<Vec<i64>, PgError>>,
 {
     let refused = if outcome.finding {
+        stopped().not().then_some(()).ok_or(PackStatus::Stopped)?;
         let (finding_id, matches, baseline) = finding_of(pack, outcome);
         match record_finding(exec, tenant, &finding_id, window, matches, baseline).await {
             Ok(_) => false,
@@ -212,6 +225,7 @@ where
     } else {
         false
     };
+    stopped().not().then_some(()).ok_or(PackStatus::Stopped)?;
     let stored = record_done(exec, tenant, &pack.id, window.end)
         .await
         .map_err(|error| store_failure(tenant, &pack.id, &error))?;
@@ -227,16 +241,19 @@ pub async fn run_window<Executor, Pending>(
     window: &RunWindow,
     now: i64,
     run: &mut RunFn<'_>,
+    stopped: &StoppedFn<'_>,
 ) where
     Executor: FnMut(&TenantScope, &'static str, Vec<Param>) -> Pending,
     Pending: Future<Output = Result<Vec<i64>, PgError>>,
 {
-    if window.end > now {
+    if stopped() {
+        report.status = PackStatus::Stopped;
+    } else if window.end > now {
         report.status = PackStatus::FutureEnd;
     } else {
         report.attempted += 1;
         match run(pack, &report.tenant, window.end) {
-            Ok(outcome) => match persist(exec, &report.tenant, pack, window, &outcome).await {
+            Ok(outcome) => match persist(exec, &report.tenant, pack, window, &outcome, stopped).await {
                 Ok(persisted) => {
                     report.runs.push(RunRecord {
                         end: window.end,
@@ -276,7 +293,9 @@ where
         findings_refused: 0,
         status: PackStatus::Done,
     };
-    if budget == 0 {
+    if (hooks.stopped)() {
+        report.status = PackStatus::Stopped;
+    } else if budget == 0 {
         report.status = PackStatus::Deferred;
     } else {
         match due_windows(exec, tenant, pack, now, limits, hooks.due).await {
@@ -286,7 +305,7 @@ where
                 }
                 for window in windows.iter().take(budget) {
                     if matches!(report.status, PackStatus::Done | PackStatus::Deferred) {
-                        run_window(exec, &mut report, pack, window, now, &mut *hooks.run).await;
+                        run_window(exec, &mut report, pack, window, now, &mut *hooks.run, hooks.stopped).await;
                     }
                 }
             }
@@ -331,15 +350,17 @@ where
                 report.deferred += usize::from(entry.status == PackStatus::Deferred);
                 report.findings_refused += entry.findings_refused;
                 report.findings_failed += usize::from(matches!(entry.status, PackStatus::FindingStoreFailed(_)));
+                report.stores_failed += usize::from(matches!(entry.status, PackStatus::FindingStoreFailed(_) | PackStatus::StoreFailed(_)));
+                report.stopped += usize::from(entry.status == PackStatus::Stopped);
                 report.packs.push(entry);
             } else {
                 report.skipped_osquery += 1;
             }
         }
     }
-    let (packs_seen, deferred, skipped) = (report.packs.len(), report.deferred, report.skipped_osquery);
+    let (seen, late, osq) = (report.packs.len(), report.deferred, report.skipped_osquery);
     let runs: usize = report.packs.iter().map(|entry| entry.runs.len()).sum();
-    let (failed, refused_findings) = (report.findings_failed, report.findings_refused);
-    info!("hunt tick: {packs_seen} packs, {runs} runs, {deferred} deferred, {skipped} osquery skipped, {failed} store failed, {refused_findings} refused");
+    let (failed, refusals, stopped) = (report.stores_failed, report.findings_refused, report.stopped);
+    info!("hunt tick: {seen} packs, {runs} runs, {late} deferred, {osq} skipped, {failed} store failed, {refusals} refused, {stopped} stopped");
     Ok(report)
 }

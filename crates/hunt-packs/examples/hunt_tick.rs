@@ -9,7 +9,7 @@ use hunt_packs::packs::load_packs;
 use hunt_packs::run::{run_pack, RunError};
 use hunt_packs::schedule::due_runs;
 use hunt_packs::store::{Param, MIGRATIONS, MIGRATION_DEADLINE, MIGRATION_NAMESPACE, STATEMENT_DEADLINE};
-use hunt_packs::tick::{tick, Hooks, TickLimits};
+use hunt_packs::tick::{never_stopped, tick, Hooks, TickLimits};
 use metric_alerts::fetch::{agent_for, load_fetch_settings, read_key};
 use std::io::{stderr, stdout, Write};
 use std::path::Path;
@@ -67,6 +67,7 @@ async fn scenario(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut hooks = Hooks {
         run: &mut runner,
         due: due_runs,
+        stopped: &never_stopped,
     };
     let report = tick(tenants, &packs, now, &TickLimits::default(), &mut exec, &mut hooks).await?;
     let mut out = stdout();
