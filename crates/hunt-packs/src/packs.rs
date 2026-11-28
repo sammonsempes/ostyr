@@ -1,4 +1,4 @@
-use crate::error::{shown_id, PackError};
+use crate::error::{shown_id, shown_path, shown_text, PackError};
 use crate::model::{HuntPack, HuntPackFile, LoadedPack, Source};
 use crate::text::valid_text;
 use core_config::parse::{parse_document, read_text};
@@ -122,7 +122,7 @@ pub fn open_regular(path: &Path) -> io::Result<File> {
 
 /// One pack file through the handle that was checked: a symlink, a pipe or a directory is refused.
 pub fn load_file(path: &Path) -> Result<HuntPackFile, PackError> {
-    let file = path.display().to_string();
+    let file = shown_path(path);
     let mut handle = open_regular(path).map_err(|source| core_config::error::ConfigError::Io { file: file.clone(), source })?;
     handle
         .metadata()
@@ -269,9 +269,7 @@ pub fn yaml_path(candidate: io::Result<DirEntry>) -> Result<Option<PathBuf>, Pac
     let (path, file_type) = candidate.and_then(|found| found.file_type().map(|kind| (found.path(), kind)))?;
     (!(file_type.is_symlink() && is_yaml(&path)))
         .then_some(())
-        .ok_or_else(|| PackError::Symlink {
-            file: path.display().to_string(),
-        })?;
+        .ok_or_else(|| PackError::Symlink { file: shown_path(&path) })?;
     Ok((file_type.is_file() && is_yaml(&path)).then_some(path))
 }
 
@@ -282,9 +280,9 @@ pub fn yaml_files(dir: &Path) -> Result<Vec<PathBuf>, PackError> {
         .take(MAX_ENTRIES + 1)
         .map(yaml_path)
         .collect::<Result<Vec<Option<PathBuf>>, PackError>>()?;
-    (entries.len() <= MAX_ENTRIES).then_some(()).ok_or_else(|| PackError::TooManyEntries {
-        dir: dir.display().to_string(),
-    })?;
+    (entries.len() <= MAX_ENTRIES)
+        .then_some(())
+        .ok_or_else(|| PackError::TooManyEntries { dir: shown_path(dir) })?;
     let mut paths: Vec<PathBuf> = entries.into_iter().flatten().collect();
     paths.sort();
     Ok(paths)
@@ -294,7 +292,7 @@ pub fn yaml_files(dir: &Path) -> Result<Vec<PathBuf>, PackError> {
 /// Every pack of every `*.yaml` file of `dir`, each file validated alone, ids unique across files.
 pub fn load_packs(dir: &Path) -> Result<Vec<LoadedPack>, PackError> {
     let loaded = yaml_files(dir)?.iter().try_fold(Vec::new(), |mut loaded, path| {
-        let file = path.display().to_string();
+        let file = shown_path(path);
         loaded.extend(load_file(path)?.packs.into_iter().map(|pack| LoadedPack { file: file.clone(), pack }));
         Ok::<Vec<LoadedPack>, PackError>(loaded)
     })?;
@@ -324,9 +322,9 @@ pub struct PackSet {
 /// The `*.yaml` candidates of `dir` in name order; a symbolic link named `*.yaml` is counted, not fatal.
 pub fn lenient_files(dir: &Path) -> Result<(Vec<PathBuf>, usize), PackError> {
     let listed: Vec<Result<Option<PathBuf>, PackError>> = read_dir(dir)?.take(MAX_ENTRIES + 1).map(yaml_path).collect();
-    (listed.len() <= MAX_ENTRIES).then_some(()).ok_or_else(|| PackError::TooManyEntries {
-        dir: dir.display().to_string(),
-    })?;
+    (listed.len() <= MAX_ENTRIES)
+        .then_some(())
+        .ok_or_else(|| PackError::TooManyEntries { dir: shown_path(dir) })?;
     let refused = listed.iter().filter(|entry| entry.is_err()).count();
     let mut paths: Vec<PathBuf> = listed.into_iter().filter_map(Result::ok).flatten().collect();
     paths.sort();
@@ -343,7 +341,7 @@ pub fn load_packs_partial(dir: &Path) -> Result<PackSet, PackError> {
         refused: listing_refused,
     };
     paths.iter().for_each(|path| {
-        let file = path.display().to_string();
+        let file = shown_path(path);
         match load_file(path) {
             Ok(content) => match content.packs.iter().find(|pack| taken.contains(&pack.id)) {
                 Some(duplicate) => {
@@ -357,7 +355,8 @@ pub fn load_packs_partial(dir: &Path) -> Result<PackSet, PackError> {
                 }),
             },
             Err(error) => {
-                warn!("hunt pack file refused: {error}");
+                let text = shown_text(&error.to_string());
+                warn!("hunt pack file refused: {text}");
                 set.refused += 1;
             }
         }
