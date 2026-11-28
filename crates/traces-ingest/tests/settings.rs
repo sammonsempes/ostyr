@@ -12,7 +12,7 @@ use traces_ingest::settings::{ceiling_limits, load_traces_settings, to_metrics_s
 const CONNECTION: &str = "url: https://ch.example:8443\nuser: ostyr\npassword_file: /nonexistent/pw\ndatabase: ostyr\ntable: trace_spans\n";
 
 
-const FIELD_COUNT: usize = 20;
+const FIELD_COUNT: usize = 22;
 
 
 const LOWERED_SPANS: usize = 10;
@@ -54,6 +54,8 @@ fn fields() -> Vec<(&'static str, u64, u64)> {
         ("max_batch_rows", 1, top.max_batch_rows as u64),
         ("max_batch_bytes", 1, top.max_batch_bytes as u64),
         ("retention_seconds", 1, top.retention_seconds),
+        ("max_spans_per_window", 1, top.max_spans_per_window),
+        ("window_seconds", 1, top.window_seconds),
     ]
 }
 

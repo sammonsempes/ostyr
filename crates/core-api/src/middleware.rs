@@ -31,7 +31,7 @@ use core_auth::webauthn::holds_unknown_role;
 use core_config::reload::{bounded_text, bounded_value};
 use data_encoding::HEXLOWER;
 use http_body_util::LengthLimitError;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -511,6 +511,12 @@ pub fn audit_response(app: &ApiState, template: Exchange, response: Response) ->
 }
 
 
+/// The token digest a sender was admitted under, for the re-check against the live table.
+pub fn admitted_digest(sender: &AdmittedSender) -> &str {
+    sender.digest.expose_secret()
+}
+
+
 /// The digest of the ingest token in `headers`: exactly one `Authorization` header, `Bearer ` and 64 lower-case hex characters, else `None`.
 pub fn sender_digest(headers: &HeaderMap) -> Option<String> {
     let mut values = headers.get_all(AUTHORIZATION).iter();
@@ -579,16 +585,17 @@ pub fn note_sender_refused(app: &ApiState) -> u64 {
 
 /// Admission of an ingest sender on headers only, before any body byte: token (401), media type (415), slots (429).
 pub fn sender_decision(app: &ApiState, headers: &HeaderMap) -> (Decision, Option<AdmittedSender>) {
-    let name = sender_digest(headers).and_then(|digest| app.senders.load().get(&digest).cloned());
-    let actor = name
+    let admitted = sender_digest(headers).and_then(|digest| app.senders.load().get(&digest).cloned().map(|name| (digest, name)));
+    let actor = admitted
         .as_ref()
-        .map_or_else(|| ANONYMOUS_ACTOR.to_owned(), |found| format!("{SENDER_ACTOR_PREFIX}{found}"));
-    let outcome = match name {
+        .map_or_else(|| ANONYMOUS_ACTOR.to_owned(), |(_, found)| format!("{SENDER_ACTOR_PREFIX}{found}"));
+    let outcome = match admitted {
         None => Err(ApiError::Unauthorized),
         Some(_) if !sender_media_ok(headers) => Err(ApiError::UnsupportedMediaType),
-        Some(found) => admit_sender(app, &found)
+        Some((digest, found)) => admit_sender(app, &found)
             .map(|permit| AdmittedSender {
                 name: found,
+                digest: digest.into(),
                 permit: Arc::new(permit),
             })
             .ok_or(ApiError::SenderBusy),

@@ -8,7 +8,7 @@ use axum::http::{Request, Response, StatusCode};
 use axum::routing::post;
 use axum::{Extension, Router};
 use core_api::example::example_document;
-use core_api::middleware::{detaches, note_sender_refused, sender_digest, sender_media_ok};
+use core_api::middleware::{admitted_digest, detaches, note_sender_refused, sender_decision, sender_digest, sender_media_ok};
 use core_api::model::{AdmittedSender, ApiIdentity, ApiState, Requirement, Rule};
 use core_api::routes::{build_router, BODY_LIMIT_BYTES};
 use core_api::state::{build_state_from_files, detached_pool, replace_senders, MAX_TRACE_DECODES, MAX_TRACE_DECODES_PER_SENDER};
@@ -668,5 +668,21 @@ fn a_refusal_warns_at_powers_of_two_without_secrets() -> TestResult {
     let counts: Vec<u64> = (0..REFUSALS).map(|_| note_sender_refused(&fx.state)).collect();
     assert_eq!(counts, (1..=REFUSALS).collect::<Vec<u64>>());
     assert_eq!(fs::read_to_string(&log_path)?.matches(WARNING).count(), WARNINGS_LOGGED);
+    Ok(())
+}
+
+
+#[test]
+fn the_admitted_digest_is_the_one_the_token_was_admitted_under() -> TestResult {
+    let probe = probe();
+    let fx = fixture_over(&probe, |state| state)?;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {}", token_beta()).parse()?);
+    headers.insert("content-type", PROTOBUF.parse()?);
+    let (_, admitted) = sender_decision(&fx.state, &headers);
+    let sender = admitted.ok_or("the sender was not admitted")?;
+    assert_eq!(admitted_digest(&sender), digest_of(&token_beta()));
+    assert_ne!(admitted_digest(&sender), digest_of(&token_alpha()));
+    assert!(!format!("{sender:?}").contains(&digest_of(&token_beta())));
     Ok(())
 }
