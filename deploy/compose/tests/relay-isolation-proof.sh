@@ -56,17 +56,20 @@ report_connect platform "$(address_in platform ostyr_default)" 8443
 report_connect gateway_default_ip "$(address_in gateway ostyr_default)" 7443
 report_connect gateway_default_ip "$(address_in gateway ostyr_default)" 4222
 for gateway_ip in "$(network_gateway ostyr_relay_net)" "$(network_gateway ostyr_relay_edge)" "$(network_gateway ostyr_default)"; do
-    for port in 5432 4222 8443 7443; do
+    for port in 22 5432 4222 8443 7443; do
         report_connect bridge_gateway "$gateway_ip" "$port"
     done
 done
 for host_ip in $(hostname -I); do
-    for port in 5432 4222 8443 9443 7443; do
+    for port in 22 5432 4222 8443 9443 7443; do
         report_connect host_address "$host_ip" "$port"
     done
 done
 report_connect gateway_relay_listener "$(address_in gateway ostyr_relay_net)" 7443
 report_connect gateway_relay_net_ports "$(address_in gateway ostyr_relay_net)" 4222
+printf 'relay_disable_ipv6 %s\n' "$(in_relay cat /proc/sys/net/ipv6/conf/all/disable_ipv6 | tr -d '\n')"
+printf 'relay_ipv6_addresses %s\n' "$(in_relay ip -6 addr show scope global | grep -c inet6 || true)"
+printf 'connect ipv6_loopback [::1]:8443 %s\n' "$(if in_relay nc -6 -z -w "$CONNECT_SECONDS" ::1 8443 >/dev/null 2>&1; then printf reachable; else printf unreachable; fi)"
 printf 'metadata_endpoint %s\n' "$(connect_result 169.254.169.254 80)"
 
 gateway_rss() {

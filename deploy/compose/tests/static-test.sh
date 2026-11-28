@@ -13,7 +13,7 @@ readonly CH_CONFIG_FILE="${STATIC_TEST_CH_CONFIG_FILE:-$COMPOSE_DIR/config/click
 readonly CH_SCHEMA_FILE="${STATIC_TEST_CH_SCHEMA_FILE:-$COMPOSE_DIR/config/clickhouse-schema.sql}"
 readonly CONFIG_DIR="${STATIC_TEST_CONFIG_DIR:-$COMPOSE_DIR/config}"
 readonly PROJECT_DIR="${STATIC_TEST_PROJECT_DIR:-$COMPOSE_DIR}"
-readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password nats_siem_password nats_metrics_password metricalerts_pg_password metricalerts_clickhouse_password ${STATIC_TEST_EXTRA_KEYS:-}"
+readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate relayspool driver driver_opts type device o gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password nats_siem_password nats_metrics_password metricalerts_pg_password metricalerts_clickhouse_password ${STATIC_TEST_EXTRA_KEYS:-}"
 readonly FLOW_KEYS="cap_drop cap_add security_opt secrets command test"
 readonly BLOCK_KEYS="ports volumes services networks sysctls"
 failures=0
@@ -81,12 +81,16 @@ named_service() {
 }
 
 consumer_is_hardened() {
-    local name="$1" uid="$2" secrets="$3" command="$4" state="$5" block
+    local name="$1" uid="$2" secrets="$3" command="$4" state="$5" extra="${6:-}" block volumes
     block="$(named_service "$name")"
+    volumes="      - ./config:/etc/ostyr:ro"$'\n'"      - $state"
+    if [[ -n "$extra" ]]; then
+        volumes+=$'\n'"      - $extra"
+    fi
     grep -qx '    read_only: true' <<<"$block" && grep -qx '    cap_drop: \[ALL\]' <<<"$block" && grep -qF 'no-new-privileges:true' <<<"$block" \
         && grep -qx "    user: $uid:$uid" <<<"$block" && grep -qxF "    secrets: [$secrets]" <<<"$block" \
         && grep -qxF "    command: [$command]" <<<"$block" && grep -qx '    image: ostyr-platform:local' <<<"$block" \
-        && [[ "$(service_items "$name" volumes)" == '      - ./config:/etc/ostyr:ro'$'\n'"      - $state" ]] \
+        && [[ "$(service_items "$name" volumes)" == "$volumes" ]] \
         && ! grep -q -e '^    ports:' -e 'cap_add' -e 'network_mode' -e 'store_key' -e 'api_tls' -e 'gateway_tls' -e 'nats_conf' -e 'nats_admin' -e 'nats_gateway' <<<"$block"
 }
 
@@ -97,7 +101,7 @@ siem_is_hardened() {
 
 metrics_is_hardened() {
     consumer_is_hardened metrics 65528 'pg_ca, clickhouse_metrics_password, nats_metrics_password' '"/usr/local/bin/ostyr-metrics-ingest", "/etc/ostyr/metrics-ingest.yaml"' \
-        metricsstate:/var/lib/ostyr-metrics \
+        metricsstate:/var/lib/ostyr-metrics relayspool:/var/lib/ostyr-relay-spool:ro \
         && ! named_service metrics | grep -q -e clickhouse_ingest -e nats_siem -e metricalerts -e pg_service_password -e clickhouse_users -e clickhouse_schema
 }
 
@@ -112,8 +116,23 @@ ingest_files_use_only_their_secrets() {
         && ! grep -h -o '/run/secrets/[a-z_.]*' "$CONFIG_DIR/metrics-ingest.yaml" | grep -v -x -e /run/secrets/pg_ca -e /run/secrets/clickhouse_metrics_password -e /run/secrets/nats_metrics_password \
         && ! grep -h -o '/run/secrets/[a-z_.]*' "$CONFIG_DIR"/metric-alerts*.yaml | grep -v -x -e /run/secrets/pg_ca -e /run/secrets/metricalerts_pg_password -e /run/secrets/metricalerts_clickhouse_password \
         && ! grep -h -o '/var/lib/[a-z-]*' "$CONFIG_DIR/siem-ingest.yaml" | grep -v -x /var/lib/ostyr-siem \
-        && ! grep -h -o '/var/lib/[a-z-]*' "$CONFIG_DIR/metrics-ingest.yaml" | grep -v -x /var/lib/ostyr-metrics \
+        && ! grep -h -o '/var/lib/[a-z-]*' "$CONFIG_DIR/metrics-ingest.yaml" | grep -v -x -e /var/lib/ostyr-metrics -e /var/lib/ostyr-relay-spool \
         && ! grep -h -o '/var/lib/[a-z-]*' "$CONFIG_DIR"/metric-alerts*.yaml | grep -v -x /var/lib/ostyr-metric-alerts
+}
+
+relay_spool_definition() {
+    sed -n '/^  relayspool:$/,/^  chdata:/p' "$COMPOSE_FILE"
+}
+
+relay_spool_is_capped_and_agrees() {
+    [[ "$(relay_spool_definition | grep -c 'o: size=1m,uid=65531,mode=0755,nosuid,nodev,noexec$')" -eq 1 \
+        && "$(relay_spool_definition | grep -c -e 'type: tmpfs' -e 'device: tmpfs')" -eq 2 \
+        && "$(grep -c 'relayspool' "$COMPOSE_FILE")" -eq 3 \
+        && "$(service_items relay volumes | grep -c 'relayspool:/var/lib/ostyr-relay-spool$')" -eq 1 \
+        && "$(service_items metrics volumes | grep -c 'relayspool:/var/lib/ostyr-relay-spool:ro$')" -eq 1 ]] \
+        && grep -qx 'spool_dir: /var/lib/ostyr-relay-spool' "$CONFIG_DIR/relay/relay.yaml" && grep -qx '  dir: /var/lib/ostyr-relay-spool' "$CONFIG_DIR/metrics-ingest.yaml" \
+        && [[ "$(sed -n 's/^relay_name: //p' "$CONFIG_DIR/relay/relay.yaml")" == "$(sed -n 's/^  relay_name: //p' "$CONFIG_DIR/metrics-ingest.yaml")" ]] \
+        && grep -qx 'relay_name: edge' "$CONFIG_DIR/relay/relay.yaml"
 }
 
 ingest_files_use_their_own_clickhouse_user() {
@@ -348,7 +367,7 @@ nats_volume_items() {
 agent_path_mounts_only_its_volumes() {
     [[ "$(nats_volume_items)" == '      - natsdata:/data' \
         && "$(gateway_volume_items)" == '      - ./config:/etc/ostyr:ro'$'\n''      - gatewaystate:/var/lib/ostyr-gateway' \
-        && "$(relay_volume_items)" == '      - ./config/relay:/etc/ostyr/relay:ro'$'\n''      - relaystate:/var/lib/ostyr-relay' ]]
+        && "$(relay_volume_items)" == '      - ./config/relay:/etc/ostyr/relay:ro'$'\n''      - relaystate:/var/lib/ostyr-relay'$'\n''      - relayspool:/var/lib/ostyr-relay-spool' ]]
 }
 
 only_the_relay_publishes_the_agent_port() {
@@ -557,7 +576,7 @@ every_service_mounts_only_its_volumes() {
         && "$(service_items platform volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - state:/var/lib/ostyr' ]] && web_mounts_only_settings_and_state \
         && playbooks_mounts_only_settings_and_its_state && agent_path_mounts_only_its_volumes && clickhouse_mounts_only_its_volumes \
         && [[ "$(service_items siem volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - siemstate:/var/lib/ostyr-siem' ]] \
-        && [[ "$(service_items metrics volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - metricsstate:/var/lib/ostyr-metrics' ]] \
+        && [[ "$(service_items metrics volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - metricsstate:/var/lib/ostyr-metrics'$'\n''      - relayspool:/var/lib/ostyr-relay-spool:ro' ]] \
         && [[ "$(service_items metricalerts volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - alertsstate:/var/lib/ostyr-metric-alerts' ]]
 }
 
@@ -579,7 +598,7 @@ only_postgres_adds_capabilities_listed() {
 
 definitions_are_pinned() {
     local expected
-    expected="$(printf '%s\n' 'volumes:' '  pgdata: {}' '  state: {}' '  webstate: {}' '  playbooksstate: {}' '  natsdata: {}' '  gatewaystate: {}' '  relaystate: {}' '  chdata: {}' '  siemstate: {}' '  metricsstate: {}' '  alertsstate: {}' 'secrets:' \
+    expected="$(printf '%s\n' 'volumes:' '  pgdata: {}' '  state: {}' '  webstate: {}' '  playbooksstate: {}' '  natsdata: {}' '  gatewaystate: {}' '  relaystate: {}' '  relayspool:' '    driver: local' '    driver_opts:' '      type: tmpfs' '      device: tmpfs' '      o: size=1m,uid=65531,mode=0755,nosuid,nodev,noexec' '  chdata: {}' '  siemstate: {}' '  metricsstate: {}' '  alertsstate: {}' 'secrets:' \
         '  pg_password:' '    file: ./secrets/pg_password' '  pg_service_password:' '    file: ./secrets/pg_service_password' \
         '  pg_server_key:' '    file: ./secrets/pg_server.key' '  pg_server_cert:' '    file: ./secrets/pg_server.crt' \
         '  pg_ca:' '    file: ./secrets/ca.crt' '  playbooks_pg_password:' '    file: ./secrets/playbooks_pg_password' '  api_tls_key:' '    file: ./secrets/api_tls.key' '  api_tls_cert:' '    file: ./secrets/api_tls.crt' \
@@ -730,7 +749,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/lab-accounts.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/lab-accounts.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/mutation-test.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -775,6 +794,7 @@ expect "the siem service is hardened, runs as 65529 and holds only the CA and it
 expect "the metrics service is hardened, runs as 65528 and holds only the CA and its two passwords" metrics_is_hardened
 expect "the metricalerts service is hardened, runs as 65527 and holds only the CA and its two password copies" metricalerts_is_hardened
 expect "the ingest settings files name only their own secrets and state directory" ingest_files_use_only_their_secrets
+expect "the relay spool is a kernel-capped tmpfs, read-write for the relay only, read-only for metrics, and both settings files agree on its directory and the relay name" relay_spool_is_capped_and_agrees
 expect "the ingest settings files name their own ClickHouse and NATS users" ingest_files_use_their_own_clickhouse_user
 expect "the NATS consumer accounts are scoped to one durable each and have no create or purge subject" nats_consumer_accounts_are_scoped
 expect "the nats.conf written by the real init.sh equals the committed golden file" nats_conf_matches_golden
