@@ -50,6 +50,10 @@ readonly SKIPS=(
     "sys-windows|a_breakaway_from_inside_the_session_is_refused|Wine's pseudo-console delivers no output"
     "sys-windows|the_shell_does_not_inherit_a_handle_of_its_parent|Wine's pseudo-console delivers no output"
     "sys-windows|a_resize_flood_against_a_stalled_console_cannot_hang_the_close|Wine lacks ResizePseudoConsole (E_NOTIMPL)"
+    "sys-windows|the_filter_manager_lists_loaded_minifilters_with_altitudes_and_their_instances|Wine aborts on the unimplemented fltlib.dll FilterInstanceFindFirst"
+    "sys-windows|a_filter_that_is_not_loaded_is_named_and_a_bad_name_is_refused|Wine aborts on the unimplemented fltlib.dll FilterInstanceFindFirst"
+    "sys-windows|the_system_volume_is_a_fixed_volume_with_a_drive_letter_and_a_device|Wine has no C: volume GUID mount"
+    "sys-windows|a_registry_key_is_read_consistently_with_types_subkeys_and_owner|Wine has no EventLog service key with a Windows owner and ACL"
     "sys-windows|sizes_and_inputs_outside_the_bounds_are_refused_by_name|Wine lacks ResizePseudoConsole (E_NOTIMPL)"
 )
 

@@ -49,20 +49,25 @@ fn an_unsigned_executable_is_refused_by_name() -> TestResult {
 }
 
 
+const SHARING_VIOLATION: i32 = 32;
+
+
 #[test]
 fn a_held_file_cannot_be_written_or_deleted_by_another_open() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("held.exe");
     std::fs::write(&path, b"MZ")?;
     let held = open_for_verification(&path)?;
-    assert!(OpenOptions::new().write(true).open(&path).is_err());
-    assert!(OpenOptions::new()
-        .append(true)
-        .open(&path)
-        .and_then(|mut file| file.write_all(b"x"))
-        .is_err());
-    assert!(std::fs::remove_file(&path).is_err());
-    assert!(std::fs::rename(&path, directory.path().join("moved.exe")).is_err());
+    let violation = Some(SHARING_VIOLATION);
+    assert_eq!(
+        OpenOptions::new().write(true).open(&path).err().and_then(|error| error.raw_os_error()),
+        violation
+    );
+    let appended = OpenOptions::new().append(true).open(&path).and_then(|mut file| file.write_all(b"x"));
+    assert_eq!(appended.err().and_then(|error| error.raw_os_error()), violation);
+    assert_eq!(std::fs::remove_file(&path).err().and_then(|error| error.raw_os_error()), violation);
+    let renamed = std::fs::rename(&path, directory.path().join("moved.exe"));
+    assert_eq!(renamed.err().and_then(|error| error.raw_os_error()), violation);
     drop(held);
     Ok(())
 }

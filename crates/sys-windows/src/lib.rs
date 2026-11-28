@@ -1,4 +1,5 @@
 pub mod console;
+pub mod deadline;
 pub mod descriptor;
 pub mod job_command;
 pub mod job_output;
@@ -9,6 +10,9 @@ pub mod pe_version;
 pub mod session;
 pub mod signature;
 pub mod signer;
+pub mod sysmon_layout;
+pub mod sysmon_native;
+pub mod sysmon_read;
 pub mod test_probes;
 pub mod types;
 pub mod walk;

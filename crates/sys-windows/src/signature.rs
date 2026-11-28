@@ -1,5 +1,5 @@
 #![cfg(windows)]
-use crate::signer::{finish, read_whole, rewind, run_with_deadline, trust_status, CHAIN_REVOCATION_STATUS_UNKNOWN, MICROSOFT_ROOTS};
+use crate::signer::{finish, read_whole, run_with_deadline, trust_status, CHAIN_REVOCATION_STATUS_UNKNOWN, MICROSOFT_ROOTS};
 use crate::types::{SignatureError, SignatureOutcome, SignerChain, VerificationFile};
 use std::ffi::c_void;
 use std::fs::File;
@@ -132,13 +132,13 @@ fn trust_status_has_chain(code: u32) -> bool {
 
 /// Judges the open file: embedded Authenticode signature, primary signer chain ending in a pinned Microsoft root, leaf subject and code signing, and the PE version resource of the bytes the digest covers; a hung check is `Timeout`.
 pub fn verify_signed_file(file: &VerificationFile, deadline: Duration) -> Result<SignatureOutcome, SignatureError> {
-    let bytes = read_whole(file)?;
     let worker_handle = file.0.try_clone().map_err(|error| SignatureError::Read { kind: error.kind() })?;
     run_with_deadline(
         deadline,
         Box::new(move || {
-            rewind(&mut &worker_handle)?;
-            let (code, chain) = wintrust(&worker_handle)?;
+            let held = VerificationFile(worker_handle);
+            let bytes = read_whole(&held)?;
+            let (code, chain) = wintrust(&held.0)?;
             finish(trust_status(code), &bytes, chain, &MICROSOFT_ROOTS)
         }),
     )
