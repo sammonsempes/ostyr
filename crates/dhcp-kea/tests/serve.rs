@@ -9,21 +9,24 @@ use alerts::error::StoreError;
 use alerts::id::alert_id;
 use alerts::store::INSERT_SQL;
 use alerts::types::RowFuture;
-use core_audit::log::open_file_log;
-use core_config::reload::{reload, ReloadOutcome};
+use core_audit::log::{append_declared, open_file_log};
+use core_config::reload::{current_config, reload, ReloadEngine, ReloadOutcome, RELOAD_DECLARED_KEYS};
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_scope, TenantScope};
+use core_pg::settings::load_settings as load_pg_settings;
 use dhcp_kea::alerting::{path_digest, RoundKey, ALERTED_SQL, DROPPED_RULE_ID, UNKNOWN_RULE_ID};
 use dhcp_kea::cursor::{READ_SQL as CURSOR_READ_SQL, WRITE_SQL as CURSOR_WRITE_SQL};
-use dhcp_kea::error::{KeaError, RoundError};
+use dhcp_kea::error::{KeaError, RoundError, ServeError};
 use dhcp_kea::follow::Limits;
 use dhcp_kea::history::STORE_SQL;
 use dhcp_kea::serve::{
-    collect, known_state, load_known, load_settings, log_round, open_known, open_service_settings_from, parse_known, pause, pause_or_stop,
-    reload_audit, round_key, run, run_round, start, start_only_changed, start_with, termination, validate_settings, Follower, KnownDevices,
-    RoundReport, ServiceSettings, MAX_KNOWN_BYTES, MAX_KNOWN_MACS,
+    announce, collect, exit_code, known_state, load_known, load_settings, log_round, micros_since_epoch, open_known, open_service_settings_from,
+    open_sources, parse_known, pause, pause_or_stop, reload_audit, round_key, run, run_round, serve, start, start_only_changed, start_with,
+    stop_asked, termination, validate_settings, Follower, KnownDevices, RoundReport, ServiceSettings, Stop, MAX_KNOWN_BYTES, MAX_KNOWN_MACS,
+    MAX_ROUNDS,
 };
-use dhcp_kea::types::InterruptWait;
+use dhcp_kea::signals::{early_reloads, stop_all, stop_sources, watch_stopper, Reloaders};
+use dhcp_kea::types::{InterruptWait, Stopper};
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
 use pg_fake::types::Handler;
@@ -31,16 +34,19 @@ use rcgen::SanType;
 use std::collections::BTreeSet;
 use std::fs;
 use std::future::{pending, ready, Future};
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Child, Command, Output, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, Command, ExitCode, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
+use tokio::signal::unix::{signal, SignalKind};
+use tokio::sync::oneshot;
+use tracing::Dispatch;
 use types::TestResult;
 
 
@@ -462,10 +468,12 @@ async fn start_returns_after_its_rounds_and_when_the_interrupt_arrives_or_fails(
     let dir = tempdir()?;
     let (fake, ca_pem) = fake_with(answering()).await?;
     let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
-    start_with(&settings_file, THREE, never(), no_wait).await?;
-    start(&settings_file, usize::MAX, Box::pin(ready(Ok(())))).await?;
+    start(&settings_file, usize::MAX, Box::pin(ready(Ok(()))), early_reloads()?).await?;
     let failing: InterruptWait = Box::pin(ready(Err(io::Error::other("no signal"))));
-    let error = start(&settings_file, usize::MAX, failing).await.err().ok_or("expected an error")?;
+    let error = start(&settings_file, usize::MAX, failing, early_reloads()?)
+        .await
+        .err()
+        .ok_or("expected an error")?;
     assert!(error.to_string().contains("no signal"));
     Ok(())
 }
@@ -473,14 +481,18 @@ async fn start_returns_after_its_rounds_and_when_the_interrupt_arrives_or_fails(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_refuses_a_bad_argument_list_and_a_second_global_subscriber() -> TestResult {
-    let error = run(&[], never()).await.err().ok_or("expected an error")?;
+    let error = run(&[], never(), early_reloads()?).await.err().ok_or("expected an error")?;
     assert!(error.to_string().contains("usage"));
+    assert!(matches!(error, ServeError::Usage));
     let dir = tempdir()?;
     let (fake, ca_pem) = fake_with(answering()).await?;
     let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
     let arguments = [settings_file.display().to_string()];
-    run(&arguments, Box::pin(ready(Ok(())))).await?;
-    let second = run(&arguments, Box::pin(ready(Ok(())))).await.err().ok_or("expected an error")?;
+    run(&arguments, Box::pin(ready(Ok(()))), early_reloads()?).await?;
+    let second = run(&arguments, Box::pin(ready(Ok(()))), early_reloads()?)
+        .await
+        .err()
+        .ok_or("expected an error")?;
     assert!(!second.to_string().is_empty());
     Ok(())
 }
@@ -565,7 +577,7 @@ fn the_settings_engine_applies_live_values_and_refuses_start_only_changes() -> T
     let file = dir.path().join("dhcp.yaml");
     fs::write(&file, settings_text(dir.path(), MIN_INTERVAL))?;
     let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
-    let engine = open_service_settings_from(&file, load_settings(&file)?, reload_audit(&log))?;
+    let engine = open_service_settings_from(&file, load_settings(&file)?, reload_audit(&log, &running()))?;
     fs::write(&file, settings_text(dir.path(), CHANGED_INTERVAL))?;
     assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
     fs::write(&file, settings_text(dir.path(), CHANGED_INTERVAL).replace("acme", "other"))?;
@@ -639,7 +651,7 @@ fn the_known_engine_reloads_audits_and_keeps_the_old_list_on_a_bad_file() -> Tes
     let file = dir.path().join("known.txt");
     fs::write(&file, "aa:bb:cc:dd:ee:01\n")?;
     let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
-    let engine = open_known(&file, reload_audit(&log))?;
+    let engine = open_known(&file, reload_audit(&log, &running()))?;
     assert_eq!(known_state(&load_known(&file)?).len(), 1);
     fs::write(&file, "aa:bb:cc:dd:ee:01\naa:bb:cc:dd:ee:02\n")?;
     assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
@@ -648,7 +660,7 @@ fn the_known_engine_reloads_audits_and_keeps_the_old_list_on_a_bad_file() -> Tes
     assert_eq!(core_config::reload::current_config(&engine).macs.len(), TWO);
     let text = fs::read_to_string(dir.path().join("audit.log"))?;
     assert!(text.lines().all(|line| line.contains("\"tenant\":\"all\"")), "{text}");
-    assert!(open_known(&dir.path().join("a:b.txt"), reload_audit(&log)).is_err());
+    assert!(open_known(&dir.path().join("a:b.txt"), reload_audit(&log, &running())).is_err());
     Ok(())
 }
 
@@ -945,7 +957,7 @@ async fn an_interrupt_during_a_round_lets_it_finish_before_serve_returns() -> Te
         release_sender.send(())?;
         Ok::<bool, Box<dyn std::error::Error>>(polled)
     };
-    let (served, released) = tokio::join!(start_with(&settings_file, usize::MAX, interrupt, forever), driver);
+    let (served, released) = tokio::join!(start_with(&settings_file, usize::MAX, interrupt, forever, early_reloads()?), driver);
     served?;
     assert!(released?, "the interrupt was never consumed");
     let statements = statements_so_far(&mut fake);
@@ -968,17 +980,28 @@ async fn futures_poll_until(flag: &AtomicBool) -> bool {
 
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_round_still_held_at_the_shutdown_grace_is_cut_and_serve_returns() -> TestResult {
+async fn a_round_is_never_cut_whatever_the_pause_function_resolves_to() -> TestResult {
     let dir = tempdir()?;
     let (entered_sender, entered_receiver) = channel();
     let (release_sender, release_receiver) = channel();
     let (mut fake, ca_pem) = fake_with(gated(entered_sender, release_receiver)).await?;
     let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
-    let interrupt = interrupt_when_entered(entered_receiver, Arc::new(AtomicBool::new(false)));
-    start_with(&settings_file, usize::MAX, interrupt, no_wait).await?;
-    drop(release_sender);
+    let seen = Arc::new(AtomicBool::new(false));
+    let interrupt = interrupt_when_entered(entered_receiver, Arc::clone(&seen));
+    let driver = async {
+        let polled = futures_poll_until(&seen).await;
+        tokio::time::sleep(POLL_STEP).await;
+        release_sender.send(())?;
+        Ok::<bool, Box<dyn std::error::Error>>(polled)
+    };
+    let (served, released) = tokio::join!(start_with(&settings_file, usize::MAX, interrupt, no_wait, early_reloads()?), driver);
+    served?;
+    assert!(released?);
     let statements = statements_so_far(&mut fake);
-    assert!(statements.iter().all(|sql| !sql.contains("INSERT INTO alerts")), "{statements:?}");
+    assert!(
+        statements.iter().any(|sql| sql.contains("INSERT INTO alerts")),
+        "the round was cut: {statements:?}"
+    );
     Ok(())
 }
 
@@ -1149,6 +1172,8 @@ async fn a_round_that_drops_macs_raises_its_own_loss_alert_and_a_delay_raises_no
     assert_eq!(distinct.len(), LOSS_ROUNDS);
     let by_id: Vec<bool> = ids.iter().zip(&losses).map(|(id, param)| param.contains(id.as_str())).collect();
     assert_eq!(by_id, [true, true, true], "{losses:?}");
+    let leases_file = path.display().to_string();
+    assert!(losses.iter().all(|param| param.contains(&leases_file)), "{losses:?}");
     let counts: Vec<bool> = EXPECTED_LOSSES
         .iter()
         .zip(&losses)
@@ -1215,6 +1240,7 @@ async fn two_processes_of_one_tenant_and_a_clock_step_never_share_a_loss_alert_i
     let moved_path = other.path().join("kea-leases4.csv");
     let make = |path: &Path, begin: u64| RoundKey {
         path_digest: path_digest(path),
+        lease_file: path.display().to_string(),
         started_micros: begin,
         round: 0,
     };
@@ -1276,5 +1302,526 @@ async fn a_loss_alert_the_insert_did_not_store_is_not_counted() -> TestResult {
     let report = run_round(&exec, &scope, &known_of(&[]), &mut follower, (&path, &Limits::default(), NOW)).await?;
     assert_eq!((report.alerts, report.loss_alerts), (FRESH_IN_CHUNK, 0));
     assert_eq!(loss_inserts(&store)?.len(), 1);
+    Ok(())
+}
+
+
+static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
+
+
+const NOT_DONE_YET: Duration = Duration::from_millis(200);
+
+
+const ROUND_CAP_LINE: &str = "round cap of 3 rounds";
+
+
+const LONG_PATH_CHARS: usize = 1_000;
+
+
+const MAX_KEY_PATH_CHARS: usize = 400;
+
+
+const ESCAPE: char = '\u{1b}';
+
+
+const EXIT_THREE: u8 = 3;
+
+
+const ROUND_CAP: usize = 10_000_000;
+
+
+fn capture_dispatch() -> Result<(Arc<std::fs::File>, Dispatch), Box<dyn std::error::Error>> {
+    LazyLock::force(&ANCHOR);
+    let capture = Arc::new(tempfile::tempfile()?);
+    let writer = Arc::clone(&capture);
+    let dispatch = Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || Arc::clone(&writer))
+            .finish(),
+    );
+    Ok((capture, dispatch))
+}
+
+
+fn captured_text(capture: &Arc<std::fs::File>) -> Result<String, Box<dyn std::error::Error>> {
+    let mut found = String::new();
+    let mut file: &std::fs::File = capture;
+    file.seek(SeekFrom::Start(0))?;
+    file.read_to_string(&mut found)?;
+    Ok(found)
+}
+
+
+fn gated_on(needle: &'static str, entered: Sender<()>, release: Receiver<()>, resumed: Arc<AtomicBool>) -> Handler {
+    let held = Mutex::new(release);
+    let first = AtomicBool::new(true);
+    let inner = answering();
+    Arc::new(move |sql| {
+        if sql.contains(needle) && first.swap(false, Ordering::SeqCst) {
+            if entered.send(()).is_err() {
+                tracing::warn!("nobody waits for the statement");
+            }
+            if let Ok(receiver) = held.lock() {
+                if let Err(error) = receiver.recv_timeout(HANG_GUARD) {
+                    tracing::warn!(%error, "the statement was not released");
+                }
+            }
+            resumed.store(true, Ordering::SeqCst);
+        }
+        inner(sql)
+    })
+}
+
+
+fn running() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
+}
+
+
+struct Engines {
+    settings: Arc<ReloadEngine<ServiceSettings>>,
+    known: Arc<ReloadEngine<KnownDevices>>,
+}
+
+
+fn engines_for(settings_file: &Path, stopping: &Arc<AtomicBool>) -> Result<Engines, Box<dyn std::error::Error>> {
+    let baseline = load_settings(settings_file)?;
+    let log = Arc::new(open_file_log(&baseline.audit_file)?);
+    let settings_engine = open_service_settings_from(settings_file, baseline, reload_audit(&log, stopping))?;
+    let start = current_config(&settings_engine);
+    let known_engine = open_known(&start.known_file, reload_audit(&log, stopping))?;
+    Ok(Engines {
+        settings: Arc::new(settings_engine),
+        known: Arc::new(known_engine),
+    })
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reaching_the_round_cap_is_a_named_error_and_a_non_zero_exit() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(answering()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let error = start_with(&settings_file, THREE, never(), no_wait, early_reloads()?)
+        .await
+        .err()
+        .ok_or("the cap was not reported")?;
+    assert!(matches!(error, ServeError::RoundCap { rounds: THREE }), "{error}");
+    assert!(error.to_string().contains(ROUND_CAP_LINE), "{error}");
+    let code = |result: &Result<(), ServeError>| format!("{:?}", exit_code(result));
+    assert_eq!(code(&Err(error)), format!("{:?}", ExitCode::from(EXIT_THREE)));
+    assert_eq!(code(&Ok(())), format!("{:?}", ExitCode::SUCCESS));
+    assert_eq!(code(&Err(ServeError::Usage)), format!("{:?}", ExitCode::FAILURE));
+    assert_eq!(MAX_ROUNDS, ROUND_CAP);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_the_migrations_ends_the_start_with_no_alert_written() -> TestResult {
+    let dir = tempdir()?;
+    let (entered_sender, entered_receiver) = channel();
+    let (release_sender, release_receiver) = channel();
+    let resumed = Arc::new(AtomicBool::new(false));
+    let handler = gated_on("schema_migrations", entered_sender, release_receiver, Arc::clone(&resumed));
+    let (mut fake, ca_pem) = fake_with(handler).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let interrupt = interrupt_when_entered(entered_receiver, Arc::new(AtomicBool::new(false)));
+    let result = start_with(&settings_file, usize::MAX, interrupt, forever, early_reloads()?).await;
+    assert!(!resumed.load(Ordering::SeqCst), "the start waited for the migration lock");
+    release_sender.send(())?;
+    result?;
+    let statements = statements_so_far(&mut fake);
+    assert!(
+        statements
+            .iter()
+            .all(|sql| !sql.contains("dhcp_history_store") && !sql.contains("INSERT INTO alerts")),
+        "{statements:?}"
+    );
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_asked_before_the_first_round_skips_it_and_writes_nothing() -> TestResult {
+    let dir = tempdir()?;
+    let (mut fake, ca_pem) = fake_with(answering()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let mut sources = Reloaders::default();
+    let Engines {
+        settings: settings_engine,
+        known: known_engine,
+    } = engines_for(&settings_file, &sources.stopping)?;
+    let pg = load_pg_settings(&dir.path().join("pg.yaml"))?;
+    let scope = tenant_scope("acme")?;
+    let limits = Limits::default();
+    let (capture, dispatch) = capture_dispatch()?;
+    let guard = tracing::dispatcher::set_default(&dispatch);
+    let stop = serve(
+        usize::MAX,
+        (&settings_engine, &known_engine),
+        (&pg, &scope, &limits),
+        (forever, Box::pin(ready(Ok(())))),
+        &mut sources,
+    )
+    .await?;
+    drop(guard);
+    assert_eq!(stop, Stop::Interrupted);
+    let logged = captured_text(&capture)?;
+    assert!(logged.contains("stop asked before the first round, no round runs"), "{logged}");
+    let statements = statements_so_far(&mut fake);
+    assert!(statements.is_empty(), "{statements:?}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn stop_asked_answers_at_once_and_passes_a_signal_error_on() -> TestResult {
+    let mut stop: InterruptWait = Box::pin(ready(Ok(())));
+    assert!(matches!(stop_asked(&mut stop).await, Some(Ok(()))));
+    let mut quiet = never();
+    assert!(stop_asked(&mut quiet).await.is_none());
+    let mut broken: InterruptWait = Box::pin(ready(Err(io::Error::other("no signal"))));
+    assert!(matches!(stop_asked(&mut broken).await, Some(Err(_))));
+    Ok(())
+}
+
+
+fn serve_once_stopped(engines: Engines, pg_path: &Path) -> TestResult {
+    let Engines {
+        settings: settings_engine,
+        known: known_engine,
+    } = engines;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let pg = load_pg_settings(pg_path)?;
+    let scope = tenant_scope("acme")?;
+    let limits = Limits::default();
+    let mut sources = Reloaders::default();
+    let stop = runtime.block_on(serve(
+        usize::MAX,
+        (&settings_engine, &known_engine),
+        (&pg, &scope, &limits),
+        (forever, Box::pin(ready(Ok(())))),
+        &mut sources,
+    ))?;
+    assert_eq!(stop, Stop::Interrupted);
+    Ok(())
+}
+
+
+fn serve_with_gate_held(settings_file: &Path, pg_file: &Path, hold_known: bool) -> TestResult {
+    let Engines {
+        settings: settings_engine,
+        known: known_engine,
+    } = engines_for(settings_file, &running())?;
+    let settings_held = Arc::clone(&settings_engine);
+    let known_held = Arc::clone(&known_engine);
+    let known_guard = hold_known.then(|| known_held.gate.lock()).transpose().map_err(|_poisoned| "poisoned")?;
+    let settings_guard = (!hold_known)
+        .then(|| settings_held.gate.lock())
+        .transpose()
+        .map_err(|_poisoned| "poisoned")?;
+    let pg_path = pg_file.to_path_buf();
+    let (done_sender, done_receiver) = channel();
+    let serving = std::thread::spawn(move || {
+        let outcome = serve_once_stopped(
+            Engines {
+                settings: settings_engine,
+                known: known_engine,
+            },
+            &pg_path,
+        )
+        .map_err(|error| error.to_string());
+        done_sender.send(outcome)
+    });
+    assert!(
+        done_receiver.recv_timeout(NOT_DONE_YET).is_err(),
+        "serve returned while a reload held a gate"
+    );
+    drop((known_guard, settings_guard));
+    done_receiver.recv_timeout(HANG_GUARD)??;
+    serving.join().map_err(|_panic| "the serve thread panicked")??;
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serve_waits_for_a_reload_in_flight_on_either_engine_before_it_returns() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(answering()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let pg_file = dir.path().join("pg.yaml");
+    tokio::task::block_in_place(|| serve_with_gate_held(&settings_file, &pg_file, false))?;
+    tokio::task::block_in_place(|| serve_with_gate_held(&settings_file, &pg_file, true))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_interrupt_stops_the_reload_sources_while_the_round_is_still_in_flight() -> TestResult {
+    let dir = tempdir()?;
+    let (entered_sender, entered_receiver) = channel();
+    let (release_sender, release_receiver) = channel();
+    let resumed = Arc::new(AtomicBool::new(false));
+    let handler = gated_on("FROM dhcp_history_store(", entered_sender, release_receiver, Arc::clone(&resumed));
+    let (mut fake, ca_pem) = fake_with(handler).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let mut sources = Reloaders::default();
+    let Engines {
+        settings: settings_engine,
+        known: known_engine,
+    } = engines_for(&settings_file, &sources.stopping)?;
+    let start = current_config(&settings_engine);
+    open_sources(
+        &mut sources,
+        early_reloads()?,
+        (&settings_engine, &known_engine),
+        (&settings_file, &start.known_file),
+    )?;
+    let (stopped_sender, stopped_receiver) = channel();
+    let marker: Stopper = Box::new(move || stopped_sender.send(()).is_ok());
+    sources.stoppers.push(marker);
+    let pg = load_pg_settings(&dir.path().join("pg.yaml"))?;
+    let scope = tenant_scope("acme")?;
+    let limits = Limits::default();
+    let interrupt = interrupt_when_entered(entered_receiver, Arc::new(AtomicBool::new(false)));
+    let driver = async {
+        let reached = tokio::task::spawn_blocking(move || stopped_receiver.recv_timeout(HANG_GUARD)).await?;
+        reached?;
+        let still_held = !resumed.load(Ordering::SeqCst);
+        release_sender.send(())?;
+        Ok::<bool, Box<dyn std::error::Error>>(still_held)
+    };
+    let (stop, still_held) = tokio::join!(
+        serve(
+            usize::MAX,
+            (&settings_engine, &known_engine),
+            (&pg, &scope, &limits),
+            (forever, interrupt),
+            &mut sources
+        ),
+        driver
+    );
+    assert_eq!(stop?, Stop::Interrupted);
+    assert!(still_held?, "the sources were stopped only after the round ended");
+    let statements = statements_so_far(&mut fake);
+    assert!(statements.iter().any(|sql| sql.contains("INSERT INTO alerts")), "{statements:?}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn stop_sources_runs_every_stopper_once_and_reports_an_unclean_one() -> TestResult {
+    let ran = Arc::new(AtomicUsize::new(0));
+    let make = |clean: bool| -> Stopper {
+        let counter = Arc::clone(&ran);
+        Box::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            clean
+        })
+    };
+    let mut sources = Reloaders::default();
+    sources.stoppers.extend([make(true), make(false), make(true)]);
+    assert!(!stop_sources(&mut sources).await?);
+    assert_eq!(ran.load(Ordering::SeqCst), THREE);
+    assert!(sources.stoppers.is_empty());
+    assert!(stop_sources(&mut sources).await?);
+    assert!(stop_all(vec![make(true)]));
+    assert_eq!(ran.load(Ordering::SeqCst), THREE + 1);
+    let mut dropped = Reloaders::default();
+    dropped.stoppers.push(make(true));
+    let switch = Arc::clone(&dropped.stopping);
+    drop(dropped);
+    assert!(switch.load(Ordering::SeqCst));
+    assert_eq!(ran.load(Ordering::SeqCst), THREE + TWO);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_watch_that_cannot_start_stops_the_first_one() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(answering()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let mut sources = Reloaders::default();
+    let Engines {
+        settings: settings_engine,
+        known: known_engine,
+    } = engines_for(&settings_file, &sources.stopping)?;
+    let missing = dir.path().join("no-such-directory").join("known.txt");
+    let refused = open_sources(
+        &mut sources,
+        early_reloads()?,
+        (&settings_engine, &known_engine),
+        (&settings_file, &missing),
+    )
+    .err()
+    .ok_or("the missing directory was watched")?;
+    assert!(!refused.to_string().is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn main_registers_every_signal_before_it_reads_anything() -> TestResult {
+    let main = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/ostyr-dhcp.rs"))?;
+    let hangup = main.find("early_reloads()").ok_or("no early SIGHUP registration")?;
+    let stops = main.find("termination()").ok_or("no stop signal registration")?;
+    let running = main.find("run(&arguments").ok_or("no run")?;
+    assert!(hangup < stops && stops < running);
+    let serve_source = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/serve.rs"))?;
+    assert!(!serve_source.contains("early_reloads()"), "the signals are registered in main only");
+    assert!(!serve_source.contains("keep_signals"));
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sighup_before_the_engines_exist_is_queued_and_never_fatal() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(answering()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let early = early_reloads()?;
+    let status = Command::new("kill").arg("-HUP").arg(std::process::id().to_string()).status()?;
+    assert!(status.success());
+    start(&settings_file, usize::MAX, Box::pin(ready(Ok(()))), early).await?;
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_first_interrupt_is_announced_and_a_later_one_is_logged_by_name_and_ignored() -> TestResult {
+    let (capture, dispatch) = capture_dispatch()?;
+    let guard = tracing::dispatcher::set_default(&dispatch);
+    let (sender, receiver) = oneshot::channel();
+    announce("SIGTERM", Some(sender));
+    announce("SIGINT", None);
+    drop(guard);
+    receiver.await?;
+    let logged = captured_text(&capture)?;
+    assert!(logged.contains("interrupt received") && logged.contains("SIGTERM"), "{logged}");
+    assert!(logged.contains("second interrupt ignored") && logged.contains("SIGINT"), "{logged}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_signal_reaches_the_announcer_and_the_task_ends_at_its_limit() -> TestResult {
+    let terminate = signal(SignalKind::terminate())?;
+    let interrupt = signal(SignalKind::interrupt())?;
+    let (sender, receiver) = oneshot::channel();
+    let task = tokio::spawn(dhcp_kea::serve::announce_interrupts(terminate, interrupt, sender, TWO as u64));
+    let pid = std::process::id().to_string();
+    assert!(Command::new("kill").arg("-TERM").arg(&pid).status()?.success());
+    tokio::time::timeout(HANG_GUARD, receiver).await??;
+    assert!(Command::new("kill").arg("-INT").arg(&pid).status()?.success());
+    tokio::time::timeout(HANG_GUARD, task).await??;
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_binary_logs_a_second_interrupt_by_name_and_finishes_the_round_before_it_exits_zero() -> TestResult {
+    let dir = tempdir()?;
+    let (entered_sender, entered_receiver) = channel();
+    let (release_sender, release_receiver) = channel();
+    let (mut fake, ca_pem) = fake_with(gated(entered_sender, release_receiver)).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let service = spawn_service(&settings_file)?;
+    tokio::task::block_in_place(|| entered_receiver.recv_timeout(HANG_GUARD))?;
+    signal_child(&service, "-TERM")?;
+    signal_child(&service, "-INT")?;
+    let line = tokio::task::block_in_place(|| wait_for_line(&service, "second interrupt ignored"))?;
+    assert!(line.contains("SIGTERM") || line.contains("SIGINT"), "{line}");
+    release_sender.send(())?;
+    tokio::task::block_in_place(|| finish(service))?;
+    wait_for_statement(&mut fake, "INSERT INTO alerts").await
+}
+
+
+#[test]
+fn a_clock_before_1970_gives_zero_and_is_logged_and_a_real_one_is_kept() -> TestResult {
+    let (capture, dispatch) = capture_dispatch()?;
+    let guard = tracing::dispatcher::set_default(&dispatch);
+    let before = micros_since_epoch(-1);
+    let after = micros_since_epoch(i128::from(NOW));
+    drop(guard);
+    assert_eq!((before, after), (0, u64::try_from(NOW)?));
+    let logged = captured_text(&capture)?;
+    assert_eq!(logged.matches("the clock is before 1970").count(), 1, "{logged}");
+    Ok(())
+}
+
+
+#[test]
+fn the_round_key_names_the_lease_file_cleaned_and_bounded() -> TestResult {
+    let long = format!("/var/lib/kea/{ESCAPE}{}", "a".repeat(LONG_PATH_CHARS));
+    let key = round_key(Path::new(&long));
+    assert!(!key.lease_file.contains(ESCAPE), "{}", key.lease_file);
+    assert!(key.lease_file.starts_with("/var/lib/kea/"));
+    assert!(key.lease_file.chars().count() < MAX_KEY_PATH_CHARS, "{}", key.lease_file.chars().count());
+    Ok(())
+}
+
+
+#[test]
+fn a_reload_after_the_stop_switch_is_refused_unapplied_and_writes_no_audit_record() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("dhcp.yaml");
+    fs::write(&file, settings_text(dir.path(), MIN_INTERVAL))?;
+    let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
+    let switch = running();
+    let engine = open_service_settings_from(&file, load_settings(&file)?, reload_audit(&log, &switch))?;
+    fs::write(&file, settings_text(dir.path(), LIVE_INTERVAL))?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    let audited = fs::read_to_string(dir.path().join("audit.log"))?;
+    switch.store(true, Ordering::SeqCst);
+    fs::write(&file, settings_text(dir.path(), CHANGED_INTERVAL))?;
+    let outcome = reload(&engine);
+    assert!(
+        matches!(&outcome, ReloadOutcome::Refused { reason } if reason.contains("the service is stopping")),
+        "{outcome:?}"
+    );
+    assert_eq!(current_config(&engine).interval_seconds, LIVE_INTERVAL);
+    assert_eq!(fs::read_to_string(dir.path().join("audit.log"))?, audited);
+    Ok(())
+}
+
+
+#[test]
+fn stopping_a_file_watch_waits_for_the_reload_it_is_running() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("dhcp.yaml");
+    fs::write(&file, settings_text(dir.path(), MIN_INTERVAL))?;
+    let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
+    let (entered_sender, entered_receiver) = channel();
+    let (release_sender, release_receiver) = channel();
+    let held = Mutex::new(release_receiver);
+    let audit_log = Arc::clone(&log);
+    let audit = Box::new(move |entry| {
+        if entered_sender.send(()).is_err() {
+            tracing::warn!("nobody waits for the audit");
+        }
+        if let Ok(receiver) = held.lock() {
+            if let Err(error) = receiver.recv_timeout(HANG_GUARD) {
+                tracing::warn!(%error, "the audit was not released");
+            }
+        }
+        append_declared(&audit_log, entry, &RELOAD_DECLARED_KEYS)
+    });
+    let engine = Arc::new(open_service_settings_from(&file, load_settings(&file)?, audit)?);
+    let stopper = watch_stopper(Arc::clone(&engine), &file)?;
+    fs::write(&file, settings_text(dir.path(), CHANGED_INTERVAL))?;
+    entered_receiver.recv_timeout(HANG_GUARD)?;
+    let (done_sender, done_receiver) = channel();
+    let stopping = std::thread::spawn(move || done_sender.send(stop_all(vec![stopper])));
+    assert!(
+        done_receiver.recv_timeout(NOT_DONE_YET).is_err(),
+        "the stop returned while a reload held the audit"
+    );
+    release_sender.send(())?;
+    assert!(done_receiver.recv_timeout(HANG_GUARD)?);
+    stopping.join().map_err(|_panic| "the stop thread panicked")??;
+    assert_eq!(current_config(&engine).interval_seconds, CHANGED_INTERVAL);
     Ok(())
 }

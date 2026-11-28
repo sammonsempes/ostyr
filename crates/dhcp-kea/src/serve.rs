@@ -2,13 +2,15 @@
 
 use crate::alerting::{advance_cursor, lookup_batch, micros_of, path_digest, plan_alerts, store_unknown_device_alerts, RoundKey};
 use crate::cursor::{MIGRATIONS as CURSOR_MIGRATIONS, MIGRATION_NAMESPACE as CURSOR_NAMESPACE};
-use crate::error::{KeaError, RoundError};
+use crate::error::{KeaError, RoundError, ServeError};
 use crate::follow::{malformed_summary, poll, Counts, FollowState, Limits};
 use crate::history::{store_history, HistoryCounts, HistorySettings};
 use crate::row::{normalise_mac, Converted};
+use crate::signals::{signal_stoppers, stop_sources, watch_stopper, EarlyReloads, Reloaders};
 use crate::types::{InterruptWait, WaitFn};
 use alerts::pg::pg_executor;
 use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
+use core_audit::error::AuditError;
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
@@ -16,11 +18,11 @@ use core_config::load::load_file;
 use core_config::parse::read_bytes_capped;
 use core_config::reload::{check_watched_files, current_config, open_engine, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
-use core_config::watch::watch_files;
 use core_pg::connect::connect;
 use core_pg::migrate::migrate;
 use core_pg::scope::{tenant_scope, TenantScope};
 use core_pg::settings::{load_settings as load_pg_settings, PgSettings};
+use ecs_normalise::suricata::clean;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -29,13 +31,13 @@ use std::future::Future;
 use std::io::stderr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 use time::OffsetDateTime;
+use tokio::sync::oneshot;
 use tracing::{error, info, warn};
-
-
-const USAGE: &str = "usage: ostyr-dhcp <settings.yaml>";
 
 
 const MODULE: &str = "dhcp";
@@ -47,19 +49,19 @@ const SETTINGS_REQUEST: &str = "settings";
 const KNOWN_REQUEST: &str = "known-devices";
 
 
-const DEBOUNCE: Duration = Duration::from_millis(300);
-
-
 const NANOS_PER_MICRO: i128 = 1_000;
 
 
-const ROUNDS: usize = usize::MAX;
+pub const MAX_ROUNDS: usize = 10_000_000;
 
 
-const GRACE_STATEMENTS: u64 = 8;
+pub const EXIT_ROUND_CAP: u8 = 3;
 
 
-const MAX_ROUNDS: usize = usize::MAX - 1;
+pub const MAX_INTERRUPTS_LOGGED: u64 = 1_000;
+
+
+pub const STOPPING_REASON: &str = "the service is stopping, no reload is applied";
 
 
 pub const MIN_INTERVAL_SECONDS: u64 = 10;
@@ -289,9 +291,17 @@ pub fn open_known(path: &Path, audit: Box<SharedAuditFn>) -> Result<ReloadEngine
 }
 
 
-pub fn reload_audit(log: &Arc<AuditLog<File>>) -> Box<SharedAuditFn> {
+/// The audit of every reload: once `stopping` is set it writes nothing and fails, so a reload after the interrupt is refused, never applied or audited.
+pub fn reload_audit(log: &Arc<AuditLog<File>>, stopping: &Arc<AtomicBool>) -> Box<SharedAuditFn> {
     let owned = Arc::clone(log);
-    Box::new(move |entry| append_declared(&owned, entry, &RELOAD_DECLARED_KEYS))
+    let switch = Arc::clone(stopping);
+    Box::new(move |entry| {
+        if switch.load(Ordering::SeqCst) {
+            Err(AuditError::Io(std::io::Error::other(STOPPING_REASON)))
+        } else {
+            append_declared(&owned, entry, &RELOAD_DECLARED_KEYS)
+        }
+    })
 }
 
 
@@ -422,50 +432,72 @@ pub fn pause(duration: Duration) -> Pin<Box<dyn Future<Output = ()>>> {
 }
 
 
+/// Says what an interrupt does: the first stops the service after the round in flight, any later one changes nothing.
+pub fn announce(name: &'static str, first: Option<oneshot::Sender<()>>) {
+    match first {
+        Some(sender) => {
+            let sent = sender.send(()).is_ok();
+            info!(name, sent, "interrupt received, the round in flight finishes first");
+        }
+        None => warn!(name, "second interrupt ignored, the round in flight finishes first"),
+    }
+}
+
+
+/// Hears `limit` interrupts: the first one releases `first`, every later one is logged and ignored.
 #[cfg(unix)]
-fn keep_signals<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Config>>) -> std::io::Result<impl Sized> {
-    core_config::signal::reload_on_signals(Arc::clone(engine), &[signal_hook::consts::SIGHUP])
+pub async fn announce_interrupts(
+    mut terminate: tokio::signal::unix::Signal,
+    mut interrupt: tokio::signal::unix::Signal,
+    first: oneshot::Sender<()>,
+    limit: u64,
+) {
+    let mut pending = Some(first);
+    for _ in 0..limit {
+        let name = tokio::select! {
+            _ = terminate.recv() => "SIGTERM",
+            _ = interrupt.recv() => "SIGINT",
+        };
+        announce(name, pending.take());
+    }
 }
 
 
-#[cfg(not(unix))]
-pub struct NoSignals;
-
-
-#[cfg(not(unix))]
-fn keep_signals<Config>(_engine: &Arc<ReloadEngine<Config>>) -> std::io::Result<NoSignals> {
-    Ok(NoSignals)
-}
-
-
-/// Resolves on SIGINT or SIGTERM.
+/// Completes on the first SIGINT or SIGTERM; both handlers are installed when this returns, and a task logs every later one by name.
 #[cfg(unix)]
 pub fn termination() -> std::io::Result<InterruptWait> {
     use tokio::signal::unix::{signal, SignalKind};
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    Ok(Box::pin(async move {
-        tokio::select! {
-            _first = interrupt.recv() => {}
-            _second = terminate.recv() => {}
-        }
-        Ok(())
-    }))
+    let terminate = signal(SignalKind::terminate())?;
+    let interrupt = signal(SignalKind::interrupt())?;
+    let (first_sender, first_receiver) = oneshot::channel();
+    tokio::spawn(announce_interrupts(terminate, interrupt, first_sender, MAX_INTERRUPTS_LOGGED));
+    Ok(Box::pin(async move { first_receiver.await.map_err(std::io::Error::other) }))
 }
 
 
-pub async fn run(arguments: &[String], interrupt: InterruptWait) -> Result<(), Box<dyn Error>> {
+pub fn exit_code(result: &Result<(), ServeError>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(ServeError::RoundCap { .. }) => ExitCode::from(EXIT_ROUND_CAP),
+        Err(_) => ExitCode::FAILURE,
+    }
+}
+
+
+/// `early` holds the SIGHUP streams `main` registered before this runs, as the interrupt wait holds SIGINT and SIGTERM.
+pub async fn run(arguments: &[String], interrupt: InterruptWait, early: EarlyReloads) -> Result<(), ServeError> {
     let settings_file = match arguments {
         [file] => Ok(file),
-        _ => Err(USAGE),
+        _ => Err(ServeError::Usage),
     }?;
-    tracing::subscriber::set_global_default(tracing_subscriber::fmt().with_ansi(false).with_writer(stderr).finish())?;
-    start(Path::new(settings_file), ROUNDS, interrupt).await
+    tracing::subscriber::set_global_default(tracing_subscriber::fmt().with_ansi(false).with_writer(stderr).finish())
+        .map_err(|error| ServeError::Failed(Box::new(error)))?;
+    start(Path::new(settings_file), MAX_ROUNDS, interrupt, early).await
 }
 
 
-pub async fn start(settings_file: &Path, rounds: usize, interrupt: InterruptWait) -> Result<(), Box<dyn Error>> {
-    start_with(settings_file, rounds, interrupt, pause).await
+pub async fn start(settings_file: &Path, rounds: usize, interrupt: InterruptWait, early: EarlyReloads) -> Result<(), ServeError> {
+    start_with(settings_file, rounds, interrupt, pause, early).await
 }
 
 
@@ -477,29 +509,148 @@ async fn migrate_all(pg: &PgSettings, deadline: Duration) -> Result<(), Box<dyn 
 }
 
 
-/// `wait` is called between two rounds with the interval in force.
-pub async fn start_with(settings_file: &Path, rounds: usize, interrupt: InterruptWait, wait: WaitFn) -> Result<(), Box<dyn Error>> {
+/// Opens the two file watches, then the two SIGHUP threads, into `sources`; a failure leaves what already runs there, and dropping it stops it.
+pub fn open_sources(
+    sources: &mut Reloaders,
+    early: EarlyReloads,
+    engines: (&Arc<ReloadEngine<ServiceSettings>>, &Arc<ReloadEngine<KnownDevices>>),
+    files: (&Path, &Path),
+) -> Result<(), Box<dyn Error>> {
+    let (settings_engine, known_engine) = engines;
+    sources.stoppers.push(watch_stopper(Arc::clone(settings_engine), files.0)?);
+    sources.stoppers.push(watch_stopper(Arc::clone(known_engine), files.1)?);
+    sources
+        .stoppers
+        .extend(signal_stoppers(early, Arc::clone(settings_engine), Arc::clone(known_engine)));
+    Ok(())
+}
+
+
+/// What the start decided: serve, or the interrupt came first.
+pub enum Start {
+    Ready { pg: PgSettings, scope: TenantScope },
+    Interrupted(std::io::Result<()>),
+}
+
+
+/// How the service ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stop {
+    Interrupted,
+    Capped(usize),
+}
+
+
+/// Runs the migrations unless the interrupt comes first (then its result is returned): a stop while they wait on the migration lock ends the start.
+pub async fn migrate_or_stop(
+    pg: &PgSettings,
+    deadline: Duration,
+    interrupt: &mut InterruptWait,
+) -> Result<Option<std::io::Result<()>>, Box<dyn Error>> {
+    let migrating = migrate_all(pg, deadline);
+    tokio::pin!(migrating);
+    let raced = tokio::select! {
+        biased;
+        signalled = &mut *interrupt => Err(signalled),
+        migrated = &mut migrating => Ok(migrated),
+    };
+    match raced {
+        Ok(migrated) => migrated.map(|()| None),
+        Err(signalled) => {
+            warn!("stop asked during the start, a migration statement already sent may still finish on the server");
+            Ok(Some(signalled))
+        }
+    }
+}
+
+
+/// The start work after the reload sources run.
+pub async fn prepare(start: &ServiceSettings, interrupt: &mut InterruptWait) -> Result<Start, Box<dyn Error>> {
+    let pg = load_pg_settings(&start.pg_settings)?;
+    let deadline = Duration::from_secs(start.statement_deadline_seconds);
+    match migrate_or_stop(&pg, deadline, interrupt).await? {
+        None => Ok(Start::Ready {
+            scope: tenant_scope(&start.tenant)?,
+            pg,
+        }),
+        Some(signalled) => Ok(Start::Interrupted(signalled)),
+    }
+}
+
+
+/// Takes a reload gate once the sources are stopped: a reload in flight has stored, published and audited before this returns.
+pub fn drain_reloads<Config>(engine: &ReloadEngine<Config>) {
+    let _drained = engine.gate.lock().unwrap_or_else(PoisonError::into_inner);
+}
+
+
+/// Stops and joins the reload sources, then takes both gates: after this no reload runs or starts.
+pub async fn stop_and_drain(sources: &mut Reloaders, engines: (&ReloadEngine<ServiceSettings>, &ReloadEngine<KnownDevices>)) -> std::io::Result<()> {
+    stop_sources(sources).await?;
+    drain_reloads(engines.0);
+    drain_reloads(engines.1);
+    Ok(())
+}
+
+
+/// `wait` is called between two rounds with the interval in force. `rounds` is the cap: reaching it is the named error `RoundCap`.
+pub async fn start_with(settings_file: &Path, rounds: usize, interrupt: InterruptWait, wait: WaitFn, early: EarlyReloads) -> Result<(), ServeError> {
+    let stop = serving(settings_file, rounds, (interrupt, wait), early)
+        .await
+        .map_err(ServeError::Failed)?;
+    match stop {
+        Stop::Interrupted => Ok(()),
+        Stop::Capped(done) => {
+            error!(rounds = done, "round_cap_reached, exiting");
+            Err(ServeError::RoundCap { rounds: done })
+        }
+    }
+}
+
+
+async fn serving(
+    settings_file: &Path,
+    rounds: usize,
+    (mut interrupt, wait): (InterruptWait, WaitFn),
+    early: EarlyReloads,
+) -> Result<Stop, Box<dyn Error>> {
     let baseline = load_settings(settings_file)?;
     let log = Arc::new(open_file_log(&baseline.audit_file)?);
-    let settings_engine = Arc::new(open_service_settings_from(settings_file, baseline, reload_audit(&log))?);
+    let mut sources = Reloaders::default();
+    let settings_engine = Arc::new(open_service_settings_from(
+        settings_file,
+        baseline,
+        reload_audit(&log, &sources.stopping),
+    )?);
     let start = current_config(&settings_engine);
-    let known_engine = Arc::new(open_known(&start.known_file, reload_audit(&log))?);
-    let _settings_watch = watch_files(Arc::clone(&settings_engine), &[settings_file.to_path_buf()], DEBOUNCE)?;
-    let _known_watch = watch_files(Arc::clone(&known_engine), std::slice::from_ref(&start.known_file), DEBOUNCE)?;
-    let _settings_signals = keep_signals(&settings_engine)?;
-    let _known_signals = keep_signals(&known_engine)?;
-    let pg = load_pg_settings(&start.pg_settings)?;
-    migrate_all(&pg, Duration::from_secs(start.statement_deadline_seconds)).await?;
-    let scope = tenant_scope(&start.tenant)?;
-    let limits = Limits {
-        started: OffsetDateTime::now_utc().unix_timestamp(),
-        ..Limits::default()
+    let known_engine = Arc::new(open_known(&start.known_file, reload_audit(&log, &sources.stopping))?);
+    open_sources(&mut sources, early, (&settings_engine, &known_engine), (settings_file, &start.known_file))?;
+    let stopped = match prepare(&start, &mut interrupt).await {
+        Ok(Start::Ready { pg, scope }) => {
+            let limits = Limits {
+                started: OffsetDateTime::now_utc().unix_timestamp(),
+                ..Limits::default()
+            };
+            info!(tenant = start.tenant, "serving");
+            Ok(serve(
+                rounds,
+                (&settings_engine, &known_engine),
+                (&pg, &scope, &limits),
+                (wait, interrupt),
+                &mut sources,
+            )
+            .await?)
+        }
+        Ok(Start::Interrupted(signalled)) => {
+            stop_and_drain(&mut sources, (&settings_engine, &known_engine)).await?;
+            signalled.map(|()| Stop::Interrupted).map_err(Box::from)
+        }
+        Err(error) => {
+            stop_and_drain(&mut sources, (&settings_engine, &known_engine)).await?;
+            Err(error)
+        }
     };
-    info!(tenant = start.tenant, "serving");
-    let stopped = serve(rounds, (&settings_engine, &known_engine), (&pg, &scope, &limits), (wait, interrupt)).await;
-    let _settings_gate = settings_engine.gate.lock().unwrap_or_else(PoisonError::into_inner);
-    let _known_gate = known_engine.gate.lock().unwrap_or_else(PoisonError::into_inner);
-    Ok(stopped?)
+    stopped
 }
 
 
@@ -513,61 +664,76 @@ pub async fn pause_or_stop(interrupt: &mut InterruptWait, wait: WaitFn, interval
 }
 
 
-/// The key of this process: the digest of its lease file path and its start in real microseconds, the round counter at 0.
+/// Looks at the interrupt without waiting: a stop asked before the first round skips it.
+pub async fn stop_asked(interrupt: &mut InterruptWait) -> Option<std::io::Result<()>> {
+    tokio::select! {
+        biased;
+        signalled = interrupt => Some(signalled),
+        () = std::future::ready(()) => None,
+    }
+}
+
+
+/// The key of this process: the digest of its lease file path, the file as named and its start in real microseconds, the round counter at 0.
 pub fn round_key(lease_file: &Path) -> RoundKey {
     let started = OffsetDateTime::now_utc().unix_timestamp_nanos() / NANOS_PER_MICRO;
     RoundKey {
         path_digest: path_digest(lease_file),
-        started_micros: u64::try_from(started).unwrap_or(0),
+        lease_file: clean(&lease_file.display().to_string()),
+        started_micros: micros_since_epoch(started),
         round: 0,
     }
 }
 
 
-/// A round runs to its end, whatever interrupt arrives meanwhile; only the shutdown grace (the statement deadline times `GRACE_STATEMENTS`) cuts it.
+/// A clock before 1970 gives 0, logged: the id stays unique through the path digest and the round counter.
+pub fn micros_since_epoch(micros: i128) -> u64 {
+    u64::try_from(micros).unwrap_or_else(|_before_epoch| {
+        warn!("the clock is before 1970, the round key starts at 0");
+        0
+    })
+}
+
+
+/// A round runs to its end whatever interrupt arrives; the interrupt first stops the reload sources, so no reload is audited for a configuration that never serves.
 pub async fn serve(
     rounds: usize,
     engines: (&ReloadEngine<ServiceSettings>, &ReloadEngine<KnownDevices>),
     site: (&PgSettings, &TenantScope, &Limits),
     (wait, mut interrupt): (WaitFn, InterruptWait),
-) -> std::io::Result<()> {
+    sources: &mut Reloaders,
+) -> std::io::Result<Stop> {
     let (settings_engine, known_engine) = engines;
     let (pg, scope, limits) = site;
     let mut follower = Follower {
         key: round_key(&current_config(settings_engine).lease_file),
         ..Follower::default()
     };
-    let mut stopped: Option<std::io::Result<()>> = None;
+    let mut stopped = stop_asked(&mut interrupt).await;
+    if stopped.is_some() {
+        info!("stop asked before the first round, no round runs");
+    }
     let mut done = 0;
     while stopped.is_none() && done < rounds.min(MAX_ROUNDS) {
         let settings = current_config(settings_engine);
         let known = current_config(known_engine);
         let before = follower.counts.clone();
-        let grace = Duration::from_secs(settings.statement_deadline_seconds * GRACE_STATEMENTS);
         let (outcome, interrupted) = {
             let round = one_round(pg, scope, &settings, &known, &mut follower, limits);
             tokio::pin!(round);
             tokio::select! {
                 biased;
-                finished = &mut round => (Some(finished), None),
+                finished = &mut round => (finished, None),
                 signalled = &mut interrupt => {
-                    info!("interrupt received, finishing the round in flight");
-                    let finished = tokio::select! {
-                        biased;
-                        finished = &mut round => Some(finished),
-                        () = wait(grace) => None,
-                    };
+                    info!("interrupt received, the reload sources stop and the round in flight finishes");
+                    let (finished, ended) = tokio::join!(&mut round, stop_sources(sources));
+                    ended?;
                     (finished, Some(signalled))
                 }
             }
         };
-        match outcome {
-            Some(finished) => {
-                log_round(&finished);
-                log_counts(&counts_delta(&before, &follower.counts));
-            }
-            None => warn!("dhcp round cut at the shutdown deadline"),
-        }
+        log_round(&outcome);
+        log_counts(&counts_delta(&before, &follower.counts));
         stopped = match interrupted {
             Some(signalled) => Some(signalled),
             None => pause_or_stop(&mut interrupt, wait, Duration::from_secs(settings.interval_seconds)).await,
@@ -575,7 +741,11 @@ pub async fn serve(
         done += 1;
     }
     log_waiting_at_stop(&follower);
-    stopped.unwrap_or(Ok(()))
+    stop_and_drain(sources, engines).await?;
+    match stopped {
+        Some(signalled) => signalled.map(|()| Stop::Interrupted),
+        None => Ok(Stop::Capped(done)),
+    }
 }
 
 

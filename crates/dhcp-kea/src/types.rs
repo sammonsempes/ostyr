@@ -43,3 +43,7 @@ pub type WaitFn = fn(Duration) -> Pin<Box<dyn Future<Output = ()>>>;
 
 
 pub type LeaseRef<'a> = (&'a str, &'a Converted);
+
+
+/// Stops one reload source (a file watch or a signal thread) and answers whether it ended cleanly.
+pub type Stopper = Box<dyn FnOnce() -> bool + Send>;

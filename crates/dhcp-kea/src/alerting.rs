@@ -134,6 +134,7 @@ pub fn day_of(created_micros: u64) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoundKey {
     pub path_digest: String,
+    pub lease_file: String,
     pub started_micros: u64,
     pub round: u64,
 }
@@ -146,6 +147,7 @@ impl Default for RoundKey {
     fn default() -> Self {
         Self {
             path_digest: NO_PATH_DIGEST.to_owned(),
+            lease_file: String::new(),
             started_micros: 0,
             round: 0,
         }
@@ -153,13 +155,17 @@ impl Default for RoundKey {
 }
 
 
-/// The digest of the canonical lease file path (the path as written when it cannot be resolved, logged), through the alert id hash.
+/// The digest of the lease file path (canonical, else absolute, else as written, each logged) over its raw bytes, so two non-UTF-8 names never collide.
 pub fn path_digest(path: &Path) -> String {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|error| {
-        tracing::warn!(%error, "dhcp lease path not resolved, its text is digested as written");
-        path.to_path_buf()
+        tracing::warn!(%error, "dhcp lease path not resolved, its absolute form is digested");
+        std::path::absolute(path).unwrap_or_else(|absolute_error| {
+            tracing::warn!(%absolute_error, "dhcp lease path has no absolute form, its text is digested as written");
+            path.to_path_buf()
+        })
     });
-    alert_id("", LEASE_PATH_RULE, &[resolved.to_string_lossy().into_owned()])
+    let hex: String = resolved.as_os_str().as_encoded_bytes().iter().map(|byte| format!("{byte:02x}")).collect();
+    alert_id("", LEASE_PATH_RULE, &[hex])
 }
 
 
@@ -183,7 +189,7 @@ pub fn dropped_alert(scope: &TenantScope, dropped: usize, created_micros: u64, k
         host_name: None,
         user_name: None,
         event_ids,
-        summary: summarise(&json!({ "dropped": dropped, "limit": MAX_WAITING_MACS })),
+        summary: summarise(&json!({ "dropped": dropped, "limit": MAX_WAITING_MACS, "lease_file": key.lease_file })),
     }
 }
 
