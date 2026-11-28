@@ -2,6 +2,7 @@ mod attacks;
 mod claims;
 mod cli;
 mod common;
+mod frame;
 mod keys;
 mod replay;
 mod roles;
