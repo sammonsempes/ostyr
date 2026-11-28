@@ -14,6 +14,7 @@ pub mod round;
 pub mod rules;
 pub mod serve;
 pub mod service;
+pub mod signals;
 pub mod state;
 pub mod token;
 pub mod types;
