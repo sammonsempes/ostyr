@@ -65,6 +65,8 @@ pub enum DetectionError {
     Watch(#[from] WatchError),
     #[error(transparent)]
     Correlation(#[from] CorrelationError),
+    #[error("the field mapping cannot be used")]
+    Mapping(#[source] SigmaError),
     #[error(transparent)]
     Sink(#[from] SinkError),
     #[error("input or output failed")]
@@ -73,6 +75,27 @@ pub enum DetectionError {
     InvalidTenant,
     #[error("more than {max} tenants")]
     TooManyTenants { max: usize },
+    #[error(transparent)]
+    StateDir(#[from] StateDirError),
+    #[error(transparent)]
+    Cursor(#[from] CursorError),
+    #[error("the retro run needs a Unix host")]
+    RetroUnsupported,
+    #[error("the retro thread could not start")]
+    RetroThread(#[source] std::io::Error),
+}
+
+
+/// A refusal names the check, never a path.
+#[derive(Debug, Error)]
+pub enum StateDirError {
+    #[error("state directory cannot be created")]
+    Create(#[source] io::Error),
+    #[error("state directory is refused: {0}")]
+    Refused(&'static str),
+    #[cfg(unix)]
+    #[error("state directory is refused")]
+    Trusted(#[from] core_config::trusted_dir::TrustedDirError),
 }
 
 
@@ -133,8 +156,8 @@ pub enum CursorError {
     Corrupt,
     #[error("the retro cursor file has version {0}")]
     Version(u32),
-    #[error("a retro cursor is out of range")]
-    Range,
+    #[error("the retro cursor file holds more than {0} entries")]
+    TooManyEntries(usize),
 }
 
 

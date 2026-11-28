@@ -1,14 +1,19 @@
 use crate::error::DetectionError;
-use crate::model::{DetectionFile, FixedPaths};
+use crate::model::{DetectionFile, FixedPaths, RetroConfig, SinkKind, MAX_TENANTS};
+use crate::retro::validate_retro;
+use crate::retro_round::MAX_RETRO_RULES;
+use crate::retro_rules::{select_retro_rules, LOSS_ID_PREFIX, RETRO_ID_PREFIX};
 use core_config::error::ConfigError;
 use core_config::load::load_file;
 use core_config::reload::Subscriber;
 use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine};
-use core_config::types::{BoxError, LoaderFn, SharedAuditFn};
+use core_config::types::{BoxError, ConfigState, LoaderFn, SharedAuditFn};
+use core_pg::scope::tenant_scope;
 use core_pg::settings::{settings_state as pg_state, PgSettings};
 use siem_ingest::error::{IngestError, SettingsError};
 use siem_ingest::nats_settings::DEFAULT_NATS_CONSUMER;
 use siem_ingest::settings::{settings_state, validate_settings, IngestSettings, SECTION};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use stream_correlation::reload::{load_rules, rules_state};
 use stream_correlation::ruleset::RuleSet;
@@ -28,6 +33,7 @@ pub fn fixed_paths(file: &DetectionFile) -> FixedPaths {
         checkpoint_dir: file.checkpoint_dir.clone(),
         alerts_file: file.alerts_file.clone(),
         sink: file.sink,
+        retro_tenants: file.retro.as_ref().map(|section| section.tenants.clone()),
     }
 }
 
@@ -38,7 +44,7 @@ pub fn check_fixed(baseline: &FixedPaths, file: DetectionFile) -> Result<Detecti
         Ok(file)
     } else {
         Err(ConfigError::WatchedFile {
-            file: "audit_file, checkpoint_dir, alerts_file, sink".to_owned(),
+            file: "audit_file, checkpoint_dir, alerts_file, sink, retro.tenants".to_owned(),
             reason: "read at start only, restart the service to change it".to_owned(),
         })
     }
@@ -47,6 +53,105 @@ pub fn check_fixed(baseline: &FixedPaths, file: DetectionFile) -> Result<Detecti
 
 pub fn load_checked(path: &Path, baseline: &FixedPaths) -> Result<DetectionFile, ConfigError> {
     check_fixed(baseline, load_file::<DetectionFile>(path)?)
+}
+
+
+pub fn retro_refusal(reason: &str) -> ConfigError {
+    ConfigError::WatchedFile {
+        file: "retro".to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+
+/// Retro needs the postgres sink and a tenant list that core-pg accepts (at most `MAX_TENANTS`, no repeat); the reader settings pass their own check.
+pub fn check_retro(file: &DetectionFile) -> Result<(), ConfigError> {
+    match &file.retro {
+        None => Ok(()),
+        Some(_) if file.sink != SinkKind::Postgres => Err(retro_refusal("the retro run needs `sink: postgres`")),
+        Some(section) if section.tenants.is_empty() || section.tenants.len() > MAX_TENANTS => {
+            Err(retro_refusal("`tenants` must hold between one and the maximum number of tenants"))
+        }
+        Some(section) if section.tenants.iter().collect::<BTreeSet<_>>().len() != section.tenants.len() => {
+            Err(retro_refusal("`tenants` holds a tenant twice"))
+        }
+        Some(section) if section.tenants.iter().any(|tenant| tenant_scope(tenant).is_err()) => {
+            Err(retro_refusal("`tenants` holds a tenant that core-pg refuses"))
+        }
+        Some(section) => validate_retro(&section.reader).map_err(|error| retro_refusal(&error.to_string())),
+    }
+}
+
+
+/// The reader and the mapping file of the retro section; a file without the section is refused.
+pub fn retro_config_of(file: DetectionFile) -> Result<RetroConfig, ConfigError> {
+    let mapping_file = file.mapping_file;
+    file.retro
+        .map(|section| RetroConfig {
+            reader: section.reader,
+            mapping_file,
+        })
+        .ok_or_else(|| retro_refusal("the retro run needs a `retro` section"))
+}
+
+
+pub fn retro_state(config: &RetroConfig) -> ConfigState {
+    let reader = &config.reader;
+    [
+        ("url", reader.url.clone()),
+        ("user", reader.user.clone()),
+        ("password_file", reader.password_file.display().to_string()),
+        (
+            "ca_file",
+            reader.ca_file.as_ref().map_or_else(String::new, |path| path.display().to_string()),
+        ),
+        ("database", reader.database.clone()),
+        ("timeout_ms", reader.timeout_ms.to_string()),
+        ("max_rows", reader.max_rows.to_string()),
+        ("max_execution_seconds", reader.max_execution_seconds.to_string()),
+        ("max_rows_to_read", reader.max_rows_to_read.to_string()),
+        ("mapping_file", config.mapping_file.display().to_string()),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect()
+}
+
+
+/// Read again on every reload: the next round uses the new reader, an invalid file is refused and the old one stays.
+pub fn open_retro_engine(
+    path: PathBuf,
+    baseline: FixedPaths,
+    audit: Box<SharedAuditFn>,
+    context: ReloadContext,
+) -> Result<ReloadEngine<RetroConfig>, DetectionError> {
+    Ok(open_engine(
+        Box::new(move || {
+            let file = load_checked(&path, &baseline)?;
+            check_retro(&file)?;
+            retro_config_of(file)
+        }),
+        retro_state,
+        Vec::new(),
+        audit,
+        context,
+    )?)
+}
+
+
+/// A correlation rule never takes a retro alert id (`retro:` or `retro.loss:`), and at most `MAX_RETRO_RULES` base rules are tagged for retro.
+pub fn check_rules(rules: &RuleSet) -> Result<(), ConfigError> {
+    if rules
+        .correlations
+        .iter()
+        .any(|rule| rule.id.starts_with(RETRO_ID_PREFIX) || rule.id.starts_with(LOSS_ID_PREFIX))
+    {
+        Err(retro_refusal("a correlation rule id starts with a reserved retro prefix"))
+    } else if select_retro_rules(rules).rules.len() > MAX_RETRO_RULES {
+        Err(retro_refusal("more base rules are tagged for retro than the maximum"))
+    } else {
+        Ok(())
+    }
 }
 
 
@@ -115,7 +220,8 @@ pub fn open_ingest(
 pub fn rules_loader(path: PathBuf, baseline: FixedPaths) -> Box<LoaderFn<RuleSet>> {
     Box::new(move || {
         let file = load_checked(&path, &baseline)?;
-        load_rules(&file.mapping_file, &file.rule_files)
+        let rules = load_rules(&file.mapping_file, &file.rule_files)?;
+        check_rules(&rules).map(|()| rules)
     })
 }
 

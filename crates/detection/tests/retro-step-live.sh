@@ -80,7 +80,7 @@ now=2026-11-10T00:00:00Z
 rm -f cursors.json
 
 echo "--- first step of tenant a: five alerts stored, four ids refused alone, cursor saved"
-out="$(step tenant-a "$now" cursors.json 2>&1 || true)"
+out="$(step tenant-a "$now" "$PWD/cursors.json" 2>&1 || true)"
 echo "$out"
 check "outcome" 'Complete' "$(echo "$out" | grep -o 'outcome: [A-Za-z]*' | cut -d' ' -f2)"
 check "found" 'found: 5' "$(echo "$out" | grep -o 'found: [0-9]*')"
@@ -92,13 +92,13 @@ check "cursor moved one step" 1 "$(grep -c '"next":1793667600' cursors.json)"
 
 echo "--- rerun with the cursor lost: the same window is read again and adds nothing"
 rm -f cursors.json
-out="$(step tenant-a "$now" cursors.json 2>&1 || true)"
+out="$(step tenant-a "$now" "$PWD/cursors.json" 2>&1 || true)"
 echo "$out"
 check "rerun stores nothing" 'stored: 0' "$(echo "$out" | grep -o 'stored: [0-9]*')"
 check "still five alerts" 5 "$(pg "SELECT count(*) FROM alerts WHERE tenant = 'tenant-a' AND rule_id = '$rule_id'")"
 
 echo "--- the next step starts at the saved cursor and finds nothing new"
-out="$(step tenant-a "$now" cursors.json 2>&1 || true)"
+out="$(step tenant-a "$now" "$PWD/cursors.json" 2>&1 || true)"
 echo "$out"
 check "next window empty" 'found: 0' "$(echo "$out" | grep -o 'found: [0-9]*')"
 check "still five alerts" 5 "$(pg "SELECT count(*) FROM alerts WHERE tenant = 'tenant-a' AND rule_id = '$rule_id'")"
@@ -113,9 +113,9 @@ check "cursor at the second of the last row" 1 "$(grep -c '"next":1793664002' cu
 
 echo "--- a cursor ahead of now (4000000000) restarts from the horizon, warns, adds nothing"
 rm -f cursors.json
-step tenant-a "$now" cursors.json >/dev/null 2>&1 || true
+step tenant-a "$now" "$PWD/cursors.json" >/dev/null 2>&1 || true
 sed -i 's/"next":[0-9]*/"next":4000000000/' cursors.json
-out="$(step tenant-a "$now" cursors.json 2>&1 || true)"
+out="$(step tenant-a "$now" "$PWD/cursors.json" 2>&1 || true)"
 echo "$out"
 check "ahead warning" 1 "$(echo "$out" | grep -c 'cursor_ahead=1')"
 check "ahead restarts and reads" 'found: 5' "$(echo "$out" | grep -o 'found: [0-9]*')"
@@ -124,7 +124,7 @@ check "ahead cursor repaired" 1 "$(grep -c '"next":1793667600' cursors.json)"
 
 echo "--- a cursor at 0 is clamped to the horizon with a named loss alert"
 sed -i 's/"next":[0-9]*/"next":0/' cursors.json
-out="$(step tenant-a "$now" cursors.json 2>&1 || true)"
+out="$(step tenant-a "$now" "$PWD/cursors.json" 2>&1 || true)"
 echo "$out"
 check "stale warning" 1 "$(echo "$out" | grep -c 'retro cursor older than the horizon')"
 check "stale loss counted" 'losses: 1' "$(echo "$out" | grep -o 'losses: [0-9]*')"
@@ -135,7 +135,7 @@ check "still five retro alerts" 5 "$(pg "SELECT count(*) FROM alerts WHERE tenan
 echo "--- a changed profile setting stops the step with the old cursor"
 rm -f cursors.json
 ch "ALTER USER retro_reader SETTINGS skip_unavailable_shards = 1" >/dev/null
-out="$(step tenant-a "$now" cursors.json 2>&1 || true)"
+out="$(step tenant-a "$now" "$PWD/cursors.json" 2>&1 || true)"
 echo "$out"
 check "refused" 1 "$(echo "$out" | grep -c 'ReaderProfileChanged')"
 check "no cursor written" 0 "$(test -e cursors.json && echo 1 || echo 0)"

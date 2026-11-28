@@ -1,4 +1,7 @@
-use crate::types::{AlertSinkFn, AlertSyncFn, AlertWriter, EngineMap, KindCounts, MicrosFn, RotateFn, SharedStopFn, SleepFn};
+use crate::retro::RetroSettings;
+use crate::types::{
+    AlertSinkFn, AlertSyncFn, AlertWriter, EngineMap, KindCounts, MicrosFn, RetroCommitFn, RetroWindowFn, RotateFn, SharedStopFn, SleepFn, StateDir,
+};
 use core_config::reload::ReloadEngine;
 use core_pg::settings::PgSettings;
 use serde::{Deserialize, Serialize};
@@ -8,6 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use stream_correlation::level::Level;
 use stream_correlation::ruleset::RuleSet;
 use tokio::runtime::Runtime;
@@ -24,6 +28,9 @@ pub const PG_REQUEST_ID: &str = "detection-postgres-reload";
 
 
 pub const RULES_REQUEST_ID: &str = "detection-rules-reload";
+
+
+pub const RETRO_REQUEST_ID: &str = "detection-retro-reload";
 
 
 pub const MAX_ALERTS_PER_BATCH: usize = 1000;
@@ -118,6 +125,32 @@ pub struct DetectionFile {
     pub postgres: Option<PgSettings>,
     #[serde(default)]
     pub ingest: IngestSettings,
+    #[serde(default)]
+    pub retro: Option<RetroSection>,
+}
+
+
+/// The `retro` section: the tenants are read at start only, the reader on every reload.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetroSection {
+    pub tenants: Vec<String>,
+    pub reader: RetroSettings,
+}
+
+
+/// What one retro round reads from the live settings: the reader and the mapping file, one snapshot per round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetroConfig {
+    pub reader: RetroSettings,
+    pub mapping_file: PathBuf,
+}
+
+
+/// The retro thread and the flag that ends it besides the service stop.
+pub struct RetroHandle {
+    pub thread: JoinHandle<()>,
+    pub done: Arc<AtomicBool>,
 }
 
 
@@ -149,6 +182,7 @@ pub struct FixedPaths {
     pub checkpoint_dir: PathBuf,
     pub alerts_file: PathBuf,
     pub sink: SinkKind,
+    pub retro_tenants: Option<Vec<String>>,
 }
 
 
@@ -182,4 +216,32 @@ pub struct Detector {
     pub permanent: Mutex<KindCounts>,
     pub late: AtomicU64,
     pub dirty: AtomicBool,
+}
+
+
+/// The two calls the retro round makes outside the process, injected so a test needs no server.
+#[derive(Clone, Copy)]
+pub struct RetroAdapters {
+    pub read: RetroWindowFn,
+    pub insert: RetroCommitFn,
+}
+
+
+/// What the retro thread owns: the live rule set and reader, its own PostgreSQL connection and the held state directory.
+pub struct RetroService {
+    pub rules: Arc<ReloadEngine<RuleSet>>,
+    pub config: Arc<ReloadEngine<RetroConfig>>,
+    pub store: PgStore,
+    pub tenants: Vec<String>,
+    pub state_dir: StateDir,
+}
+
+
+/// What `run_service` hands the retro thread: the live engines, the tenants read at start and the held state directory.
+pub struct RetroParts {
+    pub config: Arc<ReloadEngine<RetroConfig>>,
+    pub rules: Arc<ReloadEngine<RuleSet>>,
+    pub pg: Arc<ReloadEngine<PgSettings>>,
+    pub tenants: Vec<String>,
+    pub state_dir: StateDir,
 }
