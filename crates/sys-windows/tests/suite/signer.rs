@@ -2,12 +2,12 @@ use crate::pe::{pe_file, spec_with, sysmon_spec};
 use crate::types::{GoodPair, OptionalChain, TestResult};
 use rcgen::{CertificateParams, CustomExtension, DistinguishedName, DnType, ExtendedKeyUsagePurpose, KeyPair};
 use std::io::Read;
-use std::sync::mpsc::{channel, SendError};
+use std::sync::mpsc::channel;
 use std::time::Duration;
 use sys_windows::signer::{
-    finish, judge_signer, note_late_answer, open_for_verification, read_bounded, read_whole, revocation_unknown, run_with_deadline, sha256_hex,
-    trust_status, CHAIN_IS_REVOKED, CHAIN_OFFLINE_REVOCATION, CHAIN_REVOCATION_STATUS_UNKNOWN, MICROSOFT_ROOTS, MICROSOFT_ROOT_2010_SHA256,
-    MICROSOFT_ROOT_2011_SHA256, SIGNER_COMMON_NAMES, SIGNER_ORGANIZATION,
+    finish, judge_signer, open_for_verification, read_bounded, read_whole, revocation_unknown, run_with_deadline, run_with_deadline_using,
+    sha256_hex, trust_status, CHAIN_IS_REVOKED, CHAIN_OFFLINE_REVOCATION, CHAIN_REVOCATION_STATUS_UNKNOWN, MICROSOFT_ROOTS,
+    MICROSOFT_ROOT_2010_SHA256, MICROSOFT_ROOT_2011_SHA256, SIGNER_COMMON_NAMES, SIGNER_ORGANIZATION,
 };
 use sys_windows::types::{Sha256Digest, SignatureError, SignatureOutcome, SignedFile, SignerChain, TrustStatus, SHA256_BYTES};
 
@@ -499,10 +499,15 @@ fn a_worker_that_dies_is_a_worker_failure() -> TestResult {
 }
 
 
+fn refusing_spawn(_job: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+}
+
+
 #[test]
-fn a_late_answer_is_logged_not_an_error() -> TestResult {
-    note_late_answer(Ok(()));
-    note_late_answer(Err(SendError(outcome_for_tests())));
+fn a_thread_that_cannot_be_created_is_a_worker_failure() -> TestResult {
+    let result = run_with_deadline_using(HANG_GUARD, refusing_spawn, Box::new(outcome_for_tests));
+    assert!(matches!(result, Err(SignatureError::WorkerFailed)));
     Ok(())
 }
 

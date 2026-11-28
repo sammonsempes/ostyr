@@ -8,6 +8,10 @@ pub type TestResult = Result<(), Box<dyn Error>>;
 pub type Der = Vec<u8>;
 
 
+#[cfg(windows)]
+pub type Outcomes = Vec<Result<usize, sys_windows::types::SysmonReadError>>;
+
+
 pub type Pinned = Sha256Digest;
 
 
