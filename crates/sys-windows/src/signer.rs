@@ -1,10 +1,12 @@
+use crate::deadline::{run_bounded, spawn_thread};
 use crate::pe_version::{parse_version, MAX_FILE_BYTES};
-use crate::types::{Sha256Digest, SignatureError, SignatureOutcome, SignedFile, SignerChain, SignerFacts, TrustStatus, VerificationFile, Work};
+use crate::types::{
+    BoundedError, Sha256Digest, SignatureError, SignatureOutcome, SignedFile, SignerChain, SignerFacts, SpawnFn, TrustStatus, VerificationFile, Work,
+};
 use sha2::{Digest, Sha256};
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::mpsc::{channel, RecvTimeoutError, SendError};
 use std::time::Duration;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
@@ -173,21 +175,17 @@ pub fn read_bounded(reader: &mut dyn Read, max_bytes: u64) -> Result<Vec<u8>, Si
 }
 
 
-/// A failed send means the deadline already answered `Timeout` and dropped the receiver: logged, not an error.
-pub fn note_late_answer(sent: Result<(), SendError<Result<SignatureOutcome, SignatureError>>>) {
-    let late = sent.is_err();
-    tracing::debug!(late, "signature check answered after its deadline");
+/// Runs `work` on its own thread and waits at most `deadline`; a late worker is left to finish alone and the answer is `Timeout`.
+pub fn run_with_deadline(deadline: Duration, work: Work) -> Result<SignatureOutcome, SignatureError> {
+    run_with_deadline_using(deadline, spawn_thread, work)
 }
 
 
-/// Runs `work` on its own thread and waits at most `deadline`; a late worker is left to finish alone and the answer is `Timeout`.
-pub fn run_with_deadline(deadline: Duration, work: Work) -> Result<SignatureOutcome, SignatureError> {
-    let (sender, receiver) = channel();
-    let millis = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
-    std::thread::spawn(move || note_late_answer(sender.send(work())));
-    receiver.recv_timeout(deadline).map_err(|error| match error {
-        RecvTimeoutError::Timeout => SignatureError::Timeout { millis },
-        RecvTimeoutError::Disconnected => SignatureError::WorkerFailed,
+/// `run_with_deadline` with the thread start injected: a thread that cannot be created is `WorkerFailed`.
+pub fn run_with_deadline_using(deadline: Duration, spawn: SpawnFn, work: Work) -> Result<SignatureOutcome, SignatureError> {
+    run_bounded(deadline, spawn, work).map_err(|error| match error {
+        BoundedError::Timeout { millis } => SignatureError::Timeout { millis },
+        BoundedError::WorkerFailed => SignatureError::WorkerFailed,
     })?
 }
 

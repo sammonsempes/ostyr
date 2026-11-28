@@ -1,3 +1,4 @@
+use crate::probes::process_is_running;
 use crate::types::TestResult;
 use std::collections::BTreeSet;
 use std::io::Write;
@@ -10,7 +11,6 @@ use sys_windows::job_spawn::{
     JobOutput,
 };
 use sys_windows::session::ACTIVE_PROCESS_LIMIT;
-use sys_windows::test_probes::process_is_running;
 use sys_windows::types::ConsoleError;
 
 

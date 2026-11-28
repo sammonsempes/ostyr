@@ -1,5 +1,6 @@
 mod build;
 mod console;
+mod deadline;
 mod descriptor;
 mod job_command;
 #[cfg(windows)]
@@ -11,9 +12,15 @@ mod native;
 mod pe;
 mod pe_version;
 #[cfg(windows)]
+mod probes;
+#[cfg(windows)]
 mod session;
 #[cfg(windows)]
 mod signature;
 mod signer;
+mod sysmon_layout;
+#[cfg(windows)]
+mod sysmon_native;
+mod sysmon_read;
 mod types;
 mod walk;

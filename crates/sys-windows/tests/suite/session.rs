@@ -1,3 +1,4 @@
+use crate::probes::{holds_inheritable_pipe, process_is_running};
 use crate::types::TestResult;
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -11,7 +12,6 @@ use sys_windows::session::{
     close_console, job_limits, process_id, read_output, resize_console, shell_in_job, spawn_session, spawn_session_with, write_input, Session,
     ACTIVE_PROCESS_LIMIT, INHERIT_HANDLES,
 };
-use sys_windows::test_probes::{holds_inheritable_pipe, process_is_running};
 use sys_windows::types::ConsoleError;
 
 
