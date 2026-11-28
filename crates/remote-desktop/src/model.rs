@@ -71,9 +71,43 @@ pub struct Envelope {
 }
 
 
+/// Which half of a relay session the token admits: the viewer, or the device endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Viewer,
+    Device,
+}
+
+
+/// The RustDesk `ConnType` values the product issues; today only `DEFAULT_CONN` (value 0 of `hbb_common` `rendezvous.proto`), a remote desktop.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnType {
+    #[default]
+    DefaultConn,
+}
+
+
+/// The claims layout before `role` and `conn_type` existed; decoded only to name a roleless token.
+#[derive(Debug, Deserialize)]
+pub struct LegacyClaims {
+    pub key_id: String,
+    pub tenant: String,
+    pub session_id: [u8; SESSION_ID_LENGTH],
+    pub device_peer_id: String,
+    pub viewer_subject: String,
+    pub not_before: u64,
+    pub expires_at: u64,
+    pub nonce: Nonce,
+}
+
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayClaims {
     pub key_id: String,
+    pub role: Role,
+    pub conn_type: ConnType,
     pub tenant: String,
     pub session_id: [u8; SESSION_ID_LENGTH],
     pub device_peer_id: String,
@@ -91,6 +125,10 @@ pub struct IssueRequest {
     pub key_id: String,
     pub tenant: String,
     pub device_peer_id: String,
+    pub role: Role,
+    #[serde(default)]
+    pub conn_type: ConnType,
+    #[serde(default)]
     pub viewer_subject: String,
     pub lifetime_seconds: u64,
 }
@@ -162,4 +200,62 @@ pub struct Verifier {
 pub enum Line {
     Text(Vec<u8>),
     TooLong,
+}
+
+
+pub const MAX_FIRST_FRAME_BYTES: u32 = 1024;
+
+
+pub const HEADER_LENGTH_MASK: u8 = 0x03;
+
+
+pub const HEADER_LENGTH_SHIFT: u32 = 2;
+
+
+pub const BITS_PER_BYTE: u32 = 8;
+
+
+pub const ONE_BYTE_HEADER_MAX: u32 = 0x3F;
+
+
+pub const ONE_BYTE_HEADER_LENGTH: u8 = 1;
+
+
+pub const TWO_BYTE_HEADER_LENGTH: u8 = 2;
+
+
+/// RustDesk `rendezvous.proto` `RequestRelay` fields 1 to 8 (hbb_common, checked 2026-11-28); fields 9 to 11 are refused as unknown.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RequestRelay {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(string, tag = "2")]
+    pub uuid: String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub socket_addr: Vec<u8>,
+    #[prost(string, tag = "4")]
+    pub relay_server: String,
+    #[prost(bool, tag = "5")]
+    pub secure: bool,
+    #[prost(string, tag = "6")]
+    pub licence_key: String,
+    #[prost(int32, tag = "7")]
+    pub conn_type: i32,
+    #[prost(string, tag = "8")]
+    pub token: String,
+}
+
+
+/// The `union` oneof of `RendezvousMessage`, `request_relay` = 18 only.
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum RendezvousUnion {
+    #[prost(message, tag = "18")]
+    RequestRelay(RequestRelay),
+}
+
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RendezvousMessage {
+    #[prost(oneof = "RendezvousUnion", tags = "18")]
+    pub union: Option<RendezvousUnion>,
 }

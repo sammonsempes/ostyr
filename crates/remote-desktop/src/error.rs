@@ -24,6 +24,8 @@ pub enum ClaimError {
     Peer,
     #[error("the key id claim is invalid")]
     KeyId,
+    #[error("a device token carries a viewer subject")]
+    DeviceSubject,
 }
 
 
@@ -58,6 +60,10 @@ pub enum TokenError {
     Claims(#[from] ClaimError),
     #[error("the expected peer or tenant is invalid")]
     BadExpectation,
+    #[error("token has no role")]
+    MissingRole,
+    #[error("token is for another role")]
+    WrongRole,
     #[error("token is for another device")]
     WrongPeer,
     #[error("token is for another tenant")]
@@ -136,4 +142,22 @@ pub enum CliError {
     Unsupported,
     #[error("cannot inspect the seed file: {0}")]
     Inspect(#[source] io::Error),
+}
+
+
+/// Fixed texts: no variant carries peer bytes or the underlying decode error.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum FrameError {
+    #[error("the frame ended before its header or body was complete")]
+    Truncated,
+    #[error("the frame could not be read: {0:?}")]
+    Read(io::ErrorKind),
+    #[error("the frame body is larger than the first frame cap")]
+    TooLarge,
+    #[error("the frame body is not a valid protobuf message")]
+    Malformed,
+    #[error("the frame is not a RequestRelay message")]
+    WrongVariant,
+    #[error("the frame has unknown or duplicated fields or a non canonical encoding")]
+    NonCanonical,
 }
