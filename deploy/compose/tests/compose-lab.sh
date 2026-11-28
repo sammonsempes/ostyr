@@ -426,12 +426,16 @@ expect "the gateway logged both refused clients (none, other CA) as failed hands
 expect "the gateway published exactly two batches" test "$(remote "cd compose && sudo docker compose logs gateway 2>&1 | grep -c 'a batch was published'")" = 2
 remote "cd compose && sudo docker compose logs gateway 2>&1 | tail -n 20"
 expect "no event reached the stream from the clients that were refused" test "$(nats_box admin nats_admin_password stream info events --json | sed -n 's/.*"messages": *\([0-9]*\).*/\1/p' | head -n 1)" = 2
-expect "a container on ostyr_default cannot reach the gateway relay port at all (curl fails)" test "$(remote "sudo docker run --rm --network ostyr_default $NATS_BOX_IMAGE curl -sk --max-time 8 -o /dev/null https://172.29.64.11:7443/; echo \$?")" -ne 0
+expect "a container on ostyr_default cannot open a TCP connection to the gateway relay port (nc -z fails)" absent remote "sudo docker run --rm --network ostyr_default $NATS_BOX_IMAGE nc -z -w 5 172.29.64.11 7443"
+curl_status="$(remote "sudo docker run --rm --network ostyr_default $NATS_BOX_IMAGE curl -sk --max-time 8 -o /dev/null https://172.29.64.11:7443/; echo \$?")"
+expect "that container's curl ends with 7 (refused) or 28 (timeout), never 35 (reached and dropped later)" test "$curl_status" = 7 -o "$curl_status" = 28
 isolation_proofs="$(remote_stdin "cd compose && sudo bash -s -- $NATS_BOX_IMAGE" <"$TESTS_DIR/relay-isolation-proof.sh")"
 printf '%s\n' "$isolation_proofs"
 expect "from inside the relay ClickHouse, PostgreSQL and NATS are unreachable on their container addresses" test "$(grep -c -E '^connect (clickhouse|postgres|nats) .* unreachable$' <<<"$isolation_proofs")" = 3
 expect "from inside the relay the platform and the default-network gateway address are unreachable" test "$(grep -c -E '^connect (platform|gateway_default_ip) .* unreachable$' <<<"$isolation_proofs")" = 3
 expect "from inside the relay the database and NATS ports are unreachable on every bridge gateway and host address" test "$(grep -c -E '^connect (bridge_gateway|host_address) [0-9.]+:(5432|4222) reachable$' <<<"$isolation_proofs")" = 0
+expect "from inside the relay there is no global IPv6 address and nothing answers on the IPv6 loopback (relay_disable_ipv6 is printed, not asserted: Docker leaves it 0)" test "$(grep -c -E '^(relay_ipv6_addresses 0|connect ipv6_loopback \[::1\]:8443 unreachable)$' <<<"$isolation_proofs")" = 2
+expect "from inside the relay port 22 is probed on every bridge gateway and host address" test "$(grep -c -E '^connect (bridge_gateway|host_address) [0-9.]+:22 (reachable|unreachable)$' <<<"$isolation_proofs")" -ge 4
 expect "from inside the relay the gateway relay listener is reachable" grep -q '^connect gateway_relay_listener .* reachable$' <<<"$isolation_proofs"
 expect "the gateway forwards no packets (ip_forward 0)" grep -qx 'gateway_ip_forward 0' <<<"$isolation_proofs"
 expect "the gateway answered after the slow drip against its relay listener and NATS is healthy" nats_box admin nats_admin_password stream info events
@@ -489,7 +493,41 @@ expect "siem skipped the host metrics event (no row with that dataset in events)
 expect "metrics stored the host metric sample for the proof tenant" test "$(ingest_value metric_rows)" = 1
 expect "the stored sample value is the agent's 0.97" test "$(ingest_value metric_value)" = 0.97
 expect "the sample belongs to the tenant of the agent certificate only" test "$(ingest_value metric_tenants)" = "['default']"
+expect "the relay's window samples reached metric_samples through the spool (at least one window of 15 rows, read back as the reader)" test "$(ingest_value relay_rows_at_least_one_window)" = yes
+expect "the relay rows are exactly the 15 series, tenant default only, relay name edge" test "$(ingest_value relay_series) $(ingest_value relay_tenants) $(ingest_value relay_names)" = "15 ['default'] ['edge']"
 expect "the threshold rule raised exactly one alert row for the proof tenant" test "$(ingest_value alert_rows)" = 1
+spool_attacks="$(remote_stdin "cd compose && sudo bash -s -- $NATS_BOX_IMAGE" <"$TESTS_DIR/spool-attack-proof.sh")"
+printf '%s\n' "$spool_attacks"
+attack_value() {
+    printf '%s\n' "$spool_attacks" | sed -n "s/^$1 //p"
+}
+expect "a symlink to the metrics secret at the spool name is refused as open_failed" grep -q 'open_failed' <<<"$(attack_value attack_symlink_to_metrics_secret)"
+expect "the metrics secret text is in no metrics log line" test "$(attack_value attack_symlink_secret_in_logs)" = 0
+expect "a FIFO at the spool name is refused as not_regular" grep -q 'not_regular' <<<"$(attack_value attack_fifo)"
+expect "a symlink to /dev/zero is refused as open_failed" grep -q 'open_failed' <<<"$(attack_value attack_dev_zero_symlink)"
+expect "a directory at the spool name is refused as not_regular" grep -q 'not_regular' <<<"$(attack_value attack_directory)"
+expect "a sparse 1 GiB file is read in bounded chunks and counted line_too_long" grep -q 'line_too_long' <<<"$(attack_value attack_sparse_one_gib)"
+expect "the spool tmpfs holds at most 1 MiB however large the relay writes" test "$(attack_value attack_tmpfs_df_total_kb)" = 1024
+expect "a row of an unknown relay is refused as bad_relay" grep -q 'bad_relay' <<<"$(attack_value attack_unknown_relay)"
+expect "a replay of an old window is refused as not_later" grep -q 'not_later' <<<"$(attack_value attack_replay_of_old_rows)"
+expect "a row dated far in the future is refused as too_new" grep -q 'too_new' <<<"$(attack_value attack_one_honest_row_far_future)"
+expect "a duplicated key is refused as bad_json" grep -q 'bad_json' <<<"$(attack_value attack_duplicate_keys)"
+expect "rows one millisecond apart are refused as unaligned" grep -q 'unaligned' <<<"$(attack_value attack_one_millisecond_apart)"
+expect "no hostile row reached metric_samples" test "$(attack_value attack_marker_rows_after_hostile_rows)" = 0
+expect "a row dated far in the future is refused as too_new and stored nowhere" test "$(attack_value attack_marker_rows_after_far_future)" = 0
+expect "a replay of an old window stores nothing" test "$(attack_value attack_marker_rows_after_replay)" = 0
+expect "after a truncation to zero a valid row written next is stored exactly once (the reader recovered)" test "$(attack_value attack_marker_rows_after_truncation_then_valid_row)" = 1
+expect "with the spool tmpfs full the relay logged samples_failed within one window" test "$(attack_value attack_tmpfs_full_relay_logs)" -ge 1
+expect "after the tmpfs was freed a stored samples_skipped row carries the lost window count (at least 1)" test "$(attack_value attack_tmpfs_full_skipped_rows)" -ge 1
+expect "the metrics service is still running and was never restarted after the attacks" test "$(attack_value attack_metrics_still_running)" = "true 0"
+spool_restart="$(remote_stdin "cd compose && sudo bash -s -- $NATS_BOX_IMAGE" <"$TESTS_DIR/spool-restart-proof.sh")"
+printf '%s\n' "$spool_restart"
+restart_value() {
+    printf '%s\n' "$spool_restart" | sed -n "s/^$1 //p"
+}
+expect "after metrics was stopped for 5 windows the spool held at least 5 of them" test "$(restart_value restart_windows_expected)" -ge 5
+expect "after the restart every window written meanwhile is in metric_samples (0 missing)" test "$(restart_value restart_windows_missing)" = 0
+expect "after the restart the duplicated (series, window) groups of the last 16 windows are at most 16 x 15 (the 15-minute bound is inclusive)" test "$(restart_value restart_duplicates)" -le 240
 for volume in siemstate metricsstate alertsstate; do
     expect "$volume: the reload after SIGHUP is audited under the non-customer tenant all" test "$(ingest_value "${volume}_audit_all")" -ge 1
     expect "$volume: no audit line carries a customer tenant" test "$(ingest_value "${volume}_audit_other")" = 0

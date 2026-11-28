@@ -43,6 +43,9 @@ ALERTS_SECRETS = "    secrets: [pg_ca, metricalerts_pg_password, metricalerts_cl
 ALERTS_VOLUME = "      - alertsstate:/var/lib/ostyr-metric-alerts\n"
 RELAY_NETWORKS = "      relay_edge: {}\n      relay_net:\n        ipv4_address: 172.29.64.12\n"
 RELAY_MOUNT = "      - ./config/relay:/etc/ostyr/relay:ro\n"
+SPOOL_RELAY_VOLUME = "      - relayspool:/var/lib/ostyr-relay-spool\n"
+SPOOL_METRICS_VOLUME = "      - relayspool:/var/lib/ostyr-relay-spool:ro\n"
+SPOOL_OPTIONS = "o: size=1m,uid=65531,mode=0755,nosuid,nodev,noexec\n"
 RELAY_PORT = '    ports:\n      - "0.0.0.0:7443:7443"\n'
 
 
@@ -217,6 +220,12 @@ MUTANTS = {
     "metricalerts_bind_secrets": lambda text: replace_once(text, ALERTS_VOLUME, ALERTS_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
     "metricalerts_state_shared": lambda text: replace_once(text, ALERTS_VOLUME, "      - state:/var/lib/ostyr-metric-alerts\n"),
     "metricalerts_root": lambda text: replace_once(text, "    user: 65527:65527\n", "    user: 0:0\n"),
+    "spool_metrics_writable": lambda text: replace_once(text, SPOOL_METRICS_VOLUME, SPOOL_RELAY_VOLUME),
+    "spool_on_siem": lambda text: replace_once(text, SIEM_VOLUME, SIEM_VOLUME + SPOOL_METRICS_VOLUME),
+    "spool_relay_unmounted": lambda text: replace_once(text, SPOOL_RELAY_VOLUME, ""),
+    "spool_uncapped": lambda text: replace_once(text, SPOOL_OPTIONS, "o: uid=65531,mode=0755,nosuid,nodev,noexec\n"),
+    "spool_exec_allowed": lambda text: replace_once(text, SPOOL_OPTIONS, "o: size=1m,uid=65531,mode=0755,nosuid,nodev\n"),
+    "spool_mode_open": lambda text: replace_once(text, SPOOL_OPTIONS, "o: size=1m,uid=65531,mode=1777,nosuid,nodev,noexec\n"),
     "web_secret_extra": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, store_key]\n"),
 }
 

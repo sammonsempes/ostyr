@@ -1,7 +1,7 @@
 use crate::error::SettingsError;
 use crate::model::{
-    RelaySettings, AGENT_CONNECT_TIMEOUT_SECONDS, ALLOWED_PUNCTUATION, DESCRIPTORS_PER_CONNECTION, MAX_CONNECTIONS_LIMIT, MAX_SECONDS_LIMIT,
-    MAX_SETTINGS_BYTES, MIN_IDLE_SECONDS, MIN_LIFETIME_SECONDS, RESERVED_FDS, SETTINGS_FILE_CLASS, SETTINGS_SECTION,
+    RelaySettings, AGENT_CONNECT_TIMEOUT_SECONDS, ALLOWED_PUNCTUATION, DESCRIPTORS_PER_CONNECTION, MAX_CONNECTIONS_LIMIT, MAX_RELAY_NAME_BYTES,
+    MAX_SECONDS_LIMIT, MAX_SETTINGS_BYTES, MIN_IDLE_SECONDS, MIN_LIFETIME_SECONDS, RESERVED_FDS, SETTINGS_FILE_CLASS, SETTINGS_SECTION,
 };
 use core_config::error::ConfigError;
 use core_config::parse::{parse_document, read_bytes_capped};
@@ -45,6 +45,16 @@ pub fn self_loop(listen: SocketAddr, upstream: SocketAddr) -> bool {
 }
 
 
+/// One to 63 characters of `[a-z0-9-]`, no leading `-`: the `relay` label value, never derived from an address.
+pub fn valid_relay_name(name: &str) -> bool {
+    (1..=MAX_RELAY_NAME_BYTES).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+
 /// Names of the settings that are out of bounds or inconsistent.
 pub fn invalid_settings(settings: &RelaySettings) -> Vec<&'static str> {
     [
@@ -72,6 +82,15 @@ pub fn invalid_settings(settings: &RelaySettings) -> Vec<&'static str> {
         (
             "idle_seconds must not exceed max_lifetime_seconds",
             settings.idle_seconds > settings.max_lifetime_seconds,
+        ),
+        (
+            "spool_dir must be an absolute path",
+            settings.spool_dir.as_deref().is_some_and(|path| !path.is_absolute()),
+        ),
+        ("relay_name", settings.relay_name.as_deref().is_some_and(|name| !valid_relay_name(name))),
+        (
+            "spool_dir and relay_name go together",
+            settings.spool_dir.is_some() != settings.relay_name.is_some(),
         ),
     ]
     .into_iter()
@@ -108,12 +127,18 @@ pub fn validate_settings(settings: &RelaySettings, soft: u64) -> Result<(), Sett
 }
 
 
-/// A reload may not change `listen`; everything else is validated like the first load.
-pub fn validate_reload(candidate: &RelaySettings, started: SocketAddr, soft: u64) -> Result<(), SettingsError> {
-    if candidate.listen == started {
-        validate_settings(candidate, soft)
+/// The settings read at start only: the listening socket and where and as whom the samples are written.
+pub fn start_only_changed(candidate: &RelaySettings, started: &RelaySettings) -> bool {
+    candidate.listen != started.listen || candidate.spool_dir != started.spool_dir || candidate.relay_name != started.relay_name
+}
+
+
+/// A reload may not change the start-only settings; everything else is validated like the first load.
+pub fn validate_reload(candidate: &RelaySettings, started: &RelaySettings, soft: u64) -> Result<(), SettingsError> {
+    if start_only_changed(candidate, started) {
+        Err(SettingsError::StartOnlyChanged)
     } else {
-        Err(SettingsError::ListenChanged)
+        validate_settings(candidate, soft)
     }
 }
 
@@ -158,10 +183,10 @@ pub fn settings_loader(path: PathBuf) -> Box<LoaderFn<RelaySettings>> {
 }
 
 
-pub fn settings_subscriber(started: SocketAddr) -> Subscriber<RelaySettings> {
+pub fn settings_subscriber(started: RelaySettings) -> Subscriber<RelaySettings> {
     Subscriber {
         section: SETTINGS_SECTION.to_owned(),
-        validate: Box::new(move |candidate| validate_reload(candidate, started, nofile_soft_limit()).map_err(BoxError::from)),
+        validate: Box::new(move |candidate| validate_reload(candidate, &started, nofile_soft_limit()).map_err(BoxError::from)),
         apply: Box::new(|_applied| ()),
     }
 }
@@ -178,7 +203,7 @@ pub fn open_settings_engine(
     let first = current_config(&engine);
     validate_settings(&first, soft)?;
     Ok(ReloadEngine {
-        subscribers: vec![settings_subscriber(first.listen)],
+        subscribers: vec![settings_subscriber(first.as_ref().clone())],
         ..engine
     })
 }

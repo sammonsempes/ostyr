@@ -8,6 +8,7 @@ IMAGE="${1:?usage: ingest-proof.sh <nats-box image>}"
 SECRETS="$PWD/secrets"
 readonly IMAGE SECRETS
 readonly ATTEMPTS=60
+readonly RELAY_WINDOW_ROWS=15
 readonly PAUSE_SECONDS=5
 readonly RELOAD_PAUSE_SECONDS=5
 
@@ -21,6 +22,22 @@ alert_count() {
     script="PGPASSWORD=\"\$(cat /run/pgtls/service_password)\" psql \"host=postgres dbname=ostyr user=ostyr_service sslmode=verify-full sslrootcert=/run/secrets/pg_ca\" -At \
         -c \"select count(*) from alerts where tenant = 'default' and rule_id like '%host.cpu.high'\""
     docker compose exec -T postgres bash -s <<<"$script" 2>&1
+}
+
+relay_rows() {
+    reader_query "SELECT count() FROM metric_samples WHERE tenant = 'default' AND startsWith(metric, 'ostyr.relay.')"
+}
+
+wait_for_relay_window() {
+    local value="none" _attempt
+    for _attempt in $(seq 1 "$ATTEMPTS"); do
+        value="$(relay_rows | tr -d '\n')"
+        if [[ "$value" =~ ^[0-9]+$ && "$value" -ge "$RELAY_WINDOW_ROWS" ]]; then
+            break
+        fi
+        sleep "$PAUSE_SECONDS"
+    done
+    printf '%s' "$value"
 }
 
 wait_for_rows() {
@@ -52,6 +69,11 @@ printf 'host_event_rows_in_events %s\n' "$(reader_query "SELECT count() FROM eve
 printf 'metric_rows %s\n' "$(wait_for_rows metric_rows)"
 printf 'metric_value %s\n' "$(reader_query "SELECT max(value) FROM metric_samples WHERE tenant = 'default' AND metric = 'system.cpu.utilization'" | tr -d '\n')"
 printf 'metric_tenants %s\n' "$(reader_query "SELECT groupArray(DISTINCT tenant) FROM metric_samples WHERE metric = 'system.cpu.utilization'" | tr -d '\n')"
+printf 'relay_rows_at_least_one_window %s\n' "$(wait_for_relay_window | awk -v need="$RELAY_WINDOW_ROWS" '$1 >= need {print "yes"; next} {print "no " $1}')"
+printf 'relay_series %s\n' "$(reader_query "SELECT uniqExact(metric, labels) FROM metric_samples WHERE tenant = 'default' AND startsWith(metric, 'ostyr.relay.')" | tr -d '\n')"
+printf 'relay_tenants %s\n' "$(reader_query "SELECT groupArray(DISTINCT tenant) FROM metric_samples WHERE startsWith(metric, 'ostyr.relay.')" | tr -d '\n')"
+printf 'relay_names %s\n' "$(reader_query "SELECT groupArray(DISTINCT labels['relay']) FROM metric_samples WHERE startsWith(metric, 'ostyr.relay.')" | tr -d '\n')"
+printf 'relay_duplicates %s\n' "$(reader_query "SELECT count() FROM (SELECT metric, labels, \`@timestamp\` FROM metric_samples WHERE startsWith(metric, 'ostyr.relay.') GROUP BY metric, labels, \`@timestamp\` HAVING count() > 1)" | tr -d '\n')"
 printf 'alert_rows %s\n' "$(wait_for_rows alert_count)"
 CONFIG="$PWD/config"
 BACKUP="$(mktemp -d)"

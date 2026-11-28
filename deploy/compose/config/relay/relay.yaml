@@ -1,2 +1,4 @@
 listen: "0.0.0.0:7443"
 upstream: "172.29.64.11:7443"
+spool_dir: /var/lib/ostyr-relay-spool
+relay_name: edge

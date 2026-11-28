@@ -144,6 +144,7 @@ services:
     volumes:
       - ./config/relay:/etc/ostyr/relay:ro
       - relaystate:/var/lib/ostyr-relay
+      - relayspool:/var/lib/ostyr-relay-spool
     networks:
       relay_edge: {}
       relay_net:
@@ -226,6 +227,7 @@ services:
     volumes:
       - ./config:/etc/ostyr:ro
       - metricsstate:/var/lib/ostyr-metrics
+      - relayspool:/var/lib/ostyr-relay-spool:ro
   metricalerts:
     image: ostyr-platform:local
     pull_policy: never
@@ -268,6 +270,12 @@ volumes:
   natsdata: {}
   gatewaystate: {}
   relaystate: {}
+  relayspool:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=1m,uid=65531,mode=0755,nosuid,nodev,noexec
   chdata: {}
   siemstate: {}
   metricsstate: {}

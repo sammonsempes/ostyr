@@ -64,7 +64,15 @@ pub type Tally = BTreeMap<String, u64>;
 pub type StoreFn = dyn Fn(&MetricsSettings, &[Batch]) -> Result<usize, InsertError>;
 
 
+/// The same sender as a function pointer, for a thread that owns it.
+pub type SendFn = fn(&MetricsSettings, &[Batch]) -> Result<usize, InsertError>;
+
+
 pub type NowFn = dyn Fn() -> u64;
+
+
+/// The last window accepted per series, by index into the spool's fixed series table.
+pub type Windows = BTreeMap<usize, u64>;
 
 
 /// Raised by SIGINT and SIGTERM, read by the loop between two cycles.

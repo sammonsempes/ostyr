@@ -1,6 +1,7 @@
 use crate::audit::{append_entry, lifecycle_entry, reload_context, shared_audit, START_ACTION, STOP_ACTION};
 use crate::error::RelayError;
 use crate::model::{Options, Paths, Runtime, DEBOUNCE_MILLIS};
+use crate::samples::real_sampling;
 use crate::server::{run_relay, tcp_accept, tcp_connect};
 use crate::settings::{nofile_soft_limit, open_settings_engine};
 use crate::types::ShutdownSignal;
@@ -115,7 +116,15 @@ pub async fn run_runtime(runtime: Runtime, listener: TcpListener, stop: Shutdown
     let settings = current_config(&runtime.engine);
     let started = [("listen", settings.listen.to_string()), ("upstream", settings.upstream.to_string())];
     append_entry(&runtime.log, lifecycle_entry(&runtime.settings_path, START_ACTION, &started))?;
-    let cut = run_relay(tcp_accept(listener), tcp_connect(), Arc::clone(&runtime.engine), stop, options).await;
+    let cut = run_relay(
+        tcp_accept(listener),
+        tcp_connect(),
+        Arc::clone(&runtime.engine),
+        stop,
+        options,
+        real_sampling(),
+    )
+    .await;
     append_entry(
         &runtime.log,
         lifecycle_entry(&runtime.settings_path, STOP_ACTION, &[("cut", cut.to_string())]),
