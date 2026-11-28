@@ -20,6 +20,15 @@ pub enum Severity {
 }
 
 
+/// The period a baseline learns: 24 hour-of-day buckets or 168 hour-of-week buckets, in UTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Season {
+    Day,
+    Week,
+}
+
+
 /// `clear` is the level a firing alert must cross back over to resolve; absent, it equals `threshold`. Durations are in seconds.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -36,6 +45,15 @@ pub enum Condition {
     },
     Absence {
         interval: u64,
+    },
+    Baseline {
+        season: Season,
+        direction: Direction,
+        history: u64,
+        deviations: f64,
+        clear: Option<f64>,
+        min_samples: usize,
+        min_scale: f64,
     },
     Forecast {
         window: u64,

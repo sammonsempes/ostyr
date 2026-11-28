@@ -4,7 +4,7 @@ mod common;
 use common::types::TestResult;
 use core_config::parse::parse_document;
 use metric_alerts::error::RuleError;
-use metric_alerts::evaluate::{evaluate, evaluate_with_capacity};
+use metric_alerts::evaluate::{evaluate, evaluate_with_capacity, Inputs};
 use metric_alerts::forecast::{fit, forecast, forecast_holds, window_points, Forecast};
 use metric_alerts::model::{Capacity, Condition, Rule};
 use metric_alerts::rules::{parse_rules, validate_rule};
@@ -178,7 +178,16 @@ fn metric_capacity_needs_its_value() -> TestResult {
     ));
     let ramp = series("ramp")?;
     assert_eq!(evaluate(&rule, &ramp, &AlertState::default(), NOW), AlertState::Inactive);
-    let state = evaluate_with_capacity(&rule, &ramp, Some(CAPACITY), &AlertState::default(), NOW);
+    let state = evaluate_with_capacity(
+        &rule,
+        &ramp,
+        &Inputs {
+            capacity: Some(CAPACITY),
+            history: &[],
+        },
+        &AlertState::default(),
+        NOW,
+    );
     assert_eq!(state, AlertState::Firing { since: NOW });
     Ok(())
 }

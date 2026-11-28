@@ -1,3 +1,4 @@
+use crate::baseline::scored_of;
 use crate::forecast::{forecast_holds, window_points};
 use crate::model::{Capacity, Condition, Direction, Rule};
 use crate::state::{active_since, next_state, AlertState};
@@ -14,18 +15,31 @@ pub struct Level {
 }
 
 
+/// The extra inputs of an evaluation: the latest value of a metric capacity, and the history series of a baseline rule.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Inputs<'a> {
+    pub capacity: Option<f64>,
+    pub history: &'a [Point],
+}
+
+
 /// New alert state for `rule` over `series` at time `now`; a forecast against a metric capacity never holds here, see `evaluate_with_capacity`.
 pub fn evaluate(rule: &Rule, series: &[Point], previous: &AlertState, now: Timestamp) -> AlertState {
-    evaluate_with_capacity(rule, series, None, previous, now)
+    evaluate_with_capacity(rule, series, &Inputs::default(), previous, now)
 }
 
 
 /// Like `evaluate`, with the latest value of the capacity metric for a forecast rule whose capacity is a metric; the series may be unsorted.
-pub fn evaluate_with_capacity(rule: &Rule, series: &[Point], capacity_value: Option<f64>, previous: &AlertState, now: Timestamp) -> AlertState {
+pub fn evaluate_with_capacity(rule: &Rule, series: &[Point], inputs: &Inputs<'_>, previous: &AlertState, now: Timestamp) -> AlertState {
     let held = match &rule.condition {
         Condition::Absence { interval } => absence_start(series, *interval, previous, now),
         Condition::Threshold { direction, threshold, clear } => level_start(&sorted(series), &level_of(*direction, *threshold, *clear), previous),
         Condition::Rate { direction, threshold, clear } => level_start(&rates(&sorted(series)), &level_of(*direction, *threshold, *clear), previous),
+        Condition::Baseline { deviations, clear, .. } => level_start(
+            &scored_of(&rule.condition, series, inputs.history).scores,
+            &level_of(Direction::Above, *deviations, *clear),
+            previous,
+        ),
         Condition::Forecast {
             window,
             capacity,
@@ -34,7 +48,7 @@ pub fn evaluate_with_capacity(rule: &Rule, series: &[Point], capacity_value: Opt
             min_points,
         } => forecast_start(
             &window_points(series, *window, now),
-            capacity_of(capacity, capacity_value),
+            capacity_of(capacity, inputs.capacity),
             (*horizon, *min_confidence, *min_points),
             previous,
             now,

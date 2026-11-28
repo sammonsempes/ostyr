@@ -1,11 +1,15 @@
+use crate::baseline::HISTORY_STEP_SECONDS;
 use crate::error::RuleError;
 use crate::evaluate::ABSENCE_INTERVALS;
 use crate::model::{Capacity, Condition, Direction, Rule};
 use crate::rules::MAX_LABELS;
 use crate::types::{Point, QueryParams};
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
+use siem_schema::error::SchemaError;
 use siem_schema::identifier::{quote_identifier, validate_identifier};
-use siem_schema::metrics::{pick_table, table_name, MetricsRetention, MetricsTable, BUCKET_COLUMN};
+use siem_schema::metrics::{
+    check_retention, pick_table, table_name, table_retention, MetricsRetention, MetricsTable, BUCKET_COLUMN, SECONDS_PER_DAY,
+};
 use siem_schema::schema::{TENANT_COLUMN, TIMESTAMP_COLUMN};
 
 
@@ -48,6 +52,7 @@ pub fn window_and_step(rule: &Rule) -> (u64, u64) {
             rule.hold_for.saturating_add(EVALUATION_STEP_SECONDS.saturating_mul(RATE_MARGIN_STEPS)),
             EVALUATION_STEP_SECONDS,
         ),
+        Condition::Baseline { .. } => (rule.hold_for.saturating_add(EVALUATION_STEP_SECONDS), EVALUATION_STEP_SECONDS),
         Condition::Absence { interval } => (interval.saturating_mul(ABSENCE_INTERVALS.saturating_add(1)), (*interval).max(1)),
         Condition::Forecast { window, min_points, .. } => (*window, window.checked_div(*min_points as u64).unwrap_or(*window).max(1)),
     }
@@ -63,7 +68,7 @@ pub fn aggregate_of(condition: &Condition) -> Aggregate {
         Condition::Threshold {
             direction: Direction::Below, ..
         } => Aggregate::Min,
-        Condition::Rate { .. } | Condition::Absence { .. } | Condition::Forecast { .. } => Aggregate::Last,
+        Condition::Rate { .. } | Condition::Absence { .. } | Condition::Forecast { .. } | Condition::Baseline { .. } => Aggregate::Last,
     }
 }
 
@@ -135,9 +140,57 @@ pub fn metric_sql(
     aggregate: Aggregate,
 ) -> Result<MetricQuery, RuleError> {
     let (window, step) = window_and_step(rule);
-    let table = pick_table(settings, window, step)?;
+    let span = Span {
+        from: now.saturating_sub(window),
+        to: now,
+        table: pick_table(settings, window, step)?,
+    };
+    range_sql(rule, tenant, &span, (metric, aggregate))
+}
+
+
+/// The 1 h table, when its retention covers `range` seconds; never a coarser tier (a daily point cannot give an hour bucket) and never the raw table.
+pub fn hour_table(settings: &MetricsRetention, range: u64) -> Result<MetricsTable, SchemaError> {
+    check_retention(settings)?;
+    let retained = u64::from(table_retention(settings, MetricsTable::Hour).days).saturating_mul(SECONDS_PER_DAY);
+    (range <= retained)
+        .then_some(MetricsTable::Hour)
+        .ok_or(SchemaError::NoMetricsTable(range, HISTORY_STEP_SECONDS))
+}
+
+
+/// Query of the history of a baseline rule over the 1 h table, ending one hour bucket before the recent window starts so that no bucket holds a recent sample; `None` for every other rule.
+pub fn baseline_sql(rule: &Rule, tenant: &TenantScope, now: u64, settings: &MetricsRetention) -> Result<Option<MetricQuery>, RuleError> {
+    match &rule.condition {
+        Condition::Baseline { history, .. } => {
+            let (recent, _) = window_and_step(rule);
+            let to = now.saturating_sub(recent).saturating_sub(HISTORY_STEP_SECONDS);
+            let range = recent.saturating_add(HISTORY_STEP_SECONDS).saturating_add(*history);
+            let span = Span {
+                from: to.saturating_sub(*history),
+                to,
+                table: hour_table(settings, range)?,
+            };
+            range_sql(rule, tenant, &span, (&rule.metric, Aggregate::Last)).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+
+/// The time range of a query in seconds and the table it reads.
+#[derive(Debug, Clone, Copy)]
+pub struct Span {
+    pub from: u64,
+    pub to: u64,
+    pub table: MetricsTable,
+}
+
+
+/// One parameterised query over `span` for `(metric, aggregate)`.
+pub fn range_sql(rule: &Rule, tenant: &TenantScope, span: &Span, (metric, aggregate): (&str, Aggregate)) -> Result<MetricQuery, RuleError> {
+    let table = span.table;
     let (clauses, label_params) = selector_clauses(rule)?;
-    let from = now.saturating_sub(window);
     let name = quote_identifier(table_name(table))?;
     let time = quote_identifier(time_column(table))?;
     let tenant_column = quote_identifier(TENANT_COLUMN)?;
@@ -149,8 +202,8 @@ pub fn metric_sql(
     let base = vec![
         ("tenant".to_string(), tenant_of(tenant).to_owned()),
         ("metric".to_string(), metric.to_owned()),
-        ("from".to_string(), from.to_string()),
-        ("to".to_string(), now.to_string()),
+        ("from".to_string(), span.from.to_string()),
+        ("to".to_string(), span.to.to_string()),
     ];
     Ok(MetricQuery {
         sql,
