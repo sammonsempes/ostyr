@@ -1,0 +1,30 @@
+# ostyr-detect
+
+Stream detection service: events from NATS JetStream through the correlation rules into the alert store, and, with a `retro` section, a scheduled retro run over ClickHouse that raises alerts for the base rules tagged `ostyr.retro`.
+
+## Retro settings
+
+```yaml
+sink: postgres
+retro:
+  tenants: [tenant-a, tenant-b]
+  reader:
+    url: "https://clickhouse.example:8443"
+    user: retro_reader
+    password_file: /etc/ostyr/clickhouse-retro.password
+    database: ostyr
+    timeout_ms: 300000
+    max_rows: 10000
+    max_execution_seconds: 300
+    max_rows_to_read: 10000000000
+```
+
+`retro.tenants` and the presence of the section are read at start only (a change is refused and audited); `reader` is read again on every reload. `retro` needs `sink: postgres`. The state directory `checkpoint_dir` is created `0700` and must belong to the service user: the service refuses a directory open to group or others, or one reached through a link.
+
+## Stop bound
+
+An interrupt (SIGINT or SIGTERM) ends the service after the retro step in flight: one step is never cut, because a statement dropped by the client may still commit on the server. Once the stop is asked the retro insert refuses a reconnect (a reconnect migrates the schema and may wait for the migration lock), so at most one connect is in flight. The longest wait is
+
+`start phase + read timeout + connect + chunks x insert window + fsync`
+
+with `start phase` = 2 x 5 s (the state directory check and the cursor file), `read timeout` = `retro.reader.timeout_ms` (at most 300 s), `insert window` = 2 x `statement_timeout_secs` + 5 s (core-pg `QUERY_WINDOWS` and its client margin), `chunks` = (`max_rows` + 2) divided by 500 rounded up, `fsync` = 5 s, and `connect` = `connect_timeout_secs`, plus 4 insert windows (the reads of the schema check), plus the bootstrap under the migration lock and each of the 6 migrations pending at the migration deadline (core-pg `migration_deadline`: at least 3600 s, plus its margin of 5 s), plus one retry (a read and a migration) per migration. For `timeout_ms` 300000, `max_rows` 10000, `statement_timeout_secs` 30 and `connect_timeout_secs` 5 the bound is 49200 s. The connect term dominates: it is the worst case of a migration lock held by another service for the whole migration deadline, and an up to date schema reaches only a small part of it. Set `TimeoutStopSec` above the bound of your own settings, or accept that the supervisor ends the service with a SIGKILL, which can leave a statement running in the database after the process is gone.

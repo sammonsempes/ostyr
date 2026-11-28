@@ -1,25 +1,27 @@
 use crate::detect::{checkpoint_if_dirty, detection_sink, new_detector, save_all};
 use crate::error::DetectionError;
 use crate::model::{
-    AlertStore, CommitPolicy, Detector, SinkKind, INGEST_REQUEST_ID, MAX_ALERTS_PER_BATCH, MAX_COMMIT_ATTEMPTS, MAX_ROTATED_FILES, MAX_STORED_ALERTS,
-    MAX_TENANTS, MODULE, PG_REQUEST_ID, RULES_REQUEST_ID,
+    AlertStore, CommitPolicy, Detector, RetroParts, SinkKind, INGEST_REQUEST_ID, MAX_ALERTS_PER_BATCH, MAX_COMMIT_ATTEMPTS, MAX_ROTATED_FILES,
+    MAX_STORED_ALERTS, MAX_TENANTS, MODULE, PG_REQUEST_ID, RETRO_REQUEST_ID, RULES_REQUEST_ID,
 };
 use crate::pg::{open_pg_store, system_micros};
-use crate::settings::{fixed_paths, load_detection_file, open_ingest, open_pg_engine, open_rules_engine};
+use crate::reload_signals::{early_reloads, spawn_reload, stop_reloads};
+use crate::retro_start::{finish_retro, real_adapters, start_retro};
+use crate::settings::{fixed_paths, load_detection_file, open_ingest, open_pg_engine, open_retro_engine, open_rules_engine};
+use crate::state_dir::open_state_dir;
 use crate::store::open_alert_store;
-use crate::types::{AlertSinkFn, ClockFn, SharedStopFn, SleepFn};
-use agent_channel::app::{alerting_audit, debounce, keep_signals, reload_context, shared_log_audit};
+use crate::types::{AlertSinkFn, ClockFn, ReloadGuard, SharedStopFn, SleepFn};
+use agent_channel::app::{alerting_audit, debounce, reload_context, shared_log_audit};
 use core_audit::log::open_file_log;
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::reload::ReloadEngine;
-use core_config::watch::watch_files;
+use core_config::watch::{stop_watcher, watch_files};
 use siem_ingest::batcher::{new_batcher, real_sleep, system_clock};
 use siem_ingest::model::{LoopReport, Pipeline, Wiring};
 use siem_ingest::nats::nats_wiring;
 use siem_ingest::pipeline::{new_pipeline, run_loop};
 use siem_ingest::settings::IngestSettings;
 use siem_ingest::types::StopFn;
-use std::fs::create_dir_all;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -48,8 +50,9 @@ pub fn run_detection(pipeline: &mut Pipeline, detector: Arc<Detector>, stop: Box
 }
 
 
-/// The whole service: audit log, settings and rule engines (watched files and `SIGHUP`), alerts file, bus wiring, then the loop.
+/// The whole service: SIGHUP first, engines, wiring, the loop; then the retro thread, each watcher and each reload thread are stopped explicitly.
 pub fn run_service(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkFn) -> Result<LoopReport, DetectionError> {
+    let early = early_reloads()?;
     let file = load_detection_file(path)?;
     let log = Arc::new(open_file_log(&file.audit_file)?);
     let ingest = Arc::new(open_ingest(
@@ -64,7 +67,7 @@ pub fn run_service(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkFn) ->
         alerting_audit(shared_log_audit(&log)),
         reload_context(path, MODULE, AUDIT_TENANT, RULES_REQUEST_ID),
     )?);
-    create_dir_all(&file.checkpoint_dir)?;
+    let state_dir = open_state_dir(&file.checkpoint_dir)?;
     let pg_engine = match file.sink {
         SinkKind::File => None,
         SinkKind::Postgres => Some(Arc::new(open_pg_engine(
@@ -74,6 +77,20 @@ pub fn run_service(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkFn) ->
             reload_context(path, MODULE, AUDIT_TENANT, PG_REQUEST_ID),
         )?)),
     };
+    let retro_opened = file
+        .retro
+        .as_ref()
+        .map(|_| {
+            open_retro_engine(
+                path.to_path_buf(),
+                fixed_paths(&file),
+                alerting_audit(shared_log_audit(&log)),
+                reload_context(path, MODULE, AUDIT_TENANT, RETRO_REQUEST_ID),
+            )
+            .map(Arc::new)
+        })
+        .transpose();
+    let retro_engine = retro_opened?;
     let store = Arc::new(match &pg_engine {
         None => open_alert_store(&file.alerts_file, MAX_STORED_ALERTS, MAX_ROTATED_FILES)?,
         Some(engine) => AlertStore::Postgres(open_pg_store(Arc::clone(engine), system_micros)?),
@@ -101,16 +118,49 @@ pub fn run_service(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkFn) ->
         .cloned()
         .chain([file.mapping_file.clone(), path.to_path_buf()])
         .collect();
-    let _ingest_watch = watch_files(Arc::clone(&ingest), &[path.to_path_buf()], debounce())?;
-    let _rules_watch = watch_files(Arc::clone(&rules), &rule_watch, debounce())?;
+    let retro_watched: Vec<PathBuf> = vec![path.to_path_buf(), file.mapping_file.clone()];
+    let ingest_watch = watch_files(Arc::clone(&ingest), &[path.to_path_buf()], debounce())?;
+    let rules_watch = watch_files(Arc::clone(&rules), &rule_watch, debounce())?;
     let pg_watch = pg_engine
         .as_ref()
         .map(|engine| watch_files(Arc::clone(engine), &[path.to_path_buf()], debounce()))
         .transpose();
-    let _pg_watch = pg_watch?;
-    let _pg_signals = pg_engine.map(keep_signals).transpose()?;
-    let _ingest_signals = keep_signals(Arc::clone(&ingest))?;
-    let _rules_signals = keep_signals(rules)?;
-    let mut pipeline = detection_pipeline(ingest, Arc::clone(&detector), wiring, (system_clock, real_sleep));
-    run_detection(&mut pipeline, detector, Box::new(move || (*shared_stop)()))
+    let pg_watch_kept = pg_watch?;
+    let retro_watch = retro_engine
+        .as_ref()
+        .map(|engine| watch_files(Arc::clone(engine), &retro_watched, debounce()))
+        .transpose();
+    let retro_watch_kept = retro_watch?;
+    let reload_guards: Vec<ReloadGuard> = [Some(spawn_reload(early.ingest, &ingest)), Some(spawn_reload(early.rules, &rules))]
+        .into_iter()
+        .chain([
+            pg_engine.as_ref().map(|engine| spawn_reload(early.pg, engine)),
+            retro_engine.as_ref().map(|engine| spawn_reload(early.retro, engine)),
+        ])
+        .flatten()
+        .collect();
+    let retro_parts = file
+        .retro
+        .as_ref()
+        .zip(retro_engine)
+        .zip(pg_engine)
+        .map(|((section, config), pg)| RetroParts {
+            config,
+            rules: Arc::clone(&rules),
+            pg,
+            tenants: section.tenants.clone(),
+            state_dir,
+        });
+    let started = start_retro(retro_parts, Arc::clone(&shared_stop), real_adapters());
+    let outcome = started.and_then(|retro_handle| {
+        let mut pipeline = detection_pipeline(ingest, Arc::clone(&detector), wiring, (system_clock, real_sleep));
+        let loop_outcome = run_detection(&mut pipeline, detector, Box::new(move || (*shared_stop)()));
+        finish_retro(retro_handle);
+        loop_outcome
+    });
+    stop_watcher(ingest_watch);
+    stop_watcher(rules_watch);
+    pg_watch_kept.into_iter().chain(retro_watch_kept).for_each(stop_watcher);
+    stop_reloads(reload_guards);
+    outcome
 }

@@ -6,13 +6,15 @@ use crate::logging::service_subscriber;
 use crate::run::run_service;
 use crate::store::commit_alerts;
 use crate::types::{SharedStopFn, StopFlag};
+use signal_hook::iterator::Signals;
 use std::env::VarError;
 use std::io::{self, stderr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread;
 use thiserror::Error;
-use tracing::warn;
+use tracing::{info, warn};
 
 
 pub const USAGE: &str = "usage: ostyr-detect <detection.yaml>";
@@ -22,6 +24,9 @@ pub const RUST_LOG: &str = "RUST_LOG";
 
 
 pub const STOP_SIGNALS: &[i32] = &[signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM];
+
+
+pub const SIGNAL_THREAD_NAME: &str = "stop-signals";
 
 
 pub const EXIT_STOPPED: u8 = 0;
@@ -81,13 +86,25 @@ pub fn install_logging(directives: Option<&str>) -> Result<(), ServeError> {
 }
 
 
-/// Each of `signals` raises the returned flag; the loop reads it between two cycles.
+/// The first signal raises the flag, any later one is logged and changes nothing.
+pub fn note_signal(stop: &AtomicBool, signal: i32) {
+    if stop.swap(true, Ordering::SeqCst) {
+        warn!(signal, "a stop is already in progress, the signal is ignored");
+    } else {
+        info!(signal, "stop requested, the retro step and the batch in flight finish first");
+    }
+}
+
+
+/// Each of `signals` raises the returned flag; the loop reads it between two cycles. The handlers exist when this returns; a thread logs every signal.
 pub fn register_stop(signals: &[i32]) -> io::Result<StopFlag> {
     let stop: StopFlag = Arc::new(AtomicBool::new(false));
-    signals
-        .iter()
-        .try_for_each(|signal| signal_hook::flag::register(*signal, Arc::clone(&stop)).map(drop))?;
-    Ok(stop)
+    let mut stream = Signals::new(signals)?;
+    let watched = Arc::clone(&stop);
+    thread::Builder::new()
+        .name(SIGNAL_THREAD_NAME.to_owned())
+        .spawn(move || stream.forever().for_each(|signal| note_signal(&watched, signal)))
+        .map(|_detached| stop)
 }
 
 

@@ -31,7 +31,9 @@ use detection::model::{
     AlertRecord, AlertStore, CommitPolicy, Detector, FixedPaths, PgStore, SinkKind, MAX_ALERTS_PER_BATCH, MAX_ALERT_LINE_BYTES, MAX_GROUP_FIELDS,
     MAX_STORED_EVENT_IDS,
 };
-use detection::pg::{alert_of, commit_pg, commit_with, open_pg_store, pg_commit, screen_records, severity_of, stored_ids, system_micros};
+use detection::pg::{
+    alert_of, commit_pg, commit_with, has_open_link, open_pg_store, pg_commit, screen_records, severity_of, stored_ids, system_micros,
+};
 use detection::run::{detection_pipeline, run_detection, run_service};
 use detection::settings::{check_backoff, check_fixed, fixed_paths, load_detection_file, open_ingest, open_pg_engine, open_rules_engine};
 use detection::store::{
@@ -2043,6 +2045,23 @@ fn a_closed_connection_is_replaced_and_an_unreachable_database_is_an_error() -> 
 
 
 #[test]
+fn a_store_reports_an_open_link_only_while_its_connection_is_usable() -> TestResult {
+    let (database, bench) = pg_bench()?;
+    let store = pg_store_over(&bench)?;
+    assert!(!has_open_link(&store));
+    assert_eq!(commit_pg(&store, "a", &[alert_record("a", &["e1"])])?, 1);
+    assert!(has_open_link(&store));
+    drop(database.runtime);
+    let closed = (0..POLL_ATTEMPTS).any(|_| {
+        std::thread::sleep(POLL_STEP);
+        !has_open_link(&store)
+    });
+    assert!(closed);
+    Ok(())
+}
+
+
+#[test]
 fn an_event_identity_over_the_store_limit_is_refused_not_cut() -> TestResult {
     let long = "x".repeat(alerts::store::MAX_EVENT_ID_CHARS + 1);
     assert!(matches!(
@@ -2135,6 +2154,67 @@ fn the_service_runs_with_the_postgres_sink() -> TestResult {
     assert!(!dir.path().join("alerts.jsonl").exists() || fs::read_to_string(dir.path().join("alerts.jsonl"))?.is_empty());
     Ok(())
 }
+
+
+#[cfg(unix)]
+fn retro_section(files: &Path) -> Result<String, Box<dyn Error + Send + Sync>> {
+    write_secret(files.join("ch.pass"), "reader")?;
+    Ok(format!(
+        "retro:\n  tenants: [a]\n  reader:\n    url: \"http://127.0.0.1:1\"\n    user: reader\n    password_file: {}\n    database: ostyr\n    timeout_ms: 5000\n    max_rows: 100\n    max_execution_seconds: 30\n    max_rows_to_read: 1000000\n",
+        files.join("ch.pass").display()
+    ))
+}
+
+
+#[cfg(unix)]
+#[test]
+fn the_service_runs_the_retro_thread_beside_the_bus_and_ends_it_with_the_service() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let database = database()?;
+    let retro = retro_section(database.files.path())?;
+    let (dir, stub, path) = service_files(&format!("sink: postgres\n{}{retro}", database.section))?;
+    lock(&stub.hub).queue.push_back(queued("events.a", &whoami("e1", 0)));
+    let hub = Arc::clone(&stub.hub);
+    let stop = Box::new(move || !lock(&hub).acks.is_empty());
+    let summary = run_service(&path, stop, commit_alerts)?;
+    assert!(summary.cycles > 0);
+    assert_eq!(
+        fs::metadata(dir.path().join("checkpoints"))?.permissions().mode() & MODE_MASK,
+        MODE_OWNER_ONLY
+    );
+    Ok(())
+}
+
+
+#[cfg(unix)]
+#[test]
+fn a_retro_section_without_the_postgres_sink_refuses_the_start_and_so_does_a_planted_checkpoint_link() -> TestResult {
+    let database = database()?;
+    let retro = retro_section(database.files.path())?;
+    let (dir, _stub, path) = service_files(&retro)?;
+    assert!(matches!(
+        run_service(&path, Box::new(|| true), file_commit),
+        Err(DetectionError::Config(_))
+    ));
+    let (planted, _other, other_path) = service_files(&format!("sink: postgres\n{}", database.section))?;
+    let real = planted.path().join("real");
+    fs::create_dir(&real)?;
+    std::os::unix::fs::symlink(&real, planted.path().join("checkpoints"))?;
+    assert!(matches!(
+        run_service(&other_path, Box::new(|| true), commit_alerts),
+        Err(DetectionError::StateDir(_))
+    ));
+    drop(dir);
+    Ok(())
+}
+
+
+#[cfg(unix)]
+const MODE_MASK: u32 = 0o777;
+
+
+#[cfg(unix)]
+const MODE_OWNER_ONLY: u32 = 0o700;
 
 
 const SWAP_HANG_GUARD: Duration = Duration::from_secs(180);
