@@ -1,6 +1,7 @@
 #![cfg(unix)]
 mod capabilities;
 mod cursor;
+#[cfg(target_os = "linux")]
 mod dispatch;
 mod exec_events;
 mod exec_probe;
@@ -8,6 +9,8 @@ mod fim;
 mod follow;
 mod hostmetrics;
 mod isolation;
+#[cfg(target_os = "linux")]
+mod kill;
 mod metrics;
 mod nft;
 mod osquery;

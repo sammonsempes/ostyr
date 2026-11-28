@@ -5,6 +5,7 @@ use crate::error::SourceError;
 use crate::exec_events::{system_offset, ExecSink};
 use crate::exec_probe::{end_on_spool_error, run_exec_controller, spawn_thread, stop_exec_controller, Controller, ProbeEnv, PRODUCTION_PROBE};
 use crate::hostmetrics::statvfs_path;
+use crate::kill::{production_kill_env, read_self_cgroup_file};
 use crate::metrics::run_metrics;
 use crate::model::{LinuxFile, MetricsEnv, Paths, StateDir, Totals, UpdateEnv, LINUX_MODULE, NFT_PATH, SYSTEMCTL_PATH};
 use crate::nft::run_nft;
@@ -134,6 +135,7 @@ pub async fn run_linux_with(
             ping: Some(admin_executor.as_ref()),
             collect_status: Some(admin_executor.as_ref()),
             isolate: Some(admin_executor.as_ref()),
+            kill: Some(admin_executor.as_ref()),
             restart: Some(restart_ref),
         };
         let runs = run_agent_cycles(agent_ref, dirs_ref, max_polls, pause, &executors).await;
@@ -170,6 +172,7 @@ pub async fn run_linux_with(
         handle: state.handle.try_clone()?,
     };
     let channel_addresses = endpoint_addresses(&agent)?;
+    let kill_env = production_kill_env(read_self_cgroup_file);
     let admin_audit = shared_log_audit(&log);
     let admin_env = AdminEnv {
         run: run_nft,
@@ -180,6 +183,7 @@ pub async fn run_linux_with(
         settings_file: path,
         channel: &channel_addresses,
         restart: restart_ref,
+        kill: &kill_env,
     };
     let stopping = AtomicBool::new(false);
     let admin = run_admin_worker(admin_orders, &admin_env, &stopping);

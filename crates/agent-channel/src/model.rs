@@ -160,6 +160,7 @@ pub struct Executors<'a> {
     pub ping: Option<&'a ExecuteFn<'a>>,
     pub collect_status: Option<&'a ExecuteFn<'a>>,
     pub isolate: Option<&'a ExecuteFn<'a>>,
+    pub kill: Option<&'a ExecuteFn<'a>>,
     pub restart: Option<&'a tokio::sync::Notify>,
 }
 

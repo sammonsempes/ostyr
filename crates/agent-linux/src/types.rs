@@ -155,3 +155,38 @@ pub type AfterOpenFn = fn(&std::path::Path);
 
 /// Reads the metadata of an opened switch handle; a test double injects a failure.
 pub type InspectFn = fn(&std::fs::File) -> std::io::Result<std::fs::Metadata>;
+
+
+/// Reads the boot id file, at most the cap plus one byte.
+#[cfg(target_os = "linux")]
+pub type ReadBootIdFn = fn(usize) -> std::io::Result<Vec<u8>>;
+
+
+/// The inode of the pid namespace of this process.
+#[cfg(target_os = "linux")]
+pub type NamespaceFn = fn() -> std::io::Result<u64>;
+
+
+/// Opens a pidfd for a process.
+#[cfg(target_os = "linux")]
+pub type OpenPidfdFn = fn(rustix::process::Pid) -> Result<OwnedFd, rustix::io::Errno>;
+
+
+/// Reads a file of `/proc/<pid>` by name, at most the cap plus one byte.
+#[cfg(target_os = "linux")]
+pub type ReadProcFn = fn(rustix::process::Pid, &str, usize) -> std::io::Result<Vec<u8>>;
+
+
+/// True when the pidfd is readable now.
+#[cfg(target_os = "linux")]
+pub type PollPidfdFn = Box<dyn Fn(&OwnedFd) -> Result<bool, rustix::io::Errno> + Send + Sync>;
+
+
+/// Sends SIGKILL through a pidfd.
+#[cfg(target_os = "linux")]
+pub type SendKillFn = fn(&OwnedFd) -> Result<(), rustix::io::Errno>;
+
+
+/// Reads the agent's own `/proc/self/cgroup`.
+#[cfg(target_os = "linux")]
+pub type ReadSelfCgroupFn = fn() -> std::io::Result<Vec<u8>>;
