@@ -5,6 +5,7 @@ pub mod cli;
 pub mod codec;
 pub mod error;
 pub mod keys;
+pub mod lookalike;
 pub mod model;
 pub mod sign;
 pub mod store;

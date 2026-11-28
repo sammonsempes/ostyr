@@ -76,21 +76,35 @@ if ! check_gate_scope; then exit 1; fi
 changed() {
   if [ -n "$GATE_BASE_SHA" ]; then git diff --ignore-submodules=none "$@" "$GATE_BASE_SHA" HEAD; else git diff --cached --ignore-submodules=none "$@"; fi
 }
+SCCACHE_PROBE_PAUSE="${SCCACHE_PROBE_PAUSE:-2}"
+
+sccache_probe() {
+  local dir="$1/probe-$$"
+  mkdir -p "$dir"
+  printf 'pub fn probe_%s() {}\n' "$$" >"$dir/probe.rs"
+  PROBE_STATUS=0
+  PROBE_OUT=$(cd "$dir" && TMPDIR="$1" sccache rustc --crate-type=lib --crate-name "probe_$$" --emit=metadata --out-dir "$dir" probe.rs 2>&1) || PROBE_STATUS=$?
+  rm -rf "$dir"
+}
+
 start_sccache_server() {
-  local stable_tmp="$SCCACHE_DIR/tmp" probe_out
+  local stable_tmp="$SCCACHE_DIR/tmp"
   mkdir -p "$SCCACHE_DIR" && mkdir -p -m 0700 "$stable_tmp" || { echo "pre-commit: cannot create $stable_tmp" >&2; exit 1; }
-  TMPDIR="$stable_tmp" sccache --start-server >/dev/null 2>&1 || echo "pre-commit: sccache --start-server started nothing (a server may already run)" >&2
-  mkdir -p "$stable_tmp/probe-$$"
-  printf 'pub fn probe_%s() {}\n' "$$" >"$stable_tmp/probe-$$/probe.rs"
-  if ! probe_out=$(cd "$stable_tmp/probe-$$" && sccache rustc --crate-type=lib --crate-name "probe_$$" --emit=metadata --out-dir "$stable_tmp/probe-$$" probe.rs 2>&1); then
-    rm -rf "$stable_tmp/probe-$$"
-    case "$probe_out" in
+  sccache_probe "$stable_tmp"
+  if [ "$PROBE_STATUS" != 0 ]; then
+    case "$PROBE_OUT" in
+      *"Failed to create temp dir"*) TMPDIR="$stable_tmp" sccache --start-server >/dev/null 2>&1 || echo "pre-commit: sccache --start-server failed" >&2 ;;
+      *) sleep "$SCCACHE_PROBE_PAUSE" ;;
+    esac
+    sccache_probe "$stable_tmp"
+  fi
+  if [ "$PROBE_STATUS" != 0 ]; then
+    case "$PROBE_OUT" in
       *"Failed to create temp dir"*) echo "pre-commit: sccache server temp directory missing, restart it: sccache --stop-server" >&2 ;;
-      *) echo "pre-commit: sccache probe compile failed: $(printf '%s\n' "$probe_out" | head -n 3)" >&2 ;;
+      *) echo "pre-commit: sccache probe compile failed: $(printf '%s\n' "$PROBE_OUT" | head -n 3)" >&2 ;;
     esac
     exit 1
   fi
-  rm -rf "$stable_tmp/probe-$$"
 }
 
 export CARGO_INCREMENTAL=0

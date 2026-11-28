@@ -18,8 +18,8 @@ use synthetic_checks::alerting::store_outage_alerts;
 use synthetic_checks::load::{text_ok, validate_check};
 use synthetic_checks::model::{Check, CheckFile, CheckKind, FailureRun, RawCheck, MAX_CHECKS};
 use synthetic_checks::round::{
-    new_runner, placement_of, reload_checks, run_round, store_failure_category, Placement, RoundContext, RoundReport, Runner, MAX_PENDING_OUTAGES,
-    MAX_PROBES_PER_ROUND,
+    new_runner, placement_of, reload_checks, run_round, store_failure_category, store_outcome_wording, Placement, RoundContext, RoundReport, Runner,
+    MAX_PENDING_OUTAGES, MAX_PROBES_PER_ROUND,
 };
 use types::TestResult;
 
@@ -70,6 +70,7 @@ const THREE_FAILURES: u64 = 3;
 pub enum StoreMode {
     Accept,
     Fail,
+    Unknown,
     AlreadyThere,
     Real,
 }
@@ -176,6 +177,7 @@ pub fn round(harness: &Harness, runner: &mut Runner, scope: &TenantScope) -> Rou
     let refused = |check: &Check| harness.refused.borrow().contains(&check.name);
     let store = |alerts: &[Alert]| match harness.mode.get() {
         StoreMode::Fail => Err(StoreError::TenantMismatch),
+        StoreMode::Unknown => Err(StoreError::Pg(PgError::ClientDeadline { seconds: 1 })),
         StoreMode::AlreadyThere => Ok(0),
         StoreMode::Real => real_store(&harness.rows, scope, alerts),
         StoreMode::Accept => {
@@ -730,11 +732,30 @@ fn a_run_refused_by_the_scope_alerts_with_its_own_reason() -> TestResult {
 
 
 #[test]
+fn an_unknown_store_outcome_is_counted_apart_and_worded_as_possibly_stored() -> TestResult {
+    let (mut runner, scope) = prepared(&["web"])?;
+    let harness = harness();
+    harness.mode.set(StoreMode::Unknown);
+    fail(&harness, &["web"]);
+    rounds(&harness, &mut runner, &scope, THREE_ROUNDS);
+    assert_eq!(runner.counters.store_unknown, TWO as u64);
+    assert_eq!(runner.counters.store_failures, TWO as u64);
+    assert_eq!(runner.pending.len(), 1);
+    harness.mode.set(StoreMode::Fail);
+    round(&harness, &mut runner, &scope);
+    assert_eq!(runner.counters.store_unknown, TWO as u64);
+    assert!(store_outcome_wording("unknown").contains("may be stored"));
+    assert!(!store_outcome_wording("tls").contains("may be stored"));
+    Ok(())
+}
+
+
+#[test]
 fn a_store_failure_is_logged_under_a_fixed_category() -> TestResult {
     let category = |failure: StoreError| store_failure_category(&failure);
     assert_eq!(category(StoreError::Pg(PgError::ConnectTimeout { seconds: 1 })), "connect_timeout");
     assert_eq!(category(StoreError::Pg(PgError::StatementTimeout { seconds: 1 })), "statement_timeout");
-    assert_eq!(category(StoreError::Pg(PgError::ClientDeadline { seconds: 1 })), "statement_timeout");
+    assert_eq!(category(StoreError::Pg(PgError::ClientDeadline { seconds: 1 })), "unknown");
     let server = PgError::Server {
         code: "23505".to_owned(),
         class: "integrity",

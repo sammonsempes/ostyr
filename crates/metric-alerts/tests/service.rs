@@ -15,12 +15,12 @@ use metric_alerts::service::{
     load_settings, next_now, open_rules, open_service_settings_from, run_pass, serve, tenant_round, tenants_of, Live, PassReport, ServeEnd,
     ServiceSettings, MAX_TENANTS,
 };
-use metric_alerts::types::{FetchResult, PassFuture, TenantStates, Timestamp};
+use metric_alerts::types::{FetchResult, InterruptWait, PassFuture, TenantStates, Timestamp};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
-use std::future::ready;
+use std::future::{pending, ready};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -552,12 +552,14 @@ async fn a_clock_step_backwards_runs_nothing_that_round_and_each_round_pauses() 
         Box::pin(ready(()))
     };
     let live = || live_of(&["a"], vec![threshold_rule()]);
-    let end = serve(FOUR_ROUNDS, &live, &now, &mut pass, &wait).await;
+    let mut interrupt: InterruptWait = Box::pin(pending());
+    let end = serve(FOUR_ROUNDS, &live, &now, &mut pass, &wait, &mut interrupt).await?;
     assert_eq!(
         end,
         ServeEnd {
             rounds: FOUR_ROUNDS,
-            clock_skips: TWO as u64
+            clock_skips: TWO as u64,
+            interrupted: false
         }
     );
     assert_eq!(*passes.borrow(), vec![FIRST_READING, LATER_READING]);

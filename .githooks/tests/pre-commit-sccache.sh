@@ -16,14 +16,22 @@ echo "cargo wrapper=${RUSTC_WRAPPER:-none} dir=${SCCACHE_DIR:-none} size=${SCCAC
 S
 cat >"$SCRATCH/bin/sccache" <<'S'
 #!/usr/bin/env bash
-[ "${1:-}" != "--start-server" ] || echo "start tmpdir=${TMPDIR:-none}" >>"$SCCACHE_LOG"
-if [ "${1:-}" = "rustc" ] && [ -n "${SCCACHE_FAIL_TEMP:-}" ] && [[ " $* " == *" --out-dir "* ]]; then
-  echo "sccache: error: Failed to create temp dir /gone" >&2
-  exit 2
+if [ "${1:-}" = "--start-server" ]; then
+  echo "start tmpdir=${TMPDIR:-none}" >>"$SCCACHE_LOG"
+  : >"$SCCACHE_STARTED"
 fi
-if [ "${1:-}" = "rustc" ] && [ -n "${SCCACHE_FAIL_OTHER:-}" ]; then
-  echo "sccache: error: boom" >&2
-  exit 3
+if [ "${1:-}" = "rustc" ]; then
+  echo "probe tmpdir=${TMPDIR:-none}" >>"$SCCACHE_PROBE_LOG"
+  if [[ " $* " == *" --out-dir "* ]] && [ -n "${SCCACHE_FAIL_TEMP:-}" ] && { [ "$SCCACHE_FAIL_TEMP" = always ] || [ ! -e "$SCCACHE_STARTED" ]; }; then
+    echo "sccache: error: Failed to create temp dir /gone" >&2
+    exit 2
+  fi
+  failed=$(cat "$SCCACHE_FAILED" 2>/dev/null || echo 0)
+  if [ "$failed" -lt "${SCCACHE_FAIL_OTHER:-0}" ]; then
+    echo $((failed + 1)) >"$SCCACHE_FAILED"
+    echo "sccache: error: boom" >&2
+    exit 3
+  fi
 fi
 exit 0
 S
@@ -34,6 +42,10 @@ for tool in bash env git dirname mkdir rm cksum cut realpath flock find; do
 done
 export STUB_LOG="$SCRATCH/log"
 export SCCACHE_LOG="$SCRATCH/sccache-log"
+export SCCACHE_PROBE_LOG="$SCRATCH/probe-log"
+export SCCACHE_STARTED="$SCRATCH/started"
+export SCCACHE_FAILED="$SCRATCH/failed"
+export SCCACHE_PROBE_PAUSE=0
 export COVERAGE_EXPORT="$SCRATCH/cov.json"
 R="$SCRATCH/repo"
 mkdir -p "$R"
@@ -66,11 +78,23 @@ if grep -qv "uds=/run/custom.sock" "$STUB_LOG"; then
   FAILS=$((FAILS + 1))
 fi
 
-: >"$SCCACHE_LOG"
+reset_stub_state() {
+  : >"$STUB_LOG"
+  : >"$SCCACHE_LOG"
+  : >"$SCCACHE_PROBE_LOG"
+  rm -f "$SCCACHE_STARTED" "$SCCACHE_FAILED"
+}
+
+reset_stub_state
 env PATH="$SCRATCH/bin:/usr/bin:/bin" TMPDIR="$SCRATCH/runtmp" "$HERE/.githooks/pre-commit" >/dev/null 2>&1
-if [ "$(cat "$SCCACHE_LOG")" != "start tmpdir=$HOME/.cache/sccache/tmp" ]; then
-  echo "FAIL: sccache server not started under the stable TMPDIR"
+if [ -s "$SCCACHE_LOG" ]; then
+  echo "FAIL: a healthy server was started again"
   cat "$SCCACHE_LOG"
+  FAILS=$((FAILS + 1))
+fi
+if [ "$(cat "$SCCACHE_PROBE_LOG")" != "probe tmpdir=$HOME/.cache/sccache/tmp" ]; then
+  echo "FAIL: probe not run once under the stable TMPDIR"
+  cat "$SCCACHE_PROBE_LOG"
   FAILS=$((FAILS + 1))
 fi
 if [ "$(stat -c %a "$HOME/.cache/sccache/tmp")" != 700 ]; then
@@ -78,8 +102,20 @@ if [ "$(stat -c %a "$HOME/.cache/sccache/tmp")" != 700 ]; then
   FAILS=$((FAILS + 1))
 fi
 
-: >"$STUB_LOG"
-if OUT=$(env PATH="$SCRATCH/bin:/usr/bin:/bin" SCCACHE_FAIL_TEMP=1 "$HERE/.githooks/pre-commit" 2>&1); then
+reset_stub_state
+env PATH="$SCRATCH/bin:/usr/bin:/bin" SCCACHE_FAIL_TEMP=once "$HERE/.githooks/pre-commit" >/dev/null 2>&1
+if [ "$(cat "$SCCACHE_LOG")" != "start tmpdir=$HOME/.cache/sccache/tmp" ]; then
+  echo "FAIL: broken server not restarted once under the stable TMPDIR"
+  cat "$SCCACHE_LOG"
+  FAILS=$((FAILS + 1))
+fi
+if [ ! -s "$STUB_LOG" ]; then
+  echo "FAIL: no cargo step after the server repair"
+  FAILS=$((FAILS + 1))
+fi
+
+reset_stub_state
+if OUT=$(env PATH="$SCRATCH/bin:/usr/bin:/bin" SCCACHE_FAIL_TEMP=always "$HERE/.githooks/pre-commit" 2>&1); then
   echo "FAIL: missing server temp dir not refused"
   FAILS=$((FAILS + 1))
 fi
@@ -91,8 +127,21 @@ if [ -s "$STUB_LOG" ]; then
   echo "FAIL: a cargo step ran after the sccache refusal"
   FAILS=$((FAILS + 1))
 fi
-: >"$STUB_LOG"
-if OUT=$(env PATH="$SCRATCH/bin:/usr/bin:/bin" SCCACHE_FAIL_OTHER=1 "$HERE/.githooks/pre-commit" 2>&1); then
+if [ "$(wc -l <"$SCCACHE_LOG")" != 1 ]; then
+  echo "FAIL: --start-server not called exactly once"
+  FAILS=$((FAILS + 1))
+fi
+
+reset_stub_state
+env PATH="$SCRATCH/bin:/usr/bin:/bin" SCCACHE_FAIL_OTHER=1 "$HERE/.githooks/pre-commit" >/dev/null 2>&1
+if [ -s "$SCCACHE_LOG" ] || [ "$(wc -l <"$SCCACHE_PROBE_LOG")" != 2 ] || [ ! -s "$STUB_LOG" ]; then
+  echo "FAIL: one transient probe failure not retried without a restart"
+  cat "$SCCACHE_PROBE_LOG"
+  FAILS=$((FAILS + 1))
+fi
+
+reset_stub_state
+if OUT=$(env PATH="$SCRATCH/bin:/usr/bin:/bin" SCCACHE_FAIL_OTHER=2 "$HERE/.githooks/pre-commit" 2>&1); then
   echo "FAIL: other probe failure not refused"
   FAILS=$((FAILS + 1))
 fi
@@ -100,4 +149,8 @@ case "$OUT" in *"sccache probe compile failed: sccache: error: boom"*) ;; *)
   echo "FAIL: other probe failure not named"
   FAILS=$((FAILS + 1)) ;;
 esac
+if [ -s "$STUB_LOG" ] || [ -s "$SCCACHE_LOG" ]; then
+  echo "FAIL: cargo or a server start after a repeated probe failure"
+  FAILS=$((FAILS + 1))
+fi
 exit "$FAILS"

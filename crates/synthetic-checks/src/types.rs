@@ -73,3 +73,21 @@ pub type StartRead = fn(&std::path::Path) -> Result<crate::serve::ServiceSetting
 
 /// Where the stop flag comes from: the signals in production.
 pub type StopSource = fn() -> io::Result<std::sync::Arc<std::sync::atomic::AtomicBool>>;
+
+
+/// The SIGHUP stream registered before any read.
+#[cfg(unix)]
+pub type EarlyReload = core_config::signal::EarlySignals;
+
+
+#[cfg(not(unix))]
+pub type EarlyReload = crate::serve::NoSignals;
+
+
+/// The reload thread guard.
+#[cfg(unix)]
+pub type ReloadGuard = core_config::signal::SignalGuard;
+
+
+#[cfg(not(unix))]
+pub type ReloadGuard = crate::serve::NoSignals;

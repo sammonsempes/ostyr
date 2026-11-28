@@ -1,14 +1,17 @@
 //! The `ostyr-metric-alerts` service: rounds over every listed tenant until the interrupt wait resolves; logs on stderr.
 
 use crate::fetch::{agent_for, fetch_points, load_fetch_settings, read_key, FetchError};
-use crate::service::{load_settings, open_rules, open_service_settings_from, run_pass, serve, Live, PassReport, ServeEnd, MAX_ROUNDS};
-use crate::types::{InterruptWait, NowFn, PassFuture, StartRead, TenantStates, Timestamp, WaitFn};
+use crate::model::RuleFile;
+use crate::service::{
+    load_settings, open_rules, open_service_settings_from, run_pass, serve, Live, PassReport, ServeEnd, ServiceSettings, MAX_ROUNDS,
+};
+use crate::signals::{drain_reloads, signal_stoppers, stop_reloaders, watch_stopper, Reloaders};
+use crate::types::{InterruptWait, NowFn, PassFuture, ReloadStreams, StartRead, TenantStates, Timestamp, WaitFn};
 use alerts::pg::pg_executor;
 use alerts::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_config::reload::{current_config, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::SharedAuditFn;
-use core_config::watch::watch_files;
 use core_pg::connect::connect;
 use core_pg::error::PgError;
 use core_pg::migrate::migrate;
@@ -92,22 +95,6 @@ pub fn exit_code(result: &Result<(), ServeError>) -> ExitCode {
         Err(ServeError::RoundCap) => ExitCode::from(EXIT_ROUND_CAP),
         Err(_) => ExitCode::FAILURE,
     }
-}
-
-
-#[cfg(unix)]
-pub fn keep_signals<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Config>>) -> std::io::Result<impl Sized> {
-    core_config::signal::reload_on_signals(Arc::clone(engine), &[signal_hook::consts::SIGHUP])
-}
-
-
-#[cfg(not(unix))]
-pub struct NoSignals;
-
-
-#[cfg(not(unix))]
-pub fn keep_signals<Config>(_engine: &Arc<ReloadEngine<Config>>) -> std::io::Result<NoSignals> {
-    Ok(NoSignals)
 }
 
 
@@ -203,29 +190,22 @@ pub async fn serving(
     now: &NowFn<'_>,
     wait: &WaitFn<'_>,
     interrupt: InterruptWait,
+    streams: ReloadStreams,
 ) -> Result<Stop, Box<dyn Error>> {
-    serving_with(load_settings, settings_file, max_rounds, now, wait, interrupt).await
+    serving_with(load_settings, settings_file, max_rounds, now, wait, interrupt, streams).await
 }
 
 
-/// `first_read` is the one start read; a test swaps the file inside it to show where the audit path and the baseline come from.
-pub async fn serving_with(
-    first_read: StartRead,
-    settings_file: &Path,
+/// The store start and the rounds; the reload sources are already running and are stopped by the caller.
+pub async fn serve_started(
+    settings_engine: &Arc<ReloadEngine<ServiceSettings>>,
+    rules_engine: &Arc<ReloadEngine<RuleFile>>,
     max_rounds: u64,
     now: &NowFn<'_>,
     wait: &WaitFn<'_>,
-    interrupt: InterruptWait,
+    mut interrupt: InterruptWait,
 ) -> Result<Stop, Box<dyn Error>> {
-    let start_settings = first_read(settings_file)?;
-    let log = Arc::new(open_file_log(&start_settings.audit_file)?);
-    let settings_engine = Arc::new(open_service_settings_from(settings_file, start_settings, boxed_reload_audit(&log))?);
-    let first = current_config(&settings_engine);
-    let rules_engine = Arc::new(open_rules(&first.rules_file, boxed_reload_audit(&log))?);
-    let _settings_watch = watch_files(Arc::clone(&settings_engine), &[settings_file.to_path_buf()], DEBOUNCE)?;
-    let _rules_watch = watch_files(Arc::clone(&rules_engine), std::slice::from_ref(&first.rules_file), DEBOUNCE)?;
-    let _settings_signals = keep_signals(&settings_engine)?;
-    let _rules_signals = keep_signals(&rules_engine)?;
+    let first = current_config(settings_engine);
     let pg = Arc::new(load_pg_settings(&first.pg_settings)?);
     migrate(
         &connect(&pg).await?,
@@ -238,27 +218,62 @@ pub async fn serving_with(
     let stop = Arc::new(AtomicBool::new(false));
     flag_on_stop_signals(&stop)?;
     let live = || Live {
-        settings: current_config(&settings_engine),
-        rules: current_config(&rules_engine),
+        settings: current_config(settings_engine),
+        rules: current_config(rules_engine),
         stop: Arc::clone(&stop),
     };
     let mut pass = |snapshot: Live, at: Timestamp| -> PassFuture { Box::pin(one_pass(Arc::clone(&pg), Arc::clone(&states), snapshot, at)) };
     let tenants = first.tenants.len();
     info!(tenants, "serving");
-    tokio::select! {
-        biased;
-        waited = interrupt => {
-            waited?;
-            Ok(Stop::Interrupted)
-        },
-        end = serve(max_rounds, &live, now, &mut pass, wait) => Ok(Stop::Capped(end)),
-    }
+    let end = serve(max_rounds, &live, now, &mut pass, wait, &mut interrupt).await?;
+    Ok(if end.interrupted { Stop::Interrupted } else { Stop::Capped(end) })
+}
+
+
+/// `first_read` is the one start read; a test swaps the file inside it to show where the audit path and the baseline come from. The reload sources stop, in order, after the work: watches, signal threads, then both gates.
+pub async fn serving_with(
+    first_read: StartRead,
+    settings_file: &Path,
+    max_rounds: u64,
+    now: &NowFn<'_>,
+    wait: &WaitFn<'_>,
+    interrupt: InterruptWait,
+    streams: ReloadStreams,
+) -> Result<Stop, Box<dyn Error>> {
+    let start_settings = first_read(settings_file)?;
+    let log = Arc::new(open_file_log(&start_settings.audit_file)?);
+    let settings_engine = Arc::new(open_service_settings_from(settings_file, start_settings, boxed_reload_audit(&log))?);
+    let first = current_config(&settings_engine);
+    let rules_engine = Arc::new(open_rules(&first.rules_file, boxed_reload_audit(&log))?);
+    let mut reloaders = Reloaders {
+        stoppers: signal_stoppers(streams, Arc::clone(&settings_engine), Arc::clone(&rules_engine)),
+    };
+    reloaders
+        .stoppers
+        .push(watch_stopper(Arc::clone(&settings_engine), &[settings_file.to_path_buf()], DEBOUNCE)?);
+    reloaders.stoppers.push(watch_stopper(
+        Arc::clone(&rules_engine),
+        std::slice::from_ref(&first.rules_file),
+        DEBOUNCE,
+    )?);
+    let outcome = serve_started(&settings_engine, &rules_engine, max_rounds, now, wait, interrupt).await;
+    stop_reloaders(reloaders).await;
+    drain_reloads(&settings_engine);
+    drain_reloads(&rules_engine);
+    outcome
 }
 
 
 /// Answers `Ok` on an interrupt, `RoundCap` when `max_rounds` rounds ran, `Failed` for anything that stopped the start.
-pub async fn start(settings_file: &Path, max_rounds: u64, now: &NowFn<'_>, wait: &WaitFn<'_>, interrupt: InterruptWait) -> Result<(), ServeError> {
-    let stop = serving(settings_file, max_rounds, now, wait, interrupt)
+pub async fn start(
+    settings_file: &Path,
+    max_rounds: u64,
+    now: &NowFn<'_>,
+    wait: &WaitFn<'_>,
+    interrupt: InterruptWait,
+    streams: ReloadStreams,
+) -> Result<(), ServeError> {
+    let stop = serving(settings_file, max_rounds, now, wait, interrupt, streams)
         .await
         .map_err(ServeError::Failed)?;
     match stop {
@@ -272,11 +287,11 @@ pub async fn start(settings_file: &Path, max_rounds: u64, now: &NowFn<'_>, wait:
 }
 
 
-pub async fn run(arguments: &[String], interrupt: InterruptWait) -> Result<(), ServeError> {
+pub async fn run(arguments: &[String], interrupt: InterruptWait, streams: ReloadStreams) -> Result<(), ServeError> {
     let settings_file = match arguments {
         [file] => Ok(file),
         _ => Err(ServeError::Usage),
     }?;
     install_logging().map_err(ServeError::Failed)?;
-    start(Path::new(settings_file), MAX_ROUNDS, &system_now, &pause, interrupt).await
+    start(Path::new(settings_file), MAX_ROUNDS, &system_now, &pause, interrupt, streams).await
 }

@@ -58,3 +58,20 @@ pub type StartRead = fn(&std::path::Path) -> Result<crate::service::ServiceSetti
 
 
 pub type InterruptWait = Pin<Box<dyn Future<Output = io::Result<()>>>>;
+
+
+/// Stops one reload source (the file watch or the signal thread) and waits for it to end.
+pub type Stopper = Box<dyn FnOnce() + Send>;
+
+
+/// The SIGHUP streams, one per reload engine, registered first in `main`.
+#[cfg(unix)]
+pub struct ReloadStreams {
+    pub settings: signal_hook::iterator::Signals,
+    pub rules: signal_hook::iterator::Signals,
+}
+
+
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub struct ReloadStreams;

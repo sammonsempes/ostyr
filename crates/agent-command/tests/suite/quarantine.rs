@@ -18,10 +18,10 @@ use tempfile::tempdir;
 use unicode_normalization::char::canonical_combining_class;
 
 
-const GOOD_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+pub const GOOD_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 
-const MARKER: &str = "zq9marker";
+pub const MARKER: &str = "zq9marker";
 
 
 const LAST_VARIANT: u8 = 14;
@@ -42,7 +42,7 @@ const SIZE: u64 = 5;
 const CLI_SEED: &str = "0101010101010101010101010101010101010101010101010101010101010101";
 
 
-fn quarantine(path: &str, sha256: &str, size: u64) -> Action {
+pub fn quarantine(path: &str, sha256: &str, size: u64) -> Action {
     Action::Quarantine {
         path: path.to_owned(),
         sha256: sha256.to_owned(),
@@ -51,7 +51,7 @@ fn quarantine(path: &str, sha256: &str, size: u64) -> Action {
 }
 
 
-fn scan(path: &str) -> Action {
+pub fn scan(path: &str) -> Action {
     Action::Scan { path: path.to_owned() }
 }
 
@@ -100,7 +100,7 @@ fn hand_built(action: Action) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
 }
 
 
-fn refused_at_both(action: &Action, expected: &ActionError, dir: &Path) -> TestResult {
+pub fn refused_at_both(action: &Action, expected: &ActionError, dir: &Path) -> TestResult {
     let signer = memory_signer(signing_key(SENSITIVE_SEED));
     let at_signing = sign_command(&sensitive_command(1, action.clone()), SENSITIVE_ID, &signer);
     let signing_text = at_signing.as_ref().err().map(ToString::to_string).ok_or("signed")?;

@@ -47,6 +47,7 @@ pub struct Counters {
     pub outages_stored: u64,
     pub outage_already_stored: u64,
     pub store_failures: u64,
+    pub store_unknown: u64,
     pub pending_dropped: u64,
     pub outages_rejected: u64,
 }
@@ -309,11 +310,26 @@ pub fn mark_raised(runner: &mut Runner, stored: Vec<Outage>) {
 }
 
 
+/// The category of a store call whose outcome the client could not see: the rows may be stored.
+pub const CATEGORY_UNKNOWN: &str = "unknown";
+
+
+/// What the log says happened to the rows: only an unknown outcome admits they may be stored.
+pub fn store_outcome_wording(category: &str) -> &'static str {
+    if category == CATEGORY_UNKNOWN {
+        "outcome unknown, may be stored, retried next round"
+    } else {
+        "not stored, kept for the next round"
+    }
+}
+
+
 /// A fixed word for a store failure: never the error text, which can hold server or peer bytes.
 pub fn store_failure_category(failure: &StoreError) -> &'static str {
     match failure {
         StoreError::Pg(PgError::ConnectTimeout { .. }) => "connect_timeout",
-        StoreError::Pg(PgError::StatementTimeout { .. } | PgError::ClientDeadline { .. }) => "statement_timeout",
+        StoreError::Pg(PgError::StatementTimeout { .. }) => "statement_timeout",
+        StoreError::Pg(PgError::ClientDeadline { .. }) => CATEGORY_UNKNOWN,
         StoreError::Pg(PgError::Server { class, .. }) => class,
         StoreError::Pg(PgError::Tls(_) | PgError::Handshake(_)) => "tls",
         StoreError::Pg(_) => "pg_other",
@@ -341,7 +357,9 @@ pub fn flush_pending(runner: &mut Runner, ctx: &RoundContext) -> (usize, bool) {
         Some(Err(failure)) => {
             runner.counters.store_failures += 1;
             let category = store_failure_category(&failure);
-            tracing::warn!(category, "outage alerts not stored, kept for the next round");
+            runner.counters.store_unknown += u64::from(category == CATEGORY_UNKNOWN);
+            let outcome = store_outcome_wording(category);
+            tracing::warn!(category, outcome, "outage alerts store failed");
             (0, true)
         }
         Some(Ok(inserted)) => {
