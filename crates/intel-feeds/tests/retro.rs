@@ -345,7 +345,7 @@ fn the_statements_are_exact_and_carry_no_tenant_or_time_text() -> TestResult {
     assert_eq!(
         found.foreign,
         format!(
-            "SELECT count() FROM (SELECT 1 FROM `ostyr`.`iocs` WHERE `tenant` != {{tenant:String}} AND `checked` = 1 LIMIT 1){} FORMAT TabSeparated",
+            "SELECT count() FROM (SELECT 1 FROM `ostyr`.`iocs_v2` WHERE `tenant` != {{tenant:String}} AND `checked` = 1 LIMIT 1){} FORMAT TabSeparated",
             pins("1")
         )
     );
