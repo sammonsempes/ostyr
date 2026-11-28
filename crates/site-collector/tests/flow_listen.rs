@@ -229,6 +229,9 @@ fn flow_settings() -> ListenerSettings {
         forward_batch_records: BATCH,
         drop_unknown: false,
         sources: Vec::new(),
+        audit_file: None,
+        spool_dir: None,
+        agent_spool_file: None,
         bind_failed: Arc::default(),
     }
 }
