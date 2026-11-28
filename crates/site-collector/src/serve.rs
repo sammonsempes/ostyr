@@ -135,7 +135,7 @@ pub fn log_admission_drops(listen: &str, drops: AdmissionDrops) {
         .iter()
         .fold(0u64, |sum, count| sum.saturating_add(*count));
     if total > 0 {
-        warn!(listen, ?drops, "datagrams dropped by admission");
+        warn!(listen, ?drops, "datagrams and records dropped by admission");
     }
 }
 

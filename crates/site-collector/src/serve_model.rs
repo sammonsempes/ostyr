@@ -27,6 +27,26 @@ pub const SECONDS_PER_YEAR: u64 = 31_556_952;
 pub const FIRST_YEAR: i32 = 1970;
 
 
+/// `ListenerStats` losses summed into `AdmissionDrops` and named in the per-pass warning.
+pub const ADMISSION_LOSS_FIELDS: &[&str] = &[
+    "dropped_rate",
+    "dropped_table_full",
+    "dropped_unknown",
+    "dropped_parse",
+    "dropped_too_long",
+    "dropped_undeclared_rate",
+    "flow_records_over_budget",
+];
+
+
+/// `ListenerStats` losses named by their own `error!` at the event.
+pub const OWN_LOG_LOSS_FIELDS: &[&str] = &["spool_errors", "receive_errors"];
+
+
+/// `ListenerStats` fields that count work done, not a loss.
+pub const NON_LOSS_FIELDS: &[&str] = &["received", "accepted", "flows_accepted", "flow_records"];
+
+
 pub const ACTOR_ID: &str = "site-collector";
 
 

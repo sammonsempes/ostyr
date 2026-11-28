@@ -18,7 +18,9 @@ use site_collector::listen_model::{
 use site_collector::model::DropReason;
 use site_collector::model::DEFAULT_UNKNOWN_SHARE_PERCENT;
 use site_collector::serve::{absolute_target, admission_drops, drops_of, forward_tick, log_admission_drops, log_exit, log_spool_drops};
-use site_collector::serve_model::{AdmissionDrops, KernelMark, SocketDrops, SpoolDrops, TickMarks};
+use site_collector::serve_model::{
+    AdmissionDrops, KernelMark, SocketDrops, SpoolDrops, TickMarks, ADMISSION_LOSS_FIELDS, NON_LOSS_FIELDS, OWN_LOG_LOSS_FIELDS,
+};
 use site_collector::spool::{append, open_spool};
 use site_collector::spool_model::{Priority, SpoolConfig, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES};
 use std::fs;
@@ -249,7 +251,10 @@ fn every_admission_drop_reason_is_named_in_its_own_field_once_per_pass() -> Test
         .for_each(|(index, reason)| (0..=index).for_each(|_| count_reason(&mut runtime.stats, *reason)));
     let mut marks = TickMarks::default();
     let ((), warned) = logging::captured(|| forward_tick(&mut runtime, None, DEFAULT_FORWARD_BATCH_RECORDS, &mut marks, (&socket, flat)));
-    assert!(warned.contains("WARN") && warned.contains("datagrams dropped by admission"), "{warned}");
+    assert!(
+        warned.contains("WARN") && warned.contains("datagrams and records dropped by admission"),
+        "{warned}"
+    );
     [
         "{ rate: 1,",
         "table_full: 2",
@@ -453,5 +458,43 @@ fn every_loss_counter_of_the_listener_reaches_the_pass_warning() -> TestResult {
     });
     let ((), second) = logging::captured(|| log_admission_drops("l", admission_drops(&stats, &stats)));
     assert!(second.is_empty(), "{second}");
+    Ok(())
+}
+
+
+fn field_names<Value: std::fmt::Debug>(value: &Value) -> Vec<String> {
+    format!("{value:#?}")
+        .lines()
+        .filter(|line| line.starts_with("    ") && !line.starts_with("     "))
+        .filter_map(|line| line.trim().split(':').next().map(str::to_string))
+        .collect()
+}
+
+
+#[test]
+fn every_listener_stats_field_is_classified_exactly_once() -> TestResult {
+    let mut listed: Vec<String> = [ADMISSION_LOSS_FIELDS, OWN_LOG_LOSS_FIELDS, NON_LOSS_FIELDS]
+        .iter()
+        .flat_map(|list| list.iter().map(|name| name.to_string()))
+        .collect();
+    let mut actual = field_names(&ListenerStats::default());
+    listed.sort();
+    actual.sort();
+    assert!(!actual.is_empty());
+    assert_eq!(listed, actual);
+    Ok(())
+}
+
+
+#[test]
+fn the_admission_list_matches_the_fields_of_the_warning() -> TestResult {
+    let mut listed: Vec<String> = ADMISSION_LOSS_FIELDS
+        .iter()
+        .map(|name| name.trim_start_matches("dropped_").to_string())
+        .collect();
+    let mut warned = field_names(&AdmissionDrops::default());
+    listed.sort();
+    warned.sort();
+    assert_eq!(listed, warned);
     Ok(())
 }
