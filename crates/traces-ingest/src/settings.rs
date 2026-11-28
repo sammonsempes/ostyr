@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 pub const CEILING_FACTOR: usize = 5;
 
 
-pub const LIMIT_COUNT: usize = 20;
+pub const LIMIT_COUNT: usize = 22;
 
 
 pub const MAX_RETENTION_SECONDS_CEILING: u64 = 2_592_000;
@@ -71,6 +71,8 @@ pub fn ceiling_limits() -> Limits {
         max_batch_rows: defaults.max_batch_rows * CEILING_FACTOR,
         max_batch_bytes: defaults.max_batch_bytes * CEILING_FACTOR,
         retention_seconds: MAX_RETENTION_SECONDS_CEILING,
+        max_spans_per_window: defaults.max_spans_per_window * to_u64(CEILING_FACTOR),
+        window_seconds: defaults.window_seconds * to_u64(CEILING_FACTOR),
     }
 }
 
@@ -144,6 +146,8 @@ pub fn validate_trace_limits(limits: &Limits) -> Result<(), SettingsError> {
         ("max_batch_rows", to_u64(limits.max_batch_rows), 1, to_u64(top.max_batch_rows)),
         ("max_batch_bytes", to_u64(limits.max_batch_bytes), 1, to_u64(top.max_batch_bytes)),
         ("retention_seconds", limits.retention_seconds, 1, top.retention_seconds),
+        ("max_spans_per_window", limits.max_spans_per_window, 1, top.max_spans_per_window),
+        ("window_seconds", limits.window_seconds, 1, top.window_seconds),
     ];
     check_limit_rows(&rows)
 }

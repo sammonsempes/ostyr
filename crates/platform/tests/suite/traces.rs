@@ -5,6 +5,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{Request, Response, StatusCode};
 use axum::Router;
 use core_api::model::Requirement;
+use core_api::reload::TENANT_START_ONLY;
 use core_api::routes::build_router;
 use core_api::server::new_listener;
 use core_api::state::build_state_from_files;
@@ -481,6 +482,59 @@ async fn a_sender_removed_while_its_request_runs_stops_the_remaining_batches() -
 
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_token_rotated_under_the_same_name_stops_the_request_in_flight() -> TestResult {
+    let site = site(vec![OK], true)?;
+    let router = site.router.clone();
+    let pending = tokio::spawn(async move {
+        let response = send(&router, Some(TOKEN), PROTOBUF, None, export_body(TWO_SPANS))
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        let body = read_body(response).await.map_err(|error| error.to_string())?;
+        Ok::<_, String>((status, body))
+    });
+    let first = tokio::task::block_in_place(|| site.stub.requests.recv_timeout(HANG_GUARD))?;
+    assert!(first.starts_with("POST /"));
+    fs::write(&site.files.senders, senders_text(&[(SENDER, OTHER_TOKEN)]))?;
+    assert!(matches!(reload(&site.runtime.senders), ReloadOutcome::Applied { .. }));
+    assert!(sender_listed(&current_config(&site.runtime.senders), &digest_of(OTHER_TOKEN), SENDER));
+    site.stub.release.send(())?;
+    let (status, body) = pending.await??;
+    assert_eq!(status, StatusCode::OK);
+    let decoded = ExportTraceServiceResponse::decode(body.as_slice())?
+        .partial_success
+        .ok_or("no partial success")?;
+    assert_eq!(decoded.rejected_spans, 1);
+    assert!(decoded.error_message.contains("not stored 1"), "{}", decoded.error_message);
+    assert!(untouched(&site.stub.listener)?);
+    finished(site.stub)
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_span_budget_is_shared_by_every_request_of_the_process() -> TestResult {
+    let site = site(vec![OK], false)?;
+    fs::write(
+        &site.files.settings,
+        fs::read_to_string(&site.files.settings)?.replace("max_batch_rows: 1", "max_spans_per_window: 1"),
+    )?;
+    assert!(matches!(reload(&site.runtime.settings), ReloadOutcome::Applied { .. }));
+    assert_eq!(
+        read_body(export(&site, TOKEN, 1).await?).await?,
+        ExportTraceServiceResponse::default().encode_to_vec()
+    );
+    let limited = export(&site, TOKEN, 1).await?;
+    assert_eq!(limited.status(), StatusCode::OK);
+    let decoded = ExportTraceServiceResponse::decode(read_body(limited).await?.as_slice())?
+        .partial_success
+        .ok_or("no partial success")?;
+    assert_eq!(decoded.rejected_spans, 1);
+    assert!(decoded.error_message.contains("rate_limited 1"), "{}", decoded.error_message);
+    finished(site.stub)
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_route_is_documented_and_its_ceiling_is_the_sender_ceiling() -> TestResult {
     let access = traces_access();
     let rule = access.get("POST /v1/traces").ok_or("no rule")?;
@@ -525,6 +579,9 @@ fn the_module_needs_its_three_files_and_tls() -> TestResult {
 fn the_tls_settings_are_start_only_while_traces_are_served() -> TestResult {
     assert!(start_only_keys(false, true).contains(&"tls_key") && start_only_keys(false, true).contains(&"tls_certificate"));
     assert!(!start_only_keys(false, false).contains(&"tls_key"));
+    assert!(start_only_keys(false, true).contains(&TENANT_START_ONLY));
+    assert!(start_only_keys(true, false).contains(&TENANT_START_ONLY));
+    assert!(!start_only_keys(false, false).contains(&TENANT_START_ONLY));
     for key in [SETTING_TRACES_SETTINGS, SETTING_TRACES_SAMPLING, SETTING_SENDERS_FILE] {
         assert!(start_only_keys(false, false).contains(&key), "{key}");
     }
@@ -572,7 +629,9 @@ async fn a_bad_first_file_is_an_error_and_the_helpers_are_exact() -> TestResult 
     fs::write(&site.files.sampling, "default_ratio: 7.0\n")?;
     assert!(open_traces(&site.files, "acme", "platform", &site.listener).is_err());
     let table: SenderTable = [(digest_of(TOKEN), SENDER.to_owned())].into_iter().collect();
-    assert!(sender_listed(&table, SENDER) && !sender_listed(&table, OTHER_SENDER));
+    let digest = digest_of(TOKEN);
+    assert!(sender_listed(&table, &digest, SENDER) && !sender_listed(&table, &digest, OTHER_SENDER));
+    assert!(!sender_listed(&table, &digest_of(OTHER_TOKEN), SENDER));
     assert!(now_nanos() > NOW_NANOS);
     assert_eq!(senders_state(&table).len(), 1);
     let ended = tokio::spawn(std::future::pending::<Reply>());

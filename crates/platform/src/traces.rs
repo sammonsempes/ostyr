@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinError;
+use traces_ingest::budget::{Context, SpanBudget};
 use traces_ingest::receive::{fixed, receive_export, Reply, STATUS_INTERNAL};
 use traces_ingest::reload::{sampling_loader, sampling_state, settings_loader, settings_state};
 use traces_ingest::sampling::Sampling;
@@ -67,6 +68,7 @@ pub struct TracesRuntime {
     pub settings: Arc<ReloadEngine<TracesSettings>>,
     pub sampling: Arc<ReloadEngine<Sampling>>,
     pub senders: Arc<ReloadEngine<SenderTable>>,
+    pub budget: Arc<SpanBudget>,
 }
 
 
@@ -129,6 +131,7 @@ pub fn open_traces(files: &TracesFiles, tenant: &str, module: &str, listener: &S
             module_audit(listener.clone()),
             context_of(tenant, module, &files.senders),
         )?),
+        budget: Arc::new(SpanBudget::default()),
     })
 }
 
@@ -188,9 +191,9 @@ pub fn traces_router(runtime: TracesRuntime) -> Router<SharedState> {
 }
 
 
-/// Whether a sender of this name is in the current table.
-pub fn sender_listed(table: &SenderTable, name: &str) -> bool {
-    table.values().any(|listed| listed == name)
+/// Whether the digest the sender was admitted under still maps to that name in the current table (a token rotated under the same name stops).
+pub fn sender_listed(table: &SenderTable, digest: &str, name: &str) -> bool {
+    table.get(digest).is_some_and(|listed| listed == name)
 }
 
 
@@ -202,12 +205,17 @@ pub fn now_nanos() -> u64 {
 
 
 /// One settings snapshot and one sampling snapshot for the whole request; the sender is re-checked in the current table before every batch.
-pub fn process(runtime: &TracesRuntime, tenant: &str, sender: &str, body: &[u8], now: u64) -> Reply {
+pub fn process(runtime: &TracesRuntime, tenant: &str, sender: &AdmittedSender, body: &[u8], now: u64) -> Reply {
     let settings = current_config(&runtime.settings);
     let sampling = current_config(&runtime.sampling);
     let started = Instant::now();
-    let admitted = || sender_listed(&current_config(&runtime.senders), sender);
-    receive_export(&settings, &sampling, body, tenant, &admitted, now, &|| started.elapsed())
+    let admitted = || sender_listed(&current_config(&runtime.senders), &sender.digest, &sender.name);
+    let context = Context {
+        sampling: &sampling,
+        budget: &runtime.budget,
+        now_nanos: now,
+    };
+    receive_export(&settings, body, tenant, &context, &admitted, &|| started.elapsed())
 }
 
 
@@ -261,7 +269,7 @@ pub async fn export_endpoint(
 ) -> Response {
     let task = tokio::task::spawn_blocking(move || {
         let held = admitted;
-        process(&runtime, &identity.tenant, &held.name, &body, now_nanos())
+        process(&runtime, &identity.tenant, &held, &body, now_nanos())
     });
     joined(task.await)
 }

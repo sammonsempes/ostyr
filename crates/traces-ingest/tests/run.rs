@@ -298,7 +298,10 @@ fn the_report_lists_counts_only() -> TestResult {
     let printed = String::from_utf8(out)?;
     assert!(printed.contains("tenant acme\nrows 1\nsampled_out 0\n"), "{printed}");
     assert!(printed.contains("dropped bad_id 1\n"), "{printed}");
-    assert!(printed.contains("batches planned 1\nbatches sent 0\nfailed batch 0\n"), "{printed}");
+    assert!(
+        printed.contains("rate_limited 0\nbatches planned 1\nbatches sent 0\nfailed batch 0\n"),
+        "{printed}"
+    );
     let refused = go(&rig, &bytes, "-x")?;
     let mut again = Vec::new();
     write_report(&refused, &mut again)?;
@@ -413,6 +416,7 @@ fn every_write_of_the_report_can_fail() -> TestResult {
         batches_sent: 0,
         failed_batch: Some(0),
         unsent_rows: 1,
+        rate_limited: 1,
         failure: None,
         revoked: false,
     };

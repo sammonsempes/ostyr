@@ -579,16 +579,17 @@ pub fn note_sender_refused(app: &ApiState) -> u64 {
 
 /// Admission of an ingest sender on headers only, before any body byte: token (401), media type (415), slots (429).
 pub fn sender_decision(app: &ApiState, headers: &HeaderMap) -> (Decision, Option<AdmittedSender>) {
-    let name = sender_digest(headers).and_then(|digest| app.senders.load().get(&digest).cloned());
-    let actor = name
+    let admitted = sender_digest(headers).and_then(|digest| app.senders.load().get(&digest).cloned().map(|name| (digest, name)));
+    let actor = admitted
         .as_ref()
-        .map_or_else(|| ANONYMOUS_ACTOR.to_owned(), |found| format!("{SENDER_ACTOR_PREFIX}{found}"));
-    let outcome = match name {
+        .map_or_else(|| ANONYMOUS_ACTOR.to_owned(), |(_, found)| format!("{SENDER_ACTOR_PREFIX}{found}"));
+    let outcome = match admitted {
         None => Err(ApiError::Unauthorized),
         Some(_) if !sender_media_ok(headers) => Err(ApiError::UnsupportedMediaType),
-        Some(found) => admit_sender(app, &found)
+        Some((digest, found)) => admit_sender(app, &found)
             .map(|permit| AdmittedSender {
                 name: found,
+                digest,
                 permit: Arc::new(permit),
             })
             .ok_or(ApiError::SenderBusy),

@@ -202,10 +202,11 @@ impl Drop for SenderSlot {
 }
 
 
-/// Request extension of an admitted sender route: the sender name and its slots, which a handler clones into the blocking task that decodes.
+/// Request extension of an admitted sender route: the sender name, the token digest it was admitted under and its slots, which a handler clones into the blocking task that decodes.
 #[derive(Debug, Clone)]
 pub struct AdmittedSender {
     pub name: String,
+    pub digest: String,
     pub permit: Arc<SenderPermit>,
 }
 
