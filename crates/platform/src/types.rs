@@ -27,3 +27,11 @@ pub type PageLoader<'a> = &'a dyn Fn(&Path) -> Result<PageConfig, StatusPageErro
 
 /// Resolves when the process is asked to stop; production passes `tokio::signal::ctrl_c()`, a test passes a ready value.
 pub type InterruptWait = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+
+
+/// The tenant-keyed counters of `agent_limit` refusals of the commands module.
+pub type TenantCounters = std::sync::Mutex<std::collections::BTreeMap<String, Arc<std::sync::atomic::AtomicU64>>>;
+
+
+/// Appends one audit record for the commands module; injected so a test can fail it.
+pub type AppendFn = fn(&core_api::types::SharedState, core_audit::model::NewEntry) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;

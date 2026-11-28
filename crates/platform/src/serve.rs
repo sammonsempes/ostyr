@@ -1,6 +1,10 @@
 //! The `ostyr-platform` service: serves the modules of `settings.modules`; `risk` also needs `settings.risk.weights_file`, `status` needs `settings.status.page_file` and `traces` needs three files and TLS.
 
 
+#[cfg(unix)]
+use crate::commands::{commands_files_of, open_commands};
+#[cfg(windows)]
+use crate::commands_unsupported::{commands_files_of, open_commands};
 use crate::merge::{
     check_page_tenant, load_page_services, migration_plan, module_parts, modules_of, page_file_of, start_only_keys, weights_file_of, ACTOR,
 };
@@ -58,19 +62,24 @@ pub async fn announce(listener: SharedListener) {
 }
 
 
-/// Watches the file and reloads on `SIGHUP`; drop the result to stop both.
+/// Watches the files and reloads on `SIGHUP`; drop the result to stop both.
 #[cfg(unix)]
-pub fn keep_live<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Config>>, file: &Path) -> Result<impl Sized, Box<dyn Error>> {
-    let watch = watch_files(Arc::clone(engine), &[file.to_path_buf()], RELOAD_DEBOUNCE)?;
+pub fn keep_live_all<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Config>>, files: &[PathBuf]) -> Result<impl Sized, Box<dyn Error>> {
+    let watch = watch_files(Arc::clone(engine), files, RELOAD_DEBOUNCE)?;
     let signals = reload_on_signals(Arc::clone(engine), &[signal_hook::consts::SIGHUP])?;
     Ok((watch, signals))
 }
 
 
-/// Watches the file and reloads on change; drop the result to stop.
+/// Watches the files and reloads on change; drop the result to stop.
 #[cfg(not(unix))]
+pub fn keep_live_all<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Config>>, files: &[PathBuf]) -> Result<impl Sized, Box<dyn Error>> {
+    Ok(watch_files(Arc::clone(engine), files, RELOAD_DEBOUNCE)?)
+}
+
+
 pub fn keep_live<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Config>>, file: &Path) -> Result<impl Sized, Box<dyn Error>> {
-    Ok(watch_files(Arc::clone(engine), &[file.to_path_buf()], RELOAD_DEBOUNCE)?)
+    keep_live_all(engine, &[file.to_path_buf()])
 }
 
 
@@ -81,6 +90,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let weights_file = weights_file_of(&loaded.settings, &modules)?;
     let traces_files = traces_files_of(&loaded.settings, &modules)?;
     require_tls(&loaded.settings, &modules)?;
+    let commands_files = commands_files_of(&loaded.settings, &modules)?;
     let page = page_file_of(&loaded.settings, &modules)?
         .map(|file| load_page_services(&file))
         .transpose()?
@@ -136,6 +146,18 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         )),
         _ => None,
     };
+    let commands = commands_files
+        .as_ref()
+        .map(|files| open_commands(files, Path::new(module_file), &tenant, &loaded.name, &listener))
+        .transpose()?;
+    #[cfg(unix)]
+    let _commands_live = match (&commands, &commands_files) {
+        (Some(runtime), Some(files)) => Some((
+            keep_live(&runtime.keys, &files.keys)?,
+            keep_live_all(&runtime.pair, &[PathBuf::from(module_file), files.keys.clone(), files.seed.clone()])?,
+        )),
+        _ => None,
+    };
     let held = lease(&engine, &start_permits()).await?;
     for (namespace, migrations) in migration_plan(&modules) {
         let applied = migrate(&held.client, namespace, migrations, held.deadline).await?;
@@ -149,6 +171,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         weights.as_ref(),
         page.as_ref(),
         traces.as_ref(),
+        commands.as_ref(),
     )?;
     tokio::spawn(stop_on(listener.clone(), Box::pin(tokio::signal::ctrl_c())));
     tokio::spawn(announce(listener.clone()));
@@ -163,7 +186,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         Path::new(module_file),
         loaded,
         (router, access, documents),
-        &start_only_keys(page.is_some(), traces.is_some()),
+        &start_only_keys(page.is_some(), traces.is_some(), commands.is_some()),
         listener,
         Some(log),
         startup_reloads,

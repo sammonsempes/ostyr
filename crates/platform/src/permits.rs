@@ -26,7 +26,7 @@ pub const HUNTS_LATE_CLOSE: usize = 2;
 pub const NO_PG_CAP: usize = 0;
 
 
-pub const PLATFORM_PG_BUDGET: usize = 78;
+pub const PLATFORM_PG_BUDGET: usize = 82;
 
 
 /// The module's connection cap: an exhaustive match, so a new module without a cap does not compile.
@@ -48,13 +48,23 @@ pub fn module_cap(module: Module) -> usize {
         | Module::AttackPaths
         | Module::Playbooks => SMALL_CAP,
         Module::Traces => NO_PG_CAP,
+        Module::Commands => SMALL_CAP,
+    }
+}
+
+
+/// The PostgreSQL connections a module can hold, split from its semaphore size: traces holds none.
+pub fn pg_cap(module: Module) -> usize {
+    match module {
+        Module::Traces => NO_PG_CAP,
+        other => module_cap(other),
     }
 }
 
 
 /// PostgreSQL connections the platform can hold at once: every cap, risk's cancel connection again, and the hunts late close.
 pub fn connection_demand() -> usize {
-    Module::VARIANTS.iter().map(|module| module_cap(*module)).sum::<usize>() + module_cap(Module::Risk) + HUNTS_LATE_CLOSE
+    Module::VARIANTS.iter().map(|module| pg_cap(*module)).sum::<usize>() + pg_cap(Module::Risk) + HUNTS_LATE_CLOSE
 }
 
 
@@ -77,6 +87,7 @@ pub fn module_name(module: Module) -> &'static str {
         Module::AttackPaths => "attack_paths",
         Module::Playbooks => "playbooks",
         Module::Traces => "traces",
+        Module::Commands => "commands",
     }
 }
 

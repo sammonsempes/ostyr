@@ -17,4 +17,5 @@ pub enum Module {
     AttackPaths,
     Playbooks,
     Traces,
+    Commands,
 }
