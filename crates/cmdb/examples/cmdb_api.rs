@@ -1,4 +1,4 @@
-//! Usage: cmdb_api <module.yaml>. Serves `GET /assets` and `GET /assets/{id}` through core-api; `settings.pg_settings` names the core-pg settings file.
+//! Usage: cmdb_api <module.yaml>. Serves `GET /assets`, `GET /assets/{id}` and `POST /assets/observations` through core-api; `settings.pg_settings` names the core-pg settings file.
 
 use alerts::backend::{lease, LOG_IGNORED_CRATE, MAX_CONNECTIONS};
 use alerts::settings::{api_startup_reloads, open_pg_engine_from, SETTING_PG};

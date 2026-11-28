@@ -3,7 +3,9 @@ use crate::types::TestError;
 use axum::Router;
 use cmdb::api::{cmdb_access, cmdb_document, cmdb_router};
 use cmdb::api_model::CmdbBackend;
+use cmdb::error::StoreError;
 use cmdb::summary::{get_asset_detail, list_asset_summaries};
+use cmdb::types::ObserveFn;
 use cmdb::types::RowFuture;
 use core_api::config::DEFAULT_LOG_LEVEL;
 use core_api::model::{ApiConfig, ApiState, Limits};
@@ -30,6 +32,9 @@ pub const READER: &str = "reader";
 
 
 pub const ANALYST: &str = "analyst";
+
+
+pub const ADMINISTRATOR: &str = "administrator";
 
 
 pub const TENANT: &str = "acme";
@@ -69,6 +74,12 @@ pub fn executor<'a>(db: &'a Db) -> impl Fn(TenantScope, &'static str, Vec<String
 }
 
 
+/// The write path of a backend that is only read from: any observation is refused.
+pub fn refusing_observe() -> ObserveFn {
+    Arc::new(|_scope, _observation| Box::pin(async { Err(StoreError::BadId) }))
+}
+
+
 pub fn memory_backend(db: &Arc<Db>) -> CmdbBackend {
     let list_db = Arc::clone(db);
     let get_db = Arc::clone(db);
@@ -81,6 +92,7 @@ pub fn memory_backend(db: &Arc<Db>) -> CmdbBackend {
             let held = Arc::clone(&get_db);
             Box::pin(async move { get_asset_detail(&executor(&held), &scope, &id).await })
         }),
+        observe: refusing_observe(),
     }
 }
 
@@ -155,21 +167,23 @@ pub fn config_in(dir: &TempDir, rate: u32) -> Result<ApiConfig, TestError> {
 
 
 pub fn seed_accounts(config: &ApiConfig) -> Result<(), TestError> {
-    [READER, ANALYST].into_iter().try_for_each(|name| -> Result<(), TestError> {
-        let account = Account {
-            username: name.to_owned(),
-            password_hash: hash_password(PASSWORD, os_random)?,
-            roles: [name.to_owned()].into(),
-            totp: None,
-            sessions_valid_after: None,
-        };
-        update_store_file(&config.accounts_store, os_random, |accounts, _| {
-            accounts.insert(name.to_owned(), account);
+    [READER, ANALYST, ADMINISTRATOR]
+        .into_iter()
+        .try_for_each(|name| -> Result<(), TestError> {
+            let account = Account {
+                username: name.to_owned(),
+                password_hash: hash_password(PASSWORD, os_random)?,
+                roles: [name.to_owned()].into(),
+                totp: None,
+                sessions_valid_after: None,
+            };
+            update_store_file(&config.accounts_store, os_random, |accounts, _| {
+                accounts.insert(name.to_owned(), account);
+                Ok(())
+            })?
+            .saved?;
             Ok(())
-        })?
-        .saved?;
-        Ok(())
-    })
+        })
 }
 
 

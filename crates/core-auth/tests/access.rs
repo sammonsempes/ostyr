@@ -12,7 +12,7 @@ use core_auth::random::os_random;
 use core_auth::rbac::{
     add_custom_roles, builtin_catalog, check_roles, is_allowed, load_catalog, parse_catalog, permission_set, requires_mfa, CustomRole,
     MAX_CUSTOM_ROLES, MAX_ROLES_FILE_BYTES, MAX_ROLE_NAME_BYTES, MAX_ROLE_PERMISSIONS, PERMISSION_ALERTS_READ, PERMISSION_ALERTS_TRIAGE,
-    PERMISSION_ATTACK_PATHS_READ, PERMISSION_AUDIT_READ, PERMISSION_CASES_READ, PERMISSION_CASES_WRITE, PERMISSION_CMDB_READ,
+    PERMISSION_ATTACK_PATHS_READ, PERMISSION_AUDIT_READ, PERMISSION_CASES_READ, PERMISSION_CASES_WRITE, PERMISSION_CMDB_READ, PERMISSION_CMDB_WRITE,
     PERMISSION_CONFIG_MANAGE, PERMISSION_EVENTS_READ, PERMISSION_GRC_READ, PERMISSION_ONCALL_ACKNOWLEDGE, PERMISSION_ONCALL_READ,
     PERMISSION_PLAYBOOKS_READ, PERMISSION_RESPONSE_EXECUTE, PERMISSION_ROLES_MANAGE, PERMISSION_STATUS_WRITE, PERMISSION_USERS_MANAGE,
     POLICY_WEBAUTHN_REQUIRED, ROLE_ADMINISTRATOR, ROLE_ANALYST, ROLE_AUDITOR, ROLE_READER, ROLE_RESPONDER,
@@ -87,6 +87,7 @@ fn expected_catalog() -> RoleCatalog {
         PERMISSION_CASES_READ,
         PERMISSION_CASES_WRITE,
         PERMISSION_CMDB_READ,
+        PERMISSION_CMDB_WRITE,
         PERMISSION_ATTACK_PATHS_READ,
         PERMISSION_GRC_READ,
         PERMISSION_PLAYBOOKS_READ,
@@ -147,6 +148,19 @@ fn the_new_permission_strings_are_exact() -> TestResult {
     assert_eq!(PERMISSION_GRC_READ, "grc.read");
     assert_eq!(PERMISSION_PLAYBOOKS_READ, "playbooks.read");
     assert_eq!(PERMISSION_ATTACK_PATHS_READ, "attack_paths.read");
+    assert_eq!(PERMISSION_CMDB_WRITE, "cmdb.write");
+    Ok(())
+}
+
+
+#[test]
+fn cmdb_write_is_granted_to_the_administrator_only() -> TestResult {
+    let catalog = builtin_catalog();
+    let holders: Vec<&str> = [ROLE_READER, ROLE_ANALYST, ROLE_RESPONDER, ROLE_AUDITOR, ROLE_ADMINISTRATOR]
+        .into_iter()
+        .filter(|role| is_allowed(&catalog, &roles(&[role]), PERMISSION_CMDB_WRITE))
+        .collect();
+    assert_eq!(holders, [ROLE_ADMINISTRATOR]);
     Ok(())
 }
 

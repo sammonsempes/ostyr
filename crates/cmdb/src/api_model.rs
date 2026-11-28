@@ -1,6 +1,8 @@
 use crate::stored::AssetSummary;
-use crate::types::{DetailGetFn, SummaryListFn};
+use crate::types::{DetailGetFn, ObserveFn, SummaryListFn};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use time::OffsetDateTime;
 use utoipa::{IntoParams, ToSchema};
 
 
@@ -9,6 +11,7 @@ use utoipa::{IntoParams, ToSchema};
 pub struct CmdbBackend {
     pub list: SummaryListFn,
     pub get: DetailGetFn,
+    pub observe: ObserveFn,
 }
 
 
@@ -28,4 +31,21 @@ pub struct ListQuery {
 pub struct AssetListView {
     pub items: Vec<AssetSummary>,
     pub next_cursor: Option<String>,
+}
+
+
+/// The body as documented: `kind`, at least one key, free-text `attributes`; the source is never a field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ObservationRequest {
+    pub kind: String,
+    pub keys: BTreeMap<String, String>,
+    pub attributes: BTreeMap<String, String>,
+}
+
+
+/// The request id and the injected clock reading that stamp the audit record of one write.
+#[derive(Debug, Clone, Copy)]
+pub struct AuditStamp<'a> {
+    pub request_id: &'a str,
+    pub timestamp: OffsetDateTime,
 }

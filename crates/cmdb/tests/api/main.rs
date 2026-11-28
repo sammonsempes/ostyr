@@ -2,7 +2,10 @@ mod fixture;
 #[path = "../../../alerts/tests/api/http.rs"]
 mod http;
 mod memory;
+mod observe;
 mod settings;
+#[path = "../store/memory.rs"]
+mod store_memory;
 mod swap;
 mod types;
 
@@ -20,7 +23,8 @@ use core_api::state::RATE_MAX_REQUESTS;
 use core_pg::scope::tenant_scope;
 use data_encoding::BASE64URL_NOPAD;
 use fixture::{
-    asset, executor, fixture, fixture_adjusted, fixture_with, memory_backend, store, with_frozen_clock, ANALYST, OTHER_TENANT, READER, TENANT,
+    asset, executor, fixture, fixture_adjusted, fixture_with, memory_backend, refusing_observe, store, with_frozen_clock, ANALYST, OTHER_TENANT,
+    READER, TENANT,
 };
 use http::{body_json, get, login, BODY_READ_LIMIT};
 use memory::{lock, Forced};
@@ -434,6 +438,7 @@ async fn a_busy_store_is_a_429() -> TestResult {
     let fx = fixture_with(|_db| CmdbBackend {
         list: Arc::new(|_scope, _page| Box::pin(async { Err(StoreError::Lease(LeaseError::Busy)) })),
         get: Arc::new(|_scope, _id| Box::pin(async { Err(StoreError::Lease(LeaseError::Busy)) })),
+        observe: refusing_observe(),
     })?;
     let token = login(&fx.router, ANALYST).await?;
     assert_eq!(get(&fx.router, "/assets", Some(&token)).await?.status(), StatusCode::TOO_MANY_REQUESTS);
