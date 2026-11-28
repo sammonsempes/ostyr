@@ -14,7 +14,7 @@ use intel_feeds::budget::{
 use intel_feeds::config::ClickhouseConfig;
 use intel_feeds::limits::{MAX_LOGGED_FEED_NAMES, MAX_READER_SKEW_SECONDS, MAX_READ_BYTES, MAX_READ_ROWS, MAX_STORED_IOCS, READ_BYTES_BOUND};
 use intel_feeds::load::LoadError;
-use intel_feeds::model::{Collector, FeedSummary, Ioc, IocType, Source, Tags, Tlp};
+use intel_feeds::model::{Collector, FeedSummary, Ioc, IocType, Merged, Source, Tags, Tlp};
 use intel_feeds::read::ReadError;
 use intel_feeds::run::{fresh_bytes, ioc_bytes, is_read_type, merge_collected, read_union, refusal, union_bytes};
 use intel_feeds::store::{
@@ -49,22 +49,22 @@ const LONG_MS: u64 = 120_000;
 const SPENT: Duration = Duration::from_secs(200_000);
 
 
-const SCHEMA_STATEMENTS: usize = 5;
+const SCHEMA_STATEMENTS: usize = 3;
 
 
-const PROFILE_AT: usize = 5;
+const PROFILE_AT: usize = 3;
 
 
-const KEYS_AT: usize = 6;
+const KEYS_AT: usize = 4;
 
 
-const COUNT_AT: usize = 7;
+const COUNT_AT: usize = 5;
 
 
-const TOP_AT: usize = 8;
+const TOP_AT: usize = 6;
 
 
-const BYTES_AT: usize = 9;
+const BYTES_AT: usize = 7;
 
 
 const BYTES_REPLY: u64 = 3_000;
@@ -89,6 +89,9 @@ const SMALL_CAP: usize = 2;
 
 
 const THREE: usize = 3;
+
+
+const TWO_ROWS: usize = 2;
 
 
 const FOUR: u64 = 4;
@@ -501,7 +504,12 @@ fn the_writer_and_the_reader_count_the_same_source() -> TestResult {
     let source = read_source("d", "t")?;
     assert!(read_statement("d", "t")?.contains(&source));
     assert!(keys_statement("d", "t")?.contains(&source));
-    assert!(source.contains("FINAL") && source.contains("`checked` = 1") && source.contains("`ioc_type` IN ('domain', 'ipv4', 'ipv6', 'cidr')"));
+    assert!(
+        source.contains("FINAL")
+            && source.contains("HAVING max(s.checked) = 1")
+            && source.contains("s.`ioc_type` IN ('domain', 'ipv4', 'ipv6', 'cidr')")
+    );
+    assert!(!source.contains("`checked` = 1"));
     let count = count_statement("d", "t")?;
     let top = top_statement("d", "t")?;
     [&count, &top].iter().for_each(|text| {
@@ -565,25 +573,25 @@ fn a_feed_that_would_pass_the_read_bound_with_the_stored_keys_is_left_out_whole(
         live: MAX_READ_ROWS - 1,
         ..Stored::default()
     };
-    let mut index = IocIndex::new();
-    let over = merge_collected(feed_of("a", addresses(SMALL_CAP)), now(), &mut index, &stored);
+    let mut merged = Merged::default();
+    let over = merge_collected(feed_of("a", addresses(SMALL_CAP)), now(), &mut merged, &stored);
     assert!(over
         .failed
         .is_some_and(|reason| reason.starts_with("stored_ioc_cap:") && reason.contains(&(MAX_READ_ROWS - 1).to_string())));
-    assert!(index.is_empty());
-    let fits = merge_collected(feed_of("b", addresses(1)), now(), &mut index, &stored);
-    assert_eq!((fits.failed, index.len()), (None, 1));
+    assert!(merged.index.is_empty());
+    let fits = merge_collected(feed_of("b", addresses(1)), now(), &mut merged, &stored);
+    assert_eq!((fits.failed, merged.index.len()), (None, 1));
     let again = merge_collected(
         feed_of("c", vec![ioc_of(IocType::Domain, "d0.example".to_owned())]),
         now(),
-        &mut index,
+        &mut merged,
         &stored,
     );
-    assert_eq!((again.failed, index.len()), (None, SMALL_CAP));
+    assert_eq!((again.failed, merged.index.len()), (None, SMALL_CAP));
     let full = merge_collected(
         feed_of("d", vec![ioc_of(IocType::Domain, "new.example".to_owned())]),
         now(),
-        &mut index,
+        &mut merged,
         &stored,
     );
     assert!(full.failed.is_some_and(|reason| reason.starts_with("stored_ioc_cap")));
@@ -602,20 +610,20 @@ fn urls_and_hashes_count_against_the_stored_bound_and_not_the_read_bound() -> Te
             .map(|number| ioc_of(IocType::Url, format!("http://x.example/{number}")))
             .collect()
     };
-    let mut index = IocIndex::new();
-    let over = merge_collected(feed_of("a", urls(SMALL_CAP)), now(), &mut index, &stored);
+    let mut merged = Merged::default();
+    let over = merge_collected(feed_of("a", urls(SMALL_CAP)), now(), &mut merged, &stored);
     assert!(over.failed.is_some_and(|reason| reason.starts_with("stored_ioc_cap:")));
-    let fits = merge_collected(feed_of("b", urls(1)), now(), &mut index, &stored);
+    let fits = merge_collected(feed_of("b", urls(1)), now(), &mut merged, &stored);
     assert_eq!(fits.failed, None);
     let next = merge_collected(
         feed_of("c", vec![ioc_of(IocType::Sha256, "a".repeat(HASH_CHARS))]),
         now(),
-        &mut index,
+        &mut merged,
         &stored,
     );
     assert!(next.failed.is_some());
     assert!(!is_read_type(IocType::Url) && is_read_type(IocType::Cidr) && is_read_type(IocType::Ipv6));
-    assert_eq!(read_union(&stored, &index, &BTreeSet::new()), 0);
+    assert_eq!(read_union(&stored, &merged.index, &BTreeSet::new()), 0);
     Ok(())
 }
 
@@ -627,14 +635,14 @@ fn a_table_already_over_its_cap_leaves_every_feed_out_and_the_order_of_reasons_i
         live: MAX_READ_ROWS + 1,
         ..Stored::default()
     };
-    let mut index = IocIndex::new();
-    let left = merge_collected(feed_of("a", addresses(1)), now(), &mut index, &exceeded);
+    let mut merged = Merged::default();
+    let left = merge_collected(feed_of("a", addresses(1)), now(), &mut merged, &exceeded);
     assert!(left.failed.is_some_and(|reason| reason.starts_with("stored_ioc_cap_exceeded")));
-    assert!(index.is_empty());
+    assert!(merged.index.is_empty());
     let fresh = BTreeSet::new();
-    assert_eq!(refusal(&Stored::default(), &index, &fresh, 0), None);
+    assert_eq!(refusal(&Stored::default(), &merged.index, &fresh, 0, 0), None);
     let round: BTreeSet<(IocType, String)> = (0..=MAX_READ_ROWS).map(|number| (IocType::Url, format!("http://x/{number}"))).collect();
-    assert!(refusal(&Stored::default(), &index, &round, 0).is_some_and(|reason| reason.starts_with("round_ioc_cap")));
+    assert!(refusal(&Stored::default(), &merged.index, &round, 0, 0).is_some_and(|reason| reason.starts_with("round_ioc_cap")));
     Ok(())
 }
 
@@ -651,7 +659,7 @@ fn a_collector_summary_survives_a_refusal_untouched() -> TestResult {
         exceeded: true,
         ..Stored::default()
     };
-    let left = merge_collected(collector, now(), &mut IocIndex::new(), &stored);
+    let left = merge_collected(collector, now(), &mut Merged::default(), &stored);
     assert_eq!((left.feed.as_str(), left.parsed), ("kept", 0));
     Ok(())
 }
@@ -771,9 +779,26 @@ fn the_bytes_statement_sums_the_columns_and_the_overhead_row_bytes_counts() -> T
         .copied()
         .filter(|term| term.starts_with(|first: char| first.is_ascii_digit()))
         .collect();
-    assert_eq!(columns, ROW_BYTES_ARGUMENTS);
+    assert_eq!(columns, ROW_BYTES_ARGUMENTS.iter().take(1).copied().collect::<Vec<_>>());
     assert_eq!(constants, [ROW_OVERHEAD.to_string()]);
-    assert_eq!(terms.len(), columns.len() + constants.len());
+    let widest: Vec<&str> = terms
+        .iter()
+        .copied()
+        .filter(|term| term.starts_with('`') && term.ends_with("_bytes`"))
+        .collect();
+    assert_eq!(widest, ["`feed_bytes`", "`version_bytes`"]);
+    assert_eq!(terms.len(), columns.len() + constants.len() + widest.len());
+    ROW_BYTES_ARGUMENTS
+        .iter()
+        .skip(1)
+        .zip(["feed_bytes", "version_bytes"])
+        .for_each(|(column, alias)| {
+            assert!(
+                statement.contains(&format!("max(length(toJSONString(s.`{column}`))) AS `{alias}`")),
+                "{column}"
+            );
+        });
+    assert!(statement.contains("GROUP BY s.`ioc_type`, s.`value` HAVING max(s.checked) = 1"));
     Ok(())
 }
 
@@ -802,16 +827,16 @@ fn the_byte_budget_leaves_a_feed_out_when_long_keys_would_pass_the_read_byte_cap
     let (first_bytes, second_bytes) = (long * (FIRST_LONG_ROWS as u64), long * (LONG_ROWS as u64));
     assert!(first_bytes + second_bytes > READ_BYTES_BOUND && first_bytes < READ_BYTES_BOUND && second_bytes < READ_BYTES_BOUND);
     let stored = Stored::default();
-    let mut index = IocIndex::new();
-    let first = merge_collected(long_feed("first", 0, FIRST_LONG_ROWS), now(), &mut index, &stored);
-    assert_eq!((first.failed, index.len()), (None, FIRST_LONG_ROWS));
-    let second = merge_collected(long_feed("second", FIRST_LONG_ROWS, LONG_ROWS), now(), &mut index, &stored);
+    let mut merged = Merged::default();
+    let first = merge_collected(long_feed("first", 0, FIRST_LONG_ROWS), now(), &mut merged, &stored);
+    assert_eq!((first.failed, merged.index.len()), (None, FIRST_LONG_ROWS));
+    let second = merge_collected(long_feed("second", FIRST_LONG_ROWS, LONG_ROWS), now(), &mut merged, &stored);
     assert!(second
         .failed
         .is_some_and(|reason| reason.starts_with("stored_ioc_bytes:") && reason.contains(&READ_BYTES_BOUND.to_string())));
-    assert_eq!(index.len(), FIRST_LONG_ROWS);
+    assert_eq!(merged.index.len(), FIRST_LONG_ROWS);
     let after_stored = stored_with_bytes(long * (FIRST_LONG_ROWS as u64));
-    let third = merge_collected(long_feed("third", 0, LONG_ROWS), now(), &mut IocIndex::new(), &after_stored);
+    let third = merge_collected(long_feed("third", 0, LONG_ROWS), now(), &mut Merged::default(), &after_stored);
     assert!(third.failed.is_some_and(|reason| reason.starts_with("stored_ioc_bytes:")));
     Ok(())
 }
@@ -838,11 +863,11 @@ fn stored_bytes_alone_refuse_a_feed_and_a_resent_key_costs_only_its_feed_and_ver
     let mut unsourced = known.clone();
     unsourced.sources.clear();
     assert_eq!(ioc_bytes(&stored, &unsourced), replacement_bytes("", ""));
-    let mut index = IocIndex::new();
-    let resent = merge_collected(feed_of("a", vec![known]), now(), &mut index, &stored);
+    let mut merged = Merged::default();
+    let resent = merge_collected(feed_of("a", vec![known]), now(), &mut merged, &stored);
     assert_eq!(resent.failed, None);
-    assert_eq!(union_bytes(&stored, &index, 0), READ_BYTES_BOUND);
-    let refused = merge_collected(feed_of("b", vec![unknown.clone()]), now(), &mut index, &stored);
+    assert_eq!(union_bytes(&stored, &merged.index, 0), READ_BYTES_BOUND);
+    let refused = merge_collected(feed_of("b", vec![unknown.clone()]), now(), &mut merged, &stored);
     assert!(refused.failed.is_some_and(|reason| reason.starts_with("stored_ioc_bytes")));
     let twice = [unknown.clone(), unknown.clone(), url];
     assert_eq!(
@@ -850,8 +875,47 @@ fn stored_bytes_alone_refuse_a_feed_and_a_resent_key_costs_only_its_feed_and_ver
         row_bytes(&unknown.value, &feed, &version)
     );
     assert_eq!(
-        fresh_bytes(&stored, std::slice::from_ref(&unknown), now(), &index),
+        fresh_bytes(&stored, std::slice::from_ref(&unknown), now(), &merged.index),
         row_bytes(&unknown.value, &feed, &version)
     );
+    Ok(())
+}
+
+
+#[test]
+fn many_feeds_carrying_one_value_count_as_rows_against_the_stored_bound() -> TestResult {
+    let stored = Stored {
+        live: MAX_STORED_IOCS - 1,
+        keys: BTreeSet::from([(IocType::Ipv4, "10.0.0.1".to_owned())]),
+        ..Stored::default()
+    };
+    let mut merged = Merged::default();
+    let first = merge_collected(feed_of("a", addresses(1)), now(), &mut merged, &stored);
+    assert_eq!((first.failed, merged.records.len()), (None, 1));
+    let second = merge_collected(feed_of("b", addresses(1)), now(), &mut merged, &stored);
+    assert!(second.failed.is_some_and(|reason| reason.starts_with("stored_ioc_cap:")));
+    assert_eq!((merged.index.len(), merged.records.len()), (1, 1));
+    let same_key = refusal(&stored, &merged.index, &BTreeSet::new(), 0, TWO_ROWS);
+    assert!(same_key.is_some_and(|reason| reason.starts_with("stored_ioc_cap:")));
+    assert_eq!(refusal(&stored, &merged.index, &BTreeSet::new(), 0, 1), None);
+    Ok(())
+}
+
+
+#[test]
+fn the_read_row_may_carry_the_widest_feed_of_its_sources() -> TestResult {
+    let mut wide = ioc_of(IocType::Domain, "wide.example".to_owned());
+    wide.sources = vec![
+        Source {
+            feed: "f".to_owned(),
+            version: "1".to_owned(),
+        },
+        Source {
+            feed: "a-much-longer-feed-name".to_owned(),
+            version: "version-2".to_owned(),
+        },
+    ];
+    let stored = Stored::default();
+    assert_eq!(ioc_bytes(&stored, &wide), row_bytes(&wide.value, "a-much-longer-feed-name", "version-2"));
     Ok(())
 }

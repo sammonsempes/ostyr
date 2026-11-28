@@ -6,7 +6,7 @@ use crate::limits::{
 };
 use crate::model::{IocType, Tlp};
 use crate::retro::{validate_retro, RetroError, RetroSettings};
-use crate::store::{quote_identifier, StoreError};
+use crate::store::{ioc_table, quote_identifier, StoreError, LEGACY_FEED_PREFIX};
 use core_config::error::ConfigError;
 use core_config::load::load_file;
 use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, Subscriber};
@@ -284,7 +284,7 @@ pub enum TaxiiConfigError {
 pub enum FeedsError {
     #[error("feed `{0}`: {1}")]
     Taxii(String, #[source] TaxiiConfigError),
-    #[error("feed name `{0}` is empty or used twice")]
+    #[error("feed name `{0}` is empty, used twice or starts with the reserved `legacy:`")]
     Name(String),
     #[error("feed `{0}`: default confidence above {MAX_CONFIDENCE}")]
     Confidence(String),
@@ -356,9 +356,10 @@ pub fn needs_mapping(format: FeedFormat) -> bool {
 pub fn validate_clickhouse(config: &ClickhouseConfig) -> Result<(), ClickhouseError> {
     tenant_scope(&config.tenant).map_err(ClickhouseError::Tenant)?;
     check_url(&config.url)?;
-    [&config.database, &config.table, &config.dictionary, &config.dictionary_user]
+    [&config.database, &config.dictionary, &config.dictionary_user]
         .into_iter()
         .try_for_each(|name| quote_identifier(name).map(drop))?;
+    ioc_table(&config.database, &config.table)?;
     let user_ok = !config.user.is_empty() && config.user.len() <= MAX_USER_BYTES && config.user.chars().all(|character| character.is_ascii_graphic());
     if !user_ok {
         Err(ClickhouseError::User)
@@ -412,11 +413,11 @@ pub fn validate_reader_apart(config: &FeedsFile) -> Result<(), RetroSectionError
 }
 
 
-/// Names are unique and non-empty, confidences (feeds and export minimum) within 0 to 100, generic formats carry a value mapping.
+/// Names are unique, non-empty and never start with the reserved `legacy:` prefix, confidences (feeds and export minimum) within 0 to 100, generic formats carry a value mapping.
 pub fn validate_feeds(config: &FeedsFile) -> Result<(), FeedsError> {
     let mut names = BTreeSet::new();
     let feeds = config.feeds.iter().try_for_each(|feed| {
-        if feed.name.is_empty() || !names.insert(feed.name.as_str()) {
+        if feed.name.is_empty() || feed.name.starts_with(LEGACY_FEED_PREFIX) || !names.insert(feed.name.as_str()) {
             Err(FeedsError::Name(feed.name.clone()))
         } else if feed.default_confidence > MAX_CONFIDENCE {
             Err(FeedsError::Confidence(feed.name.clone()))

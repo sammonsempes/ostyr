@@ -7,7 +7,7 @@ use crate::limits::{
 };
 use crate::lines::numbered_lines;
 use crate::load::{agent_for, LoadError};
-use crate::store::{qualified, quote_identifier, StoreError};
+use crate::store::{ioc_table, qualified, quote_identifier, StoreError};
 use crate::types::{ElapsedFn, RefusalFn, RetroSendFn};
 use core_pg::password::read_password;
 use serde::{Deserialize, Serialize};
@@ -262,7 +262,7 @@ pub fn not_an_ip_count(column: &str) -> String {
 pub fn statements(settings: &RetroSettings) -> Result<Statements, StoreError> {
     let reader = &settings.reader;
     let events = qualified(&settings.events_database, &settings.events_table)?;
-    let source = qualified(&reader.database, &reader.table)?;
+    let source = ioc_table(&reader.database, &reader.table)?;
     quote_identifier(&reader.dictionary)?;
     let dictionary = format!("{}.{}", reader.database, reader.dictionary);
     let scalar_pins = settings_clause(settings, SCALAR_RESULT_ROWS);
