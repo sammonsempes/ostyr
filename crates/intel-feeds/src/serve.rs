@@ -4,7 +4,7 @@ use crate::budget::{read_stored, Stored};
 use crate::config::{feeds_loader, feeds_state, feeds_subscriber, validate_feeds, ClickhouseConfig, FeedConfig, FeedsError, FeedsFile};
 use crate::error::TaxiiError;
 use crate::limits::{MAX_INTERVAL_SECONDS, MAX_ROUNDS, MIN_INTERVAL_SECONDS, ROUND_CAP_EXIT_CODE};
-use crate::load::{load_iocs, migrate_legacy, LoadError, LoadOutcome};
+use crate::load::{fresh_token, load_rows, migrate_legacy, LoadError, LoadOutcome};
 use crate::model::Ioc;
 use crate::read::ReadError;
 use crate::round::{run_round, RoundHooks};
@@ -228,7 +228,7 @@ pub fn migrate_start(engine: &ReloadEngine<FeedsFile>) -> Result<(), ServiceErro
     let config = current_config(engine);
     let clickhouse = config.clickhouse.as_ref().ok_or(ServiceError::NoClickhouse)?;
     let started = Instant::now();
-    migrate_legacy(clickhouse, OffsetDateTime::now_utc(), &|| started.elapsed()).map_err(ServiceError::Migrate)
+    migrate_legacy(clickhouse, OffsetDateTime::now_utc(), &fresh_token(), &|| started.elapsed()).map_err(ServiceError::Migrate)
 }
 
 
@@ -307,7 +307,7 @@ pub fn production_stored(config: &ClickhouseConfig, now: OffsetDateTime) -> Resu
 
 pub fn production_load(config: &ClickhouseConfig, iocs: &[Ioc], feeds: &[FeedConfig], now: OffsetDateTime) -> Result<LoadOutcome, LoadError> {
     let started = Instant::now();
-    load_iocs(config, iocs, feeds, now, &|| started.elapsed())
+    load_rows(config, iocs, feeds, now, &|| started.elapsed())
 }
 
 

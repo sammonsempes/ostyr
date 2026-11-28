@@ -6,7 +6,7 @@ use crate::limits::{
 };
 use crate::model::{IocType, Tlp};
 use crate::retro::{validate_retro, RetroError, RetroSettings};
-use crate::store::{ioc_table, quote_identifier, StoreError, LEGACY_FEED_PREFIX};
+use crate::store::{ioc_table, quote_identifier, StoreError, LEGACY_FEED_PREFIX, STAGING_SUFFIX};
 use core_config::error::ConfigError;
 use core_config::load::load_file;
 use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, Subscriber};
@@ -241,6 +241,8 @@ pub enum ClickhouseError {
     Port,
     #[error("clickhouse.timeout_ms must be within 1..={MAX_TIMEOUT_MS}")]
     Timeout,
+    #[error("clickhouse.table must not contain the staging marker")]
+    StagingName,
 }
 
 
@@ -361,7 +363,9 @@ pub fn validate_clickhouse(config: &ClickhouseConfig) -> Result<(), ClickhouseEr
         .try_for_each(|name| quote_identifier(name).map(drop))?;
     ioc_table(&config.database, &config.table)?;
     let user_ok = !config.user.is_empty() && config.user.len() <= MAX_USER_BYTES && config.user.chars().all(|character| character.is_ascii_graphic());
-    if !user_ok {
+    if config.table.contains(STAGING_SUFFIX) {
+        Err(ClickhouseError::StagingName)
+    } else if !user_ok {
         Err(ClickhouseError::User)
     } else if config.dictionary_port == 0 {
         Err(ClickhouseError::Port)

@@ -8,9 +8,10 @@ use intel_feeds::limits::{DEFAULT_TTL_SECONDS, MAX_BATCH_BYTES, MAX_IDENTIFIER_B
 use intel_feeds::model::{Ioc, IocType, Source, Tags, Tlp};
 use intel_feeds::store::{
     checked_column_ddl, dictionary_ddl, drop_statement, epoch_u32, exists_statement, expiry_epoch, feed_table_ddl, insert_plan, insert_statement,
-    ioc_table, legacy_count_statement, migrate_statement, push_line, quote_identifier, read_statement, rename_statement, round_tlps, row_of,
-    settings_for, staging_count_statement, staging_table, staging_table_ddl, table_ddl, tlp_column_ddl, InsertPlan, RowOutcome, StoreError,
-    StoreSettings, STAGING_SUFFIX, TABLE_SUFFIX,
+    ioc_table, leftover_statement, leftover_tokens, legacy_count_statement, migrate_statement, push_line, quote_identifier, read_statement,
+    rename_statement, round_tlps, row_of, settings_for, staging_count_statement, staging_table, staging_table_ddl, table_ddl, tlp_column_ddl,
+    valid_token, InsertPlan, RowOutcome, StoreError, StoreSettings, LEFTOVER_REPLY_BYTES, MAX_LEFTOVERS, STAGING_ROOM, STAGING_SUFFIX, TABLE_SUFFIX,
+    TOKEN_BYTES,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -44,6 +45,9 @@ const COLUMN_USES: usize = 2;
 
 
 const CUTOFF: u32 = 1_793_707_200;
+
+
+const TOKEN: &str = "0123456789abcdef";
 
 
 const OWN_CONFIDENCE: u8 = 5;
@@ -134,7 +138,7 @@ fn merged_expected(escape: bool) -> String {
 #[test]
 fn dictionary_ddl_golden() -> TestResult {
     let expected = format!(
-        "CREATE OR REPLACE DICTIONARY `intel`.`ioc_ip` (\n    `prefix` String,\n    `tenant` String,\n    `indicator` String,\n    `tlp` String,\n    `feed` String,\n    \
+        "CREATE DICTIONARY `intel`.`ioc_ip` (\n    `prefix` String,\n    `tenant` String,\n    `indicator` String,\n    `tlp` String,\n    `feed` String,\n    \
         `feed_version` String,\n    `confidence` UInt8,\n    `first_seen` DateTime('UTC'),\n    `last_seen` DateTime('UTC'),\n    `expires_at` DateTime('UTC')\n)\n\
         PRIMARY KEY `prefix`\n\
         SOURCE(CLICKHOUSE(USER 'ostyr_dict' HOST '127.0.0.1' PORT 9440 SECURE 1 QUERY 'SELECT s.`value` AS `prefix`, s.`tenant` AS `tenant`, s.`value` AS `indicator`, {} \
@@ -166,46 +170,98 @@ fn the_feed_table_is_keyed_by_feed_and_named_with_the_suffix() -> TestResult {
 #[test]
 fn the_staging_table_has_the_feed_table_schema_and_the_longer_suffix_bounds_both_names() -> TestResult {
     assert_eq!(STAGING_SUFFIX, "_v2_staging");
-    assert_eq!(staging_table("intel", "ioc")?, "`intel`.`ioc_v2_staging`");
+    assert_eq!(staging_table("intel", "ioc", TOKEN)?, "`intel`.`ioc_v2_staging_0123456789abcdef`");
     let feed = feed_table_ddl("intel", "ioc")?;
-    assert_eq!(staging_table_ddl("intel", "ioc")?, feed.replace("`ioc_v2`", "`ioc_v2_staging`"));
-    let longest = "a".repeat(MAX_IDENTIFIER_BYTES - STAGING_SUFFIX.len());
-    assert!(ioc_table("intel", &longest).is_ok() && staging_table("intel", &longest).is_ok());
-    let over = "a".repeat(MAX_IDENTIFIER_BYTES - STAGING_SUFFIX.len() + 1);
+    assert_eq!(
+        staging_table_ddl("intel", "ioc", TOKEN)?,
+        feed.replace("`ioc_v2`", "`ioc_v2_staging_0123456789abcdef`")
+    );
+    assert_eq!(STAGING_ROOM, STAGING_SUFFIX.len() + 1 + TOKEN_BYTES);
+    assert_eq!(TOKEN.len(), TOKEN_BYTES);
+    let longest = "a".repeat(MAX_IDENTIFIER_BYTES - STAGING_ROOM);
+    assert!(ioc_table("intel", &longest).is_ok() && staging_table("intel", &longest, TOKEN).is_ok());
+    assert_eq!(
+        staging_table("intel", &longest, TOKEN)?.len(),
+        MAX_IDENTIFIER_BYTES + "``.``".len() + "intel".len()
+    );
+    let over = "a".repeat(MAX_IDENTIFIER_BYTES - STAGING_ROOM + 1);
     assert!(matches!(ioc_table("intel", &over), Err(StoreError::Identifier(_))));
-    assert!(matches!(staging_table("intel", &over), Err(StoreError::Identifier(_))));
-    assert!(staging_table("bad name", "ioc").is_err() && staging_table_ddl("intel", "a b").is_err());
+    assert!(matches!(staging_table("intel", &over, TOKEN), Err(StoreError::Identifier(_))));
+    assert!(staging_table("bad name", "ioc", TOKEN).is_err() && staging_table_ddl("intel", "a b", TOKEN).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn a_token_is_sixteen_lowercase_hex_characters_and_nothing_else_names_a_table() -> TestResult {
+    assert!(valid_token(TOKEN) && valid_token("0000000000000000") && valid_token("ffffffffffffffff"));
+    let refused = [
+        "",
+        "0123456789abcde",
+        "0123456789abcdef0",
+        "0123456789ABCDEF",
+        "0123456789abcdeg",
+        "0123456789abcde`",
+        "0123456789abcd-f",
+    ];
+    assert!(refused.iter().all(|token| !valid_token(token)));
+    assert!(refused.iter().all(|token| staging_table("intel", "ioc", token).is_err()));
+    assert!(matches!(staging_table("intel", "ioc", "x"), Err(StoreError::Identifier(text)) if text == "x"));
+    assert!(rename_statement("intel", "ioc", "x").is_err() && drop_statement("intel", "ioc", "x").is_err());
+    assert!(migrate_statement("intel", "ioc", "x", CUTOFF).is_err() && staging_count_statement("intel", "ioc", "x", CUTOFF).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn the_leftover_list_is_bounded_and_only_names_of_this_table_with_a_token_are_dropped() -> TestResult {
+    assert_eq!(
+        leftover_statement("intel", "ioc")?,
+        "SELECT name FROM system.tables WHERE database = 'intel' AND startsWith(name, 'ioc_v2_staging_') ORDER BY name LIMIT 32 FORMAT TabSeparated"
+    );
+    assert!(leftover_statement("a b", "ioc").is_err() && leftover_statement("intel", "a b").is_err());
+    assert_eq!(LEFTOVER_REPLY_BYTES, (MAX_LEFTOVERS * (MAX_IDENTIFIER_BYTES + 1)) as u64);
+    let answer =
+        "ioc_v2_staging_0123456789abcdef\nioc_v2_staging\nioc_v2_staging_x\nioc_v2_staging_FFFFFFFFFFFFFFFF\nother_v2_staging_0123456789abcdef\n\
+                  ioc_v2_staging_fedcba9876543210\nioc_v2_staging_fedcba98765432100\n";
+    assert_eq!(leftover_tokens("ioc", answer), ["0123456789abcdef", "fedcba9876543210"]);
+    assert!(leftover_tokens("ioc", "").is_empty());
     Ok(())
 }
 
 
 #[test]
 fn the_migration_copies_the_live_legacy_rows_into_staging_and_leaves_the_legacy_table() -> TestResult {
-    let statement = migrate_statement("intel", "ioc", CUTOFF)?;
-    assert!(statement.starts_with("INSERT INTO `intel`.`ioc_v2_staging` ("));
+    let statement = migrate_statement("intel", "ioc", TOKEN, CUTOFF)?;
+    assert!(statement.starts_with("INSERT INTO `intel`.`ioc_v2_staging_0123456789abcdef` ("));
     assert!(statement.ends_with("FROM `intel`.`ioc` FINAL WHERE `expires_at` > toDateTime(1793707200)"));
     assert!(["`tlp`", "`checked`", "`feed`", "`feed_version`", "`version`"]
         .iter()
         .all(|column| statement.matches(column).count() == COLUMN_USES));
     assert!(!statement.contains("DROP") && !statement.contains("TRUNCATE") && !statement.contains("DELETE"));
-    assert!(migrate_statement("intel", "a b", CUTOFF).is_err());
+    assert!(migrate_statement("intel", "a b", TOKEN, CUTOFF).is_err());
     assert!(statement.contains("concat('legacy:', `feed`)"));
     assert_eq!(exists_statement("intel", "ioc")?, "EXISTS TABLE `intel`.`ioc_v2` FORMAT TabSeparated");
-    assert_eq!(drop_statement("intel", "ioc")?, "DROP TABLE IF EXISTS `intel`.`ioc_v2_staging`");
     assert_eq!(
-        rename_statement("intel", "ioc")?,
-        "RENAME TABLE `intel`.`ioc_v2_staging` TO `intel`.`ioc_v2`"
+        drop_statement("intel", "ioc", TOKEN)?,
+        "DROP TABLE IF EXISTS `intel`.`ioc_v2_staging_0123456789abcdef`"
+    );
+    assert_eq!(
+        rename_statement("intel", "ioc", TOKEN)?,
+        "RENAME TABLE `intel`.`ioc_v2_staging_0123456789abcdef` TO `intel`.`ioc_v2`"
     );
     assert_eq!(
         legacy_count_statement("intel", "ioc", CUTOFF)?,
         "SELECT toUInt64(count()) FROM `intel`.`ioc` FINAL WHERE `expires_at` > toDateTime(1793707200) FORMAT TabSeparated"
     );
     assert_eq!(
-        staging_count_statement("intel", "ioc", CUTOFF)?,
-        "SELECT toUInt64(count()) FROM `intel`.`ioc_v2_staging` FINAL WHERE `expires_at` > toDateTime(1793707200) FORMAT TabSeparated"
+        staging_count_statement("intel", "ioc", TOKEN, CUTOFF)?,
+        "SELECT toUInt64(count()) FROM `intel`.`ioc_v2_staging_0123456789abcdef` FINAL WHERE `expires_at` > toDateTime(1793707200) FORMAT TabSeparated"
     );
-    assert!(exists_statement("intel", "a b").is_err() && drop_statement("a b", "ioc").is_err() && rename_statement("intel", "a b").is_err());
-    assert!(legacy_count_statement("intel", "a b", CUTOFF).is_err() && staging_count_statement("a b", "ioc", CUTOFF).is_err());
+    assert!(
+        exists_statement("intel", "a b").is_err() && drop_statement("a b", "ioc", TOKEN).is_err() && rename_statement("intel", "a b", TOKEN).is_err()
+    );
+    assert!(legacy_count_statement("intel", "a b", CUTOFF).is_err() && staging_count_statement("a b", "ioc", TOKEN, CUTOFF).is_err());
     Ok(())
 }
 

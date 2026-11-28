@@ -1,7 +1,10 @@
+#[path = "common/guard.rs"]
+mod guard;
 #[path = "common/types.rs"]
 mod types;
 
 
+use guard::accept_guarded;
 use intel_feeds::config::ClickhouseConfig;
 use intel_feeds::load::LoadError;
 use intel_feeds::retro::{run_retro, RetroError, RetroSettings};
@@ -163,7 +166,7 @@ fn reply_text(status: &str, extra: &str, body: &str) -> String {
 fn serve(listener: TcpListener, replies: Vec<String>) -> JoinHandle<io::Result<Vec<String>>> {
     spawn(move || {
         replies.into_iter().try_fold(Vec::new(), |mut seen, reply| {
-            let (mut stream, _) = listener.accept()?;
+            let mut stream = accept_guarded(&listener)?;
             seen.push(read_request(&mut stream)?);
             stream.write_all(reply.as_bytes())?;
             Ok(seen)

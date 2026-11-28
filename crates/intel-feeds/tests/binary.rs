@@ -1,10 +1,13 @@
 #![cfg(unix)]
 
 
+#[path = "common/guard.rs"]
+mod guard;
 #[path = "common/types.rs"]
 mod types;
 
 
+use guard::accept_guarded;
 use rustix::process::{kill_process, Pid, Signal};
 use siem_ingest::reader_profile::{pins, CHECK_MAX_ROWS};
 use std::fs::{self, OpenOptions};
@@ -39,7 +42,7 @@ const INTERVAL_SECONDS: u64 = 60;
 const AUDIT_LINES: usize = 3;
 
 
-const REQUESTS_PER_ROUND: usize = 23;
+const REQUESTS_PER_ROUND: usize = 21;
 
 
 const COPY_AT: usize = 7;
@@ -155,7 +158,7 @@ fn reply_body(request: &str) -> String {
 fn serve(listener: TcpListener, count: usize) -> JoinHandle<io::Result<Vec<String>>> {
     spawn(move || {
         (0..count).try_fold(Vec::new(), |mut seen, _| {
-            let (mut stream, _) = listener.accept()?;
+            let mut stream = accept_guarded(&listener)?;
             let request = read_request(&mut stream)?;
             let body = reply_body(&request);
             seen.push(request);
@@ -239,7 +242,7 @@ fn a_round_loads_the_feeds_then_a_reload_is_audited_and_sigterm_exits_zero() -> 
     assert_eq!(requests.len(), REQUESTS_PER_ROUND);
     assert!(requests.first().is_some_and(|request| request.contains("EXISTS")));
     let copy = requests.get(COPY_AT).ok_or("no copy")?;
-    assert!(copy.contains("INSERT INTO `d`.`t_v2_staging`") && copy.contains("FROM `d`.`t` FINAL"));
+    assert!(copy.contains("INSERT INTO `d`.`t_v2_staging_") && copy.contains("FROM `d`.`t` FINAL"));
     assert!(requests.iter().skip(COPY_AT + 1).all(|request| !request.contains("FROM `d`.`t` FINAL")));
     let insert = requests.last().ok_or("no request")?;
     assert!(insert.contains("192.0.2.1") && insert.contains("\"tenant\":\"tenant-a\""));
