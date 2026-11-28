@@ -176,11 +176,34 @@ pick_scratch() {
   mkdir -p "$SCRATCH"
 }
 
+UNCOVERED_MAX_FILES=50
+UNCOVERED_MAX_LINES=20
+
+UNCOVERED_JQ='
+  def more($n): if $n > 0 then " ... and \($n) more" else "" end;
+  [.data[]?.files[]? | select(.summary.lines.count != .summary.lines.covered)
+    | {name: .filename, lines: ([.segments[]? | select(.[3] and .[2] == 0 and (.[5] | not)) | .[0]] | unique)}] as $files
+  | ($files[:$maxfiles][] | "pre-commit: uncovered \(.name) lines \(.lines[:$maxlines] | map(tostring) | join(","))\(more((.lines | length) - $maxlines))"),
+    (if ($files | length) > $maxfiles then "pre-commit: uncovered ... and \(($files | length) - $maxfiles) more files" else empty end)
+'
+
+report_uncovered() {
+  local out
+  if [ ! -s "$EXPORT" ]; then
+    echo "pre-commit: uncovered lines unknown, the coverage export $EXPORT is missing or empty" >&2
+  elif out=$(jq -r --argjson maxfiles "$UNCOVERED_MAX_FILES" --argjson maxlines "$UNCOVERED_MAX_LINES" "$UNCOVERED_JQ" "$EXPORT" 2>&1); then
+    if [ -n "$out" ]; then printf '%s\n' "$out" >&2; else echo "pre-commit: no file under 100% lines in the export, the llvm-cov failure is not a coverage miss" >&2; fi
+  else
+    echo "pre-commit: uncovered lines unknown, the coverage export is unreadable: $(printf '%s\n' "$out" | head -n 3)" >&2
+  fi
+}
+
 covered_tests() {
   local status=0
   pick_scratch
   TMPDIR="$SCRATCH" low cargo +nightly llvm-cov --offline --branch "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --fail-under-lines 100 --json --output-path "$EXPORT" || status=$?
   rm -rf "$SCRATCH"
+  if [ "$status" != 0 ]; then report_uncovered; fi
   return "$status"
 }
 

@@ -36,4 +36,12 @@ jobs:
       - name: Allow unprivileged ping sockets, like the development host
         run: sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
       - name: Run the gate as root, like the development host
-        run: sudo env "HOME=$HOME" "PATH=$PATH" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" .github/gate-run.sh "$(id -un)" "$PWD" "$HOME"
+        run: sudo env "HOME=$HOME" "PATH=$PATH" "COVERAGE_EXPORT=$PWD/target/gate-coverage.json" "CARGO_HOME=$HOME/.cargo" "RUSTUP_HOME=$HOME/.rustup" .github/gate-run.sh "$(id -un)" "$PWD" "$HOME"
+      - name: Upload the coverage export
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gate-coverage
+          path: target/gate-coverage.json
+          retention-days: 7
+          if-no-files-found: ignore

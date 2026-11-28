@@ -102,6 +102,7 @@ try "lint violation" refused "3/6 custom_lint"
 
 printf '%s' "$CLEAN_ADD$GAP$CLEAN_PICK$GAP$CLEAN_EXTRA$GAP${CLEAN_EXTRA/extra/untested}" >crates/demo/src/lib.rs
 try "uncovered branch" refused "4/6 cargo llvm-cov"
+grep -qE 'pre-commit: uncovered .*crates/demo/src/lib\.rs lines [0-9]' "$SCRATCH/out.txt" || { echo "FAIL: no uncovered line naming the demo file"; tail -n 20 "$SCRATCH/out.txt"; exit 1; }
 
 printf '%s' "$CLEAN_ADD$GAP$CLEAN_PICK$GAP$CLEAN_EXTRA" >crates/demo/src/lib.rs
 try "clean commit" accepted
