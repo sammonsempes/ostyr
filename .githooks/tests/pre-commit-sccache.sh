@@ -14,13 +14,22 @@ cat >"$SCRATCH/bin/cargo" <<'S'
 [[ " $* " != *" kernel-declared "* ]] || echo absent
 echo "cargo wrapper=${RUSTC_WRAPPER:-none} dir=${SCCACHE_DIR:-none} size=${SCCACHE_CACHE_SIZE:-none} inc=${CARGO_INCREMENTAL} uds=${SCCACHE_SERVER_UDS:-none}" >>"$STUB_LOG"
 S
-printf '#!/usr/bin/env bash\nexit 0\n' >"$SCRATCH/bin/sccache"
+cat >"$SCRATCH/bin/sccache" <<'S'
+#!/usr/bin/env bash
+[ "${1:-}" != "--start-server" ] || echo "start tmpdir=${TMPDIR:-none}" >>"$SCCACHE_LOG"
+if [ "${1:-}" = "rustc" ] && [ -n "${SCCACHE_FAIL_TEMP:-}" ]; then
+  echo "sccache: error: Failed to create temp dir /gone" >&2
+  exit 2
+fi
+exit 0
+S
 chmod +x "$SCRATCH/bin/"*
 cp "$SCRATCH/bin/cargo" "$SCRATCH/nobin/"
 for tool in bash env git dirname mkdir rm cksum cut realpath flock find; do
   ln -s "$(command -v "$tool")" "$SCRATCH/nobin/$tool"
 done
 export STUB_LOG="$SCRATCH/log"
+export SCCACHE_LOG="$SCRATCH/sccache-log"
 export COVERAGE_EXPORT="$SCRATCH/cov.json"
 R="$SCRATCH/repo"
 mkdir -p "$R"
@@ -50,6 +59,32 @@ env PATH="$SCRATCH/bin:/usr/bin:/bin" SCCACHE_SERVER_UDS=/run/custom.sock "$HERE
 if grep -qv "uds=/run/custom.sock" "$STUB_LOG"; then
   echo "FAIL: existing SCCACHE_SERVER_UDS not kept"
   cat "$STUB_LOG"
+  FAILS=$((FAILS + 1))
+fi
+
+: >"$SCCACHE_LOG"
+env PATH="$SCRATCH/bin:/usr/bin:/bin" TMPDIR="$SCRATCH/runtmp" "$HERE/.githooks/pre-commit" >/dev/null 2>&1
+if [ "$(cat "$SCCACHE_LOG")" != "start tmpdir=$HOME/.cache/sccache/tmp" ]; then
+  echo "FAIL: sccache server not started under the stable TMPDIR"
+  cat "$SCCACHE_LOG"
+  FAILS=$((FAILS + 1))
+fi
+if [ "$(stat -c %a "$HOME/.cache/sccache/tmp")" != 700 ]; then
+  echo "FAIL: stable sccache tmp not 0700"
+  FAILS=$((FAILS + 1))
+fi
+
+: >"$STUB_LOG"
+if OUT=$(env PATH="$SCRATCH/bin:/usr/bin:/bin" SCCACHE_FAIL_TEMP=1 "$HERE/.githooks/pre-commit" 2>&1); then
+  echo "FAIL: missing server temp dir not refused"
+  FAILS=$((FAILS + 1))
+fi
+case "$OUT" in *"sccache server temp directory missing, restart it: sccache --stop-server"*) ;; *)
+  echo "FAIL: missing server temp dir not named"
+  FAILS=$((FAILS + 1)) ;;
+esac
+if [ -s "$STUB_LOG" ]; then
+  echo "FAIL: a cargo step ran after the sccache refusal"
   FAILS=$((FAILS + 1))
 fi
 exit "$FAILS"

@@ -76,12 +76,27 @@ if ! check_gate_scope; then exit 1; fi
 changed() {
   if [ -n "$GATE_BASE_SHA" ]; then git diff --ignore-submodules=none "$@" "$GATE_BASE_SHA" HEAD; else git diff --cached --ignore-submodules=none "$@"; fi
 }
+start_sccache_server() {
+  local stable_tmp="$SCCACHE_DIR/tmp" probe_out
+  mkdir -p "$SCCACHE_DIR" && mkdir -p -m 0700 "$stable_tmp" || { echo "pre-commit: cannot create $stable_tmp" >&2; exit 1; }
+  TMPDIR="$stable_tmp" sccache --start-server >/dev/null 2>&1 || echo "pre-commit: sccache --start-server started nothing (a server may already run)" >&2
+  printf 'pub fn probe() {}\n' >"$stable_tmp/probe.rs"
+  probe_out=$(cd "$stable_tmp" && sccache rustc --crate-type=lib --emit=metadata -o "$stable_tmp/probe.rmeta" "$stable_tmp/probe.rs" 2>&1 || true)
+  case "$probe_out" in
+    *"Failed to create temp dir"*)
+      echo "pre-commit: sccache server temp directory missing, restart it: sccache --stop-server" >&2
+      exit 1
+      ;;
+  esac
+}
+
 export CARGO_INCREMENTAL=0
 if command -v sccache >/dev/null 2>&1; then
   export RUSTC_WRAPPER=sccache
   export SCCACHE_DIR="${SCCACHE_DIR:-$HOME/.cache/sccache}"
   export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-20G}"
   export SCCACHE_SERVER_UDS="${SCCACHE_SERVER_UDS:-/tmp/sccache-$(id -u).sock}"
+  start_sccache_server
 fi
 OWN_TARGET="$ROOT/target"
 if [ -n "${CARGO_TARGET_DIR:-}" ] && [ "$(realpath -m "$CARGO_TARGET_DIR")" != "$(realpath -m "$OWN_TARGET")" ]; then
