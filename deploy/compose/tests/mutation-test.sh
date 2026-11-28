@@ -39,6 +39,8 @@ readonly CH_USERS="ClickHouse has no default user, four hashed users on the comp
 readonly CH_DEFINER="the ClickHouse materialised views run as schema, so the metrics writer needs no SELECT"
 readonly CH_NO_PAGE="ClickHouse answers only POST / and GET /ping, no web page"
 readonly PLANT_REFUSES="init.sh refuses a planted password file whose text is not the generated format, by name, and renders nothing"
+readonly RENDER_ONCE="make_nats_conf and make_clickhouse_users render from the text check_base64_text checked, never a second read"
+readonly MARK_REFUSES="mark-nats-passwords.sh refuses a password that is not the generated format"
 readonly CH_REFUSES="init.sh refuses a users file that differs from the rendered one"
 readonly GATEWAY_SAN="the gateway certificate names DNS:gateway only"
 readonly INIT_SERVICES="init.sh lists exactly the services of compose.yaml"
@@ -219,6 +221,8 @@ file_static_runs() {
     config_static_run siem_foreign_secret siem-ingest.yaml 's|/run/secrets/nats_siem_password|/run/secrets/nats_metrics_password|' "$INGEST_SECRETS"
     config_static_run alerts_foreign_state metric-alerts.yaml 's|/var/lib/ostyr-metric-alerts/|/var/lib/ostyr-siem/|' "$INGEST_SECRETS"
     config_static_run alerts_pg_superuser_secret metric-alerts-pg.yaml 's|/run/secrets/metricalerts_pg_password|/run/secrets/pg_password|' "$INGEST_SECRETS"
+    file_static_run render_rereads_file STATIC_TEST_INIT_FILE "$init" 's|^    gateway_password=.*$|    gateway_password="$(cat "$SECRETS_DIR/nats_gateway_password")"|' "$RENDER_ONCE"
+    file_static_run mark_locale_removed STATIC_TEST_MARK_FILE "$TESTS_DIR/mark-nats-passwords.sh" '/^export LC_ALL=C$/d' "$MARK_REFUSES"
     file_static_run base64_check_removed STATIC_TEST_INIT_FILE "$init" 's|if \[\[ ! "$content" =~ .*; then|if false; then|' "$PLANT_REFUSES"
     file_static_run users_check_removed STATIC_TEST_INIT_FILE "$init" 's|if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then|if false; then|' "$CH_REFUSES"
 }
