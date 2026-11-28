@@ -17,7 +17,7 @@ use hunt_packs::service::{reload_round, run_service, settings_digest, tick_round
 use hunt_packs::settings::{open_hunt, HuntSettings};
 use hunt_packs::stat_model::{StatHunt, Statistic};
 use hunt_packs::store::{Param, GET_SQL, SET_SQL};
-use hunt_packs::tick::{Hooks, DEFAULT_MAX_TENANTS};
+use hunt_packs::tick::{never_stopped, Hooks, DEFAULT_MAX_TENANTS};
 use hunt_packs::types::SleepFuture;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -205,6 +205,7 @@ async fn drive(rig: &Rig, max_ticks: u64, hang: bool, on_sleep: &mut OnSleep<'_>
     let mut hooks = Hooks {
         run: &mut runner,
         due: due_runs,
+        stopped: &never_stopped,
     };
     let mut clock = || Reading {
         wall: rig.wall.get(),
@@ -584,6 +585,7 @@ async fn a_tick_refused_for_its_limits_is_counted() -> TestResult {
     let mut hooks = Hooks {
         run: &mut runner,
         due: due_runs,
+        stopped: &never_stopped,
     };
     let mut report = ServiceReport::default();
     tick_round(&settings, START, &mut exec, &mut hooks, &mut report).await;
@@ -659,6 +661,7 @@ async fn statistical_hunts_are_scheduled_beside_the_packs_and_a_clash_is_dropped
     let mut hooks = Hooks {
         run: &mut runner,
         due: due_runs,
+        stopped: &never_stopped,
     };
     let mut report = ServiceReport::default();
     tick_round(&settings, START, &mut exec, &mut hooks, &mut report).await;
@@ -686,6 +689,7 @@ async fn a_finding_refused_for_good_is_counted_in_the_service_report() -> TestRe
     let mut hooks = Hooks {
         run: &mut runner,
         due: due_runs,
+        stopped: &never_stopped,
     };
     let mut report = ServiceReport::default();
     tick_round(&settings, START, &mut exec, &mut hooks, &mut report).await;

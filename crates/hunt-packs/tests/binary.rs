@@ -2,6 +2,8 @@
 
 
 mod common;
+#[path = "common/gate.rs"]
+mod gate;
 #[path = "common/stub.rs"]
 mod stub;
 
@@ -10,30 +12,41 @@ use common::types::TestResult;
 use core_audit::log::open_file_log;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::load::load_file as load_settings_file;
+use core_config::signal::EarlySignals;
+use core_pg::migrate::{migration_deadline, MIGRATION_CLIENT_MARGIN};
+use core_pg::query::{CLIENT_DEADLINE_MARGIN, QUERY_WINDOWS};
 use hunt_packs::model::HuntPack;
 use hunt_packs::packs::load_file;
+use hunt_packs::reload_signal::{early_reload, stop_reload, stop_reload_thread};
 use hunt_packs::serve::{
-    boxed_reload_audit, forward_interrupt, read_clock, reload_context, run_either, run_one, setup_failed, start, start_from, stat_hunt_of,
+    boxed_reload_audit, forward_interrupt, read_clock, reload_context, run_either, run_one, setup_failed, start, start_audited, start_bound,
+    start_from, stat_hunt_of, statement_bound, stop_bound, MIGRATE_READS,
 };
 use hunt_packs::settings::HuntSettings;
 use hunt_packs::stat_model::{stat_pack, StatHunt, Statistic};
-use hunt_packs::store::GET_SQL;
-use hunt_packs::types::InterruptWait;
+use hunt_packs::store::{GET_SQL, MIGRATIONS, MIGRATION_DEADLINE, SET_SQL};
+use hunt_packs::types::{InterruptWait, ReloadGuard};
 use metric_alerts::fetch::FetchError;
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
 use pg_fake::types::Handler;
 use rcgen::SanType;
+use signal_hook::consts::{SIGHUP, SIGUSR1};
+use signal_hook::iterator::Signals;
 use std::collections::BTreeMap;
 use std::fs;
 use std::future::ready;
 use std::io::{self, BufRead, BufReader, Read};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
+use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Arc, OnceLock};
+use std::thread::spawn;
+use std::time::{Duration, Instant};
 use stub::reply;
 use tempfile::tempdir;
 use time::OffsetDateTime;
@@ -55,10 +68,13 @@ const PG_PASSWORD: &str = "p";
 const SERVING_MARKER: &str = "serving";
 
 
+const AUDIT_POLLS: u32 = 3_000;
+
+
+const AUDIT_POLL: Duration = Duration::from_millis(10);
+
+
 const MAX_STATEMENTS: usize = 1_000;
-
-
-const ONE_ROUND: u64 = 1;
 
 
 const NEGATIVE_END: i64 = -1;
@@ -156,6 +172,34 @@ fn accepting() -> Handler {
 }
 
 
+const WATCHDOG: Duration = Duration::from_secs(60);
+
+
+/// The service child: a watchdog kills it after `WATCHDOG` so a hung child ends its reads (the tests then fail by name), and dropping kills and reaps it.
+struct Service {
+    child: Child,
+    reader: BufReader<ChildStderr>,
+    fired: Arc<AtomicBool>,
+    done: Option<Sender<()>>,
+}
+
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.done.take();
+        let running = self.child.try_wait().is_ok_and(|status| status.is_none());
+        if running {
+            if let Err(error) = self.child.kill() {
+                tracing::warn!(%error, "the service child could not be killed");
+            }
+        }
+        if let Err(error) = self.child.wait() {
+            tracing::warn!(%error, "the service child could not be reaped");
+        }
+    }
+}
+
+
 fn wait_for_serving(reader: &mut BufReader<ChildStderr>) -> TestResult {
     reader
         .by_ref()
@@ -166,29 +210,56 @@ fn wait_for_serving(reader: &mut BufReader<ChildStderr>) -> TestResult {
 }
 
 
-fn signal(child: &Child, name: &str) -> TestResult {
-    let status = Command::new("kill").arg(name).arg(child.id().to_string()).status()?;
+fn signal(service: &Service, name: &str) -> TestResult {
+    let status = Command::new("kill").arg(name).arg(service.child.id().to_string()).status()?;
     assert!(status.success());
     Ok(())
 }
 
 
-fn spawn_service(settings_file: &Path) -> Result<Child, Box<dyn std::error::Error>> {
-    Ok(Command::new(PROGRAM)
+fn spawn_service(settings_file: &Path) -> Result<Service, Box<dyn std::error::Error>> {
+    let mut child = Command::new(PROGRAM)
         .arg(settings_file)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
-        .spawn()?)
+        .spawn()?;
+    let reader = BufReader::new(child.stderr.take().ok_or("no stderr")?);
+    let fired = Arc::new(AtomicBool::new(false));
+    let (done, finished) = channel::<()>();
+    let (fired_in_watchdog, pid) = (Arc::clone(&fired), child.id());
+    spawn(move || {
+        if finished
+            .recv_timeout(WATCHDOG)
+            .is_err_and(|error| matches!(error, std::sync::mpsc::RecvTimeoutError::Timeout))
+        {
+            fired_in_watchdog.store(true, Ordering::SeqCst);
+            if let Err(error) = Command::new("kill").arg("-KILL").arg(pid.to_string()).status() {
+                tracing::warn!(%error, "the watchdog could not kill the service child");
+            }
+        }
+    });
+    Ok(Service {
+        child,
+        reader,
+        fired,
+        done: Some(done),
+    })
 }
 
 
-fn finish(mut child: Child, mut reader: BufReader<ChildStderr>) -> TestResult {
+/// Reads the child to its end and checks its exit: a hung child makes the watchdog fire and the test fails by name.
+fn finish(mut service: Service, marker: &str) -> TestResult {
     let mut rest = String::new();
-    reader.read_to_string(&mut rest)?;
-    let exit = child.wait()?;
+    let read = service.reader.read_to_string(&mut rest);
+    let exit = service.child.wait()?;
+    assert!(
+        !service.fired.load(Ordering::SeqCst),
+        "hang guard: the service did not stop within {WATCHDOG:?}: {rest}"
+    );
+    read?;
     assert!(exit.success(), "{rest}");
-    assert!(rest.contains("rounds"), "{rest}");
+    assert!(rest.contains(marker), "{rest}");
     Ok(())
 }
 
@@ -333,12 +404,11 @@ async fn serve_one_round_then(name: &str) -> TestResult {
     let dir = tempdir()?;
     let (mut fake, ca_pem) = fake_with(accepting()).await?;
     let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
-    let mut child = spawn_service(&settings_file)?;
-    let mut reader = BufReader::new(child.stderr.take().ok_or("no stderr")?);
-    tokio::task::block_in_place(|| wait_for_serving(&mut reader))?;
+    let mut service = spawn_service(&settings_file)?;
+    tokio::task::block_in_place(|| wait_for_serving(&mut service.reader))?;
     wait_for_round(&mut fake).await?;
-    signal(&child, name)?;
-    tokio::task::block_in_place(|| finish(child, reader))
+    signal(&service, name)?;
+    tokio::task::block_in_place(|| finish(service, "rounds"))
 }
 
 
@@ -359,7 +429,7 @@ async fn start_returns_its_report_after_its_rounds_and_counts_the_refused_tenant
     let dir = tempdir()?;
     let (fake, ca_pem) = fake_with(accepting()).await?;
     let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
-    let report = start(&settings_file, u64::MAX, after_the_first_round(fake)).await?;
+    let report = start(&settings_file, u64::MAX, after_the_first_round(fake), early_reload()?).await?;
     assert_eq!((report.rounds, report.ticks, report.refused_tenants), (1, 1, 1));
     assert_eq!(fs::read_to_string(dir.path().join("audit.log"))?.lines().count(), 0);
     Ok(())
@@ -373,7 +443,7 @@ async fn start_from_uses_the_caller_read_for_the_audit_path_and_the_baseline() -
     let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
     let mut first = load_settings_file::<HuntSettings>(&settings_file)?;
     first.audit_file = dir.path().join("first-audit.log");
-    start_from(&settings_file, first, u64::MAX, after_the_first_round(fake)).await?;
+    start_from(&settings_file, first, u64::MAX, after_the_first_round(fake), early_reload()?).await?;
     assert!(!dir.path().join("audit.log").exists());
     let audit = fs::read_to_string(dir.path().join("first-audit.log"))?;
     assert_eq!(audit.lines().count(), 1, "{audit}");
@@ -386,10 +456,11 @@ async fn start_from_uses_the_caller_read_for_the_audit_path_and_the_baseline() -
 #[tokio::test(flavor = "multi_thread")]
 async fn start_returns_when_the_interrupt_arrives() -> TestResult {
     let dir = tempdir()?;
-    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let (mut fake, ca_pem) = fake_with(accepting()).await?;
     let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
-    let report = start(&settings_file, u64::MAX, Box::pin(ready(Ok(())))).await?;
-    assert!(report.rounds <= ONE_ROUND);
+    let report = start(&settings_file, u64::MAX, Box::pin(ready(Ok(()))), early_reload()?).await?;
+    assert_eq!(report.rounds, 0);
+    assert!(fake.passwords.try_recv().is_err());
     Ok(())
 }
 
@@ -562,5 +633,222 @@ fn a_statistical_hunt_runs_through_the_statistical_path_and_a_pack_through_the_c
     let sent = count_server.join().map_err(|_| "the stub panicked")??;
     assert_eq!((counted.matches, counted.bound), (0, None));
     assert!(sent.contains("SELECT count() FROM ("), "{sent}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_interrupt_during_the_start_is_the_start_error() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let failed = start(
+        &settings_file,
+        u64::MAX,
+        Box::pin(ready(Err(io::Error::other("no signal")))),
+        early_reload()?,
+    )
+    .await;
+    assert!(failed.is_err());
+    Ok(())
+}
+
+
+fn hand_built_guard(in_flight: bool) -> Result<ReloadGuard, Box<dyn std::error::Error>> {
+    Ok(ReloadGuard {
+        handle: Signals::new([SIGHUP])?.handle(),
+        thread: None,
+        in_flight: Arc::new(AtomicBool::new(in_flight)),
+        drop_join_polls: 1,
+    })
+}
+
+
+fn stop_cleanly(_guard: ReloadGuard) -> bool {
+    true
+}
+
+
+fn stop_unclean(_guard: ReloadGuard) -> bool {
+    false
+}
+
+
+fn stop_panicking(_guard: ReloadGuard) -> bool {
+    resume_unwind(Box::new("stop task failed"))
+}
+
+
+#[tokio::test]
+async fn the_reload_thread_stop_is_logged_and_reports_its_outcome() -> TestResult {
+    assert!(stop_reload(hand_built_guard(false)?, stop_cleanly).await);
+    assert!(!stop_reload(hand_built_guard(false)?, stop_unclean).await);
+    assert!(!stop_reload(hand_built_guard(false)?, stop_panicking).await);
+    assert!(stop_reload_thread(hand_built_guard(false)?));
+    Ok(())
+}
+
+
+async fn wait_for_statement(fake: &mut Fake, needle: &str) -> TestResult {
+    let mut seen = false;
+    let mut attempts = 0;
+    while !seen && attempts < MAX_STATEMENTS {
+        let statement = tokio::time::timeout(WATCHDOG, fake.statements.recv())
+            .await
+            .map_err(|_| "hang guard: the service sent no statement")?;
+        seen = statement.ok_or("the fake closed")?.contains(needle);
+        attempts += 1;
+    }
+    assert!(seen);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_and_a_reload_signal_during_a_hung_migration_end_the_start_cleanly() -> TestResult {
+    let dir = tempdir()?;
+    let (mut fake, ca_pem) = fake_with(Arc::new(|sql| {
+        if sql.contains("CREATE TABLE IF NOT EXISTS public.schema_migrations") {
+            Reply::Hang
+        } else {
+            Reply::Done
+        }
+    }))
+    .await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let service = spawn_service(&settings_file)?;
+    wait_for_statement(&mut fake, "schema_migrations").await?;
+    signal(&service, "-HUP")?;
+    signal(&service, "-TERM")?;
+    tokio::task::block_in_place(|| finish(service, "stop signal during the start"))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_signal_reloads_through_the_audit_and_does_not_stop_the_service() -> TestResult {
+    let dir = tempdir()?;
+    let (mut fake, ca_pem) = fake_with(accepting()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let mut service = spawn_service(&settings_file)?;
+    tokio::task::block_in_place(|| wait_for_serving(&mut service.reader))?;
+    wait_for_round(&mut fake).await?;
+    let text = fs::read_to_string(&settings_file)?;
+    fs::write(&settings_file, text.replace("tick_seconds: 10", "tick_seconds: 1"))?;
+    signal(&service, "-HUP")?;
+    let audit = dir.path().join("audit.log");
+    let audited = (0..AUDIT_POLLS).any(|_| {
+        std::thread::sleep(AUDIT_POLL);
+        fs::read_to_string(&audit).is_ok_and(|log| log.contains("denied"))
+    });
+    signal(&service, "-TERM")?;
+    tokio::task::block_in_place(|| finish(service, "rounds"))?;
+    assert!(audited);
+    Ok(())
+}
+
+
+const BOUND_TIMEOUT_SECONDS: u64 = 5;
+
+
+const BOUND_STATEMENT_SECONDS: u64 = 10;
+
+
+#[test]
+fn the_stop_and_start_bounds_come_from_the_constants() -> TestResult {
+    let timeout = Duration::from_secs(BOUND_TIMEOUT_SECONDS);
+    let statement = Duration::from_secs(BOUND_STATEMENT_SECONDS);
+    let store_statement = statement * QUERY_WINDOWS + CLIENT_DEADLINE_MARGIN;
+    assert_eq!(statement_bound(), store_statement);
+    assert_eq!(stop_bound(timeout, timeout), timeout + store_statement);
+    let slow_run = Duration::from_secs(BOUND_TIMEOUT_SECONDS * BOUND_RUN_FACTOR);
+    assert_eq!(stop_bound(slow_run, timeout), slow_run);
+    let migration = migration_deadline(MIGRATION_DEADLINE);
+    let read = MIGRATION_DEADLINE * QUERY_WINDOWS + CLIENT_DEADLINE_MARGIN;
+    let one_migration = migration + MIGRATION_CLIENT_MARGIN;
+    let migrations = MIGRATIONS.len() as u32;
+    let expected =
+        timeout + read * MIGRATE_READS + (migration + CLIENT_DEADLINE_MARGIN) + one_migration * migrations + (read + one_migration) * migrations;
+    assert_eq!(start_bound(timeout), expected);
+    assert!(start_bound(timeout) > timeout + MIGRATION_DEADLINE);
+    Ok(())
+}
+
+
+const BOUND_RUN_FACTOR: u64 = 8;
+
+
+static RELEASE_AT_STOP: OnceLock<Sender<()>> = OnceLock::new();
+
+
+fn release_then_stop(guard: ReloadGuard) -> bool {
+    if let Some(release) = RELEASE_AT_STOP.get() {
+        if let Err(error) = release.send(()) {
+            tracing::warn!(%error, "the gate could not be released");
+        }
+    }
+    stop_reload_thread(guard)
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_in_flight_across_the_stop_lands_its_audit_before_start_returns() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let first = load_settings_file::<HuntSettings>(&settings_file)?;
+    let gate = gate::gated_audit();
+    RELEASE_AT_STOP.set(gate.release.clone()).map_err(|_| "the release was already set")?;
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let interrupt: InterruptWait = Box::pin(async move { stop_rx.await.map_err(io::Error::other) });
+    let early = EarlySignals {
+        reload: Signals::new([SIGUSR1])?,
+    };
+    let service = start_audited(&settings_file, first, u64::MAX, interrupt, early, release_then_stop, gate.audit);
+    let text = fs::read_to_string(&settings_file)?;
+    fs::write(&settings_file, text.replace("tick_seconds: 10", "tick_seconds: 5"))?;
+    let driver = async {
+        signal_hook::low_level::raise(SIGUSR1)?;
+        tokio::task::block_in_place(|| gate.entered.recv_timeout(gate::HANG_GUARD)).map_err(|_| "hang guard: the reload never reached its audit")?;
+        stop_tx.send(()).map_err(|_| "the service dropped its interrupt")?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
+    let (served, driven) = tokio::time::timeout(WATCHDOG, async { tokio::join!(service, driver) })
+        .await
+        .map_err(|_| "hang guard: start did not return after the stop")?;
+    driven?;
+    served?;
+    assert!(
+        gate.audited.load(Ordering::SeqCst),
+        "start returned before the reload in flight landed its audit"
+    );
+    Ok(())
+}
+
+
+fn after_statement(mut fake: Fake, needle: &'static str) -> InterruptWait {
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    tokio::spawn(async move {
+        let outcome = wait_for_statement(&mut fake, needle).await.map_err(|error| error.to_string());
+        let sent = seen_tx.send(outcome).is_ok();
+        (sent, fake)
+    });
+    Box::pin(async move { seen_rx.await.map_err(io::Error::other)?.map_err(io::Error::other) })
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_due_run_goes_through_the_service_to_the_reader_before_the_stop() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let clickhouse = write_clickhouse(dir.path(), listener.local_addr()?.port())?;
+    let text = fs::read_to_string(&settings_file)?;
+    let absent = dir.path().join("absent-ch.yaml").display().to_string();
+    fs::write(&settings_file, text.replace(&absent, &clickhouse.display().to_string()))?;
+    let server = reply(listener, "200 OK", "", b"0\n".to_vec());
+    start(&settings_file, u64::MAX, after_statement(fake, SET_SQL), early_reload()?).await?;
+    let seen = server.join().map_err(|_| "the stub panicked")??;
+    assert!(seen.contains("SELECT count() FROM ("), "{seen}");
     Ok(())
 }

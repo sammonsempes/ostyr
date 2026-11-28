@@ -20,6 +20,10 @@ use ureq::Agent;
 pub type RunFn<'run> = dyn FnMut(&HuntPack, &str, i64) -> Result<HuntOutcome, RunError> + 'run;
 
 
+/// True once the service is told to stop; read before every store statement and every run of a tick.
+pub type StoppedFn<'stopped> = dyn Fn() -> bool + 'stopped;
+
+
 /// Same contract as `schedule::due_runs`: pack, last done end, now, grace, maximum runs.
 pub type DueFn = fn(&HuntPack, Option<i64>, i64, i64, u32) -> Result<Vec<RunWindow>, ScheduleError>;
 
@@ -60,3 +64,30 @@ pub type StatementFn<'statement> = dyn Fn(&[(&'static str, String)]) -> String +
 
 /// One run over a reader: agent, settings, key, window end and the time left.
 pub type ReaderRunFn<'run> = dyn Fn(&Agent, &FetchSettings, &str, u64, Duration) -> Result<HuntOutcome, RunError> + 'run;
+
+
+/// Stands for the reload signal machinery where there is none (no SIGHUP outside unix).
+#[cfg(not(unix))]
+pub struct NoReload;
+
+
+/// The SIGHUP stream registered before any read, queued until the engine exists.
+#[cfg(unix)]
+pub type EarlyReload = core_config::signal::EarlySignals;
+
+
+#[cfg(not(unix))]
+pub type EarlyReload = NoReload;
+
+
+/// The thread that reloads on SIGHUP.
+#[cfg(unix)]
+pub type ReloadGuard = core_config::signal::SignalGuard;
+
+
+#[cfg(not(unix))]
+pub type ReloadGuard = NoReload;
+
+
+/// The blocking stop of the reload thread: true when it ended cleanly.
+pub type StopFn = fn(ReloadGuard) -> bool;

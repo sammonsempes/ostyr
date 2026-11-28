@@ -8,11 +8,11 @@ use hunt_packs::run::{HuntOutcome, RunError};
 use hunt_packs::schedule::{due_runs, RunWindow, ScheduleError};
 use hunt_packs::store::{last_done, record_done, Param, FINDING_CONFLICT, FINDING_INSERTED, FINDING_REPLAY, FINDING_SQL, GET_SQL, SET_SQL};
 use hunt_packs::tick::{
-    check_limits, tick, Hooks, PackStatus, RunRecord, TickError, TickLimits, DEFAULT_MAX_RUNS_PER_TICK, MAX_CLOCK_SKEW, MAX_RUNS_PER_TICK_CEILING,
-    MAX_TENANTS_CEILING,
+    check_limits, never_stopped, tick, Hooks, PackStatus, RunRecord, TickError, TickLimits, DEFAULT_MAX_RUNS_PER_TICK, MAX_CLOCK_SKEW,
+    MAX_RUNS_PER_TICK_CEILING, MAX_TENANTS_CEILING,
 };
-use hunt_packs::types::RunFn;
-use std::cell::RefCell;
+use hunt_packs::types::{RunFn, StoppedFn};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::{ready, Ready};
 use std::io::Write;
@@ -125,7 +125,11 @@ fn broken_due(_pack: &HuntPack, _last: Option<i64>, _now: i64, _grace: i64, _max
 
 
 fn hooks<'a>(run: &'a mut RunFn<'a>) -> Hooks<'a> {
-    Hooks { run, due: due_runs }
+    Hooks {
+        run,
+        due: due_runs,
+        stopped: &never_stopped,
+    }
 }
 
 
@@ -164,10 +168,26 @@ fn fake_failing(
     calls: &Calls,
     failing: &'static str,
 ) -> impl FnMut(&TenantScope, &'static str, Vec<Param>) -> Ready<Result<Vec<i64>, PgError>> {
+    fake_full(store, calls, failing, None)
+}
+
+
+/// The one executor closure of the tick tests: every test shares its instantiation of the generic tick code, so each line is run by it.
+fn fake_full(
+    store: &Store,
+    calls: &Calls,
+    failing: &'static str,
+    raise: Option<(Rc<Cell<bool>>, &'static str)>,
+) -> impl FnMut(&TenantScope, &'static str, Vec<Param>) -> Ready<Result<Vec<i64>, PgError>> {
     let shared = Rc::clone(store);
     let counter = Rc::clone(calls);
     move |scope, sql, params| {
         *counter.borrow_mut() += 1;
+        if let Some((flag, needle)) = &raise {
+            if sql.contains(needle) {
+                flag.set(true);
+            }
+        }
         ready(if sql == failing {
             Err(PgError::LegacyRecords)
         } else {
@@ -395,6 +415,7 @@ async fn an_end_after_now_is_refused_and_nothing_is_recorded() -> TestResult {
     let mut future = Hooks {
         run: &mut run,
         due: future_due,
+        stopped: &never_stopped,
     };
     let report = tick(&tenants(&["a"]), &packs, H5, &TickLimits::default(), &mut exec, &mut future).await?;
     let first = report.packs.first().ok_or("no entry")?;
@@ -415,6 +436,7 @@ async fn a_schedule_error_stops_the_pack() -> TestResult {
     let mut broken = Hooks {
         run: &mut run,
         due: broken_due,
+        stopped: &never_stopped,
     };
     let report = tick(&tenants(&["a"]), &packs, H5, &TickLimits::default(), &mut exec, &mut broken).await?;
     assert!(matches!(report.packs.first().ok_or("no entry")?.status, PackStatus::ScheduleFailed(_)));
@@ -885,5 +907,193 @@ async fn a_conflict_refusal_line_names_the_finding_id_not_the_scheduler_id() -> 
     let text = String::from_utf8(captured.lock().map_err(|_| "poisoned")?.clone())?;
     assert!(text.contains("finding rarity.x.bound: conflict"), "{text}");
     assert!(!text.contains("finding rarity.x: conflict"), "{text}");
+    Ok(())
+}
+
+
+fn hooks_with<'a>(run: &'a mut RunFn<'a>, stopped: &'a StoppedFn<'a>) -> Hooks<'a> {
+    Hooks { run, due: due_runs, stopped }
+}
+
+
+fn flag_reader(flag: &Rc<Cell<bool>>) -> impl Fn() -> bool {
+    let seen = Rc::clone(flag);
+    move || seen.get()
+}
+
+
+fn outcome_raising(flag: &Rc<Cell<bool>>, finding: bool) -> impl FnMut(&HuntPack, &str, i64) -> Result<HuntOutcome, RunError> {
+    let raise = Rc::clone(flag);
+    move |_pack, _tenant, _end| {
+        raise.set(true);
+        Ok(HuntOutcome {
+            matches: 1,
+            finding,
+            bound: None,
+        })
+    }
+}
+
+
+const MANY_TENANTS: [&str; 10] = ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9"];
+
+
+#[tokio::test]
+async fn a_stop_during_the_first_lookup_sends_no_further_statement_over_many_pairs() -> TestResult {
+    let (store, calls, log) = fresh();
+    let flag = Rc::new(Cell::new(false));
+    let mut exec = fake_full(&store, &calls, "", Some((Rc::clone(&flag), "")));
+    let mut run = recorder(&log, never);
+    let packs = [pack("p", Source::Clickhouse), pack("q", Source::Clickhouse)];
+    let reader = flag_reader(&flag);
+    let report = tick(
+        &tenants(&MANY_TENANTS),
+        &packs,
+        H5 + SLACK,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks_with(&mut run, &reader),
+    )
+    .await?;
+    assert_eq!(*calls.borrow(), 1);
+    assert!(log.borrow().is_empty());
+    assert_eq!(report.stopped, MANY_TENANTS.len() * TWO);
+    assert!(report.packs.iter().all(|entry| entry.status == PackStatus::Stopped));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_stop_during_a_run_skips_its_finding_and_its_record() -> TestResult {
+    let (store, calls, _log) = fresh();
+    let flag = Rc::new(Cell::new(false));
+    let mut exec = fake(&store, &calls);
+    let mut run = outcome_raising(&flag, true);
+    let packs = [pack("p", Source::Clickhouse)];
+    let reader = flag_reader(&flag);
+    let report = tick(
+        &tenants(&["a"]),
+        &packs,
+        H5 + SLACK,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks_with(&mut run, &reader),
+    )
+    .await?;
+    assert_eq!(*calls.borrow(), 1);
+    assert_eq!(report.packs.first().ok_or("no entry")?.status, PackStatus::Stopped);
+    assert_eq!(stored(&store, "a", "p"), None);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_stop_during_a_run_without_a_finding_skips_the_record() -> TestResult {
+    let (store, calls, _log) = fresh();
+    let flag = Rc::new(Cell::new(false));
+    let mut exec = fake(&store, &calls);
+    let mut run = outcome_raising(&flag, false);
+    let packs = [pack("p", Source::Clickhouse)];
+    let reader = flag_reader(&flag);
+    let report = tick(
+        &tenants(&["a"]),
+        &packs,
+        H5 + SLACK,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks_with(&mut run, &reader),
+    )
+    .await?;
+    assert_eq!(*calls.borrow(), 1);
+    assert_eq!(report.packs.first().ok_or("no entry")?.status, PackStatus::Stopped);
+    assert_eq!(stored(&store, "a", "p"), None);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_stop_during_the_finding_statement_skips_the_record() -> TestResult {
+    let (store, calls, _log) = fresh();
+    let flag = Rc::new(Cell::new(false));
+    let mut exec = fake_full(&store, &calls, "", Some((Rc::clone(&flag), "INSERT INTO hunt_pack_findings")));
+    let mut run = |_pack: &HuntPack, _tenant: &str, _end: i64| -> Result<HuntOutcome, RunError> {
+        Ok(HuntOutcome {
+            matches: 1,
+            finding: true,
+            bound: None,
+        })
+    };
+    let packs = [pack("p", Source::Clickhouse)];
+    let reader = flag_reader(&flag);
+    let report = tick(
+        &tenants(&["a"]),
+        &packs,
+        H5 + SLACK,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks_with(&mut run, &reader),
+    )
+    .await?;
+    assert_eq!(*calls.borrow(), TWO);
+    assert_eq!(report.packs.first().ok_or("no entry")?.status, PackStatus::Stopped);
+    assert_eq!(stored(&store, "a", "p"), None);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_stop_between_two_windows_runs_no_further_window() -> TestResult {
+    let (store, calls, log) = fresh();
+    let flag = Rc::new(Cell::new(false));
+    let mut seed = fake(&store, &calls);
+    record_done(&mut seed, "a", "p", H2).await?;
+    let mut exec = fake_full(&store, &calls, "", Some((Rc::clone(&flag), "INSERT INTO hunt_pack_runs")));
+    let mut run = recorder(&log, never);
+    let packs = [pack("p", Source::Clickhouse)];
+    let reader = flag_reader(&flag);
+    let report = tick(
+        &tenants(&["a"]),
+        &packs,
+        H5 + SLACK,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks_with(&mut run, &reader),
+    )
+    .await?;
+    assert_eq!(*log.borrow(), vec![call("a", "p", H3)]);
+    assert_eq!(stored(&store, "a", "p"), Some(H3));
+    assert_eq!(report.packs.first().ok_or("no entry")?.status, PackStatus::Stopped);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_summary_counts_every_store_failure_and_the_stopped_packs() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&captured);
+    let dispatch = Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || Sink(Arc::clone(&writer)))
+            .finish(),
+    );
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let (store, calls, log) = fresh();
+    let mut exec = fake_failing(&store, &calls, GET_SQL);
+    let mut run = recorder(&log, never);
+    let packs = [pack("p", Source::Clickhouse)];
+    let report = tick(
+        &tenants(&["a"]),
+        &packs,
+        H5 + SLACK,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks(&mut run),
+    )
+    .await?;
+    assert_eq!((report.stores_failed, report.findings_failed, report.stopped), (1, 0, 0));
+    let text = String::from_utf8(captured.lock().map_err(|_| "poisoned")?.clone())?;
+    assert!(text.contains("1 store failed, 0 refused, 0 stopped"), "{text}");
     Ok(())
 }
