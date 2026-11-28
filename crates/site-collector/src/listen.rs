@@ -68,7 +68,8 @@ pub fn count_reason(stats: &mut ListenerStats, reason: DropReason) {
         | DropReason::FlowUnsupported
         | DropReason::FlowNoTemplate
         | DropReason::FlowTemplateRefused => bump(&mut stats.dropped_parse),
-        DropReason::SourceRate | DropReason::UnknownRate | DropReason::GlobalRate => bump(&mut stats.dropped_rate),
+        DropReason::SourceRate | DropReason::GlobalRate => bump(&mut stats.dropped_rate),
+        DropReason::UnknownRate => bump(&mut stats.dropped_undeclared_rate),
         DropReason::SourceTableFull => bump(&mut stats.dropped_table_full),
     }
 }
@@ -151,7 +152,7 @@ pub fn receive_cycle(
             let (payload, _rest) = buffer.split_at(length.min(buffer.len()));
             handle_datagram(runtime, source, payload, now_ms, year());
         }
-        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+        Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {}
         Err(error) => {
             bump(&mut runtime.stats.receive_errors);
             tracing::error!(%error, "receive on the syslog socket failed");

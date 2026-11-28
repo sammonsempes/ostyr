@@ -20,9 +20,11 @@ syslog_loose = "0.23"
 thiserror = "2"
 time = "0.3"
 tracing = "0.1"
+tracing-subscriber = "0.3"
 snmp-parser = "0.11.0"
 
 [target.'cfg(unix)'.dependencies]
+signal-hook = "0.4.6"
 rustix = { version = "1.1", features = ["fs", "process", "rand"] }
 
 [dev-dependencies]
@@ -30,7 +32,6 @@ proptest = "1"
 rand = "0.8"
 sha2 = "0.10"
 tempfile = "3"
-tracing-subscriber = "0.3"
 
 [lints]
 workspace = true
