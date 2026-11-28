@@ -16,11 +16,12 @@ use fixture::{
     fixture, fixture_over, memory_backend, report, seed, Fixture, ADMINISTRATOR, ANALYST, AUDITOR, OTHER_TENANT, READER, RESPONDER, TENANT, VERSION,
 };
 use grc::api::{
-    get_endpoint, grc_access, grc_document, item_of, parse_framework, parse_id, parse_limit, scope_of, store_failure, DEFAULT_LIMIT,
-    DIGEST_MISMATCH_CLASS, GET_PATH, LIST_PATH,
+    csv_body, get_endpoint, grc_access, grc_document, item_of, parse_framework, parse_id, parse_limit, scope_of, store_failure, write_csv, CSV_PATH,
+    DEFAULT_LIMIT, DIGEST_MISMATCH_CLASS, GET_PATH, LIST_PATH,
 };
 use grc::api_model::{GrcBackend, NoQuery};
 use grc::error::StoreError;
+use grc::report::ComplianceReport;
 use grc::store::{decode_meta, digest_hex, render_body, ReportMeta, MAX_LIST_LIMIT};
 use http::{get, login, BODY_READ_LIMIT};
 use memory::{lock, malformed, STORED_BASE};
@@ -47,7 +48,7 @@ const PERMITTED_CALLS: usize = 4;
 const PARSED_ID: i64 = 12;
 
 
-const ROUTE_COUNT: usize = 2;
+const ROUTE_COUNT: usize = 3;
 
 
 const META_ID: i64 = 7;
@@ -587,6 +588,7 @@ fn the_access_table_and_the_document_name_both_routes() -> TestResult {
     let document = serde_json::to_value(grc_document())?;
     assert!(document.pointer("/paths/~1grc~1reports/get").is_some());
     assert!(document.pointer("/paths/~1grc~1reports~1{id}/get").is_some());
+    assert!(document.pointer("/paths/~1grc~1reports~1{id}~1csv/get").is_some());
     let meta = decode_meta(&vec![
         "7".to_owned(),
         "nis2".to_owned(),
@@ -599,5 +601,187 @@ fn the_access_table_and_the_document_name_both_routes() -> TestResult {
     let viewed = item_of(&meta);
     assert_eq!((viewed.id, viewed.bytes, viewed.stored_at), (META_ID, META_BYTES, META_STORED));
     assert_eq!(meta, ReportMeta { ..meta.clone() });
+    Ok(())
+}
+
+
+const FORMULA_TITLES: [&str; 6] = ["=1+1", "+1", "-1", "@SUM(A1)", "\tx", "\rx"];
+
+
+const SMALL_LIMIT: usize = 10;
+
+
+struct FailingWriter;
+
+
+impl Write for FailingWriter {
+    fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("closed"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::other("closed"))
+    }
+}
+
+
+fn export_audit(fx: &Fixture) -> Result<Vec<Value>, TestError> {
+    Ok(std::fs::read_to_string(&fx.audit_path)?
+        .lines()
+        .map(serde_json::from_str::<Value>)
+        .collect::<Result<Vec<Value>, _>>()?
+        .into_iter()
+        .filter(|record| record.get("action").and_then(Value::as_str) == Some("grc.report.export"))
+        .collect())
+}
+
+
+async fn csv_reply(fx: &Fixture, path: &str, token: &str) -> Result<(StatusCode, axum::http::HeaderMap, Vec<u8>), TestError> {
+    let response = get(&fx.router, path, Some(token)).await?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), BODY_READ_LIMIT).await?;
+    Ok((status, headers, bytes.to_vec()))
+}
+
+
+fn header<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> &'a str {
+    headers.get(name).and_then(|value| value.to_str().ok()).unwrap_or("")
+}
+
+
+#[tokio::test]
+async fn the_csv_has_its_headers_the_neutralised_cells_and_a_filename_with_the_id_only() -> TestResult {
+    let fx = fixture()?;
+    for title in FORMULA_TITLES {
+        seed(&fx.db, TENANT, "nis2", "2026-11-22", title).await?;
+    }
+    let token = login(&fx.router, ANALYST).await?;
+    for (index, title) in FORMULA_TITLES.iter().enumerate() {
+        let position = index + 1;
+        let (status, headers, bytes) = csv_reply(&fx, &format!("/grc/reports/{position}/csv"), &token).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(header(&headers, "content-type"), "text/csv; charset=utf-8");
+        assert_eq!(header(&headers, "cache-control"), "no-store");
+        assert_eq!(
+            header(&headers, "content-disposition"),
+            format!("attachment; filename=\"grc-report-{position}.csv\"")
+        );
+        let mut reader = csv::Reader::from_reader(bytes.as_slice());
+        let rows = reader.records().collect::<Result<Vec<_>, _>>()?;
+        let title_cell = rows.first().and_then(|row| row.get(1)).ok_or("no title cell")?;
+        assert!(!title_cell.starts_with(['=', '+', '-', '@', '\t', '\r']), "{title_cell:?}");
+        assert!(
+            title_cell.contains(title.trim_start_matches(['=', '+', '-', '@', '\t', '\r'])),
+            "{title_cell:?}"
+        );
+    }
+    let (_status, headers, _bytes) = csv_reply(&fx, "/grc/reports/001/csv", &token).await?;
+    assert_eq!(header(&headers, "content-disposition"), "attachment; filename=\"grc-report-1.csv\"");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn another_tenants_csv_is_the_same_404_as_an_unknown_or_malformed_id() -> TestResult {
+    let (fx, token) = seeded().await?;
+    let (foreign_status, _headers, foreign) = csv_reply(&fx, &format!("/grc/reports/{FOURTH_ID}/csv"), &token).await?;
+    assert_eq!(foreign_status, StatusCode::NOT_FOUND);
+    assert!(!String::from_utf8_lossy(&foreign).contains(GLOBEX_TITLE));
+    for id in [UNKNOWN_ID, "abc", "-1", "99999999999999999999", "%ff%fe"] {
+        let (status, _, bytes) = csv_reply(&fx, &format!("/grc/reports/{id}/csv"), &token).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{id}");
+        assert_eq!(bytes, foreign, "{id}");
+    }
+    assert!(calls_of(&fx).iter().all(|call| call.contains(&format!(" {TENANT} "))));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_query_string_is_a_400_and_the_roles_follow_the_read_permission() -> TestResult {
+    let (fx, token) = seeded().await?;
+    for query in ["x=1", "tenant=globex"] {
+        let (status, _headers, _bytes) = csv_reply(&fx, &format!("/grc/reports/1/csv?{query}"), &token).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+    assert!(calls_of(&fx).is_empty());
+    let (open_status, _answer) = read_json(&fx, "/grc/reports/1/csv", None).await?;
+    assert_eq!(open_status, StatusCode::UNAUTHORIZED);
+    let reader = login(&fx.router, READER).await?;
+    let (denied, _headers, _bytes) = csv_reply(&fx, "/grc/reports/1/csv", &reader).await?;
+    assert_eq!(denied, StatusCode::FORBIDDEN);
+    let auditor = login(&fx.router, AUDITOR).await?;
+    let (allowed, _, _) = csv_reply(&fx, "/grc/reports/1/csv", &auditor).await?;
+    assert_eq!(allowed, StatusCode::OK);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn every_export_is_audited_under_its_own_action_with_no_body() -> TestResult {
+    let (fx, token) = seeded().await?;
+    csv_reply(&fx, "/grc/reports/2/csv", &token).await?;
+    csv_reply(&fx, &format!("/grc/reports/{UNKNOWN_ID}/csv"), &token).await?;
+    csv_reply(&fx, "/grc/reports/zz/csv", &token).await?;
+    let summary: Vec<(String, String, String)> = export_audit(&fx)?
+        .iter()
+        .map(|record| {
+            let text = |pointer: &str| record.pointer(pointer).and_then(Value::as_str).unwrap_or("?").to_owned();
+            (text("/target"), text("/outcome"), text("/actor_id"))
+        })
+        .collect();
+    let analyst = ANALYST.to_owned();
+    assert_eq!(
+        summary,
+        vec![
+            ("2".to_owned(), "success".to_owned(), analyst.clone()),
+            (UNKNOWN_ID.to_owned(), "failure".to_owned(), analyst.clone()),
+            ("invalid".to_owned(), "failure".to_owned(), analyst),
+        ]
+    );
+    assert!(audit(&fx)?.is_empty());
+    let raw = std::fs::read_to_string(&fx.audit_path)?;
+    assert!(!raw.contains("Beta") && !raw.contains("controls"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_unreadable_or_tampered_body_is_a_fixed_500_audited_as_a_failure() -> TestResult {
+    let (fx, token) = seeded().await?;
+    lock(&fx.db.rows).iter_mut().filter(|stored| stored.id == ID_BETA).for_each(|stored| {
+        stored.body = "not json".to_owned();
+        stored.digest = digest_hex(&stored.body);
+    });
+    let (status, _headers, bytes) = csv_reply(&fx, "/grc/reports/2/csv", &token).await?;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!String::from_utf8_lossy(&bytes).contains("not json"));
+    lock(&fx.db.rows)
+        .iter_mut()
+        .filter(|stored| stored.id == 1)
+        .for_each(|stored| stored.body = stored.body.replace("Alpha", "TAMPERED-BODY"));
+    let (tampered, _, tampered_bytes) = csv_reply(&fx, "/grc/reports/1/csv", &token).await?;
+    assert_eq!(tampered, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!String::from_utf8_lossy(&tampered_bytes).contains("TAMPERED-BODY"));
+    let outcomes: Vec<String> = export_audit(&fx)?
+        .iter()
+        .map(|record| record.get("outcome").and_then(Value::as_str).unwrap_or("?").to_owned())
+        .collect();
+    assert_eq!(outcomes, ["failure", "failure"]);
+    Ok(())
+}
+
+
+#[test]
+fn the_renderer_refuses_bad_json_a_failing_writer_and_a_text_above_the_cap() -> TestResult {
+    let good = render_body(&report(TENANT, "nis2", "2026-11-22", "Alpha"))?;
+    assert_eq!(csv_body("{", SMALL_LIMIT), Err(ApiError::Internal));
+    assert_eq!(csv_body(&good, SMALL_LIMIT), Err(ApiError::Internal));
+    let rendered = csv_body(&good, grc::api::MAX_CSV_BYTES).map_err(|_refused| "render")?;
+    assert!(rendered.starts_with(b"control"));
+    let parsed: ComplianceReport = serde_json::from_str(&good)?;
+    assert_eq!(write_csv(&parsed, &mut FailingWriter), Err(ApiError::Internal));
+    assert_eq!(CSV_PATH, "/grc/reports/{id}/csv");
     Ok(())
 }

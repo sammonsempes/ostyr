@@ -1,6 +1,6 @@
 use super::{assert_hardened, assert_no_hidden_characters, set_mode};
 use crate::harness::{fire, get, get_with, harness, location_of, sign_in, without_tokens, Harness, Req};
-use crate::stub::{Mode, LEAK, ONCALL_MISSING_ID, REPORT_HOSTILE_TEXT};
+use crate::stub::{Mode, CSV_STUB_BODY, LEAK, ONCALL_MISSING_ID, REPORT_HOSTILE_TEXT};
 use crate::types::{TestError, TestResult};
 use axum::http::StatusCode;
 use web_ui::api::{parse_report_id, valid_report_framework, MAX_REPORT_FRAMEWORK_CHARS};
@@ -351,5 +351,43 @@ async fn report_api_failures_render_our_own_text() -> TestResult {
         assert_eq!(location_of(&ended).as_deref(), Some("/login"), "{path}");
         assert!(ended.headers.get("set-cookie").is_some());
     }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_report_page_links_the_csv_and_the_proxy_serves_it_with_its_own_headers() -> TestResult {
+    let rig = harness(Mode::Normal).await?;
+    let session = sign_in(&rig).await?;
+    let detail = fire(&rig, get_with("/grc/7", &session)).await?;
+    assert!(detail.body.contains("action=\"/grc/7/csv\""), "{}", detail.body);
+    let download = fire(&rig, get_with("/grc/007/csv", &session)).await?;
+    assert_eq!(download.status, StatusCode::OK);
+    let header = |name: &str| download.headers.get(name).and_then(|value| value.to_str().ok()).unwrap_or("");
+    assert_eq!(header("content-type"), "text/csv; charset=utf-8");
+    assert_eq!(header("content-disposition"), "attachment; filename=\"grc-report-7.csv\"");
+    assert_eq!(header("cache-control"), "no-store");
+    assert_eq!(header("x-content-type-options"), "nosniff");
+    assert_eq!(download.body, CSV_STUB_BODY);
+    assert_eq!(report_requests(&rig)?, ["/grc/reports/7", "/grc/reports/7/csv"]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_bad_csv_id_is_a_404_without_a_call_and_an_api_refusal_is_our_page() -> TestResult {
+    let rig = harness(Mode::Normal).await?;
+    let session = sign_in(&rig).await?;
+    for path in ["/grc/-1/csv", "/grc/99999999999999999999/csv", "/grc/1e3/csv", "/grc/a%20b/csv"] {
+        let reply = fire(&rig, get_with(path, &session)).await?;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{path}");
+    }
+    assert_eq!(report_requests(&rig)?.len(), FRAMEWORK_REFUSED_CALLS);
+    let anonymous = fire(&rig, get("/grc/7/csv")).await?;
+    assert_eq!(anonymous.status, StatusCode::SEE_OTHER);
+    set_mode(&rig, Mode::Status(StatusCode::FORBIDDEN))?;
+    let refused = fire(&rig, get_with("/grc/7/csv", &session)).await?;
+    assert_eq!(refused.status, StatusCode::FORBIDDEN);
+    assert!(!refused.body.contains(CSV_STUB_BODY));
     Ok(())
 }

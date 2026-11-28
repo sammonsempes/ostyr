@@ -1,10 +1,12 @@
 use crate::api_model::{Caller, GrcBackend, ListQuery, NoQuery, ReportItem, ReportListView};
 use crate::error::StoreError;
+use crate::export::to_csv;
 use crate::load::{is_identifier, MAX_ID_CHARS};
-use crate::store::{ReportMeta, MAX_LIST_LIMIT};
+use crate::report::ComplianceReport;
+use crate::store::{ReportMeta, MAX_LIST_LIMIT, MAX_REPORT_BYTES};
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
-use axum::http::header::CONTENT_TYPE;
+use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -17,6 +19,7 @@ use core_audit::log::append_declared;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_auth::rbac::PERMISSION_GRC_READ;
 use core_pg::scope::{tenant_scope, TenantScope};
+use std::io::Write;
 use std::sync::Arc;
 use tokio::task::JoinError;
 use utoipa::openapi::OpenApi as OpenApiDocument;
@@ -30,6 +33,22 @@ pub const LIST_PATH: &str = "/grc/reports";
 
 
 pub const GET_PATH: &str = "/grc/reports/{id}";
+
+
+pub const CSV_PATH: &str = "/grc/reports/{id}/csv";
+
+
+pub const CSV_CONTENT_TYPE: &str = "text/csv; charset=utf-8";
+
+
+pub const NO_STORE: &str = "no-store";
+
+
+pub const ACTION_EXPORT: &str = "grc.report.export";
+
+
+/// The most bytes a CSV download may hold: the stored report's own cap, so a rendering larger than its source is refused.
+pub const MAX_CSV_BYTES: usize = MAX_REPORT_BYTES;
 
 
 pub const NOT_FOUND_CODE: &str = "not_found";
@@ -61,7 +80,7 @@ pub const DIGEST_MISMATCH_CLASS: &str = "report_digest_mismatch";
 
 
 #[derive(OpenApi)]
-#[openapi(paths(list_endpoint, get_endpoint), components(schemas(ReportItem, ReportListView)))]
+#[openapi(paths(list_endpoint, get_endpoint, csv_endpoint), components(schemas(ReportItem, ReportListView)))]
 pub struct GrcDoc;
 
 
@@ -170,7 +189,7 @@ pub async fn get_flow(identity: &ApiIdentity, backend: &GrcBackend, request: Res
 
 
 /// Records the read with the actor and the target, never the body; when the append fails the body is dropped and the caller gets a 500.
-pub fn audited(caller: &Caller, target: &str, response: Response) -> Response {
+pub fn audited(caller: &Caller, action: &str, target: &str, response: Response) -> Response {
     let status = response.status();
     let outcome = if status.is_success() { Outcome::Success } else { Outcome::Failure };
     let actor = caller.user.clone().unwrap_or_else(|| UNKNOWN_ACTOR.to_owned());
@@ -182,7 +201,7 @@ pub fn audited(caller: &Caller, target: &str, response: Response) -> Response {
         },
         tenant: caller.identity.tenant.clone(),
         module: caller.identity.module.clone(),
-        action: ACTION_READ.to_owned(),
+        action: action.to_owned(),
         target: target.to_owned(),
         outcome,
         request_id: caller.request_id.clone(),
@@ -199,9 +218,67 @@ pub fn audited(caller: &Caller, target: &str, response: Response) -> Response {
 }
 
 
+/// The CSV text of a digest-checked body; an unreadable body, a failing writer or a text above `limit` is a fixed 500 whose cause is only logged.
+pub fn csv_body(body: &str, limit: usize) -> Result<Vec<u8>, ApiError> {
+    let report: ComplianceReport = serde_json::from_str(body).map_err(|error| {
+        tracing::warn!(category = ?error.classify(), "grc csv export: the stored body is unreadable");
+        ApiError::Internal
+    })?;
+    let mut bytes = Vec::new();
+    write_csv(&report, &mut bytes)?;
+    (bytes.len() <= limit).then_some(bytes).ok_or_else(|| {
+        tracing::warn!(limit, "grc csv export: the rendering is above the cap");
+        ApiError::Internal
+    })
+}
+
+
+pub fn write_csv(report: &ComplianceReport, output: &mut dyn Write) -> Result<(), ApiError> {
+    to_csv(report, output).map_err(|error| {
+        tracing::warn!(%error, "grc csv export: the rendering failed");
+        ApiError::Internal
+    })
+}
+
+
+/// The attachment name carries the validated numeric id only.
+pub fn csv_response(number: i64, body: &str, limit: usize) -> Result<Response, ApiError> {
+    csv_body(body, limit).map(|bytes| {
+        (
+            [
+                (CONTENT_TYPE, CSV_CONTENT_TYPE.to_owned()),
+                (CONTENT_DISPOSITION, format!("attachment; filename=\"grc-report-{number}.csv\"")),
+                (CACHE_CONTROL, NO_STORE.to_owned()),
+            ],
+            bytes,
+        )
+            .into_response()
+    })
+}
+
+
+/// Same lookup as `get_flow` (another tenant's, unknown and malformed ids are the same 404), then the CSV of the digest-checked body.
+pub async fn csv_flow(
+    identity: &ApiIdentity,
+    backend: &GrcBackend,
+    request: Result<Option<i64>, ApiError>,
+    limit: usize,
+) -> Result<Response, ApiError> {
+    let id = request?;
+    let scope = scope_of(identity)?;
+    match id {
+        None => Ok(not_found()),
+        Some(number) => {
+            let found = (backend.get)(scope, number).await.map_err(|error| store_failure(&error))?;
+            found.map_or_else(|| Ok(not_found()), |stored| csv_response(number, &stored.body, limit))
+        }
+    }
+}
+
+
 pub async fn list_task(caller: Caller, backend: GrcBackend, query: Result<ListQuery, ApiError>) -> Response {
     let response = reply(list_flow(&caller.identity, &backend, query).await);
-    audited(&caller, LIST_TARGET, response)
+    audited(&caller, ACTION_READ, LIST_TARGET, response)
 }
 
 
@@ -213,7 +290,19 @@ pub async fn get_task(caller: Caller, backend: GrcBackend, request: Result<Optio
         .flatten()
         .map_or_else(|| INVALID_TARGET.to_owned(), |number| number.to_string());
     let response = reply(get_flow(&caller.identity, &backend, request).await);
-    audited(&caller, &target, response)
+    audited(&caller, ACTION_READ, &target, response)
+}
+
+
+pub async fn csv_task(caller: Caller, backend: GrcBackend, request: Result<Option<i64>, ApiError>) -> Response {
+    let target = request
+        .as_ref()
+        .ok()
+        .copied()
+        .flatten()
+        .map_or_else(|| INVALID_TARGET.to_owned(), |number| number.to_string());
+    let response = reply(csv_flow(&caller.identity, &backend, request, MAX_CSV_BYTES).await);
+    audited(&caller, ACTION_EXPORT, &target, response)
 }
 
 
@@ -295,18 +384,51 @@ pub async fn get_endpoint(
 }
 
 
+#[utoipa::path(
+    get,
+    path = "/grc/reports/{id}/csv",
+    params(("id" = String, Path, description = "Report id")),
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "One CSV row per control, formula-neutralised, as an attachment", content_type = "text/csv", body = String),
+        (status = 400, description = "The request has a query string", body = ErrorBody),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied", body = ErrorBody),
+        (status = 404, description = "No such report for this tenant", body = ErrorBody),
+        (status = 429, description = "Too many requests", body = ErrorBody),
+        (status = 500, description = "The stored body fails its digest, cannot be rendered, or the audit failed", body = ErrorBody)
+    )
+)]
+pub async fn csv_endpoint(
+    State(app): State<SharedState>,
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(backend): Extension<GrcBackend>,
+    session: Option<Extension<Authenticated>>,
+    id: Result<Path<String>, PathRejection>,
+    query: Result<Query<NoQuery>, QueryRejection>,
+) -> Response {
+    let caller = caller_of(app, identity, request_id, session);
+    let request = query
+        .map(|_found| parse_id(id.map(|found| found.0)))
+        .map_err(|_rejection| ApiError::BadRequest);
+    finished(tokio::spawn(csv_task(caller, backend, request)).await)
+}
+
+
 /// The reads run in their own task: a client that leaves never cancels a read between its answer and its audit record.
 pub fn grc_router(backend: GrcBackend) -> Router<SharedState> {
     Router::new()
         .route(LIST_PATH, get(list_endpoint))
         .route(GET_PATH, get(get_endpoint))
+        .route(CSV_PATH, get(csv_endpoint))
         .layer(Extension(backend))
 }
 
 
 /// `grc.read`, deny by default: a role without it is a 403 before any handler. Not `sensitive`: the handlers write their own `grc.report.read` record.
 pub fn grc_access() -> AccessTable {
-    [LIST_PATH, GET_PATH]
+    [LIST_PATH, GET_PATH, CSV_PATH]
         .map(|path| {
             (
                 route_key("GET", path),

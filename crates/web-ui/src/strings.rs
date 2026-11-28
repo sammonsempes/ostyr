@@ -2,7 +2,7 @@ use crate::model::Language;
 use crate::types::TextTable;
 
 
-pub const TEXT_COUNT: usize = 433;
+pub const TEXT_COUNT: usize = 434;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -285,6 +285,7 @@ pub const ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("report_framework", "Framework"),
     ("report_filter", "Show"),
     ("report_back_grc", "Back to compliance reports"),
+    ("report_csv", "CSV"),
     ("report_back_attack", "Back to attack path reports"),
     ("col_report_id", "Number"),
     ("col_framework", "Framework"),
@@ -740,6 +741,7 @@ pub const FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("report_framework", "Référentiel"),
     ("report_filter", "Afficher"),
     ("report_back_grc", "Retour aux rapports de conformité"),
+    ("report_csv", "CSV"),
     ("report_back_attack", "Retour aux rapports de chemins d'attaque"),
     ("col_report_id", "Numéro"),
     ("col_framework", "Référentiel"),
