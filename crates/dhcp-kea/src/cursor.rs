@@ -1,5 +1,6 @@
 //! The per-tenant position of the already-alerted lookup, kept in PostgreSQL so that it moves with the runs, not with a clock.
 
+use crate::error::pg_outcome;
 use alerts::types::Executor;
 use core_pg::migrate::Migration;
 use core_pg::scope::TenantScope;
@@ -66,6 +67,7 @@ pub async fn write_cursor(exec: Executor<'_, '_>, scope: &TenantScope, next_chun
     let written = exec(scope.clone(), WRITE_SQL, vec![next_chunk.to_string()]).await;
     if let Err(error) = written {
         let reason = error.to_string();
-        tracing::warn!(reason, "dhcp lookup cursor not stored, the next run repeats");
+        let outcome = pg_outcome(&error);
+        tracing::warn!(reason, "dhcp lookup cursor {outcome}, the next run repeats");
     }
 }
