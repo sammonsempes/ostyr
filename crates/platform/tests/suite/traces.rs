@@ -240,6 +240,7 @@ fn site(statuses: Vec<&'static str>, gated: bool) -> Result<Site, TestError> {
         None,
         None,
         Some(&runtime),
+        None,
     )?;
     let state: SharedState = Arc::new(build_state_from_files(&config, access, documents)?);
     listener.state.get_or_init(|| state.clone());
@@ -553,7 +554,7 @@ async fn a_router_without_its_runtime_and_a_missing_core_state_are_named() -> Te
     let (opened, _pg) = alerts::settings::open_pg_engine_as(&module_file, new_listener(), ACTOR)?;
     let permits = module_semaphores(&[Module::Traces]);
     let (_, held) = permits.first().ok_or("no permit")?.clone();
-    let refused = module_router(Module::Traces, &Arc::new(opened), &held, None, None, None);
+    let refused = module_router(Module::Traces, &Arc::new(opened), &held, None, None, None, None);
     assert_eq!(refused.err(), Some(PlatformError::MissingTracesRuntime));
     let bare = new_listener();
     push_senders(&bare, &SenderTable::new());

@@ -124,6 +124,29 @@ pub struct SilenceFile {
 }
 
 
+/// The index file of the silence files: one absolute path per tenant; the tenant comes from the key, never from a silence field.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SilenceIndex {
+    pub tenants: BTreeMap<String, String>,
+}
+
+
+/// `version` is the SHA-256 (hex) of the bytes of the tenant's silence file that were parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantSilences {
+    pub version: String,
+    pub silences: Vec<Silence>,
+}
+
+
+/// Every tenant's silences as one validated set: a reload swaps the whole snapshot or none of it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SilenceSnapshot {
+    pub tenants: BTreeMap<String, TenantSilences>,
+}
+
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Window {

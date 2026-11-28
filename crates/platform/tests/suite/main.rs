@@ -7,6 +7,7 @@ mod merge;
 mod parse;
 mod permits;
 mod serving;
+mod silences;
 mod single_read;
 mod status;
 #[cfg(unix)]

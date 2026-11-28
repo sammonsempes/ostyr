@@ -26,6 +26,8 @@ use core_pg::settings::PgSettings;
 use dhcp_kea::cursor::{MIGRATIONS as DHCP_MIGRATIONS, MIGRATION_NAMESPACE as DHCP_NAMESPACE};
 use grc::store::{MIGRATIONS as GRC_MIGRATIONS, MIGRATION_NAMESPACE as GRC_NAMESPACE};
 use hunt_packs::store::{MIGRATIONS as HUNT_MIGRATIONS, MIGRATION_NAMESPACE as HUNT_NAMESPACE};
+use oncall::backend::with_silences;
+use oncall::model::SilenceSnapshot;
 use oncall::store::{MIGRATIONS as ONCALL_MIGRATIONS, MIGRATION_NAMESPACE as ONCALL_NAMESPACE};
 use remote_shell::store::{MIGRATIONS as RSHELL_MIGRATIONS, MIGRATION_NAMESPACE as RSHELL_NAMESPACE};
 use response_playbooks::runs::{MIGRATIONS as PLAYBOOK_MIGRATIONS, MIGRATION_NAMESPACE as PLAYBOOK_NAMESPACE};
@@ -55,11 +57,16 @@ pub const SETTING_WEIGHTS_FILE: &str = "risk.weights_file";
 pub const SETTING_PAGE_FILE: &str = "status.page_file";
 
 
-pub const BASE_START_ONLY: [&str; 7] = [
+/// Optional: the index of the per-tenant silence files, live-reloaded; without it the silence list is empty.
+pub const SETTING_SILENCES_FILE: &str = "oncall.silences_file";
+
+
+pub const BASE_START_ONLY: [&str; 8] = [
     SETTING_PG,
     SETTING_MODULES,
     SETTING_WEIGHTS_FILE,
     SETTING_PAGE_FILE,
+    SETTING_SILENCES_FILE,
     SETTING_TRACES_SETTINGS,
     SETTING_TRACES_SAMPLING,
     SETTING_SENDERS_FILE,
@@ -210,6 +217,15 @@ pub fn weights_file_of(settings: &SettingsMap, modules: &[Module]) -> Result<Opt
 }
 
 
+/// The silence index of the module file, read only when `oncall` is selected and the setting is present.
+pub fn silences_file_of(settings: &SettingsMap, modules: &[Module]) -> Option<PathBuf> {
+    modules
+        .contains(&Module::Oncall)
+        .then(|| settings.get(SETTING_SILENCES_FILE).map(PathBuf::from))
+        .flatten()
+}
+
+
 /// The page file of the module file, required (and read) only when `status` is selected.
 pub fn page_file_of(settings: &SettingsMap, modules: &[Module]) -> Result<Option<PathBuf>, PlatformError> {
     if modules.contains(&Module::Status) {
@@ -266,6 +282,7 @@ pub fn module_router(
     weights: Option<&Arc<ReloadEngine<Weights>>>,
     page: Option<&Arc<PageServices>>,
     traces: Option<&TracesRuntime>,
+    silences: Option<&Arc<ReloadEngine<SilenceSnapshot>>>,
 ) -> Result<Router<SharedState>, PlatformError> {
     match module {
         Module::Alerts => {
@@ -285,10 +302,13 @@ pub fn module_router(
             Arc::clone(engine),
             Arc::clone(permits),
         ))),
-        Module::Oncall => Ok(oncall::api::oncall_router(oncall::backend::pg_backend(
-            Arc::clone(engine),
-            Arc::clone(permits),
-        ))),
+        Module::Oncall => {
+            let backend = oncall::backend::pg_backend(Arc::clone(engine), Arc::clone(permits));
+            Ok(oncall::api::oncall_router(match silences {
+                Some(live) => with_silences(backend, Arc::clone(live)),
+                None => backend,
+            }))
+        }
         Module::Dhcp => Ok(dhcp_kea::api::dhcp_router(dhcp_kea::backend::pg_backend(
             Arc::clone(engine),
             Arc::clone(permits),
@@ -398,11 +418,12 @@ pub fn module_parts(
     weights: Option<&Arc<ReloadEngine<Weights>>>,
     page: Option<&Arc<PageServices>>,
     traces: Option<&TracesRuntime>,
+    silences: Option<&Arc<ReloadEngine<SilenceSnapshot>>>,
 ) -> Result<Parts, PlatformError> {
     let access = merge_access(modules.iter().map(|module| module_access(*module)).collect())?;
     let router = modules.iter().try_fold(Router::new(), |merged, module| {
         let held = permits_of(permits, *module)?;
-        module_router(*module, engine, held, weights, page, traces).map(|part| merged.merge(counted(part, *module)))
+        module_router(*module, engine, held, weights, page, traces, silences).map(|part| merged.merge(counted(part, *module)))
     })?;
     Ok((router, access, modules.iter().map(|module| module_document(*module)).collect()))
 }

@@ -2,7 +2,8 @@
 
 
 use crate::merge::{
-    check_page_tenant, load_page_services, migration_plan, module_parts, modules_of, page_file_of, start_only_keys, weights_file_of, ACTOR,
+    check_page_tenant, load_page_services, migration_plan, module_parts, modules_of, page_file_of, silences_file_of, start_only_keys,
+    weights_file_of, ACTOR,
 };
 use crate::permits::{module_semaphores, start_permits};
 use crate::traces::{open_traces, require_tls, senders_startup, traces_files_of};
@@ -19,6 +20,7 @@ use core_config::reload::{open_engine, reload, ReloadContext, ReloadEngine};
 use core_config::signal::reload_on_signals;
 use core_config::watch::watch_files;
 use core_pg::migrate::migrate;
+use oncall::silence_file::{open_live_silences, watch_list};
 use risk_score::weights::{weights_loader, weights_state};
 use std::error::Error;
 use std::io::stdout;
@@ -74,6 +76,22 @@ pub fn keep_live<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Config
 }
 
 
+/// Watches every file and reloads on `SIGHUP`; drop the result to stop both.
+#[cfg(unix)]
+pub fn keep_live_all<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Config>>, files: &[PathBuf]) -> Result<impl Sized, Box<dyn Error>> {
+    let watch = watch_files(Arc::clone(engine), files, RELOAD_DEBOUNCE)?;
+    let signals = reload_on_signals(Arc::clone(engine), &[signal_hook::consts::SIGHUP])?;
+    Ok((watch, signals))
+}
+
+
+/// Watches every file and reloads on change; drop the result to stop.
+#[cfg(not(unix))]
+pub fn keep_live_all<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Config>>, files: &[PathBuf]) -> Result<impl Sized, Box<dyn Error>> {
+    Ok(watch_files(Arc::clone(engine), files, RELOAD_DEBOUNCE)?)
+}
+
+
 pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let module_file = arguments.first().ok_or(USAGE)?;
     let loaded = load_module(Path::new(module_file))?;
@@ -124,6 +142,21 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         None => None,
     };
     let tenant = loaded.tenant.clone().unwrap_or_else(|| DEFAULT_TENANT.to_owned());
+    let (silence_engine, _silence_live) = match silences_file_of(&loaded.settings, &modules) {
+        Some(file) => {
+            let context = ReloadContext {
+                actor_id: ACTOR.to_owned(),
+                tenant: tenant.clone(),
+                module: loaded.name.clone(),
+                target: file.display().to_string(),
+                request_id: STARTUP_REQUEST.to_owned(),
+            };
+            let opened_silences = Arc::new(open_live_silences(&file, module_audit(listener.clone()), context)?);
+            let live_silences = keep_live_all(&opened_silences, &watch_list(&file)?)?;
+            (Some(opened_silences), Some(live_silences))
+        }
+        None => (None, None),
+    };
     let traces = traces_files
         .as_ref()
         .map(|files| open_traces(files, &tenant, &loaded.name, &listener))
@@ -149,12 +182,17 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         weights.as_ref(),
         page.as_ref(),
         traces.as_ref(),
+        silence_engine.as_ref(),
     )?;
     tokio::spawn(stop_on(listener.clone(), Box::pin(tokio::signal::ctrl_c())));
     tokio::spawn(announce(listener.clone()));
     let mut startup_reloads = api_startup_reloads(Arc::clone(&engine));
     if let Some(weights_engine) = weights {
         startup_reloads.push(Box::new(move || reload(&weights_engine)) as StartupReloadFn);
+    }
+    if let Some(held_silences) = &silence_engine {
+        let startup_engine = Arc::clone(held_silences);
+        startup_reloads.push(Box::new(move || reload(&startup_engine)) as StartupReloadFn);
     }
     if let Some(runtime) = &traces {
         startup_reloads.push(senders_startup(listener.clone(), Arc::clone(&runtime.senders)));

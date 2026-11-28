@@ -1,11 +1,12 @@
 use crate::alert::{Alert, AlertPage, Cell, Event, Param, Statement};
 use crate::api_model::OncallBackend;
 use crate::error::{ReadError, StoreError};
+use crate::model::SilenceSnapshot;
 use crate::store::{apply_event, get_alert, open_alert_page};
 use crate::types::Row;
 use alerts::backend::lease;
 use chrono::{DateTime, Utc};
-use core_config::reload::ReloadEngine;
+use core_config::reload::{current_config, ReloadEngine};
 use core_pg::query::scoped_query;
 use core_pg::scope::TenantScope;
 use core_pg::settings::PgSettings;
@@ -119,5 +120,15 @@ pub fn pg_backend(engine: Arc<ReloadEngine<PgSettings>>, permits: Arc<Semaphore>
         get: Arc::new(move |scope, id| Box::pin(pg_get(Arc::clone(&get_engine), Arc::clone(&get_permits), scope, id))),
         apply: Arc::new(move |scope, id, event, now| Box::pin(pg_apply(Arc::clone(&engine), Arc::clone(&permits), scope, id, event, now))),
         clock: Utc::now,
+        silences: Arc::new(|| Arc::new(SilenceSnapshot::default())),
+    }
+}
+
+
+/// The backend with its silences read from a live-reloaded engine.
+pub fn with_silences(backend: OncallBackend, engine: Arc<ReloadEngine<SilenceSnapshot>>) -> OncallBackend {
+    OncallBackend {
+        silences: Arc::new(move || current_config(&engine)),
+        ..backend
     }
 }

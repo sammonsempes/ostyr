@@ -24,6 +24,7 @@ pub mod secret;
 pub mod serve;
 pub mod settings;
 pub mod silence;
+pub mod silence_file;
 pub mod smtp;
 pub mod store;
 pub mod transport;

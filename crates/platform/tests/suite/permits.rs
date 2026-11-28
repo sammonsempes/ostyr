@@ -133,7 +133,7 @@ fn a_selected_module_without_a_semaphore_is_a_named_error() -> TestResult {
     let module_file = dir.path().join("platform.yaml");
     std::fs::write(&module_file, crate::fixture::module_text("alerts", &pg_file))?;
     let (opened, _pg) = alerts::settings::open_pg_engine_as(&module_file, core_api::server::new_listener(), platform::merge::ACTOR)?;
-    let parts = module_parts(&[Module::Alerts], &Arc::new(opened), &missing, None, None, None);
+    let parts = module_parts(&[Module::Alerts], &Arc::new(opened), &missing, None, None, None, None);
     assert_eq!(parts.err(), Some(PlatformError::MissingPermits));
     Ok(())
 }
