@@ -225,11 +225,14 @@ async fn a_hostile_certificate_name_never_reaches_the_error() -> Result<(), Box<
 
 
 #[tokio::test]
-async fn every_connection_pins_read_committed_at_startup() -> Result<(), Box<dyn Error>> {
+async fn every_connection_pins_read_committed_and_the_client_check_at_startup() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     let settings = settings_for(dir.path(), 1, "", "p", DEADLINE.as_secs())?;
     let config = pg_config(&settings, b"p");
-    assert_eq!(config.get_options(), Some("-c default_transaction_isolation=read\\ committed"));
+    assert_eq!(
+        config.get_options(),
+        Some("-c default_transaction_isolation=read\\ committed -c client_connection_check_interval=10000")
+    );
     Ok(())
 }
 

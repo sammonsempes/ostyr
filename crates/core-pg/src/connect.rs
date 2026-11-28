@@ -14,7 +14,7 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use tracing::warn;
 
 
-pub const ISOLATION_OPTIONS: &str = "-c default_transaction_isolation=read\\ committed";
+pub const ISOLATION_OPTIONS: &str = "-c default_transaction_isolation=read\\ committed -c client_connection_check_interval=10000";
 
 
 /// `SslMode::Require` makes the client refuse a server without TLS; the rustls verifier checks the chain and the host name.
