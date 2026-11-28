@@ -239,7 +239,8 @@ parsed_config="$(remote "cd compose && sudo docker compose --profile '*' config 
 printf '%s\n' "$parsed_config"
 expect "the parsed configuration equals the committed projection" absent grep -q '^FAIL' <<<"$parsed_config"
 expect "the parsed configuration was checked (one ok line)" test "$(grep -c '^ok' <<<"$parsed_config")" -eq 1
-static_mutation_output="$(remote "cd compose && sudo tests/mutation-test.sh static" || true)"
+remote_stdin "sudo tee $VM_WORK_DIR/ecs-mapping.yaml >/dev/null" <"$REPO_DIR/crates/sigma-sql/mappings/ecs.yaml"
+static_mutation_output="$(remote "cd compose && sudo env STATIC_TEST_MAPPING_SOURCE=$VM_WORK_DIR/ecs-mapping.yaml tests/mutation-test.sh static" || true)"
 printf '%s\n' "$static_mutation_output"
 expect "every static mutant, dollar_default included, is refused by its named check in the lab" grep -q '^all mutants refused$' <<<"$static_mutation_output"
 mutation_output="$(remote "cd compose && sudo tests/mutation-test.sh parsed" || true)"
@@ -396,7 +397,7 @@ nats_box admin nats_admin_password stream add events --subjects "'events.>'" --s
 expect "the events stream exists in the events account" nats_box admin nats_admin_password stream info events
 nats_box admin nats_admin_password stream add dead --subjects "'dead.events.*'" --storage file --retention limits --discard old --max-msgs=16000 --max-bytes=134217728 \
     --max-age=0 --max-msg-size=8192 --max-msgs-per-subject=1000 --dupe-window 2m --replicas 1 --no-allow-rollup --no-deny-delete --no-deny-purge >/dev/null
-for durable in siem-ingest metrics-ingest; do
+for durable in siem-ingest metrics-ingest detection; do
     nats_box admin nats_admin_password consumer add events "$durable" --pull --deliver all --ack explicit --filter "'events.>'" --replay instant --max-deliver=-1 --max-pending 1000 \
         --no-headers-only --wait 30s --defaults >/dev/null
     expect "the durable $durable exists on the events stream" nats_box admin nats_admin_password consumer info events "$durable"
@@ -495,7 +496,47 @@ for volume in siemstate metricsstate alertsstate; do
     expect "$volume: no audit line carries a customer tenant" test "$(ingest_value "${volume}_audit_other")" = 0
 done
 compose logs siem metrics metricalerts 2>&1 | tail -n 40
-for service_name in postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts; do
+expect "the detection service is running" test "$(inspect_service detection '{{.State.Running}}')" = true
+expect "the detection root filesystem is read-only" test "$(inspect_service detection '{{.HostConfig.ReadonlyRootfs}}')" = true
+expect "the detection service drops every capability" test "$(inspect_service detection '{{.HostConfig.CapDrop}}')" = "[ALL]"
+expect "the detection service has no-new-privileges" test "$(inspect_service detection '{{.HostConfig.SecurityOpt}}')" = "[no-new-privileges:true]"
+expect "the detection service publishes no port" test -z "$(published_ports detection)"
+expect "no secret value is in the detection environment" absent remote "sudo docker inspect --format '{{.Config.Env}}' $(service_container detection) | grep -i -e password -e BEGIN"
+expect "detection runs as 65526" test "$(inspect_service detection '{{.Config.User}}')" = 65526:65526
+expect "detection mounts exactly its three secrets" test "$(service_secret_files detection)" = "ca.crt detection_pg_password nats_detection_password"
+expect "the detection secret files have the expected owners and modes" test "$(remote "cd compose && sudo stat -c '%n %a %u:%g' secrets/detection_pg_password secrets/nats_detection_password | sed 's#secrets/##' | xargs")" \
+    = "detection_pg_password 400 65526:65526 nats_detection_password 600 65526:65526"
+expect "the detection password copy equals pg_service_password" remote "cd compose && sudo cmp secrets/detection_pg_password secrets/pg_service_password"
+detection_proofs="$(remote_stdin "cd compose && sudo bash -s -- $NATS_BOX_IMAGE" <"$TESTS_DIR/detection-proof.sh")"
+printf '%s\n' "$detection_proofs"
+detection_value() {
+    printf '%s\n' "$detection_proofs" | sed -n "s/^$1 //p"
+}
+expect "detection stored one tmp-process-seen alert for tenant default" test "$(detection_value alert_rows)" = 1
+expect "the alert is high severity on lab-host" grep -q 'tmp-process-seen high lab-host$' <<<"$(detection_value alert_line)"
+expect "the alert has its outbox row" test "$(detection_value outbox_rows)" = 1
+expect "a restart keeps one alert row" test "$(detection_value rows_after_restart)" = 1
+expect "the checkpoint file for default exists in the state volume" grep -q 'default.json' <<<"$(detection_value checkpoint_files)"
+expect "the reload audit lines carry the tenant all only" test "$(detection_value audit_all)" -ge 1 -a "$(detection_value audit_other)" = 0
+expect "an invalid rules file is refused and audited denied" test "$(detection_value audit_denied)" -ge 1
+expect "a changed setting is applied and audited" test "$(detection_value audit_applied)" -ge 1
+expect "an event on events.other alerts for tenant other only" test "$(detection_value other_alert_rows)/$(detection_value default_alert_rows_after_other)/$(detection_value other_alert_host)" = 1/1/lab-other
+expect "a non-ECS message is dead-lettered" test "$(detection_value dead_not_ecs_added)" -ge 1
+printf 'info two MiB publish: %s\ninfo one MiB publish: %s (dead letters added %s)\n' "$(detection_value two_mib_publish)" "$(detection_value one_mib_publish)" "$(detection_value dead_one_mib_added)"
+for attack in publish_event purge consumer_create siem_durable_info metrics_durable_next siem_ack other_inbox; do
+    expect "detection attack $attack: permissions violation" test "$(detection_value "atk_$attack")" -ge 1
+done
+expect "detection cannot publish any of the twelve stream and consumer API subjects" test "$(detection_value atk_api_subjects_refused)" = 12
+expect "the refused subjects and a reply named events.victim changed nothing on the streams" test "$(detection_value events_unchanged)$(detection_value dead_unchanged)" = 11
+expect "both streams and the three durables are still listed" test "$(detection_value streams_listed)/$(detection_value durables_listed)" = 2/3
+expect "no password and no message text is in the detection log" test "$(detection_value log_password_hits)/$(detection_value log_payload_hits)" = 0/0
+detection_restarts="$(inspect_service detection '{{.State.Running}} {{.RestartCount}}')"
+sleep 60
+expect "detection is running and its restart count is unchanged after 60 s" test "$(inspect_service detection '{{.State.Running}} {{.RestartCount}}')" = "$detection_restarts"
+compose "stop detection"
+expect "detection exits 0 on stop" test "$(remote "sudo docker inspect --format '{{.State.ExitCode}}' ostyr-detection-1")" = 0
+compose "start detection"
+for service_name in postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection; do
     expect "init.sh refuses the service name $service_name as the public host name" remote "cd compose && sudo ./init.sh $service_name 2>&1 | grep -q 'is a compose service name'"
 done
 expect "the events stream has the byte limit" test "$(nats_box admin nats_admin_password stream info events --json | sed -n 's/.*"max_bytes": *\([0-9]*\).*/\1/p' | head -n 1)" = 1073741824
@@ -507,7 +548,7 @@ expect "the gateway key is accepted for the name gateway" remote "cd compose && 
 expect "the API key fails the name gateway" remote "cd compose && (sudo timeout 20 openssl s_server -accept 9557 -www -cert secrets/api_tls.crt -key secrets/api_tls.key >/dev/null 2>&1 &) ; sleep 2; \
     sudo curl -sS --noproxy '*' --max-time 8 --cacert secrets/ca.crt --resolve gateway:9557:127.0.0.1 -o /dev/null https://gateway:9557/ 2>&1 | tee /dev/stderr | grep -q 'no alternative certificate subject name'"
 expect "no s_server proof process is left listening on 9555 to 9557" absent remote "sudo pkill -x openssl; sleep 1; sudo ss -ltn | grep -E ':(9555|9556|9557) '"
-expect "the live nats.conf equals the committed golden file once the passwords are replaced by markers" remote "cd compose && sudo cat secrets/nats.conf | sudo env ADMIN_PASSWORD=\$(sudo cat secrets/nats_admin_password) GATEWAY_PASSWORD=\$(sudo cat secrets/nats_gateway_password) SIEM_PASSWORD=\$(sudo cat secrets/nats_siem_password) METRICS_PASSWORD=\$(sudo cat secrets/nats_metrics_password) tests/mark-nats-passwords.sh | diff - tests/expected-nats.conf"
+expect "the live nats.conf equals the committed golden file once the passwords are replaced by markers" remote "cd compose && sudo cat secrets/nats.conf | sudo env ADMIN_PASSWORD=\$(sudo cat secrets/nats_admin_password) GATEWAY_PASSWORD=\$(sudo cat secrets/nats_gateway_password) SIEM_PASSWORD=\$(sudo cat secrets/nats_siem_password) METRICS_PASSWORD=\$(sudo cat secrets/nats_metrics_password) DETECTION_PASSWORD=\$(sudo cat secrets/nats_detection_password) tests/mark-nats-passwords.sh | diff - tests/expected-nats.conf"
 expect "init.sh refuses a nats.conf with an added line, by name, and changes nothing" remote "sudo rm -rf $VM_WORK_DIR/init-copy && sudo mkdir -p $VM_WORK_DIR/init-copy && sudo cp -a compose/. $VM_WORK_DIR/init-copy/ && cd $VM_WORK_DIR/init-copy && printf 'authorization { token: x }\\n' | sudo tee -a secrets/nats.conf >/dev/null && before=\$(sudo sha256sum secrets/nats.conf) && sudo ./init.sh lab.example 2>&1 | tee /dev/stderr | grep -q 'nats.conf is not the file init.sh renders' && test \"\$before\" = \"\$(sudo sha256sum secrets/nats.conf)\"; status=\$?; sudo rm -rf $VM_WORK_DIR/init-copy; exit \$status"
 expect "init.sh warns by name about a gateway certificate with an extra name or a newline name, and changes no file" remote "sudo rm -rf $VM_WORK_DIR/init-copy && sudo mkdir -p $VM_WORK_DIR/init-copy && sudo cp -a compose/. $VM_WORK_DIR/init-copy/ && sudo compose/tests/gateway-san-proof.sh $VM_WORK_DIR/init-copy | tee /dev/stderr | grep -c '^ok' | grep -qx 2; status=\$?; sudo rm -rf $VM_WORK_DIR/init-copy; exit \$status"
 expect "chschema finished and exited 0" remote "cd compose && for attempt in \$(seq 1 $LOG_ATTEMPTS); do sudo docker compose ps -a --format '{{.Service}} {{.State}} {{.ExitCode}}' | grep -qx 'chschema exited 0' && exit 0; sleep 2; done; exit 1"
