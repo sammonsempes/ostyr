@@ -11,6 +11,7 @@ use core_config::error::ConfigError;
 use metric_alerts::serve::{one_pass, pause, run, serving_with, start, system_now, ServeError};
 use metric_alerts::service::{load_settings, ServiceSettings};
 use metric_alerts::service::{Live, PassReport};
+use metric_alerts::signals::quiet_reload_streams;
 use metric_alerts::types::InterruptWait;
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
@@ -304,7 +305,7 @@ async fn start_at_the_round_cap_is_the_named_cap_error() -> TestResult {
     let (fake, ca_pem) = fake_with(accepting()).await?;
     let (_closed, port) = closed_socket()?;
     let site = write_site(dir.path(), fake.port, &ca_pem, port, "[a]")?;
-    let error = start(&site.settings_file, ONE_ROUND, &system_now, &at_once, never())
+    let error = start(&site.settings_file, ONE_ROUND, &system_now, &at_once, never(), quiet_reload_streams()?)
         .await
         .err()
         .ok_or("expected the cap")?;
@@ -320,9 +321,17 @@ async fn start_returns_when_the_interrupt_arrives_and_fails_when_it_fails() -> T
     let (fake, ca_pem) = fake_with(accepting()).await?;
     let (_closed, port) = closed_socket()?;
     let site = write_site(dir.path(), fake.port, &ca_pem, port, "[a]")?;
-    start(&site.settings_file, u64::MAX, &system_now, &at_once, Box::pin(ready(Ok(())))).await?;
+    start(
+        &site.settings_file,
+        u64::MAX,
+        &system_now,
+        &at_once,
+        Box::pin(ready(Ok(()))),
+        quiet_reload_streams()?,
+    )
+    .await?;
     let failing: InterruptWait = Box::pin(ready(Err(io::Error::other("no signal"))));
-    let error = start(&site.settings_file, u64::MAX, &system_now, &at_once, failing)
+    let error = start(&site.settings_file, u64::MAX, &system_now, &at_once, failing, quiet_reload_streams()?)
         .await
         .err()
         .ok_or("expected an error")?;
@@ -333,15 +342,15 @@ async fn start_returns_when_the_interrupt_arrives_and_fails_when_it_fails() -> T
 
 #[tokio::test(flavor = "multi_thread")]
 async fn run_refuses_a_bad_usage_and_installs_logging_once() -> TestResult {
-    let usage = run(&[], never()).await.err().ok_or("expected the usage")?;
+    let usage = run(&[], never(), quiet_reload_streams()?).await.err().ok_or("expected the usage")?;
     assert!(matches!(usage, ServeError::Usage));
     let dir = tempdir()?;
     let (fake, ca_pem) = fake_with(accepting()).await?;
     let (_closed, port) = closed_socket()?;
     let site = write_site(dir.path(), fake.port, &ca_pem, port, "[a]")?;
     let arguments = [site.settings_file.display().to_string()];
-    run(&arguments, Box::pin(ready(Ok(())))).await?;
-    let again = run(&arguments, Box::pin(ready(Ok(()))))
+    run(&arguments, Box::pin(ready(Ok(()))), quiet_reload_streams()?).await?;
+    let again = run(&arguments, Box::pin(ready(Ok(()))), quiet_reload_streams()?)
         .await
         .err()
         .ok_or("expected a second install to fail")?;
@@ -413,6 +422,7 @@ async fn the_start_reads_the_settings_once_so_a_swap_during_start_is_refused() -
         &system_now,
         &at_once,
         never(),
+        quiet_reload_streams()?,
     )
     .await
     .err()

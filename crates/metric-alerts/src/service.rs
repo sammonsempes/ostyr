@@ -7,7 +7,7 @@ use crate::query::{parse_tenant_id, MetricQuery};
 use crate::recover::{recover_states, recovery_class};
 use crate::round::{evaluate_round, store_round, RoundError, RoundStates};
 use crate::rules::load_rules;
-use crate::types::{FetchFn, FetchResult, LiveFn, NowFn, PassFn, TenantStates, Timestamp, WaitFn};
+use crate::types::{FetchFn, FetchResult, InterruptWait, LiveFn, NowFn, PassFn, TenantStates, Timestamp, WaitFn};
 use alerts::error::StoreError;
 use alerts::types::Executor;
 use core_audit::tenant::AUDIT_TENANT;
@@ -19,6 +19,7 @@ use core_pg::scope::{tenant_of, TenantScope};
 use serde::Deserialize;
 use siem_schema::metrics::MetricsRetention;
 use std::collections::BTreeSet;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -95,6 +96,7 @@ pub struct TenantReport {
 pub struct ServeEnd {
     pub rounds: u64,
     pub clock_skips: u64,
+    pub interrupted: bool,
 }
 
 
@@ -389,27 +391,57 @@ pub async fn run_pass(exec: Executor<'_, '_>, fetch: FetchFn<'_>, live: &Live, n
 }
 
 
-/// Runs at most `max_rounds` rounds, one clock reading each, pausing between them; the caller stops it by dropping the future.
-pub async fn serve(max_rounds: u64, live: &LiveFn<'_>, now: &NowFn<'_>, pass: &mut PassFn<'_>, wait: &WaitFn<'_>) -> ServeEnd {
+/// Looks at the interrupt without waiting: an interrupt that came during a pass or the start is seen here, between passes.
+pub async fn interrupt_asked(interrupt: &mut InterruptWait) -> io::Result<bool> {
+    let asked = tokio::select! {
+        biased;
+        waited = &mut *interrupt => Some(waited),
+        () = std::future::ready(()) => None,
+    };
+    Ok(asked.transpose()?.is_some())
+}
+
+
+/// Runs at most `max_rounds` rounds, one clock reading each, pausing between them. The interrupt is raced only against the pause and looked at between passes: a pass in flight, a store statement included, always finishes.
+pub async fn serve(
+    max_rounds: u64,
+    live: &LiveFn<'_>,
+    now: &NowFn<'_>,
+    pass: &mut PassFn<'_>,
+    wait: &WaitFn<'_>,
+    interrupt: &mut InterruptWait,
+) -> io::Result<ServeEnd> {
     let mut rounds = 0;
     let mut clock_skips = 0;
     let mut previous: Option<Timestamp> = None;
-    while rounds < MAX_ROUNDS.min(max_rounds) {
-        let snapshot = live();
-        let pause = Duration::from_secs(snapshot.settings.round_seconds);
-        let reading = now();
-        match next_now(previous, reading) {
-            Some(at) => {
-                pass(snapshot, at).await;
-                previous = Some(at);
+    let mut interrupted = false;
+    while !interrupted && rounds < MAX_ROUNDS.min(max_rounds) {
+        interrupted = interrupt_asked(interrupt).await?;
+        if !interrupted {
+            let snapshot = live();
+            let pause = Duration::from_secs(snapshot.settings.round_seconds);
+            let reading = now();
+            match next_now(previous, reading) {
+                Some(at) => {
+                    pass(snapshot, at).await;
+                    previous = Some(at);
+                }
+                None => {
+                    clock_skips += 1;
+                    warn!(reading, clock_skips, "clock_not_advancing, round not run");
+                }
             }
-            None => {
-                clock_skips += 1;
-                warn!(reading, clock_skips, "clock_not_advancing, round not run");
-            }
+            rounds += 1;
+            interrupted = tokio::select! {
+                biased;
+                waited = &mut *interrupt => waited.map(|()| true),
+                () = wait(pause) => Ok(false),
+            }?;
         }
-        rounds += 1;
-        wait(pause).await;
     }
-    ServeEnd { rounds, clock_skips }
+    Ok(ServeEnd {
+        rounds,
+        clock_skips,
+        interrupted,
+    })
 }
