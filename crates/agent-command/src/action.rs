@@ -1,4 +1,5 @@
 use crate::error::ActionError;
+use crate::lookalike::{has_mark_after_space, is_dot_like_component, is_separator_lookalike};
 use crate::model::{
     Action, PackageSelection, BOOT_ID_DASHES, BOOT_ID_LENGTH, MAX_AGENT_PATH_BYTES, MAX_PACKAGES, MAX_PACKAGE_NAME_LENGTH, MAX_QUARANTINE_BYTES,
     MAX_REFERENCE_BYTES, MAX_SESSION_ID_BYTES, MAX_SHELL_APPROVERS, MAX_SHELL_IDLE_SECONDS, MAX_SHELL_SECONDS, MAX_STOP_SECONDS, MAX_SUBJECT_BYTES,
@@ -169,16 +170,22 @@ pub fn is_mark(character: char) -> bool {
 
 fn valid_path_component(component: &str) -> bool {
     let unmarked: String = component.chars().filter(|character| !is_mark(*character)).collect();
-    !component.is_empty() && unmarked != "." && unmarked != ".." && !component.chars().next().is_some_and(is_mark)
+    !component.is_empty()
+        && unmarked != "."
+        && unmarked != ".."
+        && !component.chars().next().is_some_and(is_mark)
+        && !component.ends_with(' ')
+        && !has_mark_after_space(component)
+        && !is_dot_like_component(component)
 }
 
 
-/// POSIX absolute path, not `/`: no empty, `.` or `..` component (marks ignored), none starting with a mark, no overlay mark, no trailing `/`, no hidden character, at most `MAX_AGENT_PATH_BYTES`.
+/// POSIX absolute path, not `/`: no empty, `.` or `..` component (marks ignored), none starting with a mark, no overlay mark, no trailing `/`, no hidden character, no separator look-alike, no component ending with a space, at most `MAX_AGENT_PATH_BYTES`.
 pub fn valid_agent_path(text: &str) -> bool {
     text.len() <= MAX_AGENT_PATH_BYTES
-        && text
-            .strip_prefix('/')
-            .is_some_and(|rest| rest.split('/').all(valid_path_component) && !rest.chars().any(is_hidden_character))
+        && text.strip_prefix('/').is_some_and(|rest| {
+            rest.split('/').all(valid_path_component) && !rest.chars().any(is_hidden_character) && !rest.chars().any(is_separator_lookalike)
+        })
 }
 
 
