@@ -13,22 +13,23 @@ use core_audit::log::open_file_log;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::load::load_file as load_settings_file;
 use core_config::signal::EarlySignals;
-use core_pg::migrate::{migration_deadline, MIGRATION_CLIENT_MARGIN};
+use core_pg::migrate::{digest_of, migration_deadline, MIGRATION_CLIENT_MARGIN};
 use core_pg::query::{CLIENT_DEADLINE_MARGIN, QUERY_WINDOWS};
+use core_pg::transaction::{BEGIN_SQL, COMMIT_SQL};
 use hunt_packs::model::HuntPack;
 use hunt_packs::packs::load_file;
 use hunt_packs::reload_signal::{early_reload, stop_reload, stop_reload_thread};
 use hunt_packs::serve::{
-    boxed_reload_audit, forward_interrupt, read_clock, reload_context, run_either, run_one, setup_failed, start, start_audited, start_bound,
-    start_from, stat_hunt_of, statement_bound, stop_bound, MIGRATE_READS,
+    boxed_reload_audit, forward_interrupt, read_clock, reload_context, rollback_bound, run_either, run_one, setup_failed, start, start_audited,
+    start_bound, start_from, stat_hunt_of, statement_bound, stop_bound, MIGRATE_READS,
 };
 use hunt_packs::settings::HuntSettings;
 use hunt_packs::stat_model::{stat_pack, StatHunt, Statistic};
-use hunt_packs::store::{GET_SQL, MIGRATIONS, MIGRATION_DEADLINE, SET_SQL};
+use hunt_packs::store::{FINDING_INSERTED, FINDING_SQL, GET_SQL, MIGRATIONS, MIGRATION_DEADLINE, SET_SQL};
 use hunt_packs::types::{InterruptWait, ReloadGuard};
 use metric_alerts::fetch::FetchError;
 use pg_fake::certs::{loopback, make_pki};
-use pg_fake::fake::{self, Fake, Mode, Reply};
+use pg_fake::fake::{self, int8_cell, Fake, Mode, Reply, INT8_OID, TEXT_OID};
 use pg_fake::types::Handler;
 use rcgen::SanType;
 use signal_hook::consts::{SIGHUP, SIGUSR1};
@@ -167,8 +168,28 @@ async fn fake_with(handler: Handler) -> Result<(Fake, String), Box<dyn std::erro
 }
 
 
+const ALERTS_APPLIED_MARK: &str = "namespace OPERATOR(pg_catalog.=) 'alerts'";
+
+
+/// The applied records of the `alerts` namespace, as the alerts service would have left them.
+fn alerts_applied() -> Reply {
+    Reply::Rows(
+        alerts::store::MIGRATIONS
+            .iter()
+            .map(|migration| vec!["alerts".to_owned(), migration.version.to_owned(), digest_of(migration.sql)])
+            .collect(),
+    )
+}
+
+
 fn accepting() -> Handler {
-    Arc::new(|_| Reply::Done)
+    Arc::new(|sql| {
+        if sql.contains(ALERTS_APPLIED_MARK) {
+            alerts_applied()
+        } else {
+            Reply::Done
+        }
+    })
 }
 
 
@@ -373,6 +394,24 @@ async fn a_failing_migration_fails_the_start() -> TestResult {
     let output = tokio::task::block_in_place(|| run_to_end(&[&settings_file]))?;
     assert!(!output.status.success());
     assert!(!output.stderr.is_empty());
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alerts_namespace_that_is_not_migrated_refuses_the_start_and_is_never_migrated_here() -> TestResult {
+    let dir = tempdir()?;
+    let (mut fake, ca_pem) = fake_with(Arc::new(|_| Reply::Done)).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let output = tokio::task::block_in_place(|| run_to_end(&[&settings_file]))?;
+    let text = String::from_utf8(output.stderr.clone())?;
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("run the alerts service first"), "{text}");
+    let statements: Vec<String> = (0..MAX_STATEMENTS).map_while(|_| fake.statements.try_recv().ok()).collect();
+    assert!(statements.iter().any(|statement| statement.contains("hunt_alert_budget")));
+    assert!(!statements
+        .iter()
+        .any(|statement| statement.contains("CREATE TABLE alerts") || statement.contains("INSERT INTO alerts")));
     Ok(())
 }
 
@@ -602,6 +641,7 @@ fn rare_hunt() -> Result<StatHunt, Box<dyn std::error::Error>> {
     Ok(StatHunt {
         id: "rare".to_owned(),
         statistic: Statistic::Rarity { max_entities: 1 },
+        entity_kind: hunt_packs::model::EntityKind::Host,
         query: base.query,
         schedule_seconds: base.schedule_seconds,
         window_seconds: base.window_seconds,
@@ -759,7 +799,9 @@ fn the_stop_and_start_bounds_come_from_the_constants() -> TestResult {
     let statement = Duration::from_secs(BOUND_STATEMENT_SECONDS);
     let store_statement = statement * QUERY_WINDOWS + CLIENT_DEADLINE_MARGIN;
     assert_eq!(statement_bound(), store_statement);
-    assert_eq!(stop_bound(timeout, timeout), timeout + store_statement);
+    let rollback = statement + CLIENT_DEADLINE_MARGIN;
+    assert_eq!(rollback_bound(), rollback);
+    assert_eq!(stop_bound(timeout, timeout), timeout + store_statement + rollback);
     let slow_run = Duration::from_secs(BOUND_TIMEOUT_SECONDS * BOUND_RUN_FACTOR);
     assert_eq!(stop_bound(slow_run, timeout), slow_run);
     let migration = migration_deadline(MIGRATION_DEADLINE);
@@ -774,7 +816,7 @@ fn the_stop_and_start_bounds_come_from_the_constants() -> TestResult {
 }
 
 
-const BOUND_RUN_FACTOR: u64 = 8;
+const BOUND_RUN_FACTOR: u64 = 20;
 
 
 static RELEASE_AT_STOP: OnceLock<Sender<()>> = OnceLock::new();
@@ -850,5 +892,74 @@ async fn a_due_run_goes_through_the_service_to_the_reader_before_the_stop() -> T
     start(&settings_file, u64::MAX, after_statement(fake, SET_SQL), early_reload()?).await?;
     let seen = server.join().map_err(|_| "the stub panicked")??;
     assert!(seen.contains("SELECT count() FROM ("), "{seen}");
+    Ok(())
+}
+
+
+const STORED_END: i64 = 1_700_000_000;
+
+
+fn publishing() -> Handler {
+    Arc::new(|sql| {
+        if sql.contains(ALERTS_APPLIED_MARK) {
+            alerts_applied()
+        } else if sql == FINDING_SQL {
+            Reply::Typed {
+                parameters: vec![TEXT_OID, TEXT_OID, INT8_OID, INT8_OID, INT8_OID, INT8_OID],
+                columns: vec![INT8_OID],
+                rows: vec![vec![int8_cell(FINDING_INSERTED)]],
+            }
+        } else if sql == alerts::store::INSERT_SQL {
+            Reply::Typed {
+                parameters: vec![TEXT_OID, TEXT_OID],
+                columns: vec![TEXT_OID],
+                rows: vec![vec![Some(b"1".to_vec())]],
+            }
+        } else if sql == SET_SQL {
+            Reply::Typed {
+                parameters: vec![TEXT_OID, TEXT_OID, INT8_OID],
+                columns: vec![INT8_OID],
+                rows: vec![vec![int8_cell(STORED_END)]],
+            }
+        } else {
+            Reply::Done
+        }
+    })
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finding_goes_through_the_service_publish_transaction_and_its_alert_is_inserted() -> TestResult {
+    let dir = tempdir()?;
+    let (mut fake, ca_pem) = fake_with(publishing()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let clickhouse = write_clickhouse(dir.path(), listener.local_addr()?.port())?;
+    let text = fs::read_to_string(&settings_file)?;
+    let absent = dir.path().join("absent-ch.yaml").display().to_string();
+    fs::write(&settings_file, text.replace(&absent, &clickhouse.display().to_string()))?;
+    let server = reply(listener, "200 OK", "", b"7\n".to_vec());
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let waiter: InterruptWait = Box::pin(async move { stop_rx.await.map_err(io::Error::other) });
+    let reload = early_reload()?;
+    let watching = async {
+        let mut collected: Vec<String> = Vec::new();
+        let mut attempts = 0;
+        while !collected.iter().any(|statement| statement == COMMIT_SQL) && attempts < MAX_STATEMENTS {
+            collected.extend(fake.statements.recv().await);
+            attempts += 1;
+        }
+        stop_tx.send(()).is_ok().then_some(collected)
+    };
+    let (served, watched) = tokio::join!(start(&settings_file, u64::MAX, waiter, reload), watching);
+    let seen = watched.ok_or("the stop was not sent")?;
+    let report = served.map_err(|error| error.to_string())?;
+    server.join().map_err(|_| "the stub panicked")??;
+    assert_eq!(report.runs, 1);
+    let at = |needle: &str| seen.iter().position(|statement| statement.contains(needle));
+    assert!(at(BEGIN_SQL) < at("INSERT INTO hunt_pack_findings"));
+    assert!(at("INSERT INTO hunt_pack_findings") < at("INSERT INTO alerts"));
+    assert!(at("INSERT INTO alerts") < at("INSERT INTO hunt_pack_runs"));
+    assert!(at("INSERT INTO hunt_pack_runs") < at(COMMIT_SQL));
     Ok(())
 }

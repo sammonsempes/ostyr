@@ -149,6 +149,7 @@ fn the_engine_baseline_is_the_value_the_caller_read_not_a_second_read() -> TestR
 
 const STAT_HUNTS: &str = "stat_hunts:
   - id: rare-process
+    entity_kind: host
     statistic:
       rarity:
         max_entities: 1
@@ -161,6 +162,7 @@ const STAT_HUNTS: &str = "stat_hunts:
       max_bytes_read: 1000000
     max_rows: 100
   - id: beacon
+    entity_kind: user
     statistic:
       beaconing:
         min_regularity_ppm: 900000
@@ -187,6 +189,16 @@ fn statistical_hunts_are_read_validated_and_shown_in_the_state() -> TestResult {
     let unknown = STAT_HUNTS.replace("max_rows: 100\n  - id", "max_rows: 100\n    extra: 1\n  - id");
     assert!(matches!(
         open_text(&format!("{BASE}tick_seconds: 60\n{unknown}")),
+        Err(OpenError::Config(_))
+    ));
+    let without_kind = STAT_HUNTS.replace("    entity_kind: host\n", "");
+    assert!(matches!(
+        open_text(&format!("{BASE}tick_seconds: 60\n{without_kind}")),
+        Err(OpenError::Config(_))
+    ));
+    let other_kind = STAT_HUNTS.replace("entity_kind: host", "entity_kind: ip");
+    assert!(matches!(
+        open_text(&format!("{BASE}tick_seconds: 60\n{other_kind}")),
         Err(OpenError::Config(_))
     ));
     let tagged = STAT_HUNTS.replace("rarity:", "!Rarity");

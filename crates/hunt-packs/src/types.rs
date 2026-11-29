@@ -1,10 +1,14 @@
 use crate::api_model::{FindingsQuery, FindingsReply};
 use crate::clock::Reading;
 use crate::error::FindingsError;
+use crate::finding_alerts::Publication;
 use crate::model::HuntPack;
+use crate::publish::{PublishError, Published};
 use crate::run::{HuntOutcome, RunError};
 use crate::schedule::{RunWindow, ScheduleError};
-use crate::store::FindingRow;
+use crate::store::{FindingRow, Param};
+use alerts::error::StoreError;
+use alerts::model::Alert;
 use core_pg::error::PgError;
 use core_pg::scope::TenantScope;
 use metric_alerts::fetch::FetchSettings;
@@ -91,3 +95,31 @@ pub type ReloadGuard = NoReload;
 
 /// The blocking stop of the reload thread: true when it ended cleanly.
 pub type StopFn = fn(ReloadGuard) -> bool;
+
+
+pub type ExecFuture<'exec> = Pin<Box<dyn Future<Output = Result<Vec<i64>, PgError>> + 'exec>>;
+
+
+/// One store statement of the publish transaction, on the one connection that holds it.
+pub type ExecFn<'exec> = dyn FnMut(&TenantScope, &'static str, Vec<Param>) -> ExecFuture<'exec> + 'exec;
+
+
+pub type InsertFuture<'insert> = Pin<Box<dyn Future<Output = Result<usize, StoreError>> + 'insert>>;
+
+
+/// `alerts::store::insert_alerts` on the transaction's connection: the number of new alerts.
+pub type InsertFn<'insert> = dyn FnMut(&TenantScope, Vec<Alert>) -> InsertFuture<'insert> + 'insert;
+
+
+pub type ControlFuture<'control> = Pin<Box<dyn Future<Output = Result<(), PgError>> + 'control>>;
+
+
+/// One bare transaction statement (`BEGIN`, `COMMIT`, `ROLLBACK`, `SET LOCAL`).
+pub type ControlFn<'control> = dyn FnMut(&'static str) -> ControlFuture<'control> + 'control;
+
+
+pub type PublishFuture = Pin<Box<dyn Future<Output = Result<Published, PublishError>>>>;
+
+
+/// Writes one finding, its alerts and the run state in one transaction.
+pub type PublishFn<'publish> = dyn FnMut(Publication) -> PublishFuture + 'publish;

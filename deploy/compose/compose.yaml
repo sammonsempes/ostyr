@@ -244,6 +244,24 @@ services:
     volumes:
       - ./config:/etc/ostyr:ro
       - alertsstate:/var/lib/ostyr-metric-alerts
+  detection:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 65526:65526
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["/usr/local/bin/ostyr-detect", "/etc/ostyr/detection.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_started
+    secrets: [pg_ca, detection_pg_password, nats_detection_password]
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - detectionstate:/var/lib/ostyr-detection
 networks:
   default:
     ipam:
@@ -272,6 +290,7 @@ volumes:
   siemstate: {}
   metricsstate: {}
   alertsstate: {}
+  detectionstate: {}
 secrets:
   pg_password:
     file: ./secrets/pg_password
@@ -325,3 +344,7 @@ secrets:
     file: ./secrets/metricalerts_pg_password
   metricalerts_clickhouse_password:
     file: ./secrets/metricalerts_clickhouse_password
+  detection_pg_password:
+    file: ./secrets/detection_pg_password
+  nats_detection_password:
+    file: ./secrets/nats_detection_password

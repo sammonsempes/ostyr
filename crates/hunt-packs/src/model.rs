@@ -16,6 +16,15 @@ pub enum Source {
 }
 
 
+/// The ECS field a statistical hunt's first column names: `host.name` scores as a host, `user.name` as a user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntityKind {
+    Host,
+    User,
+}
+
+
 /// `max_bytes_read` is required for ClickHouse packs and refused for osquery packs.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
