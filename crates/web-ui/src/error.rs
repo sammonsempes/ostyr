@@ -28,6 +28,8 @@ pub enum ApiFailure {
     Forbidden,
     #[error("the API has no such object")]
     NotFound,
+    #[error("the id is malformed, no call was made")]
+    BadId,
     #[error("the API asked to retry later")]
     Throttled,
     #[error("the API refused the request as malformed")]
