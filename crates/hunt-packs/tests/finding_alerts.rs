@@ -233,6 +233,15 @@ fn the_wide_source_decides_the_entity_while_the_cut_decides_the_id() -> TestResu
     assert_eq!(alert.host_name.clone().map(EntityText::Named), Some(entity_text(&wide)));
     assert!(alert.host_name.as_deref().is_some_and(|shown| shown.contains(ENTITY_CUT_OPEN)));
     assert!(alert.summary.text.contains("\"entity_host_cut\":true"));
+    assert!(alert.summary.text.contains("\"entity_user_cut\":false"));
+    let user_built = build_alerts(
+        &scope,
+        &wide_publication(EntityKind::User, &cut, WideText::Text(wide.clone())),
+        MAX_FINDING_ENTITIES,
+    );
+    let user_alert = user_built.alerts.first().ok_or("no user alert")?;
+    assert!(user_alert.summary.text.contains("\"entity_user_cut\":true"));
+    assert!(user_alert.summary.text.contains("\"entity_host_cut\":false"));
     assert_eq!(alert.event_ids, vec![event_id_of("a", "rarity.rare", KIND_HOST, &cut, day_of(END))]);
     let wide_id = event_id_of("a", "rarity.rare", KIND_HOST, &wide, day_of(END));
     assert_ne!(alert.event_ids, vec![wide_id]);
