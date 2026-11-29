@@ -3,11 +3,14 @@
 
 #[path = "common/clock.rs"]
 mod clock;
+#[path = "common/guard.rs"]
+mod guard;
 #[path = "common/types.rs"]
 mod types;
 
 
 use clock::now;
+use guard::accept_guarded;
 use intel_feeds::budget::{
     count_row, fetch_lines, key_row, read_bytes, read_keys, read_live, read_stored, read_stored_timed, read_top, reply_lines, top_row, Stored,
 };
@@ -49,22 +52,22 @@ const LONG_MS: u64 = 120_000;
 const SPENT: Duration = Duration::from_secs(200_000);
 
 
-const SCHEMA_STATEMENTS: usize = 3;
+const SCHEMA_STATEMENTS: usize = 4;
 
 
-const PROFILE_AT: usize = 3;
+const PROFILE_AT: usize = 4;
 
 
-const KEYS_AT: usize = 4;
+const KEYS_AT: usize = 5;
 
 
-const COUNT_AT: usize = 5;
+const COUNT_AT: usize = 6;
 
 
-const TOP_AT: usize = 6;
+const TOP_AT: usize = 7;
 
 
-const BYTES_AT: usize = 7;
+const BYTES_AT: usize = 8;
 
 
 const BYTES_REPLY: u64 = 3_000;
@@ -197,7 +200,7 @@ fn read_head(stream: &mut TcpStream) -> io::Result<String> {
 fn serve(listener: TcpListener, replies: Vec<Reply>) -> JoinHandle<io::Result<Vec<String>>> {
     spawn(move || {
         replies.into_iter().try_fold(Vec::new(), |mut seen, reply| {
-            let (mut stream, _) = listener.accept()?;
+            let mut stream = accept_guarded(&listener)?;
             seen.push(read_head(&mut stream)?);
             let code = reply
                 .code
@@ -218,7 +221,7 @@ fn serve(listener: TcpListener, replies: Vec<Reply>) -> JoinHandle<io::Result<Ve
 fn serve_endless(listener: TcpListener, first: Vec<Reply>) -> JoinHandle<io::Result<()>> {
     spawn(move || {
         first.into_iter().try_for_each(|reply| {
-            let (mut stream, _) = listener.accept()?;
+            let mut stream = accept_guarded(&listener)?;
             read_head(&mut stream)?;
             stream.write_all(
                 format!(
@@ -230,7 +233,7 @@ fn serve_endless(listener: TcpListener, first: Vec<Reply>) -> JoinHandle<io::Res
             )?;
             stream.write_all(&reply.body)
         })?;
-        let (mut stream, _) = listener.accept()?;
+        let mut stream = accept_guarded(&listener)?;
         read_head(&mut stream)?;
         stream.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")?;
         let block = vec![b'x'; CHUNK];

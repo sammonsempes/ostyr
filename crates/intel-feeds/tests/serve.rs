@@ -1,6 +1,8 @@
 #![cfg(unix)]
 
 
+#[path = "common/guard.rs"]
+mod guard;
 #[path = "common/nostored.rs"]
 mod nostored;
 #[path = "common/types.rs"]
@@ -12,6 +14,7 @@ use core_config::error::ConfigError;
 use core_config::load::load_file;
 use core_config::reload::{current_config, reload, ReloadContext, ReloadOutcome};
 use core_config::types::{LoaderFn, SharedAuditFn};
+use guard::accept_guarded;
 use intel_feeds::config::{open_feeds, ClickhouseConfig, FeedConfig, FeedsFile};
 use intel_feeds::error::TaxiiError;
 use intel_feeds::limits::ROUND_CAP_EXIT_CODE;
@@ -447,7 +450,7 @@ fn a_stop_waits_for_the_reload_in_flight_and_its_audit_record() -> TestResult {
                 file: "entered".to_owned(),
                 reason: "closed".to_owned(),
             })?;
-            held.1.recv().map_err(|_| ConfigError::WatchedFile {
+            held.1.recv_timeout(HANG_GUARD).map_err(|_| ConfigError::WatchedFile {
                 file: "release".to_owned(),
                 reason: "closed".to_owned(),
             })?;
@@ -548,7 +551,7 @@ fn a_production_poll_reaches_the_server_and_reads_an_empty_collection() -> TestR
     let feed = config.feeds.first().ok_or("no feed")?;
     let outcome = scope(|threads| -> Result<PollOutcome, Box<dyn std::error::Error>> {
         threads.spawn(|| -> io::Result<()> {
-            let (mut stream, _) = listener.accept()?;
+            let mut stream = accept_guarded(&listener)?;
             let head = BufReader::new(stream.try_clone()?);
             head.lines().map_while(Result::ok).take_while(|line| !line.is_empty()).for_each(drop);
             stream

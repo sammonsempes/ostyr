@@ -114,19 +114,55 @@ pub fn ioc_table(database: &str, table: &str) -> Result<String, StoreError> {
 }
 
 
-/// The fixed suffix of the table the legacy rows are copied into before the rename: the per-feed table only ever appears complete.
+/// The fixed prefix of the tables the legacy rows are copied into before the rename: the per-feed table only ever appears complete.
 pub const STAGING_SUFFIX: &str = "_v2_staging";
 
 
-/// The staging table of the copy; a configured name keeps room for this longer suffix, so both names are always valid together.
-pub fn staging_table(database: &str, table: &str) -> Result<String, StoreError> {
-    suffixed_name(database, table, STAGING_SUFFIX)
+/// The length of a start's staging token: lowercase hexadecimal, one per start.
+pub const TOKEN_BYTES: usize = 16;
+
+
+/// What a configured table name leaves out of `MAX_IDENTIFIER_BYTES` for the staging name: the suffix, an underscore and the token.
+pub const STAGING_ROOM: usize = STAGING_SUFFIX.len() + 1 + TOKEN_BYTES;
+
+
+/// The most leftover staging tables one start drops; the rest go at the next start.
+pub const MAX_LEFTOVERS: usize = 32;
+
+
+/// The most bytes read from the leftover list: every name at its longest and a line end.
+pub const LEFTOVER_REPLY_BYTES: u64 = (MAX_LEFTOVERS * (MAX_IDENTIFIER_BYTES + 1)) as u64;
+
+
+/// A token is `TOKEN_BYTES` lowercase hexadecimal characters.
+pub fn valid_token(token: &str) -> bool {
+    token.len() == TOKEN_BYTES && token.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+
+fn staging_name(table: &str, token: &str) -> Result<String, StoreError> {
+    if valid_token(token) {
+        Ok(format!("{table}{STAGING_SUFFIX}_{token}"))
+    } else {
+        Err(StoreError::Identifier(token.to_owned()))
+    }
+}
+
+
+/// The staging table of one start; a configured name keeps room for this longer name, so both names are always valid together.
+pub fn staging_table(database: &str, table: &str, token: &str) -> Result<String, StoreError> {
+    quote_identifier(table)?;
+    if table.len() + STAGING_ROOM > MAX_IDENTIFIER_BYTES {
+        Err(StoreError::Identifier(table.to_owned()))
+    } else {
+        qualified(database, &staging_name(table, token)?)
+    }
 }
 
 
 fn suffixed_name(database: &str, table: &str, suffix: &str) -> Result<String, StoreError> {
     quote_identifier(table)?;
-    if table.len() + STAGING_SUFFIX.len() > MAX_IDENTIFIER_BYTES {
+    if table.len() + STAGING_ROOM > MAX_IDENTIFIER_BYTES {
         Err(StoreError::Identifier(table.to_owned()))
     } else {
         qualified(database, &format!("{table}{suffix}"))
@@ -159,8 +195,8 @@ pub fn feed_table_ddl(database: &str, table: &str) -> Result<String, StoreError>
 
 
 /// The staging table of the copy, with the per-feed table's exact columns, engine and order.
-pub fn staging_table_ddl(database: &str, table: &str) -> Result<String, StoreError> {
-    Ok(feed_table_text(&staging_table(database, table)?))
+pub fn staging_table_ddl(database: &str, table: &str, token: &str) -> Result<String, StoreError> {
+    Ok(feed_table_text(&staging_table(database, table, token)?))
 }
 
 
@@ -192,12 +228,12 @@ pub const LEGACY_FEED_PREFIX: &str = "legacy:";
 
 
 /// The live rows (`expires_at` after the `cutoff` epoch) of the legacy table copied into the staging table under `legacy:<old feed>`, each keeping its stored merged TLP, `checked` and expiry; the legacy table is left as it is.
-pub fn migrate_statement(database: &str, table: &str, cutoff: u32) -> Result<String, StoreError> {
+pub fn migrate_statement(database: &str, table: &str, token: &str, cutoff: u32) -> Result<String, StoreError> {
     Ok(format!(
         "INSERT INTO {target} (`tenant`, `ioc_type`, `value`, `feed`, `feed_version`, `confidence`, `tlp`, `first_seen`, `last_seen`, `expires_at`, \
          `version`, `checked`) SELECT `tenant`, `ioc_type`, `value`, concat('{LEGACY_FEED_PREFIX}', `feed`), `feed_version`, `confidence`, `tlp`, \
          `first_seen`, `last_seen`, `expires_at`, `version`, `checked` FROM {legacy} FINAL WHERE `expires_at` > toDateTime({cutoff})",
-        target = staging_table(database, table)?,
+        target = staging_table(database, table, token)?,
         legacy = qualified(database, table)?
     ))
 }
@@ -213,19 +249,19 @@ pub fn legacy_count_statement(database: &str, table: &str, cutoff: u32) -> Resul
 
 
 /// The rows of the staging table at the same cutoff.
-pub fn staging_count_statement(database: &str, table: &str, cutoff: u32) -> Result<String, StoreError> {
+pub fn staging_count_statement(database: &str, table: &str, token: &str, cutoff: u32) -> Result<String, StoreError> {
     Ok(format!(
         "SELECT toUInt64(count()) FROM {} FINAL WHERE `expires_at` > toDateTime({cutoff}) FORMAT TabSeparated",
-        staging_table(database, table)?
+        staging_table(database, table, token)?
     ))
 }
 
 
 /// The one statement that makes the per-feed table appear, complete; ClickHouse refuses it when the target exists.
-pub fn rename_statement(database: &str, table: &str) -> Result<String, StoreError> {
+pub fn rename_statement(database: &str, table: &str, token: &str) -> Result<String, StoreError> {
     Ok(format!(
         "RENAME TABLE {} TO {}",
-        staging_table(database, table)?,
+        staging_table(database, table, token)?,
         ioc_table(database, table)?
     ))
 }
@@ -237,9 +273,37 @@ pub fn exists_statement(database: &str, table: &str) -> Result<String, StoreErro
 }
 
 
-/// Removes a staging table left by a start that stopped before the rename, so the copy starts from an empty table of the current schema.
-pub fn drop_statement(database: &str, table: &str) -> Result<String, StoreError> {
-    Ok(format!("DROP TABLE IF EXISTS {}", staging_table(database, table)?))
+/// Removes the staging table of an older start (one that stopped before its rename).
+pub fn drop_statement(database: &str, table: &str, token: &str) -> Result<String, StoreError> {
+    Ok(format!("DROP TABLE IF EXISTS {}", staging_table(database, table, token)?))
+}
+
+
+fn staging_prefix(table: &str) -> String {
+    format!("{table}{STAGING_SUFFIX}_")
+}
+
+
+/// Lists at most `MAX_LEFTOVERS` staging tables of any start, by name: the names are read back and checked by `leftover_tokens`.
+pub fn leftover_statement(database: &str, table: &str) -> Result<String, StoreError> {
+    quote_identifier(database)?;
+    quote_identifier(table)?;
+    Ok(format!(
+        "SELECT name FROM system.tables WHERE database = '{database}' AND startsWith(name, '{}') ORDER BY name LIMIT {MAX_LEFTOVERS} FORMAT TabSeparated",
+        staging_prefix(table)
+    ))
+}
+
+
+/// The tokens of the staging tables an answer names; a line that is not `<table>_v2_staging_<token>` is not ours and is left alone.
+pub fn leftover_tokens(table: &str, answer: &str) -> Vec<String> {
+    let prefix = staging_prefix(table);
+    answer
+        .lines()
+        .filter_map(|line| line.strip_prefix(prefix.as_str()))
+        .filter(|token| valid_token(token))
+        .map(str::to_owned)
+        .collect()
 }
 
 
@@ -377,6 +441,12 @@ pub fn replacement_bytes(feed: &str, version: &str) -> u64 {
 }
 
 
+/// Removes the dictionary so `dictionary_ddl` creates it fresh: `CREATE OR REPLACE` builds a `_tmp_replace_*` dictionary that needs grants on that pattern.
+pub fn drop_dictionary_statement(database: &str, dictionary: &str) -> Result<String, StoreError> {
+    Ok(format!("DROP DICTIONARY IF EXISTS {}", qualified(database, dictionary)?))
+}
+
+
 /// The dictionary reads the whole table as `user`, a loopback no-password identity over the secure native `port`: no credential is in the DDL text.
 pub fn dictionary_ddl(database: &str, table: &str, dictionary: &str, user: &str, port: u16) -> Result<String, StoreError> {
     let source = ioc_table(database, table)?;
@@ -384,7 +454,7 @@ pub fn dictionary_ddl(database: &str, table: &str, dictionary: &str, user: &str,
     let target = qualified(database, dictionary)?;
     let merged = merged_columns().replace('\'', "\\'");
     Ok(format!(
-        "CREATE OR REPLACE DICTIONARY {target} (\n    \
+        "CREATE DICTIONARY {target} (\n    \
          `prefix` String,\n    \
          `tenant` String,\n    \
          `indicator` String,\n    \

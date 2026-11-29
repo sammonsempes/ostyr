@@ -1,7 +1,10 @@
+#[path = "common/guard.rs"]
+mod guard;
 #[path = "common/types.rs"]
 mod types;
 
 
+use guard::{accept_guarded, READ_GUARD};
 use intel_feeds::config::{ClickhouseConfig, ClickhouseError};
 use intel_feeds::error::EntryError;
 use intel_feeds::limits::{MAX_READ_BYTES, MAX_READ_ROWS};
@@ -214,11 +217,11 @@ where
     Body: FnOnce(&mut TcpStream) -> io::Result<()> + Send + 'static,
 {
     spawn(move || {
-        let (mut check, _) = listener.accept()?;
+        let mut check = accept_guarded(&listener)?;
         read_head(&mut check)?;
         check.write_all(format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}\n", PIN_NAMES.join("\n")).as_bytes())?;
         drop(check);
-        let (mut stream, _) = listener.accept()?;
+        let mut stream = accept_guarded(&listener)?;
         let head = read_head(&mut stream)?;
         stream.write_all(reply_head.as_bytes())?;
         let sent = body(&mut stream).is_ok();
@@ -229,7 +232,7 @@ where
 
 fn answer_check(listener: TcpListener, reply_head: String, body: String) -> JoinHandle<io::Result<String>> {
     spawn(move || {
-        let (mut stream, _) = listener.accept()?;
+        let mut stream = accept_guarded(&listener)?;
         let head = read_head(&mut stream)?;
         stream.write_all(reply_head.as_bytes())?;
         stream.write_all(body.as_bytes())?;
@@ -595,9 +598,10 @@ fn a_server_that_never_answers_hits_the_deadline() -> TestResult {
     let (release, held): (_, Receiver<()>) = channel();
     let listener = rig.listener.try_clone()?;
     let server = spawn(move || -> io::Result<String> {
-        let (mut stream, _) = listener.accept()?;
+        let mut stream = accept_guarded(&listener)?;
         let head = read_head(&mut stream)?;
-        held.recv().map_err(io::Error::other)?;
+        held.recv_timeout(READ_GUARD)
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "hang guard: the release signal never came"))?;
         Ok(head)
     });
     let mut out = Vec::new();
