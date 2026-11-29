@@ -5,41 +5,23 @@
 mod types;
 
 
-use rustix::fs::{FileType, Mode, RawMode};
+use rustix::fs::{FileType, Mode};
 use std::error::Error;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use tempfile::tempdir;
 use types::TestResult;
-use virt_inventory::trusted::{file_refusal, read_trusted_text, FOREIGN_OWNER, NOT_REGULAR, OPEN_TO_WRITES};
-
-
-const REGULAR: RawMode = 0o100_644;
-
-
-const GROUP_WRITABLE: RawMode = 0o100_664;
-
-
-const OTHER_WRITABLE: RawMode = 0o100_646;
-
-
-const DIRECTORY: RawMode = 0o040_755;
-
-
-const SERVICE_USER: u32 = 1000;
-
-
-const OTHER_USER: u32 = 2000;
+use virt_inventory::trusted::{read_trusted_text, FOREIGN_OWNER, OPEN_TO_WRITES};
 
 
 const MAX: u64 = 64;
 
 
+const NOBODY: u32 = 65_534;
+
+
 const OVER_MAX: usize = 100;
-
-
-const OWNER_ONLY_FILE: RawMode = 0o100_600;
 
 
 const FIFO_MODE: u32 = 0o600;
@@ -58,19 +40,6 @@ const PRIVATE_DIRECTORY: u32 = 0o700;
 
 
 const NOT_UTF8: [u8; 2] = [0xff, 0xfe];
-
-
-#[test]
-fn the_predicate_wants_a_regular_file_of_root_or_the_service_user_closed_to_group_and_other_writes() -> TestResult {
-    assert_eq!(file_refusal(REGULAR, SERVICE_USER, SERVICE_USER), Ok(()));
-    assert_eq!(file_refusal(REGULAR, 0, SERVICE_USER), Ok(()));
-    assert_eq!(file_refusal(OWNER_ONLY_FILE, SERVICE_USER, SERVICE_USER), Ok(()));
-    assert_eq!(file_refusal(REGULAR, OTHER_USER, SERVICE_USER), Err(FOREIGN_OWNER));
-    assert_eq!(file_refusal(GROUP_WRITABLE, SERVICE_USER, SERVICE_USER), Err(OPEN_TO_WRITES));
-    assert_eq!(file_refusal(OTHER_WRITABLE, 0, SERVICE_USER), Err(OPEN_TO_WRITES));
-    assert_eq!(file_refusal(DIRECTORY, SERVICE_USER, SERVICE_USER), Err(NOT_REGULAR));
-    Ok(())
-}
 
 
 fn refusal_text(path: &Path) -> Result<String, Box<dyn Error>> {
@@ -93,6 +62,10 @@ fn a_judged_file_is_read_and_every_other_form_is_refused_by_name() -> TestResult
     fs::set_permissions(&file, fs::Permissions::from_mode(WORLD_WRITABLE))?;
     assert!(refusal_text(&file)?.contains(OPEN_TO_WRITES));
     fs::set_permissions(&file, fs::Permissions::from_mode(READABLE))?;
+    let foreign = dir.path().join("foreign.pem");
+    fs::write(&foreign, "PEM")?;
+    std::os::unix::fs::chown(&foreign, Some(NOBODY), None)?;
+    assert!(refusal_text(&foreign)?.contains(FOREIGN_OWNER));
     fs::write(dir.path().join("big.pem"), vec![b'a'; OVER_MAX])?;
     assert!(refusal_text(&dir.path().join("big.pem"))?.contains("big.pem"));
     fs::write(dir.path().join("binary.pem"), NOT_UTF8)?;

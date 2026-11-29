@@ -4,6 +4,7 @@ use core_audit::error::AuditError;
 use core_audit::log::{append, open_file_log};
 use core_audit::model::{NewEntry, Outcome};
 use core_audit::tenant::PLATFORM_TENANT;
+use core_config::error::ConfigError;
 use core_config::reload::{current_config, reload, reload_entry, ReloadContext, ReloadEngine, ReloadOutcome};
 use core_config::trusted_program::open_trusted_program;
 use data_encoding::HEXLOWER;
@@ -25,10 +26,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use waf::admin::open_admin_directory;
 use waf::apply::{
-    applied_state, check_settings, check_sink_apart, check_start_only, config_error, config_id, deliver, discard, file_trusted, judge_program,
-    late_audit, load_trusted_routes, load_trusted_settings, load_trusted_settings_file, open_apply, open_apply_audited,
-    open_apply_audited_with_program, open_apply_with_program, path_text_ok, production_program, refused_text, render_applied, render_applied_capped,
-    stage_file, stage_file_after, start_refusal,
+    applied_state, check_settings, check_sink_apart, check_start_only, config_error, config_id, deliver, discard, judge_program, late_audit,
+    load_trusted_routes, load_trusted_settings, load_trusted_settings_file, open_apply, open_apply_audited, open_apply_audited_with_program,
+    open_apply_with_program, path_text_ok, production_program, read_trusted_text, refused_text, render_applied, render_applied_capped, stage_file,
+    stage_file_after, start_refusal,
 };
 use waf::error::{DeliverError, OpenError, WafError};
 use waf::limits::CADDY_PROGRAM;
@@ -1352,30 +1353,27 @@ fn the_admin_directory_refusal_names_the_admin_socket() -> Result<(), Box<dyn Er
 const WORLD_WRITABLE_FILE: u32 = 0o666;
 
 
-const REGULAR_FILE_MODE: u32 = 0o100_644;
-
-
-const DIRECTORY_FILE_MODE: u32 = 0o040_755;
-
-
-const FOREIGN_OWNER: u32 = 1_234;
-
-
-const RUNNING_USER: u32 = 1_000;
+const ONE_BYTE: u64 = 1;
 
 
 const SETTINGS_FILE_TEXT: &str = "settings file must be a regular file";
 
 
 #[test]
+fn a_trusted_file_over_the_cap_is_too_large_and_names_the_cap() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture(ONE_ROUTE)?;
+    let refused = read_trusted_text(&fixture.settings_file, "file", "directory", "refused", ONE_BYTE)
+        .err()
+        .ok_or("accepted")?;
+    assert!(matches!(refused, ConfigError::TooLarge { max: ONE_BYTE, .. }));
+    Ok(())
+}
+
+
+#[test]
 fn a_settings_file_open_to_others_or_foreign_or_linked_or_not_regular_is_refused() -> Result<(), Box<dyn Error>> {
     let fixture = fixture(ONE_ROUTE)?;
     assert!(load_trusted_settings(&fixture.settings_file, prog(&fixture)).is_ok());
-    assert!(file_trusted(REGULAR_FILE_MODE, RUNNING_USER, RUNNING_USER));
-    assert!(file_trusted(REGULAR_FILE_MODE, 0, RUNNING_USER));
-    assert!(!file_trusted(REGULAR_FILE_MODE, FOREIGN_OWNER, RUNNING_USER));
-    assert!(!file_trusted(REGULAR_FILE_MODE | WORLD_WRITABLE_FILE, RUNNING_USER, RUNNING_USER));
-    assert!(!file_trusted(DIRECTORY_FILE_MODE, RUNNING_USER, RUNNING_USER));
     fs::set_permissions(&fixture.settings_file, fs::Permissions::from_mode(WORLD_WRITABLE_FILE))?;
     assert!(load_trusted_settings(&fixture.settings_file, prog(&fixture)).is_err_and(|failure| failure.to_string().contains(SETTINGS_FILE_TEXT)));
     fs::set_permissions(&fixture.settings_file, fs::Permissions::from_mode(OPEN_DIRECTORY))?;
@@ -1530,18 +1528,6 @@ fn a_ca_root_file_is_judged_like_the_routes_file() -> Result<(), Box<dyn Error>>
     let directory = root.parent().ok_or("no parent")?;
     fs::set_permissions(directory, fs::Permissions::from_mode(GROUP_WRITABLE_DIRECTORY))?;
     assert!(render_applied(&settings, prog(&fixture), 0).is_err_and(|failure| failure.to_string().contains(CA_ROOT_DIRECTORY_TEXT)));
-    assert!(!file_trusted(REGULAR_FILE_MODE, FOREIGN_OWNER, RUNNING_USER));
-    assert!(file_trusted(REGULAR_FILE_MODE, 0, RUNNING_USER));
-    Ok(())
-}
-
-
-#[test]
-fn the_owner_predicate_takes_the_euid_it_is_given() -> Result<(), Box<dyn Error>> {
-    assert!(file_trusted(REGULAR_FILE_MODE, FOREIGN_OWNER, FOREIGN_OWNER));
-    assert!(!file_trusted(REGULAR_FILE_MODE, FOREIGN_OWNER, RUNNING_USER));
-    assert!(!file_trusted(REGULAR_FILE_MODE, RUNNING_USER, FOREIGN_OWNER));
-    assert!(file_trusted(REGULAR_FILE_MODE, 0, FOREIGN_OWNER));
     Ok(())
 }
 

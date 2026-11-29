@@ -282,9 +282,6 @@ pub const UNTRUSTED_ROUTES: &str = "the routes file directory must be absolute, 
 pub const UNTRUSTED_ROUTES_FILE: &str = "the routes file must be a regular file owned by root or this user, closed to group and others";
 
 
-pub const PROC_FD_DIRECTORY: &str = "/proc/self/fd/";
-
-
 /// Refusal text when the CA root file's directory is not trusted.
 pub const UNTRUSTED_CA_ROOT_DIR: &str = "the ca_root_file directory must be absolute, owned by the running user, closed to group and others";
 
