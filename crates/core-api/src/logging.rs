@@ -11,6 +11,9 @@ use tracing_subscriber::{fmt, reload, Layer, Registry};
 pub const FEEDBACK_TARGETS: [&str; 4] = ["notify", "notify_debouncer_full", "inotify", "core_config::watch"];
 
 
+pub const PEER_TEXT_TARGET: &str = "webauthn_rs";
+
+
 pub const FEEDBACK_LEVEL: LevelFilter = LevelFilter::INFO;
 
 
@@ -21,7 +24,8 @@ pub fn reloadable_dispatch(writer: BoxMakeWriter, level: LevelFilter) -> (Dispat
         .iter()
         .fold(Targets::new().with_default(LevelFilter::TRACE), |targets, target| {
             targets.with_target(*target, FEEDBACK_LEVEL)
-        });
+        })
+        .with_target(PEER_TEXT_TARGET, LevelFilter::OFF);
     let output = fmt::layer()
         .json()
         .flatten_event(true)

@@ -18,6 +18,7 @@ use axum::Router;
 use core_api::config::SETTING_WEBAUTHN;
 use core_api::error::StartupError;
 use core_api::failure::error_response;
+use core_api::logging::reloadable_dispatch;
 use core_api::model::{ApiError, ApiSettings, ApiState};
 use core_api::passkey::{
     allowed_byte, clear_passwordless, forbidden_line, load_webauthn, note_pool_full, parse_start_body, passkey_failure, start_room, valid_origin,
@@ -44,16 +45,17 @@ use data_encoding::BASE64URL_NOPAD;
 use fixture::{fixture, fixture_with, keep, Fixture, PASSWORD, READER};
 use http::{audit_lines, body_json, call, client, login_body, login_token, request, send_from};
 use limits::with_limits;
-use logging::capture_dispatch;
+use logging::{capture_dispatch, ANCHOR};
 use secrecy::ExposeSecret;
 use serde_json::{json, Value};
 use soft::{discoverable_assertion, edited, origin, register_with, soft_passkey};
 use std::fs::{self, File};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use time::OffsetDateTime;
+use tracing::level_filters::LevelFilter;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use types::{TestError, TestResult};
 use webauthn_authenticator_rs::softpasskey::SoftPasskey;
@@ -566,6 +568,56 @@ async fn text_inside_a_refused_body_reaches_no_reply_log_or_audit() -> TestResul
 }
 
 
+const MARKER_BYTES: &str = "77, 65, 82, 75, 69, 82";
+
+
+const MARKER_REPEAT: usize = 8;
+
+
+async fn forged_log(level: LevelFilter, pointer: &str, replacement: Value) -> Result<String, TestError> {
+    let log_dir = tempfile::tempdir()?;
+    let log_path = log_dir.path().join("platform.log");
+    let (dispatch, _handle) = reloadable_dispatch(BoxMakeWriter::new(Mutex::new(File::create(&log_path)?)), level);
+    LazyLock::force(&ANCHOR);
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    let mut rig = rig()?;
+    let (identifier, options) = start_from(&rig, 1).await?;
+    let signed = sign(&mut rig, options)?;
+    let forged = edited(&signed, pointer, replacement)?;
+    assert_eq!(finish_from(&rig, 1, &identifier, &forged).await?.status(), StatusCode::UNAUTHORIZED);
+    Ok(fs::read_to_string(&log_path)?)
+}
+
+
+#[tokio::test]
+async fn a_debug_level_log_holds_no_text_of_a_forged_client_data() -> TestResult {
+    let client_data = BASE64URL_NOPAD.encode(
+        json!({ "type": "webauthn.get", "challenge": "AAAA", "origin": MARKER })
+            .to_string()
+            .as_bytes(),
+    );
+    let log = forged_log(LevelFilter::DEBUG, "/response/clientDataJSON", json!(client_data)).await?;
+    assert!(!log.contains(MARKER));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_log_holds_no_bytes_of_a_forged_authenticator_data_at_any_level() -> TestResult {
+    let authenticator_data = json!(BASE64URL_NOPAD.encode(MARKER.repeat(MARKER_REPEAT).as_bytes()));
+    let logs = [
+        forged_log(LevelFilter::INFO, "/response/authenticatorData", authenticator_data.clone()).await?,
+        forged_log(LevelFilter::DEBUG, "/response/authenticatorData", authenticator_data).await?,
+    ];
+    logs.iter().for_each(|log| {
+        assert!(!log.contains(MARKER));
+        assert!(!log.contains(MARKER_BYTES));
+        assert!(!log.contains("webauthn_rs"));
+    });
+    Ok(())
+}
+
+
 #[test]
 fn one_function_maps_every_refusal_and_the_refusals_are_indistinguishable() -> TestResult {
     let refusals = [
@@ -601,6 +653,7 @@ fn start_bodies_parse_strictly_and_rooms_follow_the_start_key() -> TestResult {
     assert!(parse_start_body(b"").is_ok());
     assert!(parse_start_body(b"{}").is_ok());
     assert_eq!(parse_start_body(b"{\"a\":1}"), Err(ApiError::BadRequest));
+    assert_eq!(parse_start_body(b"[]"), Err(ApiError::BadRequest));
     let mut auth = AuthState::default();
     assert_eq!(start_room(&auth, "10.0.0.1"), 1);
     auth.attempts.insert(passkey_start_key("10.0.0.1"), core_auth::model::Attempts::default());
