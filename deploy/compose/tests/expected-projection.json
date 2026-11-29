@@ -104,6 +104,10 @@
       "file": "secrets/nats_gateway_password",
       "name": "ostyr_nats_gateway_password"
     },
+    "nats_init_password": {
+      "file": "secrets/nats_init_password",
+      "name": "ostyr_nats_init_password"
+    },
     "nats_metrics_password": {
       "file": "secrets/nats_metrics_password",
       "name": "ostyr_nats_metrics_password"
@@ -286,8 +290,8 @@
         "/etc/ostyr/detection.yaml"
       ],
       "depends_on": {
-        "nats": {
-          "condition": "service_started",
+        "natsinit": {
+          "condition": "service_completed_successfully",
           "required": true
         },
         "postgres": {
@@ -349,8 +353,8 @@
         "/etc/ostyr/gateway.yaml"
       ],
       "depends_on": {
-        "nats": {
-          "condition": "service_started",
+        "natsinit": {
+          "condition": "service_completed_successfully",
           "required": true
         }
       },
@@ -492,8 +496,8 @@
           "condition": "service_healthy",
           "required": true
         },
-        "nats": {
-          "condition": "service_started",
+        "natsinit": {
+          "condition": "service_completed_successfully",
           "required": true
         }
       },
@@ -579,6 +583,55 @@
           "target": "/data",
           "type": "volume",
           "volume": {}
+        }
+      ]
+    },
+    "natsinit": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/bin/sh",
+        "/etc/ostyr-nats/init.sh"
+      ],
+      "depends_on": {
+        "nats": {
+          "condition": "service_started",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "image": "natsio/nats-box:0.19.7@sha256:ffce8bd103383f179f8c7f11cf645726acf5d17280706c530c3b342dbe16334c",
+      "networks": {
+        "default": null
+      },
+      "read_only": true,
+      "secrets": [
+        {
+          "source": "pg_ca",
+          "target": "/run/secrets/pg_ca"
+        },
+        {
+          "source": "nats_init_password",
+          "target": "/run/secrets/nats_init_password"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "tmpfs": [
+        "/tmp"
+      ],
+      "user": "65525:65525",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config/nats-init.sh",
+          "target": "/etc/ostyr-nats/init.sh",
+          "type": "bind"
         }
       ]
     },
@@ -886,8 +939,8 @@
           "condition": "service_healthy",
           "required": true
         },
-        "nats": {
-          "condition": "service_started",
+        "natsinit": {
+          "condition": "service_completed_successfully",
           "required": true
         }
       },

@@ -17,7 +17,7 @@ readonly BUILD_FILE="${STATIC_TEST_BUILD_FILE:-$COMPOSE_DIR/build.sh}"
 readonly MAPPING_SOURCE="${STATIC_TEST_MAPPING_SOURCE:-$COMPOSE_DIR/../../crates/sigma-sql/mappings/ecs.yaml}"
 readonly CONFIG_DIR="${STATIC_TEST_CONFIG_DIR:-$COMPOSE_DIR/config}"
 readonly PROJECT_DIR="${STATIC_TEST_PROJECT_DIR:-$COMPOSE_DIR}"
-readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password nats_siem_password nats_metrics_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password ${STATIC_TEST_EXTRA_KEYS:-}"
+readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password nats_siem_password nats_metrics_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password ${STATIC_TEST_EXTRA_KEYS:-}"
 readonly FLOW_KEYS="cap_drop cap_add security_opt secrets command test"
 readonly BLOCK_KEYS="ports volumes services networks sysctls"
 failures=0
@@ -138,8 +138,40 @@ detection_mapping_is_the_ecs_mapping() {
 
 init_makes_the_detection_secrets() {
     grep -qx 'readonly DETECTION_UID=65526' "$CH_INIT_FILE" && grep -qF 'detection_pg_password | nats_detection_password) printf' "$CH_INIT_FILE" \
-        && grep -qF '| metricalerts_clickhouse_password | detection_pg_password) printf' "$CH_INIT_FILE" \
+        && grep -qF '| metricalerts_clickhouse_password | detection_pg_password | nats_init_password) printf' "$CH_INIT_FILE" \
         && grep -qx 'make_copy_file detection_pg_password pg_service_password' "$CH_INIT_FILE" && grep -qx 'make_random_file nats_detection_password base64' "$CH_INIT_FILE"
+}
+
+natsinit_is_hardened() {
+    local block
+    block="$(named_service natsinit)"
+    grep -qx '    read_only: true' <<<"$block" && grep -qx '    cap_drop: \[ALL\]' <<<"$block" && grep -qF 'no-new-privileges:true' <<<"$block" \
+        && grep -qx '    user: 65525:65525' <<<"$block" && grep -qxF '    secrets: [pg_ca, nats_init_password]' <<<"$block" \
+        && grep -qxF '    command: ["/bin/sh", "/etc/ostyr-nats/init.sh"]' <<<"$block" \
+        && grep -qx '    image: natsio/nats-box:0.19.7@sha256:ffce8bd103383f179f8c7f11cf645726acf5d17280706c530c3b342dbe16334c' <<<"$block" \
+        && [[ "$(service_items natsinit volumes)" == '      - ./config/nats-init.sh:/etc/ostyr-nats/init.sh:ro' ]] \
+        && ! grep -q -e '^    ports:' -e 'cap_add' -e 'network_mode' -e 'restart:' -e 'nats_conf' -e 'nats_admin' -e 'environment' -e 'password' <<<"$(grep -v -e '^    secrets:' <<<"$block")"
+}
+
+services_wait_for_natsinit() {
+    local name
+    for name in siem metrics detection gateway; do
+        named_service "$name" | grep -qx '      natsinit:' || return 1
+        [[ "$(named_service "$name" | grep -A1 -x '      natsinit:' | tail -n 1)" == '        condition: service_completed_successfully' ]] || return 1
+    done
+}
+
+natsinit_script_is_pinned() {
+    local script="${STATIC_TEST_NATS_INIT_FILE:-$CONFIG_DIR/nats-init.sh}"
+    grep -qxF 'readonly PASSWORD_FILE=/run/secrets/nats_init_password' "$script" && grep -qxF 'export NATS_PASSWORD' "$script" \
+        && ! grep -q -e '--password' -e 'stream rm' -e 'stream purge' -e 'consumer rm' -e 'stream edit' -e 'stream delete' "$script" \
+        && grep -qF 'nothing was changed or deleted' "$script" && grep -qxF 'for durable in siem-ingest metrics-ingest detection; do' "$script" \
+        && grep -qF 'allow_direct: true' "$script" && grep -qF 'EVENTS_MAX_BYTES=1073741824' "$script"
+}
+
+init_makes_the_natsinit_secret() {
+    grep -qx 'readonly NATSINIT_UID=65525' "$CH_INIT_FILE" && grep -qF '    nats_init_password) printf' "$CH_INIT_FILE" \
+        && grep -qx 'make_copy_file nats_init_password nats_admin_password' "$CH_INIT_FILE"
 }
 
 every_command_binary_is_in_the_image() {
@@ -617,7 +649,8 @@ every_service_mounts_only_its_volumes() {
         && [[ "$(service_items siem volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - siemstate:/var/lib/ostyr-siem' ]] \
         && [[ "$(service_items metrics volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - metricsstate:/var/lib/ostyr-metrics' ]] \
         && [[ "$(service_items metricalerts volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - alertsstate:/var/lib/ostyr-metric-alerts' ]] \
-        && [[ "$(service_items detection volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - detectionstate:/var/lib/ostyr-detection' ]]
+        && [[ "$(service_items detection volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - detectionstate:/var/lib/ostyr-detection' ]] \
+        && [[ "$(service_items natsinit volumes)" == '      - ./config/nats-init.sh:/etc/ostyr-nats/init.sh:ro' ]]
 }
 
 clickhouse_mounts_only_its_volumes() {
@@ -650,7 +683,7 @@ definitions_are_pinned() {
         '  clickhouse_ingest_password:' '    file: ./secrets/clickhouse_ingest_password' '  clickhouse_metrics_password:' '    file: ./secrets/clickhouse_metrics_password' \
         '  nats_siem_password:' '    file: ./secrets/nats_siem_password' '  nats_metrics_password:' '    file: ./secrets/nats_metrics_password' \
         '  metricalerts_pg_password:' '    file: ./secrets/metricalerts_pg_password' '  metricalerts_clickhouse_password:' '    file: ./secrets/metricalerts_clickhouse_password' \
-        '  detection_pg_password:' '    file: ./secrets/detection_pg_password' '  nats_detection_password:' '    file: ./secrets/nats_detection_password')"
+        '  detection_pg_password:' '    file: ./secrets/detection_pg_password' '  nats_detection_password:' '    file: ./secrets/nats_detection_password' '  nats_init_password:' '    file: ./secrets/nats_init_password')"
     [[ "$(sed -n '/^volumes:$/,$p' "$COMPOSE_FILE")" == "$expected" && "$(count_lines '^ *name:')" -eq 1 && "$(count_lines '^name: ostyr$')" -eq 1 ]]
 }
 
@@ -827,7 +860,7 @@ expect "the NATS user gateway publishes events.* only and subscribes to its own 
     grep -qF 'permissions: { publish: { allow: ["events.*"] }, subscribe: { allow: ["_INBOX_gateway.>"] } }' "$COMPOSE_DIR/init.sh"
 expect "the gateway certificate names DNS:gateway only" grep -qF 'make_leaf gateway_tls ostyr-gateway DNS:gateway "$scratch"' "$CH_INIT_FILE"
 expect "init.sh refuses every compose service name as the public host name" \
-    grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection)' "$CH_INIT_FILE"
+    grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit)' "$CH_INIT_FILE"
 expect "init.sh lists exactly the services of compose.yaml" init_lists_compose_services
 expect "init.sh warns by name about a gateway certificate with more names, and changes no file" init_warnings_behave
 expect "init.sh warns by name about a gateway certificate with more names" init_warns_on_old_files
@@ -835,6 +868,10 @@ expect "the siem service is hardened, runs as 65529 and holds only the CA and it
 expect "the metrics service is hardened, runs as 65528 and holds only the CA and its two passwords" metrics_is_hardened
 expect "the metricalerts service is hardened, runs as 65527 and holds only the CA and its two password copies" metricalerts_is_hardened
 expect "the detection service is hardened, runs as 65526 and holds only the CA, its password copy and its NATS password" detection_is_hardened
+expect "the natsinit service is hardened, runs as 65525 and holds only the CA and its admin password copy" natsinit_is_hardened
+expect "siem, metrics, detection and gateway start only after natsinit completed successfully" services_wait_for_natsinit
+expect "the natsinit script reads the password from the secret file, never changes or deletes, and compares every field" natsinit_script_is_pinned
+expect "init.sh makes the natsinit password copy for 65525" init_makes_the_natsinit_secret
 expect "the detection settings file names only its own secrets and state directory" detection_file_uses_only_its_secrets
 expect "the detection settings file names its own NATS user, durable and the postgres sink" detection_file_uses_its_own_nats_user
 expect "the detection mapping is a byte copy of the ECS mapping and the rules hold the correlation" detection_mapping_is_the_ecs_mapping

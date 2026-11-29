@@ -104,6 +104,21 @@ services:
     secrets: [nats_conf, nats_server_key, nats_server_cert]
     volumes:
       - natsdata:/data
+  natsinit:
+    image: natsio/nats-box:0.19.7@sha256:ffce8bd103383f179f8c7f11cf645726acf5d17280706c530c3b342dbe16334c
+    read_only: true
+    user: 65525:65525
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["/bin/sh", "/etc/ostyr-nats/init.sh"]
+    depends_on:
+      nats:
+        condition: service_started
+    secrets: [pg_ca, nats_init_password]
+    volumes:
+      - ./config/nats-init.sh:/etc/ostyr-nats/init.sh:ro
+    tmpfs:
+      - /tmp
   gateway:
     image: ostyr-platform:local
     pull_policy: never
@@ -118,7 +133,8 @@ services:
     sysctls:
       - net.ipv4.ip_forward=0
     depends_on:
-      - nats
+      natsinit:
+        condition: service_completed_successfully
     secrets: [pg_ca, gateway_tls_key, gateway_tls_cert, agent_ca, nats_gateway_password]
     volumes:
       - ./config:/etc/ostyr:ro
@@ -200,8 +216,8 @@ services:
     security_opt: ["no-new-privileges:true"]
     command: ["/usr/local/bin/ostyr-siem-ingest", "/etc/ostyr/siem-ingest.yaml"]
     depends_on:
-      nats:
-        condition: service_started
+      natsinit:
+        condition: service_completed_successfully
       clickhouse:
         condition: service_healthy
     secrets: [pg_ca, clickhouse_ingest_password, nats_siem_password]
@@ -218,8 +234,8 @@ services:
     security_opt: ["no-new-privileges:true"]
     command: ["/usr/local/bin/ostyr-metrics-ingest", "/etc/ostyr/metrics-ingest.yaml"]
     depends_on:
-      nats:
-        condition: service_started
+      natsinit:
+        condition: service_completed_successfully
       clickhouse:
         condition: service_healthy
     secrets: [pg_ca, clickhouse_metrics_password, nats_metrics_password]
@@ -256,8 +272,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      nats:
-        condition: service_started
+      natsinit:
+        condition: service_completed_successfully
     secrets: [pg_ca, detection_pg_password, nats_detection_password]
     volumes:
       - ./config:/etc/ostyr:ro
@@ -348,3 +364,5 @@ secrets:
     file: ./secrets/detection_pg_password
   nats_detection_password:
     file: ./secrets/nats_detection_password
+  nats_init_password:
+    file: ./secrets/nats_init_password
