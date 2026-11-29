@@ -3,7 +3,7 @@ use crate::assets::{id_segment, ID_ENCODE_SET};
 use crate::cases::format_time;
 use crate::error::CliError;
 use crate::model::{Context, PostureFinding, PostureReply, PostureRun, Report};
-use crate::reports::{fetch, parse_reply, shown};
+use crate::reports::{fetch, parse_reply, shown, shown_if};
 use crate::vulns::{decode_cursor, next_cursor_line};
 use percent_encoding::utf8_percent_encode;
 
@@ -15,6 +15,9 @@ pub const FINDINGS_SUFFIX: &str = "findings";
 
 
 pub const DEFAULT_LIMIT: u32 = 50;
+
+
+pub const UNUSABLE_ACCOUNT: &str = "<unusable account>";
 
 
 pub const MAX_ACCOUNT_BYTES: usize = 256;
@@ -146,7 +149,7 @@ pub fn finding_row(finding: &PostureFinding) -> String {
         shown(&finding.status),
         shown(&finding.check_id),
         shown(&finding.provider),
-        shown(&finding.account),
+        shown_if(&finding.account, valid_account, UNUSABLE_ACCOUNT),
         shown(&finding.region),
         shown(&finding.resource_type),
         shown(&finding.resource_uid),
