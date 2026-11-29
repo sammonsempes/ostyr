@@ -190,8 +190,11 @@ fn bad_value_names() -> Vec<(&'static str, Vec<u16>)> {
     vec![
         ("first", [0].into_iter().chain(units("Rules")).collect()),
         ("middle", units("Rules").into_iter().chain([0]).chain(units("hidden")).collect()),
-        ("last", units("Rules").into_iter().chain([0]).collect()),
-        ("allnul", vec![0, 0, 0]),
+        (
+            "nulthentext",
+            units("Rules").into_iter().chain([0]).chain(units("x")).chain([0]).collect(),
+        ),
+        ("doublenul", units("Rules").into_iter().chain([0, 0]).chain(units("x")).collect()),
         ("surrogate", units("Ru").into_iter().chain([HIGH_SURROGATE]).chain(units("les")).collect()),
     ]
 }
