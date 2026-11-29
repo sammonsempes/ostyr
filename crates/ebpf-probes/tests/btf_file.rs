@@ -887,3 +887,25 @@ fn an_anonymous_holder_inside_a_flagged_struct_is_read_from_the_flagged_offset()
     assert_eq!(find_file_offsets(&build(&defs)), Ok(EXPECTED));
     Ok(())
 }
+
+
+const MIB: u32 = 1 << 20;
+
+
+const BIG_FILE_SIZE: u32 = 4 * MIB;
+
+
+const BIG_HOLDER_SIZE: u32 = 3 * MIB;
+
+
+#[test]
+fn a_flagged_holder_in_an_unflagged_struct_is_read_by_the_holders_own_flag() -> Result<(), Box<dyn Error>> {
+    let mut defs = move_path_into(
+        holder(true, BIG_HOLDER_SIZE, vec![member("f_path", PATH_ID, ONE_BIT << BITFIELD_SHIFT)]),
+        at(EXPECTED.file_path),
+    )?;
+    def_mut(&mut defs, "file")?.size = BIG_FILE_SIZE;
+    defs.last_mut().ok_or("no holder")?.flagged = true;
+    assert_eq!(failure(find_file_offsets(&build(&defs)))?, FILE_F_PATH.bad);
+    Ok(())
+}

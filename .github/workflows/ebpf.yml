@@ -59,4 +59,6 @@ jobs:
       - name: Run the live tests as root, failing when they cannot run
         run: sudo env "PATH=$PATH" "HOME=$HOME" cargo test --locked -p ebpf-probes --features ebpf-live-test --test live_exec -- --test-threads=1
       - name: Prove the file probe fires on the runner kernel, failing when no record arrives
-        run: sudo env "PATH=$PATH" "HOME=$HOME" cargo test --locked -p ebpf-probes --features ebpf-live-test --test live_file touch_and_tee_make_two_write_records_and_a_cat_makes_none -- --test-threads=1
+        run: |
+          sudo env "PATH=$PATH" "HOME=$HOME" cargo test --locked -p ebpf-probes --features ebpf-live-test --test live_file touch_and_tee_make_two_write_records_and_a_cat_makes_none -- --test-threads=1 | tee live_file.log
+          grep -q '^test result: ok. 1 passed;' live_file.log || { echo "::error::the firing test did not run exactly once (a renamed test matches none)"; exit 1; }

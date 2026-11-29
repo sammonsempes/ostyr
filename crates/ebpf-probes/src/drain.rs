@@ -1,9 +1,11 @@
 //! Decisions of one drain of the exec ring: decode, refuse, rate limit, count and report.
 
-use crate::limiter::{admit, take_dropped, Limiter, MAX_EXEC_EVENTS_PER_SECOND, MAX_FILE_EVENTS_PER_SECOND};
+use crate::fdinfo::FdinfoRead;
+use crate::limiter::{admit, take_dropped, Limiter, MAX_EXEC_EVENTS_PER_SECOND, MAX_FILE_EVENTS_PER_SECOND, NANOS_PER_SECOND};
 use crate::record::{decode_exec, decode_file, exec_time, file_time, ExecRecord, FileRecord};
 use crate::types::{DecodeFn, TimeFn};
 use std::fmt;
+use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -84,6 +86,45 @@ impl fmt::Display for KernelDropped {
 }
 
 
+pub const REASON_RECURSION_UNKNOWN: &str = "recursion_misses_unknown";
+
+
+pub const REASON_RECURSION_WENT_DOWN: &str = "recursion_counter_went_down";
+
+
+pub const REASON_RECURSION_UNSUPPORTED: &str = "recursion_misses_unsupported";
+
+
+pub const RECURSION_LOSS_SUFFIX: &str = "skipped by recursion (any mode)";
+
+
+pub const SECONDS_PER_MINUTE: u64 = 60;
+
+
+pub const UNKNOWN_LOG_INTERVAL_NS: u64 = SECONDS_PER_MINUTE * NANOS_PER_SECOND;
+
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecursionMisses {
+    Counted(u64),
+    Unknown,
+    CounterWentDown,
+    Unsupported,
+}
+
+
+impl fmt::Display for RecursionMisses {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RecursionMisses::Counted(count) => write!(formatter, "{count}"),
+            RecursionMisses::Unknown => write!(formatter, "{REASON_RECURSION_UNKNOWN}"),
+            RecursionMisses::CounterWentDown => write!(formatter, "{REASON_RECURSION_WENT_DOWN}"),
+            RecursionMisses::Unsupported => write!(formatter, "{REASON_RECURSION_UNSUPPORTED}"),
+        }
+    }
+}
+
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DrainReport {
     pub delivered: usize,
@@ -91,6 +132,7 @@ pub struct DrainReport {
     pub first_refused_len: Option<usize>,
     pub limited: u64,
     pub kernel_dropped: KernelDropped,
+    pub recursion_misses: RecursionMisses,
     pub more_pending: bool,
 }
 
@@ -146,28 +188,60 @@ pub fn kernel_dropped(baseline: &mut u64, current: Option<u64>) -> KernelDropped
 }
 
 
+/// Turns the program's `recursion_misses` into a delta against its own baseline (from 0): unreadable is `Unknown`, never 0; a lower value is `CounterWentDown` and becomes the baseline.
+pub fn recursion_delta(baseline: &mut u64, current: FdinfoRead) -> RecursionMisses {
+    match current {
+        FdinfoRead::Unknown => RecursionMisses::Unknown,
+        FdinfoRead::Unsupported => RecursionMisses::Unsupported,
+        FdinfoRead::Counted(value) if value < *baseline => {
+            *baseline = value;
+            RecursionMisses::CounterWentDown
+        }
+        FdinfoRead::Counted(value) => {
+            let delta = value.saturating_sub(*baseline);
+            *baseline = value;
+            RecursionMisses::Counted(delta)
+        }
+    }
+}
+
+
 /// Builds the report; `more_pending` is only information, the caller never polls again at once.
-pub fn report_of<Item>(batch: &Batch<Item>, max_records: usize, kernel: KernelDropped) -> DrainReport {
+pub fn report_of<Item>(batch: &Batch<Item>, max_records: usize, kernel: KernelDropped, recursion: RecursionMisses) -> DrainReport {
     DrainReport {
         delivered: batch.records.len(),
         refused: batch.refused,
         first_refused_len: batch.first_refused_len,
         limited: batch.limited,
         kernel_dropped: kernel,
+        recursion_misses: recursion,
         more_pending: batch.read >= max_records,
     }
 }
 
 
-/// One line of counts for the probe `name` when anything was lost, refused or unknown.
-pub fn warning_text(name: &str, report: &DrainReport) -> Option<String> {
+/// One line of counts for the probe `name` (its own events named `events`) when anything was lost or refused; an unreadable or unsupported recursion counter alone never makes it.
+pub fn warning_text(name: &str, events: &str, report: &DrainReport) -> Option<String> {
     let kernel_lost = report.kernel_dropped != KernelDropped::Counted(0);
-    let lossy = report.limited > 0 || report.refused > 0 || kernel_lost;
+    let recursion_lost = !matches!(
+        report.recursion_misses,
+        RecursionMisses::Counted(0) | RecursionMisses::Unknown | RecursionMisses::Unsupported
+    );
+    let lossy = report.limited > 0 || report.refused > 0 || kernel_lost || recursion_lost;
     let first_refused = report.first_refused_len.map_or_else(|| "none".to_string(), |length| length.to_string());
     lossy.then(|| {
         format!(
-            "{} drain lost events: delivered={} refused={} first_refused_len={} limited={} kernel_dropped={} more_pending={}",
-            name, report.delivered, report.refused, first_refused, report.limited, report.kernel_dropped, report.more_pending
+            "{} drain lost events: delivered={} refused={} first_refused_len={} limited={} kernel_dropped={} {} {}={} more_pending={}",
+            name,
+            report.delivered,
+            report.refused,
+            first_refused,
+            report.limited,
+            report.kernel_dropped,
+            events,
+            RECURSION_LOSS_SUFFIX,
+            report.recursion_misses,
+            report.more_pending
         )
     })
 }
@@ -193,10 +267,13 @@ pub fn finish_drain<Item>(
     max_records: usize,
     baseline: &mut u64,
     current: Option<u64>,
+    events: &str,
+    recursion: (&mut u64, FdinfoRead),
 ) -> (Drained<Item>, Option<String>) {
     let kernel = kernel_dropped(baseline, current);
-    let report = report_of(&batch, max_records, kernel);
-    let warning = warning_text(name, &report);
+    let missed = recursion_delta(recursion.0, recursion.1);
+    let report = report_of(&batch, max_records, kernel, missed);
+    let warning = warning_text(name, events, &report);
     (
         Drained {
             records: batch.records,
@@ -204,6 +281,66 @@ pub fn finish_drain<Item>(
         },
         warning,
     )
+}
+
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UnknownLog {
+    pub last_ns: Option<u64>,
+    pub total: u64,
+}
+
+
+/// A read result as a value and the `io::ErrorKind` of a failure, which is `Unknown`, never 0 and never the error text.
+pub fn classify_read(result: std::io::Result<FdinfoRead>) -> (FdinfoRead, Option<ErrorKind>) {
+    match result {
+        Ok(read) => (read, None),
+        Err(error) => (FdinfoRead::Unknown, Some(error.kind())),
+    }
+}
+
+
+/// The read of one drain: a probe flagged unsupported at load is `Unsupported` without reading; otherwise the read, where a line that vanished is `Unknown` (loud) and a failed read is `Unknown` with its `io::ErrorKind`, never silent and never logged here.
+pub fn drain_read(unsupported_at_load: bool, read: &mut dyn FnMut() -> std::io::Result<FdinfoRead>) -> (FdinfoRead, Option<ErrorKind>) {
+    if unsupported_at_load {
+        (FdinfoRead::Unsupported, None)
+    } else {
+        match classify_read(read()) {
+            (FdinfoRead::Unsupported, _) => (FdinfoRead::Unknown, None),
+            other => other,
+        }
+    }
+}
+
+
+/// The one line logged at load when the kernel reports no `recursion_misses` for the probe's program.
+pub fn unsupported_text(name: &str, events: &str) -> String {
+    format!("{name}: recursion misses not reported by this kernel, {events} {RECURSION_LOSS_SUFFIX} cannot be counted")
+}
+
+
+/// Counts an `Unknown` recursion read and returns the line to log at most once per minute of the injected monotonic clock, with the total so far.
+pub fn unknown_line(
+    log: &mut UnknownLog,
+    name: &str,
+    events: &str,
+    recursion: RecursionMisses,
+    cause: Option<ErrorKind>,
+    now_ns: u64,
+) -> Option<String> {
+    let unknown = recursion == RecursionMisses::Unknown;
+    log.total = log.total.saturating_add(u64::from(unknown));
+    let due = unknown && log.last_ns.is_none_or(|last| now_ns.saturating_sub(last) >= UNKNOWN_LOG_INTERVAL_NS);
+    if due {
+        log.last_ns = Some(now_ns);
+    }
+    let kind = cause.map_or_else(String::new, |found| format!(", read failed: {found:?}"));
+    due.then(|| {
+        format!(
+            "{name}: {events} {RECURSION_LOSS_SUFFIX} unreadable ({REASON_RECURSION_UNKNOWN}){kind}, unreadable reads so far {}",
+            log.total
+        )
+    })
 }
 
 

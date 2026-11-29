@@ -53,6 +53,7 @@ pub struct ProbeSpec {
     pub program: &'static str,
     pub ring: &'static str,
     pub drops: &'static str,
+    pub events: &'static str,
     pub attach: AttachKind,
 }
 
@@ -63,6 +64,7 @@ pub const EXEC_PROBE: ProbeSpec = ProbeSpec {
     program: PROGRAM_NAME,
     ring: RING_NAME,
     drops: DROPS_NAME,
+    events: "exec events",
     attach: AttachKind::TracePoint {
         category: "sched",
         name: PROGRAM_NAME,
@@ -76,6 +78,7 @@ pub const FILE_PROBE: ProbeSpec = ProbeSpec {
     program: FILE_PROGRAM_NAME,
     ring: FILE_RING_NAME,
     drops: FILE_DROPS_NAME,
+    events: "file opens",
     attach: AttachKind::FExit { function: FILE_FUNCTION },
 };
 

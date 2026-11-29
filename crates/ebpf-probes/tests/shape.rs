@@ -464,6 +464,7 @@ fn second_probe() -> ProbeSpec {
         program: SECOND_PROGRAM,
         ring: SECOND_RING,
         drops: SECOND_DROPS,
+        events: "second events",
         attach: AttachKind::TracePoint {
             category: "sched",
             name: SECOND_PROGRAM,
@@ -594,5 +595,13 @@ fn a_two_probe_object_is_judged_against_its_table() -> Result<(), Box<dyn Error>
         check_object_bytes_for(&elf_of(&wrong)?, &table),
         Err(ShapeError::WrongProgramType(SECOND_PROGRAM))
     );
+    Ok(())
+}
+
+
+#[test]
+fn each_probe_names_its_own_events() -> Result<(), Box<dyn Error>> {
+    assert_eq!(EXEC_PROBE.events, "exec events");
+    assert_eq!(FILE_PROBE.events, "file opens");
     Ok(())
 }

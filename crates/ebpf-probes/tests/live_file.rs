@@ -1,12 +1,13 @@
 #![cfg(feature = "ebpf-live-test")]
 
-use ebpf_probes::drain::{KernelDropped, MAX_DRAIN_PER_POLL};
+use ebpf_probes::drain::{KernelDropped, RecursionMisses, MAX_DRAIN_PER_POLL};
 use ebpf_probes::loader::{attach_probes, drain_exec, drain_probes, prepare_exec_probe_from_bytes, Probe, ProbeDrained};
 use ebpf_probes::object::{read_object, EXEC_OBJECT_PATH};
 use ebpf_probes::record::FileRecord;
 use ebpf_probes::shape::{EXEC_PROBE, FILE_PROBE};
 use std::error::Error;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -637,5 +638,201 @@ fn a_write_storm_leaves_a_kernel_drop_count_and_exec_records_keep_flowing() -> R
         "{:?}",
         file.report
     );
+    Ok(())
+}
+
+
+const CONTENDERS: &str = "8";
+
+
+const CONTENDER_OPENS: &str = "20000";
+
+
+const CONTENTION_POLLS: u32 = 2400;
+
+
+const CONTENTION_WAIT_MILLIS: u64 = 50;
+
+
+const CONTENTION_SCRIPT: &str = "import os,sys,threading\n\
+def work(i):\n for _ in range(int(sys.argv[3])): os.close(os.open(sys.argv[1]+'/f'+str(i), 0o101))\n\
+ts=[threading.Thread(target=work,args=(i,)) for i in range(int(sys.argv[2]))]\n\
+[t.start() for t in ts]\n[t.join() for t in ts]";
+
+
+fn file_recursion(loaded: &mut Probe) -> Option<RecursionMisses> {
+    drain_probes(loaded, MAX_DRAIN_PER_POLL)
+        .into_iter()
+        .find_map(|entry| match entry.drained {
+            ProbeDrained::File(drained) => Some(drained.report.recursion_misses),
+            ProbeDrained::Exec(_) => None,
+        })
+}
+
+
+fn bpftool_misses(id: u32) -> Result<Option<u64>, Box<dyn Error>> {
+    let shown = Command::new("bpftool")
+        .args(["prog", "show", "id", &id.to_string()])
+        .output()
+        .map(Some)
+        .or_else(|error| (error.kind() == std::io::ErrorKind::NotFound).then_some(None).ok_or(error))?;
+    let text = shown.map_or_else(
+        || "bpftool is not installed: the second fdinfo read stands in for it".to_string(),
+        |output| String::from_utf8_lossy(&output.stdout).to_string(),
+    );
+    writeln!(std::io::stdout(), "bpftool prog show id {id}: {text}")?;
+    let mut words = text.split_whitespace().skip_while(|word| *word != "recursion_misses");
+    words.next();
+    Ok(words.next().map(str::parse::<u64>).transpose()?)
+}
+
+
+struct Contenders(std::process::Child);
+
+
+impl Drop for Contenders {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.kill() {
+            tracing::debug!("contenders already gone: {error}");
+        }
+        if let Err(error) = self.0.wait() {
+            tracing::warn!("contenders not reaped: {error}");
+        }
+    }
+}
+
+
+fn file_handle(loaded: &Probe) -> Result<&ebpf_probes::loader::ProgramHandle, Box<dyn Error>> {
+    let state = loaded.states.iter().find(|state| state.spec.name == FILE_PROBE.name);
+    Ok(state.and_then(|found| found.handle.as_ref()).ok_or("no program handle")?)
+}
+
+
+fn fdinfo_counter(loaded: &Probe) -> Result<Option<u64>, Box<dyn Error>> {
+    let handle = file_handle(loaded)?;
+    let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", handle.fd.as_raw_fd()))?;
+    writeln!(std::io::stdout(), "fdinfo of program {}:\n{text}", handle.id)?;
+    let line = text.lines().find_map(|line| line.strip_prefix("recursion_misses:"));
+    Ok(line.map(|value| value.trim().parse::<u64>()).transpose()?)
+}
+
+
+#[test]
+fn the_reported_recursion_misses_equal_the_kernel_counter_under_pinned_contention() -> Result<(), Box<dyn Error>> {
+    let directory = scratch("recursion")?;
+    let mut loaded = probe()?;
+    let id = file_handle(&loaded)?.id;
+    let supported = fdinfo_counter(&loaded)?.is_some();
+    let mut child = Contenders(
+        Command::new("taskset")
+            .args(["-c", "0", "python3", "-I", "-c", CONTENTION_SCRIPT])
+            .arg(&directory)
+            .args([CONTENDERS, CONTENDER_OPENS])
+            .spawn()?,
+    );
+    let mut reports = Vec::new();
+    let finished = (0..CONTENTION_POLLS).find_map(|_| {
+        reports.push(file_recursion(&mut loaded));
+        std::thread::sleep(std::time::Duration::from_millis(CONTENTION_WAIT_MILLIS));
+        child.0.try_wait().ok().flatten()
+    });
+    reports.push(file_recursion(&mut loaded));
+    let status = finished.ok_or("the contenders did not finish")?;
+    assert!(status.success(), "{status:?}");
+    let counted: u64 = reports
+        .iter()
+        .map(|report| match report {
+            Some(RecursionMisses::Counted(count)) => *count,
+            _ => 0,
+        })
+        .sum();
+    let after = fdinfo_counter(&loaded)?;
+    let kernel = bpftool_misses(id)?.or(after);
+    writeln!(
+        std::io::stdout(),
+        "supported by fdinfo: {supported}, reported recursion misses {counted}, bpftool or fdinfo {kernel:?}, reports {} of which Unsupported {}",
+        reports.len(),
+        reports.iter().filter(|report| **report == Some(RecursionMisses::Unsupported)).count()
+    )?;
+    if supported {
+        assert!(
+            reports.iter().all(|report| matches!(report, Some(RecursionMisses::Counted(_)))),
+            "{reports:?}"
+        );
+        assert_eq!(counted, kernel.unwrap_or(0), "reported {counted}, kernel {kernel:?}");
+    } else {
+        assert!(reports.iter().all(|report| *report == Some(RecursionMisses::Unsupported)), "{reports:?}");
+        assert_eq!(after, None);
+    }
+    Ok(())
+}
+
+
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+
+impl Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().map_err(|_| std::io::Error::other("capture poisoned")).map(|mut held| {
+            held.extend_from_slice(bytes);
+            bytes.len()
+        })
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+
+static ANCHOR: std::sync::LazyLock<tracing::Dispatch> =
+    std::sync::LazyLock::new(|| tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
+
+
+const PROBES_LOADED: usize = 2;
+
+
+const LOSSLESS_POLLS: u32 = 240;
+
+
+const LOSSLESS_WAIT_MILLIS: u64 = 250;
+
+
+#[test]
+fn a_lossless_run_logs_no_drain_warning_and_a_missing_counter_is_named_once_at_load() -> Result<(), Box<dyn Error>> {
+    std::sync::LazyLock::force(&ANCHOR);
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let sink = captured.clone();
+            move || sink.clone()
+        })
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let (supported, load_lines, drain_lines) = tracing::subscriber::with_default(subscriber, || -> Result<_, Box<dyn Error>> {
+        let mut loaded = probe()?;
+        let supported = fdinfo_counter(&loaded)?.is_some();
+        let at_load = String::from_utf8_lossy(&captured.0.lock().map_err(|_| "poisoned")?).to_string();
+        (0..LOSSLESS_POLLS).try_for_each(|_| -> Result<(), Box<dyn Error>> {
+            drain_probes(&mut loaded, MAX_DRAIN_PER_POLL);
+            std::thread::sleep(std::time::Duration::from_millis(LOSSLESS_WAIT_MILLIS));
+            Ok(())
+        })?;
+        let all = String::from_utf8_lossy(&captured.0.lock().map_err(|_| "poisoned")?).to_string();
+        let load_lines = at_load.lines().filter(|line| line.contains("not reported by this kernel")).count();
+        let drain_lines = all
+            .lines()
+            .filter(|line| line.contains("drain lost events") || line.contains("unreadable"))
+            .count();
+        Ok((supported, load_lines, drain_lines))
+    })?;
+    writeln!(
+        std::io::stdout(),
+        "supported {supported}: load lines {load_lines}, drain warn lines in {LOSSLESS_POLLS} polls {drain_lines}"
+    )?;
+    assert_eq!(load_lines, if supported { 0 } else { PROBES_LOADED });
+    assert_eq!(drain_lines, 0);
     Ok(())
 }
