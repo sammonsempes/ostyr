@@ -14,6 +14,9 @@ mod pe_version;
 #[cfg(windows)]
 mod probes;
 #[cfg(windows)]
+mod service_native;
+mod service_plan;
+#[cfg(windows)]
 mod session;
 #[cfg(windows)]
 mod signature;

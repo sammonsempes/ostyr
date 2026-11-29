@@ -9,7 +9,7 @@ use alerts::store::{check_alert, MAX_ALERTS_PER_INSERT, MAX_CREATED_MICROS, MAX_
 use alerts::types::RowFuture;
 use cloud_cost::alerting::{
     alert_batches, budget_alerts, event_ids_of, insert_count, month_text, name_digest, severity_of_percent, store_budget_alerts, title_name,
-    to_alert, CUT_MARK, NAME_DIGEST_CHARS, RULE_ABNORMAL_DAY, RULE_THRESHOLD, TITLE_NAME_CHARS,
+    to_alert, StoredAlerts, CUT_MARK, NAME_DIGEST_CHARS, RULE_ABNORMAL_DAY, RULE_THRESHOLD, TITLE_NAME_CHARS,
 };
 use cloud_cost::model::{AlertKind, CostAlert, MonthKey};
 use core_pg::error::PgError;
@@ -52,6 +52,9 @@ const LONG_NAME_CHARS: usize = 200;
 
 
 const EXTRA_ALERTS: usize = 1;
+
+
+const THREE_BATCHES: usize = 3;
 
 
 const TWO: usize = 2;
@@ -234,7 +237,7 @@ fn answer(recorder: &Recorder, documents: &str) -> Result<Vec<Vec<String>>, PgEr
 }
 
 
-fn run_store(recorder: &Recorder, count: usize) -> Result<Result<usize, StoreError>, Box<dyn Error>> {
+fn run_store(recorder: &Recorder, count: usize) -> Result<StoredAlerts, Box<dyn Error>> {
     let many: Vec<_> = (0..count)
         .map(|index| Ok(to_alert(&threshold(TENANT, &format!("b{index}"), PERCENT_HALF, SPENT)?, &march(), NOW)))
         .collect::<Result<_, Box<dyn Error>>>()?;
@@ -253,9 +256,10 @@ fn the_store_gets_each_batch_in_order_and_stops_at_the_first_failure() -> TestRe
         sizes: Mutex::new(Vec::new()),
         fail_at: None,
     };
+    let done = run_store(&ok, MAX_ALERTS_PER_INSERT * TWO + EXTRA_ALERTS)?;
     assert_eq!(
-        run_store(&ok, MAX_ALERTS_PER_INSERT * TWO + EXTRA_ALERTS)?.map_err(|error| error.to_string()),
-        Ok(MAX_ALERTS_PER_INSERT * TWO + EXTRA_ALERTS)
+        (done.inserted, done.batches, done.failure.is_none()),
+        (MAX_ALERTS_PER_INSERT * TWO + EXTRA_ALERTS, THREE_BATCHES, true)
     );
     assert_eq!(
         ok.sizes.lock().map_err(|_poisoned| "poisoned")?.clone(),
@@ -266,13 +270,15 @@ fn the_store_gets_each_batch_in_order_and_stops_at_the_first_failure() -> TestRe
         fail_at: Some(TWO),
     };
     let outcome = run_store(&failing, MAX_ALERTS_PER_INSERT * TWO + EXTRA_ALERTS)?;
-    assert!(matches!(outcome, Err(StoreError::Pg(PgError::ClientDeadline { .. }))));
+    assert!(matches!(outcome.failure, Some(StoreError::Pg(PgError::ClientDeadline { .. }))));
+    assert_eq!((outcome.inserted, outcome.batches), (MAX_ALERTS_PER_INSERT, 1));
     assert_eq!(failing.sizes.lock().map_err(|_poisoned| "poisoned")?.len(), TWO);
     let none = Recorder {
         sizes: Mutex::new(Vec::new()),
         fail_at: None,
     };
-    assert_eq!(run_store(&none, 0)?.map_err(|error| error.to_string()), Ok(0));
+    let nothing = run_store(&none, 0)?;
+    assert_eq!((nothing.inserted, nothing.batches, nothing.failure.is_none()), (0, 0, true));
     assert!(none.sizes.lock().map_err(|_poisoned| "poisoned")?.is_empty());
     Ok(())
 }

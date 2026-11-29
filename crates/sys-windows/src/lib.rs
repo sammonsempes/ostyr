@@ -7,6 +7,8 @@ pub mod job_spawn;
 pub mod judge;
 pub mod native;
 pub mod pe_version;
+pub mod service_native;
+pub mod service_plan;
 pub mod session;
 pub mod signature;
 pub mod signer;

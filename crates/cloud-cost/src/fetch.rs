@@ -11,7 +11,6 @@ use crate::outcome::{load_error_class, refusal_wording};
 use crate::source::read_export;
 use core_config::secret_file::open_secret;
 use flate2::read::GzDecoder;
-use log::{info, warn};
 use rusty_s3::{Credentials, S3Action};
 use sha2::{Digest, Sha256};
 use siem_ingest::error::InsertClass;
@@ -19,6 +18,7 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::path::Path;
 use std::time::Duration;
+use tracing::{info, warn};
 
 
 pub const MAX_CREDENTIAL_BYTES: u64 = 1024;
