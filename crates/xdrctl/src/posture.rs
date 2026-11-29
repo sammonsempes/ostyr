@@ -5,7 +5,7 @@ use crate::error::CliError;
 use crate::model::{Context, PostureFinding, PostureReply, PostureRun, Report};
 use crate::reports::{fetch, parse_reply, shown};
 use crate::vulns::{decode_cursor, next_cursor_line};
-use percent_encoding::utf8_percent_encode;
+use percent_encoding::{percent_decode_str, utf8_percent_encode};
 
 
 pub const READ_PREFIX: &str = "/posture/accounts";
@@ -15,6 +15,9 @@ pub const FINDINGS_SUFFIX: &str = "findings";
 
 
 pub const DEFAULT_LIMIT: u32 = 50;
+
+
+pub const UNUSABLE_ACCOUNT: &str = "<unusable account>";
 
 
 pub const MAX_ACCOUNT_BYTES: usize = 256;
@@ -57,6 +60,22 @@ pub fn valid_reference(text: &str, max_bytes: usize) -> bool {
 
 pub fn valid_account(text: &str) -> bool {
     valid_reference(text, MAX_ACCOUNT_BYTES)
+}
+
+
+/// An account printed percent-encoded (shell-inert, pastes back into `posture findings`); one outside the grammar prints a fixed marker.
+pub fn account_text(account: &str) -> String {
+    if valid_account(account) {
+        utf8_percent_encode(account, ID_ENCODE_SET).to_string()
+    } else {
+        UNUSABLE_ACCOUNT.to_owned()
+    }
+}
+
+
+/// Decodes the printed form once; a stray `%` stays literal and fails the account grammar.
+pub fn decode_account(argument: &str) -> String {
+    percent_decode_str(argument).decode_utf8_lossy().into_owned()
 }
 
 
@@ -146,7 +165,7 @@ pub fn finding_row(finding: &PostureFinding) -> String {
         shown(&finding.status),
         shown(&finding.check_id),
         shown(&finding.provider),
-        shown(&finding.account),
+        account_text(&finding.account),
         shown(&finding.region),
         shown(&finding.resource_type),
         shown(&finding.resource_uid),
@@ -187,7 +206,8 @@ pub fn findings_text(reply: &PostureReply, limit: Option<u32>) -> String {
 
 pub fn posture_findings(ctx: &Context, account: &str, limit: Option<u32>, cursor: Option<&str>) -> Result<Report, CliError> {
     let wire_cursor = cursor.map(decode_cursor).transpose()?;
-    let path = findings_path(account, limit, wire_cursor.as_deref())?;
+    let decoded = decode_account(account);
+    let path = findings_path(&decoded, limit, wire_cursor.as_deref())?;
     let json = fetch(ctx, &path)?;
     let reply: PostureReply = parse_reply(&json)?;
     Ok(Report {

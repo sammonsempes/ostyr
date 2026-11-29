@@ -432,7 +432,7 @@ fn posture_rows_beyond_the_limit_are_cut_and_named() -> TestResult {
 fn hostile_text_is_escaped_in_both_outputs() -> TestResult {
     let long = "x".repeat(OVERSIZE);
     let hostile = format!("{HOSTILE_JSON}{long}");
-    let state = static_text(STATE.replace("web01", "web").replace("\"cis\"", &format!("\"{hostile}\"")));
+    let state = static_text(STATE.replace("web01", "web").replace("\"1.1\"", &format!("\"{hostile}\"")));
     let lease = static_text(LEASE.replace("laptop", &hostile));
     let finding = static_text(FINDING.replace("Public bucket", &hostile));
     let run_text = static_text(RUN.replace("run1", &hostile));
@@ -491,11 +491,11 @@ fn every_printed_field_is_escaped_in_text_and_json() -> TestResult {
     let lease_page = lease_list(LEASE, 0, false);
     let posture_page = posture_body(RUN, FINDING, 0, "null");
     let mut cases: Vec<(Vec<&str>, &'static str, String, &str)> = Vec::new();
-    for field in ["baseline", "control", "verdict", "first_failed", "last_seen"] {
+    for field in ["control", "verdict", "first_failed", "last_seen"] {
         cases.push((vec!["compliance", "list"], state_page, format!("/items/0/{field}"), field));
         cases.push((vec!["compliance", "show", "web01"], asset_page, format!("/items/0/{field}"), field));
     }
-    for field in ["address", "hostname", "action", "starts", "ends", "mac"] {
+    for field in ["hostname", "action", "starts", "ends"] {
         cases.push((
             vec!["dhcp", "at", "10.0.0.5", "--at", "5"],
             lease_page,
@@ -515,7 +515,6 @@ fn every_printed_field_is_escaped_in_text_and_json() -> TestResult {
         "status",
         "check_id",
         "provider",
-        "account",
         "region",
         "resource_type",
         "resource_uid",
@@ -563,11 +562,100 @@ fn a_hostile_asset_prints_a_fixed_marker_and_a_valid_one_round_trips() -> TestRe
     assert_eq!(urls, vec![url(&format!("/compliance/assets/{printed}"))]);
     let (_, raw_urls) = run(&["compliance", "show", tricky], STATUS_OK, asset_page)?;
     assert_eq!(raw_urls, urls);
-    for refused in ["a%", "a%2", "a%zz", "a%25", "a%2Fb%00", "a%20b", "a%27", "a%C3%A9", "%2Da", "a%FF"] {
+    for refused in [
+        "a%", "a%2", "a%zz", "a%25", "a%2541", "a%2Fb%00", "a%20b", "a%27", "a%C3%A9", "%2Da", "a%FF",
+    ] {
         let (outcome, seen) = run(&["compliance", "show", refused], STATUS_OK, asset_page)?;
         assert_eq!(outcome.code, FAILURE, "{refused}");
         assert!(seen.is_empty(), "{refused}");
     }
+    Ok(())
+}
+
+
+#[test]
+fn a_shell_active_account_prints_percent_encoded_and_round_trips() -> TestResult {
+    let page = posture_body(RUN, FINDING, 0, "null");
+    for (account, printed) in [
+        ("acct$(id)", "acct%24%28id%29"),
+        ("a*b#c", "a%2Ab%23c"),
+        ("arn:aws:iam::1:root", "arn%3Aaws%3Aiam%3A%3A1%3Aroot"),
+        ("plain-1.2_3", "plain-1.2_3"),
+    ] {
+        let (listed, _) = run(&["posture", "findings", "a"], STATUS_OK, with_field(page, "/items/0/account", account)?)?;
+        assert!(listed.out.contains(&format!("\t{printed}\t")), "{}", listed.out);
+        assert!(!listed.out.contains(['$', '(', ')', '*', '#']), "{}", listed.out);
+        let (_, urls) = run(&["posture", "findings", printed], STATUS_OK, page)?;
+        assert_eq!(urls, vec![url(&format!("/posture/accounts/{printed}/findings"))]);
+    }
+    for refused in ["a%2524", "a%", "a%zz", "a%27", "a%20b", "%2Da"] {
+        let (outcome, seen) = run(&["posture", "findings", refused], STATUS_OK, page)?;
+        assert_eq!(outcome.code, FAILURE, "{refused}");
+        assert!(seen.is_empty(), "{refused}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn baseline_address_mac_and_account_print_only_when_valid() -> TestResult {
+    let hostile = hostile_value();
+    let state_page = static_text(format!("{{\"items\":[{STATE}],\"skipped\":0,\"next_cursor\":null}}"));
+    let lease_page = lease_list(LEASE, 0, false);
+    let posture_page = posture_body(RUN, FINDING, 0, "null");
+    let state_words = vec!["compliance", "list"];
+    let lease_words = vec!["dhcp", "at", "10.0.0.5", "--at", "5"];
+    let posture_words = vec!["posture", "findings", "a"];
+    let fields = [
+        (
+            &state_words,
+            state_page,
+            "/items/0/baseline",
+            "<unusable baseline>",
+            "cis",
+            vec!["cis%2541", "a b"],
+        ),
+        (
+            &lease_words,
+            lease_page,
+            "/intervals/0/address",
+            "<unusable address>",
+            "10.0.0.5",
+            vec!["10.0.0.05", "x';id;'", "::ffff:1.2.3.4 ", "0:0::1", "::FFFF:1.2.3.4", "2001:DB8::1"],
+        ),
+        (
+            &lease_words,
+            lease_page,
+            "/intervals/0/mac",
+            "<unusable mac>",
+            "AA-BB-CC-DD-EE-FF",
+            vec!["aa:bb:cc:dd:ee:ff", "x';id;'"],
+        ),
+        (
+            &posture_words,
+            posture_page,
+            "/items/0/account",
+            "<unusable account>",
+            "123",
+            vec!["a b", "x';id;'", "-x"],
+        ),
+    ];
+    for (words, base, pointer, marker, good, bad) in fields {
+        let (valid, _) = run(words, STATUS_OK, with_field(base, pointer, good)?)?;
+        assert!(valid.out.contains(good) && !valid.out.contains(marker), "{pointer} {}", valid.out);
+        let hostile_list = [bad, vec![hostile.as_str()]].concat();
+        for value in hostile_list {
+            let (listed, _) = run(words, STATUS_OK, with_field(base, pointer, value)?)?;
+            assert!(listed.out.contains(marker), "{pointer} {value:?} {}", listed.out);
+            assert!(!listed.out.contains(['\u{1b}', '\u{202e}', '\u{3164}', '\'', ';']), "{pointer}");
+        }
+    }
+    let (single, _) = run(
+        &["compliance", "list"],
+        STATUS_OK,
+        with_field(state_page, "/items/0/baseline", "cis%2541")?,
+    )?;
+    assert!(single.out.contains("<unusable baseline>"));
     Ok(())
 }
 
