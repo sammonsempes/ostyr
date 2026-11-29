@@ -256,6 +256,15 @@ fn frame_with(key: &str, value: Value) -> Result<Vec<u8>, serde_json::Error> {
 }
 
 
+fn record_without_request_id() -> Value {
+    let mut record = record_value();
+    if let Some(map) = record.as_object_mut() {
+        map.remove("request_id");
+    }
+    record
+}
+
+
 fn frame_without(key: &str) -> Result<Vec<u8>, serde_json::Error> {
     let mut frame = frame_value();
     if let Some(map) = frame.as_object_mut() {
@@ -305,6 +314,14 @@ fn v1_v2c_and_inform_datagrams_reach_the_agent_spool_as_trap_events() -> TestRes
         .iter()
         .all(|line| line.pointer("/event/dataset") == Some(&json!("collector.snmp_trap"))));
     assert!(lines.iter().all(|line| line.pointer("/source/ip") == Some(&json!("192.0.2.10"))));
+    Ok(())
+}
+
+
+#[test]
+fn a_frame_without_request_id_still_decodes_as_version_one() -> TestResult {
+    let (_source, record) = decode_trap_frame(&frame_bytes(&with_key(frame_value(), "record", record_without_request_id()))?)?;
+    assert_eq!(record.request_id, None);
     Ok(())
 }
 

@@ -68,6 +68,9 @@ const PENDING_POLLS: usize = 1000;
 const TEN_BYTES: u64 = 10;
 
 
+const LISTING_ATTEMPTS: usize = 50;
+
+
 const HANG_GUARD: Duration = Duration::from_secs(20);
 
 
@@ -166,14 +169,38 @@ fn an_unreadable_inode_is_named() -> TestResult {
 }
 
 
+fn listed(socket: &UdpSocket) -> Result<SocketDrops, DropsUnavailable> {
+    let first = socket_drops(socket);
+    (1..LISTING_ATTEMPTS).fold(first, |last, _attempt| match last {
+        Err(DropsUnavailable::NotListed) => {
+            thread::yield_now();
+            socket_drops(socket)
+        }
+        settled => settled,
+    })
+}
+
+
+fn pending_listed(socket: &UdpSocket) -> Result<u64, DropsUnavailable> {
+    let first = socket_pending(socket);
+    (1..LISTING_ATTEMPTS).fold(first, |last, _attempt| match last {
+        Err(DropsUnavailable::NotListed) => {
+            thread::yield_now();
+            socket_pending(socket)
+        }
+        settled => settled,
+    })
+}
+
+
 #[test]
 fn the_real_socket_is_found_by_its_own_inode_in_the_kernel_table() -> TestResult {
     let socket = socket()?;
     assert!(socket_inode(&socket)? > 0);
-    let found = socket_drops(&socket)?;
+    let found = listed(&socket)?;
     assert_eq!(found.inode, socket_inode(&socket)?);
     let v6 = UdpSocket::bind("[::1]:0").map_err(|error| format!("this test needs the IPv6 loopback ::1 on the runner: {error}"))?;
-    assert_eq!(socket_drops(&v6)?.inode, socket_inode(&v6)?);
+    assert_eq!(listed(&v6)?.inode, socket_inode(&v6)?);
     Ok(())
 }
 
@@ -342,7 +369,7 @@ fn an_unreadable_inode_fails_the_pending_read_by_name() -> TestResult {
 #[test]
 fn the_pending_bytes_of_a_real_socket_follow_what_is_queued() -> TestResult {
     let bound = bound_on("127.0.0.1:0")?;
-    assert_eq!(socket_pending(&bound.socket)?, 0);
+    assert_eq!(pending_listed(&bound.socket)?, 0);
     let sender = UdpSocket::bind("127.0.0.1:0")?;
     sender.send_to(b"0123456789", bound.socket.local_addr()?)?;
     let queued = (0..PENDING_POLLS).find_map(|_| socket_pending(&bound.socket).ok().filter(|bytes| *bytes > 0));
