@@ -4,6 +4,7 @@ use crate::fingerprint::fingerprint;
 use crate::model::Severity as RuleSeverity;
 use crate::token::{is_token, shown};
 use crate::types::{Labels, Timestamp};
+use alerts::entity::{entity_text, EntityText, ENTITY_CUT_OPEN};
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use alerts::model::{Alert, Severity};
@@ -32,6 +33,21 @@ pub const MAX_FIRING_LABELS: usize = 1000;
 
 
 pub const MICROS_PER_SECOND: u64 = 1_000_000;
+
+
+pub const REFUSED_TOO_LONG: &str = "too_long";
+
+
+/// The shared entity text of the asset label, `Absent` when the firing has none.
+pub fn asset_entity(firing: &Firing) -> EntityText {
+    firing.labels.get(ASSET_LABEL).map_or(EntityText::Absent, |asset| entity_text(asset))
+}
+
+
+/// True when the firing carries an asset label over the entity source bound.
+pub fn host_refused(firing: &Firing) -> bool {
+    asset_entity(firing) == EntityText::TooLong
+}
 
 
 /// One firing period of a rule on one series; `since` is the breach start in seconds.
@@ -98,6 +114,13 @@ pub fn alert_of(scope: &TenantScope, firing: &Firing, now: Timestamp) -> Option<
         format!("series:{}", fingerprint(&firing.rule_id, &pairs)),
         format!("since:{}", firing.since),
     ];
+    let entity = asset_entity(firing);
+    let host_cut = matches!(&entity, EntityText::Named(host) if host.contains(ENTITY_CUT_OPEN));
+    let host_refused = (entity == EntityText::TooLong).then_some(REFUSED_TOO_LONG);
+    let host_name = match entity {
+        EntityText::Named(host) => Some(host),
+        EntityText::Absent | EntityText::TooLong => None,
+    };
     let created_micros = now.saturating_mul(MICROS_PER_SECOND).min(MAX_CREATED_MICROS);
     (tenant_of(&firing.tenant) == tenant_of(scope) && is_valid(firing)).then(|| Alert {
         id: alert_id(&tenant, &rule_id, &event_ids),
@@ -107,13 +130,15 @@ pub fn alert_of(scope: &TenantScope, firing: &Firing, now: Timestamp) -> Option<
         severity: severity_of(firing.severity),
         event_time: firing.since.saturating_mul(MICROS_PER_SECOND).to_string(),
         created_micros,
-        host_name: firing.labels.get(ASSET_LABEL).map(|asset| shown(asset)),
+        host_name,
         user_name: None,
         event_ids,
         summary: summarise(&json!({
             "rule": firing.rule_id,
             "labels": firing.labels,
             "since": firing.since,
+            "host_cut": host_cut,
+            "host_refused": host_refused,
         })),
     })
 }
@@ -122,11 +147,15 @@ pub fn alert_of(scope: &TenantScope, firing: &Firing, now: Timestamp) -> Option<
 /// One alert per distinct firing of the tenant (sorted by id, duplicates merged); a firing of another tenant or outside the bounds is dropped and counted in a warning.
 pub fn firing_alerts(scope: &TenantScope, firings: &[Firing], now: Timestamp) -> Vec<Alert> {
     let own: Vec<&Firing> = firings.iter().filter(|firing| tenant_of(&firing.tenant) == tenant_of(scope)).collect();
+    let refused = own.iter().filter(|firing| host_refused(firing)).count();
     let foreign = firings.len().saturating_sub(own.len());
     let mut alerts: Vec<Alert> = own.into_iter().filter_map(|firing| alert_of(scope, firing, now)).collect();
     let rejected = firings.len().saturating_sub(foreign).saturating_sub(alerts.len());
     alerts.sort_by(|left, right| left.id.cmp(&right.id));
     alerts.dedup_by(|right, left| right.id == left.id);
+    if refused > 0 {
+        tracing::warn!(refused, "asset names over the entity source bound stored without a host");
+    }
     if rejected > 0 || foreign > 0 {
         tracing::warn!(rejected, foreign, "firings dropped: bad rule id or time, or another tenant");
     }
