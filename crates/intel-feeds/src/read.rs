@@ -1,3 +1,4 @@
+use crate::budget::rows_error;
 use crate::canon::canonicalise;
 use crate::config::{validate_clickhouse, ClickhouseConfig};
 use crate::error::{CanonError, EntryError};
@@ -35,6 +36,8 @@ pub enum ReadError {
     Body(#[source] io::Error),
     #[error("more than {0} rows: the list would be truncated")]
     TooManyRows(usize),
+    #[error("the scan or group cap of {0} rows was hit: the table holds more row versions than a read may scan")]
+    ScanCapHit(u64),
     #[error("reply larger than {0} bytes: the list would be truncated")]
     TooManyBytes(u64),
     #[error("the reply carries a ClickHouse exception line: the list would be truncated")]
@@ -350,7 +353,12 @@ pub fn request_rows(
 ) -> Result<Response<Body>, ReadError> {
     let params = row_params(config, now, max_rows);
     let response = send_statement(agent, config, password, statement, &params, remaining)?;
-    classify_reply(response.status(), exception_code(response.headers())).map_or(Ok(response), |class| Err(ReadError::Refused(class)))
+    let code = exception_code(response.headers());
+    if let Some(refused) = rows_error(code, max_rows) {
+        Err(refused)
+    } else {
+        classify_reply(response.status(), code).map_or(Ok(response), |class| Err(ReadError::Refused(class)))
+    }
 }
 
 

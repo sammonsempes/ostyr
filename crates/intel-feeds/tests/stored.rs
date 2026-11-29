@@ -118,6 +118,9 @@ const NOT_UTF8_LINE: [u8; 2] = [0xff, b'\n'];
 const CODE_ROWS: u32 = 396;
 
 
+const CODE_SCAN: u32 = 158;
+
+
 const OVERSHOOT: usize = 2;
 
 
@@ -920,5 +923,24 @@ fn the_read_row_may_carry_the_widest_feed_of_its_sources() -> TestResult {
     ];
     let stored = Stored::default();
     assert_eq!(ioc_bytes(&stored, &wide), row_bytes(&wide.value, "a-much-longer-feed-name", "version-2"));
+    Ok(())
+}
+
+
+#[test]
+fn a_scan_or_group_cap_hit_on_the_keys_is_exceeded_like_the_result_cap() -> TestResult {
+    let rig = rig()?;
+    let Ran { result, .. } = run(&rig, script(vec![(KEYS_AT, failing(Some(CODE_SCAN)))], usize::MAX))?;
+    let stored = result?;
+    assert!(stored.exceeded && stored.keys.is_empty());
+    assert!(matches!(
+        intel_feeds::budget::rows_error(Some(CODE_SCAN), 1),
+        Some(ReadError::ScanCapHit(intel_feeds::limits::MAX_SCAN_ROWS))
+    ));
+    assert!(matches!(
+        intel_feeds::budget::rows_error(Some(CODE_ROWS), 1),
+        Some(ReadError::TooManyRows(1))
+    ));
+    assert!(intel_feeds::budget::rows_error(Some(CODE_SCAN + 1), 1).is_none() && intel_feeds::budget::rows_error(None, 1).is_none());
     Ok(())
 }

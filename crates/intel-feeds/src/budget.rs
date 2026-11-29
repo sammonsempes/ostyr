@@ -1,7 +1,7 @@
 //! What the tenant's table already holds, read by the writer before a round so a round never takes the table past what the RPZ read can return.
 
 use crate::config::{validate_clickhouse, ClickhouseConfig};
-use crate::limits::{MAX_LOGGED_FEED_NAMES, MAX_READER_SKEW_SECONDS, MAX_READ_BYTES, MAX_READ_ROWS};
+use crate::limits::{MAX_LOGGED_FEED_NAMES, MAX_READER_SKEW_SECONDS, MAX_READ_BYTES, MAX_READ_ROWS, MAX_SCAN_ROWS};
 use crate::lines::numbered_lines;
 use crate::load::{agent_for, ensure_schema, LoadError};
 use crate::model::IocType;
@@ -18,6 +18,19 @@ use time::{Duration, OffsetDateTime};
 
 
 pub const CODE_RESULT_ROWS: u32 = 396;
+
+
+pub const CODE_ROWS_LIMIT: u32 = 158;
+
+
+/// The server stopped a read: 158 is the scan or group cap (`ScanCapHit`), 396 the result row cap (`TooManyRows`).
+pub fn rows_error(code: Option<u32>, max_rows: usize) -> Option<ReadError> {
+    match code {
+        Some(CODE_ROWS_LIMIT) => Some(ReadError::ScanCapHit(MAX_SCAN_ROWS)),
+        Some(CODE_RESULT_ROWS) => Some(ReadError::TooManyRows(max_rows)),
+        _ => None,
+    }
+}
 
 
 /// The tenant's live rows: the read-type keys (empty when `exceeded`), the count of every type, and the feeds holding the most.
@@ -70,8 +83,8 @@ pub fn fetch_lines(
     let params = row_params(config, now, max_rows);
     let response = send_statement(agent, config, password, statement, &params, remaining_of(config, elapsed)?)?;
     let code = exception_code(response.headers());
-    if code == Some(CODE_RESULT_ROWS) {
-        Err(ReadError::TooManyRows(max_rows))
+    if let Some(refused) = rows_error(code, max_rows) {
+        Err(refused)
     } else if let Some(class) = classify_reply(response.status(), code) {
         Err(ReadError::Refused(class))
     } else {
@@ -144,7 +157,7 @@ pub fn read_keys(
 ) -> Result<(BTreeSet<IocKey>, bool), ReadError> {
     let statement = keys_statement(&config.database, &config.table)?;
     match fetch_lines(agent, config, password, &statement, now, MAX_READ_ROWS, elapsed) {
-        Err(ReadError::TooManyRows(_) | ReadError::TooManyBytes(_)) => Ok((BTreeSet::new(), true)),
+        Err(ReadError::TooManyRows(_) | ReadError::ScanCapHit(_) | ReadError::TooManyBytes(_)) => Ok((BTreeSet::new(), true)),
         other => other
             .and_then(|lines| lines.iter().map(|line| key_row(line)).collect::<Result<BTreeSet<_>, _>>())
             .map(|keys| (keys, false)),
