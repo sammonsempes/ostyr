@@ -1,21 +1,22 @@
 use crate::api::{
-    cert_filter, checked_observable, get_alert, get_asset, get_attack, get_case, get_cert, get_dhcp, get_grc, get_grc_csv, get_oncall_alert,
-    get_posture, get_risk_entity, get_shell_session, get_state_asset, get_vuln_asset, list_alerts, list_assets, list_attack, list_case_links,
-    list_case_observables, list_cases, list_certs, list_findings, list_grc, list_groups, list_oncall, list_risk, list_shell_sessions, list_states,
-    list_vulns, login, logout, parse_dhcp_address, parse_dhcp_mac, parse_dhcp_time, parse_dhcp_window, post_alert_triage, post_case_action,
-    post_case_comment, post_case_link, post_case_observable, post_oncall_change, probe_dhcp, probe_posture, risk_kind, shell_open_filter,
-    valid_asset_cursor, valid_case_id, valid_cert_cursor, valid_cursor, valid_hunt_cursor, valid_id, valid_shell_cursor,
-    valid_shell_filter_requester, valid_shell_reference, valid_state_cursor, valid_state_id, valid_vuln_cursor, verdict_filter, MAX_COMMENT_CHARS,
-    MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS, RUN_CHANGED_KEY, SECONDS_PER_DAY, VERDICT_DEFAULT,
+    cert_filter, checked_observable, events_window, get_alert, get_asset, get_attack, get_case, get_cert, get_dhcp, get_grc, get_grc_csv,
+    get_oncall_alert, get_posture, get_risk_entity, get_shell_session, get_state_asset, get_vuln_asset, list_alerts, list_assets, list_attack,
+    list_case_links, list_case_observables, list_cases, list_certs, list_events, list_findings, list_grc, list_groups, list_oncall, list_risk,
+    list_shell_sessions, list_states, list_vulns, login, logout, parse_dhcp_address, parse_dhcp_mac, parse_dhcp_time, parse_dhcp_window,
+    post_alert_triage, post_case_action, post_case_comment, post_case_link, post_case_observable, post_oncall_change, probe_dhcp, probe_posture,
+    risk_kind, shell_open_filter, valid_asset_cursor, valid_case_id, valid_cert_cursor, valid_cursor, valid_events_cursor, valid_events_host,
+    valid_hunt_cursor, valid_id, valid_shell_cursor, valid_shell_filter_requester, valid_shell_reference, valid_state_cursor, valid_state_id,
+    valid_vuln_cursor, verdict_filter, DEFAULT_EVENTS_WINDOW, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS,
+    RUN_CHANGED_KEY, SECONDS_PER_DAY, VERDICT_DEFAULT,
 };
 use crate::error::{ApiFailure, FormRefusal, SessionError};
 use crate::model::{
-    ApiClient, CaseDetailView, CommentView, DhcpQuery, Language, LinksPanel, ObservablesPanel, OncallAction, Opened, Principal, ShellQuery,
-    WebLimits, WebState,
+    ApiClient, CaseDetailView, CommentView, DhcpQuery, EventsQuery, Language, LinksPanel, ObservablesPanel, OncallAction, Opened, Principal,
+    ShellQuery, WebLimits, WebState,
 };
 use crate::pages::{
     alert_page, alerts_page, asset_page, assets_page, attack_page, attack_report_page, case_page, case_page_all, case_page_full, case_page_with,
-    cases_page, cert_page, certs_page, comment_unloaded_page, compliance_asset_page, compliance_page, dhcp_page, error_page, grc_page,
+    cases_page, cert_page, certs_page, comment_unloaded_page, compliance_asset_page, compliance_page, dhcp_page, error_page, events_page, grc_page,
     grc_report_page, groups_page, groups_too_large_page, hunts_page, login_page, oncall_alert_page, oncall_page, posture_changed_page,
     posture_form_page, posture_page, posture_too_large_page, risk_entity_page, risk_page, shell_detail_page, shell_page, vuln_asset_page, vulns_page,
     STYLESHEET,
@@ -211,6 +212,7 @@ pub fn failure_class(failure: &ApiFailure) -> &'static str {
         ApiFailure::Handshake(_) => "handshake",
         ApiFailure::Conflict(_) => "conflict",
         ApiFailure::Unreadable => "unreadable",
+        ApiFailure::ReadLimit => "read_limit",
         ApiFailure::Status(_) => "status",
         ApiFailure::TooLarge => "too_large",
         ApiFailure::Malformed(_) => "malformed",
@@ -230,6 +232,7 @@ pub fn api_refusal(language: Language, csrf: Option<&str>, failure: &ApiFailure)
         ApiFailure::BadRequest => refusal(language, csrf, StatusCode::BAD_REQUEST, "error_bad_request"),
         ApiFailure::Conflict(key) => refusal(language, csrf, StatusCode::CONFLICT, key),
         ApiFailure::Unreadable => refusal(language, csrf, StatusCode::UNPROCESSABLE_ENTITY, "oncall_unreadable"),
+        ApiFailure::ReadLimit => refusal(language, csrf, StatusCode::UNPROCESSABLE_ENTITY, "error_read_limit"),
         ApiFailure::Unavailable(_)
         | ApiFailure::Handshake(_)
         | ApiFailure::Status(_)
@@ -806,6 +809,50 @@ pub fn parse_hunt_cursor(query: &BTreeMap<String, String>) -> Result<Option<&str
                 .ok_or(FormRefusal::Malformed)
         })
         .transpose()
+}
+
+
+/// The events query the browser asked for: `window` (default `1h`), `host` (empty is no filter) and `cursor`, nothing else is read.
+pub fn parse_events_query(query: &BTreeMap<String, String>) -> Result<EventsQuery, FormRefusal> {
+    let window = query
+        .get("window")
+        .map_or(Some(DEFAULT_EVENTS_WINDOW), |text| events_window(text))
+        .ok_or(FormRefusal::Malformed)?;
+    let cursor = query
+        .get("cursor")
+        .map(|text| valid_events_cursor(text).then(|| text.clone()).ok_or(FormRefusal::Malformed))
+        .transpose()?;
+    Ok(EventsQuery {
+        window,
+        host: shell_filter(query, "host", valid_events_host)?,
+        cursor,
+    })
+}
+
+
+pub async fn show_events_page(state: &WebState, source: IpAddr, headers: &HeaderMap, query: &BTreeMap<String, String>) -> Result<Response, Refused> {
+    let language = language_of(headers);
+    let principal = current_principal(state, headers)?;
+    let checked = parse_events_query(query).map_err(|reason| Box::new(form_refusal(language, reason)))?;
+    let client = state.api.load_full();
+    let page = list_events(&client, source, &principal.token, &checked)
+        .await
+        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
+    Ok(html_response(
+        StatusCode::OK,
+        &events_page(language, &principal.csrf, &page, &checked),
+        &[],
+    ))
+}
+
+
+pub async fn show_events(
+    State(state): State<SharedWeb>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    merge(show_events_page(&state, peer.ip(), &headers, &query).await)
 }
 
 
@@ -1518,6 +1565,7 @@ pub fn build_router(state: SharedWeb) -> Router {
         .route("/certificates/{fingerprint}", get(show_cert))
         .route("/alert-groups", get(show_groups))
         .route("/hunts", get(show_hunts))
+        .route("/events", get(show_events))
         .route("/compliance", get(show_compliance))
         .route("/compliance/{asset}", get(show_compliance_asset))
         .route("/dhcp", get(show_dhcp))

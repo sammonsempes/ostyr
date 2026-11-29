@@ -91,6 +91,7 @@ pub struct StubState {
     pub risk_paths: Mutex<Vec<String>>,
     pub cert_paths: Mutex<Vec<String>>,
     pub hunt_paths: Mutex<Vec<String>>,
+    pub events_paths: Mutex<Vec<String>>,
     pub state_paths: Mutex<Vec<String>>,
     pub vuln_paths: Mutex<Vec<String>>,
     pub dhcp_paths: Mutex<Vec<String>>,
@@ -1169,6 +1170,179 @@ pub async fn group_list_handler(State(state): State<Arc<StubState>>, headers: He
 }
 
 
+pub const EVENTS_NEXT_CURSOR: &str = "1771996400000.1772000000123.1";
+
+
+pub const EVENTS_FROM_MS: i64 = 1_771_996_400_000;
+
+
+pub const EVENTS_BEFORE_MS: i64 = 1_772_000_000_123;
+
+
+pub struct EventFields<'a> {
+    pub host: &'a str,
+    pub host_omitted: u64,
+    pub kind: &'a str,
+    pub category: Vec<&'a str>,
+    pub category_omitted: u64,
+    pub category_cut: u64,
+    pub action: &'a str,
+    pub user: &'a str,
+    pub port: u16,
+}
+
+
+pub fn event_fields() -> EventFields<'static> {
+    EventFields {
+        host: "srv-1",
+        host_omitted: 0,
+        kind: "event",
+        category: vec!["authentication", "network"],
+        category_omitted: 0,
+        category_cut: 0,
+        action: "logon",
+        user: "alice",
+        port: EVENTS_PORT,
+    }
+}
+
+
+pub fn event_item(time_ms: i64, fields: &EventFields<'_>) -> Value {
+    json!({
+        "time_ms": time_ms, "host": fields.host, "host_omitted": fields.host_omitted, "kind": fields.kind, "kind_omitted": 0,
+        "category": fields.category, "category_omitted": fields.category_omitted, "category_cut": fields.category_cut,
+        "action": fields.action, "action_omitted": 0, "outcome": "success", "outcome_omitted": 0, "dataset": "auth.log", "dataset_omitted": 0,
+        "user": fields.user, "user_omitted": 0, "source_ip": "10.0.0.1", "source_ip_omitted": 0,
+        "destination_ip": "10.0.0.2", "destination_ip_omitted": 0, "destination_port": fields.port, "process": "sshd", "process_omitted": 0
+    })
+}
+
+
+pub fn events_reply(items: Vec<Value>, next: Option<&str>, tie_overflow: bool) -> Value {
+    json!({"items": items, "next_cursor": next, "tie_overflow": tie_overflow, "from_ms": EVENTS_FROM_MS, "before_ms": EVENTS_BEFORE_MS})
+}
+
+
+pub const EVENTS_HOSTILE_HOST: &str = "evil\u{1b}[31m";
+
+
+pub const EVENTS_HOSTILE_OMITTED: u64 = 9_872;
+
+
+pub fn events_hostile_items() -> Vec<Value> {
+    let long_host = "h".repeat(EVENTS_HOST_CUT);
+    vec![
+        event_item(
+            EVENTS_BEFORE_MS,
+            &EventFields {
+                host: EVENTS_HOSTILE_HOST,
+                kind: "<script>alert(1)</script>",
+                action: "run\u{202e}txt",
+                user: "adm\u{3164}in",
+                ..event_fields()
+            },
+        ),
+        event_item(
+            EVENTS_BEFORE_MS - 1,
+            &EventFields {
+                host: &long_host,
+                host_omitted: EVENTS_HOSTILE_OMITTED,
+                category: vec!["a", "b", "c", "d", "e", "f", "g", "h"],
+                category_omitted: 1,
+                category_cut: EVENTS_CATEGORY_CUT,
+                port: 0,
+                user: "",
+                ..event_fields()
+            },
+        ),
+        event_item(
+            i64::MAX,
+            &EventFields {
+                category: vec![],
+                ..event_fields()
+            },
+        ),
+    ]
+}
+
+
+pub async fn events_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
+    note_forwarded(&state, &headers);
+    state.events_paths.lock().unwrap_or_else(PoisonError::into_inner).push(uri.to_string());
+    if authorised(&headers) {
+        match mode_of(&state) {
+            Mode::Status(status) => error_reply(status),
+            Mode::UnreadableAlert => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error": {"code": "read_limit", "message": LEAK, "kind": "rows"}})),
+            )
+                .into_response(),
+            Mode::Oversize => "x".repeat(OVERSIZE_BYTES).into_response(),
+            Mode::TooMany => Json(events_reply(
+                (0..=EVENTS_PAGE_ITEMS).map(|_| event_item(EVENTS_BEFORE_MS, &event_fields())).collect(),
+                None,
+                false,
+            ))
+            .into_response(),
+            Mode::PostureWorst => Json(events_reply(
+                vec![event_item(
+                    EVENTS_BEFORE_MS,
+                    &EventFields {
+                        category: vec!["a"; EVENTS_NINE],
+                        ..event_fields()
+                    },
+                )],
+                None,
+                false,
+            ))
+            .into_response(),
+            Mode::BadCursor => Json(events_reply(vec![], Some("1.2.3x"), false)).into_response(),
+            Mode::Hostile => Json(events_reply(events_hostile_items(), None, false)).into_response(),
+            Mode::Chunked => Json(events_reply(vec![], None, false)).into_response(),
+            Mode::BadId => Json(events_reply(
+                vec![event_item(EVENTS_BEFORE_MS, &event_fields())],
+                Some(EVENTS_NEXT_CURSOR),
+                true,
+            ))
+            .into_response(),
+            _ => Json(events_reply(
+                vec![
+                    event_item(EVENTS_BEFORE_MS, &event_fields()),
+                    event_item(
+                        EVENTS_BEFORE_MS - 1,
+                        &EventFields {
+                            host: "srv-2",
+                            user: "bob",
+                            ..event_fields()
+                        },
+                    ),
+                ],
+                Some(EVENTS_NEXT_CURSOR),
+                false,
+            ))
+            .into_response(),
+        }
+    } else {
+        error_reply(StatusCode::UNAUTHORIZED)
+    }
+}
+
+
+pub const EVENTS_PAGE_ITEMS: usize = 50;
+
+
+pub const EVENTS_PORT: u16 = 443;
+
+
+pub const EVENTS_HOST_CUT: usize = 128;
+
+
+pub const EVENTS_CATEGORY_CUT: u64 = 2;
+
+
+pub const EVENTS_NINE: usize = 9;
+
+
 pub async fn hunt_list_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
     note_forwarded(&state, &headers);
     state.hunt_paths.lock().unwrap_or_else(PoisonError::into_inner).push(uri.to_string());
@@ -1945,6 +2119,7 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         risk_paths: Mutex::new(Vec::new()),
         cert_paths: Mutex::new(Vec::new()),
         hunt_paths: Mutex::new(Vec::new()),
+        events_paths: Mutex::new(Vec::new()),
         state_paths: Mutex::new(Vec::new()),
         vuln_paths: Mutex::new(Vec::new()),
         dhcp_paths: Mutex::new(Vec::new()),
@@ -1984,6 +2159,7 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         .route("/certificates/{fingerprint}", get(cert_detail_handler))
         .route("/alert-groups", get(group_list_handler))
         .route("/hunts/findings", get(hunt_list_handler))
+        .route("/events/search", get(events_handler))
         .route("/compliance/state", get(state_list_handler))
         .route("/compliance/assets/{asset}", get(state_asset_handler))
         .route("/dhcp/leases/at", get(dhcp_handler))
