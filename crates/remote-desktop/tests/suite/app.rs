@@ -1,6 +1,6 @@
 use crate::common::gate::{frame_of, HANG_GUARD_SECONDS};
 use crate::common::types::TestResult;
-use crate::common::{claims, relay_keys_text, signing_key, PEER, RELAY_SEED, TENANT};
+use crate::common::{claims, host_ip, host_socket, relay_keys_text, signing_key, PEER, RELAY_SEED, TENANT};
 use remote_desktop::app::{
     check_allowlist, exit_code, invalid_settings, is_local_address, lock_audit, open_locked_log, open_runtime, parse_args, read_relay_key,
     read_settings, refuse_root, reload_context, run_from_args, run_runtime, shared_audit, stop_signals, validate_settings, GateSettings, Paths,
@@ -25,6 +25,9 @@ use tokio::time::timeout;
 
 
 const RELAY_KEY_TEXT: &str = "o40NYb9457qcHRoOv8DvAH9Em3IcvpSVhmh0UQcVncM=\n";
+
+
+const UPSTREAM_PORT: u16 = 21127;
 
 
 const DAY: u64 = 86_400;
@@ -89,7 +92,7 @@ fn env_with(settings: &str) -> Result<Env, Box<dyn std::error::Error>> {
 
 
 fn env() -> Result<Env, Box<dyn std::error::Error>> {
-    env_with(&settings_text("127.0.0.1:21127", TENANT, ""))
+    env_with(&settings_text(&host_socket(UPSTREAM_PORT)?, TENANT, ""))
 }
 
 
@@ -143,13 +146,13 @@ fn settings_are_read_once_through_the_ascii_allowlist_and_validated() -> TestRes
     validate_settings(&settings)?;
     assert_eq!(settings.tenant, TENANT);
     assert!(read_settings(&good.dir.path().join("missing.yaml")).is_err());
-    let quoted = env_with(&settings_text("127.0.0.1:21127", TENANT, "agent_keys_file: \"x\"\n"))?;
+    let quoted = env_with(&settings_text(&host_socket(UPSTREAM_PORT)?, TENANT, "agent_keys_file: \"x\"\n"))?;
     assert!(read_settings(&quoted.paths.settings).is_err());
-    let unknown = env_with(&settings_text("127.0.0.1:21127", TENANT, "extra: 1\n"))?;
+    let unknown = env_with(&settings_text(&host_socket(UPSTREAM_PORT)?, TENANT, "extra: 1\n"))?;
     assert!(read_settings(&unknown.paths.settings).is_err());
     let bad_address = env_with(&settings_text("not-an-address", TENANT, ""))?;
     assert!(read_settings(&bad_address.paths.settings).is_err());
-    let oversized = env_with(&settings_text("127.0.0.1:21127", TENANT, &"a: b\n".repeat(OVERSIZED_LINES)))?;
+    let oversized = env_with(&settings_text(&host_socket(UPSTREAM_PORT)?, TENANT, &"a: b\n".repeat(OVERSIZED_LINES)))?;
     assert!(read_settings(&oversized.paths.settings).is_err());
     assert!(check_allowlist(b"listen: x\n", "f").is_ok());
     assert!(check_allowlist(b"a\tb", "f").is_err());
@@ -172,6 +175,7 @@ fn every_invalid_setting_is_named() -> TestResult {
     let mut remote = base.clone();
     remote.upstream.set_ip("192.0.2.1".parse()?);
     let mut itself = base.clone();
+    itself.listen.set_ip(itself.upstream.ip());
     itself.upstream.set_port(itself.listen.port());
     let mut wildcard = base.clone();
     wildcard.listen.set_ip("0.0.0.0".parse()?);
@@ -182,9 +186,15 @@ fn every_invalid_setting_is_named() -> TestResult {
     assert_eq!(invalid_settings(&multicast), vec!["listen"]);
     assert_eq!(invalid_settings(&zero_upstream), vec!["upstream"]);
     assert_eq!(invalid_settings(&remote), vec!["upstream"]);
+    let mut loopback = remote.clone();
+    loopback.upstream.set_ip("127.0.0.1".parse()?);
+    assert_eq!(invalid_settings(&loopback), vec!["upstream"]);
     assert_eq!(invalid_settings(&itself), vec!["upstream is the gate itself"]);
     assert_eq!(invalid_settings(&wildcard), vec!["upstream is the gate itself"]);
-    assert!(is_local_address("127.0.0.1".parse()?));
+    assert!(!is_local_address("127.0.0.1".parse()?));
+    assert!(!is_local_address("::1".parse()?));
+    assert!(!is_local_address("::ffff:127.0.0.1".parse()?));
+    assert!(is_local_address(host_ip()?));
     assert!(!is_local_address("0.0.0.0".parse()?));
     assert!(!is_local_address("224.0.0.1".parse()?));
     assert!(!is_local_address("192.0.2.1".parse()?));
@@ -247,7 +257,7 @@ fn the_audit_log_has_one_writer_and_shared_audit_appends_declared_keys() -> Test
 
 #[test]
 fn open_runtime_refuses_each_bad_input() -> TestResult {
-    let invalid = env_with(&settings_text("127.0.0.1:21127", "-x", ""))?;
+    let invalid = env_with(&settings_text(&host_socket(UPSTREAM_PORT)?, "-x", ""))?;
     assert!(matches!(
         first_error(open_runtime(&invalid.paths, Limits::default()).map(|_| ())),
         Ok(AppError::Invalid(_))
@@ -283,7 +293,7 @@ fn open_runtime_refuses_each_bad_input() -> TestResult {
 
 #[tokio::test]
 async fn a_viewer_and_a_device_over_real_sockets_reach_a_fake_hbbr_through_the_gate() -> TestResult {
-    let hbbr = TcpListener::bind("127.0.0.1:0").await?;
+    let hbbr = TcpListener::bind((host_ip()?, 0)).await?;
     let good = env_with(&settings_text(&hbbr.local_addr()?.to_string(), TENANT, ""))?;
     let (runtime, _settings) = open_runtime(&good.paths, Limits::default())?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -324,13 +334,13 @@ async fn run_from_args_refuses_root_usage_and_a_busy_port_then_runs_until_stoppe
     drop(never);
     let held = TcpListener::bind("127.0.0.1:0").await?;
     let busy_port = held.local_addr()?.port();
-    let busy = env_with(&settings_text("127.0.0.1:21127", TENANT, "").replace("21117", &busy_port.to_string()))?;
+    let busy = env_with(&settings_text(&host_socket(UPSTREAM_PORT)?, TENANT, "").replace("21117", &busy_port.to_string()))?;
     let args = [busy.paths.settings.display().to_string(), busy.paths.audit.display().to_string()];
     assert!(matches!(run_from_args(&args, USER, pending()).await, Err(AppError::Io(_))));
     let probe = TcpListener::bind("127.0.0.1:0").await?;
     let free_port = probe.local_addr()?.port();
     drop(probe);
-    let running = env_with(&settings_text("127.0.0.1:21127", TENANT, "").replace("21117", &free_port.to_string()))?;
+    let running = env_with(&settings_text(&host_socket(UPSTREAM_PORT)?, TENANT, "").replace("21117", &free_port.to_string()))?;
     let run_args = [running.paths.settings.display().to_string(), running.paths.audit.display().to_string()];
     let (stop, stopped) = oneshot::channel::<()>();
     let serving = tokio::spawn(async move {
