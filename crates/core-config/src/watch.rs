@@ -26,6 +26,21 @@ pub fn handle_events<Config>(engine: &ReloadEngine<Config>, names: &[OsString], 
 }
 
 
+/// Reloads once per debounced batch holding any event that is not a plain access, whatever the file name; access events are only counted in `ignored`.
+pub fn handle_directory_events<Config>(engine: &ReloadEngine<Config>, ignored: &AtomicUsize, result: DebounceEventResult) {
+    match result {
+        Ok(events) if events.iter().any(|event| !event.kind.is_access()) => {
+            let outcome = reload(engine);
+            debug!(?outcome, "reload after a change in the watched directory");
+        }
+        Ok(batch) => {
+            ignored.fetch_add(batch.len(), Ordering::Relaxed);
+        }
+        Err(watch_errors) => error!(?watch_errors, "directory watch error"),
+    }
+}
+
+
 pub fn is_watched(event: &DebouncedEvent, names: &[OsString]) -> bool {
     !event.kind.is_access()
         && event
@@ -192,6 +207,32 @@ pub fn watch_checked<Config: Send + Sync + 'static>(
     files
         .iter()
         .try_for_each(|file| debouncer.watch(parent_of(file), RecursiveMode::NonRecursive))?;
+    Ok(debouncer)
+}
+
+
+/// Watches one directory (not its subdirectories) and reloads on a change to any name in it, so a file that did not exist yet is seen; the directory must be updated in place, a rename or link swap of the directory itself loses the watch.
+pub fn watch_directory<Config: Send + Sync + 'static>(
+    engine: Arc<ReloadEngine<Config>>,
+    dir: &Path,
+    debounce: Duration,
+    ignored: Arc<AtomicUsize>,
+) -> Result<Debouncer<RecommendedWatcher, RecommendedCache>, WatchError> {
+    watch_directory_checked(engine, dir, debounce, ignored, PATH_CHECK)
+}
+
+
+/// Same as `watch_directory` with the path rule injected, so every platform can run the Windows rule.
+pub fn watch_directory_checked<Config: Send + Sync + 'static>(
+    engine: Arc<ReloadEngine<Config>>,
+    dir: &Path,
+    debounce: Duration,
+    ignored: Arc<AtomicUsize>,
+    check: PathCheckFn,
+) -> Result<Debouncer<RecommendedWatcher, RecommendedCache>, WatchError> {
+    check(dir)?;
+    let mut debouncer = new_debouncer(debounce, None, move |result| handle_directory_events(&engine, &ignored, result))?;
+    debouncer.watch(dir, RecursiveMode::NonRecursive)?;
     Ok(debouncer)
 }
 

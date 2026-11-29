@@ -8,6 +8,24 @@ mod cli;
 mod correlation;
 #[path = "stream/level.rs"]
 mod level;
+#[cfg(unix)]
+#[path = "stream/pack.rs"]
+mod pack;
+#[cfg(unix)]
+#[path = "stream/pack_binary.rs"]
+mod pack_binary;
+#[cfg(unix)]
+#[path = "stream/pack_errors.rs"]
+mod pack_errors;
+#[cfg(unix)]
+#[path = "stream/pack_files.rs"]
+mod pack_files;
+#[cfg(unix)]
+#[path = "stream/pack_reload.rs"]
+mod pack_reload;
+#[cfg(unix)]
+#[path = "stream/pack_support.rs"]
+mod pack_support;
 #[path = "stream/reload.rs"]
 mod reload;
 #[path = "stream/support.rs"]

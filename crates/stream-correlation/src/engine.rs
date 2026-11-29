@@ -111,11 +111,9 @@ fn process_valid(state: &mut State, rules: &RuleSet, observation: &Observation) 
 }
 
 
-/// Feeds one ECS event to every correlation rule and returns the alerts it triggers; an event without a usable `@timestamp`, or older than the lateness, is counted and ignored.
-pub fn process_event(engine: &Engine, event_id: &str, event: &Value) -> Vec<Alert> {
-    let rules = current_config(&engine.rules);
-    let mut state = engine.state.lock().unwrap_or_else(PoisonError::into_inner);
-    sync_state(&mut state, &rules);
+/// The one production step: syncs the windows with the rules, counts the event and feeds it to every correlation rule; the corpus replay runs it too.
+pub fn step(state: &mut State, rules: &RuleSet, event_id: &str, event: &Value) -> Vec<Alert> {
+    sync_state(state, rules);
     state.counters.processed = state.counters.processed.saturating_add(1);
     match event_time_ms(event) {
         Err(error) => {
@@ -123,7 +121,7 @@ pub fn process_event(engine: &Engine, event_id: &str, event: &Value) -> Vec<Aler
             state.counters.invalid = state.counters.invalid.saturating_add(1);
             Vec::new()
         }
-        Ok(timestamp_ms) if is_late(&state, timestamp_ms) => {
+        Ok(timestamp_ms) if is_late(state, timestamp_ms) => {
             debug!(event_id, timestamp_ms, "event ignored: later than the allowed lateness");
             state.counters.late = state.counters.late.saturating_add(1);
             Vec::new()
@@ -136,7 +134,15 @@ pub fn process_event(engine: &Engine, event_id: &str, event: &Value) -> Vec<Aler
                 timestamp_ms,
                 matched: &matched,
             };
-            process_valid(&mut state, &rules, &observation)
+            process_valid(state, rules, &observation)
         }
     }
+}
+
+
+/// Feeds one ECS event to every correlation rule and returns the alerts it triggers; an event without a usable `@timestamp`, or older than the lateness, is counted and ignored.
+pub fn process_event(engine: &Engine, event_id: &str, event: &Value) -> Vec<Alert> {
+    let rules = current_config(&engine.rules);
+    let mut state = engine.state.lock().unwrap_or_else(PoisonError::into_inner);
+    step(&mut state, &rules, event_id, event)
 }
