@@ -1,5 +1,5 @@
 use ebpf_probes::drain::MAX_DRAIN_PER_POLL;
-use ebpf_probes::loader::{load_exec_probe, poll_exec};
+use ebpf_probes::loader::{load_exec_probe, poll_exec, ProbeDrained};
 use ebpf_probes::object::EXEC_OBJECT_PATH;
 use std::error::Error;
 use std::io::Write;
@@ -22,16 +22,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     let stop = AtomicBool::new(false);
     let mut stdout = std::io::stdout();
     writeln!(stdout, "loaded {path}, {polls} polls")?;
-    let done = poll_exec(&mut probe, &stop, polls, MAX_DRAIN_PER_POLL, &mut |drained| {
-        let shown: Vec<String> = drained
-            .records
-            .iter()
-            .take(SHOWN_RECORDS)
-            .map(|record| format!(" [pid={} ppid={} uid={} comm={}]", record.pid, record.ppid, record.uid, record.comm))
-            .collect();
-        if let Err(error) = writeln!(std::io::stdout(), "report {:?}{}", drained.report, shown.concat()) {
-            tracing::warn!("stdout closed: {error}");
-        }
+    let done = poll_exec(&mut probe, &stop, polls, MAX_DRAIN_PER_POLL, &mut |drains| {
+        drains.iter().for_each(|entry| match &entry.drained {
+            ProbeDrained::Exec(drained) => {
+                let shown: Vec<String> = drained
+                    .records
+                    .iter()
+                    .take(SHOWN_RECORDS)
+                    .map(|record| format!(" [pid={} ppid={} uid={} comm={}]", record.pid, record.ppid, record.uid, record.comm))
+                    .collect();
+                if let Err(error) = writeln!(std::io::stdout(), "report {:?}{}", drained.report, shown.concat()) {
+                    tracing::warn!("stdout closed: {error}");
+                }
+            }
+            ProbeDrained::File(_) => (),
+        });
     });
     writeln!(stdout, "polled {done} times")?;
     Ok(())

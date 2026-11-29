@@ -16,6 +16,12 @@ pub const MAX_DRAIN_PER_POLL: usize = 2048;
 pub const POLL_INTERVAL_MILLIS: u64 = 250;
 
 
+pub const EXEC_PROBE_NAME: &str = "exec";
+
+
+pub const EXEC_EVENTS_TEXT: &str = "exec events";
+
+
 pub const REASON_UNKNOWN: &str = "kernel_dropped_unknown";
 
 
@@ -248,7 +254,7 @@ pub fn warning_text(name: &str, events: &str, report: &DrainReport) -> Option<St
 
 
 /// The wait before the next poll: always the fixed interval, whatever `more_pending` says (the overflow stays in the kernel drop counter).
-pub fn wait_after(_report: &DrainReport) -> Duration {
+pub fn wait_after() -> Duration {
     Duration::from_millis(POLL_INTERVAL_MILLIS)
 }
 
@@ -344,19 +350,84 @@ pub fn unknown_line(
 }
 
 
-/// Polls at most `max_polls` times or until `stop` is set: one drain, one delivery, one fixed wait from `wait_after` per poll, and the count of polls done.
+/// One probe's drain, named as in the probe table.
+#[derive(Clone, Debug)]
+pub enum ProbeDrained {
+    Exec(Drained<ExecRecord>),
+    File(Drained<FileRecord>),
+}
+
+
+#[derive(Clone, Debug)]
+pub struct ProbeDrain {
+    pub name: &'static str,
+    pub drained: ProbeDrained,
+}
+
+
+/// The exec drain of a poll that read no exec ring: no records, an unknown kernel drop count and unknown recursion misses (loud, never an empty success).
+pub fn missing_exec_drain() -> Drained {
+    finish_drain(
+        EXEC_PROBE_NAME,
+        Batch::default(),
+        0,
+        &mut 0,
+        None,
+        EXEC_EVENTS_TEXT,
+        (&mut 0, FdinfoRead::Unknown),
+    )
+    .0
+}
+
+
+/// The drains of a poll with an exec entry always present: a poll without one gets the unknown exec drain in front.
+pub fn with_exec(drains: Vec<ProbeDrain>) -> Vec<ProbeDrain> {
+    let has_exec = drains.iter().any(|entry| matches!(entry.drained, ProbeDrained::Exec(_)));
+    if has_exec {
+        drains
+    } else {
+        std::iter::once(ProbeDrain {
+            name: EXEC_PROBE_NAME,
+            drained: ProbeDrained::Exec(missing_exec_drain()),
+        })
+        .chain(drains)
+        .collect()
+    }
+}
+
+
+/// Polls at most `max_polls` times or until `stop` is set: one drain of every probe, one delivery (always with an exec entry), one fixed wait per poll, and the count of polls done.
 pub fn poll_loop(
     stop: &AtomicBool,
     max_polls: u32,
-    drain: &mut dyn FnMut() -> Drained,
-    deliver: &mut dyn FnMut(Drained),
+    drain: &mut dyn FnMut() -> Vec<ProbeDrain>,
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
     sleep: &mut dyn FnMut(Duration),
 ) -> u32 {
     let polls = (0..max_polls).take_while(|_| !stop.load(Ordering::Relaxed)).map(|_| {
-        let drained = drain();
-        let wait = wait_after(&drained.report);
+        let drained = with_exec(drain());
         deliver(drained);
-        sleep(wait);
+        sleep(wait_after());
     });
     u32::try_from(polls.count()).unwrap_or(u32::MAX)
+}
+
+
+/// The life of a probe: prepare, check `stop` (a disable seen during a slow load ends it with zero polls), attach, report the attached state once before the first poll, poll; a failing step is the error.
+pub fn run_steps<State, Failure>(
+    stop: &AtomicBool,
+    prepare: &mut dyn FnMut() -> Result<State, Failure>,
+    attach: &mut dyn FnMut(&mut State) -> Result<(), Failure>,
+    on_attached: &mut dyn FnMut(&State),
+    poll: &mut dyn FnMut(&mut State) -> u32,
+) -> Result<u32, Failure> {
+    let mut state = prepare()?;
+    let polls = if may_proceed(stop) {
+        attach(&mut state)?;
+        on_attached(&state);
+        poll(&mut state)
+    } else {
+        0
+    };
+    Ok(polls)
 }

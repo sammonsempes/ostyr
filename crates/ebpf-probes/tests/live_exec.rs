@@ -144,7 +144,7 @@ fn a_stop_set_before_the_attach_attaches_nothing_and_leaves_no_program() -> Resu
     let before = program_ids()?;
     let stop = AtomicBool::new(true);
     let attached = AtomicBool::new(false);
-    let polls = run_exec_probe(&stop, 1, &mut || attached.store(true, Ordering::Relaxed), &mut |_| ())?;
+    let polls = run_exec_probe(&stop, 1, &mut |_, _| attached.store(true, Ordering::Relaxed), &mut |_| ())?;
     assert_eq!(polls, 0);
     assert!(!attached.load(Ordering::Relaxed), "the probe attached after the stop flag was set");
     let fresh: Vec<u32> = program_ids()?.into_iter().filter(|id| !before.contains(id)).collect();
