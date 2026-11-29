@@ -1,6 +1,7 @@
 mod common;
 
 
+use alerts::entity::{entity_text, EntityText};
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use alerts::model::Severity;
@@ -10,8 +11,8 @@ use common::types::TestResult;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
 use metric_alerts::alerting::{
-    alert_of, firing_alerts, is_valid, severity_of, store_firing_alerts, title_of, Firing, MAX_FIRING_LABELS, MAX_LABELS, MICROS_PER_SECOND,
-    RULE_ID_PREFIX,
+    alert_of, asset_entity, firing_alerts, host_refused, is_valid, severity_of, store_firing_alerts, title_of, Firing, MAX_FIRING_LABELS, MAX_LABELS,
+    MICROS_PER_SECOND, RULE_ID_PREFIX,
 };
 use metric_alerts::model::Severity as RuleSeverity;
 use metric_alerts::token::{is_token, shown, MAX_TOKEN_CHARS};
@@ -32,6 +33,15 @@ const LATER: u64 = 1_800_000_000;
 
 
 const DIGEST_LEN: usize = 13;
+
+
+const DIGEST_HEX: usize = 32;
+
+
+const ENTITY_MAX: usize = 256;
+
+
+const SOURCE_MAX: usize = 1_024;
 
 
 const HUGE: usize = 100_000;
@@ -213,10 +223,9 @@ fn hostile_label_values_are_shown_as_digests() -> TestResult {
         .iter()
         .all(|alert| alert.rule_title.is_ascii() && alert.rule_title.chars().all(|character| !character.is_control())));
     assert!(alerts.iter().all(|alert| alert.rule_title.contains("asset=#")));
-    assert!(alerts.iter().all(|alert| alert
-        .host_name
-        .as_deref()
-        .is_some_and(|host| host.starts_with('#') && host.len() == DIGEST_LEN)));
+    assert!(alerts
+        .iter()
+        .all(|alert| alert.host_name.is_some() || alert.summary.text.contains("too_long")));
     assert!(alerts.iter().all(|alert| !alert.rule_title.contains("Ethernet")));
     let again = firing_alerts(&scope, &firings, LATER);
     assert_eq!(
@@ -441,4 +450,78 @@ fn the_label_count_is_bounded_and_the_title_always_fits() -> TestResult {
 
 pub fn build_labels(count: usize) -> Vec<(String, String)> {
     (0..count).map(|index| (format!("k{index:05}"), "v".to_owned())).collect()
+}
+
+
+fn host_of(asset: &str) -> Result<(Option<String>, String), Box<dyn std::error::Error>> {
+    let scope = tenant_scope("acme")?;
+    let alert = alert_of(&scope, &firing(&scope, "r", &[("asset", asset)], SINCE), NOW).ok_or("no alert")?;
+    Ok((alert.host_name, alert.summary.text))
+}
+
+
+#[test]
+fn host_literal_backslash_u_is_kept_raw() -> TestResult {
+    let (host, _) = host_of("CORP\\u{5c}alice")?;
+    assert_eq!(host.as_deref(), Some("CORP\\u{5c}alice"));
+    let (plain, _) = host_of("CORP\\alice")?;
+    assert_ne!(host, plain);
+    Ok(())
+}
+
+
+#[test]
+fn host_unsafe_and_blank_characters_become_replacement() -> TestResult {
+    let (host, _) = host_of("a\u{fe0f}b\u{3164}c\0d\u{a0}e\u{202e}f ")?;
+    assert_eq!(host.as_deref(), Some("a\u{fffd}b\u{fffd}c\u{fffd}d\u{fffd}e\u{fffd}f\u{fffd}"));
+    Ok(())
+}
+
+
+#[test]
+fn host_of_257_cjk_characters_is_cut_with_a_digest_mark() -> TestResult {
+    let (host, summary) = host_of(&"\u{4e2d}".repeat(ENTITY_MAX + 1))?;
+    let text = host.ok_or("no host")?;
+    assert_eq!(text.chars().count(), ENTITY_MAX);
+    assert!(text.contains("[cut sha256:") && text.ends_with(']'));
+    assert!(summary.contains("\"host_cut\":true"));
+    let (exact, exact_summary) = host_of(&"\u{4e2d}".repeat(ENTITY_MAX))?;
+    assert_eq!(exact.map(|name| name.chars().count()), Some(ENTITY_MAX));
+    assert!(exact_summary.contains("\"host_cut\":false"));
+    Ok(())
+}
+
+
+#[test]
+fn a_forged_cut_mark_is_digested_again() -> TestResult {
+    let forged = format!("web[cut sha256:{}]", "0".repeat(DIGEST_HEX));
+    let (host, summary) = host_of(&forged)?;
+    assert_ne!(host.as_deref(), Some(forged.as_str()));
+    assert!(summary.contains("\"host_cut\":true"));
+    Ok(())
+}
+
+
+#[test]
+fn host_over_1024_characters_is_refused_and_named() -> TestResult {
+    let (host, summary) = host_of(&"x".repeat(SOURCE_MAX + 1))?;
+    assert!(host.is_none());
+    assert!(summary.contains("\"host_refused\":\"too_long\""));
+    let (kept, kept_summary) = host_of(&"x".repeat(SOURCE_MAX))?;
+    assert!(kept.is_some());
+    assert!(kept_summary.contains("\"host_refused\":null"));
+    Ok(())
+}
+
+
+#[test]
+fn host_name_equals_shared_entity_text_of_the_asset() -> TestResult {
+    let asset = "Ethernet 2\u{3164}";
+    let (host, _) = host_of(asset)?;
+    assert_eq!(host.map(EntityText::Named), Some(entity_text(asset)));
+    let scope = tenant_scope("acme")?;
+    let item = firing(&scope, "r", &[("asset", &"x".repeat(SOURCE_MAX + 1))], SINCE);
+    assert!(host_refused(&item));
+    assert!(asset_entity(&firing(&scope, "r", &[], SINCE)) == EntityText::Absent);
+    Ok(())
 }
