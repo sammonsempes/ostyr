@@ -1,6 +1,7 @@
 use crate::error::CostError;
 use crate::focus::{has_forbidden, is_label, parse_amount};
 use crate::model::{Budget, Budgets, MonthKey, Scope};
+use crate::read::printable;
 use core_config::parse::parse_document;
 use rust_decimal::Decimal;
 use serde::de::{Deserializer, Error as DeserializeError};
@@ -42,7 +43,7 @@ pub fn amount_field<'de, Source: Deserializer<'de>>(source: Source) -> Result<De
 
 
 pub fn short_label(text: &str, max_bytes: usize) -> bool {
-    is_label(text) && text.len() <= max_bytes
+    is_label(text) && text.len() <= max_bytes && text.trim() == text
 }
 
 
@@ -96,7 +97,7 @@ pub fn validate_budgets(budgets: &Budgets) -> Result<(), CostError> {
             if budgets.budgets.iter().take(index).any(|earlier| earlier.name == budget.name) {
                 Err(CostError::DuplicateBudget {
                     index,
-                    name: budget.name.clone(),
+                    name: printable(&budget.name),
                 })
             } else {
                 Ok(())

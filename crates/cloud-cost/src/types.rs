@@ -60,3 +60,49 @@ pub type StopFn<'a> = dyn Fn() -> bool + 'a;
 
 /// One bounded read of the stored daily costs (`read_daily` of the service's settings, or a double in tests).
 pub type ReadFn<'a> = dyn Fn(&crate::read::DailyQuery) -> Result<Vec<crate::read::DailyCost>, crate::read::ReadError> + 'a;
+
+
+/// The ClickHouse load of one export under the start configuration, at a version and under a deadline clock.
+pub type LoadTableFn<'a> =
+    dyn Fn(&crate::settings::CostLoadConfig, &Export, u64, &dyn Fn() -> std::time::Duration) -> Result<LoadOutcome, LoadError> + 'a;
+
+
+/// One bounded read of the stored daily costs under the start configuration (`read_daily`, or a double in tests).
+pub type ReadConfigFn<'a> =
+    dyn Fn(&crate::settings::CostLoadConfig, &str, &crate::read::DailyQuery) -> Result<Vec<crate::read::DailyCost>, crate::read::ReadError> + 'a;
+
+
+/// The alert store of the round: batches in, how far they got out.
+pub type StoreFn<'a> = dyn Fn(&[alerts::model::Alert]) -> crate::alerting::StoredAlerts + 'a;
+
+
+/// The wall clock in milliseconds since the Unix epoch, 0 when it cannot be read.
+pub type NowMsFn<'a> = dyn Fn() -> u64 + 'a;
+
+
+/// One slice of the pause between two rounds.
+pub type Sleep<'a> = dyn Fn(std::time::Duration) + 'a;
+
+
+/// The one start read of the service file; production passes `load_service`.
+pub type StartRead = fn(&std::path::Path) -> Result<crate::service::ServiceSettings, core_config::error::ConfigError>;
+
+
+/// Where the stop flag comes from: the signals in production.
+pub type StopSource = fn() -> std::io::Result<std::sync::Arc<std::sync::atomic::AtomicBool>>;
+
+
+#[cfg(unix)]
+pub type EarlyReload = core_config::signal::EarlySignals;
+
+
+#[cfg(not(unix))]
+pub type EarlyReload = crate::serve::NoSignals;
+
+
+#[cfg(unix)]
+pub type ReloadGuard = core_config::signal::SignalGuard;
+
+
+#[cfg(not(unix))]
+pub type ReloadGuard = crate::serve::NoSignals;

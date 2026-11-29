@@ -57,6 +57,7 @@ impl Error for MonthClass {}
 pub struct MonthPlan {
     pub months: Vec<MonthKey>,
     pub skipped: usize,
+    pub skipped_months: Vec<MonthKey>,
 }
 
 
@@ -130,8 +131,15 @@ pub fn plan_months(today: Date, loaded_days: &[Date]) -> MonthPlan {
         .chain(others.iter().rev().take(room).copied())
         .map(|(year, month)| MonthKey { year, month })
         .collect();
+    let skipped_months: Vec<MonthKey> = others
+        .iter()
+        .rev()
+        .skip(room)
+        .map(|(year, month)| MonthKey { year: *year, month: *month })
+        .collect();
     MonthPlan {
         skipped: others.len().saturating_sub(room),
+        skipped_months,
         months,
     }
 }

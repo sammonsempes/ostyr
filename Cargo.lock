@@ -1240,6 +1240,7 @@ name = "cloud-cost"
 version = "0.0.0"
 dependencies = [
  "alerts",
+ "core-audit",
  "core-config",
  "core-pg",
  "csv",
@@ -1247,6 +1248,7 @@ dependencies = [
  "log",
  "metrics-ingest",
  "percent-encoding",
+ "pg-fake",
  "quick-xml",
  "rcgen",
  "rust_decimal",
@@ -1256,10 +1258,14 @@ dependencies = [
  "sha2 0.10.9",
  "siem-ingest",
  "siem-schema",
+ "signal-hook",
  "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-postgres",
+ "tracing",
+ "tracing-subscriber",
  "ureq 3.5.1",
  "url",
 ]

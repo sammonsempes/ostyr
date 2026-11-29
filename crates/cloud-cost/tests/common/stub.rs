@@ -144,8 +144,9 @@ pub fn finish(server: Server) -> io::Result<Vec<String>> {
 pub fn stall(listener: TcpListener, ready: Sender<()>, release: Receiver<()>) -> JoinHandle<io::Result<()>> {
     spawn(move || {
         let mut stream = accept_bounded(&listener)?;
-        read_request(&mut stream)?;
+        let read = read_request(&mut stream);
         ready.send(()).map_err(io::Error::other)?;
+        read?;
         release.recv_timeout(HOLD_LIMIT).map_err(io::Error::other)
     })
 }

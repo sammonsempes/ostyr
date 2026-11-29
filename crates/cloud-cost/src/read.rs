@@ -6,7 +6,6 @@ use crate::settings::{validate_config, CostLoadConfig, CostSettingsError};
 use crate::store::{qualified, state_target, STATE_IN_PROGRESS};
 use crate::types::{ElapsedFn, LoadStamp};
 use core_pg::password::read_password;
-use log::warn;
 use rust_decimal::Decimal;
 use serde::Deserialize;
 use siem_ingest::clickhouse::{classify_reply, classify_transport, exception_code, KEY_HEADER, USER_HEADER};
@@ -18,6 +17,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use time::format_description::well_known::Iso8601;
 use time::Date;
+use tracing::warn;
 use ureq::http::Response;
 use ureq::{Agent, Body};
 

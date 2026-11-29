@@ -133,13 +133,34 @@ pub fn alert_batches(alerts: &[Alert]) -> Vec<&[Alert]> {
 }
 
 
-/// Inserts the batches in order (`ON CONFLICT DO NOTHING` in the store, so a replay adds nothing); answers how many were new, stops at the first failure.
-pub async fn store_budget_alerts(exec: Executor<'_, '_>, scope: &TenantScope, alerts: &[Alert]) -> Result<usize, StoreError> {
-    let mut inserted = 0;
+/// How far the batches got: the alerts newly stored before the first failure, and that failure.
+#[derive(Debug)]
+pub struct StoredAlerts {
+    pub inserted: usize,
+    pub batches: usize,
+    pub failure: Option<StoreError>,
+}
+
+
+/// Inserts the batches in order (`ON CONFLICT DO NOTHING` in the store, so a replay adds nothing); stops at the first failure and keeps what the finished batches stored.
+pub async fn store_budget_alerts(exec: Executor<'_, '_>, scope: &TenantScope, alerts: &[Alert]) -> StoredAlerts {
+    let mut stored = StoredAlerts {
+        inserted: 0,
+        batches: 0,
+        failure: None,
+    };
     for batch in alert_batches(alerts) {
-        inserted += insert_alerts(exec, scope, batch).await?;
+        if stored.failure.is_none() {
+            match insert_alerts(exec, scope, batch).await {
+                Ok(count) => {
+                    stored.inserted += count;
+                    stored.batches += 1;
+                }
+                Err(error) => stored.failure = Some(error),
+            }
+        }
     }
-    Ok(inserted)
+    stored
 }
 
 
