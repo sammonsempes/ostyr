@@ -192,6 +192,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             traces: traces.as_ref(),
             commands: commands.as_ref(),
             silences: silence_engine.as_ref(),
+            clock: None,
         },
     )?;
     tokio::spawn(stop_on(listener.clone(), Box::pin(tokio::signal::ctrl_c())));

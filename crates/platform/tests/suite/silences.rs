@@ -2,116 +2,30 @@ use crate::fixture::{body_json, call, config_in, login, module_text, seed_accoun
 use crate::types::TestResult;
 use axum::body::Body;
 use axum::http::StatusCode;
+use chrono::{DateTime, Utc};
 use core_api::routes::build_router;
 use core_api::server::new_listener;
 use core_api::state::build_state_from_files;
 use core_api::types::SharedState;
 use core_config::reload::{reload, ReloadContext, ReloadOutcome};
 use core_config::types::SettingsMap;
-use oncall::silence_file::{open_live_silences, snapshot_of};
+use oncall::silence_file::{open_silence_engine, snapshot_of};
 use platform::merge::{module_parts, silences_file_of, start_only_keys, Runtimes, ACTOR, SETTING_SILENCES_FILE};
 use platform::model::Module;
 use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::tempdir;
 
 
-const SECONDS_PER_DAY: u64 = 86_400;
-
-
-const SECONDS_PER_HOUR: u64 = 3_600;
-
-
-const SECONDS_PER_MINUTE: u64 = 60;
-
-
-const HOURS_PER_DAY: u64 = 24;
-
-
-const EPOCH_TO_CIVIL_SHIFT: u64 = 719_468;
-
-
-const DAYS_PER_ERA: u64 = 146_097;
-
-
-const DAYS_PER_FOUR_YEARS: u64 = 1_460;
-
-
-const DAYS_PER_CENTURY: u64 = 36_524;
-
-
-const DAYS_PER_ERA_LESS_ONE: u64 = 146_096;
-
-
-const DAYS_PER_YEAR: u64 = 365;
-
-
-const YEARS_PER_ERA: u64 = 400;
-
-
-const LEAP_CYCLE_YEARS: u64 = 4;
-
-
-const CENTURY_YEARS: u64 = 100;
-
-
-const MONTH_STEPS: u64 = 153;
-
-
-const MONTH_STEP_BIAS: u64 = 2;
-
-
-const MONTH_STEP_SCALE: u64 = 5;
-
-
-const MARCH_BASED_YEAR_END: u64 = 10;
-
-
-const MARCH: u64 = 3;
-
-
-const JANUARY_BASED_SHIFT: u64 = 9;
-
-
-const LAST_MARCH_BASED_MONTH_OF_YEAR: u64 = 2;
-
-
-fn rfc3339_at(seconds: u64) -> String {
-    let days = seconds / SECONDS_PER_DAY;
-    let shifted = days + EPOCH_TO_CIVIL_SHIFT;
-    let era = shifted / DAYS_PER_ERA;
-    let day_of_era = shifted % DAYS_PER_ERA;
-    let year_of_era =
-        (day_of_era - day_of_era / DAYS_PER_FOUR_YEARS + day_of_era / DAYS_PER_CENTURY - day_of_era / DAYS_PER_ERA_LESS_ONE) / DAYS_PER_YEAR;
-    let day_of_year = day_of_era - (DAYS_PER_YEAR * year_of_era + year_of_era / LEAP_CYCLE_YEARS - year_of_era / CENTURY_YEARS);
-    let month_index = (MONTH_STEP_SCALE * day_of_year + MONTH_STEP_BIAS) / MONTH_STEPS;
-    let day = day_of_year - (MONTH_STEPS * month_index + MONTH_STEP_BIAS) / MONTH_STEP_SCALE + 1;
-    let month = if month_index < MARCH_BASED_YEAR_END {
-        month_index + MARCH
-    } else {
-        month_index - JANUARY_BASED_SHIFT
-    };
-    let year = year_of_era + era * YEARS_PER_ERA + u64::from(month <= LAST_MARCH_BASED_MONTH_OF_YEAR);
-    let in_day = seconds % SECONDS_PER_DAY;
-    let hour = in_day / SECONDS_PER_HOUR % HOURS_PER_DAY;
-    let minute = in_day / SECONDS_PER_MINUTE % SECONDS_PER_MINUTE;
-    let second = in_day % SECONDS_PER_MINUTE;
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+fn fixed_clock() -> DateTime<Utc> {
+    DateTime::UNIX_EPOCH
 }
 
 
-fn live_silence_text() -> Result<String, std::time::SystemTimeError> {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-    Ok(format!(
-        "silences:\n  - name: work\n    matchers: [{{ label: rule, kind: equal, value: web01 }}]\n    author: alice\n    reason: planned\n    \
-         starts_at: {}\n    expires_at: {}\n",
-        rfc3339_at(now - SECONDS_PER_HOUR),
-        rfc3339_at(now + SECONDS_PER_HOUR)
-    ))
-}
+const LIVE_SILENCE_TEXT: &str = "silences:\n  - name: work\n    matchers: [{ label: rule, kind: equal, value: web01 }]\n    author: alice\n    \
+     reason: planned\n    starts_at: 1969-12-31T23:00:00Z\n    expires_at: 1970-01-01T01:00:00Z\n";
 
 
 #[test]
@@ -136,7 +50,7 @@ async fn the_merged_route_serves_the_live_reloaded_silences_of_the_caller_tenant
     fs::write(&module_file, module_text("oncall", &pg_file))?;
     let acme = dir.path().join("acme-silences.yaml");
     let globex = dir.path().join("globex-silences.yaml");
-    let silence_text = live_silence_text()?;
+    let silence_text = LIVE_SILENCE_TEXT.to_owned();
     fs::write(&acme, &silence_text)?;
     fs::write(&globex, silence_text.replace("work", "foreign"))?;
     let index = dir.path().join("silences.yaml");
@@ -149,7 +63,7 @@ async fn the_merged_route_serves_the_live_reloaded_silences_of_the_caller_tenant
         request_id: "test".to_owned(),
     };
     let listener = new_listener();
-    let live = Arc::new(open_live_silences(&index, "acme", alerts::settings::module_audit(listener.clone()), context)?.0);
+    let live = Arc::new(open_silence_engine(&index, "acme", fixed_clock, alerts::settings::module_audit(listener.clone()), context)?.0);
     let (opened, _pg) = alerts::settings::open_pg_engine_as(&module_file, new_listener(), ACTOR)?;
     let (router, access, documents) = module_parts(
         &[Module::Oncall],
@@ -157,6 +71,7 @@ async fn the_merged_route_serves_the_live_reloaded_silences_of_the_caller_tenant
         &semaphores_of("oncall")?,
         Runtimes {
             silences: Some(&live),
+            clock: Some(fixed_clock),
             ..Runtimes::default()
         },
     )?;

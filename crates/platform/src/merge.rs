@@ -36,9 +36,11 @@ use core_pg::settings::PgSettings;
 use dhcp_kea::cursor::{MIGRATIONS as DHCP_MIGRATIONS, MIGRATION_NAMESPACE as DHCP_NAMESPACE};
 use grc::store::{MIGRATIONS as GRC_MIGRATIONS, MIGRATION_NAMESPACE as GRC_NAMESPACE};
 use hunt_packs::store::{MIGRATIONS as HUNT_MIGRATIONS, MIGRATION_NAMESPACE as HUNT_NAMESPACE};
+use oncall::api_model::OncallBackend;
 use oncall::backend::with_silences;
 use oncall::model::SilenceSnapshot;
 use oncall::store::{MIGRATIONS as ONCALL_MIGRATIONS, MIGRATION_NAMESPACE as ONCALL_NAMESPACE};
+use oncall::types::NowFn;
 use remote_shell::store::{MIGRATIONS as RSHELL_MIGRATIONS, MIGRATION_NAMESPACE as RSHELL_NAMESPACE};
 use response_playbooks::runs::{MIGRATIONS as PLAYBOOK_MIGRATIONS, MIGRATION_NAMESPACE as PLAYBOOK_NAMESPACE};
 use risk_score::api::{risk_access, risk_document, risk_router};
@@ -299,6 +301,7 @@ pub struct Runtimes<'a> {
     pub traces: Option<&'a TracesRuntime>,
     pub commands: Option<&'a CommandsRuntime>,
     pub silences: Option<&'a Arc<ReloadEngine<SilenceSnapshot>>>,
+    pub clock: Option<NowFn>,
 }
 
 
@@ -314,6 +317,7 @@ pub fn module_router(
         traces,
         commands,
         silences,
+        clock,
     } = runtimes;
     match module {
         Module::Alerts => {
@@ -335,9 +339,13 @@ pub fn module_router(
         ))),
         Module::Oncall => {
             let backend = oncall::backend::pg_backend(Arc::clone(engine), Arc::clone(permits));
-            Ok(oncall::api::oncall_router(match silences {
+            let silenced = match silences {
                 Some(live) => with_silences(backend, Arc::clone(live)),
                 None => backend,
+            };
+            Ok(oncall::api::oncall_router(OncallBackend {
+                clock: clock.unwrap_or(silenced.clock),
+                ..silenced
             }))
         }
         Module::Dhcp => Ok(dhcp_kea::api::dhcp_router(dhcp_kea::backend::pg_backend(
