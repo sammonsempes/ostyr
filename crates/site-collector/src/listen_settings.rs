@@ -16,7 +16,7 @@ use core_config::reload::{ReloadContext, ReloadEngine, Subscriber};
 use core_config::types::{BoxError, ConfigState, LoaderFn, SharedAuditFn};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -259,6 +259,7 @@ pub fn open_listener_engine_from(
         audit,
         context,
         gate: Mutex::new(()),
+        stopping: AtomicBool::new(false),
     };
     Ok((engine, shared))
 }
