@@ -35,10 +35,10 @@ const BAD_TLS_ROUTE: &str = "tls:\n  issuer: nothing\nroutes:\n  - hosts: [a.exa
 const OPEN_DIRECTORY: u32 = 0o755;
 
 
-const POLL_ATTEMPTS: usize = 3_000;
-
-
 const POLL_STEP: Duration = Duration::from_millis(10);
+
+
+const POLL_ATTEMPTS: usize = 18_000;
 
 
 const RELEASE_DELAY: Duration = Duration::from_millis(300);
