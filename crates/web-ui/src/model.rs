@@ -553,6 +553,55 @@ pub struct FindingsView {
 }
 
 
+/// One event of `GET /events/search`; every text is already cut by the API and carries the bytes it left out.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct EventRowView {
+    pub time_ms: i64,
+    pub host: String,
+    pub host_omitted: u64,
+    pub kind: String,
+    pub kind_omitted: u64,
+    pub category: Vec<String>,
+    pub category_omitted: u64,
+    pub category_cut: u64,
+    pub action: String,
+    pub action_omitted: u64,
+    pub outcome: String,
+    pub outcome_omitted: u64,
+    pub dataset: String,
+    pub dataset_omitted: u64,
+    pub user: String,
+    pub user_omitted: u64,
+    pub source_ip: String,
+    pub source_ip_omitted: u64,
+    pub destination_ip: String,
+    pub destination_ip_omitted: u64,
+    pub destination_port: u16,
+    pub process: String,
+    pub process_omitted: u64,
+}
+
+
+/// `GET /events/search`: one page, newest first; `tie_overflow` says the rest of one millisecond is not listed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct EventsPageView {
+    pub items: Vec<EventRowView>,
+    pub next_cursor: Option<String>,
+    pub tie_overflow: bool,
+    pub from_ms: i64,
+    pub before_ms: i64,
+}
+
+
+/// A checked browser query: the window is one of the fixed names, the host and the cursor are inside the API's grammars.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventsQuery {
+    pub window: &'static str,
+    pub host: Option<String>,
+    pub cursor: Option<String>,
+}
+
+
 /// One group of `GET /alert-groups`; the alert id list is counted by the pre-scan and never typed.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct GroupView {

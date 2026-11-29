@@ -1,9 +1,10 @@
 use crate::error::{unavailable, ApiFailure};
 use crate::model::{
     Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AttackBodyScan, AttackListView,
-    AttackReportView, CaseDetailView, CasePageView, CertDetailView, CertListView, CommentView, DhcpQuery, FindingsView, GrcBodyScan, GrcListView,
-    GrcReportView, GroupListView, LookupView, NewObservable, ObservableListView, OncallAction, OncallAlertView, OncallListView, PostureView,
-    RiskDetailView, RiskListView, ShellListView, ShellQuery, ShellSessionView, StateAssetView, StateListView, VulnAssetView, VulnListView,
+    AttackReportView, CaseDetailView, CasePageView, CertDetailView, CertListView, CommentView, DhcpQuery, EventsPageView, EventsQuery, FindingsView,
+    GrcBodyScan, GrcListView, GrcReportView, GroupListView, LookupView, NewObservable, ObservableListView, OncallAction, OncallAlertView,
+    OncallListView, PostureView, RiskDetailView, RiskListView, ShellListView, ShellQuery, ShellSessionView, StateAssetView, StateListView,
+    VulnAssetView, VulnListView,
 };
 use crate::strings::checked_triage_status;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -119,6 +120,10 @@ pub const RUN_CHANGED_KEY: &str = "error_run_changed";
 
 
 pub const UNREADABLE_CODE: &str = "unreadable_alert";
+
+
+/// The events API's `422` code when ClickHouse stopped the read at a limit.
+pub const READ_LIMIT_CODE: &str = "read_limit";
 
 
 pub const FORWARDED: HeaderName = HeaderName::from_static("forwarded");
@@ -338,12 +343,14 @@ pub fn conflict_failure(body: &[u8]) -> ApiFailure {
 }
 
 
-/// A `422` is "unreadable" only with the on-call API's fixed code; any other code or body is a plain status.
+/// A `422` is "unreadable" or "read limit" only with a fixed code of the on-call or events API; any other code or body is a plain status.
 pub fn unreadable_failure(body: &[u8]) -> ApiFailure {
-    serde_json::from_slice::<ErrorEnvelope>(body)
-        .ok()
-        .filter(|envelope| envelope.error.code == UNREADABLE_CODE)
-        .map_or(ApiFailure::Status(StatusCode::UNPROCESSABLE_ENTITY.as_u16()), |_| ApiFailure::Unreadable)
+    let code = serde_json::from_slice::<ErrorEnvelope>(body).ok().map(|envelope| envelope.error.code);
+    match code.as_deref() {
+        Some(UNREADABLE_CODE) => ApiFailure::Unreadable,
+        Some(READ_LIMIT_CODE) => ApiFailure::ReadLimit,
+        _ => ApiFailure::Status(StatusCode::UNPROCESSABLE_ENTITY.as_u16()),
+    }
 }
 
 
@@ -2129,4 +2136,151 @@ pub async fn get_shell_session(client: &ApiClient, source: IpAddr, token: &Secre
     } else {
         Err(ApiFailure::NotFound)
     }
+}
+
+
+/// The events API's `PAGE_ROWS`: the page size and the pre-scan's item cap.
+pub const EVENTS_ITEMS: usize = 50;
+
+
+/// The events API's `MAX_CATEGORIES`.
+pub const MAX_EVENT_CATEGORIES: usize = 8;
+
+
+/// The events API's `MAX_HOST_BYTES`.
+pub const MAX_EVENTS_HOST_BYTES: usize = 128;
+
+
+/// The events API's `MAX_CURSOR_BYTES`.
+pub const MAX_EVENTS_CURSOR_BYTES: usize = 32;
+
+
+/// The events API's `MAX_TIME_DIGITS`.
+pub const MAX_EVENTS_TIME_DIGITS: usize = 13;
+
+
+/// The events API's `MAX_SKIP_DIGITS`.
+pub const MAX_EVENTS_SKIP_DIGITS: usize = 4;
+
+
+/// The events API's `MAX_SPAN_MS`.
+pub const MAX_EVENTS_SPAN_MS: u64 = 86_400_000;
+
+
+/// The events API's `MAX_TIE_SKIP`.
+pub const MAX_EVENTS_TIE_SKIP: u64 = 1_000;
+
+
+/// The events API's `DEFAULT_WINDOW`.
+pub const DEFAULT_EVENTS_WINDOW: &str = "1h";
+
+
+/// The events API's `WINDOWS` names with the text key of each label.
+pub const EVENTS_WINDOWS: [(&str, &str); 4] = [
+    ("15m", "events_window_15m"),
+    ("1h", "events_window_1h"),
+    ("6h", "events_window_6h"),
+    ("24h", "events_window_24h"),
+];
+
+
+/// One of the four window names, returned as the fixed one.
+pub fn events_window(text: &str) -> Option<&'static str> {
+    EVENTS_WINDOWS.iter().find(|(name, _)| *name == text).map(|(name, _)| *name)
+}
+
+
+/// The events API's `host_of` (copy): 1 to 128 ASCII bytes, a letter or digit first, then letters, digits, dot, underscore or hyphen.
+pub fn valid_events_host(host: &str) -> bool {
+    (1..=MAX_EVENTS_HOST_BYTES).contains(&host.len())
+        && host.starts_with(|first: char| first.is_ascii_alphanumeric())
+        && host
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+
+/// The events API's `canonical` (copy): ASCII digits without a leading zero, at most `max_digits`.
+pub fn events_number(text: &str, max_digits: usize) -> Option<u64> {
+    let plain =
+        !text.is_empty() && text.len() <= max_digits && text.bytes().all(|byte| byte.is_ascii_digit()) && (text == "0" || !text.starts_with('0'));
+    plain.then(|| text.parse::<u64>().ok()).flatten()
+}
+
+
+/// The events API's `parse_cursor` (copy): `<from_ms>.<before_ms>.<skip>`, canonical numbers, `from <= before`, a span of at most a day, a skip of at most 1000.
+pub fn valid_events_cursor(cursor: &str) -> bool {
+    let parts: Vec<&str> = cursor.split('.').collect();
+    match parts.as_slice() {
+        [from, before, skip] if cursor.len() <= MAX_EVENTS_CURSOR_BYTES => {
+            let numbers = (
+                events_number(from, MAX_EVENTS_TIME_DIGITS),
+                events_number(before, MAX_EVENTS_TIME_DIGITS),
+                events_number(skip, MAX_EVENTS_SKIP_DIGITS),
+            );
+            matches!(numbers, (Some(first), Some(last), Some(skipped))
+                if last.checked_sub(first).is_some_and(|span| span <= MAX_EVENTS_SPAN_MS) && skipped <= MAX_EVENTS_TIE_SKIP)
+        }
+        _ => false,
+    }
+}
+
+
+/// The API path of a checked query; a cursor carries its own window, so only one of the two is sent.
+pub fn events_path(query: &EventsQuery) -> String {
+    let mut pairs = Serializer::new(String::new());
+    match &query.cursor {
+        Some(cursor) => {
+            pairs.append_pair("cursor", cursor);
+        }
+        None => {
+            pairs.append_pair("window", query.window);
+        }
+    }
+    query.host.iter().for_each(|value| {
+        pairs.append_pair("host", value);
+    });
+    format!("events/search?{}", pairs.finish())
+}
+
+
+#[derive(Deserialize)]
+pub struct CategoryScan<'a> {
+    #[serde(borrow)]
+    pub category: Vec<&'a RawValue>,
+}
+
+
+/// Counts the items, then the categories of each item, on raw slices before any typed value is built.
+pub fn scan_events(bytes: &[u8]) -> Result<(), ApiFailure> {
+    let scan: ListScan = serde_json::from_slice(bytes)?;
+    if scan.items.len() > EVENTS_ITEMS {
+        Err(ApiFailure::Malformed("too many items"))
+    } else {
+        scan.items.iter().try_for_each(|item| {
+            let categories: CategoryScan = serde_json::from_str(item.get())?;
+            if categories.category.len() > MAX_EVENT_CATEGORIES {
+                Err(ApiFailure::Malformed("too many categories"))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+
+pub fn check_events(page: &EventsPageView) -> Result<(), ApiFailure> {
+    if page.next_cursor.as_deref().is_some_and(|cursor| !valid_events_cursor(cursor)) {
+        Err(ApiFailure::Malformed("cursor"))
+    } else {
+        Ok(())
+    }
+}
+
+
+pub async fn list_events(client: &ApiClient, source: IpAddr, token: &SecretString, query: &EventsQuery) -> Result<EventsPageView, ApiFailure> {
+    let bytes = call(client, source, Method::GET, &events_path(query), Some(token), None).await?;
+    scan_events(&bytes)?;
+    let page: EventsPageView = serde_json::from_slice(&bytes)?;
+    check_events(&page).map(|()| page)
 }

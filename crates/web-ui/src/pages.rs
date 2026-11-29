@@ -1,18 +1,18 @@
 use crate::api::{
     encode_asset_id, oncall_action_name, oncall_action_states, parse_dhcp_address, parse_dhcp_mac, risk_kind, valid_asset_id, valid_case_id,
     valid_dhcp_hostname, valid_id, valid_oncall_text, valid_pack_id, valid_shell_hash, valid_shell_reference, valid_shell_subject, valid_state_asset,
-    valid_state_id, valid_vuln_asset, valid_vuln_field, vuln_score, CERT_FILTERS, ID_LENGTH, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS,
-    MAX_ONCALL_FINGERPRINT_BYTES, MAX_RISK_VALUE, MAX_SHELL_REFERENCE_BYTES, MAX_SHELL_SUBJECT_BYTES, MAX_SOURCE_CHARS, MAX_STATE_ID_CHARS,
-    MIN_SHELL_FRAMES, OBSERVABLE_IOCS, OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS, RUN_CHANGED_KEY, SHELL_OPEN_ONLY,
-    STATE_VERDICTS, VERDICT_ALL, VULN_CVSS_MAX, VULN_EPSS_MAX,
+    valid_state_id, valid_vuln_asset, valid_vuln_field, vuln_score, CERT_FILTERS, EVENTS_WINDOWS, ID_LENGTH, MAX_COMMENT_CHARS,
+    MAX_EVENTS_HOST_BYTES, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_ONCALL_FINGERPRINT_BYTES, MAX_RISK_VALUE, MAX_SHELL_REFERENCE_BYTES,
+    MAX_SHELL_SUBJECT_BYTES, MAX_SOURCE_CHARS, MAX_STATE_ID_CHARS, MIN_SHELL_FRAMES, OBSERVABLE_IOCS, OBSERVABLE_KINDS, OBSERVABLE_PAPS,
+    OBSERVABLE_TLPS, RISK_KINDS, RUN_CHANGED_KEY, SHELL_OPEN_ONLY, STATE_VERDICTS, VERDICT_ALL, VULN_CVSS_MAX, VULN_EPSS_MAX,
 };
 use crate::model::{
     Alert, AlertDetailView, AlertPage, AssetDetailView, AssetPageView, AssetSummaryView, AttackListView, AttackReportItem, AttackReportView,
-    CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, FindingView, FindingsView, GrcListView,
-    GrcReportItem, GrcReportView, GroupListView, GroupView, Language, LeaseView, LinksPanel, LookupView, ObservableView, ObservablesPanel,
-    OncallAction, OncallAlertView, OncallListView, PostureFindingView, PostureRunView, PostureView, RiskDetailView, RiskEntityView, RiskListView,
-    RiskTruncatedView, ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView, StateAssetView, StateListView, StateView, TriageView,
-    VulnAssetView, VulnListView, VulnView,
+    CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, EventRowView, EventsPageView, EventsQuery,
+    FindingView, FindingsView, GrcListView, GrcReportItem, GrcReportView, GroupListView, GroupView, Language, LeaseView, LinksPanel, LookupView,
+    ObservableView, ObservablesPanel, OncallAction, OncallAlertView, OncallListView, PostureFindingView, PostureRunView, PostureView, RiskDetailView,
+    RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView, StateAssetView,
+    StateListView, StateView, TriageView, VulnAssetView, VulnListView, VulnView,
 };
 use crate::strings::{
     action_key, allowed_actions, case_severity_class, case_severity_key, dhcp_action_key, language_tag, posture_severity_key, posture_status_key,
@@ -197,6 +197,7 @@ pub fn layout_with(language: Language, title_key: &str, csrf: Option<&str>, swit
                         (go("/certificates", text(language, "nav_certs")))
                         (go("/alert-groups", text(language, "nav_groups")))
                         (go("/hunts", text(language, "nav_hunts")))
+                        (go("/events", text(language, "nav_events")))
                         (go("/compliance", text(language, "nav_compliance")))
                         (go("/vulnerabilities", text(language, "nav_vulns")))
                         (go("/dhcp", text(language, "nav_dhcp")))
@@ -1480,6 +1481,205 @@ pub fn hunts_page(language: Language, csrf: &str, list: &FindingsView) -> Markup
                 form method="get" action="/hunts" class="go" {
                     input type="hidden" name="cursor" value=(cursor);
                     button type="submit" { (text(language, "hunts_next")) }
+                }
+            }
+        },
+    )
+}
+
+
+pub const MILLIS_PER_SECOND: i64 = 1_000;
+
+
+pub const MILLIS_DIGITS: usize = 3;
+
+
+pub const EVENT_CUT_HOST: usize = 128;
+
+
+pub const EVENT_CUT_KIND: usize = 64;
+
+
+pub const EVENT_CUT_CATEGORY: usize = 64;
+
+
+pub const EVENT_CUT_ACTION: usize = 128;
+
+
+pub const EVENT_CUT_OUTCOME: usize = 64;
+
+
+pub const EVENT_CUT_DATASET: usize = 128;
+
+
+pub const EVENT_CUT_USER: usize = 128;
+
+
+pub const EVENT_CUT_IP: usize = 64;
+
+
+pub const EVENT_CUT_PROCESS: usize = 128;
+
+
+pub const EVENT_COLUMNS: [&str; 12] = [
+    "events_col_time",
+    "events_col_host",
+    "events_col_kind",
+    "events_col_category",
+    "events_col_action",
+    "events_col_outcome",
+    "events_col_dataset",
+    "events_col_user",
+    "events_col_source",
+    "events_col_destination",
+    "events_col_port",
+    "events_col_process",
+];
+
+
+/// Epoch milliseconds as UTC RFC 3339 with three fractional digits; out of range is the fixed "unknown".
+pub fn events_time(language: Language, milliseconds: i64) -> String {
+    let moment = OffsetDateTime::from_unix_timestamp(milliseconds.div_euclid(MILLIS_PER_SECOND))
+        .ok()
+        .and_then(|seconds| seconds.format(&Rfc3339).ok());
+    moment.map_or_else(
+        || text(language, "unknown").to_owned(),
+        |whole| {
+            format!(
+                "{}.{:0width$}Z",
+                whole.trim_end_matches('Z'),
+                milliseconds.rem_euclid(MILLIS_PER_SECOND),
+                width = MILLIS_DIGITS
+            )
+        },
+    )
+}
+
+
+/// A text the API already cut: shown through `clip_identity`, `-` when empty, and the bytes it left out beside it.
+pub fn event_text(language: Language, value: &str, omitted: u64, cut: usize) -> Markup {
+    html! {
+        @if value.is_empty() {
+            (NO_TIME)
+        } @else {
+            (clip_identity(language, value, cut))
+        }
+        @if omitted > 0 {
+            " "
+            span class="notice" { (counted_notice(language, "events_omitted_one", "events_omitted", omitted)) }
+        }
+    }
+}
+
+
+/// At most eight categories, each through `clip_identity`, with the entries and the cut ones the API counted.
+pub fn event_categories(language: Language, event: &EventRowView) -> Markup {
+    let shown: Vec<String> = event
+        .category
+        .iter()
+        .map(|entry| clip_identity(language, entry, EVENT_CUT_CATEGORY))
+        .collect();
+    html! {
+        @if shown.is_empty() {
+            (NO_TIME)
+        } @else {
+            (shown.join(", "))
+        }
+        @if event.category_cut > 0 {
+            " "
+            span class="notice" { (text(language, "events_cut").replace("{count}", &event.category_cut.to_string())) }
+        }
+        @if event.category_omitted > 0 {
+            " "
+            span class="notice" { (text(language, "events_more").replace("{count}", &event.category_omitted.to_string())) }
+        }
+    }
+}
+
+
+pub fn event_row(language: Language, event: &EventRowView) -> Markup {
+    let port = if event.destination_port == 0 {
+        NO_TIME.to_owned()
+    } else {
+        event.destination_port.to_string()
+    };
+    html! {
+        tr {
+            td { (events_time(language, event.time_ms)) }
+            td { (event_text(language, &event.host, event.host_omitted, EVENT_CUT_HOST)) }
+            td { (event_text(language, &event.kind, event.kind_omitted, EVENT_CUT_KIND)) }
+            td { (event_categories(language, event)) }
+            td { (event_text(language, &event.action, event.action_omitted, EVENT_CUT_ACTION)) }
+            td { (event_text(language, &event.outcome, event.outcome_omitted, EVENT_CUT_OUTCOME)) }
+            td { (event_text(language, &event.dataset, event.dataset_omitted, EVENT_CUT_DATASET)) }
+            td { (event_text(language, &event.user, event.user_omitted, EVENT_CUT_USER)) }
+            td { (event_text(language, &event.source_ip, event.source_ip_omitted, EVENT_CUT_IP)) }
+            td { (event_text(language, &event.destination_ip, event.destination_ip_omitted, EVENT_CUT_IP)) }
+            td { (port) }
+            td { (event_text(language, &event.process, event.process_omitted, EVENT_CUT_PROCESS)) }
+        }
+    }
+}
+
+
+pub fn events_filter_form(language: Language, query: &EventsQuery) -> Markup {
+    html! {
+        form method="get" action="/events" {
+            label {
+                (text(language, "events_window_label")) " "
+                select name="window" {
+                    @for (name, key) in EVENTS_WINDOWS.iter() {
+                        option value=(name) selected[*name == query.window] { (text(language, key)) }
+                    }
+                }
+            }
+            label {
+                (text(language, "events_col_host")) " "
+                input type="text" name="host" maxlength=(MAX_EVENTS_HOST_BYTES) value=(query.host.as_deref().unwrap_or(""));
+            }
+            div { (text(language, "events_host_hint")) }
+            button type="submit" { (text(language, "events_filter")) }
+        }
+    }
+}
+
+
+pub fn events_page(language: Language, csrf: &str, page: &EventsPageView, query: &EventsQuery) -> Markup {
+    let from = events_time(language, page.from_ms);
+    let before = events_time(language, page.before_ms);
+    layout(
+        language,
+        "title_events",
+        Some(csrf),
+        html! {
+            h1 { (text(language, "title_events")) }
+            (events_filter_form(language, query))
+            div { (text(language, "events_range").replace("{from}", &from).replace("{before}", &before)) }
+            @if page.tie_overflow {
+                div class="notice" { (text(language, "events_tie")) }
+            }
+            @if page.items.is_empty() {
+                div { (text(language, "events_empty")) }
+            } @else {
+                table {
+                    thead {
+                        tr {
+                            @for key in EVENT_COLUMNS.iter() { th { (text(language, key)) } }
+                        }
+                    }
+                    tbody {
+                        @for event in &page.items { (event_row(language, event)) }
+                    }
+                }
+            }
+            @if let Some(cursor) = &page.next_cursor {
+                form method="get" action="/events" class="go" {
+                    input type="hidden" name="cursor" value=(cursor);
+                    input type="hidden" name="window" value=(query.window);
+                    @if let Some(host) = &query.host {
+                        input type="hidden" name="host" value=(host);
+                    }
+                    button type="submit" { (text(language, "events_next")) }
                 }
             }
         },

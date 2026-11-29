@@ -2,7 +2,7 @@ use crate::model::Language;
 use crate::types::TextTable;
 
 
-pub const TEXT_COUNT: usize = 437;
+pub const TEXT_COUNT: usize = 467;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -455,6 +455,42 @@ pub const ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("shell_reason_channel_dead", "Channel lost"),
     ("shell_reason_user_close", "Closed by the user"),
     ("shell_reason_clock_skew", "Clock skew"),
+    ("nav_events", "Events"),
+    ("title_events", "Event search"),
+    ("events_empty", "No event in this window."),
+    ("events_next", "Older events"),
+    ("events_filter", "Search"),
+    ("events_window_label", "Window"),
+    ("events_window_15m", "Last 15 minutes"),
+    ("events_window_1h", "Last hour"),
+    ("events_window_6h", "Last 6 hours"),
+    ("events_window_24h", "Last 24 hours"),
+    ("events_range", "From {from} to {before} (UTC)."),
+    (
+        "events_tie",
+        "More than 1000 events in one millisecond: the rest of that millisecond is not listed.",
+    ),
+    ("events_omitted", "[{count} bytes omitted]"),
+    ("events_omitted_one", "[1 byte omitted]"),
+    ("events_more", "[{count} more]"),
+    ("events_cut", "[{count} cut]"),
+    (
+        "events_host_hint",
+        "Exact host name, at most 128 characters: a longer host cannot be filtered.",
+    ),
+    ("events_col_time", "Time (UTC)"),
+    ("events_col_host", "Host"),
+    ("events_col_kind", "Kind"),
+    ("events_col_category", "Category"),
+    ("events_col_action", "Action"),
+    ("events_col_outcome", "Outcome"),
+    ("events_col_dataset", "Dataset"),
+    ("events_col_user", "User"),
+    ("events_col_source", "Source IP"),
+    ("events_col_destination", "Destination IP"),
+    ("events_col_port", "Port"),
+    ("events_col_process", "Process"),
+    ("error_read_limit", "The read passed its limit: narrow the window or the host."),
 ];
 
 
@@ -920,6 +956,42 @@ pub const FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("shell_reason_channel_dead", "Canal perdu"),
     ("shell_reason_user_close", "Fermée par l'utilisateur"),
     ("shell_reason_clock_skew", "Dérive d'horloge"),
+    ("nav_events", "Événements"),
+    ("title_events", "Recherche d'événements"),
+    ("events_empty", "Aucun événement dans cette fenêtre."),
+    ("events_next", "Événements plus anciens"),
+    ("events_filter", "Rechercher"),
+    ("events_window_label", "Fenêtre"),
+    ("events_window_15m", "15 dernières minutes"),
+    ("events_window_1h", "Dernière heure"),
+    ("events_window_6h", "6 dernières heures"),
+    ("events_window_24h", "24 dernières heures"),
+    ("events_range", "De {from} à {before} (UTC)."),
+    (
+        "events_tie",
+        "Plus de 1000 événements dans une même milliseconde : le reste de cette milliseconde n'est pas listé.",
+    ),
+    ("events_omitted", "[{count} octets omis]"),
+    ("events_omitted_one", "[1 octet omis]"),
+    ("events_more", "[{count} de plus]"),
+    ("events_cut", "[{count} tronquées]"),
+    (
+        "events_host_hint",
+        "Nom d'hôte exact, 128 caractères au plus : un hôte plus long ne peut pas être filtré.",
+    ),
+    ("events_col_time", "Heure (UTC)"),
+    ("events_col_host", "Hôte"),
+    ("events_col_kind", "Genre"),
+    ("events_col_category", "Catégorie"),
+    ("events_col_action", "Action"),
+    ("events_col_outcome", "Résultat"),
+    ("events_col_dataset", "Jeu de données"),
+    ("events_col_user", "Utilisateur"),
+    ("events_col_source", "IP source"),
+    ("events_col_destination", "IP destination"),
+    ("events_col_port", "Port"),
+    ("events_col_process", "Processus"),
+    ("error_read_limit", "La lecture a dépassé sa limite : réduisez la fenêtre ou l'hôte."),
 ];
 
 
