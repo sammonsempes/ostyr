@@ -1,6 +1,7 @@
 use crate::error::ImportError;
 use crate::model::{Asset, AssetKind, Conflict, Event, Observation, Outcome};
-use crate::reconcile::{find_asset, is_reserved_attribute, is_reserved_source, reconcile};
+use crate::observe::is_api_source;
+use crate::reconcile::{canonical_observation, find_asset, is_reserved_attribute, is_reserved_source, reconcile};
 use crate::types::{ColumnMap, IdSet, KeyColumnMap, ObservedMap, RawRow, RowMap, TruthMap};
 use core_config::load::load_file;
 use serde::Deserialize;
@@ -70,7 +71,7 @@ pub struct ImportState {
 /// Refuses the reserved source and attribute names of `reconcile`; the error names the field, never the value.
 pub fn check_mapping(mapping: &ImportMapping) -> Result<(), ImportError> {
     let attribute_reserved = mapping.attributes.keys().any(|name| is_reserved_attribute(name));
-    match (is_reserved_source(&mapping.source), attribute_reserved) {
+    match (is_reserved_source(&mapping.source) || is_api_source(&mapping.source), attribute_reserved) {
         (true, _) => Err(ImportError::ReservedName { field: "source" }),
         (false, true) => Err(ImportError::ReservedName { field: "attributes" }),
         (false, false) => Ok(()),
@@ -219,10 +220,11 @@ pub fn apply_row(state: ImportState, raw: RawRow, mapping: &ImportMapping, truth
     match parsed {
         Err(reason) => reject(state, line, reason),
         Ok(row) => {
-            let observation = to_observation(&row, mapping);
-            match reconcile(&state.inventory, &observation, truth) {
+            let reconciled = canonical_observation(&to_observation(&row, mapping))
+                .and_then(|observation| reconcile(&state.inventory, &observation, truth).map(|outcome| (observation, outcome)));
+            match reconciled {
                 Err(error) => reject(state, line, error.to_string()),
-                Ok(outcome) => record_outcome(state, &observation, outcome),
+                Ok((observation, outcome)) => record_outcome(state, &observation, outcome),
             }
         }
     }

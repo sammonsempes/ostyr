@@ -827,3 +827,27 @@ async fn a_second_interrupt_during_a_round_is_logged_by_name_and_ignored() -> Te
     assert!(done.contains("created=0"), "{done}");
     Ok(())
 }
+
+
+const LEGACY_COUNT_SQL: &str = "count(*)::text FROM cmdb_identity_keys";
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_start_logs_the_legacy_mac_count_of_the_tenant() -> TestResult {
+    let state = behaviour(false, false);
+    let rig = rig(handler_of(&state))?;
+    let (fake, ca_pem) = fake_with(Arc::new(|sql| {
+        if sql.contains(LEGACY_COUNT_SQL) {
+            Reply::Rows(vec![vec!["3".to_owned()]])
+        } else {
+            Reply::Done
+        }
+    }))
+    .await?;
+    let site = write_site(&rig, fake.port, &ca_pem)?;
+    let mut running = spawn_service(&site.settings_file)?;
+    let line = tokio::task::block_in_place(|| wait_for_line(&running, "cmdb.mac_legacy count=3"))?;
+    assert!(line.contains(&format!("tenant={}", rig.settings.tenant)), "{line}");
+    signal(&running, "-TERM")?;
+    tokio::task::block_in_place(|| exits_zero(&mut running))
+}

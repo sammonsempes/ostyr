@@ -6,6 +6,7 @@ use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT
 use cmdb::alerting::reconcile_with_alerts;
 use cmdb::backend::ACTOR;
 use cmdb::model::{AssetKind, IdentityKey, Limits, Observation};
+use cmdb::observe::is_api_source;
 use cmdb::pg::pg_executor;
 use cmdb::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use core_config::load::load_module;
@@ -26,6 +27,9 @@ const SOURCE_INDEX: usize = 2;
 const SERIAL_INDEX: usize = 3;
 
 
+const REFUSED_SOURCE: &str = "the source name `api` belongs to the REST route";
+
+
 const USAGE: &str = "usage: cmdb_reconcile <module.yaml> <tenant> <source> <serial>";
 
 
@@ -34,6 +38,7 @@ async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let tenant = arguments.get(1).ok_or(USAGE)?;
     let source = arguments.get(SOURCE_INDEX).ok_or(USAGE)?;
     let serial = arguments.get(SERIAL_INDEX).ok_or(USAGE)?;
+    (!is_api_source(source)).then_some(()).ok_or(REFUSED_SOURCE)?;
     let loaded = load_module(Path::new(module_file))?;
     let (opened, _pg_file) = open_pg_engine_from(Path::new(module_file), &loaded, core_api::server::new_listener(), ACTOR)?;
     let engine = Arc::new(opened);
