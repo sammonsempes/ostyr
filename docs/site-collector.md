@@ -1,6 +1,6 @@
 # Site collector service
 
-`ostyr-site-collector <settings.yaml>` receives syslog and NetFlow/IPFIX datagrams (SNMP traps are not served yet, T924) from the local network and hands them to the agent spool as ECS events.
+`ostyr-site-collector <settings.yaml>` receives syslog, NetFlow/IPFIX and SNMP trap datagrams from the local network and hands them to the agent spool as ECS events.
 
 ## Settings
 
@@ -9,6 +9,8 @@ The listener settings of the collector, plus three paths read once at start (a c
 - `audit_file`: the append-only audit file (required).
 - `spool_dir`: the collector's own disk buffer (required, owned by the collector user, not writable by group or others).
 - `agent_spool_file`: the agent's spool file (optional). Its directory must be owned by the user the collector runs as and not writable by group or others; run the collector under the agent's user.
+
+`kind: snmp_trap` serves SNMP v1 and v2c traps and informs on UDP, under the same admission, rate and per-source limits as syslog. The community string is never stored, logged or forwarded (the varbind `snmpTrapCommunity` shows `[redacted]`). A trap whose rendered record exceeds 4 096 bytes is dropped whole and counted in `dropped_too_long`. The collector never replies, so an inform is not acknowledged: the sender retries it (net-snmp: 5 retries, so up to six events per inform) and logs a delivery failure. Retries share the event labels `snmp_request_id` and `snmp_uptime_ticks` and the source: dedupe informs on (`source.ip`, `snmp_request_id`, `snmp_uptime_ticks`), never on `collector_sequence`. A trap event's `@timestamp` is the forward time.
 
 `tenant` and `kind` are start-only too. Everything else (listen address, limits, declared sources) applies on `SIGHUP` or when the file is replaced.
 

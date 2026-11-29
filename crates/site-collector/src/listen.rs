@@ -7,13 +7,14 @@ use crate::listen_model::{
     PRUNE_INTERVAL_MS, SEVERITY_MASK,
 };
 use crate::listen_settings::{collector_config_of, declared_keys, source_key};
-use crate::model::{DropReason, Outcome, MAX_MESSAGE_BYTES};
+use crate::model::{DropReason, Outcome, MAX_MESSAGE_BYTES, MAX_TRAP_BYTES};
 use crate::process::process_datagram;
 use crate::spool::append;
 use crate::spool_model::{Priority, Spool};
 use crate::template::set_declared;
 use crate::template::{age_limit_ms, prune_expired};
 use crate::template_model::TemplateCache;
+use crate::trap_listen::handle_trap_datagram;
 use crate::types::{Millis, NowFn, RecvFn, YearFn};
 use core_config::reload::{current_config, ReloadEngine};
 use std::io::ErrorKind;
@@ -94,6 +95,7 @@ pub fn receive_buffer_len(kind: ListenerKind) -> usize {
     match kind {
         ListenerKind::Syslog => MAX_MESSAGE_BYTES + 1,
         ListenerKind::Netflow => MAX_TEMPLATE_DATAGRAM_BYTES + 1,
+        ListenerKind::SnmpTrap => MAX_TRAP_BYTES + 1,
     }
 }
 
@@ -103,6 +105,7 @@ pub fn handle_datagram(runtime: &mut Runtime, source: SocketAddr, payload: &[u8]
     match runtime.applied.kind {
         ListenerKind::Syslog => handle_syslog_datagram(runtime, source, payload, now, year),
         ListenerKind::Netflow => handle_flow_datagram(runtime, source, payload, now),
+        ListenerKind::SnmpTrap => handle_trap_datagram(runtime, source, payload, now),
     }
 }
 

@@ -249,6 +249,15 @@ fn v2c_trap_with_three_varbinds() -> TestResult {
 
 
 #[test]
+fn v2_records_carry_the_request_id_and_v1_has_none() -> TestResult {
+    let inform = parse_default(&v2_message(PDU_INFORM, COMMUNITY, &v2_header(UPTIME, LINK_DOWN)))?;
+    assert!(inform.request_id.is_some());
+    assert_eq!(parse_default(&fixture("v1_coldstart.bin")?)?.request_id, None);
+    Ok(())
+}
+
+
+#[test]
 fn v2c_inform_is_kind_inform() -> TestResult {
     let record = parse_default(&v2_message(PDU_INFORM, COMMUNITY, &v2_header(UPTIME, LINK_DOWN)))?;
     assert_eq!(record.kind, TrapKind::Inform);

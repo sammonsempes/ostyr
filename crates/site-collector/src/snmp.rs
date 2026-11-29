@@ -198,6 +198,7 @@ fn v1_record(datagram: &[u8], message: &SnmpMessage, pdu: &SnmpTrapPdu, limits: 
         trap_oid: v1_trap_oid(&enterprise, pdu.generic_trap, pdu.specific_trap)?,
         agent_address: Some(address),
         uptime_ticks: pdu.timestamp,
+        request_id: None,
         varbinds,
         varbinds_omitted,
     })
@@ -230,6 +231,7 @@ fn v2_record(message: &SnmpMessage, pdu: &SnmpGenericPdu, kind: TrapKind, limits
         trap_oid: trap_oid_of(trap_variable)?,
         agent_address: None,
         uptime_ticks: uptime_of(uptime_variable)?,
+        request_id: Some(pdu.req_id),
         varbinds,
         varbinds_omitted,
     })
