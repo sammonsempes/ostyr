@@ -22,10 +22,12 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 axum = "0.8"
+cert-inventory = { path = "../cert-inventory" }
 cmdb = { path = "../cmdb" }
 core-api = { path = "../core-api" }
 core-auth = { path = "../core-auth" }
 grc = { path = "../grc" }
+oncall = { path = "../oncall" }
 status-page = { path = "../status-page" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 tempfile = "3"

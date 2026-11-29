@@ -85,6 +85,107 @@ pub enum Command {
         #[command(subcommand)]
         action: AttackPathsCommand,
     },
+    Oncall {
+        #[command(subcommand)]
+        action: OncallCommand,
+    },
+    Certs {
+        #[command(subcommand)]
+        action: CertsCommand,
+    },
+}
+
+
+#[derive(Subcommand)]
+pub enum OncallCommand {
+    /// Lists the open on-call alerts (there is no cursor).
+    List {
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        limit: Option<u32>,
+    },
+    /// Shows one on-call alert.
+    Show { id: String },
+}
+
+
+#[derive(Subcommand)]
+pub enum CertsCommand {
+    /// Lists the certificates by expiry; the next cursor is printed when there are more.
+    List {
+        /// Only certificates expiring before this Unix time in seconds.
+        #[arg(long)]
+        expiring_before: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=500))]
+        limit: Option<u32>,
+        /// The printed text form of the cursor (percent-encoded), exactly as the previous page showed it.
+        #[arg(long, allow_hyphen_values = true)]
+        cursor: Option<String>,
+    },
+    /// Shows one certificate by its lowercase SHA-256 fingerprint.
+    Show { fingerprint: String },
+}
+
+
+#[derive(Deserialize)]
+pub struct OncallAlertView {
+    pub id: i64,
+    pub fingerprint: String,
+    pub state: String,
+    pub level: u32,
+    pub occurrences: i64,
+    pub opened_at: String,
+    pub acknowledged_at: Option<String>,
+    pub resolved_at: Option<String>,
+}
+
+
+#[derive(Deserialize)]
+pub struct OncallListReply {
+    pub items: Vec<OncallAlertView>,
+    pub skipped: usize,
+}
+
+
+#[derive(Deserialize)]
+pub struct CertView {
+    pub fingerprint: String,
+    pub subject: String,
+    pub issuer: String,
+    pub dns_names: Vec<String>,
+    pub not_before: String,
+    pub not_after: String,
+    pub key_type: String,
+    pub key_bits: Option<u64>,
+    pub self_signed: bool,
+    pub first_seen: String,
+    pub last_seen: String,
+    pub expiry: String,
+}
+
+
+#[derive(Deserialize)]
+pub struct CertListReply {
+    pub items: Vec<CertView>,
+    pub skipped: usize,
+    pub next_cursor: Option<String>,
+}
+
+
+#[derive(Deserialize)]
+pub struct SightingView {
+    pub kind: String,
+    pub reference: String,
+    pub last_seen: String,
+}
+
+
+#[derive(Deserialize)]
+pub struct CertDetailReply {
+    #[serde(flatten)]
+    pub cert: CertView,
+    pub sightings: Vec<SightingView>,
+    pub sightings_skipped: usize,
+    pub sightings_truncated: bool,
 }
 
 

@@ -87,6 +87,8 @@ pub enum CliError {
     Unavailable,
     #[error("alert groups unavailable, retry later")]
     GroupsUnavailable,
+    #[error("the server cannot show this item")]
+    Unreadable,
     #[error("apply cancelled")]
     Cancelled,
 }
