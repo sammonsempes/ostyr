@@ -2,6 +2,7 @@ use crate::condition::{evaluate, to_steps, Step};
 use crate::error::{redacted, CorrelationError};
 use crate::field::field_texts;
 use crate::level::{check_title, parse_level, Level, DEFAULT_LEVEL};
+use crate::pack::shown_id;
 use crate::selection::{compile_selection, selection_matches};
 use crate::types::{Selection, SelectionResults};
 use serde_json::Value;
@@ -103,10 +104,30 @@ fn logsource<'a>(rule: &Rule, mapping: &'a FieldMapping) -> Result<Source<'a>, S
 }
 
 
+/// The rule title of a parser error, before any title check, shown through `shown_id`.
+pub fn shown_parse_rule(error: SigmaError) -> SigmaError {
+    match error {
+        SigmaError::Unsupported { rule, construct } => SigmaError::Unsupported {
+            rule: shown_id(&rule),
+            construct,
+        },
+        SigmaError::BadCondition { rule, reason } => SigmaError::BadCondition {
+            rule: shown_id(&rule),
+            reason,
+        },
+        other => other,
+    }
+}
+
+
 /// Compiles the text of one Sigma rule; `name` is the rule's `name` key, which the SQL parser drops.
 pub fn compile_base(text: &str, name: Option<String>, mapping: &FieldMapping) -> Result<BaseRule, CorrelationError> {
-    let rule = parse_rule(text).map_err(redacted)?;
-    check_title(rule.id.as_deref().unwrap_or(UNTITLED), &rule.title)?;
+    let rule = parse_rule(text).map_err(|error| redacted(shown_parse_rule(error)))?;
+    rule.id
+        .iter()
+        .chain(name.iter())
+        .try_for_each(|identifier| check_title(UNTITLED, identifier))?;
+    check_title(&rule.id.as_deref().map_or_else(|| UNTITLED.to_string(), shown_id), &rule.title)?;
     let level = parse_level(&rule.title, rule.level.as_deref())?.unwrap_or(DEFAULT_LEVEL);
     let source = logsource(&rule, mapping)?;
     let selections = rule
