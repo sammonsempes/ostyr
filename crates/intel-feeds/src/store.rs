@@ -1,10 +1,12 @@
 use crate::canon::canonicalise;
 use crate::config::FeedConfig;
-use crate::limits::{DEFAULT_TTL_SECONDS, MAX_BATCH_BYTES, MAX_IDENTIFIER_BYTES, MAX_LOGGED_FEED_NAMES, MAX_READ_ROWS, MAX_ROWS_PER_BATCH};
+use crate::limits::{
+    DEFAULT_TTL_SECONDS, MAX_BATCH_BYTES, MAX_IDENTIFIER_BYTES, MAX_LOGGED_FEED_NAMES, MAX_READ_ROWS, MAX_ROWS_PER_BATCH, MAX_SCAN_ROWS,
+};
 use crate::model::{Ioc, Source, Tlp};
 use crate::types::{IocKey, TtlDefaults};
 use serde_json::json;
-use siem_ingest::reader_profile::pin_clause;
+use siem_ingest::reader_profile::{pin_clause, OVERFLOW_MODE, OVERFLOW_MODES, RESET_SETTINGS};
 use std::collections::BTreeMap;
 use thiserror::Error;
 use time::{Duration, OffsetDateTime};
@@ -360,9 +362,27 @@ pub fn read_source(database: &str, table: &str) -> Result<String, StoreError> {
 }
 
 
+/// The scan pins of every IOC read: rows read from the table and groups held, both `throw` through the shared overflow modes.
+pub fn scan_limits(groups: u64) -> Vec<(&'static str, String)> {
+    vec![(ROWS_TO_READ, MAX_SCAN_ROWS.to_string()), (ROWS_TO_GROUP_BY, groups.to_string())]
+}
+
+
+/// The scan pin of the keys query alone: its groups stream, so a group cap would arrive after the headers as a cut body.
+pub fn keys_limits() -> Vec<(&'static str, String)> {
+    vec![(ROWS_TO_READ, MAX_SCAN_ROWS.to_string())]
+}
+
+
+pub const ROWS_TO_READ: &str = "max_rows_to_read";
+
+
+pub const ROWS_TO_GROUP_BY: &str = "max_rows_to_group_by";
+
+
 /// One tenant's live network and domain values, one row each, one more than the cap so the reader can tell a truncated list from a full one; the pins are in its `SETTINGS` clause.
 pub fn read_statement(database: &str, table: &str) -> Result<String, StoreError> {
-    let pins = pin_clause(&[], MAX_READ_ROWS as u64 + 1);
+    let pins = pin_clause(&scan_limits(MAX_READ_ROWS as u64 + 1), MAX_READ_ROWS as u64 + 1);
     Ok(format!(
         "SELECT s.`ioc_type` AS `ioc_type`, s.`value` AS `value`, {} {} ORDER BY `ioc_type`, `value` LIMIT {{limit:UInt64}}{pins} FORMAT JSONEachRow",
         merged_columns(),
@@ -373,7 +393,7 @@ pub fn read_statement(database: &str, table: &str) -> Result<String, StoreError>
 
 /// The keys the read would return, on the same source, for the writer's budget.
 pub fn keys_statement(database: &str, table: &str) -> Result<String, StoreError> {
-    let pins = pin_clause(&[], MAX_READ_ROWS as u64 + 1);
+    let pins = pin_clause(&keys_limits(), MAX_READ_ROWS as u64 + 1);
     Ok(format!(
         "SELECT s.`ioc_type` AS `ioc_type`, s.`value` AS `value` {} LIMIT {{limit:UInt64}}{pins} FORMAT JSONEachRow",
         read_source(database, table)?
@@ -383,7 +403,7 @@ pub fn keys_statement(database: &str, table: &str) -> Result<String, StoreError>
 
 /// The tenant's live rows of every type, one number.
 pub fn count_statement(database: &str, table: &str) -> Result<String, StoreError> {
-    let pins = pin_clause(&[], COUNT_ROWS);
+    let pins = pin_clause(&scan_limits(MAX_READ_ROWS as u64 + 1), COUNT_ROWS);
     Ok(format!(
         "SELECT toUInt32(count()) AS `live` FROM {} FINAL WHERE `tenant` = {{tenant:String}} AND `expires_at` > toDateTime({{now:UInt32}}) \
          LIMIT {{limit:UInt64}}{pins} FORMAT JSONEachRow",
@@ -394,7 +414,7 @@ pub fn count_statement(database: &str, table: &str) -> Result<String, StoreError
 
 /// The feeds holding the most live rows of the tenant, whatever the settings say today.
 pub fn top_statement(database: &str, table: &str) -> Result<String, StoreError> {
-    let pins = pin_clause(&[], MAX_LOGGED_FEED_NAMES as u64 + 1);
+    let pins = pin_clause(&scan_limits(MAX_READ_ROWS as u64 + 1), MAX_LOGGED_FEED_NAMES as u64 + 1);
     Ok(format!(
         "SELECT `feed`, toUInt32(count()) AS `live` FROM {} FINAL WHERE `tenant` = {{tenant:String}} AND `expires_at` > toDateTime({{now:UInt32}}) \
          GROUP BY `feed` ORDER BY `live` DESC, `feed` LIMIT {MAX_LOGGED_FEED_NAMES}{pins} FORMAT JSONEachRow",
@@ -405,7 +425,7 @@ pub fn top_statement(database: &str, table: &str) -> Result<String, StoreError> 
 
 /// The bytes the read reply would hold for the same values: the JSON size of the value plus the widest feed and version among its rows plus a fixed overhead per row, clamped to a `UInt32`.
 pub fn bytes_statement(database: &str, table: &str) -> Result<String, StoreError> {
-    let pins = pin_clause(&[], COUNT_ROWS);
+    let pins = pin_clause(&scan_limits(MAX_READ_ROWS as u64 + 1), COUNT_ROWS);
     Ok(format!(
         "SELECT toUInt32(least(sum(length(toJSONString(`value`)) + `feed_bytes` + `version_bytes` + {ROW_OVERHEAD}), {BYTES_CLAMP})) AS `bytes` FROM \
          (SELECT s.`value` AS `value`, max(length(toJSONString(s.`feed`))) AS `feed_bytes`, max(length(toJSONString(s.`feed_version`))) AS `version_bytes` \
@@ -447,12 +467,25 @@ pub fn drop_dictionary_statement(database: &str, dictionary: &str) -> Result<Str
 }
 
 
+/// Every overflow mode `throw` and every reset of the HTTP reads, escaped for the quoted `QUERY`: a profile never cuts or drops a value silently.
+pub fn dictionary_modes() -> String {
+    OVERFLOW_MODES
+        .iter()
+        .map(|name| format!("{name} = '{OVERFLOW_MODE}'"))
+        .chain(RESET_SETTINGS.iter().map(|(name, value)| format!("{name} = {value}")))
+        .map(|pin| pin.replace('\'', "\\'"))
+        .collect::<Vec<String>>()
+        .join(", ")
+}
+
+
 /// The dictionary reads the whole table as `user`, a loopback no-password identity over the secure native `port`: no credential is in the DDL text.
 pub fn dictionary_ddl(database: &str, table: &str, dictionary: &str, user: &str, port: u16) -> Result<String, StoreError> {
     let source = ioc_table(database, table)?;
     quote_identifier(user)?;
     let target = qualified(database, dictionary)?;
     let merged = merged_columns().replace('\'', "\\'");
+    let modes = dictionary_modes();
     Ok(format!(
         "CREATE DICTIONARY {target} (\n    \
          `prefix` String,\n    \
@@ -469,7 +502,7 @@ pub fn dictionary_ddl(database: &str, table: &str, dictionary: &str, user: &str,
          PRIMARY KEY `prefix`\n\
          SOURCE(CLICKHOUSE(USER '{user}' HOST '127.0.0.1' PORT {port} SECURE 1 QUERY 'SELECT s.`value` AS `prefix`, s.`tenant` AS `tenant`, s.`value` AS `indicator`, {merged} \
          FROM {source} AS s FINAL WHERE s.`ioc_type` IN (\\'ipv4\\', \\'ipv6\\', \\'cidr\\') AND s.`expires_at` > now() \
-         GROUP BY s.`tenant`, s.`value` {PUBLISHED}'))\n\
+         GROUP BY s.`tenant`, s.`value` {PUBLISHED} SETTINGS {modes}'))\n\
          LAYOUT(IP_TRIE)\n\
          LIFETIME(MIN 30 MAX 300)"
     ))
