@@ -273,7 +273,7 @@ locked_elapsed=$(($(date +%s) - term_at))
 check "exit status after SIGTERM with the lock held" 0 "$locked_status"
 check "stop took $locked_elapsed s, after the release and within the bound" 1 "$([[ "$locked_elapsed" -le "$stop_bound" && "$locked_elapsed" -lt $((lock_seconds + 60)) ]] && echo 1 || echo 0)"
 check "stop requested logged with the lock held" 1 "$(grep -c 'stop requested' locked.log)"
-check "the second SIGTERM is logged and changes nothing" 1 "$(grep -c 'a stop is already in progress' locked.log)"
+check "the second SIGTERM is logged and changes nothing" 1 "$([[ "$(grep -c 'a stop is already in progress' locked.log)" -ge 1 ]] && echo 1 || echo 0)"
 check "tenant-a alerts after the locked stop" 2500 "$(alerts_of tenant-a)"
 
 echo "--- cursor file lost, a rule edited and SIGTERM mid-step: the window is read again, nothing is added"

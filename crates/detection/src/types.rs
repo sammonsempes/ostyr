@@ -72,7 +72,7 @@ pub type ElapsedFn<'a> = dyn Fn() -> Duration + 'a;
 pub type RetroReadFn<'a> = dyn Fn(&RetroQuery) -> Result<RetroOutcome, RetroError> + 'a;
 
 
-/// Stores alerts under the tenant; the real one is `commit_pg`.
+/// Stores alerts under the tenant; the real one is `commit_pg_unless_stopped`.
 pub type RetroInsertFn<'a> = dyn Fn(&str, &[AlertRecord]) -> Result<usize, SinkError> + 'a;
 
 
@@ -107,8 +107,8 @@ pub type SyncDirAtFn = fn(&StateDir) -> io::Result<()>;
 pub type RetroWindowFn = fn(&RetroSettings, &FieldMapping, &RetroQuery) -> Result<RetroOutcome, RetroError>;
 
 
-/// Stores alerts through the retro thread's own connection; the real one is `commit_pg`.
-pub type RetroCommitFn = fn(&PgStore, &str, &[AlertRecord]) -> Result<usize, SinkError>;
+/// Stores alerts through the retro thread's own connection; the real one is `commit_pg_unless_stopped`.
+pub type RetroCommitFn = fn(&PgStore, bool, &str, &[AlertRecord]) -> Result<usize, SinkError>;
 
 
 /// The SIGHUP stream registered before any read, queued until its engine exists (nothing on a host without signals).

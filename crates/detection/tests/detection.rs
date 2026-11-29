@@ -32,7 +32,8 @@ use detection::model::{
     MAX_STORED_EVENT_IDS,
 };
 use detection::pg::{
-    alert_of, commit_pg, commit_with, has_open_link, open_pg_store, pg_commit, screen_records, severity_of, stored_ids, system_micros,
+    alert_of, commit_pg, commit_pg_unless_stopped, commit_with, has_open_link, open_pg_store, pg_commit, screen_records, severity_of, stored_ids,
+    system_micros,
 };
 use detection::run::{detection_pipeline, run_detection, run_service};
 use detection::settings::{check_backoff, check_fixed, fixed_paths, load_detection_file, open_ingest, open_pg_engine, open_rules_engine};
@@ -47,6 +48,7 @@ use rcgen::SanType;
 use serde_json::Value;
 use siem_ingest::model::{Document, Pipeline, Wiring};
 use siem_ingest::pipeline::run_cycle;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::error::Error;
 use std::fs;
@@ -2040,6 +2042,43 @@ fn a_closed_connection_is_replaced_and_an_unreachable_database_is_an_error() -> 
     assert!(closed);
     assert!(matches!(commit_pg(&store, "a", &batch), Err(SinkError::Database(_))));
     assert!(store.link.lock().map_err(|_| "poisoned")?.is_none());
+    Ok(())
+}
+
+
+#[test]
+fn a_stopped_commit_reconnects_never_and_a_connection_dropped_at_the_stop_is_not_replaced() -> TestResult {
+    let (database, bench) = pg_bench()?;
+    let store = pg_store_over(&bench)?;
+    let batch = [alert_record("a", &["e1"])];
+    assert!(matches!(
+        commit_pg_unless_stopped(&store, true, "a", &batch),
+        Err(SinkError::RetroStopped)
+    ));
+    assert_eq!(commit_pg_unless_stopped(&store, true, "a", &[])?, 0);
+    assert_eq!(commit_pg_unless_stopped(&store, false, "a", &batch)?, 1);
+    assert_eq!(commit_pg_unless_stopped(&store, true, "a", &batch)?, 1);
+    let Database { runtime, mut fake, .. } = database;
+    let passwords_before = std::iter::repeat_with(|| fake.passwords.try_recv()).take_while(Result::is_ok).count();
+    assert_eq!(passwords_before, 1);
+    let held = Cell::new(Some(runtime));
+    let drop_at_the_stop = || {
+        drop(held.take());
+        (0..POLL_ATTEMPTS).for_each(|_| {
+            if has_open_link(&store) {
+                std::thread::sleep(POLL_STEP);
+            }
+        });
+        true
+    };
+    assert!(has_open_link(&store));
+    let stopped = drop_at_the_stop();
+    assert!(!has_open_link(&store));
+    assert!(matches!(
+        commit_pg_unless_stopped(&store, stopped, "a", &batch),
+        Err(SinkError::RetroStopped)
+    ));
+    assert!(fake.passwords.try_recv().is_err());
     Ok(())
 }
 
