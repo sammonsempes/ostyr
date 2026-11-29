@@ -254,7 +254,8 @@ fn vulns_hidden_characters_are_escaped_in_text_and_json() -> TestResult {
     assert!(text.out.contains("p\\u{1b}[2J\\u{202e}\\u{2066}x\\\\u{202e}"), "{}", text.out);
     assert!(text.out.contains("R\\u{7}\u{5d0}"));
     assert!(text.out.contains("h\\u{1b}\\u{5d0}\t"));
-    assert!(text.out.contains("next cursor: 5%20a%1B%20b%20c%20d"));
+    assert!(text.out.contains("unusable server cursor"));
+    assert!(!text.out.contains("next cursor") && !text.out.contains("%1B"));
     assert!(!text.out.contains('\u{1b}') && !text.out.contains('\u{202e}') && !text.out.contains('\u{7}'));
     let json = invoke(
         &offline_args(dir.path(), &["--output", "json", "vulns", "list"]),

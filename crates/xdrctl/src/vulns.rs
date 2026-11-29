@@ -33,6 +33,9 @@ pub const CURSOR_PUNCTUATION: &str = "._~%-";
 pub const NONE_MARK: &str = "-";
 
 
+pub const UNUSABLE_CURSOR_LINE: &str = "unusable server cursor: the server sent a cursor this client cannot use, not printed";
+
+
 pub const TABLE_HEADER: &str = "asset\tecosystem\tpackage\trecord\tinstalled\tfixed\tcvss\tepss\tkev\tpriority\tfirst seen\tlast seen";
 
 
@@ -112,6 +115,16 @@ pub fn cursor_text(cursor: &str) -> String {
 }
 
 
+/// The footer line for a server cursor: its text form when `usable` accepts it, else a fixed "unusable" line that never carries the cursor.
+pub fn next_cursor_line(cursor: &str, usable: fn(&str) -> bool) -> String {
+    if usable(cursor) {
+        format!("next cursor: {}", cursor_text(cursor))
+    } else {
+        UNUSABLE_CURSOR_LINE.to_owned()
+    }
+}
+
+
 /// Decodes the text form: only `[A-Za-z0-9._~%-]` with every `%` followed by two hex digits; the result is the store's cursor.
 pub fn decode_cursor(text: &str) -> Result<String, CliError> {
     let alphabet_ok = text
@@ -136,7 +149,7 @@ pub fn list_text(reply: &FindingsListReply) -> String {
     let footer = reply
         .next_cursor
         .as_deref()
-        .map_or_else(|| "no more findings".to_owned(), |cursor| format!("next cursor: {}", cursor_text(cursor)));
+        .map_or_else(|| "no more findings".to_owned(), |cursor| next_cursor_line(cursor, valid_vuln_cursor));
     std::iter::once(TABLE_HEADER.to_owned())
         .chain(reply.items.iter().map(finding_row))
         .chain(skipped_line(reply.skipped))

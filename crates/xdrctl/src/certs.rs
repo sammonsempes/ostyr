@@ -2,7 +2,7 @@ use crate::alerts::NONE_MARK;
 use crate::error::CliError;
 use crate::model::{CertDetailReply, CertListReply, CertView, Context, Report, SightingView};
 use crate::reports::{fetch, parse_reply, shown};
-use crate::vulns::{cursor_text, decode_cursor};
+use crate::vulns::{decode_cursor, next_cursor_line};
 use percent_encoding::utf8_percent_encode;
 
 
@@ -124,10 +124,10 @@ pub fn truncated_line(total: usize, cap: usize) -> Option<String> {
 
 pub fn list_text(reply: &CertListReply, limit: Option<u32>) -> String {
     let cap = limit.unwrap_or(DEFAULT_LIMIT) as usize;
-    let footer = reply.next_cursor.as_deref().map_or_else(
-        || "no more certificates".to_owned(),
-        |cursor| format!("next cursor: {}", cursor_text(cursor)),
-    );
+    let footer = reply
+        .next_cursor
+        .as_deref()
+        .map_or_else(|| "no more certificates".to_owned(), |cursor| next_cursor_line(cursor, valid_cert_cursor));
     std::iter::once(TABLE_HEADER.to_owned())
         .chain(reply.items.iter().take(cap).map(cert_row))
         .chain(truncated_line(reply.items.len(), cap))

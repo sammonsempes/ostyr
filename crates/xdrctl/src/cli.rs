@@ -3,13 +3,16 @@ use crate::assets::{assets_list, assets_show};
 use crate::cases::{cases_list, cases_show};
 use crate::certs::{certs_list, certs_show};
 use crate::commands::{apply_command, audit_verify, config_validate, login, logout, plan_command, whoami};
+use crate::compliance::{compliance_list, compliance_show};
+use crate::dhcp::{dhcp_at, dhcp_mac};
 use crate::error::CliError;
 use crate::groups::alert_groups;
 use crate::model::{
-    AlertsCommand, AssetsCommand, AttackPathsCommand, AuditCommand, CasesCommand, CertsCommand, Cli, Command, ConfigCommand, Context, GrcCommand,
-    OncallCommand, OutputFormat, Report, RiskCommand, VulnsCommand,
+    AlertsCommand, AssetsCommand, AttackPathsCommand, AuditCommand, CasesCommand, CertsCommand, Cli, Command, ComplianceCommand, ConfigCommand,
+    Context, DhcpCommand, GrcCommand, OncallCommand, OutputFormat, PostureCommand, Report, RiskCommand, VulnsCommand,
 };
 use crate::oncall::{oncall_list, oncall_show};
+use crate::posture::posture_findings;
 use crate::reports::{attack_paths_list, attack_paths_show, grc_list, grc_show};
 use crate::risk::{risk_list, risk_show};
 use crate::session::session_path;
@@ -113,6 +116,27 @@ pub fn execute(
         Command::Certs {
             action: CertsCommand::Show { fingerprint },
         } => certs_show(&ctx, fingerprint),
+        Command::Compliance {
+            action:
+                ComplianceCommand::List {
+                    verdict,
+                    baseline,
+                    limit,
+                    cursor,
+                },
+        } => compliance_list(&ctx, *verdict, baseline.as_deref(), *limit, cursor.as_deref()),
+        Command::Compliance {
+            action: ComplianceCommand::Show { asset },
+        } => compliance_show(&ctx, asset),
+        Command::Dhcp {
+            action: DhcpCommand::At { address, at },
+        } => dhcp_at(&ctx, address, at.as_deref()),
+        Command::Dhcp {
+            action: DhcpCommand::Mac { mac, from, to },
+        } => dhcp_mac(&ctx, mac, from.as_deref(), to.as_deref()),
+        Command::Posture {
+            action: PostureCommand::Findings { account, limit, cursor },
+        } => posture_findings(&ctx, account, *limit, cursor.as_deref()),
     }
 }
 
