@@ -1,16 +1,16 @@
 use crate::api::{
-    encode_asset_id, parse_dhcp_address, parse_dhcp_mac, risk_kind, valid_asset_id, valid_case_id, valid_dhcp_hostname, valid_id, valid_oncall_text,
-    valid_pack_id, valid_shell_hash, valid_shell_reference, valid_shell_subject, valid_state_asset, valid_state_id, valid_vuln_asset,
-    valid_vuln_field, vuln_score, CERT_FILTERS, ID_LENGTH, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_ONCALL_FINGERPRINT_BYTES,
-    MAX_RISK_VALUE, MAX_SHELL_REFERENCE_BYTES, MAX_SHELL_SUBJECT_BYTES, MAX_SOURCE_CHARS, MAX_STATE_ID_CHARS, MIN_SHELL_FRAMES, OBSERVABLE_IOCS,
-    OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS, RUN_CHANGED_KEY, SHELL_OPEN_ONLY, STATE_VERDICTS, VERDICT_ALL, VULN_CVSS_MAX,
-    VULN_EPSS_MAX,
+    encode_asset_id, oncall_action_name, oncall_action_states, parse_dhcp_address, parse_dhcp_mac, risk_kind, valid_asset_id, valid_case_id,
+    valid_dhcp_hostname, valid_id, valid_oncall_text, valid_pack_id, valid_shell_hash, valid_shell_reference, valid_shell_subject, valid_state_asset,
+    valid_state_id, valid_vuln_asset, valid_vuln_field, vuln_score, CERT_FILTERS, ID_LENGTH, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS,
+    MAX_ONCALL_FINGERPRINT_BYTES, MAX_RISK_VALUE, MAX_SHELL_REFERENCE_BYTES, MAX_SHELL_SUBJECT_BYTES, MAX_SOURCE_CHARS, MAX_STATE_ID_CHARS,
+    MIN_SHELL_FRAMES, OBSERVABLE_IOCS, OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS, RUN_CHANGED_KEY, SHELL_OPEN_ONLY,
+    STATE_VERDICTS, VERDICT_ALL, VULN_CVSS_MAX, VULN_EPSS_MAX,
 };
 use crate::model::{
     Alert, AlertDetailView, AlertPage, AssetDetailView, AssetPageView, AssetSummaryView, AttackListView, AttackReportItem, AttackReportView,
     CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, FindingView, FindingsView, GrcListView,
     GrcReportItem, GrcReportView, GroupListView, GroupView, Language, LeaseView, LinksPanel, LookupView, ObservableView, ObservablesPanel,
-    OncallAlertView, OncallListView, PostureFindingView, PostureRunView, PostureView, RiskDetailView, RiskEntityView, RiskListView,
+    OncallAction, OncallAlertView, OncallListView, PostureFindingView, PostureRunView, PostureView, RiskDetailView, RiskEntityView, RiskListView,
     RiskTruncatedView, ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView, StateAssetView, StateListView, StateView, TriageView,
     VulnAssetView, VulnListView, VulnView,
 };
@@ -1906,9 +1906,28 @@ pub fn oncall_alert_page(language: Language, csrf: &str, alert: &OncallAlertView
                 (oncall_head(language))
                 tbody { (oncall_row(language, alert, false)) }
             }
+            @if readable_oncall(alert).is_some() {
+                @for action in [OncallAction::Acknowledge, OncallAction::Resolve] {
+                    @if oncall_action_states(action).contains(&alert.state.as_str()) {
+                        (oncall_change_form(language, csrf, alert.id, action))
+                    }
+                }
+            }
             (go("/oncall", text(language, "oncall_back")))
         },
     )
+}
+
+
+/// One action form: only the session's token and the fixed path word, the API takes an empty object.
+pub fn oncall_change_form(language: Language, csrf: &str, id: i64, action: OncallAction) -> Markup {
+    let name = oncall_action_name(action);
+    html! {
+        form method="post" action=(format!("/oncall/{id}/{name}")) {
+            input type="hidden" name="csrf" value=(csrf);
+            button type="submit" { (text(language, &format!("oncall_{name}"))) }
+        }
+    }
 }
 
 

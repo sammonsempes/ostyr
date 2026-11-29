@@ -97,6 +97,7 @@ pub struct StubState {
     pub posture_paths: Mutex<Vec<String>>,
     pub shell_paths: Mutex<Vec<String>>,
     pub oncall_paths: Mutex<Vec<String>>,
+    pub oncall_state: Mutex<Option<String>>,
     pub report_paths: Mutex<Vec<String>>,
     pub writes: Mutex<Vec<String>>,
     pub requests: AtomicUsize,
@@ -1667,19 +1668,80 @@ pub async fn oncall_alert_handler(State(state): State<Arc<StubState>>, headers: 
             Mode::Hostile => Json(oncall_item(number, "evil\u{1b}[31m", "open", ONCALL_OPENED, None, None)).into_response(),
             Mode::BadId => Json(oncall_item(number + 1, "fp", "open", ONCALL_OPENED, None, None)).into_response(),
             _ if id == ONCALL_MISSING_ID => error_reply(StatusCode::NOT_FOUND),
-            _ => Json(oncall_item(
+            _ => Json(oncall_in_state(
                 number,
-                "fp one",
-                "resolved",
-                ONCALL_OPENED,
-                Some("2026-03-02T00:00:00Z"),
-                Some("2026-03-03T00:00:00Z"),
+                state
+                    .oncall_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .as_deref()
+                    .unwrap_or("resolved"),
             ))
             .into_response(),
         }
     } else {
         error_reply(StatusCode::UNAUTHORIZED)
     }
+}
+
+
+pub fn oncall_in_state(number: i64, phase: &str) -> Value {
+    let acknowledged = ["acknowledged", "resolved"].contains(&phase).then_some("2026-03-02T00:00:00Z");
+    let resolved = (phase == "resolved").then_some("2026-03-03T00:00:00Z");
+    oncall_item(number, "fp one", phase, ONCALL_OPENED, acknowledged, resolved)
+}
+
+
+pub fn oncall_change(state: &StubState, headers: &HeaderMap, id: &str, uri: &axum::http::Uri, body: &Bytes, target: &str) -> Response {
+    note_forwarded(state, headers);
+    note_write(state, uri.to_string(), body);
+    let number: i64 = id.parse().unwrap_or(0);
+    let phase = state
+        .oncall_state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .unwrap_or_else(|| "open".to_owned());
+    let allowed = match target {
+        "acknowledged" => ["open", "escalated"].contains(&phase.as_str()),
+        _ => phase != "resolved",
+    };
+    if !authorised(headers) {
+        error_reply(StatusCode::UNAUTHORIZED)
+    } else if let Some(failure) = write_failure(state) {
+        failure
+    } else if id == ONCALL_MISSING_ID {
+        error_reply(StatusCode::NOT_FOUND)
+    } else if !allowed {
+        conflict_reply("conflict")
+    } else if mode_of(state) == Mode::BadId {
+        Json(oncall_in_state(number + 1, target)).into_response()
+    } else {
+        *state.oncall_state.lock().unwrap_or_else(PoisonError::into_inner) = Some(target.to_owned());
+        Json(oncall_in_state(number, target)).into_response()
+    }
+}
+
+
+pub async fn oncall_acknowledge_handler(
+    State(state): State<Arc<StubState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Response {
+    oncall_change(&state, &headers, &id, &uri, &body, "acknowledged")
+}
+
+
+pub async fn oncall_resolve_handler(
+    State(state): State<Arc<StubState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    uri: axum::http::Uri,
+    body: Bytes,
+) -> Response {
+    oncall_change(&state, &headers, &id, &uri, &body, "resolved")
 }
 
 
@@ -1889,6 +1951,7 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         posture_paths: Mutex::new(Vec::new()),
         shell_paths: Mutex::new(Vec::new()),
         oncall_paths: Mutex::new(Vec::new()),
+        oncall_state: Mutex::new(None),
         report_paths: Mutex::new(Vec::new()),
         writes: Mutex::new(Vec::new()),
         requests: AtomicUsize::new(0),
@@ -1932,6 +1995,8 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         .route("/vulnerabilities/assets/{asset}", get(vuln_asset_handler))
         .route("/oncall/alerts", get(oncall_list_handler))
         .route("/oncall/alerts/{id}", get(oncall_alert_handler))
+        .route("/oncall/alerts/{id}/acknowledge", post(oncall_acknowledge_handler))
+        .route("/oncall/alerts/{id}/resolve", post(oncall_resolve_handler))
         .route("/grc/reports", get(grc_list_handler))
         .route("/grc/reports/{id}", get(grc_get_handler))
         .route("/grc/reports/{id}/csv", get(grc_csv_handler))

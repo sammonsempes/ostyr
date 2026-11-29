@@ -2,8 +2,8 @@ use crate::error::{unavailable, ApiFailure};
 use crate::model::{
     Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AttackBodyScan, AttackListView,
     AttackReportView, CaseDetailView, CasePageView, CertDetailView, CertListView, CommentView, DhcpQuery, FindingsView, GrcBodyScan, GrcListView,
-    GrcReportView, GroupListView, LookupView, NewObservable, ObservableListView, OncallAlertView, OncallListView, PostureView, RiskDetailView,
-    RiskListView, ShellListView, ShellQuery, ShellSessionView, StateAssetView, StateListView, VulnAssetView, VulnListView,
+    GrcReportView, GroupListView, LookupView, NewObservable, ObservableListView, OncallAction, OncallAlertView, OncallListView, PostureView,
+    RiskDetailView, RiskListView, ShellListView, ShellQuery, ShellSessionView, StateAssetView, StateListView, VulnAssetView, VulnListView,
 };
 use crate::strings::checked_triage_status;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -95,7 +95,7 @@ pub const MAX_COMMENT_CHARS: usize = 8_192;
 pub const MAX_NOTE_CHARS: usize = 2_048;
 
 
-pub const CONFLICT_CODES: [(&str, &str); 7] = [
+pub const CONFLICT_CODES: [(&str, &str); 8] = [
     ("transition_not_allowed", "error_transition_not_allowed"),
     ("resolution_required", "error_resolution_required"),
     ("case_changed", "error_case_changed"),
@@ -103,6 +103,7 @@ pub const CONFLICT_CODES: [(&str, &str); 7] = [
     ("run_changed", RUN_CHANGED_KEY),
     ("triage_changed", "error_triage_changed"),
     ("alerts_full", "error_alerts_full"),
+    ("conflict", "error_oncall_changed"),
 ];
 
 
@@ -1471,6 +1472,14 @@ pub const MAX_ONCALL_FINGERPRINT_BYTES: usize = 256;
 pub const ONCALL_STATES: [&str; 4] = ["open", "acknowledged", "escalated", "resolved"];
 
 
+/// The phases the oncall lifecycle lets `acknowledge` apply to (`lifecycle::transition`): change both together.
+pub const ONCALL_ACKNOWLEDGE_STATES: [&str; 2] = ["open", "escalated"];
+
+
+/// The phases `resolve` applies to: every one but `resolved`.
+pub const ONCALL_RESOLVE_STATES: [&str; 3] = ["open", "acknowledged", "escalated"];
+
+
 /// The oncall store's `valid_text`: printable ASCII and single inner spaces, at most `max` bytes.
 pub fn valid_oncall_text(text: &str, max: usize) -> bool {
     !text.is_empty()
@@ -1505,6 +1514,48 @@ pub async fn get_oncall_alert(client: &ApiClient, source: IpAddr, token: &Secret
     match parse_oncall_id(id) {
         Some(number) => {
             let bytes = call(client, source, Method::GET, &format!("oncall/alerts/{number}"), Some(token), None).await?;
+            let alert: OncallAlertView = serde_json::from_slice(&bytes)?;
+            if alert.id == number {
+                Ok(alert)
+            } else {
+                Err(ApiFailure::Malformed("alert id differs"))
+            }
+        }
+        None => Err(ApiFailure::NotFound),
+    }
+}
+
+
+/// The fixed path word of one action.
+pub fn oncall_action_name(action: OncallAction) -> &'static str {
+    match action {
+        OncallAction::Acknowledge => "acknowledge",
+        OncallAction::Resolve => "resolve",
+    }
+}
+
+
+/// The phases an action can apply to.
+pub fn oncall_action_states(action: OncallAction) -> &'static [&'static str] {
+    match action {
+        OncallAction::Acknowledge => &ONCALL_ACKNOWLEDGE_STATES,
+        OncallAction::Resolve => &ONCALL_RESOLVE_STATES,
+    }
+}
+
+
+/// `POST /oncall/alerts/{id}/{action}` with the empty object the API demands; the answer must carry the id asked for.
+pub async fn post_oncall_change(
+    client: &ApiClient,
+    source: IpAddr,
+    token: &SecretString,
+    id: &str,
+    action: OncallAction,
+) -> Result<OncallAlertView, ApiFailure> {
+    match parse_oncall_id(id) {
+        Some(number) => {
+            let path = format!("oncall/alerts/{number}/{}", oncall_action_name(action));
+            let bytes = call(client, source, Method::POST, &path, Some(token), Some("{}".to_owned())).await?;
             let alert: OncallAlertView = serde_json::from_slice(&bytes)?;
             if alert.id == number {
                 Ok(alert)

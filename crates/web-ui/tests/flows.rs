@@ -10,6 +10,8 @@ mod link_flows;
 mod logging;
 #[path = "support/observable_flows.rs"]
 mod observable_flows;
+#[path = "support/oncall_flows.rs"]
+mod oncall_flows;
 #[path = "support/posture_flows.rs"]
 mod posture_flows;
 #[path = "support/report_flows.rs"]

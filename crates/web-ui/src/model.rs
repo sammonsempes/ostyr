@@ -424,6 +424,14 @@ pub struct OncallAlertView {
 }
 
 
+/// The two changes the on-call API accepts from a responder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OncallAction {
+    Acknowledge,
+    Resolve,
+}
+
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct OncallListView {
     pub items: Vec<OncallAlertView>,

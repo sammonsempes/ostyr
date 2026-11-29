@@ -3,14 +3,15 @@ use crate::api::{
     get_posture, get_risk_entity, get_shell_session, get_state_asset, get_vuln_asset, list_alerts, list_assets, list_attack, list_case_links,
     list_case_observables, list_cases, list_certs, list_findings, list_grc, list_groups, list_oncall, list_risk, list_shell_sessions, list_states,
     list_vulns, login, logout, parse_dhcp_address, parse_dhcp_mac, parse_dhcp_time, parse_dhcp_window, post_alert_triage, post_case_action,
-    post_case_comment, post_case_link, post_case_observable, probe_dhcp, probe_posture, risk_kind, shell_open_filter, valid_asset_cursor,
-    valid_case_id, valid_cert_cursor, valid_cursor, valid_hunt_cursor, valid_id, valid_shell_cursor, valid_shell_filter_requester,
-    valid_shell_reference, valid_state_cursor, valid_state_id, valid_vuln_cursor, verdict_filter, MAX_COMMENT_CHARS, MAX_NOTE_CHARS,
-    MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS, RUN_CHANGED_KEY, SECONDS_PER_DAY, VERDICT_DEFAULT,
+    post_case_comment, post_case_link, post_case_observable, post_oncall_change, probe_dhcp, probe_posture, risk_kind, shell_open_filter,
+    valid_asset_cursor, valid_case_id, valid_cert_cursor, valid_cursor, valid_hunt_cursor, valid_id, valid_shell_cursor,
+    valid_shell_filter_requester, valid_shell_reference, valid_state_cursor, valid_state_id, valid_vuln_cursor, verdict_filter, MAX_COMMENT_CHARS,
+    MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS, RUN_CHANGED_KEY, SECONDS_PER_DAY, VERDICT_DEFAULT,
 };
 use crate::error::{ApiFailure, FormRefusal, SessionError};
 use crate::model::{
-    ApiClient, CaseDetailView, CommentView, DhcpQuery, Language, LinksPanel, ObservablesPanel, Opened, Principal, ShellQuery, WebLimits, WebState,
+    ApiClient, CaseDetailView, CommentView, DhcpQuery, Language, LinksPanel, ObservablesPanel, OncallAction, Opened, Principal, ShellQuery,
+    WebLimits, WebState,
 };
 use crate::pages::{
     alert_page, alerts_page, asset_page, assets_page, attack_page, attack_report_page, case_page, case_page_all, case_page_full, case_page_with,
@@ -1040,6 +1041,46 @@ pub async fn show_oncall_alert(
 }
 
 
+pub async fn submit_oncall_change(
+    state: &WebState,
+    source: IpAddr,
+    headers: &HeaderMap,
+    id: &str,
+    body: Body,
+    action: OncallAction,
+) -> Result<Response, Refused> {
+    let language = language_of(headers);
+    let (principal, _form) = write_request(state, headers, body, &state.limits).await?;
+    let client = state.api.load_full();
+    let alert = post_oncall_change(&client, source, &principal.token, id, action)
+        .await
+        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
+    Ok(html_response(StatusCode::OK, &oncall_alert_page(language, &principal.csrf, &alert), &[]))
+}
+
+
+pub async fn oncall_acknowledge_submit(
+    State(state): State<SharedWeb>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Body,
+) -> Response {
+    merge(submit_oncall_change(&state, peer.ip(), &headers, &id, body, OncallAction::Acknowledge).await)
+}
+
+
+pub async fn oncall_resolve_submit(
+    State(state): State<SharedWeb>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Body,
+) -> Response {
+    merge(submit_oncall_change(&state, peer.ip(), &headers, &id, body, OncallAction::Resolve).await)
+}
+
+
 pub fn parse_report_framework(query: &BTreeMap<String, String>) -> Option<&str> {
     query.get("framework").map(String::as_str).filter(|name| !name.is_empty())
 }
@@ -1487,6 +1528,8 @@ pub fn build_router(state: SharedWeb) -> Router {
         .route("/vulnerabilities/{asset}", get(show_vuln_asset))
         .route("/oncall", get(show_oncall))
         .route("/oncall/{id}", get(show_oncall_alert))
+        .route("/oncall/{id}/acknowledge", post(oncall_acknowledge_submit))
+        .route("/oncall/{id}/resolve", post(oncall_resolve_submit))
         .route("/grc", get(show_grc))
         .route("/grc/{id}", get(show_grc_report))
         .route("/grc/{id}/csv", get(show_grc_csv))
