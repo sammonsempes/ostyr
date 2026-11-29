@@ -6,6 +6,7 @@ pub mod decision;
 pub mod dns;
 pub mod error;
 pub mod http;
+pub mod inventory;
 pub mod load;
 pub mod model;
 pub mod probe;

@@ -29,13 +29,13 @@ const DEFAULT_QUERY: u64 = 65;
 const DEFAULT_STORE: u64 = 200;
 
 
-const DEFAULT_START: u64 = 25_500;
+const DEFAULT_START: u64 = 39_920;
 
 
-const DEFAULT_STOP_MILLIS: u64 = 810_100;
+const DEFAULT_STOP_MILLIS: u64 = 880_100;
 
 
-const DEFAULT_ROUND: u64 = 38_610;
+const DEFAULT_ROUND: u64 = 42_775;
 
 
 const SMALL_QUERY: u64 = 7;
@@ -44,13 +44,13 @@ const SMALL_QUERY: u64 = 7;
 const SMALL_STORE: u64 = 22;
 
 
-const SMALL_START: u64 = 25_264;
+const SMALL_START: u64 = 39_684;
 
 
-const SMALL_STOP_MILLIS: u64 = 632_100;
+const SMALL_STOP_MILLIS: u64 = 640_100;
 
 
-const LONG_START: u64 = 60_056;
+const LONG_START: u64 = 76_076;
 
 
 fn settings(connect: u64, statement: u64) -> PgSettings {

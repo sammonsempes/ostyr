@@ -5,8 +5,10 @@ use alerts::error::StoreError;
 use alerts::model::Alert;
 use metrics_ingest::insert::Batch;
 use metrics_ingest::settings::MetricsSettings;
+use std::collections::BTreeMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Mutex;
 use std::time::Duration;
 
 
@@ -91,3 +93,16 @@ pub type ReloadGuard = core_config::signal::SignalGuard;
 
 #[cfg(not(unix))]
 pub type ReloadGuard = crate::serve::NoSignals;
+
+
+/// The DER leaf of each check's last successful TLS probe of the round, by check name.
+pub type Leaves = Mutex<BTreeMap<String, Vec<u8>>>;
+
+
+/// The fingerprint last stored for each check, by check name.
+pub type Remembered = BTreeMap<String, String>;
+
+
+/// Stores the pending leaves and the time of the call; answers the store's counts in the order of the leaves.
+pub type InventoryStore<'a> =
+    dyn Fn(&[crate::inventory::Pending], i64) -> Result<Vec<cert_inventory::model::StoreCounts>, cert_inventory::error::InventoryStoreError> + 'a;
