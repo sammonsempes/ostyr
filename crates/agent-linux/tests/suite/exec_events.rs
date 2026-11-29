@@ -7,7 +7,7 @@ use agent_linux::model::SourceSettings;
 use agent_linux::spool::append_within;
 use agent_linux::types::SpoolLock;
 use arc_swap::ArcSwap;
-use ebpf_probes::drain::{DrainReport, Drained, KernelDropped};
+use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, RecursionMisses};
 use ebpf_probes::record::ExecRecord;
 use serde_json::Value;
 use std::fs;
@@ -146,6 +146,7 @@ fn report(kernel_dropped: KernelDropped, limited: u64, refused: u64) -> DrainRep
         first_refused_len: None,
         limited,
         kernel_dropped,
+        recursion_misses: RecursionMisses::Counted(0),
         more_pending: false,
     }
 }
