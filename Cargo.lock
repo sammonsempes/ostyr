@@ -4139,6 +4139,7 @@ dependencies = [
 name = "metrics-ingest"
 version = "0.0.0"
 dependencies = [
+ "cmdb",
  "core-audit",
  "core-config",
  "core-pg",
