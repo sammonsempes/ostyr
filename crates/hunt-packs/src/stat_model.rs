@@ -1,4 +1,4 @@
-use crate::model::{Baseline, Cost, HuntPack, Source};
+use crate::model::{Baseline, Cost, EntityKind, HuntPack, Source};
 use crate::packs::{
     bytes_read_ok, is_pack_id, params_ok, query_ok, MAX_ROWS_CEILING, MAX_SCHEDULE_SECONDS, MAX_SECONDS_CEILING, MAX_WINDOW_SECONDS,
     MIN_SCHEDULE_SECONDS, MIN_WINDOW_SECONDS,
@@ -27,6 +27,9 @@ pub const PPM_CEILING: u32 = 1_000_000;
 pub const BOUND_SUFFIX: &str = ".bound";
 
 
+pub const MORE_SUFFIX: &str = ".more";
+
+
 pub const STAT_TECHNIQUE: &str = "T0000";
 
 
@@ -45,6 +48,7 @@ pub enum Statistic {
 pub struct StatHunt {
     pub id: String,
     pub statistic: Statistic,
+    pub entity_kind: EntityKind,
     pub query: String,
     pub schedule_seconds: u64,
     pub window_seconds: u64,
@@ -66,6 +70,12 @@ pub fn kind_name(statistic: &Statistic) -> &'static str {
 /// The id the scheduler, the run state and the findings use: the statistic, a dot, the declared id.
 pub fn stat_pack_id(hunt: &StatHunt) -> String {
     format!("{}.{}", kind_name(&hunt.statistic), hunt.id)
+}
+
+
+/// True for an id ending in a suffix that names a derived finding or alert.
+pub fn reserved_id(id: &str) -> bool {
+    id.ends_with(BOUND_SUFFIX) || id.ends_with(MORE_SUFFIX)
 }
 
 
@@ -139,7 +149,7 @@ pub fn validate_stat_hunts(hunts: &[StatHunt]) -> Result<(), &'static str> {
     (hunts.len() <= MAX_STAT_HUNTS).then_some(()).ok_or("stat_hunts")?;
     hunts.iter().try_fold(BTreeSet::new(), |mut seen, hunt| {
         invalid_field(hunt).map_or(Ok(()), Err)?;
-        (!hunt.id.ends_with(BOUND_SUFFIX)).then_some(()).ok_or("id")?;
+        (!reserved_id(&hunt.id)).then_some(()).ok_or("id")?;
         seen.insert(stat_pack_id(hunt)).then_some(seen).ok_or("id")
     })?;
     Ok(())
@@ -148,10 +158,10 @@ pub fn validate_stat_hunts(hunts: &[StatHunt]) -> Result<(), &'static str> {
 
 /// The statistical hunts as packs, minus those whose scheduler id a file pack already holds, and the file packs whose id ends in `.bound` (a bound finding id); the second value counts both.
 pub fn merge_stat_packs(packs: Vec<HuntPack>, hunts: &[StatHunt]) -> (Vec<HuntPack>, usize) {
-    let (usable, bound_like): (Vec<HuntPack>, Vec<HuntPack>) = packs.into_iter().partition(|pack| !pack.id.ends_with(BOUND_SUFFIX));
+    let (usable, bound_like): (Vec<HuntPack>, Vec<HuntPack>) = packs.into_iter().partition(|pack| !reserved_id(&pack.id));
     bound_like.iter().for_each(|pack| {
         let id = &pack.id;
-        warn!("hunt pack {id} refused: its id ends in {BOUND_SUFFIX}, which is reserved for bound findings");
+        warn!("hunt pack {id} refused: its id ends in {BOUND_SUFFIX} or {MORE_SUFFIX}, which are reserved for finding alerts");
     });
     let taken: BTreeSet<String> = usable.iter().map(|pack| pack.id.clone()).collect();
     let (kept, dropped): (Vec<HuntPack>, Vec<HuntPack>) = hunts.iter().map(stat_pack).partition(|pack| !taken.contains(&pack.id));

@@ -4,7 +4,9 @@
 use crate::backend::execute;
 use crate::clock::Reading;
 use crate::error::shown_text;
+use crate::finding_alerts::Publication;
 use crate::model::HuntPack;
+use crate::publish::{check_alerts_current, publish_pg};
 use crate::reconnect::{live_client, Link};
 use crate::reload_signal::{early_reload, spawn_reload, stop_reload, stop_reload_thread};
 use crate::run::{run_pack, HuntOutcome, RunError};
@@ -15,7 +17,7 @@ use crate::stat_model::{stat_pack, StatHunt};
 use crate::stat_run::run_stat;
 use crate::store::{Param, MIGRATIONS, MIGRATION_DEADLINE, MIGRATION_NAMESPACE, STATEMENT_DEADLINE};
 use crate::tick::Hooks;
-use crate::types::{EarlyReload, InterruptWait, ReaderRunFn, SleepFuture, StopFn};
+use crate::types::{EarlyReload, InterruptWait, PublishFuture, ReaderRunFn, SleepFuture, StopFn};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::load::load_file;
@@ -36,7 +38,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::watch::{self, Sender};
+use tokio::sync::watch::{self, Receiver, Sender};
 use tokio::time::Instant as TokioInstant;
 use tokio_postgres::Client;
 use tracing::{error, info, warn};
@@ -192,9 +194,15 @@ pub fn statement_bound() -> Duration {
 }
 
 
-/// Largest wait for the stop: one blocking run, or one store statement after at most one reconnect (the connect, then `statement_bound`).
+/// A rollback ends the publish transaction after a stop: core-pg `control` gives up at its deadline plus the client margin.
+pub fn rollback_bound() -> Duration {
+    STATEMENT_DEADLINE + CLIENT_DEADLINE_MARGIN
+}
+
+
+/// Largest wait for the stop: one blocking run, or one store statement after at most one reconnect (the connect, then `statement_bound`) and, inside a publish transaction, the rollback that follows it.
 pub fn stop_bound(run_timeout: Duration, connect_timeout: Duration) -> Duration {
-    run_timeout.max(connect_timeout + statement_bound())
+    run_timeout.max(connect_timeout + statement_bound() + rollback_bound())
 }
 
 
@@ -292,6 +300,7 @@ pub async fn serve_engine(
 pub async fn open_client(pg: &PgSettings) -> Result<Client, Box<dyn Error>> {
     let client = connect(pg).await?;
     migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS, MIGRATION_DEADLINE).await?;
+    check_alerts_current(&client).await?;
     Ok(client)
 }
 
@@ -317,20 +326,25 @@ pub async fn serve_rounds(
     pg: PgSettings,
     client: Client,
 ) -> Result<ServiceReport, Box<dyn Error>> {
-    let link = Mutex::new(Link {
+    let shared_pg = Arc::new(pg);
+    let link = Arc::new(Mutex::new(Link {
         client: Some(Arc::new(client)),
         failures: 0,
         retry_at: None,
-    });
-    let mut exec = |scope: &TenantScope, sql: &'static str, params: Vec<Param>| store_execute(&link, &pg, scope.clone(), sql, params);
+    }));
+    let mut exec = |scope: &TenantScope, sql: &'static str, params: Vec<Param>| store_execute(&link, &shared_pg, scope.clone(), sql, params);
     let mut runner = |pack: &HuntPack, tenant: &str, end: i64| run_either(&current_config(engine), pack, tenant, end);
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let flag = stop_rx.clone();
     let stopped = move || *flag.borrow();
+    let publish_flag = stop_rx.clone();
+    let mut publisher =
+        |publication: Publication| -> PublishFuture { publish_owned(Arc::clone(&link), Arc::clone(&shared_pg), publish_flag.clone(), publication) };
     let mut hooks = Hooks {
         run: &mut runner,
         due: due_runs,
         stopped: &stopped,
+        publish: &mut publisher,
     };
     let origin = Instant::now();
     let mut clock = || read_clock(origin);
@@ -339,4 +353,13 @@ pub async fn serve_rounds(
     let source = SettingsSource { engine, path: hunt_file };
     info!("serving");
     Ok(run_service(&source, &mut clock, &mut sleep, &mut stop_rx, rounds, &mut exec, &mut hooks).await)
+}
+
+
+/// The publish hook's future owns its link, settings and stop receiver, so it does not borrow the service loop.
+pub fn publish_owned(link: Arc<Mutex<Link>>, pg: Arc<PgSettings>, stop: Receiver<bool>, publication: Publication) -> PublishFuture {
+    Box::pin(async move {
+        let stopped = move || *stop.borrow();
+        publish_pg(&link, &pg, &stopped, publication).await
+    })
 }

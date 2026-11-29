@@ -6,16 +6,17 @@ mod stub;
 
 
 use common::types::TestResult;
-use hunt_packs::run::{HuntOutcome, PackRefusal, RunError};
+use hunt_packs::model::EntityKind;
+use hunt_packs::run::{Entities, HuntOutcome, PackRefusal, RunError};
 use hunt_packs::stat_model::{
-    bound_id, finding_of, invalid_field, kind_name, merge_stat_packs, parameter_ok, stat_pack, stat_pack_id, validate_stat_hunts, StatHunt,
-    Statistic, BOUND_SUFFIX, MAX_ENTITIES_CEILING, MAX_STAT_HUNTS, MAX_STAT_ID_CHARS, MAX_STAT_ROWS, PPM_CEILING,
+    bound_id, finding_of, invalid_field, kind_name, merge_stat_packs, parameter_ok, reserved_id, stat_pack, stat_pack_id, validate_stat_hunts,
+    StatHunt, Statistic, BOUND_SUFFIX, MAX_ENTITIES_CEILING, MAX_STAT_HUNTS, MAX_STAT_ID_CHARS, MAX_STAT_ROWS, PPM_CEILING,
 };
 use hunt_packs::stat_run::{
-    count_matches, execute_stat_timed, outcome_of, parse_line, parse_rows, read_rows, rows_statement, run_stat, timestamps_by_entity,
+    count_matches, execute_stat_timed, outcome_of, parse_line, parse_rows, read_rows, rows_statement, run_stat, timestamps_by_entity, unescape_tsv,
     MAX_FIELD_CHARS, MAX_LINE_BYTES,
 };
-use metric_alerts::fetch::agent_for;
+use metric_alerts::fetch::{agent_for, escape_param};
 use sample::{pack, param, settings, NOW, PASSWORD};
 use std::io::{self, Read};
 use std::net::TcpListener;
@@ -69,6 +70,7 @@ fn rarity() -> StatHunt {
     StatHunt {
         id: "rare-process".to_owned(),
         statistic: Statistic::Rarity { max_entities: 1 },
+        entity_kind: EntityKind::Host,
         query: sample::QUERY.to_owned(),
         schedule_seconds: sample::WINDOW,
         window_seconds: sample::WINDOW,
@@ -145,7 +147,11 @@ fn rarity_counts_keys_seen_on_few_entities_and_stores_a_finding_over_the_baselin
         HuntOutcome {
             matches: 1,
             finding: true,
-            bound: None
+            bound: None,
+            entities: Some(Entities {
+                kind: EntityKind::Host,
+                names: vec!["h2".to_owned()]
+            })
         }
     );
     assert!(seen.contains("SELECT * FROM ("), "{seen}");
@@ -161,7 +167,11 @@ fn rarity_counts_keys_seen_on_few_entities_and_stores_a_finding_over_the_baselin
         HuntOutcome {
             matches: 1,
             finding: false,
-            bound: None
+            bound: None,
+            entities: Some(Entities {
+                kind: EntityKind::Host,
+                names: vec!["h2".to_owned()]
+            })
         }
     );
     Ok(())
@@ -183,7 +193,11 @@ fn beaconing_counts_the_entities_with_a_regular_rhythm_only() -> TestResult {
         HuntOutcome {
             matches: 1,
             finding: true,
-            bound: None
+            bound: None,
+            entities: Some(Entities {
+                kind: EntityKind::Host,
+                names: vec!["steady".to_owned()]
+            })
         }
     );
     Ok(())
@@ -199,7 +213,8 @@ fn a_reply_over_the_row_bound_is_a_named_finding_never_an_empty_result() -> Test
         HuntOutcome {
             matches: u64::from(MAX_ROWS) + 1,
             finding: true,
-            bound: Some(u64::from(MAX_ROWS))
+            bound: Some(u64::from(MAX_ROWS)),
+            entities: None
         }
     );
     let one_below: String = (0..MAX_ROWS).map(|index| format!("h{index}\tkey\n")).collect();
@@ -224,6 +239,7 @@ fn the_bound_outcome_is_stored_under_its_own_id_with_the_bound_as_baseline() -> 
         matches: FOUR_MATCHES,
         finding: true,
         bound: None,
+        entities: None,
     };
     assert_eq!(finding_of(&stat, &normal), ("rarity.rare-process".to_owned(), FOUR_MATCHES, 0));
     Ok(())
@@ -272,7 +288,7 @@ fn an_over_long_name_is_cut_and_still_groups_with_itself() -> TestResult {
     let (entity, key) = parse_line(&format!("{long}\t{long}y"))?;
     assert_eq!((entity.chars().count(), key.chars().count()), (MAX_FIELD_CHARS, MAX_FIELD_CHARS));
     let parsed = parse_rows(format!("{long}a\t{long}b\n{long}c\t{long}d\n").as_bytes())?;
-    assert_eq!(count_matches(&rarity(), &parsed)?, 1);
+    assert_eq!(count_matches(&rarity(), &parsed)?.count, 1);
     Ok(())
 }
 
@@ -541,5 +557,133 @@ fn a_hunt_id_ending_in_the_bound_suffix_is_refused_at_validation() -> TestResult
         ..rarity()
     };
     assert_eq!(validate_stat_hunts(&[middle]), Ok(()));
+    Ok(())
+}
+
+
+const MORE_ID: &str = "tiny.more";
+
+
+const THREE_KEYS: u64 = 3;
+
+
+const ASCII_END: u32 = 0x7F;
+
+
+const ALMOST_FIELD: usize = MAX_FIELD_CHARS - 1;
+
+
+#[test]
+fn a_hunt_id_or_file_pack_ending_in_the_more_suffix_is_refused() -> TestResult {
+    let hunt = StatHunt {
+        id: MORE_ID.to_owned(),
+        ..rarity()
+    };
+    assert_eq!(validate_stat_hunts(&[hunt]), Err("id"));
+    assert!(reserved_id("x.more") && reserved_id("x.bound") && !reserved_id("x.more.y"));
+    let mut collider = pack();
+    collider.id = "rarity.rare-process.more".to_owned();
+    let (merged, clashes) = merge_stat_packs(vec![collider.clone()], &[rarity()]);
+    assert_eq!(clashes, 1);
+    assert!(merged.iter().all(|item| item.id != collider.id));
+    Ok(())
+}
+
+
+#[test]
+fn unescape_decodes_exactly_the_clickhouse_tsv_escapes() -> TestResult {
+    let cases = [
+        ("\\b", "\u{8}"),
+        ("\\f", "\u{c}"),
+        ("\\r", "\r"),
+        ("\\n", "\n"),
+        ("\\t", "\t"),
+        ("\\0", "\0"),
+        ("\\'", "'"),
+        ("\\\\", "\\"),
+        ("CORP\\\\alice", "CORP\\alice"),
+        ("plain", "plain"),
+        ("", ""),
+        ("a\\tb\\nc", "a\tb\nc"),
+    ];
+    cases.iter().try_for_each(|(raw, decoded)| {
+        assert_eq!(unescape_tsv(raw)?, *decoded, "{raw}");
+        Ok::<(), RunError>(())
+    })?;
+    ["\\N", "\\x41", "\\a", "\\", "ab\\", "\\\\\\", "\\u0041", "\\1", "\\ "]
+        .iter()
+        .for_each(|raw| {
+            assert!(matches!(unescape_tsv(raw), Err(RunError::BadRows)), "{raw}");
+        });
+    Ok(())
+}
+
+
+#[test]
+fn a_line_is_decoded_in_both_fields_then_cut_after_the_decode() -> TestResult {
+    let (entity, key) = parse_line("CORP\\\\alice\tk\\tey")?;
+    assert_eq!((entity.as_str(), key.as_str()), ("CORP\\alice", "k\tey"));
+    let raw = format!("{}x", "\\\\".repeat(ALMOST_FIELD));
+    let (kept, _) = parse_line(&format!("{raw}\tk"))?;
+    assert_eq!(kept.chars().count(), MAX_FIELD_CHARS);
+    assert!(kept.ends_with('x'));
+    assert_eq!(kept.chars().filter(|character| *character == '\\').count(), ALMOST_FIELD);
+    let (cut, long_key) = parse_line(&format!("{}\t{}", "\\\\".repeat(OVER_FIELD), "\\t".repeat(OVER_FIELD)))?;
+    assert_eq!((cut.chars().count(), long_key.chars().count()), (MAX_FIELD_CHARS, MAX_FIELD_CHARS));
+    assert!(matches!(parse_line("a\\N\tb"), Err(RunError::BadRows)));
+    assert!(matches!(parse_line("a\tb\\"), Err(RunError::BadRows)));
+    assert!(matches!(parse_rows(b"a\\x41\tb\n"), Err(RunError::BadRows)));
+    Ok(())
+}
+
+
+#[test]
+fn the_decoder_round_trips_the_parameter_escape_over_ascii_and_a_blank_letter() -> TestResult {
+    let every: String = (0..=ASCII_END).filter_map(char::from_u32).chain(std::iter::once('\u{3164}')).collect();
+    assert_eq!(unescape_tsv(&escape_param(&every))?, every);
+    assert_eq!(unescape_tsv(&escape_param("CORP\\alice\ttab"))?, "CORP\\alice\ttab");
+    Ok(())
+}
+
+
+#[test]
+fn rarity_names_follow_the_rarest_key_first_then_the_name_without_repeats() -> TestResult {
+    let hunt = StatHunt {
+        statistic: Statistic::Rarity { max_entities: HALF_WIDTH },
+        ..rarity()
+    };
+    let found = count_matches(
+        &hunt,
+        &rows(&[
+            ("zed", "solo"),
+            ("b", "pair"),
+            ("a", "pair"),
+            ("zed", "other"),
+            ("a", "other"),
+            ("c", "crowd"),
+            ("d", "crowd"),
+            ("e", "crowd"),
+        ]),
+    )?;
+    assert_eq!(found.count, THREE_KEYS);
+    assert_eq!(found.names, vec!["zed".to_owned(), "a".to_owned(), "b".to_owned()]);
+    let none = count_matches(&rarity(), &rows(&[("a", "k"), ("b", "k")]))?;
+    assert_eq!((none.count, none.names.len()), (0, 0));
+    Ok(())
+}
+
+
+#[test]
+fn beaconing_names_are_the_entities_at_or_above_the_floor_sorted() -> TestResult {
+    let mut lines = regular("steady", REGULAR_EVENTS, STEP);
+    lines.extend(regular("alpha", REGULAR_EVENTS, STEP));
+    lines.extend(JITTER.iter().map(|offset| ("jitter".to_owned(), (HEAD + offset).to_string())));
+    let hunt = StatHunt {
+        max_rows: BEACON_ROWS * HALF_WIDTH as u32,
+        ..beacon()
+    };
+    let found = count_matches(&hunt, &lines)?;
+    assert_eq!(found.names, vec!["alpha".to_owned(), "steady".to_owned()]);
+    assert_eq!(found.count, found.names.len() as u64);
     Ok(())
 }

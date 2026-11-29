@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 axum = "0.8"
+alerts = { version = "0.0.0", path = "../alerts" }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 core-api = { version = "0.0.0", path = "../core-api" }
 core-auth = { version = "0.0.0", path = "../core-auth" }
@@ -18,10 +19,11 @@ hunt-stats = { version = "0.0.0", path = "../hunt-stats" }
 log = { version = "0.4", features = ["max_level_debug", "release_max_level_debug"] }
 metric-alerts = { version = "0.0.0", path = "../metric-alerts" }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 sha2 = "0.10"
 siem-ingest = { version = "0.0.0", path = "../siem-ingest" }
 thiserror = "2"
-time = "0.3"
+time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["macros", "sync", "rt-multi-thread", "signal", "time"] }
 tokio-postgres = "0.7"
 tracing = "0.1"
@@ -34,10 +36,9 @@ utoipa = { version = "5", features = ["axum_extras"] }
 rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
-alerts = { version = "0.0.0", path = "../alerts" }
 pg-fake = { version = "0.0.0", path = "../pg-fake" }
+risk-score = { version = "0.0.0", path = "../risk-score" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
-serde_json = "1"
 siem-schema = { version = "0.0.0", path = "../siem-schema" }
 signal-hook = "0.4.6"
 socket2 = "0.6"
