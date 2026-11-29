@@ -4,18 +4,19 @@ use crate::copy::run_copy;
 use crate::error::{FrameError, TokenError};
 use crate::frame::{encode_gate_request, read_request_relay_async};
 use crate::gate_model::{
-    Admission, Arrival, End, Ended, Gate, Halves, Pair, Paired, PendingHalf, Permit, PoolRefusal, Refusal, Snapshot, Table, DEFAULT_CONN,
-    HALVES_PER_SESSION, MODULE, REASON_ACCEPT, REASON_BAD_PEER, REASON_CANCELLED, REASON_CONN_TYPE, REASON_DEAD_FULL, REASON_ENCODE,
-    REASON_FIRST_FRAME_TIMEOUT, REASON_FRAME_BODY, REASON_FRAME_HEADER, REASON_FRAME_READ, REASON_HANDSHAKE_SOURCE, REASON_HANDSHAKE_TOTAL,
-    REASON_KEEPALIVE, REASON_KEY_CHANGED, REASON_PAIR_MISMATCH, REASON_PAIR_TIMEOUT, REASON_PENDING_SOURCE, REASON_PENDING_TOTAL, REASON_RANDOM,
-    REASON_SECOND_HALF, REASON_SESSIONS_SOURCE, REASON_SESSIONS_TOTAL, REASON_SESSION_USED, REASON_TENANT_CHANGED, REASON_UPSTREAM,
-    UPSTREAM_UUID_BYTES,
+    Admission, Arrival, End, Ended, Gate, GateSettings, Halves, ListenSwitch, LiveSession, Pair, Paired, PendingHalf, Permit, PoolRefusal, Refusal,
+    Snapshot, Table, DEFAULT_CONN, HALVES_PER_SESSION, MAX_UPSTREAM_ATTEMPTS, MODULE, REASON_ACCEPT, REASON_BAD_PEER, REASON_CANCELLED,
+    REASON_CONN_TYPE, REASON_DEAD_FULL, REASON_ENCODE, REASON_FIRST_FRAME_TIMEOUT, REASON_FRAME_BODY, REASON_FRAME_HEADER, REASON_FRAME_READ,
+    REASON_HANDSHAKE_SOURCE, REASON_HANDSHAKE_TOTAL, REASON_KEEPALIVE, REASON_KEY_CHANGED, REASON_PAIR_MISMATCH, REASON_PAIR_TIMEOUT,
+    REASON_PENDING_SOURCE, REASON_PENDING_TOTAL, REASON_RANDOM, REASON_SECOND_HALF, REASON_SESSIONS_SOURCE, REASON_SESSIONS_TOTAL,
+    REASON_SESSION_USED, REASON_TENANT_CHANGED, REASON_UPSTREAM, REASON_UPSTREAM_LOST, UPSTREAM_UUID_BYTES,
 };
-use crate::model::{RelayClaims, RequestRelay, Role, CLOCK_SKEW_SECONDS};
+use crate::model::{RelayClaims, RelayKeys, RequestRelay, Role, CLOCK_SKEW_SECONDS};
 use crate::token::{check_key, check_token, signed_claims};
-use crate::types::{BoxRead, ConnectFn, Nonce, PendingKey, PendingTable, SessionId, SharedStop};
+use crate::types::{BoxRead, ConnectFn, Delivery, ListenerFn, Nonce, PendingKey, PendingTable, SessionId, SharedStop};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::reload::current_config;
+use core_config::types::ConfigState;
 use data_encoding::HEXLOWER;
 use futures_util::{stream, StreamExt};
 #[cfg(unix)]
@@ -23,16 +24,16 @@ use rustix::io::Errno;
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::hash_map::{Entry, OccupiedEntry};
 use std::collections::{BTreeMap, HashMap};
-use std::io;
+use std::io::{self, Cursor};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
 use tokio::time::{interval_at, sleep, timeout, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 
 pub const DECLARED_KEYS: [&str; 13] = [
@@ -73,6 +74,12 @@ pub const SUMMARY_ACTION: &str = "remote_desktop.relay.refusals";
 pub const SOURCE_NONE: &str = "none";
 
 
+pub const KEYS_PURGED_ACTION: &str = "remote_desktop.relay.keys_purged";
+
+
+pub const TENANT_PURGED_ACTION: &str = "remote_desktop.relay.tenant_purged";
+
+
 #[cfg(unix)]
 pub const RESOURCE_ERRNOS: [i32; 4] = [
     Errno::MFILE.raw_os_error(),
@@ -84,6 +91,32 @@ pub const RESOURCE_ERRNOS: [i32; 4] = [
 
 #[cfg(not(unix))]
 pub const RESOURCE_ERRNOS: [i32; 0] = [];
+
+
+/// One snapshot of the live settings: a half or a pair uses the same one throughout.
+pub fn current_settings(gate: &Gate) -> Arc<GateSettings> {
+    current_config(&gate.live)
+}
+
+
+/// The settings as the reload diff sees them: one line per setting.
+pub fn settings_state(settings: &GateSettings) -> ConfigState {
+    let agent = settings
+        .agent_keys_file
+        .as_ref()
+        .map_or_else(|| "none".to_owned(), |path| path.display().to_string());
+    [
+        ("listen", settings.listen.to_string()),
+        ("upstream", settings.upstream.to_string()),
+        ("tenant", settings.tenant.clone()),
+        ("keys_file", settings.keys_file.display().to_string()),
+        ("agent_keys_file", agent),
+        ("relay_public_key_file", settings.relay_public_key_file.display().to_string()),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_owned(), value))
+    .collect()
+}
 
 
 pub fn unix_now() -> u64 {
@@ -226,7 +259,7 @@ pub fn record_audit(gate: &Gate, entry: NewEntry) {
 
 /// Counts the refusal per `(tenant, reason)`; a refusal after the signature is also kept per `(tenant, session, reason)`, up to `max_audit_keys`.
 pub fn note_refusal(gate: &Gate, refusal: &Refusal) {
-    let tenant = refusal.tenant.clone().unwrap_or_else(|| gate.tenant.clone());
+    let tenant = refusal.tenant.clone().unwrap_or_else(|| current_settings(gate).tenant.clone());
     let mut book = gate.book.lock().unwrap_or_else(PoisonError::into_inner);
     *book.counts.entry((tenant.clone(), refusal.reason.clone())).or_insert(0) += 1;
     if let Some(session) = refusal.session {
@@ -242,6 +275,13 @@ pub fn note_refusal(gate: &Gate, refusal: &Refusal) {
 
 /// Ends an interval: one log line and one audit record per `(tenant, reason)`, one per `(tenant, session, reason)` with its count, then the book is empty.
 pub fn flush_refusals(gate: &Gate) {
+    let tenant = current_settings(gate).tenant.clone();
+    flush_refusals_for(gate, &tenant);
+}
+
+
+/// The flush with the tenant the unsigned overflow figure is audited under.
+pub fn flush_refusals_for(gate: &Gate, overflow_tenant: &str) {
     let book = std::mem::take(&mut *gate.book.lock().unwrap_or_else(PoisonError::into_inner));
     let (live_sessions, session_sources) = gauges(&gate.sessions);
     let (pending, pending_sources) = gauges(&gate.pending_pool);
@@ -260,7 +300,7 @@ pub fn flush_refusals(gate: &Gate) {
     }
     if book.overflow > 0 {
         let parameters = [("overflow", book.overflow.to_string())];
-        record_audit(gate, audit_entry(&gate.tenant, SUMMARY_ACTION, SOURCE_NONE, &parameters));
+        record_audit(gate, audit_entry(overflow_tenant, SUMMARY_ACTION, SOURCE_NONE, &parameters));
     }
 }
 
@@ -276,10 +316,10 @@ pub async fn read_first(gate: &Gate, read: &mut BoxRead) -> Result<RequestRelay,
 
 
 /// Everything that needs no pool and burns nothing: connection type, peer grammar, signature, claims grammar.
-pub fn identify(gate: &Gate, request: &RequestRelay) -> Result<RelayClaims, Refusal> {
+pub fn identify(gate: &Gate, settings: &GateSettings, request: &RequestRelay) -> Result<RelayClaims, Refusal> {
     if request.conn_type != DEFAULT_CONN {
         Err(refuse(REASON_CONN_TYPE))
-    } else if check_expectation(&request.id, &gate.tenant).is_err() {
+    } else if check_expectation(&request.id, &settings.tenant).is_err() {
         Err(refuse(REASON_BAD_PEER))
     } else {
         signed_claims(&gate.verifier, &request.token, (gate.now)()).map_err(|error| refuse(token_reason(&error)))
@@ -288,8 +328,8 @@ pub fn identify(gate: &Gate, request: &RequestRelay) -> Result<RelayClaims, Refu
 
 
 /// The full check for the role the signature named; the single-use step is the last one.
-pub fn verify_claims(gate: &Gate, request: &RequestRelay, claims: &RelayClaims) -> Result<(), Refusal> {
-    check_token(&gate.verifier, &request.token, claims.role, &request.id, &gate.tenant, (gate.now)())
+pub fn verify_claims(gate: &Gate, settings: &GateSettings, request: &RequestRelay, claims: &RelayClaims) -> Result<(), Refusal> {
+    check_token(&gate.verifier, &request.token, claims.role, &request.id, &settings.tenant, (gate.now)())
         .map(|_verified| ())
         .map_err(|error| refuse_signed(token_reason(&error), claims))
 }
@@ -326,7 +366,7 @@ pub async fn expire_pending(gate: Arc<Gate>, key: PendingKey, role: Role, nonce:
 
 pub fn snapshot_of(gate: &Gate) -> Snapshot {
     Snapshot {
-        upstream: gate.upstream,
+        upstream: current_settings(gate).upstream,
         relay_key: gate.relay_key.clone(),
     }
 }
@@ -335,11 +375,17 @@ pub fn snapshot_of(gate: &Gate) -> Snapshot {
 /// The signing key is still present, not revoked and valid now; looked up again under the table lock.
 pub fn check_half_key(gate: &Gate, claims: &RelayClaims, now: u64) -> Result<(), Refusal> {
     let keys = current_config(&gate.verifier.keys);
-    keys.keys
-        .get(&claims.key_id)
-        .ok_or(TokenError::UnknownKey)
-        .and_then(|key| check_key(key, now))
-        .map_err(|_error| refuse_signed(REASON_KEY_CHANGED, claims))
+    if key_unusable(&keys, &claims.key_id, now) {
+        Err(refuse_signed(REASON_KEY_CHANGED, claims))
+    } else {
+        Ok(())
+    }
+}
+
+
+/// The key id is absent from the keys, revoked or outside its validity at `now`.
+pub fn key_unusable(keys: &RelayKeys, key_id: &str, now: u64) -> bool {
+    keys.keys.get(key_id).is_none_or(|key| check_key(key, now).is_err())
 }
 
 
@@ -380,10 +426,11 @@ pub fn deliver_pair(
     gate: &Gate,
     entry: OccupiedEntry<'_, PendingKey, PendingHalf>,
     dead: &mut BTreeMap<SessionId, u64>,
-    live: &mut HashMap<SessionId, watch::Sender<bool>>,
+    live: &mut HashMap<SessionId, LiveSession>,
     arrival: Arrival,
 ) -> Result<Admission, Refusal> {
     let claims = arrival.claims.clone();
+    let key_ids = [entry.get().claims.key_id.clone(), claims.key_id.clone()];
     let until = entry.get().claims.expires_at.max(claims.expires_at).saturating_add(CLOCK_SKEW_SECONDS);
     let (cancel_sender, cancel) = watch::channel(false);
     let paired = Paired {
@@ -391,11 +438,17 @@ pub fn deliver_pair(
         snapshot: snapshot_of(gate),
         cancel,
     };
-    entry.remove().deliver.send(paired).map_or_else(
+    entry.remove().deliver.send(Ok(paired)).map_or_else(
         |_unsent| Err(refuse_signed(REASON_PAIR_TIMEOUT, &claims)),
         |()| {
             dead.insert(claims.session_id, until);
-            live.insert(claims.session_id, cancel_sender);
+            live.insert(
+                claims.session_id,
+                LiveSession {
+                    cancel: cancel_sender,
+                    key_ids,
+                },
+            );
             Ok(Admission::Paired)
         },
     )
@@ -426,6 +479,67 @@ pub fn admit_half(gate: &Arc<Gate>, uuid: &str, arrival: Arrival) -> Result<Admi
             check_pairing(gate, entry.get(), &arrival.claims, table.dead.len(), now)?;
             deliver_pair(gate, entry, &mut table.dead, &mut table.live, arrival)
         }
+    }
+}
+
+
+/// Hands a waiting half the fixed reason it was removed for; a half whose task is gone is only logged.
+pub fn refuse_half(half: PendingHalf, reason: &'static str) {
+    if half.deliver.send(Err(reason)).is_err() {
+        debug!(reason, "removed pending half already gone");
+    }
+}
+
+
+/// After a keys change: pending halves and live sessions whose key is unusable are refused or cancelled; returns the tenant and both counts.
+pub fn purge_keys(gate: &Gate, keys: &RelayKeys) -> (String, usize, usize) {
+    let now = (gate.now)();
+    let mut guard = gate.pending.lock().unwrap_or_else(PoisonError::into_inner);
+    let table = &mut *guard;
+    let stale: Vec<PendingKey> = table
+        .pending
+        .iter()
+        .filter(|(_, half)| key_unusable(keys, &half.claims.key_id, now))
+        .map(|(key, _)| key.clone())
+        .collect();
+    let refused = stale.iter().filter_map(|key| table.pending.remove(key)).fold(0, |count, half| {
+        refuse_half(half, REASON_KEY_CHANGED);
+        count + 1
+    });
+    let cancelled = table
+        .live
+        .extract_if(|_, session| session.key_ids.iter().any(|key_id| key_unusable(keys, key_id, now)))
+        .fold(0, |count, (_, session)| {
+            session.cancel.send_replace(true);
+            count + 1
+        });
+    (table.tenant.clone(), refused, cancelled)
+}
+
+
+/// Installs a new tenant under the table lock, flushing, refusing and cancelling the old one's; returns the old tenant and both counts.
+pub fn switch_tenant(gate: &Gate, new_tenant: &str) -> (String, usize, usize) {
+    let mut guard = gate.pending.lock().unwrap_or_else(PoisonError::into_inner);
+    let table = &mut *guard;
+    flush_refusals_for(gate, &table.tenant);
+    let old_tenant = std::mem::replace(&mut table.tenant, new_tenant.to_owned());
+    let refused = table.pending.drain().fold(0, |count, (_, half)| {
+        refuse_half(half, REASON_TENANT_CHANGED);
+        count + 1
+    });
+    let cancelled = table.live.drain().fold(0, |count, (_, session)| {
+        session.cancel.send_replace(true);
+        count + 1
+    });
+    (old_tenant, refused, cancelled)
+}
+
+
+/// One audit record under `tenant` with the number of halves refused and sessions cancelled, only when there were any.
+pub fn audit_purge(gate: &Gate, tenant: &str, action: &str, counts: (usize, usize)) {
+    let total = counts.0 + counts.1;
+    if total > 0 {
+        record_audit(gate, audit_entry(tenant, action, SOURCE_NONE, &[("count", total.to_string())]));
     }
 }
 
@@ -480,7 +594,38 @@ pub async fn open_checked(
 }
 
 
-/// Runs only after both halves are verified and paired: two upstream connections, then the copy.
+/// Waits one settle window on the first leg: EOF or a read error is a lost registration (`None`); a byte that arrives is put back in front of the leg.
+pub async fn settle_first_leg(gate: &Gate, first: Halves) -> Option<Halves> {
+    let Halves { mut read, write } = first;
+    let mut probe = [u8::MIN; 1];
+    match timeout(gate.limits.upstream_settle, read.read(&mut probe)).await {
+        Err(_elapsed) => Some(Halves { read, write }),
+        Ok(Ok(0) | Err(_)) => None,
+        Ok(Ok(_)) => Some(Halves {
+            read: Box::new(Cursor::new(probe.to_vec()).chain(read)),
+            write,
+        }),
+    }
+}
+
+
+/// One attempt: a fresh gate uuid, both legs, then the first leg must not close at once (`None`: hbbr lost the registration).
+pub async fn open_registered(
+    gate: &Gate,
+    snapshot: &Snapshot,
+    claims: &RelayClaims,
+    cancel: &watch::Receiver<bool>,
+) -> Result<Option<(Halves, Halves)>, Refusal> {
+    let uuid = upstream_uuid(gate, claims)?;
+    let frame = encode_gate_request(&uuid, &snapshot.relay_key).map_err(|_error| refuse_signed(REASON_ENCODE, claims))?;
+    let first = open_checked(gate, &frame, snapshot, claims, cancel).await?;
+    sleep(gate.limits.upstream_gap).await;
+    let second = open_checked(gate, &frame, snapshot, claims, cancel).await?;
+    Ok(settle_first_leg(gate, first).await.map(|settled| (settled, second)))
+}
+
+
+/// Runs only after both halves are verified and paired: two upstream connections (retried with a fresh uuid when hbbr lost the registration), then the copy.
 pub async fn relay_pair(gate: &Gate, pair: Pair, cancel: watch::Receiver<bool>) -> Result<(), Refusal> {
     let Pair {
         viewer,
@@ -491,11 +636,13 @@ pub async fn relay_pair(gate: &Gate, pair: Pair, cancel: watch::Receiver<bool>) 
         snapshot,
         permits,
     } = pair;
-    let uuid = upstream_uuid(gate, &claims)?;
-    let frame = encode_gate_request(&uuid, &snapshot.relay_key).map_err(|_error| refuse_signed(REASON_ENCODE, &claims))?;
-    let upstream_viewer = open_checked(gate, &frame, &snapshot, &claims, &cancel).await?;
-    sleep(gate.limits.upstream_gap).await;
-    let upstream_device = open_checked(gate, &frame, &snapshot, &claims, &cancel).await?;
+    let mut legs = None;
+    let mut attempts = 0;
+    while legs.is_none() && attempts < MAX_UPSTREAM_ATTEMPTS {
+        legs = open_registered(gate, &snapshot, &claims, &cancel).await?;
+        attempts += 1;
+    }
+    let (upstream_viewer, upstream_device) = legs.ok_or_else(|| refuse_signed(REASON_UPSTREAM_LOST, &claims))?;
     let target = session_hex(claims.session_id);
     let started = Instant::now();
     let identity = [
@@ -548,8 +695,9 @@ pub async fn serve_session(gate: &Gate, own: Arrival, paired: Paired) -> Result<
 
 
 /// A waiting half: until the other half hands its connection over, or the entry expires and the sender is dropped.
-pub async fn await_pair(gate: &Gate, receiver: oneshot::Receiver<Paired>, waiting: Arrival, pending_slot: Permit) -> Result<(), Refusal> {
-    let paired = receiver.await.map_err(|_closed| refuse_signed(REASON_PAIR_TIMEOUT, &waiting.claims))?;
+pub async fn await_pair(gate: &Gate, receiver: oneshot::Receiver<Delivery>, waiting: Arrival, pending_slot: Permit) -> Result<(), Refusal> {
+    let delivery: Delivery = receiver.await.map_err(|_closed| refuse_signed(REASON_PAIR_TIMEOUT, &waiting.claims))?;
+    let paired = delivery.map_err(|reason| refuse_signed(reason, &waiting.claims))?;
     drop(pending_slot);
     serve_session(gate, waiting, paired).await
 }
@@ -559,14 +707,15 @@ pub async fn await_pair(gate: &Gate, receiver: oneshot::Receiver<Paired>, waitin
 pub async fn run_half(gate: &Arc<Gate>, mut client: Halves, peer: IpAddr) -> Result<(), Refusal> {
     let handshake =
         take_permit(&gate.handshakes, peer).map_err(|refusal| refuse(pool_reason(refusal, REASON_HANDSHAKE_TOTAL, REASON_HANDSHAKE_SOURCE)))?;
+    let settings = current_settings(gate);
     let request = read_first(gate, &mut client.read).await?;
-    let claims = identify(gate, &request)?;
+    let claims = identify(gate, &settings, &request)?;
     drop(handshake);
     let pending_slot = take_permit(&gate.pending_pool, peer)
         .map_err(|refusal| refuse_signed(pool_reason(refusal, REASON_PENDING_TOTAL, REASON_PENDING_SOURCE), &claims))?;
     let session_slot = take_permit(&gate.sessions, peer)
         .map_err(|refusal| refuse_signed(pool_reason(refusal, REASON_SESSIONS_TOTAL, REASON_SESSIONS_SOURCE), &claims))?;
-    verify_claims(gate, &request, &claims)?;
+    verify_claims(gate, &settings, &request, &claims)?;
     let arrival = Arrival {
         client,
         permit: session_slot,
@@ -618,12 +767,51 @@ pub async fn handle_accepted(gate: &Arc<Gate>, result: io::Result<(TcpStream, So
 }
 
 
-pub async fn accept_loop(gate: Arc<Gate>, listener: TcpListener, stop: SharedStop) {
-    let accepting = &listener;
-    stream::unfold((), |()| async move { Some((accepting.accept().await, ())) })
-        .take_until(stop)
-        .for_each(|result| handle_accepted(&gate, result))
-        .await;
+/// Takes the staged listener, if any, in place of the current one; a listener that cannot be registered is counted and the old one kept.
+pub fn switch_listener(gate: &Gate, switch: &ListenSwitch, convert: ListenerFn, current: TcpListener) -> TcpListener {
+    let staged = switch.staged.lock().unwrap_or_else(PoisonError::into_inner).take();
+    match staged.map(convert) {
+        Some(Ok(replacement)) => replacement,
+        Some(Err(_error)) => {
+            note_refusal(gate, &refuse(REASON_ACCEPT));
+            current
+        }
+        None => current,
+    }
+}
+
+
+/// One step: an accept result, or `None` after the staged listener was swapped in, which happens between two accepts (an accepted connection is never touched).
+pub async fn accept_or_switch(
+    gate: &Gate,
+    switch: &ListenSwitch,
+    convert: ListenerFn,
+    current: TcpListener,
+) -> (Option<io::Result<(TcpStream, SocketAddr)>>, TcpListener) {
+    let event = tokio::select! {
+        accepted = current.accept() => Some(accepted),
+        () = switch.notify.notified() => None,
+    };
+    match event {
+        Some(result) => (Some(result), current),
+        None => (None, switch_listener(gate, switch, convert, current)),
+    }
+}
+
+
+pub async fn accept_loop(gate: Arc<Gate>, listener: TcpListener, switch: Arc<ListenSwitch>, convert: ListenerFn, stop: SharedStop) {
+    let (looking, staging) = (Arc::clone(&gate), Arc::clone(&switch));
+    stream::unfold(listener, |current| {
+        let (watching, waiting) = (Arc::clone(&looking), Arc::clone(&staging));
+        async move { Some(accept_or_switch(&watching, &waiting, convert, current).await) }
+    })
+    .take_until(stop)
+    .for_each(|item| async {
+        if let Some(result) = item {
+            handle_accepted(&gate, result).await;
+        }
+    })
+    .await;
 }
 
 
@@ -642,6 +830,9 @@ pub async fn summary_loop(gate: Arc<Gate>, stop: SharedStop) {
 
 
 /// Accepts and summarises until `stop` completes.
-pub async fn serve(gate: Arc<Gate>, listener: TcpListener, stop: SharedStop) {
-    tokio::join!(accept_loop(Arc::clone(&gate), listener, stop.clone()), summary_loop(gate, stop));
+pub async fn serve(gate: Arc<Gate>, listener: TcpListener, switch: Arc<ListenSwitch>, convert: ListenerFn, stop: SharedStop) {
+    tokio::join!(
+        accept_loop(Arc::clone(&gate), listener, switch, convert, stop.clone()),
+        summary_loop(gate, stop)
+    );
 }

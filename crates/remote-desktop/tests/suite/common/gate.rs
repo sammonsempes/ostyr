@@ -1,12 +1,13 @@
 use super::types::TestResult;
-use super::{claims, key_entry, setup_with, token_for, valid_keys_text, LIFETIME, NOW, OTHER_SEED, PEER, RELAY_SEED, SMALL_CAP, TENANT};
+use super::{claims, context, key_entry, setup_with, token_for, valid_keys_text, LIFETIME, NOW, OTHER_SEED, PEER, RELAY_SEED, SMALL_CAP, TENANT};
 use core_audit::model::NewEntry;
+use core_config::reload::open_engine;
 use core_config::types::SharedAuditFn;
 use prost::Message;
 use remote_desktop::admission::new_pool;
 use remote_desktop::frame::minimal_header_length;
-use remote_desktop::gate::{handle_connection, new_table};
-use remote_desktop::gate_model::{Gate, Halves, Limits, RefusalBook};
+use remote_desktop::gate::{handle_connection, new_table, settings_state};
+use remote_desktop::gate_model::{Gate, GateSettings, Halves, Limits, RefusalBook};
 use remote_desktop::model::{RelayClaims, RendezvousMessage, RendezvousUnion, RequestRelay, Role, NONCE_LENGTH};
 use remote_desktop::sign::os_random;
 use remote_desktop::types::{ConnectFn, FillFn, KeepaliveFn};
@@ -83,6 +84,9 @@ pub const SHORT_MILLIS: u64 = 50;
 pub const UPSTREAM_ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 21_127);
 
 
+pub const LISTEN_PORT: u16 = 21_117;
+
+
 pub struct Rig {
     pub gate: Arc<Gate>,
     pub audit: Arc<Mutex<Vec<NewEntry>>>,
@@ -90,6 +94,18 @@ pub struct Rig {
     pub connects: Arc<AtomicUsize>,
     pub upstreams: Arc<Mutex<Vec<DuplexStream>>>,
     pub _dir: TempDir,
+}
+
+
+pub fn gate_settings() -> GateSettings {
+    GateSettings {
+        listen: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), LISTEN_PORT),
+        upstream: UPSTREAM_ADDRESS,
+        tenant: TENANT.to_owned(),
+        keys_file: PathBuf::from("keys.yaml"),
+        agent_keys_file: None,
+        relay_public_key_file: PathBuf::from("relay.pub"),
+    }
 }
 
 
@@ -207,10 +223,18 @@ pub fn rig_all(
     let entries = Arc::new(Mutex::new(Vec::new()));
     let connects = Arc::new(AtomicUsize::new(0));
     let upstreams = Arc::new(Mutex::new(Vec::new()));
+    let shared = Arc::new(Mutex::new(gate_settings()));
+    let settings_log = core_audit::log::genesis_log(io::sink());
+    let live = Arc::new(open_engine(
+        Box::new(move || Ok(shared.lock().unwrap_or_else(PoisonError::into_inner).clone())),
+        settings_state,
+        Vec::new(),
+        Box::new(move |entry| core_audit::log::append(&settings_log, entry)),
+        context(),
+    )?);
     let gate = Gate {
-        tenant: TENANT.to_owned(),
+        live,
         relay_key: relay_key.to_owned(),
-        upstream: UPSTREAM_ADDRESS,
         verifier: prepared.verifier,
         limits,
         handshakes: new_pool(limits.max_handshakes, limits.max_handshakes_per_source),

@@ -1,15 +1,16 @@
 use crate::error::ShareError;
-use crate::model::{RawKey, RawKeyFile, RelayKey, RelayKeys};
+use crate::model::{KeyPaths, RawKey, RawKeyFile, RelayKey, RelayKeys};
 use agent_command::error::KeyFileError;
 use agent_command::keys::parse_public_key;
 use agent_command::model::TrustedKeys;
 use core_config::error::ConfigError;
 use core_config::load::load_file;
-use core_config::reload::{open_engine, ReloadContext, ReloadEngine};
+use core_config::reload::{open_engine, ReloadContext, ReloadEngine, Subscriber};
 use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
 use data_encoding::HEXLOWER;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 
 pub fn relay_key(raw: &RawKey) -> Result<RelayKey, KeyFileError> {
@@ -89,12 +90,25 @@ pub fn check_against_agent_keys(relay: &RelayKeys, agent_path: &Path) -> Result<
 }
 
 
+/// Loads the relay file and, with `agent_keys` given, refuses one sharing an id or a public key with it.
+pub fn load_keys(path: &Path, agent_keys: Option<&Path>) -> Result<RelayKeys, ConfigError> {
+    let relay = load_file::<RelayKeys>(path)?;
+    agent_keys.map_or(Ok(()), |other| check_against_agent_keys(&relay, other))?;
+    Ok(relay)
+}
+
+
 /// With `agent_keys` given, a relay file sharing an id or a public key with it is refused, at start and at every reload.
 pub fn keys_loader(path: PathBuf, agent_keys: Option<PathBuf>) -> Box<LoaderFn<RelayKeys>> {
+    Box::new(move || load_keys(&path, agent_keys.as_deref()))
+}
+
+
+/// A loader that reads the paths in force at each call, so a settings reload can point the same engine at other files.
+pub fn shared_keys_loader(paths: Arc<Mutex<KeyPaths>>) -> Box<LoaderFn<RelayKeys>> {
     Box::new(move || {
-        let relay = load_file::<RelayKeys>(&path)?;
-        agent_keys.as_deref().map_or(Ok(()), |other| check_against_agent_keys(&relay, other))?;
-        Ok(relay)
+        let current = paths.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        load_keys(&current.keys, current.agent.as_deref())
     })
 }
 
@@ -106,4 +120,15 @@ pub fn open_keys_engine(
     context: ReloadContext,
 ) -> Result<ReloadEngine<RelayKeys>, ConfigError> {
     open_engine(keys_loader(path, agent_keys), keys_state, Vec::new(), audit, context)
+}
+
+
+/// The live engine of a gate: its paths can change, its subscribers run after every swap.
+pub fn open_shared_keys_engine(
+    paths: Arc<Mutex<KeyPaths>>,
+    subscribers: Vec<Subscriber<RelayKeys>>,
+    audit: Box<SharedAuditFn>,
+    context: ReloadContext,
+) -> Result<ReloadEngine<RelayKeys>, ConfigError> {
+    open_engine(shared_keys_loader(paths), keys_state, subscribers, audit, context)
 }

@@ -1,11 +1,15 @@
 use crate::model::{RelayClaims, Role, Verifier};
-use crate::types::{BoxRead, BoxWrite, ConnectFn, FillFn, KeepaliveFn, NowFn, PendingKey, PendingTable, SessionId};
+use crate::types::{BoxRead, BoxWrite, ConnectFn, Delivery, FillFn, KeepaliveFn, NowFn, PendingKey, PendingTable, SessionId};
+use core_config::reload::ReloadEngine;
 use core_config::types::SharedAuditFn;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, Notify};
 
 
 pub const FIRST_FRAME_SECONDS: u64 = 5;
@@ -39,7 +43,7 @@ pub const MAX_HANDSHAKES: usize = 256;
 pub const MAX_HANDSHAKES_PER_SOURCE: usize = 8;
 
 
-pub const MAX_PENDING_VIEWERS: usize = 1_024;
+pub const MAX_PENDING_HALVES: usize = 1_024;
 
 
 pub const MAX_PENDING_PER_SOURCE: usize = 16;
@@ -74,6 +78,10 @@ pub const MAX_RELAY_KEY_BYTES: u64 = 256;
 pub const DEBOUNCE_MILLIS: u64 = 300;
 
 
+/// Why a relay key change is refused: hbbr reads its key only at start.
+pub const RELAY_KEY_REFUSAL: &str = "the relay public key changed or moved: hbbs, hbbr and the gate restart together to rotate it";
+
+
 pub const MODULE: &str = "remote_desktop.relay";
 
 
@@ -89,8 +97,16 @@ pub const DEFAULT_CONN: i32 = 0;
 pub const HALVES_PER_SESSION: usize = 2;
 
 
-/// hbbr registers a relay request one frame at a time: two requests for one uuid that arrive within microseconds both register as new and neither pairs.
+/// hbbr registers a relay request one frame at a time: two requests for one uuid that arrive within microseconds both register as new and the first leg is closed.
+pub const UPSTREAM_SETTLE_MILLIS: u64 = 100;
+
+
+/// The pause between the two upstream connects: hbbr registers the first request before the second arrives.
 pub const UPSTREAM_GAP_MILLIS: u64 = 100;
+
+
+/// Upstream attempts per pair (fresh gate uuid each) before the pair is refused as `upstream_registration_lost`.
+pub const MAX_UPSTREAM_ATTEMPTS: usize = 3;
 
 
 pub const REASON_HANDSHAKE_TOTAL: &str = "handshake_total";
@@ -156,6 +172,9 @@ pub const REASON_PAIR_TIMEOUT: &str = "pair_timeout";
 pub const REASON_UPSTREAM: &str = "upstream_failed";
 
 
+pub const REASON_UPSTREAM_LOST: &str = "upstream_registration_lost";
+
+
 pub const REASON_RANDOM: &str = "random_failed";
 
 
@@ -183,6 +202,7 @@ pub struct Limits {
     pub connect: Duration,
     pub write: Duration,
     pub upstream_gap: Duration,
+    pub upstream_settle: Duration,
     pub idle: Duration,
     pub lifetime: Duration,
     pub summary: Duration,
@@ -205,13 +225,14 @@ impl Default for Limits {
             connect: Duration::from_secs(CONNECT_SECONDS),
             write: Duration::from_secs(WRITE_SECONDS),
             upstream_gap: Duration::from_millis(UPSTREAM_GAP_MILLIS),
+            upstream_settle: Duration::from_millis(UPSTREAM_SETTLE_MILLIS),
             idle: Duration::from_secs(IDLE_SECONDS),
             lifetime: Duration::from_secs(MAX_SESSION_SECONDS),
             summary: Duration::from_secs(SUMMARY_SECONDS),
             accept_pause: Duration::from_millis(ACCEPT_ERROR_PAUSE_MILLIS),
             max_handshakes: MAX_HANDSHAKES,
             max_handshakes_per_source: MAX_HANDSHAKES_PER_SOURCE,
-            max_pending: MAX_PENDING_VIEWERS,
+            max_pending: MAX_PENDING_HALVES,
             max_pending_per_source: MAX_PENDING_PER_SOURCE,
             max_sessions: MAX_SESSIONS,
             max_sessions_per_source: MAX_SESSIONS_PER_SOURCE,
@@ -295,14 +316,21 @@ pub struct Pair {
 pub struct PendingHalf {
     pub role: Role,
     pub claims: RelayClaims,
-    pub deliver: oneshot::Sender<Paired>,
+    pub deliver: oneshot::Sender<Delivery>,
 }
 
 
 /// What the table decided for an arriving half: it waits (and gets its resources back) or it completed a pair.
 pub enum Admission {
-    Waiting(oneshot::Receiver<Paired>, Box<Arrival>),
+    Waiting(oneshot::Receiver<Delivery>, Box<Arrival>),
     Paired,
+}
+
+
+/// A paired session in flight: the cancel sender and the signing key ids of its two halves.
+pub struct LiveSession {
+    pub cancel: watch::Sender<bool>,
+    pub key_ids: [String; HALVES_PER_SESSION],
 }
 
 
@@ -311,7 +339,7 @@ pub struct Table {
     pub tenant: String,
     pub pending: HashMap<PendingKey, PendingHalf>,
     pub dead: BTreeMap<SessionId, u64>,
-    pub live: HashMap<SessionId, watch::Sender<bool>>,
+    pub live: HashMap<SessionId, LiveSession>,
 }
 
 
@@ -354,11 +382,10 @@ pub struct Ended {
 }
 
 
-/// The state of one gate process: one tenant, one upstream, injected clock, random source, connector and audit sink.
+/// The state of one gate process: live settings (tenant, upstream), injected clock, random source, connector and audit sink.
 pub struct Gate {
-    pub tenant: String,
+    pub live: Arc<ReloadEngine<GateSettings>>,
     pub relay_key: String,
-    pub upstream: SocketAddr,
     pub verifier: Verifier,
     pub limits: Limits,
     pub handshakes: Arc<Pool>,
@@ -371,4 +398,37 @@ pub struct Gate {
     pub now: NowFn,
     pub fill: FillFn,
     pub keepalive: KeepaliveFn,
+}
+
+
+/// The settings file: every field reloads live except `relay_public_key_file`, whose change is refused (hbbr reads its key only at start).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateSettings {
+    #[serde(deserialize_with = "deserialize_address")]
+    pub listen: SocketAddr,
+    #[serde(deserialize_with = "deserialize_address")]
+    pub upstream: SocketAddr,
+    pub tenant: String,
+    pub keys_file: PathBuf,
+    #[serde(default)]
+    pub agent_keys_file: Option<PathBuf>,
+    pub relay_public_key_file: PathBuf,
+}
+
+
+/// A socket address, folded so an IPv4-mapped IPv6 address compares as IPv4; the error never repeats the text.
+pub fn deserialize_address<'de, Source: Deserializer<'de>>(deserializer: Source) -> Result<SocketAddr, Source::Error> {
+    let text = String::deserialize(deserializer)?;
+    text.parse::<SocketAddr>()
+        .map(|parsed| SocketAddr::new(parsed.ip().to_canonical(), parsed.port()))
+        .map_err(|_error| Source::Error::custom("not a socket address"))
+}
+
+
+/// The listener a validated reload bound and staged; the accept loop takes it when notified.
+#[derive(Default)]
+pub struct ListenSwitch {
+    pub staged: Mutex<Option<std::net::TcpListener>>,
+    pub notify: Notify,
 }

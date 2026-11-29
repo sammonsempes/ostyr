@@ -75,7 +75,7 @@ pub async fn read_frame_async<Source: AsyncRead + Unpin>(reader: &mut Source) ->
 
 
 fn check_fields(request: RequestRelay) -> Result<RequestRelay, FrameError> {
-    if request.uuid.is_empty() || request.licence_key.is_empty() {
+    if request.uuid.is_empty() {
         Err(FrameError::EmptyField)
     } else {
         Ok(request)

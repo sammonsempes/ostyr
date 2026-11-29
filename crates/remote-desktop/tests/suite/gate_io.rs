@@ -10,7 +10,7 @@ use remote_desktop::gate::{
     admit_stream, enable_keepalive, end_name, frame_reason, handle_accepted, is_resource_error, pool_reason, serve, session_hex, split_stream,
     tcp_connect, token_reason, unix_now,
 };
-use remote_desktop::gate_model::{End, Limits, PoolRefusal};
+use remote_desktop::gate_model::{End, Limits, ListenSwitch, PoolRefusal};
 use remote_desktop::model::SESSION_ID_LENGTH;
 use remote_desktop::sign::os_random;
 use remote_desktop::types::ShutdownSignal;
@@ -177,7 +177,13 @@ async fn serve_handles_a_real_connection_flushes_each_interval_and_a_last_time_a
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let (stop, stopped) = oneshot::channel::<()>();
-    let serving = tokio::spawn(serve(Arc::clone(&rig.gate), listener, stop_of(stopped).shared()));
+    let serving = tokio::spawn(serve(
+        Arc::clone(&rig.gate),
+        listener,
+        Arc::new(ListenSwitch::default()),
+        TcpListener::from_std,
+        stop_of(stopped).shared(),
+    ));
     let mut client = TcpStream::connect(address).await?;
     client.write_all(&GARBAGE_FRAME).await?;
     wait_until(|| actions(&rig).iter().any(|name| name.ends_with(".refusals"))).await;

@@ -1,52 +1,40 @@
 use crate::admission::new_pool;
 use crate::error::AppError;
-use crate::gate::{enable_keepalive, new_table, serve, tcp_connect, unix_now, DECLARED_KEYS};
-use crate::gate_model::{
-    Gate, Limits, RefusalBook, ALLOWED_PUNCTUATION, DEBOUNCE_MILLIS, MAX_RELAY_KEY_BYTES, MAX_SETTINGS_BYTES, MODULE, SETTINGS_FILE_CLASS,
+use crate::gate::{
+    audit_purge, enable_keepalive, new_table, purge_keys, serve, settings_state, switch_tenant, tcp_connect, unix_now, DECLARED_KEYS,
+    KEYS_PURGED_ACTION, TENANT_PURGED_ACTION,
 };
-use crate::keys::open_keys_engine;
-use crate::model::{RelayKeys, Verifier, DEFAULT_LIVE_TOKENS};
+pub use crate::gate_model::GateSettings;
+use crate::gate_model::{
+    Gate, Limits, ListenSwitch, RefusalBook, ALLOWED_PUNCTUATION, DEBOUNCE_MILLIS, MAX_RELAY_KEY_BYTES, MAX_SETTINGS_BYTES, MODULE,
+    RELAY_KEY_REFUSAL, SETTINGS_FILE_CLASS,
+};
+use crate::keys::{load_keys, open_shared_keys_engine};
+use crate::model::{KeyPaths, RelayKeys, Verifier, DEFAULT_LIVE_TOKENS};
 use crate::sign::os_random;
 use crate::token::open_verifier;
-use crate::types::ShutdownSignal;
+use crate::types::{BoxError, GateCell, ShutdownSignal, WatchHolder};
 use core_audit::log::{append_declared, continue_log, open_checked, AuditLog, SYSTEM_OPENER};
 use core_audit::tenant::PLATFORM_TENANT;
-use core_config::error::ConfigError;
+use core_config::error::{ConfigError, WatchError};
 use core_config::parse::{parse_document, read_bytes_capped};
-use core_config::reload::{ReloadContext, ReloadEngine};
+use core_config::reload::{current_config, open_engine, reload, ReloadContext, ReloadEngine, Subscriber};
 use core_config::signal::reload_on_signals;
-use core_config::types::SharedAuditFn;
+use core_config::types::{LoaderFn, SharedAuditFn};
 use core_config::watch::watch_files;
 use core_pg::scope::tenant_scope;
 use futures_util::FutureExt;
 use rustix::fs::{flock, FlockOperation};
-use serde::de::Error as _;
-use serde::{Deserialize, Deserializer};
 use std::fs::File;
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::signal::unix::{signal, SignalKind};
-
-
-/// The settings file: read once at start, except the relay keys file it names, which reloads live.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GateSettings {
-    #[serde(deserialize_with = "deserialize_address")]
-    pub listen: SocketAddr,
-    #[serde(deserialize_with = "deserialize_address")]
-    pub upstream: SocketAddr,
-    pub tenant: String,
-    pub keys_file: PathBuf,
-    #[serde(default)]
-    pub agent_keys_file: Option<PathBuf>,
-    pub relay_public_key_file: PathBuf,
-}
+use tracing::{error, info, warn};
 
 
 #[derive(Debug, Clone)]
@@ -56,21 +44,33 @@ pub struct Paths {
 }
 
 
-/// Everything one run holds: the gate, its keys engine (for the watcher) and the audit lock.
-pub struct Runtime {
-    pub gate: Arc<Gate>,
-    pub keys_path: PathBuf,
-    pub engine: Arc<ReloadEngine<RelayKeys>>,
-    pub audit_lock: File,
+/// What the reload hooks reach: the gate (once built), the key files and their engine and watcher, the listener switch, the settings in force.
+pub struct LiveContext {
+    pub gate: GateCell,
+    pub paths: Arc<Mutex<KeyPaths>>,
+    pub keys_engine: Arc<ReloadEngine<RelayKeys>>,
+    pub keys_watch: WatchHolder,
+    pub switch: Arc<ListenSwitch>,
+    pub applied: Mutex<GateSettings>,
 }
 
 
-/// A socket address, folded so an IPv4-mapped IPv6 address compares as IPv4; the error never repeats the text.
-pub fn deserialize_address<'de, Source: Deserializer<'de>>(deserializer: Source) -> Result<SocketAddr, Source::Error> {
-    let text = String::deserialize(deserializer)?;
-    text.parse::<SocketAddr>()
-        .map(|parsed| SocketAddr::new(parsed.ip().to_canonical(), parsed.port()))
-        .map_err(|_error| Source::Error::custom("not a socket address"))
+/// The relay public key read at start: a reload that points elsewhere or finds other bytes is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayKeyInForce {
+    pub path: PathBuf,
+    pub text: String,
+}
+
+
+/// Everything one run holds: the gate, the live context, the settings engine (for its watcher and signal) and the audit lock.
+pub struct Runtime {
+    pub gate: Arc<Gate>,
+    pub context: Arc<LiveContext>,
+    pub settings_engine: Arc<ReloadEngine<GateSettings>>,
+    pub settings_path: PathBuf,
+    pub relay_key_path: PathBuf,
+    pub audit_lock: File,
 }
 
 
@@ -188,28 +188,38 @@ pub fn shared_audit(log: &Arc<AuditLog<File>>) -> Box<SharedAuditFn> {
 }
 
 
-pub fn reload_context(target: &Path) -> ReloadContext {
+pub fn context_named(target: &Path, request_id: &str) -> ReloadContext {
     ReloadContext {
         actor_id: MODULE.to_owned(),
         tenant: PLATFORM_TENANT.to_owned(),
         module: MODULE.to_owned(),
         target: target.display().to_string(),
-        request_id: "relay-keys-reload".to_owned(),
+        request_id: request_id.to_owned(),
     }
 }
 
 
-pub fn new_gate(settings: &GateSettings, relay_key: String, verifier: Verifier, audit: Box<SharedAuditFn>, limits: Limits) -> Gate {
+pub fn reload_context(target: &Path) -> ReloadContext {
+    context_named(target, "relay-keys-reload")
+}
+
+
+pub fn settings_context(target: &Path) -> ReloadContext {
+    context_named(target, "relay-settings-reload")
+}
+
+
+pub fn new_gate(live: Arc<ReloadEngine<GateSettings>>, relay_key: String, verifier: Verifier, audit: Box<SharedAuditFn>, limits: Limits) -> Gate {
+    let tenant = current_config(&live).tenant.clone();
     Gate {
-        tenant: settings.tenant.clone(),
+        live,
         relay_key,
-        upstream: settings.upstream,
         verifier,
         limits,
         handshakes: new_pool(limits.max_handshakes, limits.max_handshakes_per_source),
         pending_pool: new_pool(limits.max_pending, limits.max_pending_per_source),
         sessions: new_pool(limits.max_sessions, limits.max_sessions_per_source),
-        pending: Mutex::new(new_table(&settings.tenant)),
+        pending: Mutex::new(new_table(&tenant)),
         book: Mutex::new(RefusalBook::default()),
         audit,
         connect: tcp_connect(),
@@ -220,40 +230,216 @@ pub fn new_gate(settings: &GateSettings, relay_key: String, verifier: Verifier, 
 }
 
 
-/// Opens the audit log under its lock, the settings, the relay key and the live keys engine; the first load must be valid.
+/// A reload is refused when the settings are invalid, when the relay public key moved or changed (hbbr reads it at start only) or when the key files do not load.
+pub fn check_reloadable(path: &Path, settings: &GateSettings, relay: &RelayKeyInForce) -> Result<(), ConfigError> {
+    let refused = |reason: String| ConfigError::WatchedFile {
+        file: path.display().to_string(),
+        reason,
+    };
+    let invalid = invalid_settings(settings);
+    if !invalid.is_empty() {
+        Err(refused(format!("invalid settings: {}", invalid.join(", "))))
+    } else if settings.relay_public_key_file != relay.path || !read_relay_key(&relay.path).is_ok_and(|text| text == relay.text) {
+        Err(refused(RELAY_KEY_REFUSAL.to_owned()))
+    } else {
+        load_keys(&settings.keys_file, settings.agent_keys_file.as_deref()).map(|_keys| ())
+    }
+}
+
+
+/// The first call hands back the settings already read and judged at start (one read), later calls read the file again through the allowlist.
+pub fn settings_loader(path: PathBuf, first: GateSettings, relay: RelayKeyInForce) -> Box<LoaderFn<GateSettings>> {
+    let preloaded = Mutex::new(Some(first));
+    Box::new(move || {
+        let taken = preloaded.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let settings = taken.map_or_else(|| read_settings(&path), Ok)?;
+        check_reloadable(&path, &settings, &relay)?;
+        Ok(settings)
+    })
+}
+
+
+/// The gate, when it still exists.
+pub fn live_gate(cell: &GateCell) -> Option<Arc<Gate>> {
+    cell.get().and_then(Weak::upgrade)
+}
+
+
+/// After a keys swap: pending halves and live sessions whose key is gone are refused or cancelled, and audited.
+pub fn apply_keys(cell: &GateCell, keys: &RelayKeys) {
+    match live_gate(cell) {
+        Some(gate) => {
+            let (tenant, refused, cancelled) = purge_keys(&gate, keys);
+            audit_purge(&gate, &tenant, KEYS_PURGED_ACTION, (refused, cancelled));
+        }
+        None => warn!("keys changed before the gate exists"),
+    }
+}
+
+
+pub fn keys_subscriber(cell: &GateCell) -> Subscriber<RelayKeys> {
+    let applying = Arc::clone(cell);
+    Subscriber {
+        section: "keys".to_owned(),
+        validate: Box::new(|_keys| Ok(())),
+        apply: Box::new(move |keys| apply_keys(&applying, keys)),
+    }
+}
+
+
+/// A listening socket bound now and already non-blocking.
+pub fn bind_nonblocking(address: SocketAddr) -> io::Result<std::net::TcpListener> {
+    let listener = std::net::TcpListener::bind(address)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+
+/// Before the swap: a changed `listen` is bound (the old socket stays), and a bind that fails refuses the whole reload.
+pub fn stage_listener(context: &LiveContext, new: &GateSettings) -> Result<(), BoxError> {
+    let current = context.applied.lock().unwrap_or_else(PoisonError::into_inner).listen;
+    if new.listen != current {
+        let mut staged = context.switch.staged.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(staged.take());
+        *staged = Some(bind_nonblocking(new.listen)?);
+    }
+    Ok(())
+}
+
+
+pub fn key_files(paths: &Mutex<KeyPaths>) -> Vec<PathBuf> {
+    let current = paths.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    std::iter::once(current.keys).chain(current.agent).collect()
+}
+
+
+/// Watches the key files in force now; the previous watcher is dropped only after the new one runs.
+pub fn rewatch_keys(context: &LiveContext) -> Result<(), WatchError> {
+    let watcher = watch_files(
+        Arc::clone(&context.keys_engine),
+        &key_files(&context.paths),
+        Duration::from_millis(DEBOUNCE_MILLIS),
+    )?;
+    *context.keys_watch.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(watcher));
+    Ok(())
+}
+
+
+/// New key files: the same engine (and the verifier's replay set) reads them, the watcher follows, the swap purges what the new keys refuse.
+pub fn repoint_keys(context: &LiveContext, new: &GateSettings) {
+    *context.paths.lock().unwrap_or_else(PoisonError::into_inner) = KeyPaths {
+        keys: new.keys_file.clone(),
+        agent: new.agent_keys_file.clone(),
+    };
+    if let Err(error) = rewatch_keys(context) {
+        error!(%error, "cannot watch the new key files");
+    }
+    let outcome = reload(&context.keys_engine);
+    info!(?outcome, "keys reloaded after a settings change");
+}
+
+
+/// After the swap: the tenant, the listener and the key files each change only what they own; accepted connections and the replay set are untouched.
+pub fn apply_settings(context: &LiveContext, new: &GateSettings) {
+    let old = std::mem::replace(&mut *context.applied.lock().unwrap_or_else(PoisonError::into_inner), new.clone());
+    if old.tenant != new.tenant {
+        match live_gate(&context.gate) {
+            Some(gate) => {
+                let (old_tenant, refused, cancelled) = switch_tenant(&gate, &new.tenant);
+                audit_purge(&gate, &old_tenant, TENANT_PURGED_ACTION, (refused, cancelled));
+            }
+            None => warn!("tenant changed before the gate exists"),
+        }
+    }
+    if old.listen != new.listen {
+        context.switch.notify.notify_one();
+    }
+    if (&old.keys_file, &old.agent_keys_file) != (&new.keys_file, &new.agent_keys_file) {
+        repoint_keys(context, new);
+    }
+}
+
+
+pub fn settings_subscriber(context: &Arc<LiveContext>) -> Subscriber<GateSettings> {
+    let (validating, applying) = (Arc::clone(context), Arc::clone(context));
+    Subscriber {
+        section: "gate".to_owned(),
+        validate: Box::new(move |settings| stage_listener(&validating, settings)),
+        apply: Box::new(move |settings| apply_settings(&applying, settings)),
+    }
+}
+
+
+/// Opens the audit log under its lock, the settings, the relay key and the live engines; the first load must be valid.
 pub fn open_runtime(paths: &Paths, limits: Limits) -> Result<(Runtime, GateSettings), AppError> {
     let (opened_log, audit_lock) = open_locked_log(&paths.audit)?;
     let log = Arc::new(opened_log);
     let settings = read_settings(&paths.settings)?;
     validate_settings(&settings)?;
-    let relay_key = read_relay_key(&settings.relay_public_key_file)?;
-    let engine = Arc::new(open_keys_engine(
-        settings.keys_file.clone(),
-        settings.agent_keys_file.clone(),
+    let relay = RelayKeyInForce {
+        text: read_relay_key(&settings.relay_public_key_file)?,
+        path: settings.relay_public_key_file.clone(),
+    };
+    let cell: GateCell = Arc::new(OnceLock::new());
+    let key_paths = Arc::new(Mutex::new(KeyPaths {
+        keys: settings.keys_file.clone(),
+        agent: settings.agent_keys_file.clone(),
+    }));
+    let keys_engine = Arc::new(open_shared_keys_engine(
+        Arc::clone(&key_paths),
+        vec![keys_subscriber(&cell)],
         shared_audit(&log),
         reload_context(&settings.keys_file),
     )?);
-    let verifier = open_verifier(Arc::clone(&engine), DEFAULT_LIVE_TOKENS)?;
-    let gate = Arc::new(new_gate(&settings, relay_key, verifier, shared_audit(&log), limits));
+    let verifier = open_verifier(Arc::clone(&keys_engine), DEFAULT_LIVE_TOKENS)?;
+    let context = Arc::new(LiveContext {
+        gate: Arc::clone(&cell),
+        paths: key_paths,
+        keys_engine,
+        keys_watch: Mutex::new(None),
+        switch: Arc::new(ListenSwitch::default()),
+        applied: Mutex::new(settings.clone()),
+    });
+    let settings_engine = Arc::new(open_engine(
+        settings_loader(paths.settings.clone(), settings.clone(), relay.clone()),
+        settings_state,
+        vec![settings_subscriber(&context)],
+        shared_audit(&log),
+        settings_context(&paths.settings),
+    )?);
+    let gate = Arc::new(new_gate(Arc::clone(&settings_engine), relay.text, verifier, shared_audit(&log), limits));
+    drop(cell.set(Arc::downgrade(&gate)));
     let runtime = Runtime {
         gate,
-        keys_path: settings.keys_file.clone(),
-        engine,
+        context,
+        settings_engine,
+        settings_path: paths.settings.clone(),
+        relay_key_path: relay.path,
         audit_lock,
     };
     Ok((runtime, settings))
 }
 
 
-/// Watches the keys file and `SIGHUP`, serves on `listener` until `stop`.
+/// Watches the settings and relay key files, the key files and `SIGHUP` (which reloads both engines), serves on `listener` until `stop`.
 pub async fn run_runtime(runtime: Runtime, listener: TcpListener, stop: ShutdownSignal) -> Result<(), AppError> {
-    let _watch = watch_files(
-        Arc::clone(&runtime.engine),
-        std::slice::from_ref(&runtime.keys_path),
-        Duration::from_millis(DEBOUNCE_MILLIS),
+    let debounce = Duration::from_millis(DEBOUNCE_MILLIS);
+    let _settings_watch = watch_files(
+        Arc::clone(&runtime.settings_engine),
+        &[runtime.settings_path.clone(), runtime.relay_key_path.clone()],
+        debounce,
     )?;
-    let _signals = reload_on_signals(Arc::clone(&runtime.engine), &[signal_hook::consts::SIGHUP])?;
-    serve(runtime.gate, listener, stop.shared()).await;
+    rewatch_keys(&runtime.context)?;
+    let _settings_signals = reload_on_signals(Arc::clone(&runtime.settings_engine), &[signal_hook::consts::SIGHUP])?;
+    let _keys_signals = reload_on_signals(Arc::clone(&runtime.context.keys_engine), &[signal_hook::consts::SIGHUP])?;
+    serve(
+        runtime.gate,
+        listener,
+        Arc::clone(&runtime.context.switch),
+        TcpListener::from_std,
+        stop.shared(),
+    )
+    .await;
     Ok(())
 }
 

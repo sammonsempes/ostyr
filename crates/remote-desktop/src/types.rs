@@ -1,4 +1,4 @@
-use crate::gate_model::{Halves, Table};
+use crate::gate_model::{Gate, Halves, Paired, Table};
 use crate::model::{NONCE_LENGTH, SESSION_ID_LENGTH};
 use futures_util::future::Shared;
 use std::error::Error;
@@ -6,9 +6,9 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 
 
 pub type BoxError = Box<dyn Error + Send + Sync>;
@@ -54,3 +54,18 @@ pub type PendingKey = (SessionId, String);
 
 
 pub type PendingTable = Mutex<Table>;
+
+
+/// What the second half hands the waiting one: the pair, or the fixed reason the table removed the waiting half.
+pub type Delivery = Result<Paired, &'static str>;
+
+
+/// The gate, set once it is built, so a reload hook built before it can reach it without a reference cycle.
+pub type GateCell = Arc<OnceLock<Weak<Gate>>>;
+
+
+/// Owns a live file watcher without naming its type; dropping it stops the watch.
+pub type WatchHolder = Mutex<Option<Box<dyn Send>>>;
+
+
+pub type ListenerFn = fn(std::net::TcpListener) -> io::Result<TcpListener>;

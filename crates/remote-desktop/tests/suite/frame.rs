@@ -465,7 +465,7 @@ fn frame_with(uuid: &str) -> Vec<u8> {
 
 
 #[test]
-fn an_empty_uuid_or_licence_key_is_refused_on_decode_and_on_encode() -> TestResult {
+fn an_empty_uuid_is_refused_on_decode_and_an_empty_licence_key_only_on_encode() -> TestResult {
     let all_empty = ALL_EMPTY_FRAME;
     assert_eq!(read_request_relay(&mut Cursor::new(all_empty.to_vec())), Err(FrameError::EmptyField));
     assert_eq!(encode_gate_request("", "key"), Err(FrameError::EmptyField));
@@ -475,7 +475,7 @@ fn an_empty_uuid_or_licence_key_is_refused_on_decode_and_on_encode() -> TestResu
         uuid: "u".to_owned(),
         ..RequestRelay::default()
     });
-    assert_eq!(read_request_relay(&mut Cursor::new(no_key)), Err(FrameError::EmptyField));
+    assert_eq!(read_request_relay(&mut Cursor::new(no_key))?.licence_key, "");
     Ok(())
 }
 
