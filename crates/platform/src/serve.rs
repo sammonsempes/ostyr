@@ -9,11 +9,13 @@ use crate::merge::{
     check_page_tenant, load_page_services, migration_plan, module_parts, modules_of, page_file_of, silences_file_of, start_only_keys,
     weights_file_of, Runtimes, ACTOR,
 };
+use crate::model::Module;
 use crate::permits::{module_semaphores, start_permits};
 use crate::traces::{open_traces, require_tls, senders_startup, traces_files_of};
 use crate::types::InterruptWait;
 use alerts::backend::{lease, LOG_IGNORED_CRATE};
 use alerts::settings::{api_startup_reloads, module_audit, open_pg_engine_from, DEFAULT_TENANT};
+use cmdb::pg::report_legacy_macs;
 use core_api::config::DEFAULT_LOG_LEVEL;
 use core_api::logging::reloadable_dispatch;
 use core_api::server::{listening_address, new_listener, run_loaded, stop_listener};
@@ -24,6 +26,7 @@ use core_config::reload::{open_engine, reload, ReloadContext, ReloadEngine};
 use core_config::signal::reload_on_signals;
 use core_config::watch::watch_files;
 use core_pg::migrate::migrate;
+use core_pg::scope::tenant_scope;
 use oncall::silence_file::open_live_silences;
 use risk_score::weights::{weights_loader, weights_state};
 use std::error::Error;
@@ -180,6 +183,9 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     for (namespace, migrations) in migration_plan(&modules) {
         let applied = migrate(&held.client, namespace, migrations, held.deadline).await?;
         tracing::info!(namespace, applied = applied.len(), "migrations checked");
+    }
+    if modules.contains(&Module::Cmdb) {
+        report_legacy_macs(&held.client, held.deadline, &tenant_scope(&tenant)?).await;
     }
     drop(held);
     let (router, access, documents) = module_parts(

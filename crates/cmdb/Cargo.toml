@@ -27,6 +27,7 @@ tracing = "0.1"
 utoipa = { version = "5", features = ["axum_extras"] }
 
 [dev-dependencies]
+dhcp-kea = { version = "0.0.0", path = "../dhcp-kea" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 pg-fake = { version = "0.0.0", path = "../pg-fake" }
 secrecy = "0.10.3"

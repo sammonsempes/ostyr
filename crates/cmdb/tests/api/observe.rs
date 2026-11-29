@@ -480,10 +480,10 @@ async fn cloud_id_mac_and_empty_keys_are_refused_with_their_own_codes() -> TestR
             json!({"kind": "server", "keys": {"serial_number": "SN-1", "cloud_id": "k8s:c:pod:1"}}),
             "cloud_id_not_accepted",
         ),
-        (json!({"kind": "server", "keys": {"mac": "aa:bb:cc:dd:ee:ff"}}), "mac_key_not_accepted"),
+        (json!({"kind": "server", "keys": {"mac": "aa:bb:cc:dd:ee"}}), "mac_invalid"),
         (
-            json!({"kind": "server", "keys": {"name": "web", "mac": "AA-BB-CC-DD-EE-FF"}}),
-            "mac_key_not_accepted",
+            json!({"kind": "server", "keys": {"name": "web", "mac": "01-00-5E-00-00-01"}}),
+            "mac_invalid",
         ),
         (json!({"kind": "server", "keys": {}}), "invalid_observation"),
         (json!({"kind": "server", "keys": {"name": ""}}), "invalid_observation"),
@@ -616,8 +616,8 @@ fn every_refusal_text_is_fixed_and_the_response_codes_match() -> TestResult {
         (RequestError::DuplicateAttribute, StatusCode::BAD_REQUEST),
         (RequestError::TooManyAttributes, StatusCode::BAD_REQUEST),
         (RequestError::CloudId, StatusCode::BAD_REQUEST),
-        (RequestError::Mac, StatusCode::BAD_REQUEST),
         (RequestError::Refused(CmdbError::EmptyField { field: "x" }), StatusCode::BAD_REQUEST),
+        (RequestError::Refused(CmdbError::MacForm { field: "x" }), StatusCode::BAD_REQUEST),
     ];
     assert_eq!(refusals.len(), NINE_ENTRIES);
     refusals.iter().for_each(|(error, status)| {
@@ -772,6 +772,17 @@ fn store_errors_map_to_fixed_answers() -> TestResult {
     assert_eq!(status_of(&StoreError::VersionConflict)?, StatusCode::CONFLICT);
     assert_eq!(status_of(&StoreError::RetriesExhausted { attempts: 1 })?, StatusCode::CONFLICT);
     assert_eq!(status_of(&StoreError::CapReached { table: "cmdb_assets" })?, StatusCode::CONFLICT);
+    assert_eq!(
+        status_of(&StoreError::TooManyRows {
+            table: "cmdb_assets",
+            limit: FULL_TENANT
+        })?,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        status_of(&StoreError::Cmdb(CmdbError::MacForm { field: "mac" }))?,
+        StatusCode::BAD_REQUEST
+    );
     let collision = StoreError::Cmdb(CmdbError::IdCollision { id: "x".to_owned() });
     assert_eq!(status_of(&collision)?, StatusCode::CONFLICT);
     let invalid = StoreError::Cmdb(CmdbError::NoIdentity {
@@ -1075,5 +1086,62 @@ fn the_answer_names_the_matched_asset_and_counts_every_conflict_list() -> TestRe
         duplicate_conflicts: Vec::new(),
     };
     assert!(matches!(observed_of(&empty, &observation), Err(StoreError::BadRow { .. })));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_tenant_above_its_asset_cap_is_a_409_cmdb_full_not_a_500() -> TestResult {
+    let rig = written()?;
+    {
+        let mut tenants = lock(&rig.store.tenants);
+        let tenant = tenants.entry(TENANT.to_owned()).or_default();
+        (0..=FULL_TENANT).for_each(|index| {
+            tenant
+                .assets
+                .insert(format!("a{index}"), ("server".to_owned(), "in_service".to_owned(), 1));
+        });
+    }
+    let token = admin_token(&rig.fx)?;
+    let response = post(&rig.fx.router, &token, &serial("SN-1", &json!({}))).await?;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let answer = serde_json::to_string(&body_json(response).await?)?;
+    assert!(answer.contains("cmdb_full") && answer.contains("cmdb_assets"), "{answer}");
+    assert_eq!(asset_count(&rig.store, TENANT), FULL_TENANT + 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn every_mac_form_through_the_route_is_one_asset_and_a_bad_one_is_refused_alone() -> TestResult {
+    let rig = written()?;
+    let token = admin_token(&rig.fx)?;
+    let mut statuses = Vec::new();
+    for form in ["02:1a:2b:3c:4d:5e", "02-1A-2B-3C-4D-5E", "02-1A:2B-3C:4D-5E"] {
+        let response = post(&rig.fx.router, &token, &json!({"kind": "server", "keys": {"mac": form}})).await?;
+        statuses.push(response.status());
+        let answer = body_json(response).await?;
+        assert_eq!(answer.get("asset").and_then(Value::as_str), Some("mac:02-1A-2B-3C-4D-5E"));
+    }
+    assert_eq!(statuses, vec![StatusCode::CREATED, StatusCode::OK, StatusCode::OK]);
+    assert_eq!(asset_count(&rig.store, TENANT), 1);
+    let stored_keys: Vec<(String, String)> = lock(&rig.store.tenants).get(TENANT).ok_or("no tenant")?.keys.keys().cloned().collect();
+    assert_eq!(stored_keys, vec![("mac".to_owned(), "02-1A-2B-3C-4D-5E".to_owned())]);
+    let long = "A".repeat(MAX_VALUE_BYTES + 1);
+    for bad in [
+        "00-00-00-00-00-00",
+        "FF-FF-FF-FF-FF-FF",
+        "01-00-5E-00-00-01",
+        "aabb.ccdd.eeff",
+        "02-1A-2B-3C-4D",
+        "02-1A-2B-3C-4D-5E-6F",
+        long.as_str(),
+    ] {
+        let response = post(&rig.fx.router, &token, &json!({"kind": "server", "keys": {"mac": bad}})).await?;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{bad}");
+        let text = serde_json::to_string(&body_json(response).await?)?;
+        assert!(text.contains("mac_invalid") && !text.contains(bad), "{text}");
+    }
+    assert_eq!(asset_count(&rig.store, TENANT), 1);
     Ok(())
 }

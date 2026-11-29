@@ -22,6 +22,9 @@ use std::future::ready;
 use types::TestResult;
 
 
+const MAC_M: &str = "02-00-00-00-00-0A";
+
+
 const SMALL_PAGE: usize = 2;
 
 
@@ -568,7 +571,7 @@ async fn an_identity_key_taken_by_a_concurrent_create_is_a_version_conflict_then
     let limits = Limits::default();
     let truth = TruthMap::new();
     let seen = Observation {
-        keys: [(IdentityKey::SerialNumber, "S9".to_owned()), (IdentityKey::Mac, "M".to_owned())]
+        keys: [(IdentityKey::SerialNumber, "S9".to_owned()), (IdentityKey::Mac, MAC_M.to_owned())]
             .into_iter()
             .collect(),
         ..observation("agent", "S9", &[])
@@ -579,7 +582,7 @@ async fn an_identity_key_taken_by_a_concurrent_create_is_a_version_conflict_then
         &exec,
         &scope,
         &Observation {
-            keys: [(IdentityKey::Mac, "M".to_owned())].into_iter().collect(),
+            keys: [(IdentityKey::Mac, MAC_M.to_owned())].into_iter().collect(),
             ..observation("agent", "x", &[])
         },
         &truth,
@@ -670,10 +673,10 @@ async fn a_key_owned_by_another_asset_is_one_conflict_and_no_retry() -> TestResu
     let truth = TruthMap::new();
     reconcile_stored(&exec, &scope, &observation("agent", "S1", &[]), &truth, &limits).await?;
     let mut owner_b = observation("agent", "S2", &[]);
-    owner_b.keys.insert(IdentityKey::Mac, "M".to_owned());
+    owner_b.keys.insert(IdentityKey::Mac, MAC_M.to_owned());
     reconcile_stored(&exec, &scope, &owner_b, &truth, &limits).await?;
     let before = *lock(&db.apply_calls);
-    let outcome = reconcile_stored(&exec, &scope, &nic_swap("agent", "S1", "M"), &truth, &limits)
+    let outcome = reconcile_stored(&exec, &scope, &nic_swap("agent", "S1", MAC_M), &truth, &limits)
         .await?
         .outcome;
     assert_eq!(*lock(&db.apply_calls), before + 1);
@@ -705,12 +708,12 @@ async fn an_identical_open_conflict_is_stored_once_and_leaves_the_version_alone(
     let truth = TruthMap::new();
     reconcile_stored(&exec, &scope, &observation("agent", "S1", &[]), &truth, &limits).await?;
     let mut owner_b = observation("agent", "S2", &[]);
-    owner_b.keys.insert(IdentityKey::Mac, "M".to_owned());
+    owner_b.keys.insert(IdentityKey::Mac, MAC_M.to_owned());
     reconcile_stored(&exec, &scope, &owner_b, &truth, &limits).await?;
-    reconcile_stored(&exec, &scope, &nic_swap("agent", "S1", "M"), &truth, &limits).await?;
+    reconcile_stored(&exec, &scope, &nic_swap("agent", "S1", MAC_M), &truth, &limits).await?;
     let after_first = version_of(&db, "serial_number:S1");
-    let second = reconcile_stored(&exec, &scope, &nic_swap("agent", "S1", "M"), &truth, &limits).await?;
-    let third = reconcile_stored(&exec, &scope, &nic_swap("agent", "S1", "M"), &truth, &limits).await?;
+    let second = reconcile_stored(&exec, &scope, &nic_swap("agent", "S1", MAC_M), &truth, &limits).await?;
+    let third = reconcile_stored(&exec, &scope, &nic_swap("agent", "S1", MAC_M), &truth, &limits).await?;
     assert_eq!((second.outcome.conflicts.len(), third.outcome.conflicts.len()), (0, 0));
     assert_eq!((second.duplicate_conflicts.len(), third.duplicate_conflicts.len()), (1, 1));
     assert_eq!(with_tenant(&db, "acme", |tenant| tenant.conflicts.len()), 1);
@@ -968,9 +971,9 @@ async fn a_key_conflict_is_never_refused_by_the_cap() -> TestResult {
     reconcile_stored(&exec, &scope, &observation("agent", "S1", &[("owner", "ann")]), &truth, &limits).await?;
     reconcile_stored(&exec, &scope, &observation("hr", "S1", &[("owner", "bob")]), &truth, &limits).await?;
     reconcile_stored(&exec, &scope, &observation("agent", "S2", &[]), &truth, &limits).await?;
-    let swapped = reconcile_stored(&exec, &scope, &nic_swap("agent", "S1", "m1"), &truth, &limits).await?;
+    let swapped = reconcile_stored(&exec, &scope, &nic_swap("agent", "S1", "02-00-00-00-00-01"), &truth, &limits).await?;
     assert!(swapped.refused_conflicts.is_empty());
-    let taken = reconcile_stored(&exec, &scope, &nic_swap("agent", "S2", "m1"), &truth, &limits).await?;
+    let taken = reconcile_stored(&exec, &scope, &nic_swap("agent", "S2", "02-00-00-00-00-01"), &truth, &limits).await?;
     assert!(taken.refused_conflicts.is_empty());
     assert!(with_tenant(&db, "acme", |tenant| tenant.conflicts.iter().any(|conflict| memory::text(
         conflict,
@@ -1108,8 +1111,20 @@ async fn key_conflicts_have_their_own_cap_at_the_bound_and_one_over() -> TestRes
         max_open_conflicts: 1,
         ..Limits::default()
     };
-    seed_mac_owners(&db, &[("S2", "m2"), ("S3", "m3"), ("S4", "m4")], &limits).await?;
-    let runs = key_conflicts_from(&db, "agent", "S1", &["m2", "m3", "m4"], &limits).await?;
+    seed_mac_owners(
+        &db,
+        &[("S2", "02-00-00-00-00-02"), ("S3", "02-00-00-00-00-03"), ("S4", "02-00-00-00-00-04")],
+        &limits,
+    )
+    .await?;
+    let runs = key_conflicts_from(
+        &db,
+        "agent",
+        "S1",
+        &["02-00-00-00-00-02", "02-00-00-00-00-03", "02-00-00-00-00-04"],
+        &limits,
+    )
+    .await?;
     let flags: Vec<(usize, usize)> = runs
         .iter()
         .map(|run| (run.outcome.conflicts.len(), run.refused_conflicts.len()))
@@ -1129,11 +1144,11 @@ async fn a_source_at_its_key_cap_does_not_block_another_and_the_other_cap_is_sep
         max_open_key_conflicts: 1,
         ..Limits::default()
     };
-    seed_mac_owners(&db, &[("S2", "m2"), ("S3", "m3")], &limits).await?;
-    key_conflicts_from(&db, "agent", "S1", &["m2"], &limits).await?;
-    let blocked = key_conflicts_from(&db, "agent", "S1", &["m3"], &limits).await?;
+    seed_mac_owners(&db, &[("S2", "02-00-00-00-00-02"), ("S3", "02-00-00-00-00-03")], &limits).await?;
+    key_conflicts_from(&db, "agent", "S1", &["02-00-00-00-00-02"], &limits).await?;
+    let blocked = key_conflicts_from(&db, "agent", "S1", &["02-00-00-00-00-03"], &limits).await?;
     assert_eq!(blocked.iter().map(|run| run.refused_conflicts.len()).sum::<usize>(), 1);
-    let other = key_conflicts_from(&db, "cmms", "S1", &["m3"], &limits).await?;
+    let other = key_conflicts_from(&db, "cmms", "S1", &["02-00-00-00-00-03"], &limits).await?;
     assert_eq!(other.iter().map(|run| run.refused_conflicts.len()).sum::<usize>(), 0);
     let exec = executor(&db);
     let scope = tenant_scope("acme")?;
@@ -1475,5 +1490,83 @@ fn apply_takes_the_tenant_lock_before_any_row_lock_and_gates_every_write_on_the_
     assert!(APPLY_SQL.contains("FROM cmdb_tenant_room($1)"));
     assert!(APPLY_SQL.contains("(SELECT n_assets FROM room) IS NOT NULL"));
     assert_eq!(APPLY_SQL.matches("(SELECT go FROM gate)").count(), FIVE + 1);
+    Ok(())
+}
+
+
+const SEVEN: usize = 7;
+
+
+fn mac_observation(source: &str, mac: &str) -> Observation {
+    Observation {
+        keys: [(IdentityKey::Mac, mac.to_owned())].into_iter().collect(),
+        ..observation(source, "x", &[])
+    }
+}
+
+
+#[tokio::test]
+async fn one_device_in_each_writers_form_is_one_stored_asset_with_one_mac_row() -> TestResult {
+    let db = Db::default();
+    let exec = executor(&db);
+    let scope = tenant_scope("acme")?;
+    let limits = Limits::default();
+    let truth = TruthMap::new();
+    for form in ["02:1a:2b:3c:4d:5e", "02-1A-2B-3C-4D-5E", "02-1a:2b-3c:4d-5e"] {
+        reconcile_stored(&exec, &scope, &mac_observation("dhcp", form), &truth, &limits).await?;
+    }
+    let keys: Vec<(String, String)> = with_tenant(&db, "acme", |tenant| tenant.keys.keys().cloned().collect());
+    assert_eq!(keys, vec![("mac".to_owned(), "02-1A-2B-3C-4D-5E".to_owned())]);
+    assert_eq!(with_tenant(&db, "acme", |tenant| tenant.assets.len()), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refused_mac_costs_no_read_and_no_write() -> TestResult {
+    let db = Db::default();
+    let exec = executor(&db);
+    let scope = tenant_scope("acme")?;
+    let limits = Limits::default();
+    let truth = TruthMap::new();
+    for bad in [
+        "02-1A-2B-3C-4D",
+        "02-1A-2B-3C-4D-5E-6F",
+        "00-00-00-00-00-00",
+        "FF-FF-FF-FF-FF-FF",
+        "01-00-5E-00-00-01",
+        "aabb.ccdd.eeff",
+    ] {
+        let seen = mac_observation("dhcp", bad);
+        let refused = reconcile_stored(&exec, &scope, &seen, &truth, &limits).await;
+        assert!(matches!(refused, Err(StoreError::Cmdb(CmdbError::MacForm { .. }))), "{bad}");
+        let attempted = attempt(&exec, &scope, &seen, &truth, &limits).await;
+        assert!(matches!(attempted, Err(StoreError::Cmdb(CmdbError::MacForm { .. }))), "{bad}");
+    }
+    assert_eq!(*lock(&db.apply_calls), 0);
+    assert!(lock(&db.reads).is_empty());
+    reconcile_stored(&exec, &scope, &mac_observation("dhcp", "02-1A-2B-3C-4D-5E"), &truth, &limits).await?;
+    assert_eq!(*lock(&db.apply_calls), 1);
+    Ok(())
+}
+
+
+#[test]
+fn the_mac_migration_rewrites_per_tenant_keeps_losers_as_conflicts_and_checks_new_rows() -> TestResult {
+    let migration = MIGRATIONS.get(SEVEN).ok_or("no 008 migration")?;
+    assert_eq!(migration.version, "008_cmdb_mac_canonical");
+    check_embedded(&MIGRATIONS)?;
+    let sql = migration.sql;
+    assert!(sql.contains("PARTITION BY tenant, canonical"));
+    assert!(sql.contains("stored.tenant = ranked.tenant"));
+    assert!(sql.contains("known.tenant = ranked.tenant"));
+    assert!(sql.contains("ORDER BY (value = canonical) DESC, asset COLLATE \"C\", value COLLATE \"C\""));
+    assert!(sql.contains("'key:mac', ranked.winner, 'cmdb', ranked.value, 'cmdb', 'kept_current'"));
+    assert!(sql.contains("canonical <> '00-00-00-00-00-00'"));
+    assert!(sql.contains("NOT IN ('1', '3', '5', '7', '9', 'B', 'D', 'F')"));
+    assert!(sql.contains("cmdb.mac_legacy count=%"));
+    assert!(sql.contains("CHECK (key <> 'mac' OR value ~ '^[0-9A-F]{2}(-[0-9A-F]{2}){5}$') NOT VALID"));
+    assert!(sql.find("UPDATE cmdb_identity_keys").ok_or("no update")? < sql.find("ADD CONSTRAINT").ok_or("no check")?);
+    assert!(!sql.contains("UPDATE cmdb_assets") && !sql.contains("SET id"));
     Ok(())
 }

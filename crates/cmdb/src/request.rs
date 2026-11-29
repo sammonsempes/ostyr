@@ -1,7 +1,7 @@
 use crate::error::{CmdbError, RequestError};
 use crate::model::{AssetKind, IdentityKey, Observation};
 use crate::observe::API_SOURCE;
-use crate::reconcile::{check_observation, MAX_OBSERVATION_ATTRIBUTES};
+use crate::reconcile::{canonical_observation, check_observation, MAX_OBSERVATION_ATTRIBUTES};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -65,22 +65,18 @@ pub fn parse_observation(body: &[u8]) -> Result<Observation, RequestError> {
         .ok_or(RequestError::TooManyAttributes)?;
     let keys = unique(key_pairs).ok_or(RequestError::DuplicateKey)?;
     let attributes = unique(attribute_pairs).ok_or(RequestError::DuplicateAttribute)?;
-    match (
-        keys.is_empty(),
-        keys.contains_key(&IdentityKey::CloudId),
-        keys.contains_key(&IdentityKey::Mac),
-    ) {
-        (true, _, _) => Err(RequestError::NoKey),
-        (false, true, _) => Err(RequestError::CloudId),
-        (false, false, true) => Err(RequestError::Mac),
-        (false, false, false) => {
-            let observation = Observation {
+    match (keys.is_empty(), keys.contains_key(&IdentityKey::CloudId)) {
+        (true, _) => Err(RequestError::NoKey),
+        (false, true) => Err(RequestError::CloudId),
+        (false, false) => {
+            let received = Observation {
                 source: API_SOURCE.to_owned(),
                 kind: raw.kind,
                 keys,
                 attributes,
             };
-            check_not_empty(&observation)?;
+            check_not_empty(&received)?;
+            let observation = canonical_observation(&received)?;
             check_observation(&observation)?;
             Ok(observation)
         }

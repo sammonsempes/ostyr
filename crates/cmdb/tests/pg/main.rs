@@ -4,8 +4,8 @@ use cmdb::backend::{pg_backend, pg_observe};
 use cmdb::error::StoreError;
 use cmdb::model::{AssetKind, IdentityKey, Limits, Observation};
 use cmdb::observe::{API_APPLY_DEADLINE, API_CONNECT_DEADLINE};
-use cmdb::pg::{pg_executor, pg_rows};
-use cmdb::store::load_assets;
+use cmdb::pg::{legacy_failure_class, log_legacy_count, pg_executor, pg_rows, report_legacy_macs};
+use cmdb::store::{legacy_mac_count, load_assets};
 use cmdb::stored::AssetPage;
 use core_audit::log::{append, genesis_log};
 use core_config::reload::{ReloadContext, ReloadEngine};
@@ -34,6 +34,9 @@ const DRAIN_LIMIT: usize = 100;
 
 
 const TWO_ROWS: usize = 2;
+
+
+const SEVEN_LEGACY: u64 = 7;
 
 
 const TABLES_READ: usize = 3;
@@ -335,5 +338,66 @@ async fn a_connect_that_never_completes_is_cut_at_the_connect_deadline_and_frees
     );
     assert_eq!(started.elapsed(), API_CONNECT_DEADLINE);
     assert_eq!(permits.available_permits(), 1);
+    Ok(())
+}
+
+
+fn count_handler(reply: Reply) -> Handler {
+    Arc::new(move |sql| {
+        if sql.contains("cmdb_identity_keys") {
+            reply.clone()
+        } else {
+            Reply::Done
+        }
+    })
+}
+
+
+#[tokio::test]
+async fn legacy_mac_count_reads_one_tenant_scoped_number() -> Result<(), Box<dyn Error>> {
+    let (client, mut fake, _dir) = client_with(count_handler(Reply::Rows(vec![vec![SEVEN_LEGACY.to_string()]]))).await?;
+    let exec = pg_executor(&client, DEADLINE);
+    assert_eq!(legacy_mac_count(&exec, &tenant_scope("acme")?).await?, SEVEN_LEGACY);
+    let statements = drain(&mut fake.statements);
+    assert!(statements.iter().any(|entry| entry == "PARAMS acme"), "{statements:?}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn legacy_mac_count_refuses_no_row_and_a_non_number() -> Result<(), Box<dyn Error>> {
+    let (client, _fake, _dir) = client_with(count_handler(Reply::Done)).await?;
+    let exec = pg_executor(&client, DEADLINE);
+    assert!(matches!(
+        legacy_mac_count(&exec, &tenant_scope("acme")?).await,
+        Err(StoreError::BadRow { .. })
+    ));
+    let (other, _fake_other, _dir_other) = client_with(count_handler(Reply::Rows(vec![vec!["x".to_owned()]]))).await?;
+    let other_exec = pg_executor(&other, DEADLINE);
+    assert!(matches!(
+        legacy_mac_count(&other_exec, &tenant_scope("acme")?).await,
+        Err(StoreError::BadNumber { .. })
+    ));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn report_legacy_macs_counts_on_the_client_and_never_fails() -> Result<(), Box<dyn Error>> {
+    let (client, mut fake, _dir) = client_with(count_handler(Reply::Error("42601"))).await?;
+    report_legacy_macs(&client, DEADLINE, &tenant_scope("acme")?).await;
+    let statements = drain(&mut fake.statements);
+    assert!(statements.iter().any(|entry| entry.contains("count(*)")), "{statements:?}");
+    Ok(())
+}
+
+
+#[test]
+fn the_legacy_failure_class_is_fixed_text() -> Result<(), Box<dyn Error>> {
+    assert_eq!(legacy_failure_class(&StoreError::Pg(PgError::ConnectTimeout { seconds: 1 })), "database");
+    assert_eq!(legacy_failure_class(&StoreError::BadRow { table: "t" }), "malformed");
+    log_legacy_count(&Ok(0), "acme");
+    log_legacy_count(&Ok(1), "acme");
+    log_legacy_count(&Err(StoreError::BadLimits), "acme");
     Ok(())
 }

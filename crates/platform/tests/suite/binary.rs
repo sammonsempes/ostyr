@@ -18,7 +18,10 @@ use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::Arc;
+use std::thread::{spawn, JoinHandle};
+use std::time::Duration;
 use tempfile::tempdir;
 
 
@@ -554,4 +557,121 @@ fn an_invalid_silence_file_fails_the_start_naming_the_file() -> TestResult {
     let extra = silences_line(dir.path(), "silences: nope\n")?;
     let module_file = write_site(dir.path(), CLOSED_PORT, "", "oncall", &extra)?;
     refused_with(&run_to_end(&[&module_file])?, "oncall-silences")
+}
+
+
+const LEGACY_MARKER: &str = "cmdb.mac_legacy count=3 tenant=acme";
+
+
+const LEGACY_COUNT_SQL: &str = "count(*)::text FROM cmdb_identity_keys";
+
+
+const START_HANG_GUARD: Duration = Duration::from_secs(120);
+
+
+struct Guarded {
+    child: Child,
+    disarm: Sender<()>,
+    _guard: JoinHandle<()>,
+}
+
+
+impl Drop for Guarded {
+    fn drop(&mut self) {
+        if let Err(error) = self.disarm.send(()) {
+            tracing::debug!(%error, "the hang guard had already ended");
+        }
+        if let Err(error) = self.child.kill() {
+            tracing::debug!(%error, "the child had already ended");
+        }
+        if let Err(error) = self.child.wait() {
+            tracing::debug!(%error, "the child could not be reaped");
+        }
+    }
+}
+
+
+fn guarded_start(module_file: &Path) -> Result<Guarded, TestError> {
+    let child = Command::new(PROGRAM)
+        .arg(module_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let (disarm, armed) = channel();
+    let pid = child.id();
+    let guard = spawn(move || {
+        if armed.recv_timeout(START_HANG_GUARD) == Err(RecvTimeoutError::Timeout) {
+            match Command::new("kill").arg("-KILL").arg(pid.to_string()).status() {
+                Ok(status) => tracing::debug!(%status, "the hang guard killed a stuck platform"),
+                Err(error) => tracing::debug!(%error, "the hang guard could not kill the platform"),
+            }
+        }
+    });
+    Ok(Guarded {
+        child,
+        disarm,
+        _guard: guard,
+    })
+}
+
+
+fn start_lines(module_file: &Path) -> Result<Vec<String>, TestError> {
+    let mut running = guarded_start(module_file)?;
+    let mut reader = BufReader::new(running.child.stdout.take().ok_or("no stdout")?);
+    let lines: Vec<String> = reader
+        .by_ref()
+        .lines()
+        .take_while(|line| line.as_ref().map(|text| !text.contains(SERVING_MARKER)).unwrap_or(false))
+        .collect::<Result<_, _>>()?;
+    interrupt(&running.child)?;
+    let mut rest = String::new();
+    reader.read_to_string(&mut rest)?;
+    running.child.wait()?;
+    Ok(lines)
+}
+
+
+fn counting(rows: Reply) -> Handler {
+    Arc::new(move |sql| if sql.contains(LEGACY_COUNT_SQL) { rows.clone() } else { Reply::Done })
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_start_logs_the_legacy_mac_count_when_cmdb_is_served() -> Result<(), TestError> {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(counting(Reply::Rows(vec![vec!["3".to_owned()]]))).await?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "alerts,cmdb", "")?;
+    let lines = tokio::task::block_in_place(|| start_lines(&module_file))?;
+    assert!(lines.iter().any(|line| line.contains(LEGACY_MARKER)), "{lines:?}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_start_is_silent_on_a_zero_count_and_a_failed_count_does_not_stop_it() -> Result<(), TestError> {
+    let dir = tempdir()?;
+    let (zero, zero_ca) = fake_with(counting(Reply::Rows(vec![vec!["0".to_owned()]]))).await?;
+    let zero_site = write_site(dir.path(), zero.port, &zero_ca, "cmdb", "")?;
+    let zero_lines = tokio::task::block_in_place(|| start_lines(&zero_site))?;
+    assert!(zero_lines.iter().all(|line| !line.contains("cmdb.mac_legacy")), "{zero_lines:?}");
+    let (failing, failing_ca) = fake_with(counting(Reply::Error("42601"))).await?;
+    let failing_site = write_site(dir.path(), failing.port, &failing_ca, "cmdb", "")?;
+    let failing_lines = tokio::task::block_in_place(|| start_lines(&failing_site))?;
+    assert!(
+        failing_lines.iter().any(|line| line.contains("cmdb.mac_legacy count failed")),
+        "{failing_lines:?}"
+    );
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_start_without_cmdb_never_counts() -> Result<(), TestError> {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(counting(Reply::Rows(vec![vec!["3".to_owned()]]))).await?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "alerts", "")?;
+    let lines = tokio::task::block_in_place(|| start_lines(&module_file))?;
+    assert!(lines.iter().all(|line| !line.contains("cmdb.mac_legacy")), "{lines:?}");
+    Ok(())
 }

@@ -6,6 +6,7 @@ use crate::model::{Context, Live, RoundReport};
 use crate::service::{load_live, open_live_engine, production_round, round_entry, ROUND_KEYS};
 use crate::stop::{arm_stops, follow_stops};
 use crate::types::{FileWatcher, InterruptFn, InterruptWait, RoundFn, WaitFn, WaitFuture};
+use cmdb::pg::report_legacy_macs;
 use cmdb::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_config::reload::{current_config, ReloadEngine, RELOAD_DECLARED_KEYS};
@@ -14,6 +15,7 @@ use core_config::watch::watch_files;
 use core_pg::connect::connect;
 use core_pg::error::PgError;
 use core_pg::migrate::migrate;
+use core_pg::scope::tenant_scope;
 use core_pg::settings::{load_settings as load_pg_settings, PgSettings};
 use std::error::Error;
 use std::fs::File;
@@ -174,9 +176,12 @@ pub async fn serve(
 }
 
 
-pub async fn migrate_store(pg: &PgSettings) -> Result<Vec<String>, PgError> {
+pub async fn migrate_store(pg: &PgSettings, tenant: &str) -> Result<Vec<String>, PgError> {
     let client = connect(pg).await?;
-    migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS, Duration::from_secs(pg.statement_timeout_secs)).await
+    let deadline = Duration::from_secs(pg.statement_timeout_secs);
+    let applied = migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS, deadline).await?;
+    report_legacy_macs(&client, deadline, &tenant_scope(tenant)?).await;
+    Ok(applied)
 }
 
 
@@ -190,10 +195,11 @@ pub async fn run_service(
     max_rounds: usize,
     interrupted: &mut InterruptWait,
 ) -> Result<(), Box<dyn Error>> {
+    let start_tenant = current_config(engine).fetch.tenant.clone();
     let migrated = tokio::select! {
         biased;
         waited = &mut *interrupted => Err(waited),
-        done = migrate_store(pg) => Ok(done),
+        done = migrate_store(pg, &start_tenant) => Ok(done),
     };
     match migrated {
         Err(waited) => Ok(waited?),

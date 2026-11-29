@@ -5,6 +5,7 @@ use crate::service::{load_service_settings, open_service_settings_from, LiveSett
 use crate::settings::load_settings as load_fetch_settings;
 use crate::signals::{reload_on_signals, stop_reloaders, Reloaders};
 use crate::types::{InterruptWait, ReloadSignals, StartRead, WaitFn};
+use cmdb::pg::report_legacy_macs;
 use cmdb::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, open_file_log, AuditLog};
@@ -14,6 +15,7 @@ use core_config::types::SharedAuditFn;
 use core_config::watch::watch_files;
 use core_pg::connect::connect;
 use core_pg::migrate::migrate;
+use core_pg::scope::tenant_scope;
 use core_pg::settings::{load_settings as load_pg_settings, PgSettings};
 use core_redact::value::{redact_text, REDACTED};
 use std::error::Error;
@@ -213,13 +215,10 @@ pub async fn serve(
 /// The migrations of the CMDB store, from the start snapshot of the service settings.
 pub async fn prepare_store(engine: &ReloadEngine<LiveSettings>) -> Result<PgSettings, Box<dyn Error>> {
     let pg = load_pg_settings(&current_config(engine).service.pg_settings)?;
-    migrate(
-        &connect(&pg).await?,
-        MIGRATION_NAMESPACE,
-        &MIGRATIONS,
-        Duration::from_secs(pg.statement_timeout_secs),
-    )
-    .await?;
+    let client = connect(&pg).await?;
+    let deadline = Duration::from_secs(pg.statement_timeout_secs);
+    migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS, deadline).await?;
+    report_legacy_macs(&client, deadline, &tenant_scope(&current_config(engine).fetch.tenant)?).await;
     Ok(pg)
 }
 
