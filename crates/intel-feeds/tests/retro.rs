@@ -2,8 +2,11 @@
 mod types;
 
 
+use alerts::entity::MAX_ENTITY_SOURCE_CHARS;
 use intel_feeds::config::{ClickhouseConfig, ClickhouseError};
-use intel_feeds::limits::{MAX_RETRO_BYTES, MAX_RETRO_MATCHES, MAX_RETRO_ROWS_TO_GROUP, MAX_RETRO_ROWS_TO_READ, MAX_RETRO_SECONDS};
+use intel_feeds::limits::{
+    MAX_LINE_BYTES, MAX_RETRO_BYTES, MAX_RETRO_MATCHES, MAX_RETRO_ROWS_TO_GROUP, MAX_RETRO_ROWS_TO_READ, MAX_RETRO_SECONDS, RETRO_HOST_CHARS,
+};
 use intel_feeds::load::LoadError;
 use intel_feeds::retro::{
     absorb, body_failure, gap_of, parse_scalar, refusal, retro_run, server_settings, settings_clause, statements, time_of, validate_retro,
@@ -85,10 +88,13 @@ const SCALAR_VALUE: u64 = 42;
 const LONG_SCALAR: usize = 100;
 
 
-const WIDE_HOST: usize = 15_000;
+const FEED_BYTES: usize = 64;
 
 
-const WIDE_ROWS: usize = 300;
+const INDICATOR_CHARS: usize = 43;
+
+
+const IP_CHARS: usize = 45;
 
 
 const CODE_TIMEOUT: u32 = 159;
@@ -260,6 +266,8 @@ fn row_json(indicator: &str, ip: &str, host: &str, foreign: u8, first: u32) -> S
         "direction": "source",
         "host": host,
         "host_was_cut": 0,
+        "entity_source": host,
+        "entity_mixed": 0,
         "event_day": "2026-11-03",
         "foreign": foreign,
         "matches": MATCH_COUNT,
@@ -369,7 +377,10 @@ fn the_statements_are_exact_and_carry_no_tenant_or_time_text() -> TestResult {
         format!(
             "SELECT dictGet('ostyr.ioc_trie', 'indicator', `key`) AS `indicator`, dictGet('ostyr.ioc_trie', 'feed', `key`) AS `feed`, \
              dictGet('ostyr.ioc_trie', 'tlp', `key`) AS `tlp`, IPv6NumToString(`key`) AS `matched_ip`, `direction`, \
-             substringUTF8(`event_host`, 1, 256) AS `host`, toUInt8(lengthUTF8(`event_host`) > 256) AS `host_was_cut`, \
+             substringUTF8(toValidUTF8(`event_host`), 1, 256) AS `host`, \
+             toUInt8(lengthUTF8(toValidUTF8(`event_host`)) > 256) AS `host_was_cut`, \
+             min(substringUTF8(toValidUTF8(`event_host`), 1, 1025)) AS `entity_source`, \
+             toUInt8(min(substringUTF8(toValidUTF8(`event_host`), 1, 1025)) != max(substringUTF8(toValidUTF8(`event_host`), 1, 1025))) AS `entity_mixed`, \
              toString(toDate(`ts`, 'UTC')) AS `event_day`, toUInt8(dictGet('ostyr.ioc_trie', 'tenant', `key`) != {{tenant:String}}) AS `foreign`, \
              toUInt32(count()) AS `matches`, toUInt32(toUnixTimestamp(min(`ts`))) AS `first_time`, toUInt32(toUnixTimestamp(max(`ts`))) AS `last_time` \
              FROM ({} UNION ALL {}) WHERE dictHas('ostyr.ioc_trie', `key`) \
@@ -534,6 +545,8 @@ fn matches_become_groups_with_the_summary() -> TestResult {
             direction: Direction::Source,
             host: "web-1".to_owned(),
             host_cut: false,
+            entity_source: "web-1".to_owned(),
+            entity_mixed: false,
             event_day: DAY,
             matches: MATCH_COUNT,
             first_time: START,
@@ -682,9 +695,13 @@ fn a_body_that_fails_maps_to_a_fixed_variant() -> TestResult {
 
 #[test]
 fn a_reply_over_the_byte_cap_is_an_error() -> TestResult {
-    let line = format!("{}\n", row_json("a", "::1", &"x".repeat(WIDE_HOST), 0, START_EPOCH));
-    let body = line.repeat(WIDE_ROWS).into_bytes();
+    let empty = format!("{}\n", row_json("a", "::1", "", 0, START_EPOCH));
+    let host = "x".repeat((MAX_LINE_BYTES - 1 - empty.len()) / PAIR);
+    let line = format!("{}\n", row_json("a", "::1", &host, 0, START_EPOCH));
+    assert!(line.len() < MAX_LINE_BYTES);
+    let body = line.repeat(MAX_RETRO_MATCHES + PAIR).into_bytes();
     assert!(body.len() as u64 > MAX_RETRO_BYTES);
+    assert_eq!(MAX_RETRO_BYTES, (MAX_RETRO_MATCHES as u64 + 1) * MAX_LINE_BYTES as u64);
     let huge = Ok(reply(StatusCode::OK, None, Box::new(Cursor::new(body))));
     let wide = RetroSettings {
         max_matches: MAX_RETRO_MATCHES,
@@ -693,6 +710,64 @@ fn a_reply_over_the_byte_cap_is_an_error() -> TestResult {
     let script = vec![clean(), text("0\n"), text("0\n"), huge];
     let (result, _) = run_with(&wide, START, END, None, script);
     assert!(matches!(result, Err(RetroError::TooManyBytes(MAX_RETRO_BYTES))));
+    Ok(())
+}
+
+
+fn width_in(statement: &str, marker: &str) -> Result<usize, Box<dyn std::error::Error>> {
+    let digits: String = statement
+        .rsplit(marker)
+        .next()
+        .ok_or("no marker")?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    Ok(digits.parse()?)
+}
+
+
+#[test]
+fn the_worst_honest_row_fits_a_line_and_the_widths_come_from_the_statement() -> TestResult {
+    let found = statements(&settings())?;
+    let marker = "substringUTF8(toValidUTF8(`event_host`), 1, ";
+    let entity_width = width_in(&found.matches, marker)?;
+    let host_width = width_in(found.matches.split("AS `host`").next().ok_or("no host")?, marker)?;
+    assert_eq!((host_width, entity_width), (RETRO_HOST_CHARS, MAX_ENTITY_SOURCE_CHARS + 1));
+    let row = json!({
+        "indicator": "f".repeat(INDICATOR_CHARS),
+        "feed": "x".repeat(FEED_BYTES),
+        "tlp": "amber_strict",
+        "matched_ip": "f".repeat(IP_CHARS),
+        "direction": "destination",
+        "host": "\u{1}".repeat(host_width),
+        "host_was_cut": 1,
+        "entity_source": "\u{1}".repeat(entity_width),
+        "entity_mixed": 1,
+        "event_day": "2026-11-03",
+        "foreign": 0,
+        "matches": u32::MAX,
+        "first_time": u32::MAX,
+        "last_time": u32::MAX,
+    })
+    .to_string();
+    assert!(row.len() < MAX_LINE_BYTES);
+    assert!(row.len() as u64 * (MAX_RETRO_MATCHES as u64 + 1) < MAX_RETRO_BYTES);
+    Ok(())
+}
+
+
+#[test]
+fn the_entity_columns_reach_the_group() -> TestResult {
+    let mixed = row_json("203.0.113.0/24", "::1", "web-1", 0, START_EPOCH).replace("\"entity_mixed\":0", "\"entity_mixed\":1");
+    let body = format!("{mixed}\n");
+    let (result, _) = run_ok(three_replies("0\n", &body));
+    let run = result?;
+    assert_eq!(
+        run.groups.first().map(|group| (group.entity_mixed, group.entity_source.as_str())),
+        Some((true, "web-1"))
+    );
+    let bad = row_json("203.0.113.0/24", "::1", "web-1", 0, START_EPOCH).replace(",\"entity_mixed\":0", "");
+    assert!(matches!(error_of(three_replies("0\n", &format!("{bad}\n")))?, RetroError::MalformedReply));
     Ok(())
 }
 

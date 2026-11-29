@@ -119,10 +119,15 @@ ch "INSERT INTO ostyr.events VALUES
  ('tenant-a', $now_sql, '192.0.2.3', '10.0.0.3', concat('nul', char(0), 'host')),
  ('tenant-a', $now_sql, '192.0.2.4', '10.0.0.3', repeat('h', 10240)),
  ('tenant-a', $now_sql, '198.51.100.9', '10.0.0.3', concat('blank', unhex('E385A4'), unhex('E1859F'), 'host')),
+ ('tenant-a', $now_sql, '203.0.113.5', '10.0.0.3', concat('rlo', unhex('E280AE'), 'host')),
+ ('tenant-a', $now_sql, '203.0.113.6', '10.0.0.3', repeat('w', 1025)),
+ ('tenant-a', $now_sql, '203.0.113.7', '10.0.0.3', concat('CORP', char(92), 'alice')),
+ ('tenant-a', $now_sql, '203.0.113.8', '10.0.0.3', concat(repeat('m', 256), 'one')),
+ ('tenant-a', $now_sql, '203.0.113.8', '10.0.0.3', concat(repeat('m', 256), 'two')),
  ('tenant-a', $now_sql, 'not-an-ip', '', 'noise-1'),
  ('tenant-a', $now_sql, '', '::', 'noise-2'),
  ('tenant-b', $now_sql, '192.0.2.1', '10.0.0.1', 'tenant-b-host')" >/dev/null
-for address in 192.0.2.1 192.0.2.2 192.0.2.3 192.0.2.4; do
+for address in 192.0.2.1 192.0.2.2 192.0.2.3 192.0.2.4 203.0.113.5 203.0.113.6 203.0.113.7 203.0.113.8; do
     printf '{"ioc_type":"ipv4","value":"%s","sources":[{"feed":"lab","version":"v1"}],"first_seen":"2026-11-03T12:00:00Z","last_seen":"2026-11-03T12:00:00Z","confidence":50,"tlp":"red","expires_at":"2099-01-01T00:00:00Z","tags":{"malware":[],"actor":[],"campaign":[]}}\n' "$address"
 done >iocs.jsonl
 printf '{"ioc_type":"cidr","value":"198.51.100.0/24","sources":[{"feed":"lab","version":"v1"}],"first_seen":"2026-11-03T12:00:00Z","last_seen":"2026-11-03T12:00:00Z","confidence":50,"tlp":"amber","expires_at":"2099-01-01T00:00:00Z","tags":{"malware":[],"actor":[],"campaign":[]}}\n' >>iocs.jsonl
@@ -135,7 +140,7 @@ load_iocs full.yaml iocs.jsonl
 sleep 3
 echo "dictionary status: $(ch "SELECT status FROM system.dictionaries WHERE name = 'ioc_trie'")"
 
-echo "--- max_matches 3 with 7 groups: 3 alerts and the truncation alert"
+echo "--- max_matches 3 with 11 groups: 3 alerts and the truncation alert"
 /tmp/retro_schedule small.yaml audit-small.jsonl small.state 1 | tee small.out
 check "truncated run" "4" "$(sql "SELECT count(*) FROM alerts WHERE tenant = 'tenant-a' AND rule_id LIKE 'intel.retro_match.%'")"
 check "truncation alert" "1" "$(sql "SELECT count(*) FROM alerts WHERE tenant = 'tenant-a' AND rule_id = 'intel.retro_match.truncated'")"
@@ -143,13 +148,19 @@ grep -q 'truncated=true' small.out && echo "PASS summary names truncated" || { e
 
 echo "--- full run twice on the same window (two rounds one interval apart): inserted N of M, then 0"
 /tmp/retro_schedule full.yaml audit-full.jsonl full.state 15 | tee full.out
-check "alerts for tenant-a" "7" "$(sql "SELECT count(*) FROM alerts WHERE tenant = 'tenant-a' AND rule_id = 'intel.retro_match.ip'")"
+check "alerts for tenant-a" "11" "$(sql "SELECT count(*) FROM alerts WHERE tenant = 'tenant-a' AND rule_id = 'intel.retro_match.ip'")"
 check "no alert for tenant-b" "0" "$(sql "SELECT count(*) FROM alerts WHERE tenant = 'tenant-b'")"
 check "fixed titles only" "1" "$(sql "SELECT count(DISTINCT rule_title) FROM alerts WHERE rule_id = 'intel.retro_match.ip'")"
 check "no indicator in a title or a host of another tenant" "0" "$(sql "SELECT count(*) FROM alerts WHERE rule_title LIKE '%192.0.2%' OR host_name = 'tenant-b-host'")"
-check "NUL host escaped" "nul\\u{0}host" "$(sql "SELECT host_name FROM alerts WHERE host_name LIKE 'nul%'")"
-check "U+3164 and U+115F host escaped" 'blank\u{3164}\u{115f}host' "$(sql "SELECT host_name FROM alerts WHERE host_name LIKE 'blank%'")"
-check "10 KB host cut to 256" "256" "$(sql "SELECT max(length(host_name)) FROM alerts WHERE rule_id = 'intel.retro_match.ip'")"
+check "NUL host mapped to U+FFFD" "nul"$'\xef\xbf\xbd'"host" "$(sql "SELECT host_name FROM alerts WHERE host_name LIKE 'nul%'")"
+check "U+3164 and U+115F host" 'blank'$'\xef\xbf\xbd\xef\xbf\xbd'"host" "$(sql "SELECT host_name FROM alerts WHERE host_name LIKE 'blank%'")"
+check "U+202E host mapped" "rlo"$'\xef\xbf\xbd'"host" "$(sql "SELECT host_name FROM alerts WHERE host_name LIKE 'rlo%'")"
+check "backslash host raw" 'CORP\alice' "$(sql "SELECT host_name FROM alerts WHERE host_name LIKE 'CORP%'")"
+check "10 KB host has no entity" "t" "$(sql "SELECT bool_and(host_name IS NULL) FROM alerts WHERE summary::jsonb->>'entity_host_refused' = 'too_long'")"
+check "10 KB and 1025 character hosts are too_long" "2" "$(sql "SELECT count(*) FROM alerts WHERE summary::jsonb->>'entity_host_refused' = 'too_long'")"
+check "two hosts sharing 256 characters are mixed" "1" "$(sql "SELECT count(*) FROM alerts WHERE summary::jsonb->>'entity_host_refused' = 'mixed' AND host_name IS NULL")"
+check "no host over 256 characters" "t" "$(sql "SELECT coalesce(max(length(host_name)), 0) <= 256 FROM alerts WHERE rule_id = 'intel.retro_match.ip'")"
+sql "SELECT host_name, summary::jsonb->>'entity_host_refused', summary::jsonb->>'entity_host_cut', summary::jsonb->>'host_cut' FROM alerts WHERE rule_id = 'intel.retro_match.ip' ORDER BY id"
 sql "SELECT rule_id, severity, left(event_ids::text, 20), left(summary, 200) FROM alerts WHERE tenant = 'tenant-a' ORDER BY id LIMIT 3"
 echo "non-IP count in the summary: $(grep -o 'not_an_ip=[0-9]*' full.out | sort -u | tr '\n' ' ')"
 grep -q 'inserted=0' full.out && echo "PASS second round inserted 0" || { echo "FAIL second round inserted 0"; failures=$((failures + 1)); }
@@ -229,7 +240,7 @@ else
     cat foreign.err | head -3
     grep -q 'ForeignDictionary' foreign.err && echo "PASS ForeignDictionary" || { echo "FAIL foreign_dictionary not named"; failures=$((failures + 1)); }
 fi
-check "no alert was added by the refused run" "7" "$(sql "SELECT count(*) FROM alerts WHERE tenant = 'tenant-a' AND rule_id = 'intel.retro_match.ip'")"
+check "no alert was added by the refused run" "11" "$(sql "SELECT count(*) FROM alerts WHERE tenant = 'tenant-a' AND rule_id = 'intel.retro_match.ip'")"
 
 echo "--- forced timeout: code of the slow view"
 ch "ALTER TABLE ostyr.iocs_v2 DELETE WHERE tenant = 'tenant-b' SETTINGS mutations_sync = 2" >/dev/null

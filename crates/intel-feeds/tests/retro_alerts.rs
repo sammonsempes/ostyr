@@ -2,16 +2,18 @@
 mod types;
 
 
+use alerts::entity::{entity_text, EntityText, ENTITY_CUT_OPEN, ENTITY_DIGEST_HEX, MAX_ENTITY_SOURCE_CHARS};
 use alerts::error::StoreError;
 use alerts::model::Severity;
+use alerts::store::MAX_ENTITY_CHARS;
 use alerts::store::{insert_alerts, MAX_ALERTS_PER_INSERT};
 use alerts::types::RowFuture;
 use core_pg::scope::{tenant_scope, TenantScope};
 use intel_feeds::config::ClickhouseConfig;
 use intel_feeds::retro::{Direction, MatchGroup, RetroRun, RetroSettings, RetroSummary};
 use intel_feeds::retro_alerts::{
-    alert_of, build_alerts, escaped_host, event_id_of, micros_of, store_run, truncated_alert, AlertsError, BuildError, RETRO_RULE_ID, RETRO_TITLE,
-    TRUNCATED_RULE_ID, TRUNCATED_TITLE,
+    alert_of, build_alerts, entity_outcome, event_id_of, micros_of, store_run, truncated_alert, AlertsError, BuildError, REFUSED_MIXED,
+    REFUSED_TOO_LONG, RETRO_RULE_ID, RETRO_TITLE, TRUNCATED_RULE_ID, TRUNCATED_TITLE,
 };
 use intel_feeds::sample::BLANK_LETTERS;
 use serde_json::json;
@@ -91,12 +93,6 @@ const KEY_VARIANTS: usize = 7;
 const BYTE_VALUES: usize = 256;
 
 
-const HOST_LIMIT: usize = 256;
-
-
-const TEN_KIB: usize = 10_240;
-
-
 const GROUPS: usize = 499;
 
 
@@ -116,6 +112,8 @@ fn group(indicator: &str, host: &str) -> MatchGroup {
         direction: Direction::Source,
         host: host.to_owned(),
         host_cut: false,
+        entity_source: host.chars().take(MAX_ENTITY_SOURCE_CHARS + 1).collect(),
+        entity_mixed: false,
         event_day: DAY,
         matches: THREE,
         first_time: FIRST,
@@ -269,25 +267,9 @@ fn the_event_id_depends_on_every_key_part_and_not_on_the_counts() -> TestResult 
 
 
 #[test]
-fn the_host_is_escaped_and_cut_on_an_escape_boundary() -> TestResult {
-    assert_eq!(escaped_host("web-1"), ("web-1".to_owned(), false));
-    assert_eq!(escaped_host("a\u{0}b\\"), ("a\\u{0}b\\u{5c}".to_owned(), false));
-    let (cut, was_cut) = escaped_host(&"\u{202e}".repeat(TEN_KIB));
-    assert!(was_cut);
-    assert!(cut.chars().count() <= HOST_LIMIT);
-    assert!(cut.chars().count() > HOST_LIMIT - "\\u{202e}".len());
-    assert!(cut.ends_with('}'));
-    let (long, long_cut) = escaped_host(&"a".repeat(TEN_KIB));
-    assert_eq!((long.len(), long_cut), (HOST_LIMIT, true));
-    Ok(())
-}
-
-
-#[test]
-fn blank_rendering_letters_in_a_host_are_escaped_and_the_list_is_status_pages() -> TestResult {
-    assert_eq!(escaped_host("a\u{3164}b\u{115F}"), ("a\\u{3164}b\\u{115f}".to_owned(), false));
-    let alert = alert_of(&group("203.0.113.0/24", "\u{3164}\u{115F}"), NOW_MICROS)?;
-    assert_eq!(alert.host_name.as_deref(), Some("\\u{3164}\\u{115f}"));
+fn blank_rendering_letters_in_a_host_are_mapped_and_the_list_is_status_pages() -> TestResult {
+    let alert = alert_of(&group("203.0.113.0/24", "a\u{3164}b\u{115F}"), NOW_MICROS)?;
+    assert_eq!(alert.host_name, Some(named("a\u{3164}b\u{115F}")?));
     let source = include_str!("../../status-page/src/store.rs");
     let block = source
         .split("INVISIBLE_CHARACTERS: [char; ")
@@ -306,18 +288,95 @@ fn blank_rendering_letters_in_a_host_are_escaped_and_the_list_is_status_pages() 
 }
 
 
+fn named(source: &str) -> Result<String, Box<dyn std::error::Error>> {
+    match entity_text(source) {
+        EntityText::Named(text) => Ok(text),
+        other => Err(format!("not named: {other:?}").into()),
+    }
+}
+
+
+fn summary_of(alert: &alerts::model::Alert) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    Ok(serde_json::from_str(&alert.summary.text)?)
+}
+
+
 #[test]
-fn a_nul_host_is_kept_escaped_and_an_empty_host_is_none() -> TestResult {
+fn the_host_is_the_shared_entity_text_of_the_source() -> TestResult {
+    let plain = alert_of(&group("203.0.113.0/24", "web-1"), NOW_MICROS)?;
+    assert_eq!(plain.host_name.as_deref(), Some("web-1"));
+    let value = summary_of(&plain)?;
+    assert_eq!(value.get("entity_host_cut"), Some(&json!(false)));
+    assert_eq!(value.get("entity_host_refused"), Some(&json!(null)));
     let nul = alert_of(&group("203.0.113.0/24", "a\u{0}b"), NOW_MICROS)?;
-    assert_eq!(nul.host_name.as_deref(), Some("a\\u{0}b"));
+    assert_eq!(nul.host_name, Some(named("a\u{0}b")?));
+    assert_eq!(nul.host_name.as_deref(), Some("a\u{fffd}b"));
+    let backslash = alert_of(&group("203.0.113.0/24", "CORP\\u{5c}alice"), NOW_MICROS)?;
+    assert_eq!(backslash.host_name.as_deref(), Some("CORP\\u{5c}alice"));
+    let bidi = alert_of(&group("203.0.113.0/24", "a\u{202e}b"), NOW_MICROS)?;
+    assert_eq!(bidi.host_name.as_deref(), Some("a\u{fffd}b"));
+    let spaced = alert_of(&group("203.0.113.0/24", "a\u{a0}b "), NOW_MICROS)?;
+    assert_eq!(spaced.host_name.as_deref(), Some("a\u{fffd}b\u{fffd}"));
     assert_eq!(alert_of(&group("203.0.113.0/24", ""), NOW_MICROS)?.host_name, None);
-    let mut cut = group("203.0.113.0/24", "web-1");
-    cut.host_cut = true;
-    let value: serde_json::Value = serde_json::from_str(&alert_of(&cut, NOW_MICROS)?.summary.text)?;
-    assert_eq!(value.get("host_cut"), Some(&json!(true)));
-    let long = alert_of(&group("203.0.113.0/24", &"\u{202e}".repeat(TEN_KIB)), NOW_MICROS)?;
-    let long_value: serde_json::Value = serde_json::from_str(&long.summary.text)?;
-    assert_eq!(long_value.get("host_cut"), Some(&json!(true)));
+    Ok(())
+}
+
+
+#[test]
+fn a_long_host_is_cut_with_a_digest_and_flagged() -> TestResult {
+    let wide = "\u{4e2d}".repeat(MAX_ENTITY_CHARS + 1);
+    let alert = alert_of(&group("203.0.113.0/24", &wide), NOW_MICROS)?;
+    let host = alert.host_name.clone().ok_or("no host")?;
+    assert_eq!(host.chars().count(), MAX_ENTITY_CHARS);
+    assert_eq!(Some(host.clone()), Some(named(&wide)?));
+    assert!(host.ends_with(']') && host.len() > ENTITY_DIGEST_HEX);
+    assert!(host.contains(ENTITY_CUT_OPEN));
+    assert_eq!(summary_of(&alert)?.get("entity_host_cut"), Some(&json!(true)));
+    assert_eq!(summary_of(&alert)?.get("host_cut"), Some(&json!(false)));
+    let forged = alert_of(&group("203.0.113.0/24", "a[cut sha256:00000000000000000000000000000000]"), NOW_MICROS)?;
+    assert_eq!(summary_of(&forged)?.get("entity_host_cut"), Some(&json!(true)));
+    assert_ne!(forged.host_name.as_deref(), Some("a[cut sha256:00000000000000000000000000000000]"));
+    let mut flagged = group("203.0.113.0/24", "web-1");
+    flagged.host_cut = true;
+    assert_eq!(summary_of(&alert_of(&flagged, NOW_MICROS)?)?.get("host_cut"), Some(&json!(true)));
+    Ok(())
+}
+
+
+#[test]
+fn a_host_over_the_source_bound_or_a_mixed_group_names_no_entity() -> TestResult {
+    let long = group("203.0.113.0/24", &"a".repeat(MAX_ENTITY_SOURCE_CHARS + 1));
+    let refused = alert_of(&long, NOW_MICROS)?;
+    assert_eq!(refused.host_name, None);
+    assert_eq!(summary_of(&refused)?.get("entity_host_refused"), Some(&json!(REFUSED_TOO_LONG)));
+    let exact = alert_of(&group("203.0.113.0/24", &"a".repeat(MAX_ENTITY_SOURCE_CHARS)), NOW_MICROS)?;
+    assert!(exact.host_name.is_some());
+    let mut mixed = group("203.0.113.0/24", "web-1");
+    mixed.entity_mixed = true;
+    let alert = alert_of(&mixed, NOW_MICROS)?;
+    assert_eq!(alert.host_name, None);
+    assert_eq!(summary_of(&alert)?.get("entity_host_refused"), Some(&json!(REFUSED_MIXED)));
+    assert_eq!(entity_outcome(&mixed), (None, Some(REFUSED_MIXED)));
+    assert_eq!(entity_outcome(&long), (None, Some(REFUSED_TOO_LONG)));
+    assert_eq!(entity_outcome(&group("203.0.113.0/24", "")), (None, None));
+    let run = run_of(vec![long, mixed, group("192.0.2.0/24", "web-1")], false);
+    let built = build_alerts(&scope()?, &run, NOW_MICROS);
+    assert_eq!((built.alerts.len(), built.refused, built.entity_refused), (THREE as usize, 0, PAIR));
+    let store = new_store();
+    let report = store_run(&settings(), &run, NOW, &|scope, batch| insert_into(&store, scope, batch))?;
+    assert_eq!(report.entity_refused, PAIR);
+    Ok(())
+}
+
+
+#[test]
+fn the_event_id_hashes_the_256_character_host_only() -> TestResult {
+    let mut one = group("203.0.113.0/24", &"a".repeat(MAX_ENTITY_CHARS));
+    let mut two = one.clone();
+    one.entity_source = "b".to_owned();
+    two.entity_source = "c".repeat(MAX_ENTITY_SOURCE_CHARS);
+    two.entity_mixed = true;
+    assert_eq!(event_id_of(&one), event_id_of(&two));
     Ok(())
 }
 
