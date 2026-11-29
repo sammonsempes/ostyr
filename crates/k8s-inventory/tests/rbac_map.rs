@@ -3,7 +3,6 @@ mod types;
 
 
 use k8s_inventory::access::{fetch_error_of, read_permissions, review_body};
-use k8s_inventory::error::FetchError;
 use k8s_rbac::error::RbacError;
 use k8s_rbac::review::access_review_body;
 use serde_json::error::Category;
@@ -18,18 +17,18 @@ const BYTES: u64 = 9;
 
 #[test]
 fn every_judge_error_maps_to_the_connector_variant_with_the_same_text() -> TestResult {
-    assert!(matches!(
-        fetch_error_of(RbacError::Malformed { category: Category::Syntax }),
-        FetchError::ReviewMalformed { category: Category::Syntax }
-    ));
-    assert!(matches!(
-        fetch_error_of(RbacError::TooLarge { max: BYTES }),
-        FetchError::TooLarge { max: BYTES }
-    ));
-    assert!(matches!(
-        fetch_error_of(RbacError::TooMany { what: "rules", max: MAX }),
-        FetchError::TooMany { what: "rules", max: MAX }
-    ));
+    assert_eq!(
+        fetch_error_of(RbacError::Malformed { category: Category::Syntax }).to_string(),
+        "the access review answer is malformed (Syntax)"
+    );
+    assert_eq!(
+        fetch_error_of(RbacError::TooLarge { max: BYTES }).to_string(),
+        "an answer is above the 9 byte page limit"
+    );
+    assert_eq!(
+        fetch_error_of(RbacError::TooMany { what: "rules", max: MAX }).to_string(),
+        "the review lists more than 7 rules"
+    );
     let writable = fetch_error_of(RbacError::Writable {
         verb: "patch".to_owned(),
         group: "apps".to_owned(),
@@ -44,14 +43,14 @@ fn every_judge_error_maps_to_the_connector_variant_with_the_same_text() -> TestR
         reason: "why",
     });
     assert_eq!(unverifiable.to_string(), "the rights of namespace ns cannot be verified: why");
-    assert!(matches!(
-        fetch_error_of(RbacError::NoNamespace),
-        FetchError::MissingRead { resource: "namespaces" }
-    ));
-    assert!(matches!(
-        fetch_error_of(RbacError::BadNamespace),
-        FetchError::ReviewMalformed { category: Category::Data }
-    ));
+    assert_eq!(
+        fetch_error_of(RbacError::NoNamespace).to_string(),
+        "the credential may not list namespaces"
+    );
+    assert_eq!(
+        fetch_error_of(RbacError::BadNamespace).to_string(),
+        "the access review answer is malformed (Data)"
+    );
     Ok(())
 }
 

@@ -1,18 +1,29 @@
-use crate::api_model::{AssetListView, CmdbBackend, ListQuery};
-use crate::error::StoreError;
-use crate::stored::{AssetCounts, AssetDetail, AssetPage, AssetSummary, AttributeView, KeyView, SummaryList};
+use crate::api_model::{AssetListView, AuditStamp, CmdbBackend, ListQuery, ObservationRequest};
+use crate::error::{CmdbError, RequestError, StoreError};
+use crate::model::Observation;
+use crate::reconcile::{MAX_ATTRIBUTE_NAME_BYTES, MAX_OBSERVATION_ATTRIBUTES, MAX_VALUE_BYTES};
+use crate::request::parse_observation;
+use crate::stored::{AssetCounts, AssetDetail, AssetPage, AssetSummary, AttributeView, KeyView, ObservedAsset, SummaryList};
 use crate::summary::{check_id, MAX_LIST_LIMIT};
+use crate::types::AuditAppendFn;
+use axum::body::Bytes;
 use axum::extract::rejection::{PathRejection, QueryRejection};
-use axum::extract::{Path, Query};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{from_fn, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use core_api::failure::reply;
-use core_api::model::{ApiError, ApiIdentity, ErrorBody, ErrorDetail, Requirement, Rule};
-use core_api::routes::route_key;
+use core_api::failure::{error_response, reply};
+use core_api::model::{ApiError, ApiIdentity, Authenticated, ErrorBody, ErrorDetail, RequestId, Requirement, Rule};
+use core_api::routes::{route_key, BODY_LIMIT_BYTES};
 use core_api::types::{AccessTable, SharedState};
-use core_auth::rbac::PERMISSION_CMDB_READ;
+use core_audit::log::append_declared;
+use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
+use core_auth::rbac::{PERMISSION_CMDB_READ, PERMISSION_CMDB_WRITE};
+use core_pg::error::PgError;
 use core_pg::scope::{tenant_scope, TenantScope};
 use data_encoding::BASE64URL_NOPAD;
 use std::sync::Arc;
@@ -39,10 +50,86 @@ pub const NOT_FOUND_CODE: &str = "not_found";
 pub const NOT_FOUND_MESSAGE: &str = "no such asset";
 
 
+pub const OBSERVE_PATH: &str = "/assets/observations";
+
+
+pub const OBSERVE_ACTION: &str = "cmdb.observation.write";
+
+
+pub const OBSERVE_AUDIT_KEYS: [&str; 5] = ["created", "conflicts_written", "conflicts_refused", "conflicts_duplicate", "result"];
+
+
+pub const RESULT_UNKNOWN: &str = "unknown";
+
+
+pub const NO_REQUEST_ID: &str = "none";
+
+
+pub const INVALID_CODE: &str = "invalid_observation";
+
+
+pub const CONFLICT_CODE: &str = "conflict";
+
+
+pub const FULL_CODE: &str = "cmdb_full";
+
+
+pub const COLLISION_CODE: &str = "id_collision";
+
+
+pub const DEADLINE_CODE: &str = "cmdb_read_deadline";
+
+
+pub const UNKNOWN_CODE: &str = "cmdb_apply_unknown";
+
+
+pub const MAC_CODE: &str = "mac_key_not_accepted";
+
+
+pub const CLOUD_ID_CODE: &str = "cloud_id_not_accepted";
+
+
+pub const JSON_MEDIA_TYPE: &str = "application/json";
+
+
+/// The most JSON bytes one observation can take: the attribute entries (name, value, quotes, colon, comma at their widest escape), the four keys and the envelope.
+pub const MAX_JSON_BYTES_PER_BYTE: usize = 6;
+
+
+pub const ENTRY_OVERHEAD_BYTES: usize = 8;
+
+
+pub const ENVELOPE_BYTES: usize = 256;
+
+
+/// The body a maximal valid observation takes, every byte in its longest JSON form.
+pub const MAXIMAL_OBSERVATION_BODY: usize = MAX_OBSERVATION_ATTRIBUTES
+    * ((MAX_ATTRIBUTE_NAME_BYTES + MAX_VALUE_BYTES) * MAX_JSON_BYTES_PER_BYTE + ENTRY_OVERHEAD_BYTES)
+    + crate::request::MAX_REQUEST_KEYS * (MAX_VALUE_BYTES * MAX_JSON_BYTES_PER_BYTE + ENTRY_OVERHEAD_BYTES)
+    + ENVELOPE_BYTES;
+
+
+/// core-api buffers every session route body at `BODY_LIMIT_BYTES` before the route, so the route limit is the smaller of that and the maximal body.
+pub const OBSERVATION_BODY_LIMIT: usize = if MAXIMAL_OBSERVATION_BODY < BODY_LIMIT_BYTES {
+    MAXIMAL_OBSERVATION_BODY
+} else {
+    BODY_LIMIT_BYTES
+};
+
+
 #[derive(OpenApi)]
 #[openapi(
-    paths(list_endpoint, get_endpoint),
-    components(schemas(AssetSummary, AssetDetail, AssetCounts, AssetListView, KeyView, AttributeView))
+    paths(list_endpoint, get_endpoint, observe_endpoint),
+    components(schemas(
+        AssetSummary,
+        AssetDetail,
+        AssetCounts,
+        AssetListView,
+        KeyView,
+        AttributeView,
+        ObservationRequest,
+        ObservedAsset
+    ))
 )]
 pub struct CmdbDoc;
 
@@ -102,6 +189,72 @@ pub fn store_failure(error: &StoreError) -> ApiError {
 }
 
 
+pub fn coded(status: StatusCode, code: &str, message: &str) -> Response {
+    let body = ErrorBody {
+        error: ErrorDetail {
+            code: code.to_owned(),
+            message: message.to_owned(),
+        },
+    };
+    (status, Json(body)).into_response()
+}
+
+
+/// A refused body is the 400 with a fixed code and text; no input text reaches it.
+pub fn request_refusal(error: &RequestError) -> Response {
+    match error {
+        RequestError::Malformed => error_response(&ApiError::BadRequest),
+        RequestError::Mac => coded(
+            StatusCode::BAD_REQUEST,
+            MAC_CODE,
+            "a `mac` key is not accepted on this route until one canonical form applies at every writer",
+        ),
+        RequestError::CloudId => coded(
+            StatusCode::BAD_REQUEST,
+            CLOUD_ID_CODE,
+            "a `cloud_id` key belongs to the connectors and is not accepted on this route",
+        ),
+        _other => coded(StatusCode::BAD_REQUEST, INVALID_CODE, "the observation is not valid"),
+    }
+}
+
+
+/// Conflicts, a full tenant, a collision, a missed deadline (nothing written) and an apply cut by the client (the one unknown outcome) have their own answer.
+pub fn observe_failure(error: &StoreError) -> Result<Response, ApiError> {
+    match error {
+        StoreError::VersionConflict | StoreError::RetriesExhausted { .. } => Ok(coded(
+            StatusCode::CONFLICT,
+            CONFLICT_CODE,
+            "the asset changed while the observation was applied, retry",
+        )),
+        StoreError::CapReached { table } => Ok(coded(
+            StatusCode::CONFLICT,
+            FULL_CODE,
+            &format!("the tenant is at its cap for `{table}`, nothing was written"),
+        )),
+        StoreError::Cmdb(CmdbError::IdCollision { .. }) => Ok(coded(
+            StatusCode::CONFLICT,
+            COLLISION_CODE,
+            "the derived asset id belongs to an asset that does not own that key",
+        )),
+        StoreError::Cmdb(_) => Ok(coded(StatusCode::BAD_REQUEST, INVALID_CODE, "the observation is not valid")),
+        StoreError::Pg(PgError::StatementTimeout { .. }) | StoreError::Lease(alerts::error::StoreError::Pg(PgError::ConnectTimeout { .. })) => {
+            Ok(coded(
+                StatusCode::SERVICE_UNAVAILABLE,
+                DEADLINE_CODE,
+                "the database did not answer in time, nothing was written",
+            ))
+        }
+        StoreError::Pg(PgError::ClientDeadline { .. }) => Ok(coded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            UNKNOWN_CODE,
+            "the observation may be stored, read the asset before retrying",
+        )),
+        other => Err(store_failure(other)),
+    }
+}
+
+
 pub fn not_found() -> Response {
     let body = ErrorBody {
         error: ErrorDetail {
@@ -143,6 +296,179 @@ pub async fn get_flow(identity: &ApiIdentity, backend: &CmdbBackend, id: Result<
             .map_err(|error| store_failure(&error))
             .map(|found| found.map_or_else(not_found, |detail| Json(detail).into_response())),
     }
+}
+
+
+/// The user of the session `guard` validated; a request that reached a handler without one is never written anonymously.
+pub fn actor_of(session: Option<&Authenticated>) -> Result<String, ApiError> {
+    session.map(|found| found.user.clone()).ok_or_else(|| {
+        tracing::warn!("cmdb write reached without a session");
+        ApiError::Internal
+    })
+}
+
+
+pub fn request_id_of(found: Option<&RequestId>) -> String {
+    found.map_or_else(|| NO_REQUEST_ID.to_owned(), |known| known.0.clone())
+}
+
+
+/// No write route takes a query string: a `tenant` parameter, or any other, is a 400 before the handler.
+pub async fn refuse_query(request: Request, next: Next) -> Response {
+    if request.uri().query().is_some() {
+        error_response(&ApiError::BadRequest)
+    } else {
+        next.run(request).await
+    }
+}
+
+
+pub fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case(JSON_MEDIA_TYPE))
+}
+
+
+/// The audit record of one write: the actor is the session user, the target the asset id; `unknown` marks an apply that may or may not be stored.
+pub fn observe_entry(
+    identity: &ApiIdentity,
+    actor: &str,
+    target: &str,
+    stamp: AuditStamp<'_>,
+    outcome: Outcome,
+    parameters: Vec<(&str, String)>,
+) -> NewEntry {
+    NewEntry {
+        timestamp: stamp.timestamp,
+        actor: Actor {
+            kind: ActorKind::User,
+            id: actor.to_owned(),
+        },
+        tenant: identity.tenant.clone(),
+        module: identity.module.clone(),
+        action: OBSERVE_ACTION.to_owned(),
+        target: target.to_owned(),
+        outcome,
+        request_id: stamp.request_id.to_owned(),
+        justification: None,
+        parameters: parameters.into_iter().map(|(key, value)| (key.to_owned(), value)).collect(),
+    }
+}
+
+
+pub fn written_parameters(done: &ObservedAsset) -> Vec<(&'static str, String)> {
+    vec![
+        ("created", done.created.to_string()),
+        ("conflicts_written", done.conflicts_written.to_string()),
+        ("conflicts_refused", done.conflicts_refused.to_string()),
+        ("conflicts_duplicate", done.conflicts_duplicate.to_string()),
+    ]
+}
+
+
+/// The write is committed before this runs, so a failed append is logged and answered with the generic 500, never with success.
+pub fn audit_write(audit: AuditAppendFn<'_>, entry: NewEntry) -> Result<(), ApiError> {
+    audit(entry).map_err(|error| {
+        tracing::error!(%error, "cmdb write audit append failed");
+        ApiError::Internal
+    })
+}
+
+
+/// The id the observation's strongest key would give a new asset: the target of an unknown apply, whose real asset is not known.
+pub fn derived_target(observation: &Observation) -> String {
+    observation
+        .keys
+        .iter()
+        .next()
+        .map_or_else(String::new, |(key, value)| format!("{key}:{value}"))
+}
+
+
+pub struct ObserveInput<'a> {
+    pub session: Option<&'a Authenticated>,
+    pub json: bool,
+    pub body: Bytes,
+    pub stamp: AuditStamp<'a>,
+}
+
+
+pub async fn observe_flow(
+    identity: &ApiIdentity,
+    backend: &CmdbBackend,
+    input: ObserveInput<'_>,
+    audit: AuditAppendFn<'_>,
+) -> Result<Response, ApiError> {
+    let actor = actor_of(input.session)?;
+    let scope = scope_of(identity).map_err(|error| store_failure(&error))?;
+    match (input.json, parse_observation(&input.body)) {
+        (false, _) => Err(ApiError::UnsupportedMediaType),
+        (true, Err(refusal)) => Ok(request_refusal(&refusal)),
+        (true, Ok(observation)) => {
+            let target = derived_target(&observation);
+            match (backend.observe)(scope, observation).await {
+                Ok(done) => {
+                    let entry = observe_entry(identity, &actor, &done.asset, input.stamp, Outcome::Success, written_parameters(&done));
+                    audit_write(audit, entry)?;
+                    let status = if done.created { StatusCode::CREATED } else { StatusCode::OK };
+                    Ok((status, Json(done)).into_response())
+                }
+                Err(error) => {
+                    let unknown = vec![("result", RESULT_UNKNOWN.to_owned())];
+                    matches!(error, StoreError::Pg(PgError::ClientDeadline { .. }))
+                        .then(|| audit_write(audit, observe_entry(identity, &actor, &target, input.stamp, Outcome::Failure, unknown)))
+                        .transpose()?;
+                    observe_failure(&error)
+                }
+            }
+        }
+    }
+}
+
+
+#[utoipa::path(
+    post,
+    path = "/assets/observations",
+    request_body = ObservationRequest,
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "An existing asset was matched and updated", body = ObservedAsset),
+        (status = 201, description = "A new asset was created", body = ObservedAsset),
+        (status = 400, description = "Malformed or invalid observation, a refused key or a query string", body = ErrorBody),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied", body = ErrorBody),
+        (status = 409, description = "The asset changed, the tenant is full, or the derived id collides", body = ErrorBody),
+        (status = 413, description = "Body too large", body = ErrorBody),
+        (status = 415, description = "Not application/json", body = ErrorBody),
+        (status = 429, description = "Too many requests", body = ErrorBody),
+        (status = 503, description = "The database did not answer in time, or the apply may be stored", body = ErrorBody)
+    )
+)]
+pub async fn observe_endpoint(
+    State(state): State<SharedState>,
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(backend): Extension<CmdbBackend>,
+    parts: Parts,
+    body: Bytes,
+) -> Response {
+    let input = ObserveInput {
+        session: parts.extensions.get::<Authenticated>(),
+        json: is_json(&parts.headers),
+        body,
+        stamp: AuditStamp {
+            request_id: &request_id_of(parts.extensions.get::<RequestId>()),
+            timestamp: (state.clock)(),
+        },
+    };
+    reply(
+        observe_flow(&identity, &backend, input, &|entry| {
+            append_declared(&state.audit, entry, &OBSERVE_AUDIT_KEYS).map(|_record| ())
+        })
+        .await,
+    )
 }
 
 
@@ -191,21 +517,30 @@ pub async fn get_endpoint(
 
 
 pub fn cmdb_router(backend: CmdbBackend) -> Router<SharedState> {
+    let writes = Router::new()
+        .route(OBSERVE_PATH, post(observe_endpoint))
+        .layer(from_fn(refuse_query))
+        .layer(DefaultBodyLimit::max(OBSERVATION_BODY_LIMIT));
     Router::new()
         .route(LIST_PATH, get(list_endpoint))
         .route(GET_PATH, get(get_endpoint))
+        .merge(writes)
         .layer(Extension(backend))
 }
 
 
+/// `cmdb.read` for the two reads, `cmdb.write` for the one write, deny by default for the rest.
 pub fn cmdb_access() -> AccessTable {
-    [LIST_PATH, GET_PATH]
+    let reads = [LIST_PATH, GET_PATH].map(|path| (route_key("GET", path), PERMISSION_CMDB_READ));
+    let writes = [(route_key("POST", OBSERVE_PATH), PERMISSION_CMDB_WRITE)];
+    reads
         .into_iter()
-        .map(|path| {
+        .chain(writes)
+        .map(|(key, permission)| {
             (
-                route_key("GET", path),
+                key,
                 Rule {
-                    requirement: Requirement::Permission(PERMISSION_CMDB_READ.to_owned()),
+                    requirement: Requirement::Permission(permission.to_owned()),
                     sensitive: false,
                 },
             )

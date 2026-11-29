@@ -160,7 +160,10 @@ fn route(state: &Behaviour, seen: &Seen) -> Answer {
             json!({"status": rules_status(state.writable.load(Ordering::SeqCst))}).to_string(),
         )
     } else if seen.method == "POST" && seen.target == REVIEW_PATH {
-        review_of(seen).map_or_else(|| answer(BAD_REQUEST, String::new()), |_verb_and_resource| review_answer(true))
+        review_of(seen).map_or_else(
+            || answer(BAD_REQUEST, String::new()),
+            |(verb, _group, _resource)| review_answer(verb == "list"),
+        )
     } else if seen.target.starts_with(NAMESPACES_PATH) {
         answer(
             OK,

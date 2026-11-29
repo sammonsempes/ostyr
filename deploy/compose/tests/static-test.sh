@@ -9,6 +9,7 @@ COMPOSE_DIR="$(dirname "$TESTS_DIR")"
 readonly TESTS_DIR COMPOSE_DIR
 readonly COMPOSE_FILE="${STATIC_TEST_COMPOSE_FILE:-$COMPOSE_DIR/compose.yaml}"
 readonly CH_INIT_FILE="${STATIC_TEST_INIT_FILE:-$COMPOSE_DIR/init.sh}"
+readonly MARK_FILE="${STATIC_TEST_MARK_FILE:-$TESTS_DIR/mark-nats-passwords.sh}"
 readonly CH_CONFIG_FILE="${STATIC_TEST_CH_CONFIG_FILE:-$COMPOSE_DIR/config/clickhouse-config.xml}"
 readonly CH_SCHEMA_FILE="${STATIC_TEST_CH_SCHEMA_FILE:-$COMPOSE_DIR/config/clickhouse-schema.sql}"
 readonly CONFIG_DIR="${STATIC_TEST_CONFIG_DIR:-$COMPOSE_DIR/config}"
@@ -206,9 +207,16 @@ init_refuses_planted_secrets() {
 
 mark_refuses_planted_password() {
     local good=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= bad='x",permissions:{publish:">"}},{user:q,pass:"'
-    ! ADMIN_PASSWORD="$good" GATEWAY_PASSWORD="$bad" SIEM_PASSWORD="$good" METRICS_PASSWORD="$good" "$TESTS_DIR/mark-nats-passwords.sh" </dev/null >/dev/null 2>&1 \
-        && ADMIN_PASSWORD="$good" GATEWAY_PASSWORD="$good" SIEM_PASSWORD="$good" METRICS_PASSWORD="$good" "$TESTS_DIR/mark-nats-passwords.sh" </dev/null >/dev/null 2>&1
+    local accent=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA$'\303\251'=
+    ! ADMIN_PASSWORD="$good" GATEWAY_PASSWORD="$bad" SIEM_PASSWORD="$good" METRICS_PASSWORD="$good" bash "$MARK_FILE" </dev/null >/dev/null 2>&1 \
+        && ! LC_ALL=en_US.UTF-8 ADMIN_PASSWORD="$good" GATEWAY_PASSWORD="$accent" SIEM_PASSWORD="$good" METRICS_PASSWORD="$good" bash "$MARK_FILE" </dev/null >/dev/null 2>&1 \
+        && ADMIN_PASSWORD="$good" GATEWAY_PASSWORD="$good" SIEM_PASSWORD="$good" METRICS_PASSWORD="$good" bash "$MARK_FILE" </dev/null >/dev/null 2>&1
 }
+
+init_renders_from_checked_text() {
+    ! sed -n '/^make_nats_conf() {$/,/^make_copy_file() {$/p' "$CH_INIT_FILE" | grep -q 'cat "\$SECRETS_DIR'
+}
+
 
 clickhouse_has() {
     clickhouse_service | grep -q -- "$1"
@@ -779,9 +787,12 @@ expect "the ingest settings files name their own ClickHouse and NATS users" inge
 expect "the NATS consumer accounts are scoped to one durable each and have no create or purge subject" nats_consumer_accounts_are_scoped
 expect "the nats.conf written by the real init.sh equals the committed golden file" nats_conf_matches_golden
 expect "init.sh refuses an existing nats.conf that is not its own rendering, by name" nats_init_refuses_other_conf
-if [[ "${STATIC_TEST_SKIP_PLANTED:-0}" != 1 ]]; then
+if [[ "${STATIC_TEST_SKIP_PLANTED:-0}" == 1 ]]; then
+    printf 'skipped init.sh refuses a planted password file (STATIC_TEST_SKIP_PLANTED=1)\n'
+else
     expect "init.sh refuses a planted password file whose text is not the generated format, by name, and renders nothing" init_refuses_planted_secrets
 fi
+expect "make_nats_conf and make_clickhouse_users render from the text check_base64_text checked, never a second read" init_renders_from_checked_text
 expect "mark-nats-passwords.sh refuses a password that is not the generated format" mark_refuses_planted_password
 expect "the clickhouse service is hardened, pinned by digest, publishes no port and holds only its three secrets" clickhouse_is_hardened
 expect "the chschema service is hardened, runs as 65530 and holds only the CA and its password" chschema_is_hardened

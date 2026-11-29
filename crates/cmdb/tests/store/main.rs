@@ -249,6 +249,10 @@ async fn other_errors_are_not_retried() -> TestResult {
     assert_eq!(*lock(&db.apply_calls), 1);
     assert!(matches!(conflict_of(unique_violation()), StoreError::VersionConflict));
     assert!(matches!(conflict_of(other_error()), StoreError::Pg(_)));
+    assert!(matches!(
+        conflict_of(PgError::ClientDeadline { seconds: 1 }),
+        StoreError::Pg(PgError::ClientDeadline { .. })
+    ));
     let no_identity = Observation {
         keys: Default::default(),
         ..observation("agent", "SN1", &[])

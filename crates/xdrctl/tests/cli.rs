@@ -8,6 +8,7 @@ mod vulns;
 use clap::Parser;
 use cmdb::api::{cmdb_access, cmdb_document, cmdb_router};
 use cmdb::api_model::CmdbBackend;
+use cmdb::error::StoreError;
 use cmdb::stored::{AssetCounts, AssetDetail, AssetSummary, KeyView, SummaryList};
 use serde_json::Value;
 use std::cell::RefCell;
@@ -1629,6 +1630,7 @@ fn live_assets_routes() -> Routes {
                 }))
             })
         }),
+        observe: Arc::new(|_scope, _observation| Box::pin(async { Err(StoreError::BadId) })),
     };
     Routes {
         role: "analyst",

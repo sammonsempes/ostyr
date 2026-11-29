@@ -1,6 +1,6 @@
 //! Byte offsets of `task_struct.real_parent` and `task_struct.tgid` read from the kernel BTF.
 
-use crate::types::{Lookup, Member, Parsed, Resolved, Rule, Walked};
+use crate::types::{Located, Lookup, Member, Parsed, Resolved, Rule, Walked};
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::ops::ControlFlow;
@@ -197,6 +197,9 @@ pub const REASON_TYPE_CHAIN: &str = "task_struct member type chain is too long o
 
 
 pub const REASON_OUT_OF_STRUCT: &str = "task_struct member lies outside the struct";
+
+
+pub const REASON_AMBIGUOUS: &str = "a struct member name is found more than once, directly or in anonymous holders";
 
 
 pub const REASON_NOT_64_BIT: &str = "the probe supports 64-bit hosts only (a pointer is read as 8 bytes)";
@@ -463,14 +466,65 @@ pub fn member_struct(
     nested: &'static str,
 ) -> Result<(u32, TaskStruct), Unsupported> {
     let (byte_offset, resolved) = member_resolved(lookup, members, task, name, Rule::Struct(nested))?;
-    let [_, info, size] = read_words::<TYPE_WORDS>(lookup.types, resolved.1)?;
-    let body = TaskStruct {
-        body: resolved.1 + TYPE_BYTES,
+    let body = body_at(lookup.types, resolved.1)?;
+    Ok((byte_offset, body))
+}
+
+
+fn body_at(types: &[u8], position: usize) -> Result<TaskStruct, Unsupported> {
+    let [_, info, size] = read_words::<TYPE_WORDS>(types, position)?;
+    Ok(TaskStruct {
+        body: position + TYPE_BYTES,
         count: (info & VLEN_MASK) as usize,
         flagged: info >> KIND_FLAG_SHIFT == 1,
         size,
-    };
-    Ok((byte_offset, body))
+    })
+}
+
+
+fn named_members(lookup: &Lookup, members: &[Member], name: &str) -> Vec<Member> {
+    members
+        .iter()
+        .filter(|&&[name_offset, _, _]| name_is(lookup.strings, name_offset, name))
+        .copied()
+        .collect()
+}
+
+
+fn anonymous_member(lookup: &Lookup, task: &TaskStruct, outer: &Member, name: &str) -> Result<Vec<Located>, Unsupported> {
+    let [name_offset, type_id, raw] = *outer;
+    let holder = name_is(lookup.strings, name_offset, "")
+        .then(|| resolve_type(lookup, type_id))
+        .transpose()?;
+    match holder {
+        Some((KIND_STRUCT | KIND_UNION, position)) => {
+            let base_bits = if task.flagged { raw & BIT_OFFSET_MASK } else { raw };
+            let holder_bitfield = task.flagged && raw >> BITFIELD_SHIFT != 0;
+            let container = body_at(lookup.types, position)?;
+            let inner = named_members(lookup, &members_of(lookup.types, &container), name);
+            match (inner.is_empty(), holder_bitfield) {
+                (false, true) => Err(Unsupported(REASON_BITFIELD)),
+                _ => Ok(inner.into_iter().map(|member| (member, container, base_bits)).collect()),
+            }
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+
+/// The one member found by name in the struct or one level of anonymous holders, with its holder and that holder's bit offset; two matches are refused.
+fn locate(lookup: &Lookup, members: &[Member], task: &TaskStruct, name: &str) -> Result<Option<Located>, Unsupported> {
+    let direct = named_members(lookup, members, name).into_iter().map(|member| (member, *task, 0));
+    let nested = members
+        .iter()
+        .map(|outer| anonymous_member(lookup, task, outer, name))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut found = direct.chain(nested.into_iter().flatten());
+    let first = found.next();
+    match found.next() {
+        Some(_) => Err(Unsupported(REASON_AMBIGUOUS)),
+        None => Ok(first),
+    }
 }
 
 
@@ -481,26 +535,31 @@ fn member_resolved(
     name: (&str, &'static str),
     required: Rule,
 ) -> Result<(u32, Resolved), Unsupported> {
-    let member = members.iter().find(|&&[name_offset, _, _]| name_is(lookup.strings, name_offset, name.0));
-    let [_, type_id, raw] = member.ok_or(Unsupported(name.1))?;
-    let (bit_offset, bitfield_size) = if task.flagged {
+    let (member, container, base_bits) = locate(lookup, members, task, name.0)?.ok_or(Unsupported(name.1))?;
+    let [_, type_id, raw] = member;
+    let (bit_offset, bitfield_size) = if container.flagged {
         (raw & BIT_OFFSET_MASK, raw >> BITFIELD_SHIFT)
     } else {
-        (*raw, 0)
+        (raw, 0)
     };
     let byte_offset = bit_offset / BITS_PER_BYTE;
-    let aligned = bitfield_size == 0 && bit_offset % BITS_PER_BYTE == 0;
-    let resolved = resolve_type(lookup, *type_id)?;
+    let aligned = bitfield_size == 0 && bit_offset % BITS_PER_BYTE == 0 && base_bits % BITS_PER_BYTE == 0;
+    let resolved = resolve_type(lookup, type_id)?;
     let field_bytes = type_bytes(lookup.types, resolved)?;
-    let fits = byte_offset.checked_add(field_bytes).is_some_and(|end| end <= task.size);
+    let outer_offset = byte_offset.saturating_add(base_bits / BITS_PER_BYTE);
+    let fits_holder = byte_offset.checked_add(field_bytes).is_some_and(|end| end <= container.size);
+    let fits = outer_offset.checked_add(field_bytes).is_some_and(|end| end <= task.size);
+    let holder_fits = (base_bits / BITS_PER_BYTE)
+        .checked_add(container.size)
+        .is_some_and(|end| end <= task.size);
     if !aligned {
         Err(Unsupported(REASON_BITFIELD))
     } else if !rule_matches(lookup, resolved, field_bytes, required) {
         Err(Unsupported(REASON_MEMBER_TYPE))
-    } else if !fits {
+    } else if !(fits_holder && fits && holder_fits) {
         Err(Unsupported(REASON_OUT_OF_STRUCT))
     } else {
-        Ok((byte_offset, resolved))
+        Ok((outer_offset, resolved))
     }
 }
 

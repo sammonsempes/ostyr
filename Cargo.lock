@@ -1238,6 +1238,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 name = "cloud-cost"
 version = "0.0.0"
 dependencies = [
+ "alerts",
  "core-config",
  "core-pg",
  "csv",
@@ -1312,8 +1313,10 @@ dependencies = [
  "ecs-normalise",
  "pg-fake",
  "rcgen",
+ "secrecy",
  "serde",
  "serde_json",
+ "serde_with",
  "signal-hook",
  "tempfile",
  "thiserror 2.0.21",
@@ -2119,6 +2122,7 @@ dependencies = [
  "data-encoding",
  "log",
  "rcgen",
+ "rustix 1.1.6",
  "rustls",
  "serde",
  "serde_json",
@@ -5747,6 +5751,8 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "getrandom 0.4.3",
  "postcard",
+ "proptest",
+ "prost",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -7003,6 +7009,7 @@ dependencies = [
  "glob",
  "ipnet",
  "regex",
+ "rustix 1.1.6",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -7015,6 +7022,7 @@ dependencies = [
  "time",
  "tracing",
  "tracing-subscriber",
+ "unicode-general-category",
 ]
 
 [[package]]

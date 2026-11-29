@@ -95,6 +95,11 @@ fn validation_names_the_offending_feed() -> TestResult {
         validate_feeds(&with(vec![named("", FeedFormat::Crowdsec)])),
         Err(FeedsError::Name(_))
     ));
+    assert!(matches!(
+        validate_feeds(&with(vec![named("legacy:pub", FeedFormat::Crowdsec)])),
+        Err(FeedsError::Name(name)) if name == "legacy:pub"
+    ));
+    assert!(validate_feeds(&with(vec![named("legacy", FeedFormat::Crowdsec)])).is_ok());
     let mut confident = named("c", FeedFormat::Crowdsec);
     confident.default_confidence = MAX_CONFIDENCE + 1;
     assert!(matches!(validate_feeds(&with(vec![confident])), Err(FeedsError::Confidence(_))));

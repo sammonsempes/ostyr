@@ -201,3 +201,56 @@ pub enum Line {
     Text(Vec<u8>),
     TooLong,
 }
+
+
+pub const MAX_FIRST_FRAME_BYTES: u32 = 1024;
+
+
+pub const HEADER_LENGTH_MASK: u8 = 0x03;
+
+
+pub const HEADER_LENGTH_SHIFT: u32 = 2;
+
+
+pub const BITS_PER_BYTE: u32 = 8;
+
+
+/// Largest body length each header length can carry (1, 2 and 3 bytes); a longer body takes a 4 byte header.
+pub const HEADER_BODY_MAXIMA: [u32; 3] = [0x3F, 0x3FFF, 0x3F_FFFF];
+
+
+/// RustDesk `rendezvous.proto` `RequestRelay` fields 1 to 8 (hbb_common, checked 2026-11-28); fields 9 to 11 are refused as unknown.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RequestRelay {
+    #[prost(string, tag = "1")]
+    pub id: String,
+    #[prost(string, tag = "2")]
+    pub uuid: String,
+    #[prost(bytes = "vec", tag = "3")]
+    pub socket_addr: Vec<u8>,
+    #[prost(string, tag = "4")]
+    pub relay_server: String,
+    #[prost(bool, tag = "5")]
+    pub secure: bool,
+    #[prost(string, tag = "6")]
+    pub licence_key: String,
+    #[prost(int32, tag = "7")]
+    pub conn_type: i32,
+    #[prost(string, tag = "8")]
+    pub token: String,
+}
+
+
+/// The `union` oneof of `RendezvousMessage`, `request_relay` = 18 only.
+#[derive(Clone, PartialEq, prost::Oneof)]
+pub enum RendezvousUnion {
+    #[prost(message, tag = "18")]
+    RequestRelay(RequestRelay),
+}
+
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct RendezvousMessage {
+    #[prost(oneof = "RendezvousUnion", tags = "18")]
+    pub union: Option<RendezvousUnion>,
+}

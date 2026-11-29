@@ -48,6 +48,9 @@ const PLAYBOOK_PATHS: [&str; 2] = [
 const ATTACK_PATHS: [&str; 2] = ["/attack-paths/reports", "/attack-paths/reports/1"];
 
 
+const OBSERVATIONS_PATH: &str = "/assets/observations";
+
+
 const POSTURE_PATH: &str = "/posture/accounts/abc/findings";
 
 
@@ -358,6 +361,21 @@ async fn the_posture_route_needs_cmdb_read_and_shares_the_semaphore() -> TestRes
         status(&limited.router, "GET", POSTURE_PATH, Some(&token)).await?,
         StatusCode::TOO_MANY_REQUESTS
     );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_cmdb_write_route_is_401_without_a_session_and_403_for_an_analyst() -> TestResult {
+    let fx = fixture(ALL_MODULES)?;
+    assert_eq!(status(&fx.router, "POST", OBSERVATIONS_PATH, None).await?, StatusCode::UNAUTHORIZED);
+    let analyst = login(&fx.router, ANALYST).await?;
+    assert_eq!(
+        status(&fx.router, "POST", OBSERVATIONS_PATH, Some(&analyst)).await?,
+        StatusCode::FORBIDDEN
+    );
+    let reader = login(&fx.router, READER).await?;
+    assert_eq!(status(&fx.router, "POST", OBSERVATIONS_PATH, Some(&reader)).await?, StatusCode::FORBIDDEN);
     Ok(())
 }
 

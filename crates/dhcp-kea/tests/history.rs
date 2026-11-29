@@ -4,13 +4,14 @@ mod history_types;
 mod types;
 
 
+use alerts::error::StoreError;
 use alerts::store::INSERT_SQL;
 use alerts::types::{Executor, RowFuture};
 use core_pg::error::PgError;
 use core_pg::migrate::{check_embedded, check_namespace};
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
 use dhcp_kea::cursor::{MIGRATIONS, MIGRATION_NAMESPACE};
-use dhcp_kea::error::HistoryError;
+use dhcp_kea::error::{history_outcome, pg_outcome, store_outcome, HistoryError, MAY_BE_STORED, NOT_STORED};
 use dhcp_kea::header::parse_header;
 use dhcp_kea::history::{
     check_settings, lease_at, lease_doc, leases_of_mac, store_history, HistoryCounts, HistorySettings, AT_SQL, MAC_SQL, MAX_ACTION_CHARS,
@@ -21,6 +22,7 @@ use history_types::Row;
 use serde_json::Value;
 use std::future::ready;
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, LazyLock, Mutex};
 use types::TestResult;
 
@@ -127,6 +129,7 @@ pub struct Store {
     pub fail: bool,
     pub alerts: Mutex<Vec<Value>>,
     pub alert_fail: bool,
+    pub alert_error: Option<fn() -> PgError>,
     pub shape: Option<Vec<Vec<String>>>,
 }
 
@@ -282,7 +285,7 @@ fn insert_alert(store: &Store, params: &[String]) -> Result<Vec<Vec<String>>, Pg
     let known = alerts.iter().any(|stored| stored.get("id") == document.get("id"));
     let fresh = !store.alert_fail && !known;
     let answer = if store.alert_fail {
-        Err(PgError::InvalidTenant)
+        Err(store.alert_error.map_or(PgError::InvalidTenant, |make| make()))
     } else {
         Ok(vec![vec![usize::from(fresh).to_string()]])
     };
@@ -1113,5 +1116,130 @@ async fn a_refused_hostname_is_marked_counted_and_never_stored_as_text() -> Test
     assert_eq!(view(&none), Some((None, false)));
     let stored = store.rows.lock().map_err(|_poisoned| "poisoned")?;
     assert!(stored.iter().all(|(_tenant, doc)| !doc.to_string().contains("iPhone")));
+    Ok(())
+}
+
+
+const DEADLINE_SECONDS: u64 = 5;
+
+
+const COMMITTED_ROWS: usize = MAX_HISTORY_BATCH;
+
+
+const FAILED_ROWS: usize = MAX_HISTORY_BATCH;
+
+
+const UNSENT_ROWS: usize = 3;
+
+
+fn client_deadline() -> PgError {
+    PgError::ClientDeadline { seconds: DEADLINE_SECONDS }
+}
+
+
+fn statement_timeout() -> PgError {
+    PgError::StatementTimeout { seconds: DEADLINE_SECONDS }
+}
+
+
+#[tokio::test]
+async fn a_pressure_alert_the_client_gave_up_on_is_worded_may_be_stored() -> TestResult {
+    std::sync::LazyLock::force(&ANCHOR);
+    let store = Store {
+        alert_fail: true,
+        alert_error: Some(client_deadline),
+        ..Store::default()
+    };
+    let exec: Executor = &executor(&store);
+    let scope = tenant_scope("acme")?;
+    store_history(exec, &scope, &settings(SMALL_CAP), NOW, &distinct(usize::try_from(SMALL_CAP)?, NOW)?).await?;
+    let (capture, dispatch) = capture_dispatch()?;
+    let guard = tracing::dispatcher::set_default(&dispatch);
+    store_history(exec, &scope, &settings(SMALL_CAP), NOW, &distinct(1, NOW + DAY)?).await?;
+    drop(guard);
+    let logged = captured_text(&capture)?;
+    assert_eq!(logged.matches("pressure alert may be stored").count(), 1, "{logged}");
+    assert!(!logged.contains("pressure alert not stored"), "{logged}");
+    Ok(())
+}
+
+
+async fn partial_run(failure: fn() -> PgError) -> Result<(String, Result<HistoryCounts, HistoryError>), Box<dyn std::error::Error>> {
+    std::sync::LazyLock::force(&ANCHOR);
+    let calls = AtomicUsize::new(0);
+    let exec = |_scope: TenantScope, _sql: &'static str, _params: Vec<String>| -> RowFuture<'_> {
+        let answer = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(vec![["0", "1000", "0", "0", "0", "0", "0"]
+                .iter()
+                .map(|cell| (*cell).to_owned())
+                .collect()])
+        } else {
+            Err(failure())
+        };
+        Box::pin(ready(answer))
+    };
+    let scope = tenant_scope("acme")?;
+    let batch = distinct(COMMITTED_ROWS + FAILED_ROWS + UNSENT_ROWS, NOW)?;
+    let (capture, dispatch) = capture_dispatch()?;
+    let guard = tracing::dispatcher::set_default(&dispatch);
+    let outcome = store_history(&exec, &scope, &settings(SMALL_CAP), NOW, &batch).await;
+    drop(guard);
+    Ok((captured_text(&capture)?, outcome))
+}
+
+
+#[tokio::test]
+async fn a_failed_group_after_a_committed_one_logs_the_committed_counts_and_the_unknown_rest() -> TestResult {
+    let (logged, outcome) = partial_run(statement_timeout).await?;
+    assert!(outcome.is_err());
+    assert!(logged.contains("inserted=1000") && logged.contains("unknown=1003"), "{logged}");
+    assert!(logged.contains("the rest of the batch: not stored"), "{logged}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_failed_group_the_client_gave_up_on_is_worded_may_be_stored() -> TestResult {
+    let (logged, outcome) = partial_run(client_deadline).await?;
+    assert!(matches!(outcome, Err(HistoryError::Pg(PgError::ClientDeadline { .. }))));
+    assert!(logged.contains("the rest of the batch: may be stored"), "{logged}");
+    assert!(logged.contains("inserted=1000") && logged.contains("unknown=1003"), "{logged}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_first_group_failure_with_a_non_database_error_is_not_stored() -> TestResult {
+    std::sync::LazyLock::force(&ANCHOR);
+    let store = Store {
+        shape: Some(vec![vec!["1".to_owned()]]),
+        ..Store::default()
+    };
+    let exec: Executor = &executor(&store);
+    let scope = tenant_scope("acme")?;
+    let (capture, dispatch) = capture_dispatch()?;
+    let guard = tracing::dispatcher::set_default(&dispatch);
+    let outcome = store_history(exec, &scope, &settings(SMALL_CAP), NOW, &distinct(1, NOW)?).await;
+    drop(guard);
+    let logged = captured_text(&capture)?;
+    assert!(matches!(outcome, Err(HistoryError::Answer)));
+    assert!(
+        logged.contains("the rest of the batch: not stored") && logged.contains("unknown=1"),
+        "{logged}"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_outcome_word_is_may_be_stored_only_for_a_client_deadline() -> TestResult {
+    assert_eq!(pg_outcome(&client_deadline()), MAY_BE_STORED);
+    assert_eq!(pg_outcome(&statement_timeout()), NOT_STORED);
+    assert_eq!(history_outcome(&HistoryError::Pg(client_deadline())), MAY_BE_STORED);
+    assert_eq!(history_outcome(&HistoryError::Pg(statement_timeout())), NOT_STORED);
+    assert_eq!(history_outcome(&HistoryError::Settings), NOT_STORED);
+    assert_eq!(store_outcome(&StoreError::Pg(client_deadline())), MAY_BE_STORED);
+    assert_eq!(store_outcome(&StoreError::Pg(statement_timeout())), NOT_STORED);
+    assert_eq!(store_outcome(&StoreError::TenantMismatch), NOT_STORED);
     Ok(())
 }

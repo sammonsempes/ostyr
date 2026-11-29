@@ -29,6 +29,9 @@ pub type Member = [u32; MEMBER_WORDS];
 pub type Resolved = (u32, usize);
 
 
+pub type Located = (Member, TaskStruct, u32);
+
+
 #[derive(Clone, Copy, Debug)]
 pub struct Lookup<'a> {
     pub types: &'a [u8],

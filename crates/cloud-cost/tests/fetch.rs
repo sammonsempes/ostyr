@@ -503,6 +503,7 @@ fn round_at(rig: &Rig, settings: &FetchSettings, fake: &Fake, limits: &Limits, n
         exec: &executor,
         load: &loader,
         limits,
+        stop: &|| false,
     };
     fetch_new(settings, &env, now)
 }
@@ -716,7 +717,7 @@ fn a_ledger_failure_is_a_refusal_and_a_lost_write_is_retried_next_round() -> Tes
     rig.ledger.fail_select.set(false);
     rig.ledger.fail_insert.set(true);
     let unwritten = round(&rig, &configured, &fake, &Limits::default());
-    assert_eq!(unwritten.refused.first().map(|(_, reason)| *reason), Some(Refusal::Ledger));
+    assert_eq!(unwritten.refused.first().map(|(_, reason)| *reason), Some(Refusal::LedgerUnknown));
     rig.ledger.fail_insert.set(false);
     assert_eq!(round(&rig, &configured, &fake, &Limits::default()).loaded, 1);
     assert_eq!(rig.loads.calls.borrow().len(), TWO);
@@ -939,6 +940,7 @@ fn every_refusal_is_remembered_as_permanent_or_transient() -> TestResult {
         (Refusal::Status(STATUS_ERROR), "status"),
         (Refusal::Transport(HttpClass::Timeout), "transport"),
         (Refusal::Load(None), "load"),
+        (Refusal::LedgerUnknown, "ledger"),
         (Refusal::Ledger, "ledger"),
     ];
     transient
@@ -973,6 +975,7 @@ fn an_export_the_load_refuses_for_its_content_is_not_downloaded_again() -> TestR
             exec: &executor,
             load: &loader,
             limits: &limits,
+            stop: &|| false,
         };
         fetch_new(&configured, &env, NOW)
     };
@@ -1135,6 +1138,7 @@ fn fetch_source_refuses_an_invalid_source_without_a_request() -> TestResult {
         exec: &executor,
         load: &loader,
         limits: &limits,
+        stop: &|| false,
     };
     let mut invalid = source("main", "acme");
     invalid.prefix = "../x".to_owned();
@@ -1186,6 +1190,7 @@ fn an_s3_error_body_never_reaches_a_display_a_debug_or_a_source() -> TestResult 
         exec: &executor,
         load: &loader,
         limits: &limits,
+        stop: &|| false,
     };
     let report = fetch_new(&configured, &env, NOW);
     server.join().map_err(|_| "server thread panicked")??;
@@ -1868,4 +1873,100 @@ fn sync_seen_sends_a_listing_that_repeats_a_pair_and_one_function_dedupes_it() -
     assert_eq!(sent, Some(THREE));
     assert!(LEDGER_DDL.contains("SELECT DISTINCT r.k, r.e FROM jsonb_to_recordset"));
     Ok(())
+}
+
+
+fn round_stopping(rig: &Rig, settings: &FetchSettings, fake: &Fake, stop: &Cell<bool>, flip_after_load: bool) -> FetchReport {
+    let http = |request: &HttpRequest| serve(fake, request);
+    let executor = |sql: &str, params: &[String]| exec(&rig.ledger, sql, params);
+    let loader = |tenant: &str, export: &Export| {
+        let loaded = load(&rig.loads, tenant, export);
+        stop.set(flip_after_load);
+        loaded
+    };
+    let limits = Limits::default();
+    let stopped = || stop.get();
+    let env = FetchEnv {
+        http: &http,
+        exec: &executor,
+        load: &loader,
+        limits: &limits,
+        stop: &stopped,
+    };
+    fetch_new(settings, &env, NOW)
+}
+
+
+fn two_objects() -> Fake {
+    with_objects(
+        &[
+            ("p/a.csv", "e", ok(january("acct-a").as_bytes())),
+            ("p/b.csv", "e", ok(january("acct-b").as_bytes())),
+        ],
+        None,
+    )
+}
+
+
+#[test]
+fn a_stop_before_the_source_skips_it_whole() -> TestResult {
+    let rig = rig()?;
+    let configured = settings(&rig, vec![source("main", "acme")]);
+    let fake = two_objects();
+    let report = round_stopping(&rig, &configured, &fake, &Cell::new(true), true);
+    assert_eq!((report.stopped, report.loaded, report.listed), (1, 0, 0));
+    assert_eq!(
+        (fake.lists.get(), rig.ledger.calls.borrow().len(), rig.loads.calls.borrow().len()),
+        (0, 0, 0)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_stop_during_a_load_lets_it_and_its_ledger_row_finish_and_the_next_object_never_starts() -> TestResult {
+    let rig = rig()?;
+    let configured = settings(&rig, vec![source("main", "acme")]);
+    let fake = two_objects();
+    let report = round_stopping(&rig, &configured, &fake, &Cell::new(false), true);
+    assert_eq!((report.loaded, report.stopped, report.listed), (1, 1, TWO));
+    assert_eq!(rig.loads.calls.borrow().len(), 1);
+    assert_eq!(fake.requested.borrow().clone(), vec!["p/a.csv".to_owned()]);
+    let rows = rig.ledger.rows.borrow();
+    assert_eq!(
+        rows.keys().filter_map(|identity| identity.get(KEY_FIELD)).collect::<Vec<_>>(),
+        vec!["p/a.csv"]
+    );
+    assert!(rows
+        .values()
+        .all(|digest| !digest.starts_with(TRANSIENT_PREFIX) && !digest.starts_with(REFUSED_PREFIX)));
+    Ok(())
+}
+
+
+#[test]
+fn a_stop_after_the_first_source_leaves_the_second_unstarted_and_the_next_round_loads_the_rest() -> TestResult {
+    let rig = rig()?;
+    let configured = settings(&rig, vec![source("main", "acme"), source("other", "globex")]);
+    let fake = with_objects(&[("p/a.csv", "e", ok(january("acct-a").as_bytes()))], None);
+    let report = round_stopping(&rig, &configured, &fake, &Cell::new(false), true);
+    assert_eq!((report.loaded, report.stopped, fake.lists.get()), (1, 1, 1));
+    let resumed = round_stopping(&rig, &configured, &fake, &Cell::new(false), false);
+    assert_eq!((resumed.loaded, resumed.already_loaded, resumed.stopped), (1, 1, 0));
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_load_writes_no_loaded_row_in_the_ledger() -> TestResult {
+    let rig = rig()?;
+    let configured = settings(&rig, vec![source("main", "acme")]);
+    let fake = two_objects();
+    [LoadMode::Fail, LoadMode::Partial].into_iter().try_for_each(|mode| -> TestResult {
+        rig.loads.mode.set(mode);
+        let report = round(&rig, &configured, &fake, &Limits::default());
+        assert_eq!(report.loaded, 0);
+        assert!(rig.ledger.rows.borrow().values().all(|digest| digest.starts_with(TRANSIENT_PREFIX)));
+        Ok(())
+    })
 }

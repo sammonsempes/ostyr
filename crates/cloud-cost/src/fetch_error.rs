@@ -68,6 +68,7 @@ pub enum Refusal {
     Transport(HttpClass),
     Load(Option<InsertClass>),
     Ledger,
+    LedgerUnknown,
 }
 
 

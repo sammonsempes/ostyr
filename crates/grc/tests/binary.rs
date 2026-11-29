@@ -247,8 +247,8 @@ async fn a_stop_and_a_hangup_queued_during_the_first_round_wait_for_it_then_exit
     let mut running = start_child(&site.settings_file)?;
     tokio::task::block_in_place(|| hold.arrived.recv_timeout(LINE_GUARD))?;
     signal(&running, "-HUP")?;
-    signal(&running, "-TERM")?;
     tokio::task::block_in_place(|| wait_for(&mut running, "reload requested"))?;
+    signal(&running, "-TERM")?;
     tokio::task::block_in_place(|| wait_for(&mut running, "stop requested"))?;
     signal(&running, "-INT")?;
     tokio::task::block_in_place(|| wait_for(&mut running, "another stop signal ignored"))?;

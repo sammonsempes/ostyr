@@ -1595,6 +1595,17 @@ pub async fn get_grc(client: &ApiClient, source: IpAddr, token: &SecretString, i
 }
 
 
+/// The CSV export of a stored report: the id is rebuilt from the number, the answer is the API's bytes under the shared body cap.
+pub async fn get_grc_csv(client: &ApiClient, source: IpAddr, token: &SecretString, id: &str) -> Result<(i64, Vec<u8>), ApiFailure> {
+    match parse_report_id(id) {
+        Some(number) => call(client, source, Method::GET, &format!("grc/reports/{number}/csv"), Some(token), None)
+            .await
+            .map(|bytes| (number, bytes)),
+        None => Err(ApiFailure::NotFound),
+    }
+}
+
+
 pub async fn get_attack(client: &ApiClient, source: IpAddr, token: &SecretString, id: &str) -> Result<AttackReportView, ApiFailure> {
     match parse_report_id(id) {
         Some(number) => {

@@ -203,7 +203,7 @@ pub fn first_offence(rules: &[RawRule], judge: fn(&RawRule) -> Result<Option<Off
 
 
 /// The rules of one namespace pass only if the review is complete and error free and every rule is read-only; the first offence is named.
-pub fn check_status(namespace: &str, status: &RulesStatus) -> Result<(), RbacError> {
+fn check_status(namespace: &str, status: &RulesStatus) -> Result<(), RbacError> {
     if status.incomplete.unwrap_or(false) {
         Err(RbacError::Unverifiable {
             namespace: namespace.to_owned(),

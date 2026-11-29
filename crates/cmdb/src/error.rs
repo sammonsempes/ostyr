@@ -118,3 +118,27 @@ pub enum StoreError {
     #[error("still conflicting after {attempts} attempts")]
     RetriesExhausted { attempts: usize },
 }
+
+
+/// Why a request body was refused: fixed texts, never the body.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum RequestError {
+    #[error("the body is not a valid observation")]
+    Malformed,
+    #[error("an observation needs at least one key")]
+    NoKey,
+    #[error("an observation carries more keys than there are key kinds")]
+    TooManyKeys,
+    #[error("a key kind is given twice")]
+    DuplicateKey,
+    #[error("an attribute name is given twice")]
+    DuplicateAttribute,
+    #[error("an observation carries more attributes than the cap")]
+    TooManyAttributes,
+    #[error("`cloud_id` belongs to the connectors and is not accepted here")]
+    CloudId,
+    #[error("`mac` is not accepted here until one canonical form applies at every writer")]
+    Mac,
+    #[error("{0}")]
+    Refused(#[from] CmdbError),
+}

@@ -82,12 +82,12 @@ pub const BASE_START_ONLY: [&str; 9] = [
 pub const TLS_START_ONLY: [&str; 2] = [SETTING_TLS_CERTIFICATE, SETTING_TLS_KEY];
 
 
-/// The start-only entries: the settings read at start, the file `tenant` while the status page is served (the page tenant was checked against it), and the TLS settings while traces are served.
+/// The start-only entries: the settings read at start, the file `tenant` while the status page, traces or commands are served (the page tenant was checked against it, and the traces reload engines audit under the start tenant), and the TLS settings while traces are served.
 pub fn start_only_keys(page_selected: bool, traces_selected: bool, commands_selected: bool) -> Vec<&'static str> {
     BASE_START_ONLY
         .iter()
         .copied()
-        .chain((page_selected || commands_selected).then_some(TENANT_START_ONLY))
+        .chain((page_selected || traces_selected || commands_selected).then_some(TENANT_START_ONLY))
         .chain(traces_selected.then_some(TLS_START_ONLY).into_iter().flatten())
         .collect()
 }

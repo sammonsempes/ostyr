@@ -5,6 +5,7 @@ use k8s_rbac::error::RbacError;
 use k8s_rbac::limits::namespace_list_cap;
 pub use k8s_rbac::limits::{MAX_ENTRIES, MAX_RULES, MAX_SHOWN, NAMESPACE_BYTES_EACH, REVIEW_MAX_BYTES};
 use k8s_rbac::namespaces::judge_namespace_list;
+use k8s_rbac::probe::{judge_probe_answer, probe_body, Probe, PROBES};
 pub use k8s_rbac::review::rules_body;
 use k8s_rbac::review::{access_review_body, allowed_of};
 use k8s_rbac::rules::judge_rules_status;
@@ -108,7 +109,17 @@ pub fn check_rules(session: &mut Session, max_namespaces: usize) -> Result<(), F
 }
 
 
-/// The list rights first (`MissingRead`), then the rules review of every namespace; nothing is listed before both pass.
+/// One deny-probe: `allowed: true` is `WritableCredential`; same session, deadline and byte budget as every other review.
+pub fn deny_probe(session: &mut Session, probe: &Probe) -> Result<(), FetchError> {
+    let reply = post_reply(session, REVIEW_PATH, &probe_body(probe), REVIEW_MAX_BYTES)?;
+    match reply.status {
+        STATUS_OK | STATUS_CREATED => judge_probe_answer(probe, &reply.body).map_err(fetch_error_of),
+        status => Err(FetchError::Status { status }),
+    }
+}
+
+
+/// The list rights first (`MissingRead`), then the rules review of every namespace, then the deny-probes; nothing is listed before all pass.
 pub fn check_read_only(session: &mut Session, max_namespaces: usize) -> Result<(), FetchError> {
     read_permissions().iter().try_for_each(|permission| {
         if is_allowed(session, permission)? {
@@ -117,5 +128,6 @@ pub fn check_read_only(session: &mut Session, max_namespaces: usize) -> Result<(
             Err(FetchError::MissingRead { resource: permission.name })
         }
     })?;
-    check_rules(session, max_namespaces)
+    check_rules(session, max_namespaces)?;
+    PROBES.iter().try_for_each(|probe| deny_probe(session, probe))
 }

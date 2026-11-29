@@ -4,6 +4,7 @@ pub mod claims;
 pub mod cli;
 pub mod codec;
 pub mod error;
+pub mod frame;
 pub mod keys;
 pub mod model;
 pub mod replay;

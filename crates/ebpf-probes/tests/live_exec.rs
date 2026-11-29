@@ -185,7 +185,7 @@ fn the_shared_drain_reports_each_probe_by_name() -> Result<(), Box<dyn Error>> {
     let child = run_true_as_nobody()?;
     let drains = drain_probes(&mut probe, MAX_DRAIN_PER_POLL);
     let names: Vec<&str> = drains.iter().map(|entry| entry.name).collect();
-    assert_eq!(names, [EXEC_PROBE.name, FILE_PROBE.name]);
+    assert_eq!(names, [EXEC_PROBE.name, FILE_PROBE.name], "unavailable probes: {:?}", probe.unavailable);
     let found = drains
         .iter()
         .any(|entry| matches!(&entry.drained, ProbeDrained::Exec(drained) if drained.records.iter().any(|record| record.pid == child)));
@@ -205,7 +205,7 @@ fn a_refused_file_program_leaves_exec_running_and_is_named() -> Result<(), Box<d
         ..FILE_PROBE
     };
     let mut probe = prepare_probes_from_bytes(&bytes, &[EXEC_PROBE, FILE_PROBE, refused])?;
-    assert_eq!(probe.unavailable.len(), 1);
+    assert_eq!(probe.unavailable.len(), 1, "unavailable probes: {:?}", probe.unavailable);
     let lost = probe.unavailable.first().ok_or("no unavailable probe")?;
     assert_eq!(lost.probe, REFUSED_FILE_PROBE);
     assert!(lost.to_string().contains(REFUSED_FILE_PROBE), "{lost}");

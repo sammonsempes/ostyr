@@ -240,6 +240,17 @@ fn commit_records(store: &PgStore, tenant: &str, records: &[AlertRecord]) -> Res
 }
 
 
+/// True when the kept connection is usable, so a commit needs no reconnect (and no migration).
+pub fn has_open_link(store: &PgStore) -> bool {
+    store
+        .link
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|client| !client.is_closed())
+}
+
+
 pub fn pg_commit(store: &AlertStore, tenant: &str, records: &[AlertRecord]) -> Result<usize, SinkError> {
     match store {
         AlertStore::Postgres(inner) => commit_pg(inner, tenant, records),

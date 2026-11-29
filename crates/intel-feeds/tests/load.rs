@@ -6,7 +6,9 @@ mod types;
 
 use intel_feeds::config::{validate_clickhouse, ClickhouseConfig, ClickhouseError};
 use intel_feeds::limits::{MAX_ROWS_PER_BATCH, MAX_TIMEOUT_MS, MAX_USER_BYTES};
-use intel_feeds::load::{agent_for, load_iocs, post, schema_statements, summarise, BatchFailure, LoadError, LoadOutcome};
+use intel_feeds::load::{
+    agent_for, load_iocs, migrate_legacy, post, prepare_statements, schema_statements, summarise, table_exists, BatchFailure, LoadError, LoadOutcome,
+};
 use intel_feeds::model::{Ioc, IocType, Source, Tags, Tlp};
 use intel_feeds::store::{insert_plan, settings_for};
 use siem_ingest::clickhouse::MAX_CA_BYTES;
@@ -14,14 +16,14 @@ use siem_ingest::error::InsertClass;
 use socket2::{Domain, Socket, Type};
 use std::cell::Cell;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, ErrorKind, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
-use stub::{serve, stall};
+use stub::{serve, serve_bodies, stall};
 use tempfile::{tempdir, TempDir};
 use time::macros::datetime;
 use time::OffsetDateTime;
@@ -41,7 +43,10 @@ const OK: &str = "200 OK";
 const SERVER_ERROR: &str = "500 Internal Server Error";
 
 
-const SCHEMA_REQUESTS: usize = 5;
+const SCHEMA_REQUESTS: usize = 3;
+
+
+const PREPARE_REQUESTS: usize = 4;
 
 
 const STALL_TIMEOUT_MS: u64 = 100;
@@ -65,7 +70,7 @@ const TWO: usize = 2;
 const DICTIONARY_PORT: u16 = 9440;
 
 
-const DICTIONARY_INDEX: usize = 4;
+const DICTIONARY_INDEX: usize = 2;
 
 
 const CONFIDENCE: u8 = 70;
@@ -162,11 +167,7 @@ fn schema_then_batches_in_order_with_the_key_in_a_header_only() -> TestResult {
     let seen = joined(server)?;
     let first = seen.first().ok_or("no request")?;
     assert!(first.contains("CREATE DATABASE IF NOT EXISTS `ostyr`"));
-    assert!(seen.get(1).ok_or("no table")?.contains("CREATE TABLE IF NOT EXISTS `ostyr`.`iocs`"));
-    assert!(seen
-        .get(TWO)
-        .ok_or("no alter")?
-        .contains("ALTER TABLE `ostyr`.`iocs` ADD COLUMN IF NOT EXISTS `tlp`"));
+    assert!(seen.get(1).ok_or("no table")?.contains("CREATE TABLE IF NOT EXISTS `ostyr`.`iocs_v2`"));
     assert!(seen
         .get(DICTIONARY_INDEX)
         .ok_or("no dictionary")?
@@ -479,6 +480,264 @@ fn schema_statements_are_idempotent_and_post_without_a_statement_sends_the_body(
     let server = serve(rig.listener.try_clone()?, vec![OK]);
     assert_eq!(post(&agent, &rig.config, PASSWORD, None, "SELECT 1".to_owned(), ONE_HOUR), None);
     assert!(joined(server)?.first().is_some_and(|request| request.ends_with("SELECT 1")));
+    Ok(())
+}
+
+
+fn replies(first: &'static str, statuses: &[&'static str]) -> Vec<(&'static str, Vec<u8>)> {
+    std::iter::once((OK, first.as_bytes().to_vec()))
+        .chain(statuses.iter().map(|status| (*status, Vec::new())))
+        .collect()
+}
+
+
+fn answers(exists: &'static str, statuses: &[&'static str], counts: [&'static str; COUNT_REPLIES]) -> Vec<(&'static str, Vec<u8>)> {
+    let mut all = vec![(OK, exists.as_bytes().to_vec())];
+    let mut bodies = statuses.iter().map(|status| (*status, Vec::new())).collect::<Vec<_>>();
+    if let Some(slot) = bodies.get_mut(PREPARE_REQUESTS + THREE) {
+        *slot = (slot.0, counts[0].as_bytes().to_vec());
+    }
+    if let Some(slot) = bodies.get_mut(PREPARE_REQUESTS + THREE + 1) {
+        *slot = (slot.0, counts[1].as_bytes().to_vec());
+    }
+    all.extend(bodies);
+    all
+}
+
+
+fn request_ends_with(seen: &[String], index: usize, text: &str) -> bool {
+    seen.get(index).is_some_and(|request| request.ends_with(text))
+}
+
+
+fn request_has(seen: &[String], index: usize, parts: &[&str]) -> bool {
+    seen.get(index).is_some_and(|request| parts.iter().all(|part| request.contains(part)))
+}
+
+
+const FRESH_REQUESTS: usize = 11;
+
+
+const COUNT_REPLIES: usize = 2;
+
+
+const LEGACY_ROWS: u64 = 7;
+
+
+const ROW_COUNT: &str = "7\n";
+
+
+#[test]
+fn the_start_step_copies_through_a_staging_table_and_renames_it_last() -> TestResult {
+    let rig = rig(LONG_TIMEOUT_MS)?;
+    let statements = prepare_statements(&rig.config)?;
+    assert_eq!(statements.len(), PREPARE_REQUESTS);
+    let expected = [
+        "CREATE DATABASE IF NOT EXISTS `ostyr`",
+        "CREATE TABLE IF NOT EXISTS `ostyr`.`iocs` (",
+        "ALTER TABLE `ostyr`.`iocs` ADD COLUMN IF NOT EXISTS `tlp`",
+        "ALTER TABLE `ostyr`.`iocs` ADD COLUMN IF NOT EXISTS `checked`",
+    ];
+    assert!(statements.iter().zip(expected).all(|(statement, prefix)| statement.starts_with(prefix)));
+    assert!(statements
+        .iter()
+        .all(|text| !text.contains("iocs_v2") && !text.contains("DROP") && !text.contains("INSERT")));
+    assert!(!schema_statements(&rig.config)?.iter().any(|text| text.starts_with("INSERT")));
+    let server = serve_bodies(
+        rig.listener.try_clone()?,
+        answers("0\n", &[OK; FRESH_REQUESTS - 1], [ROW_COUNT, ROW_COUNT]),
+    );
+    migrate_legacy(&rig.config, NOW, &idle)?;
+    let seen = joined(server)?;
+    assert_eq!(seen.len(), FRESH_REQUESTS);
+    assert!(request_has(&seen, 0, &["EXISTS", "iocs_v2"]) && !request_has(&seen, 0, &["staging"]));
+    assert!(seen
+        .iter()
+        .skip(1)
+        .zip(statements.iter())
+        .all(|(request, statement)| request.ends_with(statement.as_str())));
+    assert!(request_ends_with(
+        &seen,
+        PREPARE_REQUESTS + 1,
+        "DROP TABLE IF EXISTS `ostyr`.`iocs_v2_staging`"
+    ));
+    assert!(request_has(
+        &seen,
+        PREPARE_REQUESTS + TWO,
+        &["CREATE TABLE IF NOT EXISTS `ostyr`.`iocs_v2_staging` ("]
+    ));
+    let copy = seen.get(PREPARE_REQUESTS + THREE).ok_or("no copy")?;
+    assert!(copy.contains("INSERT INTO `ostyr`.`iocs_v2_staging`") && copy.contains("concat('legacy:', `feed`)"));
+    assert!(copy.contains("FROM `ostyr`.`iocs` FINAL") && copy.contains("toDateTime(1793707200)") && !copy.contains("now()"));
+    assert!(request_has(&seen, PREPARE_REQUESTS + THREE + 1, &["count", "iocs", "1793707200"]));
+    assert!(request_has(
+        &seen,
+        PREPARE_REQUESTS + THREE + TWO,
+        &["count", "iocs_v2_staging", "1793707200"]
+    ));
+    assert!(request_ends_with(
+        &seen,
+        FRESH_REQUESTS - 1,
+        "RENAME TABLE `ostyr`.`iocs_v2_staging` TO `ostyr`.`iocs_v2`"
+    ));
+    assert!(seen.iter().take(FRESH_REQUESTS - 1).all(|request| !request.contains("RENAME")));
+    assert!(seen
+        .iter()
+        .all(|request| !request.contains("CREATE TABLE IF NOT EXISTS `ostyr`.`iocs_v2` (")));
+    Ok(())
+}
+
+
+#[test]
+fn a_start_that_finds_the_per_feed_table_copies_nothing() -> TestResult {
+    let rig = rig(LONG_TIMEOUT_MS)?;
+    let server = serve_bodies(rig.listener.try_clone()?, replies("1\n", &[OK; PREPARE_REQUESTS]));
+    migrate_legacy(&rig.config, NOW, &idle)?;
+    let seen = joined(server)?;
+    assert_eq!(seen.len(), PREPARE_REQUESTS + 1);
+    assert!(seen
+        .iter()
+        .all(|request| !request.contains("INSERT") && !request.contains("DROP") && !request.contains("staging")));
+    Ok(())
+}
+
+
+#[test]
+fn a_copy_failing_after_the_staging_table_is_created_is_redone_by_the_next_start() -> TestResult {
+    let rig = rig(LONG_TIMEOUT_MS)?;
+    let mut statuses = vec![OK; PREPARE_REQUESTS + TWO];
+    statuses.push(SERVER_ERROR);
+    let first = serve_bodies(rig.listener.try_clone()?, replies("0\n", &statuses));
+    assert!(matches!(migrate_legacy(&rig.config, NOW, &idle), Err(LoadError::Schema(_))));
+    let seen = joined(first)?;
+    assert_eq!(seen.len(), PREPARE_REQUESTS + THREE + 1);
+    assert!(seen
+        .iter()
+        .all(|request| !request.contains("RENAME") && !request.ends_with("DROP TABLE IF EXISTS `ostyr`.`iocs_v2`")));
+    let second = serve_bodies(
+        rig.listener.try_clone()?,
+        answers("0\n", &[OK; FRESH_REQUESTS - 1], [ROW_COUNT, ROW_COUNT]),
+    );
+    migrate_legacy(&rig.config, NOW, &idle)?;
+    let again = joined(second)?;
+    assert_eq!(again.len(), FRESH_REQUESTS);
+    assert!(request_ends_with(
+        &again,
+        PREPARE_REQUESTS + 1,
+        "DROP TABLE IF EXISTS `ostyr`.`iocs_v2_staging`"
+    ));
+    assert!(request_ends_with(&again, FRESH_REQUESTS - 1, "TO `ostyr`.`iocs_v2`"));
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_staging_drop_stops_the_start_by_name_before_anything_is_created() -> TestResult {
+    let rig = rig(LONG_TIMEOUT_MS)?;
+    let mut statuses = vec![OK; PREPARE_REQUESTS];
+    statuses.push(SERVER_ERROR);
+    let server = serve_bodies(rig.listener.try_clone()?, replies("0\n", &statuses));
+    let refused = migrate_legacy(&rig.config, NOW, &idle);
+    assert!(matches!(refused, Err(LoadError::StagingDrop(InsertClass::Unavailable))));
+    assert_eq!(joined(server)?.len(), PREPARE_REQUESTS + TWO);
+    Ok(())
+}
+
+
+#[test]
+fn a_count_mismatch_stops_the_start_by_name_and_nothing_is_renamed() -> TestResult {
+    let rig = rig(LONG_TIMEOUT_MS)?;
+    let server = serve_bodies(rig.listener.try_clone()?, answers("0\n", &[OK; FRESH_REQUESTS - TWO], ["7\n", "6\n"]));
+    let refused = migrate_legacy(&rig.config, NOW, &idle);
+    assert!(matches!(refused, Err(LoadError::CopyMismatch { legacy, staging }) if legacy == LEGACY_ROWS && staging == LEGACY_ROWS - 1));
+    let seen = joined(server)?;
+    assert_eq!(seen.len(), FRESH_REQUESTS - 1);
+    assert!(seen.iter().all(|request| !request.contains("RENAME")));
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_rename_and_an_unreadable_count_are_named() -> TestResult {
+    let rig = rig(LONG_TIMEOUT_MS)?;
+    let mut statuses = vec![OK; FRESH_REQUESTS - TWO];
+    statuses.push(SERVER_ERROR);
+    let server = serve_bodies(rig.listener.try_clone()?, answers("0\n", &statuses, [ROW_COUNT, ROW_COUNT]));
+    assert!(matches!(
+        migrate_legacy(&rig.config, NOW, &idle),
+        Err(LoadError::RenameRefused(InsertClass::Unavailable))
+    ));
+    joined(server)?;
+    let garbled = serve_bodies(
+        rig.listener.try_clone()?,
+        answers("0\n", &[OK; FRESH_REQUESTS - THREE], ["seven\n", ROW_COUNT]),
+    );
+    assert!(matches!(migrate_legacy(&rig.config, NOW, &idle), Err(LoadError::CountReply)));
+    joined(garbled)?;
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_preparation_stops_before_any_copy_and_a_bad_setting_before_any_request() -> TestResult {
+    let rig = rig(LONG_TIMEOUT_MS)?;
+    let server = serve_bodies(rig.listener.try_clone()?, replies("0\n", &[SERVER_ERROR]));
+    assert!(matches!(migrate_legacy(&rig.config, NOW, &idle), Err(LoadError::Schema(_))));
+    assert_eq!(joined(server)?.len(), TWO);
+    let bad = ClickhouseConfig {
+        table: "a;b".to_owned(),
+        ..rig.config.clone()
+    };
+    assert!(matches!(migrate_legacy(&bad, NOW, &idle), Err(LoadError::Settings(_))));
+    assert!(prepare_statements(&bad).is_err());
+    let missing = ClickhouseConfig {
+        password_file: rig.dir.path().join("absent"),
+        ..rig.config.clone()
+    };
+    assert!(matches!(migrate_legacy(&missing, NOW, &idle), Err(LoadError::Password(_))));
+    assert!(untouched(&rig.listener)?);
+    Ok(())
+}
+
+
+#[test]
+fn the_existence_read_refuses_what_is_not_a_clear_answer() -> TestResult {
+    let rig = rig(LONG_TIMEOUT_MS)?;
+    let agent = agent_for(&rig.config)?;
+    let read = |reply: (&'static str, Vec<u8>)| -> Result<Result<bool, LoadError>, Box<dyn std::error::Error>> {
+        let listener = rig.listener.try_clone()?;
+        let server = serve_bodies(listener, vec![reply]);
+        let answer = table_exists(&agent, &rig.config, PASSWORD, ONE_HOUR);
+        joined(server)?;
+        Ok(answer)
+    };
+    assert!(matches!(read((OK, b"1\n".to_vec()))?, Ok(true)));
+    assert!(matches!(read((OK, b"0\n".to_vec()))?, Ok(false)));
+    assert!(matches!(read((OK, b"2\n".to_vec()))?, Err(LoadError::ExistsReply)));
+    assert!(matches!(read((OK, Vec::new()))?, Err(LoadError::ExistsReply)));
+    assert!(matches!(
+        read((OK, NOT_UTF8.to_vec()))?,
+        Err(LoadError::AnswerRead(ErrorKind::InvalidData))
+    ));
+    assert!(matches!(read((SERVER_ERROR, b"1\n".to_vec()))?, Err(LoadError::Schema(_))));
+    assert!(matches!(
+        table_exists(&agent, &rig.config, PASSWORD, Duration::ZERO),
+        Err(LoadError::Schema(InsertClass::Timeout))
+    ));
+    let (_free, port) = closed_socket()?;
+    let closed = ClickhouseConfig {
+        url: format!("http://127.0.0.1:{port}"),
+        ..rig.config.clone()
+    };
+    assert!(matches!(
+        table_exists(&agent, &closed, PASSWORD, ONE_HOUR),
+        Err(LoadError::Schema(InsertClass::Unavailable))
+    ));
+    let bad = ClickhouseConfig {
+        table: "a;b".to_owned(),
+        ..rig.config.clone()
+    };
+    assert!(matches!(table_exists(&agent, &bad, PASSWORD, ONE_HOUR), Err(LoadError::Statement(_))));
     Ok(())
 }
 

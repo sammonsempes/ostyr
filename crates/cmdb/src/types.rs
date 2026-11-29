@@ -1,6 +1,8 @@
 use crate::error::StoreError;
-use crate::model::{Attribute, IdentityKey};
-use crate::stored::{AssetDetail, AssetPage, SummaryList};
+use crate::model::{Attribute, IdentityKey, Observation};
+use crate::stored::{AssetDetail, AssetPage, ObservedAsset, SummaryList};
+use core_audit::error::AuditError;
+use core_audit::model::NewEntry;
 use core_pg::error::PgError;
 use core_pg::scope::TenantScope;
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,3 +58,18 @@ pub type SummaryListFn = Arc<dyn Fn(TenantScope, AssetPage) -> ApiFuture<Summary
 
 
 pub type DetailGetFn = Arc<dyn Fn(TenantScope, String) -> ApiFuture<Option<AssetDetail>> + Send + Sync>;
+
+
+pub type ObserveFn = Arc<dyn Fn(TenantScope, Observation) -> ApiFuture<ObservedAsset> + Send + Sync>;
+
+
+/// What bounds one reconcile: the read phase deadline, if any, and whether a retry after a conflict may start.
+#[derive(Clone, Copy)]
+pub struct AttemptBound<'a> {
+    pub read_deadline: Option<std::time::Duration>,
+    pub may_retry: &'a (dyn Fn() -> bool + Sync),
+}
+
+
+/// Appends one record to the module audit log; injected so a test can make the append fail.
+pub type AuditAppendFn<'a> = &'a (dyn Fn(NewEntry) -> Result<(), AuditError> + Sync);

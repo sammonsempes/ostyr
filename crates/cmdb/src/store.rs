@@ -4,13 +4,14 @@ use crate::model::{
     Stored,
 };
 use crate::reconcile::{check_observation, reconcile, RESERVED_ATTRIBUTE_PREFIX};
-use crate::types::{Executor, Row, TruthMap, VersionMap};
+use crate::types::{AttemptBound, Executor, Row, TruthMap, VersionMap};
 use core_pg::error::PgError;
 use core_pg::migrate::Migration;
 use core_pg::scope::TenantScope;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 
 pub const ASSETS_TABLE: &str = "cmdb_assets";
@@ -462,6 +463,51 @@ pub fn without_duplicates(outcome: Outcome, duplicates: &[DuplicateConflict]) ->
 }
 
 
+/// The read phase ran out of time: nothing was written, so it is the statement timeout, never the unknown outcome of a `ClientDeadline`.
+pub fn read_cut(deadline: Duration) -> StoreError {
+    StoreError::Pg(PgError::StatementTimeout { seconds: deadline.as_secs() })
+}
+
+
+/// A read statement the client stopped waiting for wrote nothing either: it is reported as a statement timeout so only an apply can be unknown.
+pub fn read_failure(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Pg(PgError::ClientDeadline { seconds }) => StoreError::Pg(PgError::StatementTimeout { seconds }),
+        other => other,
+    }
+}
+
+
+/// One attempt: the load and reconcile phase runs under `read_deadline` when there is one (nothing is written if it elapses), then one apply.
+pub async fn attempt_split(
+    read_exec: Executor<'_, '_>,
+    apply_exec: Executor<'_, '_>,
+    scope: &TenantScope,
+    observation: &Observation,
+    truth: &TruthMap,
+    limits: &Limits,
+    read_deadline: Option<Duration>,
+) -> Result<Stored, StoreError> {
+    check_observation(observation)?;
+    let loading = load_assets(read_exec, scope, limits);
+    let snapshot = match read_deadline {
+        None => loading.await?,
+        Some(deadline) => tokio::time::timeout(deadline, loading)
+            .await
+            .map_err(|_elapsed| read_cut(deadline))?
+            .map_err(read_failure)?,
+    };
+    let outcome = reconcile(&snapshot.assets, observation, truth)?;
+    check_one_conflict_per_triple(&outcome)?;
+    let applied = apply_outcome(apply_exec, scope, &snapshot, &outcome, limits).await?;
+    Ok(Stored {
+        outcome: without_duplicates(without_refused(outcome, &applied.refused), &applied.duplicates),
+        refused_conflicts: applied.refused,
+        duplicate_conflicts: applied.duplicates,
+    })
+}
+
+
 pub async fn attempt(
     exec: Executor<'_, '_>,
     scope: &TenantScope,
@@ -469,16 +515,34 @@ pub async fn attempt(
     truth: &TruthMap,
     limits: &Limits,
 ) -> Result<Stored, StoreError> {
-    check_observation(observation)?;
-    let snapshot = load_assets(exec, scope, limits).await?;
-    let outcome = reconcile(&snapshot.assets, observation, truth)?;
-    check_one_conflict_per_triple(&outcome)?;
-    let applied = apply_outcome(exec, scope, &snapshot, &outcome, limits).await?;
-    Ok(Stored {
-        outcome: without_duplicates(without_refused(outcome, &applied.refused), &applied.duplicates),
-        refused_conflicts: applied.refused,
-        duplicate_conflicts: applied.duplicates,
-    })
+    attempt_split(exec, exec, scope, observation, truth, limits, None).await
+}
+
+
+/// A version conflict reloads and retries up to `limits.max_attempts` times; the first attempt always runs, a later one only while `may_retry` holds.
+pub async fn reconcile_split(
+    read_exec: Executor<'_, '_>,
+    apply_exec: Executor<'_, '_>,
+    scope: &TenantScope,
+    observation: &Observation,
+    truth: &TruthMap,
+    limits: &Limits,
+    bound: AttemptBound<'_>,
+) -> Result<Stored, StoreError> {
+    let mut attempts = 0;
+    let mut result = Err(StoreError::VersionConflict);
+    while matches!(result, Err(StoreError::VersionConflict))
+        && attempts < ATTEMPT_CEILING
+        && attempts < limits.max_attempts
+        && (attempts == 0 || (bound.may_retry)())
+    {
+        attempts += 1;
+        result = attempt_split(read_exec, apply_exec, scope, observation, truth, limits, bound.read_deadline).await;
+    }
+    match result {
+        Err(StoreError::VersionConflict) => Err(StoreError::RetriesExhausted { attempts }),
+        other => other,
+    }
 }
 
 
@@ -490,14 +554,9 @@ pub async fn reconcile_stored(
     truth: &TruthMap,
     limits: &Limits,
 ) -> Result<Stored, StoreError> {
-    let mut attempts = 0;
-    let mut result = Err(StoreError::VersionConflict);
-    while matches!(result, Err(StoreError::VersionConflict)) && attempts < ATTEMPT_CEILING && attempts < limits.max_attempts {
-        attempts += 1;
-        result = attempt(exec, scope, observation, truth, limits).await;
-    }
-    match result {
-        Err(StoreError::VersionConflict) => Err(StoreError::RetriesExhausted { attempts }),
-        other => other,
-    }
+    let unbounded = AttemptBound {
+        read_deadline: None,
+        may_retry: &|| true,
+    };
+    reconcile_split(exec, exec, scope, observation, truth, limits, unbounded).await
 }

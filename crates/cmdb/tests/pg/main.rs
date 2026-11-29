@@ -1,8 +1,9 @@
 use alerts::backend::{lease, MAX_CONNECTIONS};
 use alerts::error::StoreError as LeaseError;
-use cmdb::backend::pg_backend;
+use cmdb::backend::{pg_backend, pg_observe};
 use cmdb::error::StoreError;
-use cmdb::model::Limits;
+use cmdb::model::{AssetKind, IdentityKey, Limits, Observation};
+use cmdb::observe::{API_APPLY_DEADLINE, API_CONNECT_DEADLINE};
 use cmdb::pg::{pg_executor, pg_rows};
 use cmdb::store::load_assets;
 use cmdb::stored::AssetPage;
@@ -11,7 +12,7 @@ use core_config::reload::{ReloadContext, ReloadEngine};
 use core_pg::connect::connect;
 use core_pg::error::PgError;
 use core_pg::scope::tenant_scope;
-use core_pg::settings::{open_settings, parse_settings, PgSettings};
+use core_pg::settings::{open_settings, parse_settings, PgSettings, DEFAULT_STATEMENT_TIMEOUT_SECS};
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
 use pg_fake::types::Handler;
@@ -130,6 +131,9 @@ const PAGE_SIZE: usize = 10;
 const BACKEND_STATEMENTS: usize = 4;
 
 
+const MILLIS: u64 = 1_000;
+
+
 pub struct Served {
     pub engine: Arc<ReloadEngine<PgSettings>>,
     pub fake: Fake,
@@ -155,14 +159,23 @@ pub fn asset_handler() -> Handler {
 pub async fn served(handler: Handler) -> Result<Served, Box<dyn Error>> {
     let pki = make_pki(SanType::IpAddress(loopback()))?;
     let fake = fake::start(Mode::Tls(pki.server), "p", handler).await?;
+    let engine_dir = engine_for(fake.port, &pki.ca_pem, "").await?;
+    Ok(Served {
+        engine: engine_dir.0,
+        fake,
+        _dir: engine_dir.1,
+    })
+}
+
+
+pub async fn engine_for(port: u16, ca_pem: &str, extra: &str) -> Result<(Arc<ReloadEngine<PgSettings>>, TempDir), Box<dyn Error>> {
     let dir = tempdir()?;
     let password_file = dir.path().join("pg.pass");
     let ca_file = dir.path().join("ca.pem");
     write_secret(&password_file, "p")?;
-    std::fs::write(&ca_file, &pki.ca_pem)?;
+    std::fs::write(&ca_file, ca_pem)?;
     let settings_text = format!(
-        "host: 127.0.0.1\nport: {}\ndatabase: ostyr\nuser: ostyr\npassword_file: {}\nca_file: {}\n",
-        fake.port,
+        "host: 127.0.0.1\nport: {port}\ndatabase: ostyr\nuser: ostyr\npassword_file: {}\nca_file: {}\n{extra}",
         password_file.display(),
         ca_file.display()
     );
@@ -177,7 +190,7 @@ pub async fn served(handler: Handler) -> Result<Served, Box<dyn Error>> {
         request_id: "test".to_owned(),
     };
     let engine = Arc::new(open_settings(settings_file, Box::new(move |entry| append(&log, entry)), context)?);
-    Ok(Served { engine, fake, _dir: dir })
+    Ok((engine, dir))
 }
 
 
@@ -246,4 +259,81 @@ fn write_secret(path: impl AsRef<std::path::Path>, content: impl AsRef<[u8]>) ->
 #[cfg(not(unix))]
 fn write_secret(path: impl AsRef<std::path::Path>, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     std::fs::write(path.as_ref(), content)
+}
+
+
+pub fn observation_of(serial: &str) -> Observation {
+    Observation {
+        source: "api".to_owned(),
+        kind: AssetKind::Server,
+        keys: [(IdentityKey::SerialNumber, serial.to_owned())].into_iter().collect(),
+        attributes: [("owner".to_owned(), "ann".to_owned())].into_iter().collect(),
+    }
+}
+
+
+pub fn observing_handler() -> Handler {
+    Arc::new(|sql| {
+        if sql.contains("cmdb_tenant_room") {
+            Reply::Rows(vec![["true", "[]", "[]", ""].map(str::to_owned).to_vec()])
+        } else {
+            Reply::Done
+        }
+    })
+}
+
+
+#[tokio::test]
+async fn pg_observe_reads_then_applies_on_one_leased_connection_with_its_own_apply_deadline() -> Result<(), Box<dyn Error>> {
+    let mut served = served(observing_handler()).await?;
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let backend = pg_backend(Arc::clone(&served.engine), Arc::clone(&permits));
+    let scope = tenant_scope("acme")?;
+    let done = (backend.observe)(scope, observation_of("SN-1")).await?;
+    assert_eq!((done.asset.as_str(), done.created), ("serial_number:SN-1", true));
+    assert_eq!(permits.available_permits(), MAX_CONNECTIONS);
+    let statements = drain(&mut served.fake.statements);
+    let bound: Vec<&String> = statements.iter().filter(|entry| entry.starts_with("PARAMS")).collect();
+    assert_eq!(bound.len(), TABLES_READ + 1, "{statements:?}");
+    assert!(bound.iter().all(|entry| entry.starts_with("PARAMS acme|")), "{bound:?}");
+    let read_limit = format!("SET statement_timeout = {}", DEFAULT_STATEMENT_TIMEOUT_SECS * MILLIS);
+    let apply_limit = format!("SET statement_timeout = {}", API_APPLY_DEADLINE.as_millis());
+    let limits: Vec<&String> = statements.iter().filter(|entry| entry.contains("SET statement_timeout")).collect();
+    assert_eq!(limits.len(), TABLES_READ + 1, "{statements:?}");
+    assert!(limits.iter().take(TABLES_READ).all(|entry| entry.contains(&read_limit)), "{limits:?}");
+    assert!(limits.last().is_some_and(|entry| entry.contains(&apply_limit)), "{limits:?}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn pg_observe_on_a_full_pool_is_busy_before_any_connection() -> Result<(), Box<dyn Error>> {
+    let served = served(observing_handler()).await?;
+    let refused = pg_observe(
+        Arc::clone(&served.engine),
+        Arc::new(Semaphore::new(0)),
+        tenant_scope("acme")?,
+        observation_of("SN-1"),
+    )
+    .await;
+    assert!(matches!(refused, Err(StoreError::Lease(LeaseError::Busy))), "{refused:?}");
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_connect_that_never_completes_is_cut_at_the_connect_deadline_and_frees_the_permit() -> Result<(), Box<dyn Error>> {
+    let pki = make_pki(SanType::IpAddress(loopback()))?;
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let (engine, _dir) = engine_for(silent.local_addr()?.port(), &pki.ca_pem, "connect_timeout_secs: 60\n").await?;
+    let permits = Arc::new(Semaphore::new(1));
+    let started = tokio::time::Instant::now();
+    let refused = pg_observe(engine, Arc::clone(&permits), tenant_scope("acme")?, observation_of("SN-1")).await;
+    assert!(
+        matches!(refused, Err(StoreError::Lease(LeaseError::Pg(PgError::ConnectTimeout { .. })))),
+        "{refused:?}"
+    );
+    assert_eq!(started.elapsed(), API_CONNECT_DEADLINE);
+    assert_eq!(permits.available_permits(), 1);
+    Ok(())
 }

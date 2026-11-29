@@ -1,3 +1,4 @@
+use crate::budget::{admit, allowed_rows, give_back, limited_rows, since, Context, SpanBudget};
 use crate::decode::decode_traces;
 use crate::insert::{insert_statement, stream_spans};
 use crate::model::Refusal;
@@ -11,6 +12,7 @@ use metrics_ingest::types::ElapsedFn;
 use siem_ingest::error::InsertClass;
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::Instant;
 use thiserror::Error;
 
 
@@ -39,6 +41,9 @@ pub struct RunReport {
     pub batches_sent: usize,
     pub failed_batch: Option<usize>,
     pub unsent_rows: usize,
+    pub unknown_rows: usize,
+    pub give_back_expired: u64,
+    pub rate_limited: u64,
     pub failure: Option<InsertClass>,
     pub revoked: bool,
 }
@@ -53,6 +58,10 @@ pub fn class_of(error: &SendError) -> Option<InsertClass> {
 }
 
 
+/// Classes where the server certainly stored nothing; `Unavailable` also covers a reset after the body, so it stays unknown with `Timeout`.
+pub const DEFINITE: [InsertClass; 3] = [InsertClass::Rejected, InsertClass::ParseError, InsertClass::Unauthorized];
+
+
 /// Decodes for the authenticated `tenant`, encodes and sends; the settings file is read once for this run.
 pub fn run_insert(
     settings_path: &Path,
@@ -63,7 +72,16 @@ pub fn run_insert(
     elapsed: &ElapsedFn,
 ) -> Result<RunReport, RunError> {
     let traces = load_traces_settings(settings_path)?;
-    run_insert_with(&traces, request, tenant, sampling, now_nanos, elapsed, &|| true)
+    let budget = SpanBudget::default();
+    let origin = Instant::now();
+    let monotonic = || since(origin);
+    let context = Context {
+        sampling,
+        budget: &budget,
+        now_nanos,
+        monotonic: &monotonic,
+    };
+    run_insert_with(&traces, request, tenant, &context, elapsed, &|| true)
 }
 
 
@@ -72,14 +90,17 @@ pub fn run_insert_with(
     traces: &TracesSettings,
     request: &[u8],
     tenant: &str,
-    sampling: &Sampling,
-    now_nanos: u64,
+    context: &Context,
     elapsed: &ElapsedFn,
     admitted: &AdmittedFn,
 ) -> Result<RunReport, RunError> {
+    let now_nanos = context.now_nanos;
     let statement = insert_statement(&traces.database, &traces.table)?;
-    let outcome = decode_traces(request, tenant, &traces.limits, sampling, now_nanos);
+    let outcome = decode_traces(request, tenant, &traces.limits, context.sampling, now_nanos);
     let row_count = outcome.rows.len();
+    let admission = admit(context.budget, &traces.limits, context.monotonic, row_count);
+    let mut rows = outcome.rows;
+    rows.truncate(allowed_rows(&admission));
     let settings = to_metrics_settings(traces);
     let mut link = None;
     let mut planned = 0;
@@ -88,25 +109,40 @@ pub fn run_insert_with(
     let mut failure = None;
     let mut revoked = false;
     let mut unsent_rows = 0;
+    let mut unknown_rows = 0;
     let mut emit = |batch: Batch| {
         planned += 1;
         if failed.is_none() && !admitted() {
             revoked = true;
             failed = Some(sent);
         }
+        let mut attempted_failure = false;
         let delivered = failed.is_none()
             && match link.get_or_insert_with(|| statement_sender(&settings, statement.clone(), elapsed)) {
-                Ok(send) => send(&batch.body).map_err(|error| failure = class_of(&error)).is_ok(),
+                Ok(send) => send(&batch.body)
+                    .map_err(|error| {
+                        failure = class_of(&error);
+                        attempted_failure = !failure.is_some_and(|class| DEFINITE.contains(&class));
+                    })
+                    .is_ok(),
                 Err(_) => false,
             };
         if delivered {
             sent += 1;
         } else {
             unsent_rows += batch.rows;
+            unknown_rows += if attempted_failure { batch.rows } else { 0 };
             failed.get_or_insert(sent);
         }
     };
-    let refused = stream_spans(outcome.rows, &traces.limits, now_nanos, &mut emit)?;
+    let streamed = stream_spans(rows, &traces.limits, now_nanos, &mut emit);
+    let refused_rows = streamed.as_ref().map_or(allowed_rows(&admission), |counts| {
+        usize::try_from(counts.values().sum::<u64>()).unwrap_or(usize::MAX)
+    });
+    let limited = limited_rows(&admission);
+    let returned = refused_rows.saturating_add(unsent_rows.saturating_sub(unknown_rows));
+    let expired = give_back(context.budget, admission, returned);
+    let refused = streamed?;
     link.and_then(Result::err).map_or(Ok(()), |error| Err(RunError::Send(error)))?;
     Ok(RunReport {
         tenant: outcome.tenant,
@@ -119,6 +155,9 @@ pub fn run_insert_with(
         batches_sent: sent,
         failed_batch: failed,
         unsent_rows,
+        unknown_rows,
+        give_back_expired: expired,
+        rate_limited: u64::try_from(limited).unwrap_or(u64::MAX),
         failure,
         revoked,
     })
@@ -142,7 +181,10 @@ pub fn write_report(report: &RunReport, out: &mut dyn Write) -> io::Result<()> {
         .refused
         .iter()
         .try_for_each(|(reason, count)| writeln!(out, "refused {reason} {count}"))?;
+    writeln!(out, "rate_limited {}", report.rate_limited)?;
     writeln!(out, "batches planned {}", report.batches_planned)?;
     writeln!(out, "batches sent {}", report.batches_sent)?;
-    report.failed_batch.iter().try_for_each(|index| writeln!(out, "failed batch {index}"))
+    report.failed_batch.iter().try_for_each(|index| writeln!(out, "failed batch {index}"))?;
+    writeln!(out, "outcome_unknown {}", report.unknown_rows)?;
+    writeln!(out, "give_back_expired {}", report.give_back_expired)
 }

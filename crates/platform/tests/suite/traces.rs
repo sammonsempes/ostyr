@@ -4,7 +4,8 @@ use axum::body::{to_bytes, Body};
 use axum::extract::ConnectInfo;
 use axum::http::{Request, Response, StatusCode};
 use axum::Router;
-use core_api::model::Requirement;
+use core_api::model::{AdmittedSender, Requirement, SenderSlot};
+use core_api::reload::TENANT_START_ONLY;
 use core_api::routes::build_router;
 use core_api::server::new_listener;
 use core_api::state::build_state_from_files;
@@ -18,7 +19,7 @@ use platform::merge::{module_of, module_parts, module_router, start_only_keys, A
 use platform::model::Module;
 use platform::permits::module_semaphores;
 use platform::traces::{
-    context_of, joined, now_nanos, open_traces, push_senders, require_tls, response_of, sender_listed, traces_access, traces_document,
+    context_of, joined, now_nanos, open_traces, process, push_senders, require_tls, response_of, sender_listed, traces_access, traces_document,
     traces_files_of, TracesFiles, TracesRuntime, SETTING_SENDERS_FILE, SETTING_TRACES_SAMPLING, SETTING_TRACES_SETTINGS, TRACES_PATH,
 };
 use prost::Message;
@@ -29,10 +30,11 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{spawn, JoinHandle};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
+use tokio::sync::Semaphore;
 use tower::ServiceExt;
 use traces_ingest::receive::{fixed, Reply, STATUS_OK};
 use traces_ingest::senders::senders_state;
@@ -70,6 +72,9 @@ const SPAN_ID_BYTES: usize = 8;
 
 
 const TRACE_ID_BYTES: usize = 16;
+
+
+const FIXED_NOW: u64 = 1_700_000_000_000_000_000;
 
 
 const CLIENT_PORT: u16 = 40_001;
@@ -482,6 +487,96 @@ async fn a_sender_removed_while_its_request_runs_stops_the_remaining_batches() -
 
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_token_rotated_under_the_same_name_stops_the_request_in_flight() -> TestResult {
+    let site = site(vec![OK], true)?;
+    let router = site.router.clone();
+    let pending = tokio::spawn(async move {
+        let response = send(&router, Some(TOKEN), PROTOBUF, None, export_body(TWO_SPANS))
+            .await
+            .map_err(|error| error.to_string())?;
+        let status = response.status();
+        let body = read_body(response).await.map_err(|error| error.to_string())?;
+        Ok::<_, String>((status, body))
+    });
+    let first = tokio::task::block_in_place(|| site.stub.requests.recv_timeout(HANG_GUARD))?;
+    assert!(first.starts_with("POST /"));
+    fs::write(&site.files.senders, senders_text(&[(SENDER, OTHER_TOKEN)]))?;
+    assert!(matches!(reload(&site.runtime.senders), ReloadOutcome::Applied { .. }));
+    assert!(sender_listed(&current_config(&site.runtime.senders), &digest_of(OTHER_TOKEN), SENDER));
+    site.stub.release.send(())?;
+    let (status, body) = pending.await??;
+    assert_eq!(status, StatusCode::OK);
+    let decoded = ExportTraceServiceResponse::decode(body.as_slice())?
+        .partial_success
+        .ok_or("no partial success")?;
+    assert_eq!(decoded.rejected_spans, 1);
+    assert!(decoded.error_message.contains("not stored 1"), "{}", decoded.error_message);
+    assert!(untouched(&site.stub.listener)?);
+    finished(site.stub)
+}
+
+
+fn fixed_body(count: u8) -> Vec<u8> {
+    ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            scope_spans: vec![ScopeSpans {
+                spans: (1..=count).map(|seed| span(seed, FIXED_NOW)).collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    }
+    .encode_to_vec()
+}
+
+
+fn admitted_collector() -> Result<AdmittedSender, TestError> {
+    let permit = Arc::new(Semaphore::new(1)).try_acquire_owned()?;
+    let slot = SenderSlot {
+        table: Arc::new(Mutex::new(BTreeMap::new())),
+        name: SENDER.to_owned(),
+    };
+    Ok(AdmittedSender {
+        name: SENDER.to_owned(),
+        digest: digest_of(TOKEN).into(),
+        permit: Arc::new((slot, permit)),
+    })
+}
+
+
+#[test]
+fn an_admitted_sender_debug_names_the_sender_and_never_the_digest() -> TestResult {
+    let text = format!("{:?}", admitted_collector()?);
+    assert!(text.contains(SENDER));
+    assert!(!text.contains(&digest_of(TOKEN)), "{text}");
+    Ok(())
+}
+
+
+#[test]
+fn the_span_budget_is_shared_by_every_request_of_the_process() -> TestResult {
+    let site = site(vec![OK], false)?;
+    fs::write(
+        &site.files.settings,
+        fs::read_to_string(&site.files.settings)?.replace("max_batch_rows: 1", "max_spans_per_window: 1"),
+    )?;
+    assert!(matches!(reload(&site.runtime.settings), ReloadOutcome::Applied { .. }));
+    let sender = admitted_collector()?;
+    let first = process(&site.runtime, "acme", &sender, &fixed_body(1), FIXED_NOW);
+    assert_eq!(first.status, StatusCode::OK.as_u16());
+    assert_eq!(first.body, ExportTraceServiceResponse::default().encode_to_vec());
+    let limited = process(&site.runtime, "acme", &sender, &fixed_body(1), FIXED_NOW);
+    assert_eq!(limited.status, StatusCode::OK.as_u16());
+    let decoded = ExportTraceServiceResponse::decode(limited.body.as_slice())?
+        .partial_success
+        .ok_or("no partial success")?;
+    assert_eq!(decoded.rejected_spans, 1);
+    assert!(decoded.error_message.contains("rate_limited 1"), "{}", decoded.error_message);
+    finished(site.stub)
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_route_is_documented_and_its_ceiling_is_the_sender_ceiling() -> TestResult {
     let access = traces_access();
     let rule = access.get("POST /v1/traces").ok_or("no rule")?;
@@ -526,6 +621,10 @@ fn the_module_needs_its_three_files_and_tls() -> TestResult {
 fn the_tls_settings_are_start_only_while_traces_are_served() -> TestResult {
     assert!(start_only_keys(false, true, false).contains(&"tls_key") && start_only_keys(false, true, false).contains(&"tls_certificate"));
     assert!(!start_only_keys(false, false, false).contains(&"tls_key"));
+    assert!(start_only_keys(false, true, false).contains(&TENANT_START_ONLY));
+    assert!(start_only_keys(true, false, false).contains(&TENANT_START_ONLY));
+    assert!(start_only_keys(false, false, true).contains(&TENANT_START_ONLY));
+    assert!(!start_only_keys(false, false, false).contains(&TENANT_START_ONLY));
     for key in [SETTING_TRACES_SETTINGS, SETTING_TRACES_SAMPLING, SETTING_SENDERS_FILE] {
         assert!(start_only_keys(false, false, false).contains(&key), "{key}");
     }
@@ -573,7 +672,9 @@ async fn a_bad_first_file_is_an_error_and_the_helpers_are_exact() -> TestResult 
     fs::write(&site.files.sampling, "default_ratio: 7.0\n")?;
     assert!(open_traces(&site.files, "acme", "platform", &site.listener).is_err());
     let table: SenderTable = [(digest_of(TOKEN), SENDER.to_owned())].into_iter().collect();
-    assert!(sender_listed(&table, SENDER) && !sender_listed(&table, OTHER_SENDER));
+    let digest = digest_of(TOKEN);
+    assert!(sender_listed(&table, &digest, SENDER) && !sender_listed(&table, &digest, OTHER_SENDER));
+    assert!(!sender_listed(&table, &digest_of(OTHER_TOKEN), SENDER));
     assert!(now_nanos() > NOW_NANOS);
     assert_eq!(senders_state(&table).len(), 1);
     let ended = tokio::spawn(std::future::pending::<Reply>());

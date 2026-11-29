@@ -13,3 +13,15 @@ pub type Selection = Vec<Vec<FieldTest>>;
 
 
 pub type SelectionResults = BTreeMap<String, bool>;
+
+
+#[cfg(unix)]
+pub type PackDir = std::os::fd::OwnedFd;
+
+
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub struct PackDir;
+
+
+pub type PackFiles = BTreeMap<String, Vec<u8>>;

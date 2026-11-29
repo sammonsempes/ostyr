@@ -44,12 +44,19 @@ fn read_request(stream: &mut TcpStream) -> io::Result<String> {
 
 /// Answers one connection per scripted status line, in order, and returns every request it saw.
 pub fn serve(listener: TcpListener, statuses: Vec<&'static str>) -> JoinHandle<io::Result<Vec<String>>> {
+    serve_bodies(listener, statuses.into_iter().map(|status| (status, Vec::new())).collect())
+}
+
+
+/// Like `serve`, with a body for each reply.
+pub fn serve_bodies(listener: TcpListener, replies: Vec<(&'static str, Vec<u8>)>) -> JoinHandle<io::Result<Vec<String>>> {
     spawn(move || {
-        statuses.into_iter().try_fold(Vec::new(), |mut seen, status| {
+        replies.into_iter().try_fold(Vec::new(), |mut seen, (status, body)| {
             let (mut stream, _) = listener.accept()?;
             seen.push(read_request(&mut stream)?);
-            let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-            stream.write_all(response.as_bytes())?;
+            let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            stream.write_all(head.as_bytes())?;
+            stream.write_all(&body)?;
             Ok(seen)
         })
     })

@@ -101,6 +101,9 @@ fn page_line(dir: &Path) -> String {
 }
 
 
+const CURL_SECONDS: &str = "20";
+
+
 const SECOND_LINE: usize = 1;
 
 
@@ -144,6 +147,26 @@ fn traces_lines(dir: &Path, with_tls: bool) -> Result<String, TestError> {
 }
 
 
+fn handshake(address: SocketAddr, certificate: &Path) -> Result<String, TestError> {
+    let host = format!("localhost:{}:{}", address.port(), address.ip());
+    let url = format!("https://localhost:{}/health", address.port());
+    let output = Command::new("curl")
+        .args(["--silent", "--max-time", CURL_SECONDS, "--cacert"])
+        .arg(certificate)
+        .args([
+            "--resolve",
+            &host,
+            "--output",
+            "/dev/null",
+            "--write-out",
+            "%{ssl_verify_result} %{http_code}",
+            &url,
+        ])
+        .output()?;
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+
 fn serve_tls_then_interrupt(module_file: &Path) -> TestResult {
     let mut child = Command::new(PROGRAM)
         .arg(module_file)
@@ -154,10 +177,13 @@ fn serve_tls_then_interrupt(module_file: &Path) -> TestResult {
     let mut reader = BufReader::new(child.stdout.take().ok_or("no stdout")?);
     let address = address_of(&mut reader)?;
     assert!(TcpStream::connect(address).is_ok());
+    let certificate = module_file.parent().ok_or("no directory")?.join("server.pem");
+    let handshaken = handshake(address, &certificate);
     interrupt(&child)?;
     let mut rest = String::new();
     reader.read_to_string(&mut rest)?;
     assert!(child.wait()?.success(), "{rest}");
+    assert_eq!(handshaken?, "0 200");
     Ok(())
 }
 

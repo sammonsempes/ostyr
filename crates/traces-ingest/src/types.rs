@@ -2,6 +2,7 @@ use crate::insert::RefusedSpan;
 use crate::model::{DropReason, SPAN_ID_BYTES, TRACE_ID_BYTES};
 use prost::DecodeError;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 
 pub type Dropped = BTreeMap<DropReason, u64>;
@@ -35,3 +36,7 @@ pub type AdmittedFn<'a> = dyn Fn() -> bool + 'a;
 
 /// Token digest (64 lower-case hex) to sender name.
 pub type SenderTable = BTreeMap<String, String>;
+
+
+/// The monotonic clock of the span budget window: the time since a fixed origin, never wall time.
+pub type MonotonicFn<'a> = dyn Fn() -> Duration + 'a;

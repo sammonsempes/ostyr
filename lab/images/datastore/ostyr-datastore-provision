@@ -30,7 +30,7 @@ readonly SERVICE_DATABASE="ostyr"
 readonly NATS_ADMIN_USER="admin"
 readonly NATS_STREAM="events"
 readonly DICTIONARY_USER="ostyr_dict"
-readonly DICTIONARY_TABLE="iocs"
+readonly DICTIONARY_TABLE="iocs_v2"
 postgres_conf_dir="$(echo /etc/postgresql/*/main/conf.d)"
 postgres_hba="$(echo /etc/postgresql/*/main/pg_hba.conf)"
 

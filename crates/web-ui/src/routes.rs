@@ -1,6 +1,6 @@
 use crate::api::{
-    cert_filter, checked_observable, get_alert, get_asset, get_attack, get_case, get_cert, get_dhcp, get_grc, get_oncall_alert, get_posture,
-    get_risk_entity, get_shell_session, get_state_asset, get_vuln_asset, list_alerts, list_assets, list_attack, list_case_links,
+    cert_filter, checked_observable, get_alert, get_asset, get_attack, get_case, get_cert, get_dhcp, get_grc, get_grc_csv, get_oncall_alert,
+    get_posture, get_risk_entity, get_shell_session, get_state_asset, get_vuln_asset, list_alerts, list_assets, list_attack, list_case_links,
     list_case_observables, list_cases, list_certs, list_findings, list_grc, list_groups, list_oncall, list_risk, list_shell_sessions, list_states,
     list_vulns, login, logout, parse_dhcp_address, parse_dhcp_mac, parse_dhcp_time, parse_dhcp_window, post_alert_triage, post_case_action,
     post_case_comment, post_case_link, post_case_observable, probe_dhcp, probe_posture, risk_kind, shell_open_filter, valid_asset_cursor,
@@ -28,8 +28,8 @@ use crate::types::{Form, Refused, SharedWeb};
 use axum::body::{to_bytes, Body};
 use axum::extract::{ConnectInfo, Path, Query, Request, State};
 use axum::http::header::{
-    HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, REFERRER_POLICY, SET_COOKIE, STRICT_TRANSPORT_SECURITY,
-    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, LOCATION, REFERRER_POLICY, SET_COOKIE,
+    STRICT_TRANSPORT_SECURITY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{from_fn, Next};
@@ -1088,6 +1088,41 @@ pub async fn show_grc_report(
 }
 
 
+/// The API's CSV as an attachment; the file name carries the parsed numeric id only.
+pub fn csv_download(number: i64, bytes: Vec<u8>) -> Response {
+    (
+        [
+            (CONTENT_TYPE, "text/csv; charset=utf-8".to_owned()),
+            (CONTENT_DISPOSITION, format!("attachment; filename=\"grc-report-{number}.csv\"")),
+            (CACHE_CONTROL, "no-store".to_owned()),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+
+pub async fn show_grc_csv_page(state: &WebState, source: IpAddr, headers: &HeaderMap, id: &str) -> Result<Response, Refused> {
+    let language = language_of(headers);
+    let principal = current_principal(state, headers)?;
+    let client = state.api.load_full();
+    let (number, bytes) = get_grc_csv(&client, source, &principal.token, id)
+        .await
+        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
+    Ok(csv_download(number, bytes))
+}
+
+
+pub async fn show_grc_csv(
+    State(state): State<SharedWeb>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    merge(show_grc_csv_page(&state, peer.ip(), &headers, &id).await)
+}
+
+
 pub async fn show_attack_page(state: &WebState, source: IpAddr, headers: &HeaderMap) -> Result<Response, Refused> {
     let language = language_of(headers);
     let principal = current_principal(state, headers)?;
@@ -1454,6 +1489,7 @@ pub fn build_router(state: SharedWeb) -> Router {
         .route("/oncall/{id}", get(show_oncall_alert))
         .route("/grc", get(show_grc))
         .route("/grc/{id}", get(show_grc_report))
+        .route("/grc/{id}/csv", get(show_grc_csv))
         .route("/attack-paths", get(show_attack))
         .route("/attack-paths/{id}", get(show_attack_report))
         .route("/alerts/{id}/triage", post(alert_triage_submit))
