@@ -76,6 +76,8 @@ pub struct ClusterBody {
     pub certificate_authority: Option<IgnoredAny>,
     #[serde(rename = "proxy-url")]
     pub proxy_url: Option<IgnoredAny>,
+    #[serde(rename = "insecure-skip-tls-verify")]
+    pub insecure_skip_tls_verify: Option<IgnoredAny>,
 }
 
 
@@ -104,6 +106,16 @@ pub struct UserBody {
     pub client_key: Option<IgnoredAny>,
     #[serde(rename = "tokenFile")]
     pub token_file: Option<IgnoredAny>,
+    pub username: Option<IgnoredAny>,
+    pub password: Option<IgnoredAny>,
+    #[serde(rename = "as")]
+    pub impersonate: Option<IgnoredAny>,
+    #[serde(rename = "as-groups")]
+    pub impersonate_groups: Option<IgnoredAny>,
+    #[serde(rename = "as-uid")]
+    pub impersonate_uid: Option<IgnoredAny>,
+    #[serde(rename = "as-user-extra")]
+    pub impersonate_extra: Option<IgnoredAny>,
 }
 
 
@@ -139,16 +151,18 @@ pub fn read_checked(reader: &mut dyn Read) -> Result<Vec<u8>, KubeconfigFault> {
 }
 
 
-/// The first forbidden key of a cluster entry: a file path or a proxy.
+/// The first forbidden key of a cluster entry: a file path, a proxy, a skipped verification or a server name override.
 pub fn cluster_fault(body: &ClusterBody) -> Option<KubeconfigFault> {
     body.certificate_authority
         .is_some()
         .then_some(KubeconfigFault::FilePath)
         .or(body.proxy_url.is_some().then_some(KubeconfigFault::ProxyUrl))
+        .or(body.insecure_skip_tls_verify.is_some().then_some(KubeconfigFault::InsecureTls))
+        .or(body.tls_server_name.is_some().then_some(KubeconfigFault::TlsServerName))
 }
 
 
-/// The first forbidden key of a user entry: a command, a plugin or a file path.
+/// The first forbidden key of a user entry: a command, a plugin, a file path, a password or an impersonation.
 pub fn user_fault(body: &UserBody) -> Option<KubeconfigFault> {
     body.exec
         .is_some()
@@ -157,6 +171,28 @@ pub fn user_fault(body: &UserBody) -> Option<KubeconfigFault> {
         .or(body.client_certificate.is_some().then_some(KubeconfigFault::FilePath))
         .or(body.client_key.is_some().then_some(KubeconfigFault::FilePath))
         .or(body.token_file.is_some().then_some(KubeconfigFault::FilePath))
+        .or(basic_auth_fault(body))
+        .or(impersonation_fault(body))
+}
+
+
+/// A user name or a password.
+pub fn basic_auth_fault(body: &UserBody) -> Option<KubeconfigFault> {
+    body.username
+        .is_some()
+        .then_some(KubeconfigFault::BasicAuth)
+        .or(body.password.is_some().then_some(KubeconfigFault::BasicAuth))
+}
+
+
+/// Any of the four `as` keys.
+pub fn impersonation_fault(body: &UserBody) -> Option<KubeconfigFault> {
+    body.impersonate
+        .is_some()
+        .then_some(KubeconfigFault::Impersonation)
+        .or(body.impersonate_groups.is_some().then_some(KubeconfigFault::Impersonation))
+        .or(body.impersonate_uid.is_some().then_some(KubeconfigFault::Impersonation))
+        .or(body.impersonate_extra.is_some().then_some(KubeconfigFault::Impersonation))
 }
 
 

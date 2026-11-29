@@ -1,8 +1,11 @@
+use crate::access::{check_read_only, CheckLimits};
+use crate::credential::credential_of;
 use crate::error::ScanError;
 use crate::kubeconfig::{check_content, read_checked, seal_bytes};
 use crate::limits::Limits;
 use crate::model::{Cluster, Findings, KubeconfigFault};
 use crate::prowler::parse_prowler_ocsf;
+use crate::types::AccessCheck;
 use core_config::secret_file::{judge_secret, SecretFileError};
 use core_config::trusted_dir::open_trusted_dir;
 use net_topology::model::RunFailure;
@@ -181,10 +184,26 @@ pub fn cluster_scan(
     limits: &Limits,
     deadline: Duration,
 ) -> Result<Findings, ScanError> {
+    cluster_scan_with(check_read_only, program, tenant, cluster, workdir, limits, deadline)
+}
+
+
+/// `cluster_scan` with the access check injected: the credential is read-only or the cluster is refused before Prowler is spawned.
+pub fn cluster_scan_with(
+    check: AccessCheck,
+    program: &Path,
+    tenant: &str,
+    cluster: &Cluster,
+    workdir: &Path,
+    limits: &Limits,
+    deadline: Duration,
+) -> Result<Findings, ScanError> {
     open_trusted_dir(workdir, rustix::process::geteuid().as_raw()).map_err(ScanError::UntrustedWorkdir)?;
     let opened = open_kubeconfig(cluster).map_err(|fault| ScanError::Kubeconfig { fault })?;
     let bytes = read_checked(&mut &opened).map_err(|fault| ScanError::Kubeconfig { fault })?;
     check_content(&bytes).map_err(|fault| ScanError::Kubeconfig { fault })?;
+    let credential = credential_of(&bytes, &cluster.context).map_err(|fault| ScanError::Credential { fault })?;
+    check(&credential, &CheckLimits::default())?;
     let kubeconfig = seal_bytes(&bytes).map_err(ScanError::Seal)?;
     let directory = tempfile::Builder::new()
         .prefix(WORKDIR_PREFIX)

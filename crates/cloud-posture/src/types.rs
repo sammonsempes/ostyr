@@ -23,3 +23,8 @@ pub type PageFuture = Pin<Box<dyn Future<Output = Result<FindingsPage, StoreErro
 
 /// Reads one page for a tenant, an account, a cursor already parsed and a limit already checked.
 pub type ReadFn = Arc<dyn Fn(TenantScope, String, Option<PageCursor>, usize) -> PageFuture + Send + Sync>;
+
+
+/// The read-only check of a credential, injected so a test can stand in for the cluster API.
+#[cfg(unix)]
+pub type AccessCheck = fn(&crate::credential::Credential, &crate::access::CheckLimits) -> Result<(), crate::error::AccessFault>;
