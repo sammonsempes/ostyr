@@ -37,6 +37,9 @@ pub const PERMISSION_CASES_WRITE: &str = "cases.write";
 pub const PERMISSION_CMDB_READ: &str = "cmdb.read";
 
 
+pub const PERMISSION_CMDB_WRITE: &str = "cmdb.write";
+
+
 pub const PERMISSION_ATTACK_PATHS_READ: &str = "attack_paths.read";
 
 
@@ -152,6 +155,7 @@ pub fn builtin_catalog() -> RoleCatalog {
         PERMISSION_CASES_READ,
         PERMISSION_CASES_WRITE,
         PERMISSION_CMDB_READ,
+        PERMISSION_CMDB_WRITE,
         PERMISSION_ATTACK_PATHS_READ,
         PERMISSION_GRC_READ,
         PERMISSION_PLAYBOOKS_READ,

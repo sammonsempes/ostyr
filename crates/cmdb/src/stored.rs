@@ -59,3 +59,14 @@ pub struct SummaryList {
     pub summaries: Vec<AssetSummary>,
     pub next: Option<String>,
 }
+
+
+/// The answer of one observation write: the matched or created asset, whether it was created, and the three conflict counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ObservedAsset {
+    pub asset: String,
+    pub created: bool,
+    pub conflicts_written: usize,
+    pub conflicts_refused: usize,
+    pub conflicts_duplicate: usize,
+}
