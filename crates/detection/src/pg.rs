@@ -5,13 +5,14 @@ use crate::model::{
 };
 use crate::store::bound_record;
 use crate::types::MicrosFn;
+use alerts::entity::{entity_text, EntityText, ENTITY_CUT_OPEN};
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use alerts::model::{Alert, Severity};
 use alerts::pg::pg_executor;
 use alerts::store::{
-    check_alert, insert_alerts, summarise, MAX_ALERTS_PER_INSERT, MAX_ENTITY_CHARS, MAX_EVENT_IDS, MAX_EVENT_ID_CHARS, MAX_RULE_ID_CHARS,
-    MAX_TITLE_CHARS, MIGRATIONS, MIGRATION_NAMESPACE,
+    check_alert, insert_alerts, summarise, MAX_ALERTS_PER_INSERT, MAX_EVENT_IDS, MAX_EVENT_ID_CHARS, MAX_RULE_ID_CHARS, MAX_TITLE_CHARS, MIGRATIONS,
+    MIGRATION_NAMESPACE,
 };
 use alerts::types::Executor;
 use core_config::reload::{current_config, ReloadEngine};
@@ -32,6 +33,9 @@ use tracing::debug;
 
 
 pub const DATABASE_WORKERS: usize = 1;
+
+
+pub const REFUSED_TOO_LONG: &str = "too_long";
 
 
 pub fn severity_of(level: Level) -> Severity {
@@ -82,12 +86,29 @@ pub fn event_time_text(last_ms: i64) -> Result<String, SinkError> {
 }
 
 
+pub fn entity_source(record: &AlertRecord, field: &str) -> EntityText {
+    record.group.get(field).map_or(EntityText::Absent, |value| entity_text(value))
+}
+
+
+/// The alert's entity from the source text through `alerts::entity::entity_text` (T1028B): `Absent` and `TooLong` store none.
 pub fn entity_of(record: &AlertRecord, field: &str) -> Option<String> {
-    record
-        .group
-        .get(field)
-        .map(|value| bounded_text(value, MAX_ENTITY_CHARS))
-        .filter(|value| !value.is_empty())
+    match entity_source(record, field) {
+        EntityText::Named(text) => Some(text),
+        EntityText::Absent | EntityText::TooLong => None,
+    }
+}
+
+
+/// True when the stored entity carries the digest cut mark (a legitimate entity never holds it).
+pub fn entity_cut(record: &AlertRecord, field: &str) -> bool {
+    entity_of(record, field).is_some_and(|text| text.contains(ENTITY_CUT_OPEN))
+}
+
+
+/// `"too_long"` when the source entity was refused for its length, else `null`.
+pub fn entity_refused(record: &AlertRecord, field: &str) -> Option<&'static str> {
+    (entity_source(record, field) == EntityText::TooLong).then_some(REFUSED_TOO_LONG)
 }
 
 
@@ -118,6 +139,10 @@ pub fn alert_of(record: &AlertRecord, created_micros: u64) -> Result<Alert, Sink
         "last_ms": record.last_ms,
         "events": record.event_ids.len(),
         "event_time_clamped": clamped_ms(record.last_ms) != record.last_ms,
+        "host_cut": entity_cut(record, HOST_FIELD),
+        "user_cut": entity_cut(record, USER_FIELD),
+        "host_refused": entity_refused(record, HOST_FIELD),
+        "user_refused": entity_refused(record, USER_FIELD),
     }));
     Ok(Alert {
         id: alert_id(&record.tenant, &rule_id, &event_ids),
