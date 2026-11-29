@@ -2,6 +2,7 @@ use crate::base::{compile_base, BaseRule, UNTITLED};
 use crate::correlation::{check_keys, invalid, parse_kind, parse_timespan, CorrelationRule, RawDocument};
 use crate::error::{schema_error, CorrelationError};
 use crate::level::{check_title, highest, parse_level};
+use crate::pack::shown_id;
 use crate::types::RuleTexts;
 use core_config::error::ConfigError;
 use core_config::parse::parse_document;
@@ -110,7 +111,7 @@ pub fn index_references(bases: &[BaseRule]) -> Result<BTreeMap<String, usize>, C
     bases.iter().enumerate().try_fold(BTreeMap::new(), |mut index, (position, base)| {
         let keys: BTreeSet<&String> = base.id.iter().chain(base.name.iter()).collect();
         keys.into_iter().try_for_each(|key| match index.insert(key.clone(), position) {
-            Some(_) => Err(CorrelationError::Duplicate(key.clone())),
+            Some(_) => Err(CorrelationError::Duplicate(shown_id(key))),
             None => Ok(()),
         })?;
         Ok(index)
@@ -128,11 +129,12 @@ pub fn fingerprint(text: &str, bases: &[&BaseRule]) -> String {
 
 fn compile_correlation(document: &Document, references: &BTreeMap<String, usize>, bases: &[BaseRule]) -> Result<CorrelationRule, CorrelationError> {
     let shown = document.value.get("title").and_then(Value::as_str).unwrap_or(UNTITLED);
-    let raw: RawDocument = serde_path_to_error::deserialize(document.value.clone()).map_err(|error| schema_error(shown, &error))?;
+    let raw: RawDocument = serde_path_to_error::deserialize(document.value.clone()).map_err(|error| schema_error(&shown_id(shown), &error))?;
     let id = raw.id.clone().or(raw.name.clone());
     let rule_name = id.clone().unwrap_or_else(|| UNTITLED.to_string());
-    raw.title.iter().try_for_each(|text| check_title(&rule_name, text))?;
-    let title = raw.title.clone().or(id.clone()).unwrap_or(rule_name);
+    raw.id.iter().chain(raw.name.iter()).try_for_each(|text| check_title(UNTITLED, text))?;
+    let title = raw.title.clone().or(id.clone()).unwrap_or_else(|| rule_name.clone());
+    check_title(&rule_name, &title)?;
     let explicit_level = parse_level(&title, raw.level.as_deref())?;
     check_keys(&title, &raw)?;
     let kind = parse_kind(&title, &raw.correlation)?;
