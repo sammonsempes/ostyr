@@ -5,6 +5,7 @@ use crate::round::{MAX_PENDING_OUTAGES, MAX_PROBES_PER_ROUND};
 use crate::samples::MAX_SAMPLE_SEND_MS;
 use crate::serve::PAUSE_SLICE;
 use alerts::store::{MAX_ALERTS_PER_INSERT, MIGRATIONS};
+use cert_inventory::store::MIGRATIONS as INVENTORY_MIGRATIONS;
 use core_pg::migrate::{migration_deadline, MIGRATION_CLIENT_MARGIN};
 use core_pg::query::{CLIENT_DEADLINE_MARGIN, QUERY_WINDOWS};
 use core_pg::settings::PgSettings;
@@ -32,12 +33,12 @@ pub fn store_bound(pg: &PgSettings) -> Duration {
 }
 
 
-/// The start with the stop flag unread: connect, then `migrate` with every migration pending and no retry (a retry needs foreign progress).
+/// The start with the stop flag unread: connect, then `migrate` with every alerts and inventory migration pending and no retry (a retry needs foreign progress).
 pub fn start_bound(pg: &PgSettings) -> Duration {
     let statement = Duration::from_secs(pg.statement_timeout_secs);
     let one_migration = migration_deadline(statement) + MIGRATION_CLIENT_MARGIN;
     let bootstrap = migration_deadline(statement) + CLIENT_DEADLINE_MARGIN;
-    let pending = MIGRATIONS.len() as u32;
+    let pending = (MIGRATIONS.len() + INVENTORY_MIGRATIONS.len()) as u32;
     Duration::from_secs(pg.connect_timeout_secs) + query_bound(pg) * MIGRATE_READS + bootstrap + one_migration * pending
 }
 

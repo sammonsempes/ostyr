@@ -671,6 +671,19 @@ fn sightings_are_read_for_a_valid_fingerprint_only() -> TestResult {
         found.sightings.iter().map(|sighting| sighting.kind).collect::<Vec<_>>(),
         vec![SourceKind::Ct, SourceKind::Scan]
     );
+    run(store_records(
+        &exec,
+        &scope,
+        &source(SourceKind::Probe, "probe/paris/web"),
+        std::slice::from_ref(&record),
+        LATER,
+        &DEFAULT_LIMITS,
+    ))??;
+    let with_probe = run(sightings_of(&exec, &scope, &record.fingerprint_sha256))??;
+    assert_eq!(
+        with_probe.sightings.iter().map(|sighting| sighting.kind).collect::<Vec<_>>(),
+        vec![SourceKind::Ct, SourceKind::Probe, SourceKind::Scan]
+    );
     let other = run(sightings_of(&exec, &tenant_scope("b")?, &record.fingerprint_sha256))??;
     assert!(other.sightings.is_empty());
     assert!(matches!(
@@ -688,6 +701,7 @@ fn sightings_are_read_for_a_valid_fingerprint_only() -> TestResult {
 fn texts_and_migrations() -> TestResult {
     assert_eq!(kind_text(SourceKind::Scan), "scan");
     assert_eq!(kind_text(SourceKind::Ct), "ct");
+    assert_eq!(kind_text(SourceKind::Probe), "probe");
     assert_eq!(key_type_text(KeyType::Rsa), "rsa");
     assert_eq!(key_type_text(KeyType::Ec), "ec");
     assert_eq!(key_type_text(KeyType::Other), "other");
@@ -696,8 +710,15 @@ fn texts_and_migrations() -> TestResult {
     let versions: Vec<&str> = MIGRATIONS.iter().map(|migration| migration.version).collect();
     assert_eq!(
         versions,
-        vec!["001_cert_inventory", "002_cert_inventory_lock_64", "003_cert_inventory_pg_temp_last"]
+        vec![
+            "001_cert_inventory",
+            "002_cert_inventory_lock_64",
+            "003_cert_inventory_pg_temp_last",
+            "004_cert_inventory_probe_kind"
+        ]
     );
+    let last = MIGRATIONS.last().ok_or("no migration")?.sql;
+    assert!(last.contains("DROP CONSTRAINT cert_sightings_source_kind_check") && last.contains("CHECK (source_kind IN ('scan', 'ct', 'probe'))"));
     let doc = doc_of(&cert(1, NOT_AFTER));
     assert_eq!(doc.get("key_bits"), Some(&serde_json::Value::Null));
     Ok(())

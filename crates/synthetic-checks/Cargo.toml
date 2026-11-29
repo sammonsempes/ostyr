@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 alerts = { version = "0.0.0", path = "../alerts" }
+cert-inventory = { version = "0.0.0", path = "../cert-inventory" }
 core-pg = { version = "0.0.0", path = "../core-pg" }
 metric-alerts = { version = "0.0.0", path = "../metric-alerts" }
 metrics-ingest = { version = "0.0.0", path = "../metrics-ingest" }
