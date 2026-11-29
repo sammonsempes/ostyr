@@ -59,6 +59,9 @@ readonly SKIPS=(
     "sys-windows|the_system_volume_is_a_fixed_volume_with_a_drive_letter_and_a_device|Wine has no C: volume GUID mount"
     "sys-windows|a_registry_key_is_read_consistently_with_types_subkeys_and_owner|Wine has no EventLog service key with a Windows owner and ACL"
     "sys-windows|sizes_and_inputs_outside_the_bounds_are_refused_by_name|Wine lacks ResizePseudoConsole (E_NOTIMPL)"
+    "sys-windows|a_critical_system_process_is_never_killed|Wine runs no csrss.exe and aborts on the unimplemented IsProcessCritical"
+    "sys-windows|a_matching_process_is_killed_and_the_wait_saw_it_end|Wine aborts on the unimplemented kernel32 IsProcessCritical"
+    "sys-windows|the_agent_process_is_refused|Wine aborts on the unimplemented kernel32 IsProcessCritical"
 )
 
 readonly CLIPPY_CRATES=(sys-windows agent-windows agent-channel)
