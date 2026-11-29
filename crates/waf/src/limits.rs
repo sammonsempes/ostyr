@@ -270,23 +270,23 @@ pub const UNTRUSTED_PROGRAM: &str =
 pub const RETIRED_PROGRAM_SETTING: &str = "caddy_program is no longer a setting, the program is /usr/bin/caddy: remove the line";
 
 
-pub const UNTRUSTED_SETTINGS: &str = "the settings file directory must be absolute, owned by the running user, closed to group and others";
+pub const UNTRUSTED_SETTINGS: &str =
+    "the settings file directory must be absolute, owned by the running user (not root for another user) and closed to group and others";
 
 
 pub const UNTRUSTED_SETTINGS_FILE: &str = "the settings file must be a regular file owned by root or this user, closed to group and others";
 
 
-pub const UNTRUSTED_ROUTES: &str = "the routes file directory must be absolute, owned by the running user, closed to group and others";
+pub const UNTRUSTED_ROUTES: &str =
+    "the routes file directory must be absolute, owned by the running user (not root for another user) and closed to group and others";
 
 
 pub const UNTRUSTED_ROUTES_FILE: &str = "the routes file must be a regular file owned by root or this user, closed to group and others";
 
 
-pub const PROC_FD_DIRECTORY: &str = "/proc/self/fd/";
-
-
 /// Refusal text when the CA root file's directory is not trusted.
-pub const UNTRUSTED_CA_ROOT_DIR: &str = "the ca_root_file directory must be absolute, owned by the running user, closed to group and others";
+pub const UNTRUSTED_CA_ROOT_DIR: &str =
+    "the ca_root_file directory must be absolute, owned by the running user (not root for another user) and closed to group and others";
 
 
 /// Refusal text when the CA root file is not trusted.

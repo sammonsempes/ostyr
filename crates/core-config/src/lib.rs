@@ -19,6 +19,8 @@ pub mod signal;
 pub mod strict;
 #[cfg(unix)]
 pub mod trusted_dir;
+#[cfg(unix)]
+pub mod trusted_file;
 #[cfg(target_os = "linux")]
 pub mod trusted_program;
 pub mod types;

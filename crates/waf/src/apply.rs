@@ -1,14 +1,14 @@
 use crate::admin::{id_status, open_admin_directory, AdminDirectory};
 use crate::caddy::Admin;
-use crate::cadir::{ca_root_path, directory_text_ok, directory_trusted, write_ca_root};
+use crate::cadir::{ca_root_path, directory_text_ok, write_ca_root};
 use crate::cli::place_ca_root;
 use crate::error::{DeliverError, OpenError, WafError};
 use crate::limits::{
     ADMIN_LISTEN_PREFIX, APPLIED_RESULT, APPLY_SECTION, CADDY_PROGRAM, DEADLINE_STATE_KEY, EPOCH_STATE_KEY, FILE_LABEL, FINAL_NAME, ID_HEX_CHARS,
-    ID_PREFIX, LATE_PARAMETER, MAX_DEADLINE_SECONDS, MAX_FILE_BYTES, MAX_JSON_BYTES, MAX_REFUSED_LISTED, MIN_DEADLINE_SECONDS, PROC_FD_DIRECTORY,
-    REFUSED_RESULT, REFUSED_STATE_KEY, RELOAD_STEP, RESULT_PARAMETER, RETIRED_PROGRAM_SETTING, ROUTES_STATE_KEY, SETTINGS_LABEL, STAGE_MODE,
-    STAGE_PREFIX, STAGE_SUFFIX, START_DIFF, STATUS_OK, TEMP_PREFIX, TEMP_SUFFIX, UNTRUSTED_PROGRAM, UNTRUSTED_ROUTES, UNTRUSTED_ROUTES_FILE,
-    UNTRUSTED_SETTINGS, UNTRUSTED_SETTINGS_FILE, VALIDATE_STEP,
+    ID_PREFIX, LATE_PARAMETER, MAX_DEADLINE_SECONDS, MAX_FILE_BYTES, MAX_JSON_BYTES, MAX_REFUSED_LISTED, MIN_DEADLINE_SECONDS, REFUSED_RESULT,
+    REFUSED_STATE_KEY, RELOAD_STEP, RESULT_PARAMETER, RETIRED_PROGRAM_SETTING, ROUTES_STATE_KEY, SETTINGS_LABEL, STAGE_MODE, STAGE_PREFIX,
+    STAGE_SUFFIX, START_DIFF, STATUS_OK, TEMP_PREFIX, TEMP_SUFFIX, UNTRUSTED_PROGRAM, UNTRUSTED_ROUTES, UNTRUSTED_ROUTES_FILE, UNTRUSTED_SETTINGS,
+    UNTRUSTED_SETTINGS_FILE, VALIDATE_STEP,
 };
 use crate::model::{Applied, ApplySettings, CommandStatus, Delivery, Rendered};
 use crate::render::render_text;
@@ -16,19 +16,20 @@ use crate::types::{AuditProbeFn, RunnerFn};
 use core_audit::error::AuditError;
 use core_audit::model::Outcome;
 use core_config::error::ConfigError;
-use core_config::parse::{parse_document, read_text_capped};
+use core_config::parse::parse_document;
 use core_config::reload::{current_config, open_engine, reload_entry, ReloadContext, ReloadEngine, Subscriber};
 use core_config::trusted_dir::open_trusted_dir;
+use core_config::trusted_file::{read_trusted_in, utf8_text, TrustedFileError, NO_FILE_NAME};
 use core_config::trusted_program::open_trusted_program;
 use core_config::types::{ConfigState, SharedAuditFn};
 use data_encoding::HEXLOWER;
-use rustix::fs::{fstat, fsync, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode, OFlags, RawMode, CWD};
+use rustix::fs::{fsync, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{geteuid, getpid};
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::{self, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::io::Write;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -88,49 +89,39 @@ pub fn check_settings(settings: ApplySettings) -> Result<ApplySettings, ConfigEr
 }
 
 
-/// A failed system call as a settings refusal naming the setting and the error kind text.
-pub fn errno_refusal<'a>(file: &'a str, refusal: &'a str) -> impl Fn(Errno) -> ConfigError + 'a {
-    move |errno| refuse_file(file, format!("{refusal}: {}", io::Error::from(errno)))
-}
-
-
-/// Regular file, owned by root or this user, closed to group and others writes.
-pub fn file_trusted(mode: RawMode, owner: u32, process_user: u32) -> bool {
-    FileType::from_raw_mode(mode) == FileType::RegularFile && directory_trusted(mode, owner, process_user)
-}
-
-
-/// Opens `name` below the judged directory as an `O_PATH` anchor (no symlink followed, no driver run) and judges that handle.
-pub fn judge_file(directory: &OwnedFd, name: &str, file: &str, refusal: &str) -> Result<OwnedFd, ConfigError> {
-    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let anchor = openat(directory, name, flags, Mode::empty()).map_err(errno_refusal(file, refusal))?;
-    let stat = fstat(&anchor).map_err(errno_refusal(file, refusal))?;
-    file_trusted(stat.st_mode, stat.st_uid, geteuid().as_raw())
-        .then_some(anchor)
-        .ok_or_else(|| refuse_file(file, refusal.to_owned()))
-}
-
-
-/// The judged anchor reopened for reading through `/proc/self/fd`, so the bytes read are those of the inode that was judged.
-pub fn reopen_judged(anchor: &OwnedFd, file: &str, refusal: &str) -> Result<File, ConfigError> {
-    let path = format!("{PROC_FD_DIRECTORY}{}", anchor.as_raw_fd());
-    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
-    openat(CWD, path.as_str(), flags, Mode::empty())
-        .map(File::from)
-        .map_err(errno_refusal(file, refusal))
-}
-
-
-/// The file's text read through its judged directory: parent walked from `/`, file anchored without following a symlink, owner and mode judged, bytes of that inode read.
+/// The file's text: directory by `open_trusted_dir` (owned by the service user), then the shared file read on one handle.
 pub fn read_trusted_text(path: &Path, file: &str, directory_refusal: &str, file_refusal: &str, max_bytes: u64) -> Result<String, ConfigError> {
+    read_trusted_text_as(path, file, directory_refusal, file_refusal, max_bytes, geteuid().as_raw())
+}
+
+
+/// `read_trusted_text` for an explicit service user, the owner the file's directory must have.
+pub fn read_trusted_text_as(
+    path: &Path,
+    file: &str,
+    directory_refusal: &str,
+    file_refusal: &str,
+    max_bytes: u64,
+    service_user: u32,
+) -> Result<String, ConfigError> {
     let (parent, name) = path
         .parent()
-        .zip(path.file_name().and_then(|name| name.to_str()))
-        .ok_or_else(|| refuse_file(file, directory_refusal.to_owned()))?;
-    let directory = open_trusted_dir(parent, geteuid().as_raw()).map_err(|failure| refuse_file(file, format!("{directory_refusal}: {failure}")))?;
-    let anchor = judge_file(&directory, name, file, file_refusal)?;
-    let label = path.display().to_string();
-    read_text_capped(&mut reopen_judged(&anchor, file, file_refusal)?, &label, max_bytes)
+        .zip(path.file_name())
+        .ok_or_else(|| refuse_file(file, format!("{directory_refusal}: {NO_FILE_NAME}")))?;
+    let directory = open_trusted_dir(parent, service_user).map_err(|inner| refuse_file(file, format!("{directory_refusal}: {inner}")))?;
+    read_trusted_in(&directory, name, max_bytes)
+        .and_then(utf8_text)
+        .map_err(|failure| match failure {
+            TrustedFileError::TooLarge => ConfigError::TooLarge {
+                file: path.display().to_string(),
+                max: max_bytes,
+            },
+            TrustedFileError::NotUtf8 { valid_up_to } => ConfigError::NotUtf8 {
+                file: path.display().to_string(),
+                valid_up_to,
+            },
+            other => refuse_file(file, format!("{file_refusal}: {other}")),
+        })
 }
 
 

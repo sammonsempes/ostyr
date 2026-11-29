@@ -83,12 +83,10 @@ pub fn check_trusted_path(path: &Path) -> Result<(), TrustedDirError> {
 }
 
 
-/// Opens the directory from `/` one component at a time without following a link, with every ancestor judged on its handle.
-pub fn open_trusted_dir(path: &Path, expected_uid: u32) -> Result<OwnedFd, TrustedDirError> {
+fn walk_trusted_dir(path: &Path, expected_uid: u32) -> Result<OwnedFd, TrustedDirError> {
     check_trusted_path(path)?;
     let start = openat(rustix::fs::CWD, "/", DIRECTORY_FLAGS, Mode::empty())?;
-    let dir = path
-        .components()
+    path.components()
         .filter_map(|part| match part {
             Component::Normal(name) => Some(name),
             _ => None,
@@ -96,9 +94,29 @@ pub fn open_trusted_dir(path: &Path, expected_uid: u32) -> Result<OwnedFd, Trust
         .try_fold(start, |parent, name| {
             check_ancestor(&parent, expected_uid)?;
             openat(&parent, name, DIRECTORY_FLAGS, Mode::empty()).map_err(TrustedDirError::from)
-        })?;
+        })
+}
+
+
+/// Opens the directory from `/` one component at a time without following a link, with every ancestor judged on its handle.
+pub fn open_trusted_dir(path: &Path, expected_uid: u32) -> Result<OwnedFd, TrustedDirError> {
+    let dir = walk_trusted_dir(path, expected_uid)?;
     let stat = fstat(&dir)?;
     ensure(stat.st_uid == expected_uid, "work directory is not owned by the caller")?;
     ensure(stat.st_mode & GROUP_OTHER_WRITE == 0, "work directory is writable by group or others")?;
+    Ok(dir)
+}
+
+
+/// The read-side open: the directory itself is owned by root or the caller, closed to group and others and never sticky (ancestors may be).
+pub fn open_readable_dir(path: &Path, expected_uid: u32) -> Result<OwnedFd, TrustedDirError> {
+    let dir = walk_trusted_dir(path, expected_uid)?;
+    let stat = fstat(&dir)?;
+    ensure(
+        stat.st_uid == 0 || stat.st_uid == expected_uid,
+        "file directory is not owned by root or the caller",
+    )?;
+    ensure(stat.st_mode & GROUP_OTHER_WRITE == 0, "file directory is writable by group or others")?;
+    ensure(stat.st_mode & STICKY_BIT == 0, "file directory is sticky")?;
     Ok(dir)
 }
