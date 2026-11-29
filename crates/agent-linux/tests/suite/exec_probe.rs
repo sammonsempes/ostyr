@@ -5,10 +5,10 @@ use agent_channel::types::PauseFuture;
 use agent_linux::error::SourceError;
 use agent_linux::exec_events::ExecSink;
 use agent_linux::exec_probe::{
-    end_on_spool_error, finish, join_ended, not_built, observe, probe_entry, record, run_exec_controller, settle_ended, spawn_thread, start,
-    start_if_due, stop_exec_controller, tick, Controller, ProbeEnv, ProbeRun, ACTION_LOAD, ACTION_UNLOAD, EXEC_PROBE_JOIN_POLL_MILLIS,
-    EXEC_PROBE_LOAD_DEADLINE_SECONDS, EXEC_PROBE_RETRY_SECONDS, PRODUCTION_PROBE, RESULT_ABANDONED, RESULT_FAILED, RESULT_LOADED, RESULT_UNLOADED,
-    RESULT_UNLOAD_UNKNOWN,
+    audit_file_loads, end_on_spool_error, finish, join_ended, not_built, observe, probe_entry, record, run_exec_controller, settle_ended,
+    settle_file, spawn_thread, start, start_if_due, stop_exec_controller, tick, Attached, Controller, ProbeEnv, ProbeRun, ACTION_FILE_LOAD,
+    ACTION_FILE_UNLOAD, ACTION_LOAD, ACTION_UNLOAD, EXEC_PROBE_JOIN_POLL_MILLIS, EXEC_PROBE_LOAD_DEADLINE_SECONDS, EXEC_PROBE_RETRY_SECONDS,
+    PRODUCTION_PROBE, RESULT_ABANDONED, RESULT_FAILED, RESULT_LOADED, RESULT_UNLOADED, RESULT_UNLOAD_UNKNOWN,
 };
 use agent_linux::model::{ExecProbeSettings, SourceSettings};
 use agent_linux::settings::{open_settings_engine, settings_state};
@@ -19,8 +19,8 @@ use core_audit::model::Outcome;
 use core_config::load::load_file;
 use core_config::reload::{reload, ReloadOutcome};
 use core_config::types::SharedAuditFn;
-use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, RecursionMisses};
-use ebpf_probes::error::LoadError;
+use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
+use ebpf_probes::error::{FileProbeUnavailable, LoadError};
 use ebpf_probes::record::{decode_exec, EXEC_RECORD_BYTES};
 use std::fs;
 use std::io;
@@ -74,6 +74,14 @@ fn drained(count: usize) -> Result<Drained, Box<dyn std::error::Error>> {
 }
 
 
+fn poll_of(drained: Drained) -> Vec<ProbeDrain> {
+    vec![ProbeDrain {
+        name: "exec",
+        drained: ProbeDrained::Exec(drained),
+    }]
+}
+
+
 fn spin_until_stop(stop: &AtomicBool) {
     (0..SPIN_CAP)
         .take_while(|_| !stop.load(Ordering::Relaxed))
@@ -81,30 +89,51 @@ fn spin_until_stop(stop: &AtomicBool) {
 }
 
 
-fn probe_loaded(stop: &AtomicBool, _max_polls: u32, _attached: &mut dyn FnMut(), deliver: &mut dyn FnMut(Drained)) -> ProbeResult {
+fn probe_loaded(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
     [FIRST_DELIVERY, SECOND_DELIVERY]
         .into_iter()
         .filter_map(|count| drained(count).ok())
+        .map(poll_of)
         .for_each(&mut *deliver);
     spin_until_stop(stop);
     Ok(1)
 }
 
 
-fn probe_attached_only(stop: &AtomicBool, _max_polls: u32, attached: &mut dyn FnMut(), _deliver: &mut dyn FnMut(Drained)) -> ProbeResult {
-    attached();
+fn probe_attached_only(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    attached(&[], false);
     spin_until_stop(stop);
     Ok(0)
 }
 
 
-fn probe_slow(stop: &AtomicBool, _max_polls: u32, _attached: &mut dyn FnMut(), _deliver: &mut dyn FnMut(Drained)) -> ProbeResult {
+fn probe_slow(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
     spin_until_stop(stop);
     Ok(0)
 }
 
 
-fn probe_failing(_stop: &AtomicBool, _max_polls: u32, _attached: &mut dyn FnMut(), _deliver: &mut dyn FnMut(Drained)) -> ProbeResult {
+fn probe_failing(
+    _stop: &AtomicBool,
+    _max_polls: u32,
+    _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
     Err(LoadError::ProgramLoad {
         probe: "exec",
         errno: Some(EPERM),
@@ -112,7 +141,12 @@ fn probe_failing(_stop: &AtomicBool, _max_polls: u32, _attached: &mut dyn FnMut(
 }
 
 
-fn probe_panicking(_stop: &AtomicBool, _max_polls: u32, _attached: &mut dyn FnMut(), _deliver: &mut dyn FnMut(Drained)) -> ProbeResult {
+fn probe_panicking(
+    _stop: &AtomicBool,
+    _max_polls: u32,
+    _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
     std::panic::resume_unwind(Box::new(EPERM))
 }
 
@@ -397,8 +431,8 @@ fn an_audit_record_holds_fixed_words_only_and_a_failing_audit_is_logged() -> Tes
 #[test]
 fn an_agent_built_without_the_loader_names_the_failure() -> TestResult {
     let stop = AtomicBool::new(false);
-    let mut sink = |_: Drained| {};
-    let mut attached = || {};
+    let mut sink = |_: Vec<ProbeDrain>| {};
+    let mut attached = |_: &[FileProbeUnavailable], _: bool| {};
     assert_eq!(not_built(&stop, 1, &mut attached, &mut sink), Err(LoadError::NotBuilt));
     let production: ProbeFn = PRODUCTION_PROBE;
     assert_eq!(production(&stop, 1, &mut attached, &mut sink), Err(LoadError::NotBuilt));
@@ -601,20 +635,32 @@ fn lossy(limited: u64) -> Result<Drained, Box<dyn std::error::Error>> {
 }
 
 
-fn probe_lossy_then_stopped(stop: &AtomicBool, _max_polls: u32, _attached: &mut dyn FnMut(), deliver: &mut dyn FnMut(Drained)) -> ProbeResult {
+fn probe_lossy_then_stopped(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
     [LIMITED_FIRST, LIMITED_SECOND]
         .into_iter()
         .filter_map(|limited| lossy(limited).ok())
+        .map(poll_of)
         .for_each(&mut *deliver);
     spin_until_stop(stop);
     Ok(1)
 }
 
 
-fn probe_lossy_then_panicking(_stop: &AtomicBool, _max_polls: u32, _attached: &mut dyn FnMut(), deliver: &mut dyn FnMut(Drained)) -> ProbeResult {
+fn probe_lossy_then_panicking(
+    _stop: &AtomicBool,
+    _max_polls: u32,
+    _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
     [LIMITED_FIRST, LIMITED_SECOND]
         .into_iter()
         .filter_map(|limited| lossy(limited).ok())
+        .map(poll_of)
         .for_each(&mut *deliver);
     std::panic::resume_unwind(Box::new(EPERM))
 }
@@ -716,8 +762,13 @@ fn release_file() -> std::path::PathBuf {
 }
 
 
-fn probe_held_until_released(stop: &AtomicBool, _max_polls: u32, _attached: &mut dyn FnMut(), deliver: &mut dyn FnMut(Drained)) -> ProbeResult {
-    lossy(LIMITED_FIRST).into_iter().for_each(&mut *deliver);
+fn probe_held_until_released(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    lossy(LIMITED_FIRST).into_iter().map(poll_of).for_each(&mut *deliver);
     spin_until_stop(stop);
     (0..SPIN_CAP)
         .take_while(|_| !release_file().exists())
@@ -780,21 +831,36 @@ fn release_hold(name: &str) -> io::Result<()> {
 }
 
 
-fn probe_deaf_unreported(_stop: &AtomicBool, _max_polls: u32, attached: &mut dyn FnMut(), _deliver: &mut dyn FnMut(Drained)) -> ProbeResult {
-    attached();
+fn probe_deaf_unreported(
+    _stop: &AtomicBool,
+    _max_polls: u32,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    attached(&[], false);
     hold_until_released("unreported");
     Ok(0)
 }
 
 
-fn probe_deaf_reported(_stop: &AtomicBool, _max_polls: u32, attached: &mut dyn FnMut(), _deliver: &mut dyn FnMut(Drained)) -> ProbeResult {
-    attached();
+fn probe_deaf_reported(
+    _stop: &AtomicBool,
+    _max_polls: u32,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    attached(&[], false);
     hold_until_released("reported");
     Ok(0)
 }
 
 
-fn probe_deaf_unattached(_stop: &AtomicBool, _max_polls: u32, _attached: &mut dyn FnMut(), _deliver: &mut dyn FnMut(Drained)) -> ProbeResult {
+fn probe_deaf_unattached(
+    _stop: &AtomicBool,
+    _max_polls: u32,
+    _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
     hold_until_released("unattached");
     Ok(0)
 }
@@ -919,3 +985,193 @@ async fn the_stop_path_returns_a_spool_error_it_holds() -> TestResult {
     assert!(stop_exec_controller(held, &env, sink.audit.as_ref(), &immediate_pause).await.is_err());
     Ok(())
 }
+
+
+fn lost_file(reason: LoadError) -> FileProbeUnavailable {
+    FileProbeUnavailable { probe: "file", reason }
+}
+
+
+fn attach_failure() -> LoadError {
+    LoadError::Attach {
+        probe: "file",
+        errno: Some(EPERM),
+    }
+}
+
+
+fn probe_file_loaded(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    attached(&[], true);
+    spin_until_stop(stop);
+    Ok(0)
+}
+
+
+fn probe_file_failed(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    attached(&[lost_file(attach_failure())], false);
+    spin_until_stop(stop);
+    Ok(0)
+}
+
+
+fn file_records(text: &str, action: &str) -> Vec<String> {
+    text.lines().filter(|line| line.contains(action)).map(str::to_owned).collect()
+}
+
+
+#[test]
+fn a_loaded_file_probe_is_audited_loaded_once_and_unloaded_by_a_disable() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let env = environment(probe_file_loaded);
+    let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
+    wait_until(|| loaded(&started))?;
+    let first = tick(started, true, 1, &env, sink.audit.as_ref());
+    let second = tick(first, true, TICKS, &env, sink.audit.as_ref());
+    let stopping = tick(second, false, TICKS + 1, &env, sink.audit.as_ref());
+    wait_until(|| finished(&stopping))?;
+    tick(stopping, false, TICKS + TICKS, &env, sink.audit.as_ref());
+    let text = audited(&sink)?;
+    let loads = file_records(&text, ACTION_FILE_LOAD);
+    let unloads = file_records(&text, ACTION_FILE_UNLOAD);
+    assert_eq!((loads.len(), unloads.len()), (1, 1));
+    assert!(
+        loads
+            .iter()
+            .all(|line| line.contains("\"result\":\"loaded\"") && line.contains("\"target\":\"file\"")),
+        "{loads:?}"
+    );
+    assert!(unloads.iter().all(|line| line.contains("\"result\":\"unloaded\"")), "{unloads:?}");
+    assert!(!text.contains("\"reason\""), "{text}");
+    Ok(())
+}
+
+
+#[test]
+fn a_file_probe_that_failed_to_attach_is_audited_failed_with_its_fixed_reason_and_exec_stays_loaded() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let env = environment(probe_file_failed);
+    let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
+    wait_until(|| loaded(&started))?;
+    let observed = tick(started, true, 1, &env, sink.audit.as_ref());
+    let stopping = tick(observed, false, TICKS, &env, sink.audit.as_ref());
+    wait_until(|| finished(&stopping))?;
+    tick(stopping, false, TICKS + 1, &env, sink.audit.as_ref());
+    let text = audited(&sink)?;
+    let loads = file_records(&text, ACTION_FILE_LOAD);
+    assert_eq!(loads.len(), 1, "{text}");
+    assert!(
+        loads
+            .iter()
+            .all(|line| line.contains("\"result\":\"failed\"") && line.contains("\"reason\":\"Attach\"")),
+        "{loads:?}"
+    );
+    assert!(!text.contains("errno"), "{text}");
+    assert!(file_records(&text, ACTION_FILE_UNLOAD).is_empty());
+    assert_eq!(text.matches(ACTION_LOAD).count(), 1);
+    assert_eq!(text.matches(ACTION_UNLOAD).count(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn one_file_load_record_per_distinct_cause_and_a_load_clears_the_cause() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let env = environment(probe_slow);
+    let attach = Attached {
+        unavailable: vec![lost_file(attach_failure())],
+        create_unseen: false,
+    };
+    let other = Attached {
+        unavailable: vec![lost_file(LoadError::Parse)],
+        create_unseen: false,
+    };
+    let healthy = Attached {
+        unavailable: Vec::new(),
+        create_unseen: false,
+    };
+    let once = audit_file_loads(Controller::default(), &attach, &env, sink.audit.as_ref());
+    let twice = audit_file_loads(once, &attach, &env, sink.audit.as_ref());
+    assert_eq!(file_records(&audited(&sink)?, ACTION_FILE_LOAD).len(), 1);
+    let changed = audit_file_loads(twice, &other, &env, sink.audit.as_ref());
+    assert_eq!(file_records(&audited(&sink)?, ACTION_FILE_LOAD).len(), TWO_LOADS);
+    let loaded_now = audit_file_loads(changed, &healthy, &env, sink.audit.as_ref());
+    assert!(loaded_now.file_causes.is_empty());
+    let again = audit_file_loads(loaded_now, &attach, &env, sink.audit.as_ref());
+    assert_eq!(again.file_causes.len(), 1);
+    assert_eq!(file_records(&audited(&sink)?, ACTION_FILE_LOAD).len(), FOUR_LOAD_RECORDS);
+    let disabled = tick(again, false, 0, &env, sink.audit.as_ref());
+    assert!(disabled.file_causes.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn the_end_of_a_probe_closes_every_loaded_file_probe_and_writes_a_missing_loaded_first() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let env = environment(probe_slow);
+    let healthy = Attached {
+        unavailable: Vec::new(),
+        create_unseen: false,
+    };
+    let broken = Attached {
+        unavailable: vec![lost_file(attach_failure())],
+        create_unseen: false,
+    };
+    settle_file(
+        Controller::default(),
+        Some(&healthy),
+        false,
+        &env,
+        sink.audit.as_ref(),
+        RESULT_UNLOAD_UNKNOWN,
+    );
+    let first = audited(&sink)?;
+    assert!(
+        first.find(ACTION_FILE_LOAD) < first.find(ACTION_FILE_UNLOAD) && first.contains(RESULT_UNLOAD_UNKNOWN),
+        "{first}"
+    );
+    settle_file(Controller::default(), Some(&healthy), true, &env, sink.audit.as_ref(), RESULT_UNLOADED);
+    assert_eq!(file_records(&audited(&sink)?, ACTION_FILE_LOAD).len(), 1);
+    assert_eq!(file_records(&audited(&sink)?, ACTION_FILE_UNLOAD).len(), TWO_UNLOADS);
+    settle_file(Controller::default(), Some(&broken), true, &env, sink.audit.as_ref(), RESULT_UNLOADED);
+    settle_file(Controller::default(), None, false, &env, sink.audit.as_ref(), RESULT_UNLOADED);
+    assert_eq!(file_records(&audited(&sink)?, ACTION_FILE_UNLOAD).len(), TWO_UNLOADS);
+    Ok(())
+}
+
+
+#[test]
+fn a_failing_exec_probe_audits_nothing_for_the_file_probe() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let env = environment(probe_failing);
+    let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
+    wait_until(|| finished(&started))?;
+    tick(started, true, 1, &env, sink.audit.as_ref());
+    let text = audited(&sink)?;
+    assert!(text.contains(RESULT_FAILED) && !text.contains("file_probe"), "{text}");
+    Ok(())
+}
+
+
+const FOUR_LOAD_RECORDS: usize = 4;
+
+
+const TWO_UNLOADS: usize = 2;
+
+
+const TWO_LOADS: usize = 2;

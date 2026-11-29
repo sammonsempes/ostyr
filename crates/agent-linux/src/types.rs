@@ -7,9 +7,9 @@ use crate::model::{
 use arc_swap::ArcSwap;
 use core_config::reload::ReloadEngine;
 #[cfg(target_os = "linux")]
-use ebpf_probes::drain::Drained;
+use ebpf_probes::drain::ProbeDrain;
 #[cfg(target_os = "linux")]
-use ebpf_probes::error::LoadError;
+use ebpf_probes::error::{FileProbeUnavailable, LoadError};
 use parking_lot::Mutex;
 use patch_inventory::model::Inventory;
 use std::collections::BTreeMap;
@@ -83,9 +83,9 @@ pub type SharedExecProbe = Arc<ArcSwap<ExecProbeSettings>>;
 pub type ProbeResult = Result<u32, LoadError>;
 
 
-/// Loads the probe, calls the first closure once attached and polls until the flag is set (production: `ebpf_probes::loader::run_exec_probe` when built with `ebpf`, else `not_built`); a test double injects any outcome.
+/// Loads the probes, calls the first closure once attached (the file probes that did not load or attach, whether file creation by a read-only open goes unseen) and polls until the flag is set (production: `ebpf_probes::loader::run_exec_probe` when built with `ebpf`, else `not_built`); a test double injects any outcome.
 #[cfg(target_os = "linux")]
-pub type ProbeFn = fn(&AtomicBool, u32, &mut dyn FnMut(), &mut dyn FnMut(Drained)) -> ProbeResult;
+pub type ProbeFn = fn(&AtomicBool, u32, &mut dyn FnMut(&[FileProbeUnavailable], bool), &mut dyn FnMut(Vec<ProbeDrain>)) -> ProbeResult;
 
 
 #[cfg(target_os = "linux")]

@@ -1,15 +1,17 @@
 use crate::error::SourceError;
-use crate::exec_events::{deliver_or_stop, Delivery, ExecSink, ThreadDelivery};
+use crate::exec_events::{deliver_or_stop, exec_drain, Delivery, ExecSink, ThreadDelivery};
 use crate::types::{ProbeFn, ProbeJob, ProbeResult, SharedExecProbe, SpawnFn};
 use agent_channel::types::PauseFn;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::types::SharedAuditFn;
-use ebpf_probes::drain::Drained;
-use ebpf_probes::error::{load_error_name, LoadError};
+use ebpf_probes::drain::ProbeDrain;
+use ebpf_probes::error::{load_error_name, FileProbeUnavailable, LoadError};
+use ebpf_probes::shape::{RecordKind, PROBE_TABLE};
+use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use time::OffsetDateTime;
@@ -43,6 +45,12 @@ pub const ACTION_LOAD: &str = "exec_probe.load";
 
 
 pub const ACTION_UNLOAD: &str = "exec_probe.unload";
+
+
+pub const ACTION_FILE_LOAD: &str = "file_probe.load";
+
+
+pub const ACTION_FILE_UNLOAD: &str = "file_probe.unload";
 
 
 pub const AUDIT_TARGET: &str = "sched_process_exec";
@@ -95,12 +103,22 @@ impl Drop for ProbeGuard {
 }
 
 
+/// What the probe thread saw at the attach: the optional probes that did not load or attach, and whether file creation by a read-only open goes unseen.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Attached {
+    pub unavailable: Vec<FileProbeUnavailable>,
+    pub create_unseen: bool,
+}
+
+
 /// The one probe thread in flight and what the controller knows of it.
 #[derive(Debug)]
 pub struct ProbeRun {
     pub handle: JoinHandle<ProbeResult>,
     pub guard: ProbeGuard,
     pub loaded: Arc<AtomicBool>,
+    pub attached: Arc<OnceLock<Attached>>,
+    pub file_reported: bool,
     pub records: Arc<AtomicUsize>,
     pub failures: Receiver<io::Error>,
     pub started: u64,
@@ -115,6 +133,7 @@ pub struct Controller {
     pub run: Option<ProbeRun>,
     pub last_start: Option<u64>,
     pub last_cause: Option<String>,
+    pub file_causes: BTreeMap<String, String>,
     pub spool_error: Option<io::Error>,
 }
 
@@ -130,7 +149,12 @@ pub struct ProbeEnv {
 
 
 /// The probe of an agent built without the `ebpf` feature: a named failure, never a crash.
-pub fn not_built(_stop: &AtomicBool, _max_polls: u32, _attached: &mut dyn FnMut(), _deliver: &mut dyn FnMut(Drained)) -> ProbeResult {
+pub fn not_built(
+    _stop: &AtomicBool,
+    _max_polls: u32,
+    _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
     Err(LoadError::NotBuilt)
 }
 
@@ -150,6 +174,12 @@ pub fn spawn_thread(job: ProbeJob) -> io::Result<JoinHandle<ProbeResult>> {
 
 /// One audit record: `result` and `reason` are fixed words (a `LoadError` variant name, never an errno or a path), the `records` count rides in the justification of an unload; the shared audit function keeps only the declared keys `result` and `reason`.
 pub fn probe_entry(tenant: &str, action: &str, result: &str, cause: Option<&str>, records: Option<usize>) -> NewEntry {
+    named_entry(tenant, AUDIT_TARGET, action, result, cause, records)
+}
+
+
+/// An audit record about one probe, the target being its name; the `request_id` carries the target so two probes never share one.
+pub fn named_entry(tenant: &str, target: &str, action: &str, result: &str, cause: Option<&str>, records: Option<usize>) -> NewEntry {
     NewEntry {
         timestamp: OffsetDateTime::now_utc(),
         actor: Actor {
@@ -159,13 +189,17 @@ pub fn probe_entry(tenant: &str, action: &str, result: &str, cause: Option<&str>
         tenant: tenant.to_owned(),
         module: AUDIT_MODULE.to_owned(),
         action: action.to_owned(),
-        target: AUDIT_TARGET.to_owned(),
+        target: target.to_owned(),
         outcome: if matches!(result, RESULT_LOADED | RESULT_UNLOADED) {
             Outcome::Success
         } else {
             Outcome::Failure
         },
-        request_id: format!("exec-probe-{result}"),
+        request_id: if target == AUDIT_TARGET {
+            format!("exec-probe-{result}")
+        } else {
+            format!("file-probe-{target}-{result}")
+        },
         justification: records.map(|count| format!("records={count}")),
         parameters: [("result", Some(result.to_owned())), ("reason", cause.map(str::to_owned))]
             .into_iter()
@@ -187,7 +221,9 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
     let loaded = Arc::new(AtomicBool::new(false));
     let records = Arc::new(AtomicUsize::new(0));
     let (failure_sender, failures) = channel();
+    let attached = Arc::new(OnceLock::new());
     let (job_stop, job_loaded, attached_loaded, job_records) = (Arc::clone(&stop), Arc::clone(&loaded), Arc::clone(&loaded), Arc::clone(&records));
+    let job_attached = Arc::clone(&attached);
     let (probe, sink) = (env.probe, env.sink.clone());
     let job: ProbeJob = Box::new(move || {
         let mut thread_state = ThreadDelivery {
@@ -197,8 +233,16 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
         probe(
             &job_stop,
             EXEC_PROBE_MAX_POLLS,
-            &mut || attached_loaded.store(true, Ordering::Relaxed),
-            &mut |drained| {
+            &mut |unavailable, create_unseen| {
+                let seen = Attached {
+                    unavailable: unavailable.to_vec(),
+                    create_unseen,
+                };
+                job_attached.get_or_init(|| seen);
+                attached_loaded.store(true, Ordering::Relaxed);
+            },
+            &mut |drains| {
+                let drained = exec_drain(drains);
                 job_loaded.store(true, Ordering::Relaxed);
                 job_records.fetch_add(drained.records.len(), Ordering::Relaxed);
                 thread_state.state = deliver_or_stop(&sink, std::mem::take(&mut thread_state.state), &drained, &job_stop, &failure_sender);
@@ -210,12 +254,78 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
         handle,
         guard: ProbeGuard { stop },
         loaded,
+        attached,
+        file_reported: false,
         records,
         failures,
         started: now,
         loaded_reported: false,
         timeout_reported: false,
     })
+}
+
+
+/// The names of the optional probes of the production table.
+pub fn file_probe_names() -> Vec<&'static str> {
+    PROBE_TABLE
+        .iter()
+        .filter(|spec| spec.kind == RecordKind::File)
+        .map(|spec| spec.name)
+        .collect()
+}
+
+
+/// One `file_probe.load` record per optional probe from the attach report: `failed` with the fixed variant name for each probe in the unavailable list (once per distinct cause, through `file_causes`), `loaded` for the others.
+pub fn audit_file_loads(controller: Controller, attached: &Attached, env: &ProbeEnv, audit: &SharedAuditFn) -> Controller {
+    file_probe_names().into_iter().fold(controller, |current, name| {
+        let mut causes = current.file_causes;
+        match attached.unavailable.iter().find(|entry| entry.probe == name) {
+            Some(entry) => {
+                let reason = load_error_name(&entry.reason);
+                let key = format!("{RESULT_FAILED}:{reason}");
+                if causes.get(name) != Some(&key) {
+                    tracing::warn!(probe = name, reason, "file probe is not running");
+                    record(audit, named_entry(&env.tenant, name, ACTION_FILE_LOAD, RESULT_FAILED, Some(reason), None));
+                }
+                causes.insert(name.to_owned(), key);
+            }
+            None => {
+                record(audit, named_entry(&env.tenant, name, ACTION_FILE_LOAD, RESULT_LOADED, None, None));
+                causes.remove(name);
+            }
+        }
+        Controller {
+            file_causes: causes,
+            ..current
+        }
+    })
+}
+
+
+/// The end of a probe thread seen from its file probes: the `loaded` records still owed first, then one `file_probe.unload` with `result` for every probe that loaded.
+pub fn settle_file(
+    controller: Controller,
+    attached: Option<&Attached>,
+    reported: bool,
+    env: &ProbeEnv,
+    audit: &SharedAuditFn,
+    result: &str,
+) -> Controller {
+    match attached {
+        Some(report) => {
+            let current = if reported {
+                controller
+            } else {
+                audit_file_loads(controller, report, env, audit)
+            };
+            file_probe_names()
+                .into_iter()
+                .filter(|name| !report.unavailable.iter().any(|entry| entry.probe == *name))
+                .for_each(|name| record(audit, named_entry(&env.tenant, name, ACTION_FILE_UNLOAD, result, None, None)));
+            current
+        }
+        None => controller,
+    }
 }
 
 
@@ -267,13 +377,12 @@ pub fn finish(earlier: Controller, run: ProbeRun, env: &ProbeEnv, audit: &Shared
         spool_error: earlier.spool_error.or(late_error),
         ..earlier
     };
+    let (attached, file_reported) = (run.attached.get().cloned(), run.file_reported);
     match run.handle.join() {
         Ok(Ok(_polls)) => {
             settle_ended(&env.tenant, audit, run.loaded.load(Ordering::Relaxed), run.loaded_reported, records);
-            Controller {
-                last_cause: None,
-                ..controller
-            }
+            let settled = settle_file(controller, attached.as_ref(), file_reported, env, audit, RESULT_UNLOADED);
+            Controller { last_cause: None, ..settled }
         }
         Ok(Err(error)) => failure(controller, env, audit, RESULT_FAILED, load_error_name(&error)),
         Err(_payload) => failure(controller, env, audit, RESULT_PANICKED, CAUSE_PANIC),
@@ -289,6 +398,7 @@ pub fn observe(controller: Controller, run: ProbeRun, enabled: bool, now: u64, e
     if !enabled {
         run.guard.stop.store(true, Ordering::Relaxed);
     }
+    let file_owed = run.attached.get().filter(|_| !run.file_reported).cloned();
     let (loaded_reported, timeout_reported, last_cause) = match (announce, late) {
         (true, _) => {
             record(audit, probe_entry(&env.tenant, ACTION_LOAD, RESULT_LOADED, None, None));
@@ -300,14 +410,20 @@ pub fn observe(controller: Controller, run: ProbeRun, enabled: bool, now: u64, e
         }
         (false, false) => (run.loaded_reported, run.timeout_reported, controller.last_cause),
     };
-    Controller {
+    let file_reported = run.file_reported || file_owed.is_some();
+    let observed = Controller {
         run: Some(ProbeRun {
             loaded_reported,
             timeout_reported,
+            file_reported,
             ..run
         }),
         last_cause,
         ..controller
+    };
+    match file_owed {
+        Some(seen) => audit_file_loads(observed, &seen, env, audit),
+        None => observed,
     }
 }
 
@@ -352,6 +468,7 @@ pub fn tick(controller: Controller, enabled: bool, now: u64, env: &ProbeEnv, aud
     };
     let remembered = Controller {
         last_cause: settled.last_cause.filter(|_| enabled),
+        file_causes: settled.file_causes.into_iter().filter(|_| enabled).collect(),
         spool_error: spool_error.or(settled.spool_error),
         ..settled
     };
@@ -411,7 +528,15 @@ pub async fn join_ended(controller: Controller, env: &ProbeEnv, audit: &SharedAu
                 run.loaded_reported,
                 run.records.load(Ordering::Relaxed),
             );
-            Controller { run: None, ..controller }
+            let settled = settle_file(
+                Controller { run: None, ..controller },
+                run.attached.get(),
+                run.file_reported,
+                env,
+                audit,
+                RESULT_UNLOAD_UNKNOWN,
+            );
+            settled
         }
         None => controller,
     }

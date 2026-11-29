@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 //! Judges the parsed exec object before aya loads it: the two maps, the rodata map and the one tracepoint program, none pinned.
 
+use crate::drain::{EXEC_EVENTS_TEXT, EXEC_PROBE_NAME};
 use aya_obj::generated::bpf_map_type::{BPF_MAP_TYPE_PERCPU_ARRAY, BPF_MAP_TYPE_RINGBUF};
 use aya_obj::maps::PinningType;
 use aya_obj::{EbpfSectionKind, Map, Object, ProgramSection};
@@ -59,12 +60,12 @@ pub struct ProbeSpec {
 
 
 pub const EXEC_PROBE: ProbeSpec = ProbeSpec {
-    name: "exec",
+    name: EXEC_PROBE_NAME,
     kind: RecordKind::Exec,
     program: PROGRAM_NAME,
     ring: RING_NAME,
     drops: DROPS_NAME,
-    events: "exec events",
+    events: EXEC_EVENTS_TEXT,
     attach: AttachKind::TracePoint {
         category: "sched",
         name: PROGRAM_NAME,
