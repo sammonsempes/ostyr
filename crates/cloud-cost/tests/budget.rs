@@ -625,3 +625,24 @@ fn months_are_written_year_dash_month() -> Result<(), Box<dyn Error>> {
         })?;
     Ok(())
 }
+
+
+#[test]
+fn a_duplicate_name_is_shown_escaped_and_an_edge_space_is_refused() -> Result<(), Box<dyn Error>> {
+    let base = budget(Scope::All)?;
+    let named = |name: &str| Budget {
+        name: name.to_string(),
+        ..base.clone()
+    };
+    let list = Budgets {
+        budgets: vec![named("a\\b"), named("a\\b")],
+    };
+    let refusal = validate_budgets(&list).err().ok_or("accepted")?;
+    assert!(matches!(&refusal, CostError::DuplicateBudget { name, .. } if name == "a\\u{5c}b"));
+    assert!(refusal.to_string().contains("a\\u{5c}b"));
+    [" cloud", "cloud ", " "]
+        .iter()
+        .try_for_each(|edged| budget_problem(&named(edged)).map(drop).ok_or("an edge space was accepted"))?;
+    assert_eq!(budget_problem(&named("cloud x")), None);
+    Ok(())
+}

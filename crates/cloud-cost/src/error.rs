@@ -24,7 +24,7 @@ pub enum CostError {
     TooManyBudgets { limit: usize },
     #[error("budget number {index} refused: invalid {field}")]
     InvalidBudget { index: usize, field: &'static str },
-    #[error("budget number {index} refused: the name `{name}` is already used by an earlier budget")]
+    #[error("budget number {index} refused: the name `{name}` (shown escaped) is already used by an earlier budget")]
     DuplicateBudget { index: usize, name: String },
     #[error("budget `{budget}` is in another currency than the export")]
     CurrencyMismatch { budget: String },
