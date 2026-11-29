@@ -879,32 +879,24 @@ fn a_line_that_does_not_parse_is_a_run_error() -> TestResult {
 }
 
 
-struct Endless {
-    served: usize,
-}
-
-
-impl Read for Endless {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.served += buffer.len();
-        buffer.fill(b'x');
-        Ok(buffer.len())
-    }
-}
+const OVERSIZE_FACTOR: usize = 4;
 
 
 #[test]
 fn one_line_over_the_row_cap_is_refused_without_buffering_more_than_the_cap() -> TestResult {
-    let mut endless = Endless { served: 0 };
-    let outcome = read_row_line(&mut BufReader::new(&mut endless));
+    let oversize = vec![b'x'; usize::try_from(MAX_ROW_BYTES)? * OVERSIZE_FACTOR];
+    let mut finite = Cursor::new(oversize.clone());
+    let outcome = read_row_line(&mut BufReader::new(&mut finite));
     assert!(matches!(outcome, Err(ref error) if error.kind() == io::ErrorKind::InvalidData));
-    assert!((endless.served as u64) < MAX_ROW_BYTES * HALF);
-    let found = read_ids(with_body(Box::new(Endless { served: 0 })), ROWS);
+    assert!(finite.position() < MAX_ROW_BYTES * HALF);
+    let found = read_ids(with_body(Box::new(Cursor::new(oversize))), ROWS);
     assert!(matches!(found, Err(RetroError::MalformedReply)));
     let mut exact = Cursor::new(format!("{}\n{}", "y".repeat(usize::try_from(MAX_ROW_BYTES)?), "z").into_bytes());
     assert_eq!(read_row_line(&mut exact)?.map(|text| text.len() as u64), Some(MAX_ROW_BYTES));
     assert_eq!(read_row_line(&mut exact)?, Some("z".to_owned()));
     assert_eq!(read_row_line(&mut exact)?, None);
+    let mut unterminated = Cursor::new("w".repeat(usize::try_from(MAX_ROW_BYTES)?).into_bytes());
+    assert_eq!(read_row_line(&mut unterminated)?.map(|text| text.len() as u64), Some(MAX_ROW_BYTES));
     let mut crlf = Cursor::new(b"a\r\n".to_vec());
     assert_eq!(read_row_line(&mut crlf)?, Some("a".to_owned()));
     let mut over = Cursor::new("y".repeat(usize::try_from(MAX_ROW_BYTES)? + 1).into_bytes());
