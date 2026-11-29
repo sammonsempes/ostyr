@@ -370,6 +370,16 @@ lab_unit_variant_refused() {
     ! run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && grep -Fq 'another agent unit is installed' "$HARNESS/last.out" && [ ! -e "$ROOT/etc/ostyr" ]
 }
 
+pty_encrypted_key_refused() {
+    make_bundle "$HARNESS/m-pty"
+    plant_encrypted_key "$HARNESS/m-pty"
+    fresh_root
+    local status=0
+    sleep 25 | AGENT_INSTALL_ROOT="$ROOT" timeout 20 script -qec "$FILE_INSTALL $STAGE $HARNESS/m-pty $(digest_of "$HARNESS/m-pty")" /dev/null \
+        >"$HARNESS/last.out" 2>&1 || status=$?
+    [ "$status" -eq 1 ] && grep -Fq 'agent.key does not match agent.crt' "$HARNESS/last.out" && ! grep -Fq 'pass phrase' "$HARNESS/last.out"
+}
+
 planted_link_replaced() {
     fresh_root
     mkdir -p "$ROOT/etc/ostyr"
@@ -552,6 +562,11 @@ expect "server_name of 254 bytes made of legal labels is refused by name" mutant
 expect "server_name of 255 bytes made of legal labels is refused by name" mutant name_255 'enrol.yaml server_name is not a DNS name' enrol_name "$(dns_name_of_bytes 63)"
 expect "server_name of exactly 253 bytes is accepted" name_253_installs
 expect "an encrypted agent.key is refused by name without a prompt" mutant encrypted_key 'agent.key does not match agent.crt' plant_encrypted_key
+expect "an encrypted agent.key on a pty is refused without a pass phrase prompt" pty_encrypted_key_refused
+expect "a lab unit under /usr/local/lib/systemd/system is refused by name" lab_unit_variant_refused /usr/local/lib/systemd/system file
+expect "a lab unit under /etc/systemd/system.control is refused by name" lab_unit_variant_refused /etc/systemd/system.control file
+expect "a lab unit under /run/systemd/system.control is refused by name" lab_unit_variant_refused /run/systemd/system.control file
+expect "a lab unit under /run/systemd/transient is refused by name" lab_unit_variant_refused /run/systemd/transient file
 expect "an ESC in a bundle file name is printed with %q, never raw" esc_name_printed_quoted
 expect "a destination refusal is reached before the service stop" stop_after_every_check
 expect "a destination refusal leaves the installed binary untouched" refusal_leaves_binary_untouched
