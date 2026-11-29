@@ -17,6 +17,15 @@ use webauthn_authenticator_rs::softpasskey::SoftPasskey;
 const PASSWORD: &str = "correct-horse-battery";
 
 
+const FORGED_MARKER: &str = "FORGEDMARKERLIVE";
+
+
+const SERVER_WAIT_ATTEMPTS: u32 = 100;
+
+
+const SERVER_WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(200);
+
+
 const SOURCE: &str = "10.0.0.7";
 
 
@@ -201,6 +210,18 @@ fn call(rig: &Rig, (method, path): (&str, &str), token: Option<&str>, body: &str
 }
 
 
+fn wait_for_server(rig: &Rig) -> Result<(u16, String), Box<dyn Error>> {
+    let attempts = (0..SERVER_WAIT_ATTEMPTS).find_map(|_| {
+        let attempt = call(rig, ("POST", "/auth/passkey/start"), None, "");
+        if attempt.is_err() {
+            std::thread::sleep(SERVER_WAIT_STEP);
+        }
+        attempt.ok()
+    });
+    attempts.map_or_else(|| call(rig, ("POST", "/auth/passkey/start"), None, ""), Ok)
+}
+
+
 fn sign(rig: &Rig, soft: &mut SoftPasskey, options: &Value, credential: &str) -> Result<Value, Box<dyn Error>> {
     let mut request = options.clone();
     *request.pointer_mut("/publicKey/allowCredentials").ok_or("no allowCredentials")? = json!([{ "type": "public-key", "id": credential }]);
@@ -211,7 +232,7 @@ fn sign(rig: &Rig, soft: &mut SoftPasskey, options: &Value, credential: &str) ->
 
 
 fn passwordless(rig: &Rig, soft: &mut SoftPasskey, credential: &str) -> Result<(), Box<dyn Error>> {
-    let (start_status, started_text) = call(rig, ("POST", "/auth/passkey/start"), None, "")?;
+    let (start_status, started_text) = wait_for_server(rig)?;
     expect("start answers 200", start_status == HTTP_OK, &start_status.to_string())?;
     let started: Value = serde_json::from_str(&started_text)?;
     let challenge = started.get("challenge_id").and_then(Value::as_str).ok_or("no challenge id")?.to_owned();
@@ -241,7 +262,25 @@ fn passwordless(rig: &Rig, soft: &mut SoftPasskey, credential: &str) -> Result<(
     )?;
     let extra_body = json!({ "challenge_id": challenge, "response": response, "source": "x" }).to_string();
     let (extra_status, extra) = call(rig, ("POST", "/auth/passkey/finish"), None, &extra_body)?;
-    expect("an extra key is a 400", extra_status == HTTP_BAD_REQUEST, &extra)
+    expect("an extra key is a 400", extra_status == HTTP_BAD_REQUEST, &extra)?;
+    forged(rig, soft, credential)
+}
+
+
+fn forged(rig: &Rig, soft: &mut SoftPasskey, credential: &str) -> Result<(), Box<dyn Error>> {
+    let (_, started_text) = call(rig, ("POST", "/auth/passkey/start"), None, "")?;
+    let started: Value = serde_json::from_str(&started_text)?;
+    let challenge = started.get("challenge_id").and_then(Value::as_str).ok_or("no challenge id")?.to_owned();
+    let mut response = sign(rig, soft, started.get("options").ok_or("no options")?, credential)?;
+    let client_data = json!({ "type": "webauthn.get", "challenge": "AAAA", "origin": FORGED_MARKER }).to_string();
+    *response.pointer_mut("/response/clientDataJSON").ok_or("no clientDataJSON")? = json!(BASE64URL_NOPAD.encode(client_data.as_bytes()));
+    let body = json!({ "challenge_id": challenge, "response": response }).to_string();
+    let (status, text) = call(rig, ("POST", "/auth/passkey/finish"), None, &body)?;
+    expect(
+        "a forged clientDataJSON is a 401 without its text",
+        status == HTTP_UNAUTHORIZED && !text.contains(FORGED_MARKER),
+        &text,
+    )
 }
 
 
