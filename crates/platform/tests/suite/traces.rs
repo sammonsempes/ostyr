@@ -15,7 +15,7 @@ use opentelemetry_proto::tonic::collector::trace::v1::{ExportTraceServiceRequest
 use opentelemetry_proto::tonic::common::v1::{any_value::Value as AnyKind, AnyValue, KeyValue};
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use platform::error::PlatformError;
-use platform::merge::{module_of, module_parts, module_router, start_only_keys, ACTOR};
+use platform::merge::{module_of, module_parts, module_router, start_only_keys, Runtimes, ACTOR};
 use platform::model::Module;
 use platform::permits::module_semaphores;
 use platform::traces::{
@@ -242,10 +242,10 @@ fn site(statuses: Vec<&'static str>, gated: bool) -> Result<Site, TestError> {
         &[Module::Traces],
         &Arc::new(opened),
         &module_semaphores(&[Module::Traces]),
-        None,
-        None,
-        Some(&runtime),
-        None,
+        Runtimes {
+            traces: Some(&runtime),
+            ..Runtimes::default()
+        },
     )?;
     let state: SharedState = Arc::new(build_state_from_files(&config, access, documents)?);
     listener.state.get_or_init(|| state.clone());
@@ -619,14 +619,16 @@ fn the_module_needs_its_three_files_and_tls() -> TestResult {
 
 #[test]
 fn the_tls_settings_are_start_only_while_traces_are_served() -> TestResult {
-    assert!(start_only_keys(false, true, false).contains(&"tls_key") && start_only_keys(false, true, false).contains(&"tls_certificate"));
-    assert!(!start_only_keys(false, false, false).contains(&"tls_key"));
-    assert!(start_only_keys(false, true, false).contains(&TENANT_START_ONLY));
-    assert!(start_only_keys(true, false, false).contains(&TENANT_START_ONLY));
-    assert!(start_only_keys(false, false, true).contains(&TENANT_START_ONLY));
-    assert!(!start_only_keys(false, false, false).contains(&TENANT_START_ONLY));
+    assert!(
+        start_only_keys(false, true, false, false).contains(&"tls_key") && start_only_keys(false, true, false, false).contains(&"tls_certificate")
+    );
+    assert!(!start_only_keys(false, false, false, false).contains(&"tls_key"));
+    assert!(start_only_keys(false, true, false, false).contains(&TENANT_START_ONLY));
+    assert!(start_only_keys(true, false, false, false).contains(&TENANT_START_ONLY));
+    assert!(start_only_keys(false, false, true, false).contains(&TENANT_START_ONLY));
+    assert!(!start_only_keys(false, false, false, false).contains(&TENANT_START_ONLY));
     for key in [SETTING_TRACES_SETTINGS, SETTING_TRACES_SAMPLING, SETTING_SENDERS_FILE] {
-        assert!(start_only_keys(false, false, false).contains(&key), "{key}");
+        assert!(start_only_keys(false, false, false, false).contains(&key), "{key}");
     }
     assert_eq!(module_of("traces"), Some(Module::Traces));
     Ok(())
@@ -653,7 +655,7 @@ async fn a_router_without_its_runtime_and_a_missing_core_state_are_named() -> Te
     let (opened, _pg) = alerts::settings::open_pg_engine_as(&module_file, new_listener(), ACTOR)?;
     let permits = module_semaphores(&[Module::Traces]);
     let (_, held) = permits.first().ok_or("no permit")?.clone();
-    let refused = module_router(Module::Traces, &Arc::new(opened), &held, None, None, None, None);
+    let refused = module_router(Module::Traces, &Arc::new(opened), &held, Runtimes::default());
     assert_eq!(refused.err(), Some(PlatformError::MissingTracesRuntime));
     let bare = new_listener();
     push_senders(&bare, &SenderTable::new());

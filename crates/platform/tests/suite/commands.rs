@@ -19,7 +19,7 @@ use core_config::reload::{current_config, reload, ReloadOutcome};
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, int8_cell, Fake, Mode, Reply, INT8_OID, TEXT_OID};
 use platform::commands::{append_record, open_commands, CommandsFiles, CommandsRuntime};
-use platform::merge::{module_parts, ACTOR};
+use platform::merge::{module_parts, Runtimes, ACTOR};
 use platform::model::Module;
 use platform::types::{AppendFn, Permits};
 use rcgen::SanType;
@@ -184,7 +184,15 @@ pub async fn site_with_append(limits: Limits, pool: usize, append: AppendFn) -> 
     let first = open_commands(&files, &module_file, "acme", "platform", &listener)?;
     let runtime = CommandsRuntime { limits, append, ..first };
     let permits: Permits = vec![(Module::Commands, Arc::new(Semaphore::new(pool)))];
-    let (extra, access, documents) = module_parts(&[Module::Commands], &Arc::new(opened), &permits, None, None, None, Some(&runtime))?;
+    let (extra, access, documents) = module_parts(
+        &[Module::Commands],
+        &Arc::new(opened),
+        &permits,
+        Runtimes {
+            commands: Some(&runtime),
+            ..Runtimes::default()
+        },
+    )?;
     let state: SharedState = Arc::new(build_state_from_files(&config, access, documents)?);
     let mut catalog = builtin_catalog();
     catalog.insert(PINGER.to_owned(), permission_set(&["command.ping"]));

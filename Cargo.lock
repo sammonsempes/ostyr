@@ -5101,6 +5101,7 @@ dependencies = [
  "axum",
  "cases",
  "cert-inventory",
+ "chrono",
  "cloud-posture",
  "cmdb",
  "command-issue",

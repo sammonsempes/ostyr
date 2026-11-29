@@ -6,7 +6,8 @@ use crate::commands::{commands_files_of, open_commands};
 #[cfg(windows)]
 use crate::commands_unsupported::{commands_files_of, open_commands};
 use crate::merge::{
-    check_page_tenant, load_page_services, migration_plan, module_parts, modules_of, page_file_of, start_only_keys, weights_file_of, ACTOR,
+    check_page_tenant, load_page_services, migration_plan, module_parts, modules_of, page_file_of, silences_file_of, start_only_keys,
+    weights_file_of, Runtimes, ACTOR,
 };
 use crate::permits::{module_semaphores, start_permits};
 use crate::traces::{open_traces, require_tls, senders_startup, traces_files_of};
@@ -23,6 +24,7 @@ use core_config::reload::{open_engine, reload, ReloadContext, ReloadEngine};
 use core_config::signal::reload_on_signals;
 use core_config::watch::watch_files;
 use core_pg::migrate::migrate;
+use oncall::silence_file::open_live_silences;
 use risk_score::weights::{weights_loader, weights_state};
 use std::error::Error;
 use std::io::stdout;
@@ -134,6 +136,22 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         None => None,
     };
     let tenant = loaded.tenant.clone().unwrap_or_else(|| DEFAULT_TENANT.to_owned());
+    let (silence_engine, _silence_live) = match silences_file_of(&loaded.settings, &modules) {
+        Some(file) => {
+            let context = ReloadContext {
+                actor_id: ACTOR.to_owned(),
+                tenant: tenant.clone(),
+                module: loaded.name.clone(),
+                target: file.display().to_string(),
+                request_id: STARTUP_REQUEST.to_owned(),
+            };
+            let (first_silences, watched) = open_live_silences(&file, &tenant, module_audit(listener.clone()), context)?;
+            let opened_silences = Arc::new(first_silences);
+            let live_silences = keep_live_all(&opened_silences, &watched)?;
+            (Some(opened_silences), Some(live_silences))
+        }
+        None => (None, None),
+    };
     let traces = traces_files
         .as_ref()
         .map(|files| open_traces(files, &tenant, &loaded.name, &listener))
@@ -168,16 +186,24 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         &modules,
         &engine,
         &module_semaphores(&modules),
-        weights.as_ref(),
-        page.as_ref(),
-        traces.as_ref(),
-        commands.as_ref(),
+        Runtimes {
+            weights: weights.as_ref(),
+            page: page.as_ref(),
+            traces: traces.as_ref(),
+            commands: commands.as_ref(),
+            silences: silence_engine.as_ref(),
+            clock: None,
+        },
     )?;
     tokio::spawn(stop_on(listener.clone(), Box::pin(tokio::signal::ctrl_c())));
     tokio::spawn(announce(listener.clone()));
     let mut startup_reloads = api_startup_reloads(Arc::clone(&engine));
     if let Some(weights_engine) = weights {
         startup_reloads.push(Box::new(move || reload(&weights_engine)) as StartupReloadFn);
+    }
+    if let Some(held_silences) = &silence_engine {
+        let startup_engine = Arc::clone(held_silences);
+        startup_reloads.push(Box::new(move || reload(&startup_engine)) as StartupReloadFn);
     }
     if let Some(runtime) = &traces {
         startup_reloads.push(senders_startup(listener.clone(), Arc::clone(&runtime.senders)));
@@ -186,7 +212,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         Path::new(module_file),
         loaded,
         (router, access, documents),
-        &start_only_keys(page.is_some(), traces.is_some(), commands.is_some()),
+        &start_only_keys(page.is_some(), traces.is_some(), commands.is_some(), silence_engine.is_some()),
         listener,
         Some(log),
         startup_reloads,

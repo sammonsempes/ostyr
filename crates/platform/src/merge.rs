@@ -36,7 +36,11 @@ use core_pg::settings::PgSettings;
 use dhcp_kea::cursor::{MIGRATIONS as DHCP_MIGRATIONS, MIGRATION_NAMESPACE as DHCP_NAMESPACE};
 use grc::store::{MIGRATIONS as GRC_MIGRATIONS, MIGRATION_NAMESPACE as GRC_NAMESPACE};
 use hunt_packs::store::{MIGRATIONS as HUNT_MIGRATIONS, MIGRATION_NAMESPACE as HUNT_NAMESPACE};
+use oncall::api_model::OncallBackend;
+use oncall::backend::with_silences;
+use oncall::model::SilenceSnapshot;
 use oncall::store::{MIGRATIONS as ONCALL_MIGRATIONS, MIGRATION_NAMESPACE as ONCALL_NAMESPACE};
+use oncall::types::NowFn;
 use remote_shell::store::{MIGRATIONS as RSHELL_MIGRATIONS, MIGRATION_NAMESPACE as RSHELL_NAMESPACE};
 use response_playbooks::runs::{MIGRATIONS as PLAYBOOK_MIGRATIONS, MIGRATION_NAMESPACE as PLAYBOOK_NAMESPACE};
 use risk_score::api::{risk_access, risk_document, risk_router};
@@ -65,11 +69,16 @@ pub const SETTING_WEIGHTS_FILE: &str = "risk.weights_file";
 pub const SETTING_PAGE_FILE: &str = "status.page_file";
 
 
-pub const BASE_START_ONLY: [&str; 9] = [
+/// Optional: the index of the per-tenant silence files, live-reloaded; without it the silence list answers 503.
+pub const SETTING_SILENCES_FILE: &str = "oncall.silences_file";
+
+
+pub const BASE_START_ONLY: [&str; 10] = [
     SETTING_PG,
     SETTING_MODULES,
     SETTING_WEIGHTS_FILE,
     SETTING_PAGE_FILE,
+    SETTING_SILENCES_FILE,
     SETTING_TRACES_SETTINGS,
     SETTING_TRACES_SAMPLING,
     SETTING_SENDERS_FILE,
@@ -82,12 +91,12 @@ pub const BASE_START_ONLY: [&str; 9] = [
 pub const TLS_START_ONLY: [&str; 2] = [SETTING_TLS_CERTIFICATE, SETTING_TLS_KEY];
 
 
-/// The start-only entries: the settings read at start, the file `tenant` while the status page, traces or commands are served (the page tenant was checked against it, and the traces reload engines audit under the start tenant), and the TLS settings while traces are served.
-pub fn start_only_keys(page_selected: bool, traces_selected: bool, commands_selected: bool) -> Vec<&'static str> {
+/// The start-only entries: the settings read at start, the file `tenant` while the status page, traces, commands or the silence files are served (the page tenant was checked against it, and the traces reload engines audit under the start tenant), and the TLS settings while traces are served.
+pub fn start_only_keys(page_selected: bool, traces_selected: bool, commands_selected: bool, silences_selected: bool) -> Vec<&'static str> {
     BASE_START_ONLY
         .iter()
         .copied()
-        .chain((page_selected || traces_selected || commands_selected).then_some(TENANT_START_ONLY))
+        .chain((page_selected || traces_selected || commands_selected || silences_selected).then_some(TENANT_START_ONLY))
         .chain(traces_selected.then_some(TLS_START_ONLY).into_iter().flatten())
         .collect()
 }
@@ -226,6 +235,15 @@ pub fn weights_file_of(settings: &SettingsMap, modules: &[Module]) -> Result<Opt
 }
 
 
+/// The silence index of the module file, read only when `oncall` is selected and the setting is present.
+pub fn silences_file_of(settings: &SettingsMap, modules: &[Module]) -> Option<PathBuf> {
+    modules
+        .contains(&Module::Oncall)
+        .then(|| settings.get(SETTING_SILENCES_FILE).map(PathBuf::from))
+        .flatten()
+}
+
+
 /// The page file of the module file, required (and read) only when `status` is selected.
 pub fn page_file_of(settings: &SettingsMap, modules: &[Module]) -> Result<Option<PathBuf>, PlatformError> {
     if modules.contains(&Module::Status) {
@@ -275,15 +293,32 @@ pub fn load_page_services(file: &Path) -> Result<Arc<PageServices>, PlatformErro
 }
 
 
+/// The live engines and runtimes a module router may need; a module whose entry is absent is refused by name.
+#[derive(Clone, Copy, Default)]
+pub struct Runtimes<'a> {
+    pub weights: Option<&'a Arc<ReloadEngine<Weights>>>,
+    pub page: Option<&'a Arc<PageServices>>,
+    pub traces: Option<&'a TracesRuntime>,
+    pub commands: Option<&'a CommandsRuntime>,
+    pub silences: Option<&'a Arc<ReloadEngine<SilenceSnapshot>>>,
+    pub clock: Option<NowFn>,
+}
+
+
 pub fn module_router(
     module: Module,
     engine: &Arc<ReloadEngine<PgSettings>>,
     permits: &Arc<Semaphore>,
-    weights: Option<&Arc<ReloadEngine<Weights>>>,
-    page: Option<&Arc<PageServices>>,
-    traces: Option<&TracesRuntime>,
-    commands: Option<&CommandsRuntime>,
+    runtimes: Runtimes<'_>,
 ) -> Result<Router<SharedState>, PlatformError> {
+    let Runtimes {
+        weights,
+        page,
+        traces,
+        commands,
+        silences,
+        clock,
+    } = runtimes;
     match module {
         Module::Alerts => {
             let backend = alerts::backend::pg_backend(Arc::clone(engine), Arc::clone(permits));
@@ -302,10 +337,17 @@ pub fn module_router(
             Arc::clone(engine),
             Arc::clone(permits),
         ))),
-        Module::Oncall => Ok(oncall::api::oncall_router(oncall::backend::pg_backend(
-            Arc::clone(engine),
-            Arc::clone(permits),
-        ))),
+        Module::Oncall => {
+            let backend = oncall::backend::pg_backend(Arc::clone(engine), Arc::clone(permits));
+            let silenced = match silences {
+                Some(live) => with_silences(backend, Arc::clone(live)),
+                None => backend,
+            };
+            Ok(oncall::api::oncall_router(OncallBackend {
+                clock: clock.unwrap_or(silenced.clock),
+                ..silenced
+            }))
+        }
         Module::Dhcp => Ok(dhcp_kea::api::dhcp_router(dhcp_kea::backend::pg_backend(
             Arc::clone(engine),
             Arc::clone(permits),
@@ -417,15 +459,12 @@ pub fn module_parts(
     modules: &[Module],
     engine: &Arc<ReloadEngine<PgSettings>>,
     permits: &Permits,
-    weights: Option<&Arc<ReloadEngine<Weights>>>,
-    page: Option<&Arc<PageServices>>,
-    traces: Option<&TracesRuntime>,
-    commands: Option<&CommandsRuntime>,
+    runtimes: Runtimes<'_>,
 ) -> Result<Parts, PlatformError> {
     let access = merge_access(modules.iter().map(|module| module_access(*module)).collect())?;
     let router = modules.iter().try_fold(Router::new(), |merged, module| {
         let held = permits_of(permits, *module)?;
-        module_router(*module, engine, held, weights, page, traces, commands).map(|part| merged.merge(counted(part, *module)))
+        module_router(*module, engine, held, runtimes).map(|part| merged.merge(counted(part, *module)))
     })?;
     Ok((router, access, modules.iter().map(|module| module_document(*module)).collect()))
 }

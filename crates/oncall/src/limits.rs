@@ -238,3 +238,31 @@ pub const PURGE_IDLE_TIMEOUT_MILLIS: u64 = 2_000;
 
 /// Client deadline of a purge, milliseconds: always above `PURGE_SERVER_TIMEOUT_MILLIS`, so the server cancels first and nothing commits after the client gave up.
 pub const PURGE_CLIENT_DEADLINE_MILLIS: u64 = 5_000;
+
+
+pub const MAX_SILENCE_DAYS: i64 = 30;
+
+
+pub const SILENCE_SECONDS_PER_DAY: i64 = 86_400;
+
+
+/// A silence lasts at most this long.
+pub const MAX_SILENCE_SECONDS: i64 = MAX_SILENCE_DAYS * SILENCE_SECONDS_PER_DAY;
+
+
+/// A silence file may start a silence at most this far ahead, so future silences cannot fill the cap.
+pub const MAX_SILENCE_START_SECONDS: i64 = MAX_SILENCE_DAYS * SILENCE_SECONDS_PER_DAY;
+
+
+pub const MAX_SILENCE_TENANTS: u64 = 256;
+
+
+pub const DEFAULT_SILENCE_LIMIT: u32 = 50;
+
+
+/// A silence holds an `equal` matcher with a non-empty value on one of these labels: narrower than a tenant, the labels the apply slice fills.
+pub const SILENCE_ANCHOR_LABELS: [&str; 3] = ["rule", "asset", "check"];
+
+
+/// No matcher of a silence names one of these labels: they span a tenant or a whole class of alerts.
+pub const TENANT_WIDE_LABELS: [&str; 4] = ["tenant", "module", "source", "severity"];

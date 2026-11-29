@@ -1,7 +1,8 @@
 use crate::alert::{Alert, AlertPage, Event};
-use crate::api_model::{AlertListView, AlertView, ChangeRequest, ListQuery, OncallBackend};
+use crate::api_model::{AlertListView, AlertView, ChangeRequest, ListQuery, OncallBackend, SilenceListView, SilenceView};
 use crate::error::{ReadError, StoreError};
-use crate::limits::{MAX_FINGERPRINT_BYTES, MAX_OPEN_ALERTS};
+use crate::limits::{DEFAULT_SILENCE_LIMIT, MAX_FINGERPRINT_BYTES, MAX_NAME_LEN, MAX_OPEN_ALERTS, MAX_SILENCES, MAX_TEXT_LEN};
+use crate::model::{Silence, TenantSilences};
 use crate::rows::phase_name;
 use crate::store::valid_text;
 use crate::types::Refused;
@@ -21,7 +22,7 @@ use core_audit::log::append_declared;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_audit::types::ParameterMap;
 use core_auth::rbac::{PERMISSION_ONCALL_ACKNOWLEDGE, PERMISSION_ONCALL_READ};
-use core_pg::scope::{tenant_scope, TenantScope};
+use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
 use std::sync::Arc;
 use utoipa::openapi::OpenApi as OpenApiDocument;
 use utoipa::OpenApi;
@@ -34,6 +35,9 @@ pub const LIST_PATH: &str = "/oncall/alerts";
 
 
 pub const GET_PATH: &str = "/oncall/alerts/{id}";
+
+
+pub const SILENCES_PATH: &str = "/oncall/silences";
 
 
 pub const ACKNOWLEDGE_PATH: &str = "/oncall/alerts/{id}/acknowledge";
@@ -70,6 +74,18 @@ pub const UNREADABLE_CODE: &str = "unreadable_alert";
 pub const UNREADABLE_MESSAGE: &str = "the stored alert cannot be shown";
 
 
+pub const SILENCES_UNAVAILABLE_CODE: &str = "silences_unavailable";
+
+
+pub const SILENCES_UNAVAILABLE_MESSAGE: &str = "the silences of this tenant are not served by this instance";
+
+
+pub const SILENCES_NOT_CONFIGURED_CODE: &str = "silences_not_configured";
+
+
+pub const SILENCES_NOT_CONFIGURED_MESSAGE: &str = "this instance has no silence files configured";
+
+
 pub const FIRST_YEAR: i32 = 0;
 
 
@@ -78,8 +94,8 @@ pub const LAST_YEAR: i32 = 9999;
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(list_endpoint, get_endpoint, acknowledge_endpoint, resolve_endpoint),
-    components(schemas(AlertView, AlertListView, ChangeRequest))
+    paths(list_endpoint, get_endpoint, acknowledge_endpoint, resolve_endpoint, silences_endpoint),
+    components(schemas(AlertView, AlertListView, ChangeRequest, SilenceView, SilenceListView))
 )]
 pub struct OncallDoc;
 
@@ -99,6 +115,21 @@ pub fn parse_limit(text: Option<&str>) -> Result<u32, ApiError> {
             .then(|| digits.parse::<u32>().ok())
             .flatten()
             .filter(|size| (1..=MAX_OPEN_ALERTS).contains(size))
+            .ok_or(ApiError::BadRequest)
+    })
+}
+
+
+/// Digits only, 1 to `MAX_SILENCES`, default `DEFAULT_SILENCE_LIMIT`.
+pub fn parse_silence_limit(text: Option<&str>) -> Result<usize, ApiError> {
+    text.map_or(Ok(DEFAULT_SILENCE_LIMIT as usize), |digits| {
+        digits
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| digits.parse::<u64>().ok())
+            .flatten()
+            .filter(|size| (1..=MAX_SILENCES).contains(size))
+            .and_then(|size| usize::try_from(size).ok())
             .ok_or(ApiError::BadRequest)
     })
 }
@@ -133,6 +164,75 @@ pub fn alert_view(alert: &Alert) -> Result<AlertView, ReadError> {
         acknowledged_at: alert.acknowledged_at.map(rfc3339).transpose()?,
         resolved_at: alert.resolved_at.map(rfc3339).transpose()?,
     })
+}
+
+
+/// A silence whose text is not plain ASCII or whose times RFC 3339 cannot write is not shown.
+pub fn silence_view(silence: &Silence) -> Result<SilenceView, ReadError> {
+    let shown = valid_text(&silence.name, MAX_NAME_LEN as usize)
+        && valid_text(&silence.author, MAX_NAME_LEN as usize)
+        && valid_text(&silence.reason, MAX_TEXT_LEN as usize);
+    shown.then_some(()).ok_or(ReadError::Unrepresentable)?;
+    Ok(SilenceView {
+        name: silence.name.clone(),
+        author: silence.author.clone(),
+        reason: silence.reason.clone(),
+        starts_at: rfc3339(silence.starts_at)?,
+        expires_at: rfc3339(silence.expires_at)?,
+    })
+}
+
+
+/// The live silences (`expires_at` after `now`) by `expires_at` then name, at most `limit`; one that cannot be shown is skipped and counted, and only the rows examined before the limit is reached are counted.
+pub fn silence_list_view(found: Option<&TenantSilences>, now: DateTime<Utc>, limit: usize) -> SilenceListView {
+    let mut live: Vec<&Silence> = found.map_or_else(Vec::new, |tenant| {
+        tenant.silences.iter().filter(|silence| silence.expires_at > now).collect()
+    });
+    live.sort_by(|left, right| left.expires_at.cmp(&right.expires_at).then_with(|| left.name.cmp(&right.name)));
+    let (items, unwritable) = live.into_iter().fold((Vec::new(), 0), |(mut items, refused), silence| {
+        if items.len() >= limit {
+            (items, refused)
+        } else {
+            match silence_view(silence) {
+                Ok(view) => {
+                    items.push(view);
+                    (items, refused)
+                }
+                Err(_) => (items, refused + 1),
+            }
+        }
+    });
+    if unwritable > 0 {
+        tracing::warn!(unwritable, "stored silences refused and skipped");
+    }
+    SilenceListView {
+        items,
+        skipped: unwritable,
+        version: found.map(|tenant| tenant.version.clone()),
+    }
+}
+
+
+/// The list is served only for the tenant the instance loaded; any other tenant gets the fixed 503, never an empty list.
+pub fn silences_flow(identity: &ApiIdentity, backend: &OncallBackend, query: Result<ListQuery, ApiError>) -> Result<Response, ApiError> {
+    let parsed = query?;
+    let scope = scope_of(identity)?;
+    let limit = parse_silence_limit(parsed.limit.as_deref())?;
+    let snapshot = (backend.silences)();
+    let served = snapshot
+        .tenant
+        .as_deref()
+        .zip(snapshot.silences.as_ref())
+        .filter(|(owner, _)| *owner == tenant_of(&scope))
+        .map(|(_, found)| found);
+    match (snapshot.tenant.is_some(), served) {
+        (_, Some(found)) => Ok(Json(silence_list_view(Some(found), (backend.clock)(), limit)).into_response()),
+        (true, None) => {
+            tracing::warn!("silence list unavailable for this tenant on this instance");
+            Ok(silences_unavailable())
+        }
+        (false, None) => Ok(silences_not_configured()),
+    }
 }
 
 
@@ -190,6 +290,29 @@ pub fn unreadable() -> Response {
         },
     };
     (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
+}
+
+
+fn silences_refusal(code: &str, message: &str) -> Response {
+    let body = ErrorBody {
+        error: ErrorDetail {
+            code: code.to_owned(),
+            message: message.to_owned(),
+        },
+    };
+    (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+}
+
+
+/// This instance has no silence file for the caller's tenant (another tenant, or no entry): a fixed 503 that names neither tenant.
+pub fn silences_unavailable() -> Response {
+    silences_refusal(SILENCES_UNAVAILABLE_CODE, SILENCES_UNAVAILABLE_MESSAGE)
+}
+
+
+/// The instance has no `oncall.silences_file` key: a fixed 503, never an empty list.
+pub fn silences_not_configured() -> Response {
+    silences_refusal(SILENCES_NOT_CONFIGURED_CODE, SILENCES_NOT_CONFIGURED_MESSAGE)
 }
 
 
@@ -397,6 +520,33 @@ pub async fn list_endpoint(
 
 #[utoipa::path(
     get,
+    path = "/oncall/silences",
+    params(ListQuery),
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "The live silences of the tenant, from the silence file in force", body = SilenceListView),
+        (status = 400, description = "Malformed limit or unknown parameter", body = ErrorBody),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied", body = ErrorBody),
+        (status = 429, description = "Too many requests", body = ErrorBody),
+        (status = 503, description = "This instance has no silence file for the tenant, or no silence files configured", body = ErrorBody)
+    )
+)]
+pub async fn silences_endpoint(
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(backend): Extension<OncallBackend>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Response {
+    reply(silences_flow(
+        &identity,
+        &backend,
+        query.map(|found| found.0).map_err(|_rejection| ApiError::BadRequest),
+    ))
+}
+
+
+#[utoipa::path(
+    get,
     path = "/oncall/alerts/{id}",
     params(("id" = String, Path, description = "Alert id, digits only")),
     security(("bearer" = [])),
@@ -523,14 +673,15 @@ pub fn oncall_router(backend: OncallBackend) -> Router<SharedState> {
     Router::new()
         .route(LIST_PATH, get(list_endpoint))
         .route(GET_PATH, get(get_endpoint))
+        .route(SILENCES_PATH, get(silences_endpoint))
         .merge(writes)
         .layer(Extension(backend))
 }
 
 
-/// `oncall.read` for the two reads, `oncall.acknowledge` for the two writes, deny by default for the rest.
+/// `oncall.read` for the three reads, `oncall.acknowledge` for the two writes, deny by default for the rest.
 pub fn oncall_access() -> AccessTable {
-    let reads = [LIST_PATH, GET_PATH].map(|path| (route_key("GET", path), PERMISSION_ONCALL_READ));
+    let reads = [LIST_PATH, GET_PATH, SILENCES_PATH].map(|path| (route_key("GET", path), PERMISSION_ONCALL_READ));
     let writes = [ACKNOWLEDGE_PATH, RESOLVE_PATH].map(|path| (route_key("POST", path), PERMISSION_ONCALL_ACKNOWLEDGE));
     reads
         .into_iter()

@@ -16,7 +16,7 @@ use platform::commands::{
     TOO_LARGE, UNAVAILABLE,
 };
 use platform::error::PlatformError;
-use platform::merge::{migration_plan, module_of, module_router, start_only_keys};
+use platform::merge::{migration_plan, module_of, module_router, start_only_keys, Runtimes};
 use platform::model::Module;
 use platform::permits::{module_cap, pg_cap, SMALL_CAP};
 use std::collections::BTreeMap;
@@ -242,12 +242,12 @@ async fn a_cancelled_task_is_a_fixed_500_and_the_recorded_issue_is_taken_once() 
 #[test]
 fn the_module_is_wired_into_names_start_only_keys_migrations_caps_and_access() -> TestResult {
     assert_eq!(module_of("commands"), Some(Module::Commands));
-    assert!(start_only_keys(false, false, true).contains(&core_api::reload::TENANT_START_ONLY));
-    assert!(!start_only_keys(false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
-    assert!(start_only_keys(false, false, false).contains(&"commands.keys_file"));
-    assert!(start_only_keys(false, false, false).contains(&"commands.dir"));
-    assert!(!start_only_keys(false, false, false).contains(&"commands.key_id"));
-    assert!(!start_only_keys(false, false, false).contains(&"commands.routine_seed_file"));
+    assert!(start_only_keys(false, false, true, false).contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(!start_only_keys(false, false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(start_only_keys(false, false, false, false).contains(&"commands.keys_file"));
+    assert!(start_only_keys(false, false, false, false).contains(&"commands.dir"));
+    assert!(!start_only_keys(false, false, false, false).contains(&"commands.key_id"));
+    assert!(!start_only_keys(false, false, false, false).contains(&"commands.routine_seed_file"));
     assert!(migration_plan(&[Module::Commands])
         .iter()
         .any(|(namespace, _)| *namespace == "command_issue"));
@@ -279,7 +279,7 @@ async fn a_commands_module_without_a_runtime_is_a_named_error() -> TestResult {
     )?;
     let (opened, _pg) = alerts::settings::open_pg_engine_as(&module_file, new_listener(), platform::merge::ACTOR)?;
     let held = Arc::new(tokio::sync::Semaphore::new(1));
-    let refused = module_router(Module::Commands, &Arc::new(opened), &held, None, None, None, None);
+    let refused = module_router(Module::Commands, &Arc::new(opened), &held, Runtimes::default());
     assert_eq!(refused.err(), Some(PlatformError::MissingCommandsRuntime));
     Ok(())
 }
