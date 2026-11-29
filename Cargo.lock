@@ -1277,17 +1277,20 @@ version = "0.0.0"
 dependencies = [
  "alerts",
  "axum",
+ "base64 0.22.1",
  "core-api",
  "core-audit",
  "core-auth",
  "core-config",
  "core-pg",
+ "k8s-rbac",
  "libc",
  "net-topology",
  "pg-fake",
  "rcgen",
  "regex",
  "rustix 1.1.6",
+ "rustls",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -1302,7 +1305,9 @@ dependencies = [
  "tracing",
  "tracing-log",
  "tracing-subscriber",
+ "ureq 3.5.1",
  "utoipa",
+ "zeroize",
 ]
 
 [[package]]

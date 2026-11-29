@@ -8,11 +8,14 @@ publish = false
 [dependencies]
 alerts = { version = "0.0.0", path = "../alerts" }
 axum = "0.8"
+base64 = "0.22"
 core-api = { version = "0.0.0", path = "../core-api" }
 core-auth = { version = "0.0.0", path = "../core-auth" }
 core-config = { version = "0.0.0", path = "../core-config" }
 core-pg = { version = "0.0.0", path = "../core-pg" }
+k8s-rbac = { version = "0.0.0", path = "../k8s-rbac" }
 net-topology = { version = "0.0.0", path = "../net-topology" }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = "2"
 serde_json = { version = "1", features = ["raw_value"] }
@@ -23,7 +26,9 @@ thiserror = "2"
 time = "0.3"
 tokio = { version = "1", features = ["sync"] }
 tracing = "0.1"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 utoipa = { version = "5", features = ["axum_extras"] }
+zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
