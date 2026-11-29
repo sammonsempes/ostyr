@@ -12,7 +12,7 @@ pub enum RiskError {
     TooManyContributions { max: usize },
     #[error("more than {max} distinct entities")]
     TooManyEntities { max: usize },
-    #[error("entity id is empty, longer than {max} bytes or holds an unsafe character")]
+    #[error("entity id is empty, longer than {max} characters or not entity text")]
     BadEntityId { max: usize },
     #[error("false positive rate is above one million per million")]
     RateOutOfRange,

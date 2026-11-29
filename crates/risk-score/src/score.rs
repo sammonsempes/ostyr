@@ -1,6 +1,7 @@
 use crate::error::RiskError;
 use crate::model::{Contribution, EntityRef, Score, Severity, Weights};
-use ecs_normalise::suricata::is_unsafe;
+use alerts::entity::is_entity_text;
+use alerts::store::MAX_ENTITY_CHARS;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,7 +12,7 @@ pub const MAX_CONTRIBUTIONS: usize = 100_000;
 pub const MAX_ENTITIES: usize = 10_000;
 
 
-pub const MAX_ENTITY_ID_BYTES: usize = 256;
+pub const MAX_ENTITY_ID_CHARS: usize = MAX_ENTITY_CHARS;
 
 
 pub const DECAY_DAYS: i64 = 7;
@@ -81,10 +82,10 @@ pub fn entity_points(contribution: &Contribution, weights: &Weights, now: i64) -
 
 pub fn check_contribution(contribution: &Contribution) -> Result<(), RiskError> {
     let id = &contribution.entity.id;
-    let bad_id = id.is_empty() || id.len() > MAX_ENTITY_ID_BYTES || id.chars().any(is_unsafe);
+    let bad_id = id.is_empty() || !is_entity_text(id);
     let bad_rate = contribution.false_positive_rate > PER_MILLION;
     match (bad_id, bad_rate) {
-        (true, _) => Err(RiskError::BadEntityId { max: MAX_ENTITY_ID_BYTES }),
+        (true, _) => Err(RiskError::BadEntityId { max: MAX_ENTITY_ID_CHARS }),
         (false, true) => Err(RiskError::RateOutOfRange),
         (false, false) => Ok(()),
     }

@@ -7,7 +7,7 @@ use common::{
 };
 use risk_score::error::RiskError;
 use risk_score::model::{Contribution, EntityKind, EntityRef, Severity};
-use risk_score::score::{entity_points, over_threshold, score_entities, MAX_CONTRIBUTIONS, MAX_ENTITIES, MAX_ENTITY_ID_BYTES};
+use risk_score::score::{entity_points, over_threshold, score_entities, MAX_CONTRIBUTIONS, MAX_ENTITIES, MAX_ENTITY_ID_CHARS};
 use std::error::Error;
 
 
@@ -18,6 +18,15 @@ const FULL_DECAY_SECONDS: i64 = 604_800;
 
 
 const SKEW_SECONDS: i64 = 300;
+
+
+const THOUSAND_AND_ONE: usize = 1_025;
+
+
+const DIGEST_PREFIX_CHARS: usize = 211;
+
+
+const DIGEST_HEX_CHARS: usize = 32;
 
 
 fn points(contribution: &Contribution) -> Option<u128> {
@@ -168,13 +177,49 @@ fn too_many_entities_refused() -> Result<(), Box<dyn Error>> {
 
 #[test]
 fn bad_entity_ids_refused() -> Result<(), Box<dyn Error>> {
-    let long = "a".repeat(MAX_ENTITY_ID_BYTES + 1);
-    let longest = "a".repeat(MAX_ENTITY_ID_BYTES);
-    for id in ["", long.as_str(), "al\u{3164}ice", "a\nb"] {
+    let long = "a".repeat(MAX_ENTITY_ID_CHARS + 1);
+    let cjk_long = "\u{4e2d}".repeat(MAX_ENTITY_ID_CHARS + 1);
+    let thousand = "a".repeat(THOUSAND_AND_ONE);
+    for id in [
+        "",
+        long.as_str(),
+        cjk_long.as_str(),
+        thousand.as_str(),
+        "al\u{3164}ice",
+        "a\nb",
+        "a\0b",
+        "raw\u{202e}name",
+        "a\u{fe0f}b",
+        "a\u{a0}b",
+        "trailing ",
+    ] {
         let refused = score_entities(&[contribution(id, Severity::Low, NOW)], &weights(), NOW);
-        assert!(matches!(refused, Err(RiskError::BadEntityId { .. })));
+        assert!(matches!(refused, Err(RiskError::BadEntityId { .. })), "{id:?}");
     }
-    assert_eq!(score_entities(&[contribution(&longest, Severity::Low, NOW)], &weights(), NOW)?.len(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn entity_texts_accepted() -> Result<(), Box<dyn Error>> {
+    let longest = "a".repeat(MAX_ENTITY_ID_CHARS);
+    let cjk = "\u{4e2d}".repeat(MAX_ENTITY_ID_CHARS);
+    let digest_mark = format!("{}[cut sha256:{}]", "h".repeat(DIGEST_PREFIX_CHARS), "0".repeat(DIGEST_HEX_CHARS));
+    for id in [
+        longest.as_str(),
+        cjk.as_str(),
+        digest_mark.as_str(),
+        "x",
+        "CORP\\u{5c}alice",
+        "CORP\\alice",
+        "\u{fffd}ok",
+    ] {
+        assert_eq!(
+            score_entities(&[contribution(id, Severity::Low, NOW)], &weights(), NOW)?.len(),
+            1,
+            "{id:?}"
+        );
+    }
     assert_eq!(entity("x").id, "x");
     Ok(())
 }
