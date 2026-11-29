@@ -268,11 +268,18 @@ const EXPECTED_COLUMNS: &str =
      AND table_name OPERATOR(pg_catalog.=) 'schema_migrations'";
 
 
+const EXPECTED_IDENTITY: &str = "SELECT c.relkind::pg_catalog.text, (c.relowner OPERATOR(pg_catalog.=) d.datdba)::pg_catalog.text \
+     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
+     JOIN pg_catalog.pg_database d ON d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database() \
+     WHERE n.nspname OPERATOR(pg_catalog.=) 'public' AND c.relname OPERATOR(pg_catalog.=) 'schema_migrations' LIMIT 2";
+
+
 #[test]
 fn the_record_statements_are_pinned_as_exact_qualified_text() -> Result<(), Box<dyn Error>> {
     assert_eq!(bootstrap_script(), EXPECTED_BOOTSTRAP);
     assert_eq!(applied_sql("store")?, EXPECTED_APPLIED);
     assert_eq!(COLUMNS_SQL, EXPECTED_COLUMNS);
+    assert_eq!(core_pg::migrate::IDENTITY_SQL, EXPECTED_IDENTITY);
     let expected_script = format!(
         "SELECT pg_catalog.pg_advisory_xact_lock(7021103100); SET LOCAL lock_timeout = 3000; SET LOCAL client_connection_check_interval = 10000; \
          INSERT INTO public.schema_migrations (namespace, version, digest) \

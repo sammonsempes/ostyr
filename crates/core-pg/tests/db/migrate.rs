@@ -3,9 +3,9 @@ use crate::fake::Reply;
 use crate::query::client_with;
 use crate::types::Handler;
 use core_pg::error::PgError;
-use core_pg::migrate::{digest_of, migrate, read_applied, Migration, MAX_APPLIED_ROWS};
+use core_pg::migrate::{digest_of, migrate, read_applied, Migration, IDENTITY_SQL, MAX_APPLIED_ROWS};
 use std::error::Error;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -56,11 +56,47 @@ const SECOND: Migration = Migration {
 
 
 pub fn committed(inner: Handler) -> Handler {
+    let created = AtomicBool::new(false);
     Arc::new(move |sql| {
         if sql.contains("SHOW default_transaction_isolation") {
             Reply::Rows(vec![vec!["read committed".to_owned()]])
+        } else if sql == IDENTITY_SQL {
+            if created.load(Ordering::SeqCst) {
+                Reply::Rows(vec![ordinary_row()])
+            } else {
+                Reply::Rows(Vec::new())
+            }
         } else {
+            if sql.contains("CREATE TABLE IF NOT EXISTS public.schema_migrations") {
+                created.store(true, Ordering::SeqCst);
+            }
             inner(sql)
+        }
+    })
+}
+
+
+fn ordinary_row() -> Vec<String> {
+    vec!["r".to_owned(), "true".to_owned()]
+}
+
+
+fn identity_handler(identity: Vec<Vec<String>>, bootstrap: Reply) -> Handler {
+    Arc::new(move |sql| {
+        if sql.contains("SHOW default_transaction_isolation") {
+            Reply::Rows(vec![vec!["read committed".to_owned()]])
+        } else if sql == IDENTITY_SQL {
+            Reply::Rows(identity.clone())
+        } else if sql.contains("CREATE TABLE IF NOT EXISTS public.schema_migrations") {
+            bootstrap.clone()
+        } else if sql.contains("information_schema.columns") {
+            Reply::Rows(vec![vec!["namespace".to_owned()]])
+        } else if sql.contains("FROM public.schema_migrations") {
+            Reply::Rows(Vec::new())
+        } else if sql.contains("DENIED") {
+            Reply::Error("42501")
+        } else {
+            Reply::Done
         }
     })
 }
@@ -536,6 +572,104 @@ async fn a_server_lock_timeout_names_the_migration_and_the_lock_deadline() -> Re
     assert!(
         matches!(&error, PgError::MigrationLockWait { namespace, version, seconds } if namespace == NAMESPACE && version == "0001_init" && *seconds == DEADLINE.as_secs()),
         "{error}"
+    );
+    Ok(())
+}
+
+
+const DENIED: Migration = Migration {
+    version: "0001_denied",
+    sql: "SELECT 'DENIED';",
+};
+
+
+#[tokio::test]
+async fn an_existing_ordinary_table_skips_the_create_statement() -> Result<(), Box<dyn Error>> {
+    let (client, mut fake, _dir) = client_with(identity_handler(vec![ordinary_row()], Reply::Error("42501"))).await?;
+    assert!(migrate(&client, NAMESPACE, &[], DEADLINE).await?.is_empty());
+    let statements = drain(&mut fake.statements);
+    assert!(!statements.iter().any(|sql| sql.contains("CREATE TABLE IF NOT EXISTS")), "{statements:?}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_missing_table_that_the_role_cannot_create_is_named() -> Result<(), Box<dyn Error>> {
+    let (client, _fake, _dir) = client_with(identity_handler(Vec::new(), Reply::Error("42501"))).await?;
+    let result = migrate(&client, NAMESPACE, &[], DEADLINE).await;
+    assert!(matches!(result, Err(PgError::RecordTableUncreatable)), "{result:?}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn another_bootstrap_failure_keeps_its_server_form() -> Result<(), Box<dyn Error>> {
+    let (client, _fake, _dir) = client_with(identity_handler(Vec::new(), Reply::Error("53100"))).await?;
+    let result = migrate(&client, NAMESPACE, &[], DEADLINE).await;
+    assert!(matches!(result, Err(PgError::Server { ref code, .. }) if code == "53100"), "{result:?}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_table_that_is_still_missing_after_the_bootstrap_is_refused() -> Result<(), Box<dyn Error>> {
+    let (client, _fake, _dir) = client_with(identity_handler(Vec::new(), Reply::Done)).await?;
+    let result = migrate(&client, NAMESPACE, &[], DEADLINE).await;
+    assert!(
+        matches!(result, Err(PgError::ForeignRecordTable { ref relkind }) if relkind == "absent"),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_planted_view_is_refused_by_its_relkind() -> Result<(), Box<dyn Error>> {
+    let view = vec!["v".to_owned(), "true".to_owned()];
+    let (client, _fake, _dir) = client_with(identity_handler(vec![view], Reply::Done)).await?;
+    let result = migrate(&client, NAMESPACE, &[], DEADLINE).await;
+    assert!(
+        matches!(result, Err(PgError::ForeignRecordTable { ref relkind }) if relkind == "v"),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_table_owned_by_another_role_is_refused() -> Result<(), Box<dyn Error>> {
+    let foreign = vec!["r".to_owned(), "false".to_owned()];
+    let (client, mut fake, _dir) = client_with(identity_handler(vec![foreign], Reply::Done)).await?;
+    let result = migrate(&client, NAMESPACE, &[FIRST], DEADLINE).await;
+    assert!(
+        matches!(result, Err(PgError::ForeignRecordTable { ref relkind }) if relkind == "r"),
+        "{result:?}"
+    );
+    assert!(!drain(&mut fake.statements).iter().any(|sql| sql.contains("INSERT INTO")));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_hostile_relkind_text_is_cut_to_one_letter() -> Result<(), Box<dyn Error>> {
+    let hostile = vec!["\u{1b}[31mxyz".to_owned(), "true".to_owned()];
+    let (client, _fake, _dir) = client_with(identity_handler(vec![hostile], Reply::Done)).await?;
+    let result = migrate(&client, NAMESPACE, &[], DEADLINE).await;
+    assert!(
+        matches!(result, Err(PgError::ForeignRecordTable { ref relkind }) if relkind == "m"),
+        "{result:?}"
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_pending_migration_denied_by_the_server_is_named() -> Result<(), Box<dyn Error>> {
+    let (client, _fake, _dir) = client_with(identity_handler(vec![ordinary_row()], Reply::Done)).await?;
+    let result = migrate(&client, NAMESPACE, &[DENIED], DEADLINE).await;
+    assert!(
+        matches!(result, Err(PgError::MigrationDenied { ref namespace, ref version }) if namespace == NAMESPACE && version == "0001_denied"),
+        "{result:?}"
     );
     Ok(())
 }

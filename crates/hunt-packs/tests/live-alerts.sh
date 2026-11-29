@@ -218,7 +218,7 @@ SQL
 admin <<SQL
 CREATE ROLE hunt_min LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD 'hunt-min-pass';
 GRANT CONNECT ON DATABASE $POSTGRES_DATABASE TO hunt_min;
-GRANT USAGE, CREATE ON SCHEMA public TO hunt_min;
+GRANT USAGE ON SCHEMA public TO hunt_min;
 GRANT SELECT ON public.schema_migrations TO hunt_min;
 GRANT INSERT ON alerts, alert_outbox, playbook_outbox TO hunt_min;
 GRANT SELECT (tenant, id) ON alerts TO hunt_min;
@@ -236,9 +236,10 @@ sql -F ' ' -c "SELECT rule_id, count(*) FROM alerts WHERE tenant = 'thaa' GROUP 
 echo "a statement outside the grants, as hunt_min (expect permission denied):"
 PGPASSWORD=hunt-min-pass PGSSLROOTCERT=$DATASTORE_CA PGSSLMODE=verify-full psql -h "$DATASTORE_DOMAIN" -p "$POSTGRES_PORT" -U hunt_min -d "$POSTGRES_DATABASE" -At \
     -c "DELETE FROM alerts WHERE tenant = 'thaa'" 2>&1 || true
-echo "without CREATE on public the start is refused (expect an error, not a start):"
-admin <<<"REVOKE CREATE ON SCHEMA public FROM hunt_min;"
+echo "against an existing table the role has no CREATE on public and the tick above started (T1041); the table missing, the start is refused by name (expect RecordTableUncreatable):"
+admin <<<"ALTER TABLE public.schema_migrations RENAME TO schema_migrations_held;"
 timeout 20 "$BIN/ostyr-hunt" "$WORK/hunt-min.yaml" >"$WORK/min2.log" 2>&1 || true
+admin <<<"ALTER TABLE public.schema_migrations_held RENAME TO schema_migrations;"
 grep -v ' DEBUG ' "$WORK/min2.log" | tail -2
 reset_alerts
 reset_state

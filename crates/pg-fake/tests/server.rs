@@ -106,6 +106,24 @@ async fn the_isolation_check_of_migrate_is_answered_read_committed() -> Result<(
 
 
 #[tokio::test]
+async fn the_record_table_is_absent_until_the_bootstrap_is_seen() -> Result<(), Box<dyn Error>> {
+    assert_eq!(pg_fake::fake::IDENTITY_QUERY, core_pg::migrate::IDENTITY_SQL);
+    assert!(core_pg::migrate::bootstrap_script().contains(pg_fake::fake::BOOTSTRAP_MARKER));
+    let (connected, _fake, _dir) = client_with("p").await?;
+    let client = connected?;
+    assert!(client
+        .simple_query(pg_fake::fake::IDENTITY_QUERY)
+        .await?
+        .iter()
+        .all(|message| !matches!(message, tokio_postgres::SimpleQueryMessage::Row(_))));
+    client.simple_query(pg_fake::fake::BOOTSTRAP_MARKER).await?;
+    let rows = client.query(pg_fake::fake::IDENTITY_QUERY, &[]).await?;
+    assert_eq!(rows.first().ok_or("no row")?.get::<_, String>(1), "true");
+    Ok(())
+}
+
+
+#[tokio::test]
 async fn a_wrong_password_is_refused_and_reported() -> Result<(), Box<dyn Error>> {
     let (client, mut fake, _dir) = client_with("wrong").await?;
     assert!(client.is_err());
