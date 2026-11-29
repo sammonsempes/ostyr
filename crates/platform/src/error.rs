@@ -39,6 +39,10 @@ pub enum PlatformError {
     MissingCommandsRuntime,
     #[error("the commands module is not available on this platform")]
     CommandsUnsupported,
+    #[error("settings.events.settings_file is required by the events module")]
+    MissingEventsSettings,
+    #[error("the events module has no runtime")]
+    MissingEventsRuntime,
     #[error("a selected module has no connection semaphore")]
     MissingPermits,
 }

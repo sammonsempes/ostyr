@@ -48,6 +48,10 @@
       "file": "secrets/api_tls.key",
       "name": "ostyr_api_tls_key"
     },
+    "clickhouse_events_password": {
+      "file": "secrets/clickhouse_events_password",
+      "name": "ostyr_clickhouse_events_password"
+    },
     "clickhouse_ingest_password": {
       "file": "secrets/clickhouse_ingest_password",
       "name": "ostyr_clickhouse_ingest_password"
@@ -686,6 +690,10 @@
         {
           "source": "store_key",
           "target": "/run/secrets/store_key"
+        },
+        {
+          "source": "clickhouse_events_password",
+          "target": "/run/secrets/clickhouse_events_password"
         }
       ],
       "security_opt": [
