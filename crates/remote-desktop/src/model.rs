@@ -256,3 +256,11 @@ pub struct RendezvousMessage {
     #[prost(oneof = "RendezvousUnion", tags = "18")]
     pub union: Option<RendezvousUnion>,
 }
+
+
+/// The key files the keys engine reads; a settings reload replaces them, the engine and its replay set stay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyPaths {
+    pub keys: std::path::PathBuf,
+    pub agent: Option<std::path::PathBuf>,
+}

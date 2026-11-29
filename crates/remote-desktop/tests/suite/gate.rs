@@ -6,16 +6,17 @@ use crate::common::gate::{
 use crate::common::types::TestResult;
 use crate::common::{claims, PEER, TENANT};
 use crate::common::{replace_file, token_with, OTHER_SEED};
-use core_config::reload::reload;
+use core_config::reload::{current_config, reload};
 use remote_desktop::admission::gauges;
 use remote_desktop::frame::{decode_request_relay, read_frame_async};
 use remote_desktop::gate::{
     admit_half, check_cancel, flush_refusals, handle_connection, identify, note_refusal, open_upstream, refuse, refuse_signed, relay_pair,
     remove_pending, same_peer, upstream_uuid, verify_claims,
 };
-use remote_desktop::gate_model::{Admission, Arrival, Halves, Limits, Pair, Paired, Snapshot};
+use remote_desktop::gate_model::{Admission, Arrival, Halves, Limits, Pair, Snapshot};
 use remote_desktop::model::{ConnType, RelayClaims, RequestRelay, Role, NONCE_LENGTH, SESSION_ID_LENGTH};
 use remote_desktop::sign::os_random;
+use remote_desktop::types::Delivery;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -96,7 +97,7 @@ fn refused(result: Result<Admission, remote_desktop::gate_model::Refusal>) -> Re
 }
 
 
-fn waiting_of(admission: Admission) -> Result<(oneshot::Receiver<Paired>, Box<Arrival>), Box<dyn std::error::Error>> {
+fn waiting_of(admission: Admission) -> Result<(oneshot::Receiver<Delivery>, Box<Arrival>), Box<dyn std::error::Error>> {
     match admission {
         Admission::Waiting(receiver, held) => Ok((receiver, held)),
         Admission::Paired => Err("the half did not wait".into()),
@@ -711,10 +712,12 @@ async fn a_failing_audit_is_logged_and_never_stops_the_flush() -> TestResult {
 async fn identify_and_verify_claims_follow_the_check_order() -> TestResult {
     let rig = rig(Limits::default())?;
     let request = viewer_request(VIEWER_NONCE, UUID)?;
-    let found = identify(&rig.gate, &request)?;
+    let found = identify(&rig.gate, &current_config(&rig.gate.live), &request)?;
     assert_eq!(found.tenant, TENANT);
-    verify_claims(&rig.gate, &request, &found)?;
-    let replay = verify_claims(&rig.gate, &request, &found).err().ok_or("replay accepted")?;
+    verify_claims(&rig.gate, &current_config(&rig.gate.live), &request, &found)?;
+    let replay = verify_claims(&rig.gate, &current_config(&rig.gate.live), &request, &found)
+        .err()
+        .ok_or("replay accepted")?;
     assert_eq!(replay.session, Some(found.session_id));
     assert_eq!(replay.tenant.as_deref(), Some(TENANT));
     Ok(())
@@ -900,38 +903,5 @@ fn frame_of_matches_the_wire_form_the_reader_expects() -> TestResult {
     };
     let frame = frame_of(request);
     assert_eq!(frame.first().map(|byte| usize::from(byte >> LENGTH_SHIFT)), Some(frame.len() - 1));
-    Ok(())
-}
-
-
-#[tokio::test]
-async fn the_second_upstream_connect_waits_for_the_gap_after_the_first_write() -> TestResult {
-    let stamps = Arc::new(Mutex::new(Vec::new()));
-    let kept = Arc::clone(&stamps);
-    let connector: remote_desktop::types::ConnectFn = Box::new(move |_address| {
-        kept.lock().unwrap_or_else(PoisonError::into_inner).push(std::time::Instant::now());
-        Box::pin(async {
-            let (near, far) = duplex(crate::common::gate::DUPLEX_BYTES);
-            std::mem::forget(far);
-            let (read, write) = split(near);
-            Ok(Halves {
-                read: Box::new(read),
-                write: Box::new(write),
-            })
-        })
-    });
-    let gap = Duration::from_millis(SHORT_MILLIS * TWO as u64);
-    let limits = Limits {
-        upstream_gap: gap,
-        ..Limits::default()
-    };
-    let rig = rig_with(limits, Some(connector), os_random, RELAY_KEY, None)?;
-    let relay_claims = claims(VIEWER_NONCE);
-    let (_keep, cancel) = watch::channel(false);
-    relay_pair(&rig.gate, pair_for(&rig, &relay_claims)?, cancel).await?;
-    let times = stamps.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    assert_eq!(times.len(), TWO);
-    let spacing = times.get(1).zip(times.first()).map(|(second, first)| second.duration_since(*first));
-    assert!(spacing.is_some_and(|elapsed| elapsed >= gap));
     Ok(())
 }

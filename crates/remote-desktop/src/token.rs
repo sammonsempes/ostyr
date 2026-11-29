@@ -154,7 +154,7 @@ pub fn signed_parts(verifier: &Verifier, token: &str, clock: u64) -> Result<(Rel
 }
 
 
-/// The claims of a token whose signature, claims grammar and key binding hold (no expectation, no single use): a gate reads the role here.
+/// The claims of a token whose signature, claims grammar, key binding and times hold (no expectation, no single use): a gate reads the role here.
 pub fn signed_claims(verifier: &Verifier, token: &str, now: u64) -> Result<RelayClaims, TokenError> {
     check_size(token)?;
     let clock = observe_clock(verifier, now);
@@ -162,6 +162,7 @@ pub fn signed_claims(verifier: &Verifier, token: &str, now: u64) -> Result<Relay
     let claims = decode_claims(&envelope.claims)?;
     check_claims(&claims)?;
     check_binding(&envelope.key_id, &claims)?;
+    check_times(&claims, clock)?;
     Ok(claims)
 }
 
