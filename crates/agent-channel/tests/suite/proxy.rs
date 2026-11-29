@@ -585,7 +585,7 @@ async fn a_header_that_is_not_complete_before_its_deadline_is_refused_whatever_a
 }
 
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn one_deadline_covers_the_whole_header_not_each_read() -> TestResult {
     let _logging = scoped_logging();
     let rig = start_rig(|_| {}, Duration::from_millis(GAP_HEADER_MILLIS)).await?;
