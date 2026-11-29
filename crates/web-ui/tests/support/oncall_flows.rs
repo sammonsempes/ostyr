@@ -24,9 +24,6 @@ const ACKNOWLEDGE_FORM: &str = "action=\"/oncall/7/acknowledge\"";
 const RESOLVE_FORM: &str = "action=\"/oncall/7/resolve\"";
 
 
-const BAD_ID_CALLS: usize = 8;
-
-
 const OVERSIZED_FORM_BYTES: usize = 4096;
 
 
@@ -130,15 +127,16 @@ async fn a_write_without_the_session_token_is_refused_before_any_call() -> TestR
 async fn a_bad_id_is_not_found_without_any_api_call() -> TestResult {
     let rig = harness(Mode::Normal).await?;
     let session = sign_in(&rig).await?;
+    let token = csrf_of(&rig, &session).await?;
     let before = requests_of(&rig);
     for bad in ["1%2F..%2F2", "-1", "99999999999999999999", "%00"] {
         for action in ["acknowledge", "resolve"] {
-            let reply = write_form(&rig, &session, &format!("/oncall/{bad}/{action}"), &[]).await?;
+            let reply = post_token(&rig, &session, &token, &format!("/oncall/{bad}/{action}")).await?;
             assert_eq!(reply.status, StatusCode::NOT_FOUND, "{bad} {action}");
         }
     }
     assert!(writes_of(&rig)?.is_empty());
-    assert_eq!(requests_of(&rig) - before, BAD_ID_CALLS);
+    assert_eq!(requests_of(&rig) - before, 0);
     Ok(())
 }
 

@@ -5,10 +5,10 @@ mod types;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use types::TestResult;
 use web_ui::api::{
-    alerts_path, assets_path, cases_path, cert_filter, certs_path, check_asset_detail, check_asset_page, classify, conflict_failure, encode_asset_id,
-    get_alert, get_case, unreadable_failure, valid_asset_cursor, valid_asset_id, valid_cert_cursor, valid_cursor, valid_id, valid_token,
-    MAX_ASSET_ATTRIBUTES, MAX_ASSET_CURSOR_CHARS, MAX_ASSET_ID_BYTES, MAX_ASSET_KEYS, MAX_COMMENT_CHARS, MAX_CURSOR_CHARS, MAX_NOTE_CHARS,
-    MAX_TOKEN_BYTES,
+    alerts_path, assets_path, cases_path, cert_filter, certs_path, check_asset_detail, check_asset_page, classify, conflict_failure,
+    conflict_failure_for, encode_asset_id, get_alert, get_case, unreadable_failure, valid_asset_cursor, valid_asset_id, valid_cert_cursor,
+    valid_cursor, valid_id, valid_token, MAX_ASSET_ATTRIBUTES, MAX_ASSET_CURSOR_CHARS, MAX_ASSET_ID_BYTES, MAX_ASSET_KEYS, MAX_COMMENT_CHARS,
+    MAX_CURSOR_CHARS, MAX_NOTE_CHARS, MAX_TOKEN_BYTES,
 };
 use web_ui::api::{hunts_path, valid_hunt_cursor, valid_pack_id, MAX_HUNT_CURSOR_CHARS, MAX_PACK_ID_CHARS};
 use web_ui::api::{
@@ -874,5 +874,33 @@ fn the_posture_path_and_item_scan_follow_the_apis_limit() -> TestResult {
     let items = |count: usize| format!("{{\"items\":[{}]}}", vec!["null"; count].join(","));
     assert!(scan_state_items(items(POSTURE_LIMIT).as_bytes(), POSTURE_LIMIT).is_ok());
     assert!(scan_state_items(items(POSTURE_LIMIT + 1).as_bytes(), POSTURE_LIMIT).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn the_generic_conflict_code_means_the_oncall_text_on_oncall_routes_only() -> TestResult {
+    let generic = b"{\"error\":{\"code\":\"conflict\",\"message\":\"m\"}}";
+    let other = b"{\"error\":{\"code\":\"full\",\"message\":\"m\"}}";
+    assert!(matches!(
+        conflict_failure_for("oncall/alerts/7/resolve", generic),
+        ApiFailure::Conflict("error_oncall_changed")
+    ));
+    assert!(matches!(
+        conflict_failure_for("oncall/alerts/7/resolve", other),
+        ApiFailure::Conflict("error_comment_full")
+    ));
+    assert!(matches!(
+        conflict_failure_for("oncall/alerts/7/resolve", b"not json"),
+        ApiFailure::Status(CONFLICT)
+    ));
+    for path in ["assets/7", "cases/c/actions", "status-page/x", ""] {
+        assert!(matches!(conflict_failure_for(path, generic), ApiFailure::Status(CONFLICT)), "{path}");
+        assert!(
+            matches!(conflict_failure_for(path, other), ApiFailure::Conflict("error_comment_full")),
+            "{path}"
+        );
+    }
+    assert!(matches!(conflict_failure(generic), ApiFailure::Status(CONFLICT)));
     Ok(())
 }

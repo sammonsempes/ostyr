@@ -204,6 +204,7 @@ pub fn failure_class(failure: &ApiFailure) -> &'static str {
         ApiFailure::Unauthorized => "unauthorized",
         ApiFailure::Forbidden => "forbidden",
         ApiFailure::NotFound => "not_found",
+        ApiFailure::BadId => "bad_id",
         ApiFailure::Throttled => "throttled",
         ApiFailure::BadRequest => "bad_request",
         ApiFailure::Unavailable(_) => "unavailable",
@@ -224,7 +225,7 @@ pub fn api_refusal(language: Language, csrf: Option<&str>, failure: &ApiFailure)
     tracing::warn!(class, "API call failed");
     match failure {
         ApiFailure::Unauthorized | ApiFailure::Forbidden => refusal(language, csrf, StatusCode::FORBIDDEN, "error_forbidden"),
-        ApiFailure::NotFound => refusal(language, csrf, StatusCode::NOT_FOUND, "error_not_found"),
+        ApiFailure::NotFound | ApiFailure::BadId => refusal(language, csrf, StatusCode::NOT_FOUND, "error_not_found"),
         ApiFailure::Throttled => refusal(language, csrf, StatusCode::TOO_MANY_REQUESTS, "error_throttled"),
         ApiFailure::BadRequest => refusal(language, csrf, StatusCode::BAD_REQUEST, "error_bad_request"),
         ApiFailure::Conflict(key) => refusal(language, csrf, StatusCode::CONFLICT, key),

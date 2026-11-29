@@ -95,7 +95,7 @@ pub const MAX_COMMENT_CHARS: usize = 8_192;
 pub const MAX_NOTE_CHARS: usize = 2_048;
 
 
-pub const CONFLICT_CODES: [(&str, &str); 8] = [
+pub const CONFLICT_CODES: [(&str, &str); 7] = [
     ("transition_not_allowed", "error_transition_not_allowed"),
     ("resolution_required", "error_resolution_required"),
     ("case_changed", "error_case_changed"),
@@ -103,8 +103,15 @@ pub const CONFLICT_CODES: [(&str, &str); 8] = [
     ("run_changed", RUN_CHANGED_KEY),
     ("triage_changed", "error_triage_changed"),
     ("alerts_full", "error_alerts_full"),
-    ("conflict", "error_oncall_changed"),
 ];
+
+
+/// The on-call API's generic 409 code, mapped only on its own routes: other modules send `conflict` too.
+pub const ONCALL_CONFLICT_CODE: (&str, &str) = ("conflict", "error_oncall_changed");
+
+
+/// The path prefix of the on-call API routes.
+pub const ONCALL_PATH_PREFIX: &str = "oncall/";
 
 
 /// The text key of the posture API's 409 `run_changed`.
@@ -295,12 +302,24 @@ pub async fn call_window(
         .fold(request, |pending, text| pending.header(CONTENT_TYPE, JSON_TYPE).body(text));
     let response = request.send().await.map_err(unavailable)?;
     match response.status() {
-        StatusCode::CONFLICT => Err(conflict_failure(&read_capped(response, limit).await?)),
+        StatusCode::CONFLICT => Err(conflict_failure_for(path, &read_capped(response, limit).await?)),
         StatusCode::UNPROCESSABLE_ENTITY => Err(unreadable_failure(&read_capped(response, limit).await?)),
         status => {
             classify(status)?;
             read_capped(response, limit).await
         }
+    }
+}
+
+
+/// `conflict_failure`, plus the on-call generic code on the on-call routes only.
+pub fn conflict_failure_for(path: &str, body: &[u8]) -> ApiFailure {
+    let oncall = path.starts_with(ONCALL_PATH_PREFIX)
+        && serde_json::from_slice::<ErrorEnvelope>(body).is_ok_and(|envelope| envelope.error.code == ONCALL_CONFLICT_CODE.0);
+    if oncall {
+        ApiFailure::Conflict(ONCALL_CONFLICT_CODE.1)
+    } else {
+        conflict_failure(body)
     }
 }
 
@@ -1521,7 +1540,7 @@ pub async fn get_oncall_alert(client: &ApiClient, source: IpAddr, token: &Secret
                 Err(ApiFailure::Malformed("alert id differs"))
             }
         }
-        None => Err(ApiFailure::NotFound),
+        None => Err(ApiFailure::BadId),
     }
 }
 
@@ -1563,7 +1582,7 @@ pub async fn post_oncall_change(
                 Err(ApiFailure::Malformed("alert id differs"))
             }
         }
-        None => Err(ApiFailure::NotFound),
+        None => Err(ApiFailure::BadId),
     }
 }
 

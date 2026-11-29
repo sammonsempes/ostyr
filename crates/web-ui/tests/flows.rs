@@ -1791,6 +1791,7 @@ async fn each_failure_has_a_fixed_class_name() -> TestResult {
         (ApiFailure::Unauthorized, "unauthorized"),
         (ApiFailure::Forbidden, "forbidden"),
         (ApiFailure::NotFound, "not_found"),
+        (ApiFailure::BadId, "bad_id"),
         (ApiFailure::Throttled, "throttled"),
         (ApiFailure::BadRequest, "bad_request"),
         (unavailable, "unavailable"),
