@@ -148,7 +148,7 @@ fn a_read_only_token_gives_the_inventory_and_sends_the_header() -> TestResult {
     assert_eq!(request_lines(&seen), vec![PERMISSIONS_LINE, RESOURCES_LINE]);
     assert!(seen
         .iter()
-        .all(|entry| entry.authorization.as_deref() == Some(format!("PVEAPIToken={TOKEN}").as_str())));
+        .all(|entry| entry.credential.as_deref() == Some(format!("PVEAPIToken={TOKEN}").as_str())));
     assert!(!inventory_items(&inventory).is_empty());
     assert!(inventory_degraded_nodes(&inventory).is_empty());
     Ok(())

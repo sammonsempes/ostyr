@@ -13,7 +13,8 @@ use std::io::Read;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tracing::warn;
-use ureq::Agent;
+use ureq::http::{Method, Request, Response};
+use ureq::{Agent, Body};
 use zeroize::Zeroizing;
 
 
@@ -69,26 +70,62 @@ pub fn read_body(reader: &mut dyn Read, max: u64) -> Result<Vec<u8>, FetchError>
 }
 
 
-/// One GET under `remaining`; a spent deadline sends nothing, only status 200 is read, and no body of another status is ever read.
-pub fn get_body(agent: &Agent, url: &str, header: &str, max: u64, remaining: Duration) -> Result<Vec<u8>, FetchError> {
+/// One request: the method, the URL, one header and the statuses that count as success.
+pub struct Call<'a> {
+    pub method: Method,
+    pub url: &'a str,
+    pub header_name: &'a str,
+    pub header_value: &'a str,
+    pub accepted: &'a [u16],
+}
+
+
+/// One request under `remaining`; a spent deadline sends nothing, and a status outside `accepted` is an error whose body is never read.
+pub fn send(agent: &Agent, call: &Call, remaining: Duration) -> Result<Response<Body>, FetchError> {
     if remaining.is_zero() {
         Err(FetchError::Transport(InsertClass::Timeout))
     } else {
+        let request = Request::builder()
+            .method(call.method.clone())
+            .uri(call.url)
+            .header(call.header_name, call.header_value)
+            .body(())
+            .map_err(|_| FetchError::Request)?;
         let response = agent
-            .get(url)
-            .header(AUTH_HEADER, header)
-            .config()
-            .timeout_global(Some(remaining))
-            .http_status_as_error(false)
-            .build()
-            .call()
+            .run(
+                agent
+                    .configure_request(request)
+                    .timeout_global(Some(remaining))
+                    .http_status_as_error(false)
+                    .build(),
+            )
             .map_err(|error| transport_error(&error))?;
-        if response.status().as_u16() == STATUS_OK {
-            read_body(&mut response.into_body().into_reader(), max)
+        let status = response.status().as_u16();
+        if call.accepted.contains(&status) {
+            Ok(response)
         } else {
-            Err(FetchError::Status(response.status().as_u16()))
+            Err(FetchError::Status(status))
         }
     }
+}
+
+
+pub fn call_body(agent: &Agent, call: &Call, max: u64, remaining: Duration) -> Result<Vec<u8>, FetchError> {
+    let response = send(agent, call, remaining)?;
+    read_body(&mut response.into_body().into_reader(), max)
+}
+
+
+/// One GET under `remaining`; a spent deadline sends nothing, only status 200 is read, and no body of another status is ever read.
+pub fn get_body(agent: &Agent, url: &str, header: &str, max: u64, remaining: Duration) -> Result<Vec<u8>, FetchError> {
+    let call = Call {
+        method: Method::GET,
+        url,
+        header_name: AUTH_HEADER,
+        header_value: header,
+        accepted: &[STATUS_OK],
+    };
+    call_body(agent, &call, max, remaining)
 }
 
 
@@ -124,14 +161,24 @@ pub fn transport_error(error: &ureq::Error) -> FetchError {
 
 
 /// The CA is read through a judged handle at every run; only that CA is trusted, https only, no redirect, no proxy.
-pub fn build_agent(settings: &FetchSettings) -> Result<Agent, FetchError> {
-    let pem = read_ca(&settings.ca_file).map_err(FetchError::CaFile)?;
+pub fn build_agent_for(ca_file: &Path) -> Result<Agent, FetchError> {
+    let pem = read_ca(ca_file).map_err(FetchError::CaFile)?;
     Ok(new_agent(Some(pem.as_slice()), true)?)
 }
 
 
+pub fn build_agent(settings: &FetchSettings) -> Result<Agent, FetchError> {
+    build_agent_for(&settings.ca_file)
+}
+
+
+pub fn endpoint_of(api_url: &str, path: &str) -> String {
+    format!("{}{path}", api_url.trim_end_matches('/'))
+}
+
+
 pub fn endpoint(settings: &FetchSettings, path: &str) -> String {
-    format!("{}{path}", settings.api_url.trim_end_matches('/'))
+    endpoint_of(&settings.api_url, path)
 }
 
 

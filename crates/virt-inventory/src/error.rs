@@ -1,6 +1,8 @@
 use crate::settings::{MAX_BYTES_CAP, MAX_TIMEOUT_MS, MAX_URL_BYTES, MIN_TIMEOUT_MS};
+use crate::vsphere_fetch::MAX_USERNAME_BYTES;
 use core_config::error::ConfigError;
 use core_pg::error::PgError;
+use core_pg::password::MAX_PASSWORD_BYTES;
 use siem_ingest::error::{InsertClass, InsertError};
 use thiserror::Error;
 
@@ -85,6 +87,18 @@ pub enum FetchError {
     Resources(#[source] ParseError),
     #[error("the token is not read-only: {0}")]
     WritableCredential(#[source] ReadOnlyError),
+    #[error("the request could not be built")]
+    Request,
+    #[error("the password file could not be used")]
+    PasswordFile(#[source] PgError),
+    #[error("username must be 1..={MAX_USERNAME_BYTES} bytes of ASCII letters, digits and @._\\-")]
+    Username,
+    #[error("the password must be 1..={MAX_PASSWORD_BYTES} printable ASCII characters")]
+    CredentialShape,
+    #[error("the session answer is not a session id of the accepted shape")]
+    SessionShape,
+    #[error("no privilege check exists yet, the credential cannot be proved read-only")]
+    PrivilegeCheckUnavailable,
 }
 
 

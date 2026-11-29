@@ -321,7 +321,7 @@ async fn a_round_fetches_then_syncs_and_a_write_capable_token_syncs_nothing() ->
     let seen = stand_in.seen.join().map_err(|_| "stand-in panicked")??;
     assert_eq!(seen.len(), THREE_ROUNDS);
     assert!(seen.iter().all(|request| request.request_line.starts_with("GET /api2/json/")));
-    assert!(seen.iter().all(|request| request.authorization.is_some()));
+    assert!(seen.iter().all(|request| request.credential.is_some()));
     Ok(())
 }
 
