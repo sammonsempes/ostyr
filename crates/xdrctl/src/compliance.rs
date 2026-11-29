@@ -2,7 +2,7 @@ use crate::alerts::NONE_MARK;
 use crate::assets::{id_segment, ID_ENCODE_SET};
 use crate::error::CliError;
 use crate::model::{Context, Report, StateAssetReply, StateListReply, StateRow, Verdict};
-use crate::reports::{fetch, parse_reply, shown};
+use crate::reports::{fetch, parse_reply, shown, shown_if};
 use crate::vulns::{decode_cursor, next_cursor_line};
 use data_encoding::HEXLOWER;
 use percent_encoding::{percent_decode_str, utf8_percent_encode};
@@ -111,6 +111,9 @@ pub fn list_path(verdict: Option<Verdict>, baseline: Option<&str>, limit: Option
 pub const UNUSABLE_ID: &str = "<unusable id>";
 
 
+pub const UNUSABLE_BASELINE: &str = "<unusable baseline>";
+
+
 /// An asset id printed percent-encoded (shell-inert, pastes back into `compliance show`); one outside the grammar prints a fixed marker.
 pub fn asset_text_id(asset: &str) -> String {
     if valid_asset(asset) {
@@ -134,7 +137,7 @@ pub fn decode_asset(argument: &str) -> Result<String, CliError> {
 
 pub fn state_row(row: &StateRow) -> String {
     [
-        shown(&row.baseline),
+        shown_if(&row.baseline, valid_id, UNUSABLE_BASELINE),
         shown(&row.control),
         asset_text_id(&row.asset),
         shown(&row.verdict),

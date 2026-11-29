@@ -48,6 +48,16 @@ pub fn shown(text: &str) -> String {
 }
 
 
+/// Server text that a client grammar accepts, shown as usual; anything else prints the fixed `marker`, never the text.
+pub fn shown_if(text: &str, valid: fn(&str) -> bool, marker: &str) -> String {
+    if valid(text) {
+        shown(text)
+    } else {
+        marker.to_owned()
+    }
+}
+
+
 pub fn list_path(base: &str, framework: Option<&str>, limit: Option<u32>) -> Result<String, CliError> {
     if framework.is_some_and(|name| !valid_framework(name)) {
         Err(CliError::InvalidArgument("framework"))
