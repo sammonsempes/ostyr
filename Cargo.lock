@@ -1510,6 +1510,8 @@ dependencies = [
  "tracing-subscriber",
  "ureq 2.12.1",
  "utoipa",
+ "webauthn-authenticator-rs",
+ "webauthn-rs",
 ]
 
 [[package]]

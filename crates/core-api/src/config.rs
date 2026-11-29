@@ -38,6 +38,9 @@ pub const SETTING_ROLES_FILE: &str = "roles_file";
 pub const SETTING_OIDC: &str = "oidc";
 
 
+pub const SETTING_WEBAUTHN: &str = "webauthn";
+
+
 pub const SETTING_OIDC_CA_FILE: &str = "oidc_ca_file";
 
 
@@ -238,6 +241,12 @@ pub fn tls_files(module: &ModuleConfig) -> Result<Option<TlsFiles>, StartupError
 /// The optional custom roles file, the one the `ostyr-auth` tool reads (a JSON array of `{name, permissions}`).
 pub fn roles_file(module: &ModuleConfig) -> Option<PathBuf> {
     module.settings.get(SETTING_ROLES_FILE).map(PathBuf::from)
+}
+
+
+/// The optional WebAuthn relying party file (`rp_id`, `rp_origin`, `rp_name`): passkey login routes answer 503 without it.
+pub fn webauthn_file(module: &ModuleConfig) -> Option<PathBuf> {
+    module.settings.get(SETTING_WEBAUTHN).map(PathBuf::from)
 }
 
 
