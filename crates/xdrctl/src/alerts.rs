@@ -1,6 +1,8 @@
 use crate::commands::{bad_reply, call_with_session, FIRST_SUCCESS};
 use crate::error::CliError;
 use crate::model::{AlertPage, AlertView, Context, HttpMethod, Report};
+use crate::paste::{paste_decode_optional, paste_if, paste_name, paste_prefix, UNUSABLE_ID};
+use crate::vulns::next_cursor_line;
 use unicode_general_category::{get_general_category, GeneralCategory};
 
 
@@ -158,13 +160,12 @@ pub fn list_path(limit: Option<u32>, cursor: Option<&str>) -> Result<String, Cli
 
 
 pub fn table_row(alert: &AlertView) -> String {
-    let short: String = alert.id.chars().take(SHORT_ID_CHARS).collect();
     [
-        printable(&short),
+        paste_prefix(&alert.id, valid_id, UNUSABLE_ID, SHORT_ID_CHARS),
         printable(&alert.severity),
         printable(&alert.rule_title),
-        optional(alert.host_name.as_deref()),
-        optional(alert.user_name.as_deref()),
+        paste_name(alert.host_name.as_deref()),
+        paste_name(alert.user_name.as_deref()),
         printable(&alert.event_time),
     ]
     .join("\t")
@@ -175,7 +176,7 @@ pub fn list_text(page: &AlertPage) -> String {
     let footer = page
         .next_cursor
         .as_deref()
-        .map_or_else(|| "no more alerts".to_owned(), |cursor| format!("next cursor: {}", printable(cursor)));
+        .map_or_else(|| "no more alerts".to_owned(), |cursor| next_cursor_line(cursor, valid_cursor));
     std::iter::once("id\tseverity\trule\thost\tuser\tevent time".to_owned())
         .chain(page.items.iter().map(table_row))
         .chain(std::iter::once(footer))
@@ -186,13 +187,13 @@ pub fn list_text(page: &AlertPage) -> String {
 
 pub fn show_text(alert: &AlertView) -> String {
     [
-        format!("id: {}", printable(&alert.id)),
+        format!("id: {}", paste_if(&alert.id, valid_id, UNUSABLE_ID)),
         format!("rule: {} ({})", printable(&alert.rule_title), printable(&alert.rule_id)),
         format!("severity: {}", printable(&alert.severity)),
         format!("event time: {}", printable(&alert.event_time)),
         format!("created: {}", printable(&alert.created)),
-        format!("host: {}", optional(alert.host_name.as_deref())),
-        format!("user: {}", optional(alert.user_name.as_deref())),
+        format!("host: {}", paste_name(alert.host_name.as_deref())),
+        format!("user: {}", paste_name(alert.user_name.as_deref())),
         format!("events: {}", printable(&alert.event_ids.join(","))),
         format!("summary: {}", printable(&alert.summary.to_string())),
         format!("summary truncated: {}", alert.summary_truncated),
@@ -202,7 +203,8 @@ pub fn show_text(alert: &AlertView) -> String {
 
 
 pub fn alerts_list(ctx: &Context, limit: Option<u32>, cursor: Option<&str>) -> Result<Report, CliError> {
-    let path = list_path(limit, cursor)?;
+    let wire_cursor = paste_decode_optional(cursor, "cursor")?;
+    let path = list_path(limit, wire_cursor.as_deref())?;
     let body = call_with_session(ctx, HttpMethod::Get, &path).map_err(map_status)?;
     let page: AlertPage = serde_json::from_str(&body).map_err(bad_reply(FIRST_SUCCESS))?;
     Ok(Report {

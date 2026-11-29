@@ -3,9 +3,10 @@ use crate::assets::{id_segment, ID_ENCODE_SET};
 use crate::cases::format_time;
 use crate::error::CliError;
 use crate::model::{Context, PostureFinding, PostureReply, PostureRun, Report};
+use crate::paste::{paste_decode, paste_form};
 use crate::reports::{fetch, parse_reply, shown};
 use crate::vulns::{decode_cursor, next_cursor_line};
-use percent_encoding::{percent_decode_str, utf8_percent_encode};
+use percent_encoding::utf8_percent_encode;
 
 
 pub const READ_PREFIX: &str = "/posture/accounts";
@@ -17,7 +18,7 @@ pub const FINDINGS_SUFFIX: &str = "findings";
 pub const DEFAULT_LIMIT: u32 = 50;
 
 
-pub const UNUSABLE_ACCOUNT: &str = "<unusable account>";
+pub const UNUSABLE_ACCOUNT: &str = "%%unusable-account";
 
 
 pub const MAX_ACCOUNT_BYTES: usize = 256;
@@ -66,16 +67,10 @@ pub fn valid_account(text: &str) -> bool {
 /// An account printed percent-encoded (shell-inert, pastes back into `posture findings`); one outside the grammar prints a fixed marker.
 pub fn account_text(account: &str) -> String {
     if valid_account(account) {
-        utf8_percent_encode(account, ID_ENCODE_SET).to_string()
+        paste_form(account)
     } else {
         UNUSABLE_ACCOUNT.to_owned()
     }
-}
-
-
-/// Decodes the printed form once; a stray `%` stays literal and fails the account grammar.
-pub fn decode_account(argument: &str) -> String {
-    percent_decode_str(argument).decode_utf8_lossy().into_owned()
 }
 
 
@@ -206,7 +201,7 @@ pub fn findings_text(reply: &PostureReply, limit: Option<u32>) -> String {
 
 pub fn posture_findings(ctx: &Context, account: &str, limit: Option<u32>, cursor: Option<&str>) -> Result<Report, CliError> {
     let wire_cursor = cursor.map(decode_cursor).transpose()?;
-    let decoded = decode_account(account);
+    let decoded = paste_decode(account, "account")?;
     let path = findings_path(&decoded, limit, wire_cursor.as_deref())?;
     let json = fetch(ctx, &path)?;
     let reply: PostureReply = parse_reply(&json)?;

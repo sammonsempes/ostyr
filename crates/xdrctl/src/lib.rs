@@ -13,6 +13,7 @@ pub mod groups;
 pub mod http;
 pub mod model;
 pub mod oncall;
+pub mod paste;
 pub mod posture;
 pub mod reports;
 pub mod risk;

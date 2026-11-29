@@ -1,7 +1,9 @@
-use crate::alerts::{map_status, optional, page_path, printable, NONE_MARK, SHORT_ID_CHARS};
+use crate::alerts::{map_status, optional, page_path, printable, valid_cursor, NONE_MARK, SHORT_ID_CHARS};
 use crate::commands::{bad_reply, call_with_session, FIRST_SUCCESS};
 use crate::error::CliError;
 use crate::model::{CaseDetailView, CasePageView, CaseSummaryView, Context, HttpMethod, Report};
+use crate::paste::{paste_decode_optional, paste_if, paste_prefix, UNUSABLE_ID};
+use crate::vulns::next_cursor_line;
 use time::OffsetDateTime;
 
 
@@ -38,9 +40,8 @@ pub fn valid_case_id(id: &str) -> bool {
 
 
 pub fn table_row(case: &CaseSummaryView) -> String {
-    let short: String = case.id.chars().take(SHORT_ID_CHARS).collect();
     [
-        printable(&short),
+        paste_prefix(&case.id, valid_case_id, UNUSABLE_ID, SHORT_ID_CHARS),
         printable(&case.severity),
         printable(&case.status),
         printable(&case.title),
@@ -55,7 +56,7 @@ pub fn list_text(page: &CasePageView) -> String {
     let footer = page
         .next_cursor
         .as_deref()
-        .map_or_else(|| "no more cases".to_owned(), |cursor| format!("next cursor: {}", printable(cursor)));
+        .map_or_else(|| "no more cases".to_owned(), |cursor| next_cursor_line(cursor, valid_cursor));
     std::iter::once("id\tseverity\tstatus\ttitle\tassignee\tupdated".to_owned())
         .chain(page.items.iter().map(table_row))
         .chain(std::iter::once(footer))
@@ -68,7 +69,7 @@ pub fn show_text(case: &CaseDetailView) -> String {
     let summary = &case.summary;
     let counts = &summary.counts;
     let header = [
-        format!("id: {}", printable(&summary.id)),
+        format!("id: {}", paste_if(&summary.id, valid_case_id, UNUSABLE_ID)),
         format!("title: {}", printable(&summary.title)),
         format!("severity: {}", printable(&summary.severity)),
         format!("status: {}", printable(&summary.status)),
@@ -98,7 +99,8 @@ pub fn show_text(case: &CaseDetailView) -> String {
 
 
 pub fn cases_list(ctx: &Context, limit: Option<u32>, cursor: Option<&str>) -> Result<Report, CliError> {
-    let path = page_path("/cases", limit, cursor)?;
+    let wire_cursor = paste_decode_optional(cursor, "cursor")?;
+    let path = page_path("/cases", limit, wire_cursor.as_deref())?;
     let body = call_with_session(ctx, HttpMethod::Get, &path).map_err(map_status)?;
     let page: CasePageView = serde_json::from_str(&body).map_err(bad_reply(FIRST_SUCCESS))?;
     Ok(Report {

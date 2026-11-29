@@ -96,12 +96,13 @@ fn hostile_values_print_escaped_and_bounded() -> TestResult {
     let seen = RefCell::new(Vec::new());
     let hostile = "\u{1b}[2J\r\u{202e}";
     let huge = format!("{hostile}{}", "x".repeat(HUGE_HOST));
-    let body = reply(true, Some(hostile), vec![group(Some(&huge), Some(hostile), false)]);
+    let body = reply(true, Some(&huge), vec![group(Some(&huge), Some(hostile), false)]);
     let text = invoke(&offline_args(dir.path(), &["alerts", "groups"]), "", &alerts_stub(&seen, STATUS_OK, body))?;
     assert!(!text.out.contains(['\u{1b}', '\r', '\u{202e}']));
     assert!(text.out.contains("\\u{1b}[2J\\u{d}\\u{202e}"));
     assert!(text.out.contains("...[cut]"));
     assert!(text.out.len() < SHOWN_LIMIT);
+    assert!(text.out.contains("r1\t%%unusable-name\t%%unusable-name\t"), "{}", text.out);
     let rule = reply(
         true,
         None,
