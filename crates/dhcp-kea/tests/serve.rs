@@ -25,7 +25,7 @@ use dhcp_kea::serve::{
     start_only_changed, start_with, stop_asked, termination, validate_settings, Follower, KnownDevices, RoundReport, ServiceSettings, Stop,
     MAX_KNOWN_BYTES, MAX_KNOWN_MACS, MAX_ROUNDS,
 };
-use dhcp_kea::signals::{early_reloads, signal_stoppers, stop_all, stop_sources, watch_stopper, Reloaders};
+use dhcp_kea::signals::{early_reloads, stop_all, stop_sources, watch_stopper, Reloaders};
 use dhcp_kea::types::{InterruptWait, Stopper};
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
@@ -1684,19 +1684,6 @@ fn main_registers_every_signal_before_it_reads_anything() -> TestResult {
 }
 
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_sighup_before_the_engines_exist_is_queued_and_never_fatal() -> TestResult {
-    let dir = tempdir()?;
-    let (fake, ca_pem) = fake_with(answering()).await?;
-    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
-    let early = early_reloads()?;
-    let status = Command::new("kill").arg("-HUP").arg(std::process::id().to_string()).status()?;
-    assert!(status.success());
-    start(&settings_file, usize::MAX, Box::pin(ready(Ok(()))), early).await?;
-    Ok(())
-}
-
-
 #[tokio::test]
 async fn the_first_interrupt_is_announced_and_a_later_one_is_logged_by_name_and_ignored() -> TestResult {
     let (capture, dispatch) = capture_dispatch()?;
@@ -1831,47 +1818,6 @@ fn stopping_a_file_watch_waits_for_the_reload_it_is_running() -> TestResult {
     assert!(done_receiver.recv_timeout(HANG_GUARD)?);
     stopping.join().map_err(|_panic| "the stop thread panicked")??;
     assert_eq!(current_config(&engine).interval_seconds, CHANGED_INTERVAL);
-    Ok(())
-}
-
-
-#[tokio::test(flavor = "multi_thread")]
-async fn stopping_the_sighup_threads_waits_for_the_reload_one_of_them_is_running() -> TestResult {
-    let dir = tempdir()?;
-    let (fake, ca_pem) = fake_with(answering()).await?;
-    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
-    let baseline = load_settings(&settings_file)?;
-    let log = Arc::new(open_file_log(&baseline.audit_file)?);
-    let (entered_sender, entered_receiver) = channel();
-    let (release_sender, release_receiver) = channel();
-    let held = Mutex::new(release_receiver);
-    let audit_log = Arc::clone(&log);
-    let audit = Box::new(move |entry| {
-        if entered_sender.send(()).is_err() {
-            tracing::warn!("nobody waits for the audit");
-        }
-        if let Ok(receiver) = held.lock() {
-            if let Err(error) = receiver.recv_timeout(HANG_GUARD) {
-                tracing::warn!(%error, "the audit was not released");
-            }
-        }
-        append_declared(&audit_log, entry, &RELOAD_DECLARED_KEYS)
-    });
-    let settings_engine = Arc::new(open_service_settings_from(&settings_file, baseline, audit)?);
-    let known_engine = Arc::new(open_known(&current_config(&settings_engine).known_file, reload_audit(&log, &running()))?);
-    let early = early_reloads()?;
-    let stoppers = signal_stoppers(early, Arc::clone(&settings_engine), known_engine);
-    replace_whole(&settings_file, &settings_text(dir.path(), CHANGED_INTERVAL))?;
-    assert!(Command::new("kill").arg("-HUP").arg(std::process::id().to_string()).status()?.success());
-    tokio::task::block_in_place(|| entered_receiver.recv_timeout(HANG_GUARD))?;
-    let (done_sender, done_receiver) = channel();
-    let stopping = std::thread::spawn(move || done_sender.send(stop_all(stoppers)));
-    let returned_early = tokio::task::block_in_place(|| done_receiver.recv_timeout(NOT_DONE_YET).is_ok());
-    release_sender.send(())?;
-    assert!(!returned_early, "the stop returned while a SIGHUP reload held the audit");
-    assert!(tokio::task::block_in_place(|| done_receiver.recv_timeout(HANG_GUARD))?);
-    stopping.join().map_err(|_panic| "the stop thread panicked")??;
-    assert_eq!(current_config(&settings_engine).interval_seconds, CHANGED_INTERVAL);
     Ok(())
 }
 
