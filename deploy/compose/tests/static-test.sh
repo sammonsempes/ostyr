@@ -136,6 +136,12 @@ detection_mapping_is_the_ecs_mapping() {
         && grep -qx '    gte: 1' "$CONFIG_DIR/detection-rules.yaml"
 }
 
+detection_has_the_v0_rule() {
+    local rules="$CONFIG_DIR/detection-rules.yaml"
+    grep -qx '    ProcessName: whoami' "$rules" && grep -qx 'id: whoami-run' "$rules" && grep -qx 'id: whoami-run-seen' "$rules" && grep -qx '    - whoami-run' "$rules" \
+        && grep -qx '      ProcessName: process.name' "$CONFIG_DIR/detection-mapping.yaml" && test "$(grep -c '^  group-by:$' "$rules")" -eq 1
+}
+
 init_makes_the_detection_secrets() {
     grep -qx 'readonly DETECTION_UID=65526' "$CH_INIT_FILE" && grep -qF 'detection_pg_password | nats_detection_password) printf' "$CH_INIT_FILE" \
         && grep -qF '| metricalerts_clickhouse_password | detection_pg_password | nats_init_password) printf' "$CH_INIT_FILE" \
@@ -182,6 +188,10 @@ every_command_binary_is_in_the_image() {
         grep '^COPY ' "$DOCKERFILE" | grep -qE "(^| )$binary( |\$)" && grep -qE -- "--bin $binary( |\$)" "$BUILD_FILE" \
             && grep -E '^cp ' "$BUILD_FILE" | grep -qE "target/release/$binary( |\")" || return 1
     done
+}
+
+build_makes_the_binaries_executable() {
+    grep -qxF 'chmod 0755 "$OUT_DIR"/ostyr-*' "$BUILD_FILE"
 }
 
 build_makes_the_detection_state_private() {
@@ -823,7 +833,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/lab-accounts.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/lab-accounts.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -875,8 +885,10 @@ expect "init.sh makes the natsinit password copy for 65525" init_makes_the_natsi
 expect "the detection settings file names only its own secrets and state directory" detection_file_uses_only_its_secrets
 expect "the detection settings file names its own NATS user, durable and the postgres sink" detection_file_uses_its_own_nats_user
 expect "the detection mapping is a byte copy of the ECS mapping and the rules hold the correlation" detection_mapping_is_the_ecs_mapping
+expect "the detection rules hold the V0 whoami base rule on process.name and its correlation without a group-by" detection_has_the_v0_rule
 expect "init.sh hands the detection secrets to 65526 and copies the service password" init_makes_the_detection_secrets
 expect "every binary a compose command starts is in the image COPY line and both build lists" every_command_binary_is_in_the_image
+expect "build.sh makes every staged binary 0755 whatever the umask and the mode cargo left" build_makes_the_binaries_executable
 expect "build.sh makes the detection state directories 0700 and their files 0600 whatever the umask" build_makes_the_detection_state_private
 expect "the ingest settings files name only their own secrets and state directory" ingest_files_use_only_their_secrets
 expect "the ingest settings files name their own ClickHouse and NATS users" ingest_files_use_their_own_clickhouse_user
@@ -905,9 +917,10 @@ expect "the ClickHouse certificate names DNS:clickhouse only" grep -qF 'make_lea
 expect "compose.yaml never names the agent CA key" absent grep -F 'agent_ca.key' "$COMPOSE_FILE"
 expect "init.sh keeps the agent CA key in the TLS set, root 0600, with pathlen 0 on the CA" grep -qF 'stage_file agent_ca.key 0600 root:root' "$CH_INIT_FILE"
 if [[ "${STATIC_TEST_SKIP_PLANTED:-0}" == 1 ]]; then
-    printf 'skipped issue-agent.sh behaviour checks (STATIC_TEST_SKIP_PLANTED=1)\n'
+    printf 'skipped issue-agent.sh and install.sh behaviour checks (STATIC_TEST_SKIP_PLANTED=1)\n'
 else
     expect "issue-agent.sh and init.sh pass their behaviour checks (bundle, refusals, old stack)" "$TESTS_DIR/issue-agent-test.sh"
+    expect "install.sh passes its behaviour checks (host grammar, steps, bootstrap, rerun, failures)" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh"
 fi
 expect "init.sh bounds the JetStream file store" grep -qF 'max_file_store: $NATS_MAX_FILE_STORE' "$COMPOSE_DIR/init.sh"
 expect "the web address is pinned to that address" web_has 'ipv4_address: 172.29.63.10$'
