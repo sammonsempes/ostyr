@@ -7,7 +7,7 @@ use agent_command::codec::{decode_exact, signing_message};
 use agent_command::model::{Action, Command, Envelope, KeyClass, MAX_SEQUENCE_ADVANCE};
 use command_issue::error::{IssueError, KeyRefusal};
 use command_issue::issue::{action_of, check_agent_id, issue_command, sign_envelope, IssueAction, IssueRequest, Issued};
-use command_issue::limits::{Limits, LIFETIME_SECONDS};
+use command_issue::limits::{Limits, AGENT_DIRECTORY_MODE, LIFETIME_SECONDS};
 use command_issue::queue::{envelope_name, open_agent_directory};
 use core_pg::connect::connect;
 use data_encoding::HEXLOWER;
@@ -105,6 +105,7 @@ pub fn only_files(directory: &Path) -> Result<Vec<String>, Box<dyn Error>> {
 pub fn plant_in(rig: &Rig, agent: &str, sequence: u64, expires_at: u64) -> Result<String, Box<dyn Error>> {
     let path = agent_path(rig, agent);
     fs::create_dir_all(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(AGENT_DIRECTORY_MODE))?;
     let name = envelope_name(sequence, expires_at);
     fs::write(path.join(&name), b"planted")?;
     Ok(name)
@@ -363,6 +364,7 @@ async fn a_foreign_entry_in_the_agent_directory_refuses_and_nothing_is_deleted()
     let mut rig = rig().await?;
     let directory = agent_path(&rig, AGENT);
     fs::create_dir(&directory)?;
+    fs::set_permissions(&directory, fs::Permissions::from_mode(AGENT_DIRECTORY_MODE))?;
     symlink("elsewhere", directory.join("link"))?;
     let expired = plant_in(&rig, AGENT, 1, 1)?;
     let refused = issue_command(&issuer_of(&rig), &ping(AGENT)).await.err().ok_or("issued")?;

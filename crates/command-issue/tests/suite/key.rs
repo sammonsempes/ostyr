@@ -4,7 +4,7 @@ use agent_command::model::{KeyClass, TrustedKeys};
 use command_issue::error::{KeyRefusal, PairError};
 use command_issue::key::{check_key, decode_seed, load_pair, pair_state, read_seed, swap_pair, Pair};
 use command_issue::limits::LIFETIME_SECONDS;
-use data_encoding::HEXLOWER;
+use data_encoding::{BASE64 as HEXLOWER_BASE64, HEXLOWER};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
@@ -198,6 +198,16 @@ fn the_pair_loads_only_when_the_key_checks_pass_and_never_prints_the_seed() -> R
     assert_eq!(loaded.public_key, pair.public_key);
     let shown = format!("{loaded:?} {:?}", pair_state(&loaded));
     assert!(!shown.contains(&seed_hex(SEED_BYTE)), "{shown}");
+    let decimal = format!("{:?}", [SEED_BYTE; SEED_LENGTH]);
+    let base64 = HEXLOWER_BASE64.encode(&[SEED_BYTE; SEED_LENGTH]);
+    let displayed = format!("{loaded:?} {:?} {:#?}", pair_state(&loaded), loaded.signing_key);
+    assert!(!displayed.contains(&decimal), "{displayed}");
+    assert!(!displayed.contains(&base64), "{displayed}");
+    let seed_errors = [PairError::Format, PairError::Key(KeyRefusal::UnknownKey)];
+    seed_errors.iter().for_each(|error| {
+        let text = format!("{error} {error:?}");
+        assert!(!text.contains(&decimal) && !text.contains(&base64) && !text.contains(&seed_hex(SEED_BYTE)));
+    });
     let missing = load_pair(&dir.path().join("absent.seed"), KEY_ID, &keys_for(&pair), START)
         .err()
         .ok_or("loaded")?;

@@ -1,3 +1,13 @@
+#[cfg(unix)]
+use crate::commands::{
+    commands_access, commands_document, commands_mounted, CommandsRuntime, MIGRATIONS as COMMANDS_MIGRATIONS,
+    MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_COMMANDS_DIR, SETTING_KEYS_FILE,
+};
+#[cfg(windows)]
+use crate::commands_unsupported::{
+    commands_access, commands_document, commands_mounted, CommandsRuntime, MIGRATIONS as COMMANDS_MIGRATIONS,
+    MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_COMMANDS_DIR, SETTING_KEYS_FILE,
+};
 use crate::error::PlatformError;
 use crate::model::Module;
 use crate::permits::{counted, permits_of};
@@ -55,7 +65,7 @@ pub const SETTING_WEIGHTS_FILE: &str = "risk.weights_file";
 pub const SETTING_PAGE_FILE: &str = "status.page_file";
 
 
-pub const BASE_START_ONLY: [&str; 7] = [
+pub const BASE_START_ONLY: [&str; 9] = [
     SETTING_PG,
     SETTING_MODULES,
     SETTING_WEIGHTS_FILE,
@@ -63,6 +73,8 @@ pub const BASE_START_ONLY: [&str; 7] = [
     SETTING_TRACES_SETTINGS,
     SETTING_TRACES_SAMPLING,
     SETTING_SENDERS_FILE,
+    SETTING_COMMANDS_DIR,
+    SETTING_KEYS_FILE,
 ];
 
 
@@ -70,12 +82,12 @@ pub const BASE_START_ONLY: [&str; 7] = [
 pub const TLS_START_ONLY: [&str; 2] = [SETTING_TLS_CERTIFICATE, SETTING_TLS_KEY];
 
 
-/// The start-only entries: the settings read at start, the file `tenant` while the status page or traces are served (the page tenant was checked against it, and the traces reload engines audit under the start tenant), and the TLS settings while traces are served.
-pub fn start_only_keys(page_selected: bool, traces_selected: bool) -> Vec<&'static str> {
+/// The start-only entries: the settings read at start, the file `tenant` while the status page, traces or commands are served (the page tenant was checked against it, and the traces reload engines audit under the start tenant), and the TLS settings while traces are served.
+pub fn start_only_keys(page_selected: bool, traces_selected: bool, commands_selected: bool) -> Vec<&'static str> {
     BASE_START_ONLY
         .iter()
         .copied()
-        .chain((page_selected || traces_selected).then_some(TENANT_START_ONLY))
+        .chain((page_selected || traces_selected || commands_selected).then_some(TENANT_START_ONLY))
         .chain(traces_selected.then_some(TLS_START_ONLY).into_iter().flatten())
         .collect()
 }
@@ -132,6 +144,9 @@ const ATTACK_PLAN: &[Migration] = &ATTACK_MIGRATIONS;
 const PLAYBOOK_PLAN: &[Migration] = &PLAYBOOK_MIGRATIONS;
 
 
+const COMMANDS_PLAN: &[Migration] = &COMMANDS_MIGRATIONS;
+
+
 pub fn module_of(name: &str) -> Option<Module> {
     match name {
         "alerts" => Some(Module::Alerts),
@@ -151,6 +166,7 @@ pub fn module_of(name: &str) -> Option<Module> {
         "attack_paths" => Some(Module::AttackPaths),
         "playbooks" => Some(Module::Playbooks),
         "traces" => Some(Module::Traces),
+        "commands" => Some(Module::Commands),
         _ => None,
     }
 }
@@ -266,6 +282,7 @@ pub fn module_router(
     weights: Option<&Arc<ReloadEngine<Weights>>>,
     page: Option<&Arc<PageServices>>,
     traces: Option<&TracesRuntime>,
+    commands: Option<&CommandsRuntime>,
 ) -> Result<Router<SharedState>, PlatformError> {
     match module {
         Module::Alerts => {
@@ -319,6 +336,9 @@ pub fn module_router(
             Arc::clone(permits),
         ))),
         Module::Traces => traces.ok_or(PlatformError::MissingTracesRuntime).map(|held| traces_router(held.clone())),
+        Module::Commands => commands
+            .ok_or(PlatformError::MissingCommandsRuntime)
+            .map(|held| commands_mounted(held, engine, permits)),
         Module::Status => page.ok_or(PlatformError::MissingPageFile).map(|held| {
             status_page::api::status_router(status_page::backend::pg_backend(
                 Arc::clone(engine),
@@ -359,6 +379,7 @@ pub fn module_access(module: Module) -> AccessTable {
         Module::AttackPaths => attack_paths::api::attack_paths_access(),
         Module::Playbooks => response_playbooks::api::playbooks_access(),
         Module::Traces => traces_access(),
+        Module::Commands => commands_access(),
     }
 }
 
@@ -386,6 +407,7 @@ pub fn module_document(module: Module) -> OpenApiDocument {
         Module::AttackPaths => attack_paths::api::attack_paths_document(),
         Module::Playbooks => response_playbooks::api::playbooks_document(),
         Module::Traces => traces_document(),
+        Module::Commands => commands_document(),
     }
 }
 
@@ -398,11 +420,12 @@ pub fn module_parts(
     weights: Option<&Arc<ReloadEngine<Weights>>>,
     page: Option<&Arc<PageServices>>,
     traces: Option<&TracesRuntime>,
+    commands: Option<&CommandsRuntime>,
 ) -> Result<Parts, PlatformError> {
     let access = merge_access(modules.iter().map(|module| module_access(*module)).collect())?;
     let router = modules.iter().try_fold(Router::new(), |merged, module| {
         let held = permits_of(permits, *module)?;
-        module_router(*module, engine, held, weights, page, traces).map(|part| merged.merge(counted(part, *module)))
+        module_router(*module, engine, held, weights, page, traces, commands).map(|part| merged.merge(counted(part, *module)))
     })?;
     Ok((router, access, modules.iter().map(|module| module_document(*module)).collect()))
 }
@@ -427,6 +450,7 @@ pub fn migration_plan(modules: &[Module]) -> MigrationPlan {
         (wants(&[Module::Grc]), GRC_NAMESPACE, GRC_PLAN),
         (wants(&[Module::AttackPaths]), ATTACK_NAMESPACE, ATTACK_PLAN),
         (wants(&[Module::Playbooks]), PLAYBOOK_NAMESPACE, PLAYBOOK_PLAN),
+        (wants(&[Module::Commands]), COMMANDS_NAMESPACE, COMMANDS_PLAN),
     ]
     .into_iter()
     .filter(|(selected, _namespace, _migrations)| *selected)

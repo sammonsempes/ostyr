@@ -33,6 +33,12 @@ pub enum PlatformError {
     TlsRequired,
     #[error("the traces module has no runtime")]
     MissingTracesRuntime,
+    #[error("settings.{0} is required by the commands module")]
+    MissingCommandsSetting(&'static str),
+    #[error("the commands module has no runtime")]
+    MissingCommandsRuntime,
+    #[error("the commands module is not available on this platform")]
+    CommandsUnsupported,
     #[error("a selected module has no connection semaphore")]
     MissingPermits,
 }

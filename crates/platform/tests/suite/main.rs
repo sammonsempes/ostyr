@@ -1,5 +1,11 @@
 #[cfg(unix)]
 mod binary;
+#[cfg(unix)]
+mod commands;
+#[cfg(unix)]
+mod commands_site;
+#[cfg(unix)]
+mod commands_unit;
 mod fifo;
 mod fixture;
 mod log_filter;

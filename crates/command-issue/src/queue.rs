@@ -32,6 +32,9 @@ const STAGED_FLAGS: OFlags = OFlags::CREATE
 const DOT_ENTRIES: usize = 2;
 
 
+const PERMISSION_BITS: u32 = 0o7777;
+
+
 /// The handles every issue works through: the trusted root and the private staging directory under it.
 #[derive(Debug)]
 pub struct CommandDirs {
@@ -63,14 +66,19 @@ pub struct Staged {
 }
 
 
-pub fn exists_ok(result: Result<(), Errno>) -> Result<(), Errno> {
-    result.or_else(|errno| if errno == Errno::EXIST { Ok(()) } else { Err(errno) })
+/// `mkdirat`; `true` when this call created the directory.
+pub fn make_directory(parent: &OwnedFd, name: &str, mode: u32) -> Result<bool, Errno> {
+    match mkdirat(parent, name, Mode::from_raw_mode(mode)) {
+        Ok(()) => Ok(true),
+        Err(Errno::EXIST) => Ok(false),
+        Err(errno) => Err(errno),
+    }
 }
 
 
 /// `mkdirat` when missing, then opened without following a link under the held parent.
 pub fn open_directory(parent: &OwnedFd, name: &str, mode: u32) -> Result<OwnedFd, Errno> {
-    exists_ok(mkdirat(parent, name, Mode::from_raw_mode(mode)))?;
+    make_directory(parent, name, mode)?;
     openat(parent, name, DIRECTORY_FLAGS, Mode::empty())
 }
 
@@ -130,14 +138,21 @@ pub fn open_command_dirs(path: &Path, service_uid: u32) -> Result<CommandDirs, I
 }
 
 
-/// The agent directory `<tenant>@<agent>`: `mkdirat` 0750 when missing, opened under the root handle, judged on its handle.
+/// The agent directory `<tenant>@<agent>`: made 0750 whatever the umask (`fchmod`) when missing, else its mode must be exactly 0750; judged on its handle.
 pub fn open_agent_directory(dirs: &CommandDirs, tenant: &str, agent: &str) -> Result<OwnedFd, IssueError> {
-    let directory = open_directory(&dirs.root, &format!("{tenant}@{agent}"), AGENT_DIRECTORY_MODE)?;
+    let name = format!("{tenant}@{agent}");
+    let created = make_directory(&dirs.root, &name, AGENT_DIRECTORY_MODE)?;
+    let directory = openat(&dirs.root, name.as_str(), DIRECTORY_FLAGS, Mode::empty())?;
     let stat = fstat(&directory)?;
     if stat.st_uid != dirs.service_uid {
         Err(IssueError::DirectoryRefused("the agent directory belongs to another user"))
     } else if stat.st_mode & GROUP_OTHER_WRITE != 0 {
         Err(IssueError::DirectoryRefused("the agent directory is writable by group or other"))
+    } else if created {
+        fchmod(&directory, Mode::from_raw_mode(AGENT_DIRECTORY_MODE))?;
+        Ok(directory)
+    } else if stat.st_mode & PERMISSION_BITS != AGENT_DIRECTORY_MODE {
+        Err(IssueError::DirectoryRefused("the agent directory mode is not 0750"))
     } else {
         Ok(directory)
     }

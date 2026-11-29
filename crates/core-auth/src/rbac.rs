@@ -61,6 +61,12 @@ pub const PERMISSION_STATUS_WRITE: &str = "status.write";
 pub const PERMISSION_ALERTS_TRIAGE: &str = "alerts.triage";
 
 
+pub const PERMISSION_COMMAND_PING: &str = "command.ping";
+
+
+pub const PERMISSION_COMMAND_COLLECT_STATUS: &str = "command.collect_status";
+
+
 pub const PERMISSION_RESPONSE_EXECUTE: &str = "response.execute";
 
 
@@ -135,6 +141,8 @@ pub fn builtin_catalog() -> RoleCatalog {
         PERMISSION_PLAYBOOKS_READ,
         PERMISSION_ONCALL_READ,
         PERMISSION_ONCALL_ACKNOWLEDGE,
+        PERMISSION_COMMAND_PING,
+        PERMISSION_COMMAND_COLLECT_STATUS,
     ];
     let responder = [
         PERMISSION_EVENTS_READ,
@@ -147,6 +155,8 @@ pub fn builtin_catalog() -> RoleCatalog {
         PERMISSION_ONCALL_ACKNOWLEDGE,
         PERMISSION_STATUS_WRITE,
         PERMISSION_RESPONSE_EXECUTE,
+        PERMISSION_COMMAND_PING,
+        PERMISSION_COMMAND_COLLECT_STATUS,
     ];
     let administrator = [
         PERMISSION_EVENTS_READ,
@@ -166,6 +176,8 @@ pub fn builtin_catalog() -> RoleCatalog {
         PERMISSION_USERS_MANAGE,
         PERMISSION_CONFIG_MANAGE,
         PERMISSION_ROLES_MANAGE,
+        PERMISSION_COMMAND_PING,
+        PERMISSION_COMMAND_COLLECT_STATUS,
     ];
     let auditor = [
         PERMISSION_EVENTS_READ,

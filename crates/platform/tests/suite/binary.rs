@@ -1,3 +1,4 @@
+use crate::commands_site::commands_lines;
 use crate::fixture::{PAGE_TEXT, WEIGHTS_TEXT};
 use crate::types::{TestError, TestResult};
 use axum::Router;
@@ -491,4 +492,32 @@ async fn the_binary_serves_traces_over_tls_and_exits_cleanly_on_the_interrupt() 
     let extra = traces_lines(dir.path(), true)?;
     let module_file = write_site(dir.path(), fake.port, &ca_pem, "traces", &extra)?;
     tokio::task::block_in_place(|| serve_tls_then_interrupt(&module_file))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_binary_serves_commands_and_exits_cleanly_on_the_interrupt() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = commands_lines(dir.path())?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "commands", &extra)?;
+    tokio::task::block_in_place(|| serve_then_interrupt(&module_file))
+}
+
+
+#[test]
+fn commands_without_its_settings_names_the_key() -> TestResult {
+    let dir = tempdir()?;
+    let module_file = write_site(dir.path(), CLOSED_PORT, "", "commands", "")?;
+    refused_with(&run_to_end(&[&module_file])?, "commands.dir")
+}
+
+
+#[test]
+fn commands_with_an_unusable_key_refuses_the_start() -> TestResult {
+    let dir = tempdir()?;
+    let extra = commands_lines(dir.path())?;
+    let module_file = write_site(dir.path(), CLOSED_PORT, "", "commands", &extra)?;
+    fs::write(dir.path().join("routine-keys.yaml"), "keys: []\n")?;
+    refused_with(&run_to_end(&[&module_file])?, "commands.routine_seed_file")
 }

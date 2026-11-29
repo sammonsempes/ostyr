@@ -1,5 +1,8 @@
 //! Alerts, cases and the CMDB served by one core-api process (spec section 2).
 
+pub mod commands;
+#[cfg(windows)]
+pub mod commands_unsupported;
 pub mod error;
 pub mod merge;
 pub mod model;
