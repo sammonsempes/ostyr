@@ -83,7 +83,7 @@ pub const DEADLINE_CODE: &str = "cmdb_read_deadline";
 pub const UNKNOWN_CODE: &str = "cmdb_apply_unknown";
 
 
-pub const MAC_CODE: &str = "mac_key_not_accepted";
+pub const MAC_CODE: &str = "mac_invalid";
 
 
 pub const CLOUD_ID_CODE: &str = "cloud_id_not_accepted";
@@ -204,11 +204,7 @@ pub fn coded(status: StatusCode, code: &str, message: &str) -> Response {
 pub fn request_refusal(error: &RequestError) -> Response {
     match error {
         RequestError::Malformed => error_response(&ApiError::BadRequest),
-        RequestError::Mac => coded(
-            StatusCode::BAD_REQUEST,
-            MAC_CODE,
-            "a `mac` key is not accepted on this route until one canonical form applies at every writer",
-        ),
+        RequestError::Refused(refusal) => cmdb_refusal(refusal),
         RequestError::CloudId => coded(
             StatusCode::BAD_REQUEST,
             CLOUD_ID_CODE,
@@ -216,6 +212,28 @@ pub fn request_refusal(error: &RequestError) -> Response {
         ),
         _other => coded(StatusCode::BAD_REQUEST, INVALID_CODE, "the observation is not valid"),
     }
+}
+
+
+/// A refused observation: a `mac` that is not a unicast address of six octets has its own code, everything else the common one; never the value.
+pub fn cmdb_refusal(error: &CmdbError) -> Response {
+    match error {
+        CmdbError::MacForm { .. } => coded(
+            StatusCode::BAD_REQUEST,
+            MAC_CODE,
+            "the `mac` key must be a unicast address of six hex octets joined by `:` or `-`",
+        ),
+        _other => coded(StatusCode::BAD_REQUEST, INVALID_CODE, "the observation is not valid"),
+    }
+}
+
+
+pub fn full_answer(table: &str) -> Response {
+    coded(
+        StatusCode::CONFLICT,
+        FULL_CODE,
+        &format!("the tenant is at its cap for `{table}`, nothing was written"),
+    )
 }
 
 
@@ -227,17 +245,13 @@ pub fn observe_failure(error: &StoreError) -> Result<Response, ApiError> {
             CONFLICT_CODE,
             "the asset changed while the observation was applied, retry",
         )),
-        StoreError::CapReached { table } => Ok(coded(
-            StatusCode::CONFLICT,
-            FULL_CODE,
-            &format!("the tenant is at its cap for `{table}`, nothing was written"),
-        )),
+        StoreError::CapReached { table } | StoreError::TooManyRows { table, .. } => Ok(full_answer(table)),
         StoreError::Cmdb(CmdbError::IdCollision { .. }) => Ok(coded(
             StatusCode::CONFLICT,
             COLLISION_CODE,
             "the derived asset id belongs to an asset that does not own that key",
         )),
-        StoreError::Cmdb(_) => Ok(coded(StatusCode::BAD_REQUEST, INVALID_CODE, "the observation is not valid")),
+        StoreError::Cmdb(refusal) => Ok(cmdb_refusal(refusal)),
         StoreError::Pg(PgError::StatementTimeout { .. }) | StoreError::Lease(alerts::error::StoreError::Pg(PgError::ConnectTimeout { .. })) => {
             Ok(coded(
                 StatusCode::SERVICE_UNAVAILABLE,

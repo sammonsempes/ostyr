@@ -3,7 +3,7 @@ use crate::model::{
     Applied, Asset, Attribute, Conflict, DuplicateConflict, Event, IdentityKey, Limits, Observation, Outcome, RefusedConflict, Resolution, Snapshot,
     Stored,
 };
-use crate::reconcile::{check_observation, reconcile, RESERVED_ATTRIBUTE_PREFIX};
+use crate::reconcile::{canonical_observation, check_observation, reconcile, RESERVED_ATTRIBUTE_PREFIX};
 use crate::types::{AttemptBound, Executor, Row, TruthMap, VersionMap};
 use core_pg::error::PgError;
 use core_pg::migrate::Migration;
@@ -45,6 +45,22 @@ pub const KEY_CURSOR: [usize; 2] = [1, 2];
 
 
 pub const ATTRIBUTE_CURSOR: [usize; 2] = [0, 1];
+
+
+/// The count of one tenant's `mac` rows outside the canonical form: `$1` tenant.
+pub const LEGACY_MAC_SQL: &str = "SELECT count(*)::text FROM cmdb_identity_keys WHERE tenant = $1 AND key = 'mac' \
+                                  AND (value !~ '^[0-9A-F]{2}(-[0-9A-F]{2}){5}$' OR value = '00-00-00-00-00-00' \
+                                  OR substr(value, 2, 1) IN ('1', '3', '5', '7', '9', 'B', 'D', 'F'))";
+
+
+/// The stored `mac` rows of the tenant that migration 008 left outside the canonical form, the migration's own predicate.
+pub async fn legacy_mac_count(exec: Executor<'_, '_>, scope: &TenantScope) -> Result<u64, StoreError> {
+    let rows = exec(scope.clone(), LEGACY_MAC_SQL, Vec::new()).await?;
+    let first = rows.first().ok_or(StoreError::BadRow { table: KEYS_TABLE })?;
+    cell(first, 0, KEYS_TABLE)?
+        .parse::<u64>()
+        .map_err(|source| StoreError::BadNumber { column: 0, source })
+}
 
 
 /// One statement (one implicit transaction): `$1` tenant, `$2` JSON changes, `$3` open-conflict cap, `$4` open key-conflict cap, `$5` asset cap, `$6` identity key and attribute row cap; answers the applied flag, the refused conflicts and the duplicates of open ones (JSON arrays), and the table whose cap the apply would pass (empty if none).
@@ -96,7 +112,7 @@ pub const SOURCE_COLUMN: usize = 3;
 pub const MIGRATION_NAMESPACE: &str = "cmdb";
 
 
-pub const MIGRATIONS: [Migration; 7] = [
+pub const MIGRATIONS: [Migration; 8] = [
     Migration {
         version: "001_cmdb",
         sql: include_str!("../migrations/001_cmdb.sql"),
@@ -124,6 +140,10 @@ pub const MIGRATIONS: [Migration; 7] = [
     Migration {
         version: "007_cmdb_events_unique",
         sql: include_str!("../migrations/007_cmdb_events_unique.sql"),
+    },
+    Migration {
+        version: "008_cmdb_mac_canonical",
+        sql: include_str!("../migrations/008_cmdb_mac_canonical.sql"),
     },
 ];
 
@@ -483,11 +503,13 @@ pub async fn attempt_split(
     read_exec: Executor<'_, '_>,
     apply_exec: Executor<'_, '_>,
     scope: &TenantScope,
-    observation: &Observation,
+    seen: &Observation,
     truth: &TruthMap,
     limits: &Limits,
     read_deadline: Option<Duration>,
 ) -> Result<Stored, StoreError> {
+    let canonical = canonical_observation(seen)?;
+    let observation = &canonical;
     check_observation(observation)?;
     let loading = load_assets(read_exec, scope, limits);
     let snapshot = match read_deadline {

@@ -1,7 +1,9 @@
 use crate::error::{CmdbConfigError, CmdbError};
 use crate::impact::BUSINESS_SERVICE_ATTRIBUTE;
-use crate::model::{Asset, AssetKind, Attribute, Criticality, Lifecycle, Relationship};
-use crate::reconcile::{check_identity, check_text, is_reserved_attribute, is_reserved_source, MAX_ATTRIBUTE_NAME_BYTES, MAX_VALUE_BYTES};
+use crate::model::{Asset, AssetKind, Attribute, Criticality, IdentityKey, Lifecycle, Relationship};
+use crate::reconcile::{
+    canonical_mac, check_identity, check_text, is_reserved_attribute, is_reserved_source, MAX_ATTRIBUTE_NAME_BYTES, MAX_VALUE_BYTES,
+};
 use crate::summary::MAX_ID_BYTES;
 use crate::types::{KeyMap, TruthMap};
 use core_config::load::load_file;
@@ -10,6 +12,9 @@ use std::path::Path;
 
 
 pub const DECLARED_SOURCE: &str = "declared";
+
+
+pub const DECLARED_FILE: &str = "declared assets";
 
 
 pub const OWNER_ATTRIBUTE: &str = "owner";
@@ -61,6 +66,7 @@ pub fn check_declared(declared: &DeclaredAsset) -> Result<(), CmdbError> {
         .keys
         .values()
         .try_for_each(|value| check_identity("keys", value, MAX_VALUE_BYTES))?;
+    declared.keys.get(&IdentityKey::Mac).map(|mac| canonical_mac(mac)).transpose()?;
     [&declared.owner, &declared.business_service, &declared.environment, &declared.location]
         .into_iter()
         .flatten()
@@ -123,7 +129,18 @@ pub fn load_cmdb(path: &Path) -> Result<CmdbConfig, CmdbConfigError> {
 }
 
 
-pub fn to_asset(declared: &DeclaredAsset) -> Asset {
+/// The asset of a declared entry, its `mac` key in the canonical form; a MAC that is not a unicast address of six octets is refused.
+pub fn to_asset(declared: &DeclaredAsset) -> Result<Asset, CmdbError> {
+    let mut keys = declared.keys.clone();
+    declared
+        .keys
+        .get(&IdentityKey::Mac)
+        .map(|mac| canonical_mac(mac))
+        .transpose()?
+        .into_iter()
+        .for_each(|canonical| {
+            keys.insert(IdentityKey::Mac, canonical);
+        });
     let attributes = [
         (OWNER_ATTRIBUTE, declared.owner.clone()),
         (CRITICALITY_ATTRIBUTE, declared.criticality.map(|level| level.to_string())),
@@ -144,16 +161,28 @@ pub fn to_asset(declared: &DeclaredAsset) -> Asset {
         })
     })
     .collect();
-    Asset {
+    Ok(Asset {
         id: declared.id.clone(),
         kind: declared.kind,
         lifecycle: declared.lifecycle,
-        keys: declared.keys.clone(),
+        keys,
         attributes,
-    }
+    })
 }
 
 
-pub fn declared_assets(config: &CmdbConfig) -> Vec<Asset> {
-    config.assets.iter().map(to_asset).collect()
+/// Every declared asset; a refusal names the entry index.
+pub fn declared_assets(config: &CmdbConfig) -> Result<Vec<Asset>, CmdbConfigError> {
+    config
+        .assets
+        .iter()
+        .enumerate()
+        .map(|(index, declared)| {
+            to_asset(declared).map_err(|source| CmdbConfigError::Declared {
+                file: DECLARED_FILE.to_string(),
+                index,
+                source,
+            })
+        })
+        .collect()
 }

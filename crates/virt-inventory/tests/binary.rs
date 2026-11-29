@@ -455,3 +455,26 @@ async fn a_live_edit_is_applied_by_the_file_watch_without_a_restart_and_audited(
     assert!(audit.contains("interval_seconds"), "{audit}");
     Ok(())
 }
+
+
+const LEGACY_COUNT_SQL: &str = "count(*)::text FROM cmdb_identity_keys";
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_start_logs_the_legacy_mac_count_of_the_tenant() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, pg_ca) = pg_with(Arc::new(|sql| {
+        if sql.contains(LEGACY_COUNT_SQL) {
+            Reply::Rows(vec![vec!["3".to_owned()]])
+        } else {
+            Reply::Done
+        }
+    }))
+    .await?;
+    let site = write_site(dir.path(), fake.port, &pg_ca, UNUSED_PORT, "", "")?;
+    let mut running = spawn_service(&site.settings_file)?;
+    let line = tokio::task::block_in_place(|| wait_for_line(&mut running, "cmdb.mac_legacy count=3"))?;
+    assert!(line.contains("tenant=acme"), "{line}");
+    tokio::task::block_in_place(|| stop_with(&mut running, "-TERM"))?;
+    Ok(())
+}

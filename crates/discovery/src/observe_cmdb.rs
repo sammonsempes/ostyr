@@ -3,8 +3,9 @@ use crate::model::{
     Candidate, Lease, LeaseHints, ObserveCounters, ObserveLimits, ServiceRef, MILLIS_PER_SECOND, NANOS_PER_MILLI, OBSERVATION_SOURCE,
 };
 use crate::types::Matched;
+use cmdb::error::CmdbError;
 use cmdb::model::{Asset, IdentityKey, Observation};
-use cmdb::reconcile::check_observation;
+use cmdb::reconcile::{canonical_mac, canonical_observation, check_observation};
 use cmdb::types::{KeyMap, ObservedMap};
 use std::collections::BTreeMap;
 use time::format_description::well_known::Rfc3339;
@@ -61,12 +62,13 @@ fn attributes_of(candidate: &Candidate, lease: &Lease) -> Result<ObservedMap, Di
 
 /// The observation of one candidate for the asset its lease MAC names: the key is the MAC only, never the hostname.
 pub fn observation_of(candidate: &Candidate, lease: &Lease, asset: &Asset) -> Result<Observation, DiscoveryError> {
-    let observation = Observation {
+    let seen = Observation {
         source: OBSERVATION_SOURCE.to_string(),
         kind: asset.kind,
         keys: KeyMap::from([(IdentityKey::Mac, lease.mac.clone())]),
         attributes: attributes_of(candidate, lease)?,
     };
+    let observation = canonical_observation(&seen)?;
     check_observation(&observation)?;
     Ok(observation)
 }
@@ -109,13 +111,36 @@ fn step(found: &mut Vec<Observation>, counters: &mut ObserveCounters, candidate:
 }
 
 
-/// The asset of each MAC key of `inventory`; the first asset holding a MAC wins, as `cmdb::reconcile::find_asset` does.
-pub fn asset_by_mac(inventory: &[Asset]) -> BTreeMap<&str, &Asset> {
+/// The asset of each MAC key of `inventory`, by canonical MAC; the first asset holding a MAC wins, as `cmdb::reconcile::find_asset` does; a stored MAC that is not canonicalisable can match nothing and is skipped with a warning.
+pub fn asset_by_mac(inventory: &[Asset]) -> BTreeMap<String, &Asset> {
     inventory
         .iter()
         .rev()
-        .filter_map(|asset| asset.keys.get(&IdentityKey::Mac).map(|mac| (mac.as_str(), asset)))
+        .filter_map(|asset| {
+            asset.keys.get(&IdentityKey::Mac).and_then(|mac| {
+                canonical_mac(mac)
+                    .inspect_err(|error| warn!("an asset MAC cannot match a lease: {error}"))
+                    .ok()
+                    .map(|canonical| (canonical, asset))
+            })
+        })
         .collect()
+}
+
+
+/// The asset keyed by the lease MAC; a lease with no MAC (a release or decline) matches none, a MAC that is not canonicalisable is an error.
+pub fn asset_of_lease<'a>(by_mac: &BTreeMap<String, &'a Asset>, lease: &Lease) -> Result<Option<&'a Asset>, CmdbError> {
+    if lease.mac.is_empty() {
+        Ok(None)
+    } else {
+        canonical_mac(&lease.mac).map(|mac| by_mac.get(&mac).copied())
+    }
+}
+
+
+pub fn reject_lease(counters: &mut ObserveCounters, error: &CmdbError) {
+    warn!("a lease MAC was refused: {error}");
+    counters.rejected += 1;
 }
 
 
@@ -135,11 +160,12 @@ pub fn observations(
         let matched = hints
             .leases
             .get(&candidate.address)
-            .map(|lease| (lease, by_mac.get(lease.mac.as_str()).copied()));
-        if same_tenant {
-            step(&mut found, &mut counters, candidate, matched, limits.max_observations);
-        } else {
-            counters.wrong_tenant += 1;
+            .map(|lease| asset_of_lease(&by_mac, lease).map(|asset| (lease, asset)))
+            .transpose();
+        match (same_tenant, matched) {
+            (false, _) => counters.wrong_tenant += 1,
+            (true, Err(error)) => reject_lease(&mut counters, &error),
+            (true, Ok(found_lease)) => step(&mut found, &mut counters, candidate, found_lease, limits.max_observations),
         }
     });
     (found, counters)

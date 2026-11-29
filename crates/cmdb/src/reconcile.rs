@@ -23,6 +23,24 @@ pub fn is_reserved_attribute(name: &str) -> bool {
 }
 
 
+pub const MAC_TEXT_BYTES: usize = 17;
+
+
+pub const MAC_SEPARATOR_REMAINDER: usize = 2;
+
+
+pub const MAC_OCTET_STRIDE: usize = 3;
+
+
+pub const MAC_ZERO: &str = "00-00-00-00-00-00";
+
+
+pub const MAC_SHAPE_FIELD: &str = "mac (not six octets)";
+
+
+pub const MAC_UNICAST_FIELD: &str = "mac (group or zero address)";
+
+
 pub const MAX_OBSERVATION_ATTRIBUTES: usize = 256;
 
 
@@ -30,6 +48,50 @@ pub const MAX_VALUE_BYTES: usize = 4_096;
 
 
 pub const MAX_ATTRIBUTE_NAME_BYTES: usize = 256;
+
+
+pub fn is_mac_byte(index: usize, byte: u8) -> bool {
+    if index % MAC_OCTET_STRIDE == MAC_SEPARATOR_REMAINDER {
+        byte == b':' || byte == b'-'
+    } else {
+        byte.is_ascii_hexdigit()
+    }
+}
+
+
+/// The ECS form `AA-BB-CC-DD-EE-FF` of a unicast MAC written as six octets joined by `:` or `-`; nothing else is read, and the error never holds the value.
+pub fn canonical_mac(text: &str) -> Result<String, CmdbError> {
+    let bytes = text.as_bytes();
+    let shaped = bytes.len() == MAC_TEXT_BYTES && bytes.iter().enumerate().all(|(index, byte)| is_mac_byte(index, *byte));
+    let group = bytes
+        .get(1)
+        .is_some_and(|digit| matches!(digit.to_ascii_uppercase(), b'1' | b'3' | b'5' | b'7' | b'9' | b'B' | b'D' | b'F'));
+    let canonical: String = text
+        .chars()
+        .map(|found| if found == ':' { '-' } else { found.to_ascii_uppercase() })
+        .collect();
+    match (shaped, group || canonical == MAC_ZERO) {
+        (false, _) => Err(CmdbError::MacForm { field: MAC_SHAPE_FIELD }),
+        (true, true) => Err(CmdbError::MacForm { field: MAC_UNICAST_FIELD }),
+        (true, false) => Ok(canonical),
+    }
+}
+
+
+/// The observation with its `mac` key in the canonical form; idempotent, and the first step of every write path.
+pub fn canonical_observation(observation: &Observation) -> Result<Observation, CmdbError> {
+    let mut keys = observation.keys.clone();
+    observation
+        .keys
+        .get(&IdentityKey::Mac)
+        .map(|mac| canonical_mac(mac))
+        .transpose()?
+        .into_iter()
+        .for_each(|canonical| {
+            keys.insert(IdentityKey::Mac, canonical);
+        });
+    Ok(Observation { keys, ..observation.clone() })
+}
 
 
 /// Refuses text over `cap` bytes or holding a control or invisible character (NUL, ANSI, bidi, zero-width); names the field, never the value.
@@ -194,7 +256,9 @@ pub fn merge_key(asset: &mut Asset, conflicts: &mut Vec<Conflict>, inventory: &[
 
 
 /// Pure: returns the next inventory, the conflict log entries and the events; the input is never modified.
-pub fn reconcile(inventory: &[Asset], observation: &Observation, truth: &TruthMap) -> Result<Outcome, CmdbError> {
+pub fn reconcile(inventory: &[Asset], seen: &Observation, truth: &TruthMap) -> Result<Outcome, CmdbError> {
+    let canonical = canonical_observation(seen)?;
+    let observation = &canonical;
     check_observation(observation)?;
     let matched = find_asset(inventory, observation).cloned();
     let created = matched.is_none();

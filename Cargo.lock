@@ -1318,6 +1318,7 @@ dependencies = [
  "core-pg",
  "csv",
  "data-encoding",
+ "dhcp-kea",
  "ecs-normalise",
  "pg-fake",
  "rcgen",
