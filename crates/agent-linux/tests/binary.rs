@@ -1,11 +1,12 @@
 #![cfg(unix)]
 use agent_linux::error::{ServeError, SourceError};
 use agent_linux::model::Totals;
-use agent_linux::serve::{exit_code, parse_args};
+use agent_linux::serve::{exit_code, main_exit, parse_args, sleep_pause};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::LazyLock;
 use std::time::Duration;
 use tempfile::tempdir;
 
@@ -14,6 +15,15 @@ const WAIT_ATTEMPTS: u32 = 6_000;
 
 
 const WAIT_STEP: Duration = Duration::from_millis(10);
+
+
+static TRACE_ANCHOR: LazyLock<bool> = LazyLock::new(|| {
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(io::sink)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber).is_ok()
+});
 
 
 struct Failing;
@@ -62,6 +72,7 @@ fn one_argument_is_the_settings_path() -> Result<(), Box<dyn std::error::Error>>
 
 #[test]
 fn the_exit_code_follows_the_result_and_the_writes() -> Result<(), Box<dyn std::error::Error>> {
+    assert!(*TRACE_ANCHOR);
     let mut out = Vec::new();
     let mut err = Vec::new();
     assert_eq!(exit_code(Ok(Totals::default()), &mut out, &mut err), ExitCode::SUCCESS);
@@ -121,5 +132,14 @@ fn the_binary_serves_until_sigterm_and_ends_cleanly() -> Result<(), Box<dyn std:
     let output = child.wait_with_output()?;
     assert!(output.status.success());
     assert!(String::from_utf8(output.stdout)?.contains("Totals"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_production_pause_sleeps_and_main_exit_logs_with_an_interested_subscriber() -> Result<(), Box<dyn std::error::Error>> {
+    assert!(*TRACE_ANCHOR);
+    sleep_pause(Duration::ZERO).await;
+    assert_eq!(main_exit(Vec::new()).await, ExitCode::FAILURE);
     Ok(())
 }
