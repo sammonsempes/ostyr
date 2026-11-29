@@ -1,10 +1,13 @@
 #![cfg(unix)]
 
 
+#[path = "common/cases.rs"]
+mod case_replies;
 mod common;
 
 
 use alerts::store::{INSERT_SQL, MIGRATIONS as ALERTS_MIGRATIONS};
+use cases::store::MIGRATIONS as CASES_MIGRATIONS;
 use common::types::TestResult;
 use core_config::load::load_file;
 use core_pg::connect::connect;
@@ -96,6 +99,8 @@ fn store(failing: &'static str, reply: Reply) -> Handler {
     Arc::new(move |sql| {
         if sql == failing {
             reply.clone()
+        } else if let Some(case_reply) = case_replies::case_reply(sql) {
+            case_reply
         } else if sql == FINDING_SQL {
             typed(
                 &[TEXT_OID, TEXT_OID, INT8_OID, INT8_OID, INT8_OID, INT8_OID],
@@ -107,7 +112,7 @@ fn store(failing: &'static str, reply: Reply) -> Handler {
         } else if sql == USED_SQL {
             typed(&[TEXT_OID, TEXT_OID, INT8_OID], INT8_OID, Vec::new())
         } else if sql == INSERT_SQL {
-            typed(&[TEXT_OID, TEXT_OID], TEXT_OID, vec![vec![Some(b"2".to_vec())]])
+            typed(&[TEXT_OID, TEXT_OID], TEXT_OID, vec![vec![Some(b"1".to_vec())]])
         } else if sql == ADD_SQL {
             typed(&[TEXT_OID, TEXT_OID, INT8_OID, INT8_OID], INT8_OID, vec![vec![int8_cell(TWO)]])
         } else if sql == PRUNE_SQL {
@@ -177,6 +182,12 @@ async fn one_real_transaction_writes_the_finding_the_alerts_and_the_state_in_ord
         "INSERT INTO alerts",
         "INSERT INTO hunt_alert_budget",
         "DELETE FROM hunt_alert_budget",
+        "hunt_case_budget/",
+        "FROM hunt_case_budget",
+        "INSERT INTO cases",
+        "FROM cases WHERE tenant",
+        "INSERT INTO hunt_case_budget",
+        "DELETE FROM hunt_case_budget",
         "INSERT INTO hunt_pack_runs",
         COMMIT_SQL,
     ];
@@ -336,6 +347,8 @@ fn alerts_applied(all: bool) -> Handler {
                     .map(|migration| vec!["alerts".to_owned(), migration.version.to_owned(), digest_of(migration.sql)])
                     .collect(),
             )
+        } else if sql.contains(case_replies::CASES_MARK) {
+            case_replies::cases_applied(usize::MAX)
         } else {
             Reply::Done
         }
@@ -375,5 +388,58 @@ async fn an_applied_record_with_another_digest_is_refused_at_the_start() -> Test
     .await?;
     let client = connect(&settings).await?;
     assert!(matches!(check_alerts_current(&client).await, Err(CheckError::Read(_))));
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_start_check_names_a_pending_or_unreadable_cases_namespace() -> TestResult {
+    let late: Handler = Arc::new(|sql| {
+        if sql.contains(case_replies::ALERTS_MARK) {
+            case_replies::alerts_applied()
+        } else if sql.contains(case_replies::CASES_MARK) {
+            case_replies::cases_applied(CASES_APPLIED_EARLY)
+        } else {
+            Reply::Done
+        }
+    });
+    let (_fake, settings, _dir) = served(late).await?;
+    let client = connect(&settings).await?;
+    let error = check_alerts_current(&client).await.err().ok_or("accepted")?;
+    assert!(matches!(error, CheckError::PendingCases { pending } if pending == CASES_MIGRATIONS.len() - CASES_APPLIED_EARLY));
+    assert!(error.to_string().contains("cases"));
+    let broken: Handler = Arc::new(|sql| {
+        if sql.contains(case_replies::ALERTS_MARK) {
+            case_replies::alerts_applied()
+        } else if sql.contains(case_replies::CASES_MARK) {
+            Reply::Error("XX000")
+        } else {
+            Reply::Done
+        }
+    });
+    let (_other, other_settings, _other_dir) = served(broken).await?;
+    let failing = connect(&other_settings).await?;
+    assert!(matches!(check_alerts_current(&failing).await, Err(CheckError::ReadCases(_))));
+    Ok(())
+}
+
+
+const CASES_APPLIED_EARLY: usize = 4;
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cases_record_with_another_digest_is_refused_at_the_start() -> TestResult {
+    let (_fake, settings, _dir) = served(Arc::new(|sql| {
+        if sql.contains(case_replies::ALERTS_MARK) {
+            case_replies::alerts_applied()
+        } else if sql.contains(case_replies::CASES_MARK) {
+            Reply::Rows(vec![vec!["cases".to_owned(), "001_cases".to_owned(), "0".repeat(DIGEST_CHARS)]])
+        } else {
+            Reply::Done
+        }
+    }))
+    .await?;
+    let client = connect(&settings).await?;
+    assert!(matches!(check_alerts_current(&client).await, Err(CheckError::ReadCases(_))));
     Ok(())
 }

@@ -5,6 +5,7 @@ use alerts::entity::{entity_text, EntityText, ENTITY_CUT_OPEN};
 use alerts::id::{absorb, alert_id};
 use alerts::model::{Alert, Severity};
 use alerts::store::{check_alert, summarise};
+use cases::model::{Case, CaseStatus, Severity as CaseSeverity};
 use core_pg::scope::TenantScope;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -68,6 +69,32 @@ pub const KIND_BOUND: &str = "bound";
 pub const KIND_MORE: &str = "more";
 
 
+/// The actor of every hunt case and case link.
+pub const CASE_ACTOR: &str = "hunt";
+
+
+pub const CASE_TITLE_PREFIX: &str = "Hunt finding: ";
+
+
+pub const OVERFLOW_TITLE: &str = "Hunt findings over the daily case budget";
+
+
+pub const CASE_ID_PREFIX: &str = "hunt-";
+
+
+pub const KEY_ENTITY_PREFIX: &str = "hunt-entity:";
+
+
+pub const KEY_PACK_PREFIX: &str = "hunt-pack:";
+
+
+pub const KEY_OVERFLOW_PREFIX: &str = "hunt-overflow:";
+
+
+/// Most keyed hunt cases per tenant and UTC day; the overflow case of the day comes on top (worst case 101 a day, 707 a week).
+pub const MAX_HUNT_CASES_PER_DAY: u64 = 100;
+
+
 /// What the finding's alerts are about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -106,8 +133,58 @@ pub enum BuildError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Built {
     pub alerts: Vec<Alert>,
+    pub keys: Vec<String>,
     pub refused: usize,
     pub omitted: usize,
+}
+
+
+/// `hunt-entity:<kind>:` plus SHA-256 over the length-prefixed kind word and the raw 128-character cut entity (the bytes of the alert id).
+pub fn entity_key(kind: &str, entity: &str) -> String {
+    let mut hasher = Sha256::new();
+    [kind, entity].into_iter().for_each(|part| absorb(&mut hasher, part));
+    format!("{KEY_ENTITY_PREFIX}{kind}:{:x}", hasher.finalize())
+}
+
+
+pub fn pack_key(finding_id: &str) -> String {
+    format!("{KEY_PACK_PREFIX}{finding_id}")
+}
+
+
+pub fn overflow_key(day: i64) -> String {
+    format!("{KEY_OVERFLOW_PREFIX}{day}")
+}
+
+
+/// `hunt-` plus SHA-256 over the length-prefixed tenant, key and opening alert id: a replay writes the same id.
+pub fn case_id_of(tenant: &str, key: &str, alert_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    [tenant, key, alert_id].into_iter().for_each(|part| absorb(&mut hasher, part));
+    format!("{CASE_ID_PREFIX}{:x}", hasher.finalize())
+}
+
+
+/// The new `low` case a keyed alert opens when none is open: fixed title with the pack id, no entity text.
+pub fn case_of(tenant: &str, title: String, key: &str, alert_id: &str, now_seconds: i64) -> Case {
+    Case {
+        id: case_id_of(tenant, key, alert_id),
+        tenant: tenant.to_owned(),
+        title,
+        description: None,
+        severity: CaseSeverity::Low,
+        status: CaseStatus::New,
+        resolution: None,
+        assignee: None,
+        template: None,
+        case_type: None,
+        created_at: now_seconds,
+        updated_at: now_seconds,
+        tasks: Vec::new(),
+        observables: Vec::new(),
+        comments: Vec::new(),
+        history: Vec::new(),
+    }
 }
 
 
@@ -267,6 +344,7 @@ pub fn build_alerts(scope: &TenantScope, publication: &Publication, grant: usize
             let alert = checked(scope, publication, &draft);
             Built {
                 refused: usize::from(alert.is_none()),
+                keys: alert.iter().map(|_alert| pack_key(&publication.finding_id)).collect(),
                 alerts: alert.into_iter().collect(),
                 omitted: 0,
             }
@@ -275,7 +353,7 @@ pub fn build_alerts(scope: &TenantScope, publication: &Publication, grant: usize
             let usable: Vec<&String> = publication.names.iter().filter(|name| !name.is_empty()).collect();
             let given: Vec<&&String> = usable.iter().take(grant).collect();
             let omitted = usable.len() - given.len();
-            let mut alerts: Vec<Alert> = given
+            let pairs: Vec<(Alert, String)> = given
                 .iter()
                 .filter_map(|name| {
                     let draft = Draft {
@@ -285,9 +363,10 @@ pub fn build_alerts(scope: &TenantScope, publication: &Publication, grant: usize
                         entity: name.as_str(),
                         omitted: None,
                     };
-                    checked(scope, publication, &draft)
+                    checked(scope, publication, &draft).map(|alert| (alert, entity_key(kind_word(entity_kind), name)))
                 })
                 .collect();
+            let (mut alerts, mut keys): (Vec<Alert>, Vec<String>) = pairs.into_iter().unzip();
             let entity_refused = given.iter().filter(|name| refusal_of(publication, name).is_some()).count();
             let mut refused = publication.names.len() - usable.len() + given.len() - alerts.len() + entity_refused;
             if omitted > 0 {
@@ -300,9 +379,15 @@ pub fn build_alerts(scope: &TenantScope, publication: &Publication, grant: usize
                 };
                 let more = checked(scope, publication, &draft);
                 refused += usize::from(more.is_none());
+                keys.extend(more.iter().map(|_alert| pack_key(&publication.finding_id)));
                 alerts.extend(more);
             }
-            Built { alerts, refused, omitted }
+            Built {
+                alerts,
+                keys,
+                refused,
+                omitted,
+            }
         }
     }
 }

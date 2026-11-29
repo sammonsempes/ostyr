@@ -6,12 +6,14 @@ use alerts::id::alert_id;
 use alerts::model::Severity;
 use alerts::store::check_alert;
 use alerts::store::MAX_ENTITY_CHARS;
+use cases::model::{CaseStatus, Severity as CaseSeverity};
+use cases::store::MAX_KEY_BYTES;
 use common::types::TestResult;
 use core_pg::scope::tenant_scope;
 use hunt_packs::finding_alerts::{
-    alert_of, build_alerts, day_of, event_id_of, grant_for, kind_word, rfc3339_of, Draft, Publication, Target, ALERT_TITLE, KIND_BOUND, KIND_HOST,
-    KIND_MORE, KIND_NONE, KIND_USER, MAX_FINDING_ENTITIES, MAX_HUNT_ENTITY_ALERTS_PER_DAY, MORE_TITLE, REFUSED_MIXED, REFUSED_TOO_LONG,
-    SECONDS_PER_DAY,
+    alert_of, build_alerts, case_id_of, case_of, day_of, entity_key, event_id_of, grant_for, kind_word, overflow_key, pack_key, rfc3339_of, Draft,
+    Publication, Target, ALERT_TITLE, CASE_ACTOR, CASE_TITLE_PREFIX, KIND_BOUND, KIND_HOST, KIND_MORE, KIND_NONE, KIND_USER, MAX_FINDING_ENTITIES,
+    MAX_HUNT_ENTITY_ALERTS_PER_DAY, MORE_TITLE, REFUSED_MIXED, REFUSED_TOO_LONG, SECONDS_PER_DAY,
 };
 use hunt_packs::model::EntityKind;
 use hunt_packs::run::WideText;
@@ -430,3 +432,69 @@ fn the_worst_case_per_tenant_and_week_stays_under_the_risk_score_bounds() -> Tes
     assert!(entity_alerts + entity_less < MAX_ALERTS);
     Ok(())
 }
+
+
+#[test]
+fn every_alert_has_its_case_key_in_the_same_order() -> TestResult {
+    let scope = tenant_scope("a")?;
+    let hosts = build_alerts(&scope, &host(&["web01", "web02"]), MAX_FINDING_ENTITIES);
+    assert_eq!(hosts.keys.len(), hosts.alerts.len());
+    assert_eq!(hosts.keys.first(), Some(&entity_key("host", "web01")));
+    assert_eq!(hosts.keys.get(1), Some(&entity_key("host", "web02")));
+    let users = build_alerts(&scope, &publication(Target::Entities(EntityKind::User), &["web01"]), MAX_FINDING_ENTITIES);
+    assert_ne!(users.keys.first(), hosts.keys.first());
+    assert_eq!(users.keys.first(), Some(&entity_key("user", "web01")));
+    let many: Vec<String> = (0..MAX_FINDING_ENTITIES + THREE).map(|index| format!("h{index}")).collect();
+    let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+    let more = build_alerts(&scope, &host(&refs), MAX_HUNT_ENTITY_ALERTS_PER_DAY);
+    assert_eq!(more.keys.len(), more.alerts.len());
+    assert_eq!(more.keys.last(), Some(&pack_key("rarity.rare")));
+    let plain = build_alerts(&scope, &publication(Target::Plain, &[]), MAX_FINDING_ENTITIES);
+    assert_eq!(plain.keys, vec![pack_key("rarity.rare")]);
+    let bound = build_alerts(&scope, &publication(Target::Bound, &[]), MAX_FINDING_ENTITIES);
+    assert_eq!(bound.keys, vec![pack_key("rarity.rare")]);
+    Ok(())
+}
+
+
+#[test]
+fn keys_are_length_prefixed_bounded_and_never_hold_the_entity_text() -> TestResult {
+    let key = entity_key("host", "web01");
+    assert!(key.starts_with("hunt-entity:host:"));
+    assert_eq!(key.len(), "hunt-entity:host:".len() + SHA_HEX_CHARS);
+    assert!(!key.contains("web01"));
+    assert_ne!(entity_key("host", "ab"), entity_key("hos", "tab"));
+    assert_eq!(pack_key("rarity.rare"), "hunt-pack:rarity.rare");
+    assert_eq!(overflow_key(DAY_NUMBER), "hunt-overflow:19675");
+    assert!(key.len() <= MAX_KEY_BYTES);
+    Ok(())
+}
+
+
+#[test]
+fn the_case_id_is_deterministic_per_tenant_key_and_opening_alert() -> TestResult {
+    let id = case_id_of("a", "k", "alert");
+    assert_eq!(id, case_id_of("a", "k", "alert"));
+    assert!(id.starts_with("hunt-") && id.len() == "hunt-".len() + SHA_HEX_CHARS);
+    assert_ne!(id, case_id_of("b", "k", "alert"));
+    assert_ne!(id, case_id_of("a", "k2", "alert"));
+    assert_ne!(id, case_id_of("a", "k", "alert2"));
+    assert_ne!(case_id_of("ab", "c", "d"), case_id_of("a", "bc", "d"));
+    Ok(())
+}
+
+
+#[test]
+fn a_hunt_case_is_a_new_low_case_with_no_entity_text() -> TestResult {
+    let case = case_of("a", format!("{CASE_TITLE_PREFIX}rarity.rare"), "hunt-pack:rarity.rare", "alert", END);
+    assert_eq!((case.severity, case.status), (CaseSeverity::Low, CaseStatus::New));
+    assert_eq!((case.created_at, case.updated_at), (END, END));
+    assert_eq!(case.title, "Hunt finding: rarity.rare");
+    assert_eq!(case.tenant, "a");
+    assert!(case.tasks.is_empty() && case.history.is_empty() && case.comments.is_empty() && case.observables.is_empty());
+    assert_eq!(CASE_ACTOR, "hunt");
+    Ok(())
+}
+
+
+const SHA_HEX_CHARS: usize = 64;
