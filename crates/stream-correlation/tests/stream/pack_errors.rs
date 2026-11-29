@@ -1,11 +1,17 @@
 use crate::pack_support::{error_chain, good_pack, put, refusal};
-use crate::support::{BRUTE_FORCE, LOGIN};
+use crate::support::{ruleset, BRUTE_FORCE, LOGIN};
 use crate::types::TestResult;
 use sigma_sql::error::SigmaError;
 use stream_correlation::error::CorrelationError;
-use stream_correlation::level::check_title;
+use stream_correlation::level::{check_title, MAX_MARKS_PER_BASE};
 use stream_correlation::pack::{correlation_class, correlation_rule, rule_parser_refusal, NO_RULE};
 use stream_correlation::pack_reload::pack_refusal;
+
+
+const STACKED_MARKS: usize = 199;
+
+
+const LONG_ID_CHARS: usize = 5000;
 
 
 const HOSTILE_ID: &str = "x\\u202e\\u001b[31m\\nMARKERHOSTILE";
@@ -16,8 +22,13 @@ fn hostile_brute() -> String {
 }
 
 
+fn hostile_untitled() -> String {
+    hostile_brute().replace("title: Brute force\n", "")
+}
+
+
 fn hostile_rule(from: &str, to: &str) -> String {
-    [LOGIN, &hostile_brute().replace(from, to)].join("\n---\n")
+    [LOGIN, &hostile_untitled().replace(from, to)].join("\n---\n")
 }
 
 
@@ -76,8 +87,88 @@ fn a_hostile_title_never_reaches_the_refusal() -> TestResult {
 fn format_characters_are_refused_in_a_title() -> TestResult {
     assert!(check_title("r", "a\u{202e}b").is_err());
     assert!(check_title("r", "a\u{200b}b").is_err());
+    ["\u{2028}", "\u{2029}", "\u{3164}", "\u{E000}", "\u{0378}", "\u{13441}"]
+        .iter()
+        .for_each(|character| assert!(check_title("r", &format!("a{character}b")).is_err(), "{character:?}"));
     check_title("r", "plain title")?;
     Ok(())
+}
+
+
+#[test]
+fn variation_selectors_are_refused_in_a_title() -> TestResult {
+    ["\u{FE0F}", "\u{E0100}", "\u{180B}"].iter().for_each(|selector| {
+        assert!(check_title("r", selector).is_err(), "{selector:?} alone");
+        assert!(check_title("r", &format!("a{selector}b")).is_err(), "{selector:?} inside");
+    });
+    Ok(())
+}
+
+
+#[test]
+fn a_title_with_no_letter_or_number_is_refused() -> TestResult {
+    ["\u{0300}", "\u{0E31}", "\u{20E3}", "-- !"]
+        .iter()
+        .for_each(|text| assert!(check_title("r", text).is_err(), "{text:?}"));
+    Ok(())
+}
+
+
+#[test]
+fn a_stack_of_marks_is_refused_and_a_short_run_is_kept() -> TestResult {
+    let stacked = format!("a{}", "\u{0336}".repeat(STACKED_MARKS));
+    assert!(check_title("r", &stacked).is_err());
+    check_title("r", &format!("a{}", "\u{0301}".repeat(MAX_MARKS_PER_BASE)))?;
+    assert!(check_title("r", &format!("a{}", "\u{0301}".repeat(MAX_MARKS_PER_BASE + 1))).is_err());
+    Ok(())
+}
+
+
+const HOSTILE_FORMS: &[&str] = &["x\\u202e\\u001b[31m\\nMARKER", "x\\u2028y", "\\uFE0F", "\\u0300"];
+
+
+fn untitled_with(key: &str, value: &str) -> String {
+    let brute = BRUTE_FORCE
+        .replace("title: Brute force\n", "")
+        .replace("id: brute-force", &format!("{key}: \"{value}\""));
+    [LOGIN, &brute].join("\n---\n")
+}
+
+
+fn assert_untitled_refused(rules: &str) -> TestResult {
+    let documents: Vec<&str> = rules.split("\n---\n").collect();
+    let error = ruleset(&documents).err().ok_or("the rule loaded")?;
+    assert!(
+        matches!(&error, CorrelationError::InFile { source, .. } if matches!(&**source, CorrelationError::Invalid { field, .. } if field == "title")),
+        "{error:?}"
+    );
+    assert_one_plain_line(&error_chain(&error));
+    assert_one_plain_line(&format!("{error:?}"));
+    Ok(())
+}
+
+
+#[test]
+fn an_untitled_rule_with_a_hostile_id_or_name_is_refused() -> TestResult {
+    HOSTILE_FORMS.iter().try_for_each(|form| {
+        assert_untitled_refused(&untitled_with("id", form))?;
+        assert_untitled_refused(&untitled_with("name", form))
+    })
+}
+
+
+#[test]
+fn an_untitled_rule_with_a_stacked_or_long_id_is_refused() -> TestResult {
+    let stacked = format!("a{}", "\\u0336".repeat(STACKED_MARKS));
+    assert_untitled_refused(&untitled_with("id", &stacked))?;
+    assert_untitled_refused(&untitled_with("id", &"i".repeat(LONG_ID_CHARS)))
+}
+
+
+#[test]
+fn a_titled_rule_with_a_hostile_id_is_refused() -> TestResult {
+    let brute = BRUTE_FORCE.replace("id: brute-force", "id: \"x\\u202ey\"");
+    assert_untitled_refused(&[LOGIN, &brute].join("\n---\n"))
 }
 
 

@@ -131,8 +131,9 @@ fn compile_correlation(document: &Document, references: &BTreeMap<String, usize>
     let raw: RawDocument = serde_path_to_error::deserialize(document.value.clone()).map_err(|error| schema_error(shown, &error))?;
     let id = raw.id.clone().or(raw.name.clone());
     let rule_name = id.clone().unwrap_or_else(|| UNTITLED.to_string());
-    raw.title.iter().try_for_each(|text| check_title(&rule_name, text))?;
-    let title = raw.title.clone().or(id.clone()).unwrap_or(rule_name);
+    raw.id.iter().chain(raw.name.iter()).try_for_each(|text| check_title(UNTITLED, text))?;
+    let title = raw.title.clone().or(id.clone()).unwrap_or_else(|| rule_name.clone());
+    check_title(&rule_name, &title)?;
     let explicit_level = parse_level(&title, raw.level.as_deref())?;
     check_keys(&title, &raw)?;
     let kind = parse_kind(&title, &raw.correlation)?;
