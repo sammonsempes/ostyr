@@ -2,6 +2,7 @@ use crate::error::IsolationError;
 use crate::isolation::{is_absent, isolate, list_arguments, status_audited, IsolationEnv};
 use crate::kill::{attempt, kill_entry, KillEnv, KillNotes, KillTarget, INVALID_PID};
 use crate::model::{Endpoint, IsolationSettings, LinuxFile, StateDir};
+use crate::reboot::{reboot_entry, schedule, RebootEnv, RebootTarget};
 use crate::settings::invalid_isolation_settings;
 use crate::types::NftFn;
 use agent_channel::model::ExecuteRefusal;
@@ -63,6 +64,11 @@ pub enum AdminKind {
         start_ticks: u64,
         boot_id: [u8; BOOT_ID_LENGTH],
     },
+    Reboot {
+        prompt_user: bool,
+        deadline: u64,
+        issued_at: u64,
+    },
 }
 
 
@@ -85,6 +91,7 @@ pub struct AdminEnv<'a> {
     pub channel: &'a [SocketAddr],
     pub restart: &'a Notify,
     pub kill: &'a KillEnv,
+    pub reboot: &'a RebootEnv,
 }
 
 
@@ -94,6 +101,7 @@ pub fn kind_name(kind: AdminKind) -> &'static str {
         AdminKind::CollectStatus => "collect_status",
         AdminKind::Isolate => "isolate",
         AdminKind::Kill { .. } => "kill",
+        AdminKind::Reboot { .. } => "reboot",
     }
 }
 
@@ -121,6 +129,11 @@ pub fn order_of(command: &Command) -> Option<AdminOrder> {
             start_ticks,
             boot_id,
         } => kill_kind(*process_id, *start_ticks, boot_id),
+        Action::Reboot { prompt_user, deadline } => Some(AdminKind::Reboot {
+            prompt_user: *prompt_user,
+            deadline: *deadline,
+            issued_at: command.issued_at,
+        }),
         _ => None,
     };
     kind.map(|accepted| AdminOrder {
@@ -191,7 +204,7 @@ pub fn isolation_env<'a>(env: &AdminEnv<'a>) -> IsolationEnv<'a> {
 /// Runs one order; the success text is the status line of the audit.
 pub async fn run_order(env: &AdminEnv<'_>, order: AdminOrder) -> Result<String, IsolationError> {
     match order.kind {
-        AdminKind::Kill { .. } => Err(IsolationError::Usage),
+        AdminKind::Kill { .. } | AdminKind::Reboot { .. } => Err(IsolationError::Usage),
         AdminKind::Ping => Ok("pong".to_owned()),
         AdminKind::CollectStatus => {
             let (file, digest) = read_settings(env.settings_file)?;
@@ -289,10 +302,37 @@ pub async fn settle_kill(env: &AdminEnv<'_>, sequence: u64, target: KillTarget) 
 }
 
 
+/// Schedules a reboot and audits it: fixed words and the minutes only.
+pub async fn settle_reboot(env: &AdminEnv<'_>, sequence: u64, target: RebootTarget) {
+    let result = schedule(env.reboot, &target).await;
+    let word = result.map_or_else(|refused| refused, |_minutes| "scheduled");
+    tracing::info!(sequence, word, "reboot settled");
+    (env.audit)(reboot_entry(env.tenant, sequence, &result))
+        .inspect_err(|error| tracing::error!(%error, "command audit failed"))
+        .ok();
+}
+
+
 /// Runs the order: a kill through `settle_kill`, any other one through `settle_admin`.
 pub async fn settle_order(env: &AdminEnv<'_>, order: AdminOrder) {
     match order.kind {
         AdminKind::Kill { pid, start_ticks, boot_id } => settle_kill(env, order.sequence, KillTarget { pid, start_ticks, boot_id }).await,
+        AdminKind::Reboot {
+            prompt_user,
+            deadline,
+            issued_at,
+        } => {
+            settle_reboot(
+                env,
+                order.sequence,
+                RebootTarget {
+                    prompt_user,
+                    deadline,
+                    issued_at,
+                },
+            )
+            .await
+        }
         AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate => settle_admin(env, order).await,
     }
 }

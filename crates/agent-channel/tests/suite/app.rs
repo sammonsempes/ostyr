@@ -1539,6 +1539,7 @@ fn each_supported_action_goes_to_its_own_executor_and_is_recorded_after_admissio
         collect_status: Some(collect),
         isolate: Some(isolate),
         kill: None,
+        reboot: None,
         restart: None,
     };
     assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, Action::Ping)), Ok(()));
@@ -1623,6 +1624,7 @@ fn the_four_new_actions_reach_no_executor_even_when_every_executor_is_present() 
         collect_status: Some(admit),
         isolate: Some(admit),
         kill: Some(admit),
+        reboot: None,
         restart: None,
     };
     let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
@@ -1845,6 +1847,7 @@ fn a_kill_goes_to_the_kill_executor_alone_and_is_recorded_only_after_it_admits()
         collect_status: Some(other),
         isolate: Some(other),
         kill: Some(kill),
+        reboot: None,
         restart: None,
     };
     assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, kill_action())), Ok(()));
@@ -1899,5 +1902,42 @@ fn the_kill_record_keys_survive_the_declared_key_filter() -> TestResult {
     let text = fs::read_to_string(dir.path().join("audit"))?;
     assert!(text.contains("name_too_long") && text.contains("\"13\"") && text.contains("\"5\""));
     assert!(!text.contains("\"x\""));
+    Ok(())
+}
+
+
+const REBOOT_QUEUE: usize = 4;
+
+
+#[test]
+fn a_reboot_goes_to_the_reboot_executor_alone_and_without_one_is_unsupported() -> TestResult {
+    let (sender, mut receiver) = mpsc::channel(REBOOT_QUEUE);
+    let reboots = AtomicU32::new(0);
+    let reboot: &ExecuteFn<'_> = &|_command| {
+        reboots.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let other: &ExecuteFn<'_> = &|_command| Err(ExecuteRefusal::Invalid);
+    let executors = Executors {
+        kill: Some(other),
+        ping: Some(other),
+        reboot: Some(reboot),
+        ..Executors::default()
+    };
+    let action = Action::Reboot {
+        prompt_user: false,
+        deadline: 1,
+    };
+    assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, action.clone())), Ok(()));
+    assert_eq!(reboots.load(Ordering::SeqCst), 1);
+    assert_eq!(receiver.try_recv()?.sequence, FIRST);
+    let without = Executors {
+        kill: Some(other),
+        ..Executors::default()
+    };
+    assert_eq!(
+        dispatch_command(&sender, &without, action_command(SECOND, action)),
+        Err(ExecuteRefusal::Unsupported)
+    );
     Ok(())
 }

@@ -172,6 +172,7 @@ dependencies = [
  "linux-fim",
  "parking_lot",
  "patch-inventory",
+ "patch-rollout",
  "rcgen",
  "rustix 1.1.6",
  "serde",
