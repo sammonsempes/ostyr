@@ -42,7 +42,14 @@ CREATE TABLE `events_cold`
     `file.path` String,
     `file.size` UInt64,
     `event.code` LowCardinality(String),
-    `event.provider` LowCardinality(String)
+    `event.provider` LowCardinality(String),
+    `ostyr.exec_probe.limited` UInt64,
+    `ostyr.exec_probe.kernel_dropped` UInt64,
+    `ostyr.exec_probe.refused` UInt64,
+    `ostyr.exec_probe.spool_full` UInt64,
+    `ostyr.exec_probe.bad_time` UInt64,
+    `ostyr.exec_probe.counter_unknown` UInt64,
+    `ostyr.exec_probe.counter_went_down` UInt64
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)

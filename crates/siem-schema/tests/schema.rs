@@ -19,6 +19,15 @@ const DEFAULT_DAYS: u32 = 30;
 const OLD_COLUMN_COUNT: usize = 41;
 
 
+const PRE_PROBE_COLUMN_COUNT: usize = 43;
+
+
+const CODE_ADDS: &str = "ADD COLUMN `event.code` LowCardinality(String), ADD COLUMN `event.provider` LowCardinality(String)";
+
+
+const PROBE_ADDS: &str = "ADD COLUMN `ostyr.exec_probe.limited` UInt64, ADD COLUMN `ostyr.exec_probe.kernel_dropped` UInt64, ADD COLUMN `ostyr.exec_probe.refused` UInt64, ADD COLUMN `ostyr.exec_probe.spool_full` UInt64, ADD COLUMN `ostyr.exec_probe.bad_time` UInt64, ADD COLUMN `ostyr.exec_probe.counter_unknown` UInt64, ADD COLUMN `ostyr.exec_probe.counter_went_down` UInt64";
+
+
 const PREMIUM_DAYS: u32 = 90;
 
 
@@ -235,8 +244,18 @@ fn migration_from_the_41_column_list_adds_event_code_and_provider() -> Result<()
     assert_eq!(old.len(), OLD_COLUMN_COUNT);
     assert_eq!(
         render_migration("events", &old, &newer)?,
-        "ALTER TABLE `events` ADD COLUMN `event.code` LowCardinality(String), ADD COLUMN `event.provider` LowCardinality(String)\n"
+        format!("ALTER TABLE `events` {CODE_ADDS}, {PROBE_ADDS}\n")
     );
+    Ok(())
+}
+
+
+#[test]
+fn migration_from_the_43_column_list_adds_the_exec_probe_counts() -> Result<(), SchemaError> {
+    let newer = default_columns();
+    let old: Vec<Column> = newer.iter().take(PRE_PROBE_COLUMN_COUNT).cloned().collect();
+    assert_eq!(old.len(), PRE_PROBE_COLUMN_COUNT);
+    assert_eq!(render_migration("events", &old, &newer)?, format!("ALTER TABLE `events` {PROBE_ADDS}\n"));
     Ok(())
 }
 

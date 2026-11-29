@@ -10,7 +10,7 @@ pub const TENANT_COLUMN: &str = "tenant";
 pub const TENANT_TIER_COLUMN: &str = "tenant_tier";
 
 
-const DEFAULT_COLUMNS: [(&str, ColumnType); 43] = [
+const DEFAULT_COLUMNS: [(&str, ColumnType); 50] = [
     (TIMESTAMP_COLUMN, ColumnType::Timestamp),
     (TENANT_COLUMN, ColumnType::LowCardinalityText),
     (TENANT_TIER_COLUMN, ColumnType::LowCardinalityText),
@@ -54,6 +54,13 @@ const DEFAULT_COLUMNS: [(&str, ColumnType); 43] = [
     ("file.size", ColumnType::UInt64),
     ("event.code", ColumnType::LowCardinalityText),
     ("event.provider", ColumnType::LowCardinalityText),
+    ("ostyr.exec_probe.limited", ColumnType::UInt64),
+    ("ostyr.exec_probe.kernel_dropped", ColumnType::UInt64),
+    ("ostyr.exec_probe.refused", ColumnType::UInt64),
+    ("ostyr.exec_probe.spool_full", ColumnType::UInt64),
+    ("ostyr.exec_probe.bad_time", ColumnType::UInt64),
+    ("ostyr.exec_probe.counter_unknown", ColumnType::UInt64),
+    ("ostyr.exec_probe.counter_went_down", ColumnType::UInt64),
 ];
 
 
