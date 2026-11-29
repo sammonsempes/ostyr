@@ -207,6 +207,7 @@ fn an_exec_record_is_one_event_with_the_real_ids_and_no_identity_of_the_agent() 
     let stamp = timestamp_text(OFFSET_NANOS, SECOND_NANOS).ok_or("no timestamp")?;
     let event: Value = serde_json::from_str(&exec_line(&record(SETUID_PID, SETUID_REAL_UID, "pass\\x5cwd"), &stamp))?;
     assert_eq!(at(&event, "/event/dataset"), DATASET_EXEC);
+    assert_eq!(at(&event, "/ecs/version"), core_audit::ecs::ECS_VERSION);
     assert_eq!(at(&event, "/process/pid"), SETUID_PID);
     assert_eq!(at(&event, "/process/parent/pid"), 1);
     assert_eq!(at(&event, "/process/real_user/id"), "1000");
@@ -264,6 +265,7 @@ fn losses_keep_the_counter_faults_apart_from_the_sums() -> TestResult {
     let line: Value = serde_json::from_str(&status_line(&third))?;
     let counts = at(&line, "/ostyr/exec_probe");
     assert_eq!(at(&line, "/event/dataset"), DATASET_STATUS);
+    assert_eq!(at(&line, "/ecs/version"), core_audit::ecs::ECS_VERSION);
     assert_eq!(
         (
             at(counts, "/counter_unknown"),

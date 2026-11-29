@@ -1,5 +1,6 @@
 use crate::spool::append_within;
 use crate::types::{MonotonicFn, OffsetFn, SharedSource, SpoolLock};
+use core_audit::ecs::ECS_VERSION;
 use ebpf_probes::drain::{DrainReport, Drained, KernelDropped};
 use ebpf_probes::record::ExecRecord;
 use serde_json::json;
@@ -86,6 +87,7 @@ pub fn timestamp_text(offset: i128, monotonic_ns: u64) -> Option<String> {
 pub fn exec_line(record: &ExecRecord, timestamp: &str) -> String {
     json!({
         "@timestamp": timestamp,
+        "ecs": {"version": ECS_VERSION},
         "event": {"kind": "event", "category": ["process"], "type": ["start"], "dataset": DATASET_EXEC},
         "process": {
             "pid": record.pid,
@@ -137,6 +139,7 @@ pub fn status_due(losses: &Losses, last_status: Option<u64>, now: u64) -> bool {
 /// The status event: every count under its own name, the two counter faults never folded into `kernel_dropped`.
 pub fn status_line(losses: &Losses) -> String {
     json!({
+        "ecs": {"version": ECS_VERSION},
         "event": {"kind": "state", "category": ["process"], "type": ["info"], "dataset": DATASET_STATUS},
         "ostyr": {"exec_probe": {
             "limited": losses.limited,
