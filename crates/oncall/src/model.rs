@@ -124,6 +124,38 @@ pub struct SilenceFile {
 }
 
 
+/// The index file of the silence files: one absolute path per tenant; the tenant comes from the key, never from a silence field.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SilenceIndex {
+    pub tenants: BTreeMap<String, String>,
+}
+
+
+/// `version` is the SHA-256 (hex) of the bytes of the tenant's silence file that were parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TenantSilences {
+    pub version: String,
+    pub silences: Vec<Silence>,
+}
+
+
+/// The silences of the one tenant this instance loads: `tenant` is `None` for a backend with no silence engine, `silences` is `None` when the tenant has no file.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SilenceSnapshot {
+    pub tenant: Option<String>,
+    pub silences: Option<TenantSilences>,
+}
+
+
+/// The tenant's silence file path as the index held it at start, and the files to watch: the index and that file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SilenceStart {
+    pub path: Option<String>,
+    pub watch: Vec<std::path::PathBuf>,
+}
+
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Window {

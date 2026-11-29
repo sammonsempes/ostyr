@@ -3,12 +3,14 @@ mod types;
 
 
 use chrono::{DateTime, Duration, Utc};
+use core_config::parse::parse_document;
 use oncall::error::OncallError;
 use oncall::grouping::group_alerts;
 use oncall::limits::{MAX_ALERTS, MAX_ASSETS, MAX_GROUP_LABELS, MAX_MATCHERS, MAX_REGEX_LEN, MAX_SILENCES, MAX_TEXT_LEN, MAX_VALUE_LEN, MAX_WINDOWS};
-use oncall::load::{load_silences, load_windows, parse_silences, parse_windows};
-use oncall::model::{Alert, MatchKind, Matcher, Silence, Window};
+use oncall::load::{load_windows, parse_windows};
+use oncall::model::{Alert, MatchKind, Matcher, Silence, SilenceFile, Window};
 use oncall::silence::{in_maintenance, is_silenced};
+use oncall::validate::validate_silences;
 use std::collections::BTreeMap;
 use types::TestResult;
 
@@ -32,6 +34,13 @@ fn labels(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
 
 fn instant(text: &str) -> Result<DateTime<Utc>, Box<dyn std::error::Error>> {
     Ok(text.parse()?)
+}
+
+
+fn parse_silences(text: &str, file: &str) -> Result<Vec<Silence>, OncallError> {
+    let parsed: SilenceFile = parse_document(text, file)?;
+    validate_silences(&parsed)?;
+    Ok(parsed.silences)
 }
 
 
@@ -156,6 +165,25 @@ fn a_reversed_range_is_refused() -> TestResult {
 
 
 #[test]
+fn a_pattern_that_escapes_the_anchoring_is_refused() -> TestResult {
+    let escaping = silence_error(&silence_yaml(&regex_line("a)|(.*"), "r"))?;
+    assert!(matches!(escaping, OncallError::InvalidRegex { .. }));
+    assert!(oncall::silence::compile_regex("a)|(.*").is_err());
+    let base = silences()?.into_iter().next().ok_or("no silence")?;
+    let list = vec![Silence {
+        matchers: vec![Matcher {
+            label: "host".to_string(),
+            kind: MatchKind::Regex,
+            value: "a)|(.*".to_string(),
+        }],
+        ..base
+    }];
+    assert!(!is_silenced(&labels(&[("host", "anything")]), &list, instant("2026-01-01T11:00:00Z")?));
+    Ok(())
+}
+
+
+#[test]
 fn regex_bounds_are_enforced() -> TestResult {
     let long = "a".repeat(MAX_REGEX_LEN as usize + 1);
     assert!(is_out_of_bounds(&silence_error(&silence_yaml(&regex_line(&long), "r"))?, "matcher regex"));
@@ -223,9 +251,6 @@ fn file_and_window_bounds_are_enforced() -> TestResult {
 #[test]
 fn files_are_loaded_from_disk() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let silence_path = directory.path().join("silences.yaml");
-    std::fs::write(&silence_path, SILENCES_YAML)?;
-    assert_eq!(load_silences(&silence_path)?.len(), 1);
     let window_path = directory.path().join("windows.yaml");
     std::fs::write(&window_path, WINDOWS_YAML)?;
     assert_eq!(load_windows(&window_path)?.len(), 1);

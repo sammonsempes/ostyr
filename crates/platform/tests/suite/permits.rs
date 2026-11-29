@@ -5,7 +5,7 @@ use axum::http::{Request, StatusCode};
 use axum::routing::get;
 use axum::Router;
 use platform::error::PlatformError;
-use platform::merge::{module_of, module_parts};
+use platform::merge::{module_of, module_parts, Runtimes};
 use platform::model::Module;
 use platform::permits::{
     connection_demand, counted, module_cap, module_name, module_permits, module_semaphores, note_refusal, permits_of, refusal_counter,
@@ -133,7 +133,7 @@ fn a_selected_module_without_a_semaphore_is_a_named_error() -> TestResult {
     let module_file = dir.path().join("platform.yaml");
     std::fs::write(&module_file, crate::fixture::module_text("alerts", &pg_file))?;
     let (opened, _pg) = alerts::settings::open_pg_engine_as(&module_file, core_api::server::new_listener(), platform::merge::ACTOR)?;
-    let parts = module_parts(&[Module::Alerts], &Arc::new(opened), &missing, None, None, None, None);
+    let parts = module_parts(&[Module::Alerts], &Arc::new(opened), &missing, Runtimes::default());
     assert_eq!(parts.err(), Some(PlatformError::MissingPermits));
     Ok(())
 }

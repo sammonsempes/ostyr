@@ -15,7 +15,7 @@ use core_auth::random::os_random;
 use core_auth::store::update_store_file;
 use core_config::reload::{open_engine, ReloadContext};
 use platform::error::PlatformError;
-use platform::merge::{load_page_services, module_parts, modules_of, page_file_of, parse_modules, weights_file_of, ACTOR};
+use platform::merge::{load_page_services, module_parts, modules_of, page_file_of, parse_modules, weights_file_of, Runtimes, ACTOR};
 use platform::model::Module;
 use platform::permits::module_semaphores;
 use platform::types::{Parts, Permits};
@@ -75,7 +75,7 @@ const BODY_READ_LIMIT: usize = 1_048_576;
 pub const WEIGHTS_TEXT: &str = "severity_points:\n  low: 1\n  medium: 2\n  high: 3\n  critical: 4\nrare_threshold_per_million: 1000\nentity_rare_bonus_permille: 100\nfleet_rare_bonus_permille: 100\nfull_score_points: 10\n";
 
 
-const PG_TEXT: &str = "host: 127.0.0.1\nport: 1\ndatabase: ostyr\nuser: ostyr\npassword_file: /run/pg.pass\nca_file: /run/ca.pem\n";
+pub const PG_TEXT: &str = "host: 127.0.0.1\nport: 1\ndatabase: ostyr\nuser: ostyr\npassword_file: /run/pg.pass\nca_file: /run/ca.pem\n";
 
 
 pub struct Fixture {
@@ -212,7 +212,16 @@ fn prepared(modules: &str, permits: &Permits) -> Result<(TempDir, ApiConfig, Par
     let page = page_file_of(&loaded.settings, &selected)?
         .map(|file| load_page_services(&file))
         .transpose()?;
-    let parts = module_parts(&selected, &engine, permits, weights.as_ref(), page.as_ref(), None, None)?;
+    let parts = module_parts(
+        &selected,
+        &engine,
+        permits,
+        Runtimes {
+            weights: weights.as_ref(),
+            page: page.as_ref(),
+            ..Runtimes::default()
+        },
+    )?;
     Ok((dir, config, parts))
 }
 
@@ -229,10 +238,7 @@ pub fn unweighted_parts(modules: &str) -> Result<Result<Parts, PlatformError>, T
         &selected,
         &Arc::new(opened),
         &module_semaphores(&selected),
-        None,
-        None,
-        None,
-        None,
+        Runtimes::default(),
     ))
 }
 

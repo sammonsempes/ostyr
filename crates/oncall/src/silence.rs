@@ -5,9 +5,12 @@ use regex::{Regex, RegexBuilder};
 use std::collections::BTreeMap;
 
 
-/// Compiles the pattern anchored on the whole value, with a bounded automaton size.
+/// Compiles the pattern anchored on the whole value, with a bounded automaton size; a pattern that does not parse alone (`a)|(.*`) is refused before it is wrapped.
 pub fn compile_regex(pattern: &str) -> Result<Regex, regex::Error> {
-    RegexBuilder::new(&format!("^(?:{pattern})$")).size_limit(MAX_REGEX_BYTES).build()
+    RegexBuilder::new(pattern)
+        .size_limit(MAX_REGEX_BYTES)
+        .build()
+        .and_then(|_| RegexBuilder::new(&format!("^(?:{pattern})$")).size_limit(MAX_REGEX_BYTES).build())
 }
 
 

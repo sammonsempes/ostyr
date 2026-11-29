@@ -3,6 +3,7 @@ mod capture;
 mod fixture;
 #[path = "../../../alerts/tests/api/http.rs"]
 mod http;
+mod silences;
 mod types;
 
 
@@ -375,15 +376,15 @@ fn an_identity_with_an_invalid_tenant_has_no_scope() -> TestResult {
 #[test]
 fn the_access_table_requires_the_permission_on_both_routes() -> TestResult {
     let table = oncall_access();
-    assert_eq!(table.len(), COUNT_TWO * COUNT_TWO);
-    for path in [LIST_PATH, GET_PATH] {
+    assert_eq!(table.len(), COUNT_FIVE);
+    for path in [LIST_PATH, GET_PATH, oncall::api::SILENCES_PATH] {
         let rule = table.get(&route_key("GET", path)).ok_or("missing")?;
         assert_eq!(rule.requirement, Requirement::Permission(PERMISSION_ONCALL_READ.to_owned()));
     }
     assert_eq!(PERMISSION_ONCALL_READ, "oncall.read");
     let document = serde_json::to_value(oncall_document())?;
     let paths = document.get("paths").and_then(Value::as_object).ok_or("no paths")?;
-    assert!(paths.contains_key(LIST_PATH) && paths.contains_key(GET_PATH));
+    assert!(paths.contains_key(LIST_PATH) && paths.contains_key(GET_PATH) && paths.contains_key(oncall::api::SILENCES_PATH));
     Ok(())
 }
 
