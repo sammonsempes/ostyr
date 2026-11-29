@@ -27,15 +27,26 @@ use detection::detect::{
 };
 use detection::error::{DetectionError, SinkError};
 use detection::id::{event_identity, payload_hash, set_digest, MAX_EVENT_ID_CHARS};
+#[cfg(unix)]
+use detection::model::RetroService;
 use detection::model::{
     AlertRecord, AlertStore, CommitPolicy, Detector, FixedPaths, PgStore, SinkKind, MAX_ALERTS_PER_BATCH, MAX_ALERT_LINE_BYTES, MAX_GROUP_FIELDS,
     MAX_STORED_EVENT_IDS,
 };
 use detection::pg::{
-    alert_of, commit_pg, commit_with, has_open_link, open_pg_store, pg_commit, screen_records, severity_of, stored_ids, system_micros,
+    alert_of, commit_pg, commit_pg_unless_stopped, commit_with, has_open_link, open_pg_store, pg_commit, screen_records, severity_of, stored_ids,
+    system_micros,
 };
+#[cfg(unix)]
+use detection::retro_start::real_adapters;
+#[cfg(unix)]
+use detection::retro_thread::guarded_insert;
 use detection::run::{detection_pipeline, run_detection, run_service};
+#[cfg(unix)]
+use detection::settings::open_retro_engine;
 use detection::settings::{check_backoff, check_fixed, fixed_paths, load_detection_file, open_ingest, open_pg_engine, open_rules_engine};
+#[cfg(unix)]
+use detection::state_dir::open_state_dir;
 use detection::store::{
     bound_record, commit_alerts, cut_text, file_commit, line_id, load_seen, move_file, new_store, open_alert_store, rotate_to_new, rotated_name,
     sync_directory, temp_name, OMITTED_KEY,
@@ -47,6 +58,8 @@ use rcgen::SanType;
 use serde_json::Value;
 use siem_ingest::model::{Document, Pipeline, Wiring};
 use siem_ingest::pipeline::run_cycle;
+#[cfg(unix)]
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::error::Error;
 use std::fs;
@@ -2040,6 +2053,77 @@ fn a_closed_connection_is_replaced_and_an_unreachable_database_is_an_error() -> 
     assert!(closed);
     assert!(matches!(commit_pg(&store, "a", &batch), Err(SinkError::Database(_))));
     assert!(store.link.lock().map_err(|_| "poisoned")?.is_none());
+    Ok(())
+}
+
+
+#[test]
+fn a_stopped_commit_reconnects_never() -> TestResult {
+    let (database, bench) = pg_bench()?;
+    let store = pg_store_over(&bench)?;
+    let batch = [alert_record("a", &["e1"])];
+    assert!(matches!(
+        commit_pg_unless_stopped(&store, true, "a", &batch),
+        Err(SinkError::RetroStopped)
+    ));
+    assert_eq!(commit_pg_unless_stopped(&store, true, "a", &[])?, 0);
+    assert_eq!(commit_pg_unless_stopped(&store, false, "a", &batch)?, 1);
+    assert_eq!(commit_pg_unless_stopped(&store, true, "a", &batch)?, 1);
+    let Database { mut fake, .. } = database;
+    let passwords = std::iter::repeat_with(|| fake.passwords.try_recv()).take_while(Result::is_ok).count();
+    assert_eq!(passwords, 1);
+    Ok(())
+}
+
+
+/// The drop is injected as the `stop` of `guarded_insert`, so it lands between the entry and the commit; the old two-lock form (a link check, then a second lock) has no deterministic injection point now that the stop is a `bool`.
+#[cfg(unix)]
+#[test]
+fn a_connection_dropped_as_the_stop_is_read_is_not_replaced() -> TestResult {
+    let (database, bench) = pg_bench()?;
+    let ch_pass = database.files.path().join("ch.pass");
+    write_secret(&ch_pass, "c")?;
+    let retro = format!(
+        "{}retro:\n  tenants: [a]\n  reader:\n    url: \"http://127.0.0.1:1\"\n    user: reader\n    password_file: {}\n    database: ostyr\n    timeout_ms: 5000\n    max_rows: 100\n    max_execution_seconds: {}\n    max_rows_to_read: 1000000\n",
+        database.section,
+        ch_pass.display(),
+        detection::retro::MAX_EXECUTION_SECONDS
+    );
+    let (dir, path) = write_bench(&[WHOAMI], 1, &format!("sink: postgres\n{retro}"))?;
+    let rules = open_rules_engine(path.clone(), fixed_of(&path)?, audit_fn(&bench.audit), context(&path))?;
+    let config = open_retro_engine(path.clone(), fixed_of(&path)?, audit_fn(&bench.audit), context(&path))?;
+    let pg = open_pg_engine(path.clone(), fixed_of(&path)?, audit_fn(&bench.audit), context(&path))?;
+    let service = RetroService {
+        rules: Arc::new(rules),
+        config: Arc::new(config),
+        store: open_pg_store(Arc::new(pg), fixed_micros)?,
+        tenants: vec!["a".to_owned()],
+        state_dir: open_state_dir(&dir.path().join("checkpoints"))?,
+    };
+    let batch = [alert_record("a", &["e1"])];
+    let adapters = real_adapters();
+    let Database { runtime, mut fake, .. } = database;
+    let running = || false;
+    assert_eq!(guarded_insert(&service, &adapters, &running, "a", &batch)?, 1);
+    let passwords_before = std::iter::repeat_with(|| fake.passwords.try_recv()).take_while(Result::is_ok).count();
+    assert_eq!(passwords_before, 1);
+    assert!(has_open_link(&service.store));
+    let held = Cell::new(Some(runtime));
+    let drop_as_the_stop_is_read = || {
+        drop(held.take());
+        (0..POLL_ATTEMPTS).for_each(|_| {
+            if has_open_link(&service.store) {
+                std::thread::sleep(POLL_STEP);
+            }
+        });
+        true
+    };
+    assert!(matches!(
+        guarded_insert(&service, &adapters, &drop_as_the_stop_is_read, "a", &batch),
+        Err(SinkError::RetroStopped)
+    ));
+    assert!(!has_open_link(&service.store));
+    assert!(fake.passwords.try_recv().is_err());
     Ok(())
 }
 

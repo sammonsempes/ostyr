@@ -213,34 +213,51 @@ pub fn open_pg_store(settings: Arc<ReloadEngine<PgSettings>>, clock: MicrosFn) -
 
 /// Commits through the kept connection, opening one when there is none or it closed; a transport failure drops the connection, so the retry reconnects with the settings then in force.
 pub fn commit_pg(store: &PgStore, tenant: &str, records: &[AlertRecord]) -> Result<usize, SinkError> {
+    commit_pg_unless_stopped(store, false, tenant, records)
+}
+
+
+/// As `commit_pg`, but once `stopped` a batch that would need a reconnect is refused, decided under the same lock that takes the kept connection.
+pub fn commit_pg_unless_stopped(store: &PgStore, stopped: bool, tenant: &str, records: &[AlertRecord]) -> Result<usize, SinkError> {
     if records.is_empty() {
         Ok(0)
     } else {
-        commit_records(store, tenant, records)
+        commit_records(store, stopped, tenant, records)
     }
 }
 
 
-fn commit_records(store: &PgStore, tenant: &str, records: &[AlertRecord]) -> Result<usize, SinkError> {
+fn commit_records(store: &PgStore, stopped: bool, tenant: &str, records: &[AlertRecord]) -> Result<usize, SinkError> {
     let settings = current_config(&store.settings);
     let mut slot = store.link.lock().unwrap_or_else(PoisonError::into_inner);
-    let client = match slot.take() {
-        Some(open) if !open.is_closed() => open,
-        _ => store.runtime.block_on(open_client(&settings))?,
-    };
-    let deadline = Duration::from_secs(settings.statement_timeout_secs);
-    let outcome = {
-        let exec = pg_executor(&client, deadline);
-        commit_with(&store.runtime, &exec, tenant, records, (store.clock)())
-    };
-    if !outcome.as_ref().is_err_and(is_transport) {
-        *slot = Some(client);
+    let kept = slot.take().filter(|open| !open.is_closed());
+    if refuse_reconnect(stopped, kept.is_some()) {
+        Err(SinkError::RetroStopped)
+    } else {
+        let client = match kept {
+            Some(open) => open,
+            None => store.runtime.block_on(open_client(&settings))?,
+        };
+        let deadline = Duration::from_secs(settings.statement_timeout_secs);
+        let outcome = {
+            let exec = pg_executor(&client, deadline);
+            commit_with(&store.runtime, &exec, tenant, records, (store.clock)())
+        };
+        if !outcome.as_ref().is_err_and(is_transport) {
+            *slot = Some(client);
+        }
+        outcome
     }
-    outcome
 }
 
 
-/// True when the kept connection is usable, so a commit needs no reconnect (and no migration).
+/// A reconnect (which migrates) is refused once the stop is asked, so at most one connect is ever in flight at a stop.
+pub fn refuse_reconnect(stop_asked: bool, link_open: bool) -> bool {
+    stop_asked && !link_open
+}
+
+
+/// Test-only (no production caller): true when the kept connection is usable, so a commit needs no reconnect (and no migration).
 pub fn has_open_link(store: &PgStore) -> bool {
     store
         .link

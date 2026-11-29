@@ -13,14 +13,15 @@ use core_pg::migrate::{MIGRATION_CLIENT_MARGIN, MIGRATION_DEADLINE};
 use detection::error::{CursorError, RetroError, SinkError};
 use detection::model::{AlertRecord, PgStore, RetroAdapters, RetroParts, RetroService, MODULE};
 use detection::pg::open_pg_store;
+use detection::pg::refuse_reconnect;
 use detection::retro::{RetroEvent, RetroIds, RetroOutcome, RetroQuery, RetroSettings, MAX_EXECUTION_SECONDS};
 use detection::retro_cursor::{CursorEntry, RetroCursors};
 use detection::retro_cursor_file::{load_cursors_at, save_cursors_at, CURSOR_FILE};
 use detection::retro_round::{RetroState, MAX_RETRO_RULES};
 use detection::retro_start::{finish_retro, read_window, real_adapters, start_retro};
 use detection::retro_thread::{
-    connect_bound_seconds, guarded_insert, initial_state, pause, query_bound_seconds, refuse_reconnect, retro_loop, retro_stop_bound_seconds,
-    run_one_round, snapshot, spawn_retro, FSYNC_ALLOWANCE_SECONDS, LOSS_RECORDS_PER_STEP, MIGRATE_READS, RETRO_PAUSE_SLICES, START_PHASE_FILES,
+    connect_bound_seconds, guarded_insert, initial_state, pause, query_bound_seconds, retro_loop, retro_stop_bound_seconds, run_one_round, snapshot,
+    spawn_retro, FSYNC_ALLOWANCE_SECONDS, LOSS_RECORDS_PER_STEP, MIGRATE_READS, RETRO_PAUSE_SLICES, START_PHASE_FILES,
 };
 use detection::settings::{fixed_paths, load_detection_file, open_pg_engine, open_retro_engine, open_rules_engine};
 use detection::state_dir::open_state_dir;
@@ -266,8 +267,12 @@ fn alert(tenant: &str) -> AlertRecord {
 }
 
 
-fn counted(_store: &PgStore, _tenant: &str, records: &[AlertRecord]) -> Result<usize, SinkError> {
-    Ok(records.len())
+fn counted(_store: &PgStore, stopped: bool, _tenant: &str, records: &[AlertRecord]) -> Result<usize, SinkError> {
+    if stopped {
+        Err(SinkError::RetroStopped)
+    } else {
+        Ok(records.len())
+    }
 }
 
 
