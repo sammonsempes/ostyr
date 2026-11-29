@@ -11,17 +11,23 @@ use tracing_subscriber::{fmt, reload, Layer, Registry};
 pub const FEEDBACK_TARGETS: [&str; 4] = ["notify", "notify_debouncer_full", "inotify", "core_config::watch"];
 
 
+pub const SILENCED_TARGETS: [&str; 4] = ["webauthn_rs", "webauthn_attestation_ca", "crypto_glue", "rustls"];
+
+
 pub const FEEDBACK_LEVEL: LevelFilter = LevelFilter::INFO;
 
 
 /// One JSON object per event, event fields at the top level (spec section 13); the handle changes the level while running.
 pub fn reloadable_dispatch(writer: BoxMakeWriter, level: LevelFilter) -> (Dispatch, LogLevelHandle) {
     let (filter, handle) = reload::Layer::new(level);
-    let capped = FEEDBACK_TARGETS
+    let feedback_capped = FEEDBACK_TARGETS
         .iter()
         .fold(Targets::new().with_default(LevelFilter::TRACE), |targets, target| {
             targets.with_target(*target, FEEDBACK_LEVEL)
         });
+    let capped = SILENCED_TARGETS
+        .iter()
+        .fold(feedback_capped, |targets, target| targets.with_target(*target, LevelFilter::OFF));
     let output = fmt::layer()
         .json()
         .flatten_event(true)
