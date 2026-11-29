@@ -15,6 +15,12 @@ use tokio::time::Instant;
 pub const API_SOURCE: &str = "api";
 
 
+/// The name `api` is the route's: an import mapping or a direct writer using it is refused, so a machine source never looks like a human write.
+pub fn is_api_source(source: &str) -> bool {
+    source.trim().eq_ignore_ascii_case(API_SOURCE)
+}
+
+
 const CONNECT_SECONDS: u64 = 5;
 
 

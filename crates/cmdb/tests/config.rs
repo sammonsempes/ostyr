@@ -54,7 +54,7 @@ fn valid_file_loads_into_assets() -> TestResult {
     let config = load_cmdb(&path)?;
     assert_eq!(config.sources_of_truth.get("owner"), Some(&"directory".to_string()));
     assert_eq!(config.relationships.first().map(|edge| edge.kind), Some(RelationKind::RunsOn));
-    let assets = declared_assets(&config);
+    let assets = declared_assets(&config)?;
     assert_eq!(assets.len(), DECLARED_COUNT);
     let web = assets.first().ok_or("missing")?;
     assert_eq!(web.kind, AssetKind::Server);
@@ -66,7 +66,7 @@ fn valid_file_loads_into_assets() -> TestResult {
     assert_eq!(criticality.source, DECLARED_SOURCE);
     let bare = assets.get(1).ok_or("missing")?;
     assert!(bare.attributes.is_empty());
-    assert_eq!(to_asset(config.assets.first().ok_or("missing")?), *web);
+    assert_eq!(to_asset(config.assets.first().ok_or("missing")?)?, *web);
     Ok(())
 }
 
@@ -77,11 +77,11 @@ fn every_criticality_and_key_has_a_label() -> TestResult {
         .iter()
         .enumerate()
         .map(|(i, level)| {
-            format!("  - id: a{i}\n    kind: server\n    lifecycle: retired\n    criticality: {level}\n    keys:\n      mac: m{i}\n      cloud_id: c{i}\n")
+            format!("  - id: a{i}\n    kind: server\n    lifecycle: retired\n    criticality: {level}\n    keys:\n      mac: 02-00-00-00-00-0{i}\n      cloud_id: c{i}\n")
         })
         .collect::<String>();
     let (_dir, path) = write_config(&format!("assets:\n{text}"))?;
-    let assets = declared_assets(&load_cmdb(&path)?);
+    let assets = declared_assets(&load_cmdb(&path)?)?;
     let labels: Vec<String> = assets
         .iter()
         .filter_map(|asset| asset.attributes.get("criticality").map(|level| level.value.clone()))
@@ -137,10 +137,10 @@ fn declared_assets_over_a_cap_or_with_invisible_text_are_refused_at_load() -> Te
     let long_id = "i".repeat(MAX_ID_BYTES + 1);
     let long_owner = "o".repeat(VALUE_CAP + 1);
     let cases = [
-        (declared_with(&long_id, "ann", "m1"), "asset id"),
-        (declared_with("a1", &long_owner, "m1"), "attribute value"),
-        (declared_with("a1", "an\\u202en", "m1"), "attribute value"),
-        (declared_with("a\\u200b1", "ann", "m1"), "asset id"),
+        (declared_with(&long_id, "ann", "02-00-00-00-00-01"), "asset id"),
+        (declared_with("a1", &long_owner, "02-00-00-00-00-01"), "attribute value"),
+        (declared_with("a1", "an\\u202en", "02-00-00-00-00-01"), "attribute value"),
+        (declared_with("a\\u200b1", "ann", "02-00-00-00-00-01"), "asset id"),
         (declared_with("a1", "ann", "m\\u2066"), "keys"),
     ];
     cases.iter().try_for_each(|(text, field)| -> TestResult {
@@ -155,7 +155,7 @@ fn declared_assets_over_a_cap_or_with_invisible_text_are_refused_at_load() -> Te
         assert!(!message.contains(&long_id) && !message.contains(&long_owner), "value echoed");
         Ok(())
     })?;
-    let (_dir, path) = write_config(&declared_with(&"i".repeat(MAX_ID_BYTES), &"o".repeat(VALUE_CAP), "m1"))?;
+    let (_dir, path) = write_config(&declared_with(&"i".repeat(MAX_ID_BYTES), &"o".repeat(VALUE_CAP), "02-00-00-00-00-01"))?;
     assert_eq!(load_cmdb(&path)?.assets.len(), 1);
     Ok(())
 }

@@ -17,6 +17,8 @@ pub enum CmdbError {
     AmbiguousText { field: &'static str },
     #[error("observation carries more than {limit} attributes")]
     TooManyAttributes { limit: usize },
+    #[error("observation field `{field}` is not a unicast MAC written as six octets")]
+    MacForm { field: &'static str },
     #[error("field `{field}` is empty")]
     EmptyField { field: &'static str },
 }
@@ -137,8 +139,6 @@ pub enum RequestError {
     TooManyAttributes,
     #[error("`cloud_id` belongs to the connectors and is not accepted here")]
     CloudId,
-    #[error("`mac` is not accepted here until one canonical form applies at every writer")]
-    Mac,
     #[error("{0}")]
     Refused(#[from] CmdbError),
 }

@@ -3,7 +3,7 @@ use crate::model::{
     Applied, Asset, Attribute, Conflict, DuplicateConflict, Event, IdentityKey, Limits, Observation, Outcome, RefusedConflict, Resolution, Snapshot,
     Stored,
 };
-use crate::reconcile::{check_observation, reconcile, RESERVED_ATTRIBUTE_PREFIX};
+use crate::reconcile::{canonical_observation, check_observation, reconcile, RESERVED_ATTRIBUTE_PREFIX};
 use crate::types::{AttemptBound, Executor, Row, TruthMap, VersionMap};
 use core_pg::error::PgError;
 use core_pg::migrate::Migration;
@@ -96,7 +96,7 @@ pub const SOURCE_COLUMN: usize = 3;
 pub const MIGRATION_NAMESPACE: &str = "cmdb";
 
 
-pub const MIGRATIONS: [Migration; 7] = [
+pub const MIGRATIONS: [Migration; 8] = [
     Migration {
         version: "001_cmdb",
         sql: include_str!("../migrations/001_cmdb.sql"),
@@ -124,6 +124,10 @@ pub const MIGRATIONS: [Migration; 7] = [
     Migration {
         version: "007_cmdb_events_unique",
         sql: include_str!("../migrations/007_cmdb_events_unique.sql"),
+    },
+    Migration {
+        version: "008_cmdb_mac_canonical",
+        sql: include_str!("../migrations/008_cmdb_mac_canonical.sql"),
     },
 ];
 
@@ -483,11 +487,13 @@ pub async fn attempt_split(
     read_exec: Executor<'_, '_>,
     apply_exec: Executor<'_, '_>,
     scope: &TenantScope,
-    observation: &Observation,
+    seen: &Observation,
     truth: &TruthMap,
     limits: &Limits,
     read_deadline: Option<Duration>,
 ) -> Result<Stored, StoreError> {
+    let canonical = canonical_observation(seen)?;
+    let observation = &canonical;
     check_observation(observation)?;
     let loading = load_assets(read_exec, scope, limits);
     let snapshot = match read_deadline {

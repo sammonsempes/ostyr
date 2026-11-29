@@ -427,3 +427,69 @@ fn a_released_lease_whose_mac_is_unknown_still_counts_released() -> TestResult {
     assert_eq!(counters.unmatched, 0);
     Ok(())
 }
+
+
+#[test]
+fn a_lease_and_an_asset_match_whatever_their_mac_spelling() -> TestResult {
+    let lower = "aa:bb:cc:dd:ee:01";
+    let inventory = [asset_with_mac("mac:aa:bb:cc:dd:ee:01", lower)];
+    let candidates = [candidate(KNOWN_ADDRESS, vec![], 0, SEEN_MS)?];
+    let (found, counters) = observations(
+        TENANT,
+        &candidates,
+        &hints(&[(KNOWN_ADDRESS, "AA-BB-CC-DD-EE-01", None)])?,
+        &inventory,
+        &ObserveLimits::default(),
+    );
+    assert_eq!((found.len(), counters.observed, counters.unmatched), (1, 1, 0));
+    assert_eq!(
+        found.first().ok_or("none")?.keys.get(&IdentityKey::Mac).map(String::as_str),
+        Some("AA-BB-CC-DD-EE-01")
+    );
+    let (spelled, spelled_counters) = observations(
+        TENANT,
+        &candidates,
+        &hints(&[(KNOWN_ADDRESS, lower, None)])?,
+        &[asset_with_mac("mac:AA-BB-CC-DD-EE-01", MAC_A)],
+        &ObserveLimits::default(),
+    );
+    assert_eq!((spelled.len(), spelled_counters.observed), (1, 1));
+    assert_eq!(
+        spelled.first().ok_or("none")?.keys.get(&IdentityKey::Mac).map(String::as_str),
+        Some("AA-BB-CC-DD-EE-01")
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_bad_lease_mac_is_counted_rejected_and_the_rest_of_the_batch_is_processed() -> TestResult {
+    let candidates = [
+        candidate(UNKNOWN_ADDRESS, vec![], 0, SEEN_MS)?,
+        candidate(KNOWN_ADDRESS, vec![], 0, SEEN_MS)?,
+        candidate("10.0.0.7", vec![], 0, SEEN_MS)?,
+    ];
+    let lease_hints = hints(&[
+        (UNKNOWN_ADDRESS, "AA-BB-CC-DD-EE", None),
+        (KNOWN_ADDRESS, MAC_A, None),
+        ("10.0.0.7", "", None),
+    ])?;
+    let inventory = [asset_with_mac("mac:AA-BB-CC-DD-EE-01", MAC_A)];
+    let (found, counters) = observations(TENANT, &candidates, &lease_hints, &inventory, &ObserveLimits::default());
+    assert_eq!((found.len(), counters.observed, counters.rejected, counters.unmatched), (1, 1, 1, 1));
+    Ok(())
+}
+
+
+#[test]
+fn an_asset_with_a_mac_that_cannot_be_canonical_matches_nothing_and_never_fails_the_index() -> TestResult {
+    let inventory = [
+        asset_with_mac("legacy", "not a mac"),
+        asset_with_mac("group", "01-00-5E-00-00-01"),
+        asset_with_mac("good", "aa:bb:cc:dd:ee:01"),
+    ];
+    let index = asset_by_mac(&inventory);
+    assert_eq!(index.len(), 1);
+    assert_eq!(index.get("AA-BB-CC-DD-EE-01").map(|asset| asset.id.as_str()), Some("good"));
+    Ok(())
+}

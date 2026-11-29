@@ -13,6 +13,18 @@ use types::TestResult;
 const AFTER_CREATION: usize = 2;
 
 
+const MAC_AA: &str = "02-00-00-00-00-AA";
+
+
+const MAC_BB: &str = "02-00-00-00-00-BB";
+
+
+const MAC_BB_ID: &str = "mac:02-00-00-00-00-BB";
+
+
+const MAC_M: &str = "02-00-00-00-00-0A";
+
+
 fn observation(source: &str, keys: &[(IdentityKey, &str)], attributes: &[(&str, &str)]) -> Observation {
     Observation {
         source: source.to_string(),
@@ -70,11 +82,11 @@ fn strongest_key_wins_over_weaker_match() -> TestResult {
 #[test]
 fn weaker_key_matches_when_stronger_is_unknown() -> TestResult {
     let inventory = vec![asset("a", &[(IdentityKey::Name, "web1")], Lifecycle::InService)];
-    let seen = observation("dhcp", &[(IdentityKey::Mac, "aa"), (IdentityKey::Name, "web1")], &[]);
+    let seen = observation("dhcp", &[(IdentityKey::Mac, MAC_AA), (IdentityKey::Name, "web1")], &[]);
     let outcome = reconcile(&inventory, &seen, &TruthMap::new())?;
     assert_eq!(outcome.inventory.len(), 1);
     let merged = outcome.inventory.first().ok_or("empty")?;
-    assert_eq!(merged.keys.get(&IdentityKey::Mac), Some(&"aa".to_string()));
+    assert_eq!(merged.keys.get(&IdentityKey::Mac), Some(&MAC_AA.to_string()));
     assert_eq!(merged.keys.get(&IdentityKey::Name), Some(&"web1".to_string()));
     assert!(outcome.events.is_empty());
     Ok(())
@@ -85,15 +97,20 @@ fn weaker_key_matches_when_stronger_is_unknown() -> TestResult {
 fn unknown_observation_creates_asset_without_touching_input() -> TestResult {
     let inventory = vec![asset("a", &[(IdentityKey::Name, "web1")], Lifecycle::InService)];
     let before = inventory.clone();
-    let seen = observation("osquery", &[(IdentityKey::Mac, "bb"), (IdentityKey::Name, "db1")], &[("os", "linux")]);
+    let seen = observation("osquery", &[(IdentityKey::Mac, MAC_BB), (IdentityKey::Name, "db1")], &[("os", "linux")]);
     let outcome = reconcile(&inventory, &seen, &TruthMap::new())?;
     assert_eq!(inventory, before);
     assert_eq!(outcome.inventory.len(), AFTER_CREATION);
     let created = outcome.inventory.get(1).ok_or("missing")?;
-    assert_eq!(created.id, "mac:bb");
+    assert_eq!(created.id, MAC_BB_ID);
     assert_eq!(created.lifecycle, Lifecycle::InService);
     assert_eq!(created.attributes.get("os"), Some(&attribute("linux", "osquery")));
-    assert_eq!(outcome.events, vec![Event::Created { asset: "mac:bb".to_string() }]);
+    assert_eq!(
+        outcome.events,
+        vec![Event::Created {
+            asset: MAC_BB_ID.to_string()
+        }]
+    );
     Ok(())
 }
 
@@ -197,8 +214,8 @@ fn retired_or_destroyed_asset_reappears() -> TestResult {
     [Lifecycle::Retired, Lifecycle::Destroyed]
         .into_iter()
         .try_for_each(|lifecycle| -> TestResult {
-            let inventory = vec![asset("a", &[(IdentityKey::Mac, "aa")], lifecycle)];
-            let seen = observation("dhcp", &[(IdentityKey::Mac, "aa")], &[]);
+            let inventory = vec![asset("a", &[(IdentityKey::Mac, MAC_AA)], lifecycle)];
+            let seen = observation("dhcp", &[(IdentityKey::Mac, MAC_AA)], &[]);
             let outcome = reconcile(&inventory, &seen, &TruthMap::new())?;
             let expected = Event::Reappeared {
                 asset: "a".to_string(),
@@ -213,8 +230,8 @@ fn retired_or_destroyed_asset_reappears() -> TestResult {
 
 #[test]
 fn live_asset_does_not_reappear() -> TestResult {
-    let inventory = vec![asset("a", &[(IdentityKey::Mac, "aa")], Lifecycle::InMaintenance)];
-    let seen = observation("dhcp", &[(IdentityKey::Mac, "aa")], &[]);
+    let inventory = vec![asset("a", &[(IdentityKey::Mac, MAC_AA)], Lifecycle::InMaintenance)];
+    let seen = observation("dhcp", &[(IdentityKey::Mac, MAC_AA)], &[]);
     assert!(reconcile(&inventory, &seen, &TruthMap::new())?.events.is_empty());
     Ok(())
 }
@@ -234,11 +251,11 @@ fn lifecycle_is_ordered() -> TestResult {
 fn a_key_owned_by_another_asset_is_a_conflict_and_other_data_applies() -> TestResult {
     let inventory = vec![
         asset("a", &[(IdentityKey::SerialNumber, "S1")], Lifecycle::InService),
-        asset("b", &[(IdentityKey::Mac, "M")], Lifecycle::InService),
+        asset("b", &[(IdentityKey::Mac, MAC_M)], Lifecycle::InService),
     ];
     let seen = observation(
         "agent",
-        &[(IdentityKey::SerialNumber, "S1"), (IdentityKey::Mac, "M"), (IdentityKey::Name, "web1")],
+        &[(IdentityKey::SerialNumber, "S1"), (IdentityKey::Mac, MAC_M), (IdentityKey::Name, "web1")],
         &[("rack", "r1")],
     );
     let outcome = reconcile(&inventory, &seen, &TruthMap::new())?;
@@ -409,10 +426,10 @@ fn invisible_characters_are_refused_in_every_text_field() -> TestResult {
 #[test]
 fn a_non_first_key_and_the_source_are_bounded_exactly() -> TestResult {
     let mac_at = "m".repeat(VALUE_CAP);
-    let keys_at = [(IdentityKey::SerialNumber, "S1"), (IdentityKey::Mac, mac_at.as_str())];
+    let keys_at = [(IdentityKey::SerialNumber, "S1"), (IdentityKey::Name, mac_at.as_str())];
     assert!(refusal(&observation(&"a".repeat(VALUE_CAP), &keys_at, &[])).is_none());
     let mac_over = "m".repeat(VALUE_CAP + 1);
-    let keys_over = [(IdentityKey::SerialNumber, "S1"), (IdentityKey::Mac, mac_over.as_str())];
+    let keys_over = [(IdentityKey::SerialNumber, "S1"), (IdentityKey::Name, mac_over.as_str())];
     assert_eq!(
         refusal(&observation("agent", &keys_over, &[])),
         Some(CmdbError::FieldTooLong {
