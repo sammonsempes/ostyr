@@ -30,6 +30,8 @@ for state_dir in siem-state metrics-state metric-alerts-state; do
 done
 mkdir -p "$OUT_DIR/detection-state/checkpoints"
 touch "$OUT_DIR/detection-state/.keep" "$OUT_DIR/detection-state/checkpoints/.keep"
+chmod 0700 "$OUT_DIR/detection-state" "$OUT_DIR/detection-state/checkpoints"
+chmod 0600 "$OUT_DIR/detection-state/.keep" "$OUT_DIR/detection-state/checkpoints/.keep"
 cp target/release/ostyr-platform target/release/ostyr-auth target/release/ostyr-web-ui target/release/ostyr-playbooks target/release/ostyr-event-gateway target/release/ostyr-relay target/release/ostyr-siem-ingest target/release/ostyr-metrics-ingest target/release/ostyr-metric-alerts target/release/ostyr-detect "$OUT_DIR/"
 cp "$COMPOSE_DIR/image/Dockerfile" "$COMPOSE_DIR/image/.dockerignore" "$OUT_DIR/"
 
