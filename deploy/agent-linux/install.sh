@@ -1,28 +1,59 @@
 #!/bin/bash -p
-# Usage: deploy/agent-linux/install.sh <stage dir>      (as root, on the endpoint; the stage is the output of deploy/agent-linux/build.sh)
+# Usage: deploy/agent-linux/install.sh <stage dir> [<bundle dir> <bundle sha256>]      (as root, on the endpoint; the stage is the output of build.sh)
 # SHA256SUMS must name exactly the three installed files, one line each (checked on the copy before sha256sum -c, which ignores lines it cannot read).
 # The stage must be owned by root and writable by root only at every level, itself and every ancestor included; it is refused by name otherwise.
 # It is first copied into a fresh root-owned 0700 directory; the copy is checked (entry types, owners, modes, links, sizes, SHA256SUMS) and the
 # installation reads only the copy. Files are written beside their name and moved over it, root:root 0644 or 0755, then the owner and mode of every
 # path the agent checks is printed. The interpreter is /bin/bash -p and PATH is fixed first (no BASH_ENV, imported function or caller PATH reaches it). AGENT_INSTALL_ROOT (default empty) prefixes every destination, for the static test only.
+# With a bundle (T1054, backlog/V0.md) the bundle is checked like the stage and copied to its own root 0700 directory: exactly agent.crt agent.key
+# platform-ca.pem enrol.yaml, the manifest digest recomputed on the copy, enrol.yaml by regexes, certificate and key cross-checked with openssl. Only when
+# stage and bundle are valid is anything written: the settings, the credentials, /var/lib/ostyr-agent and the ostyr-agent-linux.service unit, and the
+# service is stopped, replaced and started. Without a bundle only the binary and the kernel object are installed (the lab profile does that).
 set -euo pipefail
 PATH=/usr/bin:/bin
+export LC_ALL=C
 umask 022
 
-readonly STAGE_ARG="${1:?usage: install.sh <stage dir>}"
+fail() {
+    echo "agent-linux-install: $1" >&2
+    exit 1
+}
+
+[ $# -eq 1 ] || [ $# -eq 3 ] || fail "usage: install.sh <stage dir> [<bundle dir> <bundle sha256>]"
+readonly STAGE_ARG="$1"
+readonly BUNDLE_ARG="${2:-}"
+readonly DIGEST_ARG="${3:-}"
 readonly DEST="${AGENT_INSTALL_ROOT:-}"
 readonly WORK_PARENT=/run
 readonly MAX_ENTRY_BYTES=134217728
 readonly OBJECT_DIR=/usr/lib/ostyr/ebpf
 readonly BINARY=/usr/local/bin/ostyr-agent-linux
+readonly SYSTEMCTL=/usr/bin/systemctl
+readonly OPENSSL=/usr/bin/openssl
+readonly UNIT_NAME=ostyr-agent-linux.service
+readonly LAB_UNIT_NAME=ostyr-linux-agent.service
+readonly CONFIG_DIR=/etc/ostyr
+readonly STATE_DIR=/var/lib/ostyr-agent
+readonly UNIT_DIR=/etc/systemd/system
+readonly OTHER_UNIT_DIRS=(/etc/systemd/system /run/systemd/system /lib/systemd/system /usr/lib/systemd/system)
+readonly MAX_ENROL_BYTES=1024
+readonly MAX_DNS_BYTES=253
+readonly MAX_OCTET=255
+readonly MAX_PORT=65535
+readonly START_WAIT_SECONDS=3
+readonly BUNDLE_EXPECTED='agent.crt agent.key platform-ca.pem enrol.yaml'
 readonly SUMS_LINE='[0-9a-f]{64}  usr/[A-Za-z0-9._/-]+'
 readonly EXPECTED_SUMS='usr/lib/ostyr/ebpf/LICENSE-exec.o
 usr/lib/ostyr/ebpf/exec.o
 usr/local/bin/ostyr-agent-linux'
+readonly IPV4_PORT_RE='^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2}):([1-9][0-9]{0,4})$'
+readonly DNS_RE='^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$'
+readonly NUMERIC_TAIL_RE='(^|\.)[0-9]+$'
+readonly NAME_RE='^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'
+readonly ENROL_KEYS=(server server_name tenant agent_id)
 
-fail() {
-    echo "agent-linux-install: $1" >&2
-    exit 1
+quoted() {
+    printf '%q' "$1"
 }
 
 refuse_unsafe_ancestors() {
@@ -31,8 +62,8 @@ refuse_unsafe_ancestors() {
     while :; do
         owner="$(stat -c %u "$directory")"
         mode="$(stat -c %a "$directory")"
-        [ "$owner" -eq 0 ] || fail "$directory is not owned by root"
-        [ $((8#$mode & 8#022)) -eq 0 ] || fail "$directory is group- or other-writable (mode $mode)"
+        [ "$owner" -eq 0 ] || fail "$(quoted "$directory") is not owned by root"
+        [ $((8#$mode & 8#022)) -eq 0 ] || fail "$(quoted "$directory") is group- or other-writable (mode $mode)"
         [ "$directory" != / ] || break
         directory="$(dirname "$directory")"
     done
@@ -42,20 +73,222 @@ refuse_unsafe_entries() {
     local root="$1"
     local offender
     offender="$(find "$root" ! -type f ! -type d -print -quit)"
-    [ -z "$offender" ] || fail "$offender is a symbolic link or not a regular file or directory"
+    [ -z "$offender" ] || fail "$(quoted "$offender") is a symbolic link or not a regular file or directory"
     offender="$(find "$root" ! -user 0 -print -quit)"
-    [ -z "$offender" ] || fail "$offender is not owned by root"
+    [ -z "$offender" ] || fail "$(quoted "$offender") is not owned by root"
     offender="$(find "$root" -perm /022 -print -quit)"
-    [ -z "$offender" ] || fail "$offender is group- or other-writable"
+    [ -z "$offender" ] || fail "$(quoted "$offender") is group- or other-writable"
     offender="$(find "$root" -type f -size +"$MAX_ENTRY_BYTES"c -print -quit)"
-    [ -z "$offender" ] || fail "$offender is larger than $MAX_ENTRY_BYTES bytes"
+    [ -z "$offender" ] || fail "$(quoted "$offender") is larger than $MAX_ENTRY_BYTES bytes"
     offender="$(find "$root" -type f -links +1 -print -quit)"
-    [ -z "$offender" ] || fail "$offender has more than one hard link"
+    [ -z "$offender" ] || fail "$(quoted "$offender") has more than one hard link"
+}
+
+manifest_digest() {
+    (cd "$1" && sha256sum agent.crt agent.key platform-ca.pem enrol.yaml) | sha256sum | cut -d' ' -f1
+}
+
+refuse_bundle_shape() {
+    local bundle="$1"
+    local offender name
+    [ "$(stat -c %a "$bundle")" = 700 ] || fail "bundle directory mode is $(stat -c %a "$bundle"), expected 0700"
+    offender="$(find "$bundle" -mindepth 1 ! \( -type f \( -name agent.crt -o -name agent.key -o -name platform-ca.pem -o -name enrol.yaml \) \) -print -quit)"
+    [ -z "$offender" ] || fail "bundle holds $(quoted "${offender##*/}"), expected exactly $BUNDLE_EXPECTED"
+    for name in $BUNDLE_EXPECTED; do
+        [ -f "$bundle/$name" ] || fail "bundle holds no $name, expected exactly $BUNDLE_EXPECTED"
+    done
+    [ "$(stat -c %a "$bundle/agent.key")" = 600 ] || fail "bundle agent.key mode is $(stat -c %a "$bundle/agent.key"), expected 0600"
+}
+
+check_enrol_shape() {
+    local file="$1"
+    [ "$(stat -c %s "$file")" -le "$MAX_ENROL_BYTES" ] || fail "enrol.yaml is larger than $MAX_ENROL_BYTES bytes"
+    [ "$(tr -d ' -~\n' <"$file" | wc -c)" -eq 0 ] || fail "enrol.yaml holds a byte that is not printable ASCII or LF"
+    [ "$(wc -l <"$file")" -eq 4 ] && [ "$(tail -c 1 "$file" | wc -l)" -eq 1 ] || fail "enrol.yaml is not exactly 4 LF-terminated lines"
+}
+
+check_server() {
+    local value="$1"
+    local i
+    [[ $value =~ $IPV4_PORT_RE ]] || fail "enrol.yaml server is not <IPv4>:<port>"
+    for i in 1 2 3 4; do
+        [ "${BASH_REMATCH[i]}" -le "$MAX_OCTET" ] || fail "enrol.yaml server is not <IPv4>:<port>"
+    done
+    [ "${BASH_REMATCH[5]}" -le "$MAX_PORT" ] || fail "enrol.yaml server is not <IPv4>:<port>"
+    [ "${value%:*}" != 0.0.0.0 ] && [ "${value%:*}" != 255.255.255.255 ] || fail "enrol.yaml server is not <IPv4>:<port>"
+}
+
+check_server_name() {
+    local value="$1"
+    [ "${#value}" -le "$MAX_DNS_BYTES" ] && [[ $value =~ $DNS_RE ]] && ! [[ $value =~ $NUMERIC_TAIL_RE ]] || fail "enrol.yaml server_name is not a DNS name"
+}
+
+check_tenant() {
+    local value="$1"
+    [[ $value =~ $NAME_RE ]] || fail "enrol.yaml tenant is not a tenant name"
+    case "${value,,}" in
+        all | platform) fail "enrol.yaml tenant is reserved" ;;
+    esac
+}
+
+check_agent_id() {
+    [[ $1 =~ $NAME_RE ]] || fail "enrol.yaml agent_id is not an agent id"
+}
+
+check_credentials() {
+    local bundle="$1" tenant="$2" agent_id="$3"
+    local uris certificate_key private_key
+    [ "$(grep -c '^-----BEGIN CERTIFICATE-----$' "$bundle/agent.crt" || true)" -eq 1 ] || fail "agent.crt is not one certificate"
+    uris="$("$OPENSSL" x509 -in "$bundle/agent.crt" -noout -ext subjectAltName 2>/dev/null | grep -o 'URI:' | wc -l || true)"
+    [ "$uris" -eq 1 ] || fail "agent.crt identity does not match enrol.yaml"
+    [ "$("$OPENSSL" x509 -in "$bundle/agent.crt" -noout -ext subjectAltName 2>/dev/null | grep -oE 'URI:[^ ,]+' || true)" = "URI:urn:ostyr:agent:$tenant:$agent_id" ] ||
+        fail "agent.crt identity does not match enrol.yaml"
+    certificate_key="$("$OPENSSL" x509 -in "$bundle/agent.crt" -noout -pubkey 2>/dev/null || true)"
+    private_key="$("$OPENSSL" pkey -in "$bundle/agent.key" -passin pass: -pubout 2>/dev/null </dev/null || true)"
+    [ -n "$certificate_key" ] && [ "$certificate_key" = "$private_key" ] || fail "agent.key does not match agent.crt"
+    "$OPENSSL" x509 -in "$bundle/agent.crt" -noout -checkend 0 >/dev/null 2>&1 || fail "agent.crt has expired"
+    [ "$(grep -c '^-----BEGIN CERTIFICATE-----$' "$bundle/platform-ca.pem" || true)" -eq 1 ] && "$OPENSSL" x509 -in "$bundle/platform-ca.pem" -noout -ext basicConstraints 2>/dev/null | grep -q 'CA:TRUE' ||
+        fail "platform-ca.pem is not a CA certificate"
+}
+
+check_enrol() {
+    local bundle="$1"
+    local i line
+    check_enrol_shape "$bundle/enrol.yaml"
+    mapfile -t lines <"$bundle/enrol.yaml"
+    for i in 0 1 2 3; do
+        line="${lines[i]}"
+        [ "${line#"${ENROL_KEYS[i]}: "}" != "$line" ] || fail "enrol.yaml line $((i + 1)) is not ${ENROL_KEYS[i]}: <value>"
+    done
+    ENROL_SERVER="${lines[0]#server: }"
+    ENROL_SERVER_NAME="${lines[1]#server_name: }"
+    ENROL_TENANT="${lines[2]#tenant: }"
+    ENROL_AGENT_ID="${lines[3]#agent_id: }"
+    check_server "$ENROL_SERVER"
+    check_server_name "$ENROL_SERVER_NAME"
+    check_tenant "$ENROL_TENANT"
+    check_agent_id "$ENROL_AGENT_ID"
+}
+
+render_unit() {
+    cat <<'UNIT'
+[Unit]
+Description=Ostyr Linux agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=root
+Delegate=yes
+KillMode=control-group
+ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/ostyr-agent/source/shell
+ExecStart=/usr/local/bin/ostyr-agent-linux /etc/ostyr/linux.yaml
+Restart=always
+RestartSec=2
+StateDirectory=ostyr-agent
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
+render_agent_yaml() {
+    cat <<YAML
+server: "$ENROL_SERVER"
+server_name: "$ENROL_SERVER_NAME"
+certificate: /etc/ostyr/agent.crt
+key: /etc/ostyr/agent.key
+platform_ca: /etc/ostyr/platform-ca.pem
+tenant: "$ENROL_TENANT"
+agent_id: "$ENROL_AGENT_ID"
+keys_file: /etc/ostyr/command-keys.yaml
+state_file: $STATE_DIR/command-state
+audit_file: $STATE_DIR/channel-audit.log
+spool_file: $STATE_DIR/spool
+sequence_file: $STATE_DIR/sequence
+executed_file: $STATE_DIR/executed
+YAML
+}
+
+render_linux_yaml() {
+    cat <<YAML
+agent_file: /etc/ostyr/agent.yaml
+export_path: $STATE_DIR/tetragon-absent/tetragon.log
+cursor_file: $STATE_DIR/source/cursor
+audit_file: $STATE_DIR/linux-audit.log
+exec_probe:
+  enabled: true
+sensor:
+  window_seconds: 240
+  interval_seconds: 30
+  max_restarts_per_hour: 0
+YAML
+}
+
+check_root_dir() {
+    local path="$1" mode="$2"
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        { [ ! -L "$path" ] && [ -d "$path" ] && [ "$(stat -c '%u %a' "$path")" = "0 $mode" ]; } || fail "$(quoted "$path") is not a root 0$mode directory"
+    fi
+}
+
+ensure_root_dir() {
+    local path="$1" mode="$2"
+    check_root_dir "$path" "$mode"
+    [ -d "$path" ] || install -d -o root -g root -m "$mode" "$path"
+}
+
+check_config_dir() {
+    local path="$1"
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        { [ ! -L "$path" ] && [ -d "$path" ] && [ "$(stat -c %u "$path")" -eq 0 ] && [ $((8#$(stat -c %a "$path") & 8#022)) -eq 0 ]; } ||
+            fail "$(quoted "$path") is not a root directory closed to group and other writes"
+    fi
+}
+
+ensure_config_dir() {
+    local path="$1"
+    check_config_dir "$path"
+    [ -d "$path" ] || install -d -o root -g root -m 0755 "$path"
+}
+
+check_destinations() {
+    local directory unit_directory
+    for directory in "$DEST/etc" "$DEST/var/lib"; do
+        if [ -d "$directory" ]; then refuse_unsafe_ancestors "$directory"; fi
+    done
+    check_config_dir "$DEST$CONFIG_DIR"
+    check_root_dir "$DEST$STATE_DIR" 700
+    check_root_dir "$DEST$STATE_DIR/source" 700
+    check_root_dir "$DEST$STATE_DIR/source/shell" 700
+    if [ -e "$DEST$CONFIG_DIR/shell.yaml" ] || [ -L "$DEST$CONFIG_DIR/shell.yaml" ]; then
+        fail "a shell.yaml from an earlier install is present: remove it or keep it deliberately"
+    fi
+    for unit_directory in "${OTHER_UNIT_DIRS[@]}"; do
+        if [ -e "$DEST$unit_directory/$LAB_UNIT_NAME" ] || [ -L "$DEST$unit_directory/$LAB_UNIT_NAME" ]; then
+            fail "another agent unit is installed"
+        fi
+    done
+}
+
+place_file() {
+    local source="$1" target="$2" mode="$3"
+    local temporary
+    if [ -f "$target" ] && [ ! -L "$target" ] && cmp -s "$source" "$target" && [ "$(stat -c '%U:%G %a' "$target")" = "root:root $mode" ]; then
+        :
+    else
+        temporary="$(mktemp "$(dirname "$target")/.$(basename "$target").XXXXXX")"
+        cat "$source" >"$temporary"
+        chmod "$mode" "$temporary"
+        chown root:root "$temporary"
+        mv -fT "$temporary" "$target"
+    fi
 }
 
 [ "$(id -u)" -eq 0 ] || fail "run as root"
-[ ! -L "$STAGE_ARG" ] || fail "the stage $STAGE_ARG is a symbolic link"
-[ -d "$STAGE_ARG" ] || fail "the stage $STAGE_ARG is not a directory"
+[ ! -L "$STAGE_ARG" ] || fail "the stage $(quoted "$STAGE_ARG") is a symbolic link"
+[ -d "$STAGE_ARG" ] || fail "the stage $(quoted "$STAGE_ARG") is not a directory"
 SOURCE="$(realpath "$STAGE_ARG")"
 readonly SOURCE
 refuse_unsafe_ancestors "$SOURCE"
@@ -63,13 +296,43 @@ refuse_unsafe_entries "$SOURCE"
 
 COPY="$(mktemp -d "$WORK_PARENT/ostyr-agent-install.XXXXXX")"
 readonly COPY
-trap 'rm -rf "$COPY"' EXIT
+BUNDLE_COPY=""
+trap 'rm -rf "$COPY" ${BUNDLE_COPY:+"$BUNDLE_COPY"}' EXIT
 chmod 0700 "$COPY"
 cp -a "$SOURCE/." "$COPY/"
 refuse_unsafe_entries "$COPY"
 ! LC_ALL=C grep -qvxE "$SUMS_LINE" "$COPY/SHA256SUMS" || fail "SHA256SUMS holds a line that is not '<64 hex>  <path>'"
 [ "$(sed -E 's/^[0-9a-f]{64}  //' "$COPY/SHA256SUMS" | LC_ALL=C sort)" = "$EXPECTED_SUMS" ] || fail "SHA256SUMS does not name exactly the three installed files"
 (cd "$COPY" && sha256sum -c --strict --quiet SHA256SUMS) || fail "the stage does not match its SHA256SUMS"
+
+if [ -n "$BUNDLE_ARG" ]; then
+    [ ! -L "$BUNDLE_ARG" ] || fail "the bundle $(quoted "$BUNDLE_ARG") is a symbolic link"
+    [ -d "$BUNDLE_ARG" ] || fail "the bundle $(quoted "$BUNDLE_ARG") is not a directory"
+    [[ $DIGEST_ARG =~ ^[0-9a-f]{64}$ ]] || fail "the bundle digest is not 64 lowercase hex digits"
+    BUNDLE_SOURCE="$(realpath "$BUNDLE_ARG")"
+    readonly BUNDLE_SOURCE
+    refuse_unsafe_ancestors "$BUNDLE_SOURCE"
+    refuse_unsafe_entries "$BUNDLE_SOURCE"
+    refuse_bundle_shape "$BUNDLE_SOURCE"
+    BUNDLE_COPY="$(mktemp -d "$WORK_PARENT/ostyr-bundle-install.XXXXXX")"
+    readonly BUNDLE_COPY
+    chmod 0700 "$BUNDLE_COPY"
+    cp -a "$BUNDLE_SOURCE/." "$BUNDLE_COPY/"
+    refuse_unsafe_entries "$BUNDLE_COPY"
+    refuse_bundle_shape "$BUNDLE_COPY"
+    [ "$(manifest_digest "$BUNDLE_COPY")" = "$DIGEST_ARG" ] || fail "the bundle does not match the digest given"
+    check_enrol "$BUNDLE_COPY"
+    check_credentials "$BUNDLE_COPY" "$ENROL_TENANT" "$ENROL_AGENT_ID"
+    check_destinations
+    mkdir "$BUNDLE_COPY/render"
+    render_agent_yaml >"$BUNDLE_COPY/render/agent.yaml"
+    printf 'keys: []\n' >"$BUNDLE_COPY/render/command-keys.yaml"
+    render_linux_yaml >"$BUNDLE_COPY/render/linux.yaml"
+    render_unit >"$BUNDLE_COPY/render/$UNIT_NAME"
+    if [ -z "$DEST" ] && "$SYSTEMCTL" is-active --quiet "$UNIT_NAME"; then
+        "$SYSTEMCTL" stop "$UNIT_NAME"
+    fi
+fi
 
 install -d -o root -g root -m 0755 "$DEST/usr/lib/ostyr"
 install -d -o root -g root -m 0755 "$DEST$OBJECT_DIR"
@@ -82,3 +345,31 @@ install -o root -g root -m 0755 "$COPY/usr/local/bin/ostyr-agent-linux" "$DEST/u
 mv -f "$DEST/usr/local/bin/.ostyr-agent-linux.new" "$DEST$BINARY"
 (cd "$COPY" && sed -e "s# usr/# $DEST/usr/#" SHA256SUMS | sha256sum -c --strict --quiet) || fail "an installed file does not match the stage copy"
 stat -c '%n %U:%G %a' "$DEST/usr" "$DEST/usr/lib" "$DEST/usr/lib/ostyr" "$DEST$OBJECT_DIR" "$DEST$OBJECT_DIR/exec.o" "$DEST$BINARY"
+
+if [ -n "$BUNDLE_ARG" ]; then
+    [ -d "$DEST/etc" ] || install -d -o root -g root -m 0755 "$DEST/etc"
+    [ -d "$DEST$UNIT_DIR" ] || install -d -o root -g root -m 0755 "$DEST$UNIT_DIR"
+    [ -d "$DEST/var/lib" ] || install -d -o root -g root -m 0755 "$DEST/var/lib"
+    refuse_unsafe_ancestors "$DEST/etc"
+    refuse_unsafe_ancestors "$DEST/var/lib"
+    ensure_config_dir "$DEST$CONFIG_DIR"
+    ensure_root_dir "$DEST$STATE_DIR" 700
+    ensure_root_dir "$DEST$STATE_DIR/source" 700
+    ensure_root_dir "$DEST$STATE_DIR/source/shell" 700
+    place_file "$BUNDLE_COPY/agent.key" "$DEST$CONFIG_DIR/agent.key" 600
+    place_file "$BUNDLE_COPY/agent.crt" "$DEST$CONFIG_DIR/agent.crt" 644
+    place_file "$BUNDLE_COPY/platform-ca.pem" "$DEST$CONFIG_DIR/platform-ca.pem" 644
+    place_file "$BUNDLE_COPY/render/agent.yaml" "$DEST$CONFIG_DIR/agent.yaml" 644
+    place_file "$BUNDLE_COPY/render/command-keys.yaml" "$DEST$CONFIG_DIR/command-keys.yaml" 644
+    place_file "$BUNDLE_COPY/render/linux.yaml" "$DEST$CONFIG_DIR/linux.yaml" 644
+    place_file "$BUNDLE_COPY/render/$UNIT_NAME" "$DEST$UNIT_DIR/$UNIT_NAME" 644
+    stat -c '%n %U:%G %a' "$DEST$CONFIG_DIR" "$DEST$CONFIG_DIR/agent.key" "$DEST$CONFIG_DIR/agent.crt" "$DEST$CONFIG_DIR/agent.yaml" \
+        "$DEST$CONFIG_DIR/linux.yaml" "$DEST$UNIT_DIR/$UNIT_NAME" "$DEST$STATE_DIR"
+    if [ -z "$DEST" ]; then
+        "$SYSTEMCTL" daemon-reload
+        "$SYSTEMCTL" enable "$UNIT_NAME"
+        "$SYSTEMCTL" start "$UNIT_NAME"
+        sleep "$START_WAIT_SECONDS"
+        "$SYSTEMCTL" is-active --quiet "$UNIT_NAME" || fail "ostyr-agent-linux did not start, see journalctl -u ostyr-agent-linux"
+    fi
+fi

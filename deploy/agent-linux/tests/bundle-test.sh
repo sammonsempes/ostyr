@@ -1,0 +1,575 @@
+#!/bin/bash -p
+# Usage: deploy/agent-linux/tests/bundle-test.sh      (by hand, as root; it is not part of the gate)
+# Checks of the bundle mode of install.sh (T1054) by behaviour: a scratch PKI made with openssl, a fake stage, and install.sh run with
+# AGENT_INSTALL_ROOT in a scratch root (no systemctl call). Every refusal is a mutant of the good bundle and must be refused by name with nothing installed.
+# FILE_INSTALL points the checks at a mutated copy of install.sh, which must fail named checks.
+set -euo pipefail
+
+TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+AGENT_DIR="$(dirname "$TESTS_DIR")"
+REPO_DIR="$(dirname "$(dirname "$AGENT_DIR")")"
+readonly FILE_INSTALL="${FILE_INSTALL:-$AGENT_DIR/install.sh}"
+failures=0
+case_number=0
+
+expect() {
+    local description="$1"
+    shift
+    if "$@"; then
+        printf 'ok   %s\n' "$description"
+    else
+        printf 'FAIL %s\n' "$description"
+        if [ -f "$HARNESS/last.out" ]; then tail -n 3 "$HARNESS/last.out" | sed 's/^/     last: /'; fi
+        failures=$((failures + 1))
+    fi
+}
+
+[ "$(id -u)" -eq 0 ] || { echo "bundle-test.sh needs root" >&2; exit 1; }
+mkdir -p "$REPO_DIR/target"
+HARNESS="$(mktemp -d "$REPO_DIR/target/agent-linux-bundle.XXXXXX")"
+readonly HARNESS
+trap 'rm -rf "$HARNESS"' EXIT
+chmod 0755 "$HARNESS"
+readonly PKI="$HARNESS/pki"
+readonly STAGE="$HARNESS/stage"
+readonly GOOD="$HARNESS/bundle-good"
+readonly TENANT=acme
+readonly AGENT=host-1
+readonly SERVER=10.20.30.40:7443
+
+make_pki() {
+    mkdir -p "$PKI"
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$PKI/ca.key" -out "$PKI/ca.pem" -subj /CN=ca -days 30 \
+        -addext basicConstraints=critical,CA:TRUE 2>/dev/null
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$PKI/leaf.key" -out "$PKI/notca.pem" -subj /CN=leaf -days 30 \
+        -addext basicConstraints=CA:FALSE 2>/dev/null
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "$PKI/agent.key" 2>/dev/null
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "$PKI/other.key" 2>/dev/null
+}
+
+issue() {
+    local out="$1" key="$2" uri="$3"
+    shift 3
+    printf 'subjectAltName=%s\n' "$uri" >"$PKI/ext"
+    openssl req -new -key "$PKI/$key" -subj /CN=agent -out "$PKI/csr" 2>/dev/null
+    openssl x509 -req -in "$PKI/csr" -CA "$PKI/ca.pem" -CAkey "$PKI/ca.key" -CAcreateserial -days 30 -extfile "$PKI/ext" -out "$PKI/$out" "$@" 2>/dev/null
+}
+
+make_second_pki() {
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout "$PKI/ca2.key" -out "$PKI/ca2.pem" -subj /CN=ca2 -days 30 \
+        -addext basicConstraints=critical,CA:TRUE 2>/dev/null
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "$PKI/agent2.key" 2>/dev/null
+    printf 'subjectAltName=URI:urn:ostyr:agent:%s:%s\n' "$TENANT" "$AGENT" >"$PKI/ext2"
+    openssl req -new -key "$PKI/agent2.key" -subj /CN=agent -out "$PKI/csr2" 2>/dev/null
+    openssl x509 -req -in "$PKI/csr2" -CA "$PKI/ca2.pem" -CAkey "$PKI/ca2.key" -CAcreateserial -days 30 -extfile "$PKI/ext2" -out "$PKI/agent2.crt" 2>/dev/null
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -aes256 -pass pass:secret -out "$PKI/agent3.key" 2>/dev/null
+    openssl req -new -key "$PKI/agent3.key" -passin pass:secret -subj /CN=agent -out "$PKI/csr3" 2>/dev/null
+    openssl x509 -req -in "$PKI/csr3" -CA "$PKI/ca.pem" -CAkey "$PKI/ca.key" -CAcreateserial -days 30 -extfile "$PKI/ext2" -out "$PKI/agent3.crt" 2>/dev/null
+}
+
+issue_expired() {
+    : >"$PKI/index.txt"
+    printf '01\n' >"$PKI/serial"
+    cat >"$PKI/ca.cnf" <<CNF
+[ca]
+default_ca = local
+[local]
+database = $PKI/index.txt
+serial = $PKI/serial
+new_certs_dir = $PKI
+default_md = sha256
+policy = open
+unique_subject = no
+x509_extensions = leaf
+[open]
+commonName = supplied
+[leaf]
+subjectAltName = URI:urn:ostyr:agent:$TENANT:$AGENT
+CNF
+    openssl req -new -key "$PKI/agent.key" -subj /CN=agent -out "$PKI/csr" 2>/dev/null
+    openssl ca -batch -config "$PKI/ca.cnf" -cert "$PKI/ca.pem" -keyfile "$PKI/ca.key" -in "$PKI/csr" -out "$PKI/expired.crt" -notext \
+        -startdate 20200101000000Z -enddate 20200102000000Z 2>/dev/null
+}
+
+make_certificates() {
+    issue agent.crt agent.key "URI:urn:ostyr:agent:$TENANT:$AGENT"
+    issue other-identity.crt agent.key "URI:urn:ostyr:agent:$TENANT:other"
+    issue two-uris.crt agent.key "URI:urn:ostyr:agent:$TENANT:$AGENT,URI:urn:ostyr:agent:$TENANT:b"
+    issue other-key.crt other.key "URI:urn:ostyr:agent:$TENANT:$AGENT"
+    issue_expired
+}
+
+write_enrol() {
+    printf 'server: %s\nserver_name: gateway\ntenant: %s\nagent_id: %s\n' "$SERVER" "$TENANT" "$AGENT" >"$1/enrol.yaml"
+}
+
+make_bundle() {
+    local dir="$1"
+    rm -rf "$dir"
+    mkdir -m 0700 "$dir"
+    cp "$PKI/agent.crt" "$PKI/agent.key" "$dir/"
+    cp "$PKI/ca.pem" "$dir/platform-ca.pem"
+    write_enrol "$dir"
+    chmod 0600 "$dir/agent.key"
+    chmod 0644 "$dir/agent.crt" "$dir/platform-ca.pem" "$dir/enrol.yaml"
+}
+
+digest_of() {
+    (cd "$1" && sha256sum agent.crt agent.key platform-ca.pem enrol.yaml) | sha256sum | cut -d' ' -f1
+}
+
+make_stage() {
+    mkdir -p "$STAGE/usr/lib/ostyr/ebpf" "$STAGE/usr/local/bin"
+    printf 'object' >"$STAGE/usr/lib/ostyr/ebpf/exec.o"
+    printf 'licence' >"$STAGE/usr/lib/ostyr/ebpf/LICENSE-exec.o"
+    printf '#!/bin/sh\n' >"$STAGE/usr/local/bin/ostyr-agent-linux"
+    chmod 0755 "$STAGE/usr/local/bin/ostyr-agent-linux"
+    (cd "$STAGE" && sha256sum usr/lib/ostyr/ebpf/LICENSE-exec.o usr/lib/ostyr/ebpf/exec.o usr/local/bin/ostyr-agent-linux >SHA256SUMS)
+    chmod -R go-w "$STAGE"
+}
+
+fresh_root() {
+    case_number=$((case_number + 1))
+    ROOT="$HARNESS/root-$case_number"
+    rm -rf "$ROOT"
+}
+
+run_install() {
+    AGENT_INSTALL_ROOT="$ROOT" "$FILE_INSTALL" "$STAGE" "$@"
+}
+
+install_good() {
+    fresh_root
+    run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1
+}
+
+refused_bundle() {
+    local needle="$1" bundle="$2" digest="${3:-}"
+    fresh_root
+    [ -n "$digest" ] || digest="$(digest_of "$bundle")"
+    ! run_install "$bundle" "$digest" >"$HARNESS/last.out" 2>&1 && grep -Fq -- "$needle" "$HARNESS/last.out" && [ ! -e "$ROOT/etc/ostyr" ] &&
+        [ ! -e "$ROOT/usr/local/bin/ostyr-agent-linux" ] && [ ! -e "$ROOT/var/lib/ostyr-agent" ]
+}
+
+mutant() {
+    local name="$1" needle="$2"
+    shift 2
+    make_bundle "$HARNESS/m-$name"
+    "$@" "$HARNESS/m-$name"
+    refused_bundle "$needle" "$HARNESS/m-$name"
+}
+
+set_enrol() {
+    local dir="$1" text="$2"
+    printf '%b' "$text" >"$dir/enrol.yaml"
+}
+
+with_enrol() {
+    local text="$1"
+    set_enrol "$2" "$text"
+}
+
+enrol_server() { with_enrol "server: $1\nserver_name: gateway\ntenant: $TENANT\nagent_id: $AGENT\n" "$2"; }
+enrol_name() { with_enrol "server: $SERVER\nserver_name: $1\ntenant: $TENANT\nagent_id: $AGENT\n" "$2"; }
+enrol_tenant() { with_enrol "server: $SERVER\nserver_name: gateway\ntenant: $1\nagent_id: $AGENT\n" "$2"; }
+enrol_agent() { with_enrol "server: $SERVER\nserver_name: gateway\ntenant: $TENANT\nagent_id: $1\n" "$2"; }
+
+plant_group_dir() { chmod 0770 "$1"; }
+plant_dir_750() { chmod 0750 "$1"; }
+plant_key_mode() { chmod 0640 "$1/agent.key"; }
+plant_extra() { : >"$1/notes.txt"; chmod 0644 "$1/notes.txt"; }
+plant_missing() { rm "$1/platform-ca.pem"; }
+plant_key_symlink() { mv "$1/agent.key" "$1/real.key"; ln -s real.key "$1/agent.key"; }
+plant_key_hardlink() { ln "$1/agent.key" "$HARNESS/outside-key-link"; }
+plant_user_owned() { chown 1000:1000 "$1/enrol.yaml"; }
+plant_group_write() { chmod 0664 "$1/enrol.yaml"; }
+plant_subdir() { mkdir "$1/sub"; }
+plant_fifo() { mkfifo "$1/agent.crt.fifo"; }
+plant_other_identity() { cp "$PKI/other-identity.crt" "$1/agent.crt"; }
+plant_two_certificates() { cat "$PKI/agent.crt" "$PKI/agent.crt" >"$1/agent.crt"; }
+plant_two_uris() { cp "$PKI/two-uris.crt" "$1/agent.crt"; }
+plant_other_key() { cp "$PKI/other-key.crt" "$1/agent.crt"; }
+plant_expired() { cp "$PKI/expired.crt" "$1/agent.crt"; }
+plant_not_ca() { cp "$PKI/notca.pem" "$1/platform-ca.pem"; }
+plant_two_cas() { cat "$PKI/ca.pem" "$PKI/ca.pem" >"$1/platform-ca.pem"; }
+plant_encrypted_key() { cp "$PKI/agent3.crt" "$1/agent.crt"; cp "$PKI/agent3.key" "$1/agent.key"; chmod 0600 "$1/agent.key"; }
+plant_esc_name() { : >"$1/$(printf 'x\033[31my')"; }
+plant_junk_key() { printf 'junk\n' >"$1/agent.key"; chmod 0600 "$1/agent.key"; }
+plant_big_enrol() { head -c 2000 /dev/zero | tr '\0' 'a' >>"$1/enrol.yaml"; }
+plant_no_final_lf() { printf 'server: %s\nserver_name: gateway\ntenant: %s\nagent_id: %s' "$SERVER" "$TENANT" "$AGENT" >"$1/enrol.yaml"; }
+plant_nul() { printf 'server: %s\nserver_name: gateway\ntenant: %s\nagent_id: %s\n\0' "$SERVER" "$TENANT" "$AGENT" >"$1/enrol.yaml"; }
+
+digest_mismatch_refused() {
+    fresh_root
+    ! run_install "$GOOD" "$(printf '%064d' 0)" >"$HARNESS/last.out" 2>&1 && grep -Fq 'the bundle does not match the digest given' "$HARNESS/last.out" && [ ! -e "$ROOT/etc/ostyr" ]
+}
+
+digest_changed_after_digest_refused() {
+    make_bundle "$HARNESS/m-late"
+    local digest
+    digest="$(digest_of "$HARNESS/m-late")"
+    printf 'x' >>"$HARNESS/m-late/platform-ca.pem"
+    refused_bundle 'the bundle does not match the digest given' "$HARNESS/m-late" "$digest"
+}
+
+digest_malformed_refused() {
+    fresh_root
+    ! run_install "$GOOD" "ABC" >"$HARNESS/last.out" 2>&1 && grep -Fq 'digest is not 64 lowercase hex' "$HARNESS/last.out"
+}
+
+bundle_link_refused() {
+    ln -sfn "$GOOD" "$HARNESS/bundle-link"
+    refused_bundle 'is a symbolic link' "$HARNESS/bundle-link" "$(digest_of "$GOOD")"
+}
+
+parent_writable_refused() {
+    mkdir -p "$HARNESS/loose"
+    chmod 0775 "$HARNESS/loose"
+    rm -rf "$HARNESS/loose/b"
+    cp -a "$GOOD" "$HARNESS/loose/b"
+    refused_bundle 'is group- or other-writable' "$HARNESS/loose/b" "$(digest_of "$GOOD")"
+}
+
+parent_foreign_refused() {
+    mkdir -p "$HARNESS/foreign"
+    chown 1000:1000 "$HARNESS/foreign"
+    rm -rf "$HARNESS/foreign/b"
+    cp -a "$GOOD" "$HARNESS/foreign/b"
+    refused_bundle 'is not owned by root' "$HARNESS/foreign/b" "$(digest_of "$GOOD")"
+}
+
+bundle_file_refused() {
+    : >"$HARNESS/bundle-file"
+    refused_bundle 'is not a directory' "$HARNESS/bundle-file" "$(digest_of "$GOOD")"
+}
+
+files_installed() {
+    local etc="$ROOT/etc/ostyr"
+    [ "$(stat -c '%U:%G %a' "$etc/agent.key")" = 'root:root 600' ] && [ "$(stat -c '%U:%G %a' "$etc/agent.crt")" = 'root:root 644' ] &&
+        [ "$(stat -c '%U:%G %a' "$etc/agent.yaml")" = 'root:root 644' ] && [ "$(stat -c '%U:%G %a' "$ROOT/etc/systemd/system/ostyr-agent-linux.service")" = 'root:root 644' ] &&
+        [ "$(stat -c '%U:%G %a' "$etc")" = 'root:root 755' ] && cmp -s "$GOOD/agent.key" "$etc/agent.key" && cmp -s "$GOOD/platform-ca.pem" "$etc/platform-ca.pem" &&
+        [ "$(cat "$etc/command-keys.yaml")" = 'keys: []' ] && [ ! -e "$etc/shell.yaml" ]
+}
+
+state_dirs_hold() {
+    local path
+    for path in "$ROOT/var/lib/ostyr-agent" "$ROOT/var/lib/ostyr-agent/source" "$ROOT/var/lib/ostyr-agent/source/shell"; do
+        [ "$(stat -c '%U:%G %a' "$path")" = 'root:root 700' ] || return 1
+    done
+    [ ! -e "$ROOT/var/lib/ostyr-agent/tetragon-absent" ]
+}
+
+agent_yaml_holds() {
+    local file="$ROOT/etc/ostyr/agent.yaml"
+    grep -Fxq "server: \"$SERVER\"" "$file" && grep -Fxq 'server_name: "gateway"' "$file" && grep -Fxq "tenant: \"$TENANT\"" "$file" &&
+        grep -Fxq "agent_id: \"$AGENT\"" "$file" && grep -Fxq 'key: /etc/ostyr/agent.key' "$file" && grep -Fxq 'spool_file: /var/lib/ostyr-agent/spool' "$file"
+}
+
+linux_yaml_holds() {
+    local file="$ROOT/etc/ostyr/linux.yaml"
+    grep -Fxq 'export_path: /var/lib/ostyr-agent/tetragon-absent/tetragon.log' "$file" && grep -Fxq '  enabled: true' "$file" && grep -Fxq '  max_restarts_per_hour: 0' "$file"
+}
+
+unit_holds() {
+    local file="$ROOT/etc/systemd/system/ostyr-agent-linux.service" setting
+    for setting in User=root Delegate=yes KillMode=control-group Restart=always RestartSec=2 StateDirectory=ostyr-agent StateDirectoryMode=0700 \
+        'ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/ostyr-agent/source/shell' 'ExecStart=/usr/local/bin/ostyr-agent-linux /etc/ostyr/linux.yaml'; do
+        grep -Fxq "$setting" "$file" || return 1
+    done
+    ! grep -Eq '^(ProtectSystem|ProtectHome|PrivateTmp|ProtectControlGroups|ProtectProc|PrivatePIDs|SystemCallFilter|RestrictNamespaces|NoNewPrivileges)=' "$file"
+}
+
+unit_template_has_no_variable() {
+    ! sed -n "/<<'UNIT'/,/^UNIT\$/p" "$FILE_INSTALL" | sed '1d;$d' | grep -q '\$'
+}
+
+key_never_printed() {
+    local body
+    body="$(sed -n '2p' "$GOOD/agent.key")"
+    ! grep -Fq -- "$body" "$HARNESS/last.out"
+}
+
+stage_installed() {
+    [ "$(stat -c '%U:%G %a' "$ROOT/usr/local/bin/ostyr-agent-linux")" = 'root:root 755' ]
+}
+
+rerun_changes_nothing() {
+    local before after
+    before="$(find "$ROOT/etc" "$ROOT/var" -type f -printf '%p %i %T@ %m\n' | sort)"
+    run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1
+    after="$(find "$ROOT/etc" "$ROOT/var" -type f -printf '%p %i %T@ %m\n' | sort)"
+    [ "$before" = "$after" ]
+}
+
+other_bundle_replaces() {
+    local second="$HARNESS/bundle-second" etc="$ROOT/etc/ostyr"
+    make_bundle "$second"
+    cp "$PKI/agent2.crt" "$second/agent.crt"
+    cp "$PKI/agent2.key" "$second/agent.key"
+    cp "$PKI/ca2.pem" "$second/platform-ca.pem"
+    chmod 0600 "$second/agent.key"
+    enrol_server 10.20.30.41:7443 "$second"
+    run_install "$second" "$(digest_of "$second")" >"$HARNESS/last.out" 2>&1 && grep -Fxq 'server: "10.20.30.41:7443"' "$etc/agent.yaml" &&
+        cmp -s "$second/agent.crt" "$etc/agent.crt" && cmp -s "$second/agent.key" "$etc/agent.key" && cmp -s "$second/platform-ca.pem" "$etc/platform-ca.pem" &&
+        ! cmp -s "$GOOD/agent.key" "$etc/agent.key" && [ "$(stat -c '%U:%G %a' "$etc/agent.key")" = 'root:root 600' ] &&
+        [ -z "$(find "$ROOT/etc" -name '.*' -type f -print -quit)" ]
+}
+
+dns_name_of_bytes() {
+    local label
+    label="$(printf 'a%.0s' $(seq 63))"
+    printf '%s.%s.%s.%s' "$label" "$label" "$label" "$(printf 'a%.0s' $(seq "$1"))"
+}
+
+name_253_installs() {
+    local dir="$HARNESS/m-name253"
+    make_bundle "$dir"
+    enrol_name "$(dns_name_of_bytes 61)" "$dir"
+    fresh_root
+    run_install "$dir" "$(digest_of "$dir")" >"$HARNESS/last.out" 2>&1
+}
+
+esc_name_printed_quoted() {
+    make_bundle "$HARNESS/m-esc"
+    plant_esc_name "$HARNESS/m-esc"
+    refused_bundle "bundle holds \$'x\\E[31my', expected exactly" "$HARNESS/m-esc" && ! LC_ALL=C grep -q "$(printf '\033')" "$HARNESS/last.out"
+}
+
+refusal_leaves_binary_untouched() {
+    fresh_root
+    run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1
+    mkdir -p "$ROOT/var/lib/ostyr-agent"
+    chmod 0755 "$ROOT/var/lib/ostyr-agent"
+    local before
+    before="$(stat -c '%i' "$ROOT/usr/local/bin/ostyr-agent-linux")"
+    ! run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && grep -Fq 'is not a root 0700 directory' "$HARNESS/last.out" &&
+        [ "$(stat -c '%i' "$ROOT/usr/local/bin/ostyr-agent-linux")" = "$before" ]
+}
+
+stop_after_every_check() {
+    local stop_line last_check
+    stop_line="$(grep -n '"\$SYSTEMCTL" stop' "$FILE_INSTALL" | head -n 1 | cut -d: -f1)"
+    last_check="$(grep -n '^    check_destinations$' "$FILE_INSTALL" | head -n 1 | cut -d: -f1)"
+    [ -n "$stop_line" ] && [ -n "$last_check" ] && [ "$last_check" -lt "$stop_line" ]
+}
+
+shell_yaml_refused() {
+    fresh_root
+    mkdir -p "$ROOT/etc/ostyr"
+    chmod 0755 "$ROOT/etc/ostyr"
+    : >"$ROOT/etc/ostyr/shell.yaml"
+    ! run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && grep -Fq 'a shell.yaml from an earlier install is present' "$HARNESS/last.out" &&
+        [ ! -e "$ROOT/usr/local/bin/ostyr-agent-linux" ]
+}
+
+lab_unit_variant_refused() {
+    local directory="$1" kind="$2"
+    fresh_root
+    mkdir -p "$ROOT$directory"
+    if [ "$kind" = dangling ]; then ln -s /nonexistent "$ROOT$directory/ostyr-linux-agent.service"; else : >"$ROOT$directory/ostyr-linux-agent.service"; fi
+    ! run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && grep -Fq 'another agent unit is installed' "$HARNESS/last.out" && [ ! -e "$ROOT/etc/ostyr" ]
+}
+
+planted_link_replaced() {
+    fresh_root
+    mkdir -p "$ROOT/etc/ostyr"
+    chmod 0755 "$ROOT/etc/ostyr"
+    : >"$HARNESS/victim"
+    ln -s "$HARNESS/victim" "$ROOT/etc/ostyr/agent.yaml"
+    run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && [ ! -s "$HARNESS/victim" ] && [ ! -L "$ROOT/etc/ostyr/agent.yaml" ] && agent_yaml_holds
+}
+
+planted_key_link_replaced() {
+    fresh_root
+    mkdir -p "$ROOT/etc/ostyr"
+    chmod 0755 "$ROOT/etc/ostyr"
+    : >"$HARNESS/victim"
+    ln -s "$HARNESS/victim" "$ROOT/etc/ostyr/agent.key"
+    run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && [ ! -s "$HARNESS/victim" ] && [ ! -L "$ROOT/etc/ostyr/agent.key" ]
+}
+
+state_dir_refused() {
+    fresh_root
+    mkdir -p "$ROOT/var/lib/ostyr-agent"
+    chmod 0755 "$ROOT/var/lib/ostyr-agent"
+    ! run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && grep -Fq 'ostyr-agent is not a root 0700 directory' "$HARNESS/last.out"
+}
+
+state_link_refused() {
+    fresh_root
+    mkdir -p "$ROOT/var/lib" "$HARNESS/elsewhere"
+    chmod 0700 "$HARNESS/elsewhere"
+    ln -s "$HARNESS/elsewhere" "$ROOT/var/lib/ostyr-agent"
+    ! run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && grep -Fq 'is not a root 0700 directory' "$HARNESS/last.out"
+}
+
+missing_shell_dir_created() {
+    fresh_root
+    mkdir -p "$ROOT/var/lib/ostyr-agent/source"
+    chmod 0700 "$ROOT/var/lib/ostyr-agent" "$ROOT/var/lib/ostyr-agent/source"
+    run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && state_dirs_hold
+}
+
+config_dir_refused() {
+    fresh_root
+    mkdir -p "$ROOT/etc/ostyr"
+    chmod 0777 "$ROOT/etc/ostyr"
+    ! run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && grep -Fq 'is not a root directory closed to group and other writes' "$HARNESS/last.out"
+}
+
+lab_unit_refused() {
+    fresh_root
+    mkdir -p "$ROOT/etc/systemd/system"
+    chmod 0755 "$ROOT/etc/systemd/system"
+    : >"$ROOT/etc/systemd/system/ostyr-linux-agent.service"
+    ! run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && grep -Fq 'another agent unit is installed' "$HARNESS/last.out" && [ ! -e "$ROOT/etc/ostyr" ]
+}
+
+plant_evil_tools() {
+    mkdir -p "$HARNESS/evilbin"
+    local tool
+    for tool in openssl install sha256sum cat mv mktemp stat cmp cut tr; do
+        printf '#!/bin/sh\ntouch "%s/marker"\nexit 0\n' "$HARNESS" >"$HARNESS/evilbin/$tool"
+        chmod 0755 "$HARNESS/evilbin/$tool"
+    done
+    printf 'touch "%s/marker"\n' "$HARNESS" >"$HARNESS/evil-env.sh"
+}
+
+hostile_environment_changes_nothing() {
+    fresh_root
+    rm -f "$HARNESS/marker"
+    env AGENT_INSTALL_ROOT="$ROOT" "PATH=$HARNESS/evilbin:$PATH" "BASH_ENV=$HARNESS/evil-env.sh" 'IFS=/' SHELLOPTS=xtrace "PS4=\$(touch $HARNESS/marker)" \
+        "BASH_FUNC_install%%=() { touch $HARNESS/marker; }" "$FILE_INSTALL" "$STAGE" "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 &&
+        [ ! -e "$HARNESS/marker" ] && agent_yaml_holds
+}
+
+locale_changes_nothing() {
+    fresh_root
+    env AGENT_INSTALL_ROOT="$ROOT" LC_ALL=xx LANG=xx "$FILE_INSTALL" "$STAGE" "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && agent_yaml_holds
+}
+
+non_root_refused() {
+    fresh_root
+    ! setpriv --reuid 65534 --regid 65534 --clear-groups env AGENT_INSTALL_ROOT="$ROOT" "$FILE_INSTALL" "$STAGE" "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1
+}
+
+one_argument_still_installs_binary_only() {
+    fresh_root
+    AGENT_INSTALL_ROOT="$ROOT" "$FILE_INSTALL" "$STAGE" >"$HARNESS/last.out" 2>&1 && stage_installed && [ ! -e "$ROOT/etc/ostyr" ]
+}
+
+two_arguments_refused() {
+    fresh_root
+    ! AGENT_INSTALL_ROOT="$ROOT" "$FILE_INSTALL" "$STAGE" "$GOOD" >"$HARNESS/last.out" 2>&1 && grep -Fq 'usage' "$HARNESS/last.out"
+}
+
+no_systemctl_with_install_root() {
+    ! grep -n 'systemctl' "$HARNESS/last.out"
+}
+
+make_pki
+make_certificates
+make_second_pki
+make_stage
+make_bundle "$GOOD"
+plant_evil_tools
+
+expect "install.sh passes shellcheck" shellcheck -x -S warning "$FILE_INSTALL"
+expect "the bundle test passes shellcheck" shellcheck -x -S warning "${BASH_SOURCE[0]}"
+expect "a good bundle installs" install_good
+expect "the credentials, settings and unit are root-owned with the exact modes" files_installed
+expect "the state directories are root 0700 and no Tetragon path is created" state_dirs_hold
+expect "agent.yaml holds the bundle values double-quoted and the state paths" agent_yaml_holds
+expect "linux.yaml has the probe on, no Tetragon export and no restarts" linux_yaml_holds
+expect "the unit holds the prescribed settings and none of the refused ones" unit_holds
+expect "the unit template holds no dollar sign" unit_template_has_no_variable
+expect "the stage binary is installed too" stage_installed
+expect "the key text is never printed" key_never_printed
+expect "no systemctl call is made under AGENT_INSTALL_ROOT" no_systemctl_with_install_root
+expect "a rerun with the same bundle changes no file, inode or time" rerun_changes_nothing
+expect "another bundle replaces the files and leaves no temporary name" other_bundle_replaces
+expect "a planted symlink at agent.yaml is replaced, its target untouched" planted_link_replaced
+expect "a planted symlink at agent.key is replaced, its target untouched" planted_key_link_replaced
+expect "a /var/lib/ostyr-agent of mode 0755 is refused by name" state_dir_refused
+expect "a /var/lib/ostyr-agent symlink is refused by name" state_link_refused
+expect "a missing source/shell is created root 0700" missing_shell_dir_created
+expect "a world-writable /etc/ostyr is refused by name" config_dir_refused
+expect "an installed lab unit is refused by name, nothing written" lab_unit_refused
+expect "a hostile PATH, BASH_ENV, IFS, SHELLOPTS and function change nothing" hostile_environment_changes_nothing
+expect "LC_ALL=xx changes nothing" locale_changes_nothing
+expect "a non-root caller is refused" non_root_refused
+expect "one argument installs the binary and the object only" one_argument_still_installs_binary_only
+expect "two arguments are refused" two_arguments_refused
+expect "a bundle directory group-writable is refused by name" mutant group_dir 'group- or other-writable (mode 770)' plant_group_dir
+expect "a bundle directory of mode 0750 is refused by name" mutant dir_750 'bundle directory mode is 750, expected 0700' plant_dir_750
+expect "agent.key mode 0640 is refused by name" mutant key_mode 'bundle agent.key mode is 640' plant_key_mode
+expect "an extra file is refused by name" mutant extra 'bundle holds notes.txt, expected exactly' plant_extra
+expect "a sub-directory is refused by name" mutant subdir 'bundle holds sub, expected exactly' plant_subdir
+expect "a FIFO is refused by name" mutant fifo 'not a regular file' plant_fifo
+expect "a missing file is refused by name" mutant missing 'bundle holds no platform-ca.pem' plant_missing
+expect "a symlinked agent.key is refused by name" mutant key_link 'symbolic link' plant_key_symlink
+expect "a hard-linked agent.key is refused by name" mutant key_hardlink 'hard link' plant_key_hardlink
+expect "a user-owned bundle file is refused by name" mutant user_owned 'not owned by root' plant_user_owned
+expect "a group-writable bundle file is refused by name" mutant group_write 'group- or other-writable' plant_group_write
+expect "a bundle symlink is refused by name" bundle_link_refused
+expect "a bundle under a group-writable parent is refused by name" parent_writable_refused
+expect "a bundle under a directory uid 1000 owns is refused by name" parent_foreign_refused
+expect "a bundle that is a file is refused by name" bundle_file_refused
+expect "a digest that does not match is refused by name" digest_mismatch_refused
+expect "a file changed after its digest was computed is refused by name" digest_changed_after_digest_refused
+expect "a malformed digest argument is refused by name" digest_malformed_refused
+expect "an enrol.yaml over 1024 bytes is refused by name" mutant big_enrol 'enrol.yaml is larger than 1024 bytes' plant_big_enrol
+expect "an enrol.yaml without its last LF is refused by name" mutant no_lf 'enrol.yaml is not exactly 4 LF-terminated lines' plant_no_final_lf
+expect "an enrol.yaml holding a NUL is refused by name" mutant nul 'not printable ASCII or LF' plant_nul
+expect "a YAML tag in enrol.yaml is refused by name" mutant tag 'enrol.yaml server is not <IPv4>:<port>' enrol_server '!!str 10.20.30.40:7443'
+expect "an anchor in enrol.yaml is refused by name" mutant anchor 'enrol.yaml tenant is not a tenant name' enrol_tenant '&a acme'
+expect "a block scalar in enrol.yaml is refused by name" mutant block 'enrol.yaml tenant is not a tenant name' enrol_tenant '|'
+expect "a CR in enrol.yaml is refused by name" mutant cr 'not printable ASCII or LF' enrol_agent 'host-1\r'
+expect "a tab in enrol.yaml is refused by name" mutant tab 'not printable ASCII or LF' enrol_agent 'host\t1'
+expect "a quoted value is refused by name" mutant quote 'enrol.yaml tenant is not a tenant name' enrol_tenant '"acme"'
+expect "a fifth key is refused by name" mutant fifth 'is not exactly 4 LF-terminated lines' with_enrol "server: $SERVER\nserver_name: gateway\ntenant: $TENANT\nagent_id: $AGENT\nextra: x\n"
+expect "swapped keys are refused naming the line" mutant swapped 'enrol.yaml line 1 is not server: <value>' with_enrol "server_name: gateway\nserver: $SERVER\ntenant: $TENANT\nagent_id: $AGENT\n"
+expect "tenant -x is refused by name" mutant tenant_dash 'enrol.yaml tenant is not a tenant name' enrol_tenant '-x'
+expect "tenant platform is refused as reserved" mutant tenant_platform 'enrol.yaml tenant is reserved' enrol_tenant platform
+expect "tenant All is refused as reserved" mutant tenant_all 'enrol.yaml tenant is reserved' enrol_tenant All
+expect "a 65-byte tenant is refused by name" mutant tenant_long 'enrol.yaml tenant is not a tenant name' enrol_tenant "$(printf 'a%.0s' $(seq 65))"
+expect "agent_id -x is refused by name" mutant agent_dash 'enrol.yaml agent_id is not an agent id' enrol_agent '-x'
+expect "agent_id with a colon is refused by name" mutant agent_colon 'enrol.yaml agent_id is not an agent id' enrol_agent 'a:b'
+expect "server port 99999 is refused by name" mutant port_big 'enrol.yaml server is not <IPv4>:<port>' enrol_server '10.20.30.40:99999'
+expect "server port 0 is refused by name" mutant port_zero 'enrol.yaml server is not <IPv4>:<port>' enrol_server '10.20.30.40:0'
+expect "server port 07443 is refused by name" mutant port_zeros 'enrol.yaml server is not <IPv4>:<port>' enrol_server '10.20.30.40:07443'
+expect "server host name is refused by name" mutant host_name 'enrol.yaml server is not <IPv4>:<port>' enrol_server 'myhost:7443'
+expect "server 010.0.0.1 is refused by name" mutant octal 'enrol.yaml server is not <IPv4>:<port>' enrol_server '010.0.0.1:7443'
+expect "server 256.0.0.1 is refused by name" mutant octet 'enrol.yaml server is not <IPv4>:<port>' enrol_server '256.0.0.1:7443'
+expect "server 0.0.0.0 is refused by name" mutant unspecified 'enrol.yaml server is not <IPv4>:<port>' enrol_server '0.0.0.0:7443'
+expect "server 255.255.255.255 is refused by name" mutant broadcast 'enrol.yaml server is not <IPv4>:<port>' enrol_server '255.255.255.255:7443'
+expect "server with an IPv6 literal is refused by name" mutant ipv6 'enrol.yaml server is not <IPv4>:<port>' enrol_server '[::1]:7443'
+expect "server_name that is an IPv4 literal is refused by name" mutant name_ip 'enrol.yaml server_name is not a DNS name' enrol_name '10.20.30.40'
+expect "server_name with an underscore is refused by name" mutant name_underscore 'enrol.yaml server_name is not a DNS name' enrol_name 'my_host'
+expect "server_name with a leading dash label is refused by name" mutant name_dash 'enrol.yaml server_name is not a DNS name' enrol_name '-a.example'
+expect "server_name with a 64-byte label is refused by name" mutant name_long_label 'enrol.yaml server_name is not a DNS name' enrol_name "$(printf 'a%.0s' $(seq 64)).example"
+expect "server_name of 254 bytes made of legal labels is refused by name" mutant name_254 'enrol.yaml server_name is not a DNS name' enrol_name "$(dns_name_of_bytes 62)"
+expect "server_name of 255 bytes made of legal labels is refused by name" mutant name_255 'enrol.yaml server_name is not a DNS name' enrol_name "$(dns_name_of_bytes 63)"
+expect "server_name of exactly 253 bytes is accepted" name_253_installs
+expect "an encrypted agent.key is refused by name without a prompt" mutant encrypted_key 'agent.key does not match agent.crt' plant_encrypted_key
+expect "an ESC in a bundle file name is printed with %q, never raw" esc_name_printed_quoted
+expect "a destination refusal is reached before the service stop" stop_after_every_check
+expect "a destination refusal leaves the installed binary untouched" refusal_leaves_binary_untouched
+expect "a shell.yaml from an earlier install is refused by name" shell_yaml_refused
+expect "a dangling lab unit symlink is refused by name" lab_unit_variant_refused /etc/systemd/system dangling
+expect "a lab unit under /run/systemd/system is refused by name" lab_unit_variant_refused /run/systemd/system file
+expect "a lab unit under /lib/systemd/system is refused by name" lab_unit_variant_refused /lib/systemd/system file
+expect "agent.crt with another identity is refused by name" mutant identity 'agent.crt identity does not match enrol.yaml' plant_other_identity
+expect "an agent.crt holding two certificates is refused by name" mutant two_certificates 'agent.crt is not one certificate' plant_two_certificates
+expect "agent.crt with two URI names is refused by name" mutant two_uris 'agent.crt identity does not match enrol.yaml' plant_two_uris
+expect "a key that does not match the certificate is refused by name" mutant key_match 'agent.key does not match agent.crt' plant_other_key
+expect "a junk agent.key is refused by name" mutant junk_key 'agent.key does not match agent.crt' plant_junk_key
+expect "an expired certificate is refused by name" mutant expired 'agent.crt has expired' plant_expired
+expect "a platform-ca.pem that is not a CA is refused by name" mutant not_ca 'platform-ca.pem is not a CA certificate' plant_not_ca
+expect "a platform-ca.pem with two certificates is refused by name" mutant two_cas 'platform-ca.pem is not a CA certificate' plant_two_cas
+
+if [ "$failures" -ne 0 ]; then
+    echo "$failures check(s) failed" >&2
+    exit 1
+fi
+echo "all checks passed"
