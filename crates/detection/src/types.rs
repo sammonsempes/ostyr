@@ -1,8 +1,9 @@
 use crate::error::{CursorError, RetroError, SinkError};
-use crate::model::{AlertRecord, AlertStore};
-use crate::retro::{RetroOutcome, RetroQuery, RetroReply, RetroRequest};
+use crate::model::{AlertRecord, AlertStore, PgStore};
+use crate::retro::{RetroOutcome, RetroQuery, RetroReply, RetroRequest, RetroSettings};
 use crate::retro_cursor::RetroCursors;
 use siem_ingest::error::InsertClass;
+use sigma_sql::mapping::FieldMapping;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::Path;
@@ -81,3 +82,57 @@ pub type RetroSaveFn<'a> = dyn Fn(&RetroCursors) -> Result<(), CursorError> + 'a
 
 /// Syncs a file to disk; injected so a test can fail it.
 pub type FileSyncFn = fn(&std::fs::File) -> io::Result<()>;
+
+
+/// The held handle of the state directory (the path where there is no such handle).
+#[cfg(unix)]
+pub type StateDir = std::os::fd::OwnedFd;
+
+
+#[cfg(not(unix))]
+pub type StateDir = std::path::PathBuf;
+
+
+/// Renames a file inside the held directory; injected so a test can fail it.
+#[cfg(unix)]
+pub type RenameAtFn = fn(&StateDir, &str, &str) -> io::Result<()>;
+
+
+/// Flushes the held directory; injected so a test can fail it.
+#[cfg(unix)]
+pub type SyncDirAtFn = fn(&StateDir) -> io::Result<()>;
+
+
+/// Reads one window under the reader settings and the mapping of the round; the real one is `read_window`.
+pub type RetroWindowFn = fn(&RetroSettings, &FieldMapping, &RetroQuery) -> Result<RetroOutcome, RetroError>;
+
+
+/// Stores alerts through the retro thread's own connection; the real one is `commit_pg`.
+pub type RetroCommitFn = fn(&PgStore, &str, &[AlertRecord]) -> Result<usize, SinkError>;
+
+
+/// The SIGHUP stream registered before any read, queued until its engine exists (nothing on a host without signals).
+#[cfg(unix)]
+pub type EarlyReload = core_config::signal::EarlySignals;
+
+
+/// The reload thread of one engine, stopped explicitly (nothing on a host without signals).
+#[cfg(unix)]
+pub type ReloadGuard = core_config::signal::SignalGuard;
+
+
+/// Stands in for the signal types on a host without signals.
+#[cfg(not(unix))]
+pub struct NoReload;
+
+
+#[cfg(not(unix))]
+pub type EarlyReload = NoReload;
+
+
+#[cfg(not(unix))]
+pub type ReloadGuard = NoReload;
+
+
+/// A (tenant, rule fingerprint) pair of the retro round.
+pub type PairKey = (String, String);

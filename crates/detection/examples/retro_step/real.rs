@@ -2,9 +2,10 @@ use alerts::pg::pg_executor;
 use core_pg::settings::PgSettings;
 use detection::pg::{commit_with, open_client, system_micros};
 use detection::retro::{run_retro, RetroSettings, MAX_EXECUTION_SECONDS, MAX_ROWS_TO_READ};
-use detection::retro_cursor::{load_cursors, save_cursors};
+use detection::retro_cursor_file::{load_cursors_at, save_cursors_at};
 use detection::retro_rules::select_retro_rules;
 use detection::retro_step::{retro_step, StepInput};
+use detection::state_dir::open_state_dir;
 use sigma_sql::mapping::parse_mapping;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -17,10 +18,13 @@ use time::OffsetDateTime;
 use tokio::runtime::Builder;
 
 
-const USAGE: &str = "usage: retro_step <ch-url> <ch-user> <ch-password-file> <ch-ca|-> <database> <pg-settings.json> <tenant> <rule.yml> <mapping.yaml> <cursor-file> <now-rfc3339> <max-rows>";
+const USAGE: &str = "usage: retro_step <ch-url> <ch-user> <ch-password-file> <ch-ca|-> <database> <pg-settings.json> <tenant> <rule.yml> <mapping.yaml> <absolute-cursor-file> <now-rfc3339> <max-rows>";
 
 
 const TIMEOUT_MS: u64 = 60_000;
+
+
+const MAX_ENTRIES: usize = 1_000;
 
 
 fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
@@ -46,6 +50,11 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             let client = runtime.block_on(open_client(&pg))?;
             let exec = pg_executor(&client, Duration::from_secs(pg.statement_timeout_secs));
             let cursor_path = std::path::Path::new(cursor_file);
+            let cursor_dir = open_state_dir(cursor_path.parent().ok_or("the cursor file needs a parent directory")?)?;
+            let cursor_name = cursor_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("the cursor file name is not valid UTF-8")?;
             let input = StepInput {
                 rule,
                 tenant,
@@ -53,13 +62,13 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             };
             let (cursors, report) = retro_step(
                 &input,
-                &load_cursors(cursor_path)?,
+                &load_cursors_at(&cursor_dir, cursor_name, MAX_ENTRIES)?,
                 &|query| {
                     let started = Instant::now();
                     run_retro(&settings, &mapping, query, &|| started.elapsed())
                 },
                 &|batch_tenant, records| commit_with(&runtime, &exec, batch_tenant, records, system_micros()),
-                &|saved| save_cursors(cursor_path, saved),
+                &|saved| save_cursors_at(&cursor_dir, cursor_name, saved),
             )?;
             writeln!(stdout(), "{report:?} entries={}", cursors.entries.len())?;
             Ok(())
@@ -69,7 +78,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
 }
 
 
-fn main() -> Result<(), Box<dyn Error>> {
+pub fn run_example() -> Result<(), Box<dyn Error>> {
     tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(std::io::stderr)

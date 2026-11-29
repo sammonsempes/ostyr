@@ -1,12 +1,8 @@
 //! Retro cursors: per (tenant, rule source fingerprint) the next second to read and the current step, in one file saved atomically.
 
 use crate::error::CursorError;
-use crate::store::{open_new, sync_directory, temp_name};
-use crate::types::{FileSyncFn, RenameFn, SyncDirFn};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::Path;
 
 
 pub const CURSOR_VERSION: u32 = 1;
@@ -86,18 +82,18 @@ pub fn prune_cursors(cursors: &RetroCursors, live: &[(String, String)]) -> Retro
 }
 
 
-/// A cursor is an epoch second a `u32` holds; the step is clamped at use, never trusted.
-pub fn check_cursors(cursors: &RetroCursors) -> Result<(), CursorError> {
-    if cursors.entries.iter().all(|entry| u32::try_from(entry.next).is_ok()) {
-        Ok(())
+/// The file never holds more entries than tenants x retro rules; a bigger one is refused at load, never trusted.
+pub fn check_entry_count(cursors: &RetroCursors, max_entries: usize) -> Result<(), CursorError> {
+    if cursors.entries.len() > max_entries {
+        Err(CursorError::TooManyEntries(max_entries))
     } else {
-        Err(CursorError::Range)
+        Ok(())
     }
 }
 
 
 /// One JSON document, flushed.
-pub fn write_cursors<Output: Write>(output: &mut Output, cursors: &RetroCursors) -> Result<(), CursorError> {
+pub fn write_cursors(output: &mut dyn Write, cursors: &RetroCursors) -> Result<(), CursorError> {
     serde_json::to_writer(
         &mut *output,
         &CursorView {
@@ -110,55 +106,26 @@ pub fn write_cursors<Output: Write>(output: &mut Output, cursors: &RetroCursors)
 }
 
 
-/// Writes the `.new` sibling, syncs it, renames it over `path`, then syncs the directory: a crash leaves the old or the new file, never a half one.
-pub fn save_cursors_with(
-    path: &Path,
-    cursors: &RetroCursors,
-    sync_file: FileSyncFn,
-    rename: RenameFn,
-    sync_dir: SyncDirFn,
-) -> Result<(), CursorError> {
-    let temporary = temp_name(path);
-    let mut file = open_new(&temporary).map_err(CursorError::Write)?;
-    write_cursors(&mut file, cursors)?;
-    sync_file(&file).map_err(CursorError::Write)?;
-    rename(&temporary, path).map_err(CursorError::Write)?;
-    sync_dir(path).map_err(CursorError::Write)
-}
-
-
-pub fn rename_file(from: &Path, to: &Path) -> io::Result<()> {
-    fs::rename(from, to)
-}
-
-
-pub fn save_cursors(path: &Path, cursors: &RetroCursors) -> Result<(), CursorError> {
-    save_cursors_with(path, cursors, File::sync_all, rename_file, sync_directory)
-}
-
-
-/// An absent file is no cursor yet; a file over the cap, one that does not parse, another version or a cursor out of range is an error, never an empty state.
-pub fn load_cursors(path: &Path) -> Result<RetroCursors, CursorError> {
-    match File::open(path) {
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(RetroCursors::default()),
-        Err(source) => Err(CursorError::Read(source)),
-        Ok(file) => parse_cursors(file),
-    }
-}
-
-
-fn parse_cursors(file: File) -> Result<RetroCursors, CursorError> {
+/// The bytes of a document, at most `MAX_CURSOR_BYTES`; another version, a cut or an unknown field is an error, never an empty state.
+pub fn parse_cursors(file: &mut dyn Read) -> Result<RetroCursors, CursorError> {
     let mut bytes = Vec::new();
     file.take(MAX_CURSOR_BYTES + 1).read_to_end(&mut bytes).map_err(CursorError::Read)?;
     if bytes.len() as u64 > MAX_CURSOR_BYTES {
         Err(CursorError::TooLarge(MAX_CURSOR_BYTES))
     } else {
         let document: CursorDocument = serde_json::from_slice(&bytes).map_err(|_| CursorError::Corrupt)?;
-        check_cursors(&document.cursors)?;
         if document.version == CURSOR_VERSION {
             Ok(document.cursors)
         } else {
             Err(CursorError::Version(document.version))
         }
+    }
+}
+
+
+/// Keeps the entries of the configured tenants, so the file never keeps a tenant the service no longer serves.
+pub fn prune_tenants(cursors: &RetroCursors, tenants: &[String]) -> RetroCursors {
+    RetroCursors {
+        entries: cursors.entries.iter().filter(|entry| tenants.contains(&entry.tenant)).cloned().collect(),
     }
 }

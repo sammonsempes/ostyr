@@ -41,7 +41,7 @@ const RELOAD_ENGINES: usize = 2;
 const EXIT_CYCLE_CAP: u8 = 75;
 
 
-const INVALID_SIGNAL: i32 = 100_000;
+const INVALID_SIGNAL: i32 = 0;
 
 
 const MAPPING: &str = include_str!("../../sigma-sql/mappings/ecs.yaml");

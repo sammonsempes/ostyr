@@ -150,11 +150,13 @@ pub const WINDOW_FILTER: &str =
 
 
 /// The reader identity (`SELECT` on the events table, never the ingest writer) and the budget of one read.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RetroSettings {
     pub url: String,
     pub user: String,
     pub password_file: PathBuf,
+    #[serde(default)]
     pub ca_file: Option<PathBuf>,
     pub database: String,
     pub timeout_ms: u64,
