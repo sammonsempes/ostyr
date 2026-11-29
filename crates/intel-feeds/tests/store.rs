@@ -489,7 +489,7 @@ fn tlp_column_and_read_statement_golden() -> TestResult {
         FROM `intel`.`ioc_v2` AS s FINAL WHERE s.`tenant` = {{tenant:String}} AND s.`ioc_type` IN ('domain', 'ipv4', 'ipv6', 'cidr') \
         AND s.`expires_at` > toDateTime({{now:UInt32}}) GROUP BY s.`ioc_type`, s.`value` HAVING max(s.checked) = 1 \
         ORDER BY `ioc_type`, `value` LIMIT {{limit:UInt64}} \
-        SETTINGS max_result_rows = 250001, timeout_overflow_mode = 'throw', timeout_overflow_mode_leaf = 'throw', read_overflow_mode = 'throw', \
+        SETTINGS max_rows_to_read = 4000000, max_rows_to_group_by = 250001, max_result_rows = 250001, timeout_overflow_mode = 'throw', timeout_overflow_mode_leaf = 'throw', read_overflow_mode = 'throw', \
         read_overflow_mode_leaf = 'throw', group_by_overflow_mode = 'throw', result_overflow_mode = 'throw', sort_overflow_mode = 'throw', \
         set_overflow_mode = 'throw', distinct_overflow_mode = 'throw', join_overflow_mode = 'throw', transfer_overflow_mode = 'throw', limit = 0, \
         offset = 0, additional_result_filter = '', filter = '', additional_table_filters = {{}}, date_time_output_format = 'simple' \
@@ -675,4 +675,28 @@ fn the_writer_names_the_reader_and_the_dictionary_through_one_table_derivation()
     .iter()
     .for_each(|text| assert!(text.contains(&source) && !text.contains("`d`.`t`"), "{text}"));
     Ok(())
+}
+
+
+#[test]
+fn every_ioc_read_pins_the_scan_and_group_bounds() -> TestResult {
+    [
+        read_statement("d", "t")?,
+        intel_feeds::store::keys_statement("d", "t")?,
+        intel_feeds::store::count_statement("d", "t")?,
+        intel_feeds::store::top_statement("d", "t")?,
+        intel_feeds::store::bytes_statement("d", "t")?,
+    ]
+    .iter()
+    .try_for_each(|text| -> TestResult {
+        assert!(
+            text.contains("SETTINGS max_rows_to_read = 4000000, max_rows_to_group_by = 250001, max_result_rows = "),
+            "{text}"
+        );
+        assert!(
+            text.contains("read_overflow_mode = 'throw'") && text.contains("group_by_overflow_mode = 'throw'"),
+            "{text}"
+        );
+        Ok(())
+    })
 }

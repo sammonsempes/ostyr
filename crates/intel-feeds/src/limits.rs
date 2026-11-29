@@ -76,6 +76,16 @@ pub const MAX_USER_BYTES: usize = 64;
 pub const MAX_READ_ROWS: usize = 250_000;
 
 
+/// Rows one IOC read may scan from the table: feeds times their per-feed cap times the rows kept within the TTL (`MAX_FEEDS * MAX_FEED_IOCS * 1`, a few renames).
+pub const MAX_SCAN_ROWS: u64 = 4_000_000;
+
+
+pub const MAX_FEEDS: usize = 32;
+
+
+pub const MAX_FEED_NAME_BYTES: usize = 64;
+
+
 pub const MAX_READ_BYTES: u64 = 67_108_864;
 
 

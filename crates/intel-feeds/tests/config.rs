@@ -13,7 +13,9 @@ use core_config::reload::{current_config, reload, ReloadOutcome};
 use engine::{engine_for, feeds_text, replace_file};
 use fixtures::fixture;
 use intel_feeds::config::{feeds_state, validate_feeds, ClickhouseError, FeedFormat, FeedsError, FeedsFile, OpenError, CLICKHOUSE_KEY};
-use intel_feeds::limits::{DEFAULT_CONFIDENCE, DEFAULT_DICTIONARY_PORT, DEFAULT_DICTIONARY_USER, DEFAULT_TIMEOUT_MS, MAX_CONFIDENCE};
+use intel_feeds::limits::{
+    DEFAULT_CONFIDENCE, DEFAULT_DICTIONARY_PORT, DEFAULT_DICTIONARY_USER, DEFAULT_TIMEOUT_MS, MAX_CONFIDENCE, MAX_FEEDS, MAX_FEED_NAME_BYTES,
+};
 use intel_feeds::model::Tlp;
 use support::feed;
 use tempfile::tempdir;
@@ -27,6 +29,12 @@ const SETTING_KEYS: usize = 3;
 
 
 const TWO_FEEDS: usize = 2;
+
+
+const ESCAPE_REPEAT: usize = 4;
+
+
+const SHOWN_FACTOR: usize = 8;
 
 
 const FIXTURE_FEEDS: usize = 7;
@@ -170,5 +178,44 @@ fn the_clickhouse_section_loads_validates_reloads_and_is_audited_state() -> Test
     ));
     replace_file(&path, &feeds_text(&format!("{CLICKHOUSE_SECTION}  password: inline\n")))?;
     assert!(engine_for(&path).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn the_feed_count_and_the_name_grammar_are_bounded() -> TestResult {
+    let with = |feeds| FeedsFile {
+        feeds,
+        ..FeedsFile::default()
+    };
+    let many = |count: usize| {
+        (0..count)
+            .map(|index| feed(&format!("f{index}"), FeedFormat::Crowdsec))
+            .collect::<Vec<_>>()
+    };
+    assert!(validate_feeds(&with(many(MAX_FEEDS))).is_ok());
+    assert!(matches!(validate_feeds(&with(many(MAX_FEEDS + 1))), Err(FeedsError::TooManyFeeds)));
+    let long = "a".repeat(MAX_FEED_NAME_BYTES);
+    assert!(validate_feeds(&with(vec![feed(&long, FeedFormat::Crowdsec)])).is_ok());
+    let too_long = "a".repeat(MAX_FEED_NAME_BYTES + 1);
+    assert!(matches!(
+        validate_feeds(&with(vec![feed(&too_long, FeedFormat::Crowdsec)])),
+        Err(FeedsError::NameGrammar(_))
+    ));
+    ["a b", "a'b", "a\u{e9}", "a\nb", "a/b", "a`b"]
+        .iter()
+        .try_for_each(|name| -> TestResult {
+            let refused = validate_feeds(&with(vec![feed(name, FeedFormat::Crowdsec)]));
+            assert!(matches!(refused, Err(FeedsError::NameGrammar(_))), "{name}");
+            Ok(())
+        })?;
+    assert!(validate_feeds(&with(vec![feed("a-b_c.d:e", FeedFormat::Crowdsec)])).is_ok());
+    let shown = validate_feeds(&with(vec![feed(
+        &"\u{1b}".repeat(MAX_FEED_NAME_BYTES * ESCAPE_REPEAT),
+        FeedFormat::Crowdsec,
+    )]))
+    .err()
+    .ok_or("accepted")?;
+    assert!(shown.to_string().len() < MAX_FEED_NAME_BYTES * SHOWN_FACTOR);
     Ok(())
 }

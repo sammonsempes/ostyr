@@ -826,3 +826,17 @@ fn write_secret(path: impl AsRef<std::path::Path>, content: impl AsRef<[u8]>) ->
 fn write_secret(path: impl AsRef<std::path::Path>, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     std::fs::write(path.as_ref(), content)
 }
+
+
+#[test]
+fn a_scan_cap_hit_by_the_read_is_a_named_error_and_writes_nothing() -> TestResult {
+    let rig = rig(LONG_TIMEOUT_MS)?;
+    let head = "HTTP/1.1 500 Internal Server Error\r\nX-ClickHouse-Exception-Code: 158\r\nConnection: close\r\n\r\n".to_owned();
+    let server = answer_with(rig.listener.try_clone()?, head, text_body("Code: 158 SECRET".to_owned()));
+    let mut out = Vec::new();
+    let failed = read_iocs(&rig.config, NOW, &mut out);
+    assert!(matches!(failed, Err(ReadError::TooManyRows(_))), "{failed:?}");
+    assert!(out.is_empty());
+    assert!(server.join().is_ok());
+    Ok(())
+}

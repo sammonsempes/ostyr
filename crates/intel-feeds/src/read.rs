@@ -1,3 +1,4 @@
+use crate::budget::rows_refused;
 use crate::canon::canonicalise;
 use crate::config::{validate_clickhouse, ClickhouseConfig};
 use crate::error::{CanonError, EntryError};
@@ -350,7 +351,12 @@ pub fn request_rows(
 ) -> Result<Response<Body>, ReadError> {
     let params = row_params(config, now, max_rows);
     let response = send_statement(agent, config, password, statement, &params, remaining)?;
-    classify_reply(response.status(), exception_code(response.headers())).map_or(Ok(response), |class| Err(ReadError::Refused(class)))
+    let code = exception_code(response.headers());
+    if rows_refused(code) {
+        Err(ReadError::TooManyRows(max_rows))
+    } else {
+        classify_reply(response.status(), code).map_or(Ok(response), |class| Err(ReadError::Refused(class)))
+    }
 }
 
 

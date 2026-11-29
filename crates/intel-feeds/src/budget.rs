@@ -20,6 +20,15 @@ use time::{Duration, OffsetDateTime};
 pub const CODE_RESULT_ROWS: u32 = 396;
 
 
+pub const CODE_ROWS_LIMIT: u32 = 158;
+
+
+/// The server stopped a read on a row, scan or group cap (158 `TOO_MANY_ROWS`, 396 `TOO_MANY_ROWS_OR_BYTES`).
+pub fn rows_refused(code: Option<u32>) -> bool {
+    matches!(code, Some(CODE_RESULT_ROWS | CODE_ROWS_LIMIT))
+}
+
+
 /// The tenant's live rows: the read-type keys (empty when `exceeded`), the count of every type, and the feeds holding the most.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Stored {
@@ -70,7 +79,7 @@ pub fn fetch_lines(
     let params = row_params(config, now, max_rows);
     let response = send_statement(agent, config, password, statement, &params, remaining_of(config, elapsed)?)?;
     let code = exception_code(response.headers());
-    if code == Some(CODE_RESULT_ROWS) {
+    if rows_refused(code) {
         Err(ReadError::TooManyRows(max_rows))
     } else if let Some(class) = classify_reply(response.status(), code) {
         Err(ReadError::Refused(class))
