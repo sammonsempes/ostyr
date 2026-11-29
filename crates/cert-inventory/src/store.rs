@@ -17,7 +17,7 @@ use time::OffsetDateTime;
 pub const MIGRATION_NAMESPACE: &str = "cert_inventory";
 
 
-pub const MIGRATIONS: [Migration; 3] = [
+pub const MIGRATIONS: [Migration; 4] = [
     Migration {
         version: "001_cert_inventory",
         sql: include_str!("../migrations/001_cert_inventory.sql"),
@@ -29,6 +29,10 @@ pub const MIGRATIONS: [Migration; 3] = [
     Migration {
         version: "003_cert_inventory_pg_temp_last",
         sql: include_str!("../migrations/003_cert_inventory_pg_temp_last.sql"),
+    },
+    Migration {
+        version: "004_cert_inventory_probe_kind",
+        sql: include_str!("../migrations/004_cert_inventory_probe_kind.sql"),
     },
 ];
 
@@ -97,6 +101,9 @@ pub const SCAN_KIND: &str = "scan";
 pub const CT_KIND: &str = "ct";
 
 
+pub const PROBE_KIND: &str = "probe";
+
+
 pub const COL_FINGERPRINT: usize = 0;
 
 
@@ -163,6 +170,7 @@ pub fn kind_text(kind: SourceKind) -> &'static str {
     match kind {
         SourceKind::Scan => SCAN_KIND,
         SourceKind::Ct => CT_KIND,
+        SourceKind::Probe => PROBE_KIND,
     }
 }
 
@@ -437,6 +445,7 @@ pub fn sighting_of(row: &Row) -> Result<Sighting, InventoryStoreError> {
     let kind = match text_at(row, COL_SIGHTING_KIND)? {
         SCAN_KIND => Ok(SourceKind::Scan),
         CT_KIND => Ok(SourceKind::Ct),
+        PROBE_KIND => Ok(SourceKind::Probe),
         _other => Err(InventoryStoreError::BadRow { column: COL_SIGHTING_KIND }),
     }?;
     Ok(Sighting {

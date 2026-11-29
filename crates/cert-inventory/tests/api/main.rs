@@ -255,6 +255,7 @@ async fn the_detail_holds_the_sightings_and_skips_the_bad_ones() -> TestResult {
     put(&fx.fake, OTHER_TENANT, 1, stored("CN=a", NOW + DAY));
     sight(&fx.fake, TENANT, 1, "scan", "host:/a.pem", NOW);
     sight(&fx.fake, TENANT, 1, "ct", "log.example.org", NOW - DAY);
+    sight(&fx.fake, TENANT, 1, "probe", "probe/paris/web", NOW);
     sight(&fx.fake, TENANT, 1, "mail", "bad-kind", NOW);
     sight(&fx.fake, TENANT, 1, "scan", "bad-time", FAR_YEAR_10000);
     sight(&fx.fake, OTHER_TENANT, 1, "scan", "host:/foreign.pem", NOW);
@@ -270,6 +271,7 @@ async fn the_detail_holds_the_sightings_and_skips_the_bad_ones() -> TestResult {
         detail.get("sightings"),
         Some(&json!([
             {"kind": "ct", "reference": "log.example.org", "last_seen": "2027-01-14T08:00:00Z"},
+            {"kind": "probe", "reference": "probe/paris/web", "last_seen": "2027-01-15T08:00:00Z"},
             {"kind": "scan", "reference": "host:/a.pem", "last_seen": "2027-01-15T08:00:00Z"}
         ]))
     );
