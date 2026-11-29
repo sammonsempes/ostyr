@@ -1,7 +1,7 @@
 use crate::error::{DetectionError, SinkError};
 use crate::id::event_identity;
-use crate::model::{AlertRecord, AlertStore, CommitPolicy, Detector, ACK_WAIT_DIVISOR};
-use crate::pg::screen_records;
+use crate::model::{AlertRecord, AlertStore, CommitPolicy, Detector, ACK_WAIT_DIVISOR, HOST_FIELD, USER_FIELD};
+use crate::pg::{entity_refused, screen_records};
 use crate::types::{AlertSinkFn, EngineMap, KindCounts};
 use alerts::error::StoreError;
 use alerts::id::alert_id;
@@ -188,13 +188,34 @@ pub fn kind_of(error: &SinkError) -> String {
 
 /// Counts the refused records under a kind and warns with the totals.
 pub fn count_refused(detector: &Detector, kind: &str, refused: usize) {
-    let total = {
-        let mut counts = detector.permanent.lock().unwrap_or_else(PoisonError::into_inner);
-        let count = counts.entry(kind.to_owned()).or_insert(0);
-        *count += refused as u64;
-        *count
-    };
+    let total = add_count(detector, kind, refused);
     warn!(kind, refused, total, "alerts refused for good");
+}
+
+
+/// The counter kind of each entity field refused for its length.
+pub const ENTITY_COUNTERS: &[(&str, &str)] = &[(HOST_FIELD, "host_too_long"), (USER_FIELD, "user_too_long")];
+
+
+/// Adds to the counter of a kind and returns its new total.
+pub fn add_count(detector: &Detector, kind: &str, added: usize) -> u64 {
+    let mut counts = detector.permanent.lock().unwrap_or_else(PoisonError::into_inner);
+    let count = counts.entry(kind.to_owned()).or_insert(0);
+    *count += added as u64;
+    *count
+}
+
+
+/// Counts the alerts whose host or user source was too long to be an entity (T1028B), per field, in one warning with counts only.
+pub fn count_entity_refusals(detector: &Detector, records: &[AlertRecord]) {
+    ENTITY_COUNTERS
+        .iter()
+        .map(|(field, kind)| (kind, records.iter().filter(|record| entity_refused(record, field).is_some()).count()))
+        .filter(|(_kind, refused)| *refused > 0)
+        .for_each(|(kind, refused)| {
+            let total = add_count(detector, kind, refused);
+            warn!(kind, refused, total, "alert entity refused as too long, stored without it");
+        });
 }
 
 
@@ -219,6 +240,7 @@ pub fn screen_batch(detector: &Detector, tenant: &str, records: &[AlertRecord]) 
         AlertStore::Postgres(_) => {
             let (valid, refused) = screen_records(tenant, records)?;
             count_refusals(detector, &refused);
+            count_entity_refusals(detector, &valid);
             Ok(valid)
         }
         AlertStore::File(_) => Ok(records.to_vec()),

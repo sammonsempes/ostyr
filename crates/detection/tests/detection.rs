@@ -2550,6 +2550,61 @@ fn an_event_in_year_10000_or_before_year_0_never_stalls_detection_and_is_stored_
 }
 
 
+const OVER_SOURCE_CHARS: usize = 1_025;
+
+
+const FULL_GROUP_FIELDS: usize = 16;
+
+
+#[test]
+fn a_too_long_entity_is_counted_per_field_and_its_flag_survives_a_full_group() -> TestResult {
+    let (mut database, bench) = pg_bench()?;
+    let stopping = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stopping);
+    let policy = CommitPolicy {
+        ingest: Arc::clone(&bench.ingest),
+        progress: Arc::new(|| Ok(())),
+        stop: Arc::new(move || stop_flag.load(Ordering::SeqCst)),
+        sleep: no_sleep,
+        max_attempts: RETRIES as u32,
+    };
+    let detector = new_detector(
+        Arc::clone(&bench.rules),
+        Arc::new(AlertStore::Postgres(pg_store_over(&bench)?)),
+        commit_alerts,
+        (MAX_ALERTS_PER_BATCH, THREE),
+        bench.dir.path().join("checkpoints"),
+        policy,
+    );
+    let long = "\u{1F600}".repeat(OVER_SOURCE_CHARS);
+    let mut record = alert_record("a", &["e1"]);
+    record.group.insert("host.name".to_owned(), long.clone());
+    record.group.insert("user.name".to_owned(), long.clone());
+    (0..FULL_GROUP_FIELDS).for_each(|index| {
+        record.group.insert(format!("field{index:02}"), long.clone());
+    });
+    assert_eq!(commit_in_place(&detector, "a", &[record])?, 1);
+    {
+        let counts = detector.permanent.lock().map_err(|_| "poisoned")?;
+        assert_eq!(counts.get("host_too_long"), Some(&1));
+        assert_eq!(counts.get("user_too_long"), Some(&1));
+    }
+    let statements = statements_of(&mut database);
+    let docs = stored_docs(&statements, "a")?;
+    let stored = docs.first().and_then(|doc| doc.get(0)).ok_or("no alert")?;
+    assert!(stored.get("host_name").is_none_or(Value::is_null));
+    let summary = stored
+        .get("summary")
+        .and_then(Value::as_str)
+        .or_else(|| stored.pointer("/summary/text").and_then(Value::as_str))
+        .ok_or("no summary")?;
+    assert!(summary.contains("\"entity_host_refused\":\"too_long\""));
+    assert!(summary.contains("\"entity_user_refused\":\"too_long\""));
+    assert!(summary.find("entity_host_refused") < summary.find("\"group\""));
+    Ok(())
+}
+
+
 #[test]
 fn six_hundred_matching_events_in_one_batch_are_all_stored() -> TestResult {
     let (mut database, bench) = pg_bench()?;
