@@ -116,6 +116,8 @@ pub enum CliError {
     Hex(#[from] data_encoding::DecodeError),
     #[error("seed must be 32 bytes")]
     Seed,
+    #[error("session id must be 16 bytes (32 hexadecimal characters)")]
+    SessionLength,
     #[error("invalid claims: {0}")]
     Request(#[from] serde_json::Error),
     #[error(transparent)]
@@ -164,4 +166,33 @@ pub enum FrameError {
     WrongVariant,
     #[error("the frame has unknown or duplicated fields or a non canonical encoding")]
     NonCanonical,
+    #[error("the frame carries an empty uuid or licence key")]
+    EmptyField,
+}
+
+
+/// Start-up and run failures of the gate binary: fixed texts, causes kept as sources.
+#[cfg(unix)]
+#[derive(Debug, Error)]
+pub enum AppError {
+    #[error("usage: ostyr-rd-gate <settings-file> <audit-log>")]
+    Usage,
+    #[error("the gate holds no secret and needs no capability: refusing to run as root")]
+    Root,
+    #[error("invalid settings: {0}")]
+    Invalid(String),
+    #[error("the relay public key file is empty or not one line of base64 characters")]
+    RelayKey,
+    #[error("another gate holds the audit log")]
+    AuditLocked(#[source] io::Error),
+    #[error("settings or keys: {0}")]
+    Config(#[from] core_config::error::ConfigError),
+    #[error("audit log: {0}")]
+    Audit(#[from] core_audit::error::AuditError),
+    #[error("live token cap: {0}")]
+    Verifier(#[from] VerifierError),
+    #[error("watching the keys file: {0}")]
+    Watch(#[from] core_config::error::WatchError),
+    #[error("i/o: {0}")]
+    Io(#[from] io::Error),
 }

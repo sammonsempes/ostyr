@@ -4,12 +4,15 @@ use core_pg::migrate::migrate;
 use core_pg::query::scoped_query;
 use core_pg::scope::TenantScope;
 use core_pg::settings::parse_settings;
+use hunt_packs::finding_alerts::Publication;
 use hunt_packs::model::HuntPack;
 use hunt_packs::packs::load_packs;
+use hunt_packs::publish::publish_on;
 use hunt_packs::run::{run_pack, RunError};
 use hunt_packs::schedule::due_runs;
 use hunt_packs::store::{Param, MIGRATIONS, MIGRATION_DEADLINE, MIGRATION_NAMESPACE, STATEMENT_DEADLINE};
 use hunt_packs::tick::{never_stopped, tick, Hooks, TickLimits};
+use hunt_packs::types::PublishFuture;
 use metric_alerts::fetch::{agent_for, load_fetch_settings, read_key};
 use std::io::{stderr, stdout, Write};
 use std::path::Path;
@@ -56,7 +59,7 @@ async fn scenario(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let password: Zeroizing<String> = read_key(&fetch_settings)?;
     let packs: Vec<HuntPack> = load_packs(Path::new(dir))?.into_iter().map(|item| item.pack).collect();
     let settings = parse_settings(&std::fs::read_to_string(pg_file)?, pg_file)?;
-    let client = connect(&settings).await?;
+    let client = std::sync::Arc::new(connect(&settings).await?);
     migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS, MIGRATION_DEADLINE).await?;
     let mut exec = |scope: &TenantScope, sql: &'static str, params: Vec<Param>| execute(&client, scope.clone(), sql, params);
     let remaining = Duration::from_millis(fetch_settings.timeout_ms);
@@ -64,10 +67,16 @@ async fn scenario(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         let seconds = u64::try_from(end).map_err(|_| RunError::Window)?;
         run_pack(&agent, &fetch_settings, &password, pack, tenant, seconds, remaining)
     };
+    let shared = std::sync::Arc::clone(&client);
+    let mut publisher = |publication: Publication| -> PublishFuture {
+        let held = std::sync::Arc::clone(&shared);
+        Box::pin(async move { publish_on(&held, &never_stopped, &publication).await })
+    };
     let mut hooks = Hooks {
         run: &mut runner,
         due: due_runs,
         stopped: &never_stopped,
+        publish: &mut publisher,
     };
     let report = tick(tenants, &packs, now, &TickLimits::default(), &mut exec, &mut hooks).await?;
     let mut out = stdout();

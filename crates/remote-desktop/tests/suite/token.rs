@@ -8,7 +8,7 @@ use data_encoding::BASE64URL_NOPAD;
 use remote_desktop::error::{CodecError, IssueError, TokenError, VerifierError};
 use remote_desktop::model::{Envelope, Role, CLOCK_SKEW_SECONDS, MAX_LIFETIME_SECONDS, MAX_LIVE_TOKENS_CEILING, MAX_SUBJECT_BYTES, MAX_TOKEN_BYTES};
 use remote_desktop::sign::memory_signer;
-use remote_desktop::token::{check_token, issue_token, open_verifier, seal, verify_token};
+use remote_desktop::token::{check_token, issue_token, open_verifier, seal, signed_claims, verify_token};
 
 
 fn refusal_at(setup: &Setup, token: &str, now: u64) -> Result<String, Box<dyn std::error::Error>> {
@@ -304,5 +304,42 @@ fn the_live_token_cap_is_bounded() -> TestResult {
     );
     assert!(open_verifier(engine.clone(), MAX_LIVE_TOKENS_CEILING).is_ok());
     assert!(open_verifier(engine, 1).is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn signed_claims_returns_the_claims_of_a_signed_token_without_burning_it() -> TestResult {
+    let setup = setup()?;
+    let token = token_for(&claims(1))?;
+    let first = signed_claims(&setup.verifier, &token, NOW)?;
+    let second = signed_claims(&setup.verifier, &token, NOW)?;
+    assert_eq!(first, second);
+    assert_eq!(first.role, Role::Viewer);
+    assert!(check_token(&setup.verifier, &token, Role::Viewer, PEER, TENANT, NOW).is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn signed_claims_refuses_every_step_before_the_expectation() -> TestResult {
+    let setup = setup()?;
+    let oversize = "A".repeat(MAX_TOKEN_BYTES + 1);
+    assert!(matches!(signed_claims(&setup.verifier, &oversize, NOW), Err(TokenError::TooLarge)));
+    assert!(matches!(signed_claims(&setup.verifier, "!!", NOW), Err(TokenError::BadEncoding(_))));
+    let forged = token_with(&claims(1), OTHER_SEED)?;
+    assert!(matches!(signed_claims(&setup.verifier, &forged, NOW), Err(TokenError::BadSignature)));
+    let garbage = seal_claims(vec![GARBAGE_BYTE; GARBAGE_LENGTH], RELAY_SEED)?;
+    assert!(matches!(signed_claims(&setup.verifier, &garbage, NOW), Err(TokenError::Malformed(_))));
+    let mut bad_grammar = claims(1);
+    bad_grammar.tenant = "-x".to_owned();
+    assert!(matches!(
+        signed_claims(&setup.verifier, &token_unchecked(&bad_grammar)?, NOW),
+        Err(TokenError::Claims(_))
+    ));
+    let mut other = claims(1);
+    other.key_id = "relay-2".to_owned();
+    let mismatched = seal_claims(postcard::to_stdvec(&other)?, RELAY_SEED)?;
+    assert!(matches!(signed_claims(&setup.verifier, &mismatched, NOW), Err(TokenError::KeyIdMismatch)));
     Ok(())
 }

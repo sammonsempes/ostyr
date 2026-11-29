@@ -13,6 +13,9 @@ pub const CURSOR_MAX_BYTES: u64 = 32;
 pub const MAX_FORWARD_BATCH_RECORDS: usize = 1000;
 
 
+pub const MAX_PASS_BATCHES: usize = 16;
+
+
 pub const MAX_AGENT_SPOOL_BYTES: u64 = 64 * 1024 * 1024;
 
 

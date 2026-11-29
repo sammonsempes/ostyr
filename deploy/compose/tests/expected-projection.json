@@ -72,6 +72,10 @@
       "file": "secrets/clickhouse_users",
       "name": "ostyr_clickhouse_users"
     },
+    "detection_pg_password": {
+      "file": "secrets/detection_pg_password",
+      "name": "ostyr_detection_pg_password"
+    },
     "gateway_tls_cert": {
       "file": "secrets/gateway_tls.crt",
       "name": "ostyr_gateway_tls_cert"
@@ -91,6 +95,10 @@
     "nats_conf": {
       "file": "secrets/nats.conf",
       "name": "ostyr_nats_conf"
+    },
+    "nats_detection_password": {
+      "file": "secrets/nats_detection_password",
+      "name": "ostyr_nats_detection_password"
     },
     "nats_gateway_password": {
       "file": "secrets/nats_gateway_password",
@@ -266,6 +274,68 @@
           "source": "config/clickhouse-config.xml",
           "target": "/etc/clickhouse-server/ostyr-config.xml",
           "type": "bind"
+        }
+      ]
+    },
+    "detection": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/usr/local/bin/ostyr-detect",
+        "/etc/ostyr/detection.yaml"
+      ],
+      "depends_on": {
+        "nats": {
+          "condition": "service_started",
+          "required": true
+        },
+        "postgres": {
+          "condition": "service_healthy",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "image": "ostyr-platform:local",
+      "networks": {
+        "default": null
+      },
+      "pull_policy": "never",
+      "read_only": true,
+      "restart": "unless-stopped",
+      "secrets": [
+        {
+          "source": "pg_ca",
+          "target": "/run/secrets/pg_ca"
+        },
+        {
+          "source": "detection_pg_password",
+          "target": "/run/secrets/detection_pg_password"
+        },
+        {
+          "source": "nats_detection_password",
+          "target": "/run/secrets/nats_detection_password"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "user": "65526:65526",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config",
+          "target": "/etc/ostyr",
+          "type": "bind"
+        },
+        {
+          "source": "detectionstate",
+          "target": "/var/lib/ostyr-detection",
+          "type": "volume",
+          "volume": {}
         }
       ]
     },
@@ -940,6 +1010,9 @@
     },
     "chdata": {
       "name": "ostyr_chdata"
+    },
+    "detectionstate": {
+      "name": "ostyr_detectionstate"
     },
     "gatewaystate": {
       "name": "ostyr_gatewaystate"

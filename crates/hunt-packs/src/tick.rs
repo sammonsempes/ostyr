@@ -1,10 +1,12 @@
 use crate::error::shown_id;
+use crate::finding_alerts::{Publication, Target, MICROS_PER_SECOND};
 use crate::model::{HuntPack, Source};
+use crate::publish::{PublishError, Stage};
 use crate::run::HuntOutcome;
 use crate::schedule::{RunWindow, ScheduleError};
 use crate::stat_model::finding_of;
-use crate::store::{is_permanent, last_done, record_done, record_finding, refusal_reason, Param, StateError};
-use crate::types::{DueFn, RunFn, StoppedFn};
+use crate::store::{last_done, record_done, Param, StateError};
+use crate::types::{DueFn, PublishFn, RunFn, StoppedFn};
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_scope, TenantScope};
 use std::future::Future;
@@ -57,6 +59,7 @@ pub struct Hooks<'run> {
     pub run: &'run mut RunFn<'run>,
     pub due: DueFn,
     pub stopped: &'run StoppedFn<'run>,
+    pub publish: &'run mut PublishFn<'run>,
 }
 
 
@@ -85,6 +88,8 @@ pub enum PackStatus {
     RunFailed(String),
     StoreFailed(String),
     FindingStoreFailed(String),
+    AlertStoreFailed(String),
+    AlertsStoreDown,
     ScheduleFailed(String),
     Stopped,
 }
@@ -104,6 +109,8 @@ pub struct PackReport {
     pub runs: Vec<RunRecord>,
     pub last_end: Option<i64>,
     pub findings_refused: usize,
+    pub alerts_inserted: usize,
+    pub alerts_refused: usize,
     pub status: PackStatus,
 }
 
@@ -117,6 +124,10 @@ pub struct TickReport {
     pub findings_failed: usize,
     pub findings_refused: usize,
     pub stores_failed: usize,
+    pub alerts_inserted: usize,
+    pub alerts_refused: usize,
+    pub alerts_failed: usize,
+    pub alerts_skipped: usize,
     pub stopped: usize,
 }
 
@@ -176,114 +187,202 @@ where
 }
 
 
-fn finding_failure(tenant: &str, pack_id: &str, error: &StateError) -> PackStatus {
-    let id = shown_id(pack_id);
-    let text = error.to_string();
-    warn!("hunt finding store failed: tenant {tenant} pack {id}: {text}");
-    PackStatus::FindingStoreFailed(text)
-}
-
-
-fn finding_refusal(tenant: &str, finding_id: &str, error: &StateError) {
+fn finding_refusal(tenant: &str, finding_id: &str, reason: &str) {
     let id = shown_id(finding_id);
-    let reason = refusal_reason(error);
     warn!("hunt finding refused for good, window recorded without it: tenant {tenant} finding {id}: {reason}");
 }
 
 
-/// What `persist` stored: the run end now held, and whether a finding was refused for good and dropped.
-pub struct Persisted {
-    pub stored: i64,
-    pub refused: bool,
+/// The one `warn!` of a failed publish and the status it gives: a database failure of the alert step also stops every later alert write of the tick.
+pub fn publish_failure(tenant: &str, pack_id: &str, error: &PublishError, alerts_down: &mut bool) -> PackStatus {
+    let id = shown_id(pack_id);
+    let text = error.reason.clone();
+    match error.stage {
+        Stage::Stopped => PackStatus::Stopped,
+        Stage::Finding => {
+            warn!("hunt finding store failed: tenant {tenant} pack {id}: {text}");
+            PackStatus::FindingStoreFailed(text)
+        }
+        Stage::Alerts => {
+            *alerts_down = true;
+            warn!("hunt alert store failed, no more alerts this tick: tenant {tenant} pack {id}: {text}");
+            PackStatus::AlertStoreFailed(text)
+        }
+        Stage::Begin | Stage::Done | Stage::Commit => {
+            warn!("hunt store failed: tenant {tenant} pack {id}: {text}");
+            PackStatus::StoreFailed(text)
+        }
+    }
 }
 
 
-/// Finding first, then state: a transient failure re-runs the window; a permanent refusal is logged and the window recorded without it.
+/// What `persist` stored: the run end now held, whether a finding was refused for good, and the alerts written.
+pub struct Persisted {
+    pub stored: i64,
+    pub refused: bool,
+    pub alerts_inserted: usize,
+    pub alerts_refused: usize,
+}
+
+
+/// The finding as one publication; the clock must fit microseconds since the epoch.
+pub fn publication_of(tenant: &str, pack: &HuntPack, window: &RunWindow, outcome: &HuntOutcome, now: i64) -> Result<Publication, PackStatus> {
+    let (finding_id, matches, baseline) = finding_of(pack, outcome);
+    let now_micros = u64::try_from(now)
+        .ok()
+        .and_then(|seconds| seconds.checked_mul(MICROS_PER_SECOND))
+        .ok_or_else(|| PackStatus::StoreFailed("the clock does not fit the alert time".to_owned()))?;
+    let target = match (&outcome.bound, &outcome.entities) {
+        (Some(_), _) => Target::Bound,
+        (None, Some(found)) => Target::Entities(found.kind),
+        (None, None) => Target::Plain,
+    };
+    let names = outcome.entities.iter().flat_map(|found| found.names.iter().cloned()).collect();
+    Ok(Publication {
+        tenant: tenant.to_owned(),
+        pack_id: pack.id.clone(),
+        finding_id,
+        window: *window,
+        matches,
+        baseline,
+        target,
+        names,
+        now_micros,
+    })
+}
+
+
+/// A window without a finding records its end; a finding goes through `publish` (finding, alerts, run state in one transaction), a transient failure re-runs the window, a permanent refusal of the finding is logged and the window recorded without it.
 pub async fn persist<Executor, Pending>(
     exec: &mut Executor,
-    tenant: &str,
-    pack: &HuntPack,
-    window: &RunWindow,
+    scope: &PersistScope<'_>,
     outcome: &HuntOutcome,
-    stopped: &StoppedFn<'_>,
+    publish: &mut PublishFn<'_>,
+    alerts_down: &mut bool,
 ) -> Result<Persisted, PackStatus>
 where
     Executor: FnMut(&TenantScope, &'static str, Vec<Param>) -> Pending,
     Pending: Future<Output = Result<Vec<i64>, PgError>>,
 {
-    let refused = if outcome.finding {
-        stopped().not().then_some(()).ok_or(PackStatus::Stopped)?;
-        let (finding_id, matches, baseline) = finding_of(pack, outcome);
-        match record_finding(exec, tenant, &finding_id, window, matches, baseline).await {
-            Ok(_) => false,
-            Err(error) if is_permanent(&error) => {
-                finding_refusal(tenant, &finding_id, &error);
-                true
-            }
-            Err(error) => Err(finding_failure(tenant, &pack.id, &error))?,
-        }
-    } else {
-        false
-    };
+    let PersistScope {
+        tenant,
+        pack,
+        window,
+        now,
+        stopped,
+    } = scope;
     stopped().not().then_some(()).ok_or(PackStatus::Stopped)?;
-    let stored = record_done(exec, tenant, &pack.id, window.end)
-        .await
-        .map_err(|error| store_failure(tenant, &pack.id, &error))?;
-    Ok(Persisted { stored, refused })
+    if outcome.finding {
+        (*alerts_down).not().then_some(()).ok_or(PackStatus::AlertsStoreDown)?;
+        let publication = publication_of(tenant, pack, window, outcome, *now)?;
+        let finding_id = publication.finding_id.clone();
+        let published = publish(publication)
+            .await
+            .map_err(|error| publish_failure(tenant, &pack.id, &error, alerts_down))?;
+        if let Some(reason) = published.refusal {
+            finding_refusal(tenant, &finding_id, reason);
+        }
+        Ok(Persisted {
+            stored: published.stored,
+            refused: published.refusal.is_some(),
+            alerts_inserted: published.inserted,
+            alerts_refused: published.alerts_refused,
+        })
+    } else {
+        let stored = record_done(exec, tenant, &pack.id, window.end)
+            .await
+            .map_err(|error| store_failure(tenant, &pack.id, &error))?;
+        Ok(Persisted {
+            stored,
+            refused: false,
+            alerts_inserted: 0,
+            alerts_refused: 0,
+        })
+    }
 }
 
 
-/// One window: refuse an end after `now`, run, store the finding if any, then record; a failed run or finding records nothing.
+/// The keys of one window's persist.
+pub struct PersistScope<'scope> {
+    pub tenant: &'scope str,
+    pub pack: &'scope HuntPack,
+    pub window: &'scope RunWindow,
+    pub now: i64,
+    pub stopped: &'scope StoppedFn<'scope>,
+}
+
+
+/// One window: refuse an end after `now`, run, then `persist` (a finding goes through the publish transaction); a failed run or store records nothing.
 pub async fn run_window<Executor, Pending>(
     exec: &mut Executor,
     report: &mut PackReport,
     pack: &HuntPack,
     window: &RunWindow,
     now: i64,
-    run: &mut RunFn<'_>,
-    stopped: &StoppedFn<'_>,
+    hooks: &mut Hooks<'_>,
+    alerts_down: &mut bool,
 ) where
     Executor: FnMut(&TenantScope, &'static str, Vec<Param>) -> Pending,
     Pending: Future<Output = Result<Vec<i64>, PgError>>,
 {
+    let stopped = hooks.stopped;
     if stopped() {
         report.status = PackStatus::Stopped;
     } else if window.end > now {
         report.status = PackStatus::FutureEnd;
     } else {
         report.attempted += 1;
-        match run(pack, &report.tenant, window.end) {
-            Ok(outcome) => match persist(exec, &report.tenant, pack, window, &outcome, stopped).await {
-                Ok(persisted) => {
-                    report.runs.push(RunRecord {
-                        end: window.end,
-                        finding: outcome.finding,
-                    });
-                    report.findings_refused += usize::from(persisted.refused);
-                    report.last_end = Some(persisted.stored);
+        match (hooks.run)(pack, &report.tenant, window.end) {
+            Ok(outcome) => {
+                let scope = PersistScope {
+                    tenant: &report.tenant,
+                    pack,
+                    window,
+                    now,
+                    stopped,
+                };
+                match persist(exec, &scope, &outcome, &mut *hooks.publish, alerts_down).await {
+                    Ok(persisted) => {
+                        report.runs.push(RunRecord {
+                            end: window.end,
+                            finding: outcome.finding,
+                        });
+                        report.findings_refused += usize::from(persisted.refused);
+                        report.alerts_inserted += persisted.alerts_inserted;
+                        report.alerts_refused += persisted.alerts_refused;
+                        report.last_end = Some(persisted.stored);
+                    }
+                    Err(status) => report.status = status,
                 }
-                Err(status) => report.status = status,
-            },
+            }
             Err(error) => report.status = PackStatus::RunFailed(error.to_string()),
         }
     }
 }
 
 
-/// One pack for one tenant with `budget` runs left in the tick; the windows run oldest first and the first failure stops the pack.
+/// The clock, the limits and the runs left in the tick, as one pack sees them.
+pub struct Slice<'slice> {
+    pub now: i64,
+    pub limits: &'slice TickLimits,
+    pub budget: usize,
+}
+
+
+/// One pack for one tenant with `slice.budget` runs left in the tick; the windows run oldest first and the first failure stops the pack.
 pub async fn tick_pack<Executor, Pending>(
     exec: &mut Executor,
     tenant: &str,
     pack: &HuntPack,
-    now: i64,
-    limits: &TickLimits,
-    budget: usize,
+    slice: &Slice<'_>,
     hooks: &mut Hooks<'_>,
+    alerts_down: &mut bool,
 ) -> PackReport
 where
     Executor: FnMut(&TenantScope, &'static str, Vec<Param>) -> Pending,
     Pending: Future<Output = Result<Vec<i64>, PgError>>,
 {
+    let Slice { now, limits, budget } = *slice;
     let mut report = PackReport {
         tenant: tenant.to_owned(),
         pack_id: pack.id.clone(),
@@ -291,6 +390,8 @@ where
         runs: Vec::new(),
         last_end: None,
         findings_refused: 0,
+        alerts_inserted: 0,
+        alerts_refused: 0,
         status: PackStatus::Done,
     };
     if (hooks.stopped)() {
@@ -305,7 +406,7 @@ where
                 }
                 for window in windows.iter().take(budget) {
                     if matches!(report.status, PackStatus::Done | PackStatus::Deferred) {
-                        run_window(exec, &mut report, pack, window, now, &mut *hooks.run, hooks.stopped).await;
+                        run_window(exec, &mut report, pack, window, now, &mut *hooks, alerts_down).await;
                     }
                 }
             }
@@ -342,15 +443,24 @@ where
         ..TickReport::default()
     };
     let mut budget = limits.max_runs_per_tick;
+    let mut alerts_down = false;
     for tenant in valid {
         for pack in &ordered {
             if pack.source == Source::Clickhouse {
-                let entry = tick_pack(exec, tenant, pack, now, limits, budget, &mut *hooks).await;
+                let slice = Slice { now, limits, budget };
+                let entry = tick_pack(exec, tenant, pack, &slice, &mut *hooks, &mut alerts_down).await;
                 budget = budget.saturating_sub(entry.attempted);
                 report.deferred += usize::from(entry.status == PackStatus::Deferred);
                 report.findings_refused += entry.findings_refused;
                 report.findings_failed += usize::from(matches!(entry.status, PackStatus::FindingStoreFailed(_)));
-                report.stores_failed += usize::from(matches!(entry.status, PackStatus::FindingStoreFailed(_) | PackStatus::StoreFailed(_)));
+                report.stores_failed += usize::from(matches!(
+                    entry.status,
+                    PackStatus::FindingStoreFailed(_) | PackStatus::StoreFailed(_) | PackStatus::AlertStoreFailed(_)
+                ));
+                report.alerts_inserted += entry.alerts_inserted;
+                report.alerts_refused += entry.alerts_refused;
+                report.alerts_failed += usize::from(matches!(entry.status, PackStatus::AlertStoreFailed(_)));
+                report.alerts_skipped += usize::from(entry.status == PackStatus::AlertsStoreDown);
                 report.stopped += usize::from(entry.status == PackStatus::Stopped);
                 report.packs.push(entry);
             } else {
@@ -362,5 +472,7 @@ where
     let runs: usize = report.packs.iter().map(|entry| entry.runs.len()).sum();
     let (failed, refusals, stopped) = (report.stores_failed, report.findings_refused, report.stopped);
     info!("hunt tick: {seen} packs, {runs} runs, {late} deferred, {osq} skipped, {failed} store failed, {refusals} refused, {stopped} stopped");
+    let (written, skipped_alerts, down, store_down) = (report.alerts_inserted, report.alerts_refused, report.alerts_failed, report.alerts_skipped);
+    info!("hunt alerts: {written} written, {skipped_alerts} refused, {down} store failed, {store_down} skipped (alerts_store_down)");
     Ok(report)
 }
