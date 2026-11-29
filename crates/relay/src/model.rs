@@ -1,5 +1,5 @@
 use crate::settings::deserialize_address;
-use crate::types::{BoxRead, BoxWrite, ConnectFn};
+use crate::types::{BoxRead, BoxWrite, ConnectFn, SpoolFn, WallFn};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io;
@@ -115,13 +115,38 @@ pub const DEBOUNCE_MILLIS: u64 = 300;
 pub const MODULE: &str = "relay";
 
 
+pub const MAX_RELAY_NAME_BYTES: usize = 63;
+
+
+pub const SPOOL_FILE: &str = "samples.jsonl";
+
+
+pub const SPOOL_TMP_FILE: &str = "samples.jsonl.new";
+
+
+/// The most bytes one row line takes: the longest series, a 63-byte relay name and two 20-digit numbers make 251.
+pub const MAX_ROW_BYTES: usize = 256;
+
+
+/// The windows a rotation carries over: the reader's 15-minute bound plus one (`spool.rs` `BACKFILL_WINDOWS` in metrics-ingest names the same number).
+pub const BACKFILL_WINDOWS: usize = 16;
+
+
+/// The bound of the spool file: `BACKFILL_WINDOWS + 1` windows of the largest rows fit (a static assertion in `samples.rs`); past it the file is rotated.
+pub const MAX_SPOOL_FILE_BYTES: u64 = 65_536;
+
+
+/// The sample timestamp is the wall clock cut down to the start of its minute.
+pub const WINDOW_NANOS: u64 = 60_000_000_000;
+
+
 pub const SETTINGS_SECTION: &str = "relay";
 
 
 pub const SETTINGS_FILE_CLASS: &str = "settings file";
 
 
-pub const ALLOWED_PUNCTUATION: &[u8] = b" \n._:[]-\"'";
+pub const ALLOWED_PUNCTUATION: &[u8] = b" \n._:[]-\"'/";
 
 
 pub const DECLARED_KEYS: [&str; 9] = [
@@ -154,6 +179,10 @@ pub struct RelaySettings {
     pub idle_seconds: u64,
     #[serde(default = "default_max_lifetime_seconds")]
     pub max_lifetime_seconds: u64,
+    #[serde(default)]
+    pub spool_dir: Option<std::path::PathBuf>,
+    #[serde(default)]
+    pub relay_name: Option<String>,
 }
 
 
@@ -285,7 +314,16 @@ pub struct Summary {
 }
 
 
+/// Where a window's samples go: the injected wall clock and spool writer, and the windows lost to a failed write since the last good one.
+pub struct Sampling {
+    pub wall: WallFn,
+    pub spool: SpoolFn,
+    pub skipped: AtomicU64,
+}
+
+
 pub struct Server {
+    pub sampling: Sampling,
     pub engine: Arc<core_config::reload::ReloadEngine<RelaySettings>>,
     pub admission: Arc<Admission>,
     pub counters: Counters,
