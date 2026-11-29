@@ -2,6 +2,9 @@ use std::error::Error;
 use sys_windows::types::{Sha256Digest, SignerChain};
 
 
+pub type ConfigChange = Box<dyn Fn(&mut sys_windows::types::ConfigReadback)>;
+
+
 pub type TestResult = Result<(), Box<dyn Error>>;
 
 

@@ -450,3 +450,159 @@ pub type Sha256Digest = [u8; SHA256_BYTES];
 
 
 pub type VersionParts = [u16; VERSION_PART_COUNT];
+
+
+/// The body of a service: it gets the control and returns its exit code (0 is a clean stop).
+#[cfg(windows)]
+pub type ServiceBody = fn(ServiceControl) -> u32;
+
+
+/// A running stop-pending heartbeat: dropping `done` ends it, `thread` is joined by the dispatcher.
+#[derive(Debug)]
+pub struct Heartbeat {
+    pub done: std::sync::mpsc::Sender<()>,
+    pub thread: std::thread::JoinHandle<()>,
+}
+
+
+/// The mutable status of the service: the status handle value (0 before registration), phase, checkpoint and heartbeat.
+#[derive(Debug)]
+pub struct StatusState {
+    pub handle: usize,
+    pub phase: ServicePhase,
+    pub checkpoint: u32,
+    pub heartbeat: Option<Heartbeat>,
+}
+
+
+/// What the control handler and the body share: the stop channel and the status under one mutex.
+#[derive(Debug)]
+pub struct ServiceShared {
+    pub stops: std::sync::mpsc::SyncSender<StopReason>,
+    pub state: std::sync::Mutex<StatusState>,
+}
+
+
+#[cfg(windows)]
+#[doc = "What a service body gets: the stop requests and, privately, the status reports (`report_running`, `report_stopping`). No handle crosses the API.\n\n```compile_fail,E0616\nfn shared(control: &sys_windows::types::ServiceControl) {\n    let _ = &control.shared;\n}\n```\n"]
+#[derive(Debug)]
+pub struct ServiceControl {
+    pub stops: std::sync::mpsc::Receiver<StopReason>,
+    pub(crate) shared: std::sync::Arc<ServiceShared>,
+}
+
+
+/// A directory created or reused with the protected DACL: its path and the judged, open handle (held so it cannot be swapped).
+#[derive(Debug)]
+pub struct ProtectedDir {
+    pub path: PathBuf,
+    pub handle: std::fs::File,
+}
+
+
+/// Why the Service Control Manager asked the service to end.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StopReason {
+    Stop,
+    Shutdown,
+}
+
+
+/// What the handler does with a control code: ask for an end, re-report the status, or refuse the code.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ControlAnswer {
+    Request(StopReason),
+    Interrogate,
+    Unsupported,
+}
+
+
+/// The phase of the service as the status reports it; `Stopped` carries the exit code of the body.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServicePhase {
+    Starting,
+    Running,
+    Stopping,
+    Stopped(u32),
+}
+
+
+/// The fields of one `SERVICE_STATUS` report.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StatusFields {
+    pub state: u32,
+    pub accepted: u32,
+    pub checkpoint: u32,
+    pub wait_hint: u32,
+    pub exit_code: u32,
+    pub specific_code: u32,
+}
+
+
+/// What the installer registers: the service name, the absolute `.exe` and its arguments (absolute paths: the state directory, the spool).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceSpec {
+    pub name: String,
+    pub executable: String,
+    pub arguments: Vec<String>,
+}
+
+
+/// The failure actions of a service: reset period, each action as (type, delay in milliseconds) and the non-crash flag.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FailureReadback {
+    pub reset_seconds: u32,
+    pub actions: Vec<(u32, u32)>,
+    pub on_non_crash: bool,
+}
+
+
+/// The configuration of a service as read back (or expected), field by field.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigReadback {
+    pub service_type: u32,
+    pub start_type: u32,
+    pub error_control: u32,
+    pub binary_path: String,
+    pub load_order_group: String,
+    pub has_dependencies: bool,
+    pub account: String,
+    pub delayed_auto_start: bool,
+    pub sid_type: u32,
+    pub failure: FailureReadback,
+}
+
+
+#[derive(Debug, Error)]
+pub enum ServiceError {
+    #[error("the process was not started by the Service Control Manager")]
+    NotUnderScm,
+    #[error("the service dispatcher was already started in this process")]
+    AlreadyStarted,
+    #[error("service name is empty, longer than {max_chars} characters, starts with '-' or leaves [A-Za-z0-9._-]")]
+    BadName { max_chars: usize },
+    #[error("{field} {path:?} is refused: {reason}")]
+    BadPath { field: String, path: String, reason: &'static str },
+    #[error("the image path is refused")]
+    ImagePath(#[from] ConsoleError),
+    #[error("administrator rights are required")]
+    NotElevated,
+    #[error("the service is already installed")]
+    AlreadyInstalled,
+    #[error("the existing directory {path} is refused: {reason}")]
+    ExistingRefused { path: String, reason: String },
+    #[error("the parent of {path} does not exist")]
+    ParentMissing { path: String },
+    #[error("the executable {path} is refused: {reason}")]
+    BinaryRefused { path: String, reason: String },
+    #[error("service query answer is malformed: {what}")]
+    Malformed { what: &'static str },
+    #[error("the service {field} differs from what was registered")]
+    Mismatch { field: String },
+    #[error(transparent)]
+    Judge(#[from] DirAclError),
+    #[error("{operation} failed with code {code:#010x}")]
+    Windows { operation: &'static str, code: u32 },
+    #[error("{operation} failed: {kind:?}")]
+    Io { operation: &'static str, kind: std::io::ErrorKind },
+}
