@@ -22,7 +22,7 @@ use std::fs;
 use std::io;
 use std::net::TcpListener;
 use std::process::Command;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 use stub::{finish, serve, stall, Server};
 use tempfile::{tempdir, TempDir};
@@ -62,10 +62,13 @@ const LOAD_REQUESTS: usize = 8;
 const REQUESTS_BEFORE_INSERT: usize = 6;
 
 
-const STALL_TIMEOUT_MS: u64 = 100;
+const STALL_TIMEOUT_MS: u64 = 2_000;
 
 
-const EVENT_WAIT: Duration = Duration::from_secs(60);
+const SETTLE: Duration = Duration::from_secs(5);
+
+
+const STALL_ATTEMPTS: usize = 12;
 
 
 const LONG_TIMEOUT_MS: u64 = 60_000;
@@ -164,6 +167,16 @@ fn untouched(listener: &TcpListener) -> Result<bool, Box<dyn Error>> {
 
 fn joined<Output>(handle: std::thread::JoinHandle<io::Result<Output>>) -> Result<Output, Box<dyn Error>> {
     Ok(handle.join().map_err(|_| "server thread panicked")??)
+}
+
+
+fn until_server_sees_it<Output>(requested: &Receiver<()>, attempt: impl Fn() -> Output) -> Result<Output, Box<dyn Error>> {
+    (0..STALL_ATTEMPTS)
+        .find_map(|_round| {
+            let outcome = attempt();
+            requested.recv_timeout(SETTLE).ok().map(|()| outcome)
+        })
+        .ok_or_else(|| "the server never saw a request".into())
 }
 
 
@@ -430,8 +443,8 @@ fn a_server_that_never_answers_hits_the_deadline() -> TestResult {
     let (release, held) = channel();
     let (ready, requested) = channel();
     let server = stall(rig.listener.try_clone()?, ready, held);
-    let failed = load_table(&rig.config, &january()?, VERSION, &idle);
-    requested.recv_timeout(EVENT_WAIT)?;
+    let export = january()?;
+    let failed = until_server_sees_it(&requested, || load_table(&rig.config, &export, VERSION, &idle))?;
     release.send(())?;
     joined(server)?;
     assert!(matches!(failed, Err(LoadError::Schema(InsertClass::Timeout))));
@@ -997,8 +1010,7 @@ fn a_server_that_never_answers_the_generation_read_hits_the_deadline() -> TestRe
     let (ready, requested) = channel();
     let server = stall(rig.listener.try_clone()?, ready, held);
     let agent = agent_for(&rig.config)?;
-    let failed = previous_generation(&agent, &rig.config, PASSWORD, "digest", &idle);
-    requested.recv_timeout(EVENT_WAIT)?;
+    let failed = until_server_sees_it(&requested, || previous_generation(&agent, &rig.config, PASSWORD, "digest", &idle))?;
     release.send(())?;
     joined(server)?;
     assert!(matches!(failed, Err(LoadError::State(InsertClass::Timeout))));

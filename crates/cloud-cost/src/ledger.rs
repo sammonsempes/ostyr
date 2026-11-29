@@ -2,8 +2,8 @@ use crate::fetch_error::LedgerFailure;
 use crate::fetch_model::{ListedObject, SeenOrder, SeenWindow};
 use crate::listing::{listed_bytes, MAX_KEYS_PER_PAGE, MAX_LISTED_BYTES, MAX_LIST_PAGES_PER_ROUND};
 use crate::types::ExecFn;
-use log::warn;
 use serde_json::json;
+use tracing::warn;
 
 
 pub const LEDGER_DDL: &str = "SELECT pg_advisory_xact_lock(hashtext('cloud_cost_ddl')); \
