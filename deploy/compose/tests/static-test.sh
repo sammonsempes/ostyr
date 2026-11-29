@@ -152,6 +152,12 @@ every_command_binary_is_in_the_image() {
     done
 }
 
+build_makes_the_detection_state_private() {
+    grep -qx 'chmod 0700 "\$OUT_DIR/detection-state" "\$OUT_DIR/detection-state/checkpoints"' "$BUILD_FILE" \
+        && grep -qx 'chmod 0600 "\$OUT_DIR/detection-state/.keep" "\$OUT_DIR/detection-state/checkpoints/.keep"' "$BUILD_FILE" \
+        && grep -qx 'COPY --chown=65526:65526 detection-state/ /var/lib/ostyr-detection/' "$DOCKERFILE"
+}
+
 ingest_files_use_only_their_secrets() {
     ! grep -h -o '/run/secrets/[a-z_.]*' "$CONFIG_DIR/siem-ingest.yaml" | grep -v -x -e /run/secrets/pg_ca -e /run/secrets/clickhouse_ingest_password -e /run/secrets/nats_siem_password \
         && ! grep -h -o '/run/secrets/[a-z_.]*' "$CONFIG_DIR/metrics-ingest.yaml" | grep -v -x -e /run/secrets/pg_ca -e /run/secrets/clickhouse_metrics_password -e /run/secrets/nats_metrics_password \
@@ -834,6 +840,7 @@ expect "the detection settings file names its own NATS user, durable and the pos
 expect "the detection mapping is a byte copy of the ECS mapping and the rules hold the correlation" detection_mapping_is_the_ecs_mapping
 expect "init.sh hands the detection secrets to 65526 and copies the service password" init_makes_the_detection_secrets
 expect "every binary a compose command starts is in the image COPY line and both build lists" every_command_binary_is_in_the_image
+expect "build.sh makes the detection state directories 0700 and their files 0600 whatever the umask" build_makes_the_detection_state_private
 expect "the ingest settings files name only their own secrets and state directory" ingest_files_use_only_their_secrets
 expect "the ingest settings files name their own ClickHouse and NATS users" ingest_files_use_their_own_clickhouse_user
 expect "the NATS consumer accounts are scoped to one durable each and have no create or purge subject" nats_consumer_accounts_are_scoped
