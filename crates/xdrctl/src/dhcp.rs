@@ -2,6 +2,7 @@ use crate::alerts::NONE_MARK;
 use crate::assets::ID_ENCODE_SET;
 use crate::error::CliError;
 use crate::model::{Context, LeaseReply, LeaseRow, Report};
+use crate::paste::paste_name;
 use crate::reports::{fetch, parse_reply, shown, shown_if};
 use percent_encoding::utf8_percent_encode;
 use std::net::IpAddr;
@@ -127,7 +128,7 @@ pub fn lease_row(lease: &LeaseRow) -> String {
             .mac
             .as_deref()
             .map_or_else(|| NONE_MARK.to_owned(), |mac| shown_if(mac, valid_mac, UNUSABLE_MAC)),
-        lease.hostname.as_deref().map_or_else(|| NONE_MARK.to_owned(), shown),
+        paste_name(lease.hostname.as_deref()),
         lease.hostname_refused.to_string(),
         shown(&lease.starts),
         shown(&lease.ends),

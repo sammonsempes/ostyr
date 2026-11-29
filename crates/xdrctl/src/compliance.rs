@@ -2,10 +2,11 @@ use crate::alerts::NONE_MARK;
 use crate::assets::{id_segment, ID_ENCODE_SET};
 use crate::error::CliError;
 use crate::model::{Context, Report, StateAssetReply, StateListReply, StateRow, Verdict};
+use crate::paste::{paste_decode, paste_form};
 use crate::reports::{fetch, parse_reply, shown, shown_if};
 use crate::vulns::{decode_cursor, next_cursor_line};
 use data_encoding::HEXLOWER;
-use percent_encoding::{percent_decode_str, utf8_percent_encode};
+use percent_encoding::utf8_percent_encode;
 
 
 pub const LIST_PATH: &str = "/compliance/state";
@@ -117,7 +118,7 @@ pub const UNUSABLE_BASELINE: &str = "<unusable baseline>";
 /// An asset id printed percent-encoded (shell-inert, pastes back into `compliance show`); one outside the grammar prints a fixed marker.
 pub fn asset_text_id(asset: &str) -> String {
     if valid_asset(asset) {
-        utf8_percent_encode(asset, ID_ENCODE_SET).to_string()
+        paste_form(asset)
     } else {
         UNUSABLE_ID.to_owned()
     }
@@ -126,7 +127,7 @@ pub fn asset_text_id(asset: &str) -> String {
 
 /// Decodes the printed form once; a stray `%` stays literal and fails the asset grammar, as does any decoded byte outside it.
 pub fn decode_asset(argument: &str) -> Result<String, CliError> {
-    let decoded = percent_decode_str(argument).decode_utf8_lossy().into_owned();
+    let decoded = paste_decode(argument, "asset")?;
     if valid_asset(&decoded) {
         Ok(decoded)
     } else {

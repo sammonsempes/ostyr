@@ -8792,7 +8792,6 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
- "unicode-bidi",
  "unicode-general-category",
  "ureq 3.5.1",
  "utoipa",

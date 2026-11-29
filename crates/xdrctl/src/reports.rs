@@ -3,11 +3,15 @@ use crate::cases::format_time;
 use crate::commands::{bad_reply, call_with_session, FIRST_SUCCESS};
 use crate::error::CliError;
 use crate::model::{AttackBodyView, AttackItemView, AttackListReply, Context, GrcBodyView, GrcItemView, GrcListReply, HttpMethod, Report};
+use crate::paste::paste_if;
 use serde::Deserialize;
 use serde_json::Value;
 
 
 pub const FRAMEWORK_MAX_BYTES: usize = 64;
+
+
+pub const UNUSABLE_FRAMEWORK: &str = "<unusable framework>";
 
 
 pub const MAX_LIST_ROWS: usize = 100;
@@ -89,7 +93,7 @@ pub fn truncated_rows(total: usize) -> Option<String> {
 pub fn grc_row(item: &GrcItemView) -> String {
     [
         item.id.to_string(),
-        shown(&item.framework),
+        paste_if(&item.framework, valid_framework, UNUSABLE_FRAMEWORK),
         item.version.to_string(),
         shown(&item.generated),
         item.bytes.to_string(),
@@ -113,7 +117,7 @@ pub fn grc_show_text(id: i64, body: &GrcBodyView) -> String {
     let counts = &body.counts;
     [
         format!("id: {id}"),
-        format!("framework: {}", shown(&body.framework)),
+        format!("framework: {}", paste_if(&body.framework, valid_framework, UNUSABLE_FRAMEWORK)),
         format!("version: {}", body.version),
         format!("generated: {}", shown(&body.generated)),
         format!(

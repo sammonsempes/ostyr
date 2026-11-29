@@ -143,7 +143,7 @@ fn vulns_bad_ids_cursors_and_limits_make_no_request() -> TestResult {
     let overlong_field = format!("5 {} b c d", "a".repeat(OVERLONG_FIELD));
     for cursor in VULN_REFUSED_CURSORS.iter().copied().chain(std::iter::once(overlong_field.as_str())) {
         let outcome = invoke(
-            &offline_args(dir.path(), &["vulns", "list", "--cursor", &xdrctl::vulns::cursor_text(cursor)]),
+            &offline_args(dir.path(), &["vulns", "list", "--cursor", &xdrctl::paste::paste_form(cursor)]),
             "",
             &alerts_stub(&seen, STATUS_OK, LAST_PAGE),
         )?;
@@ -253,7 +253,7 @@ fn vulns_hidden_characters_are_escaped_in_text_and_json() -> TestResult {
     let text = invoke(&offline_args(dir.path(), &["vulns", "list"]), "", &alerts_stub(&seen, STATUS_OK, body))?;
     assert!(text.out.contains("p\\u{1b}[2J\\u{202e}\\u{2066}x\\\\u{202e}"), "{}", text.out);
     assert!(text.out.contains("R\\u{7}\u{5d0}"));
-    assert!(text.out.contains("h\\u{1b}\\u{5d0}\t"));
+    assert!(text.out.contains("<unusable id>\tnpm\t"));
     assert!(text.out.contains("unusable server cursor"));
     assert!(!text.out.contains("next cursor") && !text.out.contains("%1B"));
     assert!(!text.out.contains('\u{1b}') && !text.out.contains('\u{202e}') && !text.out.contains('\u{7}'));
@@ -376,7 +376,7 @@ fn vulns_longest_cursor_prints_within_the_stated_bound() -> TestResult {
     let field = "%".repeat(MAX_FIELD);
     let cursor = format!("4294967295 {field} {field} {field} {field}");
     assert!(xdrctl::vulns::valid_vuln_cursor(&cursor));
-    let printed = xdrctl::vulns::cursor_text(&cursor);
+    let printed = xdrctl::paste::paste_form(&cursor);
     assert!(printed.len() <= MAX_PRINTED_BYTES);
     assert_eq!(xdrctl::vulns::decode_cursor(&printed)?, cursor);
     Ok(())

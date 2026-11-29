@@ -1,6 +1,7 @@
 use crate::alerts::NONE_MARK;
 use crate::error::CliError;
 use crate::model::{CertDetailReply, CertListReply, CertView, Context, Report, SightingView};
+use crate::paste::paste_if;
 use crate::reports::{fetch, parse_reply, shown};
 use crate::vulns::{decode_cursor, next_cursor_line};
 use percent_encoding::utf8_percent_encode;
@@ -19,6 +20,9 @@ pub const MAX_CURSOR_CHARS: usize = 85;
 
 
 pub const CURSOR_SEPARATOR: char = ':';
+
+
+pub const UNUSABLE_FINGERPRINT: &str = "<unusable fingerprint>";
 
 
 pub const MAX_DNS_SHOWN: usize = 10;
@@ -98,7 +102,7 @@ pub fn key_text(cert: &CertView) -> String {
 
 pub fn cert_row(cert: &CertView) -> String {
     [
-        shown(&cert.fingerprint),
+        paste_if(&cert.fingerprint, valid_fingerprint, UNUSABLE_FINGERPRINT),
         shown(&cert.subject),
         shown(&cert.issuer),
         dns_text(&cert.dns_names),
@@ -159,7 +163,7 @@ pub fn show_text(reply: &CertDetailReply) -> String {
             .then(|| "TRUNCATED: the server cut this certificate's sightings".to_owned()),
     ];
     [
-        format!("fingerprint: {}", shown(&cert.fingerprint)),
+        format!("fingerprint: {}", paste_if(&cert.fingerprint, valid_fingerprint, UNUSABLE_FINGERPRINT)),
         format!("subject: {}", shown(&cert.subject)),
         format!("issuer: {}", shown(&cert.issuer)),
         format!("dns names: {}", dns_text(&cert.dns_names)),

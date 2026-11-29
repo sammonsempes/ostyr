@@ -433,7 +433,7 @@ fn hostile_text_is_escaped_in_both_outputs() -> TestResult {
     let long = "x".repeat(OVERSIZE);
     let hostile = format!("{HOSTILE_JSON}{long}");
     let state = static_text(STATE.replace("web01", "web").replace("\"1.1\"", &format!("\"{hostile}\"")));
-    let lease = static_text(LEASE.replace("laptop", &hostile));
+    let lease = static_text(LEASE.replace("commit", &hostile));
     let finding = static_text(FINDING.replace("Public bucket", &hostile));
     let run_text = static_text(RUN.replace("run1", &hostile));
     let cases: [(&[&str], &'static str); CASE_COUNT] = [
@@ -495,7 +495,7 @@ fn every_printed_field_is_escaped_in_text_and_json() -> TestResult {
         cases.push((vec!["compliance", "list"], state_page, format!("/items/0/{field}"), field));
         cases.push((vec!["compliance", "show", "web01"], asset_page, format!("/items/0/{field}"), field));
     }
-    for field in ["hostname", "action", "starts", "ends"] {
+    for field in ["action", "starts", "ends"] {
         cases.push((
             vec!["dhcp", "at", "10.0.0.5", "--at", "5"],
             lease_page,
@@ -556,10 +556,10 @@ fn a_hostile_asset_prints_a_fixed_marker_and_a_valid_one_round_trips() -> TestRe
     let tricky = "host+1:x@y/z~q^r";
     let body = with_field(state_page, "/items/0/asset", tricky)?;
     let (listed, _) = run(&["compliance", "list"], STATUS_OK, body)?;
-    let printed = "host%2B1%3Ax%40y%2Fz~q%5Er";
+    let printed = "host%2B1%3Ax%40y%2Fz%7Eq%5Er";
     assert!(listed.out.contains(&format!("\t{printed}\t")), "{}", listed.out);
     let (_, urls) = run(&["compliance", "show", printed], STATUS_OK, asset_page)?;
-    assert_eq!(urls, vec![url(&format!("/compliance/assets/{printed}"))]);
+    assert_eq!(urls, vec![url("/compliance/assets/host%2B1%3Ax%40y%2Fz~q%5Er")]);
     let (_, raw_urls) = run(&["compliance", "show", tricky], STATUS_OK, asset_page)?;
     assert_eq!(raw_urls, urls);
     for refused in [
