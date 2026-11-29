@@ -35,7 +35,7 @@ pub const SECONDS_PER_DAY: i64 = 86_400;
 pub const MAX_RETRO_ROWS: usize = 10_000;
 
 
-pub const MAX_RETRO_BYTES: u64 = 134_217_728;
+pub const MAX_RETRO_BYTES: u64 = (MAX_RETRO_ROWS as u64 + 1) * MAX_ROW_BYTES;
 
 
 /// Worst case JSON bytes of one character (a control character is written as `\u00XX`).
@@ -498,6 +498,23 @@ pub fn event_of(row: EventRow) -> Result<Option<RetroEvent>, RetroError> {
 }
 
 
+/// One reply line of at most `MAX_ROW_BYTES` (newline excluded); a longer line is `InvalidData`, never held in memory past the cap.
+pub fn read_row_line(reader: &mut dyn BufRead) -> io::Result<Option<String>> {
+    let mut buffer = Vec::new();
+    let read = Read::take(&mut *reader, MAX_ROW_BYTES + 1).read_until(b'\n', &mut buffer)?;
+    let terminated = buffer.last() == Some(&b'\n');
+    if read == 0 {
+        Ok(None)
+    } else if !terminated && read as u64 > MAX_ROW_BYTES {
+        Err(io::Error::from(io::ErrorKind::InvalidData))
+    } else {
+        String::from_utf8(buffer)
+            .map(|text| Some(text.trim_end_matches(['\n', '\r']).to_owned()))
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
+    }
+}
+
+
 /// A line that does not parse is an error (a fixed query with JSON-escaped fields: a bad line is a server abnormality); a bad id is refused alone.
 pub fn absorb(mut found: RetroIds, line: io::Result<String>, cap: usize) -> Result<RetroIds, RetroError> {
     let text = line.map_err(|error| body_failure(&error))?;
@@ -520,10 +537,8 @@ pub fn absorb(mut found: RetroIds, line: io::Result<String>, cap: usize) -> Resu
 /// The body is read through `take(MAX_RETRO_BYTES + 1)`: more bytes, or a cut reply, is an error and nothing is returned.
 pub fn read_ids(reply: RetroReply, cap: usize) -> Result<RetroOutcome, RetroError> {
     let mut reader = BufReader::new(reply.body.take(MAX_RETRO_BYTES + 1));
-    let collected = reader
-        .by_ref()
-        .lines()
-        .try_fold(RetroIds::default(), |found, line| absorb(found, line, cap));
+    let collected =
+        std::iter::from_fn(|| read_row_line(&mut reader).transpose()).try_fold(RetroIds::default(), |found, line| absorb(found, line, cap));
     let over_cap = reader.get_ref().limit() == 0;
     let found = if over_cap {
         Err(RetroError::TooManyBytes(MAX_RETRO_BYTES))

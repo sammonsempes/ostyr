@@ -8,10 +8,10 @@ use alerts::entity::{entity_text, EntityText, ENTITY_CUT_OPEN, MAX_ENTITY_SOURCE
 use alerts::store::INVISIBLE_CHARACTERS;
 use detection::error::RetroError;
 use detection::retro::{
-    absorb, body_failure, check_refusal, entity_of, event_of, fetch_with, hash_expression, hash_part, id_allowed, read_changed, read_ids, refusal,
-    retro_identity, retro_projection, retro_run, retro_statement, run_retro, send_request, validate_retro, window_epochs, EventRow, HashKind,
-    RetroIds, RetroOutcome, RetroQuery, RetroReply, RetroRequest, RetroSettings, HASH_COLUMNS, MAX_RETRO_BYTES, MAX_RETRO_DAYS, MAX_RETRO_ROWS,
-    MAX_ROW_BYTES,
+    absorb, body_failure, check_refusal, entity_of, event_of, fetch_with, hash_expression, hash_part, id_allowed, read_changed, read_ids,
+    read_row_line, refusal, retro_identity, retro_projection, retro_run, retro_statement, run_retro, send_request, validate_retro, window_epochs,
+    EventRow, HashKind, RetroIds, RetroOutcome, RetroQuery, RetroReply, RetroRequest, RetroSettings, HASH_COLUMNS, MAX_RETRO_BYTES, MAX_RETRO_DAYS,
+    MAX_RETRO_ROWS, MAX_ROW_BYTES,
 };
 use sha2::{Digest, Sha256};
 use siem_ingest::error::InsertClass;
@@ -21,7 +21,7 @@ use sigma_sql::mapping::{parse_mapping, FieldMapping};
 use std::cell::RefCell;
 use std::error::Error;
 use std::fs;
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, BufReader, Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread::{spawn, JoinHandle};
 use std::time::Duration;
@@ -70,9 +70,6 @@ const CHUNK: usize = 4096;
 
 
 const MAX_READS: usize = 10_000;
-
-
-const OVER_BYTES: usize = 134_300_000;
 
 
 const HTTP_OK: u16 = 200;
@@ -882,11 +879,47 @@ fn a_line_that_does_not_parse_is_a_run_error() -> TestResult {
 }
 
 
+struct Endless {
+    served: usize,
+}
+
+
+impl Read for Endless {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.served += buffer.len();
+        buffer.fill(b'x');
+        Ok(buffer.len())
+    }
+}
+
+
+#[test]
+fn one_line_over_the_row_cap_is_refused_without_buffering_more_than_the_cap() -> TestResult {
+    let mut endless = Endless { served: 0 };
+    let outcome = read_row_line(&mut BufReader::new(&mut endless));
+    assert!(matches!(outcome, Err(ref error) if error.kind() == io::ErrorKind::InvalidData));
+    assert!((endless.served as u64) < MAX_ROW_BYTES * HALF);
+    let found = read_ids(with_body(Box::new(Endless { served: 0 })), ROWS);
+    assert!(matches!(found, Err(RetroError::MalformedReply)));
+    let mut exact = Cursor::new(format!("{}\n{}", "y".repeat(usize::try_from(MAX_ROW_BYTES)?), "z").into_bytes());
+    assert_eq!(read_row_line(&mut exact)?.map(|text| text.len() as u64), Some(MAX_ROW_BYTES));
+    assert_eq!(read_row_line(&mut exact)?, Some("z".to_owned()));
+    assert_eq!(read_row_line(&mut exact)?, None);
+    let mut crlf = Cursor::new(b"a\r\n".to_vec());
+    assert_eq!(read_row_line(&mut crlf)?, Some("a".to_owned()));
+    let mut over = Cursor::new("y".repeat(usize::try_from(MAX_ROW_BYTES)? + 1).into_bytes());
+    assert!(read_row_line(&mut over).is_err());
+    Ok(())
+}
+
+
 #[test]
 fn a_body_over_the_byte_cap_is_refused_and_a_failing_body_keeps_no_text() -> TestResult {
-    let big = vec![b'x'; OVER_BYTES];
-    assert!(OVER_BYTES as u64 > MAX_RETRO_BYTES);
-    let outcome = read_ids(with_body(Box::new(Cursor::new(big))), ROWS);
+    let row = row_json(1, "e-1", 1, "host-1", "user-1");
+    let padded = format!("{row}{}\n", " ".repeat(usize::try_from(MAX_ROW_BYTES)? - row.len()));
+    let big = padded.repeat(MAX_RETRO_ROWS + 1).into_bytes();
+    assert!(big.len() as u64 > MAX_RETRO_BYTES);
+    let outcome = read_ids(with_body(Box::new(Cursor::new(big))), MAX_RETRO_ROWS);
     assert!(matches!(outcome, Err(RetroError::TooManyBytes(MAX_RETRO_BYTES))));
     let failing = read_ids(with_body(Box::new(Failing)), ROWS).err().ok_or("read")?;
     assert!(matches!(failing, RetroError::Body(io::ErrorKind::ConnectionReset)));
