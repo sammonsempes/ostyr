@@ -29,7 +29,7 @@ const NOW: u64 = 1_790_230_470_084_404_000;
 const EVENT_ROWS: usize = 2;
 
 
-const IGNORED_IDENTITY: u64 = 3;
+const IGNORED_IDENTITY: u64 = 2;
 
 
 const BAD_EVENTS: u64 = 2;
@@ -606,3 +606,31 @@ fn an_unconfirmed_identity_dead_letter_is_not_recorded() -> TestResult {
 
 
 const THREE_FORMS: usize = 3;
+
+
+fn logged_report(claims: u64) -> Result<String, Box<dyn std::error::Error>> {
+    std::sync::LazyLock::force(&ANCHOR);
+    let mut report = ConsumeReport {
+        fetched: 1,
+        ..ConsumeReport::default()
+    };
+    if claims > 0 {
+        report.dropped.insert(DropReason::PayloadIdentityIgnored, claims);
+    }
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let writer = Capture(Arc::clone(&bytes));
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+    tracing::subscriber::with_default(subscriber, || metrics_ingest::consume::log_report(&report));
+    let text = String::from_utf8(held(&bytes).clone())?;
+    Ok(text)
+}
+
+
+#[test]
+fn identity_claims_in_a_cycle_raise_one_warn_with_the_count_only() -> TestResult {
+    let loud = logged_report(IGNORED_IDENTITY)?;
+    assert!(loud.contains("payload identity claims ignored") && loud.contains("claims=2"), "{loud}");
+    let quiet = logged_report(0)?;
+    assert!(!quiet.contains("identity claims"), "{quiet}");
+    Ok(())
+}
