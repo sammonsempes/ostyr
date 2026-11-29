@@ -207,3 +207,22 @@ pub fn setup_with(keys_text: &str, cap: usize) -> Result<Setup, Box<dyn std::err
 pub fn setup() -> Result<Setup, Box<dyn std::error::Error>> {
     setup_with(&valid_keys_text(), SMALL_CAP)
 }
+
+
+#[cfg(unix)]
+const ROUTE_PROBE: &str = "192.0.2.1:9";
+
+
+/// An address of this host that is not loopback: the one the kernel would use to reach a documentation address (no packet is sent).
+#[cfg(unix)]
+pub fn host_ip() -> Result<std::net::IpAddr, io::Error> {
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    probe.connect(ROUTE_PROBE)?;
+    Ok(probe.local_addr()?.ip())
+}
+
+
+#[cfg(unix)]
+pub fn host_socket(port: u16) -> Result<String, io::Error> {
+    Ok(format!("{}:{port}", host_ip()?))
+}

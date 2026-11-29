@@ -1,6 +1,6 @@
 use crate::common::gate::{client, frame_of, wait_until, DEVICE_IP, HANG_GUARD_SECONDS, VIEWER_IP};
 use crate::common::types::TestResult;
-use crate::common::{key_entry, relay_keys_text, replace_file, signing_key, KEY_ID, OTHER_SEED, PEER, RELAY_SEED, TENANT};
+use crate::common::{host_ip, key_entry, relay_keys_text, replace_file, signing_key, KEY_ID, OTHER_SEED, PEER, RELAY_SEED, TENANT};
 use core_config::reload::{current_config, reload, ReloadOutcome};
 use remote_desktop::app::{apply_keys, apply_settings, live_gate, open_runtime, run_runtime, stage_listener, LiveContext, Paths, Runtime};
 use remote_desktop::frame::{decode_request_relay, read_frame_async};
@@ -74,7 +74,7 @@ fn keys_path(dir: &TempDir) -> PathBuf {
 
 
 async fn start_listening(listen: &str) -> Result<Live, Box<dyn std::error::Error>> {
-    let hbbr = TcpListener::bind("127.0.0.1:0").await?;
+    let hbbr = TcpListener::bind((host_ip()?, 0)).await?;
     let dir = tempfile::tempdir()?;
     let now = unix_now();
     fs::write(keys_path(&dir), relay_keys_text(now - DAY, now + DAY, false))?;
@@ -369,7 +369,7 @@ async fn an_agent_keys_file_sharing_a_relay_key_is_refused_and_a_distinct_one_is
 #[tokio::test]
 async fn a_changed_upstream_applies_to_new_pairs_only() -> TestResult {
     let live = start().await?;
-    let second_hbbr = TcpListener::bind("127.0.0.1:0").await?;
+    let second_hbbr = TcpListener::bind((host_ip()?, 0)).await?;
     rewrite_settings(
         &live,
         UNUSED_PORT_TEXT,
@@ -426,7 +426,7 @@ async fn the_relay_key_content_or_path_changing_is_refused_and_the_old_key_kept(
 
 
 async fn free_address() -> Result<SocketAddr, Box<dyn std::error::Error>> {
-    let probe = TcpListener::bind("127.0.0.1:0").await?;
+    let probe = TcpListener::bind((host_ip()?, 0)).await?;
     Ok(probe.local_addr()?)
 }
 

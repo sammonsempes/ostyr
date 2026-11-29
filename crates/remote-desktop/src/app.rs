@@ -95,9 +95,9 @@ pub fn refuse_root(euid: u32) -> Result<(), AppError> {
 }
 
 
-/// An address this host owns: not unspecified or multicast, and a UDP socket can bind it (the kernel refuses an address no interface holds).
+/// An address this host owns: not unspecified, loopback or multicast, and a UDP socket can bind it (the kernel refuses an address no interface holds).
 pub fn is_local_address(address: IpAddr) -> bool {
-    !address.is_unspecified() && !address.is_multicast() && UdpSocket::bind((address, 0)).is_ok()
+    !address.is_unspecified() && !address.to_canonical().is_loopback() && !address.is_multicast() && UdpSocket::bind((address, 0)).is_ok()
 }
 
 
