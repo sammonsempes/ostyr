@@ -45,9 +45,10 @@ readonly NATS_DEAD_SUBJECT='dead.events.*'
 readonly NATS_PULL_THRESHOLD=60s
 readonly NATS_CONSUMERS=(SIEM:siem_ingest:siem-ingest METRICS:metrics_ingest:metrics-ingest DETECTION:detection:detection)
 readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit)
-readonly CLICKHOUSE_USERS=(schema ingest reader metrics)
+readonly CLICKHOUSE_USERS=(schema ingest reader metrics events)
 readonly CLICKHOUSE_SUBNET=172.29.63.0/24
 readonly CLICKHOUSE_DATABASE=ostyr
+readonly EVENTS_TENANT=default
 readonly CURVE=prime256v1
 readonly LOCK_FILE="$SECRETS_DIR/.lock"
 readonly LOCK_WAIT_DEFAULT=30
@@ -162,6 +163,7 @@ is_present() {
 expected_owner() {
     case "$1" in
     api_tls.key | pg_service_password | store.key) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
+    clickhouse_events_password) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
     gateway_tls.key | nats_gateway_password) printf '%s:%s' "$GATEWAY_UID" "$GATEWAY_UID" ;;
     playbooks_pg_password) printf '%s:%s' "$PLAYBOOKS_UID" "$PLAYBOOKS_UID" ;;
     clickhouse_server.key | clickhouse_users) printf '%s:%s' "$CLICKHOUSE_UID" "$CLICKHOUSE_UID" ;;
@@ -179,6 +181,7 @@ expected_mode() {
     case "$1" in
     *.crt) printf '644' ;;
     playbooks_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password | nats_init_password) printf '400' ;;
+    clickhouse_events_password) printf '400' ;;
     *) printf '600' ;;
     esac
 }
@@ -231,7 +234,7 @@ make_random_file() {
             head -c "$KEY_BYTES" /dev/urandom >"$temporary"
         fi
         chown -h "$(expected_owner "$name")" "$temporary"
-        chmod 0600 "$temporary"
+        chmod "$(expected_mode "$name")" "$temporary"
         ln "$temporary" "$SECRETS_DIR/$name"
     fi
     if [[ "$encoding" == base64 ]]; then
@@ -403,13 +406,28 @@ make_clickhouse_users() {
                 <query>GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples</query>
             </grants>
         </metrics>
+        <events>
+            <password_sha256_hex>${hashes[events]}</password_sha256_hex>
+            <networks><ip>$CLICKHOUSE_SUBNET</ip></networks>
+            <profile>reader</profile>
+            <grants>
+                <query>GRANT SELECT ON $CLICKHOUSE_DATABASE.events</query>
+            </grants>
+            <databases>
+                <$CLICKHOUSE_DATABASE>
+                    <events>
+                        <filter>tenant = '$EVENTS_TENANT'</filter>
+                    </events>
+                </$CLICKHOUSE_DATABASE>
+            </databases>
+        </events>
     </users>
 </clickhouse>
 CONF
     if is_present "$SECRETS_DIR/$name"; then
         check_present "$name"
         if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then
-            printf 'error: %s is not the file init.sh renders from the four password files, delete it and run init again\n' "$name" >&2
+            printf 'error: %s is not the file init.sh renders from the five password files, delete it and run init again\n' "$name" >&2
             exit 1
         fi
     else

@@ -6,6 +6,8 @@ mod commands;
 mod commands_site;
 #[cfg(unix)]
 mod commands_unit;
+#[cfg(unix)]
+mod events;
 mod fifo;
 mod fixture;
 mod log_filter;

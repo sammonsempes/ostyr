@@ -637,6 +637,37 @@ fn counting(rows: Reply) -> Handler {
 }
 
 
+fn events_line(dir: &Path) -> Result<String, TestError> {
+    private_file(&dir.join("events.pass"), PG_PASSWORD.as_bytes())?;
+    fs::write(
+        dir.join("events-fetch.yaml"),
+        format!(
+            "url: http://127.0.0.1:1\nuser: events\npassword_file: {}\ndatabase: ostyr\ntimeout_ms: 15000\n",
+            dir.join("events.pass").display()
+        ),
+    )?;
+    Ok(format!("  events.settings_file: {}\n", dir.join("events-fetch.yaml").display()))
+}
+
+
+#[test]
+fn events_without_its_settings_file_names_the_key() -> TestResult {
+    let dir = tempdir()?;
+    let module_file = write_site(dir.path(), CLOSED_PORT, "", "events", "")?;
+    refused_with(&run_to_end(&[&module_file])?, "events.settings_file")
+}
+
+
+#[test]
+fn an_invalid_events_settings_file_fails_the_start_naming_the_file() -> TestResult {
+    let dir = tempdir()?;
+    let extra = events_line(dir.path())?;
+    let module_file = write_site(dir.path(), CLOSED_PORT, "", "events", &extra)?;
+    fs::write(dir.path().join("events-fetch.yaml"), "url: [\n")?;
+    refused_with(&run_to_end(&[&module_file])?, "events-fetch.yaml")
+}
+
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_start_logs_the_legacy_mac_count_when_cmdb_is_served() -> Result<(), TestError> {
     let dir = tempdir()?;
@@ -673,5 +704,88 @@ async fn the_start_without_cmdb_never_counts() -> Result<(), TestError> {
     let module_file = write_site(dir.path(), fake.port, &ca_pem, "alerts", "")?;
     let lines = tokio::task::block_in_place(|| start_lines(&module_file))?;
     assert!(lines.iter().all(|line| !line.contains("cmdb.mac_legacy")), "{lines:?}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_binary_serves_events_and_exits_cleanly_on_the_interrupt() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = events_line(dir.path())?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "alerts,events", &extra)?;
+    tokio::task::block_in_place(|| serve_then_interrupt(&module_file))
+}
+
+
+const RELOAD_POLLS: usize = 200;
+
+
+const RELOAD_POLL: Duration = Duration::from_millis(50);
+
+
+fn audit_holding(audit_log: &Path, marker: &str) -> Result<String, TestError> {
+    let found = (0..RELOAD_POLLS).find_map(|_| match fs::read_to_string(audit_log) {
+        Ok(text) if text.contains(marker) => Some(text),
+        _ => {
+            std::thread::sleep(RELOAD_POLL);
+            None
+        }
+    });
+    Ok(found.ok_or_else(|| format!("the audit log never held {marker}"))?)
+}
+
+
+fn edit_then_reload(module_file: &Path, edit: &dyn Fn() -> TestResult, marker: &str) -> Result<String, TestError> {
+    let mut running = guarded_start(module_file)?;
+    let mut reader = BufReader::new(running.child.stdout.take().ok_or("no stdout")?);
+    address_of(&mut reader)?;
+    edit()?;
+    let status = Command::new("kill").arg("-HUP").arg(running.child.id().to_string()).status()?;
+    assert!(status.success());
+    let audit_log = module_file.parent().ok_or("no parent")?.join("audit.log");
+    audit_holding(&audit_log, marker)
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_tenant_change_is_refused_when_only_events_is_served() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = events_line(dir.path())?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "events", &extra)?;
+    let edit = || {
+        Ok(fs::write(
+            &module_file,
+            fs::read_to_string(&module_file)?.replace("tenant: acme", "tenant: other"),
+        )?)
+    };
+    let audit = tokio::task::block_in_place(|| edit_then_reload(&module_file, &edit, "read at start only"))?;
+    assert!(
+        audit.contains("config.reload") && audit.contains("denied") && audit.contains("tenant"),
+        "{audit}"
+    );
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_of_the_events_settings_file_is_reloaded_and_audited_live() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = events_line(dir.path())?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "events", &extra)?;
+    let settings = dir.path().join("events-fetch.yaml");
+    let edit = || {
+        Ok(fs::write(
+            &settings,
+            fs::read_to_string(&settings)?.replace("timeout_ms: 15000", "timeout_ms: 16000"),
+        )?)
+    };
+    let audit = tokio::task::block_in_place(|| edit_then_reload(&module_file, &edit, "16000"))?;
+    assert!(
+        audit.contains("config.reload") && audit.contains("success") && audit.contains("timeout_ms"),
+        "{audit}"
+    );
     Ok(())
 }

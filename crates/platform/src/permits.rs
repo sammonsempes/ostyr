@@ -22,7 +22,7 @@ pub const SMALL_CAP: usize = 4;
 pub const HUNTS_LATE_CLOSE: usize = 2;
 
 
-/// The traces module holds no PostgreSQL connection: its pool is the decode slots of core-api.
+/// The traces and events modules hold no PostgreSQL connection: their pools are the decode slots of core-api and the ClickHouse reads.
 pub const NO_PG_CAP: usize = 0;
 
 
@@ -48,7 +48,7 @@ pub fn module_cap(module: Module) -> usize {
         | Module::AttackPaths
         | Module::Playbooks => SMALL_CAP,
         Module::Traces => NO_PG_CAP,
-        Module::Commands => SMALL_CAP,
+        Module::Commands | Module::Events => SMALL_CAP,
     }
 }
 
@@ -56,7 +56,7 @@ pub fn module_cap(module: Module) -> usize {
 /// The PostgreSQL connections a module can hold, split from its semaphore size: traces holds none.
 pub fn pg_cap(module: Module) -> usize {
     match module {
-        Module::Traces => NO_PG_CAP,
+        Module::Traces | Module::Events => NO_PG_CAP,
         other => module_cap(other),
     }
 }
@@ -88,6 +88,7 @@ pub fn module_name(module: Module) -> &'static str {
         Module::Playbooks => "playbooks",
         Module::Traces => "traces",
         Module::Commands => "commands",
+        Module::Events => "events",
     }
 }
 
@@ -129,7 +130,7 @@ pub struct RefusalCounter {
 
 /// The status the module answers when its pool is full: its 429, and for risk its fixed 503.
 pub fn refusal_status(module: Module) -> StatusCode {
-    if module == Module::Risk {
+    if module == Module::Risk || module == Module::Events {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::TOO_MANY_REQUESTS

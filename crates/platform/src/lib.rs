@@ -4,6 +4,7 @@ pub mod commands;
 #[cfg(windows)]
 pub mod commands_unsupported;
 pub mod error;
+pub mod events;
 pub mod merge;
 pub mod model;
 pub mod permits;

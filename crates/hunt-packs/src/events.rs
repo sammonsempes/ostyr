@@ -1,6 +1,7 @@
 use crate::run::{check_profile, left_of, send_statement, RunError};
 use core_pg::scope::{tenant_of, tenant_scope};
-use metric_alerts::fetch::{agent_for, load_fetch_settings, read_key, validate_fetch_settings, FetchError, FetchSettings};
+use metric_alerts::fetch::{agent_for, load_fetch_settings, read_key, validate_fetch_settings};
+pub use metric_alerts::fetch::{FetchError, FetchSettings};
 use serde::{Deserialize, Serialize};
 use siem_ingest::clickhouse::{classify_reply, exception_code};
 use siem_ingest::error::InsertClass;
