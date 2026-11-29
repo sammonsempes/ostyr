@@ -3,8 +3,12 @@
 pub mod availability;
 pub mod error;
 pub mod export;
+pub mod figures;
 pub mod model;
 pub mod report;
 pub mod run;
 pub mod schedule;
+pub mod serve;
+pub mod settings;
+pub mod state;
 pub mod types;
