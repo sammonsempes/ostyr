@@ -13,6 +13,7 @@ use agent_linux::error::IsolationError;
 use agent_linux::kill::{production_kill_env, read_self_cgroup_file, KillEnv, INVALID_PID};
 use agent_linux::model::{Endpoint, IsolationSettings, StateDir};
 use agent_linux::nft::run_nft_deadline;
+use agent_linux::reboot::{production_reboot_env, RebootEnv};
 use agent_linux::types::{NftFn, NftFuture};
 use core_audit::log::open_file_log;
 use core_config::types::SharedAuditFn;
@@ -77,6 +78,7 @@ struct Rig {
     audit: Box<SharedAuditFn>,
     restart: Notify,
     kill: KillEnv,
+    reboot: RebootEnv,
 }
 
 
@@ -98,6 +100,10 @@ fn rig(settings_text: &str) -> Result<Rig, Box<dyn std::error::Error>> {
         audit: shared_log_audit(&log),
         restart: Notify::new(),
         kill: production_kill_env(read_self_cgroup_file),
+        reboot: RebootEnv {
+            now: Box::new(|| None),
+            ..production_reboot_env()
+        },
     })
 }
 
@@ -113,6 +119,7 @@ fn env<'a>(rig: &'a Rig, run: NftFn, channel: &'a [SocketAddr]) -> AdminEnv<'a> 
         channel,
         restart: &rig.restart,
         kill: &rig.kill,
+        reboot: &rig.reboot,
     }
 }
 
@@ -238,16 +245,7 @@ fn the_executor_only_queues_and_refuses_what_it_cannot_take() -> TestResult {
     let execute = admin_execute_fn(sender);
     assert_eq!(execute(command(Action::Isolate, FIRST)), Ok(()));
     assert_eq!(receiver.try_recv()?, order(AdminKind::Isolate, FIRST));
-    assert_eq!(
-        execute(command(
-            Action::Reboot {
-                prompt_user: false,
-                deadline: 1
-            },
-            SECOND
-        )),
-        Err(ExecuteRefusal::Invalid)
-    );
+    assert_eq!(execute(command(Action::Uninstall, SECOND)), Err(ExecuteRefusal::Invalid));
     (0..ADMIN_QUEUE).for_each(|_slot| assert_eq!(execute(command(Action::Ping, FIRST)), Ok(())));
     assert_eq!(execute(command(Action::Ping, THIRD)), Err(ExecuteRefusal::Busy));
     drop(receiver);
@@ -778,5 +776,93 @@ fn a_flood_of_kills_is_bounded_by_the_queue_and_the_rest_is_busy() -> TestResult
     assert_eq!(execute(kill_command(1, THIRD)), Err(ExecuteRefusal::Busy));
     drop(receiver);
     assert_eq!(execute(kill_command(PID, THIRD)), Err(ExecuteRefusal::Busy));
+    Ok(())
+}
+
+
+const REBOOT_DEADLINE: u64 = 60;
+
+
+const REBOOT_ISSUED: u64 = 7;
+
+
+fn reboot_command(sequence: u64) -> Command {
+    command(
+        Action::Reboot {
+            prompt_user: true,
+            deadline: REBOOT_DEADLINE,
+        },
+        sequence,
+    )
+}
+
+
+#[test]
+fn a_reboot_becomes_an_order_with_its_issue_time_and_a_name() -> TestResult {
+    let mut issued = reboot_command(FIRST);
+    issued.issued_at = REBOOT_ISSUED;
+    let queued = order_of(&issued).ok_or("order")?;
+    assert_eq!(
+        queued.kind,
+        AdminKind::Reboot {
+            prompt_user: true,
+            deadline: REBOOT_DEADLINE,
+            issued_at: REBOOT_ISSUED
+        }
+    );
+    assert_eq!(kind_name(queued.kind), "reboot");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_worker_settles_a_reboot_and_audits_the_fixed_word() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let env = env(&rig, never_called, &channel);
+    let (sender, receiver) = admin_queue();
+    sender.try_send(order_of(&reboot_command(FIRST)).ok_or("order")?)?;
+    drop(sender);
+    run_admin_worker(receiver, &env, &AtomicBool::new(false)).await;
+    assert_eq!(
+        commands_of(&records(&rig)?),
+        vec![(
+            "command.reboot".to_owned(),
+            "sequence 1".to_owned(),
+            "failed".to_owned(),
+            "clock_invalid".to_owned()
+        )]
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_failing_audit_of_a_reboot_is_logged_and_the_worker_goes_on() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let failing: Box<SharedAuditFn> = Box::new(|_| Err(core_audit::error::AuditError::LogPoisoned));
+    let broken = AdminEnv {
+        audit: &*failing,
+        ..env(&rig, never_called, &channel)
+    };
+    let (sender, receiver) = admin_queue();
+    sender.try_send(order_of(&reboot_command(FIRST)).ok_or("order")?)?;
+    drop(sender);
+    run_admin_worker(receiver, &broken, &AtomicBool::new(false)).await;
+    assert!(records(&rig)?.is_empty());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_reboot_order_is_never_run_as_an_isolation_order() -> TestResult {
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let env = env(&rig, never_called, &channel);
+    let reboot = order_of(&reboot_command(FIRST)).ok_or("order")?;
+    assert!(matches!(run_order(&env, reboot).await, Err(IsolationError::Usage)));
     Ok(())
 }

@@ -15,6 +15,8 @@ mod kill;
 mod metrics;
 mod nft;
 mod osquery;
+#[cfg(target_os = "linux")]
+mod reboot;
 mod run;
 mod sensor;
 mod settings;

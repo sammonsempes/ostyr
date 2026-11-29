@@ -36,6 +36,7 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 
 [dev-dependencies]
+patch-rollout = { path = "../patch-rollout" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 siem-ingest = { path = "../siem-ingest" }
 tempfile = "3"
