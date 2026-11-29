@@ -35,7 +35,8 @@ readonly LAB_UNIT_NAME=ostyr-linux-agent.service
 readonly CONFIG_DIR=/etc/ostyr
 readonly STATE_DIR=/var/lib/ostyr-agent
 readonly UNIT_DIR=/etc/systemd/system
-readonly OTHER_UNIT_DIRS=(/etc/systemd/system /run/systemd/system /lib/systemd/system /usr/lib/systemd/system)
+readonly OTHER_UNIT_DIRS=(/etc/systemd/system /run/systemd/system /lib/systemd/system /usr/lib/systemd/system /usr/local/lib/systemd/system
+    /etc/systemd/system.control /run/systemd/system.control /run/systemd/transient)
 readonly MAX_ENROL_BYTES=1024
 readonly MAX_DNS_BYTES=253
 readonly MAX_OCTET=255
@@ -300,6 +301,7 @@ BUNDLE_COPY=""
 trap 'rm -rf "$COPY" ${BUNDLE_COPY:+"$BUNDLE_COPY"}' EXIT
 chmod 0700 "$COPY"
 cp -a "$SOURCE/." "$COPY/"
+chmod 0700 "$COPY"
 refuse_unsafe_entries "$COPY"
 ! LC_ALL=C grep -qvxE "$SUMS_LINE" "$COPY/SHA256SUMS" || fail "SHA256SUMS holds a line that is not '<64 hex>  <path>'"
 [ "$(sed -E 's/^[0-9a-f]{64}  //' "$COPY/SHA256SUMS" | LC_ALL=C sort)" = "$EXPECTED_SUMS" ] || fail "SHA256SUMS does not name exactly the three installed files"
