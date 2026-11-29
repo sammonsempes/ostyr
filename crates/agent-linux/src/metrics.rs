@@ -1,6 +1,6 @@
 use crate::error::SourceError;
-use crate::hostmetrics::{cpu_busy_ratio, read_sample, stat_mounts};
-use crate::model::{HostSample, MetricsEnv, MetricsMemory, MetricsSettings, MetricsTotals, MountStat, SourceSettings};
+use crate::hostmetrics::{cpu_busy_ratio, read_identity, read_sample, stat_mounts};
+use crate::model::{HostIdentity, HostSample, MetricsEnv, MetricsMemory, MetricsSettings, MetricsTotals, MountStat, SourceSettings};
 use crate::spool::append_within;
 use crate::types::{SharedMetrics, SharedSource};
 use crate::updates::{present, OUTCOME_OK, OUTCOME_SPOOL_FULL, SKIP_EVENT_TOO_LONG};
@@ -10,6 +10,9 @@ use std::time::Duration;
 
 
 pub const DATASET_HOST_METRICS: &str = "ostyr.host_metrics";
+
+
+pub const IDENTITY_REFRESH_SECONDS: u64 = 3_600;
 
 
 /// The CPU busy ratio, only between two samples of the same known boot; `None` on the first round, after a boot change and when the boot id is unknown.
@@ -34,7 +37,7 @@ pub fn per_mount(mounts: &[MountStat], value: fn(&MountStat) -> u64) -> Option<V
 
 
 /// The ECS line of one sample: values that could not be read are absent keys, the mount survey counts always travel with it.
-pub fn metrics_line(sample: &HostSample, ratio: Option<f64>) -> String {
+pub fn metrics_line(sample: &HostSample, identity: &HostIdentity, ratio: Option<f64>) -> String {
     let load = sample.load.as_ref();
     let values: Map<String, Value> = present(vec![
         ("system.cpu.utilization", ratio.map(|value| json!(value))),
@@ -50,7 +53,18 @@ pub fn metrics_line(sample: &HostSample, ratio: Option<f64>) -> String {
         ("system.filesystem.limit", per_mount(&sample.survey.mounts, |mount| mount.total_bytes)),
         ("system.filesystem.free", per_mount(&sample.survey.mounts, |mount| mount.free_bytes)),
     ]);
-    let host = present(vec![("boot_id", sample.boot_id.as_ref().map(|boot| json!(boot)))]);
+    let os = present(vec![
+        ("type", Some(json!("linux"))),
+        ("platform", identity.os_id.as_ref().map(|found| json!(found))),
+        ("name", identity.os_name.as_ref().map(|found| json!(found))),
+        ("version", identity.os_version.as_ref().map(|found| json!(found))),
+    ]);
+    let host = present(vec![
+        ("boot_id", sample.boot_id.as_ref().map(|boot| json!(boot))),
+        ("name", identity.name.as_ref().map(|found| json!(found))),
+        ("hostname", identity.name.as_ref().map(|found| json!(found))),
+        ("os", Some(Value::Object(os))),
+    ]);
     json!({
         "event": {"kind": "metric", "category": ["host"], "type": ["info"], "dataset": DATASET_HOST_METRICS},
         "host": host,
@@ -62,19 +76,36 @@ pub fn metrics_line(sample: &HostSample, ratio: Option<f64>) -> String {
 }
 
 
-/// One round on a blocking thread: read the sample, append its line within the spool bound; the outcome name and what the next round remembers.
+/// The identity to report at monotonic second `now`: read at start, then again at most once per `IDENTITY_REFRESH_SECONDS`.
+pub fn current_identity(env: &MetricsEnv, memory: &MetricsMemory, now: u64) -> (HostIdentity, Option<u64>) {
+    let due = memory
+        .identity_read_at
+        .is_none_or(|read_at| now.saturating_sub(read_at) >= IDENTITY_REFRESH_SECONDS);
+    if due {
+        (read_identity(&env.root, env.read), Some(now))
+    } else {
+        (memory.identity.clone(), memory.identity_read_at)
+    }
+}
+
+
+/// One round on a blocking thread at monotonic second `now`: read the sample, append its line within the spool bound; the outcome name and what the next round remembers.
 pub fn metrics_round(
     env: &MetricsEnv,
     settings: &MetricsSettings,
     source: &SourceSettings,
     memory: &MetricsMemory,
+    now: u64,
 ) -> Result<(&'static str, MetricsMemory), SourceError> {
     let survey = stat_mounts(&settings.mounts, env.stat);
     let sample = read_sample(&env.root, env.read, &survey);
-    let line = metrics_line(&sample, busy_ratio(memory, &sample));
+    let (identity, identity_read_at) = current_identity(env, memory, now);
+    let line = metrics_line(&sample, &identity, busy_ratio(memory, &sample));
     let next = MetricsMemory {
         boot_id: sample.boot_id,
         cpu: sample.cpu,
+        identity,
+        identity_read_at,
     };
     let outcome = if line.len() > env.line_limit {
         SKIP_EVENT_TOO_LONG
@@ -113,7 +144,7 @@ pub async fn run_metrics(
         let started = monotonic();
         let (owned, previous) = (env.clone(), memory.clone());
         let (snapshot, bound) = (settings.clone(), source_settings.clone());
-        let (outcome, next) = tokio::task::spawn_blocking(move || metrics_round(&owned, &snapshot, &bound, &previous))
+        let (outcome, next) = tokio::task::spawn_blocking(move || metrics_round(&owned, &snapshot, &bound, &previous, started))
             .await?
             .inspect_err(|error| tracing::error!(%error, "host metrics not spooled, the agent stops"))?;
         if outcome != OUTCOME_OK {

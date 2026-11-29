@@ -9,6 +9,8 @@ pub enum CapabilityError {
     Io(#[from] io::Error),
     #[error("{} is larger than {} bytes", .0.display(), .1)]
     TooLarge(PathBuf, u64),
+    #[error("{} is not a regular file", .0.display())]
+    NotRegular(PathBuf),
 }
 
 
