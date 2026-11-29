@@ -80,6 +80,12 @@ pub enum PgError {
     MigrationLockWait { namespace: String, version: String, seconds: u64 },
     #[error("migration `{version}` is older than an applied migration")]
     OutOfOrder { version: String },
+    #[error("public.schema_migrations is missing and this role cannot create it")]
+    RecordTableUncreatable,
+    #[error("public.schema_migrations is not an ordinary table owned by the database owner (relkind `{relkind}`)")]
+    ForeignRecordTable { relkind: String },
+    #[error("migration `{version}` of namespace `{namespace}` was refused by the server: this role lacks a privilege it needs")]
+    MigrationDenied { namespace: String, version: String },
 }
 
 

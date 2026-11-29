@@ -1,6 +1,7 @@
 use crate::types::{Handler, Shape};
 use rustls::ServerConfig;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -436,12 +437,31 @@ pub async fn serve_connection(
 pub const ISOLATION_QUERY: &str = "SHOW default_transaction_isolation";
 
 
-/// The real server answers the isolation check of core-pg `migrate`: `read committed`, as the client pins it.
+pub const IDENTITY_QUERY: &str = "SELECT c.relkind::pg_catalog.text, (c.relowner OPERATOR(pg_catalog.=) d.datdba)::pg_catalog.text \
+     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
+     JOIN pg_catalog.pg_database d ON d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database() \
+     WHERE n.nspname OPERATOR(pg_catalog.=) 'public' AND c.relname OPERATOR(pg_catalog.=) 'schema_migrations' LIMIT 2";
+
+
+pub const BOOTSTRAP_MARKER: &str = "CREATE TABLE IF NOT EXISTS public.schema_migrations";
+
+
+/// The real server answers the isolation check of core-pg `migrate` (`read committed`) and the record table identity: absent until the bootstrap statement is seen, then an ordinary table owned by the database owner.
 pub fn with_isolation(inner: Handler) -> Handler {
+    let created = AtomicBool::new(false);
     Arc::new(move |sql| {
         if sql.contains(ISOLATION_QUERY) {
             Reply::Rows(vec![vec!["read committed".to_owned()]])
+        } else if sql == IDENTITY_QUERY {
+            Reply::Rows(if created.load(Ordering::SeqCst) {
+                vec![vec!["r".to_owned(), "true".to_owned()]]
+            } else {
+                Vec::new()
+            })
         } else {
+            if sql.contains(BOOTSTRAP_MARKER) {
+                created.store(true, Ordering::SeqCst);
+            }
             inner(sql)
         }
     })

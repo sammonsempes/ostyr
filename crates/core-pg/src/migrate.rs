@@ -45,6 +45,21 @@ pub const COLUMNS_SQL: &str =
      AND table_name OPERATOR(pg_catalog.=) 'schema_migrations'";
 
 
+pub const IDENTITY_SQL: &str = "SELECT c.relkind::pg_catalog.text, (c.relowner OPERATOR(pg_catalog.=) d.datdba)::pg_catalog.text \
+     FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
+     JOIN pg_catalog.pg_database d ON d.datname OPERATOR(pg_catalog.=) pg_catalog.current_database() \
+     WHERE n.nspname OPERATOR(pg_catalog.=) 'public' AND c.relname OPERATOR(pg_catalog.=) 'schema_migrations' LIMIT 2";
+
+
+pub const ORDINARY_TABLE: &str = "r";
+
+
+pub const OWNED_BY_DATABASE_OWNER: &str = "true";
+
+
+pub const ABSENT_RELKIND: &str = "absent";
+
+
 pub const ISOLATION_SQL: &str = "SHOW default_transaction_isolation";
 
 
@@ -368,6 +383,9 @@ pub fn foreign_progress(before: &[AppliedMigration], latest: &[AppliedMigration]
 }
 
 
+pub const SQLSTATE_INSUFFICIENT_PRIVILEGE: &str = "42501";
+
+
 pub const SQLSTATE_QUERY_CANCELED: &str = "57014";
 
 
@@ -387,8 +405,53 @@ pub fn name_migration_error(error: PgError, namespace: &str, version: &str, limi
             version: version.to_owned(),
             seconds: lock_secs,
         },
+        PgError::Server { code, .. } if code == SQLSTATE_INSUFFICIENT_PRIVILEGE => PgError::MigrationDenied {
+            namespace: namespace.to_owned(),
+            version: version.to_owned(),
+        },
         other => other,
     }
+}
+
+
+/// A missing record table that this role may not create is named; any other error is kept as it is.
+pub fn name_bootstrap_error(error: PgError) -> PgError {
+    match error {
+        PgError::Server { code, .. } if code == SQLSTATE_INSUFFICIENT_PRIVILEGE => PgError::RecordTableUncreatable,
+        other => other,
+    }
+}
+
+
+/// Continues only with exactly one ordinary table owned by the database owner; the refusal names the relkind only.
+pub fn check_identity(rows: &[(String, String)]) -> Result<(), PgError> {
+    match rows {
+        [(kind, owner)] if kind == ORDINARY_TABLE && owner == OWNED_BY_DATABASE_OWNER => Ok(()),
+        [(kind, _)] => Err(PgError::ForeignRecordTable {
+            relkind: kind.chars().filter(char::is_ascii_alphabetic).take(1).collect(),
+        }),
+        _ => Err(PgError::ForeignRecordTable {
+            relkind: ABSENT_RELKIND.to_owned(),
+        }),
+    }
+}
+
+
+pub async fn read_identity(client: &Client, deadline: Duration) -> Result<Vec<(String, String)>, PgError> {
+    let rows = global_query(client, IDENTITY_SQL, deadline).await?;
+    rows.iter().map(|row| Ok((column_text(row, 0)?, column_text(row, 1)?))).collect()
+}
+
+
+/// The bootstrap runs only when the table is absent, so a role that cannot create in `public` starts against an existing table.
+pub async fn ensure_record_table(client: &Client, deadline: Duration) -> Result<(), PgError> {
+    let before = read_identity(client, deadline).await?;
+    if before.is_empty() {
+        execute_script(client, &bootstrap_script(), migration_deadline(deadline))
+            .await
+            .map_err(name_bootstrap_error)?;
+    }
+    check_identity(&read_identity(client, deadline).await?)
 }
 
 
@@ -438,7 +501,7 @@ pub async fn migrate(client: &Client, namespace: &str, embedded: &[Migration], d
     check_embedded(embedded)?;
     read_isolation(client, deadline).await?;
     info!(namespace, "waiting for the migration lock");
-    execute_script(client, &bootstrap_script(), migration_deadline(deadline)).await?;
+    ensure_record_table(client, deadline).await?;
     check_not_legacy(read_shape(client, deadline).await?)?;
     let mut done = Vec::new();
     let max_attempts = embedded.len() + 1;
