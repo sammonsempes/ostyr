@@ -1,6 +1,7 @@
 use crate::error::{CliError, TokenError};
 use crate::model::{
     IssueRequest, Line, RelayClaims, Role, Verifier, GROUP_OTHER_MASK, MAX_SEED_FILE_BYTES, MAX_TOKEN_BYTES, PUBLIC_FILE_MODE, SEED_FILE_MODE,
+    SESSION_ID_LENGTH,
 };
 use crate::sign::{memory_signer, new_identifiers};
 use crate::token::{issue_token, verify_token};
@@ -175,7 +176,8 @@ pub fn write_issued<Output: Write>(args: &[&str], now: u64, fill: FillFn, out: &
     match args {
         [seed_file, claims_json] => {
             let request: IssueRequest = serde_json::from_str(claims_json)?;
-            let (session_id, nonce) = new_identifiers(fill)?;
+            let (drawn_session, nonce) = new_identifiers(fill)?;
+            let session_id = request.session_id.as_deref().map_or(Ok(drawn_session), decode_session)?;
             let claims = RelayClaims {
                 key_id: request.key_id,
                 role: request.role,
@@ -194,6 +196,13 @@ pub fn write_issued<Output: Write>(args: &[&str], now: u64, fill: FillFn, out: &
         }
         _ => Err(CliError::Usage(ISSUE_USAGE)),
     }
+}
+
+
+/// A session id given on the request (the platform issues a viewer and a device token of one session): 32 hexadecimal characters.
+pub fn decode_session(hex: &str) -> Result<[u8; SESSION_ID_LENGTH], CliError> {
+    let bytes = HEXLOWER.decode(hex.as_bytes())?;
+    <[u8; SESSION_ID_LENGTH]>::try_from(bytes.as_slice()).map_err(|_| CliError::SessionLength)
 }
 
 

@@ -142,6 +142,30 @@ pub fn check_target(claims: &RelayClaims, expected_peer: &str, expected_tenant: 
 }
 
 
+/// Size, encoding, envelope, key and signature: the envelope of a token a known key signed, with that key.
+pub fn signed_parts(verifier: &Verifier, token: &str, clock: u64) -> Result<(RelayKey, Envelope), TokenError> {
+    let bytes = BASE64URL_NOPAD.decode(token.as_bytes()).map_err(TokenError::BadEncoding)?;
+    let envelope: Envelope = decode_exact(&bytes)?;
+    let keys = current_config(&verifier.keys);
+    let key = keys.keys.get(&envelope.key_id).ok_or(TokenError::UnknownKey)?.clone();
+    check_key(&key, clock)?;
+    check_signature(&key, &envelope)?;
+    Ok((key, envelope))
+}
+
+
+/// The claims of a token whose signature, claims grammar and key binding hold (no expectation, no single use): a gate reads the role here.
+pub fn signed_claims(verifier: &Verifier, token: &str, now: u64) -> Result<RelayClaims, TokenError> {
+    check_size(token)?;
+    let clock = observe_clock(verifier, now);
+    let (_, envelope) = signed_parts(verifier, token, clock)?;
+    let claims = decode_claims(&envelope.claims)?;
+    check_claims(&claims)?;
+    check_binding(&envelope.key_id, &claims)?;
+    Ok(claims)
+}
+
+
 /// Signature before claims decode, single use last so a refusal burns nothing; never logs, the caller counts refusals.
 pub fn check_token(
     verifier: &Verifier,
@@ -154,17 +178,12 @@ pub fn check_token(
     check_expectation(expected_peer, expected_tenant)?;
     check_size(token)?;
     let clock = observe_clock(verifier, now);
-    let bytes = BASE64URL_NOPAD.decode(token.as_bytes()).map_err(TokenError::BadEncoding)?;
-    let envelope: Envelope = decode_exact(&bytes)?;
-    let keys = current_config(&verifier.keys);
-    let key = keys.keys.get(&envelope.key_id).ok_or(TokenError::UnknownKey)?;
-    check_key(key, clock)?;
-    check_signature(key, &envelope)?;
+    let (key, envelope) = signed_parts(verifier, token, clock)?;
     let claims = decode_claims(&envelope.claims)?;
     check_claims(&claims)?;
     check_binding(&envelope.key_id, &claims)?;
     check_times(&claims, clock)?;
-    check_key_covers(key, &claims)?;
+    check_key_covers(&key, &claims)?;
     check_target(&claims, expected_peer, expected_tenant)?;
     check_role(&claims, expected_role)?;
     accept_nonce(verifier, claims.nonce, claims.expires_at, clock)?;

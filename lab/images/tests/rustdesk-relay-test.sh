@@ -12,9 +12,9 @@ readonly CONNECT_TIMEOUT=3
 readonly READY_ATTEMPTS=30
 readonly READY_DELAY_SECONDS=2
 readonly KEY_FILE=/var/lib/rustdesk/id_ed25519
-readonly OPEN_PORTS=(21115 21116 21117)
-readonly CLOSED_PORTS=(21118 21119)
-readonly ALLOWED_TCP_PORTS='22 21115 21116 21117 21118 21119'
+readonly OPEN_PORTS=(21115 21116)
+readonly CLOSED_PORTS=(21118 21127 21129)
+readonly ALLOWED_TCP_PORTS='22 21115 21116 21118 21127 21129'
 readonly ALLOWED_UDP_PORTS='68 21116'
 
 task_id="${1:?usage: rustdesk-relay-test.sh <task-id>}"
@@ -81,8 +81,8 @@ check "both units active and the key file exists" units_active
 check "hbbs runs as rustdesk with -k _ and ALWAYS_USE_RELAY" relay "pid=\$(systemctl show -p MainPID --value rustdesk-hbbs); \
     [ \"\$(ps -o user= -p \$pid)\" = rustdesk ] && tr '\\0' ' ' </proc/\$pid/cmdline | grep -q -- '/opt/ostyr/rustdesk/hbbs -k _ -r ' && \
     sudo cat /proc/\$pid/environ | tr '\\0' '\\n' | grep -qx ALWAYS_USE_RELAY=Y"
-check "hbbr runs as rustdesk with -k _" relay "pid=\$(systemctl show -p MainPID --value rustdesk-hbbr); \
-    [ \"\$(ps -o user= -p \$pid)\" = rustdesk ] && tr '\\0' ' ' </proc/\$pid/cmdline | grep -q -- '/opt/ostyr/rustdesk/hbbr -k _'"
+check "hbbr runs as rustdesk with -k _ on the internal port 21127" relay "pid=\$(systemctl show -p MainPID --value rustdesk-hbbr); \
+    [ \"\$(ps -o user= -p \$pid)\" = rustdesk ] && tr '\\0' ' ' </proc/\$pid/cmdline | grep -q -- '/opt/ostyr/rustdesk/hbbr -k _ -p 21127'"
 check "key file is mode 600 owned by rustdesk" test "$(relay "sudo stat -c '%a %U' $KEY_FILE")" = "600 rustdesk"
 check "binaries are root-owned" test "$(relay "stat -c '%U:%a' /opt/ostyr/rustdesk/hbbs /opt/ostyr/rustdesk/hbbr" | tr '\n' ' ')" = "root:755 root:755 "
 log "tcp listeners: $(relay "sudo ss -H -l -n -t -p" | tr -s ' ' | cut -d' ' -f4,6 | tr '\n' ';')"

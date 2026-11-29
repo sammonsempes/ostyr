@@ -1,10 +1,16 @@
 //! Short-lived signed relay session token for remote desktop (spec section 21).
 
+pub mod admission;
+#[cfg(unix)]
+pub mod app;
 pub mod claims;
 pub mod cli;
 pub mod codec;
+pub mod copy;
 pub mod error;
 pub mod frame;
+pub mod gate;
+pub mod gate_model;
 pub mod keys;
 pub mod model;
 pub mod replay;

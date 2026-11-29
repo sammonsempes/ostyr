@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # Usage: ostyr-rustdesk-start hbbs|hbbr
 # Starts a RustDesk server in the state directory (the key pair is created there at first start, mode 0600 through the unit UMask).
+# hbbr listens on the internal port (its websocket port is +2) and the firewall drops both from outside: ostyr-rd-gate holds 21117.
 # hbbs gets the relay address of this VM (first global IPv4 address: the isolated lab network has no default route).
 set -euo pipefail
 
 readonly ATTEMPTS=60
 readonly DELAY_SECONDS=2
 readonly RELAY_PORT=21117
+readonly INTERNAL_RELAY_PORT=21127
 readonly INSTALL_DIR=/opt/ostyr/rustdesk
 
 role="${1:?usage: ostyr-rustdesk-start hbbs|hbbr}"
 case "$role" in
-    hbbr) exec "$INSTALL_DIR/hbbr" -k _ ;;
+    hbbr) exec "$INSTALL_DIR/hbbr" -k _ -p "$INTERNAL_RELAY_PORT" ;;
     hbbs) ;;
     *)
         echo "ostyr-rustdesk-start: unknown role '$role'" >&2

@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Usage: ostyr-rd-gate-start
+# Writes the gate settings with this VM's first global IPv4 address as the hbbr address (hbbr treats a peer on a loopback address as its admin
+# console and never relays for it, so the gate connects to hbbr's internal port through the host address; the firewall accepts that port from lo only).
+set -euo pipefail
+
+readonly ATTEMPTS=60
+readonly DELAY_SECONDS=2
+readonly TEMPLATE=/etc/ostyr/rd-gate.yaml.in
+readonly SETTINGS=/run/ostyr-rd-gate/rd-gate.yaml
+readonly AUDIT=/var/lib/ostyr-rd-gate/audit.log
+
+node_ip=""
+for ((attempt = 0; attempt < ATTEMPTS && ${#node_ip} == 0; attempt++)); do
+    node_ip="$(ip -4 -o addr show scope global | awk '{split($4, address, "/"); print address[1]; exit}')"
+    if [[ -z "$node_ip" ]]; then
+        sleep "$DELAY_SECONDS"
+    fi
+done
+[[ -n "$node_ip" ]] || {
+    echo "ostyr-rd-gate-start: no global IPv4 address after $((ATTEMPTS * DELAY_SECONDS)) s" >&2
+    exit 1
+}
+
+sed "s/@NODE_IP@/$node_ip/" "$TEMPLATE" >"$SETTINGS"
+exec /usr/local/bin/ostyr-rd-gate "$SETTINGS" "$AUDIT"
