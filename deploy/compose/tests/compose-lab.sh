@@ -392,17 +392,40 @@ remote "sudo rm -rf natsplant"
 expect "the gateway logs that it serves" remote "cd compose && for attempt in \$(seq 1 $LOG_ATTEMPTS); do sudo docker compose logs gateway 2>&1 | grep -q 'serving' && exit 0; sleep 2; done; exit 1"
 expect "the relay logs no start error" absent remote "cd compose && sudo docker compose logs relay 2>&1 | grep -e ERROR -e WARN"
 
-nats_box admin nats_admin_password stream add events --subjects "'events.>'" --storage file --retention limits --discard old --max-msgs=-1 --max-bytes=1073741824 \
-    --max-age=-1 --max-msg-size=-1 --max-msgs-per-subject=-1 --dupe-window 2m --replicas 1 --no-allow-rollup --no-deny-delete --no-deny-purge >/dev/null
+expect "natsinit finished and exited 0 with no manual NATS command" remote "cd compose && sudo docker compose ps -a --format '{{.Service}} {{.State}} {{.ExitCode}}' | grep -qx 'natsinit exited 0'"
+expect "natsinit logged that the streams and durables are ready" remote "cd compose && sudo docker compose logs natsinit 2>&1 | grep -q 'natsinit: streams and durables ready'"
 expect "the events stream exists in the events account" nats_box admin nats_admin_password stream info events
-nats_box admin nats_admin_password stream add dead --subjects "'dead.events.*'" --storage file --retention limits --discard old --max-msgs=16000 --max-bytes=134217728 \
-    --max-age=0 --max-msg-size=8192 --max-msgs-per-subject=1000 --dupe-window 2m --replicas 1 --no-allow-rollup --no-deny-delete --no-deny-purge >/dev/null
+expect "the dead stream exists" nats_box admin nats_admin_password stream info dead
 for durable in siem-ingest metrics-ingest detection; do
-    nats_box admin nats_admin_password consumer add events "$durable" --pull --deliver all --ack explicit --filter "'events.>'" --replay instant --max-deliver=-1 --max-pending 1000 \
-        --no-headers-only --wait 30s --defaults >/dev/null
     expect "the durable $durable exists on the events stream" nats_box admin nats_admin_password consumer info events "$durable"
 done
-expect "the dead stream exists" nats_box admin nats_admin_password stream info dead
+expect "natsinit is not given the admin password in its container configuration or process list" test "$(remote "cd compose && sudo docker inspect \$(sudo docker compose ps -a -q natsinit) | grep -c -F \$(sudo cat secrets/nats_admin_password)")" = 0
+expect "natsinit mounts the password copy owned by 65525, mode 400, equal to the admin password" test "$(remote "cd compose && sudo stat -c '%a %u:%g' secrets/nats_init_password && sudo cmp secrets/nats_init_password secrets/nats_admin_password && echo same" | xargs)" = "400 65525:65525 same"
+natsinit_state() {
+    nats_box admin nats_admin_password stream info events --json | grep -v -e last_ts -e first_ts -e '"time"' -e '"ts"' | sha256sum
+    nats_box admin nats_admin_password stream info dead --json | grep -v -e last_ts -e first_ts -e '"time"' -e '"ts"' | sha256sum
+    nats_box admin nats_admin_password consumer info events siem-ingest --json | grep -e '"created"' -e ack_wait
+}
+natsinit_before="$(natsinit_state)"
+natsinit_rerun="$(remote "cd compose && sudo docker compose run --rm natsinit 2>&1; echo exit=\$?")"
+printf '%s\n' "$natsinit_rerun"
+expect "a rerun of natsinit exits 0 and creates nothing" test "$(grep -c -e 'created' <<<"$natsinit_rerun")" = 0 -a "$(grep -c 'exit=0' <<<"$natsinit_rerun")" = 1
+expect "a rerun of natsinit leaves both streams and a durable unchanged" test "$(natsinit_state)" = "$natsinit_before"
+container_fingerprint="sudo docker compose ps -a -q | xargs sudo docker inspect --format '{{.Name}} {{.Id}} {{if or (eq .Name \"/ostyr-natsinit-1\") (eq .Name \"/ostyr-chschema-1\")}}-{{else}}{{.State.StartedAt}}{{end}}' | sort | sha256sum"
+expect "a second docker compose up -d recreates and restarts no container (the one-shots only run again)" test "$(remote "cd compose && $container_fingerprint")" \
+    = "$(remote "cd compose && sudo docker compose up -d >/dev/null 2>&1; $container_fingerprint")"
+nats_box admin nats_admin_password stream edit events --max-bytes=2000000 --force >/dev/null
+natsinit_refused="$(remote "cd compose && sudo docker compose run --rm natsinit 2>&1; echo exit=\$?")"
+printf '%s\n' "$natsinit_refused"
+expect "a stream with one different field is refused by name with the field named and a non-zero exit" test "$(grep -c -e 'stream events differs from the expected configuration on: max_bytes' <<<"$natsinit_refused")" = 1 -a "$(grep -c 'exit=1' <<<"$natsinit_refused")" = 1
+expect "the refused stream was neither edited back nor deleted" test "$(nats_box admin nats_admin_password stream info events --json | sed -n 's/.*"max_bytes": *\([0-9]*\).*/\1/p' | head -n 1)" = 2000000
+nats_box admin nats_admin_password stream edit events --max-bytes=1073741824 --force >/dev/null
+nats_box admin nats_admin_password consumer edit events siem-ingest --wait 31s --force >/dev/null
+natsinit_durable_refused="$(remote "cd compose && sudo docker compose run --rm natsinit 2>&1; echo exit=\$?")"
+printf '%s\n' "$natsinit_durable_refused"
+expect "a durable with a different ack_wait is refused by name with the field named" test "$(grep -c -e 'durable siem-ingest differs from the expected configuration on: ack_wait' <<<"$natsinit_durable_refused")" = 1 -a "$(grep -c 'exit=1' <<<"$natsinit_durable_refused")" = 1
+nats_box admin nats_admin_password consumer edit events siem-ingest --wait 30s --force >/dev/null
+expect "natsinit passes again once the fields are restored" remote "cd compose && sudo docker compose run --rm natsinit 2>&1 | grep -q 'natsinit: streams and durables ready'"
 expect "the gateway user cannot publish outside events.*" test "$(nats_box gateway nats_gateway_password pub other.subject x 2>&1 | grep -c -i 'permissions violation')" -ge 1
 expect "the gateway user cannot call the JetStream API" test "$(nats_box gateway nats_gateway_password pub "'\$JS.API.STREAM.LIST'" x 2>&1 | grep -c -i 'permissions violation')" -ge 1
 expect "the gateway user cannot publish on a nested events subject" test "$(nats_box gateway nats_gateway_password pub events.a.b x 2>&1 | grep -c -i 'permissions violation')" -ge 1
@@ -537,7 +560,7 @@ expect "detection is running and its restart count is unchanged after 60 s" test
 compose "stop detection"
 expect "detection exits 0 on stop" test "$(remote "sudo docker inspect --format '{{.State.ExitCode}}' ostyr-detection-1")" = 0
 compose "start detection"
-for service_name in postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection; do
+for service_name in postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit; do
     expect "init.sh refuses the service name $service_name as the public host name" remote "cd compose && sudo ./init.sh $service_name 2>&1 | grep -q 'is a compose service name'"
 done
 expect "the events stream has the byte limit" test "$(nats_box admin nats_admin_password stream info events --json | sed -n 's/.*"max_bytes": *\([0-9]*\).*/\1/p' | head -n 1)" = 1073741824
