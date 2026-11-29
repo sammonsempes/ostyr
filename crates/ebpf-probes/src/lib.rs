@@ -6,6 +6,7 @@ pub mod capability;
 pub mod drain;
 #[cfg(target_os = "linux")]
 pub mod error;
+pub mod fdinfo;
 pub mod limiter;
 pub mod loader;
 #[cfg(target_os = "linux")]

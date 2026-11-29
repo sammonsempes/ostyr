@@ -14,6 +14,9 @@ use std::ffi::OsStr;
 use std::os::fd::{BorrowedFd, OwnedFd};
 
 
+pub type OpenFdinfo = fn(&str) -> std::io::Result<Box<dyn std::io::Read>>;
+
+
 pub type DecodeFn<Item> = fn(&[u8]) -> Result<Item, DecodeError>;
 
 
