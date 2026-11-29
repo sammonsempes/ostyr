@@ -12,7 +12,8 @@ use hunt_packs::run::{
     run_pack, shown_tenant, window_text, HuntOutcome, PackRefusal, RunError, MAX_COUNT_BYTES,
 };
 use metric_alerts::fetch::agent_for;
-use sample::{pack, param, sent_params, settings, NOW, PASSWORD};
+use sample::params::sent_params;
+use sample::{pack, param, settings, NOW, PASSWORD};
 use siem_ingest::error::InsertClass;
 use socket2::{Domain, Socket, Type};
 use std::io::{self, Read};
