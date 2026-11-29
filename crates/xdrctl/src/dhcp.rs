@@ -2,7 +2,7 @@ use crate::alerts::NONE_MARK;
 use crate::assets::ID_ENCODE_SET;
 use crate::error::CliError;
 use crate::model::{Context, LeaseReply, LeaseRow, Report};
-use crate::reports::{fetch, parse_reply, shown};
+use crate::reports::{fetch, parse_reply, shown, shown_if};
 use percent_encoding::utf8_percent_encode;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -28,6 +28,12 @@ pub const MAX_TIME_CHARS: usize = 20;
 
 
 pub const MAX_DAY_SECONDS: i64 = 253_402_300_799;
+
+
+pub const UNUSABLE_ADDRESS: &str = "<unusable address>";
+
+
+pub const UNUSABLE_MAC: &str = "<unusable mac>";
 
 
 pub const MAC_OCTETS: usize = 6;
@@ -61,6 +67,16 @@ pub fn normalise_mac(text: &str) -> Option<String> {
             .iter()
             .all(|octet| octet.len() == MAC_OCTET_DIGITS && octet.chars().all(|found| found.is_ascii_hexdigit()));
     valid.then(|| octets.join("-").to_ascii_uppercase())
+}
+
+
+pub fn valid_mac(text: &str) -> bool {
+    normalise_mac(text).is_some_and(|normal| normal == text)
+}
+
+
+pub fn valid_address(text: &str) -> bool {
+    IpAddr::from_str(text).is_ok_and(|parsed| parsed.to_string() == text)
 }
 
 
@@ -106,8 +122,11 @@ pub fn mac_path(mac: &str, from: Option<&str>, to: Option<&str>, now: i64) -> Re
 
 pub fn lease_row(lease: &LeaseRow) -> String {
     [
-        shown(&lease.address),
-        lease.mac.as_deref().map_or_else(|| NONE_MARK.to_owned(), shown),
+        shown_if(&lease.address, valid_address, UNUSABLE_ADDRESS),
+        lease
+            .mac
+            .as_deref()
+            .map_or_else(|| NONE_MARK.to_owned(), |mac| shown_if(mac, valid_mac, UNUSABLE_MAC)),
         lease.hostname.as_deref().map_or_else(|| NONE_MARK.to_owned(), shown),
         lease.hostname_refused.to_string(),
         shown(&lease.starts),
