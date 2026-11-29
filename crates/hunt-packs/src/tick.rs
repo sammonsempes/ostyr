@@ -238,6 +238,7 @@ pub fn publication_of(tenant: &str, pack: &HuntPack, window: &RunWindow, outcome
         (None, None) => Target::Plain,
     };
     let names = outcome.entities.iter().flat_map(|found| found.names.iter().cloned()).collect();
+    let wide = outcome.entities.iter().flat_map(|found| found.wide.clone()).collect();
     Ok(Publication {
         tenant: tenant.to_owned(),
         pack_id: pack.id.clone(),
@@ -247,6 +248,7 @@ pub fn publication_of(tenant: &str, pack: &HuntPack, window: &RunWindow, outcome
         baseline,
         target,
         names,
+        wide,
         now_micros,
     })
 }

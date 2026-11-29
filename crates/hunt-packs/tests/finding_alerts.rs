@@ -1,23 +1,27 @@
 mod common;
 
 
+use alerts::entity::{entity_text, EntityText, ENTITY_CUT_OPEN, ENTITY_DIGEST_HEX, MAX_ENTITY_SOURCE_CHARS};
 use alerts::id::alert_id;
 use alerts::model::Severity;
 use alerts::store::check_alert;
+use alerts::store::MAX_ENTITY_CHARS;
 use common::types::TestResult;
 use core_pg::scope::tenant_scope;
 use hunt_packs::finding_alerts::{
-    alert_of, build_alerts, day_of, escaped_entity, event_id_of, grant_for, is_unsafe_char, kind_word, rfc3339_of, Draft, Publication, Target,
-    ALERT_TITLE, ENTITY_ESCAPED_CHARS, KIND_BOUND, KIND_HOST, KIND_MORE, KIND_NONE, KIND_USER, MAX_FINDING_ENTITIES, MAX_HUNT_ENTITY_ALERTS_PER_DAY,
-    MORE_TITLE, SECONDS_PER_DAY,
+    alert_of, build_alerts, day_of, event_id_of, grant_for, kind_word, rfc3339_of, Draft, Publication, Target, ALERT_TITLE, KIND_BOUND, KIND_HOST,
+    KIND_MORE, KIND_NONE, KIND_USER, MAX_FINDING_ENTITIES, MAX_HUNT_ENTITY_ALERTS_PER_DAY, MORE_TITLE, REFUSED_MIXED, REFUSED_TOO_LONG,
+    SECONDS_PER_DAY,
 };
 use hunt_packs::model::EntityKind;
+use hunt_packs::run::WideText;
 use hunt_packs::schedule::RunWindow;
 use hunt_packs::stat_model::MAX_STAT_HUNTS;
 use risk_score::model::{Contribution, EntityKind as RiskKind, EntityRef, Severity as RiskSeverity};
 use risk_score::score::{check_contribution, MAX_ENTITIES};
 use risk_score::source::{risk_severity, MAX_ALERTS};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 
 
 const END: i64 = 1_700_000_000;
@@ -32,7 +36,7 @@ const NOW_MICROS: u64 = 1_700_000_100_000_000;
 const MANY: usize = 50_000;
 
 
-const TEN_KB: usize = 10_240;
+const MAX_FIELD: usize = 128;
 
 
 const DAYS_KEPT: usize = 7;
@@ -63,6 +67,7 @@ fn publication(target: Target, names: &[&str]) -> Publication {
         baseline: 0,
         target,
         names: names.iter().map(|name| (*name).to_owned()).collect(),
+        wide: BTreeMap::new(),
         now_micros: NOW_MICROS,
     }
 }
@@ -97,15 +102,20 @@ fn an_entity_alert_is_low_fixed_titled_and_scored_as_a_host_or_a_user() -> TestR
 
 
 #[test]
-fn the_id_is_built_on_the_raw_cut_entity_never_on_the_escaped_text() -> TestResult {
+fn the_id_is_built_on_the_cut_entity_and_the_backslash_stays_raw() -> TestResult {
     let scope = tenant_scope("a")?;
     let built = build_alerts(&scope, &host(&["CORP\\alice"]), MAX_FINDING_ENTITIES);
     let alert = built.alerts.first().ok_or("no alert")?;
-    assert_eq!(alert.host_name.as_deref(), Some("CORP\\u{5c}alice"));
+    assert_eq!(alert.host_name.as_deref(), Some("CORP\\alice"));
     let raw = event_id_of("a", "rarity.rare", KIND_HOST, "CORP\\alice", day_of(END));
     let escaped = event_id_of("a", "rarity.rare", KIND_HOST, "CORP\\u{5c}alice", day_of(END));
     assert_eq!(alert.event_ids, vec![raw.clone()]);
     assert_ne!(raw, escaped);
+    let literal = build_alerts(&scope, &host(&["CORP\\u{5c}alice"]), MAX_FINDING_ENTITIES);
+    assert_eq!(
+        literal.alerts.first().and_then(|found| found.host_name.as_deref()),
+        Some("CORP\\u{5c}alice")
+    );
     assert_eq!(alert.id, alert_id("a", "hunt.rarity.rare", &[raw]));
     Ok(())
 }
@@ -161,52 +171,123 @@ fn overlapping_windows_of_one_day_give_one_alert_and_the_next_day_a_new_one() ->
 
 
 #[test]
-fn hostile_entities_are_stored_escaped_and_cut_never_raw() -> TestResult {
+fn hostile_entities_are_stored_through_entity_text_and_cut_never_raw() -> TestResult {
     let scope = tenant_scope("a")?;
-    let ten_kb = "x".repeat(TEN_KB);
+    let long = "x".repeat(MAX_ENTITY_CHARS + 1);
     let cases = [
         "\u{1b}[31mred",
         "nul\0byte",
         "blank\u{3164}",
         "-x",
         "tab\tnew\nline",
-        ten_kb.as_str(),
+        long.as_str(),
         "\u{202e}rtl",
+        "nbsp\u{a0}x",
+        "trail  ",
+        "fe0f\u{fe0f}",
     ];
     let built = build_alerts(&scope, &host(&cases), MAX_FINDING_ENTITIES);
     assert_eq!((built.alerts.len(), built.refused), (cases.len(), 0));
-    built.alerts.iter().try_for_each(|alert| {
+    built.alerts.iter().zip(cases.iter()).try_for_each(|(alert, source)| {
         check_alert(&scope, alert)?;
         let shown = alert.host_name.as_deref().ok_or("no host")?;
-        assert!(shown.chars().count() <= ENTITY_ESCAPED_CHARS, "{shown}");
+        assert_eq!(EntityText::Named(shown.to_owned()), entity_text(source));
+        assert!(shown.chars().count() <= MAX_ENTITY_CHARS, "{shown}");
         assert!(
-            !shown
-                .chars()
-                .any(|character| character.is_control() || character == '\u{3164}' || character == '\u{202e}'),
+            !shown.chars().any(|character| character.is_control() || character == '\u{202e}'),
             "{shown}"
         );
         Ok::<(), Box<dyn std::error::Error>>(())
     })?;
-    let long = built.alerts.get(HALF + THREE).ok_or("no long")?;
-    assert!(long.summary.text.contains("\"entity_cut\":true"));
-    assert_eq!(built.alerts.get(THREE).and_then(|alert| alert.host_name.as_deref()), Some("-x"));
-    let escaped = built.alerts.first().and_then(|alert| alert.host_name.clone()).ok_or("no host")?;
-    assert_eq!(escaped, "\\u{1b}[31mred");
+    let cut = built.alerts.get(HALF + THREE).ok_or("no long")?;
+    assert!(cut.summary.text.contains("\"entity_host_cut\":true"), "{}", cut.summary.text);
+    assert!(cut.host_name.as_deref().is_some_and(|shown| shown.contains(ENTITY_CUT_OPEN)));
+    let plain = built.alerts.get(THREE).ok_or("no plain")?;
+    assert_eq!(plain.host_name.as_deref(), Some("-x"));
+    assert!(plain.summary.text.contains("\"entity_host_cut\":false"));
+    assert!(plain.summary.text.contains("\"entity_host_refused\":null"));
+    let first = built.alerts.first().and_then(|alert| alert.host_name.clone()).ok_or("no host")?;
+    assert_eq!(first, "\u{1b}[31mred".replace('\u{1b}', "\u{fffd}"));
+    Ok(())
+}
+
+
+fn wide_publication(kind: EntityKind, cut: &str, wide: WideText) -> Publication {
+    let mut found = publication(Target::Entities(kind), &[cut]);
+    found.wide.insert(cut.to_owned(), wide);
+    found
+}
+
+
+#[test]
+fn the_wide_source_decides_the_entity_while_the_cut_decides_the_id() -> TestResult {
+    let scope = tenant_scope("a")?;
+    let cut = "c".repeat(MAX_FIELD);
+    let wide = format!("{cut}{}", "w".repeat(MAX_ENTITY_CHARS));
+    let built = build_alerts(
+        &scope,
+        &wide_publication(EntityKind::Host, &cut, WideText::Text(wide.clone())),
+        MAX_FINDING_ENTITIES,
+    );
+    let alert = built.alerts.first().ok_or("no alert")?;
+    assert_eq!(alert.host_name.clone().map(EntityText::Named), Some(entity_text(&wide)));
+    assert!(alert.host_name.as_deref().is_some_and(|shown| shown.contains(ENTITY_CUT_OPEN)));
+    assert!(alert.summary.text.contains("\"entity_host_cut\":true"));
+    assert_eq!(alert.event_ids, vec![event_id_of("a", "rarity.rare", KIND_HOST, &cut, day_of(END))]);
+    let wide_id = event_id_of("a", "rarity.rare", KIND_HOST, &wide, day_of(END));
+    assert_ne!(alert.event_ids, vec![wide_id]);
+    let hex = alert
+        .host_name
+        .as_deref()
+        .and_then(|shown| shown.split(ENTITY_CUT_OPEN).nth(1))
+        .ok_or("no mark")?;
+    assert_eq!(hex.len(), ENTITY_DIGEST_HEX + 1);
+    let forged = format!("{ENTITY_CUT_OPEN}{}]", "0".repeat(ENTITY_DIGEST_HEX));
+    let forged_built = build_alerts(&scope, &host(&[forged.as_str()]), MAX_FINDING_ENTITIES);
+    let stored = forged_built.alerts.first().and_then(|found| found.host_name.clone()).ok_or("no host")?;
+    assert_ne!(stored, forged);
+    assert_eq!(
+        forged_built
+            .alerts
+            .first()
+            .map(|found| found.summary.text.contains("\"entity_host_cut\":true")),
+        Some(true)
+    );
     Ok(())
 }
 
 
 #[test]
-fn the_escape_matches_the_retro_match_alerts_and_cuts_on_a_whole_escape() -> TestResult {
-    assert_eq!(escaped_entity("CORP\\alice"), ("CORP\\u{5c}alice".to_owned(), false));
-    assert_eq!(escaped_entity("plain"), ("plain".to_owned(), false));
-    let wide = "\u{1}".repeat(ENTITY_ESCAPED_CHARS);
-    let (shown, cut) = escaped_entity(&wide);
-    assert!(cut);
-    assert!(shown.chars().count() <= ENTITY_ESCAPED_CHARS);
-    assert!(shown.ends_with('}'));
-    assert!(is_unsafe_char('\\') && is_unsafe_char('\u{7}') && is_unsafe_char('\u{e000}') && !is_unsafe_char('a'));
-    assert_eq!(escaped_entity("\u{3164}").0, "\\u{3164}");
+fn a_too_long_or_mixed_entity_is_no_entity_named_and_counted() -> TestResult {
+    let scope = tenant_scope("a")?;
+    let cut = "c".repeat(MAX_FIELD);
+    let wide = "w".repeat(MAX_ENTITY_SOURCE_CHARS + 1);
+    let long = build_alerts(
+        &scope,
+        &wide_publication(EntityKind::Host, &cut, WideText::Text(wide)),
+        MAX_FINDING_ENTITIES,
+    );
+    let alert = long.alerts.first().ok_or("no alert")?;
+    assert_eq!((alert.host_name.clone(), alert.user_name.clone(), long.refused), (None, None, 1));
+    assert!(alert.summary.text.contains(&format!("\"entity_host_refused\":\"{REFUSED_TOO_LONG}\"")));
+    assert!(alert.summary.text.contains("\"entity_user_refused\":null"));
+    let mixed = build_alerts(&scope, &wide_publication(EntityKind::User, &cut, WideText::Mixed), MAX_FINDING_ENTITIES);
+    let user = mixed.alerts.first().ok_or("no alert")?;
+    assert_eq!((user.host_name.clone(), user.user_name.clone(), mixed.refused), (None, None, 1));
+    assert!(user.summary.text.contains(&format!("\"entity_user_refused\":\"{REFUSED_MIXED}\"")));
+    assert!(user.summary.text.contains("\"entity_host_refused\":null"));
+    let edge = "e".repeat(MAX_ENTITY_SOURCE_CHARS);
+    let kept = build_alerts(
+        &scope,
+        &wide_publication(EntityKind::Host, &cut, WideText::Text(edge)),
+        MAX_FINDING_ENTITIES,
+    );
+    assert_eq!(
+        (kept.refused, kept.alerts.first().map(|found| found.host_name.is_some())),
+        (0, Some(true))
+    );
+    let user_named = build_alerts(&scope, &publication(Target::Entities(EntityKind::User), &["alice"]), MAX_FINDING_ENTITIES);
+    assert_eq!(user_named.alerts.first().and_then(|found| found.user_name.as_deref()), Some("alice"));
     Ok(())
 }
 

@@ -1,16 +1,18 @@
 use crate::model::EntityKind;
+use crate::run::WideText;
 use crate::schedule::RunWindow;
+use alerts::entity::{entity_text, EntityText, ENTITY_CUT_OPEN};
 use alerts::id::{absorb, alert_id};
 use alerts::model::{Alert, Severity};
-use alerts::store::{check_alert, summarise, INVISIBLE_CHARACTERS};
+use alerts::store::{check_alert, summarise};
 use core_pg::scope::TenantScope;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use thiserror::Error;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use tracing::warn;
-use unicode_general_category::{get_general_category, GeneralCategory};
 
 
 /// Most entity alerts one window raises; the others are one `.more` alert holding the omitted count.
@@ -45,7 +47,10 @@ pub const MICROS_PER_SECOND: u64 = 1_000_000;
 pub const SECONDS_PER_DAY: i64 = 86_400;
 
 
-pub const ENTITY_ESCAPED_CHARS: usize = 256;
+pub const REFUSED_TOO_LONG: &str = "too_long";
+
+
+pub const REFUSED_MIXED: &str = "mixed";
 
 
 pub const KIND_HOST: &str = "host";
@@ -61,16 +66,6 @@ pub const KIND_BOUND: &str = "bound";
 
 
 pub const KIND_MORE: &str = "more";
-
-
-const ESCAPED_CATEGORIES: [GeneralCategory; 6] = [
-    GeneralCategory::Control,
-    GeneralCategory::Format,
-    GeneralCategory::LineSeparator,
-    GeneralCategory::ParagraphSeparator,
-    GeneralCategory::PrivateUse,
-    GeneralCategory::Unassigned,
-];
 
 
 /// What the finding's alerts are about.
@@ -93,6 +88,7 @@ pub struct Publication {
     pub baseline: u64,
     pub target: Target,
     pub names: Vec<String>,
+    pub wide: BTreeMap<String, WideText>,
     pub now_micros: u64,
 }
 
@@ -106,43 +102,12 @@ pub enum BuildError {
 }
 
 
-/// The alerts that passed `check_alert`, the count of candidates refused (empty, build or check failures) and the entities left out by the grant.
+/// The alerts that passed `check_alert`, the count of candidates refused (empty, build or check failures, and entities refused as too long or mixed: those alerts are kept without the entity) and the entities left out by the grant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Built {
     pub alerts: Vec<Alert>,
     pub refused: usize,
     pub omitted: usize,
-}
-
-
-/// Controls, every format, separator, private-use and unassigned character, and the backslash.
-pub fn is_unsafe_char(character: char) -> bool {
-    character == '\\' || ESCAPED_CATEGORIES.contains(&get_general_category(character))
-}
-
-
-/// Unsafe and blank-rendering characters escaped, then at most `ENTITY_ESCAPED_CHARS` characters of the result on a whole-escape boundary; the flag says a cut happened (as `intel-feeds` `escaped_host`).
-pub fn escaped_entity(name: &str) -> (String, bool) {
-    let pieces: Vec<String> = name
-        .chars()
-        .map(|character| {
-            if is_unsafe_char(character) || INVISIBLE_CHARACTERS.contains(&character) {
-                character.escape_unicode().to_string()
-            } else {
-                character.to_string()
-            }
-        })
-        .collect();
-    let kept: Vec<&String> = pieces
-        .iter()
-        .scan(0, |used, piece| {
-            *used += piece.chars().count();
-            Some((*used, piece))
-        })
-        .take_while(|(used, _piece)| *used <= ENTITY_ESCAPED_CHARS)
-        .map(|(_used, piece)| piece)
-        .collect();
-    (kept.iter().map(|piece| piece.as_str()).collect(), kept.len() < pieces.len())
 }
 
 
@@ -152,7 +117,7 @@ pub fn day_of(seconds: i64) -> i64 {
 }
 
 
-/// `hunt:` plus SHA-256 over the length-prefixed tenant, finding id, kind word, raw cut entity (never the escaped text) and UTC day of the window end.
+/// `hunt:` plus SHA-256 over the length-prefixed tenant, finding id, kind word, 128-character cut entity (never the wide or mapped text) and UTC day of the window end.
 pub fn event_id_of(tenant: &str, finding_id: &str, kind: &str, entity: &str, day: i64) -> String {
     let mut hasher = Sha256::new();
     let day_text = day.to_string();
@@ -178,7 +143,7 @@ pub fn grant_for(used: u64) -> usize {
 }
 
 
-/// The text parts of one alert; `entity` is the raw cut name, empty for an entity-less alert.
+/// The text parts of one alert; `entity` is the 128-character cut name, empty for an entity-less alert.
 pub struct Draft<'draft> {
     pub rule_id: String,
     pub title: &'static str,
@@ -188,8 +153,28 @@ pub struct Draft<'draft> {
 }
 
 
+/// The entity text and the refusal reason of one draft: the wide source of its 128-character cut through `entity_text`; a cut shared by different wide texts is `mixed`, over 1 024 characters `too_long`.
+pub fn entity_outcome(publication: &Publication, draft: &Draft<'_>) -> (Option<String>, Option<&'static str>) {
+    match publication.wide.get(draft.entity) {
+        Some(WideText::Mixed) => (None, Some(REFUSED_MIXED)),
+        Some(WideText::Text(wide)) => outcome_of_source(wide),
+        None => outcome_of_source(draft.entity),
+    }
+}
+
+
+pub fn outcome_of_source(source: &str) -> (Option<String>, Option<&'static str>) {
+    match entity_text(source) {
+        EntityText::Named(text) => (Some(text), None),
+        EntityText::Absent => (None, None),
+        EntityText::TooLong => (None, Some(REFUSED_TOO_LONG)),
+    }
+}
+
+
 pub fn alert_of(publication: &Publication, draft: &Draft<'_>) -> Result<Alert, BuildError> {
-    let (shown, cut) = escaped_entity(draft.entity);
+    let (named, refused) = entity_outcome(publication, draft);
+    let cut = named.as_deref().is_some_and(|text| text.contains(ENTITY_CUT_OPEN));
     let event_ids = vec![event_id_of(
         &publication.tenant,
         &publication.finding_id,
@@ -198,7 +183,8 @@ pub fn alert_of(publication: &Publication, draft: &Draft<'_>) -> Result<Alert, B
         day_of(publication.window.end),
     )];
     let end = rfc3339_of(publication.window.end)?;
-    let named = Some(shown).filter(|text| !text.is_empty());
+    let host_kind = draft.kind == KIND_HOST;
+    let user_kind = draft.kind == KIND_USER;
     let summary: Value = json!({
         "pack": publication.pack_id,
         "finding": publication.finding_id,
@@ -207,7 +193,10 @@ pub fn alert_of(publication: &Publication, draft: &Draft<'_>) -> Result<Alert, B
         "matches": publication.matches,
         "baseline": publication.baseline,
         "entity_kind": draft.kind,
-        "entity_cut": cut,
+        "entity_host_cut": host_kind && cut,
+        "entity_user_cut": user_kind && cut,
+        "entity_host_refused": refused.filter(|_| host_kind),
+        "entity_user_refused": refused.filter(|_| user_kind),
         "omitted": draft.omitted,
     });
     Ok(Alert {
@@ -218,8 +207,8 @@ pub fn alert_of(publication: &Publication, draft: &Draft<'_>) -> Result<Alert, B
         severity: ALERT_SEVERITY,
         event_time: end,
         created_micros: publication.now_micros,
-        host_name: named.clone().filter(|_| draft.kind == KIND_HOST),
-        user_name: named.filter(|_| draft.kind == KIND_USER),
+        host_name: named.clone().filter(|_| host_kind),
+        user_name: named.filter(|_| user_kind),
         event_ids,
         summary: summarise(&summary),
     })
@@ -246,6 +235,19 @@ pub fn checked(scope: &TenantScope, publication: &Publication, draft: &Draft<'_>
             warn!("hunt alert refused: finding {finding}: {reason}");
         })
         .ok()
+}
+
+
+/// The refusal reason of one entity name, none when it is named or absent.
+pub fn refusal_of(publication: &Publication, name: &str) -> Option<&'static str> {
+    let draft = Draft {
+        rule_id: String::new(),
+        title: ALERT_TITLE,
+        kind: KIND_NONE,
+        entity: name,
+        omitted: None,
+    };
+    entity_outcome(publication, &draft).1
 }
 
 
@@ -286,7 +288,8 @@ pub fn build_alerts(scope: &TenantScope, publication: &Publication, grant: usize
                     checked(scope, publication, &draft)
                 })
                 .collect();
-            let mut refused = publication.names.len() - usable.len() + given.len() - alerts.len();
+            let entity_refused = given.iter().filter(|name| refusal_of(publication, name).is_some()).count();
+            let mut refused = publication.names.len() - usable.len() + given.len() - alerts.len() + entity_refused;
             if omitted > 0 {
                 let draft = Draft {
                     rule_id: format!("{rule_id}{MORE_RULE_SUFFIX}"),

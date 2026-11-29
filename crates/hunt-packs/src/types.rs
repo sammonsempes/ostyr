@@ -63,6 +63,10 @@ pub type InterruptWait = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 pub type StatRow = (String, String);
 
 
+/// A row and the decoded entity kept to `MAX_ENTITY_SOURCE_CHARS` + 1 characters.
+pub type WideRow = (StatRow, String);
+
+
 /// Builds the statement to send from the reader limits that are pinned in it.
 pub type StatementFn<'statement> = dyn Fn(&[(&'static str, String)]) -> String + 'statement;
 

@@ -23,6 +23,7 @@ use pg_fake::fake::{self, int8_cell, Fake, Mode, Reply, INT8_OID, TEXT_OID};
 use pg_fake::types::Handler;
 use rcgen::SanType;
 use socket2::{Domain, Socket, Type};
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -130,6 +131,7 @@ fn publication() -> Publication {
         baseline: 0,
         target: Target::Entities(EntityKind::Host),
         names: vec!["h1".to_owned(), "h2".to_owned()],
+        wide: BTreeMap::new(),
         now_micros: NOW_MICROS,
     }
 }

@@ -64,6 +64,9 @@ row() { printf '{"@timestamp":"%s","tenant":"%s","host.name":"%s","process.execu
     row $((START + 120)) thac 'blank\u3164' /opt/blank.exe 0.0.0.0 process
     row $((START + 130)) thac '-x' /opt/dash.exe 0.0.0.0 process
     row $((START + 140)) thac "$(printf 'k%.0s' $(seq 1 10240))" /opt/long.exe 0.0.0.0 process
+    row $((START + 150)) thac "$(printf 'm%.0s' $(seq 1 300))" /opt/cut.exe 0.0.0.0 process
+    row $((START + 160)) thac "$(printf 'n%.0s' $(seq 1 1025))" /opt/l1025.exe 0.0.0.0 process
+    row $((START + 170)) thac 'rtl\u202eend' /opt/rtl.exe 0.0.0.0 process
 } >"$WORK/events.jsonl"
 curl --fail --silent --show-error --cacert "$DATASTORE_CA" --user "$CLICKHOUSE_USER:$CLICKHOUSE_PASSWORD" --data-binary "@$WORK/events.jsonl" \
     "https://$DATASTORE_DOMAIN:$CLICKHOUSE_HTTPS_PORT/?query=INSERT%20INTO%20events%20(%60%40timestamp%60%2C%20tenant%2C%20%60host.name%60%2C%20%60process.executable%60%2C%20%60destination.ip%60%2C%20%60event.category%60)%20FORMAT%20JSONEachRow"
@@ -139,7 +142,7 @@ summary() {
 echo "=== 1. first run: rarity hunt, bulk hunt and a count pack for three tenants"
 run_hunt 30 12
 summary
-echo "--- entity alerts of tenant thaa (stored text, escaped)"
+echo "--- entity alerts of tenant thaa (stored text through entity_text)"
 sql -F ' ' -c "SELECT rule_id, severity, COALESCE(host_name, '-'), summary FROM alerts WHERE tenant = 'thaa' ORDER BY rule_id, host_name"
 echo "--- risk scores: thaa lists its hunt hosts, thab its own, neither lists the other's"
 "$BIN/risk_scores" "$WORK/module.yaml" "$WEIGHTS" thaa | cat -v
@@ -201,7 +204,7 @@ sql -F ' ' -c "SELECT (SELECT count(*) FROM alerts WHERE tenant LIKE 'tha%'), (S
 run_hunt 30 3
 summary
 
-echo "=== 6. hostile entities of tenant thac (ESC, NUL, U+3164, 10 KB, -x): stored escaped and cut, never raw in the store or the log"
+echo "=== 6. hostile entities of tenant thac (ESC, NUL, U+3164, U+202E, 300 and 1025 characters, 10 KB, -x): U+FFFD, digest mark or no entity, never raw in the store or the log"
 sql -F ' ' -c "SELECT length(host_name), host_name FROM alerts WHERE tenant = 'thac' AND rule_id = 'hunt.rarity.rare-process' ORDER BY host_name" | cat -v | cut -c1-200
 echo "raw control bytes in stored host names (expect 0):"
 sql -c "SELECT count(*) FROM alerts WHERE tenant LIKE 'tha%' AND host_name ~ '[[:cntrl:]]'"
@@ -222,7 +225,8 @@ GRANT USAGE ON SCHEMA public TO hunt_min;
 GRANT SELECT ON public.schema_migrations TO hunt_min;
 GRANT INSERT ON alerts, alert_outbox, playbook_outbox TO hunt_min;
 GRANT SELECT (tenant, id) ON alerts TO hunt_min;
-GRANT SELECT, INSERT, UPDATE, DELETE ON hunt_pack_findings, hunt_pack_runs, hunt_alert_budget TO hunt_min;
+GRANT SELECT, INSERT, UPDATE ON hunt_pack_findings, hunt_pack_runs TO hunt_min;
+GRANT SELECT, INSERT, UPDATE, DELETE ON hunt_alert_budget TO hunt_min;
 SQL
 printf '%s' 'hunt-min-pass' >"$WORK/min.password"
 sed -e "s|^user: .*|user: hunt_min|" -e "s|^password_file: .*|password_file: $WORK/min.password|" "$WORK/pg.yaml" >"$WORK/pg-min.yaml"

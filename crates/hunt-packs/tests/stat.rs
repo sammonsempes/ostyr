@@ -5,9 +5,10 @@ mod sample;
 mod stub;
 
 
+use alerts::entity::MAX_ENTITY_SOURCE_CHARS;
 use common::types::TestResult;
 use hunt_packs::model::EntityKind;
-use hunt_packs::run::{Entities, HuntOutcome, PackRefusal, RunError};
+use hunt_packs::run::{Entities, HuntOutcome, PackRefusal, RunError, WideText};
 use hunt_packs::stat_model::{
     bound_id, finding_of, invalid_field, kind_name, merge_stat_packs, parameter_ok, reserved_id, stat_pack, stat_pack_id, validate_stat_hunts,
     StatHunt, Statistic, BOUND_SUFFIX, MAX_ENTITIES_CEILING, MAX_STAT_HUNTS, MAX_STAT_ID_CHARS, MAX_STAT_ROWS, PPM_CEILING,
@@ -16,8 +17,10 @@ use hunt_packs::stat_run::{
     count_matches, execute_stat_timed, outcome_of, parse_line, parse_rows, read_rows, rows_statement, run_stat, timestamps_by_entity, unescape_tsv,
     MAX_FIELD_CHARS, MAX_LINE_BYTES,
 };
+use hunt_packs::types::StatRow;
 use metric_alerts::fetch::{agent_for, escape_param};
 use sample::{pack, param, settings, NOW, PASSWORD};
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::net::TcpListener;
 use std::time::Duration;
@@ -92,6 +95,14 @@ fn beacon() -> StatHunt {
 }
 
 
+fn wide_of(names: &[&str]) -> BTreeMap<String, WideText> {
+    names
+        .iter()
+        .map(|name| ((*name).to_owned(), WideText::Text((*name).to_owned())))
+        .collect()
+}
+
+
 fn rows(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
     pairs.iter().map(|(entity, key)| ((*entity).to_owned(), (*key).to_owned())).collect()
 }
@@ -150,7 +161,8 @@ fn rarity_counts_keys_seen_on_few_entities_and_stores_a_finding_over_the_baselin
             bound: None,
             entities: Some(Entities {
                 kind: EntityKind::Host,
-                names: vec!["h2".to_owned()]
+                names: vec!["h2".to_owned()],
+                wide: wide_of(&["h2"]),
             })
         }
     );
@@ -170,7 +182,8 @@ fn rarity_counts_keys_seen_on_few_entities_and_stores_a_finding_over_the_baselin
             bound: None,
             entities: Some(Entities {
                 kind: EntityKind::Host,
-                names: vec!["h2".to_owned()]
+                names: vec!["h2".to_owned()],
+                wide: wide_of(&["h2"]),
             })
         }
     );
@@ -196,7 +209,8 @@ fn beaconing_counts_the_entities_with_a_regular_rhythm_only() -> TestResult {
             bound: None,
             entities: Some(Entities {
                 kind: EntityKind::Host,
-                names: vec!["steady".to_owned()]
+                names: vec!["steady".to_owned()],
+                wide: wide_of(&["steady"]),
             })
         }
     );
@@ -277,7 +291,7 @@ fn a_line_that_is_not_a_row_refuses_the_whole_reply() -> TestResult {
         assert!(matches!(read_rows(&mut &body[..], MAX_ROWS), Err(RunError::BadRows)), "{body:?}");
     });
     assert!(parse_line("only").is_err());
-    assert_eq!(parse_rows(b"a\tb\n")?, rows(&[("a", "b")]));
+    assert_eq!(parse_rows(b"a\tb\n")?, vec![(("a".to_owned(), "b".to_owned()), "a".to_owned())]);
     Ok(())
 }
 
@@ -285,9 +299,12 @@ fn a_line_that_is_not_a_row_refuses_the_whole_reply() -> TestResult {
 #[test]
 fn an_over_long_name_is_cut_and_still_groups_with_itself() -> TestResult {
     let long = "x".repeat(OVER_FIELD);
-    let (entity, key) = parse_line(&format!("{long}\t{long}y"))?;
+    let ((entity, key), _wide) = parse_line(&format!("{long}\t{long}y"))?;
     assert_eq!((entity.chars().count(), key.chars().count()), (MAX_FIELD_CHARS, MAX_FIELD_CHARS));
-    let parsed = parse_rows(format!("{long}a\t{long}b\n{long}c\t{long}d\n").as_bytes())?;
+    let parsed: Vec<StatRow> = parse_rows(format!("{long}a\t{long}b\n{long}c\t{long}d\n").as_bytes())?
+        .into_iter()
+        .map(|(row, _long_wide)| row)
+        .collect();
     assert_eq!(count_matches(&rarity(), &parsed)?.count, 1);
     Ok(())
 }
@@ -621,14 +638,14 @@ fn unescape_decodes_exactly_the_clickhouse_tsv_escapes() -> TestResult {
 
 #[test]
 fn a_line_is_decoded_in_both_fields_then_cut_after_the_decode() -> TestResult {
-    let (entity, key) = parse_line("CORP\\\\alice\tk\\tey")?;
+    let ((entity, key), _wide) = parse_line("CORP\\\\alice\tk\\tey")?;
     assert_eq!((entity.as_str(), key.as_str()), ("CORP\\alice", "k\tey"));
     let raw = format!("{}x", "\\\\".repeat(ALMOST_FIELD));
-    let (kept, _) = parse_line(&format!("{raw}\tk"))?;
+    let ((kept, _), _kept_wide) = parse_line(&format!("{raw}\tk"))?;
     assert_eq!(kept.chars().count(), MAX_FIELD_CHARS);
     assert!(kept.ends_with('x'));
     assert_eq!(kept.chars().filter(|character| *character == '\\').count(), ALMOST_FIELD);
-    let (cut, long_key) = parse_line(&format!("{}\t{}", "\\\\".repeat(OVER_FIELD), "\\t".repeat(OVER_FIELD)))?;
+    let ((cut, long_key), _cut_wide) = parse_line(&format!("{}\t{}", "\\\\".repeat(OVER_FIELD), "\\t".repeat(OVER_FIELD)))?;
     assert_eq!((cut.chars().count(), long_key.chars().count()), (MAX_FIELD_CHARS, MAX_FIELD_CHARS));
     assert!(matches!(parse_line("a\\N\tb"), Err(RunError::BadRows)));
     assert!(matches!(parse_line("a\tb\\"), Err(RunError::BadRows)));
@@ -685,5 +702,54 @@ fn beaconing_names_are_the_entities_at_or_above_the_floor_sorted() -> TestResult
     let found = count_matches(&hunt, &lines)?;
     assert_eq!(found.names, vec!["alpha".to_owned(), "steady".to_owned()]);
     assert_eq!(found.count, found.names.len() as u64);
+    Ok(())
+}
+
+
+#[test]
+fn the_entity_is_kept_wide_for_the_alert_and_cut_for_the_grouping() -> TestResult {
+    let wide = format!("{}{}", "c".repeat(MAX_FIELD_CHARS), "w".repeat(MAX_ENTITY_SOURCE_CHARS));
+    let ((cut, _key), kept) = parse_line(&format!("{wide}\tk"))?;
+    assert_eq!(cut.chars().count(), MAX_FIELD_CHARS);
+    assert_eq!(kept.chars().count(), MAX_ENTITY_SOURCE_CHARS + 1);
+    assert!(kept.starts_with(&cut));
+    let ((_short_cut, _short_key), short) = parse_line("CORP\\\\alice\tk")?;
+    assert_eq!(short, "CORP\\alice");
+    Ok(())
+}
+
+
+#[test]
+fn two_rows_sharing_a_cut_with_different_wide_text_are_mixed() -> TestResult {
+    let prefix = "c".repeat(MAX_FIELD_CHARS);
+    let body = format!("{prefix}a\tbash\n{prefix}b\tbash\nother\tsolo\n{prefix}a\trare\n").into_bytes();
+    let hunt = StatHunt { max_matches: 0, ..rarity() };
+    let rows_read = read_rows(&mut &body[..], MAX_ROWS)?.ok_or("bound")?;
+    let outcome = outcome_of(&hunt, Some(rows_read))?;
+    let found = outcome.entities.ok_or("no entities")?;
+    assert_eq!(found.names.len(), HALF_WIDTH);
+    assert_eq!(found.wide.get(&prefix), Some(&WideText::Mixed));
+    assert_eq!(found.wide.get("other"), Some(&WideText::Text("other".to_owned())));
+    let same = format!("{prefix}a\trare\n{prefix}a\trare\n").into_bytes();
+    let again = outcome_of(&hunt, read_rows(&mut &same[..], MAX_ROWS)?)?.entities.ok_or("no entities")?;
+    assert_eq!(again.wide.get(&prefix), Some(&WideText::Text(format!("{prefix}a"))));
+    Ok(())
+}
+
+
+#[test]
+fn a_thousand_and_one_four_byte_characters_stay_within_the_row_budget_or_make_the_bound() -> TestResult {
+    let wide = "\u{1f600}".repeat(MAX_ENTITY_SOURCE_CHARS + 1);
+    let one = format!("{wide}\tk\n").into_bytes();
+    let within = read_rows(&mut &one[..], MAX_ROWS)?.ok_or("bound")?;
+    let ((cut, _key), kept) = within.first().ok_or("no row")?;
+    assert_eq!(
+        (cut.chars().count(), kept.chars().count()),
+        (MAX_FIELD_CHARS, MAX_ENTITY_SOURCE_CHARS + 1)
+    );
+    let many = one.repeat(MAX_ROWS as usize);
+    assert!(read_rows(&mut &many[..], MAX_ROWS)?.is_none());
+    let hunt = StatHunt { max_matches: 0, ..rarity() };
+    assert_eq!(outcome_of(&hunt, None)?.entities, None);
     Ok(())
 }
