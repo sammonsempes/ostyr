@@ -1,7 +1,7 @@
 use crate::types::TestResult;
 use agent_linux::exec_events::{
-    add_report, deliver, deliver_or_stop, exec_cap, exec_line, exec_lines, own_loss_text, status_due, status_line, system_offset, timestamp_text,
-    Delivery, ExecSink, Losses, DATASET_EXEC, DATASET_STATUS, EXEC_SPOOL_DIVISOR, STATUS_INTERVAL_SECONDS,
+    add_report, deliver, deliver_or_stop, exec_cap, exec_line, exec_lines, final_status, own_loss_text, status_due, status_line, status_timestamp,
+    system_offset, timestamp_text, Delivery, ExecSink, Losses, DATASET_EXEC, DATASET_STATUS, EXEC_SPOOL_DIVISOR, STATUS_INTERVAL_SECONDS,
 };
 use agent_linux::model::SourceSettings;
 use agent_linux::spool::append_within;
@@ -16,6 +16,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::Arc;
 use tempfile::tempdir;
+
+
+const STATUS_STAMP: &str = "2023-11-14T22:13:21Z";
+
+
+const ENVELOPE_LIMIT: usize = 1_048_576;
 
 
 const OFFSET_NANOS: i128 = 1_700_000_000_000_000_000;
@@ -207,6 +213,7 @@ fn an_exec_record_is_one_event_with_the_real_ids_and_no_identity_of_the_agent() 
     let stamp = timestamp_text(OFFSET_NANOS, SECOND_NANOS).ok_or("no timestamp")?;
     let event: Value = serde_json::from_str(&exec_line(&record(SETUID_PID, SETUID_REAL_UID, "pass\\x5cwd"), &stamp))?;
     assert_eq!(at(&event, "/event/dataset"), DATASET_EXEC);
+    assert_eq!(at(&event, "/ecs/version"), core_audit::ecs::ECS_VERSION);
     assert_eq!(at(&event, "/process/pid"), SETUID_PID);
     assert_eq!(at(&event, "/process/parent/pid"), 1);
     assert_eq!(at(&event, "/process/real_user/id"), "1000");
@@ -261,9 +268,10 @@ fn losses_keep_the_counter_faults_apart_from_the_sums() -> TestResult {
             counter_went_down: 1,
         }
     );
-    let line: Value = serde_json::from_str(&status_line(&third))?;
+    let line: Value = serde_json::from_str(&status_line(&third, STATUS_STAMP))?;
     let counts = at(&line, "/ostyr/exec_probe");
     assert_eq!(at(&line, "/event/dataset"), DATASET_STATUS);
+    assert_eq!(at(&line, "/ecs/version"), core_audit::ecs::ECS_VERSION);
     assert_eq!(
         (
             at(counts, "/counter_unknown"),
@@ -450,7 +458,7 @@ fn a_status_the_whole_bound_refuses_stays_pending_until_there_is_room() -> TestR
 
 
 #[test]
-fn a_time_refusal_is_counted_in_the_status_and_no_event_is_written() -> TestResult {
+fn a_time_refusal_is_counted_and_no_line_is_written_while_the_status_cannot_be_stamped() -> TestResult {
     let fixture = fixture(clock_zero)?;
     let far = ExecSink {
         offset: far_offset,
@@ -461,15 +469,41 @@ fn a_time_refusal_is_counted_in_the_status_and_no_event_is_written() -> TestResu
         Delivery::default(),
         &drained(vec![record(REFUSED_PID, 0, "a")], KernelDropped::Counted(0)),
     )?;
-    let events = spooled(&fixture.sink.spool)?;
-    assert!(events.iter().all(|event| at(event, "/event/dataset") == DATASET_STATUS));
-    assert_eq!(
-        status_events(&fixture.sink.spool)?
-            .first()
-            .map(|event| at(event, "/ostyr/exec_probe/bad_time")),
-        Some(&1.into())
-    );
-    assert_eq!(state.losses, Losses::default());
+    assert!(!fixture.sink.spool.exists());
+    assert_eq!(state.losses.bad_time, 1);
+    assert_eq!(state.last_status, None);
+    Ok(())
+}
+
+
+#[test]
+fn a_final_status_that_cannot_be_stamped_is_not_written() -> TestResult {
+    let fixture = fixture(clock_zero)?;
+    let far = ExecSink {
+        offset: far_offset,
+        ..fixture.sink.clone()
+    };
+    let losses = Losses {
+        limited: 1,
+        ..Losses::default()
+    };
+    assert!(!final_status(&far, &losses)?);
+    assert!(final_status(&fixture.sink, &losses)?);
+    assert_eq!(status_events(&fixture.sink.spool)?.len(), 1);
+    assert_eq!(status_timestamp(FAR_FUTURE_NANOS, 0), None);
+    Ok(())
+}
+
+
+#[test]
+fn every_exec_and_status_line_passes_the_siem_ingest_envelope_check() -> TestResult {
+    let stamp = timestamp_text(OFFSET_NANOS, SECOND_NANOS).ok_or("no timestamp")?;
+    let exec = exec_line(&record(FIRST_PID, 0, "a"), &stamp);
+    let status_stamp = status_timestamp(OFFSET_NANOS, 1).ok_or("no status timestamp")?;
+    let status = status_line(&Losses::default(), &status_stamp);
+    assert!(siem_ingest::parse::check_message(exec.as_bytes(), ENVELOPE_LIMIT).is_ok());
+    assert!(siem_ingest::parse::check_message(status.as_bytes(), ENVELOPE_LIMIT).is_ok());
+    assert!(siem_ingest::parse::check_message(status_line(&Losses::default(), "").as_bytes(), ENVELOPE_LIMIT).is_err());
     Ok(())
 }
 

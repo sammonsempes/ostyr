@@ -1,5 +1,6 @@
 use crate::spool::append_within;
 use crate::types::{MonotonicFn, OffsetFn, SharedSource, SpoolLock};
+use core_audit::ecs::ECS_VERSION;
 use ebpf_probes::drain::{DrainReport, Drained, KernelDropped};
 use ebpf_probes::record::ExecRecord;
 use serde_json::json;
@@ -25,6 +26,9 @@ pub const DATASET_STATUS: &str = "ostyr.exec_probe.status";
 
 
 pub const NANOS_PER_SECOND: i128 = 1_000_000_000;
+
+
+pub const NANOS_PER_SECOND_U64: u64 = 1_000_000_000;
 
 
 /// Where the exec producer writes and the clocks it reads.
@@ -86,6 +90,7 @@ pub fn timestamp_text(offset: i128, monotonic_ns: u64) -> Option<String> {
 pub fn exec_line(record: &ExecRecord, timestamp: &str) -> String {
     json!({
         "@timestamp": timestamp,
+        "ecs": {"version": ECS_VERSION},
         "event": {"kind": "event", "category": ["process"], "type": ["start"], "dataset": DATASET_EXEC},
         "process": {
             "pid": record.pid,
@@ -135,8 +140,10 @@ pub fn status_due(losses: &Losses, last_status: Option<u64>, now: u64) -> bool {
 
 
 /// The status event: every count under its own name, the two counter faults never folded into `kernel_dropped`.
-pub fn status_line(losses: &Losses) -> String {
+pub fn status_line(losses: &Losses, timestamp: &str) -> String {
     json!({
+        "@timestamp": timestamp,
+        "ecs": {"version": ECS_VERSION},
         "event": {"kind": "state", "category": ["process"], "type": ["info"], "dataset": DATASET_STATUS},
         "ostyr": {"exec_probe": {
             "limited": losses.limited,
@@ -149,6 +156,12 @@ pub fn status_line(losses: &Losses) -> String {
         }},
     })
     .to_string()
+}
+
+
+/// `@timestamp` of a status event at `seconds` of the monotonic clock: none when it leaves RFC 3339's range, as for a record.
+pub fn status_timestamp(offset: i128, seconds: u64) -> Option<String> {
+    timestamp_text(offset, seconds.saturating_mul(NANOS_PER_SECOND_U64))
 }
 
 
@@ -171,8 +184,12 @@ pub fn deliver(sink: &ExecSink, state: Delivery, drained: &Drained) -> io::Resul
         ..add_report(state.losses, &drained.report)
     };
     let now = (sink.monotonic)();
-    let status = [status_line(&pending)];
-    let sent = status_due(&pending, state.last_status, now) && append_within(&sink.lock, &sink.spool, &sink.sending, bound, &status)?;
+    let status: Vec<String> = status_timestamp((sink.offset)(), now)
+        .iter()
+        .map(|text| status_line(&pending, text))
+        .collect();
+    let sent =
+        status_due(&pending, state.last_status, now) && !status.is_empty() && append_within(&sink.lock, &sink.spool, &sink.sending, bound, &status)?;
     own_loss_text(spool_full, bad_time).iter().for_each(|text| tracing::warn!("{text}"));
     Ok(if sent {
         Delivery {
@@ -222,8 +239,11 @@ impl Drop for ThreadDelivery {
 /// The pending counts as one status line within the whole `max_spool_bytes`, whatever the interval; `false` when nothing is pending or the bound refuses it.
 pub fn final_status(sink: &ExecSink, losses: &Losses) -> io::Result<bool> {
     let bound = sink.settings.load().max_spool_bytes;
-    let status = [status_line(losses)];
-    if losses == &Losses::default() {
+    let status: Vec<String> = status_timestamp((sink.offset)(), (sink.monotonic)())
+        .iter()
+        .map(|text| status_line(losses, text))
+        .collect();
+    if losses == &Losses::default() || status.is_empty() {
         Ok(false)
     } else {
         append_within(&sink.lock, &sink.spool, &sink.sending, bound, &status)
