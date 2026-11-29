@@ -107,6 +107,8 @@ pub enum TransportKind {
     Io { kind: std::io::ErrorKind },
     #[error("the HTTP exchange was refused")]
     Protocol,
+    #[error("the reply is larger than the limit")]
+    BodyTooLarge,
 }
 
 
@@ -118,6 +120,7 @@ pub fn transport_kind(error: &ureq::Error) -> TransportKind {
         ureq::Error::Io(source) if source.kind() == std::io::ErrorKind::InvalidData => TransportKind::Tls,
         ureq::Error::Io(source) => TransportKind::Io { kind: source.kind() },
         ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => TransportKind::Connect,
+        ureq::Error::BodyExceedsLimit(_) => TransportKind::BodyTooLarge,
         _ => TransportKind::Protocol,
     }
 }

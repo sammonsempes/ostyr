@@ -93,6 +93,186 @@ pub enum Command {
         #[command(subcommand)]
         action: CertsCommand,
     },
+    Compliance {
+        #[command(subcommand)]
+        action: ComplianceCommand,
+    },
+    Dhcp {
+        #[command(subcommand)]
+        action: DhcpCommand,
+    },
+    Posture {
+        #[command(subcommand)]
+        action: PostureCommand,
+    },
+}
+
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Verdict {
+    Fail,
+    Error,
+    Excepted,
+    Pass,
+    All,
+}
+
+
+#[derive(Subcommand)]
+pub enum ComplianceCommand {
+    /// Lists the control results (failing ones unless `--verdict` says otherwise); the next cursor is printed when there are more.
+    List {
+        #[arg(long, value_enum)]
+        verdict: Option<Verdict>,
+        #[arg(long, allow_hyphen_values = true)]
+        baseline: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=500))]
+        limit: Option<u32>,
+        /// The cursor exactly as the previous page printed it.
+        #[arg(long, allow_hyphen_values = true)]
+        cursor: Option<String>,
+    },
+    /// Shows the control results of one asset.
+    Show { asset: String },
+}
+
+
+#[derive(Subcommand)]
+pub enum DhcpCommand {
+    /// Looks up who held an address at a time (default now).
+    At {
+        address: String,
+        /// Unix time in seconds.
+        #[arg(long, allow_hyphen_values = true)]
+        at: Option<String>,
+    },
+    /// Looks up the leases of a MAC address in a window of at most 400 days (default: the 400 days ending now).
+    Mac {
+        mac: String,
+        #[arg(long, allow_hyphen_values = true)]
+        from: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        to: Option<String>,
+    },
+}
+
+
+#[derive(Subcommand)]
+pub enum PostureCommand {
+    /// Reads one account's stored cloud posture findings, highest severity first.
+    Findings {
+        account: String,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=500))]
+        limit: Option<u32>,
+        /// The cursor exactly as the previous page printed it.
+        #[arg(long, allow_hyphen_values = true)]
+        cursor: Option<String>,
+    },
+}
+
+
+#[derive(Deserialize)]
+pub struct StateRow {
+    pub baseline: String,
+    pub control: String,
+    pub asset: String,
+    pub verdict: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub first_failed: Option<String>,
+    pub last_seen: String,
+}
+
+
+#[derive(Deserialize)]
+pub struct StateListReply {
+    pub items: Vec<StateRow>,
+    pub skipped: usize,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub next_cursor: Option<String>,
+}
+
+
+#[derive(Deserialize)]
+pub struct StateAssetReply {
+    pub items: Vec<StateRow>,
+    pub skipped: usize,
+    pub truncated: bool,
+}
+
+
+#[derive(Deserialize)]
+pub struct LeaseRow {
+    pub address: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub mac: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub hostname: Option<String>,
+    pub hostname_refused: bool,
+    pub starts: String,
+    pub ends: String,
+    pub action: String,
+    pub subnet_id: i64,
+}
+
+
+#[derive(Deserialize)]
+pub struct LeaseReply {
+    pub intervals: Vec<LeaseRow>,
+    pub skipped: usize,
+    pub truncated: bool,
+}
+
+
+#[derive(Deserialize)]
+pub struct PostureRun {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub run_id: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub finished_micros: Option<i64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub refused_micros: Option<i64>,
+    pub refused_items: u64,
+    pub items: u64,
+    pub unparsable: u64,
+    pub bad_field: u64,
+    pub duplicate: u64,
+    pub foreign_account: u64,
+    pub refused_pass: u64,
+    pub refused_muted: u64,
+    pub refused_manual: u64,
+    pub refused_fail: u64,
+    pub store_refused: u64,
+    pub refusal_pending: bool,
+}
+
+
+#[derive(Deserialize)]
+pub struct PostureFinding {
+    pub uid: String,
+    pub check_id: String,
+    pub status: String,
+    pub severity: String,
+    pub provider: String,
+    pub account: String,
+    pub region: String,
+    pub resource_uid: String,
+    pub resource_type: String,
+    pub time_unix: i64,
+    pub title: String,
+    pub title_cut: usize,
+    pub detail: String,
+    pub detail_cut: usize,
+}
+
+
+#[derive(Deserialize)]
+pub struct PostureReply {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub run: Option<PostureRun>,
+    pub unservable: usize,
+    pub items: Vec<PostureFinding>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub next_cursor: Option<String>,
 }
 
 
