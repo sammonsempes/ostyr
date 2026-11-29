@@ -9,6 +9,7 @@ publish = false
 clap = { version = "4", features = ["derive"] }
 core-audit = { path = "../core-audit" }
 core-config = { path = "../core-config" }
+data-encoding = "2"
 dirs = "6"
 log = { version = "0.4", features = ["max_level_debug", "release_max_level_debug"] }
 serde = { version = "1", features = ["derive"] }
@@ -23,9 +24,12 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 [dev-dependencies]
 axum = "0.8"
 cert-inventory = { path = "../cert-inventory" }
+cloud-posture = { path = "../cloud-posture" }
 cmdb = { path = "../cmdb" }
+compliance = { path = "../compliance" }
 core-api = { path = "../core-api" }
 core-auth = { path = "../core-auth" }
+dhcp-kea = { path = "../dhcp-kea" }
 grc = { path = "../grc" }
 oncall = { path = "../oncall" }
 status-page = { path = "../status-page" }

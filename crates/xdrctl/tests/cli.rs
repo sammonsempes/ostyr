@@ -1,3 +1,4 @@
+mod compliance_dhcp_posture;
 mod groups;
 mod oncall_certs;
 mod reports;

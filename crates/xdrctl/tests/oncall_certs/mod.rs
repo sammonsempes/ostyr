@@ -224,7 +224,7 @@ fn hostile_text_is_escaped_in_both_outputs() -> TestResult {
 
 
 #[test]
-fn hostile_cursor_is_printed_shell_inert_and_round_trips() -> TestResult {
+fn hostile_cursor_is_never_printed_and_a_valid_one_round_trips() -> TestResult {
     let hostile = ["x';id;'", "a b", "a\nb", "`id`", "$(id)"];
     for cursor in hostile {
         let body = static_text(format!(
@@ -232,18 +232,18 @@ fn hostile_cursor_is_printed_shell_inert_and_round_trips() -> TestResult {
             serde_json::to_string(cursor)?
         ));
         let (listed, _) = run(&["certs", "list"], STATUS_OK, body)?;
-        let line = listed
-            .out
-            .lines()
-            .find(|text| text.starts_with("next cursor: "))
-            .ok_or("no cursor line")?;
-        let printed = line.trim_start_matches("next cursor: ");
-        assert!(!printed.is_empty());
         assert!(
-            printed.chars().all(|found| found.is_ascii_alphanumeric() || "._~%-".contains(found)),
-            "{printed}"
+            listed.out.lines().last().is_some_and(|line| line.starts_with("unusable server cursor")),
+            "{}",
+            listed.out
         );
+        assert!(!listed.out.contains("next cursor"));
+        assert!(!listed.out.contains(&cursor.replace(' ', "%20")) && !listed.out.contains(cursor));
     }
+    let flood = "\\u001b".repeat(FLOOD_ROWS);
+    let big = static_text(format!("{{\"items\":[],\"skipped\":0,\"next_cursor\":\"{flood}\"}}"));
+    let (flooded, _) = run(&["certs", "list"], STATUS_OK, big)?;
+    assert!(flooded.out.len() < OVERSIZE);
     let (round, urls) = run(&["certs", "list", "--cursor", &format!("12%3A{FINGERPRINT}")], STATUS_OK, EMPTY_CERTS)?;
     assert_eq!(round.code, SUCCESS);
     assert_eq!(

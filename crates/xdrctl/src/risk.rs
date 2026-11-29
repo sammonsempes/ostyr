@@ -6,7 +6,7 @@ use crate::error::CliError;
 use crate::model::{Context, HttpMethod, Report, RiskEntityRow, RiskKind, RiskListReply, RiskShowReply, RiskTruncatedView};
 
 
-pub const RISK_ID_MAX_BYTES: usize = 256;
+pub const RISK_ID_MAX_CHARS: usize = 256;
 
 
 pub const STATUS_UNAVAILABLE: u16 = 503;
@@ -20,9 +20,9 @@ pub fn kind_word(kind: RiskKind) -> &'static str {
 }
 
 
-/// The id grammar checked before any request: 1 to 256 bytes (the server's `MAX_ENTITY_ID_BYTES`), no hidden character, no leading `-`.
+/// Checked before any request: 1 to 256 characters (so a CJK name the server accepts passes), no hidden character, no leading `-`.
 pub fn valid_risk_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= RISK_ID_MAX_BYTES && !id.starts_with('-') && !id.chars().any(is_hidden)
+    !id.is_empty() && id.chars().nth(RISK_ID_MAX_CHARS).is_none() && !id.starts_with('-') && !id.chars().any(is_hidden)
 }
 
 
