@@ -291,6 +291,18 @@ impl Default for MetricsSettings {
 pub struct MetricsMemory {
     pub boot_id: Option<String>,
     pub cpu: Option<CpuTimes>,
+    pub identity: HostIdentity,
+    pub identity_read_at: Option<u64>,
+}
+
+
+/// The host identity read from the hostname file and `/etc/os-release`; each field is absent when refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostIdentity {
+    pub name: Option<String>,
+    pub os_id: Option<String>,
+    pub os_name: Option<String>,
+    pub os_version: Option<String>,
 }
 
 

@@ -5,7 +5,7 @@ use agent_linux::capabilities::read_bounded;
 use agent_linux::error::SourceError;
 use agent_linux::hostmetrics::MAX_MOUNTS;
 use agent_linux::metrics::{busy_ratio, metrics_line, run_metrics};
-use agent_linux::model::{HostSample, MetricsEnv, MetricsMemory, MetricsSettings, MetricsTotals, SourceSettings};
+use agent_linux::model::{HostIdentity, HostSample, MetricsEnv, MetricsMemory, MetricsSettings, MetricsTotals, SourceSettings};
 use agent_linux::settings::invalid_metrics_settings;
 use agent_linux::types::{SharedMetrics, SharedSource, SpoolLock};
 use arc_swap::ArcSwap;
@@ -299,6 +299,7 @@ fn the_ratio_needs_a_known_boot_both_times_and_both_cpu_readings() -> TestResult
     let memory = |boot: Option<&str>| MetricsMemory {
         boot_id: boot.map(str::to_owned),
         cpu,
+        ..MetricsMemory::default()
     };
     assert!(busy_ratio(&memory(Some(BOOT_A)), &known(Some(BOOT_A), later)).is_some());
     assert!(busy_ratio(&memory(Some(BOOT_A)), &known(Some(BOOT_B), later)).is_none());
@@ -360,9 +361,10 @@ async fn omitted_mounts_travel_in_the_line() -> TestResult {
 
 #[test]
 fn an_empty_sample_has_no_metric_keys() -> TestResult {
-    let line: Value = serde_json::from_str(&metrics_line(&HostSample::default(), None))?;
+    let line: Value = serde_json::from_str(&metrics_line(&HostSample::default(), &HostIdentity::default(), None))?;
     assert_eq!(line.get("metrics").and_then(Value::as_object).map(|found| found.len()), Some(0));
-    assert_eq!(line.get("host").and_then(Value::as_object).map(|found| found.len()), Some(0));
+    assert_eq!(line.pointer("/host/os/type"), Some(&Value::from("linux")));
+    assert!(line.pointer("/host/boot_id").is_none());
     Ok(())
 }
 

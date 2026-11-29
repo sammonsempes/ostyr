@@ -5,9 +5,10 @@ use crate::types::SpoolLock;
 use flate2::read::GzDecoder;
 use serde_json::json;
 use std::fmt::{self, Display, Formatter};
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::iter::once;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 
@@ -133,9 +134,10 @@ pub fn missing_names(mode: &Mode) -> Vec<String> {
 }
 
 
-/// Reads at most `cap` bytes of the file: `None` when it is absent, `TooLarge` when it holds more.
+/// Reads at most `cap` bytes of the file: `None` when it is absent, `NotRegular` for a FIFO or device (judged on the handle), `TooLarge` when it holds more.
 pub fn read_bounded(path: &Path, cap: u64) -> Result<Option<Vec<u8>>, CapabilityError> {
-    match File::open(path) {
+    match OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path) {
+        Ok(file) if !file.metadata()?.is_file() => Err(CapabilityError::NotRegular(path.to_path_buf())),
         Ok(file) => {
             let mut bytes = Vec::new();
             file.take(cap + 1).read_to_end(&mut bytes)?;

@@ -8,6 +8,7 @@ mod exec_probe;
 mod fim;
 mod follow;
 mod hostmetrics;
+mod identity;
 mod isolation;
 #[cfg(target_os = "linux")]
 mod kill;

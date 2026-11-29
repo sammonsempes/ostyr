@@ -34,6 +34,12 @@ pub const FLAT_BOOT_ID: &str = "host.boot_id";
 pub const NESTED_BOOT_ID: &str = "boot_id";
 
 
+pub const DESCRIPTIVE_KEYS: [&str; 3] = ["name", "hostname", "os"];
+
+
+pub const FLAT_OS_PREFIX: &str = "host.os.";
+
+
 pub const MOUNT_LABEL: &str = "mountpoint";
 
 
@@ -353,19 +359,24 @@ pub fn identify(event: &HostEvent, agent_id: &str, limits: &Limits) -> Result<Re
 }
 
 
-/// Payload keys that claim a time or a host identity: they never reach a row, only this count.
+pub fn is_descriptive_flat(key: &str) -> bool {
+    key.strip_prefix(HOST_PREFIX).is_some_and(|rest| DESCRIPTIVE_KEYS.contains(&rest)) || key.starts_with(FLAT_OS_PREFIX)
+}
+
+
+/// Payload keys that claim a time or a host identity: they never reach a row, only this count; descriptive host keys are not claims.
 pub fn ignored_identity(keys: &Keys) -> usize {
     let flat = keys
         .top
         .keys()
-        .filter(|key| key.as_str() == TIMESTAMP_KEY || (key.starts_with(HOST_PREFIX) && key.as_str() != FLAT_BOOT_ID))
+        .filter(|key| key.as_str() == TIMESTAMP_KEY || (key.starts_with(HOST_PREFIX) && key.as_str() != FLAT_BOOT_ID && !is_descriptive_flat(key)))
         .count();
     let nested = keys
         .shape
         .host
         .iter()
         .flat_map(KeySet::keys)
-        .filter(|key| key.as_str() != NESTED_BOOT_ID)
+        .filter(|key| key.as_str() != NESTED_BOOT_ID && !DESCRIPTIVE_KEYS.contains(&key.as_str()))
         .count();
     flat + nested
 }

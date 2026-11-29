@@ -1,5 +1,5 @@
 use crate::capabilities::{read_text, MAX_SMALL_BYTES};
-use crate::model::{CpuTimes, HostSample, LoadAverage, MountStat, MountSurvey};
+use crate::model::{CpuTimes, HostIdentity, HostSample, LoadAverage, MountStat, MountSurvey};
 use crate::types::{ReadFn, StatFn};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,21 @@ pub const BOOT_ID_FILE: &str = "proc/sys/kernel/random/boot_id";
 
 
 pub const UPTIME_FILE: &str = "proc/uptime";
+
+
+pub const HOSTNAME_FILE: &str = "proc/sys/kernel/hostname";
+
+
+pub const OS_RELEASE_FILE: &str = "etc/os-release";
+
+
+pub const MAX_HOSTNAME_CHARS: usize = 64;
+
+
+pub const MAX_HOSTNAME_READ_BYTES: u64 = 65;
+
+
+pub const MAX_OS_VALUE_CHARS: usize = 64;
 
 
 const BYTES_PER_KB: u64 = 1024;
@@ -199,5 +214,61 @@ pub fn stat_mounts(paths: &[PathBuf], stat: StatFn) -> MountSurvey {
         mounts: outcomes.into_iter().flatten().collect(),
         failed,
         omitted,
+    }
+}
+
+
+/// An RFC 1123 host name (letters, digits, `.` and `-`, no leading `.` or `-`) of at most `MAX_HOSTNAME_CHARS`; anything else is refused.
+pub fn parse_hostname(text: &str) -> Option<String> {
+    let name = text.strip_suffix('\n').unwrap_or(text);
+    let shaped = !name.is_empty()
+        && name.len() <= MAX_HOSTNAME_CHARS
+        && !name.starts_with(['-', '.'])
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'.');
+    shaped.then(|| name.to_owned())
+}
+
+
+/// One `KEY=value` of `os-release` (quotes stripped) and its refusal count (0 or 1): a repeated key, an empty, long or non-printable value.
+pub fn os_release_field(text: &str, key: &str) -> (Option<String>, u64) {
+    let prefix = format!("{key}=");
+    let found: Vec<&str> = text.lines().filter_map(|line| line.strip_prefix(prefix.as_str())).collect();
+    let kept = match found.as_slice() {
+        [single] => Some(unquoted(single)),
+        _ => None,
+    }
+    .filter(|value| !value.is_empty() && value.len() <= MAX_OS_VALUE_CHARS && value.bytes().all(|byte| (b' '..=b'~').contains(&byte)))
+    .map(str::to_owned);
+    let refused = u64::from(kept.is_none() && !found.is_empty());
+    (kept, refused)
+}
+
+
+fn unquoted(value: &str) -> &str {
+    ['"', '\'']
+        .iter()
+        .find_map(|quote| value.strip_prefix(*quote).and_then(|rest| rest.strip_suffix(*quote)))
+        .unwrap_or(value)
+}
+
+
+/// The identity under `root`; a refused or unreadable field is absent and the refusals are logged as a count, never the value.
+pub fn read_identity(root: &Path, read: ReadFn) -> HostIdentity {
+    let hostname = read_text(root, HOSTNAME_FILE, read, MAX_HOSTNAME_READ_BYTES);
+    let release_text = read_text(root, OS_RELEASE_FILE, read, MAX_SMALL_BYTES);
+    let release = release_text.as_deref().unwrap_or("");
+    let name = hostname.as_deref().and_then(parse_hostname);
+    let (os_id, id_refused) = os_release_field(release, "ID");
+    let (os_name, name_refused) = os_release_field(release, "NAME");
+    let (os_version, version_refused) = os_release_field(release, "VERSION_ID");
+    let refused = id_refused + name_refused + version_refused + u64::from(hostname.is_some() && name.is_none());
+    if refused > 0 {
+        tracing::warn!(refused, "host identity fields refused");
+    }
+    HostIdentity {
+        name,
+        os_id,
+        os_name,
+        os_version,
     }
 }

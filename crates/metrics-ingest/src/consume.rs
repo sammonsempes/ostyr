@@ -3,7 +3,7 @@ use crate::consumer_settings::{metrics_view, Engines, MAX_METRICS_BATCH_MESSAGES
 use crate::host::{classify_event, host_rows};
 use crate::identity::{agent_from_ids, stored_time, IdentityRefusal};
 use crate::insert::{encode_rows, insert_batches, Batch, EncodeError, InsertError, RefusedRow};
-use crate::model::{HostCaller, Refusal};
+use crate::model::{DropReason, HostCaller, Refusal};
 use crate::send::clickhouse_sender;
 use crate::settings::MetricsSettings;
 use crate::types::{Dropped, NowFn, StoreFn, Tally};
@@ -225,6 +225,10 @@ pub fn log_report(report: &ConsumeReport) {
         let dropped: Vec<String> = report.dropped.iter().map(|(reason, amount)| format!("{reason}={amount}")).collect();
         let dropped_text = dropped.join(" ");
         info!(fetched, rows, %tally, dropped = %dropped_text, "metrics consumer cycle");
+        let claims = report.dropped.get(&DropReason::PayloadIdentityIgnored).copied().unwrap_or(0);
+        if claims > 0 {
+            warn!(claims, "payload identity claims ignored");
+        }
     }
 }
 
