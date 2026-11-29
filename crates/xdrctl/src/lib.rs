@@ -3,12 +3,14 @@
 pub mod alerts;
 pub mod assets;
 pub mod cases;
+pub mod certs;
 pub mod cli;
 pub mod commands;
 pub mod error;
 pub mod groups;
 pub mod http;
 pub mod model;
+pub mod oncall;
 pub mod reports;
 pub mod risk;
 pub mod session;

@@ -8753,6 +8753,7 @@ name = "xdrctl"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "cert-inventory",
  "clap",
  "cmdb",
  "core-api",
@@ -8762,6 +8763,7 @@ dependencies = [
  "dirs",
  "grc",
  "log",
+ "oncall",
  "percent-encoding",
  "rcgen",
  "serde",

@@ -1,13 +1,15 @@
 use crate::alerts::{alerts_list, alerts_show, escape_json, printable};
 use crate::assets::{assets_list, assets_show};
 use crate::cases::{cases_list, cases_show};
+use crate::certs::{certs_list, certs_show};
 use crate::commands::{apply_command, audit_verify, config_validate, login, logout, plan_command, whoami};
 use crate::error::CliError;
 use crate::groups::alert_groups;
 use crate::model::{
-    AlertsCommand, AssetsCommand, AttackPathsCommand, AuditCommand, CasesCommand, Cli, Command, ConfigCommand, Context, GrcCommand, OutputFormat,
-    Report, RiskCommand, VulnsCommand,
+    AlertsCommand, AssetsCommand, AttackPathsCommand, AuditCommand, CasesCommand, CertsCommand, Cli, Command, ConfigCommand, Context, GrcCommand,
+    OncallCommand, OutputFormat, Report, RiskCommand, VulnsCommand,
 };
+use crate::oncall::{oncall_list, oncall_show};
 use crate::reports::{attack_paths_list, attack_paths_show, grc_list, grc_show};
 use crate::risk::{risk_list, risk_show};
 use crate::session::session_path;
@@ -95,6 +97,22 @@ pub fn execute(
         Command::AttackPaths {
             action: AttackPathsCommand::Show { id },
         } => attack_paths_show(&ctx, id),
+        Command::Oncall {
+            action: OncallCommand::List { limit },
+        } => oncall_list(&ctx, *limit),
+        Command::Oncall {
+            action: OncallCommand::Show { id },
+        } => oncall_show(&ctx, id),
+        Command::Certs {
+            action: CertsCommand::List {
+                expiring_before,
+                limit,
+                cursor,
+            },
+        } => certs_list(&ctx, expiring_before.as_deref(), *limit, cursor.as_deref()),
+        Command::Certs {
+            action: CertsCommand::Show { fingerprint },
+        } => certs_show(&ctx, fingerprint),
     }
 }
 
