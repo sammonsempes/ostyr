@@ -86,6 +86,8 @@ pub enum ListenerKind {
     #[default]
     Syslog,
     Netflow,
+    #[serde(rename = "snmp_trap")]
+    SnmpTrap,
 }
 
 

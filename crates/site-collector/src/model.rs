@@ -1,5 +1,6 @@
 use crate::error::ParseError;
 use crate::types::{Millis, SourceMap};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
 use thiserror::Error;
@@ -170,6 +171,13 @@ pub enum Outcome {
 pub const MAX_TRAP_BYTES: usize = 1472;
 
 
+pub const TRAP_FRAME_VERSION: u8 = 1;
+
+
+/// A stored trap frame is one spool payload at most: a rendered trap over it is refused and counted as too long.
+pub const MAX_TRAP_FRAME_BYTES: usize = crate::spool_model::MAX_PAYLOAD_BYTES;
+
+
 pub const MAX_OID_ARCS: usize = 128;
 
 
@@ -202,14 +210,14 @@ impl Default for TrapLimits {
 }
 
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrapVersion {
     V1,
     V2c,
 }
 
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrapKind {
     TrapV1,
     TrapV2,
@@ -217,14 +225,16 @@ pub enum TrapKind {
 }
 
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrapVarbind {
     pub oid: String,
     pub value: String,
 }
 
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrapRecord {
     pub version: TrapVersion,
     pub kind: TrapKind,

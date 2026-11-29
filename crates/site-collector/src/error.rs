@@ -111,6 +111,8 @@ pub enum ForwardError {
     Encode(#[from] core_export::error::ExportError),
     #[error("a spooled flow frame cannot be decoded")]
     Frame(#[from] FlowFrameError),
+    #[error("a spooled trap frame cannot be decoded")]
+    TrapFrame(#[from] TrapFrameError),
 }
 
 
@@ -126,6 +128,27 @@ pub enum FlowFrameError {
     UnknownVersion(u64),
     #[error("the flow frame has no exporter")]
     MissingExporter,
+}
+
+
+#[derive(Debug, Error)]
+pub enum TrapFrameError {
+    #[error("the trap frame is {0} bytes, over the frame bound")]
+    TooLarge(usize),
+    #[error("the trap frame is not a strict trap record")]
+    Json(#[from] serde_json::Error),
+    #[error("the trap frame has no integer version")]
+    MissingVersion,
+    #[error("the trap frame has version {0}, not a known one")]
+    UnknownVersion(u64),
+    #[error("the trap frame has no source")]
+    MissingSource,
+    #[error("the trap frame has no record")]
+    MissingRecord,
+    #[error("the trap frame has a field it does not define")]
+    ExtraField,
+    #[error("the trap frame holds more varbinds than the ceiling")]
+    TooManyVarbinds,
 }
 
 

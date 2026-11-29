@@ -1,6 +1,6 @@
 use crate::dirfs::{open_read, write_text_atomic};
-use crate::error::{FlowFrameError, ForwardError};
-use crate::event::flow_events;
+use crate::error::{FlowFrameError, ForwardError, TrapFrameError};
+use crate::event::{flow_events, trap_event};
 use crate::flow_frame::{decode_flow_frame, single_flow_batch};
 use crate::forward_model::{
     EventLines, ForwardLimits, ForwardReport, CURSOR_FILE, CURSOR_MAX_BYTES, CURSOR_TEMPORARY, FACILITY_NAMES, MAX_FORWARD_BATCH_RECORDS,
@@ -11,6 +11,7 @@ use crate::model::{SyslogRecord, FACILITY_WEIGHT, MAX_APP_BYTES};
 use crate::parse::parse_syslog;
 use crate::spool::{acknowledge, read_from};
 use crate::spool_model::{Record, Spool};
+use crate::trap_frame::decode_trap_frame;
 use crate::types::{CursorWriter, DirHandle, SyncFn};
 use agent_channel::spool::{append_back, suffixed, SENDING_SUFFIX};
 use core_export::ecs::{blank_event, to_json, EcsEvent, EventFields, HostFields};
@@ -185,6 +186,13 @@ pub fn event_line(record: &Record, kind: ListenerKind, epoch: &str, now: OffsetD
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(EventLines { lines, time_substituted: 0 })
         }
+        ListenerKind::SnmpTrap => {
+            let (source, trap) = decode_trap_frame(&record.payload)?;
+            Ok(EventLines {
+                lines: vec![to_json(&trap_event(&trap, source, epoch, record.sequence, now))?],
+                time_substituted: 0,
+            })
+        }
     }
 }
 
@@ -199,13 +207,23 @@ pub fn forward_error_kind(error: &ForwardError) -> String {
             source.column()
         ),
         ForwardError::Frame(inner) => inner.to_string(),
+        ForwardError::TrapFrame(TrapFrameError::Json(source)) => format!(
+            "the trap frame is not a strict trap record ({:?}, line {}, column {})",
+            source.classify(),
+            source.line(),
+            source.column()
+        ),
+        ForwardError::TrapFrame(inner) => inner.to_string(),
         other => other.to_string(),
     }
 }
 
 
 pub fn is_unknown_version(error: &ForwardError) -> bool {
-    matches!(error, ForwardError::Frame(FlowFrameError::UnknownVersion(_)))
+    matches!(
+        error,
+        ForwardError::Frame(FlowFrameError::UnknownVersion(_)) | ForwardError::TrapFrame(TrapFrameError::UnknownVersion(_))
+    )
 }
 
 
