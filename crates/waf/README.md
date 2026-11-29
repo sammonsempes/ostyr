@@ -7,6 +7,7 @@
 `routes_file`, `out_dir`, `admin_socket` and `audit_file` are plain absolute paths. `deadline_seconds` is 1 to 120 (default 30).
 
 - `audit_file` must not be the settings file, the routes file or `<out_dir>/caddy.json` (the service refuses to start). On every delivery the open audit file is compared by device and inode with `caddy.json` and the other files the delivery creates in `out_dir`, and must have one link: a symlink, bind mount or hard link made at any time refuses that delivery (audited `denied`, the old configuration kept).
+- The directories of the settings file, the routes file and `ca_root_file` must be owned by the service user (root under the shipped unit) and not writable by group or others.
 - Caddy must listen for its admin API on `admin_socket` (a Unix socket whose parent directory is 0700 and owned by the service user).
 
 ## Stopping
