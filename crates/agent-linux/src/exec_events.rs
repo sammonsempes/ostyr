@@ -1,7 +1,7 @@
 use crate::spool::append_within;
 use crate::types::{MonotonicFn, OffsetFn, SharedSource, SpoolLock};
 use core_audit::ecs::ECS_VERSION;
-use ebpf_probes::drain::{DrainReport, Drained, KernelDropped};
+use ebpf_probes::drain::{missing_exec_drain, DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
 use ebpf_probes::record::ExecRecord;
 use serde_json::json;
 use std::io;
@@ -53,6 +53,9 @@ pub struct Losses {
     pub bad_time: u64,
     pub counter_unknown: u64,
     pub counter_went_down: u64,
+    pub recursion_missed: u64,
+    pub recursion_unknown: u64,
+    pub recursion_went_down: u64,
 }
 
 
@@ -122,7 +125,16 @@ pub fn add_report(losses: Losses, report: &DrainReport) -> Losses {
         KernelDropped::Unknown => (0, 1, 0),
         KernelDropped::CounterWentDown => (0, 0, 1),
     };
+    let (missed, recursion_unknown, recursion_went_down) = match report.recursion_misses {
+        RecursionMisses::Counted(count) => (count, 0, 0),
+        RecursionMisses::Unknown => (0, 1, 0),
+        RecursionMisses::CounterWentDown => (0, 0, 1),
+        RecursionMisses::Unsupported => (0, 0, 0),
+    };
     Losses {
+        recursion_missed: losses.recursion_missed.saturating_add(missed),
+        recursion_unknown: losses.recursion_unknown.saturating_add(recursion_unknown),
+        recursion_went_down: losses.recursion_went_down.saturating_add(recursion_went_down),
         limited: losses.limited.saturating_add(report.limited),
         kernel_dropped: losses.kernel_dropped.saturating_add(dropped),
         refused: losses.refused.saturating_add(report.refused),
@@ -153,6 +165,9 @@ pub fn status_line(losses: &Losses, timestamp: &str) -> String {
             "bad_time": losses.bad_time,
             "counter_unknown": losses.counter_unknown,
             "counter_went_down": losses.counter_went_down,
+            "recursion_missed": losses.recursion_missed,
+            "recursion_unknown": losses.recursion_unknown,
+            "recursion_went_down": losses.recursion_went_down,
         }},
     })
     .to_string()
@@ -233,6 +248,18 @@ impl Drop for ThreadDelivery {
             .inspect_err(|error| tracing::warn!(%error, "final exec status not written"))
             .ok();
     }
+}
+
+
+/// The exec drain of one poll; a poll that carries none reads as the unknown exec drain (the loader already guarantees one).
+pub fn exec_drain(drains: Vec<ProbeDrain>) -> Drained {
+    drains
+        .into_iter()
+        .find_map(|entry| match entry.drained {
+            ProbeDrained::Exec(drained) => Some(drained),
+            ProbeDrained::File(_) => None,
+        })
+        .unwrap_or_else(missing_exec_drain)
 }
 
 

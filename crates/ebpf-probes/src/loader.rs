@@ -5,16 +5,16 @@ use crate::btf::{read_task_offsets, require_64_bit, Unsupported, REASON_UNREADAB
 use crate::btf_file::{offset_globals, read_file_offsets, FileOffsets};
 use crate::capability::{create_unseen_from_reader, OSRELEASE_PATH};
 use crate::drain::{
-    classify_read, decode_batch, drain_read, finish_drain, may_proceed, poll_loop, sum_per_cpu, unknown_line, unsupported_text, Batch, Decoder,
-    Drained, UnknownLog, EXEC_DECODER, FILE_DECODER, MAX_DRAIN_PER_POLL,
+    classify_read, decode_batch, drain_read, finish_drain, missing_exec_drain, poll_loop, run_steps, sum_per_cpu, unknown_line, unsupported_text,
+    Decoder, Drained, UnknownLog, EXEC_DECODER, FILE_DECODER, MAX_DRAIN_PER_POLL,
 };
+pub use crate::drain::{ProbeDrain, ProbeDrained};
 use crate::error::{
     attach_error, ebpf_error, load_with_retry, program_load_error, settle_probe, split_settled, FileProbeUnavailable, LoadError, LOAD_RETRY_MILLIS,
 };
 use crate::fdinfo::{read_fdinfo, FdinfoRead};
 use crate::limiter::Limiter;
 use crate::object::{read_object, EXEC_OBJECT_PATH};
-use crate::record::{ExecRecord, FileRecord};
 use crate::shape::{check_object_bytes_for, AttachKind, ProbeSpec, RecordKind, EXEC_PROBE, PROBE_TABLE};
 use aya::maps::{MapData, MapError, PerCpuArray, RingBuf};
 use aya::programs::Program;
@@ -54,18 +54,6 @@ pub struct Probe {
     pub states: Vec<ProbeState>,
     pub unavailable: Vec<FileProbeUnavailable>,
     pub create_unseen: bool,
-}
-
-
-pub enum ProbeDrained {
-    Exec(Drained<ExecRecord>),
-    File(Drained<FileRecord>),
-}
-
-
-pub struct ProbeDrain {
-    pub name: &'static str,
-    pub drained: ProbeDrained,
 }
 
 
@@ -311,38 +299,36 @@ pub fn drain_probes(probe: &mut Probe, max_records: usize) -> Vec<ProbeDrain> {
 pub fn drain_exec(probe: &mut Probe, max_records: usize) -> Drained {
     match probe.states.iter_mut().find(|state| state.spec.name == EXEC_PROBE.name) {
         Some(state) => drain_ring(state, max_records, &EXEC_DECODER),
-        None => {
-            finish_drain(
-                EXEC_PROBE.name,
-                Batch::default(),
-                max_records,
-                &mut 0,
-                None,
-                EXEC_PROBE.events,
-                (&mut 0, FdinfoRead::Unknown),
-            )
-            .0
-        }
+        None => missing_exec_drain(),
     }
 }
 
 
-/// Polls at the fixed interval of `drain::wait_after`; `more_pending` never causes an immediate second poll.
-pub fn poll_exec(probe: &mut Probe, stop: &AtomicBool, max_polls: u32, max_records: usize, deliver: &mut dyn FnMut(Drained)) -> u32 {
-    poll_loop(stop, max_polls, &mut || drain_exec(probe, max_records), deliver, &mut std::thread::sleep)
+/// Polls at the fixed interval of `drain::wait_after`; `more_pending` never causes an immediate second poll; every poll delivers one entry per probe, exec always present.
+pub fn poll_exec(probe: &mut Probe, stop: &AtomicBool, max_polls: u32, max_records: usize, deliver: &mut dyn FnMut(Vec<ProbeDrain>)) -> u32 {
+    poll_loop(
+        stop,
+        max_polls,
+        &mut || drain_probes(probe, max_records),
+        deliver,
+        &mut std::thread::sleep,
+    )
 }
 
 
-/// The whole life of one probe on the calling thread: load from `EXEC_OBJECT_PATH` without attaching, check `stop`, attach, poll (its first step reads `stop` again) until `stop` is set or `max_polls` is reached; dropping it at the end unloads the program.
-pub fn run_exec_probe(stop: &AtomicBool, max_polls: u32, on_attached: &mut dyn FnMut(), deliver: &mut dyn FnMut(Drained)) -> Result<u32, LoadError> {
+/// The whole life of the probes on the calling thread (`drain::run_steps`): load every probe from `EXEC_OBJECT_PATH` without attaching, check `stop`, attach through `attach_probes` (exec required, a file probe that fails is named in the list given to `on_attached`), call `on_attached(unavailable, create_unseen)` once, poll until `stop` is set or `max_polls` is reached; dropping the probe at the end unloads the programs.
+pub fn run_exec_probe(
+    stop: &AtomicBool,
+    max_polls: u32,
+    on_attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> Result<u32, LoadError> {
     let bytes = read_object(Path::new(EXEC_OBJECT_PATH))?;
-    let mut probe = prepare_exec_probe_from_bytes(&bytes)?;
-    let polls = if may_proceed(stop) {
-        attach_exec_probe(&mut probe)?;
-        on_attached();
-        poll_exec(&mut probe, stop, max_polls, MAX_DRAIN_PER_POLL, deliver)
-    } else {
-        0
-    };
-    Ok(polls)
+    run_steps(
+        stop,
+        &mut || prepare_exec_probe_from_bytes(&bytes),
+        &mut attach_probes,
+        &mut |probe: &Probe| on_attached(&probe.unavailable, probe.create_unseen),
+        &mut |probe: &mut Probe| poll_exec(probe, stop, max_polls, MAX_DRAIN_PER_POLL, deliver),
+    )
 }

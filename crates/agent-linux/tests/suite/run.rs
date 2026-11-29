@@ -298,10 +298,10 @@ const STEP: Duration = Duration::from_millis(1);
 fn probe_until_stopped(
     stop: &AtomicBool,
     _max_polls: u32,
-    attached: &mut dyn FnMut(),
-    _deliver: &mut dyn FnMut(ebpf_probes::drain::Drained),
+    attached: &mut dyn FnMut(&[ebpf_probes::error::FileProbeUnavailable], bool),
+    _deliver: &mut dyn FnMut(Vec<ebpf_probes::drain::ProbeDrain>),
 ) -> agent_linux::types::ProbeResult {
-    attached();
+    attached(&[], false);
     (0..HANG_GUARD_STEPS)
         .take_while(|_| !stop.load(Ordering::Relaxed))
         .for_each(|_| std::thread::sleep(STEP));

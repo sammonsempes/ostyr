@@ -1,13 +1,14 @@
 use crate::types::TestResult;
 use agent_linux::exec_events::{
-    add_report, deliver, deliver_or_stop, exec_cap, exec_line, exec_lines, final_status, own_loss_text, status_due, status_line, status_timestamp,
-    system_offset, timestamp_text, Delivery, ExecSink, Losses, DATASET_EXEC, DATASET_STATUS, EXEC_SPOOL_DIVISOR, STATUS_INTERVAL_SECONDS,
+    add_report, deliver, deliver_or_stop, exec_cap, exec_drain, exec_line, exec_lines, final_status, own_loss_text, status_due, status_line,
+    status_timestamp, system_offset, timestamp_text, Delivery, ExecSink, Losses, DATASET_EXEC, DATASET_STATUS, EXEC_SPOOL_DIVISOR,
+    STATUS_INTERVAL_SECONDS,
 };
 use agent_linux::model::SourceSettings;
 use agent_linux::spool::append_within;
 use agent_linux::types::SpoolLock;
 use arc_swap::ArcSwap;
-use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, RecursionMisses};
+use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
 use ebpf_probes::record::ExecRecord;
 use serde_json::Value;
 use std::fs;
@@ -85,6 +86,12 @@ const KERNEL_DROPPED: u64 = 5;
 
 
 const BIG_DROP: u64 = 9;
+
+
+const RECURSION_FIRST: u64 = 6;
+
+
+const RECURSION_SECOND: u64 = 7;
 
 
 const LIMITED_FIRST: u64 = 2;
@@ -266,6 +273,7 @@ fn losses_keep_the_counter_faults_apart_from_the_sums() -> TestResult {
             bad_time: 0,
             counter_unknown: 1,
             counter_went_down: 1,
+            ..Losses::default()
         }
     );
     let line: Value = serde_json::from_str(&status_line(&third, STATUS_STAMP))?;
@@ -551,5 +559,64 @@ fn a_failing_spool_write_stops_the_probe_and_reaches_the_controller() -> TestRes
     let orphan_stop = AtomicBool::new(false);
     assert_eq!(deliver_or_stop(&broken, pending, &batch, &orphan_stop, &sender), kept);
     assert!(orphan_stop.load(Ordering::Relaxed));
+    Ok(())
+}
+
+
+fn recursion_report(recursion_misses: RecursionMisses) -> DrainReport {
+    DrainReport {
+        recursion_misses,
+        ..report(KernelDropped::Counted(0), 0, 0)
+    }
+}
+
+
+#[test]
+fn recursion_misses_are_counted_per_state_and_reach_the_status_line() -> TestResult {
+    let counted = add_report(Losses::default(), &recursion_report(RecursionMisses::Counted(RECURSION_FIRST)));
+    let summed = add_report(counted, &recursion_report(RecursionMisses::Counted(RECURSION_SECOND)));
+    let unknown = add_report(summed, &recursion_report(RecursionMisses::Unknown));
+    let down = add_report(unknown, &recursion_report(RecursionMisses::CounterWentDown));
+    let quiet = add_report(down.clone(), &recursion_report(RecursionMisses::Unsupported));
+    assert_eq!(quiet, down);
+    assert_eq!(
+        down,
+        Losses {
+            recursion_missed: RECURSION_FIRST + RECURSION_SECOND,
+            recursion_unknown: 1,
+            recursion_went_down: 1,
+            ..Losses::default()
+        }
+    );
+    assert!(status_due(&down, None, 0));
+    let line: Value = serde_json::from_str(&status_line(&down, STATUS_STAMP))?;
+    let counts = at(&line, "/ostyr/exec_probe");
+    assert_eq!(at(counts, "/recursion_missed"), RECURSION_FIRST + RECURSION_SECOND);
+    assert_eq!(
+        (at(counts, "/recursion_unknown"), at(counts, "/recursion_went_down")),
+        (&1.into(), &1.into())
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_exec_drain_of_a_poll_is_its_exec_entry_or_the_unknown_one() -> TestResult {
+    let entry = ProbeDrain {
+        name: "exec",
+        drained: ProbeDrained::Exec(drained(Vec::new(), KernelDropped::Counted(KERNEL_DROPPED))),
+    };
+    let file = ProbeDrain {
+        name: "file",
+        drained: ProbeDrained::File(Drained {
+            records: Vec::new(),
+            report: report(KernelDropped::Counted(0), 0, 0),
+        }),
+    };
+    let found = exec_drain(vec![file, entry]);
+    assert_eq!(found.report.kernel_dropped, KernelDropped::Counted(KERNEL_DROPPED));
+    let none = exec_drain(Vec::new());
+    assert_eq!(none.report.kernel_dropped, KernelDropped::Unknown);
+    assert_eq!(none.report.recursion_misses, RecursionMisses::Unknown);
     Ok(())
 }

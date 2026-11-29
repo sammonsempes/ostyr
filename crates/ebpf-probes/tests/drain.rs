@@ -1,7 +1,7 @@
 use ebpf_probes::drain::{
-    decode_batch, finish_drain, kernel_dropped, may_proceed, poll_loop, report_of, sum_per_cpu, wait_after, warning_text, Batch, Decoder,
-    DrainReport, Drained, KernelDropped, RecursionMisses, EXEC_DECODER, FILE_DECODER, MAX_DRAIN_PER_POLL, POLL_INTERVAL_MILLIS, REASON_UNKNOWN,
-    REASON_WENT_DOWN,
+    decode_batch, finish_drain, kernel_dropped, may_proceed, poll_loop, report_of, run_steps, sum_per_cpu, wait_after, warning_text, with_exec,
+    Batch, Decoder, DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses, EXEC_DECODER, FILE_DECODER, MAX_DRAIN_PER_POLL,
+    POLL_INTERVAL_MILLIS, REASON_UNKNOWN, REASON_WENT_DOWN,
 };
 use ebpf_probes::fdinfo::FdinfoRead;
 use ebpf_probes::limiter::{Limiter, MAX_EXEC_EVENTS_PER_SECOND, NANOS_PER_SECOND};
@@ -270,8 +270,8 @@ fn the_wait_is_the_fixed_interval_even_when_more_is_pending() -> Result<(), Box<
     };
     let quiet = report(KernelDropped::Counted(0));
     let interval = Duration::from_millis(POLL_INTERVAL_MILLIS);
-    assert_eq!(wait_after(&pending), interval);
-    assert_eq!(wait_after(&quiet), interval);
+    assert_eq!(wait_after(), interval);
+    assert_eq!((pending.more_pending, quiet.more_pending), (true, false));
     Ok(())
 }
 
@@ -295,14 +295,17 @@ fn the_report_copies_the_batch_counts() -> Result<(), Box<dyn Error>> {
 }
 
 
-fn pending_drain() -> Drained {
-    Drained {
-        records: Vec::new(),
-        report: DrainReport {
-            more_pending: true,
-            ..report(KernelDropped::Counted(0))
-        },
-    }
+fn pending_drain() -> Vec<ProbeDrain> {
+    vec![ProbeDrain {
+        name: EXEC_NAME,
+        drained: ProbeDrained::Exec(Drained {
+            records: Vec::new(),
+            report: DrainReport {
+                more_pending: true,
+                ..report(KernelDropped::Counted(0))
+            },
+        }),
+    }]
 }
 
 
@@ -524,5 +527,132 @@ fn a_decoder_budget_is_the_one_the_batch_enforces() -> Result<(), Box<dyn Error>
     let batch = decode_batch(&mut source, &mut Limiter::default(), ANY_CAP, &small);
     assert_eq!(batch.records.len(), usize::try_from(CUSTOM_BUDGET)?);
     assert_eq!(batch.limited, u64::try_from(ANY_CAP)? - u64::from(CUSTOM_BUDGET));
+    Ok(())
+}
+
+
+fn exec_report_of(drains: &[ProbeDrain]) -> Vec<DrainReport> {
+    drains
+        .iter()
+        .filter_map(|entry| match &entry.drained {
+            ProbeDrained::Exec(drained) => Some(drained.report),
+            ProbeDrained::File(_) => None,
+        })
+        .collect()
+}
+
+
+fn file_only() -> Vec<ProbeDrain> {
+    vec![ProbeDrain {
+        name: "file",
+        drained: ProbeDrained::File(Drained {
+            records: Vec::new(),
+            report: report(KernelDropped::Counted(0)),
+        }),
+    }]
+}
+
+
+#[test]
+fn a_poll_without_an_exec_entry_is_delivered_with_an_unknown_exec_drain() -> Result<(), Box<dyn Error>> {
+    let stop = AtomicBool::new(false);
+    let mut seen = Vec::new();
+    let done = poll_loop(&stop, 1, &mut file_only, &mut |drains| seen.push(drains), &mut |_| {});
+    assert_eq!(done, 1);
+    let delivered = seen.first().ok_or("nothing delivered")?;
+    let names: Vec<&str> = delivered.iter().map(|entry| entry.name).collect();
+    assert_eq!(names, vec![EXEC_NAME, "file"]);
+    let reports = exec_report_of(delivered);
+    let exec = reports.first().ok_or("no exec report")?;
+    assert_eq!(exec.kernel_dropped, KernelDropped::Unknown);
+    assert_eq!(exec.recursion_misses, RecursionMisses::Unknown);
+    assert_eq!(exec.delivered, 0);
+    let kept = with_exec(pending_drain());
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        exec_report_of(&kept).first().map(|found| found.kernel_dropped),
+        Some(KernelDropped::Counted(0))
+    );
+    Ok(())
+}
+
+
+#[derive(Debug, Eq, PartialEq)]
+struct StepFailure;
+
+
+#[test]
+fn the_attach_comes_before_the_attached_report_and_both_before_the_first_poll() -> Result<(), Box<dyn Error>> {
+    let stop = AtomicBool::new(false);
+    let order = std::cell::RefCell::new(Vec::new());
+    let polls = run_steps(
+        &stop,
+        &mut || {
+            order.borrow_mut().push("prepare");
+            Ok::<u32, StepFailure>(0)
+        },
+        &mut |_| {
+            order.borrow_mut().push("attach");
+            Ok(())
+        },
+        &mut |_| order.borrow_mut().push("attached"),
+        &mut |_| {
+            order.borrow_mut().push("poll");
+            THREE_POLLS
+        },
+    );
+    assert_eq!(polls, Ok(THREE_POLLS));
+    assert_eq!(*order.borrow(), vec!["prepare", "attach", "attached", "poll"]);
+    Ok(())
+}
+
+
+#[test]
+fn a_stop_seen_after_the_prepare_attaches_nothing_and_reports_nothing() -> Result<(), Box<dyn Error>> {
+    let stop = AtomicBool::new(true);
+    let order = std::cell::RefCell::new(Vec::new());
+    let polls = run_steps(
+        &stop,
+        &mut || {
+            order.borrow_mut().push("prepare");
+            Ok::<u32, StepFailure>(0)
+        },
+        &mut |_| {
+            order.borrow_mut().push("attach");
+            Ok(())
+        },
+        &mut |_| order.borrow_mut().push("attached"),
+        &mut |_| {
+            order.borrow_mut().push("poll");
+            1
+        },
+    );
+    assert_eq!(polls, Ok(0));
+    assert_eq!(*order.borrow(), vec!["prepare"]);
+    Ok(())
+}
+
+
+#[test]
+fn a_failing_prepare_or_attach_is_the_whole_failure_and_nothing_follows() -> Result<(), Box<dyn Error>> {
+    let stop = AtomicBool::new(false);
+    let mut later = 0;
+    let prepared = run_steps(
+        &stop,
+        &mut || Err::<u32, StepFailure>(StepFailure),
+        &mut |_| Ok(()),
+        &mut |_| later += 1,
+        &mut |_| 1,
+    );
+    assert_eq!(prepared, Err(StepFailure));
+    let attached = run_steps(
+        &stop,
+        &mut || Ok::<u32, StepFailure>(0),
+        &mut |_| Err(StepFailure),
+        &mut |_| later += 1,
+        &mut |_| 1,
+    );
+    assert_eq!(attached, Err(StepFailure));
+    assert_eq!(later, 0);
     Ok(())
 }
