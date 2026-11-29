@@ -1,0 +1,209 @@
+#![cfg(unix)]
+#[path = "common/types.rs"]
+mod types;
+
+
+use core_config::trusted_dir::TrustedDirError;
+use core_config::trusted_file::{judge_trusted_file, open_failure, read_capped, read_trusted_file, read_trusted_utf8, TrustedFileError};
+use rustix::fs::{FileType, Mode};
+use rustix::io::Errno;
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::fs::{chown, symlink, PermissionsExt};
+use std::path::Path;
+use tempfile::tempdir;
+use types::TestResult;
+
+
+const REGULAR: u32 = 0o100_644;
+
+
+const GROUP_WRITABLE: u32 = 0o100_664;
+
+
+const OTHER_WRITABLE: u32 = 0o100_602;
+
+
+const DIRECTORY: u32 = 0o040_755;
+
+
+const USER: u32 = 1_000;
+
+
+const OTHER_USER: u32 = 2_000;
+
+
+const MAX: u64 = 8;
+
+
+const TWO_LINKS: u64 = 2;
+
+
+const OPEN_DIRECTORY: u32 = 0o777;
+
+
+const PRIVATE_DIRECTORY: u32 = 0o700;
+
+
+const WORLD_WRITABLE: u32 = 0o666;
+
+
+const READABLE: u32 = 0o644;
+
+
+const FIFO_MODE: u32 = 0o600;
+
+
+const NOT_UTF8: [u8; 2] = [0xff, 0xfe];
+
+
+const NOBODY: u32 = 65_534;
+
+
+struct Failing;
+
+
+impl Read for Failing {
+    fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("boom"))
+    }
+}
+
+
+#[test]
+fn the_judgement_names_the_first_check_that_fails() -> TestResult {
+    assert!(judge_trusted_file(REGULAR, USER, 1, USER).is_ok());
+    assert!(judge_trusted_file(REGULAR, 0, 1, USER).is_ok());
+    assert!(matches!(judge_trusted_file(DIRECTORY, USER, 1, USER), Err(TrustedFileError::NotRegular)));
+    assert!(matches!(judge_trusted_file(REGULAR, OTHER_USER, 1, USER), Err(TrustedFileError::Owner)));
+    assert!(matches!(judge_trusted_file(GROUP_WRITABLE, USER, 1, USER), Err(TrustedFileError::Mode)));
+    assert!(matches!(judge_trusted_file(OTHER_WRITABLE, 0, 1, USER), Err(TrustedFileError::Mode)));
+    assert!(matches!(judge_trusted_file(REGULAR, USER, TWO_LINKS, USER), Err(TrustedFileError::Links)));
+    assert!(matches!(judge_trusted_file(REGULAR, USER, 0, USER), Err(TrustedFileError::Links)));
+    Ok(())
+}
+
+
+#[test]
+fn a_judged_file_is_read_whole_and_text_must_be_utf8() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("ca.pem");
+    fs::write(&file, "PEM")?;
+    assert_eq!(read_trusted_file(&file, MAX)?, b"PEM");
+    assert_eq!(read_trusted_utf8(&file, MAX)?, "PEM");
+    fs::write(&file, NOT_UTF8)?;
+    assert!(matches!(read_trusted_utf8(&file, MAX), Err(TrustedFileError::NotUtf8 { valid_up_to: 0 })));
+    assert_eq!(read_trusted_file(&file, MAX)?, NOT_UTF8);
+    Ok(())
+}
+
+
+#[test]
+fn one_byte_over_the_cap_is_too_large_and_the_cap_itself_passes() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("big.pem");
+    fs::write(&file, vec![b'a'; usize::try_from(MAX)?])?;
+    assert_eq!(read_trusted_file(&file, MAX)?.len(), usize::try_from(MAX)?);
+    fs::write(&file, vec![b'a'; usize::try_from(MAX)? + 1])?;
+    assert!(matches!(read_trusted_file(&file, MAX), Err(TrustedFileError::TooLarge)));
+    Ok(())
+}
+
+
+#[test]
+fn a_symlink_is_refused_as_symlink_and_a_missing_file_keeps_its_errno() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("ca.pem");
+    fs::write(&file, "PEM")?;
+    let link = dir.path().join("link.pem");
+    symlink(&file, &link)?;
+    assert!(matches!(read_trusted_file(&link, MAX), Err(TrustedFileError::Symlink)));
+    let missing = read_trusted_file(&dir.path().join("absent"), MAX);
+    assert!(matches!(missing, Err(TrustedFileError::Io(ref source)) if source.kind() == io::ErrorKind::NotFound));
+    Ok(())
+}
+
+
+#[test]
+fn a_fifo_is_refused_without_blocking_and_a_directory_is_not_regular() -> TestResult {
+    let dir = tempdir()?;
+    let fifo = dir.path().join("fifo.pem");
+    rustix::fs::mknodat(rustix::fs::CWD, &fifo, FileType::Fifo, Mode::from_raw_mode(FIFO_MODE), 0)?;
+    assert!(matches!(read_trusted_file(&fifo, MAX), Err(TrustedFileError::NotRegular)));
+    fs::create_dir(dir.path().join("sub"))?;
+    assert!(matches!(
+        read_trusted_file(&dir.path().join("sub"), MAX),
+        Err(TrustedFileError::NotRegular)
+    ));
+    Ok(())
+}
+
+
+#[test]
+fn a_file_open_to_group_or_other_writes_is_refused_as_mode() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("ca.pem");
+    fs::write(&file, "PEM")?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(WORLD_WRITABLE))?;
+    assert!(matches!(read_trusted_file(&file, MAX), Err(TrustedFileError::Mode)));
+    fs::set_permissions(&file, fs::Permissions::from_mode(READABLE))?;
+    assert!(read_trusted_file(&file, MAX).is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn a_file_of_another_user_is_refused_as_owner() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("ca.pem");
+    fs::write(&file, "PEM")?;
+    chown(&file, Some(NOBODY), None)?;
+    let outcome = read_trusted_file(&file, MAX);
+    assert!(matches!(outcome, Err(TrustedFileError::Owner)) || rustix::process::geteuid().as_raw() == NOBODY);
+    Ok(())
+}
+
+
+#[test]
+fn a_second_hard_link_is_refused_as_links() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("ca.pem");
+    fs::write(&file, "PEM")?;
+    fs::hard_link(&file, dir.path().join("second.pem"))?;
+    assert!(matches!(read_trusted_file(&file, MAX), Err(TrustedFileError::Links)));
+    Ok(())
+}
+
+
+#[test]
+fn a_directory_that_others_can_write_or_a_bad_path_is_refused_as_directory() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("ca.pem");
+    fs::write(&file, "PEM")?;
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(OPEN_DIRECTORY))?;
+    let refused = read_trusted_file(&file, MAX);
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(PRIVATE_DIRECTORY))?;
+    assert!(matches!(refused, Err(TrustedFileError::Directory(TrustedDirError::Refused(_)))));
+    assert!(matches!(
+        read_trusted_file(Path::new("relative.pem"), MAX),
+        Err(TrustedFileError::Directory(_))
+    ));
+    assert!(matches!(read_trusted_file(Path::new("/"), MAX), Err(TrustedFileError::Directory(_))));
+    Ok(())
+}
+
+
+#[test]
+fn the_categories_are_fixed_text_and_a_read_error_keeps_its_cause() -> TestResult {
+    assert_eq!(TrustedFileError::Symlink.to_string(), "symlink");
+    assert_eq!(TrustedFileError::NotRegular.to_string(), "not_regular");
+    assert_eq!(TrustedFileError::Owner.to_string(), "owner");
+    assert_eq!(TrustedFileError::Mode.to_string(), "mode");
+    assert_eq!(TrustedFileError::Links.to_string(), "links");
+    assert_eq!(TrustedFileError::TooLarge.to_string(), "too_large");
+    assert_eq!(TrustedFileError::NotUtf8 { valid_up_to: 0 }.to_string(), "not_utf8");
+    assert!(matches!(read_capped(&mut Failing, MAX), Err(TrustedFileError::Io(_))));
+    assert!(matches!(open_failure(Errno::LOOP), TrustedFileError::Symlink));
+    assert!(matches!(open_failure(Errno::NOENT), TrustedFileError::Io(_)));
+    Ok(())
+}

@@ -5,17 +5,25 @@
 mod types;
 
 
-use core_config::secret_file::SecretFileError;
+use core_config::trusted_dir::TrustedDirError;
+use core_config::trusted_file::TrustedFileError;
 use core_pg::error::PgError;
 use intel_feeds::error::pg_category;
 use intel_feeds::files::{pg_error, read_trusted};
 use std::fs;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
 use types::TestResult;
 
 
 const LIMIT: u64 = 16;
+
+
+const WORLD_WRITABLE: u32 = 0o666;
+
+
+const READABLE: u32 = 0o644;
 
 
 #[test]
@@ -33,6 +41,12 @@ fn a_ca_file_is_read_through_the_trusted_open_and_capped() -> TestResult {
     assert!(std::process::Command::new("mkfifo").arg(&fifo).status()?.success());
     assert!(matches!(read_trusted(&fifo, LIMIT), Err(PgError::NotRegular { .. })));
     assert!(matches!(read_trusted(&dir.path().join("absent"), LIMIT), Err(PgError::Io { .. })));
+    fs::write(&ca, "pem")?;
+    fs::set_permissions(&ca, fs::Permissions::from_mode(WORLD_WRITABLE))?;
+    assert!(matches!(read_trusted(&ca, LIMIT), Err(PgError::SecretMode { .. })));
+    fs::set_permissions(&ca, fs::Permissions::from_mode(READABLE))?;
+    fs::hard_link(&ca, dir.path().join("second.pem"))?;
+    assert!(matches!(read_trusted(&ca, LIMIT), Err(PgError::NotRegular { .. })));
     Ok(())
 }
 
@@ -40,13 +54,19 @@ fn a_ca_file_is_read_through_the_trusted_open_and_capped() -> TestResult {
 #[test]
 fn each_refusal_keeps_its_category() -> TestResult {
     let file = || "f".to_owned();
-    let io_error = SecretFileError::Io {
-        file: file(),
-        source: io::Error::other("x"),
-    };
-    assert!(matches!(pg_error(io_error), PgError::Io { .. }));
-    assert!(matches!(pg_error(SecretFileError::Mode { file: file() }), PgError::SecretMode { .. }));
-    assert!(matches!(pg_error(SecretFileError::Owner { file: file() }), PgError::SecretOwner { .. }));
+    let map = |failure| pg_error(file(), LIMIT, failure);
+    assert!(matches!(map(TrustedFileError::Io(io::Error::other("x"))), PgError::Io { .. }));
+    assert!(matches!(
+        map(TrustedFileError::Directory(TrustedDirError::Refused("x"))),
+        PgError::Io { .. }
+    ));
+    assert!(matches!(map(TrustedFileError::Symlink), PgError::SecretSymlink { .. }));
+    assert!(matches!(map(TrustedFileError::Mode), PgError::SecretMode { .. }));
+    assert!(matches!(map(TrustedFileError::Owner), PgError::SecretOwner { .. }));
+    assert!(matches!(map(TrustedFileError::TooLarge), PgError::TooLarge { limit: LIMIT, .. }));
+    assert!(matches!(map(TrustedFileError::NotRegular), PgError::NotRegular { .. }));
+    assert!(matches!(map(TrustedFileError::Links), PgError::NotRegular { .. }));
+    assert!(matches!(map(TrustedFileError::NotUtf8 { valid_up_to: 0 }), PgError::NotRegular { .. }));
     let names = [
         pg_category(&PgError::Io {
             file: file(),
