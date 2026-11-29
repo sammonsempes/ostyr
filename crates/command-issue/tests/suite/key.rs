@@ -4,7 +4,7 @@ use agent_command::model::{KeyClass, TrustedKeys};
 use command_issue::error::{KeyRefusal, PairError};
 use command_issue::key::{check_key, decode_seed, load_pair, pair_state, read_seed, swap_pair, Pair};
 use command_issue::limits::LIFETIME_SECONDS;
-use data_encoding::{BASE64 as HEXLOWER_BASE64, HEXLOWER};
+use data_encoding::{BASE64 as BASE64_STANDARD, HEXLOWER};
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
@@ -199,7 +199,7 @@ fn the_pair_loads_only_when_the_key_checks_pass_and_never_prints_the_seed() -> R
     let shown = format!("{loaded:?} {:?}", pair_state(&loaded));
     assert!(!shown.contains(&seed_hex(SEED_BYTE)), "{shown}");
     let decimal = format!("{:?}", [SEED_BYTE; SEED_LENGTH]);
-    let base64 = HEXLOWER_BASE64.encode(&[SEED_BYTE; SEED_LENGTH]);
+    let base64 = BASE64_STANDARD.encode(&[SEED_BYTE; SEED_LENGTH]);
     let displayed = format!("{loaded:?} {:?} {:#?}", pair_state(&loaded), loaded.signing_key);
     assert!(!displayed.contains(&decimal), "{displayed}");
     assert!(!displayed.contains(&base64), "{displayed}");

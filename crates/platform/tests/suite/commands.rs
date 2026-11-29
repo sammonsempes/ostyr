@@ -44,6 +44,12 @@ const COLLECT: &str = "/commands/collect_status";
 const OTHER_SEED_BYTE: u8 = 9;
 
 
+const BAD_REQUEST_CASES: usize = 8;
+
+
+const REPEATED_RELOADS: usize = 3;
+
+
 const SMALL_QUEUE: usize = 2;
 
 
@@ -353,6 +359,9 @@ async fn every_malformed_request_is_a_fixed_refusal_audited_denied() -> TestResu
     assert_eq!(entries.len(), 1);
     let audit = audit_text(&site)?;
     assert!(audit.contains("\"denied\"") && audit.contains("invalid_agent") && audit.contains("<invalid>"));
+    assert_eq!(audit.matches("\"bad_request\"").count(), BAD_REQUEST_CASES, "{audit}");
+    assert_eq!(audit.matches("\"payload_too_large\"").count(), 1, "{audit}");
+    assert!(!audit.contains("xxxx"));
     Ok(())
 }
 
@@ -470,6 +479,9 @@ async fn a_valid_reload_swaps_the_pair_and_a_bad_one_keeps_the_old_pair_audited(
     assert_eq!(current_config(&site.runtime.pair).key_id, "routine-2");
     let audit = audit_text(&site)?;
     assert!(audit.contains("config.reload") && audit.contains("\"denied\""), "{audit}");
+    assert!(!audit.contains("\"startup\""), "{audit}");
+    let reload_ids: std::collections::BTreeSet<&str> = audit.split("\"reload-").skip(1).filter_map(|rest| rest.split('"').next()).collect();
+    assert!(reload_ids.len() >= REPEATED_RELOADS, "{reload_ids:?}");
     assert!(!audit.contains(&seed_hex(OTHER_SEED_BYTE)) && !audit.contains(&seed_hex(ROUTINE_SEED_BYTE)));
     assert!(site.listener.state.get().is_some());
     Ok(())
