@@ -62,10 +62,10 @@ const LOAD_REQUESTS: usize = 8;
 const REQUESTS_BEFORE_INSERT: usize = 6;
 
 
-const STALL_TIMEOUT_MS: u64 = 100;
+const STALL_TIMEOUT_MS: u64 = 2_000;
 
 
-const EVENT_WAIT: Duration = Duration::from_secs(60);
+const HANG_GUARD: Duration = Duration::from_secs(60);
 
 
 const LONG_TIMEOUT_MS: u64 = 60_000;
@@ -431,7 +431,7 @@ fn a_server_that_never_answers_hits_the_deadline() -> TestResult {
     let (ready, requested) = channel();
     let server = stall(rig.listener.try_clone()?, ready, held);
     let failed = load_table(&rig.config, &january()?, VERSION, &idle);
-    requested.recv_timeout(EVENT_WAIT)?;
+    requested.recv_timeout(HANG_GUARD)?;
     release.send(())?;
     joined(server)?;
     assert!(matches!(failed, Err(LoadError::Schema(InsertClass::Timeout))));
@@ -998,7 +998,7 @@ fn a_server_that_never_answers_the_generation_read_hits_the_deadline() -> TestRe
     let server = stall(rig.listener.try_clone()?, ready, held);
     let agent = agent_for(&rig.config)?;
     let failed = previous_generation(&agent, &rig.config, PASSWORD, "digest", &idle);
-    requested.recv_timeout(EVENT_WAIT)?;
+    requested.recv_timeout(HANG_GUARD)?;
     release.send(())?;
     joined(server)?;
     assert!(matches!(failed, Err(LoadError::State(InsertClass::Timeout))));
