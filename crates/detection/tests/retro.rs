@@ -4,6 +4,7 @@
 mod types;
 
 
+use alerts::entity::{entity_text, EntityText, ENTITY_CUT_OPEN, MAX_ENTITY_SOURCE_CHARS};
 use alerts::store::INVISIBLE_CHARACTERS;
 use detection::error::RetroError;
 use detection::retro::{
@@ -71,7 +72,7 @@ const CHUNK: usize = 4096;
 const MAX_READS: usize = 10_000;
 
 
-const OVER_BYTES: usize = 67_200_000;
+const OVER_BYTES: usize = 134_300_000;
 
 
 const HTTP_OK: u16 = 200;
@@ -171,6 +172,9 @@ const BASE_MS: i64 = 1_793_664_000_000;
 
 
 const ENTITY_LIMIT: usize = 256;
+
+
+const HALF: u64 = 2;
 
 
 const ID_KEEP: usize = 64;
@@ -367,10 +371,10 @@ fn a_run_checks_the_profile_then_reads_the_ids_in_order() -> TestResult {
         .contains("lengthUTF8(`event.id`) AS `ret_id_chars`, isValidUTF8(`event.id`) AS `ret_id_valid`, "));
     assert!(read
         .statement
-        .contains("leftUTF8(`host.name`, 257), '') AS `ret_host`, lengthUTF8(`host.name`) AS `ret_host_chars`, "));
-    assert!(read
-        .statement
-        .contains("leftUTF8(`user.name`, 257), '') AS `ret_user`, lengthUTF8(`user.name`) AS `ret_user_chars` FROM `events` WHERE "));
+        .contains("substringUTF8(toValidUTF8(`host.name`), 1, 1025) AS `ret_host`, lengthUTF8(`host.name`) AS `ret_host_chars`, "));
+    assert!(read.statement.contains(
+        "substringUTF8(toValidUTF8(`user.name`), 1, 1025) AS `ret_user`, lengthUTF8(`user.name`) AS `ret_user_chars` FROM `events` WHERE "
+    ));
     assert!(read
         .statement
         .contains("`tenant` = {tenant:String} AND `@timestamp` >= toDateTime({start:UInt32}, 'UTC')"));
@@ -753,12 +757,54 @@ fn a_row_out_of_form_is_a_malformed_reply_and_an_invalid_id_is_refused_alone() -
 
 
 #[test]
-fn entities_are_cut_to_the_store_limit_and_a_bad_one_is_none() -> TestResult {
+fn an_entity_passes_through_whole_and_only_an_empty_text_is_none() -> TestResult {
     assert_eq!(entity_of("host-1").as_deref(), Some("host-1"));
     assert_eq!(entity_of(""), None);
-    assert_eq!(entity_of("a\u{202e}b"), None);
-    let cut = entity_of(&"h".repeat(ENTITY_LIMIT + 1)).ok_or("none")?;
-    assert_eq!(cut.chars().count(), ENTITY_LIMIT);
+    assert_eq!(entity_of("a\u{202e}b").as_deref(), Some("a\u{202e}b"));
+    assert_eq!(entity_of("a\0b").as_deref(), Some("a\0b"));
+    let long = "h".repeat(MAX_ENTITY_SOURCE_CHARS + 1);
+    assert_eq!(entity_of(&long).as_deref(), Some(long.as_str()));
+    let cjk = "\u{4e2d}".repeat(ENTITY_LIMIT + 1);
+    assert_eq!(entity_of(&cjk).as_deref(), Some(cjk.as_str()));
+    Ok(())
+}
+
+
+#[test]
+fn the_retro_entity_is_mapped_cut_and_refused_exactly_as_a_live_one() -> TestResult {
+    let hostile = [
+        "a\u{202e}b".to_owned(),
+        "a\0b".to_owned(),
+        "a\u{fe0f}b".to_owned(),
+        "a\u{a0}b".to_owned(),
+        "ab ".to_owned(),
+        "a\u{3164}b".to_owned(),
+        "a\u{115f}b".to_owned(),
+        "a\u{fffd}\u{fffd}b".to_owned(),
+        "[cut sha256:00000000000000000000000000000000]".to_owned(),
+        "\u{4e2d}".repeat(ENTITY_LIMIT + 1),
+        "h".repeat(MAX_ENTITY_SOURCE_CHARS),
+    ];
+    hostile.iter().try_for_each(|text| -> TestResult {
+        let found = complete(format!("{}\n", row_json(1, "e", 1, text, text)))?;
+        let event = found.events.first().ok_or("none")?;
+        let host = event.host_name.as_deref().ok_or("no host")?;
+        assert_eq!(entity_text(host), entity_text(text));
+        assert_eq!(event.user_name.as_deref(), Some(text.as_str()));
+        Ok(())
+    })?;
+    let too_long = "h".repeat(MAX_ENTITY_SOURCE_CHARS + 1);
+    let found = complete(format!("{}\n", row_json(1, "e", 1, &too_long, &too_long)))?;
+    let event = found.events.first().ok_or("none")?;
+    assert_eq!(entity_text(event.host_name.as_deref().ok_or("none")?), EntityText::TooLong);
+    let digest = entity_text(&"\u{4e2d}".repeat(ENTITY_LIMIT + 1));
+    assert!(matches!(digest, EntityText::Named(text) if text.contains(ENTITY_CUT_OPEN) && text.chars().count() == ENTITY_LIMIT));
+    Ok(())
+}
+
+
+#[test]
+fn an_empty_host_is_no_entity() -> TestResult {
     let found = complete(format!("{}\n", row_json(1, "e", 1, "", "ok-user")))?;
     let event = found.events.first().ok_or("none")?;
     assert_eq!((event.host_name.as_deref(), event.user_name.as_deref()), (None, Some("ok-user")));
@@ -803,17 +849,21 @@ fn the_hash_input_is_length_prefixed_and_pinned_by_a_known_row() -> TestResult {
 
 
 #[test]
-fn the_row_bound_fits_the_byte_cap_for_the_largest_row_count() -> TestResult {
+fn the_worst_honest_row_fits_a_line_and_the_widths_come_from_the_statement() -> TestResult {
     assert!((MAX_RETRO_ROWS as u64) * MAX_ROW_BYTES < MAX_RETRO_BYTES);
     let worst = row_json(
         1,
         &"\u{1}".repeat(ID_KEEP),
         1,
-        &"\u{1}".repeat(ENTITY_LIMIT + 1),
-        &"\u{1}".repeat(ENTITY_LIMIT + 1),
+        &"\u{1}".repeat(MAX_ENTITY_SOURCE_CHARS + 1),
+        &"\u{1}".repeat(MAX_ENTITY_SOURCE_CHARS + 1),
     );
     assert!((worst.len() as u64) < MAX_ROW_BYTES);
-    assert!(retro_projection().contains("ret_user_chars"));
+    assert!(worst.len() as u64 > MAX_ROW_BYTES / HALF);
+    let projection = retro_projection();
+    assert!(projection.contains(&format!("toValidUTF8(`host.name`), 1, {})", MAX_ENTITY_SOURCE_CHARS + 1)));
+    assert!(projection.contains(&format!("toValidUTF8(`user.name`), 1, {})", MAX_ENTITY_SOURCE_CHARS + 1)));
+    assert!(projection.contains("ret_user_chars"));
     Ok(())
 }
 
@@ -1047,7 +1097,6 @@ fn an_event_id_with_a_line_separator_a_paragraph_separator_or_a_blank_letter_is_
     assert!(!id_allowed(&"\u{2028}".repeat(LONG_SEPARATOR_ID)));
     INVISIBLE_CHARACTERS.iter().try_for_each(|blank| -> TestResult {
         assert!(!id_allowed(&format!("a{blank}b")));
-        assert_eq!(entity_of(&format!("a{blank}b")), None);
         let found = complete([row_json(1, "good", 1, "h", "u"), row_json(SECOND_ROW, &format!("x{blank}y"), 1, "h", "u")].join("\n"))?;
         assert_eq!((found.events.len(), found.refused), (1, 1));
         Ok(())

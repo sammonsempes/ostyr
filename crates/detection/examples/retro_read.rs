@@ -1,3 +1,4 @@
+use alerts::entity::entity_text;
 use detection::retro::{run_retro, RetroIds, RetroOutcome, RetroQuery, RetroSettings, MAX_EXECUTION_SECONDS, MAX_ROWS_TO_READ};
 use sigma_sql::mapping::parse_mapping;
 use std::error::Error;
@@ -39,9 +40,28 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             let outcome = run_retro(&settings, &parse_mapping(&fs::read_to_string(mapping)?)?, &query, &|| started.elapsed());
             let mut out = stdout();
             let identities = |found: &RetroIds| found.events.iter().map(|event| event.identity.clone()).collect::<Vec<String>>();
+            let entities = |found: &RetroIds| {
+                found
+                    .events
+                    .iter()
+                    .map(|event| (event.host_name.as_deref().map(entity_text), event.user_name.as_deref().map(entity_text)))
+                    .collect::<Vec<_>>()
+            };
             match outcome {
-                Ok(RetroOutcome::Complete(found)) => writeln!(out, "complete ids={:?} refused={}", identities(&found), found.refused)?,
-                Ok(RetroOutcome::RowCap { found, cap }) => writeln!(out, "row_cap cap={cap} ids={:?} refused={}", identities(&found), found.refused)?,
+                Ok(RetroOutcome::Complete(found)) => writeln!(
+                    out,
+                    "complete ids={:?} refused={} entities={:?}",
+                    identities(&found),
+                    found.refused,
+                    entities(&found)
+                )?,
+                Ok(RetroOutcome::RowCap { found, cap }) => writeln!(
+                    out,
+                    "row_cap cap={cap} ids={:?} refused={} entities={:?}",
+                    identities(&found),
+                    found.refused,
+                    entities(&found)
+                )?,
                 Err(error) => writeln!(out, "error {error}")?,
             }
             Ok(())

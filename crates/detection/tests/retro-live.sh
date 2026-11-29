@@ -91,6 +91,30 @@ out="$(read_ids tenant-c "$start" "$end" 10)"
 check "three rows, all empty ids" 3 "$(echo "$out" | grep -o '"[0-9a-f]\{64\}"' | wc -l)"
 check "identical content at another time is another identity" 3 "$(echo "$out" | grep -o '"[0-9a-f]\{64\}"' | sort -u | wc -l)"
 
+echo "--- entities: host.name read to 1 025 characters and mapped by alerts::entity::entity_text, as a live alert"
+insh() {
+    ch "INSERT INTO ostyr.events (tenant, \`@timestamp\`, \`event.id\`, message, \`host.os.type\`, \`event.provider\`, \`event.code\`, \`user.name\`, \`host.name\`, \`event.category\`, \`event.type\`)
+        SELECT 'tenant-d', $base + toIntervalMillisecond($1), '$2', 'entity $2', 'windows', 'Microsoft-Windows-Security-Auditing', '4625', 'root-admin', $3, [], []" >/dev/null
+}
+insh 1000 ok "'ok-host'"
+insh 2000 rtl "concat('a', unhex('E280AE'), 'b')"
+insh 3000 nul "concat('a', char(0), 'b')"
+insh 4000 ff "unhex('FF')"
+insh 5000 cjk "repeat(unhex('E4B8AD'), 257)"
+insh 6000 long1025 "repeat('h', 1025)"
+insh 7000 long1024 "repeat('h', 1024)"
+insh 8000 space "'ab '"
+insh 9000 forged "'[cut sha256:00000000000000000000000000000000]'"
+out="$(read_ids tenant-d "$start" "$end" 100)"
+echo "$out" | sed 's/ids=\[[^]]*\]//' | cut -c1-1500
+check "nine hosts read" 9 "$(echo "$out" | grep -o '(Some(' | wc -l)"
+check "U+202E and NUL become U+FFFD" 2 "$(echo "$out" | grep -oF 'Named("a'"$(printf '\xef\xbf\xbd')"'b")' | wc -l)"
+check "invalid byte FF is one U+FFFD" 1 "$(echo "$out" | grep -oF 'Named("'"$(printf '\xef\xbf\xbd')"'")' | wc -l)"
+check "1 025 characters is too_long" 1 "$(echo "$out" | grep -o 'TooLong' | wc -l)"
+check "257 CJK, 1 024 characters and the forged mark get a digest mark" 4 "$(echo "$out" | grep -o '\[cut sha256:[0-9a-f]\{32\}\]' | wc -l)"
+check "the forged mark is digested again" 1 "$(echo "$out" | grep -c '\[cut sha256:0\{32\}\]\[cut sha256:[0-9a-f]\{32\}\]')"
+check "trailing space is replaced" 1 "$(echo "$out" | grep -oF 'Named("ab'"$(printf '\xef\xbf\xbd')"'")' | wc -l)"
+
 echo "--- tenant b sees only its own"
 check "tenant b" 1 "$(read_ids tenant-b "$start" "$end" 10 | grep -c 'b-match:')"
 
