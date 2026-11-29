@@ -1,0 +1,934 @@
+mod common;
+#[path = "common/params.rs"]
+mod params;
+#[path = "common/stub.rs"]
+mod stub;
+
+
+use common::types::TestResult;
+use hunt_packs::events::{
+    canonical, failure_of, fetch_events, first_cursor, in_order, next_page, parse_body, parse_cursor, parse_query, read_body, read_events,
+    render_cursor, statement, Cursor, EventView, EventsError, EventsRequest, LimitKind, CODE_ROWS, FETCH_ROWS, LIMITS, MAX_BODY_BYTES,
+    MAX_LINE_BYTES, MAX_TIE_SKIP, PAGE_ROWS,
+};
+use hunt_packs::run::RunError;
+use metric_alerts::fetch::agent_for;
+use metric_alerts::fetch::FetchSettings;
+use params::{param, sent_params, settings};
+use serde_json::{json, Value};
+use siem_ingest::error::InsertClass;
+use siem_ingest::reader_profile::pin_clause;
+use socket2::{Domain, Socket, Type};
+use std::cell::Cell;
+use std::io::{self, Cursor as IoCursor, Read};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::thread::{spawn, JoinHandle};
+use std::time::Duration;
+use stub::{accept_guarded, read_request, reply, serve, serve_check, CLEAN_NAMES};
+
+
+const TENANT: &str = "acme";
+
+
+const FROM: i64 = 1_000;
+
+
+const BEFORE: i64 = 5_000_000;
+
+
+const LONG: Duration = Duration::from_secs(60);
+
+
+const SHORT: Duration = Duration::from_millis(300);
+
+
+const GUARD: Duration = Duration::from_secs(10);
+
+
+const OK: &str = "200 OK";
+
+
+const FAILED: &str = "500 Internal Server Error";
+
+
+const MARKER: &str = "SERVER-MARKER-91c4";
+
+
+const MAX_PAGES: usize = 40;
+
+
+const TIES: usize = 120;
+
+
+const TIE_TIME: i64 = 5_000;
+
+
+const PORT_MAX: u32 = 65_535;
+
+
+const SEED_STEP: u64 = 6_364_136_223_846_793_005;
+
+
+const SEED_ADD: u64 = 1_442_695_040_888_963_407;
+
+
+const SPREAD: u64 = 40;
+
+
+const MIXED_EVENTS: usize = 700;
+
+
+const SMALL_CAP: u32 = 60;
+
+
+const OFFSET_SEVEN: u32 = 7;
+
+
+const OVER_LIMIT: usize = 16_385;
+
+
+const HOSTILE_HOST: usize = 129;
+
+
+const HOSTILE_ENTRY: usize = 65;
+
+
+const TWO: usize = 2;
+
+
+const THREE: usize = 3;
+
+
+const FIVE: usize = 5;
+
+
+const PORT_HTTPS: u16 = 443;
+
+
+const SKIP_CARRIED: u32 = 30;
+
+
+const SKIP_SHOWN: u32 = 20;
+
+
+const SKIP_SUM: u32 = 80;
+
+
+const TIES_FIRST: usize = 50;
+
+
+const TIES_LAST: usize = 20;
+
+
+const WINDOW_SPAN: i64 = 100;
+
+
+const TOO_MANY_LINES: i64 = 52;
+
+
+const ALIASES: usize = 23;
+
+
+const SEED_START: u64 = 7;
+
+
+const SEED_SHIFT: u32 = 33;
+
+
+const OMITTED_TEXT: u64 = 9_872;
+
+
+const EXECUTION_SECONDS: u64 = 10;
+
+
+const ROWS_TO_READ: u64 = 10_000_000;
+
+
+const BYTES_TO_READ: u64 = 2_000_000_000;
+
+
+const LAST_MS: i64 = 9_999_999_999_999;
+
+
+const MAX_CLOCK_PLUS: i64 = 10_000_000_000_000;
+
+
+const CLOCK_MS: i64 = 10_000_000_000;
+
+
+const WINDOW_HOUR_MS: i64 = 3_600_000;
+
+
+const CODE_HEADERS: [(&str, LimitKind); 3] = [
+    ("X-ClickHouse-Exception-Code: 158\r\n", LimitKind::Rows),
+    ("X-ClickHouse-Exception-Code: 307\r\n", LimitKind::Bytes),
+    ("X-ClickHouse-Exception-Code: 159\r\n", LimitKind::Time),
+];
+
+
+const WINDOW_TABLE: [(&str, i64); 4] = [("15m", 900_000), ("1h", 3_600_000), ("6h", 21_600_000), ("24h", 86_400_000)];
+
+
+const CUT_TABLE: [(&str, usize); 9] = [
+    ("host.name", 128),
+    ("event.kind", 64),
+    ("event.action", 128),
+    ("event.outcome", 64),
+    ("event.dataset", 128),
+    ("user.name", 128),
+    ("source.ip", 64),
+    ("destination.ip", 64),
+    ("process.name", 128),
+];
+
+
+const LIMIT_TABLE: [(&str, u64); 3] = [
+    ("max_execution_time", EXECUTION_SECONDS),
+    ("max_rows_to_read", ROWS_TO_READ),
+    ("max_bytes_to_read", BYTES_TO_READ),
+];
+
+
+const HOST_MAX: usize = 128;
+
+
+const CATEGORY_MAX: usize = 8;
+
+
+const NINE: usize = 9;
+
+
+const SKIP_LIMIT: u32 = 1_000;
+
+
+const TWELVE: u64 = 12;
+
+
+const INVALID_UTF8: [u8; 2] = [0xff, 0xfe];
+
+
+const PADDED: usize = 600;
+
+
+fn row(time_ms: i64, host: &str) -> Value {
+    json!({
+        "out_time": time_ms.to_string(),
+        "out_host": host,
+        "out_host_omitted": "0",
+        "out_kind": "event",
+        "out_kind_omitted": "0",
+        "out_category": ["process", "network"],
+        "out_category_omitted": "0",
+        "out_category_cut": "0",
+        "out_action": "start",
+        "out_action_omitted": "0",
+        "out_outcome": "success",
+        "out_outcome_omitted": "0",
+        "out_dataset": "linux.exec",
+        "out_dataset_omitted": "0",
+        "out_user": "root",
+        "out_user_omitted": "0",
+        "out_source_ip": "10.0.0.1",
+        "out_source_ip_omitted": "0",
+        "out_destination_ip": "10.0.0.2",
+        "out_destination_ip_omitted": "0",
+        "out_destination_port": "443",
+        "out_process": "curl",
+        "out_process_omitted": "0"
+    })
+}
+
+
+fn body_of(rows: &[Value]) -> Vec<u8> {
+    rows.iter().map(|value| format!("{value}\n")).collect::<String>().into_bytes()
+}
+
+
+fn with_field(name: &str, value: Value) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut base = row(FROM + 1, "h1");
+    base.as_object_mut().ok_or("not an object")?.insert(name.to_owned(), value);
+    Ok(body_of(&[base]))
+}
+
+
+fn cursor() -> Cursor {
+    Cursor {
+        from_ms: FROM,
+        before_ms: BEFORE,
+        skip: 0,
+    }
+}
+
+
+fn request(host: Option<&str>, skip: u32) -> EventsRequest {
+    EventsRequest {
+        cursor: Cursor { skip, ..cursor() },
+        host: host.map(str::to_owned),
+    }
+}
+
+
+fn bound() -> Result<(TcpListener, u16), io::Error> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let port = listener.local_addr()?.port();
+    Ok((listener, port))
+}
+
+
+fn read_at(port: u16, asked: &EventsRequest, tenant: &str, budget: Duration) -> Result<Vec<EventView>, EventsError> {
+    let agent = agent_for(&settings(port)).map_err(|_source| EventsError::Setup)?;
+    read_events(&agent, &settings(port), "pw", tenant, asked, &|| budget)
+}
+
+
+fn finished(handle: JoinHandle<io::Result<String>>) -> Result<String, Box<dyn std::error::Error>> {
+    Ok(handle.join().map_err(|_panic| "the stand-in panicked")??)
+}
+
+
+fn served(status: &'static str, extra: &'static str, body: Vec<u8>) -> Result<(u16, JoinHandle<io::Result<String>>), io::Error> {
+    let (listener, port) = bound()?;
+    Ok((port, reply(listener, status, extra, body)))
+}
+
+
+fn read_served(status: &'static str, extra: &'static str, body: Vec<u8>) -> Result<Result<Vec<EventView>, EventsError>, Box<dyn std::error::Error>> {
+    let (port, handle) = served(status, extra, body)?;
+    let outcome = read_at(port, &request(None, 0), TENANT, LONG);
+    finished(handle)?;
+    Ok(outcome)
+}
+
+
+fn untouched(listener: &TcpListener) -> Result<bool, io::Error> {
+    listener.set_nonblocking(true)?;
+    Ok(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock))
+}
+
+
+fn rendered(text: &str) -> Result<String, EventsError> {
+    parse_cursor(text).map(|found| render_cursor(&found))
+}
+
+
+#[test]
+fn cursors_are_canonical_bounded_and_round_trip() -> TestResult {
+    for text in ["0.0.0", "1.2.3", "1700000000000.1700000086400.1000", "9999999999999.9999999999999.0"] {
+        assert_eq!(rendered(text), Ok(text.to_owned()));
+    }
+    for text in [
+        "01.2.3",
+        "-1.2.3",
+        "12345678901234.12345678901234.0",
+        "\u{661}.2.3",
+        "+1.2.3",
+        "1 .2.3",
+        " 1.2.3",
+        "2.1.0",
+        "0.86400001.0",
+        "0.1.1001",
+        "1.2.00",
+        "1.2",
+        "1.2.3.4",
+        "",
+        "1..3",
+        "1234567890123.1234567890123.10000",
+        "1.2.3\n",
+        "a.b.c",
+    ] {
+        assert_eq!(parse_cursor(text), Err(EventsError::BadRequest), "{text:?}");
+    }
+    assert_eq!(MAX_TIE_SKIP, SKIP_LIMIT);
+    assert_eq!(canonical("0", 1), Some(0));
+    assert_eq!(canonical("00", TWO), None);
+    assert_eq!(canonical("", TWO), None);
+    assert_eq!(canonical("123", TWO), None);
+    assert_eq!(canonical("12", TWO), Some(TWELVE));
+    Ok(())
+}
+
+
+#[test]
+fn the_query_names_window_host_and_cursor_only() -> TestResult {
+    let parsed = parse_query(None)?;
+    assert_eq!((parsed.window_ms, parsed.host, parsed.cursor), (WINDOW_HOUR_MS, None, None));
+    assert_eq!(parse_query(Some(""))?, parse_query(None)?);
+    for (name, milliseconds) in WINDOW_TABLE {
+        assert_eq!(parse_query(Some(&format!("window={name}")))?.window_ms, milliseconds);
+    }
+    let full = parse_query(Some("window=6h&host=web-01.example_x&cursor=1.2.3"))?;
+    assert_eq!(full.host.as_deref(), Some("web-01.example_x"));
+    assert_eq!(full.cursor.map(|found| found.skip), Some(THREE as u32));
+    assert!(parse_query(Some(&format!("host={}", "a".repeat(HOST_MAX)))).is_ok());
+    let too_long = format!("host={}", "a".repeat(HOST_MAX + 1));
+    let padded = format!("host={}", "a".repeat(PADDED));
+    let refused = [
+        "tenant=b",
+        "limit=999",
+        "host=a&host=b",
+        "window=1h&window=6h",
+        "window=2h",
+        "window=",
+        "window=1H",
+        "host=",
+        "host=-x",
+        "host=.x",
+        "host=a%20b",
+        "host=a+b",
+        "host=a/b",
+        "host=\u{e9}",
+        "host=a&window=1h&cursor=1.2.3&tenant=b",
+        "window",
+        "&",
+        "window=1h&",
+        "cursor=1.2.3.4",
+        "Window=1h",
+        padded.as_str(),
+        too_long.as_str(),
+    ];
+    for query in refused {
+        assert_eq!(parse_query(Some(query)), Err(EventsError::BadRequest), "{query}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn the_first_cursor_comes_from_the_injected_clock() -> TestResult {
+    let first = first_cursor(WINDOW_HOUR_MS, CLOCK_MS)?;
+    assert_eq!((first.from_ms, first.before_ms, first.skip), (CLOCK_MS - WINDOW_HOUR_MS, CLOCK_MS, 0));
+    assert_eq!(first_cursor(WINDOW_HOUR_MS, FROM)?.from_ms, 0);
+    assert_eq!(first_cursor(1, LAST_MS)?.before_ms, LAST_MS);
+    assert_eq!(first_cursor(1, 0)?.before_ms, 0);
+    assert_eq!(first_cursor(1, -1), Err(EventsError::Clock));
+    assert_eq!(first_cursor(1, MAX_CLOCK_PLUS), Err(EventsError::Clock));
+    Ok(())
+}
+
+
+fn page_of(all: &[(i64, usize)], at: &Cursor) -> Vec<(i64, usize)> {
+    all.iter()
+        .filter(|(time, _)| (at.from_ms..=at.before_ms).contains(time))
+        .skip(at.skip as usize)
+        .take(FETCH_ROWS as usize)
+        .copied()
+        .collect()
+}
+
+
+fn walk(all: &[(i64, usize)], first: Cursor, cap: u32) -> (Vec<Vec<(i64, usize)>>, bool) {
+    let mut pages: Vec<Vec<(i64, usize)>> = Vec::new();
+    let mut overflow = false;
+    let mut at = Some(first);
+    while let Some(current) = at.filter(|_| pages.len() < MAX_PAGES) {
+        let rows = page_of(all, &current);
+        let shown: Vec<(i64, usize)> = rows.iter().take(PAGE_ROWS).copied().collect();
+        let times: Vec<i64> = shown.iter().map(|(time, _)| *time).collect();
+        let paging = next_page(&current, &times, rows.len() > PAGE_ROWS, cap);
+        overflow = overflow || paging.tie_overflow;
+        pages.push(shown);
+        at = paging.next;
+    }
+    (pages, overflow)
+}
+
+
+fn sorted(mut events: Vec<(i64, usize)>) -> Vec<(i64, usize)> {
+    events.sort_by(|left, right| right.0.cmp(&left.0).then(left.1.cmp(&right.1)));
+    events
+}
+
+
+fn lengths(pages: &[Vec<(i64, usize)>]) -> Vec<usize> {
+    pages.iter().map(Vec::len).collect()
+}
+
+
+#[test]
+fn a_hundred_and_twenty_events_in_one_millisecond_page_without_loss() -> TestResult {
+    let all = sorted((0..TIES).map(|id| (TIE_TIME, id)).collect());
+    let first = Cursor {
+        from_ms: FROM,
+        before_ms: TIE_TIME,
+        skip: 0,
+    };
+    let (pages, overflow) = walk(&all, first, TIES as u32);
+    assert_eq!(lengths(&pages), [TIES_FIRST, TIES_FIRST, TIES_LAST]);
+    assert!(!overflow);
+    let mut seen: Vec<usize> = pages.iter().flatten().map(|(_, id)| *id).collect();
+    seen.sort_unstable();
+    assert_eq!(seen, (0..TIES).collect::<Vec<_>>());
+    Ok(())
+}
+
+
+#[test]
+fn mixed_milliseconds_page_without_loss_or_duplicates() -> TestResult {
+    let mut state = SEED_START;
+    let events = sorted(
+        (0..MIXED_EVENTS)
+            .map(|id| {
+                state = state.wrapping_mul(SEED_STEP).wrapping_add(SEED_ADD);
+                (FROM + i64::try_from((state >> SEED_SHIFT) % SPREAD).unwrap_or(0), id)
+            })
+            .collect(),
+    );
+    let first = Cursor {
+        from_ms: FROM,
+        before_ms: FROM + SPREAD as i64,
+        skip: 0,
+    };
+    let (pages, overflow) = walk(&events, first, SKIP_LIMIT);
+    assert!(!overflow);
+    let flat: Vec<(i64, usize)> = pages.into_iter().flatten().collect();
+    assert_eq!(flat, events);
+    Ok(())
+}
+
+
+#[test]
+fn past_the_tie_cap_the_rest_of_the_millisecond_is_named_and_the_walk_goes_below() -> TestResult {
+    let older: Vec<(i64, usize)> = (0..FIVE).map(|id| (TIE_TIME - THREE as i64, TIES + id)).collect();
+    let all = sorted((0..TIES).map(|id| (TIE_TIME, id)).chain(older.clone()).collect());
+    let first = Cursor {
+        from_ms: FROM,
+        before_ms: TIE_TIME,
+        skip: 0,
+    };
+    let (pages, overflow) = walk(&all, first, SMALL_CAP);
+    assert!(overflow);
+    assert_eq!(lengths(&pages), [TIES_FIRST, TIES_FIRST, FIVE]);
+    assert_eq!(pages.last().ok_or("no page")?, &older);
+    let times: Vec<i64> = vec![TIE_TIME; PAGE_ROWS];
+    let carried = Cursor {
+        skip: SMALL_CAP - 1,
+        ..first
+    };
+    let paging = next_page(&carried, &times, true, SMALL_CAP);
+    assert!(paging.tie_overflow);
+    let below = Cursor {
+        from_ms: FROM,
+        before_ms: TIE_TIME - 1,
+        skip: 0,
+    };
+    assert_eq!(paging.next, Some(below));
+    let bottom = Cursor {
+        from_ms: TIE_TIME,
+        before_ms: TIE_TIME,
+        skip: SMALL_CAP,
+    };
+    let none = next_page(&bottom, &times, true, SMALL_CAP);
+    assert!(none.tie_overflow);
+    assert_eq!(none.next, None);
+    let zero = Cursor {
+        from_ms: 0,
+        before_ms: 0,
+        skip: MAX_TIE_SKIP,
+    };
+    let at_zero = next_page(&zero, &[0; PAGE_ROWS], true, MAX_TIE_SKIP);
+    assert_eq!((at_zero.next, at_zero.tie_overflow), (None, true));
+    Ok(())
+}
+
+
+#[test]
+fn the_carried_skip_counts_only_at_the_cursors_own_millisecond() -> TestResult {
+    let at = Cursor {
+        from_ms: FROM,
+        before_ms: TIE_TIME,
+        skip: SKIP_CARRIED,
+    };
+    let mut times = vec![TIE_TIME; SKIP_SHOWN as usize];
+    times.extend(vec![TIE_TIME - 1; SKIP_CARRIED as usize]);
+    let lower = next_page(&at, &times, true, MAX_TIE_SKIP);
+    assert_eq!(lower.next.map(|next| (next.before_ms, next.skip)), Some((TIE_TIME - 1, SKIP_CARRIED)));
+    let same = next_page(&at, &[TIE_TIME; PAGE_ROWS], true, MAX_TIE_SKIP);
+    assert_eq!(same.next.map(|next| (next.before_ms, next.skip)), Some((TIE_TIME, SKIP_SUM)));
+    let finished = next_page(&at, &times, false, MAX_TIE_SKIP);
+    assert_eq!((finished.next, finished.tie_overflow), (None, false));
+    let empty = next_page(&at, &[], true, MAX_TIE_SKIP);
+    assert_eq!(empty.next, None);
+    Ok(())
+}
+
+
+#[test]
+fn the_statement_is_one_template_with_typed_parameters_and_the_pins() -> TestResult {
+    let plain = statement(false, 0);
+    let hosted = statement(true, OFFSET_SEVEN);
+    let pins = pin_clause(&hunt_packs::events::limits(), FETCH_ROWS);
+    for text in [&plain, &hosted] {
+        assert!(text.contains("WHERE tenant = {tenant:String}"));
+        assert!(text.contains("`@timestamp` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')"));
+        assert!(text.contains("`@timestamp` <= fromUnixTimestamp64Milli({before_ms:Int64}, 'UTC')"));
+        assert!(text.contains("FROM events\n"));
+        assert!(text.ends_with(&format!("{pins} FORMAT JSONEachRow")));
+        assert!(text.contains("LIMIT 51 OFFSET"));
+        assert!(!text.contains("message") && !text.contains("command_line") && !text.contains("file.path") && !text.contains("process.args"));
+    }
+    assert!(plain.contains("OFFSET 0 SETTINGS "));
+    assert!(hosted.contains("OFFSET 7 SETTINGS "));
+    assert!(hosted.contains("AND `host.name` = {host:String}\nORDER BY"));
+    assert!(!plain.contains("host:String"));
+    for (name, value) in LIMIT_TABLE {
+        assert!(plain.contains(&format!("{name} = {value}")));
+    }
+    assert_eq!(LIMITS.len(), THREE);
+    let (select, order) = plain.split_once("\nORDER BY ").ok_or("no order")?;
+    let aliases: Vec<&str> = select
+        .split(" AS out_")
+        .skip(1)
+        .filter_map(|rest| rest.split([',', '\n']).next())
+        .collect();
+    assert_eq!(aliases.len(), ALIASES);
+    let (ordering, _) = order.split_once("\nLIMIT").ok_or("no limit")?;
+    assert!(ordering.starts_with("`@timestamp` DESC, "));
+    let ordered: Vec<&str> = ordering.split(", ").skip(1).collect();
+    assert_eq!(ordered.len(), aliases.len());
+    for alias in aliases {
+        assert!(ordered.contains(&format!("out_{alias}").as_str()), "{alias}");
+    }
+    for (column, cut) in CUT_TABLE {
+        assert!(plain.contains(&format!("toValidUTF8(substring(`{column}`, 1, {cut}))")), "{column}");
+        assert!(
+            plain.contains(&format!("toString(greatest(length(`{column}`), {cut}) - {cut})")),
+            "{column}"
+        );
+    }
+    assert!(plain.contains("arraySlice(`event.category`, 1, 8)"));
+    assert!(plain.contains("arrayCount(entry -> length(entry) > 64"));
+    Ok(())
+}
+
+
+#[test]
+fn a_read_sends_the_tenant_window_host_skip_and_pins() -> TestResult {
+    let (port, handle) = served(OK, "", body_of(&[row(BEFORE, "web-01"), row(FROM + 1, "web-01")]))?;
+    let rows = read_at(port, &request(Some("web-01"), OFFSET_SEVEN), TENANT, LONG)?;
+    let seen = finished(handle)?;
+    assert_eq!(param(&seen, "param_tenant")?, TENANT);
+    assert_eq!(param(&seen, "param_from_ms")?, FROM.to_string());
+    assert_eq!(param(&seen, "param_before_ms")?, BEFORE.to_string());
+    assert_eq!(param(&seen, "param_host")?, "web-01");
+    assert_eq!(param(&seen, "readonly")?, "2");
+    let pairs = sent_params(&seen)?;
+    assert_eq!(pairs.iter().filter(|(name, _)| name == "param_tenant").count(), 1);
+    assert!(pairs.iter().all(|(name, _)| name != "database" && name != "tenant"));
+    let (_, text) = seen.split_once("\r\n\r\n").ok_or("no body")?;
+    assert_eq!(text, statement(true, OFFSET_SEVEN));
+    assert_eq!(rows.len(), TWO);
+    let first = rows.first().ok_or("no row")?;
+    assert_eq!(
+        (first.time_ms, first.host.as_str(), first.destination_port, first.category.len()),
+        (BEFORE, "web-01", PORT_HTTPS, TWO)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn no_host_means_no_host_parameter_and_an_empty_reply_is_no_events() -> TestResult {
+    let (port, handle) = served(OK, "", Vec::new())?;
+    assert!(read_at(port, &request(None, 0), TENANT, LONG)?.is_empty());
+    let seen = finished(handle)?;
+    assert!(sent_params(&seen)?.iter().all(|(name, _)| name != "param_host"));
+    Ok(())
+}
+
+
+#[test]
+fn the_settings_check_allows_the_readers_own_limits_and_nothing_else() -> TestResult {
+    let (listener, port) = bound()?;
+    let limit_names: Vec<&str> = LIMITS.iter().map(|(name, _)| *name).collect();
+    let names = format!("{}\n{}\n", CLEAN_NAMES.join("\n"), limit_names.join("\n"));
+    let handle = spawn(move || {
+        let first = accept_guarded(&listener)?;
+        serve(first, OK, "", names.as_bytes())?;
+        let second = accept_guarded(&listener)?;
+        serve(second, OK, "", &body_of(&[row(FROM + 1, "h")]))
+    });
+    assert_eq!(read_at(port, &request(None, 0), TENANT, LONG)?.len(), 1);
+    finished(handle)?;
+    let (stray, stray_port) = bound()?;
+    let outside = format!("{}\nmax_threads\n", CLEAN_NAMES.join("\n"));
+    let refused = spawn(move || serve(accept_guarded(&stray)?, OK, "", outside.as_bytes()));
+    assert_eq!(read_at(stray_port, &request(None, 0), TENANT, LONG), Err(EventsError::ProfileChanged(1)));
+    finished(refused)?;
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_check_is_a_profile_change_before_any_read() -> TestResult {
+    let (listener, port) = bound()?;
+    let handle = spawn(move || serve(accept_guarded(&listener)?, FAILED, "X-ClickHouse-Exception-Code: 164\r\n", b""));
+    assert_eq!(read_at(port, &request(None, 0), TENANT, LONG), Err(EventsError::ProfileChanged(1)));
+    finished(handle)?;
+    Ok(())
+}
+
+
+#[test]
+fn a_reply_over_its_bounds_is_malformed() -> TestResult {
+    let line = |time: i64| row(time, "h");
+    let fifty_two: Vec<Value> = (0..TOO_MANY_LINES).map(|step| line(FROM + WINDOW_SPAN - step)).collect();
+    let fifty_one: Vec<Value> = (0..FETCH_ROWS as i64).map(|step| line(FROM + WINDOW_SPAN - step)).collect();
+    assert_eq!(parse_body(&body_of(&fifty_one))?.len(), FETCH_ROWS as usize);
+    assert_eq!(parse_body(&body_of(&fifty_two)), Err(EventsError::Malformed));
+    assert_eq!(read_served(OK, "", body_of(&fifty_two))?, Err(EventsError::Malformed));
+    let long_line = format!("{}\n", "x".repeat(OVER_LIMIT));
+    assert_eq!(parse_body(long_line.as_bytes()), Err(EventsError::Malformed));
+    assert_eq!(read_served(OK, "", long_line.into_bytes())?, Err(EventsError::Malformed));
+    assert_eq!(MAX_BODY_BYTES, FETCH_ROWS * MAX_LINE_BYTES as u64);
+    let at_cap = read_body(&mut IoCursor::new(vec![b'a'; MAX_BODY_BYTES as usize]))?;
+    assert_eq!(at_cap.len() as u64, MAX_BODY_BYTES);
+    assert_eq!(
+        read_body(&mut IoCursor::new(vec![b'a'; MAX_BODY_BYTES as usize + 1])),
+        Err(EventsError::Malformed)
+    );
+    assert_eq!(read_body(&mut Broken), Err(EventsError::Unavailable));
+    assert_eq!(parse_body(&INVALID_UTF8), Err(EventsError::Malformed));
+    assert_eq!(parse_body(b"{}"), Err(EventsError::Malformed));
+    assert_eq!(parse_body(b"{}\n"), Err(EventsError::Malformed));
+    assert_eq!(parse_body(b"\n"), Err(EventsError::Malformed));
+    assert_eq!(parse_body(b"")?.len(), 0);
+    Ok(())
+}
+
+
+struct Broken;
+
+
+impl Read for Broken {
+    fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("broken"))
+    }
+}
+
+
+fn bad_fields() -> Vec<(&'static str, Value)> {
+    vec![
+        ("out_time", json!("01")),
+        ("out_time", json!("+5")),
+        ("out_time", json!("-5")),
+        ("out_time", json!("12345678901234")),
+        ("out_time", json!(1)),
+        ("out_host_omitted", json!("007")),
+        ("out_host_omitted", json!("")),
+        ("out_kind_omitted", json!("1.5")),
+        ("out_category_omitted", json!("+1")),
+        ("out_category_cut", json!("x")),
+        ("out_destination_port", json!("65536")),
+        ("out_destination_port", json!("-1")),
+        ("out_destination_port", json!("0443")),
+        ("out_host", json!("h".repeat(HOSTILE_HOST))),
+        ("out_kind", json!("k".repeat(HOSTILE_ENTRY))),
+        ("out_process", json!("p".repeat(HOSTILE_HOST))),
+        ("out_action", json!("a".repeat(HOSTILE_HOST))),
+        ("out_outcome", json!("o".repeat(HOSTILE_ENTRY))),
+        ("out_dataset", json!("d".repeat(HOSTILE_HOST))),
+        ("out_user", json!("u".repeat(HOSTILE_HOST))),
+        ("out_source_ip", json!("s".repeat(HOSTILE_ENTRY))),
+        ("out_destination_ip", json!("i".repeat(HOSTILE_ENTRY))),
+        ("out_category", json!(vec!["c"; NINE])),
+        ("out_category", json!(["c".repeat(HOSTILE_ENTRY)])),
+        ("out_category", json!("process")),
+        ("out_message", json!("extra field")),
+    ]
+}
+
+
+#[test]
+fn every_field_is_checked_for_shape_count_and_canonical_numbers() -> TestResult {
+    for (name, value) in bad_fields() {
+        assert_eq!(
+            parse_body(&with_field(name, value.clone())?),
+            Err(EventsError::Malformed),
+            "{name} {value}"
+        );
+    }
+    let missing = "{\"out_time\":\"5\"}\n";
+    assert_eq!(parse_body(missing.as_bytes()), Err(EventsError::Malformed));
+    let doubled = row(FROM, "h")
+        .to_string()
+        .replacen("\"out_host\":\"h\"", "\"out_host\":\"h\",\"out_host\":\"i\"", 1);
+    assert_eq!(parse_body(format!("{doubled}\n").as_bytes()), Err(EventsError::Malformed));
+    let widest = with_field("out_destination_port", json!(PORT_MAX.to_string()))?;
+    assert_eq!(
+        parse_body(&widest)?.first().map(|event| u32::from(event.destination_port)),
+        Some(PORT_MAX)
+    );
+    let eight = with_field("out_category", json!(vec!["c"; CATEGORY_MAX]))?;
+    assert_eq!(parse_body(&eight)?.first().map(|event| event.category.len()), Some(CATEGORY_MAX));
+    let longest = with_field("out_host", json!("h".repeat(HOST_MAX)))?;
+    assert_eq!(parse_body(&longest)?.first().map(|event| event.host.len()), Some(HOST_MAX));
+    let cut = with_field("out_host_omitted", json!("9872"))?;
+    assert_eq!(parse_body(&cut)?.first().map(|event| event.host_omitted), Some(OMITTED_TEXT));
+    Ok(())
+}
+
+
+#[test]
+fn rows_outside_the_window_or_out_of_order_are_malformed() -> TestResult {
+    let outside = parse_body(&body_of(&[row(BEFORE + 1, "h")]))?;
+    assert!(!in_order(&outside, &cursor()));
+    let early = parse_body(&body_of(&[row(FROM - 1, "h")]))?;
+    assert!(!in_order(&early, &cursor()));
+    let unordered = parse_body(&body_of(&[row(FROM + 1, "h"), row(FROM + TWO as i64, "h")]))?;
+    assert!(!in_order(&unordered, &cursor()));
+    let ordered = parse_body(&body_of(&[row(FROM + TWO as i64, "h"), row(FROM + TWO as i64, "h"), row(FROM + 1, "h")]))?;
+    assert!(in_order(&ordered, &cursor()));
+    let backwards = body_of(&[row(FROM + 1, "h"), row(FROM + TWO as i64, "h")]);
+    assert_eq!(read_served(OK, "", backwards)?, Err(EventsError::Malformed));
+    assert_eq!(read_served(OK, "", body_of(&[row(BEFORE + 1, "h")]))?, Err(EventsError::Malformed));
+    Ok(())
+}
+
+
+#[test]
+fn the_three_read_limits_are_told_by_exception_code() -> TestResult {
+    for (header, kind) in CODE_HEADERS {
+        assert_eq!(
+            read_served(FAILED, header, MARKER.as_bytes().to_vec())?,
+            Err(EventsError::ReadLimit(kind)),
+            "{header}"
+        );
+    }
+    assert_eq!(
+        read_served(FAILED, "X-ClickHouse-Exception-Code: 62\r\n", Vec::new())?,
+        Err(EventsError::Unavailable)
+    );
+    assert_eq!(read_served(FAILED, "", Vec::new())?, Err(EventsError::Unavailable));
+    assert_eq!(read_served("401 Unauthorized", "", Vec::new())?, Err(EventsError::Refused));
+    for class in [InsertClass::ParseError, InsertClass::Unauthorized, InsertClass::Rejected] {
+        assert_eq!(failure_of(None, class), EventsError::Refused);
+    }
+    for class in [InsertClass::Timeout, InsertClass::Unavailable] {
+        assert_eq!(failure_of(Some(1), class), EventsError::Unavailable);
+    }
+    assert_eq!(
+        failure_of(Some(CODE_ROWS), InsertClass::Rejected),
+        EventsError::ReadLimit(LimitKind::Rows)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn run_errors_keep_a_class_only() -> TestResult {
+    assert_eq!(
+        EventsError::from(RunError::ReaderProfileChanged(THREE)),
+        EventsError::ProfileChanged(THREE)
+    );
+    assert_eq!(EventsError::from(RunError::Failed(InsertClass::Timeout)), EventsError::Unavailable);
+    assert_eq!(EventsError::from(RunError::Failed(InsertClass::Unavailable)), EventsError::Unavailable);
+    assert_eq!(EventsError::from(RunError::Body(io::Error::other(MARKER))), EventsError::Unavailable);
+    assert_eq!(EventsError::from(RunError::Failed(InsertClass::Unauthorized)), EventsError::Refused);
+    assert_eq!(EventsError::from(RunError::Malformed), EventsError::Refused);
+    for error in [
+        EventsError::ProfileChanged(TWO),
+        EventsError::Unavailable,
+        EventsError::Malformed,
+        EventsError::Refused,
+        EventsError::Setup,
+    ] {
+        assert!(!format!("{error} {error:?}").contains(MARKER));
+        assert!(std::error::Error::source(&error).is_none());
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_held_peer_ends_by_the_injected_deadline() -> TestResult {
+    let (listener, port) = bound()?;
+    let handle = spawn(move || {
+        serve_check(&listener)?;
+        let mut stream = accept_guarded(&listener)?;
+        read_request(&mut stream)?;
+        stream.set_read_timeout(Some(GUARD))?;
+        let mut sink = [0; 1];
+        stream.read(&mut sink).map(|_count| ())
+    });
+    assert_eq!(read_at(port, &request(None, 0), TENANT, SHORT), Err(EventsError::Unavailable));
+    handle.join().map_err(|_panic| "the stand-in panicked")??;
+    Ok(())
+}
+
+
+#[test]
+fn a_dead_server_a_spent_budget_and_a_bad_tenant_never_read() -> TestResult {
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    socket.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())?;
+    let port = socket.local_addr()?.as_socket().ok_or("no address")?.port();
+    assert_eq!(read_at(port, &request(None, 0), TENANT, LONG), Err(EventsError::Unavailable));
+    let (listener, live) = bound()?;
+    assert_eq!(read_at(live, &request(None, 0), TENANT, Duration::ZERO), Err(EventsError::Unavailable));
+    assert_eq!(read_at(live, &request(None, 0), "-x", LONG), Err(EventsError::Tenant));
+    assert_eq!(read_at(live, &request(None, 0), "", LONG), Err(EventsError::Tenant));
+    assert!(untouched(&listener)?);
+    Ok(())
+}
+
+
+#[test]
+fn a_failure_after_the_clean_check_is_an_outage() -> TestResult {
+    let (listener, port) = bound()?;
+    let handle = spawn(move || {
+        serve_check(&listener)?;
+        let second = accept_guarded(&listener)?;
+        drop(second);
+        Ok::<(), io::Error>(())
+    });
+    assert_eq!(read_at(port, &request(None, 0), TENANT, LONG), Err(EventsError::Unavailable));
+    handle.join().map_err(|_panic| "the stand-in panicked")??;
+    let (spent, spent_port) = bound()?;
+    let held = spawn(move || serve_check(&spent));
+    let calls = Cell::new(0);
+    let agent = agent_for(&settings(spent_port))?;
+    let outcome = read_events(&agent, &settings(spent_port), "pw", TENANT, &request(None, 0), &|| {
+        calls.set(calls.get() + 1);
+        if calls.get() > 1 {
+            Duration::ZERO
+        } else {
+            LONG
+        }
+    });
+    assert_eq!(outcome, Err(EventsError::Unavailable));
+    held.join().map_err(|_panic| "the stand-in panicked")??;
+    Ok(())
+}
+
+
+#[test]
+fn the_reader_settings_are_checked_before_any_connection() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let password_file = dir.path().join("password");
+    std::fs::write(&password_file, "pw")?;
+    let good = FetchSettings {
+        password_file: password_file.clone(),
+        ..settings(1)
+    };
+    let (listener, port) = bound()?;
+    let live = FetchSettings {
+        url: format!("http://127.0.0.1:{port}"),
+        ..good.clone()
+    };
+    let bad_user = FetchSettings {
+        user: String::new(),
+        ..live.clone()
+    };
+    let missing_ca = FetchSettings {
+        ca_file: Some(dir.path().join("absent.pem")),
+        ..live.clone()
+    };
+    let missing_password = FetchSettings {
+        password_file: dir.path().join("absent"),
+        ..live
+    };
+    for broken in [bad_user, missing_ca, missing_password] {
+        assert_eq!(fetch_events(&broken, TENANT, &request(None, 0)), Err(EventsError::Setup));
+    }
+    assert!(untouched(&listener)?);
+    Ok(())
+}

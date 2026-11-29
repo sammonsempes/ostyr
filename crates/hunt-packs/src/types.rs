@@ -1,6 +1,7 @@
 use crate::api_model::{FindingsQuery, FindingsReply};
 use crate::clock::Reading;
 use crate::error::FindingsError;
+use crate::events::{EventView, EventsError, EventsRequest};
 use crate::finding_alerts::Publication;
 use crate::model::HuntPack;
 use crate::publish::{PublishError, Published};
@@ -123,3 +124,18 @@ pub type PublishFuture = Pin<Box<dyn Future<Output = Result<Published, PublishEr
 
 /// Writes one finding, its alerts and the run state in one transaction.
 pub type PublishFn<'publish> = dyn FnMut(Publication) -> PublishFuture + 'publish;
+
+
+pub type EventsFuture = Pin<Box<dyn Future<Output = Result<Vec<EventView>, EventsError>> + Send>>;
+
+
+/// Reads at most one page plus one event for the tenant of the scope: injected, so a test serves the route from memory or a loopback stand-in.
+pub type EventsFn = Arc<dyn Fn(TenantScope, EventsRequest) -> EventsFuture + Send + Sync>;
+
+
+/// The wall clock in unix milliseconds, injected so a test freezes it.
+pub type NowMsFn = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+
+/// One snapshot of the reader settings per read.
+pub type SettingsFn = Arc<dyn Fn() -> FetchSettings + Send + Sync>;

@@ -9,6 +9,8 @@ pub mod clock;
 pub mod coverage;
 pub mod due;
 pub mod error;
+pub mod events;
+pub mod events_api;
 pub mod finding_alerts;
 pub mod model;
 pub mod packs;
