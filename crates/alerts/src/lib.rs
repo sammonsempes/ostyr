@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod backend;
+pub mod entity;
 pub mod error;
 pub mod id;
 pub mod model;
