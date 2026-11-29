@@ -41,6 +41,8 @@ METRICS_SECRETS = "    secrets: [pg_ca, clickhouse_metrics_password, nats_metric
 METRICS_VOLUME = "      - metricsstate:/var/lib/ostyr-metrics\n"
 ALERTS_SECRETS = "    secrets: [pg_ca, metricalerts_pg_password, metricalerts_clickhouse_password]\n"
 ALERTS_VOLUME = "      - alertsstate:/var/lib/ostyr-metric-alerts\n"
+DETECTION_SECRETS = "    secrets: [pg_ca, detection_pg_password, nats_detection_password]\n"
+DETECTION_VOLUME = "      - detectionstate:/var/lib/ostyr-detection\n"
 RELAY_NETWORKS = "      relay_edge: {}\n      relay_net:\n        ipv4_address: 172.29.64.12\n"
 RELAY_MOUNT = "      - ./config/relay:/etc/ostyr/relay:ro\n"
 RELAY_PORT = '    ports:\n      - "0.0.0.0:7443:7443"\n'
@@ -217,6 +219,18 @@ MUTANTS = {
     "metricalerts_bind_secrets": lambda text: replace_once(text, ALERTS_VOLUME, ALERTS_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
     "metricalerts_state_shared": lambda text: replace_once(text, ALERTS_VOLUME, "      - state:/var/lib/ostyr-metric-alerts\n"),
     "metricalerts_root": lambda text: replace_once(text, "    user: 65527:65527\n", "    user: 0:0\n"),
+    "detection_cap_add": lambda text: replace_once(text, DETECTION_SECRETS, DETECTION_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
+    "detection_publish": lambda text: replace_once(text, DETECTION_SECRETS, DETECTION_SECRETS + '    ports:\n      - "0.0.0.0:7003:7003"\n'),
+    "detection_secret_pg": lambda text: replace_once(
+        text, DETECTION_SECRETS, "    secrets: [pg_ca, detection_pg_password, nats_detection_password, pg_service_password]\n"
+    ),
+    "detection_secret_nats": lambda text: replace_once(
+        text, DETECTION_SECRETS, "    secrets: [pg_ca, detection_pg_password, nats_detection_password, nats_siem_password]\n"
+    ),
+    "detection_bind_secrets": lambda text: replace_once(text, DETECTION_VOLUME, DETECTION_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
+    "detection_state_shared": lambda text: replace_once(text, DETECTION_VOLUME, "      - siemstate:/var/lib/ostyr-detection\n"),
+    "detection_root": lambda text: replace_once(text, "    user: 65526:65526\n", "    user: 0:0\n"),
+    "detection_writable": lambda text: replace_once(text, "    read_only: true\n    user: 65526:65526\n", "    user: 65526:65526\n"),
     "web_secret_extra": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, store_key]\n"),
 }
 
