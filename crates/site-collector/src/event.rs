@@ -42,6 +42,9 @@ pub fn trap_event(record: &TrapRecord, source: IpAddr, epoch: &str, sequence: u6
     labels.insert("snmp_version".to_owned(), version_name(record.version).to_owned());
     labels.insert("snmp_kind".to_owned(), kind_name(record.kind).to_owned());
     labels.insert("snmp_uptime_ticks".to_owned(), record.uptime_ticks.to_string());
+    if let Some(request_id) = record.request_id {
+        labels.insert("snmp_request_id".to_owned(), request_id.to_string());
+    }
     if let Some(agent) = record.agent_address {
         labels.insert("snmp_agent_address_claimed".to_owned(), agent.to_string());
     }

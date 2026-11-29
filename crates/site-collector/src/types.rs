@@ -65,6 +65,9 @@ pub type ExporterMap = BTreeMap<IpAddr, ExporterState>;
 pub type SourceKeySet = BTreeSet<IpAddr>;
 
 
+pub type TrapFrameEncoder = fn(&crate::trap_frame::TrapFrame) -> Result<Vec<u8>, serde_json::Error>;
+
+
 pub type FrameEncoder = fn(&FlowFrame) -> Result<Vec<u8>, serde_json::Error>;
 
 

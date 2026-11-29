@@ -31,4 +31,6 @@ pub mod spool_model;
 pub mod template;
 pub mod template_model;
 pub mod template_parse;
+pub mod trap_frame;
+pub mod trap_listen;
 pub mod types;

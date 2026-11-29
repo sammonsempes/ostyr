@@ -105,7 +105,7 @@ const SECS_START: usize = 8;
 const SECS_END: usize = 12;
 
 
-const GOLDEN_TRAP: &str = r#"{"@timestamp":"2026-11-11T20:32:00Z","ecs":{"version":"8.11"},"event":{"kind":"event","code":"1.3.6.1.6.3.1.1.5.3","dataset":"collector.snmp_trap","module":"collector"},"source":{"ip":"192.0.2.10"},"labels":{"collector_epoch":"00112233445566778899aabbccddeeff","collector_sequence":"7","snmp_kind":"trap_v2","snmp_uptime_ticks":"59607","snmp_varbind_0":"1.3.6.1.2.1.2.2.1.1.7=7","snmp_varbind_1":"1.3.6.1.2.1.2.2.1.2.7=eth0","snmp_varbind_2":"1.3.6.1.2.1.2.2.1.3.7=6","snmp_version":"v2c"}}"#;
+const GOLDEN_TRAP: &str = r#"{"@timestamp":"2026-11-11T20:32:00Z","ecs":{"version":"8.11"},"event":{"kind":"event","code":"1.3.6.1.6.3.1.1.5.3","dataset":"collector.snmp_trap","module":"collector"},"source":{"ip":"192.0.2.10"},"labels":{"collector_epoch":"00112233445566778899aabbccddeeff","collector_sequence":"7","snmp_kind":"trap_v2","snmp_request_id":"1100111572","snmp_uptime_ticks":"59607","snmp_varbind_0":"1.3.6.1.2.1.2.2.1.1.7=7","snmp_varbind_1":"1.3.6.1.2.1.2.2.1.2.7=eth0","snmp_varbind_2":"1.3.6.1.2.1.2.2.1.3.7=6","snmp_version":"v2c"}}"#;
 
 
 const GOLDEN_FLOW: &str = r#"{"@timestamp":"2026-11-11T20:31:54.274Z","ecs":{"version":"8.11"},"event":{"kind":"event","category":["network"],"type":["connection"],"dataset":"collector.netflow","module":"collector","start":"2026-11-11T20:31:54.269Z","end":"2026-11-11T20:31:54.274Z"},"source":{"ip":"127.0.0.1","port":47103,"bytes":126,"packets":2},"destination":{"ip":"127.0.0.53","port":53},"network":{"transport":"udp"},"labels":{"collector_epoch":"00112233445566778899aabbccddeeff","collector_index":"0","collector_sequence":"7","netflow_engine":"0/0","netflow_exporter_ip":"192.0.2.10"}}
@@ -124,6 +124,7 @@ fn record_with(varbinds: Vec<TrapVarbind>) -> TrapRecord {
         trap_oid: "1.3.6.1.6.3.1.1.5.4".to_owned(),
         agent_address: None,
         uptime_ticks: UPTIME,
+        request_id: None,
         varbinds,
         varbinds_omitted: 0,
     }
