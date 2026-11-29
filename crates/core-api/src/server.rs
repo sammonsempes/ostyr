@@ -1,10 +1,9 @@
-use crate::config::roles_file;
 use crate::error::StartupError;
 use crate::middleware::{drain_detached, rate_key};
 use crate::model::{
     ApiConfig, Bound, ConnectionGuard, Current, Listener, ListenerSetup, LoadedTls, Rewatch, ServerStop, StateInputs, TlsFiles, WatchStop,
 };
-use crate::reload::{apply_log_level, build_settings, content_digest, open_reload, rewatch, watched_files};
+use crate::reload::{apply_log_level, build_settings, content_digest, open_reload, rewatch, watched_settings_files};
 use crate::routes::build_router;
 use crate::state::{build_state, DETACHED_DRAIN_SECONDS};
 use crate::types::{
@@ -390,7 +389,7 @@ pub async fn run_loaded(
     let settings = build_settings(loaded)?;
     log.iter().for_each(|handle| apply_log_level(handle, &settings));
     let config = settings.config.clone();
-    let roles = roles_file(&settings.module);
+    let files = watched_settings_files(module_file, &settings);
     let inputs = StateInputs {
         key: settings.key.clone(),
         compromised: settings.compromised.clone(),
@@ -399,6 +398,7 @@ pub async fn run_loaded(
     };
     let state: SharedState = Arc::new(build_state(&config, &inputs, extra_access, extra_documents)?);
     state.forwarders.store(Arc::clone(&settings.forwarders));
+    state.webauthn.store(settings.webauthn.clone());
     listener.state.get_or_init(|| state.clone());
     let tls = settings.tls.clone().map(RustlsConfig::from_config);
     let setup = ListenerSetup {
@@ -414,7 +414,7 @@ pub async fn run_loaded(
     tracing::debug!(?extra_outcomes, "startup reload of the extra engines");
     start_first(&setup, &config, tls)?;
     let _stop_server = ServerStop(listener.clone());
-    rewatch(&setup.rewatch, watched_files(module_file, &config, roles))?;
+    rewatch(&setup.rewatch, files)?;
     let startup_outcome = reload(&engine);
     tracing::debug!(?startup_outcome, "startup reload");
     #[cfg(unix)]

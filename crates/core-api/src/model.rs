@@ -31,6 +31,7 @@ use tokio::sync::{Notify, Semaphore};
 use tracing::level_filters::LevelFilter;
 use tracing::Dispatch;
 use utoipa::ToSchema;
+use webauthn_rs::prelude::{PublicKeyCredential, RequestChallengeResponse, Webauthn};
 
 
 /// The maps parsed from the store bytes whose SHA-256 is `digest`: reused while the file's bytes hash the same.
@@ -59,6 +60,8 @@ pub struct ApiState {
     pub dispatch: Dispatch,
     pub limits: SharedLimits,
     pub oidc: ArcSwapOption<OidcRuntime>,
+    pub webauthn: ArcSwapOption<WebauthnRuntime>,
+    pub passkey_refused: AtomicU64,
     pub callback_accounts: std::sync::Mutex<BTreeSet<String>>,
     pub store_cache: std::sync::Mutex<Option<StoreCache>>,
     pub forwarders: ArcSwap<Vec<IpNet>>,
@@ -139,6 +142,13 @@ pub struct Limits {
     pub max_attempts: usize,
     pub body_read_timeout: Duration,
     pub max_connections_per_source: usize,
+}
+
+
+/// The relying party of the passkey routes; `fingerprint` is the digest of the file bytes it was built from, so a reload swaps it (and drops the pending passkey challenges) only when they changed.
+pub struct WebauthnRuntime {
+    pub webauthn: Webauthn,
+    pub fingerprint: String,
 }
 
 
@@ -241,6 +251,7 @@ pub struct ApiSettings {
     pub config: ApiConfig,
     pub tls: Option<Arc<ServerConfig>>,
     pub oidc: Option<Arc<OidcRuntime>>,
+    pub webauthn: Option<Arc<WebauthnRuntime>>,
     pub compromised: Arc<CompromisedSet>,
     pub catalog: Arc<RoleCatalog>,
     pub key: Arc<StoreKey>,
@@ -308,6 +319,7 @@ pub enum ApiError {
     TooManyRequests,
     BadGateway,
     Busy,
+    PasskeysUnavailable,
     UnsupportedMediaType,
     SenderBusy,
     Internal,
@@ -349,6 +361,30 @@ pub struct LoginBody {
     pub password: SecretString,
     #[schema(value_type = Option<String>)]
     pub totp_code: Option<SecretString>,
+}
+
+
+/// The body of a passkey start: empty, or an object with no key.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyStartBody {}
+
+
+/// The answer of the authenticator, as the library parses it.
+#[derive(Debug, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PasskeyFinishBody {
+    pub challenge_id: String,
+    #[schema(value_type = Object)]
+    pub response: PublicKeyCredential,
+}
+
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct PasskeyStartReply {
+    pub challenge_id: String,
+    #[schema(value_type = Object)]
+    pub options: RequestChallengeResponse,
 }
 
 

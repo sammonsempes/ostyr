@@ -1,7 +1,8 @@
-use crate::config::{api_config, forwarders, roles_file};
+use crate::config::{api_config, forwarders, roles_file, webauthn_file};
 use crate::error::StartupError;
 use crate::model::{ApiConfig, ApiIdentity, ApiSettings, ApiState, Bound, ListenerSetup, PreparedAudit, PreparedKey, Rewatch, Sockets, Watching};
 use crate::oidc::{fingerprint_salt, load_oidc};
+use crate::passkey::{clear_passwordless, load_webauthn};
 use crate::previous::{record_entry, record_previous, retire_previous, write_previous_key, PREVIOUS_KEY_SAVED};
 use crate::server::{bind_socket, check_transport, load_tls, retire_socket, spawn_generation, DRAIN_TIMEOUT};
 use crate::state::{
@@ -60,6 +61,9 @@ pub const FINGERPRINT_COMPROMISED: &str = "file.compromised_list";
 pub const FINGERPRINT_OIDC: &str = "file.oidc";
 
 
+pub const FINGERPRINT_WEBAUTHN: &str = "file.webauthn";
+
+
 pub const MAX_REPORTED_ROLES: usize = 16;
 
 
@@ -93,6 +97,7 @@ pub fn build_settings(module: ModuleConfig) -> Result<ApiSettings, StartupError>
     let loaded_tls = config.tls.as_ref().map(load_tls).transpose()?;
     let (catalog, roles_digest) = read_catalog_digested(roles_file(&module).as_deref())?;
     let oidc = config.oidc.as_ref().map(|files| load_oidc(files, &catalog).map(Arc::new)).transpose()?;
+    let webauthn = webauthn_file(&module).map(|path| load_webauthn(&path).map(Arc::new)).transpose()?;
     let (list, list_digest) = read_compromised_digested(&config.compromised_list)?;
     let key = Arc::new(read_key_file(&config.key_file)?);
     let key_digest = key_fingerprint(&key)?;
@@ -103,10 +108,14 @@ pub fn build_settings(module: ModuleConfig) -> Result<ApiSettings, StartupError>
         ]
     });
     let oidc_digest = oidc.iter().map(|runtime| (FINGERPRINT_OIDC.to_owned(), runtime.fingerprint.clone()));
+    let webauthn_digest = webauthn
+        .iter()
+        .map(|runtime| (FINGERPRINT_WEBAUTHN.to_owned(), runtime.fingerprint.clone()));
     let roles_fingerprint = roles_digest.into_iter().map(|digest| (FINGERPRINT_ROLES.to_owned(), digest));
     let fingerprints = tls_digests
         .chain(oidc_digest)
         .chain(roles_fingerprint)
+        .chain(webauthn_digest)
         .chain([
             (FINGERPRINT_COMPROMISED.to_owned(), list_digest),
             (FINGERPRINT_KEY.to_owned(), key_digest),
@@ -117,6 +126,7 @@ pub fn build_settings(module: ModuleConfig) -> Result<ApiSettings, StartupError>
         config,
         tls: loaded_tls.map(|loaded| Arc::new(loaded.config)),
         oidc,
+        webauthn,
         compromised: Arc::new(list),
         catalog: Arc::new(catalog),
         key,
@@ -159,6 +169,12 @@ pub fn settings_state(settings: &ApiSettings) -> ConfigState {
 
 /// The module file and every file it points at: a change to any of them reloads.
 pub fn watched_files(module_file: &Path, config: &ApiConfig, roles: Option<PathBuf>) -> Vec<PathBuf> {
+    watched_files_with(module_file, config, [roles])
+}
+
+
+/// As `watched_files`, with the optional files of the module settings (roles, relying party) given in one list.
+pub fn watched_files_with<const COUNT: usize>(module_file: &Path, config: &ApiConfig, optional: [Option<PathBuf>; COUNT]) -> Vec<PathBuf> {
     let tls = config.tls.iter().flat_map(|files| [files.certificate.clone(), files.key.clone()]);
     let oidc = config
         .oidc
@@ -171,7 +187,7 @@ pub fn watched_files(module_file: &Path, config: &ApiConfig, roles: Option<PathB
         PathBuf::from(&config.key_file),
     ]
     .into_iter()
-    .chain(roles)
+    .chain(optional.into_iter().flatten())
     .chain(tls)
     .chain(oidc)
     .collect()
@@ -238,6 +254,7 @@ pub fn replace_identity(state: &ApiState, next: &ApiIdentity) {
     let mut auth = lock_auth(state);
     state.identity.store(Arc::new(next.clone()));
     auth.sessions.clear();
+    clear_passwordless(&mut auth);
 }
 
 
@@ -383,6 +400,30 @@ pub fn switch_authorisation(state: &SharedState, context: &ReloadContext, settin
 }
 
 
+/// Swaps the relying party only when its file changed, and drops every pending passkey challenge in the same critical section, so a challenge made for the old one is never finished under the new.
+pub fn switch_webauthn(state: &SharedState, context: &ReloadContext, settings: &ApiSettings) {
+    let mut auth = lock_auth(state);
+    let current = state.webauthn.load_full();
+    let changed = current.as_deref().map(|runtime| &runtime.fingerprint) != settings.webauthn.as_deref().map(|runtime| &runtime.fingerprint);
+    if changed {
+        state.webauthn.store(settings.webauthn.clone());
+        let dropped = clear_passwordless(&mut auth);
+        drop(auth);
+        let diff = format!("webauthn relying party changed, {dropped} pending passkey challenges dropped");
+        append_declared(
+            &state.audit,
+            current_entry(
+                state,
+                reload_entry(context, Outcome::Success, [("result", "applied".to_owned()), ("diff", diff)]),
+            ),
+            &RELOAD_DECLARED_KEYS,
+        )
+        .map(|_| ())
+        .unwrap_or_else(|error| tracing::error!(%error, "cannot record the relying party change"));
+    }
+}
+
+
 pub fn apply_log_level(handle: &LogLevelHandle, settings: &ApiSettings) {
     handle
         .modify(|filter| *filter = settings.config.log_level)
@@ -419,7 +460,10 @@ pub fn switch_store(state: &ApiState, context: &ReloadContext, settings: &ApiSet
     let next = &settings.config.accounts_store;
     let previous = state.store_path.swap(Arc::new(next.clone()));
     if *previous != *next {
-        lock_auth(state).sessions.clear();
+        let mut auth = lock_auth(state);
+        auth.sessions.clear();
+        clear_passwordless(&mut auth);
+        drop(auth);
         state.callback_accounts.lock().unwrap_or_else(PoisonError::into_inner).clear();
         clear_store_cache(state);
         let moved = format!(
@@ -713,10 +757,19 @@ pub fn rewatch(rewatch: &Rewatch, files: Vec<PathBuf>) -> Result<(), StartupErro
 }
 
 
+/// The module file and every file the settings point at.
+pub fn watched_settings_files(module_file: &Path, settings: &ApiSettings) -> Vec<PathBuf> {
+    watched_files_with(
+        module_file,
+        &settings.config,
+        [roles_file(&settings.module), webauthn_file(&settings.module)],
+    )
+}
+
+
 /// Watches the files of the new configuration; a failure is logged and the old watch stays.
 pub fn follow_files(slot: &Rewatch, module_file: &Path, settings: &ApiSettings) {
-    rewatch(slot, watched_files(module_file, &settings.config, roles_file(&settings.module)))
-        .unwrap_or_else(|error| tracing::error!(%error, "cannot follow the watched files"));
+    rewatch(slot, watched_settings_files(module_file, settings)).unwrap_or_else(|error| tracing::error!(%error, "cannot follow the watched files"));
 }
 
 
@@ -732,6 +785,7 @@ pub fn subscribers(
 ) -> Vec<Subscriber<ApiSettings>> {
     let (for_limits, for_list, for_forwarders) = (state.clone(), state.clone(), state.clone());
     let (for_roles, roles_context) = (state.clone(), context.clone());
+    let (for_webauthn, webauthn_context) = (state.clone(), context.clone());
     let (check_state, apply_state, audit_state, prepare_state) = (state.clone(), state.clone(), state.clone(), state.clone());
     let (store_context, identity_context, key_context) = (context.clone(), context.clone(), context.clone());
     let (key_state, key_apply_state, identity_state) = (state.clone(), state.clone(), state.clone());
@@ -773,6 +827,7 @@ pub fn subscribers(
         section("authorisation", move |settings| {
             switch_authorisation(&for_roles, &roles_context, settings)
         }),
+        section("webauthn", move |settings| switch_webauthn(&for_webauthn, &webauthn_context, settings)),
         section("compromised", move |settings| {
             for_list.compromised.store(Arc::clone(&settings.compromised))
         }),

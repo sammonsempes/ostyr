@@ -19,6 +19,7 @@ use core_api::middleware::admit_source;
 use core_api::model::{ApiConfig, ApiState, Bound, ListenerSetup, OidcFiles, PreparedAudit, Rewatch, StateInputs, Watching};
 use core_api::model::{ApiError, ApiIdentity, ApiSettings, StoreCache};
 use core_api::oidc::{fingerprint_salt, oidc_fingerprint, settle, store_pending, take_login};
+use core_api::passkey::load_webauthn;
 #[cfg(unix)]
 use core_api::previous::{check_previous_slot, read_previous_key};
 use core_api::previous::{
@@ -3150,3 +3151,73 @@ fn the_unknown_role_report_is_grammar_checked_and_cut_visibly() -> TestResult {
     assert!(found.is_empty() && holders == 0);
     Ok(())
 }
+
+
+const WEBAUTHN_TEXT: &str = "rp_id: ostyr.example\nrp_origin: https://ostyr.example\nrp_name: Ostyr\n";
+
+
+const OTHER_WEBAUTHN_TEXT: &str = "rp_id: other.example\nrp_origin: https://other.example\nrp_name: Other\n";
+
+
+fn runtime_fingerprint(running: &Live) -> Result<String, TestError> {
+    Ok(running.state.webauthn.load_full().ok_or("no relying party")?.fingerprint.clone())
+}
+
+
+#[test]
+fn a_webauthn_file_is_swapped_live_and_a_bad_one_keeps_the_old_runtime_and_is_audited() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("webauthn.yaml");
+    fs::write(&file, WEBAUTHN_TEXT)?;
+    let running = live_with(dir, &format!("  webauthn: {}\n", file.display()), None)?;
+    running.state.webauthn.store(Some(Arc::new(load_webauthn(&file)?)));
+    let first = runtime_fingerprint(&running)?;
+    assert_eq!(first, content_digest(WEBAUTHN_TEXT.as_bytes()));
+    fs::write(&file, OTHER_WEBAUTHN_TEXT)?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
+    let second = runtime_fingerprint(&running)?;
+    assert_eq!(second, content_digest(OTHER_WEBAUTHN_TEXT.as_bytes()));
+    ["rp_id: x\nrp_origin: &a y\nrp_name: z\n", "rp_id: x\nrp_origin: http://x\nrp_name: z\n"]
+        .iter()
+        .try_for_each(|bad| {
+            fs::write(&file, bad)?;
+            assert!(matches!(reload(&running.engine), ReloadOutcome::Refused { .. }));
+            assert_eq!(runtime_fingerprint(&running)?, second);
+            Ok::<(), TestError>(())
+        })?;
+    let refused = audit_records(running.dir.path())?
+        .iter()
+        .filter(|record| field(record, "action") == "config.reload" && field(record, "outcome") == "denied")
+        .count();
+    assert_eq!(refused, TWO_RECORDS);
+    assert!(audit_records(running.dir.path())?
+        .iter()
+        .any(|record| diff_of(record).contains("webauthn relying party changed, 0 pending passkey challenges dropped")));
+    fs::remove_file(&file)?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Refused { .. }));
+    assert_eq!(runtime_fingerprint(&running)?, second);
+    Ok(())
+}
+
+
+#[cfg(unix)]
+#[test]
+fn a_webauthn_file_that_is_a_fifo_or_oversize_refuses_the_reload() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("webauthn.yaml");
+    fs::write(&file, WEBAUTHN_TEXT)?;
+    let running = live_with(dir, &format!("  webauthn: {}\n", file.display()), None)?;
+    running.state.webauthn.store(Some(Arc::new(load_webauthn(&file)?)));
+    fs::remove_file(&file)?;
+    assert!(std::process::Command::new("mkfifo").arg(&file).status()?.success());
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Refused { .. }));
+    fs::remove_file(&file)?;
+    fs::write(&file, vec![b'a'; WEBAUTHN_OVERSIZE])?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Refused { .. }));
+    assert_eq!(runtime_fingerprint(&running)?, content_digest(WEBAUTHN_TEXT.as_bytes()));
+    Ok(())
+}
+
+
+#[cfg(unix)]
+const WEBAUTHN_OVERSIZE: usize = 4_097;

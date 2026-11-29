@@ -55,6 +55,10 @@ pub enum StartupError {
         #[source]
         source: AuthError,
     },
+    #[error("the webauthn file holds a byte that is not allowed on line {line}")]
+    WebauthnForbiddenByte { line: usize },
+    #[error("the webauthn file is refused: {0}")]
+    WebauthnFile(&'static str),
     #[error("the reload engine is gone, the file watch cannot follow the module file")]
     EngineGone,
     #[error("file watch: {0}")]

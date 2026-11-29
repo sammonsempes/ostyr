@@ -1,9 +1,11 @@
 use crate::failure::{auth_failure, reply};
 use crate::middleware::{body_deadline, edge, guard, limit, rate_key};
 use crate::model::{
-    ApiError, ApiState, Authenticated, ErrorBody, ErrorDetail, HealthReply, LoginBody, LoginReply, MeReply, RequestId, Requirement, Rule, StartReply,
+    ApiError, ApiState, Authenticated, ErrorBody, ErrorDetail, HealthReply, LoginBody, LoginReply, MeReply, PasskeyFinishBody, PasskeyStartBody,
+    PasskeyStartReply, RequestId, Requirement, Rule, StartReply,
 };
 use crate::oidc::{callback_endpoint, start_endpoint};
+use crate::passkey::{finish_endpoint as passkey_finish_endpoint, start_endpoint as passkey_start_endpoint};
 use crate::state::{auth_context, auth_inputs, lock_auth, memory_only_accounts, prune_attempts, refresh_accounts};
 use crate::types::{AccessTable, SharedState};
 use axum::body::Bytes;
@@ -21,7 +23,7 @@ use core_auth::service::{
     DUMMY_HASH,
 };
 use core_auth::session::revoke_session;
-use core_auth::store::update_store_file;
+use core_auth::store::{update_store_file, Updated};
 use core_auth::types::AccountMap;
 use secrecy::{ExposeSecret, SecretString};
 use std::fs::File;
@@ -60,6 +62,12 @@ pub const PUBLIC_RULE: Rule = Rule {
 };
 
 
+pub const SENSITIVE_PUBLIC_RULE: Rule = Rule {
+    requirement: Requirement::Public,
+    sensitive: true,
+};
+
+
 #[derive(OpenApi)]
 #[openapi(
     paths(
@@ -69,9 +77,22 @@ pub const PUBLIC_RULE: Rule = Rule {
         logout_endpoint,
         me_endpoint,
         crate::oidc::start_endpoint,
-        crate::oidc::callback_endpoint
+        crate::oidc::callback_endpoint,
+        crate::passkey::start_endpoint,
+        crate::passkey::finish_endpoint
     ),
-    components(schemas(HealthReply, LoginBody, LoginReply, MeReply, ErrorBody, ErrorDetail, StartReply))
+    components(schemas(
+        HealthReply,
+        LoginBody,
+        LoginReply,
+        MeReply,
+        ErrorBody,
+        ErrorDetail,
+        StartReply,
+        PasskeyStartBody,
+        PasskeyFinishBody,
+        PasskeyStartReply
+    ))
 )]
 pub struct ApiDoc;
 
@@ -94,6 +115,8 @@ pub fn core_access() -> AccessTable {
             },
         ),
         (route_key("GET", "/auth/oidc/callback"), PUBLIC_RULE),
+        (route_key("POST", "/auth/passkey/start"), SENSITIVE_PUBLIC_RULE),
+        (route_key("POST", "/auth/passkey/finish"), SENSITIVE_PUBLIC_RULE),
         (
             route_key("POST", "/auth/logout"),
             Rule {
@@ -134,6 +157,8 @@ pub fn build_router(state: SharedState, extra: Router<SharedState>) -> Router {
         .route("/auth/me", get(me_endpoint))
         .route("/auth/oidc/start", get(start_endpoint))
         .route("/auth/oidc/callback", get(callback_endpoint))
+        .route("/auth/passkey/start", post(passkey_start_endpoint))
+        .route("/auth/passkey/finish", post(passkey_finish_endpoint))
         .merge(extra)
         .layer(DefaultBodyLimit::disable())
         .layer(from_fn_with_state(state.clone(), body_deadline))
@@ -195,14 +220,13 @@ pub fn login_request(body: LoginBody, source: IpAddr) -> LoginRequest {
 }
 
 
-pub fn persist_login(
+/// Runs `operation` on the maps just read from the store file, under its lock, and writes them back after a success; a refusal writes nothing.
+pub fn update_under_store(
     app: &ApiState,
     auth: &mut AuthState,
-    context: &Context<File>,
-    now: OffsetDateTime,
-    request: &LoginRequest,
-) -> Result<LoginReply, ApiError> {
-    let updated = update_store_file(&app.store_path.load(), app.random, |accounts, credentials| {
+    operation: &dyn Fn(&mut AuthState) -> Result<SecretString, AuthError>,
+) -> Result<Updated<SecretString>, AuthError> {
+    update_store_file(&app.store_path.load(), app.random, |accounts, credentials| {
         let external = memory_only_accounts(app, &auth.accounts, accounts);
         let markers: AccountMap = external
             .keys()
@@ -211,7 +235,7 @@ pub fn persist_login(
         auth.accounts = std::mem::take(accounts);
         auth.accounts.extend(external.clone());
         auth.credentials = std::mem::take(credentials);
-        let token = core_login(auth, context, now, request)?;
+        let token = operation(auth)?;
         accounts.clone_from(&auth.accounts);
         external.keys().for_each(|name| {
             accounts.remove(name);
@@ -220,7 +244,17 @@ pub fn persist_login(
         credentials.clone_from(&auth.credentials);
         Ok(token)
     })
-    .map_err(|failure| auth_failure(&failure))?;
+}
+
+
+pub fn persist_login(
+    app: &ApiState,
+    auth: &mut AuthState,
+    context: &Context<File>,
+    now: OffsetDateTime,
+    request: &LoginRequest,
+) -> Result<LoginReply, ApiError> {
+    let updated = update_under_store(app, auth, &|working| core_login(working, context, now, request)).map_err(|failure| auth_failure(&failure))?;
     let token = updated.value;
     match updated.saved {
         Ok(()) => Ok(LoginReply {
@@ -294,8 +328,14 @@ pub fn needed_room(auth: &AuthState, source: &str) -> usize {
 
 
 pub fn check_table_room(app: &ApiState, auth: &mut AuthState, source: &str) -> Result<(), ApiError> {
+    check_room(app, auth, source, needed_room)
+}
+
+
+/// Refuses when the failure table cannot take the entries `needed` says the source may add; `needed` runs after the table was pruned.
+pub fn check_room(app: &ApiState, auth: &mut AuthState, source: &str, needed: fn(&AuthState, &str) -> usize) -> Result<(), ApiError> {
     prune_attempts(&mut auth.attempts, (app.clock)());
-    if auth.attempts.len() + needed_room(auth, source) > app.limits.load().max_attempts {
+    if auth.attempts.len() + needed(auth, source) > app.limits.load().max_attempts {
         tracing::warn!("failure tracking table is full, login refused");
         Err(ApiError::TooManyRequests)
     } else {

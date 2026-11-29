@@ -27,6 +27,11 @@ pub fn error_parts(error: &ApiError) -> (StatusCode, &'static str, &'static str)
         ApiError::PayloadTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", "the request body is too large"),
         ApiError::TooManyRequests => (StatusCode::TOO_MANY_REQUESTS, "too_many_requests", "too many requests, retry later"),
         ApiError::Busy => (StatusCode::SERVICE_UNAVAILABLE, "busy", "the server is busy, retry later"),
+        ApiError::PasskeysUnavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "passkeys_unavailable",
+            "passkey login is not configured on this module",
+        ),
         ApiError::UnsupportedMediaType => (
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported_media_type",

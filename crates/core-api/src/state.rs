@@ -149,6 +149,8 @@ pub fn build_state(
         dispatch: tracing::dispatcher::get_default(Dispatch::clone),
         limits: Arc::new(ArcSwap::from_pointee(config.limits)),
         oidc: ArcSwapOption::new(inputs.oidc.clone()),
+        webauthn: ArcSwapOption::empty(),
+        passkey_refused: AtomicU64::new(0),
         callback_accounts: Mutex::new(BTreeSet::new()),
         store_cache: Mutex::new(None),
         forwarders: ArcSwap::from_pointee(Vec::new()),
