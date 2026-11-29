@@ -555,3 +555,44 @@ fn an_invalid_silence_file_fails_the_start_naming_the_file() -> TestResult {
     let module_file = write_site(dir.path(), CLOSED_PORT, "", "oncall", &extra)?;
     refused_with(&run_to_end(&[&module_file])?, "oncall-silences")
 }
+
+
+fn events_line(dir: &Path) -> Result<String, TestError> {
+    private_file(&dir.join("events.pass"), PG_PASSWORD.as_bytes())?;
+    fs::write(
+        dir.join("events-fetch.yaml"),
+        format!(
+            "url: http://127.0.0.1:1\nuser: events\npassword_file: {}\ndatabase: ostyr\ntimeout_ms: 15000\n",
+            dir.join("events.pass").display()
+        ),
+    )?;
+    Ok(format!("  events.settings_file: {}\n", dir.join("events-fetch.yaml").display()))
+}
+
+
+#[test]
+fn events_without_its_settings_file_names_the_key() -> TestResult {
+    let dir = tempdir()?;
+    let module_file = write_site(dir.path(), CLOSED_PORT, "", "events", "")?;
+    refused_with(&run_to_end(&[&module_file])?, "events.settings_file")
+}
+
+
+#[test]
+fn an_invalid_events_settings_file_fails_the_start_naming_the_file() -> TestResult {
+    let dir = tempdir()?;
+    let extra = events_line(dir.path())?;
+    let module_file = write_site(dir.path(), CLOSED_PORT, "", "events", &extra)?;
+    fs::write(dir.path().join("events-fetch.yaml"), "url: [\n")?;
+    refused_with(&run_to_end(&[&module_file])?, "events-fetch.yaml")
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_binary_serves_events_and_exits_cleanly_on_the_interrupt() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = events_line(dir.path())?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "alerts,events", &extra)?;
+    tokio::task::block_in_place(|| serve_then_interrupt(&module_file))
+}

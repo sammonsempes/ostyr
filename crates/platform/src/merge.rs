@@ -9,6 +9,7 @@ use crate::commands_unsupported::{
     MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_COMMANDS_DIR, SETTING_KEYS_FILE,
 };
 use crate::error::PlatformError;
+use crate::events::{events_mounted, EventsRuntime, SETTING_EVENTS_SETTINGS};
 use crate::model::Module;
 use crate::permits::{counted, permits_of};
 use crate::traces::{
@@ -73,7 +74,7 @@ pub const SETTING_PAGE_FILE: &str = "status.page_file";
 pub const SETTING_SILENCES_FILE: &str = "oncall.silences_file";
 
 
-pub const BASE_START_ONLY: [&str; 10] = [
+pub const BASE_START_ONLY: [&str; 11] = [
     SETTING_PG,
     SETTING_MODULES,
     SETTING_WEIGHTS_FILE,
@@ -84,6 +85,7 @@ pub const BASE_START_ONLY: [&str; 10] = [
     SETTING_SENDERS_FILE,
     SETTING_COMMANDS_DIR,
     SETTING_KEYS_FILE,
+    SETTING_EVENTS_SETTINGS,
 ];
 
 
@@ -92,11 +94,17 @@ pub const TLS_START_ONLY: [&str; 2] = [SETTING_TLS_CERTIFICATE, SETTING_TLS_KEY]
 
 
 /// The start-only entries: the settings read at start, the file `tenant` while the status page, traces, commands or the silence files are served (the page tenant was checked against it, and the traces reload engines audit under the start tenant), and the TLS settings while traces are served.
-pub fn start_only_keys(page_selected: bool, traces_selected: bool, commands_selected: bool, silences_selected: bool) -> Vec<&'static str> {
+pub fn start_only_keys(
+    page_selected: bool,
+    traces_selected: bool,
+    commands_selected: bool,
+    silences_selected: bool,
+    events_selected: bool,
+) -> Vec<&'static str> {
     BASE_START_ONLY
         .iter()
         .copied()
-        .chain((page_selected || traces_selected || commands_selected || silences_selected).then_some(TENANT_START_ONLY))
+        .chain((page_selected || traces_selected || commands_selected || silences_selected || events_selected).then_some(TENANT_START_ONLY))
         .chain(traces_selected.then_some(TLS_START_ONLY).into_iter().flatten())
         .collect()
 }
@@ -176,6 +184,7 @@ pub fn module_of(name: &str) -> Option<Module> {
         "playbooks" => Some(Module::Playbooks),
         "traces" => Some(Module::Traces),
         "commands" => Some(Module::Commands),
+        "events" => Some(Module::Events),
         _ => None,
     }
 }
@@ -301,6 +310,7 @@ pub struct Runtimes<'a> {
     pub traces: Option<&'a TracesRuntime>,
     pub commands: Option<&'a CommandsRuntime>,
     pub silences: Option<&'a Arc<ReloadEngine<SilenceSnapshot>>>,
+    pub events: Option<&'a EventsRuntime>,
     pub clock: Option<NowFn>,
 }
 
@@ -317,6 +327,7 @@ pub fn module_router(
         traces,
         commands,
         silences,
+        events,
         clock,
     } = runtimes;
     match module {
@@ -378,6 +389,9 @@ pub fn module_router(
             Arc::clone(permits),
         ))),
         Module::Traces => traces.ok_or(PlatformError::MissingTracesRuntime).map(|held| traces_router(held.clone())),
+        Module::Events => events
+            .ok_or(PlatformError::MissingEventsRuntime)
+            .map(|held| events_mounted(held, permits)),
         Module::Commands => commands
             .ok_or(PlatformError::MissingCommandsRuntime)
             .map(|held| commands_mounted(held, engine, permits)),
@@ -422,6 +436,7 @@ pub fn module_access(module: Module) -> AccessTable {
         Module::Playbooks => response_playbooks::api::playbooks_access(),
         Module::Traces => traces_access(),
         Module::Commands => commands_access(),
+        Module::Events => hunt_packs::events_api::events_access(),
     }
 }
 
@@ -450,6 +465,7 @@ pub fn module_document(module: Module) -> OpenApiDocument {
         Module::Playbooks => response_playbooks::api::playbooks_document(),
         Module::Traces => traces_document(),
         Module::Commands => commands_document(),
+        Module::Events => hunt_packs::events_api::events_document(),
     }
 }
 

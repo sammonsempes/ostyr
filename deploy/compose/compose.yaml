@@ -54,7 +54,7 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, store_key]
+    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, store_key, clickhouse_events_password]
     volumes:
       - ./config:/etc/ostyr:ro
       - state:/var/lib/ostyr
@@ -352,6 +352,8 @@ secrets:
     file: ./secrets/clickhouse_ingest_password
   clickhouse_metrics_password:
     file: ./secrets/clickhouse_metrics_password
+  clickhouse_events_password:
+    file: ./secrets/clickhouse_events_password
   nats_siem_password:
     file: ./secrets/nats_siem_password
   nats_metrics_password:

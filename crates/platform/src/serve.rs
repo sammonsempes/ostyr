@@ -5,6 +5,7 @@
 use crate::commands::{commands_files_of, open_commands};
 #[cfg(windows)]
 use crate::commands_unsupported::{commands_files_of, open_commands};
+use crate::events::{events_file_of, open_events};
 use crate::merge::{
     check_page_tenant, load_page_services, migration_plan, module_parts, modules_of, page_file_of, silences_file_of, start_only_keys,
     weights_file_of, Runtimes, ACTOR,
@@ -93,6 +94,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let traces_files = traces_files_of(&loaded.settings, &modules)?;
     require_tls(&loaded.settings, &modules)?;
     let commands_files = commands_files_of(&loaded.settings, &modules)?;
+    let events_file = events_file_of(&loaded.settings, &modules)?;
     let page = page_file_of(&loaded.settings, &modules)?
         .map(|file| load_page_services(&file))
         .transpose()?
@@ -164,6 +166,14 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         )),
         _ => None,
     };
+    let events = events_file
+        .as_ref()
+        .map(|file| open_events(file, &tenant, &loaded.name, &listener))
+        .transpose()?;
+    let _events_live = match (&events, &events_file) {
+        (Some(runtime), Some(file)) => Some(keep_live(&runtime.settings, file)?),
+        _ => None,
+    };
     let commands = commands_files
         .as_ref()
         .map(|files| open_commands(files, Path::new(module_file), &tenant, &loaded.name, &listener))
@@ -191,6 +201,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             page: page.as_ref(),
             traces: traces.as_ref(),
             commands: commands.as_ref(),
+            events: events.as_ref(),
             silences: silence_engine.as_ref(),
             clock: None,
         },
@@ -212,7 +223,13 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         Path::new(module_file),
         loaded,
         (router, access, documents),
-        &start_only_keys(page.is_some(), traces.is_some(), commands.is_some(), silence_engine.is_some()),
+        &start_only_keys(
+            page.is_some(),
+            traces.is_some(),
+            commands.is_some(),
+            silence_engine.is_some(),
+            events.is_some(),
+        ),
         listener,
         Some(log),
         startup_reloads,

@@ -18,4 +18,5 @@ pub enum Module {
     Playbooks,
     Traces,
     Commands,
+    Events,
 }

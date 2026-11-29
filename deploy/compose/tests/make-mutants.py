@@ -23,6 +23,7 @@ PROFILED_SERVICE = (
 )
 
 
+PLATFORM_SECRETS = "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, store_key, clickhouse_events_password]\n"
 PLAYBOOKS_SECRETS = "    secrets: [playbooks_pg_password, pg_ca]\n"
 PLAYBOOKS_VOLUMES = "      - playbooksstate:/var/lib/ostyr-playbooks\n"
 NATS_SECRETS = "    secrets: [nats_conf, nats_server_key, nats_server_cert]\n"
@@ -141,6 +142,9 @@ MUTANTS = {
     ),
     "entrypoint_moved": lambda text: replace_once(text, "      - postgres-entrypoint\n", '      - postgres-entrypoint\n        exec docker-entrypoint.sh "$$@"\n'),
     "playbooks_cap_add": lambda text: replace_once(text, PLAYBOOKS_SECRETS, PLAYBOOKS_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
+    "platform_events_secret_swapped": lambda text: replace_once(
+        text, PLATFORM_SECRETS, "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, store_key, clickhouse_events_password, clickhouse_users]\n"
+    ),
     "playbooks_secret_extra": lambda text: replace_once(text, PLAYBOOKS_SECRETS, "    secrets: [playbooks_pg_password, pg_ca, store_key]\n"),
     "playbooks_bind_secrets": lambda text: replace_once(text, PLAYBOOKS_VOLUMES, PLAYBOOKS_VOLUMES + "      - ./secrets:/srv/secrets:ro\n"),
     "playbooks_state_shared": lambda text: replace_once(text, PLAYBOOKS_VOLUMES, "      - state:/var/lib/ostyr-playbooks\n"),
