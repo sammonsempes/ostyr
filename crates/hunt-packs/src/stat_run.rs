@@ -1,6 +1,7 @@
-use crate::run::{failure_line, fetch_reply, Entities, HuntOutcome, ReadRequest, RunError};
+use crate::run::{failure_line, fetch_reply, Entities, HuntOutcome, ReadRequest, RunError, WideText};
 use crate::stat_model::{stat_pack, StatHunt, Statistic};
-use crate::types::StatRow;
+use crate::types::{StatRow, WideRow};
+use alerts::entity::MAX_ENTITY_SOURCE_CHARS;
 use hunt_stats::beacon::beaconing;
 use hunt_stats::model::{BeaconLimits, StackLimits};
 use hunt_stats::stack::rare_keys;
@@ -69,16 +70,18 @@ pub fn field_of(raw: &str) -> Result<String, RunError> {
 }
 
 
-/// One `entity<TAB>key` line; TSV escapes tabs and newlines inside a value, so more than one raw tab is not a row.
-pub fn parse_line(line: &str) -> Result<StatRow, RunError> {
+/// One `entity<TAB>key` line: the entity decoded, its wide text kept to `MAX_ENTITY_SOURCE_CHARS` + 1 characters and its first `MAX_FIELD_CHARS` as the row's entity; TSV escapes tabs and newlines inside a value, so more than one raw tab is not a row.
+pub fn parse_line(line: &str) -> Result<WideRow, RunError> {
     let (entity, key) = line.split_once('\t').ok_or(RunError::BadRows)?;
     (!key.contains('\t')).then_some(()).ok_or(RunError::BadRows)?;
-    Ok((field_of(entity)?, field_of(key)?))
+    let wide: String = unescape_tsv(entity)?.chars().take(MAX_ENTITY_SOURCE_CHARS + 1).collect();
+    let cut: String = wide.chars().take(MAX_FIELD_CHARS).collect();
+    Ok(((cut, field_of(key)?), wide))
 }
 
 
 /// Every line of the body, or `BadRows` for the first line that is not a row (an exception text is never skipped).
-pub fn parse_rows(bytes: &[u8]) -> Result<Vec<StatRow>, RunError> {
+pub fn parse_rows(bytes: &[u8]) -> Result<Vec<WideRow>, RunError> {
     let text = std::str::from_utf8(bytes).map_err(|_| RunError::BadRows)?;
     if text.is_empty() {
         Ok(Vec::new())
@@ -89,7 +92,7 @@ pub fn parse_rows(bytes: &[u8]) -> Result<Vec<StatRow>, RunError> {
 
 
 /// The rows of a reply, or `None` when it holds more than `max_rows` rows or more bytes than the row budget; at most one byte past the budget is ever buffered.
-pub fn read_rows(reader: &mut dyn Read, max_rows: u32) -> Result<Option<Vec<StatRow>>, RunError> {
+pub fn read_rows(reader: &mut dyn Read, max_rows: u32) -> Result<Option<Vec<WideRow>>, RunError> {
     let budget = (u64::from(max_rows) + 1) * MAX_LINE_BYTES;
     let mut bytes = Vec::new();
     reader.take(budget + 1).read_to_end(&mut bytes).map_err(RunError::Body)?;
@@ -171,11 +174,32 @@ pub fn count_matches(hunt: &StatHunt, rows: &[StatRow]) -> Result<Matched, RunEr
 }
 
 
+/// The wide text of each name: the first row's text, `Mixed` when another row with the same cut holds a different one.
+pub fn wide_texts(rows: &[WideRow], names: &[String]) -> BTreeMap<String, WideText> {
+    let wanted: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    rows.iter()
+        .filter(|((cut, _key), _wide)| wanted.contains(cut.as_str()))
+        .fold(BTreeMap::new(), |mut texts, ((cut, _key), wide)| {
+            texts
+                .entry(cut.clone())
+                .and_modify(|known| {
+                    if *known != WideText::Text(wide.clone()) {
+                        *known = WideText::Mixed;
+                    }
+                })
+                .or_insert_with(|| WideText::Text(wide.clone()));
+            texts
+        })
+}
+
+
 /// The outcome of the rows read, or the bound outcome when the reply passed `max_rows`: matches `max_rows + 1`, a finding stored under the bound id.
-pub fn outcome_of(hunt: &StatHunt, rows: Option<Vec<StatRow>>) -> Result<HuntOutcome, RunError> {
+pub fn outcome_of(hunt: &StatHunt, rows: Option<Vec<WideRow>>) -> Result<HuntOutcome, RunError> {
     match rows {
         Some(found) => {
-            let found_matches = count_matches(hunt, &found)?;
+            let cut_rows: Vec<StatRow> = found.iter().map(|(row, _wide)| row.clone()).collect();
+            let found_matches = count_matches(hunt, &cut_rows)?;
+            let wide = wide_texts(&found, &found_matches.names);
             Ok(HuntOutcome {
                 matches: found_matches.count,
                 finding: found_matches.count > hunt.max_matches,
@@ -183,6 +207,7 @@ pub fn outcome_of(hunt: &StatHunt, rows: Option<Vec<StatRow>>) -> Result<HuntOut
                 entities: Some(Entities {
                     kind: hunt.entity_kind,
                     names: found_matches.names,
+                    wide,
                 }),
             })
         }

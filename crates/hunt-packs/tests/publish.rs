@@ -16,6 +16,7 @@ use hunt_packs::schedule::RunWindow;
 use hunt_packs::store::{Param, FINDING_CONFLICT, FINDING_INSERTED, FINDING_REPLAY, FINDING_SQL, SET_SQL, STATEMENT_DEADLINE};
 use hunt_packs::types::{ControlFuture, ExecFuture, InsertFuture};
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::future::ready;
 use std::rc::Rc;
 
@@ -100,6 +101,7 @@ fn publication(plan: &Script) -> Publication {
         baseline: 0,
         target: plan.target,
         names: plan.names.clone(),
+        wide: BTreeMap::new(),
         now_micros: NOW_MICROS,
     }
 }

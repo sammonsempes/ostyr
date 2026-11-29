@@ -11,7 +11,7 @@ use hunt_packs::finding_alerts::{Target, MICROS_PER_SECOND};
 use hunt_packs::model::EntityKind;
 use hunt_packs::model::{Baseline, Cost, HuntPack, Source};
 use hunt_packs::publish::{publish_window, ADD_SQL, LOCK_SQL, PRUNE_SQL, USED_SQL};
-use hunt_packs::run::{Entities, HuntOutcome, RunError};
+use hunt_packs::run::{Entities, HuntOutcome, RunError, WideText};
 use hunt_packs::schedule::{due_runs, RunWindow, ScheduleError};
 use hunt_packs::store::{last_done, record_done, Param, FINDING_CONFLICT, FINDING_INSERTED, FINDING_REPLAY, FINDING_SQL, GET_SQL, SET_SQL};
 use hunt_packs::tick::{
@@ -20,7 +20,7 @@ use hunt_packs::tick::{
 };
 use hunt_packs::types::{ControlFuture, ExecFuture, InsertFuture, PublishFn, PublishFuture, RunFn, StoppedFn};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::future::{ready, Ready};
 use std::io::Write;
 use std::rc::Rc;
@@ -1328,6 +1328,7 @@ fn entity_run(names: &'static [&'static str]) -> impl FnMut(&HuntPack, &str, i64
             entities: Some(Entities {
                 kind: EntityKind::Host,
                 names: names.iter().map(|name| (*name).to_owned()).collect(),
+                wide: BTreeMap::new(),
             }),
         })
     }
@@ -1599,10 +1600,12 @@ fn the_publication_names_its_target_and_needs_a_clock_that_fits_microseconds() -
         entities: Some(Entities {
             kind: EntityKind::User,
             names: vec!["alice".to_owned()],
+            wide: [("alice".to_owned(), WideText::Text("alice".to_owned()))].into_iter().collect(),
         }),
     };
     let publication = publication_of("a", &stat, &window, &named, H5).map_err(|status| format!("{status:?}"))?;
     assert_eq!(publication.target, Target::Entities(EntityKind::User));
+    assert_eq!(publication.wide.get("alice"), Some(&WideText::Text("alice".to_owned())));
     assert_eq!(
         (publication.names.clone(), publication.finding_id.as_str()),
         (vec!["alice".to_owned()], "rarity.x")

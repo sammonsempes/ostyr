@@ -9,6 +9,7 @@ use metric_alerts::fetch::{class_text, escape_param, FetchSettings, FORMAT_SUFFI
 use siem_ingest::clickhouse::{classify_reply, classify_transport, exception_code, KEY_HEADER, USER_HEADER};
 use siem_ingest::error::InsertClass;
 use siem_ingest::reader_profile::{changed_statement, pin_clause, profile_refused, read_changed_bytes, url_settings, violations};
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -57,6 +58,15 @@ pub enum PackRefusal {
 pub struct Entities {
     pub kind: EntityKind,
     pub names: Vec<String>,
+    pub wide: BTreeMap<String, WideText>,
+}
+
+
+/// The wide text (at most `MAX_ENTITY_SOURCE_CHARS` + 1 characters) behind a 128-character cut name, or `Mixed` when two rows share the cut with different texts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WideText {
+    Text(String),
+    Mixed,
 }
 
 
