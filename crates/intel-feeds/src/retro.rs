@@ -9,6 +9,7 @@ use crate::lines::numbered_lines;
 use crate::load::{agent_for, LoadError};
 use crate::store::{ioc_table, qualified, quote_identifier, StoreError};
 use crate::types::{ElapsedFn, RefusalFn, RetroSendFn};
+use alerts::entity::MAX_ENTITY_SOURCE_CHARS;
 use core_pg::password::read_password;
 use serde::{Deserialize, Serialize};
 use siem_ingest::clickhouse::{classify_reply, classify_transport, exception_code, KEY_HEADER, USER_HEADER};
@@ -140,6 +141,8 @@ pub struct RetroRow {
     pub direction: Direction,
     pub host: String,
     pub host_was_cut: u8,
+    pub entity_source: String,
+    pub entity_mixed: u8,
     pub event_day: String,
     pub foreign: u8,
     pub matches: u32,
@@ -158,6 +161,8 @@ pub struct MatchGroup {
     pub direction: Direction,
     pub host: String,
     pub host_cut: bool,
+    pub entity_source: String,
+    pub entity_mixed: bool,
     pub event_day: Date,
     pub matches: u32,
     #[serde(with = "time::serde::rfc3339")]
@@ -267,6 +272,7 @@ pub fn statements(settings: &RetroSettings) -> Result<Statements, StoreError> {
     let dictionary = format!("{}.{}", reader.database, reader.dictionary);
     let scalar_pins = settings_clause(settings, SCALAR_RESULT_ROWS);
     let match_pins = settings_clause(settings, settings.max_matches as u64 + 1);
+    let entity = format!("substringUTF8(toValidUTF8(`event_host`), 1, {})", MAX_ENTITY_SOURCE_CHARS + 1);
     Ok(Statements {
         changed: changed_statement(),
         foreign: format!(
@@ -280,7 +286,9 @@ pub fn statements(settings: &RetroSettings) -> Result<Statements, StoreError> {
         matches: format!(
             "SELECT dictGet('{dictionary}', 'indicator', `key`) AS `indicator`, dictGet('{dictionary}', 'feed', `key`) AS `feed`, \
              dictGet('{dictionary}', 'tlp', `key`) AS `tlp`, IPv6NumToString(`key`) AS `matched_ip`, `direction`, \
-             substringUTF8(`event_host`, 1, {RETRO_HOST_CHARS}) AS `host`, toUInt8(lengthUTF8(`event_host`) > {RETRO_HOST_CHARS}) AS `host_was_cut`, \
+             substringUTF8(toValidUTF8(`event_host`), 1, {RETRO_HOST_CHARS}) AS `host`, \
+             toUInt8(lengthUTF8(toValidUTF8(`event_host`)) > {RETRO_HOST_CHARS}) AS `host_was_cut`, \
+             min({entity}) AS `entity_source`, toUInt8(min({entity}) != max({entity})) AS `entity_mixed`, \
              toString(toDate(`ts`, 'UTC')) AS `event_day`, toUInt8(dictGet('{dictionary}', 'tenant', `key`) != {{tenant:String}}) AS `foreign`, \
              toUInt32(count()) AS `matches`, toUInt32(toUnixTimestamp(min(`ts`))) AS `first_time`, toUInt32(toUnixTimestamp(max(`ts`))) AS `last_time` \
              FROM ({} UNION ALL {}) WHERE dictHas('{dictionary}', `key`) \
@@ -441,6 +449,8 @@ pub fn group_of(row: RetroRow, tenant: &str) -> Result<MatchGroup, RetroError> {
         direction: row.direction,
         host: row.host,
         host_cut: row.host_was_cut != 0,
+        entity_source: row.entity_source,
+        entity_mixed: row.entity_mixed != 0,
         event_day,
         matches: row.matches,
         first_time: time_of(row.first_time),

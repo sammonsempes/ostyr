@@ -1,9 +1,10 @@
-//! Retro-match groups as alerts of the alert store: one insert per run, ids derived by the store's own rule, text bounded and escaped.
+//! Retro-match groups as alerts of the alert store: one insert per run, ids derived by the store's own rule, text bounded.
 
-use crate::limits::{NANOS_PER_MICRO, RETRO_HOST_CHARS};
+use crate::limits::NANOS_PER_MICRO;
 use crate::retro::{Direction, MatchGroup, RetroRun, RetroSettings, RetroSummary};
-use crate::sample::{bounded_text, is_unsafe_char, BLANK_LETTERS};
+use crate::sample::bounded_text;
 use crate::types::AlertInsertFn;
+use alerts::entity::{entity_text, EntityText, ENTITY_CUT_OPEN};
 use alerts::error::StoreError;
 use alerts::id::{absorb, alert_id};
 use alerts::model::{Alert, Severity};
@@ -28,6 +29,12 @@ pub const RETRO_TITLE: &str = "Threat intelligence indicator matched stored even
 
 
 pub const TRUNCATED_TITLE: &str = "Threat intelligence retro match truncated";
+
+
+pub const REFUSED_TOO_LONG: &str = "too_long";
+
+
+pub const REFUSED_MIXED: &str = "mixed";
 
 
 pub const RETRO_SEVERITY: Severity = Severity::Medium;
@@ -58,6 +65,7 @@ pub enum AlertsError {
 pub struct StoreReport {
     pub built: usize,
     pub refused: usize,
+    pub entity_refused: usize,
     pub inserted: usize,
     pub known: usize,
     pub truncated_alert: bool,
@@ -68,6 +76,7 @@ pub struct StoreReport {
 pub struct Built {
     pub alerts: Vec<Alert>,
     pub refused: usize,
+    pub entity_refused: usize,
 }
 
 
@@ -97,28 +106,14 @@ pub fn event_id_of(group: &MatchGroup) -> String {
 }
 
 
-/// Unsafe and blank-rendering characters escaped (the first as `sample::bounded_text` does), then at most `RETRO_HOST_CHARS` characters of the result on a whole-escape boundary; the flag says a cut happened.
-pub fn escaped_host(host: &str) -> (String, bool) {
-    let pieces: Vec<String> = host
-        .chars()
-        .map(|character| {
-            if is_unsafe_char(character) || BLANK_LETTERS.contains(&character) {
-                character.escape_unicode().to_string()
-            } else {
-                character.to_string()
-            }
-        })
-        .collect();
-    let kept: Vec<&String> = pieces
-        .iter()
-        .scan(0, |used, piece| {
-            *used += piece.chars().count();
-            Some((*used, piece))
-        })
-        .take_while(|(used, _piece)| *used <= RETRO_HOST_CHARS)
-        .map(|(_used, piece)| piece)
-        .collect();
-    (kept.iter().map(|piece| piece.as_str()).collect(), kept.len() < pieces.len())
+/// The entity text of the source host and the refusal reason: a mixed group or a source over `MAX_ENTITY_SOURCE_CHARS` is no entity, named.
+pub fn entity_outcome(group: &MatchGroup) -> (Option<String>, Option<&'static str>) {
+    match (group.entity_mixed, entity_text(&group.entity_source)) {
+        (true, _) => (None, Some(REFUSED_MIXED)),
+        (false, EntityText::Named(text)) => (Some(text), None),
+        (false, EntityText::Absent) => (None, None),
+        (false, EntityText::TooLong) => (None, Some(REFUSED_TOO_LONG)),
+    }
 }
 
 
@@ -127,11 +122,12 @@ pub fn rfc3339(time: OffsetDateTime) -> Result<String, BuildError> {
 }
 
 
-/// The group as an alert: a fixed title, the indicator, feed, TLP, count and times only in the summary, the cut and escaped host as the host.
+/// The group as an alert: a fixed title, the indicator, feed, TLP, count and times only in the summary, the host as `entity_text` of the source host.
 pub fn alert_of(group: &MatchGroup, now_micros: u64) -> Result<Alert, BuildError> {
     let first = rfc3339(group.first_time)?;
     let last = rfc3339(group.last_time)?;
-    let (host, escaped_cut) = escaped_host(&group.host);
+    let (host, refused) = entity_outcome(group);
+    let entity_cut = host.as_deref().is_some_and(|text| text.contains(ENTITY_CUT_OPEN));
     let event_ids = vec![event_id_of(group)];
     Ok(Alert {
         id: alert_id(&group.tenant, RETRO_RULE_ID, &event_ids),
@@ -141,7 +137,7 @@ pub fn alert_of(group: &MatchGroup, now_micros: u64) -> Result<Alert, BuildError
         severity: RETRO_SEVERITY,
         event_time: first.clone(),
         created_micros: now_micros,
-        host_name: Some(host).filter(|text| !text.is_empty()),
+        host_name: host,
         user_name: None,
         event_ids,
         summary: summarise(&json!({
@@ -154,7 +150,9 @@ pub fn alert_of(group: &MatchGroup, now_micros: u64) -> Result<Alert, BuildError
             "first_time": first,
             "last_time": last,
             "event_day": group.event_day.to_string(),
-            "host_cut": group.host_cut || escaped_cut,
+            "host_cut": group.host_cut,
+            "entity_host_cut": entity_cut,
+            "entity_host_refused": refused,
         })),
     })
 }
@@ -208,7 +206,12 @@ pub fn build_alerts(scope: &TenantScope, run: &RetroRun, now_micros: u64) -> Bui
     let mut alerts: Vec<Alert> = results.into_iter().filter_map(Result::ok).collect();
     alerts.sort_by(|left, right| left.id.cmp(&right.id));
     alerts.dedup_by(|right, left| right.id == left.id);
-    Built { alerts, refused }
+    let entity_refused = run.groups.iter().filter(|group| entity_outcome(group).1.is_some()).count();
+    Built {
+        alerts,
+        refused,
+        entity_refused,
+    }
 }
 
 
@@ -225,11 +228,12 @@ pub fn store_run(settings: &RetroSettings, run: &RetroRun, now: OffsetDateTime, 
     let report = StoreReport {
         built: built.alerts.len(),
         refused: built.refused,
+        entity_refused: built.entity_refused,
         inserted,
         known: built.alerts.len().saturating_sub(inserted),
         truncated_alert: run.summary.truncated,
     };
-    let (built_count, refused, known) = (report.built, report.refused, report.known);
-    info!(inserted, built_count, known, refused, "retro alerts stored");
+    let (built_count, refused, known, entity_refused) = (report.built, report.refused, report.known, report.entity_refused);
+    info!(inserted, built_count, known, refused, entity_refused, "retro alerts stored");
     Ok(report)
 }
