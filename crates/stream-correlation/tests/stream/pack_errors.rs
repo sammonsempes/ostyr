@@ -16,8 +16,13 @@ fn hostile_brute() -> String {
 }
 
 
+fn hostile_untitled() -> String {
+    hostile_brute().replace("title: Brute force\n", "")
+}
+
+
 fn hostile_rule(from: &str, to: &str) -> String {
-    [LOGIN, &hostile_brute().replace(from, to)].join("\n---\n")
+    [LOGIN, &hostile_untitled().replace(from, to)].join("\n---\n")
 }
 
 
@@ -76,6 +81,9 @@ fn a_hostile_title_never_reaches_the_refusal() -> TestResult {
 fn format_characters_are_refused_in_a_title() -> TestResult {
     assert!(check_title("r", "a\u{202e}b").is_err());
     assert!(check_title("r", "a\u{200b}b").is_err());
+    ["\u{2028}", "\u{2029}", "\u{3164}", "\u{E000}", "\u{0378}", "\u{13441}"]
+        .iter()
+        .for_each(|character| assert!(check_title("r", &format!("a{character}b")).is_err(), "{character:?}"));
     check_title("r", "plain title")?;
     Ok(())
 }

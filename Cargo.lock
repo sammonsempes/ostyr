@@ -6999,6 +6999,7 @@ dependencies = [
 name = "stream-correlation"
 version = "0.0.0"
 dependencies = [
+ "alerts",
  "core-audit",
  "core-config",
  "glob",
