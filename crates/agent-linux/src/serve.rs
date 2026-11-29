@@ -3,6 +3,7 @@ use crate::app::run_linux;
 use crate::error::ServeError;
 use crate::model::{Totals, MAX_POLLS};
 use crate::sensor::run_command;
+use agent_channel::types::PauseFuture;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -18,9 +19,15 @@ pub fn parse_args(args: &[String]) -> Result<PathBuf, ServeError> {
 }
 
 
+/// The production pause: a real sleep.
+pub fn sleep_pause(delay: Duration) -> PauseFuture {
+    Box::pin(tokio::time::sleep(delay))
+}
+
+
 pub async fn run_main(args: &[String]) -> Result<Totals, ServeError> {
     let path = parse_args(args)?;
-    let totals = run_linux(&path, MAX_POLLS, &|delay: Duration| Box::pin(tokio::time::sleep(delay)), run_command).await?;
+    let totals = run_linux(&path, MAX_POLLS, &sleep_pause, run_command).await?;
     Ok(totals)
 }
 
