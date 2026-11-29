@@ -2,7 +2,7 @@ use crate::model::Language;
 use crate::types::TextTable;
 
 
-pub const TEXT_COUNT: usize = 434;
+pub const TEXT_COUNT: usize = 437;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -314,6 +314,12 @@ pub const ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("oncall_empty", "No open alert."),
     ("oncall_no_readable", "No readable alert on this page."),
     ("oncall_back", "Back to on-call"),
+    ("oncall_acknowledge", "Acknowledge the alert"),
+    ("oncall_resolve", "Resolve the alert"),
+    (
+        "error_oncall_changed",
+        "The alert changed meanwhile or cannot take this action. Go back to the on-call list and check it.",
+    ),
     ("oncall_unreadable", "Unreadable row."),
     ("oncall_skipped", "{count} rows could not be read."),
     ("oncall_skipped_one", "1 row could not be read."),
@@ -770,6 +776,12 @@ pub const FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("oncall_empty", "Aucune alerte ouverte."),
     ("oncall_no_readable", "Aucune alerte lisible sur cette page."),
     ("oncall_back", "Retour à l'astreinte"),
+    ("oncall_acknowledge", "Prendre en compte l'alerte"),
+    ("oncall_resolve", "Résoudre l'alerte"),
+    (
+        "error_oncall_changed",
+        "L'alerte a changé entre-temps ou ne peut pas recevoir cette action. Retournez à la liste d'astreinte et vérifiez-la.",
+    ),
     ("oncall_unreadable", "Ligne illisible."),
     ("oncall_skipped", "{count} lignes n'ont pas pu être lues."),
     ("oncall_skipped_one", "1 ligne n'a pas pu être lue."),

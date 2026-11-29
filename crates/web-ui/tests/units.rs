@@ -11,7 +11,9 @@ use web_ui::api::{
     MAX_TOKEN_BYTES,
 };
 use web_ui::api::{hunts_path, valid_hunt_cursor, valid_pack_id, MAX_HUNT_CURSOR_CHARS, MAX_PACK_ID_CHARS};
-use web_ui::api::{oncall_path, parse_oncall_id, valid_oncall_text, MAX_ONCALL_FINGERPRINT_BYTES, ONCALL_STATES};
+use web_ui::api::{
+    oncall_action_name, oncall_action_states, oncall_path, parse_oncall_id, valid_oncall_text, MAX_ONCALL_FINGERPRINT_BYTES, ONCALL_STATES,
+};
 use web_ui::api::{
     parse_dhcp_address, parse_dhcp_mac, parse_dhcp_time, parse_dhcp_window, scan_dhcp_intervals, valid_dhcp_hostname, DHCP_LIMIT,
     MAX_DHCP_LABEL_CHARS,
@@ -36,6 +38,7 @@ use web_ui::client::build_client;
 use web_ui::config::DEFAULT_LIMITS;
 use web_ui::error::{ApiFailure, SessionError};
 use web_ui::model::Language;
+use web_ui::model::OncallAction;
 use web_ui::model::ShellQuery;
 use web_ui::model::VulnView;
 use web_ui::model::{ApiSection, WebLimits};
@@ -622,6 +625,11 @@ fn oncall_helpers_accept_only_the_apis_rules() -> TestResult {
         .iter()
         .try_for_each(|state| oncall_state_key(state).map(|_| ()).ok_or("unmapped state"))?;
     assert!(oncall_state_key("bogus").is_none());
+    let resolvable: Vec<&str> = ONCALL_STATES.iter().copied().filter(|state| *state != "resolved").collect();
+    assert_eq!(oncall_action_states(OncallAction::Resolve), resolvable.as_slice());
+    assert_eq!(oncall_action_states(OncallAction::Acknowledge), ["open", "escalated"]);
+    assert_eq!(oncall_action_name(OncallAction::Acknowledge), "acknowledge");
+    assert_eq!(oncall_action_name(OncallAction::Resolve), "resolve");
     Ok(())
 }
 
