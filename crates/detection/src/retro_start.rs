@@ -2,7 +2,7 @@
 
 use crate::error::{DetectionError, RetroError};
 use crate::model::{RetroAdapters, RetroHandle, RetroParts};
-use crate::pg::commit_pg;
+use crate::pg::commit_pg_unless_stopped;
 use crate::retro::{run_retro, RetroOutcome, RetroQuery, RetroSettings};
 use crate::types::SharedStopFn;
 use sigma_sql::mapping::FieldMapping;
@@ -22,7 +22,7 @@ pub fn read_window(settings: &RetroSettings, mapping: &FieldMapping, query: &Ret
 pub fn real_adapters() -> RetroAdapters {
     RetroAdapters {
         read: read_window,
-        insert: commit_pg,
+        insert: commit_pg_unless_stopped,
     }
 }
 

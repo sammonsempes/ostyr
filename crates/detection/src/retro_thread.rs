@@ -2,7 +2,7 @@
 
 use crate::error::{CursorError, DetectionError, SinkError};
 use crate::model::{AlertRecord, RetroAdapters, RetroParts, RetroService};
-use crate::pg::{has_open_link, open_pg_store, system_micros};
+use crate::pg::{open_pg_store, system_micros};
 use crate::retro::{RetroQuery, RetroSettings};
 use crate::retro_cursor::{prune_tenants, RetroCursors};
 use crate::retro_cursor_file::{load_cursors_at, save_cursors_at, CURSOR_FILE};
@@ -119,13 +119,7 @@ pub fn snapshot(service: &RetroService) -> Snapshot {
 }
 
 
-/// A reconnect (which migrates) is refused once the stop is asked, so at most one connect is ever in flight at a stop.
-pub fn refuse_reconnect(stop_asked: bool, link_open: bool) -> bool {
-    stop_asked && !link_open
-}
-
-
-/// The insert of a round, refused when `refuse_reconnect` says so.
+/// The insert of a round: the stop is read once and the commit decides under the connection lock (`refuse_reconnect`).
 pub fn guarded_insert(
     service: &RetroService,
     adapters: &RetroAdapters,
@@ -133,11 +127,7 @@ pub fn guarded_insert(
     tenant: &str,
     records: &[AlertRecord],
 ) -> Result<usize, SinkError> {
-    if refuse_reconnect(stop(), has_open_link(&service.store)) {
-        Err(SinkError::RetroStopped)
-    } else {
-        (adapters.insert)(&service.store, tenant, records)
-    }
+    (adapters.insert)(&service.store, stop(), tenant, records)
 }
 
 
