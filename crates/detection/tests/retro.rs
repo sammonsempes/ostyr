@@ -1066,13 +1066,16 @@ fn an_event_id_with_a_line_separator_a_paragraph_separator_or_a_blank_letter_is_
 }
 
 
+const PROBE_STATUS_PREFIX: &str = "ostyr.exec_probe.";
+
+
 #[test]
 fn the_hashed_columns_are_the_schema_columns_without_tenant_tier_and_time() -> TestResult {
     let excluded = ["tenant", "tenant_tier", "@timestamp"];
     let schema: Vec<String> = default_columns()
         .into_iter()
         .map(|column| column.name)
-        .filter(|name| !excluded.contains(&name.as_str()))
+        .filter(|name| !excluded.contains(&name.as_str()) && !name.starts_with(PROBE_STATUS_PREFIX))
         .collect();
     let hashed: Vec<String> = HASH_COLUMNS.iter().map(|(name, _)| (*name).to_owned()).collect();
     assert_eq!(hashed, schema);
