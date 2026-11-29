@@ -31,8 +31,9 @@ Check: `systemctl status ostyr-agent-linux`, `journalctl -u ostyr-agent-linux`.
 - The unit runs as root with `Delegate=yes` and none of the sandboxing options (`ProtectSystem`, `PrivateTmp`, `NoNewPrivileges`, ...) because each breaks the eBPF probe, the kill handler, osquery or the IR shell. Residual: the agent is unconfined root by design.
 - `server` in `enrol.yaml` is the relay address the agent dials (the bundle has no `relays` list); on the `e2e-linux` lab the gateway's direct port is loopback-only, so the bundle names the relay port.
 - An encrypted `agent.key` is refused (`openssl pkey` runs with `-passin pass:` and never prompts): give the agent an unencrypted key, which stays root 0600.
-- A `/etc/ostyr/shell.yaml` from an earlier install is refused by name (remove it, or keep it deliberately by deleting the refusal's cause first); every destination (`/etc/ostyr`, the state directories, the lab unit in `/etc`, `/run` or `/lib` `systemd/system`, even a dangling link) is checked before the service is stopped, so a refusal never leaves the agent stopped with a new binary.
+- A `/etc/ostyr/shell.yaml` from an earlier install is refused by name (remove it, or keep it deliberately by deleting the refusal's cause first); every destination (`/etc/ostyr`, the state directories, the lab unit in any systemd unit search path, asked of `systemctl` on a live install, even a dangling link) is checked before the service is stopped, so a refusal never leaves the agent stopped with a new binary.
 - Residual: `agent.key` travels in clear inside the bundle; protect the transfer (ssh) and delete the bundle after the install.
+- A tenant or agent id with a `.` is refused (first character alphanumeric, then letters, digits, `_` or `-`, at most 64 bytes).
 - An endpoint with the lab unit `ostyr-linux-agent.service` is refused.
 - Without bundle arguments, `install.sh <stage>` installs only the binary and the kernel object (the lab profile does that).
 

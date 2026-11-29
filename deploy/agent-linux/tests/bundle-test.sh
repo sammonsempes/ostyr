@@ -353,6 +353,10 @@ stop_after_every_check() {
     [ -n "$stop_line" ] && [ -n "$last_check" ] && [ "$last_check" -lt "$stop_line" ]
 }
 
+live_lab_unit_check_present() {
+    grep -Fq '[ "$("$SYSTEMCTL" show -p LoadState --value "$LAB_UNIT_NAME")" = not-found ]' "$FILE_INSTALL"
+}
+
 shell_yaml_refused() {
     fresh_root
     mkdir -p "$ROOT/etc/ostyr"
@@ -574,6 +578,14 @@ expect "a shell.yaml from an earlier install is refused by name" shell_yaml_refu
 expect "a dangling lab unit symlink is refused by name" lab_unit_variant_refused /etc/systemd/system dangling
 expect "a lab unit under /run/systemd/system is refused by name" lab_unit_variant_refused /run/systemd/system file
 expect "a lab unit under /lib/systemd/system is refused by name" lab_unit_variant_refused /lib/systemd/system file
+expect "a lab unit under /etc/systemd/system.attached is refused by name" lab_unit_variant_refused /etc/systemd/system.attached file
+expect "a lab unit under /run/systemd/system.attached is refused by name" lab_unit_variant_refused /run/systemd/system.attached file
+expect "a lab unit under /run/systemd/generator is refused by name" lab_unit_variant_refused /run/systemd/generator file
+expect "a lab unit under /run/systemd/generator.early is refused by name" lab_unit_variant_refused /run/systemd/generator.early file
+expect "a lab unit under /run/systemd/generator.late is refused by name" lab_unit_variant_refused /run/systemd/generator.late file
+expect "the live lab-unit check asks systemctl for the load state" live_lab_unit_check_present
+expect "tenant a.b is refused by name" mutant tenant_dot 'enrol.yaml tenant is not a tenant name' enrol_tenant 'a.b'
+expect "agent_id a.b is refused by name" mutant agent_dot 'enrol.yaml agent_id is not an agent id' enrol_agent 'a.b'
 expect "agent.crt with another identity is refused by name" mutant identity 'agent.crt identity does not match enrol.yaml' plant_other_identity
 expect "an agent.crt holding two certificates is refused by name" mutant two_certificates 'agent.crt is not one certificate' plant_two_certificates
 expect "agent.crt with two URI names is refused by name" mutant two_uris 'agent.crt identity does not match enrol.yaml' plant_two_uris

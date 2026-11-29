@@ -36,7 +36,8 @@ readonly CONFIG_DIR=/etc/ostyr
 readonly STATE_DIR=/var/lib/ostyr-agent
 readonly UNIT_DIR=/etc/systemd/system
 readonly OTHER_UNIT_DIRS=(/etc/systemd/system /run/systemd/system /lib/systemd/system /usr/lib/systemd/system /usr/local/lib/systemd/system
-    /etc/systemd/system.control /run/systemd/system.control /run/systemd/transient)
+    /etc/systemd/system.control /run/systemd/system.control /run/systemd/transient
+    /etc/systemd/system.attached /run/systemd/system.attached /run/systemd/generator /run/systemd/generator.early /run/systemd/generator.late)
 readonly MAX_ENROL_BYTES=1024
 readonly MAX_DNS_BYTES=253
 readonly MAX_OCTET=255
@@ -50,7 +51,7 @@ usr/local/bin/ostyr-agent-linux'
 readonly IPV4_PORT_RE='^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2}):([1-9][0-9]{0,4})$'
 readonly DNS_RE='^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$'
 readonly NUMERIC_TAIL_RE='(^|\.)[0-9]+$'
-readonly NAME_RE='^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'
+readonly NAME_RE='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
 readonly ENROL_KEYS=(server server_name tenant agent_id)
 
 quoted() {
@@ -271,6 +272,9 @@ check_destinations() {
             fail "another agent unit is installed"
         fi
     done
+    if [ -z "$DEST" ]; then
+        [ "$("$SYSTEMCTL" show -p LoadState --value "$LAB_UNIT_NAME")" = not-found ] || fail "another agent unit is installed"
+    fi
 }
 
 place_file() {
@@ -301,7 +305,6 @@ BUNDLE_COPY=""
 trap 'rm -rf "$COPY" ${BUNDLE_COPY:+"$BUNDLE_COPY"}' EXIT
 chmod 0700 "$COPY"
 cp -a "$SOURCE/." "$COPY/"
-chmod 0700 "$COPY"
 refuse_unsafe_entries "$COPY"
 ! LC_ALL=C grep -qvxE "$SUMS_LINE" "$COPY/SHA256SUMS" || fail "SHA256SUMS holds a line that is not '<64 hex>  <path>'"
 [ "$(sed -E 's/^[0-9a-f]{64}  //' "$COPY/SHA256SUMS" | LC_ALL=C sort)" = "$EXPECTED_SUMS" ] || fail "SHA256SUMS does not name exactly the three installed files"
