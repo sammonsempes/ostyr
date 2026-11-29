@@ -1,7 +1,7 @@
 #!/bin/bash
 # Run as root on the datastore-pair client VM: live checks of the hunt finding alerts (T959A).
 # Usage: [SUPER_SSH="ssh ... ubuntu@<datastore>"] live-alerts.sh <bin-dir with ostyr-hunt, hunt_state, risk_seed, risk_scores> <events-ddl.sql: the first statement creates `events`> <risk-weights.yaml>
-# SUPER_SSH reaches the datastore VM: step 7 creates a role there as the postgres superuser (the lab user cannot). The lab pg_hba.conf must admit the role: `hostssl all hunt_min 0.0.0.0/0 scram-sha-256`.
+# SUPER_SSH reaches the datastore VM: step 7 creates a role there as the postgres superuser (the lab user cannot). Step 7 adds the pg_hba.conf line `hostssl all hunt_min 0.0.0.0/0 scram-sha-256` itself and removes it at the end.
 set -euo pipefail
 BIN=$1
 DDL=$2
@@ -213,7 +213,11 @@ grep -c "$(printf '\033')" "$WORK/run.log" || true
 echo "the two special hosts of thaa, stored value:"
 sql -F ' ' -c "SELECT host_name FROM alerts WHERE tenant = 'thaa' AND rule_id = 'hunt.rarity.rare-process' AND (host_name LIKE 'CORP%' OR host_name LIKE 'tab%') ORDER BY host_name"
 echo "=== 7. the documented minimal role: NOSUPERUSER, only the grants of the crate notes, one tick writes alerts, a statement outside them is refused"
-admin() { ${SUPER_SSH:-} sudo -u postgres psql -d "$POSTGRES_DATABASE" -v ON_ERROR_STOP=1 -q; }
+admin() { ${SUPER_SSH:-} sudo -u postgres psql -d "$POSTGRES_DATABASE" -v ON_ERROR_STOP=1 -q "$@"; }
+HBA_LINE='hostssl all hunt_min 0.0.0.0/0 scram-sha-256'
+HBA_FILE=$(admin -At <<<"SHOW hba_file;" | tr -d '[:space:]')
+${SUPER_SSH:-} sudo cat "$HBA_FILE" | grep -qxF "$HBA_LINE" || printf '%s\n' "$HBA_LINE" | ${SUPER_SSH:-} sudo tee -a "$HBA_FILE" >/dev/null
+admin <<<"SELECT pg_reload_conf();" >/dev/null
 admin >/dev/null 2>&1 <<SQL || true
 DROP OWNED BY hunt_min;
 DROP ROLE IF EXISTS hunt_min;
@@ -248,4 +252,6 @@ grep -v ' DEBUG ' "$WORK/min2.log" | tail -2
 reset_alerts
 reset_state
 admin <<<"DROP OWNED BY hunt_min; DROP ROLE hunt_min;"
+${SUPER_SSH:-} sudo sed -i /hunt_min/d "$HBA_FILE"
+admin <<<"SELECT pg_reload_conf();" >/dev/null
 echo "=== done"
