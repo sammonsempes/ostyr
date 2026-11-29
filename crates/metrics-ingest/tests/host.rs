@@ -117,7 +117,7 @@ const FULL_METRICS: &str = r#"{"system.cpu.utilization":0.25,"system.memory.limi
 fn the_agent_example_converts_to_the_expected_rows() -> TestResult {
     let outcome = simple(FULL_METRICS);
     assert_eq!(outcome.refusal, None);
-    assert_eq!(dropped(&outcome, DropReason::PayloadIdentityIgnored), COUNT_TWO);
+    assert_eq!(dropped(&outcome, DropReason::PayloadIdentityIgnored), ONE);
     assert_eq!(outcome.dropped.len(), 1);
     assert_eq!(outcome.rows.len(), FULL_EVENT_ROWS);
     let ratio = find(&outcome, "system.cpu.utilization")?;
@@ -283,7 +283,7 @@ fn a_payload_host_and_time_never_reach_a_row() -> TestResult {
     let flat = r#"{"@timestamp":"2001-01-01T00:00:00Z","event":{"dataset":"ostyr.host_metrics"},"host.name":"db-prod-1","host.boot_id":"b","host.ip":"1",
 "metrics":{"system.uptime":1}}"#;
     let limits = Limits::default();
-    let seen = [(nested, COUNT_THREE), (flat, COUNT_THREE)].map(|(text, count)| (convert(text, &limits, &mut CardinalityState::default()), count));
+    let seen = [(nested, COUNT_TWO), (flat, COUNT_TWO)].map(|(text, count)| (convert(text, &limits, &mut CardinalityState::default()), count));
     seen.iter().for_each(|(outcome, count)| {
         assert_eq!(dropped(outcome, DropReason::PayloadIdentityIgnored), *count);
         assert_eq!(outcome.rows.len(), 1);
@@ -382,7 +382,7 @@ fn a_host_event_without_rows_is_converted_for_the_caller_and_sends_nothing() -> 
         &settings,
         "url: http://127.0.0.1:1\nuser: ostyr\npassword_file: password\ndatabase: ostyr\ntable: t\n",
     )?;
-    let event = r#"{"event":{"dataset":"ostyr.host_metrics"},"host":{"name":"spoof"}}"#;
+    let event = r#"{"event":{"dataset":"ostyr.host_metrics"},"host":{"id":"spoof"}}"#;
     let elapsed = || Duration::ZERO;
     let report = run_host_insert(
         &settings,
@@ -398,5 +398,28 @@ fn a_host_event_without_rows_is_converted_for_the_caller_and_sends_nothing() -> 
         (TENANT, 0, 0, None)
     );
     assert_eq!(report.dropped.get(&DropReason::PayloadIdentityIgnored), Some(&ONE));
+    Ok(())
+}
+
+
+const CLAIM_COUNT: u64 = 5;
+
+
+#[test]
+fn the_descriptive_host_keys_are_not_identity_claims() -> TestResult {
+    let nested = r#"{"event":{"dataset":"ostyr.host_metrics"},"host":{"name":"n","hostname":"h","os":{"type":"linux"},"boot_id":"b"},
+"metrics":{"system.uptime":1}}"#;
+    let flat = r#"{"event":{"dataset":"ostyr.host_metrics"},"host.name":"n","host.hostname":"h","host.os.type":"linux","host.os":"x",
+"metrics":{"system.uptime":1}}"#;
+    let claims = r#"{"event":{"dataset":"ostyr.host_metrics"},"host":{"id":"x","ip":"1"},"host.id":"y","host.nameless":"z","host.osx":"w",
+"metrics":{"system.uptime":1}}"#;
+    let limits = Limits::default();
+    let counts = [nested, flat, claims].map(|text| {
+        dropped(
+            &convert(text, &limits, &mut CardinalityState::default()),
+            DropReason::PayloadIdentityIgnored,
+        )
+    });
+    assert_eq!(counts, [0, 0, CLAIM_COUNT]);
     Ok(())
 }
