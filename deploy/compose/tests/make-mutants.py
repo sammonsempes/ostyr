@@ -3,6 +3,7 @@
 Writes one mutated copy of compose.yaml per attack on the published ports, the network mode and the web mounts, named <prefix><name>.yaml.
 """
 import os
+import re
 import sys
 
 PLATFORM_PORT = '    ports:\n      - "0.0.0.0:8443:8443"\n'
@@ -48,6 +49,13 @@ RELAY_MOUNT = "      - ./config/relay:/etc/ostyr/relay:ro\n"
 RELAY_PORT = '    ports:\n      - "0.0.0.0:7443:7443"\n'
 
 
+NATSINIT_SECRETS = "    secrets: [pg_ca, nats_init_password]\n"
+NATSINIT_VOLUME = "      - ./config/nats-init.sh:/etc/ostyr-nats/init.sh:ro\n"
+NATSINIT_IMAGE = "    image: natsio/nats-box:0.19.7@sha256:ffce8bd103383f179f8c7f11cf645726acf5d17280706c530c3b342dbe16334c\n"
+WAIT_NATSINIT = "      natsinit:\n        condition: service_completed_successfully\n"
+WAIT_NATS_ONLY = "      nats:\n        condition: service_started\n"
+
+
 SERVICE_SPAN = 400
 DIGEST = "e49863ded96abdc0545bcd0320c1b99c979c18f27915eb6519a5546760d24cb9"
 
@@ -55,6 +63,12 @@ DIGEST = "e49863ded96abdc0545bcd0320c1b99c979c18f27915eb6519a5546760d24cb9"
 def replace_in_service(text, marker, old, new):
     start = text.index(marker)
     return text[:start] + replace_once(text[start : start + SERVICE_SPAN], old, new) + text[start + SERVICE_SPAN :]
+
+
+def replace_in_whole_service(text, marker, old, new):
+    start = text.index(marker)
+    end = start + len(marker) + re.search(r"\n  [a-z]|\n[a-z]", text[start + len(marker) :]).start()
+    return text[:start] + replace_once(text[start:end], old, new) + text[end:]
 
 
 def with_platform_ports(replacement):
@@ -231,6 +245,20 @@ MUTANTS = {
     "detection_state_shared": lambda text: replace_once(text, DETECTION_VOLUME, "      - siemstate:/var/lib/ostyr-detection\n"),
     "detection_root": lambda text: replace_once(text, "    user: 65526:65526\n", "    user: 0:0\n"),
     "detection_writable": lambda text: replace_once(text, "    read_only: true\n    user: 65526:65526\n", "    user: 65526:65526\n"),
+    "natsinit_cap_add": lambda text: replace_once(text, NATSINIT_SECRETS, NATSINIT_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
+    "natsinit_publish": lambda text: replace_once(text, NATSINIT_SECRETS, NATSINIT_SECRETS + '    ports:\n      - "0.0.0.0:7004:7004"\n'),
+    "natsinit_secret_conf": lambda text: replace_once(text, NATSINIT_SECRETS, "    secrets: [pg_ca, nats_init_password, nats_conf]\n"),
+    "natsinit_bind_secrets": lambda text: replace_once(text, NATSINIT_VOLUME, NATSINIT_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
+    "natsinit_root": lambda text: replace_once(text, "    user: 65525:65525\n", "    user: 0:0\n"),
+    "natsinit_writable": lambda text: replace_once(text, "    read_only: true\n    user: 65525:65525\n", "    user: 65525:65525\n"),
+    "natsinit_image_other": lambda text: replace_once(text, NATSINIT_IMAGE, "    image: natsio/nats-box:0.19.7\n"),
+    "natsinit_restart": lambda text: replace_once(text, NATSINIT_SECRETS, NATSINIT_SECRETS + "    restart: on-failure:5\n"),
+    "natsinit_env_password": lambda text: replace_once(text, NATSINIT_SECRETS, NATSINIT_SECRETS + "    environment:\n      RUST_LOG: info\n"),
+    "siem_waits_nats_only": lambda text: replace_in_whole_service(text, "  siem:\n", WAIT_NATSINIT, WAIT_NATS_ONLY),
+    "metrics_waits_nats_only": lambda text: replace_in_whole_service(text, "  metrics:\n", WAIT_NATSINIT, WAIT_NATS_ONLY),
+    "detection_waits_nats_only": lambda text: replace_in_whole_service(text, "  detection:\n", WAIT_NATSINIT, WAIT_NATS_ONLY),
+    "gateway_waits_nats_only": lambda text: replace_in_whole_service(text, "  gateway:\n", WAIT_NATSINIT, WAIT_NATS_ONLY),
+    "siem_waits_started_only": lambda text: replace_in_whole_service(text, "  siem:\n", "condition: service_completed_successfully", "condition: service_started"),
     "web_secret_extra": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, store_key]\n"),
 }
 

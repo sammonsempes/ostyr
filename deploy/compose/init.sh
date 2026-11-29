@@ -19,13 +19,15 @@ readonly SIEM_UID=65529
 readonly METRICS_UID=65528
 readonly ALERTS_UID=65527
 readonly DETECTION_UID=65526
+readonly NATSINIT_UID=65525
 readonly CERT_DAYS=825
 readonly KEY_BYTES=32
 readonly ALNUM='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 readonly LABEL_PATTERN="[$ALNUM]([$ALNUM-]{0,61}[$ALNUM])?"
 readonly NAME_PATTERN="^${LABEL_PATTERN}(\\.${LABEL_PATTERN})*\$"
 readonly NAME_MAX=253
-readonly TLS_FILES=(ca.crt pg_server.key pg_server.crt api_tls.key api_tls.crt gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt clickhouse_server.key clickhouse_server.crt agent_ca.crt agent.key agent.crt)
+readonly TLS_FILES=(ca.crt pg_server.key pg_server.crt api_tls.key api_tls.crt gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt clickhouse_server.key clickhouse_server.crt agent_ca.crt agent_ca.key agent.key agent.crt)
+readonly AGENT_FILES=(agent_ca.crt agent_ca.key agent.key agent.crt)
 readonly AGENT_TENANT=default
 readonly AGENT_ID=lab-agent
 readonly ADDRESS_PATTERN='^[0123456789]+(\.[0123456789]+){3}$'
@@ -41,7 +43,7 @@ readonly NATS_JS_PREFIX=JS.EVENTS.API
 readonly NATS_DEAD_SUBJECT='dead.events.*'
 readonly NATS_PULL_THRESHOLD=60s
 readonly NATS_CONSUMERS=(SIEM:siem_ingest:siem-ingest METRICS:metrics_ingest:metrics-ingest DETECTION:detection:detection)
-readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection)
+readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit)
 readonly CLICKHOUSE_USERS=(schema ingest reader metrics)
 readonly CLICKHOUSE_SUBNET=172.29.63.0/24
 readonly CLICKHOUSE_DATABASE=ostyr
@@ -167,6 +169,7 @@ expected_owner() {
     clickhouse_metrics_password | nats_metrics_password) printf '%s:%s' "$METRICS_UID" "$METRICS_UID" ;;
     metricalerts_pg_password | metricalerts_clickhouse_password) printf '%s:%s' "$ALERTS_UID" "$ALERTS_UID" ;;
     detection_pg_password | nats_detection_password) printf '%s:%s' "$DETECTION_UID" "$DETECTION_UID" ;;
+    nats_init_password) printf '%s:%s' "$NATSINIT_UID" "$NATSINIT_UID" ;;
     *) printf '0:0' ;;
     esac
 }
@@ -174,7 +177,7 @@ expected_owner() {
 expected_mode() {
     case "$1" in
     *.crt) printf '644' ;;
-    playbooks_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password) printf '400' ;;
+    playbooks_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password | nats_init_password) printf '400' ;;
     *) printf '600' ;;
     esac
 }
@@ -467,7 +470,7 @@ close_staged() {
 
 link_set() {
     local name
-    for name in "${TLS_FILES[@]}"; do
+    for name in "${publish_names[@]}"; do
         if [[ -L "$scratch/$name" || "$(stat -c %d:%i "$scratch/$name")" != "${staged_inode[$name]}" ]]; then
             return 1
         fi
@@ -510,10 +513,9 @@ make_certificates() {
     make_leaf gateway_tls ostyr-gateway DNS:gateway "$scratch"
     make_leaf nats_server nats DNS:nats "$scratch"
     make_leaf clickhouse_server clickhouse DNS:clickhouse "$scratch"
-    openssl req -x509 -newkey ec -pkeyopt "ec_paramgen_curve:$CURVE" -nodes -days "$CERT_DAYS" -subj "/CN=Ostyr compose agent CA" \
-        -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign -keyout "$scratch/agent_ca.key" -out "$scratch/agent_ca.crt"
-    make_leaf agent "$AGENT_ID" "URI:urn:ostyr:agent:$AGENT_TENANT:$AGENT_ID" "$scratch" agent_ca clientAuth
+    make_agent_files
     verify_scratch
+    stage_agent_files
     stage_file ca.crt 0644 root:root
     stage_file pg_server.key 0600 root:root
     stage_file pg_server.crt 0644 root:root
@@ -525,15 +527,36 @@ make_certificates() {
     stage_file nats_server.crt 0644 root:root
     stage_file clickhouse_server.key 0600 "$CLICKHOUSE_UID:$CLICKHOUSE_UID"
     stage_file clickhouse_server.crt 0644 root:root
+    publish_set
+}
+
+make_agent_files() {
+    openssl req -x509 -newkey ec -pkeyopt "ec_paramgen_curve:$CURVE" -nodes -days "$CERT_DAYS" -subj "/CN=Ostyr compose agent CA" \
+        -addext basicConstraints=critical,CA:TRUE,pathlen:0 -addext keyUsage=critical,keyCertSign -keyout "$scratch/agent_ca.key" -out "$scratch/agent_ca.crt"
+    make_leaf agent "$AGENT_ID" "URI:urn:ostyr:agent:$AGENT_TENANT:$AGENT_ID" "$scratch" agent_ca clientAuth
+    openssl verify -CAfile "$scratch/agent_ca.crt" "$scratch/agent.crt" >/dev/null
+}
+
+stage_agent_files() {
     stage_file agent_ca.crt 0644 root:root
+    stage_file agent_ca.key 0600 root:root
     stage_file agent.key 0600 root:root
     stage_file agent.crt 0644 root:root
+}
+
+make_agent_set() {
+    local name
+    for name in "${TLS_FILES[@]:0:${#TLS_FILES[@]}-${#AGENT_FILES[@]}}"; do
+        check_present "$name"
+    done
+    make_agent_files
+    stage_agent_files
+    publish_names=("${AGENT_FILES[@]}")
     publish_set
 }
 
 verify_scratch() {
     openssl verify -CAfile "$scratch/ca.crt" "$scratch/pg_server.crt" "$scratch/api_tls.crt" "$scratch/gateway_tls.crt" "$scratch/nats_server.crt" "$scratch/clickhouse_server.crt" >/dev/null
-    openssl verify -CAfile "$scratch/agent_ca.crt" "$scratch/agent.crt" >/dev/null
 }
 
 missing_tls_files() {
@@ -547,6 +570,7 @@ missing_tls_files() {
 
 declare -A staged_inode=()
 linked_names=()
+publish_names=("${TLS_FILES[@]}")
 staged_descriptors=()
 rm -rf "$SECRETS_DIR"/.tls.*
 scratch=""
@@ -557,6 +581,12 @@ missing="$(missing_tls_files | tr '\n' ' ')"
 if [[ -n "$missing" ]]; then
     if [[ "$missing" == "${TLS_FILES[*]} " ]]; then
         make_certificates
+    elif [[ "$missing" == "${AGENT_FILES[*]} " ]]; then
+        make_agent_set
+    elif [[ "$missing" == "agent_ca.key " ]]; then
+        printf 'error: agent_ca.key is missing: this secrets directory was made before agent enrolment kept the agent CA key\n' >&2
+        printf 'to enrol agents, remove agent_ca.crt, agent.key and agent.crt from %s and rerun init.sh; every agent already enrolled stops working\n' "$SECRETS_DIR" >&2
+        exit 1
     else
         printf 'error: the TLS set is incomplete, missing: %s\n' "$missing" >&2
         printf 'remove every TLS file (%s) from %s to regenerate the set\n' "${TLS_FILES[*]}" "$SECRETS_DIR" >&2
@@ -589,4 +619,5 @@ make_clickhouse_users
 make_copy_file metricalerts_pg_password pg_service_password
 make_copy_file metricalerts_clickhouse_password clickhouse_reader_password
 make_copy_file detection_pg_password pg_service_password
+make_copy_file nats_init_password nats_admin_password
 printf 'secrets ready in %s\n' "$SECRETS_DIR"
