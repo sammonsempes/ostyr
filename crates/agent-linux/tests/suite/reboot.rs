@@ -1,4 +1,4 @@
-use crate::types::TestResult;
+use crate::types::{LoggedSchedule, TestResult};
 use agent_linux::error::SensorError;
 use agent_linux::kill::read_capped;
 use agent_linux::model::CommandSpec;
@@ -344,5 +344,40 @@ async fn the_production_pieces_are_the_constants_and_the_runner_is_bounded() -> 
         max_output: PRINTF_LIMIT,
     };
     assert_eq!(run_shutdown(spec).await?, b"ok".to_vec());
+    Ok(())
+}
+
+
+fn logged_schedule(env: &RebootEnv) -> LoggedSchedule {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let mut outcome = None;
+    let logs = crate::support::captured_logs(|| outcome = Some(runtime.block_on(schedule(env, &target(NOW, false)))))?;
+    Ok((outcome.ok_or("schedule did not run")?, logs))
+}
+
+
+#[test]
+fn a_fifo_at_the_schedule_path_is_not_scheduled_and_logs_a_fixed_category() -> TestResult {
+    let rig = rig()?;
+    let env = env_with(&rig, Some(NOW), None, false);
+    assert!(std::process::Command::new("mkfifo").arg(&env.scheduled).status()?.success());
+    let (result, logs) = logged_schedule(&env)?;
+    assert_eq!(result, Err(WORD_NOT_SCHEDULED));
+    assert!(logs.contains("schedule read failed"));
+    assert!(logs.contains("category=invalid input parameter"));
+    assert!(!logs.contains(rig.dir.path().to_string_lossy().as_ref()));
+    Ok(())
+}
+
+
+#[test]
+fn an_oversized_schedule_logs_the_cap_and_no_content() -> TestResult {
+    let rig = rig()?;
+    let big = format!("{}{}", scheduled_text(NOW + MINUTE, "reboot"), "SECRETMARKER".repeat(MAX_SCHEDULED_BYTES));
+    let env = env_with(&rig, Some(NOW), Some(big), false);
+    let (result, logs) = logged_schedule(&env)?;
+    assert_eq!(result, Err(WORD_NOT_SCHEDULED));
+    assert!(logs.contains("schedule over the cap"));
+    assert!(!logs.contains("SECRETMARKER"));
     Ok(())
 }

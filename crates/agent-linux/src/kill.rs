@@ -4,6 +4,7 @@ use agent_command::model::{BOOT_ID_LENGTH, MAX_SESSION_ID_BYTES};
 use agent_shell::cgroup::{parse_self_cgroup, SESSION_PREFIX};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use rustix::event::{poll, PollFd, PollFlags};
+use rustix::fs::{fstat, open, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
 use rustix::time::Timespec;
@@ -217,19 +218,31 @@ pub fn refusal_with(word: &'static str, errno: Errno) -> Refusal {
 }
 
 
-/// Reads at most `cap` + 1 bytes of a regular file opened without following a link or waiting for a writer, judged on the handle.
+/// Reads at most `cap` + 1 bytes of a regular file: anchored with `O_PATH | O_NOFOLLOW` and judged by `fstat` before any read `open`, then reopened and checked to be the anchored file.
 pub fn read_capped(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
+    let anchor = open(path, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(io::Error::from)?;
+    let stat = fstat(&anchor).map_err(io::Error::from)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         Err(io::Error::new(io::ErrorKind::InvalidInput, NOT_REGULAR_FILE))
     } else {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(path)?;
+        let reopened = file.metadata()?;
+        same_file((stat.st_dev, stat.st_ino), (reopened.dev(), reopened.ino()))?;
         let mut bytes = Vec::new();
         file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
         Ok(bytes)
     }
+}
+
+
+/// The handle reopened by path must be the file the anchor pinned.
+pub fn same_file(anchor: (u64, u64), reopened: (u64, u64)) -> io::Result<()> {
+    (anchor == reopened)
+        .then_some(())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, NOT_REGULAR_FILE))
 }
 
 
