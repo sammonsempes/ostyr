@@ -16,7 +16,7 @@ use core_config::sops_document::{
 };
 use core_config::sops_file::{
     descend, directory_failure, errno_failure, judge_file, judge_stat, read_capped, read_sops_file, read_step, DIRECTORY_FLAGS, LINK_REASON,
-    MAX_SOPS_FILE_BYTES,
+    MAX_SOPS_FILE_BYTES, STICKY_PARENT,
 };
 use core_config::sops_run::{
     acquire, build_command, check_home, ensure_same, gather_step, note_failure, production_run, program_failure, take_pipe, wait_exit, Gathered,
@@ -36,7 +36,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, ExitStatus};
 use std::sync::atomic::Ordering;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use types::TestResult;
@@ -108,7 +108,7 @@ const STDOUT_CAP: usize = 65_536;
 const BIG_VALUE_BYTES: usize = 200_000;
 
 
-const SCRIPTS: [(&str, &str); 12] = [
+const SCRIPTS: [(&str, &str); 13] = [
     ("ok.sh", "#!/bin/sh\n/bin/cat >/dev/null\nprintf 's3cr3t\\n'\n"),
     ("bare.sh", "#!/bin/sh\n/bin/cat >/dev/null\nprintf 'bare'\n"),
     (
@@ -130,6 +130,7 @@ const SCRIPTS: [(&str, &str); 12] = [
         "#!/bin/sh\n/bin/cat >/dev/null\n/usr/bin/head -c 100000 /dev/zero >&2\nprintf 'ok'\n",
     ),
     ("closed.sh", "#!/bin/sh\nexec 0<&-\nprintf 'ok'\n"),
+    ("empty.sh", "#!/bin/sh\n/bin/cat >/dev/null\n"),
 ];
 
 
@@ -206,7 +207,7 @@ fn lab() -> Result<Lab, Box<dyn Error>> {
     fs::set_permissions(&key, fs::Permissions::from_mode(PRIVATE_FILE))?;
     fs::write(secrets.join("app.enc.yaml"), document("", &standard_body()))?;
     Ok(Lab {
-        settings: sops_settings(secrets, key),
+        settings: sops_settings(secrets, key, Arc::default()),
         root,
     })
 }
@@ -863,7 +864,10 @@ fn a_refusal_before_the_tool_never_starts_it() -> TestResult {
     let marker = lab.root.path().join("started");
     let script = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let program = script.path().join("sops");
-    fs::write(&program, format!("#!/bin/sh\n/bin/cat >/dev/null\n/usr/bin/touch {}\n", marker.display()))?;
+    fs::write(
+        &program,
+        format!("#!/bin/sh\n/bin/cat >/dev/null\n/usr/bin/touch {}\nprintf x\n", marker.display()),
+    )?;
     fs::set_permissions(&program, fs::Permissions::from_mode(EXECUTABLE))?;
     let run = SopsRun {
         program,
@@ -1142,5 +1146,65 @@ fn the_example_names_a_failing_output() -> TestResult {
     assert!(matches!(error, CheckError::Output(_)));
     let mut err = FailingWriter;
     assert!(run_reporting(&[], &mut Vec::new(), &mut err, &tool("ok.sh", LONG_DEADLINE)?).is_err());
+    Ok(())
+}
+
+
+const STICKY_MODE: u32 = 0o1700;
+
+
+const SPLIT: usize = 2;
+
+
+const HALF_CAP: usize = MAX_CONCURRENT_SOPS / SPLIT;
+
+
+#[test]
+fn a_sticky_directory_holding_the_file_is_refused_but_a_sticky_ancestor_is_not() -> TestResult {
+    let lab = lab()?;
+    let secrets = &lab.settings.secrets_dir;
+    fs::create_dir_all(secrets.join("up/down"))?;
+    fs::write(secrets.join("up/down/x.yaml"), "k: v\n")?;
+    fs::set_permissions(secrets.join("up"), fs::Permissions::from_mode(STICKY_MODE))?;
+    assert_eq!(read_sops_file(secrets, "up/down/x.yaml")?.as_slice(), b"k: v\n");
+    fs::set_permissions(secrets.join("up/down"), fs::Permissions::from_mode(STICKY_MODE))?;
+    assert!(matches!(
+        kind_of(read_sops_file(secrets, "up/down/x.yaml"))?,
+        SopsFailure::File(STICKY_PARENT)
+    ));
+    fs::set_permissions(secrets, fs::Permissions::from_mode(STICKY_MODE))?;
+    assert!(matches!(
+        kind_of(read_sops_file(secrets, "app.enc.yaml"))?,
+        SopsFailure::File(STICKY_PARENT)
+    ));
+    Ok(())
+}
+
+
+#[test]
+fn an_empty_answer_from_a_tool_that_exits_zero_is_refused() -> TestResult {
+    let lab = lab()?;
+    let kind = failure(resolve_secret_with(&app_reference(), &lab.settings, &tool("empty.sh", LONG_DEADLINE)?))?;
+    assert!(matches!(kind, SopsFailure::Empty));
+    assert_eq!(kind.to_string(), "sops returned an empty value");
+    Ok(())
+}
+
+
+#[test]
+fn two_snapshots_sharing_a_counter_cannot_exceed_one_cap() -> TestResult {
+    let lab = lab()?;
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first = sops_settings(lab.settings.secrets_dir.clone(), lab.settings.age_key_file.clone(), Arc::clone(&counter));
+    let second = sops_settings(lab.settings.secrets_dir.clone(), lab.settings.age_key_file.clone(), Arc::clone(&counter));
+    let permits = (0..HALF_CAP)
+        .map(|_| acquire(&first.running))
+        .chain((0..HALF_CAP).map(|_| acquire(&second.running)))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(counter.load(Ordering::SeqCst), MAX_CONCURRENT_SOPS);
+    let kind = failure(resolve_secret_with(&app_reference(), &second, &tool("ok.sh", LONG_DEADLINE)?))?;
+    assert!(matches!(kind, SopsFailure::Busy));
+    drop(permits);
+    assert_eq!(counter.load(Ordering::SeqCst), 0);
     Ok(())
 }

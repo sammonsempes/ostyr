@@ -1,7 +1,7 @@
 //! Opens a SOPS file below the secrets directory without following a link and reads it once (Linux only).
 
 use crate::sops::SopsFailure;
-use crate::trusted_dir::{check_ancestor, open_trusted_dir, TrustedDirError, GROUP_OTHER_WRITE};
+use crate::trusted_dir::{check_ancestor, open_trusted_dir, TrustedDirError, GROUP_OTHER_WRITE, STICKY_BIT};
 use rustix::fs::{fstat, openat, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
 use std::fs::File;
@@ -25,6 +25,9 @@ pub const FILE_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NONBLOCK)
     .union(OFlags::NOCTTY)
     .union(OFlags::CLOEXEC);
+
+
+pub const STICKY_PARENT: &str = "directory holding the file is sticky";
 
 
 pub const LINK_REASON: &str = "path has a symlink or a non-directory component";
@@ -108,12 +111,24 @@ pub fn descend(start: OwnedFd, directories: &str, service_uid: u32) -> Result<Ow
 }
 
 
+/// The directory holding the leaf is never sticky: a sticky bit excuses write bits for an ancestor only (aligned with `trusted_file`).
+pub fn refuse_sticky(parent: &OwnedFd) -> Result<(), SopsFailure> {
+    let stat = fstat(parent).map_err(errno_failure)?;
+    if stat.st_mode & STICKY_BIT == 0 {
+        Ok(())
+    } else {
+        Err(SopsFailure::File(STICKY_PARENT))
+    }
+}
+
+
 /// Reads `file` (already through the grammar) below `secrets_dir` once: the same buffer is judged, parsed and fed to SOPS.
 pub fn read_sops_file(secrets_dir: &Path, file: &str) -> Result<Zeroizing<Vec<u8>>, SopsFailure> {
     let service_uid = rustix::process::geteuid().as_raw();
     let root = open_trusted_dir(secrets_dir, service_uid).map_err(directory_failure)?;
     let (directories, leaf) = file.rsplit_once('/').unwrap_or(("", file));
     let parent = descend(root, directories, service_uid)?;
+    refuse_sticky(&parent)?;
     let handle = openat(&parent, leaf, FILE_FLAGS, Mode::empty()).map_err(errno_failure)?;
     judge_stat(fstat(&handle), service_uid)?;
     let (bytes, over) = read_step(&mut File::from(handle), MAX_SOPS_FILE_BYTES, "sops file")?;

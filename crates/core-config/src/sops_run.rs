@@ -262,9 +262,12 @@ pub fn decrypt(run: &SopsRun, identity: &str, extract: &str, input: &[u8]) -> Re
     let mut command = build_command(run, identity, extract);
     let (gathered, status) = run_child(&mut command, input.to_vec(), Instant::now() + run.deadline)?;
     if status.success() && !gathered.stdin_failed {
-        std::str::from_utf8(&gathered.stdout)
-            .map(SecretString::from)
-            .map_err(|_| SopsFailure::NotUtf8)
+        let text = std::str::from_utf8(&gathered.stdout).map_err(|_| SopsFailure::NotUtf8)?;
+        if text.is_empty() {
+            Err(SopsFailure::Empty)
+        } else {
+            Ok(SecretString::from(text))
+        }
     } else {
         Err(SopsFailure::Decrypt { exit: status.code() })
     }
