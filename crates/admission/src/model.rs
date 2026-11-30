@@ -1,5 +1,5 @@
 use crate::types::NotifyFn;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -55,14 +55,15 @@ pub struct Permit {
 pub struct Bucket {
     pub tokens_milli: u64,
     pub last_millis: u64,
+    pub full_millis: Option<u64>,
 }
 
 
 #[derive(Debug, Default)]
 pub struct BucketState {
     pub buckets: HashMap<IpAddr, Bucket>,
-    pub last_prune_millis: Option<u64>,
-    pub prune_scans: u64,
+    pub by_full: BTreeSet<(u64, IpAddr)>,
+    pub examined: u64,
 }
 
 

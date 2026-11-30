@@ -1,5 +1,5 @@
 use crate::TestResult;
-use admission::bucket::{key_count, new_bucket_table, scan_count, take_token};
+use admission::bucket::{examined_count, key_count, new_bucket_table, take_token};
 use admission::model::Taken;
 use std::net::IpAddr;
 
@@ -90,11 +90,11 @@ fn buckets_refilled_to_the_burst_make_room_for_a_new_key() -> TestResult {
 const REFUSALS: u64 = 10_000;
 
 
-const SCANS_AFTER_REFILL: u64 = 2;
+const RAISED_BURST: u32 = 10;
 
 
 #[test]
-fn refusals_scan_at_most_once_per_refill_interval() -> TestResult {
+fn refusals_with_no_bucket_due_examine_nothing() -> TestResult {
     let table = new_bucket_table(MAX_KEYS);
     assert_eq!(take_token(&table, ip("192.0.2.1")?, 0, RATE, BURST), Taken::Allowed);
     assert_eq!(take_token(&table, ip("192.0.2.2")?, 0, RATE, BURST), Taken::Allowed);
@@ -103,22 +103,110 @@ fn refusals_scan_at_most_once_per_refill_interval() -> TestResult {
         .filter(|_| take_token(&table, flood, 1, RATE, BURST) == Taken::TableFull)
         .count();
     assert_eq!(u64::try_from(refused)?, REFUSALS);
-    assert_eq!(scan_count(&table), 1);
-    assert_eq!(take_token(&table, flood, SECOND_MILLIS, RATE, BURST), Taken::TableFull);
-    assert_eq!(scan_count(&table), 1);
-    assert_eq!(take_token(&table, flood, SECOND_MILLIS * REFILL_SECONDS + 1, RATE, BURST), Taken::Allowed);
-    assert_eq!(scan_count(&table), SCANS_AFTER_REFILL);
+    assert_eq!(examined_count(&table), 0);
     Ok(())
 }
 
 
 #[test]
-fn a_zero_rate_scans_once() -> TestResult {
+fn a_bucket_is_freed_at_the_exact_instant_it_refills() -> TestResult {
+    let table = new_bucket_table(1);
+    let held = ip("192.0.2.1")?;
+    let other = ip("192.0.2.2")?;
+    assert_eq!(take_token(&table, held, 0, RATE, BURST), Taken::Allowed);
+    assert_eq!(take_token(&table, other, SECOND_MILLIS - 1, RATE, BURST), Taken::TableFull);
+    assert_eq!(examined_count(&table), 0);
+    assert_eq!(take_token(&table, other, SECOND_MILLIS, RATE, BURST), Taken::Allowed);
+    assert_eq!(examined_count(&table), 1);
+    assert_eq!(key_count(&table), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_touched_bucket_is_indexed_once_at_its_new_instant() -> TestResult {
+    let table = new_bucket_table(1);
+    let held = ip("192.0.2.1")?;
+    let other = ip("192.0.2.2")?;
+    assert_eq!(take_token(&table, held, 0, RATE, BURST), Taken::Allowed);
+    assert_eq!(take_token(&table, held, 0, RATE, BURST), Taken::Allowed);
+    assert_eq!(take_token(&table, other, SECOND_MILLIS, RATE, BURST), Taken::TableFull);
+    assert_eq!(examined_count(&table), 0);
+    assert_eq!(take_token(&table, other, SECOND_MILLIS * REFILL_SECONDS, RATE, BURST), Taken::Allowed);
+    assert_eq!(examined_count(&table), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_due_entry_is_rechecked_against_the_live_bucket() -> TestResult {
+    let table = new_bucket_table(1);
+    let held = ip("192.0.2.1")?;
+    let other = ip("192.0.2.2")?;
+    assert_eq!(take_token(&table, held, 0, RATE, BURST), Taken::Allowed);
+    assert_eq!(take_token(&table, held, 0, RATE, BURST), Taken::Allowed);
+    let at = SECOND_MILLIS * REFILL_SECONDS;
+    assert_eq!(take_token(&table, other, at, RATE, RAISED_BURST), Taken::TableFull);
+    assert_eq!(examined_count(&table), 1);
+    assert_eq!(key_count(&table), 1);
+    assert_eq!(take_token(&table, other, at, RATE, RAISED_BURST), Taken::TableFull);
+    assert_eq!(examined_count(&table), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_zero_rate_never_frees_an_empty_bucket() -> TestResult {
     let table = new_bucket_table(1);
     assert_eq!(take_token(&table, ip("192.0.2.1")?, 0, 0, 1), Taken::Allowed);
     let other = ip("192.0.2.2")?;
     assert_eq!(take_token(&table, other, u64::MAX, 0, 1), Taken::TableFull);
     assert_eq!(take_token(&table, other, u64::MAX, 0, 1), Taken::TableFull);
-    assert_eq!(scan_count(&table), 1);
+    assert_eq!(examined_count(&table), 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_zero_burst_bucket_is_full_at_once() -> TestResult {
+    let table = new_bucket_table(1);
+    assert_eq!(
+        take_token(&table, ip("192.0.2.1")?, 0, RATE, 0),
+        Taken::Limited { retry_after_seconds: 1 }
+    );
+    assert_eq!(
+        take_token(&table, ip("192.0.2.2")?, 0, RATE, 0),
+        Taken::Limited { retry_after_seconds: 1 }
+    );
+    assert_eq!(examined_count(&table), 1);
+    assert_eq!(key_count(&table), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_zero_rate_zero_burst_bucket_is_full_at_once() -> TestResult {
+    let table = new_bucket_table(1);
+    assert_eq!(take_token(&table, ip("192.0.2.1")?, 0, 0, 0), Taken::Limited { retry_after_seconds: 1 });
+    assert_eq!(take_token(&table, ip("192.0.2.2")?, 0, 0, 0), Taken::Limited { retry_after_seconds: 1 });
+    assert_eq!(examined_count(&table), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_backwards_clock_stalls_the_entries_in_the_future() -> TestResult {
+    let table = new_bucket_table(1);
+    let other = ip("192.0.2.2")?;
+    assert_eq!(
+        take_token(&table, ip("192.0.2.1")?, SECOND_MILLIS * REFILL_SECONDS, RATE, BURST),
+        Taken::Allowed
+    );
+    assert_eq!(take_token(&table, other, 0, RATE, BURST), Taken::TableFull);
+    assert_eq!(examined_count(&table), 0);
+    assert_eq!(
+        take_token(&table, other, SECOND_MILLIS * (REFILL_SECONDS + 1), RATE, BURST),
+        Taken::Allowed
+    );
     Ok(())
 }
