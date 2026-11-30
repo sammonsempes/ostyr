@@ -27,10 +27,11 @@ use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
+use tracing::Dispatch;
 use types::{Locked, TestResult};
 
 
@@ -670,6 +671,19 @@ fn a_start_without_an_agent_spool_says_nothing_is_forwarded() -> TestResult {
 #[test]
 fn a_flood_while_the_worker_is_stopping_is_named_before_the_stop_line_and_totalled() -> TestResult {
     let service = fixture("")?;
+    let (entered_in, entered_out) = locked_pair();
+    let (release_in, release_out) = locked_pair();
+    let held = AtomicBool::new(false);
+    let capture: OnceLock<Dispatch> = OnceLock::new();
+    let hold = || {
+        if !held.swap(true, Ordering::SeqCst) {
+            if let Some(dispatch) = capture.get() {
+                std::mem::forget(tracing::dispatcher::set_default(dispatch));
+            }
+            notify(&entered_in);
+            wait_signal(&release_out);
+        }
+    };
     let sent = AtomicU64::new(0);
     let flood = |_gate: &Mutex<()>| {
         let sender = UdpSocket::bind("127.0.0.1:0");
@@ -679,16 +693,28 @@ fn a_flood_while_the_worker_is_stopping_is_named_before_the_stop_line_and_totall
                 .count()
         });
         sent.store(u64::try_from(count).unwrap_or(0), Ordering::SeqCst);
+        notify(&release_in);
     };
     let nothing = || ();
     let hooks = Hooks {
-        before_forward: &nothing,
+        before_forward: &hold,
         draining: &nothing,
         open_audit: &open_audit,
         drained: &flood,
     };
-    let script = Mutex::new(VecDeque::from([ServiceEvent::Stop]));
-    let (outcome, logged) = logging::captured(|| run_service(&args(&service), &|_interval| next_event(&script), &hooks));
+    let stopping = AtomicBool::new(false);
+    let events = |_interval: Duration| {
+        if stopping.swap(true, Ordering::SeqCst) {
+            ServiceEvent::Idle
+        } else {
+            wait_signal(&entered_out);
+            ServiceEvent::Stop
+        }
+    };
+    let (outcome, logged) = logging::captured(|| {
+        capture.get_or_init(|| tracing::dispatcher::get_default(Dispatch::clone));
+        run_service(&args(&service), &events, &hooks)
+    });
     let stats = outcome?;
     assert_eq!(sent.load(Ordering::SeqCst), FLOOD_DATAGRAMS);
     let named = logged.find("the kernel dropped datagrams of this listener").ok_or("no kernel line")?;
