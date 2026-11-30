@@ -119,6 +119,8 @@ pub enum VsphereReadOnlyError {
     DuplicateEntity,
     #[error("a role was listed twice")]
     DuplicateRole,
+    #[error("the answer does not hold the root folder of the inventory tree")]
+    RootNotAnswered,
     #[error("the entity listing needs more than {max} pages")]
     TooManyPages { max: usize },
     #[error("the inventory tree holds more than {max} entities")]

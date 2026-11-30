@@ -140,7 +140,10 @@ fn accept_guarded(listener: &TcpListener) -> io::Result<TcpStream> {
 
 fn drain<Stream: Read>(stream: &mut Stream) -> io::Result<()> {
     io::copy(stream, &mut io::sink()).map(|_| ()).or_else(|error| {
-        if error.kind() == io::ErrorKind::UnexpectedEof {
+        if matches!(
+            error.kind(),
+            io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe
+        ) {
             Ok(())
         } else {
             Err(error)

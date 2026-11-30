@@ -378,6 +378,14 @@ fn an_endless_login_answer_is_cut_at_the_cap() -> TestResult {
 }
 
 
+const UNREAD_BODY_BYTES: usize = 65_536;
+
+
+fn unread_body() -> Vec<u8> {
+    vec![b'x'; UNREAD_BODY_BYTES]
+}
+
+
 #[test]
 fn a_denied_or_redirected_login_is_a_status_error_and_nothing_follows() -> TestResult {
     [STATUS_DENIED, STATUS_FORBIDDEN, STATUS_REDIRECT, STATUS_ERROR]
@@ -385,7 +393,7 @@ fn a_denied_or_redirected_login_is_a_status_error_and_nothing_follows() -> TestR
         .try_for_each(|status| -> TestResult {
             let redirect = Reply {
                 extra: "location: https://localhost:1/api/session\r\n",
-                ..reply(*status, b"{\"value\":\"x\"}")
+                ..reply(*status, &unread_body())
             };
             let Run { outcome, seen } = run(vec![redirect], accept_all)?;
             assert!(matches!(refusal(outcome)?, FetchError::Status(code) if code == *status));

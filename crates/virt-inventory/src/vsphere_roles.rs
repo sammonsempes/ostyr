@@ -127,6 +127,16 @@ pub fn proven(role: &Role) -> Result<(), VsphereReadOnlyError> {
 }
 
 
+/// The root folder is not in its own view: an answer that leaves it out would hide a grant made on it.
+pub fn root_answered(entities: &Entities, root: &str) -> Result<(), FetchError> {
+    if entities.seen.contains(root) {
+        Ok(())
+    } else {
+        Err(role_error(VsphereReadOnlyError::RootNotAnswered))
+    }
+}
+
+
 /// By privileges only: every role id must resolve, hold nothing beyond the read-only set, and hold `System.View` and `System.Read`.
 pub fn judge(entities: &Entities, roles: &BTreeMap<i32, Role>) -> Result<(), VsphereReadOnlyError> {
     if entities.roles.is_empty() {
@@ -170,6 +180,7 @@ pub fn judge(entities: &Entities, roles: &BTreeMap<i32, Role>) -> Result<(), Vsp
 pub fn judge_account(query: &Query) -> Result<(), FetchError> {
     let guard = create_view(query)?;
     let entities = collect_entities(query, &guard)?;
+    root_answered(&entities, &query.refs.root_folder)?;
     let roles = fetch_roles(query)?;
     judge(&entities, &roles).map_err(role_error)
 }
