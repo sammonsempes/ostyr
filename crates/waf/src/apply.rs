@@ -5,10 +5,10 @@ use crate::cli::place_ca_root;
 use crate::error::{DeliverError, OpenError, WafError};
 use crate::limits::{
     ADMIN_LISTEN_PREFIX, APPLIED_RESULT, APPLY_SECTION, CADDY_PROGRAM, DEADLINE_STATE_KEY, EPOCH_STATE_KEY, FILE_LABEL, FINAL_NAME, ID_HEX_CHARS,
-    ID_PREFIX, LATE_PARAMETER, MAX_DEADLINE_SECONDS, MAX_FILE_BYTES, MAX_JSON_BYTES, MAX_REFUSED_LISTED, MIN_DEADLINE_SECONDS, REFUSED_RESULT,
-    REFUSED_STATE_KEY, RELOAD_STEP, RESULT_PARAMETER, RETIRED_PROGRAM_SETTING, ROUTES_STATE_KEY, SETTINGS_LABEL, STAGE_MODE, STAGE_PREFIX,
-    STAGE_SUFFIX, START_DIFF, STATUS_OK, TEMP_PREFIX, TEMP_SUFFIX, UNTRUSTED_PROGRAM, UNTRUSTED_ROUTES, UNTRUSTED_ROUTES_FILE, UNTRUSTED_SETTINGS,
-    UNTRUSTED_SETTINGS_FILE, VALIDATE_STEP,
+    ID_PREFIX, LATE_PARAMETER, MAX_DEADLINE_SECONDS, MAX_DIRECTORY_SCAN, MAX_FILE_BYTES, MAX_JSON_BYTES, MAX_REFUSED_LISTED, MIN_DEADLINE_SECONDS,
+    REFUSED_RESULT, REFUSED_STATE_KEY, RELOAD_STEP, RESULT_PARAMETER, RETIRED_PROGRAM_SETTING, ROUTES_STATE_KEY, SETTINGS_LABEL, STAGE_MODE,
+    STAGE_PREFIX, STAGE_SUFFIX, START_DIFF, STATUS_OK, TEMP_PREFIX, TEMP_SUFFIX, UNTRUSTED_PROGRAM, UNTRUSTED_ROUTES, UNTRUSTED_ROUTES_FILE,
+    UNTRUSTED_SETTINGS, UNTRUSTED_SETTINGS_FILE, VALIDATE_STEP,
 };
 use crate::model::{Applied, ApplySettings, CommandStatus, Delivery, Rendered};
 use crate::render::render_text;
@@ -23,7 +23,7 @@ use core_config::trusted_file::{read_trusted_in, utf8_text, TrustedFileError, NO
 use core_config::trusted_program::open_trusted_program;
 use core_config::types::{ConfigState, SharedAuditFn};
 use data_encoding::HEXLOWER;
-use rustix::fs::{fsync, openat, renameat, statat, unlinkat, AtFlags, FileType, Mode, OFlags};
+use rustix::fs::{fsync, openat, renameat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{geteuid, getpid};
 use sha2::{Digest, Sha256};
@@ -338,6 +338,45 @@ pub fn publish(directory: &OwnedFd, name: &str) -> Result<(), DeliverError> {
 }
 
 
+/// True for `.apply-<pid>.json`, the exact name of a staged file left by an earlier process.
+pub fn is_stage_name(name: &str) -> bool {
+    name.strip_prefix(STAGE_PREFIX)
+        .and_then(|rest| rest.strip_suffix(STAGE_SUFFIX))
+        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+
+/// The names of the staged files an earlier SIGKILLed process left in the held directory; any other name is not listed.
+pub fn stale_stage_names(directory: &OwnedFd) -> Result<Vec<String>, Errno> {
+    stale_stage_names_capped(directory, MAX_DIRECTORY_SCAN)
+}
+
+
+/// `stale_stage_names` that refuses a directory with more than `max_entries` entries instead of listing it.
+pub fn stale_stage_names_capped(directory: &OwnedFd, max_entries: usize) -> Result<Vec<String>, Errno> {
+    Dir::read_from(directory)?
+        .take(max_entries.saturating_add(1))
+        .enumerate()
+        .try_fold(Vec::new(), |mut names, (index, entry)| {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            if index >= max_entries {
+                Err(Errno::TOOBIG)
+            } else {
+                if is_stage_name(&name) {
+                    names.push(name);
+                }
+                Ok(names)
+            }
+        })
+}
+
+
+/// Removes the named files through the held directory.
+pub fn remove_names(directory: &OwnedFd, names: &[String]) -> Result<(), Errno> {
+    names.iter().try_for_each(|name| unlinkat(directory, name.as_str(), AtFlags::empty()))
+}
+
+
 /// Removes the staged file; a failure is logged, never silent.
 pub fn discard(directory: &OwnedFd, name: &str) {
     unlinkat(directory, name, AtFlags::empty()).unwrap_or_else(|errno| error!(%errno, "cannot remove the staged file"));
@@ -413,13 +452,16 @@ pub fn deliver(applied: &Applied, runner: RunnerFn, probe: Option<&AuditProbeFn>
     let out_dir = Path::new(&settings.out_dir);
     let directory = open_trusted_dir(out_dir, geteuid().as_raw())?;
     check_target(&directory)?;
+    let stale = stale_stage_names(&directory).map_err(DeliverError::Stale)?;
     let name = format!("{STAGE_PREFIX}{}{STAGE_SUFFIX}", getpid().as_raw_nonzero());
     let temporary = format!("{TEMP_PREFIX}{}{TEMP_SUFFIX}", getpid().as_raw_nonzero());
     let touched: Vec<String> = [FINAL_NAME.to_owned(), name.clone(), temporary]
         .into_iter()
         .chain(applied.ca_root.iter().map(|root| root.name.clone()))
+        .chain(stale.iter().cloned())
         .collect();
     probe.iter().try_for_each(|sink| check_sink_apart(&directory, &touched, *sink))?;
+    remove_names(&directory, &stale).map_err(DeliverError::Stale)?;
     applied
         .ca_root
         .iter()
