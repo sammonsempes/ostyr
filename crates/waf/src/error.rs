@@ -44,6 +44,9 @@ pub enum DeliverError {
     AuditSinkLinked,
     #[error("the audit file is a file this delivery creates or replaces")]
     AuditSinkClash,
+    #[cfg(unix)]
+    #[error("cannot list or remove the stale staged files of an earlier run (a directory under a staged name, or too many entries)")]
+    Stale(#[source] rustix::io::Errno),
     #[error("cannot write the rendered file")]
     Write(#[source] std::io::Error),
     #[error("cannot publish the rendered file after caddy loaded it, the running configuration may differ")]

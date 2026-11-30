@@ -12,7 +12,8 @@ const HANG_GUARD: Duration = Duration::from_secs(120);
 
 #[test]
 fn the_signal_source_queues_hangup_and_both_stop_signals() -> Result<(), Box<dyn Error>> {
-    let receiver = signal_source()?;
+    let feed = signal_source()?;
+    let receiver = feed.events;
     raise(SIGHUP)?;
     assert_eq!(receiver.recv_timeout(HANG_GUARD)?, SIGHUP);
     raise(SIGTERM)?;

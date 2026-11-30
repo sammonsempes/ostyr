@@ -1,13 +1,13 @@
 use crate::apply::{load_trusted_settings_file, open_apply_audited_guarded, production_program};
 use crate::error::ServeError;
 use crate::limits::{AUDIT_DECLARED_KEYS, DEBOUNCE_MILLIS, FINAL_NAME, SERVICE_ACTOR, SERVICE_MODULE, SERVICE_REQUEST_ID, SIGNAL_QUEUE};
-use crate::model::{Applied, ApplySettings};
+use crate::model::{Applied, ApplySettings, SignalFeed};
 use crate::runner::run_with_deadline;
-use crate::types::{AuditIdentity, AuditProbeFn, RunnerFn, SignalSourceFn};
+use crate::types::{AuditIdentity, AuditProbeFn, RunnerFn, SignalSourceFn, StopAction};
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
-use core_config::reload::{current_config, reload, ReloadContext, ReloadEngine};
+use core_config::reload::{begin_stop, current_config, reload, ReloadContext, ReloadEngine};
 use core_config::types::SharedAuditFn;
 use core_config::watch::watch_files;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -19,8 +19,9 @@ use std::os::raw::c_int;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::mpsc::{sync_channel, Receiver};
-use std::sync::{Arc, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
 use tracing::subscriber::{set_global_default, SetGlobalDefaultError};
@@ -47,12 +48,32 @@ pub fn install_logging() -> Result<(), SetGlobalDefaultError> {
 }
 
 
+/// Queues one signal: a hangup never waits (one already queued covers it), a stop raises the flag and runs the stop action first, then waits for room; false once the loop is gone.
+pub fn forward(sender: &SyncSender<c_int>, (stopping, on_stop): (&AtomicBool, &OnceLock<Box<StopAction>>), signal: c_int) -> bool {
+    if signal == SIGHUP {
+        !matches!(sender.try_send(signal), Err(TrySendError::Disconnected(_)))
+    } else {
+        stopping.store(true, Ordering::SeqCst);
+        on_stop.get().iter().for_each(|action| action());
+        sender.send(signal).is_ok()
+    }
+}
+
+
 /// Registers SIGHUP, SIGINT and SIGTERM at once, so none of them kills the process, and queues each for the service loop.
-pub fn signal_source() -> io::Result<Receiver<c_int>> {
+pub fn signal_source() -> io::Result<SignalFeed> {
     let mut signals = Signals::new([SIGHUP, SIGINT, SIGTERM])?;
-    let (sender, receiver) = sync_channel(SIGNAL_QUEUE);
-    thread::spawn(move || signals.forever().take_while(|signal| sender.send(*signal).is_ok()).for_each(drop));
-    Ok(receiver)
+    let (sender, events) = sync_channel(SIGNAL_QUEUE);
+    let stopping = Arc::new(AtomicBool::new(false));
+    let on_stop = Arc::new(OnceLock::new());
+    let (raised, action) = (Arc::clone(&stopping), Arc::clone(&on_stop));
+    thread::spawn(move || {
+        signals
+            .forever()
+            .take_while(|signal| forward(&sender, (&raised, &action), *signal))
+            .for_each(drop)
+    });
+    Ok(SignalFeed { events, stopping, on_stop })
 }
 
 
@@ -112,16 +133,26 @@ pub fn check_audit_distinct(settings_file: &Path, settings: &ApplySettings, audi
 }
 
 
-/// One reload on SIGHUP; the engine audits it, here only the outcome kind is logged.
-pub fn reload_on_hangup(engine: &ReloadEngine<Applied>) {
-    let outcome = reload(engine);
-    debug!(?outcome, "reload after SIGHUP");
+/// One reload on SIGHUP unless a stop was already raised: the stop wins and no new delivery starts; the engine audits a reload.
+pub fn reload_on_hangup(engine: &ReloadEngine<Applied>, stopping: &AtomicBool) {
+    if stopping.load(Ordering::SeqCst) {
+        debug!("hangup skipped, a stop is pending");
+    } else {
+        let outcome = reload(engine);
+        debug!(?outcome, "reload after SIGHUP");
+    }
 }
 
 
-/// Applies the routes, then reloads on a file change or SIGHUP until a stop signal arrives; every signal sent from the first call on is queued.
+/// Each wait returns the signals queued so far as one batch, so a stop queued behind hangups is seen before any of them reloads.
+pub fn signal_batches(events: &Receiver<c_int>) -> impl Iterator<Item = Vec<c_int>> + '_ {
+    std::iter::from_fn(|| events.recv().ok().map(|first| std::iter::once(first).chain(events.try_iter()).collect()))
+}
+
+
+/// Applies the routes, then reloads on a file change or SIGHUP until a stop signal arrives; every signal sent from the first call on is queued, and a raised stop flag starts no new delivery.
 pub fn serve_with_program(settings_file: &Path, program: &Path, runner: RunnerFn, source: &SignalSourceFn) -> Result<(), ServeError> {
-    let events = source()?;
+    let feed = source()?;
     let first = load_trusted_settings_file(settings_file)?;
     let audit_path = first.audit_file.clone().ok_or(ServeError::NoAuditFile)?;
     check_audit_distinct(settings_file, &first, &audit_path)?;
@@ -136,15 +167,22 @@ pub fn serve_with_program(settings_file: &Path, program: &Path, runner: RunnerFn
     check_audit_distinct(settings_file, &running.settings, &audit_path)?;
     let watched = [PathBuf::from(&running.settings.routes_file), settings_file.to_path_buf()];
     let watcher = watch_files(Arc::clone(&engine), &watched, Duration::from_millis(DEBOUNCE_MILLIS))?;
+    let stopper = Arc::clone(&engine);
+    let action_set = feed.on_stop.set(Box::new(move || begin_stop(&stopper))).is_ok();
+    debug!(action_set, "stop action set");
+    if feed.stopping.load(Ordering::SeqCst) {
+        begin_stop(&engine);
+    }
     info!("ostyr-waf running");
-    events.iter().find(|signal| {
-        let hangup = *signal == SIGHUP;
-        if hangup {
-            reload_on_hangup(&engine);
+    signal_batches(&feed.events).find(|batch| {
+        let stop = batch.iter().any(|signal| *signal != SIGHUP);
+        if !stop {
+            reload_on_hangup(&engine, &feed.stopping);
         }
-        !hangup
+        stop
     });
     info!("ostyr-waf stopping");
+    begin_stop(&engine);
     drop(watcher);
     let in_flight_reload = engine.gate.lock().unwrap_or_else(PoisonError::into_inner);
     std::mem::forget(in_flight_reload);
