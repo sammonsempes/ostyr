@@ -949,6 +949,7 @@ expect "the chschema service is hardened, runs as 65530 and holds only the CA an
 expect "both ClickHouse services use one pinned image" clickhouse_one_image
 expect "ClickHouse serves HTTPS 8443 only, with its own certificate and users file" clickhouse_serves_https_only
 expect "ClickHouse bounds its memory and keeps free disk space" clickhouse_is_bounded
+expect "compose never lowers max_partitions_per_insert_block, which siem-ingest PARTITION_CHUNK relies on" absent grep -n max_partitions_per_insert_block "$CH_CONFIG_FILE" "$CH_INIT_FILE" "$CH_SCHEMA_FILE" "$COMPOSE_FILE"
 expect "ClickHouse has no default user, five hashed users on the compose subnet and a readonly=2 reader" clickhouse_users_are_least_privilege
 expect "the ClickHouse schema file creates every object with IF NOT EXISTS" clickhouse_schema_is_idempotent
 expect "the ClickHouse materialised views run as schema, so the metrics writer needs no SELECT" clickhouse_views_run_as_schema

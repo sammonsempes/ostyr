@@ -266,6 +266,20 @@ fn a_failure_after_a_stored_batch_is_200_with_the_unsent_rows_counted() -> TestR
 
 
 #[test]
+fn a_500_with_code_252_and_nothing_stored_is_503_with_retry_after() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let server = serve(
+        rig.listener.try_clone()?,
+        vec!["500 Internal Server Error\r\nX-ClickHouse-Exception-Code: 252"],
+    );
+    let run = go(&rig, &spans(PAIR), &|| true);
+    joined(server)?;
+    assert_eq!((run.status, run.retry_after), (STATUS_UNAVAILABLE, true));
+    Ok(())
+}
+
+
+#[test]
 fn nothing_stored_is_503_with_retry_after_for_an_unavailable_or_unauthorized_store_and_500_for_a_refusal() -> TestResult {
     let rig = rig(ONE_PER_BATCH)?;
     let server = serve(rig.listener.try_clone()?, vec![SERVER_ERROR]);

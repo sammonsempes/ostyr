@@ -15,6 +15,9 @@ use tracing::{debug, info, warn};
 pub const MAX_LOOP_CYCLES: u64 = 100_000;
 
 
+pub const PARTITION_CHUNK: usize = 100;
+
+
 pub const POISON_REASON: &str = "ClickHouse refused the rows of this batch as unparsable";
 
 
@@ -112,8 +115,72 @@ pub fn isolate(pipeline: &mut Pipeline, tokens: &[AckToken], report: &mut CycleR
 }
 
 
+/// The sink error text of a batch ClickHouse refused with TOO_MANY_PARTS (days over the partition cap, or merge back-pressure).
+pub fn too_many_parts_text() -> String {
+    InsertError::Class(InsertClass::TooManyParts).to_string()
+}
+
+
+/// Hands one pending message back to the bus unacknowledged, never dead-lettered.
+pub fn hand_back(pipeline: &mut Pipeline, token: AckToken, report: &mut CycleReport) {
+    pipeline.pending.remove(&token);
+    answer(pipeline, token, AckAction::Nak, report);
+}
+
+
+/// A report of a chunk send: a TOO_MANY_PARTS one is back-pressure (handed back, never split), any other goes through the parse split.
+pub fn settle_chunk_report(pipeline: &mut Pipeline, flushed: FlushReport, report: &mut CycleReport) -> bool {
+    let pressed = flushed.sink_error.as_deref() == Some(too_many_parts_text().as_str());
+    if pressed {
+        settle_flat(pipeline, flushed, report);
+    } else {
+        settle_parse(pipeline, flushed, report);
+    }
+    pressed
+}
+
+
+/// Sends at most `PARTITION_CHUNK` messages as batches; once ClickHouse answers 252 the rest of the chunk is handed back unsent.
+pub fn send_chunk(pipeline: &mut Pipeline, chunk: &[AckToken], report: &mut CycleReport) -> bool {
+    let mut pressed = false;
+    for token in chunk {
+        let held = pipeline.pending.get(token).cloned();
+        held.into_iter().for_each(|message| {
+            if pressed {
+                hand_back(pipeline, *token, report);
+            } else {
+                let early = match push(&mut pipeline.batcher, &message) {
+                    Ok(flushed) => flushed,
+                    Err(refusal) => {
+                        warn!(%refusal, token = *token, "a chunk message was refused by the batcher, left for redelivery");
+                        hand_back(pipeline, *token, report);
+                        None
+                    }
+                };
+                pressed = early.is_some_and(|done| settle_chunk_report(pipeline, done, report));
+            }
+        });
+    }
+    let last = flush(&mut pipeline.batcher);
+    settle_chunk_report(pipeline, last, report) || pressed
+}
+
+
+/// A batch over `PARTITION_CHUNK` messages that got 252 is re-sent in consecutive chunks; a 252 on a chunk hands back everything still unsent.
+pub fn resend_chunks(pipeline: &mut Pipeline, tokens: &[AckToken], report: &mut CycleReport) {
+    let mut pressed = false;
+    for chunk in tokens.chunks(PARTITION_CHUNK) {
+        if pressed {
+            chunk.iter().for_each(|token| hand_back(pipeline, *token, report));
+        } else {
+            pressed = send_chunk(pipeline, chunk, report);
+        }
+    }
+}
+
+
 /// A batch refused as unparsable is split into one-message batches; any other flush is acted on as it is.
-pub fn settle(pipeline: &mut Pipeline, flushed: FlushReport, report: &mut CycleReport) {
+pub fn settle_parse(pipeline: &mut Pipeline, flushed: FlushReport, report: &mut CycleReport) {
     let split = flushed.sink_error.as_deref() == Some(poison_text().as_str()) && flushed.unacknowledged.len() > 1;
     let isolated: Vec<AckToken> = if split { flushed.unacknowledged.clone() } else { Vec::new() };
     let rest = if split {
@@ -127,6 +194,24 @@ pub fn settle(pipeline: &mut Pipeline, flushed: FlushReport, report: &mut CycleR
     };
     settle_flat(pipeline, rest, report);
     isolate(pipeline, &isolated, report);
+}
+
+
+/// A TOO_MANY_PARTS batch of more than `PARTITION_CHUNK` messages is re-sent in chunks; one that is not larger is handed back whole.
+pub fn settle(pipeline: &mut Pipeline, flushed: FlushReport, report: &mut CycleReport) {
+    let chunked = flushed.sink_error.as_deref() == Some(too_many_parts_text().as_str()) && flushed.unacknowledged.len() > PARTITION_CHUNK;
+    if chunked {
+        let tokens = flushed.unacknowledged.clone();
+        let rest = FlushReport {
+            unacknowledged: Vec::new(),
+            sink_error: None,
+            ..flushed
+        };
+        settle_flat(pipeline, rest, report);
+        resend_chunks(pipeline, &tokens, report);
+    } else {
+        settle_parse(pipeline, flushed, report);
+    }
 }
 
 

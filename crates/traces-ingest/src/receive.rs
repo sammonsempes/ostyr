@@ -45,7 +45,12 @@ pub const TEXT_REVOKED: &str = "the sender is no longer admitted";
 pub const TEXT_UNAVAILABLE: &str = "the span store is unavailable, retry later";
 
 
-pub const RETRYABLE: [InsertClass; 3] = [InsertClass::Unavailable, InsertClass::Timeout, InsertClass::Unauthorized];
+pub const RETRYABLE: [InsertClass; 4] = [
+    InsertClass::Unavailable,
+    InsertClass::TooManyParts,
+    InsertClass::Timeout,
+    InsertClass::Unauthorized,
+];
 
 
 pub const TEXT_FAILED: &str = "the export failed";
