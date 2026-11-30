@@ -1,6 +1,9 @@
 pub mod console;
 pub mod deadline;
 pub mod descriptor;
+pub mod isolation_plan;
+pub mod isolation_status;
+pub mod isolation_types;
 pub mod job_command;
 pub mod job_output;
 pub mod job_spawn;

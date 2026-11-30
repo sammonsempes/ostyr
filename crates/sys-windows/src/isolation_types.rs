@@ -1,0 +1,188 @@
+use crate::types::Guid;
+use std::net::SocketAddr;
+use thiserror::Error;
+
+
+/// The size of an IPv6 address, the `FWP_BYTE_ARRAY16_TYPE` payload.
+pub const ADDRESS_BYTES: usize = 16;
+
+
+/// The endpoints (the agent's own channel) that stay reachable while the device is isolated.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IsolationPlan {
+    pub endpoints: Vec<SocketAddr>,
+}
+
+
+/// Why one plan endpoint is refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlanFault {
+    ZeroPort,
+    Unspecified,
+    Loopback,
+    Multicast,
+    Broadcast,
+    Embedded,
+    LinkLocal,
+    Scoped,
+    Duplicate,
+}
+
+
+/// How the listed filters differ from the rendered plan: counts only, never filter content.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MismatchReason {
+    ListingTooLarge { count: usize, max: usize },
+    Differs { missing: usize, extra: usize },
+}
+
+
+/// A provider or sublayer that is absent or whose fields differ from what isolation creates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ObjectFault {
+    ProviderMissing,
+    SublayerMissing,
+    ProviderNotPersistent,
+    SublayerNotPersistent,
+    SublayerWeight(u16),
+    SublayerProvider,
+}
+
+
+#[derive(Debug, Error)]
+pub enum IsolationError {
+    #[error("the isolation plan has no endpoint")]
+    EmptyPlan,
+    #[error("the isolation plan has {count} endpoints, at most {max}")]
+    TooManyEndpoints { count: usize, max: usize },
+    #[error("isolation endpoint {index} refused: {fault:?}")]
+    Endpoint { index: usize, fault: PlanFault },
+    #[error("the installed filters differ from the plan: {0:?}")]
+    Mismatch(MismatchReason),
+    #[error("an existing provider or sublayer differs: {0:?}")]
+    Object(ObjectFault),
+}
+
+
+/// A WFP filtering layer; `Other` is any layer the platform lists that isolation does not use.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Layer {
+    ConnectV4,
+    ConnectV6,
+    RecvAcceptV4,
+    RecvAcceptV6,
+    ForwardV4,
+    ForwardV6,
+    Other(Guid),
+}
+
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Action {
+    Block,
+    Permit,
+    Callout,
+    Other,
+}
+
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Field {
+    RemoteAddress,
+    RemotePort,
+    LocalPort,
+    Protocol,
+    Flags,
+    Direction,
+    AleUserId,
+}
+
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum MatchType {
+    Equal,
+    FlagsAllSet,
+}
+
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Direction {
+    Outbound,
+    Inbound,
+}
+
+
+/// A condition value with the WFP data type it is encoded as: `FWP_UINT8`, `FWP_UINT16`, `FWP_UINT32`, `FWP_BYTE_ARRAY16_TYPE`, a descriptor.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum ConditionValue {
+    Uint8(u8),
+    Uint16(u16),
+    Uint32(u32),
+    Bytes16([u8; ADDRESS_BYTES]),
+    Flags(u32),
+    Direction(Direction),
+    Descriptor(Vec<u8>),
+}
+
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Condition {
+    pub field: Field,
+    pub match_type: MatchType,
+    pub value: ConditionValue,
+}
+
+
+/// One filter reduced to what is compared: everything except its name and runtime ids.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct FilterSpec {
+    pub layer: Layer,
+    pub sublayer: Guid,
+    pub provider: Option<Guid>,
+    pub action: Action,
+    pub weight: u64,
+    pub flags: u32,
+    pub conditions: Vec<Condition>,
+}
+
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProviderInfo {
+    pub key: Guid,
+    pub persistent: bool,
+}
+
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SubLayerInfo {
+    pub key: Guid,
+    pub provider: Option<Guid>,
+    pub weight: u16,
+    pub persistent: bool,
+}
+
+
+/// What the status reports about the isolation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Verdict {
+    Absent,
+    Isolated,
+    Mismatch(MismatchReason),
+    Object(ObjectFault),
+}
+
+
+/// Something outside Ostyr's objects that can out-rank or bypass the block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Finding {
+    ForeignTopSublayer { key: Guid },
+    HardPermit { layer: Layer, sublayer: Guid },
+    CalloutFilter { layer: Layer, sublayer: Guid },
+}
+
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IsolationStatus {
+    pub verdict: Verdict,
+    pub findings: Vec<Finding>,
+}

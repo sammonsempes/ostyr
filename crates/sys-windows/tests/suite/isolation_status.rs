@@ -1,0 +1,364 @@
+use crate::types::TestResult;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use sys_windows::isolation_plan::*;
+use sys_windows::isolation_status::*;
+use sys_windows::isolation_types::{
+    Action, FilterSpec, Finding, IsolationError, IsolationPlan, Layer, MismatchReason, ObjectFault, ProviderInfo, SubLayerInfo, Verdict,
+};
+
+
+const DOCUMENTATION_V4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+
+
+const PORT: u16 = 8443;
+
+
+const PAIR: usize = 2;
+
+
+const OTHER_PORT: u16 = 9443;
+
+
+const FOREIGN_SUBLAYER: u128 = 0x1234;
+
+
+const FOREIGN_PROVIDER: u128 = 0x5678;
+
+
+const LOW_WEIGHT: u16 = 100;
+
+
+fn expected() -> Result<Vec<FilterSpec>, IsolationError> {
+    render_plan(&IsolationPlan {
+        endpoints: vec![SocketAddr::new(IpAddr::V4(DOCUMENTATION_V4), PORT)],
+    })
+}
+
+
+fn foreign(layer: Layer, action: Action, flags: u32) -> FilterSpec {
+    FilterSpec {
+        layer,
+        sublayer: FOREIGN_SUBLAYER,
+        provider: Some(FOREIGN_PROVIDER),
+        action,
+        weight: PERMIT_WEIGHT,
+        flags,
+        conditions: Vec::new(),
+    }
+}
+
+
+fn provider() -> ProviderInfo {
+    ProviderInfo {
+        key: PROVIDER_KEY,
+        persistent: true,
+    }
+}
+
+
+fn sublayer() -> SubLayerInfo {
+    SubLayerInfo {
+        key: SUBLAYER_KEY,
+        provider: Some(PROVIDER_KEY),
+        weight: SUBLAYER_WEIGHT,
+        persistent: true,
+    }
+}
+
+
+fn mismatch(result: Result<(), IsolationError>) -> Option<MismatchReason> {
+    match result {
+        Err(IsolationError::Mismatch(reason)) => Some(reason),
+        _other => None,
+    }
+}
+
+
+#[test]
+fn an_identical_listing_matches_whatever_the_foreign_filters_around_it() -> TestResult {
+    let mut listing = expected()?;
+    listing.reverse();
+    listing.push(foreign(Layer::ConnectV4, Action::Permit, 0));
+    compare_listing(&expected()?, &listing)?;
+    Ok(())
+}
+
+
+#[test]
+fn a_missing_filter_is_a_mismatch_with_counts() -> TestResult {
+    let mut listing = expected()?;
+    listing.pop();
+    assert_eq!(
+        mismatch(compare_listing(&expected()?, &listing)),
+        Some(MismatchReason::Differs { missing: 1, extra: 0 })
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_filter_added_by_hand_in_the_sublayer_is_a_mismatch() -> TestResult {
+    let mut listing = expected()?;
+    let mut added = foreign(Layer::ConnectV4, Action::Permit, 0);
+    added.sublayer = SUBLAYER_KEY;
+    listing.push(added);
+    assert_eq!(
+        mismatch(compare_listing(&expected()?, &listing)),
+        Some(MismatchReason::Differs { missing: 0, extra: 1 })
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_filter_of_the_provider_in_another_sublayer_is_a_mismatch() -> TestResult {
+    let mut listing = expected()?;
+    let mut added = foreign(Layer::ConnectV4, Action::Permit, 0);
+    added.provider = Some(PROVIDER_KEY);
+    listing.push(added);
+    assert_eq!(
+        mismatch(compare_listing(&expected()?, &listing)),
+        Some(MismatchReason::Differs { missing: 0, extra: 1 })
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_replaced_filter_of_the_same_count_is_a_mismatch() -> TestResult {
+    let mut listing = expected()?;
+    let target = listing.iter_mut().find(|spec| spec.action == Action::Permit).ok_or("none")?;
+    target.weight += 1;
+    assert_eq!(
+        mismatch(compare_listing(&expected()?, &listing)),
+        Some(MismatchReason::Differs { missing: 1, extra: 1 })
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_changed_condition_value_is_a_mismatch() -> TestResult {
+    let other = render_plan(&IsolationPlan {
+        endpoints: vec![SocketAddr::new(IpAddr::V4(DOCUMENTATION_V4), OTHER_PORT)],
+    })?;
+    assert_eq!(
+        mismatch(compare_listing(&expected()?, &other)),
+        Some(MismatchReason::Differs { missing: PAIR, extra: PAIR })
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_filter_without_the_persistent_flag_is_a_mismatch() -> TestResult {
+    let mut listing = expected()?;
+    listing.iter_mut().for_each(|spec| spec.flags = 0);
+    assert!(mismatch(compare_listing(&expected()?, &listing)).is_some());
+    Ok(())
+}
+
+
+#[test]
+fn a_duplicated_filter_is_an_extra() -> TestResult {
+    let mut listing = expected()?;
+    listing.push(listing.first().ok_or("none")?.clone());
+    assert_eq!(
+        mismatch(compare_listing(&expected()?, &listing)),
+        Some(MismatchReason::Differs { missing: 0, extra: 1 })
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_listing_over_the_bound_is_a_named_mismatch() -> TestResult {
+    let listing = vec![foreign(Layer::ConnectV4, Action::Permit, 0); MAX_LISTED_FILTERS + 1];
+    assert_eq!(
+        mismatch(compare_listing(&expected()?, &listing)),
+        Some(MismatchReason::ListingTooLarge {
+            count: MAX_LISTED_FILTERS + 1,
+            max: MAX_LISTED_FILTERS
+        })
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_listing_at_the_bound_is_compared() -> TestResult {
+    let mut listing = vec![foreign(Layer::ConnectV4, Action::Permit, 0); MAX_LISTED_FILTERS - expected()?.len()];
+    listing.extend(expected()?);
+    compare_listing(&expected()?, &listing)?;
+    Ok(())
+}
+
+
+fn fault_of(result: Result<(), IsolationError>) -> Option<ObjectFault> {
+    match result {
+        Err(IsolationError::Object(fault)) => Some(fault),
+        _other => None,
+    }
+}
+
+
+#[test]
+fn existing_objects_must_match_what_isolation_creates() -> TestResult {
+    assert!(check_existing(None, None).is_ok());
+    assert!(check_existing(Some(&provider()), Some(&sublayer())).is_ok());
+    let loose = ProviderInfo {
+        persistent: false,
+        ..provider()
+    };
+    assert_eq!(fault_of(check_existing(Some(&loose), None)), Some(ObjectFault::ProviderNotPersistent));
+    let light = SubLayerInfo {
+        weight: LOW_WEIGHT,
+        ..sublayer()
+    };
+    assert_eq!(
+        fault_of(check_existing(None, Some(&light))),
+        Some(ObjectFault::SublayerWeight(LOW_WEIGHT))
+    );
+    let volatile = SubLayerInfo {
+        persistent: false,
+        ..sublayer()
+    };
+    assert_eq!(fault_of(check_existing(None, Some(&volatile))), Some(ObjectFault::SublayerNotPersistent));
+    let foreign_owner = SubLayerInfo {
+        provider: Some(FOREIGN_PROVIDER),
+        ..sublayer()
+    };
+    assert_eq!(fault_of(check_existing(None, Some(&foreign_owner))), Some(ObjectFault::SublayerProvider));
+    let ownerless = SubLayerInfo {
+        provider: None,
+        ..sublayer()
+    };
+    assert_eq!(fault_of(check_existing(None, Some(&ownerless))), Some(ObjectFault::SublayerProvider));
+    Ok(())
+}
+
+
+#[test]
+fn nothing_installed_is_absent() -> TestResult {
+    let status = isolation_status(&expected()?, None, &[], &[foreign(Layer::ConnectV4, Action::Permit, 0)]);
+    assert_eq!(status.verdict, Verdict::Absent);
+    assert!(status.findings.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_full_install_is_isolated() -> TestResult {
+    let status = isolation_status(&expected()?, Some(&provider()), &[sublayer()], &expected()?);
+    assert_eq!(status.verdict, Verdict::Isolated);
+    Ok(())
+}
+
+
+#[test]
+fn a_deleted_object_or_filter_is_named() -> TestResult {
+    let all = expected()?;
+    assert_eq!(
+        isolation_status(&all, None, &[sublayer()], &all).verdict,
+        Verdict::Object(ObjectFault::ProviderMissing)
+    );
+    assert_eq!(
+        isolation_status(&all, Some(&provider()), &[], &all).verdict,
+        Verdict::Object(ObjectFault::SublayerMissing)
+    );
+    assert_eq!(
+        isolation_status(&all, Some(&provider()), &[sublayer()], &[]).verdict,
+        Verdict::Mismatch(MismatchReason::Differs {
+            missing: all.len(),
+            extra: 0
+        })
+    );
+    let light = SubLayerInfo {
+        weight: LOW_WEIGHT,
+        ..sublayer()
+    };
+    assert_eq!(
+        isolation_status(&all, Some(&provider()), &[light], &all).verdict,
+        Verdict::Object(ObjectFault::SublayerWeight(LOW_WEIGHT))
+    );
+    Ok(())
+}
+
+
+#[test]
+fn leftover_filters_without_objects_are_not_absent() -> TestResult {
+    let status = isolation_status(&expected()?, None, &[], &expected()?);
+    assert_eq!(status.verdict, Verdict::Object(ObjectFault::ProviderMissing));
+    Ok(())
+}
+
+
+#[test]
+fn a_listing_over_the_bound_gives_no_findings() -> TestResult {
+    let listing = vec![foreign(Layer::ConnectV4, Action::Callout, 0); MAX_LISTED_FILTERS + 1];
+    let status = isolation_status(&expected()?, Some(&provider()), &[sublayer()], &listing);
+    assert!(matches!(status.verdict, Verdict::Mismatch(MismatchReason::ListingTooLarge { .. })));
+    assert!(status.findings.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_hard_permit_a_callout_and_a_second_top_sublayer_are_named() -> TestResult {
+    let top = SubLayerInfo {
+        key: FOREIGN_SUBLAYER,
+        provider: None,
+        weight: SUBLAYER_WEIGHT,
+        persistent: false,
+    };
+    let lower = SubLayerInfo {
+        key: FOREIGN_PROVIDER,
+        weight: LOW_WEIGHT,
+        ..top
+    };
+    let mut listing = expected()?;
+    listing.extend([
+        foreign(Layer::ConnectV4, Action::Permit, FILTER_FLAG_CLEAR_ACTION_RIGHT),
+        foreign(Layer::ForwardV6, Action::Callout, 0),
+        foreign(Layer::ConnectV4, Action::Permit, 0),
+        foreign(Layer::ConnectV4, Action::Block, FILTER_FLAG_CLEAR_ACTION_RIGHT),
+        foreign(Layer::Other(1), Action::Permit, FILTER_FLAG_CLEAR_ACTION_RIGHT),
+        foreign(Layer::Other(1), Action::Callout, 0),
+    ]);
+    let status = isolation_status(&expected()?, Some(&provider()), &[sublayer(), top, lower], &listing);
+    assert_eq!(
+        status.findings,
+        vec![
+            Finding::ForeignTopSublayer { key: FOREIGN_SUBLAYER },
+            Finding::HardPermit {
+                layer: Layer::ConnectV4,
+                sublayer: FOREIGN_SUBLAYER
+            },
+            Finding::CalloutFilter {
+                layer: Layer::ForwardV6,
+                sublayer: FOREIGN_SUBLAYER
+            },
+        ]
+    );
+    assert!(matches!(status.verdict, Verdict::Isolated | Verdict::Mismatch(_)));
+    Ok(())
+}
+
+
+#[test]
+fn our_own_filters_are_never_findings() -> TestResult {
+    assert!(findings(&[sublayer()], &expected()?).is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn only_ostyr_objects_count_as_ours() -> TestResult {
+    let mut spec = foreign(Layer::ConnectV4, Action::Permit, 0);
+    assert!(!is_ours(&spec));
+    spec.provider = None;
+    assert!(!is_ours(&spec));
+    spec.sublayer = SUBLAYER_KEY;
+    assert!(is_ours(&spec));
+    Ok(())
+}
