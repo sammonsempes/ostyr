@@ -40,7 +40,8 @@ fn ensure(ok: bool, reason: &'static str) -> Result<(), TrustedDirError> {
 }
 
 
-fn check_ancestor(handle: &OwnedFd, expected_uid: u32) -> Result<(), TrustedDirError> {
+/// An ancestor is owned by root or `expected_uid` and closed to group and others (a sticky bit excuses the write bits).
+pub fn check_ancestor(handle: &OwnedFd, expected_uid: u32) -> Result<(), TrustedDirError> {
     let stat = fstat(handle)?;
     ensure(
         stat.st_uid == 0 || stat.st_uid == expected_uid,

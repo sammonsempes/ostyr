@@ -64,6 +64,7 @@ pub struct Walk {
     pub root_nodes: usize,
     pub list_key_seen: bool,
     pub in_list: bool,
+    pub empty_flow_from: Option<usize>,
 }
 
 
@@ -73,6 +74,7 @@ pub const START: Walk = Walk {
     root_nodes: 0,
     list_key_seen: false,
     in_list: false,
+    empty_flow_from: None,
 };
 
 
@@ -117,18 +119,34 @@ pub fn is_node_start(event: &Event<'_>) -> bool {
 
 /// The fixed reason an event is refused for, if any: a tag, an anchor, an alias, a merge key, a block scalar, an escape, and a flow collection unless admitted.
 pub fn feature_reason(event: &Event<'_>, span: &Span, text: &str, allow_flow: bool) -> Option<&'static str> {
+    feature_reason_with(event, span, text, allow_flow, false)
+}
+
+
+pub const EMPTY_FLOW_OPEN: &str = "[";
+
+
+/// A flow sequence start written as a lone `[`: the first half of the `[]` real SOPS writes for an empty key source list.
+pub fn is_empty_flow_open(event: &Event<'_>, span: &Span, text: &str) -> bool {
+    matches!(event, Event::SequenceStart(..)) && span.slice(text) == Some(EMPTY_FLOW_OPEN)
+}
+
+
+/// `feature_reason` for SOPS mode (`sops`): block scalars are admitted (an age recipient is a `|` block), and so is the flow open of `[]`.
+pub fn feature_reason_with(event: &Event<'_>, span: &Span, text: &str, allow_flow: bool, sops: bool) -> Option<&'static str> {
     match event {
         Event::Scalar(_, _, _, Some(_)) | Event::SequenceStart(_, _, Some(_)) | Event::MappingStart(_, _, Some(_)) => Some(TAGS_REFUSED),
         Event::Scalar(_, _, anchor, _) | Event::SequenceStart(_, anchor, _) | Event::MappingStart(_, anchor, _) if *anchor != 0 => {
             Some(ANCHORS_REFUSED)
         }
         Event::Alias(_) | Event::UnresolvedAlias(_) => Some(ANCHORS_REFUSED),
+        Event::SequenceStart(..) if sops && is_empty_flow_open(event, span, text) => None,
         Event::SequenceStart(..) | Event::MappingStart(..)
             if !allow_flow && span.slice(text).is_none_or(|source| source.starts_with(FLOW_STARTS)) =>
         {
             Some(FLOW_REFUSED)
         }
-        Event::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded, _, _) => Some(BLOCKS_REFUSED),
+        Event::Scalar(_, ScalarStyle::Literal | ScalarStyle::Folded, _, _) if !sops => Some(BLOCKS_REFUSED),
         Event::Scalar(value, _, _, _) if value == MERGE_KEY => Some(ANCHORS_REFUSED),
         Event::Scalar(_, ScalarStyle::DoubleQuoted, _, _) if span.slice(text).is_none_or(|source| source.contains('\\')) => Some(ESCAPES_REFUSED),
         _ => None,
@@ -166,17 +184,38 @@ pub fn feature_refusal(walk: Walk, reason: &str, line: usize, rules: Rules<'_>) 
 }
 
 
-/// One parser event: refuses the features, tracks the nesting and the entry count.
-pub fn walk_step(walk: Walk, item: Result<(Event<'_>, Span), ScanError>, text: &str, file: &str, rules: Rules<'_>) -> Result<Walk, ConfigError> {
+/// An empty flow list is admitted only as `[` directly followed by its `]`: the next event must be that `SequenceEnd`, starting right after the `[`.
+pub fn empty_flow_broken(walk: Walk, event: &Event<'_>, span: &Span) -> bool {
+    walk.empty_flow_from
+        .is_some_and(|from| !matches!(event, Event::SequenceEnd) || span.start.index() != from)
+}
+
+
+/// `walk_step` in SOPS mode when `sops`: block scalars and the `[]` empty flow list are admitted.
+pub fn walk_step_with(
+    walk: Walk,
+    item: Result<(Event<'_>, Span), ScanError>,
+    text: &str,
+    file: &str,
+    rules: Rules<'_>,
+    sops: bool,
+) -> Result<Walk, ConfigError> {
     let (event, span) = item.map_err(|_| refuse(file, rules.invalid_text.to_owned()))?;
     let tracked = track_root(walk, &event, rules.list_key);
+    let opens_empty = sops && is_empty_flow_open(&event, &span, text);
     let started = Walk {
+        empty_flow_from: opens_empty.then(|| span.end.index()),
         entries: tracked.entries.saturating_add(usize::from(
             tracked.in_list && tracked.depth == ENTRY_PARENT_DEPTH && is_node_start(&event),
         )),
         ..tracked
     };
-    match (feature_reason(&event, &span, text, rules.allow_flow), &event) {
+    let refused_for = if empty_flow_broken(walk, &event, &span) {
+        Some(FLOW_REFUSED)
+    } else {
+        feature_reason_with(&event, &span, text, rules.allow_flow, sops)
+    };
+    match (refused_for, &event) {
         (Some(reason), _) => Err(refuse(file, feature_refusal(started, reason, span.start.line(), rules))),
         (None, Event::SequenceStart(..) | Event::MappingStart(..)) => Ok(Walk {
             depth: started.depth.saturating_add(1),
@@ -193,7 +232,18 @@ pub fn walk_step(walk: Walk, item: Result<(Event<'_>, Span), ScanError>, text: &
 
 /// Refuses every YAML tag, anchor, alias, merge key, block scalar and double-quoted escape (and flow collections unless admitted) before any typed pass.
 pub fn refuse_features(text: &str, file: &str, rules: Rules<'_>) -> Result<(), ConfigError> {
+    refuse_features_with(text, file, rules, false)
+}
+
+
+/// `refuse_features` for a SOPS file: block scalars are data and `[]` is an empty list; tags, anchors, aliases, merge keys, escapes and other flow stay refused.
+pub fn refuse_features_sops(text: &str, file: &str, rules: Rules<'_>) -> Result<(), ConfigError> {
+    refuse_features_with(text, file, rules, true)
+}
+
+
+pub fn refuse_features_with(text: &str, file: &str, rules: Rules<'_>, sops: bool) -> Result<(), ConfigError> {
     Parser::new_from_str(text)
-        .try_fold(START, |walk, item| walk_step(walk, item, text, file, rules))
+        .try_fold(START, |walk, item| walk_step_with(walk, item, text, file, rules, sops))
         .map(drop)
 }

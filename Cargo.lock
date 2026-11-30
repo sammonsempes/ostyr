@@ -1587,6 +1587,7 @@ dependencies = [
  "notify-debouncer-full",
  "rustix 1.1.6",
  "schemars 1.2.3",
+ "secrecy",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -1599,6 +1600,7 @@ dependencies = [
  "time",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

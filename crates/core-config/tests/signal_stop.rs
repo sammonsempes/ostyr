@@ -13,7 +13,7 @@ mod wait;
 
 use core_config::signal::{close_and_join, join_bounded, reload_in_flight, reload_on_signals, stop_signals, SignalGuard};
 use gate::{gated_audit, Gate, HANG_GUARD};
-use signal_hook::consts::SIGHUP;
+use signal_hook::consts::{SIGALRM, SIGIO, SIGPROF, SIGUSR1, SIGUSR2, SIGVTALRM, SIGWINCH};
 use signal_hook::iterator::Signals;
 use signal_hook::low_level::raise;
 use std::io;
@@ -55,9 +55,9 @@ fn stop_waits_for_a_reload_in_flight_to_finish_its_audit() -> TestResult {
         audited,
     } = gated_audit();
     let engine = Arc::new(engine_for(&path, audit, Vec::new())?);
-    let guard = reload_on_signals(Arc::clone(&engine), &[SIGHUP])?;
+    let guard = reload_on_signals(Arc::clone(&engine), &[SIGUSR1])?;
     replace_file(&path, &module_text("90d"))?;
-    raise(SIGHUP)?;
+    raise(SIGUSR1)?;
     entered.recv_timeout(HANG_GUARD)?;
     let stopped = Arc::new(AtomicBool::new(false));
     let stopped_flag = Arc::clone(&stopped);
@@ -101,7 +101,7 @@ fn dropping_the_guard_joins_the_thread() -> TestResult {
     replace_file(&path, &module_text("30d"))?;
     let (audit, recorded) = recording_audit();
     let engine = Arc::new(engine_for(&path, audit, Vec::new())?);
-    let guard = reload_on_signals(engine, &[SIGHUP])?;
+    let guard = reload_on_signals(engine, &[SIGUSR2])?;
     drop(guard);
     assert!(entries(&recorded)?.is_empty());
     Ok(())
@@ -120,9 +120,9 @@ fn dropping_the_guard_gives_up_on_a_reload_that_never_ends() -> TestResult {
         ..
     } = gated_audit();
     let engine = Arc::new(engine_for(&path, audit, Vec::new())?);
-    let guard = reload_on_signals(engine, &[SIGHUP])?;
+    let guard = reload_on_signals(engine, &[SIGALRM])?;
     replace_file(&path, &module_text("90d"))?;
-    raise(SIGHUP)?;
+    raise(SIGALRM)?;
     entered.recv_timeout(HANG_GUARD)?;
     drop(guard);
     release_sender.send(())?;
@@ -132,7 +132,7 @@ fn dropping_the_guard_gives_up_on_a_reload_that_never_ends() -> TestResult {
 
 #[test]
 fn a_guard_without_a_thread_stops_and_drops() -> TestResult {
-    let stream = Signals::new([SIGHUP])?;
+    let stream = Signals::new([SIGVTALRM])?;
     let handle = stream.handle();
     let guard = SignalGuard {
         handle,
@@ -141,7 +141,7 @@ fn a_guard_without_a_thread_stops_and_drops() -> TestResult {
         drop_join_polls: 0,
     };
     assert!(stop_signals(guard));
-    let other = Signals::new([SIGHUP])?.handle();
+    let other = Signals::new([SIGVTALRM])?.handle();
     drop(SignalGuard {
         handle: other,
         thread: None,
@@ -169,10 +169,10 @@ fn dropping_the_guard_waits_for_a_reload_released_once_the_stream_is_closed() ->
         audited,
     } = gated_audit();
     let engine = Arc::new(engine_for(&path, audit, Vec::new())?);
-    let mut guard = reload_on_signals(engine, &[SIGHUP])?;
+    let mut guard = reload_on_signals(engine, &[SIGPROF])?;
     guard.drop_join_polls = HANG_POLLS;
     replace_file(&path, &module_text("90d"))?;
-    raise(SIGHUP)?;
+    raise(SIGPROF)?;
     entered.recv_timeout(HANG_GUARD)?;
     let releaser = release_once_closed(guard.handle.clone(), release_sender);
     drop(guard);
@@ -194,9 +194,9 @@ fn close_and_join_with_a_hang_guard_bound_waits_for_the_reload() -> TestResult {
         audited,
     } = gated_audit();
     let engine = Arc::new(engine_for(&path, audit, Vec::new())?);
-    let mut guard = reload_on_signals(engine, &[SIGHUP])?;
+    let mut guard = reload_on_signals(engine, &[SIGIO])?;
     replace_file(&path, &module_text("90d"))?;
-    raise(SIGHUP)?;
+    raise(SIGIO)?;
     entered.recv_timeout(HANG_GUARD)?;
     let releaser = release_once_closed(guard.handle.clone(), release_sender);
     assert!(close_and_join(&mut guard, HANG_POLLS, HANG_INTERVAL));
@@ -218,10 +218,10 @@ fn the_in_flight_flag_is_set_only_while_a_reload_runs() -> TestResult {
         ..
     } = gated_audit();
     let engine = Arc::new(engine_for(&path, audit, Vec::new())?);
-    let guard = reload_on_signals(engine, &[SIGHUP])?;
+    let guard = reload_on_signals(engine, &[SIGWINCH])?;
     assert!(!reload_in_flight(&guard));
     replace_file(&path, &module_text("90d"))?;
-    raise(SIGHUP)?;
+    raise(SIGWINCH)?;
     entered.recv_timeout(HANG_GUARD)?;
     assert!(reload_in_flight(&guard));
     release_sender.send(())?;

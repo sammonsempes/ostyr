@@ -13,9 +13,19 @@ pub mod reload;
 pub mod reload_cli;
 pub mod schema;
 pub mod secret;
+#[cfg(target_os = "linux")]
+pub mod secret_check;
 pub mod secret_file;
 #[cfg(unix)]
 pub mod signal;
+#[cfg(target_os = "linux")]
+pub mod sops;
+#[cfg(target_os = "linux")]
+pub mod sops_document;
+#[cfg(target_os = "linux")]
+pub mod sops_file;
+#[cfg(target_os = "linux")]
+pub mod sops_run;
 pub mod strict;
 #[cfg(unix)]
 pub mod trusted_dir;

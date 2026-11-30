@@ -67,6 +67,17 @@ pub fn reload_in_flight(guard: &SignalGuard) -> bool {
 }
 
 
+/// A guard that only closes its stream: it has no reload thread, so dropping it joins nothing.
+pub fn stream_only_guard(handle: Handle) -> SignalGuard {
+    SignalGuard {
+        handle,
+        thread: None,
+        in_flight: Arc::default(),
+        drop_join_polls: DROP_JOIN_POLLS,
+    }
+}
+
+
 /// Waits for the thread at most `max_polls` intervals; true when it ended cleanly.
 pub fn join_bounded(thread: JoinHandle<()>, max_polls: u32, interval: Duration) -> bool {
     let finished = (0..max_polls).any(|_| {
