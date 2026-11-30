@@ -2,6 +2,8 @@ mod build;
 mod console;
 mod deadline;
 mod descriptor;
+mod isolation_plan;
+mod isolation_status;
 mod job_command;
 #[cfg(windows)]
 mod job_spawn;
