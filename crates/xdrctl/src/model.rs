@@ -34,6 +34,7 @@ pub struct Cli {
 pub enum Command {
     /// Logs in; the password is read from the first line of standard input.
     Login {
+        /// The account name, percent-encoded as `whoami` prints it (a plain name needs no encoding).
         #[arg(long)]
         username: String,
         #[arg(long)]
@@ -133,7 +134,10 @@ pub enum ComplianceCommand {
         cursor: Option<String>,
     },
     /// Shows the control results of one asset.
-    Show { asset: String },
+    Show {
+        /// The asset as printed (percent-encoded).
+        asset: String,
+    },
 }
 
 
@@ -161,6 +165,7 @@ pub enum DhcpCommand {
 pub enum PostureCommand {
     /// Reads one account's stored cloud posture findings, highest severity first.
     Findings {
+        /// The account as printed (percent-encoded).
         account: String,
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=500))]
         limit: Option<u32>,
@@ -477,7 +482,10 @@ pub enum VulnsCommand {
         cursor: Option<String>,
     },
     /// Shows the findings of one asset.
-    Show { asset: String },
+    Show {
+        /// The asset as printed (percent-encoded).
+        asset: String,
+    },
 }
 
 
@@ -547,10 +555,11 @@ pub enum AlertsCommand {
     List {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
         limit: Option<u32>,
+        /// The cursor as the previous page printed it, percent-encoded.
         #[arg(long)]
         cursor: Option<String>,
     },
-    /// Shows one alert by id.
+    /// Shows one alert by its hexadecimal id.
     Show { id: String },
     /// Lists the deduplicated alert groups of the tenant.
     Groups,
@@ -563,10 +572,11 @@ pub enum AssetsCommand {
     List {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
         limit: Option<u32>,
+        /// The cursor as the previous page printed it, percent-encoded.
         #[arg(long)]
         cursor: Option<String>,
     },
-    /// Shows one asset by id.
+    /// Shows one asset by id, as printed (percent-encoded).
     Show { id: String },
 }
 
@@ -591,6 +601,7 @@ pub enum RiskCommand {
     Show {
         #[arg(value_enum)]
         kind: RiskKind,
+        /// The entity id as printed (percent-encoded).
         id: String,
     },
 }
@@ -689,6 +700,7 @@ pub enum CasesCommand {
     List {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
         limit: Option<u32>,
+        /// The cursor as the previous page printed it, percent-encoded.
         #[arg(long)]
         cursor: Option<String>,
     },

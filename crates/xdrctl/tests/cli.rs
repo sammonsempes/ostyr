@@ -1,6 +1,7 @@
 mod compliance_dhcp_posture;
 mod groups;
 mod oncall_certs;
+mod paste;
 mod reports;
 mod support;
 mod transport_text;
@@ -359,7 +360,11 @@ fn server_address_rules() -> TestResult {
         token: String::new(),
     };
     assert_eq!(server_address(&context(None), Some(&stored))?, "https://stored");
-    assert_eq!(server_address(&context(Some("https://given")), Some(&stored))?, "https://given");
+    assert!(matches!(
+        server_address(&context(Some("https://given")), Some(&stored)),
+        Err(CliError::OtherServerSession)
+    ));
+    assert_eq!(server_address(&context(Some("https://stored/")), Some(&stored))?, "https://stored");
     Ok(())
 }
 
@@ -882,7 +887,7 @@ fn list_prints_a_table_and_the_cursor() -> TestResult {
     )?;
     assert_eq!(first.code, SUCCESS);
     assert!(first.out.contains("0123456789ab\thigh\tBrute force\tsrv1\t-\t2026-11-10T10:00:00Z"));
-    assert!(first.out.ends_with("next cursor: abc_-=\n"));
+    assert!(first.out.ends_with("next cursor: abc_-%3D\n"));
     assert_eq!(
         seen.borrow().first().map(String::as_str),
         Some("https://example.test/alerts?limit=5&cursor=c1 Some(\"tok\")")
@@ -1129,7 +1134,7 @@ fn cases_list_paths_and_text() -> TestResult {
     )?;
     assert_eq!(first.code, SUCCESS);
     assert!(first.out.contains("INC-2026-000\thigh\tin_progress\tPhish\t-\t-\n"));
-    assert!(first.out.ends_with("next cursor: abc_-=\n"));
+    assert!(first.out.ends_with("next cursor: abc_-%3D\n"));
     let last = invoke(
         &offline_args(dir.path(), &["cases", "list"]),
         "",
@@ -1320,7 +1325,7 @@ const ASSET_PATHS: [(&str, &str); 7] = [
     ("..", "%2E%2E"),
     (".", "%2E"),
     ("x?tenant=b", "x%3Ftenant%3Db"),
-    ("%41", "%2541"),
+    ("%2541", "%2541"),
     ("é", "%C3%A9"),
     ("\u{3164}", "%E3%85%A4"),
 ];
@@ -1423,7 +1428,7 @@ fn assets_list_paths_and_text() -> TestResult {
     )?;
     assert_eq!(first.code, SUCCESS);
     assert!(first.out.starts_with("id\tkind\tlifecycle\tversion\tkeys\tattributes\topen conflicts\n"));
-    assert!(first.out.contains("a/b\thost\tactive\t4\t2\t3\t1\n"));
+    assert!(first.out.contains("a%2Fb\thost\tactive\t4\t2\t3\t1\n"));
     assert!(first.out.ends_with("next cursor: YS9i\n"));
     let last = invoke(
         &offline_args(dir.path(), &["assets", "list"]),
@@ -1504,9 +1509,9 @@ fn assets_bidi_ids_print_differently_and_json_keeps_them() -> TestResult {
             .out)
         })
         .collect::<Result<_, _>>()?;
-    assert!(shown.first().is_some_and(|text| text.contains("id: serial_number:\\u{5d0}12\n")));
-    assert!(shown.get(1).is_some_and(|text| text.contains("id: serial_number:12\\u{5d0}\n")));
-    assert!(shown.get(ARABIC_INDEX).is_some_and(|text| text.contains("id: n\\u{627}\\u{661}\n")));
+    assert!(shown.first().is_some_and(|text| text.contains("id: serial_number%3A%D7%9012\n")));
+    assert!(shown.get(1).is_some_and(|text| text.contains("id: serial_number%3A12%D7%90\n")));
+    assert!(shown.get(ARABIC_INDEX).is_some_and(|text| text.contains("id: n%D8%A7%D9%A1\n")));
     assert_ne!(shown.first(), shown.get(1));
     let json = invoke(
         &offline_args(dir.path(), &["--output", "json", "assets", "show", "x"]),
@@ -1522,7 +1527,7 @@ fn assets_bidi_ids_print_differently_and_json_keeps_them() -> TestResult {
             .into_boxed_str(),
     );
     let listed = invoke(&offline_args(dir.path(), &["assets", "list"]), "", &alerts_stub(&seen, STATUS_OK, page))?;
-    assert!(listed.out.contains("s:\\u{5d0}1\tk\tl\t"));
+    assert!(listed.out.contains("s%3A%D7%901\tk\tl\t"));
     Ok(())
 }
 
@@ -1650,11 +1655,11 @@ fn assets_against_the_live_api() -> TestResult {
     assert_eq!(login.code, SUCCESS);
     let listed = invoke(&live_args(&live, &["assets", "list", "--limit", "1"]), "", &send_request)?;
     assert_eq!(listed.code, SUCCESS);
-    assert!(listed.out.contains("a/b\thost\tactive\t1\t1\t1\t0\n"));
+    assert!(listed.out.contains("a%2Fb\thost\tactive\t1\t1\t1\t0\n"));
     assert!(listed.out.contains("next cursor: YS9i\n"));
     let second = invoke(&live_args(&live, &["assets", "list", "--cursor", "YS9i"]), "", &send_request)?;
     assert_eq!(second.code, SUCCESS);
-    for (id, key) in [("a/b", "a/b"), ("x?tenant=b", "x?tenant=b"), ("%41", "%41"), ("..", "..")] {
+    for (id, key) in [("a/b", "a%2Fb"), ("x?tenant=b", "x%3Ftenant%3Db"), ("%2541", "%2541"), ("..", "..")] {
         let shown = invoke(&live_args(&live, &["assets", "show", "--", id]), "", &send_request)?;
         assert_eq!(shown.code, SUCCESS);
         assert!(shown.out.contains(&format!("key: serial_number = {key}\n")));
@@ -1760,6 +1765,7 @@ fn whoami_text_escapes_hidden_characters_and_backslashes() -> TestResult {
     let text = invoke(&offline_args(dir.path(), &["whoami"]), "", &alerts_stub(&seen, STATUS_OK, body))?;
     HIDDEN_RAW.iter().for_each(|raw| assert!(!text.out.contains(*raw)));
     assert!(!text.out.contains('\u{1b}'));
+    assert!(text.out.starts_with("a%1B%5B2J%E2%80%AE"), "{}", text.out);
     assert!(text.out.contains("\\\\u{202e}"));
     assert!(text.out.contains("a\\u{1b}[2J\\u{202e}\\u{61c}"));
     let json = invoke(

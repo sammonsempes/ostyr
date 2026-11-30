@@ -1,9 +1,10 @@
 use crate::alerts::{map_status, printable};
-use crate::assets::{id_printable, id_segment, valid_asset_id, ID_ENCODE_SET};
+use crate::assets::{id_segment, valid_asset_id, ID_ENCODE_SET};
 use crate::commands::{bad_reply, call_with_session, FIRST_SUCCESS};
 use crate::error::CliError;
 use crate::model::{Context, FindingView, FindingsAssetReply, FindingsListReply, HttpMethod, Report};
-use percent_encoding::{percent_decode_str, utf8_percent_encode};
+use crate::paste::{paste_decode, paste_form, paste_if, UNUSABLE_ID};
+use percent_encoding::utf8_percent_encode;
 
 
 pub const CURSOR_SEPARATOR: char = ' ';
@@ -24,10 +25,10 @@ pub const CVSS_PRECISION: usize = 1;
 pub const EPSS_PRECISION: usize = 4;
 
 
-pub const HEX_DIGITS_PER_ESCAPE: usize = 2;
+pub const CURSOR_PUNCTUATION: &str = "._%-";
 
 
-pub const CURSOR_PUNCTUATION: &str = "._~%-";
+pub const ASSET_ID_NAME: &str = "asset id";
 
 
 pub const NONE_MARK: &str = "-";
@@ -87,7 +88,7 @@ pub fn fixed(value: f64, precision: usize) -> String {
 
 pub fn finding_row(finding: &FindingView) -> String {
     [
-        id_printable(&finding.asset),
+        paste_if(&finding.asset, valid_asset_id, UNUSABLE_ID),
         printable(&finding.ecosystem),
         printable(&finding.package),
         printable(&finding.record_id),
@@ -109,36 +110,23 @@ pub fn skipped_line(skipped: usize) -> Option<String> {
 }
 
 
-/// The shell-inert text form of a cursor: unreserved characters stay, every other byte is `%XX`, so no shell reads it as more than one word.
-pub fn cursor_text(cursor: &str) -> String {
-    utf8_percent_encode(cursor, ID_ENCODE_SET).to_string()
-}
-
-
 /// The footer line for a server cursor: its text form when `usable` accepts it, else a fixed "unusable" line that never carries the cursor.
 pub fn next_cursor_line(cursor: &str, usable: fn(&str) -> bool) -> String {
     if usable(cursor) {
-        format!("next cursor: {}", cursor_text(cursor))
+        format!("next cursor: {}", paste_form(cursor))
     } else {
         UNUSABLE_CURSOR_LINE.to_owned()
     }
 }
 
 
-/// Decodes the text form: only `[A-Za-z0-9._~%-]` with every `%` followed by two hex digits; the result is the store's cursor.
+/// Decodes the text form: only `[A-Za-z0-9._%-]` with every `%` followed by two hex digits; the result is the store's cursor.
 pub fn decode_cursor(text: &str) -> Result<String, CliError> {
     let alphabet_ok = text
         .chars()
         .all(|found| found.is_ascii_alphanumeric() || CURSOR_PUNCTUATION.contains(found));
-    let escapes_ok = text
-        .split('%')
-        .skip(1)
-        .all(|part| part.chars().take(HEX_DIGITS_PER_ESCAPE).filter(char::is_ascii_hexdigit).count() == HEX_DIGITS_PER_ESCAPE);
-    if alphabet_ok && escapes_ok {
-        percent_decode_str(text)
-            .decode_utf8()
-            .map(|decoded| decoded.into_owned())
-            .map_err(|_| CliError::InvalidArgument("cursor"))
+    if alphabet_ok {
+        paste_decode(text, "cursor")
     } else {
         Err(CliError::InvalidArgument("cursor"))
     }
@@ -182,8 +170,9 @@ pub fn vulns_list(ctx: &Context, limit: Option<u32>, cursor: Option<&str>) -> Re
 
 
 pub fn vulns_show(ctx: &Context, asset: &str) -> Result<Report, CliError> {
-    if valid_asset_id(asset) {
-        let path = format!("/vulnerabilities/assets/{}", id_segment(asset));
+    let decoded = paste_decode(asset, ASSET_ID_NAME)?;
+    if valid_asset_id(&decoded) {
+        let path = format!("/vulnerabilities/assets/{}", id_segment(&decoded));
         let body = call_with_session(ctx, HttpMethod::Get, &path).map_err(map_status)?;
         let reply: FindingsAssetReply = serde_json::from_str(&body).map_err(bad_reply(FIRST_SUCCESS))?;
         Ok(Report {
@@ -191,6 +180,6 @@ pub fn vulns_show(ctx: &Context, asset: &str) -> Result<Report, CliError> {
             json: serde_json::from_str(&body)?,
         })
     } else {
-        Err(CliError::InvalidArgument("asset id"))
+        Err(CliError::InvalidArgument(ASSET_ID_NAME))
     }
 }

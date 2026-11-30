@@ -15,6 +15,9 @@ const STATUS_UNPROCESSABLE: u16 = 422;
 const FINGERPRINT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 
+const HOSTILE_PERCENT: &str = "a%1B%07%E2%80%AE%E3%85%A4b";
+
+
 const HOSTILE_ESCAPED: &str = "a\\u{1b}\\u{7}\\u{202e}\\u{3164}b";
 
 
@@ -145,7 +148,7 @@ fn certs_list_show_text_json_and_paths() -> TestResult {
     )?;
     assert_eq!(listed.code, SUCCESS);
     assert!(listed.out.contains(&format!(
-        "{FINGERPRINT}\tCN=a\tCN=ca\ta.test,b.test\t2026-01-01T00:00:00Z\t2027-01-01T00:00:00Z\trsa 2048\tfalse\tok"
+        "{FINGERPRINT}\tCN%3Da\tCN%3Dca\ta.test,b.test\t2026-01-01T00:00:00Z\t2027-01-01T00:00:00Z\trsa 2048\tfalse\tok"
     )));
     assert!(listed.out.contains("skipped: 1 stored certificates the server could not show"));
     assert!(listed.out.contains(&format!("next cursor: 1%3A{FINGERPRINT}")));
@@ -159,7 +162,7 @@ fn certs_list_show_text_json_and_paths() -> TestResult {
                  \"sightings_truncated\":true}";
     let detail = detail_of(&cert, tail);
     let (shown_cert, urls_show) = run(&["certs", "show", FINGERPRINT], STATUS_OK, detail)?;
-    assert!(shown_cert.out.contains("subject: CN=a\nissuer: CN=ca\ndns names: a.test,b.test\n"));
+    assert!(shown_cert.out.contains("subject: CN%3Da\nissuer: CN%3Dca\ndns names: a.test,b.test\n"));
     assert!(shown_cert.out.contains("key: rsa 2048\nself signed: false"));
     assert!(shown_cert.out.contains("sighting: tls\thost1\t2026-03-01T00:00:00Z"));
     assert!(shown_cert.out.contains("skipped: 1 stored sightings the server could not show"));
@@ -203,16 +206,16 @@ fn hostile_text_is_escaped_in_both_outputs() -> TestResult {
     let alert_list = static_text(format!("{{\"items\":[{alert}],\"skipped\":0}}"));
     let cert_list = static_text(format!("{{\"items\":[{cert}],\"skipped\":0,\"next_cursor\":null}}"));
     let cert_detail = detail_of(&cert, SIGHTINGS_NONE);
-    let cases: [(&[&str], &'static str); CASE_COUNT] = [
-        (&["oncall", "list"], alert_list),
-        (&["oncall", "show", "5"], alert),
-        (&["certs", "list"], cert_list),
-        (&["certs", "show", FINGERPRINT], cert_detail),
+    let cases: [(&[&str], &'static str, &str); CASE_COUNT] = [
+        (&["oncall", "list"], alert_list, HOSTILE_ESCAPED),
+        (&["oncall", "show", "5"], alert, HOSTILE_ESCAPED),
+        (&["certs", "list"], cert_list, HOSTILE_PERCENT),
+        (&["certs", "show", FINGERPRINT], cert_detail, HOSTILE_PERCENT),
     ];
-    for (words, body) in cases {
+    for (words, body, expected) in cases {
         let (text, _) = run(words, STATUS_OK, body)?;
         assert!(!text.out.contains(['\u{1b}', '\u{7}', '\u{202e}', '\u{3164}']));
-        assert!(text.out.contains(HOSTILE_ESCAPED));
+        assert!(text.out.contains(expected));
         let mut json_words = vec!["--output", "json"];
         json_words.extend(words.iter());
         let (json_out, _) = run(&json_words, STATUS_OK, body)?;

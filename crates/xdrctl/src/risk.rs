@@ -1,9 +1,10 @@
 use crate::alerts::{is_hidden, map_status, printable};
-use crate::assets::{id_printable, id_segment};
+use crate::assets::id_segment;
 use crate::cases::format_time;
 use crate::commands::{bad_reply, call_with_session, FIRST_SUCCESS};
 use crate::error::CliError;
 use crate::model::{Context, HttpMethod, Report, RiskEntityRow, RiskKind, RiskListReply, RiskShowReply, RiskTruncatedView};
+use crate::paste::{paste_decode, paste_if, UNUSABLE_ID};
 
 
 pub const RISK_ID_MAX_CHARS: usize = 256;
@@ -16,6 +17,19 @@ pub fn kind_word(kind: RiskKind) -> &'static str {
     match kind {
         RiskKind::Host => "host",
         RiskKind::User => "user",
+    }
+}
+
+
+pub const UNUSABLE_KIND: &str = "%%unusable-kind";
+
+
+/// The entity kind as the server sent it when it is one of the two words `risk show` takes back, else a fixed marker.
+pub fn kind_text(kind: &str) -> String {
+    if [kind_word(RiskKind::Host), kind_word(RiskKind::User)].contains(&kind) {
+        kind.to_owned()
+    } else {
+        UNUSABLE_KIND.to_owned()
     }
 }
 
@@ -54,8 +68,8 @@ pub fn list_path(limit: Option<u32>, kind: Option<RiskKind>) -> String {
 
 pub fn entity_row(entity: &RiskEntityRow) -> String {
     [
-        printable(&entity.kind),
-        id_printable(&entity.id),
+        kind_text(&entity.kind),
+        paste_if(&entity.id, valid_risk_id, UNUSABLE_ID),
         entity.value.to_string(),
         entity.contributions_used.to_string(),
         entity.contributions_dropped.to_string(),
@@ -108,8 +122,8 @@ pub fn list_text(reply: &RiskListReply, limit: Option<u32>) -> String {
 pub fn show_text(reply: &RiskShowReply) -> String {
     let entity = &reply.entity;
     [
-        format!("kind: {}", printable(&entity.kind)),
-        format!("id: {}", id_printable(&entity.id)),
+        format!("kind: {}", kind_text(&entity.kind)),
+        format!("id: {}", paste_if(&entity.id, valid_risk_id, UNUSABLE_ID)),
         format!("value: {}", entity.value),
         format!("contributions used: {}", entity.contributions_used),
         format!("contributions dropped: {}", entity.contributions_dropped),
@@ -133,8 +147,9 @@ pub fn risk_list(ctx: &Context, limit: Option<u32>, kind: Option<RiskKind>) -> R
 
 
 pub fn risk_show(ctx: &Context, kind: RiskKind, id: &str) -> Result<Report, CliError> {
-    if valid_risk_id(id) {
-        let path = format!("/risk/entities/{}/{}", kind_word(kind), id_segment(id));
+    let decoded = paste_decode(id, "risk id")?;
+    if valid_risk_id(&decoded) {
+        let path = format!("/risk/entities/{}/{}", kind_word(kind), id_segment(&decoded));
         let body = call_with_session(ctx, HttpMethod::Get, &path).map_err(map_risk_status)?;
         let reply: RiskShowReply = serde_json::from_str(&body).map_err(bad_reply(FIRST_SUCCESS))?;
         Ok(Report {
