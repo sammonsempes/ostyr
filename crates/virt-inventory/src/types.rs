@@ -1,5 +1,6 @@
-use crate::error::RoundError;
+use crate::error::{FetchError, RoundError};
 use crate::model::{Context, RoundReport};
+use crate::vsphere_fetch::Session;
 use notify::RecommendedWatcher;
 use notify_debouncer_full::{Debouncer, RecommendedCache};
 use std::future::Future;
@@ -23,6 +24,9 @@ pub type WaitFuture = Pin<Box<dyn Future<Output = ()>>>;
 
 
 pub type WaitFn = fn(Duration) -> WaitFuture;
+
+
+pub type CheckFn = fn(&Session) -> Result<(), FetchError>;
 
 
 pub type FileWatcher = Debouncer<RecommendedWatcher, RecommendedCache>;

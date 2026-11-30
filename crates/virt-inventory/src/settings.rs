@@ -56,17 +56,28 @@ pub fn check_url(value: &str) -> Result<(), FetchError> {
 
 
 /// The URL, the scope, the deadline and the byte cap are checked before any file is opened.
-pub fn validate_settings(settings: &FetchSettings) -> Result<(), FetchError> {
-    check_url(&settings.api_url)?;
-    tenant_scope(&settings.tenant).map_err(InventoryError::Tenant)?;
-    tenant_scope(&settings.cluster).map_err(InventoryError::Cluster)?;
-    if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&settings.timeout_ms) {
+pub fn validate_common(api_url: &str, tenant: &str, cluster: &str, timeout_ms: u64, limits: &Limits) -> Result<(), FetchError> {
+    check_url(api_url)?;
+    tenant_scope(tenant).map_err(InventoryError::Tenant)?;
+    tenant_scope(cluster).map_err(InventoryError::Cluster)?;
+    if !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&timeout_ms) {
         Err(FetchError::Timeout)
-    } else if !(1..=MAX_BYTES_CAP).contains(&settings.limits.max_bytes) {
+    } else if !(1..=MAX_BYTES_CAP).contains(&limits.max_bytes) {
         Err(FetchError::MaxBytes)
     } else {
         Ok(())
     }
+}
+
+
+pub fn validate_settings(settings: &FetchSettings) -> Result<(), FetchError> {
+    validate_common(
+        &settings.api_url,
+        &settings.tenant,
+        &settings.cluster,
+        settings.timeout_ms,
+        &settings.limits,
+    )
 }
 
 
