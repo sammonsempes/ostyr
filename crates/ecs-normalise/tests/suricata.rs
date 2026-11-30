@@ -607,6 +607,7 @@ const INVISIBLE: &[char] = &[
     '\u{13445}',
     '\u{13446}',
     '\u{1D159}',
+    '\u{16FE4}',
 ];
 
 
@@ -735,5 +736,26 @@ fn a_stored_flag_and_a_huge_opnum_are_kept_as_text() -> TestResult {
     assert_eq!(text(&opnum, "/labels/suricata_bad_dcerpc_opnum"), Some(BIG_NUMBER));
     let good = one(r#""event_type":"dcerpc","dcerpc":{"req":{"opnum":15}}"#)?;
     assert_eq!(text(&good, "/labels/suricata_dcerpc_opnum"), Some("15"));
+    Ok(())
+}
+
+
+const SCALAR_VALUE_COUNT: usize = 1_112_064;
+
+
+#[test]
+fn is_unsafe_equals_the_shared_predicate_for_every_scalar() -> TestResult {
+    let scalars = || (0..=char::MAX as u32).filter_map(char::from_u32);
+    let mismatch = scalars().find(|found| is_unsafe(*found) != visible_text::is_invisible(*found));
+    assert_eq!(mismatch, None);
+    assert_eq!(scalars().count(), SCALAR_VALUE_COUNT);
+    Ok(())
+}
+
+
+#[test]
+fn identity_cleaning_replaces_every_wide_space_and_keeps_the_ascii_one_inside() -> TestResult {
+    assert_eq!(clean_identity("a\u{3000}b c"), "a\u{FFFD}b c");
+    assert_eq!(clean_identity("a\u{16FE4}b"), "a\u{FFFD}b");
     Ok(())
 }

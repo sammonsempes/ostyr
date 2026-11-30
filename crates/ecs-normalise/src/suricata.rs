@@ -16,7 +16,6 @@ use serde_json::{from_str, Value};
 use std::net::IpAddr;
 use time::OffsetDateTime;
 use tracing::warn;
-use unicode_general_category::{get_general_category, GeneralCategory};
 
 
 pub const MODULE: &str = "suricata";
@@ -158,33 +157,9 @@ pub fn cut_text(text: &str, max: usize) -> String {
 }
 
 
-/// Invisible or spoofable characters: general categories Cc, Cf, Co, Cn, Zl, Zp, the fillers and the variation selectors.
+/// Invisible or spoofable characters: the shared `visible_text` rule.
 pub fn is_unsafe(found: char) -> bool {
-    matches!(
-        get_general_category(found),
-        GeneralCategory::Control
-            | GeneralCategory::Format
-            | GeneralCategory::PrivateUse
-            | GeneralCategory::Unassigned
-            | GeneralCategory::LineSeparator
-            | GeneralCategory::ParagraphSeparator
-    ) || matches!(
-        found,
-        '\u{034F}'
-            | '\u{115F}'
-            | '\u{1160}'
-            | '\u{17B4}'
-            | '\u{17B5}'
-            | '\u{2800}'
-            | '\u{180B}'..='\u{180D}'
-            | '\u{180F}'
-            | '\u{3164}'
-            | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FFA0}'
-            | '\u{13441}'..='\u{13446}'
-            | '\u{1D159}'
-            | '\u{E0100}'..='\u{E01EF}'
-    )
+    visible_text::is_invisible(found)
 }
 
 
@@ -199,13 +174,7 @@ pub fn clean(text: &str) -> String {
 pub fn clean_identity(text: &str) -> String {
     let swapped: String = text
         .chars()
-        .map(|found| {
-            if !found.is_ascii() && get_general_category(found) == GeneralCategory::SpaceSeparator {
-                REPLACEMENT
-            } else {
-                found
-            }
-        })
+        .map(|found| if visible_text::is_wide_space(found) { REPLACEMENT } else { found })
         .collect();
     let kept = swapped.trim_end_matches(|found: char| found.is_ascii_whitespace());
     let trailing = swapped.chars().count() - kept.chars().count();
