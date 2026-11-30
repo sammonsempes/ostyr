@@ -65,6 +65,18 @@ const OK: &str = "200 OK";
 const SERVER_ERROR: &str = "500 Internal Server Error";
 
 
+const VIEW_DENIED: &str = "403 Forbidden\r\nX-ClickHouse-Exception-Code: 497";
+
+
+const VIEW_NOT_FOUND: &str = "404 Not Found\r\nX-ClickHouse-Exception-Code: 60";
+
+
+const VIEW_PARSE: &str = "400 Bad Request\r\nX-ClickHouse-Exception-Code: 6";
+
+
+const NESTED_CREDENTIALS: &str = "403 Forbidden\r\nX-ClickHouse-Exception-Code: 516";
+
+
 const PROTOBUF: &str = "application/x-protobuf";
 
 
@@ -96,6 +108,9 @@ const POOL_SIZE: u32 = 16;
 
 
 const STORED_ROWS: u64 = 3;
+
+
+const UNKNOWN_ROWS: u64 = 2;
 
 
 const CORE_CEILING: usize = 41_943_040;
@@ -366,6 +381,7 @@ async fn a_valid_token_stores_under_the_process_tenant_and_leaves_one_export_rec
     let audit = fs::read_to_string(site.dir_path.join("audit.log"))?;
     assert_eq!(audit.matches("metrics.export").count(), 1, "{audit}");
     assert!(audit.contains(SENDER) && audit.contains("\"stored\":\"2\""), "{audit}");
+    assert!(audit.contains("\"unknown\":\"0\""), "{audit}");
     assert!(
         !audit.contains(TOKEN) && !audit.contains(&digest_of(TOKEN)) && !audit.contains(PASSWORD),
         "{audit}"
@@ -417,6 +433,45 @@ async fn json_and_a_content_encoding_are_415() -> TestResult {
     assert_eq!(gzip.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     assert!(untouched(&site.stub.listener)?);
     Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_grant_failure_is_503_and_the_record_names_the_unknown_rows() -> TestResult {
+    let site = site(vec![VIEW_DENIED], false)?;
+    let response = export(&site, TOKEN, gauges(1)).await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let audit = fs::read_to_string(site.dir_path.join("audit.log"))?;
+    assert!(audit.contains("\"unknown\":\"1\"") && audit.contains("\"stored\":\"0\""), "{audit}");
+    finished(site.stub)
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_4xx_after_the_send_is_a_500_and_the_record_names_the_unknown_and_rejected_rows() -> TestResult {
+    for status in [VIEW_NOT_FOUND, VIEW_PARSE] {
+        let site = site(vec![status], false)?;
+        let response = export(&site, TOKEN, gauges(TWO)).await?;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let audit = fs::read_to_string(site.dir_path.join("audit.log"))?;
+        assert!(
+            audit.contains("\"unknown\":\"1\"") && audit.contains("\"rejected\":\"1\"") && audit.contains("\"stored\":\"0\""),
+            "{audit}"
+        );
+        finished(site.stub)?;
+    }
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_credential_failure_code_is_503_too_and_the_record_names_the_unknown_rows() -> TestResult {
+    let site = site(vec![NESTED_CREDENTIALS], false)?;
+    let response = export(&site, TOKEN, gauges(1)).await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let audit = fs::read_to_string(site.dir_path.join("audit.log"))?;
+    assert!(audit.contains("\"unknown\":\"1\"") && audit.contains("\"stored\":\"0\""), "{audit}");
+    finished(site.stub)
 }
 
 
@@ -639,11 +694,13 @@ async fn the_helpers_are_exact() -> TestResult {
         counts: Counts {
             stored: STORED_ROWS,
             rejected: 1,
+            unknown: UNKNOWN_ROWS,
         },
     };
     let entry = export_entry(&site.state, &identity, "req-1", SENDER, STATUS_OK, &exported);
     assert_eq!(entry.parameters.get("stored").map(String::as_str), Some("3"));
     assert_eq!(entry.parameters.get("rejected").map(String::as_str), Some("1"));
+    assert_eq!(entry.parameters.get("unknown").map(String::as_str), Some("2"));
     assert_eq!(entry.actor.id, SENDER);
     let reply: Reply = audited(&site.runtime, &site.state, &identity, "req-2", SENDER, exported);
     assert_eq!(reply.status, STATUS_OK);
