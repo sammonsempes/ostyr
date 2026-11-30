@@ -1,9 +1,10 @@
 use ebpf_probes::btf::{lookup_of, parse_structs, Unsupported, MAX_BTF_BYTES, REASON_AMBIGUOUS, REASON_MISSING, REASON_OVERSIZED, REASON_TRUNCATED};
 use ebpf_probes::btf_file::{
-    find_file_offsets, nested_offset, offset_globals, offset_of, read_file_offsets, read_file_offsets_from, FileOffsets, MemberSpec, DENTRY_D_HASH,
-    DENTRY_D_PARENT, FILE_F_FLAGS, FILE_F_INODE, FILE_F_MODE, FILE_F_PATH, GLOBAL_COUNT, HLIST_BL_NODE_PPREV, HLIST_STRUCT, INODE_I_INO, INODE_I_SB,
-    MNT_NAMESPACE_NS, NSPROXY_MNT_NS, NS_COMMON_INUM, NS_COMMON_STRUCT, PATH_DENTRY, PATH_STRUCT, REASON_UNLISTED_STRUCT, STRUCTS, SUPER_BLOCK_S_DEV,
-    TASK_NSPROXY,
+    exec_globals, find_exec_filename_offset, find_file_offsets, nested_offset, offset_globals, offset_of, read_exec_filename_offset,
+    read_file_offsets, read_file_offsets_from, FileOffsets, MemberSpec, DENTRY_D_HASH, DENTRY_D_PARENT, EXEC_FILENAME_GLOBAL, EXEC_FILENAME_LOC,
+    EXEC_STRUCT, FILE_F_FLAGS, FILE_F_INODE, FILE_F_MODE, FILE_F_PATH, GLOBAL_COUNT, HLIST_BL_NODE_PPREV, HLIST_STRUCT, INODE_I_INO, INODE_I_SB,
+    MNT_NAMESPACE_NS, NSPROXY_MNT_NS, NS_COMMON_INUM, NS_COMMON_STRUCT, PATH_DENTRY, PATH_STRUCT, REASON_EXEC_DUPLICATE, REASON_EXEC_MISSING,
+    REASON_UNLISTED_STRUCT, STRUCTS, SUPER_BLOCK_S_DEV, TASK_NSPROXY,
 };
 use ebpf_probes::types::Rule;
 use std::error::Error;
@@ -120,6 +121,12 @@ const SPARSE: u64 = 1 << 40;
 
 
 const TASK_GLOBALS: usize = 2;
+
+
+const EXEC_LOC_OFFSET: u32 = 8;
+
+
+const EXEC_STRUCT_SIZE: u32 = 24;
 
 
 const EXPECTED: FileOffsets = FileOffsets {
@@ -907,5 +914,135 @@ fn a_flagged_holder_in_an_unflagged_struct_is_read_by_the_holders_own_flag() -> 
     def_mut(&mut defs, "file")?.size = BIG_FILE_SIZE;
     defs.last_mut().ok_or("no holder")?.flagged = true;
     assert_eq!(failure(find_file_offsets(&build(&defs)))?, FILE_F_PATH.bad);
+    Ok(())
+}
+
+
+fn exec_defs() -> Vec<Def> {
+    vec![Def {
+        name: EXEC_STRUCT.into(),
+        size: EXEC_STRUCT_SIZE,
+        flagged: false,
+        union: false,
+        members: vec![
+            member("ent", INT4, 0),
+            member("__data_loc_filename", FMODE_TYPEDEF, at(EXEC_LOC_OFFSET)),
+            member("pid", INT4, at(EXEC_LOC_OFFSET + FOUR)),
+            member("old_pid", INT4, at(EXEC_LOC_OFFSET + EIGHT)),
+        ],
+    }]
+}
+
+
+fn exec_failure(defs: &[Def]) -> Result<&'static str, Box<dyn Error>> {
+    Ok(find_exec_filename_offset(&build(defs)).err().ok_or("unexpected success")?.0)
+}
+
+
+#[test]
+fn the_exec_filename_word_is_read_through_a_typedef_at_its_byte_offset() -> Result<(), Box<dyn Error>> {
+    assert_eq!(find_exec_filename_offset(&build(&exec_defs())), Ok(EXEC_LOC_OFFSET));
+    let mut moved = exec_defs();
+    edit(&mut moved, EXEC_STRUCT, "__data_loc_filename", INT4, at(EXEC_LOC_OFFSET + FOUR))?;
+    assert_eq!(find_exec_filename_offset(&build(&moved)), Ok(EXEC_LOC_OFFSET + FOUR));
+    let mut with_file = definitions();
+    with_file.extend(exec_defs());
+    assert_eq!(find_exec_filename_offset(&build(&with_file)), Ok(EXEC_LOC_OFFSET));
+    assert_eq!(find_file_offsets(&build(&with_file)), Ok(EXPECTED));
+    Ok(())
+}
+
+
+#[test]
+fn a_rel_loc_member_never_stands_for_the_data_loc_member() -> Result<(), Box<dyn Error>> {
+    let mut defs = exec_defs();
+    def_mut(&mut defs, EXEC_STRUCT)?.members.iter_mut().for_each(|slot| {
+        if slot.0 == EXEC_FILENAME_LOC.member {
+            slot.0 = "__rel_loc_filename".into();
+        }
+    });
+    assert_eq!(exec_failure(&defs)?, EXEC_FILENAME_LOC.missing);
+    Ok(())
+}
+
+
+#[test]
+fn a_filename_member_of_another_shape_is_refused_by_name() -> Result<(), Box<dyn Error>> {
+    let mut pointer = exec_defs();
+    edit(&mut pointer, EXEC_STRUCT, EXEC_FILENAME_LOC.member, PTR, at(EXEC_LOC_OFFSET))?;
+    assert_eq!(exec_failure(&pointer)?, EXEC_FILENAME_LOC.bad);
+    let mut wide = exec_defs();
+    edit(&mut wide, EXEC_STRUCT, EXEC_FILENAME_LOC.member, LONG8, at(EXEC_LOC_OFFSET))?;
+    assert_eq!(exec_failure(&wide)?, EXEC_FILENAME_LOC.bad);
+    let mut unaligned = exec_defs();
+    edit(&mut unaligned, EXEC_STRUCT, EXEC_FILENAME_LOC.member, INT4, at(EXEC_LOC_OFFSET) + ONE_BIT)?;
+    assert_eq!(exec_failure(&unaligned)?, EXEC_FILENAME_LOC.bad);
+    let mut outside = exec_defs();
+    edit(&mut outside, EXEC_STRUCT, EXEC_FILENAME_LOC.member, INT4, at(EXEC_STRUCT_SIZE))?;
+    assert_eq!(exec_failure(&outside)?, EXEC_FILENAME_LOC.bad);
+    let mut gone = exec_defs();
+    def_mut(&mut gone, EXEC_STRUCT)?.members.retain(|slot| slot.0 != EXEC_FILENAME_LOC.member);
+    assert_eq!(exec_failure(&gone)?, EXEC_FILENAME_LOC.missing);
+    Ok(())
+}
+
+
+#[test]
+fn a_missing_or_duplicated_exec_struct_is_refused_by_name() -> Result<(), Box<dyn Error>> {
+    assert_eq!(exec_failure(&definitions())?, REASON_EXEC_MISSING);
+    let mut twice = exec_defs();
+    twice.extend(exec_defs());
+    assert_eq!(exec_failure(&twice)?, REASON_EXEC_DUPLICATE);
+    let mut thrice = exec_defs();
+    thrice.extend(exec_defs());
+    thrice.extend(exec_defs());
+    assert_eq!(exec_failure(&thrice)?, REASON_EXEC_DUPLICATE);
+    let mut decoy_between = exec_defs();
+    decoy_between.extend(definitions());
+    decoy_between.extend(exec_defs());
+    assert_eq!(exec_failure(&decoy_between)?, REASON_EXEC_DUPLICATE);
+    Ok(())
+}
+
+
+#[test]
+fn a_cut_type_section_never_gives_an_exec_offset() -> Result<(), Box<dyn Error>> {
+    let bytes = build(&exec_defs());
+    let refused = (0..bytes.len()).all(|length| bytes.get(..length).is_some_and(|prefix| find_exec_filename_offset(prefix).is_err()));
+    assert!(refused);
+    Ok(())
+}
+
+
+#[test]
+fn a_refusal_keeps_the_sentinel_and_names_one_fixed_reason_and_a_found_offset_is_set() -> Result<(), Box<dyn Error>> {
+    assert_eq!(exec_globals(Ok(EXEC_LOC_OFFSET)), (Some(u64::from(EXEC_LOC_OFFSET)), None));
+    assert_eq!(
+        exec_globals(find_exec_filename_offset(&build(&definitions()))),
+        (None, Some(REASON_EXEC_MISSING))
+    );
+    assert_eq!(
+        exec_globals(find_exec_filename_offset(&build(&exec_defs()))),
+        (Some(u64::from(EXEC_LOC_OFFSET)), None)
+    );
+    let kernel = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ebpf/src/main.rs"))?;
+    assert!(kernel.contains(&format!("static {EXEC_FILENAME_GLOBAL}: u64 = FILENAME_UNAVAILABLE;")));
+    assert!(kernel.contains("const FILENAME_UNAVAILABLE: u64 = u64::MAX;"));
+    Ok(())
+}
+
+
+#[test]
+fn the_production_open_reads_the_exec_offset_and_names_a_missing_file_and_a_missing_struct() -> Result<(), Box<dyn Error>> {
+    let directory = std::env::temp_dir().join(format!("t1062-btf-{}", std::process::id()));
+    std::fs::create_dir_all(&directory)?;
+    let present = directory.join("exec.btf");
+    std::fs::write(&present, build(&exec_defs()))?;
+    assert_eq!(read_exec_filename_offset(&present), Ok(EXEC_LOC_OFFSET));
+    let without = directory.join("none.btf");
+    std::fs::write(&without, build(&definitions()))?;
+    assert_eq!(read_exec_filename_offset(&without), Err(Unsupported(REASON_EXEC_MISSING)));
+    assert_eq!(read_exec_filename_offset(&directory.join("absent.btf")), Err(Unsupported(REASON_MISSING)));
+    std::fs::remove_dir_all(&directory)?;
     Ok(())
 }
