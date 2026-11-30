@@ -58,9 +58,17 @@ pub struct Bucket {
 }
 
 
+#[derive(Debug, Default)]
+pub struct BucketState {
+    pub buckets: HashMap<IpAddr, Bucket>,
+    pub last_prune_millis: Option<u64>,
+    pub prune_scans: u64,
+}
+
+
 #[derive(Debug)]
 pub struct BucketTable {
-    pub buckets: Mutex<HashMap<IpAddr, Bucket>>,
+    pub state: Mutex<BucketState>,
     pub max_keys: usize,
 }
 

@@ -1,12 +1,11 @@
-use crate::model::{Bucket, BucketTable, Taken, MILLI};
-use std::collections::HashMap;
+use crate::model::{Bucket, BucketState, BucketTable, Taken, MILLI};
 use std::net::IpAddr;
 use std::sync::{Mutex, PoisonError};
 
 
 pub fn new_bucket_table(max_keys: usize) -> BucketTable {
     BucketTable {
-        buckets: Mutex::new(HashMap::new()),
+        state: Mutex::new(BucketState::default()),
         max_keys,
     }
 }
@@ -25,12 +24,26 @@ pub fn refilled(bucket: Bucket, now_millis: u64, rate_per_second: u32, burst: u3
 }
 
 
-/// Takes one token from the key bucket; a new key is refused at `max_keys` and no held key is evicted (only full buckets make room).
+/// Milliseconds a bucket takes to refill from empty to the burst; a zero rate never refills, so it is the longest interval.
+pub fn refill_interval_millis(rate_per_second: u32, burst: u32) -> u64 {
+    (u64::from(burst) * MILLI).checked_div(u64::from(rate_per_second)).unwrap_or(u64::MAX)
+}
+
+
+/// Takes one token from the key bucket; a new key is refused at `max_keys`, and the full-bucket scan runs at most once per refill interval.
 pub fn take_token(table: &BucketTable, key: IpAddr, now_millis: u64, rate_per_second: u32, burst: u32) -> Taken {
-    let mut buckets = table.buckets.lock().unwrap_or_else(PoisonError::into_inner);
-    if !buckets.contains_key(&key) && buckets.len() >= table.max_keys {
-        buckets.retain(|_, bucket| refilled(*bucket, now_millis, rate_per_second, burst).tokens_milli < u64::from(burst) * MILLI);
+    let mut state = table.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let scan_due = state
+        .last_prune_millis
+        .is_none_or(|last| now_millis.saturating_sub(last) >= refill_interval_millis(rate_per_second, burst));
+    if !state.buckets.contains_key(&key) && state.buckets.len() >= table.max_keys && scan_due {
+        state.last_prune_millis = Some(now_millis);
+        state.prune_scans = state.prune_scans.saturating_add(1);
+        state
+            .buckets
+            .retain(|_, bucket| refilled(*bucket, now_millis, rate_per_second, burst).tokens_milli < u64::from(burst) * MILLI);
     }
+    let buckets = &mut state.buckets;
     if !buckets.contains_key(&key) && buckets.len() >= table.max_keys {
         Taken::TableFull
     } else {
@@ -57,5 +70,11 @@ pub fn take_token(table: &BucketTable, key: IpAddr, now_millis: u64, rate_per_se
 
 /// Keys held now.
 pub fn key_count(table: &BucketTable) -> usize {
-    table.buckets.lock().unwrap_or_else(PoisonError::into_inner).len()
+    table.state.lock().unwrap_or_else(PoisonError::into_inner).buckets.len()
+}
+
+
+/// Full-bucket scans run so far.
+pub fn scan_count(table: &BucketTable) -> u64 {
+    table.state.lock().unwrap_or_else(PoisonError::into_inner).prune_scans
 }
