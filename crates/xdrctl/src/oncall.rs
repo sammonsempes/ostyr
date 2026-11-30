@@ -1,7 +1,9 @@
 use crate::alerts::{map_status, NONE_MARK};
-use crate::error::CliError;
-use crate::model::{Context, OncallAlertView, OncallListReply, Report};
+use crate::commands::{call_with_session_body, FIRST_SUCCESS};
+use crate::error::{CliError, ClientError, TransportKind};
+use crate::model::{Context, HttpMethod, OncallAlertView, OncallListReply, Report};
 use crate::reports::{fetch, parse_reply, parse_report_id, shown};
+use serde_json::Value;
 
 
 pub const LIST_PATH: &str = "/oncall/alerts";
@@ -11,6 +13,24 @@ pub const DEFAULT_LIMIT: u32 = 50;
 
 
 pub const STATUS_UNPROCESSABLE: u16 = 422;
+
+
+pub const STATUS_CONFLICT: u16 = 409;
+
+
+pub const STATUS_TOO_LARGE: u16 = 413;
+
+
+pub const ACTION_BODY: &str = "{}";
+
+
+pub const ACKNOWLEDGE_ACTION: &str = "acknowledge";
+
+
+pub const RESOLVE_ACTION: &str = "resolve";
+
+
+pub const MISMATCH_CATEGORY: &str = "alert id";
 
 
 pub const TABLE_HEADER: &str = "id\tfingerprint\tstate\tlevel\toccurrences\topened_at\tacknowledged_at\tresolved_at";
@@ -107,4 +127,65 @@ pub fn oncall_show(ctx: &Context, id: &str) -> Result<Report, CliError> {
         text: show_text(&alert),
         json,
     })
+}
+
+
+/// 409 and 413 get fixed messages on top of the read mapping.
+pub fn map_action_status(error: CliError) -> CliError {
+    match map_oncall_status(error) {
+        CliError::Refused { status: STATUS_CONFLICT, .. } => CliError::Changed,
+        CliError::Refused {
+            status: STATUS_TOO_LARGE, ..
+        } => CliError::TooLarge,
+        other => other,
+    }
+}
+
+
+/// Only a connection or TLS failure proves the request never left; any other transport failure may have come after it.
+pub fn map_write_transport(error: CliError) -> CliError {
+    match error {
+        CliError::Client(ClientError::Transport(TransportKind::Connect | TransportKind::Tls)) => error,
+        CliError::Client(ClientError::Transport(_)) => CliError::OutcomeUnknown,
+        other => other,
+    }
+}
+
+
+pub fn matching_reply(number: i64, alert: &OncallAlertView) -> Result<(), CliError> {
+    if alert.id == number {
+        Ok(())
+    } else {
+        Err(CliError::BadReply {
+            status: FIRST_SUCCESS,
+            category: MISMATCH_CATEGORY,
+            line: 0,
+            column: 0,
+        })
+    }
+}
+
+
+pub fn oncall_action(ctx: &Context, id: &str, action: &str) -> Result<Report, CliError> {
+    let number = parse_report_id(id).ok_or(CliError::InvalidArgument("alert id"))?;
+    let body = call_with_session_body(ctx, HttpMethod::Post, &format!("{LIST_PATH}/{number}/{action}"), ACTION_BODY.to_owned())
+        .map_err(map_write_transport)
+        .map_err(map_action_status)?;
+    let json: Value = serde_json::from_str(&body).map_err(crate::commands::bad_reply(FIRST_SUCCESS))?;
+    let alert: OncallAlertView = parse_reply(&json)?;
+    matching_reply(number, &alert)?;
+    Ok(Report {
+        text: show_text(&alert),
+        json,
+    })
+}
+
+
+pub fn oncall_acknowledge(ctx: &Context, id: &str) -> Result<Report, CliError> {
+    oncall_action(ctx, id, ACKNOWLEDGE_ACTION)
+}
+
+
+pub fn oncall_resolve(ctx: &Context, id: &str) -> Result<Report, CliError> {
+    oncall_action(ctx, id, RESOLVE_ACTION)
 }

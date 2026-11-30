@@ -11,7 +11,7 @@ use crate::model::{
     AlertsCommand, AssetsCommand, AttackPathsCommand, AuditCommand, CasesCommand, CertsCommand, Cli, Command, ComplianceCommand, ConfigCommand,
     Context, DhcpCommand, GrcCommand, OncallCommand, OutputFormat, PostureCommand, Report, RiskCommand, VulnsCommand,
 };
-use crate::oncall::{oncall_list, oncall_show};
+use crate::oncall::{oncall_acknowledge, oncall_list, oncall_resolve, oncall_show};
 use crate::posture::posture_findings;
 use crate::reports::{attack_paths_list, attack_paths_show, grc_list, grc_show};
 use crate::risk::{risk_list, risk_show};
@@ -106,6 +106,12 @@ pub fn execute(
         Command::Oncall {
             action: OncallCommand::Show { id },
         } => oncall_show(&ctx, id),
+        Command::Oncall {
+            action: OncallCommand::Acknowledge { id },
+        } => oncall_acknowledge(&ctx, id),
+        Command::Oncall {
+            action: OncallCommand::Resolve { id },
+        } => oncall_resolve(&ctx, id),
         Command::Certs {
             action: CertsCommand::List {
                 expiring_before,

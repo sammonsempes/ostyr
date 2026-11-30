@@ -117,9 +117,14 @@ pub fn call(ctx: &Context, method: HttpMethod, server: &str, path: &str, token: 
 
 
 pub fn call_with_session(ctx: &Context, method: HttpMethod, path: &str) -> Result<String, CliError> {
+    call_with_session_body(ctx, method, path, String::new())
+}
+
+
+pub fn call_with_session_body(ctx: &Context, method: HttpMethod, path: &str, body: String) -> Result<String, CliError> {
     let session = load_session(&ctx.session_file)?;
     let server = server_address(ctx, Some(&session))?;
-    call(ctx, method, &server, path, Some(&session.token), String::new())
+    call(ctx, method, &server, path, Some(&session.token), body)
 }
 
 

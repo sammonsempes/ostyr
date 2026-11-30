@@ -89,6 +89,12 @@ pub enum CliError {
     Unavailable,
     #[error("alert groups unavailable, retry later")]
     GroupsUnavailable,
+    #[error("the alert changed or cannot take this action")]
+    Changed,
+    #[error("the request was refused as too large")]
+    TooLarge,
+    #[error("outcome unknown, read the alert")]
+    OutcomeUnknown,
     #[error("the server cannot show this item")]
     Unreadable,
     #[error("apply cancelled")]

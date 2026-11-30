@@ -9,6 +9,9 @@ use tempfile::tempdir;
 use xdrctl::certs::{parse_expiring_before, valid_cert_cursor, valid_fingerprint};
 
 
+mod actions;
+
+
 const STATUS_UNPROCESSABLE: u16 = 422;
 
 
