@@ -121,7 +121,7 @@ pub fn class_of(fault: &RoundFault) -> &'static str {
         RoundFault::RecoveryPending => "recovery_pending",
         RoundFault::Fetch(FetchError::Failed(class)) => match class {
             InsertClass::ParseError => "parse_error",
-            InsertClass::Unavailable => "unavailable",
+            InsertClass::Unavailable | InsertClass::TooManyParts => "unavailable",
             InsertClass::Timeout => "timeout",
             InsertClass::Unauthorized => "unauthorized",
             InsertClass::Rejected => "rejected",

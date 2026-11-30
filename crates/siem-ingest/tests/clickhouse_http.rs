@@ -236,6 +236,30 @@ fn server_errors_map_to_fixed_text_without_the_row() -> Result<(), Box<dyn Error
 
 
 #[test]
+fn a_negative_unsigned_number_reply_is_a_parse_error() -> Result<(), Box<dyn Error>> {
+    let parse = failure_text(Reply {
+        status: "400 Bad Request",
+        headers: "X-ClickHouse-Exception-Code: 72\r\n",
+        body: SECRET_ROW,
+    })?;
+    assert_eq!(parse, "ClickHouse insert failed: ParseError");
+    Ok(())
+}
+
+
+#[test]
+fn a_too_many_parts_reply_is_its_own_class() -> Result<(), Box<dyn Error>> {
+    let parse = failure_text(Reply {
+        status: "500 Internal Server Error",
+        headers: "X-ClickHouse-Exception-Code: 252\r\n",
+        body: SECRET_ROW,
+    })?;
+    assert_eq!(parse, "ClickHouse insert failed: TooManyParts");
+    Ok(())
+}
+
+
+#[test]
 fn a_redirect_is_rejected_and_never_followed() -> Result<(), Box<dyn Error>> {
     let mut rig = rig(LONG_TIMEOUT_MS, true)?;
     let target = TcpListener::bind("127.0.0.1:0")?;
