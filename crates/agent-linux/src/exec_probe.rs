@@ -1,5 +1,6 @@
 use crate::error::SourceError;
 use crate::exec_events::{deliver_or_stop, exec_drain, Delivery, ExecSink, ThreadDelivery};
+use crate::file_events::{deliver_file_or_stop, file_drain, FileDelivery};
 use crate::types::{ProbeFn, ProbeJob, ProbeResult, SharedExecProbe, SpawnFn};
 use agent_channel::types::PauseFn;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
@@ -229,6 +230,7 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
         let mut thread_state = ThreadDelivery {
             sink: sink.clone(),
             state: Delivery::default(),
+            file_state: FileDelivery::default(),
         };
         probe(
             &job_stop,
@@ -242,6 +244,15 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
                 attached_loaded.store(true, Ordering::Relaxed);
             },
             &mut |drains| {
+                file_drain(&drains).iter().for_each(|file_drained| {
+                    thread_state.file_state = deliver_file_or_stop(
+                        &sink,
+                        std::mem::take(&mut thread_state.file_state),
+                        file_drained,
+                        &job_stop,
+                        &failure_sender,
+                    );
+                });
                 let drained = exec_drain(drains);
                 job_loaded.store(true, Ordering::Relaxed);
                 job_records.fetch_add(drained.records.len(), Ordering::Relaxed);
@@ -384,7 +395,10 @@ pub fn finish(earlier: Controller, run: ProbeRun, env: &ProbeEnv, audit: &Shared
             let settled = settle_file(controller, attached.as_ref(), file_reported, env, audit, RESULT_UNLOADED);
             Controller { last_cause: None, ..settled }
         }
-        Ok(Err(error)) => failure(controller, env, audit, RESULT_FAILED, load_error_name(&error)),
+        Ok(Err(error)) => {
+            let settled = settle_file(controller, attached.as_ref(), file_reported, env, audit, RESULT_UNLOAD_UNKNOWN);
+            failure(settled, env, audit, RESULT_FAILED, load_error_name(&error))
+        }
         Err(_payload) => {
             let settled = settle_file(controller, attached.as_ref(), file_reported, env, audit, RESULT_UNLOAD_UNKNOWN);
             failure(settled, env, audit, RESULT_PANICKED, CAUSE_PANIC)
