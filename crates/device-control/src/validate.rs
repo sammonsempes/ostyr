@@ -1,5 +1,4 @@
 use crate::limits::{MAX_OWNER_CHARS, MAX_REASON_CHARS, MAX_SERIAL_CHARS};
-use unicode_general_category::{get_general_category, GeneralCategory};
 
 
 pub fn is_lower_hex(text: &str, length: usize) -> bool {
@@ -45,12 +44,9 @@ pub fn is_owner(text: &str) -> bool {
 }
 
 
-/// Control characters, separators, bidirectional marks and invisible format characters.
+/// Invisible or spoofable text, by the shared `visible_text` predicate.
 pub fn is_forbidden(character: char) -> bool {
-    matches!(
-        get_general_category(character),
-        GeneralCategory::Control | GeneralCategory::Format | GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator
-    )
+    visible_text::is_invisible(character)
 }
 
 
