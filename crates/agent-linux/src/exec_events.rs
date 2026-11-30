@@ -1,3 +1,4 @@
+use crate::file_events::{final_file_status, FileDelivery, OwnProcess};
 use crate::spool::append_within;
 use crate::types::{MonotonicFn, OffsetFn, SharedSource, SpoolLock};
 use core_audit::ecs::ECS_VERSION;
@@ -40,6 +41,8 @@ pub struct ExecSink {
     pub settings: SharedSource,
     pub offset: OffsetFn,
     pub monotonic: MonotonicFn,
+    pub line_limit: usize,
+    pub own: OwnProcess,
 }
 
 
@@ -239,6 +242,7 @@ pub fn deliver_or_stop(sink: &ExecSink, state: Delivery, drained: &Drained, stop
 pub struct ThreadDelivery {
     pub sink: ExecSink,
     pub state: Delivery,
+    pub file_state: FileDelivery,
 }
 
 
@@ -246,6 +250,9 @@ impl Drop for ThreadDelivery {
     fn drop(&mut self) {
         final_status(&self.sink, &self.state.losses)
             .inspect_err(|error| tracing::warn!(%error, "final exec status not written"))
+            .ok();
+        final_file_status(&self.sink, &self.file_state)
+            .inspect_err(|error| tracing::warn!(%error, "final file status not written"))
             .ok();
     }
 }

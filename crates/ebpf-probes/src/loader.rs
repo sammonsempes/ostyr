@@ -221,7 +221,7 @@ pub fn attach_probes(probe: &mut Probe) -> Result<(), LoadError> {
 }
 
 
-/// Attaches the exec program alone (the agent drains no other ring yet); every other loaded program stays unattached, so it costs nothing. Dropping the probe detaches it.
+/// Attaches the exec program alone (a caller that drains the other rings attaches them through `attach_probes`); every other loaded program stays unattached, so it costs nothing. Dropping the probe detaches it.
 pub fn attach_exec_probe(probe: &mut Probe) -> Result<(), LoadError> {
     let specs: Vec<ProbeSpec> = probe
         .states

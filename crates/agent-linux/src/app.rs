@@ -4,8 +4,9 @@ use crate::dispatch::{admin_execute_fn, admin_queue, run_admin_worker, run_with_
 use crate::error::SourceError;
 use crate::exec_events::{system_offset, ExecSink};
 use crate::exec_probe::{end_on_spool_error, run_exec_controller, spawn_thread, stop_exec_controller, Controller, ProbeEnv, PRODUCTION_PROBE};
+use crate::file_events::own_process;
 use crate::hostmetrics::statvfs_path;
-use crate::kill::{production_kill_env, read_self_cgroup_file};
+use crate::kill::{pid_namespace_inode, production_kill_env, read_self_cgroup_file};
 use crate::metrics::run_metrics;
 use crate::model::{LinuxFile, MetricsEnv, Paths, StateDir, Totals, UpdateEnv, LINUX_MODULE, NFT_PATH, SYSTEMCTL_PATH};
 use crate::nft::run_nft;
@@ -231,6 +232,8 @@ pub async fn run_linux_with(
             settings: Arc::clone(&shared),
             offset: system_offset,
             monotonic: monotonic_seconds,
+            line_limit: line_limit(&agent),
+            own: own_process(pid_namespace_inode, std::process::id()),
         },
     };
     let exec_audit = shared_log_audit(&log);
