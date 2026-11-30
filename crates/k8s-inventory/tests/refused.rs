@@ -246,6 +246,23 @@ fn look_alike_nodes_are_refused_and_lose_the_refusal() -> TestResult {
 
 
 #[test]
+fn newly_hidden_text_refuses_its_node_alone_through_the_list_path() -> TestResult {
+    let hostile = ["\u{3164}", "\u{e000}", "\u{378}", "\u{fe0f}", "\u{16fe4}"];
+    let mut items = vec![node("node-ok", "n-ok")];
+    hostile.iter().enumerate().try_for_each(|(index, marker)| -> TestResult {
+        let mut bad = node(&format!("node-{index}"), &format!("n-bad{index}"));
+        set(&mut bad, "/status/nodeInfo/osImage", json!(format!("Ubuntu{marker}")))?;
+        items.push(bad);
+        Ok(())
+    })?;
+    let parsed = parse_nodes(list("NodeList", items).as_slice(), &Limits::default())?;
+    assert_eq!(parsed.items.len(), 1);
+    assert_eq!(parsed.skipped.bad_field, hostile.len());
+    Ok(())
+}
+
+
+#[test]
 fn the_refused_uids_stay_within_the_item_limit() -> TestResult {
     let limits = Limits {
         max_items: THREE,
