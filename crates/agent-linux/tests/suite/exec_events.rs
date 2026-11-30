@@ -1,8 +1,8 @@
 use crate::types::TestResult;
 use agent_linux::exec_events::{
-    add_report, deliver, deliver_or_stop, exec_cap, exec_drain, exec_line, exec_lines, final_status, own_loss_text, status_due, status_line,
-    status_timestamp, system_offset, timestamp_text, Delivery, ExecSink, Losses, DATASET_EXEC, DATASET_STATUS, EXEC_SPOOL_DIVISOR,
-    STATUS_INTERVAL_SECONDS,
+    add_report, deliver, deliver_or_stop, epoch_unless, exec_cap, exec_drain, exec_line, exec_lines, final_status, log_final_status, now_text,
+    own_loss_text, status_due, status_line, status_timestamp, system_offset, timestamp_text, Delivery, ExecSink, Losses, DATASET_EXEC,
+    DATASET_STATUS, EPOCH_TEXT, EXEC_SPOOL_DIVISOR, STATUS_INTERVAL_SECONDS,
 };
 use agent_linux::file_events::OwnProcess;
 use agent_linux::model::SourceSettings;
@@ -640,5 +640,24 @@ fn the_exec_drain_of_a_poll_is_its_exec_entry_or_the_unknown_one() -> TestResult
     let none = exec_drain(Vec::new());
     assert_eq!(none.report.kernel_dropped, KernelDropped::Unknown);
     assert_eq!(none.report.recursion_misses, RecursionMisses::Unknown);
+    Ok(())
+}
+
+
+#[test]
+fn a_line_built_now_is_stamped_and_an_unwritable_clock_falls_back_to_the_epoch() -> TestResult {
+    assert!(time::OffsetDateTime::parse(&now_text(), &time::format_description::well_known::Rfc3339).is_ok());
+    assert_eq!(epoch_unless(None), EPOCH_TEXT);
+    assert_eq!(epoch_unless(Some("x".to_owned())), "x");
+    Ok(())
+}
+
+
+#[test]
+fn a_final_status_that_failed_or_was_refused_with_counts_pending_is_logged_not_fatal() -> TestResult {
+    log_final_status(Err(std::io::Error::other("x")), false, "exec");
+    log_final_status(Ok(false), true, "exec");
+    log_final_status(Ok(false), false, "exec");
+    log_final_status(Ok(true), true, "exec");
     Ok(())
 }

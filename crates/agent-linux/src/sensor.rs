@@ -1,8 +1,10 @@
 use crate::error::{SensorError, SourceError};
+use crate::exec_events::now_text;
 use crate::model::{CommandSpec, SensorSettings};
 use crate::spool::append_locked;
 use crate::types::{KillFn, RunFn, RunFuture, SharedSensor, SpoolLock, UpdateFuture};
 use agent_channel::types::{ClockFn, PauseFn};
+use core_audit::ecs::ECS_VERSION;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::types::SharedAuditFn;
 use rustix::process::{kill_process_group, Pid, Signal};
@@ -513,8 +515,10 @@ pub fn read_credentials(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 
-pub fn credentials_event_line(reason: &str) -> String {
+pub fn credentials_event_line(reason: &str, timestamp: &str) -> String {
     json!({
+        "@timestamp": timestamp,
+        "ecs": {"version": ECS_VERSION},
         "event": {"kind": "agent.sensor"},
         "agent": {"sensor": {"name": SENSOR_NAME, "state": CREDENTIALS_OFF, "reason": reason}},
     })
@@ -529,7 +533,7 @@ pub async fn check_credentials(env: &SensorEnv) -> Result<(), SourceError> {
     match fault {
         Some(reason) => {
             tracing::warn!(reason, "tetragon does not export process credentials, the honeytoken rule is blind");
-            let (lock, spool, line) = (env.lock.clone(), env.spool.clone(), credentials_event_line(reason));
+            let (lock, spool, line) = (env.lock.clone(), env.spool.clone(), credentials_event_line(reason, &now_text()));
             tokio::task::spawn_blocking(move || append_locked(&lock, once(Ok(line)), &spool)).await??;
             Ok(())
         }
@@ -539,8 +543,10 @@ pub async fn check_credentials(env: &SensorEnv) -> Result<(), SourceError> {
 
 
 /// The ECS event of a transition (kind `agent.sensor`); the tenant is the channel identity's.
-pub fn sensor_event_line(event: &SensorEvent) -> String {
+pub fn sensor_event_line(event: &SensorEvent, timestamp: &str) -> String {
     json!({
+        "@timestamp": timestamp,
+        "ecs": {"version": ECS_VERSION},
         "event": {"kind": "agent.sensor"},
         "agent": {"sensor": {
             "name": SENSOR_NAME,
@@ -599,7 +605,7 @@ pub async fn restart(env: &SensorEnv, audit: &SharedAuditFn, reason: SensorState
 
 /// The event line appended on a blocking thread: the lock and the fsync stay off the async worker.
 pub async fn append_event(env: &SensorEnv, event: &SensorEvent) -> io::Result<bool> {
-    let (lock, spool, line) = (env.lock.clone(), env.spool.clone(), sensor_event_line(event));
+    let (lock, spool, line) = (env.lock.clone(), env.spool.clone(), sensor_event_line(event, &now_text()));
     tokio::task::spawn_blocking(move || append_locked(&lock, once(Ok(line)), &spool))
         .await
         .map_err(io::Error::other)?

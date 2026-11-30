@@ -1,6 +1,8 @@
 use crate::error::FimError;
+use crate::exec_events::now_text;
 use crate::model::{FimFile, FimPlan, LinuxFile, SourceSettings, MAX_PLANTED_BYTES};
 use crate::types::ReadBytesFn;
+use core_audit::ecs::ECS_VERSION;
 use core_config::error::ConfigError;
 use core_config::load::load_file;
 use linux_fim::classify::classify;
@@ -94,8 +96,8 @@ pub fn load_with_plan(path: &Path, read: ReadBytesFn) -> Result<LinuxFile, Confi
 
 
 /// The spool line (kind `agent.fim`) of one classified event; the text fields are the ones linux-fim escaped.
-pub fn event_line(event: &FimEvent) -> String {
-    json!({"event": {"kind": "agent.fim"}, "agent": {"fim": fields_of(event)}}).to_string()
+pub fn event_line(event: &FimEvent, timestamp: &str) -> String {
+    json!({"@timestamp": timestamp, "ecs": {"version": ECS_VERSION}, "event": {"kind": "agent.fim"}, "agent": {"fim": fields_of(event)}}).to_string()
 }
 
 
@@ -105,7 +107,7 @@ pub fn fim_line(bytes: &[u8], max_line_bytes: u64, plan: &FimPlan) -> Option<Str
         .map_err(|error| tracing::debug!(%error, "export line is not UTF-8"))
         .ok()?;
     let limit = usize::try_from(max_line_bytes).unwrap_or(usize::MAX);
-    classify(text, limit, &plan.policies, &plan.sets).map(|event| event_line(&event))
+    classify(text, limit, &plan.policies, &plan.sets).map(|event| event_line(&event, &now_text()))
 }
 
 

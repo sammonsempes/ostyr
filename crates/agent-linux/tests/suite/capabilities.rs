@@ -19,6 +19,12 @@ const OVERRIDE_LINE: &str = "CONFIG_BPF_KPROBE_OVERRIDE=y\n";
 const LSM_LINE: &str = "CONFIG_BPF_LSM=y\n";
 
 
+const STAMP: &str = "2026-11-30T00:00:00Z";
+
+
+const ENVELOPE_LIMIT: usize = 1_048_576;
+
+
 const MEASURED_AT: u64 = 1_700_000_000;
 
 
@@ -302,8 +308,12 @@ fn announce_spools_one_event_and_returns_the_mode() -> TestResult {
         &caps(None, false, Knowledge::No, Knowledge::No),
         &Mode::Degraded(vec![Missing::Kernel]),
         1,
+        STAMP,
     );
     assert!(event.contains("\"kernel\":\"unknown\""));
+    assert!(siem_ingest::parse::check_message(event.as_bytes(), ENVELOPE_LIMIT).is_ok());
+    assert!(siem_ingest::parse::check_message(event.replace("@timestamp", "at").as_bytes(), ENVELOPE_LIMIT).is_err());
+    assert!(siem_ingest::parse::check_message(text.lines().next().unwrap_or("").as_bytes(), ENVELOPE_LIMIT).is_ok());
     Ok(())
 }
 
