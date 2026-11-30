@@ -1,6 +1,5 @@
 use crate::cursor::{read_counter, set_aside, write_state_text};
 use crate::error::{SensorError, SourceError};
-use crate::exec_events::now_text;
 use crate::model::{CommandSpec, Failure, Manager, SourceSettings, StateDir, SummaryFacts, UpdateEnv, UpdateSettings};
 use crate::spool::{append_locked, append_within};
 use crate::types::{Collected, SharedSource, SharedUpdates};
@@ -290,7 +289,7 @@ pub fn append_run(
             },
         ),
     };
-    let stamp = now_text();
+    let stamp = (env.stamp)();
     let scanned = updates.len().min(env.max_events);
     let kept: Vec<String> = updates
         .iter()

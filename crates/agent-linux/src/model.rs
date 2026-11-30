@@ -1,4 +1,4 @@
-use crate::types::{ReadFn, ReleaseFn, SpoolLock, StatFn, UpdateRunFn};
+use crate::types::{ReadFn, ReleaseFn, SpoolLock, StampFn, StatFn, UpdateRunFn};
 use linux_fim::model::WatchSets;
 use patch_inventory::model::Limits;
 use serde::Deserialize;
@@ -420,6 +420,7 @@ pub struct UpdateEnv {
     pub max_events: usize,
     pub limits: Limits,
     pub run: UpdateRunFn,
+    pub stamp: StampFn,
 }
 
 

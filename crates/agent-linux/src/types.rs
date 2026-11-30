@@ -127,6 +127,9 @@ pub type UpdateFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, SensorError>
 
 
 /// Runs one command under a deadline and returns its bounded standard output; a test double injects a canned answer.
+pub type StampFn = fn() -> String;
+
+
 pub type UpdateRunFn = fn(CommandSpec, Duration) -> UpdateFuture;
 
 

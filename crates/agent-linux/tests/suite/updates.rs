@@ -117,6 +117,11 @@ struct Fixture {
 }
 
 
+fn fixed_stamp() -> String {
+    "2026-11-30T00:00:00Z".to_owned()
+}
+
+
 fn fixture(run: fn(CommandSpec, Duration) -> UpdateFuture) -> Result<Fixture, Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     let lists = dir.path().join("lists");
@@ -137,6 +142,7 @@ fn fixture(run: fn(CommandSpec, Duration) -> UpdateFuture) -> Result<Fixture, Bo
         max_events: MAX_EVENTS,
         limits: default_limits(),
         run,
+        stamp: fixed_stamp,
     };
     Ok(Fixture { dir, env })
 }
