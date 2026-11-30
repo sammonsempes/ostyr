@@ -237,7 +237,7 @@ fn dropped_spans_are_rejected_and_sampled_out_spans_are_not() -> TestResult {
     joined(server)?;
     let (rejected, message) = partial(&reply)?;
     assert_eq!(rejected, i64::from(PAIR));
-    assert!(message.contains("bad_id 2") && message.contains("not stored 0"), "{message}");
+    assert!(message.contains("bad_id 2") && message.contains("not confirmed 0"), "{message}");
     let none = Sampling {
         default_ratio: NO_SAMPLING,
         ..Sampling::default()
@@ -259,7 +259,7 @@ fn a_failure_after_a_stored_batch_is_200_with_the_unsent_rows_counted() -> TestR
     assert_eq!(reply.status, STATUS_OK);
     let (rejected, message) = partial(&reply)?;
     assert_eq!(rejected, i64::from(SPAN_COUNT) - 1);
-    assert!(message.contains("not stored 5"), "{message}");
+    assert!(message.contains("not confirmed 5"), "{message}");
     assert!(!message.contains(MARKER));
     Ok(())
 }
@@ -519,7 +519,7 @@ fn a_window_budget_of_ten_stores_ten_of_twenty_five_and_the_next_window_admits_a
     let (rejected, message) = partial(&first)?;
     assert_eq!((first.status, rejected), (STATUS_OK, OVER_BUDGET));
     assert!(
-        message.contains(&format!("rate_limited {OVER_BUDGET}")) && message.contains("not stored 0"),
+        message.contains(&format!("rate_limited {OVER_BUDGET}")) && message.contains("not confirmed 0"),
         "{message}"
     );
     let next = at(&settings, &spans(FLOOD), &budget, NOW + WINDOW_SECONDS * NANOS_PER_SECOND);
