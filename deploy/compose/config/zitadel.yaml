@@ -1,0 +1,14 @@
+tenant: default
+organisation: ostyr-default
+project: ostyr
+application: ostyr-core-api
+redirect_url: https://platform:8443/auth/oidc/callback
+login_base_uri: https://platform:8443/login
+issuer: https://zitadel:8080
+decoy_user: ostyr-decoy
+roles:
+  - reader
+  - analyst
+  - responder
+  - administrator
+  - auditor

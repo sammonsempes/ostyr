@@ -33,6 +33,28 @@
         ]
       },
       "name": "ostyr_relay_net"
+    },
+    "zitadel_net": {
+      "internal": true,
+      "ipam": {
+        "config": [
+          {
+            "subnet": "172.29.66.0/24"
+          }
+        ]
+      },
+      "name": "ostyr_zitadel_net"
+    },
+    "zitadel_pg": {
+      "internal": true,
+      "ipam": {
+        "config": [
+          {
+            "subnet": "172.29.67.0/24"
+          }
+        ]
+      },
+      "name": "ostyr_zitadel_pg"
     }
   },
   "secrets": {
@@ -155,6 +177,30 @@
     "store_key": {
       "file": "secrets/store.key",
       "name": "ostyr_store_key"
+    },
+    "zitadel_db": {
+      "file": "secrets/zitadel_db.yaml",
+      "name": "ostyr_zitadel_db"
+    },
+    "zitadel_db_password": {
+      "file": "secrets/zitadel_db_password",
+      "name": "ostyr_zitadel_db_password"
+    },
+    "zitadel_login_token": {
+      "file": "secrets/zitadel-out/login-client.pat",
+      "name": "ostyr_zitadel_login_token"
+    },
+    "zitadel_masterkey": {
+      "file": "secrets/zitadel_masterkey",
+      "name": "ostyr_zitadel_masterkey"
+    },
+    "zitadel_tls_cert": {
+      "file": "secrets/zitadel_server.crt",
+      "name": "ostyr_zitadel_tls_cert"
+    },
+    "zitadel_tls_key": {
+      "file": "secrets/zitadel_server.key",
+      "name": "ostyr_zitadel_tls_key"
     }
   },
   "services": {
@@ -651,12 +697,17 @@
         "postgres": {
           "condition": "service_healthy",
           "required": true
+        },
+        "zitadelinit": {
+          "condition": "service_completed_successfully",
+          "required": true
         }
       },
       "entrypoint": null,
       "image": "ostyr-platform:local",
       "networks": {
-        "default": null
+        "default": {},
+        "zitadel_net": {}
       },
       "ports": [
         {
@@ -694,11 +745,18 @@
         {
           "source": "clickhouse_events_password",
           "target": "/run/secrets/clickhouse_events_password"
+        },
+        {
+          "source": "zitadel_login_token",
+          "target": "/run/secrets/zitadel_login_token"
         }
       ],
       "security_opt": [
         "no-new-privileges:true"
       ],
+      "sysctls": {
+        "net.ipv4.ip_forward": "0"
+      },
       "volumes": [
         {
           "bind": {
@@ -707,6 +765,15 @@
           "read_only": true,
           "source": "config",
           "target": "/etc/ostyr",
+          "type": "bind"
+        },
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "secrets/zitadel-settings",
+          "target": "/etc/ostyr-zitadel",
           "type": "bind"
         },
         {
@@ -796,7 +863,7 @@
       "entrypoint": [
         "/bin/bash",
         "-ec",
-        "install -d -m 0700 -o postgres -g postgres /run/pgtls\ninstall -m 0600 -o postgres -g postgres /run/secrets/pg_service_password /run/pgtls/service_password\ninstall -m 0600 -o postgres -g postgres /run/secrets/pg_server_key /run/pgtls/server.key\ninstall -m 0644 -o postgres -g postgres /run/secrets/pg_server_cert /run/pgtls/server.crt\nexec docker-entrypoint.sh \"$$@\"\n",
+        "install -d -m 0700 -o postgres -g postgres /run/pgtls\ninstall -m 0600 -o postgres -g postgres /run/secrets/pg_service_password /run/pgtls/service_password\ninstall -m 0600 -o postgres -g postgres /run/secrets/zitadel_db_password /run/pgtls/zitadel_password\ninstall -m 0600 -o postgres -g postgres /run/secrets/pg_server_key /run/pgtls/server.key\ninstall -m 0644 -o postgres -g postgres /run/secrets/pg_server_cert /run/pgtls/server.crt\nexec docker-entrypoint.sh \"$$@\"\n",
         "postgres-entrypoint"
       ],
       "environment": {
@@ -813,7 +880,8 @@
       },
       "image": "postgres:16@sha256:dd2bf3ce2dc83a81674cf7f217fcfd8a5009a4b325dda5b843bfee82a06cff6f",
       "networks": {
-        "default": null
+        "default": {},
+        "zitadel_pg": {}
       },
       "read_only": true,
       "restart": "unless-stopped",
@@ -837,11 +905,18 @@
         {
           "source": "pg_ca",
           "target": "/run/secrets/pg_ca"
+        },
+        {
+          "source": "zitadel_db_password",
+          "target": "/run/secrets/zitadel_db_password"
         }
       ],
       "security_opt": [
         "no-new-privileges:true"
       ],
+      "sysctls": {
+        "net.ipv4.ip_forward": "0"
+      },
       "tmpfs": [
         "/run/pgtls:mode=0700",
         "/run/postgresql",
@@ -1061,6 +1136,296 @@
           "target": "/var/lib/ostyr",
           "type": "volume",
           "volume": {}
+        }
+      ]
+    },
+    "zitadel": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "start",
+        "--config",
+        "/etc/zitadel/runtime.yaml",
+        "--config",
+        "/run/secrets/zitadel_db",
+        "--masterkeyFile",
+        "/run/secrets/zitadel_masterkey",
+        "--tlsMode",
+        "enabled"
+      ],
+      "depends_on": {
+        "zitadelsetup": {
+          "condition": "service_completed_successfully",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "healthcheck": {
+        "interval": "5s",
+        "retries": 60,
+        "test": [
+          "CMD",
+          "/app/zitadel",
+          "ready",
+          "--config",
+          "/etc/zitadel/runtime.yaml",
+          "--config",
+          "/run/secrets/zitadel_db"
+        ],
+        "timeout": "5s"
+      },
+      "image": "ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363",
+      "networks": {
+        "zitadel_net": {},
+        "zitadel_pg": {}
+      },
+      "read_only": true,
+      "restart": "unless-stopped",
+      "secrets": [
+        {
+          "source": "zitadel_db",
+          "target": "/run/secrets/zitadel_db"
+        },
+        {
+          "source": "zitadel_masterkey",
+          "target": "/run/secrets/zitadel_masterkey"
+        },
+        {
+          "source": "zitadel_tls_key",
+          "target": "/run/secrets/zitadel_tls_key"
+        },
+        {
+          "source": "zitadel_tls_cert",
+          "target": "/run/secrets/zitadel_tls_cert"
+        },
+        {
+          "source": "pg_ca",
+          "target": "/run/secrets/pg_ca"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "sysctls": {
+        "net.ipv4.ip_forward": "0"
+      },
+      "user": "65532:65532",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config/zitadel-runtime.yaml",
+          "target": "/etc/zitadel/runtime.yaml",
+          "type": "bind"
+        }
+      ]
+    },
+    "zitadelinit": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/bin/sh",
+        "/etc/ostyr-zitadel-init/init.sh"
+      ],
+      "depends_on": {
+        "zitadel": {
+          "condition": "service_healthy",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "image": "ostyr-zitadel-init:local",
+      "networks": {
+        "zitadel_net": {}
+      },
+      "pull_policy": "never",
+      "read_only": true,
+      "secrets": [
+        {
+          "source": "pg_ca",
+          "target": "/run/secrets/pg_ca"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "sysctls": {
+        "net.ipv4.ip_forward": "0"
+      },
+      "tmpfs": [
+        "/tmp:uid=65532,mode=0700"
+      ],
+      "user": "65532:65532",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config/zitadel-init.sh",
+          "target": "/etc/ostyr-zitadel-init/init.sh",
+          "type": "bind"
+        },
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config/zitadel.yaml",
+          "target": "/etc/ostyr-zitadel-init/zitadel.yaml",
+          "type": "bind"
+        },
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "source": "secrets/zitadel-out",
+          "target": "/run/zitadel-out",
+          "type": "bind"
+        },
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "source": "secrets/zitadel-settings",
+          "target": "/run/zitadel-settings",
+          "type": "bind"
+        }
+      ]
+    },
+    "zitadelschema": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "init",
+        "zitadel",
+        "--config",
+        "/etc/zitadel/runtime.yaml",
+        "--config",
+        "/run/secrets/zitadel_db"
+      ],
+      "depends_on": {
+        "postgres": {
+          "condition": "service_healthy",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "image": "ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363",
+      "networks": {
+        "zitadel_pg": {}
+      },
+      "read_only": true,
+      "secrets": [
+        {
+          "source": "zitadel_db",
+          "target": "/run/secrets/zitadel_db"
+        },
+        {
+          "source": "pg_ca",
+          "target": "/run/secrets/pg_ca"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "sysctls": {
+        "net.ipv4.ip_forward": "0"
+      },
+      "user": "65532:65532",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config/zitadel-runtime.yaml",
+          "target": "/etc/zitadel/runtime.yaml",
+          "type": "bind"
+        }
+      ]
+    },
+    "zitadelsetup": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "setup",
+        "--config",
+        "/etc/zitadel/runtime.yaml",
+        "--config",
+        "/run/secrets/zitadel_db",
+        "--masterkeyFile",
+        "/run/secrets/zitadel_masterkey",
+        "--steps",
+        "/etc/zitadel/steps.yaml",
+        "--tlsMode",
+        "enabled"
+      ],
+      "depends_on": {
+        "zitadelschema": {
+          "condition": "service_completed_successfully",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "image": "ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363",
+      "networks": {
+        "zitadel_pg": {}
+      },
+      "read_only": true,
+      "secrets": [
+        {
+          "source": "zitadel_db",
+          "target": "/run/secrets/zitadel_db"
+        },
+        {
+          "source": "zitadel_masterkey",
+          "target": "/run/secrets/zitadel_masterkey"
+        },
+        {
+          "source": "pg_ca",
+          "target": "/run/secrets/pg_ca"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "sysctls": {
+        "net.ipv4.ip_forward": "0"
+      },
+      "user": "65532:65532",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config/zitadel-runtime.yaml",
+          "target": "/etc/zitadel/runtime.yaml",
+          "type": "bind"
+        },
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config/zitadel-steps.yaml",
+          "target": "/etc/zitadel/steps.yaml",
+          "type": "bind"
+        },
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "source": "secrets/zitadel-out",
+          "target": "/run/zitadel-out",
+          "type": "bind"
         }
       ]
     }

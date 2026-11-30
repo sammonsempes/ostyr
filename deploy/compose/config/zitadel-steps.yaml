@@ -1,0 +1,29 @@
+FirstInstance:
+  InstanceName: Ostyr
+  DefaultLanguage: en
+  MachineKeyPath: /run/zitadel-out/admin-key.json
+  LoginClientPatPath: /run/zitadel-out/login-client.pat
+  Org:
+    Name: ostyr-instance-admin
+    Human:
+      UserName: setup-human
+      FirstName: Setup
+      LastName: Human
+      Email:
+        Address: setup-human@zitadel
+        Verified: true
+      Password: ""
+      PasswordChangeRequired: false
+    Machine:
+      Machine:
+        Username: instance-admin
+        Name: instance-admin
+      MachineKey:
+        ExpirationDate: 2030-01-01T00:00:00Z
+        Type: 1
+    LoginClient:
+      Machine:
+        Username: login-client
+        Name: login-client
+      Pat:
+        ExpirationDate: 2030-01-01T00:00:00Z
