@@ -11,8 +11,8 @@ use core_pg::scope::tenant_scope;
 use site::{start_clickhouse, write_site, Site, Stub};
 use sla_report::schedule::load_report_file;
 use sla_report::serve::{
-    connected_pass, exit_code, one_pass, pass_fault_class, pause, run, run_round, serve, serving, start, store_state, PassFault, PassReport,
-    ServeError, ONE_SECOND,
+    connected_pass, early_reload, exit_code, one_pass, pass_fault_class, pause, run, run_round, serve, serving, start, store_state, PassFault,
+    PassReport, ServeError, ONE_SECOND,
 };
 use sla_report::settings::{load_settings, Live};
 use sla_report::types::StateMap;
@@ -126,7 +126,7 @@ fn file_names(site: &Site) -> Result<Vec<String>, Box<dyn std::error::Error>> {
 #[test]
 fn a_round_writes_the_report_and_the_state() -> TestResult {
     let fixture = fixture(REPORTS, rows)?;
-    let (end, stopped) = serving(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait)?;
+    let (end, stopped) = serving(&fixture.site.settings_file, ONE_ROUND, early_reload()?, &|| NOW, &no_wait)?;
     assert_eq!((end.rounds, end.clock_skips, stopped), (ONE_ROUND, 0, false));
     assert_eq!(file_names(&fixture.site)?, [format!("{WEEK_FILE}.csv"), format!("{WEEK_FILE}.json")]);
     let json = fs::read_to_string(fixture.site.out_dir.join(format!("{WEEK_FILE}.json")))?;
@@ -150,7 +150,7 @@ fn a_second_round_reads_the_state_and_sends_nothing() -> TestResult {
         reading.set(reading.get() + 1);
         reading.get()
     };
-    let (end, _) = serving(&fixture.site.settings_file, TWO_ROUNDS, &now, &no_wait)?;
+    let (end, _) = serving(&fixture.site.settings_file, TWO_ROUNDS, early_reload()?, &now, &no_wait)?;
     assert_eq!(end.rounds, TWO_ROUNDS);
     assert_eq!(requests_of(&fixture.stub)?.len(), REQUESTS_PER_FIGURE);
     Ok(())
@@ -160,8 +160,8 @@ fn a_second_round_reads_the_state_and_sends_nothing() -> TestResult {
 #[test]
 fn a_restart_resumes_from_the_state_file() -> TestResult {
     let fixture = fixture(REPORTS, rows)?;
-    serving(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait)?;
-    serving(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait)?;
+    serving(&fixture.site.settings_file, ONE_ROUND, early_reload()?, &|| NOW, &no_wait)?;
+    serving(&fixture.site.settings_file, ONE_ROUND, early_reload()?, &|| NOW, &no_wait)?;
     assert_eq!(requests_of(&fixture.stub)?.len(), REQUESTS_PER_FIGURE);
     Ok(())
 }
@@ -170,7 +170,7 @@ fn a_restart_resumes_from_the_state_file() -> TestResult {
 #[test]
 fn a_clock_that_does_not_advance_runs_nothing() -> TestResult {
     let fixture = fixture(REPORTS, rows)?;
-    let (end, _) = serving(&fixture.site.settings_file, TWO_ROUNDS, &|| NOW, &no_wait)?;
+    let (end, _) = serving(&fixture.site.settings_file, TWO_ROUNDS, early_reload()?, &|| NOW, &no_wait)?;
     assert_eq!((end.rounds, end.clock_skips), (TWO_ROUNDS, 1));
     Ok(())
 }
@@ -179,7 +179,7 @@ fn a_clock_that_does_not_advance_runs_nothing() -> TestResult {
 #[test]
 fn a_zero_clock_runs_nothing() -> TestResult {
     let fixture = fixture(REPORTS, rows)?;
-    let (end, _) = serving(&fixture.site.settings_file, ONE_ROUND, &|| 0, &no_wait)?;
+    let (end, _) = serving(&fixture.site.settings_file, ONE_ROUND, early_reload()?, &|| 0, &no_wait)?;
     assert_eq!((end.rounds, end.clock_skips), (ONE_ROUND, 1));
     assert!(requests_of(&fixture.stub)?.is_empty());
     Ok(())
@@ -189,7 +189,7 @@ fn a_zero_clock_runs_nothing() -> TestResult {
 #[test]
 fn the_round_cap_is_an_error_for_the_caller() -> TestResult {
     let fixture = fixture(REPORTS, rows)?;
-    let result = start(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait);
+    let result = start(&fixture.site.settings_file, ONE_ROUND, early_reload()?, &|| NOW, &no_wait);
     assert!(matches!(result, Err(ServeError::RoundCap)));
     Ok(())
 }
@@ -199,7 +199,7 @@ fn the_round_cap_is_an_error_for_the_caller() -> TestResult {
 fn a_start_that_cannot_read_its_settings_is_failed() -> TestResult {
     let fixture = fixture(REPORTS, rows)?;
     fs::remove_file(&fixture.site.settings_file)?;
-    let result = start(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait);
+    let result = start(&fixture.site.settings_file, ONE_ROUND, early_reload()?, &|| NOW, &no_wait);
     assert!(matches!(result, Err(ServeError::Failed(_))));
     Ok(())
 }
@@ -210,7 +210,7 @@ fn a_tenant_outside_the_grammar_stops_the_start() -> TestResult {
     let fixture = fixture(REPORTS, rows)?;
     let text = fs::read_to_string(&fixture.site.settings_file)?.replace("tenant: acme", "tenant: -x");
     fs::write(&fixture.site.settings_file, text)?;
-    assert!(serving(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait).is_err());
+    assert!(serving(&fixture.site.settings_file, ONE_ROUND, early_reload()?, &|| NOW, &no_wait).is_err());
     Ok(())
 }
 
@@ -219,7 +219,7 @@ fn a_tenant_outside_the_grammar_stops_the_start() -> TestResult {
 fn a_missing_report_file_stops_the_start() -> TestResult {
     let fixture = fixture(REPORTS, rows)?;
     fs::remove_file(&fixture.site.reports_file)?;
-    assert!(serving(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait).is_err());
+    assert!(serving(&fixture.site.settings_file, ONE_ROUND, early_reload()?, &|| NOW, &no_wait).is_err());
     Ok(())
 }
 
@@ -228,7 +228,7 @@ fn a_missing_report_file_stops_the_start() -> TestResult {
 fn a_corrupt_state_file_stops_the_start() -> TestResult {
     let fixture = fixture(REPORTS, rows)?;
     fs::write(&fixture.site.state_file, "- nope\n")?;
-    assert!(serving(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait).is_err());
+    assert!(serving(&fixture.site.settings_file, ONE_ROUND, early_reload()?, &|| NOW, &no_wait).is_err());
     Ok(())
 }
 
@@ -237,7 +237,7 @@ fn a_corrupt_state_file_stops_the_start() -> TestResult {
 fn an_unusable_audit_file_stops_the_start() -> TestResult {
     let fixture = fixture(REPORTS, rows)?;
     fs::create_dir(&fixture.site.audit_file)?;
-    assert!(serving(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait).is_err());
+    assert!(serving(&fixture.site.settings_file, ONE_ROUND, early_reload()?, &|| NOW, &no_wait).is_err());
     Ok(())
 }
 

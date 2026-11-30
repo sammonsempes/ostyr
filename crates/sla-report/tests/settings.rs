@@ -17,6 +17,17 @@ use std::sync::Arc;
 use tempfile::tempdir;
 
 
+const DRIVE_ROOT: &str = "C:";
+
+
+fn rooted(unix_path: &str) -> PathBuf {
+    match cfg!(windows) {
+        true => PathBuf::from(format!("{DRIVE_ROOT}{}", unix_path.replace('/', "\\"))),
+        false => PathBuf::from(unix_path),
+    }
+}
+
+
 const ROUND: u64 = 60;
 
 
@@ -43,11 +54,11 @@ const REPORTS: &str = "reports:\n  - id: weekly-web\n    tenant: acme\n    title
 
 fn settings() -> ServiceSettings {
     ServiceSettings {
-        fetch_settings: PathBuf::from("/etc/sla/fetch.yaml"),
-        reports_file: PathBuf::from("/etc/sla/reports.yaml"),
-        output_dir: PathBuf::from("/var/sla/out"),
-        state_file: PathBuf::from("/var/sla/state.yaml"),
-        audit_file: PathBuf::from("/var/sla/audit.log"),
+        fetch_settings: rooted("/etc/sla/fetch.yaml"),
+        reports_file: rooted("/etc/sla/reports.yaml"),
+        output_dir: rooted("/var/sla/out"),
+        state_file: rooted("/var/sla/state.yaml"),
+        audit_file: rooted("/var/sla/audit.log"),
         tenant: "acme".to_owned(),
         round_seconds: ROUND,
         max_gap_seconds: GAP,
@@ -152,7 +163,7 @@ fn every_path_must_be_absolute() -> TestResult {
 #[test]
 fn only_the_live_values_may_change() -> TestResult {
     let live = ServiceSettings {
-        fetch_settings: PathBuf::from("/etc/sla/other.yaml"),
+        fetch_settings: rooted("/etc/sla/other.yaml"),
         round_seconds: OTHER_ROUND,
         max_gap_seconds: GAP + 1,
         ..settings()
@@ -160,19 +171,19 @@ fn only_the_live_values_may_change() -> TestResult {
     assert!(!start_only_changed(&settings(), &live));
     let start_only = [
         ServiceSettings {
-            reports_file: PathBuf::from("/other"),
+            reports_file: rooted("/other"),
             ..settings()
         },
         ServiceSettings {
-            output_dir: PathBuf::from("/other"),
+            output_dir: rooted("/other"),
             ..settings()
         },
         ServiceSettings {
-            state_file: PathBuf::from("/other"),
+            state_file: rooted("/other"),
             ..settings()
         },
         ServiceSettings {
-            audit_file: PathBuf::from("/other"),
+            audit_file: rooted("/other"),
             ..settings()
         },
         ServiceSettings {
@@ -198,11 +209,11 @@ fn the_state_lists_every_field() -> TestResult {
 
 #[test]
 fn the_reload_context_names_the_module_and_the_audit_tenant() -> TestResult {
-    let context = reload_context(&PathBuf::from("/etc/sla/service.yaml"), "settings");
+    let context = reload_context(&rooted("/etc/sla/service.yaml"), "settings");
     assert_eq!(context.module, MODULE);
     assert_eq!(context.actor_id, MODULE);
     assert_eq!(context.tenant, core_audit::tenant::AUDIT_TENANT);
-    assert_eq!(context.target, "/etc/sla/service.yaml");
+    assert_eq!(context.target, rooted("/etc/sla/service.yaml").display().to_string());
     assert_eq!(context.request_id, "settings");
     Ok(())
 }
@@ -235,14 +246,16 @@ fn a_reload_applies_live_values_and_refuses_start_only_changes() -> TestResult {
 
 #[test]
 fn a_report_file_error_keeps_its_config_cause_or_names_the_file() -> TestResult {
-    let file = PathBuf::from("/etc/sla/reports.yaml");
+    let file = rooted("/etc/sla/reports.yaml");
     let config = ConfigError::WatchedFile {
         file: "inner".to_owned(),
         reason: "why".to_owned(),
     };
     assert!(matches!(reports_error(&file, ScheduleError::Config(config)), ConfigError::WatchedFile { file: inner, .. } if inner == "inner"));
     let named = reports_error(&file, ScheduleError::OutOfRange);
-    assert!(matches!(named, ConfigError::WatchedFile { file: named_file, .. } if named_file == "/etc/sla/reports.yaml"));
+    assert!(
+        matches!(named, ConfigError::WatchedFile { file: named_file, .. } if named_file == rooted("/etc/sla/reports.yaml").display().to_string())
+    );
     Ok(())
 }
 

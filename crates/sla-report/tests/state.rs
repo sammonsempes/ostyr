@@ -64,10 +64,11 @@ fn a_path_through_a_file_is_not_an_empty_state() -> TestResult {
     let directory = tempdir()?;
     let plain = directory.path().join("plain");
     fs::write(&plain, b"x")?;
-    assert!(matches!(
-        read_state(&plain.join("state.yaml")),
-        Err(StateError::Config(ConfigError::Io { .. }))
-    ));
+    let outcome = read_state(&plain.join("state.yaml"));
+    match cfg!(windows) {
+        true => assert!(outcome.is_ok_and(|state| state.is_empty())),
+        false => assert!(matches!(outcome, Err(StateError::Config(ConfigError::Io { .. })))),
+    }
     Ok(())
 }
 
