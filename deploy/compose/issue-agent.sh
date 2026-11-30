@@ -21,6 +21,7 @@ readonly RELAY_PORT=7443
 readonly SERVER_NAME=gateway
 readonly SERIAL_RANDOM_BYTES=16
 readonly LEDGER_WAIT_SECONDS=30
+readonly ERROR_TEXT_BYTES=200
 readonly NAME_RE='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
 readonly OCTET_RE='^(0|[1-9][0-9]{0,2})$'
 readonly IPV4_RE='^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)$'
@@ -120,9 +121,12 @@ readonly serial_hex
 printf 'subjectAltName=URI:urn:ostyr:agent:%s:%s\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=clientAuth\n' "$TENANT" "$AGENT_ID" >"$work/leaf.ext"
 "$OPENSSL" genpkey -algorithm EC -pkeyopt "ec_paramgen_curve:$CURVE" -out "$OUT_DIR/agent.key"
 "$OPENSSL" req -new -key "$OUT_DIR/agent.key" -subj "/CN=$AGENT_ID" -out "$work/agent.csr"
+ca_public="$("$OPENSSL" x509 -in "$SECRETS_DIR/agent_ca.crt" -noout -pubkey 2>/dev/null)" || fail "the agent CA certificate cannot be read"
+ca_key_public="$("$OPENSSL" pkey -in "$SECRETS_DIR/agent_ca.key" -passin pass: -pubout 2>/dev/null)" || fail "the agent CA key cannot be read"
+[ "$ca_public" = "$ca_key_public" ] || fail "the agent CA certificate does not match its key"
 "$OPENSSL" x509 -req -in "$work/agent.csr" -CA "$SECRETS_DIR/agent_ca.crt" -CAkey "$SECRETS_DIR/agent_ca.key" -set_serial "0x$serial_hex" \
-    -days "$CERT_DAYS" -extfile "$work/leaf.ext" -out "$OUT_DIR/agent.crt" 2>/dev/null ||
-    fail "the agent CA certificate does not match its key"
+    -days "$CERT_DAYS" -extfile "$work/leaf.ext" -out "$OUT_DIR/agent.crt" 2>"$work/sign.err" ||
+    fail "signing the agent certificate failed: $(head -n 1 "$work/sign.err" | tr -cd '[:print:]' | head -c "$ERROR_TEXT_BYTES")"
 rm -rf -- "$work"
 
 "$OPENSSL" verify -CAfile "$SECRETS_DIR/agent_ca.crt" -purpose sslclient "$OUT_DIR/agent.crt" >/dev/null || fail "the new certificate does not verify against the agent CA"
@@ -141,6 +145,9 @@ readonly fingerprint
 cp -- "$SECRETS_DIR/ca.crt" "$OUT_DIR/platform-ca.pem"
 printf 'server: %s:%s\nserver_name: %s\ntenant: %s\nagent_id: %s\n' "$RELAY_ADDRESS" "$RELAY_PORT" "$SERVER_NAME" "$TENANT" "$AGENT_ID" >"$OUT_DIR/enrol.yaml"
 
+digest="$(cd "$OUT_DIR" && sha256sum "${BUNDLE_FILES[@]}" | sha256sum | cut -d' ' -f1)"
+readonly digest
+
 if [ -e "$LEDGER" ] || [ -L "$LEDGER" ]; then
     refuse_unsafe_file "$LEDGER" 600
 fi
@@ -150,8 +157,5 @@ ca_fingerprint="$("$OPENSSL" x509 -in "$SECRETS_DIR/agent_ca.crt" -outform DER |
 readonly ca_fingerprint
 printf '%s %s %s %s %s\n' "$serial" "$TENANT" "$AGENT_ID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$ca_fingerprint" >&"$ledger_fd"
 exec {ledger_fd}>&-
-
-digest="$(cd "$OUT_DIR" && sha256sum "${BUNDLE_FILES[@]}" | sha256sum | cut -d' ' -f1)"
-readonly digest
 finished=1
 printf 'bundle: %s\nmanifest_digest: %s\nserial: %s\nfingerprint_sha256: %s\n' "$OUT_DIR" "$digest" "$serial" "$fingerprint"
