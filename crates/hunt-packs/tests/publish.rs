@@ -3,18 +3,23 @@ mod common;
 
 use alerts::error::StoreError;
 use alerts::model::Alert;
+use cases::error::CaseStoreError;
+use cases::model::Case;
 use common::types::TestResult;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, TenantScope};
 use core_pg::transaction::{BEGIN_SQL, COMMIT_SQL, ROLLBACK_SQL};
-use hunt_packs::finding_alerts::{day_of, Publication, Target, MAX_FINDING_ENTITIES, MAX_HUNT_ENTITY_ALERTS_PER_DAY};
+use hunt_packs::finding_alerts::{
+    day_of, Publication, Target, MAX_FINDING_ENTITIES, MAX_HUNT_CASES_PER_DAY, MAX_HUNT_ENTITY_ALERTS_PER_DAY, OVERFLOW_TITLE,
+};
 use hunt_packs::model::EntityKind;
 use hunt_packs::publish::{
-    publish_window, running, PublishError, Published, Stage, ADD_SQL, BUDGET_KEEP_DAYS, IDLE_SQL, LOCK_SQL, PRUNE_SQL, USED_SQL,
+    publish_window, running, CaseCounts, PublishError, Published, Stage, ADD_SQL, BUDGET_KEEP_DAYS, CASE_ADD_SQL, CASE_LOCK_SQL, CASE_PRUNE_SQL,
+    CASE_USED_SQL, IDLE_SQL, LOCK_SQL, PRUNE_SQL, USED_SQL,
 };
 use hunt_packs::schedule::RunWindow;
 use hunt_packs::store::{Param, FINDING_CONFLICT, FINDING_INSERTED, FINDING_REPLAY, FINDING_SQL, SET_SQL, STATEMENT_DEADLINE};
-use hunt_packs::types::{ControlFuture, ExecFuture, InsertFuture};
+use hunt_packs::types::{CaseFuture, ControlFuture, ExecFuture, InsertFuture};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::future::ready;
@@ -42,7 +47,18 @@ const THREE: usize = 3;
 const KEPT_DAYS: i64 = 8;
 
 
-const FAILING_STATEMENTS: usize = 7;
+const FAILING_STATEMENTS: usize = 11;
+
+
+#[derive(Clone, Copy)]
+enum CaseMode {
+    Open,
+    Join,
+    Full,
+    Raced,
+    Refused,
+    Database,
+}
 
 
 /// What the fake store answers and where it fails.
@@ -52,6 +68,10 @@ struct Script {
     finding: Vec<i64>,
     lock: Vec<i64>,
     used: Vec<i64>,
+    case_used: Vec<i64>,
+    case_lock: Vec<i64>,
+    case_add: Vec<i64>,
+    case_mode: CaseMode,
     add: Vec<i64>,
     done: Vec<i64>,
     insert: InsertMode,
@@ -67,6 +87,7 @@ struct Script {
 #[derive(Clone, Copy)]
 enum InsertMode {
     Count,
+    Nothing,
     Database,
     Refused,
 }
@@ -78,6 +99,10 @@ fn script() -> Script {
         finding: vec![FINDING_INSERTED],
         lock: vec![1],
         used: Vec::new(),
+        case_used: Vec::new(),
+        case_lock: vec![1],
+        case_add: vec![1],
+        case_mode: CaseMode::Open,
         add: vec![1],
         done: vec![END],
         insert: InsertMode::Count,
@@ -113,6 +138,10 @@ fn label(sql: &str) -> &'static str {
         (USED_SQL, "used"),
         (ADD_SQL, "add"),
         (PRUNE_SQL, "prune"),
+        (CASE_LOCK_SQL, "case_lock"),
+        (CASE_USED_SQL, "case_used"),
+        (CASE_ADD_SQL, "case_add"),
+        (CASE_PRUNE_SQL, "case_prune"),
         (FINDING_SQL, "finding"),
         (SET_SQL, "done"),
         (BEGIN_SQL, "begin"),
@@ -130,12 +159,14 @@ struct Outcome {
     result: Result<Published, PublishError>,
     events: Vec<String>,
     alerts: Vec<Alert>,
+    cases: Vec<(String, String)>,
 }
 
 
 async fn drive(plan: &Script, publication: &Publication) -> Outcome {
     let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     let sent: Rc<RefCell<Vec<Alert>>> = Rc::new(RefCell::new(Vec::new()));
+    let opened: Rc<RefCell<Vec<(String, String)>>> = Rc::new(RefCell::new(Vec::new()));
     let log = Rc::clone(&events);
     let answers = plan.clone();
     let mut exec = move |_scope: &TenantScope, sql: &'static str, params: Vec<Param>| -> ExecFuture<'static> {
@@ -154,6 +185,15 @@ async fn drive(plan: &Script, publication: &Publication) -> Outcome {
                     Ok(rows)
                 }
                 (PRUNE_SQL, _) => Ok(vec![0]),
+                (CASE_LOCK_SQL, _) => Ok(answers.case_lock.clone()),
+                (CASE_USED_SQL, _) => Ok(answers.case_used.clone()),
+                (CASE_ADD_SQL, [Param::Int(_), Param::Int(added)]) => {
+                    let mut rows = answers.case_add.clone();
+                    rows.push(*added);
+                    rows.truncate(answers.case_add.len());
+                    Ok(rows)
+                }
+                (CASE_PRUNE_SQL, _) => Ok(vec![0]),
                 (SET_SQL, _) => Ok(answers.done.clone()),
                 _ => Err(PgError::InvalidTenant),
             }
@@ -169,8 +209,24 @@ async fn drive(plan: &Script, publication: &Publication) -> Outcome {
         insert_sent.borrow_mut().extend(found);
         Box::pin(ready(match mode {
             InsertMode::Count => Ok(count),
+            InsertMode::Nothing => Ok(0),
             InsertMode::Database => Err(StoreError::Pg(PgError::LegacyRecords)),
             InsertMode::Refused => Err(StoreError::BadSummary),
+        }))
+    };
+    let case_log = Rc::clone(&events);
+    let case_calls = Rc::clone(&opened);
+    let case_mode = plan.case_mode;
+    let mut cases = move |_scope: &TenantScope, case: Case, key: String, _alert: String| -> CaseFuture<'static> {
+        case_log.borrow_mut().push("case".to_owned());
+        case_calls.borrow_mut().push((key, case.title));
+        Box::pin(ready(match case_mode {
+            CaseMode::Open => Ok(true),
+            CaseMode::Join => Ok(false),
+            CaseMode::Full => Err(CaseStoreError::Full { what: "alerts", limit: 1 }),
+            CaseMode::Raced => Err(CaseStoreError::ClosedRace),
+            CaseMode::Refused => Err(CaseStoreError::BadAlertId),
+            CaseMode::Database => Err(CaseStoreError::Pg(PgError::LegacyRecords)),
         }))
     };
     let control_log = Rc::clone(&events);
@@ -190,13 +246,15 @@ async fn drive(plan: &Script, publication: &Publication) -> Outcome {
     let watched = Rc::clone(&events);
     let limit = plan.stop_after;
     let stopped = move || watched.borrow().len() >= limit;
-    let result = publish_window(&mut exec, &mut insert, &mut control, &stopped, publication).await;
+    let result = publish_window(&mut exec, &mut insert, &mut cases, &mut control, &stopped, publication).await;
     let seen = events.borrow().clone();
     let written = sent.borrow().clone();
+    let attached = opened.borrow().clone();
     Outcome {
         result,
         events: seen,
         alerts: written,
+        cases: attached,
     }
 }
 
@@ -212,7 +270,25 @@ async fn the_statements_run_in_one_transaction_in_the_prescribed_order() -> Test
     let outcome = drive(&plan, &publication(&plan)).await;
     assert_eq!(
         outcome.events,
-        names(&["begin", "idle", "finding", "lock", "used", "insert", "add", "prune", "done", "commit"])
+        names(&[
+            "begin",
+            "idle",
+            "finding",
+            "lock",
+            "used",
+            "insert",
+            "insert",
+            "add",
+            "prune",
+            "case_lock",
+            "case_used",
+            "case",
+            "case",
+            "case_add",
+            "case_prune",
+            "done",
+            "commit"
+        ])
     );
     let published = outcome.result?;
     assert_eq!((published.stored, published.inserted, published.omitted), (END, HALF_COUNT, 0));
@@ -320,7 +396,26 @@ async fn an_entity_less_finding_takes_no_budget() -> TestResult {
         ..script()
     };
     let outcome = drive(&plan, &publication(&plan)).await;
-    assert_eq!(outcome.events, names(&["begin", "idle", "finding", "insert", "done", "commit"]));
+    assert_eq!(
+        outcome.events,
+        names(&[
+            "begin",
+            "idle",
+            "finding",
+            "insert",
+            "case_lock",
+            "case_used",
+            "case",
+            "case_add",
+            "case_prune",
+            "done",
+            "commit"
+        ])
+    );
+    assert_eq!(
+        outcome.cases.iter().map(|(key, _title)| key.as_str()).collect::<Vec<_>>(),
+        vec!["hunt-pack:rarity.rare"]
+    );
     assert_eq!(outcome.result?.inserted, 1);
     let bound = Script {
         target: Target::Bound,
@@ -341,6 +436,10 @@ async fn an_entity_less_finding_takes_no_budget() -> TestResult {
 #[tokio::test]
 async fn every_failing_statement_rolls_back_and_names_its_stage() -> TestResult {
     let cases: [(&'static str, Stage, bool); FAILING_STATEMENTS] = [
+        (CASE_LOCK_SQL, Stage::Cases, true),
+        (CASE_USED_SQL, Stage::Cases, true),
+        (CASE_ADD_SQL, Stage::Cases, true),
+        (CASE_PRUNE_SQL, Stage::Cases, true),
         (FINDING_SQL, Stage::Finding, true),
         (LOCK_SQL, Stage::Alerts, true),
         (USED_SQL, Stage::Alerts, true),
@@ -555,3 +654,174 @@ async fn a_count_that_does_not_fit_the_store_is_a_refusal_not_a_failure() -> Tes
     assert_eq!(outcome.alerts.len(), 0);
     Ok(())
 }
+
+
+#[tokio::test]
+async fn a_new_alert_opens_its_keyed_low_case_in_key_order_with_a_pack_title() -> TestResult {
+    let plan = Script {
+        names: (0..EIGHT).map(|index| format!("host{index}")).collect(),
+        ..script()
+    };
+    let outcome = drive(&plan, &publication(&plan)).await;
+    let published = outcome.result?;
+    assert_eq!(
+        published.cases,
+        CaseCounts {
+            opened: EIGHT,
+            ..CaseCounts::default()
+        }
+    );
+    let keys: Vec<&str> = outcome.cases.iter().map(|(key, _title)| key.as_str()).collect();
+    let mut sorted = keys.clone();
+    sorted.sort_unstable();
+    assert_eq!(keys, sorted);
+    assert!(keys
+        .iter()
+        .all(|key| key.starts_with("hunt-entity:host:") && key.len() == "hunt-entity:host:".len() + SHA_HEX));
+    assert!(outcome.cases.iter().all(|(_key, title)| title == "Hunt finding: rarity.rare"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn replayed_alerts_open_no_case_and_take_no_case_lock() -> TestResult {
+    let plan = Script {
+        insert: InsertMode::Nothing,
+        ..script()
+    };
+    let outcome = drive(&plan, &publication(&plan)).await;
+    assert!(outcome.cases.is_empty());
+    assert!(!outcome.events.iter().any(|event| event.starts_with("case")));
+    assert_eq!(outcome.result?.cases, CaseCounts::default());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn past_the_daily_case_budget_the_alerts_go_to_the_day_overflow_case() -> TestResult {
+    let spent = Script {
+        case_used: vec![MAX_HUNT_CASES_PER_DAY as i64],
+        ..script()
+    };
+    let outcome = drive(&spent, &publication(&spent)).await;
+    let day = day_of(END);
+    assert!(outcome
+        .cases
+        .iter()
+        .all(|(key, title)| *key == format!("hunt-overflow:{day}") && title == OVERFLOW_TITLE));
+    let published = outcome.result?;
+    assert_eq!((published.cases.opened, published.cases.overflow), (HALF_COUNT, HALF_COUNT));
+    let last_one = Script {
+        case_used: vec![MAX_HUNT_CASES_PER_DAY as i64 - 1],
+        ..script()
+    };
+    let split = drive(&last_one, &publication(&last_one)).await;
+    assert_eq!(split.cases.iter().filter(|(key, _title)| key.starts_with("hunt-entity:")).count(), 1);
+    assert_eq!(split.result?.cases.overflow, 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_case_outcome_other_than_a_database_failure_leaves_only_the_alert_unattached() -> TestResult {
+    let expected = [
+        (CaseMode::Join, CaseCounts::default()),
+        (
+            CaseMode::Full,
+            CaseCounts {
+                full: HALF_COUNT,
+                ..CaseCounts::default()
+            },
+        ),
+        (
+            CaseMode::Raced,
+            CaseCounts {
+                closed_race: HALF_COUNT,
+                ..CaseCounts::default()
+            },
+        ),
+        (
+            CaseMode::Refused,
+            CaseCounts {
+                refused: HALF_COUNT,
+                ..CaseCounts::default()
+            },
+        ),
+    ];
+    for (mode, counts) in expected {
+        let plan = Script { case_mode: mode, ..script() };
+        let outcome = drive(&plan, &publication(&plan)).await;
+        assert!(outcome.events.iter().any(|event| event == "commit"));
+        assert_eq!(outcome.result?.cases, counts);
+    }
+    let failing = Script {
+        case_mode: CaseMode::Database,
+        ..script()
+    };
+    let outcome = drive(&failing, &publication(&failing)).await;
+    assert_eq!(outcome.result.err().map(|error| error.stage), Some(Stage::Cases));
+    assert!(!outcome.events.iter().any(|event| event == "done" || event == "commit"));
+    assert_eq!(outcome.events.last().map(String::as_str), Some("rollback"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn bad_replies_of_the_case_budget_statements_and_a_stop_in_the_case_step_roll_back() -> TestResult {
+    let bad = [
+        Script {
+            case_used: vec![1, HALF_COUNT as i64],
+            ..script()
+        },
+        Script {
+            case_used: vec![-1],
+            ..script()
+        },
+        Script {
+            case_lock: Vec::new(),
+            ..script()
+        },
+        Script {
+            case_add: Vec::new(),
+            ..script()
+        },
+    ];
+    for plan in &bad {
+        let outcome = drive(plan, &publication(plan)).await;
+        assert_eq!(outcome.result.err().map(|error| error.stage), Some(Stage::Cases));
+    }
+    let plan = script();
+    let full = drive(&plan, &publication(&plan)).await;
+    let before_cases = full.events.iter().position(|event| event == "case_lock").ok_or("no case step")?;
+    let after_cases = full.events.iter().position(|event| event == "case_prune").ok_or("no case end")?;
+    for limit in before_cases..=after_cases {
+        let stopping = Script {
+            stop_after: limit,
+            ..script()
+        };
+        let outcome = drive(&stopping, &publication(&stopping)).await;
+        assert_eq!(outcome.result.err().map(|error| error.stage), Some(Stage::Stopped), "{limit}");
+        assert!(!outcome.events.iter().any(|event| event == "done"), "{limit}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn the_case_budget_statements_are_tenant_led_and_keyed_on_the_day() -> TestResult {
+    assert!(CASE_LOCK_SQL.contains("hashtextextended('hunt_case_budget/' || $1::text, 0::bigint)"));
+    assert!(CASE_USED_SQL.contains("WHERE tenant = $1 AND day = $2"));
+    assert!(CASE_ADD_SQL.contains("ON CONFLICT (tenant, day) DO UPDATE SET opened = hunt_case_budget.opened + EXCLUDED.opened"));
+    assert!(CASE_PRUNE_SQL.contains("DELETE FROM hunt_case_budget WHERE tenant = $1 AND day < $2"));
+    assert_eq!(MAX_HUNT_CASES_PER_DAY, HUNDRED);
+    Ok(())
+}
+
+
+const SHA_HEX: usize = 64;
+
+
+const EIGHT: usize = 8;
+
+
+const HUNDRED: u64 = 100;

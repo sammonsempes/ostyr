@@ -1,6 +1,8 @@
 #![cfg(unix)]
 
 
+#[path = "common/cases.rs"]
+mod case_replies;
 mod common;
 #[path = "common/gate.rs"]
 mod gate;
@@ -13,7 +15,7 @@ use core_audit::log::open_file_log;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::load::load_file as load_settings_file;
 use core_config::signal::EarlySignals;
-use core_pg::migrate::{digest_of, migration_deadline, MIGRATION_CLIENT_MARGIN};
+use core_pg::migrate::{migration_deadline, MIGRATION_CLIENT_MARGIN};
 use core_pg::query::{CLIENT_DEADLINE_MARGIN, QUERY_WINDOWS};
 use core_pg::transaction::{BEGIN_SQL, COMMIT_SQL};
 use hunt_packs::model::HuntPack;
@@ -168,24 +170,12 @@ async fn fake_with(handler: Handler) -> Result<(Fake, String), Box<dyn std::erro
 }
 
 
-const ALERTS_APPLIED_MARK: &str = "namespace OPERATOR(pg_catalog.=) 'alerts'";
-
-
-/// The applied records of the `alerts` namespace, as the alerts service would have left them.
-fn alerts_applied() -> Reply {
-    Reply::Rows(
-        alerts::store::MIGRATIONS
-            .iter()
-            .map(|migration| vec!["alerts".to_owned(), migration.version.to_owned(), digest_of(migration.sql)])
-            .collect(),
-    )
-}
-
-
 fn accepting() -> Handler {
     Arc::new(|sql| {
-        if sql.contains(ALERTS_APPLIED_MARK) {
-            alerts_applied()
+        if sql.contains(case_replies::ALERTS_MARK) {
+            case_replies::alerts_applied()
+        } else if sql.contains(case_replies::CASES_MARK) {
+            case_replies::cases_applied(usize::MAX)
         } else {
             Reply::Done
         }
@@ -901,8 +891,12 @@ const STORED_END: i64 = 1_700_000_000;
 
 fn publishing() -> Handler {
     Arc::new(|sql| {
-        if sql.contains(ALERTS_APPLIED_MARK) {
-            alerts_applied()
+        if sql.contains(case_replies::ALERTS_MARK) {
+            case_replies::alerts_applied()
+        } else if sql.contains(case_replies::CASES_MARK) {
+            case_replies::cases_applied(usize::MAX)
+        } else if let Some(reply) = case_replies::case_reply(sql) {
+            reply
         } else if sql == FINDING_SQL {
             Reply::Typed {
                 parameters: vec![TEXT_OID, TEXT_OID, INT8_OID, INT8_OID, INT8_OID, INT8_OID],
@@ -959,7 +953,8 @@ async fn a_finding_goes_through_the_service_publish_transaction_and_its_alert_is
     let at = |needle: &str| seen.iter().position(|statement| statement.contains(needle));
     assert!(at(BEGIN_SQL) < at("INSERT INTO hunt_pack_findings"));
     assert!(at("INSERT INTO hunt_pack_findings") < at("INSERT INTO alerts"));
-    assert!(at("INSERT INTO alerts") < at("INSERT INTO hunt_pack_runs"));
+    assert!(at("INSERT INTO alerts") < at("INSERT INTO cases"));
+    assert!(at("INSERT INTO cases") < at("INSERT INTO hunt_pack_runs"));
     assert!(at("INSERT INTO hunt_pack_runs") < at(COMMIT_SQL));
     Ok(())
 }

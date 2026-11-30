@@ -3226,6 +3226,7 @@ version = "0.0.0"
 dependencies = [
  "alerts",
  "axum",
+ "cases",
  "chrono",
  "core-api",
  "core-audit",

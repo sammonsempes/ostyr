@@ -96,6 +96,8 @@ pub enum CaseStoreError {
     NotFound,
     #[error("alert not found in this tenant")]
     AlertNotFound,
+    #[error("the open case of the key closed twice during the attach")]
+    ClosedRace,
     #[error("a case with this id exists")]
     Exists,
     #[error("the case changed since it was read")]

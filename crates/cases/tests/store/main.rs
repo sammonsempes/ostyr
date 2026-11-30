@@ -1,5 +1,6 @@
 mod actions;
 mod appends;
+mod keyed;
 mod links;
 mod memory;
 mod observables;

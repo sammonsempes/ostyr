@@ -10,7 +10,7 @@ use hunt_packs::finding_alerts::Publication;
 use hunt_packs::finding_alerts::{Target, MICROS_PER_SECOND};
 use hunt_packs::model::EntityKind;
 use hunt_packs::model::{Baseline, Cost, HuntPack, Source};
-use hunt_packs::publish::{publish_window, ADD_SQL, LOCK_SQL, PRUNE_SQL, USED_SQL};
+use hunt_packs::publish::{publish_window, ADD_SQL, CASE_ADD_SQL, CASE_LOCK_SQL, CASE_PRUNE_SQL, CASE_USED_SQL, LOCK_SQL, PRUNE_SQL, USED_SQL};
 use hunt_packs::run::{Entities, HuntOutcome, RunError, WideText};
 use hunt_packs::schedule::{due_runs, RunWindow, ScheduleError};
 use hunt_packs::store::{last_done, record_done, Param, FINDING_CONFLICT, FINDING_INSERTED, FINDING_REPLAY, FINDING_SQL, GET_SQL, SET_SQL};
@@ -149,6 +149,7 @@ struct Wiring {
     raise: Option<(Rc<Cell<bool>>, &'static str)>,
     stop: Option<Rc<Cell<bool>>>,
     insert_error: Option<fn() -> StoreError>,
+    case_error: Option<fn() -> cases::error::CaseStoreError>,
     control_failing: &'static str,
 }
 
@@ -177,11 +178,13 @@ fn wired(store: &Store, calls: &Calls, wiring: Wiring) -> impl FnMut(Publication
         raise,
         stop,
         insert_error,
+        case_error,
         control_failing,
     } = wiring;
     move |publication| -> PublishFuture {
         let mut inner = fake_full(&shared, &counter, failing, raise.clone());
         let writes = Rc::clone(&shared);
+        let writes_cases = Rc::clone(&shared);
         let boundaries = Rc::clone(&shared);
         let saved: Snapshot = Rc::new(RefCell::new(None));
         let stop_flag = stop.clone();
@@ -196,6 +199,13 @@ fn wired(store: &Store, calls: &Calls, wiring: Wiring) -> impl FnMut(Publication
                     .count();
                 Box::pin(ready(insert_error.map_or(Ok(fresh), |make| Err(make()))))
             };
+            let case_store = Rc::clone(&writes_cases);
+            let mut cases =
+                move |scope: &TenantScope, _case: cases::model::Case, key: String, _alert: String| -> hunt_packs::types::CaseFuture<'static> {
+                    let tenant = tenant_of(scope).to_owned();
+                    let opened = case_store.borrow_mut().insert((tenant, format!("case#{key}")), 1).is_none();
+                    Box::pin(ready(case_error.map_or(Ok(opened), |make| Err(make()))))
+                };
             let mut control = move |sql: &'static str| -> ControlFuture<'static> {
                 let seen = boundaries.borrow().get(&("ctl".to_owned(), sql.to_owned())).copied().unwrap_or(0);
                 boundaries.borrow_mut().insert(("ctl".to_owned(), sql.to_owned()), seen + 1);
@@ -212,7 +222,7 @@ fn wired(store: &Store, calls: &Calls, wiring: Wiring) -> impl FnMut(Publication
                 Box::pin(ready(if sql == control_failing { Err(PgError::LegacyRecords) } else { Ok(()) }))
             };
             let stopped = move || stop_flag.as_ref().is_some_and(|flag| flag.get());
-            publish_window(&mut exec, &mut insert, &mut control, &stopped, &publication).await
+            publish_window(&mut exec, &mut insert, &mut cases, &mut control, &stopped, &publication).await
         })
     }
 }
@@ -248,6 +258,14 @@ fn answer(store: &Store, scope: &TenantScope, sql: &'static str, params: &[Param
             Ok(vec![*total])
         }
         (PRUNE_SQL, [Param::Int(_)]) => Ok(vec![0]),
+        (CASE_LOCK_SQL, []) => Ok(vec![1]),
+        (CASE_USED_SQL, [Param::Int(day)]) => Ok(map.get(&(tenant, format!("case_budget#{day}"))).copied().into_iter().collect()),
+        (CASE_ADD_SQL, [Param::Int(day), Param::Int(added)]) => {
+            let total = map.entry((tenant, format!("case_budget#{day}"))).or_insert(0);
+            *total += *added;
+            Ok(vec![*total])
+        }
+        (CASE_PRUNE_SQL, [Param::Int(_)]) => Ok(vec![0]),
         _ => Err(PgError::InvalidTenant),
     }
 }
@@ -616,7 +634,7 @@ async fn the_per_tick_cap_defers_the_rest() -> TestResult {
     assert_eq!(*log.borrow(), vec![call("a", "p", H3), call("a", "p", H4)]);
     assert_eq!(stored(&store, "a", "p"), Some(H4));
     assert_eq!(stored(&store, "a", "q"), None);
-    assert_eq!(*calls.borrow() - before, 1 + TWO + 1);
+    assert_eq!(*calls.borrow() - before, 1 + TWO + 1 + FOUR);
     Ok(())
 }
 
@@ -1633,5 +1651,54 @@ fn the_publication_names_its_target_and_needs_a_clock_that_fits_microseconds() -
         publication_of("a", &stat, &window, &plain, i64::MAX),
         Err(PackStatus::StoreFailed(_))
     ));
+    Ok(())
+}
+
+
+fn case_pg_failure() -> cases::error::CaseStoreError {
+    cases::error::CaseStoreError::Pg(PgError::LegacyRecords)
+}
+
+
+#[tokio::test]
+async fn a_failed_case_store_rolls_back_counts_once_and_skips_the_later_windows() -> TestResult {
+    let (store, calls, _log) = fresh();
+    let mut broken = wired(
+        &store,
+        &calls,
+        Wiring {
+            case_error: Some(case_pg_failure),
+            ..Wiring::default()
+        },
+    );
+    let mut exec = fake(&store, &calls);
+    let mut run = entity_run(&["h1"]);
+    let packs = [pack("p", Source::Clickhouse), pack("q", Source::Clickhouse)];
+    let report = tick(
+        &tenants(&["a"]),
+        &packs,
+        H4 + SLACK,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks(&mut run, &mut broken),
+    )
+    .await?;
+    let statuses: Vec<&PackStatus> = report.packs.iter().map(|entry| &entry.status).collect();
+    assert!(matches!(statuses.first(), Some(PackStatus::CaseStoreFailed(_))));
+    assert!(statuses.iter().skip(1).all(|status| **status == PackStatus::AlertsStoreDown));
+    assert_eq!((report.cases_failed, report.stores_failed, report.alerts_skipped), (1, 1, 1));
+    assert_eq!(stored(&store, "a", "p"), None);
+    let mut healthy = publisher(&store, &calls);
+    let next = tick(
+        &tenants(&["a"]),
+        &packs,
+        H4 + SLACK,
+        &TickLimits::default(),
+        &mut exec,
+        &mut hooks(&mut run, &mut healthy),
+    )
+    .await?;
+    assert!(next.packs.iter().all(|entry| entry.status == PackStatus::Done));
+    assert_eq!(next.cases.opened, 1);
     Ok(())
 }
