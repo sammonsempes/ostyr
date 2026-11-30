@@ -63,6 +63,12 @@ pub enum DirAclError {
     IdentityMismatch { path: PathBuf },
     #[error("cannot open {} for the walk: {kind:?}", .path.display())]
     Open { path: PathBuf, kind: std::io::ErrorKind },
+    #[error("{} grants {bits:#010x} to {sid}, which is not a trusted principal and may not read it", .path.display())]
+    UntrustedRead { path: PathBuf, sid: String, bits: u32 },
+    #[error("{} is held open by another process", .path.display())]
+    InUse { path: PathBuf },
+    #[error("{} is larger than {max} bytes", .path.display())]
+    TooLarge { path: PathBuf, max: u64 },
     #[error("invalid SID: {0}")]
     InvalidSid(&'static str),
     #[error("malformed security descriptor: {0}")]
@@ -611,6 +617,10 @@ pub enum ServiceError {
     #[error("{operation} failed: {kind:?}")]
     Io { operation: &'static str, kind: std::io::ErrorKind },
 }
+
+
+/// Judges a descriptor read from an opened file: the path shown in a refusal, the descriptor, the trusted principals.
+pub type DescriptorJudge = fn(&std::path::Path, &ParsedDescriptor, &Principals) -> Result<(), DirAclError>;
 
 
 /// The fixed result of a judged kill; the codes are Win32 error codes or wait results, nothing else.

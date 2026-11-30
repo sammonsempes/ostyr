@@ -124,6 +124,12 @@ pub enum ChannelError {
         #[source]
         source: SecretFileError,
     },
+    #[error("{}: refused: {source}", .path.display())]
+    FileAcl {
+        path: PathBuf,
+        #[source]
+        source: sys_windows::types::DirAclError,
+    },
     #[error("{path}: {source}")]
     Pem {
         path: PathBuf,
@@ -306,6 +312,12 @@ pub enum AppError {
     Sequence(PathBuf),
     #[error("spool directory of {} is refused: {reason}", .path.display())]
     SpoolDir { path: PathBuf, reason: SpoolDirReason },
+    #[error("{}: refused: {source}", .path.display())]
+    FileAcl {
+        path: PathBuf,
+        #[source]
+        source: sys_windows::types::DirAclError,
+    },
     #[error("spool directory ACL refused: {0}")]
     SpoolDirAcl(#[from] sys_windows::types::DirAclError),
     #[error("agent session abandoned after {attempts} consecutive failed attempts, last error: {last:?}")]

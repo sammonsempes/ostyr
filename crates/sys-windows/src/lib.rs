@@ -5,6 +5,7 @@ pub mod job_command;
 pub mod job_output;
 pub mod job_spawn;
 pub mod judge;
+pub mod judged_file;
 pub mod native;
 pub mod pe_version;
 pub mod process_judge;

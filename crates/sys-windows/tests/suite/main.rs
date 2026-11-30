@@ -6,9 +6,12 @@ mod job_command;
 #[cfg(windows)]
 mod job_spawn;
 mod judge;
+mod judged_file;
 mod linked_blocks;
 #[cfg(windows)]
 mod native;
+#[cfg(windows)]
+mod native_judged;
 mod pe;
 mod pe_version;
 #[cfg(windows)]

@@ -1,7 +1,8 @@
 #![cfg(windows)]
 use crate::descriptor::{parse_descriptor, sid_from_token_user};
-use crate::judge::{judge_spool_dir, principals_from_token_user};
-use crate::types::{DirAclError, FileIdentity, ParsedDescriptor, Principals};
+use crate::judge::{judge_secret_descriptor, judge_spool_dir, principals_from_token_user};
+use crate::judged_file::{judge_handle_facts, judged_leaf, open_error, read_judged};
+use crate::types::{DescriptorJudge, DirAclError, FileIdentity, ParsedDescriptor, Principals};
 use crate::walk::{judge_ancestor, split_volume_path, walk_prefixes};
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -12,7 +13,7 @@ use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows::Win32::Security::{GetSecurityDescriptorLength, GetTokenInformation, TokenUser};
 use windows::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY};
-use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION, FILE_TYPE_DISK};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 
@@ -29,6 +30,12 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+
+
+const SHARE_READ: u32 = 0x1;
+
+
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 
 const SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
@@ -162,6 +169,57 @@ pub fn judge_directory_handle(directory: &File, shown: &Path) -> Result<(), DirA
     let descriptor = read_descriptor(directory)?;
     let principals = principals_from_token_user(&token_user_sid()?)?;
     judge_spool_dir(shown, &descriptor, &principals)
+}
+
+
+fn is_disk_file(file: &File) -> bool {
+    // SAFETY: the handle is open for the whole call (borrowed from `file`); the call reads nothing from the process.
+    unsafe { GetFileType(HANDLE(file.as_raw_handle())) == FILE_TYPE_DISK }
+}
+
+
+fn open_judged(path: &Path, judge: DescriptorJudge) -> Result<File, DirAclError> {
+    judged_leaf(path)?;
+    let parent = path.parent().ok_or_else(|| DirAclError::BadPath {
+        path: path.display().to_string(),
+        reason: "no parent directory",
+    })?;
+    let directory = open_for_walk(parent)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|error| open_error(path, &error))?;
+    let attributes = file.metadata().map_err(|error| open_error(path, &error))?.file_attributes();
+    judge_handle_facts(path, is_disk_file(&file), attributes)?;
+    judge_spool_path(&directory, path)?;
+    let principals = principals_from_token_user(&token_user_sid()?)?;
+    judge(path, &read_descriptor(&file)?, &principals).map(|()| file)
+}
+
+
+/// Opens a private key: no untrusted principal can read it, judged on the handle that is returned (share mode read only, no reparse point followed).
+pub fn open_judged_secret(path: &Path) -> Result<File, DirAclError> {
+    open_judged(path, judge_secret_descriptor)
+}
+
+
+/// Opens a trusted file (agent file, keys, certificate, CA): no untrusted principal can write it, judged on the handle that is returned.
+pub fn open_judged_trusted(path: &Path) -> Result<File, DirAclError> {
+    open_judged(path, judge_spool_dir)
+}
+
+
+/// The bytes of a private key read from its judged handle, at most `max`.
+pub fn read_judged_secret(path: &Path, max: u64) -> Result<Vec<u8>, DirAclError> {
+    read_judged(&mut open_judged_secret(path)?, path, max)
+}
+
+
+/// The bytes of a trusted file read from its judged handle, at most `max`.
+pub fn read_judged_trusted(path: &Path, max: u64) -> Result<Vec<u8>, DirAclError> {
+    read_judged(&mut open_judged_trusted(path)?, path, max)
 }
 
 

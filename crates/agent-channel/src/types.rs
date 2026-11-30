@@ -153,6 +153,22 @@ pub type LoadFn = fn(&File, &Path, u64, usize) -> io::Result<(Vec<String>, bool)
 pub type RewriteHooks = (fn(&Path) -> io::Result<Option<File>>, u32);
 
 
+/// Reads a private key file; the Windows production reader judges the handle it reads.
+pub type KeyReader = fn(&Path) -> Result<crate::model::PrivateKeyPem, crate::error::ChannelError>;
+
+
+/// Reads the certificates of a trusted file (certificate, platform CA).
+pub type CertificatesReader = fn(&Path) -> Result<Vec<rustls_pki_types::CertificateDer<'static>>, crate::error::ChannelError>;
+
+
+/// Builds the loader of the trusted keys file; the Windows production one judges the handle it reads.
+pub type KeysLoaderFn = fn(std::path::PathBuf) -> Box<core_config::types::LoaderFn<agent_command::model::TrustedKeys>>;
+
+
+/// Loads the agent file.
+pub type AgentLoader = fn(&Path) -> Result<crate::agent_app::AgentFile, crate::error::AppError>;
+
+
 pub type AclJudge = fn(&File, &Path) -> Result<(), sys_windows::types::DirAclError>;
 
 

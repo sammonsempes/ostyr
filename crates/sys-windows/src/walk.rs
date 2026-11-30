@@ -61,6 +61,31 @@ fn component_fault(component: &str) -> Option<&'static str> {
 }
 
 
+const RESERVED_DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+
+
+const NUMBERED_DEVICES: [&str; 2] = ["COM", "LPT"];
+
+
+const DEVICE_NUMBERS: &str = "123456789\u{b9}\u{b2}\u{b3}";
+
+
+pub fn is_reserved_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    let numbered = NUMBERED_DEVICES.iter().any(|prefix| {
+        stem.strip_prefix(prefix)
+            .is_some_and(|rest| rest.chars().count() == 1 && rest.chars().all(|digit| DEVICE_NUMBERS.contains(digit)))
+    });
+    RESERVED_DEVICES.contains(&stem.as_str()) || numbered
+}
+
+
+/// Why a file name cannot be opened as a plain file: a component fault (stream, trailing dot or space) or a reserved device name, any extension.
+pub fn leaf_name_fault(name: &str) -> Option<&'static str> {
+    component_fault(name).or_else(|| is_reserved_device(name).then_some("reserved device name"))
+}
+
+
 /// Splits `X:\dir\sub` into its root and components; relative, UNC, `\\?\`, `\\.\`, dot, stream and empty components are refused by name.
 pub fn split_volume_path(text: &str) -> Result<VolumePath, DirAclError> {
     let bad = |reason: &'static str| DirAclError::BadPath {

@@ -444,6 +444,15 @@ pub struct ClientTlsPaths {
 }
 
 
+/// How the agent reads its private key and its trusted files: the platform readers judge the handle, tests inject plain ones.
+#[derive(Clone, Copy)]
+pub struct FileReaders {
+    pub key: crate::types::KeyReader,
+    pub certificates: crate::types::CertificatesReader,
+    pub keys_loader: crate::types::KeysLoaderFn,
+}
+
+
 /// The revocation file as written: certificate serials in hexadecimal.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
