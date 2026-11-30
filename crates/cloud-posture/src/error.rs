@@ -90,8 +90,12 @@ pub enum AccessFault {
     RunTooLarge { max: u64 },
     #[error("an answer body could not be read ({kind:?})")]
     Body { kind: std::io::ErrorKind },
-    #[error("the credential is not read-only: {0}")]
-    Rbac(#[from] RbacError),
+    #[error("the credential is not read-only ({stage}): {cause}")]
+    Rbac {
+        stage: &'static str,
+        #[source]
+        cause: RbacError,
+    },
 }
 
 

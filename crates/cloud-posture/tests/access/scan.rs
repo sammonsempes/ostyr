@@ -110,7 +110,13 @@ fn a_writable_cluster_is_refused_before_prowler_is_spawned() -> TestResult {
     let setup = setup(edit_rules())?;
     let refused = scan(&setup).err().ok_or("scanned")?;
     assert!(
-        matches!(refused, ScanError::Access(AccessFault::Rbac(RbacError::Writable { .. }))),
+        matches!(
+            refused,
+            ScanError::Access(AccessFault::Rbac {
+                cause: RbacError::Writable { .. },
+                ..
+            })
+        ),
         "{refused}"
     );
     assert!(!spawned(&setup.counter));

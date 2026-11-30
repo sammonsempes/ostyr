@@ -24,6 +24,15 @@ pub const RULES_PATH: &str = "/apis/authorization.k8s.io/v1/selfsubjectrulesrevi
 pub const NAMESPACES_PATH: &str = "/api/v1/namespaces";
 
 
+pub const STAGE_NAMESPACES: &str = "namespace list";
+
+
+pub const STAGE_RULES: &str = "rules review";
+
+
+pub const STAGE_PROBE: &str = "probe";
+
+
 pub const STATUS_OK: u16 = 200;
 
 
@@ -86,7 +95,9 @@ pub struct Reply {
 
 /// The cluster CA is the only root; a client certificate is presented when the credential has one.
 pub fn tls_of(credential: &Credential) -> TlsConfig {
-    let builder = TlsConfig::builder().root_certs(RootCerts::Specific(Arc::new(credential.roots.clone())));
+    let builder = TlsConfig::builder()
+        .root_certs(RootCerts::Specific(Arc::new(credential.roots.clone())))
+        .unversioned_rustls_crypto_provider(Arc::clone(&credential.provider));
     match &credential.auth {
         Auth::Token(_) => builder.build(),
         Auth::Certificate { chain, key } => builder.client_cert(Some(ClientCert::new_with_certs(chain, key.to_owned()))).build(),
@@ -151,6 +162,18 @@ pub fn time_left(session: &Session) -> Result<Duration, AccessFault> {
 }
 
 
+/// A deadline hit while reading the body is the named timeout; any other read error keeps its kind only.
+pub fn body_fault(source: std::io::Error) -> AccessFault {
+    let kind = source.kind();
+    match ureq::Error::from(source) {
+        ureq::Error::Timeout(_) => AccessFault::Transport {
+            kind: TransportKind::Timeout,
+        },
+        _ => AccessFault::Body { kind },
+    }
+}
+
+
 /// A 2xx body is read through `take(min(cap, bytes_left) + 1)`: over `cap` is `TooLarge`, over the run budget is `RunTooLarge`.
 pub fn read_reply(session: &mut Session, response: Response<Body>, cap: u64) -> Result<Reply, AccessFault> {
     let status = response.status();
@@ -162,7 +185,7 @@ pub fn read_reply(session: &mut Session, response: Response<Body>, cap: u64) -> 
             .into_reader()
             .take(allowed.saturating_add(1))
             .read_to_end(&mut body)
-            .map_err(|source| AccessFault::Body { kind: source.kind() })?;
+            .map_err(body_fault)?;
         let length = body.len() as u64;
         if length > allowed && session.bytes_left < cap {
             Err(AccessFault::RunTooLarge { max: session.bytes_left })?;
@@ -229,7 +252,10 @@ pub fn namespaces_of(session: &mut Session, max: usize) -> Result<Vec<String>, A
     let limit = max.to_string();
     let reply = get_reply(session, NAMESPACES_PATH, &[("limit", limit.as_str())], namespace_list_cap(max))?;
     if reply.status == STATUS_OK {
-        Ok(judge_namespace_list(&reply.body, max)?)
+        judge_namespace_list(&reply.body, max).map_err(|cause| AccessFault::Rbac {
+            stage: STAGE_NAMESPACES,
+            cause,
+        })
     } else {
         Err(AccessFault::Status { status: reply.status })
     }
@@ -240,7 +266,7 @@ pub fn namespaces_of(session: &mut Session, max: usize) -> Result<Vec<String>, A
 pub fn review_rules(session: &mut Session, namespace: &str) -> Result<(), AccessFault> {
     let reply = post_reply(session, RULES_PATH, &rules_body(namespace), REVIEW_MAX_BYTES)?;
     match reply.status {
-        STATUS_OK | STATUS_CREATED => Ok(judge_rules_status(namespace, &reply.body)?),
+        STATUS_OK | STATUS_CREATED => judge_rules_status(namespace, &reply.body).map_err(|cause| AccessFault::Rbac { stage: STAGE_RULES, cause }),
         status => Err(AccessFault::Status { status }),
     }
 }
@@ -250,7 +276,7 @@ pub fn review_rules(session: &mut Session, namespace: &str) -> Result<(), Access
 pub fn deny_probe(session: &mut Session, probe: &Probe) -> Result<(), AccessFault> {
     let reply = post_reply(session, REVIEW_PATH, &probe_body(probe), REVIEW_MAX_BYTES)?;
     match reply.status {
-        STATUS_OK | STATUS_CREATED => Ok(judge_probe_answer(probe, &reply.body)?),
+        STATUS_OK | STATUS_CREATED => judge_probe_answer(probe, &reply.body).map_err(|cause| AccessFault::Rbac { stage: STAGE_PROBE, cause }),
         status => Err(AccessFault::Status { status }),
     }
 }
