@@ -57,6 +57,12 @@ const COUNT_FIFTY_FOUR: u64 = 54;
 const CUMULATIVE: i32 = 2;
 
 
+const DELTA: i32 = 1;
+
+
+const COUNT_THREE_U64: u64 = 3;
+
+
 const RATE_VALUE: f64 = 2.5;
 
 
@@ -134,7 +140,7 @@ fn histogram(counts: Vec<u64>, bounds: Vec<f64>, sum: Option<f64>) -> Metric {
         "latency",
         Some(Data::Histogram(Histogram {
             data_points: vec![point],
-            aggregation_temporality: 0,
+            aggregation_temporality: CUMULATIVE,
         })),
     )
 }
@@ -264,7 +270,7 @@ fn data_point_count_is_bounded_over_every_type() -> TestResult {
         "c",
         Some(Data::Sum(Sum {
             data_points: Vec::new(),
-            aggregation_temporality: 0,
+            aggregation_temporality: CUMULATIVE,
             is_monotonic: true,
         })),
     );
@@ -316,6 +322,42 @@ fn gauges_sums_and_histograms_become_rows() -> TestResult {
     assert_eq!(bounds, vec![(HALF, 1), (ONE_F, COUNT_TWO), (f64::INFINITY, COUNT_THREE)]);
     assert_eq!((row.unit.as_str(), row.timestamp_nanos, row.name.as_str()), ("ms", STAMP, "latency"));
     assert!(outcome.dropped.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn delta_and_unspecified_temporality_is_dropped_per_metric() -> TestResult {
+    let points = || vec![number(Vec::new(), Some(NumberKind::AsDouble(RATE_VALUE)))];
+    let sum = |temporality: i32| {
+        metric(
+            "requests",
+            Some(Data::Sum(Sum {
+                data_points: points(),
+                aggregation_temporality: temporality,
+                is_monotonic: true,
+            })),
+        )
+    };
+    let delta_histogram = metric(
+        "latency",
+        Some(Data::Histogram(Histogram {
+            data_points: vec![HistogramDataPoint {
+                time_unix_nano: STAMP,
+                sum: Some(ONE_F),
+                ..Default::default()
+            }],
+            aggregation_temporality: DELTA,
+        })),
+    );
+    let bytes = encode(
+        Vec::new(),
+        vec![sum(DELTA), sum(0), sum(CUMULATIVE), delta_histogram, one_gauge("cpu", Vec::new())],
+    );
+    let outcome = run(&bytes, &Limits::default());
+    assert_eq!(outcome.rows.len(), usize::try_from(COUNT_TWO)?);
+    assert_eq!(outcome.dropped.get(&DropReason::DeltaTemporality), Some(&COUNT_THREE_U64));
+    assert_eq!(DropReason::DeltaTemporality.to_string(), "delta_temporality");
     Ok(())
 }
 
@@ -599,7 +641,7 @@ fn typed_metrics(attributes: &[KeyValue]) -> Vec<Metric> {
             "c",
             Some(Data::Sum(Sum {
                 data_points: numbers,
-                aggregation_temporality: 0,
+                aggregation_temporality: CUMULATIVE,
                 is_monotonic: false,
             })),
         ),
@@ -607,7 +649,7 @@ fn typed_metrics(attributes: &[KeyValue]) -> Vec<Metric> {
             "h",
             Some(Data::Histogram(Histogram {
                 data_points: vec![histogram_point],
-                aggregation_temporality: 0,
+                aggregation_temporality: CUMULATIVE,
             })),
         ),
         metric(

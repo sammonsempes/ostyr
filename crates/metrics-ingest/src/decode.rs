@@ -4,7 +4,9 @@ use crate::scan::scan_request;
 use crate::types::{LabelMap, Labels, ResourceLabels};
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{any_value::Value as AnyKind, KeyValue};
-use opentelemetry_proto::tonic::metrics::v1::{metric::Data, number_data_point::Value as NumberKind, HistogramDataPoint, Metric, NumberDataPoint};
+use opentelemetry_proto::tonic::metrics::v1::{
+    metric::Data, number_data_point::Value as NumberKind, AggregationTemporality, HistogramDataPoint, Metric, NumberDataPoint,
+};
 use prost::Message;
 use std::collections::BTreeMap;
 use std::iter::once;
@@ -165,6 +167,12 @@ pub fn handle_metric(resource: &ResourceLabels, metric: &Metric, limits: &Limits
         (None, Some(Data::Gauge(gauge))) => gauge.data_points.iter().for_each(|point| {
             number_point(&series(MetricKind::Gauge, false), point, limits, state, outcome);
         }),
+        (None, Some(Data::Sum(sum))) if sum.aggregation_temporality() != AggregationTemporality::Cumulative => {
+            count_drop(outcome, DropReason::DeltaTemporality, sum.data_points.len());
+        }
+        (None, Some(Data::Histogram(histogram))) if histogram.aggregation_temporality() != AggregationTemporality::Cumulative => {
+            count_drop(outcome, DropReason::DeltaTemporality, histogram.data_points.len());
+        }
         (None, Some(Data::Sum(sum))) => sum.data_points.iter().for_each(|point| {
             number_point(&series(MetricKind::Counter, sum.is_monotonic), point, limits, state, outcome);
         }),

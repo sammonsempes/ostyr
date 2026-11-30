@@ -498,6 +498,75 @@ async fn the_binary_serves_traces_over_tls_and_exits_cleanly_on_the_interrupt() 
 }
 
 
+fn metrics_otlp_lines(dir: &Path, with_tls: bool, with_settings: bool) -> Result<String, TestError> {
+    fs::write(
+        dir.join("metrics.yaml"),
+        format!(
+            "url: http://127.0.0.1:1\nuser: ostyr\npassword_file: {}\ndatabase: ostyr\ntable: metric_samples\n",
+            dir.join("pg.pass").display()
+        ),
+    )?;
+    fs::write(
+        dir.join("senders.yaml"),
+        format!("senders:\n  - name: collector\n    token_sha256: {DIGEST}\n"),
+    )?;
+    let tls = if with_tls {
+        let pair = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])?;
+        fs::write(dir.join("server.pem"), pair.cert.pem())?;
+        private_file(&dir.join("server.key"), pair.signing_key.serialize_pem().as_bytes())?;
+        format!(
+            "  tls_certificate: {}\n  tls_key: {}\n",
+            dir.join("server.pem").display(),
+            dir.join("server.key").display()
+        )
+    } else {
+        String::new()
+    };
+    let settings = if with_settings {
+        format!("  metrics_otlp.settings_file: {}\n", dir.join("metrics.yaml").display())
+    } else {
+        String::new()
+    };
+    Ok(format!("{settings}  otlp.senders_file: {}\n{tls}", dir.join("senders.yaml").display()))
+}
+
+
+#[test]
+fn metrics_otlp_without_its_settings_file_or_tls_is_refused_by_name() -> TestResult {
+    let dir = tempdir()?;
+    let bare = write_site(dir.path(), CLOSED_PORT, "", "metrics_otlp", "")?;
+    refused_with(&run_to_end(&[&bare])?, "metrics_otlp.settings_file")?;
+    let no_settings = metrics_otlp_lines(dir.path(), true, false)?;
+    let missing = write_site(dir.path(), CLOSED_PORT, "", "metrics_otlp", &no_settings)?;
+    refused_with(&run_to_end(&[&missing])?, "metrics_otlp.settings_file")?;
+    let no_tls = metrics_otlp_lines(dir.path(), false, true)?;
+    let plain = write_site(dir.path(), CLOSED_PORT, "", "metrics_otlp", &no_tls)?;
+    refused_with(&run_to_end(&[&plain])?, "tls_certificate")?;
+    let no_senders = write_site(dir.path(), CLOSED_PORT, "", "metrics_otlp", "  metrics_otlp.settings_file: /etc/x\n")?;
+    refused_with(&run_to_end(&[&no_senders])?, "otlp.senders_file")
+}
+
+
+#[test]
+fn an_invalid_metrics_otlp_settings_file_fails_the_start_naming_the_file() -> TestResult {
+    let dir = tempdir()?;
+    let extra = metrics_otlp_lines(dir.path(), true, true)?;
+    let module_file = write_site(dir.path(), CLOSED_PORT, "", "metrics_otlp", &extra)?;
+    fs::write(dir.path().join("metrics.yaml"), "url: x\n")?;
+    refused_with(&run_to_end(&[&module_file])?, "metrics.yaml")
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_binary_serves_metrics_otlp_over_tls_and_exits_cleanly_on_the_interrupt() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = metrics_otlp_lines(dir.path(), true, true)?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "metrics_otlp", &extra)?;
+    tokio::task::block_in_place(|| serve_tls_then_interrupt(&module_file))
+}
+
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_binary_serves_commands_and_exits_cleanly_on_the_interrupt() -> TestResult {
     let dir = tempdir()?;

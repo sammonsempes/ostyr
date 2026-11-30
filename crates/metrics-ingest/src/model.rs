@@ -170,6 +170,7 @@ pub enum DropReason {
     MalformedMounts,
     PayloadIdentityIgnored,
     UnknownMetric,
+    DeltaTemporality,
 }
 
 
@@ -273,6 +274,7 @@ impl Display for DropReason {
             Self::MalformedMounts => "malformed_mounts",
             Self::PayloadIdentityIgnored => "payload_identity_ignored",
             Self::UnknownMetric => "unknown_metric",
+            Self::DeltaTemporality => "delta_temporality",
         };
         formatter.write_str(name)
     }

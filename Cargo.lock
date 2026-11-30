@@ -5128,6 +5128,7 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "grc",
  "hunt-packs",
+ "metrics-ingest",
  "oncall",
  "opentelemetry-proto",
  "pg-fake",

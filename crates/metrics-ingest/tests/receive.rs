@@ -1,0 +1,420 @@
+#![cfg(unix)]
+
+mod common;
+#[path = "common/stub.rs"]
+mod stub;
+
+
+use common::types::TestResult;
+use metrics_ingest::cardinality::CardinalityState;
+use metrics_ingest::insert::EncodeError;
+use metrics_ingest::model::Limits;
+use metrics_ingest::receive::{
+    class_of, error_reply, error_text, receive_export, run_insert_with, Exported, ReceiveError, STATUS_BAD_REQUEST, STATUS_INTERNAL, STATUS_OK,
+    STATUS_TOO_LARGE, STATUS_UNAUTHORIZED, STATUS_UNAVAILABLE,
+};
+use metrics_ingest::send::SendError;
+use metrics_ingest::settings::{load_settings, MetricsSettings, SettingsError};
+use opentelemetry_proto::tonic::collector::metrics::v1::{ExportMetricsServiceRequest, ExportMetricsServiceResponse};
+use opentelemetry_proto::tonic::metrics::v1::{
+    metric::Data, number_data_point::Value as NumberKind, AggregationTemporality, Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
+};
+use prost::Message;
+use siem_ingest::error::InsertClass;
+use std::cell::Cell;
+use std::fs;
+use std::io;
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread::spawn;
+use std::time::Duration;
+use stub::serve;
+use tempfile::{tempdir, TempDir};
+
+
+const NOW: u64 = 1_700_000_000_000_000_000;
+
+
+const LONG_TIMEOUT_MS: u64 = 300_000;
+
+
+const SECRET_MODE: u32 = 0o600;
+
+
+const OK: &str = "200 OK";
+
+
+const SERVER_ERROR: &str = "500 Internal Server Error";
+
+
+const GATEWAY_TIMEOUT: &str = "504 Gateway Timeout";
+
+
+const NOT_FOUND: &str = "404 Not Found";
+
+
+const FORBIDDEN: &str = "403 Forbidden";
+
+
+const MARKER: &str = "METRICPW-marker-7731";
+
+
+const WIDE_BATCH: usize = 100;
+
+
+const ONE_PER_BATCH: usize = 1;
+
+
+const PAIR: u8 = 2;
+
+
+const THREE: u8 = 3;
+
+
+const SIX: u8 = 6;
+
+
+const LOWERED_REQUEST_BYTES: usize = 8;
+
+
+const NOT_PROTOBUF: [u8; 3] = [u8::MAX; 3];
+
+
+const YEAR_NANOS: u64 = 31_536_000_000_000_000;
+
+
+struct Rig {
+    _dir: TempDir,
+    listener: TcpListener,
+    settings: MetricsSettings,
+    password: PathBuf,
+}
+
+
+fn rig(batch_rows: usize) -> Result<Rig, Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    let password = dir.path().join("password");
+    fs::write(&password, format!("{MARKER}\n"))?;
+    fs::set_permissions(&password, std::os::unix::fs::PermissionsExt::from_mode(SECRET_MODE))?;
+    let file = dir.path().join("settings.yaml");
+    fs::write(
+        &file,
+        format!(
+            "url: http://127.0.0.1:{port}\nuser: ostyr\npassword_file: {}\ndatabase: ostyr\ntable: metric_samples\ntimeout_ms: {LONG_TIMEOUT_MS}\nlimits:\n  \
+             max_batch_rows: {batch_rows}\n",
+            password.display()
+        ),
+    )?;
+    let settings = load_settings(&file)?;
+    Ok(Rig {
+        _dir: dir,
+        listener,
+        settings,
+        password,
+    })
+}
+
+
+fn gauge(name: &str, seed: u8, stamp: u64) -> Metric {
+    Metric {
+        name: name.to_string(),
+        data: Some(Data::Gauge(Gauge {
+            data_points: vec![NumberDataPoint {
+                time_unix_nano: stamp,
+                value: Some(NumberKind::AsDouble(f64::from(seed))),
+                ..Default::default()
+            }],
+        })),
+        ..Default::default()
+    }
+}
+
+
+fn delta_sum() -> Metric {
+    Metric {
+        name: "requests".to_string(),
+        data: Some(Data::Sum(Sum {
+            data_points: vec![NumberDataPoint {
+                time_unix_nano: NOW,
+                value: Some(NumberKind::AsInt(1)),
+                ..Default::default()
+            }],
+            aggregation_temporality: AggregationTemporality::Delta as i32,
+            is_monotonic: true,
+        })),
+        ..Default::default()
+    }
+}
+
+
+fn request(metrics: Vec<Metric>) -> Vec<u8> {
+    ExportMetricsServiceRequest {
+        resource_metrics: vec![ResourceMetrics {
+            scope_metrics: vec![ScopeMetrics {
+                metrics,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    }
+    .encode_to_vec()
+}
+
+
+fn gauges(count: u8) -> Vec<u8> {
+    request((1..=count).map(|seed| gauge(&format!("m{seed}"), seed, NOW)).collect())
+}
+
+
+fn exchange(settings: &MetricsSettings, bytes: &[u8], admitted: &dyn Fn() -> bool) -> Exported {
+    receive_export(
+        settings,
+        bytes,
+        "acme",
+        &Mutex::new(CardinalityState::default()),
+        NOW,
+        &|| Duration::ZERO,
+        admitted,
+    )
+}
+
+
+fn go(rig: &Rig, bytes: &[u8], admitted: &dyn Fn() -> bool) -> Exported {
+    exchange(&rig.settings, bytes, admitted)
+}
+
+
+fn partial(exported: &Exported) -> Result<(i64, String), Box<dyn std::error::Error>> {
+    let decoded = ExportMetricsServiceResponse::decode(exported.reply.body.as_slice())?;
+    let found = decoded.partial_success.ok_or("no partial success")?;
+    Ok((found.rejected_data_points, found.error_message))
+}
+
+
+fn untouched(listener: &TcpListener) -> Result<bool, Box<dyn std::error::Error>> {
+    listener.set_nonblocking(true)?;
+    Ok(listener.accept().is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock))
+}
+
+
+fn joined<Output>(handle: std::thread::JoinHandle<io::Result<Output>>) -> Result<Output, Box<dyn std::error::Error>> {
+    Ok(handle.join().map_err(|_| "server thread panicked")??)
+}
+
+
+#[test]
+fn a_stored_export_is_200_with_no_partial_success_and_its_counts() -> TestResult {
+    let rig = rig(WIDE_BATCH)?;
+    let server = serve(rig.listener.try_clone()?, vec![OK]);
+    let exported = go(&rig, &gauges(PAIR), &|| true);
+    let seen = joined(server)?;
+    assert_eq!((exported.reply.status, exported.reply.retry_after), (STATUS_OK, false));
+    assert_eq!(exported.reply.content_type, "application/x-protobuf");
+    assert_eq!(
+        ExportMetricsServiceResponse::decode(exported.reply.body.as_slice())?.partial_success,
+        None
+    );
+    assert_eq!((exported.counts.stored, exported.counts.rejected), (u64::from(PAIR), 0));
+    assert!(seen.iter().all(|body| body.contains("\"tenant\":\"acme\"")));
+    Ok(())
+}
+
+
+#[test]
+fn reserved_and_delta_metrics_are_rejected_by_name_and_never_sent() -> TestResult {
+    let rig = rig(WIDE_BATCH)?;
+    let server = serve(rig.listener.try_clone()?, vec![OK]);
+    let mixed = request(vec![
+        gauge("kept", 1, NOW),
+        gauge("ostyr.synthetic.check.up", 1, NOW),
+        gauge("OSTYR.x", 1, NOW),
+        delta_sum(),
+    ]);
+    let exported = go(&rig, &mixed, &|| true);
+    let seen = joined(server)?;
+    let (rejected, message) = partial(&exported)?;
+    assert_eq!(rejected, i64::from(THREE));
+    assert!(
+        message.contains("reserved_name 2") && message.contains("delta_temporality 1"),
+        "{message}"
+    );
+    assert_eq!(seen.iter().map(|body| body.matches("\"metric\"").count()).sum::<usize>(), 1);
+    assert!(seen.iter().all(|body| !body.contains("ostyr.synthetic") && !body.contains("OSTYR")));
+    Ok(())
+}
+
+
+#[test]
+fn a_failure_after_a_stored_batch_is_200_with_the_unsent_rows_counted() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let server = serve(rig.listener.try_clone()?, vec![OK, SERVER_ERROR]);
+    let exported = go(&rig, &gauges(SIX), &|| true);
+    joined(server)?;
+    assert_eq!(exported.reply.status, STATUS_OK);
+    let (rejected, message) = partial(&exported)?;
+    assert_eq!(rejected, i64::from(SIX) - 1);
+    assert!(message.contains("not stored 5"), "{message}");
+    assert!(!message.contains(MARKER));
+    assert_eq!((exported.counts.stored, exported.counts.rejected), (1, u64::from(SIX) - 1));
+    Ok(())
+}
+
+
+#[test]
+fn nothing_stored_is_503_with_retry_after_for_an_unavailable_store_and_500_for_a_refusal() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let down = serve(rig.listener.try_clone()?, vec![SERVER_ERROR]);
+    let first = go(&rig, &gauges(PAIR), &|| true);
+    joined(down)?;
+    assert_eq!((first.reply.status, first.reply.retry_after), (STATUS_UNAVAILABLE, true));
+    assert_eq!((first.counts.stored, first.counts.rejected), (0, 0));
+    let timing_out = serve(rig.listener.try_clone()?, vec![GATEWAY_TIMEOUT]);
+    let slow = go(&rig, &gauges(PAIR), &|| true);
+    joined(timing_out)?;
+    assert_eq!((slow.reply.status, slow.reply.retry_after), (STATUS_UNAVAILABLE, true));
+    let missing = serve(rig.listener.try_clone()?, vec![NOT_FOUND]);
+    let rejected = go(&rig, &gauges(PAIR), &|| true);
+    joined(missing)?;
+    assert_eq!(rejected.reply.status, STATUS_INTERNAL);
+    let forbidding = serve(rig.listener.try_clone()?, vec![FORBIDDEN]);
+    let refused = go(&rig, &gauges(PAIR), &|| true);
+    joined(forbidding)?;
+    assert_eq!((refused.reply.status, refused.reply.retry_after), (STATUS_INTERNAL, false));
+    assert!(!String::from_utf8_lossy(&refused.reply.body).contains(MARKER));
+    Ok(())
+}
+
+
+#[test]
+fn a_sender_removed_before_the_first_batch_is_401_and_nothing_is_sent() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let exported = go(&rig, &gauges(PAIR), &|| false);
+    assert_eq!(exported.reply.status, STATUS_UNAUTHORIZED);
+    assert!(untouched(&rig.listener)?);
+    Ok(())
+}
+
+
+#[test]
+fn a_sender_removed_between_batches_stops_the_sends_and_counts_the_rest() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let server = serve(rig.listener.try_clone()?, vec![OK]);
+    let asked = Cell::new(u8::MIN);
+    let admitted = || {
+        asked.set(asked.get() + 1);
+        asked.get() == 1
+    };
+    let decoded = metrics_ingest::decode::decode_request(&gauges(SIX), "acme", &rig.settings.limits, &mut CardinalityState::default());
+    let report = run_insert_with(&rig.settings, decoded, NOW, &|| Duration::ZERO, &admitted)?;
+    joined(server)?;
+    assert!(report.revoked);
+    assert_eq!((report.batches_sent, report.unsent_rows), (1, usize::from(SIX) - 1));
+    Ok(())
+}
+
+
+#[test]
+fn refusals_are_400_and_a_request_over_the_snapshot_limit_is_413() -> TestResult {
+    let rig = rig(WIDE_BATCH)?;
+    let garbage = go(&rig, NOT_PROTOBUF.as_slice(), &|| true);
+    assert_eq!(garbage.reply.status, STATUS_BAD_REQUEST);
+    let lowered = MetricsSettings {
+        limits: Limits {
+            max_request_bytes: LOWERED_REQUEST_BYTES,
+            ..Limits::default()
+        },
+        ..rig.settings.clone()
+    };
+    let big = exchange(&lowered, &gauges(PAIR), &|| true);
+    assert_eq!(big.reply.status, STATUS_TOO_LARGE);
+    assert!(untouched(&rig.listener)?);
+    Ok(())
+}
+
+
+#[test]
+fn unreadable_settings_or_password_is_a_fixed_503_that_names_no_secret() -> TestResult {
+    let rig = rig(WIDE_BATCH)?;
+    fs::remove_file(&rig.password)?;
+    let missing = go(&rig, &gauges(PAIR), &|| true);
+    assert_eq!((missing.reply.status, missing.reply.retry_after), (STATUS_UNAVAILABLE, true));
+    let body = String::from_utf8(missing.reply.body)?;
+    assert!(!body.contains(MARKER) && !body.contains("password"), "{body}");
+    let bad_table = MetricsSettings {
+        table: "a b".to_string(),
+        ..rig.settings.clone()
+    };
+    let statement = exchange(&bad_table, &gauges(PAIR), &|| true);
+    assert_eq!(statement.reply.status, STATUS_UNAVAILABLE);
+    Ok(())
+}
+
+
+#[test]
+fn a_point_older_than_the_retention_window_is_rejected_by_name() -> TestResult {
+    let rig = rig(WIDE_BATCH)?;
+    let server = serve(rig.listener.try_clone()?, vec![OK]);
+    let mixed = request(vec![gauge("old", 1, NOW - YEAR_NANOS), gauge("new", PAIR, NOW)]);
+    let exported = go(&rig, &mixed, &|| true);
+    joined(server)?;
+    let (rejected, message) = partial(&exported)?;
+    assert_eq!(rejected, 1);
+    assert!(message.contains("timestamp_out_of_range 1"), "{message}");
+    Ok(())
+}
+
+
+#[test]
+fn the_error_texts_and_replies_are_fixed_for_every_variant() -> TestResult {
+    let encode = ReceiveError::Encode(EncodeError::ZeroBatchRows);
+    assert_eq!(error_text(&encode), "the batch limits are refused");
+    assert_eq!(error_reply(&encode).status, STATUS_INTERNAL);
+    let statement = ReceiveError::Statement(SettingsError::Timeout);
+    assert_eq!(error_text(&statement), "the settings are refused");
+    assert_eq!(error_reply(&statement).status, STATUS_UNAVAILABLE);
+    let send = ReceiveError::Send(SendError::Failed(InsertClass::Timeout));
+    assert!(error_text(&send).contains("deadline"));
+    assert_eq!(class_of(&SendError::Failed(InsertClass::Timeout)), Some(InsertClass::Timeout));
+    assert_eq!(class_of(&SendError::Settings(SettingsError::User)), None);
+    Ok(())
+}
+
+
+#[test]
+fn a_poisoned_state_lock_is_recovered_and_the_decode_still_runs() -> TestResult {
+    let rig = rig(WIDE_BATCH)?;
+    let state = Arc::new(Mutex::new(CardinalityState::default()));
+    let holder = Arc::clone(&state);
+    let poisoner = spawn(move || {
+        let _held = holder.lock();
+        std::panic::resume_unwind(Box::new(MARKER))
+    });
+    assert!(poisoner.join().is_err());
+    assert!(state.is_poisoned());
+    let server = serve(rig.listener.try_clone()?, vec![OK]);
+    let exported = receive_export(&rig.settings, &gauges(PAIR), "acme", &state, NOW, &|| Duration::ZERO, &|| true);
+    joined(server)?;
+    assert_eq!(exported.reply.status, STATUS_OK);
+    Ok(())
+}
+
+
+#[test]
+fn the_state_lock_is_free_while_the_batches_are_stored() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let state = Mutex::new(CardinalityState::default());
+    let server = serve(rig.listener.try_clone()?, vec![OK, OK]);
+    let free = Cell::new(true);
+    let admitted = || {
+        free.set(free.get() && state.try_lock().is_ok());
+        true
+    };
+    let exported = receive_export(&rig.settings, &gauges(PAIR), "acme", &state, NOW, &|| Duration::ZERO, &admitted);
+    joined(server)?;
+    assert_eq!(exported.reply.status, STATUS_OK);
+    assert!(free.get());
+    Ok(())
+}

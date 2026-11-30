@@ -10,6 +10,7 @@ use crate::commands_unsupported::{
 };
 use crate::error::PlatformError;
 use crate::events::{events_mounted, EventsRuntime, SETTING_EVENTS_SETTINGS};
+use crate::metrics_otlp::{metrics_otlp_access, metrics_otlp_document, metrics_otlp_router, MetricsOtlpRuntime, SETTING_METRICS_OTLP_SETTINGS};
 use crate::model::Module;
 use crate::permits::{counted, permits_of};
 use crate::traces::{
@@ -74,7 +75,7 @@ pub const SETTING_PAGE_FILE: &str = "status.page_file";
 pub const SETTING_SILENCES_FILE: &str = "oncall.silences_file";
 
 
-pub const BASE_START_ONLY: [&str; 11] = [
+pub const BASE_START_ONLY: [&str; 12] = [
     SETTING_PG,
     SETTING_MODULES,
     SETTING_WEIGHTS_FILE,
@@ -86,6 +87,7 @@ pub const BASE_START_ONLY: [&str; 11] = [
     SETTING_COMMANDS_DIR,
     SETTING_KEYS_FILE,
     SETTING_EVENTS_SETTINGS,
+    SETTING_METRICS_OTLP_SETTINGS,
 ];
 
 
@@ -185,6 +187,7 @@ pub fn module_of(name: &str) -> Option<Module> {
         "traces" => Some(Module::Traces),
         "commands" => Some(Module::Commands),
         "events" => Some(Module::Events),
+        "metrics_otlp" => Some(Module::MetricsOtlp),
         _ => None,
     }
 }
@@ -311,6 +314,7 @@ pub struct Runtimes<'a> {
     pub commands: Option<&'a CommandsRuntime>,
     pub silences: Option<&'a Arc<ReloadEngine<SilenceSnapshot>>>,
     pub events: Option<&'a EventsRuntime>,
+    pub metrics_otlp: Option<&'a MetricsOtlpRuntime>,
     pub clock: Option<NowFn>,
 }
 
@@ -328,6 +332,7 @@ pub fn module_router(
         commands,
         silences,
         events,
+        metrics_otlp,
         clock,
     } = runtimes;
     match module {
@@ -389,6 +394,9 @@ pub fn module_router(
             Arc::clone(permits),
         ))),
         Module::Traces => traces.ok_or(PlatformError::MissingTracesRuntime).map(|held| traces_router(held.clone())),
+        Module::MetricsOtlp => metrics_otlp
+            .ok_or(PlatformError::MissingMetricsOtlpRuntime)
+            .map(|held| metrics_otlp_router(held.clone())),
         Module::Events => events
             .ok_or(PlatformError::MissingEventsRuntime)
             .map(|held| events_mounted(held, permits)),
@@ -437,6 +445,7 @@ pub fn module_access(module: Module) -> AccessTable {
         Module::Traces => traces_access(),
         Module::Commands => commands_access(),
         Module::Events => hunt_packs::events_api::events_access(),
+        Module::MetricsOtlp => metrics_otlp_access(),
     }
 }
 
@@ -466,6 +475,7 @@ pub fn module_document(module: Module) -> OpenApiDocument {
         Module::Traces => traces_document(),
         Module::Commands => commands_document(),
         Module::Events => hunt_packs::events_api::events_document(),
+        Module::MetricsOtlp => metrics_otlp_document(),
     }
 }
 
