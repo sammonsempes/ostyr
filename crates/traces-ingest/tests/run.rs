@@ -53,6 +53,18 @@ const SERVICE_UNAVAILABLE: &str = "503 Service Unavailable";
 const NOT_FOUND: &str = "404 Not Found";
 
 
+const BAD_REQUEST: &str = "400 Bad Request";
+
+
+const FORBIDDEN: &str = "403 Forbidden";
+
+
+const PARSE_FAILURE: &str = "400 Bad Request\r\nX-ClickHouse-Exception-Code: 6";
+
+
+const UNAUTHORIZED: &str = "401 Unauthorized";
+
+
 const LATER_SECONDS: u64 = 100;
 
 
@@ -468,25 +480,6 @@ fn used(budget: &SpanBudget) -> Result<u64, Box<dyn std::error::Error>> {
 }
 
 
-#[test]
-fn a_definitely_refused_batch_gives_its_rows_back_so_a_retry_in_the_window_stores_everything() -> TestResult {
-    let rig = rig()?;
-    let budget = SpanBudget::default();
-    let server = serve(rig.listener.try_clone()?, vec![NOT_FOUND, OK]);
-    let failed = shared(&rig, &budget, &good())?;
-    assert_eq!(
-        (failed.batches_sent, failed.unsent_rows, failed.unknown_rows, failed.rate_limited),
-        (0, SPANS, 0, 0)
-    );
-    assert_eq!(used(&budget)?, 0);
-    let retried = shared(&rig, &budget, &good())?;
-    assert_eq!((retried.batches_sent, retried.unsent_rows, retried.rate_limited), (1, 0, 0));
-    assert_eq!(used(&budget)?, SPANS as u64);
-    joined(server)?;
-    Ok(())
-}
-
-
 fn stays_charged(status: &'static str) -> TestResult {
     let rig = rig()?;
     let budget = SpanBudget::default();
@@ -504,6 +497,16 @@ fn a_503_a_500_and_a_504_stay_charged() -> TestResult {
     stays_charged(SERVICE_UNAVAILABLE)?;
     stays_charged(SERVER_ERROR)?;
     stays_charged(GATEWAY_TIMEOUT)
+}
+
+
+#[test]
+fn a_400_a_403_and_a_404_after_the_send_stay_charged() -> TestResult {
+    stays_charged(BAD_REQUEST)?;
+    stays_charged(PARSE_FAILURE)?;
+    stays_charged(UNAUTHORIZED)?;
+    stays_charged(FORBIDDEN)?;
+    stays_charged(NOT_FOUND)
 }
 
 
@@ -728,11 +731,9 @@ fn a_give_back_after_the_window_ended_is_dropped_and_reported() -> TestResult {
     };
     let roll = || {
         admit(&budget, &Limits::default(), &|| Duration::from_secs(LATER_SECONDS), 0);
-        true
+        false
     };
-    let server = serve(rig.listener.try_clone()?, vec![NOT_FOUND]);
     let report = run_insert_with(&settings, &good(), "acme", &context, &|| Duration::ZERO, &roll)?;
-    joined(server)?;
     assert_eq!((report.unsent_rows, report.give_back_expired), (SPANS, SPANS as u64));
     assert_eq!(used(&budget)?, 0);
     Ok(())
