@@ -4,6 +4,8 @@ mod types;
 
 use attack_surface::text::{is_hidden, shown, valid_argument, valid_hostname, valid_reference, SHOWN_BYTES};
 use types::TestResult;
+use unicode_general_category::{get_general_category, GeneralCategory};
+use visible_text::{is_invisible, is_wide_space};
 
 
 const TEXT_LIMIT: usize = 8;
@@ -121,5 +123,43 @@ fn a_hostname_is_ascii_ldh_with_two_to_eight_labels() -> TestResult {
     ]
     .iter()
     .for_each(|name| assert!(!valid_hostname(name), "{name}"));
+    Ok(())
+}
+
+
+#[test]
+fn hidden_matches_the_shared_predicate_on_every_scalar() -> TestResult {
+    let mismatches = (0..=char::MAX as u32)
+        .filter_map(char::from_u32)
+        .filter(|character| is_hidden(*character) != is_invisible(*character))
+        .count();
+    assert_eq!(mismatches, 0);
+    Ok(())
+}
+
+
+#[test]
+fn nothing_refused_before_is_accepted_now() -> TestResult {
+    let loosened = (0..=char::MAX as u32)
+        .filter_map(char::from_u32)
+        .filter(|character| {
+            let old = matches!(
+                get_general_category(*character),
+                GeneralCategory::Control | GeneralCategory::Format | GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator
+            );
+            old && !is_hidden(*character)
+        })
+        .count();
+    assert_eq!(loosened, 0);
+    Ok(())
+}
+
+
+#[test]
+fn newly_hidden_characters_are_named() -> TestResult {
+    ['\u{3164}', '\u{e000}', '\u{378}', '\u{fe0f}', '\u{16fe4}', '\u{2800}']
+        .iter()
+        .for_each(|character| assert!(is_hidden(*character), "{character:?}"));
+    assert!(!is_hidden('\u{3000}') && is_wide_space('\u{3000}'));
     Ok(())
 }

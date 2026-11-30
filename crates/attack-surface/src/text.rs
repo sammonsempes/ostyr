@@ -1,5 +1,5 @@
 use crate::model::{MAX_HOSTNAME_BYTES, MAX_HOSTNAME_LABELS, MAX_LABEL_BYTES, MIN_HOSTNAME_LABELS};
-use unicode_general_category::{get_general_category, GeneralCategory};
+use visible_text::is_invisible;
 
 
 pub const SHOWN_BYTES: usize = 64;
@@ -8,12 +8,9 @@ pub const SHOWN_BYTES: usize = 64;
 pub const REFERENCE_PUNCTUATION: &str = "_.:/-";
 
 
-/// True for control, format (bidirectional and zero-width included) and line or paragraph separator characters.
+/// True for text that renders blank or hides what it spells: the shared `visible_text::is_invisible` predicate.
 pub fn is_hidden(character: char) -> bool {
-    matches!(
-        get_general_category(character),
-        GeneralCategory::Control | GeneralCategory::Format | GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator
-    )
+    is_invisible(character)
 }
 
 

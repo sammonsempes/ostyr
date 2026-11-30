@@ -651,6 +651,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "unicode-general-category",
+ "visible-text",
 ]
 
 [[package]]
