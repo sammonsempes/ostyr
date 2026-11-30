@@ -5,7 +5,7 @@ use crate::oidc::provider_agent;
 use crate::passkey::forbidden_line;
 use crate::server::{public_refusal, read_private, read_public};
 use crate::types::{TokenFn, ZitadelHttpFn};
-use crate::zitadel_flow::valid_domain;
+use crate::zitadel_flow::{valid_domain, valid_username};
 use core_auth::error::{AuthError, OidcDenial};
 use core_auth::oidc::{start_login, Callback, OidcConfig, OidcContext};
 use core_auth::types::{PendingMap, RandomFn};
@@ -46,6 +46,36 @@ pub const SESSION_LIFETIME_SECONDS: u64 = 60;
 
 
 pub const ID_MAX_DIGITS: usize = 32;
+
+
+/// Zitadel's own error ids of a refused session check, read from the `details` of a 400 reply (live, v4.20.6).
+pub const PASSWORD_WRONG_ID: &str = "COMMAND-3M0fs";
+
+
+pub const USER_INACTIVE_ID: &str = "SESSION-Gj4ko";
+
+
+pub const USER_UNKNOWN_ID: &str = "QUERY-Dfbg2";
+
+
+pub const MACHINE_USER_ID: &str = "COMMAND-3n77z";
+
+
+pub const NO_PASSWORD_ID: &str = "COMMAND-3nJ4t";
+
+
+pub const SECOND_FACTOR_IDS: [&str; 3] = ["EVENT-8isk2", "COMMAND-3Mif9s", "TOTP-Auw0a"];
+
+
+/// The code a locked account and the balance lookup send: a TOTP value like any other, refused after the same password hash.
+pub const REFUSED_CODE: &str = "000000";
+
+
+/// The ids of refusals that run no password hash, measured live on v4.20.6: unknown user, inactive user, machine user, user with no password.
+pub const KNOWN_REFUSAL_IDS: [&str; 4] = [USER_UNKNOWN_ID, USER_INACTIVE_ID, MACHINE_USER_ID, NO_PASSWORD_ID];
+
+
+pub const ERROR_ID_PART_MAX: usize = 16;
 
 
 pub const REQUIRED_AMR: [&str; 2] = ["pwd", "otp"];
@@ -129,6 +159,12 @@ pub enum ZitadelError {
     Unavailable,
     #[error("the identity provider refused the request")]
     Refused,
+    #[error("the identity provider does not know an active user of that name")]
+    UnknownUser,
+    #[error("the identity provider refused the password")]
+    PasswordWrong,
+    #[error("the identity provider verified the password and refused the second factor")]
+    SecondFactorWrong,
     #[error("the identity provider refused the login client")]
     ClientRejected,
     #[error("the login client token file is unusable")]
@@ -159,6 +195,7 @@ pub struct ZitadelConfig {
     pub organisation_id: String,
     pub tenant: String,
     pub login_domain: Option<String>,
+    pub decoy_user: String,
     pub login_client_token_file: PathBuf,
     pub ca_file: Option<PathBuf>,
 }
@@ -172,6 +209,7 @@ pub struct ZitadelRuntime {
     pub http: ZitadelHttpFn,
     pub token: TokenFn,
     pub delete_failures: AtomicU64,
+    pub unknown_refusals: AtomicU64,
     pub fingerprint: String,
 }
 
@@ -249,6 +287,19 @@ pub struct SessionRead {
 }
 
 
+#[derive(Debug, Default, Deserialize)]
+pub struct ErrorDetail {
+    pub id: Option<String>,
+}
+
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ErrorReply {
+    #[serde(default)]
+    pub details: Vec<ErrorDetail>,
+}
+
+
 pub fn is_digits(text: &str, max: usize) -> bool {
     (1..=max).contains(&text.len()) && text.bytes().all(|byte| byte.is_ascii_digit())
 }
@@ -310,6 +361,8 @@ pub fn check_config(config: &ZitadelConfig, issuer: &str) -> Result<(String, Str
         Err("tenant is not a valid tenant name")
     } else if config.login_domain.as_deref().is_some_and(|domain| !valid_domain(domain)) {
         Err("login_domain is not a valid host name")
+    } else if !valid_username(&config.decoy_user) {
+        Err("decoy_user is not a valid user name")
     } else {
         Ok((origin, prefix))
     }
@@ -400,6 +453,7 @@ pub fn load_zitadel(path: &Path, oidc: &OidcConfig) -> Result<ZitadelRuntime, St
         http: Box::new(move |request, limits| zitadel_call(&agent, request, limits)),
         token: Box::new(move || read_token(&token_file)),
         delete_failures: AtomicU64::new(0),
+        unknown_refusals: AtomicU64::new(0),
         fingerprint,
     })
 }
@@ -410,6 +464,57 @@ pub fn classify(status: StatusCode) -> ZitadelError {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ZitadelError::ClientRejected,
         refused if refused.is_client_error() => ZitadelError::Refused,
         _ => ZitadelError::Unavailable,
+    }
+}
+
+
+/// `^[A-Z]{1,16}-[A-Za-z0-9]{1,16}$`: the only form of a provider error id that may reach a log line.
+pub fn is_error_id(text: &str) -> bool {
+    text.split_once('-').is_some_and(|(prefix, suffix)| {
+        (1..=ERROR_ID_PART_MAX).contains(&prefix.len())
+            && prefix.bytes().all(|byte| byte.is_ascii_uppercase())
+            && (1..=ERROR_ID_PART_MAX).contains(&suffix.len())
+            && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    })
+}
+
+
+/// A decoyed refusal with an id outside the known list is counted and warned at powers of two: an upgrade that renames an id shows up here.
+pub fn note_unknown_refusal(runtime: &ZitadelRuntime, ids: &[String]) {
+    if !ids.iter().any(|id| KNOWN_REFUSAL_IDS.contains(&id.as_str())) {
+        let count = runtime.unknown_refusals.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        let shown = ids.iter().find(|id| is_error_id(id)).map_or("unrecognised", String::as_str);
+        if count.is_power_of_two() {
+            tracing::warn!(count, id = shown, "identity provider refusal id is not a known one");
+        }
+    }
+}
+
+
+/// A refused session check by status and error id only: just a 400 naming a password or second factor id ran a hash, every other 4xx takes the decoy.
+pub fn session_refusal(runtime: &ZitadelRuntime, reply: &HttpResponse) -> ZitadelError {
+    let status = reply.status();
+    let ids: Vec<String> = serde_json::from_slice::<ErrorReply>(reply.body()).map_or_else(
+        |error| {
+            let category = error.classify();
+            tracing::debug!(?category, "identity provider refusal has no details");
+            Vec::new()
+        },
+        |parsed| parsed.details.into_iter().filter_map(|detail| detail.id).collect(),
+    );
+    let has = |wanted: &str| ids.iter().any(|id| id == wanted);
+    let bad_request = status == StatusCode::BAD_REQUEST;
+    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+        ZitadelError::ClientRejected
+    } else if status == StatusCode::TOO_MANY_REQUESTS || !status.is_client_error() {
+        ZitadelError::Unavailable
+    } else if bad_request && has(PASSWORD_WRONG_ID) {
+        ZitadelError::PasswordWrong
+    } else if bad_request && SECOND_FACTOR_IDS.iter().any(|wanted| has(wanted)) {
+        ZitadelError::SecondFactorWrong
+    } else {
+        note_unknown_refusal(runtime, &ids);
+        ZitadelError::UnknownUser
     }
 }
 
@@ -533,7 +638,13 @@ pub fn create_session(runtime: &ZitadelRuntime, token: &SecretString, credential
         token: Some(token),
         body: body.to_string().into_bytes(),
     };
-    let created: SessionCreated = parse_reply(&require_success(send(runtime, SESSION_CREATE_LIMITS, call)?)?)?;
+    let reply = send(runtime, SESSION_CREATE_LIMITS, call)?;
+    let accepted = if reply.status().is_success() {
+        Ok(reply)
+    } else {
+        Err(session_refusal(runtime, &reply))
+    }?;
+    let created: SessionCreated = parse_reply(&accepted)?;
     if is_digits(&created.session_id, ID_MAX_DIGITS) && is_visible_text(&created.session_token, SECRET_TEXT_MAX) {
         Ok(OpenSession {
             id: created.session_id,
@@ -542,6 +653,24 @@ pub fn create_session(runtime: &ZitadelRuntime, token: &SecretString, credential
     } else {
         Err(ZitadelError::BadReply)
     }
+}
+
+
+/// The check of an unknown or inactive user, run against the decoy so that the reply costs one password hash like any other; its session, if any, is deleted.
+pub fn decoy_check(runtime: &ZitadelRuntime, decoy_login: &str, credentials: &Credentials) -> ZitadelError {
+    let decoy = Credentials {
+        username: decoy_login,
+        password: credentials.password,
+        code: credentials.code,
+    };
+    (runtime.token)()
+        .and_then(|token| {
+            create_session(runtime, &token, &decoy).map(|session| {
+                delete_counted(runtime, &token, &session.id);
+                ZitadelError::Internal
+            })
+        })
+        .unwrap_or_else(|error| error)
 }
 
 

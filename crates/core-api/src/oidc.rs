@@ -311,8 +311,14 @@ pub fn deny(app: &ApiState, request_id: &str, source: &str, denial: OidcDenial) 
 
 
 pub fn admit_callback(app: &ApiState, request_id: &str, source: &str) -> Result<(), ApiError> {
+    admit_with_room(app, request_id, source, crate::routes::needed_room)
+}
+
+
+/// The admission of a callback or a Zitadel login: a locked source or a table without `needed` room for it is a 429 before any provider call.
+pub fn admit_with_room(app: &ApiState, request_id: &str, source: &str, needed: fn(&AuthState, &str) -> usize) -> Result<(), ApiError> {
     let mut auth = lock_auth(app);
-    let full = crate::routes::check_table_room(app, &mut auth, source).is_err();
+    let full = crate::routes::check_room(app, &mut auth, source, needed).is_err();
     let reason = if crate::routes::is_locked(app, &auth, source) {
         Some(REASON_LOCKED)
     } else {

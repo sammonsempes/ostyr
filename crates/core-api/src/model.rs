@@ -80,6 +80,7 @@ pub struct ApiState {
     pub zitadel_sources: ConnectionTable,
     pub zitadel_pool: DetachedPool,
     pub zitadel_refused: AtomicU64,
+    pub zitadel_decoy_misses: AtomicU64,
     pub zitadel_down: AtomicBool,
     pub zitadel_outages: AtomicU64,
 }

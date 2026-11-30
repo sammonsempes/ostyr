@@ -3238,7 +3238,7 @@ fn a_zitadel_module_refuses_a_store_that_holds_a_local_credential_at_start_and_r
     private_file(&dir.path().join("oidc.secret"), b"secret")?;
     fs::write(
         dir.path().join("zitadel.yaml"),
-        "base_url: https://idp.example\nlogin_base_uri: https://login.example/login\norganisation_id: \"123\"\ntenant: acme\nlogin_client_token_file: /run/token\n",
+        "base_url: https://idp.example\nlogin_base_uri: https://login.example/login\norganisation_id: \"123\"\ntenant: acme\nlogin_client_token_file: /run/token\ndecoy_user: decoy\n",
     )?;
     let extra = format!(
         "  oidc: {}\n  oidc_secret_file: {}\n  zitadel_login: {}\n",
