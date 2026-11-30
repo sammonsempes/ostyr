@@ -49,7 +49,7 @@ pub const ACTION_EXPORT: &str = "metrics.export";
 
 
 /// The keys the export record may carry; `sender` is a configured name, the rest are fixed words and numbers.
-pub const EXPORT_DECLARED_KEYS: [&str; 4] = ["sender", "status", "stored", "rejected"];
+pub const EXPORT_DECLARED_KEYS: [&str; 5] = ["sender", "status", "stored", "rejected", "unknown"];
 
 
 /// The two files of the module: the ClickHouse settings, and the senders file shared with every OTLP route.
@@ -223,6 +223,7 @@ pub fn export_entry(app: &SharedState, identity: &ApiIdentity, request_id: &str,
             ("status", status.to_string()),
             ("stored", exported.counts.stored.to_string()),
             ("rejected", exported.counts.rejected.to_string()),
+            ("unknown", exported.counts.unknown.to_string()),
         ]
         .into_iter()
         .map(|(key, value)| (key.to_owned(), value))
