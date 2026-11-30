@@ -453,6 +453,7 @@ fn a_tls_pair_is_read_once_and_digested_as_read() -> TestResult {
 #[test]
 fn the_oidc_fingerprint_is_keyed_and_follows_every_input() -> TestResult {
     let files = OidcFiles {
+        zitadel_login: None,
         config: PathBuf::from("oidc.yaml"),
         ca_file: Some(PathBuf::from("ca.pem")),
         secret_file: PathBuf::from("oidc.secret"),
@@ -483,6 +484,7 @@ fn the_audit_log_holds_nothing_recomputable_from_the_oidc_secret() -> TestResult
     let rotated = running.state.oidc.load_full().ok_or("no oidc")?;
     assert!(!Arc::ptr_eq(&first, &rotated));
     let files = OidcFiles {
+        zitadel_login: None,
         config: yaml,
         ca_file: None,
         secret_file,

@@ -162,6 +162,7 @@ pub struct OidcRuntime {
     pub pending: std::sync::Mutex<PendingMap>,
     pub generations: crate::types::PendingGenerations,
     pub refresh: core_auth::oidc::KeyRefreshGate,
+    pub zitadel: Option<crate::zitadel_login::ZitadelRuntime>,
 }
 
 
@@ -275,6 +276,7 @@ pub struct OidcFiles {
     pub config: PathBuf,
     pub ca_file: Option<PathBuf>,
     pub secret_file: PathBuf,
+    pub zitadel_login: Option<PathBuf>,
 }
 
 
