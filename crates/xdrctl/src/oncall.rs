@@ -1,5 +1,5 @@
-use crate::alerts::{map_status, NONE_MARK};
-use crate::commands::{call_with_session_body, FIRST_SUCCESS};
+use crate::alerts::{map_status, NONE_MARK, STATUS_FORBIDDEN, STATUS_NOT_FOUND, STATUS_TOO_MANY, STATUS_UNAUTHORIZED};
+use crate::commands::call_with_session_body;
 use crate::error::{CliError, ClientError, TransportKind};
 use crate::model::{Context, HttpMethod, OncallAlertView, OncallListReply, Report};
 use crate::reports::{fetch, parse_reply, parse_report_id, shown};
@@ -40,9 +40,6 @@ pub const ACKNOWLEDGE_ACTION: &str = "acknowledge";
 
 
 pub const RESOLVE_ACTION: &str = "resolve";
-
-
-pub const MISMATCH_CATEGORY: &str = "alert id";
 
 
 pub const TABLE_HEADER: &str = "id\tfingerprint\tstate\tlevel\toccurrences\topened_at\tacknowledged_at\tresolved_at";
@@ -142,23 +139,28 @@ pub fn oncall_show(ctx: &Context, id: &str) -> Result<Report, CliError> {
 }
 
 
-/// A write reply: 422 and 5xx come after the change was committed, a redirect proves nothing; each is named, none is a plain refusal.
-pub fn map_action_status(error: CliError) -> CliError {
-    match map_status(error) {
-        CliError::Refused { status: STATUS_CONFLICT, .. } => CliError::Changed,
-        CliError::Refused {
-            status: STATUS_TOO_LARGE, ..
-        } => CliError::TooLarge,
-        CliError::Refused {
-            status: STATUS_UNPROCESSABLE,
-            ..
-        } => CliError::Applied,
-        CliError::Refused {
-            status: STATUS_REDIRECT_FIRST..=STATUS_REDIRECT_LAST | STATUS_SERVER_FIRST..=STATUS_SERVER_LAST,
-            ..
-        } => CliError::OutcomeUnknown,
-        other => other,
+/// A write reply is named by its status class whatever the body: 422 and 5xx come after the commit, a redirect proves nothing.
+pub fn action_error(status: u16) -> Option<CliError> {
+    match status {
+        STATUS_UNAUTHORIZED => Some(CliError::Unauthorized),
+        STATUS_FORBIDDEN => Some(CliError::Forbidden),
+        STATUS_NOT_FOUND => Some(CliError::NotFound),
+        STATUS_TOO_MANY => Some(CliError::RateLimited),
+        STATUS_CONFLICT => Some(CliError::Changed),
+        STATUS_TOO_LARGE => Some(CliError::TooLarge),
+        STATUS_UNPROCESSABLE => Some(CliError::Applied),
+        STATUS_REDIRECT_FIRST..=STATUS_REDIRECT_LAST | STATUS_SERVER_FIRST..=STATUS_SERVER_LAST => Some(CliError::OutcomeUnknown),
+        _ => None,
     }
+}
+
+
+pub fn map_action_status(error: CliError) -> CliError {
+    let status = match &error {
+        CliError::Refused { status, .. } | CliError::BadReply { status, .. } => Some(*status),
+        _ => None,
+    };
+    status.and_then(action_error).unwrap_or(error)
 }
 
 
@@ -176,12 +178,7 @@ pub fn matching_reply(number: i64, alert: &OncallAlertView) -> Result<(), CliErr
     if alert.id == number {
         Ok(())
     } else {
-        Err(CliError::BadReply {
-            status: FIRST_SUCCESS,
-            category: MISMATCH_CATEGORY,
-            line: 0,
-            column: 0,
-        })
+        Err(CliError::OutcomeUnknown)
     }
 }
 
@@ -191,8 +188,8 @@ pub fn oncall_action(ctx: &Context, id: &str, action: &str) -> Result<Report, Cl
     let body = call_with_session_body(ctx, HttpMethod::Post, &format!("{LIST_PATH}/{number}/{action}"), ACTION_BODY.to_owned())
         .map_err(map_write_transport)
         .map_err(map_action_status)?;
-    let json: Value = serde_json::from_str(&body).map_err(crate::commands::bad_reply(FIRST_SUCCESS))?;
-    let alert: OncallAlertView = parse_reply(&json)?;
+    let json: Value = serde_json::from_str(&body).map_err(|_| CliError::OutcomeUnknown)?;
+    let alert: OncallAlertView = parse_reply(&json).map_err(|_| CliError::OutcomeUnknown)?;
     matching_reply(number, &alert)?;
     Ok(Report {
         text: show_text(&alert),

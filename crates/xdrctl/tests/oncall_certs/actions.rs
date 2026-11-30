@@ -64,6 +64,21 @@ const ERROR_BODY: &str = "{\"error\":{\"code\":\"c\\u001b\",\"message\":\"m\"}}"
 const NO_REQUESTS: usize = 0;
 
 
+const UNKNOWN: &str = "error: outcome unknown, read the alert\n";
+
+
+const HTML_BODY: &str = "<html>bad gateway</html>";
+
+
+const STATUS_NO_CONTENT: u16 = 204;
+
+
+const STATUS_BAD_GATEWAY: u16 = 502;
+
+
+const STATUS_GATEWAY_TIMEOUT: u16 = 504;
+
+
 const LONG_DIGITS: &str = "12345678901234567890";
 
 
@@ -229,13 +244,47 @@ fn bad_ids_are_refused_before_any_request() -> TestResult {
 fn a_reply_for_another_alert_is_a_bad_reply_not_a_success() -> TestResult {
     let (outcome, urls) = run_action(&["oncall", "acknowledge", "5"], Answer::Reply(STATUS_OK, OTHER_ALERT))?;
     assert_eq!(outcome.code, FAILURE);
-    assert_eq!(outcome.err, "error: unexpected reply from the server (status 200)\n");
+    assert_eq!(outcome.err, UNKNOWN);
     assert!(outcome.out.is_empty());
     assert_eq!(urls.len(), 1);
     let (garbage, _) = run_action(&["oncall", "acknowledge", "5"], Answer::Reply(STATUS_OK, "not json"))?;
-    assert_eq!(garbage.code, FAILURE);
+    assert_eq!(garbage.err, UNKNOWN);
     let (shape, _) = run_action(&["oncall", "acknowledge", "5"], Answer::Reply(STATUS_OK, "{}"))?;
-    assert_eq!(shape.code, FAILURE);
+    assert_eq!(shape.err, UNKNOWN);
+    let (empty, _) = run_action(&["oncall", "acknowledge", "5"], Answer::Reply(STATUS_NO_CONTENT, ""))?;
+    assert_eq!(empty.code, FAILURE);
+    assert_eq!(empty.err, UNKNOWN);
+    Ok(())
+}
+
+
+#[test]
+fn the_status_class_decides_whatever_the_body() -> TestResult {
+    let bodies = ["", HTML_BODY, "{"];
+    let table = [
+        (STATUS_FOUND, UNKNOWN, FAILURE),
+        (STATUS_SEE_OTHER, UNKNOWN, FAILURE),
+        (STATUS_SERVER, UNKNOWN, FAILURE),
+        (STATUS_BAD_GATEWAY, UNKNOWN, FAILURE),
+        (STATUS_GATEWAY_TIMEOUT, UNKNOWN, FAILURE),
+        (STATUS_UNPROCESSABLE, "error: applied, but the alert cannot be displayed\n", APPLIED),
+        (STATUS_CONFLICT, "error: the alert changed or cannot take this action\n", FAILURE),
+        (STATUS_NOT_FOUND, "error: not found\n", FAILURE),
+        (STATUS_UNAUTHORIZED, "error: the session is not valid: run `xdrctl login`\n", FAILURE),
+        (STATUS_TOO_MANY, "error: too many requests: retry later\n", FAILURE),
+    ];
+    table.iter().try_for_each(|(status, message, code)| -> TestResult {
+        bodies.iter().try_for_each(|body| -> TestResult {
+            let (outcome, urls) = run_action(&["oncall", "resolve", "5"], Answer::Reply(*status, body))?;
+            assert_eq!(outcome.err, *message, "{status} {body:?}");
+            assert_eq!(outcome.code, *code, "{status} {body:?}");
+            assert!(outcome.out.is_empty());
+            assert_eq!(urls.len(), 1);
+            Ok(())
+        })
+    })?;
+    let (html_400, _) = run_action(&["oncall", "resolve", "5"], Answer::Reply(STATUS_BAD_REQUEST, HTML_BODY))?;
+    assert_eq!(html_400.err, "error: unexpected reply from the server (status 400)\n");
     Ok(())
 }
 
