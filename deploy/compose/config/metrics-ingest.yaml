@@ -12,4 +12,10 @@ ingest:
   nats_password_file: /run/secrets/nats_metrics_password
   nats_stream: events
   nats_consumer: metrics-ingest
+cmdb_postgres:
+  host: postgres
+  database: ostyr
+  user: ostyr_service
+  password_file: /run/secrets/metrics_pg_password
+  ca_file: /run/secrets/pg_ca
 audit_file: /var/lib/ostyr-metrics/audit.log

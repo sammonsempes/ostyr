@@ -1,8 +1,11 @@
+use crate::agent_writer::{CmdbJob, Held, WriteFailure, WriteReport};
 use crate::cardinality::CardinalityState;
 use crate::insert::{Batch, InsertError};
 use crate::model::{DropReason, Limits, Outcome};
 use crate::run::{RunError, RunReport};
 use crate::settings::MetricsSettings;
+use core_config::reload::ReloadEngine;
+use core_pg::settings::PgSettings;
 use prost::DecodeError;
 use serde::de::IgnoredAny;
 use serde_json::value::RawValue;
@@ -11,6 +14,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::runtime::Runtime;
 
 
 pub type LabelMap = BTreeMap<String, String>;
@@ -73,3 +77,14 @@ pub type StopFlag = Arc<AtomicBool>;
 
 /// Whether the sender of the request is still admitted: asked before every batch is sent.
 pub type AdmittedFn<'a> = dyn Fn() -> bool + 'a;
+
+
+/// Seconds on a clock the caller injects, so a test pauses it.
+pub type ClockFn = dyn Fn() -> u64 + Send + Sync;
+
+
+/// One CMDB write on the worker thread: the runtime, the held connection, the settings snapshot and the job.
+pub type WriteFn = dyn Fn(&Runtime, &mut Held, &PgSettings, &CmdbJob) -> Result<WriteReport, WriteFailure> + Send + Sync;
+
+
+pub type CmdbEngine = ReloadEngine<Option<PgSettings>>;

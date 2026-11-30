@@ -39,7 +39,7 @@ CHSCHEMA_SECRETS = "    secrets: [pg_ca, clickhouse_schema_password]\n"
 CHSCHEMA_VOLUME = "      - ./config/clickhouse-schema.sql:/etc/ostyr-schema/schema.sql:ro\n"
 SIEM_SECRETS = "    secrets: [pg_ca, clickhouse_ingest_password, nats_siem_password]\n"
 SIEM_VOLUME = "      - siemstate:/var/lib/ostyr-siem\n"
-METRICS_SECRETS = "    secrets: [pg_ca, clickhouse_metrics_password, nats_metrics_password]\n"
+METRICS_SECRETS = "    secrets: [pg_ca, clickhouse_metrics_password, nats_metrics_password, metrics_pg_password]\n"
 METRICS_VOLUME = "      - metricsstate:/var/lib/ostyr-metrics\n"
 ALERTS_SECRETS = "    secrets: [pg_ca, metricalerts_pg_password, metricalerts_clickhouse_password]\n"
 ALERTS_VOLUME = "      - alertsstate:/var/lib/ostyr-metric-alerts\n"
@@ -221,10 +221,13 @@ MUTANTS = {
     "metrics_cap_add": lambda text: replace_once(text, METRICS_SECRETS, METRICS_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
     "metrics_publish": lambda text: replace_once(text, METRICS_SECRETS, METRICS_SECRETS + '    ports:\n      - "0.0.0.0:7001:7001"\n'),
     "metrics_secret_ingest": lambda text: replace_once(
-        text, METRICS_SECRETS, "    secrets: [pg_ca, clickhouse_metrics_password, nats_metrics_password, clickhouse_ingest_password]\n"
+        text, METRICS_SECRETS, "    secrets: [pg_ca, clickhouse_metrics_password, nats_metrics_password, metrics_pg_password, clickhouse_ingest_password]\n"
     ),
     "metrics_bind_secrets": lambda text: replace_once(text, METRICS_VOLUME, METRICS_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
     "metrics_state_shared": lambda text: replace_once(text, METRICS_VOLUME, "      - siemstate:/var/lib/ostyr-metrics\n"),
+    "metrics_depends_postgres": lambda text: replace_in_whole_service(
+        text, "  metrics:\n", WAIT_NATSINIT, WAIT_NATSINIT + "      postgres:\n        condition: service_healthy\n"
+    ),
     "metrics_root": lambda text: replace_once(text, "    user: 65528:65528\n", "    user: 0:0\n"),
     "metricalerts_cap_add": lambda text: replace_once(text, ALERTS_SECRETS, ALERTS_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
     "metricalerts_publish": lambda text: replace_once(text, ALERTS_SECRETS, ALERTS_SECRETS + '    ports:\n      - "0.0.0.0:7002:7002"\n'),

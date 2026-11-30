@@ -169,7 +169,7 @@ expected_owner() {
     clickhouse_server.key | clickhouse_users) printf '%s:%s' "$CLICKHOUSE_UID" "$CLICKHOUSE_UID" ;;
     clickhouse_schema_password) printf '%s:%s' "$SCHEMA_UID" "$SCHEMA_UID" ;;
     clickhouse_ingest_password | nats_siem_password) printf '%s:%s' "$SIEM_UID" "$SIEM_UID" ;;
-    clickhouse_metrics_password | nats_metrics_password) printf '%s:%s' "$METRICS_UID" "$METRICS_UID" ;;
+    clickhouse_metrics_password | nats_metrics_password | metrics_pg_password) printf '%s:%s' "$METRICS_UID" "$METRICS_UID" ;;
     metricalerts_pg_password | metricalerts_clickhouse_password) printf '%s:%s' "$ALERTS_UID" "$ALERTS_UID" ;;
     detection_pg_password | nats_detection_password) printf '%s:%s' "$DETECTION_UID" "$DETECTION_UID" ;;
     nats_init_password) printf '%s:%s' "$NATSINIT_UID" "$NATSINIT_UID" ;;
@@ -180,7 +180,7 @@ expected_owner() {
 expected_mode() {
     case "$1" in
     *.crt) printf '644' ;;
-    playbooks_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password | nats_init_password) printf '400' ;;
+    playbooks_pg_password | metrics_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password | nats_init_password) printf '400' ;;
     clickhouse_events_password) printf '400' ;;
     *) printf '600' ;;
     esac
@@ -637,6 +637,7 @@ done
 make_clickhouse_users
 make_copy_file metricalerts_pg_password pg_service_password
 make_copy_file metricalerts_clickhouse_password clickhouse_reader_password
+make_copy_file metrics_pg_password pg_service_password
 make_copy_file detection_pg_password pg_service_password
 make_copy_file nats_init_password nats_admin_password
 printf 'secrets ready in %s\n' "$SECRETS_DIR"

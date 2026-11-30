@@ -353,3 +353,33 @@ fn a_refused_queue_gives_the_slot_back() -> TestResult {
     assert_eq!(admit_write(&mut state, "a", AGENT, NEXT, 0), Admission::Admit);
     Ok(())
 }
+
+
+#[test]
+fn an_event_of_exactly_the_cap_is_read_and_one_byte_more_is_refused() -> TestResult {
+    let bare = r#"{"host":{"name":"a"},"pad":""}"#;
+    let exact = format!(r#"{{"host":{{"name":"a"}},"pad":"{}"}}"#, "a".repeat(MAX_HOST_EVENT_BYTES - bare.len()));
+    assert_eq!(exact.len(), MAX_HOST_EVENT_BYTES);
+    assert!(descriptive_of(exact.as_bytes()).values.contains_key(HOST_NAME));
+    let over = format!(
+        r#"{{"host":{{"name":"a"}},"pad":"{}"}}"#,
+        "a".repeat(MAX_HOST_EVENT_BYTES + 1 - bare.len())
+    );
+    assert_eq!(over.len(), MAX_HOST_EVENT_BYTES + 1);
+    assert_eq!(refusal_of(&over, HOST_NAME), Some(FieldRefusal::Event));
+    Ok(())
+}
+
+
+#[test]
+fn a_full_table_whose_own_entry_expired_is_rewritten_in_place_without_a_purge() -> TestResult {
+    let mut state = RateState::default();
+    (0..MAX_TRACKED_AGENTS).for_each(|index| {
+        state
+            .last
+            .insert(("a".to_owned(), index.to_string()), if index == 0 { OLD } else { FRESH });
+    });
+    assert_eq!(admit_write(&mut state, "a", "0", OLD + CMDB_WRITE_INTERVAL_SECONDS, 0), Admission::Admit);
+    assert_eq!(state.last.len(), MAX_TRACKED_AGENTS);
+    Ok(())
+}

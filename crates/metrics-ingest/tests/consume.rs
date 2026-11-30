@@ -8,6 +8,7 @@ mod stub;
 use common::types::TestResult;
 use consume_types::{Acks, Bodies, Dead};
 use core_config::types::BoxError;
+use metrics_ingest::agent_writer::idle_front;
 use metrics_ingest::cardinality::CardinalityState;
 use metrics_ingest::consume::{clickhouse_store, refusal_name, run_cycle, tally_text, ConsumeError, ConsumeReport};
 use metrics_ingest::consumer_settings::{metrics_view, MAX_METRICS_BATCH_MESSAGES};
@@ -207,7 +208,12 @@ fn recording_sender(fail: bool) -> (Box<metrics_ingest::types::StoreFn>, Bodies)
 
 fn cycle(wiring: &mut Wiring, send: &metrics_ingest::types::StoreFn) -> Result<ConsumeReport, ConsumeError> {
     let (ingest, metrics) = settings();
-    run_cycle(wiring, (&ingest, &metrics), &mut CardinalityState::default(), (NOW, send))
+    run_cycle(
+        wiring,
+        (&ingest, &metrics),
+        (&mut CardinalityState::default(), &mut idle_front()),
+        (NOW, send),
+    )
 }
 
 
@@ -400,7 +406,12 @@ fn a_host_the_row_rules_refuse_is_acknowledged_by_name() -> TestResult {
         ..Limits::default()
     };
     let metrics = metrics_view(&ingest, &limits);
-    let report = run_cycle(&mut wiring, (&ingest, &metrics), &mut CardinalityState::default(), (NOW, &*send))?;
+    let report = run_cycle(
+        &mut wiring,
+        (&ingest, &metrics),
+        (&mut CardinalityState::default(), &mut idle_front()),
+        (NOW, &*send),
+    )?;
     assert_eq!(tally(&report, "bad_host"), 1);
     assert_eq!(*held(&bus.acks), vec![(TOKEN_ONE, AckAction::Ack)]);
     Ok(())
@@ -445,7 +456,12 @@ fn the_fetch_never_asks_for_more_than_the_ceiling() -> TestResult {
         ..IngestSettings::default()
     };
     let metrics = metrics_view(&ingest, &Limits::default());
-    let report = run_cycle(&mut wiring, (&ingest, &metrics), &mut CardinalityState::default(), (NOW, &*send))?;
+    let report = run_cycle(
+        &mut wiring,
+        (&ingest, &metrics),
+        (&mut CardinalityState::default(), &mut idle_front()),
+        (NOW, &*send),
+    )?;
     assert_eq!(report.fetched, 0);
     assert_eq!(*held(&bus.asked), vec![MAX_METRICS_BATCH_MESSAGES]);
     let small = IngestSettings {
@@ -454,7 +470,12 @@ fn the_fetch_never_asks_for_more_than_the_ceiling() -> TestResult {
     };
     let (mut small_wiring, small_bus) = make_bus(Vec::new(), (None, false));
     let view = metrics_view(&small, &Limits::default());
-    run_cycle(&mut small_wiring, (&small, &view), &mut CardinalityState::default(), (NOW, &*send))?;
+    run_cycle(
+        &mut small_wiring,
+        (&small, &view),
+        (&mut CardinalityState::default(), &mut idle_front()),
+        (NOW, &*send),
+    )?;
     assert_eq!(*held(&small_bus.asked), vec![SMALL_FETCH]);
     Ok(())
 }
@@ -470,9 +491,14 @@ fn a_zero_batch_limit_is_an_encode_error_and_naks_the_waiting_messages() -> Test
         ..Limits::default()
     };
     let metrics = metrics_view(&ingest, &limits);
-    let error = run_cycle(&mut wiring, (&ingest, &metrics), &mut CardinalityState::default(), (NOW, &*send))
-        .err()
-        .ok_or("no error")?;
+    let error = run_cycle(
+        &mut wiring,
+        (&ingest, &metrics),
+        (&mut CardinalityState::default(), &mut idle_front()),
+        (NOW, &*send),
+    )
+    .err()
+    .ok_or("no error")?;
     assert!(matches!(error, ConsumeError::Encode(_)));
     assert_eq!(error.to_string(), "the rows could not be encoded");
     assert_eq!(*held(&bus.acks), vec![(TOKEN_ONE, AckAction::Nak)]);

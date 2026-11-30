@@ -1,6 +1,7 @@
 //! The `ostyr-metrics-ingest` service: stores the host metrics of the event stream until SIGINT or SIGTERM, reloads its settings on file change and SIGHUP.
 
 
+use crate::agent_writer::{log_notice, monotonic_seconds, pg_write, start_writer, CMDB_QUEUE_CAPACITY};
 use crate::cardinality::CardinalityState;
 use crate::consume::{clickhouse_store, run_loop, Hooks, MAX_LOOP_CYCLES};
 use crate::consumer_settings::{open_engines, validate_audit_file, ConsumerFile, ConsumerSettingsError, OpenError};
@@ -10,7 +11,7 @@ use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::model::{NewEntry, Record};
 use core_config::error::{ConfigError, WatchError};
 use core_config::load::load_file;
-use core_config::reload::{bounded_parameter, RELOAD_DECLARED_KEYS};
+use core_config::reload::{bounded_parameter, current_config, RELOAD_DECLARED_KEYS};
 use core_config::signal::reload_on_signals;
 use core_config::types::SharedAuditFn;
 use core_config::watch::watch_files;
@@ -184,10 +185,19 @@ pub fn serve_file(path: &Path, stop: &StopFlag, max_cycles: u64) -> Result<Exit,
     let debounce = Duration::from_millis(DEBOUNCE_MILLIS);
     let _watch_ingest = watch_files(Arc::clone(&engines.ingest), &[path.to_path_buf()], debounce)?;
     let _watch_limits = watch_files(Arc::clone(&engines.limits), &[path.to_path_buf()], debounce)?;
+    let _watch_cmdb = watch_files(Arc::clone(&engines.cmdb), &[path.to_path_buf()], debounce)?;
+    let _hangup_cmdb = reload_on_signals(Arc::clone(&engines.cmdb), &[signal_hook::consts::SIGHUP])?;
     let _hangup_ingest = reload_on_signals(Arc::clone(&engines.ingest), &[signal_hook::consts::SIGHUP])?;
     let _hangup_limits = reload_on_signals(Arc::clone(&engines.limits), &[signal_hook::consts::SIGHUP])?;
     let mut wiring = nats_wiring(Arc::clone(&engines.ingest))?;
     let mut state = CardinalityState::default();
+    log_notice(&current_config(&engines.cmdb));
+    let (mut front, writer) = start_writer(
+        Arc::clone(&engines.cmdb),
+        Box::new(pg_write),
+        Arc::new(monotonic_seconds),
+        CMDB_QUEUE_CAPACITY,
+    )?;
     let hooks = Hooks {
         now: &now_nanos,
         sleep: &|delay: Duration| sleep(delay),
@@ -196,7 +206,9 @@ pub fn serve_file(path: &Path, stop: &StopFlag, max_cycles: u64) -> Result<Exit,
     };
     let watched = Arc::clone(stop);
     let is_stopped = move || watched.load(Ordering::SeqCst);
-    run_loop(&mut wiring, &engines, &mut state, (&hooks, &is_stopped));
+    run_loop(&mut wiring, &engines, (&mut state, &mut front), (&hooks, &is_stopped));
+    drop(front);
+    drop(writer);
     if stop.load(Ordering::SeqCst) {
         Ok(Exit::Stopped)
     } else {

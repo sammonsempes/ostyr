@@ -96,6 +96,10 @@
       "file": "secrets/metricalerts_pg_password",
       "name": "ostyr_metricalerts_pg_password"
     },
+    "metrics_pg_password": {
+      "file": "secrets/metrics_pg_password",
+      "name": "ostyr_metrics_pg_password"
+    },
     "nats_conf": {
       "file": "secrets/nats.conf",
       "name": "ostyr_nats_conf"
@@ -525,6 +529,10 @@
         {
           "source": "nats_metrics_password",
           "target": "/run/secrets/nats_metrics_password"
+        },
+        {
+          "source": "metrics_pg_password",
+          "target": "/run/secrets/metrics_pg_password"
         }
       ],
       "security_opt": [
