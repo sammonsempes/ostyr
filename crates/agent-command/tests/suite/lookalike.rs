@@ -1,7 +1,7 @@
 use crate::common::types::{Entries, TestResult};
 use crate::common::{sensitive_command, signing_key, SENSITIVE_ID, SENSITIVE_SEED};
 use crate::quarantine::{quarantine, refused_at_both, scan, GOOD_SHA, MARKER};
-use agent_command::action::{is_hidden_character, is_mark, valid_agent_path};
+use agent_command::action::{is_hidden_character, valid_agent_path};
 use agent_command::error::ActionError;
 use agent_command::lookalike::{ACCEPTED_LOOKALIKES, DOT_LIKES, EXTRA_DOT_LIKES, EXTRA_SEPARATORS, SEPARATOR_LOOKALIKES};
 use agent_command::sign::{memory_signer, sign_command};
@@ -10,6 +10,7 @@ use std::error::Error;
 use tempfile::tempdir;
 use unicode_general_category::{get_general_category, GeneralCategory};
 use unicode_normalization::UnicodeNormalization;
+use visible_text::is_mark;
 
 
 const HEX_RADIX: u32 = 16;

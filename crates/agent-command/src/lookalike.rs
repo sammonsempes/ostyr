@@ -1,5 +1,5 @@
-use crate::action::is_mark;
 use unicode_normalization::UnicodeNormalization;
+use visible_text::is_mark;
 
 
 /// Non-ASCII scalars that can read as `.` or `/`: NFKC holds either, or UTS #39 confusables 18.0.0 maps them to either, minus the accepted list.
