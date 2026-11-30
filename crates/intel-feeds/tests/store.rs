@@ -14,6 +14,7 @@ use intel_feeds::store::{
     TOKEN_BYTES,
 };
 use serde_json::{json, Value};
+use siem_ingest::reader_profile::{OVERFLOW_MODES, RESET_SETTINGS};
 use std::collections::BTreeMap;
 use time::macros::datetime;
 use time::OffsetDateTime;
@@ -143,9 +144,22 @@ fn dictionary_ddl_golden() -> TestResult {
         PRIMARY KEY `prefix`\n\
         SOURCE(CLICKHOUSE(USER 'ostyr_dict' HOST '127.0.0.1' PORT 9440 SECURE 1 QUERY 'SELECT s.`value` AS `prefix`, s.`tenant` AS `tenant`, s.`value` AS `indicator`, {} \
         FROM `intel`.`ioc_v2` AS s FINAL WHERE s.`ioc_type` IN (\\'ipv4\\', \\'ipv6\\', \\'cidr\\') AND s.`expires_at` > now() \
-        GROUP BY s.`tenant`, s.`value` HAVING max(s.checked) = 1'))\n\
+        GROUP BY s.`tenant`, s.`value` HAVING max(s.checked) = 1 SETTINGS {}'))\n\
         LAYOUT(IP_TRIE)\nLIFETIME(MIN 30 MAX 300)",
-        merged_expected(true)
+        merged_expected(true),
+        OVERFLOW_MODES
+            .iter()
+            .map(|name| format!("{name} = \\'throw\\'"))
+            .chain([
+                "limit = 0".to_owned(),
+                "offset = 0".to_owned(),
+                "additional_result_filter = \\'\\'".to_owned(),
+                "filter = \\'\\'".to_owned(),
+                "additional_table_filters = {}".to_owned(),
+                "date_time_output_format = \\'simple\\'".to_owned(),
+            ])
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     assert_eq!(dictionary_ddl("intel", "ioc", "ioc_ip", "ostyr_dict", PORT)?, expected);
     assert!(!expected.contains("PASSWORD"));
@@ -489,7 +503,7 @@ fn tlp_column_and_read_statement_golden() -> TestResult {
         FROM `intel`.`ioc_v2` AS s FINAL WHERE s.`tenant` = {{tenant:String}} AND s.`ioc_type` IN ('domain', 'ipv4', 'ipv6', 'cidr') \
         AND s.`expires_at` > toDateTime({{now:UInt32}}) GROUP BY s.`ioc_type`, s.`value` HAVING max(s.checked) = 1 \
         ORDER BY `ioc_type`, `value` LIMIT {{limit:UInt64}} \
-        SETTINGS max_result_rows = 250001, timeout_overflow_mode = 'throw', timeout_overflow_mode_leaf = 'throw', read_overflow_mode = 'throw', \
+        SETTINGS max_rows_to_read = 4000000, max_rows_to_group_by = 250001, max_result_rows = 250001, timeout_overflow_mode = 'throw', timeout_overflow_mode_leaf = 'throw', read_overflow_mode = 'throw', \
         read_overflow_mode_leaf = 'throw', group_by_overflow_mode = 'throw', result_overflow_mode = 'throw', sort_overflow_mode = 'throw', \
         set_overflow_mode = 'throw', distinct_overflow_mode = 'throw', join_overflow_mode = 'throw', transfer_overflow_mode = 'throw', limit = 0, \
         offset = 0, additional_result_filter = '', filter = '', additional_table_filters = {{}}, date_time_output_format = 'simple' \
@@ -674,5 +688,51 @@ fn the_writer_names_the_reader_and_the_dictionary_through_one_table_derivation()
     ]
     .iter()
     .for_each(|text| assert!(text.contains(&source) && !text.contains("`d`.`t`"), "{text}"));
+    Ok(())
+}
+
+
+#[test]
+fn every_ioc_read_pins_the_scan_and_group_bounds() -> TestResult {
+    [
+        read_statement("d", "t")?,
+        intel_feeds::store::count_statement("d", "t")?,
+        intel_feeds::store::top_statement("d", "t")?,
+        intel_feeds::store::bytes_statement("d", "t")?,
+    ]
+    .iter()
+    .try_for_each(|text| -> TestResult {
+        assert!(
+            text.contains("SETTINGS max_rows_to_read = 4000000, max_rows_to_group_by = 250001, max_result_rows = "),
+            "{text}"
+        );
+        assert!(
+            text.contains("read_overflow_mode = 'throw'") && text.contains("group_by_overflow_mode = 'throw'"),
+            "{text}"
+        );
+        Ok(())
+    })
+}
+
+
+#[test]
+fn the_keys_statement_pins_the_scan_but_never_the_streaming_group_cap() -> TestResult {
+    let text = intel_feeds::store::keys_statement("d", "t")?;
+    assert!(text.contains("SETTINGS max_rows_to_read = 4000000, max_result_rows = 250001, "), "{text}");
+    assert!(!text.contains("max_rows_to_group_by"), "{text}");
+    assert!(text.contains("group_by_overflow_mode = 'throw'"), "{text}");
+    Ok(())
+}
+
+
+#[test]
+fn every_reset_and_mode_of_the_http_reads_is_in_the_dictionary_source() -> TestResult {
+    let ddl = dictionary_ddl("intel", "ioc", "ioc_ip", "ostyr_dict", PORT)?;
+    OVERFLOW_MODES
+        .iter()
+        .for_each(|name| assert!(ddl.contains(&format!("{name} = \\'throw\\'")), "{name}"));
+    RESET_SETTINGS
+        .iter()
+        .for_each(|(name, value)| assert!(ddl.contains(&format!("{name} = {}", value.replace('\'', "\\'"))), "{name}"));
     Ok(())
 }
