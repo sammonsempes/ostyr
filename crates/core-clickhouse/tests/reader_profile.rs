@@ -1,4 +1,4 @@
-use siem_ingest::reader_profile::{
+use core_clickhouse::reader_profile::{
     changed_statement, is_database_name, pin_clause, pins, profile_refused, read_changed_bytes, url_settings, violations, CHECK_MAX_BYTES,
     MAX_DATABASE_BYTES,
 };

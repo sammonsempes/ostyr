@@ -9,6 +9,7 @@ publish = false
 async-nats = { version = "0.52", default-features = false, features = ["ring", "jetstream", "nkeys", "crypto", "server_2_10"] }
 bytes = "1.12.1"
 core-audit = { version = "0.0.0", path = "../core-audit" }
+core-clickhouse = { version = "0.0.0", path = "../core-clickhouse" }
 core-config = { version = "0.0.0", path = "../core-config" }
 core-pg = { version = "0.0.0", path = "../core-pg" }
 futures-util = "0.3.34"
