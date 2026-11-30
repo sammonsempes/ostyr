@@ -15,6 +15,7 @@ use core_audit::model::{NewEntry, Outcome};
 use core_auth::cli::read_key_file;
 use core_auth::error::AuthError;
 use core_auth::model::Account;
+use core_auth::oidc::EXTERNAL_PASSWORD_HASH;
 use core_auth::rbac::valid_name;
 use core_auth::secretbox::{open_secret, seal_secret};
 use core_auth::service::State;
@@ -97,6 +98,9 @@ pub fn build_settings(module: ModuleConfig) -> Result<ApiSettings, StartupError>
     let loaded_tls = config.tls.as_ref().map(load_tls).transpose()?;
     let (catalog, roles_digest) = read_catalog_digested(roles_file(&module).as_deref())?;
     let oidc = config.oidc.as_ref().map(|files| load_oidc(files, &catalog).map(Arc::new)).transpose()?;
+    if oidc.as_ref().is_some_and(|runtime| runtime.zitadel.is_some()) {
+        check_credential_free_store(&config.accounts_store)?;
+    }
     let webauthn = webauthn_file(&module).map(|path| load_webauthn(&path).map(Arc::new)).transpose()?;
     let (list, list_digest) = read_compromised_digested(&config.compromised_list)?;
     let key = Arc::new(read_key_file(&config.key_file)?);
@@ -134,6 +138,22 @@ pub fn build_settings(module: ModuleConfig) -> Result<ApiSettings, StartupError>
         forwarders: Arc::new(trusted),
         rotation_failed: AtomicBool::new(false),
     })
+}
+
+
+/// With `zitadel_login` the accounts store holds revocation stubs only: an account with a password hash, a TOTP or a passkey refuses the start and the reload.
+pub fn check_credential_free_store(path: &Path) -> Result<(), StartupError> {
+    let (accounts, credentials) = read_store_handle(path).map_err(|error| StartupError::Io(io::Error::other(error)))?;
+    let local = accounts
+        .values()
+        .filter(|account| account.password_hash != EXTERNAL_PASSWORD_HASH || account.totp.is_some())
+        .count();
+    let holders = local + credentials.values().map(Vec::len).sum::<usize>();
+    if holders == 0 {
+        Ok(())
+    } else {
+        Err(StartupError::ZitadelStoreCredentials(holders))
+    }
 }
 
 

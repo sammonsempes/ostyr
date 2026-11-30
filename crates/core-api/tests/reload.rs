@@ -3225,3 +3225,35 @@ fn a_webauthn_file_that_is_a_fifo_or_oversize_refuses_the_reload() -> TestResult
 
 #[cfg(unix)]
 const WEBAUTHN_OVERSIZE: usize = 4_097;
+
+
+const ZITADEL_STORE_VERSION: u32 = 2;
+
+
+#[test]
+fn a_zitadel_module_refuses_a_store_that_holds_a_local_credential_at_start_and_reload() -> TestResult {
+    let dir = tempdir()?;
+    let oidc_yaml = dir.path().join("oidc.yaml");
+    fs::write(&oidc_yaml, format!("{OIDC_TEXT}organisation_id: \"123\"\nmfa_amr: [pwd, otp]\n"))?;
+    private_file(&dir.path().join("oidc.secret"), b"secret")?;
+    fs::write(
+        dir.path().join("zitadel.yaml"),
+        "base_url: https://idp.example\nlogin_base_uri: https://login.example/login\norganisation_id: \"123\"\ntenant: acme\nlogin_client_token_file: /run/token\ndecoy_user: decoy\n",
+    )?;
+    let extra = format!(
+        "  oidc: {}\n  oidc_secret_file: {}\n  zitadel_login: {}\n",
+        oidc_yaml.display(),
+        dir.path().join("oidc.secret").display(),
+        dir.path().join("zitadel.yaml").display()
+    );
+    let module = module_in(dir.path(), &extra)?;
+    let stub = serde_json::json!({"username": "oidc:u1", "password_hash": "!external", "roles": [], "totp": null});
+    let store =
+        |accounts: serde_json::Value| serde_json::json!({"version": ZITADEL_STORE_VERSION, "accounts": accounts, "credentials": []}).to_string();
+    private_file(&dir.path().join("accounts.json"), store(serde_json::json!([stub])).as_bytes())?;
+    assert!(build_settings(module.clone()).is_ok());
+    let local = serde_json::json!({"username": "reader", "password_hash": "$argon2id$x", "roles": ["reader"], "totp": null});
+    private_file(&dir.path().join("accounts.json"), store(serde_json::json!([stub, local])).as_bytes())?;
+    assert!(matches!(build_settings(module), Err(StartupError::ZitadelStoreCredentials(1))));
+    Ok(())
+}

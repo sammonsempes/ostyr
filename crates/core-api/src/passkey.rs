@@ -9,6 +9,7 @@ use crate::routes::{check_room, check_table_room, update_under_store, REASON_INT
 use crate::server::public_refusal;
 use crate::state::{auth_context, auth_inputs, lock_auth};
 use crate::types::SharedState;
+use crate::zitadel_flow::ensure_local_login;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
 use axum::response::{IntoResponse, Response};
@@ -243,6 +244,7 @@ pub fn parse_start_body(body: &[u8]) -> Result<(), ApiError> {
 
 /// Takes the auth lock first and reads the relying party inside it, so one request uses one relying party.
 pub fn start_flow(app: &ApiState, request_id: &str, peer: IpAddr, body: &[u8]) -> Result<Response, ApiError> {
+    ensure_local_login(app)?;
     let source = rate_key(peer).to_string();
     let mut auth = lock_auth(app);
     let runtime = app.webauthn.load_full().ok_or(ApiError::PasskeysUnavailable)?;
@@ -289,6 +291,7 @@ pub fn settle_saved(
 
 /// The assertion is settled inside the store update, as a password login is: the counter and `last_used` are written back.
 pub fn finish_flow(app: &ApiState, request_id: &str, peer: IpAddr, body: &[u8]) -> Result<Response, ApiError> {
+    ensure_local_login(app)?;
     let source = rate_key(peer).to_string();
     let mut auth = lock_auth(app);
     let runtime = app.webauthn.load_full().ok_or(ApiError::PasskeysUnavailable)?;

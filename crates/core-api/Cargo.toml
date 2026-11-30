@@ -13,6 +13,7 @@ axum-server = { version = "0.8", default-features = false, features = ["tls-rust
 core-audit = { path = "../core-audit" }
 core-auth = { path = "../core-auth" }
 core-config = { path = "../core-config" }
+core-pg = { path = "../core-pg" }
 data-encoding = "2.11.1"
 http-body-util = "0.1"
 ipnet = "2"

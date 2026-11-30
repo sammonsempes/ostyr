@@ -7,6 +7,7 @@ use crate::routes::{REASON_LOCKED, REASON_TABLE_FULL, TOKEN_TYPE};
 use crate::server::{read_private, read_public};
 use crate::state::{auth_context, auth_inputs, lock_auth, remember_callback_account};
 use crate::types::SharedState;
+use crate::zitadel_flow::ensure_local_login;
 use crate::zitadel_login::load_zitadel;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{ConnectInfo, Query, State};
@@ -263,6 +264,7 @@ pub fn start_response(location: &str) -> Result<Response, ApiError> {
 
 
 pub async fn start_flow(app: &SharedState, request_id: &str, peer: IpAddr) -> Result<Response, ApiError> {
+    ensure_local_login(app)?;
     let (worker, id, source) = (app.clone(), request_id.to_owned(), rate_key(peer).to_string());
     let location = spawn_blocking(move || begin(&worker, &id, &source)).await.map_err(|error| {
         tracing::error!(%error, "OIDC start task failed");
@@ -309,8 +311,14 @@ pub fn deny(app: &ApiState, request_id: &str, source: &str, denial: OidcDenial) 
 
 
 pub fn admit_callback(app: &ApiState, request_id: &str, source: &str) -> Result<(), ApiError> {
+    admit_with_room(app, request_id, source, crate::routes::needed_room)
+}
+
+
+/// The admission of a callback or a Zitadel login: a locked source or a table without `needed` room for it is a 429 before any provider call.
+pub fn admit_with_room(app: &ApiState, request_id: &str, source: &str, needed: fn(&AuthState, &str) -> usize) -> Result<(), ApiError> {
     let mut auth = lock_auth(app);
-    let full = crate::routes::check_table_room(app, &mut auth, source).is_err();
+    let full = crate::routes::check_room(app, &mut auth, source, needed).is_err();
     let reason = if crate::routes::is_locked(app, &auth, source) {
         Some(REASON_LOCKED)
     } else {
