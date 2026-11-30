@@ -2391,7 +2391,7 @@ dependencies = [
  "time",
  "tracing",
  "tracing-subscriber",
- "unicode-general-category",
+ "visible-text",
 ]
 
 [[package]]
@@ -8007,6 +8007,13 @@ dependencies = [
  "tracing-subscriber",
  "ureq 3.5.1",
  "zeroize",
+]
+
+[[package]]
+name = "visible-text"
+version = "0.0.0"
+dependencies = [
+ "unicode-general-category",
 ]
 
 [[package]]
