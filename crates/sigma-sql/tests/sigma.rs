@@ -241,6 +241,15 @@ fn unknown_modifier_in_a_rule_names_rule_and_modifier() -> TestResult {
 
 
 #[test]
+fn process_name_compiles_to_the_process_name_column() -> TestResult {
+    let sql = compile(&with_condition("ProcessName: whoami", "selection"))?;
+    assert!(sql.contains("`process.name` ilike 'whoami'"), "{sql}");
+    assert!(!sql.contains("process.executable"), "{sql}");
+    Ok(())
+}
+
+
+#[test]
 fn unmapped_field_is_an_error() -> TestResult {
     let error = error_of(&with_condition("Nonsense: a", "selection"))?;
     assert!(matches!(&error, SigmaError::UnmappedField { field, category, .. } if field == "Nonsense" && category == "process_creation"));

@@ -182,6 +182,37 @@ names_a_mismatched_ca_key() {
     [[ "$ok" -eq 0 ]]
 }
 
+leaves_no_ledger_line_on_failure() {
+    local ok=0 before log
+    cat >"$work/openssl-wrap" <<'WRAP'
+#!/bin/bash
+if [[ "${WRAP_FAIL:-}" == sign && "$1" == x509 && " $* " == *" -req "* ]]; then
+    echo "forced signing failure" >&2
+    exit 1
+fi
+if [[ "${WRAP_FAIL:-}" == verify && "$1" == verify ]]; then
+    exit 1
+fi
+exec /usr/bin/openssl "$@"
+WRAP
+    chmod 0755 "$work/openssl-wrap"
+    sed "s|^readonly OPENSSL=/usr/bin/openssl\$|readonly OPENSSL=$work/openssl-wrap|" "$issue" >"$work/issue-wrapped.sh"
+    chmod 0755 "$work/issue-wrapped.sh"
+    if cmp -s "$issue" "$work/issue-wrapped.sh"; then
+        return 1
+    fi
+    before="$(cat "$work/secrets/issued-agents" 2>/dev/null || true)"
+    log="$(WRAP_FAIL=sign "$work/issue-wrapped.sh" t a "$work/out/sg" 10.0.0.1 2>&1)" && ok=1
+    grep -qF 'signing the agent certificate failed: forced signing failure' <<<"$log" || ok=1
+    ! grep -qF 'does not match its key' <<<"$log" || ok=1
+    log="$(WRAP_FAIL=verify "$work/issue-wrapped.sh" t a "$work/out/vf" 10.0.0.1 2>&1)" && ok=1
+    grep -qF 'does not verify against the agent CA' <<<"$log" || ok=1
+    [[ ! -e "$work/out/sg" && ! -e "$work/out/vf" ]] || ok=1
+    [[ "$(cat "$work/secrets/issued-agents" 2>/dev/null || true)" == "$before" ]] || ok=1
+    [[ "$(grep -n 'sha256sum "${BUNDLE_FILES' "$issue" | cut -d: -f1)" -lt "$(grep -n '>&"$ledger_fd"' "$issue" | cut -d: -f1)" ]] || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
 leaves_no_bundle_on_failure() {
     local ok=0
     rm "$work/secrets/ca.crt"
@@ -226,6 +257,9 @@ run_checks() {
     expect "a failed issue leaves no out-dir" leaves_no_bundle_on_failure
     rm -rf "$work"
     setup
+    expect "a signing failure is named apart from a key mismatch, and a failure before the bundle is complete leaves no ledger line" leaves_no_ledger_line_on_failure
+    rm -rf "$work"
+    setup
     expect "a ledger that is a symlink is refused and the bundle removed" ledger_must_be_private
     rm -rf "$work"
     setup
@@ -234,45 +268,53 @@ run_checks() {
 }
 
 run_mutants() {
-    local entry name pattern replacement mutated count=0
+    local entry name check old new mutated count=0
     local -a mutants=(
-        'no_root|[ "$(id -u)" -eq 0 ] \|\| fail "run as root"|true'
-        'no_parent_check|^refuse_unsafe_ancestors "\$OUT_PARENT"|true'
-        'no_compose_check|^refuse_unsafe_ancestors "\$COMPOSE_DIR"|true'
-        'mkdir_p|mkdir -m 0700 --|mkdir -p -m 0700 --'
-        'no_name_check|^check_name tenant.*|true'
-        'no_reserved|all \| platform|zzzz'
-        'host_name_ok|\[\[ \$RELAY_ADDRESS =~ \$IPV4_RE \]\] \|\| fail "\$message"|true'
-        'dot_in_name|_-\]\{0,63\}|_.-]{0,63}'
-        'silent_mismatch|fail "the agent CA certificate does not match its key"|exit 1'
-        'octet_cap|-le "\$MAX_OCTET"|-le 999'
-        'serial_negative|serial_hex="1\$|serial_hex="f$'
-        'no_cleanup|rm -rf -- "\$created"|true'
-        'key_mode|^refuse_unsafe_file "\$SECRETS_DIR/agent_ca.key" 600|true'
-        'ledger_unchecked|refuse_unsafe_file "\$LEDGER" 600|true'
-        'digest_order|sha256sum "\$\{BUNDLE_FILES\[@\]\}"|sha256sum agent.key agent.crt platform-ca.pem enrol.yaml'
-        'server_name|SERVER_NAME=gateway|SERVER_NAME=platform'
-        'port|RELAY_PORT=7443|RELAY_PORT=7444'
-        'eku_server|extendedKeyUsage=clientAuth|extendedKeyUsage=serverAuth'
-        'ca_leaf|CA:FALSE|CA:TRUE'
+        'no_root@@a non-root caller is refused@@[ "$(id -u)" -eq 0 ] || fail "run as root"@@true'
+        'no_parent_check@@an out-dir parent that is world-writable@@refuse_unsafe_ancestors "$OUT_PARENT"@@true'
+        'no_compose_check@@an out-dir parent that is world-writable@@refuse_unsafe_ancestors "$COMPOSE_DIR"@@true'
+        'mkdir_p@@an existing, symlinked or dangling out-dir@@mkdir -m 0700 --@@mkdir -p -m 0700 --'
+        'no_name_check@@a tenant or id with a dash@@check_name tenant "$TENANT"@@true'
+        'no_reserved@@a tenant or id with a dash@@all | platform)@@zzzz)'
+        'host_name_ok@@a host name, a short@@[[ $RELAY_ADDRESS =~ $IPV4_RE ]] || fail "$message"@@true'
+        'dot_in_name@@the name grammar is the gateway@@[A-Za-z0-9_-]{0,63}@@[A-Za-z0-9_.-]{0,63}'
+        'silent_mismatch@@an agent CA certificate that does not match its key@@fail "the agent CA certificate does not match its key"@@exit 1'
+        'sign_failure_unnamed@@a signing failure is named apart@@fail "signing the agent certificate failed:@@fail "the agent CA certificate does not match its key:'
+        'octet_cap@@a host name, a short@@-le "$MAX_OCTET"@@-le 999'
+        'serial_negative@@the bundle holds exactly four files@@serial_hex="1$(@@serial_hex="f$('
+        'no_cleanup@@and leaves no out-dir@@rm -rf -- "$created"@@true'
+        'key_mode@@a missing, 0644 or hard-linked agent CA key@@refuse_unsafe_file "$SECRETS_DIR/agent_ca.key" 600@@true'
+        'ledger_unchecked@@a ledger that is a symlink@@refuse_unsafe_file "$LEDGER" 600@@true'
+        'ledger_before_verify@@a signing failure is named apart@@"$OPENSSL" verify -CAfile@@printf "early\n" >>"$LEDGER"; "$OPENSSL" verify -CAfile'
+        'digest_order@@the bundle holds exactly four files@@sha256sum "${BUNDLE_FILES[@]}"@@sha256sum agent.key agent.crt platform-ca.pem enrol.yaml'
+        'server_name@@the bundle holds exactly four files@@SERVER_NAME=gateway@@SERVER_NAME=platform'
+        'port@@the bundle holds exactly four files@@RELAY_PORT=7443@@RELAY_PORT=7444'
+        'eku_server@@the bundle holds exactly four files@@extendedKeyUsage=clientAuth@@extendedKeyUsage=serverAuth'
+        'ca_leaf@@the bundle holds exactly four files@@CA:FALSE@@CA:TRUE'
     )
     setup
     for entry in "${mutants[@]}"; do
-        name="${entry%%|*}"
-        entry="${entry#*|}"
-        pattern="${entry%|*}"
-        replacement="${entry##*|}"
+        name="${entry%%@@*}"
+        entry="${entry#*@@}"
+        check="${entry%%@@*}"
+        entry="${entry#*@@}"
+        old="${entry%%@@*}"
+        new="${entry#*@@}"
         mutated="$work/mutant-$name.sh"
-        sed -E "s|$pattern|$replacement|" "$SCRIPT_UNDER_TEST" >"$mutated"
-        chmod 0755 "$mutated"
-        if cmp -s "$mutated" "$SCRIPT_UNDER_TEST"; then
-            printf 'FAIL mutant %s changed nothing\n' "$name"
+        if ! python3 -I "$TESTS_DIR/replace-once.py" "$SCRIPT_UNDER_TEST" "$mutated" "$old" "$new"; then
+            printf 'FAIL mutant %s: the text to mutate is not in the script\n' "$name"
             failures=$((failures + 1))
-        elif ISSUE_AGENT_TEST_SCRIPT="$mutated" "$TESTS_DIR/issue-agent-test.sh" >"$work/mutant-$name.log" 2>&1; then
+            continue
+        fi
+        chmod 0755 "$mutated"
+        if ISSUE_AGENT_TEST_SCRIPT="$mutated" "$TESTS_DIR/issue-agent-test.sh" >"$work/mutant-$name.log" 2>&1; then
             printf 'FAIL mutant %s survived\n' "$name"
             failures=$((failures + 1))
+        elif ! grep '^FAIL' "$work/mutant-$name.log" | grep -qF -- "$check"; then
+            printf 'FAIL mutant %s was not refused by its own check (%s): %s\n' "$name" "$check" "$(grep -m1 '^FAIL' "$work/mutant-$name.log" | cut -c1-90)"
+            failures=$((failures + 1))
         else
-            printf 'ok   mutant %s refused by: %s\n' "$name" "$(grep -m1 '^FAIL' "$work/mutant-$name.log" | cut -c1-90)"
+            printf 'ok   mutant %s refused by: %s\n' "$name" "$check"
         fi
         count=$((count + 1))
     done
