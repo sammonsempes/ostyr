@@ -106,6 +106,7 @@ pub struct ReportLine {
     pub budget_allowed_seconds: i64,
     pub down_seconds: i64,
     pub unknown_seconds: i64,
+    pub method: String,
 }
 
 

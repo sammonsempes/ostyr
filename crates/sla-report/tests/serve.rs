@@ -1,0 +1,416 @@
+#![cfg(unix)]
+
+
+mod common;
+#[path = "support/site.rs"]
+mod site;
+
+
+use common::types::TestResult;
+use core_pg::scope::tenant_scope;
+use site::{start_clickhouse, write_site, Site, Stub};
+use sla_report::schedule::load_report_file;
+use sla_report::serve::{
+    connected_pass, exit_code, one_pass, pass_fault_class, pause, run, run_round, serve, serving, start, store_state, PassFault, PassReport,
+    ServeError, ONE_SECOND,
+};
+use sla_report::settings::{load_settings, Live};
+use sla_report::types::StateMap;
+use std::cell::Cell;
+use std::fs;
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::tempdir;
+
+
+const START: i64 = 1_792_368_000;
+
+
+const END: i64 = 1_792_972_800;
+
+
+const NOW: u64 = 1_792_976_400;
+
+
+const HOUR: i64 = 3600;
+
+
+const TWO_ROUNDS: u64 = 2;
+
+
+const REQUESTS_PER_FIGURE: usize = 2;
+
+
+const FORMAT_FILES: usize = 2;
+
+
+const ONE_ROUND: u64 = 1;
+
+
+const ROUND: u64 = 60;
+
+
+const CAP_CODE: u8 = 3;
+
+
+const WEEK_FILE: &str = "weekly-web_20261019T000000Z";
+
+
+const REPORTS: &str = "reports:\n  - id: weekly-web\n    tenant: acme\n    title: Weekly\n    services: [web]\n    cadence: weekly\n    utc_offset_minutes: 0\n    objective_ppm: 999000\n    grace_seconds: 0\n    formats: [csv, json]\n";
+
+
+const MIXED: &str = "reports:\n  - id: weekly-web\n    tenant: acme\n    title: Weekly\n    services: [web]\n    cadence: weekly\n    utc_offset_minutes: 0\n    objective_ppm: 999000\n    grace_seconds: 0\n    formats: [csv]\n  - id: weekly-other\n    tenant: other\n    title: Weekly\n    services: [web]\n    cadence: weekly\n    utc_offset_minutes: 0\n    objective_ppm: 999000\n    grace_seconds: 0\n    formats: [csv]\n";
+
+
+fn rows(request: &str) -> String {
+    if request.contains("param_label_value=web") {
+        format!("{START}\t1\n{}\t0\n", START + HOUR)
+    } else {
+        String::new()
+    }
+}
+
+
+fn bad_rows(_request: &str) -> String {
+    "not a row\n".to_owned()
+}
+
+
+fn no_wait(_duration: Duration, _stop: &AtomicBool) {}
+
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    stub: Stub,
+    site: Site,
+}
+
+
+fn fixture(reports: &str, reply: fn(&str) -> String) -> Result<Fixture, Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let stub = start_clickhouse(reply)?;
+    let site = write_site(directory.path(), stub.port, reports)?;
+    Ok(Fixture {
+        _directory: directory,
+        stub,
+        site,
+    })
+}
+
+
+fn live_of(site: &Site) -> Result<Live, Box<dyn std::error::Error>> {
+    Ok(Live {
+        settings: Arc::new(load_settings(&site.settings_file)?),
+        reports: Arc::new(load_report_file(&site.reports_file)?),
+        stop: Arc::new(AtomicBool::new(false)),
+    })
+}
+
+
+fn requests_of(stub: &Stub) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    Ok(stub.requests.lock().map_err(|_| "poisoned")?.clone())
+}
+
+
+fn file_names(site: &Site) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut names: Vec<String> = fs::read_dir(&site.out_dir)?
+        .map(|entry| entry.map(|found| found.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<_, _>>()?;
+    names.sort();
+    Ok(names)
+}
+
+
+#[test]
+fn a_round_writes_the_report_and_the_state() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    let (end, stopped) = serving(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait)?;
+    assert_eq!((end.rounds, end.clock_skips, stopped), (ONE_ROUND, 0, false));
+    assert_eq!(file_names(&fixture.site)?, [format!("{WEEK_FILE}.csv"), format!("{WEEK_FILE}.json")]);
+    let json = fs::read_to_string(fixture.site.out_dir.join(format!("{WEEK_FILE}.json")))?;
+    assert!(json.contains("50.0000"));
+    assert_eq!(fs::read_to_string(&fixture.site.state_file)?.trim(), format!("{{\"weekly-web\":{END}}}"));
+    let seen = requests_of(&fixture.stub)?;
+    let queries: Vec<&String> = seen.iter().filter(|request| request.contains("param_tenant")).collect();
+    assert_eq!(seen.len(), REQUESTS_PER_FIGURE);
+    assert_eq!(queries.len(), 1);
+    assert!(queries.iter().all(|request| request.contains("param_tenant=acme")));
+    assert!(queries.iter().all(|request| request.contains("param_metric=ostyr.synthetic.check.up")));
+    Ok(())
+}
+
+
+#[test]
+fn a_second_round_reads_the_state_and_sends_nothing() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    let reading = Cell::new(NOW);
+    let now = || {
+        reading.set(reading.get() + 1);
+        reading.get()
+    };
+    let (end, _) = serving(&fixture.site.settings_file, TWO_ROUNDS, &now, &no_wait)?;
+    assert_eq!(end.rounds, TWO_ROUNDS);
+    assert_eq!(requests_of(&fixture.stub)?.len(), REQUESTS_PER_FIGURE);
+    Ok(())
+}
+
+
+#[test]
+fn a_restart_resumes_from_the_state_file() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    serving(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait)?;
+    serving(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait)?;
+    assert_eq!(requests_of(&fixture.stub)?.len(), REQUESTS_PER_FIGURE);
+    Ok(())
+}
+
+
+#[test]
+fn a_clock_that_does_not_advance_runs_nothing() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    let (end, _) = serving(&fixture.site.settings_file, TWO_ROUNDS, &|| NOW, &no_wait)?;
+    assert_eq!((end.rounds, end.clock_skips), (TWO_ROUNDS, 1));
+    Ok(())
+}
+
+
+#[test]
+fn a_zero_clock_runs_nothing() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    let (end, _) = serving(&fixture.site.settings_file, ONE_ROUND, &|| 0, &no_wait)?;
+    assert_eq!((end.rounds, end.clock_skips), (ONE_ROUND, 1));
+    assert!(requests_of(&fixture.stub)?.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn the_round_cap_is_an_error_for_the_caller() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    let result = start(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait);
+    assert!(matches!(result, Err(ServeError::RoundCap)));
+    Ok(())
+}
+
+
+#[test]
+fn a_start_that_cannot_read_its_settings_is_failed() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    fs::remove_file(&fixture.site.settings_file)?;
+    let result = start(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait);
+    assert!(matches!(result, Err(ServeError::Failed(_))));
+    Ok(())
+}
+
+
+#[test]
+fn a_tenant_outside_the_grammar_stops_the_start() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    let text = fs::read_to_string(&fixture.site.settings_file)?.replace("tenant: acme", "tenant: -x");
+    fs::write(&fixture.site.settings_file, text)?;
+    assert!(serving(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn a_missing_report_file_stops_the_start() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    fs::remove_file(&fixture.site.reports_file)?;
+    assert!(serving(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn a_corrupt_state_file_stops_the_start() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    fs::write(&fixture.site.state_file, "- nope\n")?;
+    assert!(serving(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn an_unusable_audit_file_stops_the_start() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    fs::create_dir(&fixture.site.audit_file)?;
+    assert!(serving(&fixture.site.settings_file, ONE_ROUND, &|| NOW, &no_wait).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn a_definition_of_another_tenant_is_refused_and_never_queried() -> TestResult {
+    let fixture = fixture(MIXED, rows)?;
+    let live = live_of(&fixture.site)?;
+    let scope = tenant_scope("acme")?;
+    let mut state = StateMap::new();
+    let report = one_pass(&scope, &live, &mut state, NOW);
+    assert_eq!((report.written, report.failed, report.refused), (1, 0, 1));
+    assert!(requests_of(&fixture.stub)?.iter().all(|request| !request.contains("param_tenant=other")));
+    assert_eq!(file_names(&fixture.site)?, [format!("{WEEK_FILE}.csv")]);
+    Ok(())
+}
+
+
+#[test]
+fn a_malformed_reply_fails_the_definition_and_keeps_the_state() -> TestResult {
+    let fixture = fixture(REPORTS, bad_rows)?;
+    let live = live_of(&fixture.site)?;
+    let scope = tenant_scope("acme")?;
+    let mut state = StateMap::new();
+    let report = one_pass(&scope, &live, &mut state, NOW);
+    assert_eq!((report.written, report.failed), (0, 1));
+    assert!(state.is_empty());
+    assert!(!fixture.site.state_file.exists());
+    assert!(file_names(&fixture.site)?.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_stop_flag_sends_no_query() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    let live = live_of(&fixture.site)?;
+    live.stop.store(true, Ordering::SeqCst);
+    let scope = tenant_scope("acme")?;
+    let mut state = StateMap::new();
+    let report = one_pass(&scope, &live, &mut state, NOW);
+    assert_eq!(report.failed, 1);
+    assert!(requests_of(&fixture.stub)?.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_state_that_cannot_be_written_is_counted_and_the_files_stay() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    let mut live = live_of(&fixture.site)?;
+    let mut moved = (*live.settings).clone();
+    moved.state_file = fixture.site.out_dir.join("absent").join("state.yaml");
+    live.settings = Arc::new(moved);
+    let scope = tenant_scope("acme")?;
+    let mut state = StateMap::new();
+    let report = one_pass(&scope, &live, &mut state, NOW);
+    assert_eq!((report.written, report.state_failed), (FORMAT_FILES, 1));
+    assert!(state.is_empty());
+    fs::create_dir(fixture.site.out_dir.join("absent"))?;
+    let again = one_pass(&scope, &live, &mut state, NOW);
+    assert_eq!(again.state_failed, 0);
+    assert_eq!(state.get("weekly-web"), Some(&END));
+    assert!(fixture.site.out_dir.join("absent").join("state.yaml").exists());
+    Ok(())
+}
+
+
+#[test]
+fn an_unreadable_store_settings_file_runs_nothing() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    let live = live_of(&fixture.site)?;
+    fs::remove_file(&fixture.site.fetch_file)?;
+    let scope = tenant_scope("acme")?;
+    let mut state = StateMap::new();
+    let report = one_pass(&scope, &live, &mut state, NOW);
+    assert_eq!(
+        report,
+        PassReport {
+            unavailable: 1,
+            ..PassReport::default()
+        }
+    );
+    let fault = connected_pass(&scope, &live, &mut state, NOW).err().ok_or("no fault")?;
+    assert_eq!(pass_fault_class(&fault), "metric_store_settings");
+    Ok(())
+}
+
+
+#[test]
+fn a_clock_beyond_i64_runs_nothing() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    let live = live_of(&fixture.site)?;
+    let scope = tenant_scope("acme")?;
+    let mut state = StateMap::new();
+    let fault = connected_pass(&scope, &live, &mut state, u64::MAX).err().ok_or("no fault")?;
+    assert!(matches!(fault, PassFault::Clock(_)));
+    assert_eq!(pass_fault_class(&fault), "clock");
+    assert_eq!(one_pass(&scope, &live, &mut state, u64::MAX).unavailable, 1);
+    Ok(())
+}
+
+
+#[test]
+fn run_round_uses_the_given_state() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    let live = live_of(&fixture.site)?;
+    let scope = tenant_scope("acme")?;
+    let state = StateMap::from([("weekly-web".to_owned(), END)]);
+    let fetch = |_query: &metric_alerts::query::MetricQuery| -> metric_alerts::types::FetchResult { Ok(Vec::new()) };
+    let (summary, refused) = run_round(&fetch, &scope, &live, &state, NOW.cast_signed());
+    assert_eq!((summary.written, summary.failed, refused), (0, 0, 0));
+    let mut unchanged = state.clone();
+    store_state(&live.settings.state_file, &mut unchanged, StateMap::new())?;
+    assert!(!live.settings.state_file.exists());
+    Ok(())
+}
+
+
+#[test]
+fn the_serve_loop_starts_no_round_once_stopped() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    let live = live_of(&fixture.site)?;
+    let stop = AtomicBool::new(true);
+    let end = serve(TWO_ROUNDS, &stop, &|| live.clone(), &|| NOW, &mut |_, _| PassReport::default(), &no_wait);
+    assert_eq!((end.rounds, end.clock_skips), (0, 0));
+    Ok(())
+}
+
+
+#[test]
+fn the_serve_loop_ends_after_the_round_that_sets_the_stop_flag() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    let live = live_of(&fixture.site)?;
+    let stop = AtomicBool::new(false);
+    let reading = Cell::new(NOW);
+    let now = || {
+        reading.set(reading.get() + 1);
+        reading.get()
+    };
+    let mut pass = |_: &Live, _: u64| {
+        stop.store(true, Ordering::SeqCst);
+        PassReport::default()
+    };
+    let end = serve(ROUND, &stop, &|| live.clone(), &now, &mut pass, &no_wait);
+    assert_eq!(end.rounds, ONE_ROUND);
+    Ok(())
+}
+
+
+#[test]
+fn exit_codes_follow_the_error() -> TestResult {
+    assert_eq!(format!("{:?}", exit_code(&Ok(()))), format!("{:?}", ExitCode::SUCCESS));
+    assert_eq!(
+        format!("{:?}", exit_code(&Err(ServeError::RoundCap))),
+        format!("{:?}", ExitCode::from(CAP_CODE))
+    );
+    assert_eq!(format!("{:?}", exit_code(&Err(ServeError::Usage))), format!("{:?}", ExitCode::FAILURE));
+    Ok(())
+}
+
+
+#[test]
+fn a_wrong_argument_count_is_a_usage_error() -> TestResult {
+    assert!(matches!(run(&[]), Err(ServeError::Usage)));
+    assert!(matches!(run(&["a".to_owned(), "b".to_owned()]), Err(ServeError::Usage)));
+    Ok(())
+}
+
+
+#[test]
+fn the_pause_ends_at_once_on_a_stop_flag_and_sleeps_otherwise() -> TestResult {
+    pause(Duration::from_secs(ROUND), &AtomicBool::new(true));
+    pause(ONE_SECOND, &AtomicBool::new(false));
+    Ok(())
+}
