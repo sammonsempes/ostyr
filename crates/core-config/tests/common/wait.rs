@@ -2,7 +2,7 @@ use std::thread;
 use std::time::Duration;
 
 
-pub const MAX_POLLS: usize = 100;
+pub const MAX_POLLS: usize = 600;
 
 
 pub const POLL_INTERVAL: Duration = Duration::from_millis(50);

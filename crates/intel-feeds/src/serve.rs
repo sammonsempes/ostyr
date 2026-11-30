@@ -17,7 +17,7 @@ use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
 use core_config::load::load_file;
 use core_config::reload::{current_config, open_engine, reload, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
-use core_config::signal::{SignalGuard, DROP_JOIN_POLLS};
+use core_config::signal::{stream_only_guard, SignalGuard};
 use core_config::types::{LoaderFn, SharedAuditFn};
 use serde::Deserialize;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -269,12 +269,7 @@ pub fn serve_rounds<'a>(
 
 /// A guard that only closes its stream: it has no reload thread.
 pub fn hand_guard(handle: Handle) -> SignalGuard {
-    SignalGuard {
-        handle,
-        thread: None,
-        in_flight: Arc::default(),
-        drop_join_polls: DROP_JOIN_POLLS,
-    }
+    stream_only_guard(handle)
 }
 
 
