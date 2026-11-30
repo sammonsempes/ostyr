@@ -2,7 +2,7 @@ use crate::cardinality::CardinalityState;
 use crate::decode::decode_request;
 use crate::insert::{encode_rows, Batch, EncodeError, RefusedRow};
 use crate::model::{Outcome, Refusal};
-use crate::send::{statement_sender, SendError};
+use crate::send::{failure_reason, statement_sender, was_sent, SendError};
 use crate::settings::{validated_statement, MetricsSettings, SettingsError};
 use crate::types::{AdmittedFn, Dropped, ElapsedFn};
 use opentelemetry_proto::tonic::collector::metrics::v1::{ExportMetricsPartialSuccess, ExportMetricsServiceResponse};
@@ -55,11 +55,7 @@ pub const TEXT_FAILED: &str = "the export failed";
 pub const TEXT_SETTINGS: &str = "the metric store settings are unavailable, retry later";
 
 
-pub const RETRYABLE: [InsertClass; 2] = [InsertClass::Unavailable, InsertClass::Timeout];
-
-
-/// Classes where the server certainly stored nothing; `Unavailable` also covers a reset after the body, so it stays unknown with `Timeout`.
-pub const DEFINITE: [InsertClass; 3] = [InsertClass::Rejected, InsertClass::ParseError, InsertClass::Unauthorized];
+pub const RETRYABLE: [InsertClass; 3] = [InsertClass::Unavailable, InsertClass::Timeout, InsertClass::Unauthorized];
 
 
 /// What the route answers: a status, a fixed body, and whether the client is told to retry.
@@ -72,11 +68,12 @@ pub struct Reply {
 }
 
 
-/// The numbers an export record carries: points stored, points not stored.
+/// The numbers an export record carries: points ClickHouse confirmed, points provably never sent, points of a batch that may have reached it: `stored + rejected + unknown` is every decoded point.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
     pub stored: u64,
     pub rejected: u64,
+    pub unknown: u64,
 }
 
 
@@ -125,7 +122,9 @@ pub fn fixed(status: u16, text: &str, retry_after: bool) -> Reply {
 
 pub fn class_of(error: &SendError) -> Option<InsertClass> {
     match error {
-        SendError::Failed(class) => Some(*class),
+        SendError::Failed(class) | SendError::NotSent(class) => Some(*class),
+        SendError::Credentials => Some(InsertClass::Unauthorized),
+        SendError::Grant => Some(InsertClass::Unauthorized),
         _ => None,
     }
 }
@@ -142,6 +141,17 @@ pub fn partial_text(report: &ExportReport) -> String {
         report.unsent_rows,
         report.unknown_rows
     )
+}
+
+
+/// Every point decoded: the rows kept plus the ones dropped while decoding.
+pub fn decoded_points(outcome: &Outcome) -> u64 {
+    outcome
+        .dropped
+        .values()
+        .fold(u64::try_from(outcome.rows.len()).unwrap_or(u64::MAX), |total, count| {
+            total.saturating_add(*count)
+        })
 }
 
 
@@ -162,7 +172,10 @@ pub fn accepted(report: &ExportReport) -> Exported {
         rejected_data_points: i64::try_from(rejected).unwrap_or(i64::MAX),
         error_message: partial_text(report),
     });
-    let stored = u64::try_from(report.rows.saturating_sub(report.unsent_rows)).unwrap_or(u64::MAX);
+    let unknown = u64::try_from(report.unknown_rows).unwrap_or(u64::MAX);
+    let refused: u64 = report.refused.values().fold(0, |total, count| total.saturating_add(*count));
+    let sent_rows = report.rows.saturating_sub(report.unsent_rows);
+    let stored = u64::try_from(sent_rows).unwrap_or(u64::MAX).saturating_sub(refused);
     Exported {
         reply: Reply {
             status: STATUS_OK,
@@ -170,7 +183,11 @@ pub fn accepted(report: &ExportReport) -> Exported {
             content_type: PROTOBUF,
             body: ExportMetricsServiceResponse { partial_success: partial }.encode_to_vec(),
         },
-        counts: Counts { stored, rejected },
+        counts: Counts {
+            stored,
+            rejected: rejected.saturating_sub(unknown),
+            unknown,
+        },
     }
 }
 
@@ -179,9 +196,14 @@ pub fn accepted(report: &ExportReport) -> Exported {
 pub fn reply_of(report: &ExportReport) -> Exported {
     let nothing_stored = report.failed_batch.is_some() && report.batches_sent == 0;
     let retryable = report.failure.is_some_and(|class| RETRYABLE.contains(&class));
+    let unknown = u64::try_from(report.unknown_rows).unwrap_or(u64::MAX);
     let refused = |reply: Reply| Exported {
         reply,
-        counts: Counts::default(),
+        counts: Counts {
+            rejected: rejected_points(report).saturating_sub(unknown),
+            unknown,
+            ..Counts::default()
+        },
     };
     match &report.refusal {
         Some(Refusal::TooLarge { .. }) => refused(fixed(STATUS_TOO_LARGE, TEXT_TOO_LARGE, false)),
@@ -227,6 +249,7 @@ pub fn run_insert_with(
     let mut sent = 0;
     let mut failed = None;
     let mut failure = None;
+    let mut reason = None;
     let mut revoked = false;
     let mut unsent_rows = 0;
     let mut unknown_rows = 0;
@@ -241,7 +264,8 @@ pub fn run_insert_with(
                 Ok(send) => send(&batch.body)
                     .map_err(|error| {
                         failure = class_of(&error);
-                        attempted_failure = !failure.is_some_and(|class| DEFINITE.contains(&class));
+                        reason = failure_reason(&error);
+                        attempted_failure = was_sent(&error);
                     })
                     .is_ok(),
                 Err(_) => false,
@@ -254,6 +278,9 @@ pub fn run_insert_with(
             failed.get_or_insert(sent);
         }
     });
+    if let Some(text) = reason {
+        tracing::warn!(reason = text, "metrics export insert failed on POST /v1/metrics");
+    }
     link.and_then(Result::err).map_or(Ok(()), |error| Err(ReceiveError::Send(error)))?;
     Ok(ExportReport {
         rows: outcome.rows.len(),
@@ -284,6 +311,7 @@ pub fn receive_export(
         let mut held = state.lock().unwrap_or_else(PoisonError::into_inner);
         decode_request(request, tenant, &settings.limits, &mut held)
     };
+    let points = decoded_points(&outcome);
     match run_insert_with(settings, outcome, now_nanos, elapsed, admitted) {
         Ok(report) => reply_of(&report),
         Err(error) => {
@@ -291,7 +319,10 @@ pub fn receive_export(
             tracing::warn!(reason, "metrics export failed");
             Exported {
                 reply: error_reply(&error),
-                counts: Counts::default(),
+                counts: Counts {
+                    rejected: points,
+                    ..Counts::default()
+                },
             }
         }
     }

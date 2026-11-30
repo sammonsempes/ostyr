@@ -10,10 +10,10 @@ use metrics_ingest::cardinality::CardinalityState;
 use metrics_ingest::insert::EncodeError;
 use metrics_ingest::model::Limits;
 use metrics_ingest::receive::{
-    class_of, error_reply, error_text, receive_export, run_insert_with, Exported, ReceiveError, STATUS_BAD_REQUEST, STATUS_INTERNAL, STATUS_OK,
-    STATUS_TOO_LARGE, STATUS_UNAUTHORIZED, STATUS_UNAVAILABLE,
+    class_of, decoded_points, error_reply, error_text, receive_export, run_insert_with, Exported, ReceiveError, STATUS_BAD_REQUEST, STATUS_INTERNAL,
+    STATUS_OK, STATUS_TOO_LARGE, STATUS_UNAUTHORIZED, STATUS_UNAVAILABLE,
 };
-use metrics_ingest::send::SendError;
+use metrics_ingest::send::{before_send, failure_of, failure_reason, was_sent, SendError, CREDENTIALS_CODE, GRANT_CODE};
 use metrics_ingest::settings::{load_settings, MetricsSettings, SettingsError};
 use opentelemetry_proto::tonic::collector::metrics::v1::{ExportMetricsServiceRequest, ExportMetricsServiceResponse};
 use opentelemetry_proto::tonic::metrics::v1::{
@@ -57,6 +57,12 @@ const NOT_FOUND: &str = "404 Not Found";
 const FORBIDDEN: &str = "403 Forbidden";
 
 
+const VIEW_DENIED: &str = "403 Forbidden\r\nX-ClickHouse-Exception-Code: 497";
+
+
+const BAD_PASSWORD: &str = "403 Forbidden\r\nX-ClickHouse-Exception-Code: 516";
+
+
 const MARKER: &str = "METRICPW-marker-7731";
 
 
@@ -70,6 +76,9 @@ const PAIR: u8 = 2;
 
 
 const THREE: u8 = 3;
+
+
+const UNSENT_PAIR: u64 = 2;
 
 
 const SIX: u8 = 6;
@@ -258,7 +267,10 @@ fn a_failure_after_a_stored_batch_is_200_with_the_unsent_rows_counted() -> TestR
     assert_eq!(rejected, i64::from(SIX) - 1);
     assert!(message.contains("not stored 5"), "{message}");
     assert!(!message.contains(MARKER));
-    assert_eq!((exported.counts.stored, exported.counts.rejected), (1, u64::from(SIX) - 1));
+    assert_eq!(
+        (exported.counts.stored, exported.counts.rejected, exported.counts.unknown),
+        (1, u64::from(SIX) - UNSENT_PAIR, 1)
+    );
     Ok(())
 }
 
@@ -270,7 +282,7 @@ fn nothing_stored_is_503_with_retry_after_for_an_unavailable_store_and_500_for_a
     let first = go(&rig, &gauges(PAIR), &|| true);
     joined(down)?;
     assert_eq!((first.reply.status, first.reply.retry_after), (STATUS_UNAVAILABLE, true));
-    assert_eq!((first.counts.stored, first.counts.rejected), (0, 0));
+    assert_eq!((first.counts.stored, first.counts.rejected, first.counts.unknown), (0, 1, 1));
     let timing_out = serve(rig.listener.try_clone()?, vec![GATEWAY_TIMEOUT]);
     let slow = go(&rig, &gauges(PAIR), &|| true);
     joined(timing_out)?;
@@ -279,11 +291,100 @@ fn nothing_stored_is_503_with_retry_after_for_an_unavailable_store_and_500_for_a
     let rejected = go(&rig, &gauges(PAIR), &|| true);
     joined(missing)?;
     assert_eq!(rejected.reply.status, STATUS_INTERNAL);
-    let forbidding = serve(rig.listener.try_clone()?, vec![FORBIDDEN]);
+    assert_eq!((rejected.counts.stored, rejected.counts.rejected, rejected.counts.unknown), (0, 1, 1));
+    let bad_rows = serve(rig.listener.try_clone()?, vec!["400 Bad Request\r\nX-ClickHouse-Exception-Code: 27"]);
     let refused = go(&rig, &gauges(PAIR), &|| true);
-    joined(forbidding)?;
+    joined(bad_rows)?;
     assert_eq!((refused.reply.status, refused.reply.retry_after), (STATUS_INTERNAL, false));
+    assert_eq!((refused.counts.stored, refused.counts.rejected, refused.counts.unknown), (0, 1, 1));
     assert!(!String::from_utf8_lossy(&refused.reply.body).contains(MARKER));
+    Ok(())
+}
+
+
+#[test]
+fn every_failure_after_the_send_counts_the_attempted_batch_unknown_and_the_unsent_rows_rejected() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let statuses = [
+        "400 Bad Request\r\nX-ClickHouse-Exception-Code: 6",
+        NOT_FOUND,
+        VIEW_DENIED,
+        BAD_PASSWORD,
+        SERVER_ERROR,
+        "400 Bad Request",
+    ];
+    statuses.iter().try_for_each(|status| -> TestResult {
+        let server = serve(rig.listener.try_clone()?, vec![status]);
+        let run = go(&rig, &gauges(THREE), &|| true);
+        joined(server)?;
+        assert_eq!(
+            (run.counts.stored, run.counts.rejected, run.counts.unknown),
+            (0, UNSENT_PAIR, 1),
+            "{status}"
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+
+#[test]
+fn a_view_failure_after_the_raw_rows_are_written_is_a_retryable_503_with_the_rows_unknown() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let server = serve(rig.listener.try_clone()?, vec![VIEW_DENIED]);
+    let first = go(&rig, &gauges(PAIR), &|| true);
+    joined(server)?;
+    assert_eq!((first.reply.status, first.reply.retry_after), (STATUS_UNAVAILABLE, true));
+    assert_eq!((first.counts.stored, first.counts.unknown), (0, 1));
+    assert!(!String::from_utf8_lossy(&first.reply.body).contains(MARKER));
+    let plain = serve(rig.listener.try_clone()?, vec![FORBIDDEN]);
+    let second = go(&rig, &gauges(PAIR), &|| true);
+    joined(plain)?;
+    assert_eq!((second.reply.status, second.counts.unknown), (STATUS_UNAVAILABLE, 1));
+    let later = serve(rig.listener.try_clone()?, vec![OK, VIEW_DENIED]);
+    let partial_run = go(&rig, &gauges(PAIR), &|| true);
+    joined(later)?;
+    assert_eq!(
+        (partial_run.reply.status, partial_run.counts.stored, partial_run.counts.unknown),
+        (STATUS_OK, 1, 1)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_credential_is_a_retryable_503_with_the_rows_unknown() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let server = serve(rig.listener.try_clone()?, vec![BAD_PASSWORD]);
+    let refused = go(&rig, &gauges(PAIR), &|| true);
+    joined(server)?;
+    assert_eq!((refused.reply.status, refused.reply.retry_after), (STATUS_UNAVAILABLE, true));
+    assert_eq!((refused.counts.stored, refused.counts.unknown), (0, 1));
+    assert_eq!(
+        failure_of(InsertClass::Unauthorized, Some(CREDENTIALS_CODE)).to_string(),
+        "batch refused: the server refused the credentials, or a credentialed source behind a view"
+    );
+    assert_eq!(failure_reason(&SendError::Grant), Some("the server denied a grant"));
+    assert_eq!(
+        failure_reason(&SendError::Credentials),
+        Some("the server refused the credentials, or a credentialed source behind a view")
+    );
+    assert_eq!(failure_reason(&SendError::Settings(SettingsError::User)), None);
+    assert!(matches!(failure_of(InsertClass::Unauthorized, Some(GRANT_CODE)), SendError::Grant));
+    assert!(matches!(
+        failure_of(InsertClass::Unauthorized, Some(1)),
+        SendError::Failed(InsertClass::Unauthorized)
+    ));
+    assert!(matches!(
+        failure_of(InsertClass::Unauthorized, None),
+        SendError::Failed(InsertClass::Unauthorized)
+    ));
+    assert!(matches!(
+        failure_of(InsertClass::Rejected, Some(CREDENTIALS_CODE)),
+        SendError::Failed(InsertClass::Rejected)
+    ));
+    assert_eq!(class_of(&SendError::Credentials), Some(InsertClass::Unauthorized));
+    assert_eq!(class_of(&SendError::Grant), Some(InsertClass::Unauthorized));
     Ok(())
 }
 
@@ -416,5 +517,117 @@ fn the_state_lock_is_free_while_the_batches_are_stored() -> TestResult {
     joined(server)?;
     assert_eq!(exported.reply.status, STATUS_OK);
     assert!(free.get());
+    Ok(())
+}
+
+
+fn balanced(exported: &Exported, decoded: u64, expected: (u64, u64, u64)) {
+    let counts = exported.counts;
+    assert_eq!((counts.stored, counts.rejected, counts.unknown), expected);
+    assert_eq!(counts.stored + counts.rejected + counts.unknown, decoded);
+}
+
+
+fn decoded_of(rig: &Rig, bytes: &[u8]) -> u64 {
+    decoded_points(&metrics_ingest::decode::decode_request(
+        bytes,
+        "acme",
+        &rig.settings.limits,
+        &mut CardinalityState::default(),
+    ))
+}
+
+
+#[test]
+fn stored_rejected_and_unknown_add_up_to_the_decoded_points_on_every_outcome() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let six = gauges(SIX);
+    let all = u64::from(SIX);
+    assert_eq!(decoded_of(&rig, &six), all);
+    let served = |statuses: Vec<&'static str>| -> Result<Exported, Box<dyn std::error::Error>> {
+        let server = serve(rig.listener.try_clone()?, statuses);
+        let run = go(&rig, &six, &|| true);
+        joined(server)?;
+        Ok(run)
+    };
+    balanced(&served(vec![OK; usize::from(SIX)])?, all, (all, 0, 0));
+    balanced(&served(vec![OK, SERVER_ERROR])?, all, (1, all - UNSENT_PAIR, 1));
+    balanced(&served(vec![NOT_FOUND])?, all, (0, all - 1, 1));
+    balanced(&served(vec!["400 Bad Request\r\nX-ClickHouse-Exception-Code: 6"])?, all, (0, all - 1, 1));
+    balanced(&served(vec![OK, OK, VIEW_DENIED])?, all, (UNSENT_PAIR, all - u64::from(THREE), 1));
+    balanced(&go(&rig, &six, &|| false), all, (0, all, 0));
+    let spent = receive_export(
+        &rig.settings,
+        &six,
+        "acme",
+        &Mutex::new(CardinalityState::default()),
+        NOW,
+        &|| Duration::from_millis(LONG_TIMEOUT_MS),
+        &|| true,
+    );
+    assert_eq!((spent.reply.status, spent.reply.retry_after), (STATUS_UNAVAILABLE, true));
+    balanced(&spent, all, (0, all, 0));
+    assert!(untouched(&rig.listener)?);
+    fs::remove_file(&rig.password)?;
+    balanced(&go(&rig, &six, &|| true), all, (0, all, 0));
+    let bad_table = MetricsSettings {
+        table: "a b".to_string(),
+        ..rig.settings.clone()
+    };
+    balanced(&exchange(&bad_table, &six, &|| true), all, (0, all, 0));
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_connection_is_never_sent_so_every_point_is_rejected() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let six = gauges(SIX);
+    let refused = MetricsSettings {
+        url: "http://127.0.0.1:0".to_string(),
+        ..rig.settings.clone()
+    };
+    let run = exchange(&refused, &six, &|| true);
+    assert_eq!((run.reply.status, run.reply.retry_after), (STATUS_UNAVAILABLE, true));
+    balanced(&run, u64::from(SIX), (0, u64::from(SIX), 0));
+    balanced(&go(&rig, NOT_PROTOBUF.as_slice(), &|| true), 0, (0, 0, 0));
+    Ok(())
+}
+
+
+#[test]
+fn dropped_and_refused_points_are_rejected_and_never_stored() -> TestResult {
+    let rig = rig(WIDE_BATCH)?;
+    let mixed = request(vec![
+        gauge("old", 1, NOW - YEAR_NANOS),
+        gauge("ostyr.synthetic.check.up", 1, NOW),
+        gauge("new", PAIR, NOW),
+    ]);
+    let decoded = decoded_of(&rig, &mixed);
+    assert_eq!(decoded, u64::from(THREE));
+    let server = serve(rig.listener.try_clone()?, vec![OK]);
+    balanced(&go(&rig, &mixed, &|| true), decoded, (1, UNSENT_PAIR, 0));
+    joined(server)?;
+    let down = serve(rig.listener.try_clone()?, vec![SERVER_ERROR]);
+    balanced(&go(&rig, &mixed, &|| true), decoded, (0, UNSENT_PAIR, 1));
+    joined(down)?;
+    Ok(())
+}
+
+
+#[test]
+fn only_a_failure_before_the_request_leaves_is_not_sent() -> TestResult {
+    let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+    let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+    assert!(before_send(&ureq::Error::HostNotFound));
+    assert!(before_send(&ureq::Error::ConnectionFailed));
+    assert!(before_send(&ureq::Error::Io(refused)));
+    assert!(!before_send(&ureq::Error::Io(reset)));
+    assert!(!before_send(&ureq::Error::Timeout(ureq::Timeout::Global)));
+    assert!(was_sent(&SendError::Failed(InsertClass::Unavailable)));
+    assert!(!was_sent(&SendError::NotSent(InsertClass::Unavailable)));
+    assert_eq!(class_of(&SendError::NotSent(InsertClass::Timeout)), Some(InsertClass::Timeout));
+    assert_eq!(failure_reason(&SendError::NotSent(InsertClass::Timeout)), Some("the deadline passed"));
+    assert!(SendError::NotSent(InsertClass::Unavailable).to_string().starts_with("batch not sent"));
     Ok(())
 }
