@@ -2,15 +2,24 @@ use crate::tls::{
     answer, certificate_user, cluster, edit_rules, kubeconfig, material, namespaces_answer, review_answer, review_of, rules_answer, seen_of, start,
     token_user, view_rules, Answer, Material, Seen, Stub, FOUND, NOT_FOUND, OK, TOKEN,
 };
-use crate::types::Handler;
 use crate::types::TestResult;
-use cloud_posture::access::{check_read_only, deny_probe, open_session, post_reply, transport_kind, CheckLimits, REVIEW_PATH, RUN_MAX_BYTES};
-use cloud_posture::credential::{credential_of, Credential};
+use crate::types::{Handler, Hold};
+use cloud_posture::access::{
+    body_fault, check_read_only, deny_probe, open_session, post_reply, tls_of, transport_kind, CheckLimits, REVIEW_PATH, RUN_MAX_BYTES,
+    STAGE_NAMESPACES, STAGE_PROBE, STAGE_RULES,
+};
+use cloud_posture::credential::{client_pair_usable, credential_of, Auth, Credential, PROVIDER};
 use cloud_posture::error::AccessFault;
+use cloud_posture::model::CredentialFault;
 use cloud_posture::model::TransportKind;
 use k8s_rbac::error::RbacError;
 use k8s_rbac::limits::{namespace_list_cap, MAX_ENTRIES};
 use k8s_rbac::probe::PROBES;
+use rustls::crypto::ring::default_provider;
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::PrivateKeyDer;
+use rustls::RootCertStore;
 use serde_json::json;
 use std::error::Error;
 use std::net::TcpListener;
@@ -137,7 +146,7 @@ fn a_credential_that_can_patch_is_refused_and_named() -> TestResult {
     let rig = rig(cluster(edit_rules()))?;
     let fault = refusal(&rig, &CheckLimits::default())?;
     assert!(
-        matches!(&fault, AccessFault::Rbac(RbacError::Writable { verb, .. }) if verb == "patch"),
+        matches!(&fault, AccessFault::Rbac { cause: RbacError::Writable { verb, .. }, .. } if verb == "patch"),
         "{fault}"
     );
     assert!(!format!("{fault} {fault:?}").contains(TOKEN));
@@ -157,7 +166,13 @@ fn every_namespace_is_reviewed_not_only_the_first() -> TestResult {
     });
     let rig = rig(handler)?;
     let fault = refusal(&rig, &CheckLimits::default())?;
-    assert!(matches!(fault, AccessFault::Rbac(RbacError::Writable { .. })));
+    assert!(matches!(
+        fault,
+        AccessFault::Rbac {
+            cause: RbacError::Writable { .. },
+            ..
+        }
+    ));
     assert_eq!(seen_of(&rig.stub)?.len(), REQUESTS_TO_FIRST_REFUSAL);
     Ok(())
 }
@@ -180,7 +195,7 @@ fn a_masters_credential_is_refused_by_each_probe_answered_by_body() -> TestResul
         let rig = rig(handler)?;
         let fault = refusal(&rig, &CheckLimits::default())?;
         assert!(
-            matches!(&fault, AccessFault::Rbac(RbacError::Writable { verb, resource, .. }) if verb == denied.verb && resource == denied.resource),
+            matches!(&fault, AccessFault::Rbac { cause: RbacError::Writable { verb, resource, .. }, .. } if verb == denied.verb && resource == denied.resource),
             "{fault}"
         );
         Ok(())
@@ -207,7 +222,10 @@ fn a_right_granted_after_the_first_check_is_refused_at_the_next() -> TestResult 
     granted.store(true, Ordering::SeqCst);
     assert!(matches!(
         check_read_only(&credential, &CheckLimits::default()).err(),
-        Some(AccessFault::Rbac(RbacError::Writable { .. }))
+        Some(AccessFault::Rbac {
+            cause: RbacError::Writable { .. },
+            ..
+        })
     ));
     Ok(())
 }
@@ -252,6 +270,7 @@ fn a_redirect_is_never_followed() -> TestResult {
         location: Some("https://other.example/api/v1/namespaces".to_owned()),
         body: Vec::new(),
         declared: None,
+        hold: None,
     });
     let rig = rig(handler)?;
     let fault = refusal(&rig, &CheckLimits::default())?;
@@ -355,7 +374,13 @@ fn a_200_or_a_201_review_is_judged_and_an_unreadable_one_is_malformed() -> TestR
     });
     let broken = rig(unreadable)?;
     let fault = refusal(&broken, &CheckLimits::default())?;
-    assert!(matches!(fault, AccessFault::Rbac(RbacError::Malformed { .. })));
+    assert!(matches!(
+        fault,
+        AccessFault::Rbac {
+            cause: RbacError::Malformed { .. },
+            ..
+        }
+    ));
     let incomplete: Handler = Arc::new(|seen: &Seen| {
         if seen.target.starts_with("/api/v1/namespaces") {
             namespaces_answer(&["default"])
@@ -366,7 +391,10 @@ fn a_200_or_a_201_review_is_judged_and_an_unreadable_one_is_malformed() -> TestR
     let partial = rig(incomplete)?;
     assert!(matches!(
         refusal(&partial, &CheckLimits::default())?,
-        AccessFault::Rbac(RbacError::Unverifiable { .. })
+        AccessFault::Rbac {
+            cause: RbacError::Unverifiable { .. },
+            ..
+        }
     ));
     Ok(())
 }
@@ -392,7 +420,7 @@ fn a_namespace_list_that_cannot_be_judged_is_refused() -> TestResult {
         let (status, body) = (list.status, list.body.clone());
         let handler: Handler = Arc::new(move |_: &Seen| answer(status, String::from_utf8_lossy(&body).into_owned()));
         let rig = rig(handler)?;
-        assert!(matches!(refusal(&rig, &limits)?, AccessFault::Rbac(_)));
+        assert!(matches!(refusal(&rig, &limits)?, AccessFault::Rbac { .. }));
         assert_eq!(seen_of(&rig.stub)?.len(), 1);
         Ok(())
     })
@@ -481,6 +509,7 @@ fn a_connection_that_is_cut_is_a_body_or_transport_fault_never_a_pass() -> TestR
         location: None,
         body: b"{}".to_vec(),
         declared: Some(OVERSTATED_LENGTH),
+        hold: None,
     });
     let rig = rig(handler)?;
     let fault = refusal(&rig, &CheckLimits::default())?;
@@ -537,5 +566,96 @@ fn a_post_past_the_deadline_or_to_an_untrusted_server_is_refused_before_any_answ
     ));
     assert!(matches!(deny_probe(&mut session, probe), Err(AccessFault::Transport { .. })));
     assert!(seen_of(&rig.stub)?.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_body_that_stalls_after_the_headers_is_the_named_timeout() -> TestResult {
+    let (release, receiver) = channel::<()>();
+    let hold: Hold = Arc::new(Mutex::new(receiver));
+    let handler: Handler = Arc::new(move |_: &Seen| Answer {
+        status: OK,
+        location: None,
+        body: b"{".to_vec(),
+        declared: Some(OVERSTATED_LENGTH),
+        hold: Some(Arc::clone(&hold)),
+    });
+    let stalled = rig(handler)?;
+    let limits = CheckLimits {
+        deadline: STALL_DEADLINE,
+        ..CheckLimits::default()
+    };
+    let fault = refusal(&stalled, &limits)?;
+    release.send(())?;
+    assert!(
+        matches!(
+            fault,
+            AccessFault::Transport {
+                kind: TransportKind::Timeout
+            }
+        ),
+        "{fault}"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_body_read_error_that_is_not_a_deadline_keeps_its_kind() -> TestResult {
+    let fault = body_fault(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+    assert!(matches!(
+        fault,
+        AccessFault::Body {
+            kind: std::io::ErrorKind::UnexpectedEof
+        }
+    ));
+    Ok(())
+}
+
+
+#[test]
+fn a_refusal_names_the_stage_that_judged_it() -> TestResult {
+    let rules = refusal(&rig(cluster(edit_rules()))?, &CheckLimits::default())?;
+    assert!(matches!(&rules, AccessFault::Rbac { stage: STAGE_RULES, .. }), "{rules}");
+    assert!(rules.to_string().contains("(rules review)"), "{rules}");
+    let handler: Handler = Arc::new(|seen: &Seen| {
+        if seen.target.starts_with("/api/v1/namespaces") {
+            namespaces_answer(&["default"])
+        } else if seen.target.contains("selfsubjectrulesreviews") {
+            rules_answer(&view_rules())
+        } else {
+            review_answer(true)
+        }
+    });
+    let probe = refusal(&rig(handler)?, &CheckLimits::default())?;
+    assert!(matches!(&probe, AccessFault::Rbac { stage: STAGE_PROBE, .. }), "{probe}");
+    assert!(probe.to_string().contains("(probe)"), "{probe}");
+    let listed = refusal(&rig(Arc::new(|_: &Seen| namespaces_answer(&[])))?, &CheckLimits::default())?;
+    assert!(matches!(&listed, AccessFault::Rbac { stage: STAGE_NAMESPACES, .. }), "{listed}");
+    Ok(())
+}
+
+
+#[test]
+fn the_transport_and_the_pre_check_use_the_one_provider() -> TestResult {
+    let rig = rig(cluster(view_rules()))?;
+    let credential = credential_for(&rig, &certificate_user(&rig.material))?;
+    let configured = tls_of(&credential);
+    assert!(configured
+        .unversioned_rustls_crypto_provider()
+        .as_ref()
+        .is_some_and(|provider| Arc::ptr_eq(provider, &PROVIDER)));
+    let Auth::Certificate { chain, .. } = &credential.auth else {
+        Err("not a certificate credential")?
+    };
+    let store = RootCertStore::empty();
+    let key = || PrivateKeyDer::from_pem_slice(rig.material.client_key_pem.as_bytes());
+    assert_eq!(client_pair_usable(&PROVIDER, &store, chain, key()?), Ok(()));
+    let bare = Arc::new(CryptoProvider {
+        cipher_suites: Vec::new(),
+        ..default_provider()
+    });
+    assert_eq!(client_pair_usable(&bare, &store, chain, key()?), Err(CredentialFault::ClientPair));
     Ok(())
 }

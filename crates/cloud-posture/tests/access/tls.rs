@@ -1,4 +1,4 @@
-use crate::types::{Handler, Log};
+use crate::types::{Handler, Hold, Log};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use rcgen::{BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
@@ -12,6 +12,10 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread::spawn;
+use std::time::Duration;
+
+
+pub const HANG_GUARD: Duration = Duration::from_secs(60);
 
 
 pub const SERVER_NAME: &str = "localhost";
@@ -49,6 +53,7 @@ pub struct Answer {
     pub location: Option<String>,
     pub body: Vec<u8>,
     pub declared: Option<usize>,
+    pub hold: Option<Hold>,
 }
 
 
@@ -73,6 +78,7 @@ pub fn answer(status: u16, body: String) -> Answer {
         location: None,
         body: body.into_bytes(),
         declared: None,
+        hold: None,
     }
 }
 
@@ -183,7 +189,12 @@ pub fn serve_one<Stream: Read + Write>(stream: Stream, handler: &Handler, log: &
     let writer = reader.get_mut();
     writer.write_all(response_head.as_bytes())?;
     writer.write_all(&reply.body)?;
-    writer.flush()
+    writer.flush()?;
+    if let Some(hold) = reply.hold {
+        let held = hold.lock().map_err(|_| io::Error::other("poisoned"))?.recv_timeout(HANG_GUARD);
+        tracing::debug!(?held, "the held answer left");
+    }
+    Ok(())
 }
 
 

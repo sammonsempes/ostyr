@@ -2,12 +2,13 @@ use crate::model::CredentialFault;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use rustls::crypto::ring::default_provider;
+use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{ClientConfig, RootCertStore, ALL_VERSIONS};
 use serde::de::IgnoredAny;
 use serde::Deserialize;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use ureq::http::Uri;
 use ureq::tls::{parse_pem, Certificate, PemItem, PrivateKey};
 use zeroize::Zeroizing;
@@ -245,14 +246,23 @@ pub fn key_of(encoded: &str) -> Result<(PrivateKey<'static>, PrivateKeyDer<'stat
 }
 
 
+/// The one provider of the transport and of the pre-check, whatever default provider the process installs.
+pub static PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| Arc::new(default_provider()));
+
+
 /// The very call ureq makes (and panics on) when it builds its TLS configuration: a refusal here is a named fault, never a panic in the check.
-pub fn client_pair_usable(store: &RootCertStore, chain: &[Certificate<'static>], key: PrivateKeyDer<'static>) -> Result<(), CredentialFault> {
+pub fn client_pair_usable(
+    provider: &Arc<CryptoProvider>,
+    store: &RootCertStore,
+    chain: &[Certificate<'static>],
+    key: PrivateKeyDer<'static>,
+) -> Result<(), CredentialFault> {
     let der_chain = chain
         .iter()
         .map(|certificate| CertificateDer::from(certificate.der().to_vec()))
         .collect::<Vec<_>>();
-    ClientConfig::builder_with_provider(Arc::new(default_provider()))
-        .with_safe_default_protocol_versions()
+    ClientConfig::builder_with_provider(Arc::clone(provider))
+        .with_protocol_versions(ALL_VERSIONS)
         .and_then(|versions| versions.with_root_certificates(store.clone()).with_client_auth_cert(der_chain, key))
         .map(|_| ())
         .map_err(|_| CredentialFault::ClientPair)
@@ -266,7 +276,7 @@ pub fn auth_of(user: UserValues, store: &RootCertStore) -> Result<Auth, Credenti
         (None, Some(certificate), Some(key)) => {
             let chain = certificates_of(&certificate, CredentialFault::ClientCertificate)?;
             let (used, checked) = key_of(&key)?;
-            client_pair_usable(store, &chain, checked)?;
+            client_pair_usable(&PROVIDER, store, &chain, checked)?;
             Ok(Auth::Certificate { chain, key: used })
         }
         _ => Err(CredentialFault::AuthForm),
