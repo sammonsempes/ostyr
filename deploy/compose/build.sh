@@ -35,9 +35,12 @@ chmod 0600 "$OUT_DIR/detection-state/.keep" "$OUT_DIR/detection-state/checkpoint
 cp target/release/ostyr-platform target/release/ostyr-auth target/release/ostyr-web-ui target/release/ostyr-playbooks target/release/ostyr-event-gateway target/release/ostyr-relay target/release/ostyr-siem-ingest target/release/ostyr-metrics-ingest target/release/ostyr-metric-alerts target/release/ostyr-detect "$OUT_DIR/"
 chmod 0755 "$OUT_DIR"/ostyr-*
 cp "$COMPOSE_DIR/image/Dockerfile" "$COMPOSE_DIR/image/.dockerignore" "$OUT_DIR/"
+mkdir -p "$OUT_DIR/zitadel-init"
+cp "$COMPOSE_DIR/image/zitadel-init.Dockerfile" "$OUT_DIR/zitadel-init/Dockerfile"
 
 if command -v docker >/dev/null; then
     docker build -t ostyr-platform:local "$OUT_DIR"
+    docker build -t ostyr-zitadel-init:local "$OUT_DIR/zitadel-init"
 else
     printf 'docker is not installed here: build the image from %s\n' "$OUT_DIR" >&2
 fi
