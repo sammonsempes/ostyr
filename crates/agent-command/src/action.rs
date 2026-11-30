@@ -5,8 +5,8 @@ use crate::model::{
     MAX_REFERENCE_BYTES, MAX_SESSION_ID_BYTES, MAX_SHELL_APPROVERS, MAX_SHELL_IDLE_SECONDS, MAX_SHELL_SECONDS, MAX_STOP_SECONDS, MAX_SUBJECT_BYTES,
     MIN_STOP_SECONDS, PACKAGE_NAME_PUNCTUATION, REFERENCE_PUNCTUATION, SESSION_ID_PUNCTUATION, SHA256_HEX_LENGTH, SUBJECT_PUNCTUATION,
 };
-use unicode_general_category::{get_general_category, GeneralCategory};
 use unicode_normalization::char::canonical_combining_class;
+use visible_text::{is_invisible, is_mark, is_wide_space};
 
 
 /// Canonical combining class of the overlay marks (U+0334 to U+0338, U+20D2, ...).
@@ -115,56 +115,9 @@ pub fn valid_sha256(text: &str) -> bool {
 }
 
 
-/// Letters that render blank (a pinned copy of status-page `INVISIBLE_CHARACTERS`, a test compares them).
-pub const BLANK_LETTERS: [char; 15] = [
-    '\u{034F}',
-    '\u{115F}',
-    '\u{1160}',
-    '\u{17B4}',
-    '\u{17B5}',
-    '\u{2800}',
-    '\u{180F}',
-    '\u{3164}',
-    '\u{FFA0}',
-    '\u{13441}',
-    '\u{13442}',
-    '\u{13443}',
-    '\u{13444}',
-    '\u{13445}',
-    '\u{13446}',
-];
-
-
-/// Control, format, every space but U+0020, private-use and unassigned characters, and the blank-rendering letters.
+/// Invisible characters, wide spaces and canonical-combining-class 1 overlay marks.
 pub fn is_hidden_character(character: char) -> bool {
-    matches!(
-        get_general_category(character),
-        GeneralCategory::Control
-            | GeneralCategory::Format
-            | GeneralCategory::LineSeparator
-            | GeneralCategory::ParagraphSeparator
-            | GeneralCategory::SpaceSeparator
-            | GeneralCategory::PrivateUse
-            | GeneralCategory::Unassigned
-    ) && character != ' '
-        || BLANK_LETTERS.contains(&character)
-        || is_variation_selector(character)
-        || canonical_combining_class(character) == OVERLAY_CLASS
-}
-
-
-/// Variation selectors: `U+180B` to `U+180D`, `U+FE00` to `U+FE0F`, `U+E0100` to `U+E01EF` (a test compares with status-page).
-pub fn is_variation_selector(character: char) -> bool {
-    matches!(character, '\u{180B}'..='\u{180D}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
-}
-
-
-/// General category Mn, Mc or Me.
-pub fn is_mark(character: char) -> bool {
-    matches!(
-        get_general_category(character),
-        GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark | GeneralCategory::EnclosingMark
-    )
+    is_invisible(character) || is_wide_space(character) || canonical_combining_class(character) == OVERLAY_CLASS
 }
 
 

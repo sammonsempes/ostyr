@@ -3,7 +3,7 @@ use crate::common::{
     command, engine_at, key_entry, replace_file, routine_envelope, sensitive_command, sensitive_envelope, setup, signing_key, verifier_with, NOW,
     SENSITIVE_ID, SENSITIVE_SEED,
 };
-use agent_command::action::{is_variation_selector, valid_agent_path, valid_sha256, validate_action};
+use agent_command::action::{is_hidden_character, valid_agent_path, valid_sha256, validate_action};
 use agent_command::cli::{parse_action, write_signed};
 use agent_command::codec::signing_message;
 use agent_command::error::{ActionError, CliError, CommandError, SignError};
@@ -16,6 +16,7 @@ use ed25519_dalek::Signer;
 use std::path::Path;
 use tempfile::tempdir;
 use unicode_normalization::char::canonical_combining_class;
+use visible_text::{is_invisible, is_wide_space, BLANK_CHARACTERS};
 
 
 pub const GOOD_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -201,26 +202,43 @@ fn the_last_known_variant_followed_by_a_valid_path_decodes_as_scan() -> TestResu
 
 
 #[test]
-fn the_blank_letters_equal_status_page_list_and_every_one_is_refused_in_a_path() -> TestResult {
-    assert_eq!(agent_command::action::BLANK_LETTERS, status_page::store::INVISIBLE_CHARACTERS);
-    status_page::store::INVISIBLE_CHARACTERS
+fn every_blank_character_and_wide_space_is_refused_in_a_path() -> TestResult {
+    let dir = tempdir()?;
+    BLANK_CHARACTERS.iter().try_for_each(|letter| -> TestResult {
+        let path = format!("/tmp/a{letter}b");
+        assert!(!valid_agent_path(&path), "{letter:?}");
+        refused_at_both(&scan(&path), &ActionError::ScanPath, dir.path())?;
+        refused_at_both(&quarantine(&path, GOOD_SHA, 1), &ActionError::QuarantinePath, dir.path())
+    })?;
+    ["\u{1D159}", "\u{16FE4}", "\u{00A0}", "\u{3000}", "\u{2003}"]
         .iter()
-        .for_each(|letter| assert!(!valid_agent_path(&format!("/tmp/a{letter}b")), "{letter:?}"));
+        .try_for_each(|hidden| -> TestResult {
+            let path = format!("/tmp/a{hidden}b");
+            assert!(!valid_agent_path(&path), "{path:?}");
+            refused_at_both(&scan(&path), &ActionError::ScanPath, dir.path())?;
+            refused_at_both(&quarantine(&path, GOOD_SHA, 1), &ActionError::QuarantinePath, dir.path())
+        })?;
     assert!(valid_agent_path("/tmp/a b"));
     Ok(())
 }
 
 
 #[test]
-fn the_variation_selectors_equal_status_page_and_every_range_is_refused_in_a_path() -> TestResult {
-    let dir = tempdir()?;
+fn the_hidden_predicate_equals_its_composition_over_every_scalar() -> TestResult {
     (0..=u32::from(char::MAX)).filter_map(char::from_u32).for_each(|character| {
         assert_eq!(
-            is_variation_selector(character),
-            status_page::store::is_variation_selector(character),
+            is_hidden_character(character),
+            is_invisible(character) || is_wide_space(character) || canonical_combining_class(character) == 1,
             "{character:?}"
         )
     });
+    Ok(())
+}
+
+
+#[test]
+fn the_variation_selectors_are_refused_in_a_path() -> TestResult {
+    let dir = tempdir()?;
     ["\u{180b}", "\u{180c}", "\u{180d}", "\u{fe00}", "\u{fe0f}", "\u{e0100}", "\u{e01ef}"]
         .iter()
         .try_for_each(|selector| -> TestResult {
