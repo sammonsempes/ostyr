@@ -196,6 +196,17 @@ pub fn scheduled_matches(bytes: &[u8], expected_seconds: u64) -> bool {
 }
 
 
+/// A read-back over the cap is refused with one warning.
+pub fn check_scheduled_size(length: usize) -> Result<(), &'static str> {
+    if length > MAX_SCHEDULED_BYTES {
+        tracing::warn!(cap = MAX_SCHEDULED_BYTES, "schedule over the cap");
+        Err(WORD_NOT_SCHEDULED)
+    } else {
+        Ok(())
+    }
+}
+
+
 /// The whole reboot: refusals first, then `shutdown`, then the read-back; returns the minutes scheduled or a fixed word.
 pub async fn schedule(env: &RebootEnv, target: &RebootTarget) -> Result<u64, &'static str> {
     let now = (env.now)().ok_or(WORD_CLOCK_INVALID)?;
@@ -209,10 +220,12 @@ pub async fn schedule(env: &RebootEnv, target: &RebootTarget) -> Result<u64, &'s
             WORD_SHUTDOWN_FAILED
         })?;
     let expected = now.saturating_add(minutes.saturating_mul(SECONDS_PER_MINUTE));
-    let bytes = (env.read)(&env.scheduled, MAX_SCHEDULED_BYTES)
-        .ok()
-        .filter(|read| read.len() <= MAX_SCHEDULED_BYTES)
-        .ok_or(WORD_NOT_SCHEDULED)?;
+    let bytes = (env.read)(&env.scheduled, MAX_SCHEDULED_BYTES).map_err(|error| {
+        let category = error.kind();
+        tracing::warn!(%category, "schedule read failed");
+        WORD_NOT_SCHEDULED
+    })?;
+    check_scheduled_size(bytes.len())?;
     if scheduled_matches(&bytes, expected) {
         Ok(minutes)
     } else {

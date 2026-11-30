@@ -916,7 +916,12 @@ fn a_symlink_a_directory_and_a_device_are_refused() -> TestResult {
     let dir = tempfile::tempdir()?;
     fs::write(dir.path().join("real"), b"x")?;
     std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link"))?;
-    assert!(read_capped_guarded(dir.path().join("link"), MAX_CGROUP_BYTES)?.is_err());
+    assert_eq!(
+        read_capped_guarded(dir.path().join("link"), MAX_CGROUP_BYTES)?
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidInput)
+    );
     assert_eq!(
         read_capped_guarded(dir.path().to_path_buf(), MAX_CGROUP_BYTES)?
             .err()
@@ -925,6 +930,43 @@ fn a_symlink_a_directory_and_a_device_are_refused() -> TestResult {
     );
     assert_eq!(
         read_capped_guarded("/dev/zero".into(), MAX_CGROUP_BYTES)?.err().map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidInput)
+    );
+    Ok(())
+}
+
+
+const DEAD_DEVICE_MAJOR: &str = "250";
+
+
+const ANCHOR_ID: (u64, u64) = (1, 2);
+
+
+const OTHER_INODE: (u64, u64) = (1, 3);
+
+
+const OTHER_DEVICE: (u64, u64) = (3, 2);
+
+
+#[test]
+fn a_reopened_file_must_be_the_anchored_one() -> TestResult {
+    agent_linux::kill::same_file(ANCHOR_ID, ANCHOR_ID)?;
+    assert_eq!(
+        agent_linux::kill::same_file(ANCHOR_ID, OTHER_INODE).err().map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidInput)
+    );
+    assert!(agent_linux::kill::same_file(ANCHOR_ID, OTHER_DEVICE).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn a_device_with_no_driver_is_refused_before_any_read_open() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let node = dir.path().join("dead");
+    assert!(Command::new("mknod").arg(&node).args(["c", DEAD_DEVICE_MAJOR, "0"]).status()?.success());
+    assert_eq!(
+        read_capped_guarded(node, MAX_CGROUP_BYTES)?.err().map(|error| error.kind()),
         Some(io::ErrorKind::InvalidInput)
     );
     Ok(())
