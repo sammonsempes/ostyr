@@ -1,7 +1,9 @@
 use crate::error::{FetchError, VsphereReadOnlyError};
 use crate::fetch::{read_body, read_secret_body, remaining, send, Call, STATUS_OK};
 use crate::limits::{MAX_LOGIN_BODY_BYTES, MAX_MOID_BYTES, MAX_SERVICE_CONTENT_BYTES};
-use crate::vsphere_fetch::{check_session_id, VsphereSettings, LOGOUT_DEADLINE, SESSION_HEADER, STATUS_NO_CONTENT};
+use crate::vsphere_entities::Query;
+use crate::vsphere_fetch::{check_printable, check_session_id, VsphereSettings, LOGOUT_DEADLINE, SESSION_HEADER, STATUS_NO_CONTENT};
+use crate::vsphere_roles::judge_account;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -171,6 +173,7 @@ pub fn login_body_capacity(username: &str, password: &[u8]) -> usize {
 /// The Login body, serialised by serde_json into one zeroized buffer that never reallocates.
 pub fn login_body(username: &str, password: &[u8]) -> Result<Zeroizing<Vec<u8>>, FetchError> {
     let text = std::str::from_utf8(password).map_err(|_| FetchError::CredentialShape)?;
+    check_printable(password)?;
     let mut body = Zeroizing::new(Vec::with_capacity(login_body_capacity(username, password)));
     write_login_body(&mut *body, username, text)?;
     Ok(body)
@@ -248,9 +251,15 @@ impl Drop for ViSession {
 }
 
 
-/// Slice A of CV2a2: ServiceContent, a VI Login and the logout; nothing is judged yet, so the account is never accepted.
+/// ServiceContent, a VI Login, the verdict over every entity and role, then the view and the session end; `Ok` only for a proven read-only account.
 pub fn vi_privilege_check(agent: &Agent, settings: &VsphereSettings, password: &[u8], deadline: Instant) -> Result<(), FetchError> {
     let refs = fetch_service_refs(agent, &settings.api_url, remaining(deadline))?;
-    let _session = vi_login(agent, settings, password, &refs, remaining(deadline))?;
-    Err(FetchError::PrivilegeCheckUnavailable)
+    let session = vi_login(agent, settings, password, &refs, remaining(deadline))?;
+    let query = Query {
+        session: &session,
+        settings,
+        refs: &refs,
+        deadline,
+    };
+    judge_account(&query)
 }

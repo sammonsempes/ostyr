@@ -14,10 +14,7 @@ use stand_in::{reply, spawn_stand_in, Reply, SERVER_NAME};
 use std::fs;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 use types::TestResult;
-use ureq::Agent;
-use virt_inventory::error::FetchError;
 use virt_inventory::limits as limits_alias;
 use virt_inventory::vsphere_check::vi_privilege_check;
 use virt_inventory::vsphere_fetch::{run_with_check, VsphereSettings};
@@ -50,16 +47,22 @@ const CREATED: u16 = 201;
 const NO_CONTENT: u16 = 204;
 
 
-const SEVEN: usize = 7;
+const PAGE: &[u8] = br#"{"objects":[{"obj":{"type":"Folder","value":"group-d1"},"propSet":[{"name":"effectiveRole","val":{"_typeName":"ArrayOfInt","_value":[-2]}}]}]}"#;
 
 
-const VI_LOGOUT: usize = 2;
+const ROLES: &[u8] = br#"[{"roleId":-2,"privilege":["System.Anonymous","System.View","System.Read"]}]"#;
 
 
-const AUTOMATION_LOGIN: usize = 3;
+const ELEVEN: usize = 11;
 
 
-const FIRST_LIST: usize = 4;
+const VI_LOGOUT: usize = 6;
+
+
+const AUTOMATION_LOGIN: usize = 7;
+
+
+const FIRST_LIST: usize = 8;
 
 
 const SECRET_MODE: u32 = 0o600;
@@ -76,14 +79,6 @@ impl Write for Capture {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
-    }
-}
-
-
-fn vi_then_accept(agent: &Agent, settings: &VsphereSettings, password: &[u8], deadline: Instant) -> Result<(), FetchError> {
-    match vi_privilege_check(agent, settings, password, deadline) {
-        Err(FetchError::PrivilegeCheckUnavailable) => Ok(()),
-        other => other,
     }
 }
 
@@ -106,6 +101,13 @@ fn a_trace_logger_sees_neither_the_basic_value_nor_the_session_id() -> TestResul
     let stand_in = spawn_stand_in(vec![
         reply(OK, SERVICE_CONTENT),
         vi_login,
+        reply(
+            OK,
+            format!("{{\"type\":\"ContainerView\",\"value\":\"view-1\",\"key\":\"{VI_ID}\"}}").as_bytes(),
+        ),
+        reply(OK, PAGE),
+        reply(OK, ROLES),
+        reply(NO_CONTENT, b""),
         reply(NO_CONTENT, b""),
         reply(CREATED, format!("\"{SESSION_ID}\"").as_bytes()),
         reply(OK, b"[]"),
@@ -129,9 +131,9 @@ fn a_trace_logger_sees_neither_the_basic_value_nor_the_session_id() -> TestResul
         timeout_ms: TIMEOUT_MS,
         limits: Limits::default(),
     };
-    run_with_check(&settings, vi_then_accept)?;
+    run_with_check(&settings, vi_privilege_check)?;
     let seen = stand_in.seen.join().map_err(|_| "stand-in panicked")??;
-    assert_eq!(seen.len(), SEVEN);
+    assert_eq!(seen.len(), ELEVEN);
     assert!(seen.iter().all(|entry| !entry.headers.is_empty()));
     assert!(seen
         .iter()

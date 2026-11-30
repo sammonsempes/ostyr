@@ -77,9 +77,6 @@ const MIDDLE_ID: usize = 200;
 const OVER_VM_CAP: usize = 4_001;
 
 
-const TWO: usize = 2;
-
-
 const THREE: usize = 3;
 
 
@@ -114,6 +111,9 @@ const SERVICE_LINE: &str = "GET /sdk/vim25/8.0.1.0/ServiceInstance/ServiceInstan
 
 
 const VI_LOGIN_LINE: &str = "POST /sdk/vim25/8.0.1.0/SessionManager/SessionManager/Login HTTP/1.1";
+
+
+const VI_VIEW_LINE: &str = "POST /sdk/vim25/8.0.1.0/ViewManager/ViewManager/CreateContainerView HTTP/1.1";
 
 
 const VI_LOGOUT_LINE: &str = "POST /sdk/vim25/8.0.1.0/SessionManager/SessionManager/Logout HTTP/1.1";
@@ -233,7 +233,12 @@ fn vi_login_reply() -> Reply {
 
 
 fn vi_replies() -> Vec<Reply> {
-    vec![reply(OK, SERVICE_CONTENT), vi_login_reply(), reply(NO_CONTENT, b"")]
+    vec![
+        reply(OK, SERVICE_CONTENT),
+        vi_login_reply(),
+        reply(STATUS_ERROR, b""),
+        reply(NO_CONTENT, b""),
+    ]
 }
 
 
@@ -318,14 +323,14 @@ fn a_refusing_check_sends_nothing_to_the_automation_api() -> TestResult {
 
 
 #[test]
-fn the_shipped_run_ends_unavailable_after_the_vi_session_and_never_opens_the_automation_one() -> TestResult {
+fn the_shipped_run_ends_with_the_view_refusal_and_never_opens_the_automation_session() -> TestResult {
     let stand_in = spawn_stand_in(vi_replies())?;
     let rigged = rig(&stand_in)?;
     let error = refusal(run_vsphere_fetch(&rigged.settings))?;
     let seen = stand_in.seen.join().map_err(|_| "stand-in panicked")??;
-    assert!(matches!(error, FetchError::PrivilegeCheckUnavailable));
-    assert_eq!(lines(&seen), vec![SERVICE_LINE, VI_LOGIN_LINE, VI_LOGOUT_LINE]);
-    assert_eq!(seen.get(TWO).and_then(|entry| entry.credential.as_deref()), Some(VI_ID));
+    assert!(matches!(error, FetchError::Status(code) if code == STATUS_ERROR));
+    assert_eq!(lines(&seen), vec![SERVICE_LINE, VI_LOGIN_LINE, VI_VIEW_LINE, VI_LOGOUT_LINE]);
+    assert_eq!(seen.get(THREE).and_then(|entry| entry.credential.as_deref()), Some(VI_ID));
     Ok(())
 }
 
@@ -496,7 +501,7 @@ fn a_refused_fetch_is_logged_with_its_fixed_text() -> TestResult {
     drop(guard);
     assert!(outcome.is_err());
     let logged = String::from_utf8(buffer.lock().map_err(|_| "poisoned")?.clone())?;
-    assert!(logged.contains("vsphere fetch refused: no privilege check exists yet"), "{logged}");
+    assert!(logged.contains("vsphere fetch refused: the server answered status 500"), "{logged}");
     assert!(!logged.contains(VI_ID));
     Ok(())
 }

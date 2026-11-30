@@ -132,16 +132,23 @@ pub fn load_vsphere_settings(path: &Path) -> Result<VsphereSettings, FetchError>
 
 /// `Authorization: Basic base64(username:password)`, encoded into one zeroized buffer sized up front; the password is printable ASCII, so no control byte or line break reaches a header.
 pub fn basic_header(username: &str, password: &[u8]) -> Result<Zeroizing<String>, FetchError> {
+    check_printable(password)?;
+    let mut pair = Zeroizing::new(Vec::with_capacity(username.len() + password.len() + 1));
+    pair.extend_from_slice(username.as_bytes());
+    pair.push(b':');
+    pair.extend_from_slice(password);
+    let mut header = Zeroizing::new(String::with_capacity(BASIC_SCHEME.len() + BASE64.encode_len(pair.len())));
+    header.push_str(BASIC_SCHEME);
+    BASE64.encode_append(&pair, &mut header);
+    Ok(header)
+}
+
+
+/// The password is 1 or more printable ASCII bytes, so no control byte or line break reaches a header or needs more than a two byte escape in JSON.
+pub fn check_printable(password: &[u8]) -> Result<(), FetchError> {
     let printable = password.iter().all(|byte| (FIRST_PRINTABLE..=LAST_PRINTABLE).contains(byte));
     if printable && !password.is_empty() {
-        let mut pair = Zeroizing::new(Vec::with_capacity(username.len() + password.len() + 1));
-        pair.extend_from_slice(username.as_bytes());
-        pair.push(b':');
-        pair.extend_from_slice(password);
-        let mut header = Zeroizing::new(String::with_capacity(BASIC_SCHEME.len() + BASE64.encode_len(pair.len())));
-        header.push_str(BASIC_SCHEME);
-        BASE64.encode_append(&pair, &mut header);
-        Ok(header)
+        Ok(())
     } else {
         Err(FetchError::CredentialShape)
     }

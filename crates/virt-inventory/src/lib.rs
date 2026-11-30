@@ -21,4 +21,6 @@ pub mod trusted;
 pub mod types;
 pub mod vsphere;
 pub mod vsphere_check;
+pub mod vsphere_entities;
 pub mod vsphere_fetch;
+pub mod vsphere_roles;

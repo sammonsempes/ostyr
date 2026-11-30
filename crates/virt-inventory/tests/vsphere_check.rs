@@ -109,6 +109,12 @@ const SERVICE_LINE: &str = "GET /sdk/vim25/8.0.1.0/ServiceInstance/ServiceInstan
 const LOGIN_LINE: &str = "POST /sdk/vim25/8.0.1.0/SessionManager/SessionManager/Login HTTP/1.1";
 
 
+const VIEW_LINE: &str = "POST /sdk/vim25/8.0.1.0/ViewManager/ViewManager/CreateContainerView HTTP/1.1";
+
+
+const FOUR: usize = 4;
+
+
 const LOGOUT_LINE: &str = "POST /sdk/vim25/8.0.1.0/SessionManager/SessionManager/Logout HTTP/1.1";
 
 
@@ -281,13 +287,19 @@ fn brackets_are_percent_encoded_in_a_path_and_nothing_else_is() -> TestResult {
 #[test]
 fn the_object_ids_come_from_the_answer_and_a_bracket_is_encoded_in_the_request() -> TestResult {
     let content = service_content_with("sessionManager", "value", json!("Sess[1]:x"))?;
-    let Shipped { outcome, seen } = shipped(vec![reply(OK, &content), vi_login_reply(), reply(NO_CONTENT, b"")])?;
-    assert!(matches!(refusal(outcome)?, FetchError::PrivilegeCheckUnavailable));
+    let Shipped { outcome, seen } = shipped(vec![
+        reply(OK, &content),
+        vi_login_reply(),
+        reply(STATUS_ERROR, b""),
+        reply(NO_CONTENT, b""),
+    ])?;
+    assert!(matches!(refusal(outcome)?, FetchError::Status(code) if code == STATUS_ERROR));
     assert_eq!(
         lines(&seen),
         vec![
             SERVICE_LINE,
             "POST /sdk/vim25/8.0.1.0/SessionManager/Sess%5B1%5D:x/Login HTTP/1.1",
+            VIEW_LINE,
             "POST /sdk/vim25/8.0.1.0/SessionManager/Sess%5B1%5D:x/Logout HTTP/1.1"
         ]
     );
@@ -395,11 +407,16 @@ fn an_oversized_endless_or_unreadable_service_content_is_refused_at_the_cap() ->
 #[test]
 fn the_login_body_is_json_built_by_serde_and_the_headers_are_the_two_documented() -> TestResult {
     let Shipped { outcome, seen } = shipped_with(
-        vec![reply(OK, SERVICE_CONTENT), vi_login_reply(), reply(NO_CONTENT, b"")],
+        vec![
+            reply(OK, SERVICE_CONTENT),
+            vi_login_reply(),
+            reply(STATUS_ERROR, b""),
+            reply(NO_CONTENT, b""),
+        ],
         HOSTILE_PASSWORD,
     )?;
-    assert!(matches!(refusal(outcome)?, FetchError::PrivilegeCheckUnavailable));
-    assert_eq!(lines(&seen), vec![SERVICE_LINE, LOGIN_LINE, LOGOUT_LINE]);
+    assert!(matches!(refusal(outcome)?, FetchError::Status(code) if code == STATUS_ERROR));
+    assert_eq!(lines(&seen), vec![SERVICE_LINE, LOGIN_LINE, VIEW_LINE, LOGOUT_LINE]);
     let login = seen.get(1).ok_or("no login request")?;
     let body: Value = serde_json::from_slice(&login.body)?;
     assert_eq!(body, json!({"userName": USER, "password": HOSTILE_PASSWORD}));
@@ -410,7 +427,7 @@ fn the_login_body_is_json_built_by_serde_and_the_headers_are_the_two_documented(
         .any(|line| line.eq_ignore_ascii_case("content-type: application/json")));
     assert!(!header_names(login).contains(&"authorization".to_owned()));
     assert!(!header_names(login).contains(&"vmware-api-session-id".to_owned()));
-    let logout = seen.get(TWO).ok_or("no logout request")?;
+    let logout = seen.get(THREE).ok_or("no logout request")?;
     assert_eq!(logout.credential.as_deref(), Some(VI_ID));
     assert!(logout.body.is_empty());
     assert!(!header_names(logout).contains(&"content-type".to_owned()));
@@ -431,6 +448,9 @@ fn the_login_body_never_reallocates_even_when_every_byte_escapes() -> TestResult
     let plain = login_body(USER, b"pw")?;
     assert_eq!(plain.capacity(), login_body_capacity(USER, b"pw"));
     assert!(matches!(login_body(USER, b"\xff"), Err(FetchError::CredentialShape)));
+    [&b"a\x01b"[..], b"a\x7fb", b"a\nb", b""]
+        .iter()
+        .for_each(|bad| assert!(matches!(login_body(USER, bad), Err(FetchError::CredentialShape))));
     Ok(())
 }
 
@@ -542,12 +562,17 @@ fn a_failed_check_logout_is_logged_with_fixed_text_and_names_no_secret() -> Test
             .finish(),
     );
     let Shipped { outcome, seen } = shipped_with(
-        vec![reply(OK, SERVICE_CONTENT), vi_login_reply(), reply(STATUS_ERROR, b"x")],
+        vec![
+            reply(OK, SERVICE_CONTENT),
+            vi_login_reply(),
+            reply(STATUS_ERROR, b""),
+            reply(STATUS_ERROR, b"x"),
+        ],
         HOSTILE_PASSWORD,
     )?;
     drop(guard);
-    assert!(matches!(refusal(outcome)?, FetchError::PrivilegeCheckUnavailable));
-    assert_eq!(seen.len(), THREE);
+    assert!(matches!(refusal(outcome)?, FetchError::Status(code) if code == STATUS_ERROR));
+    assert_eq!(seen.len(), FOUR);
     let logged = String::from_utf8(buffer.lock().map_err(|_| "poisoned")?.clone())?;
     assert!(logged.contains("vsphere check logout failed: the server answered status 500"), "{logged}");
     assert!(!logged.contains(VI_ID));

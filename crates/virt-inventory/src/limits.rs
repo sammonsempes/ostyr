@@ -28,6 +28,30 @@ pub const MAX_LOGIN_BODY_BYTES: u64 = 4_096;
 pub const MAX_MOID_BYTES: usize = 128;
 
 
+pub const MAX_VSPHERE_ENTITIES: usize = 100_000;
+
+
+pub const VSPHERE_PAGE_OBJECTS: usize = 1_000;
+
+
+pub const MAX_VSPHERE_PAGES: usize = MAX_VSPHERE_ENTITIES / VSPHERE_PAGE_OBJECTS + 2;
+
+
+pub const MAX_VIEW_BODY_BYTES: u64 = 4_096;
+
+
+pub const MAX_ENTITY_ROLES: usize = 64;
+
+
+pub const MAX_VSPHERE_ROLES: usize = 2_000;
+
+
+pub const MAX_ROLE_PRIVILEGES: usize = 4_096;
+
+
+pub const MAX_ROLE_GRANTS: usize = 400_000;
+
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
