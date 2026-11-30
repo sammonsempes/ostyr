@@ -29,6 +29,7 @@ pub fn build_agent(ca_file: Option<&Path>) -> Result<Agent, ClientError> {
     let roots = ca_file.map(load_roots).transpose()?.unwrap_or(RootCerts::WebPki);
     let config = Agent::config_builder()
         .https_only(true)
+        .max_redirects(0)
         .http_status_as_error(false)
         .tls_config(TlsConfig::builder().root_certs(roots).build())
         .build();
