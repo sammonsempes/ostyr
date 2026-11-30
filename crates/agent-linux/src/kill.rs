@@ -7,13 +7,17 @@ use rustix::event::{poll, PollFd, PollFlags};
 use rustix::io::Errno;
 use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
 use rustix::time::Timespec;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::Duration;
 use time::OffsetDateTime;
+
+
+/// The refusal text of a read of something other than a regular file.
+pub const NOT_REGULAR_FILE: &str = "not a regular file";
 
 
 pub const KILL_MODULE: &str = "agent_linux_command";
@@ -213,11 +217,19 @@ pub fn refusal_with(word: &'static str, errno: Errno) -> Refusal {
 }
 
 
-/// Reads at most `cap` + 1 bytes of a file, so a caller can tell an over-long file.
+/// Reads at most `cap` + 1 bytes of a regular file opened without following a link or waiting for a writer, judged on the handle.
 pub fn read_capped(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?.take(cap as u64 + 1).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, NOT_REGULAR_FILE))
+    } else {
+        let mut bytes = Vec::new();
+        file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
 }
 
 

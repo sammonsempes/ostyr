@@ -879,3 +879,63 @@ fn the_production_calls_read_the_real_host() -> TestResult {
     assert!(read_proc_file(Pid::from_raw(i32::try_from(std::process::id())?).ok_or("pid")?, "stat", MAX_STAT_BYTES)?.len() > STAT_PROBE_CAP + 1);
     Ok(())
 }
+
+
+const OPEN_GUARD: Duration = Duration::from_secs(30);
+
+
+const BIG_FILE_BYTES: usize = 2000;
+
+
+const ROOMY_CAP: usize = 3000;
+
+
+const SMALL_CAP: usize = 1999;
+
+
+fn read_capped_guarded(path: std::path::PathBuf, cap: usize) -> Result<io::Result<Vec<u8>>, std::sync::mpsc::RecvTimeoutError> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(read_capped(&path, cap)));
+    receiver.recv_timeout(OPEN_GUARD)
+}
+
+
+#[test]
+fn a_fifo_with_no_writer_is_refused_without_waiting() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let fifo = dir.path().join("scheduled");
+    assert!(Command::new("mkfifo").arg(&fifo).status()?.success());
+    let refused = read_capped_guarded(fifo, MAX_CGROUP_BYTES)?;
+    assert_eq!(refused.err().map(|error| error.kind()), Some(io::ErrorKind::InvalidInput));
+    Ok(())
+}
+
+
+#[test]
+fn a_symlink_a_directory_and_a_device_are_refused() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("real"), b"x")?;
+    std::os::unix::fs::symlink(dir.path().join("real"), dir.path().join("link"))?;
+    assert!(read_capped_guarded(dir.path().join("link"), MAX_CGROUP_BYTES)?.is_err());
+    assert_eq!(
+        read_capped_guarded(dir.path().to_path_buf(), MAX_CGROUP_BYTES)?
+            .err()
+            .map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidInput)
+    );
+    assert_eq!(
+        read_capped_guarded("/dev/zero".into(), MAX_CGROUP_BYTES)?.err().map(|error| error.kind()),
+        Some(io::ErrorKind::InvalidInput)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_regular_file_is_read_to_the_cap_plus_one() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("big"), vec![b'a'; BIG_FILE_BYTES])?;
+    assert_eq!(read_capped_guarded(dir.path().join("big"), SMALL_CAP)??.len(), SMALL_CAP + 1);
+    assert_eq!(read_capped_guarded(dir.path().join("big"), ROOMY_CAP)??.len(), BIG_FILE_BYTES);
+    Ok(())
+}
