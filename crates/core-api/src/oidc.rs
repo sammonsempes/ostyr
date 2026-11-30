@@ -7,6 +7,7 @@ use crate::routes::{REASON_LOCKED, REASON_TABLE_FULL, TOKEN_TYPE};
 use crate::server::{read_private, read_public};
 use crate::state::{auth_context, auth_inputs, lock_auth, remember_callback_account};
 use crate::types::SharedState;
+use crate::zitadel_login::load_zitadel;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{ConnectInfo, Query, State};
 use axum::http::header::{COOKIE, SET_COOKIE};
@@ -161,8 +162,13 @@ pub fn load_oidc(files: &OidcFiles, catalog: &RoleCatalog) -> Result<OidcRuntime
     let agent = provider_agent(ca_pem.as_deref())?;
     let secret_bytes = read_private(&files.secret_file)?;
     let secret_file = files.secret_file.clone();
+    let zitadel = files.zitadel_login.as_deref().map(|path| load_zitadel(path, &config)).transpose()?;
+    let base = oidc_fingerprint(fingerprint_salt()?, files, text.as_bytes(), ca_pem.as_deref(), &secret_bytes);
     Ok(OidcRuntime {
-        fingerprint: oidc_fingerprint(fingerprint_salt()?, files, text.as_bytes(), ca_pem.as_deref(), &secret_bytes),
+        fingerprint: zitadel.iter().fold(base, |digest, runtime| {
+            content_digest(format!("{digest}\n{}", runtime.fingerprint).as_bytes())
+        }),
+        zitadel,
         config,
         http: Box::new(move |request| http_call(&agent, request)),
         resolve: Box::new(move |_| read_secret(&secret_file)),

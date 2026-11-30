@@ -126,6 +126,7 @@ fn runtime_over(
     http: Box<dyn Fn(openidconnect::HttpRequest) -> Result<openidconnect::HttpResponse, io::Error> + Send + Sync>,
 ) -> Result<OidcRuntime, TestError> {
     Ok(OidcRuntime {
+        zitadel: None,
         fingerprint: "test".to_owned(),
         config: core_auth::oidc::parse_oidc_config(config_text, "oidc.yaml", &builtin_catalog())?,
         http,
@@ -896,6 +897,7 @@ fn oidc_files_in(dir: &Path, config_text: &str) -> Result<OidcFiles, TestError> 
     let secret_file = dir.join("oidc.secret");
     private_file(&secret_file, CLIENT_SECRET.as_bytes())?;
     Ok(OidcFiles {
+        zitadel_login: None,
         config,
         ca_file: None,
         secret_file,
@@ -951,6 +953,7 @@ fn a_bad_oidc_configuration_stops_the_module() -> TestResult {
         Err(StartupError::Auth(_))
     ));
     config.oidc = Some(OidcFiles {
+        zitadel_login: None,
         config: dir.path().join("missing.yaml"),
         ca_file: None,
         secret_file: dir.path().join("oidc.secret"),
@@ -1014,6 +1017,7 @@ fn a_missing_or_invalid_ca_file_is_a_startup_error() -> TestResult {
     let broken = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
     assert!(provider_agent(Some(broken.as_bytes())).is_err());
     let missing = OidcFiles {
+        zitadel_login: None,
         config: dir.path().join("oidc.yaml"),
         ca_file: Some(dir.path().join("missing.pem")),
         secret_file: dir.path().join("oidc.secret"),
@@ -1253,5 +1257,110 @@ fn an_idp_group_mapped_to_a_webauthn_role_is_refused_at_load() -> TestResult {
     ));
     let plain = oidc_files_in(dir.path(), CONFIG_TEXT)?;
     assert!(load_oidc(&plain, &catalog).is_ok());
+    Ok(())
+}
+
+
+const ANCHOR_LINE: usize = 6;
+
+
+const ZITADEL_TEXT: &str = "base_url: https://idp.example\nlogin_base_uri: https://login.example/login\norganisation_id: \"123\"\ntenant: acme\nlogin_client_token_file: /run/token\n";
+
+
+fn zitadel_files_in(dir: &Path, zitadel_text: &str) -> Result<OidcFiles, TestError> {
+    let mut files = oidc_files_in(dir, CONFIG_TEXT)?;
+    let zitadel = dir.join("zitadel.yaml");
+    fs::write(&zitadel, zitadel_text)?;
+    files.zitadel_login = Some(zitadel);
+    Ok(files)
+}
+
+
+#[test]
+fn the_zitadel_setting_needs_oidc_and_is_watched() -> TestResult {
+    let all = oidc_files(&module_with(&[("oidc", "a"), ("oidc_secret_file", "b"), ("zitadel_login", "z")]))?;
+    assert_eq!(all.and_then(|files| files.zitadel_login), Some("z".into()));
+    assert!(matches!(
+        oidc_files(&module_with(&[("zitadel_login", "z")])),
+        Err(StartupError::ZitadelWithoutOidc)
+    ));
+    assert!(matches!(
+        oidc_files(&module_with(&[("zitadel_login", "z"), ("oidc", "a")])),
+        Err(StartupError::IncompleteOidc)
+    ));
+    let dir = tempdir()?;
+    let mut config = config_in(&dir)?;
+    config.oidc = Some(zitadel_files_in(dir.path(), ZITADEL_TEXT)?);
+    let watched = core_api::reload::watched_files(&dir.path().join("module.yaml"), &config, None);
+    assert!(watched.contains(&dir.path().join("zitadel.yaml")));
+    Ok(())
+}
+
+
+#[test]
+fn a_zitadel_file_builds_a_runtime_that_follows_its_bytes_and_ca() -> TestResult {
+    let dir = tempdir()?;
+    let plain = load_oidc(&oidc_files_in(dir.path(), CONFIG_TEXT)?, &builtin_catalog())?;
+    assert!(plain.zitadel.is_none());
+    let files = zitadel_files_in(dir.path(), ZITADEL_TEXT)?;
+    let first = load_oidc(&files, &builtin_catalog())?;
+    let runtime = first.zitadel.as_ref().ok_or("no zitadel runtime")?;
+    assert_eq!(runtime.origin, "https://idp.example");
+    assert_eq!(runtime.login_prefix, "https://login.example/login/login?authRequest=");
+    assert_eq!(runtime.config.tenant, "acme");
+    assert_ne!(first.fingerprint, plain.fingerprint);
+    let again = load_oidc(&files, &builtin_catalog())?;
+    assert_eq!(first.fingerprint, again.fingerprint);
+    let zitadel = files.zitadel_login.as_ref().ok_or("no path")?;
+    fs::write(zitadel, ZITADEL_TEXT.replace("acme", "other"))?;
+    assert_ne!(first.fingerprint, load_oidc(&files, &builtin_catalog())?.fingerprint);
+    let token_error = (runtime.token)().err().ok_or("token read")?;
+    let unreachable = Request::builder().uri("https://127.0.0.1:1/").body(Vec::new())?;
+    let limits = core_api::zitadel_login::SESSION_CREATE_LIMITS;
+    assert!((runtime.http)(unreachable, limits).is_err());
+    assert_eq!(token_error, core_api::zitadel_login::ZitadelError::TokenFile);
+    let generated = generate_simple_self_signed(vec![LOCALHOST_NAME.to_owned()])?;
+    let ca = dir.path().join("zitadel-ca.pem");
+    fs::write(&ca, generated.cert.pem())?;
+    fs::write(zitadel, format!("{ZITADEL_TEXT}ca_file: {}\n", ca.display()))?;
+    let with_ca = load_oidc(&files, &builtin_catalog())?;
+    assert!(with_ca.zitadel.is_some());
+    fs::write(&ca, "not pem")?;
+    let still = load_oidc(&files, &builtin_catalog())?;
+    assert_ne!(with_ca.fingerprint, still.fingerprint);
+    fs::remove_file(&ca)?;
+    assert!(matches!(load_oidc(&files, &builtin_catalog()), Err(StartupError::Io(_))));
+    Ok(())
+}
+
+
+#[test]
+fn a_bad_zitadel_file_refuses_the_whole_runtime() -> TestResult {
+    let dir = tempdir()?;
+    let refused = [
+        ZITADEL_TEXT.replace("https://idp.example", "https://other.example"),
+        ZITADEL_TEXT.replace("https://idp.example", "http://idp.example"),
+        ZITADEL_TEXT.replace("\"123\"", "\"12x\""),
+        format!("{ZITADEL_TEXT}extra: 1\n"),
+        format!("{ZITADEL_TEXT}note: &anchor value\n"),
+        "not: [yaml".to_owned(),
+    ];
+    refused.iter().try_for_each(|text| -> TestResult {
+        let files = zitadel_files_in(dir.path(), text)?;
+        assert!(load_oidc(&files, &builtin_catalog()).is_err(), "{text}");
+        Ok(())
+    })?;
+    let forbidden = zitadel_files_in(dir.path(), &format!("{ZITADEL_TEXT}note: &anchor value\n"))?;
+    assert!(matches!(
+        load_oidc(&forbidden, &builtin_catalog()),
+        Err(StartupError::ZitadelLoginForbiddenByte { line: ANCHOR_LINE })
+    ));
+    let mismatch = zitadel_files_in(dir.path(), &ZITADEL_TEXT.replace("https://idp.example", "https://other.example"))?;
+    assert!(matches!(load_oidc(&mismatch, &builtin_catalog()), Err(StartupError::ZitadelLoginFile(_))));
+    let parse = zitadel_files_in(dir.path(), "not: [yaml")?;
+    assert!(matches!(load_oidc(&parse, &builtin_catalog()), Err(StartupError::Config(_))));
+    let mut missing = zitadel_files_in(dir.path(), ZITADEL_TEXT)?;
+    missing.zitadel_login = Some(dir.path().join("absent.yaml"));
+    assert!(matches!(load_oidc(&missing, &builtin_catalog()), Err(StartupError::Io(_))));
     Ok(())
 }

@@ -61,6 +61,12 @@ pub type VerifyPasswordFn = fn(&str, &str) -> Result<bool, AuthError>;
 pub type SharedHttpFn = Box<dyn Fn(HttpRequest) -> Result<HttpResponse, io::Error> + Send + Sync>;
 
 
+pub type ZitadelHttpFn = Box<dyn Fn(HttpRequest, crate::zitadel_login::CallLimits) -> Result<HttpResponse, io::Error> + Send + Sync>;
+
+
+pub type TokenFn = Box<dyn Fn() -> Result<SecretString, crate::zitadel_login::ZitadelError> + Send + Sync>;
+
+
 pub type SharedLimits = Arc<ArcSwap<Limits>>;
 
 

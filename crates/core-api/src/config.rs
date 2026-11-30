@@ -44,6 +44,9 @@ pub const SETTING_WEBAUTHN: &str = "webauthn";
 pub const SETTING_OIDC_CA_FILE: &str = "oidc_ca_file";
 
 
+pub const SETTING_ZITADEL_LOGIN: &str = "zitadel_login";
+
+
 pub const SETTING_OIDC_SECRET_FILE: &str = "oidc_secret_file";
 
 
@@ -251,8 +254,11 @@ pub fn webauthn_file(module: &ModuleConfig) -> Option<PathBuf> {
 
 
 pub fn oidc_files(module: &ModuleConfig) -> Result<Option<OidcFiles>, StartupError> {
+    let zitadel_login = module.settings.get(SETTING_ZITADEL_LOGIN).map(PathBuf::from);
     match (module.settings.get(SETTING_OIDC), module.settings.get(SETTING_OIDC_SECRET_FILE)) {
+        (None, None) if zitadel_login.is_some() => Err(StartupError::ZitadelWithoutOidc),
         (Some(config), Some(secret)) => Ok(Some(OidcFiles {
+            zitadel_login,
             config: PathBuf::from(config),
             ca_file: module.settings.get(SETTING_OIDC_CA_FILE).map(PathBuf::from),
             secret_file: PathBuf::from(secret),

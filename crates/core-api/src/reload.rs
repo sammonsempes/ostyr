@@ -179,7 +179,14 @@ pub fn watched_files_with<const COUNT: usize>(module_file: &Path, config: &ApiCo
     let oidc = config
         .oidc
         .iter()
-        .flat_map(|files| [Some(files.config.clone()), files.ca_file.clone(), Some(files.secret_file.clone())])
+        .flat_map(|files| {
+            [
+                Some(files.config.clone()),
+                files.ca_file.clone(),
+                Some(files.secret_file.clone()),
+                files.zitadel_login.clone(),
+            ]
+        })
         .flatten();
     [
         module_file.to_path_buf(),
