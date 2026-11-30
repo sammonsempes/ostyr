@@ -1,6 +1,7 @@
 use crate::alerts::NONE_MARK;
 use crate::error::CliError;
 use crate::model::{CertDetailReply, CertListReply, CertView, Context, Report, SightingView};
+use crate::paste::{inert_text, paste_if, paste_name};
 use crate::reports::{fetch, parse_reply, shown};
 use crate::vulns::{decode_cursor, next_cursor_line};
 use percent_encoding::utf8_percent_encode;
@@ -19,6 +20,9 @@ pub const MAX_CURSOR_CHARS: usize = 85;
 
 
 pub const CURSOR_SEPARATOR: char = ':';
+
+
+pub const UNUSABLE_FINGERPRINT: &str = "%%unusable-fingerprint";
 
 
 pub const MAX_DNS_SHOWN: usize = 10;
@@ -79,7 +83,12 @@ pub fn list_path(expiring_before: Option<&str>, limit: Option<u32>, cursor: Opti
 
 pub fn dns_text(names: &[String]) -> String {
     let more = names.len().saturating_sub(MAX_DNS_SHOWN);
-    let listed = names.iter().take(MAX_DNS_SHOWN).map(|name| shown(name)).collect::<Vec<_>>().join(",");
+    let listed = names
+        .iter()
+        .take(MAX_DNS_SHOWN)
+        .map(|name| paste_name(Some(name.as_str())))
+        .collect::<Vec<_>>()
+        .join(",");
     if more > 0 {
         format!("{listed},...[{more} more]")
     } else if listed.is_empty() {
@@ -98,9 +107,9 @@ pub fn key_text(cert: &CertView) -> String {
 
 pub fn cert_row(cert: &CertView) -> String {
     [
-        shown(&cert.fingerprint),
-        shown(&cert.subject),
-        shown(&cert.issuer),
+        paste_if(&cert.fingerprint, valid_fingerprint, UNUSABLE_FINGERPRINT),
+        inert_text(&cert.subject),
+        inert_text(&cert.issuer),
         dns_text(&cert.dns_names),
         shown(&cert.not_before),
         shown(&cert.not_after),
@@ -142,7 +151,7 @@ pub fn sighting_line(sighting: &SightingView) -> String {
     format!(
         "sighting: {}\t{}\t{}",
         shown(&sighting.kind),
-        shown(&sighting.reference),
+        inert_text(&sighting.reference),
         shown(&sighting.last_seen)
     )
 }
@@ -159,9 +168,9 @@ pub fn show_text(reply: &CertDetailReply) -> String {
             .then(|| "TRUNCATED: the server cut this certificate's sightings".to_owned()),
     ];
     [
-        format!("fingerprint: {}", shown(&cert.fingerprint)),
-        format!("subject: {}", shown(&cert.subject)),
-        format!("issuer: {}", shown(&cert.issuer)),
+        format!("fingerprint: {}", paste_if(&cert.fingerprint, valid_fingerprint, UNUSABLE_FINGERPRINT)),
+        format!("subject: {}", inert_text(&cert.subject)),
+        format!("issuer: {}", inert_text(&cert.issuer)),
         format!("dns names: {}", dns_text(&cert.dns_names)),
         format!("not before: {}", shown(&cert.not_before)),
         format!("not after: {}", shown(&cert.not_after)),

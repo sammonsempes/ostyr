@@ -1,6 +1,7 @@
 use crate::alerts::printable;
 use crate::error::CliError;
 use crate::model::{ApplyArgs, Context, ErrorBody, HttpMethod, HttpRequest, LoginBody, LoginReply, MeReply, Report, Session};
+use crate::paste::{paste_decode, paste_form};
 use crate::session::{load_session, remove_session, save_session};
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, open_file_log, AuditLog};
@@ -44,15 +45,24 @@ pub const APPLY_REQUEST_ID: &str = "xdrctl-apply";
 pub const CONFIRM_ANSWERS: [&str; 2] = ["y", "yes"];
 
 
-pub fn server_address(ctx: &Context, stored: Option<&Session>) -> Result<String, CliError> {
-    let chosen = ctx
-        .server
-        .or_else(|| stored.map(|session| session.server.as_str()))
-        .ok_or(CliError::NoServer)?;
-    if chosen.starts_with(HTTPS_PREFIX) {
-        Ok(chosen.trim_end_matches('/').to_owned())
+pub fn normalise_server(text: &str) -> Result<String, CliError> {
+    if text.starts_with(HTTPS_PREFIX) {
+        Ok(text.trim_end_matches('/').to_owned())
     } else {
         Err(CliError::InsecureServer)
+    }
+}
+
+
+/// With a stored session the only server is the stored one: a `--server` is accepted only byte-equal to it after `login`'s normalisation.
+pub fn server_address(ctx: &Context, stored: Option<&Session>) -> Result<String, CliError> {
+    let given = ctx.server.map(normalise_server).transpose()?;
+    let kept = stored.map(|session| normalise_server(&session.server)).transpose()?;
+    match (given, kept) {
+        (Some(chosen), Some(own)) if chosen != own => Err(CliError::OtherServerSession),
+        (_, Some(own)) => Ok(own),
+        (Some(chosen), None) => Ok(chosen),
+        (None, None) => Err(CliError::NoServer),
     }
 }
 
@@ -122,10 +132,11 @@ pub fn read_line(input: &mut dyn BufRead) -> Result<String, CliError> {
 
 /// Logs in with the password read from the first input line; only the session file receives the token.
 pub fn login(ctx: &Context, username: &str, totp_code: Option<&str>, input: &mut dyn BufRead) -> Result<Report, CliError> {
+    let decoded = paste_decode(username, "username")?;
     let server = server_address(ctx, None)?;
     let password = read_line(input)?;
     let body = serde_json::to_string(&LoginBody {
-        username,
+        username: &decoded,
         password: &password,
         totp_code,
     })?;
@@ -133,14 +144,16 @@ pub fn login(ctx: &Context, username: &str, totp_code: Option<&str>, input: &mut
     let parsed: LoginReply = serde_json::from_str(&reply).map_err(bad_reply(FIRST_SUCCESS))?;
     save_session(&ctx.session_file, &Session { server, token: parsed.token })?;
     Ok(Report {
-        text: format!("logged in as {}", printable(username)),
-        json: json!({ "username": username }),
+        text: format!("logged in as {}", paste_form(&decoded)),
+        json: json!({ "username": decoded }),
     })
 }
 
 
-/// Revokes the session on the server and always deletes the local file, so an expired token cannot lock the user in.
+/// Revokes the session on the server and deletes the local file even when that call fails, but never for a session of another server.
 pub fn logout(ctx: &Context) -> Result<Report, CliError> {
+    let session = load_session(&ctx.session_file)?;
+    server_address(ctx, Some(&session))?;
     let remote = call_with_session(ctx, HttpMethod::Post, "/auth/logout");
     remove_session(&ctx.session_file)?;
     remote.map(|_| Report {
@@ -161,7 +174,7 @@ pub fn whoami(ctx: &Context) -> Result<Report, CliError> {
     Ok(Report {
         text: format!(
             "{} roles={} mfa={}",
-            printable(&me.username),
+            paste_form(&me.username),
             printable(&me.roles.join(",")),
             me.mfa_enrolled
         ),

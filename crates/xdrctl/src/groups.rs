@@ -1,7 +1,8 @@
-use crate::alerts::{map_status, NONE_MARK};
+use crate::alerts::map_status;
 use crate::commands::{bad_reply, call_with_session, FIRST_SUCCESS};
 use crate::error::CliError;
 use crate::model::{Context, GroupRow, GroupsReply, HttpMethod, Report};
+use crate::paste::paste_name;
 use crate::reports::shown;
 
 
@@ -37,8 +38,8 @@ pub fn yes_no(flag: bool) -> &'static str {
 pub fn group_line(group: &GroupRow) -> String {
     [
         shown(&group.rule_id),
-        group.host_name.as_deref().map_or_else(|| NONE_MARK.to_owned(), shown),
-        group.user_name.as_deref().map_or_else(|| NONE_MARK.to_owned(), shown),
+        paste_name(group.host_name.as_deref()),
+        paste_name(group.user_name.as_deref()),
         group.alert_count.to_string(),
         group.duplicates.to_string(),
         shown(&group.max_severity),

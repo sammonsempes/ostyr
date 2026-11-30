@@ -26,6 +26,8 @@ pub enum ClientError {
 pub enum CliError {
     #[error("the server address must start with https://")]
     InsecureServer,
+    #[error("the session belongs to another server: log in to this one first")]
+    OtherServerSession,
     #[error("no server address: pass --server or log in first")]
     NoServer,
     #[error("no user configuration directory: pass --config-dir")]
