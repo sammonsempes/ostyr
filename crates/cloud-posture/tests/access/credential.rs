@@ -2,11 +2,14 @@ use crate::tls::{certificate_user, encoded, kubeconfig, material, token_user, Ma
 use crate::types::TestResult;
 use cloud_posture::credential::{
     auth_of, credential_of, exactly_one, server_of, token_of, Auth, UserValues, MAX_CERTIFICATES, MAX_PEM_BASE64_BYTES, MAX_SERVER_BYTES,
-    MAX_TOKEN_BYTES,
+    MAX_TOKEN_BYTES, PROVIDER,
 };
 use cloud_posture::model::CredentialFault;
 use rcgen::KeyPair;
+use rustls::crypto::ring::default_provider;
+use rustls::crypto::CryptoProvider;
 use rustls::RootCertStore;
+use std::sync::Arc;
 
 
 const SERVER: &str = "https://127.0.0.1:6443";
@@ -296,6 +299,35 @@ fn a_wrong_shape_or_bytes_are_refused() -> TestResult {
         client_certificate_data: None,
         client_key_data: None,
     };
-    assert_eq!(auth_of(empty, &RootCertStore::empty()).err(), Some(CredentialFault::AuthForm));
+    assert_eq!(auth_of(empty, &RootCertStore::empty(), &PROVIDER).err(), Some(CredentialFault::AuthForm));
+    Ok(())
+}
+
+
+fn pair_user(material: &Material) -> UserValues {
+    UserValues {
+        token: None,
+        client_certificate_data: Some(encoded(&material.client_cert_pem)),
+        client_key_data: Some(encoded(&material.client_key_pem)),
+    }
+}
+
+
+#[test]
+fn the_pre_check_runs_on_the_provider_it_is_given() -> TestResult {
+    let material = material(false)?;
+    let store = RootCertStore::empty();
+    assert!(auth_of(pair_user(&material), &store, &PROVIDER).is_ok());
+    let bare = Arc::new(CryptoProvider {
+        cipher_suites: Vec::new(),
+        ..default_provider()
+    });
+    assert_eq!(auth_of(pair_user(&material), &store, &bare).err(), Some(CredentialFault::ClientPair));
+    let credential = credential_of(
+        kubeconfig(SERVER, &material.ca_pem, &certificate_user(&material), CONTEXT).as_bytes(),
+        CONTEXT,
+    )
+    .map_err(|fault| format!("{fault:?}"))?;
+    assert!(Arc::ptr_eq(&credential.provider, &PROVIDER));
     Ok(())
 }

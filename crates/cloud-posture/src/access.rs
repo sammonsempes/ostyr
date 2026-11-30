@@ -1,4 +1,4 @@
-use crate::credential::{Auth, Credential, PROVIDER};
+use crate::credential::{Auth, Credential};
 use crate::error::AccessFault;
 use crate::model::TransportKind;
 use k8s_rbac::limits::{namespace_list_cap, MAX_ENTRIES, REVIEW_MAX_BYTES};
@@ -97,7 +97,7 @@ pub struct Reply {
 pub fn tls_of(credential: &Credential) -> TlsConfig {
     let builder = TlsConfig::builder()
         .root_certs(RootCerts::Specific(Arc::new(credential.roots.clone())))
-        .unversioned_rustls_crypto_provider(Arc::clone(&PROVIDER));
+        .unversioned_rustls_crypto_provider(Arc::clone(&credential.provider));
     match &credential.auth {
         Auth::Token(_) => builder.build(),
         Auth::Certificate { chain, key } => builder.client_cert(Some(ClientCert::new_with_certs(chain, key.to_owned()))).build(),

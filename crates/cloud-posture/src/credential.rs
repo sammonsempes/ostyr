@@ -46,6 +46,7 @@ pub struct Credential {
     pub server: String,
     pub roots: Vec<Certificate<'static>>,
     pub auth: Auth,
+    pub provider: Arc<CryptoProvider>,
 }
 
 
@@ -139,8 +140,14 @@ pub fn credential_of(bytes: &[u8], context: &str) -> Result<Credential, Credenti
     let authority = cluster.cluster.certificate_authority_data.ok_or(CredentialFault::CaMissing)?;
     let roots = certificates_of(&authority, CredentialFault::CaInvalid)?;
     let store = root_store_of(&roots)?;
-    let auth = auth_of(user.user, &store)?;
-    Ok(Credential { server, roots, auth })
+    let provider = Arc::clone(&PROVIDER);
+    let auth = auth_of(user.user, &store, &provider)?;
+    Ok(Credential {
+        server,
+        roots,
+        auth,
+        provider,
+    })
 }
 
 
@@ -270,13 +277,13 @@ pub fn client_pair_usable(
 
 
 /// Exactly one of a token or a certificate with its key; both or neither is `AuthForm`.
-pub fn auth_of(user: UserValues, store: &RootCertStore) -> Result<Auth, CredentialFault> {
+pub fn auth_of(user: UserValues, store: &RootCertStore, provider: &Arc<CryptoProvider>) -> Result<Auth, CredentialFault> {
     match (user.token, user.client_certificate_data, user.client_key_data) {
         (Some(token), None, None) => token_of(token).map(Auth::Token),
         (None, Some(certificate), Some(key)) => {
             let chain = certificates_of(&certificate, CredentialFault::ClientCertificate)?;
             let (used, checked) = key_of(&key)?;
-            client_pair_usable(&PROVIDER, store, &chain, checked)?;
+            client_pair_usable(provider, store, &chain, checked)?;
             Ok(Auth::Certificate { chain, key: used })
         }
         _ => Err(CredentialFault::AuthForm),
