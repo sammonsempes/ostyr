@@ -3,7 +3,7 @@ use crate::model::{Catalogue, ConditionOutcome, Mode, Trace, TraceEvent};
 use crate::runs::event_json;
 use crate::types::ParamMap;
 use std::io::{self, Write};
-use unicode_general_category::{get_general_category, GeneralCategory};
+use visible_text::is_invisible;
 
 
 pub fn mode_label(mode: Mode) -> &'static str {
@@ -76,15 +76,6 @@ pub fn event_line(event: &TraceEvent) -> String {
 
 
 pub const BACKSLASH: char = '\\';
-
-
-/// Categories Cc, Cf (bidi controls included), Zl and Zp: characters that move or hide text.
-pub fn is_invisible(character: char) -> bool {
-    matches!(
-        get_general_category(character),
-        GeneralCategory::Control | GeneralCategory::Format | GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator
-    )
-}
 
 
 /// Injective: a backslash doubles and an invisible character becomes `\u{..}`, so no alert value forges a line or an escape.

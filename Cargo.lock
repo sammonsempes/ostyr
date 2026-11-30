@@ -5941,6 +5941,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-general-category",
  "utoipa",
+ "visible-text",
 ]
 
 [[package]]

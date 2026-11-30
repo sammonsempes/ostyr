@@ -729,3 +729,38 @@ fn an_unknown_asset_id_is_quoted_and_escaped() -> TestResult {
     assert!(!text.lines().any(|line| line.starts_with("alert 9")));
     Ok(())
 }
+
+
+const MAX_SCALAR: u32 = 0x10FFFF;
+
+
+const NEWLY_ESCAPED: [char; 6] = ['\u{034F}', '\u{3164}', '\u{2800}', '\u{FE0F}', '\u{E0100}', '\u{13441}'];
+
+
+#[test]
+fn every_scalar_escaped_before_is_still_escaped() -> TestResult {
+    use unicode_general_category::{get_general_category, GeneralCategory};
+    let lost = (0..=MAX_SCALAR)
+        .filter_map(char::from_u32)
+        .filter(|character| {
+            let old = matches!(
+                get_general_category(*character),
+                GeneralCategory::Control | GeneralCategory::Format | GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator
+            );
+            old && escape_controls(&character.to_string()) == character.to_string()
+        })
+        .count();
+    assert_eq!(lost, 0);
+    Ok(())
+}
+
+
+#[test]
+fn blank_characters_variation_selectors_private_and_unassigned_are_escaped() -> TestResult {
+    let escaped = escape_controls(&format!("a{}b", NEWLY_ESCAPED.iter().collect::<String>()));
+    assert!(escaped.is_ascii());
+    assert!(escaped.contains("\\u{3164}") && escaped.contains("\\u{fe0f}") && escaped.contains("\\u{e0100}"));
+    assert_eq!(escape_controls("\u{e000}\u{378}"), "\\u{e000}\\u{378}");
+    assert_eq!(escape_controls("a b\u{a0}"), "a b\u{a0}");
+    Ok(())
+}
