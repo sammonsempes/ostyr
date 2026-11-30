@@ -5,10 +5,12 @@ use crate::oidc::provider_agent;
 use crate::passkey::forbidden_line;
 use crate::server::{public_refusal, read_private, read_public};
 use crate::types::{TokenFn, ZitadelHttpFn};
+use crate::zitadel_flow::valid_domain;
 use core_auth::error::{AuthError, OidcDenial};
 use core_auth::oidc::{start_login, Callback, OidcConfig, OidcContext};
 use core_auth::types::{PendingMap, RandomFn};
 use core_config::parse::{parse_document, read_bytes_capped};
+use core_pg::scope::tenant_scope;
 use openidconnect::http::{header, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use openidconnect::url::Url;
 use openidconnect::{HttpRequest, HttpResponse};
@@ -44,6 +46,9 @@ pub const SESSION_LIFETIME_SECONDS: u64 = 60;
 
 
 pub const ID_MAX_DIGITS: usize = 32;
+
+
+pub const REQUIRED_AMR: [&str; 2] = ["pwd", "otp"];
 
 
 pub const SECRET_TEXT_MAX: usize = 4_096;
@@ -153,6 +158,7 @@ pub struct ZitadelConfig {
     pub login_base_uri: String,
     pub organisation_id: String,
     pub tenant: String,
+    pub login_domain: Option<String>,
     pub login_client_token_file: PathBuf,
     pub ca_file: Option<PathBuf>,
 }
@@ -199,7 +205,7 @@ pub struct Call<'a> {
 }
 
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionCreated {
     pub session_id: String,
@@ -279,6 +285,18 @@ pub fn login_prefix(text: &str) -> Option<String> {
 }
 
 
+/// The `oidc` file the Zitadel path runs under: its organisation is the tenant's, and the ID token must prove both factors.
+pub fn check_oidc_policy(config: &ZitadelConfig, oidc: &OidcConfig) -> Result<(), &'static str> {
+    if oidc.organisation_id.as_deref() != Some(config.organisation_id.as_str()) {
+        Err("the oidc file must set organisation_id to the zitadel_login organisation_id")
+    } else if REQUIRED_AMR.iter().any(|method| !oidc.mfa_amr.iter().any(|listed| listed == method)) {
+        Err("the oidc file mfa_amr must list pwd and otp")
+    } else {
+        Ok(())
+    }
+}
+
+
 /// The origin and the login prefix of a configuration, refused unless the provider origin is the OIDC issuer's.
 pub fn check_config(config: &ZitadelConfig, issuer: &str) -> Result<(String, String), &'static str> {
     let origin = bare_https_origin(&config.base_url).ok_or("base_url must be a bare https origin")?;
@@ -288,8 +306,10 @@ pub fn check_config(config: &ZitadelConfig, issuer: &str) -> Result<(String, Str
         Err("base_url must have the origin of the oidc issuer")
     } else if !is_digits(&config.organisation_id, ID_MAX_DIGITS) {
         Err("organisation_id must be digits")
-    } else if !is_tenant_name(&config.tenant) {
+    } else if !is_tenant_name(&config.tenant) || tenant_scope(&config.tenant).is_err() {
         Err("tenant is not a valid tenant name")
+    } else if config.login_domain.as_deref().is_some_and(|domain| !valid_domain(domain)) {
+        Err("login_domain is not a valid host name")
     } else {
         Ok((origin, prefix))
     }
@@ -368,6 +388,7 @@ pub fn load_zitadel(path: &Path, oidc: &OidcConfig) -> Result<ZitadelRuntime, St
     let text = String::from_utf8_lossy(&bytes);
     let config: ZitadelConfig = parse_document(&text, &path.display().to_string())?;
     let (origin, login_prefix) = check_config(&config, &oidc.issuer).map_err(zitadel_file_error)?;
+    check_oidc_policy(&config, oidc).map_err(zitadel_file_error)?;
     let ca_pem = config.ca_file.as_deref().map(read_public).transpose()?;
     let agent = provider_agent(ca_pem.as_deref())?;
     let token_file = config.login_client_token_file.clone();

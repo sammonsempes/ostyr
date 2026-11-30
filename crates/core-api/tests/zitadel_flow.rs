@@ -1,0 +1,891 @@
+#[path = "support/fixture.rs"]
+mod fixture;
+#[path = "support/http.rs"]
+mod http;
+#[path = "support/oidc_provider.rs"]
+mod oidc_provider;
+#[path = "support/oidc/types.rs"]
+mod oidc_types;
+#[path = "support/passkey.rs"]
+mod passkey;
+#[path = "support/types.rs"]
+mod types;
+
+
+use arc_swap::ArcSwapOption;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Response as AxumResponse, StatusCode};
+use axum::Router;
+use core_api::model::{ApiError, ApiIdentity, ApiState, OidcRuntime};
+use core_api::oidc::PENDING_PER_SOURCE_MAX;
+use core_api::reload::check_credential_free_store;
+use core_api::zitadel_flow::{
+    admit_zitadel, checked_credentials, classify_error, login_name, note_provider, uniform_denial, valid_domain, valid_username, FlowRequest,
+    ZITADEL_LOGINS_PER_SOURCE,
+};
+use core_api::zitadel_login::{CallLimits, ZitadelConfig, ZitadelError, ZitadelRuntime};
+use core_auth::limiter::SOURCE_MAX_FAILURES;
+use core_auth::model::PendingLogin;
+use core_auth::rbac::builtin_catalog;
+use core_auth::types::PendingMap;
+use fixture::{fixture, fixture_with, private_file, Fixture, PASSWORD, READER};
+use http::{audit_lines, body_json, call, client, login_token, request, send_from};
+use oidc_provider::{make_jwt, respond, CLIENT_ID, ISSUER};
+use oidc_types::TokenCell;
+use openidconnect::http::Response;
+use openidconnect::{HttpRequest, HttpResponse};
+use secrecy::SecretString;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
+use std::time::Duration;
+use tempfile::tempdir;
+use time::OffsetDateTime;
+use tokio::sync::Notify;
+use tokio::time::timeout;
+use tower::ServiceExt;
+use types::{TestError, TestResult};
+
+
+const CONFIG_TEXT: &str =
+    "issuer: https://idp.example\nclient_id: test-client\nclient_secret: vault://kv/oidc\nredirect_url: https://ostyr.example/auth/oidc/callback\n\
+    groups_claim: urn:zitadel:iam:org:project:roles\norganisation_id: \"123\"\nmfa_amr: [pwd, otp]\nrole_map:\n  soc-analysts: [analyst]\n";
+
+
+const ORGANISATION: &str = "123";
+
+
+const LOGIN_PREFIX: &str = "https://login.example/login/login?authRequest=";
+
+
+const FUTURE: &str = "2999-01-01T00:00:00Z";
+
+
+const PAST: &str = "1970-01-01T00:00:01Z";
+
+
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+
+const TOKEN_TTL: i64 = 3600;
+
+
+const FLOOD: usize = 22;
+
+
+const GLOBAL_POOL: u8 = 4;
+
+
+const OTHER_SOURCE: u8 = 9;
+
+
+const STATUS_OK: u16 = 200;
+
+
+const STATUS_CREATED: u16 = 201;
+
+
+const STATUS_FOUND: u16 = 302;
+
+
+const STATUS_BAD_REQUEST: u16 = 400;
+
+
+const STATUS_NOT_FOUND: u16 = 404;
+
+
+const STATUS_ERROR: u16 = 500;
+
+
+const REFUSED_IN_A_ROW: u64 = 3;
+
+
+const OFFSET_SECOND: u8 = 2;
+
+
+const OFFSET_THIRD: u8 = 3;
+
+
+const OFFSET_FOURTH: u8 = 4;
+
+
+const USERNAME_MAX: usize = 64;
+
+
+const DOMAIN_MAX: usize = 253;
+
+
+const CODE: &str = "123456";
+
+
+const TWICE: u64 = 2;
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Good,
+    SessionRefused,
+    Down,
+    AuthorizeFails,
+    StaleTotp,
+    SessionOtherOrganisation,
+    TokenOtherOrganisation,
+    TokenWithoutOtp,
+    TokenEndpointDown,
+    TokenBadNonce,
+    SessionPanics,
+}
+
+
+struct Gate {
+    open: Mutex<bool>,
+    changed: Condvar,
+}
+
+
+struct Zit {
+    calls: Mutex<Vec<String>>,
+    bodies: Mutex<Vec<String>>,
+    mode: Mutex<Mode>,
+    token: TokenCell,
+    issued: Mutex<BTreeMap<String, (String, String)>>,
+    token_lock: Mutex<()>,
+    gated: AtomicBool,
+    arrived: Notify,
+    gate: Gate,
+    deletes: AtomicU64,
+    on_authorize: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+
+fn lock<Value>(mutex: &Mutex<Value>) -> std::sync::MutexGuard<'_, Value> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+
+fn answer(status: u16, body: &Value, location: Option<&str>) -> Result<HttpResponse, io::Error> {
+    let builder = Response::builder().status(status);
+    let located = location.iter().fold(builder, |built, value| built.header("location", *value));
+    located.body(body.to_string().into_bytes()).map_err(io::Error::other)
+}
+
+
+fn query_value(query: &str, name: &str) -> String {
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(&format!("{name}=")))
+        .unwrap_or("")
+        .to_owned()
+}
+
+
+fn token_for(mode: Mode, nonce: &str) -> Result<String, TestError> {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let amr = if mode == Mode::TokenWithoutOtp {
+        json!(["pwd", "mfa"])
+    } else {
+        json!(["pwd", "otp", "mfa"])
+    };
+    let owner = if mode == Mode::TokenOtherOrganisation { "999" } else { ORGANISATION };
+    let claims = json!({
+        "iss": ISSUER,
+        "aud": [CLIENT_ID],
+        "sub": "user-1",
+        "exp": now + TOKEN_TTL,
+        "iat": now,
+        "nonce": if mode == Mode::TokenBadNonce { "another" } else { nonce },
+        "amr": amr,
+        "urn:zitadel:iam:user:resourceowner:id": owner,
+        "urn:zitadel:iam:org:project:roles": {"soc-analysts": {ORGANISATION: "acme.example"}},
+    });
+    make_jwt(&claims).map_err(|error| TestError::from(error.to_string()))
+}
+
+
+fn session_reply(mode: Mode) -> Value {
+    let totp = if mode == Mode::StaleTotp { PAST } else { FUTURE };
+    let organisation = if mode == Mode::SessionOtherOrganisation { "999" } else { ORGANISATION };
+    json!({"session": {"id": "555", "factors": {
+        "user": {"verifiedAt": FUTURE, "id": "9", "loginName": "alice", "organizationId": organisation},
+        "password": {"verifiedAt": FUTURE},
+        "totp": {"verifiedAt": totp},
+    }}})
+}
+
+
+fn wait_open(gate: &Gate) {
+    let guard = lock(&gate.open);
+    drop(
+        gate.changed
+            .wait_timeout_while(guard, HANG_GUARD, |open| !*open)
+            .unwrap_or_else(PoisonError::into_inner),
+    );
+}
+
+
+fn stand_in(zit: &Zit, request: HttpRequest) -> Result<HttpResponse, io::Error> {
+    let path = request.uri().path().to_owned();
+    let query = request.uri().query().unwrap_or("").to_owned();
+    lock(&zit.calls).push(format!("{} {path}", request.method()));
+    lock(&zit.bodies).push(String::from_utf8_lossy(request.body()).into_owned());
+    let mode = *lock(&zit.mode);
+    if path == "/v2/sessions" && request.method() == "POST" && zit.gated.load(Ordering::SeqCst) {
+        zit.arrived.notify_one();
+        wait_open(&zit.gate);
+    }
+    match (mode, request.method().as_str(), path.as_str()) {
+        (Mode::Down, _, _) => Err(io::Error::from(io::ErrorKind::ConnectionRefused)),
+        (Mode::AuthorizeFails, "GET", "/authorize") => answer(STATUS_ERROR, &json!({}), None),
+        (_, "GET", "/authorize") => {
+            let hook = lock(&zit.on_authorize).clone();
+            hook.iter().for_each(|run| run());
+            let jwt = token_for(mode, &query_value(&query, "nonce")).map_err(|error| io::Error::other(error.to_string()))?;
+            let mut issued = lock(&zit.issued);
+            let id = format!("V2_{}", issued.len() + 1);
+            issued.insert(id.clone(), (query_value(&query, "state"), jwt));
+            answer(STATUS_FOUND, &json!({}), Some(&format!("{LOGIN_PREFIX}{id}")))
+        }
+        (Mode::SessionPanics, "POST", "/v2/sessions") => {
+            let zero = std::hint::black_box(u16::MIN);
+            answer(STATUS_OK / zero, &json!({}), None)
+        }
+        (Mode::SessionRefused, "POST", "/v2/sessions") => answer(STATUS_BAD_REQUEST, &json!({}), None),
+        (_, "POST", "/v2/sessions") => answer(STATUS_CREATED, &json!({"sessionId": "555", "sessionToken": "SESSIONTOKEN"}), None),
+        (_, "GET", "/v2/sessions/555") => answer(STATUS_OK, &session_reply(mode), None),
+        (_, "POST", callback) if callback.starts_with("/v2/oidc/auth_requests/") => {
+            let id = callback.trim_start_matches("/v2/oidc/auth_requests/");
+            let state = lock(&zit.issued).get(id).map_or_else(String::new, |(state, _)| state.clone());
+            let url = format!("https://ostyr.example/auth/oidc/callback?code=CODE_{id}&state={state}");
+            answer(STATUS_OK, &json!({"callbackUrl": url}), None)
+        }
+        (_, "DELETE", "/v2/sessions/555") => {
+            zit.deletes.fetch_add(1, Ordering::SeqCst);
+            answer(STATUS_OK, &json!({}), None)
+        }
+        (Mode::TokenEndpointDown, _, "/token") => Err(io::Error::from(io::ErrorKind::ConnectionRefused)),
+        _ => answer(STATUS_NOT_FOUND, &json!({}), None),
+    }
+}
+
+
+fn new_zit() -> Arc<Zit> {
+    Arc::new(Zit {
+        calls: Mutex::new(Vec::new()),
+        bodies: Mutex::new(Vec::new()),
+        mode: Mutex::new(Mode::Good),
+        token: TokenCell::default(),
+        issued: Mutex::new(BTreeMap::new()),
+        token_lock: Mutex::new(()),
+        gated: AtomicBool::new(false),
+        arrived: Notify::new(),
+        gate: Gate {
+            open: Mutex::new(false),
+            changed: Condvar::new(),
+        },
+        deletes: AtomicU64::new(0),
+        on_authorize: Mutex::new(None),
+    })
+}
+
+
+fn zitadel_config() -> ZitadelConfig {
+    ZitadelConfig {
+        base_url: ISSUER.to_owned(),
+        login_base_uri: "https://login.example/login".to_owned(),
+        organisation_id: ORGANISATION.to_owned(),
+        tenant: "acme".to_owned(),
+        login_domain: Some("acme.example".to_owned()),
+        login_client_token_file: "/nonexistent".into(),
+        ca_file: None,
+    }
+}
+
+
+fn runtime_for(zit: &Arc<Zit>) -> Result<OidcRuntime, TestError> {
+    let (login, provider) = (zit.clone(), zit.clone());
+    let zitadel = ZitadelRuntime {
+        config: zitadel_config(),
+        origin: ISSUER.to_owned(),
+        login_prefix: LOGIN_PREFIX.to_owned(),
+        http: Box::new(move |request, _limits: CallLimits| stand_in(&login, request)),
+        token: Box::new(|| Ok(SecretString::from("LOGINCLIENTTOKEN"))),
+        delete_failures: AtomicU64::new(0),
+        fingerprint: "zitadel".to_owned(),
+    };
+    Ok(OidcRuntime {
+        zitadel: Some(zitadel),
+        fingerprint: "test".to_owned(),
+        config: core_auth::oidc::parse_oidc_config(CONFIG_TEXT, "oidc.yaml", &builtin_catalog())?,
+        http: Box::new(move |request| {
+            let _serial = lock(&provider.token_lock);
+            if request.uri().path() == "/token" && *lock(&provider.mode) == Mode::TokenEndpointDown {
+                Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+            } else {
+                let body = String::from_utf8_lossy(request.body()).into_owned();
+                let id = query_value(&body, "code").trim_start_matches("CODE_").to_owned();
+                let jwt = lock(&provider.issued).get(&id).map(|(_, jwt)| jwt.clone());
+                *lock(&provider.token) = jwt;
+                respond(&provider.token, request)
+            }
+        }),
+        resolve: Box::new(|_| Ok(SecretString::from(oidc_provider::CLIENT_SECRET))),
+        pending: Mutex::new(PendingMap::default()),
+        generations: Default::default(),
+        refresh: Default::default(),
+    })
+}
+
+
+static LOGGING: LazyLock<()> = LazyLock::new(|| {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(std::io::sink)
+        .try_init()
+        .inspect_err(|error| tracing::warn!(%error, "a subscriber was already set"))
+        .ok();
+});
+
+
+fn zitadel_fixture(zit: &Arc<Zit>) -> Result<Fixture, TestError> {
+    LazyLock::force(&LOGGING);
+    let runtime = runtime_for(zit)?;
+    fixture_with(move |state| {
+        Ok(ApiState {
+            oidc: ArcSwapOption::from_pointee(runtime),
+            ..state
+        })
+    })
+}
+
+
+fn set_mode(zit: &Zit, mode: Mode) {
+    *lock(&zit.mode) = mode;
+}
+
+
+fn call_count(zit: &Zit) -> usize {
+    lock(&zit.calls).len()
+}
+
+
+async fn login_as(router: &Router, offset: u8, body: &Value) -> Result<AxumResponse<Body>, TestError> {
+    send_from(
+        router,
+        client(offset),
+        request("POST", "/auth/login", None, Body::from(body.to_string()))?,
+    )
+    .await
+}
+
+
+fn good_body() -> Value {
+    json!({"username": "Alice", "password": PASSWORD, "totp_code": CODE})
+}
+
+
+async fn login(router: &Router, offset: u8) -> Result<AxumResponse<Body>, TestError> {
+    login_as(router, offset, &good_body()).await
+}
+
+
+#[derive(Debug, PartialEq)]
+struct Shape {
+    status: StatusCode,
+    headers: Vec<(String, String)>,
+    body: Value,
+}
+
+
+async fn shape(response: AxumResponse<Body>) -> Result<Shape, TestError> {
+    let status = response.status();
+    let headers: Vec<(String, String)> = response
+        .headers()
+        .iter()
+        .filter(|(name, _)| name.as_str() != "x-request-id")
+        .map(|(name, value)| (name.to_string(), format!("{value:?}")))
+        .collect();
+    Ok(Shape {
+        status,
+        headers,
+        body: body_json(response).await?,
+    })
+}
+
+
+fn pending_empty(fx: &Fixture) -> Result<bool, TestError> {
+    let runtime = fx.state.oidc.load_full().ok_or("no runtime")?;
+    let empty = lock(&runtime.pending).is_empty();
+    Ok(empty)
+}
+
+
+fn reasons(fx: &Fixture) -> Result<Vec<String>, TestError> {
+    Ok(audit_lines(fx)?
+        .iter()
+        .filter(|line| line.get("action") == Some(&json!("auth.login")))
+        .filter_map(|line| line.pointer("/parameters/reason").and_then(Value::as_str).map(str::to_owned))
+        .collect())
+}
+
+
+#[tokio::test]
+async fn a_good_login_settles_through_core_auth_and_the_session_works() -> TestResult {
+    let zit = new_zit();
+    let fx = zitadel_fixture(&zit)?;
+    let response = login(&fx.router, 1).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let token = body_json(response)
+        .await?
+        .get("token")
+        .and_then(Value::as_str)
+        .ok_or("no token")?
+        .to_owned();
+    let me = send_from(&fx.router, client(1), request("GET", "/auth/me", Some(&token), Body::empty())?).await?;
+    assert_eq!(me.status(), StatusCode::OK);
+    let calls = lock(&zit.calls).clone();
+    assert_eq!(
+        calls,
+        [
+            "GET /authorize",
+            "POST /v2/sessions",
+            "GET /v2/sessions/555",
+            "POST /v2/oidc/auth_requests/V2_1",
+            "DELETE /v2/sessions/555"
+        ]
+    );
+    assert_eq!(zit.deletes.load(Ordering::SeqCst), 1);
+    let sent = lock(&zit.bodies)
+        .iter()
+        .any(|body| body.contains("alice@acme.example") && body.contains(CODE));
+    assert!(sent);
+    assert!(pending_empty(&fx)?);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_local_store_is_never_read_and_a_local_password_is_no_login() -> TestResult {
+    let zit = new_zit();
+    set_mode(&zit, Mode::SessionRefused);
+    let fx = zitadel_fixture(&zit)?;
+    std::fs::remove_file(&fx.config.accounts_store)?;
+    let body = json!({"username": READER, "password": PASSWORD, "totp_code": CODE});
+    let response = login_as(&fx.router, 1, &body).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(lock(&zit.calls).iter().any(|call| call == "POST /v2/sessions"));
+    assert!(!fx.config.accounts_store.exists());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn every_refusal_is_the_same_401_and_is_audited_by_category_only() -> TestResult {
+    let zit = new_zit();
+    let fx = zitadel_fixture(&zit)?;
+    let cases = [
+        (Mode::SessionRefused, good_body()),
+        (Mode::StaleTotp, good_body()),
+        (Mode::SessionOtherOrganisation, good_body()),
+        (Mode::TokenOtherOrganisation, good_body()),
+        (Mode::TokenWithoutOtp, good_body()),
+        (Mode::Good, json!({"username": "a@b", "password": PASSWORD, "totp_code": CODE})),
+        (Mode::Good, json!({"username": "alice", "password": PASSWORD})),
+    ];
+    let mut shapes = Vec::new();
+    for (index, (mode, body)) in cases.iter().enumerate() {
+        set_mode(&zit, *mode);
+        let offset = u8::try_from(index)? + 1;
+        shapes.push(shape(login_as(&fx.router, offset, body).await?).await?);
+    }
+    let first = shapes.first().ok_or("no shape")?;
+    assert_eq!(first.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(first.body.pointer("/error/code"), Some(&json!("invalid_credentials")));
+    assert!(shapes.iter().all(|other| other == first), "{shapes:?}");
+    let found = reasons(&fx)?;
+    for reason in [
+        "refused",
+        "factor_missing",
+        "wrong_organisation",
+        "mfa_missing",
+        "bad_username",
+        "no_code",
+    ] {
+        assert!(found.iter().any(|seen| seen == reason), "{reason} in {found:?}");
+    }
+    let text = std::fs::read_to_string(&fx.config.audit_log)?;
+    assert!(!text.contains(PASSWORD) && !text.contains(CODE) && !text.contains("SESSIONTOKEN") && !text.contains("LOGINCLIENTTOKEN"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_bad_username_or_a_missing_code_makes_no_provider_call() -> TestResult {
+    let zit = new_zit();
+    let fx = zitadel_fixture(&zit)?;
+    let before = call_count(&zit);
+    let bad = login_as(&fx.router, 1, &json!({"username": "-x", "password": PASSWORD, "totp_code": CODE})).await?;
+    let missing = login_as(&fx.router, OFFSET_SECOND, &json!({"username": "alice", "password": PASSWORD})).await?;
+    assert_eq!((bad.status(), missing.status()), (StatusCode::UNAUTHORIZED, StatusCode::UNAUTHORIZED));
+    assert_eq!(call_count(&zit), before);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_outage_is_a_503_with_a_fixed_body_counted_once_per_state_change() -> TestResult {
+    let zit = new_zit();
+    let fx = zitadel_fixture(&zit)?;
+    set_mode(&zit, Mode::Down);
+    let first = shape(login(&fx.router, 1).await?).await?;
+    let second = shape(login(&fx.router, OFFSET_SECOND).await?).await?;
+    assert_eq!(first.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(first, second);
+    assert_eq!(first.body.pointer("/error/code"), Some(&json!("identity_provider_unavailable")));
+    assert_eq!(fx.state.zitadel_outages.load(Ordering::SeqCst), 1);
+    set_mode(&zit, Mode::Good);
+    assert_eq!(login(&fx.router, OFFSET_THIRD).await?.status(), StatusCode::OK);
+    assert!(!fx.state.zitadel_down.load(Ordering::SeqCst));
+    set_mode(&zit, Mode::Down);
+    assert_eq!(login(&fx.router, OFFSET_FOURTH).await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(fx.state.zitadel_outages.load(Ordering::SeqCst), TWICE);
+    assert!(reasons(&fx)?.iter().any(|reason| reason == "provider_unavailable"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_outage_of_the_token_endpoint_after_the_session_is_a_503_and_counts_no_failure() -> TestResult {
+    let zit = new_zit();
+    set_mode(&zit, Mode::TokenEndpointDown);
+    let fx = zitadel_fixture(&zit)?;
+    assert_eq!(login(&fx.router, 1).await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(fx.state.zitadel_down.load(Ordering::SeqCst));
+    assert_eq!(zit.deletes.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_flood_of_failed_authorizes_leaves_no_pending_login() -> TestResult {
+    let zit = new_zit();
+    set_mode(&zit, Mode::AuthorizeFails);
+    let fx = zitadel_fixture(&zit)?;
+    for _ in 0..FLOOD {
+        assert_eq!(login(&fx.router, 1).await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    assert!(pending_empty(&fx)?);
+    set_mode(&zit, Mode::Good);
+    assert_eq!(login(&fx.router, 1).await?.status(), StatusCode::OK);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_locked_source_is_refused_before_any_provider_call() -> TestResult {
+    let zit = new_zit();
+    set_mode(&zit, Mode::SessionRefused);
+    let fx = zitadel_fixture(&zit)?;
+    for _ in 0..SOURCE_MAX_FAILURES {
+        assert_eq!(login(&fx.router, 1).await?.status(), StatusCode::UNAUTHORIZED);
+    }
+    let before = call_count(&zit);
+    assert_eq!(login(&fx.router, 1).await?.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(call_count(&zit), before);
+    assert!(reasons(&fx)?.iter().any(|reason| reason == "locked"));
+    Ok(())
+}
+
+
+async fn login_owned(router: Router, offset: u8) -> Result<AxumResponse<Body>, String> {
+    let mut built = request("POST", "/auth/login", None, Body::from(good_body().to_string())).map_err(|error| error.to_string())?;
+    built.extensions_mut().insert(ConnectInfo(client(offset)));
+    router.oneshot(built).await.map_err(|never| match never {})
+}
+
+
+async fn held_logins(
+    zit: &Arc<Zit>,
+    router: &Router,
+    offsets: &[u8],
+) -> Result<Vec<tokio::task::JoinHandle<Result<AxumResponse<Body>, String>>>, TestError> {
+    zit.gated.store(true, Ordering::SeqCst);
+    let mut handles = Vec::new();
+    for offset in offsets {
+        let (held, owned) = (router.clone(), *offset);
+        handles.push(tokio::spawn(async move { login_owned(held, owned).await }));
+        timeout(HANG_GUARD, zit.arrived.notified()).await?;
+    }
+    Ok(handles)
+}
+
+
+fn release(zit: &Zit) {
+    *lock(&zit.gate.open) = true;
+    zit.gate.changed.notify_all();
+}
+
+
+#[tokio::test]
+async fn the_per_source_cap_refuses_without_a_provider_call_and_never_queues() -> TestResult {
+    let zit = new_zit();
+    let fx = zitadel_fixture(&zit)?;
+    let offsets = vec![1; ZITADEL_LOGINS_PER_SOURCE];
+    let handles = held_logins(&zit, &fx.router, &offsets).await?;
+    let before = call_count(&zit);
+    for _ in 0..REFUSED_IN_A_ROW {
+        assert_eq!(login(&fx.router, 1).await?.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+    assert_eq!(call_count(&zit), before);
+    assert_eq!(login_as(&fx.router, 1, &json!("not an object")).await?.status(), StatusCode::BAD_REQUEST);
+    release(&zit);
+    for handle in handles {
+        assert_eq!(handle.await?.map_err(TestError::from)?.status(), StatusCode::OK);
+    }
+    assert_eq!(login(&fx.router, 1).await?.status(), StatusCode::OK);
+    assert!(reasons(&fx)?.iter().any(|reason| reason == "busy"));
+    assert_eq!(fx.state.zitadel_refused.load(Ordering::SeqCst), REFUSED_IN_A_ROW);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn one_held_login_fills_the_slot_of_its_source() -> TestResult {
+    let zit = new_zit();
+    let fx = zitadel_fixture(&zit)?;
+    let handles = held_logins(&zit, &fx.router, &[1]).await?;
+    let before = call_count(&zit);
+    assert_eq!(login(&fx.router, 1).await?.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(call_count(&zit), before);
+    release(&zit);
+    for handle in handles {
+        assert_eq!(handle.await?.map_err(TestError::from)?.status(), StatusCode::OK);
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_global_cap_refuses_a_fresh_source_without_a_provider_call() -> TestResult {
+    let zit = new_zit();
+    let fx = zitadel_fixture(&zit)?;
+    let offsets: Vec<u8> = (1..=GLOBAL_POOL).collect();
+    let handles = held_logins(&zit, &fx.router, &offsets).await?;
+    assert_eq!(fx.state.zitadel_pool.permits.available_permits(), 0);
+    assert_eq!(fx.state.hashing.available_permits(), core_api::state::MAX_CONCURRENT_HASHES);
+    let before = call_count(&zit);
+    assert_eq!(login(&fx.router, GLOBAL_POOL + 1).await?.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(call_count(&zit), before);
+    release(&zit);
+    for handle in handles {
+        assert_eq!(handle.await?.map_err(TestError::from)?.status(), StatusCode::OK);
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_local_login_routes_answer_401_on_this_path() -> TestResult {
+    let zit = new_zit();
+    let fx = zitadel_fixture(&zit)?;
+    let before = call_count(&zit);
+    for (method, path) in [
+        ("POST", "/auth/passkey/start"),
+        ("POST", "/auth/passkey/finish"),
+        ("GET", "/auth/oidc/start"),
+    ] {
+        let response = send_from(&fx.router, client(1), request(method, path, None, Body::from("{}"))?).await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
+    assert_eq!(call_count(&zit), before);
+    assert!(pending_empty(&fx)?);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_login_in_flight_across_a_pending_drop_or_an_identity_change_is_refused() -> TestResult {
+    let zit = new_zit();
+    let fx = zitadel_fixture(&zit)?;
+    let runtime = fx.state.oidc.load_full().ok_or("no runtime")?;
+    let handles = held_logins(&zit, &fx.router, &[1]).await?;
+    lock(&runtime.pending).clear();
+    release(&zit);
+    for handle in handles {
+        assert_eq!(handle.await?.map_err(TestError::from)?.status(), StatusCode::UNAUTHORIZED);
+    }
+    assert_eq!(zit.deletes.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_login_in_flight_across_a_swap_of_the_runtime_is_refused_as_reloaded() -> TestResult {
+    let zit = new_zit();
+    let fx = zitadel_fixture(&zit)?;
+    let handles = held_logins(&zit, &fx.router, &[1]).await?;
+    fx.state.oidc.store(Some(Arc::new(runtime_for(&zit)?)));
+    release(&zit);
+    for handle in handles {
+        assert_eq!(handle.await?.map_err(TestError::from)?.status(), StatusCode::UNAUTHORIZED);
+    }
+    assert!(reasons(&fx)?.iter().any(|reason| reason == "reloaded"));
+    assert_eq!(zit.deletes.load(Ordering::SeqCst), 1);
+    assert_eq!(login(&fx.router, OTHER_SOURCE).await?.status(), StatusCode::OK);
+    Ok(())
+}
+
+
+fn test_request(username: &str, code: Option<&str>) -> FlowRequest {
+    FlowRequest {
+        username: username.to_owned(),
+        password: SecretString::from(PASSWORD),
+        code: code.map(SecretString::from),
+        source: "127.0.0.2".to_owned(),
+    }
+}
+
+
+#[tokio::test]
+async fn the_pure_helpers_decide_as_documented() -> TestResult {
+    let zit = new_zit();
+    let fx = zitadel_fixture(&zit)?;
+    for name in ["a", "alice", "1a", "a1", "a.b_c-d", &"a".repeat(USERNAME_MAX)] {
+        assert!(valid_username(name), "{name}");
+    }
+    for name in ["", "-a", ".a", "_a", "A", "a@b", "a b", &"a".repeat(USERNAME_MAX + 1)] {
+        assert!(!valid_username(name), "{name}");
+    }
+    assert!(valid_domain("acme.example") && valid_domain("a-b.c") && valid_domain("acme1.example"));
+    for domain in ["", ".a", "-a", "A.b", "a b", &"a".repeat(DOMAIN_MAX + 1)] {
+        assert!(!valid_domain(domain), "{domain}");
+    }
+    let runtime = fx.state.oidc.load_full().ok_or("no runtime")?;
+    let zitadel_runtime = runtime.zitadel.as_ref().ok_or("no zitadel")?;
+    assert_eq!(login_name(zitadel_runtime, "alice"), "alice@acme.example");
+    let bare = ZitadelRuntime {
+        config: ZitadelConfig {
+            login_domain: None,
+            ..zitadel_config()
+        },
+        origin: String::new(),
+        login_prefix: String::new(),
+        http: Box::new(|_, _| Err(io::Error::other("unused"))),
+        token: Box::new(|| Err(ZitadelError::TokenFile)),
+        delete_failures: AtomicU64::new(0),
+        fingerprint: String::new(),
+    };
+    assert_eq!(login_name(&bare, "alice"), "alice");
+    assert_eq!(classify_error(ZitadelError::Refused), ("refused", false));
+    assert_eq!(classify_error(ZitadelError::FactorMissing), ("factor_missing", false));
+    assert_eq!(classify_error(ZitadelError::WrongOrganisation), ("wrong_organisation", false));
+    assert_eq!(classify_error(ZitadelError::Unavailable), ("provider_unavailable", true));
+    assert!(matches!(uniform_denial(ApiError::Internal), ApiError::Internal));
+    assert!(matches!(uniform_denial(ApiError::TooManyRequests), ApiError::TooManyRequests));
+    assert!(matches!(uniform_denial(ApiError::MfaRequired), ApiError::InvalidCredentials));
+    note_provider(&fx.state, true);
+    assert!(!fx.state.zitadel_down.load(Ordering::SeqCst));
+    assert!(checked_credentials(&fx.state, "r1", &test_request("alice", Some(CODE))).is_ok());
+    assert!(checked_credentials(&fx.state, "r2", &test_request("-", Some(CODE))).is_err());
+    assert!(checked_credentials(&fx.state, "r3", &test_request("alice", None)).is_err());
+    let granted = admit_zitadel(&fx.state, "r4", client(1).ip(), "127.0.0.2").map_err(|_| "refused")?;
+    drop(granted);
+    Ok(())
+}
+
+
+fn write_store(path: &std::path::Path, accounts: &Value, credentials: &Value) -> TestResult {
+    let store = json!({"version": passkey::STORE_VERSION, "accounts": accounts, "credentials": credentials});
+    private_file(&path.to_path_buf(), store.to_string().as_bytes())
+}
+
+
+#[test]
+fn a_store_with_a_local_credential_refuses_the_zitadel_path() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("accounts.json");
+    let stub = json!({"username": "oidc:u1", "password_hash": "!external", "roles": [], "totp": null});
+    write_store(&path, &json!([stub]), &json!([]))?;
+    check_credential_free_store(&path)?;
+    let password = json!({"username": READER, "password_hash": "$argon2id$x", "roles": ["reader"], "totp": null});
+    write_store(&path, &json!([stub, password]), &json!([]))?;
+    assert!(check_credential_free_store(&path).is_err());
+    let totp = json!({"username": "oidc:u2", "password_hash": "!external", "roles": [], "totp": {
+        "encrypted_secret": "x", "last_step": 0, "backup_code_hashes": []}});
+    write_store(&path, &json!([totp]), &json!([]))?;
+    assert!(check_credential_free_store(&path).is_err());
+    let holder = json!({"username": READER, "password_hash": "!external", "roles": [], "totp": null});
+    write_store(&path, &json!([holder]), &json!([passkey::stored_passkey()]))?;
+    assert!(check_credential_free_store(&path).is_err());
+    assert!(check_credential_free_store(&dir.path().join("absent.json")).is_err());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn without_the_setting_the_local_login_is_unchanged_and_the_route_set_is_open() -> TestResult {
+    let fx = fixture()?;
+    assert!(!core_api::zitadel_flow::zitadel_active(&fx.state));
+    let token = login_token(&fx.router).await?;
+    assert_eq!(call(&fx.router, "GET", "/auth/me", Some(&token)).await?.status(), StatusCode::OK);
+    let start = call(&fx.router, "POST", "/auth/passkey/start", None).await?;
+    assert_eq!(start.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(fx.dir.path().join("accounts.json").exists());
+    let with_passkey = passkey::fixture_with_passkey()?;
+    assert!(check_credential_free_store(&with_passkey.config.accounts_store).is_err());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_token_that_fails_verification_is_the_one_401_and_a_panicking_call_is_a_500() -> TestResult {
+    let zit = new_zit();
+    let fx = zitadel_fixture(&zit)?;
+    set_mode(&zit, Mode::TokenBadNonce);
+    let refused = shape(login(&fx.router, 1).await?).await?;
+    assert_eq!(refused.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(refused.body.pointer("/error/code"), Some(&json!("invalid_credentials")));
+    assert!(reasons(&fx)?.iter().any(|reason| reason == "bad_nonce"));
+    set_mode(&zit, Mode::SessionPanics);
+    let internal = login(&fx.router, OFFSET_SECOND).await?;
+    assert_eq!(internal.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_full_pending_table_or_a_changed_identity_stops_the_flow() -> TestResult {
+    let zit = new_zit();
+    let fx = zitadel_fixture(&zit)?;
+    let runtime = fx.state.oidc.load_full().ok_or("no runtime")?;
+    let source = "127.0.0.2";
+    for index in 0..PENDING_PER_SOURCE_MAX {
+        lock(&runtime.pending).insert(
+            format!("held-{index}"),
+            PendingLogin {
+                nonce: "n".to_owned(),
+                verifier: SecretString::from("v"),
+                created_at: OffsetDateTime::now_utc(),
+                source: source.to_owned(),
+            },
+        );
+    }
+    let before = call_count(&zit);
+    assert_eq!(login(&fx.router, 1).await?.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(call_count(&zit), before);
+    lock(&runtime.pending).clear();
+    let state = fx.state.clone();
+    *lock(&zit.on_authorize) = Some(Arc::new(move || {
+        let current = state.identity.load_full();
+        state.identity.store(Arc::new(ApiIdentity {
+            generation: current.generation + 1,
+            ..(*current).clone()
+        }));
+    }));
+    assert_eq!(login(&fx.router, 1).await?.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(zit.deletes.load(Ordering::SeqCst), 0);
+    assert!(pending_empty(&fx)?);
+    Ok(())
+}
