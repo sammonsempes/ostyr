@@ -1,7 +1,5 @@
 use crate::model::{Limits, Refusal, Totals};
-use crate::types::WireField;
-use prost::encoding::{decode_key, decode_varint, skip_field, DecodeContext, WireType};
-use prost::DecodeError;
+use metrics_ingest::scan::{children_of, container_elements, count_nested, entry_weight, fields};
 
 
 pub const RESOURCE_SPANS_FIELD: u32 = 1;
@@ -64,29 +62,7 @@ pub const ELEMENTS_FIELD: u32 = 1;
 pub const MAX_VALUE_DEPTH: usize = 100;
 
 
-pub fn read_field<'a>(buf: &mut &'a [u8]) -> WireField<'a> {
-    let (tag, wire_type) = decode_key(buf)?;
-    let context = DecodeContext::default();
-    if wire_type == WireType::LengthDelimited {
-        let mut peek = *buf;
-        let declared = decode_varint(&mut peek)?;
-        skip_field(wire_type, tag, buf, context)?;
-        Ok((tag, usize::try_from(declared).ok().and_then(|size| peek.get(..size))))
-    } else {
-        skip_field(wire_type, tag, buf, context)?;
-        Ok((tag, None))
-    }
-}
-
-
-/// The fields of one message, in order; each step consumes at least one byte, so the walk ends with the buffer.
-pub fn fields(bytes: &[u8]) -> impl Iterator<Item = WireField<'_>> {
-    let mut rest = bytes;
-    std::iter::from_fn(move || if rest.is_empty() { None } else { Some(read_field(&mut rest)) })
-}
-
-
-/// Calls `visit` on the payload of every length-delimited field `tag` of one message.
+/// Stays here (its `Refusal` differs from metrics-ingest's): calls `visit` on every length-delimited field `tag` of one message.
 pub fn for_each_nested(bytes: &[u8], tag: u32, visit: &mut dyn FnMut(&[u8]) -> Result<(), Refusal>) -> Result<(), Refusal> {
     fields(bytes).try_for_each(|field| {
         let (found, payload) = field?;
@@ -94,77 +70,6 @@ pub fn for_each_nested(bytes: &[u8], tag: u32, visit: &mut dyn FnMut(&[u8]) -> R
             Some(nested) if found == tag => visit(nested),
             _ => Ok(()),
         }
-    })
-}
-
-
-pub fn nested_payloads(bytes: &[u8], tag: u32) -> Result<Vec<&[u8]>, DecodeError> {
-    fields(bytes).try_fold(Vec::new(), |mut found, field| {
-        let (current, payload) = field?;
-        if let Some(nested) = payload.filter(|_| current == tag) {
-            found.push(nested);
-        }
-        Ok(found)
-    })
-}
-
-
-pub fn count_nested(bytes: &[u8], tag: u32) -> Result<usize, DecodeError> {
-    fields(bytes).try_fold(usize::default(), |total, field| {
-        let (current, payload) = field?;
-        Ok(if payload.is_some() && current == tag {
-            total.saturating_add(1)
-        } else {
-            total
-        })
-    })
-}
-
-
-/// A key-value list entry weighs its `value` fields, at least 1, so the children collected never outnumber the count.
-pub fn entry_weight(entry: &[u8]) -> Result<usize, DecodeError> {
-    count_nested(entry, KEY_VALUE_VALUE_FIELD).map(|values| values.max(1))
-}
-
-
-pub fn list_weight(list: &[u8]) -> Result<usize, DecodeError> {
-    fields(list).try_fold(usize::default(), |total, field| {
-        let (tag, payload) = field?;
-        match payload {
-            Some(entry) if tag == ELEMENTS_FIELD => entry_weight(entry).map(|weight| total.saturating_add(weight)),
-            _ => Ok(total),
-        }
-    })
-}
-
-
-/// Elements of the array or key-value list held by one `AnyValue`, counted without decoding.
-pub fn container_elements(value: &[u8]) -> Result<usize, DecodeError> {
-    fields(value).try_fold(usize::default(), |total, field| {
-        let (tag, payload) = field?;
-        match payload {
-            Some(array) if tag == ANY_ARRAY_FIELD => count_nested(array, ELEMENTS_FIELD).map(|count| total.saturating_add(count)),
-            Some(list) if tag == ANY_KVLIST_FIELD => list_weight(list).map(|count| total.saturating_add(count)),
-            _ => Ok(total),
-        }
-    })
-}
-
-
-/// The `AnyValue`s one level below `value`: array elements, and the value fields of every key-value list entry; call only under the cap.
-pub fn children_of(value: &[u8]) -> Result<Vec<&[u8]>, DecodeError> {
-    fields(value).try_fold(Vec::new(), |mut children, field| {
-        let (tag, payload) = field?;
-        match payload {
-            Some(array) if tag == ANY_ARRAY_FIELD => children.extend(nested_payloads(array, ELEMENTS_FIELD)?),
-            Some(list) if tag == ANY_KVLIST_FIELD => {
-                for entry in nested_payloads(list, ELEMENTS_FIELD)? {
-                    children.extend(nested_payloads(entry, KEY_VALUE_VALUE_FIELD)?);
-                }
-            }
-            _ => {}
-        }
-        Ok(children)
     })
 }
 
