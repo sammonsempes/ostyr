@@ -4,6 +4,7 @@ use agent_linux::exec_events::{
     status_timestamp, system_offset, timestamp_text, Delivery, ExecSink, Losses, DATASET_EXEC, DATASET_STATUS, EXEC_SPOOL_DIVISOR,
     STATUS_INTERVAL_SECONDS,
 };
+use agent_linux::file_events::OwnProcess;
 use agent_linux::model::SourceSettings;
 use agent_linux::spool::append_within;
 use agent_linux::types::SpoolLock;
@@ -23,6 +24,9 @@ const STATUS_STAMP: &str = "2023-11-14T22:13:21Z";
 
 
 const ENVELOPE_LIMIT: usize = 1_048_576;
+
+
+const OWN_PID: u32 = 1_000_000;
 
 
 const OFFSET_NANOS: i128 = 1_700_000_000_000_000_000;
@@ -191,6 +195,11 @@ fn fixture(monotonic: fn() -> u64) -> Result<Fixture, Box<dyn std::error::Error>
         })),
         offset: fixed_offset,
         monotonic,
+        line_limit: ENVELOPE_LIMIT,
+        own: OwnProcess {
+            pid: OWN_PID,
+            initial_namespace: true,
+        },
     };
     Ok(Fixture { dir, sink })
 }
@@ -354,6 +363,11 @@ fn a_status_per_drain_with_losses_but_at_most_one_a_minute() -> TestResult {
     assert_eq!(second.losses.kernel_dropped, 1);
     let later = ExecSink {
         monotonic: clock_sixty,
+        line_limit: ENVELOPE_LIMIT,
+        own: OwnProcess {
+            pid: OWN_PID,
+            initial_namespace: true,
+        },
         ..fixture.sink.clone()
     };
     let third = deliver(&later, second, &lossy)?;
@@ -369,6 +383,11 @@ fn a_status_per_drain_with_losses_but_at_most_one_a_minute() -> TestResult {
     assert_eq!(quiet.losses, Losses::default());
     let halfway = ExecSink {
         monotonic: clock_thirty,
+        line_limit: ENVELOPE_LIMIT,
+        own: OwnProcess {
+            pid: OWN_PID,
+            initial_namespace: true,
+        },
         ..fixture.sink.clone()
     };
     let held = deliver(&halfway, quiet, &lossy)?;

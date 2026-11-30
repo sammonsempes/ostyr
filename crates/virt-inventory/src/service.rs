@@ -302,7 +302,11 @@ pub fn fetch_reason(error: &FetchError) -> String {
         FetchError::Transport(_) => "transport".to_owned(),
         FetchError::Status(_) => "status".to_owned(),
         FetchError::CaFile(_) => "ca_file".to_owned(),
-        FetchError::TokenFile(_) | FetchError::TokenShape => "token".to_owned(),
+        FetchError::TokenFile(_) | FetchError::TokenShape | FetchError::PasswordFile(_) | FetchError::CredentialShape => "token".to_owned(),
+        FetchError::Request => "transport".to_owned(),
+        FetchError::SessionShape => "session_shape".to_owned(),
+        FetchError::PrivilegeCheckUnavailable => "privilege_check".to_owned(),
+        FetchError::Username => "fetch_settings".to_owned(),
         FetchError::Body(_) | FetchError::TooLarge { .. } => "body".to_owned(),
         FetchError::Config(_) | FetchError::Url | FetchError::Timeout | FetchError::MaxBytes | FetchError::Scope(_) | FetchError::Agent(_) => {
             "fetch_settings".to_owned()

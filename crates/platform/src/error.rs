@@ -43,6 +43,10 @@ pub enum PlatformError {
     MissingEventsSettings,
     #[error("the events module has no runtime")]
     MissingEventsRuntime,
+    #[error("settings.metrics_otlp.settings_file is required by the metrics_otlp module")]
+    MissingMetricsOtlpSettings,
+    #[error("the metrics_otlp module has no runtime")]
+    MissingMetricsOtlpRuntime,
     #[error("a selected module has no connection semaphore")]
     MissingPermits,
 }

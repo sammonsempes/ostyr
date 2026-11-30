@@ -16,7 +16,7 @@ use core_config::reload::{ReloadContext, ReloadEngine, Subscriber, RELOAD_DECLAR
 use core_config::types::{BoxError, SharedAuditFn};
 use core_config::watch::watch_files;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
@@ -143,6 +143,7 @@ pub fn build_engine(
         audit,
         context: reload_context(settings_file),
         gate: Mutex::new(()),
+        stopping: AtomicBool::new(false),
     }
 }
 

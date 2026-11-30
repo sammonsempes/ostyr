@@ -12,6 +12,8 @@ mod fifo;
 mod fixture;
 mod log_filter;
 mod merge;
+#[cfg(unix)]
+mod metrics_otlp;
 mod parse;
 mod permits;
 mod serving;

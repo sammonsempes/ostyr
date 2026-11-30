@@ -11,6 +11,7 @@ pub fn write_outcome<Output: Write>(outcome: &ReloadOutcome, out: &mut Output) -
         ReloadOutcome::Unchanged => writeln!(out, "unchanged"),
         ReloadOutcome::Applied { keys } => writeln!(out, "applied {}", keys.join(",")),
         ReloadOutcome::Refused { reason } => writeln!(out, "refused {reason}"),
+        ReloadOutcome::Stopping => writeln!(out, "stopping"),
     }
 }
 

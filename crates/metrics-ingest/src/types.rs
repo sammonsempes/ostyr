@@ -69,3 +69,7 @@ pub type NowFn = dyn Fn() -> u64;
 
 /// Raised by SIGINT and SIGTERM, read by the loop between two cycles.
 pub type StopFlag = Arc<AtomicBool>;
+
+
+/// Whether the sender of the request is still admitted: asked before every batch is sent.
+pub type AdmittedFn<'a> = dyn Fn() -> bool + 'a;

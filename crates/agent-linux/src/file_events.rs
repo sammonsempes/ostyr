@@ -1,0 +1,269 @@
+use crate::exec_events::{add_report, status_timestamp, timestamp_text, ExecSink, Losses, STATUS_INTERVAL_SECONDS};
+use crate::kill::INIT_PID_NAMESPACE_INODE;
+use crate::spool::append_within;
+use crate::types::NamespaceFn;
+use core_audit::ecs::ECS_VERSION;
+use ebpf_probes::drain::{DrainReport, Drained, ProbeDrain, ProbeDrained};
+use ebpf_probes::record::FileRecord;
+use serde_json::{json, Map, Value};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+
+
+/// The file producer may keep at most `max_spool_bytes / FILE_SPOOL_DIVISOR` pending: half of the exec cap, so a file flood always leaves exec `max / 16` of headroom.
+pub const FILE_SPOOL_DIVISOR: u64 = 16;
+
+
+pub const DATASET_FILE: &str = "ostyr.file";
+
+
+pub const DATASET_FILE_STATUS: &str = "ostyr.file_probe.status";
+
+
+/// The longest file line the worst-case record can make (256 path bytes all escaped, every integer at its maximum).
+pub const MAX_FILE_LINE_BYTES: usize = 1_792;
+
+
+/// What was lost since the last file status event: the shared counts plus the lines over the batch line limit.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FileLosses {
+    pub base: Losses,
+    pub oversized: u64,
+    pub pid_namespace: u64,
+}
+
+
+/// The agent's own kernel identity: its tgid and whether it runs in the initial pid namespace (the only one where that tgid matches a record's `pid`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OwnProcess {
+    pub pid: u32,
+    pub initial_namespace: bool,
+}
+
+
+/// The records of one drain split by what the agent does with them.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FileBatch {
+    pub lines: Vec<String>,
+    pub bad_time: u64,
+    pub oversized: u64,
+    pub own_agent: u64,
+    pub pid_namespace: u64,
+}
+
+
+/// What the file delivery keeps between two drains.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct FileDelivery {
+    pub losses: FileLosses,
+    pub last_status: Option<u64>,
+    pub own_agent: u64,
+}
+
+
+/// The byte bound of the file producer for one settings snapshot.
+pub fn file_cap(max_spool_bytes: u64) -> u64 {
+    max_spool_bytes / FILE_SPOOL_DIVISOR
+}
+
+
+/// One file-open event; `file.path` is the opener's text (untrusted, escaped, absent when the kernel could not name it), `(file.device, file.inode)` is the identity.
+pub fn file_line(record: &FileRecord, timestamp: &str) -> String {
+    let path = (!record.too_long && !record.path_error).then(|| ("path", json!(record.path)));
+    let file: Map<String, Value> = [("inode", json!(record.inode.to_string())), ("device", json!(record.device))]
+        .into_iter()
+        .chain(path)
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect();
+    json!({
+        "@timestamp": timestamp,
+        "ecs": {"version": ECS_VERSION},
+        "event": {"kind": "event", "category": ["file"], "type": ["access"], "action": "open", "dataset": DATASET_FILE},
+        "process": {"pid": record.pid, "real_user": {"id": record.uid.to_string()}},
+        "file": file,
+        "ostyr": {"file": {
+            "flags": record.flags,
+            "mode": record.mode,
+            "mount_namespace": record.mount_namespace,
+            "too_long": record.too_long,
+            "path_error": record.path_error,
+            "unlinked": record.unlinked,
+        }},
+    })
+    .to_string()
+}
+
+
+/// The agent's identity read once at start; an unreadable or other pid namespace is warned once and every file record is then refused.
+pub fn own_process(namespace: NamespaceFn, pid: u32) -> OwnProcess {
+    let initial_namespace = namespace().is_ok_and(|inode| inode == INIT_PID_NAMESPACE_INODE);
+    if !initial_namespace {
+        tracing::warn!("file probe: not in the initial pid namespace, file lines are not written");
+    }
+    OwnProcess { pid, initial_namespace }
+}
+
+
+/// The lines of a drain: the agent's own records (initial namespace only) or every record (other namespace) are counted, never written.
+pub fn file_lines(records: &[FileRecord], offset: i128, line_limit: usize, own: &OwnProcess) -> FileBatch {
+    let foreign: Vec<&FileRecord> = records.iter().filter(|record| own.initial_namespace && record.pid != own.pid).collect();
+    let stamped: Vec<String> = foreign
+        .iter()
+        .filter_map(|record| timestamp_text(offset, record.monotonic_ns).map(|stamp| file_line(record, &stamp)))
+        .collect();
+    let lines: Vec<String> = stamped.iter().filter(|line| line.len() <= line_limit).cloned().collect();
+    let refused = records.len().saturating_sub(foreign.len());
+    let own_agent = if own.initial_namespace { refused } else { 0 };
+    let pid_namespace = if own.initial_namespace { 0 } else { refused };
+    FileBatch {
+        bad_time: count(foreign.len().saturating_sub(stamped.len())),
+        oversized: count(stamped.len().saturating_sub(lines.len())),
+        own_agent: count(own_agent),
+        pid_namespace: count(pid_namespace),
+        lines,
+    }
+}
+
+
+fn count(value: usize) -> u64 {
+    u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+
+/// Adds one drain report to the pending file losses.
+pub fn add_file_report(losses: FileLosses, report: &DrainReport) -> FileLosses {
+    FileLosses {
+        base: add_report(losses.base, report),
+        ..losses
+    }
+}
+
+
+/// Whether the file status event is due: losses pending and none sent within `STATUS_INTERVAL_SECONDS`.
+pub fn file_status_due(losses: &FileLosses, last_status: Option<u64>, now: u64) -> bool {
+    losses != &FileLosses::default() && last_status.is_none_or(|last| now.saturating_sub(last) >= STATUS_INTERVAL_SECONDS)
+}
+
+
+/// The file status event: every count under its own name, as the exec status.
+pub fn file_status_line(losses: &FileLosses, own_agent: u64, timestamp: &str) -> String {
+    let base = &losses.base;
+    json!({
+        "@timestamp": timestamp,
+        "ecs": {"version": ECS_VERSION},
+        "event": {"kind": "state", "category": ["file"], "type": ["info"], "dataset": DATASET_FILE_STATUS},
+        "ostyr": {"file_probe": {
+            "limited": base.limited,
+            "kernel_dropped": base.kernel_dropped,
+            "refused": base.refused,
+            "spool_full": base.spool_full,
+            "bad_time": base.bad_time,
+            "oversized": losses.oversized,
+            "pid_namespace": losses.pid_namespace,
+            "own_agent": own_agent,
+            "counter_unknown": base.counter_unknown,
+            "counter_went_down": base.counter_went_down,
+            "recursion_missed": base.recursion_missed,
+            "recursion_unknown": base.recursion_unknown,
+            "recursion_went_down": base.recursion_went_down,
+        }},
+    })
+    .to_string()
+}
+
+
+/// The one extra warn text of a file drain whose own losses are not in the loader's line.
+pub fn own_file_loss_text(spool_full: u64, bad_time: u64, oversized: u64, pid_namespace: u64) -> Option<String> {
+    (spool_full > 0 || bad_time > 0 || oversized > 0 || pid_namespace > 0).then(|| {
+        format!("file producer lost events: spool_full={spool_full} bad_time={bad_time} oversized={oversized} pid_namespace={pid_namespace}")
+    })
+}
+
+
+/// One file drain: the lines within the file cap, then the status event when due (held to the whole bound); a failing write is the error.
+pub fn deliver_file(sink: &ExecSink, state: FileDelivery, drained: &Drained<FileRecord>) -> io::Result<FileDelivery> {
+    let batch = file_lines(&drained.records, (sink.offset)(), sink.line_limit, &sink.own);
+    let bound = sink.settings.load().max_spool_bytes;
+    let written = append_within(&sink.lock, &sink.spool, &sink.sending, file_cap(bound), &batch.lines)?;
+    let spool_full = if written { 0 } else { batch.lines.len() as u64 };
+    let reported = add_file_report(state.losses, &drained.report);
+    let pending = FileLosses {
+        base: Losses {
+            spool_full: reported.base.spool_full.saturating_add(spool_full),
+            bad_time: reported.base.bad_time.saturating_add(batch.bad_time),
+            ..reported.base
+        },
+        oversized: reported.oversized.saturating_add(batch.oversized),
+        pid_namespace: reported.pid_namespace.saturating_add(batch.pid_namespace),
+    };
+    let own_agent = state.own_agent.saturating_add(batch.own_agent);
+    let now = (sink.monotonic)();
+    let status: Vec<String> = status_timestamp((sink.offset)(), now)
+        .iter()
+        .map(|text| file_status_line(&pending, own_agent, text))
+        .collect();
+    let sent = file_status_due(&pending, state.last_status, now)
+        && !status.is_empty()
+        && append_within(&sink.lock, &sink.spool, &sink.sending, bound, &status)?;
+    own_file_loss_text(spool_full, batch.bad_time, batch.oversized, batch.pid_namespace)
+        .iter()
+        .for_each(|text| tracing::warn!("{text}"));
+    Ok(if sent {
+        FileDelivery {
+            losses: FileLosses::default(),
+            last_status: Some(now),
+            own_agent,
+        }
+    } else {
+        FileDelivery {
+            losses: pending,
+            last_status: state.last_status,
+            own_agent,
+        }
+    })
+}
+
+
+/// `deliver_file` for the probe thread: a failing write sets `stop` and reports the error, and the state keeps the drain's report counts.
+pub fn deliver_file_or_stop(
+    sink: &ExecSink,
+    state: FileDelivery,
+    drained: &Drained<FileRecord>,
+    stop: &AtomicBool,
+    failures: &Sender<io::Error>,
+) -> FileDelivery {
+    deliver_file(sink, state.clone(), drained).unwrap_or_else(|error| {
+        tracing::error!(%error, "file spool write failed, the probe stops");
+        stop.store(true, Ordering::Relaxed);
+        failures.send(error).inspect_err(|_| tracing::warn!("the controller is gone")).ok();
+        FileDelivery {
+            losses: add_file_report(state.losses, &drained.report),
+            ..state
+        }
+    })
+}
+
+
+/// The file drain of a poll, when the file probe is attached.
+pub fn file_drain(drains: &[ProbeDrain]) -> Option<&Drained<FileRecord>> {
+    drains.iter().find_map(|entry| match &entry.drained {
+        ProbeDrained::File(drained) => Some(drained),
+        ProbeDrained::Exec(_) => None,
+    })
+}
+
+
+/// The pending file counts and the own-agent total as one status line within the whole `max_spool_bytes`, whatever the interval; `false` when there is nothing to say or the bound refuses it.
+pub fn final_file_status(sink: &ExecSink, state: &FileDelivery) -> io::Result<bool> {
+    let bound = sink.settings.load().max_spool_bytes;
+    let status: Vec<String> = status_timestamp((sink.offset)(), (sink.monotonic)())
+        .iter()
+        .map(|text| file_status_line(&state.losses, state.own_agent, text))
+        .collect();
+    if (state.losses == FileLosses::default() && state.own_agent == 0) || status.is_empty() {
+        Ok(false)
+    } else {
+        append_within(&sink.lock, &sink.spool, &sink.sending, bound, &status)
+    }
+}

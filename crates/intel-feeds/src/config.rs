@@ -1,11 +1,12 @@
 use crate::limits::{
     DEFAULT_CONFIDENCE, DEFAULT_DICTIONARY_PORT, DEFAULT_DICTIONARY_USER, DEFAULT_RETRO_MARGIN_SECONDS, DEFAULT_TAXII_MAX_PAGES,
-    DEFAULT_TAXII_PAGE_LIMIT, DEFAULT_TIMEOUT_MS, LIMIT_TAXII_MAX_PAGES, LIMIT_TAXII_PAGE_LIMIT, MAX_CONFIDENCE, MAX_RETRO_INTERVAL_SECONDS,
-    MAX_RETRO_MARGIN_SECONDS, MAX_RETRO_MATCHES, MAX_RETRO_ROWS_TO_GROUP, MAX_RETRO_ROWS_TO_READ, MAX_RETRO_SECONDS, MAX_RETRO_WINDOW_SECONDS,
-    MAX_TAXII_COLLECTION_BYTES, MAX_TIMEOUT_MS, MAX_USER_BYTES, MIN_RETRO_INTERVAL_SECONDS,
+    DEFAULT_TAXII_PAGE_LIMIT, DEFAULT_TIMEOUT_MS, LIMIT_TAXII_MAX_PAGES, LIMIT_TAXII_PAGE_LIMIT, MAX_CONFIDENCE, MAX_FEEDS, MAX_FEED_NAME_BYTES,
+    MAX_RETRO_INTERVAL_SECONDS, MAX_RETRO_MARGIN_SECONDS, MAX_RETRO_MATCHES, MAX_RETRO_ROWS_TO_GROUP, MAX_RETRO_ROWS_TO_READ, MAX_RETRO_SECONDS,
+    MAX_RETRO_WINDOW_SECONDS, MAX_TAXII_COLLECTION_BYTES, MAX_TIMEOUT_MS, MAX_USER_BYTES, MIN_RETRO_INTERVAL_SECONDS,
 };
 use crate::model::{IocType, Tlp};
 use crate::retro::{validate_retro, RetroError, RetroSettings};
+use crate::sample::bounded_text;
 use crate::store::{ioc_table, quote_identifier, StoreError, LEGACY_FEED_PREFIX, STAGING_SUFFIX};
 use core_config::error::ConfigError;
 use core_config::load::load_file;
@@ -288,6 +289,10 @@ pub enum FeedsError {
     Taxii(String, #[source] TaxiiConfigError),
     #[error("feed name `{0}` is empty, used twice or starts with the reserved `legacy:`")]
     Name(String),
+    #[error("more than {MAX_FEEDS} feeds")]
+    TooManyFeeds,
+    #[error("feed name `{0}` is not 1 to {MAX_FEED_NAME_BYTES} ASCII letters, digits, `_`, `-`, `.` or `:`")]
+    NameGrammar(String),
     #[error("feed `{0}`: default confidence above {MAX_CONFIDENCE}")]
     Confidence(String),
     #[error("feed `{0}`: the csv and json formats need `mapping.value`")]
@@ -418,18 +423,35 @@ pub fn validate_reader_apart(config: &FeedsFile) -> Result<(), RetroSectionError
 
 
 /// Names are unique, non-empty and never start with the reserved `legacy:` prefix, confidences (feeds and export minimum) within 0 to 100, generic formats carry a value mapping.
+pub fn feed_name_ok(name: &str) -> bool {
+    name.len() <= MAX_FEED_NAME_BYTES
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || "_-.:".contains(character))
+}
+
+
 pub fn validate_feeds(config: &FeedsFile) -> Result<(), FeedsError> {
     let mut names = BTreeSet::new();
-    let feeds = config.feeds.iter().try_for_each(|feed| {
-        if feed.name.is_empty() || feed.name.starts_with(LEGACY_FEED_PREFIX) || !names.insert(feed.name.as_str()) {
-            Err(FeedsError::Name(feed.name.clone()))
-        } else if feed.default_confidence > MAX_CONFIDENCE {
-            Err(FeedsError::Confidence(feed.name.clone()))
-        } else if needs_mapping(feed.format) && feed.mapping.value.is_none() {
-            Err(FeedsError::MappingValue(feed.name.clone()))
-        } else {
-            validate_feed_taxii(feed).map_err(|error| FeedsError::Taxii(feed.name.clone(), error))
-        }
+    let feeds = (if config.feeds.len() > MAX_FEEDS {
+        Err(FeedsError::TooManyFeeds)
+    } else {
+        Ok(())
+    })
+    .and_then(|()| {
+        config.feeds.iter().try_for_each(|feed| {
+            if !feed_name_ok(&feed.name) {
+                Err(FeedsError::NameGrammar(bounded_text(&feed.name)))
+            } else if feed.name.is_empty() || feed.name.starts_with(LEGACY_FEED_PREFIX) || !names.insert(feed.name.as_str()) {
+                Err(FeedsError::Name(feed.name.clone()))
+            } else if feed.default_confidence > MAX_CONFIDENCE {
+                Err(FeedsError::Confidence(feed.name.clone()))
+            } else if needs_mapping(feed.format) && feed.mapping.value.is_none() {
+                Err(FeedsError::MappingValue(feed.name.clone()))
+            } else {
+                validate_feed_taxii(feed).map_err(|error| FeedsError::Taxii(feed.name.clone(), error))
+            }
+        })
     });
     feeds?;
     if config.export.min_confidence > MAX_CONFIDENCE {

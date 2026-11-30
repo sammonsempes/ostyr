@@ -10,6 +10,7 @@ pub mod host;
 pub mod identity;
 pub mod insert;
 pub mod model;
+pub mod receive;
 pub mod run;
 pub mod scan;
 pub mod send;

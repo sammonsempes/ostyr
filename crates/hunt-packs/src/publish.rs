@@ -1,12 +1,18 @@
 use crate::backend::execute;
-use crate::finding_alerts::{build_alerts, day_of, grant_for, Publication, Target, MAX_FINDING_ENTITIES};
+use crate::finding_alerts::{
+    build_alerts, case_of, day_of, grant_for, overflow_key, Publication, Target, CASE_ACTOR, CASE_TITLE_PREFIX, MAX_FINDING_ENTITIES,
+    MAX_HUNT_CASES_PER_DAY, MICROS_PER_SECOND, OVERFLOW_TITLE,
+};
 use crate::reconnect::{live_client, locked, Link};
 use crate::store::{is_permanent, record_done, record_finding, refusal_reason, Param, StateError, STATEMENT_DEADLINE};
-use crate::types::{ControlFn, ControlFuture, ExecFn, ExecFuture, InsertFn, InsertFuture, StoppedFn};
+use crate::types::{CaseFn, CaseFuture, ControlFn, ControlFuture, ExecFn, ExecFuture, InsertFn, InsertFuture, StoppedFn};
 use alerts::error::StoreError;
 use alerts::model::Alert;
 use alerts::pg::pg_executor;
 use alerts::store::{insert_alerts, MIGRATIONS as ALERTS_MIGRATIONS, MIGRATION_NAMESPACE as ALERTS_NAMESPACE};
+use cases::error::CaseStoreError;
+use cases::model::Case;
+use cases::store::{open_or_attach, KeyedCase, MIGRATIONS as CASES_MIGRATIONS, MIGRATION_NAMESPACE as CASES_NAMESPACE};
 use core_pg::error::PgError;
 use core_pg::migrate::{plan_migrations, read_applied};
 use core_pg::scope::{tenant_scope, TenantScope};
@@ -42,6 +48,25 @@ pub const PRUNE_SQL: &str =
     "WITH gone AS (DELETE FROM hunt_alert_budget WHERE tenant = $1 AND day < $2 RETURNING 1) SELECT count(*)::bigint FROM gone";
 
 
+/// Takes the tenant's case budget lock for the transaction (after the finding's lock: one order everywhere).
+pub const CASE_LOCK_SQL: &str =
+    "SELECT 1::bigint FROM (SELECT pg_advisory_xact_lock(hashtextextended('hunt_case_budget/' || $1::text, 0::bigint))) AS locked";
+
+
+/// Params: `$2` UTC day number. Zero rows or the keyed cases opened that day.
+pub const CASE_USED_SQL: &str = "SELECT opened FROM hunt_case_budget WHERE tenant = $1 AND day = $2";
+
+
+/// Params: `$2` day, `$3` cases opened by this window. One row: the day's total.
+pub const CASE_ADD_SQL: &str = "INSERT INTO hunt_case_budget (tenant, day, opened) VALUES ($1, $2, $3) \
+    ON CONFLICT (tenant, day) DO UPDATE SET opened = hunt_case_budget.opened + EXCLUDED.opened RETURNING opened";
+
+
+/// Params: `$2` oldest day kept. One row: the rows removed.
+pub const CASE_PRUNE_SQL: &str =
+    "WITH gone AS (DELETE FROM hunt_case_budget WHERE tenant = $1 AND day < $2 RETURNING 1) SELECT count(*)::bigint FROM gone";
+
+
 /// Budget rows older than this many days are removed: the table holds at most tenants x finding ids x (this + 1) rows.
 pub const BUDGET_KEEP_DAYS: i64 = 8;
 
@@ -51,6 +76,7 @@ pub enum Stage {
     Begin,
     Finding,
     Alerts,
+    Cases,
     Done,
     Commit,
     Stopped,
@@ -75,11 +101,46 @@ pub struct Published {
     pub inserted: usize,
     pub alerts_refused: usize,
     pub omitted: usize,
+    pub cases: CaseCounts,
+}
+
+
+/// What the case step did for one window: cases opened (overflow ones included), those of them opened past the daily budget, alerts left unattached on a full case, on a case closed twice during the attach, and on a refusal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CaseCounts {
+    pub opened: usize,
+    pub overflow: usize,
+    pub full: usize,
+    pub closed_race: usize,
+    pub refused: usize,
+}
+
+
+pub fn add_counts(left: CaseCounts, right: CaseCounts) -> CaseCounts {
+    CaseCounts {
+        opened: left.opened + right.opened,
+        overflow: left.overflow + right.overflow,
+        full: left.full + right.full,
+        closed_race: left.closed_race + right.closed_race,
+        refused: left.refused + right.refused,
+    }
+}
+
+
+/// A new alert and the case key it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fresh {
+    pub alert_id: String,
+    pub key: String,
 }
 
 
 #[derive(Debug, Error)]
 pub enum CheckError {
+    #[error("the cases migrations could not be read")]
+    ReadCases(#[source] PgError),
+    #[error("the cases store has {pending} migration(s) to apply: run the cases service first")]
+    PendingCases { pending: usize },
     #[error("the alerts migrations could not be read")]
     Read(#[source] PgError),
     #[error("the alerts store has {pending} migration(s) to apply: run the alerts service first")]
@@ -137,6 +198,7 @@ pub async fn spend(run: &mut ExecFn<'_>, scope: &TenantScope, finding_id: &str, 
 
 /// What the alert step wrote: new alerts, refused alerts, entities left out, and a refusal text when the insert was refused for good.
 pub struct Written {
+    pub cases: CaseCounts,
     pub inserted: usize,
     pub refused: usize,
     pub omitted: usize,
@@ -144,10 +206,119 @@ pub struct Written {
 }
 
 
-/// The alerts of one finding: grant under the budget lock, build, one insert, then the spend. A database failure fails the window; any other store refusal skips the alerts.
+/// How one alert met its case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attached {
+    Opened,
+    Joined,
+    Full,
+    Raced,
+    Refused,
+}
+
+
+/// A database failure fails the window; a full case, a case closed twice and any other refusal leave only this alert unattached.
+pub fn attached_of(result: Result<bool, CaseStoreError>) -> Result<Attached, PublishError> {
+    match result {
+        Ok(true) => Ok(Attached::Opened),
+        Ok(false) => Ok(Attached::Joined),
+        Err(CaseStoreError::Full { .. }) => Ok(Attached::Full),
+        Err(CaseStoreError::ClosedRace) => Ok(Attached::Raced),
+        Err(error @ (CaseStoreError::Pg(_) | CaseStoreError::Lease(_))) => Err(failure(Stage::Cases, &error)),
+        Err(_other) => Ok(Attached::Refused),
+    }
+}
+
+
+pub fn tally(counts: CaseCounts, attached: Attached, routed: bool) -> CaseCounts {
+    let opened = matches!(attached, Attached::Opened);
+    CaseCounts {
+        opened: counts.opened + usize::from(opened),
+        overflow: counts.overflow + usize::from(opened && routed),
+        full: counts.full + usize::from(attached == Attached::Full),
+        closed_race: counts.closed_race + usize::from(attached == Attached::Raced),
+        refused: counts.refused + usize::from(attached == Attached::Refused),
+    }
+}
+
+
+/// The tenant's case budget under its lock: the keyed cases already opened that UTC day.
+pub async fn cases_used(run: &mut ExecFn<'_>, scope: &TenantScope, day: i64) -> Result<u64, StateError> {
+    let locked_rows = run(scope, CASE_LOCK_SQL, Vec::new()).await?;
+    (locked_rows.len() == 1).then_some(()).ok_or(StateError::BadReply)?;
+    let rows = run(scope, CASE_USED_SQL, vec![Param::Int(day)]).await?;
+    match rows.as_slice() {
+        [] => Ok(0),
+        [count] => u64::try_from(*count).map_err(|_| StateError::BadReply),
+        _ => Err(StateError::BadReply),
+    }
+}
+
+
+/// Adds the cases this window opened to the day's total and prunes the old days of the tenant.
+pub async fn cases_spend(run: &mut ExecFn<'_>, scope: &TenantScope, day: i64, opened: usize) -> Result<(), StateError> {
+    let added = i64::try_from(opened).unwrap_or(i64::MAX);
+    let total = run(scope, CASE_ADD_SQL, vec![Param::Int(day), Param::Int(added)]).await?;
+    (total.len() == 1).then_some(()).ok_or(StateError::BadReply)?;
+    run(scope, CASE_PRUNE_SQL, vec![Param::Int(day.saturating_sub(BUDGET_KEEP_DAYS))]).await?;
+    Ok(())
+}
+
+
+/// One `warn!` per window with the counts of the alerts left out of their case (never a case id or entity text).
+pub fn warn_unattached(finding_id: &str, counts: CaseCounts) {
+    let (full, raced, refused, over) = (counts.full, counts.closed_race, counts.refused, counts.overflow);
+    let lost = full + raced + refused + over;
+    if lost > 0 {
+        warn!("hunt cases: finding {finding_id}: {full} on a full case, {raced} on a closed race, {refused} refused, {over} past the daily budget");
+    }
+}
+
+
+/// The cases of the alerts this window wrote: the tenant's case lock, then one `open_or_attach` per new alert in key order (no lock-order deadlock between two ticks), the keyed budget spent at commit.
+pub async fn write_cases(
+    run: &mut ExecFn<'_>,
+    cases: &mut CaseFn<'_>,
+    stopped: &StoppedFn<'_>,
+    scope: &TenantScope,
+    publication: &Publication,
+    mut fresh: Vec<Fresh>,
+) -> Result<CaseCounts, PublishError> {
+    if fresh.is_empty() {
+        Ok(CaseCounts::default())
+    } else {
+        running(stopped)?;
+        let day = day_of(publication.window.end);
+        let used = cases_used(run, scope, day).await.map_err(|error| failure(Stage::Cases, &error))?;
+        let now = i64::try_from(publication.now_micros / MICROS_PER_SECOND).unwrap_or(i64::MAX);
+        fresh.sort_by(|left, right| (&left.key, &left.alert_id).cmp(&(&right.key, &right.alert_id)));
+        let mut counts = CaseCounts::default();
+        for entry in &fresh {
+            running(stopped)?;
+            let routed = used + counts.opened as u64 >= MAX_HUNT_CASES_PER_DAY;
+            let (key, title) = if routed {
+                (overflow_key(day), OVERFLOW_TITLE.to_owned())
+            } else {
+                (entry.key.clone(), format!("{CASE_TITLE_PREFIX}{}", publication.pack_id))
+            };
+            let case = case_of(&publication.tenant, title, &key, &entry.alert_id, now);
+            let attached = attached_of(cases(scope, case, key, entry.alert_id.clone()).await)?;
+            counts = tally(counts, attached, routed);
+        }
+        warn_unattached(&publication.finding_id, counts);
+        cases_spend(run, scope, day, counts.opened)
+            .await
+            .map_err(|error| failure(Stage::Cases, &error))?;
+        Ok(counts)
+    }
+}
+
+
+/// The alerts of one finding: grant under the budget lock, build, one insert per alert (so the new ones are known), the spend, then the cases of the new ones. A database failure fails the window; any other store refusal skips that alert.
 pub async fn write_alerts(
     run: &mut ExecFn<'_>,
     insert: &mut InsertFn<'_>,
+    cases: &mut CaseFn<'_>,
     stopped: &StoppedFn<'_>,
     scope: &TenantScope,
     publication: &Publication,
@@ -163,22 +334,35 @@ pub async fn write_alerts(
         MAX_FINDING_ENTITIES
     };
     let built = build_alerts(scope, publication, grant);
-    running(stopped)?;
-    let (inserted, refusal) = match insert(scope, built.alerts).await {
-        Ok(count) => (count, None),
-        Err(StoreError::Pg(error)) => Err(failure(Stage::Alerts, &error))?,
-        Err(error) => {
-            let reason = error.to_string();
-            warn!("hunt alerts refused for good, the finding is kept: {reason}");
-            (0, Some("alerts refused"))
+    let mut inserted = 0;
+    let mut refusal = None;
+    let mut fresh = Vec::new();
+    for (alert, key) in built.alerts.into_iter().zip(built.keys) {
+        running(stopped)?;
+        let alert_id = alert.id.clone();
+        match insert(scope, vec![alert]).await {
+            Ok(count) => {
+                inserted += count;
+                if count > 0 {
+                    fresh.push(Fresh { alert_id, key });
+                }
+            }
+            Err(StoreError::Pg(error)) => Err(failure(Stage::Alerts, &error))?,
+            Err(error) => {
+                let reason = error.to_string();
+                warn!("hunt alerts refused for good, the finding is kept: {reason}");
+                refusal = Some("alerts refused");
+            }
         }
-    };
+    }
     if budgeted {
         spend(run, scope, &publication.finding_id, day, inserted)
             .await
             .map_err(|error| failure(Stage::Alerts, &error))?;
     }
+    let counts = write_cases(run, cases, stopped, scope, publication, fresh).await?;
     Ok(Written {
+        cases: counts,
         inserted,
         refused: built.refused,
         omitted: built.omitted,
@@ -187,10 +371,11 @@ pub async fn write_alerts(
 }
 
 
-/// Everything between BEGIN and COMMIT: finding, alerts (a permanently refused finding writes none), run state.
+/// Everything between BEGIN and COMMIT: finding, alerts and their cases (a permanently refused finding writes none), run state.
 pub async fn transact(
     run: &mut ExecFn<'_>,
     insert: &mut InsertFn<'_>,
+    cases: &mut CaseFn<'_>,
     control: &mut ControlFn<'_>,
     stopped: &StoppedFn<'_>,
     publication: &Publication,
@@ -215,9 +400,10 @@ pub async fn transact(
         Err(error) => Err(failure(Stage::Finding, &error)),
     }?;
     let written = if refusal.is_none() {
-        write_alerts(run, insert, stopped, &scope, publication).await?
+        write_alerts(run, insert, cases, stopped, &scope, publication).await?
     } else {
         Written {
+            cases: CaseCounts::default(),
             inserted: 0,
             refused: 0,
             omitted: 0,
@@ -235,6 +421,7 @@ pub async fn transact(
         inserted: written.inserted,
         alerts_refused: written.refused,
         omitted: written.omitted,
+        cases: written.cases,
     })
 }
 
@@ -243,11 +430,12 @@ pub async fn transact(
 pub async fn publish_window(
     run: &mut ExecFn<'_>,
     insert: &mut InsertFn<'_>,
+    cases: &mut CaseFn<'_>,
     control: &mut ControlFn<'_>,
     stopped: &StoppedFn<'_>,
     publication: &Publication,
 ) -> Result<Published, PublishError> {
-    match transact(run, insert, control, stopped, publication).await {
+    match transact(run, insert, cases, control, stopped, publication).await {
         Ok(published) => {
             control(COMMIT_SQL).await.map_err(|error| PublishError {
                 stage: Stage::Commit,
@@ -294,8 +482,21 @@ pub async fn publish_on(client: &Client, stopped: &StoppedFn<'_>, publication: &
         let store = &executor;
         Box::pin(async move { insert_alerts(store, &bound, &found).await })
     };
+    let mut cases = |scope: &TenantScope, case: Case, key: String, alert_id: String| -> CaseFuture<'_> {
+        let bound = scope.clone();
+        let store = &executor;
+        Box::pin(async move {
+            let keyed = KeyedCase {
+                case: &case,
+                key: &key,
+                alert_id: &alert_id,
+                actor: CASE_ACTOR,
+            };
+            open_or_attach(store, &bound, &keyed).await
+        })
+    };
     let mut control = |sql: &'static str| -> ControlFuture<'_> { Box::pin(pg_control(client, sql, STATEMENT_DEADLINE)) };
-    publish_window(&mut run, &mut insert, &mut control, stopped, publication).await
+    publish_window(&mut run, &mut insert, &mut cases, &mut control, stopped, publication).await
 }
 
 
@@ -305,5 +506,12 @@ pub async fn check_alerts_current(client: &Client) -> Result<(), CheckError> {
         .await
         .map_err(CheckError::Read)?;
     let pending = plan_migrations(&applied, &ALERTS_MIGRATIONS).map_err(CheckError::Read)?;
-    (pending.is_empty()).then_some(()).ok_or(CheckError::Pending { pending: pending.len() })
+    (pending.is_empty()).then_some(()).ok_or(CheckError::Pending { pending: pending.len() })?;
+    let applied_cases = read_applied(client, CASES_NAMESPACE, STATEMENT_DEADLINE)
+        .await
+        .map_err(CheckError::ReadCases)?;
+    let pending_cases = plan_migrations(&applied_cases, &CASES_MIGRATIONS).map_err(CheckError::ReadCases)?;
+    (pending_cases.is_empty()).then_some(()).ok_or(CheckError::PendingCases {
+        pending: pending_cases.len(),
+    })
 }

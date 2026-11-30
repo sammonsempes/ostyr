@@ -10,6 +10,7 @@ use crate::merge::{
     check_page_tenant, load_page_services, migration_plan, module_parts, modules_of, page_file_of, silences_file_of, start_only_keys,
     weights_file_of, Runtimes, ACTOR,
 };
+use crate::metrics_otlp::{append_record, metrics_otlp_files_of, open_metrics_otlp};
 use crate::model::Module;
 use crate::permits::{module_semaphores, start_permits};
 use crate::traces::{open_traces, require_tls, senders_startup, traces_files_of};
@@ -95,6 +96,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let modules = modules_of(&loaded.settings)?;
     let weights_file = weights_file_of(&loaded.settings, &modules)?;
     let traces_files = traces_files_of(&loaded.settings, &modules)?;
+    let metrics_otlp_files = metrics_otlp_files_of(&loaded.settings, &modules)?;
     require_tls(&loaded.settings, &modules)?;
     let commands_files = commands_files_of(&loaded.settings, &modules)?;
     let events_file = events_file_of(&loaded.settings, &modules)?;
@@ -169,6 +171,17 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         )),
         _ => None,
     };
+    let metrics_otlp = metrics_otlp_files
+        .as_ref()
+        .map(|files| open_metrics_otlp(files, &tenant, &loaded.name, &listener, append_record))
+        .transpose()?;
+    let _metrics_otlp_live = match (&metrics_otlp, &metrics_otlp_files) {
+        (Some(runtime), Some(files)) => Some((
+            keep_live(&runtime.settings, &files.settings)?,
+            keep_live(&runtime.senders, &files.senders)?,
+        )),
+        _ => None,
+    };
     let events = events_file
         .as_ref()
         .map(|file| open_events(file, &tenant, &loaded.name, &listener))
@@ -208,6 +221,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             traces: traces.as_ref(),
             commands: commands.as_ref(),
             events: events.as_ref(),
+            metrics_otlp: metrics_otlp.as_ref(),
             silences: silence_engine.as_ref(),
             clock: None,
         },
@@ -225,13 +239,16 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     if let Some(runtime) = &traces {
         startup_reloads.push(senders_startup(listener.clone(), Arc::clone(&runtime.senders)));
     }
+    if let Some(runtime) = &metrics_otlp {
+        startup_reloads.push(senders_startup(listener.clone(), Arc::clone(&runtime.senders)));
+    }
     run_loaded(
         Path::new(module_file),
         loaded,
         (router, access, documents),
         &start_only_keys(
             page.is_some(),
-            traces.is_some(),
+            traces.is_some() || metrics_otlp.is_some(),
             commands.is_some(),
             silence_engine.is_some(),
             events.is_some(),

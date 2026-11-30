@@ -162,7 +162,7 @@ pub fn traces_files_of(settings: &SettingsMap, modules: &[Module]) -> Result<Opt
 /// Bearer tokens never travel in clear: with `traces` selected both TLS settings are required, loopback included.
 pub fn require_tls(settings: &SettingsMap, modules: &[Module]) -> Result<(), PlatformError> {
     let has_tls = settings.contains_key(SETTING_TLS_CERTIFICATE) && settings.contains_key(SETTING_TLS_KEY);
-    if modules.contains(&Module::Traces) && !has_tls {
+    if (modules.contains(&Module::Traces) || modules.contains(&Module::MetricsOtlp)) && !has_tls {
         Err(PlatformError::TlsRequired)
     } else {
         Ok(())

@@ -65,7 +65,7 @@ const PPM_EXAMPLE: u32 = 999_004;
 const PPM_ONE: u32 = 5;
 
 
-const COLUMNS: usize = 7;
+const COLUMNS: usize = 8;
 
 
 const AVAILABILITY_COLUMN: usize = 2;
@@ -312,6 +312,10 @@ fn json_round_trips_the_figures() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(value.pointer("/totals/services"), Some(&serde_json::json!(THREE)));
     assert_eq!(value.pointer("/lines/1/availability_percent"), Some(&serde_json::json!("90.0000")));
     assert_eq!(value.pointer("/tenant"), Some(&serde_json::json!(TENANT)));
+    assert_eq!(
+        value.pointer("/lines/1/method"),
+        Some(&serde_json::json!(sla_report::availability::METHOD))
+    );
     Ok(())
 }
 

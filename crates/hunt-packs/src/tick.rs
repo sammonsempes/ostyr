@@ -1,7 +1,7 @@
 use crate::error::shown_id;
 use crate::finding_alerts::{Publication, Target, MICROS_PER_SECOND};
 use crate::model::{HuntPack, Source};
-use crate::publish::{PublishError, Stage};
+use crate::publish::{add_counts, CaseCounts, PublishError, Stage};
 use crate::run::HuntOutcome;
 use crate::schedule::{RunWindow, ScheduleError};
 use crate::stat_model::finding_of;
@@ -89,6 +89,7 @@ pub enum PackStatus {
     StoreFailed(String),
     FindingStoreFailed(String),
     AlertStoreFailed(String),
+    CaseStoreFailed(String),
     AlertsStoreDown,
     ScheduleFailed(String),
     Stopped,
@@ -111,6 +112,7 @@ pub struct PackReport {
     pub findings_refused: usize,
     pub alerts_inserted: usize,
     pub alerts_refused: usize,
+    pub cases: CaseCounts,
     pub status: PackStatus,
 }
 
@@ -128,6 +130,8 @@ pub struct TickReport {
     pub alerts_refused: usize,
     pub alerts_failed: usize,
     pub alerts_skipped: usize,
+    pub cases: CaseCounts,
+    pub cases_failed: usize,
     pub stopped: usize,
 }
 
@@ -208,6 +212,11 @@ pub fn publish_failure(tenant: &str, pack_id: &str, error: &PublishError, alerts
             warn!("hunt alert store failed, no more alerts this tick: tenant {tenant} pack {id}: {text}");
             PackStatus::AlertStoreFailed(text)
         }
+        Stage::Cases => {
+            *alerts_down = true;
+            warn!("hunt case store failed, no more alerts this tick: tenant {tenant} pack {id}: {text}");
+            PackStatus::CaseStoreFailed(text)
+        }
         Stage::Begin | Stage::Done | Stage::Commit => {
             warn!("hunt store failed: tenant {tenant} pack {id}: {text}");
             PackStatus::StoreFailed(text)
@@ -222,6 +231,7 @@ pub struct Persisted {
     pub refused: bool,
     pub alerts_inserted: usize,
     pub alerts_refused: usize,
+    pub cases: CaseCounts,
 }
 
 
@@ -289,6 +299,7 @@ where
             refused: published.refusal.is_some(),
             alerts_inserted: published.inserted,
             alerts_refused: published.alerts_refused,
+            cases: published.cases,
         })
     } else {
         let stored = record_done(exec, tenant, &pack.id, window.end)
@@ -299,6 +310,7 @@ where
             refused: false,
             alerts_inserted: 0,
             alerts_refused: 0,
+            cases: CaseCounts::default(),
         })
     }
 }
@@ -352,6 +364,7 @@ pub async fn run_window<Executor, Pending>(
                         report.findings_refused += usize::from(persisted.refused);
                         report.alerts_inserted += persisted.alerts_inserted;
                         report.alerts_refused += persisted.alerts_refused;
+                        report.cases = add_counts(report.cases, persisted.cases);
                         report.last_end = Some(persisted.stored);
                     }
                     Err(status) => report.status = status,
@@ -394,6 +407,7 @@ where
         findings_refused: 0,
         alerts_inserted: 0,
         alerts_refused: 0,
+        cases: CaseCounts::default(),
         status: PackStatus::Done,
     };
     if (hooks.stopped)() {
@@ -457,8 +471,10 @@ where
                 report.findings_failed += usize::from(matches!(entry.status, PackStatus::FindingStoreFailed(_)));
                 report.stores_failed += usize::from(matches!(
                     entry.status,
-                    PackStatus::FindingStoreFailed(_) | PackStatus::StoreFailed(_) | PackStatus::AlertStoreFailed(_)
+                    PackStatus::FindingStoreFailed(_) | PackStatus::StoreFailed(_) | PackStatus::AlertStoreFailed(_) | PackStatus::CaseStoreFailed(_)
                 ));
+                report.cases = add_counts(report.cases, entry.cases);
+                report.cases_failed += usize::from(matches!(entry.status, PackStatus::CaseStoreFailed(_)));
                 report.alerts_inserted += entry.alerts_inserted;
                 report.alerts_refused += entry.alerts_refused;
                 report.alerts_failed += usize::from(matches!(entry.status, PackStatus::AlertStoreFailed(_)));
@@ -476,5 +492,12 @@ where
     info!("hunt tick: {seen} packs, {runs} runs, {late} deferred, {osq} skipped, {failed} store failed, {refusals} refused, {stopped} stopped");
     let (written, skipped_alerts, down, store_down) = (report.alerts_inserted, report.alerts_refused, report.alerts_failed, report.alerts_skipped);
     info!("hunt alerts: {written} written, {skipped_alerts} refused, {down} store failed, {store_down} skipped (alerts_store_down)");
+    let (opened, over, unattached, cases_down) = (
+        report.cases.opened,
+        report.cases.overflow,
+        report.cases.full + report.cases.closed_race,
+        report.cases_failed,
+    );
+    info!("hunt cases: {opened} opened, {over} past the daily budget, {unattached} unattached, {cases_down} store failed");
     Ok(report)
 }

@@ -2,12 +2,13 @@ use crate::types::{IndexKey, Table};
 use alerts::types::Row;
 use cases::model::{Case, CaseEvent, CaseStatus, Comment, Observable, Resolution};
 use cases::store::{
-    APPLY_SQL, ATTACH_SQL, COMMENT_SQL, DETAIL_SQL, FIRST_SUMMARY_SQL, GET_SQL, INSERT_SQL, LINKS_AFTER_SQL, LINKS_SQL, NEXT_SQL, NEXT_SUMMARY_SQL,
-    OBSERVABLES_SQL, OBSERVABLE_SQL, SEEN_IN_SQL,
+    APPLY_SQL, ATTACH_KEYED_SQL, ATTACH_SQL, COMMENT_SQL, DETAIL_SQL, FIRST_SUMMARY_SQL, GET_SQL, INSERT_KEYED_SQL, INSERT_SQL, LINKS_AFTER_SQL,
+    LINKS_SQL, NEXT_SQL, NEXT_SUMMARY_SQL, OBSERVABLES_SQL, OBSERVABLE_SQL, SEEN_IN_SQL,
 };
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, TenantScope};
 use serde_json::Value;
+use std::collections::btree_map::Entry as MapEntry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -40,6 +41,7 @@ pub struct Entry {
 pub struct Db {
     pub tenants: Mutex<BTreeMap<String, Table>>,
     pub index: Mutex<BTreeSet<IndexKey>>,
+    pub open_keys: Mutex<BTreeMap<(String, String), String>>,
     pub known_alerts: Mutex<BTreeMap<String, BTreeSet<String>>>,
     pub forced: Mutex<VecDeque<Forced>>,
     pub statements: Mutex<Vec<(String, &'static str)>>,
@@ -157,6 +159,52 @@ pub fn insert(table: &mut Table, tenant: &str, params: &[String]) -> Result<Vec<
             },
         );
         Ok(vec![vec![id]])
+    }
+}
+
+
+pub fn insert_keyed(
+    table: &mut Table,
+    open_keys: &mut BTreeMap<(String, String), String>,
+    tenant: &str,
+    params: &[String],
+) -> Result<Vec<Row>, PgError> {
+    match open_keys.entry((tenant.to_owned(), param(params, 1)?.clone())) {
+        MapEntry::Occupied(_) => Ok(Vec::new()),
+        MapEntry::Vacant(slot) => {
+            let rows = insert(table, tenant, params)?;
+            let id = rows.first().and_then(|row| row.first()).cloned().ok_or_else(|| PgError::Server {
+                code: "23505".to_owned(),
+                class: "unique",
+            })?;
+            slot.insert(id);
+            Ok(rows)
+        }
+    }
+}
+
+
+pub fn attach_keyed(
+    table: &mut Table,
+    open_keys: &BTreeMap<(String, String), String>,
+    known: &BTreeSet<String>,
+    tenant: &str,
+    params: &[String],
+) -> Result<Vec<Row>, PgError> {
+    let key = (tenant.to_owned(), param(params, 0)?.clone());
+    let mut by_id = params.to_vec();
+    match open_keys.get(&key) {
+        Some(id) => {
+            by_id.splice(0..1, [id.clone()]);
+            attach(table, known, &by_id)
+        }
+        None => Ok(vec![vec![
+            "0".to_owned(),
+            usize::from(known.contains(param(params, 1)?)).to_string(),
+            "0".to_owned(),
+            "0".to_owned(),
+            "0".to_owned(),
+        ]]),
     }
 }
 
@@ -389,6 +437,10 @@ pub fn handle(db: &Db, scope: &TenantScope, sql: &'static str, params: &[String]
             let table = tenants.entry(tenant_of(scope).to_owned()).or_default();
             if sql == INSERT_SQL {
                 insert(table, tenant_of(scope), params)
+            } else if sql == INSERT_KEYED_SQL {
+                insert_keyed(table, &mut lock(&db.open_keys), tenant_of(scope), params)
+            } else if sql == ATTACH_KEYED_SQL {
+                attach_keyed(table, &lock(&db.open_keys), &known, tenant_of(scope), params)
             } else if sql == GET_SQL {
                 table.get(param(params, 0)?).map(row_of).transpose().map(|row| row.into_iter().collect())
             } else if sql == DETAIL_SQL {
@@ -398,7 +450,11 @@ pub fn handle(db: &Db, scope: &TenantScope, sql: &'static str, params: &[String]
                     .transpose()
                     .map(|row| row.into_iter().collect())
             } else if sql == APPLY_SQL {
-                apply(table, params)
+                let applied = apply(table, params)?;
+                lock(&db.open_keys).retain(|(owner, _key), id| {
+                    owner != tenant_of(scope) || table.get(id.as_str()).is_none_or(|entry| entry.case.status != CaseStatus::Closed)
+                });
+                Ok(applied)
             } else if sql == COMMENT_SQL {
                 comment(table, params)
             } else if sql == OBSERVABLE_SQL {

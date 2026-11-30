@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 pub const MIGRATION_NAMESPACE: &str = "cases";
 
 
-pub const MIGRATIONS: [Migration; 4] = [
+pub const MIGRATIONS: [Migration; 5] = [
     Migration {
         version: "001_cases",
         sql: include_str!("../migrations/001_cases.sql"),
@@ -30,11 +30,23 @@ pub const MIGRATIONS: [Migration; 4] = [
         version: "004_close_columns",
         sql: include_str!("../migrations/004_close_columns.sql"),
     },
+    Migration {
+        version: "005_hunt_keys",
+        sql: include_str!("../migrations/005_hunt_keys.sql"),
+    },
 ];
 
 
 /// `$1` tenant, `$2` JSON document of the case; answers the id when the row is new.
 pub const INSERT_SQL: &str = include_str!("../migrations/insert.sql");
+
+
+/// `$2` JSON document of the case, `$3` the key: inserts a keyed open case, or nothing when the tenant already holds an open case with that key.
+pub const INSERT_KEYED_SQL: &str = include_str!("../migrations/insert_keyed.sql");
+
+
+/// `$2` key, `$3` alert id, `$4` cap, `$5` time, `$6` actor: attaches to the open case of the key, locking it against a close until COMMIT; same columns as `ATTACH_SQL`.
+pub const ATTACH_KEYED_SQL: &str = include_str!("../migrations/attach_keyed.sql");
 
 
 /// `$2` case id, `$3` JSON `{status, resolution, updated_at, event, version}`, `$4` history cap; answers the new version, or nothing.
@@ -525,6 +537,69 @@ pub async fn create_case(exec: Executor<'_, '_>, scope: &TenantScope, case: &Cas
         Err(CaseStoreError::Exists)
     } else {
         Ok(())
+    }
+}
+
+
+/// The case a keyed finding opens and the key, alert and actor that join it.
+pub struct KeyedCase<'keyed> {
+    pub case: &'keyed Case,
+    pub key: &'keyed str,
+    pub alert_id: &'keyed str,
+    pub actor: &'keyed str,
+}
+
+
+/// Longest open-case key in bytes (the column CHECK).
+pub const MAX_KEY_BYTES: usize = 128;
+
+
+/// One try: the keyed insert (nothing when the key is open) then the attach. `None` when no open case holds the key after the insert; `Some(created)` otherwise.
+pub async fn keyed_attempt(exec: Executor<'_, '_>, scope: &TenantScope, keyed: &KeyedCase<'_>) -> Result<Option<bool>, CaseStoreError> {
+    let opened = exec(
+        scope.clone(),
+        INSERT_KEYED_SQL,
+        vec![case_doc(keyed.case).to_string(), keyed.key.to_owned()],
+    )
+    .await?;
+    let params = vec![
+        keyed.key.to_owned(),
+        keyed.alert_id.to_owned(),
+        MAX_ALERTS_PER_CASE.to_string(),
+        keyed.case.created_at.to_string(),
+        keyed.actor.to_owned(),
+    ];
+    let rows = exec(scope.clone(), ATTACH_KEYED_SQL, params).await?;
+    let answer = rows.first().ok_or(CaseStoreError::BadRow { column: ID_COLUMN })?;
+    let linked = count(answer, ATTACH_LINKED_COLUMN)?;
+    let kept = count(answer, ATTACH_ADDED_COLUMN)? + count(answer, ATTACH_SAME_COLUMN)?;
+    if count(answer, ID_COLUMN)? == 0 {
+        Ok(None)
+    } else if count(answer, ALERT_FOUND_COLUMN)? == 0 {
+        Err(CaseStoreError::AlertNotFound)
+    } else if kept == 0 && linked >= MAX_ALERTS_PER_CASE {
+        Err(CaseStoreError::Full {
+            what: "alerts",
+            limit: MAX_ALERTS_PER_CASE,
+        })
+    } else {
+        Ok(Some(!opened.is_empty()))
+    }
+}
+
+
+/// Attaches the alert to the one open case of the key, opening `case` when none is open; `true` when a case was opened. A case closed between the two statements is tried once more, then `ClosedRace`.
+pub async fn open_or_attach(exec: Executor<'_, '_>, scope: &TenantScope, keyed: &KeyedCase<'_>) -> Result<bool, CaseStoreError> {
+    check_case(scope, keyed.case)?;
+    check_text("key", keyed.key, MAX_KEY_BYTES)?;
+    check_actor_and_time(keyed.actor, keyed.case.created_at)?;
+    if !is_alert_id(keyed.alert_id) {
+        Err(CaseStoreError::BadAlertId)
+    } else {
+        match keyed_attempt(exec, scope, keyed).await? {
+            Some(created) => Ok(created),
+            None => keyed_attempt(exec, scope, keyed).await?.ok_or(CaseStoreError::ClosedRace),
+        }
     }
 }
 

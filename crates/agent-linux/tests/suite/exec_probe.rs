@@ -10,6 +10,7 @@ use agent_linux::exec_probe::{
     ACTION_FILE_UNLOAD, ACTION_LOAD, ACTION_UNLOAD, EXEC_PROBE_JOIN_POLL_MILLIS, EXEC_PROBE_LOAD_DEADLINE_SECONDS, EXEC_PROBE_RETRY_SECONDS,
     PRODUCTION_PROBE, RESULT_ABANDONED, RESULT_FAILED, RESULT_LOADED, RESULT_UNLOADED, RESULT_UNLOAD_UNKNOWN,
 };
+use agent_linux::file_events::OwnProcess;
 use agent_linux::model::{ExecProbeSettings, SourceSettings};
 use agent_linux::settings::{open_settings_engine, settings_state};
 use agent_linux::types::{ProbeFn, ProbeJob, ProbeResult, SpoolLock};
@@ -21,7 +22,7 @@ use core_config::reload::{reload, ReloadOutcome};
 use core_config::types::SharedAuditFn;
 use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
 use ebpf_probes::error::{FileProbeUnavailable, LoadError};
-use ebpf_probes::record::{decode_exec, EXEC_RECORD_BYTES};
+use ebpf_probes::record::{decode_exec, FileRecord, EXEC_RECORD_BYTES};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -34,6 +35,42 @@ use tempfile::tempdir;
 
 
 const SPIN_CAP: u32 = 60_000;
+
+
+const ENVELOPE_LIMIT: usize = 1_048_576;
+
+
+const OWN_PID: u32 = 1_000_000;
+
+
+const FILE_LIMITED: u64 = 5;
+
+
+const FILE_DELIVERIES: usize = 2;
+
+
+const FILE_SPOOL_BYTES: u64 = 1_048_576;
+
+
+const FILE_PID: u32 = 7;
+
+
+const FILE_UID: u32 = 1000;
+
+
+const FILE_FLAGS: u32 = 2;
+
+
+const FILE_DEVICE: u32 = 3;
+
+
+const FILE_INODE: u64 = 4;
+
+
+const FILE_NAMESPACE: u32 = 5;
+
+
+const FILE_NANOS: u64 = 1_000_000_000;
 
 
 const FIRST_DELIVERY: usize = 2;
@@ -179,6 +216,11 @@ fn environment(probe: ProbeFn) -> ProbeEnv {
             settings: Arc::new(ArcSwap::from_pointee(SourceSettings::default())),
             offset: fixed_offset,
             monotonic: fixed_clock,
+            line_limit: ENVELOPE_LIMIT,
+            own: OwnProcess {
+                pid: OWN_PID,
+                initial_namespace: true,
+            },
         },
     }
 }
@@ -1206,5 +1248,176 @@ fn a_panic_after_the_attach_closes_the_file_probe_loaded_record() -> TestResult 
     assert_eq!(unloads.len(), 1, "{text}");
     assert!(unloads.iter().all(|line| line.contains(RESULT_UNLOAD_UNKNOWN)), "{unloads:?}");
     assert!(text.contains("panicked"), "{text}");
+    Ok(())
+}
+
+
+fn probe_attached_then_failing(
+    _stop: &AtomicBool,
+    _max_polls: u32,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    attached(&[], false);
+    Err(attach_failure())
+}
+
+
+#[test]
+fn a_probe_that_attached_and_then_failed_closes_the_file_probe_loaded_record() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let env = environment(probe_attached_then_failing);
+    let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
+    wait_until(|| finished(&started))?;
+    tick(started, true, 1, &env, sink.audit.as_ref());
+    let text = audited(&sink)?;
+    assert_eq!(file_records(&text, ACTION_FILE_LOAD).len(), 1, "{text}");
+    let unloads = file_records(&text, ACTION_FILE_UNLOAD);
+    assert_eq!(unloads.len(), 1, "{text}");
+    assert!(unloads.iter().all(|line| line.contains(RESULT_UNLOAD_UNKNOWN)), "{unloads:?}");
+    Ok(())
+}
+
+
+fn file_record() -> FileRecord {
+    FileRecord {
+        pid: FILE_PID,
+        uid: FILE_UID,
+        flags: FILE_FLAGS,
+        mode: 1,
+        too_long: false,
+        path_error: false,
+        unlinked: false,
+        monotonic_ns: FILE_NANOS,
+        device: FILE_DEVICE,
+        inode: FILE_INODE,
+        mount_namespace: FILE_NAMESPACE,
+        path: "/tmp/probe".to_owned(),
+    }
+}
+
+
+fn file_poll() -> Vec<ProbeDrain> {
+    let report = DrainReport {
+        delivered: 1,
+        refused: 0,
+        first_refused_len: None,
+        limited: FILE_LIMITED,
+        kernel_dropped: KernelDropped::Counted(0),
+        recursion_misses: RecursionMisses::Unsupported,
+        more_pending: false,
+    };
+    vec![ProbeDrain {
+        name: "file",
+        drained: ProbeDrained::File(Drained {
+            records: vec![file_record()],
+            report,
+        }),
+    }]
+}
+
+
+fn probe_file_records(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    attached(&[], true);
+    deliver(file_poll());
+    spin_until_stop(stop);
+    Ok(1)
+}
+
+
+fn spooled_datasets(env: &ProbeEnv) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    let text = fs::read_to_string(&env.sink.spool)?;
+    Ok(text.lines().map(serde_json::from_str).collect::<Result<_, _>>()?)
+}
+
+
+#[test]
+fn file_records_reach_the_spool_and_the_disable_leaves_a_final_file_status() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let directory = tempdir()?;
+    let env = ProbeEnv {
+        sink: ExecSink {
+            settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
+                max_spool_bytes: FILE_SPOOL_BYTES,
+                ..SourceSettings::default()
+            })),
+            ..fresh_environment(probe_file_records, directory.path()).sink
+        },
+        ..fresh_environment(probe_file_records, directory.path())
+    };
+    let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
+    wait_until(|| loaded(&started))?;
+    let stopping = tick(started, false, 1, &env, sink.audit.as_ref());
+    wait_until(|| finished(&stopping))?;
+    let events = spooled_datasets(&env)?;
+    let files = events
+        .iter()
+        .filter(|event| event.pointer("/event/dataset") == Some(&"ostyr.file".into()))
+        .count();
+    let status: Vec<u64> = events
+        .iter()
+        .filter(|event| event.pointer("/event/dataset") == Some(&"ostyr.file_probe.status".into()))
+        .filter_map(|event| event.pointer("/ostyr/file_probe/limited").and_then(serde_json::Value::as_u64))
+        .collect();
+    assert_eq!(files, 1, "{events:?}");
+    assert_eq!(status, vec![FILE_LIMITED], "{events:?}");
+    Ok(())
+}
+
+
+fn probe_file_records_twice(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    attached(&[], true);
+    deliver(file_poll());
+    deliver(file_poll());
+    spin_until_stop(stop);
+    Ok(1)
+}
+
+
+#[test]
+fn a_final_file_status_the_spool_refuses_is_logged_and_the_thread_still_ends() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let directory = tempdir()?;
+    let base = fresh_environment(probe_file_records_twice, directory.path());
+    let env = ProbeEnv {
+        sink: ExecSink {
+            settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
+                max_spool_bytes: FILE_SPOOL_BYTES,
+                ..SourceSettings::default()
+            })),
+            ..base.sink.clone()
+        },
+        ..base
+    };
+    let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
+    wait_until(|| {
+        spooled_datasets(&env).is_ok_and(|events| {
+            events
+                .iter()
+                .filter(|event| event.pointer("/event/dataset") == Some(&"ostyr.file".into()))
+                .count()
+                == FILE_DELIVERIES
+        })
+    })?;
+    fs::remove_file(&env.sink.spool)?;
+    fs::create_dir(&env.sink.spool)?;
+    let stopping = tick(started, false, 1, &env, sink.audit.as_ref());
+    wait_until(|| finished(&stopping))?;
+    let ended = tick(stopping, false, TICKS, &env, sink.audit.as_ref());
+    assert!(ended.run.is_none());
+    assert!(audited(&sink)?.contains(RESULT_UNLOADED));
     Ok(())
 }

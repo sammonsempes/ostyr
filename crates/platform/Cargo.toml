@@ -23,6 +23,7 @@ core-pg = { version = "0.0.0", path = "../core-pg" }
 dhcp-kea = { version = "0.0.0", path = "../dhcp-kea" }
 grc = { version = "0.0.0", path = "../grc" }
 hunt-packs = { version = "0.0.0", path = "../hunt-packs" }
+metrics-ingest = { version = "0.0.0", path = "../metrics-ingest" }
 oncall = { version = "0.0.0", path = "../oncall" }
 remote-shell = { version = "0.0.0", path = "../remote-shell" }
 response-playbooks = { version = "0.0.0", path = "../response-playbooks" }
@@ -49,7 +50,7 @@ signal-hook = "0.4.6"
 
 [dev-dependencies]
 ed25519-dalek = "3"
-opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace"] }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "metrics"] }
 pg-fake = { version = "0.0.0", path = "../pg-fake" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 prost = "0.14"

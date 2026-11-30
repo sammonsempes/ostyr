@@ -10,6 +10,8 @@ use crate::schedule::{RunWindow, ScheduleError};
 use crate::store::{FindingRow, Param};
 use alerts::error::StoreError;
 use alerts::model::Alert;
+use cases::error::CaseStoreError;
+use cases::model::Case;
 use core_pg::error::PgError;
 use core_pg::scope::TenantScope;
 use metric_alerts::fetch::FetchSettings;
@@ -114,6 +116,13 @@ pub type InsertFuture<'insert> = Pin<Box<dyn Future<Output = Result<usize, Store
 
 /// `alerts::store::insert_alerts` on the transaction's connection: the number of new alerts.
 pub type InsertFn<'insert> = dyn FnMut(&TenantScope, Vec<Alert>) -> InsertFuture<'insert> + 'insert;
+
+
+pub type CaseFuture<'case> = Pin<Box<dyn Future<Output = Result<bool, CaseStoreError>> + 'case>>;
+
+
+/// `cases::store::open_or_attach` on the transaction's connection: scope, the case to open, its key and the alert to attach; `true` when a case was opened.
+pub type CaseFn<'case> = dyn FnMut(&TenantScope, Case, String, String) -> CaseFuture<'case> + 'case;
 
 
 pub type ControlFuture<'control> = Pin<Box<dyn Future<Output = Result<(), PgError>> + 'control>>;

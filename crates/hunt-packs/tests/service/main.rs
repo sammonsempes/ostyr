@@ -214,8 +214,12 @@ fn publish_over(store: &Rc<Store>) -> impl FnMut(Publication) -> PublishFuture {
             let mut insert = |_scope: &TenantScope, found: Vec<alerts::model::Alert>| -> InsertFuture<'static> {
                 Box::pin(ready(Ok::<usize, StoreError>(found.len())))
             };
+            let mut cases =
+                |_scope: &TenantScope, _case: cases::model::Case, _key: String, _alert: String| -> hunt_packs::types::CaseFuture<'static> {
+                    Box::pin(ready(Ok(true)))
+                };
             let mut control = |_sql: &'static str| -> ControlFuture<'static> { Box::pin(ready(Ok(()))) };
-            publish_window(&mut exec, &mut insert, &mut control, &never_stopped, &publication).await
+            publish_window(&mut exec, &mut insert, &mut cases, &mut control, &never_stopped, &publication).await
         })
     }
 }

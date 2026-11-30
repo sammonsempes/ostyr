@@ -54,6 +54,7 @@ pub fn report_line(service: &ServiceInput, max_name_bytes: usize) -> Result<Repo
         budget_allowed_seconds: service.figure.budget.allowed_seconds,
         down_seconds: service.figure.down_seconds,
         unknown_seconds: service.figure.unknown_seconds,
+        method: service.figure.method.clone(),
     })
 }
 
