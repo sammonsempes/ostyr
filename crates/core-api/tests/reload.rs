@@ -2479,6 +2479,8 @@ fn bare_identity() -> Identity {
         subject: "subject".to_owned(),
         groups: Default::default(),
         amr: Default::default(),
+        grants: Default::default(),
+        organisation: None,
         acr: None,
     }
 }
