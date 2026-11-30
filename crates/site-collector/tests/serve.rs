@@ -52,6 +52,9 @@ const THREE_FORWARDED: u64 = 3;
 const LONG_WAIT: Duration = Duration::from_secs(30);
 
 
+const SIGNAL_DEADLINE: Duration = Duration::from_secs(300);
+
+
 const GROUP_WRITABLE: u32 = 0o770;
 
 
@@ -68,6 +71,18 @@ const QUEUED_DATAGRAMS: usize = 50;
 
 
 const QUEUED_COUNT: u64 = 50;
+
+
+struct StopOnDrop(Arc<Mutex<Sender<ServiceEvent>>>);
+
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        if let Err(error) = send_event(&self.0, ServiceEvent::Stop) {
+            tracing::debug!(%error, "the service already ended");
+        }
+    }
+}
 
 
 struct Fixture {
@@ -167,7 +182,11 @@ fn notify(sender: &Mutex<Sender<()>>) {
 
 
 fn wait_signal(receiver: &Mutex<Receiver<()>>) -> bool {
-    receiver.lock().unwrap_or_else(PoisonError::into_inner).recv().is_ok()
+    receiver
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .recv_timeout(SIGNAL_DEADLINE)
+        .is_ok()
 }
 
 
@@ -428,6 +447,7 @@ fn a_syslog_datagram_reaches_the_agent_spool_and_a_reload_is_applied_or_refused_
     let audit_path = service.dir.path().join("audit.log");
     let stats = thread::scope(|scope| -> Result<_, Box<dyn std::error::Error>> {
         let served = scope.spawn(|| run_service(&args(&service), &|interval| channel_event(&events_out, interval), &hooks));
+        let _stop = StopOnDrop(Arc::clone(&events_in));
         assert!(wait_signal(&ready_out));
         UdpSocket::bind("127.0.0.1:0")?.send_to(LINE.as_bytes(), format!("127.0.0.1:{}", service.port))?;
         assert!(wait_until(|| file_contains(&agent_spool, "hello")));
@@ -468,6 +488,7 @@ fn a_moved_spool_directory_is_refused_audited_and_the_old_one_stays() -> TestRes
     fs::create_dir(&moved)?;
     let stats = thread::scope(|scope| -> Result<_, Box<dyn std::error::Error>> {
         let served = scope.spawn(|| run_service(&args(&service), &|interval| channel_event(&events_out, interval), &hooks));
+        let _stop = StopOnDrop(Arc::clone(&events_in));
         assert!(wait_signal(&ready_out));
         let text = settings_text(&service, "").replace("/spool", "/moved");
         replace_file(&settings_file(&service), &text)?;
@@ -561,6 +582,7 @@ fn a_reload_in_flight_at_the_stop_is_audited_before_the_service_returns() -> Tes
     };
     thread::scope(|scope| -> TestResult {
         let served = scope.spawn(|| run_service(&args(&service), &|interval| channel_event(&events_out, interval), &hooks));
+        let _stop = StopOnDrop(Arc::clone(&events_in));
         assert!(wait_signal(&ready_out));
         replace_file(&settings_file(&service), &settings_text(&service, "rate_per_second: 9\n"))?;
         assert!(wait_signal(&entered_out));
