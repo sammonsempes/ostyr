@@ -7,6 +7,8 @@ use k8s_inventory::text::{
     valid_uid,
 };
 use types::TestResult;
+use unicode_general_category::{get_general_category, GeneralCategory};
+use visible_text::is_invisible;
 
 
 const CAP: usize = 16;
@@ -148,5 +150,62 @@ fn names_are_dns_subdomains_and_namespaces_dns_labels() -> TestResult {
     assert!(valid_subdomain(&"a".repeat(LONG_NAME)));
     assert!(valid_subdomain(&"a".repeat(SUBDOMAIN_MAX)));
     assert!(!valid_subdomain(&"a".repeat(SUBDOMAIN_MAX + 1)));
+    Ok(())
+}
+
+
+#[test]
+fn hidden_matches_the_shared_predicate_on_every_scalar() -> TestResult {
+    let every = (0..=char::MAX as u32).filter_map(char::from_u32);
+    let mismatches = every
+        .filter(|character| {
+            let category = get_general_category(*character);
+            let by_category = matches!(
+                category,
+                GeneralCategory::Control
+                    | GeneralCategory::Format
+                    | GeneralCategory::PrivateUse
+                    | GeneralCategory::Unassigned
+                    | GeneralCategory::LineSeparator
+                    | GeneralCategory::ParagraphSeparator
+            );
+            let by_list = matches!(
+                character,
+                '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180F}' | '\u{2800}' | '\u{3164}' | '\u{FFA0}' | '\u{13441}'
+                    ..='\u{13446}' | '\u{16FE4}' | '\u{1D159}'
+            );
+            let by_selector = matches!(character, '\u{180B}'..='\u{180D}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}');
+            let expected = by_category || by_list || by_selector;
+            is_hidden(*character) != expected || is_hidden(*character) != is_invisible(*character)
+        })
+        .count();
+    assert_eq!(mismatches, 0);
+    Ok(())
+}
+
+
+#[test]
+fn nothing_refused_before_is_accepted_now() -> TestResult {
+    let every = (0..=char::MAX as u32).filter_map(char::from_u32);
+    let loosened = every
+        .filter(|character| {
+            let old = matches!(
+                get_general_category(*character),
+                GeneralCategory::Control | GeneralCategory::Format | GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator
+            );
+            old && !is_hidden(*character)
+        })
+        .count();
+    assert_eq!(loosened, 0);
+    Ok(())
+}
+
+
+#[test]
+fn newly_refused_characters_are_hidden_in_text() -> TestResult {
+    ["\u{3164}", "\u{e000}", "\u{378}", "\u{fe0f}", "\u{16fe4}"].iter().for_each(|bad| {
+        assert!(is_hidden(bad.chars().next().unwrap_or('a')));
+        assert!(!valid_text(&format!("a{bad}b"), CAP));
+    });
     Ok(())
 }

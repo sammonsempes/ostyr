@@ -1,6 +1,6 @@
 use crate::limits::MAX_CONTINUE_BYTES;
 pub use k8s_rbac::grammar::{alphanumeric_edges, valid_dns_label, valid_subdomain, LABEL_NAME_MAX, LABEL_PREFIX_MAX};
-use unicode_general_category::{get_general_category, GeneralCategory};
+use visible_text::is_invisible;
 
 
 pub const LABEL_SEPARATOR: char = '/';
@@ -22,12 +22,9 @@ pub fn valid_continue(token: &str) -> bool {
 }
 
 
-/// True for control, format (bidirectional and zero-width included) and line or paragraph separator characters.
+/// True for text that renders blank or hides what it spells: the shared `visible_text::is_invisible` predicate.
 pub fn is_hidden(character: char) -> bool {
-    matches!(
-        get_general_category(character),
-        GeneralCategory::Control | GeneralCategory::Format | GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator
-    )
+    is_invisible(character)
 }
 
 
