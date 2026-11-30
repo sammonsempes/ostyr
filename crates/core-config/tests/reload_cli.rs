@@ -61,5 +61,8 @@ fn refusals_are_written_and_input_errors_propagate() -> TestResult {
     let mut refused = Vec::new();
     write_outcome(&ReloadOutcome::Unchanged, &mut refused)?;
     assert_eq!(refused, b"unchanged\n");
+    let mut stopping = Vec::new();
+    write_outcome(&ReloadOutcome::Stopping, &mut stopping)?;
+    assert_eq!(stopping, b"stopping\n");
     Ok(())
 }

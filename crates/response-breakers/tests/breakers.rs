@@ -645,3 +645,10 @@ fn a_failing_input_ends_the_session_with_the_error() -> TestResult {
     assert!(result.is_err());
     Ok(())
 }
+
+
+#[test]
+fn describe_names_a_stopping_reload() -> TestResult {
+    assert_eq!(response_breakers::cli::describe(&ReloadOutcome::Stopping), "stopping");
+    Ok(())
+}
