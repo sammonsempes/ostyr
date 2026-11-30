@@ -6,7 +6,7 @@ use crate::sampling::Sampling;
 use crate::settings::{load_traces_settings, to_metrics_settings, TracesSettings};
 use crate::types::{AdmittedFn, Dropped, RefusedCounts};
 use metrics_ingest::insert::{Batch, EncodeError};
-use metrics_ingest::send::{statement_sender, SendError};
+use metrics_ingest::send::{failure_reason, statement_sender, was_sent, SendError};
 use metrics_ingest::settings::{LoadError, SettingsError};
 use metrics_ingest::types::ElapsedFn;
 use siem_ingest::error::InsertClass;
@@ -52,14 +52,11 @@ pub struct RunReport {
 /// The class of a refused batch, when the sender reports one.
 pub fn class_of(error: &SendError) -> Option<InsertClass> {
     match error {
-        SendError::Failed(class) => Some(*class),
+        SendError::Failed(class) | SendError::NotSent(class) => Some(*class),
+        SendError::Credentials | SendError::Grant => Some(InsertClass::Unauthorized),
         _ => None,
     }
 }
-
-
-/// Classes where the server certainly stored nothing; `Unavailable` also covers a reset after the body, so it stays unknown with `Timeout`.
-pub const DEFINITE: [InsertClass; 3] = [InsertClass::Rejected, InsertClass::ParseError, InsertClass::Unauthorized];
 
 
 /// Decodes for the authenticated `tenant`, encodes and sends; the settings file is read once for this run.
@@ -107,6 +104,7 @@ pub fn run_insert_with(
     let mut sent = 0;
     let mut failed = None;
     let mut failure = None;
+    let mut reason = None;
     let mut revoked = false;
     let mut unsent_rows = 0;
     let mut unknown_rows = 0;
@@ -122,7 +120,8 @@ pub fn run_insert_with(
                 Ok(send) => send(&batch.body)
                     .map_err(|error| {
                         failure = class_of(&error);
-                        attempted_failure = !failure.is_some_and(|class| DEFINITE.contains(&class));
+                        reason = failure_reason(&error);
+                        attempted_failure = was_sent(&error);
                     })
                     .is_ok(),
                 Err(_) => false,
@@ -136,6 +135,9 @@ pub fn run_insert_with(
         }
     };
     let streamed = stream_spans(rows, &traces.limits, now_nanos, &mut emit);
+    if let Some(text) = reason {
+        tracing::warn!(reason = text, "traces export insert failed");
+    }
     let refused_rows = streamed.as_ref().map_or(allowed_rows(&admission), |counts| {
         usize::try_from(counts.values().sum::<u64>()).unwrap_or(usize::MAX)
     });

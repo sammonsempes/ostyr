@@ -266,7 +266,7 @@ fn a_failure_after_a_stored_batch_is_200_with_the_unsent_rows_counted() -> TestR
 
 
 #[test]
-fn nothing_stored_is_503_with_retry_after_for_an_unavailable_store_and_500_for_a_refusal() -> TestResult {
+fn nothing_stored_is_503_with_retry_after_for_an_unavailable_or_unauthorized_store_and_500_for_a_refusal() -> TestResult {
     let rig = rig(ONE_PER_BATCH)?;
     let server = serve(rig.listener.try_clone()?, vec![SERVER_ERROR]);
     let down = go(&rig, &spans(PAIR), &|| true);
@@ -279,11 +279,11 @@ fn nothing_stored_is_503_with_retry_after_for_an_unavailable_store_and_500_for_a
     let missing = serve(rig.listener.try_clone()?, vec![NOT_FOUND]);
     let rejected = go(&rig, &spans(PAIR), &|| true);
     joined(missing)?;
-    assert_eq!(rejected.status, STATUS_INTERNAL);
+    assert_eq!((rejected.status, rejected.retry_after), (STATUS_INTERNAL, false));
     let forbidding = serve(rig.listener.try_clone()?, vec![FORBIDDEN]);
     let refused = go(&rig, &spans(PAIR), &|| true);
     joined(forbidding)?;
-    assert_eq!((refused.status, refused.retry_after), (STATUS_INTERNAL, false));
+    assert_eq!((refused.status, refused.retry_after), (STATUS_UNAVAILABLE, true));
     assert!(!String::from_utf8_lossy(&refused.body).contains(MARKER));
     Ok(())
 }
@@ -304,7 +304,7 @@ fn a_sender_removed_before_the_first_batch_is_401_and_nothing_is_sent() -> TestR
 
 
 #[test]
-fn a_403_with_code_516_or_497_counts_the_failed_batch_as_outcome_unknown() -> TestResult {
+fn a_403_with_or_without_code_516_or_497_counts_the_failed_batch_as_outcome_unknown() -> TestResult {
     let rig = rig(ONE_PER_BATCH)?;
     let quick = TracesSettings {
         timeout_ms: SHORT_TIMEOUT_MS,
@@ -325,7 +325,7 @@ fn a_403_with_code_516_or_497_counts_the_failed_batch_as_outcome_unknown() -> Te
     };
     assert_eq!(unknown_after(FORBIDDEN_CREDENTIALS)?, 1);
     assert_eq!(unknown_after(FORBIDDEN_GRANT)?, 1);
-    assert_eq!(unknown_after(FORBIDDEN)?, 0);
+    assert_eq!(unknown_after(FORBIDDEN)?, 1);
     Ok(())
 }
 
