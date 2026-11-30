@@ -9,9 +9,10 @@ use opentelemetry_proto::tonic::common::v1::{any_value::Value as AnyKind, AnyVal
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use prost::Message;
 use siem_ingest::error::InsertClass;
+use socket2::{Domain, Socket, Type};
 use std::fs;
 use std::io::{self, Write};
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::time::Duration;
 use stub::serve;
@@ -526,6 +527,35 @@ fn a_reset_after_the_whole_body_was_read_stays_charged() -> TestResult {
         (report.unsent_rows, report.unknown_rows, report.failure),
         (SPANS, SPANS, Some(InsertClass::Unavailable))
     );
+    assert_eq!(used(&budget)?, SPANS as u64);
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_connection_is_given_back_and_a_retry_in_the_same_window_stores_everything() -> TestResult {
+    let rig = rig()?;
+    let budget = SpanBudget::default();
+    let closed = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    closed.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())?;
+    let port = closed.local_addr()?.as_socket().ok_or("not an inet address")?.port();
+    let refused_settings = fs::read_to_string(&rig.settings)?.replace(&rig.listener.local_addr()?.port().to_string(), &port.to_string());
+    let refused_rig = Rig {
+        dir: tempdir()?,
+        listener: rig.listener.try_clone()?,
+        settings: rig.dir.path().join("refused.yaml"),
+    };
+    fs::write(&refused_rig.settings, refused_settings)?;
+    let first = shared(&refused_rig, &budget, &good())?;
+    assert_eq!(
+        (first.unsent_rows, first.unknown_rows, first.failure),
+        (SPANS, 0, Some(InsertClass::Unavailable))
+    );
+    assert_eq!(used(&budget)?, 0);
+    let server = serve(rig.listener.try_clone()?, vec![OK]);
+    let second = shared(&rig, &budget, &good())?;
+    joined(server)?;
+    assert_eq!((second.batches_sent, second.unsent_rows, second.unknown_rows), (1, 0, 0));
     assert_eq!(used(&budget)?, SPANS as u64);
     Ok(())
 }

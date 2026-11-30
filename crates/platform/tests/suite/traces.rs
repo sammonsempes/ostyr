@@ -480,7 +480,7 @@ async fn a_sender_removed_while_its_request_runs_stops_the_remaining_batches() -
         .partial_success
         .ok_or("no partial success")?;
     assert_eq!(decoded.rejected_spans, 1);
-    assert!(decoded.error_message.contains("not stored 1"), "{}", decoded.error_message);
+    assert!(decoded.error_message.contains("not confirmed 1"), "{}", decoded.error_message);
     assert!(untouched(&site.stub.listener)?);
     finished(site.stub)
 }
@@ -510,7 +510,7 @@ async fn a_token_rotated_under_the_same_name_stops_the_request_in_flight() -> Te
         .partial_success
         .ok_or("no partial success")?;
     assert_eq!(decoded.rejected_spans, 1);
-    assert!(decoded.error_message.contains("not stored 1"), "{}", decoded.error_message);
+    assert!(decoded.error_message.contains("not confirmed 1"), "{}", decoded.error_message);
     assert!(untouched(&site.stub.listener)?);
     finished(site.stub)
 }

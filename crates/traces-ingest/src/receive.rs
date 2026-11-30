@@ -76,7 +76,7 @@ pub fn partial_text(report: &RunReport, unsent: u64) -> String {
     let dropped: Vec<String> = report.dropped.iter().map(|(reason, count)| format!("{reason} {count}")).collect();
     let refused: Vec<String> = report.refused.iter().map(|(reason, count)| format!("{reason} {count}")).collect();
     format!(
-        "dropped [{}], refused [{}], rate_limited {}, not stored {unsent}, outcome unknown {}, give_back_expired {}",
+        "dropped [{}], refused [{}], rate_limited {}, not confirmed {unsent}, outcome unknown {}, give_back_expired {}",
         dropped.join(", "),
         refused.join(", "),
         report.rate_limited,
