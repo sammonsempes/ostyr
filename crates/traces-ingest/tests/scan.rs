@@ -502,3 +502,25 @@ fn a_list_entry_weighs_its_value_fields_at_least_one() -> TestResult {
     assert!(list_weight(&LENGTH_PAST_END).is_err());
     Ok(())
 }
+
+
+const NESTED_ARRAYS: usize = 48;
+
+
+const OVER_ELEMENT_CAP: usize = 200_001;
+
+
+const ALL_ELEMENTS: usize = OVER_ELEMENT_CAP + NESTED_ARRAYS - 1;
+
+
+#[test]
+fn elements_under_the_deepest_arrays_prost_accepts_are_counted() -> TestResult {
+    let deepest = (1..NESTED_ARRAYS).fold(array_value(OVER_ELEMENT_CAP), |inner, _| framed(ARRAY_TAG, &framed(ELEMENT_TAG, &inner)));
+    let resource = framed(RESOURCE_TAG, &framed(RESOURCE_ATTRIBUTE_TAG, &key_value(&deepest)));
+    let bytes = framed(RESOURCE_SPANS_TAG, &resource);
+    assert!(matches!(
+        run(&bytes, &Limits::default()),
+        Some(Refusal::TooManyValueElements { count: ALL_ELEMENTS })
+    ));
+    Ok(())
+}
