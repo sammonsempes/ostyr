@@ -10,6 +10,9 @@ core-config = { version = "0.0.0", path = "../core-config" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 time = { version = "0.3", features = ["parsing", "macros"] }
+visible-text = { version = "0.0.0", path = "../visible-text" }
+
+[dev-dependencies]
 unicode-general-category = "1"
 
 [lints]

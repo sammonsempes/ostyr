@@ -5,23 +5,12 @@ use crate::limits::{MAX_EXCERPT_LINES, MAX_JOURNAL_BYTES, MAX_LINE_BYTES, MIN_LI
 use crate::model::Excerpt;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
-use unicode_general_category::{get_general_category, GeneralCategory};
+use visible_text::{is_invisible, is_wide_space};
 
 
-pub const ESCAPED_CATEGORIES: [GeneralCategory; 7] = [
-    GeneralCategory::Control,
-    GeneralCategory::Format,
-    GeneralCategory::LineSeparator,
-    GeneralCategory::ParagraphSeparator,
-    GeneralCategory::SpaceSeparator,
-    GeneralCategory::PrivateUse,
-    GeneralCategory::Unassigned,
-];
-
-
-/// Controls, formats (bidi, zero-width), separators other than a plain space, private-use, unassigned and the backslash.
+/// The backslash, every character `visible_text::is_invisible` refuses and every space separator other than a plain space.
 pub fn is_unsafe_char(character: char) -> bool {
-    character != ' ' && (character == '\\' || ESCAPED_CATEGORIES.contains(&get_general_category(character)))
+    character == '\\' || is_invisible(character) || is_wide_space(character)
 }
 
 
