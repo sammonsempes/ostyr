@@ -78,6 +78,7 @@ pub struct ApiState {
     pub sender_pool: DetachedPool,
     pub sender_refused: AtomicU64,
     pub zitadel_sources: ConnectionTable,
+    pub zitadel_pool: DetachedPool,
     pub zitadel_refused: AtomicU64,
     pub zitadel_decoy_misses: AtomicU64,
     pub zitadel_down: AtomicBool,

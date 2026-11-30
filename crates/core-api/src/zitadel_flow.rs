@@ -23,8 +23,8 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::task::spawn_blocking;
 
 
-/// Zitadel logins one folded source may run at once; the global bound is the hashing pool (F23).
-pub const ZITADEL_LOGINS_PER_SOURCE: usize = 2;
+/// Zitadel logins one folded source may run at once; the global bound is `MAX_ZITADEL_LOGINS` (F23).
+pub const ZITADEL_LOGINS_PER_SOURCE: usize = 1;
 
 
 pub const USERNAME_MAX_BYTES: usize = 64;
@@ -51,6 +51,9 @@ pub const REASON_BAD_USERNAME: &str = "bad_username";
 pub const REASON_NO_CODE: &str = "no_code";
 
 
+pub const REASON_RELOADED: &str = "reloaded";
+
+
 pub const REASON_BUSY: &str = "busy";
 
 
@@ -69,7 +72,7 @@ pub const BALANCE_PASSWORD: &str = "balance";
 pub const LOGIN_ENTRIES_NEEDED: usize = 2;
 
 
-/// The two slots of a running flow: the global one (the hashing pool) and the per-source one, released together when the flow ends.
+/// The two slots of a running flow: the global one (the Zitadel pool) and the per-source one, released together when the flow ends.
 pub struct Admitted {
     pub permit: OwnedSemaphorePermit,
     pub slot: ConnectionGuard,
@@ -176,11 +179,12 @@ pub fn uniform_denial(error: ApiError) -> ApiError {
 }
 
 
-/// Takes the per-source slot, then a hashing permit, never queueing: a full pool is a counted 429 before any Zitadel call.
+/// Takes the per-source slot, then a Zitadel pool permit, never queueing: a full pool is a counted 429 before any Zitadel call.
 pub fn admit_zitadel(app: &ApiState, request_id: &str, peer: IpAddr, source: &str) -> Result<Admitted, ApiError> {
     admit_connection(&app.zitadel_sources, peer, ZITADEL_LOGINS_PER_SOURCE)
         .and_then(|slot| {
-            app.hashing
+            app.zitadel_pool
+                .permits
                 .clone()
                 .try_acquire_owned()
                 .inspect_err(|error| tracing::debug!(%error, "zitadel login pool full"))

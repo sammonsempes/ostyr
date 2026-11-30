@@ -67,6 +67,9 @@ const CONFIG_TEXT: &str =
 const ORGANISATION: &str = "123";
 
 
+const TIGHT_TABLE: usize = 2;
+
+
 const LOGIN_PREFIX: &str = "https://login.example/login/login?authRequest=";
 
 
@@ -86,6 +89,9 @@ const FLOOD: usize = 22;
 
 
 const GLOBAL_POOL: u8 = 4;
+
+
+const OTHER_SOURCE: u8 = 9;
 
 
 const STATUS_OK: u16 = 200;
@@ -710,11 +716,29 @@ async fn the_per_source_cap_refuses_without_a_provider_call_and_never_queues() -
 
 
 #[tokio::test]
+async fn one_held_login_fills_the_slot_of_its_source() -> TestResult {
+    let zit = new_zit();
+    let fx = zitadel_fixture(&zit)?;
+    let handles = held_logins(&zit, &fx.router, &[1]).await?;
+    let before = call_count(&zit);
+    assert_eq!(login(&fx.router, 1).await?.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(call_count(&zit), before);
+    release(&zit);
+    for handle in handles {
+        assert_eq!(handle.await?.map_err(TestError::from)?.status(), StatusCode::OK);
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
 async fn the_global_cap_refuses_a_fresh_source_without_a_provider_call() -> TestResult {
     let zit = new_zit();
     let fx = zitadel_fixture(&zit)?;
     let offsets: Vec<u8> = (1..=GLOBAL_POOL).collect();
     let handles = held_logins(&zit, &fx.router, &offsets).await?;
+    assert_eq!(fx.state.zitadel_pool.permits.available_permits(), 0);
+    assert_eq!(fx.state.hashing.available_permits(), core_api::state::MAX_CONCURRENT_HASHES);
     let before = call_count(&zit);
     assert_eq!(login(&fx.router, GLOBAL_POOL + 1).await?.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(call_count(&zit), before);
@@ -757,6 +781,23 @@ async fn a_login_in_flight_across_a_pending_drop_or_an_identity_change_is_refuse
         assert_eq!(handle.await?.map_err(TestError::from)?.status(), StatusCode::UNAUTHORIZED);
     }
     assert_eq!(zit.deletes.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_login_in_flight_across_a_swap_of_the_runtime_is_refused_as_reloaded() -> TestResult {
+    let zit = new_zit();
+    let fx = zitadel_fixture(&zit)?;
+    let handles = held_logins(&zit, &fx.router, &[1]).await?;
+    fx.state.oidc.store(Some(Arc::new(runtime_for(&zit)?)));
+    release(&zit);
+    for handle in handles {
+        assert_eq!(handle.await?.map_err(TestError::from)?.status(), StatusCode::UNAUTHORIZED);
+    }
+    assert!(reasons(&fx)?.iter().any(|reason| reason == "reloaded"));
+    assert_eq!(zit.deletes.load(Ordering::SeqCst), 1);
+    assert_eq!(login(&fx.router, OTHER_SOURCE).await?.status(), StatusCode::OK);
     Ok(())
 }
 
@@ -1119,7 +1160,7 @@ async fn the_table_must_have_room_for_the_account_entries_before_any_provider_ca
     let tight = fixture_with(move |state| {
         Ok(ApiState {
             oidc: ArcSwapOption::from_pointee(runtime_for(&state_zit)?),
-            ..with_limits(state, |limits| limits.max_attempts = LOGIN_ENTRIES_NEEDED)
+            ..with_limits(state, |limits| limits.max_attempts = TIGHT_TABLE)
         })
     })?;
     let before = call_count(&zit);

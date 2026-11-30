@@ -47,6 +47,10 @@ pub const RATE_MAX_REQUESTS: u32 = 30;
 pub const MAX_CONCURRENT_HASHES: usize = 4;
 
 
+/// Zitadel logins running at once, a pool of their own so they never take a password hash permit (F23).
+pub const MAX_ZITADEL_LOGINS: u16 = 4;
+
+
 /// Writes that may run past their client at once (the global pool of the detached writes of `guard`, T769).
 pub const MAX_DETACHED_WRITES: u16 = 64;
 
@@ -167,6 +171,7 @@ pub fn build_state(
         sender_pool: detached_pool(MAX_TRACE_DECODES),
         sender_refused: AtomicU64::new(0),
         zitadel_sources: ConnectionTable::default(),
+        zitadel_pool: detached_pool(MAX_ZITADEL_LOGINS),
         zitadel_refused: AtomicU64::new(0),
         zitadel_decoy_misses: AtomicU64::new(0),
         zitadel_down: AtomicBool::new(false),

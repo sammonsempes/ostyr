@@ -7,7 +7,7 @@ use crate::routes::{REASON_LOCKED, REASON_TABLE_FULL, TOKEN_TYPE};
 use crate::server::{read_private, read_public};
 use crate::state::{auth_context, auth_inputs, lock_auth, remember_callback_account};
 use crate::types::SharedState;
-use crate::zitadel_flow::ensure_local_login;
+use crate::zitadel_flow::{ensure_local_login, REASON_RELOADED};
 use crate::zitadel_login::load_zitadel;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{ConnectInfo, Query, State};
@@ -417,12 +417,23 @@ pub fn settle(
     started: u64,
 ) -> Result<SecretString, ApiError> {
     let mut auth = lock_auth(app);
+    let current = app.oidc.load();
+    let still_current = current.as_deref().is_some_and(|live| std::ptr::eq(live, runtime));
     if app.identity.load().generation != started {
         Err(refusal(
             app,
             request_id,
             &callback.source,
             REASON_IDENTITY_CHANGED,
+            Outcome::Denied,
+            ApiError::InvalidCredentials,
+        ))
+    } else if !still_current {
+        Err(refusal(
+            app,
+            request_id,
+            &callback.source,
+            REASON_RELOADED,
             Outcome::Denied,
             ApiError::InvalidCredentials,
         ))
