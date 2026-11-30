@@ -472,11 +472,12 @@ done
 expect "siem, metrics and metricalerts run as 65529, 65528 and 65527" test "$(inspect_service siem '{{.Config.User}}') $(inspect_service metrics '{{.Config.User}}') $(inspect_service metricalerts '{{.Config.User}}')" \
     = "65529:65529 65528:65528 65527:65527"
 expect "siem mounts exactly its three secrets" test "$(service_secret_files siem)" = "ca.crt clickhouse_ingest_password nats_siem_password"
-expect "metrics mounts exactly its three secrets" test "$(service_secret_files metrics)" = "ca.crt clickhouse_metrics_password nats_metrics_password"
+expect "metrics mounts exactly its four secrets" test "$(service_secret_files metrics)" = "ca.crt clickhouse_metrics_password metrics_pg_password nats_metrics_password"
 expect "metricalerts mounts exactly its three secrets" test "$(service_secret_files metricalerts)" = "ca.crt metricalerts_clickhouse_password metricalerts_pg_password"
 expect "the ingest secret files have the expected owners and modes" test "$(remote "cd compose && sudo stat -c '%n %a %u:%g' secrets/clickhouse_ingest_password secrets/nats_siem_password secrets/clickhouse_metrics_password \
     secrets/nats_metrics_password secrets/metricalerts_pg_password secrets/metricalerts_clickhouse_password | sed 's#secrets/##' | xargs")" \
     = "clickhouse_ingest_password 600 65529:65529 nats_siem_password 600 65529:65529 clickhouse_metrics_password 600 65528:65528 nats_metrics_password 600 65528:65528 metricalerts_pg_password 400 65527:65527 metricalerts_clickhouse_password 400 65527:65527"
+expect "the metrics database password copy is 400 for 65528 and equals pg_service_password" remote "cd compose && sudo stat -c '%a %u:%g' secrets/metrics_pg_password | grep -qx '400 65528:65528' && sudo cmp secrets/metrics_pg_password secrets/pg_service_password"
 expect "the metricalerts copies equal their sources" remote "cd compose && sudo cmp secrets/metricalerts_pg_password secrets/pg_service_password && sudo cmp secrets/metricalerts_clickhouse_password secrets/clickhouse_reader_password"
 events_before_attacks="$(nats_box admin nats_admin_password stream info events --json | sed -n 's/.*"messages": *\([0-9]*\).*/\1/p' | head -n 1)"
 dead_before_attacks="$(nats_box admin nats_admin_password stream info dead --json | sed -n 's/.*"messages": *\([0-9]*\).*/\1/p' | head -n 1)"

@@ -1,3 +1,4 @@
+use crate::agent_writer::log_notice;
 use crate::model::Limits;
 use crate::settings::{validate_limits, validated_statement, MetricsSettings, SettingsError};
 use core_audit::tenant::AUDIT_TENANT;
@@ -5,6 +6,7 @@ use core_config::error::ConfigError;
 use core_config::load::load_file;
 use core_config::reload::{open_engine, ReloadContext, ReloadEngine, Subscriber};
 use core_config::types::{BoxError, ConfigState, LoaderFn, SharedAuditFn};
+use core_pg::settings::{settings_state as pg_state, PgSettings};
 use serde::Deserialize;
 use siem_ingest::error::SettingsError as IngestSettingsError;
 use siem_ingest::settings::{settings_state, validate_settings, IngestSettings};
@@ -25,6 +27,9 @@ pub const INGEST_SECTION: &str = "ingest";
 pub const LIMITS_SECTION: &str = "limits";
 
 
+pub const CMDB_SECTION: &str = "cmdb_postgres";
+
+
 pub const AUDIT_FILE_KEY: &str = "audit_file";
 
 
@@ -40,6 +45,7 @@ pub const OTHER_DURABLES: [&str; 2] = ["siem-ingest", "detection"];
 pub struct ConsumerFile {
     pub ingest: IngestSettings,
     pub limits: Limits,
+    pub cmdb_postgres: Option<PgSettings>,
     pub audit_file: PathBuf,
 }
 
@@ -70,6 +76,7 @@ pub enum OpenError {
 pub struct Engines {
     pub ingest: Arc<ReloadEngine<IngestSettings>>,
     pub limits: Arc<ReloadEngine<Limits>>,
+    pub cmdb: Arc<ReloadEngine<Option<PgSettings>>>,
 }
 
 
@@ -111,6 +118,14 @@ pub fn validate_consumer(ingest: &IngestSettings) -> Result<(), ConsumerSettings
 
 pub fn limits_state(limits: &Limits) -> ConfigState {
     ConfigState::from([("limits".to_owned(), format!("{limits:?}"))])
+}
+
+
+pub fn cmdb_state(settings: &Option<PgSettings>) -> ConfigState {
+    match settings {
+        Some(pg) => pg_state(pg),
+        None => ConfigState::from([(CMDB_SECTION.to_owned(), "absent".to_owned())]),
+    }
 }
 
 
@@ -198,7 +213,7 @@ pub fn open_engines(path: PathBuf, file: ConsumerFile, audit: &Arc<SharedAuditFn
     )
     .map_err(OpenError::from);
     let limits = open_engine(
-        first_then_file(file.limits, (path.clone(), file.audit_file), |loaded| loaded.limits),
+        first_then_file(file.limits, (path.clone(), file.audit_file.clone()), |loaded| loaded.limits),
         limits_state,
         vec![Subscriber {
             section: LIMITS_SECTION.to_owned(),
@@ -209,10 +224,25 @@ pub fn open_engines(path: PathBuf, file: ConsumerFile, audit: &Arc<SharedAuditFn
         context_for(&path, LIMITS_SECTION),
     )
     .map_err(OpenError::from);
+    let cmdb = open_engine(
+        first_then_file(file.cmdb_postgres, (path.clone(), file.audit_file), |loaded| loaded.cmdb_postgres),
+        cmdb_state,
+        vec![Subscriber {
+            section: CMDB_SECTION.to_owned(),
+            validate: Box::new(|_| Ok(())),
+            apply: Box::new(log_notice),
+        }],
+        shared_audit(audit),
+        context_for(&path, CMDB_SECTION),
+    )
+    .map_err(OpenError::from);
     ingest.and_then(|opened| {
-        limits.map(|limited| Engines {
-            ingest: Arc::new(opened),
-            limits: Arc::new(limited),
+        limits.and_then(|limited| {
+            cmdb.map(|cmdb_opened| Engines {
+                ingest: Arc::new(opened),
+                limits: Arc::new(limited),
+                cmdb: Arc::new(cmdb_opened),
+            })
         })
     })
 }

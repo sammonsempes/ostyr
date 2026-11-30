@@ -238,7 +238,7 @@ services:
         condition: service_completed_successfully
       clickhouse:
         condition: service_healthy
-    secrets: [pg_ca, clickhouse_metrics_password, nats_metrics_password]
+    secrets: [pg_ca, clickhouse_metrics_password, nats_metrics_password, metrics_pg_password]
     volumes:
       - ./config:/etc/ostyr:ro
       - metricsstate:/var/lib/ostyr-metrics
@@ -358,6 +358,8 @@ secrets:
     file: ./secrets/nats_siem_password
   nats_metrics_password:
     file: ./secrets/nats_metrics_password
+  metrics_pg_password:
+    file: ./secrets/metrics_pg_password
   metricalerts_pg_password:
     file: ./secrets/metricalerts_pg_password
   metricalerts_clickhouse_password:

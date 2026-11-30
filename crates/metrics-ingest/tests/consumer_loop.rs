@@ -7,6 +7,7 @@ use core_audit::log::{append, genesis_log};
 use core_audit::model::NewEntry;
 use core_config::reload::{current_config, reload, ReloadOutcome};
 use core_config::types::SharedAuditFn;
+use metrics_ingest::agent_writer::idle_front;
 use metrics_ingest::cardinality::CardinalityState;
 use metrics_ingest::consume::{run_loop, Hooks};
 use metrics_ingest::consumer_settings::{
@@ -222,7 +223,12 @@ fn the_loop_backs_off_after_a_failed_insert_stores_the_redelivery_and_never_relo
     };
     let seen = Arc::clone(&calls);
     let stop = move || seen.load(Ordering::SeqCst) >= CYCLES;
-    let summary = run_loop(&mut wiring, &engines, &mut CardinalityState::default(), (&hooks, &stop));
+    let summary = run_loop(
+        &mut wiring,
+        &engines,
+        (&mut CardinalityState::default(), &mut idle_front()),
+        (&hooks, &stop),
+    );
     assert_eq!((summary.cycles, summary.failures), (CYCLES as u64, 1));
     assert_eq!(*held(&sleeps), vec![Duration::from_millis(BACKOFF_MS)]);
     let bodies = held(&sent).clone();
@@ -248,7 +254,12 @@ fn a_loop_that_is_stopped_at_once_runs_no_cycle() -> TestResult {
         send: &send,
         max_cycles: CYCLE_CAP,
     };
-    let summary = run_loop(&mut wiring, &engines, &mut CardinalityState::default(), (&hooks, &|| true));
+    let summary = run_loop(
+        &mut wiring,
+        &engines,
+        (&mut CardinalityState::default(), &mut idle_front()),
+        (&hooks, &|| true),
+    );
     assert_eq!(summary.cycles, 0);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     Ok(())
@@ -270,7 +281,12 @@ fn a_loop_that_is_never_stopped_ends_at_its_cycle_cap() -> TestResult {
         send: &send,
         max_cycles: SMALL_CAP,
     };
-    let summary = run_loop(&mut wiring, &engines, &mut CardinalityState::default(), (&hooks, &|| false));
+    let summary = run_loop(
+        &mut wiring,
+        &engines,
+        (&mut CardinalityState::default(), &mut idle_front()),
+        (&hooks, &|| false),
+    );
     assert_eq!((summary.cycles, summary.failures), (SMALL_CAP, 0));
     Ok(())
 }

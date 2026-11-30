@@ -1,3 +1,4 @@
+use crate::agent_writer::{log_cycle, offer_agent, sync_front, CmdbFront, Offer};
 use crate::cardinality::CardinalityState;
 use crate::consumer_settings::{metrics_view, Engines, MAX_METRICS_BATCH_MESSAGES};
 use crate::host::{classify_event, host_rows};
@@ -167,7 +168,7 @@ pub fn build_rows(scope: &Scope, state: &mut CardinalityState, gather: &mut Gath
 
 
 /// The dataset check comes first, so a foreign event with any header is only acknowledged; only a host event needs an identity.
-pub fn admit_event(scope: &Scope, state: &mut CardinalityState, gather: &mut Gather, delivery: &Delivery, tenant: &str) {
+pub fn admit_event(scope: &Scope, (state, front): (&mut CardinalityState, &mut CmdbFront), gather: &mut Gather, delivery: &Delivery, tenant: &str) {
     match classify_event(&delivery.payload) {
         Err(refusal) => {
             count(&mut gather.tally, refusal_name(&refusal), 1);
@@ -175,14 +176,23 @@ pub fn admit_event(scope: &Scope, state: &mut CardinalityState, gather: &mut Gat
         }
         Ok(()) => match identify(delivery, tenant, scope.metrics.limits.max_label_value_bytes) {
             Err(refusal) => refuse_identity(scope, gather, delivery, (tenant, refusal)),
-            Ok((agent, stored)) => build_rows(scope, state, gather, (delivery, tenant, agent, stored)),
+            Ok((agent, stored)) => {
+                let offer = Offer {
+                    tenant,
+                    agent,
+                    event: &delivery.payload,
+                    stored_nanos: stored,
+                };
+                offer_agent(front, &mut gather.tally, &offer);
+                build_rows(scope, state, gather, (delivery, tenant, agent, stored));
+            }
         },
     }
 }
 
 
 /// The tenant comes from the subject; an unusable subject is acknowledged, a message past the row budget goes back to the bus untouched.
-pub fn triage(scope: &Scope, state: &mut CardinalityState, gather: &mut Gather, delivery: Delivery) {
+pub fn triage(scope: &Scope, states: (&mut CardinalityState, &mut CmdbFront), gather: &mut Gather, delivery: Delivery) {
     match tenant_from_subject(&delivery.subject, EVENTS_SUBJECT_PREFIX, scope.ingest.max_tenant_bytes) {
         Err(error) => {
             warn!(%error, token = delivery.token, "message refused before any parsing");
@@ -193,7 +203,7 @@ pub fn triage(scope: &Scope, state: &mut CardinalityState, gather: &mut Gather, 
             count(&mut gather.tally, "deferred_by_row_budget", 1);
             settle(scope.wiring, delivery.token, AckAction::Nak, &mut gather.tally);
         }
-        Ok(tenant) => admit_event(scope, state, gather, &delivery, tenant),
+        Ok(tenant) => admit_event(scope, states, gather, &delivery, tenant),
     }
 }
 
@@ -237,7 +247,7 @@ pub fn log_report(report: &ConsumeReport) {
 pub fn run_cycle(
     wiring: &mut Wiring,
     (ingest, metrics): (&IngestSettings, &MetricsSettings),
-    state: &mut CardinalityState,
+    (state, front): (&mut CardinalityState, &mut CmdbFront),
     (now_nanos, send): (u64, &StoreFn),
 ) -> Result<ConsumeReport, ConsumeError> {
     let max = ingest.max_batch_messages.min(MAX_METRICS_BATCH_MESSAGES);
@@ -249,7 +259,10 @@ pub fn run_cycle(
         metrics,
     };
     let mut gather = Gather::default();
-    deliveries.into_iter().for_each(|delivery| triage(&scope, state, &mut gather, delivery));
+    deliveries
+        .into_iter()
+        .for_each(|delivery| triage(&scope, (&mut *state, &mut *front), &mut gather, delivery));
+    log_cycle(&gather.tally);
     log_dead_groups(&mut gather.dead);
     if gather.row_bytes >= MAX_BATCH_ROW_BYTES {
         let row_bytes = gather.row_bytes;
@@ -286,14 +299,20 @@ pub fn clickhouse_store(settings: &MetricsSettings, batches: &[Batch]) -> Result
 
 
 /// Cycles until `stop` (settings are reloaded by the watcher and the signal, never here); a failed fetch or insert backs off with the ingest delay and restarts from the first one after a success.
-pub fn run_loop(wiring: &mut Wiring, engines: &Engines, state: &mut CardinalityState, (hooks, stop): (&Hooks, &StopFn)) -> LoopSummary {
+pub fn run_loop(
+    wiring: &mut Wiring,
+    engines: &Engines,
+    (state, front): (&mut CardinalityState, &mut CmdbFront),
+    (hooks, stop): (&Hooks, &StopFn),
+) -> LoopSummary {
     let mut summary = LoopSummary::default();
     let mut streak: u32 = 0;
     while !stop() && summary.cycles < hooks.max_cycles.min(MAX_LOOP_CYCLES) {
         summary.cycles += 1;
         let ingest = current_config(&engines.ingest);
         let metrics = metrics_view(&ingest, &current_config(&engines.limits));
-        match run_cycle(wiring, (&ingest, &metrics), state, ((hooks.now)(), hooks.send)) {
+        sync_front(front, &current_config(&engines.cmdb));
+        match run_cycle(wiring, (&ingest, &metrics), (&mut *state, &mut *front), ((hooks.now)(), hooks.send)) {
             Ok(report) => {
                 log_report(&report);
                 streak = 0;
