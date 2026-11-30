@@ -278,7 +278,13 @@ fn every_failure_has_a_fixed_audit_category_that_carries_no_text_of_the_cause() 
     let secret_file = PgError::SecretMode { file: MARKER.to_owned() };
     assert_eq!(reason_of(FetchError::TokenFile(secret_file)), "token");
     assert_eq!(reason_of(FetchError::TokenShape), "token");
-    assert_eq!(reason_of(FetchError::Body(io::Error::other(MARKER))), "body");
+    assert_eq!(
+        reason_of(FetchError::Body {
+            kind: io::ErrorKind::Other,
+            timeout: false
+        }),
+        "body"
+    );
     assert_eq!(reason_of(FetchError::TooLarge { max: 1 }), "body");
     assert_eq!(reason_of(FetchError::Config(config_error())), "fetch_settings");
     assert_eq!(reason_of(FetchError::Url), "fetch_settings");
@@ -322,6 +328,7 @@ async fn a_round_fetches_then_syncs_and_a_write_capable_token_syncs_nothing() ->
     assert_eq!(seen.len(), THREE_ROUNDS);
     assert!(seen.iter().all(|request| request.request_line.starts_with("GET /api2/json/")));
     assert!(seen.iter().all(|request| request.credential.is_some()));
+    assert!(seen.iter().all(|request| request.body.is_empty() && !request.headers.is_empty()));
     Ok(())
 }
 

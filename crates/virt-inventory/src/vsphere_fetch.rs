@@ -1,11 +1,12 @@
 use crate::error::FetchError;
-use crate::fetch::{build_agent_for, call_body, endpoint_of, remaining, send, Call, STATUS_OK};
+use crate::fetch::{build_agent_for, call_body, call_secret_body, endpoint_of, remaining, send, Call, STATUS_OK};
 use crate::inventory::{build_inventory, Inventory};
 use crate::limits::Limits;
 use crate::model::{Parsed, Skipped};
 use crate::settings::validate_common;
 use crate::types::CheckFn;
 use crate::vsphere::{parse_hosts, parse_vms};
+use crate::vsphere_check::vi_privilege_check;
 use core_config::load::load_file;
 use core_pg::password::read_password;
 use data_encoding::BASE64;
@@ -129,7 +130,7 @@ pub fn load_vsphere_settings(path: &Path) -> Result<VsphereSettings, FetchError>
 }
 
 
-/// `Authorization: Basic base64(username:password)`; the password is printable ASCII, so no control byte or line break reaches a header.
+/// `Authorization: Basic base64(username:password)`, encoded into one zeroized buffer sized up front; the password is printable ASCII, so no control byte or line break reaches a header.
 pub fn basic_header(username: &str, password: &[u8]) -> Result<Zeroizing<String>, FetchError> {
     let printable = password.iter().all(|byte| (FIRST_PRINTABLE..=LAST_PRINTABLE).contains(byte));
     if printable && !password.is_empty() {
@@ -137,16 +138,18 @@ pub fn basic_header(username: &str, password: &[u8]) -> Result<Zeroizing<String>
         pair.extend_from_slice(username.as_bytes());
         pair.push(b':');
         pair.extend_from_slice(password);
-        Ok(Zeroizing::new(format!("{BASIC_SCHEME}{}", BASE64.encode(&pair))))
+        let mut header = Zeroizing::new(String::with_capacity(BASIC_SCHEME.len() + BASE64.encode_len(pair.len())));
+        header.push_str(BASIC_SCHEME);
+        BASE64.encode_append(&pair, &mut header);
+        Ok(header)
     } else {
         Err(FetchError::CredentialShape)
     }
 }
 
 
-/// A JSON string of at most `MAX_SESSION_ID_BYTES` in `[A-Za-z0-9._-]`; the serde error is never kept.
-pub fn parse_session_id(body: &[u8]) -> Result<Zeroizing<String>, FetchError> {
-    let text = Zeroizing::new(serde_json::from_slice::<String>(body).map_err(|_| FetchError::SessionShape)?);
+/// A session id of 1 to `MAX_SESSION_ID_BYTES` in `[A-Za-z0-9._-]`; the value is never named.
+pub fn check_session_id(text: &str) -> Result<Zeroizing<String>, FetchError> {
     let sound = [
         !text.is_empty(),
         text.len() <= MAX_SESSION_ID_BYTES,
@@ -154,10 +157,17 @@ pub fn parse_session_id(body: &[u8]) -> Result<Zeroizing<String>, FetchError> {
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-')),
     ];
     if sound.iter().all(|check| *check) {
-        Ok(text)
+        Ok(Zeroizing::new(text.to_owned()))
     } else {
         Err(FetchError::SessionShape)
     }
+}
+
+
+/// A JSON string that passes `check_session_id`; the serde error is never kept.
+pub fn parse_session_id(body: &[u8]) -> Result<Zeroizing<String>, FetchError> {
+    let text = Zeroizing::new(serde_json::from_slice::<String>(body).map_err(|_| FetchError::SessionShape)?);
+    check_session_id(&text)
 }
 
 
@@ -167,11 +177,11 @@ pub fn login(agent: &Agent, api_url: &str, header: &str, remaining_time: Duratio
     let call = Call {
         method: Method::POST,
         url: &url,
-        header_name: AUTH_HEADER,
-        header_value: header,
+        headers: &[(AUTH_HEADER, header)],
+        body: &[],
         accepted: &[STATUS_OK, STATUS_CREATED],
     };
-    let body = Zeroizing::new(call_body(agent, &call, MAX_SESSION_BODY_BYTES, remaining_time)?);
+    let body = call_secret_body(agent, &call, MAX_SESSION_BODY_BYTES, remaining_time)?;
     let id = parse_session_id(&body)?;
     Ok(Session {
         agent: agent.clone(),
@@ -187,8 +197,8 @@ pub fn logout(session: &Session) -> Result<(), FetchError> {
     let call = Call {
         method: Method::DELETE,
         url: &session.url,
-        header_name: SESSION_HEADER,
-        header_value: &session.id,
+        headers: &[(SESSION_HEADER, &session.id)],
+        body: &[],
         accepted: &[STATUS_OK, STATUS_NO_CONTENT],
     };
     send(&session.agent, &call, LOGOUT_DEADLINE).map(|_| ())
@@ -205,19 +215,13 @@ impl Drop for Session {
 }
 
 
-/// This slice has no privilege source: the account cannot be proved read-only, so nothing is listed (CV2a2 replaces this).
-pub fn privilege_check_unavailable(_session: &Session) -> Result<(), FetchError> {
-    Err(FetchError::PrivilegeCheckUnavailable)
-}
-
-
 pub fn get_list(session: &Session, path: &str, max: u64, remaining_time: Duration) -> Result<Vec<u8>, FetchError> {
     let url = endpoint_of(&session.base, path);
     let call = Call {
         method: Method::GET,
         url: &url,
-        header_name: SESSION_HEADER,
-        header_value: &session.id,
+        headers: &[(SESSION_HEADER, &session.id)],
+        body: &[],
         accepted: &[STATUS_OK],
     };
     call_body(&session.agent, &call, max, remaining_time)
@@ -257,21 +261,21 @@ pub fn read_inventory(session: &Session, settings: &VsphereSettings, deadline: I
 }
 
 
-/// Login, the check, the lists; the session is dropped (logout) on every exit.
+/// Settings, CA and password once, then the check (its own VI session, logged out inside it), and only on `Ok` the Automation session and the lists.
 pub fn run_with_check(settings: &VsphereSettings, check: CheckFn) -> Result<Inventory, FetchError> {
     validate_vsphere_settings(settings)?;
     let agent = build_agent_for(&settings.ca_file)?;
     let password = read_password(&settings.password_file).map_err(FetchError::PasswordFile)?;
     let header = basic_header(&settings.username, &password)?;
     let deadline = Instant::now() + Duration::from_millis(settings.timeout_ms);
+    check(&agent, settings, &password, deadline)?;
     let session = login(&agent, &settings.api_url, &header, remaining(deadline))?;
-    check(&session)?;
     read_inventory(&session, settings, deadline)
 }
 
 
 pub fn run_vsphere_fetch(settings: &VsphereSettings) -> Result<Inventory, FetchError> {
-    run_with_check(settings, privilege_check_unavailable)
+    run_with_check(settings, vi_privilege_check)
 }
 
 
@@ -287,5 +291,5 @@ pub fn fetch_with_check(settings: &VsphereSettings, check: CheckFn) -> Result<In
 
 
 pub fn fetch_vsphere_inventory(settings: &VsphereSettings) -> Result<Inventory, FetchError> {
-    fetch_with_check(settings, privilege_check_unavailable)
+    fetch_with_check(settings, vi_privilege_check)
 }

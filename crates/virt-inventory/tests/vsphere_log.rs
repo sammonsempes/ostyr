@@ -10,17 +10,26 @@ mod types;
 use data_encoding::BASE64;
 use limits_alias::Limits;
 use log::LevelFilter;
-use stand_in::{reply, spawn_stand_in, SERVER_NAME};
+use stand_in::{reply, spawn_stand_in, Reply, SERVER_NAME};
 use std::fs;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use types::TestResult;
+use ureq::Agent;
 use virt_inventory::error::FetchError;
 use virt_inventory::limits as limits_alias;
-use virt_inventory::vsphere_fetch::{run_with_check, Session, VsphereSettings};
+use virt_inventory::vsphere_check::vi_privilege_check;
+use virt_inventory::vsphere_fetch::{run_with_check, VsphereSettings};
 
 
 const SESSION_ID: &str = "0a1b2c3d.4e5f_6a7b-8c9d";
+
+
+const VI_ID: &str = "vi-0f1e2d3c.4b5a_6978-8796";
+
+
+const SERVICE_CONTENT: &[u8] = include_bytes!("fixtures/vi-service-content.json");
 
 
 const PASSWORD: &str = "p@ss w0rd/+=";
@@ -41,7 +50,16 @@ const CREATED: u16 = 201;
 const NO_CONTENT: u16 = 204;
 
 
-const FOUR: usize = 4;
+const SEVEN: usize = 7;
+
+
+const VI_LOGOUT: usize = 2;
+
+
+const AUTOMATION_LOGIN: usize = 3;
+
+
+const FIRST_LIST: usize = 4;
 
 
 const SECRET_MODE: u32 = 0o600;
@@ -62,8 +80,11 @@ impl Write for Capture {
 }
 
 
-fn accept_all(_session: &Session) -> Result<(), FetchError> {
-    Ok(())
+fn vi_then_accept(agent: &Agent, settings: &VsphereSettings, password: &[u8], deadline: Instant) -> Result<(), FetchError> {
+    match vi_privilege_check(agent, settings, password, deadline) {
+        Err(FetchError::PrivilegeCheckUnavailable) => Ok(()),
+        other => other,
+    }
 }
 
 
@@ -78,7 +99,14 @@ fn a_trace_logger_sees_neither_the_basic_value_nor_the_session_id() -> TestResul
         .try_init()
         .map_err(|error| error.to_string())?;
     assert!(log::STATIC_MAX_LEVEL <= LevelFilter::Debug);
+    let vi_login = Reply {
+        extra: "vmware-api-session-id: vi-0f1e2d3c.4b5a_6978-8796\r\n",
+        ..reply(OK, format!("{{\"key\":\"{VI_ID}\"}}").as_bytes())
+    };
     let stand_in = spawn_stand_in(vec![
+        reply(OK, SERVICE_CONTENT),
+        vi_login,
+        reply(NO_CONTENT, b""),
         reply(CREATED, format!("\"{SESSION_ID}\"").as_bytes()),
         reply(OK, b"[]"),
         reply(OK, b"[]"),
@@ -101,19 +129,26 @@ fn a_trace_logger_sees_neither_the_basic_value_nor_the_session_id() -> TestResul
         timeout_ms: TIMEOUT_MS,
         limits: Limits::default(),
     };
-    run_with_check(&settings, accept_all)?;
+    run_with_check(&settings, vi_then_accept)?;
     let seen = stand_in.seen.join().map_err(|_| "stand-in panicked")??;
-    assert_eq!(seen.len(), FOUR);
-    assert!(seen.iter().all(|entry| entry.request_line.contains("/api/")));
+    assert_eq!(seen.len(), SEVEN);
+    assert!(seen.iter().all(|entry| !entry.headers.is_empty()));
+    assert!(seen
+        .iter()
+        .all(|entry| entry.request_line.contains("/api/") || entry.request_line.contains("/sdk/vim25/")));
     assert_eq!(
-        seen.first().and_then(|entry| entry.credential.clone()),
+        seen.get(AUTOMATION_LOGIN).and_then(|entry| entry.credential.clone()),
         Some(format!("Basic {}", BASE64.encode(format!("{USER}:{PASSWORD}").as_bytes())))
     );
-    assert_eq!(seen.get(1).and_then(|entry| entry.credential.as_deref()), Some(SESSION_ID));
+    assert_eq!(seen.get(FIRST_LIST).and_then(|entry| entry.credential.as_deref()), Some(SESSION_ID));
+    assert_eq!(seen.get(VI_LOGOUT).and_then(|entry| entry.credential.as_deref()), Some(VI_ID));
+    let login_body = String::from_utf8(seen.get(1).ok_or("no VI login request")?.body.clone())?;
+    assert!(login_body.contains("userName") && login_body.contains("p@ss w0rd"), "{login_body}");
     let logged = String::from_utf8(buffer.lock().map_err(|_| "poisoned")?.clone())?;
     assert!(logged.contains("DEBUG"), "the logger saw nothing: {logged}");
     let basic = BASE64.encode(format!("{USER}:{PASSWORD}").as_bytes());
     assert!(!logged.contains(SESSION_ID));
+    assert!(!logged.contains(VI_ID));
     assert!(!logged.contains(&basic));
     assert!(!logged.contains(PASSWORD));
     Ok(())

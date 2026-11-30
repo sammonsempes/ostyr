@@ -12,6 +12,7 @@ use socket2::{Domain, Socket, Type};
 use stand_in::{reply, spawn_stand_in, Reply, Seen, StandIn, SERVER_NAME};
 use std::error::Error;
 use std::fs;
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
@@ -19,12 +20,15 @@ use tempfile::{tempdir, TempDir};
 use types::TestResult;
 use virt_inventory::error::FetchError;
 use virt_inventory::fetch::{
-    build_agent, endpoint, fetch_inventory, get_body, is_handshake_failure, read_body, remaining, token_header, transport_error, PERMISSIONS_PATH,
-    RESOURCES_PATH,
+    body_error, build_agent, endpoint, fetch_inventory, get_body, is_handshake_failure, read_body, read_secret_body, remaining, token_header,
+    transport_error, PERMISSIONS_PATH, RESOURCES_PATH,
 };
 use virt_inventory::inventory::{inventory_degraded_nodes, inventory_items, Inventory};
 use virt_inventory::limits::Limits;
 use virt_inventory::settings::FetchSettings;
+
+
+const MARKER: &str = "MARKER-7f3a91";
 
 
 const TOKEN: &str = "auditor@pve!lab=0a1b2c3d-1111-2222-3333-444455556666";
@@ -151,6 +155,7 @@ fn a_read_only_token_gives_the_inventory_and_sends_the_header() -> TestResult {
         .all(|entry| entry.credential.as_deref() == Some(format!("PVEAPIToken={TOKEN}").as_str())));
     assert!(!inventory_items(&inventory).is_empty());
     assert!(inventory_degraded_nodes(&inventory).is_empty());
+    assert!(seen.iter().all(|entry| entry.body.is_empty() && !entry.headers.is_empty()));
     Ok(())
 }
 
@@ -343,8 +348,55 @@ fn the_endpoint_drops_a_trailing_slash() -> TestResult {
 
 #[test]
 fn a_failing_body_read_is_refused() -> TestResult {
-    assert!(matches!(read_body(&mut FailingReader, SMALL_MAX), Err(FetchError::Body(_))));
+    assert!(matches!(read_body(&mut FailingReader, SMALL_MAX), Err(FetchError::Body { .. })));
     assert_eq!(read_body(&mut &b"abc"[..], SMALL_MAX)?, b"abc");
+    Ok(())
+}
+
+
+#[test]
+fn a_body_error_keeps_a_kind_and_a_timeout_flag_and_never_its_source() -> TestResult {
+    let plain = body_error(&io::Error::other(MARKER));
+    assert!(matches!(
+        plain,
+        FetchError::Body {
+            kind: io::ErrorKind::Other,
+            timeout: false
+        }
+    ));
+    let foreign = body_error(&io::Error::new(io::ErrorKind::InvalidData, io::Error::other(MARKER)));
+    assert!(matches!(
+        foreign,
+        FetchError::Body {
+            kind: io::ErrorKind::InvalidData,
+            timeout: false
+        }
+    ));
+    let timed_out = body_error(&io::Error::other(ureq::Error::Timeout(ureq::Timeout::Global)));
+    assert!(matches!(
+        timed_out,
+        FetchError::Body {
+            kind: io::ErrorKind::Other,
+            timeout: true
+        }
+    ));
+    let through_reader = read_body(&mut FailingReader, SMALL_MAX).err().ok_or("no error")?;
+    [plain, foreign, timed_out, through_reader].iter().for_each(|error| {
+        assert!(error.source().is_none());
+        assert!(!chain_text(error).contains(MARKER));
+        assert!(!chain_text(error).contains("Global"));
+    });
+    Ok(())
+}
+
+
+#[test]
+fn a_secret_body_is_one_presized_buffer_and_refuses_what_is_above_the_cap() -> TestResult {
+    let body = read_secret_body(&mut &b"abc"[..], SMALL_MAX)?;
+    assert_eq!(body.as_slice(), b"abc");
+    assert_eq!(body.capacity(), usize::try_from(SMALL_MAX)? + 1);
+    let long = vec![b'x'; usize::try_from(SMALL_MAX)? + 1];
+    assert!(matches!(read_secret_body(&mut long.as_slice(), SMALL_MAX), Err(FetchError::TooLarge { max }) if max == SMALL_MAX));
     Ok(())
 }
 
