@@ -177,3 +177,50 @@ fn read_errors_are_reported() -> TestResult {
     assert!(matches!(log_excerpt(FailingReader, KEEP_THREE, LINE_CAP), Err(NtpError::Read(_))));
     Ok(())
 }
+
+
+const OLD_ESCAPED_CATEGORIES: [unicode_general_category::GeneralCategory; 7] = [
+    unicode_general_category::GeneralCategory::Control,
+    unicode_general_category::GeneralCategory::Format,
+    unicode_general_category::GeneralCategory::LineSeparator,
+    unicode_general_category::GeneralCategory::ParagraphSeparator,
+    unicode_general_category::GeneralCategory::SpaceSeparator,
+    unicode_general_category::GeneralCategory::PrivateUse,
+    unicode_general_category::GeneralCategory::Unassigned,
+];
+
+
+const MAX_SCALAR: u32 = 0x10FFFF;
+
+
+const NEWLY_ESCAPED: [char; 6] = ['\u{034F}', '\u{3164}', '\u{2800}', '\u{FE0F}', '\u{E0100}', '\u{13441}'];
+
+
+#[test]
+fn every_scalar_escaped_before_is_still_escaped() -> TestResult {
+    let missing = (0..=MAX_SCALAR)
+        .filter_map(char::from_u32)
+        .filter(|character| {
+            let old = *character != ' '
+                && (*character == '\\' || OLD_ESCAPED_CATEGORIES.contains(&unicode_general_category::get_general_category(*character)));
+            old && !app_health::journal::is_unsafe_char(*character)
+        })
+        .count();
+    assert_eq!(missing, 0);
+    Ok(())
+}
+
+
+#[test]
+fn blank_characters_and_variation_selectors_are_escaped() -> TestResult {
+    NEWLY_ESCAPED
+        .iter()
+        .for_each(|character| assert!(app_health::journal::is_unsafe_char(*character)));
+    let input = format!("a{}b\n", NEWLY_ESCAPED.iter().collect::<String>());
+    let excerpt = log_excerpt(input.as_bytes(), KEEP_TWO, WIDE_CAP)?;
+    let line = excerpt.lines.first().ok_or("no line")?;
+    assert!(line.is_ascii());
+    assert!(line.contains("\\u{3164}"));
+    assert!(!app_health::journal::is_unsafe_char('a') && !app_health::journal::is_unsafe_char(' '));
+    Ok(())
+}
