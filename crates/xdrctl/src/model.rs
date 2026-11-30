@@ -290,6 +290,10 @@ pub enum OncallCommand {
     },
     /// Shows one on-call alert.
     Show { id: String },
+    /// Acknowledges one on-call alert; sent once, never retried.
+    Acknowledge { id: String },
+    /// Resolves one on-call alert; sent once, never retried.
+    Resolve { id: String },
 }
 
 

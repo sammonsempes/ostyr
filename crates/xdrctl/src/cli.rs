@@ -11,7 +11,7 @@ use crate::model::{
     AlertsCommand, AssetsCommand, AttackPathsCommand, AuditCommand, CasesCommand, CertsCommand, Cli, Command, ComplianceCommand, ConfigCommand,
     Context, DhcpCommand, GrcCommand, OncallCommand, OutputFormat, PostureCommand, Report, RiskCommand, VulnsCommand,
 };
-use crate::oncall::{oncall_list, oncall_show};
+use crate::oncall::{oncall_acknowledge, oncall_list, oncall_resolve, oncall_show};
 use crate::posture::posture_findings;
 use crate::reports::{attack_paths_list, attack_paths_show, grc_list, grc_show};
 use crate::risk::{risk_list, risk_show};
@@ -26,6 +26,17 @@ use std::process::ExitCode;
 
 
 pub const USAGE_EXIT_CODE: u8 = 2;
+
+
+pub const APPLIED_EXIT_CODE: u8 = 3;
+
+
+pub fn failure_code(error: &CliError) -> ExitCode {
+    match error {
+        CliError::Applied => ExitCode::from(APPLIED_EXIT_CODE),
+        _ => ExitCode::FAILURE,
+    }
+}
 
 
 /// Runs the parsed command; `prompt` receives the confirmation question of `apply`.
@@ -106,6 +117,12 @@ pub fn execute(
         Command::Oncall {
             action: OncallCommand::Show { id },
         } => oncall_show(&ctx, id),
+        Command::Oncall {
+            action: OncallCommand::Acknowledge { id },
+        } => oncall_acknowledge(&ctx, id),
+        Command::Oncall {
+            action: OncallCommand::Resolve { id },
+        } => oncall_resolve(&ctx, id),
         Command::Certs {
             action: CertsCommand::List {
                 expiring_before,
@@ -172,7 +189,7 @@ pub fn run_reporting(
     match Cli::try_parse_from(args) {
         Ok(cli) => match execute(&cli, default_config_dir, send, input, err).and_then(|report| render(cli.output, &report, out)) {
             Ok(()) => Ok(ExitCode::SUCCESS),
-            Err(error) => render_error(cli.output, &error, err).map(|()| ExitCode::FAILURE),
+            Err(error) => render_error(cli.output, &error, err).map(|()| failure_code(&error)),
         },
         Err(usage) if usage.use_stderr() => write!(err, "{usage}").map(|()| ExitCode::from(USAGE_EXIT_CODE)),
         Err(informative) => write!(out, "{informative}").map(|()| ExitCode::SUCCESS),

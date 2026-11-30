@@ -1,4 +1,9 @@
-use crate::support::{start_live_named, TestResult};
+use crate::support::{start_live_custom, start_live_named, Routes, TestResult};
+use axum::http::{header, StatusCode};
+use axum::routing::post;
+use axum::Router;
+use core_api::example::{example_access, example_document, example_router};
+use core_api::model::{Requirement, Rule};
 use rcgen::string::Ia5String;
 use rcgen::SanType;
 use std::error::Error;
@@ -144,5 +149,40 @@ fn every_ureq_error_maps_to_a_fixed_kind() -> TestResult {
     assert_eq!(transport_kind(&ureq::Error::ConnectionFailed), TransportKind::Connect);
     assert_eq!(transport_kind(&ureq::Error::BadUri("peer text".to_owned())), TransportKind::Protocol);
     assert!(!TransportKind::Io { kind: ErrorKind::BrokenPipe }.to_string().contains("peer text"));
+    Ok(())
+}
+
+
+const REDIRECT_STATUS: u16 = 302;
+
+
+#[test]
+fn a_redirect_on_a_post_is_returned_not_followed() -> TestResult {
+    let mut access = example_access();
+    access.insert(
+        "POST /redirect".to_owned(),
+        Rule {
+            requirement: Requirement::Public,
+            sensitive: false,
+        },
+    );
+    let router: Router<_> = example_router().route("/redirect", post(|| async { (StatusCode::FOUND, [(header::LOCATION, "/example/ping")]) }));
+    let live = start_live_custom(
+        vec![SanType::DnsName(Ia5String::try_from("localhost".to_owned())?)],
+        Routes {
+            role: "reader",
+            router,
+            access,
+            documents: vec![example_document()],
+        },
+    )?;
+    let request = HttpRequest {
+        method: HttpMethod::Post,
+        url: format!("{}/redirect", live.url),
+        token: None,
+        body: "{}".to_owned(),
+    };
+    let reply = send_request(Some(&live.ca_file), &request)?;
+    assert_eq!(reply.status, REDIRECT_STATUS);
     Ok(())
 }
