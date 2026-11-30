@@ -98,6 +98,9 @@ const POOL_SIZE: u32 = 16;
 const STORED_ROWS: u64 = 3;
 
 
+const UNKNOWN_ROWS: u64 = 2;
+
+
 const CORE_CEILING: usize = 41_943_040;
 
 
@@ -639,11 +642,13 @@ async fn the_helpers_are_exact() -> TestResult {
         counts: Counts {
             stored: STORED_ROWS,
             rejected: 1,
+            unknown: UNKNOWN_ROWS,
         },
     };
     let entry = export_entry(&site.state, &identity, "req-1", SENDER, STATUS_OK, &exported);
     assert_eq!(entry.parameters.get("stored").map(String::as_str), Some("3"));
     assert_eq!(entry.parameters.get("rejected").map(String::as_str), Some("1"));
+    assert_eq!(entry.parameters.get("unknown").map(String::as_str), Some("2"));
     assert_eq!(entry.actor.id, SENDER);
     let reply: Reply = audited(&site.runtime, &site.state, &identity, "req-2", SENDER, exported);
     assert_eq!(reply.status, STATUS_OK);

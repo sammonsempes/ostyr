@@ -57,6 +57,9 @@ const NOT_FOUND: &str = "404 Not Found";
 const FORBIDDEN: &str = "403 Forbidden";
 
 
+const VIEW_DENIED: &str = "403 Forbidden\r\nX-ClickHouse-Exception-Code: 497";
+
+
 const MARKER: &str = "METRICPW-marker-7731";
 
 
@@ -279,11 +282,36 @@ fn nothing_stored_is_503_with_retry_after_for_an_unavailable_store_and_500_for_a
     let rejected = go(&rig, &gauges(PAIR), &|| true);
     joined(missing)?;
     assert_eq!(rejected.reply.status, STATUS_INTERNAL);
-    let forbidding = serve(rig.listener.try_clone()?, vec![FORBIDDEN]);
+    let bad_rows = serve(rig.listener.try_clone()?, vec!["400 Bad Request\r\nX-ClickHouse-Exception-Code: 27"]);
     let refused = go(&rig, &gauges(PAIR), &|| true);
-    joined(forbidding)?;
+    joined(bad_rows)?;
     assert_eq!((refused.reply.status, refused.reply.retry_after), (STATUS_INTERNAL, false));
+    assert_eq!(refused.counts.unknown, 0);
     assert!(!String::from_utf8_lossy(&refused.reply.body).contains(MARKER));
+    Ok(())
+}
+
+
+#[test]
+fn a_view_failure_after_the_raw_rows_are_written_is_a_retryable_503_with_the_rows_unknown() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let server = serve(rig.listener.try_clone()?, vec![VIEW_DENIED]);
+    let first = go(&rig, &gauges(PAIR), &|| true);
+    joined(server)?;
+    assert_eq!((first.reply.status, first.reply.retry_after), (STATUS_UNAVAILABLE, true));
+    assert_eq!((first.counts.stored, first.counts.unknown), (0, 1));
+    assert!(!String::from_utf8_lossy(&first.reply.body).contains(MARKER));
+    let plain = serve(rig.listener.try_clone()?, vec![FORBIDDEN]);
+    let second = go(&rig, &gauges(PAIR), &|| true);
+    joined(plain)?;
+    assert_eq!((second.reply.status, second.counts.unknown), (STATUS_UNAVAILABLE, 1));
+    let later = serve(rig.listener.try_clone()?, vec![OK, VIEW_DENIED]);
+    let partial_run = go(&rig, &gauges(PAIR), &|| true);
+    joined(later)?;
+    assert_eq!(
+        (partial_run.reply.status, partial_run.counts.stored, partial_run.counts.unknown),
+        (STATUS_OK, 1, 1)
+    );
     Ok(())
 }
 
