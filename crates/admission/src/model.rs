@@ -1,5 +1,5 @@
 use crate::types::NotifyFn;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -9,6 +9,9 @@ pub const IPV6_HOST_BITS: u32 = 64;
 
 
 pub const MILLI: u64 = 1000;
+
+
+pub const PRUNE_CAP: usize = 64;
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,12 +58,22 @@ pub struct Permit {
 pub struct Bucket {
     pub tokens_milli: u64,
     pub last_millis: u64,
+    pub full_millis: Option<u64>,
+}
+
+
+#[derive(Debug, Default)]
+pub struct BucketState {
+    pub buckets: HashMap<IpAddr, Bucket>,
+    pub by_full: BTreeSet<(u64, IpAddr)>,
+    pub examined: u64,
+    pub settings: Option<(u32, u32)>,
 }
 
 
 #[derive(Debug)]
 pub struct BucketTable {
-    pub buckets: Mutex<HashMap<IpAddr, Bucket>>,
+    pub state: Mutex<BucketState>,
     pub max_keys: usize,
 }
 
