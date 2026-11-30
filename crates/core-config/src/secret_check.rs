@@ -9,6 +9,7 @@ use serde::Deserialize;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use thiserror::Error;
 
 
@@ -46,7 +47,11 @@ pub fn run<Output: Write>(args: &[&str], out: &mut Output, tool: &SopsRun) -> Re
             let text = read_file(&PathBuf::from(settings_file))?;
             let settings: CheckSettings = parse_document(&text, settings_file)?;
             let secret_ref = SecretRef::try_from((*reference).to_owned())?;
-            resolve_secret_with(&secret_ref, &sops_settings(settings.secrets_dir, settings.age_key_file), tool)?;
+            resolve_secret_with(
+                &secret_ref,
+                &sops_settings(settings.secrets_dir, settings.age_key_file, Arc::default()),
+                tool,
+            )?;
             writeln!(out, "ok").map_err(CheckError::from)
         }
         _ => Err(CheckError::Usage),

@@ -41,7 +41,7 @@ pub struct SopsRef {
 }
 
 
-/// Where the files and the age identity are, and the count of resolves in flight; clones share the count.
+/// Where the files and the age identity are, and the count of resolves in flight; clones and snapshots built with the same counter share it.
 #[derive(Debug, Clone)]
 pub struct SopsSettings {
     pub secrets_dir: PathBuf,
@@ -77,6 +77,8 @@ pub enum SopsFailure {
     Decrypt { exit: Option<i32> },
     #[error("a size bound was exceeded")]
     TooLarge,
+    #[error("sops returned an empty value")]
+    Empty,
     #[error("the value is not UTF-8")]
     NotUtf8,
     #[error("too many sops runs are in flight")]
@@ -153,11 +155,12 @@ pub fn parse_reference(reference: &SecretRef) -> Result<SopsRef, SopsError> {
 }
 
 
-pub fn sops_settings(secrets_dir: PathBuf, age_key_file: PathBuf) -> SopsSettings {
+/// A snapshot of the settings; every snapshot of one process gets the same `running` counter, so a reload cannot double the cap.
+pub fn sops_settings(secrets_dir: PathBuf, age_key_file: PathBuf, running: Arc<AtomicUsize>) -> SopsSettings {
     SopsSettings {
         secrets_dir,
         age_key_file,
-        running: Arc::new(AtomicUsize::new(0)),
+        running,
     }
 }
 
