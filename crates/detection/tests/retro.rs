@@ -1141,7 +1141,7 @@ fn an_event_id_with_a_line_separator_a_paragraph_separator_or_a_blank_letter_is_
 }
 
 
-const PROBE_STATUS_PREFIX: &str = "ostyr.exec_probe.";
+const AGENT_ONLY_PREFIXES: [&str; 3] = ["ostyr.", "agent.", "package."];
 
 
 #[test]
@@ -1150,7 +1150,7 @@ fn the_hashed_columns_are_the_schema_columns_without_tenant_tier_and_time() -> T
     let schema: Vec<String> = default_columns()
         .into_iter()
         .map(|column| column.name)
-        .filter(|name| !excluded.contains(&name.as_str()) && !name.starts_with(PROBE_STATUS_PREFIX))
+        .filter(|name| !excluded.contains(&name.as_str()) && !AGENT_ONLY_PREFIXES.iter().any(|prefix| name.starts_with(prefix)))
         .collect();
     let hashed: Vec<String> = HASH_COLUMNS.iter().map(|(name, _)| (*name).to_owned()).collect();
     assert_eq!(hashed, schema);

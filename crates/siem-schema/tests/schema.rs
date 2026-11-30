@@ -25,6 +25,62 @@ const PRE_PROBE_COLUMN_COUNT: usize = 43;
 const CODE_ADDS: &str = "ADD COLUMN `event.code` LowCardinality(String), ADD COLUMN `event.provider` LowCardinality(String)";
 
 
+const AGENT_FIELDS: [(&str, &str); 52] = [
+    ("agent.fim.type", "LowCardinality(String)"),
+    ("agent.fim.path", "String"),
+    ("agent.fim.process", "String"),
+    ("agent.fim.name_match", "UInt64"),
+    ("agent.fim.mount_ambiguous", "UInt64"),
+    ("agent.fim.foreign_mount_ns", "UInt64"),
+    ("agent.fim.dentry_path", "String"),
+    ("agent.fim.existing", "String"),
+    ("agent.fim.created", "String"),
+    ("agent.fim.honeytoken", "UInt64"),
+    ("agent.fim.created_dentry", "String"),
+    ("agent.fim.source", "String"),
+    ("agent.fim.target", "String"),
+    ("agent.fim.source_dentry", "String"),
+    ("agent.fim.target_dentry", "String"),
+    ("agent.fim.policy", "String"),
+    ("agent.fim.function", "String"),
+    ("agent.fim.bytes", "UInt64"),
+    ("agent.capabilities.mode", "LowCardinality(String)"),
+    ("agent.capabilities.missing", "Array(LowCardinality(String))"),
+    ("agent.capabilities.kernel", "LowCardinality(String)"),
+    ("agent.capabilities.btf", "UInt64"),
+    ("agent.capabilities.kprobe_override", "LowCardinality(String)"),
+    ("agent.capabilities.bpf_lsm_config", "LowCardinality(String)"),
+    ("agent.capabilities.bpf_lsm_active", "LowCardinality(String)"),
+    ("agent.capabilities.measured_at", "UInt64"),
+    ("agent.sensor.name", "LowCardinality(String)"),
+    ("agent.sensor.state", "LowCardinality(String)"),
+    ("agent.sensor.reason", "String"),
+    ("agent.sensor.previous", "LowCardinality(String)"),
+    ("agent.sensor.since", "UInt64"),
+    ("agent.sensor.suppressed", "UInt64"),
+    ("package.name", "String"),
+    ("package.architecture", "LowCardinality(String)"),
+    ("package.version", "String"),
+    ("ostyr.update.run_id", "UInt64"),
+    ("ostyr.update.candidate_version", "String"),
+    ("ostyr.update.security", "UInt64"),
+    ("ostyr.update.origin", "String"),
+    ("ostyr.update.advisory", "String"),
+    ("ostyr.update.severity", "LowCardinality(String)"),
+    ("ostyr.update.count", "UInt64"),
+    ("ostyr.update.outcome", "LowCardinality(String)"),
+    ("ostyr.update.exit_code", "Int32"),
+    ("ostyr.update.truncated", "UInt64"),
+    ("ostyr.update.counter_reset", "UInt64"),
+    ("ostyr.update.lists_age_seconds", "UInt64"),
+    ("ostyr.update.skipped.malformed", "UInt64"),
+    ("ostyr.update.skipped.control_characters", "UInt64"),
+    ("ostyr.update.skipped.line_too_long", "UInt64"),
+    ("ostyr.update.skipped.unparsable_version", "UInt64"),
+    ("ostyr.update.skipped.event_too_long", "UInt64"),
+];
+
+
 const PROBE_ADDS: &str = "ADD COLUMN `ostyr.exec_probe.limited` UInt64, ADD COLUMN `ostyr.exec_probe.kernel_dropped` UInt64, ADD COLUMN `ostyr.exec_probe.refused` UInt64, ADD COLUMN `ostyr.exec_probe.spool_full` UInt64, ADD COLUMN `ostyr.exec_probe.bad_time` UInt64, ADD COLUMN `ostyr.exec_probe.counter_unknown` UInt64, ADD COLUMN `ostyr.exec_probe.counter_went_down` UInt64";
 
 
@@ -244,7 +300,7 @@ fn migration_from_the_41_column_list_adds_event_code_and_provider() -> Result<()
     assert_eq!(old.len(), OLD_COLUMN_COUNT);
     assert_eq!(
         render_migration("events", &old, &newer)?,
-        format!("ALTER TABLE `events` {CODE_ADDS}, {PROBE_ADDS}\n")
+        format!("ALTER TABLE `events` {CODE_ADDS}, {PROBE_ADDS}, {}\n", field_adds())
     );
     Ok(())
 }
@@ -255,7 +311,10 @@ fn migration_from_the_43_column_list_adds_the_exec_probe_counts() -> Result<(), 
     let newer = default_columns();
     let old: Vec<Column> = newer.iter().take(PRE_PROBE_COLUMN_COUNT).cloned().collect();
     assert_eq!(old.len(), PRE_PROBE_COLUMN_COUNT);
-    assert_eq!(render_migration("events", &old, &newer)?, format!("ALTER TABLE `events` {PROBE_ADDS}\n"));
+    assert_eq!(
+        render_migration("events", &old, &newer)?,
+        format!("ALTER TABLE `events` {PROBE_ADDS}, {}\n", field_adds())
+    );
     Ok(())
 }
 
@@ -437,5 +496,36 @@ fn lab_cold_fixture_matches_the_renderer() -> Result<(), SchemaError> {
     let sql = render_create_table("events_cold", &default_columns(), &settings)?;
     assert_eq!(COLD_FIXTURE, sql);
     assert!(sql.contains("TO VOLUME 'cold'") && sql.contains("`tenant_tier`"));
+    Ok(())
+}
+
+
+fn field_adds() -> String {
+    AGENT_FIELDS
+        .iter()
+        .map(|(name, sql)| format!("ADD COLUMN `{name}` {sql}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+
+#[test]
+fn agent_fields_have_their_columns() -> Result<(), SchemaError> {
+    let sql = render_create_table("events", &default_columns(), &plain_ttl())?;
+    AGENT_FIELDS
+        .iter()
+        .for_each(|(name, type_sql)| assert!(sql.contains(&format!("    `{name}` {type_sql}")), "missing {name}"));
+    Ok(())
+}
+
+
+#[test]
+fn migration_from_the_50_column_list_adds_the_agent_fields() -> Result<(), SchemaError> {
+    let newer = default_columns();
+    let old: Vec<Column> = newer.iter().take(newer.len() - AGENT_FIELDS.len()).cloned().collect();
+    assert_eq!(
+        render_migration("events", &old, &newer)?,
+        format!("ALTER TABLE `events` {}\n", field_adds())
+    );
     Ok(())
 }

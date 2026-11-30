@@ -49,6 +49,7 @@ pub const ARRAY_FIELDS: &[&str] = &[
     "event.category",
     "event.type",
     "host.ip",
+    "agent.capabilities.missing",
     "process.args",
     "related.ip",
     "related.user",
