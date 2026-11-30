@@ -2,7 +2,7 @@ use crate::capabilities::{announce, read_bounded, SYSTEM_ROOT};
 use crate::cursor::open_state_dir;
 use crate::dispatch::{admin_execute_fn, admin_queue, run_admin_worker, run_with_admin, AdminEnv};
 use crate::error::SourceError;
-use crate::exec_events::{system_offset, ExecSink};
+use crate::exec_events::{now_text, system_offset, ExecSink};
 use crate::exec_probe::{end_on_spool_error, run_exec_controller, spawn_thread, stop_exec_controller, Controller, ProbeEnv, PRODUCTION_PROBE};
 use crate::file_events::own_process;
 use crate::hostmetrics::statvfs_path;
@@ -205,6 +205,7 @@ pub async fn run_linux_with(
         max_events: MAX_UPDATE_EVENTS_PER_RUN,
         limits: default_limits(),
         run: run_update_command,
+        stamp: now_text,
     };
     let updates = async {
         run_updates(&update_settings, &shared, &update_env, max_polls, pause, &monotonic_seconds, &now_seconds)
