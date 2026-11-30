@@ -7,7 +7,7 @@ use crate::oidc::EXTERNAL_PASSWORD_HASH;
 use crate::random::random_array;
 use crate::rbac::{check_roles, requires_mfa, webauthn_required};
 use crate::service::{
-    audit_name, count_failure, denial_error, finish, is_break_glass, login_gate, marked, record, record_denial, refuse_locked, require,
+    audit_name, count_failure, denial_error, finish_marked, is_break_glass, login_gate, marked, record, record_denial, refuse_locked, require,
     resolve_actor, transact, verify_account_password, warn_break_glass, Acting, Context, Denial, LoginRequest, State, ACTION_LOGIN, ANONYMOUS_ACTOR,
 };
 use crate::session::create_session;
@@ -34,6 +34,12 @@ pub const CHALLENGE_MAX: usize = 1024;
 
 
 pub const ANONYMOUS_CHALLENGE_MAX: usize = 256;
+
+
+pub const PASSWORDLESS_SOURCE_MAX: usize = 8;
+
+
+pub const REASON_COUNTER_REGRESSION: &str = "counter_regression";
 
 
 pub const PASSKEY_START_MAX: usize = 20;
@@ -155,6 +161,18 @@ pub fn is_fresh(challenge: &Challenge, now: OffsetDateTime) -> bool {
 }
 
 
+pub fn source_crowded(state: &State, source: Option<&str>) -> bool {
+    source.is_some_and(|folded| {
+        state
+            .challenges
+            .values()
+            .filter(|challenge| matches!(challenge.kind, ChallengeKind::Passwordless(_)) && challenge.source.as_deref() == Some(folded))
+            .count()
+            >= PASSWORDLESS_SOURCE_MAX
+    })
+}
+
+
 pub fn is_crowded(state: &State, (actor, user, reserved): (&str, &str, bool), kind: &ChallengeKind) -> bool {
     let pending = || state.challenges.values();
     let reserved_used = pending().filter(|challenge| challenge.reserved).count();
@@ -202,13 +220,15 @@ pub fn issue_challenge(
     now: OffsetDateTime,
     random: RandomFn,
     (actor, user, reserved): (&str, &str, bool),
-    kind: ChallengeKind,
+    (kind, source): (ChallengeKind, Option<&str>),
 ) -> Result<String, AuthError> {
     state.challenges.retain(|_, challenge| is_fresh(challenge, now));
     if matches!(kind, ChallengeKind::SecondFactor(_)) {
         evict_second_factor(state, user);
     }
-    if is_crowded(state, (actor, user, reserved), &kind) {
+    if source_crowded(state, source) {
+        Err(AuthError::SourceChallengesFull)
+    } else if is_crowded(state, (actor, user, reserved), &kind) {
         Err(AuthError::TooManyChallenges)
     } else {
         let identifier = HEXLOWER.encode(&random_array::<CHALLENGE_ID_BYTES>(random)?);
@@ -220,6 +240,7 @@ pub fn issue_challenge(
                 created_at: now,
                 kind,
                 reserved,
+                source: source.map(str::to_owned),
             },
         );
         Ok(identifier)
@@ -275,7 +296,7 @@ pub fn begin_registration(
         now,
         context.random,
         (actor, username, false),
-        ChallengeKind::Registration(registration),
+        (ChallengeKind::Registration(registration), None),
     )?;
     Ok((identifier, options))
 }
@@ -507,7 +528,13 @@ pub fn second_factor_challenge<Output: Write>(
                 .accounts
                 .get(&request.username)
                 .is_some_and(|account| webauthn_required(context.catalog, &account.roles));
-            let identifier = issue_challenge(working, now, context.random, (&request.username, &request.username, reserved), kind)?;
+            let identifier = issue_challenge(
+                working,
+                now,
+                context.random,
+                (&request.username, &request.username, reserved),
+                (kind, None),
+            )?;
             Ok(Ok((identifier, options)))
         }
     }
@@ -568,16 +595,21 @@ pub fn passkey_login_start<Output: Write>(
                 .map_err(AuthError::from)
                 .and_then(|(options, discoverable)| {
                     let kind = ChallengeKind::Passwordless(discoverable);
-                    issue_challenge(&mut working, now, context.random, (ANONYMOUS_ACTOR, ANONYMOUS_ACTOR, false), kind)
-                        .map(|identifier| (identifier, options))
+                    issue_challenge(
+                        &mut working,
+                        now,
+                        context.random,
+                        (ANONYMOUS_ACTOR, ANONYMOUS_ACTOR, false),
+                        (kind, Some(source)),
+                    )
+                    .map(|identifier| (identifier, options))
                 });
-            let reply = finish(
+            let reply = finish_marked(
                 context,
                 now,
-                ANONYMOUS_ACTOR,
-                ACTION_LOGIN_START,
-                ANONYMOUS_ACTOR,
-                started.map(|value| (value, vec![("source", source.to_owned())])),
+                (ANONYMOUS_ACTOR, ACTION_LOGIN_START, ANONYMOUS_ACTOR),
+                started.map(|value| (value, Vec::new())),
+                &[("source", source.to_owned())],
             )?;
             state.challenges = working.challenges;
             state.attempts = working.attempts;
@@ -638,13 +670,24 @@ pub fn refusal_reason(error: &AuthError) -> &'static str {
         AuthError::ChallengeInvalid => "bad_challenge",
         AuthError::UnknownCredential => "unknown_credential",
         AuthError::ExternalAccount => "external_account",
-        AuthError::CounterRegression => "counter_regression",
+        AuthError::CounterRegression => REASON_COUNTER_REGRESSION,
         _ => "assertion_invalid",
     }
 }
 
 
 /// Every refusal of an assertion is audited with its precise reason and answered as `invalid credentials`.
+pub fn note_regression(state: &mut State, reason: &str) {
+    if reason == REASON_COUNTER_REGRESSION {
+        state.counter_regressions = state.counter_regressions.saturating_add(1);
+        let count = state.counter_regressions;
+        if count.is_power_of_two() {
+            tracing::warn!(count, "passkey counter regression");
+        }
+    }
+}
+
+
 pub fn refuse_assertion<Output: Write>(
     state: &mut State,
     context: &Context<Output>,
@@ -658,6 +701,7 @@ pub fn refuse_assertion<Output: Write>(
     let parameters = marked(vec![("reason", reason.to_owned()), ("source", source.to_owned())], flag);
     record(context, now, &audit_user, ACTION_LOGIN, &audit_user, Outcome::Failure, &parameters)?;
     count_failure(state, context, now, &audit_user, username, source, true)?;
+    note_regression(state, reason);
     Err(AuthError::InvalidCredentials)
 }
 

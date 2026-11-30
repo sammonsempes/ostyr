@@ -86,6 +86,7 @@ pub struct Challenge {
     pub created_at: OffsetDateTime,
     pub kind: ChallengeKind,
     pub reserved: bool,
+    pub source: Option<String>,
 }
 
 

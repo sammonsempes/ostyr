@@ -119,6 +119,7 @@ pub struct State {
     pub attempts: AttemptMap,
     pub credentials: CredentialMap,
     pub challenges: ChallengeMap,
+    pub counter_regressions: u64,
 }
 
 

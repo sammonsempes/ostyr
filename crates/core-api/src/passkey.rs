@@ -152,6 +152,7 @@ pub fn passkey_failure(error: &AuthError) -> ApiError {
     match error {
         AuthError::Locked { .. } => ApiError::TooManyRequests,
         AuthError::TooManyChallenges => ApiError::Busy,
+        AuthError::SourceChallengesFull => ApiError::TooManyRequests,
         AuthError::InvalidCredentials
         | AuthError::ChallengeInvalid
         | AuthError::ChallengeExpired
@@ -174,6 +175,18 @@ pub fn note_pool_full(app: &ApiState) -> u64 {
     if count.is_power_of_two() {
         tracing::dispatcher::with_default(&app.dispatch, || {
             tracing::warn!(count, "passkey challenge pool full");
+        });
+    }
+    count
+}
+
+
+/// Counts a start refused for a full per-source share and warns when the count is a power of two.
+pub fn note_source_full(app: &ApiState) -> u64 {
+    let count = count_refusal(&app.passkey_source_refused);
+    if count.is_power_of_two() {
+        tracing::dispatcher::with_default(&app.dispatch, || {
+            tracing::warn!(count, "passkey challenges per source full");
         });
     }
     count
@@ -206,6 +219,9 @@ pub fn refuse_table_full(app: &ApiState, request_id: &str, source: &str) -> ApiE
 pub fn refused_start(app: &ApiState, error: &AuthError) -> ApiError {
     if matches!(error, AuthError::TooManyChallenges) {
         note_pool_full(app);
+    }
+    if matches!(error, AuthError::SourceChallengesFull) {
+        note_source_full(app);
     }
     passkey_failure(error)
 }
