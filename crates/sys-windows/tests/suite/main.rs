@@ -13,6 +13,9 @@ mod pe;
 mod pe_version;
 #[cfg(windows)]
 mod probes;
+mod process_judge;
+#[cfg(windows)]
+mod process_native;
 #[cfg(windows)]
 mod service_native;
 mod service_plan;
