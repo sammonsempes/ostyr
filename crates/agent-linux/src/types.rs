@@ -190,3 +190,18 @@ pub type SendKillFn = fn(&OwnedFd) -> Result<(), rustix::io::Errno>;
 /// Reads the agent's own `/proc/self/cgroup`.
 #[cfg(target_os = "linux")]
 pub type ReadSelfCgroupFn = fn() -> std::io::Result<Vec<u8>>;
+
+
+/// The wall clock in seconds since the epoch; none when it reads before the epoch.
+#[cfg(target_os = "linux")]
+pub type WallClockFn = Box<dyn Fn() -> Option<u64> + Send + Sync>;
+
+
+/// Runs the one reboot command under the bounded runner.
+#[cfg(target_os = "linux")]
+pub type RebootRunFn = Box<dyn Fn(CommandSpec) -> UpdateFuture + Send + Sync>;
+
+
+/// Reads a file, at most the cap plus one byte.
+#[cfg(target_os = "linux")]
+pub type ReadScheduledFn = fn(&Path, usize) -> std::io::Result<Vec<u8>>;

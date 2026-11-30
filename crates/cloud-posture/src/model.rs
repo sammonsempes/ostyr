@@ -111,6 +111,38 @@ pub enum KubeconfigFault {
     AuthProvider,
     FilePath,
     ProxyUrl,
+    InsecureTls,
+    TlsServerName,
+    BasicAuth,
+    Impersonation,
+}
+
+
+/// Why the checked kubeconfig bytes are not one usable credential; never a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialFault {
+    Shape,
+    Count,
+    Names,
+    Server,
+    CaMissing,
+    CaInvalid,
+    ClientCertificate,
+    ClientKey,
+    ClientPair,
+    Token,
+    AuthForm,
+}
+
+
+/// The class of a transport failure, never the peer's text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportKind {
+    Timeout,
+    Tls,
+    Connect,
+    Io { kind: std::io::ErrorKind },
+    Protocol,
 }
 
 

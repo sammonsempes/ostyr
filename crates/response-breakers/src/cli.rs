@@ -80,6 +80,7 @@ pub fn describe(outcome: &ReloadOutcome) -> String {
         ReloadOutcome::Unchanged => "unchanged".to_owned(),
         ReloadOutcome::Applied { keys } => format!("applied {}", keys.join(",")),
         ReloadOutcome::Refused { reason } => format!("refused {reason}"),
+        ReloadOutcome::Stopping => "stopping".to_owned(),
     }
 }
 

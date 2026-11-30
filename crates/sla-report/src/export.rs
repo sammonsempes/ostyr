@@ -4,7 +4,7 @@ use std::io::Write;
 use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 
-pub const CSV_COLUMNS: usize = 7;
+pub const CSV_COLUMNS: usize = 8;
 
 
 pub const CSV_BUFFER_BYTES: usize = 64;
@@ -18,6 +18,7 @@ pub const CSV_HEADER: [&str; CSV_COLUMNS] = [
     "budget_allowed_seconds",
     "down_seconds",
     "unknown_seconds",
+    "method",
 ];
 
 
@@ -47,6 +48,7 @@ pub fn csv_record(line: &ReportLine) -> [String; CSV_COLUMNS] {
         line.budget_allowed_seconds.to_string(),
         line.down_seconds.to_string(),
         line.unknown_seconds.to_string(),
+        neutralise_cell(&line.method),
     ]
 }
 

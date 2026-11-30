@@ -4,10 +4,11 @@ use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::error::Error;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
-use std::thread::{spawn, JoinHandle};
+use std::thread::{sleep, spawn, JoinHandle};
+use std::time::Duration;
 
 
 pub const SERVER_NAME: &str = "localhost";
@@ -17,6 +18,12 @@ const BLOCK: usize = 65_536;
 
 
 const MAX_BLOCKS: usize = 4096;
+
+
+const MAX_POLLS: usize = 6000;
+
+
+const POLL: Duration = Duration::from_millis(10);
 
 
 const FILLER: u8 = b'7';
@@ -40,7 +47,7 @@ pub struct Reply {
 
 pub struct Seen {
     pub request_line: String,
-    pub authorization: Option<String>,
+    pub credential: Option<String>,
 }
 
 
@@ -91,6 +98,40 @@ fn write_reply<Stream: Write>(stream: &mut Stream, reply: &Reply) -> io::Result<
 }
 
 
+fn header_value(headers: &[String], name: &str) -> Option<String> {
+    headers.iter().find_map(|line| {
+        line.split_once(": ")
+            .filter(|(header, _)| header.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.to_owned())
+    })
+}
+
+
+fn accept_guarded(listener: &TcpListener) -> io::Result<TcpStream> {
+    (0..MAX_POLLS)
+        .find_map(|_| match listener.accept() {
+            Ok((tcp, _peer)) => Some(tcp.set_nonblocking(false).map(|()| tcp)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                sleep(POLL);
+                None
+            }
+            Err(error) => Some(Err(error)),
+        })
+        .unwrap_or_else(|| Err(io::Error::other("no connection arrived: hang guard")))
+}
+
+
+fn drain<Stream: Read>(stream: &mut Stream) -> io::Result<()> {
+    io::copy(stream, &mut io::sink()).map(|_| ()).or_else(|error| {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    })
+}
+
+
 fn serve_one<Stream: Read + Write>(stream: Stream, reply: &Reply) -> io::Result<Seen> {
     let mut reader = BufReader::new(stream);
     let headers = headers_of(&mut reader)?;
@@ -99,13 +140,12 @@ fn serve_one<Stream: Read + Write>(stream: Stream, reply: &Reply) -> io::Result<
         hold.release.recv().map_err(io::Error::other)?;
     }
     write_reply(reader.get_mut(), reply)?;
+    if !reply.endless {
+        drain(reader.get_mut())?;
+    }
     Ok(Seen {
         request_line: headers.first().cloned().ok_or_else(|| io::Error::other("no request line"))?,
-        authorization: headers.iter().find_map(|line| {
-            line.split_once(": ")
-                .filter(|(name, _)| name.eq_ignore_ascii_case("authorization"))
-                .map(|(_, value)| value.to_owned())
-        }),
+        credential: header_value(&headers, "authorization").or_else(|| header_value(&headers, "vmware-api-session-id")),
     })
 }
 
@@ -121,12 +161,13 @@ pub fn spawn_stand_in(replies: Vec<Reply>) -> Result<StandIn, Box<dyn Error>> {
             .with_single_cert(vec![cert.der().clone()], key)?,
     );
     let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
     let seen = spawn(move || {
         replies
             .iter()
             .map(|reply| {
-                let (tcp, _peer) = listener.accept()?;
+                let tcp = accept_guarded(&listener)?;
                 serve_one(
                     StreamOwned::new(ServerConnection::new(tls.clone()).map_err(io::Error::other)?, tcp),
                     reply,

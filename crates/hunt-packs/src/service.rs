@@ -89,7 +89,7 @@ pub fn reload_round(engine: &ReloadEngine<HuntSettings>, settings_path: &Path, r
         match outcome {
             ReloadOutcome::Applied { .. } => report.reloads_applied += 1,
             ReloadOutcome::Refused { .. } => report.reloads_refused += 1,
-            ReloadOutcome::Unchanged => (),
+            ReloadOutcome::Unchanged | ReloadOutcome::Stopping => (),
         }
         *refused_digest = if refused && before == after { before } else { None };
     }

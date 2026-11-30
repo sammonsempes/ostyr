@@ -7,6 +7,7 @@ use std::io::{stderr, stdout, Write};
 use std::process::ExitCode;
 use std::time::Duration;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
+use tracing_subscriber::util::SubscriberInitExt;
 
 
 const SHUTDOWN_GRACE_SECONDS: u64 = 5;
@@ -24,7 +25,7 @@ async fn stop_on_interrupt(listener: SharedListener) {
 async fn main() -> std::io::Result<ExitCode> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let (dispatch, log) = reloadable_dispatch(BoxMakeWriter::new(stdout), DEFAULT_LOG_LEVEL);
-    match tracing::dispatcher::set_global_default(dispatch) {
+    match dispatch.try_init() {
         Ok(()) => {
             let listener = new_listener();
             tokio::spawn(stop_on_interrupt(listener.clone()));

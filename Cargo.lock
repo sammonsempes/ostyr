@@ -173,6 +173,7 @@ dependencies = [
  "linux-fim",
  "parking_lot",
  "patch-inventory",
+ "patch-rollout",
  "rcgen",
  "rustix 1.1.6",
  "serde",
@@ -1278,17 +1279,20 @@ version = "0.0.0"
 dependencies = [
  "alerts",
  "axum",
+ "base64 0.22.1",
  "core-api",
  "core-audit",
  "core-auth",
  "core-config",
  "core-pg",
+ "k8s-rbac",
  "libc",
  "net-topology",
  "pg-fake",
  "rcgen",
  "regex",
  "rustix 1.1.6",
+ "rustls",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -1303,7 +1307,9 @@ dependencies = [
  "tracing",
  "tracing-log",
  "tracing-subscriber",
+ "ureq 3.5.1",
  "utoipa",
+ "zeroize",
 ]
 
 [[package]]
@@ -6887,15 +6893,21 @@ dependencies = [
 name = "sla-report"
 version = "0.0.0"
 dependencies = [
+ "core-audit",
  "core-config",
  "core-pg",
  "csv",
+ "metric-alerts",
  "serde",
  "serde_json",
+ "siem-schema",
+ "signal-hook",
+ "synthetic-checks",
  "tempfile",
  "thiserror 2.0.21",
  "time",
  "tracing",
+ "tracing-subscriber",
  "unicode-properties",
 ]
 
@@ -7973,6 +7985,7 @@ dependencies = [
  "core-audit",
  "core-config",
  "core-pg",
+ "data-encoding",
  "log",
  "notify",
  "notify-debouncer-full",

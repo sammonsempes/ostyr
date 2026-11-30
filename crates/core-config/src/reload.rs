@@ -9,6 +9,7 @@ use core_redact::value::redact_text;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use time::OffsetDateTime;
 use tracing::{error, info};
@@ -112,7 +113,7 @@ pub struct ReloadContext {
 }
 
 
-/// Readers go through `current_config`; `gate` serialises reloads.
+/// Readers go through `current_config`; `gate` serialises reloads; `stopping` is set by `begin_stop`.
 pub struct ReloadEngine<Config> {
     pub current: ArcSwap<Config>,
     pub loader: Box<LoaderFn<Config>>,
@@ -121,6 +122,7 @@ pub struct ReloadEngine<Config> {
     pub audit: Box<SharedAuditFn>,
     pub context: ReloadContext,
     pub gate: Mutex<()>,
+    pub stopping: AtomicBool,
 }
 
 
@@ -129,6 +131,7 @@ pub enum ReloadOutcome {
     Unchanged,
     Applied { keys: Vec<String> },
     Refused { reason: String },
+    Stopping,
 }
 
 
@@ -155,6 +158,7 @@ pub fn open_engine<Config>(
         audit,
         context,
         gate: Mutex::new(()),
+        stopping: AtomicBool::new(false),
     })
 }
 
@@ -365,12 +369,23 @@ pub fn refuse<Config>(engine: &ReloadEngine<Config>, refusal: &ReloadRefusal) ->
 }
 
 
-/// The single reload path shared by the file watch, the signal and explicit calls.
+/// Call at the first interrupt: every reload that has not passed the check under the gate returns `Stopping`.
+pub fn begin_stop<Config>(engine: &ReloadEngine<Config>) {
+    engine.stopping.store(true, Ordering::SeqCst);
+}
+
+
+/// The single reload path shared by the file watch, the signal and explicit calls; the stop flag is read under the gate.
 pub fn reload<Config>(engine: &ReloadEngine<Config>) -> ReloadOutcome {
     let _serial = engine.gate.lock().unwrap_or_else(PoisonError::into_inner);
-    match prepare(engine) {
-        Ok(None) => ReloadOutcome::Unchanged,
-        Ok(Some(candidate)) => commit(engine, candidate).unwrap_or_else(|refusal| refuse(engine, &refusal)),
-        Err(refusal) => refuse(engine, &refusal),
+    if engine.stopping.load(Ordering::SeqCst) {
+        info!("reload skipped: stopping");
+        ReloadOutcome::Stopping
+    } else {
+        match prepare(engine) {
+            Ok(None) => ReloadOutcome::Unchanged,
+            Ok(Some(candidate)) => commit(engine, candidate).unwrap_or_else(|refusal| refuse(engine, &refusal)),
+            Err(refusal) => refuse(engine, &refusal),
+        }
     }
 }

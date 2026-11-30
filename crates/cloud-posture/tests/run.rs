@@ -5,12 +5,16 @@ mod fake;
 mod types;
 
 
-use cloud_posture::error::{ParseError, ScanError};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use cloud_posture::access::CheckLimits;
+use cloud_posture::credential::Credential;
+use cloud_posture::error::{AccessFault, ParseError, ScanError};
 use cloud_posture::kubeconfig::MAX_KUBECONFIG_BYTES;
 use cloud_posture::limits::Limits;
 use cloud_posture::model::{Cluster, KubeconfigFault};
 use cloud_posture::run::{
-    cluster_scan, fault_of_errno, kubeconfig_fault, log_removal, open_output, remove_directory, scan_error_of, STDOUT_CAP_BYTES,
+    cluster_scan_with, fault_of_errno, kubeconfig_fault, log_removal, open_output, remove_directory, scan_error_of, STDOUT_CAP_BYTES,
 };
 use core_config::secret_file::SecretFileError;
 use fake::{install_script, scratch};
@@ -29,9 +33,7 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/prowl
 const TENANT: &str = "lab";
 
 
-const KUBE_BODY: &str = "apiVersion: v1\nkind: Config\nclusters:\n- name: default\n  cluster:\n    server: https://127.0.0.1:6443\n    certificate-authority-data: AAAA\n\
-users:\n- name: default\n  user:\n    token: TOKEN-IN-KUBECONFIG\n\
-contexts:\n- name: default\n  context:\n    cluster: default\n    user: default\ncurrent-context: default\n";
+const CA_PEM: &str = include_str!("fixtures/posture-ca.pem");
 
 
 const PATIENT: Duration = Duration::from_secs(120);
@@ -82,7 +84,23 @@ const EUID_FIELD: usize = 2;
 const MARKER_REPEATS: usize = 20;
 
 
+fn pass(_: &Credential, _: &CheckLimits) -> Result<(), AccessFault> {
+    Ok(())
+}
+
+
+fn kube_body(context: &str) -> Result<String, Box<dyn Error>> {
+    let ca = STANDARD.encode(CA_PEM);
+    Ok(format!(
+        "apiVersion: v1\nkind: Config\nclusters:\n- name: default\n  cluster:\n    server: https://127.0.0.1:6443\n    certificate-authority-data: {ca}\n\
+users:\n- name: default\n  user:\n    token: TOKEN-IN-KUBECONFIG\n\
+contexts:\n- name: {context}\n  context:\n    cluster: default\n    user: default\ncurrent-context: {context}\n"
+    ))
+}
+
+
 struct Setup {
+    body: String,
     root: tempfile::TempDir,
     work: PathBuf,
     kubeconfig: PathBuf,
@@ -95,7 +113,8 @@ fn setup(context: &str) -> Result<Setup, Box<dyn Error>> {
     let work = root.path().join("work");
     std::fs::create_dir(&work)?;
     let kubeconfig = root.path().join("kubeconfig");
-    std::fs::write(&kubeconfig, KUBE_BODY)?;
+    let body = kube_body(context)?;
+    std::fs::write(&kubeconfig, &body)?;
     std::fs::set_permissions(&kubeconfig, std::fs::Permissions::from_mode(OWNER_ONLY_MODE))?;
     let cluster = Cluster {
         name: "lab-cluster".to_owned(),
@@ -104,6 +123,7 @@ fn setup(context: &str) -> Result<Setup, Box<dyn Error>> {
         context: context.to_owned(),
     };
     Ok(Setup {
+        body,
         root,
         work,
         kubeconfig,
@@ -118,12 +138,12 @@ fn find_directory(body: &str) -> String {
 
 
 fn scan(setup: &Setup, program: &Path, deadline: Duration) -> Result<cloud_posture::model::Findings, ScanError> {
-    cluster_scan(program, TENANT, &setup.cluster, &setup.work, &Limits::default(), deadline)
+    cluster_scan_with(pass, program, TENANT, &setup.cluster, &setup.work, &Limits::default(), deadline)
 }
 
 
 fn scan_in(setup: &Setup, program: &Path, workdir: &Path) -> Result<cloud_posture::model::Findings, ScanError> {
-    cluster_scan(program, TENANT, &setup.cluster, workdir, &Limits::default(), PATIENT)
+    cluster_scan_with(pass, program, TENANT, &setup.cluster, workdir, &Limits::default(), PATIENT)
 }
 
 
@@ -175,7 +195,7 @@ fn a_good_run_passes_the_fixed_arguments_and_cleans_up() -> TestResult {
             "--ignore-exit-code-3"
         ]
     );
-    assert_eq!(std::fs::read_to_string(format!("{}.kube", record.display()))?, KUBE_BODY);
+    assert_eq!(std::fs::read_to_string(format!("{}.kube", record.display()))?, setup.body);
     assert_eq!(
         std::fs::read_to_string(format!("{}.env", record.display()))?
             .lines()
@@ -328,25 +348,25 @@ fn a_bad_kubeconfig_is_refused_before_any_spawn() -> TestResult {
         kubeconfig_file: PathBuf::from("link"),
         ..setup.cluster.clone()
     };
-    let by_link = cluster_scan(&program, TENANT, &linked, &setup.work, &Limits::default(), PATIENT);
+    let by_link = cluster_scan_with(pass, &program, TENANT, &linked, &setup.work, &Limits::default(), PATIENT);
     assert_eq!(fault(by_link.err()), Some(KubeconfigFault::Symlink));
     let directory = Cluster {
         kubeconfig_file: PathBuf::from("work"),
         ..setup.cluster.clone()
     };
-    let by_directory = cluster_scan(&program, TENANT, &directory, &setup.work, &Limits::default(), PATIENT);
+    let by_directory = cluster_scan_with(pass, &program, TENANT, &directory, &setup.work, &Limits::default(), PATIENT);
     assert_eq!(fault(by_directory.err()), Some(KubeconfigFault::NotRegular));
     let absent = Cluster {
         kubeconfig_file: PathBuf::from("absent"),
         ..setup.cluster.clone()
     };
-    let by_absent = cluster_scan(&program, TENANT, &absent, &setup.work, &Limits::default(), PATIENT);
+    let by_absent = cluster_scan_with(pass, &program, TENANT, &absent, &setup.work, &Limits::default(), PATIENT);
     assert_eq!(fault(by_absent.err()), Some(KubeconfigFault::Unreadable));
     let no_tenant = Cluster {
         tenant_directory: setup.root.path().join("no-tenant-directory"),
         ..setup.cluster.clone()
     };
-    let by_tenant = cluster_scan(&program, TENANT, &no_tenant, &setup.work, &Limits::default(), PATIENT);
+    let by_tenant = cluster_scan_with(pass, &program, TENANT, &no_tenant, &setup.work, &Limits::default(), PATIENT);
     assert_eq!(fault(by_tenant.err()), Some(KubeconfigFault::Unreadable));
     let tenant_link = setup.root.path().join("tenant-link");
     symlink(setup.root.path(), &tenant_link)?;
@@ -354,13 +374,13 @@ fn a_bad_kubeconfig_is_refused_before_any_spawn() -> TestResult {
         tenant_directory: tenant_link,
         ..setup.cluster.clone()
     };
-    let by_linked_tenant = cluster_scan(&program, TENANT, &linked_tenant, &setup.work, &Limits::default(), PATIENT);
+    let by_linked_tenant = cluster_scan_with(pass, &program, TENANT, &linked_tenant, &setup.work, &Limits::default(), PATIENT);
     assert_eq!(fault(by_linked_tenant.err()), Some(KubeconfigFault::Symlink));
     let no_parent = Cluster {
         tenant_directory: PathBuf::from("/"),
         ..setup.cluster.clone()
     };
-    let by_no_parent = cluster_scan(&program, TENANT, &no_parent, &setup.work, &Limits::default(), PATIENT);
+    let by_no_parent = cluster_scan_with(pass, &program, TENANT, &no_parent, &setup.work, &Limits::default(), PATIENT);
     assert_eq!(fault(by_no_parent.err()), Some(KubeconfigFault::Unreadable));
     assert!(!counter.exists());
     Ok(())
@@ -371,7 +391,8 @@ fn a_bad_kubeconfig_is_refused_before_any_spawn() -> TestResult {
 fn a_missing_work_directory_is_a_typed_error() -> TestResult {
     let setup = setup("default")?;
     let program = install_script(setup.root.path(), "prowler", "exit 0")?;
-    let result = cluster_scan(
+    let result = cluster_scan_with(
+        pass,
         &program,
         TENANT,
         &setup.cluster,
@@ -409,7 +430,7 @@ fn a_symlinked_directory_in_the_kubeconfig_path_is_refused() -> TestResult {
         kubeconfig_file: PathBuf::from("d/kube"),
         ..setup.cluster.clone()
     };
-    let result = cluster_scan(&program, TENANT, &cluster, &setup.work, &Limits::default(), PATIENT);
+    let result = cluster_scan_with(pass, &program, TENANT, &cluster, &setup.work, &Limits::default(), PATIENT);
     assert!(matches!(
         result,
         Err(ScanError::Kubeconfig {
@@ -420,7 +441,7 @@ fn a_symlinked_directory_in_the_kubeconfig_path_is_refused() -> TestResult {
         kubeconfig_file: PathBuf::from("../other/kube"),
         ..cluster
     };
-    let escaped = cluster_scan(&program, TENANT, &escape, &setup.work, &Limits::default(), PATIENT);
+    let escaped = cluster_scan_with(pass, &program, TENANT, &escape, &setup.work, &Limits::default(), PATIENT);
     assert!(matches!(
         escaped,
         Err(ScanError::Kubeconfig {
@@ -625,7 +646,7 @@ fn a_rewrite_of_the_file_after_the_check_is_never_read_and_the_copy_is_sealed() 
     );
     let program = install_script(setup.root.path(), "prowler", &body)?;
     scan(&setup, &program, PATIENT)?;
-    assert_eq!(std::fs::read_to_string(format!("{}.kube", record.display()))?, KUBE_BODY);
+    assert_eq!(std::fs::read_to_string(format!("{}.kube", record.display()))?, setup.body);
     assert!(std::fs::read_to_string(format!("{}.link", record.display()))?.contains("memfd:"));
     assert!(!Path::new(&format!("{}.write", record.display())).exists());
     assert_eq!(std::fs::read_to_string(&setup.kubeconfig)?, "users: [evil]\n");
@@ -648,7 +669,7 @@ fn the_child_cannot_write_its_standard_input_and_reads_the_bytes_at_the_start() 
     scan(&setup, &program, PATIENT)?;
     assert!(!Path::new(&format!("{}.write", record.display())).exists());
     assert!(!Path::new(&format!("{}.shrink", record.display())).exists());
-    assert_eq!(std::fs::read_to_string(format!("{}.first", record.display()))?, KUBE_BODY);
-    assert_eq!(std::fs::read_to_string(format!("{}.second", record.display()))?, KUBE_BODY);
+    assert_eq!(std::fs::read_to_string(format!("{}.first", record.display()))?, setup.body);
+    assert_eq!(std::fs::read_to_string(format!("{}.second", record.display()))?, setup.body);
     Ok(())
 }

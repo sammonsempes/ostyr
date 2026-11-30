@@ -32,6 +32,8 @@ pub mod model;
 pub mod nft;
 #[cfg(unix)]
 pub mod osquery;
+#[cfg(target_os = "linux")]
+pub mod reboot;
 #[cfg(unix)]
 pub mod run;
 #[cfg(unix)]

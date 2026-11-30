@@ -73,6 +73,9 @@ readonly SKIPS=(
     "sys-windows|the_returned_handle_is_the_judged_one_and_blocks_a_writer_while_it_is_held|icacls is missing and C:\\ is user-owned under Wine"
     "sys-windows|a_directory_is_refused_as_a_file|icacls is missing and C:\\ is user-owned under Wine"
     "sys-windows|a_file_held_open_for_writing_is_in_use_and_a_missing_one_is_an_open_failure|icacls is missing and C:\\ is user-owned under Wine"
+    "sys-windows|a_critical_system_process_is_never_killed|Wine runs no csrss.exe and aborts on the unimplemented IsProcessCritical"
+    "sys-windows|a_matching_process_is_killed_and_the_wait_saw_it_end|Wine aborts on the unimplemented kernel32 IsProcessCritical"
+    "sys-windows|the_agent_process_is_refused|Wine aborts on the unimplemented kernel32 IsProcessCritical"
 )
 
 readonly CLIPPY_CRATES=(sys-windows agent-windows agent-channel)

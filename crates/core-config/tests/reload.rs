@@ -8,7 +8,7 @@ use common::types::TestResult;
 use core_audit::error::AuditError;
 use core_audit::model::Outcome;
 use core_config::model::ModuleConfig;
-use core_config::reload::{current_config, layered_loader, module_state, open_engine, reload, ReloadOutcome, Subscriber};
+use core_config::reload::{begin_stop, current_config, layered_loader, module_state, open_engine, reload, ReloadOutcome, Subscriber};
 use core_config::types::SharedAuditFn;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -283,5 +283,21 @@ fn a_fifo_swapped_in_for_a_live_reload_is_refused_and_the_old_value_kept() -> Te
     );
     assert_eq!(retention(&engine).as_deref(), Some("30d"));
     assert_eq!(entries(&recorded)?.len(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_reload_after_begin_stop_is_skipped_and_audits_nothing() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("module.yaml");
+    replace_file(&path, &module_text("30d"))?;
+    let (audit, recorded) = recording_audit();
+    let engine = engine_for(&path, audit, Vec::new())?;
+    replace_file(&path, &module_text("90d"))?;
+    begin_stop(&engine);
+    assert_eq!(reload(&engine), ReloadOutcome::Stopping);
+    assert_eq!(retention(&engine).as_deref(), Some("30d"));
+    assert!(entries(&recorded)?.is_empty());
     Ok(())
 }

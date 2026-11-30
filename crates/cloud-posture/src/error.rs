@@ -1,7 +1,8 @@
-use crate::model::KubeconfigFault;
+use crate::model::{CredentialFault, KubeconfigFault, TransportKind};
 #[cfg(unix)]
 use core_config::trusted_dir::TrustedDirError;
 use core_pg::error::PgError;
+use k8s_rbac::error::RbacError;
 use thiserror::Error;
 
 
@@ -46,6 +47,10 @@ pub enum DeclarationError {
 pub enum ScanError {
     #[error("the kubeconfig was refused ({fault:?})")]
     Kubeconfig { fault: KubeconfigFault },
+    #[error("the kubeconfig is not one usable credential ({fault:?})")]
+    Credential { fault: CredentialFault },
+    #[error("the credential was refused before the scan: {0}")]
+    Access(#[from] AccessFault),
     #[error("the kubeconfig cannot be sealed: {0}")]
     Seal(#[source] std::io::Error),
     #[error("cannot prepare the work directory: {0}")]
@@ -67,6 +72,26 @@ pub enum ScanError {
     BadDeclaration { index: usize },
     #[error("the output cannot be parsed: {0}")]
     Parse(#[from] ParseError),
+}
+
+
+/// Why the read-only check of a credential gave no pass; fixed text only, never an answer body.
+#[derive(Debug, Error)]
+pub enum AccessFault {
+    #[error("the cluster API cannot be reached ({kind:?})")]
+    Transport { kind: TransportKind },
+    #[error("the cluster API answered status {status}")]
+    Status { status: u16 },
+    #[error("the access check ran past its deadline")]
+    Deadline,
+    #[error("an answer is above the {max} byte limit")]
+    TooLarge { max: u64 },
+    #[error("the check read more than {max} bytes in all")]
+    RunTooLarge { max: u64 },
+    #[error("an answer body could not be read ({kind:?})")]
+    Body { kind: std::io::ErrorKind },
+    #[error("the credential is not read-only: {0}")]
+    Rbac(#[from] RbacError),
 }
 
 

@@ -12,7 +12,7 @@ use std::os::fd::AsRawFd;
 use types::TestResult;
 
 
-const GOOD: &str = "apiVersion: v1\nkind: Config\npreferences: {}\nclusters:\n- name: a\n  cluster:\n    server: https://127.0.0.1:6443\n    certificate-authority-data: AAAA\n    tls-server-name: x\n\
+const GOOD: &str = "apiVersion: v1\nkind: Config\npreferences: {}\nclusters:\n- name: a\n  cluster:\n    server: https://127.0.0.1:6443\n    certificate-authority-data: AAAA\n\
 users:\n- name: a\n  user:\n    client-certificate-data: AAAA\n    client-key-data: AAAA\n    token: MARKER\n\
 contexts:\n- name: a\n  context:\n    cluster: a\n    user: a\n    namespace: n\ncurrent-context: a\n";
 
@@ -78,9 +78,29 @@ fn a_command_a_plugin_and_every_file_path_are_refused_by_name() -> TestResult {
 
 
 #[test]
+fn a_skipped_verification_a_server_name_a_password_and_an_impersonation_are_refused_by_name() -> TestResult {
+    assert_eq!(fault(&with_cluster("insecure-skip-tls-verify: true")), Some(KubeconfigFault::InsecureTls));
+    assert_eq!(
+        fault(&with_cluster("insecure-skip-tls-verify: false")),
+        Some(KubeconfigFault::InsecureTls)
+    );
+    assert_eq!(fault(&with_cluster("tls-server-name: x")), Some(KubeconfigFault::TlsServerName));
+    assert_eq!(fault(&with_user("username: a")), Some(KubeconfigFault::BasicAuth));
+    assert_eq!(fault(&with_user("password: a")), Some(KubeconfigFault::BasicAuth));
+    assert_eq!(fault(&with_user("as: admin")), Some(KubeconfigFault::Impersonation));
+    assert_eq!(fault(&with_user("as-groups: [system:masters]")), Some(KubeconfigFault::Impersonation));
+    assert_eq!(fault(&with_user("as-uid: u1")), Some(KubeconfigFault::Impersonation));
+    assert_eq!(fault(&with_user("as-user-extra: {a: [b]}")), Some(KubeconfigFault::Impersonation));
+    assert_eq!(fault(&with_cluster("tls-server-name:")), None);
+    assert_eq!(fault(&with_user("as:")), None);
+    Ok(())
+}
+
+
+#[test]
 fn an_unknown_key_or_a_wrong_shape_is_refused() -> TestResult {
-    assert_eq!(fault(&with_user("username: a")), Some(KubeconfigFault::Shape));
-    assert_eq!(fault(&with_cluster("insecure-skip-tls-verify: true")), Some(KubeconfigFault::Shape));
+    assert_eq!(fault(&with_user("surprise: a")), Some(KubeconfigFault::Shape));
+    assert_eq!(fault(&with_cluster("surprise: true")), Some(KubeconfigFault::Shape));
     assert_eq!(fault("extensions: []\n"), Some(KubeconfigFault::Shape));
     assert_eq!(fault("preferences:\n  colors: true\n"), Some(KubeconfigFault::Shape));
     assert_eq!(fault("contexts:\n- name: a\n  context:\n    extra: b\n"), Some(KubeconfigFault::Shape));

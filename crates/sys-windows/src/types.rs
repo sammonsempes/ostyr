@@ -621,3 +621,64 @@ pub enum ServiceError {
 
 /// Judges a descriptor read from an opened file: the path shown in a refusal, the descriptor, the trusted principals.
 pub type DescriptorJudge = fn(&std::path::Path, &ParsedDescriptor, &Principals) -> Result<(), DirAclError>;
+
+
+/// The fixed result of a judged kill; the codes are Win32 error codes or wait results, nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KillOutcome {
+    Killed,
+    InvalidPid,
+    ProtectedPid,
+    AgentProcess,
+    WrongPlatformIdentity,
+    NoSuchProcess,
+    AccessDenied,
+    OpenFailed(u32),
+    GoneBefore,
+    WaitFailed(u32),
+    QueryFailed(u32),
+    ProcessChanged,
+    CriticalProcess,
+    CriticalUnknown(u32),
+    ImageUnknown,
+    CriticalImage,
+    ExitedBeforeKill,
+    TerminateFailed(u32),
+    SignalledNotExited,
+}
+
+
+/// The identity a `Kill` command carries: creation time in milliseconds since 1970 and the boot id, which must be the nil UUID on Windows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedProcess {
+    pub start_millis: u64,
+    pub boot_id: String,
+}
+
+
+/// What one open handle says about a process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub creation_millis: u64,
+    pub image: Option<String>,
+}
+
+
+/// One snapshot row; `parent_pid` and `name` come from the snapshot and are untrusted, the other fields are `None` when the process could not be opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessEntry {
+    pub pid: u32,
+    pub parent_pid: u32,
+    pub name: String,
+    pub creation_millis: Option<u64>,
+    pub image: Option<String>,
+}
+
+
+/// At most `MAX_PROCESSES` rows; `omitted` counts the cut rows and `unreadable` the rows kept without a handle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessList {
+    pub entries: Vec<ProcessEntry>,
+    pub omitted: usize,
+    pub unreadable: usize,
+}
