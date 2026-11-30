@@ -59,6 +59,12 @@ const NOT_FOUND: &str = "404 Not Found";
 const FORBIDDEN: &str = "403 Forbidden";
 
 
+const FORBIDDEN_CREDENTIALS: &str = "403 Forbidden\r\nX-ClickHouse-Exception-Code: 516";
+
+
+const FORBIDDEN_GRANT: &str = "403 Forbidden\r\nX-ClickHouse-Exception-Code: 497";
+
+
 const SPAN_COUNT: u8 = 6;
 
 
@@ -293,6 +299,33 @@ fn a_sender_removed_before_the_first_batch_is_401_and_nothing_is_sent() -> TestR
     let reply = exchange(&quick, &spans(PAIR), &Sampling::default(), &|| false);
     assert_eq!(reply.status, STATUS_UNAUTHORIZED);
     assert!(untouched(&rig.listener)?);
+    Ok(())
+}
+
+
+#[test]
+fn a_403_with_code_516_or_497_counts_the_failed_batch_as_outcome_unknown() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let quick = TracesSettings {
+        timeout_ms: SHORT_TIMEOUT_MS,
+        ..rig.settings.clone()
+    };
+    let unknown_after = |answer: &'static str| -> Result<usize, Box<dyn std::error::Error>> {
+        let server = serve(rig.listener.try_clone()?, vec![answer]);
+        let report = run_insert_with(
+            &quick,
+            &spans(PAIR),
+            "acme",
+            &context(&Sampling::default(), &SpanBudget::default()),
+            &|| Duration::ZERO,
+            &|| true,
+        )?;
+        joined(server)?;
+        Ok(report.unknown_rows)
+    };
+    assert_eq!(unknown_after(FORBIDDEN_CREDENTIALS)?, 1);
+    assert_eq!(unknown_after(FORBIDDEN_GRANT)?, 1);
+    assert_eq!(unknown_after(FORBIDDEN)?, 0);
     Ok(())
 }
 

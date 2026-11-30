@@ -13,7 +13,7 @@ use metrics_ingest::receive::{
     class_of, error_reply, error_text, receive_export, run_insert_with, Exported, ReceiveError, STATUS_BAD_REQUEST, STATUS_INTERNAL, STATUS_OK,
     STATUS_TOO_LARGE, STATUS_UNAUTHORIZED, STATUS_UNAVAILABLE,
 };
-use metrics_ingest::send::SendError;
+use metrics_ingest::send::{failure_of, failure_reason, SendError, CREDENTIALS_CODE, GRANT_CODE};
 use metrics_ingest::settings::{load_settings, MetricsSettings, SettingsError};
 use opentelemetry_proto::tonic::collector::metrics::v1::{ExportMetricsServiceRequest, ExportMetricsServiceResponse};
 use opentelemetry_proto::tonic::metrics::v1::{
@@ -57,6 +57,12 @@ const NOT_FOUND: &str = "404 Not Found";
 const FORBIDDEN: &str = "403 Forbidden";
 
 
+const VIEW_DENIED: &str = "403 Forbidden\r\nX-ClickHouse-Exception-Code: 497";
+
+
+const BAD_PASSWORD: &str = "403 Forbidden\r\nX-ClickHouse-Exception-Code: 516";
+
+
 const MARKER: &str = "METRICPW-marker-7731";
 
 
@@ -70,6 +76,9 @@ const PAIR: u8 = 2;
 
 
 const THREE: u8 = 3;
+
+
+const UNSENT_PAIR: u64 = 2;
 
 
 const SIX: u8 = 6;
@@ -270,7 +279,7 @@ fn nothing_stored_is_503_with_retry_after_for_an_unavailable_store_and_500_for_a
     let first = go(&rig, &gauges(PAIR), &|| true);
     joined(down)?;
     assert_eq!((first.reply.status, first.reply.retry_after), (STATUS_UNAVAILABLE, true));
-    assert_eq!((first.counts.stored, first.counts.rejected), (0, 0));
+    assert_eq!((first.counts.stored, first.counts.rejected, first.counts.unknown), (0, 1, 1));
     let timing_out = serve(rig.listener.try_clone()?, vec![GATEWAY_TIMEOUT]);
     let slow = go(&rig, &gauges(PAIR), &|| true);
     joined(timing_out)?;
@@ -279,11 +288,100 @@ fn nothing_stored_is_503_with_retry_after_for_an_unavailable_store_and_500_for_a
     let rejected = go(&rig, &gauges(PAIR), &|| true);
     joined(missing)?;
     assert_eq!(rejected.reply.status, STATUS_INTERNAL);
-    let forbidding = serve(rig.listener.try_clone()?, vec![FORBIDDEN]);
+    assert_eq!((rejected.counts.stored, rejected.counts.rejected, rejected.counts.unknown), (0, 1, 1));
+    let bad_rows = serve(rig.listener.try_clone()?, vec!["400 Bad Request\r\nX-ClickHouse-Exception-Code: 27"]);
     let refused = go(&rig, &gauges(PAIR), &|| true);
-    joined(forbidding)?;
+    joined(bad_rows)?;
     assert_eq!((refused.reply.status, refused.reply.retry_after), (STATUS_INTERNAL, false));
+    assert_eq!((refused.counts.stored, refused.counts.rejected, refused.counts.unknown), (0, 1, 1));
     assert!(!String::from_utf8_lossy(&refused.reply.body).contains(MARKER));
+    Ok(())
+}
+
+
+#[test]
+fn every_failure_after_the_send_counts_the_attempted_batch_unknown_and_the_unsent_rows_rejected() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let statuses = [
+        "400 Bad Request\r\nX-ClickHouse-Exception-Code: 6",
+        NOT_FOUND,
+        VIEW_DENIED,
+        BAD_PASSWORD,
+        SERVER_ERROR,
+        "400 Bad Request",
+    ];
+    statuses.iter().try_for_each(|status| -> TestResult {
+        let server = serve(rig.listener.try_clone()?, vec![status]);
+        let run = go(&rig, &gauges(THREE), &|| true);
+        joined(server)?;
+        assert_eq!(
+            (run.counts.stored, run.counts.rejected, run.counts.unknown),
+            (0, UNSENT_PAIR, 1),
+            "{status}"
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+
+#[test]
+fn a_view_failure_after_the_raw_rows_are_written_is_a_retryable_503_with_the_rows_unknown() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let server = serve(rig.listener.try_clone()?, vec![VIEW_DENIED]);
+    let first = go(&rig, &gauges(PAIR), &|| true);
+    joined(server)?;
+    assert_eq!((first.reply.status, first.reply.retry_after), (STATUS_UNAVAILABLE, true));
+    assert_eq!((first.counts.stored, first.counts.unknown), (0, 1));
+    assert!(!String::from_utf8_lossy(&first.reply.body).contains(MARKER));
+    let plain = serve(rig.listener.try_clone()?, vec![FORBIDDEN]);
+    let second = go(&rig, &gauges(PAIR), &|| true);
+    joined(plain)?;
+    assert_eq!((second.reply.status, second.counts.unknown), (STATUS_UNAVAILABLE, 1));
+    let later = serve(rig.listener.try_clone()?, vec![OK, VIEW_DENIED]);
+    let partial_run = go(&rig, &gauges(PAIR), &|| true);
+    joined(later)?;
+    assert_eq!(
+        (partial_run.reply.status, partial_run.counts.stored, partial_run.counts.unknown),
+        (STATUS_OK, 1, 1)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_credential_is_a_retryable_503_with_the_rows_unknown() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let server = serve(rig.listener.try_clone()?, vec![BAD_PASSWORD]);
+    let refused = go(&rig, &gauges(PAIR), &|| true);
+    joined(server)?;
+    assert_eq!((refused.reply.status, refused.reply.retry_after), (STATUS_UNAVAILABLE, true));
+    assert_eq!((refused.counts.stored, refused.counts.unknown), (0, 1));
+    assert_eq!(
+        failure_of(InsertClass::Unauthorized, Some(CREDENTIALS_CODE)).to_string(),
+        "batch refused: the server refused the credentials, or a credentialed source behind a view"
+    );
+    assert_eq!(failure_reason(&SendError::Grant), Some("the server denied a grant"));
+    assert_eq!(
+        failure_reason(&SendError::Credentials),
+        Some("the server refused the credentials, or a credentialed source behind a view")
+    );
+    assert_eq!(failure_reason(&SendError::Settings(SettingsError::User)), None);
+    assert!(matches!(failure_of(InsertClass::Unauthorized, Some(GRANT_CODE)), SendError::Grant));
+    assert!(matches!(
+        failure_of(InsertClass::Unauthorized, Some(1)),
+        SendError::Failed(InsertClass::Unauthorized)
+    ));
+    assert!(matches!(
+        failure_of(InsertClass::Unauthorized, None),
+        SendError::Failed(InsertClass::Unauthorized)
+    ));
+    assert!(matches!(
+        failure_of(InsertClass::Rejected, Some(CREDENTIALS_CODE)),
+        SendError::Failed(InsertClass::Rejected)
+    ));
+    assert_eq!(class_of(&SendError::Credentials), Some(InsertClass::Unauthorized));
+    assert_eq!(class_of(&SendError::Grant), Some(InsertClass::Unauthorized));
     Ok(())
 }
 
