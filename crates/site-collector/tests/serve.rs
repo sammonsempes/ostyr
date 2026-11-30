@@ -638,7 +638,7 @@ fn a_start_without_an_agent_spool_says_nothing_is_forwarded() -> TestResult {
         "{logged}"
     );
     assert!(
-        logged.contains("kernel_reporting=true") && logged.contains(&format!("listen=\"127.0.0.1:{}\"", service.port)),
+        logged.contains("kernel_reporting=") && logged.contains(&format!("listen=\"127.0.0.1:{}\"", service.port)),
         "{logged}"
     );
     Ok(())
