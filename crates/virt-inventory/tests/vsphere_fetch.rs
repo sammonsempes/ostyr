@@ -18,7 +18,8 @@ use std::time::{Duration, Instant};
 use tempfile::{tempdir, TempDir};
 use tracing::dispatcher::Dispatch;
 use types::TestResult;
-use virt_inventory::error::{FetchError, ParseError, ReadOnlyError};
+use ureq::Agent;
+use virt_inventory::error::{FetchError, ParseError, ReadOnlyError, VsphereReadOnlyError};
 use virt_inventory::fetch::{build_agent_for, send, Call};
 use virt_inventory::inventory::{inventory_cluster, inventory_items, inventory_skipped, inventory_tenant, Inventory};
 use virt_inventory::limits::Limits;
@@ -27,7 +28,7 @@ use virt_inventory::service::fetch_reason;
 use virt_inventory::types::CheckFn;
 use virt_inventory::vsphere_fetch::{
     basic_header, check_username, fetch_vsphere_inventory, fetch_with_check, load_vsphere_settings, login, logout, merge_parsed, parse_session_id,
-    read_inventory, run_vsphere_fetch, run_with_check, validate_vsphere_settings, Session, VsphereSettings, MAX_SESSION_BODY_BYTES,
+    read_inventory, run_vsphere_fetch, run_with_check, validate_vsphere_settings, VsphereSettings, MAX_SESSION_BODY_BYTES,
 };
 
 
@@ -76,6 +77,9 @@ const MIDDLE_ID: usize = 200;
 const OVER_VM_CAP: usize = 4_001;
 
 
+const TWO: usize = 2;
+
+
 const THREE: usize = 3;
 
 
@@ -98,6 +102,21 @@ const VMS: &[u8] = br#"[{"vm":"vm-1","name":"web","power_state":"POWERED_ON","cp
 
 
 const HOSTS: &[u8] = br#"[{"host":"host-9","name":"esx1","connection_state":"CONNECTED","power_state":"POWERED_ON","tenant":"other"}]"#;
+
+
+const SERVICE_CONTENT: &[u8] = include_bytes!("fixtures/vi-service-content.json");
+
+
+const VI_ID: &str = "vi-0f1e2d3c.4b5a_6978-8796";
+
+
+const SERVICE_LINE: &str = "GET /sdk/vim25/8.0.1.0/ServiceInstance/ServiceInstance/content HTTP/1.1";
+
+
+const VI_LOGIN_LINE: &str = "POST /sdk/vim25/8.0.1.0/SessionManager/SessionManager/Login HTTP/1.1";
+
+
+const VI_LOGOUT_LINE: &str = "POST /sdk/vim25/8.0.1.0/SessionManager/SessionManager/Logout HTTP/1.1";
 
 
 const LOGIN_LINE: &str = "POST /api/session HTTP/1.1";
@@ -195,13 +214,26 @@ fn lines(seen: &[Seen]) -> Vec<&str> {
 }
 
 
-fn accept_all(_session: &Session) -> Result<(), FetchError> {
+fn accept_all(_agent: &Agent, _settings: &VsphereSettings, _password: &[u8], _deadline: Instant) -> Result<(), FetchError> {
     Ok(())
 }
 
 
-fn refuse_all(_session: &Session) -> Result<(), FetchError> {
+fn refuse_all(_agent: &Agent, _settings: &VsphereSettings, _password: &[u8], _deadline: Instant) -> Result<(), FetchError> {
     Err(FetchError::WritableCredential(ReadOnlyError::NoRights))
+}
+
+
+fn vi_login_reply() -> Reply {
+    Reply {
+        extra: "vmware-api-session-id: vi-0f1e2d3c.4b5a_6978-8796\r\n",
+        ..reply(OK, b"{\"_typeName\":\"UserSession\"}")
+    }
+}
+
+
+fn vi_replies() -> Vec<Reply> {
+    vec![reply(OK, SERVICE_CONTENT), vi_login_reply(), reply(NO_CONTENT, b"")]
 }
 
 
@@ -236,6 +268,10 @@ fn the_full_run_follows_the_documented_order() -> TestResult {
     assert_eq!(lines(&seen), vec![LOGIN_LINE, VM_LINE, HOST_LINE, LOGOUT_LINE]);
     assert_eq!(seen.first().and_then(|entry| entry.credential.clone()), Some(basic_of(USER, PASSWORD)));
     assert!(seen.iter().skip(1).all(|entry| entry.credential.as_deref() == Some(SESSION_ID)));
+    assert!(seen.iter().all(|entry| entry.body.is_empty() && !entry.headers.is_empty()));
+    assert!(seen
+        .first()
+        .is_some_and(|entry| entry.headers.iter().any(|line| line == "content-length: 0")));
     assert_eq!(inventory_items(&inventory).len(), THREE);
     assert_eq!(inventory_skipped(&inventory), &Skipped::default());
     Ok(())
@@ -273,22 +309,23 @@ fn no_answer_can_change_the_tenant_or_the_cluster() -> TestResult {
 
 
 #[test]
-fn a_refusing_check_requests_no_list_and_still_logs_out() -> TestResult {
-    let Run { outcome, seen } = run(vec![login_reply(SESSION_ID), reply(NO_CONTENT, b"")], refuse_all)?;
+fn a_refusing_check_sends_nothing_to_the_automation_api() -> TestResult {
+    let Run { outcome, seen } = run(Vec::new(), refuse_all)?;
     assert!(matches!(refusal(outcome)?, FetchError::WritableCredential(ReadOnlyError::NoRights)));
-    assert_eq!(lines(&seen), vec![LOGIN_LINE, LOGOUT_LINE]);
+    assert!(lines(&seen).is_empty());
     Ok(())
 }
 
 
 #[test]
-fn the_shipped_run_has_no_privilege_source_and_returns_no_inventory() -> TestResult {
-    let stand_in = spawn_stand_in(vec![login_reply(SESSION_ID), reply(NO_CONTENT, b"")])?;
+fn the_shipped_run_ends_unavailable_after_the_vi_session_and_never_opens_the_automation_one() -> TestResult {
+    let stand_in = spawn_stand_in(vi_replies())?;
     let rigged = rig(&stand_in)?;
     let error = refusal(run_vsphere_fetch(&rigged.settings))?;
     let seen = stand_in.seen.join().map_err(|_| "stand-in panicked")??;
     assert!(matches!(error, FetchError::PrivilegeCheckUnavailable));
-    assert_eq!(lines(&seen), vec![LOGIN_LINE, LOGOUT_LINE]);
+    assert_eq!(lines(&seen), vec![SERVICE_LINE, VI_LOGIN_LINE, VI_LOGOUT_LINE]);
+    assert_eq!(seen.get(TWO).and_then(|entry| entry.credential.as_deref()), Some(VI_ID));
     Ok(())
 }
 
@@ -452,7 +489,7 @@ fn a_refused_fetch_is_logged_with_its_fixed_text() -> TestResult {
             .with_writer(move || Capture(writer.clone()))
             .finish(),
     );
-    let stand_in = spawn_stand_in(vec![login_reply(SESSION_ID), reply(NO_CONTENT, b"")])?;
+    let stand_in = spawn_stand_in(vi_replies())?;
     let rigged = rig(&stand_in)?;
     let outcome = fetch_vsphere_inventory(&rigged.settings);
     stand_in.seen.join().map_err(|_| "stand-in panicked")??;
@@ -460,7 +497,7 @@ fn a_refused_fetch_is_logged_with_its_fixed_text() -> TestResult {
     assert!(outcome.is_err());
     let logged = String::from_utf8(buffer.lock().map_err(|_| "poisoned")?.clone())?;
     assert!(logged.contains("vsphere fetch refused: no privilege check exists yet"), "{logged}");
-    assert!(!logged.contains(SESSION_ID));
+    assert!(!logged.contains(VI_ID));
     Ok(())
 }
 
@@ -501,8 +538,8 @@ fn a_header_that_cannot_be_built_is_a_fixed_request_error() -> TestResult {
     let call = Call {
         method: ureq::http::Method::GET,
         url: &rigged.settings.api_url,
-        header_name: "x",
-        header_value: "a\nb",
+        headers: &[("x", "a\nb")],
+        body: &[],
         accepted: &[OK],
     };
     assert!(matches!(refusal(send(&agent, &call, Duration::from_secs(1)))?, FetchError::Request));
@@ -540,7 +577,9 @@ fn a_password_with_a_line_break_is_refused_before_any_connection() -> TestResult
 
 #[test]
 fn the_basic_value_is_built_from_printable_ascii_only() -> TestResult {
-    assert_eq!(basic_header(USER, PASSWORD.as_bytes())?.as_str(), basic_of(USER, PASSWORD));
+    let header = basic_header(USER, PASSWORD.as_bytes())?;
+    assert_eq!(header.as_str(), basic_of(USER, PASSWORD));
+    assert_eq!(header.capacity(), header.len());
     let refused: &[&[u8]] = &[b"", b"a\rb", b"a\x00b", b"a\x7fb", b"caf\xc3\xa9", b"\xff"];
     refused.iter().try_for_each(|password| match basic_header(USER, password) {
         Err(FetchError::CredentialShape) => Ok(()),
@@ -699,6 +738,15 @@ fn every_new_refusal_has_a_fixed_audit_category() -> TestResult {
         (FetchError::CredentialShape, "token"),
         (FetchError::SessionShape, "session_shape"),
         (FetchError::PrivilegeCheckUnavailable, "privilege_check"),
+        (FetchError::PrivilegeSourceUnavailable, "privilege_check"),
+        (FetchError::VsphereReadOnly(VsphereReadOnlyError::BadReference), "privilege_check"),
+        (
+            FetchError::Body {
+                kind: std::io::ErrorKind::Other,
+                timeout: true,
+            },
+            "body",
+        ),
         (FetchError::Username, "fetch_settings"),
     ];
     cases.iter().for_each(|(error, category)| assert_eq!(fetch_reason(error), *category));

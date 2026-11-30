@@ -56,12 +56,20 @@ pub fn token_header(token: &[u8]) -> Result<Zeroizing<String>, FetchError> {
 }
 
 
-/// At most `max + 1` bytes are ever buffered; a longer body is refused, never cut.
-pub fn read_body(reader: &mut dyn Read, max: u64) -> Result<Vec<u8>, FetchError> {
-    let mut bytes = Vec::new();
+/// A body read error keeps its `io::ErrorKind` and a timeout flag only: the source may hold peer bytes.
+pub fn body_error(error: &std::io::Error) -> FetchError {
+    let timeout = error
+        .get_ref()
+        .is_some_and(|inner| matches!(inner.downcast_ref::<ureq::Error>(), Some(ureq::Error::Timeout(_))));
+    FetchError::Body { kind: error.kind(), timeout }
+}
+
+
+/// At most `max + 1` bytes are ever buffered, into the given buffer; a longer body is refused, never cut.
+pub fn read_into(reader: &mut dyn Read, max: u64, mut bytes: Zeroizing<Vec<u8>>) -> Result<Zeroizing<Vec<u8>>, FetchError> {
     Read::take(reader, max.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(FetchError::Body)?;
+        .map_err(|error| body_error(&error))?;
     if bytes.len() as u64 > max {
         Err(FetchError::TooLarge { max })
     } else {
@@ -70,12 +78,25 @@ pub fn read_body(reader: &mut dyn Read, max: u64) -> Result<Vec<u8>, FetchError>
 }
 
 
-/// One request: the method, the URL, one header and the statuses that count as success.
+/// At most `max + 1` bytes are ever buffered; a longer body is refused, never cut.
+pub fn read_body(reader: &mut dyn Read, max: u64) -> Result<Vec<u8>, FetchError> {
+    read_into(reader, max, Zeroizing::new(Vec::new())).map(|mut bytes| std::mem::take(&mut *bytes))
+}
+
+
+/// A body that may hold a secret: one zeroized buffer sized for the cap, so no reallocation leaves a copy behind.
+pub fn read_secret_body(reader: &mut dyn Read, max: u64) -> Result<Zeroizing<Vec<u8>>, FetchError> {
+    let capacity = max.saturating_add(1) as usize;
+    read_into(reader, max, Zeroizing::new(Vec::with_capacity(capacity)))
+}
+
+
+/// One request: the method, the URL, its headers, a body (empty for none) and the statuses that count as success.
 pub struct Call<'a> {
     pub method: Method,
     pub url: &'a str,
-    pub header_name: &'a str,
-    pub header_value: &'a str,
+    pub headers: &'a [(&'a str, &'a str)],
+    pub body: &'a [u8],
     pub accepted: &'a [u16],
 }
 
@@ -85,11 +106,13 @@ pub fn send(agent: &Agent, call: &Call, remaining: Duration) -> Result<Response<
     if remaining.is_zero() {
         Err(FetchError::Transport(InsertClass::Timeout))
     } else {
-        let request = Request::builder()
-            .method(call.method.clone())
-            .uri(call.url)
-            .header(call.header_name, call.header_value)
-            .body(())
+        let request = call
+            .headers
+            .iter()
+            .fold(Request::builder().method(call.method.clone()).uri(call.url), |builder, (name, value)| {
+                builder.header(*name, *value)
+            })
+            .body(call.body)
             .map_err(|_| FetchError::Request)?;
         let response = agent
             .run(
@@ -116,13 +139,20 @@ pub fn call_body(agent: &Agent, call: &Call, max: u64, remaining: Duration) -> R
 }
 
 
+/// Like `call_body`, for an answer that holds a secret.
+pub fn call_secret_body(agent: &Agent, call: &Call, max: u64, remaining: Duration) -> Result<Zeroizing<Vec<u8>>, FetchError> {
+    let response = send(agent, call, remaining)?;
+    read_secret_body(&mut response.into_body().into_reader(), max)
+}
+
+
 /// One GET under `remaining`; a spent deadline sends nothing, only status 200 is read, and no body of another status is ever read.
 pub fn get_body(agent: &Agent, url: &str, header: &str, max: u64, remaining: Duration) -> Result<Vec<u8>, FetchError> {
     let call = Call {
         method: Method::GET,
         url,
-        header_name: AUTH_HEADER,
-        header_value: header,
+        headers: &[(AUTH_HEADER, header)],
+        body: &[],
         accepted: &[STATUS_OK],
     };
     call_body(agent, &call, max, remaining)

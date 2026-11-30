@@ -33,9 +33,15 @@ fn good() -> FetchSettings {
 
 
 fn load(text: &str) -> Result<FetchSettings, FetchError> {
-    let directory = tempdir().map_err(FetchError::Body)?;
+    let directory = tempdir().map_err(|error| FetchError::Body {
+        kind: error.kind(),
+        timeout: false,
+    })?;
     let path = directory.path().join("settings.yaml");
-    fs::write(&path, text).map_err(FetchError::Body)?;
+    fs::write(&path, text).map_err(|error| FetchError::Body {
+        kind: error.kind(),
+        timeout: false,
+    })?;
     load_settings(&path)
 }
 

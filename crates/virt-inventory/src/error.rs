@@ -78,7 +78,7 @@ pub enum FetchError {
     #[error("the server answered status {0}")]
     Status(u16),
     #[error("the answer body could not be read")]
-    Body(#[source] std::io::Error),
+    Body { kind: std::io::ErrorKind, timeout: bool },
     #[error("the answer is above the {max} byte limit")]
     TooLarge { max: u64 },
     #[error("the permissions answer is refused: {0}")]
@@ -99,6 +99,20 @@ pub enum FetchError {
     SessionShape,
     #[error("no privilege check exists yet, the credential cannot be proved read-only")]
     PrivilegeCheckUnavailable,
+    #[error("the vCenter has no VI JSON API to read the account's privileges from")]
+    PrivilegeSourceUnavailable,
+    #[error("the account cannot be proved read-only: {0}")]
+    VsphereReadOnly(#[source] VsphereReadOnlyError),
+}
+
+
+/// Every text is fixed: no value of an answer is named.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum VsphereReadOnlyError {
+    #[error("an object reference of the answer is not of the accepted type or shape")]
+    BadReference,
+    #[error("an answer of the VI JSON API is not readable")]
+    UnreadableAnswer,
 }
 
 

@@ -261,6 +261,7 @@ async fn one_round_syncs_the_inventory_audits_under_all_and_sigterm_exits_zero()
     assert!(seen
         .iter()
         .all(|request| request.credential.as_deref().is_some_and(|value| value.starts_with("PVEAPIToken="))));
+    assert!(seen.iter().all(|request| request.body.is_empty() && !request.headers.is_empty()));
     assert_eq!(applies(&round.statements), 1, "{:?}", round.statements);
     let audit = fs::read_to_string(&round.site.audit_file)?;
     assert!(audit.contains("\"tenant\":\"all\""), "{audit}");

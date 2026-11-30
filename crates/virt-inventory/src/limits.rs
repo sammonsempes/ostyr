@@ -19,6 +19,15 @@ pub const DEFAULT_MAX_PRIVILEGES: usize = 128;
 pub const DEFAULT_MAX_GRANTS: usize = 100_000;
 
 
+pub const MAX_SERVICE_CONTENT_BYTES: u64 = 65_536;
+
+
+pub const MAX_LOGIN_BODY_BYTES: u64 = 4_096;
+
+
+pub const MAX_MOID_BYTES: usize = 128;
+
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {

@@ -305,9 +305,11 @@ pub fn fetch_reason(error: &FetchError) -> String {
         FetchError::TokenFile(_) | FetchError::TokenShape | FetchError::PasswordFile(_) | FetchError::CredentialShape => "token".to_owned(),
         FetchError::Request => "transport".to_owned(),
         FetchError::SessionShape => "session_shape".to_owned(),
-        FetchError::PrivilegeCheckUnavailable => "privilege_check".to_owned(),
+        FetchError::PrivilegeCheckUnavailable | FetchError::PrivilegeSourceUnavailable | FetchError::VsphereReadOnly(_) => {
+            "privilege_check".to_owned()
+        }
         FetchError::Username => "fetch_settings".to_owned(),
-        FetchError::Body(_) | FetchError::TooLarge { .. } => "body".to_owned(),
+        FetchError::Body { .. } | FetchError::TooLarge { .. } => "body".to_owned(),
         FetchError::Config(_) | FetchError::Url | FetchError::Timeout | FetchError::MaxBytes | FetchError::Scope(_) | FetchError::Agent(_) => {
             "fetch_settings".to_owned()
         }

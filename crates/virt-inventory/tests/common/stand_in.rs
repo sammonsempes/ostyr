@@ -29,6 +29,9 @@ const POLL: Duration = Duration::from_millis(10);
 const FILLER: u8 = b'7';
 
 
+const MAX_REQUEST_BODY: u64 = 1_048_576;
+
+
 /// The stand-in announces the request on `arrived`, then holds the answer until `release` receives.
 pub struct Hold {
     pub arrived: Sender<()>,
@@ -48,6 +51,8 @@ pub struct Reply {
 pub struct Seen {
     pub request_line: String,
     pub credential: Option<String>,
+    pub headers: Vec<String>,
+    pub body: Vec<u8>,
 }
 
 
@@ -107,6 +112,18 @@ fn header_value(headers: &[String], name: &str) -> Option<String> {
 }
 
 
+fn body_of<Stream: Read + Write>(reader: &mut BufReader<Stream>, headers: &[String]) -> io::Result<Vec<u8>> {
+    let length = header_value(headers, "content-length")
+        .map(|text| text.parse::<u64>())
+        .transpose()
+        .map_err(io::Error::other)?
+        .unwrap_or(0);
+    let mut body = Vec::new();
+    Read::take(reader.by_ref(), length.min(MAX_REQUEST_BODY)).read_to_end(&mut body)?;
+    Ok(body)
+}
+
+
 fn accept_guarded(listener: &TcpListener) -> io::Result<TcpStream> {
     (0..MAX_POLLS)
         .find_map(|_| match listener.accept() {
@@ -135,6 +152,7 @@ fn drain<Stream: Read>(stream: &mut Stream) -> io::Result<()> {
 fn serve_one<Stream: Read + Write>(stream: Stream, reply: &Reply) -> io::Result<Seen> {
     let mut reader = BufReader::new(stream);
     let headers = headers_of(&mut reader)?;
+    let body = body_of(&mut reader, &headers)?;
     if let Some(hold) = &reply.hold {
         hold.arrived.send(()).map_err(io::Error::other)?;
         hold.release.recv().map_err(io::Error::other)?;
@@ -146,6 +164,8 @@ fn serve_one<Stream: Read + Write>(stream: Stream, reply: &Reply) -> io::Result<
     Ok(Seen {
         request_line: headers.first().cloned().ok_or_else(|| io::Error::other("no request line"))?,
         credential: header_value(&headers, "authorization").or_else(|| header_value(&headers, "vmware-api-session-id")),
+        headers,
+        body,
     })
 }
 
