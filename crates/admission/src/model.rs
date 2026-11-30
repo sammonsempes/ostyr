@@ -11,6 +11,9 @@ pub const IPV6_HOST_BITS: u32 = 64;
 pub const MILLI: u64 = 1000;
 
 
+pub const PRUNE_CAP: usize = 64;
+
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
     Total,
@@ -64,6 +67,7 @@ pub struct BucketState {
     pub buckets: HashMap<IpAddr, Bucket>,
     pub by_full: BTreeSet<(u64, IpAddr)>,
     pub examined: u64,
+    pub settings: Option<(u32, u32)>,
 }
 
 
