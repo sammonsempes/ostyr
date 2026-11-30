@@ -74,7 +74,7 @@ const NON_UTF8_BYTE: u8 = 255;
 const INSECURE_CASES: usize = 2;
 
 
-const REASON_COUNT: usize = 17;
+const REASON_COUNT: usize = 18;
 
 
 const GROUP_COUNT: usize = 2;
@@ -127,6 +127,7 @@ struct Spec {
     token_status: u16,
     with_token_endpoint: bool,
     discoveries: usize,
+    extra: Value,
 }
 
 
@@ -215,6 +216,7 @@ fn spec() -> Spec {
         token_status: oidc_provider::STATUS_OK,
         with_token_endpoint: true,
         discoveries: usize::MAX,
+        extra: Value::Null,
     }
 }
 
@@ -264,7 +266,14 @@ fn token_for(prepared: &Prepared, spec: &Spec) -> Result<String, Box<dyn std::er
         "amr": spec.amr,
         "acr": spec.acr,
     });
-    make_jwt(spec.pem, &claims)
+    let merged = match (claims, &spec.extra) {
+        (Value::Object(mut base), Value::Object(more)) => {
+            base.extend(more.clone());
+            Value::Object(base)
+        }
+        (base, _) => base,
+    };
+    make_jwt(spec.pem, &merged)
 }
 
 
@@ -1100,6 +1109,7 @@ fn claims_and_groups_helpers() -> TestResult {
         OidcDenial::UntrustedAudience,
         OidcDenial::BadAzp,
         OidcDenial::UnknownRole,
+        OidcDenial::WrongOrganisation,
     ]
     .into_iter()
     .map(denial_reason)
@@ -1550,5 +1560,206 @@ fn a_failing_refresh_keeps_the_signature_refusal() -> TestResult {
     let (result, _) = complete_rotating(&fixture, &KeyRefreshGate::default(), &rotation, GOOD_KEY)?;
     assert!(matches!(result, Err(AuthError::InvalidCredentials)));
     assert!(audit_text(&fixture)?.contains("\"reason\":\"bad_signature\""));
+    Ok(())
+}
+
+
+const TENANT_ORGANISATION: &str = "org1";
+
+
+const OTHER_ORGANISATION: &str = "org2";
+
+
+const ZITADEL_TEXT: &str = "issuer: https://idp.example\nclient_id: test-client\nclient_secret: vault://kv/oidc\nredirect_url: https://ostyr.example/callback\nrole_map:\n  soc-analysts: [analyst]\n  soc-admins: [administrator, responder]\nmfa_amr: [pwd, otp]\norganisation_id: org1\n";
+
+
+const OVER_LONG_ORGANISATION: usize = 65;
+
+
+fn zitadel_spec(group: &str, grant_org: &str, owner: Option<&str>, amr: Value) -> Spec {
+    let extra = match owner {
+        Some(organisation) => json!({"urn:zitadel:iam:user:resourceowner:id": organisation}),
+        None => Value::Null,
+    };
+    Spec {
+        groups: json!({group: {grant_org: "example.test"}}),
+        amr,
+        extra,
+        ..spec()
+    }
+}
+
+
+struct ZitadelRun {
+    fixture: Fixture<Vec<u8>>,
+    state: State,
+    result: Result<SecretString, AuthError>,
+}
+
+
+fn zitadel_login(spec: &Spec) -> Result<ZitadelRun, Box<dyn std::error::Error>> {
+    let fixture = fixture_text(Vec::new(), ZITADEL_TEXT)?;
+    let mut state = State::default();
+    let result = login_with(&fixture, &mut state, spec)?;
+    Ok(ZitadelRun { fixture, state, result })
+}
+
+
+fn zitadel_refused(spec: &Spec, reason: &str) -> TestResult {
+    let ZitadelRun { fixture, state, result } = zitadel_login(spec)?;
+    assert!(matches!(result, Err(AuthError::InvalidCredentials)));
+    assert!(state.sessions.is_empty() && state.accounts.is_empty());
+    let text = audit_text(&fixture)?;
+    assert!(text.contains(&format!("\"reason\":\"{reason}\"")), "{text}");
+    assert!(text.contains("\"outcome\":\"denied\""));
+    Ok(())
+}
+
+
+#[test]
+fn zitadel_login_with_tenant_organisation_and_every_amr_is_granted() -> TestResult {
+    let both = [
+        zitadel_spec(ADMIN_GROUP, TENANT_ORGANISATION, Some(TENANT_ORGANISATION), json!(["pwd", "otp"])),
+        zitadel_spec(
+            ANALYST_GROUP,
+            TENANT_ORGANISATION,
+            Some(TENANT_ORGANISATION),
+            json!(["otp", "pwd", "mfa"]),
+        ),
+    ];
+    both.iter().try_for_each(|spec| {
+        let ZitadelRun { state, result, .. } = zitadel_login(spec)?;
+        assert!(result.is_ok());
+        assert_eq!(state.sessions.len(), 1);
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })
+}
+
+
+#[test]
+fn zitadel_login_needs_every_amr_for_every_role() -> TestResult {
+    let missing = [json!(["pwd"]), json!(["otp"]), json!(["mfa"]), json!(["hwk", "mfa"]), Value::Null];
+    missing.into_iter().try_for_each(|amr| {
+        zitadel_refused(
+            &zitadel_spec(ANALYST_GROUP, TENANT_ORGANISATION, Some(TENANT_ORGANISATION), amr.clone()),
+            "mfa_missing",
+        )?;
+        zitadel_refused(
+            &zitadel_spec(ADMIN_GROUP, TENANT_ORGANISATION, Some(TENANT_ORGANISATION), amr),
+            "mfa_missing",
+        )
+    })
+}
+
+
+#[test]
+fn zitadel_login_ignores_the_acr_class() -> TestResult {
+    let spec = Spec {
+        acr: Some("urn:mfa".to_owned()),
+        ..zitadel_spec(ANALYST_GROUP, TENANT_ORGANISATION, Some(TENANT_ORGANISATION), json!(["pwd"]))
+    };
+    zitadel_refused(&spec, "mfa_missing")
+}
+
+
+#[test]
+fn zitadel_login_with_an_emptied_amr_list_is_refused_at_runtime() -> TestResult {
+    let mut fixture = fixture_text(Vec::new(), ZITADEL_TEXT)?;
+    fixture.config.mfa_amr.clear();
+    let mut state = State::default();
+    let spec = zitadel_spec(ANALYST_GROUP, TENANT_ORGANISATION, Some(TENANT_ORGANISATION), json!(["pwd", "otp"]));
+    assert!(matches!(login_with(&fixture, &mut state, &spec)?, Err(AuthError::InvalidCredentials)));
+    assert!(state.sessions.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn another_organisation_granting_administrator_gives_no_role() -> TestResult {
+    let amr = json!(["pwd", "otp"]);
+    zitadel_refused(
+        &zitadel_spec(ADMIN_GROUP, OTHER_ORGANISATION, Some(TENANT_ORGANISATION), amr.clone()),
+        "unmapped",
+    )?;
+    zitadel_refused(
+        &zitadel_spec(ADMIN_GROUP, OTHER_ORGANISATION, Some(OTHER_ORGANISATION), amr.clone()),
+        "wrong_organisation",
+    )?;
+    zitadel_refused(&zitadel_spec(ADMIN_GROUP, TENANT_ORGANISATION, None, amr.clone()), "wrong_organisation")?;
+    zitadel_refused(&zitadel_spec(ADMIN_GROUP, TENANT_ORGANISATION, Some("org10"), amr), "wrong_organisation")
+}
+
+
+#[test]
+fn a_role_array_or_a_scalar_holder_never_counts_on_the_organisation_path() -> TestResult {
+    let extra = json!({"urn:zitadel:iam:user:resourceowner:id": TENANT_ORGANISATION});
+    let shapes = [
+        json!([ADMIN_GROUP]),
+        json!({ADMIN_GROUP: "org1"}),
+        json!({ADMIN_GROUP: [TENANT_ORGANISATION]}),
+        json!("x"),
+    ];
+    shapes.into_iter().try_for_each(|groups| {
+        let spec = Spec {
+            groups,
+            amr: json!(["pwd", "otp"]),
+            extra: extra.clone(),
+            ..spec()
+        };
+        zitadel_refused(&spec, "unmapped")
+    })
+}
+
+
+#[test]
+fn losing_the_tenant_organisation_strips_the_existing_account() -> TestResult {
+    let fixture = fixture_text(Vec::new(), ZITADEL_TEXT)?;
+    let mut state = State::default();
+    let amr = json!(["pwd", "otp"]);
+    let inside = zitadel_spec(ADMIN_GROUP, TENANT_ORGANISATION, Some(TENANT_ORGANISATION), amr.clone());
+    assert!(login_with(&fixture, &mut state, &inside)?.is_ok());
+    assert_eq!(state.sessions.len(), 1);
+    let outside = zitadel_spec(ADMIN_GROUP, TENANT_ORGANISATION, Some(OTHER_ORGANISATION), amr);
+    assert!(matches!(login_with(&fixture, &mut state, &outside)?, Err(AuthError::InvalidCredentials)));
+    assert!(state.sessions.is_empty());
+    assert!(state.accounts.values().all(|account| account.roles.is_empty()));
+    Ok(())
+}
+
+
+#[test]
+fn zitadel_policy_is_checked_at_parse() -> TestResult {
+    let catalog = builtin_catalog();
+    let without_amr = ZITADEL_TEXT.replace("mfa_amr: [pwd, otp]\n", "");
+    assert!(matches!(
+        parse_oidc_config(&without_amr, "oidc.yaml", &catalog),
+        Err(AuthError::OidcMfaAmrEmpty)
+    ));
+    let empty_amr = ZITADEL_TEXT.replace("[pwd, otp]", "[]");
+    assert!(matches!(
+        parse_oidc_config(&empty_amr, "oidc.yaml", &catalog),
+        Err(AuthError::OidcMfaAmrEmpty)
+    ));
+    let long = "a".repeat(OVER_LONG_ORGANISATION);
+    ["''", "org_1", "'org 1'", "'-x'", long.as_str()].into_iter().try_for_each(|bad| {
+        let text = ZITADEL_TEXT.replace("organisation_id: org1", &format!("organisation_id: {bad}"));
+        assert!(
+            matches!(parse_oidc_config(&text, "oidc.yaml", &catalog), Err(AuthError::OidcOrganisation)),
+            "{bad}"
+        );
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })?;
+    let numeric = ZITADEL_TEXT.replace("organisation_id: org1", "organisation_id: '2905731'");
+    assert!(parse_oidc_config(&numeric, "oidc.yaml", &catalog)?.organisation_id.is_some());
+    Ok(())
+}
+
+
+#[test]
+fn a_config_without_an_organisation_keeps_the_group_rules() -> TestResult {
+    let plain = fixture_over(Vec::new())?;
+    assert!(plain.config.organisation_id.is_none());
+    let mut state = State::default();
+    assert!(login_with(&plain, &mut state, &spec())?.is_ok());
     Ok(())
 }

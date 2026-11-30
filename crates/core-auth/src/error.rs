@@ -56,6 +56,8 @@ pub enum OidcDenial {
     WebauthnRequired,
     #[error("a mapped role is a break-glass role, which an identity provider never grants")]
     BreakGlassRole,
+    #[error("the user does not belong to the tenant organisation")]
+    WrongOrganisation,
 }
 
 
@@ -92,6 +94,10 @@ pub enum AuthError {
     OidcWebauthnRole(String),
     #[error("OIDC role map names role `{0}`, which is break-glass")]
     OidcBreakGlassRole(String),
+    #[error("OIDC organisation id must be 1 to 64 ASCII alphanumeric characters")]
+    OidcOrganisation,
+    #[error("OIDC mfa_amr must list the required methods when an organisation id is set")]
+    OidcMfaAmrEmpty,
     #[error("OIDC login refused: {0}")]
     Oidc(#[from] OidcDenial),
     #[error("configuration file rejected: {0}")]
