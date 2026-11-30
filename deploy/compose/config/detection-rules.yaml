@@ -20,3 +20,24 @@ correlation:
   timespan: 5m
   condition:
     gte: 1
+---
+title: Whoami run
+id: whoami-run
+level: high
+logsource:
+  category: process_creation
+detection:
+  selection:
+    ProcessName: whoami
+  condition: selection
+---
+title: Whoami run seen
+id: whoami-run-seen
+level: high
+correlation:
+  type: event_count
+  rules:
+    - whoami-run
+  timespan: 5m
+  condition:
+    gte: 1
