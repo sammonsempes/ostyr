@@ -1,7 +1,9 @@
 use crate::error::{CapabilityError, SourceError};
+use crate::exec_events::now_text;
 use crate::spool::append_locked;
 use crate::types::ReadFn;
 use crate::types::SpoolLock;
+use core_audit::ecs::ECS_VERSION;
 use flate2::read::GzDecoder;
 use serde_json::json;
 use std::fmt::{self, Display, Formatter};
@@ -277,11 +279,13 @@ pub fn effective_mode(capabilities: &Capabilities) -> Mode {
 
 
 /// The agent-channel event spooled at start (kind `agent.capabilities`).
-pub fn capabilities_event(capabilities: &Capabilities, mode: &Mode, measured_at: u64) -> String {
+pub fn capabilities_event(capabilities: &Capabilities, mode: &Mode, measured_at: u64, timestamp: &str) -> String {
     let kernel = capabilities
         .kernel
         .map_or_else(|| "unknown".to_string(), |version| format!("{}.{}", version.major, version.minor));
     json!({
+        "@timestamp": timestamp,
+        "ecs": {"version": ECS_VERSION},
         "event": {"kind": "agent.capabilities"},
         "agent": {"capabilities": {
             "mode": mode.to_string(),
@@ -305,6 +309,6 @@ pub fn announce(root: &Path, spool: &Path, lock: &SpoolLock, read: ReadFn, measu
     let missing = missing_names(&mode);
     let mode_name = mode.to_string();
     tracing::info!(mode = %mode_name, missing = ?missing, "effective mode");
-    append_locked(lock, once(Ok(capabilities_event(&capabilities, &mode, measured_at))), spool)?;
+    append_locked(lock, once(Ok(capabilities_event(&capabilities, &mode, measured_at, &now_text()))), spool)?;
     Ok(mode)
 }

@@ -59,6 +59,12 @@ const EXPORT_BYTES: u64 = 3;
 const FLAPS: u64 = 400;
 
 
+const STAMP: &str = "2026-11-30T00:00:00Z";
+
+
+const ENVELOPE_LIMIT: usize = 1_048_576;
+
+
 const NINE: u64 = 9;
 
 
@@ -345,12 +351,17 @@ fn a_sensor_flapping_every_tick_keeps_events_and_restarts_bounded() -> TestResul
 
 #[test]
 fn the_event_line_names_sensor_state_previous_and_since() -> TestResult {
-    let line = sensor_event_line(&SensorEvent {
-        state: SensorState::Stopped,
-        previous: SensorState::Running,
-        since: NINE,
-        suppressed: 0,
-    });
+    let line = sensor_event_line(
+        &SensorEvent {
+            state: SensorState::Stopped,
+            previous: SensorState::Running,
+            since: NINE,
+            suppressed: 0,
+        },
+        STAMP,
+    );
+    assert!(siem_ingest::parse::check_message(line.as_bytes(), ENVELOPE_LIMIT).is_ok());
+    assert!(siem_ingest::parse::check_message(line.replace("@timestamp", "at").as_bytes(), ENVELOPE_LIMIT).is_err());
     let value: serde_json::Value = serde_json::from_str(&line)?;
     assert_eq!(value.pointer("/event/kind").and_then(|kind| kind.as_str()), Some("agent.sensor"));
     assert_eq!(value.pointer("/agent/sensor/name").and_then(|name| name.as_str()), Some("tetragon"));
@@ -814,7 +825,10 @@ async fn credentials_off_is_spooled_once_at_start_only_when_the_setting_is_not_t
     fs::write(&env.credentials_file, "true")?;
     check_credentials(&env).await?;
     assert_eq!(lines(&env.spool)?.len(), 1);
-    assert!(credentials_event_line("disabled").contains("disabled"));
+    let credentials = credentials_event_line("disabled", STAMP);
+    assert!(credentials.contains("disabled"));
+    assert!(siem_ingest::parse::check_message(credentials.as_bytes(), ENVELOPE_LIMIT).is_ok());
+    assert!(siem_ingest::parse::check_message(credentials_event_line("disabled", "").as_bytes(), ENVELOPE_LIMIT).is_err());
     let blocked = SensorEnv {
         spool: dir.path().to_path_buf(),
         credentials_file: dir.path().join("absent"),

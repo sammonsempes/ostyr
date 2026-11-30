@@ -33,6 +33,12 @@ const APT_LISTING: &[u8] = include_bytes!("../../../patch-inventory/tests/fixtur
 const DNF_UPDATEINFO: &[u8] = include_bytes!("../../../patch-inventory/tests/fixtures/dnf-updateinfo.txt");
 
 
+const STAMP: &str = "2026-11-30T00:00:00Z";
+
+
+const ENVELOPE_LIMIT: usize = 1_048_576;
+
+
 const DNF_CHECK: &[u8] = include_bytes!("../../../patch-inventory/tests/fixtures/dnf-check-update.txt");
 
 
@@ -738,7 +744,7 @@ fn an_event_has_only_the_fields_it_knows() -> TestResult {
         advisory_id: None,
         severity: None,
     };
-    let bare_line: Value = serde_json::from_str(&event_line(RUN_ID, &bare))?;
+    let bare_line: Value = serde_json::from_str(&event_line(RUN_ID, &bare, STAMP))?;
     assert!(at(&bare_line, "/package/version").is_none());
     assert!(at(&bare_line, "/ostyr/update/origin").is_none());
     assert!(at(&bare_line, "/ostyr/update/severity").is_none());
@@ -749,7 +755,7 @@ fn an_event_has_only_the_fields_it_knows() -> TestResult {
         severity: Some("important".to_owned()),
         ..bare
     };
-    let full_line: Value = serde_json::from_str(&event_line(RUN_ID, &full))?;
+    let full_line: Value = serde_json::from_str(&event_line(RUN_ID, &full, STAMP))?;
     assert_eq!(at(&full_line, "/package/version"), Some(&Value::from("1")));
     assert_eq!(at(&full_line, "/ostyr/update/severity"), Some(&Value::from("important")));
     let skipped: SkipCounts = [(SkipReason::Malformed, STRING_ROUNDS)].into_iter().collect();
@@ -763,9 +769,13 @@ fn an_event_has_only_the_fields_it_knows() -> TestResult {
         lists_age_seconds: None,
         counter_reset: false,
     };
-    let summary: Value = serde_json::from_str(&summary_line(&facts, &skipped))?;
+    let summary: Value = serde_json::from_str(&summary_line(&facts, &skipped, STAMP))?;
     assert_eq!(at(&summary, "/ostyr/update/skipped/malformed"), Some(&Value::from(STRING_ROUNDS)));
     assert!(at(&summary, "/ostyr/update/skipped/event_too_long").is_none());
+    assert!(siem_ingest::parse::check_message(summary_line(&facts, &skipped, STAMP).as_bytes(), ENVELOPE_LIMIT).is_ok());
+    assert!(siem_ingest::parse::check_message(summary_line(&facts, &skipped, "").as_bytes(), ENVELOPE_LIMIT).is_err());
+    assert!(siem_ingest::parse::check_message(event_line(RUN_ID, &full, STAMP).as_bytes(), ENVELOPE_LIMIT).is_ok());
+    assert!(siem_ingest::parse::check_message(event_line(RUN_ID, &full, "").as_bytes(), ENVELOPE_LIMIT).is_err());
     Ok(())
 }
 

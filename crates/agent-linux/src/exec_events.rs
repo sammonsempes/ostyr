@@ -1,4 +1,4 @@
-use crate::file_events::{final_file_status, FileDelivery, OwnProcess};
+use crate::file_events::{final_file_status, FileDelivery, FileLosses, OwnProcess};
 use crate::spool::append_within;
 use crate::types::{MonotonicFn, OffsetFn, SharedSource, SpoolLock};
 use core_audit::ecs::ECS_VERSION;
@@ -15,6 +15,10 @@ use time::OffsetDateTime;
 
 /// The exec producer may keep at most `max_spool_bytes / EXEC_SPOOL_DIVISOR` pending, so its lines never take the headroom of the other producers.
 pub const EXEC_SPOOL_DIVISOR: u64 = 8;
+
+
+/// The stamp written when the clock cannot be formatted.
+pub const EPOCH_TEXT: &str = "1970-01-01T00:00:00Z";
 
 
 pub const STATUS_INTERVAL_SECONDS: u64 = 60;
@@ -89,6 +93,21 @@ pub fn timestamp_text(offset: i128, monotonic_ns: u64) -> Option<String> {
     OffsetDateTime::from_unix_timestamp_nanos(offset.saturating_add(i128::from(monotonic_ns)))
         .ok()
         .and_then(|time| time.format(&Rfc3339).ok())
+}
+
+
+/// The stamp of a line built now.
+pub fn now_text() -> String {
+    epoch_unless(OffsetDateTime::now_utc().format(&Rfc3339).ok())
+}
+
+
+/// The stamp, or the epoch (logged) when the clock leaves RFC 3339's range.
+pub fn epoch_unless(stamp: Option<String>) -> String {
+    stamp.unwrap_or_else(|| {
+        tracing::error!("the clock cannot be written as RFC 3339");
+        EPOCH_TEXT.to_owned()
+    })
 }
 
 
@@ -248,12 +267,23 @@ pub struct ThreadDelivery {
 
 impl Drop for ThreadDelivery {
     fn drop(&mut self) {
-        final_status(&self.sink, &self.state.losses)
-            .inspect_err(|error| tracing::warn!(%error, "final exec status not written"))
-            .ok();
-        final_file_status(&self.sink, &self.file_state)
-            .inspect_err(|error| tracing::warn!(%error, "final file status not written"))
-            .ok();
+        log_final_status(
+            final_status(&self.sink, &self.state.losses),
+            self.state.losses != Losses::default(),
+            "exec",
+        );
+        let file_pending = self.file_state.losses != FileLosses::default() || self.file_state.own_agent > 0;
+        log_final_status(final_file_status(&self.sink, &self.file_state), file_pending, "file");
+    }
+}
+
+
+/// Logs a final status that failed, or that the bound refused while counts were pending.
+pub fn log_final_status(result: io::Result<bool>, pending: bool, kind: &str) {
+    match result {
+        Err(error) => tracing::warn!(%error, kind, "final status not written"),
+        Ok(false) if pending => tracing::warn!(kind, "final status refused, the counts are lost"),
+        Ok(_) => {}
     }
 }
 

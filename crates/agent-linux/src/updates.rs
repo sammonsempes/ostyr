@@ -1,9 +1,11 @@
 use crate::cursor::{read_counter, set_aside, write_state_text};
 use crate::error::{SensorError, SourceError};
+use crate::exec_events::now_text;
 use crate::model::{CommandSpec, Failure, Manager, SourceSettings, StateDir, SummaryFacts, UpdateEnv, UpdateSettings};
 use crate::spool::{append_locked, append_within};
 use crate::types::{Collected, SharedSource, SharedUpdates};
 use agent_channel::types::{ClockFn, PauseFn};
+use core_audit::ecs::ECS_VERSION;
 use patch_inventory::apt::parse_apt;
 use patch_inventory::dnf::parse_dnf;
 use patch_inventory::error::InventoryError;
@@ -175,7 +177,7 @@ pub fn present(fields: Vec<(&str, Option<Value>)>) -> Map<String, Value> {
 }
 
 
-pub fn event_line(run_id: u64, update: &Update) -> String {
+pub fn event_line(run_id: u64, update: &Update, timestamp: &str) -> String {
     let package = present(vec![
         ("name", Some(json!(update.package))),
         ("architecture", Some(json!(update.architecture))),
@@ -190,6 +192,8 @@ pub fn event_line(run_id: u64, update: &Update) -> String {
         ("severity", update.severity.as_ref().map(|severity| json!(severity))),
     ]);
     json!({
+        "@timestamp": timestamp,
+        "ecs": {"version": ECS_VERSION},
         "event": {"kind": "state", "category": ["package"], "type": ["info"], "dataset": DATASET_UPDATE},
         "package": package,
         "ostyr": {"update": details},
@@ -198,7 +202,7 @@ pub fn event_line(run_id: u64, update: &Update) -> String {
 }
 
 
-pub fn summary_line(facts: &SummaryFacts, skipped: &SkipCounts) -> String {
+pub fn summary_line(facts: &SummaryFacts, skipped: &SkipCounts, timestamp: &str) -> String {
     let mut reasons: Map<String, Value> = skipped
         .iter()
         .map(|(reason, total)| (skip_name(*reason).to_owned(), json!(total)))
@@ -217,6 +221,8 @@ pub fn summary_line(facts: &SummaryFacts, skipped: &SkipCounts) -> String {
         ("lists_age_seconds", facts.lists_age_seconds.map(|age| json!(age))),
     ]);
     json!({
+        "@timestamp": timestamp,
+        "ecs": {"version": ECS_VERSION},
         "event": {"kind": "state", "category": ["package"], "type": ["info"], "dataset": DATASET_SUMMARY},
         "ostyr": {"update": details},
     })
@@ -284,11 +290,12 @@ pub fn append_run(
             },
         ),
     };
+    let stamp = now_text();
     let scanned = updates.len().min(env.max_events);
     let kept: Vec<String> = updates
         .iter()
         .take(scanned)
-        .map(|update| event_line(run_id, update))
+        .map(|update| event_line(run_id, update, &stamp))
         .filter(|line| line.len() <= env.line_limit)
         .collect();
     let facts = SummaryFacts {
@@ -301,7 +308,7 @@ pub fn append_run(
         lists_age_seconds: age,
         counter_reset: reset,
     };
-    let lines: Vec<String> = kept.into_iter().chain(once(summary_line(&facts, &skipped))).collect();
+    let lines: Vec<String> = kept.into_iter().chain(once(summary_line(&facts, &skipped, &stamp))).collect();
     let fitted = append_within(&env.lock, &env.spool, &env.sending, source.max_spool_bytes, &lines)?;
     if !fitted {
         let full = SummaryFacts {
@@ -309,7 +316,7 @@ pub fn append_run(
             count: 0,
             ..facts
         };
-        append_locked(&env.lock, once(Ok(summary_line(&full, &skipped))), &env.spool)?;
+        append_locked(&env.lock, once(Ok(summary_line(&full, &skipped, &stamp))), &env.spool)?;
     }
     Ok(())
 }

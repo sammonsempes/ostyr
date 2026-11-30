@@ -20,6 +20,12 @@ use std::sync::Arc;
 use tempfile::tempdir;
 
 
+const STAMP: &str = "2026-11-30T00:00:00Z";
+
+
+const ENVELOPE_LIMIT: usize = 1_048_576;
+
+
 const TABLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../linux-fim/roles/linux.yaml");
 
 
@@ -414,8 +420,10 @@ fn every_event_kind_has_its_record() -> TestResult {
         ),
     ];
     events.iter().try_for_each(|(event, expected)| -> TestResult {
-        let value: serde_json::Value = serde_json::from_str(&event_line(event))?;
+        let value: serde_json::Value = serde_json::from_str(&event_line(event, STAMP))?;
         assert_eq!(value.pointer("/event/kind").and_then(|kind| kind.as_str()), Some("agent.fim"));
+        assert!(siem_ingest::parse::check_message(event_line(event, STAMP).as_bytes(), ENVELOPE_LIMIT).is_ok());
+        assert!(siem_ingest::parse::check_message(event_line(event, "").as_bytes(), ENVELOPE_LIMIT).is_err());
         assert_eq!(value.pointer("/agent/fim/type").and_then(|kind| kind.as_str()), Some(*expected));
         Ok(())
     })?;
