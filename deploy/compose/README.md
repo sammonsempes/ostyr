@@ -2,7 +2,17 @@
 
 One host runs the web interface (`web`, TLS port `9443`) in front of the platform API (`alerts`, `cases`, `cmdb`, `risk`) and its own PostgreSQL 16. The two containers talk over TLS, every secret is a file under `secrets/` (never in Git, never in an environment variable), and state lives in two named volumes: `pgdata` and `state` (accounts, audit log).
 
-## Start
+## Install in one command
+
+On a fresh Ubuntu 24.04 host with Docker, the Docker compose plugin, `curl` and a Rust toolchain for root (`build.sh` builds with `cargo`; a host behind a proxy sets it in root's `~/.cargo/config.toml`), from a clone whose whole path is root-owned (for example `/srv/ostyr`):
+
+```sh
+sudo ./install.sh ostyr.example.org
+```
+
+`install.sh <public-host> [--show-credentials]` runs, as root, restarts itself under `env -i` (fixed `PATH`, `HOME=/root`, `LC_ALL=C`: nothing of the caller's environment survives), then runs, `init.sh`, `build.sh`, `docker compose up -d`, waits (up to 5 minutes) until every service is running (healthy where it has a check) or has completed (`natsinit`, `chschema`) and the API answers `/health` over TLS, then bootstraps the first administrator `admin` with a random passphrase through `ostyr-auth` (the passphrase travels on standard input, never in an argument or an environment variable). It prints the web URL (`https://<public-host>:9443/login`), the CA file to trust (`secrets/ca.crt`) and the file holding the credentials, `secrets/admin-credentials` (root 0600: `user`, `passphrase`, `secret` (the TOTP secret) and `backup` (ten backup codes), no URI). The passphrase and the TOTP secret reach the terminal only with `--show-credentials`. `<public-host>` is a DNS name or an IPv4 address (`-x`, spaces, `;` or a newline are refused before any step). Every failure stops with the step named (`install: step build failed`); fix the cause and rerun, every step is idempotent. A rerun on an installed stack (`secrets/install-done` names its host) changes nothing and says so; another host name is refused. `admin-credentials` holds the passphrase, the TOTP secret and the ten backup codes (lines `user:`, `passphrase:`, `secret` and `backup`; there is no URI). Recovery, by state (`ostyr-auth` has no command to list or remove an account). (1) `admin-credentials` is complete (a `passphrase:` line, a `secret` line and a `backup` line) but `install-done` is missing: the account exists, keep the file (it is the only copy of the passphrase), check that you can sign in with it, write `secrets/install-done` by hand (`host: <public-host>` then `date: <UTC date>`, root 0600) and rerun, which then changes nothing. (2) `admin-credentials` is partial or missing but the account exists (the step stops with `the store already holds accounts`, or the file is partial): the passphrase of that account is lost and cannot be read back. Run `docker compose down -v` in `deploy/compose` (this DELETES the volume `ostyr_state`: every account, its TOTP enrolment and the CLI audit log, and the other volumes of the project: PostgreSQL data, ClickHouse data, NATS streams, every service state), remove `secrets/admin-credentials`, and rerun `install.sh`. Use it only on a stack that holds nothing you need. (3) The step stopped with `did not answer with a secret line then a backup line`: nothing was written; read the tool's output with the command of the step (`docker compose logs platform`), fix the cause and rerun. Any backup of `secrets/` holds the live administrator credential (`admin-credentials`): protect it like the keys.
+
+The same steps by hand:
 
 ```sh
 sudo ./init.sh ostyr.example.org
@@ -85,6 +95,8 @@ docker compose exec postgres psql -U postgres -d postgres -c 'ALTER DATABASE ost
 
 ## Tests
 
+- `tests/install-test.sh` (as root; `mutants` runs the mutated copies): `install.sh` against stub docker, curl, `init.sh` and `build.sh` in a scratch directory under `target/`.
+- `tests/install-proof.sh <public-host>` (as root in the compose directory after `install.sh`, in a lab VM): signs in to the web interface with the printed account, lists the alerts, and scans `docker inspect` for the passphrase and TOTP secret.
 - `tests/issue-agent-test.sh` (as root; `mutants` runs the mutated copies): the bundle, the refusals and the old-stack message of `issue-agent.sh` and `init.sh`, in a scratch directory under `target/`.
 - `tests/static-test.sh`: static checks (compose config when Docker is installed, shellcheck, hardening greps).
 - `tests/compose-lab.sh <task-id>`: the live proof in a booted `ubuntu-single` lab.
