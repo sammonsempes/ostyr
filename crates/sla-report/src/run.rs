@@ -1,9 +1,10 @@
-use crate::error::{RunError, ScheduleError, SlaError};
+use crate::error::{FigureError, RunError, ScheduleError, SlaError};
 use crate::export::{to_csv, to_json};
 use crate::model::{DefinitionRun, Period, Progress, Report, ReportDefinition, ReportFormat, ReportLimits, RunSummary, ServiceInput, WriteOutcome};
 use crate::report::build_report;
 use crate::schedule::{due_periods, format_rfc3339, id_ok, MAX_DUE_PERIODS};
-use crate::types::FiguresFn;
+use crate::types::{FiguresError, FiguresFn};
+use metric_alerts::fetch::FetchError;
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -147,6 +148,28 @@ pub fn run_period(
 }
 
 
+/// Fixed category of a figures failure, never the error text.
+pub fn figures_category(error: &FiguresError) -> &'static str {
+    match error.downcast_ref::<FigureError>() {
+        Some(FigureError::Table(_)) => "table_out_of_retention",
+        Some(FigureError::Fetch(FetchError::ReaderProfileChanged(_))) => "profile_changed",
+        Some(FigureError::Fetch(FetchError::Malformed(_) | FetchError::TooLarge | FetchError::TooManyPoints)) => "malformed_reply",
+        Some(FigureError::Fetch(_)) => "transport",
+        Some(FigureError::Timestamp(_) | FigureError::Sla(_)) => "invalid_figure",
+        None => "unknown",
+    }
+}
+
+
+/// Fixed category of a run failure for the log line.
+pub fn failure_category(error: &RunError) -> &'static str {
+    match error {
+        RunError::Figures(source) => figures_category(source),
+        _ => "run",
+    }
+}
+
+
 pub fn step_period(
     state: DefinitionRun,
     definition: &ReportDefinition,
@@ -167,7 +190,8 @@ pub fn step_period(
                 stopped: false,
             },
             Some(error) => {
-                tracing::warn!(period_start = period.start, "period not written, definition stopped: {error}");
+                let category = failure_category(&error);
+                tracing::warn!(period_start = period.start, category, "period not written, definition stopped: {error}");
                 DefinitionRun {
                     progress: add_progress(total, failed_progress()),
                     stopped: true,

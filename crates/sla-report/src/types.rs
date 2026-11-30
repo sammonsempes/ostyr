@@ -26,3 +26,11 @@ pub type StateMap = std::collections::BTreeMap<String, i64>;
 
 
 pub type FiguresByService = std::collections::BTreeMap<String, std::collections::BTreeMap<String, SlaFigure>>;
+
+
+#[cfg(unix)]
+pub type EarlyStream = core_config::signal::EarlySignals;
+
+
+#[cfg(not(unix))]
+pub type EarlyStream = crate::serve::NoSignals;
