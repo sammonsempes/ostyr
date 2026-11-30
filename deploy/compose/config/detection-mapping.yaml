@@ -6,6 +6,7 @@ categories:
     event_category: process
     fields:
       Image: process.executable
+      ProcessName: process.name
       CommandLine: process.command_line
       ParentImage: process.parent.executable
       ParentCommandLine: process.parent.command_line
