@@ -102,7 +102,8 @@ fn a_symlink_is_refused_whatever_it_points_at() -> TestResult {
 #[test]
 fn a_directory_is_refused_and_a_missing_parent_is_an_io_error() -> TestResult {
     let dir = tempdir()?;
-    assert!(matches!(open_file_log(dir.path()), Err(AuditError::NotRegularFile)));
+    fs::create_dir(dir.path().join("sub"))?;
+    assert!(matches!(open_file_log(&dir.path().join("sub")), Err(AuditError::NotRegularFile)));
     assert!(matches!(
         open_file_log(&dir.path().join("absent").join("audit.log")),
         Err(AuditError::Io(_))
@@ -626,14 +627,13 @@ fn a_name_ending_in_a_directory_form_is_refused_before_any_io() -> TestResult {
 
 
 #[test]
-fn a_symlinked_parent_creates_and_reopens_the_same_file() -> TestResult {
+fn a_symlinked_parent_is_refused_and_nothing_is_created() -> TestResult {
     let dir = tempdir()?;
     fs::create_dir(dir.path().join("real"))?;
     symlink(dir.path().join("real"), dir.path().join("link"))?;
     let path = dir.path().join("link").join("x.log");
-    drop(open_file_log_with(&path, &SYSTEM_OPENER)?);
-    assert!(dir.path().join("real").join("x.log").exists());
-    drop(open_file_log_with(&path, &SYSTEM_OPENER)?);
+    assert!(matches!(create_new(&path, &SYSTEM_OPENER), Err(AuditError::Io(_))));
+    assert!(!dir.path().join("real").join("x.log").exists());
     Ok(())
 }
 

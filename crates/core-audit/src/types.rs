@@ -14,3 +14,7 @@ pub type FactsReader = fn(&std::fs::File) -> std::io::Result<crate::log::HandleF
 
 #[cfg(unix)]
 pub type Reopener = fn(&std::path::Path, rustix::fs::OFlags) -> Result<std::fs::File, crate::error::AuditError>;
+
+
+#[cfg(unix)]
+pub type Walked = fn(&std::path::Path) -> std::io::Result<()>;

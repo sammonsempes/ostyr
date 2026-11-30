@@ -1,9 +1,11 @@
 use crate::canonical::{render_line, restrict_parameters, seal};
 use crate::error::AuditError;
 use crate::model::{NewEntry, Record, GENESIS_HASH};
+#[cfg(unix)]
+use crate::trusted::open_trusted_parent;
 use crate::types::Slot;
 #[cfg(unix)]
-use crate::types::{FactsReader, Reopener};
+use crate::types::{FactsReader, Reopener, Walked};
 use crate::verify::{verify, MAX_RECORD_BYTES};
 #[cfg(unix)]
 use rustix::fs::{fstat, openat, statat, unlinkat, AtFlags, Mode, OFlags};
@@ -167,6 +169,7 @@ pub fn handle_facts(file: &File) -> io::Result<HandleFacts> {
 pub struct Opener {
     pub facts: FactsReader,
     pub reopen: Reopener,
+    pub walked: Walked,
     pub proc_fd_dir: &'static str,
 }
 
@@ -179,6 +182,7 @@ pub const PROC_FD_DIR: &str = "/proc/self/fd";
 pub const SYSTEM_OPENER: Opener = Opener {
     facts: handle_facts,
     reopen: open_with,
+    walked: no_pause,
     proc_fd_dir: PROC_FD_DIR,
 };
 
@@ -227,10 +231,12 @@ pub fn open_with(path: &Path, flags: OFlags) -> Result<File, AuditError> {
 }
 
 
-/// Opens `O_PATH` (no driver `open` runs), judges the anchor by `fstat`, then reopens the regular file through `/proc/self/fd` and judges it again.
+/// Opens `O_PATH` below the held parent (no driver `open` runs), judges the anchor by `fstat`, reopens the file through `/proc/self/fd`, judges again.
 #[cfg(unix)]
-pub fn open_anchored(path: &Path, flags: OFlags, opener: &Opener) -> Result<File, AuditError> {
-    let anchor = open_with(path, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC)?;
+pub fn open_anchored_below(parent: &OwnedFd, leaf: &OsStr, flags: OFlags, opener: &Opener) -> Result<File, AuditError> {
+    let anchor = openat(parent, leaf, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
+        .map(File::from)
+        .map_err(io::Error::from)?;
     let symlink = anchor.metadata()?.file_type().is_symlink();
     if symlink {
         Err(AuditError::SymlinkRefused)
@@ -239,6 +245,23 @@ pub fn open_anchored(path: &Path, flags: OFlags, opener: &Opener) -> Result<File
             .and_then(|judged| reopen_through_proc(&judged, flags, opener))
             .and_then(|reopened| judge_opened(reopened, opener))
     }
+}
+
+
+/// Walks the directories above `path` from `/` (judged on their handles), then lets the test hook run; the returned handle is the only way in.
+#[cfg(unix)]
+pub fn walk_to_parent<'path>(path: &'path Path, opener: &Opener) -> Result<(OwnedFd, &'path OsStr), AuditError> {
+    let leaf = path.file_name().ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let parent = open_trusted_parent(path, rustix::process::geteuid().as_raw())?;
+    (opener.walked)(path)?;
+    Ok((parent, leaf))
+}
+
+
+/// Does nothing: the production hook between the walk and the open.
+#[cfg(unix)]
+pub fn no_pause(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 
@@ -261,7 +284,13 @@ pub fn open_read_checked(path: &Path) -> Result<File, AuditError> {
 
 #[cfg(unix)]
 pub fn open_read_with(path: &Path, opener: &Opener) -> Result<File, AuditError> {
-    open_anchored(path, OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC, opener)
+    let (parent, leaf) = walk_to_parent(path, opener)?;
+    open_anchored_below(
+        &parent,
+        leaf,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        opener,
+    )
 }
 
 
@@ -271,18 +300,11 @@ pub fn open_read_checked(path: &Path) -> Result<File, AuditError> {
 }
 
 
-/// Creates a new file exclusively below a held parent directory, then reopens and judges it like an existing log.
+/// Creates a new file exclusively below the walked parent, then reopens and judges it like an existing log.
 #[cfg(unix)]
 pub fn create_new(path: &Path, opener: &Opener) -> Result<File, AuditError> {
-    refuse_directory_form(path)?;
-    let anchored = Path::new(".").join(path);
-    let (directory, leaf) = anchored
-        .parent()
-        .zip(anchored.file_name())
-        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-    open_with(directory, OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC)
-        .map(OwnedFd::from)
-        .and_then(|parent| create_below(&parent, leaf, opener))
+    let (parent, leaf) = walk_to_parent(path, opener)?;
+    create_below(&parent, leaf, opener)
 }
 
 
@@ -351,23 +373,26 @@ pub fn remove_if_same(parent: &OwnedFd, leaf: &OsStr, created: &File) -> Result<
 
 /// A new log is created only where `/proc` is usable, so a host without it fails the same way on the first and the next start.
 #[cfg(unix)]
-pub fn create_after_proc_check(path: &Path, opener: &Opener) -> Result<File, AuditError> {
+pub fn create_after_proc_check(parent: &OwnedFd, leaf: &OsStr, opener: &Opener) -> Result<File, AuditError> {
     if Path::new(opener.proc_fd_dir).is_dir() {
-        create_new(path, opener)
+        create_below(parent, leaf, opener)
     } else {
         Err(AuditError::ProcUnavailable)
     }
 }
 
 
+/// Walks the directories, then opens or creates the log only through the walked handle.
 #[cfg(unix)]
 pub fn open_checked(path: &Path, opener: &Opener) -> Result<File, AuditError> {
-    match open_anchored(
-        path,
+    let (parent, leaf) = walk_to_parent(path, opener)?;
+    match open_anchored_below(
+        &parent,
+        leaf,
         OFlags::RDWR | OFlags::APPEND | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
         opener,
     ) {
-        Err(AuditError::Io(error)) if error.kind() == io::ErrorKind::NotFound => create_after_proc_check(path, opener),
+        Err(AuditError::Io(error)) if error.kind() == io::ErrorKind::NotFound => create_after_proc_check(&parent, leaf, opener),
         other => other,
     }
 }
