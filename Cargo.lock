@@ -1576,6 +1576,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "core-clickhouse"
+version = "0.0.0"
+dependencies = [
+ "core-config",
+ "log",
+ "socket2",
+ "thiserror 2.0.21",
+ "ureq 3.5.1",
+]
+
+[[package]]
 name = "core-config"
 version = "0.0.0"
 dependencies = [
@@ -6744,6 +6755,7 @@ dependencies = [
  "async-nats",
  "bytes",
  "core-audit",
+ "core-clickhouse",
  "core-config",
  "core-pg",
  "futures-util",
