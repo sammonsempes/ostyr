@@ -414,8 +414,21 @@ fn an_unknown_unproven_or_absent_role_is_refused() -> TestResult {
         VsphereReadOnlyError::UnprovenRole
     );
     assert_eq!(judged(&[object("group-d1", &[])], &[read_only_role()])?, VsphereReadOnlyError::NoRights);
-    assert_eq!(judged(&[], &[read_only_role()])?, VsphereReadOnlyError::NoRights);
     Ok(())
+}
+
+
+#[test]
+fn an_answer_that_leaves_the_root_folder_out_is_refused_before_the_role_list() -> TestResult {
+    let admin_on_root_only_hidden = [object("vm-1", &[ROLE_READ_ONLY]), object("vm-2", &[ROLE_READ_ONLY])];
+    [Vec::new(), admin_on_root_only_hidden.to_vec()]
+        .iter()
+        .try_for_each(|objects| -> TestResult {
+            let Shipped { outcome, seen } = run_with(flow(vec![reply(OK, &page_of(objects, None))]), Limits::default())?;
+            assert_eq!(lines(&seen), expected(&[RETRIEVE_LINE]));
+            assert_eq!(verdict(refusal(outcome)?)?, VsphereReadOnlyError::RootNotAnswered);
+            Ok(())
+        })
 }
 
 
