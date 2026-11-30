@@ -5,10 +5,11 @@ mod types;
 
 
 use core_api::zitadel_login::{
-    auth_request_id, bare_https_origin, check_config, classify, create_session, delete_counted, header_value, is_digits, is_tenant_name,
-    is_visible_text, login_prefix, open_auth_request, read_callback, read_token, verified_since, zitadel_call, zitadel_login, CallLimits,
-    Credentials, Factor, Granted, ZitadelConfig, ZitadelError, ZitadelRuntime, AUTHORIZE_LIMITS, CALLBACK_LIMITS, SESSION_CREATE_LIMITS,
-    SESSION_DELETE_LIMITS, SESSION_LIFETIME_SECONDS, SESSION_READ_LIMITS,
+    auth_request_id, bare_https_origin, check_config, classify, create_session, decoy_check, delete_counted, header_value, is_digits, is_error_id,
+    is_tenant_name, is_visible_text, login_prefix, open_auth_request, read_callback, read_token, session_refusal, verified_since, zitadel_call,
+    zitadel_login, CallLimits, Credentials, Factor, Granted, ZitadelConfig, ZitadelError, ZitadelRuntime, AUTHORIZE_LIMITS, CALLBACK_LIMITS,
+    KNOWN_REFUSAL_IDS, MACHINE_USER_ID, NO_PASSWORD_ID, PASSWORD_WRONG_ID, SECOND_FACTOR_IDS, SESSION_CREATE_LIMITS, SESSION_DELETE_LIMITS,
+    SESSION_LIFETIME_SECONDS, SESSION_READ_LIMITS, USER_INACTIVE_ID,
 };
 use core_auth::error::OidcDenial;
 use core_auth::oidc::{parse_oidc_config, KeyRefreshGate, OidcConfig, OidcContext};
@@ -36,6 +37,9 @@ use types::{TestError, TestResult};
 
 
 const OIDC_TEXT: &str = "issuer: https://idp.example\nclient_id: test-client\nclient_secret: vault://kv/oidc\nredirect_url: https://ostyr.example/auth/oidc/callback\nrole_map:\n  soc-analysts: [analyst]\n";
+
+
+const FOUR: u64 = 4;
 
 
 const STATUS_OK: u16 = 200;
@@ -90,6 +94,9 @@ const ID_MAX: usize = 32;
 
 
 const TEXT_MAX: usize = 8;
+
+
+const GRPC_INVALID: u8 = 3;
 
 
 const TENANT_OVER: usize = 64;
@@ -320,6 +327,7 @@ fn zitadel_config() -> ZitadelConfig {
         tenant: "acme".to_owned(),
         login_domain: None,
         login_client_token_file: "/nonexistent".into(),
+        decoy_user: "decoy".to_owned(),
         ca_file: None,
     }
 }
@@ -334,6 +342,7 @@ fn runtime_with(standin: &Arc<Standin>, token: fn() -> Result<SecretString, Zita
         http: Box::new(move |request, limits| handle(&shared, request, limits)),
         token: Box::new(token),
         delete_failures: Default::default(),
+        unknown_refusals: Default::default(),
         fingerprint: "test".to_owned(),
     }
 }
@@ -558,8 +567,8 @@ fn authorize_failures_are_named_and_stop_the_flow() -> TestResult {
 #[test]
 fn a_failed_check_is_refused_by_status_and_leaves_no_call_beyond_the_session() -> TestResult {
     let cases = [
-        (STATUS_BAD_REQUEST, ZitadelError::Refused),
-        (STATUS_NOT_FOUND, ZitadelError::Refused),
+        (STATUS_BAD_REQUEST, ZitadelError::UnknownUser),
+        (STATUS_NOT_FOUND, ZitadelError::UnknownUser),
         (STATUS_UNAUTHORISED, ZitadelError::ClientRejected),
         (STATUS_FORBIDDEN, ZitadelError::ClientRejected),
         (STATUS_ERROR, ZitadelError::Unavailable),
@@ -582,11 +591,11 @@ fn a_failed_check_is_refused_by_status_and_leaves_no_call_beyond_the_session() -
 #[test]
 fn a_wrong_password_and_an_unknown_user_make_the_same_calls() -> TestResult {
     let wrong = standin();
-    override_with(&wrong, "POST /v2/sessions", STATUS_BAD_REQUEST, "{}");
+    override_with(&wrong, "POST /v2/sessions", STATUS_BAD_REQUEST, &ids_body(&[PASSWORD_WRONG_ID]));
     let unknown = standin();
     override_with(&unknown, "POST /v2/sessions", STATUS_NOT_FOUND, "{}");
-    assert_eq!(failure_of(&runtime(&wrong))?, Some(ZitadelError::Refused));
-    assert_eq!(failure_of(&runtime(&unknown))?, Some(ZitadelError::Refused));
+    assert_eq!(failure_of(&runtime(&wrong))?, Some(ZitadelError::PasswordWrong));
+    assert_eq!(failure_of(&runtime(&unknown))?, Some(ZitadelError::UnknownUser));
     assert_eq!(requests(&wrong), requests(&unknown));
     Ok(())
 }
@@ -985,6 +994,11 @@ fn a_configuration_is_refused_unless_it_matches_the_oidc_issuer() -> TestResult 
     assert!(refused(|_| {}, "not a url").is_some());
     assert!(refused(|config| config.organisation_id = "12x".to_owned(), "https://idp.example").is_some());
     assert!(refused(|config| config.tenant = "-bad".to_owned(), "https://idp.example").is_some());
+    for decoy in ["", "-x", "Decoy", "a@b", "a b"] {
+        let mut config = zitadel_config();
+        config.decoy_user = decoy.to_owned();
+        assert!(check_config(&config, "https://idp.example").is_err(), "{decoy:?}");
+    }
     Ok(())
 }
 
@@ -1284,5 +1298,176 @@ fn a_reply_header_value_with_a_control_byte_is_a_transport_fault() -> TestResult
     assert!(header_value("https://login.example/x").is_ok());
     let error = header_value("a\u{1}b").err().ok_or("accepted")?;
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    Ok(())
+}
+
+
+fn reply_for(status: StatusCode, body: &str) -> Result<HttpResponse, TestError> {
+    Ok(Response::builder().status(status).body(body.as_bytes().to_vec())?)
+}
+
+
+fn ids_body(ids: &[&str]) -> String {
+    json!({"code": GRPC_INVALID, "message": "PEERMARKER", "details": ids.iter().map(|id| json!({"id": id, "message": "PEERMARKER"})).collect::<Vec<Value>>()})
+        .to_string()
+}
+
+
+#[test]
+fn a_refused_session_check_is_named_by_status_and_zitadel_error_id_only() -> TestResult {
+    let cases = [
+        (StatusCode::NOT_FOUND, "{}".to_owned(), ZitadelError::UnknownUser),
+        (StatusCode::NOT_FOUND, "not json".to_owned(), ZitadelError::UnknownUser),
+        (StatusCode::BAD_REQUEST, ids_body(&[USER_INACTIVE_ID]), ZitadelError::UnknownUser),
+        (StatusCode::BAD_REQUEST, ids_body(&[PASSWORD_WRONG_ID]), ZitadelError::PasswordWrong),
+        (
+            StatusCode::BAD_REQUEST,
+            ids_body(&["OTHER-1", PASSWORD_WRONG_ID]),
+            ZitadelError::PasswordWrong,
+        ),
+        (StatusCode::BAD_REQUEST, ids_body(&["OTHER-1"]), ZitadelError::UnknownUser),
+        (StatusCode::BAD_REQUEST, ids_body(&[MACHINE_USER_ID]), ZitadelError::UnknownUser),
+        (StatusCode::BAD_REQUEST, ids_body(&[NO_PASSWORD_ID]), ZitadelError::UnknownUser),
+        (StatusCode::NOT_FOUND, ids_body(&[PASSWORD_WRONG_ID]), ZitadelError::UnknownUser),
+        (StatusCode::BAD_REQUEST, "{}".to_owned(), ZitadelError::UnknownUser),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"details": [{"message": "no id"}]}).to_string(),
+            ZitadelError::UnknownUser,
+        ),
+        (StatusCode::BAD_REQUEST, "not json".to_owned(), ZitadelError::UnknownUser),
+        (StatusCode::BAD_REQUEST, String::new(), ZitadelError::UnknownUser),
+        (StatusCode::TOO_MANY_REQUESTS, ids_body(&[PASSWORD_WRONG_ID]), ZitadelError::Unavailable),
+        (StatusCode::TOO_MANY_REQUESTS, "{}".to_owned(), ZitadelError::Unavailable),
+        (StatusCode::BAD_GATEWAY, "{}".to_owned(), ZitadelError::Unavailable),
+        (StatusCode::MOVED_PERMANENTLY, "{}".to_owned(), ZitadelError::Unavailable),
+        (StatusCode::FORBIDDEN, ids_body(&[PASSWORD_WRONG_ID]), ZitadelError::ClientRejected),
+        (StatusCode::UNAUTHORIZED, ids_body(&[PASSWORD_WRONG_ID]), ZitadelError::ClientRejected),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ids_body(&[PASSWORD_WRONG_ID]),
+            ZitadelError::Unavailable,
+        ),
+        (StatusCode::CONFLICT, ids_body(&[PASSWORD_WRONG_ID]), ZitadelError::UnknownUser),
+    ];
+    let standin = standin();
+    let runtime = runtime(&standin);
+    cases.iter().try_for_each(|(status, body, expected)| -> TestResult {
+        let found = session_refusal(&runtime, &reply_for(*status, body)?);
+        assert_eq!(found, *expected, "{status} {body}");
+        let shown = format!("{found} {found:?}");
+        assert!(!shown.contains("PEERMARKER") && std::error::Error::source(&found).is_none());
+        Ok(())
+    })?;
+    SECOND_FACTOR_IDS.iter().try_for_each(|id| -> TestResult {
+        assert_eq!(
+            session_refusal(&runtime, &reply_for(StatusCode::BAD_REQUEST, &ids_body(&[id]))?),
+            ZitadelError::SecondFactorWrong,
+            "{id}"
+        );
+        assert_eq!(
+            session_refusal(&runtime, &reply_for(StatusCode::NOT_FOUND, &ids_body(&[id]))?),
+            ZitadelError::UnknownUser
+        );
+        Ok(())
+    })
+}
+
+
+#[test]
+fn only_a_decoyed_refusal_with_an_unknown_id_is_counted() -> TestResult {
+    let standin = standin();
+    let runtime = runtime(&standin);
+    let counted = |status: StatusCode, body: &str| -> Result<u64, TestError> {
+        let before = runtime.unknown_refusals.load(Ordering::SeqCst);
+        session_refusal(&runtime, &reply_for(status, body)?);
+        Ok(runtime.unknown_refusals.load(Ordering::SeqCst) - before)
+    };
+    KNOWN_REFUSAL_IDS.iter().try_for_each(|id| -> TestResult {
+        assert_eq!(counted(StatusCode::BAD_REQUEST, &ids_body(&[id]))?, 0, "{id}");
+        assert_eq!(counted(StatusCode::NOT_FOUND, &ids_body(&[id, "OTHER-1"]))?, 0, "{id}");
+        Ok(())
+    })?;
+    assert_eq!(counted(StatusCode::BAD_REQUEST, &ids_body(&[PASSWORD_WRONG_ID]))?, 0);
+    assert_eq!(counted(StatusCode::BAD_REQUEST, &ids_body(&[SECOND_FACTOR_IDS[0]]))?, 0);
+    assert_eq!(counted(StatusCode::TOO_MANY_REQUESTS, "{}")?, 0);
+    assert_eq!(counted(StatusCode::UNAUTHORIZED, "{}")?, 0);
+    assert_eq!(counted(StatusCode::INTERNAL_SERVER_ERROR, "{}")?, 0);
+    assert_eq!(counted(StatusCode::BAD_REQUEST, &ids_body(&["OTHER-1"]))?, 1);
+    assert_eq!(counted(StatusCode::BAD_REQUEST, "not json")?, 1);
+    assert_eq!(counted(StatusCode::NOT_FOUND, &ids_body(&[PASSWORD_WRONG_ID]))?, 1);
+    assert_eq!(counted(StatusCode::BAD_REQUEST, &ids_body(&["bad id with spaces"]))?, 1);
+    assert_eq!(runtime.unknown_refusals.load(Ordering::SeqCst), FOUR);
+    Ok(())
+}
+
+
+#[test]
+fn an_error_id_reaches_a_log_only_in_its_fixed_form() -> TestResult {
+    ["COMMAND-3n77z", "A-b", "ABCDEFGHIJKLMNOP-0123456789abcdef"]
+        .iter()
+        .for_each(|id| assert!(is_error_id(id), "{id}"));
+    [
+        "",
+        "-abc",
+        "abc-def",
+        "ABC-",
+        "ABC",
+        "ABC-d-e",
+        "ABC-d e",
+        "AB1-cd",
+        "ABCDEFGHIJKLMNOPQ-abc",
+        "ABC-0123456789abcdefg",
+        "ABC-\u{e9}",
+    ]
+    .iter()
+    .for_each(|id| assert!(!is_error_id(id), "{id}"));
+    Ok(())
+}
+
+
+#[test]
+fn the_flow_names_the_failed_factor_from_the_session_reply() -> TestResult {
+    let cases = [
+        (ids_body(&[PASSWORD_WRONG_ID]), ZitadelError::PasswordWrong),
+        (ids_body(&[SECOND_FACTOR_IDS[0]]), ZitadelError::SecondFactorWrong),
+    ];
+    cases.iter().try_for_each(|(body, expected)| -> TestResult {
+        let standin = standin();
+        override_with(&standin, "POST /v2/sessions", STATUS_BAD_REQUEST, body);
+        assert_eq!(failure_of(&runtime(&standin))?, Some(*expected));
+        assert_eq!(requests(&standin), ["GET /authorize", "POST /v2/sessions"]);
+        Ok(())
+    })
+}
+
+
+#[test]
+fn the_decoy_check_sends_the_decoy_login_with_the_given_password_and_code_and_deletes_a_session() -> TestResult {
+    let password = SecretString::from(PASSWORD);
+    let code = SecretString::from(TOTP_CODE);
+    let standin = standin();
+    override_with(&standin, "POST /v2/sessions", STATUS_BAD_REQUEST, &ids_body(&[PASSWORD_WRONG_ID]));
+    let outcome = decoy_check(&runtime(&standin), "decoy@acme.example", &credentials(&password, &code));
+    assert_eq!(outcome, ZitadelError::PasswordWrong);
+    let sent = seen_at(&standin, 0)?;
+    assert!(sent.body.contains("decoy@acme.example") && sent.body.contains(PASSWORD) && sent.body.contains(TOTP_CODE));
+    assert!(!sent.body.contains("alice"));
+    assert_eq!(requests(&standin), ["POST /v2/sessions"]);
+    let accepting = crate::standin();
+    let accepted = decoy_check(&runtime(&accepting), "decoy@acme.example", &credentials(&password, &code));
+    assert_eq!(accepted, ZitadelError::Internal);
+    assert_eq!(requests(&accepting), ["POST /v2/sessions", "DELETE /v2/sessions/555"]);
+    let unreachable = crate::standin();
+    override_failure(&unreachable, "POST /v2/sessions");
+    assert_eq!(
+        decoy_check(&runtime(&unreachable), "decoy@acme.example", &credentials(&password, &code)),
+        ZitadelError::Unavailable
+    );
+    let without_token = runtime_with(&crate::standin(), || Err(ZitadelError::TokenFile));
+    assert_eq!(
+        decoy_check(&without_token, "decoy@acme.example", &credentials(&password, &code)),
+        ZitadelError::TokenFile
+    );
     Ok(())
 }

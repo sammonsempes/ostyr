@@ -2,14 +2,17 @@
 
 use crate::middleware::rate_key;
 use crate::model::{ApiError, ApiState, ConnectionGuard, LoginBody, LoginReply, OidcRuntime};
-use crate::oidc::{admit_callback, count_callback_failure, deny, fetch, oidc_context, refusal, settle, store_pending, take_login};
-use crate::routes::TOKEN_TYPE;
+use crate::oidc::{admit_with_room, count_callback_failure, deny, fetch, oidc_context, refusal, settle, store_pending, take_login};
+use crate::routes::{check_room, REASON_LOCKED, TOKEN_TYPE};
 use crate::server::admit_connection;
-use crate::zitadel_login::{open_auth_request, zitadel_login, AuthRequest, Credentials, ZitadelError, ZitadelRuntime};
+use crate::state::{auth_context, auth_inputs, lock_auth};
+use crate::zitadel_login::{decoy_check, open_auth_request, zitadel_login, AuthRequest, Credentials, ZitadelError, ZitadelRuntime, REFUSED_CODE};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use core_audit::model::Outcome;
 use core_auth::error::OidcDenial;
+use core_auth::limiter::{account_key, clear_failures, locked_until, record_failure, source_key, ACCOUNT_MAX_FAILURES};
+use core_auth::service::{log_lockout, State as AuthState, ANONYMOUS_ACTOR};
 use core_auth::session::hash_token;
 use core_auth::types::PendingMap;
 use secrecy::{ExposeSecret, SecretString};
@@ -52,6 +55,21 @@ pub const REASON_RELOADED: &str = "reloaded";
 
 
 pub const REASON_BUSY: &str = "busy";
+
+
+pub const SCOPE_ACCOUNT: &str = "account";
+
+
+/// Appended to the decoy's name for the balance lookup, a user that does not exist.
+pub const BALANCE_SUFFIX: &str = "-none";
+
+
+/// The password sent to the balance lookup: Zitadel answers "unknown user" before it reads it.
+pub const BALANCE_PASSWORD: &str = "balance";
+
+
+/// The failure entries one refused login may add: the account and the account at that source (the source entry is counted apart).
+pub const LOGIN_ENTRIES_NEEDED: usize = 2;
 
 
 /// The two slots of a running flow: the global one (the Zitadel pool) and the per-source one, released together when the flow ends.
@@ -121,7 +139,7 @@ pub fn login_name(zitadel: &ZitadelRuntime, username: &str) -> String {
 /// The audit reason of a provider error, and whether it says the provider (not the user) failed.
 pub fn classify_error(error: ZitadelError) -> (&'static str, bool) {
     match error {
-        ZitadelError::Refused => (REASON_REFUSED, false),
+        ZitadelError::Refused | ZitadelError::UnknownUser | ZitadelError::PasswordWrong | ZitadelError::SecondFactorWrong => (REASON_REFUSED, false),
         ZitadelError::FactorMissing => (REASON_FACTOR_MISSING, false),
         ZitadelError::WrongOrganisation => (REASON_WRONG_ORGANISATION, false),
         _ => (REASON_PROVIDER_UNAVAILABLE, true),
@@ -256,6 +274,121 @@ pub fn discard_pending(runtime: &OidcRuntime, state: &str) {
 }
 
 
+/// The counter of one account at one source: a wrong password counts here and under the source, never under the global account.
+pub fn pair_key(name: &str, source: &str) -> String {
+    format!("{}|{source}", account_key(name))
+}
+
+
+pub fn needed_login_room(auth: &AuthState, source: &str) -> usize {
+    LOGIN_ENTRIES_NEEDED + usize::from(!auth.attempts.contains_key(&source_key(source)))
+}
+
+
+/// Whether the account is locked globally (password right, second factor failed too often) or at this source (too many wrong passwords).
+pub fn account_locked(app: &ApiState, name: &str, source: &str) -> bool {
+    let now = (app.clock)();
+    let auth = lock_auth(app);
+    locked_until(&auth.attempts, &account_key(name), now).is_some() || locked_until(&auth.attempts, &pair_key(name, source), now).is_some()
+}
+
+
+/// One failure under `key`, only while the table has room; a failure that starts a lockout is audited.
+pub fn count_account_failure(app: &ApiState, request_id: &str, source: &str, key: &str) {
+    let now = (app.clock)();
+    let mut auth = lock_auth(app);
+    if check_room(app, &mut auth, source, needed_login_room).is_ok() {
+        let inputs = auth_inputs(app);
+        let context = auth_context(app, request_id, &app.verify, &inputs);
+        record_failure(&mut auth.attempts, key, ACCOUNT_MAX_FAILURES, now)
+            .into_iter()
+            .for_each(|until| {
+                log_lockout(&context, now, ANONYMOUS_ACTOR, (source, SCOPE_ACCOUNT), (until, false))
+                    .inspect_err(|error| tracing::error!(%error, "lockout audit record failed"))
+                    .ok();
+            });
+    }
+}
+
+
+pub fn clear_account_failures(app: &ApiState, name: &str, source: &str) {
+    let mut auth = lock_auth(app);
+    clear_failures(&mut auth.attempts, &account_key(name));
+    clear_failures(&mut auth.attempts, &pair_key(name, source));
+}
+
+
+/// A decoy that did not fail on its password means the deployment lost it: counted, and warned at powers of two.
+pub fn note_decoy(app: &ApiState, observed: ZitadelError) {
+    if observed != ZitadelError::PasswordWrong {
+        let misses = app.zitadel_decoy_misses.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        if misses.is_power_of_two() {
+            tracing::warn!(misses, "zitadel decoy user did not fail on its password");
+        }
+    }
+}
+
+
+/// An unknown or inactive user costs no hash at Zitadel: the same password is checked against the decoy, so the reply takes one hash like any other.
+pub fn after_decoy(app: &ApiState, zitadel: &ZitadelRuntime, credentials: &Credentials) -> ZitadelError {
+    let observed = decoy_check(zitadel, &login_name(zitadel, &zitadel.config.decoy_user), credentials);
+    note_decoy(app, observed);
+    if classify_error(observed).1 {
+        observed
+    } else {
+        ZitadelError::UnknownUser
+    }
+}
+
+
+/// A refusal that ran a password hash gets one cheap lookup of an unknown user, so it takes the time of the decoy path: one lookup and one hash.
+pub fn balance_lookup(zitadel: &ZitadelRuntime) {
+    let absent = login_name(zitadel, &format!("{}{BALANCE_SUFFIX}", zitadel.config.decoy_user));
+    let password = SecretString::from(BALANCE_PASSWORD.to_owned());
+    let code = SecretString::from(REFUSED_CODE.to_owned());
+    let credentials = Credentials {
+        username: &absent,
+        password: &password,
+        code: &code,
+    };
+    let observed = decoy_check(zitadel, &absent, &credentials);
+    tracing::debug!(?observed, "zitadel balance lookup");
+}
+
+
+/// The failure of one check: the decoy for an unknown user, the balance lookup after a hash, the counters by kind (F18), then the reply.
+pub fn failed_check(
+    app: &ApiState,
+    zitadel: &ZitadelRuntime,
+    request_id: &str,
+    (request, name, credentials, locked): (&FlowRequest, &str, &Credentials, bool),
+    error: ZitadelError,
+) -> ApiError {
+    let source = request.source.as_str();
+    let outcome = match error {
+        ZitadelError::UnknownUser => after_decoy(app, zitadel, credentials),
+        ZitadelError::PasswordWrong | ZitadelError::SecondFactorWrong | ZitadelError::Refused => {
+            balance_lookup(zitadel);
+            error
+        }
+        other => other,
+    };
+    match outcome {
+        ZitadelError::UnknownUser | ZitadelError::PasswordWrong | ZitadelError::Refused => {
+            count_account_failure(app, request_id, source, &pair_key(name, source));
+        }
+        ZitadelError::SecondFactorWrong if !locked => count_account_failure(app, request_id, source, &account_key(name)),
+        _ => {}
+    }
+    if locked && !classify_error(outcome).1 {
+        note_provider(app, true);
+        refusal(app, request_id, source, REASON_LOCKED, Outcome::Denied, ApiError::InvalidCredentials)
+    } else {
+        provider_refusal(app, request_id, source, outcome)
+    }
+}
+
+
 pub fn proceed(
     app: &ApiState,
     runtime: &OidcRuntime,
@@ -265,18 +398,33 @@ pub fn proceed(
 ) -> Result<SecretString, ApiError> {
     let source = request.source.as_str();
     let started = (app.clock)();
+    let locked = account_locked(app, name, source);
+    let refused_code = SecretString::from(REFUSED_CODE.to_owned());
     let login = login_name(zitadel, name);
     let credentials = Credentials {
         username: &login,
         password: &request.password,
-        code,
+        code: if locked { &refused_code } else { code },
     };
     let granted = zitadel_login(zitadel, &runtime.config, opened, &credentials, (started, source))
-        .map_err(|error| provider_refusal(app, request_id, source, error))?;
+        .map_err(|error| failed_check(app, zitadel, request_id, (request, name, &credentials, locked), error))?;
     note_provider(app, true);
-    let (pending, taken_generation) = take_login(app, runtime, request_id, &granted.callback)?;
-    let identity = fetch(runtime, pending, &granted.callback.code).map_err(|denial| exchange_refusal(app, request_id, source, denial))?;
-    settle(app, runtime, request_id, &identity, &granted.callback, taken_generation).map_err(uniform_denial)
+    if locked {
+        Err(refusal(
+            app,
+            request_id,
+            source,
+            REASON_LOCKED,
+            Outcome::Denied,
+            ApiError::InvalidCredentials,
+        ))
+    } else {
+        let (pending, taken_generation) = take_login(app, runtime, request_id, &granted.callback)?;
+        let identity = fetch(runtime, pending, &granted.callback.code).map_err(|denial| exchange_refusal(app, request_id, source, denial))?;
+        let token = settle(app, runtime, request_id, &identity, &granted.callback, taken_generation).map_err(uniform_denial)?;
+        clear_account_failures(app, name, source);
+        Ok(token)
+    }
 }
 
 
@@ -323,7 +471,7 @@ pub async fn zitadel_login_flow(
         code: body.totp_code,
         source: source.to_string(),
     };
-    admit_callback(app, request_id, &request.source)?;
+    admit_with_room(app, request_id, &request.source, needed_login_room)?;
     let admitted = admit_zitadel(app, request_id, source, &request.source)?;
     let (worker, id) = (app.clone(), request_id.to_owned());
     spawn_blocking(move || {

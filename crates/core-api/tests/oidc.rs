@@ -1261,13 +1261,13 @@ fn an_idp_group_mapped_to_a_webauthn_role_is_refused_at_load() -> TestResult {
 }
 
 
-const ANCHOR_LINE: usize = 6;
+const ANCHOR_LINE: usize = 7;
 
 
 const ZITADEL_OIDC_EXTRA: &str = "organisation_id: \"123\"\nmfa_amr: [pwd, otp]\n";
 
 
-const ZITADEL_TEXT: &str = "base_url: https://idp.example\nlogin_base_uri: https://login.example/login\norganisation_id: \"123\"\ntenant: acme\nlogin_client_token_file: /run/token\n";
+const ZITADEL_TEXT: &str = "base_url: https://idp.example\nlogin_base_uri: https://login.example/login\norganisation_id: \"123\"\ntenant: acme\nlogin_client_token_file: /run/token\ndecoy_user: decoy\n";
 
 
 fn zitadel_files_in(dir: &Path, zitadel_text: &str) -> Result<OidcFiles, TestError> {
@@ -1344,6 +1344,8 @@ fn a_bad_zitadel_file_refuses_the_whole_runtime() -> TestResult {
         ZITADEL_TEXT.replace("https://idp.example", "https://other.example"),
         ZITADEL_TEXT.replace("https://idp.example", "http://idp.example"),
         ZITADEL_TEXT.replace("\"123\"", "\"12x\""),
+        ZITADEL_TEXT.replace("decoy_user: decoy\n", ""),
+        ZITADEL_TEXT.replace("decoy_user: decoy", "decoy_user: -x"),
         format!("{ZITADEL_TEXT}extra: 1\n"),
         format!("{ZITADEL_TEXT}note: &anchor value\n"),
         "not: [yaml".to_owned(),

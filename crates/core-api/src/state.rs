@@ -173,6 +173,7 @@ pub fn build_state(
         zitadel_sources: ConnectionTable::default(),
         zitadel_pool: detached_pool(MAX_ZITADEL_LOGINS),
         zitadel_refused: AtomicU64::new(0),
+        zitadel_decoy_misses: AtomicU64::new(0),
         zitadel_down: AtomicBool::new(false),
         zitadel_outages: AtomicU64::new(0),
     })
