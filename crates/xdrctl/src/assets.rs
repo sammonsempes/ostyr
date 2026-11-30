@@ -1,9 +1,13 @@
-use crate::alerts::{is_hidden, map_status, page_path, printable};
+use crate::alerts::{is_hidden, map_status, page_path, printable, valid_cursor};
 use crate::commands::{bad_reply, call_with_session, FIRST_SUCCESS};
+use crate::dhcp::{valid_mac, UNUSABLE_MAC};
 use crate::error::CliError;
 use crate::model::{AssetAttributeView, AssetDetailView, AssetKeyView, AssetPageView, AssetSummaryView, Context, HttpMethod, Report};
+use crate::paste::{inert_text, paste_decode, paste_decode_optional, paste_if, UNUSABLE_ID, UNUSABLE_KEY, UNUSABLE_NAME};
+use crate::reports::shown_if;
+use crate::risk::valid_risk_id;
+use crate::vulns::next_cursor_line;
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
-use unicode_bidi::bidi_class;
 
 
 pub const ASSET_ID_MAX_BYTES: usize = 512;
@@ -35,33 +39,10 @@ pub fn id_segment(id: &str) -> String {
 }
 
 
-pub const REORDERED_CLASSES: [&str; 3] = ["R", "AL", "AN"];
-
-
-/// True for the bidi classes R, AL and AN, compared by their Unicode short names (`BidiClass` is a Debug-printed enum).
-pub fn is_reordered(character: char) -> bool {
-    REORDERED_CLASSES.contains(&format!("{:?}", bidi_class(character)).as_str())
-}
-
-
-/// `printable` plus an escape for every character of bidi class R, AL or AN, which terminals may reorder.
-pub fn id_printable(id: &str) -> String {
-    id.chars()
-        .map(|character| {
-            if is_reordered(character) {
-                character.escape_unicode().to_string()
-            } else {
-                printable(&character.to_string())
-            }
-        })
-        .collect()
-}
-
-
 pub fn table_row(asset: &AssetSummaryView) -> String {
     let counts = &asset.counts;
     [
-        id_printable(&asset.id),
+        paste_if(&asset.id, valid_asset_id, UNUSABLE_ID),
         printable(&asset.kind),
         printable(&asset.lifecycle),
         asset.version.to_string(),
@@ -77,7 +58,7 @@ pub fn list_text(page: &AssetPageView) -> String {
     let footer = page
         .next_cursor
         .as_deref()
-        .map_or_else(|| "no more assets".to_owned(), |cursor| format!("next cursor: {}", printable(cursor)));
+        .map_or_else(|| "no more assets".to_owned(), |cursor| next_cursor_line(cursor, valid_cursor));
     std::iter::once("id\tkind\tlifecycle\tversion\tkeys\tattributes\topen conflicts".to_owned())
         .chain(page.items.iter().map(table_row))
         .chain(std::iter::once(footer))
@@ -86,8 +67,18 @@ pub fn list_text(page: &AssetPageView) -> String {
 }
 
 
+/// A key value another command takes back: a `mac` for `dhcp mac`, a name or id for `risk show` and `vulns show`; any other key kind prints a marker.
+pub fn key_paste_text(key: &AssetKeyView) -> String {
+    match key.key.as_str() {
+        "mac" => shown_if(&key.value, valid_mac, UNUSABLE_MAC),
+        "name" | "cloud_id" | "serial_number" => paste_if(&key.value, valid_risk_id, UNUSABLE_NAME),
+        _ => UNUSABLE_KEY.to_owned(),
+    }
+}
+
+
 pub fn key_line(key: &AssetKeyView) -> String {
-    format!("key: {} = {}", printable(&key.key), printable(&key.value))
+    format!("key: {} = {}", printable(&key.key), key_paste_text(key))
 }
 
 
@@ -95,7 +86,7 @@ pub fn attribute_line(attribute: &AssetAttributeView) -> String {
     format!(
         "attribute: {} = {} (source {})",
         printable(&attribute.name),
-        printable(&attribute.value),
+        inert_text(&attribute.value),
         printable(&attribute.source)
     )
 }
@@ -119,7 +110,7 @@ pub fn show_text(asset: &AssetDetailView) -> String {
     let summary = &asset.summary;
     let counts = &summary.counts;
     [
-        format!("id: {}", id_printable(&summary.id)),
+        format!("id: {}", paste_if(&summary.id, valid_asset_id, UNUSABLE_ID)),
         format!("kind: {}", printable(&summary.kind)),
         format!("lifecycle: {}", printable(&summary.lifecycle)),
         format!("version: {}", summary.version),
@@ -138,7 +129,8 @@ pub fn show_text(asset: &AssetDetailView) -> String {
 
 
 pub fn assets_list(ctx: &Context, limit: Option<u32>, cursor: Option<&str>) -> Result<Report, CliError> {
-    let path = page_path("/assets", limit, cursor)?;
+    let wire_cursor = paste_decode_optional(cursor, "cursor")?;
+    let path = page_path("/assets", limit, wire_cursor.as_deref())?;
     let body = call_with_session(ctx, HttpMethod::Get, &path).map_err(map_status)?;
     let page: AssetPageView = serde_json::from_str(&body).map_err(bad_reply(FIRST_SUCCESS))?;
     Ok(Report {
@@ -149,8 +141,9 @@ pub fn assets_list(ctx: &Context, limit: Option<u32>, cursor: Option<&str>) -> R
 
 
 pub fn assets_show(ctx: &Context, id: &str) -> Result<Report, CliError> {
-    if valid_asset_id(id) {
-        let body = call_with_session(ctx, HttpMethod::Get, &format!("/assets/{}", id_segment(id))).map_err(map_status)?;
+    let decoded = paste_decode(id, "asset id")?;
+    if valid_asset_id(&decoded) {
+        let body = call_with_session(ctx, HttpMethod::Get, &format!("/assets/{}", id_segment(&decoded))).map_err(map_status)?;
         let asset: AssetDetailView = serde_json::from_str(&body).map_err(bad_reply(FIRST_SUCCESS))?;
         Ok(Report {
             text: show_text(&asset),

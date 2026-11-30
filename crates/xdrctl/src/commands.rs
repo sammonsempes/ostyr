@@ -1,6 +1,7 @@
 use crate::alerts::printable;
 use crate::error::CliError;
 use crate::model::{ApplyArgs, Context, ErrorBody, HttpMethod, HttpRequest, LoginBody, LoginReply, MeReply, Report, Session};
+use crate::paste::{paste_decode, paste_form};
 use crate::session::{load_session, remove_session, save_session};
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, open_file_log, AuditLog};
@@ -122,10 +123,11 @@ pub fn read_line(input: &mut dyn BufRead) -> Result<String, CliError> {
 
 /// Logs in with the password read from the first input line; only the session file receives the token.
 pub fn login(ctx: &Context, username: &str, totp_code: Option<&str>, input: &mut dyn BufRead) -> Result<Report, CliError> {
+    let decoded = paste_decode(username, "username")?;
     let server = server_address(ctx, None)?;
     let password = read_line(input)?;
     let body = serde_json::to_string(&LoginBody {
-        username,
+        username: &decoded,
         password: &password,
         totp_code,
     })?;
@@ -133,8 +135,8 @@ pub fn login(ctx: &Context, username: &str, totp_code: Option<&str>, input: &mut
     let parsed: LoginReply = serde_json::from_str(&reply).map_err(bad_reply(FIRST_SUCCESS))?;
     save_session(&ctx.session_file, &Session { server, token: parsed.token })?;
     Ok(Report {
-        text: format!("logged in as {}", printable(username)),
-        json: json!({ "username": username }),
+        text: format!("logged in as {}", paste_form(&decoded)),
+        json: json!({ "username": decoded }),
     })
 }
 
@@ -161,7 +163,7 @@ pub fn whoami(ctx: &Context) -> Result<Report, CliError> {
     Ok(Report {
         text: format!(
             "{} roles={} mfa={}",
-            printable(&me.username),
+            paste_form(&me.username),
             printable(&me.roles.join(",")),
             me.mfa_enrolled
         ),

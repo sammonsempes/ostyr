@@ -101,10 +101,10 @@ fn attack_paths_list_and_show_text_json_and_paths() -> TestResult {
 fn hostile_text_is_escaped_and_bounded_in_both_outputs() -> TestResult {
     let long = "x".repeat(OVERSIZE);
     let grc_list = static_text(format!(
-        "{{\"items\":[{{\"id\":1,\"framework\":\"{HOSTILE_JSON}{long}\",\"version\":1,\"generated\":\"g\",\"digest\":\"d\",\"bytes\":1,\"stored_at\":0}}]}}"
+        "{{\"items\":[{{\"id\":1,\"framework\":\"fw\",\"version\":1,\"generated\":\"{HOSTILE_JSON}{long}\",\"digest\":\"d\",\"bytes\":1,\"stored_at\":0}}]}}"
     ));
     let grc_body = static_text(format!(
-        "{{\"framework\":\"{HOSTILE_JSON}{long}\",\"version\":1,\"generated\":\"g\",\"counts\":{{\"compliant\":0,\"partially_compliant\":0,\
+        "{{\"framework\":\"fw\",\"version\":1,\"generated\":\"{HOSTILE_JSON}{long}\",\"counts\":{{\"compliant\":0,\"partially_compliant\":0,\
          \"non_compliant\":0,\"not_assessable\":0}},\"controls\":[],\"gaps\":[],\"plan\":[]}}"
     ));
     let attack_list = static_text(format!(
