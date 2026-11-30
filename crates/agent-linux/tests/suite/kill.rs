@@ -3,11 +3,11 @@ use agent_command::model::BOOT_ID_LENGTH;
 use agent_linux::kill::{
     attempt, check_boot_id, check_namespace, checked_pid, classify, components, deliver, ensure_running, exited_within, fetch, judge, kill_entry,
     load_own_cgroup, open_pidfd, open_target, parse_cgroup, parse_stat, pid_namespace_inode, pidfd_readable, production_kill_env, read_boot_id_file,
-    read_capped, read_cgroup, read_proc_file, read_self_cgroup_file, read_stat, refusal, send_kill, within, KillEnv, KillNotes, KillTarget,
-    ProcError, Refusal, StatFields, INIT_PID_NAMESPACE_INODE, KILL_POLLS, KILL_POLL_MILLIS, MAX_BOOT_ID_BYTES, MAX_CGROUP_BYTES, MAX_STAT_BYTES,
-    PF_KTHREAD, WORD_AGENT_PROCESS, WORD_BOOT_CHANGED, WORD_BOOT_UNKNOWN, WORD_CGROUP_UNKNOWN, WORD_CHANGED, WORD_GONE, WORD_INVALID_PID,
-    WORD_KERNEL_THREAD, WORD_KILLED, WORD_NAMESPACE, WORD_NOT_A_PROCESS, WORD_NOT_EXITED, WORD_NO_PROCESS, WORD_PIDFD_FAILED, WORD_PIDFD_UNSUPPORTED,
-    WORD_PROTECTED_PID, WORD_SIGNAL_FAILED, WORD_STAT_UNREADABLE, WORD_WAIT_FAILED,
+    read_capped, read_capped_between, read_cgroup, read_proc_file, read_self_cgroup_file, read_stat, refusal, send_kill, within, KillEnv, KillNotes,
+    KillTarget, ProcError, Refusal, StatFields, INIT_PID_NAMESPACE_INODE, KILL_POLLS, KILL_POLL_MILLIS, MAX_BOOT_ID_BYTES, MAX_CGROUP_BYTES,
+    MAX_STAT_BYTES, PF_KTHREAD, WORD_AGENT_PROCESS, WORD_BOOT_CHANGED, WORD_BOOT_UNKNOWN, WORD_CGROUP_UNKNOWN, WORD_CHANGED, WORD_GONE,
+    WORD_INVALID_PID, WORD_KERNEL_THREAD, WORD_KILLED, WORD_NAMESPACE, WORD_NOT_A_PROCESS, WORD_NOT_EXITED, WORD_NO_PROCESS, WORD_PIDFD_FAILED,
+    WORD_PIDFD_UNSUPPORTED, WORD_PROTECTED_PID, WORD_SIGNAL_FAILED, WORD_STAT_UNREADABLE, WORD_WAIT_FAILED,
 };
 use core_audit::model::Outcome;
 use rustix::io::Errno;
@@ -980,4 +980,148 @@ fn a_regular_file_is_read_to_the_cap_plus_one() -> TestResult {
     assert_eq!(read_capped_guarded(dir.path().join("big"), SMALL_CAP)??.len(), SMALL_CAP + 1);
     assert_eq!(read_capped_guarded(dir.path().join("big"), ROOMY_CAP)??.len(), BIG_FILE_BYTES);
     Ok(())
+}
+
+
+fn swap_sibling_in(path: &std::path::Path) -> io::Result<()> {
+    let mut sibling = path.as_os_str().to_os_string();
+    sibling.push(".swap");
+    fs::rename(sibling, path)
+}
+
+
+fn keep_in_place(_path: &std::path::Path) -> io::Result<()> {
+    Ok(())
+}
+
+
+#[test]
+fn a_regular_file_swapped_for_another_in_the_window_is_refused() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("scheduled");
+    fs::write(&path, b"first")?;
+    fs::write(dir.path().join("scheduled.swap"), b"second")?;
+    let refused = read_capped_between(&path, MAX_CGROUP_BYTES, swap_sibling_in);
+    assert_eq!(refused.err().map(|error| error.kind()), Some(io::ErrorKind::InvalidInput));
+    assert_eq!(read_capped_between(&path, MAX_CGROUP_BYTES, keep_in_place)?, b"second");
+    Ok(())
+}
+
+
+const CHILD_ENV: &str = "AGENT_LINUX_T1078_NOCTTY_CHILD";
+
+
+const CHILD_TEST: &str = "kill::a_pty_swapped_in_never_becomes_the_controlling_terminal";
+
+
+const TTY_NR_AFTER_PAREN: usize = 4;
+
+
+const SETSID_PROGRAM: &str = "/usr/bin/setsid";
+
+
+const UNSHARE_PROGRAM: &str = "/usr/bin/unshare";
+
+
+fn bind_slave_over(path: &std::path::Path) -> io::Result<()> {
+    let mut sibling = path.as_os_str().to_os_string();
+    sibling.push(".swap");
+    let slave: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(fs::read(sibling)?);
+    rustix::mount::mount_bind(slave, path).map_err(io::Error::from)
+}
+
+
+fn controlling_tty() -> Result<String, Box<dyn std::error::Error>> {
+    let stat = fs::read_to_string("/proc/self/stat")?;
+    let after_name = stat.rsplit_once(')').ok_or("stat")?.1;
+    Ok(after_name.split_whitespace().nth(TTY_NR_AFTER_PAREN).ok_or("tty_nr")?.to_string())
+}
+
+
+fn pty_child_arm() -> TestResult {
+    let master = rustix::pty::openpt(rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY)?;
+    rustix::pty::grantpt(&master)?;
+    rustix::pty::unlockpt(&master)?;
+    let slave: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(rustix::pty::ptsname(&master, Vec::new())?.into_bytes());
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let path = dir.path().join("scheduled");
+    fs::write(&path, b"first")?;
+    fs::write(
+        dir.path().join("scheduled.swap"),
+        std::os::unix::ffi::OsStrExt::as_bytes(slave.as_os_str()),
+    )?;
+    assert_eq!(controlling_tty()?, "0");
+    let refused = read_capped_between(&path, MAX_CGROUP_BYTES, bind_slave_over);
+    assert_eq!(refused.err().map(|error| error.kind()), Some(io::ErrorKind::InvalidInput));
+    assert_eq!(controlling_tty()?, "0");
+    rustix::mount::unmount(&path, rustix::mount::UnmountFlags::empty())?;
+    drop(master);
+    Ok(())
+}
+
+
+const HANG_GUARD_POLLS: usize = 1200;
+
+
+const HANG_GUARD_POLL_MILLIS: u64 = 50;
+
+
+struct KillOnDrop(Child);
+
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Err(error) = self.0.kill() {
+            tracing::debug!(%error, "child already gone");
+        }
+        if let Err(error) = self.0.wait() {
+            tracing::warn!(%error, "child not reaped");
+        }
+    }
+}
+
+
+fn drain<Pipe: io::Read + Send + 'static>(pipe: Pipe) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let mut reader = io::BufReader::new(pipe);
+        if let Err(error) = io::Read::read_to_string(&mut reader, &mut text) {
+            tracing::warn!(%error, "pipe read failed");
+        }
+        text
+    })
+}
+
+
+#[test]
+fn a_pty_swapped_in_never_becomes_the_controlling_terminal() -> TestResult {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        pty_child_arm()
+    } else {
+        let mut spawned = Command::new(UNSHARE_PROGRAM)
+            .args(["--mount", SETSID_PROGRAM, "--wait"])
+            .arg(std::env::current_exe()?)
+            .args([CHILD_TEST, "--exact", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let stdout_reader = spawned.stdout.take().map(drain);
+        let stderr_reader = spawned.stderr.take().map(drain);
+        let mut guard = KillOnDrop(spawned);
+        let status = (0..HANG_GUARD_POLLS).find_map(|_| {
+            let polled = guard.0.try_wait();
+            if matches!(polled, Ok(None)) {
+                std::thread::sleep(Duration::from_millis(HANG_GUARD_POLL_MILLIS));
+            }
+            polled.transpose()
+        });
+        let finished = status.ok_or("hang guard: the pty child never finished")??;
+        drop(guard);
+        let stdout = stdout_reader.ok_or("stdout")?.join().map_err(|_| "stdout reader")?;
+        let stderr = stderr_reader.ok_or("stderr")?.join().map_err(|_| "stderr reader")?;
+        assert!(finished.success(), "{stdout} {stderr}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        Ok(())
+    }
 }

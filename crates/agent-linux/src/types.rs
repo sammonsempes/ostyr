@@ -38,6 +38,10 @@ pub type ReadFn = fn(&Path, u64) -> Result<Option<Vec<u8>>, CapabilityError>;
 pub type NameSwapFn = fn(&OwnedFd, &str);
 
 
+/// A step run between the anchor and the reopen of a path; a test double swaps the file there.
+pub type PathSwapFn = fn(&Path) -> std::io::Result<()>;
+
+
 pub type SharedSensor = Arc<ArcSwap<SensorSettings>>;
 
 

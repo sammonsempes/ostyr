@@ -1,4 +1,4 @@
-use crate::types::{NamespaceFn, OpenPidfdFn, PollPidfdFn, ReadBootIdFn, ReadProcFn, ReadSelfCgroupFn, SendKillFn};
+use crate::types::{NamespaceFn, OpenPidfdFn, PathSwapFn, PollPidfdFn, ReadBootIdFn, ReadProcFn, ReadSelfCgroupFn, SendKillFn};
 use agent_command::action::valid_boot_id;
 use agent_command::model::{BOOT_ID_LENGTH, MAX_SESSION_ID_BYTES};
 use agent_shell::cgroup::{parse_self_cgroup, SESSION_PREFIX};
@@ -220,11 +220,23 @@ pub fn refusal_with(word: &'static str, errno: Errno) -> Refusal {
 
 /// Reads at most `cap` + 1 bytes of a regular file: anchored with `O_PATH | O_NOFOLLOW` and judged by `fstat` before any read `open`, then reopened and checked to be the anchored file.
 pub fn read_capped(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
+    read_capped_between(path, cap, no_swap)
+}
+
+
+pub fn no_swap(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+
+/// `read_capped` with a step run between the anchor and the reopen; a test double swaps the file there.
+pub fn read_capped_between(path: &Path, cap: usize, between: PathSwapFn) -> io::Result<Vec<u8>> {
     let anchor = open(path, OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty()).map_err(io::Error::from)?;
     let stat = fstat(&anchor).map_err(io::Error::from)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         Err(io::Error::new(io::ErrorKind::InvalidInput, NOT_REGULAR_FILE))
     } else {
+        between(path)?;
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
