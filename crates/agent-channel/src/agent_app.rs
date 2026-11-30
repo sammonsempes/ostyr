@@ -1,7 +1,7 @@
 use crate::app::{debounce, keep_signals, reload_context, shared_log_audit};
 use crate::client::{backoff_delay, connect_channel, deliver_events, heartbeat, random_jitter, run_commands_until};
 use crate::error::{AppError, ChannelError};
-use crate::model::{ClientTlsPaths, CommandRun, Delivered, ExecuteRefusal, Executors};
+use crate::model::{ClientTlsPaths, CommandRun, Delivered, ExecuteRefusal, Executors, FileReaders};
 use crate::proto::EventBatch;
 use crate::relay::{
     endpoint_addresses, error_text, hold_internal, is_rate_refusal, pinned_dialer, select_endpoint, stop_at, tripped, EndpointKind, HoldDown,
@@ -9,14 +9,15 @@ use crate::relay::{
 };
 use crate::spool::{claim_spool, finish_spool, quarantine, suffixed, Spool, MAX_REJECTED_BYTES, REJECTED_SUFFIX};
 use crate::spool_dirs::SpoolDirs;
-use crate::tls::client_config;
-use crate::types::{DialFn, ExecuteFn, PauseFn, SharedClientConfig, StopFuture};
+use crate::tls::{client_config_with, platform_readers};
+use crate::types::{AgentLoader, DialFn, ExecuteFn, PauseFn, SharedClientConfig, StopFuture};
 use agent_command::cli::seconds_since_epoch;
-use agent_command::keys::open_keys_engine;
+use agent_command::keys::keys_state;
 use agent_command::model::{Action, Command, Verifier};
 use agent_command::verify::open_verifier;
 use core_audit::log::{open_file_log, owner_only};
 use core_config::load::load_file;
+use core_config::reload::open_engine;
 use core_config::watch::watch_files;
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -97,6 +98,38 @@ pub struct Worker {
 
 pub fn load_agent_file(path: &Path) -> Result<AgentFile, AppError> {
     let file = load_file::<AgentFile>(path)?;
+    endpoint_addresses(&file)?;
+    Ok(file)
+}
+
+
+/// The agent file loader of production: on Windows the judged one.
+#[cfg(not(unix))]
+pub fn platform_agent_loader() -> AgentLoader {
+    load_agent_file_judged
+}
+
+
+/// The agent file loader of production: the plain one.
+#[cfg(unix)]
+pub fn platform_agent_loader() -> AgentLoader {
+    load_agent_file
+}
+
+
+/// The agent file is read from its judged handle: no untrusted principal may write it.
+#[cfg(not(unix))]
+pub fn load_agent_file_judged(path: &Path) -> Result<AgentFile, AppError> {
+    let name = path.display().to_string();
+    let mut handle = sys_windows::native::open_judged_trusted(path).map_err(|source| {
+        tracing::error!(%source, "agent file refused");
+        AppError::FileAcl {
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+    let text = core_config::parse::read_text(&mut handle, &name)?;
+    let file = core_config::parse::parse_document::<AgentFile>(&text, &name)?;
     endpoint_addresses(&file)?;
     Ok(file)
 }
@@ -384,20 +417,44 @@ pub async fn settle_and_join(
 }
 
 
-/// Heartbeats and runs the command stream while the spooled events are delivered; a failed event delivery never stops commands.
+/// `run_agent_with` over the readers of production (judged handles on Windows).
 pub async fn run_agent(
+    file: &AgentFile,
+    checked: &SpoolDirs,
+    pause: &PauseFn,
+    executors: &Executors<'_>,
+    hold: &HoldDown,
+) -> Result<AgentOutcome, AppError> {
+    run_agent_with(file, checked, pause, executors, hold, &platform_readers()).await
+}
+
+
+/// Runs the command stream and the event delivery; the key, keys file and TLS files are read through `readers` before any dial.
+pub async fn run_agent_with(
     file: &AgentFile,
     _checked: &SpoolDirs,
     pause: &PauseFn,
     executors: &Executors<'_>,
     hold: &HoldDown,
+    readers: &FileReaders,
 ) -> Result<AgentOutcome, AppError> {
     let addresses = endpoint_addresses(file)?;
-    let config = client_config(&ClientTlsPaths {
-        certificate: file.certificate.clone(),
-        key: file.key.clone(),
-        platform_ca: file.platform_ca.clone(),
-    })?;
+    let log = Arc::new(open_file_log(&file.audit_file)?);
+    let keys = Arc::new(open_engine(
+        (readers.keys_loader)(file.keys_file.clone()),
+        keys_state,
+        Vec::new(),
+        shared_log_audit(&log),
+        reload_context(&file.keys_file, AGENT_MODULE, &file.tenant, "keys-reload"),
+    )?);
+    let config = client_config_with(
+        &ClientTlsPaths {
+            certificate: file.certificate.clone(),
+            key: file.key.clone(),
+            platform_ca: file.platform_ca.clone(),
+        },
+        readers,
+    )?;
     let selected = run_attempts(|| select_endpoint(&addresses, &config, &file.server_name, hold), pause).await?;
     let (trip_sender, trip_receiver) = watch::channel(false);
     let trip = Arc::new(trip_sender);
@@ -407,12 +464,6 @@ pub async fn run_agent(
         move || claim_spool(&owned)
     })
     .await??;
-    let log = Arc::new(open_file_log(&file.audit_file)?);
-    let keys = Arc::new(open_keys_engine(
-        file.keys_file.clone(),
-        shared_log_audit(&log),
-        reload_context(&file.keys_file, AGENT_MODULE, &file.tenant, "keys-reload"),
-    )?);
     let _watch = watch_files(Arc::clone(&keys), std::slice::from_ref(&file.keys_file), debounce())?;
     let _signals = keep_signals(Arc::clone(&keys))?;
     let verifier = open_verifier(&file.agent_id, &file.tenant, keys, &file.state_file)?;

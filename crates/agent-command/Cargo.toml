@@ -20,6 +20,9 @@ tracing-subscriber = "0.3"
 unicode-general-category = "1"
 unicode-normalization = "0.1"
 
+[target.'cfg(windows)'.dependencies]
+sys-windows = { path = "../sys-windows" }
+
 [dev-dependencies]
 tempfile = "3"
 proptest = "1"

@@ -145,6 +145,7 @@ dependencies = [
  "proptest",
  "serde",
  "status-page",
+ "sys-windows",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",

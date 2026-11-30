@@ -3,6 +3,7 @@ mod bounds;
 mod harness;
 mod hostile;
 mod identity;
+mod judged_readers;
 mod keepalive;
 mod peer_text;
 mod pki;

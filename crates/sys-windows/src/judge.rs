@@ -124,3 +124,58 @@ pub fn judge_spool_dir(path: &Path, descriptor: &ParsedDescriptor, principals: &
             sid: descriptor.owner.clone(),
         })
 }
+
+
+/// `READ_CONTROL | SYNCHRONIZE | FILE_READ_ATTRIBUTES`: all an untrusted principal may hold on a private key.
+pub const SECRET_ALLOWED_RIGHTS: u32 = 0x0012_0080;
+
+
+/// `FILE_READ_DATA | FILE_READ_EA | FILE_EXECUTE`: the bits that read the content.
+pub const CONTENT_READ_BITS: u32 = 0x1 | 0x8 | 0x20;
+
+
+fn judge_secret_ace(path: &Path, principals: &Principals, ace: &Ace) -> Result<(), DirAclError> {
+    let allow = [ACE_ALLOWED, ACE_ALLOWED_OBJECT, ACE_ALLOWED_CALLBACK, ACE_ALLOWED_CALLBACK_OBJECT];
+    let deny = [ACE_DENIED, ACE_DENIED_OBJECT, ACE_DENIED_CALLBACK, ACE_DENIED_CALLBACK_OBJECT];
+    let bits = map_generic(ace.mask) & !SECRET_ALLOWED_RIGHTS;
+    if deny.contains(&ace.kind) {
+        Ok(())
+    } else if !allow.contains(&ace.kind) {
+        Err(DirAclError::UnknownAceType {
+            path: path.to_path_buf(),
+            kind: ace.kind,
+        })
+    } else if principals.trusted.contains(&ace.sid) || bits == 0 {
+        Ok(())
+    } else if bits & CONTENT_READ_BITS != 0 {
+        Err(DirAclError::UntrustedRead {
+            path: path.to_path_buf(),
+            sid: ace.sid.clone(),
+            bits,
+        })
+    } else {
+        Err(DirAclError::UntrustedAce {
+            path: path.to_path_buf(),
+            sid: ace.sid.clone(),
+            bits,
+        })
+    }
+}
+
+
+/// Judges a private key file: a DACL that is not NULL, no allow entry for an untrusted SID beyond `SECRET_ALLOWED_RIGHTS`, then a trusted owner.
+pub fn judge_secret_descriptor(path: &Path, descriptor: &ParsedDescriptor, principals: &Principals) -> Result<(), DirAclError> {
+    let aces = descriptor
+        .dacl
+        .as_ref()
+        .ok_or_else(|| DirAclError::NullDacl { path: path.to_path_buf() })?;
+    aces.iter().try_for_each(|ace| judge_secret_ace(path, principals, ace))?;
+    principals
+        .trusted
+        .contains(&descriptor.owner)
+        .then_some(())
+        .ok_or_else(|| DirAclError::UntrustedOwner {
+            path: path.to_path_buf(),
+            sid: descriptor.owner.clone(),
+        })
+}

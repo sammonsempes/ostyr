@@ -5,8 +5,8 @@ use crate::pki::{agent_spec, write_file, AGENT_URI, PRIVATE_MODE, SERVER_NAME, W
 use crate::services::agent_verifier;
 use crate::types::TestResult;
 use agent_channel::agent_app::{
-    dialer, dispatch_command, execute_fn, load_agent_file, record_commands, run_agent, run_attempts, run_streams, session_attempt, settle_and_join,
-    settle_events, start_worker, AgentFile, MAX_AGENT_ATTEMPTS,
+    dialer, dispatch_command, execute_fn, load_agent_file, record_commands, run_agent_with, run_attempts, run_streams, session_attempt,
+    settle_and_join, settle_events, start_worker, AgentFile, MAX_AGENT_ATTEMPTS,
 };
 use agent_channel::app::{alerting_audit, append_bounded, read_bounded_line, reload_context, shared_log_audit, BoundedLine};
 use agent_channel::client::deliver_events;
@@ -23,7 +23,7 @@ use agent_channel::spool::{
     RETURN_CHUNK_BYTES, SENDING_SUFFIX,
 };
 use agent_channel::spool_dirs::{open_spool_dirs_with, SpoolDirs};
-use agent_channel::tls::client_config;
+use agent_channel::tls::{client_config, plain_readers};
 use agent_channel::types::{DialFuture, ExecuteFn, PauseFuture};
 use agent_command::keys::open_keys_engine;
 use agent_command::model::{Action, Command, KeyClass, NONCE_LENGTH};
@@ -387,12 +387,13 @@ fn accepting_pings() -> Executors<'static> {
 
 
 async fn run_with(agent: &AgentFile, dirs: &SpoolDirs) -> Result<agent_channel::agent_app::AgentOutcome, Box<dyn std::error::Error>> {
-    Ok(bounded(run_agent(
+    Ok(bounded(run_agent_with(
         agent,
         dirs,
         &|delay| Box::pin(no_pause(delay)),
         &accepting_pings(),
         &HoldDown::default(),
+        &plain_readers(),
     ))
     .await??)
 }
@@ -463,12 +464,13 @@ async fn a_restart_request_ends_the_run_without_failure_and_keeps_the_spool() ->
         ..Executors::default()
     };
     let dirs = open_spool_dirs_with(&agent, accept_any_acl)?;
-    let outcome = bounded(run_agent(
+    let outcome = bounded(run_agent_with(
         &agent,
         &dirs,
         &|delay| Box::pin(no_pause(delay)),
         &executors,
         &HoldDown::default(),
+        &plain_readers(),
     ))
     .await??;
     assert_eq!((outcome.run.accepted, outcome.run.refused, outcome.event_failures), (0, 0, 1));

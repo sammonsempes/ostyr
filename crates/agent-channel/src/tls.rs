@@ -1,5 +1,5 @@
 use crate::error::ChannelError;
-use crate::model::{ClientTlsPaths, PrivateKeyPem, ServerTlsPaths, ALPN_H2};
+use crate::model::{ClientTlsPaths, FileReaders, PrivateKeyPem, ServerTlsPaths, ALPN_H2};
 use crate::types::{SharedClientConfig, SharedServerConfig};
 use core_config::secret_file::{open_secret, SecretFileError};
 use rustls::crypto::ring::default_provider;
@@ -106,13 +106,96 @@ pub fn server_config(paths: &ServerTlsPaths) -> Result<SharedServerConfig, Chann
 }
 
 
+/// The readers that check the Unix mode of the key and read the files by path.
+pub fn plain_readers() -> FileReaders {
+    FileReaders {
+        key: read_private_key,
+        certificates: read_certificates,
+        keys_loader: agent_command::keys::keys_loader,
+    }
+}
+
+
+/// The most a key, certificate or CA file read through a judged Windows handle may hold.
+pub const MAX_TLS_FILE_BYTES: u64 = 1_048_576;
+
+
+/// The bytes of a file read from its judged handle; a refusal is logged once with the path, SID and bits, never content.
+#[cfg(not(unix))]
+pub fn judged_bytes(path: &Path, read: fn(&Path, u64) -> Result<Vec<u8>, sys_windows::types::DirAclError>) -> Result<Vec<u8>, ChannelError> {
+    read(path, MAX_TLS_FILE_BYTES).map_err(|source| {
+        tracing::error!(%source, "file refused");
+        ChannelError::FileAcl {
+            path: path.to_path_buf(),
+            source,
+        }
+    })
+}
+
+
+/// A private key read through a judged handle: no untrusted principal can read it.
+#[cfg(not(unix))]
+pub fn read_private_key_judged(path: &Path) -> Result<PrivateKeyPem, ChannelError> {
+    let bytes = judged_bytes(path, sys_windows::native::read_judged_secret)?;
+    let pem = String::from_utf8(bytes).map_err(|_| ChannelError::Io {
+        path: path.to_path_buf(),
+        source: std::io::ErrorKind::InvalidData.into(),
+    })?;
+    Ok(PrivateKeyPem {
+        pem: SecretString::from(pem),
+    })
+}
+
+
+/// Certificates parsed from the bytes of a judged handle: no untrusted principal can write the file.
+#[cfg(not(unix))]
+pub fn read_certificates_judged(path: &Path) -> Result<Vec<CertificateDer<'static>>, ChannelError> {
+    let bytes = judged_bytes(path, sys_windows::native::read_judged_trusted)?;
+    let certificates = CertificateDer::pem_slice_iter(&bytes)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|source| ChannelError::Pem {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if certificates.is_empty() {
+        Err(ChannelError::NoCertificate { path: path.to_path_buf() })
+    } else {
+        Ok(certificates)
+    }
+}
+
+
+/// The production readers: judged handles on Windows.
+#[cfg(not(unix))]
+pub fn platform_readers() -> FileReaders {
+    FileReaders {
+        key: read_private_key_judged,
+        certificates: read_certificates_judged,
+        keys_loader: agent_command::keys::keys_loader_judged,
+    }
+}
+
+
+/// The production readers: the Unix checks.
+#[cfg(unix)]
+pub fn platform_readers() -> FileReaders {
+    plain_readers()
+}
+
+
 /// TLS 1.3 only, server certificate verified against the platform CA and the server name, client certificate presented.
 pub fn client_config(paths: &ClientTlsPaths) -> Result<SharedClientConfig, ChannelError> {
-    let certificates = read_certificates(&paths.certificate)?;
-    let key = parse_private_key(&read_private_key(&paths.key)?, &paths.key)?;
+    client_config_with(paths, &plain_readers())
+}
+
+
+/// `client_config` over injected readers: the key, the certificate and the platform CA are each read once, through them.
+pub fn client_config_with(paths: &ClientTlsPaths, readers: &FileReaders) -> Result<SharedClientConfig, ChannelError> {
+    let certificates = (readers.certificates)(&paths.certificate)?;
+    let key = parse_private_key(&(readers.key)(&paths.key)?, &paths.key)?;
     let mut config = ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&TLS13])?
-        .with_root_certificates(root_store(&paths.platform_ca)?)
+        .with_root_certificates(store_of((readers.certificates)(&paths.platform_ca)?)?)
         .with_client_auth_cert(certificates, key)?;
     config.alpn_protocols.push(ALPN_H2.to_vec());
     Ok(Arc::new(config))

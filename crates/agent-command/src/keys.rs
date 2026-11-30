@@ -137,6 +137,24 @@ pub fn keys_loader(path: PathBuf) -> Box<LoaderFn<TrustedKeys>> {
 }
 
 
+/// Every load, the first and each reload, reads the file from a judged handle: no untrusted principal may write it. A refusal keeps the previous keys.
+#[cfg(not(unix))]
+pub fn keys_loader_judged(path: PathBuf) -> Box<LoaderFn<TrustedKeys>> {
+    Box::new(move || {
+        let name = path.display().to_string();
+        let mut handle = sys_windows::native::open_judged_trusted(&path).map_err(|source| {
+            tracing::error!(%source, "keys file refused");
+            ConfigError::WatchedFile {
+                file: name.clone(),
+                reason: source.to_string(),
+            }
+        })?;
+        let text = core_config::parse::read_text(&mut handle, &name)?;
+        core_config::parse::parse_document::<TrustedKeys>(&text, &name)
+    })
+}
+
+
 pub fn open_keys_engine(path: PathBuf, audit: Box<SharedAuditFn>, context: ReloadContext) -> Result<ReloadEngine<TrustedKeys>, ConfigError> {
     open_engine(keys_loader(path), keys_state, Vec::new(), audit, context)
 }

@@ -9,7 +9,7 @@ use crate::services::{agent_verifier, settings, signed_envelope};
 use crate::spool_refused::captured_log;
 use crate::state::{envelope_source, make_state, new_stored, recording_sink};
 use crate::types::TestResult;
-use agent_channel::agent_app::{dialer, ended_on_rate, execute_fn, load_agent_file, note_run, run_agent, run_attempts, run_streams, AgentFile};
+use agent_channel::agent_app::{dialer, ended_on_rate, execute_fn, load_agent_file, note_run, run_agent_with, run_attempts, run_streams, AgentFile};
 use agent_channel::client::{run_commands_until, subscribe};
 use agent_channel::error::{AppError, ChannelError, EndpointFault};
 use agent_channel::model::{
@@ -22,7 +22,7 @@ use agent_channel::relay::{
 use agent_channel::server_app::{bind_server, file_events, run_server, ServerFile};
 use agent_channel::spool::{suffixed, SENDING_SUFFIX};
 use agent_channel::spool_dirs::open_spool_dirs_with;
-use agent_channel::tls::client_config;
+use agent_channel::tls::{client_config, plain_readers};
 use agent_channel::types::{CommandSource, SharedClientConfig};
 use futures_util::{stream, FutureExt, StreamExt};
 use std::fs;
@@ -767,12 +767,13 @@ fn accept_any_acl(_directory: &std::fs::File, _shown: &Path) -> Result<(), sys_w
 
 async fn run_held(agent: &AgentFile, hold: &HoldDown) -> Result<agent_channel::agent_app::AgentOutcome, Box<dyn std::error::Error>> {
     let dirs = open_spool_dirs_with(agent, accept_any_acl)?;
-    Ok(bounded(run_agent(
+    Ok(bounded(run_agent_with(
         agent,
         &dirs,
         &|_delay| Box::pin(std::future::ready(())),
         &Executors::default(),
         hold,
+        &plain_readers(),
     ))
     .await??)
 }
