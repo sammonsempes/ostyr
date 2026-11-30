@@ -2,7 +2,7 @@ use crate::cardinality::CardinalityState;
 use crate::decode::decode_request;
 use crate::insert::{encode_rows, Batch, EncodeError, RefusedRow};
 use crate::model::{Outcome, Refusal};
-use crate::send::{class_text, statement_sender, SendError};
+use crate::send::{failure_reason, statement_sender, SendError};
 use crate::settings::{validated_statement, MetricsSettings, SettingsError};
 use crate::types::{AdmittedFn, Dropped, ElapsedFn};
 use opentelemetry_proto::tonic::collector::metrics::v1::{ExportMetricsPartialSuccess, ExportMetricsServiceResponse};
@@ -72,7 +72,7 @@ pub struct Reply {
 }
 
 
-/// The numbers an export record carries: points stored, points not stored, points of a failed batch whose outcome is unknown.
+/// The numbers an export record carries: points stored, points not stored (every unsent row, so it overlaps `unknown` on a partial 200), points of a failed batch whose outcome is unknown.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counts {
     pub stored: u64,
@@ -127,6 +127,8 @@ pub fn fixed(status: u16, text: &str, retry_after: bool) -> Reply {
 pub fn class_of(error: &SendError) -> Option<InsertClass> {
     match error {
         SendError::Failed(class) => Some(*class),
+        SendError::Credentials => Some(InsertClass::Rejected),
+        SendError::Grant => Some(InsertClass::Unauthorized),
         _ => None,
     }
 }
@@ -235,6 +237,7 @@ pub fn run_insert_with(
     let mut sent = 0;
     let mut failed = None;
     let mut failure = None;
+    let mut reason = None;
     let mut revoked = false;
     let mut unsent_rows = 0;
     let mut unknown_rows = 0;
@@ -249,6 +252,7 @@ pub fn run_insert_with(
                 Ok(send) => send(&batch.body)
                     .map_err(|error| {
                         failure = class_of(&error);
+                        reason = failure_reason(&error);
                         attempted_failure = !failure.is_some_and(|class| DEFINITE.contains(&class));
                     })
                     .is_ok(),
@@ -262,9 +266,8 @@ pub fn run_insert_with(
             failed.get_or_insert(sent);
         }
     });
-    if let Some(class) = failure {
-        let reason = class_text(class);
-        tracing::warn!(reason, "metrics export insert failed on POST /v1/metrics");
+    if let Some(text) = reason {
+        tracing::warn!(reason = text, "metrics export insert failed on POST /v1/metrics");
     }
     link.and_then(Result::err).map_or(Ok(()), |error| Err(ReceiveError::Send(error)))?;
     Ok(ExportReport {

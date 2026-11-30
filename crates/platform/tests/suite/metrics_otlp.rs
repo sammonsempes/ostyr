@@ -65,6 +65,9 @@ const OK: &str = "200 OK";
 const SERVER_ERROR: &str = "500 Internal Server Error";
 
 
+const VIEW_DENIED: &str = "403 Forbidden\r\nX-ClickHouse-Exception-Code: 497";
+
+
 const PROTOBUF: &str = "application/x-protobuf";
 
 
@@ -369,6 +372,7 @@ async fn a_valid_token_stores_under_the_process_tenant_and_leaves_one_export_rec
     let audit = fs::read_to_string(site.dir_path.join("audit.log"))?;
     assert_eq!(audit.matches("metrics.export").count(), 1, "{audit}");
     assert!(audit.contains(SENDER) && audit.contains("\"stored\":\"2\""), "{audit}");
+    assert!(audit.contains("\"unknown\":\"0\""), "{audit}");
     assert!(
         !audit.contains(TOKEN) && !audit.contains(&digest_of(TOKEN)) && !audit.contains(PASSWORD),
         "{audit}"
@@ -420,6 +424,17 @@ async fn json_and_a_content_encoding_are_415() -> TestResult {
     assert_eq!(gzip.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
     assert!(untouched(&site.stub.listener)?);
     Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_view_grant_failure_is_503_and_the_record_names_the_unknown_rows() -> TestResult {
+    let site = site(vec![VIEW_DENIED], false)?;
+    let response = export(&site, TOKEN, gauges(1)).await?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let audit = fs::read_to_string(site.dir_path.join("audit.log"))?;
+    assert!(audit.contains("\"unknown\":\"1\"") && audit.contains("\"stored\":\"0\""), "{audit}");
+    finished(site.stub)
 }
 
 
