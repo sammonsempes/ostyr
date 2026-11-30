@@ -21,11 +21,12 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 
-[target.'cfg(unix)'.dependencies]
-signal-hook = "0.4.6"
 
 [dev-dependencies]
 synthetic-checks = { version = "0.0.0", path = "../synthetic-checks" }
+
+[target.'cfg(unix)'.dev-dependencies]
+signal-hook = "0.4.6"
 
 [lints]
 workspace = true

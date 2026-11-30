@@ -9,6 +9,8 @@ mod site;
 use common::types::TestResult;
 use site::{start_clickhouse, write_site};
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
@@ -116,5 +118,67 @@ fn the_service_writes_the_report_and_stops_cleanly_on_sigterm() -> TestResult {
         guard.0.try_wait().ok().flatten()
     });
     assert!(status.is_some_and(|code| code.success()));
+    Ok(())
+}
+
+
+const SIGHUP_BIT: u64 = 1;
+
+
+const HEX_RADIX: u32 = 16;
+
+
+fn sighup_caught(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|line| line.strip_prefix("SigCgt:"))
+                .and_then(|mask| u64::from_str_radix(mask.trim(), HEX_RADIX).ok())
+        })
+        .is_some_and(|mask| mask & SIGHUP_BIT != 0)
+}
+
+
+const NONBLOCK: i32 = 0o4000;
+
+
+const FILL_CHUNK: [u8; 4096] = [b'x'; 4096];
+
+
+const MAX_FILL_CHUNKS: usize = 1000;
+
+
+fn full_pipe(path: &Path) -> Result<(fs::File, fs::File, fs::File), Box<dyn std::error::Error>> {
+    assert!(Command::new("mkfifo").arg(path).status()?.success());
+    let reader = fs::OpenOptions::new().read(true).custom_flags(NONBLOCK).open(path)?;
+    let mut filler = fs::OpenOptions::new().write(true).custom_flags(NONBLOCK).open(path)?;
+    let filled = (0..MAX_FILL_CHUNKS).all(|_| filler.write(&FILL_CHUNK).is_ok());
+    assert!(!filled);
+    let child_end = fs::OpenOptions::new().write(true).open(path)?;
+    Ok((reader, filler, child_end))
+}
+
+
+#[test]
+fn sighup_is_caught_before_the_start_reads_anything_even_when_its_stderr_is_full() -> TestResult {
+    let directory = tempdir()?;
+    let (_reader, _filler, child_end) = full_pipe(&directory.path().join("stderr.fifo"))?;
+    let guard = Guard(
+        Command::new(PROGRAM)
+            .arg(directory.path().join("absent.yaml"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(child_end)
+            .spawn()?,
+    );
+    let caught = (0..POLLS).any(|_| {
+        sighup_caught(guard.0.id()) || {
+            sleep(POLL);
+            false
+        }
+    });
+    assert!(caught);
     Ok(())
 }

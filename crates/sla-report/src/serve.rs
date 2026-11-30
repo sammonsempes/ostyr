@@ -7,7 +7,7 @@ use crate::report::default_report_limits;
 use crate::run::run_due;
 use crate::settings::{load_settings, open_reports, open_service_settings_from, Live, ServiceSettings};
 use crate::state::{read_state, write_state};
-use crate::types::{FiguresError, LiveFn, NowFn, PassFn, StateMap, WaitFn};
+use crate::types::{EarlyStream, FiguresError, LiveFn, NowFn, PassFn, StateMap, WaitFn};
 use core_audit::log::open_file_log;
 use core_config::reload::{current_config, ReloadEngine};
 use core_config::watch::watch_files;
@@ -46,6 +46,8 @@ pub enum ServeError {
     Usage,
     #[error("stopped at the round cap of {MAX_ROUNDS} rounds, restart the service")]
     RoundCap,
+    #[error("cannot register the reload signal")]
+    Signals(#[from] std::io::Error),
     #[error("{0}")]
     Failed(#[source] Box<dyn Error>),
 }
@@ -218,9 +220,20 @@ pub fn serve(max_rounds: u64, stop: &AtomicBool, live: &LiveFn<'_>, now: &NowFn<
 }
 
 
+/// The SIGHUP streams registered before any read, one per engine, queued until the engines exist.
+pub struct EarlyReload {
+    pub settings: EarlyStream,
+    pub reports: EarlyStream,
+}
+
+
+/// Registers SIGHUP now, so a reload signal during the start is queued and never kills the process: call it first, before any read.
 #[cfg(unix)]
-pub fn keep_signals<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Config>>) -> std::io::Result<impl Sized> {
-    core_config::signal::reload_on_signals(Arc::clone(engine), &[signal_hook::consts::SIGHUP])
+pub fn early_reload() -> std::io::Result<EarlyReload> {
+    Ok(EarlyReload {
+        settings: core_config::signal::early_signals()?,
+        reports: core_config::signal::early_signals()?,
+    })
 }
 
 
@@ -229,13 +242,34 @@ pub struct NoSignals;
 
 
 #[cfg(not(unix))]
-pub fn keep_signals<Config>(_engine: &Arc<ReloadEngine<Config>>) -> std::io::Result<NoSignals> {
-    Ok(NoSignals)
+pub fn early_reload() -> std::io::Result<EarlyReload> {
+    Ok(EarlyReload {
+        settings: NoSignals,
+        reports: NoSignals,
+    })
+}
+
+
+#[cfg(unix)]
+pub fn keep_signals<Config: Send + Sync + 'static>(early: EarlyStream, engine: &Arc<ReloadEngine<Config>>) -> impl Sized {
+    core_config::signal::reload_on_stream(early.reload, Arc::clone(engine))
+}
+
+
+#[cfg(not(unix))]
+pub fn keep_signals<Config>(_early: EarlyStream, _engine: &Arc<ReloadEngine<Config>>) -> NoSignals {
+    NoSignals
 }
 
 
 /// One start read of the settings; its tenant, audit file, report file and state file are fixed for the life of the process.
-pub fn serving(settings_file: &Path, max_rounds: u64, now: &NowFn<'_>, wait: &WaitFn<'_>) -> Result<(ServeEnd, bool), Box<dyn Error>> {
+pub fn serving(
+    settings_file: &Path,
+    max_rounds: u64,
+    early: EarlyReload,
+    now: &NowFn<'_>,
+    wait: &WaitFn<'_>,
+) -> Result<(ServeEnd, bool), Box<dyn Error>> {
     let start_settings: ServiceSettings = load_settings(settings_file)?;
     let scope = tenant_scope(&start_settings.tenant)?;
     let log = Arc::new(open_file_log(&start_settings.audit_file)?);
@@ -244,8 +278,8 @@ pub fn serving(settings_file: &Path, max_rounds: u64, now: &NowFn<'_>, wait: &Wa
     let reports_engine = Arc::new(open_reports(&first.reports_file, boxed_reload_audit(&log))?);
     let _settings_watch = watch_files(Arc::clone(&settings_engine), &[settings_file.to_path_buf()], DEBOUNCE)?;
     let _reports_watch = watch_files(Arc::clone(&reports_engine), std::slice::from_ref(&first.reports_file), DEBOUNCE)?;
-    let _settings_signals = keep_signals(&settings_engine)?;
-    let _reports_signals = keep_signals(&reports_engine)?;
+    let _settings_signals = keep_signals(early.settings, &settings_engine);
+    let _reports_signals = keep_signals(early.reports, &reports_engine);
     let mut state = read_state(&first.state_file)?;
     let stop = Arc::new(AtomicBool::new(false));
     flag_on_stop_signals(&stop)?;
@@ -263,8 +297,8 @@ pub fn serving(settings_file: &Path, max_rounds: u64, now: &NowFn<'_>, wait: &Wa
 
 
 /// `Ok` after a stop signal, `RoundCap` when `max_rounds` rounds ran, `Failed` for anything that stopped the start.
-pub fn start(settings_file: &Path, max_rounds: u64, now: &NowFn<'_>, wait: &WaitFn<'_>) -> Result<(), ServeError> {
-    let (end, stopped) = serving(settings_file, max_rounds, now, wait).map_err(ServeError::Failed)?;
+pub fn start(settings_file: &Path, max_rounds: u64, early: EarlyReload, now: &NowFn<'_>, wait: &WaitFn<'_>) -> Result<(), ServeError> {
+    let (end, stopped) = serving(settings_file, max_rounds, early, now, wait).map_err(ServeError::Failed)?;
     if stopped {
         Ok(())
     } else {
@@ -276,10 +310,11 @@ pub fn start(settings_file: &Path, max_rounds: u64, now: &NowFn<'_>, wait: &Wait
 
 
 pub fn run(arguments: &[String]) -> Result<(), ServeError> {
+    let early = early_reload()?;
     let settings_file = match arguments {
         [file] => Ok(file),
         _ => Err(ServeError::Usage),
     }?;
     install_logging().map_err(ServeError::Failed)?;
-    start(Path::new(settings_file), MAX_ROUNDS, &system_now, &pause)
+    start(Path::new(settings_file), MAX_ROUNDS, early, &system_now, &pause)
 }
