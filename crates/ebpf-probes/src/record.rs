@@ -3,7 +3,25 @@
 use std::io::Read;
 
 
-pub const EXEC_RECORD_BYTES: usize = 40;
+pub const EXEC_HEADER_WORDS: usize = 12;
+
+
+pub const EXEC_PATH_BYTES: usize = 256;
+
+
+pub const EXEC_RECORD_BYTES: usize = EXEC_HEADER_WORDS * WORD_BYTES + EXEC_PATH_BYTES;
+
+
+pub const LEGACY_EXEC_WORDS: usize = 10;
+
+
+pub const FILENAME_CUT: u32 = 1;
+
+
+pub const FILENAME_READ_ERROR: u32 = 2;
+
+
+pub const FILENAME_UNAVAILABLE: u32 = 4;
 
 
 pub const COMM_BYTES: usize = 16;
@@ -33,7 +51,17 @@ pub const STATUS_PATH_ERROR: u32 = 2;
 pub const STATUS_UNLINKED: u32 = 4;
 
 
-pub const RECORD_WORDS: usize = EXEC_RECORD_BYTES / WORD_BYTES;
+pub const RECORD_WORDS: usize = LEGACY_EXEC_WORDS;
+
+
+/// What the kernel could say about the executed file name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FilenameStatus {
+    Complete,
+    Cut,
+    ReadError,
+    Unavailable,
+}
 
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -44,6 +72,9 @@ pub struct ExecRecord {
     pub gid: u32,
     pub monotonic_ns: u64,
     pub comm: String,
+    pub filename_status: FilenameStatus,
+    pub filename_length: u32,
+    pub filename: String,
 }
 
 
@@ -70,6 +101,7 @@ pub enum DecodeError {
     FileWrongSize { got: usize },
     FileWrongKind { got: u32 },
     FileUnknownStatus { got: u32 },
+    ExecUnknownStatus { got: u32 },
 }
 
 
@@ -80,6 +112,7 @@ impl std::fmt::Display for DecodeError {
             DecodeError::FileWrongSize { got } => write!(formatter, "file record has {got} bytes, expected {FILE_RECORD_BYTES}"),
             DecodeError::FileWrongKind { got } => write!(formatter, "file record has kind {got}, expected {FILE_RECORD_KIND}"),
             DecodeError::FileUnknownStatus { got } => write!(formatter, "file record has unknown status bits {got}"),
+            DecodeError::ExecUnknownStatus { got } => write!(formatter, "exec record has unknown filename status {got}"),
         }
     }
 }
@@ -88,26 +121,44 @@ impl std::fmt::Display for DecodeError {
 impl std::error::Error for DecodeError {}
 
 
-/// Decodes one exec record; the comm is cut at the first NUL and every byte outside printable ASCII is escaped as `\xNN`.
+/// Decodes one exec record: exactly 304 bytes, a filename status that is none or exactly one known bit; the comm and the filename are cut at the first NUL and escaped as `escape_comm` does; a filename the kernel's own length does not confirm becomes a read error and the event is kept.
 pub fn decode_exec(bytes: &[u8]) -> Result<ExecRecord, DecodeError> {
     let wrong_size = DecodeError::WrongSize { got: bytes.len() };
     let mut rest = bytes;
-    let mut words = [[0u8; WORD_BYTES]; RECORD_WORDS];
+    let mut words = [[0u8; WORD_BYTES]; EXEC_HEADER_WORDS];
     words.iter_mut().try_for_each(|word| rest.read_exact(word)).map_err(|_| wrong_size)?;
-    let [pid, ppid, uid, gid, ns_low, ns_high, comm_0, comm_1, comm_2, comm_3] = words;
-    let monotonic_ns = u64::from(u32::from_le_bytes(ns_low)) | (u64::from(u32::from_le_bytes(ns_high)) << u32::BITS);
-    let record = ExecRecord {
-        pid: u32::from_le_bytes(pid),
-        ppid: u32::from_le_bytes(ppid),
-        uid: u32::from_le_bytes(uid),
-        gid: u32::from_le_bytes(gid),
+    (rest.len() == EXEC_PATH_BYTES).then_some(()).ok_or(wrong_size)?;
+    let [pid, ppid, uid, gid, ns_low, ns_high, comm_0, comm_1, comm_2, comm_3, status, length] = words.map(u32::from_le_bytes);
+    let monotonic_ns = u64::from(ns_low) | (u64::from(ns_high) << u32::BITS);
+    let comm_bytes = [comm_0, comm_1, comm_2, comm_3].map(u32::to_le_bytes).concat();
+    let (filename_status, filename) = judge_filename(status, length, rest)?;
+    Ok(ExecRecord {
+        pid,
+        ppid,
+        uid,
+        gid,
         monotonic_ns,
-        comm: escape_comm(&[comm_0, comm_1, comm_2, comm_3].concat()),
-    };
-    if rest.is_empty() {
-        Ok(record)
-    } else {
-        Err(wrong_size)
+        comm: escape_comm(&comm_bytes),
+        filename_status,
+        filename_length: length,
+        filename,
+    })
+}
+
+
+fn judge_filename(status: u32, length: u32, field: &[u8]) -> Result<(FilenameStatus, String), DecodeError> {
+    let text_bytes = field.iter().take_while(|byte| **byte != 0).count();
+    let expected = usize::try_from(length).ok().and_then(|total| total.checked_sub(1));
+    let confirmed = expected == Some(text_bytes);
+    let kept = escape_comm(field);
+    match status {
+        0 if confirmed => Ok((FilenameStatus::Complete, kept)),
+        FILENAME_CUT if text_bytes == EXEC_PATH_BYTES - 1 && usize::try_from(length).is_ok_and(|total| total > EXEC_PATH_BYTES) => {
+            Ok((FilenameStatus::Cut, kept))
+        }
+        0 | FILENAME_CUT | FILENAME_READ_ERROR => Ok((FilenameStatus::ReadError, String::new())),
+        FILENAME_UNAVAILABLE => Ok((FilenameStatus::Unavailable, String::new())),
+        other => Err(DecodeError::ExecUnknownStatus { got: other }),
     }
 }
 

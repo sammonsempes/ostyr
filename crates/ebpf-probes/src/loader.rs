@@ -1,8 +1,8 @@
 #![cfg(feature = "ebpf-load")]
 //! The production loader: load the exec probe from checked bytes, attach it, drain its ring. Proved by the `ebpf` workflow and the lab only.
 
-use crate::btf::{read_task_offsets, require_64_bit, Unsupported, REASON_UNREADABLE, VMLINUX_BTF_PATH};
-use crate::btf_file::{offset_globals, read_file_offsets, FileOffsets};
+use crate::btf::{find_task_offsets, open_btf, read_btf_bytes, require_64_bit, Unsupported, REASON_UNREADABLE, VMLINUX_BTF_PATH};
+use crate::btf_file::{exec_globals, find_exec_filename_offset, find_file_offsets, offset_globals, FileOffsets, EXEC_FILENAME_GLOBAL};
 use crate::capability::{create_unseen_from_reader, OSRELEASE_PATH};
 use crate::drain::{
     classify_read, decode_batch, drain_read, finish_drain, missing_exec_drain, poll_loop, run_steps, sum_per_cpu, unknown_line, unsupported_text,
@@ -157,17 +157,31 @@ fn kernel_create_unseen() -> bool {
 
 /// Loads every program of `table` and takes its maps from bytes already judged by `read_object`, without attaching; `check_object_bytes_for` judges the same bytes once, first.
 pub fn prepare_probes_from_bytes(bytes: &[u8], table: &[ProbeSpec]) -> Result<Probe, LoadError> {
+    prepare_probes_with(bytes, table, find_exec_filename_offset)
+}
+
+
+/// `prepare_probes_from_bytes` with the exec filename lookup injected (a live test makes it refuse); the kernel BTF is read once, through one handle, for every offset.
+pub fn prepare_probes_with(bytes: &[u8], table: &[ProbeSpec], filename_offset: fn(&[u8]) -> Result<u32, Unsupported>) -> Result<Probe, LoadError> {
     require_64_bit(usize::BITS)?;
-    let offsets = read_task_offsets(Path::new(VMLINUX_BTF_PATH))?;
+    let btf = open_btf(Path::new(VMLINUX_BTF_PATH)).and_then(read_btf_bytes)?;
+    let offsets = find_task_offsets(&btf)?;
     check_object_bytes_for(bytes, table)?;
     let real_parent = u64::from(offsets.real_parent);
     let tgid = u64::from(offsets.tgid);
-    let file_offsets = read_file_offsets(Path::new(VMLINUX_BTF_PATH));
+    let file_offsets = find_file_offsets(&btf);
     let file_globals = file_offsets.iter().flat_map(offset_globals).collect::<Vec<_>>();
+    let (filename_location, filename_reason) = exec_globals(filename_offset(&btf));
+    filename_reason
+        .iter()
+        .for_each(|reason| tracing::warn!("exec probe: the executable path is unavailable: {reason}"));
     let mut loader = EbpfLoader::new();
     loader
         .override_global("REAL_PARENT_OFFSET", &real_parent, true)
         .override_global("TGID_OFFSET", &tgid, true);
+    filename_location.iter().for_each(|value| {
+        loader.override_global(EXEC_FILENAME_GLOBAL, value, true);
+    });
     file_globals.iter().for_each(|(name, value)| {
         loader.override_global(name, value, true);
     });

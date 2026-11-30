@@ -1,16 +1,23 @@
 #![cfg(feature = "ebpf-live-test")]
 
 use aya::programs::loaded_programs;
+use ebpf_probes::btf::Unsupported;
 use ebpf_probes::drain::{KernelDropped, MAX_DRAIN_PER_POLL};
 use ebpf_probes::error::LoadError;
 use ebpf_probes::loader::{
-    drain_exec, drain_probes, load_exec_probe, load_exec_probe_from_bytes, prepare_probes_from_bytes, run_exec_probe, Probe, ProbeDrained,
+    attach_exec_probe, drain_exec, drain_probes, load_exec_probe, load_exec_probe_from_bytes, prepare_probes_from_bytes, prepare_probes_with,
+    run_exec_probe, Probe, ProbeDrained,
 };
 use ebpf_probes::object::{read_object, EXEC_OBJECT_PATH};
+use ebpf_probes::record::{escape_comm, ExecRecord, FilenameStatus};
 use ebpf_probes::shape::{ProbeSpec, ShapeError, EXEC_PROBE, FILE_PROBE, PROGRAM_NAME};
 use std::error::Error;
+use std::ffi::OsStr;
 use std::io::Write;
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -214,5 +221,362 @@ fn a_refused_file_program_leaves_exec_running_and_is_named() -> Result<(), Box<d
     let child = run_true_as_nobody()?;
     let drained = drain_exec(&mut probe, MAX_DRAIN_PER_POLL);
     assert!(drained.records.iter().any(|record| record.pid == child), "no exec record for pid {child}");
+    Ok(())
+}
+
+
+const NAME_LIMIT: usize = 255;
+
+
+const NAME_LIMIT_WITH_NUL: usize = 256;
+
+
+const RING_RECORDS: usize = 1680;
+
+
+const RACE_ATTEMPTS: u32 = 400;
+
+
+const FLOOD_EXECS: u32 = 200;
+
+
+const DOT_PAIRS: usize = 1998;
+
+
+const PAIR_BYTES: usize = 2;
+
+
+const HIGH_BYTE: u8 = 0xff;
+
+
+const LENGTH_OF_255: u32 = 256;
+
+
+const LENGTH_OF_256: u32 = 257;
+
+
+const LENGTH_OF_257: u32 = 258;
+
+
+const DIRECTORY_MODE: u32 = 0o755;
+
+
+const SCRIPT_BODY: &str = "#!/bin/sh\necho \"$0\"\n";
+
+
+const FEXECVE_SCRIPT: &str = "import os, signal\nsignal.alarm(120)\nfd = os.open('/usr/bin/true', os.O_RDONLY)\nos.execve(fd, ['true'], {})\n";
+
+
+const MEMFD_SCRIPT: &str =
+    "import ctypes, os, signal\nsignal.alarm(120)\nfd = ctypes.CDLL(None).syscall(319, b't1062', 0)\nos.write(fd, open('/usr/bin/true', 'rb').read())\nos.execve(fd, ['true'], {})\n";
+
+
+const DIRFD_SCRIPT: &str = "import ctypes, os, signal, sys\nsignal.alarm(120)\nlibc = ctypes.CDLL(None, use_errno=True)\nd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)\nargv = (ctypes.c_char_p * 2)(b'x', None)\nenvp = (ctypes.c_char_p * 1)(None)\nlibc.syscall(322, d, sys.argv[2].encode(), argv, envp, 0)\nos._exit(97)\n";
+
+
+const THREAD_SCRIPT: &str =
+    "import os, signal, sys, threading\nsignal.alarm(120)\nt = threading.Thread(target=lambda: os.execv(sys.argv[1], ['x']))\nt.start()\nt.join()\n";
+
+
+const RACE_SCRIPT: &str = "import ctypes, os, signal, sys, threading\nsignal.alarm(120)\nlibc = ctypes.CDLL(None, use_errno=True)\nnames = [sys.argv[1].encode(), sys.argv[2].encode()]\nbuf = ctypes.create_string_buffer(names[0], len(names[0]) + 1)\nargv = (ctypes.c_char_p * 2)(b'x', None)\nenvp = (ctypes.c_char_p * 1)(None)\nstop = []\ndef flip():\n    n = 0\n    while not stop:\n        n ^= 1\n        ctypes.memmove(buf, names[n], len(names[n]) + 1)\nthreading.Thread(target=flip, daemon=True).start()\nlibc.execve(buf, argv, envp)\nstop.append(1)\nos._exit(97)\n";
+
+
+fn scratch_dir(label: &str) -> Result<PathBuf, Box<dyn Error>> {
+    let directory = PathBuf::from(format!("/tmp/t1062-{}-{label}", std::process::id()));
+    std::fs::create_dir_all(&directory)?;
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(DIRECTORY_MODE))?;
+    Ok(directory)
+}
+
+
+fn install_file(source: &Path, destination: &Path) -> Result<(), Box<dyn Error>> {
+    let status = Command::new("install").arg("-m").arg("755").arg(source).arg(destination).status()?;
+    status.success().then_some(()).ok_or_else(|| format!("install failed: {status}"))?;
+    Ok(())
+}
+
+
+fn spawn_as_nobody(program: &OsStr, directory: &Path) -> Result<u32, Box<dyn Error>> {
+    let mut child = Command::new(program).current_dir(directory).uid(UNPRIVILEGED_UID).spawn()?;
+    let pid = child.id();
+    child.wait()?;
+    Ok(pid)
+}
+
+
+fn record_of(records: &[ExecRecord], pid: u32) -> Result<&ExecRecord, Box<dyn Error>> {
+    Ok(records
+        .iter()
+        .rev()
+        .find(|record| record.pid == pid)
+        .ok_or_else(|| format!("no exec record for pid {pid}"))?)
+}
+
+
+fn last_record_of(probe: &mut Probe, child: u32) -> Result<ExecRecord, Box<dyn Error>> {
+    let drained = drain_exec(probe, MAX_DRAIN_PER_POLL);
+    Ok(record_of(&drained.records, child)?.clone())
+}
+
+
+fn python_pid_record(probe: &mut Probe, script: &str, arguments: &[&OsStr]) -> Result<ExecRecord, Box<dyn Error>> {
+    let mut child = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(script)
+        .args(arguments)
+        .uid(UNPRIVILEGED_UID)
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    let pid = child.id();
+    child.wait()?;
+    last_record_of(probe, pid)
+}
+
+
+fn assert_complete(record: &ExecRecord, expected: &[u8]) {
+    assert_eq!(record.filename_status, FilenameStatus::Complete, "{record:?}");
+    assert_eq!(record.filename, escape_comm(expected), "{record:?}");
+    assert_eq!(usize::try_from(record.filename_length).ok(), Some(expected.len() + 1), "{record:?}");
+}
+
+
+#[test]
+fn a_tmp_exec_carries_its_absolute_path_and_a_relative_and_a_padded_one_carry_what_the_task_passed() -> Result<(), Box<dyn Error>> {
+    let directory = scratch_dir("paths")?;
+    let target = directory.join("x");
+    install_file(Path::new(TRUE_BINARY), &target)?;
+    let mut probe = load()?;
+    let absolute = spawn_as_nobody(target.as_os_str(), Path::new("/"))?;
+    let relative = spawn_as_nobody(OsStr::new("./x"), &directory)?;
+    let padded_text = format!("//{}/./x", directory.display().to_string().trim_start_matches('/'));
+    let padded = spawn_as_nobody(OsStr::new(&padded_text), Path::new("/"))?;
+    let drained = drain_exec(&mut probe, MAX_DRAIN_PER_POLL);
+    assert_complete(record_of(&drained.records, absolute)?, target.as_os_str().as_bytes());
+    assert_complete(record_of(&drained.records, relative)?, b"./x");
+    assert_complete(record_of(&drained.records, padded)?, padded_text.as_bytes());
+    assert_eq!(record_of(&drained.records, absolute)?.comm, "x");
+    assert_eq!(record_of(&drained.records, absolute)?.uid, UNPRIVILEGED_UID);
+    Ok(())
+}
+
+
+#[test]
+fn names_of_255_256_and_257_bytes_are_complete_then_cut_with_the_length_kept() -> Result<(), Box<dyn Error>> {
+    let directory = scratch_dir("lengths")?;
+    let base = directory.as_os_str().as_bytes().len() + 1;
+    let [short, exact, over] = [NAME_LIMIT, NAME_LIMIT_WITH_NUL, NAME_LIMIT_WITH_NUL + 1].map(|total| directory.join("n".repeat(total - base)));
+    [&short, &exact, &over]
+        .iter()
+        .try_for_each(|path| install_file(Path::new(TRUE_BINARY), path))?;
+    let mut probe = load()?;
+    let pids = [&short, &exact, &over].map(|path| spawn_as_nobody(path.as_os_str(), Path::new("/")));
+    let [short_pid, exact_pid, over_pid] = pids;
+    let drained = drain_exec(&mut probe, MAX_DRAIN_PER_POLL);
+    let first = record_of(&drained.records, short_pid?)?;
+    let second = record_of(&drained.records, exact_pid?)?;
+    let third = record_of(&drained.records, over_pid?)?;
+    assert_complete(first, short.as_os_str().as_bytes());
+    assert_eq!((first.filename.len(), first.filename_length), (NAME_LIMIT, LENGTH_OF_255));
+    assert_eq!(
+        (second.filename_status, second.filename_length, second.filename.len()),
+        (FilenameStatus::Cut, LENGTH_OF_256, NAME_LIMIT)
+    );
+    assert_eq!(
+        (third.filename_status, third.filename_length, third.filename.len()),
+        (FilenameStatus::Cut, LENGTH_OF_257, NAME_LIMIT)
+    );
+    assert!(exact.as_os_str().as_bytes().starts_with(second.filename.as_bytes()));
+    Ok(())
+}
+
+
+#[test]
+fn hostile_bytes_in_a_name_are_escaped_and_never_forge_a_line() -> Result<(), Box<dyn Error>> {
+    let directory = scratch_dir("bytes")?;
+    let mut raw_name = b"x\xff\x1b\n\"\\".to_vec();
+    raw_name.extend_from_slice("\u{202e}".as_bytes());
+    raw_name.extend_from_slice(b"{\"event\":\"ostyr.exec\"}");
+    let target = directory.join(OsStr::from_bytes(&raw_name));
+    install_file(Path::new(TRUE_BINARY), &target)?;
+    let mut probe = load()?;
+    let pid = spawn_as_nobody(target.as_os_str(), Path::new("/"))?;
+    let record = last_record_of(&mut probe, pid)?;
+    assert_complete(&record, target.as_os_str().as_bytes());
+    assert!(
+        record.filename.bytes().all(|byte| byte.is_ascii_graphic() || byte == b' '),
+        "{}",
+        record.filename
+    );
+    assert!(record.filename.contains("\\x5c") && record.filename.contains("\\xff") && record.filename.contains("\\x1b"));
+    assert!(record.filename.contains("\\x0a") && record.filename.contains("\\xe2\\x80\\xae"));
+    Ok(())
+}
+
+
+#[test]
+fn a_script_gives_the_script_and_a_symlink_gives_the_link() -> Result<(), Box<dyn Error>> {
+    let directory = scratch_dir("script")?;
+    let source = directory.join("source.sh");
+    std::fs::write(&source, SCRIPT_BODY)?;
+    let script = directory.join("script.sh");
+    install_file(&source, &script)?;
+    let link = directory.join("link");
+    std::os::unix::fs::symlink(TRUE_BINARY, &link)?;
+    let mut probe = load()?;
+    let script_pid = spawn_as_nobody(script.as_os_str(), Path::new("/"))?;
+    let link_pid = spawn_as_nobody(link.as_os_str(), Path::new("/"))?;
+    let drained = drain_exec(&mut probe, MAX_DRAIN_PER_POLL);
+    assert_complete(record_of(&drained.records, script_pid)?, script.as_os_str().as_bytes());
+    assert_complete(record_of(&drained.records, link_pid)?, link.as_os_str().as_bytes());
+    Ok(())
+}
+
+
+fn is_fd_path(text: &str, suffix: &str) -> bool {
+    text.strip_prefix("/dev/fd/")
+        .and_then(|rest| rest.strip_suffix(suffix))
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+
+#[test]
+fn fexecve_a_memfd_and_a_dirfd_with_a_relative_name_give_dev_fd_paths() -> Result<(), Box<dyn Error>> {
+    let directory = scratch_dir("fd")?;
+    install_file(Path::new(TRUE_BINARY), &directory.join("x"))?;
+    let mut probe = load()?;
+    let fexecve = python_pid_record(&mut probe, FEXECVE_SCRIPT, &[])?;
+    let memfd = python_pid_record(&mut probe, MEMFD_SCRIPT, &[])?;
+    let dirfd = python_pid_record(&mut probe, DIRFD_SCRIPT, &[directory.as_os_str(), OsStr::new("x")])?;
+    let long_relative = format!("{}x", "./".repeat(DOT_PAIRS));
+    let long = python_pid_record(&mut probe, DIRFD_SCRIPT, &[directory.as_os_str(), OsStr::new(&long_relative)])?;
+    assert!(is_fd_path(&fexecve.filename, ""), "{fexecve:?}");
+    assert!(is_fd_path(&memfd.filename, ""), "{memfd:?}");
+    assert!(is_fd_path(&dirfd.filename, "/x"), "{dirfd:?}");
+    assert_eq!((long.filename_status, long.filename.len()), (FilenameStatus::Cut, NAME_LIMIT), "{long:?}");
+    assert!(long.filename_length > u32::try_from(DOT_PAIRS * PAIR_BYTES)?, "{long:?}");
+    assert!(long.filename.starts_with("/dev/fd/"));
+    Ok(())
+}
+
+
+#[test]
+fn an_exec_from_a_non_leader_thread_is_recorded_under_the_process_id_with_its_path() -> Result<(), Box<dyn Error>> {
+    let directory = scratch_dir("thread")?;
+    let target = directory.join("x");
+    install_file(Path::new(TRUE_BINARY), &target)?;
+    let mut probe = load()?;
+    let record = python_pid_record(&mut probe, THREAD_SCRIPT, &[target.as_os_str()])?;
+    assert_complete(&record, target.as_os_str().as_bytes());
+    Ok(())
+}
+
+
+fn race_once(probe: &mut Probe, first: &Path, second: &Path) -> Result<String, Box<dyn Error>> {
+    let child = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(RACE_SCRIPT)
+        .arg(first)
+        .arg(second)
+        .uid(UNPRIVILEGED_UID)
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    let output = child.wait_with_output()?;
+    let printed = String::from_utf8(output.stdout)?.trim().to_string();
+    let record = last_record_of(probe, pid)?;
+    assert_eq!(record.filename, printed, "the record names a path the kernel did not run");
+    Ok(printed)
+}
+
+
+#[test]
+fn a_thread_rewriting_the_execve_path_buffer_never_changes_what_a_record_names() -> Result<(), Box<dyn Error>> {
+    let directory = scratch_dir("race")?;
+    let source = directory.join("source.sh");
+    std::fs::write(&source, SCRIPT_BODY)?;
+    let first = directory.join("aaaa");
+    let second = directory.join("bbbb");
+    install_file(&source, &first)?;
+    install_file(&source, &second)?;
+    let mut probe = load()?;
+    let wanted = [first.display().to_string(), second.display().to_string()];
+    let seen = (0..RACE_ATTEMPTS).try_fold(Vec::<String>::new(), |mut seen, _| -> Result<Vec<String>, Box<dyn Error>> {
+        if !wanted.iter().all(|name| seen.contains(name)) {
+            seen.push(race_once(&mut probe, &first, &second)?);
+        }
+        Ok(seen)
+    })?;
+    assert!(
+        wanted.iter().all(|name| seen.contains(name)),
+        "the flipper never landed on both names in {RACE_ATTEMPTS} runs: {seen:?}"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn an_undrained_storm_keeps_exactly_the_ring_and_counts_every_other_exec() -> Result<(), Box<dyn Error>> {
+    let mut probe = load()?;
+    (0..STORM_EXECS).try_for_each(|_| Command::new(TRUE_BINARY).status().map(drop))?;
+    let drained = drain_exec(&mut probe, MAX_DRAIN_PER_POLL);
+    let report = &drained.report;
+    let held = report.delivered + usize::try_from(report.limited)? + usize::try_from(report.refused)?;
+    let floor = u64::from(STORM_EXECS) - u64::try_from(RING_RECORDS)?;
+    assert_eq!(held, RING_RECORDS, "{report:?}");
+    assert!(
+        matches!(report.kernel_dropped, KernelDropped::Counted(count) if count >= floor),
+        "{report:?}"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_flood_of_255_byte_names_of_high_bytes_is_all_complete_and_bounded() -> Result<(), Box<dyn Error>> {
+    let directory = scratch_dir("flood")?;
+    let base = directory.as_os_str().as_bytes().len() + 1;
+    let target = directory.join(OsStr::from_bytes(&vec![HIGH_BYTE; NAME_LIMIT - base]));
+    install_file(Path::new(TRUE_BINARY), &target)?;
+    let mut probe = load()?;
+    let pids = (0..FLOOD_EXECS)
+        .map(|_| spawn_as_nobody(target.as_os_str(), Path::new("/")))
+        .collect::<Result<Vec<u32>, _>>()?;
+    let drained = drain_exec(&mut probe, MAX_DRAIN_PER_POLL);
+    let ours = drained.records.iter().filter(|record| pids.contains(&record.pid)).collect::<Vec<_>>();
+    assert!(!ours.is_empty());
+    ours.iter().for_each(|record| assert_complete(record, target.as_os_str().as_bytes()));
+    Ok(())
+}
+
+
+fn refuse_filename(_btf: &[u8]) -> Result<u32, Unsupported> {
+    Err(Unsupported("t1062 live refusal"))
+}
+
+
+#[test]
+fn a_refused_filename_lookup_leaves_exec_running_with_the_sentinel_and_no_name() -> Result<(), Box<dyn Error>> {
+    let bytes = read_object(Path::new(EXEC_OBJECT_PATH))?;
+    let mut probe = prepare_probes_with(&bytes, &[EXEC_PROBE, FILE_PROBE], refuse_filename)?;
+    attach_exec_probe(&mut probe)?;
+    let child = run_true_as_nobody()?;
+    let record = last_record_of(&mut probe, child)?;
+    assert_eq!(record.filename_status, FilenameStatus::Unavailable, "{record:?}");
+    assert_eq!((record.filename.as_str(), record.filename_length), ("", 0));
+    assert_eq!(record.comm, "true");
+    assert_eq!(record.uid, UNPRIVILEGED_UID);
+    Ok(())
+}
+
+
+#[test]
+fn the_object_records_the_executed_path_of_a_plain_true() -> Result<(), Box<dyn Error>> {
+    let mut probe = load()?;
+    let child = run_true_as_nobody()?;
+    let record = last_record_of(&mut probe, child)?;
+    assert_eq!(record.filename_status, FilenameStatus::Complete, "{record:?}");
+    assert_eq!(record.filename, TRUE_BINARY, "{record:?}");
     Ok(())
 }

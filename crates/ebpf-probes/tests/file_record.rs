@@ -1,6 +1,6 @@
 use ebpf_probes::record::{
-    decode_exec, decode_file, exec_time, file_time, DecodeError, FileRecord, FILE_HEADER_WORDS, FILE_PATH_BYTES, FILE_RECORD_BYTES, FILE_RECORD_KIND,
-    STATUS_PATH_ERROR, STATUS_TOO_LONG, STATUS_UNLINKED,
+    decode_exec, decode_file, exec_time, file_time, DecodeError, FileRecord, EXEC_RECORD_BYTES, FILE_HEADER_WORDS, FILE_PATH_BYTES,
+    FILE_RECORD_BYTES, FILE_RECORD_KIND, STATUS_PATH_ERROR, STATUS_TOO_LONG, STATUS_UNLINKED,
 };
 use std::error::Error;
 
@@ -98,7 +98,7 @@ fn a_record_decodes_every_field_at_its_offset() -> Result<(), Box<dyn Error>> {
         }
     );
     assert_eq!(file_time(&record), NS);
-    assert_eq!(exec_time(&decode_exec(&[0u8; EXEC_BYTES])?), 0);
+    assert_eq!(exec_time(&decode_exec(&[0u8; EXEC_RECORD_BYTES])?), 0);
     Ok(())
 }
 

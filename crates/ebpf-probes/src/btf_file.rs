@@ -243,6 +243,63 @@ pub const NS_COMMON_INUM: MemberSpec = MemberSpec {
 };
 
 
+pub const EXEC_STRUCT: &str = "trace_event_raw_sched_process_exec";
+
+
+pub const EXEC_FILENAME_GLOBAL: &str = "EXEC_FILENAME_LOC_OFFSET";
+
+
+pub const REASON_EXEC_MISSING: &str = "BTF has no struct trace_event_raw_sched_process_exec";
+
+
+pub const REASON_EXEC_DUPLICATE: &str = "duplicate struct trace_event_raw_sched_process_exec";
+
+
+pub const EXEC_FILENAME_LOC: MemberSpec = MemberSpec {
+    structure: EXEC_STRUCT,
+    member: "__data_loc_filename",
+    rule: Rule::Int(INT_BYTES),
+    missing: "struct trace_event_raw_sched_process_exec has no __data_loc_filename member",
+    bad: "struct trace_event_raw_sched_process_exec __data_loc_filename is not a 4-byte aligned integer inside the struct",
+};
+
+
+/// The byte offset of the exec tracepoint's `__data_loc_filename` word; a struct defined twice, missing, or a member of another shape is a fixed refusal.
+pub fn find_exec_filename_offset(data: &[u8]) -> Result<u32, Unsupported> {
+    let parsed = parse_structs(data, &[EXEC_STRUCT])?;
+    let lookup = lookup_of(&parsed);
+    let repeated = parsed.duplicated.first().copied().unwrap_or(false);
+    (!repeated).then_some(()).ok_or(Unsupported(REASON_EXEC_DUPLICATE))?;
+    let body = parsed.found.first().copied().flatten().ok_or(Unsupported(REASON_EXEC_MISSING))?;
+    let members = members_of(lookup.types, &body);
+    member_offset(
+        &lookup,
+        &members,
+        &body,
+        (EXEC_FILENAME_LOC.member, EXEC_FILENAME_LOC.missing),
+        EXEC_FILENAME_LOC.rule,
+    )
+    .map_err(|error| shape_reason(error, &EXEC_FILENAME_LOC))
+}
+
+
+/// Opens the BTF file once and reads the exec filename offset from that handle.
+pub fn read_exec_filename_offset(path: &Path) -> Result<u32, Unsupported> {
+    let file = open_btf(path)?;
+    let data = read_btf_bytes(file)?;
+    find_exec_filename_offset(&data)
+}
+
+
+/// What the loader does with the filename lookup: the value to set (none keeps the object's `u64::MAX` sentinel, which the kernel reads as unavailable) and the one fixed reason to log.
+pub fn exec_globals(found: Result<u32, Unsupported>) -> (Option<u64>, Option<&'static str>) {
+    match found {
+        Ok(offset) => (Some(u64::from(offset)), None),
+        Err(Unsupported(reason)) => (None, Some(reason)),
+    }
+}
+
+
 /// The rodata globals the kernel program reads, as name and value; the names are the `static` items of `ebpf/src/main.rs`.
 pub fn offset_globals(offsets: &FileOffsets) -> [(&'static str, u64); GLOBAL_COUNT] {
     [

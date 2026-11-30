@@ -29,7 +29,12 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .records
                     .iter()
                     .take(SHOWN_RECORDS)
-                    .map(|record| format!(" [pid={} ppid={} uid={} comm={}]", record.pid, record.ppid, record.uid, record.comm))
+                    .map(|record| {
+                        format!(
+                            " [pid={} ppid={} uid={} comm={} filename_status={:?} filename_length={} filename={}]",
+                            record.pid, record.ppid, record.uid, record.comm, record.filename_status, record.filename_length, record.filename
+                        )
+                    })
                     .collect();
                 if let Err(error) = writeln!(std::io::stdout(), "report {:?}{}", drained.report, shown.concat()) {
                     tracing::warn!("stdout closed: {error}");

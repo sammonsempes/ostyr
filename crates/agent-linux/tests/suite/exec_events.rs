@@ -10,7 +10,7 @@ use agent_linux::spool::append_within;
 use agent_linux::types::SpoolLock;
 use arc_swap::ArcSwap;
 use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
-use ebpf_probes::record::ExecRecord;
+use ebpf_probes::record::{ExecRecord, FilenameStatus};
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -152,6 +152,9 @@ fn record(pid: u32, uid: u32, comm: &str) -> ExecRecord {
         gid: uid,
         monotonic_ns: SECOND_NANOS,
         comm: comm.to_owned(),
+        filename_status: FilenameStatus::Unavailable,
+        filename_length: 0,
+        filename: String::new(),
     }
 }
 

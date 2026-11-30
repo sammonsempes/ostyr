@@ -20,7 +20,7 @@ const EXEC_EVENTS: &str = "exec events";
 const NO_MISSES: RecursionMisses = RecursionMisses::Counted(0);
 
 
-const RING_RECORDS_PER_INTERVAL: usize = 1365;
+const RING_RECORDS_PER_INTERVAL: usize = 1680;
 
 
 const MILLIS_PER_SECOND: u64 = 1000;
@@ -103,6 +103,8 @@ fn raw(pid: u32, monotonic_ns: u64) -> Vec<u8> {
     [pid, 1, 0, 0].iter().for_each(|word| bytes.extend_from_slice(&word.to_le_bytes()));
     bytes.extend_from_slice(&monotonic_ns.to_le_bytes());
     bytes.extend_from_slice(b"true\0\0\0\0\0\0\0\0\0\0\0\0");
+    [0u32, 1].iter().for_each(|word| bytes.extend_from_slice(&word.to_le_bytes()));
+    bytes.extend_from_slice(&[0u8; FILE_PATH_BYTES]);
     bytes
 }
 
@@ -488,10 +490,8 @@ fn a_file_batch_decodes_with_its_own_decoder_and_refuses_an_exec_record() -> Res
     assert_eq!(batch.first_refused_len, Some(EXEC_RECORD_BYTES));
     let mut exec_source = vec![raw_file(1, 1, b"/tmp/a")].into_iter();
     let wrong_way = decode_batch(&mut exec_source, &mut Limiter::default(), ANY_CAP, &EXEC_DECODER);
-    assert_eq!(
-        (wrong_way.records.len(), wrong_way.refused, wrong_way.first_refused_len),
-        (0, 1, Some(FILE_RECORD_BYTES))
-    );
+    assert_eq!((wrong_way.records.len(), wrong_way.refused, wrong_way.first_refused_len), (1, 0, None));
+    assert_eq!(EXEC_RECORD_BYTES, FILE_RECORD_BYTES);
     Ok(())
 }
 

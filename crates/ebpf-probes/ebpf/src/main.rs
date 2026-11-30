@@ -2,6 +2,7 @@
 #![no_main]
 
 use aya_ebpf::bindings::path;
+use aya_ebpf::helpers::generated::bpf_probe_read_kernel_str;
 use aya_ebpf::helpers::{
     bpf_d_path, bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_task, bpf_get_current_uid_gid, bpf_ktime_get_ns,
     bpf_probe_read_kernel,
@@ -9,9 +10,10 @@ use aya_ebpf::helpers::{
 use aya_ebpf::macros::{fexit, map, tracepoint};
 use aya_ebpf::maps::{PerCpuArray, RingBuf};
 use aya_ebpf::programs::{FExitContext, TracePointContext};
+use aya_ebpf::EbpfContext;
 
 
-const MAX_RING_BYTES: u32 = 64 * 1024;
+const MAX_RING_BYTES: u32 = 512 * 1024;
 
 
 const WORD_BITS: u32 = 32;
@@ -26,7 +28,31 @@ const COMM_WORD_BYTES: usize = 4;
 const COMM_WORDS: usize = 4;
 
 
-const RECORD_WORDS: usize = 10;
+const EXEC_HEADER_WORDS: usize = 12;
+
+
+const EXEC_PATH_BYTES: usize = 256;
+
+
+const EXEC_RECORD_BYTES: usize = EXEC_HEADER_WORDS * COMM_WORD_BYTES + EXEC_PATH_BYTES;
+
+
+const DATA_LOC_OFFSET_MASK: u32 = 0xffff;
+
+
+const DATA_LOC_LENGTH_SHIFT: u32 = 16;
+
+
+const FILENAME_UNAVAILABLE: u64 = u64::MAX;
+
+
+const FILENAME_CUT: u32 = 1;
+
+
+const FILENAME_READ_ERROR: u32 = 2;
+
+
+const FILENAME_UNAVAILABLE_STATUS: u32 = 4;
 
 
 const FILE_RING_BYTES: u32 = 256 * 1024;
@@ -74,6 +100,10 @@ const STATUS_UNLINKED: u32 = 4;
 #[link_section = "license"]
 #[used]
 static LICENSE: [u8; 13] = *b"Dual MIT/GPL\0";
+
+
+#[no_mangle]
+static EXEC_FILENAME_LOC_OFFSET: u64 = FILENAME_UNAVAILABLE;
 
 
 #[no_mangle]
@@ -164,10 +194,14 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 }
 
 
-fn global_offset(global: &'static u64) -> usize {
+fn global_value(global: &'static u64) -> u64 {
     // SAFETY: the reference points at a live static; the volatile read stops the compiler folding the loader-set value to its initialiser.
-    let offset = unsafe { core::ptr::read_volatile(global) };
-    offset as usize
+    unsafe { core::ptr::read_volatile(global) }
+}
+
+
+fn global_offset(global: &'static u64) -> usize {
+    global_value(global) as usize
 }
 
 
@@ -194,7 +228,7 @@ fn comm_words() -> [u32; COMM_WORDS] {
 }
 
 
-fn build_record() -> [u32; RECORD_WORDS] {
+fn build_record(status: u32, length: u32) -> [u32; EXEC_HEADER_WORDS] {
     let pid_tgid = bpf_get_current_pid_tgid();
     let uid_gid = bpf_get_current_uid_gid();
     // SAFETY: the helper takes no argument and returns the monotonic clock.
@@ -211,6 +245,8 @@ fn build_record() -> [u32; RECORD_WORDS] {
         comm_1,
         comm_2,
         comm_3,
+        status,
+        length,
     ]
 }
 
@@ -225,19 +261,79 @@ fn count_drop(drops: &PerCpuArray<u64>) {
 }
 
 
-fn emit_exec() {
-    if let Some(mut entry) = EXEC_EVENTS.reserve::<[u32; RECORD_WORDS]>(0) {
-        entry.write(build_record());
-        entry.submit(0);
+fn copy_filename(context: &TracePointContext, name: &mut [u8], location: u32) -> (u32, u32) {
+    let length = location.wrapping_shr(DATA_LOC_LENGTH_SHIFT);
+    let source = context.as_ptr().cast::<u8>().wrapping_add((location & DATA_LOC_OFFSET_MASK) as usize);
+    match u32::try_from(name.len()) {
+        Ok(capacity) => {
+            // SAFETY: the destination is the reserved record's own name slice and the size is the checked length of that very slice, so the helper writes at most name.len() bytes whatever the verifier proves; the source is the tracepoint's own copy of the name inside the context, read by a helper that faults safely.
+            let written = unsafe { bpf_probe_read_kernel_str(name.as_mut_ptr().cast(), capacity, source.cast()) };
+            let status = if written <= 0 {
+                FILENAME_READ_ERROR
+            } else if length > capacity {
+                FILENAME_CUT
+            } else if written == i64::from(length) {
+                0
+            } else {
+                FILENAME_READ_ERROR
+            };
+            (status, length)
+        }
+        Err(_) => (FILENAME_READ_ERROR, 0),
+    }
+}
+
+
+fn location_word(context: &TracePointContext, at: usize) -> Option<u32> {
+    // SAFETY: read_at copies four bytes from the context through bpf_probe_read_kernel, which faults safely, so an offset that is not readable gives Err and never a crash.
+    unsafe { context.read_at::<u32>(at) }.ok()
+}
+
+
+fn read_filename(context: &TracePointContext, name: &mut [u8]) -> (u32, u32) {
+    let offset = global_value(&EXEC_FILENAME_LOC_OFFSET);
+    if offset == FILENAME_UNAVAILABLE {
+        (FILENAME_UNAVAILABLE_STATUS, 0)
     } else {
-        count_drop(&EXEC_DROPS);
+        match usize::try_from(offset).ok().and_then(|at| location_word(context, at)) {
+            Some(word) => copy_filename(context, name, word),
+            None => (FILENAME_READ_ERROR, 0),
+        }
+    }
+}
+
+
+fn fill_exec_record(bytes: &mut [u8], context: &TracePointContext) -> Option<()> {
+    bytes.fill(0);
+    let (header, name_bytes) = bytes.split_at_mut_checked(EXEC_HEADER_WORDS * COMM_WORD_BYTES)?;
+    let (status, length) = read_filename(context, name_bytes);
+    if status & (FILENAME_READ_ERROR | FILENAME_UNAVAILABLE_STATUS) != 0 {
+        name_bytes.fill(0);
+    }
+    let words = build_record(status, length).map(u32::to_le_bytes);
+    header.iter_mut().zip(words.as_flattened()).for_each(|(slot, byte)| *slot = *byte);
+    Some(())
+}
+
+
+fn emit_exec(context: &TracePointContext) {
+    match EXEC_EVENTS.reserve_bytes(EXEC_RECORD_BYTES, 0) {
+        Some(mut entry) => {
+            if fill_exec_record(&mut entry, context).is_some() {
+                entry.submit(0);
+            } else {
+                entry.discard(0);
+                count_drop(&EXEC_DROPS);
+            }
+        }
+        None => count_drop(&EXEC_DROPS),
     }
 }
 
 
 #[tracepoint(name = "sched_process_exec", category = "sched")]
-pub fn sched_process_exec(_context: TracePointContext) -> u32 {
-    emit_exec();
+pub fn sched_process_exec(context: TracePointContext) -> u32 {
+    emit_exec(&context);
     0
 }
 
