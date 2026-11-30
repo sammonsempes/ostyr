@@ -26,8 +26,8 @@ readonly ALNUM='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 readonly LABEL_PATTERN="[$ALNUM]([$ALNUM-]{0,61}[$ALNUM])?"
 readonly NAME_PATTERN="^${LABEL_PATTERN}(\\.${LABEL_PATTERN})*\$"
 readonly NAME_MAX=253
-readonly TLS_FILES=(ca.crt pg_server.key pg_server.crt api_tls.key api_tls.crt gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt clickhouse_server.key clickhouse_server.crt agent_ca.crt agent_ca.key agent.key agent.crt)
-readonly NON_AGENT_FILES=(ca.crt pg_server.key pg_server.crt api_tls.key api_tls.crt gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt clickhouse_server.key clickhouse_server.crt)
+readonly TLS_FILES=(ca.crt pg_server.key pg_server.crt api_tls.key api_tls.crt gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt clickhouse_server.key clickhouse_server.crt zitadel_server.key zitadel_server.crt agent_ca.crt agent_ca.key agent.key agent.crt)
+readonly NON_AGENT_FILES=(ca.crt pg_server.key pg_server.crt api_tls.key api_tls.crt gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt clickhouse_server.key clickhouse_server.crt zitadel_server.key zitadel_server.crt)
 readonly AGENT_FILES=(agent_ca.crt agent_ca.key agent.key agent.crt)
 readonly AGENT_TENANT=default
 readonly AGENT_ID=lab-agent
@@ -36,6 +36,12 @@ readonly OCTET_PATTERN='^(25[012345]|2[01234][0123456789]|1[0123456789][01234567
 readonly HEX_LABEL_PATTERN='^0[xX][0123456789abcdefABCDEF]+$'
 readonly DIGITS_PATTERN='^[0123456789]+$'
 readonly BASE64_LENGTH=44
+readonly MASTERKEY_BYTES=24
+readonly MASTERKEY_LENGTH=32
+readonly ZITADEL_DATABASE=zitadel
+readonly ZITADEL_OUT_DIR=zitadel-out
+readonly ZITADEL_SETTINGS_DIR=zitadel-settings
+readonly ZITADEL_PLACEHOLDERS=(zitadel-out/login-client.pat zitadel-settings/oidc-client-secret)
 readonly PLATFORM_CN=ostyr-platform
 readonly NATS_PORT=4222
 readonly NATS_MAX_FILE_STORE=2G
@@ -44,7 +50,7 @@ readonly NATS_JS_PREFIX=JS.EVENTS.API
 readonly NATS_DEAD_SUBJECT='dead.events.*'
 readonly NATS_PULL_THRESHOLD=60s
 readonly NATS_CONSUMERS=(SIEM:siem_ingest:siem-ingest METRICS:metrics_ingest:metrics-ingest DETECTION:detection:detection)
-readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit)
+readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit zitadel zitadelschema zitadelsetup zitadelinit)
 readonly CLICKHOUSE_USERS=(schema ingest reader metrics events)
 readonly CLICKHOUSE_SUBNET=172.29.63.0/24
 readonly CLICKHOUSE_DATABASE=ostyr
@@ -173,6 +179,7 @@ expected_owner() {
     metricalerts_pg_password | metricalerts_clickhouse_password) printf '%s:%s' "$ALERTS_UID" "$ALERTS_UID" ;;
     detection_pg_password | nats_detection_password) printf '%s:%s' "$DETECTION_UID" "$DETECTION_UID" ;;
     nats_init_password) printf '%s:%s' "$NATSINIT_UID" "$NATSINIT_UID" ;;
+    zitadel_server.key | zitadel_masterkey | zitadel_db.yaml | zitadel-out/login-client.pat | zitadel-settings/oidc-client-secret) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
     *) printf '0:0' ;;
     esac
 }
@@ -454,6 +461,88 @@ make_copy_file() {
     fi
 }
 
+make_masterkey() {
+    local name=zitadel_masterkey temporary
+    if is_present "$SECRETS_DIR/$name"; then
+        check_present "$name" "$MASTERKEY_LENGTH"
+        if [[ ! "$(cat "$SECRETS_DIR/$name"; printf x)" =~ ^[A-Za-z0-9+/]{32}x$ ]]; then
+            printf 'error: %s is not the 32 base64 characters init.sh writes, remove it and rerun\n' "$SECRETS_DIR/$name" >&2
+            exit 1
+        fi
+    else
+        temporary="$(mktemp "$scratch/$name.XXXXXX")"
+        head -c "$MASTERKEY_BYTES" /dev/urandom | base64 -w 0 >"$temporary"
+        chown -h "$(expected_owner "$name")" "$temporary"
+        chmod "$(expected_mode "$name")" "$temporary"
+        ln "$temporary" "$SECRETS_DIR/$name"
+    fi
+}
+
+make_zitadel_db_yaml() {
+    local name=zitadel_db.yaml temporary
+    temporary="$(mktemp "$scratch/$name.XXXXXX")"
+    cat >"$temporary" <<CONF
+Database:
+  postgres:
+    Host: postgres
+    Port: 5432
+    Database: $ZITADEL_DATABASE
+    MaxOpenConns: 10
+    MaxIdleConns: 5
+    MaxConnLifetime: 30m
+    MaxConnIdleTime: 5m
+    User:
+      Username: $ZITADEL_DATABASE
+      Password: "${secret_text[zitadel_db_password]}"
+      SSL:
+        Mode: verify-full
+        RootCert: /run/secrets/pg_ca
+    Admin:
+      ExistingDatabase: $ZITADEL_DATABASE
+      Username: $ZITADEL_DATABASE
+      Password: "${secret_text[zitadel_db_password]}"
+      SSL:
+        Mode: verify-full
+        RootCert: /run/secrets/pg_ca
+CONF
+    if is_present "$SECRETS_DIR/$name"; then
+        check_present "$name"
+        if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then
+            printf 'error: %s is not the file init.sh renders from zitadel_db_password, delete it and run init again\n' "$name" >&2
+            exit 1
+        fi
+    else
+        chown -h "$(expected_owner "$name")" "$temporary"
+        chmod 0600 "$temporary"
+        ln "$temporary" "$SECRETS_DIR/$name"
+    fi
+}
+
+make_zitadel_placeholders() {
+    local directory name temporary
+    for directory in "$ZITADEL_OUT_DIR" "$ZITADEL_SETTINGS_DIR"; do
+        if [[ -L "$SECRETS_DIR/$directory" ]]; then
+            printf 'error: %s is a symlink, refused\n' "$SECRETS_DIR/$directory" >&2
+            exit 1
+        fi
+        mkdir -p "$SECRETS_DIR/$directory"
+        if [[ ! -d "$SECRETS_DIR/$directory" || "$(stat -c %u:%g:%a "$SECRETS_DIR/$directory")" != "$SERVICE_UID:$SERVICE_UID:700" ]]; then
+            chown -h "$SERVICE_UID:$SERVICE_UID" "$SECRETS_DIR/$directory"
+            chmod 0700 "$SECRETS_DIR/$directory"
+        fi
+    done
+    for name in "${ZITADEL_PLACEHOLDERS[@]}"; do
+        if is_present "$SECRETS_DIR/$name"; then
+            check_present "$name"
+        else
+            temporary="$(mktemp "$scratch/placeholder.XXXXXX")"
+            chown -h "$(expected_owner "$name")" "$temporary"
+            chmod 0600 "$temporary"
+            ln "$temporary" "$SECRETS_DIR/$name"
+        fi
+    done
+}
+
 make_leaf() {
     local name="$1" common_name="$2" alt_names="$3" scratch="$4" issuer="${5:-ca}" usage="${6:-serverAuth}"
     printf 'subjectAltName=%s\nbasicConstraints=critical,CA:FALSE\nextendedKeyUsage=%s\n' "$alt_names" "$usage" >"$scratch/$name.ext"
@@ -532,6 +621,7 @@ make_certificates() {
     make_leaf gateway_tls ostyr-gateway DNS:gateway "$scratch"
     make_leaf nats_server nats DNS:nats "$scratch"
     make_leaf clickhouse_server clickhouse DNS:clickhouse "$scratch"
+    make_leaf zitadel_server zitadel DNS:zitadel "$scratch"
     make_agent_files
     verify_scratch
     stage_agent_files
@@ -546,6 +636,8 @@ make_certificates() {
     stage_file nats_server.crt 0644 root:root
     stage_file clickhouse_server.key 0600 "$CLICKHOUSE_UID:$CLICKHOUSE_UID"
     stage_file clickhouse_server.crt 0644 root:root
+    stage_file zitadel_server.key 0600 "$SERVICE_UID:$SERVICE_UID"
+    stage_file zitadel_server.crt 0644 root:root
     publish_set
 }
 
@@ -575,7 +667,7 @@ make_agent_set() {
 }
 
 verify_scratch() {
-    openssl verify -CAfile "$scratch/ca.crt" "$scratch/pg_server.crt" "$scratch/api_tls.crt" "$scratch/gateway_tls.crt" "$scratch/nats_server.crt" "$scratch/clickhouse_server.crt" >/dev/null
+    openssl verify -CAfile "$scratch/ca.crt" "$scratch/pg_server.crt" "$scratch/api_tls.crt" "$scratch/gateway_tls.crt" "$scratch/nats_server.crt" "$scratch/clickhouse_server.crt" "$scratch/zitadel_server.crt" >/dev/null
 }
 
 missing_tls_files() {
@@ -639,4 +731,8 @@ make_copy_file metricalerts_pg_password pg_service_password
 make_copy_file metricalerts_clickhouse_password clickhouse_reader_password
 make_copy_file detection_pg_password pg_service_password
 make_copy_file nats_init_password nats_admin_password
+make_masterkey
+make_random_file zitadel_db_password base64
+make_zitadel_db_yaml
+make_zitadel_placeholders
 printf 'secrets ready in %s\n' "$SECRETS_DIR"

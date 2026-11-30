@@ -15,3 +15,6 @@ settings:
   key_file: /run/secrets/store_key
   compromised_list: /etc/ostyr/compromised.txt
   trusted_forwarders: 172.29.63.10
+  oidc: /etc/ostyr-zitadel/oidc.yaml
+  oidc_secret_file: /etc/ostyr-zitadel/oidc-client-secret
+  oidc_ca_file: /run/secrets/pg_ca

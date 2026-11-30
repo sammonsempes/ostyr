@@ -119,6 +119,7 @@ copy_into_vm "$IMAGE_DIR" image
 remote "command -v docker >/dev/null && command -v openssl >/dev/null && docker compose version >/dev/null 2>&1 || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io docker-compose-v2 openssl" >/dev/null
 remote "sudo systemctl daemon-reload && sudo systemctl restart docker" >/dev/null
 remote "cd image && sudo docker build -t ostyr-platform:local ."
+remote "cd image && sudo docker build --build-arg http_proxy=\$http_proxy --build-arg https_proxy=\$https_proxy -t ostyr-zitadel-init:local zitadel-init"
 
 expect "init.sh refuses a name starting with a dash before writing" absent remote "cd compose && sudo ./init.sh -x"
 expect "init.sh refuses a name with a space before writing" absent remote "cd compose && sudo ./init.sh 'a b'"
@@ -240,7 +241,8 @@ printf '%s\n' "$parsed_config"
 expect "the parsed configuration equals the committed projection" absent grep -q '^FAIL' <<<"$parsed_config"
 expect "the parsed configuration was checked (one ok line)" test "$(grep -c '^ok' <<<"$parsed_config")" -eq 1
 remote_stdin "sudo tee $VM_WORK_DIR/ecs-mapping.yaml >/dev/null" <"$REPO_DIR/crates/sigma-sql/mappings/ecs.yaml"
-static_mutation_output="$(remote "cd compose && sudo env STATIC_TEST_MAPPING_SOURCE=$VM_WORK_DIR/ecs-mapping.yaml tests/mutation-test.sh static" || true)"
+remote_stdin "sudo tee $VM_WORK_DIR/rbac.rs >/dev/null" <"$REPO_DIR/crates/core-auth/src/rbac.rs"
+static_mutation_output="$(remote "cd compose && sudo env STATIC_TEST_MAPPING_SOURCE=$VM_WORK_DIR/ecs-mapping.yaml STATIC_TEST_RBAC_SOURCE=$VM_WORK_DIR/rbac.rs tests/mutation-test.sh static" || true)"
 printf '%s\n' "$static_mutation_output"
 expect "every static mutant, dollar_default included, is refused by its named check in the lab" grep -q '^all mutants refused$' <<<"$static_mutation_output"
 mutation_output="$(remote "cd compose && sudo tests/mutation-test.sh parsed" || true)"
@@ -411,7 +413,7 @@ natsinit_rerun="$(remote "cd compose && sudo docker compose run --rm natsinit 2>
 printf '%s\n' "$natsinit_rerun"
 expect "a rerun of natsinit exits 0 and creates nothing" test "$(grep -c -e 'created' <<<"$natsinit_rerun")" = 0 -a "$(grep -c 'exit=0' <<<"$natsinit_rerun")" = 1
 expect "a rerun of natsinit leaves both streams and a durable unchanged" test "$(natsinit_state)" = "$natsinit_before"
-container_fingerprint="sudo docker compose ps -a -q | xargs sudo docker inspect --format '{{.Name}} {{.Id}} {{if or (eq .Name \"/ostyr-natsinit-1\") (eq .Name \"/ostyr-chschema-1\")}}-{{else}}{{.State.StartedAt}}{{end}}' | sort | sha256sum"
+container_fingerprint="sudo docker compose ps -a -q | xargs sudo docker inspect --format '{{.Name}} {{.Id}} {{if or (eq .Name \"/ostyr-natsinit-1\") (eq .Name \"/ostyr-chschema-1\") (eq .Name \"/ostyr-zitadelschema-1\") (eq .Name \"/ostyr-zitadelsetup-1\") (eq .Name \"/ostyr-zitadelinit-1\")}}-{{else}}{{.State.StartedAt}}{{end}}' | sort | sha256sum"
 expect "a second docker compose up -d recreates and restarts no container (the one-shots only run again)" test "$(remote "cd compose && $container_fingerprint")" \
     = "$(remote "cd compose && sudo docker compose up -d >/dev/null 2>&1; $container_fingerprint")"
 nats_box admin nats_admin_password stream edit events --max-bytes=2000000 --force >/dev/null
@@ -615,6 +617,35 @@ expect "plain HTTP 8123 is refused inside the network (curl exit 7)" test "$(cli
 expect "the native, TLS native, MySQL and PostgreSQL ports are refused (curl exit 7)" test "$(clickhouse_value native_9000)$(clickhouse_value native_tls_9440)$(clickhouse_value mysql_9004)$(clickhouse_value postgres_9005)" = 7777
 expect "plain HTTP on the TLS port gets no answer (curl exit not 0)" test "$(clickhouse_value plain_on_tls_port)" != 0
 remote "sudo ss -ltnp"
+zitadel_proofs="$(remote "cd compose && sudo bash tests/zitadel-proof.sh $vm_address")"
+printf '%s\n' "$zitadel_proofs"
+zitadel_value() {
+    printf '%s\n' "$zitadel_proofs" | sed -n "s/^$1 //p"
+}
+expect "zitadel is healthy and zitadelinit exited 0" test "$(zitadel_value zitadel_health)/$(zitadel_value zitadelinit_exit)" = "healthy/0"
+expect "the second zitadelinit run exits 0 and finishes by the same line" test "$(zitadel_value rerun_exit)/$(zitadel_value rerun_last_line)" = "0/zitadel provisioning finished:"
+expect "docker compose port zitadel prints no host port and no zitadel container publishes one" test "$(zitadel_value zitadel_port_output)/$(zitadel_value zitadel_published)" = "[:0]/[0]"
+expect "the probe works from the members (platform by name, zitadelinit by address)" test "$(zitadel_value control_platform_by_name)/$(zitadel_value control_zitadelinit_by_ip)" = "0/0"
+for service in web gateway relay siem metrics metricalerts detection playbooks natsinit chschema nats clickhouse; do
+    expect "$service cannot resolve or reach zitadel (6 and 28)" test "$(zitadel_value reach_name_$service)/$(zitadel_value reach_ip_$service)" = "6/28"
+done
+expect "postgres reaches zitadel only through zitadel_pg (name 0, the zitadel_net address 28)" test "$(zitadel_value reach_name_postgres)/$(zitadel_value reach_ip_postgres)" = "0/28"
+expect "the host LAN address and localhost have no zitadel port" test "$(zitadel_value reach_lan_address)$(zitadel_value reach_localhost)" != "00" -a "$(zitadel_value reach_localhost)" = 7
+expect "the instance key, the login token, the masterkey and the client secret are 0600 owned by 65532" test "$(zitadel_value mode_instance_key)/$(zitadel_value mode_login_token)/$(zitadel_value mode_masterkey)/$(zitadel_value mode_client_secret)" = "600 65532 1/600 65532/600 65532/600 65532"
+expect "no running container mounts the instance key directory" test "$(zitadel_value running_containers_mounting_key_directory)" = 0
+expect "no secret, JWT or bearer is in any argv (strace), docker inspect, log or image layer" test "$(zitadel_value secret_in_argv)$(zitadel_value jwt_or_bearer_in_argv)$(zitadel_value secret_in_inspect)$(zitadel_value secret_in_logs)$(zitadel_value secret_in_image_layers)" = 00000
+expect "the strace saw the curl calls (the argv check can see them)" test "$(zitadel_value strace_has_curl)" -gt 0
+expect "after provisioning only the decoy human exists, in the tenant organisation, with a password and a TOTP" test "$(zitadel_value readback_humans)/$(zitadel_value readback_decoy_methods)" = "ostyr-decoy/AUTHENTICATION_METHOD_TYPE_PASSWORD,AUTHENTICATION_METHOD_TYPE_TOTP" -a "$(zitadel_value readback_decoy_org)" = "$(zitadel_value readback_tenant_org)"
+expect "the two organisations are the admin one and the tenant one, the five roles exist" test "$(zitadel_value readback_organisations)/$(zitadel_value readback_roles)" = "ostyr-default,ostyr-instance-admin/administrator,analyst,auditor,reader,responder"
+expect "the login policy forces MFA with OTP only, no register, no external IdP, unknown names ignored, no email or phone login" test "$(zitadel_value readback_login_policy)" = "true false false true true true SECOND_FACTOR_TYPE_OTP"
+expect "lockout is 0/0, the complexity is 8 with upper, lower, number and symbol, login V2 is required at core-api" test "$(zitadel_value readback_lockout)/$(zitadel_value readback_complexity)/$(zitadel_value readback_feature_login_v2)" = "0/0/8 true true true true/true https://platform:8443/login"
+expect "the settings files hold the live client id, project id, tenant organisation id and the role claim" test "$(zitadel_value settings_client_id_matches)$(zitadel_value settings_audience_matches)$(zitadel_value settings_org_matches)$(zitadel_value settings_project_matches)$(zitadel_value settings_org_scope_matches)$(zitadel_value settings_role_map)" = "yesyesyesyes15"
+expect "the login client can list only itself, and cannot read the decoy, set a password, register a TOTP, create a user, add a member or read the admin organisation" test "$(zitadel_value login_client_list_users_v2)/$(zitadel_value login_client_list_users_management)/$(zitadel_value login_client_get_decoy)/$(zitadel_value login_client_set_password)/$(zitadel_value login_client_register_totp)/$(zitadel_value login_client_create_user)/$(zitadel_value login_client_add_instance_member)/$(zitadel_value login_client_get_admin_org)/$(zitadel_value login_client_list_orgs)" = "200 users login-client/403/403/403/403/403/403/403/403"
+zitadel_attacks="$(remote "cd compose && sudo bash tests/zitadel-attacks.sh")"
+printf '%s\n' "$zitadel_attacks"
+expect "eight refused provisioning files are each refused by name, with the organisations and users unchanged" test "$(grep -c '^attack_.*_message 1$' <<<"$zitadel_attacks")/$(grep -c '^attack_.*_state_unchanged yes$' <<<"$zitadel_attacks")" = "8/8"
+expect "the login client creates and deletes a session" test "$(zitadel_value login_client_session_create)/$(zitadel_value login_client_session_delete)" = "201/200"
+expect "25 failed password checks cost the same at the start and at the end (the tarpit is off), and the user is not locked" test "$(zitadel_value tarpit_last_avg_ms)" -lt "$(( $(zitadel_value tarpit_first_avg_ms) * 3 / 2 + 200 ))" -a "$(zitadel_value after_failures_user_check)" = 201
 
 if [[ "$failures" -ne 0 ]]; then
     printf '%s check(s) failed\n' "$failures" >&2
