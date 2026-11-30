@@ -59,6 +59,8 @@ pub enum StartupError {
     ZitadelLoginForbiddenByte { line: usize },
     #[error("the zitadel_login file is refused: {0}")]
     ZitadelLoginFile(&'static str),
+    #[error("zitadel_login is set and the accounts store holds {0} local account(s) with a password, a TOTP or a passkey")]
+    ZitadelStoreCredentials(usize),
     #[error("zitadel_login needs oidc and oidc_secret_file")]
     ZitadelWithoutOidc,
     #[error("the webauthn file holds a byte that is not allowed on line {line}")]

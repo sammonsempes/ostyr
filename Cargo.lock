@@ -1492,6 +1492,7 @@ dependencies = [
  "core-audit",
  "core-auth",
  "core-config",
+ "core-pg",
  "data-encoding",
  "getrandom 0.4.3",
  "http-body-util",

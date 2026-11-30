@@ -8,6 +8,7 @@ use crate::oidc::{callback_endpoint, start_endpoint};
 use crate::passkey::{finish_endpoint as passkey_finish_endpoint, start_endpoint as passkey_start_endpoint};
 use crate::state::{auth_context, auth_inputs, lock_auth, memory_only_accounts, prune_attempts, refresh_accounts};
 use crate::types::{AccessTable, SharedState};
+use crate::zitadel_flow::zitadel_login_flow;
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::StatusCode;
@@ -409,8 +410,16 @@ pub fn commit_login(app: &ApiState, request_id: &str, request: &LoginRequest, st
 }
 
 
-pub async fn login_flow(app: &ApiState, request_id: &str, source: IpAddr, bytes: Bytes) -> Result<Response, ApiError> {
+pub async fn login_flow(app: &SharedState, request_id: &str, source: IpAddr, bytes: Bytes) -> Result<Response, ApiError> {
     let parsed: LoginBody = serde_json::from_slice(&bytes).map_err(|_| ApiError::BadRequest)?;
+    match app.oidc.load_full().filter(|runtime| runtime.zitadel.is_some()) {
+        Some(runtime) => zitadel_login_flow(app, runtime, request_id, source, parsed).await,
+        None => local_login_flow(app, request_id, source, parsed).await,
+    }
+}
+
+
+pub async fn local_login_flow(app: &ApiState, request_id: &str, source: IpAddr, parsed: LoginBody) -> Result<Response, ApiError> {
     let request = login_request(parsed, source);
     admit_login(app, request_id, &request)?;
     let stored = stored_hash(app, &request.username);
