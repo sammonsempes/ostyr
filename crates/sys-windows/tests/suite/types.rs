@@ -5,6 +5,9 @@ use sys_windows::types::{Sha256Digest, SignerChain};
 pub type ConfigChange = Box<dyn Fn(&mut sys_windows::types::ConfigReadback)>;
 
 
+pub type WireChange = Box<dyn Fn(&mut sys_windows::isolation_wire::WireFilter)>;
+
+
 pub type TestResult = Result<(), Box<dyn Error>>;
 
 

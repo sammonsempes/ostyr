@@ -28,6 +28,12 @@ const FOREIGN_PROVIDER: u128 = 0x5678;
 const LOW_WEIGHT: u16 = 100;
 
 
+const PERSISTENT_FLAG: u32 = 1;
+
+
+const DISABLED_FLAG: u32 = 0x10;
+
+
 fn expected() -> Result<Vec<FilterSpec>, IsolationError> {
     render_plan(&IsolationPlan {
         endpoints: vec![SocketAddr::new(IpAddr::V4(DOCUMENTATION_V4), PORT)],
@@ -52,6 +58,8 @@ fn provider() -> ProviderInfo {
     ProviderInfo {
         key: PROVIDER_KEY,
         persistent: true,
+        flags: PERSISTENT_FLAG,
+        has_service_name: false,
     }
 }
 
@@ -211,6 +219,16 @@ fn existing_objects_must_match_what_isolation_creates() -> TestResult {
         ..provider()
     };
     assert_eq!(fault_of(check_existing(Some(&loose), None)), Some(ObjectFault::ProviderNotPersistent));
+    let disabled = ProviderInfo {
+        flags: PERSISTENT_FLAG | DISABLED_FLAG,
+        ..provider()
+    };
+    assert_eq!(fault_of(check_existing(Some(&disabled), None)), Some(ObjectFault::ProviderDisabled));
+    let serviced = ProviderInfo {
+        has_service_name: true,
+        ..provider()
+    };
+    assert_eq!(fault_of(check_existing(Some(&serviced), None)), Some(ObjectFault::ProviderService));
     let light = SubLayerInfo {
         weight: LOW_WEIGHT,
         ..sublayer()
