@@ -78,7 +78,7 @@ readonly SKIPS=(
     "sys-windows|the_agent_process_is_refused|Wine aborts on the unimplemented kernel32 IsProcessCritical"
 )
 
-readonly CLIPPY_CRATES=(sys-windows agent-windows agent-channel)
+readonly CLIPPY_CRATES=(sys-windows agent-windows agent-channel agent-command)
 failed_total=0
 clippy_args=()
 for crate in "${CLIPPY_CRATES[@]}"; do clippy_args+=(-p "$crate"); done
