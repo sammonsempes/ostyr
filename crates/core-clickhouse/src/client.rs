@@ -24,7 +24,9 @@ pub const USER_HEADER: &str = "X-ClickHouse-User";
 pub const KEY_HEADER: &str = "X-ClickHouse-Key";
 
 
-pub const PARSE_CODES: [u32; 8] = [6, 26, 27, 38, 41, 53, 117, 190];
+pub const PARSE_CODES: [u32; 24] = [
+    6, 25, 26, 27, 38, 41, 53, 69, 70, 72, 117, 128, 130, 131, 190, 321, 349, 376, 407, 441, 467, 675, 676, 691,
+];
 
 
 /// Bundled web roots without a CA file, only that CA with one; no redirect, no environment proxy, https only when asked.
