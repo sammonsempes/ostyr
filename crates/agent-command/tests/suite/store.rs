@@ -276,8 +276,7 @@ fn a_state_file_open_to_group_or_other_is_refused() -> TestResult {
 
 #[test]
 fn an_unreadable_state_path_is_an_io_error() -> TestResult {
-    let setup = setup()?;
-    let beneath_a_file = setup.keys_path.join("sequence");
-    assert!(matches!(check_state_private(&beneath_a_file), Err(StoreError::Io { .. })));
+    let with_a_nul_byte = std::path::Path::new("sequence\0state");
+    assert!(matches!(check_state_private(with_a_nul_byte), Err(StoreError::Io { .. })));
     Ok(())
 }
