@@ -263,3 +263,15 @@ pub const READ_BYTES_MARGIN: u64 = 1_048_576;
 
 
 pub const READ_BYTES_BOUND: u64 = MAX_READ_BYTES - READ_BYTES_MARGIN;
+
+
+/// The most objects one export page serves.
+pub const MAX_EXPORT_LIMIT: usize = 500;
+
+
+/// The longest `next` token read: the cursor of a 2 048-byte value is about 5 600 characters.
+pub const MAX_EXPORT_NEXT_BYTES: usize = 8_192;
+
+
+/// The bytes one export reply may hold: one probe row more than the page limit, each at the line cap.
+pub const MAX_EXPORT_REPLY_BYTES: u64 = (MAX_EXPORT_LIMIT as u64 + 1) * MAX_LINE_BYTES as u64;

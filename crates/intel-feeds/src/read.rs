@@ -248,11 +248,17 @@ impl From<StoredRow> for Ioc {
 
 /// A stored row that is too broad, fails `canonicalise` or differs from its canonical form is refused again here.
 pub fn refuse_broad(row: StoredRow) -> Result<StoredRow, RowError> {
-    match canonicalise(row.ioc_type, &row.value) {
+    refuse_canon(row.ioc_type, &row.value).map(|()| row)
+}
+
+
+/// The same rule on a type and a value: too broad, not canonical, or differing from its canonical form is refused.
+pub fn refuse_canon(ioc_type: IocType, value: &str) -> Result<(), RowError> {
+    match canonicalise(ioc_type, value) {
         Err(CanonError::TooBroad) => Err(RowError::TooBroad),
         Err(_) => Err(RowError::NotCanonical),
-        Ok(canonical) if canonical.value != row.value || canonical.ioc_type != row.ioc_type => Err(RowError::NotCanonical),
-        Ok(_) => Ok(row),
+        Ok(canonical) if canonical.value != value || canonical.ioc_type != ioc_type => Err(RowError::NotCanonical),
+        Ok(_) => Ok(()),
     }
 }
 
