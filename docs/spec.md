@@ -190,7 +190,7 @@ VDI environments (Citrix, Azure Virtual Desktop, VMware Horizon) and machines cl
 | Behavioural blocking | Tetragon: SIGKILL and system call override before the action executes; BPF-LSM when the kernel allows it |
 | File scanning | **YARA-X**, with threat intel hashes |
 | Network blocking | **nftables** |
-| Logs | journald / syslog through **Vector** |
+| Logs | journald / syslog through the agent and `siem-ingest` (Vector was dropped: its `nats` source gives no end-to-end acknowledgement) |
 | Older kernel fallback | **Reduced eBPF**: Tetragon limited to the available probes, reactive kill by the agent |
 
 **Containers.** Tetragon links each event to its container and enriches it with the runtime metadata (containerd, Docker, CRI-O): image, container name, pod, Kubernetes namespace. This makes it possible to detect container escapes, privileged containers and container **drift** (execution of a binary absent from the original image).
@@ -512,7 +512,7 @@ These three functions always produce a visible and verifiable result (query, par
 
 **Assisted import of log sources.**
 
-- The user provides a log sample from an unsupported source; the AI proposes a parser (Vector) and the mapping to ECS.
+- The user provides a log sample from an unsupported source; the AI proposes a parser (a `siem-ingest` rule) and the mapping to ECS.
 - The parser is validated deterministically on the sample (parse rate, mandatory fields), reviewed by a human, then versioned like any configuration.
 
 **Rule migration from other SIEMs.**
@@ -1008,7 +1008,7 @@ Licences to be checked at every release; state known at the time of writing:
 | YARA-X, Unbound, OpenCanary, ipmitool | BSD | No particular constraint |
 | lldpd | ISC | No particular constraint |
 | Atomic Red Team, CrowdSec, Ollama, ProjectDiscovery tools (subfinder, naabu, httpx, nuclei), gitleaks, NanoMDM, winget | MIT | No particular constraint |
-| Kea, Vector, OpenTofu | MPL 2.0 | Changes to the files concerned must be published |
+| Kea, OpenTofu | MPL 2.0 | Changes to the files concerned must be published |
 | Suricata | GPLv2 | Run as a separate process, not linked to the platform code |
 | USBGuard, smartmontools, NUT | GPLv2 or later (NUT Python scripts GPLv3 or later) | Run as separate processes, not linked to the platform code |
 | Zitadel, RustDesk (`hbbs`, `hbbr` and the project build of the endpoint service), Garage | AGPL-3.0 | Separate processes; the RustDesk project build publishes its sources |
@@ -1097,7 +1097,7 @@ These functions belong to the monitoring, on-call and status page modules (secti
 ### Metrics pipeline
 
 - **What it does.** The agent samples host metrics (CPU per core and pressure, memory and swap, disk I/O and space and inodes, network counters, temperature and fan sensors, OOM kills, reboots with their cause, uptime, system call counts through eBPF) and sends them on the agent channel. Applications and services can push metrics in OTLP to the agent or the platform.
-- **Components.** The agent's own collectors, with osquery tables and the eBPF probes of section 5; the agent channel; Vector and NATS JetStream for transport; ClickHouse for storage. The OpenTelemetry protocol is the only external format; no Prometheus, VictoriaMetrics or Grafana.
+- **Components.** The agent's own collectors, with osquery tables and the eBPF probes of section 5; the agent channel; `siem-ingest` and NATS JetStream for transport; ClickHouse for storage. The OpenTelemetry protocol is the only external format; no Prometheus, VictoriaMetrics or Grafana.
 - **State.** ClickHouse. Raw samples roll up by materialised views into 1 minute, 1 hour and 1 day tables, each with its own TTL and storage policy (targets in section 3).
 - **Requirements.**
   - The sampling interval and the list of metrics per role are declared in the agent policy; a change applies without a service restart.
@@ -1274,7 +1274,7 @@ These functions belong to the RMM and MDM modules. They are the highest-risk par
 ### Site collector
 
 - **What it does.** An Ostyr role installed at a remote site that receives, on the local network, what agentless equipment pushes: syslog, SNMP traps, NetFlow, sFlow and IPFIX, and Redfish events. It runs checks (section 20) and probes (section 23) from that site, buffers on disk and forwards to the platform.
-- **Components.** The Ostyr agent in collector role, with Vector for syslog and flows; the agent channel outbound only.
+- **Components.** The Ostyr agent in collector role, which receives syslog and flows itself (`site-collector`); the agent channel outbound only.
 - **State.** A bounded disk buffer on the collector; everything else on the platform.
 - **Requirements.**
   - The collector opens listening ports only on the local network, for the declared protocols and sources, and none towards the Internet.
