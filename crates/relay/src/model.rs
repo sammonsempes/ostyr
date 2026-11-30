@@ -1,11 +1,12 @@
 use crate::settings::deserialize_address;
 use crate::types::{BoxRead, BoxWrite, ConnectFn};
+use admission::model::Gate;
+pub use admission::model::{Permit, Refusal};
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -104,9 +105,6 @@ pub const ACCEPT_ERROR_PAUSE_MILLIS: u64 = 100;
 
 
 pub const MAX_SETTINGS_BYTES: u64 = 4096;
-
-
-pub const IPV6_HOST_BITS: u32 = 64;
 
 
 pub const DEBOUNCE_MILLIS: u64 = 300;
@@ -217,34 +215,10 @@ pub enum End {
 }
 
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum Refusal {
-    #[error("the total connection cap is reached")]
-    Total,
-    #[error("the per-source connection cap is reached")]
-    Source,
-}
-
-
-#[derive(Debug, Default)]
-pub struct AdmissionState {
-    pub total: usize,
-    pub sources: HashMap<IpAddr, usize>,
-}
-
-
-#[derive(Debug)]
+/// The shared caps plus the live count the shutdown waits on.
 pub struct Admission {
-    pub state: Mutex<AdmissionState>,
-    pub live: watch::Sender<usize>,
-}
-
-
-/// Held from before the upstream connect until both sockets are closed.
-#[derive(Debug)]
-pub struct Permit {
-    pub admission: Arc<Admission>,
-    pub source: IpAddr,
+    pub gate: Arc<Gate>,
+    pub live: Arc<watch::Sender<usize>>,
 }
 
 
