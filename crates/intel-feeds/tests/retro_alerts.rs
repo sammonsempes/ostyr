@@ -15,16 +15,13 @@ use intel_feeds::retro_alerts::{
     alert_of, build_alerts, entity_outcome, event_id_of, micros_of, store_run, truncated_alert, AlertsError, BuildError, REFUSED_MIXED,
     REFUSED_TOO_LONG, RETRO_RULE_ID, RETRO_TITLE, TRUNCATED_RULE_ID, TRUNCATED_TITLE,
 };
-use intel_feeds::sample::BLANK_LETTERS;
+use intel_feeds::sample::is_unsafe_char;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 use time::macros::{date, datetime};
 use time::{Date, OffsetDateTime};
 use types::TestResult;
-
-
-const HEX_RADIX: u32 = 16;
 
 
 const FIRST: OffsetDateTime = datetime!(2026-11-03 01:00:00 UTC);
@@ -267,23 +264,26 @@ fn the_event_id_depends_on_every_key_part_and_not_on_the_counts() -> TestResult 
 
 
 #[test]
-fn blank_rendering_letters_in_a_host_are_mapped_and_the_list_is_status_pages() -> TestResult {
+fn blank_rendering_letters_in_a_host_are_mapped() -> TestResult {
     let alert = alert_of(&group("203.0.113.0/24", "a\u{3164}b\u{115F}"), NOW_MICROS)?;
     assert_eq!(alert.host_name, Some(named("a\u{3164}b\u{115F}")?));
-    let source = include_str!("../../status-page/src/store.rs");
-    let block = source
-        .split("INVISIBLE_CHARACTERS: [char; ")
-        .nth(1)
-        .and_then(|rest| rest.split("];").next())
-        .ok_or("no status-page list")?;
-    let theirs: Vec<char> = block
-        .split("'\\u{")
-        .skip(1)
-        .filter_map(|part| part.split("}'").next())
-        .filter_map(|hex| u32::from_str_radix(hex, HEX_RADIX).ok())
+    Ok(())
+}
+
+
+#[test]
+fn unsafe_char_equals_the_visible_text_composition_over_every_scalar() -> TestResult {
+    let wrong: Vec<char> = (0..=char::MAX as u32)
         .filter_map(char::from_u32)
+        .filter(|character| is_unsafe_char(*character) != (*character == '\\' || visible_text::is_invisible(*character)))
         .collect();
-    assert_eq!(theirs.as_slice(), BLANK_LETTERS.as_slice());
+    assert!(wrong.is_empty());
+    assert!(is_unsafe_char('\u{16FE4}'));
+    assert!(is_unsafe_char('\u{1D159}'));
+    assert!(is_unsafe_char('\u{FE0F}'));
+    assert!(is_unsafe_char('\u{3164}'));
+    assert!(!is_unsafe_char('a'));
+    assert!(!is_unsafe_char(' '));
     Ok(())
 }
 
