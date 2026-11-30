@@ -556,3 +556,44 @@ fn a_time_outside_the_utc_range_is_skipped_not_a_panic() -> Result<(), Box<dyn E
 
 
 const COPIES: u64 = 2;
+
+
+const OLD_HIDDEN: [unicode_general_category::GeneralCategory; 4] = [
+    unicode_general_category::GeneralCategory::Control,
+    unicode_general_category::GeneralCategory::Format,
+    unicode_general_category::GeneralCategory::LineSeparator,
+    unicode_general_category::GeneralCategory::ParagraphSeparator,
+];
+
+
+const MAX_SCALAR: u32 = 0x10FFFF;
+
+
+#[test]
+fn every_scalar_hidden_before_is_still_hidden() -> Result<(), Box<dyn Error>> {
+    let lost = (0..=MAX_SCALAR)
+        .filter_map(char::from_u32)
+        .filter(|character| OLD_HIDDEN.contains(&unicode_general_category::get_general_category(*character)) && !is_hidden(*character))
+        .count();
+    assert_eq!(lost, 0);
+    Ok(())
+}
+
+
+#[test]
+fn blank_characters_and_variation_selectors_are_hidden() -> Result<(), Box<dyn Error>> {
+    [
+        '\u{034F}',
+        '\u{3164}',
+        '\u{2800}',
+        '\u{FE0F}',
+        '\u{E0100}',
+        '\u{13441}',
+        '\u{E000}',
+        '\u{378}',
+    ]
+    .iter()
+    .for_each(|character| assert!(is_hidden(*character)));
+    assert!(!is_hidden(' ') && !is_hidden('\u{3000}'));
+    Ok(())
+}

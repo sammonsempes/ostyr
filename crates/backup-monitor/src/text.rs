@@ -1,17 +1,14 @@
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
-use unicode_general_category::{get_general_category, GeneralCategory};
+use visible_text::is_invisible;
 
 
 pub const ID_HEX_LEN: usize = 64;
 
 
-/// True for control, format (bidirectional and zero-width included) and line or paragraph separator characters.
+/// True for every character `visible_text::is_invisible` refuses: control, format, separators, private-use, unassigned, blanks, variation selectors.
 pub fn is_hidden(character: char) -> bool {
-    matches!(
-        get_general_category(character),
-        GeneralCategory::Control | GeneralCategory::Format | GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator
-    )
+    is_invisible(character)
 }
 
 

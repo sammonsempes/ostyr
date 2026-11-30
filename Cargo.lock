@@ -801,6 +801,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-general-category",
+ "visible-text",
 ]
 
 [[package]]

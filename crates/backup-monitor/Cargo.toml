@@ -18,7 +18,7 @@ tokio = { version = "1", features = ["rt", "macros", "time", "sync", "signal", "
 tokio-postgres = "0.7"
 tracing = "0.1"
 tracing-subscriber = "0.3"
-unicode-general-category = "1"
+visible-text = { version = "0.0.0", path = "../visible-text" }
 
 [target.'cfg(unix)'.dependencies]
 net-topology = { version = "0.0.0", path = "../net-topology" }
@@ -26,6 +26,7 @@ rustix = { version = "1.1", features = ["process", "fs"] }
 signal-hook = "0.4.6"
 
 [dev-dependencies]
+unicode-general-category = "1"
 pg-fake = { version = "0.0.0", path = "../pg-fake" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 tempfile = "3"
