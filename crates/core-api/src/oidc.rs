@@ -7,6 +7,7 @@ use crate::routes::{REASON_LOCKED, REASON_TABLE_FULL, TOKEN_TYPE};
 use crate::server::{read_private, read_public};
 use crate::state::{auth_context, auth_inputs, lock_auth, remember_callback_account};
 use crate::types::SharedState;
+use crate::zitadel_flow::ensure_local_login;
 use crate::zitadel_login::load_zitadel;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{ConnectInfo, Query, State};
@@ -263,6 +264,7 @@ pub fn start_response(location: &str) -> Result<Response, ApiError> {
 
 
 pub async fn start_flow(app: &SharedState, request_id: &str, peer: IpAddr) -> Result<Response, ApiError> {
+    ensure_local_login(app)?;
     let (worker, id, source) = (app.clone(), request_id.to_owned(), rate_key(peer).to_string());
     let location = spawn_blocking(move || begin(&worker, &id, &source)).await.map_err(|error| {
         tracing::error!(%error, "OIDC start task failed");

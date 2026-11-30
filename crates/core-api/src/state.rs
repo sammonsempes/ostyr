@@ -30,7 +30,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use time::{Duration, OffsetDateTime};
 use tokio::sync::Semaphore;
@@ -166,6 +166,10 @@ pub fn build_state(
         sender_slots: SenderSlots::default(),
         sender_pool: detached_pool(MAX_TRACE_DECODES),
         sender_refused: AtomicU64::new(0),
+        zitadel_sources: ConnectionTable::default(),
+        zitadel_refused: AtomicU64::new(0),
+        zitadel_down: AtomicBool::new(false),
+        zitadel_outages: AtomicU64::new(0),
     })
 }
 

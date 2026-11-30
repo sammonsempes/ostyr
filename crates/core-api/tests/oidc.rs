@@ -1264,11 +1264,14 @@ fn an_idp_group_mapped_to_a_webauthn_role_is_refused_at_load() -> TestResult {
 const ANCHOR_LINE: usize = 6;
 
 
+const ZITADEL_OIDC_EXTRA: &str = "organisation_id: \"123\"\nmfa_amr: [pwd, otp]\n";
+
+
 const ZITADEL_TEXT: &str = "base_url: https://idp.example\nlogin_base_uri: https://login.example/login\norganisation_id: \"123\"\ntenant: acme\nlogin_client_token_file: /run/token\n";
 
 
 fn zitadel_files_in(dir: &Path, zitadel_text: &str) -> Result<OidcFiles, TestError> {
-    let mut files = oidc_files_in(dir, CONFIG_TEXT)?;
+    let mut files = oidc_files_in(dir, &format!("{CONFIG_TEXT}{ZITADEL_OIDC_EXTRA}"))?;
     let zitadel = dir.join("zitadel.yaml");
     fs::write(&zitadel, zitadel_text)?;
     files.zitadel_login = Some(zitadel);
@@ -1362,5 +1365,43 @@ fn a_bad_zitadel_file_refuses_the_whole_runtime() -> TestResult {
     let mut missing = zitadel_files_in(dir.path(), ZITADEL_TEXT)?;
     missing.zitadel_login = Some(dir.path().join("absent.yaml"));
     assert!(matches!(load_oidc(&missing, &builtin_catalog()), Err(StartupError::Io(_))));
+    Ok(())
+}
+
+
+#[test]
+fn the_zitadel_path_needs_the_organisation_both_factors_a_customer_tenant_and_a_host_name() -> TestResult {
+    let dir = tempdir()?;
+    let catalog = builtin_catalog();
+    let oidc_variants = [
+        CONFIG_TEXT.to_owned(),
+        format!("{CONFIG_TEXT}organisation_id: \"456\"\nmfa_amr: [pwd, otp]\n"),
+        format!("{CONFIG_TEXT}organisation_id: \"123\"\nmfa_amr: [pwd]\n"),
+        format!("{CONFIG_TEXT}organisation_id: \"123\"\nmfa_amr: [otp]\n"),
+        format!("{CONFIG_TEXT}organisation_id: \"123\"\nmfa_amr: [mfa]\n"),
+    ];
+    oidc_variants.iter().try_for_each(|text| -> TestResult {
+        let mut files = oidc_files_in(dir.path(), text)?;
+        let zitadel = dir.path().join("zitadel.yaml");
+        fs::write(&zitadel, ZITADEL_TEXT)?;
+        files.zitadel_login = Some(zitadel);
+        let result = load_oidc(&files, &catalog);
+        assert!(matches!(result, Err(StartupError::ZitadelLoginFile(_))), "{text}");
+        Ok(())
+    })?;
+    let refused_zitadel = [
+        ZITADEL_TEXT.replace("tenant: acme", "tenant: platform"),
+        ZITADEL_TEXT.replace("tenant: acme", "tenant: all"),
+        format!("{ZITADEL_TEXT}login_domain: Acme.Example\n"),
+        format!("{ZITADEL_TEXT}login_domain: \"-a.example\"\n"),
+    ];
+    refused_zitadel.iter().try_for_each(|text| -> TestResult {
+        let files = zitadel_files_in(dir.path(), text)?;
+        assert!(matches!(load_oidc(&files, &catalog), Err(StartupError::ZitadelLoginFile(_))), "{text}");
+        Ok(())
+    })?;
+    let good = zitadel_files_in(dir.path(), &format!("{ZITADEL_TEXT}login_domain: acme.example\n"))?;
+    let runtime = load_oidc(&good, &catalog)?;
+    assert_eq!(runtime.zitadel.ok_or("no zitadel")?.config.login_domain.as_deref(), Some("acme.example"));
     Ok(())
 }

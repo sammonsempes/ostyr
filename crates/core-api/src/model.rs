@@ -77,6 +77,10 @@ pub struct ApiState {
     pub sender_slots: SenderSlots,
     pub sender_pool: DetachedPool,
     pub sender_refused: AtomicU64,
+    pub zitadel_sources: ConnectionTable,
+    pub zitadel_refused: AtomicU64,
+    pub zitadel_down: AtomicBool,
+    pub zitadel_outages: AtomicU64,
 }
 
 
@@ -321,6 +325,7 @@ pub enum ApiError {
     PayloadTooLarge,
     TooManyRequests,
     BadGateway,
+    ProviderUnavailable,
     Busy,
     PasskeysUnavailable,
     UnsupportedMediaType,

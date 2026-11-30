@@ -318,6 +318,7 @@ fn zitadel_config() -> ZitadelConfig {
         login_base_uri: "https://login.example/login".to_owned(),
         organisation_id: ORGANISATION.to_owned(),
         tenant: "acme".to_owned(),
+        login_domain: None,
         login_client_token_file: "/nonexistent".into(),
         ca_file: None,
     }

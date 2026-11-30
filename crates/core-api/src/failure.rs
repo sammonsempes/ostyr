@@ -38,6 +38,11 @@ pub fn error_parts(error: &ApiError) -> (StatusCode, &'static str, &'static str)
             "the content type or encoding is not supported",
         ),
         ApiError::SenderBusy => (StatusCode::TOO_MANY_REQUESTS, "too_many_requests", "too many requests, retry later"),
+        ApiError::ProviderUnavailable => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "identity_provider_unavailable",
+            "the identity provider is unavailable, retry later",
+        ),
         ApiError::BadGateway => (StatusCode::BAD_GATEWAY, "bad_gateway", "the identity provider is unavailable"),
         ApiError::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "the request could not be processed"),
     }

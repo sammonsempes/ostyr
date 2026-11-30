@@ -19,7 +19,7 @@ use openidconnect::{
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::io::{self, Read, Write};
 use std::iter::once;
@@ -64,6 +64,12 @@ pub const CLAIM_AUD: &str = "aud";
 pub const CLAIM_AZP: &str = "azp";
 
 
+pub const CLAIM_RESOURCE_OWNER: &str = "urn:zitadel:iam:user:resourceowner:id";
+
+
+pub const ORGANISATION_ID_MAX_BYTES: usize = 64;
+
+
 pub const KEY_REFRESH_INTERVAL_SECONDS: i64 = 30;
 
 
@@ -95,6 +101,8 @@ pub struct OidcConfig {
     pub mfa_acr: Vec<String>,
     #[serde(default)]
     pub additional_audiences: Vec<String>,
+    #[serde(default)]
+    pub organisation_id: Option<String>,
 }
 
 
@@ -127,6 +135,8 @@ pub struct Identity {
     pub groups: BTreeSet<String>,
     pub amr: BTreeSet<String>,
     pub acr: Option<String>,
+    pub grants: BTreeMap<String, BTreeSet<String>>,
+    pub organisation: Option<String>,
 }
 
 
@@ -148,6 +158,7 @@ pub fn parse_oidc_config(text: &str, file: &str, catalog: &RoleCatalog) -> Resul
     let config: OidcConfig = parse_document(text, file)?;
     require_https(&config.issuer)?;
     require_https(&config.redirect_url)?;
+    check_zitadel_policy(&config)?;
     config.role_map.values().try_for_each(|roles| check_roles(catalog, roles))?;
     config.role_map.values().flatten().try_for_each(|role| {
         if break_glass(catalog, &RoleSet::from([role.clone()])) {
@@ -159,6 +170,17 @@ pub fn parse_oidc_config(text: &str, file: &str, catalog: &RoleCatalog) -> Resul
         }
     })?;
     Ok(config)
+}
+
+
+pub fn check_zitadel_policy(config: &OidcConfig) -> Result<(), AuthError> {
+    match config.organisation_id.as_deref() {
+        None => Ok(()),
+        Some(organisation) if organisation.is_empty() || organisation.len() > ORGANISATION_ID_MAX_BYTES => Err(AuthError::OidcOrganisation),
+        Some(organisation) if !organisation.bytes().all(|byte| byte.is_ascii_alphanumeric()) => Err(AuthError::OidcOrganisation),
+        Some(_) if config.mfa_amr.is_empty() => Err(AuthError::OidcMfaAmrEmpty),
+        Some(_) => Ok(()),
+    }
 }
 
 
@@ -343,6 +365,7 @@ pub fn denial_reason(denial: OidcDenial) -> &'static str {
         OidcDenial::UnknownRole => "unknown_role",
         OidcDenial::WebauthnRequired => "webauthn_required",
         OidcDenial::BreakGlassRole => "break_glass_role",
+        OidcDenial::WrongOrganisation => "wrong_organisation",
     }
 }
 
@@ -380,6 +403,22 @@ pub fn groups_of(payload: &Value, claim: &str) -> BTreeSet<String> {
         Some(Value::Array(items)) => items.iter().filter_map(|item| item.as_str().map(str::to_owned)).collect(),
         Some(Value::Object(entries)) => entries.keys().cloned().collect(),
         _ => BTreeSet::new(),
+    }
+}
+
+
+pub fn grants_of(payload: &Value, claim: &str) -> BTreeMap<String, BTreeSet<String>> {
+    match payload.get(claim) {
+        Some(Value::Object(entries)) => entries
+            .iter()
+            .map(|(role, holders)| {
+                (
+                    role.clone(),
+                    holders.as_object().map_or_else(BTreeSet::new, |object| object.keys().cloned().collect()),
+                )
+            })
+            .collect(),
+        _ => BTreeMap::new(),
     }
 }
 
@@ -457,6 +496,8 @@ pub fn fetch_identity(oidc: &OidcContext, login: PendingLogin, code: &SecretStri
         groups: groups_of(&payload, &oidc.config.groups_claim),
         amr: groups_of(&payload, CLAIM_AMR),
         acr: payload.get(CLAIM_ACR).and_then(Value::as_str).map(str::to_owned),
+        grants: grants_of(&payload, &oidc.config.groups_claim),
+        organisation: payload.get(CLAIM_RESOURCE_OWNER).and_then(Value::as_str).map(str::to_owned),
     })
 }
 
@@ -494,7 +535,12 @@ pub fn audit_denial<Output: Write>(
 ) -> Result<(), AuthError> {
     let outcome = if matches!(
         denial,
-        OidcDenial::Unmapped | OidcDenial::MfaMissing | OidcDenial::UnknownRole | OidcDenial::WebauthnRequired | OidcDenial::BreakGlassRole
+        OidcDenial::Unmapped
+            | OidcDenial::WrongOrganisation
+            | OidcDenial::MfaMissing
+            | OidcDenial::UnknownRole
+            | OidcDenial::WebauthnRequired
+            | OidcDenial::BreakGlassRole
     ) {
         Outcome::Denied
     } else {
@@ -519,6 +565,33 @@ pub fn record_denial<Output: Write>(
 
 pub fn mfa_satisfied(config: &OidcConfig, identity: &Identity) -> bool {
     identity.amr.iter().any(|method| config.mfa_amr.contains(method)) || identity.acr.as_ref().is_some_and(|class| config.mfa_acr.contains(class))
+}
+
+
+pub fn all_amr_held(config: &OidcConfig, identity: &Identity) -> bool {
+    !config.mfa_amr.is_empty() && config.mfa_amr.iter().all(|method| identity.amr.contains(method))
+}
+
+
+pub fn mfa_denied(catalog: &RoleCatalog, config: &OidcConfig, identity: &Identity, roles: &RoleSet) -> bool {
+    match config.organisation_id {
+        Some(_) => !all_amr_held(config, identity),
+        None => requires_mfa(catalog, roles) && !mfa_satisfied(config, identity),
+    }
+}
+
+
+pub fn tenant_groups(config: &OidcConfig, identity: &Identity) -> Result<BTreeSet<String>, OidcDenial> {
+    match config.organisation_id.as_deref() {
+        None => Ok(identity.groups.clone()),
+        Some(organisation) if identity.organisation.as_deref() != Some(organisation) => Err(OidcDenial::WrongOrganisation),
+        Some(organisation) => Ok(identity
+            .groups
+            .iter()
+            .filter(|group| identity.grants.get(*group).is_some_and(|holders| holders.contains(organisation)))
+            .cloned()
+            .collect()),
+    }
 }
 
 
@@ -589,9 +662,13 @@ pub fn settle_identity<Output: Write>(
     if check_username(&identity.subject).is_err() {
         Err(record_denial(context, now, ANONYMOUS_ACTOR, OidcDenial::InvalidSubject, callback)?)
     } else {
-        let roles = map_roles(oidc.config, &identity.groups);
-        let mapping = [("roles", join_roles(&roles)), ("groups", identity.groups.len().to_string())];
-        if roles.is_empty() {
+        let scoped = tenant_groups(oidc.config, identity);
+        let groups = scoped.clone().unwrap_or_else(|_| BTreeSet::new());
+        let roles = map_roles(oidc.config, &groups);
+        let mapping = [("roles", join_roles(&roles)), ("groups", groups.len().to_string())];
+        if let Err(denial) = scoped {
+            Err(deny_external(state, context, now, &username, denial, &mapping, callback)?)
+        } else if roles.is_empty() {
             Err(deny_external(state, context, now, &username, OidcDenial::Unmapped, &mapping, callback)?)
         } else if check_roles(context.catalog, &roles).is_err() {
             Err(deny_external(
@@ -623,7 +700,7 @@ pub fn settle_identity<Output: Write>(
                 &mapping,
                 callback,
             )?)
-        } else if requires_mfa(context.catalog, &roles) && !mfa_satisfied(oidc.config, identity) {
+        } else if mfa_denied(context.catalog, oidc.config, identity, &roles) {
             Err(deny_external(state, context, now, &username, OidcDenial::MfaMissing, &mapping, callback)?)
         } else {
             record(context, now, &username, ACTION_OIDC_MAP, &username, Outcome::Success, &mapping)?;
