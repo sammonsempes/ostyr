@@ -2,10 +2,11 @@ mod common;
 
 
 use common::types::TestResult;
+use metrics_ingest::scan::{entry_weight, list_weight};
 use traces_ingest::decode::decode_traces;
 use traces_ingest::model::{Limits, Refusal, Totals};
 use traces_ingest::sampling::Sampling;
-use traces_ingest::scan::{entry_weight, list_weight, scan_request};
+use traces_ingest::scan::scan_request;
 
 
 const TENANT: &str = "tenant-a";
