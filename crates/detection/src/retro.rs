@@ -5,7 +5,6 @@ use crate::id::MAX_EVENT_ID_CHARS;
 use crate::pg::event_time_text;
 use crate::types::{ElapsedFn, RetroSendFn};
 use alerts::entity::MAX_ENTITY_SOURCE_CHARS;
-use alerts::store::INVISIBLE_CHARACTERS;
 use core_pg::password::{read_limited, read_password};
 use core_pg::scope::tenant_scope;
 use serde::Deserialize;
@@ -20,9 +19,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 use time::OffsetDateTime;
 use tracing::{info, warn};
-use unicode_general_category::{get_general_category, GeneralCategory};
 use ureq::http::StatusCode;
 use ureq::Agent;
+use visible_text::is_invisible;
 use zeroize::Zeroizing;
 
 
@@ -437,14 +436,9 @@ pub fn read_changed(reply: RetroReply, settings: &RetroSettings) -> Result<(), R
 }
 
 
-/// Cc, Cf, Zl, Zp and the blank-rendering letters are refused: the identity goes into alerts, logs and the UI.
+/// Cc, Cf, Co, Cn, Zl, Zp, the blank-rendering characters and variation selectors are refused (`visible_text::is_invisible`): the identity goes into alerts, logs and the UI.
 pub fn refused_character(character: char) -> bool {
-    character.is_control()
-        || INVISIBLE_CHARACTERS.contains(&character)
-        || matches!(
-            get_general_category(character),
-            GeneralCategory::Format | GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator
-        )
+    is_invisible(character)
 }
 
 

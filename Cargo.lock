@@ -2159,6 +2159,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-general-category",
  "ureq 3.5.1",
+ "visible-text",
  "zeroize",
 ]
 

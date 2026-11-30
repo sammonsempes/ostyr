@@ -25,8 +25,8 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 tokio-postgres = "0.7"
 tracing = { version = "0.1", features = ["max_level_debug", "release_max_level_debug"] }
 tracing-subscriber = "0.3"
-unicode-general-category = "1.1.0"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+visible-text = { version = "0.0.0", path = "../visible-text" }
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
@@ -39,6 +39,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 siem-schema = { version = "0.0.0", path = "../siem-schema" }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
+unicode-general-category = "1.1.0"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [lints]

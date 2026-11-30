@@ -5,13 +5,12 @@ mod types;
 
 
 use alerts::entity::{entity_text, EntityText, ENTITY_CUT_OPEN, MAX_ENTITY_SOURCE_CHARS};
-use alerts::store::INVISIBLE_CHARACTERS;
 use detection::error::RetroError;
 use detection::retro::{
     absorb, body_failure, check_refusal, entity_of, event_of, fetch_with, hash_expression, hash_part, id_allowed, read_changed, read_ids,
-    read_row_line, refusal, retro_identity, retro_projection, retro_run, retro_statement, run_retro, send_request, validate_retro, window_epochs,
-    EventRow, HashKind, RetroIds, RetroOutcome, RetroQuery, RetroReply, RetroRequest, RetroSettings, HASH_COLUMNS, MAX_RETRO_BYTES, MAX_RETRO_DAYS,
-    MAX_RETRO_ROWS, MAX_ROW_BYTES,
+    read_row_line, refusal, refused_character, retro_identity, retro_projection, retro_run, retro_statement, run_retro, send_request, validate_retro,
+    window_epochs, EventRow, HashKind, RetroIds, RetroOutcome, RetroQuery, RetroReply, RetroRequest, RetroSettings, HASH_COLUMNS, MAX_RETRO_BYTES,
+    MAX_RETRO_DAYS, MAX_RETRO_ROWS, MAX_ROW_BYTES,
 };
 use sha2::{Digest, Sha256};
 use siem_ingest::error::InsertClass;
@@ -30,7 +29,9 @@ use time::macros::datetime;
 use time::OffsetDateTime;
 use tokio::net::TcpSocket;
 use types::{Run, Scripted, TestResult};
+use unicode_general_category::{get_general_category, GeneralCategory};
 use ureq::http::StatusCode;
+use visible_text::{is_invisible, is_variation_selector, BLANK_CHARACTERS};
 
 
 const MAPPING: &str = include_str!("../../sigma-sql/mappings/ecs.yaml");
@@ -1120,7 +1121,7 @@ fn an_event_id_with_a_line_separator_a_paragraph_separator_or_a_blank_letter_is_
     assert!(!id_allowed("a\u{2028}b"));
     assert!(!id_allowed("a\u{2029}b"));
     assert!(!id_allowed(&"\u{2028}".repeat(LONG_SEPARATOR_ID)));
-    INVISIBLE_CHARACTERS.iter().try_for_each(|blank| -> TestResult {
+    BLANK_CHARACTERS.iter().try_for_each(|blank| -> TestResult {
         assert!(!id_allowed(&format!("a{blank}b")));
         let found = complete([row_json(1, "good", 1, "h", "u"), row_json(SECOND_ROW, &format!("x{blank}y"), 1, "h", "u")].join("\n"))?;
         assert_eq!((found.events.len(), found.refused), (1, 1));
@@ -1153,5 +1154,39 @@ fn the_hashed_columns_are_the_schema_columns_without_tenant_tier_and_time() -> T
         .collect();
     let hashed: Vec<String> = HASH_COLUMNS.iter().map(|(name, _)| (*name).to_owned()).collect();
     assert_eq!(hashed, schema);
+    Ok(())
+}
+
+
+#[test]
+fn an_event_id_with_a_private_use_unassigned_variation_selector_or_late_blank_is_refused_alone() -> TestResult {
+    ["\u{e000}", "\u{378}", "\u{fe0f}", "\u{e0100}", "\u{180b}", "\u{1d159}", "\u{16fe4}"]
+        .iter()
+        .try_for_each(|bad| -> TestResult {
+            assert!(!id_allowed(&format!("a{bad}b")));
+            let found = complete([row_json(1, "good", 1, "h", "u"), row_json(SECOND_ROW, &format!("x{bad}y"), 1, "h", "u")].join("\n"))?;
+            assert_eq!((found.events.len(), found.refused), (1, 1));
+            Ok(())
+        })
+}
+
+
+#[test]
+fn the_refused_character_predicate_equals_the_visible_text_composition_over_every_scalar() -> TestResult {
+    let walked = (0..=char::MAX as u32).filter_map(char::from_u32).all(|character| {
+        let category = get_general_category(character);
+        let expected = matches!(
+            category,
+            GeneralCategory::Control
+                | GeneralCategory::Format
+                | GeneralCategory::PrivateUse
+                | GeneralCategory::Unassigned
+                | GeneralCategory::LineSeparator
+                | GeneralCategory::ParagraphSeparator
+        ) || BLANK_CHARACTERS.contains(&character)
+            || is_variation_selector(character);
+        refused_character(character) == expected && refused_character(character) == is_invisible(character)
+    });
+    assert!(walked);
     Ok(())
 }
