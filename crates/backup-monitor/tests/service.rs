@@ -8,9 +8,10 @@ mod types;
 
 
 use backup_monitor::borg::private_handle;
+use backup_monitor::check::{CheckError, RepositoryCheck, RoundOutcome};
 use backup_monitor::declarations::load_declarations;
 use backup_monitor::error::{BackupError, RestoreStoreError};
-use backup_monitor::model::Limits;
+use backup_monitor::model::{Limits, Listing, SkipReason};
 use backup_monitor::report::report_directory;
 use backup_monitor::secrets::open_secrets_dir;
 use backup_monitor::serve::{
@@ -20,7 +21,7 @@ use backup_monitor::service::{
     check_outcome, check_parameters, check_round, declarations_loader, declarations_refusal, declarations_state, failure_category, load_settings,
     may_start_after, next_due, open_declarations_engine, open_service_settings_from, production_programs, production_timing, restore_outcome,
     restore_round, settings_state, start_only_changed, state_identity, validate_settings, Programs, ServiceSettings, Shared, StoreFailure, Timing,
-    MAX_INTERVAL_SECONDS, MAX_ROUND_SECONDS, MIN_INTERVAL_SECONDS, TENANT_SWAP_REASON,
+    LISTING_SKIP_KEYS, MAX_INTERVAL_SECONDS, MAX_ROUND_SECONDS, MIN_INTERVAL_SECONDS, ROUND_KEYS, TENANT_SWAP_REASON,
 };
 use backup_monitor::store::{category_label, run_error_category};
 use backup_monitor::types::{InterruptWait, SettingsReader};
@@ -1243,3 +1244,54 @@ fn a_round_is_a_success_only_when_everything_ran_and_nothing_failed() -> TestRes
     assert_eq!(restore_outcome(&good_restore, &refused), Outcome::Failure);
     Ok(())
 }
+
+
+const SKIPPED_NAMES: u64 = 3;
+
+
+const SKIPPED_TIMES: u64 = 2;
+
+
+fn checked_with_skips(skips: &[(SkipReason, u64)]) -> (String, Result<RepositoryCheck, CheckError>) {
+    (
+        "alpha".to_owned(),
+        Ok(RepositoryCheck {
+            listing: Listing {
+                repository: "alpha".to_owned(),
+                snapshots: Vec::new(),
+                skipped: skips.iter().cloned().collect(),
+            },
+            findings: Vec::new(),
+            previous_unreadable: false,
+        }),
+    )
+}
+
+
+#[test]
+fn the_audited_round_names_every_skipped_listing_entry_by_reason() -> TestResult {
+    let round = RoundOutcome {
+        repositories: vec![
+            checked_with_skips(&[(SkipReason::BadName, SKIPPED_NAMES), (SkipReason::BadTime, 1)]),
+            checked_with_skips(&[(SkipReason::BadTime, 1), (SkipReason::Duplicate, 1)]),
+        ],
+        refused_restic: Vec::new(),
+        refused_borg: Vec::new(),
+        coverage: Vec::new(),
+        not_run: Vec::new(),
+        next_start: 0,
+    };
+    let parameters = check_parameters(&round, 0);
+    let count = |key: &str| parameters.get(key).cloned().unwrap_or_else(|| "absent".to_owned());
+    assert_eq!(count("listing_skipped_bad_name"), SKIPPED_NAMES.to_string());
+    assert_eq!(count("listing_skipped_bad_time"), SKIPPED_TIMES.to_string());
+    assert_eq!(count("listing_skipped_duplicate"), "1");
+    assert_eq!(count("listing_skipped_bad_id"), "0");
+    assert!(parameters.keys().all(|key| ROUND_KEYS.contains(&key.as_str())));
+    assert_eq!(LISTING_SKIP_KEYS.len(), SKIPPED_KEYS);
+    assert!(LISTING_SKIP_KEYS.iter().all(|(_, key)| ROUND_KEYS.contains(key)));
+    Ok(())
+}
+
+
+const SKIPPED_KEYS: usize = 8;

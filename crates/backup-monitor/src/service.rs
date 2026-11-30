@@ -4,7 +4,7 @@ use crate::borg::{private_handle, BorgError, BORG_PROGRAM};
 use crate::check::{rotated_turns, run_round_with, RoundContext, RoundControl, RoundOutcome};
 use crate::declarations::load_declarations;
 use crate::error::{BackupError, RestoreStoreError};
-use crate::model::{CoverageStatus, Declarations, FindingKind, Limits};
+use crate::model::{CoverageStatus, Declarations, FindingKind, Limits, SkipReason};
 use crate::restic::RESTIC_PROGRAM;
 use crate::restore::{restore_plan, restore_test, RestoreOutcome, RestoreResult, RestoreTarget};
 use crate::secrets::SecretsDir;
@@ -70,7 +70,15 @@ pub const COMMAND_DEADLINE_SECONDS: u64 = 120;
 pub const TENANT_SWAP_REASON: &str = "the declarations tenant differs from the tenant of the service";
 
 
-pub const ROUND_KEYS: [&str; 23] = [
+pub const ROUND_KEYS: [&str; 31] = [
+    "listing_skipped_bad_id",
+    "listing_skipped_bad_time",
+    "listing_skipped_bad_host",
+    "listing_skipped_bad_name",
+    "listing_skipped_bad_paths",
+    "listing_skipped_bad_tags",
+    "listing_skipped_bad_field",
+    "listing_skipped_duplicate",
     "skipped_invalid",
     "run_error",
     "round_error",
@@ -531,6 +539,35 @@ pub fn next_due(due: u64, interval: u64, now: u64) -> (u64, u64) {
 }
 
 
+pub const LISTING_SKIP_KEYS: [(SkipReason, &str); 8] = [
+    (SkipReason::BadId, "listing_skipped_bad_id"),
+    (SkipReason::BadTime, "listing_skipped_bad_time"),
+    (SkipReason::BadHost, "listing_skipped_bad_host"),
+    (SkipReason::BadName, "listing_skipped_bad_name"),
+    (SkipReason::BadPaths, "listing_skipped_bad_paths"),
+    (SkipReason::BadTags, "listing_skipped_bad_tags"),
+    (SkipReason::BadField, "listing_skipped_bad_field"),
+    (SkipReason::Duplicate, "listing_skipped_duplicate"),
+];
+
+
+/// Entries the parsers skipped, summed over the repositories that succeeded, one count per reason (every reason always present).
+pub fn listing_skip_parameters(round: &RoundOutcome) -> Vec<(String, String)> {
+    LISTING_SKIP_KEYS
+        .iter()
+        .map(|(reason, key)| {
+            let total: u64 = round
+                .repositories
+                .iter()
+                .filter_map(|(_, result)| result.as_ref().ok())
+                .filter_map(|check| check.listing.skipped.get(reason))
+                .sum();
+            ((*key).to_owned(), total.to_string())
+        })
+        .collect()
+}
+
+
 pub fn count_text(count: usize) -> String {
     count.to_string()
 }
@@ -579,6 +616,7 @@ pub fn check_parameters(round: &RoundOutcome, missed: u64) -> ParameterMap {
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
+    .chain(listing_skip_parameters(round))
     .collect()
 }
 
