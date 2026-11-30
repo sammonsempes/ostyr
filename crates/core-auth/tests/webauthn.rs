@@ -29,8 +29,8 @@ use core_auth::types::{CompromisedSet, RandomFn, RoleCatalog, RoleSet, StoreKey}
 use core_auth::webauthn::{
     build_webauthn, check_name, list_credentials, parse_webauthn_config, passkey_login_start, register_finish, register_start, remove_credential,
     rename_credential, user_uuid, webauthn_login_finish, webauthn_login_start, Assertion, RegistrationRequest, WebauthnConfig,
-    ANONYMOUS_CHALLENGE_MAX, CHALLENGE_ID_BYTES, CHALLENGE_MAX, CHALLENGE_SECONDS, NAME_MAX_CHARS, PASSKEY_START_MAX, REGISTRATION_ACCOUNT_MAX,
-    RESERVED_CHALLENGE_MAX, SECOND_FACTOR_ACCOUNT_MAX,
+    ANONYMOUS_CHALLENGE_MAX, CHALLENGE_ID_BYTES, CHALLENGE_MAX, CHALLENGE_SECONDS, NAME_MAX_CHARS, PASSKEY_START_MAX, PASSWORDLESS_SOURCE_MAX,
+    REGISTRATION_ACCOUNT_MAX, RESERVED_CHALLENGE_MAX, SECOND_FACTOR_ACCOUNT_MAX,
 };
 use data_encoding::{BASE32_NOPAD, BASE64URL_NOPAD};
 use failing_writer::FailingWriter;
@@ -86,7 +86,7 @@ const PLUS_THREE: i64 = 3;
 const LATE: i64 = CHALLENGE_SECONDS + 1;
 
 
-const STARTS_PER_SOURCE: usize = 10;
+const STARTS_PER_SOURCE: usize = PASSWORDLESS_SOURCE_MAX;
 
 
 const LOGINS_FROM_ONE_SOURCE: usize = 25;
@@ -1235,7 +1235,10 @@ fn passkey_login_starts_are_counted_per_source() -> TestResult {
     let mut world = world(&fx)?;
     let ctx = context(&fx);
     let start = at(0)?;
-    (0..PASSKEY_START_MAX).try_for_each(|_| passkey_login_start(&mut world.state, &ctx, &fx.webauthn, start, SOURCE).map(|_| ()))?;
+    (0..PASSKEY_START_MAX).try_for_each(|_| {
+        world.state.challenges.clear();
+        passkey_login_start(&mut world.state, &ctx, &fx.webauthn, start, SOURCE).map(|_| ())
+    })?;
     assert!(matches!(
         passkey_login_start(&mut world.state, &ctx, &fx.webauthn, at(PLUS_ONE)?, SOURCE),
         Err(AuthError::Locked { .. })
@@ -2099,5 +2102,150 @@ fn the_tool_loads_custom_roles_from_a_file() -> TestResult {
     run(&arguments(&roles_file), script.as_bytes(), &mut second, fixed, constant_random)?;
     assert!(String::from_utf8(second)?.ends_with("ok\n"));
     assert!(run(&arguments("/nonexistent/roles.json"), "".as_bytes(), Vec::new(), fixed, os_random).is_err());
+    Ok(())
+}
+
+
+const OTHER_FULL_SOURCES: usize = 2;
+
+
+const COUNTED_REGRESSIONS: u64 = 3;
+
+
+const SHARE_SOURCES: usize = ANONYMOUS_CHALLENGE_MAX / PASSWORDLESS_SOURCE_MAX;
+
+
+fn start_from(fx: &Fixture<Vec<u8>>, state: &mut State, source: &str, offset: i64) -> Result<String, AuthError> {
+    let now = at(offset).map_err(|_| AuthError::ChallengeInvalid)?;
+    passkey_login_start(state, &context(fx), &fx.webauthn, now, source).map(|(identifier, _)| identifier)
+}
+
+
+fn fill_share(fx: &Fixture<Vec<u8>>, state: &mut State, source: &str) -> Result<(), AuthError> {
+    (0..PASSWORDLESS_SOURCE_MAX).try_for_each(|_| start_from(fx, state, source, 0).map(|_| ()))
+}
+
+
+#[test]
+fn one_source_holds_a_bounded_share_of_the_anonymous_pool() -> TestResult {
+    let fx = fixture()?;
+    let mut world = world(&fx)?;
+    let admin = world.admin.clone();
+    fill_share(&fx, &mut world.state, "10.3.0.1")?;
+    assert!(matches!(
+        start_from(&fx, &mut world.state, "10.3.0.1", PLUS_ONE),
+        Err(AuthError::SourceChallengesFull)
+    ));
+    assert!(start_from(&fx, &mut world.state, "10.3.0.2", PLUS_ONE).is_ok());
+    let ctx = context(&fx);
+    assert!(register_start(&mut world.state, &ctx, &fx.webauthn, at(PLUS_ONE)?, &admin, "alice").is_ok());
+    let mut alice_key = soft_passkey();
+    register(&fx, &mut world.state, &mut alice_key, (&admin, "alice", "key"), PLUS_ONE)?;
+    assert!(webauthn_login_start(
+        &mut world.state,
+        &ctx,
+        &fx.webauthn,
+        at(PLUS_ONE)?,
+        &request("alice", GOOD_PASSWORD, "10.3.0.1")
+    )
+    .is_ok());
+    assert!(audit_text(&fx)?.contains("too many passkey challenges are pending for this source"));
+    assert!(!audit_text(&fx)?.contains("\"outcome\":\"denied\",\"reason\":\"too many passkey"));
+    Ok(())
+}
+
+
+#[test]
+fn the_source_share_is_checked_before_the_global_pool_and_expires() -> TestResult {
+    let fx = fixture()?;
+    let mut world = world(&fx)?;
+    (0..SHARE_SOURCES).try_for_each(|i| fill_share(&fx, &mut world.state, &format!("10.4.0.{i}")))?;
+    assert_eq!(world.state.challenges.len(), ANONYMOUS_CHALLENGE_MAX);
+    assert!(matches!(
+        start_from(&fx, &mut world.state, "10.4.0.0", 1),
+        Err(AuthError::SourceChallengesFull)
+    ));
+    assert!(matches!(
+        start_from(&fx, &mut world.state, "10.4.9.9", 1),
+        Err(AuthError::TooManyChallenges)
+    ));
+    assert!(start_from(&fx, &mut world.state, "10.4.0.0", CHALLENGE_SECONDS).is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn the_32nd_source_is_served_and_the_source_text_stays_in_the_parameter() -> TestResult {
+    let fx = fixture()?;
+    let mut world = world(&fx)?;
+    (0..SHARE_SOURCES - OTHER_FULL_SOURCES).try_for_each(|i| fill_share(&fx, &mut world.state, &format!("10.5.0.{i}")))?;
+    assert!(start_from(&fx, &mut world.state, "10.5.7.7", 0).is_ok());
+    fill_share(&fx, &mut world.state, "sourcemarker")?;
+    assert!(start_from(&fx, &mut world.state, "sourcemarker", 1).is_err());
+    let text = audit_text(&fx)?;
+    let refused = text
+        .lines()
+        .filter(|line| line.contains("too many passkey challenges are pending for this source"))
+        .count();
+    assert_eq!(refused, 1);
+    assert!(text
+        .lines()
+        .filter(|line| line.contains("too many passkey challenges are pending for this source"))
+        .all(|line| { line.contains("\"source\":\"sourcemarker\"") && !line.contains("reason\":\"sourcemarker") }));
+    Ok(())
+}
+
+
+#[test]
+fn a_finish_from_another_source_succeeds_and_frees_the_slot() -> TestResult {
+    let fx = fixture()?;
+    let mut world = world(&fx)?;
+    let admin = world.admin.clone();
+    let mut soft = soft_passkey();
+    let credential = register(&fx, &mut world.state, &mut soft, (&admin, "admin", "key"), PLUS_ONE)?;
+    let ctx = context(&fx);
+    let (challenge, options) = passkey_login_start(&mut world.state, &ctx, &fx.webauthn, at(PLUS_ONE)?, SOURCE)?;
+    (1..PASSWORDLESS_SOURCE_MAX).try_for_each(|_| start_from(&fx, &mut world.state, SOURCE, PLUS_ONE).map(|_| ()))?;
+    assert!(matches!(
+        start_from(&fx, &mut world.state, SOURCE, PLUS_ONE),
+        Err(AuthError::SourceChallengesFull)
+    ));
+    let handle = BASE64URL_NOPAD.encode(user_uuid("admin").as_bytes());
+    let response = discoverable_assertion(&mut soft, &origin(ORIGIN)?, options, (&credential, Some(&handle)))?;
+    let assertion = Assertion {
+        challenge_id: challenge,
+        response,
+        source: OTHER_SOURCE.to_owned(),
+    };
+    webauthn_login_finish(&mut world.state, &ctx, &fx.webauthn, at(PLUS_ONE)?, &assertion)?;
+    assert_eq!(world.state.challenges.len(), PASSWORDLESS_SOURCE_MAX - 1);
+    assert!(start_from(&fx, &mut world.state, SOURCE, PLUS_ONE).is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn only_passwordless_challenges_carry_a_source() -> TestResult {
+    let fx = fixture()?;
+    let mut world = world(&fx)?;
+    let admin = world.admin.clone();
+    register_start(&mut world.state, &context(&fx), &fx.webauthn, at(0)?, &admin, "alice")?;
+    assert!(world.state.challenges.values().all(|challenge| challenge.source.is_none()));
+    start_from(&fx, &mut world.state, SOURCE, 0)?;
+    assert_eq!(world.state.challenges.values().filter(|challenge| challenge.source.is_some()).count(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn counter_regressions_are_counted_and_warned_at_powers_of_two() -> TestResult {
+    let fx = fixture()?;
+    let mut world = world(&fx)?;
+    let ctx = context(&fx);
+    let now = at(0)?;
+    let refusals = ["counter_regression", "assertion_invalid", "counter_regression", "counter_regression"]
+        .map(|reason| core_auth::webauthn::refuse_assertion(&mut world.state, &ctx, now, SOURCE, (None, reason)));
+    assert!(refusals.iter().all(|refusal| matches!(refusal, Err(AuthError::InvalidCredentials))));
+    assert_eq!(world.state.counter_regressions, COUNTED_REGRESSIONS);
     Ok(())
 }

@@ -151,6 +151,7 @@ pub fn build_state(
         oidc: ArcSwapOption::new(inputs.oidc.clone()),
         webauthn: ArcSwapOption::empty(),
         passkey_refused: AtomicU64::new(0),
+        passkey_source_refused: AtomicU64::new(0),
         callback_accounts: Mutex::new(BTreeSet::new()),
         store_cache: Mutex::new(None),
         forwarders: ArcSwap::from_pointee(Vec::new()),

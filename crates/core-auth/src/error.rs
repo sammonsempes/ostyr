@@ -172,6 +172,8 @@ pub enum AuthError {
     ChallengeExpired,
     #[error("too many WebAuthn challenges are pending")]
     TooManyChallenges,
+    #[error("too many passkey challenges are pending for this source")]
+    SourceChallengesFull,
     #[error("the credential signature counter went backwards")]
     CounterRegression,
     #[error("the credential is not registered for this account")]

@@ -21,8 +21,8 @@ use core_api::failure::error_response;
 use core_api::logging::reloadable_dispatch;
 use core_api::model::{ApiError, ApiSettings, ApiState};
 use core_api::passkey::{
-    allowed_byte, clear_passwordless, forbidden_line, load_webauthn, note_pool_full, parse_start_body, passkey_failure, start_room, valid_origin,
-    valid_rp_id, WEBAUTHN_FILE_MAX_BYTES,
+    allowed_byte, clear_passwordless, forbidden_line, load_webauthn, note_pool_full, note_source_full, parse_start_body, passkey_failure, start_room,
+    valid_origin, valid_rp_id, WEBAUTHN_FILE_MAX_BYTES,
 };
 use core_api::reload::{build_settings, switch_webauthn, watched_settings_files, FINGERPRINT_WEBAUTHN};
 use core_api::state::{auth_context, auth_inputs, lock_auth, refresh_accounts};
@@ -36,6 +36,7 @@ use core_auth::rbac::parse_catalog;
 use core_auth::service::State as AuthState;
 use core_auth::session::{create_session, mark_sessions_revoked};
 use core_auth::store::{load_store_file, update_store_file};
+use core_auth::webauthn::PASSWORDLESS_SOURCE_MAX;
 use core_auth::webauthn::{
     register_finish, register_start, user_uuid, RegistrationRequest, ANONYMOUS_CHALLENGE_MAX, CHALLENGE_SECONDS, PASSKEY_START_MAX,
 };
@@ -89,10 +90,10 @@ const HANG_GUARD: Duration = Duration::from_secs(120);
 const BODY_OVER_LIMIT: usize = 16_385;
 
 
-const SOURCES_FOR_POOL: u8 = 14;
+const SOURCES_FOR_POOL: u8 = 33;
 
 
-const STARTS_PER_SOURCE: usize = 20;
+const STARTS_PER_SOURCE: usize = PASSWORDLESS_SOURCE_MAX;
 
 
 const LONG_AGO_SECONDS: i64 = 400;
@@ -113,7 +114,7 @@ const FAILURES_TO_LOCK_ACCOUNT: usize = 5;
 const TEMP_SUFFIX_LENGTH: usize = 8;
 
 
-const POWER_OF_TWO_WARNINGS: usize = 5;
+const POWER_OF_TWO_WARNINGS: usize = 4;
 
 
 const MAX_ATTEMPTS_ONE: usize = 1;
@@ -149,6 +150,7 @@ struct Rig {
 
 
 fn rig_with(adjust: impl FnOnce(ApiState) -> Result<ApiState, TestError>) -> Result<Rig, TestError> {
+    LazyLock::force(&ANCHOR);
     let fx = fixture_with(adjust)?;
     let webauthn_file = fx.dir.path().join("webauthn.yaml");
     fs::write(&webauthn_file, WEBAUTHN_YAML)?;
@@ -393,11 +395,13 @@ async fn addresses_of_one_ipv6_prefix_share_the_start_counter() -> TestResult {
     let second: SocketAddr = "[2001:db8:1:2:ffff::9]:40000".parse()?;
     let elsewhere: SocketAddr = "[2001:db8:1:3::1]:40000".parse()?;
     for _ in 0..PASSKEY_START_MAX {
+        lock_auth(&rig.fx.state).challenges.clear();
         let reply = send_from(&rig.fx.router, first, request("POST", START, None, Body::empty())?).await?;
         assert_eq!(reply.status(), StatusCode::OK);
     }
     let same_prefix = send_from(&rig.fx.router, second, request("POST", START, None, Body::empty())?).await?;
     assert_eq!(same_prefix.status(), StatusCode::TOO_MANY_REQUESTS);
+    lock_auth(&rig.fx.state).challenges.clear();
     let other_prefix = send_from(&rig.fx.router, elsewhere, request("POST", START, None, Body::empty())?).await?;
     assert_eq!(other_prefix.status(), StatusCode::OK);
     Ok(())
@@ -459,6 +463,7 @@ async fn starts_from_one_source_reach_the_documented_cap_and_another_source_stil
     let rig = rig()?;
     let mut statuses = Vec::new();
     for _ in 0..=PASSKEY_START_MAX {
+        lock_auth(&rig.fx.state).challenges.clear();
         statuses.push(post(&rig.fx.router, SECOND_SOURCE, START, Body::empty()).await?.status());
     }
     assert!(statuses.iter().take(PASSKEY_START_MAX).all(|status| *status == StatusCode::OK));
@@ -640,6 +645,7 @@ fn one_function_maps_every_refusal_and_the_refusals_are_indistinguishable() -> T
         ApiError::TooManyRequests
     );
     assert_eq!(passkey_failure(&AuthError::TooManyChallenges), ApiError::Busy);
+    assert_eq!(passkey_failure(&AuthError::SourceChallengesFull), ApiError::TooManyRequests);
     assert_eq!(passkey_failure(&AuthError::Encrypt), ApiError::Internal);
     let first = format!("{:?}", error_response(&passkey_failure(&AuthError::ChallengeInvalid)));
     let second = format!("{:?}", error_response(&passkey_failure(&AuthError::CounterRegression)));
@@ -1083,8 +1089,51 @@ fn the_relying_party_file_is_watched_and_passwordless_challenges_are_cleared() -
             created_at: OffsetDateTime::now_utc(),
             kind: ChallengeKind::Passwordless(discoverable),
             reserved: false,
+            source: None,
         },
     );
     assert_eq!(clear_passwordless(&mut auth), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_ninth_start_from_one_source_is_a_counted_429_with_no_address_in_the_log() -> TestResult {
+    let log_dir = tempfile::tempdir()?;
+    let log_path = log_dir.path().join("platform.log");
+    let dispatch = capture_dispatch(BoxMakeWriter::new(Mutex::new(File::create(&log_path)?)));
+    let rig = rig_with(|state| Ok(ApiState { dispatch, ..state }))?;
+    for _ in 0..PASSWORDLESS_SOURCE_MAX {
+        assert_eq!(post(&rig.fx.router, 1, START, Body::empty()).await?.status(), StatusCode::OK);
+    }
+    let refused = post(&rig.fx.router, 1, START, Body::empty()).await?;
+    assert_eq!(code_of(refused).await?, (StatusCode::TOO_MANY_REQUESTS, "too_many_requests".to_owned()));
+    assert_eq!(post(&rig.fx.router, SECOND_SOURCE, START, Body::empty()).await?.status(), StatusCode::OK);
+    assert_eq!(rig.fx.state.passkey_source_refused.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(rig.fx.state.passkey_refused.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let text = fs::read_to_string(&log_path)?;
+    let warned: Vec<&str> = text.lines().filter(|line| line.contains("passkey challenges per source full")).collect();
+    assert_eq!(warned.len(), 1);
+    assert!(warned.iter().all(|line| !line.contains("127.0.0.")));
+    assert_eq!(note_source_full(&rig.fx.state), u64::from(SECOND_SOURCE));
+    assert_eq!(note_source_full(&rig.fx.state), u64::from(SECOND_SOURCE) + 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn addresses_of_one_ipv6_prefix_share_the_challenge_share() -> TestResult {
+    let rig = rig()?;
+    let first: SocketAddr = "[2001:db8:5:2::1]:40000".parse()?;
+    let second: SocketAddr = "[2001:db8:5:2:ffff::9]:40000".parse()?;
+    let elsewhere: SocketAddr = "[2001:db8:5:3::1]:40000".parse()?;
+    for _ in 0..PASSWORDLESS_SOURCE_MAX {
+        let reply = send_from(&rig.fx.router, first, request("POST", START, None, Body::empty())?).await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+    }
+    let same_prefix = send_from(&rig.fx.router, second, request("POST", START, None, Body::empty())?).await?;
+    assert_eq!(same_prefix.status(), StatusCode::TOO_MANY_REQUESTS);
+    let other_prefix = send_from(&rig.fx.router, elsewhere, request("POST", START, None, Body::empty())?).await?;
+    assert_eq!(other_prefix.status(), StatusCode::OK);
     Ok(())
 }

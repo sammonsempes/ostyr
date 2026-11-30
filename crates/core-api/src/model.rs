@@ -62,6 +62,7 @@ pub struct ApiState {
     pub oidc: ArcSwapOption<OidcRuntime>,
     pub webauthn: ArcSwapOption<WebauthnRuntime>,
     pub passkey_refused: AtomicU64,
+    pub passkey_source_refused: AtomicU64,
     pub callback_accounts: std::sync::Mutex<BTreeSet<String>>,
     pub store_cache: std::sync::Mutex<Option<StoreCache>>,
     pub forwarders: ArcSwap<Vec<IpNet>>,
