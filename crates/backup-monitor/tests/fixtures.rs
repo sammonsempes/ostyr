@@ -86,3 +86,39 @@ fn restic_capture_after_prune_is_below_the_floor() -> Result<(), Box<dyn Error>>
     );
     Ok(())
 }
+
+
+const ARCHIVE_ID_LENGTH: usize = 64;
+
+
+fn emoji_archives(digits: &[char]) -> String {
+    let entries: Vec<String> = digits
+        .iter()
+        .enumerate()
+        .map(|(index, digit)| {
+            format!(
+                "{{\"name\":\"web1-\u{2600}\u{FE0F}-{index}\",\"id\":\"{}\",\"start\":\"2026-11-12T13:3{index}:00.000000\"}}",
+                digit.to_string().repeat(ARCHIVE_ID_LENGTH)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"archives\":[{}],\"repository\":{{\"id\":\"{}\"}}}}",
+        entries.join(","),
+        "8".repeat(ARCHIVE_ID_LENGTH)
+    )
+}
+
+
+#[test]
+fn an_archive_named_with_an_emoji_that_is_deleted_between_rounds_is_reported() -> Result<(), Box<dyn Error>> {
+    let declarations = load_declarations(DECLARATIONS, "declarations.yaml")?;
+    let previous = parse_borg(emoji_archives(&['a', 'b', 'c', 'd']).as_bytes(), true, &Limits::default())?;
+    let current = parse_borg(emoji_archives(&['a', 'c', 'd']).as_bytes(), true, &Limits::default())?;
+    assert!(previous.skipped.is_empty() && current.skipped.is_empty());
+    let findings = compare(&previous, &current, &declarations);
+    assert!(findings
+        .iter()
+        .any(|finding| matches!(&finding.kind, FindingKind::Deleted { host, .. } if host.as_deref() == Some("web1"))));
+    Ok(())
+}
