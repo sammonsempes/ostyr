@@ -47,7 +47,13 @@ fn isolation_accepts_exactly_the_endpoints_the_channel_accepts() -> TestResult {
     ENDPOINT_TEXTS.iter().try_for_each(|text| {
         let channel = parse_endpoint(0, text);
         let address: Result<SocketAddr, _> = text.parse();
-        let isolation = address.map(accepted_by_isolation).unwrap_or(false);
+        let isolation = match address {
+            Ok(parsed) => accepted_by_isolation(parsed),
+            Err(parse_error) => {
+                assert!(channel.is_err(), "{text} does not parse ({parse_error}) yet the channel accepts it");
+                false
+            }
+        };
         assert_eq!(channel.is_ok(), isolation, "{text}");
         Ok::<(), Box<dyn std::error::Error>>(())
     })

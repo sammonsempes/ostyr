@@ -6,6 +6,10 @@ use thiserror::Error;
 pub type Guid = u128;
 
 
+/// A listed filter: its platform id and what is compared.
+pub type FilterRow = (u64, crate::isolation_types::FilterSpec);
+
+
 /// One access control entry reduced to what the judge reads: type byte, flag byte, SID string and access mask (deny and unknown types carry no SID).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Ace {

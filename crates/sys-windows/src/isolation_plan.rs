@@ -32,6 +32,9 @@ pub const FILTER_FLAG_PERSISTENT: u32 = 0x1;
 pub const FILTER_FLAG_CLEAR_ACTION_RIGHT: u32 = 0x8;
 
 
+pub const PROVIDER_FLAG_DISABLED: u32 = 0x10;
+
+
 pub const CONDITION_FLAG_IS_LOOPBACK: u32 = 0x1;
 
 

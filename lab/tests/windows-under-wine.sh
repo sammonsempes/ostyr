@@ -29,6 +29,7 @@ else
 fi
 
 readonly SKIPS=(
+    "sys-windows|a_clean_machine_reads_absent_and_releases_nothing|Wine has no filtering engine (FwpmEngineOpen0 answers 1764)"
     "sys-windows|a_junction_in_the_path_is_refused_at_its_component|junctions cannot be created"
     "sys-windows|a_junction_at_an_entry_name_is_refused_as_a_reparse_point|junctions cannot be created"
     "sys-windows|a_protected_leaf_under_the_default_ancestors_is_accepted|C:\\ is user-owned and icacls is missing"

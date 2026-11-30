@@ -1,4 +1,6 @@
-use crate::isolation_plan::{normalise, FILTER_FLAG_CLEAR_ACTION_RIGHT, MAX_LISTED_FILTERS, PROVIDER_KEY, SUBLAYER_KEY, SUBLAYER_WEIGHT};
+use crate::isolation_plan::{
+    normalise, FILTER_FLAG_CLEAR_ACTION_RIGHT, MAX_LISTED_FILTERS, PROVIDER_FLAG_DISABLED, PROVIDER_KEY, SUBLAYER_KEY, SUBLAYER_WEIGHT,
+};
 use crate::isolation_types::{
     Action, FilterSpec, Finding, IsolationError, IsolationStatus, Layer, MismatchReason, ObjectFault, ProviderInfo, SubLayerInfo, Verdict,
 };
@@ -42,9 +44,17 @@ pub fn compare_listing(expected: &[FilterSpec], listing: &[FilterSpec]) -> Resul
 
 
 fn existing_fault(provider: Option<&ProviderInfo>, sublayer: Option<&SubLayerInfo>) -> Option<ObjectFault> {
-    let provider_fault = provider
-        .filter(|found| !found.persistent)
-        .map(|_found| ObjectFault::ProviderNotPersistent);
+    let provider_fault = provider.and_then(|found| {
+        if !found.persistent {
+            Some(ObjectFault::ProviderNotPersistent)
+        } else if found.flags & PROVIDER_FLAG_DISABLED != 0 {
+            Some(ObjectFault::ProviderDisabled)
+        } else if found.has_service_name {
+            Some(ObjectFault::ProviderService)
+        } else {
+            None
+        }
+    });
     let sublayer_fault = sublayer.and_then(|found| {
         if found.weight != SUBLAYER_WEIGHT {
             Some(ObjectFault::SublayerWeight(found.weight))

@@ -43,6 +43,8 @@ pub enum ObjectFault {
     ProviderMissing,
     SublayerMissing,
     ProviderNotPersistent,
+    ProviderDisabled,
+    ProviderService,
     SublayerNotPersistent,
     SublayerWeight(u16),
     SublayerProvider,
@@ -61,6 +63,24 @@ pub enum IsolationError {
     Mismatch(MismatchReason),
     #[error("an existing provider or sublayer differs: {0:?}")]
     Object(ObjectFault),
+    #[error("the filtering engine is not running (code {code:#x})")]
+    EngineUnavailable { code: u32 },
+    #[error("the filtering engine did not answer in time during {operation}")]
+    Timeout { operation: &'static str },
+    #[error("{operation} failed with code {code:#x}")]
+    Windows { operation: &'static str, code: u32 },
+    #[error("the filtering engine returned an unreadable {what}")]
+    Unreadable { what: &'static str },
+    #[error("a filter holds a field, match type or value that isolation never renders")]
+    Unrenderable,
+}
+
+
+/// What a release found: something to remove, or nothing of Ostyr's at all.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReleaseOutcome {
+    Released,
+    Absent,
 }
 
 
@@ -95,6 +115,7 @@ pub enum Field {
     Flags,
     Direction,
     AleUserId,
+    Other(Guid),
 }
 
 
@@ -102,6 +123,7 @@ pub enum Field {
 pub enum MatchType {
     Equal,
     FlagsAllSet,
+    Other(i32),
 }
 
 
@@ -122,6 +144,7 @@ pub enum ConditionValue {
     Flags(u32),
     Direction(Direction),
     Descriptor(Vec<u8>),
+    Unsupported(i32),
 }
 
 
@@ -150,6 +173,8 @@ pub struct FilterSpec {
 pub struct ProviderInfo {
     pub key: Guid,
     pub persistent: bool,
+    pub flags: u32,
+    pub has_service_name: bool,
 }
 
 
