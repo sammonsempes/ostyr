@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 
+use core_audit::error::AuditError;
 use core_audit::tenant::AUDIT_TENANT;
 use rustix::fs::{openat, Mode, OFlags, CWD};
 use signal_hook::consts::{SIGHUP, SIGTERM};
@@ -21,7 +22,7 @@ use waf::apply::{
     check_settings, check_start_only, is_stage_name, open_apply_audited_guarded, remove_names, render_applied, stale_stage_names,
     stale_stage_names_capped,
 };
-use waf::error::{DeliverError, OpenError, ServeError};
+use waf::error::{OpenError, ServeError};
 use waf::model::{ApplySettings, CommandStatus, SignalFeed};
 use waf::serve::{
     check_audit_distinct, check_audit_path, error_line, exit_code, forward, open_sink, parse_args, reload_on_hangup, same_file, serve_with_program,
@@ -654,7 +655,13 @@ fn an_audit_file_reached_through_a_symlinked_directory_of_out_dir_is_refused() -
     let failure = serve_with_program(&fixture.settings_file, &fixture.program, fake, &queue(&[SIGTERM]))
         .err()
         .ok_or("started")?;
-    assert!(matches!(failure, ServeError::Open(OpenError::Deliver(DeliverError::AuditSinkClash))));
+    assert!(
+        matches!(
+            failure,
+            ServeError::Open(OpenError::NoSink(AuditError::Io(_)) | OpenError::NoSinkAndRefused { .. })
+        ),
+        "{failure:?}"
+    );
     assert_eq!(call_count(&fixture), 0);
     Ok(())
 }

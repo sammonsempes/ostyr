@@ -7,5 +7,7 @@ pub mod error;
 pub mod log;
 pub mod model;
 pub mod tenant;
+#[cfg(unix)]
+pub mod trusted;
 pub mod types;
 pub mod verify;
