@@ -13,7 +13,7 @@ PG_HBA_VOLUME = "      - ./config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro\n"
 WEB_SECOPT = '    security_opt: ["no-new-privileges:true"]\n'
 WEB_COMMAND = '    command: ["/usr/local/bin/ostyr-web-ui"'
 PG_CAPS = "    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]\n"
-PG_SECRETS = "    secrets: [pg_password, pg_service_password, pg_server_key, pg_server_cert, pg_ca]\n"
+PG_SECRETS = "    secrets: [pg_password, pg_service_password, pg_server_key, pg_server_cert, pg_ca, zitadel_db_password]\n"
 PLATFORM_COMMAND = '    command: ["/usr/local/bin/ostyr-platform", "/etc/ostyr/module.yaml"]\n'
 PG_ENV = "      POSTGRES_PASSWORD_FILE: /run/secrets/pg_password\n"
 POSTGRES_RESTART = "  postgres:\n    image:"
@@ -23,7 +23,7 @@ PROFILED_SERVICE = (
 )
 
 
-PLATFORM_SECRETS = "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, store_key, clickhouse_events_password]\n"
+PLATFORM_SECRETS = "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, store_key, clickhouse_events_password, zitadel_login_token]\n"
 PLAYBOOKS_SECRETS = "    secrets: [playbooks_pg_password, pg_ca]\n"
 PLAYBOOKS_VOLUMES = "      - playbooksstate:/var/lib/ostyr-playbooks\n"
 NATS_SECRETS = "    secrets: [nats_conf, nats_server_key, nats_server_cert]\n"
@@ -122,7 +122,7 @@ MUTANTS = {
         text, PG_CAPS, "    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, !!binary JHtQR19DQVA6LVNFVEdJRH0=]\n"
     ),
     "bin_pgsecret": lambda text: replace_once(
-        text, PG_SECRETS, "    secrets: [pg_password, pg_service_password, pg_server_key, pg_server_cert, !!binary JHtQR19TRUNSRVQ6LXBnX2NhfQ==]\n"
+        text, PG_SECRETS, "    secrets: [pg_password, pg_service_password, pg_server_key, pg_server_cert, !!binary JHtQR19TRUNSRVQ6LXBnX2NhfQ==, zitadel_db_password]\n"
     ),
     "bin_platform_cmd": lambda text: replace_once(
         text, PLATFORM_COMMAND, '    command: ["/usr/local/bin/ostyr-platform", !!binary JHtQTEFURk9STV9DRkc6LS9ldGMvb3N0eXIvbW9kdWxlLnlhbWx9]\n'
@@ -143,7 +143,7 @@ MUTANTS = {
     "entrypoint_moved": lambda text: replace_once(text, "      - postgres-entrypoint\n", '      - postgres-entrypoint\n        exec docker-entrypoint.sh "$$@"\n'),
     "playbooks_cap_add": lambda text: replace_once(text, PLAYBOOKS_SECRETS, PLAYBOOKS_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
     "platform_events_secret_swapped": lambda text: replace_once(
-        text, PLATFORM_SECRETS, "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, store_key, clickhouse_events_password, clickhouse_users]\n"
+        text, PLATFORM_SECRETS, "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, store_key, clickhouse_events_password, zitadel_login_token, clickhouse_users]\n"
     ),
     "playbooks_secret_extra": lambda text: replace_once(text, PLAYBOOKS_SECRETS, "    secrets: [playbooks_pg_password, pg_ca, store_key]\n"),
     "playbooks_bind_secrets": lambda text: replace_once(text, PLAYBOOKS_VOLUMES, PLAYBOOKS_VOLUMES + "      - ./secrets:/srv/secrets:ro\n"),
@@ -188,7 +188,7 @@ MUTANTS = {
     "relay_back_on_default": lambda text: replace_once(
         text, RELAY_NETWORKS, "      default:\n        ipv4_address: 172.29.63.12\n" + RELAY_NETWORKS
     ),
-    "relay_net_not_internal": lambda text: replace_once(text, "    internal: true\n", ""),
+    "relay_net_not_internal": lambda text: replace_once(text, "  relay_net:\n    internal: true\n", "  relay_net:\n"),
     "relay_edge_shared": lambda text: replace_once(
         text, "      relay_net:\n        ipv4_address: 172.29.64.11\n", "      relay_net:\n        ipv4_address: 172.29.64.11\n      relay_edge: {}\n"
     ),
@@ -266,6 +266,28 @@ MUTANTS = {
     "detection_waits_nats_only": lambda text: replace_in_whole_service(text, "  detection:\n", WAIT_NATSINIT, WAIT_NATS_ONLY),
     "gateway_waits_nats_only": lambda text: replace_in_whole_service(text, "  gateway:\n", WAIT_NATSINIT, WAIT_NATS_ONLY),
     "siem_waits_started_only": lambda text: replace_in_whole_service(text, "  siem:\n", "condition: service_completed_successfully", "condition: service_started"),
+    "zitadel_publish": lambda text: replace_in_whole_service(text, "\n  zitadel:\n", "    secrets: [zitadel_db, zitadel_masterkey, zitadel_tls_key", '    ports:\n      - "0.0.0.0:8080:8080"\n    secrets: [zitadel_db, zitadel_masterkey, zitadel_tls_key'),
+    "zitadel_on_default": lambda text: replace_in_whole_service(text, "\n  zitadel:\n", "      zitadel_net: {}\n", "      zitadel_net: {}\n      default: {}\n"),
+    "zitadel_env_masterkey": lambda text: replace_in_whole_service(text, "\n  zitadel:\n", "    sysctls:\n", "    environment:\n      RUST_LOG: info\n    sysctls:\n"),
+    "zitadel_forwarding_on": lambda text: replace_in_whole_service(text, "\n  zitadel:\n", "net.ipv4.ip_forward=0", "net.ipv4.ip_forward=1"),
+    "zitadel_key_dir": lambda text: replace_in_whole_service(text, "\n  zitadel:\n", "    volumes:\n", "    volumes:\n      - ./secrets/zitadel-out:/run/zitadel-out\n"),
+    "zitadel_unpinned": lambda text: replace_in_whole_service(text, "\n  zitadel:\n", "@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363", ""),
+    "zitadel_secret_store_key": lambda text: replace_in_whole_service(text, "\n  zitadel:\n", "zitadel_tls_cert, pg_ca]", "zitadel_tls_cert, pg_ca, store_key]"),
+    "zitadelsetup_cap_add": lambda text: replace_in_whole_service(text, "\n  zitadelsetup:\n", "    sysctls:\n", "    cap_add: [SYS_ADMIN]\n    sysctls:\n"),
+    "zitadelsetup_on_zitadel_net": lambda text: replace_in_whole_service(text, "\n  zitadelsetup:\n", "      zitadel_pg: {}\n", "      zitadel_pg: {}\n      zitadel_net: {}\n"),
+    "zitadelsetup_root": lambda text: replace_in_whole_service(text, "\n  zitadelsetup:\n", "    user: 65532:65532\n", "    user: 0:0\n"),
+    "zitadelschema_default_net": lambda text: replace_in_whole_service(text, "\n  zitadelschema:\n", "      zitadel_pg: {}\n", "      default: {}\n"),
+    "zitadelinit_publish": lambda text: replace_in_whole_service(text, "\n  zitadelinit:\n", "    secrets: [pg_ca]\n", '    secrets: [pg_ca]\n    ports:\n      - "0.0.0.0:8081:8081"\n'),
+    "zitadelinit_on_default": lambda text: replace_in_whole_service(text, "\n  zitadelinit:\n", "      zitadel_net: {}\n", "      zitadel_net: {}\n      default: {}\n"),
+    "zitadelinit_root": lambda text: replace_in_whole_service(text, "\n  zitadelinit:\n", "    user: 65532:65532\n", "    user: 0:0\n"),
+    "zitadelinit_bind_secrets": lambda text: replace_in_whole_service(text, "\n  zitadelinit:\n", "    tmpfs:\n", "      - ./secrets:/srv/secrets:ro\n    tmpfs:\n"),
+    "zitadel_net_not_internal": lambda text: replace_once(text, "  zitadel_net:\n    internal: true\n", "  zitadel_net:\n    internal: false\n"),
+    "zitadel_pg_not_internal": lambda text: replace_once(text, "  zitadel_pg:\n    internal: true\n", "  zitadel_pg:\n    internal: false\n"),
+    "siem_on_zitadel_net": lambda text: replace_in_whole_service(text, "  siem:\n", "    command: [", "    networks:\n      default: {}\n      zitadel_net: {}\n    command: ["),
+    "platform_forwarding_on": lambda text: replace_in_whole_service(text, "\n  platform:\n", "net.ipv4.ip_forward=0", "net.ipv4.ip_forward=1"),
+    "postgres_forwarding_on": lambda text: replace_in_whole_service(text, "\n  postgres:\n", "net.ipv4.ip_forward=0", "net.ipv4.ip_forward=1"),
+    "platform_key_dir": lambda text: replace_in_whole_service(text, "\n  platform:\n", "      - state:/var/lib/ostyr\n", "      - state:/var/lib/ostyr\n      - ./secrets/zitadel-out:/run/zitadel-out\n"),
+    "web_gets_login_token": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, zitadel_login_token]\n"),
     "web_secret_extra": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, store_key]\n"),
 }
 

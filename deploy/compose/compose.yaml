@@ -15,6 +15,7 @@ services:
       - |
         install -d -m 0700 -o postgres -g postgres /run/pgtls
         install -m 0600 -o postgres -g postgres /run/secrets/pg_service_password /run/pgtls/service_password
+        install -m 0600 -o postgres -g postgres /run/secrets/zitadel_db_password /run/pgtls/zitadel_password
         install -m 0600 -o postgres -g postgres /run/secrets/pg_server_key /run/pgtls/server.key
         install -m 0644 -o postgres -g postgres /run/secrets/pg_server_cert /run/pgtls/server.crt
         exec docker-entrypoint.sh "$$@"
@@ -29,7 +30,12 @@ services:
       - ssl_key_file=/run/pgtls/server.key
       - -c
       - hba_file=/etc/postgresql/pg_hba.conf
-    secrets: [pg_password, pg_service_password, pg_server_key, pg_server_cert, pg_ca]
+    secrets: [pg_password, pg_service_password, pg_server_key, pg_server_cert, pg_ca, zitadel_db_password]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      default: {}
+      zitadel_pg: {}
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
@@ -54,9 +60,17 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, store_key, clickhouse_events_password]
+      zitadelinit:
+        condition: service_completed_successfully
+    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, store_key, clickhouse_events_password, zitadel_login_token]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      default: {}
+      zitadel_net: {}
     volumes:
       - ./config:/etc/ostyr:ro
+      - ./secrets/zitadel-settings:/etc/ostyr-zitadel:ro
       - state:/var/lib/ostyr
     ports:
       - "0.0.0.0:8443:8443"
@@ -278,6 +292,89 @@ services:
     volumes:
       - ./config:/etc/ostyr:ro
       - detectionstate:/var/lib/ostyr-detection
+  zitadelschema:
+    image: ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363
+    read_only: true
+    user: 65532:65532
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["init", "zitadel", "--config", "/etc/zitadel/runtime.yaml", "--config", "/run/secrets/zitadel_db"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    secrets: [zitadel_db, pg_ca]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      zitadel_pg: {}
+    volumes:
+      - ./config/zitadel-runtime.yaml:/etc/zitadel/runtime.yaml:ro
+  zitadelsetup:
+    image: ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363
+    read_only: true
+    user: 65532:65532
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["setup", "--config", "/etc/zitadel/runtime.yaml", "--config", "/run/secrets/zitadel_db", "--masterkeyFile", "/run/secrets/zitadel_masterkey", "--steps", "/etc/zitadel/steps.yaml", "--tlsMode", "enabled"]
+    depends_on:
+      zitadelschema:
+        condition: service_completed_successfully
+    secrets: [zitadel_db, zitadel_masterkey, pg_ca]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      zitadel_pg: {}
+    volumes:
+      - ./config/zitadel-runtime.yaml:/etc/zitadel/runtime.yaml:ro
+      - ./config/zitadel-steps.yaml:/etc/zitadel/steps.yaml:ro
+      - ./secrets/zitadel-out:/run/zitadel-out
+  zitadel:
+    image: ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363
+    restart: unless-stopped
+    read_only: true
+    user: 65532:65532
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["start", "--config", "/etc/zitadel/runtime.yaml", "--config", "/run/secrets/zitadel_db", "--masterkeyFile", "/run/secrets/zitadel_masterkey", "--tlsMode", "enabled"]
+    depends_on:
+      zitadelsetup:
+        condition: service_completed_successfully
+    secrets: [zitadel_db, zitadel_masterkey, zitadel_tls_key, zitadel_tls_cert, pg_ca]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      zitadel_net: {}
+      zitadel_pg: {}
+    volumes:
+      - ./config/zitadel-runtime.yaml:/etc/zitadel/runtime.yaml:ro
+    healthcheck:
+      test: ["CMD", "/app/zitadel", "ready", "--config", "/etc/zitadel/runtime.yaml", "--config", "/run/secrets/zitadel_db"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+  zitadelinit:
+    image: ostyr-zitadel-init:local
+    pull_policy: never
+    read_only: true
+    user: 65532:65532
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["/bin/sh", "/etc/ostyr-zitadel-init/init.sh"]
+    depends_on:
+      zitadel:
+        condition: service_healthy
+    secrets: [pg_ca]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      zitadel_net: {}
+    volumes:
+      - ./config/zitadel-init.sh:/etc/ostyr-zitadel-init/init.sh:ro
+      - ./config/zitadel.yaml:/etc/ostyr-zitadel-init/zitadel.yaml:ro
+      - ./secrets/zitadel-out:/run/zitadel-out
+      - ./secrets/zitadel-settings:/run/zitadel-settings
+    tmpfs:
+      - /tmp:uid=65532,mode=0700
 networks:
   default:
     ipam:
@@ -294,6 +391,16 @@ networks:
       config:
         - subnet: 172.29.64.0/24
           ip_range: 172.29.64.128/25
+  zitadel_net:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.66.0/24
+  zitadel_pg:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.67.0/24
 volumes:
   pgdata: {}
   state: {}
@@ -370,3 +477,15 @@ secrets:
     file: ./secrets/nats_detection_password
   nats_init_password:
     file: ./secrets/nats_init_password
+  zitadel_db_password:
+    file: ./secrets/zitadel_db_password
+  zitadel_db:
+    file: ./secrets/zitadel_db.yaml
+  zitadel_masterkey:
+    file: ./secrets/zitadel_masterkey
+  zitadel_tls_key:
+    file: ./secrets/zitadel_server.key
+  zitadel_tls_cert:
+    file: ./secrets/zitadel_server.crt
+  zitadel_login_token:
+    file: ./secrets/zitadel-out/login-client.pat

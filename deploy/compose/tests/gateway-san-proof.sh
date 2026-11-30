@@ -21,9 +21,9 @@ prove() {
     local description="$1" extension="$2" before after output
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout /dev/null -out "$copy/secrets/gateway_tls.crt" -subj /CN=gateway -addext "subjectAltName=$extension" 2>/dev/null
     chmod 0644 "$copy/secrets/gateway_tls.crt"
-    before="$(sha256sum "$copy"/secrets/* | sort)"
+    before="$(find "$copy/secrets" -type f -exec sha256sum {} + | sort)"
     output="$(cd "$copy" && ./init.sh lab.example 2>&1)"
-    after="$(sha256sum "$copy"/secrets/* | sort)"
+    after="$(find "$copy/secrets" -type f -exec sha256sum {} + | sort)"
     if grep -q 'gateway_tls.crt names more than DNS:gateway' <<<"$output" && [[ "$before" == "$after" ]]; then
         printf 'ok   %s\n' "$description"
     else
