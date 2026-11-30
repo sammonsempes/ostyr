@@ -113,6 +113,36 @@ pub enum VsphereReadOnlyError {
     BadReference,
     #[error("an answer of the VI JSON API is not readable")]
     UnreadableAnswer,
+    #[error("an entity of the inventory tree is not readable as one effectiveRole answer")]
+    UnreadableEntity,
+    #[error("an entity of the inventory tree was answered twice")]
+    DuplicateEntity,
+    #[error("a role was listed twice")]
+    DuplicateRole,
+    #[error("the entity listing needs more than {max} pages")]
+    TooManyPages { max: usize },
+    #[error("the inventory tree holds more than {max} entities")]
+    TooManyEntities { max: usize },
+    #[error("an entity holds more than {max} roles")]
+    TooManyEntityRoles { max: usize },
+    #[error("the role list holds more than {max} roles")]
+    TooManyRoles { max: usize },
+    #[error("a role holds more than {max} privileges")]
+    TooManyRolePrivileges { max: usize },
+    #[error("the role list holds more than {max} privileges in all")]
+    TooManyRoleGrants { max: usize },
+    #[error("an entity holds a role the role list does not define")]
+    UnknownRole,
+    #[error("a role does not hold the System.View and System.Read privileges")]
+    UnprovenRole,
+    #[error("the account holds no role on any entity")]
+    NoRights,
+    #[error("the account holds privileges beyond the read-only set: {privileges:?} (first on {entity}, {omitted} more)")]
+    HasWriteRights {
+        privileges: Vec<String>,
+        entity: String,
+        omitted: usize,
+    },
 }
 
 
