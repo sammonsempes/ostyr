@@ -30,6 +30,7 @@ fn settings() -> HuntSettings {
         grace_seconds: 0,
         max_runs_per_tick: 1,
         stat_hunts: Vec::new(),
+        intel_trigger: None,
     }
 }
 

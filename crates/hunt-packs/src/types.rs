@@ -14,12 +14,16 @@ use cases::error::CaseStoreError;
 use cases::model::Case;
 use core_pg::error::PgError;
 use core_pg::scope::TenantScope;
+use intel_feeds::config::ClickhouseConfig;
+use intel_feeds::read::{Collected, ReadCaps, ReadError};
+use intel_feeds::types::ElapsedFn;
 use metric_alerts::fetch::FetchSettings;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use time::OffsetDateTime;
 use ureq::Agent;
 
 
@@ -152,3 +156,7 @@ pub type NowMsFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// One snapshot of the reader settings per read.
 pub type SettingsFn = Arc<dyn Fn() -> FetchSettings + Send + Sync>;
+
+
+/// The signature of `intel_feeds::read::collect_iocs_timed`, injected so a test needs no ClickHouse.
+pub type CollectFn = fn(&ClickhouseConfig, OffsetDateTime, ReadCaps, &ElapsedFn) -> Result<Collected, ReadError>;
