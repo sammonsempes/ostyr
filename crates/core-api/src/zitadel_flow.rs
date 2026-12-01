@@ -406,7 +406,7 @@ pub fn proceed(
         password: &request.password,
         code: if locked { &refused_code } else { code },
     };
-    let granted = zitadel_login(zitadel, &runtime.config, opened, &credentials, (started, source))
+    let mut granted = zitadel_login(zitadel, &runtime.config, opened, &credentials, (started, source))
         .map_err(|error| failed_check(app, zitadel, request_id, (request, name, &credentials, locked), error))?;
     note_provider(app, true);
     if locked {
@@ -421,7 +421,9 @@ pub fn proceed(
     } else {
         let (pending, taken_generation) = take_login(app, runtime, request_id, &granted.callback)?;
         let identity = fetch(runtime, pending, &granted.callback.code).map_err(|denial| exchange_refusal(app, request_id, source, denial))?;
-        let token = settle(app, runtime, request_id, &identity, &granted.callback, taken_generation).map_err(uniform_denial)?;
+        let binding = (taken_generation, Some(granted.session.id.as_str()));
+        let token = settle(app, runtime, request_id, &identity, &granted.callback, binding).map_err(uniform_denial)?;
+        granted.session.keep = true;
         clear_account_failures(app, name, source);
         Ok(token)
     }

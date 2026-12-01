@@ -197,6 +197,7 @@ pub fn admin_token(fx: &Fixture) -> Result<String, TestError> {
             user: ADMINISTRATOR.to_owned(),
             created_at: now,
             last_seen: now,
+            idp: None,
         },
     );
     Ok(token.to_owned())

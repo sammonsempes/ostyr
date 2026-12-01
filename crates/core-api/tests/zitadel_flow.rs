@@ -593,11 +593,21 @@ async fn a_good_login_settles_through_core_auth_and_the_session_works() -> TestR
             "GET /authorize",
             "POST /v2/sessions",
             "GET /v2/sessions/555",
-            "POST /v2/oidc/auth_requests/V2_1",
-            "DELETE /v2/sessions/555"
+            "POST /v2/oidc/auth_requests/V2_1"
         ]
     );
-    assert_eq!(zit.deletes.load(Ordering::SeqCst), 1);
+    assert_eq!(zit.deletes.load(Ordering::SeqCst), 0);
+    let session_body = lock(&zit.bodies).get(1).cloned().ok_or("no session body")?;
+    assert!(session_body.contains("\"lifetime\":\"28860s\""), "{session_body}");
+    let bound = lock_auth(&fx.state)
+        .sessions
+        .values()
+        .map(|session| session.idp.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(bound.len(), 1);
+    let binding = bound.first().cloned().flatten().ok_or("no binding")?;
+    assert_eq!(binding.session_id, "555");
+    assert!(!binding.subject.is_empty() && !binding.runtime_fingerprint.is_empty());
     let sent = lock(&zit.bodies)
         .iter()
         .any(|body| body.contains("alice@acme.example") && body.contains(CODE));
@@ -1144,7 +1154,8 @@ async fn too_many_wrong_passwords_from_one_source_lock_that_pair_and_the_locked_
             .map(|call| call.split("V2_").next().unwrap_or("").to_owned())
             .collect()
     };
-    assert_eq!(kinds(&zit), kinds(&reference));
+    let with_delete: Vec<String> = kinds(&reference).into_iter().chain(["DELETE /v2/sessions/555".to_owned()]).collect();
+    assert_eq!(kinds(&zit), with_delete);
     let bodies = session_bodies(&zit);
     let sent = bodies.first().ok_or("no body")?;
     assert!(sent.contains(REFUSED_CODE) && !sent.contains(CODE));

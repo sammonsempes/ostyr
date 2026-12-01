@@ -331,6 +331,20 @@ async fn an_oidc_session_survives_store_refreshes_and_local_logins() -> TestResu
 
 
 #[tokio::test]
+async fn a_plain_oidc_callback_session_has_no_zitadel_binding() -> TestResult {
+    let (fx, cell) = oidc_fixture()?;
+    oidc_token(&fx, &cell).await?;
+    let bindings = lock_auth(&fx.state)
+        .sessions
+        .values()
+        .map(|session| session.idp.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(bindings, [None]);
+    Ok(())
+}
+
+
+#[tokio::test]
 async fn a_file_revocation_ends_an_oidc_session_and_a_new_login_works() -> TestResult {
     let (fx, cell) = oidc_fixture()?;
     let token = oidc_token(&fx, &cell).await?;

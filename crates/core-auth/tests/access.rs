@@ -7,7 +7,7 @@ use core_auth::limiter::{
     account_key, clear_failures, locked_until, record_failure, source_key, ACCOUNT_MAX_FAILURES, FAILURE_WINDOW_SECONDS, LOCKOUT_SECONDS,
     SOURCE_MAX_FAILURES,
 };
-use core_auth::model::Account;
+use core_auth::model::{Account, IdpBinding};
 use core_auth::random::os_random;
 use core_auth::rbac::{
     add_custom_roles, builtin_catalog, check_roles, is_allowed, load_catalog, parse_catalog, permission_set, requires_mfa, CustomRole,
@@ -19,8 +19,8 @@ use core_auth::rbac::{
     ROLE_RESPONDER,
 };
 use core_auth::session::{
-    create_session, hash_token, is_revoked, mark_sessions_revoked, revocation_marker, revoke_session, revoke_user_sessions, validate_session,
-    SESSION_ABSOLUTE_SECONDS, SESSION_IDLE_SECONDS,
+    bind_idp, create_session, hash_token, is_revoked, mark_sessions_revoked, revocation_marker, revoke_session, revoke_user_sessions,
+    session_binding, validate_session, SESSION_ABSOLUTE_SECONDS, SESSION_IDLE_SECONDS,
 };
 use core_auth::types::{AccountMap, AttemptMap, RoleCatalog, RoleSet, SessionMap};
 use secrecy::ExposeSecret;
@@ -434,6 +434,41 @@ fn tokens_are_unique() -> TestResult {
     let second = create_session(&mut sessions, "alice", at(0)?, os_random)?;
     assert_ne!(first.expose_secret(), second.expose_secret());
     assert_eq!(sessions.len(), TWO_SESSIONS);
+    Ok(())
+}
+
+
+#[test]
+fn a_binding_lives_and_dies_with_its_session() -> TestResult {
+    let mut sessions = SessionMap::new();
+    let token = create_session(&mut sessions, "alice", at(0)?, os_random)?;
+    let other = create_session(&mut sessions, "bob", at(0)?, os_random)?;
+    assert_eq!(session_binding(&sessions, token.expose_secret()), None);
+    let binding = IdpBinding {
+        session_id: "555".to_owned(),
+        subject: "alice".to_owned(),
+        runtime_fingerprint: "fp".to_owned(),
+        last_checked: at(0)?,
+    };
+    bind_idp(&mut sessions, "unknown", binding.clone());
+    bind_idp(&mut sessions, token.expose_secret(), binding.clone());
+    assert_eq!(session_binding(&sessions, token.expose_secret()), Some(binding));
+    assert_eq!(session_binding(&sessions, other.expose_secret()), None);
+    assert_eq!(revoke_user_sessions(&mut sessions, "alice"), 1);
+    assert_eq!(session_binding(&sessions, token.expose_secret()), None);
+    let again = create_session(&mut sessions, "alice", at(0)?, os_random)?;
+    bind_idp(
+        &mut sessions,
+        again.expose_secret(),
+        IdpBinding {
+            session_id: "9".to_owned(),
+            subject: "alice".to_owned(),
+            runtime_fingerprint: "fp".to_owned(),
+            last_checked: at(0)?,
+        },
+    );
+    assert!(validate_session(&mut sessions, again.expose_secret(), at(SESSION_IDLE_SECONDS)?).is_err());
+    assert_eq!(session_binding(&sessions, again.expose_secret()), None);
     Ok(())
 }
 
