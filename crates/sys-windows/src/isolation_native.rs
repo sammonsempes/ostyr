@@ -5,9 +5,9 @@ use crate::isolation_types::{
     FilterSpec, IsolationError, IsolationPlan, IsolationStatus, MismatchReason, ProviderInfo, ReleaseOutcome, SubLayerInfo, ADDRESS_BYTES,
 };
 use crate::isolation_wire::{
-    data_type, from_wire, to_wire, windows_failure, WireCondition, WireFilter, WireValue, DATA_BYTE_ARRAY16, DATA_SECURITY_DESCRIPTOR, DATA_UINT16,
-    DATA_UINT32, DATA_UINT8, FWP_E_FILTER_NOT_FOUND, FWP_E_PROVIDER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, LISTING_PAGE, MAX_LISTED_SUBLAYERS,
-    MAX_WIRE_CONDITIONS, MAX_WIRE_DESCRIPTOR_BYTES, TRANSACTION_WAIT_MILLIS,
+    blob_size, data_type, from_wire, to_wire, windows_failure, WireCondition, WireFilter, WireValue, DATA_BYTE_ARRAY16, DATA_SECURITY_DESCRIPTOR,
+    DATA_UINT16, DATA_UINT32, DATA_UINT8, FWP_E_FILTER_NOT_FOUND, FWP_E_PROVIDER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, LISTING_PAGE,
+    MAX_LISTED_SUBLAYERS, MAX_WIRE_CONDITIONS, MAX_WIRE_DESCRIPTOR_BYTES, TRANSACTION_WAIT_MILLIS,
 };
 use crate::types::{FilterRow, Guid};
 use std::ffi::c_void;
@@ -498,11 +498,12 @@ fn owner_of(condition: &WireCondition) -> ConditionOwner {
 }
 
 
-fn point_blob(owner: &mut ConditionOwner) {
+fn point_blob(owner: &mut ConditionOwner) -> Result<(), IsolationError> {
     owner.blob = FWP_BYTE_BLOB {
-        size: u32::try_from(owner.bytes.len()).unwrap_or(u32::MAX),
+        size: blob_size(owner.bytes.len())?,
         data: owner.bytes.as_mut_ptr(),
     };
+    Ok(())
 }
 
 
@@ -535,7 +536,7 @@ fn add_filter(engine: &Engine, wire: &WireFilter) -> Result<(), IsolationError> 
     let mut name = wide(OBJECT_NAME);
     let mut provider = wire.provider.map(guid);
     let mut owners: Vec<ConditionOwner> = wire.conditions.iter().map(owner_of).collect();
-    owners.iter_mut().for_each(point_blob);
+    owners.iter_mut().try_for_each(point_blob)?;
     let mut conditions = wire
         .conditions
         .iter()

@@ -3,7 +3,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use sys_windows::descriptor::{parse_acl, sid_to_string};
 use sys_windows::isolation_plan::*;
 use sys_windows::isolation_types::{
-    Action, Condition, ConditionValue, Direction, Field, FilterSpec, IsolationError, IsolationPlan, Layer, MatchType, PlanFault,
+    Action, Condition, ConditionValue, Field, FilterSpec, IsolationError, IsolationPlan, Layer, MatchType, PlanFault,
 };
 
 
@@ -16,7 +16,7 @@ const RELAY_PORT: u16 = 443;
 const FIXED_FILTERS: usize = 22;
 
 
-const PER_ENDPOINT_FILTERS: usize = 2;
+const PER_ENDPOINT_FILTERS: usize = 1;
 
 
 const DOCUMENTATION_V4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -44,6 +44,12 @@ const DHCP_FILTERS: usize = 4;
 
 
 const PAIR: usize = 2;
+
+
+const ACCEPT_V6_PERMITS: usize = 6;
+
+
+const ACCEPT_V4_PERMITS: usize = 3;
 
 
 const CONNECT_LAYER_KEY: u128 = 0xc38d_57d1_05a7_4c33_904f_7fbc_eee6_0e82;
@@ -449,25 +455,49 @@ fn loopback_is_permitted_by_the_flags_condition_on_the_four_layers() -> TestResu
 
 
 #[test]
-fn an_ipv4_endpoint_is_permitted_outbound_only_with_a_host_order_address() -> TestResult {
+fn an_ipv4_endpoint_is_permitted_at_connect_only_with_a_host_order_address() -> TestResult {
     let filters = rendered(&one_v4())?;
     let address = ConditionValue::Uint32(DOCUMENTATION_V4_VALUE);
-    let connect: Vec<&FilterSpec> = only(&filters, Layer::ConnectV4, Action::Permit)
-        .into_iter()
-        .filter(|spec| has_condition(spec, Field::RemoteAddress, &address))
-        .collect();
-    let accept: Vec<&FilterSpec> = only(&filters, Layer::RecvAcceptV4, Action::Permit)
-        .into_iter()
-        .filter(|spec| has_condition(spec, Field::RemoteAddress, &address))
-        .collect();
-    assert_eq!((connect.len(), accept.len()), (1, 1));
-    let outbound = ConditionValue::Direction(Direction::Outbound);
-    assert!(!has_condition(connect.first().ok_or("none")?, Field::Direction, &outbound));
-    assert!(has_condition(accept.first().ok_or("none")?, Field::Direction, &outbound));
-    [connect, accept].iter().flatten().for_each(|spec| {
+    let at = |layer: Layer| -> Vec<&FilterSpec> {
+        only(&filters, layer, Action::Permit)
+            .into_iter()
+            .filter(|spec| has_condition(spec, Field::RemoteAddress, &address))
+            .collect()
+    };
+    assert_eq!((at(Layer::ConnectV4).len(), at(Layer::RecvAcceptV4).len()), (1, 0));
+    at(Layer::ConnectV4).iter().for_each(|spec| {
         assert!(has_condition(spec, Field::RemotePort, &ConditionValue::Uint16(CHANNEL_PORT)));
         assert!(has_condition(spec, Field::Protocol, &ConditionValue::Uint8(PROTOCOL_TCP)));
     });
+    Ok(())
+}
+
+
+#[test]
+fn no_rendered_filter_carries_a_direction_and_no_accept_filter_an_endpoint_address() -> TestResult {
+    let two = plan_of(vec![
+        endpoint(IpAddr::V4(DOCUMENTATION_V4), CHANNEL_PORT),
+        endpoint(IpAddr::V6(DOCUMENTATION_V6), RELAY_PORT),
+    ]);
+    let filters = rendered(&two)?;
+    assert!(filters
+        .iter()
+        .all(|spec| spec.conditions.iter().all(|condition| condition.field != Field::Direction)));
+    let accept_layers = [Layer::RecvAcceptV4, Layer::RecvAcceptV6];
+    assert!(filters
+        .iter()
+        .filter(|spec| accept_layers.contains(&spec.layer))
+        .all(|spec| spec.conditions.iter().all(|condition| condition.field != Field::RemoteAddress)));
+    Ok(())
+}
+
+
+#[test]
+fn neighbour_discovery_dhcp_and_loopback_keep_their_accept_permits() -> TestResult {
+    let filters = rendered(&one_v4())?;
+    let accept_permits = |layer: Layer| only(&filters, layer, Action::Permit);
+    assert_eq!(accept_permits(Layer::RecvAcceptV6).len(), ACCEPT_V6_PERMITS);
+    assert_eq!(accept_permits(Layer::RecvAcceptV4).len(), ACCEPT_V4_PERMITS);
     Ok(())
 }
 
@@ -480,9 +510,8 @@ fn an_ipv6_endpoint_is_a_sixteen_byte_array_on_the_v6_layers() -> TestResult {
         .iter()
         .filter(|spec| has_condition(spec, Field::RemoteAddress, &address))
         .collect::<Vec<_>>();
-    assert_eq!(found.len(), PAIR);
-    let layers: Vec<Layer> = found.iter().map(|spec| spec.layer).collect();
-    assert!(layers.contains(&Layer::ConnectV6) && layers.contains(&Layer::RecvAcceptV6));
+    assert_eq!(found.len(), 1);
+    assert_eq!(found.first().map(|spec| spec.layer), Some(Layer::ConnectV6));
     Ok(())
 }
 

@@ -13,9 +13,6 @@ const DOCUMENTATION_V4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const PORT: u16 = 8443;
 
 
-const PAIR: usize = 2;
-
-
 const OTHER_PORT: u16 = 9443;
 
 
@@ -152,7 +149,7 @@ fn a_changed_condition_value_is_a_mismatch() -> TestResult {
     })?;
     assert_eq!(
         mismatch(compare_listing(&expected()?, &other)),
-        Some(MismatchReason::Differs { missing: PAIR, extra: PAIR })
+        Some(MismatchReason::Differs { missing: 1, extra: 1 })
     );
     Ok(())
 }
