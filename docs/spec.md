@@ -1,7 +1,5 @@
 # Specification: open source XDR platform (hardened version)
 
-Nov 2, 2026 · @Samsam
-
 ## 1. Vision and positioning
 
 An open source cyber platform, usable straight after installation without expert configuration, that detects and blocks locally and deterministically, then investigates and tunes itself with built-in AI. It relies on **ClickHouse** for storage, search and correlation, and on **osquery** for endpoint inventory and querying.

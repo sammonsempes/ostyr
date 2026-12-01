@@ -4,7 +4,7 @@ Open source IT and security platform in Rust: monitoring, RMM, EDR, SIEM, respon
 
 ## What it is
 
-Ostyr is an IT platform, not only a cyber one: it monitors and manages the estate (Windows, Linux, macOS and mobile devices) and detects and responds to threats.
+Ostyr is an IT platform, not only a cyber one: it monitors and manages the estate (Windows and Linux devices) and detects and responds to threats.
 
 - Modular: each module runs alone or combined with the others, and none depends on another to start.
 - Local, deterministic blocking: protection never depends on AI, the server or the network.
@@ -13,35 +13,13 @@ Ostyr is an IT platform, not only a cyber one: it monitors and manages the estat
 
 ## Modules
 
-EDR, SIEM and detection, response and cases, AI, identity provider, GRC, WAF, DNS, DHCP, NDR, RMM, CMDB, monitoring, on-call, status page, site collector, vulnerability and compliance, MDM.
+EDR, SIEM and detection, response and cases, AI, identity provider, GRC, WAF, DNS, DHCP, NDR, RMM, CMDB, monitoring, on-call, status page, site collector, vulnerability and compliance.
 
 No listening port is ever opened on a managed device: every flow is initiated by the device. Ostyr's own interface is the only UI; no third-party component exposes one.
 
 ## Status
 
-Early development. Nothing is packaged or released yet. The workspace holds these crates in `crates/`:
-
-| Crate | Role |
-| --- | --- |
-| `agent-channel` | gRPC channel between the endpoint agents and the management server over mutual TLS 1.3 |
-| `agent-command` | Signed, anti-replay command envelope for the endpoint agent |
-| `cases` | Case management data model and pure rules: transitions, SLA, templates, shared observables |
-| `cmdb` | Pure CMDB asset model, declared business attributes, reconciliation and impact query |
-| `core-api` | REST API skeleton every module mounts its routes on |
-| `core-audit` | Append-only, hash-chained audit log shared by every module |
-| `core-auth` | Local authentication, MFA, sessions and RBAC shared by every module |
-| `core-config` | Strict loading of the declarative YAML configuration |
-| `core-export` | ECS event export to syslog and webhook |
-| `core-redact` | Secret redaction shared by the audit log, the structured logs and the ECS export |
-| `dns-rpz` | RPZ zone generation from normalised threat intelligence IOCs |
-| `ecs-normalise` | Tetragon JSON events normalised to ECS and the Sigma Linux categories |
-| `intel-feeds` | Threat intelligence feed parsing into a normalised IOC model |
-| `response-breakers` | Global circuit breakers every playbook action passes through |
-| `response-playbooks` | Playbook parsing, validation and simulation; nothing here executes an action |
-| `siem-schema` | ClickHouse table schema for ECS events, generated as code |
-| `sigma-sql` | Single-event Sigma rules compiled to ClickHouse SQL over ECS events |
-| `stream-correlation` | Sigma correlation rules over a stream of ECS events, with persistent windows |
-| `xdrctl` | Command line client of the REST API |
+Early development. Nothing is packaged or released yet. The workspace holds one crate per module or shared library in `crates/` (for example `core-api`, `core-audit`, `core-auth`, `siem-schema`, `sigma-sql`, `response-playbooks`, `agent-channel`, `site-collector`, `xdrctl`). Two services have their own run guides: [ostyr-intel](docs/ostyr-intel.md) and the [site collector](docs/site-collector.md).
 
 `tools/` holds the development tools `custom_lint` and `coverage_gate`.
 
@@ -52,7 +30,7 @@ cargo build
 cargo test
 ```
 
-Before each commit, `.githooks/pre-commit` runs the full gate: `cargo +nightly fmt --check`, `cargo clippy --all-targets -- -D warnings`, `custom_lint`, `cargo +nightly llvm-cov --branch --fail-under-lines 100` and `coverage_gate`. Enable it with `git config core.hooksPath .githooks`.
+Before each commit, `.githooks/pre-commit` runs the full gate: `cargo +nightly fmt --check`, `cargo clippy --all-targets -- -D warnings`, `custom_lint`, `cargo +nightly llvm-cov --branch --fail-under-lines 100`, `coverage_gate` and `cargo test --doc`. Enable it with `git config core.hooksPath .githooks`.
 
 ## Licence
 
