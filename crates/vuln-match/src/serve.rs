@@ -8,6 +8,7 @@ use crate::types::{InterruptWait, NowFn, StartRead, WaitFn};
 use alerts::pg::pg_executor;
 use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
+use core_config::main_helpers::{exit_code as shared_exit_code, install_logging};
 use core_config::reload::{current_config, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::SharedAuditFn;
 use core_config::watch::watch_files;
@@ -16,9 +17,10 @@ use core_pg::migrate::migrate;
 use core_pg::scope::{tenant_scope, TenantScope};
 use core_pg::settings::{load_settings as load_pg_settings, PgSettings};
 use std::error::Error;
+use std::fmt::Display;
 use std::fs::File;
 use std::future::Future;
-use std::io::stderr;
+use std::io::Write;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::ExitCode;
@@ -33,6 +35,9 @@ pub const USAGE: &str = "usage: ostyr-vuln <service.yaml>";
 
 
 pub const EXIT_ROUND_CAP: u8 = 3;
+
+
+pub const LOG_OFF_TARGETS: [&str; 1] = ["tokio_postgres"];
 
 
 pub const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -109,12 +114,12 @@ pub fn system_now_micros() -> u64 {
 }
 
 
-pub fn exit_code(result: &Result<(), ServeError>) -> ExitCode {
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(ServeError::RoundCap) => ExitCode::from(EXIT_ROUND_CAP),
-        Err(_) => ExitCode::FAILURE,
-    }
+pub fn exit_with(result: &Result<(), ServeError>, out: &mut dyn Write) -> std::io::Result<ExitCode> {
+    let special = match result {
+        Err(ServeError::RoundCap) => Some(EXIT_ROUND_CAP),
+        _ => None,
+    };
+    shared_exit_code(result.as_ref().err().map(|error| error as &dyn Display), special, out)
 }
 
 
@@ -180,36 +185,6 @@ impl Drop for NoSignals {
 #[cfg(not(unix))]
 pub fn keep_signals<Config>(_engine: &Arc<ReloadEngine<Config>>) -> std::io::Result<NoSignals> {
     Ok(NoSignals)
-}
-
-
-/// Completes on `SIGTERM` or `SIGINT`; both handlers are installed when this returns.
-#[cfg(unix)]
-pub fn stop_signals() -> std::io::Result<InterruptWait> {
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
-    Ok(Box::pin(async move {
-        tokio::select! {
-            _ = terminate.recv() => (),
-            _ = interrupt.recv() => (),
-        }
-    }))
-}
-
-
-#[cfg(not(unix))]
-pub fn stop_signals() -> std::io::Result<InterruptWait> {
-    Ok(Box::pin(async {
-        if let Err(error) = tokio::signal::ctrl_c().await {
-            error!(%error, "cannot listen for the interrupt signal");
-        }
-    }))
-}
-
-
-pub fn install_logging() -> Result<(), Box<dyn Error>> {
-    tracing::subscriber::set_global_default(tracing_subscriber::fmt().with_writer(stderr).with_ansi(false).finish())?;
-    Ok(())
 }
 
 
@@ -364,6 +339,6 @@ pub async fn run(arguments: &[String], interrupt: InterruptWait) -> Result<(), S
         [file] => Ok(file),
         _ => Err(ServeError::Usage),
     }?;
-    install_logging().map_err(ServeError::Failed)?;
+    install_logging(&LOG_OFF_TARGETS).map_err(|error| ServeError::Failed(Box::new(error)))?;
     start(Path::new(settings_file), MAX_ROUNDS, &system_now_micros, &pause, interrupt).await
 }

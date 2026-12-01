@@ -5,6 +5,7 @@ pub mod apply_cli;
 pub mod cli;
 pub mod error;
 pub mod load;
+pub mod main_helpers;
 pub mod merge;
 pub mod model;
 pub mod parse;
