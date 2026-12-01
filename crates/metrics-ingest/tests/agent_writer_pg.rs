@@ -99,6 +99,7 @@ fn job(tenant: &str, agent: &str) -> Result<CmdbJob, Box<dyn std::error::Error>>
         scope: tenant_scope(tenant)?,
         agent: agent.to_owned(),
         observation: agent_observation(agent, &descriptive_of(EVENT), STORED)?,
+        taken_secs: 0,
     })
 }
 
@@ -266,6 +267,24 @@ fn closed_held_connection_failing_again_is_one_failure_after_one_retry() -> Test
         .err()
         .ok_or("written")?;
     assert!(pg_error(&failure), "{failure:?}");
+    assert_eq!(connections(&mut rig.fake), TWO_CONNECTIONS);
+    assert!(live.live.is_none());
+    Ok(())
+}
+
+
+#[test]
+fn closed_held_connection_whose_reconnect_is_refused_is_a_connect_failure() -> TestResult {
+    let armed = Arc::new(AtomicUsize::new(0));
+    let mut rig = rig(arm_after_first_write(&armed))?;
+    let mut live = Held::default();
+    pg_write(&rig.client, &mut live, &rig.settings, &job("acme", "agent-1")?).map_err(|failure| format!("{failure:?}"))?;
+    armed.store(1, Ordering::SeqCst);
+    write_secret(Path::new(&rig.settings.password_file), "wrong")?;
+    let failure = pg_write(&rig.client, &mut live, &rig.settings, &job("acme", "agent-2")?)
+        .err()
+        .ok_or("written")?;
+    assert!(matches!(failure, WriteFailure::Connect(_)), "{failure:?}");
     assert_eq!(connections(&mut rig.fake), TWO_CONNECTIONS);
     assert!(live.live.is_none());
     Ok(())

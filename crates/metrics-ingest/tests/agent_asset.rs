@@ -5,7 +5,7 @@ use cmdb::model::{AssetKind, IdentityKey};
 use cmdb::reconcile::check_observation;
 use common::types::TestResult;
 use metrics_ingest::agent_asset::{
-    admit_write, agent_observation, descriptive_of, last_seen_text, rate_standing, refused_text, release_slot, take_slot, Admission,
+    admit_write, agent_observation, descriptive_of, last_seen_text, rate_standing, refused_text, release_slot, shorten_slot, take_slot, Admission,
     AgentAssetRefusal, Descriptive, FieldRefusal, RateState, CMDB_WRITE_INTERVAL_SECONDS, HOST_NAME, IDENTITY_REFUSED, LAST_SEEN,
     MAX_QUEUED_PER_TENANT, MAX_TRACKED_AGENTS, OS_NAME, OS_PLATFORM, OS_TYPE, OS_VERSION,
 };
@@ -516,5 +516,30 @@ fn a_tenant_after_many_holds_its_reduced_share() -> TestResult {
     (0..TENANTS).for_each(|index| fill(&mut state, &format!("t{index}"), 1, START));
     assert_eq!(admitted(&mut state, "late", MAX_TRACKED_AGENTS, START), LATE_SHARE);
     assert_eq!(admit_write(&mut state, "late", "over", START, 0), Admission::RateShareFull);
+    Ok(())
+}
+
+
+const SHORTEN_TAKEN: u64 = 10_000;
+
+
+const SHORTEN_BACKOFF: u64 = 30;
+
+
+#[test]
+fn shorten_requires_matching_taken_secs_and_never_removes() -> TestResult {
+    let slot = ("a".to_owned(), "x".to_owned());
+    let mut state = RateState::default();
+    take_slot(&mut state, slot.clone(), SHORTEN_TAKEN);
+    assert!(!shorten_slot(&mut state, ("a", "x"), SHORTEN_TAKEN - 1, SHORTEN_BACKOFF));
+    assert!(!shorten_slot(&mut state, ("a", "absent"), SHORTEN_TAKEN, SHORTEN_BACKOFF));
+    assert_eq!(state.last.get(&slot), Some(&SHORTEN_TAKEN));
+    assert!(shorten_slot(&mut state, ("a", "x"), SHORTEN_TAKEN, SHORTEN_BACKOFF));
+    assert_eq!(
+        state.last.get(&slot),
+        Some(&(SHORTEN_TAKEN + SHORTEN_BACKOFF - CMDB_WRITE_INTERVAL_SECONDS))
+    );
+    assert_eq!(state.next_expiry, SHORTEN_TAKEN + SHORTEN_BACKOFF);
+    assert_eq!(state.per_tenant.get("a"), Some(&1));
     Ok(())
 }
