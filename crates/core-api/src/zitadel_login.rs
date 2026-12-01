@@ -3,7 +3,7 @@
 use crate::error::StartupError;
 use crate::idp_check::IDP_CHECK_DEADLINE_SECONDS;
 use crate::oidc::provider_agent;
-use crate::passkey::forbidden_line;
+use crate::passkey::{forbidden_line, valid_origin, valid_rp_id};
 use crate::server::{public_refusal, read_private, read_public};
 use crate::types::{TokenFn, ZitadelHttpFn};
 use crate::zitadel_flow::{valid_domain, valid_username};
@@ -189,6 +189,10 @@ pub enum ZitadelError {
     Start(OidcDenial),
     #[error("the identity provider request could not be built")]
     Internal,
+    #[error("the identity provider has no usable passkey user of that name")]
+    NoUsableUser,
+    #[error("the passkey assertion was refused")]
+    AssertionRefused,
 }
 
 
@@ -204,6 +208,10 @@ pub struct ZitadelConfig {
     pub decoy_user: String,
     pub login_client_token_file: PathBuf,
     pub ca_file: Option<PathBuf>,
+    #[serde(default)]
+    pub rp_id: Option<String>,
+    #[serde(default)]
+    pub rp_origin: Option<String>,
 }
 
 
@@ -217,6 +225,7 @@ pub struct ZitadelRuntime {
     pub delete_failures: AtomicU64,
     pub unknown_refusals: AtomicU64,
     pub fingerprint: String,
+    pub rp_origin: Option<String>,
 }
 
 
@@ -277,6 +286,16 @@ pub struct Factors {
     pub user: Option<Factor>,
     pub password: Option<Factor>,
     pub totp: Option<Factor>,
+    #[serde(rename = "webAuthN")]
+    pub web_authn: Option<WebAuthnFactor>,
+}
+
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebAuthnFactor {
+    pub verified_at: Option<String>,
+    pub user_verified: Option<bool>,
 }
 
 
@@ -375,6 +394,23 @@ pub fn check_config(config: &ZitadelConfig, issuer: &str) -> Result<(String, Str
 }
 
 
+/// The relying party pair of a passkey login: both or neither, and the origin as a browser serialises it (computed once, never the raw text).
+pub fn check_passkey_party(config: &ZitadelConfig) -> Result<Option<String>, &'static str> {
+    match (config.rp_id.as_deref(), config.rp_origin.as_deref()) {
+        (None, None) => Ok(None),
+        (Some(rp_id), Some(rp_origin)) => {
+            let url = Url::parse(rp_origin).map_err(|_| "rp_origin is not a URL")?;
+            if valid_rp_id(rp_id) && valid_origin(&url, rp_id) {
+                Ok(Some(url.origin().ascii_serialization()))
+            } else {
+                Err("rp_id or rp_origin is not an https relying party")
+            }
+        }
+        _ => Err("rp_id and rp_origin must be set together"),
+    }
+}
+
+
 pub fn zitadel_file_error(reason: &'static str) -> StartupError {
     StartupError::ZitadelLoginFile(reason)
 }
@@ -448,6 +484,7 @@ pub fn load_zitadel(path: &Path, oidc: &OidcConfig) -> Result<ZitadelRuntime, St
     let config: ZitadelConfig = parse_document(&text, &path.display().to_string())?;
     let (origin, login_prefix) = check_config(&config, &oidc.issuer).map_err(zitadel_file_error)?;
     check_oidc_policy(&config, oidc).map_err(zitadel_file_error)?;
+    let rp_origin = check_passkey_party(&config).map_err(zitadel_file_error)?;
     let ca_pem = config.ca_file.as_deref().map(read_public).transpose()?;
     let agent = provider_agent(ca_pem.as_deref())?;
     let token_file = config.login_client_token_file.clone();
@@ -461,6 +498,7 @@ pub fn load_zitadel(path: &Path, oidc: &OidcConfig) -> Result<ZitadelRuntime, St
         delete_failures: AtomicU64::new(0),
         unknown_refusals: AtomicU64::new(0),
         fingerprint,
+        rp_origin,
     })
 }
 
@@ -486,8 +524,8 @@ pub fn is_error_id(text: &str) -> bool {
 
 
 /// A decoyed refusal with an id outside the known list is counted and warned at powers of two: an upgrade that renames an id shows up here.
-pub fn note_unknown_refusal(runtime: &ZitadelRuntime, ids: &[String]) {
-    if !ids.iter().any(|id| KNOWN_REFUSAL_IDS.contains(&id.as_str())) {
+pub fn note_unknown_refusal(runtime: &ZitadelRuntime, ids: &[String], known: &[&str]) {
+    if !ids.iter().any(|id| known.contains(&id.as_str())) {
         let count = runtime.unknown_refusals.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let shown = ids.iter().find(|id| is_error_id(id)).map_or("unrecognised", String::as_str);
         if count.is_power_of_two() {
@@ -519,7 +557,7 @@ pub fn session_refusal(runtime: &ZitadelRuntime, reply: &HttpResponse) -> Zitade
     } else if bad_request && SECOND_FACTOR_IDS.iter().any(|wanted| has(wanted)) {
         ZitadelError::SecondFactorWrong
     } else {
-        note_unknown_refusal(runtime, &ids);
+        note_unknown_refusal(runtime, &ids, &KNOWN_REFUSAL_IDS);
         ZitadelError::UnknownUser
     }
 }

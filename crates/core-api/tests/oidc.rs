@@ -1421,3 +1421,29 @@ fn the_zitadel_path_needs_the_organisation_both_factors_a_customer_tenant_and_a_
     assert_eq!(runtime.zitadel.ok_or("no zitadel")?.config.login_domain.as_deref(), Some("acme.example"));
     Ok(())
 }
+
+
+#[test]
+fn the_zitadel_file_takes_the_relying_party_pair_both_or_neither() -> TestResult {
+    let dir = tempdir()?;
+    let catalog = builtin_catalog();
+    let good = zitadel_files_in(
+        dir.path(),
+        &format!("{ZITADEL_TEXT}rp_id: ostyr.example\nrp_origin: https://Ostyr.example:443\n"),
+    )?;
+    let runtime = load_oidc(&good, &catalog)?.zitadel.ok_or("no zitadel")?;
+    assert_eq!(runtime.rp_origin.as_deref(), Some("https://ostyr.example"));
+    let plain = zitadel_files_in(dir.path(), ZITADEL_TEXT)?;
+    assert_eq!(load_oidc(&plain, &catalog)?.zitadel.ok_or("no zitadel")?.rp_origin, None);
+    let refused = [
+        format!("{ZITADEL_TEXT}rp_id: ostyr.example\n"),
+        format!("{ZITADEL_TEXT}rp_origin: https://ostyr.example\n"),
+        format!("{ZITADEL_TEXT}rp_id: ostyr.example\nrp_origin: http://ostyr.example\n"),
+        format!("{ZITADEL_TEXT}rp_id: Ostyr.example\nrp_origin: https://ostyr.example\n"),
+    ];
+    refused.iter().try_for_each(|text| -> TestResult {
+        let files = zitadel_files_in(dir.path(), text)?;
+        assert!(matches!(load_oidc(&files, &catalog), Err(StartupError::ZitadelLoginFile(_))), "{text}");
+        Ok(())
+    })
+}
