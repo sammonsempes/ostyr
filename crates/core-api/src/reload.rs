@@ -6,13 +6,13 @@ use crate::passkey::{clear_passwordless, load_webauthn};
 use crate::previous::{record_entry, record_previous, retire_previous, write_previous_key, PREVIOUS_KEY_SAVED};
 use crate::server::{bind_socket, check_transport, load_tls, retire_socket, spawn_generation, DRAIN_TIMEOUT};
 use crate::state::{
-    check_store_key, clear_store_cache, lock_auth, previous_key_path, read_catalog_digested, read_compromised_digested, unopened_secrets,
+    check_store_key, clear_store_cache, lock_auth, previous_key_path, read_catalog_digested, read_configured_key, read_configured_list,
+    unopened_secrets, uses_compromised_list, uses_key_file,
 };
 use crate::types::{LogLevelHandle, PendingAudit, PendingKey, PendingSockets, ServerHandle, SharedState, WatchGuard};
 use axum_server::tls_rustls::RustlsConfig;
 use core_audit::log::{append_declared, open_file_log};
 use core_audit::model::{NewEntry, Outcome};
-use core_auth::cli::read_key_file;
 use core_auth::error::AuthError;
 use core_auth::model::Account;
 use core_auth::oidc::EXTERNAL_PASSWORD_HASH;
@@ -102,9 +102,9 @@ pub fn build_settings(module: ModuleConfig) -> Result<ApiSettings, StartupError>
         check_credential_free_store(&config.accounts_store)?;
     }
     let webauthn = webauthn_file(&module).map(|path| load_webauthn(&path).map(Arc::new)).transpose()?;
-    let (list, list_digest) = read_compromised_digested(&config.compromised_list)?;
-    let key = Arc::new(read_key_file(&config.key_file)?);
-    let key_digest = key_fingerprint(&key)?;
+    let (list, list_digest) = read_configured_list(&config)?;
+    let key = Arc::new(read_configured_key(&config)?);
+    let key_digest = uses_key_file(&config).then(|| key_fingerprint(&key)).transpose()?;
     let tls_digests = loaded_tls.iter().flat_map(|loaded| {
         [
             (FINGERPRINT_TLS_CERTIFICATE.to_owned(), loaded.certificate_digest.clone()),
@@ -120,10 +120,8 @@ pub fn build_settings(module: ModuleConfig) -> Result<ApiSettings, StartupError>
         .chain(oidc_digest)
         .chain(roles_fingerprint)
         .chain(webauthn_digest)
-        .chain([
-            (FINGERPRINT_COMPROMISED.to_owned(), list_digest),
-            (FINGERPRINT_KEY.to_owned(), key_digest),
-        ])
+        .chain(list_digest.map(|digest| (FINGERPRINT_COMPROMISED.to_owned(), digest)))
+        .chain(key_digest.map(|digest| (FINGERPRINT_KEY.to_owned(), digest)))
         .collect();
     Ok(ApiSettings {
         module,
@@ -209,11 +207,12 @@ pub fn watched_files_with<const COUNT: usize>(module_file: &Path, config: &ApiCo
         })
         .flatten();
     [
-        module_file.to_path_buf(),
-        config.compromised_list.clone(),
-        PathBuf::from(&config.key_file),
+        Some(module_file.to_path_buf()),
+        uses_compromised_list(config).then(|| config.compromised_list.clone()),
+        uses_key_file(config).then(|| PathBuf::from(&config.key_file)),
     ]
     .into_iter()
+    .flatten()
     .chain(optional.into_iter().flatten())
     .chain(tls)
     .chain(oidc)
@@ -598,7 +597,7 @@ pub fn reseal_accounts(accounts: &mut AccountMap, live: &StoreKey, next: &StoreK
 pub fn prepare_key(state: &ApiState, prepared: &PendingKey, settings: &ApiSettings) -> Result<(), BoxError> {
     prepared.lock().unwrap_or_else(PoisonError::into_inner).take();
     let live = state.key.load_full();
-    let changed = live.expose_secret() != settings.key.expose_secret();
+    let changed = uses_key_file(&settings.config) && live.expose_secret() != settings.key.expose_secret();
     let loaded = changed
         .then(|| -> Result<PreparedKey, BoxError> {
             let (mut accounts, _) = load_store_file(&settings.config.accounts_store)?;
