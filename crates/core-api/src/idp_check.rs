@@ -1,11 +1,11 @@
 //! Liveness of the Zitadel session behind a bound Ostyr session (T1104B): due rule, single flight, pool, deadline, commit and reply checks.
 
-use crate::middleware::count_refusal;
-use crate::model::{ApiError, ApiState, Decision, OidcRuntime};
+use crate::middleware::{audit_exchange, count_refusal};
+use crate::model::{ApiError, ApiState, Decision, Exchange, OidcRuntime};
 use crate::state::lock_auth;
 use crate::types::{Flight, SharedState};
 use crate::zitadel_flow::REASON_RELOADED;
-use crate::zitadel_login::{parse_reply, send, Call, CallLimits, ZitadelError, ZitadelRuntime, BODY_SESSION_BYTES};
+use crate::zitadel_login::{delete_counted, parse_reply, send, Call, CallLimits, ZitadelError, ZitadelRuntime, BODY_SESSION_BYTES};
 use core_auth::model::IdpBinding;
 use core_auth::session::{hash_token, revoke_session, IDP_CHECK_INTERVAL_SECONDS};
 use core_auth::types::Clock;
@@ -13,6 +13,7 @@ use openidconnect::http::{Method, StatusCode};
 use openidconnect::HttpResponse;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 use time::format_description::well_known::Rfc3339;
@@ -65,8 +66,20 @@ pub enum IdpVerdict {
 }
 
 
+/// What the request that started a check tells the audit if it leaves before the verdict.
+#[derive(Debug, Clone)]
+pub struct Origin {
+    pub request_id: String,
+    pub actor: String,
+    pub route: String,
+    pub source: String,
+    pub forwarded_by: Option<String>,
+}
+
+
 /// Everything the one check of a session needs, owned by its task.
 pub struct Launch {
+    pub origin: Origin,
     pub runtime: Arc<OidcRuntime>,
     pub binding: IdpBinding,
     pub token: SecretString,
@@ -251,8 +264,8 @@ pub async fn run_flight(
     let waited = tokio::time::timeout(Duration::from_secs(IDP_CHECK_DEADLINE_SECONDS + IDP_JOIN_GRACE_SECONDS), reading).await;
     let outcome = match waited {
         Ok(Ok(read)) => read,
-        Ok(Err(error)) => {
-            tracing::error!(%error, "identity provider check task failed");
+        Ok(Err(_)) => {
+            tracing::error!("identity provider check task failed");
             Err(ZitadelError::Unavailable)
         }
         Err(_) => {
@@ -271,6 +284,7 @@ pub async fn run_flight(
 /// The check task of one session: its verdict goes to every request waiting on it, then its flight leaves the table.
 pub async fn flight(app: SharedState, launch: Launch) {
     let Launch {
+        origin,
         runtime,
         binding,
         token,
@@ -281,6 +295,27 @@ pub async fn flight(app: SharedState, launch: Launch) {
     let _entry = FlightEntry { app: app.clone(), key };
     let verdict = run_flight(&app, (runtime, binding, token), permit).await;
     sender.send_replace(Some(verdict));
+    note_unseen_end(&app, &origin, verdict, sender.receiver_count());
+}
+
+
+/// A check nobody waits for any more (every requester left; only the table's receiver remains) still audits the end it caused.
+pub fn note_unseen_end(app: &ApiState, origin: &Origin, verdict: IdpVerdict, receivers: usize) {
+    if let (IdpVerdict::Ended(reason), true) = (verdict, receivers <= 1) {
+        let exchange = Exchange {
+            request_id: origin.request_id.clone(),
+            actor: origin.actor.clone(),
+            route: origin.route.clone(),
+            state_changing: false,
+            sensitive: false,
+            source: origin.source.clone(),
+            forwarded_by: origin.forwarded_by.clone(),
+            status: StatusCode::UNAUTHORIZED,
+            identity: app.identity.load_full(),
+            reason: Some(reason),
+        };
+        audit_exchange(app, &exchange).unwrap_or_else(|error| tracing::error!(%error, "audit of an unseen session end failed"));
+    }
 }
 
 
@@ -305,7 +340,7 @@ pub fn end_under_lock(auth: &mut core_auth::service::State, token: &SecretString
 
 
 /// The decision for one request, taken with the flight table and the auth lock together so a joiner never starts a second check after the first committed.
-pub fn plan(app: &SharedState, token: &SecretString, privileged: bool, now: OffsetDateTime) -> Plan {
+pub fn plan(app: &SharedState, (token, origin): (&SecretString, &Origin), privileged: bool, now: OffsetDateTime) -> Plan {
     let key = hash_token(token.expose_secret());
     let runtime = app.oidc.load_full();
     let mut flights = app.idp_flights.lock().unwrap_or_else(PoisonError::into_inner);
@@ -342,6 +377,7 @@ pub fn plan(app: &SharedState, token: &SecretString, privileged: bool, now: Offs
                         flights.insert(key.clone(), receiver.clone());
                         Plan::Lead(
                             Box::new(Launch {
+                                origin: origin.clone(),
                                 runtime: live,
                                 binding: bound,
                                 token: token.clone(),
@@ -360,8 +396,8 @@ pub fn plan(app: &SharedState, token: &SecretString, privileged: bool, now: Offs
 
 
 /// The verdict on a session at one request: nothing when it is not bound and Zitadel is not active.
-pub async fn verdict_for(app: &SharedState, token: &SecretString, privileged: bool) -> IdpVerdict {
-    match plan(app, token, privileged, (app.clock)()) {
+pub async fn verdict_for(app: &SharedState, request: (&SecretString, &Origin), privileged: bool) -> IdpVerdict {
+    match plan(app, request, privileged, (app.clock)()) {
         Plan::Pass => IdpVerdict::Fresh,
         Plan::End(reason) => IdpVerdict::Ended(reason),
         Plan::Busy => IdpVerdict::Deferred,
@@ -394,12 +430,51 @@ pub fn apply(decision: Decision, verdict: IdpVerdict) -> Decision {
 
 
 /// Runs after `decide` and only for a request that holds a live, allowed session: an unknown token or a public route never reaches Zitadel.
-pub async fn screen(app: &SharedState, decision: Decision, privileged: bool) -> Decision {
+pub async fn screen(app: &SharedState, decision: Decision, privileged: bool, origin: &Origin) -> Decision {
     match decision.session.as_ref().map(|session| session.token.clone()) {
         None => decision,
         Some(token) => {
-            let verdict = verdict_for(app, &token, privileged).await;
+            let verdict = verdict_for(app, (&token, origin), privileged).await;
             apply(decision, verdict)
         }
     }
+}
+
+
+/// Deletes the Zitadel session of a logged-out Ostyr session with the login client token, counting a failure.
+pub fn delete_bound_session(runtime: &OidcRuntime, session_id: &str) {
+    runtime.zitadel.iter().for_each(|zitadel| match (zitadel.token)() {
+        Ok(token) => delete_counted(zitadel, &token, session_id),
+        Err(error) => {
+            let failures = zitadel.delete_failures.fetch_add(1, Ordering::SeqCst) + 1;
+            tracing::warn!(%error, failures, "identity provider session delete failed");
+        }
+    });
+}
+
+
+/// After a logout: deletes the bound Zitadel session on a blocking thread under the check pool; a full pool is counted, nothing is awaited.
+pub fn delete_after_logout(app: &ApiState, binding: IdpBinding) {
+    let live = app.oidc.load_full().filter(|runtime| {
+        runtime
+            .zitadel
+            .as_ref()
+            .is_some_and(|zitadel| zitadel.fingerprint == binding.runtime_fingerprint)
+    });
+    live.into_iter()
+        .for_each(|runtime| match app.idp_pool.permits.clone().try_acquire_owned() {
+            Ok(permit) => drop(spawn_blocking({
+                let session_id = binding.session_id.clone();
+                move || {
+                    let _held = permit;
+                    delete_bound_session(&runtime, &session_id);
+                }
+            })),
+            Err(_) => {
+                runtime.zitadel.iter().for_each(|zitadel| {
+                    let failures = zitadel.delete_failures.fetch_add(1, Ordering::SeqCst) + 1;
+                    tracing::warn!(failures, "identity provider session delete skipped, check pool full");
+                });
+            }
+        });
 }

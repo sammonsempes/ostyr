@@ -622,6 +622,7 @@ fn stat_settings(clickhouse: PathBuf, hunt: StatHunt) -> HuntSettings {
         grace_seconds: 0,
         max_runs_per_tick: 1,
         stat_hunts: vec![hunt],
+        intel_trigger: None,
     }
 }
 

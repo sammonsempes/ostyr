@@ -12,6 +12,7 @@ pub mod error;
 pub mod events;
 pub mod events_api;
 pub mod finding_alerts;
+pub mod intel_trigger;
 pub mod model;
 pub mod packs;
 pub mod publish;

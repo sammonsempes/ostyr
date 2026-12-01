@@ -41,7 +41,7 @@ pub type AppendFn = fn(&core_api::types::SharedState, core_audit::model::NewEntr
 pub type SeriesReadFn = fn(
     &metric_alerts::fetch::FetchSettings,
     &metric_alerts::query::MetricQuery,
-) -> Result<Vec<metric_alerts::types::Point>, metric_alerts::series::SeriesError>;
+) -> Result<metric_alerts::series::SeriesData, metric_alerts::series::SeriesError>;
 
 
 /// The wall clock in seconds.

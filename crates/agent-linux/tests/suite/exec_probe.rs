@@ -1559,6 +1559,99 @@ fn probe_attaching_and_delivering(
 }
 
 
+fn probe_delivering_after_the_stop(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    attached(&[], true);
+    spin_until_stop(stop);
+    deliver(poll_of(lossy(0).map_err(|_| LoadError::Parse)?));
+    Ok(1)
+}
+
+
+fn probe_delivering_unattached_after_the_stop(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    spin_until_stop(stop);
+    deliver(poll_of(lossy(0).map_err(|_| LoadError::Parse)?));
+    Ok(1)
+}
+
+
+#[test]
+fn a_spool_failure_after_the_controllers_stop_still_reaches_the_controller() -> TestResult {
+    [probe_delivering_after_the_stop, probe_delivering_unattached_after_the_stop]
+        .into_iter()
+        .try_for_each(failure_after_the_stop_reaches_the_controller)
+}
+
+
+fn failure_after_the_stop_reaches_the_controller(probe: ProbeFn) -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let directory = tempdir()?;
+    let blocked = make_directory(&directory.path().join("blocked"))?;
+    let base = fresh_environment(probe, directory.path());
+    let env = ProbeEnv {
+        sink: ExecSink {
+            spool: blocked,
+            ..base.sink.clone()
+        },
+        ..base.clone()
+    };
+    let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
+    let stopping = tick(started, false, 1, &env, sink.audit.as_ref());
+    wait_until(|| finished(&stopping))?;
+    let ended = tick(stopping, false, THIRD_TICK, &env, sink.audit.as_ref());
+    assert!(ended.spool_error.is_some());
+    Ok(())
+}
+
+
+#[test]
+fn a_failing_probe_that_is_then_disabled_reports_disabled_at_once() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let directory = tempdir()?;
+    let env = fresh_environment(probe_failing, directory.path());
+    let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
+    wait_until(|| finished(&started))?;
+    let failed = tick(started, true, 1, &env, sink.audit.as_ref());
+    let disabled = tick(failed, false, THIRD_TICK, &env, sink.audit.as_ref());
+    assert_eq!(
+        states(&env)?,
+        vec![state_of("unavailable", Some("ProgramLoad")), state_of("disabled", None)]
+    );
+    assert!(disabled.run.is_none());
+    Ok(())
+}
+
+
+#[test]
+fn the_controller_is_silent_while_attached_and_disabled_reads_disabled_at_once() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let directory = tempdir()?;
+    let env = fresh_environment(probe_attaching_and_delivering, directory.path());
+    let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
+    wait_until(|| states(&env).is_ok_and(|lines| lines.len() == 1))?;
+    let stopping = tick(started, false, 1, &env, sink.audit.as_ref());
+    wait_until(|| finished(&stopping))?;
+    let ended = tick(stopping, false, THIRD_TICK, &env, sink.audit.as_ref());
+    assert_eq!(states(&env)?.last(), Some(&state_of("disabled", None)));
+    assert!(ended.run.is_none());
+    Ok(())
+}
+
+
 fn probe_attaching_without_the_file_probe(
     stop: &AtomicBool,
     _max_polls: u32,
@@ -1594,6 +1687,9 @@ const FAR_OFFSET_NANOS: i128 = 400_000_000_000_000_000_000;
 
 
 const DISABLED_TICKS: u64 = 120;
+
+
+const THIRD_TICK: u64 = 2;
 
 
 fn make_directory(path: &Path) -> io::Result<std::path::PathBuf> {
@@ -1687,6 +1783,7 @@ fn the_controller_is_silent_once_the_probe_attached_and_an_attached_probe_reads_
     let later = (1..=DISABLED_TICKS).fold(started, |controller, now| tick(controller, true, now, &env, sink.audit.as_ref()));
     assert_eq!(states(&env)?, vec![state_of("unconfirmed", None)]);
     let stopping = tick(later, false, DISABLED_TICKS + 1, &env, sink.audit.as_ref());
+    assert_eq!(states(&env)?, vec![state_of("unconfirmed", None)]);
     wait_until(|| finished(&stopping))?;
     Ok(())
 }

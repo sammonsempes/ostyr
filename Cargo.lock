@@ -3258,6 +3258,7 @@ dependencies = [
  "core-pg",
  "data-encoding",
  "hunt-stats",
+ "intel-feeds",
  "log",
  "metric-alerts",
  "pg-fake",

@@ -922,7 +922,7 @@ fn the_file_drain_of_a_poll_is_its_file_entry_or_none() -> TestResult {
 
 
 #[test]
-fn a_second_failure_after_the_stop_is_logged_never_sent_twice() -> TestResult {
+fn a_failure_after_the_stop_is_still_sent_once() -> TestResult {
     let fixture = make_fixture(clock_zero, ENVELOPE_LIMIT)?;
     fs::create_dir(fixture.dir.path().join("blocked"))?;
     let broken = ExecSink {
@@ -932,6 +932,6 @@ fn a_second_failure_after_the_stop_is_logged_never_sent_twice() -> TestResult {
     let stop = AtomicBool::new(true);
     let (sender, receiver) = channel();
     deliver_file_or_stop(&broken, FileDelivery::default(), &drained(vec![record(SOME_PID, "/a")]), &stop, &sender);
-    assert_eq!(receiver.try_iter().count(), 0);
+    assert_eq!(receiver.try_iter().count(), 1);
     Ok(())
 }
