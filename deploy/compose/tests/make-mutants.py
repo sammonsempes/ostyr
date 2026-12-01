@@ -23,7 +23,7 @@ PROFILED_SERVICE = (
 )
 
 
-PLATFORM_SECRETS = "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, store_key, clickhouse_events_password, zitadel_login_token]\n"
+PLATFORM_SECRETS = "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token]\n"
 PLAYBOOKS_SECRETS = "    secrets: [playbooks_pg_password, pg_ca]\n"
 PLAYBOOKS_VOLUMES = "      - playbooksstate:/var/lib/ostyr-playbooks\n"
 NATS_SECRETS = "    secrets: [nats_conf, nats_server_key, nats_server_cert]\n"
@@ -143,7 +143,7 @@ MUTANTS = {
     "entrypoint_moved": lambda text: replace_once(text, "      - postgres-entrypoint\n", '      - postgres-entrypoint\n        exec docker-entrypoint.sh "$$@"\n'),
     "playbooks_cap_add": lambda text: replace_once(text, PLAYBOOKS_SECRETS, PLAYBOOKS_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
     "platform_events_secret_swapped": lambda text: replace_once(
-        text, PLATFORM_SECRETS, "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, store_key, clickhouse_events_password, zitadel_login_token, clickhouse_users]\n"
+        text, PLATFORM_SECRETS, "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token, clickhouse_users]\n"
     ),
     "playbooks_secret_extra": lambda text: replace_once(text, PLAYBOOKS_SECRETS, "    secrets: [playbooks_pg_password, pg_ca, store_key]\n"),
     "playbooks_bind_secrets": lambda text: replace_once(text, PLAYBOOKS_VOLUMES, PLAYBOOKS_VOLUMES + "      - ./secrets:/srv/secrets:ro\n"),
@@ -281,6 +281,15 @@ MUTANTS = {
     "zitadelinit_on_default": lambda text: replace_in_whole_service(text, "\n  zitadelinit:\n", "      zitadel_net: {}\n", "      zitadel_net: {}\n      default: {}\n"),
     "zitadelinit_root": lambda text: replace_in_whole_service(text, "\n  zitadelinit:\n", "    user: 65532:65532\n", "    user: 0:0\n"),
     "zitadelinit_bind_secrets": lambda text: replace_in_whole_service(text, "\n  zitadelinit:\n", "    tmpfs:\n", "      - ./secrets:/srv/secrets:ro\n    tmpfs:\n"),
+    "zitadeladmin_publish": lambda text: replace_in_whole_service(text, "\n  zitadeladmin:\n", "    secrets: [pg_ca]\n", '    secrets: [pg_ca]\n    ports:\n      - "0.0.0.0:8081:8081"\n'),
+    "zitadeladmin_on_default": lambda text: replace_in_whole_service(text, "\n  zitadeladmin:\n", "      zitadel_net: {}\n", "      zitadel_net: {}\n      default: {}\n"),
+    "zitadeladmin_root": lambda text: replace_in_whole_service(text, "\n  zitadeladmin:\n", "    user: 65532:65532\n", "    user: 0:0\n"),
+    "zitadeladmin_bind_secrets": lambda text: replace_in_whole_service(text, "\n  zitadeladmin:\n", "    tmpfs:\n", "      - ./secrets:/srv/secrets:ro\n    tmpfs:\n"),
+    "zitadeladmin_key_dir": lambda text: replace_in_whole_service(
+        text, "\n  zitadeladmin:\n", "./secrets/zitadel-out/admin-key.json:/run/zitadel-out/admin-key.json:ro", "./secrets/zitadel-out:/run/zitadel-out"
+    ),
+    "zitadeladmin_profile_dropped": lambda text: replace_in_whole_service(text, "\n  zitadeladmin:\n", "    profiles: [admin]\n", ""),
+    "zitadeladmin_settings_writable": lambda text: replace_in_whole_service(text, "\n  zitadeladmin:\n", "/run/zitadel-settings:ro", "/run/zitadel-settings"),
     "zitadel_net_not_internal": lambda text: replace_once(text, "  zitadel_net:\n    internal: true\n", "  zitadel_net:\n    internal: false\n"),
     "zitadel_pg_not_internal": lambda text: replace_once(text, "  zitadel_pg:\n    internal: true\n", "  zitadel_pg:\n    internal: false\n"),
     "siem_on_zitadel_net": lambda text: replace_in_whole_service(text, "  siem:\n", "    command: [", "    networks:\n      default: {}\n      zitadel_net: {}\n    command: ["),

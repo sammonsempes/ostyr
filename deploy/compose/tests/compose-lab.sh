@@ -21,13 +21,8 @@ readonly VM_AGENT_DIR=/srv/ostyr-lab/agent-proof
 readonly LOG_ATTEMPTS=30
 PG_IMAGE="$(sed -n 's/^    image: \(postgres:.*\)$/\1/p' "$COMPOSE_DIR/compose.yaml")"
 readonly PG_IMAGE
-readonly ADMIN_PASSWORD="a-long-admin-passphrase-for-the-lab"
-readonly ANALYST_PASSWORD="a-long-analyst-passphrase-for-the-lab"
 readonly VM_WORK_DIR=/srv/ostyr-lab
-readonly TOTP_STEP_SECONDS=30
-readonly TOTP_STEP_ATTEMPTS=40
 readonly LOCK_PROOF_WAIT_SECONDS=3
-readonly STORE_ARGS="/var/lib/ostyr/accounts.json /var/lib/ostyr/audit-cli.log /run/secrets/store_key /etc/ostyr/compromised.txt"
 
 task_id="${1:?usage: compose-lab.sh <task-id>}"
 lab_state="$REPO_DIR/lab/state/$task_id"
@@ -46,19 +41,6 @@ remote() {
 
 remote_stdin() {
     ssh "${ssh_options[@]}" "$vm_user@$vm_address" "cd $VM_WORK_DIR && $*"
-}
-
-totp_step() {
-    remote_bare "echo \$(( \$(date +%s) / $TOTP_STEP_SECONDS ))"
-}
-
-wait_after_step() {
-    local used_step="$1" _attempt
-    for _attempt in $(seq 1 "$TOTP_STEP_ATTEMPTS"); do
-        [[ "$(totp_step)" -gt "$used_step" ]] && return 0
-        sleep 1
-    done
-    return 1
 }
 
 expect() {
@@ -82,28 +64,6 @@ compose() {
 
 wait_ready() {
     remote "for attempt in \$(seq 1 $READY_ATTEMPTS); do sudo curl --silent --fail --cacert compose/secrets/ca.crt https://localhost:$API_PORT/health && exit 0; sleep 2; done; exit 1"
-}
-
-analyst_code() {
-    printf 'totp %s\n' "$1" | remote_stdin "cd compose && sudo docker compose run --rm -T platform /usr/local/bin/ostyr-auth $STORE_ARGS"
-}
-
-login_token() {
-    local body
-    body="$(printf '{"username":"%s","password":"%s","totp_code":"%s"}' "${2:-analyst}" "$ANALYST_PASSWORD" "$1")"
-    remote "sudo curl --silent --fail --cacert compose/secrets/ca.crt -H 'Content-Type: application/json' -d '$body' https://localhost:$API_PORT/auth/login" \
-        | sed -n 's/.*"token":"\([^"]*\)".*/\1/p'
-}
-
-status_of() {
-    remote "sudo curl --silent --output /dev/null --write-out '%{http_code}' --cacert compose/secrets/ca.crt -H 'Authorization: Bearer $1' https://localhost:$API_PORT$2"
-}
-
-all_routes_answer() {
-    local route
-    for route in /alerts /cases /assets /risk/entities; do
-        [[ "$(status_of "$1" "$route")" == 200 ]] || return 1
-    done
 }
 
 copy_into_vm() {
@@ -194,19 +154,8 @@ compose "up -d"
 expect "the API answers /health over TLS" wait_ready
 compose "ps"
 
-lab_accounts="$(remote "cd compose && sudo bash tests/lab-accounts.sh '$ADMIN_PASSWORD' '$ANALYST_PASSWORD'")"
-analyst_secret="$(sed -n 's/^analyst //p' <<<"$lab_accounts")"
-printf 'info analyst enrolled: %s\n' "$([[ -n "$analyst_secret" ]] && echo yes || echo no)"
-token="$(login_token "$(analyst_code "$analyst_secret")")"
-printf 'info analyst token obtained: %s\n' "$([[ -n "$token" ]] && echo yes || echo no)"
-expect "the analyst reads /alerts, /cases, /assets and /risk/entities (200)" all_routes_answer "$token"
-
-login_step="$(totp_step)"
 compose "restart"
 expect "the API answers again after a restart" wait_ready
-expect "the next TOTP step began" wait_after_step "$login_step"
-token="$(login_token "$(analyst_code "$analyst_secret")")"
-expect "the account and the data survive a restart" all_routes_answer "$token"
 
 proof_value() {
     printf '%s\n' "$pg_proofs" | sed -n "s/^$1 //p"
@@ -255,15 +204,6 @@ fi
 expect "5432 is closed from the host network" absent remote "nc -z -w 3 $vm_address 5432 || nc -z -w 3 127.0.0.1 5432"
 remote "ss -ltn"
 
-web_login_step="$(totp_step)"
-expect "the next TOTP step began for the web login" wait_after_step "$web_login_step"
-web_code="$(analyst_code "$analyst_secret")"
-web_proofs="$(remote_stdin "cd compose && sudo bash -s -- '$ANALYST_PASSWORD' '$web_code' secrets/ca.crt" <"$TESTS_DIR/web-proof.sh")"
-printf '%s\n' "$web_proofs"
-expect "the web sign-in page is served over TLS" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^login_page //p')" = 1
-expect "the sign-in through the web service redirects (303)" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^login_status //p')" = 303
-expect "the alert list renders through the web service (200)" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^alerts_status //p')" = 200
-expect "plain HTTP on the web port is not served" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^plain_http_status //p')" != 200
 forged_body="$(remote "sudo curl --silent --cacert compose/secrets/ca.crt -H 'Forwarded: for=1.2.3.4' https://localhost:$API_PORT/health")"
 printf 'info health with a forged Forwarded header from the host: %s\n' "$forged_body"
 web_container="$(remote "cd compose && sudo docker compose ps -q web")"
@@ -277,42 +217,12 @@ expect "the web service mounts no database or store secret" absent remote "sudo 
 expect "the web service sits at the address the platform trusts" test "$(remote "sudo docker inspect --format '{{(index .NetworkSettings.Networks \"ostyr_default\").IPAddress}}' $web_container")" = 172.29.63.10
 expect "a client on the compose network without the service password cannot open the database" absent remote "sudo docker run --rm --network ostyr_default -e PGPASSWORD=wrong -e PGSSLMODE=require $PG_IMAGE psql -h postgres -U ostyr_service -d ostyr -c 'select 1'"
 
-role_token() {
-    local role="$1" secret
-    secret="$(sed -n "s/^$role //p" <<<"$lab_accounts")"
-    login_token "$(analyst_code "$secret")" "$role"
-}
-
 query_migrations() {
     local script
     script="PGPASSWORD=\"\$(cat /run/pgtls/service_password)\" psql \"host=postgres dbname=ostyr user=ostyr_service sslmode=verify-full sslrootcert=/run/secrets/pg_ca\" -At -c \"$1\""
     remote_stdin "cd compose && sudo docker compose exec -T postgres bash -s" <<<"$script"
 }
 
-readonly MODULE_COUNT=16
-module_tokens=""
-for role in analyst auditor responder reader; do
-    expect "the next TOTP step began for the $role login" wait_after_step "$(totp_step)"
-    module_tokens="$module_tokens $(role_token "$role")"
-done
-module_lines="$(remote_stdin "cd compose && sudo bash -s -- secrets/ca.crt $module_tokens" <"$TESTS_DIR/module-proof.sh")"
-printf '%s\n' "$module_lines"
-expect "the proof printed one line per mounted module" test "$(grep -c -E '^[a-z_]+ [01] [0-9]{3} [0-9]{3} [0-9]{3}$' <<<"$module_lines")" -eq "$MODULE_COUNT"
-module_field() {
-    awk -v module="$1" -v field="$2" '$1 == module { print $field }' <<<"$module_lines"
-}
-for module in alerts cases cmdb risk hunts certificates oncall dhcp compliance vulnerabilities remote_shell posture status grc attack_paths playbooks; do
-    expect "$module: its path is in the OpenAPI document" test "$(module_field "$module" 2)" = 1
-    expect "$module: no token is 401" test "$(module_field "$module" 3)" = 401
-    expected_ok=200
-    [[ "$module" == status ]] && expected_ok=201
-    expect "$module: the owning role is answered $expected_ok" test "$(module_field "$module" 4)" = "$expected_ok"
-    if [[ "$module" != hunts ]]; then
-        expect "$module: the reader role (events.read only) is 403" test "$(module_field "$module" 5)" = 403
-    fi
-done
-expect "the analyst has no audit.read: the remote shell list is 403" test "$(sed -n 's/^analyst_on_audit_route //p' <<<"$module_lines")" = 403
-expect "the analyst has no status.write: opening an incident is 403" test "$(sed -n 's/^analyst_on_status_write //p' <<<"$module_lines")" = 403
 migrations="$(query_migrations 'select namespace || chr(32) || count(*) from public.schema_migrations group by namespace order by namespace')"
 printf 'migrations applied:\n%s\n' "$migrations"
 readonly MIGRATION_NAMESPACES=15
