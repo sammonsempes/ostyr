@@ -23,7 +23,7 @@ PROFILED_SERVICE = (
 )
 
 
-PLATFORM_SECRETS = "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, store_key, clickhouse_events_password, zitadel_login_token]\n"
+PLATFORM_SECRETS = "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token]\n"
 PLAYBOOKS_SECRETS = "    secrets: [playbooks_pg_password, pg_ca]\n"
 PLAYBOOKS_VOLUMES = "      - playbooksstate:/var/lib/ostyr-playbooks\n"
 NATS_SECRETS = "    secrets: [nats_conf, nats_server_key, nats_server_cert]\n"
@@ -143,16 +143,16 @@ MUTANTS = {
     "entrypoint_moved": lambda text: replace_once(text, "      - postgres-entrypoint\n", '      - postgres-entrypoint\n        exec docker-entrypoint.sh "$$@"\n'),
     "playbooks_cap_add": lambda text: replace_once(text, PLAYBOOKS_SECRETS, PLAYBOOKS_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
     "platform_events_secret_swapped": lambda text: replace_once(
-        text, PLATFORM_SECRETS, "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, store_key, clickhouse_events_password, zitadel_login_token, clickhouse_users]\n"
+        text, PLATFORM_SECRETS, "    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token, clickhouse_users]\n"
     ),
-    "playbooks_secret_extra": lambda text: replace_once(text, PLAYBOOKS_SECRETS, "    secrets: [playbooks_pg_password, pg_ca, store_key]\n"),
+    "playbooks_secret_extra": lambda text: replace_once(text, PLAYBOOKS_SECRETS, "    secrets: [playbooks_pg_password, pg_ca, zitadel_db_password]\n"),
     "playbooks_bind_secrets": lambda text: replace_once(text, PLAYBOOKS_VOLUMES, PLAYBOOKS_VOLUMES + "      - ./secrets:/srv/secrets:ro\n"),
     "playbooks_state_shared": lambda text: replace_once(text, PLAYBOOKS_VOLUMES, "      - state:/var/lib/ostyr-playbooks\n"),
     "playbooks_publish": lambda text: replace_once(text, PLAYBOOKS_SECRETS, PLAYBOOKS_SECRETS + '    ports:\n      - "0.0.0.0:7000:7000"\n'),
     "playbooks_root": lambda text: replace_once(text, "    user: 65533:65533\n", "    user: 0:0\n"),
     "nats_cap_add": lambda text: replace_once(text, NATS_SECRETS, NATS_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
     "nats_publish": lambda text: replace_once(text, NATS_SECRETS, NATS_SECRETS + '    ports:\n      - "0.0.0.0:4222:4222"\n'),
-    "nats_secret_extra": lambda text: replace_once(text, NATS_SECRETS, "    secrets: [nats_conf, nats_server_key, nats_server_cert, store_key]\n"),
+    "nats_secret_extra": lambda text: replace_once(text, NATS_SECRETS, "    secrets: [nats_conf, nats_server_key, nats_server_cert, zitadel_db_password]\n"),
     "nats_gateway_secret": lambda text: replace_once(text, NATS_SECRETS, "    secrets: [nats_conf, nats_server_key, nats_server_cert, nats_gateway_password]\n"),
     "nats_bind_secrets": lambda text: replace_once(text, NATS_VOLUME, NATS_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
     "nats_state_shared": lambda text: replace_once(text, NATS_VOLUME, "      - pgdata:/data\n"),
@@ -161,7 +161,7 @@ MUTANTS = {
     "gateway_cap_add": lambda text: replace_once(text, GATEWAY_SECRETS, GATEWAY_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
     "gateway_publish": lambda text: replace_once(text, GATEWAY_SECRETS, GATEWAY_SECRETS + '    ports:\n      - "0.0.0.0:7443:7443"\n'),
     "gateway_secret_extra": lambda text: replace_once(
-        text, GATEWAY_SECRETS, "    secrets: [pg_ca, gateway_tls_key, gateway_tls_cert, agent_ca, nats_gateway_password, store_key]\n"
+        text, GATEWAY_SECRETS, "    secrets: [pg_ca, gateway_tls_key, gateway_tls_cert, agent_ca, nats_gateway_password, zitadel_db_password]\n"
     ),
     "gateway_nats_conf": lambda text: replace_once(
         text, GATEWAY_SECRETS, "    secrets: [pg_ca, gateway_tls_key, gateway_tls_cert, agent_ca, nats_gateway_password, nats_conf]\n"
@@ -172,7 +172,7 @@ MUTANTS = {
     "gateway_root": lambda text: replace_once(text, "    user: 65534:65534\n", "    user: 0:0\n"),
     "gateway_ip_moved": lambda text: replace_once(text, "ipv4_address: 172.29.63.11\n", "ipv4_address: 172.29.63.13\n"),
     "relay_cap_add": lambda text: replace_once(text, RELAY_PORT, RELAY_PORT + "    cap_add: [NET_BIND_SERVICE]\n"),
-    "relay_secret_extra": lambda text: replace_once(text, RELAY_PORT, RELAY_PORT + "    secrets: [store_key]\n"),
+    "relay_secret_extra": lambda text: replace_once(text, RELAY_PORT, RELAY_PORT + "    secrets: [zitadel_db_password]\n"),
     "relay_publish_extra": lambda text: replace_once(text, RELAY_PORT, RELAY_PORT + '      - "0.0.0.0:7444:7444"\n'),
     "relay_bind_secrets": lambda text: replace_once(text, RELAY_VOLUME, RELAY_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
     "relay_state_shared": lambda text: replace_once(text, RELAY_VOLUME, "      - gatewaystate:/var/lib/ostyr-relay\n"),
@@ -199,7 +199,7 @@ MUTANTS = {
     "relay_subnet_overlap": lambda text: replace_once(text, "        - subnet: 172.29.64.0/24\n          ip_range: 172.29.64.128/25\n", "        - subnet: 172.29.64.0/24\n"),
     "clickhouse_cap_add": lambda text: replace_once(text, CH_SECRETS, CH_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
     "clickhouse_publish": lambda text: replace_once(text, CH_SECRETS, CH_SECRETS + '    ports:\n      - "0.0.0.0:8123:8123"\n'),
-    "clickhouse_secret_extra": lambda text: replace_once(text, CH_SECRETS, "    secrets: [clickhouse_server_key, clickhouse_server_cert, clickhouse_users, store_key]\n"),
+    "clickhouse_secret_extra": lambda text: replace_once(text, CH_SECRETS, "    secrets: [clickhouse_server_key, clickhouse_server_cert, clickhouse_users, zitadel_db_password]\n"),
     "clickhouse_bind_secrets": lambda text: replace_once(text, CH_VOLUME, CH_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
     "clickhouse_state_shared": lambda text: replace_once(text, CH_VOLUME, "      - pgdata:/var/lib/clickhouse\n"),
     "clickhouse_unpinned": lambda text: replace_in_service(text, "  clickhouse:\n", CH_IMAGE % DIGEST, "    image: clickhouse/clickhouse-server:26.8.46\n"),
@@ -272,7 +272,7 @@ MUTANTS = {
     "zitadel_forwarding_on": lambda text: replace_in_whole_service(text, "\n  zitadel:\n", "net.ipv4.ip_forward=0", "net.ipv4.ip_forward=1"),
     "zitadel_key_dir": lambda text: replace_in_whole_service(text, "\n  zitadel:\n", "    volumes:\n", "    volumes:\n      - ./secrets/zitadel-out:/run/zitadel-out\n"),
     "zitadel_unpinned": lambda text: replace_in_whole_service(text, "\n  zitadel:\n", "@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363", ""),
-    "zitadel_secret_store_key": lambda text: replace_in_whole_service(text, "\n  zitadel:\n", "zitadel_tls_cert, pg_ca]", "zitadel_tls_cert, pg_ca, store_key]"),
+    "zitadel_secret_store_key": lambda text: replace_in_whole_service(text, "\n  zitadel:\n", "zitadel_tls_cert, pg_ca]", "zitadel_tls_cert, pg_ca, zitadel_db_password]"),
     "zitadelsetup_cap_add": lambda text: replace_in_whole_service(text, "\n  zitadelsetup:\n", "    sysctls:\n", "    cap_add: [SYS_ADMIN]\n    sysctls:\n"),
     "zitadelsetup_on_zitadel_net": lambda text: replace_in_whole_service(text, "\n  zitadelsetup:\n", "      zitadel_pg: {}\n", "      zitadel_pg: {}\n      zitadel_net: {}\n"),
     "zitadelsetup_root": lambda text: replace_in_whole_service(text, "\n  zitadelsetup:\n", "    user: 65532:65532\n", "    user: 0:0\n"),
@@ -281,6 +281,15 @@ MUTANTS = {
     "zitadelinit_on_default": lambda text: replace_in_whole_service(text, "\n  zitadelinit:\n", "      zitadel_net: {}\n", "      zitadel_net: {}\n      default: {}\n"),
     "zitadelinit_root": lambda text: replace_in_whole_service(text, "\n  zitadelinit:\n", "    user: 65532:65532\n", "    user: 0:0\n"),
     "zitadelinit_bind_secrets": lambda text: replace_in_whole_service(text, "\n  zitadelinit:\n", "    tmpfs:\n", "      - ./secrets:/srv/secrets:ro\n    tmpfs:\n"),
+    "zitadeladmin_publish": lambda text: replace_in_whole_service(text, "\n  zitadeladmin:\n", "    secrets: [pg_ca]\n", '    secrets: [pg_ca]\n    ports:\n      - "0.0.0.0:8081:8081"\n'),
+    "zitadeladmin_on_default": lambda text: replace_in_whole_service(text, "\n  zitadeladmin:\n", "      zitadel_net: {}\n", "      zitadel_net: {}\n      default: {}\n"),
+    "zitadeladmin_root": lambda text: replace_in_whole_service(text, "\n  zitadeladmin:\n", "    user: 65532:65532\n", "    user: 0:0\n"),
+    "zitadeladmin_bind_secrets": lambda text: replace_in_whole_service(text, "\n  zitadeladmin:\n", "    tmpfs:\n", "      - ./secrets:/srv/secrets:ro\n    tmpfs:\n"),
+    "zitadeladmin_key_dir": lambda text: replace_in_whole_service(
+        text, "\n  zitadeladmin:\n", "./secrets/zitadel-out/admin-key.json:/run/zitadel-out/admin-key.json:ro", "./secrets/zitadel-out:/run/zitadel-out"
+    ),
+    "zitadeladmin_profile_dropped": lambda text: replace_in_whole_service(text, "\n  zitadeladmin:\n", "    profiles: [admin]\n", ""),
+    "zitadeladmin_settings_writable": lambda text: replace_in_whole_service(text, "\n  zitadeladmin:\n", "/run/zitadel-settings:ro", "/run/zitadel-settings"),
     "zitadel_net_not_internal": lambda text: replace_once(text, "  zitadel_net:\n    internal: true\n", "  zitadel_net:\n    internal: false\n"),
     "zitadel_pg_not_internal": lambda text: replace_once(text, "  zitadel_pg:\n    internal: true\n", "  zitadel_pg:\n    internal: false\n"),
     "siem_on_zitadel_net": lambda text: replace_in_whole_service(text, "  siem:\n", "    command: [", "    networks:\n      default: {}\n      zitadel_net: {}\n    command: ["),
@@ -288,7 +297,7 @@ MUTANTS = {
     "postgres_forwarding_on": lambda text: replace_in_whole_service(text, "\n  postgres:\n", "net.ipv4.ip_forward=0", "net.ipv4.ip_forward=1"),
     "platform_key_dir": lambda text: replace_in_whole_service(text, "\n  platform:\n", "      - state:/var/lib/ostyr\n", "      - state:/var/lib/ostyr\n      - ./secrets/zitadel-out:/run/zitadel-out\n"),
     "web_gets_login_token": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, zitadel_login_token]\n"),
-    "web_secret_extra": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, store_key]\n"),
+    "web_secret_extra": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, zitadel_db_password]\n"),
 }
 
 
