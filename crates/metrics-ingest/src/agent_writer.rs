@@ -1,6 +1,6 @@
 use crate::agent_asset::{
-    admit_write, agent_observation, descriptive_of, rate_standing, release_slot, Admission, FieldRefusal, RateState, CMDB_WRITE_INTERVAL_SECONDS,
-    MAX_TRACKED_AGENTS,
+    admit_write, agent_observation, descriptive_of, rate_standing, release_slot, shorten_slot, Admission, FieldRefusal, RateState,
+    CMDB_WRITE_INTERVAL_SECONDS, MAX_TRACKED_AGENTS,
 };
 use crate::types::{ClockFn, CmdbEngine, Tally, WriteFn};
 use cmdb::alerting::{reconcile_with_alerts, AlertCounts};
@@ -15,8 +15,9 @@ use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
 use core_pg::settings::PgSettings;
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::{Builder as ThreadBuilder, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
@@ -55,6 +56,7 @@ pub struct CmdbJob {
     pub scope: TenantScope,
     pub agent: String,
     pub observation: Observation,
+    pub taken_secs: u64,
 }
 
 
@@ -83,13 +85,13 @@ pub struct CmdbShared {
     pub queued: Mutex<BTreeMap<String, usize>>,
     pub counters: Mutex<Tally>,
     pub warned: Mutex<BTreeMap<(String, &'static str), u64>>,
+    pub rate: Mutex<RateState>,
 }
 
 
 pub struct CmdbFront {
     pub sender: SyncSender<CmdbJob>,
     pub shared: Arc<CmdbShared>,
-    pub rate: RateState,
     pub clock: Arc<ClockFn>,
     pub enabled: bool,
 }
@@ -119,9 +121,14 @@ pub struct Offer<'a> {
 }
 
 
-/// Seconds on a monotonic clock since the process first asked.
+/// Seconds on a monotonic clock that starts one write interval in, so a shortened slot never underflows.
 pub fn monotonic_seconds() -> u64 {
-    CLOCK_START.elapsed().as_secs()
+    CLOCK_START.elapsed().as_secs().saturating_add(CMDB_WRITE_INTERVAL_SECONDS)
+}
+
+
+pub fn rate_lock(shared: &CmdbShared) -> MutexGuard<'_, RateState> {
+    shared.rate.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 
@@ -221,9 +228,9 @@ pub fn warn_refusal(shared: &CmdbShared, tenant: &str, reason: &'static str, now
 
 
 /// Names the victim tenant with its count, its share and the tenant count; never an agent id.
-pub fn warn_rate_refusal(front: &CmdbFront, tenant: &str, reason: &'static str, now_secs: u64) {
-    if warn_due(&front.shared, tenant, reason, now_secs) {
-        let standing = rate_standing(&front.rate, tenant);
+pub fn warn_rate_refusal(shared: &CmdbShared, rate: &RateState, tenant: &str, reason: &'static str, now_secs: u64) {
+    if warn_due(shared, tenant, reason, now_secs) {
+        let standing = rate_standing(rate, tenant);
         let (count, share, tenants) = (standing.count, standing.share, standing.tenants);
         warn!(tenant, reason, count, share, tenants, "cmdb agent rate refused");
     }
@@ -269,17 +276,26 @@ pub async fn reconcile_on(client: &Client, statement_secs: u64, job: &CmdbJob) -
 }
 
 
-/// One connection at a time, kept while the settings snapshot is equal and dropped after a database failure.
+/// One connection at a time, kept while the settings are equal, dropped after a database failure, and replaced once if a held one is closed.
 pub async fn write_async(held: &mut Held, pg: &PgSettings, job: &CmdbJob) -> Result<WriteReport, WriteFailure> {
     let bounded = bounded_settings(pg);
     let reusable = held.live.take().filter(|(settings, _)| *settings == bounded);
+    let reused = reusable.is_some();
     let (settings, client) = match reusable {
         Some(pair) => pair,
         None => (bounded.clone(), connect(&bounded).await.map_err(WriteFailure::Connect)?),
     };
-    let result = reconcile_on(&client, bounded.statement_timeout_secs, job).await;
+    let first = reconcile_on(&client, bounded.statement_timeout_secs, job).await;
+    let retry = reused && matches!(first, Err(StoreError::Pg(_))) && client.is_closed();
+    let (result, kept) = if retry {
+        let fresh = connect(&bounded).await.map_err(WriteFailure::Connect)?;
+        let second = reconcile_on(&fresh, bounded.statement_timeout_secs, job).await;
+        (second, fresh)
+    } else {
+        (first, client)
+    };
     if !matches!(result, Err(StoreError::Pg(_))) {
-        held.live = Some((settings, client));
+        held.live = Some((settings, kept));
     }
     result
         .map(|(stored, counts)| WriteReport {
@@ -315,15 +331,31 @@ pub fn record_failure(env: &WorkerEnv, state: &mut WorkerState, tenant: &str, fa
 }
 
 
-pub fn run_write(env: &WorkerEnv, runtime: &Runtime, state: &mut WorkerState, (pg, job): (&PgSettings, &CmdbJob)) {
+/// True when the failure was a database or connect failure, so the slot is shortened.
+pub fn run_write(env: &WorkerEnv, runtime: &Runtime, state: &mut WorkerState, (pg, job): (&PgSettings, &CmdbJob)) -> bool {
     match (env.write)(runtime, &mut state.held, pg, job) {
         Ok(report) => {
             let name = if report.created { "cmdb_written" } else { "cmdb_updated" };
             bump(&env.shared.counters, name, 1);
             bump(&env.shared.counters, "cmdb_alerts", u64::try_from(report.alerts).unwrap_or(u64::MAX));
+            false
         }
-        Err(failure) => record_failure(env, state, tenant_of(&job.scope), &failure),
+        Err(failure) => {
+            record_failure(env, state, tenant_of(&job.scope), &failure);
+            failure_name(&failure) == "cmdb_database"
+        }
     }
+}
+
+
+/// A job the database could not take keeps its slot only until the connect backoff ends; never a removal.
+pub fn give_back(shared: &CmdbShared, job: &CmdbJob) -> bool {
+    shorten_slot(
+        &mut rate_lock(shared),
+        (tenant_of(&job.scope), &job.agent),
+        job.taken_secs,
+        CMDB_CONNECT_BACKOFF_SECONDS,
+    )
 }
 
 
@@ -331,10 +363,19 @@ pub fn run_write(env: &WorkerEnv, runtime: &Runtime, state: &mut WorkerState, (p
 pub fn handle_job(env: &WorkerEnv, runtime: &Runtime, state: &mut WorkerState, job: &CmdbJob) {
     let now_secs = (env.clock)();
     let settings = current_config(&env.engine);
-    match settings.as_ref() {
-        None => bump(&env.shared.counters, "cmdb_dropped_disabled", 1),
-        Some(_) if now_secs < state.backoff_until => bump(&env.shared.counters, "cmdb_database_backoff", 1),
+    let transient = match settings.as_ref() {
+        None => {
+            bump(&env.shared.counters, "cmdb_dropped_disabled", 1);
+            true
+        }
+        Some(_) if now_secs < state.backoff_until => {
+            bump(&env.shared.counters, "cmdb_database_backoff", 1);
+            true
+        }
         Some(pg) => run_write(env, runtime, state, (pg, job)),
+    };
+    if transient {
+        give_back(&env.shared, job);
     }
     queue_down(&env.shared, tenant_of(&job.scope));
     log_counters(env, state, now_secs);
@@ -372,7 +413,6 @@ pub fn start_writer(engine: Arc<CmdbEngine>, write: Box<WriteFn>, clock: Arc<Clo
     let front = CmdbFront {
         sender,
         shared,
-        rate: RateState::default(),
         clock,
         enabled: false,
     };
@@ -388,7 +428,6 @@ pub fn idle_front() -> CmdbFront {
     CmdbFront {
         sender,
         shared: Arc::new(CmdbShared::default()),
-        rate: RateState::default(),
         clock: Arc::new(monotonic_seconds),
         enabled: false,
     }
@@ -409,11 +448,22 @@ pub fn log_notice(settings: &Option<PgSettings>) {
 }
 
 
+/// The apply hook: one notice per enabled/disabled change, none when a reload only edits the section.
+pub fn log_notice_on_change(known: &AtomicBool, settings: &Option<PgSettings>) -> bool {
+    let changed = known.swap(settings.is_some(), Ordering::SeqCst) != settings.is_some();
+    if changed {
+        log_notice(settings);
+    }
+    changed
+}
+
+
 /// Follows the reloaded section: a writer turned off forgets its rate state.
 pub fn sync_front(front: &mut CmdbFront, settings: &Option<PgSettings>) {
     front.enabled = settings.is_some();
     if !front.enabled {
-        front.rate = RateState::default();
+        *rate_lock(&front.shared) = RateState::default();
+        front.shared.warned.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 }
 
@@ -429,7 +479,7 @@ pub fn count_refused_fields(tally: &mut Tally, refused: &BTreeMap<&'static str, 
 
 
 /// Takes the job to the worker without ever waiting: a full queue gives the slot back.
-pub fn queue_job(front: &mut CmdbFront, tally: &mut Tally, job: CmdbJob) {
+pub fn queue_job(front: &CmdbFront, (tally, rate): (&mut Tally, &mut RateState), job: CmdbJob) {
     let tenant = tenant_of(&job.scope).to_owned();
     let agent = job.agent.clone();
     queue_up(&front.shared, &tenant);
@@ -437,7 +487,7 @@ pub fn queue_job(front: &mut CmdbFront, tally: &mut Tally, job: CmdbJob) {
         Ok(()) => count(tally, "cmdb_queued", 1),
         Err(_) => {
             queue_down(&front.shared, &tenant);
-            release_slot(&mut front.rate, &tenant, &agent);
+            release_slot(rate, &tenant, &agent);
             count(tally, "cmdb_queue_full", 1);
             warn_refusal(&front.shared, &tenant, "cmdb_queue_full", (front.clock)());
         }
@@ -445,7 +495,7 @@ pub fn queue_job(front: &mut CmdbFront, tally: &mut Tally, job: CmdbJob) {
 }
 
 
-pub fn build_job(tally: &mut Tally, scope: TenantScope, offer: &Offer) -> Option<CmdbJob> {
+pub fn build_job(tally: &mut Tally, scope: TenantScope, (offer, taken_secs): (&Offer, u64)) -> Option<CmdbJob> {
     let descriptive = descriptive_of(offer.event);
     count_refused_fields(tally, &descriptive.refused);
     match agent_observation(offer.agent, &descriptive, i128::from(offer.stored_nanos)) {
@@ -453,6 +503,7 @@ pub fn build_job(tally: &mut Tally, scope: TenantScope, offer: &Offer) -> Option
             scope,
             agent: offer.agent.to_owned(),
             observation,
+            taken_secs,
         }),
         Err(_) => {
             count(tally, "cmdb_refused", 1);
@@ -465,7 +516,8 @@ pub fn build_job(tally: &mut Tally, scope: TenantScope, offer: &Offer) -> Option
 pub fn admit_and_queue(front: &mut CmdbFront, tally: &mut Tally, scope: TenantScope, offer: &Offer) {
     let queued = queued_for(&front.shared, offer.tenant);
     let now_secs = (front.clock)();
-    match admit_write(&mut front.rate, offer.tenant, offer.agent, now_secs, queued) {
+    let mut rate = rate_lock(&front.shared);
+    match admit_write(&mut rate, offer.tenant, offer.agent, now_secs, queued) {
         Admission::TooSoon => {}
         Admission::TenantQueueFull => {
             count(tally, "cmdb_tenant_queue_full", 1);
@@ -473,15 +525,15 @@ pub fn admit_and_queue(front: &mut CmdbFront, tally: &mut Tally, scope: TenantSc
         }
         Admission::RateShareFull => {
             count(tally, "cmdb_rate_share_full", 1);
-            warn_rate_refusal(front, offer.tenant, "cmdb_rate_share_full", now_secs);
+            warn_rate_refusal(&front.shared, &rate, offer.tenant, "cmdb_rate_share_full", now_secs);
         }
         Admission::RateTableFull => {
             count(tally, "cmdb_rate_table_full", 1);
-            warn_rate_refusal(front, offer.tenant, "cmdb_rate_table_full", now_secs);
+            warn_rate_refusal(&front.shared, &rate, offer.tenant, "cmdb_rate_table_full", now_secs);
         }
         Admission::Admit => {
-            if let Some(job) = build_job(tally, scope, offer) {
-                queue_job(front, tally, job);
+            if let Some(job) = build_job(tally, scope, (offer, now_secs)) {
+                queue_job(front, (tally, &mut rate), job);
             }
         }
     }

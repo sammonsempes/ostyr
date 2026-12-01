@@ -415,3 +415,21 @@ pub fn release_slot(state: &mut RateState, tenant: &str, agent: &str) -> bool {
     }
     removed
 }
+
+
+/// Shortens a slot a transient failure wasted to the connect backoff, never removes it, and only while it still holds the job's own `taken_secs`.
+pub fn shorten_slot(state: &mut RateState, (tenant, agent): (&str, &str), taken_secs: u64, backoff_secs: u64) -> bool {
+    let shortened = taken_secs.saturating_add(backoff_secs).saturating_sub(CMDB_WRITE_INTERVAL_SECONDS);
+    let expiry = shortened.saturating_add(CMDB_WRITE_INTERVAL_SECONDS);
+    let next_expiry = state.next_expiry;
+    let changed = state
+        .last
+        .get_mut(&(tenant.to_owned(), agent.to_owned()))
+        .filter(|taken| **taken == taken_secs)
+        .map(|taken| *taken = shortened)
+        .is_some();
+    if changed {
+        state.next_expiry = next_expiry.min(expiry);
+    }
+    changed
+}

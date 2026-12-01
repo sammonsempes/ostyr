@@ -370,7 +370,16 @@ fn a_tenant_the_database_grammar_refuses_queues_nothing() -> TestResult {
     let tally = offer(&mut rig, "-x", "agent-7", EVENT)?;
     assert_eq!(at(&tally, "cmdb_tenant_refused"), 1);
     assert!(!tally.contains_key("cmdb_queued"));
-    assert!(rig.front.as_ref().ok_or("no front")?.rate.last.is_empty());
+    assert!(rig
+        .front
+        .as_ref()
+        .ok_or("no front")?
+        .shared
+        .rate
+        .lock()
+        .map_err(|_| "poisoned")?
+        .last
+        .is_empty());
     Ok(())
 }
 
@@ -391,7 +400,16 @@ fn an_absent_section_queues_nothing_and_keeps_no_rate_state() -> TestResult {
     let mut rig = rig(None, CAPACITY, false)?;
     let tally = offer(&mut rig, "a", "agent-7", EVENT)?;
     assert!(tally.is_empty());
-    assert!(rig.front.as_ref().ok_or("no front")?.rate.last.is_empty());
+    assert!(rig
+        .front
+        .as_ref()
+        .ok_or("no front")?
+        .shared
+        .rate
+        .lock()
+        .map_err(|_| "poisoned")?
+        .last
+        .is_empty());
     assert!(calls_of(&rig).is_empty());
     Ok(())
 }
@@ -402,15 +420,24 @@ fn a_disable_forgets_the_whole_rate_state_and_a_full_tenant_is_admitted_at_once_
     let mut rig = rig(Some(pg()?), CAPACITY, false)?;
     let share = MAX_TRACKED_AGENTS / SHARE_DIVISOR;
     let front = rig.front.as_mut().ok_or("no front")?;
-    take_slot(&mut front.rate, ("b".to_owned(), "only".to_owned()), START);
-    (0..share).for_each(|index| take_slot(&mut front.rate, ("a".to_owned(), index.to_string()), START));
-    assert_eq!(admit_write(&mut front.rate, "a", "fresh", START + 1, 0), Admission::RateShareFull);
+    take_slot(&mut held(&front.shared.rate), ("b".to_owned(), "only".to_owned()), START);
+    (0..share).for_each(|index| take_slot(&mut held(&front.shared.rate), ("a".to_owned(), index.to_string()), START));
+    assert_eq!(
+        admit_write(&mut held(&front.shared.rate), "a", "fresh", START + 1, 0),
+        Admission::RateShareFull
+    );
+    assert!(warn_due(&front.shared, "a", "cmdb_rate_share_full", START));
     sync_front(front, &None);
-    assert!(front.rate.last.is_empty());
-    assert!(front.rate.per_tenant.is_empty());
-    assert_eq!(front.rate.next_expiry, 0);
+    assert!(held(&front.shared.warned).is_empty());
+    assert!(warn_due(&front.shared, "a", "cmdb_rate_share_full", START + 1));
+    assert!(held(&front.shared.rate).last.is_empty());
+    assert!(held(&front.shared.rate).per_tenant.is_empty());
+    assert_eq!(held(&front.shared.rate).next_expiry, 0);
     sync_front(front, &Some(pg()?));
-    assert_eq!(admit_write(&mut front.rate, "a", "fresh", START + LATER, 0), Admission::Admit);
+    assert_eq!(
+        admit_write(&mut held(&front.shared.rate), "a", "fresh", START + LATER, 0),
+        Admission::Admit
+    );
     Ok(())
 }
 
@@ -429,7 +456,16 @@ fn a_reload_turns_the_writer_on_and_off_and_off_forgets_the_rate_state() -> Test
     assert!(matches!(reload(&rig.engine), ReloadOutcome::Applied { .. }));
     let off = core_config::reload::current_config(&rig.engine);
     sync_front(rig.front.as_mut().ok_or("no front")?, &off);
-    assert!(rig.front.as_ref().ok_or("no front")?.rate.last.is_empty());
+    assert!(rig
+        .front
+        .as_ref()
+        .ok_or("no front")?
+        .shared
+        .rate
+        .lock()
+        .map_err(|_| "poisoned")?
+        .last
+        .is_empty());
     assert_eq!(cmdb_state(&off).get("cmdb_postgres").map(String::as_str), Some("absent"));
     assert!(cmdb_state(&current).contains_key("host"));
     assert_eq!(cmdb_state(&current), settings_state(&pg()?));
@@ -499,7 +535,9 @@ fn a_stalled_worker_is_never_waited_for_and_a_seventeenth_job_of_a_tenant_is_ref
     let other = offer(&mut rig, "b", "agent-0", EVENT)?;
     assert_eq!(at(&other, "cmdb_queued"), 1);
     let front = rig.front.as_ref().ok_or("no front")?;
-    assert!(!front.rate.last.contains_key(&("a".to_owned(), format!("agent-{MAX_QUEUED_PER_TENANT}"))));
+    assert!(!held(&front.shared.rate)
+        .last
+        .contains_key(&("a".to_owned(), format!("agent-{MAX_QUEUED_PER_TENANT}"))));
     rig.stalled.store(false, Ordering::SeqCst);
     rig.release.take();
     wait_idle(&rig, "a")?;
@@ -517,7 +555,7 @@ fn a_full_channel_gives_the_slot_back_without_waiting() -> TestResult {
     let third = offer(&mut rig, "a", "agent-3", EVENT)?;
     assert_eq!((at(&second, "cmdb_queued"), at(&third, "cmdb_queue_full")), (1, 1));
     let front = rig.front.as_ref().ok_or("no front")?;
-    assert!(!front.rate.last.contains_key(&("a".to_owned(), "agent-3".to_owned())));
+    assert!(!held(&front.shared.rate).last.contains_key(&("a".to_owned(), "agent-3".to_owned())));
     assert_eq!(queued_for(&rig.shared, "a"), SMALL - 1);
     rig.stalled.store(false, Ordering::SeqCst);
     rig.release.take();
@@ -531,8 +569,8 @@ fn a_full_rate_table_refuses_a_new_agent_loudly_and_one_expired_entry_makes_room
     let mut rig = rig(Some(pg()?), CAPACITY, false)?;
     {
         let front = rig.front.as_mut().ok_or("no front")?;
-        front.rate = RateState::default();
-        (0..MAX_TRACKED_AGENTS).for_each(|index| take_slot(&mut front.rate, ("z".to_owned(), index.to_string()), START));
+        *held(&front.shared.rate) = RateState::default();
+        (0..MAX_TRACKED_AGENTS).for_each(|index| take_slot(&mut held(&front.shared.rate), ("z".to_owned(), index.to_string()), START));
     }
     let tally = offer(&mut rig, "a", "agent-7", EVENT)?;
     assert_eq!(at(&tally, "cmdb_rate_table_full"), 1);
@@ -610,6 +648,60 @@ fn the_counters_are_logged_once_per_log_interval() -> TestResult {
     offer(&mut rig, "a", "agent-2", EVENT)?;
     wait_idle(&rig, "a")?;
     assert_eq!(counter_value(&rig.shared, "cmdb_written"), PAIR as u64);
+    Ok(())
+}
+
+
+#[test]
+fn database_failure_readmits_after_backoff() -> TestResult {
+    let mut rig = rig(Some(pg()?), CAPACITY, false)?;
+    held(&rig.script).push_back(Script::Connect);
+    offer(&mut rig, "a", "agent-7", EVENT)?;
+    wait_idle(&rig, "a")?;
+    advance(&rig, CMDB_CONNECT_BACKOFF_SECONDS - 1);
+    offer(&mut rig, "a", "agent-7", EVENT)?;
+    wait_idle(&rig, "a")?;
+    assert_eq!(calls_of(&rig).len(), 1);
+    advance(&rig, 1);
+    offer(&mut rig, "a", "agent-7", EVENT)?;
+    wait_idle(&rig, "a")?;
+    assert_eq!(calls_of(&rig).len(), PAIR);
+    Ok(())
+}
+
+
+#[test]
+fn deterministic_refusal_keeps_hour() -> TestResult {
+    let mut rig = rig(Some(pg()?), CAPACITY, false)?;
+    held(&rig.script).push_back(Script::Store(StoreError::CapReached { table: "cmdb_assets" }));
+    offer(&mut rig, "a", "agent-7", EVENT)?;
+    wait_idle(&rig, "a")?;
+    advance(&rig, CMDB_CONNECT_BACKOFF_SECONDS);
+    offer(&mut rig, "a", "agent-7", EVENT)?;
+    wait_idle(&rig, "a")?;
+    assert_eq!(counter_value(&rig.shared, "cmdb_cap_reached"), 1);
+    assert_eq!(calls_of(&rig).len(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn stale_failure_after_reenable_keeps_new_slot() -> TestResult {
+    let mut rig = rig(Some(pg()?), CAPACITY, true)?;
+    held(&rig.script).push_back(Script::Connect);
+    offer(&mut rig, "a", "agent-7", EVENT)?;
+    rig.started.recv_timeout(GATE_GUARD)?;
+    let front = rig.front.as_mut().ok_or("no front")?;
+    sync_front(front, &None);
+    sync_front(front, &Some(pg()?));
+    advance(&rig, 1);
+    let tally = offer(&mut rig, "a", "agent-7", EVENT)?;
+    assert_eq!(at(&tally, "cmdb_queued"), 1);
+    rig.stalled.store(false, Ordering::SeqCst);
+    rig.release.take();
+    wait_idle(&rig, "a")?;
+    let slot = held(&rig.shared.rate).last.get(&("a".to_owned(), "agent-7".to_owned())).copied();
+    assert_eq!(slot, Some(START + 1 + CMDB_CONNECT_BACKOFF_SECONDS - CMDB_WRITE_INTERVAL_SECONDS));
     Ok(())
 }
 
@@ -708,7 +800,7 @@ fn rate_refusal_warn_names_victim_tenant() -> TestResult {
     let mut rig = rig(Some(pg()?), CAPACITY, false)?;
     {
         let front = rig.front.as_mut().ok_or("no front")?;
-        (0..MAX_TRACKED_AGENTS).for_each(|index| take_slot(&mut front.rate, ("z".to_owned(), index.to_string()), START));
+        (0..MAX_TRACKED_AGENTS).for_each(|index| take_slot(&mut held(&front.shared.rate), ("z".to_owned(), index.to_string()), START));
     }
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let writer = Capture(Arc::clone(&bytes));
