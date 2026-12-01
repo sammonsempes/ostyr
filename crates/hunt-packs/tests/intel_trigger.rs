@@ -5,8 +5,8 @@ use common::types::TestResult;
 use core_audit::log::{append, genesis_log};
 use core_config::reload::{current_config, reload, ReloadContext, ReloadOutcome};
 use hunt_packs::intel_trigger::{
-    add_line, default_max_new_per_round, failure_name, indicators_via, live_indicators, network_type, validate_intel_trigger, value_ok,
-    IndicatorError, IntelTrigger, IntelTriggerError, MAX_NEW_PER_ROUND_CEILING, MAX_VALUE_BYTES,
+    add_line, check_reader_at_use, default_max_new_per_round, failure_name, indicators_via, live_indicators, network_type, validate_intel_trigger,
+    value_ok, IndicatorError, IntelTrigger, IntelTriggerError, ReaderUseError, MAX_NEW_PER_ROUND_CEILING, MAX_VALUE_BYTES,
 };
 use hunt_packs::settings::{hunt_state, open_hunt_from, readers_of, validate_hunt, HuntSettings, HuntSettingsError};
 use hunt_packs::store::MIGRATIONS;
@@ -21,9 +21,10 @@ use siem_ingest::error::InsertClass;
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use time::OffsetDateTime;
+use tracing::Dispatch;
 
 
 const LOADER: &str = "hunt_loader";
@@ -482,6 +483,51 @@ fn the_service_settings_read_the_loader_user_only_when_the_trigger_is_on() -> Te
     ));
     assert!(readers_of(&settings(&file, None)).is_empty());
     assert!(hunt_state(&settings(&file, None)).contains_key("intel_trigger"));
+    Ok(())
+}
+
+
+static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
+
+
+fn gapped_read(_: &ClickhouseConfig, _: OffsetDateTime, _: ReadCaps, _: &ElapsedFn) -> Result<Collected, ReadError> {
+    let line = ioc(IocType::Ipv4, "1.2.3.4").map_err(|_| ReadError::MalformedReply)?;
+    Ok(Collected {
+        lines: vec![line],
+        bad: BadRows {
+            not_canonical: TWO_ROWS,
+            too_broad: 1,
+            ..Default::default()
+        },
+    })
+}
+
+
+#[test]
+fn the_gap_warn_names_the_tenant_the_total_and_the_reasons() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let audit = SharedAudit::default();
+    let writer = audit.clone();
+    let dispatch = Dispatch::new(tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish());
+    let _guard = tracing::dispatcher::set_default(&dispatch);
+    indicators_via(gapped_read, &config()?, OffsetDateTime::UNIX_EPOCH, &clock)?;
+    let text = String::from_utf8(audit.0.lock().map_err(|_| "poisoned")?.clone())?;
+    assert!(text.contains("intel trigger a: 3 stored row(s) refused by the reader: BadRows"), "{text}");
+    assert!(text.contains("not_canonical: 2") && text.contains("too_broad: 1"), "{text}");
+    Ok(())
+}
+
+
+#[test]
+fn a_reader_is_compared_with_the_loader_user_again_at_use() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let reader_config = config()?;
+    let other = write_loader(dir.path(), "hunt_loader")?;
+    assert!(check_reader_at_use(&reader_config, &other).is_ok());
+    let same = write_loader(dir.path(), "reader_a")?;
+    assert!(matches!(check_reader_at_use(&reader_config, &same), Err(ReaderUseError::SameUser)));
+    let missing = dir.path().join("none.yaml");
+    assert!(matches!(check_reader_at_use(&reader_config, &missing), Err(ReaderUseError::Loader(_))));
     Ok(())
 }
 
