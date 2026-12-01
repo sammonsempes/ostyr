@@ -11,7 +11,7 @@ use tracing_subscriber::{fmt, reload, Layer, Registry};
 pub const FEEDBACK_TARGETS: [&str; 4] = ["notify", "notify_debouncer_full", "inotify", "core_config::watch"];
 
 
-pub const SILENCED_TARGETS: [&str; 4] = ["webauthn_rs", "webauthn_attestation_ca", "crypto_glue", "rustls"];
+pub const SILENCED_TARGETS: [&str; 5] = ["webauthn_rs", "webauthn_attestation_ca", "crypto_glue", "rustls", "ureq"];
 
 
 pub const FEEDBACK_LEVEL: LevelFilter = LevelFilter::INFO;

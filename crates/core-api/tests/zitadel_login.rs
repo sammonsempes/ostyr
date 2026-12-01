@@ -1457,6 +1457,7 @@ fn the_decoy_check_sends_the_decoy_login_with_the_given_password_and_code_and_de
     assert_eq!(outcome, ZitadelError::PasswordWrong);
     let sent = seen_at(&standin, 0)?;
     assert!(sent.body.contains("decoy@acme.example") && sent.body.contains(PASSWORD) && sent.body.contains(TOTP_CODE));
+    assert!(sent.body.contains("\"lifetime\":\"60s\""), "{}", sent.body);
     assert!(!sent.body.contains("alice"));
     assert_eq!(requests(&standin), ["POST /v2/sessions"]);
     let accepting = crate::standin();

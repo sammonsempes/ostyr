@@ -1,4 +1,5 @@
 use crate::error::StartupError;
+use crate::idp_check::MAX_IDP_CHECKS;
 use crate::model::{ApiConfig, ApiIdentity, ApiState, AuthInputs, DetachedPool, StateInputs, StoreCache};
 use crate::oidc::load_oidc;
 use crate::previous::{read_previous_key, record_previous, remove_stale_previous, retire_previous, ROTATION_RESUMED};
@@ -218,6 +219,9 @@ pub fn build_state(
         zitadel_decoy_misses: AtomicU64::new(0),
         zitadel_down: AtomicBool::new(false),
         zitadel_outages: AtomicU64::new(0),
+        idp_pool: detached_pool(MAX_IDP_CHECKS),
+        idp_flights: Mutex::new(BTreeMap::new()),
+        idp_deferred: AtomicU64::new(0),
     })
 }
 

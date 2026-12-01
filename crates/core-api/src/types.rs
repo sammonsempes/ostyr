@@ -67,6 +67,14 @@ pub type ZitadelHttpFn = Box<dyn Fn(HttpRequest, crate::zitadel_login::CallLimit
 pub type TokenFn = Box<dyn Fn() -> Result<SecretString, crate::zitadel_login::ZitadelError> + Send + Sync>;
 
 
+/// The check in flight of each bound session, by token digest; one per session.
+pub type IdpFlights = Mutex<BTreeMap<String, Flight>>;
+
+
+/// The verdict of a session check, empty until the check task has committed.
+pub type Flight = tokio::sync::watch::Receiver<Option<crate::idp_check::IdpVerdict>>;
+
+
 pub type SharedLimits = Arc<ArcSwap<Limits>>;
 
 
