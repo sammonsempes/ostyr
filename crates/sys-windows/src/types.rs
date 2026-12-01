@@ -507,6 +507,22 @@ pub struct ServiceControl {
 }
 
 
+/// The outcome of `install_executable`: the file written now, or an identical judged one left in place.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Installed {
+    Created(PathBuf),
+    Reused(PathBuf),
+}
+
+
+/// Test seams of `install_executable_with`: each runs on the existing target's path, `after_judge` once the target is judged and open, `after_read` once its bytes are read.
+#[derive(Clone, Copy, Debug)]
+pub struct InstallHooks {
+    pub after_judge: fn(&std::path::Path),
+    pub after_read: fn(&std::path::Path),
+}
+
+
 /// A directory created or reused with the protected DACL: its path and the judged, open handle (held so it cannot be swapped).
 #[derive(Debug)]
 pub struct ProtectedDir {
