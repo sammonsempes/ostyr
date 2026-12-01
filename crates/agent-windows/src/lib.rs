@@ -1,5 +1,6 @@
 //! Windows agent: reads the Sysmon and Security event logs through `wevtutil` into the agent channel spool.
 
+pub mod agent_log;
 pub mod created;
 pub mod cursor;
 pub mod cut;
