@@ -690,3 +690,7 @@ pub struct ProcessList {
     pub omitted: usize,
     pub unreadable: usize,
 }
+
+
+/// One `MSFT_NetTCPSetting` row: the dynamic range start and port count, each absent on a row that holds no range (the `Automatic` row).
+pub type SettingRow = (Option<u32>, Option<u32>);

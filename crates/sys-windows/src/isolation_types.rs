@@ -29,11 +29,39 @@ pub enum PlanFault {
 }
 
 
+/// The dynamic local port range of a family, both ends included.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PortRange {
+    pub low: u16,
+    pub high: u16,
+}
+
+
+/// The dynamic TCP port range per family: what the agent's own connect can bind to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PortRanges {
+    pub v4: PortRange,
+    pub v6: PortRange,
+}
+
+
+/// Why the dynamic port range could not be used; never carries what the platform answered.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PortRangeFault {
+    Unreadable,
+    Timeout,
+    NoRows,
+    Disagree,
+    Invalid,
+}
+
+
 /// How the listed filters differ from the rendered plan: counts only, never filter content.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MismatchReason {
     ListingTooLarge { count: usize, max: usize },
     Differs { missing: usize, extra: usize },
+    PortRangeChanged,
 }
 
 
@@ -53,6 +81,8 @@ pub enum ObjectFault {
 
 #[derive(Debug, Error)]
 pub enum IsolationError {
+    #[error("the dynamic port range is unusable: {0:?}")]
+    PortRange(PortRangeFault),
     #[error("the isolation plan has no endpoint")]
     EmptyPlan,
     #[error("the isolation plan has {count} endpoints, at most {max}")]
@@ -125,6 +155,7 @@ pub enum Field {
 pub enum MatchType {
     Equal,
     FlagsAllSet,
+    Range,
     Other(i32),
 }
 
@@ -141,6 +172,7 @@ pub enum Direction {
 pub enum ConditionValue {
     Uint8(u8),
     Uint16(u16),
+    Range(u16, u16),
     Uint32(u32),
     Bytes16([u8; ADDRESS_BYTES]),
     Flags(u32),

@@ -1,3 +1,4 @@
+use crate::ranges::RANGES;
 use crate::types::TestResult;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use sys_windows::descriptor::{parse_acl, sid_to_string};
@@ -143,7 +144,7 @@ fn one_v4() -> IsolationPlan {
 
 
 fn rendered(plan: &IsolationPlan) -> Result<Vec<FilterSpec>, IsolationError> {
-    render_plan(plan)
+    render_plan(plan, &RANGES)
 }
 
 

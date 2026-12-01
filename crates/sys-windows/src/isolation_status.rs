@@ -1,8 +1,9 @@
 use crate::isolation_plan::{
-    normalise, FILTER_FLAG_CLEAR_ACTION_RIGHT, MAX_LISTED_FILTERS, PROVIDER_FLAG_DISABLED, PROVIDER_KEY, SUBLAYER_KEY, SUBLAYER_WEIGHT,
+    normalise, render_plan, FILTER_FLAG_CLEAR_ACTION_RIGHT, MAX_LISTED_FILTERS, PROVIDER_FLAG_DISABLED, PROVIDER_KEY, SUBLAYER_KEY, SUBLAYER_WEIGHT,
 };
 use crate::isolation_types::{
-    Action, FilterSpec, Finding, IsolationError, IsolationStatus, Layer, MismatchReason, ObjectFault, ProviderInfo, SubLayerInfo, Verdict,
+    Action, ConditionValue, Field, FilterSpec, Finding, IsolationError, IsolationPlan, IsolationStatus, Layer, MismatchReason, ObjectFault,
+    PortRange, PortRanges, ProviderInfo, SubLayerInfo, Verdict,
 };
 
 
@@ -153,5 +154,46 @@ pub fn isolation_status(
     IsolationStatus {
         verdict,
         findings: if bounded { findings(sublayers, listing) } else { Vec::new() },
+    }
+}
+
+
+fn installed_range(listing: &[FilterSpec], layer: Layer) -> Option<PortRange> {
+    listing
+        .iter()
+        .filter(|spec| is_ours(spec) && spec.layer == layer)
+        .flat_map(|spec| spec.conditions.iter())
+        .find_map(|condition| match (condition.field, &condition.value) {
+            (Field::LocalPort, ConditionValue::Range(low, high)) => Some(PortRange { low: *low, high: *high }),
+            _other => None,
+        })
+}
+
+
+/// The ranges the installed transport endpoint permits name; a family with no such permit (a plan without an endpoint of that family) keeps `current`.
+pub fn installed_ranges(listing: &[FilterSpec], current: &PortRanges) -> PortRanges {
+    PortRanges {
+        v4: installed_range(listing, Layer::InboundTransportV4).unwrap_or(current.v4),
+        v6: installed_range(listing, Layer::InboundTransportV6).unwrap_or(current.v6),
+    }
+}
+
+
+/// A `Differs` verdict that disappears when the plan is rendered with the installed ranges is `PortRangeChanged`: the machine's dynamic range moved after `isolate`.
+pub fn name_range_change(
+    status: IsolationStatus,
+    plan: &IsolationPlan,
+    current: &PortRanges,
+    listing: &[FilterSpec],
+) -> Result<IsolationStatus, IsolationError> {
+    let installed = installed_ranges(listing, current);
+    let differs = matches!(status.verdict, Verdict::Mismatch(MismatchReason::Differs { .. }));
+    if differs && installed != *current && compare_listing(&render_plan(plan, &installed)?, listing).is_ok() {
+        Ok(IsolationStatus {
+            verdict: Verdict::Mismatch(MismatchReason::PortRangeChanged),
+            findings: status.findings,
+        })
+    } else {
+        Ok(status)
     }
 }
