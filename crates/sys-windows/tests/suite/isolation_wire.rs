@@ -95,7 +95,13 @@ fn encodings_follow_the_platform_types() -> TestResult {
         .conditions
         .iter()
         .any(|condition| data_type(&condition.value) == DATA_SECURITY_DESCRIPTOR));
-    let direction = to_wire(&first_with(Field::Direction)?)?;
+    let mut with_direction = first_with(Field::RemoteAddress)?;
+    with_direction.conditions.push(Condition {
+        field: Field::Direction,
+        match_type: MatchType::Equal,
+        value: ConditionValue::Direction(Direction::Outbound),
+    });
+    let direction = to_wire(&with_direction)?;
     assert!(direction
         .conditions
         .iter()
@@ -366,5 +372,33 @@ fn platform_failures_are_named_by_kind() -> TestResult {
 #[test]
 fn the_descriptor_cap_holds_the_rendered_descriptor() -> TestResult {
     assert!(dhcp_descriptor().len() <= MAX_WIRE_DESCRIPTOR_BYTES);
+    Ok(())
+}
+
+
+#[test]
+fn a_descriptor_above_the_cap_is_refused_never_clamped() -> TestResult {
+    assert_eq!(blob_size(0)?, 0);
+    assert_eq!(usize::try_from(blob_size(MAX_WIRE_DESCRIPTOR_BYTES)?)?, MAX_WIRE_DESCRIPTOR_BYTES);
+    assert!(matches!(blob_size(MAX_WIRE_DESCRIPTOR_BYTES + 1), Err(IsolationError::Unrenderable)));
+    assert!(matches!(blob_size(usize::MAX), Err(IsolationError::Unrenderable)));
+    Ok(())
+}
+
+
+#[test]
+fn the_engine_set_indexed_bit_is_dropped_and_no_other_flag_bit_is() -> TestResult {
+    let spec = rendered()?.into_iter().next().ok_or("no filter")?;
+    let wire = to_wire(&spec)?;
+    let indexed = WireFilter {
+        flags: wire.flags | FILTER_FLAG_INDEXED,
+        ..wire.clone()
+    };
+    assert_eq!(from_wire(indexed), spec);
+    let disabled = WireFilter {
+        flags: wire.flags | FILTER_FLAG_DISABLED,
+        ..wire
+    };
+    assert_ne!(from_wire(disabled), spec);
     Ok(())
 }

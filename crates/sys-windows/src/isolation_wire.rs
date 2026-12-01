@@ -3,6 +3,14 @@ use crate::isolation_types::{Action, Condition, ConditionValue, Direction, Field
 use crate::types::Guid;
 
 
+/// The `FWPM_FILTER_FLAG_INDEXED` bit: the engine sets it itself on a filter it indexes (measured live: 0x41 for a port filter written as 0x1), so a read-back drops it.
+pub const FILTER_FLAG_INDEXED: u32 = 0x40;
+
+
+/// The `FWPM_FILTER_FLAG_DISABLED` bit.
+pub const FILTER_FLAG_DISABLED: u32 = 0x20;
+
+
 /// Filters read per `FwpmFilterEnum0` call.
 pub const LISTING_PAGE: u32 = 256;
 
@@ -223,6 +231,16 @@ pub fn action_from_raw(raw: u32) -> Action {
 }
 
 
+/// The `FWP_BYTE_BLOB` size of a descriptor of `length` bytes: above `MAX_WIRE_DESCRIPTOR_BYTES` it is refused, never clamped.
+pub fn blob_size(length: usize) -> Result<u32, IsolationError> {
+    if length > MAX_WIRE_DESCRIPTOR_BYTES {
+        Err(IsolationError::Unrenderable)
+    } else {
+        u32::try_from(length).map_err(|_error| IsolationError::Unrenderable)
+    }
+}
+
+
 /// The `FWP_DATA_TYPE` of a value.
 pub fn data_type(value: &WireValue) -> i32 {
     match value {
@@ -327,7 +345,7 @@ pub fn from_wire(wire: WireFilter) -> FilterSpec {
         provider: wire.provider,
         action: action_from_raw(wire.action),
         weight: wire.weight.unwrap_or(u64::MAX),
-        flags: wire.flags,
+        flags: wire.flags & !FILTER_FLAG_INDEXED,
         conditions,
     }
 }

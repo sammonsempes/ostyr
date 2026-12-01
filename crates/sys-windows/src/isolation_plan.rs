@@ -1,6 +1,4 @@
-use crate::isolation_types::{
-    Action, Condition, ConditionValue, Direction, Field, FilterSpec, IsolationError, IsolationPlan, Layer, MatchType, PlanFault,
-};
+use crate::isolation_types::{Action, Condition, ConditionValue, Field, FilterSpec, IsolationError, IsolationPlan, Layer, MatchType, PlanFault};
 use crate::types::Guid;
 use std::net::{IpAddr, SocketAddr};
 
@@ -314,19 +312,19 @@ fn loopback_permit(layer: Layer) -> FilterSpec {
 }
 
 
-fn endpoint_permits(endpoint: &SocketAddr) -> Vec<FilterSpec> {
-    let (connect, accept, address) = match endpoint.ip() {
-        IpAddr::V4(v4) => (Layer::ConnectV4, Layer::RecvAcceptV4, ConditionValue::Uint32(u32::from(v4))),
-        IpAddr::V6(v6) => (Layer::ConnectV6, Layer::RecvAcceptV6, ConditionValue::Bytes16(v6.octets())),
+fn endpoint_permit(endpoint: &SocketAddr) -> FilterSpec {
+    let (connect, address) = match endpoint.ip() {
+        IpAddr::V4(v4) => (Layer::ConnectV4, ConditionValue::Uint32(u32::from(v4))),
+        IpAddr::V6(v6) => (Layer::ConnectV6, ConditionValue::Bytes16(v6.octets())),
     };
-    let base = vec![
-        equal(Field::RemoteAddress, address),
-        equal(Field::RemotePort, ConditionValue::Uint16(endpoint.port())),
-        equal(Field::Protocol, ConditionValue::Uint8(PROTOCOL_TCP)),
-    ];
-    let mut outbound_only = base.clone();
-    outbound_only.push(equal(Field::Direction, ConditionValue::Direction(Direction::Outbound)));
-    vec![permit(connect, base), permit(accept, outbound_only)]
+    permit(
+        connect,
+        vec![
+            equal(Field::RemoteAddress, address),
+            equal(Field::RemotePort, ConditionValue::Uint16(endpoint.port())),
+            equal(Field::Protocol, ConditionValue::Uint8(PROTOCOL_TCP)),
+        ],
+    )
 }
 
 
@@ -388,7 +386,7 @@ pub fn render_plan(plan: &IsolationPlan) -> Result<Vec<FilterSpec>, IsolationErr
         .chain(FORWARD_LAYERS)
         .map(|layer| filter(layer, Action::Block, BLOCK_WEIGHT, Vec::new()));
     let loopbacks = ALE_LAYERS.into_iter().map(loopback_permit);
-    let endpoints = plan.endpoints.iter().flat_map(endpoint_permits);
+    let endpoints = plan.endpoints.iter().map(endpoint_permit);
     let connect_nd = ND_CONNECT_TYPES
         .into_iter()
         .map(|kind| icmp(Layer::ConnectV6, PROTOCOL_ICMPV6, kind, None));
