@@ -794,3 +794,35 @@ fn every_service_failure_has_a_message_and_keeps_its_cause() -> TestResult {
     assert!(judged.to_string().contains("malformed"));
     Ok(())
 }
+
+
+#[test]
+fn an_existing_target_is_reused_only_for_the_same_digest() -> TestResult {
+    assert!(check_reuse("C:\\p.exe", b"abc", b"abc").is_ok());
+    let other = check_reuse("C:\\p.exe", b"abc", b"abd");
+    assert!(matches!(other, Err(ServiceError::BinaryRefused { .. })), "{other:?}");
+    let shorter = check_reuse("C:\\p.exe", b"abc", b"ab");
+    assert!(matches!(shorter, Err(ServiceError::BinaryRefused { .. })), "{shorter:?}");
+    assert_ne!(executable_digest(b"abc"), executable_digest(b"abd"));
+    Ok(())
+}
+
+
+const FILE_EXISTS: u32 = 80;
+
+
+const ALREADY_EXISTS: u32 = 183;
+
+
+const ACCESS_DENIED: u32 = 5;
+
+
+const PATH_NOT_FOUND: u32 = 3;
+
+
+#[test]
+fn only_the_two_exists_codes_mean_an_existing_target() -> TestResult {
+    assert!(target_exists(FILE_EXISTS) && target_exists(ALREADY_EXISTS));
+    assert!(!target_exists(ACCESS_DENIED) && !target_exists(0) && !target_exists(PATH_NOT_FOUND));
+    Ok(())
+}

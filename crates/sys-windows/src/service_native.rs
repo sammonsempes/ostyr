@@ -1,28 +1,31 @@
 #![cfg(windows)]
 use crate::console::wide_null;
-use crate::native::{judge_spool_entries, judge_spool_path};
+use crate::judged_file::read_judged;
+use crate::native::{judge_spool_entries, judge_spool_path, open_judged_trusted};
 use crate::service_plan::{
-    binary_refused, check_image_field, compare_config, compare_service_dacl, control_answer, control_reply, directory_created, expected_config,
-    expected_failure, heartbeat_beats, heartbeat_loop, image_path, is_local_disk_device, judge_failure, next_checkpoint, parse_config,
-    parse_failure_actions, parse_u32_answer, registration_error, status_fields, validate_service_name, win32_code, DIRECTORY_SDDL,
-    ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, EXECUTABLE_SDDL, HEARTBEAT_DIVISOR, PROBE_FILE_NAME, QUERY_BUFFER_BYTES, SERVICE_SDDL,
-    SERVICE_SID_TYPE_NONE, STOP_WAIT_HINT_MILLIS,
+    binary_refused, check_image_field, check_reuse, compare_config, compare_service_dacl, control_answer, control_reply, directory_created,
+    expected_config, expected_failure, heartbeat_beats, heartbeat_loop, image_path, is_local_disk_device, judge_failure, next_checkpoint,
+    parse_config, parse_failure_actions, parse_u32_answer, registration_error, status_fields, target_exists, validate_service_name, win32_code,
+    DIRECTORY_SDDL, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, EXECUTABLE_SDDL, HEARTBEAT_DIVISOR, MAX_EXECUTABLE_BYTES, PROBE_FILE_NAME,
+    QUERY_BUFFER_BYTES, SERVICE_SDDL, SERVICE_SID_TYPE_NONE, STOP_WAIT_HINT_MILLIS,
 };
 use crate::sysmon_layout::words_to_bytes;
-use crate::types::{ControlAnswer, DirAclError, Heartbeat, ProtectedDir, ServiceBody, ServiceControl, ServiceError, ServicePhase, ServiceShared};
+use crate::types::{
+    ControlAnswer, DirAclError, Heartbeat, Installed, ProtectedDir, ServiceBody, ServiceControl, ServiceError, ServicePhase, ServiceShared,
+};
 use crate::types::{ServiceSpec, StatusState};
 use crate::walk::split_volume_path;
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::FromRawHandle;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use tracing::warn;
 use windows::core::{Owned, BOOL, PCWSTR, PWSTR};
-use windows::Win32::Foundation::HLOCAL;
+use windows::Win32::Foundation::{HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows::Win32::Storage::FileSystem::{
@@ -375,8 +378,17 @@ pub fn create_protected_directory(path: &Path) -> Result<ProtectedDir, ServiceEr
 }
 
 
-/// Writes `source` into the protected directory under its own file name with the program DACL (`CREATE_NEW`: an existing file is refused, never fixed), then judges the file and the directory.
-pub fn install_executable(source: &Path, directory: &ProtectedDir) -> Result<PathBuf, ServiceError> {
+/// Creates the executable (`CREATE_NEW`, program DACL) or reuses an existing one judged and equal by SHA-256 through the judged handle.
+pub fn install_executable(source: &Path, directory: &ProtectedDir) -> Result<Installed, ServiceError> {
+    install_executable_with(source, directory, no_hook)
+}
+
+
+fn no_hook(_judged: &Path) {}
+
+
+/// `install_executable` with a hook run on an existing target after it is judged and before its bytes are read (tests try to change it there).
+pub fn install_executable_with(source: &Path, directory: &ProtectedDir, between: fn(&Path)) -> Result<Installed, ServiceError> {
     let name = source.file_name().ok_or_else(|| {
         binary_refused(
             &source.display().to_string(),
@@ -407,11 +419,19 @@ pub fn install_executable(source: &Path, directory: &ProtectedDir) -> Result<Pat
             FILE_ATTRIBUTE_NORMAL,
             None,
         )
+    };
+    match created {
+        Ok(handle) => write_new(source, directory, &destination, &text, handle),
+        Err(error) if target_exists(win32_code(error.code().0.cast_unsigned())) => reuse_existing(source, directory, &destination, &text, between),
+        Err(error) => Err(ServiceError::BinaryRefused {
+            path: text,
+            reason: format!("cannot be created ({})", win32_code(error.code().0.cast_unsigned())),
+        }),
     }
-    .map_err(|error| ServiceError::BinaryRefused {
-        path: text.clone(),
-        reason: format!("cannot be created ({})", win32_code(error.code().0.cast_unsigned())),
-    })?;
+}
+
+
+fn write_new(source: &Path, directory: &ProtectedDir, destination: &Path, text: &str, created: HANDLE) -> Result<Installed, ServiceError> {
     // SAFETY: the handle was just returned by `CreateFileW` and nothing else owns it.
     let mut file = unsafe { File::from_raw_handle(created.0) };
     let copied = File::open(source)
@@ -422,9 +442,24 @@ pub fn install_executable(source: &Path, directory: &ProtectedDir) -> Result<Pat
         operation: "copy executable",
         kind: error.kind(),
     })?;
-    judge_spool_entries(std::slice::from_ref(&destination)).map_err(|error| binary_refused(&text, &error))?;
-    judge_spool_path(&directory.handle, &destination).map_err(|error| binary_refused(&text, &error))?;
-    Ok(destination)
+    judge_spool_entries(std::slice::from_ref(&destination.to_path_buf())).map_err(|error| binary_refused(text, &error))?;
+    judge_spool_path(&directory.handle, destination).map_err(|error| binary_refused(text, &error))?;
+    Ok(Installed::Created(destination.to_path_buf()))
+}
+
+
+fn reuse_existing(source: &Path, directory: &ProtectedDir, destination: &Path, text: &str, between: fn(&Path)) -> Result<Installed, ServiceError> {
+    let mut judged = open_judged_trusted(destination).map_err(|error| binary_refused(text, &error))?;
+    between(destination);
+    let existing = read_judged(&mut judged, destination, MAX_EXECUTABLE_BYTES).map_err(|error| binary_refused(text, &error))?;
+    let mut input = File::open(source).map_err(|error| ServiceError::Io {
+        operation: "read source executable",
+        kind: error.kind(),
+    })?;
+    let own = read_judged(&mut input, source, MAX_EXECUTABLE_BYTES).map_err(|error| binary_refused(text, &error))?;
+    check_reuse(text, &own, &existing)?;
+    judge_spool_path(&directory.handle, destination).map_err(|error| binary_refused(text, &error))?;
+    Ok(Installed::Reused(destination.to_path_buf()))
 }
 
 

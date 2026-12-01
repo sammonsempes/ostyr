@@ -66,12 +66,12 @@ fn body(control: sys_windows::types::ServiceControl) -> u32 {
 fn install(name: &str, program_dir: &str, data_dir: &str) -> Result<(), Box<dyn Error>> {
     use std::path::Path;
     use sys_windows::service_native::{create_protected_directory, install_executable, register_service};
-    use sys_windows::types::ServiceSpec;
+    use sys_windows::types::{Installed, ServiceSpec};
     let data = create_protected_directory(Path::new(data_dir))?;
     let state = create_protected_directory(&data.path.join("state"))?;
     let spool = create_protected_directory(&data.path.join("spool"))?;
     let program = create_protected_directory(Path::new(program_dir))?;
-    let installed = install_executable(&std::env::current_exe()?, &program)?;
+    let (Installed::Created(installed) | Installed::Reused(installed)) = install_executable(&std::env::current_exe()?, &program)?;
     register_service(&ServiceSpec {
         name: name.to_string(),
         executable: installed.display().to_string(),
