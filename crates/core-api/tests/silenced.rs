@@ -27,7 +27,7 @@ use types::{TestError, TestResult};
 const U16_BYTES: usize = 2;
 
 
-const SILENCED_COUNT: usize = 4;
+const SILENCED_COUNT: usize = 5;
 
 
 const MARKER: &str = "SNIMARKER";
@@ -180,6 +180,8 @@ fn every_silenced_target_logs_nothing_at_any_level() -> TestResult {
         tracing::error!(target: "webauthn_attestation_ca", "silenced error");
         tracing::error!(target: "crypto_glue::x509", "silenced error");
         tracing::error!(target: "rustls::msgs::handshake", "silenced error");
+        tracing::error!(target: "ureq::unit", "silenced error");
+        tracing::debug!(target: "ureq::stream", "silenced debug");
         tracing::warn!(target: "rustls::msgs::handshake", "silenced warn");
         tracing::error!(target: "probe", "kept error");
     });

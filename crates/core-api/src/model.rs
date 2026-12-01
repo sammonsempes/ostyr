@@ -83,6 +83,9 @@ pub struct ApiState {
     pub zitadel_decoy_misses: AtomicU64,
     pub zitadel_down: AtomicBool,
     pub zitadel_outages: AtomicU64,
+    pub idp_pool: DetachedPool,
+    pub idp_flights: crate::types::IdpFlights,
+    pub idp_deferred: AtomicU64,
 }
 
 

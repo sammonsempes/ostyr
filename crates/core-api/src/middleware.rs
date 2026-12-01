@@ -1,4 +1,5 @@
 use crate::failure::{auth_failure, error_response};
+use crate::idp_check::screen;
 use crate::model::{
     AdmittedSender, ApiError, ApiIdentity, ApiState, Authenticated, ClientSource, Decision, DetachedPool, Exchange, ForwardedBy, Limits, RequestId,
     Requirement, Rule, SenderSlot, Window,
@@ -730,12 +731,16 @@ pub async fn guard(
 ) -> Response {
     let route = route_of(&request);
     let rule = app.access.get(&route);
+    let state_changing = !request.method().is_safe();
+    let privileged = rule.is_some_and(|found| found.sensitive || (state_changing && matches!(found.requirement, Requirement::Permission(_))));
     let (decision, sender) = match rule.map(|found| &found.requirement) {
         Some(Requirement::Sender(_)) => sender_decision(&app, request.headers()),
-        requirement => (decide(&app, requirement, bearer_token(request.headers()), (app.clock)()), None),
+        requirement => {
+            let decided = decide(&app, requirement, bearer_token(request.headers()), (app.clock)());
+            (screen(&app, decided, privileged).await, None)
+        }
     };
     let identity = decision.identity.clone().unwrap_or_else(|| app.identity.load_full());
-    let state_changing = !request.method().is_safe();
     let detach = detaches(rule);
     let forwarded_by = request.extensions().get::<ForwardedBy>().map(|found| found.0);
     let template = Exchange {

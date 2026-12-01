@@ -4,6 +4,7 @@ pub mod config;
 pub mod error;
 pub mod example;
 pub mod failure;
+pub mod idp_check;
 pub mod logging;
 pub mod middleware;
 pub mod model;
