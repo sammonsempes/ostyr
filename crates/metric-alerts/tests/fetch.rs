@@ -9,8 +9,8 @@ use common::types::TestResult;
 use hold::{endless, half_reply, stall};
 use metric_alerts::fetch::{
     agent_for, class_text, default_timeout_ms, escape_param, fetch_points, left_of, load_fetch_settings, parse_line, parse_points, read_key,
-    read_points, request_points_timed, validate_fetch_settings, FetchError, FetchSettings, LineFault, LineFaults, DEFAULT_TIMEOUT_MS, MAX_CA_BYTES,
-    MAX_FETCH_BYTES, MAX_FETCH_POINTS, MAX_TIMEOUT_MS, MAX_USER_BYTES,
+    read_points, request_points_timed, validate_fetch_settings, FetchError, FetchSettings, LineFault, LineFaults, NonFiniteBucket, NonFiniteKind,
+    DEFAULT_TIMEOUT_MS, MAX_CA_BYTES, MAX_FETCH_BYTES, MAX_FETCH_POINTS, MAX_TIMEOUT_MS, MAX_USER_BYTES,
 };
 use metric_alerts::model::{Condition, Direction, Rule, Severity};
 use metric_alerts::query::{parse_tenant_id, rule_sql, MetricQuery};
@@ -284,7 +284,7 @@ fn the_request_carries_every_param_escaped_and_the_format_suffix() -> TestResult
     let server = reply(bound, OK, "", format!("1\t{SINGLE}\n").into_bytes());
     let points = fetch(port, LONG)??;
     let request = server.join().map_err(|_| "server panicked")??;
-    assert_eq!(points, vec![(1, SINGLE)]);
+    assert_eq!(points, vec![(1, SINGLE)].into());
     let wanted: Vec<(String, String)> = query()?
         .params
         .iter()
@@ -321,7 +321,7 @@ fn three_rows_are_parsed() -> TestResult {
     let server = reply(bound, OK, "", b"1\t1.5\n2\t-2\n3\t1e3\n".to_vec());
     let points = fetch(port, LONG)??;
     server.join().map_err(|_| "server panicked")??;
-    assert_eq!(points, vec![(1, FIRST), (TS_SECOND, SECOND), (TS_THIRD, THOUSAND)]);
+    assert_eq!(points, vec![(1, FIRST), (TS_SECOND, SECOND), (TS_THIRD, THOUSAND)].into());
     Ok(())
 }
 
@@ -332,7 +332,7 @@ fn an_empty_reply_is_an_empty_series() -> TestResult {
     let server = reply(bound, OK, "", Vec::new());
     let points = fetch(port, LONG)??;
     server.join().map_err(|_| "server panicked")??;
-    assert!(points.is_empty());
+    assert!(points.points.is_empty());
     Ok(())
 }
 
@@ -344,7 +344,7 @@ fn one_row_past_the_cap_is_refused_not_cut() -> TestResult {
     let outcome = fetch(port, LONG)?;
     server.join().map_err(|_| "server panicked")??;
     assert!(matches!(outcome, Err(FetchError::TooManyPoints)));
-    assert_eq!(parse_points(&"1\t1\n".repeat(MAX_FETCH_POINTS))?.len(), MAX_FETCH_POINTS);
+    assert_eq!(parse_points(&"1\t1\n".repeat(MAX_FETCH_POINTS))?.points.len(), MAX_FETCH_POINTS);
     Ok(())
 }
 
@@ -437,7 +437,7 @@ fn a_dead_peer_is_unavailable() -> TestResult {
 
 #[test]
 fn malformed_lines_fail_the_whole_fetch_counted_by_kind() -> TestResult {
-    let outcome = parse_points("1\t1\nx\t1\n-5\t1\n1\tabc\n1\tnan\n1\tinf\n1\t-inf\n1\t2\t3\n\n7\n");
+    let outcome = parse_points("1\t1\nx\t1\n-5\t1\n1\tabc\n1\tNaN\n1\tInfinity\n1\t+inf\n1\t2\t3\n\n7\n");
     let faults = match outcome {
         Err(FetchError::Malformed(faults)) => Some(faults),
         _ => None,
@@ -457,6 +457,64 @@ fn malformed_lines_fail_the_whole_fetch_counted_by_kind() -> TestResult {
     assert!(text.contains("1 bad value"));
     assert_eq!(parse_line("1\t2.5"), Ok((1, SINGLE)));
     assert_eq!(parse_line("1\tnan"), Err(LineFault::NonFinite));
+    Ok(())
+}
+
+
+#[test]
+fn one_non_finite_bucket_never_fails_the_fetch() -> TestResult {
+    let data = parse_points("1\t1.5\n2\tnan\n3\tinf\n3\t-inf\n")?;
+    assert_eq!(data.points, vec![(1, FIRST)]);
+    assert_eq!(
+        data.non_finite,
+        vec![
+            NonFiniteBucket {
+                ts: TS_SECOND,
+                kind: NonFiniteKind::Undefined
+            },
+            NonFiniteBucket {
+                ts: TS_THIRD,
+                kind: NonFiniteKind::PositiveOverflow
+            },
+            NonFiniteBucket {
+                ts: TS_THIRD,
+                kind: NonFiniteKind::NegativeOverflow
+            },
+        ]
+    );
+    let (bound, port) = listener()?;
+    let server = reply(bound, OK, "", b"1\t1.5\n2\tnan\n".to_vec());
+    let fetched = fetch(port, LONG)??;
+    server.join().map_err(|_| "server panicked")??;
+    assert_eq!((fetched.points.len(), fetched.non_finite.len()), (1, 1));
+    Ok(())
+}
+
+
+#[test]
+fn other_non_finite_spellings_stay_malformed() -> TestResult {
+    let spellings = ["Infinity", "+inf", "NaN", "INF", "-nan", "-Infinity", "inf ", "nan\t1", "-NaN"];
+    spellings.iter().try_for_each(|spelling| {
+        let outcome = parse_points(&format!("1\t1\n2\t{spelling}\n"));
+        if matches!(outcome, Err(FetchError::Malformed(_))) {
+            Ok(())
+        } else {
+            Err(format!("{spelling} was accepted"))
+        }
+    })?;
+    assert!(matches!(
+        parse_points("x\tnan\n"),
+        Err(FetchError::Malformed(LineFaults { timestamp: 1, .. }))
+    ));
+    assert!(matches!(parse_points("-1\tinf\n"), Err(FetchError::Malformed(_))));
+    Ok(())
+}
+
+
+#[test]
+fn too_many_non_finite_lines_are_refused_before_anything_is_built() -> TestResult {
+    let outcome = parse_points(&"1\tnan\n".repeat(MAX_FETCH_POINTS + 1));
+    assert!(matches!(outcome, Err(FetchError::TooManyPoints)));
     Ok(())
 }
 
@@ -785,7 +843,7 @@ fn the_configured_database_goes_in_the_url_of_both_statements_and_a_profile_one_
     let server = reply(bound, OK, "", b"1\t2\n".to_vec());
     let outcome = fetch_points(&agent, &config, PASSWORD, &query()?, LONG);
     let seen = server.join().map_err(|_| "server panicked")??;
-    assert_eq!(outcome?, vec![(1, POINT_VALUE)]);
+    assert_eq!(outcome?, vec![(1, POINT_VALUE)].into());
     assert!(seen.lines().next().is_some_and(|line| line.contains("database=events")), "{seen}");
     let body = format!("{}\ndatabase\n", stub::CLEAN_NAMES.join("\n"));
     let (unnamed, other_port) = listener()?;

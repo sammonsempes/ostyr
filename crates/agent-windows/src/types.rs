@@ -41,3 +41,11 @@ pub type InterruptWait = std::pin::Pin<Box<dyn std::future::Future<Output = std:
 
 /// Lists a directory for the winget lookup: entries with their directory flag.
 pub type ListFn = fn(&std::path::Path) -> std::io::Result<Vec<crate::winget_find::Entry>>;
+
+
+/// The size of an open log file.
+pub type LogLengthFn = fn(&std::fs::File) -> std::io::Result<u64>;
+
+
+/// A second handle on an open log file.
+pub type LogCloneFn = fn(&std::fs::File) -> std::io::Result<std::fs::File>;

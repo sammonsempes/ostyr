@@ -11,7 +11,8 @@ use axum::body::Body;
 use axum::Router;
 use core_api::idp_check::{
     await_verdict, read_status, reason_of, run_flight, verify_reply, BoundSession, BoundUser, IdpVerdict, IDP_CHECK_DEADLINE_SECONDS,
-    IDP_JOIN_GRACE_SECONDS, IDP_PRIVILEGED_FRESH_SECONDS, REASON_IDP_CLIENT_REFUSED, REASON_IDP_ENDED, REASON_IDP_UNBOUND, REASON_IDP_UNREACHABLE,
+    IDP_CHECK_LIMITS, IDP_JOIN_GRACE_SECONDS, IDP_PRIVILEGED_FRESH_SECONDS, REASON_IDP_CLIENT_REFUSED, REASON_IDP_ENDED, REASON_IDP_UNBOUND,
+    REASON_IDP_UNREACHABLE,
 };
 use core_api::model::{ApiState, OidcRuntime, Requirement, Rule};
 use core_api::state::{detached_pool, lock_auth};
@@ -170,6 +171,7 @@ struct Zit {
     arrived: Notify,
     gate: Gate,
     seen: Mutex<Vec<(String, String, usize)>>,
+    deadlines: Mutex<Vec<Duration>>,
 }
 
 
@@ -191,6 +193,7 @@ fn new_zit() -> Arc<Zit> {
             changed: Condvar::new(),
         },
         seen: Mutex::new(Vec::new()),
+        deadlines: Mutex::new(Vec::new()),
     })
 }
 
@@ -313,7 +316,10 @@ fn runtime_with(zit: Option<&Arc<Zit>>, fingerprint: &str) -> Result<OidcRuntime
             config: zitadel_config(),
             origin: ISSUER.to_owned(),
             login_prefix: "https://login.example/login/login?authRequest=".to_owned(),
-            http: Box::new(move |request, _limits: CallLimits| stand_in(&login, request)),
+            http: Box::new(move |request, limits: CallLimits| {
+                lock(&login.deadlines).push(limits.deadline);
+                stand_in(&login, request)
+            }),
             token: Box::new(move || {
                 if *lock(&tokens.mode) == Mode::NoToken {
                     Err(ZitadelError::TokenFile)
@@ -978,6 +984,31 @@ async fn logout_revokes_first_and_deletes_the_zitadel_session_without_waiting_fo
         )]
     );
     assert_eq!(delete_failures(&fx), 0);
+    assert_eq!(lock(&zit.deadlines).clone(), [IDP_CHECK_LIMITS.deadline]);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_logout_burst_holds_permits_for_no_longer_than_a_check_deadline() -> TestResult {
+    let zit = new_zit();
+    hold(&zit);
+    let fx = zitadel_fixture(&zit)?;
+    let tokens = (0..usize::from(core_api::idp_check::MAX_IDP_CHECKS))
+        .map(|_| mint(&fx, Some(binding(SESSION, DUE_SECONDS))))
+        .collect::<Result<Vec<_>, _>>()?;
+    for token in &tokens {
+        assert_eq!(
+            call(&fx.router, "POST", "/auth/logout", Some(token)).await?.status().as_u16(),
+            STATUS_NO_CONTENT
+        );
+    }
+    let other = mint(&fx, Some(binding(SESSION, DUE_SECONDS)))?;
+    assert_eq!(status_of(&fx.router, "/auth/me", &other).await?, STATUS_UNAVAILABLE);
+    release(&zit);
+    pool_free(&fx).await?;
+    assert!(!lock(&zit.deadlines).is_empty());
+    assert!(lock(&zit.deadlines).iter().all(|deadline| *deadline == IDP_CHECK_LIMITS.deadline));
     Ok(())
 }
 

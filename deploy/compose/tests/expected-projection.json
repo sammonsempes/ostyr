@@ -178,10 +178,6 @@
       "file": "secrets/playbooks_pg_password",
       "name": "ostyr_playbooks_pg_password"
     },
-    "store_key": {
-      "file": "secrets/store.key",
-      "name": "ostyr_store_key"
-    },
     "zitadel_db": {
       "file": "secrets/zitadel_db.yaml",
       "name": "ostyr_zitadel_db"
@@ -747,10 +743,6 @@
           "target": "/run/secrets/api_tls_cert"
         },
         {
-          "source": "store_key",
-          "target": "/run/secrets/store_key"
-        },
-        {
           "source": "clickhouse_events_password",
           "target": "/run/secrets/clickhouse_events_password"
         },
@@ -1227,6 +1219,78 @@
           "read_only": true,
           "source": "config/zitadel-runtime.yaml",
           "target": "/etc/zitadel/runtime.yaml",
+          "type": "bind"
+        }
+      ]
+    },
+    "zitadeladmin": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/bin/sh",
+        "/etc/ostyr-zitadel-init/admin.sh"
+      ],
+      "entrypoint": null,
+      "image": "ostyr-zitadel-init:local",
+      "networks": {
+        "zitadel_net": {}
+      },
+      "profiles": [
+        "admin"
+      ],
+      "pull_policy": "never",
+      "read_only": true,
+      "secrets": [
+        {
+          "source": "pg_ca",
+          "target": "/run/secrets/pg_ca"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "sysctls": {
+        "net.ipv4.ip_forward": "0"
+      },
+      "tmpfs": [
+        "/tmp:uid=65532,mode=0700"
+      ],
+      "user": "65532:65532",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config/zitadel-admin.sh",
+          "target": "/etc/ostyr-zitadel-init/admin.sh",
+          "type": "bind"
+        },
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "secrets/zitadel-out/admin-key.json",
+          "target": "/run/zitadel-out/admin-key.json",
+          "type": "bind"
+        },
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "secrets/zitadel-settings",
+          "target": "/run/zitadel-settings",
+          "type": "bind"
+        },
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "source": "secrets/admin-work",
+          "target": "/run/admin-work",
           "type": "bind"
         }
       ]

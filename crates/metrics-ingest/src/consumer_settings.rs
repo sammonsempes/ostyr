@@ -1,4 +1,4 @@
-use crate::agent_writer::log_notice;
+use crate::agent_writer::log_notice_on_change;
 use crate::model::Limits;
 use crate::settings::{validate_limits, validated_statement, MetricsSettings, SettingsError};
 use core_audit::tenant::AUDIT_TENANT;
@@ -11,6 +11,7 @@ use serde::Deserialize;
 use siem_ingest::error::SettingsError as IngestSettingsError;
 use siem_ingest::settings::{settings_state, validate_settings, IngestSettings};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, PoisonError};
 use thiserror::Error;
 
@@ -224,13 +225,16 @@ pub fn open_engines(path: PathBuf, file: ConsumerFile, audit: &Arc<SharedAuditFn
         context_for(&path, LIMITS_SECTION),
     )
     .map_err(OpenError::from);
+    let known = AtomicBool::new(file.cmdb_postgres.is_some());
     let cmdb = open_engine(
         first_then_file(file.cmdb_postgres, (path.clone(), file.audit_file), |loaded| loaded.cmdb_postgres),
         cmdb_state,
         vec![Subscriber {
             section: CMDB_SECTION.to_owned(),
             validate: Box::new(|_| Ok(())),
-            apply: Box::new(log_notice),
+            apply: Box::new(move |settings| {
+                log_notice_on_change(&known, settings);
+            }),
         }],
         shared_audit(audit),
         context_for(&path, CMDB_SECTION),

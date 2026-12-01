@@ -167,7 +167,7 @@ fn tenant_param(query: &MetricQuery) -> String {
 
 fn breaching_tenant_a(query: &MetricQuery) -> FetchResult {
     let value = if tenant_param(query) == "a" { BREACH } else { QUIET };
-    Ok(vec![(NOW, value)])
+    Ok(vec![(NOW, value)].into())
 }
 
 
@@ -488,7 +488,7 @@ async fn a_tenant_whose_states_belong_to_another_fails_alone() -> TestResult {
         },
     );
     let live = live_of(&["a", "b"], vec![threshold_rule()]);
-    let report = run_pass(&exec, &|_query: &MetricQuery| Ok(vec![(NOW, BREACH)]), &live, NOW, &mut states).await;
+    let report = run_pass(&exec, &|_query: &MetricQuery| Ok(vec![(NOW, BREACH)].into()), &live, NOW, &mut states).await;
     assert_eq!((report.tenants, report.failed), (TWO, 1));
     assert_eq!(stored_by(&store)?, vec![("b".to_owned(), "metric.disk".to_owned())]);
     Ok(())
@@ -502,7 +502,7 @@ async fn a_store_fault_for_one_tenant_fails_that_tenant_and_the_other_still_stor
     let exec = executor(&store);
     let mut states = TenantStates::new();
     let live = live_of(&["a", "b"], vec![threshold_rule()]);
-    let report = run_pass(&exec, &|_query: &MetricQuery| Ok(vec![(NOW, BREACH)]), &live, NOW, &mut states).await;
+    let report = run_pass(&exec, &|_query: &MetricQuery| Ok(vec![(NOW, BREACH)].into()), &live, NOW, &mut states).await;
     assert_eq!((report.tenants, report.failed), (TWO, 1));
     assert_eq!(stored_by(&store)?, vec![("b".to_owned(), "metric.disk".to_owned())]);
     Ok(())
@@ -519,7 +519,7 @@ async fn a_recovery_fault_is_retried_next_round_and_the_evaluation_still_runs() 
     let rules = RuleFile {
         rules: vec![threshold_rule(), absence_rule()],
     };
-    let fetch = |_query: &MetricQuery| -> FetchResult { Ok(vec![(NOW, BREACH)]) };
+    let fetch = |_query: &MetricQuery| -> FetchResult { Ok(vec![(NOW, BREACH)].into()) };
     let ok = tenant_round(&exec, &fetch, &AtomicBool::new(false), &scope, &rules, NOW, &mut states).await;
     assert!(ok);
     assert!(!states.recovered);
@@ -594,7 +594,7 @@ async fn a_stop_set_inside_a_fetch_ends_the_pass_before_the_next_fetch_and_store
     let fetch = |_query: &MetricQuery| -> FetchResult {
         calls.set(calls.get() + 1);
         live.stop.store(true, Ordering::SeqCst);
-        Ok(vec![(NOW, BREACH)])
+        Ok(vec![(NOW, BREACH)].into())
     };
     let report = run_pass(&exec, &fetch, &live, NOW, &mut states).await;
     assert_eq!(calls.get(), 1);
@@ -615,7 +615,7 @@ async fn a_stop_already_set_runs_no_tenant_and_sends_no_query() -> TestResult {
     let calls = Cell::new(NO_CALLS);
     let fetch = |_query: &MetricQuery| -> FetchResult {
         calls.set(calls.get() + 1);
-        Ok(vec![(NOW, BREACH)])
+        Ok(vec![(NOW, BREACH)].into())
     };
     run_pass(&exec, &fetch, &live, NOW, &mut states).await;
     assert_eq!(calls.get(), NO_CALLS);

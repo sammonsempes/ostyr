@@ -239,3 +239,20 @@ pub struct Flattening {
     pub skipped: usize,
     pub key_bytes: usize,
 }
+
+
+/// The inserts one top-level settle may spend on splitting refused batches, and when the bus was last told the messages are still in work.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SplitBudget {
+    pub inserts: usize,
+    pub last_progress: Option<OffsetDateTime>,
+}
+
+
+/// What one bisected range became: settled, to be halved, or the end of the split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeVerdict {
+    Settled,
+    Halve,
+    Stop,
+}

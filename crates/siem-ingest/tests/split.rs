@@ -1,0 +1,725 @@
+use core_audit::error::AuditError;
+use core_audit::log::{append, genesis_log};
+use core_audit::model::NewEntry;
+use core_config::reload::{reload, ReloadEngine, ReloadOutcome};
+use siem_ingest::batcher::new_batcher;
+use siem_ingest::error::{InsertClass, InsertError};
+use siem_ingest::model::SplitBudget;
+use siem_ingest::model::{AckAction, CycleReport, Delivery, FlushReport, Message, Pipeline, Wiring};
+use siem_ingest::pipeline::{isolate, new_pipeline, poison_text, settle, PARTITION_CHUNK, POISON_REASON, SPLIT_INSERTS};
+use siem_ingest::settings::{open_settings, IngestSettings, LIMIT_MAX_BATCH_MESSAGES};
+use std::collections::BTreeSet;
+use std::error::Error;
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tempfile::{tempdir, TempDir};
+use time::OffsetDateTime;
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    Stored,
+    Parse,
+    Parts,
+    Fail,
+}
+
+
+const START: i64 = 1_800_000_000;
+
+
+const NEVER: usize = usize::MAX;
+
+
+const TENANT_SUBJECT: &str = "events.tenant-a";
+
+
+const SEEDS: u64 = 40;
+
+
+const LCG_MULTIPLIER: u64 = 6_364_136_223_846_793_005;
+
+
+const LCG_INCREMENT: u64 = 1_442_695_040_888_963_407;
+
+
+const LCG_SHIFT: u32 = 33;
+
+
+const ROWS_789: u64 = 789;
+
+
+const BAD_ROW_789: u64 = 500;
+
+
+const MAX_INSERTS_789: usize = 21;
+
+
+const ROWS_1000: u64 = 1000;
+
+
+const ROWS_250: u64 = 250;
+
+
+const ROWS_8: u64 = 8;
+
+
+const BAD_ROW_8: u64 = 6;
+
+
+const STEP_SECONDS: i64 = 3;
+
+
+const LARGE_ROWS: u64 = 5000;
+
+
+const LOG2_LIMIT_PLUS_ONE: u32 = 18;
+
+
+const RETRIES: u32 = 5;
+
+
+const ACK_WAIT_MS: u64 = 20_000;
+
+
+const INSERT_MS: u64 = 2_000;
+
+
+const PROGRESS_EVERY: usize = 3;
+
+
+const HALVED: usize = 2;
+
+
+const HALVED_U64: u64 = 2;
+
+
+const PAIR: usize = 2;
+
+
+const MS_PER_SECOND: i64 = 1000;
+
+
+const HOLD_BYTES: usize = 250;
+
+
+const EVENT_BYTES: usize = 120;
+
+
+const SEED_ROWS: u64 = 33;
+
+
+const SEED_FAIL_CALLS: usize = 2;
+
+
+const BAD_ONE_IN: u64 = 9;
+
+
+const FAIL_CALL_MODULUS: u64 = 10;
+
+
+pub struct State {
+    pub calls: Mutex<Vec<Vec<String>>>,
+    pub call_times: Mutex<Vec<i64>>,
+    pub stored: Mutex<Vec<u64>>,
+    pub acks: Mutex<Vec<(u64, AckAction)>>,
+    pub dead: Mutex<Vec<u64>>,
+    pub progress_times: Mutex<Vec<i64>>,
+    pub progress_fail_at: AtomicUsize,
+    pub progress_calls: AtomicUsize,
+    pub clock: AtomicI64,
+    pub delays: Mutex<Vec<Duration>>,
+}
+
+
+pub struct Rig {
+    pub dir: TempDir,
+    pub path: PathBuf,
+    pub engine: Arc<ReloadEngine<IngestSettings>>,
+    pub pipeline: Pipeline,
+    pub state: Arc<State>,
+}
+
+
+pub fn row_id(text: &str) -> Option<u64> {
+    text.split("row-")
+        .nth(1)
+        .map(|rest| rest.chars().take_while(char::is_ascii_digit).collect::<String>())
+        .and_then(|digits| digits.parse().ok())
+}
+
+
+pub fn payload(id: u64, bad: bool) -> String {
+    let mark = if bad { "BAD" } else { "ok" };
+    format!(r#"{{"@timestamp":"2026-01-01T00:00:00Z","ecs":{{"version":"8.11"}},"event":{{"kind":"event"}},"message":"row-{id}-{mark}"}}"#)
+}
+
+
+pub fn has_bad(texts: &[String]) -> bool {
+    texts.iter().any(|text| text.contains("-BAD"))
+}
+
+
+pub fn parse_when_bad(texts: &[String], _call: usize) -> Verdict {
+    if has_bad(texts) {
+        Verdict::Parse
+    } else {
+        Verdict::Stored
+    }
+}
+
+
+fn lock<Value>(mutex: &Mutex<Value>) -> Result<std::sync::MutexGuard<'_, Value>, Box<dyn Error>> {
+    mutex.lock().map_err(|_| "poisoned".into())
+}
+
+
+pub fn rig<Rule>(yaml: &str, rule: Rule) -> Result<Rig, Box<dyn Error>>
+where
+    Rule: Fn(&[String], usize) -> Verdict + Send + Sync + 'static,
+{
+    let dir = tempdir()?;
+    let path = dir.path().join("ingest.yaml");
+    fs::write(&path, yaml)?;
+    let log = genesis_log(io::sink());
+    let engine = Arc::new(open_settings(
+        path.clone(),
+        Box::new(move |entry: NewEntry| -> Result<_, AuditError> { append(&log, entry) }),
+    )?);
+    let state = Arc::new(State {
+        calls: Mutex::default(),
+        call_times: Mutex::default(),
+        stored: Mutex::default(),
+        acks: Mutex::default(),
+        dead: Mutex::default(),
+        progress_times: Mutex::default(),
+        progress_fail_at: AtomicUsize::new(NEVER),
+        progress_calls: AtomicUsize::new(0),
+        clock: AtomicI64::new(START),
+        delays: Mutex::default(),
+    });
+    let sink_state = Arc::clone(&state);
+    let clock_state = Arc::clone(&state);
+    let sleep_state = Arc::clone(&state);
+    let ack_state = Arc::clone(&state);
+    let dead_state = Arc::clone(&state);
+    let progress_state = Arc::clone(&state);
+    let batcher = new_batcher(
+        Arc::clone(&engine),
+        Box::new(move |_tenant, documents| {
+            let texts: Vec<String> = documents
+                .iter()
+                .map(|document| String::from_utf8_lossy(&document.payload).into_owned())
+                .collect();
+            let index = {
+                let mut calls = sink_state.calls.lock().map_err(|_| "poisoned")?;
+                calls.push(texts.clone());
+                calls.len() - 1
+            };
+            sink_state
+                .call_times
+                .lock()
+                .map_err(|_| "poisoned")?
+                .push(sink_state.clock.load(Ordering::SeqCst));
+            sink_state.clock.fetch_add(STEP_SECONDS, Ordering::SeqCst);
+            match rule(&texts, index) {
+                Verdict::Stored => {
+                    let ids: Vec<u64> = texts.iter().filter_map(|text| row_id(text)).collect();
+                    sink_state.stored.lock().map_err(|_| "poisoned")?.extend(ids);
+                    Ok(())
+                }
+                Verdict::Parse => Err(Box::new(InsertError::Class(InsertClass::ParseError))),
+                Verdict::Parts => Err(Box::new(InsertError::Class(InsertClass::TooManyParts))),
+                Verdict::Fail => Err("sink down".into()),
+            }
+        }),
+        Box::new(move || OffsetDateTime::from_unix_timestamp(clock_state.clock.load(Ordering::SeqCst)).unwrap_or(OffsetDateTime::UNIX_EPOCH)),
+        Box::new(move |delay| {
+            if let Ok(mut delays) = sleep_state.delays.lock() {
+                delays.push(delay);
+            }
+        }),
+    );
+    let wiring = Wiring {
+        fetch: Box::new(|_max| Ok(Vec::new())),
+        ack: Box::new(move |token, action| {
+            ack_state.acks.lock().map_err(|_| "poisoned")?.push((token, action));
+            Ok(())
+        }),
+        dead_letter: Box::new(move |_tenant, bytes, reason| {
+            assert_eq!(reason, POISON_REASON);
+            let id = row_id(&String::from_utf8_lossy(bytes)).ok_or("no id")?;
+            dead_state.dead.lock().map_err(|_| "poisoned")?.push(id);
+            Ok(())
+        }),
+        progress: Arc::new(move || {
+            let call = progress_state.progress_calls.fetch_add(1, Ordering::SeqCst);
+            progress_state
+                .progress_times
+                .lock()
+                .map_err(|_| "poisoned")?
+                .push(progress_state.clock.load(Ordering::SeqCst));
+            if call == progress_state.progress_fail_at.load(Ordering::SeqCst) {
+                Err("bus refused".into())
+            } else {
+                Ok(())
+            }
+        }),
+        pulls: Default::default(),
+    };
+    Ok(Rig {
+        dir,
+        path,
+        engine,
+        pipeline: new_pipeline(batcher, wiring),
+        state,
+    })
+}
+
+
+pub fn yaml(messages: u64, retries: u32, ack_wait_ms: u64, insert_ms: u64) -> String {
+    format!("max_batch_messages: {messages}\nretry_attempts: {retries}\nnats_ack_wait_ms: {ack_wait_ms}\ninsert_timeout_ms: {insert_ms}\n")
+}
+
+
+pub fn plain(messages: u64) -> String {
+    yaml(messages, RETRIES, ACK_WAIT_MS, INSERT_MS)
+}
+
+
+pub fn delivery(id: u64, bad: bool) -> Delivery {
+    Delivery {
+        subject: TENANT_SUBJECT.to_owned(),
+        payload: payload(id, bad).into_bytes(),
+        token: id,
+        message_ids: Vec::new(),
+        stored_nanos: None,
+    }
+}
+
+
+pub fn feed(rig: &mut Rig, rows: &[(u64, bool)]) -> Result<CycleReport, Box<dyn Error>> {
+    let deliveries: Vec<Delivery> = rows.iter().map(|(id, bad)| delivery(*id, *bad)).collect();
+    let mut report = CycleReport::default();
+    deliveries
+        .into_iter()
+        .for_each(|item| siem_ingest::pipeline::accept(&mut rig.pipeline, &IngestSettings::default(), item, &mut report));
+    let aged = siem_ingest::batcher::flush(&mut rig.pipeline.batcher);
+    settle(&mut rig.pipeline, aged, &mut report);
+    Ok(report)
+}
+
+
+pub fn rows(count: u64, bad: &[u64]) -> Vec<(u64, bool)> {
+    (1..=count).map(|id| (id, bad.contains(&id))).collect()
+}
+
+
+pub struct Outcome {
+    pub acked: BTreeSet<u64>,
+    pub naked: BTreeSet<u64>,
+    pub stored: Vec<u64>,
+    pub dead: Vec<u64>,
+    pub calls: usize,
+}
+
+
+pub fn outcome(rig: &Rig) -> Result<Outcome, Box<dyn Error>> {
+    let acks = lock(&rig.state.acks)?.clone();
+    let of = |wanted: AckAction| {
+        acks.iter()
+            .filter(|(_, action)| *action == wanted)
+            .map(|(token, _)| *token)
+            .collect::<BTreeSet<u64>>()
+    };
+    Ok(Outcome {
+        acked: of(AckAction::Ack),
+        naked: of(AckAction::Nak),
+        stored: lock(&rig.state.stored)?.clone(),
+        dead: lock(&rig.state.dead)?.clone(),
+        calls: lock(&rig.state.calls)?.len(),
+    })
+}
+
+
+pub fn once(values: &[u64]) -> bool {
+    values.iter().collect::<BTreeSet<_>>().len() == values.len()
+}
+
+
+#[test]
+fn one_bad_row_among_789_settles_in_log_inserts() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig(&plain(ROWS_789), parse_when_bad)?;
+    let report = feed(&mut rig, &rows(ROWS_789, &[BAD_ROW_789]))?;
+    let seen = outcome(&rig)?;
+    assert!(seen.calls <= MAX_INSERTS_789, "{} sink calls", seen.calls);
+    assert_eq!(seen.stored.len(), ROWS_789 as usize - 1);
+    assert!(once(&seen.stored));
+    assert_eq!(seen.dead, [BAD_ROW_789]);
+    assert_eq!(report.dead_lettered, 1);
+    assert_eq!(report.redelivered, 0);
+    assert_eq!(seen.acked.len(), ROWS_789 as usize);
+    assert!(seen.naked.is_empty());
+    assert!(rig.pipeline.pending.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn parse_error_batch_is_not_retried() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig(&plain(HALVED as u64), parse_when_bad)?;
+    feed(&mut rig, &rows(HALVED as u64, &[1]))?;
+    let seen = outcome(&rig)?;
+    assert_eq!(seen.calls, 1 + HALVED);
+    assert!(lock(&rig.state.delays)?.is_empty());
+    assert_eq!(seen.dead, [1]);
+    assert_eq!(seen.stored, [HALVED as u64]);
+    Ok(())
+}
+
+
+#[test]
+fn any_other_refusal_of_the_first_insert_keeps_its_retries() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig(&plain(HALVED as u64), |_texts, _call| Verdict::Fail)?;
+    let report = feed(&mut rig, &rows(HALVED as u64, &[]))?;
+    assert_eq!(outcome(&rig)?.calls, RETRIES as usize);
+    assert_eq!(lock(&rig.state.delays)?.len(), RETRIES as usize - 1);
+    assert_eq!(report.redelivered, HALVED);
+    Ok(())
+}
+
+
+#[test]
+fn split_inserts_are_single_attempt() -> Result<(), Box<dyn Error>> {
+    let rule = |texts: &[String], call: usize| match (call, texts.len()) {
+        (0, _) => Verdict::Parse,
+        _ => Verdict::Fail,
+    };
+    let mut rig = rig(&plain(ROWS_8 / HALVED_U64), rule)?;
+    let report = feed(&mut rig, &rows(ROWS_8 / HALVED_U64, &[1]))?;
+    let seen = outcome(&rig)?;
+    assert_eq!(seen.calls, HALVED);
+    assert!(lock(&rig.state.delays)?.is_empty());
+    assert_eq!(report.redelivered, ROWS_8 as usize / HALVED);
+    assert_eq!(report.dead_lettered, 0);
+    assert!(seen.acked.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn all_bad_batch_stops_at_split_inserts_and_hands_back_the_rest() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig(&plain(ROWS_1000), parse_when_bad)?;
+    let all: Vec<u64> = (1..=ROWS_1000).collect();
+    let report = feed(&mut rig, &rows(ROWS_1000, &all))?;
+    let seen = outcome(&rig)?;
+    assert_eq!(seen.calls, 1 + SPLIT_INSERTS);
+    assert_eq!(seen.dead.len() + seen.naked.len(), ROWS_1000 as usize);
+    assert!(!seen.dead.is_empty());
+    assert!(seen.stored.is_empty());
+    assert_eq!(seen.acked.len(), seen.dead.len());
+    assert_eq!(report.dead_lettered, seen.dead.len());
+    assert!(seen.acked.is_disjoint(&seen.naked));
+    assert!(rig.pipeline.pending.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn split_cap_reaches_a_leaf_at_the_largest_batch() -> Result<(), Box<dyn Error>> {
+    let depth = usize::BITS - (LIMIT_MAX_BATCH_MESSAGES - 1).leading_zeros() + 1;
+    assert_eq!(depth, LOG2_LIMIT_PLUS_ONE);
+    assert!(SPLIT_INSERTS >= depth as usize);
+    let mut rig = rig(&plain(LARGE_ROWS), parse_when_bad)?;
+    let report = feed(&mut rig, &rows(LARGE_ROWS, &[1]))?;
+    let seen = outcome(&rig)?;
+    assert_eq!(seen.dead, [1]);
+    assert_eq!(report.redelivered, 0);
+    assert!(seen.calls <= 1 + SPLIT_INSERTS);
+    assert!(once(&seen.stored));
+    Ok(())
+}
+
+
+#[test]
+fn progress_is_sent_exactly_when_due() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig(&plain(ROWS_789), parse_when_bad)?;
+    feed(&mut rig, &rows(ROWS_789, &[BAD_ROW_789]))?;
+    let inserts = outcome(&rig)?.calls - 1;
+    let progress = lock(&rig.state.progress_times)?.clone();
+    let interval = (ACK_WAIT_MS / HALVED_U64 - INSERT_MS) as i64 / MS_PER_SECOND;
+    assert_eq!(progress.len(), inserts.div_ceil(PROGRESS_EVERY));
+    assert_eq!(progress.first(), Some(&(START + STEP_SECONDS)));
+    assert!(progress
+        .windows(PAIR)
+        .all(|pair| pair.iter().skip(1).all(|later| *later - pair.first().copied().unwrap_or(0) >= interval)));
+    let times = lock(&rig.state.call_times)?.clone();
+    let since_progress = times.iter().skip(1).all(|at| {
+        progress
+            .iter()
+            .filter(|sent| **sent <= *at)
+            .max()
+            .is_some_and(|last| *at - *last < interval + STEP_SECONDS)
+    });
+    assert!(since_progress);
+    Ok(())
+}
+
+
+#[test]
+fn progress_before_every_insert_when_the_interval_is_zero() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig(&yaml(ROWS_8, RETRIES, ACK_WAIT_MS, ACK_WAIT_MS), parse_when_bad)?;
+    feed(&mut rig, &rows(ROWS_8, &[BAD_ROW_8]))?;
+    let inserts = outcome(&rig)?.calls - 1;
+    assert_eq!(lock(&rig.state.progress_times)?.len(), inserts);
+    Ok(())
+}
+
+
+#[test]
+fn failed_progress_ends_the_split() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig(&yaml(ROWS_8, RETRIES, ACK_WAIT_MS, ACK_WAIT_MS), parse_when_bad)?;
+    rig.state.progress_fail_at.store(HALVED, Ordering::SeqCst);
+    let report = feed(&mut rig, &rows(ROWS_8, &[BAD_ROW_8]))?;
+    let seen = outcome(&rig)?;
+    assert_eq!(seen.calls, 1 + HALVED);
+    assert_eq!(rig.state.progress_calls.load(Ordering::SeqCst), HALVED + 1);
+    assert_eq!(report.dead_lettered, 0);
+    assert_eq!(seen.acked.len() + seen.naked.len(), ROWS_8 as usize);
+    assert!(seen.acked.is_disjoint(&seen.naked));
+    assert!(seen.stored.iter().all(|id| seen.acked.contains(id)));
+    assert!(!seen.naked.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_progress_refused_at_the_start_runs_no_split_insert() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig(&plain(ROWS_8), parse_when_bad)?;
+    rig.state.progress_fail_at.store(0, Ordering::SeqCst);
+    let report = feed(&mut rig, &rows(ROWS_8, &[BAD_ROW_8]))?;
+    let seen = outcome(&rig)?;
+    assert_eq!(seen.calls, 1);
+    assert_eq!(report.redelivered, ROWS_8 as usize);
+    assert!(seen.acked.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn split_back_pressure_hands_back_and_dead_letters_nothing() -> Result<(), Box<dyn Error>> {
+    let rule = |texts: &[String], _call: usize| {
+        if has_bad(texts) {
+            Verdict::Parse
+        } else if texts.len() == ROWS_8 as usize / HALVED {
+            Verdict::Parts
+        } else {
+            Verdict::Stored
+        }
+    };
+    let mut rig = rig(&plain(ROWS_8), rule)?;
+    let report = feed(&mut rig, &rows(ROWS_8, &[BAD_ROW_8]))?;
+    let seen = outcome(&rig)?;
+    assert_eq!(seen.calls, HALVED);
+    assert_eq!(report.dead_lettered, 0);
+    assert_eq!(report.redelivered, ROWS_8 as usize);
+    assert!(seen.acked.is_empty());
+    assert!(seen.stored.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_timeout_in_the_split_hands_back_and_dead_letters_nothing() -> Result<(), Box<dyn Error>> {
+    let rule = |texts: &[String], call: usize| match call {
+        0 => Verdict::Parse,
+        _ if has_bad(texts) => Verdict::Fail,
+        _ => Verdict::Stored,
+    };
+    let mut rig = rig(&plain(ROWS_8), rule)?;
+    let report = feed(&mut rig, &rows(ROWS_8, &[BAD_ROW_8]))?;
+    let seen = outcome(&rig)?;
+    assert_eq!(report.dead_lettered, 0);
+    assert_eq!(seen.acked.len(), ROWS_8 as usize / HALVED);
+    assert_eq!(seen.naked.len(), ROWS_8 as usize / HALVED);
+    assert!(seen.stored.iter().all(|id| seen.acked.contains(id)));
+    Ok(())
+}
+
+
+#[test]
+fn split_too_many_parts_on_a_large_range_halves() -> Result<(), Box<dyn Error>> {
+    let rule = |texts: &[String], call: usize| {
+        if call == 0 {
+            Verdict::Parse
+        } else if texts.len() > PARTITION_CHUNK {
+            Verdict::Parts
+        } else if has_bad(texts) {
+            Verdict::Parse
+        } else {
+            Verdict::Stored
+        }
+    };
+    let mut rig = rig(&plain(ROWS_250), rule)?;
+    let report = feed(&mut rig, &rows(ROWS_250, &[ROWS_250 - 1]))?;
+    let seen = outcome(&rig)?;
+    assert_eq!(seen.dead, [ROWS_250 - 1]);
+    assert_eq!(report.redelivered, 0);
+    assert_eq!(seen.stored.len(), ROWS_250 as usize - 1);
+    assert!(once(&seen.stored));
+    Ok(())
+}
+
+
+#[test]
+fn chunked_batch_shares_one_split_budget() -> Result<(), Box<dyn Error>> {
+    let rule = |texts: &[String], _call: usize| {
+        if texts.len() > PARTITION_CHUNK {
+            Verdict::Parts
+        } else if has_bad(texts) {
+            Verdict::Parse
+        } else {
+            Verdict::Stored
+        }
+    };
+    let mut rig = rig(&plain(ROWS_250), rule)?;
+    let all: Vec<u64> = (1..=ROWS_250).collect();
+    let report = feed(&mut rig, &rows(ROWS_250, &all))?;
+    let seen = outcome(&rig)?;
+    let chunks = ROWS_250 as usize / PARTITION_CHUNK + 1;
+    assert_eq!(seen.calls, RETRIES as usize + chunks + SPLIT_INSERTS);
+    assert_eq!(seen.dead.len() + seen.naked.len(), ROWS_250 as usize);
+    assert_eq!(report.dead_lettered, seen.dead.len());
+    Ok(())
+}
+
+
+#[test]
+fn every_row_inserted_at_most_once_and_acked_iff_inserted() -> Result<(), Box<dyn Error>> {
+    (0..SEEDS).try_for_each(|seed| -> Result<(), Box<dyn Error>> {
+        let mut state = seed.wrapping_mul(LCG_MULTIPLIER).wrapping_add(LCG_INCREMENT);
+        let mut next = move || {
+            state = state.wrapping_mul(LCG_MULTIPLIER).wrapping_add(LCG_INCREMENT);
+            state >> LCG_SHIFT
+        };
+        let count = SEED_ROWS + next() % SEED_ROWS;
+        let bad: Vec<u64> = (1..=count).filter(|_| next() % BAD_ONE_IN == 0).collect();
+        let failing = (next() % FAIL_CALL_MODULUS) as usize;
+        let rule = move |texts: &[String], call: usize| {
+            if call == failing + SEED_FAIL_CALLS {
+                Verdict::Fail
+            } else if has_bad(texts) {
+                Verdict::Parse
+            } else {
+                Verdict::Stored
+            }
+        };
+        let mut rig = rig(&plain(count), rule)?;
+        feed(&mut rig, &rows(count, &bad))?;
+        let seen = outcome(&rig)?;
+        let every: BTreeSet<u64> = (1..=count).collect();
+        assert!(once(&seen.stored), "seed {seed}");
+        assert!(once(&seen.dead), "seed {seed}");
+        assert!(seen.stored.iter().all(|id| seen.acked.contains(id)), "seed {seed}");
+        assert!(seen.dead.iter().all(|id| seen.acked.contains(id)), "seed {seed}");
+        assert!(
+            seen.acked.iter().all(|id| seen.stored.contains(id) || seen.dead.contains(id)),
+            "seed {seed}"
+        );
+        assert!(
+            seen.naked.iter().all(|id| !seen.stored.contains(id) && !seen.dead.contains(id)),
+            "seed {seed}"
+        );
+        assert!(seen.acked.is_disjoint(&seen.naked), "seed {seed}");
+        assert_eq!(seen.acked.union(&seen.naked).copied().collect::<BTreeSet<u64>>(), every, "seed {seed}");
+        assert!(seen.dead.iter().all(|id| bad.contains(id)), "seed {seed}");
+        Ok(())
+    })
+}
+
+
+#[test]
+fn split_keeps_one_settings_snapshot() -> Result<(), Box<dyn Error>> {
+    let slot: Arc<OnceLock<(PathBuf, Arc<ReloadEngine<IngestSettings>>)>> = Arc::default();
+    let hook = Arc::clone(&slot);
+    let applied = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&applied);
+    let rule = move |texts: &[String], call: usize| {
+        if let (1, Some((path, engine))) = (call, hook.get()) {
+            let tiny = format!("{}max_message_bytes: 90\n", plain(ROWS_8));
+            if fs::write(path, tiny).is_ok() && matches!(reload(engine), ReloadOutcome::Applied { .. }) {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        parse_when_bad(texts, call)
+    };
+    let mut rig = rig(&plain(ROWS_8), rule)?;
+    slot.set((rig.path.clone(), Arc::clone(&rig.engine))).map_err(|_| "slot taken")?;
+    feed(&mut rig, &rows(ROWS_8, &[BAD_ROW_8]))?;
+    let seen = outcome(&rig)?;
+    assert_eq!(applied.load(Ordering::SeqCst), 1);
+    assert_eq!(seen.stored.len(), ROWS_8 as usize - 1);
+    assert_eq!(seen.dead, [BAD_ROW_8]);
+    assert!(seen.naked.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_re_pushed_row_the_batcher_refuses_is_handed_back() -> Result<(), Box<dyn Error>> {
+    let tight = format!("max_message_bytes: {EVENT_BYTES}\nmax_batch_bytes: {HOLD_BYTES}\nmax_buffered_bytes: {HOLD_BYTES}\n");
+    let mut rig = rig(&tight, parse_when_bad)?;
+    let message = |token: u64| Message {
+        tenant: "tenant-a".to_owned(),
+        payload: payload(token, false).into_bytes(),
+        token,
+    };
+    let tokens: Vec<u64> = (1..=ROWS_8 - HALVED_U64).collect();
+    tokens.iter().for_each(|token| {
+        rig.pipeline.pending.insert(*token, message(*token));
+    });
+    let mut report = CycleReport::default();
+    let mut budget = SplitBudget::default();
+    isolate(&mut rig.pipeline, &tokens, &mut budget, &mut report);
+    assert_eq!(budget.inserts, HALVED);
+    assert!(rig.pipeline.pending.is_empty());
+    assert_eq!(report.acknowledged + report.redelivered, tokens.len());
+    assert!(report.redelivered > 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_flush_report_that_names_the_poison_text_is_split() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig(&plain(ROWS_8), parse_when_bad)?;
+    let tokens: Vec<u64> = (1..=HALVED as u64).collect();
+    tokens.iter().for_each(|token| {
+        rig.pipeline.pending.insert(
+            *token,
+            Message {
+                tenant: "tenant-a".to_owned(),
+                payload: payload(*token, *token == 1).into_bytes(),
+                token: *token,
+            },
+        );
+    });
+    let flushed = FlushReport {
+        tenant: "tenant-a".to_owned(),
+        acknowledge: Vec::new(),
+        unacknowledged: tokens,
+        dead_letters: Vec::new(),
+        delivered: 0,
+        skipped: 0,
+        sink_error: Some(poison_text()),
+    };
+    let mut report = CycleReport::default();
+    settle(&mut rig.pipeline, flushed, &mut report);
+    let seen = outcome(&rig)?;
+    assert_eq!(seen.dead, [1]);
+    assert_eq!(seen.stored, [HALVED as u64]);
+    Ok(())
+}

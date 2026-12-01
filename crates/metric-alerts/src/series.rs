@@ -1,6 +1,7 @@
 use crate::fetch::{
-    agent_for, check_profile, left_of, parse_line, read_key, send_statement, validate_fetch_settings, FetchError, FetchSettings, FORMAT_SUFFIX,
+    agent_for, check_profile, left_of, parse_bucket, read_key, send_statement, validate_fetch_settings, FetchError, FetchSettings, FORMAT_SUFFIX,
 };
+pub use crate::fetch::{NonFiniteBucket, NonFiniteKind, SeriesData};
 use crate::query::{label_clauses, time_column, MetricQuery};
 use crate::rules::MAX_LABELS;
 use crate::types::{ElapsedFn, Point};
@@ -383,63 +384,9 @@ pub fn failure_of(code: Option<u32>, class: InsertClass) -> SeriesError {
 }
 
 
-/// Why a bucket has no finite value: the aggregate overflowed upwards or downwards, or is not a number.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NonFiniteKind {
-    PositiveOverflow,
-    NegativeOverflow,
-    Undefined,
-}
-
-
-/// A bucket whose aggregate is not finite: named, never read as zero.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NonFiniteBucket {
-    pub ts: u64,
-    pub kind: NonFiniteKind,
-}
-
-
-/// What one read returns: the finite buckets and the named non-finite ones.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct SeriesData {
-    pub points: Vec<Point>,
-    pub non_finite: Vec<NonFiniteBucket>,
-}
-
-
-/// ClickHouse's exact TSV tokens for a non-finite Float64, measured live (T992B2, ClickHouse 26.8: `inf`, `-inf`, `nan`; `-nan` never printed).
-pub const TOKEN_POSITIVE_OVERFLOW: &str = "inf";
-
-
-pub const TOKEN_NEGATIVE_OVERFLOW: &str = "-inf";
-
-
-pub const TOKEN_UNDEFINED: &str = "nan";
-
-
-pub fn non_finite_kind(token: &str) -> Option<NonFiniteKind> {
-    match token {
-        TOKEN_POSITIVE_OVERFLOW => Some(NonFiniteKind::PositiveOverflow),
-        TOKEN_NEGATIVE_OVERFLOW => Some(NonFiniteKind::NegativeOverflow),
-        TOKEN_UNDEFINED => Some(NonFiniteKind::Undefined),
-        _ => None,
-    }
-}
-
-
 /// One line: a finite point, or a bucket whose value is exactly a non-finite token; anything else is malformed.
 pub fn bucket_of_line(line: &str) -> Result<Result<Point, NonFiniteBucket>, SeriesError> {
-    match line
-        .split_once('\t')
-        .and_then(|(timestamp, value)| non_finite_kind(value).map(|kind| (timestamp, kind)))
-    {
-        Some((timestamp, kind)) => timestamp
-            .parse::<u64>()
-            .map(|ts| Err(NonFiniteBucket { ts, kind }))
-            .map_err(|_fault| SeriesError::Malformed),
-        None => parse_line(line).map(Ok).map_err(|_fault| SeriesError::Malformed),
-    }
+    parse_bucket(line).map_err(|_fault| SeriesError::Malformed)
 }
 
 

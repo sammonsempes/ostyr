@@ -1,7 +1,7 @@
-use crate::batcher::{backoff_delay, flush, push, tick};
+use crate::batcher::{backoff_delay, flush, flush_with, push, stage, tick};
 use crate::dead::{class_of_reason, log_dead_groups, log_summary, record_dead_letter, summary_due};
 use crate::error::{InsertClass, InsertError, PipelineError, PushError};
-use crate::model::{AckAction, Batcher, CycleReport, Delivery, FlushReport, LoopReport, Message, Pipeline, Wiring};
+use crate::model::{AckAction, Batcher, CycleReport, Delivery, FlushReport, LoopReport, Message, Pipeline, RangeVerdict, SplitBudget, Wiring};
 use crate::parse::truncate_reason;
 use crate::settings::IngestSettings;
 use crate::tenant::{tenant_from_subject, EVENTS_SUBJECT_PREFIX};
@@ -9,6 +9,7 @@ use crate::types::{AckToken, StopFn};
 use core_config::reload::current_config;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tracing::{debug, info, warn};
 
 
@@ -16,6 +17,16 @@ pub const MAX_LOOP_CYCLES: u64 = 100_000;
 
 
 pub const PARTITION_CHUNK: usize = 100;
+
+
+/// Inserts one `settle` may spend bisecting; a leaf is at most 18 inserts deep at `LIMIT_MAX_BATCH_MESSAGES`, so every pass settles a row.
+pub const SPLIT_INSERTS: usize = 64;
+
+
+const HALVES: usize = 2;
+
+
+const HALVES_U64: u64 = 2;
 
 
 pub const POISON_REASON: &str = "ClickHouse refused the rows of this batch as unparsable";
@@ -94,24 +105,112 @@ pub fn settle_flat(pipeline: &mut Pipeline, flushed: FlushReport, report: &mut C
 }
 
 
-/// Retries each message of a batch ClickHouse found unparsable on its own: the valid rows land, only the malformed ones are dead-lettered.
-pub fn isolate(pipeline: &mut Pipeline, tokens: &[AckToken], report: &mut CycleReport) {
-    for token in tokens {
+/// Tells the bus the held messages are still in work when the interval has passed since the last progress; false once the bus refused it.
+pub fn keep_alive(pipeline: &Pipeline, budget: &mut SplitBudget, interval: Duration) -> bool {
+    let now = (pipeline.batcher.clock)();
+    let due = budget.last_progress.is_none_or(|last| (now - last).abs() >= interval);
+    if due {
+        match (pipeline.wiring.progress)() {
+            Ok(()) => {
+                budget.last_progress = Some(now);
+                true
+            }
+            Err(error) => {
+                let reason = truncate_reason(&error.to_string());
+                warn!(error = %reason, "the bus refused an in-progress acknowledgement, the split ends");
+                false
+            }
+        }
+    } else {
+        true
+    }
+}
+
+
+/// How long the held messages may go without a progress acknowledgement: half the ack wait, less one insert's deadline.
+pub fn progress_interval(settings: &IngestSettings) -> Duration {
+    Duration::from_millis((settings.nats_ack_wait_ms / HALVES_U64).saturating_sub(settings.insert_timeout_ms))
+}
+
+
+/// What a range's flush decides: a ParseError (or a 252 over `PARTITION_CHUNK` messages) on several rows halves it, any other refusal ends the split.
+pub fn range_verdict(flushed: &FlushReport) -> RangeVerdict {
+    let sent = flushed.unacknowledged.len();
+    match flushed.sink_error.as_deref() {
+        None => RangeVerdict::Settled,
+        Some(text) if text == poison_text() => {
+            if sent > 1 {
+                RangeVerdict::Halve
+            } else {
+                RangeVerdict::Settled
+            }
+        }
+        Some(text) if text == too_many_parts_text() && sent > PARTITION_CHUNK => RangeVerdict::Halve,
+        Some(_) => RangeVerdict::Stop,
+    }
+}
+
+
+/// Sends one range as a single-attempt batch and settles it; a halved range keeps only its dead letters and skipped rows settled.
+pub fn run_range(pipeline: &mut Pipeline, tokens: &[AckToken], single: &IngestSettings, report: &mut CycleReport) -> RangeVerdict {
+    tokens.iter().for_each(|token| {
         let held = pipeline.pending.get(token).cloned();
         held.into_iter().for_each(|message| {
-            let early = match push(&mut pipeline.batcher, &message) {
-                Ok(flushed) => flushed,
-                Err(refusal) => {
-                    warn!(%refusal, token = *token, "an isolated message was refused by the batcher, left for redelivery");
-                    pipeline.pending.remove(token);
-                    answer(pipeline, *token, AckAction::Nak, report);
-                    None
+            if let Err(refusal) = stage(&mut pipeline.batcher, single, &message) {
+                warn!(%refusal, token = *token, "a split message was refused by the batcher, left for redelivery");
+                hand_back(pipeline, *token, report);
+            }
+        });
+    });
+    let flushed = flush_with(&mut pipeline.batcher, single);
+    let verdict = range_verdict(&flushed);
+    let settled = if verdict == RangeVerdict::Halve { apart(flushed).0 } else { flushed };
+    settle_flat(pipeline, settled, report);
+    verdict
+}
+
+
+/// Bisects a batch ClickHouse found unparsable, halves first: single-attempt inserts, at most `SPLIT_INSERTS` per `settle`, the rest handed back.
+pub fn isolate(pipeline: &mut Pipeline, tokens: &[AckToken], budget: &mut SplitBudget, report: &mut CycleReport) {
+    let settings = current_config(&pipeline.batcher.settings);
+    let single = IngestSettings {
+        retry_attempts: 1,
+        ..IngestSettings::clone(&settings)
+    };
+    let interval = progress_interval(&settings);
+    let mut left = tokens.to_vec();
+    let right = left.split_off(left.len() / HALVES);
+    let mut stack: Vec<Vec<AckToken>> = vec![right, left];
+    let mut alive = true;
+    while alive && !stack.is_empty() && budget.inserts < SPLIT_INSERTS {
+        alive = keep_alive(pipeline, budget, interval);
+        let next = if alive { stack.pop() } else { None };
+        next.into_iter().for_each(|mut range| {
+            budget.inserts += 1;
+            match run_range(pipeline, &range, &single, report) {
+                RangeVerdict::Halve => {
+                    let upper = range.split_off(range.len() / HALVES);
+                    stack.push(upper);
+                    stack.push(range);
                 }
-            };
-            let last = flush(&mut pipeline.batcher);
-            early.into_iter().chain(Some(last)).for_each(|done| settle_flat(pipeline, done, report));
+                RangeVerdict::Settled => {}
+                RangeVerdict::Stop => alive = false,
+            }
         });
     }
+    stack.iter().flatten().for_each(|token| hand_back(pipeline, *token, report));
+}
+
+
+/// A report without its refused tokens and error, and those tokens.
+pub fn apart(flushed: FlushReport) -> (FlushReport, Vec<AckToken>) {
+    let tokens = flushed.unacknowledged.clone();
+    let rest = FlushReport {
+        unacknowledged: Vec::new(),
+        sink_error: None,
+        ..flushed
+    };
+    (rest, tokens)
 }
 
 
@@ -129,19 +228,19 @@ pub fn hand_back(pipeline: &mut Pipeline, token: AckToken, report: &mut CycleRep
 
 
 /// A report of a chunk send: a TOO_MANY_PARTS one is back-pressure (handed back, never split), any other goes through the parse split.
-pub fn settle_chunk_report(pipeline: &mut Pipeline, flushed: FlushReport, report: &mut CycleReport) -> bool {
+pub fn settle_chunk_report(pipeline: &mut Pipeline, flushed: FlushReport, budget: &mut SplitBudget, report: &mut CycleReport) -> bool {
     let pressed = flushed.sink_error.as_deref() == Some(too_many_parts_text().as_str());
     if pressed {
         settle_flat(pipeline, flushed, report);
     } else {
-        settle_parse(pipeline, flushed, report);
+        settle_parse(pipeline, flushed, budget, report);
     }
     pressed
 }
 
 
 /// Sends at most `PARTITION_CHUNK` messages as batches; once ClickHouse answers 252 the rest of the chunk is handed back unsent.
-pub fn send_chunk(pipeline: &mut Pipeline, chunk: &[AckToken], report: &mut CycleReport) -> bool {
+pub fn send_chunk(pipeline: &mut Pipeline, chunk: &[AckToken], budget: &mut SplitBudget, report: &mut CycleReport) -> bool {
     let mut pressed = false;
     for token in chunk {
         let held = pipeline.pending.get(token).cloned();
@@ -157,60 +256,49 @@ pub fn send_chunk(pipeline: &mut Pipeline, chunk: &[AckToken], report: &mut Cycl
                         None
                     }
                 };
-                pressed = early.is_some_and(|done| settle_chunk_report(pipeline, done, report));
+                pressed = early.is_some_and(|done| settle_chunk_report(pipeline, done, budget, report));
             }
         });
     }
     let last = flush(&mut pipeline.batcher);
-    settle_chunk_report(pipeline, last, report) || pressed
+    settle_chunk_report(pipeline, last, budget, report) || pressed
 }
 
 
 /// A batch over `PARTITION_CHUNK` messages that got 252 is re-sent in consecutive chunks; a 252 on a chunk hands back everything still unsent.
-pub fn resend_chunks(pipeline: &mut Pipeline, tokens: &[AckToken], report: &mut CycleReport) {
+pub fn resend_chunks(pipeline: &mut Pipeline, tokens: &[AckToken], budget: &mut SplitBudget, report: &mut CycleReport) {
     let mut pressed = false;
     for chunk in tokens.chunks(PARTITION_CHUNK) {
         if pressed {
             chunk.iter().for_each(|token| hand_back(pipeline, *token, report));
         } else {
-            pressed = send_chunk(pipeline, chunk, report);
+            pressed = send_chunk(pipeline, chunk, budget, report);
         }
     }
 }
 
 
-/// A batch refused as unparsable is split into one-message batches; any other flush is acted on as it is.
-pub fn settle_parse(pipeline: &mut Pipeline, flushed: FlushReport, report: &mut CycleReport) {
+/// A batch refused as unparsable is bisected; any other flush is acted on as it is.
+pub fn settle_parse(pipeline: &mut Pipeline, flushed: FlushReport, budget: &mut SplitBudget, report: &mut CycleReport) {
     let split = flushed.sink_error.as_deref() == Some(poison_text().as_str()) && flushed.unacknowledged.len() > 1;
-    let isolated: Vec<AckToken> = if split { flushed.unacknowledged.clone() } else { Vec::new() };
-    let rest = if split {
-        FlushReport {
-            unacknowledged: Vec::new(),
-            sink_error: None,
-            ..flushed
-        }
-    } else {
-        flushed
-    };
+    let (rest, tokens) = if split { apart(flushed) } else { (flushed, Vec::new()) };
     settle_flat(pipeline, rest, report);
-    isolate(pipeline, &isolated, report);
+    if split {
+        isolate(pipeline, &tokens, budget, report);
+    }
 }
 
 
 /// A TOO_MANY_PARTS batch of more than `PARTITION_CHUNK` messages is re-sent in chunks; one that is not larger is handed back whole.
 pub fn settle(pipeline: &mut Pipeline, flushed: FlushReport, report: &mut CycleReport) {
     let chunked = flushed.sink_error.as_deref() == Some(too_many_parts_text().as_str()) && flushed.unacknowledged.len() > PARTITION_CHUNK;
+    let mut budget = SplitBudget::default();
     if chunked {
-        let tokens = flushed.unacknowledged.clone();
-        let rest = FlushReport {
-            unacknowledged: Vec::new(),
-            sink_error: None,
-            ..flushed
-        };
+        let (rest, tokens) = apart(flushed);
         settle_flat(pipeline, rest, report);
-        resend_chunks(pipeline, &tokens, report);
+        resend_chunks(pipeline, &tokens, &mut budget, report);
     } else {
-        settle_parse(pipeline, flushed, report);
+        settle_parse(pipeline, flushed, &mut budget, report);
     }
 }
 

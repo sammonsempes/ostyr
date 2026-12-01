@@ -659,3 +659,50 @@ fn a_state_handle_that_is_not_a_directory_gives_no_canary() -> TestResult {
     assert_eq!(open_canary(&state, &plain), None);
     Ok(())
 }
+
+
+fn published_round(
+    state: CanaryState,
+    env: &CanaryEnv,
+    now: u64,
+    seen: bool,
+    states: &std::sync::mpsc::Sender<FileHealth>,
+) -> Result<CanaryState, Box<dyn std::error::Error>> {
+    let (started, _, _) = canary_drain(state, env, &own(), now, &quiet());
+    let pid = pid_of(&started)?;
+    let published = publish_transition(started, states);
+    let waiting = (1..FILE_CANARY_DRAINS).fold(published, |current, _| {
+        publish_transition(canary_drain(current, env, &own(), now, &quiet()).0, states)
+    });
+    let last = if seen { drain(vec![record(pid, INODE)], report()) } else { quiet() };
+    let (settled, _, _) = canary_drain(waiting, env, &own(), now, &last);
+    Ok(publish_transition(settled, states))
+}
+
+
+fn two_rounds_publish_once(env: &CanaryEnv, seen: bool, expected: FileState) -> TestResult {
+    let (sender, receiver) = channel();
+    let first = published_round(CanaryState::default(), env, 0, seen, &sender)?;
+    assert_eq!(health_of(&first)?.state, expected);
+    let second = published_round(first, env, FILE_CANARY_SECONDS, seen, &sender)?;
+    assert_eq!(health_of(&second)?.state, expected);
+    assert_eq!(second.next_round, FILE_CANARY_SECONDS + FILE_CANARY_SECONDS);
+    drop(sender);
+    let messages: Vec<FileHealth> = receiver.try_iter().collect();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    Ok(())
+}
+
+
+#[test]
+fn two_stalled_rounds_publish_the_same_verdict_once() -> TestResult {
+    let _log = scoped_logging();
+    two_rounds_publish_once(&environment(spawn_exited_true), false, FileState::Stalled)
+}
+
+
+#[test]
+fn two_attached_rounds_publish_the_same_verdict_once() -> TestResult {
+    let _log = scoped_logging();
+    two_rounds_publish_once(&environment(spawn_exited_true), true, FileState::Attached)
+}

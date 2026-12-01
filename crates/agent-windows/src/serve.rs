@@ -1,5 +1,6 @@
 //! The `ostyr-agent-windows` service: rounds over the settings file until the interrupt wait resolves; logs on stderr.
 
+use crate::agent_log::log_paths;
 use crate::cursor::{cursor_path, cursor_temporary_path};
 use crate::model::{
     PollEnv, RunRequest, KNOWN_CHANNELS, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, QUERY_DEADLINE_SECONDS, WEVTUTIL_PATH,
@@ -42,6 +43,9 @@ pub const MAX_ROUNDS: u64 = 100_000_000;
 
 
 pub const EXIT_ROUND_CAP: u8 = 3;
+
+
+pub const EXIT_LOG_REFUSED: u8 = 4;
 
 
 pub const GUARD_COUNT: usize = 2;
@@ -91,6 +95,8 @@ pub enum ServeError {
     Start(#[from] StartError),
     #[error("cannot install logging")]
     Logging(#[source] Box<dyn Error + Send + Sync>),
+    #[error("cannot open agent.log")]
+    LogRefused(#[source] Box<dyn Error + Send + Sync>),
     #[error("cannot wait for the stop signal")]
     Interrupt(#[source] std::io::Error),
     #[error("the round worker failed")]
@@ -117,6 +123,7 @@ pub fn exit_code(result: &Result<(), ServeError>) -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(ServeError::RoundCap) => ExitCode::from(EXIT_ROUND_CAP),
+        Err(ServeError::LogRefused(_)) => ExitCode::from(EXIT_LOG_REFUSED),
         Err(_) => ExitCode::FAILURE,
     }
 }
@@ -168,6 +175,7 @@ pub fn entry_paths(state_dir: &Path, spool: &Path, audit_file: &str) -> Vec<Path
     [settings_path(state_dir), state_dir.join(audit_file), spool.to_path_buf()]
         .into_iter()
         .chain(channels)
+        .chain(log_paths(state_dir))
         .chain([suffixed(&sending, TEMPORARY_SUFFIX), suffixed(&sending, ASIDE_SUFFIX), sending])
         .collect()
 }

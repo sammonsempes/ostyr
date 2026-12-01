@@ -6,7 +6,7 @@ use common::types::TestResult;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
 use metric_alerts::alerting::RULE_ID_PREFIX;
-use metric_alerts::fetch::FetchError;
+use metric_alerts::fetch::{FetchError, SeriesData};
 use metric_alerts::model::{Capacity, Condition, Direction, Rule, RuleFile, Severity};
 use metric_alerts::query::MetricQuery;
 use metric_alerts::recover::{
@@ -241,17 +241,18 @@ fn growing(query: &MetricQuery) -> FetchResult {
     let to: u64 = param(query, "to").parse().unwrap_or(NOW);
     Ok((0..=FORECAST_POINTS)
         .map(|step| (to - FORECAST_WINDOW + step * STEP, FORECAST_GROWTH * step as f64))
-        .collect())
+        .collect::<Vec<_>>()
+        .into())
 }
 
 
 fn nothing(_query: &MetricQuery) -> FetchResult {
-    Ok(Vec::new())
+    Ok(SeriesData::default())
 }
 
 
 fn flat(_query: &MetricQuery) -> FetchResult {
-    Ok(vec![(NOW + STEP, SAMPLE)])
+    Ok(vec![(NOW + STEP, SAMPLE)].into())
 }
 
 

@@ -249,3 +249,17 @@ fn write_secret(path: impl AsRef<std::path::Path>, content: impl AsRef<[u8]>) ->
 fn write_secret(path: impl AsRef<std::path::Path>, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     std::fs::write(path.as_ref(), content)
 }
+
+
+#[test]
+fn non_finite_buckets_are_counted_on_their_own_line() -> TestResult {
+    let bound = TcpListener::bind("127.0.0.1:0")?;
+    let port = bound.local_addr()?.port();
+    let server = reply(bound, "200 OK", "", b"1\t2.5\n3\tnan\n4\tinf\n".to_vec());
+    let (_dir, settings, rules) = files(port)?;
+    let mut out = Vec::new();
+    run_cli(&[settings, rules, "acme".to_string()], NOW, &mut out)?;
+    server.join().map_err(|_| "server panicked")??;
+    assert_eq!(String::from_utf8(out)?, "disk\t1\t2.5\ndisk#non_finite\t2\n");
+    Ok(())
+}
