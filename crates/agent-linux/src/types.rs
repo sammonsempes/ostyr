@@ -212,3 +212,8 @@ pub type RebootRunFn = Box<dyn Fn(CommandSpec) -> UpdateFuture + Send + Sync>;
 /// Reads a file, at most the cap plus one byte.
 #[cfg(target_os = "linux")]
 pub type ReadScheduledFn = fn(&Path, usize) -> std::io::Result<Vec<u8>>;
+
+
+/// Starts the canary child on the canary file without waiting for it (production: `file_canary::spawn_touch`); a test double injects any program or a refusal.
+#[cfg(target_os = "linux")]
+pub type CanarySpawnFn = fn(&Path) -> std::io::Result<std::process::Child>;

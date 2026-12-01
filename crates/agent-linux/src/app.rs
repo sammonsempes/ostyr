@@ -4,6 +4,7 @@ use crate::dispatch::{admin_execute_fn, admin_queue, run_admin_worker, run_with_
 use crate::error::SourceError;
 use crate::exec_events::{now_text, system_offset, ExecSink};
 use crate::exec_probe::{end_on_spool_error, run_exec_controller, spawn_thread, stop_exec_controller, Controller, ProbeEnv, PRODUCTION_PROBE};
+use crate::file_canary::{open_canary, spawn_touch, CanaryEnv};
 use crate::file_events::own_process;
 use crate::hostmetrics::statvfs_path;
 use crate::kill::{pid_namespace_inode, production_kill_env, read_self_cgroup_file};
@@ -171,6 +172,10 @@ pub async fn run_linux_with(
     };
     let cursor_file = file.cursor_file.clone();
     let state = tokio::task::spawn_blocking(move || open_state_dir(&cursor_file)).await??;
+    let canary = CanaryEnv {
+        target: open_canary(&state, &file.cursor_file),
+        spawn: spawn_touch,
+    };
     let admin_state = StateDir {
         handle: state.handle.try_clone()?,
     };
@@ -230,6 +235,7 @@ pub async fn run_linux_with(
         tenant: agent.tenant.clone(),
         probe,
         spawn: spawn_thread,
+        canary,
         sink: ExecSink {
             spool: paths.spool.clone(),
             sending: paths.sending.clone(),

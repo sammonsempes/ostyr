@@ -31,6 +31,7 @@ pub struct FileLosses {
     pub base: Losses,
     pub oversized: u64,
     pub pid_namespace: u64,
+    pub canary: u64,
 }
 
 
@@ -62,11 +63,13 @@ pub struct FileBatch {
 }
 
 
-/// What the file probe is, as the status line says it (F1 never writes `attached` or `stalled`: no liveness proof yet).
+/// What the file probe is, as the status line says it: `attached` and `stalled` come from the liveness canary only.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum FileState {
     #[default]
     Unconfirmed,
+    Attached,
+    Stalled,
     Unavailable,
     Disabled,
     NotBuilt,
@@ -216,6 +219,8 @@ pub fn add_file_report(losses: FileLosses, report: &DrainReport) -> FileLosses {
 pub fn state_name(state: FileState) -> &'static str {
     match state {
         FileState::Unconfirmed => "unconfirmed",
+        FileState::Attached => "attached",
+        FileState::Stalled => "stalled",
         FileState::Unavailable => "unavailable",
         FileState::Disabled => "disabled",
         FileState::NotBuilt => "not_built",
@@ -256,6 +261,7 @@ pub fn file_status_line(health: &FileHealth, losses: &FileLosses, own_agent: u64
             "bad_time": base.bad_time,
             "oversized": losses.oversized,
             "pid_namespace": losses.pid_namespace,
+            "canary": losses.canary,
             "own_agent": own_agent,
             "own_agent_kernel": own_kernel.skipped,
             "own_agent_kernel_unknown": own_kernel.unknown,
@@ -331,6 +337,7 @@ pub fn deliver_file(sink: &ExecSink, state: FileDelivery, drained: &Drained<File
         },
         oversized: reported.oversized.saturating_add(batch.oversized),
         pid_namespace: reported.pid_namespace.saturating_add(batch.pid_namespace),
+        canary: reported.canary,
     };
     let own_agent = state.own_agent.saturating_add(batch.own_agent);
     let now = (sink.monotonic)();
@@ -397,7 +404,12 @@ pub fn file_drain(drains: &[ProbeDrain]) -> Option<&Drained<FileRecord>> {
 
 /// Whether the delivery state holds anything a final status must report: losses, own-agent drops in user space or skips in the kernel.
 pub fn file_pending(state: &FileDelivery) -> bool {
-    state.losses != FileLosses::default() || state.own_agent > 0 || state.own_kernel != OwnKernel::default()
+    FileLosses {
+        canary: 0,
+        ..state.losses.clone()
+    } != FileLosses::default()
+        || state.own_agent > 0
+        || state.own_kernel != OwnKernel::default()
 }
 
 
