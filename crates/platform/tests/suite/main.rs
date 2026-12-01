@@ -11,11 +11,15 @@ mod events;
 mod fifo;
 mod fixture;
 mod log_filter;
+#[cfg(unix)]
+mod markers;
 mod merge;
 #[cfg(unix)]
 mod metrics;
 #[cfg(unix)]
 mod metrics_otlp;
+#[cfg(unix)]
+mod otlp_secrets;
 mod parse;
 mod permits;
 mod serving;

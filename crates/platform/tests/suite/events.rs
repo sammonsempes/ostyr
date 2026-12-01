@@ -1,4 +1,5 @@
 use crate::fixture::{body_json, call, config_in, login, seed_accounts, ANALYST, PG_TEXT, PINGER, READER};
+use crate::markers::leaks_in_chain;
 use crate::types::{TestError, TestResult};
 use axum::body::Body;
 use axum::http::StatusCode;
@@ -620,22 +621,25 @@ async fn a_ca_file_that_every_read_would_refuse_is_refused_at_reload_and_the_old
 }
 
 
+const BEGIN_WITHOUT_END: &str = "-----BEGIN SECRETMARK-9f3a-----\nAAAA\n";
+
+
 #[test]
 fn a_refusal_for_a_secret_keeps_no_marker_and_no_source() -> TestResult {
     let dir = tempdir()?;
     let file = write_settings(dir.path(), 1)?;
-    fs::write(dir.path().join("events.pass"), MARKER)?;
-    fs::set_permissions(dir.path().join("events.pass"), fs::Permissions::from_mode(LOOSE_MODE))?;
-    let refusal = settings_loader(file)().err().ok_or("loaded")?;
-    let mut texts = vec![refusal.to_string(), format!("{refusal:?}")];
-    let mut source = std::error::Error::source(&refusal);
-    texts.extend(std::iter::from_fn(|| {
-        source.map(|error| {
-            source = error.source();
-            format!("{error} {error:?}")
-        })
-    }));
-    assert!(texts.iter().all(|text| !text.contains(MARKER)), "{texts:?}");
+    let ca = dir.path().join("unterminated.pem");
+    fs::write(&ca, BEGIN_WITHOUT_END)?;
+    fs::write(&file, format!("{}ca_file: {}\n", settings_text(dir.path(), 1), ca.display()))?;
+    let refusal = settings_loader(file.clone())().err().ok_or("loaded")?;
+    let leaked = leaks_in_chain(&refusal, MARKER);
+    assert!(leaked.is_empty(), "{leaked:?}");
+    fs::write(dir.path().join("events.pass"), [MARKER.as_bytes(), &NOT_UTF8].concat())?;
+    fs::set_permissions(dir.path().join("events.pass"), fs::Permissions::from_mode(OWNER_ONLY))?;
+    fs::write(&file, settings_text(dir.path(), 1))?;
+    let loose = settings_loader(file)().err().ok_or("loaded")?;
+    let loose_leaked = leaks_in_chain(&loose, MARKER);
+    assert!(loose_leaked.is_empty(), "{loose_leaked:?}");
     Ok(())
 }
 
@@ -660,5 +664,26 @@ async fn a_secret_written_after_the_settings_is_denied_until_the_next_reload() -
     private_file(&late, "SECOND-pw-marker")?;
     assert!(matches!(reload(&fixed.runtime.settings), ReloadOutcome::Applied { .. }));
     assert_eq!(current_config(&fixed.runtime.settings).password_file, late);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_rotated_password_applies_without_a_reload() -> TestResult {
+    let (listener, port) = bound_port()?;
+    let fixed = site("events", port)?;
+    let Stand { handle, read_seen } = stand_in(listener, None);
+    private_file(&fixed.dir.path().join("events.pass"), "ROTATED-marker")?;
+    let runtime = fixed.runtime.clone();
+    let read = permitted_backend(
+        Arc::clone(&fixed.permits),
+        Arc::new(move || FetchSettings::clone(&current_config(&runtime.settings))),
+    );
+    assert_eq!(read(tenant_scope("acme")?, request()).await.map(|rows| rows.len()), Ok(1));
+    tokio::task::spawn_blocking(move || read_seen.recv_timeout(GATE_WAIT)).await??;
+    let seen = handle.join().map_err(|_| "stand-in panicked")??;
+    let read_text = seen.get(1).ok_or("no read")?;
+    assert!(read_text.to_lowercase().contains("x-clickhouse-key: rotated-marker"), "{read_text}");
+    assert!(!read_text.contains(PASSWORD));
     Ok(())
 }

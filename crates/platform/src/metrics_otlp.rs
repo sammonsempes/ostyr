@@ -1,6 +1,6 @@
 use crate::error::PlatformError;
 use crate::model::Module;
-use crate::traces::{context_of, now_nanos, push_senders, sender_listed, SETTING_SENDERS_FILE};
+use crate::traces::{context_of, ingest_secrets_usable, now_nanos, push_senders, secrets_refusal, sender_listed, SETTING_SENDERS_FILE};
 use crate::types::AppendFn;
 use alerts::settings::module_audit;
 use axum::body::Bytes;
@@ -18,7 +18,7 @@ use core_audit::log::append_declared;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::error::ConfigError;
 use core_config::reload::{current_config, open_engine, ReloadEngine, Subscriber};
-use core_config::types::{ConfigState, SettingsMap};
+use core_config::types::{ConfigState, LoaderFn, SettingsMap};
 use metrics_ingest::cardinality::CardinalityState;
 use metrics_ingest::receive::{fixed, receive_export, Exported, Reply, STATUS_INTERNAL, STATUS_OK, STATUS_UNAUTHORIZED, TEXT_FAILED};
 use metrics_ingest::settings::{load_settings, MetricsSettings, MAX_REQUEST_BYTES_CEILING};
@@ -99,6 +99,16 @@ pub fn append_record(app: &SharedState, entry: NewEntry) -> Result<(), Box<dyn s
 }
 
 
+/// The settings loader that also refuses a password or CA file every export would refuse (the first file and every reload).
+pub fn usable_settings_loader(path: PathBuf) -> Box<LoaderFn<MetricsSettings>> {
+    Box::new(move || {
+        let settings = load_settings(&path).map_err(|error| settings_refusal(&path, error))?;
+        ingest_secrets_usable(&settings).map_err(|error| secrets_refusal(&path, &error))?;
+        Ok(settings)
+    })
+}
+
+
 /// Reads the two files once (a bad first file is an error: the module never starts open); later reloads are audited in the module audit log.
 pub fn open_metrics_otlp(
     files: &MetricsOtlpFiles,
@@ -113,10 +123,9 @@ pub fn open_metrics_otlp(
         validate: Box::new(|_| Ok(())),
         apply: Box::new(move |table: &SenderTable| push_senders(&hand_over, table)),
     };
-    let settings_path = files.settings.clone();
     Ok(MetricsOtlpRuntime {
         settings: Arc::new(open_engine(
-            Box::new(move || load_settings(&settings_path).map_err(|error| settings_refusal(&settings_path, error))),
+            usable_settings_loader(files.settings.clone()),
             settings_state,
             Vec::new(),
             module_audit(listener.clone()),
