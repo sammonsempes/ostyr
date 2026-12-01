@@ -64,11 +64,7 @@ pub fn outcome_of<Item>(line: &[u8], limits: &Limits, parse: &impl Fn(&str) -> O
 }
 
 
-/// Control characters, separators, bidirectional marks and invisible format characters (U+061C, U+200B, U+FEFF).
+/// Invisible or spoofable text by `visible_text::is_invisible`: Cc, Cf, Co, Cn, Zl, Zp, blank characters, variation selectors.
 pub fn is_forbidden(character: char) -> bool {
-    character.is_control()
-        || matches!(
-            character,
-            '\u{061c}' | '\u{200b}' | '\u{2028}'..='\u{2029}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
-        )
+    visible_text::is_invisible(character)
 }
