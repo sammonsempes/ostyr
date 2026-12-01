@@ -7,11 +7,10 @@ use common::types::TestResult;
 use metric_alerts::fetch::{agent_for, FetchError, FetchSettings, DEFAULT_TIMEOUT_MS};
 use metric_alerts::query::{parse_tenant_id, MetricQuery};
 use metric_alerts::series::{
-    aggregate_name, aggregate_of_name, canonical_u64, check_window, failure_of, fetch_series, fetch_series_from, labels_of, pairs_of,
-    parse_series_query, read_error, read_series_body, read_series_timed, series_limits, series_sql, series_table, series_value, single,
-    SeriesAggregate, SeriesError, SeriesRequest, MAX_BODY_BYTES, MAX_POINTS, MAX_QUERY_BYTES, MAX_QUERY_PAIRS,
+    aggregate_name, aggregate_of_name, canonical_u64, check_window, failure_of, fetch_series, labels_of, pairs_of, parse_series_query, read_error,
+    read_series_body, read_series_timed, series_limits, series_sql, series_table, series_value, single, NonFiniteBucket, NonFiniteKind,
+    SeriesAggregate, SeriesData, SeriesError, SeriesRequest, MAX_BODY_BYTES, MAX_POINTS, MAX_QUERY_BYTES, MAX_QUERY_PAIRS,
 };
-use metric_alerts::types::Point;
 use siem_ingest::error::InsertClass;
 use siem_schema::metrics::{MetricsRetention, MetricsTable};
 use std::error::Error;
@@ -153,7 +152,7 @@ fn listener() -> Result<(TcpListener, u16), Box<dyn Error>> {
 }
 
 
-fn read(port: u16, remaining: Duration) -> Result<Result<Vec<Point>, SeriesError>, Box<dyn Error>> {
+fn read(port: u16, remaining: Duration) -> Result<Result<SeriesData, SeriesError>, Box<dyn Error>> {
     let config = settings(port);
     let agent = agent_for(&config)?;
     Ok(read_series_timed(&agent, &config, PASSWORD, &query()?, remaining, &|| Duration::ZERO))
@@ -432,10 +431,13 @@ fn script(bytes: impl Into<Vec<u8>>) -> Script {
 
 #[test]
 fn the_body_is_bounded_in_bytes_and_lines_and_every_line_is_checked() -> TestResult {
-    assert_eq!(read_series_body(script("1\t1.5\n2\t-2\n"))?, vec![(1, ONE_AND_HALF), (SECOND_TS, -TWO_F)]);
-    assert_eq!(read_series_body(script(""))?, Vec::new());
+    assert_eq!(
+        read_series_body(script("1\t1.5\n2\t-2\n"))?.points,
+        vec![(1, ONE_AND_HALF), (SECOND_TS, -TWO_F)]
+    );
+    assert_eq!(read_series_body(script(""))?, SeriesData::default());
     let full = "1\t1\n".repeat(MAX_POINTS);
-    assert_eq!(read_series_body(script(full))?.len(), MAX_POINTS);
+    assert_eq!(read_series_body(script(full))?.points.len(), MAX_POINTS);
     let over = "1\t1\n".repeat(MAX_POINTS + 1);
     assert_eq!(read_series_body(script(over)), Err(SeriesError::BoundReached));
     assert_eq!(
@@ -443,18 +445,9 @@ fn the_body_is_bounded_in_bytes_and_lines_and_every_line_is_checked() -> TestRes
         Err(SeriesError::Malformed)
     );
     assert_eq!(read_series_body(script(vec![b'1'; EIGHT])), Err(SeriesError::Malformed));
-    [
-        "{\"exception\":\"Code: 241\"}\n",
-        "1\n",
-        "1\t2\t3\n",
-        "a\t1\n",
-        "1\tb\n",
-        "1\tNaN\n",
-        "1\tinf\n",
-        "1\t1\n\u{0}\n",
-    ]
-    .iter()
-    .for_each(|text| assert_eq!(read_series_body(script(*text)), Err(SeriesError::Malformed), "{text}"));
+    ["{\"exception\":\"Code: 241\"}\n", "1\n", "1\t2\t3\n", "a\t1\n", "1\tb\n", "1\t1\n\u{0}\n"]
+        .iter()
+        .for_each(|text| assert_eq!(read_series_body(script(*text)), Err(SeriesError::Malformed), "{text}"));
     assert_eq!(read_series_body(script([BYTE_FF, BYTE_FE])), Err(SeriesError::Malformed));
     let broken = read_series_body(Script { fail: true, ..script("") }).err().ok_or("read")?;
     assert_eq!(broken, SeriesError::Unavailable);
@@ -498,7 +491,7 @@ fn the_read_pins_every_bound_and_returns_the_points() -> TestResult {
     let server = reply(bound, OK, "", format!("1799996400\t{POINT}\n").into_bytes());
     let points = read(port, LONG)??;
     let seen = server.join().map_err(|_| "server panicked")??;
-    assert_eq!(points, vec![(FIRST_TS, POINT)]);
+    assert_eq!(points.points, vec![(FIRST_TS, POINT)]);
     [
         "max_result_rows = 2001",
         "max_result_bytes = ",
@@ -547,24 +540,20 @@ fn a_hit_pin_is_a_bound_an_exception_text_is_malformed_and_a_spent_budget_sends_
 
 
 #[test]
-fn the_settings_file_and_the_password_are_read_afresh_and_a_bad_one_is_setup() -> TestResult {
+fn the_password_is_read_afresh_and_a_bad_setting_is_setup() -> TestResult {
     let dir = tempdir()?;
     let password = dir.path().join("pass");
     write_secret(&password, PASSWORD)?;
-    let file = dir.path().join("fetch.yaml");
     let (bound, port) = listener()?;
-    let text = format!(
-        "url: http://127.0.0.1:{port}\nuser: ostyr\npassword_file: {}\ntimeout_ms: 5000\n",
-        password.display()
-    );
-    fs::write(&file, &text)?;
     let server = reply(bound, OK, "", b"1799996400\t1\n".to_vec());
-    assert_eq!(fetch_series_from(&file, &query()?)?, vec![(FIRST_TS, ONE_F)]);
+    let fetched = FetchSettings {
+        password_file: password.clone(),
+        ..settings(port)
+    };
+    assert_eq!(fetch_series(&fetched, &query()?)?.points, vec![(FIRST_TS, ONE_F)]);
     let seen = server.join().map_err(|_| "server panicked")??;
     assert!(seen.to_lowercase().contains(&format!("x-clickhouse-key: {}", PASSWORD.to_lowercase())));
     assert!(!seen.lines().next().unwrap_or("").contains(PASSWORD));
-    fs::write(&file, "url: [\n")?;
-    assert_eq!(fetch_series_from(&file, &query()?), Err(SeriesError::Setup));
     let broken = FetchSettings {
         password_file: dir.path().join("missing"),
         ..settings(port)
@@ -663,5 +652,82 @@ fn a_connection_that_dies_after_the_check_is_unavailable() -> TestResult {
     let outcome = read(port, LONG)?;
     server.join().map_err(|_| "server panicked")??;
     assert_eq!(outcome, Err(SeriesError::Unavailable));
+    Ok(())
+}
+
+
+const TS_A: u64 = 100;
+
+
+const TS_B: u64 = 200;
+
+
+const TS_C: u64 = 300;
+
+
+const BURST: usize = 2_000;
+
+
+#[test]
+fn a_non_finite_bucket_is_named_and_the_rest_served() -> TestResult {
+    let data = read_series_body(script("100\t1.5\n200\tinf\n300\t2\n"))?;
+    assert_eq!(data.points, vec![(TS_A, ONE_AND_HALF), (TS_C, TWO_F)]);
+    assert_eq!(
+        data.non_finite,
+        vec![NonFiniteBucket {
+            ts: TS_B,
+            kind: NonFiniteKind::PositiveOverflow
+        }]
+    );
+    let undefined = read_series_body(script("100\tnan\n"))?;
+    assert_eq!(undefined.non_finite.first().map(|bucket| bucket.kind), Some(NonFiniteKind::Undefined));
+    assert!(undefined.points.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn negative_overflow_is_named() -> TestResult {
+    let data = read_series_body(script("100\t-inf\n"))?;
+    assert_eq!(
+        data.non_finite,
+        vec![NonFiniteBucket {
+            ts: TS_A,
+            kind: NonFiniteKind::NegativeOverflow
+        }]
+    );
+    Ok(())
+}
+
+
+#[test]
+fn infinity_spellings_stay_malformed() -> TestResult {
+    [
+        "100\tInfinity\n",
+        "100\t+inf\n",
+        "100\t-Infinity\n",
+        "100\tINF\n",
+        "100\tNaN\n",
+        "100\t-nan\n",
+        "100\t+nan\n",
+        "100\tinf \n",
+        "100\t infinity\n",
+        "x\tinf\n",
+        "-1\tinf\n",
+        "\tinf\n",
+        "100\tinf\t1\n",
+    ]
+    .iter()
+    .for_each(|text| assert_eq!(read_series_body(script(*text)), Err(SeriesError::Malformed), "{text:?}"));
+    Ok(())
+}
+
+
+#[test]
+fn a_full_series_of_non_finite_buckets_is_bounded_like_any_other() -> TestResult {
+    let full = "1\tinf\n".repeat(BURST);
+    assert_eq!(read_series_body(script(full))?.non_finite.len(), MAX_POINTS);
+    let over = "1\t-inf\n".repeat(BURST + 1);
+    assert_eq!(read_series_body(script(over)), Err(SeriesError::BoundReached));
     Ok(())
 }

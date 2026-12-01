@@ -1,6 +1,9 @@
 use crate::error::PlatformError;
+use crate::events::settings_state;
 use crate::model::Module;
+use crate::traces::context_of;
 use crate::types::{NowSecondsFn, SeriesReadFn};
+use alerts::settings::module_audit;
 use axum::extract::RawQuery;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -9,15 +12,17 @@ use axum::{Extension, Json, Router};
 use core_api::failure::error_response;
 use core_api::model::{ApiError, ApiIdentity, Requirement, Rule};
 use core_api::routes::route_key;
+use core_api::types::SharedListener;
 use core_api::types::{AccessTable, SharedState};
 use core_auth::rbac::PERMISSION_METRICS_READ;
-use core_config::types::SettingsMap;
+use core_config::error::ConfigError;
+use core_config::reload::{current_config, open_engine, ReloadEngine};
+use core_config::types::{LoaderFn, SettingsMap};
 use core_pg::scope::tenant_scope;
 use hunt_packs::events_api::fixed;
-use metric_alerts::fetch::load_fetch_settings;
+use metric_alerts::fetch::{load_fetch_settings, FetchError, FetchSettings};
 use metric_alerts::query::MetricQuery;
-use metric_alerts::series::{aggregate_name, parse_series_query, series_sql, SeriesError, SeriesRequest};
-use metric_alerts::types::Point;
+use metric_alerts::series::{aggregate_name, parse_series_query, series_sql, NonFiniteBucket, NonFiniteKind, SeriesData, SeriesError, SeriesRequest};
 use serde::Serialize;
 use siem_schema::metrics::MetricsRetention;
 use std::path::{Path, PathBuf};
@@ -40,7 +45,7 @@ pub const METRICS_READS: usize = 2;
 
 
 #[derive(OpenApi)]
-#[openapi(paths(series_endpoint), components(schemas(SeriesView, SeriesPoint)))]
+#[openapi(paths(series_endpoint), components(schemas(SeriesView, SeriesPoint, SeriesNonFinite)))]
 pub struct MetricsDoc;
 
 
@@ -60,13 +65,40 @@ pub struct SeriesView {
     pub to: u64,
     pub step: u64,
     pub points: Vec<SeriesPoint>,
+    /// Buckets whose aggregate overflowed or is undefined: absent from `points`, and never zero.
+    pub non_finite: Vec<SeriesNonFinite>,
 }
 
 
-/// The start-only settings path, the read pool of the module, the retention (the default tiers) and the injected read and clock.
+/// `kind` is `positive_overflow`, `negative_overflow` or `undefined`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, ToSchema)]
+pub struct SeriesNonFinite {
+    pub ts: u64,
+    pub kind: &'static str,
+}
+
+
+pub fn non_finite_name(kind: NonFiniteKind) -> &'static str {
+    match kind {
+        NonFiniteKind::PositiveOverflow => "positive_overflow",
+        NonFiniteKind::NegativeOverflow => "negative_overflow",
+        NonFiniteKind::Undefined => "undefined",
+    }
+}
+
+
+pub fn non_finite_view(bucket: NonFiniteBucket) -> SeriesNonFinite {
+    SeriesNonFinite {
+        ts: bucket.ts,
+        kind: non_finite_name(bucket.kind),
+    }
+}
+
+
+/// The live reader settings, the read pool of the module, the retention (the default tiers) and the injected read and clock.
 #[derive(Clone)]
 pub struct MetricsRuntime {
-    pub settings_file: PathBuf,
+    pub settings: Arc<ReloadEngine<FetchSettings>>,
     pub reads: Arc<Semaphore>,
     pub retention: Arc<MetricsRetention>,
     pub read: SeriesReadFn,
@@ -100,18 +132,42 @@ pub fn now_seconds() -> u64 {
 }
 
 
-/// A bad first file is an error (the module never starts open); the file is read again for each read.
-pub fn open_metrics(file: &Path) -> Result<MetricsRuntime, PlatformError> {
-    load_fetch_settings(file).map_err(|error| {
+/// A refused file keeps its fixed text: a parse error as the engine's own, any other check by its `Display`.
+pub fn settings_refusal(path: &Path, error: FetchError) -> ConfigError {
+    match error {
+        FetchError::Config(config) => config,
+        other => ConfigError::WatchedFile {
+            file: path.display().to_string(),
+            reason: other.to_string(),
+        },
+    }
+}
+
+
+pub fn settings_loader(path: PathBuf) -> Box<LoaderFn<FetchSettings>> {
+    Box::new(move || load_fetch_settings(&path).map_err(|error| settings_refusal(&path, error)))
+}
+
+
+/// A bad first file is an error (the module never starts open); later reloads are audited in the module audit log and a bad one keeps the old file.
+pub fn open_metrics(file: &Path, tenant: &str, module: &str, listener: &SharedListener) -> Result<MetricsRuntime, PlatformError> {
+    let engine = open_engine(
+        settings_loader(file.to_path_buf()),
+        settings_state,
+        Vec::new(),
+        module_audit(listener.clone()),
+        context_of(tenant, module, file),
+    )
+    .map_err(|error| {
         let reason = error.to_string();
         tracing::error!(reason, "the metrics fetch settings are refused");
         PlatformError::MetricsSettings
     })?;
     Ok(MetricsRuntime {
-        settings_file: file.to_path_buf(),
+        settings: Arc::new(engine),
         reads: Arc::new(Semaphore::new(METRICS_READS)),
         retention: Arc::new(MetricsRetention::default()),
-        read: metric_alerts::series::fetch_series_from,
+        read: metric_alerts::series::fetch_series,
         now: now_seconds,
     })
 }
@@ -126,32 +182,33 @@ pub fn acquire(mount: &MetricsMount) -> Result<(OwnedSemaphorePermit, OwnedSemap
 
 
 /// A read task that ended without a result (panic or cancellation) is the fixed `Join` error.
-pub fn joined(outcome: Result<Result<Vec<Point>, SeriesError>, JoinError>) -> Result<Vec<Point>, SeriesError> {
+pub fn joined(outcome: Result<Result<SeriesData, SeriesError>, JoinError>) -> Result<SeriesData, SeriesError> {
     outcome.unwrap_or(Err(SeriesError::Join))
 }
 
 
-pub fn view_of(request: &SeriesRequest, points: Vec<Point>) -> SeriesView {
+pub fn view_of(request: &SeriesRequest, data: SeriesData) -> SeriesView {
     SeriesView {
         metric: request.metric.clone(),
         aggregate: aggregate_name(request.aggregate),
         from: request.from,
         to: request.to,
         step: request.step,
-        points: points.into_iter().map(|(ts, value)| SeriesPoint { ts, value }).collect(),
+        points: data.points.into_iter().map(|(ts, value)| SeriesPoint { ts, value }).collect(),
+        non_finite: data.non_finite.into_iter().map(non_finite_view).collect(),
     }
 }
 
 
 /// The permits are taken before the read starts and move into the blocking task, which owns them until the ClickHouse call ends.
-pub async fn run_read(mount: &MetricsMount, query: MetricQuery) -> Result<Vec<Point>, SeriesError> {
+pub async fn run_read(mount: &MetricsMount, query: MetricQuery) -> Result<SeriesData, SeriesError> {
     let held = acquire(mount)?;
-    let file = mount.runtime.settings_file.clone();
+    let snapshot = current_config(&mount.runtime.settings);
     let read = mount.runtime.read;
     joined(
         tokio::task::spawn_blocking(move || {
             let _permits = held;
-            read(&file, &query)
+            read(&snapshot, &query)
         })
         .await,
     )
@@ -164,8 +221,8 @@ pub async fn series_flow(identity: &ApiIdentity, mount: &MetricsMount, raw: Opti
     let now = (mount.runtime.now)();
     let request = parse_series_query(raw.as_deref(), now)?;
     let query = series_sql(&scope, &request, now, &mount.runtime.retention)?;
-    let points = run_read(mount, query).await?;
-    Ok(view_of(&request, points))
+    let data = run_read(mount, query).await?;
+    Ok(view_of(&request, data))
 }
 
 

@@ -129,7 +129,7 @@ async fn the_merged_route_serves_the_live_reloaded_silences_of_the_caller_tenant
 
 #[test]
 fn the_tenant_is_start_only_while_the_silence_files_are_served() -> TestResult {
-    assert!(start_only_keys(false, false, false, true, false).contains(&core_api::reload::TENANT_START_ONLY));
-    assert!(!start_only_keys(false, false, false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(start_only_keys(false, false, false, true, false, false).contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(!start_only_keys(false, false, false, false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
     Ok(())
 }

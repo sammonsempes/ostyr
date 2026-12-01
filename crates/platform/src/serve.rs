@@ -192,7 +192,14 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         (Some(runtime), Some(file)) => Some(keep_live(&runtime.settings, file)?),
         _ => None,
     };
-    let metrics = metrics_file.as_deref().map(open_metrics).transpose()?;
+    let metrics = metrics_file
+        .as_ref()
+        .map(|file| open_metrics(file, &tenant, &loaded.name, &listener))
+        .transpose()?;
+    let _metrics_live = match (&metrics, &metrics_file) {
+        (Some(runtime), Some(file)) => Some(keep_live(&runtime.settings, file)?),
+        _ => None,
+    };
     let commands = commands_files
         .as_ref()
         .map(|files| open_commands(files, Path::new(module_file), &tenant, &loaded.name, &listener))
@@ -256,6 +263,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             commands.is_some(),
             silence_engine.is_some(),
             events.is_some(),
+            metrics.is_some(),
         ),
         listener,
         Some(log),
