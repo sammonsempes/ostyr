@@ -724,3 +724,21 @@ async fn the_helpers_are_exact() -> TestResult {
     assert!(site.state.senders.load().is_empty());
     Ok(())
 }
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_to_an_unusable_secret_is_audited_denied_and_kept_then_a_written_secret_applies() -> TestResult {
+    let site = site(Vec::new(), false)?;
+    let good = std::fs::read_to_string(&site.files.settings)?;
+    let late = site.dir_path.join("late.pass");
+    std::fs::write(&site.files.settings, good.replace("ch.pass", "late.pass"))?;
+    assert!(matches!(reload(&site.runtime.settings), ReloadOutcome::Refused { .. }));
+    assert!(current_config(&site.runtime.settings).password_file.ends_with("ch.pass"));
+    let audit = std::fs::read_to_string(site.dir_path.join("audit.log"))?;
+    assert!(audit.contains("denied") && !audit.contains(PASSWORD), "{audit}");
+    std::fs::write(&late, format!("{PASSWORD}\n"))?;
+    std::fs::set_permissions(&late, std::fs::Permissions::from_mode(OWNER_ONLY))?;
+    assert!(matches!(reload(&site.runtime.settings), ReloadOutcome::Applied { .. }));
+    assert_eq!(current_config(&site.runtime.settings).password_file, late);
+    Ok(())
+}

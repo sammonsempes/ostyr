@@ -16,6 +16,8 @@ mod merge;
 mod metrics;
 #[cfg(unix)]
 mod metrics_otlp;
+#[cfg(unix)]
+mod otlp_secrets;
 mod parse;
 mod permits;
 mod serving;

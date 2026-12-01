@@ -17,17 +17,19 @@ use core_api::state::replace_senders;
 use core_api::types::{AccessTable, SharedListener, SharedState, StartupReloadFn};
 use core_config::error::ConfigError;
 use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, ReloadOutcome, Subscriber};
-use core_config::types::SettingsMap;
+use core_config::types::{LoaderFn, SettingsMap};
+use metrics_ingest::send::{statement_sender, SendError};
+use metrics_ingest::settings::MetricsSettings;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinError;
 use traces_ingest::budget::{since, Context, SpanBudget};
 use traces_ingest::receive::{fixed, receive_export, Reply, STATUS_INTERNAL};
-use traces_ingest::reload::{sampling_loader, sampling_state, settings_loader, settings_state};
+use traces_ingest::reload::{sampling_loader, sampling_state, settings_refusal, settings_state};
 use traces_ingest::sampling::Sampling;
 use traces_ingest::senders::{senders_loader, senders_state};
-use traces_ingest::settings::{ceiling_limits, TracesSettings};
+use traces_ingest::settings::{ceiling_limits, load_traces_settings, to_metrics_settings, TracesSettings};
 use traces_ingest::types::SenderTable;
 use utoipa::openapi::OpenApi as OpenApiDocument;
 use utoipa::OpenApi;
@@ -92,6 +94,32 @@ pub fn senders_startup(listener: SharedListener, engine: Arc<ReloadEngine<Sender
 }
 
 
+/// The checks every export runs on the password and CA files, run once at load: the results are dropped and nothing is kept.
+pub fn ingest_secrets_usable(settings: &MetricsSettings) -> Result<(), SendError> {
+    let elapsed = || Duration::ZERO;
+    statement_sender(settings, String::new(), &elapsed).map(|_sender| ())
+}
+
+
+/// A refused secret keeps the fixed `Display` of its error, never its source.
+pub fn secrets_refusal(path: &Path, error: &SendError) -> ConfigError {
+    ConfigError::WatchedFile {
+        file: path.display().to_string(),
+        reason: error.to_string(),
+    }
+}
+
+
+/// The traces settings loader that also refuses a password or CA file every export would refuse (the first file and every reload).
+pub fn usable_settings_loader(path: PathBuf) -> Box<LoaderFn<TracesSettings>> {
+    Box::new(move || {
+        let settings = load_traces_settings(&path).map_err(|error| settings_refusal(&path, error))?;
+        ingest_secrets_usable(&to_metrics_settings(&settings)).map_err(|error| secrets_refusal(&path, &error))?;
+        Ok(settings)
+    })
+}
+
+
 pub fn context_of(tenant: &str, module: &str, file: &Path) -> ReloadContext {
     ReloadContext {
         actor_id: ACTOR.to_owned(),
@@ -113,7 +141,7 @@ pub fn open_traces(files: &TracesFiles, tenant: &str, module: &str, listener: &S
     };
     Ok(TracesRuntime {
         settings: Arc::new(open_engine(
-            settings_loader(files.settings.clone()),
+            usable_settings_loader(files.settings.clone()),
             settings_state,
             Vec::new(),
             module_audit(listener.clone()),
