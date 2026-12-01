@@ -10,6 +10,7 @@ pub mod nats;
 pub mod nats_settings;
 pub mod parse;
 pub mod pipeline;
+pub mod range;
 pub mod serve;
 pub mod settings;
 pub mod tenant;

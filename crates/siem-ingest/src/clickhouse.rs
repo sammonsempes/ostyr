@@ -1,5 +1,5 @@
 use crate::error::{InsertClass, InsertError};
-use crate::model::Document;
+use crate::model::{Document, Flattening};
 use crate::settings::{is_loopback_http, IngestSettings};
 use crate::types::SinkFn;
 pub use core_clickhouse::client::{
@@ -20,6 +20,10 @@ use ureq::Agent;
 pub const MAX_JSON_DEPTH: usize = 130;
 
 
+/// The longest `default_columns()` name (`ostyr.update.skipped.unparsable_version`), pinned by a test; a longer flattened key holds no column.
+pub const MAX_FLAT_KEY_BYTES: usize = 39;
+
+
 pub fn join_key(prefix: &str, key: &str) -> String {
     if prefix.is_empty() {
         key.to_owned()
@@ -29,31 +33,57 @@ pub fn join_key(prefix: &str, key: &str) -> String {
 }
 
 
-pub fn flatten_level(frontier: Vec<(String, Value)>, mut flat: Map<String, Value>) -> (Vec<(String, Value)>, Map<String, Value>) {
+/// True when the key `prefix.segment` stays within `MAX_FLAT_KEY_BYTES`, tested before anything is allocated.
+pub fn key_fits(prefix: &str, segment: &str) -> bool {
+    let joined = if prefix.is_empty() {
+        segment.len()
+    } else {
+        prefix.len() + 1 + segment.len()
+    };
+    joined <= MAX_FLAT_KEY_BYTES
+}
+
+
+pub fn flatten_level(frontier: Vec<(String, Value)>, mut state: Flattening) -> (Vec<(String, Value)>, Flattening) {
     let next = frontier
         .into_iter()
         .flat_map(|(prefix, value)| match value {
             Value::Object(object) => object
                 .into_iter()
-                .map(|(key, child)| (join_key(&prefix, &key), child))
+                .filter_map(|(key, child)| {
+                    if key_fits(&prefix, &key) {
+                        let joined = join_key(&prefix, &key);
+                        state.key_bytes += joined.len();
+                        Some((joined, child))
+                    } else {
+                        state.skipped += 1;
+                        None
+                    }
+                })
                 .collect::<Vec<_>>(),
             leaf => {
-                flat.insert(prefix, leaf);
+                state.flat.insert(prefix, leaf);
                 Vec::new()
             }
         })
         .collect();
-    (next, flat)
+    (next, state)
 }
 
 
-/// Nested objects become dotted keys, the column layout of the events table; one level per iteration, bounded by the JSON depth limit.
-pub fn flatten_event(payload: &[u8]) -> Result<Map<String, Value>, serde_json::Error> {
+/// Nested objects become dotted keys, the column layout of the events table; a key longer than any column is never built, its subtree is skipped and counted.
+pub fn flatten_counted(payload: &[u8]) -> Result<Flattening, serde_json::Error> {
     let root: Value = serde_json::from_slice(payload)?;
-    let (_, flat) = (0..MAX_JSON_DEPTH).fold((vec![(String::new(), root)], Map::new()), |(frontier, flat), _| {
-        flatten_level(frontier, flat)
+    let (_, state) = (0..MAX_JSON_DEPTH).fold((vec![(String::new(), root)], Flattening::default()), |(frontier, state), _| {
+        flatten_level(frontier, state)
     });
-    Ok(flat)
+    Ok(state)
+}
+
+
+/// The flattened row of one event, one level per iteration, bounded by the JSON depth limit.
+pub fn flatten_event(payload: &[u8]) -> Result<Map<String, Value>, serde_json::Error> {
+    flatten_counted(payload).map(|state| state.flat)
 }
 
 

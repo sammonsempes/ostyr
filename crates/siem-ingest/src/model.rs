@@ -186,6 +186,7 @@ pub struct Link {
 pub enum DeadLetterClass {
     Oversize,
     NotEcs(Category),
+    OutOfRange(&'static str),
     Poison,
     Identity(String),
     Other,
@@ -228,4 +229,13 @@ pub struct Pulled {
 pub enum Ended {
     Stopped(LoopReport),
     CycleCap(LoopReport),
+}
+
+
+/// The flattened row of one event, the number of subtrees skipped for a key longer than any column, and the key bytes allocated.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Flattening {
+    pub flat: serde_json::Map<String, serde_json::Value>,
+    pub skipped: usize,
+    pub key_bytes: usize,
 }
