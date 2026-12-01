@@ -1,4 +1,5 @@
 #!/bin/sh
+# shellcheck shell=dash
 set -eu
 umask 077
 readonly PROVISIONING=/etc/ostyr-zitadel-init/zitadel.yaml
@@ -23,8 +24,9 @@ readonly SETUP_HUMAN=setup-human@ostyr-instance-admin.zitadel
 readonly HMAC_BLOCK=64
 readonly HMAC_INNER_PAD=54
 readonly HMAC_OUTER_PAD=92
-readonly TENANT_PATTERN='^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$'
+readonly TENANT_PATTERN='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
 readonly RESERVED_TENANTS='all platform'
+readonly RECOVERY='to reprovision, remove the directory secrets/zitadel-settings/ on the host and run docker compose run --rm zitadelinit'
 readonly STAGED_SECRET="$SETTINGS_DIR/.oidc-client-secret.new"
 readonly STAGED_OIDC="$SETTINGS_DIR/.oidc.yaml.new"
 readonly STAGED_LOGIN="$SETTINGS_DIR/.zitadel-login.yaml.new"
@@ -47,7 +49,7 @@ validate_provisioning() {
     local line key seen_roles=0 role_count=0 role value
     [ -f "$PROVISIONING" ] || fail "the provisioning file $PROVISIONING is missing"
     [ "$(tail -c 1 "$PROVISIONING" | od -An -tx1 | tr -d ' ')" = 0a ] || fail 'the provisioning file does not end with a newline'
-    LC_ALL=C grep -q '[^A-Za-z0-9._:/ -]' "$PROVISIONING" && fail 'the provisioning file holds a byte outside its allowed set'
+    [ "$(LC_ALL=C tr -d 'A-Za-z0-9._:/ \n-' <"$PROVISIONING" | wc -c)" = 0 ] || fail 'the provisioning file holds a byte outside its allowed set'
     while IFS= read -r line; do
         case "$line" in
         roles:) seen_roles=1 ;;
@@ -166,9 +168,7 @@ set_policies() {
         must DELETE "/admin/v1/policies/login/second_factors/$factor"
     done
     must POST /admin/v1/policies/login/second_factors '' '{"type":"SECOND_FACTOR_TYPE_OTP"}'
-    for factor in MULTI_FACTOR_TYPE_U2F_WITH_VERIFICATION; do
-        must DELETE "/admin/v1/policies/login/multi_factors/$factor"
-    done
+    must DELETE /admin/v1/policies/login/multi_factors/MULTI_FACTOR_TYPE_U2F_WITH_VERIFICATION
     must GET /admin/v1/policies/lockout
     [ "$(jq -r '"\(.policy.maxPasswordAttempts // 0)/\(.policy.maxOtpAttempts // 0)"' "$WORK/response")" = 0/0 ] || fail 'the instance lockout policy is not 0/0: core-api limits the attempts'
     must PUT /admin/v1/policies/password/complexity '' "{\"minLength\":$MIN_PASSWORD_LENGTH,\"hasUppercase\":true,\"hasLowercase\":true,\"hasNumber\":true,\"hasSymbol\":true}"
@@ -201,9 +201,9 @@ pin_recorded_id() {
     [ -z "$recorded_name" ] || [ "$recorded_name" = "$expected_name" ] \
         || fail "the settings directory records the $kind $recorded_name and this file names $expected_name: a renamed $kind is refused"
     [ -z "$recorded_id" ] || [ -z "$live_id" ] || [ "$recorded_id" = "$live_id" ] \
-        || fail "the live $kind is not the one the settings directory records: refused before any write"
+        || fail "the live $kind is not the one the settings directory records: refused before any write ($RECOVERY)"
     [ -z "$recorded_id" ] || [ -n "$live_id" ] || [ -n "$recorded_name" ] \
-        || fail "the $kind the settings directory records no longer resolves: refused before any write"
+        || fail "the $kind the settings directory records no longer resolves: refused before any write ($RECOVERY)"
 }
 
 check_recorded_ids() {
@@ -260,7 +260,8 @@ find_or_create_organisation() {
         must POST /management/v1/orgs '' "$(jq -n --arg name "$ORGANISATION" '{name:$name}')"
         ORG_ID="$(jq -r .id "$WORK/response")"
     fi
-    ORG_DOMAIN="$(call GET "/management/v1/orgs/me" "$ORG_ID" && jq -r '.org.primaryDomain' "$WORK/response")"
+    must GET /management/v1/orgs/me "$ORG_ID"
+    ORG_DOMAIN="$(jq -r '.org.primaryDomain' "$WORK/response")"
 }
 
 find_or_create_project() {

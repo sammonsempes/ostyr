@@ -34,11 +34,13 @@ attack() {
 }
 
 mid_run_failure() {
-    local name="$1" expression="$2" script secret_backup files_before files_after output status
+    local name="$1" expression="$2" keep="${3:-}" script secret_backup files_before files_after output status
     script="$(mktemp "$PWD/.zitadel-mid-run.XXXXXX")"
     secret_backup="$(mktemp "$PWD/.zitadel-secret.XXXXXX")"
     cp "$SETTINGS/oidc-client-secret" "$secret_backup"
-    rm -f "$SETTINGS/oidc-client-secret"
+    if [[ -z "$keep" ]]; then
+        rm -f "$SETTINGS/oidc-client-secret"
+    fi
     sed -e 's|^ensure_decoy$|fail "injected failure after the application"|' -e "$expression" config/zitadel-init.sh >"$script"
     chmod 0644 "$script"
     files_before="$(live_files)"
@@ -51,6 +53,7 @@ mid_run_failure() {
     status=$?
     printf 'attack_%s_recovery_exit %s\n' "$name" "$status"
     printf 'attack_%s_secret_regenerated %s\n' "$name" "$([[ -s "$SETTINGS/oidc-client-secret" ]] && ! cmp -s "$SETTINGS/oidc-client-secret" "$secret_backup" && echo yes || echo no)"
+    printf 'attack_%s_secret_kept %s\n' "$name" "$([[ -s "$SETTINGS/oidc-client-secret" ]] && cmp -s "$SETTINGS/oidc-client-secret" "$secret_backup" && echo yes || echo no)"
     rm -f "$script" "$secret_backup"
 }
 
@@ -109,3 +112,23 @@ attack decoy_renamed 'a renamed decoy is refused'
 
 mid_run_failure mid_run 's|^$|&|'
 mid_run_failure mid_run_mutant 's|>"\$STAGED_SECRET"|>"$SETTINGS_DIR/oidc-client-secret"|'
+
+mid_run_failure mid_run_present 's|^$|&|' keep
+
+pairing_attack() {
+    local secret_before secret_after client_id recorded status
+    secret_before="$(sha256sum "$SETTINGS/oidc-client-secret" | cut -c1-16)"
+    sed -i 's|^client_secret_client_id: .*|client_secret_client_id: 000000000000000000|' "$SETTINGS/zitadel-login.yaml"
+    docker compose run --rm -T zitadelinit >/dev/null 2>&1
+    status=$?
+    secret_after="$(sha256sum "$SETTINGS/oidc-client-secret" | cut -c1-16)"
+    client_id="$(sed -n 's/^client_id: //p' "$SETTINGS/oidc.yaml")"
+    recorded="$(sed -n 's/^client_secret_client_id: //p' "$SETTINGS/zitadel-login.yaml")"
+    printf 'attack_pairing_exit %s\n' "$status"
+    printf 'attack_pairing_secret_regenerated %s\n' "$([[ "$secret_before" != "$secret_after" ]] && echo yes || echo no)"
+    printf 'attack_pairing_recorded_client_restored %s\n' "$([[ "$recorded" == "$client_id" ]] && echo yes || echo no)"
+    docker compose run --rm -T zitadelinit >/dev/null 2>&1
+    printf 'attack_pairing_rerun_secret_kept %s\n' "$([[ "$(sha256sum "$SETTINGS/oidc-client-secret" | cut -c1-16)" == "$secret_after" ]] && echo yes || echo no)"
+}
+
+pairing_attack
