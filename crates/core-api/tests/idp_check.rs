@@ -11,7 +11,8 @@ use axum::body::Body;
 use axum::Router;
 use core_api::idp_check::{
     await_verdict, read_status, reason_of, run_flight, verify_reply, BoundSession, BoundUser, IdpVerdict, IDP_CHECK_DEADLINE_SECONDS,
-    IDP_JOIN_GRACE_SECONDS, IDP_PRIVILEGED_FRESH_SECONDS, REASON_IDP_CLIENT_REFUSED, REASON_IDP_ENDED, REASON_IDP_UNBOUND, REASON_IDP_UNREACHABLE,
+    IDP_CHECK_LIMITS, IDP_JOIN_GRACE_SECONDS, IDP_PRIVILEGED_FRESH_SECONDS, REASON_IDP_CLIENT_REFUSED, REASON_IDP_ENDED, REASON_IDP_UNBOUND,
+    REASON_IDP_UNREACHABLE,
 };
 use core_api::model::{ApiState, OidcRuntime, Requirement, Rule};
 use core_api::state::{detached_pool, lock_auth};
@@ -98,6 +99,12 @@ const SMALL_POOL: u16 = 2;
 const STATUS_OK: u16 = 200;
 
 
+const STATUS_NO_CONTENT: u16 = 204;
+
+
+const DELETE_BODY_BYTES: usize = 2;
+
+
 const STATUS_UNAUTHORISED: u16 = 401;
 
 
@@ -164,6 +171,7 @@ struct Zit {
     arrived: Notify,
     gate: Gate,
     seen: Mutex<Vec<(String, String, usize)>>,
+    deadlines: Mutex<Vec<Duration>>,
 }
 
 
@@ -185,6 +193,7 @@ fn new_zit() -> Arc<Zit> {
             changed: Condvar::new(),
         },
         seen: Mutex::new(Vec::new()),
+        deadlines: Mutex::new(Vec::new()),
     })
 }
 
@@ -307,7 +316,10 @@ fn runtime_with(zit: Option<&Arc<Zit>>, fingerprint: &str) -> Result<OidcRuntime
             config: zitadel_config(),
             origin: ISSUER.to_owned(),
             login_prefix: "https://login.example/login/login?authRequest=".to_owned(),
-            http: Box::new(move |request, _limits: CallLimits| stand_in(&login, request)),
+            http: Box::new(move |request, limits: CallLimits| {
+                lock(&login.deadlines).push(limits.deadline);
+                stand_in(&login, request)
+            }),
             token: Box::new(move || {
                 if *lock(&tokens.mode) == Mode::NoToken {
                     Err(ZitadelError::TokenFile)
@@ -917,5 +929,225 @@ fn deferred_checks_are_counted_and_warned_only_at_powers_of_two() -> TestResult 
     let fx = fixture()?;
     let counts: Vec<u64> = (0..THREE_DEFERRALS).map(|_| core_api::idp_check::note_deferred(&fx.state)).collect();
     assert_eq!(counts, (1..=THREE_DEFERRALS).collect::<Vec<u64>>());
+    Ok(())
+}
+
+
+async fn pool_free(fx: &Fixture) -> TestResult {
+    let all = u32::from(core_api::idp_check::MAX_IDP_CHECKS);
+    drop(timeout(HANG_GUARD, fx.state.idp_pool.permits.acquire_many(all)).await??);
+    Ok(())
+}
+
+
+fn delete_failures(fx: &Fixture) -> u64 {
+    fx.state
+        .oidc
+        .load_full()
+        .and_then(|runtime| runtime.zitadel.as_ref().map(|zitadel| zitadel.delete_failures.load(Ordering::SeqCst)))
+        .unwrap_or(u64::MAX)
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn logout_revokes_first_and_deletes_the_zitadel_session_without_waiting_for_it() -> TestResult {
+    let zit = new_zit();
+    hold(&zit);
+    let fx = zitadel_fixture(&zit)?;
+    let token = mint(&fx, Some(binding(SESSION, DUE_SECONDS)))?;
+    let (router, owned) = (fx.router.clone(), token.clone());
+    let logout = tokio::spawn(async move {
+        let sent = request("POST", "/auth/logout", Some(&owned), Body::empty()).map_err(|error| error.to_string())?;
+        send_from(&router, client(1), sent)
+            .await
+            .map(|response| response.status().as_u16())
+            .map_err(|error| error.to_string())
+    });
+    timeout(HANG_GUARD, zit.arrived.notified()).await?;
+    let mut attempts = 0;
+    while !logout.is_finished() && attempts < WAIT_ATTEMPTS {
+        tokio::task::yield_now().await;
+        attempts += 1;
+    }
+    assert!(logout.is_finished(), "the reply waited for the Zitadel delete");
+    assert_eq!(logout.await?, Ok(STATUS_NO_CONTENT));
+    assert!(!session_exists(&fx, &token));
+    assert_eq!(status_of(&fx.router, "/auth/me", &token).await?, STATUS_UNAUTHORISED);
+    release(&zit);
+    pool_free(&fx).await?;
+    assert_eq!(
+        lock(&zit.seen).clone(),
+        [(
+            format!("DELETE /v2/sessions/{SESSION}"),
+            LOGIN_CLIENT_BEARER.to_owned(),
+            DELETE_BODY_BYTES
+        )]
+    );
+    assert_eq!(delete_failures(&fx), 0);
+    assert_eq!(lock(&zit.deadlines).clone(), [IDP_CHECK_LIMITS.deadline]);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_logout_burst_holds_permits_for_no_longer_than_a_check_deadline() -> TestResult {
+    let zit = new_zit();
+    hold(&zit);
+    let fx = zitadel_fixture(&zit)?;
+    let tokens = (0..usize::from(core_api::idp_check::MAX_IDP_CHECKS))
+        .map(|_| mint(&fx, Some(binding(SESSION, DUE_SECONDS))))
+        .collect::<Result<Vec<_>, _>>()?;
+    for token in &tokens {
+        assert_eq!(
+            call(&fx.router, "POST", "/auth/logout", Some(token)).await?.status().as_u16(),
+            STATUS_NO_CONTENT
+        );
+    }
+    let other = mint(&fx, Some(binding(SESSION, DUE_SECONDS)))?;
+    assert_eq!(status_of(&fx.router, "/auth/me", &other).await?, STATUS_UNAVAILABLE);
+    release(&zit);
+    pool_free(&fx).await?;
+    assert!(!lock(&zit.deadlines).is_empty());
+    assert!(lock(&zit.deadlines).iter().all(|deadline| *deadline == IDP_CHECK_LIMITS.deadline));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_failed_delete_after_logout_is_counted_and_the_reply_is_unchanged() -> TestResult {
+    for mode in [Mode::Down, Mode::NoToken] {
+        let zit = new_zit();
+        set_mode(&zit, mode);
+        let fx = zitadel_fixture(&zit)?;
+        let token = mint(&fx, Some(binding(SESSION, DUE_SECONDS)))?;
+        assert_eq!(
+            call(&fx.router, "POST", "/auth/logout", Some(&token)).await?.status().as_u16(),
+            STATUS_NO_CONTENT
+        );
+        pool_free(&fx).await?;
+        assert_eq!(delete_failures(&fx), 1, "{mode:?}");
+        assert!(!session_exists(&fx, &token));
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn logout_at_the_pool_cap_still_ends_the_session_and_counts_the_skipped_delete() -> TestResult {
+    let zit = new_zit();
+    let fx = zitadel_fixture_sized(&zit, Some(0))?;
+    let token = mint(&fx, Some(binding(SESSION, DUE_SECONDS)))?;
+    assert_eq!(status_of(&fx.router, "/auth/me", &token).await?, STATUS_UNAVAILABLE);
+    assert_eq!(
+        call(&fx.router, "POST", "/auth/logout", Some(&token)).await?.status().as_u16(),
+        STATUS_NO_CONTENT
+    );
+    assert!(!session_exists(&fx, &token));
+    assert_eq!(delete_failures(&fx), 1);
+    assert_eq!(calls(&zit), 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn logout_makes_no_delete_for_an_unbound_session_or_a_runtime_that_is_gone() -> TestResult {
+    let zit = new_zit();
+    let fx = zitadel_fixture(&zit)?;
+    let unbound = mint(&fx, None)?;
+    assert_eq!(
+        call(&fx.router, "POST", "/auth/logout", Some(&unbound)).await?.status().as_u16(),
+        STATUS_NO_CONTENT
+    );
+    let replaced = mint(&fx, Some(binding(SESSION, 1)))?;
+    fx.state.oidc.store(Some(Arc::new(runtime_with(Some(&zit), "another")?)));
+    assert_eq!(
+        call(&fx.router, "POST", "/auth/logout", Some(&replaced)).await?.status().as_u16(),
+        STATUS_NO_CONTENT
+    );
+    let removed = mint(&fx, Some(binding(SESSION, 1)))?;
+    fx.state.oidc.store(Some(Arc::new(runtime_with(None, FINGERPRINT)?)));
+    assert_eq!(
+        call(&fx.router, "POST", "/auth/logout", Some(&removed)).await?.status().as_u16(),
+        STATUS_NO_CONTENT
+    );
+    assert_eq!(calls(&zit), 0);
+    assert!(![&unbound, &replaced, &removed].iter().any(|token| session_exists(&fx, token)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_check_whose_requester_left_still_audits_the_end_it_caused() -> TestResult {
+    let zit = new_zit();
+    hold(&zit);
+    set_mode(&zit, Mode::Gone);
+    let fx = zitadel_fixture(&zit)?;
+    let token = mint(&fx, Some(binding(SESSION, DUE_SECONDS)))?;
+    let mut set = JoinSet::new();
+    spawn_get(&mut set, &fx.router, "/auth/me", token.clone());
+    timeout(HANG_GUARD, zit.arrived.notified()).await?;
+    set.abort_all();
+    assert!(set.join_next().await.is_some_and(|joined| joined.is_err()));
+    release(&zit);
+    pool_free(&fx).await?;
+    let mut attempts = 0;
+    while !lock_flights_empty(&fx) && attempts < WAIT_ATTEMPTS {
+        tokio::task::yield_now().await;
+        attempts += 1;
+    }
+    assert!(!session_exists(&fx, &token));
+    assert_eq!(reasons(&fx)?, [REASON_IDP_ENDED]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_logout_whose_revoke_failed_makes_no_delete() -> TestResult {
+    let zit = new_zit();
+    let runtime = runtime_with(Some(&zit), FINGERPRINT)?;
+    let fx = fixture_with(move |state| {
+        Ok(ApiState {
+            oidc: ArcSwapOption::from_pointee(runtime),
+            audit: core_audit::log::new_log(
+                std::fs::File::open("/dev/null")?,
+                core_audit::model::GENESIS_HASH,
+                core_audit::log::sync_file,
+            ),
+            ..state
+        })
+    })?;
+    let token = mint(&fx, Some(binding(SESSION, 1)))?;
+    let reply = call(&fx.router, "POST", "/auth/logout", Some(&token)).await?;
+    assert_ne!(reply.status().as_u16(), STATUS_NO_CONTENT);
+    pool_free(&fx).await?;
+    assert_eq!(calls(&zit), 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_unseen_end_whose_audit_fails_is_logged_and_never_panics() -> TestResult {
+    LazyLock::force(&LOGGING);
+    let fx = fixture_with(|state| {
+        Ok(ApiState {
+            audit: core_audit::log::new_log(
+                std::fs::File::open("/dev/null")?,
+                core_audit::model::GENESIS_HASH,
+                core_audit::log::sync_file,
+            ),
+            ..state
+        })
+    })?;
+    let origin = core_api::idp_check::Origin {
+        request_id: "req".to_owned(),
+        actor: "oidc:user".to_owned(),
+        route: "GET /auth/me".to_owned(),
+        source: "10.0.0.1".to_owned(),
+        forwarded_by: Some("10.0.0.2".to_owned()),
+    };
+    core_api::idp_check::note_unseen_end(&fx.state, &origin, IdpVerdict::Ended(REASON_IDP_ENDED), 1);
+    core_api::idp_check::note_unseen_end(&fx.state, &origin, IdpVerdict::Fresh, 1);
+    core_api::idp_check::note_unseen_end(&fx.state, &origin, IdpVerdict::Ended(REASON_IDP_ENDED), TWO_CALLS);
+    assert!(audit_lines(&fx)?.is_empty());
     Ok(())
 }

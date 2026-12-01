@@ -1,4 +1,5 @@
 use crate::failure::{auth_failure, reply};
+use crate::idp_check::delete_after_logout;
 use crate::middleware::{body_deadline, edge, guard, limit, rate_key};
 use crate::model::{
     ApiError, ApiState, Authenticated, ErrorBody, ErrorDetail, HealthReply, LoginBody, LoginReply, MeReply, PasskeyFinishBody, PasskeyStartBody,
@@ -23,7 +24,7 @@ use core_auth::service::{
     audit_name, is_break_glass, login as core_login, marked, record, revoke_token, Context, LoginRequest, State as AuthState, ACTION_LOGIN,
     DUMMY_HASH,
 };
-use core_auth::session::revoke_session;
+use core_auth::session::{hash_token, revoke_session};
 use core_auth::store::{update_store_file, Updated};
 use core_auth::types::AccountMap;
 use secrecy::{ExposeSecret, SecretString};
@@ -460,8 +461,12 @@ pub fn logout_flow(app: &ApiState, request_id: &str, session: &Authenticated) ->
     let inputs = auth_inputs(app);
     let context = auth_context(app, request_id, &app.verify, &inputs);
     let token = session.token.expose_secret();
+    let bound = auth.sessions.get(&hash_token(token)).and_then(|held| held.idp.clone());
     revoke_token(&mut auth, &context, now, token, token)
-        .map(|()| StatusCode::NO_CONTENT.into_response())
+        .map(|()| {
+            bound.into_iter().for_each(|binding| delete_after_logout(app, binding));
+            StatusCode::NO_CONTENT.into_response()
+        })
         .map_err(|failure| auth_failure(&failure))
 }
 
