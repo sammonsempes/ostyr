@@ -10,8 +10,10 @@ use intel_feeds::model::{Ioc, IocType};
 use intel_feeds::read::{collect_iocs_timed, total_bad, BadRows, ReadError, DEFAULT_CAPS};
 use intel_feeds::retro::{validate_retro, RetroError, RetroSettings};
 use intel_feeds::types::ElapsedFn;
+use metric_alerts::fetch::{load_fetch_settings, FetchError};
 use serde::Deserialize;
 use std::collections::BTreeSet;
+use std::path::Path;
 use thiserror::Error;
 use time::OffsetDateTime;
 use tracing::warn;
@@ -73,6 +75,16 @@ pub enum IntelTriggerError {
     ReaderIsLoader,
     #[error("reader or retro budget refused")]
     Retro(#[from] RetroError),
+}
+
+
+/// Why a reader is refused at use, whatever `validate_intel_trigger` said at load.
+#[derive(Debug, Error)]
+pub enum ReaderUseError {
+    #[error("the hunt ClickHouse settings could not be read")]
+    Loader(#[source] FetchError),
+    #[error("the reader's user is the hunt-packs ClickHouse user")]
+    SameUser,
 }
 
 
@@ -229,4 +241,11 @@ pub fn indicators_via(
 /// The production read: intel-feeds' `collect_iocs_timed` on the tenant's reader.
 pub fn live_indicators(reader: &ClickhouseConfig, now: OffsetDateTime, elapsed: &ElapsedFn) -> Result<IndicatorSet, IndicatorError> {
     indicators_via(collect_iocs_timed, reader, now, elapsed)
+}
+
+
+/// The reader's user against the user of the hunt's own `clickhouse_settings`, read again now: the file can change without a `hunt.yaml` reload.
+pub fn check_reader_at_use(reader: &ClickhouseConfig, clickhouse_settings: &Path) -> Result<(), ReaderUseError> {
+    let loader = load_fetch_settings(clickhouse_settings).map_err(ReaderUseError::Loader)?;
+    (loader.user != reader.user).then_some(()).ok_or(ReaderUseError::SameUser)
 }
