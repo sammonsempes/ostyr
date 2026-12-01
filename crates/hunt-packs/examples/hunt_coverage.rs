@@ -46,6 +46,7 @@ async fn query_rows(client: &Client, scope: &TenantScope, sql: &'static str, par
             match param {
                 Param::Text(text) => Box::new(text),
                 Param::Int(number) => Box::new(number),
+                Param::TextArray(items) => Box::new(items),
             }
         })
         .collect();
