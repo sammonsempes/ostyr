@@ -6287,6 +6287,7 @@ dependencies = [
  "unicode-general-category",
  "ureq 3.5.1",
  "url",
+ "visible-text",
  "vuln-match",
  "walkdir",
  "zeroize",
