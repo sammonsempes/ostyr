@@ -1,6 +1,7 @@
 use crate::error::PushError;
 use crate::model::{Batch, Batcher, DeadLetter, Document, FlushReport, Message};
 use crate::parse::{check_message, is_host_metrics, truncate_reason};
+use crate::pipeline::poison_text;
 use crate::settings::{IngestSettings, MODULE};
 use crate::types::{ClockFn, SinkFn, SleepFn};
 use core_config::reload::{current_config, ReloadEngine};
@@ -95,9 +96,8 @@ pub fn skip(batch: &mut Batch, message: &Message, now: OffsetDateTime) {
 }
 
 
-/// Oversize and unparsable messages become dead letters; a valid one is refused when the buffer cap would be exceeded.
-pub fn push(batcher: &mut Batcher, message: &Message) -> Result<Option<FlushReport>, PushError> {
-    let settings = current_config(&batcher.settings);
+/// Puts a message in the open batch with no flush: oversize and unparsable ones become dead letters, a valid one is refused when the cap would be exceeded.
+pub fn stage(batcher: &mut Batcher, settings: &IngestSettings, message: &Message) -> Result<OffsetDateTime, PushError> {
     let now = (batcher.clock)();
     let verdict = check_message(&message.payload, settings.max_message_bytes);
     let other_tenant = batcher.batch.tenant.as_ref().filter(|open| **open != message.tenant);
@@ -113,11 +113,19 @@ pub fn push(batcher: &mut Batcher, message: &Message) -> Result<Option<FlushRepo
         })
     } else if message.payload.len() <= settings.max_message_bytes && is_host_metrics(&message.payload) {
         skip(&mut batcher.batch, message, now);
-        Ok(is_due(&batcher.batch, &settings, now).then(|| flush_with(batcher, &settings)))
+        Ok(now)
     } else {
         admit(&mut batcher.batch, message, verdict, now);
-        Ok(is_due(&batcher.batch, &settings, now).then(|| flush_with(batcher, &settings)))
+        Ok(now)
     }
+}
+
+
+/// `stage`, then a flush when the batch is due.
+pub fn push(batcher: &mut Batcher, message: &Message) -> Result<Option<FlushReport>, PushError> {
+    let settings = current_config(&batcher.settings);
+    let now = stage(batcher, &settings, message)?;
+    Ok(is_due(&batcher.batch, &settings, now).then(|| flush_with(batcher, &settings)))
 }
 
 
@@ -129,7 +137,7 @@ pub fn tick(batcher: &mut Batcher) -> Option<FlushReport> {
 }
 
 
-/// Retries the sink with exponential backoff; `None` once it accepted the batch, else the last error.
+/// Retries the sink with exponential backoff; `None` once it accepted the batch, else the last error. A ParseError answer is final: no retry.
 pub fn deliver(batcher: &Batcher, settings: &IngestSettings, tenant: &str, documents: &[Document]) -> Option<String> {
     let mut failure = Some(NO_ATTEMPT.to_owned());
     (0..settings.retry_attempts).any(|attempt| match (batcher.sink)(tenant, documents) {
@@ -140,11 +148,12 @@ pub fn deliver(batcher: &Batcher, settings: &IngestSettings, tenant: &str, docum
         Err(error) => {
             let bounded = truncate_reason(&error.to_string());
             warn!(attempt, error = %bounded, "sink refused the batch");
+            let deterministic = bounded == poison_text();
             failure = Some(bounded);
-            if attempt + 1 < settings.retry_attempts {
+            if !deterministic && attempt + 1 < settings.retry_attempts {
                 (batcher.sleep)(backoff_delay(settings, attempt));
             }
-            false
+            deterministic
         }
     });
     failure
