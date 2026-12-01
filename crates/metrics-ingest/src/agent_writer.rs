@@ -1,5 +1,6 @@
 use crate::agent_asset::{
-    admit_write, agent_observation, descriptive_of, release_slot, Admission, FieldRefusal, RateState, CMDB_WRITE_INTERVAL_SECONDS, MAX_TRACKED_AGENTS,
+    admit_write, agent_observation, descriptive_of, rate_standing, release_slot, Admission, FieldRefusal, RateState, CMDB_WRITE_INTERVAL_SECONDS,
+    MAX_TRACKED_AGENTS,
 };
 use crate::types::{ClockFn, CmdbEngine, Tally, WriteFn};
 use cmdb::alerting::{reconcile_with_alerts, AlertCounts};
@@ -215,6 +216,16 @@ pub fn warn_due(shared: &CmdbShared, tenant: &str, reason: &'static str, now_sec
 pub fn warn_refusal(shared: &CmdbShared, tenant: &str, reason: &'static str, now_secs: u64) {
     if warn_due(shared, tenant, reason, now_secs) {
         warn!(tenant, reason, "cmdb agent write refused");
+    }
+}
+
+
+/// Names the victim tenant with its count, its share and the tenant count; never an agent id.
+pub fn warn_rate_refusal(front: &CmdbFront, tenant: &str, reason: &'static str, now_secs: u64) {
+    if warn_due(&front.shared, tenant, reason, now_secs) {
+        let standing = rate_standing(&front.rate, tenant);
+        let (count, share, tenants) = (standing.count, standing.share, standing.tenants);
+        warn!(tenant, reason, count, share, tenants, "cmdb agent rate refused");
     }
 }
 
@@ -460,7 +471,14 @@ pub fn admit_and_queue(front: &mut CmdbFront, tally: &mut Tally, scope: TenantSc
             count(tally, "cmdb_tenant_queue_full", 1);
             warn_refusal(&front.shared, offer.tenant, "cmdb_tenant_queue_full", now_secs);
         }
-        Admission::RateTableFull => count(tally, "cmdb_rate_table_full", 1),
+        Admission::RateShareFull => {
+            count(tally, "cmdb_rate_share_full", 1);
+            warn_rate_refusal(front, offer.tenant, "cmdb_rate_share_full", now_secs);
+        }
+        Admission::RateTableFull => {
+            count(tally, "cmdb_rate_table_full", 1);
+            warn_rate_refusal(front, offer.tenant, "cmdb_rate_table_full", now_secs);
+        }
         Admission::Admit => {
             if let Some(job) = build_job(tally, scope, offer) {
                 queue_job(front, tally, job);
@@ -487,5 +505,9 @@ pub fn log_cycle(tally: &Tally) {
     if refused > 0 {
         let max = MAX_TRACKED_AGENTS;
         warn!(refused, max, "cmdb agent rate table full");
+    }
+    let share_refused = tally.get("cmdb_rate_share_full").copied().unwrap_or(0);
+    if share_refused > 0 {
+        warn!(share_refused, "cmdb agent rate share full");
     }
 }
