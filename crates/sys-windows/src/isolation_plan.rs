@@ -51,6 +51,9 @@ pub const PROTOCOL_ICMPV6: u8 = 58;
 pub const ICMPV6_PACKET_TOO_BIG: u16 = 2;
 
 
+pub const ICMPV6_MLD_QUERY: u16 = 130;
+
+
 pub const ICMPV6_ROUTER_SOLICITATION: u16 = 133;
 
 
@@ -144,10 +147,19 @@ const LAYER_FORWARD_V4: Guid = 0xa82a_cc24_4ee1_4ee1_b465_fd1d_25cb_10a4;
 const LAYER_FORWARD_V6: Guid = 0x7b96_4818_19c7_493a_b71f_832c_3684_d28c;
 
 
+const LAYER_INBOUND_TRANSPORT_V4: Guid = 0x5926_dfc8_e3cf_4426_a283_dc39_3f5d_0f9d;
+
+
+const LAYER_INBOUND_TRANSPORT_V6: Guid = 0x634a_869f_fc23_4b90_b0c1_bf62_0a36_ae6f;
+
+
 const ALE_LAYERS: [Layer; 4] = [Layer::ConnectV4, Layer::ConnectV6, Layer::RecvAcceptV4, Layer::RecvAcceptV6];
 
 
 const FORWARD_LAYERS: [Layer; 2] = [Layer::ForwardV4, Layer::ForwardV6];
+
+
+const TRANSPORT_LAYERS: [Layer; 2] = [Layer::InboundTransportV4, Layer::InboundTransportV6];
 
 
 const ND_CONNECT_TYPES: [u16; 3] = [ICMPV6_ROUTER_SOLICITATION, ICMPV6_NEIGHBOUR_SOLICITATION, ICMPV6_NEIGHBOUR_ADVERTISEMENT];
@@ -191,12 +203,14 @@ pub fn layer_key(layer: Layer) -> Guid {
         Layer::RecvAcceptV6 => LAYER_RECV_ACCEPT_V6,
         Layer::ForwardV4 => LAYER_FORWARD_V4,
         Layer::ForwardV6 => LAYER_FORWARD_V6,
+        Layer::InboundTransportV4 => LAYER_INBOUND_TRANSPORT_V4,
+        Layer::InboundTransportV6 => LAYER_INBOUND_TRANSPORT_V6,
         Layer::Other(key) => key,
     }
 }
 
 
-/// The layer of a GUID: one of the six isolation layers or `Other`.
+/// The layer of a GUID: one of the eight isolation layers or `Other`.
 pub fn layer_from_key(key: Guid) -> Layer {
     [
         Layer::ConnectV4,
@@ -205,6 +219,8 @@ pub fn layer_from_key(key: Guid) -> Layer {
         Layer::RecvAcceptV6,
         Layer::ForwardV4,
         Layer::ForwardV6,
+        Layer::InboundTransportV4,
+        Layer::InboundTransportV6,
     ]
     .into_iter()
     .find(|layer| layer_key(*layer) == key)
@@ -312,13 +328,13 @@ fn loopback_permit(layer: Layer) -> FilterSpec {
 }
 
 
-fn endpoint_permit(endpoint: &SocketAddr) -> FilterSpec {
-    let (connect, address) = match endpoint.ip() {
-        IpAddr::V4(v4) => (Layer::ConnectV4, ConditionValue::Uint32(u32::from(v4))),
-        IpAddr::V6(v6) => (Layer::ConnectV6, ConditionValue::Bytes16(v6.octets())),
+fn endpoint_permit(endpoint: &SocketAddr, v4_layer: Layer, v6_layer: Layer) -> FilterSpec {
+    let (layer, address) = match endpoint.ip() {
+        IpAddr::V4(v4) => (v4_layer, ConditionValue::Uint32(u32::from(v4))),
+        IpAddr::V6(v6) => (v6_layer, ConditionValue::Bytes16(v6.octets())),
     };
     permit(
-        connect,
+        layer,
         vec![
             equal(Field::RemoteAddress, address),
             equal(Field::RemotePort, ConditionValue::Uint16(endpoint.port())),
@@ -338,16 +354,24 @@ fn icmp(layer: Layer, protocol: u8, message_type: u16, code: Option<u16>) -> Fil
 }
 
 
+fn dhcp_ports(client: u16, server: u16) -> Vec<Condition> {
+    vec![
+        equal(Field::Protocol, ConditionValue::Uint8(PROTOCOL_UDP)),
+        equal(Field::LocalPort, ConditionValue::Uint16(client)),
+        equal(Field::RemotePort, ConditionValue::Uint16(server)),
+    ]
+}
+
+
 fn dhcp(layer: Layer, client: u16, server: u16) -> FilterSpec {
-    permit(
-        layer,
-        vec![
-            equal(Field::Protocol, ConditionValue::Uint8(PROTOCOL_UDP)),
-            equal(Field::LocalPort, ConditionValue::Uint16(client)),
-            equal(Field::RemotePort, ConditionValue::Uint16(server)),
-            equal(Field::AleUserId, ConditionValue::Descriptor(dhcp_descriptor())),
-        ],
-    )
+    let mut conditions = dhcp_ports(client, server);
+    conditions.push(equal(Field::AleUserId, ConditionValue::Descriptor(dhcp_descriptor())));
+    permit(layer, conditions)
+}
+
+
+fn transport_dhcp(layer: Layer, client: u16, server: u16) -> FilterSpec {
+    permit(layer, dhcp_ports(client, server))
 }
 
 
@@ -384,19 +408,38 @@ pub fn render_plan(plan: &IsolationPlan) -> Result<Vec<FilterSpec>, IsolationErr
     let blocks = ALE_LAYERS
         .into_iter()
         .chain(FORWARD_LAYERS)
+        .chain(TRANSPORT_LAYERS)
         .map(|layer| filter(layer, Action::Block, BLOCK_WEIGHT, Vec::new()));
-    let loopbacks = ALE_LAYERS.into_iter().map(loopback_permit);
-    let endpoints = plan.endpoints.iter().map(endpoint_permit);
+    let loopbacks = ALE_LAYERS.into_iter().chain(TRANSPORT_LAYERS).map(loopback_permit);
+    let endpoints = plan
+        .endpoints
+        .iter()
+        .map(|endpoint| endpoint_permit(endpoint, Layer::ConnectV4, Layer::ConnectV6));
+    let replies = plan
+        .endpoints
+        .iter()
+        .map(|endpoint| endpoint_permit(endpoint, Layer::InboundTransportV4, Layer::InboundTransportV6));
     let connect_nd = ND_CONNECT_TYPES
         .into_iter()
         .map(|kind| icmp(Layer::ConnectV6, PROTOCOL_ICMPV6, kind, None));
     let accept_nd = ND_ACCEPT_TYPES
         .into_iter()
         .map(|kind| icmp(Layer::RecvAcceptV6, PROTOCOL_ICMPV6, kind, None));
+    let transport_nd = ND_ACCEPT_TYPES
+        .into_iter()
+        .chain([ICMPV6_MLD_QUERY])
+        .map(|kind| icmp(Layer::InboundTransportV6, PROTOCOL_ICMPV6, kind, None));
     let path_mtu = [
         icmp(Layer::RecvAcceptV6, PROTOCOL_ICMPV6, ICMPV6_PACKET_TOO_BIG, None),
         icmp(
             Layer::RecvAcceptV4,
+            PROTOCOL_ICMP,
+            ICMPV4_DESTINATION_UNREACHABLE,
+            Some(ICMPV4_FRAGMENTATION_NEEDED),
+        ),
+        icmp(Layer::InboundTransportV6, PROTOCOL_ICMPV6, ICMPV6_PACKET_TOO_BIG, None),
+        icmp(
+            Layer::InboundTransportV4,
             PROTOCOL_ICMP,
             ICMPV4_DESTINATION_UNREACHABLE,
             Some(ICMPV4_FRAGMENTATION_NEEDED),
@@ -407,11 +450,15 @@ pub fn render_plan(plan: &IsolationPlan) -> Result<Vec<FilterSpec>, IsolationErr
         dhcp(Layer::RecvAcceptV4, DHCPV4_CLIENT_PORT, DHCPV4_SERVER_PORT),
         dhcp(Layer::ConnectV6, DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT),
         dhcp(Layer::RecvAcceptV6, DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT),
+        transport_dhcp(Layer::InboundTransportV4, DHCPV4_CLIENT_PORT, DHCPV4_SERVER_PORT),
+        transport_dhcp(Layer::InboundTransportV6, DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT),
     ];
     Ok(normalise(
         blocks
             .chain(loopbacks)
             .chain(endpoints)
+            .chain(replies)
+            .chain(transport_nd)
             .chain(connect_nd)
             .chain(accept_nd)
             .chain(path_mtu)

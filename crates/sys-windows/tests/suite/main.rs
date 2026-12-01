@@ -6,6 +6,7 @@ mod descriptor;
 mod isolation_native;
 mod isolation_plan;
 mod isolation_status;
+mod isolation_transport;
 mod isolation_wire;
 mod job_command;
 #[cfg(windows)]

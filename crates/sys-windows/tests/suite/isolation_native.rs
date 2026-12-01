@@ -51,6 +51,8 @@ fn the_layer_keys_are_the_platform_ones() -> TestResult {
     assert_eq!(layer_key(Layer::RecvAcceptV6), wfp::FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6.to_u128());
     assert_eq!(layer_key(Layer::ForwardV4), wfp::FWPM_LAYER_IPFORWARD_V4.to_u128());
     assert_eq!(layer_key(Layer::ForwardV6), wfp::FWPM_LAYER_IPFORWARD_V6.to_u128());
+    assert_eq!(layer_key(Layer::InboundTransportV4), wfp::FWPM_LAYER_INBOUND_TRANSPORT_V4.to_u128());
+    assert_eq!(layer_key(Layer::InboundTransportV6), wfp::FWPM_LAYER_INBOUND_TRANSPORT_V6.to_u128());
     Ok(())
 }
 
