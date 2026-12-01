@@ -47,6 +47,12 @@ pub enum PlatformError {
     MissingMetricsOtlpSettings,
     #[error("the metrics_otlp module has no runtime")]
     MissingMetricsOtlpRuntime,
+    #[error("settings.metrics.fetch_settings is required by the metrics module")]
+    MissingMetricsSettings,
+    #[error("settings.metrics.fetch_settings is refused")]
+    MetricsSettings,
+    #[error("the metrics module has no runtime")]
+    MissingMetricsRuntime,
     #[error("a selected module has no connection semaphore")]
     MissingPermits,
 }

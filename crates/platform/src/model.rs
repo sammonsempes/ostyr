@@ -20,4 +20,5 @@ pub enum Module {
     Commands,
     Events,
     MetricsOtlp,
+    Metrics,
 }

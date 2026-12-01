@@ -10,6 +10,7 @@ use crate::merge::{
     check_page_tenant, load_page_services, migration_plan, module_parts, modules_of, page_file_of, silences_file_of, start_only_keys,
     weights_file_of, Runtimes, ACTOR,
 };
+use crate::metrics::{metrics_file_of, open_metrics};
 use crate::metrics_otlp::{append_record, metrics_otlp_files_of, open_metrics_otlp};
 use crate::model::Module;
 use crate::permits::{module_semaphores, start_permits};
@@ -100,6 +101,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     require_tls(&loaded.settings, &modules)?;
     let commands_files = commands_files_of(&loaded.settings, &modules)?;
     let events_file = events_file_of(&loaded.settings, &modules)?;
+    let metrics_file = metrics_file_of(&loaded.settings, &modules)?;
     let page = page_file_of(&loaded.settings, &modules)?
         .map(|file| load_page_services(&file))
         .transpose()?
@@ -190,6 +192,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         (Some(runtime), Some(file)) => Some(keep_live(&runtime.settings, file)?),
         _ => None,
     };
+    let metrics = metrics_file.as_deref().map(open_metrics).transpose()?;
     let commands = commands_files
         .as_ref()
         .map(|files| open_commands(files, Path::new(module_file), &tenant, &loaded.name, &listener))
@@ -222,6 +225,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             commands: commands.as_ref(),
             events: events.as_ref(),
             metrics_otlp: metrics_otlp.as_ref(),
+            metrics: metrics.as_ref(),
             silences: silence_engine.as_ref(),
             clock: None,
         },

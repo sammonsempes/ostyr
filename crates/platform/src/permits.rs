@@ -48,7 +48,7 @@ pub fn module_cap(module: Module) -> usize {
         | Module::AttackPaths
         | Module::Playbooks => SMALL_CAP,
         Module::Traces | Module::MetricsOtlp => NO_PG_CAP,
-        Module::Commands | Module::Events => SMALL_CAP,
+        Module::Commands | Module::Events | Module::Metrics => SMALL_CAP,
     }
 }
 
@@ -56,7 +56,7 @@ pub fn module_cap(module: Module) -> usize {
 /// The PostgreSQL connections a module can hold, split from its semaphore size: traces holds none.
 pub fn pg_cap(module: Module) -> usize {
     match module {
-        Module::Traces | Module::Events | Module::MetricsOtlp => NO_PG_CAP,
+        Module::Traces | Module::Events | Module::MetricsOtlp | Module::Metrics => NO_PG_CAP,
         other => module_cap(other),
     }
 }
@@ -90,6 +90,7 @@ pub fn module_name(module: Module) -> &'static str {
         Module::Commands => "commands",
         Module::Events => "events",
         Module::MetricsOtlp => "metrics_otlp",
+        Module::Metrics => "metrics",
     }
 }
 

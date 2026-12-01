@@ -89,7 +89,10 @@ fn the_budget_covers_every_cap_the_cancel_connection_and_the_late_close() -> Tes
 #[test]
 fn every_module_has_exactly_one_row_with_a_cap_and_a_name_that_parses_back() -> TestResult {
     let names = Module::VARIANTS.iter().map(|module| module_name(*module)).collect::<Vec<_>>();
-    assert_eq!(names.join(", "), format!("{ALL_MODULES}, traces, commands, events, metrics_otlp"));
+    assert_eq!(
+        names.join(", "),
+        format!("{ALL_MODULES}, traces, commands, events, metrics_otlp, metrics")
+    );
     for module in all_modules() {
         assert_eq!(
             module_cap(module) > 0,
