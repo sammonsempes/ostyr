@@ -30,6 +30,12 @@ pub const FILE_RING_NAME: &str = "FILE_EVENTS";
 pub const FILE_DROPS_NAME: &str = "FILE_DROPS";
 
 
+pub const FILE_OWN_SKIPPED_NAME: &str = "FILE_OWN_SKIPPED";
+
+
+pub const OWN_TGID_GLOBAL: &str = "OWN_TGID";
+
+
 pub const RODATA_NAME: &str = ".rodata";
 
 
@@ -54,6 +60,7 @@ pub struct ProbeSpec {
     pub program: &'static str,
     pub ring: &'static str,
     pub drops: &'static str,
+    pub skipped: Option<&'static str>,
     pub events: &'static str,
     pub attach: AttachKind,
 }
@@ -65,6 +72,7 @@ pub const EXEC_PROBE: ProbeSpec = ProbeSpec {
     program: PROGRAM_NAME,
     ring: RING_NAME,
     drops: DROPS_NAME,
+    skipped: None,
     events: EXEC_EVENTS_TEXT,
     attach: AttachKind::TracePoint {
         category: "sched",
@@ -79,6 +87,7 @@ pub const FILE_PROBE: ProbeSpec = ProbeSpec {
     program: FILE_PROGRAM_NAME,
     ring: FILE_RING_NAME,
     drops: FILE_DROPS_NAME,
+    skipped: Some(FILE_OWN_SKIPPED_NAME),
     events: "file opens",
     attach: AttachKind::FExit { function: FILE_FUNCTION },
 };
@@ -135,7 +144,10 @@ fn section_matches(attach: &AttachKind, section: &ProgramSection) -> bool {
 
 fn probe_maps_ok(object: &Object, spec: &ProbeSpec) -> Result<(), ShapeError> {
     map_type_is(&object.maps, spec.ring, BPF_MAP_TYPE_RINGBUF as u32)?;
-    map_type_is(&object.maps, spec.drops, BPF_MAP_TYPE_PERCPU_ARRAY as u32)
+    map_type_is(&object.maps, spec.drops, BPF_MAP_TYPE_PERCPU_ARRAY as u32)?;
+    spec.skipped
+        .iter()
+        .try_for_each(|name| map_type_is(&object.maps, name, BPF_MAP_TYPE_PERCPU_ARRAY as u32))
 }
 
 
@@ -151,10 +163,12 @@ fn probe_program_ok(object: &Object, spec: &ProbeSpec) -> Result<(), ShapeError>
 pub fn check_shape_for(object: &Object, table: &[ProbeSpec]) -> Result<(), ShapeError> {
     let unpinned = object.maps.values().all(|map| map.pinning() == PinningType::None);
     unpinned.then_some(()).ok_or(ShapeError::PinnedMap)?;
-    let known = object
-        .maps
-        .keys()
-        .all(|name| name == RODATA_NAME || table.iter().any(|spec| spec.ring == name || spec.drops == name));
+    let known = object.maps.keys().all(|name| {
+        name == RODATA_NAME
+            || table
+                .iter()
+                .any(|spec| spec.ring == name || spec.drops == name || spec.skipped == Some(name.as_str()))
+    });
     known.then_some(()).ok_or(ShapeError::ExtraMap)?;
     table.iter().try_for_each(|spec| probe_maps_ok(object, spec))?;
     let rodata = object.maps.get(RODATA_NAME).ok_or(ShapeError::MissingMap(RODATA_NAME))?;

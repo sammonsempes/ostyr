@@ -151,7 +151,7 @@ fn a_stop_set_before_the_attach_attaches_nothing_and_leaves_no_program() -> Resu
     let before = program_ids()?;
     let stop = AtomicBool::new(true);
     let attached = AtomicBool::new(false);
-    let polls = run_exec_probe(&stop, 1, &mut |_, _| attached.store(true, Ordering::Relaxed), &mut |_| ())?;
+    let polls = run_exec_probe(&stop, 1, 0, &mut |_, _| attached.store(true, Ordering::Relaxed), &mut |_| ())?;
     assert_eq!(polls, 0);
     assert!(!attached.load(Ordering::Relaxed), "the probe attached after the stop flag was set");
     let fresh: Vec<u32> = program_ids()?.into_iter().filter(|id| !before.contains(id)).collect();
@@ -175,7 +175,7 @@ fn a_table_naming_a_missing_section_fails_whole_and_named_and_loads_nothing() ->
         program: GHOST_PROGRAM,
         ..EXEC_PROBE
     };
-    let refused = prepare_probes_from_bytes(&bytes, &[EXEC_PROBE, FILE_PROBE, ghost])
+    let refused = prepare_probes_from_bytes(&bytes, &[EXEC_PROBE, FILE_PROBE, ghost], 0)
         .err()
         .ok_or("a missing section loaded")?;
     assert_eq!(refused, LoadError::Shape(ShapeError::MissingProgram(GHOST_PROGRAM)));
@@ -211,7 +211,7 @@ fn a_refused_file_program_leaves_exec_running_and_is_named() -> Result<(), Box<d
         name: REFUSED_FILE_PROBE,
         ..FILE_PROBE
     };
-    let mut probe = prepare_probes_from_bytes(&bytes, &[EXEC_PROBE, FILE_PROBE, refused])?;
+    let mut probe = prepare_probes_from_bytes(&bytes, &[EXEC_PROBE, FILE_PROBE, refused], 0)?;
     assert_eq!(probe.unavailable.len(), 1, "unavailable probes: {:?}", probe.unavailable);
     let lost = probe.unavailable.first().ok_or("no unavailable probe")?;
     assert_eq!(lost.probe, REFUSED_FILE_PROBE);
@@ -559,7 +559,7 @@ fn refuse_filename(_btf: &[u8]) -> Result<u32, Unsupported> {
 #[test]
 fn a_refused_filename_lookup_leaves_exec_running_with_the_sentinel_and_no_name() -> Result<(), Box<dyn Error>> {
     let bytes = read_object(Path::new(EXEC_OBJECT_PATH))?;
-    let mut probe = prepare_probes_with(&bytes, &[EXEC_PROBE, FILE_PROBE], refuse_filename)?;
+    let mut probe = prepare_probes_with(&bytes, &[EXEC_PROBE, FILE_PROBE], 0, refuse_filename)?;
     attach_exec_probe(&mut probe)?;
     let child = run_true_as_nobody()?;
     let record = last_record_of(&mut probe, child)?;

@@ -298,6 +298,7 @@ const STEP: Duration = Duration::from_millis(1);
 fn probe_until_stopped(
     stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     attached: &mut dyn FnMut(&[ebpf_probes::error::FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ebpf_probes::drain::ProbeDrain>),
 ) -> agent_linux::types::ProbeResult {

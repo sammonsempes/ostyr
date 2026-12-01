@@ -1,6 +1,6 @@
 use crate::error::SourceError;
 use crate::exec_events::{deliver_or_stop, exec_drain, Delivery, ExecSink, ThreadDelivery};
-use crate::file_events::{deliver_file_or_stop, file_drain, FileDelivery};
+use crate::file_events::{add_own_kernel, deliver_file_or_stop, file_drain, file_own_skipped, kernel_own_tgid, FileDelivery};
 use crate::types::{ProbeFn, ProbeJob, ProbeResult, SharedExecProbe, SpawnFn};
 use agent_channel::types::PauseFn;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
@@ -153,6 +153,7 @@ pub struct ProbeEnv {
 pub fn not_built(
     _stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -226,6 +227,7 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
     let (job_stop, job_loaded, attached_loaded, job_records) = (Arc::clone(&stop), Arc::clone(&loaded), Arc::clone(&loaded), Arc::clone(&records));
     let job_attached = Arc::clone(&attached);
     let (probe, sink) = (env.probe, env.sink.clone());
+    let own_tgid = kernel_own_tgid(&sink.own);
     let job: ProbeJob = Box::new(move || {
         let mut thread_state = ThreadDelivery {
             sink: sink.clone(),
@@ -235,6 +237,7 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
         probe(
             &job_stop,
             EXEC_PROBE_MAX_POLLS,
+            own_tgid,
             &mut |unavailable, create_unseen| {
                 let seen = Attached {
                     unavailable: unavailable.to_vec(),
@@ -244,6 +247,7 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
                 attached_loaded.store(true, Ordering::Relaxed);
             },
             &mut |drains| {
+                thread_state.file_state = add_own_kernel(std::mem::take(&mut thread_state.file_state), file_own_skipped(&drains));
                 file_drain(&drains).iter().for_each(|file_drained| {
                     thread_state.file_state = deliver_file_or_stop(
                         &sink,

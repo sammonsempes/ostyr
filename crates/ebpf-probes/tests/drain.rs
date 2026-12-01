@@ -1,7 +1,7 @@
 use ebpf_probes::drain::{
-    decode_batch, finish_drain, kernel_dropped, may_proceed, poll_loop, report_of, run_steps, sum_per_cpu, wait_after, warning_text, with_exec,
-    Batch, Decoder, DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses, EXEC_DECODER, FILE_DECODER, MAX_DRAIN_PER_POLL,
-    POLL_INTERVAL_MILLIS, REASON_UNKNOWN, REASON_WENT_DOWN,
+    decode_batch, finish_drain, kernel_dropped, may_proceed, own_skipped, poll_loop, report_of, run_steps, sum_per_cpu, wait_after, warning_text,
+    with_exec, Batch, Decoder, DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses, EXEC_DECODER, FILE_DECODER,
+    MAX_DRAIN_PER_POLL, POLL_INTERVAL_MILLIS, REASON_UNKNOWN, REASON_WENT_DOWN,
 };
 use ebpf_probes::fdinfo::FdinfoRead;
 use ebpf_probes::limiter::{Limiter, MAX_EXEC_EVENTS_PER_SECOND, NANOS_PER_SECOND};
@@ -87,6 +87,9 @@ const FIRST_REFUSED: usize = 9;
 
 
 const THREE_POLLS: u32 = 3;
+
+
+const THREE: u64 = 3;
 
 
 const CAP_ONE: usize = 1;
@@ -307,6 +310,7 @@ fn pending_drain() -> Vec<ProbeDrain> {
                 ..report(KernelDropped::Counted(0))
             },
         }),
+        own_skipped: None,
     }]
 }
 
@@ -549,6 +553,7 @@ fn file_only() -> Vec<ProbeDrain> {
             records: Vec::new(),
             report: report(KernelDropped::Counted(0)),
         }),
+        own_skipped: Some(KernelDropped::Counted(0)),
     }]
 }
 
@@ -654,5 +659,27 @@ fn a_failing_prepare_or_attach_is_the_whole_failure_and_nothing_follows() -> Res
     );
     assert_eq!(attached, Err(StepFailure));
     assert_eq!(later, 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_read_of_the_own_skip_map_is_unknown_never_zero_and_a_lower_value_is_named() -> Result<(), Box<dyn Error>> {
+    let mut baseline = 0;
+    assert_eq!(own_skipped(&mut baseline, Ok::<u64, ()>(THREE)), KernelDropped::Counted(THREE));
+    assert_eq!(own_skipped(&mut baseline, Ok::<u64, ()>(THREE + 1)), KernelDropped::Counted(1));
+    assert_eq!(own_skipped(&mut baseline, Err::<u64, ()>(())), KernelDropped::Unknown);
+    assert_eq!(baseline, THREE + 1);
+    assert_eq!(own_skipped(&mut baseline, Ok::<u64, ()>(1)), KernelDropped::CounterWentDown);
+    assert_eq!(baseline, 1);
+    Ok(())
+}
+
+
+#[test]
+fn the_missing_exec_drain_carries_no_own_skip_count() -> Result<(), Box<dyn Error>> {
+    let filled = with_exec(file_only());
+    assert_eq!(filled.first().map(|entry| entry.own_skipped), Some(None));
+    assert_eq!(filled.get(1).map(|entry| entry.own_skipped), Some(Some(KernelDropped::Counted(0))));
     Ok(())
 }
