@@ -15,6 +15,15 @@ pub struct Message {
     pub tenant: String,
     pub payload: Vec<u8>,
     pub token: AckToken,
+    pub identity: Option<Identity>,
+}
+
+
+/// The server-assigned identity of a stored message: its stream sequence and the stream's stored time (it separates a recreated stream).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Identity {
+    pub sequence: u64,
+    pub stored_nanos: u64,
 }
 
 
@@ -23,6 +32,7 @@ pub struct Message {
 pub struct Document {
     pub payload: Vec<u8>,
     pub timestamp: OffsetDateTime,
+    pub identity: Option<Identity>,
 }
 
 
@@ -86,13 +96,14 @@ pub struct FlushReport {
 }
 
 
-/// One bus message as handed over: the subject carries the tenant, `message_ids` every `Nats-Msg-Id` value, `stored_nanos` the stored time.
+/// One bus message as handed over: the subject carries the tenant, `message_ids` every `Nats-Msg-Id` value, `stored_nanos` the stored time, `stream_sequence` the stream sequence.
 pub struct Delivery {
     pub subject: String,
     pub payload: Vec<u8>,
     pub token: AckToken,
     pub message_ids: Vec<String>,
     pub stored_nanos: Option<u64>,
+    pub stream_sequence: Option<u64>,
 }
 
 

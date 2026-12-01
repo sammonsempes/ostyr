@@ -214,6 +214,7 @@ fn delivery(subject: &str, payload: &str, token: u64) -> Delivery {
         token,
         message_ids: Vec::new(),
         stored_nanos: None,
+        stream_sequence: None,
     }
 }
 
@@ -539,6 +540,7 @@ fn an_isolated_message_the_batcher_refuses_is_naked_not_left_pending() -> Result
         tenant: "tenant-a".to_owned(),
         payload: EVENT.as_bytes().to_vec(),
         token,
+        identity: None,
     };
     push(&mut rig.pipeline.batcher, &message(TOKEN_THREE))?;
     [TOKEN_ONE, TOKEN_TWO].into_iter().for_each(|token| {
@@ -777,6 +779,7 @@ fn a_dead_letter_published_directly_is_recorded_for_its_tenant() -> Result<(), B
         tenant: "tenant-a".to_owned(),
         payload: b"x".to_vec(),
         token: TOKEN_ONE,
+        identity: None,
     };
     rig.pipeline.pending.insert(TOKEN_ONE, message);
     let mut report = CycleReport::default();
@@ -796,6 +799,7 @@ fn the_dead_letter_groups_are_logged_before_a_fetch_error_returns() -> Result<()
         tenant: "tenant-a".to_owned(),
         payload: b"x".to_vec(),
         token: TOKEN_ONE,
+        identity: None,
     };
     rig.pipeline.pending.insert(TOKEN_ONE, message);
     let mut report = CycleReport::default();
@@ -1019,6 +1023,7 @@ fn a_too_many_parts_chunk_stops_the_sends_whatever_the_batch_size_setting() -> R
                 tenant: "tenant-a".to_owned(),
                 payload: EVENT.as_bytes().to_vec(),
                 token: *token,
+                identity: None,
             },
         );
     });
@@ -1049,6 +1054,7 @@ fn a_chunk_message_the_batcher_refuses_is_handed_back() -> Result<(), Box<dyn Er
         tenant: "tenant-a".to_owned(),
         payload: EVENT.as_bytes().to_vec(),
         token,
+        identity: None,
     };
     push(&mut rig.pipeline.batcher, &message(0))?;
     let tokens: Vec<u64> = (1..=(CHUNK_LIMIT as u64 + 1)).collect();

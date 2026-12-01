@@ -6783,6 +6783,7 @@ dependencies = [
  "rustls-pki-types",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "siem-schema",
  "signal-hook",
  "socket2",

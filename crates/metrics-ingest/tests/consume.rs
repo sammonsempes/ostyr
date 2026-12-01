@@ -136,6 +136,7 @@ fn delivery(subject: &str, payload: &str, token: u64, ids: &[&str]) -> Delivery 
         token,
         message_ids: ids.iter().map(|id| (*id).to_owned()).collect(),
         stored_nanos: Some(NOW),
+        stream_sequence: None,
     }
 }
 
