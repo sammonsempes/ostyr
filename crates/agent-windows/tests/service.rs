@@ -1,0 +1,667 @@
+#![cfg(unix)]
+
+
+#[path = "common/types.rs"]
+mod types;
+
+
+use agent_channel::spool::{SPOOL_LOCK_PAUSE, SPOOL_REOPEN_ROUNDS};
+use agent_channel::spool_dirs::accept_any_entries;
+use agent_channel::types::EntriesJudge;
+use agent_windows::agent_log::LogGauge;
+use agent_windows::error::{PollError, RunError};
+use agent_windows::model::{ChannelState, PollEnv, RunEnd, RunRequest, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, SECURITY, WEVTUTIL_PATH};
+use agent_windows::poll::poll_channel;
+use agent_windows::serve::{
+    begin_stop, exit_code, exit_number, judged_state_directory, parse_mode, run, stoppable_run, Hooks, JudgedDirectory, Mode, ServeError, StartError,
+    EXIT_LOG_REFUSED, EXIT_ROUND_CAP,
+};
+use agent_windows::service::{
+    bridge_step, computed_stop_budget, join_bridge, new_runtime, prepare, run_bridge, run_service_mode, service_exit_code, service_run,
+    spawn_bridge_thread, stop_budget, stop_wait, BridgeEnd, BridgeJob, ServiceConfig, FILE_WRITE_SECONDS, KILL_AND_REAP_SECONDS,
+    MAX_STOP_PENDING_MILLIS, STOP_APPENDS,
+};
+use agent_windows::types::SharedGauge;
+use core_export::ecs::to_json;
+use ecs_normalise::types::SeenIds;
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, LazyLock};
+use std::thread::JoinHandle;
+use std::time::Duration;
+use sys_windows::types::StopReason;
+use tempfile::tempdir;
+use tokio::sync::oneshot;
+use types::TestResult;
+
+
+static LOGGING: LazyLock<bool> =
+    LazyLock::new(|| tracing::subscriber::set_global_default(tracing_subscriber::fmt().with_writer(io::sink).finish()).is_ok());
+
+
+const OWNER_ONLY: u32 = 0o700;
+
+
+const OPEN_TO_ALL: u32 = 0o777;
+
+
+const GOOD: &str = "audit_file: audit-log\n";
+
+
+const TWO_ROUNDS: u64 = 2;
+
+
+const MANY_ROUNDS: u64 = 1_000_000;
+
+
+const HANG_GUARD: Duration = Duration::from_secs(120);
+
+
+const WIDE_BOM: [u8; 2] = [0xFF, 0xFE];
+
+
+const LOCK_TRIES: u32 = 10;
+
+
+const MAX_SPOOL: u64 = 1_073_741_824;
+
+
+const OUTPUT_CAP: usize = 8_388_608;
+
+
+const DEADLINE: u64 = 30;
+
+
+const LINE_LIMIT: usize = 524_288;
+
+
+const NEWEST_EVENT: &str = "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System>\
+    <Provider Name='Microsoft-Windows-Security-Auditing'/><EventID>4625</EventID><TimeCreated SystemTime='2026-11-03T10:00:00.1234567Z'/>\
+    <EventRecordID>100</EventRecordID><Channel>Security</Channel><Computer>WIN-01</Computer></System><EventData/></Event>";
+
+
+struct Site {
+    state: PathBuf,
+    spool: PathBuf,
+}
+
+
+fn site(root: &Path, settings: Option<&str>) -> Result<Site, Box<dyn std::error::Error>> {
+    let state = root.join("state");
+    let spool_dir = root.join("spool");
+    [&state, &spool_dir].iter().try_for_each(|directory| {
+        fs::create_dir(directory)?;
+        fs::set_permissions(directory, fs::Permissions::from_mode(OWNER_ONLY))
+    })?;
+    settings.map_or(Ok(()), |text| fs::write(state.join("settings.yaml"), text))?;
+    Ok(Site {
+        state,
+        spool: spool_dir.join("spool"),
+    })
+}
+
+
+fn arguments(made: &Site) -> Vec<String> {
+    ["service", &made.state.to_string_lossy(), &made.spool.to_string_lossy()]
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
+
+fn empty_output(_request: &RunRequest<'_>, _sink: &mut dyn FnMut(&[u8])) -> Result<RunEnd, RunError> {
+    Ok(RunEnd::Done)
+}
+
+
+fn instantly(_seconds: u64) -> Duration {
+    Duration::ZERO
+}
+
+
+fn a_millisecond(_seconds: u64) -> Duration {
+    Duration::from_millis(1)
+}
+
+
+fn a_clean_log(_state: &JudgedDirectory, _judge: EntriesJudge, _cap: u64) -> Result<SharedGauge, ServeError> {
+    Ok(SharedGauge::default())
+}
+
+
+fn a_log_that_lost_an_event(_state: &JudgedDirectory, _judge: EntriesJudge, _cap: u64) -> Result<SharedGauge, ServeError> {
+    Ok(Arc::new(LogGauge {
+        lost: AtomicU64::new(1),
+        ..LogGauge::default()
+    }))
+}
+
+
+fn a_refused_log(_state: &JudgedDirectory, _judge: EntriesJudge, _cap: u64) -> Result<SharedGauge, ServeError> {
+    Err(ServeError::LogRefused(Box::new(std::io::Error::from(
+        std::io::ErrorKind::PermissionDenied,
+    ))))
+}
+
+
+fn config(max_rounds: u64, pace: fn(u64) -> Duration) -> ServiceConfig {
+    ServiceConfig {
+        max_rounds,
+        run_fn: empty_output,
+        pace,
+        judge: accept_any_entries,
+        install_log: a_clean_log,
+        build_runtime: new_runtime,
+        spawn_bridge: spawn_bridge_thread,
+    }
+}
+
+
+fn no_runtime() -> io::Result<tokio::runtime::Runtime> {
+    Err(io::Error::from(io::ErrorKind::OutOfMemory))
+}
+
+
+fn no_thread(_job: BridgeJob) -> io::Result<JoinHandle<Option<BridgeEnd>>> {
+    Err(io::Error::from(io::ErrorKind::WouldBlock))
+}
+
+
+fn guarded<Output: Send + 'static>(work: impl FnOnce() -> Output + Send + 'static) -> Result<Output, Box<dyn std::error::Error>> {
+    LazyLock::force(&LOGGING);
+    let (sender, receiver) = channel();
+    let worker = std::thread::spawn(move || sender.send(work()));
+    let value = receiver.recv_timeout(HANG_GUARD)?;
+    worker.join().map_err(|_| "the worker panicked")??;
+    Ok(value)
+}
+
+
+struct Counted {
+    running: AtomicUsize,
+    stopping: AtomicUsize,
+    stop_on_running: Option<Sender<StopReason>>,
+    fail_running: bool,
+}
+
+
+fn counted(stop_on_running: Option<Sender<StopReason>>, fail_running: bool) -> Arc<Counted> {
+    Arc::new(Counted {
+        running: AtomicUsize::new(0),
+        stopping: AtomicUsize::new(0),
+        stop_on_running,
+        fail_running,
+    })
+}
+
+
+fn run_hooked(made: &Site, config: ServiceConfig, hooked: &Arc<Counted>, stops: Receiver<StopReason>) -> Result<u32, Box<dyn std::error::Error>> {
+    let (arguments, seen, config_owned) = (arguments(made), Arc::clone(hooked), config);
+    guarded(move || {
+        let running = || {
+            seen.running.fetch_add(1, Ordering::SeqCst);
+            if let Some(stop) = &seen.stop_on_running {
+                stop.send(StopReason::Stop).map_err(|_| ServeError::Usage)?;
+            }
+            if seen.fail_running {
+                Err(ServeError::Usage)
+            } else {
+                Ok(())
+            }
+        };
+        let stopping = || {
+            seen.stopping.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        };
+        service_run(
+            &arguments,
+            stops,
+            &Hooks {
+                running: &running,
+                stopping: &stopping,
+            },
+            &config_owned,
+        )
+    })
+}
+
+
+#[test]
+fn the_modes_are_parsed_before_anything_is_opened() -> TestResult {
+    let words = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<String>>();
+    assert_eq!(
+        parse_mode(&words(&["service", "state", "spool"]))?,
+        Mode::Service {
+            state_dir: "state".into(),
+            spool: "spool".into()
+        }
+    );
+    assert_eq!(
+        parse_mode(&words(&["state", "spool"]))?,
+        Mode::Console {
+            state_dir: "state".into(),
+            spool: "spool".into()
+        }
+    );
+    [
+        words(&[]),
+        words(&["service"]),
+        words(&["service", "state"]),
+        words(&["service", "state", "spool", "more"]),
+        words(&["install"]),
+        words(&["isolation", "status"]),
+        words(&["install", "spool"]),
+        words(&["service", "spool"]),
+        words(&["isolation", "spool"]),
+        words(&["state", "spool", "more"]),
+        words(&["other", "state", "spool"]),
+    ]
+    .iter()
+    .for_each(|refused| assert!(matches!(parse_mode(refused), Err(ServeError::Usage)), "{refused:?}"));
+    Ok(())
+}
+
+
+#[test]
+fn the_service_exit_codes_are_the_process_exit_codes() -> TestResult {
+    let cases: Vec<Result<(), ServeError>> = vec![
+        Ok(()),
+        Err(ServeError::RoundCap),
+        Err(ServeError::LogRefused(Box::new(std::io::Error::from(std::io::ErrorKind::NotFound)))),
+        Err(ServeError::Usage),
+        Err(ServeError::ServiceUnavailable),
+    ];
+    cases.iter().try_for_each(|result| -> TestResult {
+        assert_eq!(format!("{:?}", exit_code(result)), format!("{:?}", ExitCode::from(exit_number(result))));
+        assert_eq!(service_exit_code(result, 0), u32::from(exit_number(result)));
+        Ok(())
+    })?;
+    assert_eq!(service_exit_code(&Ok(()), 0), 0);
+    assert_eq!(service_exit_code(&Err(ServeError::RoundCap), 0), u32::from(EXIT_ROUND_CAP));
+    assert_eq!(service_exit_code(&Err(ServeError::Usage), 0), 1);
+    assert_eq!(service_exit_code(&Ok(()), 1), u32::from(EXIT_LOG_REFUSED));
+    assert_eq!(service_exit_code(&Err(ServeError::Usage), 1), 1);
+    Ok(())
+}
+
+
+#[test]
+fn the_stop_budget_is_recomputed_from_the_limits_it_covers() -> TestResult {
+    let lock_budget = SPOOL_LOCK_PAUSE * (SPOOL_REOPEN_ROUNDS * LOCK_ATTEMPTS);
+    let expected = Duration::from_secs(KILL_AND_REAP_SECONDS) + (lock_budget + Duration::from_secs(FILE_WRITE_SECONDS)) * STOP_APPENDS;
+    assert_eq!(computed_stop_budget(), expected);
+    assert_eq!(stop_budget(), expected);
+    assert_eq!(Duration::from_millis(MAX_STOP_PENDING_MILLIS), expected);
+    assert!(stop_budget() > lock_budget * STOP_APPENDS);
+    Ok(())
+}
+
+
+#[test]
+fn the_service_mode_is_unavailable_off_windows() -> TestResult {
+    assert!(matches!(run_service_mode(), Err(ServeError::ServiceUnavailable)));
+    Ok(())
+}
+
+
+#[test]
+fn the_bridge_step_names_a_stop_a_lost_log_event_and_the_end_of_the_body() -> TestResult {
+    let (sender, receiver) = channel::<StopReason>();
+    let (done, gauge) = (AtomicBool::new(false), LogGauge::default());
+    assert_eq!(bridge_step(&receiver, &done, &gauge), None);
+    sender.send(StopReason::Shutdown)?;
+    assert_eq!(bridge_step(&receiver, &done, &gauge), Some(BridgeEnd::Stop));
+    gauge.lost.store(1, Ordering::SeqCst);
+    assert_eq!(bridge_step(&receiver, &done, &gauge), Some(BridgeEnd::Stop));
+    done.store(true, Ordering::SeqCst);
+    assert_eq!(bridge_step(&receiver, &done, &gauge), Some(BridgeEnd::Done));
+    drop(sender);
+    assert_eq!(bridge_step(&receiver, &done, &gauge), Some(BridgeEnd::Stop));
+    Ok(())
+}
+
+
+#[test]
+fn the_bridge_forwards_a_stop_once_and_ends_quietly_with_the_body() -> TestResult {
+    let (sender, receiver) = channel::<StopReason>();
+    let (done, gauge) = (AtomicBool::new(false), LogGauge::default());
+    let (notify, mut notified) = oneshot::channel::<()>();
+    sender.send(StopReason::Stop)?;
+    assert_eq!(run_bridge(&receiver, &done, &gauge, notify), Some(BridgeEnd::Stop));
+    assert!(notified.try_recv().is_ok());
+    LazyLock::force(&LOGGING);
+    let (late, gone) = oneshot::channel::<()>();
+    drop(gone);
+    sender.send(StopReason::Stop)?;
+    assert_eq!(run_bridge(&receiver, &done, &gauge, late), Some(BridgeEnd::Stop));
+    let (quiet, mut unheard) = oneshot::channel::<()>();
+    done.store(true, Ordering::SeqCst);
+    assert_eq!(run_bridge(&receiver, &done, &gauge, quiet), Some(BridgeEnd::Done));
+    assert!(unheard.try_recv().is_err());
+    Ok(())
+}
+
+
+#[test]
+fn the_stop_wait_resolves_on_the_forwarded_stop_and_fails_when_the_bridge_is_gone() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let (notify, notified) = oneshot::channel::<()>();
+    assert!(notify.send(()).is_ok());
+    assert!(runtime.block_on(stop_wait(notified)).is_ok());
+    let (lost, orphan) = oneshot::channel::<()>();
+    drop(lost);
+    assert!(runtime.block_on(stop_wait(orphan)).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn the_start_is_refused_in_order_before_the_log_is_opened() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    let console = ["a".to_string(), "b".to_string()];
+    assert!(matches!(prepare(&console, &config(1, instantly)), Err(ServeError::Usage)));
+    let missing = [
+        "service".to_string(),
+        root.path().join("missing").to_string_lossy().to_string(),
+        "spool".to_string(),
+    ];
+    let refused = prepare(&missing, &config(1, instantly)).err().ok_or("accepted")?;
+    assert!(matches!(refused, ServeError::Start(StartError::StateDir(_))));
+    let mut broken = config(1, instantly);
+    broken.install_log = a_refused_log;
+    assert!(matches!(prepare(&arguments(&made), &broken), Err(ServeError::LogRefused(_))));
+    let prepared = prepare(&arguments(&made), &config(1, instantly))?;
+    assert_eq!(prepared.state_dir, made.state);
+    assert_eq!(prepared.spool, made.spool);
+    assert_eq!(prepared.gauge.lost.load(Ordering::SeqCst), 0);
+    assert_eq!(judged_state_directory(&made.state)?.path, prepared.judged.path);
+    Ok(())
+}
+
+
+#[test]
+fn a_state_directory_open_to_all_is_refused_before_the_log_is_reached() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    fs::set_permissions(&made.state, fs::Permissions::from_mode(OPEN_TO_ALL))?;
+    let mut broken = config(1, instantly);
+    broken.install_log = a_refused_log;
+    let refused = prepare(&arguments(&made), &broken).err().ok_or("accepted")?;
+    assert!(matches!(refused, ServeError::Start(StartError::StateDir(_))), "{refused}");
+    assert!(!made.state.join("agent.log").exists());
+    Ok(())
+}
+
+
+#[test]
+fn the_round_cap_under_the_service_body_returns_three_and_does_not_hang() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    fs::create_dir(&made.spool)?;
+    let hooked = counted(None, false);
+    let (_keep, stops) = channel::<StopReason>();
+    let code = run_hooked(&made, config(TWO_ROUNDS, instantly), &hooked, stops)?;
+    assert_eq!(code, u32::from(EXIT_ROUND_CAP));
+    assert_eq!(hooked.running.load(Ordering::SeqCst), 1);
+    assert_eq!(hooked.stopping.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_service_with_no_settings_file_never_reports_running() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), None)?;
+    let hooked = counted(None, false);
+    let (_keep, stops) = channel::<StopReason>();
+    assert_eq!(run_hooked(&made, config(TWO_ROUNDS, instantly), &hooked, stops)?, 1);
+    assert_eq!(hooked.running.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_service_with_wrong_arguments_or_a_refused_log_stops_with_one() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    let hooked = counted(None, false);
+    let (_keep, stops) = channel::<StopReason>();
+    let mut refused = config(TWO_ROUNDS, instantly);
+    refused.install_log = a_refused_log;
+    assert_eq!(run_hooked(&made, refused, &hooked, stops)?, u32::from(EXIT_LOG_REFUSED));
+    assert_eq!(hooked.running.load(Ordering::SeqCst), 0);
+    let (sender, receiver) = channel::<StopReason>();
+    drop(sender);
+    let code = guarded(move || {
+        let ignore = || Ok(());
+        service_run(
+            &[],
+            receiver,
+            &Hooks {
+                running: &ignore,
+                stopping: &ignore,
+            },
+            &config(1, instantly),
+        )
+    })?;
+    assert_eq!(code, 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_running_report_stops_the_service_before_any_round() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    fs::create_dir(&made.spool)?;
+    let hooked = counted(None, true);
+    let (_keep, stops) = channel::<StopReason>();
+    assert_eq!(run_hooked(&made, config(MANY_ROUNDS, a_millisecond), &hooked, stops)?, 1);
+    assert_eq!(hooked.running.load(Ordering::SeqCst), 1);
+    assert_eq!(hooked.stopping.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_stop_request_ends_the_rounds_cleanly_and_reports_stopping_once() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    fs::create_dir(&made.spool)?;
+    let (sender, stops) = channel::<StopReason>();
+    let hooked = counted(Some(sender), false);
+    assert_eq!(run_hooked(&made, config(MANY_ROUNDS, a_millisecond), &hooked, stops)?, 0);
+    assert_eq!(hooked.running.load(Ordering::SeqCst), 1);
+    assert_eq!(hooked.stopping.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_log_that_lost_an_event_stops_the_service_with_the_log_code() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    fs::create_dir(&made.spool)?;
+    let hooked = counted(None, false);
+    let (_keep, stops) = channel::<StopReason>();
+    let mut lossy = config(MANY_ROUNDS, a_millisecond);
+    lossy.install_log = a_log_that_lost_an_event;
+    assert_eq!(run_hooked(&made, lossy, &hooked, stops)?, u32::from(EXIT_LOG_REFUSED));
+    assert_eq!(hooked.stopping.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+
+fn never_run(_request: &RunRequest<'_>, _sink: &mut dyn FnMut(&[u8])) -> Result<RunEnd, RunError> {
+    Err(RunError::Reader)
+}
+
+
+fn marks_a_stoppable_request(request: &RunRequest<'_>, _sink: &mut dyn FnMut(&[u8])) -> Result<RunEnd, RunError> {
+    Ok(if request.stop.is_some_and(|flag| !flag.load(Ordering::SeqCst)) {
+        RunEnd::Capped
+    } else {
+        RunEnd::Deadline
+    })
+}
+
+
+fn a_request() -> RunRequest<'static> {
+    RunRequest {
+        program: WEVTUTIL_PATH,
+        args: &[],
+        max_bytes: 1,
+        deadline_seconds: 1,
+        environment: None,
+        stop: None,
+    }
+}
+
+
+#[test]
+fn a_stop_flag_refuses_the_next_child_and_hands_the_flag_to_the_one_that_runs() -> TestResult {
+    let flag = AtomicBool::new(false);
+    assert_eq!(
+        stoppable_run(marks_a_stoppable_request, &flag, &a_request(), &mut |_| ())?,
+        RunEnd::Capped
+    );
+    flag.store(true, Ordering::SeqCst);
+    assert_eq!(stoppable_run(never_run, &flag, &a_request(), &mut |_| ())?, RunEnd::Failed(None));
+    Ok(())
+}
+
+
+#[test]
+fn a_poll_held_in_a_query_while_the_stop_fires_never_starts_the_next_query_and_keeps_the_cursor() -> TestResult {
+    let root = tempdir()?;
+    let state_dir = root.path().join("state");
+    fs::create_dir(&state_dir)?;
+    let spool = root.path().join("spool");
+    let flag = AtomicBool::new(false);
+    let started = AtomicUsize::new(0);
+    let mut run = |request: &RunRequest<'_>, sink: &mut dyn FnMut(&[u8])| -> Result<RunEnd, RunError> {
+        if started.fetch_add(1, Ordering::SeqCst) == 0 {
+            flag.store(true, Ordering::SeqCst);
+            let wide: Vec<u8> = WIDE_BOM
+                .into_iter()
+                .chain(NEWEST_EVENT.encode_utf16().flat_map(u16::to_le_bytes))
+                .collect();
+            sink(&wide);
+            Ok(RunEnd::Done)
+        } else {
+            stoppable_run(never_run, &flag, request, sink)
+        }
+    };
+    let mut seen = SeenIds::new();
+    let mut env = PollEnv {
+        run: &mut run,
+        encode: to_json,
+        program: WEVTUTIL_PATH,
+        state_dir: &state_dir,
+        spool: &spool,
+        line_limit: LINE_LIMIT,
+        lock_attempts: LOCK_TRIES,
+        max_output_bytes: OUTPUT_CAP,
+        deadline_seconds: DEADLINE,
+        max_spool_bytes: MAX_SPOOL,
+        max_batch: MAX_EVENTS_PER_POLL,
+        seen: &mut seen,
+    };
+    let totals = poll_channel(&mut env, &SECURITY, &mut ChannelState::default()).map_err(|error: PollError| error.to_string())?;
+    assert_eq!(totals.query_failed, 1);
+    assert!(!spool.exists());
+    assert!(fs::read_dir(&state_dir)?.next().is_none());
+    Ok(())
+}
+
+
+#[test]
+fn the_stop_raises_the_flag_drops_the_round_sender_and_reports_stopping_even_when_the_report_fails() -> TestResult {
+    LazyLock::force(&LOGGING);
+    let (sender, receiver) = channel::<()>();
+    let flag = AtomicBool::new(false);
+    let reported = AtomicUsize::new(0);
+    let failing = || {
+        reported.fetch_add(1, Ordering::SeqCst);
+        Err(ServeError::Usage)
+    };
+    let quiet = || Ok(());
+    begin_stop(
+        &flag,
+        sender,
+        &Hooks {
+            running: &quiet,
+            stopping: &failing,
+        },
+    );
+    assert!(flag.load(Ordering::SeqCst));
+    assert!(receiver.recv().is_err());
+    assert_eq!(reported.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_runtime_or_a_bridge_thread_that_cannot_start_stops_the_service_before_running() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    fs::create_dir(&made.spool)?;
+    let hooked = counted(None, false);
+    let (_keep, stops) = channel::<StopReason>();
+    let mut no_loop = config(TWO_ROUNDS, instantly);
+    no_loop.build_runtime = no_runtime;
+    assert_eq!(run_hooked(&made, no_loop, &hooked, stops)?, 1);
+    let (_other_keep, other_stops) = channel::<StopReason>();
+    let mut no_bridge = config(TWO_ROUNDS, instantly);
+    no_bridge.spawn_bridge = no_thread;
+    assert_eq!(run_hooked(&made, no_bridge, &hooked, other_stops)?, 1);
+    assert_eq!(hooked.running.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_bridge_that_panicked_is_a_warning_and_no_end() -> TestResult {
+    LazyLock::force(&LOGGING);
+    let panicked = std::thread::spawn(|| -> Option<BridgeEnd> { std::panic::resume_unwind(Box::new("the bridge broke")) });
+    assert_eq!(join_bridge(panicked), None);
+    let finished = std::thread::spawn(|| Some(BridgeEnd::Done));
+    assert_eq!(join_bridge(finished), Some(BridgeEnd::Done));
+    Ok(())
+}
+
+
+#[test]
+fn the_production_bridge_thread_carries_a_stop_to_its_receiver() -> TestResult {
+    let (sender, stops) = channel::<StopReason>();
+    let (notify, mut notified) = oneshot::channel::<()>();
+    sender.send(StopReason::Shutdown)?;
+    let job = BridgeJob {
+        stops,
+        done: Arc::new(AtomicBool::new(false)),
+        gauge: SharedGauge::default(),
+        notify,
+    };
+    assert_eq!(join_bridge(spawn_bridge_thread(job)?), Some(BridgeEnd::Stop));
+    assert!(notified.try_recv().is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn the_console_run_refuses_any_other_mode_before_opening_anything() -> TestResult {
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let words = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<String>>();
+    let refused = [words(&[]), words(&["service", "state", "spool"]), words(&["install", "spool"])];
+    refused.iter().try_for_each(|arguments| -> TestResult {
+        let result = runtime.block_on(run(arguments, Box::pin(std::future::pending())));
+        assert!(matches!(result, Err(ServeError::Usage)), "{arguments:?}");
+        Ok(())
+    })
+}

@@ -111,6 +111,8 @@ fn the_entry_list_holds_every_fixed_name_the_service_opens() -> TestResult {
         "state/sysmon.cursor.tmp",
         "state/security.cursor",
         "state/security.cursor.tmp",
+        "state/agent.log",
+        "state/agent.log.1",
         "spool/spool.sending.tmp",
         "spool/spool.sending.old",
         "spool/spool.sending",

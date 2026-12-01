@@ -1,6 +1,7 @@
 use crate::types::{EncodeFn, Runner};
 use ecs_normalise::types::SeenIds;
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 
 
 pub const WEVTUTIL_PATH: &str = r"C:\Windows\System32\wevtutil.exe";
@@ -156,6 +157,10 @@ pub const POLL_INTERVAL_SECONDS: u64 = 10;
 pub const MAX_REPOLLS_PER_CYCLE: u32 = 4;
 
 
+/// How often a child in flight looks at the stop flag.
+pub const STOP_POLL_MILLIS: u64 = 250;
+
+
 pub const REPLACED_LABEL: &str = "agent.utf16_replaced";
 
 
@@ -197,13 +202,14 @@ pub const SECURITY: Channel = Channel {
 pub const KNOWN_CHANNELS: [Channel; 2] = [SYSMON, SECURITY];
 
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct RunRequest<'a> {
     pub program: &'a str,
     pub args: &'a [String],
     pub max_bytes: usize,
     pub deadline_seconds: u64,
     pub environment: Option<&'a [(&'a str, &'a str)]>,
+    pub stop: Option<&'a AtomicBool>,
 }
 
 
@@ -344,6 +350,7 @@ pub enum Drained {
     Eof,
     Capped,
     Deadline,
+    Stopped,
 }
 
 

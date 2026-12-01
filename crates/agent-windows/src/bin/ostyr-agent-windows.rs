@@ -1,15 +1,14 @@
-//! Usage: ostyr-agent-windows <state-dir> <spool>.
+//! Usage: ostyr-agent-windows <state-dir> <spool> | ostyr-agent-windows service <state-dir> <spool>.
 
 
-use agent_windows::serve::{error_line, exit_code, run, stop_signals};
+use agent_windows::serve::{dispatch, error_line, exit_code};
 use std::io::{stderr, Write};
 use std::process::ExitCode;
 
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> std::io::Result<ExitCode> {
+fn main() -> std::io::Result<ExitCode> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let result = run(&arguments, stop_signals()?).await;
+    let result = dispatch(&arguments);
     let code = exit_code(&result);
     result
         .err()

@@ -41,3 +41,27 @@ pub type InterruptWait = std::pin::Pin<Box<dyn std::future::Future<Output = std:
 
 /// Lists a directory for the winget lookup: entries with their directory flag.
 pub type ListFn = fn(&std::path::Path) -> std::io::Result<Vec<crate::winget_find::Entry>>;
+
+
+/// The size of an open log file.
+pub type LogLengthFn = fn(&std::fs::File) -> std::io::Result<u64>;
+
+
+/// A second handle on an open log file.
+pub type LogCloneFn = fn(&std::fs::File) -> std::io::Result<std::fs::File>;
+
+
+/// The service log's counters, shared with the writer of every event.
+pub type SharedGauge = std::sync::Arc<crate::agent_log::LogGauge>;
+
+
+/// Installs the service log inside the judged state directory and returns its gauge.
+pub type InstallLogFn = fn(&crate::serve::JudgedDirectory, agent_channel::types::EntriesJudge, u64) -> Result<SharedGauge, crate::serve::ServeError>;
+
+
+/// Builds the runtime of a service run.
+pub type BuildRuntimeFn = fn() -> std::io::Result<tokio::runtime::Runtime>;
+
+
+/// Starts the stop bridge thread.
+pub type SpawnBridgeFn = fn(crate::service::BridgeJob) -> std::io::Result<std::thread::JoinHandle<Option<crate::service::BridgeEnd>>>;

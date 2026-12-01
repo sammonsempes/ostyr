@@ -5,12 +5,14 @@ mod types;
 
 
 use agent_windows::error::RunError;
-use agent_windows::model::{Drained, RunEnd, RunRequest, WORKING_DIRECTORY};
-use agent_windows::run::{drain, finish, forward, pump, run_process};
+use agent_windows::model::{Drained, RunEnd, RunRequest, STOP_POLL_MILLIS, WORKING_DIRECTORY};
+use agent_windows::run::{drain, finish, forward, pump, run_process, timed_out, wait_slice};
 use std::io::{self, ErrorKind, Read};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::LazyLock;
+use std::time::Duration;
 use types::TestResult;
 
 
@@ -80,6 +82,7 @@ fn request<'a>(program: &'a str, args: &'a [String], max_bytes: usize, deadline:
         max_bytes,
         deadline_seconds: deadline,
         environment: None,
+        stop: None,
     }
 }
 
@@ -231,6 +234,7 @@ fn an_explicit_environment_is_exactly_the_given_pairs() -> TestResult {
             max_bytes: BIG,
             deadline_seconds: GENEROUS,
             environment: Some(&pairs),
+            stop: None,
         },
         &mut |chunk| received.extend_from_slice(chunk),
     )?;
@@ -250,6 +254,7 @@ fn without_an_explicit_environment_the_agent_environment_is_inherited() -> TestR
             max_bytes: BIG,
             deadline_seconds: GENEROUS,
             environment: None,
+            stop: None,
         },
         &mut |chunk| received.extend_from_slice(chunk),
     )?;
@@ -263,5 +268,57 @@ fn a_job_failure_keeps_its_cause() -> TestResult {
     let error = RunError::Job(sys_windows::types::ConsoleError::AlreadyClosed);
     assert_eq!(error.to_string(), "the job run failed");
     assert!(std::error::Error::source(&error).is_some());
+    Ok(())
+}
+
+
+const ONE_SECOND_DEADLINE: u64 = 1;
+
+
+#[test]
+fn a_stop_kills_the_child_in_flight_and_ends_the_run_without_output() -> TestResult {
+    let flag = AtomicBool::new(true);
+    let args = ["30".to_string()];
+    let mut stoppable = request(SLEEP, &args, BIG, GENEROUS);
+    stoppable.stop = Some(&flag);
+    let mut received = 0usize;
+    let end = run_process(&stoppable, &mut |chunk| received += chunk.len())?;
+    assert_eq!(end, RunEnd::Failed(None));
+    assert_eq!(received, 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_stoppable_request_still_ends_at_its_deadline_when_no_stop_comes() -> TestResult {
+    let flag = AtomicBool::new(false);
+    let args = ["30".to_string()];
+    let mut stoppable = request(SLEEP, &args, BIG, ONE_SECOND_DEADLINE);
+    stoppable.stop = Some(&flag);
+    let end = run_process(&stoppable, &mut |_| ())?;
+    assert_eq!(end, RunEnd::Deadline);
+    Ok(())
+}
+
+
+#[test]
+fn the_wait_slice_and_the_timeout_verdict_follow_the_stop_flag() -> TestResult {
+    let flag = AtomicBool::new(false);
+    let plain = request(SLEEP, &[], BIG, GENEROUS);
+    let mut stoppable = plain.clone();
+    stoppable.stop = Some(&flag);
+    let long = Duration::from_secs(GENEROUS);
+    assert_eq!(wait_slice(&plain, long), long);
+    assert_eq!(wait_slice(&stoppable, long), Duration::from_millis(STOP_POLL_MILLIS));
+    assert_eq!(wait_slice(&stoppable, Duration::ZERO), Duration::ZERO);
+    assert_eq!(timed_out(&plain, false), Some(Drained::Deadline));
+    assert_eq!(timed_out(&stoppable, false), None);
+    assert_eq!(timed_out(&stoppable, true), Some(Drained::Deadline));
+    flag.store(true, Ordering::SeqCst);
+    assert_eq!(timed_out(&stoppable, false), Some(Drained::Stopped));
+    assert_eq!(timed_out(&plain, false), Some(Drained::Deadline));
+    let mut child = Command::new(SLEEP).arg("30").stdin(Stdio::null()).spawn()?;
+    assert_eq!(finish(&mut child, Drained::Stopped)?, RunEnd::Failed(None));
+    assert!(child.try_wait()?.is_some());
     Ok(())
 }

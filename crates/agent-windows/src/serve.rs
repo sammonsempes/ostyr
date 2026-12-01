@@ -1,8 +1,10 @@
 //! The `ostyr-agent-windows` service: rounds over the settings file until the interrupt wait resolves; logs on stderr.
 
+use crate::agent_log::log_paths;
 use crate::cursor::{cursor_path, cursor_temporary_path};
+use crate::error::RunError;
 use crate::model::{
-    PollEnv, RunRequest, KNOWN_CHANNELS, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, QUERY_DEADLINE_SECONDS, WEVTUTIL_PATH,
+    PollEnv, RunEnd, RunRequest, KNOWN_CHANNELS, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, QUERY_DEADLINE_SECONDS, WEVTUTIL_PATH,
 };
 use crate::round::{reload_once_per_refusal, run_round, RoundState, WingetHooks};
 use crate::settings::{audit_file_of, check_entries, observed_load_with, open_settings_from, settings_path, validate_settings, EntryCheck};
@@ -26,22 +28,35 @@ use std::error::Error;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
-use sys_windows::types::DirAclError;
+use sys_windows::types::{DirAclError, ServiceError};
 use thiserror::Error;
 use tokio::task::JoinError;
 use tracing::{info, warn};
 
 
-pub const USAGE: &str = "usage: ostyr-agent-windows <state-dir> <spool>";
+pub const USAGE: &str = "usage: ostyr-agent-windows <state-dir> <spool> | ostyr-agent-windows service <state-dir> <spool>";
+
+
+pub const SERVICE_WORD: &str = "service";
+
+
+pub const RESERVED_WORDS: [&str; 3] = [SERVICE_WORD, "install", "isolation"];
 
 
 pub const MAX_ROUNDS: u64 = 100_000_000;
 
 
 pub const EXIT_ROUND_CAP: u8 = 3;
+
+
+pub const EXIT_LOG_REFUSED: u8 = 4;
+
+
+pub const EXIT_FAILURE: u8 = 1;
 
 
 pub const GUARD_COUNT: usize = 2;
@@ -91,6 +106,14 @@ pub enum ServeError {
     Start(#[from] StartError),
     #[error("cannot install logging")]
     Logging(#[source] Box<dyn Error + Send + Sync>),
+    #[error("cannot open agent.log")]
+    LogRefused(#[source] Box<dyn Error + Send + Sync>),
+    #[error("the service mode only runs on Windows")]
+    ServiceUnavailable,
+    #[error("the service manager refused")]
+    Service(#[from] ServiceError),
+    #[error("cannot build the runtime")]
+    Runtime(#[source] std::io::Error),
     #[error("cannot wait for the stop signal")]
     Interrupt(#[source] std::io::Error),
     #[error("the round worker failed")]
@@ -113,11 +136,50 @@ pub struct Started {
 }
 
 
-pub fn exit_code(result: &Result<(), ServeError>) -> ExitCode {
+/// What the process or the service reports: 0 clean, `EXIT_FAILURE` any failure, `EXIT_ROUND_CAP`, `EXIT_LOG_REFUSED`.
+pub fn exit_number(result: &Result<(), ServeError>) -> u8 {
     match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(ServeError::RoundCap) => ExitCode::from(EXIT_ROUND_CAP),
-        Err(_) => ExitCode::FAILURE,
+        Ok(()) => 0,
+        Err(ServeError::RoundCap) => EXIT_ROUND_CAP,
+        Err(ServeError::LogRefused(_)) => EXIT_LOG_REFUSED,
+        Err(_) => EXIT_FAILURE,
+    }
+}
+
+
+pub fn exit_code(result: &Result<(), ServeError>) -> ExitCode {
+    ExitCode::from(exit_number(result))
+}
+
+
+/// The state directory, judged, and its open handle: kept for as long as anything is opened inside it.
+#[derive(Debug)]
+pub struct JudgedDirectory {
+    pub path: PathBuf,
+    pub handle: File,
+}
+
+
+/// The two ways the process is started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    Console { state_dir: PathBuf, spool: PathBuf },
+    Service { state_dir: PathBuf, spool: PathBuf },
+}
+
+
+/// The mode, decided before anything is opened: `service <state> <spool>`, or the two-argument console form when the first word is not a mode word.
+pub fn parse_mode(arguments: &[String]) -> Result<Mode, ServeError> {
+    match arguments {
+        [word, state_dir, spool] if word == SERVICE_WORD => Ok(Mode::Service {
+            state_dir: PathBuf::from(state_dir),
+            spool: PathBuf::from(spool),
+        }),
+        [state_dir, spool] if !RESERVED_WORDS.contains(&state_dir.as_str()) => Ok(Mode::Console {
+            state_dir: PathBuf::from(state_dir),
+            spool: PathBuf::from(spool),
+        }),
+        _ => Err(ServeError::Usage),
     }
 }
 
@@ -168,6 +230,7 @@ pub fn entry_paths(state_dir: &Path, spool: &Path, audit_file: &str) -> Vec<Path
     [settings_path(state_dir), state_dir.join(audit_file), spool.to_path_buf()]
         .into_iter()
         .chain(channels)
+        .chain(log_paths(state_dir))
         .chain([suffixed(&sending, TEMPORARY_SUFFIX), suffixed(&sending, ASIDE_SUFFIX), sending])
         .collect()
 }
@@ -176,6 +239,15 @@ pub fn entry_paths(state_dir: &Path, spool: &Path, audit_file: &str) -> Vec<Path
 /// Opens and judges the directory that holds `file` (the Windows judge walks the parent of the path it is given) and returns its handle.
 pub fn judged_directory(file: &Path) -> Result<File, AppError> {
     open_parent(file).map(|(handle, _)| handle)
+}
+
+
+/// Judges the state directory (through the settings file path inside it) and keeps its handle.
+pub fn judged_state_directory(state_dir: &Path) -> Result<JudgedDirectory, AppError> {
+    judged_directory(&settings_path(state_dir)).map(|handle| JudgedDirectory {
+        path: state_dir.to_path_buf(),
+        handle,
+    })
 }
 
 
@@ -235,10 +307,24 @@ pub fn one_round(started: &Started, env: &mut PollEnv<'_>, round: &mut RoundStat
 }
 
 
+/// Once the stop flag is set no child is started (the run fails at once); a child in flight is killed and reaped by the runner.
+pub fn stoppable_run(run_fn: RunFn, stopping: &AtomicBool, request: &RunRequest<'_>, sink: &mut dyn FnMut(&[u8])) -> Result<RunEnd, RunError> {
+    if stopping.load(Ordering::SeqCst) {
+        Ok(RunEnd::Failed(None))
+    } else {
+        let mut owned = request.clone();
+        owned.stop = Some(stopping);
+        run_fn(&owned, sink)
+    }
+}
+
+
 /// Rounds until a stop arrives or `max_rounds` rounds ran.
-pub fn serve_rounds(started: &Started, state_dir: &Path, spool: &Path, max_rounds: u64, run_fn: RunFn, pace: Pace, stop: &Receiver<()>) -> Stop {
+pub fn serve_rounds(started: &Started, site: (&Path, &Path), max_rounds: u64, run_fn: RunFn, pace: Pace, stop: (&Receiver<()>, &AtomicBool)) -> Stop {
+    let (state_dir, spool) = site;
+    let (stop_receiver, stopping) = stop;
     let mut seen = SeenIds::new();
-    let mut run = |request: &RunRequest<'_>, sink: &mut dyn FnMut(&[u8])| run_fn(request, sink);
+    let mut run = |request: &RunRequest<'_>, sink: &mut dyn FnMut(&[u8])| stoppable_run(run_fn, stopping, request, sink);
     let mut env = PollEnv {
         run: &mut run,
         encode: to_json,
@@ -260,7 +346,7 @@ pub fn serve_rounds(started: &Started, state_dir: &Path, spool: &Path, max_round
     let mut stopped = false;
     (0..max_rounds)
         .find_map(|_| {
-            one_round(started, &mut env, &mut round, stop, pace, &mut stopped);
+            one_round(started, &mut env, &mut round, stop_receiver, pace, &mut stopped);
             stopped.then_some(Stop::Interrupted)
         })
         .unwrap_or(Stop::RoundCap)
@@ -314,7 +400,25 @@ pub fn stop_signals() -> std::io::Result<InterruptWait> {
 }
 
 
-/// Starts, then runs the rounds on a blocking thread until `interrupt` resolves (the stop is the sender dropped) or the cap is reached.
+/// What the service reports to the Service Control Manager: RUNNING once the start checks passed, STOP_PENDING when the stop arrives.
+pub struct Hooks<'a> {
+    pub running: &'a dyn Fn() -> Result<(), ServeError>,
+    pub stopping: &'a dyn Fn() -> Result<(), ServeError>,
+}
+
+
+pub fn no_report() -> Result<(), ServeError> {
+    Ok(())
+}
+
+
+pub const NO_HOOKS: Hooks<'static> = Hooks {
+    running: &no_report,
+    stopping: &no_report,
+};
+
+
+/// Starts, then runs the rounds on a blocking thread until `interrupt` resolves (the stop flag is raised, then the sender dropped) or the cap is reached.
 pub async fn start(
     state_dir: &Path,
     spool: &Path,
@@ -324,16 +428,51 @@ pub async fn start(
     judge: EntriesJudge,
     interrupt: InterruptWait,
 ) -> Result<(), ServeError> {
+    start_with(state_dir, spool, max_rounds, (run_fn, pace, judge), interrupt, &NO_HOOKS).await
+}
+
+
+/// The stop: the flag is raised first (no child starts, the one in flight is killed), then the round loop's sender is dropped, then STOP_PENDING is reported.
+pub fn begin_stop(stopping: &AtomicBool, round_sender: std::sync::mpsc::Sender<()>, hooks: &Hooks<'_>) {
+    stopping.store(true, Ordering::SeqCst);
+    drop(round_sender);
+    if let Err(error) = (hooks.stopping)() {
+        warn!(error = %error_line(&error), "cannot report the stop");
+    }
+}
+
+
+/// `start` with the status hooks: `running` only after the start checks passed, `stopping` as soon as the stop arrives (a failed report is logged, the stop goes on).
+pub async fn start_with(
+    state_dir: &Path,
+    spool: &Path,
+    max_rounds: u64,
+    parts: (RunFn, Pace, EntriesJudge),
+    interrupt: InterruptWait,
+    hooks: &Hooks<'_>,
+) -> Result<(), ServeError> {
+    let (run_fn, pace, judge) = parts;
     let started = start_site(state_dir, spool, judge)?;
+    (hooks.running)()?;
+    let stopping = Arc::new(AtomicBool::new(false));
+    let worker_flag = Arc::clone(&stopping);
     let (stop_sender, stop_receiver) = std::sync::mpsc::channel::<()>();
     let (state_owned, spool_owned) = (state_dir.to_path_buf(), spool.to_path_buf());
-    let mut worker =
-        tokio::task::spawn_blocking(move || serve_rounds(&started, &state_owned, &spool_owned, max_rounds, run_fn, pace, &stop_receiver));
+    let mut worker = tokio::task::spawn_blocking(move || {
+        serve_rounds(
+            &started,
+            (&state_owned, &spool_owned),
+            max_rounds,
+            run_fn,
+            pace,
+            (&stop_receiver, &worker_flag),
+        )
+    });
     let ended = tokio::select! {
         biased;
         waited = interrupt => {
+            begin_stop(&stopping, stop_sender, hooks);
             waited.map_err(ServeError::Interrupt)?;
-            drop(stop_sender);
             worker.await
         },
         done = &mut worker => done,
@@ -349,14 +488,14 @@ pub async fn start(
 
 
 pub async fn run(arguments: &[String], interrupt: InterruptWait) -> Result<(), ServeError> {
-    let (state_dir, spool) = match arguments {
-        [state_dir, spool] => Ok((state_dir, spool)),
-        _ => Err(ServeError::Usage),
+    let (state_dir, spool) = match parse_mode(arguments)? {
+        Mode::Console { state_dir, spool } => Ok((state_dir, spool)),
+        Mode::Service { .. } => Err(ServeError::Usage),
     }?;
     install_logging()?;
     start(
-        Path::new(state_dir),
-        Path::new(spool),
+        &state_dir,
+        &spool,
         MAX_ROUNDS,
         crate::run::run_process,
         seconds,
@@ -364,4 +503,23 @@ pub async fn run(arguments: &[String], interrupt: InterruptWait) -> Result<(), S
         interrupt,
     )
     .await
+}
+
+
+/// The console form: a runtime of its own, Ctrl-C and its kin stop it.
+pub fn run_console(arguments: &[String]) -> Result<(), ServeError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(ServeError::Runtime)?;
+    runtime.block_on(async { run(arguments, stop_signals().map_err(ServeError::Interrupt)?).await })
+}
+
+
+/// The process entry: the mode first, then the console form or the service.
+pub fn dispatch(arguments: &[String]) -> Result<(), ServeError> {
+    match parse_mode(arguments)? {
+        Mode::Console { .. } => run_console(arguments),
+        Mode::Service { .. } => crate::service::run_service_mode(),
+    }
 }
