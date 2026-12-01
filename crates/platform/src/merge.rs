@@ -104,11 +104,15 @@ pub fn start_only_keys(
     commands_selected: bool,
     silences_selected: bool,
     events_selected: bool,
+    metrics_selected: bool,
 ) -> Vec<&'static str> {
     BASE_START_ONLY
         .iter()
         .copied()
-        .chain((page_selected || traces_selected || commands_selected || silences_selected || events_selected).then_some(TENANT_START_ONLY))
+        .chain(
+            (page_selected || traces_selected || commands_selected || silences_selected || events_selected || metrics_selected)
+                .then_some(TENANT_START_ONLY),
+        )
         .chain(traces_selected.then_some(TLS_START_ONLY).into_iter().flatten())
         .collect()
 }

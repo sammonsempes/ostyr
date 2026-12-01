@@ -817,6 +817,105 @@ fn edit_then_reload(module_file: &Path, edit: &dyn Fn() -> TestResult, marker: &
 }
 
 
+fn metrics_line(dir: &Path) -> Result<String, TestError> {
+    private_file(&dir.join("metrics.pass"), PG_PASSWORD.as_bytes())?;
+    fs::write(
+        dir.join("metrics-fetch.yaml"),
+        format!(
+            "url: http://127.0.0.1:1\nuser: metrics\npassword_file: {}\ntimeout_ms: 15000\n",
+            dir.join("metrics.pass").display()
+        ),
+    )?;
+    Ok(format!("  metrics.fetch_settings: {}\n", dir.join("metrics-fetch.yaml").display()))
+}
+
+
+fn edit_then_watch(module_file: &Path, edit: &dyn Fn() -> TestResult, marker: &str) -> Result<String, TestError> {
+    let mut running = guarded_start(module_file)?;
+    let mut reader = BufReader::new(running.child.stdout.take().ok_or("no stdout")?);
+    address_of(&mut reader)?;
+    edit()?;
+    let audit_log = module_file.parent().ok_or("no parent")?.join("audit.log");
+    audit_holding(&audit_log, marker)
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_binary_serves_metrics_and_exits_cleanly_on_the_interrupt() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = metrics_line(dir.path())?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "alerts,metrics", &extra)?;
+    tokio::task::block_in_place(|| serve_then_interrupt(&module_file))
+}
+
+
+#[test]
+fn metrics_without_its_settings_file_names_the_key() -> TestResult {
+    let dir = tempdir()?;
+    let module_file = write_site(dir.path(), CLOSED_PORT, "", "metrics", "")?;
+    refused_with(&run_to_end(&[&module_file])?, "metrics.fetch_settings")
+}
+
+
+#[test]
+fn an_invalid_metrics_settings_file_fails_the_start() -> TestResult {
+    let dir = tempdir()?;
+    let extra = metrics_line(dir.path())?;
+    let module_file = write_site(dir.path(), CLOSED_PORT, "", "metrics", &extra)?;
+    fs::write(dir.path().join("metrics-fetch.yaml"), "url: [\n")?;
+    refused_with(&run_to_end(&[&module_file])?, "metrics.fetch_settings")
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_tenant_change_is_refused_when_only_metrics_is_served() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = metrics_line(dir.path())?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "metrics", &extra)?;
+    let edit = || {
+        Ok(fs::write(
+            &module_file,
+            fs::read_to_string(&module_file)?.replace("tenant: acme", "tenant: other"),
+        )?)
+    };
+    let audit = tokio::task::block_in_place(|| edit_then_reload(&module_file, &edit, "read at start only"))?;
+    assert!(audit.contains("denied") && audit.contains("tenant"), "{audit}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_of_the_metrics_settings_file_is_applied_by_the_watch_and_by_sighup() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = metrics_line(dir.path())?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "metrics", &extra)?;
+    let settings = dir.path().join("metrics-fetch.yaml");
+    let watch_edit = || {
+        Ok(fs::write(
+            &settings,
+            fs::read_to_string(&settings)?.replace("timeout_ms: 15000", "timeout_ms: 16000"),
+        )?)
+    };
+    let watched = tokio::task::block_in_place(|| edit_then_watch(&module_file, &watch_edit, "16000"))?;
+    assert!(
+        watched.contains("config.reload") && watched.contains("success") && watched.contains("timeout_ms"),
+        "{watched}"
+    );
+    let signal_edit = || {
+        Ok(fs::write(
+            &settings,
+            fs::read_to_string(&settings)?.replace("timeout_ms: 16000", "timeout_ms: 17000"),
+        )?)
+    };
+    let signalled = tokio::task::block_in_place(|| edit_then_reload(&module_file, &signal_edit, "17000"))?;
+    assert!(signalled.contains("success"), "{signalled}");
+    Ok(())
+}
+
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_live_tenant_change_is_refused_when_only_events_is_served() -> TestResult {
     let dir = tempdir()?;

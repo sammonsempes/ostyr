@@ -1,6 +1,9 @@
 use crate::error::PlatformError;
+use crate::events::settings_state;
 use crate::model::Module;
+use crate::traces::context_of;
 use crate::types::{NowSecondsFn, SeriesReadFn};
+use alerts::settings::module_audit;
 use axum::extract::RawQuery;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -9,12 +12,15 @@ use axum::{Extension, Json, Router};
 use core_api::failure::error_response;
 use core_api::model::{ApiError, ApiIdentity, Requirement, Rule};
 use core_api::routes::route_key;
+use core_api::types::SharedListener;
 use core_api::types::{AccessTable, SharedState};
 use core_auth::rbac::PERMISSION_METRICS_READ;
-use core_config::types::SettingsMap;
+use core_config::error::ConfigError;
+use core_config::reload::{current_config, open_engine, ReloadEngine};
+use core_config::types::{LoaderFn, SettingsMap};
 use core_pg::scope::tenant_scope;
 use hunt_packs::events_api::fixed;
-use metric_alerts::fetch::load_fetch_settings;
+use metric_alerts::fetch::{load_fetch_settings, FetchError, FetchSettings};
 use metric_alerts::query::MetricQuery;
 use metric_alerts::series::{aggregate_name, parse_series_query, series_sql, SeriesError, SeriesRequest};
 use metric_alerts::types::Point;
@@ -63,10 +69,10 @@ pub struct SeriesView {
 }
 
 
-/// The start-only settings path, the read pool of the module, the retention (the default tiers) and the injected read and clock.
+/// The live reader settings, the read pool of the module, the retention (the default tiers) and the injected read and clock.
 #[derive(Clone)]
 pub struct MetricsRuntime {
-    pub settings_file: PathBuf,
+    pub settings: Arc<ReloadEngine<FetchSettings>>,
     pub reads: Arc<Semaphore>,
     pub retention: Arc<MetricsRetention>,
     pub read: SeriesReadFn,
@@ -100,18 +106,42 @@ pub fn now_seconds() -> u64 {
 }
 
 
-/// A bad first file is an error (the module never starts open); the file is read again for each read.
-pub fn open_metrics(file: &Path) -> Result<MetricsRuntime, PlatformError> {
-    load_fetch_settings(file).map_err(|error| {
+/// A refused file keeps its fixed text: a parse error as the engine's own, any other check by its `Display`.
+pub fn settings_refusal(path: &Path, error: FetchError) -> ConfigError {
+    match error {
+        FetchError::Config(config) => config,
+        other => ConfigError::WatchedFile {
+            file: path.display().to_string(),
+            reason: other.to_string(),
+        },
+    }
+}
+
+
+pub fn settings_loader(path: PathBuf) -> Box<LoaderFn<FetchSettings>> {
+    Box::new(move || load_fetch_settings(&path).map_err(|error| settings_refusal(&path, error)))
+}
+
+
+/// A bad first file is an error (the module never starts open); later reloads are audited in the module audit log and a bad one keeps the old file.
+pub fn open_metrics(file: &Path, tenant: &str, module: &str, listener: &SharedListener) -> Result<MetricsRuntime, PlatformError> {
+    let engine = open_engine(
+        settings_loader(file.to_path_buf()),
+        settings_state,
+        Vec::new(),
+        module_audit(listener.clone()),
+        context_of(tenant, module, file),
+    )
+    .map_err(|error| {
         let reason = error.to_string();
         tracing::error!(reason, "the metrics fetch settings are refused");
         PlatformError::MetricsSettings
     })?;
     Ok(MetricsRuntime {
-        settings_file: file.to_path_buf(),
+        settings: Arc::new(engine),
         reads: Arc::new(Semaphore::new(METRICS_READS)),
         retention: Arc::new(MetricsRetention::default()),
-        read: metric_alerts::series::fetch_series_from,
+        read: metric_alerts::series::fetch_series,
         now: now_seconds,
     })
 }
@@ -146,12 +176,12 @@ pub fn view_of(request: &SeriesRequest, points: Vec<Point>) -> SeriesView {
 /// The permits are taken before the read starts and move into the blocking task, which owns them until the ClickHouse call ends.
 pub async fn run_read(mount: &MetricsMount, query: MetricQuery) -> Result<Vec<Point>, SeriesError> {
     let held = acquire(mount)?;
-    let file = mount.runtime.settings_file.clone();
+    let snapshot = current_config(&mount.runtime.settings);
     let read = mount.runtime.read;
     joined(
         tokio::task::spawn_blocking(move || {
             let _permits = held;
-            read(&file, &query)
+            read(&snapshot, &query)
         })
         .await,
     )

@@ -1,6 +1,5 @@
 use crate::fetch::{
-    agent_for, check_profile, left_of, load_fetch_settings, parse_line, read_key, send_statement, validate_fetch_settings, FetchError, FetchSettings,
-    FORMAT_SUFFIX,
+    agent_for, check_profile, left_of, parse_line, read_key, send_statement, validate_fetch_settings, FetchError, FetchSettings, FORMAT_SUFFIX,
 };
 use crate::query::{label_clauses, time_column, MetricQuery};
 use crate::rules::MAX_LABELS;
@@ -17,7 +16,6 @@ use siem_schema::metrics::{pick_table, resolution_seconds, table_name, MetricsRe
 use siem_schema::schema::TENANT_COLUMN;
 use std::collections::BTreeSet;
 use std::io::Read;
-use std::path::Path;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -434,11 +432,4 @@ pub fn fetch_series(settings: &FetchSettings, query: &MetricQuery) -> Result<Vec
     let started = Instant::now();
     let deadline = METRICS_READ_TIMEOUT.min(Duration::from_millis(settings.timeout_ms));
     read_series_timed(&agent, settings, &password, query, deadline, &|| started.elapsed())
-}
-
-
-/// The settings file is read afresh for each read, so a swapped file applies to the next one.
-pub fn fetch_series_from(file: &Path, query: &MetricQuery) -> Result<Vec<Point>, SeriesError> {
-    let settings = load_fetch_settings(file).map_err(|_source| SeriesError::Setup)?;
-    fetch_series(&settings, query)
 }

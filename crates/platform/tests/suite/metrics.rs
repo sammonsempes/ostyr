@@ -7,14 +7,17 @@ use core_api::routes::build_router;
 use core_api::server::new_listener;
 use core_api::state::build_state_from_files;
 use core_api::types::SharedState;
+use core_config::reload::{current_config, reload, ReloadOutcome};
 use core_config::types::SettingsMap;
+use metric_alerts::fetch::FetchSettings;
 use metric_alerts::query::MetricQuery;
 use metric_alerts::series::SeriesError;
 use metric_alerts::types::Point;
 use platform::error::PlatformError;
 use platform::merge::{module_of, module_parts, start_only_keys, Runtimes, ACTOR};
 use platform::metrics::{
-    error_category, joined, metrics_file_of, now_seconds, open_metrics, series_failure, MetricsRuntime, METRICS_READS, SETTING_METRICS_FETCH_SETTINGS,
+    error_category, joined, metrics_file_of, now_seconds, open_metrics, series_failure, settings_loader, settings_refusal, MetricsRuntime,
+    METRICS_READS, SETTING_METRICS_FETCH_SETTINGS,
 };
 use platform::model::Module;
 use platform::permits::{module_cap, module_name, module_semaphores, pg_cap, refusal_status, NO_PG_CAP, SMALL_CAP};
@@ -29,6 +32,18 @@ use std::thread::{sleep, spawn, JoinHandle};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use tokio::sync::Semaphore;
+
+
+const NO_TIMEOUT: f64 = 0.0;
+
+
+const BASE_TIMEOUT: f64 = 15_000.0;
+
+
+const NEW_TIMEOUT: f64 = 16_000.0;
+
+
+const BASE_TIMEOUT_MS: u64 = 15_000;
 
 
 const FIXED_NOW: u64 = 1_800_000_000;
@@ -59,6 +74,9 @@ const GATE_WAIT: Duration = Duration::from_secs(20);
 
 
 const PASSWORD: &str = "METRICSPW-platform-marker";
+
+
+const SECOND_PASSWORD: &str = "SECONDPW-platform-marker";
 
 
 const OWNER_ONLY: u32 = 0o600;
@@ -119,7 +137,7 @@ fn fixed_now() -> u64 {
 }
 
 
-fn read_by_metric(_file: &Path, query: &MetricQuery) -> Result<Vec<Point>, SeriesError> {
+fn read_by_metric(settings: &FetchSettings, query: &MetricQuery) -> Result<Vec<Point>, SeriesError> {
     let metric = query
         .params
         .iter()
@@ -133,6 +151,7 @@ fn read_by_metric(_file: &Path, query: &MetricQuery) -> Result<Vec<Point>, Serie
         "malformed" => Err(SeriesError::Malformed),
         "profile" => Err(SeriesError::ProfileChanged),
         "setup" => Err(SeriesError::Setup),
+        "echo" => Ok(vec![(FIXED_NOW - HOUR, u32::try_from(settings.timeout_ms).map_or(NO_TIMEOUT, f64::from))]),
         _ => Ok(vec![(FIXED_NOW - HOUR, POINT_ONE), (FIXED_NOW - HOUR + MINUTE, POINT_TWO)]),
     }
 }
@@ -256,7 +275,7 @@ fn site(modules: &str, port: u16, injected: bool) -> Result<Site, TestError> {
     let selected = platform::merge::parse_modules(modules)?;
     let (opened, _pg) = alerts::settings::open_pg_engine_as(&module_file, new_listener(), ACTOR)?;
     let listener = new_listener();
-    let opened_runtime = open_metrics(&file)?;
+    let opened_runtime = open_metrics(&file, "acme", "platform", &listener)?;
     let runtime = MetricsRuntime {
         now: fixed_now,
         read: if injected { read_by_metric } else { opened_runtime.read },
@@ -335,7 +354,7 @@ fn the_settings_key_is_required_only_with_metrics_and_is_start_only() -> TestRes
     assert!(PlatformError::MissingMetricsSettings.to_string().contains(SETTING_METRICS_FETCH_SETTINGS));
     settings.insert(SETTING_METRICS_FETCH_SETTINGS.to_owned(), "/etc/m.yaml".to_owned());
     assert_eq!(metrics_file_of(&settings, &[Module::Metrics])?, Some(PathBuf::from("/etc/m.yaml")));
-    assert!(start_only_keys(false, false, false, false, false).contains(&SETTING_METRICS_FETCH_SETTINGS));
+    assert!(start_only_keys(false, false, false, false, false, false).contains(&SETTING_METRICS_FETCH_SETTINGS));
     Ok(())
 }
 
@@ -344,11 +363,14 @@ fn the_settings_key_is_required_only_with_metrics_and_is_start_only() -> TestRes
 fn a_bad_first_file_fails_the_start_and_the_runtime_pools_are_sized() -> TestResult {
     let dir = tempdir()?;
     let file = write_settings(dir.path(), 1)?;
-    let runtime = open_metrics(&file)?;
+    let runtime = open_metrics(&file, "acme", "platform", &new_listener())?;
     assert_eq!(runtime.reads.available_permits(), METRICS_READS);
-    assert_eq!(runtime.settings_file, file);
+    assert_eq!(current_config(&runtime.settings).user, "metrics");
     fs::write(&file, "url: [\n")?;
-    assert_eq!(open_metrics(&file).err(), Some(PlatformError::MetricsSettings));
+    assert_eq!(
+        open_metrics(&file, "acme", "platform", &new_listener()).err(),
+        Some(PlatformError::MetricsSettings)
+    );
     Ok(())
 }
 
@@ -574,5 +596,139 @@ async fn a_platform_without_the_module_denies_the_path_and_hides_it_from_the_doc
     let served_token = login(&served.router, READER).await?;
     let served_document = body_json(call(&served.router, "GET", "/openapi.json", Some(&served_token), Body::empty()).await?).await?;
     assert!(served_document.get("paths").and_then(|paths| paths.get("/metrics/series")).is_some());
+    Ok(())
+}
+
+
+#[test]
+fn the_tenant_is_start_only_with_metrics() -> TestResult {
+    assert!(start_only_keys(false, false, false, false, false, true).contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(!start_only_keys(false, false, false, false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
+    Ok(())
+}
+
+
+#[test]
+fn a_bad_file_keeps_its_fixed_text() -> TestResult {
+    let dir = tempdir()?;
+    let file = write_settings(dir.path(), 1)?;
+    fs::write(&file, settings_text(dir.path(), 1).replace("timeout_ms: 15000", "timeout_ms: 0"))?;
+    let refusal = settings_loader(file.clone())().err().ok_or("loaded")?;
+    assert!(refusal.to_string().contains("timeout_ms must be"), "{refusal}");
+    fs::write(&file, "url: [\n")?;
+    let parse = settings_loader(file.clone())().err().ok_or("loaded")?;
+    assert!(parse.to_string().contains("metrics-fetch.yaml"), "{parse}");
+    let again = metric_alerts::fetch::load_fetch_settings(&file).err().ok_or("loaded")?;
+    assert!(settings_refusal(&file, again).to_string().contains("metrics-fetch.yaml"));
+    Ok(())
+}
+
+
+async fn echoed(router: &Router, token: &str) -> Result<f64, TestError> {
+    let path = format!("/metrics/series?{}", GOOD.replace("metric=cpu", "metric=echo"));
+    let response = call(router, "GET", &path, Some(token), Body::empty()).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = body_json(response).await?;
+    Ok(json
+        .get("points")
+        .and_then(|points| points.get(0))
+        .and_then(|point| point.get("value"))
+        .and_then(|value| value.as_f64())
+        .ok_or("no value")?)
+}
+
+
+#[tokio::test]
+async fn an_invalid_edit_keeps_serving_the_old_settings() -> TestResult {
+    let fixed = site("metrics", 1, true)?;
+    let file = fixed.dir.path().join("metrics-fetch.yaml");
+    let token = login(&fixed.router, READER).await?;
+    assert_eq!(echoed(&fixed.router, &token).await?, BASE_TIMEOUT);
+    fs::write(
+        &file,
+        settings_text(fixed.dir.path(), 1).replace("timeout_ms: 15000", "timeout_ms: 16000"),
+    )?;
+    assert!(matches!(reload(&fixed.runtime.settings), ReloadOutcome::Applied { .. }));
+    assert_eq!(echoed(&fixed.router, &token).await?, NEW_TIMEOUT);
+    fs::write(&file, "url: [\n")?;
+    assert_eq!(echoed(&fixed.router, &token).await?, NEW_TIMEOUT);
+    fs::write(&file, settings_text(fixed.dir.path(), 1).replace("user: metrics", "user: "))?;
+    assert_eq!(echoed(&fixed.router, &token).await?, NEW_TIMEOUT);
+    assert!(matches!(reload(&fixed.runtime.settings), ReloadOutcome::Refused { .. }));
+    assert_eq!(echoed(&fixed.router, &token).await?, NEW_TIMEOUT);
+    let fifo = fixed.dir.path().join("fifo.yaml");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status()?.success());
+    fs::remove_file(&file)?;
+    std::os::unix::fs::symlink(&fifo, &file)?;
+    assert!(matches!(reload(&fixed.runtime.settings), ReloadOutcome::Refused { .. }));
+    fs::remove_file(&file)?;
+    assert!(matches!(reload(&fixed.runtime.settings), ReloadOutcome::Refused { .. }));
+    assert_eq!(echoed(&fixed.router, &token).await?, NEW_TIMEOUT);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_invalid_reload_is_audited_denied_and_kept() -> TestResult {
+    let fixed = site("metrics", 1, true)?;
+    let file = fixed.dir.path().join("metrics-fetch.yaml");
+    fs::write(&file, settings_text(fixed.dir.path(), 1).replace("timeout_ms: 15000", "timeout_ms: 0"))?;
+    assert!(matches!(reload(&fixed.runtime.settings), ReloadOutcome::Refused { .. }));
+    assert_eq!(current_config(&fixed.runtime.settings).timeout_ms, BASE_TIMEOUT_MS);
+    fs::write(
+        &file,
+        settings_text(fixed.dir.path(), 1).replace("timeout_ms: 15000", "timeout_ms: 16000"),
+    )?;
+    assert!(matches!(reload(&fixed.runtime.settings), ReloadOutcome::Applied { .. }));
+    let audit = fs::read_to_string(fixed.dir.path().join("audit.log"))?;
+    assert!(
+        audit.contains("config.reload") && audit.contains("denied") && audit.contains("success"),
+        "{audit}"
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_reload_audit_holds_no_password_marker() -> TestResult {
+    let fixed = site("metrics", 1, true)?;
+    let file = fixed.dir.path().join("metrics-fetch.yaml");
+    private_file(&fixed.dir.path().join("second.pass"), SECOND_PASSWORD)?;
+    let text = settings_text(fixed.dir.path(), 1).replace("metrics.pass", "second.pass");
+    fs::write(&file, text)?;
+    assert!(matches!(reload(&fixed.runtime.settings), ReloadOutcome::Applied { .. }));
+    let audit = fs::read_to_string(fixed.dir.path().join("audit.log"))?;
+    assert!(audit.contains("password_file") && audit.contains("second.pass"), "{audit}");
+    assert!(!audit.contains(PASSWORD) && !audit.contains(SECOND_PASSWORD), "{audit}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_rotated_password_applies_without_a_reload_and_a_swap_mid_read_finishes_on_the_old_snapshot() -> TestResult {
+    let (listener, port) = bound_port()?;
+    let fixed = site("metrics", port, false)?;
+    let (release, held) = channel();
+    let Stand { handle, read_seen } = stand_in(listener, Some(held));
+    private_file(&fixed.dir.path().join("metrics.pass"), "ROTATED-marker")?;
+    let token = login(&fixed.router, READER).await?;
+    let path = format!("/metrics/series?{GOOD}");
+    let router = fixed.router.clone();
+    let first = tokio::spawn(async move {
+        call(&router, "GET", &path, Some(&token), Body::empty())
+            .await
+            .map(|response| response.status())
+            .map_err(|error| error.to_string())
+    });
+    tokio::task::spawn_blocking(move || read_seen.recv_timeout(GATE_WAIT)).await??;
+    let file = fixed.dir.path().join("metrics-fetch.yaml");
+    fs::write(&file, settings_text(fixed.dir.path(), 1))?;
+    assert!(matches!(reload(&fixed.runtime.settings), ReloadOutcome::Applied { .. }));
+    release.send(())?;
+    assert_eq!(first.await??, StatusCode::OK);
+    let seen = handle.join().map_err(|_| "stand-in panicked")??;
+    let read = seen.get(1).ok_or("no read")?;
+    assert!(read.to_lowercase().contains("x-clickhouse-key: rotated-marker"), "{read}");
+    assert!(!read.contains(PASSWORD));
     Ok(())
 }
