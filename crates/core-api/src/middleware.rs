@@ -1,5 +1,5 @@
 use crate::failure::{auth_failure, error_response};
-use crate::idp_check::screen;
+use crate::idp_check::{screen, Origin};
 use crate::model::{
     AdmittedSender, ApiError, ApiIdentity, ApiState, Authenticated, ClientSource, Decision, DetachedPool, Exchange, ForwardedBy, Limits, RequestId,
     Requirement, Rule, SenderSlot, Window,
@@ -81,6 +81,10 @@ pub const SENDER_ENCODING_IDENTITY: &[u8] = b"identity";
 
 
 pub const SENDER_ACTOR_PREFIX: &str = "sender:";
+
+
+/// Logging out only ends a session, so it is never held back by the Zitadel liveness check.
+pub const LOGOUT_ROUTE: &str = "POST /auth/logout";
 
 
 pub const ACTION_REQUEST: &str = "api.request";
@@ -737,7 +741,20 @@ pub async fn guard(
         Some(Requirement::Sender(_)) => sender_decision(&app, request.headers()),
         requirement => {
             let decided = decide(&app, requirement, bearer_token(request.headers()), (app.clock)());
-            (screen(&app, decided, privileged).await, None)
+            let forwarded = request.extensions().get::<ForwardedBy>().map(|found| found.0.to_string());
+            let origin = Origin {
+                request_id: id.0.clone(),
+                actor: decided.actor.clone(),
+                route: route.clone(),
+                source: rate_key(peer.ip()).to_string(),
+                forwarded_by: forwarded,
+            };
+            let screened = if route == LOGOUT_ROUTE {
+                decided
+            } else {
+                screen(&app, decided, privileged, &origin).await
+            };
+            (screened, None)
         }
     };
     let identity = decision.identity.clone().unwrap_or_else(|| app.identity.load_full());
