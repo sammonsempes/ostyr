@@ -20,11 +20,13 @@ mod native;
 mod native_judged;
 mod pe;
 mod pe_version;
+mod port_range;
 #[cfg(windows)]
 mod probes;
 mod process_judge;
 #[cfg(windows)]
 mod process_native;
+mod ranges;
 #[cfg(windows)]
 mod service_native;
 mod service_plan;

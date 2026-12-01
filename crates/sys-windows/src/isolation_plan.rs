@@ -1,4 +1,6 @@
-use crate::isolation_types::{Action, Condition, ConditionValue, Field, FilterSpec, IsolationError, IsolationPlan, Layer, MatchType, PlanFault};
+use crate::isolation_types::{
+    Action, Condition, ConditionValue, Field, FilterSpec, IsolationError, IsolationPlan, Layer, MatchType, PlanFault, PortRange, PortRanges,
+};
 use crate::types::Guid;
 use std::net::{IpAddr, SocketAddr};
 
@@ -328,19 +330,27 @@ fn loopback_permit(layer: Layer) -> FilterSpec {
 }
 
 
-fn endpoint_permit(endpoint: &SocketAddr, v4_layer: Layer, v6_layer: Layer) -> FilterSpec {
-    let (layer, address) = match endpoint.ip() {
-        IpAddr::V4(v4) => (v4_layer, ConditionValue::Uint32(u32::from(v4))),
-        IpAddr::V6(v6) => (v6_layer, ConditionValue::Bytes16(v6.octets())),
+fn range_condition(range: PortRange) -> Condition {
+    Condition {
+        field: Field::LocalPort,
+        match_type: MatchType::Range,
+        value: ConditionValue::Range(range.low, range.high),
+    }
+}
+
+
+fn endpoint_permit(endpoint: &SocketAddr, v4_layer: Layer, v6_layer: Layer, local_ranges: Option<&PortRanges>) -> FilterSpec {
+    let (layer, address, local_range) = match endpoint.ip() {
+        IpAddr::V4(v4) => (v4_layer, ConditionValue::Uint32(u32::from(v4)), local_ranges.map(|ranges| ranges.v4)),
+        IpAddr::V6(v6) => (v6_layer, ConditionValue::Bytes16(v6.octets()), local_ranges.map(|ranges| ranges.v6)),
     };
-    permit(
-        layer,
-        vec![
-            equal(Field::RemoteAddress, address),
-            equal(Field::RemotePort, ConditionValue::Uint16(endpoint.port())),
-            equal(Field::Protocol, ConditionValue::Uint8(PROTOCOL_TCP)),
-        ],
-    )
+    let mut conditions = vec![
+        equal(Field::RemoteAddress, address),
+        equal(Field::RemotePort, ConditionValue::Uint16(endpoint.port())),
+        equal(Field::Protocol, ConditionValue::Uint8(PROTOCOL_TCP)),
+    ];
+    conditions.extend(local_range.map(range_condition));
+    permit(layer, conditions)
 }
 
 
@@ -402,8 +412,8 @@ pub fn normalise(mut filters: Vec<FilterSpec>) -> Vec<FilterSpec> {
 }
 
 
-/// The whole filter set of a plan, normalised: a block-all per layer, forwarded traffic blocked, and the permits.
-pub fn render_plan(plan: &IsolationPlan) -> Result<Vec<FilterSpec>, IsolationError> {
+/// The whole filter set of a plan, normalised; the two transport endpoint permits also name the family's dynamic local port range.
+pub fn render_plan(plan: &IsolationPlan, ranges: &PortRanges) -> Result<Vec<FilterSpec>, IsolationError> {
     validate_plan(plan)?;
     let blocks = ALE_LAYERS
         .into_iter()
@@ -414,11 +424,11 @@ pub fn render_plan(plan: &IsolationPlan) -> Result<Vec<FilterSpec>, IsolationErr
     let endpoints = plan
         .endpoints
         .iter()
-        .map(|endpoint| endpoint_permit(endpoint, Layer::ConnectV4, Layer::ConnectV6));
+        .map(|endpoint| endpoint_permit(endpoint, Layer::ConnectV4, Layer::ConnectV6, None));
     let replies = plan
         .endpoints
         .iter()
-        .map(|endpoint| endpoint_permit(endpoint, Layer::InboundTransportV4, Layer::InboundTransportV6));
+        .map(|endpoint| endpoint_permit(endpoint, Layer::InboundTransportV4, Layer::InboundTransportV6, Some(ranges)));
     let connect_nd = ND_CONNECT_TYPES
         .into_iter()
         .map(|kind| icmp(Layer::ConnectV6, PROTOCOL_ICMPV6, kind, None));

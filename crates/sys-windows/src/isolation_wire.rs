@@ -43,6 +43,9 @@ pub const DATA_UINT32: i32 = 3;
 pub const DATA_UINT64: i32 = 4;
 
 
+pub const DATA_RANGE: i32 = 258;
+
+
 pub const DATA_BYTE_ARRAY16: i32 = 11;
 
 
@@ -50,6 +53,9 @@ pub const DATA_SECURITY_DESCRIPTOR: i32 = 14;
 
 
 pub const MATCH_EQUAL: i32 = 0;
+
+
+pub const MATCH_RANGE: i32 = 5;
 
 
 pub const MATCH_FLAGS_ALL_SET: i32 = 6;
@@ -132,6 +138,7 @@ const MARKER_MATCH: i32 = -1;
 pub enum WireValue {
     Uint8(u8),
     Uint16(u16),
+    Range(u16, u16),
     Uint32(u32),
     Array16([u8; ADDRESS_BYTES]),
     Blob(Vec<u8>),
@@ -197,6 +204,7 @@ pub fn match_raw(match_type: MatchType) -> i32 {
     match match_type {
         MatchType::Equal => MATCH_EQUAL,
         MatchType::FlagsAllSet => MATCH_FLAGS_ALL_SET,
+        MatchType::Range => MATCH_RANGE,
         MatchType::Other(raw) => raw,
     }
 }
@@ -207,6 +215,7 @@ pub fn match_from_raw(raw: i32) -> MatchType {
     match raw {
         MATCH_EQUAL => MatchType::Equal,
         MATCH_FLAGS_ALL_SET => MatchType::FlagsAllSet,
+        MATCH_RANGE => MatchType::Range,
         other => MatchType::Other(other),
     }
 }
@@ -246,6 +255,7 @@ pub fn data_type(value: &WireValue) -> i32 {
     match value {
         WireValue::Uint8(_) => DATA_UINT8,
         WireValue::Uint16(_) => DATA_UINT16,
+        WireValue::Range(_, _) => DATA_RANGE,
         WireValue::Uint32(_) => DATA_UINT32,
         WireValue::Array16(_) => DATA_BYTE_ARRAY16,
         WireValue::Blob(_) => DATA_SECURITY_DESCRIPTOR,
@@ -258,6 +268,7 @@ fn value_to_wire(value: &ConditionValue) -> Result<WireValue, IsolationError> {
     match value {
         ConditionValue::Uint8(number) => Ok(WireValue::Uint8(*number)),
         ConditionValue::Uint16(number) => Ok(WireValue::Uint16(*number)),
+        ConditionValue::Range(low, high) => Ok(WireValue::Range(*low, *high)),
         ConditionValue::Uint32(number) | ConditionValue::Flags(number) => Ok(WireValue::Uint32(*number)),
         ConditionValue::Bytes16(bytes) => Ok(WireValue::Array16(*bytes)),
         ConditionValue::Direction(Direction::Outbound) => Ok(WireValue::Uint32(DIRECTION_OUTBOUND)),
@@ -278,9 +289,20 @@ pub fn value_from_wire(field: Field, wire: WireValue) -> ConditionValue {
         (Field::Flags | Field::Direction | Field::AleUserId, other) => ConditionValue::Unsupported(data_type(&other)),
         (_any, WireValue::Uint8(number)) => ConditionValue::Uint8(number),
         (_any, WireValue::Uint16(number)) => ConditionValue::Uint16(number),
+        (_any, WireValue::Range(low, high)) => ConditionValue::Range(low, high),
         (_any, WireValue::Uint32(number)) => ConditionValue::Uint32(number),
         (_any, WireValue::Array16(bytes)) => ConditionValue::Bytes16(bytes),
         (_any, other) => ConditionValue::Unsupported(data_type(&other)),
+    }
+}
+
+
+/// A stored range value: only two `FWP_UINT16` bounds read as a range; any other bound type (or a null range) is `Unsupported`, never a match.
+pub fn range_value(low_type: i32, high_type: i32, low: u16, high: u16) -> WireValue {
+    if low_type == DATA_UINT16 && high_type == DATA_UINT16 {
+        WireValue::Range(low, high)
+    } else {
+        WireValue::Unsupported(DATA_RANGE)
     }
 }
 

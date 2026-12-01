@@ -44,6 +44,15 @@ fn the_condition_keys_are_the_platform_ones() -> TestResult {
 
 
 #[test]
+fn the_range_constants_are_the_platform_ones() -> TestResult {
+    assert_eq!(MATCH_RANGE, wfp::FWP_MATCH_RANGE.0);
+    assert_eq!(DATA_RANGE, wfp::FWP_RANGE_TYPE.0);
+    assert_eq!(DATA_UINT16, wfp::FWP_UINT16.0);
+    Ok(())
+}
+
+
+#[test]
 fn the_layer_keys_are_the_platform_ones() -> TestResult {
     assert_eq!(layer_key(Layer::ConnectV4), wfp::FWPM_LAYER_ALE_AUTH_CONNECT_V4.to_u128());
     assert_eq!(layer_key(Layer::ConnectV6), wfp::FWPM_LAYER_ALE_AUTH_CONNECT_V6.to_u128());

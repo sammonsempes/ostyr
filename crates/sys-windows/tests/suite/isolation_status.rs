@@ -1,9 +1,11 @@
+use crate::ranges::{DOCUMENTATION_SECOND_SEGMENT, DOCUMENTATION_SEGMENT, RANGES, TINY_HIGH, TINY_LOW, V4_RANGE, V6_RANGE};
 use crate::types::TestResult;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use sys_windows::isolation_plan::*;
 use sys_windows::isolation_status::*;
 use sys_windows::isolation_types::{
-    Action, FilterSpec, Finding, IsolationError, IsolationPlan, Layer, MismatchReason, ObjectFault, ProviderInfo, SubLayerInfo, Verdict,
+    Action, Condition, ConditionValue, Field, FilterSpec, Finding, IsolationError, IsolationPlan, IsolationStatus, Layer, MatchType, MismatchReason,
+    ObjectFault, PortRange, PortRanges, ProviderInfo, SubLayerInfo, Verdict,
 };
 
 
@@ -35,9 +37,12 @@ const DISABLED_FLAG: u32 = 0x10;
 
 
 fn expected() -> Result<Vec<FilterSpec>, IsolationError> {
-    render_plan(&IsolationPlan {
-        endpoints: vec![SocketAddr::new(IpAddr::V4(DOCUMENTATION_V4), PORT)],
-    })
+    render_plan(
+        &IsolationPlan {
+            endpoints: vec![SocketAddr::new(IpAddr::V4(DOCUMENTATION_V4), PORT)],
+        },
+        &RANGES,
+    )
 }
 
 
@@ -147,9 +152,12 @@ fn a_replaced_filter_of_the_same_count_is_a_mismatch() -> TestResult {
 
 #[test]
 fn a_changed_condition_value_is_a_mismatch() -> TestResult {
-    let other = render_plan(&IsolationPlan {
-        endpoints: vec![SocketAddr::new(IpAddr::V4(DOCUMENTATION_V4), OTHER_PORT)],
-    })?;
+    let other = render_plan(
+        &IsolationPlan {
+            endpoints: vec![SocketAddr::new(IpAddr::V4(DOCUMENTATION_V4), OTHER_PORT)],
+        },
+        &RANGES,
+    )?;
     assert_eq!(
         mismatch(compare_listing(&expected()?, &other)),
         Some(MismatchReason::Differs {
@@ -388,4 +396,120 @@ fn only_ostyr_objects_count_as_ours() -> TestResult {
     spec.sublayer = SUBLAYER_KEY;
     assert!(is_ours(&spec));
     Ok(())
+}
+
+
+const MOVED_RANGES: PortRanges = PortRanges {
+    v4: PortRange { low: 30_000, high: 32_999 },
+    v6: PortRange { low: 20_000, high: 24_999 },
+};
+
+
+fn plan_both() -> IsolationPlan {
+    IsolationPlan {
+        endpoints: vec![
+            SocketAddr::new(IpAddr::V4(DOCUMENTATION_V4), PORT),
+            SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(DOCUMENTATION_SEGMENT, DOCUMENTATION_SECOND_SEGMENT, 0, 0, 0, 0, 0, 1)),
+                OTHER_PORT,
+            ),
+        ],
+    }
+}
+
+
+fn named(status: &IsolationStatus) -> bool {
+    status.verdict == Verdict::Mismatch(MismatchReason::PortRangeChanged)
+}
+
+
+fn judged(plan: &IsolationPlan, installed: &PortRanges, now: &PortRanges) -> Result<IsolationStatus, IsolationError> {
+    let listing = render_plan(plan, installed)?;
+    let status = isolation_status(&render_plan(plan, now)?, Some(&provider()), &[sublayer()], &listing);
+    name_range_change(status, plan, now, &listing)
+}
+
+
+#[test]
+fn a_changed_range_is_named() -> TestResult {
+    let plan = plan_both();
+    assert!(named(&judged(&plan, &RANGES, &MOVED_RANGES)?));
+    let only_v6 = PortRanges {
+        v4: V4_RANGE,
+        v6: MOVED_RANGES.v6,
+    };
+    assert!(named(&judged(&plan, &RANGES, &only_v6)?));
+    let only_v4 = PortRanges {
+        v4: MOVED_RANGES.v4,
+        v6: V6_RANGE,
+    };
+    assert!(named(&judged(&plan, &RANGES, &only_v4)?));
+    Ok(())
+}
+
+
+#[test]
+fn an_unchanged_range_stays_isolated_and_a_real_difference_stays_a_difference() -> TestResult {
+    let plan = plan_both();
+    assert_eq!(judged(&plan, &RANGES, &RANGES)?.verdict, Verdict::Isolated);
+    let mut listing = render_plan(&plan, &RANGES)?;
+    listing.pop();
+    let status = isolation_status(&render_plan(&plan, &MOVED_RANGES)?, Some(&provider()), &[sublayer()], &listing);
+    let after = name_range_change(status, &plan, &MOVED_RANGES, &listing)?;
+    assert!(matches!(after.verdict, Verdict::Mismatch(MismatchReason::Differs { .. })));
+    let same_status = isolation_status(&render_plan(&plan, &RANGES)?, Some(&provider()), &[sublayer()], &listing);
+    let same_range = name_range_change(same_status, &plan, &RANGES, &listing)?;
+    assert!(matches!(same_range.verdict, Verdict::Mismatch(MismatchReason::Differs { .. })));
+    Ok(())
+}
+
+
+#[test]
+fn a_range_change_keeps_the_findings_and_a_refused_plan_is_an_error() -> TestResult {
+    let plan = plan_both();
+    let mut listing = render_plan(&plan, &RANGES)?;
+    listing.push(foreign(Layer::InboundTransportV4, Action::Permit, FILTER_FLAG_CLEAR_ACTION_RIGHT));
+    let moved_status = isolation_status(&render_plan(&plan, &MOVED_RANGES)?, Some(&provider()), &[sublayer()], &listing);
+    let named_status = name_range_change(moved_status, &plan, &MOVED_RANGES, &listing)?;
+    assert!(named(&named_status));
+    assert_eq!(named_status.findings.len(), 1);
+    let empty = IsolationPlan { endpoints: Vec::new() };
+    let status = isolation_status(&render_plan(&plan, &MOVED_RANGES)?, Some(&provider()), &[sublayer()], &listing);
+    assert!(matches!(
+        name_range_change(status, &empty, &MOVED_RANGES, &listing),
+        Err(IsolationError::EmptyPlan)
+    ));
+    Ok(())
+}
+
+
+#[test]
+fn installed_ranges_come_from_our_transport_permits_only() -> TestResult {
+    let plan = plan_both();
+    let listing = render_plan(&plan, &RANGES)?;
+    assert_eq!(installed_ranges(&listing, &MOVED_RANGES), RANGES);
+    let only_v4 = render_plan(&one_v4_plan(), &RANGES)?;
+    assert_eq!(
+        installed_ranges(&only_v4, &MOVED_RANGES),
+        PortRanges {
+            v4: V4_RANGE,
+            v6: MOVED_RANGES.v6
+        }
+    );
+    let mut foreign_range = foreign(Layer::InboundTransportV4, Action::Permit, 0);
+    foreign_range.conditions.push(Condition {
+        field: Field::LocalPort,
+        match_type: MatchType::Range,
+        value: ConditionValue::Range(TINY_LOW, TINY_HIGH),
+    });
+    assert_eq!(installed_ranges(&[foreign_range], &MOVED_RANGES), MOVED_RANGES);
+    assert_eq!(installed_ranges(&[], &MOVED_RANGES), MOVED_RANGES);
+    Ok(())
+}
+
+
+fn one_v4_plan() -> IsolationPlan {
+    IsolationPlan {
+        endpoints: vec![SocketAddr::new(IpAddr::V4(DOCUMENTATION_V4), PORT)],
+    }
 }

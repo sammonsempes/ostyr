@@ -1,17 +1,19 @@
 #![cfg(windows)]
 use crate::isolation_plan::{render_plan, MAX_LISTED_FILTERS, PROVIDER_KEY, SUBLAYER_KEY, SUBLAYER_WEIGHT};
-use crate::isolation_status::{check_existing, compare_listing, is_ours, isolation_status};
+use crate::isolation_status::{check_existing, compare_listing, is_ours, isolation_status, name_range_change};
 use crate::isolation_types::{
-    FilterSpec, IsolationError, IsolationPlan, IsolationStatus, MismatchReason, ProviderInfo, ReleaseOutcome, SubLayerInfo, ADDRESS_BYTES,
+    FilterSpec, IsolationError, IsolationPlan, IsolationStatus, MismatchReason, PortRanges, ProviderInfo, ReleaseOutcome, SubLayerInfo, ADDRESS_BYTES,
 };
 use crate::isolation_wire::{
-    blob_size, data_type, from_wire, to_wire, windows_failure, WireCondition, WireFilter, WireValue, DATA_BYTE_ARRAY16, DATA_SECURITY_DESCRIPTOR,
-    DATA_UINT16, DATA_UINT32, DATA_UINT8, FWP_E_FILTER_NOT_FOUND, FWP_E_PROVIDER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND, LISTING_PAGE,
-    MAX_LISTED_SUBLAYERS, MAX_WIRE_CONDITIONS, MAX_WIRE_DESCRIPTOR_BYTES, TRANSACTION_WAIT_MILLIS,
+    blob_size, data_type, from_wire, range_value, to_wire, windows_failure, WireCondition, WireFilter, WireValue, DATA_BYTE_ARRAY16, DATA_RANGE,
+    DATA_SECURITY_DESCRIPTOR, DATA_UINT16, DATA_UINT32, DATA_UINT8, FWP_E_FILTER_NOT_FOUND, FWP_E_PROVIDER_NOT_FOUND, FWP_E_SUBLAYER_NOT_FOUND,
+    LISTING_PAGE, MAX_LISTED_SUBLAYERS, MAX_WIRE_CONDITIONS, MAX_WIRE_DESCRIPTOR_BYTES, TRANSACTION_WAIT_MILLIS,
 };
+use crate::port_range_native::read_port_ranges;
 use crate::types::{FilterRow, Guid};
 use std::ffi::c_void;
 use std::ptr::{from_mut, from_ref, null_mut};
+use std::time::Duration;
 use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
@@ -21,9 +23,12 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0, FWPM_ACTION0, FWPM_ACTION0_0, FWPM_DISPLAY_DATA0, FWPM_FILTER0,
     FWPM_FILTER_CONDITION0, FWPM_FILTER_FLAGS, FWPM_PROVIDER0, FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_SESSION0, FWPM_SUBLAYER0,
     FWPM_SUBLAYER_FLAG_PERSISTENT, FWP_ACTION_TYPE, FWP_BYTE_ARRAY16, FWP_BYTE_BLOB, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_DATA_TYPE,
-    FWP_MATCH_TYPE, FWP_UINT64, FWP_VALUE0, FWP_VALUE0_0,
+    FWP_MATCH_TYPE, FWP_RANGE0, FWP_UINT64, FWP_VALUE0, FWP_VALUE0_0,
 };
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
+
+
+const PORT_RANGE_DEADLINE: Duration = Duration::from_secs(10);
 
 
 const OBJECT_NAME: &str = "Ostyr isolation";
@@ -127,6 +132,7 @@ struct ConditionOwner {
     array: FWP_BYTE_ARRAY16,
     bytes: Vec<u8>,
     blob: FWP_BYTE_BLOB,
+    range: FWP_RANGE0,
 }
 
 
@@ -224,6 +230,22 @@ fn read_blob(pointer: *mut FWP_BYTE_BLOB) -> WireValue {
 }
 
 
+fn read_range(pointer: *mut FWP_RANGE0) -> WireValue {
+    // SAFETY: the type tag says the pointer is null or points to a range inside the entry the caller still holds.
+    let found = unsafe { pointer.as_ref() };
+    found.map_or(WireValue::Unsupported(DATA_RANGE), |range| {
+        let low_type = range.valueLow.r#type.0;
+        let high_type = range.valueHigh.r#type.0;
+        let uint16 = low_type == DATA_UINT16 && high_type == DATA_UINT16;
+        // SAFETY: both bounds carry the 16-bit type tag when `uint16` holds, so the 16-bit member is the live one; otherwise nothing is read.
+        let low = if uint16 { unsafe { range.valueLow.Anonymous.uint16 } } else { 0 };
+        // SAFETY: as above for the upper bound.
+        let high = if uint16 { unsafe { range.valueHigh.Anonymous.uint16 } } else { 0 };
+        range_value(low_type, high_type, low, high)
+    })
+}
+
+
 fn read_value(value: &FWP_CONDITION_VALUE0) -> WireValue {
     let kind = value.r#type.0;
     let members = &value.Anonymous;
@@ -233,6 +255,9 @@ fn read_value(value: &FWP_CONDITION_VALUE0) -> WireValue {
     } else if kind == DATA_UINT16 {
         // SAFETY: the type tag says the 16-bit member is the live one.
         WireValue::Uint16(unsafe { members.uint16 })
+    } else if kind == DATA_RANGE {
+        // SAFETY: the type tag says the range member is the live one.
+        read_range(unsafe { members.rangeValue })
     } else if kind == DATA_UINT32 {
         // SAFETY: the type tag says the 32-bit member is the live one.
         WireValue::Uint32(unsafe { members.uint32 })
@@ -481,6 +506,24 @@ fn add_sublayer(engine: &Engine) -> Result<(), IsolationError> {
 }
 
 
+fn range_of(value: &WireValue) -> FWP_RANGE0 {
+    let (low, high) = match value {
+        WireValue::Range(low, high) => (*low, *high),
+        _other => (0, 0),
+    };
+    FWP_RANGE0 {
+        valueLow: FWP_VALUE0 {
+            r#type: FWP_DATA_TYPE(DATA_UINT16),
+            Anonymous: FWP_VALUE0_0 { uint16: low },
+        },
+        valueHigh: FWP_VALUE0 {
+            r#type: FWP_DATA_TYPE(DATA_UINT16),
+            Anonymous: FWP_VALUE0_0 { uint16: high },
+        },
+    }
+}
+
+
 fn owner_of(condition: &WireCondition) -> ConditionOwner {
     let array = match &condition.value {
         WireValue::Array16(bytes) => *bytes,
@@ -494,6 +537,7 @@ fn owner_of(condition: &WireCondition) -> ConditionOwner {
         array: FWP_BYTE_ARRAY16 { byteArray16: array },
         bytes,
         blob: FWP_BYTE_BLOB { size: 0, data: null_mut() },
+        range: range_of(&condition.value),
     }
 }
 
@@ -512,6 +556,9 @@ fn condition_struct(condition: &WireCondition, owner: &mut ConditionOwner) -> Re
         WireValue::Uint8(number) => Ok(FWP_CONDITION_VALUE0_0 { uint8: *number }),
         WireValue::Uint16(number) => Ok(FWP_CONDITION_VALUE0_0 { uint16: *number }),
         WireValue::Uint32(number) => Ok(FWP_CONDITION_VALUE0_0 { uint32: *number }),
+        WireValue::Range(_, _) => Ok(FWP_CONDITION_VALUE0_0 {
+            rangeValue: from_mut(&mut owner.range),
+        }),
         WireValue::Array16(_bytes) => Ok(FWP_CONDITION_VALUE0_0 {
             byteArray16: from_mut(&mut owner.array),
         }),
@@ -625,7 +672,8 @@ fn install(engine: &Engine, wires: &[WireFilter]) -> Result<(), IsolationError> 
 
 /// Blocks every flow except the plan's endpoints, loopback, neighbour discovery and DHCP: one transaction, then the filters are read back and compared, left in place on a mismatch.
 pub fn isolate(plan: &IsolationPlan) -> Result<(), IsolationError> {
-    let expected = render_plan(plan)?;
+    let ranges = read_port_ranges(PORT_RANGE_DEADLINE)?;
+    let expected = render_plan(plan, &ranges)?;
     let wires = expected.iter().map(to_wire).collect::<Result<Vec<_>, _>>()?;
     let engine = open_engine()?;
     install(&engine, &wires)?;
@@ -656,19 +704,25 @@ pub fn release() -> Result<ReleaseOutcome, IsolationError> {
 }
 
 
-fn read_state(engine: &Engine, expected: &[FilterSpec]) -> Result<IsolationStatus, IsolationError> {
+fn read_state(engine: &Engine, plan: &IsolationPlan, ranges: &PortRanges) -> Result<IsolationStatus, IsolationError> {
+    let expected = render_plan(plan, ranges)?;
     let transaction = begin_transaction(engine, TRANSACTION_READ_ONLY)?;
     let provider = read_provider(engine)?;
     let sublayers = list_sublayers(engine)?;
     let listing: Vec<FilterSpec> = list_filters(engine)?.into_iter().map(|(_id, spec)| spec).collect();
     commit(transaction)?;
-    Ok(isolation_status(expected, provider.as_ref(), &sublayers, &listing))
+    name_range_change(
+        isolation_status(&expected, provider.as_ref(), &sublayers, &listing),
+        plan,
+        ranges,
+        &listing,
+    )
 }
 
 
 /// Reads the provider, every sublayer and every filter in one read-only transaction and judges them against the plan.
 pub fn isolation_status_of(plan: &IsolationPlan) -> Result<IsolationStatus, IsolationError> {
-    let expected = render_plan(plan)?;
+    let ranges = read_port_ranges(PORT_RANGE_DEADLINE)?;
     let engine = open_engine()?;
-    read_state(&engine, &expected)
+    read_state(&engine, plan, &ranges)
 }

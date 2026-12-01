@@ -13,6 +13,8 @@ pub mod judge;
 pub mod judged_file;
 pub mod native;
 pub mod pe_version;
+pub mod port_range;
+pub mod port_range_native;
 pub mod process_judge;
 pub mod process_native;
 pub mod service_native;

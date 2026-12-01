@@ -12,8 +12,8 @@ using System; using System.IO; using System.Net; using System.Net.Sockets; using
 public static class HeldClient {
   static readonly object Gate = new object();
   static void Say(string log, string text) { lock (Gate) { try { File.AppendAllText(log, DateTime.Now.ToString("o") + " " + text + "\r\n"); } catch (IOException) { } } }
-  public static void Listen(string log) {
-    var tcp = new TcpListener(IPAddress.IPv6Any, 7777); tcp.Server.DualMode = true; tcp.Start();
+  public static void ListenOn(string log, int port) {
+    var tcp = new TcpListener(IPAddress.IPv6Any, port); tcp.Server.DualMode = true; tcp.Start();
     new Thread(() => {
       for (int accepted = 0; accepted < 1000; accepted++) {
         var client = tcp.AcceptTcpClient();
@@ -24,7 +24,13 @@ public static class HeldClient {
         }).Start();
       }
     }).Start();
-    var udp = new UdpClient(new IPEndPoint(IPAddress.IPv6Any, 7778)); udp.Client.DualMode = true;
+  }
+  public static void Listen(string log) {
+    ListenOn(log, 7777);
+    foreach (var port in new[] { 3389, 5985, 445, 49700 }) {
+      try { ListenOn(log, port); Say(log, "listening on " + port); } catch (Exception error) { Say(log, "listen " + port + " failed " + error.Message); }
+    }
+    var udp = new UdpClient(AddressFamily.InterNetworkV6); udp.Client.DualMode = true; udp.Client.Bind(new IPEndPoint(IPAddress.IPv6Any, 7778));
     new Thread(() => {
       for (int received = 0; received < 100000; received++) {
         var remote = new IPEndPoint(IPAddress.IPv6Any, 0);
@@ -65,11 +71,15 @@ public static class HeldClient {
 }
 '@
 Add-Type -TypeDefinition $code
-New-NetFirewallRule -DisplayName 'ostyr-wfp-held-rx' -Direction Inbound -Protocol TCP -LocalPort 7777 -Action Allow -ErrorAction SilentlyContinue | Out-Null
+New-NetFirewallRule -DisplayName 'ostyr-wfp-held-rx' -Direction Inbound -Protocol TCP -LocalPort 7777, 3389, 5985, 445, 49700 -Action Allow -ErrorAction SilentlyContinue | Out-Null
 New-NetFirewallRule -DisplayName 'ostyr-wfp-held-rx-udp' -Direction Inbound -Protocol UDP -LocalPort 7778, 50200, 50201 -Action Allow -ErrorAction SilentlyContinue | Out-Null
 & auditpol /set /subcategory:"Filtering Platform Packet Drop" /failure:enable /success:enable | Out-Null
 $ws6 = 'fd00:954::2'
 New-NetIPAddress -InterfaceAlias ((Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -like '192.168.*' } | Select-Object -First 1).InterfaceAlias) -IPAddress $ws6 -PrefixLength 64 -ErrorAction SilentlyContinue | Out-Null
+Stop-Service -Name LanmanServer -Force -ErrorAction SilentlyContinue
+Stop-Service -Name WinRM -Force -ErrorAction SilentlyContinue
+foreach ($driver in 'srv2', 'srvnet') { & "$env:SystemRoot\System32\sc.exe" stop $driver | Out-Null }
+Start-Sleep -Seconds 3
 $rx = "$dir\log-held-rx.txt"
 [HeldClient]::Listen($rx)
 [HeldClient]::OutTcp($rx, 'out-tcp4-unlisted', $Dc, 9998)
@@ -92,6 +102,20 @@ foreach ($n in 1..[int]($Seconds / 10)) {
     Say "channel n$n chan4=$(Chan $chan4 "n$n") chan6=$(Chan $chan6 "n$n") new4=$([HeldClient]::Echo($Dc, 8450, "f$n")) new6=$([HeldClient]::Echo($Dc6, 8450, "f$n"))"
     Start-Sleep -Seconds 10
 }
+function Sh($arguments) { $out = & "$env:SystemRoot\System32\netsh.exe" @arguments 2>&1 | Out-String; Say "netsh $($arguments -join ' ') => $($out.Trim())" }
+function Echoes($tag) { Say "$tag new4=$([HeldClient]::Echo($Dc, 8450, $tag)) new6=$([HeldClient]::Echo($Dc6, 8450, $tag)) chan4=$(Chan $chan4 $tag) chan6=$(Chan $chan6 $tag)" }
+Sh @('int', 'ipv4', 'set', 'dynamicport', 'tcp', 'start=40000', 'num=5000')
+Probe @('status', "${Dc}:8450", "[${Dc6}]:8450")
+Echoes 'range-moved'
+Probe @('isolate', "${Dc}:8450", "[${Dc6}]:8450")
+Probe @('status', "${Dc}:8450", "[${Dc6}]:8450")
+Echoes 'reisolated'
+Sh @('int', 'ipv4', 'set', 'dynamicport', 'tcp', 'start=49152', 'num=16384')
+Probe @('status', "${Dc}:8450", "[${Dc6}]:8450")
+Echoes 'range-restored'
+Probe @('isolate', "${Dc}:8450", "[${Dc6}]:8450")
+Probe @('status', "${Dc}:8450", "[${Dc6}]:8450")
+Echoes 'reisolated-again'
 $drops = Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 5152, 5157; StartTime = $t0 } -MaxEvents 3000 -ErrorAction SilentlyContinue
 $summary = $drops | Where-Object { $_.TimeCreated -gt $t0 } | ForEach-Object { $x = [xml]$_.ToXml(); $d = @{}; $x.Event.EventData.Data | ForEach-Object { $d[$_.Name] = $_.'#text' }; "$($_.Id) proto=$($d['Protocol']) src=$($d['SourceAddress']):$($d['SourcePort']) dst=$($d['DestAddress']):$($d['DestPort']) layer=$($d['LayerName']) rtid=$($d['LayerRTID'])" }
 $summary | Group-Object | Sort-Object Count -Descending | Select-Object -First 80 | ForEach-Object { Say "drop-event x$($_.Count) $($_.Name)" }

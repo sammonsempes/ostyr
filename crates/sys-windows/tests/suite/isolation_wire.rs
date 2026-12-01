@@ -1,3 +1,4 @@
+use crate::ranges::{RANGES, TINY_HIGH, TINY_LOW, V4_RANGE, V6_RANGE};
 use crate::types::{TestResult, WireChange};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use sys_windows::isolation_plan::*;
@@ -44,6 +45,12 @@ const BAD_DIRECTION: u32 = 2;
 const ARRAY_FILL: u8 = 7;
 
 
+const PLATFORM_MATCH_RANGE: i32 = 5;
+
+
+const PLATFORM_RANGE_TYPE: i32 = 258;
+
+
 fn plan() -> IsolationPlan {
     IsolationPlan {
         endpoints: vec![
@@ -55,7 +62,7 @@ fn plan() -> IsolationPlan {
 
 
 fn rendered() -> Result<Vec<FilterSpec>, IsolationError> {
-    render_plan(&plan())
+    render_plan(&plan(), &RANGES)
 }
 
 
@@ -400,5 +407,119 @@ fn the_engine_set_indexed_bit_is_dropped_and_no_other_flag_bit_is() -> TestResul
         ..wire
     };
     assert_ne!(from_wire(disabled), spec);
+    Ok(())
+}
+
+
+fn transport_permit(layer: Layer) -> Result<FilterSpec, Box<dyn std::error::Error>> {
+    rendered()?
+        .into_iter()
+        .find(|spec| {
+            spec.layer == layer
+                && spec
+                    .conditions
+                    .iter()
+                    .any(|condition| matches!(condition.value, ConditionValue::Range(_, _)))
+        })
+        .ok_or_else(|| "no transport permit with a range".into())
+}
+
+
+fn range_wire(layer: Layer) -> Result<(WireFilter, usize), Box<dyn std::error::Error>> {
+    let wire = to_wire(&transport_permit(layer)?)?;
+    let at = wire
+        .conditions
+        .iter()
+        .position(|condition| matches!(condition.value, WireValue::Range(_, _)))
+        .ok_or("no range condition")?;
+    Ok((wire, at))
+}
+
+
+#[test]
+fn a_range_is_encoded_as_a_uint16_range_with_the_range_match() -> TestResult {
+    let (wire, at) = range_wire(Layer::InboundTransportV4)?;
+    let condition = wire.conditions.get(at).ok_or("no condition")?;
+    assert_eq!(condition.field, LOCAL_PORT_KEY);
+    assert_eq!(condition.match_type, MATCH_RANGE);
+    assert_eq!(condition.value, WireValue::Range(V4_RANGE.low, V4_RANGE.high));
+    assert_eq!(data_type(&condition.value), DATA_RANGE);
+    assert_eq!((MATCH_RANGE, DATA_RANGE), (PLATFORM_MATCH_RANGE, PLATFORM_RANGE_TYPE));
+    let (v6, v6_at) = range_wire(Layer::InboundTransportV6)?;
+    assert_eq!(
+        v6.conditions.get(v6_at).map(|found| found.value.clone()),
+        Some(WireValue::Range(V6_RANGE.low, V6_RANGE.high))
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_range_with_non_uint16_bounds_reads_unsupported() -> TestResult {
+    assert_eq!(
+        range_value(DATA_UINT16, DATA_UINT16, TINY_LOW, TINY_HIGH),
+        WireValue::Range(TINY_LOW, TINY_HIGH)
+    );
+    assert_eq!(
+        range_value(DATA_UINT32, DATA_UINT16, TINY_LOW, TINY_HIGH),
+        WireValue::Unsupported(DATA_RANGE)
+    );
+    assert_eq!(
+        range_value(DATA_UINT16, DATA_UINT32, TINY_LOW, TINY_HIGH),
+        WireValue::Unsupported(DATA_RANGE)
+    );
+    assert_eq!(
+        range_value(DATA_UINT8, DATA_UINT8, TINY_LOW, TINY_HIGH),
+        WireValue::Unsupported(DATA_RANGE)
+    );
+    let (mut wire, at) = range_wire(Layer::InboundTransportV4)?;
+    let spec = from_wire(wire.clone());
+    wire.conditions.get_mut(at).ok_or("no condition")?.value = range_value(DATA_UINT32, DATA_UINT32, V4_RANGE.low, V4_RANGE.high);
+    let read = from_wire(wire);
+    assert_ne!(read, spec);
+    assert!(read
+        .conditions
+        .iter()
+        .any(|condition| matches!(condition.value, ConditionValue::Unsupported(DATA_RANGE))));
+    assert!(compare_listing(&[spec], &[read]).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn a_range_read_with_low_and_high_swapped_or_on_another_field_never_matches() -> TestResult {
+    let spec = transport_permit(Layer::InboundTransportV4)?;
+    let (mut swapped, swapped_at) = range_wire(Layer::InboundTransportV4)?;
+    swapped.conditions.get_mut(swapped_at).ok_or("no condition")?.value = WireValue::Range(V4_RANGE.high, V4_RANGE.low);
+    assert_ne!(from_wire(swapped), spec);
+    let (mut elsewhere, elsewhere_at) = range_wire(Layer::InboundTransportV4)?;
+    elsewhere.conditions.get_mut(elsewhere_at).ok_or("no condition")?.field = REMOTE_PORT_KEY;
+    assert_ne!(from_wire(elsewhere), spec);
+    let (mut other_match, match_at) = range_wire(Layer::InboundTransportV4)?;
+    other_match.conditions.get_mut(match_at).ok_or("no condition")?.match_type = MATCH_EQUAL;
+    assert_ne!(from_wire(other_match), spec);
+    Ok(())
+}
+
+
+#[test]
+fn the_v4_range_never_stands_for_the_v6_layer() -> TestResult {
+    let v4 = transport_permit(Layer::InboundTransportV4)?;
+    let v6 = transport_permit(Layer::InboundTransportV6)?;
+    assert_ne!(V4_RANGE, V6_RANGE);
+    assert!(v4.conditions.contains(&Condition {
+        field: Field::LocalPort,
+        match_type: MatchType::Range,
+        value: ConditionValue::Range(V4_RANGE.low, V4_RANGE.high),
+    }));
+    assert!(v6.conditions.contains(&Condition {
+        field: Field::LocalPort,
+        match_type: MatchType::Range,
+        value: ConditionValue::Range(V6_RANGE.low, V6_RANGE.high),
+    }));
+    assert!(!v6
+        .conditions
+        .iter()
+        .any(|condition| condition.value == ConditionValue::Range(V4_RANGE.low, V4_RANGE.high)));
     Ok(())
 }

@@ -27,9 +27,9 @@ readonly USER_SECONDS=270
 readonly HELD_SERVER_SECONDS=15
 readonly HELD_WS_SECONDS=20
 readonly HELD_ISOLATE_AFTER=60
-readonly HELD_SECONDS=150
-readonly HELD_CLIENT_SECONDS=190
-readonly HELD_TAIL_SECONDS=40
+readonly HELD_SECONDS=300
+readonly HELD_CLIENT_SECONDS=420
+readonly HELD_TAIL_SECONDS=200
 ssh_options=(-i "$key" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 
 ps_on() {
