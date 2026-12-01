@@ -242,12 +242,16 @@ expect "the parsed configuration equals the committed projection" absent grep -q
 expect "the parsed configuration was checked (one ok line)" test "$(grep -c '^ok' <<<"$parsed_config")" -eq 1
 remote_stdin "sudo tee $VM_WORK_DIR/ecs-mapping.yaml >/dev/null" <"$REPO_DIR/crates/sigma-sql/mappings/ecs.yaml"
 remote_stdin "sudo tee $VM_WORK_DIR/rbac.rs >/dev/null" <"$REPO_DIR/crates/core-auth/src/rbac.rs"
-static_mutation_output="$(remote "cd compose && sudo env STATIC_TEST_MAPPING_SOURCE=$VM_WORK_DIR/ecs-mapping.yaml STATIC_TEST_RBAC_SOURCE=$VM_WORK_DIR/rbac.rs tests/mutation-test.sh static" || true)"
-printf '%s\n' "$static_mutation_output"
-expect "every static mutant, dollar_default included, is refused by its named check in the lab" grep -q '^all mutants refused$' <<<"$static_mutation_output"
-mutation_output="$(remote "cd compose && sudo tests/mutation-test.sh parsed" || true)"
-printf '%s\n' "$mutation_output"
-expect "every mutated copy is refused by the projection diff, dash_newline and web_mount_dot included" grep -q '^all mutants refused$' <<<"$mutation_output"
+if [[ "${COMPOSE_LAB_SKIP_MUTANTS:-0}" == 1 ]]; then
+    printf 'info mutants skipped (COMPOSE_LAB_SKIP_MUTANTS=1): not a full proof\n'
+else
+    static_mutation_output="$(remote "cd compose && sudo env STATIC_TEST_MAPPING_SOURCE=$VM_WORK_DIR/ecs-mapping.yaml STATIC_TEST_RBAC_SOURCE=$VM_WORK_DIR/rbac.rs tests/mutation-test.sh static" || true)"
+    printf '%s\n' "$static_mutation_output"
+    expect "every static mutant, dollar_default included, is refused by its named check in the lab" grep -q '^all mutants refused$' <<<"$static_mutation_output"
+    mutation_output="$(remote "cd compose && sudo tests/mutation-test.sh parsed" || true)"
+    printf '%s\n' "$mutation_output"
+    expect "every mutated copy is refused by the projection diff, dash_newline and web_mount_dot included" grep -q '^all mutants refused$' <<<"$mutation_output"
+fi
 expect "5432 is closed from the host network" absent remote "nc -z -w 3 $vm_address 5432 || nc -z -w 3 127.0.0.1 5432"
 remote "ss -ltn"
 
@@ -644,9 +648,12 @@ expect "the settings files hold the live client id, project id, tenant organisat
 expect "the login client can list only itself, and cannot read the decoy, set a password, register a TOTP, create a user, add a member or read the admin organisation" test "$(zitadel_value login_client_list_users_v2)/$(zitadel_value login_client_list_users_management)/$(zitadel_value login_client_get_decoy)/$(zitadel_value login_client_set_password)/$(zitadel_value login_client_register_totp)/$(zitadel_value login_client_create_user)/$(zitadel_value login_client_add_instance_member)/$(zitadel_value login_client_get_admin_org)/$(zitadel_value login_client_list_orgs)" = "200 users login-client/403/403/403/403/403/403/403/403"
 zitadel_attacks="$(remote "cd compose && sudo bash tests/zitadel-attacks.sh")"
 printf '%s\n' "$zitadel_attacks"
-expect "nineteen refused provisioning files (a renamed project, application and decoy, two role words, no final newline, bad tenant, second tenant, other organisation, admin organisation, two decoy collisions among them) are each refused by name, with the organisations, users and live settings files unchanged" test "$(grep -c '^attack_[a-z_]*_message 1$' <<<"$zitadel_attacks" | tr -d '\n')/$(grep -c '^attack_[a-z_]*_state_unchanged yes$' <<<"$zitadel_attacks")/$(grep -c '^attack_[a-z_]*_files_unchanged yes$' <<<"$zitadel_attacks")" = "21/19/20"
+expect "nineteen refused provisioning files (a renamed project, application and decoy, two role words, no final newline, bad tenant, second tenant, other organisation, admin organisation, two decoy collisions among them) are each refused by name, with the organisations, users and live settings files unchanged" test "$(grep -c '^attack_[a-z_]*_message 1$' <<<"$zitadel_attacks" | tr -d '\n')/$(grep -c '^attack_[a-z_]*_state_unchanged yes$' <<<"$zitadel_attacks")/$(grep -c '^attack_[a-z_]*_files_unchanged yes$' <<<"$zitadel_attacks")" = "22/19/21"
 expect "a failure after the application leaves the live files byte-identical (no secret, no temporary file), and the next run regenerates the secret" test "$(sed -n 's/^attack_mid_run_files_unchanged //p;s/^attack_mid_run_secret_present //p;s/^attack_mid_run_recovery_exit //p;s/^attack_mid_run_secret_regenerated //p' <<<"$zitadel_attacks" | tr '\n' ' ')" = "yes no 0 yes "
+expect "the same failure with the secret file present and paired leaves the live files byte-identical and the secret kept, and the next run exits 0 keeping it" test "$(sed -n 's/^attack_mid_run_present_files_unchanged //p;s/^attack_mid_run_present_secret_kept //p;s/^attack_mid_run_present_recovery_exit //p' <<<"$zitadel_attacks" | tr '\n' ' ')" = "yes 0 yes "
+expect "a secret file paired with another client id is regenerated, the pairing is recorded again, and the next run keeps it" test "$(sed -n 's/^attack_pairing_exit //p;s/^attack_pairing_secret_regenerated //p;s/^attack_pairing_recorded_client_restored //p;s/^attack_pairing_rerun_secret_kept //p' <<<"$zitadel_attacks" | tr '\n' ' ')" = "0 yes yes yes "
 expect "the same failure with the secret written straight to the live file (mutant) is caught by that proof" test "$(sed -n 's/^attack_mid_run_mutant_secret_present //p' <<<"$zitadel_attacks")" = yes -a "$(sed -n 's/^attack_mid_run_mutant_files_unchanged //p' <<<"$zitadel_attacks")" = no
+expect "the strace check sees a planted 207-character needle in an argv (it can fail)" test "$(zitadel_value strace_planted_long_needle_seen)" -ge 1
 expect "a decoy created under strace has no password prefix and no HMAC key in any argv" test "$(zitadel_value decoy_create_argv_leaks)/$(zitadel_value decoy_recreated)" = "0/yes"
 expect "the login client creates and deletes a session" test "$(zitadel_value login_client_session_create)/$(zitadel_value login_client_session_delete)" = "201/200"
 expect "25 failed password checks cost the same at the start and at the end (the tarpit is off), and the user is not locked" test "$(zitadel_value tarpit_last_avg_ms)" -lt "$(( $(zitadel_value tarpit_first_avg_ms) * 3 / 2 + 200 ))" -a "$(zitadel_value after_failures_user_check)" = 201
