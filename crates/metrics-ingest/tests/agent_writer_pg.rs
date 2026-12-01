@@ -15,6 +15,7 @@ use rcgen::SanType;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tempfile::{tempdir, TempDir};
 use tokio::runtime::{Builder, Runtime};
@@ -199,5 +200,95 @@ fn a_server_error_is_a_database_failure_too() -> TestResult {
         .err()
         .ok_or("written")?;
     assert!(matches!(failure, WriteFailure::Store(StoreError::Pg(_))), "{failure:?}");
+    Ok(())
+}
+
+
+const ONE_SECOND: u64 = 1;
+
+
+fn pg_error(failure: &WriteFailure) -> bool {
+    matches!(failure, WriteFailure::Store(StoreError::Pg(_)))
+}
+
+
+fn arm_after_first_write(armed: &Arc<AtomicUsize>) -> Handler {
+    let gate = Arc::clone(armed);
+    Arc::new(move |sql: &str| {
+        if gate.load(Ordering::SeqCst) == 1 {
+            gate.store(0, Ordering::SeqCst);
+            Reply::Drop
+        } else {
+            applied(sql)
+        }
+    })
+}
+
+
+#[test]
+fn closed_held_connection_retried_once() -> TestResult {
+    let armed = Arc::new(AtomicUsize::new(0));
+    let mut rig = rig(arm_after_first_write(&armed))?;
+    let mut live = Held::default();
+    pg_write(&rig.client, &mut live, &rig.settings, &job("acme", "agent-1")?).map_err(|failure| format!("{failure:?}"))?;
+    armed.store(1, Ordering::SeqCst);
+    let report = pg_write(&rig.client, &mut live, &rig.settings, &job("acme", "agent-2")?).map_err(|failure| format!("{failure:?}"))?;
+    assert!(report.created);
+    assert_eq!(connections(&mut rig.fake), TWO_CONNECTIONS);
+    assert!(live.live.is_some());
+    Ok(())
+}
+
+
+#[test]
+fn fresh_connection_failure_not_retried() -> TestResult {
+    let mut rig = rig(Arc::new(|_| Reply::Drop))?;
+    let mut live = Held::default();
+    let failure = pg_write(&rig.client, &mut live, &rig.settings, &job("acme", "agent-1")?)
+        .err()
+        .ok_or("written")?;
+    assert!(pg_error(&failure), "{failure:?}");
+    assert_eq!(connections(&mut rig.fake), 1);
+    Ok(())
+}
+
+
+#[test]
+fn closed_held_connection_failing_again_is_one_failure_after_one_retry() -> TestResult {
+    let armed = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::clone(&armed);
+    let handler: Handler = Arc::new(move |sql: &str| if gate.load(Ordering::SeqCst) == 1 { Reply::Drop } else { applied(sql) });
+    let mut rig = rig(handler)?;
+    let mut live = Held::default();
+    pg_write(&rig.client, &mut live, &rig.settings, &job("acme", "agent-1")?).map_err(|failure| format!("{failure:?}"))?;
+    armed.store(1, Ordering::SeqCst);
+    let failure = pg_write(&rig.client, &mut live, &rig.settings, &job("acme", "agent-2")?)
+        .err()
+        .ok_or("written")?;
+    assert!(pg_error(&failure), "{failure:?}");
+    assert_eq!(connections(&mut rig.fake), TWO_CONNECTIONS);
+    assert!(live.live.is_none());
+    Ok(())
+}
+
+
+#[test]
+fn statement_timeout_on_live_client_not_retried() -> TestResult {
+    let armed = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::clone(&armed);
+    let handler: Handler = Arc::new(move |sql: &str| if gate.load(Ordering::SeqCst) == 1 { Reply::Hang } else { applied(sql) });
+    let mut rig = rig(handler)?;
+    let short = PgSettings {
+        statement_timeout_secs: ONE_SECOND,
+        ..rig.settings.clone()
+    };
+    let mut live = Held::default();
+    pg_write(&rig.client, &mut live, &short, &job("acme", "agent-1")?).map_err(|failure| format!("{failure:?}"))?;
+    armed.store(1, Ordering::SeqCst);
+    let failure = pg_write(&rig.client, &mut live, &short, &job("acme", "agent-2")?)
+        .err()
+        .ok_or("written")?;
+    assert!(pg_error(&failure), "{failure:?}");
+    assert_eq!(connections(&mut rig.fake), 1);
     Ok(())
 }
