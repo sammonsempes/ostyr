@@ -12,6 +12,7 @@ mod types;
 
 
 use closed::closed_socket;
+use core_config::main_helpers::{install_logging, log_filter};
 use core_pg::scope::tenant_scope;
 use core_pg::settings::load_settings as load_pg_settings;
 use pg::{fake_with, scanning};
@@ -27,10 +28,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 use tempfile::tempdir;
 use tokio::sync::watch::channel;
+use tracing::Level;
 use types::TestResult;
 use vuln_match::serve::{
-    exit_code, install_logging, interrupted_now, micros_since_epoch, one_round, pause, plain_hooks, run, serve_rounds, serving_with,
-    spawn_signal_worker, start, system_now_micros, Hooks, ServeError, Stop, DEBOUNCE, EXIT_ROUND_CAP,
+    exit_with, interrupted_now, micros_since_epoch, one_round, pause, plain_hooks, run, serve_rounds, serving_with, spawn_signal_worker, start,
+    system_now_micros, Hooks, ServeError, Stop, DEBOUNCE, EXIT_ROUND_CAP, LOG_OFF_TARGETS,
 };
 use vuln_match::service::{load_settings, refresh, Loaded, ServiceSettings};
 use vuln_match::types::InterruptWait;
@@ -96,10 +98,12 @@ fn drained(fake: &mut pg_fake::fake::Fake) -> Vec<String> {
 
 #[test]
 fn the_exit_code_names_the_round_cap() -> TestResult {
-    assert_eq!(exit_code(&Ok(())), ExitCode::SUCCESS);
-    assert_eq!(exit_code(&Err(ServeError::RoundCap)), ExitCode::from(EXIT_ROUND_CAP));
-    assert_eq!(exit_code(&Err(ServeError::Usage)), ExitCode::FAILURE);
-    assert_eq!(exit_code(&Err(ServeError::Failed("x".into()))), ExitCode::FAILURE);
+    let mut out = Vec::new();
+    assert_eq!(exit_with(&Ok(()), &mut out)?, ExitCode::SUCCESS);
+    assert_eq!(exit_with(&Err(ServeError::RoundCap), &mut out)?, ExitCode::from(EXIT_ROUND_CAP));
+    assert_eq!(exit_with(&Err(ServeError::Usage), &mut out)?, ExitCode::FAILURE);
+    assert_eq!(exit_with(&Err(ServeError::Failed("x".into())), &mut out)?, ExitCode::FAILURE);
+    assert!(String::from_utf8(out)?.starts_with("stopped at the round cap"));
     assert_eq!(DEBOUNCE.as_millis(), DEBOUNCE_MILLIS);
     Ok(())
 }
@@ -138,7 +142,9 @@ async fn run_installs_the_logging_and_serves_until_the_interrupt() -> TestResult
     let (site, _fake) = site_with_pg(dir.path()).await?;
     let arguments = [site.settings.display().to_string()];
     run(&arguments, Box::pin(ready(()))).await?;
-    assert!(install_logging().is_err());
+    assert!(install_logging(&[]).is_err());
+    let targets = log_filter(&LOG_OFF_TARGETS);
+    assert!(!targets.would_enable("tokio_postgres", &Level::ERROR));
     Ok(())
 }
 

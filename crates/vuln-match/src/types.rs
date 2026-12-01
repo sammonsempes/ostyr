@@ -25,7 +25,7 @@ pub type AssetFn = Arc<dyn Fn(TenantScope, String) -> ReadFuture + Send + Sync>;
 
 
 /// Resolves when the process is told to stop; production waits for `SIGTERM` or `SIGINT`.
-pub type InterruptWait = Pin<Box<dyn Future<Output = ()> + Send>>;
+pub type InterruptWait = core_config::types::InterruptWait;
 
 
 /// The sleep between two rounds.

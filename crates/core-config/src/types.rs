@@ -6,7 +6,9 @@ use core_audit::model::{NewEntry, Record};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsStr;
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 
 
 pub type SecretMap = BTreeMap<String, SecretRef>;
@@ -19,6 +21,10 @@ pub type ConfigState = BTreeMap<String, String>;
 
 
 pub type Plan = Vec<Change>;
+
+
+/// Resolves when the process is told to stop; production waits for `SIGTERM` or `SIGINT`.
+pub type InterruptWait = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 
 pub type BoxError = Box<dyn Error + Send + Sync>;
