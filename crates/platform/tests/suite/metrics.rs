@@ -11,8 +11,7 @@ use core_config::reload::{current_config, reload, ReloadOutcome};
 use core_config::types::SettingsMap;
 use metric_alerts::fetch::FetchSettings;
 use metric_alerts::query::MetricQuery;
-use metric_alerts::series::SeriesError;
-use metric_alerts::types::Point;
+use metric_alerts::series::{NonFiniteBucket, NonFiniteKind, SeriesData, SeriesError};
 use platform::error::PlatformError;
 use platform::merge::{module_of, module_parts, start_only_keys, Runtimes, ACTOR};
 use platform::metrics::{
@@ -35,6 +34,12 @@ use tokio::sync::Semaphore;
 
 
 const NO_TIMEOUT: f64 = 0.0;
+
+
+const TWO_MINUTES: u64 = 2;
+
+
+const THREE_MINUTES: u64 = 3;
 
 
 const BASE_TIMEOUT: f64 = 15_000.0;
@@ -137,7 +142,23 @@ fn fixed_now() -> u64 {
 }
 
 
-fn read_by_metric(settings: &FetchSettings, query: &MetricQuery) -> Result<Vec<Point>, SeriesError> {
+fn points(points: Vec<(u64, f64)>) -> SeriesData {
+    SeriesData {
+        points,
+        non_finite: Vec::new(),
+    }
+}
+
+
+fn bucket(minutes: u64, kind: NonFiniteKind) -> NonFiniteBucket {
+    NonFiniteBucket {
+        ts: FIXED_NOW - HOUR + minutes * MINUTE,
+        kind,
+    }
+}
+
+
+fn read_by_metric(settings: &FetchSettings, query: &MetricQuery) -> Result<SeriesData, SeriesError> {
     let metric = query
         .params
         .iter()
@@ -151,8 +172,19 @@ fn read_by_metric(settings: &FetchSettings, query: &MetricQuery) -> Result<Vec<P
         "malformed" => Err(SeriesError::Malformed),
         "profile" => Err(SeriesError::ProfileChanged),
         "setup" => Err(SeriesError::Setup),
-        "echo" => Ok(vec![(FIXED_NOW - HOUR, u32::try_from(settings.timeout_ms).map_or(NO_TIMEOUT, f64::from))]),
-        _ => Ok(vec![(FIXED_NOW - HOUR, POINT_ONE), (FIXED_NOW - HOUR + MINUTE, POINT_TWO)]),
+        "echo" => Ok(points(vec![(
+            FIXED_NOW - HOUR,
+            u32::try_from(settings.timeout_ms).map_or(NO_TIMEOUT, f64::from),
+        )])),
+        "overflow" => Ok(SeriesData {
+            points: vec![(FIXED_NOW - HOUR, POINT_ONE)],
+            non_finite: vec![
+                bucket(1, NonFiniteKind::PositiveOverflow),
+                bucket(TWO_MINUTES, NonFiniteKind::NegativeOverflow),
+                bucket(THREE_MINUTES, NonFiniteKind::Undefined),
+            ],
+        }),
+        _ => Ok(points(vec![(FIXED_NOW - HOUR, POINT_ONE), (FIXED_NOW - HOUR + MINUTE, POINT_TWO)])),
     }
 }
 
@@ -420,10 +452,10 @@ fn every_error_has_its_status_code_and_category() -> TestResult {
 
 #[tokio::test]
 async fn a_task_that_ended_without_a_result_is_the_fixed_join_error() -> TestResult {
-    let handle = tokio::spawn(std::future::pending::<Result<Vec<Point>, SeriesError>>());
+    let handle = tokio::spawn(std::future::pending::<Result<SeriesData, SeriesError>>());
     handle.abort();
     assert_eq!(joined(handle.await).err(), Some(SeriesError::Join));
-    assert_eq!(joined(Ok(Ok(vec![(1, POINT_TWO)]))), Ok(vec![(1, POINT_TWO)]));
+    assert_eq!(joined(Ok(Ok(points(vec![(1, POINT_TWO)])))), Ok(points(vec![(1, POINT_TWO)])));
     Ok(())
 }
 
@@ -730,5 +762,169 @@ async fn a_rotated_password_applies_without_a_reload_and_a_swap_mid_read_finishe
     let read = seen.get(1).ok_or("no read")?;
     assert!(read.to_lowercase().contains("x-clickhouse-key: rotated-marker"), "{read}");
     assert!(!read.contains(PASSWORD));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_non_finite_bucket_is_named_and_the_rest_served() -> TestResult {
+    let fixed = site("metrics", 1, true)?;
+    let token = login(&fixed.router, READER).await?;
+    let path = format!("/metrics/series?{}", GOOD.replace("metric=cpu", "metric=overflow"));
+    let response = call(&fixed.router, "GET", &path, Some(&token), Body::empty()).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = body_json(response).await?;
+    assert_eq!(json.get("points").and_then(|points| points.as_array()).map(Vec::len), Some(1));
+    let named = json.get("non_finite").and_then(|list| list.as_array()).ok_or("no non_finite")?;
+    let kinds: Vec<&str> = named
+        .iter()
+        .filter_map(|entry| entry.get("kind").and_then(|kind| kind.as_str()))
+        .collect();
+    assert_eq!(kinds, vec!["positive_overflow", "negative_overflow", "undefined"]);
+    let first = named.first().and_then(|entry| entry.get("ts")).and_then(|ts| ts.as_u64());
+    assert_eq!(first, Some(FIXED_NOW - HOUR + MINUTE));
+    let plain = format!("/metrics/series?{GOOD}");
+    let empty = body_json(call(&fixed.router, "GET", &plain, Some(&token), Body::empty()).await?).await?;
+    assert_eq!(empty.get("non_finite").and_then(|list| list.as_array()).map(Vec::len), Some(0));
+    Ok(())
+}
+
+
+const MARKER: &str = "SECRETMARK-9f3a";
+
+
+const OVERSIZE_PASSWORD: usize = 2_048;
+
+
+fn password_edits(dir: &Path) -> Result<Vec<(&'static str, PathBuf)>, TestError> {
+    let missing = dir.join("absent.pass");
+    let long = dir.join("long.pass");
+    private_file(&long, &"p".repeat(OVERSIZE_PASSWORD))?;
+    let empty = dir.join("empty.pass");
+    private_file(&empty, "")?;
+    let newline = dir.join("newline.pass");
+    private_file(&newline, "\n")?;
+    let binary = dir.join("binary.pass");
+    fs::write(&binary, NOT_UTF8)?;
+    fs::set_permissions(&binary, fs::Permissions::from_mode(OWNER_ONLY))?;
+    let loose = dir.join("loose.pass");
+    fs::write(&loose, MARKER)?;
+    fs::set_permissions(&loose, fs::Permissions::from_mode(LOOSE_MODE))?;
+    let link = dir.join("link.pass");
+    std::os::unix::fs::symlink(dir.join("metrics.pass"), &link)?;
+    let fifo = dir.join("fifo.pass");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status()?.success());
+    Ok(vec![
+        ("missing", missing),
+        ("long", long),
+        ("empty", empty),
+        ("newline", newline),
+        ("binary", binary),
+        ("loose", loose),
+        ("link", link),
+        ("fifo", fifo),
+    ])
+}
+
+
+const LOOSE_MODE: u32 = 0o644;
+
+
+const NOT_UTF8: [u8; 3] = [0xff, 0xfe, 0xfd];
+
+
+#[tokio::test]
+async fn a_password_file_that_every_read_would_refuse_is_refused_at_reload_and_the_old_file_kept() -> TestResult {
+    let fixed = site("metrics", 1, true)?;
+    let file = fixed.dir.path().join("metrics-fetch.yaml");
+    let cases = password_edits(fixed.dir.path())?;
+    let results = cases
+        .iter()
+        .map(|(name, path)| {
+            fs::write(
+                &file,
+                settings_text(fixed.dir.path(), 1).replace(&fixed.dir.path().join("metrics.pass").display().to_string(), &path.display().to_string()),
+            )?;
+            let outcome = reload(&fixed.runtime.settings);
+            Ok::<_, TestError>((*name, matches!(outcome, ReloadOutcome::Refused { .. })))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let accepted: Vec<_> = results.iter().filter(|(_, refused)| !refused).collect();
+    assert!(accepted.is_empty(), "{accepted:?}");
+    assert_eq!(
+        current_config(&fixed.runtime.settings).password_file,
+        fixed.dir.path().join("metrics.pass")
+    );
+    let audit = fs::read_to_string(fixed.dir.path().join("audit.log"))?;
+    assert!(audit.contains("denied"), "{audit}");
+    assert!(!audit.contains(MARKER) && !audit.contains(PASSWORD), "{audit}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_ca_file_that_every_read_would_refuse_is_refused_at_reload_and_the_old_file_kept() -> TestResult {
+    let fixed = site("metrics", 1, true)?;
+    let file = fixed.dir.path().join("metrics-fetch.yaml");
+    let base = settings_text(fixed.dir.path(), 1);
+    let junk = fixed.dir.path().join("junk.pem");
+    fs::write(&junk, MARKER)?;
+    let missing = fixed.dir.path().join("absent.pem");
+    let cases = [junk, missing, PathBuf::from("/dev/null")];
+    let refused = cases
+        .iter()
+        .map(|path| {
+            fs::write(&file, format!("{base}ca_file: {}\n", path.display()))?;
+            Ok::<_, TestError>(matches!(reload(&fixed.runtime.settings), ReloadOutcome::Refused { .. }))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(refused, vec![true; cases.len()]);
+    assert!(current_config(&fixed.runtime.settings).ca_file.is_none());
+    let audit = fs::read_to_string(fixed.dir.path().join("audit.log"))?;
+    assert!(audit.contains("denied") && !audit.contains(MARKER), "{audit}");
+    Ok(())
+}
+
+
+#[test]
+fn a_refusal_for_a_secret_keeps_no_marker_and_no_source() -> TestResult {
+    let dir = tempdir()?;
+    let file = write_settings(dir.path(), 1)?;
+    fs::write(dir.path().join("metrics.pass"), MARKER)?;
+    fs::set_permissions(dir.path().join("metrics.pass"), fs::Permissions::from_mode(LOOSE_MODE))?;
+    let refusal = settings_loader(file)().err().ok_or("loaded")?;
+    let mut texts = vec![refusal.to_string(), format!("{refusal:?}")];
+    let mut source = std::error::Error::source(&refusal);
+    texts.extend(std::iter::from_fn(|| {
+        source.map(|error| {
+            source = error.source();
+            format!("{error} {error:?}")
+        })
+    }));
+    assert!(texts.iter().all(|text| !text.contains(MARKER)), "{texts:?}");
+    Ok(())
+}
+
+
+#[test]
+fn the_first_file_is_refused_when_its_password_is_missing() -> TestResult {
+    let dir = tempdir()?;
+    let file = write_settings(dir.path(), 1)?;
+    fs::remove_file(dir.path().join("metrics.pass"))?;
+    assert!(open_metrics(&file, "acme", "platform", &new_listener()).is_err());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_secret_written_after_the_settings_is_denied_until_the_next_reload() -> TestResult {
+    let fixed = site("metrics", 1, true)?;
+    let file = fixed.dir.path().join("metrics-fetch.yaml");
+    let late = fixed.dir.path().join("late.pass");
+    fs::write(&file, settings_text(fixed.dir.path(), 1).replace("metrics.pass", "late.pass"))?;
+    assert!(matches!(reload(&fixed.runtime.settings), ReloadOutcome::Refused { .. }));
+    private_file(&late, SECOND_PASSWORD)?;
+    assert!(matches!(reload(&fixed.runtime.settings), ReloadOutcome::Applied { .. }));
+    assert_eq!(current_config(&fixed.runtime.settings).password_file, late);
     Ok(())
 }
