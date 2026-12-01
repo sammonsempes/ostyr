@@ -62,7 +62,7 @@ services:
         condition: service_healthy
       zitadelinit:
         condition: service_completed_successfully
-    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, store_key, clickhouse_events_password, zitadel_login_token]
+    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token]
     sysctls:
       - net.ipv4.ip_forward=0
     networks:
@@ -375,6 +375,27 @@ services:
       - ./secrets/zitadel-settings:/run/zitadel-settings
     tmpfs:
       - /tmp:uid=65532,mode=0700
+  zitadeladmin:
+    image: ostyr-zitadel-init:local
+    pull_policy: never
+    profiles: [admin]
+    read_only: true
+    user: 65532:65532
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["/bin/sh", "/etc/ostyr-zitadel-init/admin.sh"]
+    secrets: [pg_ca]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      zitadel_net: {}
+    volumes:
+      - ./config/zitadel-admin.sh:/etc/ostyr-zitadel-init/admin.sh:ro
+      - ./secrets/zitadel-out/admin-key.json:/run/zitadel-out/admin-key.json:ro
+      - ./secrets/zitadel-settings:/run/zitadel-settings:ro
+      - ./secrets/admin-work:/run/admin-work
+    tmpfs:
+      - /tmp:uid=65532,mode=0700
 networks:
   default:
     ipam:
@@ -431,8 +452,6 @@ secrets:
     file: ./secrets/api_tls.key
   api_tls_cert:
     file: ./secrets/api_tls.crt
-  store_key:
-    file: ./secrets/store.key
   gateway_tls_key:
     file: ./secrets/gateway_tls.key
   gateway_tls_cert:

@@ -200,6 +200,66 @@ pub fn read_key(settings: &FetchSettings) -> Result<Zeroizing<String>, FetchErro
 }
 
 
+/// Why a bucket has no finite value: the aggregate overflowed upwards or downwards, or is not a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonFiniteKind {
+    PositiveOverflow,
+    NegativeOverflow,
+    Undefined,
+}
+
+
+/// A bucket whose aggregate is not finite: named, never read as zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NonFiniteBucket {
+    pub ts: u64,
+    pub kind: NonFiniteKind,
+}
+
+
+/// What one read returns: the finite buckets and the named non-finite ones.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SeriesData {
+    pub points: Vec<Point>,
+    pub non_finite: Vec<NonFiniteBucket>,
+}
+
+
+/// ClickHouse's exact TSV tokens for a non-finite Float64, measured live (T992B2, ClickHouse 26.8: `inf`, `-inf`, `nan`; `-nan` never printed).
+pub const TOKEN_POSITIVE_OVERFLOW: &str = "inf";
+
+
+pub const TOKEN_NEGATIVE_OVERFLOW: &str = "-inf";
+
+
+pub const TOKEN_UNDEFINED: &str = "nan";
+
+
+pub fn non_finite_kind(token: &str) -> Option<NonFiniteKind> {
+    match token {
+        TOKEN_POSITIVE_OVERFLOW => Some(NonFiniteKind::PositiveOverflow),
+        TOKEN_NEGATIVE_OVERFLOW => Some(NonFiniteKind::NegativeOverflow),
+        TOKEN_UNDEFINED => Some(NonFiniteKind::Undefined),
+        _ => None,
+    }
+}
+
+
+/// One line: a finite point, or a bucket whose value is exactly a non-finite token; any other fault is named by kind.
+pub fn parse_bucket(line: &str) -> Result<Result<Point, NonFiniteBucket>, LineFault> {
+    match line
+        .split_once('\t')
+        .and_then(|(timestamp, value)| non_finite_kind(value).map(|kind| (timestamp, kind)))
+    {
+        Some((timestamp, kind)) => timestamp
+            .parse::<u64>()
+            .map(|ts| Err(NonFiniteBucket { ts, kind }))
+            .map_err(|_fault| LineFault::Timestamp),
+        None => parse_line(line).map(Ok),
+    }
+}
+
+
 /// One line is `ts<TAB>value`: an unsigned timestamp and a finite float.
 pub fn parse_line(line: &str) -> Result<Point, LineFault> {
     let mut columns = line.split('\t');
@@ -240,23 +300,28 @@ pub fn count_fault(faults: LineFaults, fault: LineFault) -> LineFaults {
 }
 
 
-/// Past `MAX_FETCH_POINTS` rows the fetch fails: a cut series would change a forecast. Every line is counted, then the fetch fails as a whole.
-pub fn parse_points(text: &str) -> Result<Vec<Point>, FetchError> {
+/// Past `MAX_FETCH_POINTS` rows the fetch fails; a malformed line fails it whole, a non-finite token is a named bucket.
+pub fn parse_points(text: &str) -> Result<SeriesData, FetchError> {
     if text.lines().count() > MAX_FETCH_POINTS {
         Err(FetchError::TooManyPoints)
     } else {
-        let (points, faults) = text
-            .lines()
-            .map(parse_line)
-            .fold((Vec::new(), LineFaults::default()), |(mut points, faults), parsed| match parsed {
-                Ok(point) => {
-                    points.push(point);
-                    (points, faults)
-                }
-                Err(fault) => (points, count_fault(faults, fault)),
-            });
+        let (data, faults) =
+            text.lines().map(parse_bucket).fold(
+                (SeriesData::default(), LineFaults::default()),
+                |(mut data, faults), parsed| match parsed {
+                    Ok(Ok(point)) => {
+                        data.points.push(point);
+                        (data, faults)
+                    }
+                    Ok(Err(bucket)) => {
+                        data.non_finite.push(bucket);
+                        (data, faults)
+                    }
+                    Err(fault) => (data, count_fault(faults, fault)),
+                },
+            );
         if faults == LineFaults::default() {
-            Ok(points)
+            Ok(data)
         } else {
             Err(FetchError::Malformed(faults))
         }
@@ -265,7 +330,7 @@ pub fn parse_points(text: &str) -> Result<Vec<Point>, FetchError> {
 
 
 /// At most `MAX_FETCH_BYTES + 1` bytes are ever buffered; a longer body is refused, never cut.
-pub fn read_points<Source: Read>(reader: Source) -> Result<Vec<Point>, FetchError> {
+pub fn read_points<Source: Read>(reader: Source) -> Result<SeriesData, FetchError> {
     let mut bytes = Vec::new();
     reader.take(MAX_FETCH_BYTES + 1).read_to_end(&mut bytes).map_err(FetchError::Body)?;
     if bytes.len() as u64 > MAX_FETCH_BYTES {
@@ -342,7 +407,7 @@ pub fn request_points_timed(
     query: &MetricQuery,
     remaining: Duration,
     elapsed: &ElapsedFn,
-) -> Result<Vec<Point>, FetchError> {
+) -> Result<SeriesData, FetchError> {
     check_profile(agent, settings, password, left_of(remaining, elapsed)?)?;
     let pins = pin_clause(&[], MAX_FETCH_POINTS as u64 + 1);
     let statement = format!("{}{pins}{FORMAT_SUFFIX}", query.sql.trim_end());
@@ -360,7 +425,7 @@ pub fn request_points(
     password: &str,
     query: &MetricQuery,
     remaining: Duration,
-) -> Result<Vec<Point>, FetchError> {
+) -> Result<SeriesData, FetchError> {
     let started = Instant::now();
     request_points_timed(agent, settings, password, query, remaining, &|| started.elapsed())
 }
@@ -373,11 +438,21 @@ pub fn fetch_points(
     password: &str,
     query: &MetricQuery,
     remaining: Duration,
-) -> Result<Vec<Point>, FetchError> {
+) -> Result<SeriesData, FetchError> {
     let outcome = request_points(agent, settings, password, query, remaining);
     if let Err(error) = &outcome {
         let text = error.to_string();
         warn!("metric fetch failed: {text}");
     }
     outcome
+}
+
+
+impl From<Vec<Point>> for SeriesData {
+    fn from(points: Vec<Point>) -> Self {
+        SeriesData {
+            points,
+            non_finite: Vec::new(),
+        }
+    }
 }

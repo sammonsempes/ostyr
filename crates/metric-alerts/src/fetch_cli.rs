@@ -1,6 +1,6 @@
 use crate::baseline::scored_of;
 use crate::error::RuleError;
-use crate::fetch::{agent_for, fetch_points, load_fetch_settings, read_key, FetchError};
+use crate::fetch::{agent_for, fetch_points, load_fetch_settings, read_key, FetchError, SeriesData};
 use crate::query::{baseline_sql, parse_tenant_id, rule_sql};
 use crate::rules::load_rules;
 use crate::types::Point;
@@ -37,14 +37,29 @@ pub fn run_files(settings: &str, rules: &str, tenant: &str, now: u64, out: &mut 
     let retention = MetricsRetention::default();
     load_rules(Path::new(rules))?.rules.iter().try_for_each(|rule| {
         let recent = fetch_points(&agent, &fetch_settings, &password, &rule_sql(rule, &scope, now, &retention)?, remaining)?;
-        print_points(out, &rule.id, &recent)?;
+        print_series(out, &rule.id, &recent)?;
         let history = baseline_sql(rule, &scope, now, &retention)?
             .map(|asked| fetch_points(&agent, &fetch_settings, &password, &asked, remaining))
             .transpose()?
-            .unwrap_or_else(Vec::new);
-        print_points(out, &format!("{}#history", rule.id), &history)?;
-        print_points(out, &format!("{}#score", rule.id), &scored_of(&rule.condition, &recent, &history).scores)
+            .unwrap_or_else(SeriesData::default);
+        print_series(out, &format!("{}#history", rule.id), &history)?;
+        print_points(
+            out,
+            &format!("{}#score", rule.id),
+            &scored_of(&rule.condition, &recent.points, &history.points).scores,
+        )
     })
+}
+
+
+/// The points, then one `label#non_finite<TAB>count` line when buckets had no finite value.
+pub fn print_series(out: &mut dyn Write, label: &str, data: &SeriesData) -> Result<(), FetchCliError> {
+    print_points(out, label, &data.points)?;
+    if data.non_finite.is_empty() {
+        Ok(())
+    } else {
+        writeln!(out, "{label}#non_finite\t{}", data.non_finite.len()).map_err(FetchCliError::from)
+    }
 }
 
 

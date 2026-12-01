@@ -20,7 +20,7 @@ use core_config::reload::{current_config, open_engine, ReloadEngine};
 use core_config::types::{LoaderFn, SettingsMap};
 use core_pg::scope::tenant_scope;
 use hunt_packs::events_api::fixed;
-use metric_alerts::fetch::{load_fetch_settings, FetchError, FetchSettings};
+use metric_alerts::fetch::{agent_for, load_fetch_settings, read_key, FetchError, FetchSettings};
 use metric_alerts::query::MetricQuery;
 use metric_alerts::series::{aggregate_name, parse_series_query, series_sql, NonFiniteBucket, NonFiniteKind, SeriesData, SeriesError, SeriesRequest};
 use serde::Serialize;
@@ -45,7 +45,10 @@ pub const METRICS_READS: usize = 2;
 
 
 #[derive(OpenApi)]
-#[openapi(paths(series_endpoint), components(schemas(SeriesView, SeriesPoint, SeriesNonFinite)))]
+#[openapi(
+    paths(series_endpoint),
+    components(schemas(SeriesView, SeriesPoint, SeriesNonFinite, SeriesNonFiniteKind))
+)]
 pub struct MetricsDoc;
 
 
@@ -70,10 +73,20 @@ pub struct SeriesView {
 }
 
 
-/// `kind` is `positive_overflow`, `negative_overflow` or `undefined`.
+/// The kinds of a non-finite bucket, as the document lists them.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SeriesNonFiniteKind {
+    PositiveOverflow,
+    NegativeOverflow,
+    Undefined,
+}
+
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, ToSchema)]
 pub struct SeriesNonFinite {
     pub ts: u64,
+    #[schema(value_type = SeriesNonFiniteKind)]
     pub kind: &'static str,
 }
 
@@ -144,8 +157,23 @@ pub fn settings_refusal(path: &Path, error: FetchError) -> ConfigError {
 }
 
 
+/// The checks every read runs on the password and CA files, run once at load: the results are dropped and nothing is kept.
+pub fn secrets_usable(settings: &FetchSettings) -> Result<(), FetchError> {
+    agent_for(settings)?;
+    read_key(settings)?;
+    Ok(())
+}
+
+
+pub fn load_usable(path: &Path) -> Result<FetchSettings, FetchError> {
+    let settings = load_fetch_settings(path)?;
+    secrets_usable(&settings)?;
+    Ok(settings)
+}
+
+
 pub fn settings_loader(path: PathBuf) -> Box<LoaderFn<FetchSettings>> {
-    Box::new(move || load_fetch_settings(&path).map_err(|error| settings_refusal(&path, error)))
+    Box::new(move || load_usable(&path).map_err(|error| settings_refusal(&path, error)))
 }
 
 

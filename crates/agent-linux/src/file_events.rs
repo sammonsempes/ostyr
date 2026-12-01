@@ -3,7 +3,7 @@ use crate::kill::INIT_PID_NAMESPACE_INODE;
 use crate::spool::append_within;
 use crate::types::NamespaceFn;
 use core_audit::ecs::ECS_VERSION;
-use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained};
+use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained, RecursionMisses};
 use ebpf_probes::record::FileRecord;
 use serde_json::{json, Map, Value};
 use std::io;
@@ -62,9 +62,30 @@ pub struct FileBatch {
 }
 
 
+/// What the file probe is, as the status line says it (F1 never writes `attached` or `stalled`: no liveness proof yet).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum FileState {
+    #[default]
+    Unconfirmed,
+    Unavailable,
+    Disabled,
+    NotBuilt,
+}
+
+
+/// The state and its fixed reason word (a `LoadError` variant name, `Panic`, `Spawn` or `LoadDeadline`; never an errno, a path or peer text).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FileHealth {
+    pub state: FileState,
+    pub reason: Option<&'static str>,
+}
+
+
 /// What the file delivery keeps between two drains.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FileDelivery {
+    pub health: FileHealth,
+    pub written: Option<FileHealth>,
     pub losses: FileLosses,
     pub last_status: Option<u64>,
     pub own_agent: u64,
@@ -191,16 +212,39 @@ pub fn add_file_report(losses: FileLosses, report: &DrainReport) -> FileLosses {
 }
 
 
-/// Whether the file status event is due: losses pending and none sent within `STATUS_INTERVAL_SECONDS`.
-pub fn file_status_due(losses: &FileLosses, last_status: Option<u64>, now: u64) -> bool {
-    losses != &FileLosses::default() && last_status.is_none_or(|last| now.saturating_sub(last) >= STATUS_INTERVAL_SECONDS)
+/// The word of a state in `ostyr.file_probe.state`.
+pub fn state_name(state: FileState) -> &'static str {
+    match state {
+        FileState::Unconfirmed => "unconfirmed",
+        FileState::Unavailable => "unavailable",
+        FileState::Disabled => "disabled",
+        FileState::NotBuilt => "not_built",
+    }
 }
 
 
-/// The file status event: every count under its own name, as the exec status.
-pub fn file_status_line(losses: &FileLosses, own_agent: u64, own_kernel: &OwnKernel, timestamp: &str) -> String {
+/// Whether the file status event is due: the state or reason changed since the last line written, else a heartbeat every `STATUS_INTERVAL_SECONDS`.
+pub fn file_status_due(health: &FileHealth, written: Option<FileHealth>, last_status: Option<u64>, now: u64) -> bool {
+    written != Some(*health) || last_status.is_none_or(|last| now.saturating_sub(last) >= STATUS_INTERVAL_SECONDS)
+}
+
+
+/// The `state` and optional `reason` keys of a status line.
+pub fn health_keys(health: &FileHealth) -> Map<String, Value> {
+    [
+        ("state", Some(json!(state_name(health.state)))),
+        ("reason", health.reason.map(|word| json!(word))),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| value.map(|present| (key.to_owned(), present)))
+    .collect()
+}
+
+
+/// The file status event: the state, every count under its own name, as the exec status.
+pub fn file_status_line(health: &FileHealth, losses: &FileLosses, own_agent: u64, own_kernel: &OwnKernel, timestamp: &str) -> String {
     let base = &losses.base;
-    json!({
+    let mut counts = json!({
         "@timestamp": timestamp,
         "ecs": {"version": ECS_VERSION},
         "event": {"kind": "state", "category": ["file"], "type": ["info"], "dataset": DATASET_FILE_STATUS},
@@ -222,8 +266,45 @@ pub fn file_status_line(losses: &FileLosses, own_agent: u64, own_kernel: &OwnKer
             "recursion_unknown": base.recursion_unknown,
             "recursion_went_down": base.recursion_went_down,
         }},
-    })
-    .to_string()
+    });
+    counts
+        .pointer_mut("/ostyr/file_probe")
+        .and_then(Value::as_object_mut)
+        .iter_mut()
+        .for_each(|object| object.extend(health_keys(health)));
+    counts.to_string()
+}
+
+
+/// A health-only status line (no losses, the controller's writer) within the whole `max_spool_bytes`; `false` when the bound or the clock refuses it.
+pub fn write_health_status(sink: &ExecSink, health: &FileHealth, now: u64) -> io::Result<bool> {
+    let bound = sink.settings.load().max_spool_bytes;
+    let status: Vec<String> = status_timestamp((sink.offset)(), now)
+        .iter()
+        .map(|text| file_status_line(health, &FileLosses::default(), 0, &OwnKernel::default(), text))
+        .collect();
+    if status.is_empty() {
+        Ok(false)
+    } else {
+        append_within(&sink.lock, &sink.spool, &sink.sending, bound, &status)
+    }
+}
+
+
+/// The drain of a poll that carries no file entry: nothing delivered, nothing lost.
+pub fn empty_file_drain() -> Drained<FileRecord> {
+    Drained {
+        records: Vec::new(),
+        report: DrainReport {
+            delivered: 0,
+            refused: 0,
+            first_refused_len: None,
+            limited: 0,
+            kernel_dropped: KernelDropped::Counted(0),
+            recursion_misses: RecursionMisses::Unsupported,
+            more_pending: false,
+        },
+    }
 }
 
 
@@ -255,9 +336,9 @@ pub fn deliver_file(sink: &ExecSink, state: FileDelivery, drained: &Drained<File
     let now = (sink.monotonic)();
     let status: Vec<String> = status_timestamp((sink.offset)(), now)
         .iter()
-        .map(|text| file_status_line(&pending, own_agent, &state.own_kernel, text))
+        .map(|text| file_status_line(&state.health, &pending, own_agent, &state.own_kernel, text))
         .collect();
-    let sent = file_status_due(&pending, state.last_status, now)
+    let sent = file_status_due(&state.health, state.written, state.last_status, now)
         && !status.is_empty()
         && append_within(&sink.lock, &sink.spool, &sink.sending, bound, &status)?;
     own_file_loss_text(spool_full, batch.bad_time, batch.oversized, batch.pid_namespace)
@@ -265,6 +346,8 @@ pub fn deliver_file(sink: &ExecSink, state: FileDelivery, drained: &Drained<File
         .for_each(|text| tracing::warn!("{text}"));
     Ok(if sent {
         FileDelivery {
+            health: state.health,
+            written: Some(state.health),
             losses: FileLosses::default(),
             last_status: Some(now),
             own_agent,
@@ -272,6 +355,8 @@ pub fn deliver_file(sink: &ExecSink, state: FileDelivery, drained: &Drained<File
         }
     } else {
         FileDelivery {
+            health: state.health,
+            written: state.written,
             losses: pending,
             last_status: state.last_status,
             own_agent,
@@ -321,7 +406,7 @@ pub fn final_file_status(sink: &ExecSink, state: &FileDelivery) -> io::Result<bo
     let bound = sink.settings.load().max_spool_bytes;
     let status: Vec<String> = status_timestamp((sink.offset)(), (sink.monotonic)())
         .iter()
-        .map(|text| file_status_line(&state.losses, state.own_agent, &state.own_kernel, text))
+        .map(|text| file_status_line(&state.health, &state.losses, state.own_agent, &state.own_kernel, text))
         .collect();
     if !file_pending(state) || status.is_empty() {
         Ok(false)

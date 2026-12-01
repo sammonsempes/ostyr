@@ -4,13 +4,13 @@ use crate::alerting::{firing_alerts, store_firing_alerts, Firing};
 use crate::baseline::scored_of;
 use crate::error::RuleError;
 use crate::evaluate::{evaluate_with_capacity, Inputs};
-use crate::fetch::FetchError;
+use crate::fetch::{FetchError, SeriesData};
 use crate::fingerprint::fingerprint;
-use crate::model::{Rule, RuleFile};
-use crate::query::{baseline_sql, capacity_sql, latest_value, rule_sql};
+use crate::model::{Condition, Rule, RuleFile};
+use crate::query::{baseline_sql, capacity_sql, rule_sql};
 use crate::recover::{held_since, needs_recovery};
 use crate::state::AlertState;
-use crate::types::{FetchFn, Timestamp};
+use crate::types::{FetchFn, Point, Timestamp};
 use alerts::error::StoreError;
 use alerts::types::Executor;
 use core_pg::error::PgError;
@@ -23,6 +23,10 @@ use tracing::warn;
 
 
 pub const MAX_ROUND_STATES: usize = 1000;
+
+
+/// The value a non-finite row carries in an absence series, where only the timestamp is read.
+pub const NON_FINITE_PRESENCE: f64 = 0.0;
 
 
 /// Previous state per `fingerprint(rule id, selector labels)`; rebuilt every round, so a rule that left the file leaves the map.
@@ -66,6 +70,8 @@ pub struct RoundCounts {
     pub skipped_by_cap: usize,
     pub baseline_learning: usize,
     pub baseline_dropped: usize,
+    pub non_finite_buckets: usize,
+    pub non_finite_rules: usize,
 }
 
 
@@ -94,6 +100,7 @@ pub struct Evaluated {
     pub capacity_missing: bool,
     pub learning: usize,
     pub dropped: usize,
+    pub non_finite_buckets: usize,
 }
 
 
@@ -142,30 +149,60 @@ pub fn state_key(rule: &Rule) -> String {
 }
 
 
+/// The latest capacity value; a non-finite bucket at or after the latest finite point makes it missing, never an older value.
+pub fn latest_capacity(data: &SeriesData) -> Option<f64> {
+    let latest_bad = data.non_finite.iter().map(|bucket| bucket.ts).max();
+    data.points
+        .iter()
+        .max_by_key(|(timestamp, _)| *timestamp)
+        .filter(|(timestamp, _)| latest_bad.is_none_or(|bad| bad < *timestamp))
+        .map(|(_, value)| *value)
+}
+
+
+/// The series a rule evaluates: the finite points, and for an absence rule the non-finite buckets too, since a row is presence whatever its value.
+pub fn presence_of(rule: &Rule, data: &SeriesData) -> Vec<Point> {
+    let seen = data
+        .non_finite
+        .iter()
+        .filter(|_| matches!(rule.condition, Condition::Absence { .. }))
+        .map(|bucket| (bucket.ts, NON_FINITE_PRESENCE));
+    data.points.iter().copied().chain(seen).collect()
+}
+
+
 /// Fetches the rule's series (and the latest capacity of a metric forecast) and evaluates; any failure leaves the caller's state alone.
 pub fn evaluate_rule(rule: &Rule, context: &RoundContext<'_>, previous: &AlertState, candidate: Option<Timestamp>) -> Result<Evaluated, RoundFault> {
     let query = rule_sql(rule, context.tenant, context.now, context.settings)?;
-    let series = (context.fetch)(&query)?;
+    let data = (context.fetch)(&query)?;
     let capacity_query = capacity_sql(rule, context.tenant, context.now, context.settings)?;
-    let capacity = capacity_query
-        .as_ref()
-        .map(|asked| (context.fetch)(asked).map(|rows| latest_value(&rows)))
-        .transpose()?
-        .flatten();
+    let capacity_data = capacity_query.as_ref().map(|asked| (context.fetch)(asked)).transpose()?;
+    let capacity = capacity_data.as_ref().and_then(latest_capacity);
     let history = baseline_sql(rule, context.tenant, context.now, context.settings)?
         .as_ref()
         .map(|asked| (context.fetch)(asked))
         .transpose()?
-        .unwrap_or_else(Vec::new);
-    let scored = scored_of(&rule.condition, &series, &history);
+        .unwrap_or_else(SeriesData::default);
+    let series = presence_of(rule, &data);
+    let scored = scored_of(&rule.condition, &series, &history.points);
     let resumed = candidate
         .filter(|since| held_since(rule, query.table, &series, *since, context.now))
         .map_or(*previous, |since| AlertState::Firing { since });
     Ok(Evaluated {
-        state: evaluate_with_capacity(rule, &series, &Inputs { capacity, history: &history }, &resumed, context.now),
+        state: evaluate_with_capacity(
+            rule,
+            &series,
+            &Inputs {
+                capacity,
+                history: &history.points,
+            },
+            &resumed,
+            context.now,
+        ),
         capacity_missing: capacity_query.is_some() && capacity.is_none(),
         learning: scored.learning,
         dropped: scored.dropped,
+        non_finite_buckets: data.non_finite.len() + capacity_data.map_or(0, |found| found.non_finite.len()) + history.non_finite.len(),
     })
 }
 
@@ -205,6 +242,8 @@ pub fn step_rule(mut acc: Accumulator, rule: &Rule, context: &RoundContext<'_>) 
             acc.counts.capacity_missing += usize::from(evaluated.capacity_missing);
             acc.counts.baseline_learning += evaluated.learning;
             acc.counts.baseline_dropped += evaluated.dropped;
+            acc.counts.non_finite_buckets += evaluated.non_finite_buckets;
+            acc.counts.non_finite_rules += usize::from(evaluated.non_finite_buckets > 0);
             evaluated.state
         }
         Err(fault) => {
@@ -248,8 +287,9 @@ pub fn evaluate_round(
     let done = rules.rules.iter().fold(start, |acc, rule| step_rule(acc, rule, &context));
     let failed: usize = done.counts.fetch_failures.values().sum();
     let skipped = done.counts.skipped_by_cap;
-    if failed > 0 || skipped > 0 {
-        warn!(failed, skipped, "round finished with failed or skipped rules");
+    let (non_finite_buckets, non_finite_rules) = (done.counts.non_finite_buckets, done.counts.non_finite_rules);
+    if failed > 0 || skipped > 0 || non_finite_buckets > 0 {
+        warn!(failed, skipped, non_finite_buckets, non_finite_rules, "round faults");
     }
     let baseline_learning = done.counts.baseline_learning;
     let baseline_dropped = done.counts.baseline_dropped;

@@ -1,4 +1,4 @@
-use crate::fetch::FetchError;
+use crate::fetch::{FetchError, SeriesData};
 use crate::query::MetricQuery;
 use crate::round::RoundStates;
 use crate::service::{Live, PassReport};
@@ -24,7 +24,7 @@ pub type Labels = BTreeMap<String, String>;
 pub type QueryParams = Vec<(String, String)>;
 
 
-pub type FetchResult = Result<Vec<Point>, FetchError>;
+pub type FetchResult = Result<SeriesData, FetchError>;
 
 
 /// Runs one query for a round; production wraps `fetch_points`, tests answer from a script.

@@ -17,6 +17,7 @@ readonly VALUE_PATTERN='^[A-Za-z0-9._:/-]{1,128}$'
 readonly READY_ATTEMPTS=60
 readonly READY_PAUSE=2
 readonly TOKEN_LIFETIME=300
+readonly MESSAGE_BYTES=200
 readonly TOTP_STEP=30
 readonly TOTP_DIGITS_MODULUS=1000000
 readonly MIN_PASSWORD_LENGTH=8
@@ -30,14 +31,26 @@ readonly RECOVERY='to reprovision, remove the directory secrets/zitadel-settings
 readonly STAGED_SECRET="$SETTINGS_DIR/.oidc-client-secret.new"
 readonly STAGED_OIDC="$SETTINGS_DIR/.oidc.yaml.new"
 readonly STAGED_LOGIN="$SETTINGS_DIR/.zitadel-login.yaml.new"
+readonly STAGED_PLATFORM="$SETTINGS_DIR/.zitadel-platform.yaml.new"
+
+bounded() {
+    local text total
+    text="$(printf '%s' "$1" | LC_ALL=C tr -c ' -~' '?')"
+    total="$(printf '%s' "$text" | wc -c)"
+    if [ "$total" -gt "$MESSAGE_BYTES" ]; then
+        printf '%s... (%s bytes omitted)' "$(printf '%s' "$text" | cut -c1-"$MESSAGE_BYTES")" "$((total - MESSAGE_BYTES))"
+    else
+        printf '%s' "$text"
+    fi
+}
 
 fail() {
-    printf 'error: %s\n' "$1" >&2
+    printf 'error: %s\n' "$(bounded "$1")" >&2
     exit 1
 }
 
-trap 'rm -rf "$WORK"; rm -f "$STAGED_SECRET" "$STAGED_OIDC" "$STAGED_LOGIN"' EXIT
-rm -f "$STAGED_SECRET" "$STAGED_OIDC" "$STAGED_LOGIN"
+trap 'rm -rf "$WORK"; rm -f "$STAGED_SECRET" "$STAGED_OIDC" "$STAGED_LOGIN" "$STAGED_PLATFORM"' EXIT
+rm -f "$STAGED_SECRET" "$STAGED_OIDC" "$STAGED_LOGIN" "$STAGED_PLATFORM"
 rm -rf "$WORK"
 mkdir "$WORK"
 
@@ -386,15 +399,18 @@ write_settings() {
     for role in $BUILT_IN_ROLES; do
         printf '  %s: [%s]\n' "$role" "$role" >>"$STAGED_OIDC"
     done
-    printf 'additional_audiences: [%s]\n' "$PROJECT_ID" >>"$STAGED_OIDC"
+    printf 'additional_audiences: [%s]\norganisation_id: %s\nmfa_amr: [pwd, otp]\n' "$PROJECT_ID" "$ORG_ID" >>"$STAGED_OIDC"
     printf 'base_url: %s\nlogin_client_token_file: /run/secrets/zitadel_login_token\nca_file: /run/secrets/pg_ca\ntenant: %s\norganisation_id: %s\norganisation_domain: %s\nproject_id: %s\nrole_claim: %s\ndecoy_user: %s\n' \
         "$ISSUER" "$TENANT" "$ORG_ID" "$ORG_DOMAIN" "$PROJECT_ID" "$ROLE_CLAIM" "$DECOY_USER" >"$STAGED_LOGIN"
     printf 'project: %s\napplication: %s\ndecoy_user_id: %s\nclient_secret_client_id: %s\n' "$PROJECT" "$APPLICATION" "$DECOY_ID" "$CLIENT_ID" >>"$STAGED_LOGIN"
+    printf 'base_url: %s\nlogin_base_uri: %s\norganisation_id: %s\ntenant: %s\ndecoy_user: %s\nlogin_client_token_file: /run/secrets/zitadel_login_token\nca_file: /run/secrets/pg_ca\n' \
+        "$ISSUER" "$LOGIN_BASE_URI" "$ORG_ID" "$TENANT" "$DECOY_USER" >"$STAGED_PLATFORM"
     if [ -e "$STAGED_SECRET" ]; then
         mv -f "$STAGED_SECRET" "$SETTINGS_DIR/oidc-client-secret"
     fi
     mv -f "$STAGED_OIDC" "$SETTINGS_DIR/oidc.yaml"
     mv -f "$STAGED_LOGIN" "$SETTINGS_DIR/zitadel-login.yaml"
+    mv -f "$STAGED_PLATFORM" "$SETTINGS_DIR/zitadel-platform.yaml"
 }
 
 validate_provisioning

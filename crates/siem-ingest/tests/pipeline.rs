@@ -516,6 +516,7 @@ fn an_unparsable_batch_is_split_so_the_valid_rows_land() -> Result<(), Box<dyn E
             "sink:tenant-a:3".to_owned(),
             "sink:tenant-a:1".to_owned(),
             "ack:1".to_owned(),
+            "sink:tenant-a:2".to_owned(),
             "sink:tenant-a:1".to_owned(),
             format!("dead:tenant-a:{}:{POISON_REASON}", bad.len()),
             "ack:2".to_owned(),
