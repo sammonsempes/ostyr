@@ -120,6 +120,7 @@ pub const MAX_FINDINGS_PAGE: i64 = 500;
 pub enum Param {
     Text(String),
     Int(i64),
+    TextArray(Vec<String>),
 }
 
 
