@@ -1,5 +1,5 @@
 use crate::error::{encode_failed, not_an_object, GatewayError};
-use crate::model::{Gateway, GatewaySettings, RefusalCounts, Refusals, Slot, SummaryTask};
+use crate::model::{Gateway, GatewaySettings, Planned, RefusalCounts, Refusals, Slot, SummaryTask};
 use crate::session::{session_for, settings_of};
 use agent_channel::model::Identity;
 use agent_channel::proto::EventBatch;
@@ -83,13 +83,41 @@ pub fn message_id(identity: &Identity, sequence: u64, index: usize) -> String {
 }
 
 
-/// Every event of the batch, built and size-checked before anything is published.
-pub fn outgoing_events(
-    identity: &Identity,
-    batch: &EventBatch,
-    settings: &GatewaySettings,
-    max_payload: usize,
-) -> Result<Vec<Outgoing>, GatewayError> {
+/// One event built and size-checked; its index is its line rank in the batch, so a replay gets the same ids.
+pub fn plan_event(identity: &Identity, sequence: u64, max_payload: usize, (event, index): (&[u8], usize)) -> Result<Outgoing, GatewayError> {
+    let payload = forced_payload(event, &identity.tenant)?;
+    let id = message_id(identity, sequence, index);
+    let size = payload.len() + id.len() + HEADER_OVERHEAD;
+    if size > max_payload {
+        Err(GatewayError::PayloadTooLarge { size, max: max_payload })
+    } else {
+        Ok(Outgoing {
+            subject: format!("{EVENTS_SUBJECT_PREFIX}.{}", identity.tenant),
+            id,
+            payload,
+        })
+    }
+}
+
+
+/// Adds one outcome to the plan: an event refused alone is counted by kind and only the first refusal is kept.
+pub fn add_to_plan(mut plan: Planned, outcome: Result<Outgoing, GatewayError>) -> Planned {
+    match outcome {
+        Ok(event) => plan.events.push(event),
+        Err(error) => {
+            match error {
+                GatewayError::PayloadTooLarge { .. } => plan.too_large += 1,
+                _ => plan.not_an_object += 1,
+            }
+            plan.first_refusal = plan.first_refusal.take().or(Some(error));
+        }
+    }
+    plan
+}
+
+
+/// The events of the batch, built and size-checked before anything is published; an event that is not one object or does not fit is skipped alone.
+pub fn outgoing_events(identity: &Identity, batch: &EventBatch, settings: &GatewaySettings, max_payload: usize) -> Result<Planned, GatewayError> {
     check_identity(identity)?;
     let events = events_of(&batch.ecs_json);
     if events.len() > settings.max_events_per_batch {
@@ -98,24 +126,28 @@ pub fn outgoing_events(
             max: settings.max_events_per_batch,
         })
     } else {
-        events
+        Ok(events
             .into_iter()
             .zip(0..)
-            .map(|(event, index)| {
-                let payload = forced_payload(event, &identity.tenant)?;
-                let id = message_id(identity, batch.sequence, index);
-                let size = payload.len() + id.len() + HEADER_OVERHEAD;
-                if size > max_payload {
-                    Err(GatewayError::PayloadTooLarge { size, max: max_payload })
-                } else {
-                    Ok(Outgoing {
-                        subject: format!("{EVENTS_SUBJECT_PREFIX}.{}", identity.tenant),
-                        id,
-                        payload,
-                    })
-                }
-            })
-            .collect()
+            .map(|pair| plan_event(identity, batch.sequence, max_payload, pair))
+            .fold(Planned::default(), add_to_plan))
+    }
+}
+
+
+/// Counts the events refused alone.
+pub fn count_event_refusals(refusals: &Refusals, plan: &Planned) {
+    refusals.events_not_an_object.fetch_add(plan.not_an_object, Ordering::SeqCst);
+    refusals.events_too_large.fetch_add(plan.too_large, Ordering::SeqCst);
+}
+
+
+/// One line per batch that had an event refused alone: counts and the first refusal's fixed text, never event text.
+pub fn log_event_refusals(identity: &Identity, sequence: u64, plan: &Planned) {
+    if plan.not_an_object + plan.too_large > 0 {
+        let first = plan.first_refusal.as_ref().map_or_else(String::new, ToString::to_string);
+        let (malformed, too_large) = (plan.not_an_object, plan.too_large);
+        warn!(tenant = %identity.tenant, agent = %identity.agent_id, sequence, malformed, too_large, first, "events refused alone");
     }
 }
 
@@ -141,8 +173,10 @@ pub fn publish_failure(error: PublishError) -> GatewayError {
 /// Connect, check, publish every event and wait for every confirmation.
 pub async fn deliver(gateway: &Gateway, settings: &Arc<GatewaySettings>, identity: &Identity, batch: &EventBatch) -> Result<(), GatewayError> {
     let (client, jetstream) = session_for(gateway, settings).await?;
-    let events = outgoing_events(identity, batch, settings, client.max_payload())?;
-    try_join_all(events.into_iter().map(|event| publish_one(&jetstream, event)))
+    let plan = outgoing_events(identity, batch, settings, client.max_payload())?;
+    count_event_refusals(&gateway.refusals, &plan);
+    log_event_refusals(identity, batch.sequence, &plan);
+    try_join_all(plan.events.into_iter().map(|event| publish_one(&jetstream, event)))
         .await
         .map(|_| ())
 }
@@ -187,6 +221,8 @@ pub fn refusal_counts(refusals: &Refusals) -> RefusalCounts {
         invalid_identity: refusals.invalid_identity.load(Ordering::SeqCst),
         busy: refusals.busy.load(Ordering::SeqCst),
         backing_off: refusals.backing_off.load(Ordering::SeqCst),
+        events_not_an_object: refusals.events_not_an_object.load(Ordering::SeqCst),
+        events_too_large: refusals.events_too_large.load(Ordering::SeqCst),
     }
 }
 
