@@ -1,7 +1,7 @@
 use crate::error::ExportError;
 use crate::model::{Report, ReportLine};
 use std::io::Write;
-use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
+use visible_text::is_invisible;
 
 
 pub const CSV_COLUMNS: usize = 8;
@@ -29,7 +29,7 @@ pub const FULL_WIDTH_PREFIXES: [char; 4] = ['\u{FF1D}', '\u{FF0B}', '\u{FF0D}', 
 
 
 pub fn neutralise_cell(cell: &str) -> String {
-    let lead = cell.trim_start_matches(|character: char| character.is_whitespace() || character.general_category() == GeneralCategory::Format);
+    let lead = cell.trim_start_matches(|character: char| character.is_whitespace() || is_invisible(character));
     let dangerous = cell.starts_with(INJECTION_PREFIXES) || lead.starts_with(INJECTION_PREFIXES) || lead.starts_with(FULL_WIDTH_PREFIXES);
     if dangerous {
         format!("'{cell}")
