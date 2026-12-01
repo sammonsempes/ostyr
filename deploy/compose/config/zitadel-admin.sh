@@ -25,8 +25,8 @@ readonly HMAC_INNER_PAD=54
 readonly HMAC_OUTER_PAD=92
 readonly MESSAGE_BYTES=200
 readonly BASE_PATTERN='^https://[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?$'
-readonly ID_PATTERN='^[0-9]{1,32}$'
-readonly SECRET_PATTERN='^[A-Z2-7]{32}$'
+readonly ID_MAX_LENGTH=32
+readonly SECRET_LENGTH=32
 readonly RECOVERY='see the README section Administrator recovery'
 
 bounded() {
@@ -43,6 +43,20 @@ bounded() {
 fail() {
     printf 'error: %s\n' "$(bounded "$1")" >&2
     exit 1
+}
+
+is_id() {
+    case "$1" in
+    '' | *[!0-9]*) return 1 ;;
+    esac
+    [ "${#1}" -le "$ID_MAX_LENGTH" ]
+}
+
+is_totp_secret() {
+    case "$1" in
+    '' | *[!A-Z2-7]*) return 1 ;;
+    esac
+    [ "${#1}" -eq "$SECRET_LENGTH" ]
 }
 
 trap 'rm -rf "$WORK"; rm -f "$STAGED_FILE"' EXIT
@@ -87,7 +101,8 @@ call() {
         printf '%s' "$body" >"$WORK/body"
     fi
     STATUS="$(curl --silent --show-error --output "$WORK/response" --write-out '%{http_code}' --cacert "$CA_FILE" --max-time 30 --request "$method" \
-        --header "@$WORK/headers" --header 'Content-Type: application/json' --data-binary "@$WORK/body" "$BASE$path")"
+        --header "@$WORK/headers" --header 'Content-Type: application/json' --data-binary "@$WORK/body" "$BASE$path")" \
+        || fail "$method $path got no answer from zitadel"
     rm -f "$WORK/headers" "$WORK/body"
 }
 
@@ -176,14 +191,14 @@ load_settings() {
     ORG_ID="$(recorded_value "$login" organisation_id)"
     PROJECT_ID="$(recorded_value "$login" project_id)"
     printf '%s' "$BASE" | grep -Eq "$BASE_PATTERN" || fail 'the settings file holds no usable base_url'
-    printf '%s' "$ORG_ID" | grep -Eq "$ID_PATTERN" || fail 'the settings file holds no usable organisation_id'
-    printf '%s' "$PROJECT_ID" | grep -Eq "$ID_PATTERN" || fail 'the settings file holds no usable project_id'
+    is_id "$ORG_ID" || fail 'the settings file holds no usable organisation_id'
+    is_id "$PROJECT_ID" || fail 'the settings file holds no usable project_id'
 }
 
 find_admin() {
     must POST /v2/users '' "$(jq -n --arg user "$ADMIN_USER" --arg org "$ORG_ID" '{queries:[{userNameQuery:{userName:$user,method:"TEXT_QUERY_METHOD_EQUALS"}},{organizationIdQuery:{organizationId:$org}}]}')"
     ADMIN_ID="$(jq -r '.result[0].userId // empty' "$WORK/response")"
-    [ -z "$ADMIN_ID" ] || printf '%s' "$ADMIN_ID" | grep -Eq "$ID_PATTERN" || fail 'zitadel returned a user id of an unexpected form'
+    [ -z "$ADMIN_ID" ] || is_id "$ADMIN_ID" || fail 'zitadel returned a user id of an unexpected form'
 }
 
 check_policies() {
@@ -216,11 +231,11 @@ create_admin() {
         email:{email:($user + "@admin.invalid"),isVerified:true},password:{password:$password,changeRequired:false}}')"
     rm -f "$WORK/password"
     ADMIN_ID="$(jq -r .userId "$WORK/response")"
-    printf '%s' "$ADMIN_ID" | grep -Eq "$ID_PATTERN" || fail 'zitadel returned a user id of an unexpected form'
+    is_id "$ADMIN_ID" || fail 'zitadel returned a user id of an unexpected form'
     must POST "/management/v1/users/$ADMIN_ID/grants" "$ORG_ID" "$(jq -n --arg project "$PROJECT_ID" --arg role "$ADMIN_ROLE" '{projectId:$project,roleKeys:[$role]}')"
     must POST "/v2/users/$ADMIN_ID/totp" '' '{}'
     secret="$(jq -r .secret "$WORK/response")"
-    printf '%s' "$secret" | grep -Eq "$SECRET_PATTERN" || fail 'zitadel returned a TOTP secret of an unexpected form'
+    is_totp_secret "$secret" || fail 'zitadel returned a TOTP secret of an unexpected form'
     write_credentials pending "$secret"
     key_hex="$(base32_to_hex "$secret")"
     printf '%s' "$(totp_code "$key_hex")" >"$WORK/code"

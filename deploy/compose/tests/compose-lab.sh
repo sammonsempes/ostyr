@@ -23,6 +23,8 @@ PG_IMAGE="$(sed -n 's/^    image: \(postgres:.*\)$/\1/p' "$COMPOSE_DIR/compose.y
 readonly PG_IMAGE
 readonly VM_WORK_DIR=/srv/ostyr-lab
 readonly LOCK_PROOF_WAIT_SECONDS=3
+readonly TOTP_STEP_PAUSE_SECONDS=31
+readonly LAB_USER_COUNT=5
 
 task_id="${1:?usage: compose-lab.sh <task-id>}"
 lab_state="$REPO_DIR/lab/state/$task_id"
@@ -154,8 +156,19 @@ compose "up -d"
 expect "the API answers /health over TLS" wait_ready
 compose "ps"
 
+remote "cd compose && sudo install -d -m 0700 -o 65532 -g 65532 secrets/admin-work"
+lab_users_output="$(remote "cd compose && sudo docker compose run --rm -T --no-deps -v \$PWD/tests/zitadel-users.sh:/etc/ostyr-zitadel-init/users.sh:ro zitadeladmin /bin/sh /etc/ostyr-zitadel-init/users.sh </dev/null" | tail -n 1)"
+expect "the machine key created $LAB_USER_COUNT test users (one per role, plus a second analyst for the web sign-in), each with a password and a verified TOTP" test "$lab_users_output" = "lab users created: $LAB_USER_COUNT"
+expect "the test users file is private to root's one-shot owner and holds one line per user" test "$(remote "sudo stat -c '%a %u' compose/secrets/admin-work/lab-users")/$(remote "sudo awk 'END { print NR }' compose/secrets/admin-work/lab-users")" = "600 65532/$LAB_USER_COUNT"
+login_lines="$(remote "cd compose && sudo bash tests/login-proof.sh secrets/ca.crt lab-analyst")"
+printf '%s\n' "$login_lines"
+expect "the analyst signs in through Zitadel and reads /alerts, /cases, /assets and /risk/entities (200)" test "$(tr '\n' ' ' <<<"$login_lines")" = "token 1 route/alerts 200 route/cases 200 route/assets 200 route/risk/entities 200 "
+
 compose "restart"
 expect "the API answers again after a restart" wait_ready
+remote_bare "sleep $TOTP_STEP_PAUSE_SECONDS"
+login_lines="$(remote "cd compose && sudo bash tests/login-proof.sh secrets/ca.crt lab-analyst")"
+expect "the account and the data survive a restart (a new sign-in through Zitadel still reads the four routes)" test "$(tr '\n' ' ' <<<"$login_lines")" = "token 1 route/alerts 200 route/cases 200 route/assets 200 route/risk/entities 200 "
 
 proof_value() {
     printf '%s\n' "$pg_proofs" | sed -n "s/^$1 //p"
@@ -204,6 +217,13 @@ fi
 expect "5432 is closed from the host network" absent remote "nc -z -w 3 $vm_address 5432 || nc -z -w 3 127.0.0.1 5432"
 remote "ss -ltn"
 
+web_proofs="$(remote "cd compose && sudo bash tests/web-proof.sh secrets/ca.crt")"
+printf '%s\n' "$web_proofs"
+expect "the web sign-in page is served over TLS" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^login_page //p')" = 1
+expect "a wrong passphrase through the web service is refused (401)" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^wrong_password_status //p')" = 401
+expect "the sign-in through the web service redirects (303)" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^login_status //p')" = 303
+expect "the alert list renders through the web service (200)" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^alerts_status //p')" = 200
+expect "plain HTTP on the web port is not served" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^plain_http_status //p')" != 200
 forged_body="$(remote "sudo curl --silent --cacert compose/secrets/ca.crt -H 'Forwarded: for=1.2.3.4' https://localhost:$API_PORT/health")"
 printf 'info health with a forged Forwarded header from the host: %s\n' "$forged_body"
 web_container="$(remote "cd compose && sudo docker compose ps -q web")"
@@ -223,6 +243,28 @@ query_migrations() {
     remote_stdin "cd compose && sudo docker compose exec -T postgres bash -s" <<<"$script"
 }
 
+readonly MODULE_COUNT=16
+module_lines="$(remote "cd compose && sudo bash tests/module-proof.sh secrets/ca.crt")"
+printf '%s\n' "$module_lines"
+for role in analyst auditor responder reader; do
+    expect "the $role signed in through Zitadel (a session token came back)" test "$(sed -n "s/^login_$role //p" <<<"$module_lines")" = 1
+done
+expect "the proof printed one line per mounted module" test "$(grep -c -E '^[a-z_]+ [01] [0-9]{3} [0-9]{3} [0-9]{3}$' <<<"$module_lines")" -eq "$MODULE_COUNT"
+module_field() {
+    awk -v module="$1" -v field="$2" '$1 == module { print $field }' <<<"$module_lines"
+}
+for module in alerts cases cmdb risk hunts certificates oncall dhcp compliance vulnerabilities remote_shell posture status grc attack_paths playbooks; do
+    expect "$module: its path is in the OpenAPI document" test "$(module_field "$module" 2)" = 1
+    expect "$module: no token is 401" test "$(module_field "$module" 3)" = 401
+    expected_ok=200
+    [[ "$module" == status ]] && expected_ok=201
+    expect "$module: the owning role is answered $expected_ok" test "$(module_field "$module" 4)" = "$expected_ok"
+    if [[ "$module" != hunts ]]; then
+        expect "$module: the reader role (events.read only) is 403" test "$(module_field "$module" 5)" = 403
+    fi
+done
+expect "the analyst has no audit.read: the remote shell list is 403" test "$(sed -n 's/^analyst_on_audit_route //p' <<<"$module_lines")" = 403
+expect "the analyst has no status.write: opening an incident is 403" test "$(sed -n 's/^analyst_on_status_write //p' <<<"$module_lines")" = 403
 migrations="$(query_migrations 'select namespace || chr(32) || count(*) from public.schema_migrations group by namespace order by namespace')"
 printf 'migrations applied:\n%s\n' "$migrations"
 readonly MIGRATION_NAMESPACES=15
@@ -550,7 +592,7 @@ expect "the instance key, the login token, the masterkey and the client secret a
 expect "no running container mounts the instance key directory" test "$(zitadel_value running_containers_mounting_key_directory)" = 0
 expect "no secret, JWT or bearer is in any argv (strace), docker inspect, log or image layer" test "$(zitadel_value secret_in_argv)$(zitadel_value jwt_or_bearer_in_argv)$(zitadel_value secret_in_inspect)$(zitadel_value secret_in_logs)$(zitadel_value secret_in_image_layers)" = 00000
 expect "the strace saw the curl calls (the argv check can see them)" test "$(zitadel_value strace_has_curl)" -gt 0
-expect "after provisioning only the decoy human exists, in the tenant organisation, with a password and a TOTP" test "$(zitadel_value readback_humans)/$(zitadel_value readback_decoy_methods)" = "ostyr-decoy/AUTHENTICATION_METHOD_TYPE_PASSWORD,AUTHENTICATION_METHOD_TYPE_TOTP" -a "$(zitadel_value readback_decoy_org)" = "$(zitadel_value readback_tenant_org)"
+expect "after provisioning the humans are the decoy and the five test users, the decoy being in the tenant organisation, with a password and a TOTP" test "$(zitadel_value readback_humans)/$(zitadel_value readback_decoy_methods)" = "lab-analyst,lab-auditor,lab-reader,lab-responder,lab-web,ostyr-decoy/AUTHENTICATION_METHOD_TYPE_PASSWORD,AUTHENTICATION_METHOD_TYPE_TOTP" -a "$(zitadel_value readback_decoy_org)" = "$(zitadel_value readback_tenant_org)"
 expect "the two organisations are the admin one and the tenant one, the five roles exist" test "$(zitadel_value readback_organisations)/$(zitadel_value readback_roles)" = "ostyr-default,ostyr-instance-admin/administrator,analyst,auditor,reader,responder"
 expect "the login policy forces MFA with OTP only, no register, no external IdP, unknown names ignored, no email or phone login" test "$(zitadel_value readback_login_policy)" = "true false false true true true SECOND_FACTOR_TYPE_OTP"
 expect "lockout is 0/0, the complexity is 8 with upper, lower, number and symbol, login V2 is required at core-api" test "$(zitadel_value readback_lockout)/$(zitadel_value readback_complexity)/$(zitadel_value readback_feature_login_v2)" = "0/0/8 true true true true/true https://platform:8443/login"

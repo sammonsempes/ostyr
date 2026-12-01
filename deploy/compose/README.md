@@ -118,6 +118,7 @@ docker compose exec postgres psql -U postgres -d postgres -c 'ALTER DATABASE ost
 
 - `tests/install-test.sh` (as root; `mutants` runs the mutated copies): `install.sh` against stub docker, curl, `init.sh` and `build.sh` in a scratch directory under `target/`.
 - `tests/install-proof.sh <public-host>` (as root in the compose directory after `install.sh`, in a lab VM): signs in to the web interface through Zitadel with the written account (password and TOTP), lists the alerts, reads back the lockout and password policies of the tenant organisation, and scans `docker inspect` and the container logs for the passphrase and TOTP secret.
+- `tests/zitadel-users.sh`, `tests/login-proof.sh`, `tests/web-proof.sh` and `tests/module-proof.sh` (run by `tests/compose-lab.sh` in the lab VM): five test users (one per role, plus a second analyst) are created in Zitadel through the machine key, then core-api `/auth/login`, the web service sign-in and every mounted module's OpenAPI listing, 401, owner and reader codes are proved through them.
 - `tests/issue-agent-test.sh` (as root; `mutants` runs the mutated copies): the bundle, the refusals and the old-stack message of `issue-agent.sh` and `init.sh`, in a scratch directory under `target/`.
 - `tests/static-test.sh`: static checks (compose config when Docker is installed, shellcheck, hardening greps).
 - `tests/compose-lab.sh <task-id>`: the live proof in a booted `ubuntu-single` lab.

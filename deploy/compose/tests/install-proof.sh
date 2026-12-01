@@ -18,6 +18,8 @@ readonly CONTAINER_LOGS=/var/lib/docker/containers
 readonly EXPECTED_LOGIN_STATUS=303
 readonly EXPECTED_ALERTS_STATUS=200
 readonly EXPECTED_WRONG_STATUS=401
+readonly EXPECTED_LOCKOUT='lockout 0/0'
+readonly EXPECTED_COMPLEXITY='complexity 8 true true true true'
 readonly ADMIN_SERVICE=zitadeladmin
 readonly ADMIN_SCRIPT=/etc/ostyr-zitadel-init/admin.sh
 scratch="$(mktemp -d)"
@@ -54,10 +56,35 @@ wrong_status="$(curl -q --noproxy '*' --silent --output /dev/null --write-out '%
     --data-urlencode "csrf=$wrong_csrf" --data-urlencode username=admin --data-urlencode "password@$scratch/wrong_password" --data-urlencode "totp_code@$scratch/totp_code" "$BASE/login")"
 printf 'wrong_password_status %s\n' "$wrong_status"
 [ "$wrong_status" = "$EXPECTED_WRONG_STATUS" ] || { echo "install-proof: FAIL the wrong passphrase gave $wrong_status, expected $EXPECTED_WRONG_STATUS" >&2; exit 1; }
+log_files_holding() {
+    local status=0 files
+    files="$(grep -rlF -f "$1" "$CONTAINER_LOGS")" || status=$?
+    [ "$status" -le 1 ] || { echo "install-proof: FAIL the container log scan failed with status $status" >&2; exit 1; }
+    printf '%s' "$files" | grep -c . || true
+}
+
 mapfile -t containers < <(docker ps -aq)
 inspect="$(docker inspect "${containers[@]}")"
-printf 'passphrase_in_inspect %s\n' "$(grep -cF -f "$scratch/password_pattern" <<<"$inspect" || true)"
-printf 'totp_secret_in_inspect %s\n' "$(grep -cF -f "$scratch/secret_pattern" <<<"$inspect" || true)"
-printf 'passphrase_in_container_logs %s\n' "$(grep -rlF -f "$scratch/password_pattern" "$CONTAINER_LOGS" | wc -l)"
-printf 'totp_secret_in_container_logs %s\n' "$(grep -rlF -f "$scratch/secret_pattern" "$CONTAINER_LOGS" | wc -l)"
-docker compose run --rm -T --no-deps "$ADMIN_SERVICE" /bin/sh "$ADMIN_SCRIPT" policies </dev/null | sed 's/^/policy_/'
+printf 'ostyr-platform' >"$scratch/control_pattern"
+inspect_control="$(grep -cF -f "$scratch/control_pattern" <<<"$inspect" || true)"
+passphrase_in_inspect="$(grep -cF -f "$scratch/password_pattern" <<<"$inspect" || true)"
+secret_in_inspect="$(grep -cF -f "$scratch/secret_pattern" <<<"$inspect" || true)"
+log_files="$(find "$CONTAINER_LOGS" -type f | wc -l)"
+passphrase_in_logs="$(log_files_holding "$scratch/password_pattern")"
+secret_in_logs="$(log_files_holding "$scratch/secret_pattern")"
+printf 'inspect_control %s\n' "$inspect_control"
+printf 'passphrase_in_inspect %s\n' "$passphrase_in_inspect"
+printf 'totp_secret_in_inspect %s\n' "$secret_in_inspect"
+printf 'container_log_files %s\n' "$log_files"
+printf 'passphrase_in_container_logs %s\n' "$passphrase_in_logs"
+printf 'totp_secret_in_container_logs %s\n' "$secret_in_logs"
+policy="$(docker compose run --rm -T --no-deps "$ADMIN_SERVICE" /bin/sh "$ADMIN_SCRIPT" policies </dev/null)"
+printf '%s\n' "$policy" | sed 's/^/policy_/'
+[ "$inspect_control" -gt 0 ] || { echo "install-proof: FAIL the inspect scan found no known text, so it cannot see a leak" >&2; exit 1; }
+[ "$passphrase_in_inspect" = 0 ] || { echo "install-proof: FAIL the passphrase is in docker inspect" >&2; exit 1; }
+[ "$secret_in_inspect" = 0 ] || { echo "install-proof: FAIL the TOTP secret is in docker inspect" >&2; exit 1; }
+[ "$log_files" -gt 0 ] || { echo "install-proof: FAIL no container log file was scanned" >&2; exit 1; }
+[ "$passphrase_in_logs" = 0 ] || { echo "install-proof: FAIL the passphrase is in a container log" >&2; exit 1; }
+[ "$secret_in_logs" = 0 ] || { echo "install-proof: FAIL the TOTP secret is in a container log" >&2; exit 1; }
+grep -qxF "$EXPECTED_LOCKOUT" <<<"$policy" || { echo "install-proof: FAIL the lockout policy is not $EXPECTED_LOCKOUT" >&2; exit 1; }
+grep -qxF "$EXPECTED_COMPLEXITY" <<<"$policy" || { echo "install-proof: FAIL the password complexity policy is not $EXPECTED_COMPLEXITY" >&2; exit 1; }
