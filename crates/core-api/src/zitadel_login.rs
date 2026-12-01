@@ -1,6 +1,7 @@
 //! Zitadel session API client, server side (T1097): authorize, one session with user, password and TOTP checks, callback, delete.
 
 use crate::error::StartupError;
+use crate::idp_check::IDP_CHECK_DEADLINE_SECONDS;
 use crate::oidc::provider_agent;
 use crate::passkey::forbidden_line;
 use crate::server::{public_refusal, read_private, read_public};
@@ -153,7 +154,7 @@ pub const CALLBACK_LIMITS: CallLimits = CallLimits {
 
 pub const SESSION_DELETE_LIMITS: CallLimits = CallLimits {
     max_bytes: BODY_SMALL_BYTES,
-    deadline: Duration::from_secs(CALL_DEADLINE_SECONDS),
+    deadline: Duration::from_secs(IDP_CHECK_DEADLINE_SECONDS),
 };
 
 
