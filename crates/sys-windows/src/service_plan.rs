@@ -1,7 +1,8 @@
 use crate::job_command::command_line_text;
 use crate::types::{Ace, ConfigReadback, ControlAnswer, DirAclError, FailureReadback, ParsedDescriptor, ServiceError, ServicePhase, ServiceSpec};
-use crate::types::{StatusFields, StopReason};
+use crate::types::{Sha256Digest, StatusFields, StopReason};
 use crate::walk::split_volume_path;
+use sha2::{Digest, Sha256};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
@@ -556,6 +557,9 @@ const ERROR_INVALID_OWNER: u32 = 1307;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
 
+const ERROR_FILE_EXISTS: u32 = 80;
+
+
 const ERROR_DUPLICATE_SERVICE_NAME: u32 = 1078;
 
 
@@ -621,5 +625,34 @@ pub fn binary_refused(path: &str, error: &DirAclError) -> ServiceError {
     ServiceError::BinaryRefused {
         path: path.to_string(),
         reason: error.to_string(),
+    }
+}
+
+
+/// The most bytes read from the source or an existing target when comparing executables (64 MiB).
+pub const MAX_EXECUTABLE_BYTES: u64 = 64 * 1024 * 1024;
+
+
+/// Whether a `CreateFileW` `CREATE_NEW` failure means the target already exists.
+pub fn target_exists(code: u32) -> bool {
+    code == ERROR_FILE_EXISTS || code == ERROR_ALREADY_EXISTS
+}
+
+
+/// The SHA-256 of `bytes`.
+pub fn executable_digest(bytes: &[u8]) -> Sha256Digest {
+    Sha256::digest(bytes).into()
+}
+
+
+/// An existing target is reused only when its bytes (read through the judged handle) have the source's SHA-256; anything else is `BinaryRefused`.
+pub fn check_reuse(path: &str, source_bytes: &[u8], existing_bytes: &[u8]) -> Result<(), ServiceError> {
+    if executable_digest(source_bytes) == executable_digest(existing_bytes) {
+        Ok(())
+    } else {
+        Err(ServiceError::BinaryRefused {
+            path: path.to_string(),
+            reason: "exists with other content; remove it by hand".to_string(),
+        })
     }
 }

@@ -935,3 +935,24 @@ fn a_failure_after_the_stop_is_still_sent_once() -> TestResult {
     assert_eq!(receiver.try_iter().count(), 1);
     Ok(())
 }
+
+
+#[test]
+fn a_canary_count_is_a_key_of_the_status_never_a_pending_loss_and_the_new_states_have_words() -> TestResult {
+    let losses = FileLosses {
+        canary: CANARY_COUNT,
+        ..FileLosses::default()
+    };
+    let line: Value = serde_json::from_str(&file_status_line(&FileHealth::default(), &losses, 0, &OwnKernel::default(), &stamp()))?;
+    assert_eq!(line.pointer("/ostyr/file_probe/canary").and_then(Value::as_u64), Some(CANARY_COUNT));
+    let delivery = FileDelivery {
+        losses,
+        ..FileDelivery::default()
+    };
+    assert!(!file_pending(&delivery));
+    assert_eq!((state_name(FileState::Attached), state_name(FileState::Stalled)), ("attached", "stalled"));
+    Ok(())
+}
+
+
+const CANARY_COUNT: u64 = 3;

@@ -3,14 +3,17 @@ use crate::types::{StateRow, TestResult};
 use agent_channel::app::{reload_context, shared_log_audit};
 use agent_channel::types::PauseFuture;
 use agent_linux::error::SourceError;
-use agent_linux::exec_events::ExecSink;
+use agent_linux::exec_events::ThreadDelivery;
+use agent_linux::exec_events::{Delivery, ExecSink};
 use agent_linux::exec_probe::{
-    audit_file_loads, end_on_spool_error, finish, join_ended, not_built, observe, probe_entry, record, run_exec_controller, settle_ended,
-    settle_file, spawn_thread, start, start_if_due, stop_exec_controller, tick, Attached, Controller, ProbeEnv, ProbeRun, ACTION_FILE_LOAD,
-    ACTION_FILE_UNLOAD, ACTION_LOAD, ACTION_UNLOAD, EXEC_PROBE_JOIN_POLL_MILLIS, EXEC_PROBE_LOAD_DEADLINE_SECONDS, EXEC_PROBE_RETRY_SECONDS,
-    PRODUCTION_PROBE, RESULT_ABANDONED, RESULT_FAILED, RESULT_LOADED, RESULT_UNLOADED, RESULT_UNLOAD_UNKNOWN,
+    audit_file_loads, end_on_spool_error, file_step, finish, join_ended, named_entry, not_built, observe, probe_entry, record, run_exec_controller,
+    settle_ended, settle_file, spawn_thread, start, start_if_due, stop_exec_controller, tick, Attached, Controller, FileStep, ProbeEnv, ProbeRun,
+    ACTION_FILE_LOAD, ACTION_FILE_STATE, ACTION_FILE_UNLOAD, ACTION_LOAD, ACTION_UNLOAD, EXEC_PROBE_JOIN_POLL_MILLIS,
+    EXEC_PROBE_LOAD_DEADLINE_SECONDS, EXEC_PROBE_RETRY_SECONDS, PRODUCTION_PROBE, RESULT_ABANDONED, RESULT_ATTACHED, RESULT_FAILED, RESULT_LOADED,
+    RESULT_UNLOADED, RESULT_UNLOAD_UNKNOWN,
 };
-use agent_linux::file_events::OwnProcess;
+use agent_linux::file_canary::{spawn_touch, CanaryEnv, CanaryState, CanaryTarget, FILE_CANARY_DRAINS};
+use agent_linux::file_events::{FileDelivery, OwnProcess};
 use agent_linux::model::{ExecProbeSettings, SourceSettings};
 use agent_linux::settings::{open_settings_engine, settings_state};
 use agent_linux::types::{ProbeFn, ProbeJob, ProbeResult, SpoolLock};
@@ -215,6 +218,10 @@ fn environment(probe: ProbeFn) -> ProbeEnv {
     ProbeEnv {
         tenant: "tenant".to_owned(),
         probe,
+        canary: CanaryEnv {
+            target: None,
+            spawn: spawn_touch,
+        },
         spawn: spawn_thread,
         sink: ExecSink {
             spool: base.with_extension("spool"),
@@ -1781,9 +1788,9 @@ fn the_controller_is_silent_once_the_probe_attached_and_an_attached_probe_reads_
     let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
     wait_until(|| states(&env).is_ok_and(|lines| lines.len() == 1))?;
     let later = (1..=DISABLED_TICKS).fold(started, |controller, now| tick(controller, true, now, &env, sink.audit.as_ref()));
-    assert_eq!(states(&env)?, vec![state_of("unconfirmed", None)]);
+    assert_eq!(states(&env)?, vec![state_of("unconfirmed", Some("canary_unavailable"))]);
     let stopping = tick(later, false, DISABLED_TICKS + 1, &env, sink.audit.as_ref());
-    assert_eq!(states(&env)?, vec![state_of("unconfirmed", None)]);
+    assert_eq!(states(&env)?, vec![state_of("unconfirmed", Some("canary_unavailable"))]);
     wait_until(|| finished(&stopping))?;
     Ok(())
 }
@@ -1843,5 +1850,183 @@ fn a_refused_status_stays_pending_and_a_failing_or_unstampable_one_is_not_rememb
         ..env.clone()
     };
     assert!(tick(Controller::default(), false, 0, &broken, sink.audit.as_ref()).status.is_none());
+    Ok(())
+}
+
+
+fn spawn_exited_true(_path: &Path) -> io::Result<std::process::Child> {
+    let mut child = std::process::Command::new("/usr/bin/true").spawn()?;
+    child.wait()?;
+    Ok(child)
+}
+
+
+fn canary_environment(probe: ProbeFn, directory: &Path) -> ProbeEnv {
+    ProbeEnv {
+        canary: CanaryEnv {
+            target: Some(CanaryTarget {
+                path: directory.join("file-probe-canary"),
+                inode: FILE_INODE,
+            }),
+            spawn: spawn_exited_true,
+        },
+        ..fresh_environment(probe, directory)
+    }
+}
+
+
+fn file_poll_of(records: Vec<FileRecord>) -> Vec<ProbeDrain> {
+    let drained = Drained {
+        records,
+        report: DrainReport {
+            delivered: 0,
+            refused: 0,
+            first_refused_len: None,
+            limited: 0,
+            kernel_dropped: KernelDropped::Counted(0),
+            recursion_misses: RecursionMisses::Unsupported,
+            more_pending: false,
+        },
+    };
+    vec![ProbeDrain {
+        name: "file",
+        drained: ProbeDrained::File(drained),
+        own_skipped: None,
+    }]
+}
+
+
+const QUIET_DRAINS: u32 = FILE_CANARY_DRAINS + 2;
+
+
+fn probe_quiet_file_drains(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    _own_tgid: u32,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    attached(&[], true);
+    (0..QUIET_DRAINS).for_each(|_| deliver(file_poll_of(Vec::new())));
+    spin_until_stop(stop);
+    Ok(1)
+}
+
+
+#[test]
+fn the_canary_record_is_counted_never_written() -> TestResult {
+    let _log = scoped_logging();
+    let directory = tempdir()?;
+    let env = canary_environment(probe_file_records, directory.path());
+    let (state_sender, _states) = channel();
+    let (failure_sender, _failures) = channel();
+    let stop = AtomicBool::new(false);
+    let step = FileStep {
+        env: &env,
+        stop: &stop,
+        failures: &failure_sender,
+        states: &state_sender,
+    };
+    let report = Attached {
+        unavailable: Vec::new(),
+        create_unseen: true,
+    };
+    let mut thread = ThreadDelivery {
+        sink: env.sink.clone(),
+        state: Delivery::default(),
+        file_state: FileDelivery::default(),
+        canary: CanaryState::default(),
+    };
+    file_step(&step, &mut thread, &report, &file_poll_of(Vec::new()));
+    let pid = thread.canary.round.as_ref().ok_or("no round")?.child.child.id();
+    let canary = FileRecord {
+        pid,
+        inode: FILE_INODE,
+        ..file_record()
+    };
+    file_step(&step, &mut thread, &report, &file_poll_of(vec![canary, file_record()]));
+    assert_eq!(thread.file_state.losses.canary, 1);
+    let text = fs::read_to_string(&env.sink.spool)?;
+    let files = text.lines().filter(|line| line.contains("\"ostyr.file\"")).count();
+    assert_eq!(files, 1, "{text}");
+    Ok(())
+}
+
+
+#[test]
+fn a_verdict_reaches_the_status_and_is_audited_once() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let directory = tempdir()?;
+    let env = canary_environment(probe_quiet_file_drains, directory.path());
+    let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
+    wait_until(|| states(&env).is_ok_and(|rows| rows.contains(&state_of("stalled", Some("canary_unseen")))))?;
+    let later = tick(started, true, 1, &env, sink.audit.as_ref());
+    let stopping = tick(later, false, DISABLED_TICKS, &env, sink.audit.as_ref());
+    wait_until(|| finished(&stopping))?;
+    tick(stopping, false, THIRD_TICK, &env, sink.audit.as_ref());
+    let text = audited(&sink)?;
+    let lines: Vec<&str> = text.lines().filter(|line| line.contains(ACTION_FILE_STATE)).collect();
+    assert_eq!(lines.len(), 1, "{text}");
+    assert!(
+        lines.iter().all(|line| line.contains("stalled") && line.contains("canary_unseen")),
+        "{lines:?}"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn an_attached_state_audits_as_a_success_and_a_stalled_one_as_a_failure() -> TestResult {
+    let entry = |result| named_entry("tenant", "file", ACTION_FILE_STATE, result, None, None).outcome;
+    assert_eq!(entry(RESULT_ATTACHED), Outcome::Success);
+    assert_eq!(entry("stalled"), Outcome::Failure);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_error_sent_by_a_probe_stuck_past_the_join_deadline_still_ends_the_agent() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let env = environment(probe_attached_only);
+    let (sender, failures) = channel();
+    sender.send(io::Error::other("spool"))?;
+    let (release, wait_release) = channel::<()>();
+    let handle = std::thread::spawn(move || -> ProbeResult {
+        wait_release.recv().map_err(|_| LoadError::NotBuilt)?;
+        Ok(1)
+    });
+    let run = start(&env, 0)?;
+    let held = ProbeRun { handle, failures, ..run };
+    let controller = Controller {
+        run: Some(held),
+        ..Controller::default()
+    };
+    let joined = join_ended(controller, &env, sink.audit.as_ref(), &immediate_pause).await;
+    release.send(())?;
+    assert!(joined.spool_error.is_some());
+    Ok(())
+}
+
+
+#[test]
+fn a_file_only_probe_with_a_failing_spool_ends_the_thread_and_reaches_the_controller() -> TestResult {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let directory = tempdir()?;
+    let blocked = make_directory(&directory.path().join("blocked"))?;
+    let base = fresh_environment(probe_file_records, directory.path());
+    let env = ProbeEnv {
+        sink: ExecSink {
+            spool: blocked,
+            ..base.sink.clone()
+        },
+        ..base.clone()
+    };
+    let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
+    wait_until(|| finished(&started))?;
+    let ended = tick(started, true, 1, &env, sink.audit.as_ref());
+    assert!(ended.spool_error.is_some());
     Ok(())
 }

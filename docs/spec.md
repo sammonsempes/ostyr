@@ -1,4 +1,4 @@
-# Specification: Ostyr, a self-hosted IT platform for monitoring, device management and security
+# Specification: Ostyr, one self-hosted platform to monitor, manage and secure your IT
 
 ## 1. Vision and positioning
 
@@ -29,7 +29,7 @@ Ostyr is an IT platform that you host yourself. From one installation and one in
 - **Operational from installation, without bloat.** Detection rules, threat intel, protection policies, FIM and honeytokens are active by default. A single module installs with one command in under 10 minutes; the "all-in-one" profile in under 30 minutes. Heavy components (NATS JetStream, ClickHouse cluster, local AI) are only required when volume or usage justifies them.
 - **Blocking never depends on AI.** Local detection and blocking are deterministic. If the AI, the server or the network is unreachable, the agent keeps protecting with its cached policies.
 - **AI is strongly recommended, not blocking.** An AI provider (external API or local model) is offered during installation. Without AI, the platform starts in an explicit **degraded mode**: permanent banner in the interface, manual triage, no automatic tuning. A local model must pass a qualification test before it is enabled (section 8).
-- **The human stays in control by default.** The default tuning mode is "human approval". Switching to autonomous mode is an explicit, reversible and logged decision.
+- **The human stays in control.** Every change the AI proposes is a proposal that a human approves; there is no autonomous mode.
 - **Limited blast radius.** Every automatic action is bounded by circuit breakers (number of actions per hour, critical assets excluded, simulation available).
 - **Build on proven components.** The agent is an orchestrator: it installs, configures, updates and monitors recognised sensors rather than reimplementing everything.
 - **Measurable performance.** Resource budgets are quantified (section 3) and checked continuously on every endpoint.
@@ -75,8 +75,6 @@ The values below are initial targets for v1, to be confirmed by benchmarks befor
 | Metric threshold crossing → alert delay | < 60 s at the 95th percentile | End-to-end timestamps |
 | Alert → first on-call notification delay | < 30 s at the 95th percentile | End-to-end timestamps |
 | Full rebuild from Git | Identical, with no manual action apart from secrets | Weekly rebuild test |
-
-**Sizing.** The documentation provides a storage calculator (endpoints × daily volume × retention × replication factor) and reference hardware profiles.
 
 ## 4. Deployment profiles and backend architecture
 
@@ -353,10 +351,10 @@ Preventive blocking only exists for local mechanisms. A central detection trigge
 - **Rules.** Sigma for central detection (including Sigma correlation rules), ASR and App Control rules on Windows, Tetragon TracingPolicies on Linux, YARA for files and memory.
 - **Multi-source correlation and sequences.** Example: a phishing email, then a child process of Outlook, then a connection to a malicious IP, within a 30-minute window for the same user.
 - **Entity graph.** Links between users, hosts, IPs, domains, files and containers, for investigation and correlation.
-- **UEBA.** Behavioural baseline per user and per machine: unusual hours, abnormal volumes, first login to a machine. Learning period of at least 30 days, without alerts, before activation.
 - **Threat intel.** Native, stored in ClickHouse: bulk feed connectors (STIX/TAXII 2.1, abuse.ch, CSV and JSON lists, CrowdSec blocklist, MISP-format feeds read as files), an IOC table with TTL expiry and scoring, ClickHouse dictionaries for ingest-time enrichment (`ip_trie` for IPs and CIDRs), scheduled SQL for retro-matching, and STIX/TAXII export for sharing. MISP and OpenCTI are optional connectors only. Free Defender does not handle custom IOCs; they are therefore enforced through App Control (hashes), the firewall and nftables (IPs), and the filtering DNS if the optional module is active.
-- **IOCs in App Control.** To avoid bloating the policies, hashes are grouped in a single supplemental deny policy, regenerated at most once per hour, with a size cap. Only recent, high-score IOCs go into it; the others stay in detection.
+- **IOCs in App Control.** To avoid bloating the policies, hashes are grouped in a single supplemental deny policy with a size cap. Only recent, high-score IOCs go into it; the others stay in detection.
 - **MITRE ATT&CK coverage.** Map of detected, blocked and uncovered techniques, per system and per source.
+- **UEBA (simple form).** Per-user and per-host baselines of login hours, hosts used, countries and volumes, with an alert on deviation; no heavy machine learning. Not yet built.
 - **Blind spot detection.** A silent agent or sensor, a log source that stops reporting or an abnormal drop in volume raises an alert.
 - **Vulnerabilities.** The osquery inventory is correlated with CVEs, the EPSS score and the CISA KEV catalogue to prioritise by real exposure.
 
@@ -391,17 +389,13 @@ Preventive blocking only exists for local mechanisms. A central detection trigge
 
 **Active Directory and Entra ID audit.**
 
-Posture says how the directory is configured; audit says who changed it, when and how.
+Posture says how the directory is configured; the audit trail says who changed it and when. Domain controller security events (logons, account creation and deletion, lockouts, Kerberos tickets: 4624, 4625, 4634, 4647, 4648, 4672, 4720, 4726, 4740, 4768, 4769, 4771, 4776) are normalised to ECS and feed detection and the risk score. The following parts of the audit are not yet built:
 
-- **Audit policy deployed as code**: the agent installed on domain controllers applies the advanced audit policy and the required SACLs (directory service changes, account and group management, Kerberos, logons), then checks that they stay active.
-- **Collection** of domain controller events: account creation, change, enabling, disabling and deletion (4720, 4722, 4725, 4726, 4738), password resets (4724), group additions and removals (4728, 4732, 4756 and their counterparts), object changes (5136, 5137, 5141), replication operations (4662), Kerberos (4768, 4769, 4771), lockouts (4740). For Entra ID, audit and sign-in logs through the Microsoft Graph API.
-- **Before and after values**: every change is recorded with the old and new value of the attribute, including when the Windows event does not contain them, thanks to regular directory snapshots and replication metadata.
-- **GPO tracking**: change, creation, linking and deletion, with the content diff (settings and SYSVOL files) between two versions.
-- **Alerts on sensitive changes**: addition to a privileged group, AdminSDHolder change, GPO linked to the domain controllers OU, new trust relationship, SID History addition, delegation change, registration of a rogue domain controller (DCShadow), change made outside usual hours or by an unusual account.
-- **Lockout source search**: for a locked account, identification of the machine and the process sending the wrong passwords.
-- **Reports**: complete history of an account, a group or a GPO, changes per administrator, password resets, inactive accounts, members of privileged groups at a given date.
-- **Attribute rollback**: a change can be undone by restoring the previous value (group membership, account attribute), with dual approval and logging. Deleted objects go through the Active Directory recycle bin when it is enabled.
-- The results feed detection, the risk score, attack paths and GRC (traceability of privileged access).
+- **Audit policy and SACLs**: the agent installed on domain controllers deploys the advanced audit policy and the required SACLs, then checks that they stay active.
+- **GPO change tracking** with before and after values (settings and SYSVOL files); no GPO rollback.
+- **Alerts on sensitive changes**: DCShadow (rogue domain controller registration), AdminSDHolder changes and SID History additions.
+- **Lockout source**: for a locked account, the machine and process sending the wrong passwords.
+- **Entra ID**: a connector that imports its audit and sign-in logs; the platform takes no action in Entra for this audit.
 
 **External attack surface (EASM).**
 
@@ -419,9 +413,8 @@ Posture says how the directory is configured; audit says who changed it, when an
 
 ### Applied intelligence
 
-- **Retroactive IOC matching.** Every new IOC (hash, IP, domain, URL) is automatically searched for across the whole retained history, up to 12 months. A domain declared malicious today thus reveals every device that contacted it before.
-- **Emerging threat sheets.** For each tracked campaign (ransomware, exploited vulnerability, actor), a sheet shows: IOC matches in the history, detection rules present or missing, vulnerable or misconfigured assets involved, and recommended actions. Coverage is checked by the detection tests.
-- **Grouping by campaign or actor.** Alerts linked to the same campaign, malware or actor (according to the threat intel associations) are merged into a single incident, more reliable than the alerts taken in isolation.
+- **Retroactive IOC matching.** A scheduled run (every 60 seconds to 24 hours) searches the events of a recent window, at most 7 days, for the stored IOCs and raises one alert per matching group. In addition, a new IOC is retro-hunted over at most 90 days of history (not yet built); a client that keeps events longer may hunt them manually.
+- **Emerging threat sheets.** When a CVE enters the CISA KEV catalogue, a sheet is generated automatically, naming the tenant's affected devices and the fix, with an AI summary when AI is enabled. Not yet built.
 
 ### Enrichment: at ingestion or at alert time
 
@@ -429,7 +422,7 @@ When enrichment happens is chosen per source and per field type, in the declarat
 
 |  | At ingestion (every log) | At alert time |
 | --- | --- | --- |
-| **Usable sources** | Only threat intel **stored in the platform**: STIX/TAXII, abuse.ch, CrowdSec blocklist and other feeds synchronised in bulk into ClickHouse, internal lists, CMDB, geolocation and ASN in a local database | Local database, plus external analysers queried on demand (VirusTotal, AbuseIPDB, Shodan…) |
+| **Usable sources** | Only threat intel **stored in the platform**: STIX/TAXII, abuse.ch, CrowdSec blocklist and other feeds synchronised in bulk into ClickHouse, internal lists, CMDB, geolocation and ASN in a local database | Local database, plus external analysers queried on demand |
 | **Network calls** | None: matching is done in memory, in the pipeline | API calls one at a time, with cache, quotas and TLP and PAP rules |
 | **What you gain** | Every event carries its matches (ECS `threat.*` fields): you can search, filter and hunt on threat intel across the whole history | Rich, up-to-date enrichment, at no cost on log volume |
 | **Limit** | Enrichment reflects the IOC state at ingestion time; IOCs that arrive later are covered by retroactive matching | Logs that do not trigger an alert are not enriched |
@@ -440,7 +433,7 @@ When enrichment happens is chosen per source and per field type, in the declarat
 
 ### Continuous testing
 
-Atomic Red Team automatically checks that detections work, in particular after every tuning. Tests run on **dedicated test endpoints**, representative of each role, and never on production machines. Only tests marked harmless may be allowed in production, by explicit decision. A tuning that makes a test fail is rolled back automatically.
+Atomic Red Team checks that detections work. Tests run from the lab's attacker image against **dedicated test endpoints**, and never on production machines. Every tuning change (exclusion, threshold, rule) is replayed against a recorded attack corpus before it applies, and is refused, with the lost detections listed, when a detection disappears (not yet built). There is no live replay on the estate and no automatic rollback.
 
 ## 8. Role of AI and guardrails
 
@@ -449,11 +442,11 @@ The AI investigates, explains and proposes; it only acts through bounded tools, 
 ### At agent onboarding
 
 - The AI analyses the endpoint through osquery: services, installed software, probable role (domain controller, SQL server, developer workstation, Kubernetes host…), presence of a third-party antivirus, backup and indexing tools.
-- It starts from **deterministic reference configurations** per role (for example sysmon-modular for Sysmon) and proposes adjustments:
+- It starts from **deterministic reference configurations** per role and proposes adjustments:
   - **Windows:** Sysmon configuration, Defender exclusions, ASR rule mode (audit or block);
   - **Linux:** Tetragon TracingPolicies, YARA-X scan scope (for example `/tmp`, `/home`, `/var/www`, downloads), exclusions;
   - **Both:** FIM exclusions.
-- ASR rules start in **audit mode for 14 days**, then switch to block mode rule by rule if no recurring false positive is observed.
+- ASR rules start in audit mode and switch to block mode rule by rule.
 
 ### For each alert
 
@@ -487,7 +480,7 @@ Every tuning goes through a deterministic, versioned and tested validator, which
 
 ### Operating mode
 
-Three modes can be configured, per change type and per endpoint group: **suggestion only**, **human approval** (default) or **autonomous**. Switching to autonomous requires having approved at least 50 suggestions with a 95 % acceptance rate on the scope concerned.
+Every change is a proposal that a human approves. The AI never applies a change itself, and there is no autonomous mode.
 
 ### Resistance to manipulation
 
@@ -496,18 +489,16 @@ An attacker may try to influence the AI, for example by slipping text into a com
 - Telemetry data is passed as tagged data and never as instructions.
 - The AI only calls read-only tools during the investigation; all writes go through the validator.
 - The exclusion rules above prevent a behaviour repeated on a single compromised machine from becoming an exclusion.
-- A random sample of **5 % of "benign" and "false positive" verdicts** is submitted to human review every week.
-- Every exclusion created is reviewed automatically if a critical alert later occurs on the same scope.
 
 ### Quality and cost
 
 - **Evaluation set.** A corpus of labelled alerts (malicious and benign) ships with the platform. Any model, external or local, must reach a minimum threshold (for example 90 % recall on malicious alerts) before activation, and the test is replayed at every model change.
-- **Tracking.** Agreement rate with analysts, rate of verdicts later contradicted, investigation time.
-- **Budget.** Cap on calls and cost per day, with an alert at 80 % and a switch to degraded mode beyond it, with no impact on blocking.
+- **Budget.** Cap on calls and cost per day, with an alert at 80 % and no further call once it is spent, with no impact on blocking.
+- **Re-review.** An alert the AI judged benign is re-reviewed automatically when a related critical alert follows (same host or account). There is no weekly sample and no accuracy tracking. Not yet built.
 
 ### Analyst and integration assistance
 
-These three functions always produce a visible and verifiable result (query, parser, rule) before any execution or installation.
+These functions always produce a visible and verifiable result (query, parser, rule) before any execution or installation.
 
 **Natural language hunting.**
 
@@ -515,16 +506,15 @@ These three functions always produce a visible and verifiable result (query, par
 - Read-only queries, with bounded time range and cost, with an explanation of the logic.
 - A fruitful hunt can be saved or converted into a Sigma rule, which then goes through the validator and the detection tests.
 
-**Assisted import of log sources.**
+**Assisted import of log sources** (not yet built).
 
-- The user provides a log sample from an unsupported source; the AI proposes a parser (a `siem-ingest` rule) and the mapping to ECS.
-- The parser is validated deterministically on the sample (parse rate, mandatory fields), reviewed by a human, then versioned like any configuration.
+- The AI proposes a parser file and its tests from sample lines of an unsupported source.
+- A human reviews it, applies it in Git and enables it with `xdrctl apply`.
 
-**Rule migration from other SIEMs.**
+**Rule migration** (not yet built).
 
-- Import of Splunk (SPL), Microsoft Sentinel (KQL), Elastic (EQL, ES|QL), QRadar (AQL) and Wazuh rules.
-- Each rule is first matched against existing Sigma rules (SigmaHQ); failing that, it is translated into Sigma, with automatic correction on syntax errors (three attempts at most).
-- Status per rule: translated, partial (blockers explained: missing field or source) or not translatable. Installation only after human approval and passing the detection tests.
+- Sigma rules are imported deterministically.
+- Rules in other formats (SPL, KQL and the like) are converted by the AI as a reviewed proposal, with a test on the lab corpus.
 
 ### Automatic threat hunting
 
@@ -532,7 +522,7 @@ Proactive hunting that runs on its own, on top of the analyst-driven natural lan
 
 - **Hunt packs as code.** Versioned files (query in ClickHouse SQL or osquery SQL, ATT&CK technique, hypothesis, schedule, time window, cost bound, expected baseline), kept in the Git repository like rules, with tests on the lab corpus.
 - **Scheduled runs.** Each pack runs on its schedule across the history in ClickHouse and live on endpoints through osquery, read-only, with bounded time range and cost.
-- **Intel-triggered runs.** A new IOC, a CVE marked KEV or a new threat report triggers retro-hunts over the history, reusing the threat intelligence retro-matching.
+- **Intel-triggered runs.** A new IOC, a CVE marked KEV or a new threat report triggers retro-hunts over at most 90 days of history, reusing the threat intelligence retro-matching.
 - **Statistical hunts.** Baselines per entity and stack counting (rare process, rare parent-child pair, rare destination, first-seen binary, new persistence entry, beaconing regularity) surface the rare and the new, not only known indicators.
 - **AI hypotheses.** The AI module proposes new hypotheses from recent alerts, intelligence and coverage gaps (ATT&CK techniques without detection), always as a displayed, editable query bound by the same read-only and cost limits; never an action.
 - **Findings.** Grouped per entity, scored into the risk score, and opened as a low-priority case or attached to an existing one; a fruitful hunt is proposed as a Sigma rule that goes through the policy validator and the detection tests.
@@ -596,7 +586,7 @@ Proactive hunting that runs on its own, on top of the analyst-driven natural lan
 When Active Directory, email or instant messaging are compromised, the team can no longer coordinate through the usual channels, which the attacker may be reading. Crisis mode provides an independent channel.
 
 - **Activation** manually, or proposed automatically on a critical incident affecting the directory, email or backups.
-- **Separate identities**: members of the crisis cell log in through Zitadel with dedicated accounts (WebAuthn mandatory), never local accounts, held in an administration organisation separate from the organisation's users and independent of its directory.
+- **Separate identities**: members of the crisis cell log in through Zitadel with dedicated accounts (WebAuthn mandatory), never local accounts, in the tenant's own organisation with a dedicated role.
 - **Crisis room per incident**: encrypted messaging, timestamped decision log, list of actions with owner and due date, shared documents (response plan, contacts, evidence).
 - **Out-of-band notifications**: SMS, calls through the on-call service, or an independent mobile messaging app (Signal, Matrix), never through the organisation's messaging.
 - **Crisis directory**: contacts for management, the DPO, the cyber insurer, the authorities (ANSSI, CNIL, law enforcement) and incident response providers, kept up to date and accessible offline.
@@ -691,12 +681,12 @@ Git is the source of truth for the whole platform. The interface, the CLI and th
 
 | Layer | What is provided |
 | --- | --- |
-| Deployment | Helm charts, Docker Compose, deb, rpm and msi packages, Ansible roles, OpenTofu and Terraform modules for AWS, Azure, GCP, OVHcloud, Scaleway and Proxmox |
-| Platform configuration | OpenTofu and Terraform modules that render the same files, and declarative YAML files: modules, connectors, roles, tenants, retention, circuit breakers, every other module setting (hot-reloaded, see below) |
+| Deployment | Docker Compose, Helm charts, deb, rpm and msi packages and Ansible roles; there are no OpenTofu or Terraform modules |
+| Platform configuration | Declarative YAML files: modules, connectors, roles, tenants, retention, circuit breakers, every other module setting (hot-reloaded, see below) |
 | Security content | Sigma and YARA rules, ASR, App Control, TracingPolicies, exclusions, SCA policies, honeytokens, playbooks, parsers, forensic artefacts, GRC frameworks |
 | Agents | Policies per endpoint group, selected by tags, with no manual configuration on the endpoint |
 
-- **Plan, then apply.** `xdrctl plan` shows the gap between the repository and the real state, `xdrctl apply` applies it; the OpenTofu module renders the same files for the same cycle. The apply is a live reload, never a restart (see "Live reconfiguration").
+- **Plan, then apply.** `xdrctl plan` shows the gap between the repository and the real state, `xdrctl apply` applies it. The apply is a live reload, never a restart (see "Live reconfiguration").
 - **Validation in continuous integration.** Schemas, Sigma lint, policy validator (section 8), playbook simulation, detection tests on the test endpoints. A merge request that breaks a test cannot be merged.
 - **Drift detection.** Any gap between the real state, including on endpoints, and the repository is reported, then corrected automatically if the policy says so. A Defender exclusion added by hand on a workstation is thus detected and removed.
 - **Secrets.** Never in clear in Git: files encrypted with SOPS by default, or a `vault://` reference to a customer's own Vault-API secret store (HashiCorp Vault or an OpenBao the customer runs; Ostyr deploys neither).
@@ -729,17 +719,18 @@ A platform that can run commands on every endpoint is a prime target: compromisi
 | Theft of an administrator account | Mandatory MFA (TOTP or WebAuthn), SSO, short sessions, alert on unusual login |
 | Abuse of the remote shell or of actions | Dedicated role, dual approval on critical assets, full recording, quotas |
 | Compromised server driving the agents | Commands signed by an offline key or an HSM for sensitive actions; the agent refuses any unsigned or replayed command |
-| Booby-trapped update (supply chain) | Reproducible builds, Sigstore signing, published SBOM, verification by the agent before installation, deployment rings |
+| Booby-trapped update (supply chain) | Releases signed with the project's own key, verified by the agent before installing, a published SBOM and deployment rings; no Sigstore and no reproducible builds (not yet built) |
 | Theft of connector secrets | Secrets in SOPS files or the customer vault, encryption at rest, minimal rights per connector, rotation |
-| Leak between tenants (MSSP) | Indexes, encryption keys and roles separated per tenant, automated isolation tests |
+| Leak between tenants (MSSP) | Every query and every store is scoped by tenant, with a tenant name grammar checked by the shared PostgreSQL layer |
 | Manipulation of the AI | Guardrails of section 8 |
-| Exposed data | TLS encryption everywhere, encryption at rest of ClickHouse and backups |
+| Exposed data | TLS everywhere, mutual TLS on the agent channel; backups encrypted (restic or age) with an operator-held key; server data at rest through full-disk encryption (LUKS), required and checked by the installer; no per-tenant keys (not yet built, apart from the planned agent spool encryption) |
 | Tampering with the audit trail | Append-only audit log, hash-chained, exportable to a third-party SIEM |
-| Misuse of the RMM | Only signed scripts from Git, dual approval of mass executions, recorded sessions, user consent for remote control |
+| Misuse of the RMM | Only signed scripts from Git, dual approval of mass executions, recorded shell sessions, audited remote desktop sessions, user consent for remote control |
 
 **Hardening.** Minimal container images, running without root, administration interfaces not exposed to the Internet by default.
 
-**Process.** Vulnerability disclosure policy, bug bounty programme from the first public v1, external security audit before version 1.0 and at every major version.
+**Security process.** A vulnerability disclosure policy (`SECURITY.md`, contact, response time, coordinated disclosure), not yet published. There is no bug bounty and no external audit.
+
 
 ### Code quality
 
@@ -758,7 +749,7 @@ The Rust code follows the project coding rules, written in English like all the 
 | **Hunting** | ClickHouse SQL queries (optional experimental KQL dialect), live osquery, entity graph, per-entity timeline, natural language hunting, automatic hunt packs |
 | **Alerts** | Alert queue sorted by risk score, AI investigation, verdict and confidence, cases and case templates, observables and analysers, response actions, ransomware recovery, forensic hunts, reported phishing, out-of-band crisis room, reports |
 | **Rules** | Sigma, YARA, Sysmon, ASR, App Control, TracingPolicies, FIM, exclusions (with expiry), MITRE coverage, continuous testing, migration from other SIEMs, history |
-| **AI review** | Pending suggestions, sample of verdicts to review, quality statistics, validator refusals |
+| **AI review** | Pending suggestions, benign verdicts re-reviewed, validator refusals |
 | **Endpoints** | Inventory, discovered unmanaged devices, state of agents and sensors, blocking capabilities, configuration (SCA), adaptive hardening, patches, encryption, browser extensions, devices, restore snapshots, containers, vulnerabilities, honeytokens and honeypots, hardened protection mode, policies, actions |
 | **RMM** | Scripts and executions, patches and rings, software catalogue, desired state of devices, remote shell, remote desktop and recorded shell sessions |
 | **Monitoring** | Metrics and dashboards, alert rules and forecasts, synthetic checks, traces and profiles, application health, service map |
@@ -766,9 +757,9 @@ The Rust code follows the project coding rules, written in English like all the 
 | **Status page** | Public status page configuration, SLA and SLO reports |
 | **Infrastructure** | Site collectors, network devices, hardware health, containers, Kubernetes and virtualisation, discovery |
 | **CMDB** | Assets and relationships, business services, life cycle, licences, change history, synchronisation state |
-| **Exposure** | Risk score per entity, critical assets, attack paths, choke points, recommendations ranked by number of paths closed, AD and Entra ID posture and audit (change history, GPOs, rollback), leaked credentials, external attack surface, cloud and Kubernetes posture, backups |
+| **Exposure** | Risk score per entity, critical assets, attack paths, choke points, recommendations ranked by number of paths closed, AD and Entra ID posture and audit (change history, GPOs), leaked credentials, external attack surface, cloud and Kubernetes posture, backups |
 | **Connectors** | Detection sources and action connectors, requested rights, health state, assisted import of new sources, connector generation from OpenAPI |
-| **Threat intel** | Feeds, IOCs, scoring, expiry, retroactive matches, emerging threat sheets, campaigns and actors |
+| **Threat intel** | Feeds, IOCs, scoring, expiry, retroactive matches, emerging threat sheets |
 | **Automation** | YAML playbooks, simulation, circuit breakers, execution history, pending approvals |
 | **GRC** | Frameworks, automatically evaluated controls, evidence, risk register, action plans, scheduled automatic reports |
 | **Optional modules** | DNS, DHCP, WAF and reverse proxy, NDR (packet capture, network files), RMM, CMDB, always visible; those that are not configured appear in a distinct colour |
@@ -971,8 +962,8 @@ The platform ships an identity provider based on **Zitadel** (AGPL licence, writ
 
 ### Security and availability
 
-- **Separate administration space**: platform administrators are in a realm distinct from that of the organisation's users, with WebAuthn mandatory.
-- **No local accounts.** Zitadel handles every platform login, break-glass and crisis accounts included; those accounts live in the administration organisation, with WebAuthn, and every use is audited.
+- **No separate administration organisation.** Platform administrators are accounts of the tenant's own organisation with a dedicated role, WebAuthn mandatory.
+- **No local accounts.** Zitadel handles every platform login, break-glass and crisis accounts included; those accounts live in the tenant's own organisation with a dedicated role, with WebAuthn, and every use is audited.
 - **Zitadel unreachable.** Platform sessions do not outlive it: the platform checks each session against Zitadel at a bounded interval and on every privileged request. If Zitadel is down or the session has ended there, the platform session ends, the next request is refused (401) and the event is audited.
 - **Headless.** Zitadel's console and login pages are never exposed; Ostyr's login page drives it through its session API, and administration goes through its API from `xdrctl`.
 - Token **signing keys** stored in the secrets vault (section 12), with automatic rotation.
@@ -1015,7 +1006,7 @@ Licences to be checked at every release; state known at the time of writing:
 | YARA-X, Unbound, OpenCanary, ipmitool | BSD | No particular constraint |
 | lldpd | ISC | No particular constraint |
 | Atomic Red Team, CrowdSec, Ollama, ProjectDiscovery tools (subfinder, naabu, httpx, nuclei), gitleaks, winget | MIT | No particular constraint |
-| Kea, OpenTofu | MPL 2.0 | Changes to the files concerned must be published |
+| Kea | MPL 2.0 | Changes to the files concerned must be published |
 | Suricata | GPLv2 | Run as a separate process, not linked to the platform code |
 | USBGuard, smartmontools, NUT | GPLv2 or later (NUT Python scripts GPLv3 or later) | Run as separate processes, not linked to the platform code |
 | Zitadel, RustDesk (`hbbs`, `hbbr` and the project build of the endpoint service), Garage | AGPL-3.0 | Separate processes; the RustDesk project build publishes its sources |
@@ -1043,15 +1034,15 @@ Licences to be checked at every release; state known at the time of writing:
 ### Linux
 
 - **Blocking depends on the kernel.** Tetragon's SIGKILL works on most recent kernels. System call override requires `CONFIG_BPF_KPROBE_OVERRIDE`. BPF-LSM requires kernel 5.7 or later with `lsm=bpf` at boot, which is not the default on several distributions. The agent chooses the best available mode (section 5).
-- **Older kernels.** Below 5.4, the reduced mode (partial eBPF, reactive blocking) is clearly reported. No non-eBPF sensor is used on Linux.
+- **Older kernels.** From 4.18 to 5.3, or on 5.4 and later with no enforcement path, the agent runs in reduced mode (partial eBPF, reactive blocking); below 4.18 or without BTF it is degraded. The mode is reported at every start. No non-eBPF sensor is used on Linux.
 - **On-access YARA-X scanning is resource-hungry.** It is limited to the sensitive directories defined by the machine's role, and its consumption is monitored.
-- **Immutable containers and Kubernetes nodes.** On distributions without a classic package manager (Talos, Bottlerocket, Flatcar), the agent is deployed as a DaemonSet and FIM relies on the reference image.
 
 ### General
 
 - **Honeytokens must not get in anyone's way.** They must disrupt neither users nor legitimate tools (backup, indexing, third-party antivirus). These tools are identified at onboarding and their access to the decoys is filtered by signed process.
 - **Volume can explode.** FIM and telemetry generate a huge number of events; agent-side filtering and aggregation are mandatory and the volume budget per endpoint is monitored.
-- **Clock.** Correlation assumes synchronised clocks; the agent measures the drift relative to the server and corrects timestamps when needed.
+- **Clock.** Correlation assumes synchronised clocks; signed commands tolerate a clock skew of 30 seconds. The agent measures its skew against the server at each connection, keeps on each event the original and a corrected timestamp plus the skew, and alerts over a threshold; it never sets the system clock (not yet built).
+- **Kubernetes and immutable systems.** The Linux agent runs as a privileged DaemonSet deployed through Helm, tested on k3s (not yet built). Immutable operating systems (Talos, Bottlerocket, Flatcar) are expected to work when the kernel exposes BTF, without a support guarantee.
 
 ## 19. Out of scope and open questions
 
@@ -1240,12 +1231,12 @@ These functions belong to the RMM module. They are the highest-risk part of the 
 
 - **What it does.** Full screen, keyboard and mouse control of Windows and Linux devices, started from the interface.
 - **Components.** The RustDesk engine as a separate process, run in a project build with direct IP access disabled, no listening port, no hole punching and relay-only through `hbbr`; `hbbs` and `hbbr` run headless. The viewer is the RustDesk client: the interface issues a signed single-use token and a deep link that opens it, and Ostyr has no canvas viewer of its own.
-- **State.** `hbbs` keeps a small peer database; it is the only extra state and is covered by backup. Session metadata in PostgreSQL, recordings in Garage, policy in Git.
+- **State.** `hbbs` keeps a small peer database; it is the only extra state and is covered by backup. Session metadata in PostgreSQL, policy in Git.
 - **Requirements.**
   - The endpoint service makes only outbound connections to `hbbr`; a test scans the device for listening sockets during a session and finds none.
   - The relay accepts only sessions authorised by a short-lived token signed by the platform; a peer identifier alone gives no access.
   - The project build shows a session indicator and, on workstations, asks the user's consent; consent and indicator cannot be disabled by the viewer.
-  - Session opening follows the rules of remote shell: role, MFA, dual approval on critical assets, ticket link, and every opening, approval and end is audited. The session is encrypted end to end through the relay, so the platform does not record it.
+  - Session opening follows the rules of remote shell: role, MFA, dual approval on critical assets, ticket link, and every opening, approval and end is audited. Every session is audited (who, which device, when, how long, consent) and never recorded: the session is encrypted end to end through the relay.
   - Unapproved third-party remote tools are detected and can be blocked (section 14).
 
 ## 22. Infrastructure and network

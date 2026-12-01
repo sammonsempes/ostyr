@@ -1,9 +1,10 @@
 use crate::error::SourceError;
 use crate::exec_events::STATUS_INTERVAL_SECONDS;
 use crate::exec_events::{deliver_or_stop, exec_drain, Delivery, ExecSink, ThreadDelivery};
+use crate::file_canary::{canary_drain, publish_transition, CanaryEnv, CanaryState};
 use crate::file_events::{
-    add_own_kernel, deliver_file_or_stop, empty_file_drain, file_drain, file_own_skipped, kernel_own_tgid, write_health_status, FileDelivery,
-    FileHealth, FileState,
+    add_own_kernel, deliver_file_or_stop, empty_file_drain, file_drain, file_own_skipped, kernel_own_tgid, state_name, write_health_status,
+    FileDelivery, FileHealth, FileLosses, FileState,
 };
 use crate::types::{ProbeFn, ProbeJob, ProbeResult, SharedExecProbe, SpawnFn};
 use agent_channel::types::PauseFn;
@@ -11,11 +12,11 @@ use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::types::SharedAuditFn;
 use ebpf_probes::drain::ProbeDrain;
 use ebpf_probes::error::{load_error_name, FileProbeUnavailable, LoadError};
-use ebpf_probes::shape::{RecordKind, PROBE_TABLE};
+use ebpf_probes::shape::{RecordKind, FILE_PROBE, PROBE_TABLE};
 use std::collections::BTreeMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -64,6 +65,9 @@ pub const AUDIT_TARGET: &str = "sched_process_exec";
 pub const RESULT_LOADED: &str = "loaded";
 
 
+pub const RESULT_ATTACHED: &str = "attached";
+
+
 pub const RESULT_FAILED: &str = "failed";
 
 
@@ -89,6 +93,9 @@ pub const CAUSE_SPAWN: &str = "Spawn";
 
 
 pub const CAUSE_DEADLINE: &str = "LoadDeadline";
+
+
+pub const ACTION_FILE_STATE: &str = "file_probe.state";
 
 
 pub const THREAD_NAME: &str = "exec-probe";
@@ -126,6 +133,7 @@ pub struct ProbeRun {
     pub file_reported: bool,
     pub records: Arc<AtomicUsize>,
     pub failures: Receiver<io::Error>,
+    pub states: Receiver<FileHealth>,
     pub started: u64,
     pub loaded_reported: bool,
     pub timeout_reported: bool,
@@ -152,6 +160,17 @@ pub struct ProbeEnv {
     pub probe: ProbeFn,
     pub spawn: SpawnFn,
     pub sink: ExecSink,
+    pub canary: CanaryEnv,
+}
+
+
+/// What one file drain of the probe thread needs besides its state.
+#[derive(Debug)]
+pub struct FileStep<'a> {
+    pub env: &'a ProbeEnv,
+    pub stop: &'a AtomicBool,
+    pub failures: &'a Sender<io::Error>,
+    pub states: &'a Sender<FileHealth>,
 }
 
 
@@ -198,7 +217,7 @@ pub fn named_entry(tenant: &str, target: &str, action: &str, result: &str, cause
         module: AUDIT_MODULE.to_owned(),
         action: action.to_owned(),
         target: target.to_owned(),
-        outcome: if matches!(result, RESULT_LOADED | RESULT_UNLOADED) {
+        outcome: if matches!(result, RESULT_LOADED | RESULT_UNLOADED | RESULT_ATTACHED) {
             Outcome::Success
         } else {
             Outcome::Failure
@@ -229,16 +248,18 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
     let loaded = Arc::new(AtomicBool::new(false));
     let records = Arc::new(AtomicUsize::new(0));
     let (failure_sender, failures) = channel();
+    let (state_sender, states) = channel();
     let attached = Arc::new(OnceLock::new());
     let (job_stop, job_loaded, attached_loaded, job_records) = (Arc::clone(&stop), Arc::clone(&loaded), Arc::clone(&loaded), Arc::clone(&records));
     let job_attached = Arc::clone(&attached);
-    let (probe, sink) = (env.probe, env.sink.clone());
+    let (probe, sink, job_env) = (env.probe, env.sink.clone(), env.clone());
     let own_tgid = kernel_own_tgid(&sink.own);
     let job: ProbeJob = Box::new(move || {
         let mut thread_state = ThreadDelivery {
             sink: sink.clone(),
             state: Delivery::default(),
             file_state: FileDelivery::default(),
+            canary: CanaryState::default(),
         };
         probe(
             &job_stop,
@@ -254,19 +275,16 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
             },
             &mut |drains| {
                 thread_state.file_state = add_own_kernel(std::mem::take(&mut thread_state.file_state), file_own_skipped(&drains));
-                job_attached.get().iter().for_each(|report| {
-                    let empty = empty_file_drain();
-                    thread_state.file_state = deliver_file_or_stop(
-                        &sink,
-                        FileDelivery {
-                            health: file_health(report),
-                            ..std::mem::take(&mut thread_state.file_state)
-                        },
-                        file_drain(&drains).unwrap_or(&empty),
-                        &job_stop,
-                        &failure_sender,
-                    );
-                });
+                let step = FileStep {
+                    env: &job_env,
+                    stop: &job_stop,
+                    failures: &failure_sender,
+                    states: &state_sender,
+                };
+                job_attached
+                    .get()
+                    .iter()
+                    .for_each(|report| file_step(&step, &mut thread_state, report, &drains));
                 let drained = exec_drain(drains);
                 job_loaded.store(true, Ordering::Relaxed);
                 job_records.fetch_add(drained.records.len(), Ordering::Relaxed);
@@ -283,10 +301,37 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
         file_reported: false,
         records,
         failures,
+        states,
         started: now,
         loaded_reported: false,
         timeout_reported: false,
     })
+}
+
+
+/// One file drain of the probe thread: the canary takes its own open out of the drain and gives the verdict that becomes the status, a changed verdict goes to the controller.
+pub fn file_step(step: &FileStep, thread: &mut ThreadDelivery, report: &Attached, drains: &[ProbeDrain]) {
+    let empty = empty_file_drain();
+    let drained = file_drain(drains).unwrap_or(&empty);
+    let now = (step.env.sink.monotonic)();
+    let held = std::mem::take(&mut thread.canary);
+    let (judged, others, seen) = if report.unavailable.is_empty() {
+        canary_drain(held, &step.env.canary, &step.env.sink.own, now, drained)
+    } else {
+        (held, drained.clone(), 0)
+    };
+    let published = publish_transition(judged, step.states);
+    let prior = std::mem::take(&mut thread.file_state);
+    let delivery = FileDelivery {
+        health: published.health.unwrap_or_else(|| file_health(report)),
+        losses: FileLosses {
+            canary: prior.losses.canary.saturating_add(seen),
+            ..prior.losses.clone()
+        },
+        ..prior
+    };
+    thread.canary = published;
+    thread.file_state = deliver_file_or_stop(&step.env.sink, delivery, &others, step.stop, step.failures);
 }
 
 
@@ -472,6 +517,7 @@ pub fn settle_unjoined(tenant: &str, audit: &SharedAuditFn, was_loaded: bool, lo
 /// Joins a finished thread (it is finished, so the join never waits): the one place a panic becomes `panicked`, and the last read of its failure channel, so an error sent just before the thread ended is never lost.
 pub fn finish(earlier: Controller, run: ProbeRun, env: &ProbeEnv, audit: &SharedAuditFn) -> Controller {
     let records = run.records.load(Ordering::Relaxed);
+    audit_states(&run, env, audit);
     let late_error = run.failures.try_iter().next();
     let controller = Controller {
         spool_error: earlier.spool_error.or(late_error),
@@ -500,8 +546,21 @@ pub fn finish(earlier: Controller, run: ProbeRun, env: &ProbeEnv, audit: &Shared
 }
 
 
+/// One `file_probe.state` record per verdict change the probe thread reported since the last read.
+pub fn audit_states(run: &ProbeRun, env: &ProbeEnv, audit: &SharedAuditFn) {
+    run.states.try_iter().for_each(|health| {
+        let result = state_name(health.state);
+        record(
+            audit,
+            named_entry(&env.tenant, FILE_PROBE.name, ACTION_FILE_STATE, result, health.reason, None),
+        );
+    });
+}
+
+
 /// A thread still running: audit its load once, audit once a load past the deadline, and pass a disable on through its stop flag.
 pub fn observe(controller: Controller, run: ProbeRun, enabled: bool, now: u64, env: &ProbeEnv, audit: &SharedAuditFn) -> Controller {
+    audit_states(&run, env, audit);
     let is_loaded = run.loaded.load(Ordering::Relaxed);
     let announce = is_loaded && !run.loaded_reported;
     let late = !is_loaded && !run.timeout_reported && now.saturating_sub(run.started) > EXEC_PROBE_LOAD_DEADLINE_SECONDS;
@@ -635,6 +694,8 @@ pub async fn join_ended(controller: Controller, env: &ProbeEnv, audit: &SharedAu
     match controller.run {
         Some(run) if run.handle.is_finished() => finish(Controller { run: None, ..controller }, run, env, audit),
         Some(run) => {
+            audit_states(&run, env, audit);
+            let late_error = run.failures.try_iter().next();
             settle_unjoined(
                 &env.tenant,
                 audit,
@@ -650,7 +711,10 @@ pub async fn join_ended(controller: Controller, env: &ProbeEnv, audit: &SharedAu
                 audit,
                 RESULT_UNLOAD_UNKNOWN,
             );
-            settled
+            Controller {
+                spool_error: settled.spool_error.or(late_error),
+                ..settled
+            }
         }
         None => controller,
     }

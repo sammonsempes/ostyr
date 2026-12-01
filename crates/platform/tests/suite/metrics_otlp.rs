@@ -1,5 +1,5 @@
 use crate::fixture::config_in;
-use crate::types::{TestError, TestResult};
+use crate::types::{Captured, TestError, TestResult};
 use axum::body::{to_bytes, Body};
 use axum::extract::ConnectInfo;
 use axum::http::{Request, Response, StatusCode};
@@ -35,13 +35,15 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::{spawn, JoinHandle};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use tokio::sync::Semaphore;
 use tower::ServiceExt;
 use traces_ingest::types::SenderTable;
+use tracing::Dispatch;
+use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 
 const SENDER: &str = "collector";
@@ -741,4 +743,88 @@ async fn a_reload_to_an_unusable_secret_is_audited_denied_and_kept_then_a_writte
     assert!(matches!(reload(&site.runtime.settings), ReloadOutcome::Applied { .. }));
     assert_eq!(current_config(&site.runtime.settings).password_file, late);
     Ok(())
+}
+
+
+const LOG_MARKER: &str = "SECRETMARK-4c1d";
+
+
+static LOG_ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish()));
+
+
+#[derive(Debug)]
+struct MarkedError {
+    _field: &'static str,
+}
+
+
+impl std::fmt::Display for MarkedError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("audit unavailable")
+    }
+}
+
+
+impl std::error::Error for MarkedError {}
+
+
+struct LogSink(Captured);
+
+
+impl Write for LogSink {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().map_err(|_poisoned| io::Error::other("poisoned"))?.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+
+fn marked_append(_app: &SharedState, _entry: NewEntry) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    Err(Box::new(MarkedError { _field: LOG_MARKER }))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_logged_reasons_of_a_failed_append_and_an_ended_task_are_display_text_only() -> TestResult {
+    LazyLock::force(&LOG_ANCHOR);
+    let site = site_with(Vec::new(), false, marked_append)?;
+    let identity = ApiIdentity {
+        module: "platform".to_owned(),
+        tenant: "acme".to_owned(),
+        generation: 0,
+    };
+    let exported = Exported {
+        reply: fixed(STATUS_OK, "x", false),
+        counts: Counts {
+            stored: 1,
+            rejected: 0,
+            unknown: 0,
+        },
+    };
+    let buffer: Captured = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&buffer);
+    let dispatch = Dispatch::new(
+        tracing_subscriber::fmt()
+            .json()
+            .with_writer(BoxMakeWriter::new(move || LogSink(Arc::clone(&writer))))
+            .finish(),
+    );
+    let guard = tracing::dispatcher::set_default(&dispatch);
+    let reply = audited(&site.runtime, &site.state, &identity, "req-3", SENDER, exported);
+    let ended = tokio::spawn(std::future::pending::<Reply>());
+    ended.abort();
+    let joined_status = joined(ended.await).status();
+    drop(guard);
+    let text = String::from_utf8(buffer.lock().map_err(|_poisoned| "poisoned")?.clone())?;
+    assert_ne!(reply.status, STATUS_OK);
+    assert_eq!(joined_status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(text.contains("audit unavailable"), "{text}");
+    assert!(text.contains("was cancelled"), "{text}");
+    assert!(!text.contains(LOG_MARKER), "{text}");
+    assert!(!text.contains("MarkedError") && !text.contains("JoinError"), "{text}");
+    finished(site.stub)
 }

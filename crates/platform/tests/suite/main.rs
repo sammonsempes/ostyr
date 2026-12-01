@@ -11,6 +11,7 @@ mod events;
 mod fifo;
 mod fixture;
 mod log_filter;
+#[cfg(unix)]
 mod markers;
 mod merge;
 #[cfg(unix)]
