@@ -10,6 +10,9 @@ use sys_windows::isolation_types::{
 const DOCUMENTATION_V4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 
 
+const PER_ENDPOINT: usize = 2;
+
+
 const PORT: u16 = 8443;
 
 
@@ -149,7 +152,10 @@ fn a_changed_condition_value_is_a_mismatch() -> TestResult {
     })?;
     assert_eq!(
         mismatch(compare_listing(&expected()?, &other)),
-        Some(MismatchReason::Differs { missing: 1, extra: 1 })
+        Some(MismatchReason::Differs {
+            missing: PER_ENDPOINT,
+            extra: PER_ENDPOINT
+        })
     );
     Ok(())
 }
@@ -339,6 +345,8 @@ fn a_hard_permit_a_callout_and_a_second_top_sublayer_are_named() -> TestResult {
         foreign(Layer::ConnectV4, Action::Block, FILTER_FLAG_CLEAR_ACTION_RIGHT),
         foreign(Layer::Other(1), Action::Permit, FILTER_FLAG_CLEAR_ACTION_RIGHT),
         foreign(Layer::Other(1), Action::Callout, 0),
+        foreign(Layer::InboundTransportV4, Action::Permit, FILTER_FLAG_CLEAR_ACTION_RIGHT),
+        foreign(Layer::InboundTransportV6, Action::Permit, 0),
     ]);
     let status = isolation_status(&expected()?, Some(&provider()), &[sublayer(), top, lower], &listing);
     assert_eq!(
@@ -351,6 +359,10 @@ fn a_hard_permit_a_callout_and_a_second_top_sublayer_are_named() -> TestResult {
             },
             Finding::CalloutFilter {
                 layer: Layer::ForwardV6,
+                sublayer: FOREIGN_SUBLAYER
+            },
+            Finding::HardPermit {
+                layer: Layer::InboundTransportV4,
                 sublayer: FOREIGN_SUBLAYER
             },
         ]

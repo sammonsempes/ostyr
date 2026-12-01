@@ -7,7 +7,7 @@ use intel_feeds::config::{
 };
 use intel_feeds::limits::{MAX_READ_ROWS, MAX_RETRO_VALUE_BYTES};
 use intel_feeds::model::{Ioc, IocType};
-use intel_feeds::read::{collect_iocs_timed, ReadError, DEFAULT_CAPS};
+use intel_feeds::read::{collect_iocs_timed, total_bad, BadRows, ReadError, DEFAULT_CAPS};
 use intel_feeds::retro::{validate_retro, RetroError, RetroSettings};
 use intel_feeds::types::ElapsedFn;
 use serde::Deserialize;
@@ -86,12 +86,14 @@ pub enum IndicatorError {
 }
 
 
-/// One tenant's live IP and CIDR values, sorted by `(ioc_type, value)`; `refused` values failed the grammar and `domains` were left out.
+/// One tenant's live IP and CIDR values; `refused`, `domains`, `other_types` and `gap` count what was left out.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IndicatorSet {
     pub values: BTreeSet<(&'static str, String)>,
     pub refused: usize,
     pub domains: usize,
+    pub other_types: usize,
+    pub gap: BadRows,
 }
 
 
@@ -162,7 +164,8 @@ pub fn add_line(mut set: IndicatorSet, line: &str) -> IndicatorSet {
             Some(name) if value_ok(&ioc.value) => {
                 set.values.insert((name, ioc.value));
             }
-            Some(_) | None => set.refused += 1,
+            Some(_) => set.refused += 1,
+            None => set.other_types += 1,
         },
         Err(_) => set.refused += 1,
     }
@@ -202,13 +205,22 @@ pub fn indicators_via(
     (collected.lines.len() <= MAX_READ_ROWS)
         .then_some(())
         .ok_or(IndicatorError::TooManyRows)?;
-    let set = collected.lines.iter().fold(IndicatorSet::default(), |set, line| add_line(set, line));
-    let (refused, domains, kept) = (set.refused, set.domains, set.values.len());
-    if refused > 0 {
-        warn!("intel trigger: {refused} indicator(s) refused by the value grammar");
+    let counted = collected.lines.iter().fold(IndicatorSet::default(), |set, line| add_line(set, line));
+    let set = IndicatorSet {
+        gap: collected.bad,
+        ..counted
+    };
+    let (tenant, kept, gap_total) = (reader.tenant.as_str(), set.values.len(), total_bad(&set.gap));
+    let (refused, domains, other_types, gap) = (set.refused, set.domains, set.other_types, set.gap);
+    let left_out = domains + other_types;
+    if gap_total > 0 {
+        warn!("intel trigger {tenant}: {gap_total} stored row(s) refused by the reader: {gap:?}");
     }
-    if domains > 0 {
-        warn!("intel trigger: {domains} domain indicator(s) left out ({kept} network values read)");
+    if refused > 0 {
+        warn!("intel trigger {tenant}: {refused} indicator(s) refused by the value grammar");
+    }
+    if left_out > 0 {
+        warn!("intel trigger {tenant}: {domains} domain, {other_types} url or hash left out ({kept} read)");
     }
     Ok(set)
 }

@@ -68,9 +68,9 @@ done
 
 echo "--- 1. each tenant's read returns its own set (domain counted and left out)"
 check "tenant ta" "cidr	10.0.0.0/8|cidr	2001:db8::/32|ipv4	1.2.3.4" "$("$BIN/hunt_intel_indicators" reader-ta.yaml 2>ta.err | tr '\n' '|' | sed 's/|$//')"
-check "ta counts" "values=3 refused=0 domains=1" "$(cat ta.err)"
+check "ta counts" "values=3 refused=0 domains=1 other=0 gap=0" "$(cat ta.err)"
 check "tenant tb" "cidr	192.0.2.0/24|ipv4	5.6.7.8" "$("$BIN/hunt_intel_indicators" reader-tb.yaml 2>tb.err | tr '\n' '|' | sed 's/|$//')"
-check "tb counts" "values=2 refused=0 domains=0" "$(cat tb.err)"
+check "tb counts" "values=2 refused=0 domains=0 other=0 gap=0" "$(cat tb.err)"
 
 echo "--- 2. hostile stored values: quote, uppercase, 44 bytes are refused alone, the rest is read"
 ch "INSERT INTO ostyr.iocs_v2 (tenant, ioc_type, value, feed, feed_version, confidence, tlp, first_seen, last_seen, expires_at, version, checked) VALUES
@@ -78,13 +78,13 @@ ch "INSERT INTO ostyr.iocs_v2 (tenant, ioc_type, value, feed, feed_version, conf
  ('tb', 'ipv4', 'A.B.C.D', 'hostile', '1', 50, 'red', now(), now(), now() + 86400, 1, 1),
  ('tb', 'ipv6', '$(printf '1%.0s' $(seq 1 44))', 'hostile', '1', 50, 'red', now(), now(), now() + 86400, 1, 1)" >/dev/null
 check "hostile tb" "cidr	192.0.2.0/24|ipv4	5.6.7.8" "$("$BIN/hunt_intel_indicators" reader-tb.yaml 2>tb.err | tr '\n' '|' | sed 's/|$//')"
-check "hostile counts (refused alone by the shared reader, never reaching the set)" "values=2 refused=0 domains=0" "$(cat tb.err)"
+check "hostile counts (the shared reader refuses them, the gap report carries them)" "values=2 refused=0 domains=0 other=0 gap=3" "$(cat tb.err)"
 
 echo "--- 3. more than 250000 live indicators for ta: a named failure for ta only, tb still read"
 ch "INSERT INTO ostyr.iocs_v2 (tenant, ioc_type, value, feed, feed_version, confidence, tlp, first_seen, last_seen, expires_at, version, checked)
  SELECT 'ta', 'ipv4', IPv4NumToString(toUInt32(number + 16777216)), 'bulk', '1', 50, 'red', now(), now(), now() + 86400, 1, 1 FROM numbers(250100)" >/dev/null
 if "$BIN/hunt_intel_indicators" reader-ta.yaml >/dev/null 2>ta.err; then echo "FAIL ta accepted"; failures=$((failures + 1)); else echo "ta failed: $(cat ta.err)"; fi
-check "tb after ta cap" "values=2 refused=0 domains=0" "$("$BIN/hunt_intel_indicators" reader-tb.yaml 2>&1 >/dev/null)"
+check "tb after ta cap" "values=2 refused=0 domains=0 other=0 gap=3" "$("$BIN/hunt_intel_indicators" reader-tb.yaml 2>&1 >/dev/null)"
 
 echo "--- 4. migration 0009: fresh database, replay, and a database at 0008"
 admin_db() { ${SUPER_SSH:-} sudo -u postgres psql -v ON_ERROR_STOP=1 -q -At -d postgres "$@"; }

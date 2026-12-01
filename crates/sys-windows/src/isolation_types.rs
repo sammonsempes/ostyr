@@ -93,6 +93,8 @@ pub enum Layer {
     RecvAcceptV6,
     ForwardV4,
     ForwardV6,
+    InboundTransportV4,
+    InboundTransportV6,
     Other(Guid),
 }
 

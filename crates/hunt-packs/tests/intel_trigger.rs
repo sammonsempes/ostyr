@@ -13,7 +13,7 @@ use hunt_packs::store::MIGRATIONS;
 use intel_feeds::config::ClickhouseConfig;
 use intel_feeds::load::LoadError;
 use intel_feeds::model::{Ioc, IocType, Source, Tags, Tlp};
-use intel_feeds::read::{Collected, ReadCaps, ReadError};
+use intel_feeds::read::{BadRows, Collected, ReadCaps, ReadError};
 use intel_feeds::store::StoreError;
 use intel_feeds::types::ElapsedFn;
 use serde_json::json;
@@ -21,6 +21,7 @@ use siem_ingest::error::InsertClass;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use time::OffsetDateTime;
 
@@ -43,10 +44,13 @@ const NINETY_DAYS: u64 = 90 * DAY;
 const TWO: usize = 2;
 
 
+const TWO_ROWS: u64 = 2;
+
+
 const FIVE: usize = 5;
 
 
-const FOUR: usize = 4;
+const THREE: usize = 3;
 
 
 const CONFIDENCE: u8 = 50;
@@ -259,8 +263,9 @@ fn the_types_and_the_lines_sort_into_the_set_refused_or_counted() -> TestResult 
         "not json".to_owned(),
     ];
     let set = lines.iter().fold(Default::default(), |set, line| add_line(set, line));
-    assert_eq!(set.refused, FOUR);
+    assert_eq!(set.refused, THREE);
     assert_eq!(set.domains, 1);
+    assert_eq!(set.other_types, 1);
     let kept: Vec<_> = set.values.iter().cloned().collect();
     assert_eq!(kept, vec![("cidr", "10.0.0.0/8".to_owned()), ("ipv4", "1.2.3.4".to_owned())]);
     Ok(())
@@ -349,6 +354,35 @@ fn a_domain_is_counted_and_left_out() -> TestResult {
     }
     let set = indicators_via(domains, &config()?, OffsetDateTime::UNIX_EPOCH, &clock)?;
     assert_eq!((set.values.len(), set.domains), (0, 1));
+    Ok(())
+}
+
+
+#[test]
+fn the_gap_report_of_the_shared_reader_is_carried_with_its_reasons() -> TestResult {
+    fn gapped(_: &ClickhouseConfig, _: OffsetDateTime, _: ReadCaps, _: &ElapsedFn) -> Result<Collected, ReadError> {
+        let line = ioc(IocType::Ipv4, "1.2.3.4").map_err(|_| ReadError::MalformedReply)?;
+        Ok(Collected {
+            lines: vec![line],
+            bad: BadRows {
+                not_canonical: TWO_ROWS,
+                too_broad: 1,
+                ..Default::default()
+            },
+        })
+    }
+    let set = indicators_via(gapped, &config()?, OffsetDateTime::UNIX_EPOCH, &clock)?;
+    assert_eq!((set.gap.not_canonical, set.gap.too_broad, set.gap.unknown_type), (TWO_ROWS, 1, 0));
+    assert_eq!((set.values.len(), set.refused, set.domains, set.other_types), (1, 0, 0, 0));
+    Ok(())
+}
+
+
+#[test]
+fn a_url_or_hash_is_counted_apart_from_the_refused_values() -> TestResult {
+    let lines = [ioc(IocType::Url, "http://x")?, ioc(IocType::Md5, "d41d8cd98f00b204e9800998ecf8427e")?];
+    let set = lines.iter().fold(Default::default(), |set, line| add_line(set, line));
+    assert_eq!((set.refused, set.domains, set.other_types), (0, 0, TWO));
     Ok(())
 }
 
@@ -452,10 +486,38 @@ fn the_service_settings_read_the_loader_user_only_when_the_trigger_is_on() -> Te
 }
 
 
+#[derive(Clone, Default)]
+struct SharedAudit(Arc<Mutex<Vec<u8>>>);
+
+
+impl io::Write for SharedAudit {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0.lock().map_err(|_| io::Error::other("audit buffer poisoned")).map(|mut held| {
+            held.extend_from_slice(data);
+            data.len()
+        })
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+
 fn reload_with(first: &HuntSettings, text: &str, dir: &Path) -> Result<(ReloadOutcome, HuntSettings), Box<dyn std::error::Error>> {
+    reload_audited(first, text, dir, SharedAudit::default())
+}
+
+
+fn reload_audited(
+    first: &HuntSettings,
+    text: &str,
+    dir: &Path,
+    audit: SharedAudit,
+) -> Result<(ReloadOutcome, HuntSettings), Box<dyn std::error::Error>> {
     let file = dir.join("hunt.yaml");
     fs::write(&file, text)?;
-    let log = genesis_log(io::sink());
+    let log = genesis_log(audit);
     let context = ReloadContext {
         actor_id: "t".to_owned(),
         tenant: core_audit::tenant::AUDIT_TENANT.to_owned(),
@@ -499,8 +561,11 @@ fn a_reload_changes_the_budget_live_and_refuses_a_reader_change() -> TestResult 
         "readers",
         json!([reader_at("a", "reader_a", "https://127.0.0.2:8443"), reader("b", "reader_b")]),
     )]);
-    let (moved_outcome, kept) = reload_with(&first, &hunt_yaml(&file, &moved), dir.path())?;
+    let audit = SharedAudit::default();
+    let (moved_outcome, kept) = reload_audited(&first, &hunt_yaml(&file, &moved), dir.path(), audit.clone())?;
     assert!(matches!(moved_outcome, ReloadOutcome::Refused { .. }), "{moved_outcome:?}");
+    let written = String::from_utf8(audit.0.lock().map_err(|_| "poisoned")?.clone())?;
+    assert!(written.contains("denied"), "{written}");
     assert_eq!(kept, first);
 
     let swapped = trigger_object(&[("readers", json!([reader("b", "reader_a"), reader("a", "reader_b")]))]);
