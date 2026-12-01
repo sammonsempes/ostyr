@@ -18,14 +18,14 @@ use axum::{Extension, Json};
 use core_audit::model::Outcome;
 use core_auth::error::OidcDenial;
 use core_auth::limiter::{record_failure, source_key, SOURCE_MAX_FAILURES};
-use core_auth::model::PendingLogin;
+use core_auth::model::{IdpBinding, PendingLogin};
 use core_auth::oidc::{
     audit_denial, begin_login, fetch_identity, http_call, new_agent, parse_oidc_config, prune_pending, settle_identity, take_pending, Callback,
     Identity, KeyRefreshGate, OidcContext, HTTP_TIMEOUT_SECONDS, OIDC_TARGET, PENDING_MAX, PENDING_TTL_SECONDS,
 };
 use core_auth::random::{os_random, random_array};
 use core_auth::service::{log_lockout, record, State as AuthState, ACTION_LOGIN, ANONYMOUS_ACTOR};
-use core_auth::session::{hash_token, session_owner};
+use core_auth::session::{bind_idp, hash_token, session_owner};
 use core_auth::types::{PendingMap, RoleCatalog};
 use openidconnect::url::Url;
 use rustls::crypto::ring::default_provider;
@@ -414,7 +414,7 @@ pub fn settle(
     request_id: &str,
     identity: &Identity,
     callback: &Callback,
-    started: u64,
+    (started, idp_session): (u64, Option<&str>),
 ) -> Result<SecretString, ApiError> {
     let mut auth = lock_auth(app);
     let current = app.oidc.load();
@@ -438,7 +438,7 @@ pub fn settle(
             ApiError::InvalidCredentials,
         ))
     } else {
-        mint_session(app, &mut auth, runtime, request_id, identity, callback)
+        mint_session(app, &mut auth, runtime, request_id, (identity, callback, idp_session))
     }
 }
 
@@ -448,13 +448,24 @@ pub fn mint_session(
     auth: &mut AuthState,
     runtime: &OidcRuntime,
     request_id: &str,
-    identity: &Identity,
-    callback: &Callback,
+    (identity, callback, idp_session): (&Identity, &Callback, Option<&str>),
 ) -> Result<SecretString, ApiError> {
     let inputs = auth_inputs(app);
     let context = auth_context(app, request_id, &app.verify, &inputs);
     let token =
         settle_identity(auth, &context, &oidc_context(runtime), (app.clock)(), identity, callback).map_err(|failure| auth_failure(&failure))?;
+    let now = (app.clock)();
+    let fingerprint = runtime.zitadel.as_ref().map(|zitadel| zitadel.fingerprint.clone());
+    idp_session
+        .zip(fingerprint)
+        .map(|(session_id, runtime_fingerprint)| IdpBinding {
+            session_id: session_id.to_owned(),
+            subject: identity.subject.clone(),
+            runtime_fingerprint,
+            last_checked: now,
+        })
+        .into_iter()
+        .for_each(|binding| bind_idp(&mut auth.sessions, token.expose_secret(), binding));
     session_owner(&auth.sessions, token.expose_secret())
         .iter()
         .for_each(|username| remember_callback_account(app, username));
@@ -490,7 +501,7 @@ pub async fn run_callback(
     let runtime = oidc_runtime(app)?;
     let (login, started) = take_login(app, &runtime, request_id, &callback)?;
     let identity = fetch_off_worker(app, &runtime, request_id, login, &callback).await?;
-    settle(app, &runtime, request_id, &identity, &callback, started)
+    settle(app, &runtime, request_id, &identity, &callback, (started, None))
 }
 
 

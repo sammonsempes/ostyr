@@ -8,6 +8,7 @@ use crate::types::{TokenFn, ZitadelHttpFn};
 use crate::zitadel_flow::{valid_domain, valid_username};
 use core_auth::error::{AuthError, OidcDenial};
 use core_auth::oidc::{start_login, Callback, OidcConfig, OidcContext};
+use core_auth::session::{IDP_CHECK_INTERVAL_SECONDS, SESSION_ABSOLUTE_SECONDS};
 use core_auth::types::{PendingMap, RandomFn};
 use core_config::parse::{parse_document, read_bytes_capped};
 use core_pg::scope::tenant_scope;
@@ -43,6 +44,10 @@ pub const CALL_DEADLINE_SECONDS: u64 = 30;
 
 /// A session that no flow deletes still ends by itself after this many seconds (C5, F15).
 pub const SESSION_LIFETIME_SECONDS: u64 = 60;
+
+
+/// A real login's Zitadel session outlives the longest Ostyr session by one check interval, so the Ostyr expiry always wins.
+pub const LOGIN_SESSION_LIFETIME_SECONDS: u64 = SESSION_ABSOLUTE_SECONDS.unsigned_abs() + IDP_CHECK_INTERVAL_SECONDS.unsigned_abs();
 
 
 pub const ID_MAX_DIGITS: usize = 32;
@@ -623,14 +628,19 @@ pub fn open_auth_request(
 
 
 /// Step 2: one `POST /v2/sessions` with the three checks and a short lifetime; a failed check leaves no session.
-pub fn create_session(runtime: &ZitadelRuntime, token: &SecretString, credentials: &Credentials) -> Result<OpenSession, ZitadelError> {
+pub fn create_session(
+    runtime: &ZitadelRuntime,
+    token: &SecretString,
+    credentials: &Credentials,
+    lifetime_seconds: u64,
+) -> Result<OpenSession, ZitadelError> {
     let body = json!({
         "checks": {
             "user": {"loginName": credentials.username},
             "password": {"password": credentials.password.expose_secret()},
             "totp": {"code": credentials.code.expose_secret()},
         },
-        "lifetime": format!("{SESSION_LIFETIME_SECONDS}s"),
+        "lifetime": format!("{lifetime_seconds}s"),
     });
     let call = Call {
         method: Method::POST,
@@ -665,7 +675,7 @@ pub fn decoy_check(runtime: &ZitadelRuntime, decoy_login: &str, credentials: &Cr
     };
     (runtime.token)()
         .and_then(|token| {
-            create_session(runtime, &token, &decoy).map(|session| {
+            create_session(runtime, &token, &decoy, SESSION_LIFETIME_SECONDS).map(|session| {
                 delete_counted(runtime, &token, &session.id);
                 ZitadelError::Internal
             })
@@ -773,12 +783,15 @@ pub struct SessionGuard<'a> {
     pub runtime: &'a ZitadelRuntime,
     pub token: SecretString,
     pub id: String,
+    pub keep: bool,
 }
 
 
 impl Drop for SessionGuard<'_> {
     fn drop(&mut self) {
-        delete_counted(self.runtime, &self.token, &self.id);
+        if !self.keep {
+            delete_counted(self.runtime, &self.token, &self.id);
+        }
     }
 }
 
@@ -799,11 +812,12 @@ pub fn zitadel_login<'a>(
     (started, source): (OffsetDateTime, &str),
 ) -> Result<Granted<'a>, ZitadelError> {
     let token = (runtime.token)()?;
-    let session = create_session(runtime, &token, credentials)?;
+    let session = create_session(runtime, &token, credentials, LOGIN_SESSION_LIFETIME_SECONDS)?;
     let guard = SessionGuard {
         runtime,
         token: token.clone(),
         id: session.id.clone(),
+        keep: false,
     };
     check_session(runtime, &token, &session.id, started)
         .and_then(|()| create_callback(runtime, &token, config, (request, &session), source))

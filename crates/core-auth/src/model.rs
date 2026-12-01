@@ -26,11 +26,22 @@ pub struct Account {
 }
 
 
+/// The Zitadel session an Ostyr session was issued from; the session id only, never its token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdpBinding {
+    pub session_id: String,
+    pub subject: String,
+    pub runtime_fingerprint: String,
+    pub last_checked: OffsetDateTime,
+}
+
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     pub user: String,
     pub created_at: OffsetDateTime,
     pub last_seen: OffsetDateTime,
+    pub idp: Option<IdpBinding>,
 }
 
 

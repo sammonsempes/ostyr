@@ -8,8 +8,8 @@ use core_api::zitadel_login::{
     auth_request_id, bare_https_origin, check_config, classify, create_session, decoy_check, delete_counted, header_value, is_digits, is_error_id,
     is_tenant_name, is_visible_text, login_prefix, open_auth_request, read_callback, read_token, session_refusal, verified_since, zitadel_call,
     zitadel_login, CallLimits, Credentials, Factor, Granted, ZitadelConfig, ZitadelError, ZitadelRuntime, AUTHORIZE_LIMITS, CALLBACK_LIMITS,
-    KNOWN_REFUSAL_IDS, MACHINE_USER_ID, NO_PASSWORD_ID, PASSWORD_WRONG_ID, SECOND_FACTOR_IDS, SESSION_CREATE_LIMITS, SESSION_DELETE_LIMITS,
-    SESSION_LIFETIME_SECONDS, SESSION_READ_LIMITS, USER_INACTIVE_ID,
+    KNOWN_REFUSAL_IDS, LOGIN_SESSION_LIFETIME_SECONDS, MACHINE_USER_ID, NO_PASSWORD_ID, PASSWORD_WRONG_ID, SECOND_FACTOR_IDS, SESSION_CREATE_LIMITS,
+    SESSION_DELETE_LIMITS, SESSION_LIFETIME_SECONDS, SESSION_READ_LIMITS, USER_INACTIVE_ID,
 };
 use core_auth::error::OidcDenial;
 use core_auth::oidc::{parse_oidc_config, KeyRefreshGate, OidcConfig, OidcContext};
@@ -446,9 +446,9 @@ fn a_good_login_returns_the_code_and_state_and_deletes_its_session() -> TestResu
     assert_eq!(
         body,
         json!({"checks": {"user": {"loginName": "alice"}, "password": {"password": PASSWORD}, "totp": {"code": TOTP_CODE}},
-               "lifetime": format!("{SESSION_LIFETIME_SECONDS}s")})
+               "lifetime": format!("{LOGIN_SESSION_LIFETIME_SECONDS}s")})
     );
-    assert_eq!(body.get("lifetime").and_then(Value::as_str), Some("60s"));
+    assert_eq!(body.get("lifetime").and_then(Value::as_str), Some("28860s"));
     assert_eq!(seen_at(&standin, INDEX_READ)?.limits, SESSION_READ_LIMITS);
     let callback_call = seen_at(&standin, INDEX_CALLBACK)?;
     assert_eq!(callback_call.limits, CALLBACK_LIMITS);
@@ -923,7 +923,12 @@ fn a_session_create_with_no_reachable_provider_is_unavailable() -> TestResult {
     let runtime = runtime(&standin);
     let password = SecretString::from(PASSWORD);
     let code = SecretString::from(TOTP_CODE);
-    let outcome = create_session(&runtime, &SecretString::from(LOGIN_TOKEN), &credentials(&password, &code));
+    let outcome = create_session(
+        &runtime,
+        &SecretString::from(LOGIN_TOKEN),
+        &credentials(&password, &code),
+        SESSION_LIFETIME_SECONDS,
+    );
     assert_eq!(outcome.err(), Some(ZitadelError::Unavailable));
     Ok(())
 }
