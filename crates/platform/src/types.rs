@@ -37,8 +37,11 @@ pub type TenantCounters = std::sync::Mutex<std::collections::BTreeMap<String, Ar
 pub type AppendFn = fn(&core_api::types::SharedState, core_audit::model::NewEntry) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 
-/// The one ClickHouse read of the metrics route: the settings path and the query; production passes `fetch_series_from`.
-pub type SeriesReadFn = fn(&Path, &metric_alerts::query::MetricQuery) -> Result<Vec<metric_alerts::types::Point>, metric_alerts::series::SeriesError>;
+/// The one ClickHouse read of the metrics route: one settings snapshot and the query; production passes `fetch_series`.
+pub type SeriesReadFn = fn(
+    &metric_alerts::fetch::FetchSettings,
+    &metric_alerts::query::MetricQuery,
+) -> Result<Vec<metric_alerts::types::Point>, metric_alerts::series::SeriesError>;
 
 
 /// The wall clock in seconds.

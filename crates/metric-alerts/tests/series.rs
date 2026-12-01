@@ -7,9 +7,9 @@ use common::types::TestResult;
 use metric_alerts::fetch::{agent_for, FetchError, FetchSettings, DEFAULT_TIMEOUT_MS};
 use metric_alerts::query::{parse_tenant_id, MetricQuery};
 use metric_alerts::series::{
-    aggregate_name, aggregate_of_name, canonical_u64, check_window, failure_of, fetch_series, fetch_series_from, labels_of, pairs_of,
-    parse_series_query, read_error, read_series_body, read_series_timed, series_limits, series_sql, series_table, series_value, single,
-    SeriesAggregate, SeriesError, SeriesRequest, MAX_BODY_BYTES, MAX_POINTS, MAX_QUERY_BYTES, MAX_QUERY_PAIRS,
+    aggregate_name, aggregate_of_name, canonical_u64, check_window, failure_of, fetch_series, labels_of, pairs_of, parse_series_query, read_error,
+    read_series_body, read_series_timed, series_limits, series_sql, series_table, series_value, single, SeriesAggregate, SeriesError, SeriesRequest,
+    MAX_BODY_BYTES, MAX_POINTS, MAX_QUERY_BYTES, MAX_QUERY_PAIRS,
 };
 use metric_alerts::types::Point;
 use siem_ingest::error::InsertClass;
@@ -547,24 +547,20 @@ fn a_hit_pin_is_a_bound_an_exception_text_is_malformed_and_a_spent_budget_sends_
 
 
 #[test]
-fn the_settings_file_and_the_password_are_read_afresh_and_a_bad_one_is_setup() -> TestResult {
+fn the_password_is_read_afresh_and_a_bad_setting_is_setup() -> TestResult {
     let dir = tempdir()?;
     let password = dir.path().join("pass");
     write_secret(&password, PASSWORD)?;
-    let file = dir.path().join("fetch.yaml");
     let (bound, port) = listener()?;
-    let text = format!(
-        "url: http://127.0.0.1:{port}\nuser: ostyr\npassword_file: {}\ntimeout_ms: 5000\n",
-        password.display()
-    );
-    fs::write(&file, &text)?;
     let server = reply(bound, OK, "", b"1799996400\t1\n".to_vec());
-    assert_eq!(fetch_series_from(&file, &query()?)?, vec![(FIRST_TS, ONE_F)]);
+    let fetched = FetchSettings {
+        password_file: password.clone(),
+        ..settings(port)
+    };
+    assert_eq!(fetch_series(&fetched, &query()?)?, vec![(FIRST_TS, ONE_F)]);
     let seen = server.join().map_err(|_| "server panicked")??;
     assert!(seen.to_lowercase().contains(&format!("x-clickhouse-key: {}", PASSWORD.to_lowercase())));
     assert!(!seen.lines().next().unwrap_or("").contains(PASSWORD));
-    fs::write(&file, "url: [\n")?;
-    assert_eq!(fetch_series_from(&file, &query()?), Err(SeriesError::Setup));
     let broken = FetchSettings {
         password_file: dir.path().join("missing"),
         ..settings(port)
