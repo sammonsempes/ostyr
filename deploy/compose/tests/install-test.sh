@@ -54,13 +54,20 @@ case "$2" in
         echo "chschema exited 0 "
         ;;
     run)
-        cat >"$here/stdin.log"
-        [ "$fail" != writecred ] || ln -s "$here" "$here/compose/secrets/admin-credentials"
+        work_dir="$here/compose/secrets/admin-work"
         [ "$fail" != bootstrap ] || exit 1
-        [ "$fail" != holds ] || { echo "error the store already holds accounts"; exit 0; }
-        [ "$fail" != garbage ] || { printf 'secret JBSWY3DPEHPK3PXP\nerror something\n'; exit 0; }
-        [ "$fail" != shortcodes ] || { printf 'secret JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP\nbackup aaaa-bbbb cccc-dddd\n'; exit 0; }
-        printf 'secret %s\nbackup' "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"; for i in 1 2 3 4 5 6 7 8 9 10; do printf ' ABCDEFGHIJKLMNOP'; done; echo
+        [ "$fail" != exists ] || { echo "error: the user admin already exists in the tenant organisation but the credentials were not kept"; exit 1; }
+        stat -c %a:%u "$work_dir" >"$here/workdir.stat" 2>/dev/null || true
+        passphrase="Aa1!$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+        mkdir -p "$work_dir"
+        [ "$fail" != pending ] || { printf 'state: pending\nuser: admin\npassphrase: %s\n' "$passphrase" >"$work_dir/credentials"; exit 1; }
+        [ "$fail" != badpass ] || { printf 'state: finished\nuser: admin\npassphrase: short\nsecret JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP\n' >"$work_dir/credentials"; exit 0; }
+        [ "$fail" != latefail ] || { printf 'state: finished\nuser: admin\npassphrase: %s\nsecret JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP\n' "$passphrase" >"$work_dir/credentials"; exit 1; }
+        [ "$fail" != badsecret ] || { printf 'state: finished\nuser: admin\npassphrase: %s\nsecret jbswy3dpehpk3pxp\n' "$passphrase" >"$work_dir/credentials"; exit 0; }
+        [ "$fail" != shortfile ] || { printf 'state: finished\nuser: admin\n' >"$work_dir/credentials"; exit 0; }
+        [ "$fail" != writecred ] || mkdir "$here/compose/secrets/.admin-credentials.new"
+        printf 'state: finished\nuser: admin\npassphrase: %s\nsecret %s\n' "$passphrase" "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP" >"$work_dir/credentials"
+        echo "admin: created admin in the tenant organisation, with the administrator grant and a verified TOTP"
         ;;
 esac
 STUB
@@ -134,20 +141,25 @@ happy_path() {
     [[ "$steps" == "install: step init install: step build install: step up install: step wait-healthy install: step bootstrap-admin " ]] || ok=1
     grep -qx "web: https://$GOOD_HOST:9443/login" <<<"$log" || ok=1
     grep -qx "ca_file_to_trust: $secrets/ca.crt" <<<"$log" || ok=1
-    grep -qx "credentials_file: $secrets/admin-credentials (root 0600: passphrase, TOTP secret and ten backup codes)" <<<"$log" || ok=1
-    passphrase="$(sed -n 's/^bootstrap admin //p' "$work/stdin.log")"
-    [[ "$passphrase" =~ ^[0-9a-f]{48}$ ]] || ok=1
+    grep -qx "credentials_file: $secrets/admin-credentials (root 0600: passphrase and TOTP secret)" <<<"$log" || ok=1
+    passphrase="$(sed -n 's/^passphrase: //p' "$secrets/admin-credentials")"
+    [[ "$passphrase" =~ ^Aa1![0-9a-f]{48}$ ]] || ok=1
     ! grep -qF "$passphrase" <<<"$log" || ok=1
     ! grep -qF "$TOTP_SECRET" <<<"$log" || ok=1
     ! grep -qF "$passphrase" "$work/calls.log" || ok=1
-    grep -qF -- 'run --rm -T --no-deps platform /usr/local/bin/ostyr-auth' "$work/calls.log" || ok=1
+    grep -qF -- 'run --rm -T --no-deps zitadeladmin /bin/sh /etc/ostyr-zitadel-init/admin.sh create' "$work/calls.log" || ok=1
+    ! grep -qF 'ostyr-auth' "$work/calls.log" || ok=1
     grep -qF "init.sh $GOOD_HOST" "$work/calls.log" || ok=1
     grep -qF 'build.sh' "$work/calls.log" || ok=1
     ! grep -v 'COMPOSE_FILE=unset$' "$work/calls.log" || ok=1
     ! grep -qE '^(OSTYR_INSTALL_CLEAN|LC_ALL)=' "$work/curl.log" "$work/init.env" "$work/docker.env" || ok=1
     [[ "$(stat -c %u:%a:%h "$secrets/admin-credentials")" == 0:600:1 ]] || ok=1
-    grep -qxF "passphrase: $passphrase" "$secrets/admin-credentials" || ok=1
+    [[ "$(wc -l <"$secrets/admin-credentials")" -eq 3 ]] || ok=1
+    grep -qxF 'user: admin' "$secrets/admin-credentials" || ok=1
+    ! grep -q '^state' "$secrets/admin-credentials" || ok=1
     grep -qxF "secret $TOTP_SECRET" "$secrets/admin-credentials" || ok=1
+    [[ ! -e "$secrets/admin-work" && ! -e "$secrets/.admin-credentials.new" ]] || ok=1
+    [[ "$(cat "$work/workdir.stat")" == 700:65532 ]] || ok=1
     [[ "$(stat -c %u:%a:%h "$secrets/install-done")" == 0:600:1 ]] || ok=1
     [[ "$(head -n 1 "$secrets/install-done")" == "host: $GOOD_HOST" ]] || ok=1
     [[ "$ok" -eq 0 ]]
@@ -170,7 +182,7 @@ rerun_changes_nothing() {
 shows_credentials_on_request() {
     local ok=0 log
     log="$(run_install "$GOOD_HOST" --show-credentials)" || ok=1
-    grep -qxF "passphrase: $(sed -n 's/^bootstrap admin //p' "$work/stdin.log")" <<<"$log" || ok=1
+    grep -qxF "passphrase: $(sed -n 's/^passphrase: //p' "$secrets/admin-credentials")" <<<"$log" || ok=1
     grep -qxF "secret $TOTP_SECRET" <<<"$log" || ok=1
     [[ "$ok" -eq 0 ]]
 }
@@ -245,18 +257,16 @@ fails_when_the_credentials_cannot_be_written() {
     [[ "$ok" -eq 0 ]]
 }
 
-refuses_an_error_answer_from_the_tool() {
+refuses_a_bad_container_result() {
     local ok=0 log mode
-    for mode in holds garbage shortcodes; do
+    for mode in exists badsecret shortfile badpass latefail; do
         rm -rf "$work/compose/secrets" "$work/calls.log" "$work/fail"
         printf '%s' "$mode" >"$work/fail"
         log="$(run_install "$GOOD_HOST")" && ok=1
         grep -qxF 'install: step bootstrap-admin failed' <<<"$log" || ok=1
         [[ ! -e "$secrets/install-done" && ! -e "$secrets/admin-credentials" ]] || ok=1
-        [[ $mode != holds ]] || grep -qF 'the store already holds accounts: nothing was written, see the README (recovery)' <<<"$log" || ok=1
-        [[ $mode != garbage ]] || grep -qF 'install: ostyr-auth said: error something' <<<"$log" || ok=1
-        [[ $mode != shortcodes ]] || ! grep -qF 'ostyr-auth said' <<<"$log" || ok=1
-        [[ $mode == holds ]] || grep -qF 'did not answer with a secret line then a backup line' <<<"$log" || ok=1
+        [[ $mode != exists ]] || grep -qF 'error: the user admin already exists in the tenant organisation but the credentials were not kept' <<<"$log" || ok=1
+        [[ $mode == exists || $mode == latefail ]] || grep -qF 'does not hold a finished credential set: see the README (recovery)' <<<"$log" || ok=1
     done
     [[ "$ok" -eq 0 ]]
 }
@@ -268,7 +278,57 @@ refuses_a_stale_credentials_file() {
     printf 'old\n' >"$secrets/admin-credentials"
     log="$(run_install "$GOOD_HOST")" && ok=1
     grep -qF 'exists but the install did not finish' <<<"$log" || ok=1
-    [[ "$(cat "$secrets/admin-credentials")" == old && ! -e "$secrets/install-done" ]] || ok=1
+    grep -qF 'it is partial' <<<"$log" || ok=1
+    [[ "$(cat "$secrets/admin-credentials")" == old && ! -e "$secrets/install-done" && ! -e "$work/calls.log" ]] || ok=1
+    printf 'user: admin\npassphrase: x\nsecret ABC\n' >"$secrets/admin-credentials"
+    log="$(run_install "$GOOD_HOST")" && ok=1
+    grep -qF 'it holds a complete credential set' <<<"$log" || ok=1
+    [[ ! -e "$work/calls.log" ]] || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
+refuses_an_unfinished_admin_before_any_step() {
+    local ok=0 log
+    printf 'pending' >"$work/fail"
+    log="$(run_install "$GOOD_HOST")" && ok=1
+    grep -qxF 'install: step bootstrap-admin failed' <<<"$log" || ok=1
+    [[ "$(head -n 1 "$secrets/admin-work/credentials")" == 'state: pending' && ! -e "$secrets/admin-credentials" ]] || ok=1
+    rm -f "$work/fail" "$work/calls.log"
+    log="$(run_install "$GOOD_HOST")" && ok=1
+    grep -qF 'shows an administrator creation that did not finish' <<<"$log" || ok=1
+    grep -qF 'see the README (recovery)' <<<"$log" || ok=1
+    [[ ! -e "$work/calls.log" && ! -e "$secrets/install-done" && "$(head -n 1 "$secrets/admin-work/credentials")" == 'state: pending' ]] || ok=1
+    rm -rf "$secrets/admin-work" "$work/calls.log"
+    mkdir "$secrets/admin-work"
+    printf 'state: finished\nuser: admin\n' >"$work/outside"
+    ln -s "$work/outside" "$secrets/admin-work/credentials"
+    log="$(run_install "$GOOD_HOST")" && ok=1
+    grep -qF 'shows an administrator creation that did not finish' <<<"$log" || ok=1
+    [[ ! -e "$work/calls.log" && ! -e "$secrets/install-done" ]] || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
+finishes_a_finished_work_file_without_the_container() {
+    local ok=0 log
+    mkdir -p "$secrets/admin-work"
+    chmod 0700 "$secrets/admin-work"
+    printf 'state: finished\nuser: admin\npassphrase: Aa1!%s\nsecret %s\n' "$(printf '0%.0s' $(seq 1 48))" "$TOTP_SECRET" >"$secrets/admin-work/credentials"
+    chmod 0600 "$secrets/admin-work/credentials"
+    log="$(run_install "$GOOD_HOST")" || ok=1
+    ! grep -qF 'zitadeladmin' "$work/calls.log" || ok=1
+    grep -qxF "secret $TOTP_SECRET" "$secrets/admin-credentials" || ok=1
+    [[ ! -e "$secrets/admin-work" && -e "$secrets/install-done" ]] || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
+refuses_a_work_file_that_is_not_private() {
+    local ok=0 log
+    mkdir -p "$secrets/admin-work"
+    printf 'state: finished\nuser: admin\npassphrase: Aa1!%s\nsecret %s\n' "$(printf '0%.0s' $(seq 1 48))" "$TOTP_SECRET" >"$secrets/admin-work/credentials"
+    chmod 0644 "$secrets/admin-work/credentials"
+    log="$(run_install "$GOOD_HOST")" && ok=1
+    grep -qF 'is not a regular file of mode 600 with one link' <<<"$log" || ok=1
+    [[ ! -e "$secrets/admin-credentials" && ! -e "$secrets/install-done" ]] || ok=1
     [[ "$ok" -eq 0 ]]
 }
 
@@ -302,7 +362,16 @@ run_checks() {
     expect "a pre-set restart marker with a hostile variable is refused before any step" marker_with_a_hostile_variable_is_refused
     rm -rf "$work"
     setup
-    expect "an error answer or a malformed answer from ostyr-auth fails the bootstrap step, writes no credentials file and no install-done, and names the case" refuses_an_error_answer_from_the_tool
+    expect "an error or a malformed result from the one-shot fails the bootstrap step, writes no credentials file and no install-done, and names the case" refuses_a_bad_container_result
+    rm -rf "$work"
+    setup
+    expect "an unfinished administrator (pending work file, or a symlink in its place) is refused by name before any step, and nothing changes" refuses_an_unfinished_admin_before_any_step
+    rm -rf "$work"
+    setup
+    expect "a finished work file left by a killed run is moved into place without running the container again" finishes_a_finished_work_file_without_the_container
+    rm -rf "$work"
+    setup
+    expect "a work file that is not mode 600 with one link is refused and nothing is written" refuses_a_work_file_that_is_not_private
     rm -rf "$work"
     setup
     expect "a failed credentials write fails the bootstrap step and leaves no install-done" fails_when_the_credentials_cannot_be_written
@@ -322,22 +391,29 @@ run_mutants() {
         'wait_skipped@@a failed step is named@@step wait-healthy wait_ready@@step wait-healthy true'
         'bootstrap_skipped@@a failed step is named@@step bootstrap-admin bootstrap_admin@@step bootstrap-admin true'
         'init_skipped@@the happy path@@step init run_init@@step init true'
-        'no_deps_removed@@the happy path@@ --no-deps platform@@ platform'
-        'passphrase_in_argv@@the happy path@@--no-deps platform@@--no-deps -e "P=$passphrase" platform'
-        'passphrase_short@@the happy path@@PASSPHRASE_BYTES=24@@PASSPHRASE_BYTES=4'
-        'credentials_mode@@the happy path@@chmod 0600 "$CREDENTIALS_FILE"@@chmod 0644 "$CREDENTIALS_FILE"'
+        'container_run_loses_no_deps@@the happy path@@ --no-deps "$ADMIN_SERVICE"@@ "$ADMIN_SERVICE"'
+        'passphrase_in_argv@@the happy path@@run --rm -T --no-deps@@run --rm -T -e "P=$(cat "$ADMIN_WORK_FILE")" --no-deps'
+        'work_dir_public@@the happy path@@install -d -m 0700 -o@@install -d -m 0755 -o'
+        'credentials_mode@@the happy path@@chmod 0600 "$STAGED_CREDENTIALS"@@chmod 0644 "$STAGED_CREDENTIALS"'
         'done_mode@@the happy path@@chmod 0600 "$DONE_FILE"@@chmod 0644 "$DONE_FILE"'
         'show_by_default@@the happy path@@show_credentials=0@@show_credentials=1'
         'environment_kept@@the happy path@@"$ENV_BIN" -i PATH=/usr/bin:/bin HOME="$ROOT_HOME" "$@"@@"$@"'
         'probe_outside_clean@@the curl probe and every@@clean "$CURL" -q --noproxy@@"$CURL" -q --noproxy'
         'probe_proxy_allowed@@the curl probe and every@@-q --noproxy '"'*'"' --silent@@--silent'
-        'credentials_write_unchecked@@a failed credentials write@@"$output" >"$CREDENTIALS_FILE" || return 1@@"$output" >"$CREDENTIALS_FILE"'
+        'credentials_write_unchecked@@a failed credentials write@@&& mv -f "$STAGED_CREDENTIALS" "$CREDENTIALS_FILE" || return 1@@&& mv -f "$STAGED_CREDENTIALS" "$CREDENTIALS_FILE" || true'
         'reexec_removed@@the clean restart keeps@@exec /usr/bin/env -i@@true /usr/bin/env -i'
         'environment_audit_removed@@a pre-set restart marker@@[[ $ALLOWED_ENVIRONMENT == *" $exported_name "* ]] ||@@true ||'
-        'answer_check_removed@@an error answer or a malformed@@if [[ ! $output =~ $BOOTSTRAP_OUTPUT_RE ]]; then@@if false; then'
-        'tool_error_unprinted@@an error answer or a malformed@@        print_tool_error "$output" "$passphrase"@@        true'
-        'backup_regex_loose@@an error answer or a malformed@@backup ([A-Z2-7]{16} ){9}[A-Z2-7]{16}$@@backup .+$'
-        'holds_check_removed@@an error answer or a malformed@@if [[ $output == error\ *the\ store\ already\ holds\ accounts* ]]; then@@if false; then'
+        'finished_check_removed@@an error or a malformed result@@if [[ ! $content =~ $WORK_FINISHED_RE ]]; then@@if false; then'
+        'secret_regex_loose@@an error or a malformed result@@secret [A-Z2-7]{32}$@@secret .+$'
+        'passphrase_regex_loose@@an error or a malformed result@@passphrase: Aa1![0-9a-f]{48}@@passphrase: .+'
+        'exit_ignored@@an error or a malformed result@@"$ADMIN_SCRIPT" create || return 1@@"$ADMIN_SCRIPT" create || true'
+        'work_mode_unchecked@@a work file that is not mode 600@@ || [ "$(stat -c %a:%h "$ADMIN_WORK_FILE")" != 600:1 ]@@'
+        'work_symlink_followed@@an unfinished administrator@@if [ -L "$ADMIN_WORK_FILE" ] || [ ! -f "$ADMIN_WORK_FILE" ] || [ "$(head -n 1 "$ADMIN_WORK_FILE")" != "state: finished" ]; then@@if [ ! -f "$ADMIN_WORK_FILE" ] || [ "$(head -n 1 "$ADMIN_WORK_FILE")" != "state: finished" ]; then'
+        'pending_allowed@@an unfinished administrator@@!= "state: finished" ]; then@@!= "state: pending" ]; then'
+        'unfinished_check_removed@@an unfinished administrator@@    if [ -e "$ADMIN_WORK_FILE" ] || [ -L "$ADMIN_WORK_FILE" ]; then@@    if false; then'
+        'finished_reruns_container@@a finished work file left by a killed run@@if [ ! -f "$ADMIN_WORK_FILE" ]; then@@if true; then'
+        'state_line_kept@@the happy path@@grep -v '"'"'^state: '"'"' "$ADMIN_WORK_FILE"@@cat "$ADMIN_WORK_FILE"'
+        'staged_copy_kept@@the happy path@@mv -f "$STAGED_CREDENTIALS" "$CREDENTIALS_FILE" || return 1@@cp "$STAGED_CREDENTIALS" "$CREDENTIALS_FILE" || return 1'
         'show_flag_ignored@@--show-credentials prints@@if [ "$show_credentials" -eq 1 ]; then@@if false; then'
         'stale_credentials_overwritten@@a stale credentials file@@if [ -e "$CREDENTIALS_FILE" ] || [ -L "$CREDENTIALS_FILE" ]; then@@if false; then'
     )
