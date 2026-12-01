@@ -688,7 +688,7 @@ fn deterministic_refusal_keeps_hour() -> TestResult {
 #[test]
 fn stale_failure_after_reenable_keeps_new_slot() -> TestResult {
     let mut rig = rig(Some(pg()?), CAPACITY, true)?;
-    held(&rig.script).push_back(Script::Connect);
+    held(&rig.script).push_back(Script::Store(StoreError::Pg(PgError::InvalidTenant)));
     offer(&mut rig, "a", "agent-7", EVENT)?;
     rig.started.recv_timeout(GATE_GUARD)?;
     let front = rig.front.as_mut().ok_or("no front")?;
@@ -701,7 +701,7 @@ fn stale_failure_after_reenable_keeps_new_slot() -> TestResult {
     rig.release.take();
     wait_idle(&rig, "a")?;
     let slot = held(&rig.shared.rate).last.get(&("a".to_owned(), "agent-7".to_owned())).copied();
-    assert_eq!(slot, Some(START + 1 + CMDB_CONNECT_BACKOFF_SECONDS - CMDB_WRITE_INTERVAL_SECONDS));
+    assert_eq!(slot, Some(START + 1));
     Ok(())
 }
 
