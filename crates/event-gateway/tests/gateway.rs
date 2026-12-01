@@ -14,10 +14,10 @@ use core_audit::model::NewEntry;
 use core_config::reload::{reload, ReloadContext, ReloadEngine, ReloadOutcome};
 use event_gateway::error::{encode_failed, GatewayError};
 use event_gateway::model::{Gateway, GatewaySettings};
-use event_gateway::model::{RefusalCounts, Refusals};
+use event_gateway::model::{Planned, RefusalCounts, Refusals};
 use event_gateway::publish::{
-    admit, check_identity, count_refusal, events_of, forced_payload, gateway_sink, log_summary, message_id, outgoing_events, publish_batch,
-    refusal_counts, spawn_summary,
+    admit, check_identity, count_refusal, events_of, forced_payload, gateway_sink, log_event_refusals, log_summary, message_id, outgoing_events,
+    publish_batch, refusal_counts, spawn_summary,
 };
 use event_gateway::session::{backoff_delay, is_fresh, new_gateway, open_session, settings_of};
 use event_gateway::settings::{open_settings, path_text, settings_state, validate_settings};
@@ -133,6 +133,9 @@ const TRACE_JWT: &str = "TRACEJWT.9f3a7c1d.payload";
 
 
 const TRACE_PAYLOAD: &str = "TRACEPAYLOAD-5e2b8d40";
+
+
+const SEQ_TRACE: u64 = 4242;
 
 
 fn identity(tenant: &str, agent: &str) -> Identity {
@@ -357,19 +360,27 @@ async fn a_hostile_ack_or_api_error_text_never_reaches_the_publish_error() -> Te
 
 
 #[tokio::test]
-async fn a_payload_above_the_server_limit_refuses_the_whole_batch_before_publishing() -> TestResult {
+async fn a_payload_above_the_server_limit_is_refused_alone_and_its_neighbours_are_published() -> TestResult {
     let stub = start_stub(None, |state| state.max_payload = SMALL_PAYLOAD_LIMIT)?;
     let rig = rig(&yaml(stub.port, ""))?;
     let big = format!("{{\"data\":\"{}\"}}", "x".repeat(BIG_EVENT_BYTES));
-    let outcome = publish_batch(&rig.gateway, &identity("tenant-a", "agent-1"), &batch(1, &["{\"event\":1}", &big])).await;
-    assert!(matches!(
-        outcome,
-        Err(GatewayError::PayloadTooLarge {
-            max: SMALL_PAYLOAD_LIMIT,
-            ..
-        })
-    ));
-    assert!(published(&stub).is_empty());
+    publish_batch(
+        &rig.gateway,
+        &identity("tenant-a", "agent-1"),
+        &batch(1, &["{\"event\":1}", &big, "{\"event\":3}"]),
+    )
+    .await?;
+    let mut identifiers: Vec<String> = published(&stub)
+        .iter()
+        .filter_map(|(_, headers, _)| headers.lines().find_map(|line| line.strip_prefix("Nats-Msg-Id: ")).map(str::to_owned))
+        .collect();
+    identifiers.sort();
+    assert_eq!(identifiers, vec!["tenant-a:agent-1:1:0".to_owned(), "tenant-a:agent-1:1:2".to_owned()]);
+    let counts = refusal_counts(&rig.gateway.refusals);
+    assert_eq!(
+        (counts.events_too_large, counts.events_not_an_object, counts.payload_too_large),
+        (1, 0, 0)
+    );
     Ok(())
 }
 
@@ -445,14 +456,70 @@ async fn the_tenant_comes_from_the_identity_never_from_the_event() -> TestResult
 
 
 #[tokio::test]
-async fn an_event_that_is_not_exactly_one_object_refuses_the_whole_batch() -> TestResult {
+async fn an_event_that_is_not_exactly_one_object_is_refused_alone() -> TestResult {
     let stub = start_stub(None, |_| ())?;
     let rig = rig(&yaml(stub.port, ""))?;
-    for bad in ["{\"tenant\":\"b\",\"event\":1} x", "not json", "[1,2]", "{\"a\":1}{\"b\":2}"] {
-        let outcome = publish_batch(&rig.gateway, &identity("a", "agent-1"), &batch(1, &["{\"event\":0}", bad])).await;
-        assert!(matches!(outcome, Err(GatewayError::NotAnObject { .. })));
+    let bad_events = [
+        "{\"tenant\":\"b\",\"event\":1} x",
+        "not json",
+        "[1,2]",
+        "{\"a\":1}{\"b\":2}",
+        "{\"zz\":1e309}",
+        "{\"n\":9",
+    ];
+    for bad in bad_events {
+        publish_batch(
+            &rig.gateway,
+            &identity("a", "agent-1"),
+            &batch(1, &["{\"event\":0}", bad, "{\"event\":2}"]),
+        )
+        .await?;
     }
+    let counts = refusal_counts(&rig.gateway.refusals);
+    assert_eq!(published(&stub).len(), bad_events.len() * TWO);
+    assert_eq!(usize::try_from(counts.events_not_an_object)?, bad_events.len());
+    assert_eq!(counts.not_an_object, 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_batch_of_only_refused_events_is_acknowledged_with_nothing_published() -> TestResult {
+    let stub = start_stub(None, |_| ())?;
+    let rig = rig(&yaml(stub.port, ""))?;
+    publish_batch(&rig.gateway, &identity("a", "agent-1"), &batch(1, &["not json", "[1]"])).await?;
     assert!(published(&stub).is_empty());
+    assert_eq!(usize::try_from(refusal_counts(&rig.gateway.refusals).events_not_an_object)?, TWO);
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_event_keeps_the_line_index_of_its_neighbours_and_never_reaches_the_log() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let marker = "MARKER-7c1e";
+    let bad = format!("{{\"{marker}\":1e309}}");
+    let agent = identity("a", "agent-1");
+    let plan = outgoing_events(
+        &agent,
+        &batch(SEQUENCE, &["{}", &bad, "{}"]),
+        &GatewaySettings::default(),
+        SMALL_PAYLOAD_LIMIT,
+    )
+    .map_err(|error| error.to_string())?;
+    let ids: Vec<&str> = plan.events.iter().map(|event| event.id.as_str()).collect();
+    assert_eq!(ids, vec!["a:agent-1:7:0", "a:agent-1:7:2"]);
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let writer = Capture(Arc::clone(&captured));
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    log_event_refusals(&agent, SEQUENCE, &plan);
+    log_event_refusals(&agent, SEQUENCE, &Planned::default());
+    drop(guard);
+    let logs = String::from_utf8(captured.lock().map_err(|error| error.to_string())?.clone())?;
+    assert_eq!(logs.matches("events refused alone").count(), 1);
+    assert!(logs.contains("agent-1") && logs.contains("malformed=1"), "{logs}");
+    assert!(!logs.contains(marker), "{logs}");
     Ok(())
 }
 
@@ -810,6 +877,7 @@ async fn credentials_and_payloads_never_reach_a_trace_subscriber() -> TestResult
     let writer = Capture(Arc::clone(&captured));
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
         .with_writer(move || writer.clone())
         .try_init()
         .map_err(|error| error.to_string())?;
@@ -820,7 +888,13 @@ async fn credentials_and_payloads_never_reach_a_trace_subscriber() -> TestResult
     let extra = format!("nats_user: ops\nnats_password_file: \"{}\"\n", password_path.display());
     let first = rig(&yaml(stub.port, &extra))?;
     let event = format!("{{\"marker\":\"{TRACE_PAYLOAD}\"}}");
-    publish_batch(&first.gateway, &identity("tenant-a", "agent-1"), &batch(1, &[&event])).await?;
+    let refused = format!("{{\"{TRACE_PAYLOAD}\":1e309}}");
+    publish_batch(
+        &first.gateway,
+        &identity("tenant-a", "agent-trace-7c1"),
+        &batch(SEQ_TRACE, &[&event, &refused]),
+    )
+    .await?;
     let subscribed = lock(&stub.hub).subscribed.clone();
     assert!(!subscribed.is_empty());
     assert!(subscribed.iter().all(|subject| subject.starts_with("_INBOX_ops.")));
@@ -836,7 +910,7 @@ async fn credentials_and_payloads_never_reach_a_trace_subscriber() -> TestResult
         credentials_stub.port,
         &format!("nats_credentials_file: \"{}\"\n", credentials_path.display()),
     ))?;
-    publish_batch(&second.gateway, &identity("tenant-a", "agent-1"), &batch(1, &[&event])).await?;
+    publish_batch(&second.gateway, &identity("tenant-a", "agent-trace-7c1"), &batch(SEQ_TRACE, &[&event])).await?;
     let connects = lock(&credentials_stub.hub).connects.clone();
     assert_eq!(
         connects.first().and_then(|connect| connect.get("jwt")).and_then(Value::as_str),
@@ -844,6 +918,15 @@ async fn credentials_and_payloads_never_reach_a_trace_subscriber() -> TestResult
     );
     let logs = String::from_utf8(captured.lock().map_err(|error| error.to_string())?.clone())?;
     assert!(!logs.is_empty());
+    let refusal_lines: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("events refused alone") && line.contains("agent-trace-7c1"))
+        .collect();
+    assert_eq!(refusal_lines.len(), 1);
+    let refusal = refusal_lines.first().ok_or("no refusal line")?;
+    for expected in ["malformed=1", "too_large=0", "tenant-a", "agent-trace-7c1", "sequence=4242"] {
+        assert!(refusal.contains(expected), "{expected} missing in {refusal}");
+    }
     for secret in [TRACE_PASSWORD, TRACE_JWT, seed.as_str(), TRACE_PAYLOAD] {
         assert!(!logs.contains(secret));
     }
@@ -983,14 +1066,17 @@ async fn every_refusal_kind_increments_its_own_counter() -> TestResult {
     let rig = rig(&yaml(stub.port, "max_events_per_batch: 1\n"))?;
     let agent = identity("tenant-a", "agent-1");
     let big = format!("{{\"data\":\"{}\"}}", "x".repeat(BIG_EVENT_BYTES));
-    publish_batch(&rig.gateway, &agent, &batch(1, &["not json"]))
-        .await
-        .err()
-        .ok_or("expected a refusal")?;
-    publish_batch(&rig.gateway, &agent, &batch(1, &[&big]))
-        .await
-        .err()
-        .ok_or("expected a refusal")?;
+    count_refusal(&rig.gateway.refusals, &GatewayError::PayloadTooLarge { size: 1, max: 1 });
+    count_refusal(
+        &rig.gateway.refusals,
+        &GatewayError::NotAnObject {
+            category: serde_json::error::Category::Syntax,
+            line: 1,
+            column: 1,
+        },
+    );
+    publish_batch(&rig.gateway, &agent, &batch(1, &["not json"])).await?;
+    publish_batch(&rig.gateway, &agent, &batch(1, &[&big])).await?;
     publish_batch(&rig.gateway, &agent, &batch(1, &["{}", "{}"]))
         .await
         .err()
@@ -1009,6 +1095,8 @@ async fn every_refusal_kind_increments_its_own_counter() -> TestResult {
             invalid_identity: 1,
             busy: 0,
             backing_off: 0,
+            events_not_an_object: 1,
+            events_too_large: 1,
         }
     );
     Ok(())

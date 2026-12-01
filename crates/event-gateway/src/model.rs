@@ -129,6 +129,8 @@ pub struct Refusals {
     pub invalid_identity: AtomicU64,
     pub busy: AtomicU64,
     pub backing_off: AtomicU64,
+    pub events_not_an_object: AtomicU64,
+    pub events_too_large: AtomicU64,
 }
 
 
@@ -141,6 +143,18 @@ pub struct RefusalCounts {
     pub invalid_identity: u64,
     pub busy: u64,
     pub backing_off: u64,
+    pub events_not_an_object: u64,
+    pub events_too_large: u64,
+}
+
+
+/// The events of one batch that can be published, and what was refused alone (the refused event's text is never kept).
+#[derive(Default)]
+pub struct Planned {
+    pub events: Vec<crate::publish::Outgoing>,
+    pub not_an_object: u64,
+    pub too_large: u64,
+    pub first_refusal: Option<crate::error::GatewayError>,
 }
 
 
