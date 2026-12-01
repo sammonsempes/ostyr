@@ -1,19 +1,20 @@
 //! The `ostyr-agent-windows` service: rounds over the settings file until the interrupt wait resolves; logs on stderr.
 
-use crate::agent_log::log_paths;
+use crate::agent_log::{log_lost_line, log_paths, unreported};
 use crate::cursor::{cursor_path, cursor_temporary_path};
+use crate::error::RunError;
 use crate::model::{
-    PollEnv, RunRequest, KNOWN_CHANNELS, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, QUERY_DEADLINE_SECONDS, WEVTUTIL_PATH,
+    PollEnv, RunEnd, RunRequest, KNOWN_CHANNELS, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, QUERY_DEADLINE_SECONDS, WEVTUTIL_PATH,
 };
 use crate::round::{reload_once_per_refusal, run_round, RoundState, WingetHooks};
 use crate::settings::{audit_file_of, check_entries, observed_load_with, open_settings_from, settings_path, validate_settings, EntryCheck};
 use crate::settings::{OpenError, Settings, SettingsError, DEFAULT_MAX_SPOOL_BYTES};
-use crate::types::{InterruptWait, Pace, RunFn, SharedObserved};
+use crate::types::{InterruptWait, Pace, RunFn, SharedGauge, SharedObserved};
 use crate::winget_find::locate_winget;
 use crate::winget_round::current_run_id;
 use agent_channel::error::AppError;
 use agent_channel::model::DEFAULT_MAX_MESSAGE_BYTES;
-use agent_channel::spool::{suffixed, ASIDE_SUFFIX, SENDING_SUFFIX, TEMPORARY_SUFFIX};
+use agent_channel::spool::{append_locked, pause_between_lock_attempts, suffixed, ASIDE_SUFFIX, SENDING_SUFFIX, TEMPORARY_SUFFIX};
 use agent_channel::spool_dirs::{open_parent, platform_entries_judge};
 use agent_channel::types::EntriesJudge;
 use core_audit::error::AuditError;
@@ -27,16 +28,23 @@ use std::error::Error;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
-use sys_windows::types::DirAclError;
+use sys_windows::types::{DirAclError, ServiceError};
 use thiserror::Error;
 use tokio::task::JoinError;
 use tracing::{info, warn};
 
 
-pub const USAGE: &str = "usage: ostyr-agent-windows <state-dir> <spool>";
+pub const USAGE: &str = "usage: ostyr-agent-windows <state-dir> <spool> | ostyr-agent-windows service <state-dir> <spool>";
+
+
+pub const SERVICE_WORD: &str = "service";
+
+
+pub const RESERVED_WORDS: [&str; 3] = [SERVICE_WORD, "install", "isolation"];
 
 
 pub const MAX_ROUNDS: u64 = 100_000_000;
@@ -46,6 +54,9 @@ pub const EXIT_ROUND_CAP: u8 = 3;
 
 
 pub const EXIT_LOG_REFUSED: u8 = 4;
+
+
+pub const EXIT_FAILURE: u8 = 1;
 
 
 pub const GUARD_COUNT: usize = 2;
@@ -97,6 +108,12 @@ pub enum ServeError {
     Logging(#[source] Box<dyn Error + Send + Sync>),
     #[error("cannot open agent.log")]
     LogRefused(#[source] Box<dyn Error + Send + Sync>),
+    #[error("the service mode only runs on Windows")]
+    ServiceUnavailable,
+    #[error("the service manager refused")]
+    Service(#[from] ServiceError),
+    #[error("cannot build the runtime")]
+    Runtime(#[source] std::io::Error),
     #[error("cannot wait for the stop signal")]
     Interrupt(#[source] std::io::Error),
     #[error("the round worker failed")]
@@ -119,12 +136,60 @@ pub struct Started {
 }
 
 
-pub fn exit_code(result: &Result<(), ServeError>) -> ExitCode {
+/// What the process or the service reports: 0 clean, `EXIT_FAILURE` any failure, `EXIT_ROUND_CAP`, `EXIT_LOG_REFUSED`.
+pub fn exit_number(result: &Result<(), ServeError>) -> u8 {
     match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(ServeError::RoundCap) => ExitCode::from(EXIT_ROUND_CAP),
-        Err(ServeError::LogRefused(_)) => ExitCode::from(EXIT_LOG_REFUSED),
-        Err(_) => ExitCode::FAILURE,
+        Ok(()) => 0,
+        Err(ServeError::RoundCap) => EXIT_ROUND_CAP,
+        Err(ServeError::LogRefused(_)) => EXIT_LOG_REFUSED,
+        Err(_) => EXIT_FAILURE,
+    }
+}
+
+
+pub fn exit_code(result: &Result<(), ServeError>) -> ExitCode {
+    ExitCode::from(exit_number(result))
+}
+
+
+#[doc = "The state directory, judged, and its open handle: kept for as long as anything is opened inside it; only `judged_state_directory` builds one.\n\n```compile_fail,E0451\nlet _forged = agent_windows::serve::JudgedDirectory { path: std::path::PathBuf::new(), handle: std::fs::File::open(\"x\").unwrap() };\n```\n"]
+#[derive(Debug)]
+pub struct JudgedDirectory {
+    path: PathBuf,
+    handle: File,
+}
+
+
+pub fn judged_path(directory: &JudgedDirectory) -> &Path {
+    &directory.path
+}
+
+
+pub fn judged_handle(directory: &JudgedDirectory) -> &File {
+    &directory.handle
+}
+
+
+/// The two ways the process is started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mode {
+    Console { state_dir: PathBuf, spool: PathBuf },
+    Service { state_dir: PathBuf, spool: PathBuf },
+}
+
+
+/// The mode, decided before anything is opened: `service <state> <spool>`, or the two-argument console form when the first word is not a mode word.
+pub fn parse_mode(arguments: &[String]) -> Result<Mode, ServeError> {
+    match arguments {
+        [word, state_dir, spool] if word == SERVICE_WORD => Ok(Mode::Service {
+            state_dir: PathBuf::from(state_dir),
+            spool: PathBuf::from(spool),
+        }),
+        [state_dir, spool] if !RESERVED_WORDS.contains(&state_dir.as_str()) => Ok(Mode::Console {
+            state_dir: PathBuf::from(state_dir),
+            spool: PathBuf::from(spool),
+        }),
+        _ => Err(ServeError::Usage),
     }
 }
 
@@ -187,6 +252,15 @@ pub fn judged_directory(file: &Path) -> Result<File, AppError> {
 }
 
 
+/// Judges the state directory (through the settings file path inside it) and keeps its handle.
+pub fn judged_state_directory(state_dir: &Path) -> Result<JudgedDirectory, AppError> {
+    judged_directory(&settings_path(state_dir)).map(|handle| JudgedDirectory {
+        path: state_dir.to_path_buf(),
+        handle,
+    })
+}
+
+
 /// Judges both directories (by a file path in each), then the settings file alone, reads it once, judges every entry, opens the audit file the read names and the engine on that same read; every later read of the file judges the entries again.
 pub fn start_site(state_dir: &Path, spool: &Path, judge: EntriesJudge) -> Result<Started, StartError> {
     let file = settings_path(state_dir);
@@ -222,7 +296,14 @@ pub fn wait_or_stop(stop: &Receiver<()>, pace: Pace, seconds: u64) -> bool {
 
 
 /// One round: reload, run, log. A failed round backs off for one poll interval itself (`run_round` returns an error without waiting).
-pub fn one_round(started: &Started, env: &mut PollEnv<'_>, round: &mut RoundState, stop: &Receiver<()>, pace: Pace, stopped: &mut bool) {
+pub fn one_round(
+    started: &Started,
+    env: &mut PollEnv<'_>,
+    round: &mut RoundState,
+    pauses: (&Receiver<()>, Pace, Option<&SharedGauge>),
+    stopped: &mut bool,
+) {
+    let (stop, pace, lost) = pauses;
     reload_once_per_refusal(&started.engine, &started.observed);
     let mut wait = |seconds: u64| *stopped = wait_or_stop(stop, pace, seconds);
     match run_round(&started.engine, env, round, &mut wait) {
@@ -240,13 +321,53 @@ pub fn one_round(started: &Started, env: &mut PollEnv<'_>, round: &mut RoundStat
             *stopped = wait_or_stop(stop, pace, seconds);
         }
     }
+    if !*stopped {
+        report_log_loss(env, lost);
+    }
+}
+
+
+/// The log writes lost since the last round, as one spool line (a failed append gives them back, so the next round reports them again).
+pub fn report_log_loss(env: &PollEnv<'_>, gauge: Option<&SharedGauge>) {
+    if let Some(shared) = gauge {
+        let missed = unreported(&shared.lost, &shared.spooled);
+        if missed > 0 {
+            let line = log_lost_line(missed);
+            let appended = append_locked(std::iter::once(Ok(line)), env.spool, env.lock_attempts, &mut pause_between_lock_attempts);
+            if let Err(error) = appended {
+                shared.spooled.fetch_sub(missed, Ordering::SeqCst);
+                warn!(%error, missed, "cannot report the lost log writes");
+            }
+        }
+    }
+}
+
+
+/// Once the stop flag is set no child is started (the run fails at once); a child in flight is killed and reaped by the runner.
+pub fn stoppable_run(run_fn: RunFn, stopping: &AtomicBool, request: &RunRequest<'_>, sink: &mut dyn FnMut(&[u8])) -> Result<RunEnd, RunError> {
+    if stopping.load(Ordering::SeqCst) {
+        Ok(RunEnd::Failed(None))
+    } else {
+        let mut owned = request.clone();
+        owned.stop = Some(stopping);
+        run_fn(&owned, sink)
+    }
 }
 
 
 /// Rounds until a stop arrives or `max_rounds` rounds ran.
-pub fn serve_rounds(started: &Started, state_dir: &Path, spool: &Path, max_rounds: u64, run_fn: RunFn, pace: Pace, stop: &Receiver<()>) -> Stop {
+pub fn serve_rounds(
+    started: &Started,
+    site: (&Path, &Path),
+    limits: (u64, RunFn, Pace),
+    stop: (&Receiver<()>, &AtomicBool),
+    lost: Option<&SharedGauge>,
+) -> Stop {
+    let (max_rounds, run_fn, pace) = limits;
+    let (state_dir, spool) = site;
+    let (stop_receiver, stopping) = stop;
     let mut seen = SeenIds::new();
-    let mut run = |request: &RunRequest<'_>, sink: &mut dyn FnMut(&[u8])| run_fn(request, sink);
+    let mut run = |request: &RunRequest<'_>, sink: &mut dyn FnMut(&[u8])| stoppable_run(run_fn, stopping, request, sink);
     let mut env = PollEnv {
         run: &mut run,
         encode: to_json,
@@ -268,7 +389,7 @@ pub fn serve_rounds(started: &Started, state_dir: &Path, spool: &Path, max_round
     let mut stopped = false;
     (0..max_rounds)
         .find_map(|_| {
-            one_round(started, &mut env, &mut round, stop, pace, &mut stopped);
+            one_round(started, &mut env, &mut round, (stop_receiver, pace, lost), &mut stopped);
             stopped.then_some(Stop::Interrupted)
         })
         .unwrap_or(Stop::RoundCap)
@@ -322,7 +443,25 @@ pub fn stop_signals() -> std::io::Result<InterruptWait> {
 }
 
 
-/// Starts, then runs the rounds on a blocking thread until `interrupt` resolves (the stop is the sender dropped) or the cap is reached.
+/// What the service reports to the Service Control Manager: RUNNING once the start checks passed, STOP_PENDING when the stop arrives.
+pub struct Hooks<'a> {
+    pub running: &'a dyn Fn() -> Result<(), ServeError>,
+    pub stopping: &'a dyn Fn() -> Result<(), ServeError>,
+}
+
+
+pub fn no_report() -> Result<(), ServeError> {
+    Ok(())
+}
+
+
+pub const NO_HOOKS: Hooks<'static> = Hooks {
+    running: &no_report,
+    stopping: &no_report,
+};
+
+
+/// Starts, then runs the rounds on a blocking thread until `interrupt` resolves (the stop flag is raised, then the sender dropped) or the cap is reached.
 pub async fn start(
     state_dir: &Path,
     spool: &Path,
@@ -332,16 +471,50 @@ pub async fn start(
     judge: EntriesJudge,
     interrupt: InterruptWait,
 ) -> Result<(), ServeError> {
+    start_with(state_dir, spool, max_rounds, (run_fn, pace, judge), (interrupt, &NO_HOOKS, None)).await
+}
+
+
+/// The stop: the flag is raised first (no child starts, the one in flight is killed), then the round loop's sender is dropped, then STOP_PENDING is reported.
+pub fn begin_stop(stopping: &AtomicBool, round_sender: std::sync::mpsc::Sender<()>, hooks: &Hooks<'_>) {
+    stopping.store(true, Ordering::SeqCst);
+    drop(round_sender);
+    if let Err(error) = (hooks.stopping)() {
+        warn!(error = %error_line(&error), "cannot report the stop");
+    }
+}
+
+
+/// `start` with the status hooks: `running` only after the start checks passed, `stopping` as soon as the stop arrives (a failed report is logged, the stop goes on).
+pub async fn start_with(
+    state_dir: &Path,
+    spool: &Path,
+    max_rounds: u64,
+    parts: (RunFn, Pace, EntriesJudge),
+    wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>),
+) -> Result<(), ServeError> {
+    let (run_fn, pace, judge) = parts;
+    let (interrupt, hooks, lost) = wiring;
     let started = start_site(state_dir, spool, judge)?;
+    (hooks.running)()?;
+    let stopping = Arc::new(AtomicBool::new(false));
+    let worker_flag = Arc::clone(&stopping);
     let (stop_sender, stop_receiver) = std::sync::mpsc::channel::<()>();
     let (state_owned, spool_owned) = (state_dir.to_path_buf(), spool.to_path_buf());
-    let mut worker =
-        tokio::task::spawn_blocking(move || serve_rounds(&started, &state_owned, &spool_owned, max_rounds, run_fn, pace, &stop_receiver));
+    let mut worker = tokio::task::spawn_blocking(move || {
+        serve_rounds(
+            &started,
+            (&state_owned, &spool_owned),
+            (max_rounds, run_fn, pace),
+            (&stop_receiver, &worker_flag),
+            lost.as_ref(),
+        )
+    });
     let ended = tokio::select! {
         biased;
         waited = interrupt => {
+            begin_stop(&stopping, stop_sender, hooks);
             waited.map_err(ServeError::Interrupt)?;
-            drop(stop_sender);
             worker.await
         },
         done = &mut worker => done,
@@ -357,14 +530,14 @@ pub async fn start(
 
 
 pub async fn run(arguments: &[String], interrupt: InterruptWait) -> Result<(), ServeError> {
-    let (state_dir, spool) = match arguments {
-        [state_dir, spool] => Ok((state_dir, spool)),
-        _ => Err(ServeError::Usage),
+    let (state_dir, spool) = match parse_mode(arguments)? {
+        Mode::Console { state_dir, spool } => Ok((state_dir, spool)),
+        Mode::Service { .. } => Err(ServeError::Usage),
     }?;
     install_logging()?;
     start(
-        Path::new(state_dir),
-        Path::new(spool),
+        &state_dir,
+        &spool,
         MAX_ROUNDS,
         crate::run::run_process,
         seconds,
@@ -372,4 +545,23 @@ pub async fn run(arguments: &[String], interrupt: InterruptWait) -> Result<(), S
         interrupt,
     )
     .await
+}
+
+
+/// The console form: a runtime of its own, Ctrl-C and its kin stop it.
+pub fn run_console(arguments: &[String]) -> Result<(), ServeError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(ServeError::Runtime)?;
+    runtime.block_on(async { run(arguments, stop_signals().map_err(ServeError::Interrupt)?).await })
+}
+
+
+/// The process entry: the mode first, then the console form or the service.
+pub fn dispatch(arguments: &[String]) -> Result<(), ServeError> {
+    match parse_mode(arguments)? {
+        Mode::Console { .. } => run_console(arguments),
+        Mode::Service { .. } => crate::service::run_service_mode(),
+    }
 }

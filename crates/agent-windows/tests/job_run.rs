@@ -45,6 +45,7 @@ fn run(args: &[&str], max_bytes: usize, deadline: u64) -> Result<(RunEnd, Vec<u8
             max_bytes,
             deadline_seconds: deadline,
             environment: Some(&PAIRS),
+            stop: None,
         },
         &mut |chunk| received.extend_from_slice(chunk),
     )?;
@@ -104,6 +105,7 @@ fn a_program_that_cannot_start_is_a_job_error() -> TestResult {
             max_bytes: BIG,
             deadline_seconds: SHORT,
             environment: Some(&PAIRS),
+            stop: None,
         },
         &mut |chunk| received.extend_from_slice(chunk),
     );

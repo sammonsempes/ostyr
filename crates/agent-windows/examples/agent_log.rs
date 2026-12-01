@@ -2,7 +2,7 @@
 
 use agent_channel::spool_dirs::platform_entries_judge;
 use agent_windows::agent_log::{install_agent_log, MAX_LOG_BYTES};
-use agent_windows::serve::{error_line, exit_code, ServeError};
+use agent_windows::serve::{error_line, exit_code, judged_state_directory, ServeError, StartError};
 use std::io::{stderr, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -16,7 +16,8 @@ fn run(arguments: &[String]) -> Result<(), ServeError> {
     }?;
     let count: u64 = lines.parse().map_err(|_| ServeError::Usage)?;
     let size: u64 = cap.parse().map_err(|_| ServeError::Usage)?;
-    install_agent_log(Path::new(state), platform_entries_judge, size)?;
+    let judged = judged_state_directory(Path::new(state)).map_err(StartError::StateDir)?;
+    install_agent_log(&judged, platform_entries_judge, size)?;
     (0..count).for_each(|round| tracing::info!(round, "agent log proof line"));
     Ok(())
 }

@@ -1,7 +1,8 @@
 use crate::error::RunError;
-use crate::model::{Drained, RunEnd, RunRequest, CHANNEL_DEPTH, MAX_READ_ROUNDS, READ_CHUNK_BYTES, WORKING_DIRECTORY};
+use crate::model::{Drained, RunEnd, RunRequest, CHANNEL_DEPTH, MAX_READ_ROUNDS, READ_CHUNK_BYTES, STOP_POLL_MILLIS, WORKING_DIRECTORY};
 use std::io::{self, ErrorKind, Read};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::thread::{spawn, JoinHandle};
 use std::time::{Duration, Instant};
@@ -36,6 +37,27 @@ pub fn forward(chunk: &[u8], total: &mut usize, max_bytes: usize, sink: &mut dyn
 }
 
 
+pub fn stop_requested(request: &RunRequest<'_>) -> bool {
+    request.stop.is_some_and(|flag| flag.load(Ordering::SeqCst))
+}
+
+
+/// How long one wait on the child may last: the whole time left, or one stop poll when the request can be stopped.
+pub fn wait_slice(request: &RunRequest<'_>, left: Duration) -> Duration {
+    request.stop.map_or(left, |_| left.min(Duration::from_millis(STOP_POLL_MILLIS)))
+}
+
+
+/// A wait that ran out of time: a stop wins, then the deadline; otherwise the wait goes on.
+pub fn timed_out(request: &RunRequest<'_>, deadline_passed: bool) -> Option<Drained> {
+    if stop_requested(request) {
+        Some(Drained::Stopped)
+    } else {
+        (deadline_passed || request.stop.is_none()).then_some(Drained::Deadline)
+    }
+}
+
+
 pub fn drain_step(
     receiver: &Receiver<Vec<u8>>,
     request: &RunRequest<'_>,
@@ -44,9 +66,10 @@ pub fn drain_step(
 ) -> Option<Drained> {
     let (start, total) = progress;
     let limit = Duration::from_secs(request.deadline_seconds);
-    match receiver.recv_timeout(limit.saturating_sub(start.elapsed())) {
+    let left = limit.saturating_sub(start.elapsed());
+    match receiver.recv_timeout(wait_slice(request, left)) {
         Ok(chunk) => forward(&chunk, total, request.max_bytes, sink),
-        Err(RecvTimeoutError::Timeout) => Some(Drained::Deadline),
+        Err(RecvTimeoutError::Timeout) => timed_out(request, start.elapsed() >= limit),
         Err(RecvTimeoutError::Disconnected) => Some(Drained::Eof),
     }
 }
@@ -69,6 +92,7 @@ pub fn finish(child: &mut Child, drained: Drained) -> Result<RunEnd, RunError> {
             .map_err(RunError::Wait),
         Drained::Capped => stop(child).map(|()| RunEnd::Capped),
         Drained::Deadline => stop(child).map(|()| RunEnd::Deadline),
+        Drained::Stopped => stop(child).map(|()| RunEnd::Failed(None)),
     }
 }
 

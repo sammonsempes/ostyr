@@ -3,7 +3,7 @@
 
 use crate::error::RunError;
 use crate::model::{Drained, RunEnd, RunRequest, MAX_READ_ROUNDS, READ_CHUNK_BYTES, WORKING_DIRECTORY};
-use crate::run::forward;
+use crate::run::{forward, timed_out, wait_slice};
 use std::time::{Duration, Instant};
 use sys_windows::job_output::{drain_output, read_output, ChildOutput, OutputRead};
 use sys_windows::job_spawn::{spawn_in_job, terminate, wait_for_exit, JobChild, JobOutput, MAX_WAIT_MILLIS};
@@ -26,11 +26,12 @@ pub fn read_step(
     progress: (Instant, &mut usize),
 ) -> Result<Option<Drained>, RunError> {
     let (deadline, total) = progress;
-    let read = read_output(output, buffer, deadline).map_err(RunError::Job)?;
+    let left = deadline.saturating_duration_since(Instant::now());
+    let read = read_output(output, buffer, Instant::now() + wait_slice(request, left)).map_err(RunError::Job)?;
     Ok(match read {
         OutputRead::Bytes(count) => buffer.get(..count).and_then(|chunk| forward(chunk, total, request.max_bytes, sink)),
         OutputRead::End => Some(Drained::Eof),
-        OutputRead::DeadlinePassed => Some(Drained::Deadline),
+        OutputRead::DeadlinePassed => timed_out(request, Instant::now() >= deadline),
     })
 }
 
@@ -62,6 +63,7 @@ pub fn finish_job(child: &JobChild, output: &ChildOutput, drained: Drained) -> R
         },
         Drained::Capped => stop_job(child, output).map(|()| RunEnd::Capped),
         Drained::Deadline => stop_job(child, output).map(|()| RunEnd::Deadline),
+        Drained::Stopped => stop_job(child, output).map(|()| RunEnd::Failed(None)),
     }
 }
 

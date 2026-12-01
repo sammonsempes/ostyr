@@ -283,6 +283,7 @@ pub fn winget_lines(runner: Runner<'_>, located: &Result<Located, FindError>, ru
                 max_bytes: default_limits().max_bytes,
                 deadline_seconds: WINGET_DEADLINE_SECONDS,
                 environment: Some(&pairs),
+                stop: None,
             };
             let mut output: Vec<u8> = Vec::new();
             match runner(&request, &mut |chunk| output.extend_from_slice(chunk)) {
