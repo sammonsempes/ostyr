@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use sys_windows::native::read_descriptor;
-use sys_windows::service_native::{create_protected_directory, install_executable, register_service, run_service};
-use sys_windows::types::{DirAclError, ServiceControl, ServiceError, ServiceSpec};
+use sys_windows::service_native::{create_protected_directory, install_executable, install_executable_with, register_service, run_service};
+use sys_windows::types::{DirAclError, InstallHooks, Installed, ServiceControl, ServiceError, ServiceSpec};
 
 
 const PROGRAM_DATA: &str = "C:\\ProgramData";
@@ -139,14 +139,109 @@ fn an_executable_is_installed_once_with_the_program_dacl() -> TestResult {
         service: None,
     };
     let directory = create_protected_directory(&path)?;
-    let installed = install_executable(&std::env::current_exe()?, &directory)?;
+    let created = install_executable(&std::env::current_exe()?, &directory)?;
+    let installed = match &created {
+        Installed::Created(file) => file.clone(),
+        Installed::Reused(file) => file.clone(),
+    };
+    assert!(matches!(created, Installed::Created(_)));
     assert!(installed.starts_with(&path));
     let descriptor = descriptor_of(&installed)?;
     assert_eq!(descriptor.owner, SID_ADMINISTRATORS);
     let sids = descriptor.dacl.ok_or("NULL DACL")?.iter().map(|ace| ace.sid.clone()).collect::<Vec<_>>();
     assert_eq!(sids, [SID_SYSTEM, SID_ADMINISTRATORS, SID_USERS]);
-    let second = install_executable(&std::env::current_exe()?, &directory);
-    assert!(matches!(second, Err(ServiceError::BinaryRefused { .. })), "{second:?}");
+    let second = install_executable(&std::env::current_exe()?, &directory)?;
+    assert_eq!(second, Installed::Reused(installed));
+    Ok(())
+}
+
+
+const FAKE_BYTES: &[u8] = b"MZ fake executable bytes";
+
+
+const GROWN_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+
+struct Staged {
+    source: PathBuf,
+    target: PathBuf,
+    directory: sys_windows::types::ProtectedDir,
+    _cleanup: Cleanup,
+}
+
+
+fn staged(prefix: &str) -> Result<Staged, Box<dyn std::error::Error>> {
+    let program = Path::new(PROGRAM_FILES).join(unique(prefix));
+    let source_directory = std::env::temp_dir().join(unique(&format!("{prefix}Source")));
+    std::fs::create_dir_all(&source_directory)?;
+    let source = source_directory.join("fake-agent.exe");
+    std::fs::write(&source, FAKE_BYTES)?;
+    let cleanup = Cleanup {
+        directories: vec![program.clone(), source_directory],
+        service: None,
+    };
+    let directory = create_protected_directory(&program)?;
+    let target = program.join("fake-agent.exe");
+    Ok(Staged {
+        source,
+        target,
+        directory,
+        _cleanup: cleanup,
+    })
+}
+
+
+fn refused(staged: &Staged) -> bool {
+    matches!(
+        install_executable(&staged.source, &staged.directory),
+        Err(ServiceError::BinaryRefused { .. })
+    )
+}
+
+
+#[test]
+fn an_identical_judged_target_is_reused_and_other_bytes_are_refused_untouched() -> TestResult {
+    let staged = staged("OstyrT952A3Bytes")?;
+    assert!(matches!(install_executable(&staged.source, &staged.directory)?, Installed::Created(_)));
+    assert!(matches!(install_executable(&staged.source, &staged.directory)?, Installed::Reused(_)));
+    let mut altered = FAKE_BYTES.to_vec();
+    altered.push(b'!');
+    std::fs::write(&staged.target, &altered)?;
+    assert!(refused(&staged));
+    assert_eq!(std::fs::read(&staged.target)?, altered);
+    Ok(())
+}
+
+
+#[test]
+fn identical_bytes_under_a_wrong_dacl_are_refused() -> TestResult {
+    let staged = staged("OstyrT952A3Dacl")?;
+    install_executable(&staged.source, &staged.directory)?;
+    let target = staged.target.display().to_string();
+    let status = Command::new("icacls").args([target.as_str(), "/grant", "Users:(W)"]).output()?.status;
+    assert!(status.success());
+    assert!(refused(&staged));
+    Ok(())
+}
+
+
+#[test]
+fn identical_bytes_behind_a_reparse_point_are_refused() -> TestResult {
+    let staged = staged("OstyrT952A3Link")?;
+    let real = staged.directory.path.join("real.exe");
+    std::fs::write(&real, FAKE_BYTES)?;
+    std::os::windows::fs::symlink_file(&real, &staged.target)?;
+    assert!(refused(&staged));
+    Ok(())
+}
+
+
+#[test]
+fn a_target_grown_far_past_the_bound_is_refused_without_reading_it_whole() -> TestResult {
+    let staged = staged("OstyrT952A3Grown")?;
+    install_executable(&staged.source, &staged.directory)?;
+    OpenOptions::new().write(true).open(&staged.target)?.set_len(GROWN_BYTES)?;
+    assert!(refused(&staged));
     Ok(())
 }
 
@@ -163,7 +258,7 @@ fn a_service_is_registered_once_and_an_executable_others_can_write_is_refused() 
     };
     let program_dir = create_protected_directory(&program)?;
     let data_dir = create_protected_directory(&data)?;
-    let installed = install_executable(&std::env::current_exe()?, &program_dir)?;
+    let (Installed::Created(installed) | Installed::Reused(installed)) = install_executable(&std::env::current_exe()?, &program_dir)?;
     let spec = ServiceSpec {
         name: name.clone(),
         executable: installed.display().to_string(),
@@ -200,5 +295,146 @@ fn the_dispatcher_refuses_a_console_run_and_a_second_start() -> TestResult {
         run_service("OstyrT952A", dummy_body, Duration::ZERO),
         Err(ServiceError::BadStopBudget { .. })
     ));
+    Ok(())
+}
+
+
+#[test]
+fn identical_bytes_behind_a_second_name_of_a_file_users_can_write_are_refused() -> TestResult {
+    let staged = staged("OstyrT952A3Alias")?;
+    let outside = staged.source.with_file_name("outside.exe");
+    std::fs::write(&outside, FAKE_BYTES)?;
+    let shown = outside.display().to_string();
+    assert!(Command::new("icacls")
+        .args([shown.as_str(), "/grant", "Users:(W)"])
+        .output()?
+        .status
+        .success());
+    std::fs::hard_link(&outside, &staged.target)?;
+    assert!(refused(&staged));
+    Ok(())
+}
+
+
+fn mark(path: &Path, extension: &str) {
+    if let Err(error) = std::fs::write(path.with_extension(extension), b"") {
+        tracing::warn!(%error, "marker not written");
+    }
+}
+
+
+fn leave(_path: &Path) {}
+
+
+fn try_to_change(path: &Path) {
+    if OpenOptions::new().write(true).open(path).is_ok() {
+        mark(path, "written");
+    }
+    if std::fs::rename(path, path.with_extension("moved")).is_ok() {
+        mark(path, "renamed");
+    }
+    mark(path, "ran");
+}
+
+
+#[test]
+fn a_judged_target_cannot_be_written_or_renamed_before_its_bytes_are_read() -> TestResult {
+    let staged = staged("OstyrT952A3Held")?;
+    install_executable(&staged.source, &staged.directory)?;
+    let reused = install_executable_with(
+        &staged.source,
+        &staged.directory,
+        &InstallHooks {
+            after_judge: try_to_change,
+            after_read: leave,
+        },
+    )?;
+    assert!(matches!(reused, Installed::Reused(_)));
+    assert!(staged.target.with_extension("ran").exists());
+    assert!(!staged.target.with_extension("written").exists());
+    assert!(!staged.target.with_extension("renamed").exists());
+    assert!(staged.target.exists());
+    Ok(())
+}
+
+
+const RACE_DRIVE: &str = "Y:";
+
+
+const RACE_PROGRAM: &str = "Y:\\prog";
+
+
+fn race_root(side: &str) -> PathBuf {
+    Path::new(PROGRAM_FILES).join(format!("OstyrT952A3Race{side}{}", std::process::id()))
+}
+
+
+fn point_drive(side: &str) {
+    let target = race_root(side).display().to_string();
+    let removed = Command::new("subst").args([RACE_DRIVE, "/D"]).output();
+    let made = Command::new("subst").args([RACE_DRIVE, target.as_str()]).output();
+    if let Err(error) = removed.and(made) {
+        tracing::warn!(%error, side, "drive not pointed");
+    }
+}
+
+
+fn to_untrusted_side(_path: &Path) {
+    point_drive("B");
+}
+
+
+fn back_to_trusted_side(_path: &Path) {
+    point_drive("A");
+}
+
+
+struct Drive;
+
+
+impl Drop for Drive {
+    fn drop(&mut self) {
+        if let Err(error) = Command::new("subst").args([RACE_DRIVE, "/D"]).output() {
+            tracing::warn!(%error, "drive cleanup failed");
+        }
+    }
+}
+
+
+#[test]
+fn a_target_is_never_read_again_by_path_after_it_is_judged() -> TestResult {
+    let source_directory = std::env::temp_dir().join(unique("OstyrT952A3RaceSource"));
+    std::fs::create_dir_all(&source_directory)?;
+    let source = source_directory.join("fake-agent.exe");
+    std::fs::write(&source, FAKE_BYTES)?;
+    let _cleanup = Cleanup {
+        directories: vec![race_root("A"), race_root("B"), source_directory],
+        service: None,
+    };
+    let _drive = Drive;
+    std::fs::create_dir_all(race_root("A"))?;
+    create_protected_directory(&race_root("A").join("prog"))?;
+    std::fs::create_dir_all(race_root("B").join("prog"))?;
+    let untrusted = race_root("B").join("prog").join("fake-agent.exe");
+    std::fs::write(&untrusted, FAKE_BYTES)?;
+    let shown = untrusted.display().to_string();
+    assert!(Command::new("icacls")
+        .args([shown.as_str(), "/grant", "Users:(W)"])
+        .output()?
+        .status
+        .success());
+    point_drive("A");
+    let directory = create_protected_directory(Path::new(RACE_PROGRAM))?;
+    let mut altered = FAKE_BYTES.to_vec();
+    altered.push(b'!');
+    std::fs::write(directory.path.join("fake-agent.exe"), &altered)?;
+    let hooks = InstallHooks {
+        after_judge: to_untrusted_side,
+        after_read: back_to_trusted_side,
+    };
+    let outcome = install_executable_with(&source, &directory, &hooks);
+    point_drive("A");
+    assert!(matches!(outcome, Err(ServiceError::BinaryRefused { .. })), "{outcome:?}");
+    assert_eq!(std::fs::read(directory.path.join("fake-agent.exe"))?, altered);
     Ok(())
 }
