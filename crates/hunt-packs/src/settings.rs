@@ -1,3 +1,4 @@
+use crate::intel_trigger::{validate_intel_trigger, IntelTrigger, IntelTriggerError};
 use crate::schedule::MAX_GRACE_SECONDS;
 use crate::stat_model::{validate_stat_hunts, StatHunt};
 use crate::tick::{check_limits, TickError, TickLimits, DEFAULT_MAX_RUNS, DEFAULT_MAX_RUNS_PER_TICK, DEFAULT_MAX_TENANTS};
@@ -5,6 +6,8 @@ use core_config::error::ConfigError;
 use core_config::load::load_file;
 use core_config::reload::{open_engine, ReloadContext, ReloadEngine, Subscriber};
 use core_config::types::{ConfigState, SharedAuditFn};
+use intel_feeds::config::ClickhouseConfig;
+use metric_alerts::fetch::{load_fetch_settings, FetchError};
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +44,8 @@ pub struct HuntSettings {
     pub max_runs_per_tick: usize,
     #[serde(default)]
     pub stat_hunts: Vec<StatHunt>,
+    #[serde(default)]
+    pub intel_trigger: Option<IntelTrigger>,
 }
 
 
@@ -56,6 +61,12 @@ pub enum HuntSettingsError {
     AuditFile,
     #[error("stat_hunts: invalid `{0}`")]
     StatHunt(&'static str),
+    #[error("intel_trigger.readers can only change with a restart")]
+    IntelStartOnly,
+    #[error("intel_trigger: invalid")]
+    Intel(#[from] IntelTriggerError),
+    #[error("intel_trigger: the hunt ClickHouse settings could not be read")]
+    LoaderSettings(#[source] FetchError),
     #[error("tick limits refused")]
     Limits(#[from] TickError),
 }
@@ -90,8 +101,24 @@ pub fn validate_hunt(settings: &HuntSettings) -> Result<(), HuntSettingsError> {
         Err(HuntSettingsError::AuditFile)
     } else {
         validate_stat_hunts(&settings.stat_hunts).map_err(HuntSettingsError::StatHunt)?;
-        check_limits(&tick_limits(settings), settings.tenants.len()).map_err(HuntSettingsError::from)
+        check_limits(&tick_limits(settings), settings.tenants.len()).map_err(HuntSettingsError::from)?;
+        validate_intel(settings)
     }
+}
+
+
+/// The intel trigger, when present, against the tenants and the user of the hunt's own ClickHouse settings (read here).
+pub fn validate_intel(settings: &HuntSettings) -> Result<(), HuntSettingsError> {
+    settings.intel_trigger.as_ref().map_or(Ok(()), |trigger| {
+        let loader = load_fetch_settings(&settings.clickhouse_settings).map_err(HuntSettingsError::LoaderSettings)?;
+        validate_intel_trigger(trigger, &settings.tenants, &loader.user).map_err(HuntSettingsError::from)
+    })
+}
+
+
+/// The readers the settings name, none when the trigger is off.
+pub fn readers_of(settings: &HuntSettings) -> Vec<ClickhouseConfig> {
+    settings.intel_trigger.as_ref().map_or_else(Vec::new, |trigger| trigger.readers.clone())
 }
 
 
@@ -106,6 +133,7 @@ pub fn hunt_state(settings: &HuntSettings) -> ConfigState {
         ("grace_seconds", settings.grace_seconds.to_string()),
         ("max_runs_per_tick", settings.max_runs_per_tick.to_string()),
         ("stat_hunts", format!("{:?}", settings.stat_hunts)),
+        ("intel_trigger", format!("{:?}", settings.intel_trigger)),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
@@ -113,8 +141,8 @@ pub fn hunt_state(settings: &HuntSettings) -> ConfigState {
 }
 
 
-/// Validates a reload: the bounds, and `pg_settings` and `audit_file` equal to the ones the service started with.
-pub fn hunt_subscriber(started_with: PathBuf, started_audit: PathBuf) -> Subscriber<HuntSettings> {
+/// Validates a reload: the bounds, and `pg_settings`, `audit_file` and the intel readers equal to the ones the service started with.
+pub fn hunt_subscriber(started_with: PathBuf, started_audit: PathBuf, started_readers: Vec<ClickhouseConfig>) -> Subscriber<HuntSettings> {
     Subscriber {
         section: HUNT_SECTION.to_owned(),
         validate: Box::new(move |config| {
@@ -122,6 +150,9 @@ pub fn hunt_subscriber(started_with: PathBuf, started_audit: PathBuf) -> Subscri
             (config.pg_settings == started_with && config.audit_file == started_audit)
                 .then_some(())
                 .ok_or(HuntSettingsError::StartOnly)?;
+            (readers_of(config) == started_readers)
+                .then_some(())
+                .ok_or(HuntSettingsError::IntelStartOnly)?;
             Ok(())
         }),
         apply: Box::new(|_config| ()),
@@ -156,6 +187,6 @@ pub fn open_hunt_from(
     let mut engine = open_engine(Box::new(loader), hunt_state, Vec::new(), audit, context)?;
     engine
         .subscribers
-        .push(hunt_subscriber(first.pg_settings.clone(), first.audit_file.clone()));
+        .push(hunt_subscriber(first.pg_settings.clone(), first.audit_file.clone(), readers_of(&first)));
     Ok(engine)
 }
