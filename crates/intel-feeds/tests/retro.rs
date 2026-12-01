@@ -247,12 +247,12 @@ fn reply(status: StatusCode, code: Option<u32>, body: Box<dyn Read>) -> RetroRep
 }
 
 
-fn text(body: &str) -> Result<RetroReply, InsertClass> {
+fn text(body: &str) -> Result<RetroReply, RetroError> {
     Ok(reply(StatusCode::OK, None, Box::new(Cursor::new(body.as_bytes().to_vec()))))
 }
 
 
-fn failing(code: u32, status: StatusCode) -> Result<RetroReply, InsertClass> {
+fn failing(code: u32, status: StatusCode) -> Result<RetroReply, RetroError> {
     Ok(reply(status, Some(code), Box::new(Cursor::new(b"Code: not read".to_vec()))))
 }
 
@@ -295,29 +295,32 @@ fn run_with(
     start: OffsetDateTime,
     end: OffsetDateTime,
     previous_end: Option<OffsetDateTime>,
-    script: Vec<Result<RetroReply, InsertClass>>,
+    script: Vec<Result<RetroReply, RetroError>>,
 ) -> (Result<RetroRun, RetroError>, Vec<RetroRequest>) {
     let replies = RefCell::new(VecDeque::from(script));
     let seen = RefCell::new(Vec::new());
     let result = retro_run(settings, start, end, previous_end, &|| Duration::ZERO, &|request| {
         seen.borrow_mut().push(request.clone());
-        replies.borrow_mut().pop_front().unwrap_or(Err(InsertClass::Rejected))
+        replies
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(Err(RetroError::Refused(InsertClass::Rejected)))
     });
     (result, seen.into_inner())
 }
 
 
-fn run_ok(script: Vec<Result<RetroReply, InsertClass>>) -> (Result<RetroRun, RetroError>, Vec<RetroRequest>) {
+fn run_ok(script: Vec<Result<RetroReply, RetroError>>) -> (Result<RetroRun, RetroError>, Vec<RetroRequest>) {
     run_with(&settings(), START, END, None, script)
 }
 
 
-fn clean() -> Result<RetroReply, InsertClass> {
+fn clean() -> Result<RetroReply, RetroError> {
     text(&format!("{}\n", CLEAN_NAMES.join("\n")))
 }
 
 
-fn three_replies(not_an_ip: &str, body: &str) -> Vec<Result<RetroReply, InsertClass>> {
+fn three_replies(not_an_ip: &str, body: &str) -> Vec<Result<RetroReply, RetroError>> {
     vec![clean(), text("0\n"), text(not_an_ip), text(body)]
 }
 
@@ -333,7 +336,7 @@ fn pins(result_rows: &str) -> String {
 }
 
 
-fn error_of(script: Vec<Result<RetroReply, InsertClass>>) -> Result<RetroError, Box<dyn std::error::Error>> {
+fn error_of(script: Vec<Result<RetroReply, RetroError>>) -> Result<RetroError, Box<dyn std::error::Error>> {
     run_ok(script).0.err().ok_or_else(|| "the run succeeded".into())
 }
 
@@ -806,7 +809,7 @@ fn exception_codes_map_to_fixed_errors_and_the_text_is_never_read() -> TestResul
     ));
     assert!(refusal(StatusCode::OK, Some(CODE_TIMEOUT)).is_none());
     assert!(matches!(
-        error_of(vec![Err(InsertClass::Timeout)])?,
+        error_of(vec![Err(RetroError::Refused(InsertClass::Timeout))])?,
         RetroError::Refused(InsertClass::Timeout)
     ));
     Ok(())
@@ -818,7 +821,7 @@ fn a_spent_deadline_sends_nothing_and_each_request_gets_what_is_left() -> TestRe
     let sent = Cell::new(0);
     let spent = retro_run(&settings(), START, END, None, &|| Duration::from_millis(TIMEOUT_MS), &|_| {
         sent.set(sent.get() + 1);
-        Err(InsertClass::Rejected)
+        Err(RetroError::Refused(InsertClass::Rejected))
     });
     assert!(matches!(spent, Err(RetroError::Timeout)));
     assert_eq!(sent.get(), 0);
@@ -836,7 +839,10 @@ fn a_spent_deadline_sends_nothing_and_each_request_gets_what_is_left() -> TestRe
         },
         &|request| {
             remaining.borrow_mut().push(request.remaining);
-            replies.borrow_mut().pop_front().unwrap_or(Err(InsertClass::Rejected))
+            replies
+                .borrow_mut()
+                .pop_front()
+                .unwrap_or(Err(RetroError::Refused(InsertClass::Rejected)))
         },
     );
     assert!(later.is_ok());

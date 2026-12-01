@@ -178,6 +178,21 @@ pub const MAX_RETRO_ROWS_TO_GROUP: u64 = 10_000_000;
 pub const MAX_RETRO_BYTES: u64 = (MAX_RETRO_MATCHES as u64 + 1) * MAX_LINE_BYTES as u64;
 
 
+/// Values per `statements_for` call.
+pub const MAX_RETRO_VALUES: usize = 500;
+
+
+/// The whole request URL text of the real sender, under the 65 534 bytes `http` accepts in a path and query.
+pub const MAX_RETRO_URL_BYTES: usize = 65_000;
+
+
+/// An IP or CIDR value is at most 43 ASCII bytes (`[0-9a-f.:/]`, an IPv6 network with its prefix).
+pub const MAX_RETRO_VALUE_BYTES: usize = 43;
+
+
+pub const HEX_CHARS_PER_BYTE: usize = 2;
+
+
 pub const MAX_RETRO_SCALAR_BYTES: u64 = 64;
 
 
