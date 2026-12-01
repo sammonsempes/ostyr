@@ -115,6 +115,7 @@ fn poll_of(drained: Drained) -> Vec<ProbeDrain> {
     vec![ProbeDrain {
         name: "exec",
         drained: ProbeDrained::Exec(drained),
+        own_skipped: None,
     }]
 }
 
@@ -129,6 +130,7 @@ fn spin_until_stop(stop: &AtomicBool) {
 fn probe_loaded(
     stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -145,6 +147,7 @@ fn probe_loaded(
 fn probe_attached_only(
     stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -157,6 +160,7 @@ fn probe_attached_only(
 fn probe_slow(
     stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -168,6 +172,7 @@ fn probe_slow(
 fn probe_failing(
     _stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -181,6 +186,7 @@ fn probe_failing(
 fn probe_panicking(
     _stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -475,9 +481,9 @@ fn an_agent_built_without_the_loader_names_the_failure() -> TestResult {
     let stop = AtomicBool::new(false);
     let mut sink = |_: Vec<ProbeDrain>| {};
     let mut attached = |_: &[FileProbeUnavailable], _: bool| {};
-    assert_eq!(not_built(&stop, 1, &mut attached, &mut sink), Err(LoadError::NotBuilt));
+    assert_eq!(not_built(&stop, 1, 0, &mut attached, &mut sink), Err(LoadError::NotBuilt));
     let production: ProbeFn = PRODUCTION_PROBE;
-    assert_eq!(production(&stop, 1, &mut attached, &mut sink), Err(LoadError::NotBuilt));
+    assert_eq!(production(&stop, 1, 0, &mut attached, &mut sink), Err(LoadError::NotBuilt));
     Ok(())
 }
 
@@ -680,6 +686,7 @@ fn lossy(limited: u64) -> Result<Drained, Box<dyn std::error::Error>> {
 fn probe_lossy_then_stopped(
     stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -696,6 +703,7 @@ fn probe_lossy_then_stopped(
 fn probe_lossy_then_panicking(
     _stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -807,6 +815,7 @@ fn release_file() -> std::path::PathBuf {
 fn probe_held_until_released(
     stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -876,6 +885,7 @@ fn release_hold(name: &str) -> io::Result<()> {
 fn probe_attached_then_panicking(
     stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -888,6 +898,7 @@ fn probe_attached_then_panicking(
 fn probe_deaf_unreported(
     _stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -900,6 +911,7 @@ fn probe_deaf_unreported(
 fn probe_deaf_reported(
     _stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -912,6 +924,7 @@ fn probe_deaf_reported(
 fn probe_deaf_unattached(
     _stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     _attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1057,6 +1070,7 @@ fn attach_failure() -> LoadError {
 fn probe_file_loaded(
     stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1069,6 +1083,7 @@ fn probe_file_loaded(
 fn probe_file_failed(
     stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1255,6 +1270,7 @@ fn a_panic_after_the_attach_closes_the_file_probe_loaded_record() -> TestResult 
 fn probe_attached_then_failing(
     _stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     _deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1299,6 +1315,11 @@ fn file_record() -> FileRecord {
 
 
 fn file_poll() -> Vec<ProbeDrain> {
+    file_poll_skipping(None)
+}
+
+
+fn file_poll_skipping(own_skipped: Option<KernelDropped>) -> Vec<ProbeDrain> {
     let report = DrainReport {
         delivered: 1,
         refused: 0,
@@ -1314,13 +1335,74 @@ fn file_poll() -> Vec<ProbeDrain> {
             records: vec![file_record()],
             report,
         }),
+        own_skipped,
     }]
+}
+
+
+fn probe_echoing_the_tgid(
+    stop: &AtomicBool,
+    _max_polls: u32,
+    own_tgid: u32,
+    attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
+    deliver: &mut dyn FnMut(Vec<ProbeDrain>),
+) -> ProbeResult {
+    attached(&[], true);
+    deliver(file_poll_skipping(Some(KernelDropped::Counted(u64::from(own_tgid)))));
+    spin_until_stop(stop);
+    Ok(1)
+}
+
+
+fn kernel_skip_in_status(initial_namespace: bool) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let _log = scoped_logging();
+    let sink = audit()?;
+    let directory = tempdir()?;
+    let fresh = fresh_environment(probe_echoing_the_tgid, directory.path());
+    let env = ProbeEnv {
+        sink: ExecSink {
+            settings: Arc::new(ArcSwap::from_pointee(SourceSettings {
+                max_spool_bytes: FILE_SPOOL_BYTES,
+                ..SourceSettings::default()
+            })),
+            own: OwnProcess {
+                pid: OWN_PID,
+                initial_namespace,
+            },
+            ..fresh.sink
+        },
+        ..fresh_environment(probe_echoing_the_tgid, directory.path())
+    };
+    let started = tick(Controller::default(), true, 0, &env, sink.audit.as_ref());
+    wait_until(|| loaded(&started))?;
+    let stopping = tick(started, false, 1, &env, sink.audit.as_ref());
+    wait_until(|| finished(&stopping))?;
+    let events = spooled_datasets(&env)?;
+    events
+        .into_iter()
+        .find(|event| event.pointer("/event/dataset") == Some(&"ostyr.file_probe.status".into()))
+        .ok_or_else(|| "no file status".into())
+}
+
+
+#[test]
+fn the_probe_thread_gets_the_agents_tgid_only_in_the_initial_pid_namespace() -> TestResult {
+    let initial = kernel_skip_in_status(true)?;
+    assert_eq!(
+        initial.pointer("/ostyr/file_probe/own_agent_kernel"),
+        Some(&u64::from(OWN_PID).into()),
+        "{initial}"
+    );
+    let other = kernel_skip_in_status(false)?;
+    assert_eq!(other.pointer("/ostyr/file_probe/own_agent_kernel"), Some(&0.into()), "{other}");
+    Ok(())
 }
 
 
 fn probe_file_records(
     stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {
@@ -1375,6 +1457,7 @@ fn file_records_reach_the_spool_and_the_disable_leaves_a_final_file_status() -> 
 fn probe_file_records_twice(
     stop: &AtomicBool,
     _max_polls: u32,
+    _own_tgid: u32,
     attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> ProbeResult {

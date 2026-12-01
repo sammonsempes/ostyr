@@ -1,8 +1,8 @@
 #![cfg(target_os = "linux")]
 
 use ebpf_probes::shape::{
-    check_object_bytes, check_object_bytes_for, AttachKind, ProbeSpec, RecordKind, ShapeError, DROPS_NAME, EXEC_PROBE, FILE_DROPS_NAME, FILE_PROBE,
-    FILE_PROGRAM_NAME, FILE_RING_NAME, PROBE_TABLE, PROGRAM_NAME, RING_NAME, RODATA_NAME,
+    check_object_bytes, check_object_bytes_for, AttachKind, ProbeSpec, RecordKind, ShapeError, DROPS_NAME, EXEC_PROBE, FILE_DROPS_NAME,
+    FILE_OWN_SKIPPED_NAME, FILE_PROBE, FILE_PROGRAM_NAME, FILE_RING_NAME, OWN_TGID_GLOBAL, PROBE_TABLE, PROGRAM_NAME, RING_NAME, RODATA_NAME,
 };
 use std::error::Error;
 
@@ -464,6 +464,7 @@ fn second_probe() -> ProbeSpec {
         program: SECOND_PROGRAM,
         ring: SECOND_RING,
         drops: SECOND_DROPS,
+        skipped: None,
         events: "second events",
         attach: AttachKind::TracePoint {
             category: "sched",
@@ -498,6 +499,7 @@ fn the_probe_names_and_every_ring_drops_and_program_name_of_the_table_are_unique
     let mut names: Vec<&str> = PROBE_TABLE
         .iter()
         .flat_map(|spec| [spec.name, spec.ring, spec.drops, spec.program])
+        .chain(PROBE_TABLE.iter().filter_map(|spec| spec.skipped))
         .collect();
     let total = names.len();
     names.sort_unstable();
@@ -514,6 +516,7 @@ fn both_spec() -> Spec {
     let mut both = good_spec();
     both.maps.push((FILE_RING_NAME.to_string(), MAP_TYPE_RINGBUF, 0));
     both.maps.push((FILE_DROPS_NAME.to_string(), MAP_TYPE_PERCPU_ARRAY, 0));
+    both.maps.push((FILE_OWN_SKIPPED_NAME.to_string(), MAP_TYPE_PERCPU_ARRAY, 0));
     both.programs.push((FILE_SECTION.to_string(), FILE_PROGRAM_NAME.to_string()));
     both
 }
@@ -530,7 +533,7 @@ fn the_production_object_needs_both_probes() -> Result<(), Box<dyn Error>> {
         Err(ShapeError::MissingProgram(FILE_PROGRAM_NAME))
     );
     let mut wrong_map = both_spec();
-    wrong_map.maps.pop();
+    wrong_map.maps.retain(|(name, _, _)| name != FILE_DROPS_NAME);
     wrong_map.maps.push((FILE_DROPS_NAME.to_string(), MAP_TYPE_HASH, 0));
     assert_eq!(check_object_bytes(&elf_of(&wrong_map)?), Err(ShapeError::WrongMapType(FILE_DROPS_NAME)));
     let mut wrong_type = both_spec();
@@ -555,6 +558,31 @@ fn the_production_object_needs_both_probes() -> Result<(), Box<dyn Error>> {
         assert_eq!(check_object_bytes(&elf_of(&other)?), Err(ShapeError::WrongProgramType(FILE_PROGRAM_NAME)));
         Ok(())
     })?;
+    Ok(())
+}
+
+
+#[test]
+fn the_file_probe_names_its_own_skip_map_and_the_exec_probe_none() -> Result<(), Box<dyn Error>> {
+    assert_eq!((EXEC_PROBE.skipped, FILE_PROBE.skipped), (None, Some(FILE_OWN_SKIPPED_NAME)));
+    assert_eq!(FILE_OWN_SKIPPED_NAME, "FILE_OWN_SKIPPED");
+    assert_eq!(OWN_TGID_GLOBAL, "OWN_TGID");
+    Ok(())
+}
+
+
+#[test]
+fn the_skip_map_must_exist_be_a_per_cpu_array_and_belong_to_the_table() -> Result<(), Box<dyn Error>> {
+    let mut missing = both_spec();
+    missing.maps.retain(|(name, _, _)| name != FILE_OWN_SKIPPED_NAME);
+    assert_eq!(check_object_bytes(&elf_of(&missing)?), Err(ShapeError::MissingMap(FILE_OWN_SKIPPED_NAME)));
+    let mut wrong = both_spec();
+    wrong.maps.retain(|(name, _, _)| name != FILE_OWN_SKIPPED_NAME);
+    wrong.maps.push((FILE_OWN_SKIPPED_NAME.to_string(), MAP_TYPE_RINGBUF, 0));
+    assert_eq!(check_object_bytes(&elf_of(&wrong)?), Err(ShapeError::WrongMapType(FILE_OWN_SKIPPED_NAME)));
+    let mut stray = good_spec();
+    stray.maps.push((FILE_OWN_SKIPPED_NAME.to_string(), MAP_TYPE_PERCPU_ARRAY, 0));
+    assert_eq!(check_object_bytes_for(&elf_of(&stray)?, &[EXEC_PROBE]), Err(ShapeError::ExtraMap));
     Ok(())
 }
 

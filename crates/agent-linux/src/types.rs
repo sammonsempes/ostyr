@@ -87,9 +87,9 @@ pub type SharedExecProbe = Arc<ArcSwap<ExecProbeSettings>>;
 pub type ProbeResult = Result<u32, LoadError>;
 
 
-/// Loads the probes, calls the first closure once attached (the file probes that did not load or attach, whether file creation by a read-only open goes unseen) and polls until the flag is set (production: `ebpf_probes::loader::run_exec_probe` when built with `ebpf`, else `not_built`); a test double injects any outcome.
+/// Loads the probes (the third argument is the tgid the file program skips in the kernel, 0 for none), calls the first closure once attached (the file probes that did not load or attach, whether file creation by a read-only open goes unseen) and polls until the flag is set (production: `ebpf_probes::loader::run_exec_probe` when built with `ebpf`, else `not_built`); a test double injects any outcome.
 #[cfg(target_os = "linux")]
-pub type ProbeFn = fn(&AtomicBool, u32, &mut dyn FnMut(&[FileProbeUnavailable], bool), &mut dyn FnMut(Vec<ProbeDrain>)) -> ProbeResult;
+pub type ProbeFn = fn(&AtomicBool, u32, u32, &mut dyn FnMut(&[FileProbeUnavailable], bool), &mut dyn FnMut(Vec<ProbeDrain>)) -> ProbeResult;
 
 
 #[cfg(target_os = "linux")]

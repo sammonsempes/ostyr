@@ -72,7 +72,7 @@ struct Run {
 
 fn probe() -> Result<Probe, Box<dyn Error>> {
     let bytes = read_object(Path::new(EXEC_OBJECT_PATH))?;
-    let mut loaded = prepare_exec_probe_from_bytes(&bytes)?;
+    let mut loaded = prepare_exec_probe_from_bytes(&bytes, 0)?;
     attach_probes(&mut loaded)?;
     assert!(loaded.unavailable.is_empty(), "{:?}", loaded.unavailable);
     Ok(loaded)

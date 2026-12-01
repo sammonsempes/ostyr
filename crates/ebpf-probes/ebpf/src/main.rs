@@ -107,6 +107,10 @@ static EXEC_FILENAME_LOC_OFFSET: u64 = FILENAME_UNAVAILABLE;
 
 
 #[no_mangle]
+static OWN_TGID: u64 = 0;
+
+
+#[no_mangle]
 static REAL_PARENT_OFFSET: u64 = 0;
 
 
@@ -180,6 +184,10 @@ static FILE_EVENTS: RingBuf = RingBuf::with_byte_size(FILE_RING_BYTES, 0);
 
 #[map]
 static FILE_DROPS: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
+
+
+#[map]
+static FILE_OWN_SKIPPED: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 
 
 extern "C" {
@@ -426,19 +434,34 @@ fn fill_file_record(bytes: &mut [u8], file: *const u8, flags: u32, mode: u32) ->
 }
 
 
+fn is_own_tgid() -> bool {
+    let own = global_value(&OWN_TGID);
+    own != 0 && bpf_get_current_pid_tgid().wrapping_shr(WORD_BITS) == own
+}
+
+
+fn record_file(file: *const u8, flags: u32, mode: u32) {
+    match FILE_EVENTS.reserve_bytes(FILE_RECORD_BYTES, 0) {
+        Some(mut entry) => {
+            if fill_file_record(&mut entry, file, flags, mode).is_some() {
+                entry.submit(0);
+            } else {
+                entry.discard(0);
+            }
+        }
+        None => count_drop(&FILE_DROPS),
+    }
+}
+
+
 fn emit_file(file: *const u8) {
     let mode = u32_at(file, &FILE_MODE_OFFSET);
     let flags = u32_at(file, &FILE_FLAGS_OFFSET);
     if mode & (FMODE_WRITE | FMODE_CREATED) != 0 || flags & O_TRUNC != 0 {
-        match FILE_EVENTS.reserve_bytes(FILE_RECORD_BYTES, 0) {
-            Some(mut entry) => {
-                if fill_file_record(&mut entry, file, flags, mode).is_some() {
-                    entry.submit(0);
-                } else {
-                    entry.discard(0);
-                }
-            }
-            None => count_drop(&FILE_DROPS),
+        if is_own_tgid() {
+            count_drop(&FILE_OWN_SKIPPED);
+        } else {
+            record_file(file, flags, mode);
         }
     }
 }

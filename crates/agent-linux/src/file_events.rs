@@ -3,7 +3,7 @@ use crate::kill::INIT_PID_NAMESPACE_INODE;
 use crate::spool::append_within;
 use crate::types::NamespaceFn;
 use core_audit::ecs::ECS_VERSION;
-use ebpf_probes::drain::{DrainReport, Drained, ProbeDrain, ProbeDrained};
+use ebpf_probes::drain::{DrainReport, Drained, KernelDropped, ProbeDrain, ProbeDrained};
 use ebpf_probes::record::FileRecord;
 use serde_json::{json, Map, Value};
 use std::io;
@@ -42,6 +42,15 @@ pub struct OwnProcess {
 }
 
 
+/// What the kernel program skipped for the agent's own tgid, apart from every loss: the cumulative delta, and how many drains could not read or went down.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct OwnKernel {
+    pub skipped: u64,
+    pub unknown: u64,
+    pub went_down: u64,
+}
+
+
 /// The records of one drain split by what the agent does with them.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FileBatch {
@@ -59,6 +68,7 @@ pub struct FileDelivery {
     pub losses: FileLosses,
     pub last_status: Option<u64>,
     pub own_agent: u64,
+    pub own_kernel: OwnKernel,
 }
 
 
@@ -105,6 +115,47 @@ pub fn own_process(namespace: NamespaceFn, pid: u32) -> OwnProcess {
 }
 
 
+/// The tgid the kernel file program skips: the agent's own, only in the initial pid namespace where it matches a record's `pid`, else 0 (nothing skipped).
+pub fn kernel_own_tgid(own: &OwnProcess) -> u32 {
+    if own.initial_namespace {
+        own.pid
+    } else {
+        0
+    }
+}
+
+
+/// The kernel skip count of the file probe in a poll's drains (none when the file probe is not attached).
+pub fn file_own_skipped(drains: &[ProbeDrain]) -> Option<KernelDropped> {
+    drains.iter().find_map(|entry| match entry.drained {
+        ProbeDrained::File(_) => entry.own_skipped,
+        ProbeDrained::Exec(_) => None,
+    })
+}
+
+
+/// Adds one poll's kernel skip count: a failed read or a lower counter is counted apart, never as 0 skipped.
+pub fn add_own_kernel(state: FileDelivery, skipped: Option<KernelDropped>) -> FileDelivery {
+    let own = state.own_kernel;
+    let own_kernel = match skipped {
+        None => own,
+        Some(KernelDropped::Counted(count)) => OwnKernel {
+            skipped: own.skipped.saturating_add(count),
+            ..own
+        },
+        Some(KernelDropped::Unknown) => OwnKernel {
+            unknown: own.unknown.saturating_add(1),
+            ..own
+        },
+        Some(KernelDropped::CounterWentDown) => OwnKernel {
+            went_down: own.went_down.saturating_add(1),
+            ..own
+        },
+    };
+    FileDelivery { own_kernel, ..state }
+}
+
+
 /// The lines of a drain: the agent's own records (initial namespace only) or every record (other namespace) are counted, never written.
 pub fn file_lines(records: &[FileRecord], offset: i128, line_limit: usize, own: &OwnProcess) -> FileBatch {
     let foreign: Vec<&FileRecord> = records.iter().filter(|record| own.initial_namespace && record.pid != own.pid).collect();
@@ -147,7 +198,7 @@ pub fn file_status_due(losses: &FileLosses, last_status: Option<u64>, now: u64) 
 
 
 /// The file status event: every count under its own name, as the exec status.
-pub fn file_status_line(losses: &FileLosses, own_agent: u64, timestamp: &str) -> String {
+pub fn file_status_line(losses: &FileLosses, own_agent: u64, own_kernel: &OwnKernel, timestamp: &str) -> String {
     let base = &losses.base;
     json!({
         "@timestamp": timestamp,
@@ -162,6 +213,9 @@ pub fn file_status_line(losses: &FileLosses, own_agent: u64, timestamp: &str) ->
             "oversized": losses.oversized,
             "pid_namespace": losses.pid_namespace,
             "own_agent": own_agent,
+            "own_agent_kernel": own_kernel.skipped,
+            "own_agent_kernel_unknown": own_kernel.unknown,
+            "own_agent_kernel_went_down": own_kernel.went_down,
             "counter_unknown": base.counter_unknown,
             "counter_went_down": base.counter_went_down,
             "recursion_missed": base.recursion_missed,
@@ -201,7 +255,7 @@ pub fn deliver_file(sink: &ExecSink, state: FileDelivery, drained: &Drained<File
     let now = (sink.monotonic)();
     let status: Vec<String> = status_timestamp((sink.offset)(), now)
         .iter()
-        .map(|text| file_status_line(&pending, own_agent, text))
+        .map(|text| file_status_line(&pending, own_agent, &state.own_kernel, text))
         .collect();
     let sent = file_status_due(&pending, state.last_status, now)
         && !status.is_empty()
@@ -214,12 +268,14 @@ pub fn deliver_file(sink: &ExecSink, state: FileDelivery, drained: &Drained<File
             losses: FileLosses::default(),
             last_status: Some(now),
             own_agent,
+            own_kernel: state.own_kernel,
         }
     } else {
         FileDelivery {
             losses: pending,
             last_status: state.last_status,
             own_agent,
+            own_kernel: state.own_kernel,
         }
     })
 }
@@ -254,14 +310,20 @@ pub fn file_drain(drains: &[ProbeDrain]) -> Option<&Drained<FileRecord>> {
 }
 
 
+/// Whether the delivery state holds anything a final status must report: losses, own-agent drops in user space or skips in the kernel.
+pub fn file_pending(state: &FileDelivery) -> bool {
+    state.losses != FileLosses::default() || state.own_agent > 0 || state.own_kernel != OwnKernel::default()
+}
+
+
 /// The pending file counts and the own-agent total as one status line within the whole `max_spool_bytes`, whatever the interval; `false` when there is nothing to say or the bound refuses it.
 pub fn final_file_status(sink: &ExecSink, state: &FileDelivery) -> io::Result<bool> {
     let bound = sink.settings.load().max_spool_bytes;
     let status: Vec<String> = status_timestamp((sink.offset)(), (sink.monotonic)())
         .iter()
-        .map(|text| file_status_line(&state.losses, state.own_agent, text))
+        .map(|text| file_status_line(&state.losses, state.own_agent, &state.own_kernel, text))
         .collect();
-    if (state.losses == FileLosses::default() && state.own_agent == 0) || status.is_empty() {
+    if !file_pending(state) || status.is_empty() {
         Ok(false)
     } else {
         append_within(&sink.lock, &sink.spool, &sink.sending, bound, &status)

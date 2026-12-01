@@ -194,6 +194,12 @@ pub fn kernel_dropped(baseline: &mut u64, current: Option<u64>) -> KernelDropped
 }
 
 
+/// The kernel's own-agent skip count as a delta: a failed read of the map is `Unknown`, never 0.
+pub fn own_skipped<Failure>(baseline: &mut u64, read: Result<u64, Failure>) -> KernelDropped {
+    kernel_dropped(baseline, read.ok())
+}
+
+
 /// Turns the program's `recursion_misses` into a delta against its own baseline (from 0): unreadable is `Unknown`, never 0; a lower value is `CounterWentDown` and becomes the baseline.
 pub fn recursion_delta(baseline: &mut u64, current: FdinfoRead) -> RecursionMisses {
     match current {
@@ -362,6 +368,7 @@ pub enum ProbeDrained {
 pub struct ProbeDrain {
     pub name: &'static str,
     pub drained: ProbeDrained,
+    pub own_skipped: Option<KernelDropped>,
 }
 
 
@@ -389,6 +396,7 @@ pub fn with_exec(drains: Vec<ProbeDrain>) -> Vec<ProbeDrain> {
         std::iter::once(ProbeDrain {
             name: EXEC_PROBE_NAME,
             drained: ProbeDrained::Exec(missing_exec_drain()),
+            own_skipped: None,
         })
         .chain(drains)
         .collect()

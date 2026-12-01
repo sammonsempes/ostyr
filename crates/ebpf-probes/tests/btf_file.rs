@@ -120,7 +120,13 @@ const ONE_BIT: u32 = 1;
 const SPARSE: u64 = 1 << 40;
 
 
-const TASK_GLOBALS: usize = 2;
+const TASK_GLOBALS: usize = 3;
+
+
+const OWN_TGID_GLOBAL: &str = "OWN_TGID";
+
+
+const FILE_OWN_SKIPPED_NAME: &str = "FILE_OWN_SKIPPED";
 
 
 const EXEC_LOC_OFFSET: u32 = 8;
@@ -630,6 +636,14 @@ fn the_rodata_globals_carry_every_offset_under_the_names_the_kernel_program_decl
             "{name} is not declared by the kernel program"
         )
     });
+    assert!(
+        kernel.contains(&format!("static {OWN_TGID_GLOBAL}: u64 = 0;")),
+        "OWN_TGID is not declared by the kernel program"
+    );
+    assert!(
+        kernel.contains(&format!("static {FILE_OWN_SKIPPED_NAME}: PerCpuArray<u64>")),
+        "the skip map is not declared by the kernel program"
+    );
     let declared = kernel.matches(": u64 = 0;").count();
     assert_eq!(declared, GLOBAL_COUNT + TASK_GLOBALS);
     Ok(())

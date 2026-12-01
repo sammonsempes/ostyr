@@ -1,4 +1,4 @@
-use crate::file_events::{final_file_status, FileDelivery, FileLosses, OwnProcess};
+use crate::file_events::{file_pending, final_file_status, FileDelivery, OwnProcess};
 use crate::spool::append_within;
 use crate::types::{MonotonicFn, OffsetFn, SharedSource, SpoolLock};
 use core_audit::ecs::ECS_VERSION;
@@ -272,8 +272,8 @@ impl Drop for ThreadDelivery {
             self.state.losses != Losses::default(),
             "exec",
         );
-        let file_pending = self.file_state.losses != FileLosses::default() || self.file_state.own_agent > 0;
-        log_final_status(final_file_status(&self.sink, &self.file_state), file_pending, "file");
+        let owed = file_pending(&self.file_state);
+        log_final_status(final_file_status(&self.sink, &self.file_state), owed, "file");
     }
 }
 

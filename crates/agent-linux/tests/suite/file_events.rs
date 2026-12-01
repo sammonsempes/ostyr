@@ -4,9 +4,9 @@ use agent_channel::agent_app::AgentFile;
 use agent_channel::spool::line_limit;
 use agent_linux::exec_events::{timestamp_text, ExecSink, Losses, STATUS_INTERVAL_SECONDS};
 use agent_linux::file_events::{
-    add_file_report, deliver_file, deliver_file_or_stop, file_cap, file_drain, file_line, file_lines, file_status_due, file_status_line,
-    final_file_status, own_file_loss_text, own_process, FileDelivery, FileLosses, OwnProcess, DATASET_FILE, DATASET_FILE_STATUS, FILE_SPOOL_DIVISOR,
-    MAX_FILE_LINE_BYTES,
+    add_file_report, add_own_kernel, deliver_file, deliver_file_or_stop, file_cap, file_drain, file_line, file_lines, file_own_skipped, file_pending,
+    file_status_due, file_status_line, final_file_status, kernel_own_tgid, own_file_loss_text, own_process, FileDelivery, FileLosses, OwnKernel,
+    OwnProcess, DATASET_FILE, DATASET_FILE_STATUS, FILE_SPOOL_DIVISOR, MAX_FILE_LINE_BYTES,
 };
 use agent_linux::kill::INIT_PID_NAMESPACE_INODE;
 use agent_linux::model::SourceSettings;
@@ -475,6 +475,144 @@ fn own_agent_alone_never_makes_the_status_due_and_is_written_on_every_status_and
 
 
 #[test]
+fn the_kernel_filter_gets_the_tgid_only_from_the_initial_namespace_snapshot_and_zero_otherwise() -> TestResult {
+    assert_eq!(kernel_own_tgid(&OWN), OWN_PID);
+    assert_eq!(kernel_own_tgid(&FOREIGN_NAMESPACE), 0);
+    let snapshot = own_process(other_namespace, OWN_PID);
+    assert_eq!(kernel_own_tgid(&snapshot), 0);
+    let unreadable = own_process(unreadable_namespace, OWN_PID);
+    assert_eq!(kernel_own_tgid(&unreadable), 0);
+    Ok(())
+}
+
+
+fn exec_entry() -> ProbeDrain {
+    ProbeDrain {
+        name: "exec",
+        drained: ProbeDrained::Exec(Drained {
+            records: Vec::new(),
+            report: report(0),
+        }),
+        own_skipped: Some(KernelDropped::Counted(SOME_DROPPED)),
+    }
+}
+
+
+fn file_entry(own_skipped: Option<KernelDropped>) -> ProbeDrain {
+    ProbeDrain {
+        name: "file",
+        drained: ProbeDrained::File(drained(Vec::new())),
+        own_skipped,
+    }
+}
+
+
+#[test]
+fn the_file_entry_alone_gives_the_kernel_skip_count() -> TestResult {
+    assert_eq!(file_own_skipped(&[exec_entry()]), None);
+    assert_eq!(file_own_skipped(&[]), None);
+    let both = [exec_entry(), file_entry(Some(KernelDropped::Unknown))];
+    assert_eq!(file_own_skipped(&both), Some(KernelDropped::Unknown));
+    Ok(())
+}
+
+
+#[test]
+fn the_kernel_skip_count_accumulates_and_an_unreadable_or_lower_counter_is_never_zero_skipped() -> TestResult {
+    let counted = add_own_kernel(FileDelivery::default(), Some(KernelDropped::Counted(SOME_DROPPED)));
+    let twice = add_own_kernel(counted, Some(KernelDropped::Counted(1)));
+    assert_eq!(
+        twice.own_kernel,
+        OwnKernel {
+            skipped: SOME_DROPPED + 1,
+            unknown: 0,
+            went_down: 0
+        }
+    );
+    let unknown = add_own_kernel(twice, Some(KernelDropped::Unknown));
+    let down = add_own_kernel(unknown, Some(KernelDropped::CounterWentDown));
+    assert_eq!(
+        down.own_kernel,
+        OwnKernel {
+            skipped: SOME_DROPPED + 1,
+            unknown: 1,
+            went_down: 1
+        }
+    );
+    let unchanged = add_own_kernel(down.clone(), None);
+    assert_eq!(unchanged, down);
+    let saturated = add_own_kernel(
+        FileDelivery {
+            own_kernel: OwnKernel {
+                skipped: u64::MAX,
+                unknown: u64::MAX,
+                went_down: u64::MAX,
+            },
+            ..FileDelivery::default()
+        },
+        Some(KernelDropped::Counted(1)),
+    );
+    assert_eq!(saturated.own_kernel.skipped, u64::MAX);
+    let saturated_unknown = add_own_kernel(saturated, Some(KernelDropped::Unknown));
+    let saturated_down = add_own_kernel(saturated_unknown, Some(KernelDropped::CounterWentDown));
+    assert_eq!(
+        (saturated_down.own_kernel.unknown, saturated_down.own_kernel.went_down),
+        (u64::MAX, u64::MAX)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_kernel_skip_count_is_written_apart_from_the_losses_survives_a_delivery_and_makes_the_final_status() -> TestResult {
+    let fixture = make_fixture(clock_zero, ENVELOPE_LIMIT)?;
+    let skipped = add_own_kernel(FileDelivery::default(), Some(KernelDropped::Counted(SOME_DROPPED)));
+    let kept = deliver_file(&fixture.sink, skipped, &drained(vec![record(SOME_PID, "/a")]))?;
+    assert_eq!(kept.own_kernel.skipped, SOME_DROPPED);
+    assert_eq!(kept.losses, FileLosses::default());
+    assert!(final_file_status(&fixture.sink, &kept)?);
+    let status = datasets(&fixture.sink.spool, DATASET_FILE_STATUS)?;
+    let line = status.last().ok_or("no status")?;
+    assert_eq!(at(line, "/ostyr/file_probe/own_agent_kernel"), &Value::from(SOME_DROPPED));
+    assert_eq!(at(line, "/ostyr/file_probe/own_agent_kernel_unknown"), &Value::from(0));
+    assert_eq!(at(line, "/ostyr/file_probe/own_agent_kernel_went_down"), &Value::from(0));
+    assert_eq!(at(line, "/ostyr/file_probe/limited"), &Value::from(0));
+    let unknown = add_own_kernel(FileDelivery::default(), Some(KernelDropped::Unknown));
+    assert!(final_file_status(&fixture.sink, &unknown)?);
+    let last = datasets(&fixture.sink.spool, DATASET_FILE_STATUS)?;
+    assert_eq!(
+        last.last().map(|event| at(event, "/ostyr/file_probe/own_agent_kernel_unknown")),
+        Some(&1.into())
+    );
+    let quiet = FileDelivery::default();
+    assert!(!final_file_status(&fixture.sink, &quiet)?);
+    Ok(())
+}
+
+
+#[test]
+fn a_final_status_is_owed_for_losses_user_space_own_drops_or_kernel_skips_alone() -> TestResult {
+    assert!(!file_pending(&FileDelivery::default()));
+    let lost = FileDelivery {
+        losses: FileLosses {
+            oversized: 1,
+            ..FileLosses::default()
+        },
+        ..FileDelivery::default()
+    };
+    assert!(file_pending(&lost));
+    let own = FileDelivery {
+        own_agent: 1,
+        ..FileDelivery::default()
+    };
+    assert!(file_pending(&own));
+    let kernel = add_own_kernel(FileDelivery::default(), Some(KernelDropped::Unknown));
+    assert!(file_pending(&kernel));
+    Ok(())
+}
+
+
+#[test]
 fn the_cap_is_half_the_exec_cap() -> TestResult {
     assert_eq!(FILE_SPOOL_DIVISOR, SIXTEEN);
     assert_eq!(file_cap(MAX_SPOOL), MAX_SPOOL / FILE_SPOOL_DIVISOR);
@@ -574,16 +712,16 @@ fn the_status_carries_every_loss_count_of_the_kind_and_is_due_once_a_minute() ->
     assert!(!file_status_due(&FileLosses::default(), None, 0));
     assert!(!file_status_due(&losses, Some(1), STATUS_INTERVAL_SECONDS));
     assert!(file_status_due(&losses, Some(1), STATUS_INTERVAL_SECONDS + 1));
-    let line: Value = serde_json::from_str(&file_status_line(&losses, 0, &stamp()))?;
+    let line: Value = serde_json::from_str(&file_status_line(&losses, 0, &OwnKernel::default(), &stamp()))?;
     assert_eq!(at(&line, "/event/dataset"), DATASET_FILE_STATUS);
     assert_eq!(at(&line, "/ostyr/file_probe/limited"), SOME_LIMITED);
     assert_eq!(at(&line, "/ostyr/file_probe/kernel_dropped"), SOME_DROPPED);
     assert_eq!(at(&line, "/ostyr/file_probe/refused"), SOME_REFUSED);
     assert_eq!(at(&line, "/ostyr/file_probe/recursion_missed"), SOME_LIMITED);
     assert_eq!(at(&line, "/ostyr/file_probe/oversized"), 0);
-    assert!(siem_ingest::parse::check_message(file_status_line(&losses, 0, &stamp()).as_bytes(), ENVELOPE_LIMIT).is_ok());
+    assert!(siem_ingest::parse::check_message(file_status_line(&losses, 0, &OwnKernel::default(), &stamp()).as_bytes(), ENVELOPE_LIMIT).is_ok());
     assert!(siem_ingest::parse::check_message(file_line(&record(SOME_PID, "/a"), &stamp()).as_bytes(), ENVELOPE_LIMIT).is_ok());
-    assert!(siem_ingest::parse::check_message(file_status_line(&losses, 0, "").as_bytes(), ENVELOPE_LIMIT).is_err());
+    assert!(siem_ingest::parse::check_message(file_status_line(&losses, 0, &OwnKernel::default(), "").as_bytes(), ENVELOPE_LIMIT).is_err());
     Ok(())
 }
 
@@ -694,10 +832,12 @@ fn the_file_drain_of_a_poll_is_its_file_entry_or_none() -> TestResult {
             records: Vec::new(),
             report: report(0),
         }),
+        own_skipped: None,
     };
     let file = ProbeDrain {
         name: "file",
         drained: ProbeDrained::File(drained(vec![record(SOME_PID, "/a")])),
+        own_skipped: Some(KernelDropped::Counted(SOME_DROPPED)),
     };
     let only_exec = vec![exec.clone()];
     let polled = vec![exec, file];

@@ -22,6 +22,10 @@ rustix = { version = "1.1", features = ["fs"] }
 name = "exec_probe"
 required-features = ["ebpf-live-test"]
 
+[[example]]
+name = "own_probe"
+required-features = ["ebpf-live-test"]
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

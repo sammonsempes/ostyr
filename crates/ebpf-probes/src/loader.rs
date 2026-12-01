@@ -5,8 +5,8 @@ use crate::btf::{find_task_offsets, open_btf, read_btf_bytes, require_64_bit, Un
 use crate::btf_file::{exec_globals, find_exec_filename_offset, find_file_offsets, offset_globals, FileOffsets, EXEC_FILENAME_GLOBAL};
 use crate::capability::{create_unseen_from_reader, OSRELEASE_PATH};
 use crate::drain::{
-    classify_read, decode_batch, drain_read, finish_drain, missing_exec_drain, poll_loop, run_steps, sum_per_cpu, unknown_line, unsupported_text,
-    Decoder, Drained, UnknownLog, EXEC_DECODER, FILE_DECODER, MAX_DRAIN_PER_POLL,
+    classify_read, decode_batch, drain_read, finish_drain, missing_exec_drain, own_skipped, poll_loop, run_steps, sum_per_cpu, unknown_line,
+    unsupported_text, Decoder, Drained, UnknownLog, EXEC_DECODER, FILE_DECODER, MAX_DRAIN_PER_POLL,
 };
 pub use crate::drain::{ProbeDrain, ProbeDrained};
 use crate::error::{
@@ -15,7 +15,7 @@ use crate::error::{
 use crate::fdinfo::{read_fdinfo, FdinfoRead};
 use crate::limiter::Limiter;
 use crate::object::{read_object, EXEC_OBJECT_PATH};
-use crate::shape::{check_object_bytes_for, AttachKind, ProbeSpec, RecordKind, EXEC_PROBE, PROBE_TABLE};
+use crate::shape::{check_object_bytes_for, AttachKind, ProbeSpec, RecordKind, EXEC_PROBE, OWN_TGID_GLOBAL, PROBE_TABLE};
 use aya::maps::{MapData, MapError, PerCpuArray, RingBuf};
 use aya::programs::Program;
 use aya::{Btf, Ebpf, EbpfLoader};
@@ -29,6 +29,9 @@ use std::time::{Duration, Instant};
 const DROP_SLOT: u32 = 0;
 
 
+const NO_OWN_TGID: u32 = 0;
+
+
 pub struct ProgramHandle {
     pub fd: OwnedFd,
     pub id: u32,
@@ -39,6 +42,8 @@ pub struct ProbeState {
     pub spec: ProbeSpec,
     pub ring: RingBuf<MapData>,
     pub drops: PerCpuArray<MapData, u64>,
+    pub skipped: Option<PerCpuArray<MapData, u64>>,
+    pub skipped_baseline: u64,
     pub limiter: Limiter,
     pub baseline: u64,
     pub recursion_baseline: u64,
@@ -88,6 +93,14 @@ fn take_state(ebpf: &mut Ebpf, spec: &ProbeSpec, file_offsets: Result<FileOffset
         .take_map(spec.drops)
         .ok_or(LoadError::TakeMap(spec.drops))
         .and_then(|map| PerCpuArray::try_from(map).map_err(|_| LoadError::TakeMap(spec.drops)))?;
+    let skipped = spec
+        .skipped
+        .map(|name| {
+            ebpf.take_map(name)
+                .ok_or(LoadError::TakeMap(name))
+                .and_then(|map| PerCpuArray::try_from(map).map_err(|_| LoadError::TakeMap(name)))
+        })
+        .transpose()?;
     let handle = program_handle(ebpf, spec);
     let (first, _) = classify_read(read_recursion_misses(handle.as_ref()));
     let recursion_unsupported = first == FdinfoRead::Unsupported;
@@ -98,6 +111,8 @@ fn take_state(ebpf: &mut Ebpf, spec: &ProbeSpec, file_offsets: Result<FileOffset
         spec: *spec,
         ring,
         drops,
+        skipped,
+        skipped_baseline: 0,
         limiter: Limiter::default(),
         baseline: 0,
         recursion_baseline: 0,
@@ -156,19 +171,25 @@ fn kernel_create_unseen() -> bool {
 
 
 /// Loads every program of `table` and takes its maps from bytes already judged by `read_object`, without attaching; `check_object_bytes_for` judges the same bytes once, first.
-pub fn prepare_probes_from_bytes(bytes: &[u8], table: &[ProbeSpec]) -> Result<Probe, LoadError> {
-    prepare_probes_with(bytes, table, find_exec_filename_offset)
+pub fn prepare_probes_from_bytes(bytes: &[u8], table: &[ProbeSpec], own_tgid: u32) -> Result<Probe, LoadError> {
+    prepare_probes_with(bytes, table, own_tgid, find_exec_filename_offset)
 }
 
 
 /// `prepare_probes_from_bytes` with the exec filename lookup injected (a live test makes it refuse); the kernel BTF is read once, through one handle, for every offset.
-pub fn prepare_probes_with(bytes: &[u8], table: &[ProbeSpec], filename_offset: fn(&[u8]) -> Result<u32, Unsupported>) -> Result<Probe, LoadError> {
+pub fn prepare_probes_with(
+    bytes: &[u8],
+    table: &[ProbeSpec],
+    own_tgid: u32,
+    filename_offset: fn(&[u8]) -> Result<u32, Unsupported>,
+) -> Result<Probe, LoadError> {
     require_64_bit(usize::BITS)?;
     let btf = open_btf(Path::new(VMLINUX_BTF_PATH)).and_then(read_btf_bytes)?;
     let offsets = find_task_offsets(&btf)?;
     check_object_bytes_for(bytes, table)?;
     let real_parent = u64::from(offsets.real_parent);
     let tgid = u64::from(offsets.tgid);
+    let own = u64::from(own_tgid);
     let file_offsets = find_file_offsets(&btf);
     let file_globals = file_offsets.iter().flat_map(offset_globals).collect::<Vec<_>>();
     let (filename_location, filename_reason) = exec_globals(filename_offset(&btf));
@@ -178,7 +199,8 @@ pub fn prepare_probes_with(bytes: &[u8], table: &[ProbeSpec], filename_offset: f
     let mut loader = EbpfLoader::new();
     loader
         .override_global("REAL_PARENT_OFFSET", &real_parent, true)
-        .override_global("TGID_OFFSET", &tgid, true);
+        .override_global("TGID_OFFSET", &tgid, true)
+        .override_global(OWN_TGID_GLOBAL, &own, true);
     filename_location.iter().for_each(|value| {
         loader.override_global(EXEC_FILENAME_GLOBAL, value, true);
     });
@@ -202,9 +224,9 @@ pub fn prepare_probes_with(bytes: &[u8], table: &[ProbeSpec], filename_offset: f
 }
 
 
-/// Loads the production table without attaching.
-pub fn prepare_exec_probe_from_bytes(bytes: &[u8]) -> Result<Probe, LoadError> {
-    prepare_probes_from_bytes(bytes, &PROBE_TABLE)
+/// Loads the production table without attaching; the file program skips opens of `own_tgid` in the kernel (0 skips none).
+pub fn prepare_exec_probe_from_bytes(bytes: &[u8], own_tgid: u32) -> Result<Probe, LoadError> {
+    prepare_probes_from_bytes(bytes, &PROBE_TABLE, own_tgid)
 }
 
 
@@ -249,7 +271,7 @@ pub fn attach_exec_probe(probe: &mut Probe) -> Result<(), LoadError> {
 
 /// Loads and attaches the probe from bytes already judged by `read_object`.
 pub fn load_exec_probe_from_bytes(bytes: &[u8]) -> Result<Probe, LoadError> {
-    let mut probe = prepare_exec_probe_from_bytes(bytes)?;
+    let mut probe = prepare_exec_probe_from_bytes(bytes, NO_OWN_TGID)?;
     attach_exec_probe(&mut probe)?;
     Ok(probe)
 }
@@ -301,9 +323,17 @@ pub fn drain_probes(probe: &mut Probe, max_records: usize) -> Vec<ProbeDrain> {
     probe
         .states
         .iter_mut()
-        .map(|state| ProbeDrain {
-            name: state.spec.name,
-            drained: drain_state(state, max_records),
+        .map(|state| {
+            let drained = drain_state(state, max_records);
+            let skipped = state
+                .skipped
+                .as_ref()
+                .map(|map| own_skipped(&mut state.skipped_baseline, read_dropped(map)));
+            ProbeDrain {
+                name: state.spec.name,
+                drained,
+                own_skipped: skipped,
+            }
         })
         .collect()
 }
@@ -334,13 +364,14 @@ pub fn poll_exec(probe: &mut Probe, stop: &AtomicBool, max_polls: u32, max_recor
 pub fn run_exec_probe(
     stop: &AtomicBool,
     max_polls: u32,
+    own_tgid: u32,
     on_attached: &mut dyn FnMut(&[FileProbeUnavailable], bool),
     deliver: &mut dyn FnMut(Vec<ProbeDrain>),
 ) -> Result<u32, LoadError> {
     let bytes = read_object(Path::new(EXEC_OBJECT_PATH))?;
     run_steps(
         stop,
-        &mut || prepare_exec_probe_from_bytes(&bytes),
+        &mut || prepare_exec_probe_from_bytes(&bytes, own_tgid),
         &mut attach_probes,
         &mut |probe: &Probe| on_attached(&probe.unavailable, probe.create_unseen),
         &mut |probe: &mut Probe| poll_exec(probe, stop, max_polls, MAX_DRAIN_PER_POLL, deliver),
