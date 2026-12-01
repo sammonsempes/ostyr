@@ -1,22 +1,28 @@
-# Specification: open source XDR platform (hardened version)
-
-Nov 2, 2026 · @Samsam
+# Specification: Ostyr, a self-hosted IT platform for monitoring, device management and security
 
 ## 1. Vision and positioning
 
-An open source cyber platform, usable straight after installation without expert configuration, that detects and blocks locally and deterministically, then investigates and tunes itself with built-in AI. It relies on **ClickHouse** for storage, search and correlation, and on **osquery** for endpoint inventory and querying.
+Ostyr is an IT platform that you host yourself. From one installation and one interface it monitors the estate, manages its devices and protects it.
 
-**Differentiation.** Wazuh already covers agents, FIM and active response; Security Onion covers NDR; dedicated tools cover forensics; Shuffle covers SOAR. This project's own value comes down to three points:
+**What it covers.**
 
-- **orchestration of recognised native sensors** (Sysmon, Defender, Tetragon, YARA-X, osquery) rather than a home-made sensor, with continuous checking of their state;
-- **automatic, reversible tuning by AI**, framed by a deterministic validator, with a complete history.
-- **everything as code and modular**: each module (EDR, WAF, DNS, identity provider…) deploys alone or combined with the others, and all configuration lives in Git, with no no-code interface.
+- **Monitoring.** Host and application metrics (CPU, memory, disk I/O and space, temperature, OOM kills, reboots, system calls through eBPF), logs, traces, synthetic checks, certificate expiry, application health, alert routing with on-call, and a status page.
+- **Device management (RMM).** Scripts, patches, software deployment, remote shell and remote desktop, configuration compliance and an asset inventory (CMDB), on Windows and Linux.
+- **Security.** Endpoint and network detection (IDS), an edge WAF, authentication events, threat intel, vulnerabilities and obsolete versions, incident response and cases. AI helps with triage and tuning, but local blocking never depends on it (section 2).
 
-**IT platform scope.** The platform is an IT platform, not only a cyber one: next to detection and response it monitors and manages the estate. It covers host and application metrics (CPU, memory, disk I/O and space, temperature, OOM kills, reboots, system calls through eBPF), network traffic (IDS), HTTP requests and edge attacks (WAF), authentications, logs, threat intel, application health, obsolete versions and vulnerabilities, and it manages devices (scripts, patches, software, remote shell and desktop) on Windows, Linux, macOS and mobile devices. Sections 20 to 23 specify these functions; they follow the same three differentiators and the same component rules (section 4).
+**How it is built.**
 
-Anything that does not serve these three points is either delegated to a connector, shipped as an optional module, or placed out of scope (section 19).
+- **Everything is a file.** Every setting lives in a file that Git can hold and is applied without restart. The API, the interface and the CLI write files; an invalid file is refused and the previous one kept (section 11).
+- **One interface.** The only user interface is Ostyr's own. No third-party component with its own console or admin page reaches a user. The single exception is the RustDesk viewer, which opens remote desktop sessions (section 21).
+- **Few stateful components.** Durable state lives in PostgreSQL, ClickHouse, NATS JetStream, Garage or Git, and nowhere else.
+- **Modules.** Each function is a module that installs and runs alone, or together with the others (section 4).
+- **No listening port on a managed device.** Every flow from a device is started by the device.
+- **It uses its own modules.** Its web interface and API sit behind its own WAF, and its users log in through its own identity provider, Zitadel, with no local accounts.
+- **One licence.** Every component, the endpoint agent included, is AGPL-3.0-only.
 
-**Target audience.** SMEs and mid-sized companies without a dedicated SOC (main target of v1), in-house SOC teams, and MSSPs thanks to multi-tenancy.
+**Scope.** This specification describes version 1, which is the final version: a function is either in it or dropped. The macOS agent and mobile device management need accounts held by the project owner and are listed separately (section 19).
+
+**Tenants.** One installation can serve several tenants, each isolated from the others (section 12).
 
 ## 2. Guiding principles
 
@@ -30,10 +36,11 @@ Anything that does not serve these three points is either delegated to a connect
 - **Full traceability.** Every change, whether made by a human or by the AI, is recorded, comparable (diff) and reversible.
 - **Transparency.** All data, decisions and actions are visible in the interface, including the AI's reasoning.
 - **Secure by design.** The platform is treated as a critical asset, with its own threat model (section 12).
-- **Strict modularity.** Each module (EDR, SIEM and detection, response and cases, AI, identity provider, GRC, WAF, DNS, DHCP, NDR, RMM, CMDB, monitoring, on-call, status page, site collector, vulnerability and compliance, MDM) and each connector works alone. Combined, they enrich each other, but none depends on another to start (section 4).
+- **Strict modularity.** Each module (EDR, SIEM and detection, response and cases, AI, identity provider, GRC, WAF, DNS, DHCP, NDR, RMM, CMDB, monitoring, on-call, status page, site collector, vulnerability and compliance) and each connector works alone. Combined, they enrich each other, but none depends on another to start (section 4).
 - **Everything as code (IaC).** Deployment, configuration, rules, policies, exclusions, playbooks, connectors, roles and frameworks are described in declarative files versioned in Git. A whole platform can be recreated identically from its repository (section 11).
 - **API first, no no-code.** Every function is first an API, then a CLI command, then a screen. The interface is for viewing, investigating and approving; it offers no visual editor, and every change it makes becomes a commit.
 - **No listening port on a managed device.** Every flow from a managed device is initiated by the device: the agent channel is outbound gRPC over mTLS to the server or a relay (section 4), and remote shell, file transfer and remote desktop travel inside or through outbound connections. No agent opens a listening socket for remote access.
+- **The platform uses its own modules.** Its web interface and API sit behind its own WAF module, and its users log in through its own identity provider, Zitadel. There are no local accounts: break-glass and crisis accounts are Zitadel accounts too. The Linux agent is deployed by default on the platform host, to watch its system and security health.
 - **Headless components only.** No third-party component with its own graphical interface reaches a user: the interface is Ostyr's alone (section 13). Durable state lives in PostgreSQL, ClickHouse, NATS JetStream, Garage or Git; a new stateful component needs an owner decision.
 - **Easy investigation and readable logs.** An event can be understood without knowing its source: plain-language summary, decoded values, context displayed alongside, one-click pivot to everything related to it. The raw data always remains accessible (section 13).
 
@@ -75,7 +82,7 @@ The values below are initial targets for v1, to be confirmed by benchmarks befor
 
 ### Modular architecture
 
-Each module is a standalone service: it installs alone (package, container or Helm chart), ships its own API, CLI, authentication and minimal storage, and can join a platform later without reinstallation.
+Each module is a standalone service: it installs alone (package, container or Helm chart), ships its own API and CLI, authenticates its users through Zitadel (section 15) and has minimal storage, and can join a platform later without reinstallation.
 
 | Module | Alone, it provides | Minimal storage | Combined, it gains |
 | --- | --- | --- | --- |
@@ -95,11 +102,10 @@ Each module is a standalone service: it installs alone (package, container or He
 | **Status page** | Public status page, SLA and SLO reports per business service | PostgreSQL | Monitoring, on-call and CMDB |
 | **Site collector** | Syslog, SNMP traps, flows and Redfish events from a remote site | Local disk buffer | Network devices, discovery, hardware health |
 | **Vulnerability and compliance** | Inventory against CVE, end-of-life, configuration baselines, certificates | PostgreSQL | Risk score, GRC evidence |
-| **MDM** | Apple and Android mobile device management | PostgreSQL | CMDB, access adapted to device posture |
 | **CMDB** | Inventory of assets and their relationships, business services, licences | PostgreSQL | Criticality for the risk score, attack paths and circuit breakers |
 | **Each connector** | Collection from, or action on, a third-party system | None | Feeds every other module |
 
-**Shared lightweight core.** Every module ships the same core: REST API, CLI, local or OIDC authentication, audit log, declarative configuration engine. No central service is mandatory. When several modules coexist, a platform file declares their list; they then share authentication, the event bus and storage.
+**Shared lightweight core.** Every module ships the same core: REST API, CLI, OIDC authentication through Zitadel (no local accounts), audit log, declarative configuration engine. No central service is mandatory. When several modules coexist, a platform file declares their list; they then share authentication, the event bus and storage.
 
 **Standard outputs.** Every module exports its events in ECS format (syslog, OTLP, NATS JetStream or webhook) to integrate with an existing SIEM such as Splunk, Sentinel, Elastic or Wazuh. One can therefore adopt a single module without replacing anything.
 
@@ -113,7 +119,7 @@ Three profiles share the same code; only the number of modules, the ingestion mo
 | **Distributed** | Mid-sized companies, SOCs, MSSPs | Multi-node ClickHouse cluster, redundant backend services, NATS JetStream | Through NATS JetStream |
 | **Single module** | Targeted need: only the EDR, the WAF, the DNS, the identity provider… | One container or package, with the module's minimal storage | Direct, with optional export to a third-party SIEM |
 
-**Component rules.** Durable state lives only in PostgreSQL, ClickHouse, NATS JetStream, Garage (S3-compatible, headless: admin API never exposed to users, no web UI; replicated in the distributed profile) or Git. Every third-party component is headless: its own console or admin page is disabled or never exposed. Prometheus, VictoriaMetrics, Grafana, Grafana OnCall, Jaeger, Tempo, Parca, nmap and WSUS are not used. Secrets are files encrypted with SOPS in Git by default.
+**Component rules.** Durable state lives only in PostgreSQL, ClickHouse, NATS JetStream, Garage (S3-compatible, headless: admin API never exposed to users, no web UI; replicated in the distributed profile) or Git. Every third-party component is headless: its own console or admin page is disabled or never exposed. Prometheus, VictoriaMetrics, Grafana, Grafana OnCall, Jaeger, Tempo, Parca, nmap, WSUS, Zeek, CyberChef, OpenBao and Guacamole are not used. Secrets are files encrypted with SOPS in Git by default.
 
 **No listening port on managed devices.** Every flow from a managed device is initiated by the device. Agentless equipment (switches, printers, BMCs, appliances) pushes to a site collector (section 22); polling it is an explicit per-device opt-in.
 
@@ -136,11 +142,12 @@ Events flow down from the sources to detection; every AI proposal goes through t
 
 A device used remotely or on the move, without VPN, stays protected and managed as on the internal network.
 
-- **Internet relay**: one or more lightweight relays, placed in a DMZ or with a hosting provider, expose only the agent channel (gRPC over mTLS, port 443). They store nothing and give access to no other platform function.
+- **Internet relay**: one or more lightweight relays, placed in a DMZ or with a hosting provider, expose only the agent channel (port 443). A relay is a layer-4 forwarder: it copies bytes between the agent and the internal server. TLS 1.3 with mutual authentication runs end to end between the agent and the internal server, so the relay holds no key, does not check the certificate itself, parses and decrypts nothing and stores nothing. It gives access to no other platform function.
 - **Automatic path selection**: the agent uses the internal server when it is reachable, otherwise the relay, without user intervention.
-- **Relay security**: mandatory client certificate, up-to-date revocation list, per-agent rate limiting, no exposed administration interface. A revoked agent (a stolen laptop, for example) is refused immediately.
+- **Relay security**: the internal server enforces the mandatory client certificate, the up-to-date revocation list and the per-agent limits, exactly as for a direct connection. A revoked agent (a stolen laptop, for example) is refused immediately by the internal server. The relay protects itself with caps on connections per source and in total, idle and lifetime limits, no exposed administration interface, and a refusal to run as root.
 - **Bandwidth saving**: on a limited or metered connection, the agent sends alerts and critical events first, then the rest when the connection allows.
 - **Remote actions**: isolation, forensic collection, restore and updates also work through the relay, with an adapted throughput.
+- **Remote desktop**: the relay-only `hbbr` of section 21 is a separate relay from the agent channel relay above.
 
 ## 5. Endpoint agents
 
@@ -151,11 +158,9 @@ A device used remotely or on the move, without VPN, stays protected and managed 
 | Windows workstation | Windows 10 22H2, Windows 11 | Defender required in active mode for full blocking |
 | Windows Server | 2016, 2019, 2022, 2025 | 2012 R2 not supported (end of support) |
 | Linux | Kernel 5.4 or later: RHEL/Rocky/Alma 8 and 9, Debian 11 and 12, Ubuntu 20.04 to 24.04, SUSE 15 | Full Tetragon mode (eBPF) |
-| macOS | Current and previous two major versions | Agent without a custom Endpoint Security client (section 21) |
-| Android, iOS and iPadOS | Current and previous two major versions | Managed through MDM only, no agent (section 21) |
 | Older Linux | Kernel 4.18 to 5.3 | Reduced mode: Tetragon with only the eBPF probes available on that kernel, reactive blocking only |
 
-The exact compatibility list is published and tested in continuous integration on every release.
+The exact compatibility list is published and tested in continuous integration on every release. The macOS agent and mobile devices are not part of v1 (section 19).
 
 ### Non-persistent virtual desktops
 
@@ -591,7 +596,7 @@ Proactive hunting that runs on its own, on top of the analyst-driven natural lan
 When Active Directory, email or instant messaging are compromised, the team can no longer coordinate through the usual channels, which the attacker may be reading. Crisis mode provides an independent channel.
 
 - **Activation** manually, or proposed automatically on a critical incident affecting the directory, email or backups.
-- **Separate identities**: members of the crisis cell log in with break-glass accounts specific to the platform (WebAuthn mandatory), independent of the organisation's directory and identity provider.
+- **Separate identities**: members of the crisis cell log in through Zitadel with dedicated accounts (WebAuthn mandatory), never local accounts, held in an administration organisation separate from the organisation's users and independent of its directory.
 - **Crisis room per incident**: encrypted messaging, timestamped decision log, list of actions with owner and due date, shared documents (response plan, contacts, evidence).
 - **Out-of-band notifications**: SMS, calls through the on-call service, or an independent mobile messaging app (Signal, Matrix), never through the organisation's messaging.
 - **Crisis directory**: contacts for management, the DPO, the cyber insurer, the authorities (ANSSI, CNIL, law enforcement) and incident response providers, kept up to date and accessible offline.
@@ -687,11 +692,11 @@ Git is the source of truth for the whole platform. The interface, the CLI and th
 | Layer | What is provided |
 | --- | --- |
 | Deployment | Helm charts, Docker Compose, deb, rpm and msi packages, Ansible roles, OpenTofu and Terraform modules for AWS, Azure, GCP, OVHcloud, Scaleway and Proxmox |
-| Platform configuration | Official OpenTofu and Terraform provider, and declarative YAML files: modules, connectors, roles, tenants, retention, circuit breakers, every other module setting (hot-reloaded, see below) |
+| Platform configuration | OpenTofu and Terraform modules that render the same files, and declarative YAML files: modules, connectors, roles, tenants, retention, circuit breakers, every other module setting (hot-reloaded, see below) |
 | Security content | Sigma and YARA rules, ASR, App Control, TracingPolicies, exclusions, SCA policies, honeytokens, playbooks, parsers, forensic artefacts, GRC frameworks |
 | Agents | Policies per endpoint group, selected by tags, with no manual configuration on the endpoint |
 
-- **Plan, then apply.** `xdrctl plan` shows the gap between the repository and the real state, `xdrctl apply` applies it; the OpenTofu provider offers the same cycle. The apply is a live reload, never a restart (see "Live reconfiguration").
+- **Plan, then apply.** `xdrctl plan` shows the gap between the repository and the real state, `xdrctl apply` applies it; the OpenTofu module renders the same files for the same cycle. The apply is a live reload, never a restart (see "Live reconfiguration").
 - **Validation in continuous integration.** Schemas, Sigma lint, policy validator (section 8), playbook simulation, detection tests on the test endpoints. A merge request that breaks a test cannot be merged.
 - **Drift detection.** Any gap between the real state, including on endpoints, and the repository is reported, then corrected automatically if the policy says so. A Defender exclusion added by hand on a workstation is thus detected and removed.
 - **Secrets.** Never in clear in Git: files encrypted with SOPS by default, or a `vault://` reference to a customer's own Vault-API secret store (HashiCorp Vault or an OpenBao the customer runs; Ostyr deploys neither).
@@ -755,7 +760,7 @@ The Rust code follows the project coding rules, written in English like all the 
 | **Rules** | Sigma, YARA, Sysmon, ASR, App Control, TracingPolicies, FIM, exclusions (with expiry), MITRE coverage, continuous testing, migration from other SIEMs, history |
 | **AI review** | Pending suggestions, sample of verdicts to review, quality statistics, validator refusals |
 | **Endpoints** | Inventory, discovered unmanaged devices, state of agents and sensors, blocking capabilities, configuration (SCA), adaptive hardening, patches, encryption, browser extensions, devices, restore snapshots, containers, vulnerabilities, honeytokens and honeypots, hardened protection mode, policies, actions |
-| **RMM** | Scripts and executions, patches and rings, software catalogue, desired state of devices, remote shell, remote desktop and recorded sessions, mobile devices |
+| **RMM** | Scripts and executions, patches and rings, software catalogue, desired state of devices, remote shell, remote desktop and recorded shell sessions |
 | **Monitoring** | Metrics and dashboards, alert rules and forecasts, synthetic checks, traces and profiles, application health, service map |
 | **On-call** | Schedules, escalation policies, notifications, silences and maintenance windows |
 | **Status page** | Public status page configuration, SLA and SLO reports |
@@ -770,7 +775,7 @@ The Rust code follows the project coding rules, written in English like all the 
 | **Identity** | Users, groups, OIDC and SAML applications, MFA, access policies adapted to risk and device posture, active sessions, authentication logs |
 | **Administration** | AI configuration and budget, RBAC, SSO, multi-tenant, retention, platform audit, backups, Git repository, configuration drift, community library |
 
-The interface is a client of the documented REST API (OpenAPI), just like the `xdrctl` CLI and the OpenTofu provider: no function is reserved to it. It displays every module, including those not yet installed or configured: these appear in a distinct colour, with what they provide and the IaC configuration snippet that enables them. **UI rule.** No third-party component with its own graphical interface reaches a user: the consoles and admin pages of Zitadel, Garage, the CrowdSec console, Stork, the RustDesk client and every metrics, tracing or on-call tool are disabled or never exposed. Metrics charts, traces, profiles, remote desktop and the status page are all rendered by Ostyr's interface. It offers no no-code editor, and every change it allows produces a commit or a merge request (section 11). It is available in French and English.
+The interface is a client of the documented REST API (OpenAPI), just like the `xdrctl` CLI: no function is reserved to it. It displays every module, including those not yet installed or configured: these appear in a distinct colour, with what they provide and the IaC configuration snippet that enables them. **UI rule.** No third-party component with its own graphical interface reaches a user: the consoles and admin pages of Zitadel, Garage, the CrowdSec console, Stork and every metrics, tracing or on-call tool are disabled or never exposed; Zitadel's login pages are never shown either, because Ostyr's own login page drives Zitadel through its session API. Metrics charts, traces, profiles and the status page are all rendered by Ostyr's interface. The one exception is remote desktop: the interface issues a signed single-use token and a deep link that opens the RustDesk viewer (section 21). It offers no no-code editor, and every change it allows produces a commit or a merge request (section 11). It is available in French and English.
 
 ### Log readability and ease of investigation
 
@@ -905,7 +910,7 @@ The RMM module (remote monitoring and management) uses the same agent as the EDR
 - **Patch management and software deployment**: OS and third-party updates by rings and maintenance windows, and an approved software catalogue declared as code (section 21).
 - **Device configuration**: system settings, registry keys, services, scheduled tasks and local accounts described as desired state, with optional automatic drift correction (section 23).
 - **Remote shell and file transfer**: carried inside the agent channel. The agent opens a pseudo-terminal or reads a file on a signed command; no SSH server and no listening port exist on the device.
-- **Remote desktop**: the RustDesk engine, relay-only, with an Ostyr viewer in the interface (section 21). Screen sharing through WebRTC, and RDP, SSH and VNC access through RustDesk, are not provided.
+- **Remote desktop**: the RustDesk engine, relay-only, opened in the RustDesk viewer through a signed single-use token and a deep link issued by the interface (section 21). Screen sharing through WebRTC, a browser canvas viewer, and RDP, SSH and VNC access through RustDesk, are not provided.
 - **Agentless equipment**: switches, printers, BMCs and appliances push syslog, SNMP traps, flows and Redfish events to a site collector. SNMP or Redfish polling is an explicit opt-in per device, never applied to a managed device (section 22).
 - **Remote tools**: file explorer, process and service manager, event viewer and terminal, all through the agent channel, without full remote control.
 - **Power management**: Wake-on-LAN, scheduled restart and shutdown, respecting maintenance windows.
@@ -915,7 +920,7 @@ The RMM module (remote monitoring and management) uses the same agent as the EDR
 
 - only signed scripts present in Git can run; a free-form command requires the dedicated role and MFA, and is recorded;
 - an execution on more than 20 machines requires dual approval and goes through the circuit breakers (section 10);
-- every remote shell and remote desktop session is recorded (command stream or video), timestamped and linked to a ticket or an incident;
+- every remote shell session is recorded (command stream), timestamped and linked to a ticket or an incident; every remote desktop session is audited (opening, approvals, ticket link, end);
 - unapproved third-party remote control tools (AnyDesk, TeamViewer, ScreenConnect and equivalents) are detected, reported and can be blocked, because they often serve as a backdoor.
 
 ### CMDB module
@@ -936,11 +941,11 @@ The CMDB is the reference for assets and their relationships. It fills itself au
 
 ## 15. Identity provider (OIDC and SAML)
 
-The platform ships an identity provider based on **Zitadel** (AGPL licence, written in Go, multi-tenant, OIDC and SAML as identity provider, SCIM). It authenticates the platform's users and can optionally serve as the identity provider for all of the organisation's applications. Limit: Zitadel has no upstream SAML federation; Entra ID and Google federate through OIDC. Its specific value: access is decided taking into account what the XDR knows about the user's risk and the state of their device.
+The platform ships an identity provider based on **Zitadel** (AGPL licence, written in Go, multi-tenant, OIDC and SAML as identity provider, SCIM). It authenticates the platform's users and can optionally serve as the identity provider for all of the organisation's applications. Limit: Zitadel has no upstream SAML federation; Entra ID and Google federate through OIDC. Its specific value: access is decided taking into account what the platform knows about the user's risk and the state of their device.
 
 | Use | Activation | For whom |
 | --- | --- | --- |
-| Authentication to the platform | By default | Every deployment; an external SSO remains possible |
+| Authentication to the platform | Always | Every deployment; no local accounts; an external SSO federates through Zitadel (identity brokering) |
 | Identity provider for the organisation | Option, disabled by default | Organisations without an identity provider (SMEs), or wanting access conditioned on the security state of devices |
 
 ### Protocols and functions
@@ -967,7 +972,9 @@ The platform ships an identity provider based on **Zitadel** (AGPL licence, writ
 ### Security and availability
 
 - **Separate administration space**: platform administrators are in a realm distinct from that of the organisation's users, with WebAuthn mandatory.
-- Local **break-glass accounts**, stored offline, to access the platform even if the identity provider is unavailable.
+- **No local accounts.** Zitadel handles every platform login, break-glass and crisis accounts included; those accounts live in the administration organisation, with WebAuthn, and every use is audited.
+- **Zitadel unreachable.** Platform sessions do not outlive it: the platform checks each session against Zitadel at a bounded interval and on every privileged request. If Zitadel is down or the session has ended there, the platform session ends, the next request is refused (401) and the event is audited.
+- **Headless.** Zitadel's console and login pages are never exposed; Ostyr's login page drives it through its session API, and administration goes through its API from `xdrctl`.
 - Token **signing keys** stored in the secrets vault (section 12), with automatic rotation.
 - **High availability mandatory** when it serves as the organisation's identity provider: at least 2 instances and a replicated database, because any outage blocks access to applications.
 - Zitadel **updates** deployed in rings, like the other components.
@@ -975,11 +982,11 @@ The platform ships an identity provider based on **Zitadel** (AGPL licence, writ
 ## 16. 24/7 operations and foundation
 
 - **Escalation to a human** for critical incidents: on-call and notifications with acknowledgement, reminder at 10 minutes, escalation to the next level at 30 minutes.
-- **RBAC and SSO** through the built-in identity provider (section 15) or an external SSO over OIDC or SAML, predefined roles (reader, analyst, responder, administrator, auditor) and custom roles.
+- **RBAC and SSO** through the built-in identity provider (section 15), which can federate an external SSO over OIDC or SAML, predefined roles (reader, analyst, responder, administrator, auditor) and custom roles.
 - **Multi-tenant** for MSSPs, with the isolation described in section 12.
 - **Platform audit**: who viewed, changed or ran what, in a tamper-proof log.
 - **Centralised update** of agents, sensors, rules and signatures, in rings (pilot, then general), with automatic halt of the rollout if the error rate of the pilot ring exceeds a threshold.
-- **Monitoring of the platform itself**: Prometheus metrics, ClickHouse and NATS JetStream health, ingestion lag, AI queue.
+- **Monitoring of the platform itself**: its own metrics through the pipeline of section 20, ClickHouse and NATS JetStream health, ingestion lag, AI queue.
 - **Backup and restore** of the configuration and indexes, tested automatically.
 
 ## 17. Compliance, privacy and licences
@@ -1007,21 +1014,20 @@ Licences to be checked at every release; state known at the time of writing:
 | osquery | Apache 2.0 / GPLv2 (dual licence) | No particular constraint |
 | YARA-X, Unbound, OpenCanary, ipmitool | BSD | No particular constraint |
 | lldpd | ISC | No particular constraint |
-| Atomic Red Team, CrowdSec, Ollama, ProjectDiscovery tools (subfinder, naabu, httpx, nuclei), gitleaks, NanoMDM, winget | MIT | No particular constraint |
+| Atomic Red Team, CrowdSec, Ollama, ProjectDiscovery tools (subfinder, naabu, httpx, nuclei), gitleaks, winget | MIT | No particular constraint |
 | Kea, OpenTofu | MPL 2.0 | Changes to the files concerned must be published |
 | Suricata | GPLv2 | Run as a separate process, not linked to the platform code |
 | USBGuard, smartmontools, NUT | GPLv2 or later (NUT Python scripts GPLv3 or later) | Run as separate processes, not linked to the platform code |
 | Zitadel, RustDesk (`hbbs`, `hbbr` and the project build of the endpoint service), Garage | AGPL-3.0 | Separate processes; the RustDesk project build publishes its sources |
 | Prometheus, VictoriaMetrics, Grafana, Grafana OnCall, Jaeger, Tempo, Parca, nmap, WSUS | Not used | Excluded by the component rules (section 4): own interface, extra durable state or non-compatible licence |
 | Vulnerability and baseline data: OSV, NVD, CISA KEV, EPSS, ANSSI hygiene guide, DISA STIGs | OSV: one licence per source database (CC BY 4.0, CC0, Apache 2.0, CC BY-SA 4.0, MIT, BSD and, for Chainguard, CC BY-NC-ND 4.0); public domain (NVD, STIGs); CC0 (KEV); free of charge with no licence text published (EPSS); Etalab Open Licence 2.0 (ANSSI) | Data, not code; attribution kept; feeds verified at download; OSV sources under a non-commercial or no-derivatives licence are not ingested |
-| Apple APNs and MDM protocol, Android Management API | Vendor services under their terms | Services used through their public APIs, no component redistributed; prerequisites in section 19 |
 | Sysmon | Sysinternals licence (freeware) | Redistribution forbidden: downloaded from Microsoft |
 | Microsoft Defender | Proprietary, included in Windows | Advanced features (custom IOCs, ASR reports) reserved for Defender for Endpoint licences |
 | HashiCorp Vault | BSL | Not chosen by default |
 | Packer | BSL | Development tool only, never distributed, so the licence is acceptable; builds the KVM lab images, Windows included |
 | CIS Benchmarks content | CIS licence (CC BY-NC-SA 4.0) | SCA policies written by the project, quoting only CIS recommendation numbers; full content used only if the customer brings it |
 
-**Platform licence.** Choice: **AGPL-3.0-only** for every Ostyr component, the endpoint agent included (owner decision of 2026-11-02, protection against a proprietary SaaS takeover). Contributions under DCO (section 19).
+**Platform licence.** Choice: **AGPL-3.0-only** for every Ostyr component, the endpoint agent included (a protection against a proprietary SaaS takeover). Contributions under DCO (section 19).
 
 ## 18. Technical points of attention
 
@@ -1051,9 +1057,7 @@ Licences to be checked at every release; state known at the time of writing:
 
 ### Out of scope
 
-- **Custom macOS Endpoint Security client**: the macOS agent uses `eslogger` and the unified log (section 21).
 - **Browser RDP and VNC to servers** through a gateway: remote access goes through the agent channel and the relay-only remote desktop (section 21).
-- **Remote control of iOS and iPadOS devices**: Apple allows screen sharing only.
 - **DLP**, beyond detection of network exfiltration.
 - **PPL protection and ELAM driver** on Windows.
 - **Windows Server 2012 R2 and earlier.**
@@ -1061,13 +1065,12 @@ Licences to be checked at every release; state known at the time of writing:
 - **Visual or no-code editor** for playbooks, rules or connectors, by choice: everything remains versioned code (section 11).
 - **Mandatory central service**: no module may depend on another to start (section 4).
 
-### Open prerequisites for the owner
+### Moved to version 2
 
-These actions depend on accounts only the owner holds and must be done before release of the functions that need them.
+Version 1 is the final version, with one exception: functions that need an external validation or an account that only the owner holds move to version 2. They are not part of this specification's v1 scope, and no other function is deferred.
 
-- **Apple Developer ID** for signing and notarising the macOS agent (section 21).
-- **APNs MDM certificate** for Apple mobile device management (section 21).
-- **Android Enterprise enrolment** with the Android Management API (section 21).
+- **macOS agent**: needs an Apple Developer ID to sign and notarise the package. It would use osquery, `eslogger` and the unified log, with no custom Endpoint Security client.
+- **Mobile device management** (iOS, iPadOS and Android): needs an APNs MDM certificate and an Android Enterprise enrolment.
 
 ### Decisions on the open questions
 
@@ -1182,7 +1185,7 @@ These functions belong to the monitoring, on-call and status page modules (secti
 
 ## 21. Endpoint and device management
 
-These functions belong to the RMM and MDM modules. They are the highest-risk part of the platform: every command is signed, checked by the agent (section 12) and audited, and the rules of "RMM security" (section 14) apply to all of them. Every flow is initiated by the device: no command port is opened on it.
+These functions belong to the RMM module. They are the highest-risk part of the platform: every command is signed, checked by the agent (section 12) and audited, and the rules of "RMM security" (section 14) apply to all of them. Every flow is initiated by the device: no command port is opened on it.
 
 ### Scripts
 
@@ -1200,7 +1203,7 @@ These functions belong to the RMM and MDM modules. They are the highest-risk par
 ### Patch management
 
 - **What it does.** Inventories missing OS and third-party updates and applies them by rings (pilot, then groups) inside maintenance windows, with reboot handling, health checks and automatic stop when a ring fails.
-- **Components.** Native mechanisms on the device: apt and dnf and zypper on Linux, the Windows Update Agent API and winget on Windows, `softwareupdate` on macOS. No WSUS and no other patch server.
+- **Components.** Native mechanisms on the device: apt and dnf and zypper on Linux, the Windows Update Agent API and winget on Windows. No WSUS and no other patch server.
 - **State.** Rings, windows and policies in Git; patch state per device in PostgreSQL; history in ClickHouse.
 - **Requirements.**
   - Updates come only from the vendor repositories the policy names, with the vendor signature checked by the package manager; an internal mirror is allowed for isolated networks.
@@ -1213,7 +1216,7 @@ These functions belong to the RMM and MDM modules. They are the highest-risk par
 ### Software deployment
 
 - **What it does.** An approved catalogue of applications that can be installed, updated and uninstalled on devices or groups, with staged rollout.
-- **Components.** winget and MSI on Windows, the native package manager on Linux, pkg and App Store volume mechanisms on macOS; Garage or the repository hosts the packages.
+- **Components.** winget and MSI on Windows, the native package manager on Linux; Garage or the repository hosts the packages.
 - **State.** Catalogue in Git (name, source, version policy, digest, publisher); deployment state in PostgreSQL; packages in Garage.
 - **Requirements.**
   - Only signed packages from the catalogue install; the agent verifies the signature and the pinned digest before execution.
@@ -1235,39 +1238,15 @@ These functions belong to the RMM and MDM modules. They are the highest-risk par
 
 ### Remote desktop
 
-- **What it does.** Full screen, keyboard and mouse control of Windows, macOS, Linux and Android devices from the interface.
-- **Components.** The RustDesk engine as a separate process, run in a project build with direct IP access disabled, no listening port, no hole punching and relay-only through `hbbr`; `hbbs` and `hbbr` run headless. The viewer is Ostyr's own, in the interface, speaking the RustDesk protocol over the relay. iOS and iPadOS can only share their screen (Apple restriction) and are never controlled.
+- **What it does.** Full screen, keyboard and mouse control of Windows and Linux devices, started from the interface.
+- **Components.** The RustDesk engine as a separate process, run in a project build with direct IP access disabled, no listening port, no hole punching and relay-only through `hbbr`; `hbbs` and `hbbr` run headless. The viewer is the RustDesk client: the interface issues a signed single-use token and a deep link that opens it, and Ostyr has no canvas viewer of its own.
 - **State.** `hbbs` keeps a small peer database; it is the only extra state and is covered by backup. Session metadata in PostgreSQL, recordings in Garage, policy in Git.
 - **Requirements.**
   - The endpoint service makes only outbound connections to `hbbr`; a test scans the device for listening sockets during a session and finds none.
   - The relay accepts only sessions authorised by a short-lived token signed by the platform; a peer identifier alone gives no access.
   - The project build shows a session indicator and, on workstations, asks the user's consent; consent and indicator cannot be disabled by the viewer.
-  - Session opening follows the rules of remote shell: role, MFA, dual approval on critical assets, full recording, ticket link.
+  - Session opening follows the rules of remote shell: role, MFA, dual approval on critical assets, ticket link, and every opening, approval and end is audited. The session is encrypted end to end through the relay, so the platform does not record it.
   - Unapproved third-party remote tools are detected and can be blocked (section 14).
-
-### macOS agent
-
-- **What it does.** The common agent functions (section 5) on macOS: inventory, telemetry, state of protection.
-- **Components.** osquery; `eslogger` and the unified log as telemetry sources; the application firewall, FileVault, Gatekeeper, SIP and XProtect state read from the system; launchd for supervision.
-- **State.** As on the other agents: local encrypted buffer; server side as sections 4 and 20.
-- **Requirements.**
-  - The agent uses no custom Endpoint Security client (it needs an Apple entitlement); the agent states its reduced mode like the older Linux kernels (section 5).
-  - The agent package is signed with an Apple Developer ID and notarised (open prerequisite in section 19).
-  - The agent runs with the permissions macOS grants through a configuration profile deployed by MDM or by hand; a missing permission is detected and displayed as a blind spot.
-  - Scripts, patches, software, remote shell and remote desktop work as on the other systems, through the same signed commands.
-
-### Mobile devices (MDM)
-
-- **What it does.** Enrolment, inventory, configuration, compliance, lock and wipe of iOS, iPadOS and Android devices; their posture feeds access decisions (section 15).
-- **Components.** Apple MDM through APNs with NanoMDM (MIT, headless, PostgreSQL storage) as the engine; Android Enterprise through the Android Management API. Both are outbound-only from the device and the platform.
-- **State.** PostgreSQL; profiles and policies in Git.
-- **Requirements.**
-  - The platform keeps no listening port on the device; commands travel through the vendors' push channels.
-  - The APNs MDM certificate and the Android Enterprise enrolment are owner prerequisites (section 19); their keys are held in the secrets files and rotated without restart.
-  - Enrolment tokens are single-use and expire; an unenrolled or wiped device is removed from the CMDB.
-  - A wipe needs approval and is audited; a lost-mode lock is available.
-  - Compliance rules (encryption, passcode, OS version, jailbreak) are files; a non-compliant device is reported to the identity provider for risk-adapted access (section 15).
-  - The management interface is Ostyr's; no NanoMDM or vendor console is exposed.
 
 ## 22. Infrastructure and network
 
