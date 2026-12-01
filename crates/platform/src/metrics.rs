@@ -22,8 +22,7 @@ use core_pg::scope::tenant_scope;
 use hunt_packs::events_api::fixed;
 use metric_alerts::fetch::{load_fetch_settings, FetchError, FetchSettings};
 use metric_alerts::query::MetricQuery;
-use metric_alerts::series::{aggregate_name, parse_series_query, series_sql, SeriesError, SeriesRequest};
-use metric_alerts::types::Point;
+use metric_alerts::series::{aggregate_name, parse_series_query, series_sql, NonFiniteBucket, NonFiniteKind, SeriesData, SeriesError, SeriesRequest};
 use serde::Serialize;
 use siem_schema::metrics::MetricsRetention;
 use std::path::{Path, PathBuf};
@@ -46,7 +45,7 @@ pub const METRICS_READS: usize = 2;
 
 
 #[derive(OpenApi)]
-#[openapi(paths(series_endpoint), components(schemas(SeriesView, SeriesPoint)))]
+#[openapi(paths(series_endpoint), components(schemas(SeriesView, SeriesPoint, SeriesNonFinite)))]
 pub struct MetricsDoc;
 
 
@@ -66,6 +65,33 @@ pub struct SeriesView {
     pub to: u64,
     pub step: u64,
     pub points: Vec<SeriesPoint>,
+    /// Buckets whose aggregate overflowed or is undefined: absent from `points`, and never zero.
+    pub non_finite: Vec<SeriesNonFinite>,
+}
+
+
+/// `kind` is `positive_overflow`, `negative_overflow` or `undefined`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, ToSchema)]
+pub struct SeriesNonFinite {
+    pub ts: u64,
+    pub kind: &'static str,
+}
+
+
+pub fn non_finite_name(kind: NonFiniteKind) -> &'static str {
+    match kind {
+        NonFiniteKind::PositiveOverflow => "positive_overflow",
+        NonFiniteKind::NegativeOverflow => "negative_overflow",
+        NonFiniteKind::Undefined => "undefined",
+    }
+}
+
+
+pub fn non_finite_view(bucket: NonFiniteBucket) -> SeriesNonFinite {
+    SeriesNonFinite {
+        ts: bucket.ts,
+        kind: non_finite_name(bucket.kind),
+    }
 }
 
 
@@ -156,25 +182,26 @@ pub fn acquire(mount: &MetricsMount) -> Result<(OwnedSemaphorePermit, OwnedSemap
 
 
 /// A read task that ended without a result (panic or cancellation) is the fixed `Join` error.
-pub fn joined(outcome: Result<Result<Vec<Point>, SeriesError>, JoinError>) -> Result<Vec<Point>, SeriesError> {
+pub fn joined(outcome: Result<Result<SeriesData, SeriesError>, JoinError>) -> Result<SeriesData, SeriesError> {
     outcome.unwrap_or(Err(SeriesError::Join))
 }
 
 
-pub fn view_of(request: &SeriesRequest, points: Vec<Point>) -> SeriesView {
+pub fn view_of(request: &SeriesRequest, data: SeriesData) -> SeriesView {
     SeriesView {
         metric: request.metric.clone(),
         aggregate: aggregate_name(request.aggregate),
         from: request.from,
         to: request.to,
         step: request.step,
-        points: points.into_iter().map(|(ts, value)| SeriesPoint { ts, value }).collect(),
+        points: data.points.into_iter().map(|(ts, value)| SeriesPoint { ts, value }).collect(),
+        non_finite: data.non_finite.into_iter().map(non_finite_view).collect(),
     }
 }
 
 
 /// The permits are taken before the read starts and move into the blocking task, which owns them until the ClickHouse call ends.
-pub async fn run_read(mount: &MetricsMount, query: MetricQuery) -> Result<Vec<Point>, SeriesError> {
+pub async fn run_read(mount: &MetricsMount, query: MetricQuery) -> Result<SeriesData, SeriesError> {
     let held = acquire(mount)?;
     let snapshot = current_config(&mount.runtime.settings);
     let read = mount.runtime.read;
@@ -194,8 +221,8 @@ pub async fn series_flow(identity: &ApiIdentity, mount: &MetricsMount, raw: Opti
     let now = (mount.runtime.now)();
     let request = parse_series_query(raw.as_deref(), now)?;
     let query = series_sql(&scope, &request, now, &mount.runtime.retention)?;
-    let points = run_read(mount, query).await?;
-    Ok(view_of(&request, points))
+    let data = run_read(mount, query).await?;
+    Ok(view_of(&request, data))
 }
 
 

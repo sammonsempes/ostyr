@@ -383,8 +383,68 @@ pub fn failure_of(code: Option<u32>, class: InsertClass) -> SeriesError {
 }
 
 
-/// The body through `MAX_BODY_BYTES + 1` bytes; more than `MAX_POINTS` lines is a bound, any line that is not `u64 TAB finite f64` (an exception text included) is malformed.
-pub fn read_series_body<Source: Read>(reader: Source) -> Result<Vec<Point>, SeriesError> {
+/// Why a bucket has no finite value: the aggregate overflowed upwards or downwards, or is not a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NonFiniteKind {
+    PositiveOverflow,
+    NegativeOverflow,
+    Undefined,
+}
+
+
+/// A bucket whose aggregate is not finite: named, never read as zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NonFiniteBucket {
+    pub ts: u64,
+    pub kind: NonFiniteKind,
+}
+
+
+/// What one read returns: the finite buckets and the named non-finite ones.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SeriesData {
+    pub points: Vec<Point>,
+    pub non_finite: Vec<NonFiniteBucket>,
+}
+
+
+/// ClickHouse's exact TSV tokens for a non-finite Float64, measured live (T992B2, ClickHouse 26.8: `inf`, `-inf`, `nan`; `-nan` never printed).
+pub const TOKEN_POSITIVE_OVERFLOW: &str = "inf";
+
+
+pub const TOKEN_NEGATIVE_OVERFLOW: &str = "-inf";
+
+
+pub const TOKEN_UNDEFINED: &str = "nan";
+
+
+pub fn non_finite_kind(token: &str) -> Option<NonFiniteKind> {
+    match token {
+        TOKEN_POSITIVE_OVERFLOW => Some(NonFiniteKind::PositiveOverflow),
+        TOKEN_NEGATIVE_OVERFLOW => Some(NonFiniteKind::NegativeOverflow),
+        TOKEN_UNDEFINED => Some(NonFiniteKind::Undefined),
+        _ => None,
+    }
+}
+
+
+/// One line: a finite point, or a bucket whose value is exactly a non-finite token; anything else is malformed.
+pub fn bucket_of_line(line: &str) -> Result<Result<Point, NonFiniteBucket>, SeriesError> {
+    match line
+        .split_once('\t')
+        .and_then(|(timestamp, value)| non_finite_kind(value).map(|kind| (timestamp, kind)))
+    {
+        Some((timestamp, kind)) => timestamp
+            .parse::<u64>()
+            .map(|ts| Err(NonFiniteBucket { ts, kind }))
+            .map_err(|_fault| SeriesError::Malformed),
+        None => parse_line(line).map(Ok).map_err(|_fault| SeriesError::Malformed),
+    }
+}
+
+
+/// The body through `MAX_BODY_BYTES + 1` bytes; more than `MAX_POINTS` lines is a bound, a non-finite token is named, any other line that is not `u64 TAB finite f64` is malformed.
+pub fn read_series_body<Source: Read>(reader: Source) -> Result<SeriesData, SeriesError> {
     let mut bytes = Vec::new();
     reader
         .take(MAX_BODY_BYTES + 1)
@@ -395,9 +455,10 @@ pub fn read_series_body<Source: Read>(reader: Source) -> Result<Vec<Point>, Seri
     if text.lines().count() > MAX_POINTS {
         Err(SeriesError::BoundReached)
     } else {
-        text.lines()
-            .map(|line| parse_line(line).map_err(|_fault| SeriesError::Malformed))
-            .collect()
+        let buckets = text.lines().map(bucket_of_line).collect::<Result<Vec<_>, _>>()?;
+        let points = buckets.iter().filter_map(|bucket| bucket.as_ref().ok().copied()).collect();
+        let non_finite = buckets.iter().filter_map(|bucket| bucket.as_ref().err().copied()).collect();
+        Ok(SeriesData { points, non_finite })
     }
 }
 
@@ -410,7 +471,7 @@ pub fn read_series_timed(
     query: &MetricQuery,
     remaining: Duration,
     elapsed: &ElapsedFn,
-) -> Result<Vec<Point>, SeriesError> {
+) -> Result<SeriesData, SeriesError> {
     check_profile(agent, settings, password, left_of(remaining, elapsed).map_err(read_error)?).map_err(read_error)?;
     let pins = pin_clause(&series_limits(), MAX_RESULT_ROWS);
     let statement = format!("{}{pins}{FORMAT_SUFFIX}", query.sql.trim_end());
@@ -425,7 +486,7 @@ pub fn read_series_timed(
 
 
 /// One settings snapshot: validated, the agent and the password read afresh, the smaller of `METRICS_READ_TIMEOUT` and `timeout_ms` as the one deadline.
-pub fn fetch_series(settings: &FetchSettings, query: &MetricQuery) -> Result<Vec<Point>, SeriesError> {
+pub fn fetch_series(settings: &FetchSettings, query: &MetricQuery) -> Result<SeriesData, SeriesError> {
     validate_fetch_settings(settings).map_err(|_source| SeriesError::Setup)?;
     let agent = agent_for(settings).map_err(|_source| SeriesError::Setup)?;
     let password = read_key(settings).map_err(|_source| SeriesError::Setup)?;

@@ -11,8 +11,7 @@ use core_config::reload::{current_config, reload, ReloadOutcome};
 use core_config::types::SettingsMap;
 use metric_alerts::fetch::FetchSettings;
 use metric_alerts::query::MetricQuery;
-use metric_alerts::series::SeriesError;
-use metric_alerts::types::Point;
+use metric_alerts::series::{NonFiniteBucket, NonFiniteKind, SeriesData, SeriesError};
 use platform::error::PlatformError;
 use platform::merge::{module_of, module_parts, start_only_keys, Runtimes, ACTOR};
 use platform::metrics::{
@@ -35,6 +34,12 @@ use tokio::sync::Semaphore;
 
 
 const NO_TIMEOUT: f64 = 0.0;
+
+
+const TWO_MINUTES: u64 = 2;
+
+
+const THREE_MINUTES: u64 = 3;
 
 
 const BASE_TIMEOUT: f64 = 15_000.0;
@@ -137,7 +142,23 @@ fn fixed_now() -> u64 {
 }
 
 
-fn read_by_metric(settings: &FetchSettings, query: &MetricQuery) -> Result<Vec<Point>, SeriesError> {
+fn points(points: Vec<(u64, f64)>) -> SeriesData {
+    SeriesData {
+        points,
+        non_finite: Vec::new(),
+    }
+}
+
+
+fn bucket(minutes: u64, kind: NonFiniteKind) -> NonFiniteBucket {
+    NonFiniteBucket {
+        ts: FIXED_NOW - HOUR + minutes * MINUTE,
+        kind,
+    }
+}
+
+
+fn read_by_metric(settings: &FetchSettings, query: &MetricQuery) -> Result<SeriesData, SeriesError> {
     let metric = query
         .params
         .iter()
@@ -151,8 +172,19 @@ fn read_by_metric(settings: &FetchSettings, query: &MetricQuery) -> Result<Vec<P
         "malformed" => Err(SeriesError::Malformed),
         "profile" => Err(SeriesError::ProfileChanged),
         "setup" => Err(SeriesError::Setup),
-        "echo" => Ok(vec![(FIXED_NOW - HOUR, u32::try_from(settings.timeout_ms).map_or(NO_TIMEOUT, f64::from))]),
-        _ => Ok(vec![(FIXED_NOW - HOUR, POINT_ONE), (FIXED_NOW - HOUR + MINUTE, POINT_TWO)]),
+        "echo" => Ok(points(vec![(
+            FIXED_NOW - HOUR,
+            u32::try_from(settings.timeout_ms).map_or(NO_TIMEOUT, f64::from),
+        )])),
+        "overflow" => Ok(SeriesData {
+            points: vec![(FIXED_NOW - HOUR, POINT_ONE)],
+            non_finite: vec![
+                bucket(1, NonFiniteKind::PositiveOverflow),
+                bucket(TWO_MINUTES, NonFiniteKind::NegativeOverflow),
+                bucket(THREE_MINUTES, NonFiniteKind::Undefined),
+            ],
+        }),
+        _ => Ok(points(vec![(FIXED_NOW - HOUR, POINT_ONE), (FIXED_NOW - HOUR + MINUTE, POINT_TWO)])),
     }
 }
 
@@ -420,10 +452,10 @@ fn every_error_has_its_status_code_and_category() -> TestResult {
 
 #[tokio::test]
 async fn a_task_that_ended_without_a_result_is_the_fixed_join_error() -> TestResult {
-    let handle = tokio::spawn(std::future::pending::<Result<Vec<Point>, SeriesError>>());
+    let handle = tokio::spawn(std::future::pending::<Result<SeriesData, SeriesError>>());
     handle.abort();
     assert_eq!(joined(handle.await).err(), Some(SeriesError::Join));
-    assert_eq!(joined(Ok(Ok(vec![(1, POINT_TWO)]))), Ok(vec![(1, POINT_TWO)]));
+    assert_eq!(joined(Ok(Ok(points(vec![(1, POINT_TWO)])))), Ok(points(vec![(1, POINT_TWO)])));
     Ok(())
 }
 
@@ -730,5 +762,29 @@ async fn a_rotated_password_applies_without_a_reload_and_a_swap_mid_read_finishe
     let read = seen.get(1).ok_or("no read")?;
     assert!(read.to_lowercase().contains("x-clickhouse-key: rotated-marker"), "{read}");
     assert!(!read.contains(PASSWORD));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_non_finite_bucket_is_named_and_the_rest_served() -> TestResult {
+    let fixed = site("metrics", 1, true)?;
+    let token = login(&fixed.router, READER).await?;
+    let path = format!("/metrics/series?{}", GOOD.replace("metric=cpu", "metric=overflow"));
+    let response = call(&fixed.router, "GET", &path, Some(&token), Body::empty()).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = body_json(response).await?;
+    assert_eq!(json.get("points").and_then(|points| points.as_array()).map(Vec::len), Some(1));
+    let named = json.get("non_finite").and_then(|list| list.as_array()).ok_or("no non_finite")?;
+    let kinds: Vec<&str> = named
+        .iter()
+        .filter_map(|entry| entry.get("kind").and_then(|kind| kind.as_str()))
+        .collect();
+    assert_eq!(kinds, vec!["positive_overflow", "negative_overflow", "undefined"]);
+    let first = named.first().and_then(|entry| entry.get("ts")).and_then(|ts| ts.as_u64());
+    assert_eq!(first, Some(FIXED_NOW - HOUR + MINUTE));
+    let plain = format!("/metrics/series?{GOOD}");
+    let empty = body_json(call(&fixed.router, "GET", &plain, Some(&token), Body::empty()).await?).await?;
+    assert_eq!(empty.get("non_finite").and_then(|list| list.as_array()).map(Vec::len), Some(0));
     Ok(())
 }
