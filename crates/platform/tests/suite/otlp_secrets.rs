@@ -1,3 +1,4 @@
+use crate::markers::leaks_in_chain;
 use crate::types::{TestError, TestResult};
 use core_api::server::new_listener;
 use core_config::error::ConfigError;
@@ -117,19 +118,6 @@ fn password_cases(dir: &Path) -> Result<Vec<(&'static str, PathBuf)>, TestError>
 }
 
 
-fn texts_of(error: &ConfigError) -> Vec<String> {
-    let mut texts = vec![error.to_string(), format!("{error:?}")];
-    let mut source = std::error::Error::source(error);
-    texts.extend(std::iter::from_fn(|| {
-        source.map(|cause| {
-            source = cause.source();
-            format!("{cause} {cause:?}")
-        })
-    }));
-    texts
-}
-
-
 fn traces_files(dir: &Path, settings: PathBuf) -> TracesFiles {
     TracesFiles {
         settings,
@@ -220,15 +208,15 @@ fn a_refusal_keeps_no_marker_and_no_source_across_display_debug_and_every_source
         let ca = dir.path().join("unterminated.pem");
         fs::write(&ca, BEGIN_WITHOUT_END)?;
         let loose = dir.path().join("loose.pass");
-        fs::write(&loose, MARKER)?;
-        fs::set_permissions(&loose, fs::Permissions::from_mode(LOOSE_MODE))?;
+        fs::write(&loose, [MARKER.as_bytes(), &NOT_UTF8].concat())?;
+        fs::set_permissions(&loose, fs::Permissions::from_mode(OWNER_ONLY))?;
         let good = dir.path().join("good.pass");
         let refusals = [(good, Some(ca)), (loose, None)];
         refusals.iter().try_for_each(|(password, ca_file)| {
             fs::write(&file, settings_text(*kind, password, ca_file.as_deref()))?;
             let refusal = loaded(*kind, &file).err().ok_or("loaded")?;
-            let texts = texts_of(&refusal);
-            assert!(texts.iter().all(|text| !text.contains(MARKER)), "{kind:?} {texts:?}");
+            let leaked = leaks_in_chain(&refusal, MARKER);
+            assert!(leaked.is_empty(), "{kind:?} {leaked:?}");
             Ok::<_, TestError>(())
         })
     })

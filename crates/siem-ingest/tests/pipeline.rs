@@ -1008,7 +1008,7 @@ fn a_too_many_parts_single_message_is_handed_back_with_no_dead_letter() -> Resul
 
 
 #[test]
-fn a_too_many_parts_early_flush_in_a_chunk_stops_the_sends() -> Result<(), Box<dyn Error>> {
+fn a_too_many_parts_chunk_stops_the_sends_whatever_the_batch_size_setting() -> Result<(), Box<dyn Error>> {
     let mut rig = rig("max_batch_messages: 60\nretry_attempts: 1\n")?;
     rig.parts_limit.store(0, Ordering::SeqCst);
     let tokens: Vec<u64> = (1..=BATCH_OF_250).collect();
@@ -1033,7 +1033,7 @@ fn a_too_many_parts_early_flush_in_a_chunk_stops_the_sends() -> Result<(), Box<d
     };
     let mut report = CycleReport::default();
     settle(&mut rig.pipeline, flushed, &mut report);
-    assert_eq!(sink_sizes(&rig)?, ["sink:tenant-a:60"]);
+    assert_eq!(sink_sizes(&rig)?, ["sink:tenant-a:100"]);
     assert_eq!(report.redelivered, BATCH_OF_250 as usize);
     assert_eq!(report.dead_lettered, 0);
     assert!(rig.pipeline.pending.is_empty());

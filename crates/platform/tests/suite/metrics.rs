@@ -1,4 +1,5 @@
 use crate::fixture::{body_json, call, config_in, login, seed_accounts, ANALYST, AUDITOR, PG_TEXT, PINGER, READER};
+use crate::markers::leaks_in_chain;
 use crate::types::{TestError, TestResult};
 use axum::body::Body;
 use axum::http::StatusCode;
@@ -897,21 +898,14 @@ fn a_refusal_for_a_secret_keeps_no_marker_and_no_source() -> TestResult {
     fs::write(&ca, BEGIN_WITHOUT_END)?;
     fs::write(&file, format!("{}ca_file: {}\n", settings_text(dir.path(), 1), ca.display()))?;
     let refusal = settings_loader(file.clone())().err().ok_or("loaded")?;
-    let mut texts = vec![refusal.to_string(), format!("{refusal:?}")];
-    let mut source = std::error::Error::source(&refusal);
-    texts.extend(std::iter::from_fn(|| {
-        source.map(|error| {
-            source = error.source();
-            format!("{error} {error:?}")
-        })
-    }));
-    assert!(texts.iter().all(|text| !text.contains(MARKER)), "{texts:?}");
-    fs::write(dir.path().join("metrics.pass"), MARKER)?;
-    fs::set_permissions(dir.path().join("metrics.pass"), fs::Permissions::from_mode(LOOSE_MODE))?;
+    let leaked = leaks_in_chain(&refusal, MARKER);
+    assert!(leaked.is_empty(), "{leaked:?}");
+    fs::write(dir.path().join("metrics.pass"), [MARKER.as_bytes(), &NOT_UTF8].concat())?;
+    fs::set_permissions(dir.path().join("metrics.pass"), fs::Permissions::from_mode(OWNER_ONLY))?;
     fs::write(&file, settings_text(dir.path(), 1))?;
     let loose = settings_loader(file)().err().ok_or("loaded")?;
-    let loose_texts = vec![loose.to_string(), format!("{loose:?}")];
-    assert!(loose_texts.iter().all(|text| !text.contains(MARKER)), "{loose_texts:?}");
+    let loose_leaked = leaks_in_chain(&loose, MARKER);
+    assert!(loose_leaked.is_empty(), "{loose_leaked:?}");
     Ok(())
 }
 
