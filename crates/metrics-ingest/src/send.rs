@@ -55,7 +55,7 @@ pub const TEXT_GRANT: &str = "the server denied a grant";
 pub fn class_text(class: InsertClass) -> &'static str {
     match class {
         InsertClass::ParseError => "the server could not parse the rows",
-        InsertClass::Unavailable => "the server is unavailable",
+        InsertClass::Unavailable | InsertClass::TooManyParts => "the server is unavailable",
         InsertClass::Timeout => "the deadline passed",
         InsertClass::Unauthorized => "the server denied access, the cause is unknown",
         InsertClass::Rejected => "the server rejected the insert",

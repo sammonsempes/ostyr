@@ -24,7 +24,12 @@ pub const USER_HEADER: &str = "X-ClickHouse-User";
 pub const KEY_HEADER: &str = "X-ClickHouse-Key";
 
 
-pub const PARSE_CODES: [u32; 8] = [6, 26, 27, 38, 41, 53, 117, 190];
+pub const TOO_MANY_PARTS_CODE: u32 = 252;
+
+
+pub const PARSE_CODES: [u32; 24] = [
+    6, 25, 26, 27, 38, 41, 53, 69, 70, 72, 117, 128, 130, 131, 190, 321, 349, 376, 407, 441, 467, 675, 676, 691,
+];
 
 
 /// Bundled web roots without a CA file, only that CA with one; no redirect, no environment proxy, https only when asked.
@@ -91,6 +96,8 @@ pub fn read_password(path: &Path) -> Result<String, InsertError> {
 pub fn failure_class(status: StatusCode, exception_code: Option<u32>) -> InsertClass {
     if exception_code.is_some_and(|code| PARSE_CODES.contains(&code)) {
         InsertClass::ParseError
+    } else if exception_code == Some(TOO_MANY_PARTS_CODE) {
+        InsertClass::TooManyParts
     } else if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         InsertClass::Unauthorized
     } else if status == StatusCode::REQUEST_TIMEOUT || status == StatusCode::GATEWAY_TIMEOUT {

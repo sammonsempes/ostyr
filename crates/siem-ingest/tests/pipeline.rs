@@ -7,14 +7,15 @@ use siem_ingest::error::{InsertClass, InsertError, PipelineError};
 use siem_ingest::model::{AckAction, CycleReport, Delivery, FlushReport, LoopReport, Message, Pipeline, Wiring};
 use siem_ingest::parse::{is_host_metrics, HOST_DATASET};
 use siem_ingest::pipeline::{
-    dead_letter, new_pipeline, pending_bytes, poison_text, run_cycle, run_loop, run_loop_capped, settle, MAX_LOOP_CYCLES, POISON_REASON,
+    dead_letter, new_pipeline, pending_bytes, poison_text, run_cycle, run_loop, run_loop_capped, settle, too_many_parts_text, MAX_LOOP_CYCLES,
+    PARTITION_CHUNK, POISON_REASON,
 };
 use siem_ingest::settings::open_settings;
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fs;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
@@ -92,6 +93,7 @@ pub struct Rig {
     pub sink_error: Arc<Mutex<Option<String>>>,
     pub poison: Arc<AtomicBool>,
     pub split_poison: Arc<AtomicBool>,
+    pub parts_limit: Arc<AtomicUsize>,
     pub ack_fails: Arc<AtomicBool>,
     pub dead_fails: Arc<AtomicBool>,
     pub clock: Arc<AtomicI64>,
@@ -116,6 +118,7 @@ fn rig(yaml: &str) -> Result<Rig, Box<dyn Error>> {
     let sink_error: Arc<Mutex<Option<String>>> = Arc::default();
     let poison = Arc::new(AtomicBool::new(false));
     let split_poison = Arc::new(AtomicBool::new(false));
+    let parts_limit = Arc::new(AtomicUsize::new(usize::MAX));
     let ack_fails = Arc::new(AtomicBool::new(false));
     let dead_fails = Arc::new(AtomicBool::new(false));
     let clock = Arc::new(AtomicI64::new(START));
@@ -124,6 +127,7 @@ fn rig(yaml: &str) -> Result<Rig, Box<dyn Error>> {
     let sink_failure = Arc::clone(&sink_error);
     let sink_poison = Arc::clone(&poison);
     let sink_split = Arc::clone(&split_poison);
+    let sink_parts = Arc::clone(&parts_limit);
     let ticking = Arc::clone(&clock);
     let slept = Arc::clone(&delays);
     let batcher = new_batcher(
@@ -135,7 +139,9 @@ fn rig(yaml: &str) -> Result<Rig, Box<dyn Error>> {
                 || documents
                     .iter()
                     .any(|document| String::from_utf8_lossy(&document.payload).contains(BAD_MARK));
-            if sink_poison.load(Ordering::SeqCst) || (sink_split.load(Ordering::SeqCst) && malformed) {
+            if documents.len() > sink_parts.load(Ordering::SeqCst) {
+                Err(Box::new(InsertError::Class(InsertClass::TooManyParts)))
+            } else if sink_poison.load(Ordering::SeqCst) || (sink_split.load(Ordering::SeqCst) && malformed) {
                 Err(Box::new(InsertError::Class(InsertClass::ParseError)))
             } else {
                 failure.map_or(Ok(()), |text| Err(text.into()))
@@ -186,6 +192,7 @@ fn rig(yaml: &str) -> Result<Rig, Box<dyn Error>> {
         sink_error,
         poison,
         split_poison,
+        parts_limit,
         ack_fails,
         dead_fails,
         clock,
@@ -932,5 +939,135 @@ fn the_capped_loop_returns_at_its_given_cap() -> Result<(), Box<dyn Error>> {
     let mut rig = rig("")?;
     let summary = run_loop_capped(&mut rig.pipeline, &|| false, THREE as u64);
     assert_eq!(summary.cycles, THREE as u64);
+    Ok(())
+}
+
+
+fn many(rig: &Rig, count: u64) -> Result<(), Box<dyn Error>> {
+    enqueue(rig, (1..=count).map(|token| delivery("events.tenant-a", EVENT, token)).collect())
+}
+
+
+fn sink_sizes(rig: &Rig) -> Result<Vec<String>, Box<dyn Error>> {
+    Ok(lines(rig)?.into_iter().filter(|line| line.starts_with("sink:")).collect())
+}
+
+
+const BATCH_OF_250: u64 = 250;
+
+
+const CHUNK_LIMIT: usize = 100;
+
+
+#[test]
+fn a_too_many_parts_batch_is_resent_in_chunks_of_the_partition_cap() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig("max_batch_messages: 250\nretry_attempts: 1\n")?;
+    rig.parts_limit.store(CHUNK_LIMIT, Ordering::SeqCst);
+    many(&rig, BATCH_OF_250)?;
+    let report = run_cycle(&mut rig.pipeline)?;
+    assert_eq!(
+        sink_sizes(&rig)?,
+        ["sink:tenant-a:250", "sink:tenant-a:100", "sink:tenant-a:100", "sink:tenant-a:50"]
+    );
+    assert_eq!(PARTITION_CHUNK, CHUNK_LIMIT);
+    assert_eq!(report.acknowledged, BATCH_OF_250 as usize);
+    assert_eq!(report.dead_lettered, 0);
+    assert!(rig.pipeline.pending.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_too_many_parts_chunk_hands_the_whole_batch_back_with_no_dead_letter() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig("max_batch_messages: 250\nretry_attempts: 1\n")?;
+    rig.parts_limit.store(0, Ordering::SeqCst);
+    many(&rig, BATCH_OF_250)?;
+    let report = run_cycle(&mut rig.pipeline)?;
+    assert_eq!(sink_sizes(&rig)?, ["sink:tenant-a:250", "sink:tenant-a:100"]);
+    assert_eq!(report.redelivered, BATCH_OF_250 as usize);
+    assert_eq!(report.dead_lettered, 0);
+    assert_eq!(report.acknowledged, 0);
+    assert!(lines(&rig)?.iter().all(|line| !line.starts_with("dead:")));
+    assert!(rig.pipeline.pending.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_too_many_parts_single_message_is_handed_back_with_no_dead_letter() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig("max_batch_messages: 1\nretry_attempts: 1\n")?;
+    rig.parts_limit.store(0, Ordering::SeqCst);
+    many(&rig, 1)?;
+    let report = run_cycle(&mut rig.pipeline)?;
+    assert_eq!(lines(&rig)?, ["sink:tenant-a:1", "nak:1"]);
+    assert_eq!(report.dead_lettered, 0);
+    assert_eq!(report.redelivered, 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_too_many_parts_early_flush_in_a_chunk_stops_the_sends() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig("max_batch_messages: 60\nretry_attempts: 1\n")?;
+    rig.parts_limit.store(0, Ordering::SeqCst);
+    let tokens: Vec<u64> = (1..=BATCH_OF_250).collect();
+    tokens.iter().for_each(|token| {
+        rig.pipeline.pending.insert(
+            *token,
+            Message {
+                tenant: "tenant-a".to_owned(),
+                payload: EVENT.as_bytes().to_vec(),
+                token: *token,
+            },
+        );
+    });
+    let flushed = FlushReport {
+        tenant: "tenant-a".to_owned(),
+        acknowledge: Vec::new(),
+        unacknowledged: tokens,
+        dead_letters: Vec::new(),
+        delivered: 0,
+        skipped: 0,
+        sink_error: Some(too_many_parts_text()),
+    };
+    let mut report = CycleReport::default();
+    settle(&mut rig.pipeline, flushed, &mut report);
+    assert_eq!(sink_sizes(&rig)?, ["sink:tenant-a:60"]);
+    assert_eq!(report.redelivered, BATCH_OF_250 as usize);
+    assert_eq!(report.dead_lettered, 0);
+    assert!(rig.pipeline.pending.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_chunk_message_the_batcher_refuses_is_handed_back() -> Result<(), Box<dyn Error>> {
+    let yaml = format!("max_message_bytes: {EVENT_BYTES}\nmax_batch_bytes: {HOLD_BYTES}\nmax_buffered_bytes: {HOLD_BYTES}\n");
+    let mut rig = rig(&yaml)?;
+    let message = |token: u64| Message {
+        tenant: "tenant-a".to_owned(),
+        payload: EVENT.as_bytes().to_vec(),
+        token,
+    };
+    push(&mut rig.pipeline.batcher, &message(0))?;
+    let tokens: Vec<u64> = (1..=(CHUNK_LIMIT as u64 + 1)).collect();
+    tokens.iter().for_each(|token| {
+        rig.pipeline.pending.insert(*token, message(*token));
+    });
+    let flushed = FlushReport {
+        tenant: "tenant-a".to_owned(),
+        acknowledge: Vec::new(),
+        unacknowledged: tokens,
+        dead_letters: Vec::new(),
+        delivered: 0,
+        skipped: 0,
+        sink_error: Some(too_many_parts_text()),
+    };
+    let mut report = CycleReport::default();
+    settle(&mut rig.pipeline, flushed, &mut report);
+    assert_eq!(report.redelivered, CHUNK_LIMIT);
+    assert_eq!(report.acknowledged, TWO);
+    assert_eq!(report.dead_lettered, 0);
+    assert!(rig.pipeline.pending.is_empty());
     Ok(())
 }

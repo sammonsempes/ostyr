@@ -37,7 +37,7 @@ pub enum Outcome {
 /// A timeout or an unreachable server after the request went out may have applied it; every other class is the server's own refusal.
 pub fn class_outcome(class: InsertClass) -> Outcome {
     match class {
-        InsertClass::Timeout | InsertClass::Unavailable => Outcome::Unknown,
+        InsertClass::Timeout | InsertClass::Unavailable | InsertClass::TooManyParts => Outcome::Unknown,
         InsertClass::ParseError | InsertClass::Unauthorized | InsertClass::Rejected => Outcome::Failed,
     }
 }

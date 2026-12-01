@@ -303,6 +303,21 @@ fn nothing_stored_is_503_with_retry_after_for_an_unavailable_store_and_500_for_a
 
 
 #[test]
+fn a_500_with_code_252_and_nothing_stored_is_503_with_retry_after() -> TestResult {
+    let rig = rig(ONE_PER_BATCH)?;
+    let server = serve(
+        rig.listener.try_clone()?,
+        vec!["500 Internal Server Error\r\nX-ClickHouse-Exception-Code: 252"],
+    );
+    let run = go(&rig, &gauges(PAIR), &|| true);
+    joined(server)?;
+    assert_eq!((run.reply.status, run.reply.retry_after), (STATUS_UNAVAILABLE, true));
+    assert_eq!(run.counts.stored, 0);
+    Ok(())
+}
+
+
+#[test]
 fn every_failure_after_the_send_counts_the_attempted_batch_unknown_and_the_unsent_rows_rejected() -> TestResult {
     let rig = rig(ONE_PER_BATCH)?;
     let statuses = [

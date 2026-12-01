@@ -130,7 +130,7 @@ pub enum FetchError {
 pub fn class_text(class: InsertClass) -> &'static str {
     match class {
         InsertClass::ParseError => "the server could not parse the query",
-        InsertClass::Unavailable => "the server is unavailable",
+        InsertClass::Unavailable | InsertClass::TooManyParts => "the server is unavailable",
         InsertClass::Timeout => "the deadline passed",
         InsertClass::Unauthorized => "the server refused the credentials",
         InsertClass::Rejected => "the server rejected the query",

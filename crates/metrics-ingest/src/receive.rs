@@ -55,7 +55,12 @@ pub const TEXT_FAILED: &str = "the export failed";
 pub const TEXT_SETTINGS: &str = "the metric store settings are unavailable, retry later";
 
 
-pub const RETRYABLE: [InsertClass; 3] = [InsertClass::Unavailable, InsertClass::Timeout, InsertClass::Unauthorized];
+pub const RETRYABLE: [InsertClass; 4] = [
+    InsertClass::Unavailable,
+    InsertClass::TooManyParts,
+    InsertClass::Timeout,
+    InsertClass::Unauthorized,
+];
 
 
 /// What the route answers: a status, a fixed body, and whether the client is told to retry.
