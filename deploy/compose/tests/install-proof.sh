@@ -15,6 +15,9 @@ readonly CA_FILE=secrets/ca.crt
 readonly BASE="https://$PUBLIC_HOST:9443"
 readonly TESTS_DIR="${BASH_SOURCE[0]%/*}"
 readonly CONTAINER_LOGS=/var/lib/docker/containers
+readonly EXPECTED_LOGIN_STATUS=303
+readonly EXPECTED_ALERTS_STATUS=200
+readonly EXPECTED_WRONG_STATUS=401
 readonly ADMIN_SERVICE=zitadeladmin
 readonly ADMIN_SCRIPT=/etc/ostyr-zitadel-init/admin.sh
 scratch="$(mktemp -d)"
@@ -39,13 +42,18 @@ printf 'login_page %s\n' "$(printf '%s' "$page" | grep -c 'action="/login"')"
 status="$(curl -q --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --cacert "$CA_FILE" --cookie "$jar" --cookie-jar "$jar" \
     --data-urlencode "csrf=$csrf" --data-urlencode username=admin --data-urlencode "password@$scratch/password" --data-urlencode "totp_code@$scratch/totp_code" "$BASE/login")"
 printf 'login_status %s\n' "$status"
-printf 'alerts_status %s\n' "$(curl -q --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --cacert "$CA_FILE" --cookie "$jar" "$BASE/alerts")"
+alerts_status="$(curl -q --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --cacert "$CA_FILE" --cookie "$jar" "$BASE/alerts")"
+printf 'alerts_status %s\n' "$alerts_status"
+[ "$status" = "$EXPECTED_LOGIN_STATUS" ] || { echo "install-proof: FAIL the good login gave $status, expected $EXPECTED_LOGIN_STATUS" >&2; exit 1; }
+[ "$alerts_status" = "$EXPECTED_ALERTS_STATUS" ] || { echo "install-proof: FAIL alerts gave $alerts_status, expected $EXPECTED_ALERTS_STATUS" >&2; exit 1; }
 wrong_jar="$scratch/wrong_jar"
 wrong_page="$(curl -q --noproxy '*' --silent --fail --cacert "$CA_FILE" --cookie-jar "$wrong_jar" "$BASE/login")"
 wrong_csrf="$(printf '%s' "$wrong_page" | sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p')"
 [ -n "$wrong_csrf" ] || { echo "install-proof: no CSRF token on the second login page" >&2; exit 1; }
-printf 'wrong_password_status %s\n' "$(curl -q --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --cacert "$CA_FILE" --cookie "$wrong_jar" --cookie-jar "$wrong_jar" \
+wrong_status="$(curl -q --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --cacert "$CA_FILE" --cookie "$wrong_jar" --cookie-jar "$wrong_jar" \
     --data-urlencode "csrf=$wrong_csrf" --data-urlencode username=admin --data-urlencode "password@$scratch/wrong_password" --data-urlencode "totp_code@$scratch/totp_code" "$BASE/login")"
+printf 'wrong_password_status %s\n' "$wrong_status"
+[ "$wrong_status" = "$EXPECTED_WRONG_STATUS" ] || { echo "install-proof: FAIL the wrong passphrase gave $wrong_status, expected $EXPECTED_WRONG_STATUS" >&2; exit 1; }
 mapfile -t containers < <(docker ps -aq)
 inspect="$(docker inspect "${containers[@]}")"
 printf 'passphrase_in_inspect %s\n' "$(grep -cF -f "$scratch/password_pattern" <<<"$inspect" || true)"

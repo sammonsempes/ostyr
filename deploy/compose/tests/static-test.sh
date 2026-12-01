@@ -47,6 +47,13 @@ proof_wrong_attempt_is_fresh() {
         && grep -qF -- '--data-urlencode "csrf=$wrong_csrf"' "$PROOF_FILE" && ! grep -F 'wrong_password' "$PROOF_FILE" | grep -qF -e '"$jar"' -e '"csrf=$csrf"'
 }
 
+proof_asserts_statuses() {
+    grep -qF -- 'readonly EXPECTED_LOGIN_STATUS=303' "$PROOF_FILE" && grep -qF -- 'readonly EXPECTED_ALERTS_STATUS=200' "$PROOF_FILE" \
+        && grep -qF -- 'readonly EXPECTED_WRONG_STATUS=401' "$PROOF_FILE" \
+        && grep -qF -- '[ "$status" = "$EXPECTED_LOGIN_STATUS" ] || {' "$PROOF_FILE" && grep -qF -- '[ "$alerts_status" = "$EXPECTED_ALERTS_STATUS" ] || {' "$PROOF_FILE" \
+        && grep -qF -- '[ "$wrong_status" = "$EXPECTED_WRONG_STATUS" ] || {' "$PROOF_FILE"
+}
+
 absent() {
     ! "$@"
 }
@@ -1237,6 +1244,7 @@ else
     expect "install.sh passes its behaviour checks (host grammar, steps, bootstrap, rerun, failures)" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh"
 fi
 expect "install-proof.sh sends the wrong passphrase in a fresh session with a fresh CSRF token" proof_wrong_attempt_is_fresh
+expect "install-proof.sh exits non-zero unless the good login, the alerts page and the wrong passphrase give the measured statuses" proof_asserts_statuses
 expect "install-proof.sh never expands the passphrase, the TOTP secret or the code as an argument of an external command" proof_keeps_secrets_off_argv
 expect "init.sh bounds the JetStream file store" grep -qF 'max_file_store: $NATS_MAX_FILE_STORE' "$COMPOSE_DIR/init.sh"
 expect "the web address is pinned to that address" web_has 'ipv4_address: 172.29.63.10$'
