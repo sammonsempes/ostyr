@@ -269,17 +269,26 @@ pub async fn reconcile_on(client: &Client, statement_secs: u64, job: &CmdbJob) -
 }
 
 
-/// One connection at a time, kept while the settings snapshot is equal and dropped after a database failure.
+/// One connection at a time, kept while the settings are equal, dropped after a database failure, and replaced once if a held one is closed.
 pub async fn write_async(held: &mut Held, pg: &PgSettings, job: &CmdbJob) -> Result<WriteReport, WriteFailure> {
     let bounded = bounded_settings(pg);
     let reusable = held.live.take().filter(|(settings, _)| *settings == bounded);
+    let reused = reusable.is_some();
     let (settings, client) = match reusable {
         Some(pair) => pair,
         None => (bounded.clone(), connect(&bounded).await.map_err(WriteFailure::Connect)?),
     };
-    let result = reconcile_on(&client, bounded.statement_timeout_secs, job).await;
+    let first = reconcile_on(&client, bounded.statement_timeout_secs, job).await;
+    let retry = reused && matches!(first, Err(StoreError::Pg(_))) && client.is_closed();
+    let (result, kept) = if retry {
+        let fresh = connect(&bounded).await.map_err(WriteFailure::Connect)?;
+        let second = reconcile_on(&fresh, bounded.statement_timeout_secs, job).await;
+        (second, fresh)
+    } else {
+        (first, client)
+    };
     if !matches!(result, Err(StoreError::Pg(_))) {
-        held.live = Some((settings, client));
+        held.live = Some((settings, kept));
     }
     result
         .map(|(stored, counts)| WriteReport {
@@ -414,6 +423,7 @@ pub fn sync_front(front: &mut CmdbFront, settings: &Option<PgSettings>) {
     front.enabled = settings.is_some();
     if !front.enabled {
         front.rate = RateState::default();
+        front.shared.warned.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 }
 

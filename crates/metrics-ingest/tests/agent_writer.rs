@@ -405,7 +405,10 @@ fn a_disable_forgets_the_whole_rate_state_and_a_full_tenant_is_admitted_at_once_
     take_slot(&mut front.rate, ("b".to_owned(), "only".to_owned()), START);
     (0..share).for_each(|index| take_slot(&mut front.rate, ("a".to_owned(), index.to_string()), START));
     assert_eq!(admit_write(&mut front.rate, "a", "fresh", START + 1, 0), Admission::RateShareFull);
+    assert!(warn_due(&front.shared, "a", "cmdb_rate_share_full", START));
     sync_front(front, &None);
+    assert!(held(&front.shared.warned).is_empty());
+    assert!(warn_due(&front.shared, "a", "cmdb_rate_share_full", START + 1));
     assert!(front.rate.last.is_empty());
     assert!(front.rate.per_tenant.is_empty());
     assert_eq!(front.rate.next_expiry, 0);
