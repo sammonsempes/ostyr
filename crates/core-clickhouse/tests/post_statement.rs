@@ -38,12 +38,26 @@ const PARSE_CODE: u32 = 190;
 const CODE_PARSE: &str = "190";
 
 
+fn request_complete(seen: &[u8]) -> bool {
+    seen.windows(HEADER_END.len())
+        .position(|window| window == HEADER_END)
+        .is_some_and(|position| {
+            let head = String::from_utf8_lossy(seen.get(..position).unwrap_or(&[])).to_ascii_lowercase();
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map_or(0, |value| value.trim().parse::<usize>().unwrap_or(0));
+            seen.len() >= position + HEADER_END.len() + length
+        })
+}
+
+
 fn read_request(stream: &mut TcpStream) -> io::Result<String> {
     stream.set_read_timeout(Some(Duration::from_millis(LONG_MS)))?;
     let mut seen = Vec::new();
     let mut chunk = [ZERO; CHUNK];
     (0..MAX_READS).try_for_each(|_| {
-        let ended = seen.windows(HEADER_END.len()).any(|window| window == HEADER_END);
+        let ended = request_complete(&seen);
         if ended {
             Ok(())
         } else {
