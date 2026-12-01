@@ -25,6 +25,9 @@ pub const ROLE_AUDITOR: &str = "auditor";
 pub const PERMISSION_EVENTS_READ: &str = "events.read";
 
 
+pub const PERMISSION_METRICS_READ: &str = "metrics.read";
+
+
 pub const PERMISSION_ALERTS_READ: &str = "alerts.read";
 
 
@@ -128,9 +131,10 @@ pub fn permission_set(permissions: &[&str]) -> BTreeSet<String> {
 
 
 pub fn builtin_catalog() -> RoleCatalog {
-    let reader = [PERMISSION_EVENTS_READ];
+    let reader = [PERMISSION_EVENTS_READ, PERMISSION_METRICS_READ];
     let analyst = [
         PERMISSION_EVENTS_READ,
+        PERMISSION_METRICS_READ,
         PERMISSION_ALERTS_READ,
         PERMISSION_ALERTS_TRIAGE,
         PERMISSION_CASES_READ,
@@ -160,6 +164,7 @@ pub fn builtin_catalog() -> RoleCatalog {
     ];
     let administrator = [
         PERMISSION_EVENTS_READ,
+        PERMISSION_METRICS_READ,
         PERMISSION_ALERTS_READ,
         PERMISSION_ALERTS_TRIAGE,
         PERMISSION_CASES_READ,
@@ -181,6 +186,7 @@ pub fn builtin_catalog() -> RoleCatalog {
     ];
     let auditor = [
         PERMISSION_EVENTS_READ,
+        PERMISSION_METRICS_READ,
         PERMISSION_ALERTS_READ,
         PERMISSION_CASES_READ,
         PERMISSION_CMDB_READ,

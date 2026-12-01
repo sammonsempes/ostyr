@@ -14,9 +14,9 @@ use core_auth::rbac::{
     MAX_CUSTOM_ROLES, MAX_ROLES_FILE_BYTES, MAX_ROLE_NAME_BYTES, MAX_ROLE_PERMISSIONS, PERMISSION_ALERTS_READ, PERMISSION_ALERTS_TRIAGE,
     PERMISSION_ATTACK_PATHS_READ, PERMISSION_AUDIT_READ, PERMISSION_CASES_READ, PERMISSION_CASES_WRITE, PERMISSION_CMDB_READ, PERMISSION_CMDB_WRITE,
     PERMISSION_COMMAND_COLLECT_STATUS, PERMISSION_COMMAND_PING, PERMISSION_CONFIG_MANAGE, PERMISSION_EVENTS_READ, PERMISSION_GRC_READ,
-    PERMISSION_ONCALL_ACKNOWLEDGE, PERMISSION_ONCALL_READ, PERMISSION_PLAYBOOKS_READ, PERMISSION_RESPONSE_EXECUTE, PERMISSION_ROLES_MANAGE,
-    PERMISSION_STATUS_WRITE, PERMISSION_USERS_MANAGE, POLICY_WEBAUTHN_REQUIRED, ROLE_ADMINISTRATOR, ROLE_ANALYST, ROLE_AUDITOR, ROLE_READER,
-    ROLE_RESPONDER,
+    PERMISSION_METRICS_READ, PERMISSION_ONCALL_ACKNOWLEDGE, PERMISSION_ONCALL_READ, PERMISSION_PLAYBOOKS_READ, PERMISSION_RESPONSE_EXECUTE,
+    PERMISSION_ROLES_MANAGE, PERMISSION_STATUS_WRITE, PERMISSION_USERS_MANAGE, POLICY_WEBAUTHN_REQUIRED, ROLE_ADMINISTRATOR, ROLE_ANALYST,
+    ROLE_AUDITOR, ROLE_READER, ROLE_RESPONDER,
 };
 use core_auth::session::{
     create_session, hash_token, is_revoked, mark_sessions_revoked, revocation_marker, revoke_session, revoke_user_sessions, validate_session,
@@ -58,6 +58,7 @@ fn failing_random(_buffer: &mut [u8]) -> Result<(), getrandom::Error> {
 fn expected_catalog() -> RoleCatalog {
     let analyst = [
         PERMISSION_EVENTS_READ,
+        PERMISSION_METRICS_READ,
         PERMISSION_ALERTS_READ,
         PERMISSION_ALERTS_TRIAGE,
         PERMISSION_CASES_READ,
@@ -87,6 +88,7 @@ fn expected_catalog() -> RoleCatalog {
     ];
     let administrator = [
         PERMISSION_EVENTS_READ,
+        PERMISSION_METRICS_READ,
         PERMISSION_ALERTS_READ,
         PERMISSION_ALERTS_TRIAGE,
         PERMISSION_CASES_READ,
@@ -108,6 +110,7 @@ fn expected_catalog() -> RoleCatalog {
     ];
     let auditor = [
         PERMISSION_EVENTS_READ,
+        PERMISSION_METRICS_READ,
         PERMISSION_ALERTS_READ,
         PERMISSION_CASES_READ,
         PERMISSION_CMDB_READ,
@@ -118,7 +121,7 @@ fn expected_catalog() -> RoleCatalog {
         PERMISSION_AUDIT_READ,
     ];
     [
-        (ROLE_READER, permission_set(&[PERMISSION_EVENTS_READ])),
+        (ROLE_READER, permission_set(&[PERMISSION_EVENTS_READ, PERMISSION_METRICS_READ])),
         (ROLE_ANALYST, permission_set(&analyst)),
         (ROLE_RESPONDER, permission_set(&responder)),
         (ROLE_ADMINISTRATOR, permission_set(&administrator)),
@@ -158,6 +161,7 @@ fn the_new_permission_strings_are_exact() -> TestResult {
     assert_eq!(PERMISSION_PLAYBOOKS_READ, "playbooks.read");
     assert_eq!(PERMISSION_ATTACK_PATHS_READ, "attack_paths.read");
     assert_eq!(PERMISSION_CMDB_WRITE, "cmdb.write");
+    assert_eq!(PERMISSION_METRICS_READ, "metrics.read");
     Ok(())
 }
 

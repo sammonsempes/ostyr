@@ -6,6 +6,7 @@ pub mod commands_unsupported;
 pub mod error;
 pub mod events;
 pub mod merge;
+pub mod metrics;
 pub mod metrics_otlp;
 pub mod model;
 pub mod permits;

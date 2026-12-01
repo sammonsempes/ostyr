@@ -1,0 +1,578 @@
+use crate::fixture::{body_json, call, config_in, login, seed_accounts, ANALYST, AUDITOR, PG_TEXT, PINGER, READER};
+use crate::types::{TestError, TestResult};
+use axum::body::Body;
+use axum::http::StatusCode;
+use axum::Router;
+use core_api::routes::build_router;
+use core_api::server::new_listener;
+use core_api::state::build_state_from_files;
+use core_api::types::SharedState;
+use core_config::types::SettingsMap;
+use metric_alerts::query::MetricQuery;
+use metric_alerts::series::SeriesError;
+use metric_alerts::types::Point;
+use platform::error::PlatformError;
+use platform::merge::{module_of, module_parts, start_only_keys, Runtimes, ACTOR};
+use platform::metrics::{
+    error_category, joined, metrics_file_of, now_seconds, open_metrics, series_failure, MetricsRuntime, METRICS_READS, SETTING_METRICS_FETCH_SETTINGS,
+};
+use platform::model::Module;
+use platform::permits::{module_cap, module_name, module_semaphores, pg_cap, refusal_status, NO_PG_CAP, SMALL_CAP};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::thread::{sleep, spawn, JoinHandle};
+use std::time::Duration;
+use tempfile::{tempdir, TempDir};
+use tokio::sync::Semaphore;
+
+
+const FIXED_NOW: u64 = 1_800_000_000;
+
+
+const HOUR: u64 = 3_600;
+
+
+const HEADER_END: &str = "\r\n\r\n";
+
+
+const CHUNK: usize = 4096;
+
+
+const ZERO_BYTE: u8 = 0;
+
+
+const MAX_READS: usize = 1_000;
+
+
+const ACCEPT_POLL: Duration = Duration::from_millis(20);
+
+
+const MAX_ACCEPT_POLLS: usize = 1_000;
+
+
+const GATE_WAIT: Duration = Duration::from_secs(20);
+
+
+const PASSWORD: &str = "METRICSPW-platform-marker";
+
+
+const OWNER_ONLY: u32 = 0o600;
+
+
+const EARLIEST_NOW: u64 = 1_000_000_000;
+
+
+const POINT_ONE: f64 = 1.5;
+
+
+const POINT_TWO: f64 = 2.5;
+
+
+const MINUTE: u64 = 60;
+
+
+const POINTS_SERVED: usize = 2;
+
+
+const READ_POOL: usize = 2;
+
+
+const OLD_DAYS: u64 = 10;
+
+
+const DAY: u64 = 86_400;
+
+
+const GOOD: &str = "metric=cpu&from=1799996400&to=1800000000&step=60&agg=avg";
+
+
+const CLEAN_NAMES: [&str; 19] = [
+    "readonly",
+    "max_result_rows",
+    "timeout_overflow_mode",
+    "timeout_overflow_mode_leaf",
+    "read_overflow_mode",
+    "read_overflow_mode_leaf",
+    "group_by_overflow_mode",
+    "result_overflow_mode",
+    "sort_overflow_mode",
+    "set_overflow_mode",
+    "distinct_overflow_mode",
+    "join_overflow_mode",
+    "transfer_overflow_mode",
+    "limit",
+    "offset",
+    "additional_result_filter",
+    "filter",
+    "additional_table_filters",
+    "date_time_output_format",
+];
+
+
+fn fixed_now() -> u64 {
+    FIXED_NOW
+}
+
+
+fn read_by_metric(_file: &Path, query: &MetricQuery) -> Result<Vec<Point>, SeriesError> {
+    let metric = query
+        .params
+        .iter()
+        .find(|(name, _)| name == "metric")
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("");
+    match metric {
+        "refused" => Err(SeriesError::Refused),
+        "bound" => Err(SeriesError::BoundReached),
+        "unavailable" => Err(SeriesError::Unavailable),
+        "malformed" => Err(SeriesError::Malformed),
+        "profile" => Err(SeriesError::ProfileChanged),
+        "setup" => Err(SeriesError::Setup),
+        _ => Ok(vec![(FIXED_NOW - HOUR, POINT_ONE), (FIXED_NOW - HOUR + MINUTE, POINT_TWO)]),
+    }
+}
+
+
+fn accept_guarded(listener: &TcpListener) -> io::Result<TcpStream> {
+    listener.set_nonblocking(true)?;
+    let accepted = (0..MAX_ACCEPT_POLLS).find_map(|_| match listener.accept() {
+        Ok((stream, _)) => Some(Ok(stream)),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            sleep(ACCEPT_POLL);
+            None
+        }
+        Err(error) => Some(Err(error)),
+    });
+    let stream = accepted.unwrap_or_else(|| Err(io::Error::new(io::ErrorKind::TimedOut, "the client never connected")))?;
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
+
+fn read_request(stream: &mut TcpStream) -> io::Result<String> {
+    let mut received = Vec::new();
+    let mut chunk = [ZERO_BYTE; CHUNK];
+    let mut expected = usize::MAX;
+    let mut reads = 0;
+    while received.len() < expected && reads < MAX_READS {
+        reads += 1;
+        let count = stream.read(&mut chunk)?;
+        received.extend_from_slice(chunk.get(..count).unwrap_or(&[]));
+        let text = String::from_utf8_lossy(&received).to_lowercase();
+        expected = text.find(HEADER_END).map_or(usize::MAX, |end| {
+            let length = text
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            end + HEADER_END.len() + length
+        });
+        if count == 0 {
+            expected = 0;
+        }
+    }
+    Ok(String::from_utf8_lossy(&received).into_owned())
+}
+
+
+fn respond(stream: &mut TcpStream, body: &[u8]) -> io::Result<()> {
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(body)?;
+    Ok(())
+}
+
+
+struct Stand {
+    handle: JoinHandle<io::Result<Vec<String>>>,
+    read_seen: Receiver<()>,
+}
+
+
+fn stand_in(listener: TcpListener, gate: Option<Receiver<()>>) -> Stand {
+    let (announce, read_seen) = channel();
+    let handle = spawn(move || {
+        let mut first = accept_guarded(&listener)?;
+        let check = read_request(&mut first)?;
+        respond(&mut first, format!("{}\n", CLEAN_NAMES.join("\n")).as_bytes())?;
+        let mut stream = accept_guarded(&listener)?;
+        let seen = read_request(&mut stream)?;
+        announce.send(()).map_err(io::Error::other)?;
+        if let Some(held) = gate {
+            held.recv_timeout(GATE_WAIT).map_err(io::Error::other)?;
+        }
+        respond(&mut stream, b"1799996400\t1.5\n1799996460\t2.5\n")?;
+        Ok(vec![check, seen])
+    });
+    Stand { handle, read_seen }
+}
+
+
+fn private_file(path: &Path, content: &str) -> Result<(), TestError> {
+    fs::write(path, content)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(OWNER_ONLY))?;
+    Ok(())
+}
+
+
+fn settings_text(dir: &Path, port: u16) -> String {
+    format!(
+        "url: http://127.0.0.1:{port}\nuser: metrics\npassword_file: {}\ntimeout_ms: 15000\n",
+        dir.join("metrics.pass").display()
+    )
+}
+
+
+fn write_settings(dir: &Path, port: u16) -> Result<PathBuf, TestError> {
+    private_file(&dir.join("metrics.pass"), PASSWORD)?;
+    let file = dir.join("metrics-fetch.yaml");
+    fs::write(&file, settings_text(dir, port))?;
+    Ok(file)
+}
+
+
+struct Site {
+    dir: TempDir,
+    router: Router,
+    runtime: MetricsRuntime,
+    module: Arc<Semaphore>,
+}
+
+
+fn site(modules: &str, port: u16, injected: bool) -> Result<Site, TestError> {
+    let dir = tempdir()?;
+    let config = config_in(&dir)?;
+    seed_accounts(&config)?;
+    let file = write_settings(dir.path(), port)?;
+    let pg_file = dir.path().join("pg.yaml");
+    fs::write(&pg_file, PG_TEXT)?;
+    let module_file = dir.path().join("platform.yaml");
+    fs::write(&module_file, crate::fixture::module_text(modules, &pg_file))?;
+    let selected = platform::merge::parse_modules(modules)?;
+    let (opened, _pg) = alerts::settings::open_pg_engine_as(&module_file, new_listener(), ACTOR)?;
+    let listener = new_listener();
+    let opened_runtime = open_metrics(&file)?;
+    let runtime = MetricsRuntime {
+        now: fixed_now,
+        read: if injected { read_by_metric } else { opened_runtime.read },
+        ..opened_runtime
+    };
+    let permits = module_semaphores(&selected);
+    let module = Arc::clone(&permits.iter().find(|(held, _)| *held == Module::Metrics).ok_or("no permits")?.1);
+    let (extra, access, documents) = module_parts(
+        &selected,
+        &Arc::new(opened),
+        &permits,
+        Runtimes {
+            metrics: Some(&runtime),
+            ..Runtimes::default()
+        },
+    )?;
+    let built = build_state_from_files(&config, access, documents)?;
+    let mut catalog = (*built.catalog.load_full()).clone();
+    catalog.entry(PINGER.to_owned()).or_default();
+    built.catalog.store(Arc::new(catalog));
+    let state: SharedState = Arc::new(built);
+    listener.state.get_or_init(|| state.clone());
+    Ok(Site {
+        dir,
+        router: build_router(state, extra),
+        runtime,
+        module,
+    })
+}
+
+
+fn bound_port() -> Result<(TcpListener, u16), TestError> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    Ok((listener, port))
+}
+
+
+async fn status_of(router: &Router, path: &str, token: Option<&str>) -> Result<StatusCode, TestError> {
+    Ok(call(router, "GET", path, token, Body::empty()).await?.status())
+}
+
+
+async fn code_of(router: &Router, path: &str, token: &str) -> Result<(StatusCode, String), TestError> {
+    let response = call(router, "GET", path, Some(token), Body::empty()).await?;
+    let status = response.status();
+    let json = body_json(response).await?;
+    let code = json
+        .get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(|code| code.as_str())
+        .unwrap_or("")
+        .to_owned();
+    Ok((status, code))
+}
+
+
+#[test]
+fn the_module_is_named_capped_and_holds_no_pg_connection() -> TestResult {
+    assert_eq!(module_of("metrics"), Some(Module::Metrics));
+    assert_eq!(module_name(Module::Metrics), "metrics");
+    assert_eq!(module_cap(Module::Metrics), SMALL_CAP);
+    assert_eq!(pg_cap(Module::Metrics), NO_PG_CAP);
+    assert_eq!(refusal_status(Module::Metrics), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(METRICS_READS, READ_POOL);
+    assert!(now_seconds() > EARLIEST_NOW);
+    Ok(())
+}
+
+
+#[test]
+fn the_settings_key_is_required_only_with_metrics_and_is_start_only() -> TestResult {
+    let mut settings = SettingsMap::new();
+    assert_eq!(metrics_file_of(&settings, &[Module::Alerts])?, None);
+    assert_eq!(metrics_file_of(&settings, &[Module::Metrics]), Err(PlatformError::MissingMetricsSettings));
+    assert!(PlatformError::MissingMetricsSettings.to_string().contains(SETTING_METRICS_FETCH_SETTINGS));
+    settings.insert(SETTING_METRICS_FETCH_SETTINGS.to_owned(), "/etc/m.yaml".to_owned());
+    assert_eq!(metrics_file_of(&settings, &[Module::Metrics])?, Some(PathBuf::from("/etc/m.yaml")));
+    assert!(start_only_keys(false, false, false, false, false).contains(&SETTING_METRICS_FETCH_SETTINGS));
+    Ok(())
+}
+
+
+#[test]
+fn a_bad_first_file_fails_the_start_and_the_runtime_pools_are_sized() -> TestResult {
+    let dir = tempdir()?;
+    let file = write_settings(dir.path(), 1)?;
+    let runtime = open_metrics(&file)?;
+    assert_eq!(runtime.reads.available_permits(), METRICS_READS);
+    assert_eq!(runtime.settings_file, file);
+    fs::write(&file, "url: [\n")?;
+    assert_eq!(open_metrics(&file).err(), Some(PlatformError::MetricsSettings));
+    Ok(())
+}
+
+
+#[test]
+fn a_selected_module_without_its_runtime_is_a_build_error() -> TestResult {
+    let dir = tempdir()?;
+    let pg_file = dir.path().join("pg.yaml");
+    fs::write(&pg_file, PG_TEXT)?;
+    let module_file = dir.path().join("platform.yaml");
+    fs::write(&module_file, crate::fixture::module_text("metrics", &pg_file))?;
+    let (opened, _pg) = alerts::settings::open_pg_engine_as(&module_file, new_listener(), ACTOR)?;
+    let built = module_parts(
+        &[Module::Metrics],
+        &Arc::new(opened),
+        &module_semaphores(&[Module::Metrics]),
+        Runtimes::default(),
+    );
+    assert_eq!(built.err().ok_or("built")?, PlatformError::MissingMetricsRuntime);
+    Ok(())
+}
+
+
+#[test]
+fn every_error_has_its_status_code_and_category() -> TestResult {
+    let table = [
+        (SeriesError::BadRequest, StatusCode::BAD_REQUEST, "request"),
+        (SeriesError::StepNotAligned, StatusCode::BAD_REQUEST, "step_not_aligned"),
+        (SeriesError::NoTable, StatusCode::BAD_REQUEST, "no_table_for_range"),
+        (SeriesError::Tenant, StatusCode::INTERNAL_SERVER_ERROR, "tenant"),
+        (SeriesError::Setup, StatusCode::INTERNAL_SERVER_ERROR, "setup"),
+        (SeriesError::Join, StatusCode::INTERNAL_SERVER_ERROR, "task"),
+        (SeriesError::ProfileChanged, StatusCode::SERVICE_UNAVAILABLE, "reader_profile_changed"),
+        (SeriesError::BoundReached, StatusCode::SERVICE_UNAVAILABLE, "metrics_bound_reached"),
+        (SeriesError::Unavailable, StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        (SeriesError::Malformed, StatusCode::BAD_GATEWAY, "malformed_reply"),
+        (SeriesError::Refused, StatusCode::BAD_GATEWAY, "refused"),
+        (SeriesError::Busy, StatusCode::TOO_MANY_REQUESTS, "busy"),
+    ];
+    table.iter().for_each(|(error, status, category)| {
+        assert_eq!(series_failure(*error).status(), *status, "{error:?}");
+        assert_eq!(error_category(*error), *category);
+    });
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_task_that_ended_without_a_result_is_the_fixed_join_error() -> TestResult {
+    let handle = tokio::spawn(std::future::pending::<Result<Vec<Point>, SeriesError>>());
+    handle.abort();
+    assert_eq!(joined(handle.await).err(), Some(SeriesError::Join));
+    assert_eq!(joined(Ok(Ok(vec![(1, POINT_TWO)]))), Ok(vec![(1, POINT_TWO)]));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_route_serves_readers_and_analysts_and_refuses_the_rest() -> TestResult {
+    let fixed = site("metrics", 1, true)?;
+    let token = login(&fixed.router, READER).await?;
+    let path = format!("/metrics/series?{GOOD}");
+    let response = call(&fixed.router, "GET", &path, Some(&token), Body::empty()).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = body_json(response).await?;
+    assert_eq!(json.get("metric").and_then(|value| value.as_str()), Some("cpu"));
+    assert_eq!(json.get("aggregate").and_then(|value| value.as_str()), Some("avg"));
+    assert_eq!(json.get("points").and_then(|points| points.as_array()).map(Vec::len), Some(POINTS_SERVED));
+    assert_eq!(fixed.module.available_permits(), SMALL_CAP);
+    assert_eq!(fixed.runtime.reads.available_permits(), METRICS_READS);
+    let analyst = login(&fixed.router, ANALYST).await?;
+    assert_eq!(status_of(&fixed.router, &path, Some(&analyst)).await?, StatusCode::OK);
+    let auditor = login(&fixed.router, AUDITOR).await?;
+    assert_eq!(status_of(&fixed.router, &path, Some(&auditor)).await?, StatusCode::OK);
+    let pinger = login(&fixed.router, PINGER).await?;
+    assert_eq!(status_of(&fixed.router, &path, Some(&pinger)).await?, StatusCode::FORBIDDEN);
+    assert_eq!(status_of(&fixed.router, &path, None).await?, StatusCode::UNAUTHORIZED);
+    for method in ["HEAD", "POST", "PUT", "DELETE"] {
+        assert_eq!(
+            call(&fixed.router, method, &path, Some(&analyst), Body::empty()).await?.status(),
+            StatusCode::FORBIDDEN,
+            "{method}"
+        );
+    }
+    assert!(fixed.dir.path().exists());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_forged_query_is_a_400_before_any_permit_or_read() -> TestResult {
+    let fixed = site("metrics", 1, true)?;
+    let token = login(&fixed.router, READER).await?;
+    let held = Arc::clone(&fixed.runtime.reads).try_acquire_many_owned(u32::try_from(METRICS_READS)?)?;
+    let forged = [
+        format!("{GOOD}&tenant=b"),
+        format!("{GOOD}&metric=b"),
+        format!("{GOOD}&label=x%27%20OR%201%3D1--%3Dv"),
+        format!("{GOOD}&label=check%3Da%0Ab"),
+        "metric=cpu&from=0&to=4000000000&step=1&agg=avg".to_owned(),
+        "metric=cpu&from=1799996400&to=1800000000&step=60&agg=quantile(0.5)".to_owned(),
+        "metric=cpu&from=1799996400&to=18446744073709551615&step=60&agg=avg".to_owned(),
+        String::new(),
+    ];
+    for query in forged {
+        let path = format!("/metrics/series?{query}");
+        assert_eq!(status_of(&fixed.router, &path, Some(&token)).await?, StatusCode::BAD_REQUEST, "{query}");
+    }
+    assert_eq!(status_of(&fixed.router, "/metrics/series", Some(&token)).await?, StatusCode::BAD_REQUEST);
+    drop(held);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_step_off_the_table_and_a_range_beyond_every_table_are_named() -> TestResult {
+    let fixed = site("metrics", 1, true)?;
+    let token = login(&fixed.router, READER).await?;
+    let old_from = FIXED_NOW - OLD_DAYS * DAY;
+    let aligned = format!("/metrics/series?metric=cpu&from={old_from}&to={}&step=90&agg=avg", old_from + HOUR);
+    assert_eq!(
+        code_of(&fixed.router, &aligned, &token).await?,
+        (StatusCode::BAD_REQUEST, "step_not_aligned".to_owned())
+    );
+    let none = format!("/metrics/series?metric=cpu&from={old_from}&to={}&step=10&agg=avg", old_from + HOUR);
+    assert_eq!(
+        code_of(&fixed.router, &none, &token).await?,
+        (StatusCode::BAD_REQUEST, "no_table_for_range".to_owned())
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn each_read_failure_has_its_fixed_status_and_code() -> TestResult {
+    let fixed = site("metrics", 1, true)?;
+    let token = login(&fixed.router, READER).await?;
+    let table = [
+        ("refused", StatusCode::BAD_GATEWAY, "reader_refused"),
+        ("bound", StatusCode::SERVICE_UNAVAILABLE, "metrics_bound_reached"),
+        ("unavailable", StatusCode::SERVICE_UNAVAILABLE, "reader_unavailable"),
+        ("malformed", StatusCode::BAD_GATEWAY, "malformed_reply"),
+        ("profile", StatusCode::SERVICE_UNAVAILABLE, "reader_profile_changed"),
+    ];
+    for (metric, status, code) in table {
+        let path = format!("/metrics/series?metric={metric}&from=1799996400&to=1800000000&step=60&agg=max");
+        assert_eq!(code_of(&fixed.router, &path, &token).await?, (status, code.to_owned()), "{metric}");
+    }
+    let setup = "/metrics/series?metric=setup&from=1799996400&to=1800000000&step=60&agg=max";
+    assert_eq!(status_of(&fixed.router, setup, Some(&token)).await?, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(fixed.module.available_permits(), SMALL_CAP);
+    assert_eq!(fixed.runtime.reads.available_permits(), METRICS_READS);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_full_pool_is_a_429_before_any_read_and_gives_back_what_it_took() -> TestResult {
+    let fixed = site("metrics", 1, true)?;
+    let token = login(&fixed.router, READER).await?;
+    let path = "/metrics/series?metric=refused&from=1799996400&to=1800000000&step=60&agg=avg";
+    let module_held = Arc::clone(&fixed.module).try_acquire_many_owned(u32::try_from(SMALL_CAP)?)?;
+    assert_eq!(
+        code_of(&fixed.router, path, &token).await?,
+        (StatusCode::TOO_MANY_REQUESTS, "busy".to_owned())
+    );
+    assert_eq!(fixed.runtime.reads.available_permits(), METRICS_READS);
+    drop(module_held);
+    let reads_held = Arc::clone(&fixed.runtime.reads).try_acquire_many_owned(u32::try_from(METRICS_READS)?)?;
+    assert_eq!(
+        code_of(&fixed.router, path, &token).await?,
+        (StatusCode::TOO_MANY_REQUESTS, "busy".to_owned())
+    );
+    assert_eq!(fixed.module.available_permits(), SMALL_CAP);
+    drop(reads_held);
+    assert_eq!(code_of(&fixed.router, path, &token).await?.0, StatusCode::BAD_GATEWAY);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_real_read_sends_the_tenant_and_holds_both_permits_until_it_ends() -> TestResult {
+    let (listener, port) = bound_port()?;
+    let fixed = site("metrics", port, false)?;
+    let (release, held) = channel();
+    let Stand { handle, read_seen } = stand_in(listener, Some(held));
+    let token = login(&fixed.router, READER).await?;
+    let path = format!("/metrics/series?{GOOD}&label=host%3Dweb-01");
+    let router = fixed.router.clone();
+    let first = tokio::spawn(async move {
+        call(&router, "GET", &path, Some(&token), Body::empty())
+            .await
+            .map(|response| response.status())
+            .map_err(|error| error.to_string())
+    });
+    tokio::task::spawn_blocking(move || read_seen.recv_timeout(GATE_WAIT)).await??;
+    assert_eq!(fixed.module.available_permits(), SMALL_CAP - 1);
+    assert_eq!(fixed.runtime.reads.available_permits(), METRICS_READS - 1);
+    release.send(())?;
+    assert_eq!(first.await??, StatusCode::OK);
+    assert_eq!(fixed.module.available_permits(), SMALL_CAP);
+    assert_eq!(fixed.runtime.reads.available_permits(), METRICS_READS);
+    let seen = handle.join().map_err(|_| "stand-in panicked")??;
+    let read = seen.get(1).ok_or("no read")?;
+    assert!(read.contains("param_tenant=acme"), "{read}");
+    assert!(read.contains("param_label_value_0=web-01"), "{read}");
+    assert!(read.contains("max_result_rows = 2001"), "{read}");
+    assert!(seen.iter().all(|text| !text.lines().next().unwrap_or("").contains(PASSWORD)));
+    assert!(read.to_lowercase().contains(&format!("x-clickhouse-key: {}", PASSWORD.to_lowercase())));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_platform_without_the_module_denies_the_path_and_hides_it_from_the_documents() -> TestResult {
+    let fixture = crate::fixture::fixture("alerts")?;
+    let token = login(&fixture.router, READER).await?;
+    assert_eq!(status_of(&fixture.router, "/metrics/series", Some(&token)).await?, StatusCode::FORBIDDEN);
+    assert_eq!(status_of(&fixture.router, "/metrics/series", None).await?, StatusCode::UNAUTHORIZED);
+    let document = body_json(call(&fixture.router, "GET", "/openapi.json", Some(&token), Body::empty()).await?).await?;
+    assert!(document.get("paths").and_then(|paths| paths.get("/metrics/series")).is_none());
+    let served = site("metrics", 1, true)?;
+    let served_token = login(&served.router, READER).await?;
+    let served_document = body_json(call(&served.router, "GET", "/openapi.json", Some(&served_token), Body::empty()).await?).await?;
+    assert!(served_document.get("paths").and_then(|paths| paths.get("/metrics/series")).is_some());
+    Ok(())
+}

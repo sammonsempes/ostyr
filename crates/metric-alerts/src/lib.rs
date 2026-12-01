@@ -13,6 +13,7 @@ pub mod query;
 pub mod recover;
 pub mod round;
 pub mod rules;
+pub mod series;
 pub mod serve;
 pub mod service;
 pub mod signals;

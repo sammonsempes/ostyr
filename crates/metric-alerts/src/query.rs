@@ -95,7 +95,28 @@ pub fn time_column(table: MetricsTable) -> &'static str {
 }
 
 
-/// One condition and two parameters per selector label; a name that is not a valid identifier is refused.
+/// One condition and two parameters per label; a name that is not a valid identifier is refused.
+pub fn label_clauses(labels: &[(String, String)]) -> Result<(Vec<String>, QueryParams), SchemaError> {
+    let checked = labels
+        .iter()
+        .enumerate()
+        .map(|(index, (name, value))| {
+            validate_identifier(name)?;
+            let clause = format!("    AND `labels`[{{label_name_{index}:String}}] = {{label_value_{index}:String}}\n");
+            let params = vec![
+                (format!("label_name_{index}"), name.clone()),
+                (format!("label_value_{index}"), value.clone()),
+            ];
+            Ok::<_, SchemaError>((clause, params))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let clauses = checked.iter().map(|(clause, _)| clause.clone()).collect();
+    let params = checked.into_iter().flat_map(|(_, params)| params).collect();
+    Ok((clauses, params))
+}
+
+
+/// The rule's selector as label clauses; more than `MAX_LABELS` labels are refused.
 pub fn selector_clauses(rule: &Rule) -> Result<(Vec<String>, QueryParams), RuleError> {
     if rule.selector.len() > MAX_LABELS {
         Err(RuleError::TooManySelectors {
@@ -103,23 +124,8 @@ pub fn selector_clauses(rule: &Rule) -> Result<(Vec<String>, QueryParams), RuleE
             count: rule.selector.len(),
         })
     } else {
-        let checked = rule
-            .selector
-            .iter()
-            .enumerate()
-            .map(|(index, (name, value))| {
-                validate_identifier(name)?;
-                let clause = format!("    AND `labels`[{{label_name_{index}:String}}] = {{label_value_{index}:String}}\n");
-                let params = vec![
-                    (format!("label_name_{index}"), name.clone()),
-                    (format!("label_value_{index}"), value.clone()),
-                ];
-                Ok::<_, RuleError>((clause, params))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let clauses = checked.iter().map(|(clause, _)| clause.clone()).collect();
-        let params = checked.into_iter().flat_map(|(_, params)| params).collect();
-        Ok((clauses, params))
+        let labels: Vec<(String, String)> = rule.selector.iter().map(|(name, value)| (name.clone(), value.clone())).collect();
+        Ok(label_clauses(&labels)?)
     }
 }
 
