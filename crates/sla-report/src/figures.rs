@@ -4,7 +4,7 @@ use crate::availability::availability;
 use crate::error::FigureError;
 use crate::model::{CheckResult, Limits, Period, SlaFigure};
 use core_pg::scope::{tenant_of, TenantScope};
-use metric_alerts::fetch::MAX_FETCH_POINTS;
+use metric_alerts::fetch::{SeriesData, MAX_FETCH_POINTS};
 use metric_alerts::query::{time_column, value_expression, Aggregate, MetricQuery};
 use metric_alerts::types::{FetchFn, Point};
 use siem_schema::identifier::quote_identifier;
@@ -91,6 +91,28 @@ pub fn results_of(tenant: &str, points: &[Point]) -> Result<Vec<CheckResult>, Fi
 }
 
 
+/// The buckets in time order for the availability fold; a bucket without a finite value is a NaN sample (never `UP_VALUE`, so down) and wins a shared second.
+pub fn buckets_of(data: &SeriesData) -> Vec<Point> {
+    let mut buckets: Vec<Point> = data
+        .points
+        .iter()
+        .copied()
+        .chain(data.non_finite.iter().map(|bucket| (bucket.ts, f64::NAN)))
+        .collect();
+    buckets.sort_by_key(|(at, value)| (*at, !value.is_nan()));
+    buckets
+}
+
+
+/// The count of buckets without a finite value, named in the method text; nothing when there is none.
+pub fn non_finite_note(data: &SeriesData) -> String {
+    match data.non_finite.len() {
+        0 => String::new(),
+        count => format!(" {count} bucket(s) without a finite value counted as down."),
+    }
+}
+
+
 /// A bucket that starts before the period counts from the period start, so its overlap is judged by its minimum.
 pub fn clamp_to_period(points: &[Point], period: &Period) -> Vec<Point> {
     let start = period.start.max(0).unsigned_abs();
@@ -125,8 +147,8 @@ pub fn period_figure(
     now: i64,
 ) -> Result<SlaFigure, FigureError> {
     let query = figure_query(tenant, service, period, now)?;
-    let points = fetch(&query)?;
-    let results = results_of(tenant_of(tenant), &clamp_to_period(&points, period))?;
+    let data = fetch(&query)?;
+    let results = results_of(tenant_of(tenant), &clamp_to_period(&buckets_of(&data), period))?;
     let limits = Limits {
         max_results: MAX_FETCH_POINTS,
         max_incidents: 0,
@@ -134,6 +156,6 @@ pub fn period_figure(
         max_gap_seconds: effective_gap(max_gap_seconds, query.table),
     };
     let figure = availability(&results, &[], &[], period, objective_ppm, &limits)?;
-    let method = format!("{} {}", figure.method, source_note(query.table));
+    let method = format!("{} {}{}", figure.method, source_note(query.table), non_finite_note(&data));
     Ok(SlaFigure { method, ..figure })
 }

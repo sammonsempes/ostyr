@@ -957,3 +957,63 @@ async fn an_edit_of_the_events_settings_file_is_reloaded_and_audited_live() -> T
     );
     Ok(())
 }
+
+
+fn run_guarded(module_file: &Path) -> Result<Output, TestError> {
+    let child = Command::new(PROGRAM)
+        .arg(module_file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (disarm, armed) = channel();
+    let pid = child.id();
+    let guard = spawn(move || {
+        if armed.recv_timeout(START_HANG_GUARD) == Err(RecvTimeoutError::Timeout) {
+            match Command::new("kill").arg("-KILL").arg(pid.to_string()).status() {
+                Ok(status) => tracing::debug!(%status, "the hang guard killed a stuck platform"),
+                Err(error) => tracing::debug!(%error, "the hang guard could not kill the platform"),
+            }
+        }
+    });
+    let output = child.wait_with_output()?;
+    disarm.send(())?;
+    guard.join().map_err(|_panic| "the hang guard panicked")?;
+    Ok(output)
+}
+
+
+fn fetch_settings_line(dir: &Path, key: &str, name: &str) -> Result<String, TestError> {
+    let password = dir.join(format!("{name}.pass"));
+    let file = dir.join(format!("{name}.yaml"));
+    fs::write(
+        &file,
+        format!(
+            "url: http://127.0.0.1:1\nuser: reader\npassword_file: {}\ndatabase: ostyr\ntimeout_ms: 15000\n",
+            password.display()
+        ),
+    )?;
+    Ok(format!("  {key}: {}\n", file.display()))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_metrics_settings_file_with_a_missing_password_fails_the_start() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = fetch_settings_line(dir.path(), "metrics.fetch_settings", "metrics")?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "metrics", &extra)?;
+    let output = tokio::task::block_in_place(|| run_guarded(&module_file))?;
+    refused_with(&output, "settings.metrics.fetch_settings is refused")
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_events_settings_file_with_a_missing_password_fails_the_start() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = fetch_settings_line(dir.path(), "events.settings_file", "events")?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "events", &extra)?;
+    let output = tokio::task::block_in_place(|| run_guarded(&module_file))?;
+    refused_with(&output, "password file")
+}

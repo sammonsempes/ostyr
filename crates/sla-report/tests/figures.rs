@@ -3,14 +3,14 @@ mod common;
 
 use common::types::TestResult;
 use core_pg::scope::tenant_scope;
-use metric_alerts::fetch::FetchError;
+use metric_alerts::fetch::{FetchError, NonFiniteBucket, NonFiniteKind, SeriesData};
 use metric_alerts::query::MetricQuery;
 use metric_alerts::types::FetchResult;
 use siem_schema::metrics::MetricsTable;
 use sla_report::error::{FigureError, SlaError};
 use sla_report::figures::{
-    age_seconds, clamp_to_period, effective_gap, figure_query, figure_table, first_second_read, period_figure, results_of, source_note, LABEL_CHECK,
-    METRIC_NAME, UP_VALUE,
+    age_seconds, buckets_of, clamp_to_period, effective_gap, figure_query, figure_table, first_second_read, non_finite_note, period_figure,
+    results_of, source_note, LABEL_CHECK, METRIC_NAME, UP_VALUE,
 };
 use sla_report::model::Period;
 
@@ -254,16 +254,87 @@ fn the_gap_grows_by_the_table_resolution() -> TestResult {
 fn a_figure_counts_up_down_and_unknown_time() -> TestResult {
     let scope = tenant_scope("acme")?;
     let fetch = |_query: &MetricQuery| -> FetchResult {
-        Ok(vec![
-            (START.unsigned_abs(), UP_VALUE),
-            ((START + SECOND_SAMPLE).unsigned_abs(), DOWN_VALUE),
-        ])
+        Ok(vec![(START.unsigned_abs(), UP_VALUE), ((START + SECOND_SAMPLE).unsigned_abs(), DOWN_VALUE)].into())
     };
     let figure = period_figure(&fetch, &scope, "web", &period(), OBJECTIVE, GAP, START + DAY)?;
     assert_eq!(figure.up_seconds, COVERED_SECONDS);
     assert_eq!(figure.down_seconds, COVERED_SECONDS);
     assert_eq!(figure.unknown_seconds, UNKNOWN_SECONDS);
     assert_eq!(figure.availability_ppm, Some(HALF_PPM));
+    Ok(())
+}
+
+
+fn method_with(data: SeriesData) -> Result<(String, i64, i64), Box<dyn std::error::Error>> {
+    let scope = tenant_scope("acme")?;
+    let fetch = move |_query: &MetricQuery| -> FetchResult { Ok(data.clone()) };
+    let figure = period_figure(&fetch, &scope, "web", &period(), OBJECTIVE, GAP, START + DAY)?;
+    Ok((figure.method, figure.up_seconds, figure.down_seconds))
+}
+
+
+fn nan_at(at: i64) -> NonFiniteBucket {
+    NonFiniteBucket {
+        ts: at.unsigned_abs(),
+        kind: NonFiniteKind::Undefined,
+    }
+}
+
+
+#[test]
+fn a_non_finite_bucket_counts_as_down() -> TestResult {
+    let up = vec![(START.unsigned_abs(), UP_VALUE)];
+    let (_, plain_up, plain_down) = method_with(SeriesData {
+        points: up.clone(),
+        non_finite: Vec::new(),
+    })?;
+    let (_, replaced_up, replaced_down) = method_with(SeriesData {
+        points: Vec::new(),
+        non_finite: vec![nan_at(START)],
+    })?;
+    assert_eq!((plain_up, plain_down), (COVERED_SECONDS, 0));
+    assert_eq!(
+        (replaced_up, replaced_down),
+        (0, COVERED_SECONDS),
+        "a non-finite bucket is down, never up and never left out"
+    );
+    let (_, shared_up, shared_down) = method_with(SeriesData {
+        points: up,
+        non_finite: vec![nan_at(START)],
+    })?;
+    assert_eq!(
+        (shared_up, shared_down),
+        (0, COVERED_SECONDS),
+        "a NaN bucket wins the second it shares with an up sample"
+    );
+    let down = vec![(START.unsigned_abs(), DOWN_VALUE)];
+    let (_, over_up, over_down) = method_with(SeriesData {
+        points: down,
+        non_finite: vec![nan_at(START)],
+    })?;
+    assert_eq!((over_up, over_down), (0, COVERED_SECONDS));
+    let ordered = buckets_of(&SeriesData {
+        points: vec![(START.unsigned_abs(), UP_VALUE)],
+        non_finite: vec![nan_at(START)],
+    });
+    assert!(ordered.first().is_some_and(|(_, value)| value.is_nan()));
+    Ok(())
+}
+
+
+#[test]
+fn the_method_names_non_finite_buckets() -> TestResult {
+    let (method, _, _) = method_with(SeriesData {
+        points: Vec::new(),
+        non_finite: vec![nan_at(START), nan_at(START + SECOND_SAMPLE)],
+    })?;
+    assert!(method.contains("2 bucket(s) without a finite value counted as down"), "{method}");
+    let (clean, _, _) = method_with(SeriesData {
+        points: vec![(START.unsigned_abs(), UP_VALUE)],
+        non_finite: Vec::new(),
+    })?;
+    assert!(!clean.contains("without a finite value"), "{clean}");
+    assert_eq!(non_finite_note(&SeriesData::default()), "");
     Ok(())
 }
 
@@ -291,7 +362,7 @@ fn an_unretained_period_sends_no_query() -> TestResult {
 #[test]
 fn a_sample_time_beyond_i64_fails_the_figure() -> TestResult {
     let scope = tenant_scope("acme")?;
-    let fetch = |_query: &MetricQuery| -> FetchResult { Ok(vec![(u64::MAX, UP_VALUE)]) };
+    let fetch = |_query: &MetricQuery| -> FetchResult { Ok(vec![(u64::MAX, UP_VALUE)].into()) };
     let result = period_figure(&fetch, &scope, "web", &period(), OBJECTIVE, GAP, START + DAY);
     assert!(matches!(result, Err(FigureError::Timestamp(_))));
     Ok(())
@@ -305,7 +376,7 @@ fn a_period_of_another_tenant_is_refused() -> TestResult {
         tenant: "other".to_owned(),
         ..period()
     };
-    let fetch = |_query: &MetricQuery| -> FetchResult { Ok(vec![(START.unsigned_abs(), UP_VALUE)]) };
+    let fetch = |_query: &MetricQuery| -> FetchResult { Ok(vec![(START.unsigned_abs(), UP_VALUE)].into()) };
     let result = period_figure(&fetch, &scope, "web", &other, OBJECTIVE, GAP, START + DAY);
     assert!(matches!(result, Err(FigureError::Sla(SlaError::TenantMismatch { .. }))));
     Ok(())
@@ -315,7 +386,7 @@ fn a_period_of_another_tenant_is_refused() -> TestResult {
 #[test]
 fn more_points_than_the_fetch_cap_are_refused() -> TestResult {
     let scope = tenant_scope("acme")?;
-    let fetch = |_query: &MetricQuery| -> FetchResult { Ok((0..TOO_MANY).map(|at| (at, UP_VALUE)).collect()) };
+    let fetch = |_query: &MetricQuery| -> FetchResult { Ok((0..TOO_MANY).map(|at| (at, UP_VALUE)).collect::<Vec<_>>().into()) };
     let result = period_figure(&fetch, &scope, "web", &period(), OBJECTIVE, GAP, START + DAY);
     assert!(matches!(result, Err(FigureError::Sla(SlaError::TooManyResults { .. }))));
     Ok(())
@@ -361,8 +432,8 @@ fn serve_buckets(period: &Period, width: i64, down_at: i64) -> impl Fn(&MetricQu
                 let down = (at..at + width).contains(&down_at);
                 (at.unsigned_abs(), if down { DOWN_VALUE } else { UP_VALUE })
             })
-            .collect();
-        Ok(buckets)
+            .collect::<Vec<_>>();
+        Ok(buckets.into())
     }
 }
 

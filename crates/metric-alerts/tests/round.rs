@@ -6,7 +6,7 @@ use common::types::TestResult;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
 use metric_alerts::error::RuleError;
-use metric_alerts::fetch::{FetchError, LineFaults};
+use metric_alerts::fetch::{FetchError, LineFaults, SeriesData};
 use metric_alerts::model::{Capacity, Condition, Direction, Rule, RuleFile, Severity};
 use metric_alerts::query::MetricQuery;
 use metric_alerts::round::{class_of, evaluate_round, store_round, RoundFault, RoundStates, MAX_ROUND_STATES};
@@ -157,13 +157,17 @@ fn file(rules: Vec<Rule>) -> RuleFile {
 }
 
 
-fn breaching(now: u64) -> Vec<Point> {
-    vec![(now - STEP, BREACH), (now, BREACH)]
+fn breaching(now: u64) -> SeriesData {
+    vec![(now - STEP, BREACH), (now, BREACH)].into()
 }
 
 
 fn tenant_series(query: &MetricQuery) -> FetchResult {
-    Ok(if param(query, "tenant") == "a" { breaching(NOW) } else { Vec::new() })
+    Ok(if param(query, "tenant") == "a" {
+        breaching(NOW)
+    } else {
+        SeriesData::default()
+    })
 }
 
 
@@ -178,7 +182,7 @@ fn a_threshold_fires_after_the_hold_over_three_rounds() -> TestResult {
     let rules = file(vec![threshold("disk", HOLD)]);
     let settings = MetricsRetention::default();
     let mut states = recovered_states();
-    let source = fake(Box::new(|query| Ok(vec![(to_of(query)?, BREACH)])));
+    let source = fake(Box::new(|query| Ok(vec![(to_of(query)?, BREACH)].into())));
     let first = evaluate_round(&rules, &scope, NOW, &settings, &|query| ask(&source, query), &mut states)?;
     let second = evaluate_round(&rules, &scope, NOW + STEP, &settings, &|query| ask(&source, query), &mut states)?;
     let third = evaluate_round(&rules, &scope, NOW + HOLD, &settings, &|query| ask(&source, query), &mut states)?;
@@ -241,11 +245,12 @@ fn a_failed_fetch_never_resolves_a_firing_alert() -> TestResult {
 fn forecast_script(capacity: Option<f64>) -> Box<dyn Fn(&MetricQuery) -> FetchResult> {
     Box::new(move |query| {
         Ok(if param(query, "metric") == "disk.total" {
-            capacity.map_or_else(Vec::new, |value| vec![(NOW, value)])
+            capacity.map_or_else(SeriesData::default, |value| vec![(NOW, value)].into())
         } else {
             (0..=FORECAST_POINTS)
                 .map(|step| (NOW - FORECAST_WINDOW + step * STEP, FORECAST_GROWTH * step as f64))
-                .collect()
+                .collect::<Vec<Point>>()
+                .into()
         })
     })
 }
@@ -310,7 +315,7 @@ fn a_capacity_fetch_failure_counts_and_keeps_the_state() -> TestResult {
         if param(query, "metric") == "disk.total" {
             unavailable()
         } else {
-            Ok(Vec::new())
+            Ok(SeriesData::default())
         }
     }));
     let mut states = recovered_states();
@@ -403,7 +408,7 @@ fn a_rule_that_cannot_compile_is_counted_without_a_fetch() -> TestResult {
     let scope = tenant_scope("acme")?;
     let mut bad = threshold("bad", 0);
     bad.selector = (0..SELECTOR_COUNT).map(|index| (format!("l{index}"), "v".to_owned())).collect();
-    let source = fake(Box::new(|_| Ok(Vec::new())));
+    let source = fake(Box::new(|_| Ok(SeriesData::default())));
     let mut states = recovered_states();
     let outcome = evaluate_round(
         &file(vec![bad]),
