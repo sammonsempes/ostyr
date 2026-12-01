@@ -1,21 +1,19 @@
 mod common;
+#[path = "common/intel_world.rs"]
+mod intel_world;
 
 
 use common::types::TestResult;
-use core_pg::error::PgError;
-use core_pg::scope::{tenant_of, TenantScope};
-use core_pg::transaction::{BEGIN_SQL, COMMIT_SQL, ROLLBACK_SQL};
 use hunt_packs::intel_store::{
-    arrays, counted, settle_round, single, values_at, Round, SettleError, SettleStage, Settled, BUDGET_PRUNE_SQL, BUDGET_RESERVE_SQL, COUNT_SQL,
-    DAILY_CAP, DELETE_SQL, INSERT_SQL, LOCK_SQL, MAX_HUNTED_PER_TENANT, MAX_INTEL_HUNT_ALERTS_PER_DAY, NEW_SQL, UNHUNTED_COUNT_CAP, UNHUNTED_SQL,
+    arrays, counted, settle_round, single, values_at, Round, SettleError, SettleStage, Settled, BUDGET_PRUNE_SQL, BUDGET_RESERVE_SQL,
+    BUDGET_USED_SQL, COUNT_SQL, DAILY_CAP, DELETE_SQL, INSERT_SQL, LOCK_SQL, MAX_HUNTED_PER_TENANT, MAX_INTEL_HUNT_ALERTS_PER_DAY, NEW_SQL,
+    UNHUNTED_COUNT_CAP, UNHUNTED_SQL,
 };
-use hunt_packs::publish::IDLE_SQL;
 use hunt_packs::store::Param;
-use hunt_packs::types::{ControlFuture, ExecFuture};
 use intel_feeds::limits::MAX_READ_ROWS;
+use intel_world::{control_of, live, run_of, world, World, ANCHOR};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
-use std::future::ready;
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -40,174 +38,6 @@ const TWO: usize = 2;
 const THREE: usize = 3;
 
 
-#[derive(Default)]
-struct World {
-    rows: BTreeMap<(String, String, String), (i64, bool)>,
-    budget: BTreeMap<(String, i64), i64>,
-    log: Vec<&'static str>,
-    tenants: Vec<String>,
-    fail_at: Option<&'static str>,
-    wrong_reply: Option<&'static str>,
-    count_override: Option<i64>,
-    budget_reply: Option<i64>,
-    fail_control: Option<(&'static str, bool)>,
-}
-
-
-const LABELS: [(&str, &str); 12] = [
-    (LOCK_SQL, "lock"),
-    (DELETE_SQL, "delete"),
-    (INSERT_SQL, "insert"),
-    (NEW_SQL, "new"),
-    (UNHUNTED_SQL, "unhunted"),
-    (COUNT_SQL, "count"),
-    (BUDGET_RESERVE_SQL, "budget_add"),
-    (BUDGET_PRUNE_SQL, "prune"),
-    (BEGIN_SQL, "BEGIN"),
-    (IDLE_SQL, "idle"),
-    (COMMIT_SQL, "COMMIT"),
-    (ROLLBACK_SQL, "ROLLBACK"),
-];
-
-
-fn label_of(sql: &str) -> &'static str {
-    LABELS.iter().find(|(text, _)| *text == sql).map_or("unknown", |(_, label)| label)
-}
-
-
-fn live(values: &[(&'static str, &str)]) -> BTreeSet<(&'static str, String)> {
-    values.iter().map(|(ioc_type, value)| (*ioc_type, (*value).to_owned())).collect()
-}
-
-
-fn pairs(params: &[Param]) -> Vec<(String, String)> {
-    match params {
-        [Param::TextArray(types), Param::TextArray(values), ..] => types.iter().cloned().zip(values.iter().cloned()).collect(),
-        _ => Vec::new(),
-    }
-}
-
-
-fn last_int(params: &[Param]) -> i64 {
-    match params.last() {
-        Some(Param::Int(number)) => *number,
-        _ => 0,
-    }
-}
-
-
-fn unhunted_positions(world: &World, tenant: &str, params: &[Param]) -> Vec<i64> {
-    let listed = pairs(params);
-    let positions = listed.iter().enumerate().filter(|(_, (ioc_type, value))| {
-        !world
-            .rows
-            .get(&(tenant.to_owned(), ioc_type.clone(), value.clone()))
-            .is_some_and(|(_, hunted)| *hunted)
-    });
-    positions.map(|(index, _)| i64::try_from(index + 1).unwrap_or(i64::MAX)).collect()
-}
-
-
-fn answer(world: &mut World, tenant: &str, label: &'static str, params: &[Param]) -> Result<Vec<i64>, PgError> {
-    let listed = pairs(params);
-    let count = |number: usize| vec![i64::try_from(number).unwrap_or(i64::MAX)];
-    match label {
-        "lock" => Ok(vec![1]),
-        "delete" => {
-            let gone: Vec<(String, String, String)> = world
-                .rows
-                .keys()
-                .filter(|(row_tenant, ioc_type, value)| row_tenant == tenant && !listed.contains(&(ioc_type.clone(), value.clone())))
-                .cloned()
-                .collect();
-            gone.iter().for_each(|key| {
-                world.rows.remove(key);
-            });
-            Ok(count(gone.len()))
-        }
-        "insert" => {
-            let now = last_int(params);
-            let before = world.rows.len();
-            listed.iter().for_each(|(ioc_type, value)| {
-                world
-                    .rows
-                    .entry((tenant.to_owned(), ioc_type.clone(), value.clone()))
-                    .or_insert((now, false));
-            });
-            Ok(count(world.rows.len() - before))
-        }
-        "new" => {
-            let limit = usize::try_from(last_int(params)).unwrap_or(0);
-            Ok(unhunted_positions(world, tenant, params).into_iter().take(limit).collect())
-        }
-        "unhunted" => {
-            let cap = usize::try_from(last_int(params)).unwrap_or(0);
-            Ok(count(unhunted_positions(world, tenant, params).len().min(cap)))
-        }
-        "count" => Ok(world
-            .count_override
-            .map_or_else(|| count(world.rows.keys().filter(|key| key.0 == tenant).count()), |forced| vec![forced])),
-        "budget_add" if world.budget_reply.is_some() => Ok(world.budget_reply.into_iter().collect()),
-        "budget_add" => match params {
-            [Param::Int(day), Param::Int(reserve), Param::Int(cap)] => {
-                let total = world.budget.entry((tenant.to_owned(), *day)).or_insert(0);
-                if *total + *reserve > *cap {
-                    Ok(Vec::new())
-                } else {
-                    *total += *reserve;
-                    Ok(vec![*total])
-                }
-            }
-            _ => Ok(Vec::new()),
-        },
-        _ => {
-            let oldest = last_int(params);
-            let before = world.budget.len();
-            world.budget.retain(|(row_tenant, day), _| row_tenant != tenant || *day >= oldest);
-            Ok(count(before - world.budget.len()))
-        }
-    }
-}
-
-
-fn run_of(shared: &Rc<RefCell<World>>) -> impl FnMut(&TenantScope, &'static str, Vec<Param>) -> ExecFuture<'static> {
-    let world = Rc::clone(shared);
-    move |scope, sql, params| {
-        let label = label_of(sql);
-        let mut held = world.borrow_mut();
-        held.log.push(label);
-        held.tenants.push(tenant_of(scope).to_owned());
-        let result = if held.fail_at == Some(label) {
-            Err(PgError::InvalidTenant)
-        } else if held.wrong_reply == Some(label) {
-            Ok(vec![0, 0])
-        } else {
-            answer(&mut held, tenant_of(scope), label, &params)
-        };
-        Box::pin(ready(result))
-    }
-}
-
-
-fn control_of(shared: &Rc<RefCell<World>>) -> impl FnMut(&'static str) -> ControlFuture<'static> {
-    let world = Rc::clone(shared);
-    move |sql| {
-        let label = label_of(sql);
-        let mut held = world.borrow_mut();
-        held.log.push(label);
-        let result = match held.fail_control {
-            Some((failing, deadline)) if failing == label => Err(if deadline {
-                PgError::ClientDeadline { seconds: 1 }
-            } else {
-                PgError::InvalidTenant
-            }),
-            _ => Ok(()),
-        };
-        Box::pin(ready(result))
-    }
-}
-
-
 async fn settle(
     shared: &Rc<RefCell<World>>,
     tenant: &str,
@@ -225,12 +55,6 @@ async fn settle(
         reserve: spent,
     };
     settle_round(&mut run, &mut control, &round).await
-}
-
-
-fn world() -> Rc<RefCell<World>> {
-    LazyLock::force(&ANCHOR);
-    Rc::new(RefCell::new(World::default()))
 }
 
 
@@ -265,6 +89,7 @@ async fn a_first_round_stores_every_value_pending_and_lists_them_in_order_in_one
             "BEGIN",
             "idle",
             "lock",
+            "budget_used",
             "delete",
             "insert",
             "new",
@@ -362,6 +187,7 @@ async fn the_cap_counted_under_the_lock_rolls_the_round_back() -> TestResult {
 async fn a_failing_or_malformed_statement_rolls_back_at_its_stage() -> TestResult {
     let stages = [
         ("lock", SettleStage::Lock),
+        ("budget_used", SettleStage::Budget),
         ("delete", SettleStage::Delete),
         ("insert", SettleStage::Insert),
         ("new", SettleStage::Select),
@@ -451,11 +277,27 @@ async fn the_daily_budget_counts_the_spent_alerts_prunes_old_days_and_names_the_
 
 
 #[tokio::test]
-async fn a_reservation_past_the_daily_cap_is_refused_by_name_and_rolls_the_round_back() -> TestResult {
+async fn the_grant_is_what_is_left_today_never_more() -> TestResult {
     let shared = world();
     let first = settle(&shared, "a", &three(), MAX_INTEL_HUNT_ALERTS_PER_DAY - FIVE, ROOM).await?;
-    assert_eq!(first.budget_left, FIVE);
-    let rows_before = shared.borrow().rows.len();
+    assert_eq!((first.reserved, first.budget_left), (MAX_INTEL_HUNT_ALERTS_PER_DAY - FIVE, FIVE));
+    let clamped = settle(&shared, "a", &three(), FIVE + 1, ROOM).await?;
+    assert_eq!((clamped.reserved, clamped.budget_left), (FIVE, 0));
+    let none = settle(&shared, "a", &three(), FIVE, ROOM).await?;
+    assert_eq!((none.reserved, none.budget_left), (0, 0));
+    let huge = settle(&shared, "b", &three(), usize::MAX, ROOM).await?;
+    assert_eq!(huge.reserved, MAX_INTEL_HUNT_ALERTS_PER_DAY);
+    let held = shared.borrow().budget.get(&("a".to_owned(), NOW / DAY_SECONDS)).copied();
+    assert_eq!(held, Some(i64::try_from(MAX_INTEL_HUNT_ALERTS_PER_DAY)?));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_used_total_read_stale_is_still_refused_by_the_store_and_rolls_the_round_back() -> TestResult {
+    let shared = world();
+    settle(&shared, "a", &three(), MAX_INTEL_HUNT_ALERTS_PER_DAY - FIVE, ROOM).await?;
+    shared.borrow_mut().used_override = Some(Vec::new());
     let refused = settle(&shared, "a", &live(&[("ipv4", "9.9.9.9")]), FIVE + 1, ROOM)
         .await
         .err()
@@ -466,14 +308,6 @@ async fn a_reservation_past_the_daily_cap_is_refused_by_name_and_rolls_the_round
     assert_eq!(shared.borrow().log.last().copied(), Some("ROLLBACK"));
     let held = shared.borrow().budget.get(&("a".to_owned(), NOW / DAY_SECONDS)).copied();
     assert_eq!(held, Some(i64::try_from(MAX_INTEL_HUNT_ALERTS_PER_DAY - FIVE)?));
-    assert!(rows_before > 0);
-    let exact = settle(&shared, "a", &three(), FIVE, ROOM).await?;
-    assert_eq!(exact.budget_left, 0);
-    let over = settle(&shared, "b", &three(), MAX_INTEL_HUNT_ALERTS_PER_DAY + 1, ROOM)
-        .await
-        .err()
-        .ok_or("accepted")?;
-    assert_eq!(over.stage, SettleStage::Budget);
     Ok(())
 }
 
@@ -485,15 +319,14 @@ async fn a_count_that_does_not_fit_the_store_is_refused_at_its_stage() -> TestRe
     negative.borrow_mut().budget_reply = Some(-1);
     let refused = settle(&negative, "a", &three(), 1, ROOM).await.err().ok_or("accepted")?;
     assert_eq!(refused.stage, SettleStage::Budget);
-    let budget = settle(&shared, "a", &three(), usize::MAX, ROOM).await.err().ok_or("accepted")?;
+    let used = world();
+    used.borrow_mut().used_override = Some(vec![-1]);
+    let budget = settle(&used, "a", &three(), 1, ROOM).await.err().ok_or("accepted")?;
     assert_eq!(budget.stage, SettleStage::Budget);
     let select = settle(&shared, "a", &three(), 0, usize::MAX).await.err().ok_or("accepted")?;
     assert_eq!(select.stage, SettleStage::Select);
     Ok(())
 }
-
-
-static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
 
 
 struct Sink(Arc<Mutex<Vec<u8>>>);
@@ -587,6 +420,7 @@ fn the_statements_read_the_whole_set_from_arrays_and_lock_per_tenant_on_64_bits(
     assert!(BUDGET_RESERVE_SQL.contains("RETURNING used") && BUDGET_RESERVE_SQL.contains("hunt_intel_alert_budget.used + EXCLUDED.used <= $4"));
     assert!(BUDGET_RESERVE_SQL.contains("WHERE $3::bigint <= $4::bigint"));
     assert_eq!(usize::try_from(DAILY_CAP)?, MAX_INTEL_HUNT_ALERTS_PER_DAY);
+    assert_eq!(BUDGET_USED_SQL, "SELECT used FROM hunt_intel_alert_budget WHERE tenant = $1 AND day = $2");
     assert!(COUNT_SQL.contains("WHERE tenant = $1") && BUDGET_RESERVE_SQL.contains("$1") && BUDGET_PRUNE_SQL.contains("tenant = $1"));
     Ok(())
 }
