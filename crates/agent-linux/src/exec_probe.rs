@@ -1,6 +1,10 @@
 use crate::error::SourceError;
+use crate::exec_events::STATUS_INTERVAL_SECONDS;
 use crate::exec_events::{deliver_or_stop, exec_drain, Delivery, ExecSink, ThreadDelivery};
-use crate::file_events::{add_own_kernel, deliver_file_or_stop, file_drain, file_own_skipped, kernel_own_tgid, FileDelivery};
+use crate::file_events::{
+    add_own_kernel, deliver_file_or_stop, empty_file_drain, file_drain, file_own_skipped, kernel_own_tgid, write_health_status, FileDelivery,
+    FileHealth, FileState,
+};
 use crate::types::{ProbeFn, ProbeJob, ProbeResult, SharedExecProbe, SpawnFn};
 use agent_channel::types::PauseFn;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
@@ -134,6 +138,8 @@ pub struct Controller {
     pub run: Option<ProbeRun>,
     pub last_start: Option<u64>,
     pub last_cause: Option<String>,
+    pub last_reason: Option<&'static str>,
+    pub status: Option<(FileHealth, u64)>,
     pub file_causes: BTreeMap<String, String>,
     pub spool_error: Option<io::Error>,
 }
@@ -248,11 +254,15 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
             },
             &mut |drains| {
                 thread_state.file_state = add_own_kernel(std::mem::take(&mut thread_state.file_state), file_own_skipped(&drains));
-                file_drain(&drains).iter().for_each(|file_drained| {
+                job_attached.get().iter().for_each(|report| {
+                    let empty = empty_file_drain();
                     thread_state.file_state = deliver_file_or_stop(
                         &sink,
-                        std::mem::take(&mut thread_state.file_state),
-                        file_drained,
+                        FileDelivery {
+                            health: file_health(report),
+                            ..std::mem::take(&mut thread_state.file_state)
+                        },
+                        file_drain(&drains).unwrap_or(&empty),
                         &job_stop,
                         &failure_sender,
                     );
@@ -277,6 +287,80 @@ pub fn start(env: &ProbeEnv, now: u64) -> io::Result<ProbeRun> {
         loaded_reported: false,
         timeout_reported: false,
     })
+}
+
+
+/// What the probe thread says of the file probe once the attach report exists: its first unavailable entry's reason, else `unconfirmed`.
+pub fn file_health(attached: &Attached) -> FileHealth {
+    attached.unavailable.first().map_or(FileHealth::default(), |entry| FileHealth {
+        state: FileState::Unavailable,
+        reason: Some(load_error_name(&entry.reason)),
+    })
+}
+
+
+/// What the controller says while the current run has no attach report: none while it is attached or inside the load window.
+pub fn controller_health(controller: &Controller, enabled: bool) -> Option<FileHealth> {
+    let attached = controller.run.as_ref().is_some_and(|run| run.attached.get().is_some());
+    let timed_out = controller.run.as_ref().is_some_and(|run| run.timeout_reported);
+    let loading = controller.run.is_some();
+    let not_built = load_error_name(&LoadError::NotBuilt);
+    let failed = |reason: &'static str| FileHealth {
+        state: if reason == not_built {
+            FileState::NotBuilt
+        } else {
+            FileState::Unavailable
+        },
+        reason: Some(reason),
+    };
+    if attached {
+        None
+    } else if !enabled {
+        Some(FileHealth {
+            state: FileState::Disabled,
+            reason: None,
+        })
+    } else if timed_out {
+        Some(failed(CAUSE_DEADLINE))
+    } else if loading {
+        None
+    } else {
+        controller.last_reason.map(failed)
+    }
+}
+
+
+/// Whether the controller's status write went through: a failing spool is logged and the line stays pending.
+pub fn status_written(result: io::Result<bool>) -> bool {
+    match result {
+        Ok(done) => done,
+        Err(error) => {
+            tracing::warn!(%error, "file probe status not written");
+            false
+        }
+    }
+}
+
+
+/// The controller's one status line of a tick: written on a change of health and every `STATUS_INTERVAL_SECONDS`, kept pending when the spool refuses it.
+pub fn report_health(controller: Controller, enabled: bool, now: u64, env: &ProbeEnv) -> Controller {
+    match controller_health(&controller, enabled) {
+        None => Controller { status: None, ..controller },
+        Some(current) => {
+            let due = controller
+                .status
+                .is_none_or(|(last, at)| last != current || now.saturating_sub(at) >= STATUS_INTERVAL_SECONDS);
+            let written = due && status_written(write_health_status(&env.sink, &current, now));
+            if written {
+                Controller {
+                    status: Some((current, now)),
+                    ..controller
+                }
+            } else {
+                controller
+            }
+        }
+    }
 }
 
 
@@ -345,7 +429,7 @@ pub fn settle_file(
 
 
 /// A failed, panicked or timed out probe: one audit record per distinct cause, however many retries repeat it.
-pub fn failure(controller: Controller, env: &ProbeEnv, audit: &SharedAuditFn, result: &str, cause: &str) -> Controller {
+pub fn failure(controller: Controller, env: &ProbeEnv, audit: &SharedAuditFn, result: &str, cause: &'static str) -> Controller {
     let key = format!("{result}:{cause}");
     if controller.last_cause.as_deref() != Some(key.as_str()) {
         tracing::warn!(result, cause, "exec probe is not running");
@@ -353,6 +437,7 @@ pub fn failure(controller: Controller, env: &ProbeEnv, audit: &SharedAuditFn, re
     }
     Controller {
         last_cause: Some(key),
+        last_reason: Some(cause),
         ..controller
     }
 }
@@ -397,7 +482,11 @@ pub fn finish(earlier: Controller, run: ProbeRun, env: &ProbeEnv, audit: &Shared
         Ok(Ok(_polls)) => {
             settle_ended(&env.tenant, audit, run.loaded.load(Ordering::Relaxed), run.loaded_reported, records);
             let settled = settle_file(controller, attached.as_ref(), file_reported, env, audit, RESULT_UNLOADED);
-            Controller { last_cause: None, ..settled }
+            Controller {
+                last_cause: None,
+                last_reason: None,
+                ..settled
+            }
         }
         Ok(Err(error)) => {
             let settled = settle_file(controller, attached.as_ref(), file_reported, env, audit, RESULT_UNLOAD_UNKNOWN);
@@ -432,7 +521,9 @@ pub fn observe(controller: Controller, run: ProbeRun, enabled: bool, now: u64, e
         (false, false) => (run.loaded_reported, run.timeout_reported, controller.last_cause),
     };
     let file_reported = run.file_reported || file_owed.is_some();
+    let last_reason = if announce { None } else { controller.last_reason };
     let observed = Controller {
+        last_reason,
         run: Some(ProbeRun {
             loaded_reported,
             timeout_reported,
@@ -489,15 +580,17 @@ pub fn tick(controller: Controller, enabled: bool, now: u64, env: &ProbeEnv, aud
     };
     let remembered = Controller {
         last_cause: settled.last_cause.filter(|_| enabled),
+        last_reason: settled.last_reason.filter(|_| enabled),
         file_causes: settled.file_causes.into_iter().filter(|_| enabled).collect(),
         spool_error: spool_error.or(settled.spool_error),
         ..settled
     };
-    if remembered.spool_error.is_some() {
+    let next = if remembered.spool_error.is_some() {
         remembered
     } else {
         start_if_due(remembered, enabled, now, env, audit)
-    }
+    };
+    report_health(next, enabled, now, env)
 }
 
 

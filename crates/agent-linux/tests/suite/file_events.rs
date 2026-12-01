@@ -1,12 +1,13 @@
-use crate::support::TWO;
+use crate::support::{LEN_TWO, TWO};
 use crate::types::TestResult;
 use agent_channel::agent_app::AgentFile;
 use agent_channel::spool::line_limit;
 use agent_linux::exec_events::{timestamp_text, ExecSink, Losses, STATUS_INTERVAL_SECONDS};
 use agent_linux::file_events::{
-    add_file_report, add_own_kernel, deliver_file, deliver_file_or_stop, file_cap, file_drain, file_line, file_lines, file_own_skipped, file_pending,
-    file_status_due, file_status_line, final_file_status, kernel_own_tgid, own_file_loss_text, own_process, FileDelivery, FileLosses, OwnKernel,
-    OwnProcess, DATASET_FILE, DATASET_FILE_STATUS, FILE_SPOOL_DIVISOR, MAX_FILE_LINE_BYTES,
+    add_file_report, add_own_kernel, deliver_file, deliver_file_or_stop, empty_file_drain, file_cap, file_drain, file_line, file_lines,
+    file_own_skipped, file_pending, file_status_due, file_status_line, final_file_status, kernel_own_tgid, own_file_loss_text, own_process,
+    state_name, FileDelivery, FileHealth, FileLosses, FileState, OwnKernel, OwnProcess, DATASET_FILE, DATASET_FILE_STATUS, FILE_SPOOL_DIVISOR,
+    MAX_FILE_LINE_BYTES,
 };
 use agent_linux::kill::INIT_PID_NAMESPACE_INODE;
 use agent_linux::model::SourceSettings;
@@ -447,17 +448,14 @@ fn the_pid_namespace_is_read_once_and_only_the_initial_inode_enables_the_filter(
 
 
 #[test]
-fn own_agent_alone_never_makes_the_status_due_and_is_written_on_every_status_and_the_final_one() -> TestResult {
+fn own_agent_is_written_on_every_status_and_the_final_one() -> TestResult {
     let fixture = make_fixture(clock_zero, ENVELOPE_LIMIT)?;
     let own_only = deliver_file(&fixture.sink, FileDelivery::default(), &drained(vec![record(OWN_PID, "/own")]))?;
-    assert_eq!((own_only.own_agent, own_only.last_status), (1, None));
+    assert_eq!((own_only.own_agent, own_only.last_status), (1, Some(0)));
     assert_eq!(own_only.losses, FileLosses::default());
-    assert!(!file_status_due(&own_only.losses, None, 0));
-    assert!(!fixture.sink.spool.exists());
-    assert!(final_file_status(&fixture.sink, &own_only)?);
-    let status = datasets(&fixture.sink.spool, DATASET_FILE_STATUS)?;
-    assert_eq!(status.first().map(|event| at(event, "/ostyr/file_probe/own_agent")), Some(&1.into()));
-    assert_eq!(status.first().map(|event| at(event, "/ostyr/file_probe/limited")), Some(&0.into()));
+    let first = datasets(&fixture.sink.spool, DATASET_FILE_STATUS)?;
+    assert_eq!(first.first().map(|event| at(event, "/ostyr/file_probe/own_agent")), Some(&1.into()));
+    assert_eq!(first.first().map(|event| at(event, "/ostyr/file_probe/limited")), Some(&0.into()));
     let lossy = deliver_file(
         &fixture.sink,
         own_only,
@@ -466,9 +464,10 @@ fn own_agent_alone_never_makes_the_status_due_and_is_written_on_every_status_and
             report: report(1),
         },
     )?;
-    assert_eq!((lossy.own_agent, lossy.last_status), (TWO, Some(0)));
-    let periodic = datasets(&fixture.sink.spool, DATASET_FILE_STATUS)?;
-    assert_eq!(periodic.last().map(|event| at(event, "/ostyr/file_probe/own_agent")), Some(&TWO.into()));
+    assert_eq!((lossy.own_agent, lossy.last_status, lossy.losses.base.limited), (TWO, Some(0), 1));
+    assert!(final_file_status(&fixture.sink, &lossy)?);
+    let last = datasets(&fixture.sink.spool, DATASET_FILE_STATUS)?;
+    assert_eq!(last.last().map(|event| at(event, "/ostyr/file_probe/own_agent")), Some(&TWO.into()));
     assert!(!own_file_loss_text(0, 0, 0, 0).is_some_and(|text| text.contains("own_agent")));
     Ok(())
 }
@@ -640,7 +639,7 @@ fn a_file_flood_stops_at_its_cap_and_leaves_exec_its_headroom_and_counts_each_re
         .iter()
         .filter_map(|event| at(event, "/ostyr/file_probe/spool_full").as_u64())
         .sum();
-    assert!(reported > 0);
+    assert!(state.losses.base.spool_full > 0);
     assert_eq!(
         state.losses.base.spool_full + reported + u64::try_from(written)?,
         u64::from(FLOOD_RECORDS)
@@ -698,8 +697,16 @@ fn an_oversized_and_a_bad_time_line_are_counted_and_never_written() -> TestResul
 }
 
 
+const SOME_REASON: &str = "Btf";
+
+
+fn health(state: FileState, reason: Option<&'static str>) -> FileHealth {
+    FileHealth { state, reason }
+}
+
+
 #[test]
-fn the_status_carries_every_loss_count_of_the_kind_and_is_due_once_a_minute() -> TestResult {
+fn the_status_carries_the_state_and_every_loss_count_and_is_due_on_a_change_or_once_a_minute() -> TestResult {
     let counted = DrainReport {
         refused: SOME_REFUSED,
         kernel_dropped: KernelDropped::Counted(SOME_DROPPED),
@@ -708,20 +715,85 @@ fn the_status_carries_every_loss_count_of_the_kind_and_is_due_once_a_minute() ->
     };
     let losses = add_file_report(FileLosses::default(), &counted);
     assert_eq!(losses.base.recursion_missed, SOME_LIMITED);
-    assert!(file_status_due(&losses, None, 0));
-    assert!(!file_status_due(&FileLosses::default(), None, 0));
-    assert!(!file_status_due(&losses, Some(1), STATUS_INTERVAL_SECONDS));
-    assert!(file_status_due(&losses, Some(1), STATUS_INTERVAL_SECONDS + 1));
-    let line: Value = serde_json::from_str(&file_status_line(&losses, 0, &OwnKernel::default(), &stamp()))?;
+    let unconfirmed = FileHealth::default();
+    let unavailable = health(FileState::Unavailable, Some(SOME_REASON));
+    assert!(file_status_due(&unconfirmed, None, None, 0));
+    assert!(file_status_due(&unavailable, Some(unconfirmed), Some(1), 1));
+    assert!(file_status_due(
+        &health(FileState::Unavailable, Some("Attach")),
+        Some(unavailable),
+        Some(1),
+        1
+    ));
+    assert!(!file_status_due(&unavailable, Some(unavailable), Some(1), STATUS_INTERVAL_SECONDS));
+    assert!(file_status_due(&unavailable, Some(unavailable), Some(1), STATUS_INTERVAL_SECONDS + 1));
+    let line: Value = serde_json::from_str(&file_status_line(&unavailable, &losses, 0, &OwnKernel::default(), &stamp()))?;
     assert_eq!(at(&line, "/event/dataset"), DATASET_FILE_STATUS);
+    assert_eq!(at(&line, "/ostyr/file_probe/state"), "unavailable");
+    assert_eq!(at(&line, "/ostyr/file_probe/reason"), SOME_REASON);
     assert_eq!(at(&line, "/ostyr/file_probe/limited"), SOME_LIMITED);
     assert_eq!(at(&line, "/ostyr/file_probe/kernel_dropped"), SOME_DROPPED);
     assert_eq!(at(&line, "/ostyr/file_probe/refused"), SOME_REFUSED);
     assert_eq!(at(&line, "/ostyr/file_probe/recursion_missed"), SOME_LIMITED);
     assert_eq!(at(&line, "/ostyr/file_probe/oversized"), 0);
-    assert!(siem_ingest::parse::check_message(file_status_line(&losses, 0, &OwnKernel::default(), &stamp()).as_bytes(), ENVELOPE_LIMIT).is_ok());
+    let quiet: Value = serde_json::from_str(&file_status_line(&unconfirmed, &losses, 0, &OwnKernel::default(), &stamp()))?;
+    assert_eq!(at(&quiet, "/ostyr/file_probe/state"), "unconfirmed");
+    assert_eq!(at(&quiet, "/ostyr/file_probe/reason"), &NULL);
+    let text = file_status_line(&unavailable, &losses, 0, &OwnKernel::default(), &stamp());
+    assert!(siem_ingest::parse::check_message(text.as_bytes(), ENVELOPE_LIMIT).is_ok());
     assert!(siem_ingest::parse::check_message(file_line(&record(SOME_PID, "/a"), &stamp()).as_bytes(), ENVELOPE_LIMIT).is_ok());
-    assert!(siem_ingest::parse::check_message(file_status_line(&losses, 0, &OwnKernel::default(), "").as_bytes(), ENVELOPE_LIMIT).is_err());
+    assert!(siem_ingest::parse::check_message(
+        file_status_line(&unavailable, &losses, 0, &OwnKernel::default(), "").as_bytes(),
+        ENVELOPE_LIMIT
+    )
+    .is_err());
+    Ok(())
+}
+
+
+#[test]
+fn every_state_has_its_own_word_and_the_default_is_unconfirmed() -> TestResult {
+    let words: Vec<&str> = [FileState::Unconfirmed, FileState::Unavailable, FileState::Disabled, FileState::NotBuilt]
+        .into_iter()
+        .map(state_name)
+        .collect();
+    assert_eq!(words, ["unconfirmed", "unavailable", "disabled", "not_built"]);
+    assert_eq!(FileHealth::default().state, FileState::Unconfirmed);
+    Ok(())
+}
+
+
+#[test]
+fn an_attached_probe_reads_unconfirmed_and_a_state_change_writes_a_status_line_inside_the_interval() -> TestResult {
+    let fixture = make_fixture(clock_zero, ENVELOPE_LIMIT)?;
+    let first = deliver_file(&fixture.sink, FileDelivery::default(), &drained(vec![]))?;
+    assert_eq!(first.written, Some(FileHealth::default()));
+    let changed = FileDelivery {
+        health: health(FileState::Unavailable, Some(SOME_REASON)),
+        ..first.clone()
+    };
+    let second = deliver_file(&fixture.sink, changed, &drained(vec![]))?;
+    let states: Vec<Value> = datasets(&fixture.sink.spool, DATASET_FILE_STATUS)?;
+    assert_eq!(states.len(), LEN_TWO);
+    assert_eq!(
+        states.first().map(|event| at(event, "/ostyr/file_probe/state")),
+        Some(&"unconfirmed".into())
+    );
+    assert_eq!(
+        states.last().map(|event| at(event, "/ostyr/file_probe/reason")),
+        Some(&SOME_REASON.into())
+    );
+    let quiet = deliver_file(&fixture.sink, second, &drained(vec![]))?;
+    assert_eq!(datasets(&fixture.sink.spool, DATASET_FILE_STATUS)?.len(), LEN_TWO);
+    assert_eq!(quiet.written, Some(health(FileState::Unavailable, Some(SOME_REASON))));
+    Ok(())
+}
+
+
+#[test]
+fn the_empty_drain_loses_nothing() -> TestResult {
+    let state = add_file_report(FileLosses::default(), &empty_file_drain().report);
+    assert_eq!(state, FileLosses::default());
     Ok(())
 }
 
@@ -751,6 +823,7 @@ fn the_status_is_held_to_the_whole_bound_and_a_refused_one_stays_pending() -> Te
         &later.sink,
         FileDelivery {
             last_status: Some(LAST_STATUS),
+            written: Some(FileHealth::default()),
             ..FileDelivery::default()
         },
         &Drained {
@@ -844,5 +917,21 @@ fn the_file_drain_of_a_poll_is_its_file_entry_or_none() -> TestResult {
     assert_eq!(file_drain(&polled).map(|found| found.records.len()), Some(1));
     assert!(file_drain(&only_exec).is_none());
     assert_eq!(Losses::default(), FileLosses::default().base);
+    Ok(())
+}
+
+
+#[test]
+fn a_second_failure_after_the_stop_is_logged_never_sent_twice() -> TestResult {
+    let fixture = make_fixture(clock_zero, ENVELOPE_LIMIT)?;
+    fs::create_dir(fixture.dir.path().join("blocked"))?;
+    let broken = ExecSink {
+        spool: fixture.dir.path().join("blocked"),
+        ..fixture.sink.clone()
+    };
+    let stop = AtomicBool::new(true);
+    let (sender, receiver) = channel();
+    deliver_file_or_stop(&broken, FileDelivery::default(), &drained(vec![record(SOME_PID, "/a")]), &stop, &sender);
+    assert_eq!(receiver.try_iter().count(), 0);
     Ok(())
 }

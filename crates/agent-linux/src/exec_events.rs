@@ -246,8 +246,8 @@ pub fn deliver(sink: &ExecSink, state: Delivery, drained: &Drained) -> io::Resul
 pub fn deliver_or_stop(sink: &ExecSink, state: Delivery, drained: &Drained, stop: &AtomicBool, failures: &Sender<io::Error>) -> Delivery {
     deliver(sink, state.clone(), drained).unwrap_or_else(|error| {
         tracing::error!(%error, "exec spool write failed, the probe stops");
-        stop.store(true, Ordering::Relaxed);
-        failures.send(error).inspect_err(|_| tracing::warn!("the controller is gone")).ok();
+        let already_stopped = stop.swap(true, Ordering::Relaxed);
+        (!already_stopped).then(|| failures.send(error).inspect_err(|_| tracing::warn!("the controller is gone")).ok());
         Delivery {
             losses: add_report(state.losses, &drained.report),
             ..state
