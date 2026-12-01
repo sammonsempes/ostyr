@@ -6,6 +6,7 @@ use patch_inventory::apt::parse_apt;
 use patch_inventory::dnf::parse_dnf;
 use patch_inventory::limits::MAX_WINGET_ID_BYTES;
 use patch_inventory::model::{Limits, SkipReason};
+use patch_inventory::scan::is_forbidden;
 use patch_inventory::validate::{
     is_dpkg_architecture, is_dpkg_name, is_plain_text, is_rpm_architecture, is_rpm_name, is_winget_package_id, is_winget_version,
 };
@@ -110,5 +111,53 @@ fn winget_ids_and_versions_follow_the_ascii_token_grammar() -> TestResult {
     assert!(is_winget_version("2.43.0.windows.2") && is_winget_version("~1.0") && is_winget_version("2024-01-02") && is_winget_version("1"));
     assert!(!is_winget_version("winget") && !is_winget_version("them.") && !is_winget_version("") && !is_winget_version("-1.0"));
     assert!(!is_winget_version("1.0 2") && !is_winget_version("1.0\u{2026}") && !is_winget_version(&format!("1{}", "0".repeat(MAX_WINGET_ID_BYTES))));
+    Ok(())
+}
+
+
+const MAX_SCALAR: u32 = 0x10FFFF;
+
+
+const NEWLY_REFUSED: [char; 8] = [
+    '\u{034F}',
+    '\u{3164}',
+    '\u{2800}',
+    '\u{FE0F}',
+    '\u{E0100}',
+    '\u{13441}',
+    '\u{200C}',
+    '\u{00AD}',
+];
+
+
+const STILL_ACCEPTED: [char; 4] = ['a', ' ', '\u{00A0}', '\u{00E9}'];
+
+
+fn old_forbidden(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{061c}' | '\u{200b}' | '\u{2028}'..='\u{2029}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+        )
+}
+
+
+#[test]
+fn every_scalar_refused_before_is_still_refused() -> TestResult {
+    let lost = (0..=MAX_SCALAR)
+        .filter_map(char::from_u32)
+        .filter(|character| old_forbidden(*character) && !is_forbidden(*character))
+        .count();
+    assert_eq!(lost, 0);
+    Ok(())
+}
+
+
+#[test]
+fn blank_characters_and_selectors_are_now_refused() -> TestResult {
+    assert!(NEWLY_REFUSED
+        .iter()
+        .all(|character| !old_forbidden(*character) && is_forbidden(*character)));
+    assert!(STILL_ACCEPTED.iter().all(|character| !is_forbidden(*character)));
     Ok(())
 }

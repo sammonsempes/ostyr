@@ -9,6 +9,7 @@ publish = false
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"
+visible-text = { version = "0.0.0", path = "../visible-text" }
 vuln-match = { version = "0.0.0", path = "../vuln-match" }
 
 [dev-dependencies]
