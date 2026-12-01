@@ -6,7 +6,7 @@ use siem_ingest::batcher::new_batcher;
 use siem_ingest::error::{InsertClass, InsertError};
 use siem_ingest::model::SplitBudget;
 use siem_ingest::model::{AckAction, CycleReport, Delivery, FlushReport, Message, Pipeline, Wiring};
-use siem_ingest::pipeline::{isolate, new_pipeline, poison_text, settle, PARTITION_CHUNK, POISON_REASON, SPLIT_INSERTS};
+use siem_ingest::pipeline::{halves, isolate, new_pipeline, poison_text, settle, PARTITION_CHUNK, POISON_REASON, SPLIT_INSERTS};
 use siem_ingest::settings::{open_settings, IngestSettings, LIMIT_MAX_BATCH_MESSAGES};
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -591,7 +591,8 @@ fn chunked_batch_shares_one_split_budget() -> Result<(), Box<dyn Error>> {
     let report = feed(&mut rig, &rows(ROWS_250, &all))?;
     let seen = outcome(&rig)?;
     let chunks = ROWS_250 as usize / PARTITION_CHUNK + 1;
-    assert_eq!(seen.calls, RETRIES as usize + chunks + SPLIT_INSERTS);
+    assert!(chunks < SPLIT_INSERTS);
+    assert_eq!(seen.calls, RETRIES as usize + SPLIT_INSERTS);
     assert_eq!(seen.dead.len() + seen.naked.len(), ROWS_250 as usize);
     assert_eq!(report.dead_lettered, seen.dead.len());
     Ok(())
@@ -684,7 +685,7 @@ fn a_re_pushed_row_the_batcher_refuses_is_handed_back() -> Result<(), Box<dyn Er
     });
     let mut report = CycleReport::default();
     let mut budget = SplitBudget::default();
-    isolate(&mut rig.pipeline, &tokens, &mut budget, &mut report);
+    isolate(&mut rig.pipeline, halves(&tokens), &mut budget, &mut report);
     assert_eq!(budget.inserts, HALVED);
     assert!(rig.pipeline.pending.is_empty());
     assert_eq!(report.acknowledged + report.redelivered, tokens.len());
@@ -721,5 +722,199 @@ fn a_flush_report_that_names_the_poison_text_is_split() -> Result<(), Box<dyn Er
     let seen = outcome(&rig)?;
     assert_eq!(seen.dead, [1]);
     assert_eq!(seen.stored, [HALVED as u64]);
+    Ok(())
+}
+
+
+const ROWS_7000: u64 = 7000;
+
+
+const ROWS_CHUNKED_OUT: usize = 6400;
+
+
+const CHUNK_TIMEOUT_CALL: usize = 2;
+
+
+const CHUNK_REPORT_ROWS: u64 = 789;
+
+
+const BAD_CHUNK_ROW: u64 = 500;
+
+
+const SEVEN_CHUNKS: usize = 7;
+
+
+const LAST_CHUNK_ROWS: usize = 89;
+
+
+const RELOAD_CALL: usize = 1;
+
+
+const TINY_BYTES: u64 = 90;
+
+
+const SHORT_INTERVAL_INSERT_MS: u64 = 7_000;
+
+
+fn parts_over_chunk(texts: &[String], _call: usize) -> Verdict {
+    if texts.len() > PARTITION_CHUNK {
+        Verdict::Parts
+    } else {
+        Verdict::Stored
+    }
+}
+
+
+#[test]
+fn chunk_inserts_are_single_attempt() -> Result<(), Box<dyn Error>> {
+    let rule = |texts: &[String], _call: usize| {
+        if texts.len() > PARTITION_CHUNK {
+            Verdict::Parts
+        } else {
+            Verdict::Fail
+        }
+    };
+    let mut rig = rig(&plain(ROWS_250), rule)?;
+    let report = feed(&mut rig, &rows(ROWS_250, &[]))?;
+    let seen = outcome(&rig)?;
+    assert_eq!(seen.calls, RETRIES as usize + 1);
+    assert_eq!(lock(&rig.state.delays)?.len(), RETRIES as usize - 1);
+    assert_eq!(report.redelivered, ROWS_250 as usize);
+    assert_eq!(report.dead_lettered, 0);
+    assert!(seen.acked.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn chunk_path_sends_progress_when_due() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig(&yaml(ROWS_250, RETRIES, ACK_WAIT_MS, SHORT_INTERVAL_INSERT_MS), parts_over_chunk)?;
+    feed(&mut rig, &rows(ROWS_250, &[]))?;
+    let progress = lock(&rig.state.progress_times)?.clone();
+    let first_chunk_at = START + STEP_SECONDS * RETRIES as i64;
+    assert_eq!(
+        progress,
+        [
+            first_chunk_at,
+            first_chunk_at + STEP_SECONDS,
+            first_chunk_at + STEP_SECONDS * HALVED as i64
+        ]
+    );
+    Ok(())
+}
+
+
+#[test]
+fn failed_progress_ends_the_chunk_path() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig(&yaml(ROWS_250, RETRIES, ACK_WAIT_MS, ACK_WAIT_MS), parts_over_chunk)?;
+    rig.state.progress_fail_at.store(1, Ordering::SeqCst);
+    let report = feed(&mut rig, &rows(ROWS_250, &[]))?;
+    let seen = outcome(&rig)?;
+    assert_eq!(seen.calls, RETRIES as usize + 1);
+    assert_eq!(seen.acked.len(), PARTITION_CHUNK);
+    assert_eq!(report.redelivered, ROWS_250 as usize - PARTITION_CHUNK);
+    assert_eq!(report.dead_lettered, 0);
+    Ok(())
+}
+
+
+#[test]
+fn chunks_past_split_inserts_are_handed_back() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig(&yaml(ROWS_7000, 1, ACK_WAIT_MS, INSERT_MS), parts_over_chunk)?;
+    let report = feed(&mut rig, &rows(ROWS_7000, &[]))?;
+    let seen = outcome(&rig)?;
+    assert_eq!(seen.calls, 1 + SPLIT_INSERTS);
+    assert_eq!(seen.acked.len(), ROWS_CHUNKED_OUT);
+    assert_eq!(seen.naked.len(), ROWS_7000 as usize - ROWS_CHUNKED_OUT);
+    assert_eq!(report.dead_lettered, 0);
+    assert!(once(&seen.stored));
+    Ok(())
+}
+
+
+#[test]
+fn a_chunk_refusal_other_than_parse_hands_back_the_rest() -> Result<(), Box<dyn Error>> {
+    let rule = |texts: &[String], call: usize| {
+        if texts.len() > PARTITION_CHUNK {
+            Verdict::Parts
+        } else if call == CHUNK_TIMEOUT_CALL {
+            Verdict::Fail
+        } else {
+            Verdict::Stored
+        }
+    };
+    let mut rig = rig(&yaml(ROWS_250, 1, ACK_WAIT_MS, INSERT_MS), rule)?;
+    let report = feed(&mut rig, &rows(ROWS_250, &[]))?;
+    let seen = outcome(&rig)?;
+    assert_eq!(seen.calls, CHUNK_TIMEOUT_CALL + 1);
+    assert_eq!(seen.acked.len(), PARTITION_CHUNK);
+    assert_eq!(report.redelivered, ROWS_250 as usize - PARTITION_CHUNK);
+    assert_eq!(report.dead_lettered, 0);
+    Ok(())
+}
+
+
+#[test]
+fn chunks_are_sent_in_order_after_the_whole_batch() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig(&yaml(CHUNK_REPORT_ROWS, 1, ACK_WAIT_MS, INSERT_MS), parts_over_chunk)?;
+    feed(&mut rig, &rows(CHUNK_REPORT_ROWS, &[]))?;
+    let calls = lock(&rig.state.calls)?.clone();
+    let sizes: Vec<usize> = calls.iter().map(Vec::len).collect();
+    let mut expected = vec![CHUNK_REPORT_ROWS as usize];
+    expected.extend(std::iter::repeat_n(PARTITION_CHUNK, SEVEN_CHUNKS));
+    expected.push(LAST_CHUNK_ROWS);
+    assert_eq!(sizes, expected);
+    let firsts: Vec<Option<u64>> = calls.iter().map(|texts| texts.first().and_then(|text| row_id(text))).collect();
+    assert_eq!(firsts.get(1), Some(&Some(1)));
+    assert_eq!(firsts.get(HALVED), Some(&Some(PARTITION_CHUNK as u64 + 1)));
+    Ok(())
+}
+
+
+#[test]
+fn a_bad_row_in_one_chunk_is_isolated_and_later_chunks_land() -> Result<(), Box<dyn Error>> {
+    let rule = |texts: &[String], _call: usize| {
+        if texts.len() > PARTITION_CHUNK {
+            Verdict::Parts
+        } else {
+            parse_when_bad(texts, 0)
+        }
+    };
+    let mut rig = rig(&yaml(CHUNK_REPORT_ROWS, 1, ACK_WAIT_MS, INSERT_MS), rule)?;
+    let report = feed(&mut rig, &rows(CHUNK_REPORT_ROWS, &[BAD_CHUNK_ROW]))?;
+    let seen = outcome(&rig)?;
+    assert_eq!(seen.dead, [BAD_CHUNK_ROW]);
+    assert_eq!(seen.stored.len(), CHUNK_REPORT_ROWS as usize - 1);
+    assert!(once(&seen.stored));
+    assert!(seen.naked.is_empty());
+    assert_eq!(report.dead_lettered, 1);
+    assert!(seen.calls > 1 + SEVEN_CHUNKS + 1);
+    Ok(())
+}
+
+
+#[test]
+fn chunk_path_keeps_one_settings_snapshot() -> Result<(), Box<dyn Error>> {
+    let slot: Arc<OnceLock<(PathBuf, Arc<ReloadEngine<IngestSettings>>)>> = Arc::default();
+    let hook = Arc::clone(&slot);
+    let applied = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&applied);
+    let rule = move |texts: &[String], call: usize| {
+        if let (RELOAD_CALL, Some((path, engine))) = (call, hook.get()) {
+            let tiny = format!("{}max_message_bytes: {TINY_BYTES}\n", yaml(ROWS_250, 1, ACK_WAIT_MS, INSERT_MS));
+            if fs::write(path, tiny).is_ok() && matches!(reload(engine), ReloadOutcome::Applied { .. }) {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        parts_over_chunk(texts, call)
+    };
+    let mut rig = rig(&yaml(ROWS_250, 1, ACK_WAIT_MS, INSERT_MS), rule)?;
+    slot.set((rig.path.clone(), Arc::clone(&rig.engine))).map_err(|_| "slot taken")?;
+    let report = feed(&mut rig, &rows(ROWS_250, &[]))?;
+    let seen = outcome(&rig)?;
+    assert_eq!(applied.load(Ordering::SeqCst), 1);
+    assert_eq!(report.dead_lettered, 0);
+    assert!(seen.naked.is_empty());
+    assert_eq!(seen.stored.len(), ROWS_250 as usize);
     Ok(())
 }
