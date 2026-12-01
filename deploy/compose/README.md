@@ -2,6 +2,8 @@
 
 One host runs the web interface (`web`, TLS port `9443`) in front of the platform API (`alerts`, `cases`, `cmdb`, `risk`) and its own PostgreSQL 16. The two containers talk over TLS, every secret is a file under `secrets/` (never in Git, never in an environment variable), and state lives in two named volumes: `pgdata` and `state` (audit log).
 
+See [docs/quickstart.md](../../docs/quickstart.md) for the whole path from a bare server to a first alert on one endpoint.
+
 ## Install in one command
 
 On a fresh Ubuntu 24.04 host with Docker, the Docker compose plugin, `curl` and a Rust toolchain for root (`build.sh` builds with `cargo`; a host behind a proxy sets it in root's `~/.cargo/config.toml`), from a clone whose whole path is root-owned (for example `/srv/ostyr`):
