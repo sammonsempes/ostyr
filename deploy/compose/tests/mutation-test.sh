@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Usage: deploy/compose/tests/mutation-test.sh static
 #        deploy/compose/tests/mutation-test.sh parsed
+# MUTATION_TEST_ONLY=<regex on the mutant name> runs only the matching mutants and does not print the full-proof line.
 # Runs every mutated copy of compose.yaml (make-mutants.py) through one check and expects it refused by the named check.
 # static: static-test.sh on the host (no Docker). parsed: `docker compose config --format json` and config-check.py, run where Docker is
 # (the lab VM, from inside the compose directory), the mutated copies being written next to compose.yaml. dollar_default, esc_secopt, esc_pgcmd, esc_tmpfs, env_passthrough, bin_capadd, bin_pgsecret, bin_platform_cmd, flow_anchor and flow_alias are refused by the static check
@@ -156,6 +157,10 @@ add_stray_input() {
     esac
 }
 
+selected() {
+    [[ -z "${MUTATION_TEST_ONLY:-}" || "$1" =~ $MUTATION_TEST_ONLY ]]
+}
+
 report() {
     local description="$1" output="$2" expected="$3"
     if grep -qxF "FAIL $expected" <<<"$output"; then
@@ -168,12 +173,14 @@ report() {
 
 static_run() {
     local name="$1" output
+    selected "$1" || return 0
     output="$(STATIC_TEST_SKIP_PLANTED=1 STATIC_TEST_COMPOSE_FILE="$2/$name.yaml" "$TESTS_DIR/static-test.sh" 2>&1 || true)"
     report "static $name" "$output" "${STATIC_REFUSAL[$name]}"
 }
 
 stray_static_run() {
     local name="$1" project output
+    selected "$1" || return 0
     project="$2/$name"
     mkdir -p "$project"
     cp "$COMPOSE_DIR/compose.yaml" "$project/compose.yaml"
@@ -184,12 +191,14 @@ stray_static_run() {
 
 parsed_run() {
     local name="$1" output
+    selected "$1" || return 0
     output="$(docker compose --profile "*" -f "$COMPOSE_DIR/$MUTANT_PREFIX$name.yaml" config --format json | python3 -I "$TESTS_DIR/config-check.py" "$COMPOSE_DIR" "$TESTS_DIR/expected-projection.json" || true)"
     report "parsed $name" "$output" "${PARSED_REFUSAL[$name]}"
 }
 
 stray_parsed_run() {
     local name="$1" project output
+    selected "$1" || return 0
     project="$2/$name"
     mkdir -p "$project"
     cp -r "$COMPOSE_DIR/." "$project/"
@@ -200,6 +209,7 @@ stray_parsed_run() {
 
 file_static_run() {
     local name="$1" variable="$2" source="$3" expression="$4" expected="$5" extra_keys="${6:-}" output skip_planted=1
+    selected "$1" || return 0
     if [[ "$expected" == "$PLANT_REFUSES" ]]; then
         skip_planted=0
     fi
@@ -215,6 +225,7 @@ file_static_run() {
 
 config_static_run() {
     local name="$1" file="$2" expression="$3" expected="$4" output
+    selected "$1" || return 0
     rm -rf "${scratch:?}/config-$name"
     cp -r "$COMPOSE_DIR/config" "$scratch/config-$name"
     sed -i "$expression" "$scratch/config-$name/$file"
@@ -321,6 +332,14 @@ file_static_runs() {
     file_static_run zitadelinit_password_in_argv STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|--rawfile password "\$WORK/decoy-password"|--arg password "$(cat "$WORK/decoy-password")"|' "$ZITADEL_VALIDATES"
     file_static_run zitadelinit_totp_key_in_argv STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^    hex_digest=.*|    hex_digest="$(counter_bytes 1 \| openssl dgst -sha1 -mac HMAC -macopt "hexkey:$key_hex" -binary)"|' "$ZITADEL_VALIDATES"
     file_static_run zitadelinit_factor_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^        must DELETE "/admin/v1/policies/login/second_factors|        call DELETE "/admin/v1/policies/login/second_factors|' "$ZITADEL_VALIDATES"
+    file_static_run zitadelinit_name_comparison_true STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's/^    \[ -z "\$recorded_name" \] || \[ "\$recorded_name" = "\$expected_name" \] \\$/    [ -z "$recorded_name" ] || true \\/' "$ZITADEL_VALIDATES"
+    file_static_run zitadelinit_id_comparison_true STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's/ || \[ "\$recorded_id" = "\$live_id" \] \\$/ || true \\/' "$ZITADEL_VALIDATES"
+    file_static_run zitadelinit_unresolved_id_allowed STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's/ || \[ -n "\$recorded_name" \] \\$/ || true \\/' "$ZITADEL_VALIDATES"
+    file_static_run zitadelinit_pairing_not_recorded STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's/decoy_user_id: %s\\nclient_secret_client_id: %s/decoy_user_id: %s\\nclient_secret: %s/' "$ZITADEL_VALIDATES"
+    file_static_run zitadelinit_nul_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" "s/^    \\[ \"\$(LC_ALL=C tr .*/    LC_ALL=C grep -q '[^A-Za-z0-9._:\/ -]' \"\$PROVISIONING\" \\&\\& fail 'the provisioning file holds a byte outside its allowed set'/" "$ZITADEL_VALIDATES"
+    file_static_run zitadelinit_nul_unchecked_run STATIC_TEST_ZITADEL_INIT_FILE "$zi" "s/^    \\[ \"\$(LC_ALL=C tr .*/    LC_ALL=C grep -q '[^A-Za-z0-9._:\/ -]' \"\$PROVISIONING\" \\&\\& fail 'the provisioning file holds a byte outside its allowed set'/" "$ZITADEL_VALIDATION"
+    file_static_run zitadelinit_tenant_dot STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|A-Za-z0-9_-\]{0,63}|A-Za-z0-9_.-]{0,63}|' "$ZITADEL_VALIDATION"
+    file_static_run zitadelinit_org_domain_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^    must GET /management/v1/orgs/me "\$ORG_ID"$|    call GET /management/v1/orgs/me "$ORG_ID"|' "$ZITADEL_VALIDATES"
     file_static_run zitadel_masterkey_unchecked STATIC_TEST_INIT_FILE "$init" 's|^make_masterkey$|true|' "$ZITADEL_SECRETS"
     file_static_run zitadel_db_file_unchecked STATIC_TEST_INIT_FILE "$init" '/^make_zitadel_db_yaml() {$/,/^}/s|if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then|if false; then|' "$ZITADEL_SECRETS"
     file_static_run zitadel_role_unlimited STATIC_TEST_PG_INIT_FILE "$COMPOSE_DIR/config/pg-init-service-role.sh" 's| CONNECTION LIMIT 20||' "$ZITADEL_PG"
@@ -390,4 +409,8 @@ if [[ "$failures" -ne 0 ]]; then
     printf '%s mutant(s) not refused\n' "$failures" >&2
     exit 1
 fi
-printf 'all mutants refused\n'
+if [[ -n "${MUTATION_TEST_ONLY:-}" ]]; then
+    printf 'selected mutants refused (MUTATION_TEST_ONLY=%s): not a full proof\n' "$MUTATION_TEST_ONLY"
+else
+    printf 'all mutants refused\n'
+fi

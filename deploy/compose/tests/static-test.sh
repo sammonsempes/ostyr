@@ -310,6 +310,11 @@ zitadelinit_validates_before_writing() {
         && grep -qxF "    [ \"\$live_org\" != \"\$admin_org\" ] || fail 'the provisioning file names the instance-admin organisation'" <<<"$body" \
         && grep -qxF '    check_recorded_ids "$LIVE_PROJECT_ID" "$LIVE_CLIENT_ID"' <<<"$body" && grep -qF 'a renamed $kind is refused' "$script" \
         && grep -qF 'the live $kind is not the one the settings directory records' "$script" && grep -qF 'records no longer resolves' "$script" \
+        && grep -qxF '    [ -z "$recorded_name" ] || [ "$recorded_name" = "$expected_name" ] \' "$script" \
+        && grep -qxF '    [ -z "$recorded_id" ] || [ -z "$live_id" ] || [ "$recorded_id" = "$live_id" ] \' "$script" \
+        && grep -qxF '    [ -z "$recorded_id" ] || [ -n "$live_id" ] || [ -n "$recorded_name" ] \' "$script" \
+        && grep -qxF '    must GET /management/v1/orgs/me "$ORG_ID"' "$script" \
+        && grep -qF "tr -d 'A-Za-z0-9._:/ \\n-' <\"\$PROVISIONING\" | wc -c)\" = 0 ]" "$script" \
         && grep -qF 'client_secret_client_id)" != "$CLIENT_ID" ]; then' "$script" && grep -qF 'decoy_user_id: %s\nclient_secret_client_id: %s' "$script" \
         && grep -qF 'the settings directory already records the tenant' "$script" && grep -qF 'the settings directory already records another organisation' "$script" \
         && grep -qF 'the decoy user name is already taken by a user that is not a human of the tenant organisation' "$script" \
@@ -346,6 +351,10 @@ zitadelinit_validation_runs() {
     refuses 'is a reserved name' || result=1
     sed 's/^tenant: .*/tenant: platform/' "$good" >"$work/zitadel.yaml"
     refuses 'is a reserved name' || result=1
+    sed 's/^tenant: .*/tenant: pc02.corp/' "$good" >"$work/zitadel.yaml"
+    refuses 'does not follow the tenant grammar' || result=1
+    sed 's/^organisation: ostyr-default$/organisation: ostyr-def\x00ault/' "$good" >"$work/zitadel.yaml"
+    refuses 'a byte outside its allowed set' || result=1
     rm -rf "$work"
     return "$result"
 }
@@ -1053,7 +1062,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/lab-accounts.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/lab-accounts.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi

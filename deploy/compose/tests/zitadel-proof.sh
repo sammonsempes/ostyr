@@ -9,8 +9,6 @@ SECRETS="$PWD/secrets"
 WORK="$(mktemp -d "$PWD/.zitadel-proof.XXXXXX")"
 readonly LAN_ADDRESS IMAGE SECRETS WORK
 readonly PROBE_SERVICES=(web gateway relay siem metrics metricalerts detection playbooks natsinit chschema nats clickhouse postgres zitadelschema zitadelsetup)
-readonly TARPIT_ATTEMPTS=25
-readonly TARPIT_WINDOW=5
 trap 'rm -rf "$WORK"' EXIT
 
 container_of() {
@@ -82,19 +80,23 @@ jq -r '.key' "$SECRETS/zitadel-out/admin-key.json" | sed -n '2p' >"$WORK/needles
 sed -i '/^$/d' "$WORK/needles"
 printf 'needles %s\n' "$(wc -l <"$WORK/needles")"
 
-strace -f -qq -e trace=execve -o "$WORK/exec.log" -p "$(pgrep -x containerd | head -n 1)" &
+strace -f -qq -s 65535 -e trace=execve -o "$WORK/exec.log" -p "$(pgrep -x containerd | head -n 1)" &
 tracer=$!
 sleep 2
 docker compose run --rm -T zitadelinit >"$WORK/rerun.log" 2>&1
 printf 'rerun_exit %s\n' "$?"
+planted="planted-needle-$(head -c 96 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+docker compose run --rm -T zitadelinit curl --max-time 1 --silent "http://127.0.0.1/$planted" >/dev/null 2>&1
 sleep 1
 kill "$tracer" 2>/dev/null
 wait "$tracer" 2>/dev/null
 printf 'strace_execve_lines %s\n' "$(grep -c execve "$WORK/exec.log")"
 printf 'strace_has_curl %s\n' "$(grep -c 'curl' "$WORK/exec.log")"
 printf 'jwt_or_bearer_in_argv %s\n' "$(grep -c -e 'eyJ' -e 'Bearer' -e 'assertion=' "$WORK/exec.log")"
+printf '%s\n' "$planted" >"$WORK/planted-needle"
+printf 'strace_planted_long_needle_seen %s\n' "$(grep -c -F -f "$WORK/planted-needle" "$WORK/exec.log")"
 printf 'secret_in_argv %s\n' "$(grep -c -F -f "$WORK/needles" "$WORK/exec.log")"
-docker inspect $(docker ps -aq) >"$WORK/inspect.json"
+docker ps -aq | xargs docker inspect >"$WORK/inspect.json"
 printf 'secret_in_inspect %s\n' "$(grep -c -F -f "$WORK/needles" "$WORK/inspect.json")"
 docker compose logs >"$WORK/logs.txt" 2>&1
 cat "$WORK/rerun.log" >>"$WORK/logs.txt"
@@ -150,7 +152,7 @@ must POST /v2/users '' '{"queries":[{"userNameQuery":{"userName":"ostyr-decoy","
 for id in $(jq -r '.result[]?.userId' "$WORK/response"); do must DELETE "/v2/users/$id"; done
 EOF
 docker compose run --rm -T -v "$WORK/explore:/explore:ro" zitadelinit /bin/sh /explore/delete-decoy.sh >/dev/null 2>&1
-strace -f -qq -e trace=execve -o "$WORK/exec2.log" -p "$(pgrep -x containerd | head -n 1)" &
+strace -f -qq -s 65535 -e trace=execve -o "$WORK/exec2.log" -p "$(pgrep -x containerd | head -n 1)" &
 tracer=$!
 sleep 2
 docker compose run --rm -T zitadelinit >"$WORK/recreate.log" 2>&1
