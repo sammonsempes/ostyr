@@ -73,6 +73,15 @@ fn rows(request: &str) -> String {
 }
 
 
+fn nan_rows(request: &str) -> String {
+    if request.contains("param_label_value=web") {
+        format!("{START}\t1\n{}\tnan\n", START + HOUR)
+    } else {
+        String::new()
+    }
+}
+
+
 fn bad_rows(_request: &str) -> String {
     "not a row\n".to_owned()
 }
@@ -138,6 +147,22 @@ fn a_round_writes_the_report_and_the_state() -> TestResult {
     assert_eq!(queries.len(), 1);
     assert!(queries.iter().all(|request| request.contains("param_tenant=acme")));
     assert!(queries.iter().all(|request| request.contains("param_metric=ostyr.synthetic.check.up")));
+    Ok(())
+}
+
+
+#[test]
+fn one_non_finite_bucket_still_writes_the_report() -> TestResult {
+    let fixture = fixture(REPORTS, nan_rows)?;
+    let (end, _) = serving(&fixture.site.settings_file, ONE_ROUND, early_reload()?, &|| NOW, &no_wait)?;
+    assert_eq!(end.rounds, ONE_ROUND);
+    assert_eq!(file_names(&fixture.site)?, [format!("{WEEK_FILE}.csv"), format!("{WEEK_FILE}.json")]);
+    let json = fs::read_to_string(fixture.site.out_dir.join(format!("{WEEK_FILE}.json")))?;
+    assert!(
+        json.contains("50.0000") && json.contains("1 bucket(s) without a finite value counted as down"),
+        "{json}"
+    );
+    assert_eq!(fs::read_to_string(&fixture.site.state_file)?.trim(), format!("{{\"weekly-web\":{END}}}"));
     Ok(())
 }
 
@@ -347,7 +372,7 @@ fn run_round_uses_the_given_state() -> TestResult {
     let live = live_of(&fixture.site)?;
     let scope = tenant_scope("acme")?;
     let state = StateMap::from([("weekly-web".to_owned(), END)]);
-    let fetch = |_query: &metric_alerts::query::MetricQuery| -> metric_alerts::types::FetchResult { Ok(Vec::new()) };
+    let fetch = |_query: &metric_alerts::query::MetricQuery| -> metric_alerts::types::FetchResult { Ok(Default::default()) };
     let (summary, refused) = run_round(&fetch, &scope, &live, &state, NOW.cast_signed());
     assert_eq!((summary.written, summary.failed, refused), (0, 0, 0));
     let mut unchanged = state.clone();

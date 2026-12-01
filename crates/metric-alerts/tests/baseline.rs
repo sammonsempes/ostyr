@@ -13,7 +13,7 @@ use metric_alerts::baseline::{
 };
 use metric_alerts::error::RuleError;
 use metric_alerts::evaluate::{evaluate_with_capacity, Inputs};
-use metric_alerts::fetch::{FetchError, MAX_FETCH_POINTS};
+use metric_alerts::fetch::{FetchError, SeriesData, MAX_FETCH_POINTS};
 use metric_alerts::model::{Condition, Direction, Rule, RuleFile, Season, Severity};
 use metric_alerts::query::{baseline_sql, parse_tenant_id, rule_sql, window_and_step, MetricQuery};
 use metric_alerts::recover::needs_recovery;
@@ -597,9 +597,9 @@ fn a_retention_that_does_not_cover_the_history_is_a_named_fault_never_a_coarser_
 pub fn answer(history: Vec<Point>, recent: Vec<Point>) -> impl Fn(&MetricQuery) -> FetchResult {
     move |query| {
         Ok(if query.table == MetricsTable::Hour {
-            history.clone()
+            history.clone().into()
         } else {
-            recent.clone()
+            recent.clone().into()
         })
     }
 }
@@ -647,7 +647,7 @@ fn a_round_issues_the_recent_query_then_the_history_query() -> TestResult {
     let seen = RefCell::new(Vec::new());
     let fetch = |query: &MetricQuery| -> FetchResult {
         seen.borrow_mut().push(query.table);
-        Ok(Vec::new())
+        Ok(SeriesData::default())
     };
     round_of(&RuleFile { rules: vec![day_rule()] }, NOW_LOW, &fetch, &mut RoundStates::default())?;
     assert_eq!(*seen.borrow(), vec![MetricsTable::Raw, MetricsTable::Hour]);
@@ -698,7 +698,7 @@ fn a_failed_history_fetch_keeps_the_state_and_is_counted_by_class() -> TestResul
         if query.table == MetricsTable::Hour {
             Err(FetchError::Failed(InsertClass::Unavailable))
         } else {
-            Ok(recent_at(NOW_LOW, SPIKE))
+            Ok(recent_at(NOW_LOW, SPIKE).into())
         }
     };
     let outcome = round_of(&rules, NOW_LOW, &failing, &mut states)?;
@@ -737,7 +737,7 @@ fn a_thousand_baseline_rules_make_two_thousand_fetches_each_behind_the_stop_flag
     let stop = AtomicBool::new(false);
     let fetch = |_query: &MetricQuery| -> FetchResult {
         calls.set(calls.get() + 1);
-        Ok(Vec::new())
+        Ok(SeriesData::default())
     };
     let guarded = |query: &MetricQuery| guarded_fetch(&stop, &fetch, query);
     round_of(&rules, NOW_LOW, &guarded, &mut RoundStates::default())?;
@@ -753,7 +753,7 @@ fn a_stop_set_between_the_recent_and_the_history_fetch_sends_no_history_query() 
     let fetch = |_query: &MetricQuery| -> FetchResult {
         calls.set(calls.get() + 1);
         stop.store(true, Ordering::SeqCst);
-        Ok(recent_at(NOW_LOW, SPIKE))
+        Ok(recent_at(NOW_LOW, SPIKE).into())
     };
     let guarded = |query: &MetricQuery| guarded_fetch(&stop, &fetch, query);
     let mut states = RoundStates::default();
