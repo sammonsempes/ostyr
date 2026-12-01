@@ -116,6 +116,16 @@ pub const DEFAULT_LOG_LEVEL: LevelFilter = LevelFilter::INFO;
 pub const DEFAULT_TENANT: &str = "default";
 
 
+/// A setting `zitadel_login` makes optional (nothing hashes a password or seals a TOTP on that path): absent gives the empty text there, a missing-setting error elsewhere.
+pub fn zitadel_optional_setting<'a>(module: &'a ModuleConfig, name: &'static str) -> Result<&'a str, StartupError> {
+    match module.settings.get(name) {
+        Some(value) => Ok(value),
+        None if module.settings.contains_key(SETTING_ZITADEL_LOGIN) => Ok(""),
+        None => Err(StartupError::MissingSetting(name)),
+    }
+}
+
+
 pub fn required_setting<'a>(module: &'a ModuleConfig, name: &'static str) -> Result<&'a String, StartupError> {
     module.settings.get(name).ok_or(StartupError::MissingSetting(name))
 }
@@ -277,8 +287,8 @@ pub fn api_config(module: &ModuleConfig) -> Result<ApiConfig, StartupError> {
         tls: tls_files(module)?,
         accounts_store: PathBuf::from(required_setting(module, SETTING_ACCOUNTS_STORE)?),
         audit_log: PathBuf::from(required_setting(module, SETTING_AUDIT_LOG)?),
-        key_file: required_setting(module, SETTING_KEY_FILE)?.clone(),
-        compromised_list: PathBuf::from(required_setting(module, SETTING_COMPROMISED_LIST)?),
+        key_file: zitadel_optional_setting(module, SETTING_KEY_FILE)?.to_owned(),
+        compromised_list: PathBuf::from(zitadel_optional_setting(module, SETTING_COMPROMISED_LIST)?),
         header_read_timeout: Duration::from_secs(number_setting(
             module,
             SETTING_HEADER_TIMEOUT,

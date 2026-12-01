@@ -38,8 +38,8 @@ use core_api::server::{
     wait_finished,
 };
 use core_api::state::{
-    build_state, lock_auth, previous_key_path, read_compromised_digested, MAX_TRACKED_ATTEMPTS, MAX_TRACKED_SOURCES, RATE_MAX_REQUESTS,
-    RATE_WINDOW_SECONDS,
+    build_state, lock_auth, previous_key_path, read_compromised_digested, uses_compromised_list, uses_key_file, MAX_TRACKED_ATTEMPTS,
+    MAX_TRACKED_SOURCES, PLACEHOLDER_KEY_BYTES, RATE_MAX_REQUESTS, RATE_WINDOW_SECONDS,
 };
 use core_api::types::{LogLevelHandle, SharedListener, SharedState};
 use core_audit::log::{genesis_log, LogState};
@@ -252,8 +252,22 @@ fn live_with(dir: TempDir, extra: &str, log: Option<LogLevelHandle>) -> Result<L
 }
 
 
+fn module_text_without_local(dir: &Path, extra: &str) -> String {
+    format!(
+        "name: example\nversion: 1.0.0\nlisten: \"{LOOPBACK}\"\nsettings:\n  accounts_store: {}\n  audit_log: {}\n{extra}",
+        dir.join("accounts.json").display(),
+        dir.join("audit.log").display(),
+    )
+}
+
+
 fn live_starting(dir: TempDir, extra: &str, log: Option<LogLevelHandle>, start_only: &[&'static str]) -> Result<Live, TestError> {
     let module_file = write_module(dir.path(), extra)?;
+    live_from_file(dir, module_file, log, start_only)
+}
+
+
+fn live_from_file(dir: TempDir, module_file: PathBuf, log: Option<LogLevelHandle>, start_only: &[&'static str]) -> Result<Live, TestError> {
     let settings = build_settings(load_module(&module_file)?)?;
     let inputs = StateInputs {
         key: settings.key.clone(),
@@ -2567,6 +2581,61 @@ fn a_login_without_a_recorded_generation_is_refused_at_settle() -> TestResult {
 }
 
 
+const YIELDS_WHILE_HELD: u32 = 2_000;
+
+
+#[test]
+fn a_reload_oidc_swap_waits_while_the_auth_lock_is_held() -> TestResult {
+    let dir = tempdir()?;
+    let oidc = oidc_settings(dir.path(), "oidc.secret")?;
+    let running = live_with(dir, &oidc, None)?;
+    let first = running.state.oidc.load_full().ok_or("no oidc")?;
+    fs::write(running.dir.path().join("oidc.yaml"), OTHER_OIDC_TEXT)?;
+    let settings = Arc::new(build_settings(load_module(&running.module_file)?)?);
+    let (entered_sender, entered) = std::sync::mpsc::channel();
+    let (done_sender, done) = std::sync::mpsc::channel();
+    let held = lock_auth(&running.state);
+    let worker = {
+        let state = running.state.clone();
+        let worker_settings = Arc::clone(&settings);
+        std::thread::spawn(move || {
+            let signalled = entered_sender.send(());
+            switch_authorisation(&state, &test_context(), &worker_settings);
+            (signalled, done_sender.send(()))
+        })
+    };
+    entered.recv_timeout(HANG_GUARD)?;
+    (0..YIELDS_WHILE_HELD).for_each(|_| std::thread::yield_now());
+    assert!(Arc::ptr_eq(&first, &running.state.oidc.load_full().ok_or("no oidc")?));
+    assert!(done.try_recv().is_err());
+    drop(held);
+    done.recv_timeout(HANG_GUARD)?;
+    let (signalled, finished) = worker.join().map_err(|_| "worker panicked")?;
+    signalled?;
+    finished?;
+    assert!(!Arc::ptr_eq(&first, &running.state.oidc.load_full().ok_or("no oidc")?));
+    Ok(())
+}
+
+
+#[test]
+fn a_callback_that_took_a_runtime_swapped_out_since_is_refused_as_reloaded() -> TestResult {
+    let dir = tempdir()?;
+    let oidc = oidc_settings(dir.path(), "oidc.secret")?;
+    let running = live_with(dir, &oidc, None)?;
+    fs::write(running.dir.path().join("oidc.yaml"), OTHER_OIDC_TEXT)?;
+    let settings = build_settings(load_module(&running.module_file)?)?;
+    let stale = running.state.oidc.load_full().ok_or("no oidc")?;
+    switch_authorisation(&running.state, &test_context(), &settings);
+    let started = running.state.identity.load().generation;
+    let refused = settle(&running.state, &stale, "test", &bare_identity(), &callback_for("state"), started);
+    assert!(matches!(refused, Err(ApiError::InvalidCredentials)));
+    assert!(lock_auth(&running.state).sessions.is_empty());
+    assert!(fs::read_to_string(running.dir.path().join("audit.log"))?.contains("reloaded"));
+    Ok(())
+}
+
+
 fn previous_of(running: &Live) -> PathBuf {
     previous_key_path(&running.dir.path().join("store.key"))
 }
@@ -3255,5 +3324,121 @@ fn a_zitadel_module_refuses_a_store_that_holds_a_local_credential_at_start_and_r
     let local = serde_json::json!({"username": "reader", "password_hash": "$argon2id$x", "roles": ["reader"], "totp": null});
     private_file(&dir.path().join("accounts.json"), store(serde_json::json!([stub, local])).as_bytes())?;
     assert!(matches!(build_settings(module), Err(StartupError::ZitadelStoreCredentials(1))));
+    Ok(())
+}
+
+
+fn zitadel_extra(dir: &Path) -> Result<String, TestError> {
+    let oidc_yaml = dir.join("oidc.yaml");
+    fs::write(&oidc_yaml, format!("{OIDC_TEXT}organisation_id: \"123\"\nmfa_amr: [pwd, otp]\n"))?;
+    private_file(&dir.join("oidc.secret"), b"secret")?;
+    fs::write(
+        dir.join("zitadel.yaml"),
+        "base_url: https://idp.example\nlogin_base_uri: https://login.example/login\norganisation_id: \"123\"\ntenant: acme\nlogin_client_token_file: /run/token\ndecoy_user: decoy\n",
+    )?;
+    let empty_store = serde_json::json!({"version": ZITADEL_STORE_VERSION, "accounts": [], "credentials": []}).to_string();
+    private_file(&dir.join("accounts.json"), empty_store.as_bytes())?;
+    Ok(format!(
+        "  oidc: {}\n  oidc_secret_file: {}\n  zitadel_login: {}\n",
+        oidc_yaml.display(),
+        dir.join("oidc.secret").display(),
+        dir.join("zitadel.yaml").display()
+    ))
+}
+
+
+fn load_module_text(dir: &Path, text: &str) -> Result<ModuleConfig, TestError> {
+    let file = dir.join("module-text.yaml");
+    fs::write(&file, text)?;
+    Ok(load_module(&file)?)
+}
+
+
+const RATE_LIMIT_AFTER_RELOAD: u32 = 77;
+
+
+#[test]
+fn a_zitadel_module_without_key_file_and_list_starts_and_reloads() -> TestResult {
+    let dir = tempdir()?;
+    let extra = zitadel_extra(dir.path())?;
+    let module_file = dir.path().join("module.yaml");
+    fs::write(&module_file, module_text_without_local(dir.path(), &extra))?;
+    let settings = build_settings(load_module(&module_file)?)?;
+    assert!(!settings.fingerprints.contains_key(FINGERPRINT_KEY));
+    assert!(!settings.fingerprints.contains_key(FINGERPRINT_COMPROMISED));
+    assert!(settings.compromised.is_empty());
+    assert_eq!(settings.key.expose_secret(), &[0; PLACEHOLDER_KEY_BYTES]);
+    assert!(!uses_key_file(&settings.config) && !uses_compromised_list(&settings.config));
+    let running = live_from_file(dir, module_file.clone(), None, &[])?;
+    let changed = module_text_without_local(running.dir.path(), &format!("{extra}  rate_max_requests: {RATE_LIMIT_AFTER_RELOAD}\n"));
+    fs::write(&module_file, changed)?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(running.state.limits.load().rate_max_requests, RATE_LIMIT_AFTER_RELOAD);
+    assert_eq!(running.state.key.load().expose_secret(), &[0; PLACEHOLDER_KEY_BYTES]);
+    assert!(!previous_key_path(&running.dir.path().join("store.key")).exists());
+    Ok(())
+}
+
+
+#[test]
+fn dropping_key_file_and_list_on_the_zitadel_path_keeps_the_live_key() -> TestResult {
+    let dir = tempdir()?;
+    let extra = zitadel_extra(dir.path())?;
+    let running = live_with(dir, &extra, None)?;
+    let live_key = running.state.key.load_full();
+    assert_eq!(live_key.expose_secret(), &[fixture::KEY_FILL; fixture::KEY_BYTES]);
+    fs::write(&running.module_file, module_text_without_local(running.dir.path(), &extra))?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(running.state.key.load().expose_secret(), live_key.expose_secret());
+    assert!(!audit_records(running.dir.path())?
+        .iter()
+        .any(|record| diff_of(record).contains("key_file changed")));
+    let config = build_settings(load_module(&running.module_file)?)?.config;
+    let watched = watched_files(&running.module_file, &config, None);
+    assert!(!watched.contains(&running.dir.path().join("store.key")));
+    assert!(!watched.contains(&running.dir.path().join("compromised.txt")));
+    Ok(())
+}
+
+
+#[test]
+fn either_file_alone_is_enough_on_the_zitadel_path() -> TestResult {
+    let dir = tempdir()?;
+    let extra = zitadel_extra(dir.path())?;
+    let key_file = dir.path().join("store.key");
+    private_file(&key_file, &[fixture::KEY_FILL; fixture::KEY_BYTES])?;
+    let list = dir.path().join("compromised.txt");
+    fs::write(&list, "passwordpassword\n")?;
+    let with_key = format!("{extra}  key_file: {}\n", key_file.display());
+    let only_key = build_settings(load_module_text(dir.path(), &module_text_without_local(dir.path(), &with_key))?)?;
+    assert!(only_key.fingerprints.contains_key(FINGERPRINT_KEY));
+    assert!(!only_key.fingerprints.contains_key(FINGERPRINT_COMPROMISED));
+    let with_list = format!("{extra}  compromised_list: {}\n", list.display());
+    let only_list = build_settings(load_module_text(dir.path(), &module_text_without_local(dir.path(), &with_list))?)?;
+    assert!(only_list.fingerprints.contains_key(FINGERPRINT_COMPROMISED));
+    assert!(!only_list.fingerprints.contains_key(FINGERPRINT_KEY));
+    Ok(())
+}
+
+
+#[test]
+fn without_zitadel_a_missing_key_file_or_list_refuses_start_and_reload() -> TestResult {
+    let dir = tempdir()?;
+    let module = load_module_text(dir.path(), &module_text_without_local(dir.path(), ""))?;
+    assert!(matches!(build_settings(module), Err(StartupError::MissingSetting("key_file"))));
+    let key_file = dir.path().join("store.key");
+    private_file(&key_file, &[fixture::KEY_FILL; fixture::KEY_BYTES])?;
+    let key_only = module_text_without_local(dir.path(), &format!("  key_file: {}\n", key_file.display()));
+    assert!(matches!(
+        build_settings(load_module_text(dir.path(), &key_only)?),
+        Err(StartupError::MissingSetting("compromised_list"))
+    ));
+    let running = live_with(tempdir()?, "", None)?;
+    fs::write(&running.module_file, module_text_without_local(running.dir.path(), ""))?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Refused { .. }));
+    let mut config = fixture::config_in(&tempdir()?)?;
+    config.key_file = String::new();
+    config.compromised_list = PathBuf::new();
+    assert!(uses_key_file(&config) && uses_compromised_list(&config));
     Ok(())
 }

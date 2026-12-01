@@ -82,6 +82,10 @@ pub const DETACHED_DRAIN_SECONDS: u64 = 90;
 pub const STARTUP_REQUEST_ID: &str = "startup";
 
 
+/// Length of the throw-away key a Zitadel module without `key_file` runs with: it seals nothing, since the store holds no credential.
+pub const PLACEHOLDER_KEY_BYTES: usize = 32;
+
+
 pub const PREVIOUS_KEY_SUFFIX: &str = ".previous";
 
 
@@ -98,6 +102,44 @@ pub fn merged_document(module: &str, extra_documents: Vec<OpenApiDocument>) -> O
 }
 
 
+/// True when the module logs in through Zitadel: no password is hashed and no TOTP sealed, so `key_file` and `compromised_list` may be absent.
+pub fn zitadel_configured(config: &ApiConfig) -> bool {
+    config.oidc.as_ref().is_some_and(|files| files.zitadel_login.is_some())
+}
+
+
+/// False only for an empty `key_file` on the Zitadel path; everywhere else the file is read, an empty name included (it then fails to read).
+pub fn uses_key_file(config: &ApiConfig) -> bool {
+    !config.key_file.is_empty() || !zitadel_configured(config)
+}
+
+
+/// False only for an empty `compromised_list` on the Zitadel path.
+pub fn uses_compromised_list(config: &ApiConfig) -> bool {
+    !config.compromised_list.as_os_str().is_empty() || !zitadel_configured(config)
+}
+
+
+/// The key file, or the constant placeholder when the Zitadel path has none (same bytes on every reload, so it never counts as a key change).
+pub fn read_configured_key(config: &ApiConfig) -> Result<StoreKey, AuthError> {
+    if uses_key_file(config) {
+        read_key_file(&config.key_file)
+    } else {
+        Ok(StoreKey::from(vec![0; PLACEHOLDER_KEY_BYTES]))
+    }
+}
+
+
+/// The list and its digest, or an empty list and no digest when the Zitadel path has none.
+pub fn read_configured_list(config: &ApiConfig) -> Result<(CompromisedSet, Option<String>), StartupError> {
+    if uses_compromised_list(config) {
+        read_compromised_digested(&config.compromised_list).map(|(set, digest)| (set, Some(digest)))
+    } else {
+        Ok((CompromisedSet::new(), None))
+    }
+}
+
+
 /// Reads the key, the list and the OIDC files once each, then builds the state from them.
 pub fn build_state_from_files(
     config: &ApiConfig,
@@ -108,8 +150,8 @@ pub fn build_state_from_files(
     let oidc = config.oidc.as_ref().map(|files| load_oidc(files, &catalog).map(Arc::new)).transpose()?;
     let inputs = StateInputs {
         catalog,
-        key: Arc::new(read_key_file(&config.key_file)?),
-        compromised: Arc::new(read_compromised(&config.compromised_list)?),
+        key: Arc::new(read_configured_key(config)?),
+        compromised: Arc::new(read_configured_list(config)?.0),
         oidc,
     };
     build_state(config, &inputs, extra_access, extra_documents)
@@ -216,12 +258,13 @@ pub fn check_store_key(accounts: &AccountMap, key: &StoreKey, key_file: &Path) -
 /// Loads the store; when `key` does not open it but `<key_file>.previous` does, finishes the interrupted rotation first.
 pub fn load_sealed_store(config: &ApiConfig, key: &StoreKey, audit: &AuditLog<File>) -> Result<(AccountMap, CredentialMap), StartupError> {
     let (accounts, credentials) = load_store_file(&config.accounts_store)?;
-    match check_store_key(&accounts, key, Path::new(&config.key_file)) {
-        Ok(()) => {
+    match uses_key_file(config).then(|| check_store_key(&accounts, key, Path::new(&config.key_file))) {
+        None => Ok((accounts, credentials)),
+        Some(Ok(())) => {
             remove_stale_previous(audit, &startup_context(config), Path::new(&config.key_file));
             Ok((accounts, credentials))
         }
-        Err(mismatch) => resume_rotation(config, key, audit, &accounts, mismatch),
+        Some(Err(mismatch)) => resume_rotation(config, key, audit, &accounts, mismatch),
     }
 }
 
@@ -261,11 +304,6 @@ pub fn resume_rotation(
     record_previous(audit, &context, Outcome::Success, ROTATION_RESUMED, detail);
     retire_previous(audit, &context, key_file);
     load_store_file(&config.accounts_store).map_err(StartupError::from)
-}
-
-
-pub fn read_compromised(path: &Path) -> Result<CompromisedSet, StartupError> {
-    read_compromised_digested(path).map(|(set, _)| set)
 }
 
 
