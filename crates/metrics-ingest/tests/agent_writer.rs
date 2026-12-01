@@ -13,7 +13,9 @@ use core_config::reload::{open_engine, reload, ReloadOutcome};
 use core_pg::error::PgError;
 use core_pg::scope::tenant_of;
 use core_pg::settings::{parse_settings, settings_state, PgSettings};
-use metrics_ingest::agent_asset::{RateState, CMDB_WRITE_INTERVAL_SECONDS, MAX_QUEUED_PER_TENANT, MAX_TRACKED_AGENTS};
+use metrics_ingest::agent_asset::{
+    admit_write, take_slot, Admission, RateState, CMDB_WRITE_INTERVAL_SECONDS, MAX_QUEUED_PER_TENANT, MAX_TRACKED_AGENTS,
+};
 use metrics_ingest::agent_writer::{
     bump, counter_value, failure_name, log_counters, log_cycle, log_notice, notice_text, offer_agent, queued_for, start_writer, sync_front, warn_due,
     warn_refusal, CmdbFront, CmdbJob, CmdbShared, Offer, WorkerEnv, WorkerState, WriteFailure, WriteReport, CMDB_CONNECT_BACKOFF_SECONDS,
@@ -55,6 +57,12 @@ const START: u64 = 10_000;
 
 
 const SMALL: usize = 3;
+
+
+const SHARE_DIVISOR: usize = 3;
+
+
+const LATER: u64 = 2;
 
 
 const FLOOD: usize = 40;
@@ -390,6 +398,24 @@ fn an_absent_section_queues_nothing_and_keeps_no_rate_state() -> TestResult {
 
 
 #[test]
+fn a_disable_forgets_the_whole_rate_state_and_a_full_tenant_is_admitted_at_once_after_re_enable() -> TestResult {
+    let mut rig = rig(Some(pg()?), CAPACITY, false)?;
+    let share = MAX_TRACKED_AGENTS / SHARE_DIVISOR;
+    let front = rig.front.as_mut().ok_or("no front")?;
+    take_slot(&mut front.rate, ("b".to_owned(), "only".to_owned()), START);
+    (0..share).for_each(|index| take_slot(&mut front.rate, ("a".to_owned(), index.to_string()), START));
+    assert_eq!(admit_write(&mut front.rate, "a", "fresh", START + 1, 0), Admission::RateShareFull);
+    sync_front(front, &None);
+    assert!(front.rate.last.is_empty());
+    assert!(front.rate.per_tenant.is_empty());
+    assert_eq!(front.rate.next_expiry, 0);
+    sync_front(front, &Some(pg()?));
+    assert_eq!(admit_write(&mut front.rate, "a", "fresh", START + LATER, 0), Admission::Admit);
+    Ok(())
+}
+
+
+#[test]
 fn a_reload_turns_the_writer_on_and_off_and_off_forgets_the_rate_state() -> TestResult {
     let mut rig = rig(None, CAPACITY, false)?;
     *held(&rig.settings) = Some(pg()?);
@@ -506,9 +532,7 @@ fn a_full_rate_table_refuses_a_new_agent_loudly_and_one_expired_entry_makes_room
     {
         let front = rig.front.as_mut().ok_or("no front")?;
         front.rate = RateState::default();
-        (0..MAX_TRACKED_AGENTS).for_each(|index| {
-            front.rate.last.insert(("z".to_owned(), index.to_string()), START);
-        });
+        (0..MAX_TRACKED_AGENTS).for_each(|index| take_slot(&mut front.rate, ("z".to_owned(), index.to_string()), START));
     }
     let tally = offer(&mut rig, "a", "agent-7", EVENT)?;
     assert_eq!(at(&tally, "cmdb_rate_table_full"), 1);
@@ -674,5 +698,41 @@ fn the_log_lines_carry_fixed_names_and_counts_only() -> TestResult {
     assert!(logs.contains("cmdb agent rate table full"), "{logs}");
     assert_eq!(logs.matches("cmdb agent writer counters").count(), 1, "{logs}");
     assert!(logs.contains("cmdb_written=1"), "{logs}");
+    Ok(())
+}
+
+
+#[test]
+fn rate_refusal_warn_names_victim_tenant() -> TestResult {
+    std::sync::LazyLock::force(&ANCHOR);
+    let mut rig = rig(Some(pg()?), CAPACITY, false)?;
+    {
+        let front = rig.front.as_mut().ok_or("no front")?;
+        (0..MAX_TRACKED_AGENTS).for_each(|index| take_slot(&mut front.rate, ("z".to_owned(), index.to_string()), START));
+    }
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let writer = Capture(Arc::clone(&bytes));
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+    let (full, share) = tracing::subscriber::with_default(subscriber, || -> Result<_, Box<dyn std::error::Error>> {
+        let full = offer(&mut rig, "victim", "secret-agent-id", EVENT)?;
+        offer(&mut rig, "victim", "secret-agent-id-2", EVENT)?;
+        let share = offer(&mut rig, "z", "secret-agent-id-3", EVENT)?;
+        log_cycle(&share);
+        Ok((full, share))
+    })?;
+    assert_eq!(at(&full, "cmdb_rate_table_full"), 1);
+    assert_eq!(at(&share, "cmdb_rate_share_full"), 1);
+    let logs = String::from_utf8(held(&bytes).clone())?;
+    assert_eq!(logs.matches("cmdb agent rate refused").count(), PAIR, "{logs}");
+    assert!(
+        logs.contains(r#"tenant="victim""#) && logs.contains(r#"reason="cmdb_rate_table_full""#),
+        "{logs}"
+    );
+    assert!(
+        logs.contains(r#"tenant="z""#) && logs.contains(r#"reason="cmdb_rate_share_full""#),
+        "{logs}"
+    );
+    assert!(logs.contains("cmdb agent rate share full"), "{logs}");
+    assert!(!logs.contains("secret-agent-id"), "{logs}");
     Ok(())
 }

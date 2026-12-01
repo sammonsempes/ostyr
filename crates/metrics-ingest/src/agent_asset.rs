@@ -131,6 +131,7 @@ pub enum Admission {
     Admit,
     TooSoon,
     TenantQueueFull,
+    RateShareFull,
     RateTableFull,
 }
 
@@ -138,6 +139,17 @@ pub enum Admission {
 #[derive(Debug, Default)]
 pub struct RateState {
     pub last: BTreeMap<(String, String), u64>,
+    pub per_tenant: BTreeMap<String, usize>,
+    pub next_expiry: u64,
+    pub retain_runs: u64,
+}
+
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct RateStanding {
+    pub count: usize,
+    pub share: usize,
+    pub tenants: usize,
 }
 
 
@@ -302,12 +314,79 @@ pub fn is_recent(state: &RateState, slot: &(String, String), now_secs: u64) -> b
 }
 
 
-pub fn is_full_for(state: &RateState, slot: &(String, String)) -> bool {
-    state.last.len() >= MAX_TRACKED_AGENTS && !state.last.contains_key(slot)
+pub fn rate_standing(state: &RateState, tenant: &str) -> RateStanding {
+    let count = state.per_tenant.get(tenant).copied().unwrap_or(0);
+    RateStanding {
+        count,
+        share: MAX_TRACKED_AGENTS / (state.per_tenant.len() + 1),
+        tenants: state.per_tenant.len(),
+    }
 }
 
 
-/// One queued attempt per tenant and agent per interval; a slot is taken only when `Admit` is returned, and a full table first drops the expired entries.
+pub fn is_over_share(state: &RateState, tenant: &str) -> bool {
+    let standing = rate_standing(state, tenant);
+    standing.count >= standing.share
+}
+
+
+pub fn is_table_full(state: &RateState) -> bool {
+    state.last.len() >= MAX_TRACKED_AGENTS
+}
+
+
+/// Drops the expired entries and recomputes the tenant counts and the next expiry in the same pass.
+pub fn purge_expired(state: &mut RateState, now_secs: u64) {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut oldest = u64::MAX;
+    state.last.retain(|(tenant, _), taken| {
+        let live = now_secs.saturating_sub(*taken) < CMDB_WRITE_INTERVAL_SECONDS;
+        if live {
+            oldest = oldest.min(*taken);
+            match counts.get_mut(tenant.as_str()) {
+                Some(count) => *count += 1,
+                None => {
+                    counts.insert(tenant.clone(), 1);
+                }
+            }
+        }
+        live
+    });
+    state.per_tenant = counts;
+    state.next_expiry = if oldest == u64::MAX {
+        0
+    } else {
+        oldest.saturating_add(CMDB_WRITE_INTERVAL_SECONDS)
+    };
+    state.retain_runs += 1;
+}
+
+
+pub fn take_slot(state: &mut RateState, slot: (String, String), now_secs: u64) {
+    let expiry = now_secs.saturating_add(CMDB_WRITE_INTERVAL_SECONDS);
+    state.next_expiry = if state.last.is_empty() { expiry } else { state.next_expiry.min(expiry) };
+    if state.last.insert(slot.clone(), now_secs).is_none() {
+        *state.per_tenant.entry(slot.0).or_insert(0) += 1;
+    }
+}
+
+
+/// A new slot over its tenant share or into a full table first drops the expired entries, at most once until the next expiry.
+pub fn refusal_for_new_slot(state: &mut RateState, tenant: &str, now_secs: u64) -> Option<Admission> {
+    if (is_over_share(state, tenant) || is_table_full(state)) && now_secs >= state.next_expiry {
+        purge_expired(state, now_secs);
+    }
+    if is_over_share(state, tenant) {
+        Some(Admission::RateShareFull)
+    } else if is_table_full(state) {
+        Some(Admission::RateTableFull)
+    } else {
+        None
+    }
+}
+
+
+/// One queued attempt per tenant and agent per interval; a slot is taken only when `Admit` is returned.
 pub fn admit_write(state: &mut RateState, tenant: &str, agent: &str, now_secs: u64, queued_for_tenant: usize) -> Admission {
     let slot = (tenant.to_owned(), agent.to_owned());
     if is_recent(state, &slot, now_secs) {
@@ -315,22 +394,24 @@ pub fn admit_write(state: &mut RateState, tenant: &str, agent: &str, now_secs: u
     } else if queued_for_tenant >= MAX_QUEUED_PER_TENANT {
         Admission::TenantQueueFull
     } else {
-        if is_full_for(state, &slot) {
-            state
-                .last
-                .retain(|_, taken| now_secs.saturating_sub(*taken) < CMDB_WRITE_INTERVAL_SECONDS);
-        }
-        if is_full_for(state, &slot) {
-            Admission::RateTableFull
-        } else {
-            state.last.insert(slot, now_secs);
+        refusal_for_new_slot(state, tenant, now_secs).unwrap_or_else(|| {
+            take_slot(state, slot, now_secs);
             Admission::Admit
-        }
+        })
     }
 }
 
 
 /// Gives a slot back when the bounded queue refuses the job after `Admit`: a job refused for a cap is not recorded.
 pub fn release_slot(state: &mut RateState, tenant: &str, agent: &str) -> bool {
-    state.last.remove(&(tenant.to_owned(), agent.to_owned())).is_some()
+    let removed = state.last.remove(&(tenant.to_owned(), agent.to_owned())).is_some();
+    if removed {
+        let left = state.per_tenant.get(tenant).copied().unwrap_or(1).saturating_sub(1);
+        if left == 0 {
+            state.per_tenant.remove(tenant);
+        } else {
+            state.per_tenant.insert(tenant.to_owned(), left);
+        }
+    }
+    removed
 }

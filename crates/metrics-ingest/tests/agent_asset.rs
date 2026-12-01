@@ -5,9 +5,9 @@ use cmdb::model::{AssetKind, IdentityKey};
 use cmdb::reconcile::check_observation;
 use common::types::TestResult;
 use metrics_ingest::agent_asset::{
-    admit_write, agent_observation, descriptive_of, last_seen_text, refused_text, release_slot, Admission, AgentAssetRefusal, Descriptive,
-    FieldRefusal, RateState, CMDB_WRITE_INTERVAL_SECONDS, HOST_NAME, IDENTITY_REFUSED, LAST_SEEN, MAX_QUEUED_PER_TENANT, MAX_TRACKED_AGENTS, OS_NAME,
-    OS_PLATFORM, OS_TYPE, OS_VERSION,
+    admit_write, agent_observation, descriptive_of, last_seen_text, rate_standing, refused_text, release_slot, take_slot, Admission,
+    AgentAssetRefusal, Descriptive, FieldRefusal, RateState, CMDB_WRITE_INTERVAL_SECONDS, HOST_NAME, IDENTITY_REFUSED, LAST_SEEN,
+    MAX_QUEUED_PER_TENANT, MAX_TRACKED_AGENTS, OS_NAME, OS_PLATFORM, OS_TYPE, OS_VERSION,
 };
 use metrics_ingest::host::MAX_HOST_EVENT_BYTES;
 use std::error::Error;
@@ -46,6 +46,18 @@ const MAX_AGENT: usize = 256;
 const START: u64 = 1_000;
 
 
+const TENANTS: usize = 200;
+
+
+const REFUSED: usize = 10_000;
+
+
+const HALF: usize = MAX_TRACKED_AGENTS / 2;
+
+
+const THREE: usize = 3;
+
+
 const REPEATS: u64 = 20;
 
 
@@ -59,6 +71,21 @@ const FRESH: u64 = 5_000;
 
 
 const NEXT: u64 = 2;
+
+
+const LONE_SHARE: usize = MAX_TRACKED_AGENTS / 2;
+
+
+const SECOND_SHARE: usize = MAX_TRACKED_AGENTS / THREE;
+
+
+const RENEWED_SHARE: usize = MAX_TRACKED_AGENTS / 4;
+
+
+const LATE_SHARE: usize = MAX_TRACKED_AGENTS / (TENANTS + 2);
+
+
+const MIDDLE: u64 = 1_800;
 
 
 fn refusal_of(event: &str, field: &str) -> Option<FieldRefusal> {
@@ -319,9 +346,10 @@ fn a_tenant_at_its_queue_cap_is_refused_and_not_recorded() -> TestResult {
 fn a_full_table_drops_expired_entries_or_refuses() -> TestResult {
     let mut state = RateState::default();
     (0..MAX_TRACKED_AGENTS).for_each(|index| {
-        state.last.insert(("a".to_owned(), index.to_string()), OLD);
+        take_slot(&mut state, ("a".to_owned(), index.to_string()), OLD);
     });
-    assert_eq!(admit_write(&mut state, "a", "new", OLD + SOON, 0), Admission::RateTableFull);
+    assert_eq!(admit_write(&mut state, "a", "new", OLD + SOON, 0), Admission::RateShareFull);
+    assert_eq!(admit_write(&mut state, "b", "new", OLD + SOON, 0), Admission::RateTableFull);
     assert_eq!(state.last.len(), MAX_TRACKED_AGENTS);
     assert_eq!(admit_write(&mut state, "a", "0", OLD + SOON, 0), Admission::TooSoon);
     assert_eq!(
@@ -331,9 +359,7 @@ fn a_full_table_drops_expired_entries_or_refuses() -> TestResult {
     assert_eq!(state.last.len(), 1);
     let mut mixed = RateState::default();
     (0..MAX_TRACKED_AGENTS).for_each(|index| {
-        mixed
-            .last
-            .insert(("a".to_owned(), index.to_string()), if index == 0 { FRESH } else { OLD });
+        take_slot(&mut mixed, ("a".to_owned(), index.to_string()), if index == 0 { FRESH } else { OLD });
     });
     assert_eq!(
         admit_write(&mut mixed, "a", "new", OLD + CMDB_WRITE_INTERVAL_SECONDS, 0),
@@ -371,15 +397,124 @@ fn an_event_of_exactly_the_cap_is_read_and_one_byte_more_is_refused() -> TestRes
 }
 
 
+fn fill(state: &mut RateState, tenant: &str, count: usize, taken: u64) {
+    (0..count).for_each(|index| take_slot(state, (tenant.to_owned(), format!("{tenant}-{index}")), taken));
+}
+
+
 #[test]
-fn a_full_table_whose_own_entry_expired_is_rewritten_in_place_without_a_purge() -> TestResult {
+fn tenant_at_share_refused_other_tenant_admitted() -> TestResult {
     let mut state = RateState::default();
-    (0..MAX_TRACKED_AGENTS).for_each(|index| {
-        state
-            .last
-            .insert(("a".to_owned(), index.to_string()), if index == 0 { OLD } else { FRESH });
+    fill(&mut state, "b", 1, START);
+    fill(&mut state, "a", HALF, START);
+    assert_eq!(admit_write(&mut state, "a", "more", START, 0), Admission::RateShareFull);
+    assert_eq!(admit_write(&mut state, "c", AGENT, START, 0), Admission::Admit);
+    assert_eq!(state.per_tenant.get("c"), Some(&1));
+    assert_eq!(rate_standing(&state, "d").tenants, THREE);
+    let mut packed = RateState::default();
+    fill(&mut packed, "a", MAX_TRACKED_AGENTS, START);
+    assert_eq!(admit_write(&mut packed, "b", AGENT, START, 0), Admission::RateTableFull);
+    assert_eq!(admit_write(&mut packed, "a", "more", START, 0), Admission::RateShareFull);
+    assert!(packed.per_tenant.len() <= MAX_TRACKED_AGENTS);
+    Ok(())
+}
+
+
+#[test]
+fn many_tenants_shrink_the_share_and_the_victim_is_named_by_its_count() -> TestResult {
+    let mut state = RateState::default();
+    (0..TENANTS).for_each(|index| fill(&mut state, &format!("t{index}"), 1, START));
+    let standing = rate_standing(&state, "late");
+    assert_eq!(standing.tenants, TENANTS);
+    assert_eq!(standing.share, MAX_TRACKED_AGENTS / (TENANTS + 1));
+    fill(&mut state, "late", standing.share, START);
+    assert_eq!(admit_write(&mut state, "late", "over", START, 0), Admission::RateShareFull);
+    let after = rate_standing(&state, "late");
+    assert_eq!((after.count, after.tenants), (standing.share, TENANTS + 1));
+    Ok(())
+}
+
+
+#[test]
+fn expired_entries_free_tenant_share() -> TestResult {
+    let mut state = RateState::default();
+    fill(&mut state, "a", HALF, OLD);
+    fill(&mut state, "b", 1, OLD + SOON);
+    assert_eq!(admit_write(&mut state, "a", "more", OLD + SOON, 0), Admission::RateShareFull);
+    assert_eq!(
+        admit_write(&mut state, "a", "more", OLD + CMDB_WRITE_INTERVAL_SECONDS, 0),
+        Admission::Admit
+    );
+    assert_eq!(state.per_tenant.get("a"), Some(&1));
+    assert_eq!(state.per_tenant.get("b"), Some(&1));
+    assert!(release_slot(&mut state, "b", "b-0"));
+    assert!(!state.per_tenant.contains_key("b"));
+    Ok(())
+}
+
+
+#[test]
+fn retain_runs_once_until_next_expiry() -> TestResult {
+    let mut state = RateState::default();
+    fill(&mut state, "a", 1, OLD);
+    fill(&mut state, "b", MAX_TRACKED_AGENTS - 1, FRESH);
+    assert_eq!(
+        admit_write(&mut state, "c", "first", OLD + CMDB_WRITE_INTERVAL_SECONDS, 0),
+        Admission::Admit
+    );
+    assert_eq!(state.retain_runs, 1);
+    (0..REFUSED).for_each(|index| {
+        assert_eq!(
+            admit_write(&mut state, "c", &format!("x{index}"), OLD + CMDB_WRITE_INTERVAL_SECONDS, 0),
+            Admission::RateTableFull
+        );
     });
-    assert_eq!(admit_write(&mut state, "a", "0", OLD + CMDB_WRITE_INTERVAL_SECONDS, 0), Admission::Admit);
-    assert_eq!(state.last.len(), MAX_TRACKED_AGENTS);
+    assert_eq!(state.retain_runs, 1);
+    assert_eq!(state.next_expiry, OLD + CMDB_WRITE_INTERVAL_SECONDS + CMDB_WRITE_INTERVAL_SECONDS);
+    assert!(!state.per_tenant.contains_key("a"));
+    Ok(())
+}
+
+
+fn admitted(state: &mut RateState, tenant: &str, attempts: usize, now: u64) -> usize {
+    (0..attempts)
+        .filter(|index| admit_write(state, tenant, &format!("{tenant}-{index}"), now, 0) == Admission::Admit)
+        .count()
+}
+
+
+#[test]
+fn a_lone_tenant_stops_at_half_and_a_second_is_then_admitted_to_a_third() -> TestResult {
+    let mut state = RateState::default();
+    assert_eq!(admitted(&mut state, "a", MAX_TRACKED_AGENTS, START), LONE_SHARE);
+    assert_eq!(admit_write(&mut state, "a", "more", START, 0), Admission::RateShareFull);
+    assert_eq!(admitted(&mut state, "b", MAX_TRACKED_AGENTS, START), SECOND_SHARE);
+    assert_eq!(admit_write(&mut state, "b", "more", START, 0), Admission::RateShareFull);
+    Ok(())
+}
+
+
+#[test]
+fn expired_slot_renewal_rechecks_share() -> TestResult {
+    let mut state = RateState::default();
+    assert_eq!(admitted(&mut state, "a", MAX_TRACKED_AGENTS, START), LONE_SHARE);
+    assert_eq!(admitted(&mut state, "b", MAX_TRACKED_AGENTS, START + MIDDLE), SECOND_SHARE);
+    let third = admitted(&mut state, "c", MAX_TRACKED_AGENTS, START + MIDDLE);
+    assert_eq!(third, MAX_TRACKED_AGENTS - LONE_SHARE - SECOND_SHARE);
+    assert_eq!(admit_write(&mut state, "d", AGENT, START + MIDDLE, 0), Admission::RateTableFull);
+    assert_eq!(rate_standing(&state, "d").count, 0);
+    let renewed = START + CMDB_WRITE_INTERVAL_SECONDS;
+    assert_eq!(admitted(&mut state, "a", LONE_SHARE, renewed), RENEWED_SHARE);
+    assert_eq!(admit_write(&mut state, "d", AGENT, renewed, 0), Admission::Admit);
+    Ok(())
+}
+
+
+#[test]
+fn a_tenant_after_many_holds_its_reduced_share() -> TestResult {
+    let mut state = RateState::default();
+    (0..TENANTS).for_each(|index| fill(&mut state, &format!("t{index}"), 1, START));
+    assert_eq!(admitted(&mut state, "late", MAX_TRACKED_AGENTS, START), LATE_SHARE);
+    assert_eq!(admit_write(&mut state, "late", "over", START, 0), Admission::RateShareFull);
     Ok(())
 }
