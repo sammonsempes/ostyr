@@ -7249,6 +7249,7 @@ dependencies = [
 name = "sys-windows"
 version = "0.0.0"
 dependencies = [
+ "object",
  "rcgen",
  "sha2 0.10.9",
  "tempfile",
