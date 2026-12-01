@@ -19,10 +19,11 @@ thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
-unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
+visible-text = { version = "0.0.0", path = "../visible-text" }
 
 
 [dev-dependencies]
+unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }
 synthetic-checks = { version = "0.0.0", path = "../synthetic-checks" }
 
 [target.'cfg(unix)'.dev-dependencies]

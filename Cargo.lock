@@ -6948,6 +6948,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unicode-properties",
+ "visible-text",
 ]
 
 [[package]]

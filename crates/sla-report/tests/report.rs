@@ -6,6 +6,7 @@ use sla_report::report::{
     build_report, cut_name, default_report_limits, percent_from_ppm, report_line, DEFAULT_MAX_NAME_BYTES, DEFAULT_MAX_SERVICES, NAME_CUT_MARKER,
 };
 use std::io::{self, Write};
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 
 const TENANT: &str = "acme";
@@ -388,6 +389,22 @@ fn invisible_format_characters_before_a_prefix_are_neutralised() -> Result<(), S
     ["\u{200B}plain", "\u{FEFF}"]
         .iter()
         .for_each(|cell| assert_eq!(neutralise_cell(cell), *cell));
+    Ok(())
+}
+
+
+#[test]
+fn every_scalar_neutralised_before_is_still_neutralised() -> Result<(), SlaError> {
+    let old_skips = |character: char| character.is_whitespace() || character.general_category() == GeneralCategory::Format;
+    let lost: Vec<char> = (0..=u32::from(char::MAX))
+        .filter_map(char::from_u32)
+        .filter(|character| old_skips(*character))
+        .filter(|character| neutralise_cell(&format!("{character}=1")) != format!("'{character}=1"))
+        .collect();
+    assert_eq!(lost, Vec::<char>::new());
+    ["\u{E000}=1", "\u{0378}=1", "\u{0001}=1", "\u{FE0F}=1", "\u{3164}=1"]
+        .iter()
+        .for_each(|cell| assert_eq!(neutralise_cell(cell), format!("'{cell}")));
     Ok(())
 }
 

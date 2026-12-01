@@ -42,6 +42,10 @@ proof_keeps_secrets_off_argv() {
     [[ -z "$offending" ]] && grep -qF 'grep -cF -f' "$PROOF_FILE"
 }
 
+proof_wrong_attempt_is_fresh() {
+    grep -qF -- '--cookie-jar "$wrong_jar" "$BASE/login")"' "$PROOF_FILE" && grep -qF -- '--cookie "$wrong_jar" --cookie-jar "$wrong_jar"' "$PROOF_FILE" \
+        && grep -qF -- '--data-urlencode "csrf=$wrong_csrf"' "$PROOF_FILE" && ! grep -F 'wrong_password' "$PROOF_FILE" | grep -qF -e '"$jar"' -e '"csrf=$csrf"'
+}
 
 absent() {
     ! "$@"
@@ -356,6 +360,15 @@ zitadelinit_validation_runs() {
     refuses 'does not follow the tenant grammar' || result=1
     sed 's/^organisation: ostyr-default$/organisation: ostyr-def\x00ault/' "$good" >"$work/zitadel.yaml"
     refuses 'a byte outside its allowed set' || result=1
+    long="$(printf 'a%.0s' $(seq 1 5000))"
+    sed "s/^  - reader\$/  - $long/" "$good" >"$work/zitadel.yaml"
+    refuses 'unknown role key: aaaa' || result=1
+    refuses '... (4' || result=1
+    refuses 'bytes omitted)' || result=1
+    [[ "$(sh "$work/lib.sh" 2>&1 | wc -c)" -lt 400 ]] || result=1
+    sed "s/^tenant: /$long: /" "$good" >"$work/zitadel.yaml"
+    refuses 'unknown key: aaaa' || result=1
+    [[ "$(sh "$work/lib.sh" 2>&1 | wc -c)" -lt 400 ]] || result=1
     rm -rf "$work"
     return "$result"
 }
@@ -1223,6 +1236,7 @@ else
     expect "issue-agent.sh and init.sh pass their behaviour checks (bundle, refusals, old stack)" "$TESTS_DIR/issue-agent-test.sh"
     expect "install.sh passes its behaviour checks (host grammar, steps, bootstrap, rerun, failures)" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh"
 fi
+expect "install-proof.sh sends the wrong passphrase in a fresh session with a fresh CSRF token" proof_wrong_attempt_is_fresh
 expect "install-proof.sh never expands the passphrase, the TOTP secret or the code as an argument of an external command" proof_keeps_secrets_off_argv
 expect "init.sh bounds the JetStream file store" grep -qF 'max_file_store: $NATS_MAX_FILE_STORE' "$COMPOSE_DIR/init.sh"
 expect "the web address is pinned to that address" web_has 'ipv4_address: 172.29.63.10$'

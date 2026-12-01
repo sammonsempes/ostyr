@@ -1889,6 +1889,7 @@ fn add_session(running: &Live, user: &str) -> TestResult {
             user: user.to_owned(),
             created_at: now,
             last_seen: now,
+            idp: None,
         },
     );
     Ok(())
@@ -2533,7 +2534,14 @@ fn a_login_taken_while_the_identity_switch_waits_is_refused_at_settle() -> TestR
     );
     let (_, started) = take_login(&running.state, &runtime, "test", &callback_for("state")).map_err(|_| "login not taken")?;
     assert_eq!(started, before);
-    let refused = settle(&running.state, &runtime, "test", &bare_identity(), &callback_for("state"), started);
+    let refused = settle(
+        &running.state,
+        &runtime,
+        "test",
+        &bare_identity(),
+        &callback_for("state"),
+        (started, None),
+    );
     assert!(matches!(refused, Err(ApiError::InvalidCredentials)));
     assert!(lock_auth(&running.state).sessions.is_empty());
     assert!(runtime.pending.lock().map_err(|_| "poisoned")?.is_empty());
@@ -2575,7 +2583,7 @@ fn a_login_without_a_recorded_generation_is_refused_at_settle() -> TestResult {
         .map_err(|_| "poisoned")?
         .insert(hash_token("bare"), pending_login("10.0.0.1"));
     let (_, started) = take_login(&running.state, &runtime, "test", &callback_for("bare")).map_err(|_| "login not taken")?;
-    let refused = settle(&running.state, &runtime, "test", &bare_identity(), &callback_for("bare"), started);
+    let refused = settle(&running.state, &runtime, "test", &bare_identity(), &callback_for("bare"), (started, None));
     assert!(matches!(refused, Err(ApiError::InvalidCredentials)));
     Ok(())
 }
@@ -2628,7 +2636,7 @@ fn a_callback_that_took_a_runtime_swapped_out_since_is_refused_as_reloaded() -> 
     let stale = running.state.oidc.load_full().ok_or("no oidc")?;
     switch_authorisation(&running.state, &test_context(), &settings);
     let started = running.state.identity.load().generation;
-    let refused = settle(&running.state, &stale, "test", &bare_identity(), &callback_for("state"), started);
+    let refused = settle(&running.state, &stale, "test", &bare_identity(), &callback_for("state"), (started, None));
     assert!(matches!(refused, Err(ApiError::InvalidCredentials)));
     assert!(lock_auth(&running.state).sessions.is_empty());
     assert!(fs::read_to_string(running.dir.path().join("audit.log"))?.contains("reloaded"));

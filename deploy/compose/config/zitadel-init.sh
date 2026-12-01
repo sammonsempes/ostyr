@@ -17,6 +17,7 @@ readonly VALUE_PATTERN='^[A-Za-z0-9._:/-]{1,128}$'
 readonly READY_ATTEMPTS=60
 readonly READY_PAUSE=2
 readonly TOKEN_LIFETIME=300
+readonly MESSAGE_BYTES=200
 readonly TOTP_STEP=30
 readonly TOTP_DIGITS_MODULUS=1000000
 readonly MIN_PASSWORD_LENGTH=8
@@ -32,8 +33,19 @@ readonly STAGED_OIDC="$SETTINGS_DIR/.oidc.yaml.new"
 readonly STAGED_LOGIN="$SETTINGS_DIR/.zitadel-login.yaml.new"
 readonly STAGED_PLATFORM="$SETTINGS_DIR/.zitadel-platform.yaml.new"
 
+bounded() {
+    local text total
+    text="$(printf '%s' "$1" | LC_ALL=C tr -c ' -~' '?')"
+    total="$(printf '%s' "$text" | wc -c)"
+    if [ "$total" -gt "$MESSAGE_BYTES" ]; then
+        printf '%s... (%s bytes omitted)' "$(printf '%s' "$text" | cut -c1-"$MESSAGE_BYTES")" "$((total - MESSAGE_BYTES))"
+    else
+        printf '%s' "$text"
+    fi
+}
+
 fail() {
-    printf 'error: %s\n' "$1" >&2
+    printf 'error: %s\n' "$(bounded "$1")" >&2
     exit 1
 }
 

@@ -31,7 +31,7 @@ sudo env -i PATH=/usr/bin:/bin HOME=/root ./install.sh <public-host>
 ```
 
    (`env -i` keeps a hostile `COMPOSE_PROJECT_NAME` or `COMPOSE_FILE` of your shell from acting on another project.) The rerun creates a new user with a new passphrase and a new TOTP. Deleting `install-done` is only needed if it exists; the stack and its other data stay.
-3. A lost authenticator or a lost passphrase of a finished install is the same recovery: run the `delete` command, remove `secrets/admin-work`, `secrets/admin-credentials` and `secrets/install-done`,.
+3. A lost authenticator or a lost passphrase of a finished install is the same recovery: run the `delete` command, remove `secrets/admin-work`, `secrets/admin-credentials` and `secrets/install-done`, then rerun `install.sh` as in item 2: it creates a new user with a new passphrase and a new TOTP.
 4. The one-shot prints its refusals as `error: <text>`, each Zitadel reply cut to 200 characters with the omitted-byte count and non-printable bytes replaced by `?`; the passphrase, the TOTP secret and the backup-free file never appear in them.
 
 `docker compose run --rm -T --no-deps zitadeladmin /bin/sh /etc/ostyr-zitadel-init/admin.sh policies </dev/null` prints the tenant organisation's lockout (`lockout 0/0`: a non-zero lockout would lock the login decoy and reopen the account-existence oracle) and password complexity policy.

@@ -24,6 +24,12 @@ readonly FORWARD_SECONDS=220
 readonly DHCP_SECONDS=150
 readonly REBOOT_SECONDS=300
 readonly USER_SECONDS=270
+readonly HELD_SERVER_SECONDS=15
+readonly HELD_WS_SECONDS=20
+readonly HELD_ISOLATE_AFTER=60
+readonly HELD_SECONDS=150
+readonly HELD_CLIENT_SECONDS=190
+readonly HELD_TAIL_SECONDS=40
 ssh_options=(-i "$key" -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 
 ps_on() {
@@ -54,8 +60,13 @@ ws_phase() {
 }
 
 collect() {
-    ps_on "$ws_user" "$ws_address" "Get-ChildItem C:\\proof\\log-*.txt | ForEach-Object { '== ' + \$_.Name; Get-Content \$_.FullName }; '== sink'; Get-Content C:\\proof\\sink.txt -ErrorAction SilentlyContinue"
+    ps_on "$ws_user" "$ws_address" "Get-ChildItem C:\\proof\\log-*.txt | ForEach-Object { '== ' + \$_.Name; Get-Content \$_.FullName }; '== sink'; Get-Content C:\\proof\\sink.txt -ErrorAction SilentlyContinue; exit 0"
     ps_on "$dc_user" "$dc_address" "Get-ChildItem C:\\proof\\dc-probe-*.txt | ForEach-Object { '== ' + \$_.Name; Get-Content \$_.FullName }"
+}
+
+collect_held() {
+    ps_on "$ws_user" "$ws_address" "Get-Content C:\\proof\\log-held.txt, C:\\proof\\log-held-rx.txt | Sort-Object"
+    ps_on "$dc_user" "$dc_address" "Get-Content C:\\proof\\dc-clients-held.txt, C:\\proof\\dc-tx-held.txt | Sort-Object"
 }
 
 case "$phase" in
@@ -114,6 +125,25 @@ user)
     ws_phase user
     pause_seconds "$USER_SECONDS"
     collect
+    ;;
+held)
+    watchdog
+    second="${dc_address%.*}.200"
+    scp "${ssh_options[@]}" "$here/dc-srv.ps1" "$here/dc-clients.ps1" "$dc_user@$dc_address:C:/proof/"
+    scp "${ssh_options[@]}" "$here/ws-held.ps1" "$ws_user@$ws_address:C:/proof/"
+    for pair in "$ws_user $ws_address ws-held" "$dc_user $dc_address dc-srv" "$dc_user $dc_address dc-clients"; do
+        read -r who where script <<<"$pair"
+        ps_on "$who" "$where" "Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { \$_.CommandLine -match '$script.ps1' } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force }; exit 0"
+    done
+    ps_on "$ws_user" "$ws_address" "Remove-Item C:\\proof\\log-held*.txt -ErrorAction SilentlyContinue; exit 0"
+    ps_on "$dc_user" "$dc_address" "Remove-Item C:\\proof\\dc-clients-*.txt, C:\\proof\\dc-tx-*.txt -ErrorAction SilentlyContinue; exit 0"
+    run_as_system "$dc_user" "$dc_address" ostyr-held-srv "-File C:\\proof\\dc-srv.ps1"
+    pause_seconds "$HELD_SERVER_SECONDS"
+    run_as_system "$ws_user" "$ws_address" ostyr-held-ws "-File C:\\proof\\ws-held.ps1 -Dc $dc_address -Dc6 fd00:954::1 -IsolateAfter $HELD_ISOLATE_AFTER -Seconds $HELD_SECONDS"
+    pause_seconds "$HELD_WS_SECONDS"
+    run_as_system "$dc_user" "$dc_address" ostyr-held-clients "-File C:\\proof\\dc-clients.ps1 -Ws $ws_address -Ws6 fd00:954::2 -Second $second -Dc $dc_address -Dc6 fd00:954::1 -Seconds $HELD_CLIENT_SECONDS -Tag held"
+    pause_seconds "$((HELD_ISOLATE_AFTER + HELD_SECONDS + HELD_TAIL_SECONDS))"
+    collect_held
     ;;
 logs)
     collect

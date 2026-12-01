@@ -183,6 +183,7 @@ load_settings() {
 find_admin() {
     must POST /v2/users '' "$(jq -n --arg user "$ADMIN_USER" --arg org "$ORG_ID" '{queries:[{userNameQuery:{userName:$user,method:"TEXT_QUERY_METHOD_EQUALS"}},{organizationIdQuery:{organizationId:$org}}]}')"
     ADMIN_ID="$(jq -r '.result[0].userId // empty' "$WORK/response")"
+    [ -z "$ADMIN_ID" ] || printf '%s' "$ADMIN_ID" | grep -Eq "$ID_PATTERN" || fail 'zitadel returned a user id of an unexpected form'
 }
 
 check_policies() {
@@ -215,6 +216,7 @@ create_admin() {
         email:{email:($user + "@admin.invalid"),isVerified:true},password:{password:$password,changeRequired:false}}')"
     rm -f "$WORK/password"
     ADMIN_ID="$(jq -r .userId "$WORK/response")"
+    printf '%s' "$ADMIN_ID" | grep -Eq "$ID_PATTERN" || fail 'zitadel returned a user id of an unexpected form'
     must POST "/management/v1/users/$ADMIN_ID/grants" "$ORG_ID" "$(jq -n --arg project "$PROJECT_ID" --arg role "$ADMIN_ROLE" '{projectId:$project,roleKeys:[$role]}')"
     must POST "/v2/users/$ADMIN_ID/totp" '' '{}'
     secret="$(jq -r .secret "$WORK/response")"

@@ -7,16 +7,19 @@ use sys_windows::isolation_types::{
 };
 
 
+const TRANSPORT: [Layer; 2] = [Layer::InboundTransportV4, Layer::InboundTransportV6];
+
+
 const CHANNEL_PORT: u16 = 8443;
 
 
 const RELAY_PORT: u16 = 443;
 
 
-const FIXED_FILTERS: usize = 22;
+const FIXED_FILTERS: usize = 34;
 
 
-const PER_ENDPOINT_FILTERS: usize = 1;
+const PER_ENDPOINT_FILTERS: usize = 2;
 
 
 const DOCUMENTATION_V4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -34,13 +37,13 @@ const SCOPE: u32 = 3;
 const MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 1);
 
 
-const BLOCK_FILTERS: usize = 6;
+const BLOCK_FILTERS: usize = 8;
 
 
-const LOOPBACK_FILTERS: usize = 4;
+const LOOPBACK_FILTERS: usize = 6;
 
 
-const DHCP_FILTERS: usize = 4;
+const DHCP_FILTERS: usize = 6;
 
 
 const PAIR: usize = 2;
@@ -56,6 +59,12 @@ const CONNECT_LAYER_KEY: u128 = 0xc38d_57d1_05a7_4c33_904f_7fbc_eee6_0e82;
 
 
 const FORWARD_V6_LAYER_KEY: u128 = 0x7b96_4818_19c7_493a_b71f_832c_3684_d28c;
+
+
+const TRANSPORT_V4_LAYER_KEY: u128 = 0x5926_dfc8_e3cf_4426_a283_dc39_3f5d_0f9d;
+
+
+const TRANSPORT_V6_LAYER_KEY: u128 = 0x634a_869f_fc23_4b90_b0c1_bf62_0a36_ae6f;
 
 
 const TOO_MANY: usize = 6;
@@ -255,11 +264,15 @@ fn layer_keys_round_trip_and_an_unknown_layer_keeps_its_own() -> TestResult {
         Layer::RecvAcceptV6,
         Layer::ForwardV4,
         Layer::ForwardV6,
+        Layer::InboundTransportV4,
+        Layer::InboundTransportV6,
         Layer::Other(SCOPE.into()),
     ];
     layers.iter().for_each(|layer| assert_eq!(layer_from_key(layer_key(*layer)), *layer));
     assert_eq!(layer_key(Layer::ConnectV4), CONNECT_LAYER_KEY);
     assert_eq!(layer_key(Layer::ForwardV6), FORWARD_V6_LAYER_KEY);
+    assert_eq!(layer_key(Layer::InboundTransportV4), TRANSPORT_V4_LAYER_KEY);
+    assert_eq!(layer_key(Layer::InboundTransportV6), TRANSPORT_V6_LAYER_KEY);
     Ok(())
 }
 
@@ -441,7 +454,7 @@ fn forwarded_traffic_is_blocked_with_no_permit() -> TestResult {
 
 
 #[test]
-fn loopback_is_permitted_by_the_flags_condition_on_the_four_layers() -> TestResult {
+fn loopback_is_permitted_by_the_flags_condition_on_the_six_layers() -> TestResult {
     let filters = rendered(&one_v4())?;
     let loopback = Condition {
         field: Field::Flags,
@@ -510,8 +523,10 @@ fn an_ipv6_endpoint_is_a_sixteen_byte_array_on_the_v6_layers() -> TestResult {
         .iter()
         .filter(|spec| has_condition(spec, Field::RemoteAddress, &address))
         .collect::<Vec<_>>();
-    assert_eq!(found.len(), 1);
-    assert_eq!(found.first().map(|spec| spec.layer), Some(Layer::ConnectV6));
+    assert_eq!(found.len(), PER_ENDPOINT_FILTERS);
+    let mut layers: Vec<Layer> = found.iter().map(|spec| spec.layer).collect();
+    layers.sort();
+    assert_eq!(layers, vec![Layer::ConnectV6, Layer::InboundTransportV6]);
     Ok(())
 }
 
@@ -587,7 +602,9 @@ fn dhcp_is_permitted_for_the_dhcp_service_at_both_layers_of_both_families() -> T
     let descriptor = ConditionValue::Descriptor(dhcp_descriptor());
     let found: Vec<&FilterSpec> = filters.iter().filter(|spec| has_condition(spec, Field::Protocol, &udp)).collect();
     assert_eq!(found.len(), DHCP_FILTERS);
-    found.iter().for_each(|spec| assert!(has_condition(spec, Field::AleUserId, &descriptor)));
+    found
+        .iter()
+        .for_each(|spec| assert_eq!(has_condition(spec, Field::AleUserId, &descriptor), !TRANSPORT.contains(&spec.layer)));
     let pair = |layer: Layer, client: u16, server: u16| {
         found.iter().any(|spec| {
             spec.layer == layer
@@ -599,6 +616,8 @@ fn dhcp_is_permitted_for_the_dhcp_service_at_both_layers_of_both_families() -> T
     assert!(pair(Layer::RecvAcceptV4, DHCPV4_CLIENT_PORT, DHCPV4_SERVER_PORT));
     assert!(pair(Layer::ConnectV6, DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT));
     assert!(pair(Layer::RecvAcceptV6, DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT));
+    assert!(pair(Layer::InboundTransportV4, DHCPV4_CLIENT_PORT, DHCPV4_SERVER_PORT));
+    assert!(pair(Layer::InboundTransportV6, DHCPV6_CLIENT_PORT, DHCPV6_SERVER_PORT));
     Ok(())
 }
 

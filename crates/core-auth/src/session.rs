@@ -1,5 +1,5 @@
 use crate::error::AuthError;
-use crate::model::{Account, Session};
+use crate::model::{Account, IdpBinding, Session};
 use crate::oidc::EXTERNAL_PASSWORD_HASH;
 use crate::random::random_array;
 use crate::service::OIDC_PREFIX;
@@ -14,6 +14,10 @@ pub const SESSION_IDLE_SECONDS: i64 = 900;
 
 
 pub const SESSION_ABSOLUTE_SECONDS: i64 = 28_800;
+
+
+/// How old the last Zitadel check of a bound session may be before the next request checks again.
+pub const IDP_CHECK_INTERVAL_SECONDS: i64 = 60;
 
 
 pub const TOKEN_BYTES: usize = 32;
@@ -37,9 +41,25 @@ pub fn create_session(sessions: &mut SessionMap, user: &str, now: OffsetDateTime
             user: user.to_owned(),
             created_at: now,
             last_seen: now,
+            idp: None,
         },
     );
     Ok(SecretString::from(token))
+}
+
+
+/// Attaches the Zitadel binding to the session of `token`; called under the lock that minted it.
+pub fn bind_idp(sessions: &mut SessionMap, token: &str, binding: IdpBinding) {
+    sessions
+        .get_mut(&hash_token(token))
+        .into_iter()
+        .for_each(|session| session.idp = Some(binding.clone()));
+}
+
+
+/// The Zitadel binding of the session of `token`, if it has one.
+pub fn session_binding(sessions: &SessionMap, token: &str) -> Option<IdpBinding> {
+    sessions.get(&hash_token(token)).and_then(|session| session.idp.clone())
 }
 
 

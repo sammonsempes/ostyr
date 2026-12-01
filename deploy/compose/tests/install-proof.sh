@@ -40,8 +40,12 @@ status="$(curl -q --noproxy '*' --silent --output /dev/null --write-out '%{http_
     --data-urlencode "csrf=$csrf" --data-urlencode username=admin --data-urlencode "password@$scratch/password" --data-urlencode "totp_code@$scratch/totp_code" "$BASE/login")"
 printf 'login_status %s\n' "$status"
 printf 'alerts_status %s\n' "$(curl -q --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --cacert "$CA_FILE" --cookie "$jar" "$BASE/alerts")"
-printf 'wrong_password_status %s\n' "$(curl -q --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --cacert "$CA_FILE" --cookie "$jar" \
-    --data-urlencode "csrf=$csrf" --data-urlencode username=admin --data-urlencode "password@$scratch/wrong_password" --data-urlencode "totp_code@$scratch/totp_code" "$BASE/login")"
+wrong_jar="$scratch/wrong_jar"
+wrong_page="$(curl -q --noproxy '*' --silent --fail --cacert "$CA_FILE" --cookie-jar "$wrong_jar" "$BASE/login")"
+wrong_csrf="$(printf '%s' "$wrong_page" | sed -n 's/.*name="csrf" value="\([^"]*\)".*/\1/p')"
+[ -n "$wrong_csrf" ] || { echo "install-proof: no CSRF token on the second login page" >&2; exit 1; }
+printf 'wrong_password_status %s\n' "$(curl -q --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --cacert "$CA_FILE" --cookie "$wrong_jar" --cookie-jar "$wrong_jar" \
+    --data-urlencode "csrf=$wrong_csrf" --data-urlencode username=admin --data-urlencode "password@$scratch/wrong_password" --data-urlencode "totp_code@$scratch/totp_code" "$BASE/login")"
 mapfile -t containers < <(docker ps -aq)
 inspect="$(docker inspect "${containers[@]}")"
 printf 'passphrase_in_inspect %s\n' "$(grep -cF -f "$scratch/password_pattern" <<<"$inspect" || true)"
