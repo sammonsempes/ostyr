@@ -20,7 +20,7 @@ tempfile = "3"
 thiserror = "2"
 tracing = "0.1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
-unicode-general-category = "1"
+visible-text = { version = "0.0.0", path = "../visible-text" }
 url = "2"
 zeroize = "1"
 vuln-match = { version = "0.0.0", path = "../vuln-match" }
@@ -32,6 +32,7 @@ rustix = { version = "1", features = ["process", "fs"] }
 walkdir = "2"
 
 [dev-dependencies]
+unicode-general-category = "1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
 

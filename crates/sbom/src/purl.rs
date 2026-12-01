@@ -1,10 +1,10 @@
 //! Package URL to diff key and vuln-match ecosystem.
 
-use crate::limits::{DISTRO_QUALIFIER, HOSTILE_CATEGORIES, IGNORABLE_RANGES, NO_NAMESPACE, UPSTREAM_QUALIFIER};
+use crate::limits::{DISTRO_QUALIFIER, NO_NAMESPACE, UPSTREAM_QUALIFIER};
 use crate::model::{Classified, Outcome};
 use packageurl::PackageUrl;
 use std::str::FromStr;
-use unicode_general_category::get_general_category;
+use visible_text::is_invisible;
 use vuln_match::model::Package;
 
 
@@ -42,10 +42,7 @@ pub fn classify(purl: Option<&str>, name: &str, version: Option<&str>) -> Classi
 
 /// A character of a hostile Unicode category or a default-ignorable one: never kept in a component.
 pub fn text_is_hostile(text: &str) -> bool {
-    text.chars().any(|character| {
-        HOSTILE_CATEGORIES.contains(&get_general_category(character))
-            || IGNORABLE_RANGES.iter().any(|(first, last)| (*first..=*last).contains(&character))
-    })
+    text.chars().any(is_invisible)
 }
 
 
