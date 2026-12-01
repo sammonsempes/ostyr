@@ -1,16 +1,20 @@
 //! Retro-match of IP indicators against stored events: one tenant, one window, match groups and a run summary; nothing is written.
 
+use crate::canon::{canonicalise, detect_type};
 use crate::config::{validate_clickhouse, ClickhouseConfig};
 use crate::error::EntryError;
 use crate::limits::{
-    MAX_RETRO_BYTES, MAX_RETRO_MATCHES, MAX_RETRO_ROWS_TO_GROUP, MAX_RETRO_ROWS_TO_READ, MAX_RETRO_SCALAR_BYTES, MAX_RETRO_SECONDS, RETRO_HOST_CHARS,
+    HEX_CHARS_PER_BYTE, MAX_RETRO_BYTES, MAX_RETRO_MATCHES, MAX_RETRO_ROWS_TO_GROUP, MAX_RETRO_ROWS_TO_READ, MAX_RETRO_SCALAR_BYTES,
+    MAX_RETRO_SECONDS, MAX_RETRO_URL_BYTES, MAX_RETRO_VALUES, MAX_RETRO_VALUE_BYTES, RETRO_HOST_CHARS,
 };
 use crate::lines::numbered_lines;
 use crate::load::{agent_for, LoadError};
+use crate::model::IocType;
 use crate::store::{ioc_table, qualified, quote_identifier, StoreError};
 use crate::types::{ElapsedFn, RefusalFn, RetroSendFn};
 use alerts::entity::MAX_ENTITY_SOURCE_CHARS;
 use core_pg::password::read_password;
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 use siem_ingest::clickhouse::{classify_reply, classify_transport, exception_code, KEY_HEADER, USER_HEADER};
 use siem_ingest::error::InsertClass;
@@ -22,7 +26,7 @@ use thiserror::Error;
 use time::macros::format_description;
 use time::{Date, OffsetDateTime};
 use tracing::{info, warn};
-use ureq::http::StatusCode;
+use ureq::http::{StatusCode, Uri};
 use ureq::Agent;
 
 
@@ -40,6 +44,15 @@ pub const BAD_ARGUMENTS_CODE: u32 = 36;
 
 
 pub const SCALAR_RESULT_ROWS: u64 = 1;
+
+
+pub const VALUES_PARAM: &str = "values_hex";
+
+
+pub const ORDER_SCHEDULED: &str = "`foreign` DESC, `first_time`, `indicator`, `matched_ip`, `direction`, `host`";
+
+
+pub const ORDER_FOR_VALUES: &str = "`foreign` DESC, `indicator`, `first_time`, `matched_ip`, `direction`, `host`";
 
 
 pub const WINDOW_FILTER: &str =
@@ -91,6 +104,14 @@ pub enum RetroError {
     MalformedReply,
     #[error("reader_profile_changed: {0} setting(s) outside the allowed list")]
     ReaderProfileChanged(usize),
+    #[error("no_values")]
+    NoValues,
+    #[error("more than {0} values")]
+    TooManyValues(usize),
+    #[error("a value is not lowercase hex of at most {0} bytes")]
+    ValueHex(usize),
+    #[error("the request URL is invalid or longer than the cap")]
+    UrlTooLong,
 }
 
 
@@ -265,6 +286,109 @@ pub fn not_an_ip_count(column: &str) -> String {
 
 
 pub fn statements(settings: &RetroSettings) -> Result<Statements, StoreError> {
+    statements_with(settings, "", ORDER_SCHEDULED)
+}
+
+
+/// Why one value of a list was refused: a fixed category, never the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValueRefusal {
+    Grammar,
+    NotIp,
+    Canonical,
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefusedValue {
+    pub index: usize,
+    pub reason: ValueRefusal,
+}
+
+
+/// The accepted values as lowercase hex of their canonical bytes, and the values refused alone.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PreparedValues {
+    pub hex: Vec<String>,
+    pub refused: Vec<RefusedValue>,
+}
+
+
+pub fn value_grammar(value: &str) -> bool {
+    (1..=MAX_RETRO_VALUE_BYTES).contains(&value.len()) && value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f' | b'.' | b':' | b'/'))
+}
+
+
+pub fn hex_of(text: &str) -> String {
+    text.bytes().map(|byte| format!("{byte:02x}")).collect()
+}
+
+
+/// The canonical text of one IP or CIDR value, or the reason it is refused.
+pub fn canonical_ip_value(value: &str) -> Result<String, ValueRefusal> {
+    if value_grammar(value) {
+        let declared = detect_type(value);
+        if matches!(declared, IocType::Ipv4 | IocType::Ipv6 | IocType::Cidr) {
+            canonicalise(declared, value)
+                .map(|canonical| canonical.value)
+                .map_err(|_| ValueRefusal::Canonical)
+        } else {
+            Err(ValueRefusal::NotIp)
+        }
+    } else {
+        Err(ValueRefusal::Grammar)
+    }
+}
+
+
+/// More than `MAX_RETRO_VALUES` values is an error before any value is read; a bad value is refused alone.
+pub fn prepare_values(values: &[String]) -> Result<PreparedValues, RetroError> {
+    if values.len() > MAX_RETRO_VALUES {
+        Err(RetroError::TooManyValues(MAX_RETRO_VALUES))
+    } else {
+        Ok(values.iter().enumerate().fold(PreparedValues::default(), |mut prepared, (index, value)| {
+            match canonical_ip_value(value) {
+                Ok(canonical) => prepared.hex.push(hex_of(&canonical)),
+                Err(reason) => prepared.refused.push(RefusedValue { index, reason }),
+            }
+            prepared
+        }))
+    }
+}
+
+
+pub fn hex_item_valid(item: &str) -> bool {
+    let maximum = MAX_RETRO_VALUE_BYTES * HEX_CHARS_PER_BYTE;
+    (1..=maximum).contains(&item.len())
+        && item.len().is_multiple_of(HEX_CHARS_PER_BYTE)
+        && item.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+
+/// The `param_` array text of `Array(String)`: only `[0-9a-f]` inside quotes, so nothing is escaped.
+pub fn values_array(values_hex: &[String]) -> String {
+    let items: Vec<String> = values_hex.iter().map(|item| format!("'{item}'")).collect();
+    format!("[{}]", items.join(","))
+}
+
+
+/// The scheduled statements restricted to the given values (hex of the canonical bytes), ordered so a truncated run's prefix is complete.
+pub fn statements_for(settings: &RetroSettings, values_hex: &[String]) -> Result<Statements, RetroError> {
+    if values_hex.is_empty() {
+        Err(RetroError::NoValues)
+    } else if values_hex.len() > MAX_RETRO_VALUES {
+        Err(RetroError::TooManyValues(MAX_RETRO_VALUES))
+    } else if !values_hex.iter().all(|item| hex_item_valid(item)) {
+        Err(RetroError::ValueHex(MAX_RETRO_VALUE_BYTES))
+    } else {
+        let dictionary = format!("{}.{}", settings.reader.database, settings.reader.dictionary);
+        let filter = format!(" AND has(arrayMap(x -> unhex(x), {{{VALUES_PARAM}:Array(String)}}), dictGet('{dictionary}', 'indicator', `key`))");
+        Ok(statements_with(settings, &filter, ORDER_FOR_VALUES)?)
+    }
+}
+
+
+pub fn statements_with(settings: &RetroSettings, values_filter: &str, order: &str) -> Result<Statements, StoreError> {
     let reader = &settings.reader;
     let events = qualified(&settings.events_database, &settings.events_table)?;
     let source = ioc_table(&reader.database, &reader.table)?;
@@ -291,9 +415,9 @@ pub fn statements(settings: &RetroSettings) -> Result<Statements, StoreError> {
              min({entity}) AS `entity_source`, toUInt8(min({entity}) != max({entity})) AS `entity_mixed`, \
              toString(toDate(`ts`, 'UTC')) AS `event_day`, toUInt8(dictGet('{dictionary}', 'tenant', `key`) != {{tenant:String}}) AS `foreign`, \
              toUInt32(count()) AS `matches`, toUInt32(toUnixTimestamp(min(`ts`))) AS `first_time`, toUInt32(toUnixTimestamp(max(`ts`))) AS `last_time` \
-             FROM ({} UNION ALL {}) WHERE dictHas('{dictionary}', `key`) \
+             FROM ({} UNION ALL {}) WHERE dictHas('{dictionary}', `key`){values_filter} \
              GROUP BY `indicator`, `feed`, `tlp`, `matched_ip`, `direction`, `host`, `host_was_cut`, `event_day`, `foreign` \
-             ORDER BY `foreign` DESC, `first_time`, `indicator`, `matched_ip`, `direction`, `host` LIMIT {{limit:UInt64}}{match_pins} FORMAT JSONEachRow",
+             ORDER BY {order} LIMIT {{limit:UInt64}}{match_pins} FORMAT JSONEachRow",
             direction_select(&events, "source", "source.ip"),
             direction_select(&events, "destination", "destination.ip")
         ),
@@ -364,8 +488,7 @@ pub fn fetch_with(
             settings: server_settings(),
             params,
             remaining,
-        })
-        .map_err(RetroError::Refused)?;
+        })?;
         refuse(reply.status, reply.code).map_or(Ok(reply), Err)
     }
 }
@@ -515,8 +638,39 @@ pub fn retro_run(
     send: &RetroSendFn,
 ) -> Result<RetroRun, RetroError> {
     validate_retro(settings)?;
-    let (first, last) = window_epochs(start, end)?;
     let text = statements(settings)?;
+    run_statements(settings, &text, Vec::new(), (start, end), previous_end, elapsed, send)
+}
+
+
+/// The same run restricted to the values (hex, see `statements_for`); the array travels as the `values_hex` `param_` of the match query only.
+pub fn retro_run_for(
+    settings: &RetroSettings,
+    values_hex: &[String],
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+    previous_end: Option<OffsetDateTime>,
+    elapsed: &ElapsedFn,
+    send: &RetroSendFn,
+) -> Result<RetroRun, RetroError> {
+    validate_retro(settings)?;
+    let text = statements_for(settings, values_hex)?;
+    let extra = vec![(VALUES_PARAM, values_array(values_hex))];
+    run_statements(settings, &text, extra, (start, end), previous_end, elapsed, send)
+}
+
+
+pub fn run_statements(
+    settings: &RetroSettings,
+    text: &Statements,
+    extra: Vec<(&'static str, String)>,
+    window: (OffsetDateTime, OffsetDateTime),
+    previous_end: Option<OffsetDateTime>,
+    elapsed: &ElapsedFn,
+    send: &RetroSendFn,
+) -> Result<RetroRun, RetroError> {
+    let (start, end) = window;
+    let (first, last) = window_epochs(start, end)?;
     let tenant = settings.reader.tenant.as_str();
     let tenant_param = || ("tenant", tenant.to_owned());
     let window_params = || vec![tenant_param(), ("start", first.to_string()), ("end", last.to_string())];
@@ -529,6 +683,7 @@ pub fn retro_run(
         let limit = settings.max_matches + 1;
         let mut match_params = window_params();
         match_params.push(("limit", limit.to_string()));
+        match_params.extend(extra);
         let collected = fetch(send, settings, elapsed, &text.matches, match_params).and_then(|reply| read_groups(reply, tenant, limit))?;
         let truncated = collected.groups.len() > settings.max_matches;
         let mut groups = collected.groups;
@@ -550,14 +705,45 @@ pub fn retro_run(
 }
 
 
+/// Everything but the RFC 3986 unreserved characters is percent-encoded, so no `&`, `=`, `,`, `[` or quote survives in a pair.
+pub const QUERY_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+
+
+/// Every pair as `name=value`, names and values percent-encoded, joined onto the base URL with `?`.
+pub fn url_text(base: &str, request: &RetroRequest) -> String {
+    let encode = |text: &str| utf8_percent_encode(text, QUERY_ENCODE_SET).to_string();
+    let settings = request.settings.iter().map(|(name, value)| format!("{}={}", encode(name), encode(value)));
+    let params = request
+        .params
+        .iter()
+        .map(|(name, value)| format!("{}={}", encode(&format!("{PARAM_PREFIX}{name}")), encode(value)));
+    let pairs: Vec<String> = settings.chain(params).collect();
+    if pairs.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}?{}", pairs.join("&"))
+    }
+}
+
+
+/// The whole URL text is checked against `max` and parsed here, so the checked text is the URI sent and ureq never rebuilds it (its rebuild unwraps).
+pub fn request_uri(base: &str, request: &RetroRequest, max: usize) -> Result<Uri, RetroError> {
+    let text = url_text(base, request);
+    if text.len() > max {
+        Err(RetroError::UrlTooLong)
+    } else {
+        Uri::try_from(text).map_err(|_| RetroError::UrlTooLong)
+    }
+}
+
+
 /// The real sender: one POST, the statement as body, no redirect, the server's text never read.
-pub fn send_request(agent: &Agent, config: &ClickhouseConfig, password: &str, request: &RetroRequest) -> Result<RetroReply, InsertClass> {
-    let base = agent.post(&config.url).header(USER_HEADER, &config.user).header(KEY_HEADER, password);
-    let with_settings = request.settings.iter().fold(base, |builder, (name, value)| builder.query(*name, value));
-    let with_params = request.params.iter().fold(with_settings, |builder, (name, value)| {
-        builder.query(format!("{PARAM_PREFIX}{name}"), value)
-    });
-    with_params
+pub fn send_request(agent: &Agent, config: &ClickhouseConfig, password: &str, request: &RetroRequest) -> Result<RetroReply, RetroError> {
+    let uri = request_uri(&config.url, request, MAX_RETRO_URL_BYTES)?;
+    agent
+        .post(uri)
+        .header(USER_HEADER, &config.user)
+        .header(KEY_HEADER, password)
         .config()
         .timeout_global(Some(request.remaining))
         .http_status_as_error(false)
@@ -568,7 +754,7 @@ pub fn send_request(agent: &Agent, config: &ClickhouseConfig, password: &str, re
             code: exception_code(response.headers()),
             body: Box::new(response.into_body().into_reader()),
         })
-        .map_err(|error| classify_transport(&error))
+        .map_err(|error| RetroError::Refused(classify_transport(&error)))
 }
 
 
@@ -580,13 +766,40 @@ pub fn run_retro(
     previous_end: Option<OffsetDateTime>,
     elapsed: &ElapsedFn,
 ) -> Result<RetroRun, RetroError> {
+    run_retro_in(settings, None, start, end, previous_end, elapsed)
+}
+
+
+/// `run_retro` restricted to the values (hex of the canonical bytes, see `prepare_values`).
+pub fn run_retro_for(
+    settings: &RetroSettings,
+    values_hex: &[String],
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+    previous_end: Option<OffsetDateTime>,
+    elapsed: &ElapsedFn,
+) -> Result<RetroRun, RetroError> {
+    run_retro_in(settings, Some(values_hex), start, end, previous_end, elapsed)
+}
+
+
+pub fn run_retro_in(
+    settings: &RetroSettings,
+    values_hex: Option<&[String]>,
+    start: OffsetDateTime,
+    end: OffsetDateTime,
+    previous_end: Option<OffsetDateTime>,
+    elapsed: &ElapsedFn,
+) -> Result<RetroRun, RetroError> {
     validate_retro(settings)?;
     let password = read_password(&settings.reader.password_file).map_err(LoadError::Password)?;
     let key = std::str::from_utf8(&password).map_err(LoadError::PasswordEncoding)?;
     let agent = agent_for(&settings.reader)?;
-    let result = retro_run(settings, start, end, previous_end, elapsed, &|request| {
-        send_request(&agent, &settings.reader, key, request)
-    });
+    let send = |request: &RetroRequest| send_request(&agent, &settings.reader, key, request);
+    let result = values_hex.map_or_else(
+        || retro_run(settings, start, end, previous_end, elapsed, &send),
+        |values| retro_run_for(settings, values, start, end, previous_end, elapsed, &send),
+    );
     if result.is_err() {
         warn!("retro match failed");
     }

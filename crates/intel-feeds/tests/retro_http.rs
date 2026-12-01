@@ -7,7 +7,7 @@ mod types;
 use guard::accept_guarded;
 use intel_feeds::config::ClickhouseConfig;
 use intel_feeds::load::LoadError;
-use intel_feeds::retro::{run_retro, RetroError, RetroSettings};
+use intel_feeds::retro::{run_retro, run_retro_for, RetroError, RetroSettings};
 use siem_ingest::error::InsertClass;
 use socket2::{Domain, Socket, Type};
 use std::fs;
@@ -246,6 +246,34 @@ fn a_run_goes_through_the_real_sender_with_the_statement_in_the_body() -> TestRe
     assert!(third.to_lowercase().contains("x-clickhouse-user: retro_reader"));
     assert!(third.contains("SELECT dictGet('ostyr.ioc_trie', 'indicator'"));
     assert!(!third.contains("tenant-a'"));
+    Ok(())
+}
+
+
+#[test]
+fn a_run_for_values_sends_the_hex_array_as_a_param_of_the_match_query() -> TestResult {
+    let rig = rig()?;
+    let server = serve(
+        rig.listener.try_clone()?,
+        vec![
+            reply_text("200 OK", "", &clean_reply()),
+            reply_text("200 OK", "", "0\n"),
+            reply_text("200 OK", "", "0\n"),
+            reply_text("200 OK", "", &format!("{ROW}\n")),
+        ],
+    );
+    let values = vec!["312e322e332e34".to_owned()];
+    let outcome = run_retro_for(&rig.settings, &values, START, END, None, &|| Duration::ZERO)?;
+    let seen = joined(server)?;
+    assert_eq!(outcome.groups.len(), 1);
+    let third = seen.get(THIRD).ok_or("no third request")?;
+    assert!(third.contains("&param_values_hex=%5B%27312e322e332e34%27%5D HTTP/1.1"));
+    assert!(third.contains("has(arrayMap(x -> unhex(x), {values_hex:Array(String)})"));
+    assert!(!seen.first().ok_or("no first request")?.contains("values_hex"));
+    let failed = run_retro_for(&rig.settings, &[], START, END, None, &|| Duration::ZERO)
+        .err()
+        .ok_or("the run succeeded")?;
+    assert!(matches!(failed, RetroError::NoValues));
     Ok(())
 }
 

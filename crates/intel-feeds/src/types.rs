@@ -13,7 +13,6 @@ use alerts::model::Alert;
 use core_pg::scope::TenantScope;
 use serde_json::value::RawValue;
 use serde_json::Value;
-use siem_ingest::error::InsertClass;
 use std::collections::BTreeMap;
 use std::io::{self, BufRead};
 use std::path::Path;
@@ -58,7 +57,7 @@ pub type LoadFn<'a> = dyn Fn(&ClickhouseConfig, &[Ioc], &[FeedConfig], OffsetDat
 pub type StoredFn<'a> = dyn Fn(&ClickhouseConfig, OffsetDateTime) -> Result<Stored, ReadError> + 'a;
 
 
-pub type RetroSendFn<'a> = dyn Fn(&RetroRequest) -> Result<RetroReply, InsertClass> + 'a;
+pub type RetroSendFn<'a> = dyn Fn(&RetroRequest) -> Result<RetroReply, RetroError> + 'a;
 
 
 pub type ElapsedFn<'a> = dyn Fn() -> Duration + 'a;
