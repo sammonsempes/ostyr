@@ -19,8 +19,8 @@ readonly RBAC_SOURCE="${STATIC_TEST_RBAC_SOURCE:-$COMPOSE_DIR/../../crates/core-
 readonly MAPPING_SOURCE="${STATIC_TEST_MAPPING_SOURCE:-$COMPOSE_DIR/../../crates/sigma-sql/mappings/ecs.yaml}"
 readonly CONFIG_DIR="${STATIC_TEST_CONFIG_DIR:-$COMPOSE_DIR/config}"
 readonly PROJECT_DIR="${STATIC_TEST_PROJECT_DIR:-$COMPOSE_DIR}"
-readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token ${STATIC_TEST_EXTRA_KEYS:-}"
-readonly FLOW_KEYS="cap_drop cap_add security_opt secrets command test"
+readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token ${STATIC_TEST_EXTRA_KEYS:-}"
+readonly FLOW_KEYS="cap_drop cap_add security_opt secrets command test profiles"
 readonly BLOCK_KEYS="ports volumes services networks sysctls"
 failures=0
 
@@ -36,12 +36,31 @@ expect() {
 }
 
 proof_keeps_secrets_off_argv() {
-    local allowed='(printf '"'"'[^'"'"']*'"'"' "\$(passphrase|secret|code)" >"\$scratch/[a-z_]+"|code="\$\(printf '"'"'totp %s\\n'"'"' "\$secret" \| docker compose run --rm -T --no-deps platform /usr/local/bin/ostyr-auth "\$\{STORE_ARGS\[@\]\}"\)"|\[ -n "\$(passphrase|code)" \]( && \[ -n "\$secret" \])? \|\| \{ echo "install-proof: [^"$]*" >&2; exit 1; \})$'
+    local allowed='(printf '"'"'[^'"'"']*'"'"' "\$(passphrase|secret|code)" >"\$scratch/[a-z_]+"|\[ -n "\$(passphrase|code)" \]( && \[ -n "\$secret" \])? \|\| \{ echo "install-proof: [^"$]*" >&2; exit 1; \})$'
     local offending
     offending="$(LC_ALL=C grep -nE '\$\{?(passphrase|secret|code)([^A-Za-z0-9_]|$)' "$PROOF_FILE" | grep -vE "^[0-9]+:$allowed" || true)"
     [[ -z "$offending" ]] && grep -qF 'grep -cF -f' "$PROOF_FILE"
 }
 
+proof_wrong_attempt_is_fresh() {
+    grep -qF -- '--cookie-jar "$wrong_jar" "$BASE/login")"' "$PROOF_FILE" && grep -qF -- '--cookie "$wrong_jar" --cookie-jar "$wrong_jar"' "$PROOF_FILE" \
+        && grep -qF -- '--data-urlencode "csrf=$wrong_csrf"' "$PROOF_FILE" && ! grep -F 'wrong_password' "$PROOF_FILE" | grep -qF -e '"$jar"' -e '"csrf=$csrf"'
+}
+
+proof_asserts_leaks_and_policy() {
+    grep -qF -- "readonly EXPECTED_LOCKOUT='lockout 0/0'" "$PROOF_FILE" && grep -qF -- "readonly EXPECTED_COMPLEXITY='complexity 8 true true true true'" "$PROOF_FILE" \
+        && grep -qF -- '[ "$inspect_control" -gt 0 ] || {' "$PROOF_FILE" && grep -qF -- '[ "$passphrase_in_inspect" = 0 ] || {' "$PROOF_FILE" \
+        && grep -qF -- '[ "$secret_in_inspect" = 0 ] || {' "$PROOF_FILE" && grep -qF -- '[ "$log_files" -gt 0 ] || {' "$PROOF_FILE" \
+        && grep -qF -- '[ "$passphrase_in_logs" = 0 ] || {' "$PROOF_FILE" && grep -qF -- '[ "$secret_in_logs" = 0 ] || {' "$PROOF_FILE" \
+        && grep -qF -- 'grep -qxF "$EXPECTED_LOCKOUT" <<<"$policy" || {' "$PROOF_FILE" && grep -qF -- 'grep -qxF "$EXPECTED_COMPLEXITY" <<<"$policy" || {' "$PROOF_FILE"
+}
+
+proof_asserts_statuses() {
+    grep -qF -- 'readonly EXPECTED_LOGIN_STATUS=303' "$PROOF_FILE" && grep -qF -- 'readonly EXPECTED_ALERTS_STATUS=200' "$PROOF_FILE" \
+        && grep -qF -- 'readonly EXPECTED_WRONG_STATUS=401' "$PROOF_FILE" \
+        && grep -qF -- '[ "$status" = "$EXPECTED_LOGIN_STATUS" ] || {' "$PROOF_FILE" && grep -qF -- '[ "$alerts_status" = "$EXPECTED_ALERTS_STATUS" ] || {' "$PROOF_FILE" \
+        && grep -qF -- '[ "$wrong_status" = "$EXPECTED_WRONG_STATUS" ] || {' "$PROOF_FILE"
+}
 
 absent() {
     ! "$@"
@@ -229,7 +248,7 @@ zitadel_networks_are_isolated() {
             members+="$name "
         fi
     done
-    [[ "$members" == 'platform zitadel zitadelinit ' ]] || return 1
+    [[ "$members" == 'platform zitadel zitadeladmin zitadelinit ' ]] || return 1
     members=""
     for name in $(compose_service_names); do
         if service_networks "$name" | grep -qx '      zitadel_pg: {}'; then
@@ -240,7 +259,7 @@ zitadel_networks_are_isolated() {
         && [[ "$(service_networks platform)" == $'      default: {}\n      zitadel_net: {}' ]] && [[ "$(service_networks postgres)" == $'      default: {}\n      zitadel_pg: {}' ]] \
         && [[ "$(sed -n '/^  zitadel_net:$/,/^volumes:$/{/^volumes:$/!p}' "$COMPOSE_FILE")" == "$(printf '%s\n' '  zitadel_net:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.66.0/24' \
             '  zitadel_pg:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.67.0/24')" ]] \
-        && [[ "$(grep -c 'net.ipv4.ip_forward=0' "$COMPOSE_FILE")" -eq 8 ]] && [[ "$(named_service postgres | grep -c 'net.ipv4.ip_forward=0')" -eq 1 ]] \
+        && [[ "$(grep -c 'net.ipv4.ip_forward=0' "$COMPOSE_FILE")" -eq 9 ]] && [[ "$(named_service postgres | grep -c 'net.ipv4.ip_forward=0')" -eq 1 ]] \
         && [[ "$(named_service platform | grep -c 'net.ipv4.ip_forward=0')" -eq 1 ]]
 }
 
@@ -251,7 +270,7 @@ zitadel_key_directory_is_mounted_only_by_setup_and_init() {
             members+="$name "
         fi
     done
-    [[ "$members" == 'zitadelinit zitadelsetup ' ]] && [[ "$(grep -c 'zitadel-out' "$COMPOSE_FILE")" -eq 3 ]] \
+    [[ "$members" == 'zitadeladmin zitadelinit zitadelsetup ' ]] && [[ "$(grep -c 'zitadel-out' "$COMPOSE_FILE")" -eq 4 ]] \
         && [[ "$(named_service platform | grep -c 'zitadel_login_token')" -eq 1 ]] && [[ "$(grep -c 'zitadel_login_token' "$COMPOSE_FILE")" -eq 2 ]] \
         && [[ "$(grep -c 'secrets/zitadel-settings:/etc/ostyr-zitadel:ro' "$COMPOSE_FILE")" -eq 1 ]] \
         && [[ "$(service_items platform volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - ./secrets/zitadel-settings:/etc/ostyr-zitadel:ro'$'\n''      - state:/var/lib/ostyr' ]]
@@ -287,7 +306,7 @@ zitadel_provisioning_names_the_five_roles() {
 zitadelinit_script_keeps_secrets_out_of_argv() {
     local script="${STATIC_TEST_ZITADEL_INIT_FILE:-$CONFIG_DIR/zitadel-init.sh}"
     grep -qx 'set -eu' "$script" && grep -qxF 'chmod 0600 "$ADMIN_KEY"' "$script" && grep -qxF '    rm -f "$WORK/key.pem"' "$script" && grep -qxF 'readonly WORK=/tmp/work' "$script" \
-        && grep -qF -- '--header "@$WORK/headers"' "$script" && grep -qF -- '--data-binary "@$WORK/body"' "$script" && grep -qF 'trap '"'"'rm -rf "$WORK"; rm -f "$STAGED_SECRET" "$STAGED_OIDC" "$STAGED_LOGIN"'"'"' EXIT' "$script" \
+        && grep -qF -- '--header "@$WORK/headers"' "$script" && grep -qF -- '--data-binary "@$WORK/body"' "$script" && grep -qF 'trap '"'"'rm -rf "$WORK"; rm -f "$STAGED_SECRET" "$STAGED_OIDC" "$STAGED_LOGIN" "$STAGED_PLATFORM"'"'"' EXIT' "$script" \
         && grep -qxF 'readonly SETUP_HUMAN=setup-human@ostyr-instance-admin.zitadel' "$script" && grep -qxF '      UserName: setup-human' "$CONFIG_DIR/zitadel-steps.yaml" && grep -qxF '    Name: ostyr-instance-admin' "$CONFIG_DIR/zitadel-steps.yaml" && grep -qx 'ExternalDomain: zitadel' "$CONFIG_DIR/zitadel-runtime.yaml" && grep -qF 'userNameQuery:{userName:$user' "$script" \
         && ! grep -n -e 'set -x' -e '--user' -e ' -u ' -e '--data-urlencode' -e 'echo ' -e 'curl .*Bearer' -e 'curl .*assertion=' "$script" \
         && [[ "$(grep -c '^        sleep ' "$script")" -le 1 ]] && sh -n "$script"
@@ -320,7 +339,8 @@ zitadelinit_validates_before_writing() {
         && grep -qF 'the decoy user name is already taken by a user that is not a human of the tenant organisation' "$script" \
         && [[ "$(grep -n -e '^check_live_state$' -e '^delete_setup_humans$' "$script" | cut -d: -f2 | tr '\n' ' ')" == 'check_live_state delete_setup_humans ' ]] \
         && [[ "$(grep -c 'STAGED_SECRET"$' "$script")" -ge 2 ]] && grep -qF 'mv -f "$STAGED_OIDC" "$SETTINGS_DIR/oidc.yaml"' "$script" \
-        && grep -qF 'mv -f "$STAGED_LOGIN" "$SETTINGS_DIR/zitadel-login.yaml"' "$script" && grep -qF 'mv -f "$STAGED_SECRET" "$SETTINGS_DIR/oidc-client-secret"' "$script" \
+        && grep -qF 'mv -f "$STAGED_LOGIN" "$SETTINGS_DIR/zitadel-login.yaml"' "$script" && grep -qF 'mv -f "$STAGED_PLATFORM" "$SETTINGS_DIR/zitadel-platform.yaml"' "$script" \
+        && grep -qF 'login_base_uri: %s\norganisation_id: %s\ntenant: %s\ndecoy_user: %s\nlogin_client_token_file' "$script" && grep -qF 'mv -f "$STAGED_SECRET" "$SETTINGS_DIR/oidc-client-secret"' "$script" \
         && ! grep -n -e '>"\$secret_file"' -e '>"\$SETTINGS_DIR' -e '>>"\$SETTINGS_DIR' -e '--arg password' -e '--arg code' -e 'hexkey' -e '-hmac' -e '^ *call DELETE' -e '^ *call POST /admin' "$script" \
         && grep -qF -- '--rawfile password "$WORK/decoy-password"' "$script" && grep -qF -- '--rawfile code "$WORK/decoy-code"' "$script"
 }
@@ -355,8 +375,117 @@ zitadelinit_validation_runs() {
     refuses 'does not follow the tenant grammar' || result=1
     sed 's/^organisation: ostyr-default$/organisation: ostyr-def\x00ault/' "$good" >"$work/zitadel.yaml"
     refuses 'a byte outside its allowed set' || result=1
+    long="$(printf 'a%.0s' $(seq 1 5000))"
+    sed "s/^  - reader\$/  - $long/" "$good" >"$work/zitadel.yaml"
+    refuses 'unknown role key: aaaa' || result=1
+    refuses '... (4' || result=1
+    refuses 'bytes omitted)' || result=1
+    [[ "$(sh "$work/lib.sh" 2>&1 | wc -c)" -lt 400 ]] || result=1
+    sed "s/^tenant: /$long: /" "$good" >"$work/zitadel.yaml"
+    refuses 'unknown key: aaaa' || result=1
+    [[ "$(sh "$work/lib.sh" 2>&1 | wc -c)" -lt 400 ]] || result=1
     rm -rf "$work"
     return "$result"
+}
+
+zitadeladmin_is_pinned() {
+    local block
+    block="$(named_service zitadeladmin)"
+    grep -qx '    image: ostyr-zitadel-init:local' <<<"$block" && grep -qx '    pull_policy: never' <<<"$block" && grep -qx '    user: 65532:65532' <<<"$block" \
+        && grep -qx '    read_only: true' <<<"$block" && grep -qx '    cap_drop: \[ALL\]' <<<"$block" && grep -qF 'no-new-privileges:true' <<<"$block" \
+        && grep -qx '    profiles: \[admin\]' <<<"$block" && [[ "$(grep -c 'profiles:' "$COMPOSE_FILE")" -eq 1 ]] \
+        && grep -qx '    secrets: \[pg_ca\]' <<<"$block" && grep -qx '      - net.ipv4.ip_forward=0' <<<"$block" && [[ "$(service_networks zitadeladmin)" == '      zitadel_net: {}' ]] \
+        && [[ "$(service_items zitadeladmin volumes)" == '      - ./config/zitadel-admin.sh:/etc/ostyr-zitadel-init/admin.sh:ro'$'\n''      - ./secrets/zitadel-out/admin-key.json:/run/zitadel-out/admin-key.json:ro'$'\n''      - ./secrets/zitadel-settings:/run/zitadel-settings:ro'$'\n''      - ./secrets/admin-work:/run/admin-work' ]] \
+        && grep -qx '    command: \["/bin/sh", "/etc/ostyr-zitadel-init/admin.sh"\]' <<<"$block" \
+        && ! grep -q -e '^    ports:' -e 'cap_add' -e 'environment' -e 'network_mode' -e 'restart:' -e 'depends_on' <<<"$block"
+}
+
+zitadeladmin_steps_are_ordered() {
+    local script="$1" previous=0 marker current
+    for marker in 'write_credentials pending' 'must POST /v2/users/human' 'must POST "/management/v1/users/$ADMIN_ID/grants"' 'must POST "/v2/users/$ADMIN_ID/totp" ' \
+        'write_credentials pending "$secret"' 'must POST "/v2/users/$ADMIN_ID/totp/verify"' 'write_credentials finished "$secret"'; do
+        current="$(grep -n -F -- "$marker" "$script" | head -n 1 | cut -d: -f1)"
+        [[ -n "$current" && "$current" -gt "$previous" ]] || return 1
+        previous="$current"
+    done
+}
+
+zitadeladmin_script_keeps_secrets_out_of_argv() {
+    local script="${STATIC_TEST_ZITADEL_ADMIN_FILE:-$CONFIG_DIR/zitadel-admin.sh}"
+    grep -qx 'set -eu' "$script" && grep -qx 'umask 077' "$script" && grep -qxF 'readonly WORK=/tmp/work' "$script" && grep -qxF "readonly PASSPHRASE_PREFIX='Aa1!'" "$script" \
+        && grep -qF -- '--header "@$WORK/headers"' "$script" && grep -qF -- '--data-binary "@$WORK/body"' "$script" && grep -qF -- '--rawfile password "$WORK/password"' "$script" \
+        && grep -qF -- '--rawfile code "$WORK/code"' "$script" && grep -qF 'trap '"'"'rm -rf "$WORK"; rm -f "$STAGED_FILE"'"'"' EXIT' "$script" \
+        && zitadeladmin_steps_are_ordered "$script" \
+        && ! grep -n -e 'set -x' -e '--arg password' -e '--arg code' -e '--arg secret' -e 'echo ' -e '--data-urlencode' -e 'curl .*Bearer' -e 'curl .*assertion=' "$script" \
+        && grep -qF 'the lockout policy of the tenant organisation is not 0/0' "$script" \
+        && grep -qxF '    [ -z "$ADMIN_ID" ] || fail "the user $ADMIN_USER already exists in the tenant organisation but the credentials were not kept, $RECOVERY"' "$script" \
+        && grep -qxF '    if [ -e "$WORK_FILE" ] || [ -L "$WORK_FILE" ]; then' "$script" && [[ "$(grep -c '^        sleep ' "$script")" -le 1 ]] && sh -n "$script"
+}
+
+zitadeladmin_cuts_what_it_prints() {
+    local script="${STATIC_TEST_ZITADEL_ADMIN_FILE:-$CONFIG_DIR/zitadel-admin.sh}" work result=0 long output
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/zitadel-admin-bounded.XXXXXX")"
+    sed -n '/^readonly MESSAGE_BYTES=/p;/^bounded() {$/,/^}$/p' "$script" >"$work/lib.sh"
+    long="$(printf 'a%.0s' $(seq 1 5000))"
+    printf 'bounded "$1"\n' >>"$work/lib.sh"
+    output="$(sh "$work/lib.sh" "$long")"
+    [[ "$output" == "$(printf 'a%.0s' $(seq 1 200))... (4800 bytes omitted)" ]] || result=1
+    [[ "$(sh "$work/lib.sh" "short text")" == "short text" ]] || result=1
+    [[ "$(sh "$work/lib.sh" $'a\nb\x1b[31m')" == 'a?b??31m' ]] || result=1
+    grep -qF 'fail "$1 $2 answered $STATUS: $reply"' "$script" && grep -qxF "    printf 'error: %s\\n' \"\$(bounded \"\$1\")\" >&2" "$script" || result=1
+    rm -rf "$work"
+    return "$result"
+}
+
+zitadeladmin_checks_whole_values() {
+    local script="${STATIC_TEST_ZITADEL_ADMIN_FILE:-$CONFIG_DIR/zitadel-admin.sh}" work result=0 value
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/zitadel-admin-values.XXXXXX")"
+    sed -n '/^readonly ID_MAX_LENGTH=/p;/^readonly SECRET_LENGTH=/p;/^is_id() {$/,/^}$/p;/^is_totp_secret() {$/,/^}$/p' "$script" >"$work/lib.sh"
+    printf 'is_id "$1"\n' >"$work/id.sh"
+    printf 'is_totp_secret "$1"\n' >"$work/secret.sh"
+    cat "$work/lib.sh" >>"$work/id.sh.full" && cat "$work/id.sh" >>"$work/id.sh.full" && cat "$work/lib.sh" "$work/secret.sh" >"$work/secret.sh.full"
+    for value in 123 1 12345678901234567890123456789012; do
+        sh "$work/id.sh.full" "$value" || result=1
+    done
+    for value in '' $'123\n../x' $'../x\n123' '12a' '-1' '123456789012345678901234567890123' $'123\n'; do
+        ! sh "$work/id.sh.full" "$value" || result=1
+    done
+    sh "$work/secret.sh.full" JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP || result=1
+    for value in '' $'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP\nx' $'JBSWY3DPEHPK3PXPJBSWY3DPEH\nPXP' jbswy3dpehpk3pxpjbswy3dpehpk3pxp JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PX1 JBSWY3DPEHPK3PXP; do
+        ! sh "$work/secret.sh.full" "$value" || result=1
+    done
+    rm -rf "$work"
+    [[ "$(grep -c '^    is_id "\$ORG_ID" || fail ' "$script")" -eq 1 && "$(grep -c '^    is_id "\$PROJECT_ID" || fail ' "$script")" -eq 1 ]] || result=1
+    [[ "$(grep -c '^    \[ -z "\$ADMIN_ID" \] || is_id "\$ADMIN_ID" || fail .zitadel returned a user id of an unexpected form.$' "$script")" -eq 1 ]] || result=1
+    [[ "$(grep -c '^    is_id "\$ADMIN_ID" || fail .zitadel returned a user id of an unexpected form.$' "$script")" -eq 1 ]] || result=1
+    [[ "$(grep -c '^    is_totp_secret "\$secret" || fail .zitadel returned a TOTP secret of an unexpected form.$' "$script")" -eq 1 ]] || result=1
+    ! grep -n -e 'grep -Eq "\$ID_PATTERN"' -e 'grep -Eq "\$SECRET_PATTERN"' "$script" || result=1
+    return "$result"
+}
+
+zitadeladmin_names_a_dead_connection() {
+    local script="${STATIC_TEST_ZITADEL_ADMIN_FILE:-$CONFIG_DIR/zitadel-admin.sh}" work result=0 output status=0
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/zitadel-admin-dead.XXXXXX")"
+    mkdir "$work/w"
+    {
+        printf 'set -eu\nreadonly WORK=%s/w\nreadonly CA_FILE=/nonexistent\nreadonly BASE=https://zitadel:8080\n' "$work"
+        sed -n '/^readonly MESSAGE_BYTES=/p;/^bounded() {$/,/^}$/p;/^fail() {$/,/^}$/p;/^call() {$/,/^}$/p' "$script"
+        printf 'curl() { return 7; }\nprintf x >"$WORK/token"\ncall GET /v2/probe\nprintf "reached\\n"\n'
+    } >"$work/lib.sh"
+    output="$(sh "$work/lib.sh" 2>&1)" || status=$?
+    [[ "$status" -eq 1 && "$output" == 'error: GET /v2/probe got no answer from zitadel' ]] || result=1
+    rm -rf "$work"
+    return "$result"
+}
+
+zitadeladmin_helpers_are_the_init_ones() {
+    local admin="${STATIC_TEST_ZITADEL_ADMIN_FILE:-$CONFIG_DIR/zitadel-admin.sh}" init="${STATIC_TEST_ZITADEL_INIT_FILE:-$CONFIG_DIR/zitadel-init.sh}" name
+    for name in b64url fetch_token call wait_ready base32_to_hex counter_bytes hex_to_binary xor_pad sha1_hex totp_code; do
+        [[ -n "$(sed -n "/^$name() {\$/,/^}\$/p" "$init")" && "$(sed -n "/^$name() {\$/,/^}\$/p" "$admin")" == "$(sed -n "/^$name() {\$/,/^}\$/p" "$init")" ]] || return 1
+    done
+    for name in TOTP_STEP TOTP_DIGITS_MODULUS HMAC_BLOCK HMAC_INNER_PAD HMAC_OUTER_PAD TOKEN_LIFETIME ADMIN_SCOPE; do
+        [[ -n "$(grep -x "readonly $name=.*" "$init")" && "$(grep -x "readonly $name=.*" "$admin")" == "$(grep -x "readonly $name=.*" "$init")" ]] || return 1
+    done
 }
 
 zitadel_init_secrets_are_made() {
@@ -406,6 +535,11 @@ build_makes_the_detection_state_private() {
     grep -qx 'chmod 0700 "\$OUT_DIR/detection-state" "\$OUT_DIR/detection-state/checkpoints"' "$BUILD_FILE" \
         && grep -qx 'chmod 0600 "\$OUT_DIR/detection-state/.keep" "\$OUT_DIR/detection-state/checkpoints/.keep"' "$BUILD_FILE" \
         && grep -qx 'COPY --chown=65526:65526 detection-state/ /var/lib/ostyr-detection/' "$DOCKERFILE"
+}
+
+build_makes_the_empty_account_store() {
+    grep -qxF "printf '{\"version\":2,\"accounts\":[],\"credentials\":[]}\\n' >\"\$OUT_DIR/state/accounts.json\"" "$BUILD_FILE" && grep -qxF 'chmod 0600 "$OUT_DIR/state/accounts.json"' "$BUILD_FILE" \
+        && grep -qx 'COPY --chown=65532:65532 state/ /var/lib/ostyr/' "$DOCKERFILE"
 }
 
 ingest_files_use_only_their_secrets() {
@@ -610,7 +744,7 @@ database: ostyr' ]]
 }
 
 platform_holds_only_the_events_password() {
-    awk '/^  platform:$/ {inside = 1; print; next} /^  [^ ]/ || /^[^ ]/ {inside = 0} inside' "$COMPOSE_FILE" | grep -qx '    secrets: \[pg_service_password, pg_ca, api_tls_key, api_tls_cert, store_key, clickhouse_events_password, zitadel_login_token\]' \
+    awk '/^  platform:$/ {inside = 1; print; next} /^  [^ ]/ || /^[^ ]/ {inside = 0} inside' "$COMPOSE_FILE" | grep -qx '    secrets: \[pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token\]' \
         && [[ "$(grep -c 'clickhouse_events_password' "$COMPOSE_FILE")" -eq 3 ]]
 }
 
@@ -912,7 +1046,7 @@ definitions_are_pinned() {
         '  pg_password:' '    file: ./secrets/pg_password' '  pg_service_password:' '    file: ./secrets/pg_service_password' \
         '  pg_server_key:' '    file: ./secrets/pg_server.key' '  pg_server_cert:' '    file: ./secrets/pg_server.crt' \
         '  pg_ca:' '    file: ./secrets/ca.crt' '  playbooks_pg_password:' '    file: ./secrets/playbooks_pg_password' '  api_tls_key:' '    file: ./secrets/api_tls.key' '  api_tls_cert:' '    file: ./secrets/api_tls.crt' \
-        '  store_key:' '    file: ./secrets/store.key' '  gateway_tls_key:' '    file: ./secrets/gateway_tls.key' '  gateway_tls_cert:' '    file: ./secrets/gateway_tls.crt' \
+        '  gateway_tls_key:' '    file: ./secrets/gateway_tls.key' '  gateway_tls_cert:' '    file: ./secrets/gateway_tls.crt' \
         '  nats_server_key:' '    file: ./secrets/nats_server.key' '  nats_server_cert:' '    file: ./secrets/nats_server.crt' '  nats_conf:' '    file: ./secrets/nats.conf' \
         '  agent_ca:' '    file: ./secrets/agent_ca.crt' '  nats_gateway_password:' '    file: ./secrets/nats_gateway_password' \
         '  clickhouse_server_key:' '    file: ./secrets/clickhouse_server.key' '  clickhouse_server_cert:' '    file: ./secrets/clickhouse_server.crt' \
@@ -1062,7 +1196,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/lab-accounts.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -1103,7 +1237,7 @@ expect "the NATS user gateway publishes events.* only and subscribes to its own 
     grep -qF 'permissions: { publish: { allow: ["events.*"] }, subscribe: { allow: ["_INBOX_gateway.>"] } }' "$COMPOSE_DIR/init.sh"
 expect "the gateway certificate names DNS:gateway only" grep -qF 'make_leaf gateway_tls ostyr-gateway DNS:gateway "$scratch"' "$CH_INIT_FILE"
 expect "init.sh refuses every compose service name as the public host name" \
-    grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit zitadel zitadelschema zitadelsetup zitadelinit)' "$CH_INIT_FILE"
+    grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin)' "$CH_INIT_FILE"
 expect "init.sh lists exactly the services of compose.yaml" init_lists_compose_services
 expect "init.sh warns by name about a gateway certificate with more names, and changes no file" init_warnings_behave
 expect "init.sh warns by name about a gateway certificate with more names" init_warns_on_old_files
@@ -1124,6 +1258,7 @@ expect "init.sh hands the detection secrets to 65526 and copies the service pass
 expect "every binary a compose command starts is in the image COPY line and both build lists" every_command_binary_is_in_the_image
 expect "build.sh makes every staged binary 0755 whatever the umask and the mode cargo left" build_makes_the_binaries_executable
 expect "build.sh makes the detection state directories 0700 and their files 0600 whatever the umask" build_makes_the_detection_state_private
+expect "build.sh puts an empty account store, mode 0600, in the state image directory (the Zitadel login refuses a start without it)" build_makes_the_empty_account_store
 expect "the ingest settings files name only their own secrets and state directory" ingest_files_use_only_their_secrets
 expect "the ingest settings files name their own ClickHouse and NATS users" ingest_files_use_their_own_clickhouse_user
 expect "the NATS consumer accounts are scoped to one durable each and have no create or purge subject" nats_consumer_accounts_are_scoped
@@ -1157,6 +1292,9 @@ else
     expect "issue-agent.sh and init.sh pass their behaviour checks (bundle, refusals, old stack)" "$TESTS_DIR/issue-agent-test.sh"
     expect "install.sh passes its behaviour checks (host grammar, steps, bootstrap, rerun, failures)" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh"
 fi
+expect "install-proof.sh sends the wrong passphrase in a fresh session with a fresh CSRF token" proof_wrong_attempt_is_fresh
+expect "install-proof.sh exits non-zero unless the good login, the alerts page and the wrong passphrase give the measured statuses" proof_asserts_statuses
+expect "install-proof.sh exits non-zero unless the inspect and log scans can see text, find neither secret, and the lockout and complexity policies are the expected ones" proof_asserts_leaks_and_policy
 expect "install-proof.sh never expands the passphrase, the TOTP secret or the code as an argument of an external command" proof_keeps_secrets_off_argv
 expect "init.sh bounds the JetStream file store" grep -qF 'max_file_store: $NATS_MAX_FILE_STORE' "$COMPOSE_DIR/init.sh"
 expect "the web address is pinned to that address" web_has 'ipv4_address: 172.29.63.10$'
@@ -1177,6 +1315,12 @@ expect "the zitadelinit script keeps the key, the token and the bodies out of ar
 expect "the zitadelinit script refuses unknown keys and roles, live disagreement, and forces the login policy" zitadelinit_script_refuses_what_it_does_not_know
 expect "the zitadelinit script validates before its first write, stages its three outputs, and keeps the decoy secrets out of argv" zitadelinit_validates_before_writing
 expect "the zitadelinit validation refuses a missing final newline, two role words, a bad or reserved tenant, and passes the real file" zitadelinit_validation_runs
+expect "the zitadeladmin service is in the admin profile only, hardened, on zitadel_net only, and mounts its script, the machine key file read-only, the settings read-only and its work directory" zitadeladmin_is_pinned
+expect "the zitadeladmin script keeps the passphrase, the TOTP secret and the bodies out of argv, writes pending before the user, the secret before the check and finished last" zitadeladmin_script_keeps_secrets_out_of_argv
+expect "the zitadeladmin script cuts a long or non-printable message with an omitted-byte count" zitadeladmin_cuts_what_it_prints
+expect "the zitadeladmin TOTP and token helpers are byte-identical to the zitadelinit ones" zitadeladmin_helpers_are_the_init_ones
+expect "the zitadeladmin ids and TOTP secret are tested as whole values (a second line is refused) at every call site" zitadeladmin_checks_whole_values
+expect "the zitadeladmin call names a request that got no answer" zitadeladmin_names_a_dead_connection
 expect "init.sh makes the zitadel certificate, masterkey, database password, database file and placeholders" zitadel_init_secrets_are_made
 expect "the zitadel PostgreSQL role has no privilege, a connection limit, its own database and one hba line on its own network" zitadel_postgres_role_is_least_privilege
 expect "pg_hba admits one role on one database" test "$(grep -c '^hostssl ostyr ostyr_service all scram-sha-256$' "$COMPOSE_DIR/config/pg_hba.conf")" -eq 1

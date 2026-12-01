@@ -1,14 +1,13 @@
 #!/usr/bin/env bash
-# Usage: module-proof.sh <ca-file> <analyst-token> <auditor-token> <responder-token> <reader-token>   (run in the lab VM by compose-lab.sh)
+# Usage: module-proof.sh <ca-file>   (as root in the compose directory inside the lab VM, after zitadel-users.sh made the test users)
+# Signs in through core-api /auth/login (Zitadel checks the password and the TOTP code) as lab-analyst, lab-auditor, lab-responder and lab-reader; the session
+# tokens stay in 0600 header files, never in an argument.
 # The API admits 30 requests per source per minute, so the script pauses a window before it starts and after every 24 requests.
 # One line per mounted module: "<module> <OpenAPI template listed 1|0> <no token> <token of the role that owns the route> <reader token>" (HTTP codes).
 set -uo pipefail
+umask 077
 
-readonly CA="${1:?usage: module-proof.sh <ca-file> <analyst> <auditor> <responder> <reader>}"
-readonly ANALYST="${2:?}"
-readonly AUDITOR="${3:?}"
-readonly RESPONDER="${4:?}"
-readonly READER="${5:?}"
+readonly CA="${1:?usage: module-proof.sh <ca-file>}"
 readonly BASE=https://localhost:8443
 readonly SAMPLE_START=1700000000
 readonly RATE_BUDGET=24
@@ -19,6 +18,15 @@ readonly NOW
 readonly INCIDENT="{\"service\":\"platform\",\"title\":\"module proof\",\"published\":false,\"started_at\":$NOW}"
 OPENAPI_FILE="$(mktemp)"
 readonly OPENAPI_FILE
+HEADER_DIR="$(mktemp -d)"
+readonly HEADER_DIR
+trap 'rm -rf "$HEADER_DIR" "$OPENAPI_FILE"' EXIT
+# shellcheck source=lab-login.sh
+. "${BASH_SOURCE[0]%/*}/lab-login.sh"
+readonly ANALYST="$HEADER_DIR/analyst"
+readonly AUDITOR="$HEADER_DIR/auditor"
+readonly RESPONDER="$HEADER_DIR/responder"
+readonly READER="$HEADER_DIR/reader"
 
 pace() {
     if [[ $((requests + $1)) -gt "$RATE_BUDGET" ]]; then
@@ -29,9 +37,9 @@ pace() {
 }
 
 http_code() {
-    local method="$1" path="$2" token="$3"
+    local method="$1" path="$2" header_file="$3"
     local arguments=(--silent --output /dev/null --write-out '%{http_code}' --cacert "$CA" --request "$method")
-    [[ -n "$token" ]] && arguments+=(-H "Authorization: Bearer $token")
+    [[ -n "$header_file" ]] && arguments+=(-H "@$header_file")
     [[ "$method" == POST ]] && arguments+=(-H 'Content-Type: application/json' --data "$INCIDENT")
     curl "${arguments[@]}" "$BASE$path"
 }
@@ -42,6 +50,12 @@ listed() {
 
 sleep "$RATE_PAUSE_SECONDS"
 curl --silent --fail --cacert "$CA" "$BASE/openapi.json" >"$OPENAPI_FILE"
+requests=1
+for role in analyst auditor responder reader; do
+    pace 1
+    lab_login_header "lab-$role" "$CA" "$BASE" "$HEADER_DIR/$role"
+    printf 'login_%s %s\n' "$role" "$(grep -c 'Bearer .' "$HEADER_DIR/$role")"
+done
 
 proof() {
     local module="$1" method="$2" template="$3" path="$4" owner="$5"

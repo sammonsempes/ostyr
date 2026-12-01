@@ -21,13 +21,10 @@ readonly VM_AGENT_DIR=/srv/ostyr-lab/agent-proof
 readonly LOG_ATTEMPTS=30
 PG_IMAGE="$(sed -n 's/^    image: \(postgres:.*\)$/\1/p' "$COMPOSE_DIR/compose.yaml")"
 readonly PG_IMAGE
-readonly ADMIN_PASSWORD="a-long-admin-passphrase-for-the-lab"
-readonly ANALYST_PASSWORD="a-long-analyst-passphrase-for-the-lab"
 readonly VM_WORK_DIR=/srv/ostyr-lab
-readonly TOTP_STEP_SECONDS=30
-readonly TOTP_STEP_ATTEMPTS=40
 readonly LOCK_PROOF_WAIT_SECONDS=3
-readonly STORE_ARGS="/var/lib/ostyr/accounts.json /var/lib/ostyr/audit-cli.log /run/secrets/store_key /etc/ostyr/compromised.txt"
+readonly TOTP_STEP_PAUSE_SECONDS=31
+readonly LAB_USER_COUNT=5
 
 task_id="${1:?usage: compose-lab.sh <task-id>}"
 lab_state="$REPO_DIR/lab/state/$task_id"
@@ -46,19 +43,6 @@ remote() {
 
 remote_stdin() {
     ssh "${ssh_options[@]}" "$vm_user@$vm_address" "cd $VM_WORK_DIR && $*"
-}
-
-totp_step() {
-    remote_bare "echo \$(( \$(date +%s) / $TOTP_STEP_SECONDS ))"
-}
-
-wait_after_step() {
-    local used_step="$1" _attempt
-    for _attempt in $(seq 1 "$TOTP_STEP_ATTEMPTS"); do
-        [[ "$(totp_step)" -gt "$used_step" ]] && return 0
-        sleep 1
-    done
-    return 1
 }
 
 expect() {
@@ -82,28 +66,6 @@ compose() {
 
 wait_ready() {
     remote "for attempt in \$(seq 1 $READY_ATTEMPTS); do sudo curl --silent --fail --cacert compose/secrets/ca.crt https://localhost:$API_PORT/health && exit 0; sleep 2; done; exit 1"
-}
-
-analyst_code() {
-    printf 'totp %s\n' "$1" | remote_stdin "cd compose && sudo docker compose run --rm -T platform /usr/local/bin/ostyr-auth $STORE_ARGS"
-}
-
-login_token() {
-    local body
-    body="$(printf '{"username":"%s","password":"%s","totp_code":"%s"}' "${2:-analyst}" "$ANALYST_PASSWORD" "$1")"
-    remote "sudo curl --silent --fail --cacert compose/secrets/ca.crt -H 'Content-Type: application/json' -d '$body' https://localhost:$API_PORT/auth/login" \
-        | sed -n 's/.*"token":"\([^"]*\)".*/\1/p'
-}
-
-status_of() {
-    remote "sudo curl --silent --output /dev/null --write-out '%{http_code}' --cacert compose/secrets/ca.crt -H 'Authorization: Bearer $1' https://localhost:$API_PORT$2"
-}
-
-all_routes_answer() {
-    local route
-    for route in /alerts /cases /assets /risk/entities; do
-        [[ "$(status_of "$1" "$route")" == 200 ]] || return 1
-    done
 }
 
 copy_into_vm() {
@@ -194,19 +156,19 @@ compose "up -d"
 expect "the API answers /health over TLS" wait_ready
 compose "ps"
 
-lab_accounts="$(remote "cd compose && sudo bash tests/lab-accounts.sh '$ADMIN_PASSWORD' '$ANALYST_PASSWORD'")"
-analyst_secret="$(sed -n 's/^analyst //p' <<<"$lab_accounts")"
-printf 'info analyst enrolled: %s\n' "$([[ -n "$analyst_secret" ]] && echo yes || echo no)"
-token="$(login_token "$(analyst_code "$analyst_secret")")"
-printf 'info analyst token obtained: %s\n' "$([[ -n "$token" ]] && echo yes || echo no)"
-expect "the analyst reads /alerts, /cases, /assets and /risk/entities (200)" all_routes_answer "$token"
+remote "cd compose && sudo install -d -m 0700 -o 65532 -g 65532 secrets/admin-work"
+lab_users_output="$(remote "cd compose && sudo docker compose run --rm -T --no-deps -v \$PWD/tests/zitadel-users.sh:/etc/ostyr-zitadel-init/users.sh:ro zitadeladmin /bin/sh /etc/ostyr-zitadel-init/users.sh </dev/null" | tail -n 1)"
+expect "the machine key created $LAB_USER_COUNT test users (one per role, plus a second analyst for the web sign-in), each with a password and a verified TOTP" test "$lab_users_output" = "lab users created: $LAB_USER_COUNT"
+expect "the test users file is private to root's one-shot owner and holds one line per user" test "$(remote "sudo stat -c '%a %u' compose/secrets/admin-work/lab-users")/$(remote "sudo awk 'END { print NR }' compose/secrets/admin-work/lab-users")" = "600 65532/$LAB_USER_COUNT"
+login_lines="$(remote "cd compose && sudo bash tests/login-proof.sh secrets/ca.crt lab-analyst")"
+printf '%s\n' "$login_lines"
+expect "the analyst signs in through Zitadel and reads /alerts, /cases, /assets and /risk/entities (200)" test "$(tr '\n' ' ' <<<"$login_lines")" = "token 1 route/alerts 200 route/cases 200 route/assets 200 route/risk/entities 200 "
 
-login_step="$(totp_step)"
 compose "restart"
 expect "the API answers again after a restart" wait_ready
-expect "the next TOTP step began" wait_after_step "$login_step"
-token="$(login_token "$(analyst_code "$analyst_secret")")"
-expect "the account and the data survive a restart" all_routes_answer "$token"
+remote_bare "sleep $TOTP_STEP_PAUSE_SECONDS"
+login_lines="$(remote "cd compose && sudo bash tests/login-proof.sh secrets/ca.crt lab-analyst")"
+expect "the account and the data survive a restart (a new sign-in through Zitadel still reads the four routes)" test "$(tr '\n' ' ' <<<"$login_lines")" = "token 1 route/alerts 200 route/cases 200 route/assets 200 route/risk/entities 200 "
 
 proof_value() {
     printf '%s\n' "$pg_proofs" | sed -n "s/^$1 //p"
@@ -255,12 +217,10 @@ fi
 expect "5432 is closed from the host network" absent remote "nc -z -w 3 $vm_address 5432 || nc -z -w 3 127.0.0.1 5432"
 remote "ss -ltn"
 
-web_login_step="$(totp_step)"
-expect "the next TOTP step began for the web login" wait_after_step "$web_login_step"
-web_code="$(analyst_code "$analyst_secret")"
-web_proofs="$(remote_stdin "cd compose && sudo bash -s -- '$ANALYST_PASSWORD' '$web_code' secrets/ca.crt" <"$TESTS_DIR/web-proof.sh")"
+web_proofs="$(remote "cd compose && sudo bash tests/web-proof.sh secrets/ca.crt")"
 printf '%s\n' "$web_proofs"
 expect "the web sign-in page is served over TLS" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^login_page //p')" = 1
+expect "a wrong passphrase through the web service is refused (401)" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^wrong_password_status //p')" = 401
 expect "the sign-in through the web service redirects (303)" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^login_status //p')" = 303
 expect "the alert list renders through the web service (200)" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^alerts_status //p')" = 200
 expect "plain HTTP on the web port is not served" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^plain_http_status //p')" != 200
@@ -277,12 +237,6 @@ expect "the web service mounts no database or store secret" absent remote "sudo 
 expect "the web service sits at the address the platform trusts" test "$(remote "sudo docker inspect --format '{{(index .NetworkSettings.Networks \"ostyr_default\").IPAddress}}' $web_container")" = 172.29.63.10
 expect "a client on the compose network without the service password cannot open the database" absent remote "sudo docker run --rm --network ostyr_default -e PGPASSWORD=wrong -e PGSSLMODE=require $PG_IMAGE psql -h postgres -U ostyr_service -d ostyr -c 'select 1'"
 
-role_token() {
-    local role="$1" secret
-    secret="$(sed -n "s/^$role //p" <<<"$lab_accounts")"
-    login_token "$(analyst_code "$secret")" "$role"
-}
-
 query_migrations() {
     local script
     script="PGPASSWORD=\"\$(cat /run/pgtls/service_password)\" psql \"host=postgres dbname=ostyr user=ostyr_service sslmode=verify-full sslrootcert=/run/secrets/pg_ca\" -At -c \"$1\""
@@ -290,13 +244,11 @@ query_migrations() {
 }
 
 readonly MODULE_COUNT=16
-module_tokens=""
-for role in analyst auditor responder reader; do
-    expect "the next TOTP step began for the $role login" wait_after_step "$(totp_step)"
-    module_tokens="$module_tokens $(role_token "$role")"
-done
-module_lines="$(remote_stdin "cd compose && sudo bash -s -- secrets/ca.crt $module_tokens" <"$TESTS_DIR/module-proof.sh")"
+module_lines="$(remote "cd compose && sudo bash tests/module-proof.sh secrets/ca.crt")"
 printf '%s\n' "$module_lines"
+for role in analyst auditor responder reader; do
+    expect "the $role signed in through Zitadel (a session token came back)" test "$(sed -n "s/^login_$role //p" <<<"$module_lines")" = 1
+done
 expect "the proof printed one line per mounted module" test "$(grep -c -E '^[a-z_]+ [01] [0-9]{3} [0-9]{3} [0-9]{3}$' <<<"$module_lines")" -eq "$MODULE_COUNT"
 module_field() {
     awk -v module="$1" -v field="$2" '$1 == module { print $field }' <<<"$module_lines"
@@ -640,7 +592,7 @@ expect "the instance key, the login token, the masterkey and the client secret a
 expect "no running container mounts the instance key directory" test "$(zitadel_value running_containers_mounting_key_directory)" = 0
 expect "no secret, JWT or bearer is in any argv (strace), docker inspect, log or image layer" test "$(zitadel_value secret_in_argv)$(zitadel_value jwt_or_bearer_in_argv)$(zitadel_value secret_in_inspect)$(zitadel_value secret_in_logs)$(zitadel_value secret_in_image_layers)" = 00000
 expect "the strace saw the curl calls (the argv check can see them)" test "$(zitadel_value strace_has_curl)" -gt 0
-expect "after provisioning only the decoy human exists, in the tenant organisation, with a password and a TOTP" test "$(zitadel_value readback_humans)/$(zitadel_value readback_decoy_methods)" = "ostyr-decoy/AUTHENTICATION_METHOD_TYPE_PASSWORD,AUTHENTICATION_METHOD_TYPE_TOTP" -a "$(zitadel_value readback_decoy_org)" = "$(zitadel_value readback_tenant_org)"
+expect "after provisioning the humans are the decoy and the five test users, the decoy being in the tenant organisation, with a password and a TOTP" test "$(zitadel_value readback_humans)/$(zitadel_value readback_decoy_methods)" = "lab-analyst,lab-auditor,lab-reader,lab-responder,lab-web,ostyr-decoy/AUTHENTICATION_METHOD_TYPE_PASSWORD,AUTHENTICATION_METHOD_TYPE_TOTP" -a "$(zitadel_value readback_decoy_org)" = "$(zitadel_value readback_tenant_org)"
 expect "the two organisations are the admin one and the tenant one, the five roles exist" test "$(zitadel_value readback_organisations)/$(zitadel_value readback_roles)" = "ostyr-default,ostyr-instance-admin/administrator,analyst,auditor,reader,responder"
 expect "the login policy forces MFA with OTP only, no register, no external IdP, unknown names ignored, no email or phone login" test "$(zitadel_value readback_login_policy)" = "true false false true true true SECOND_FACTOR_TYPE_OTP"
 expect "lockout is 0/0, the complexity is 8 with upper, lower, number and symbol, login V2 is required at core-api" test "$(zitadel_value readback_lockout)/$(zitadel_value readback_complexity)/$(zitadel_value readback_feature_login_v2)" = "0/0/8 true true true true/true https://platform:8443/login"

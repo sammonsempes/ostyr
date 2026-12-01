@@ -1,7 +1,8 @@
 #!/bin/bash -p
 # Usage: sudo deploy/compose/install.sh <public-host> [--show-credentials]      (root, on a fresh Ubuntu 24.04 host with Docker)
-# One first run: init.sh, build.sh, docker compose up -d, wait until every service is running (healthy where it has a check) or completed, bootstrap the first
-# administrator and print the web URL, the CA file to trust and where the credentials were written (secrets/admin-credentials, root 0600).
+# One first run: init.sh, build.sh, docker compose up -d, wait until every service is running (healthy where it has a check) or completed, create the first
+# administrator in Zitadel through the instance machine key (a one-shot container) and print the web URL, the CA file to trust and where the credentials were written
+# (secrets/admin-credentials, root 0600).
 # The passphrase and the TOTP secret reach the terminal only with --show-credentials. A rerun on an installed stack changes nothing and says so.
 set -euo pipefail
 PATH=/usr/bin:/bin
@@ -28,15 +29,19 @@ readonly HOST_RE='^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$'
 readonly WEB_PORT=9443
 readonly API_PORT=8443
 readonly ADMIN_USER=admin
-readonly PASSPHRASE_BYTES=24
+readonly ADMIN_SERVICE=zitadeladmin
+readonly ADMIN_SCRIPT=/etc/ostyr-zitadel-init/admin.sh
+readonly ADMIN_WORK_DIR="$SECRETS_DIR/admin-work"
+readonly ADMIN_WORK_FILE="$ADMIN_WORK_DIR/credentials"
+readonly ADMIN_WORK_UID=65532
+readonly STAGED_CREDENTIALS="$SECRETS_DIR/.admin-credentials.new"
 readonly READY_ATTEMPTS=150
 readonly READY_PAUSE_SECONDS=2
 readonly STABLE_PAUSE_SECONDS=5
 readonly COMPLETED_SERVICES=(natsinit chschema)
 readonly RUNNING_SERVICES=(postgres platform web playbooks nats gateway relay clickhouse siem metrics metricalerts detection)
 readonly SHOW_FLAG=--show-credentials
-readonly BOOTSTRAP_OUTPUT_RE=$'^secret [A-Z2-7]{32}\nbackup ([A-Z2-7]{16} ){9}[A-Z2-7]{16}$'
-readonly ERROR_TEXT_BYTES=200
+readonly WORK_FINISHED_RE=$'^state: finished\nuser: admin\npassphrase: Aa1![0-9a-f]{48}\nsecret [A-Z2-7]{32}$'
 
 fail() {
     echo "install: $1" >&2
@@ -80,7 +85,7 @@ show_summary() {
     echo "web: https://$PUBLIC_HOST:$WEB_PORT/login"
     echo "ca_file_to_trust: $SECRETS_DIR/ca.crt"
     echo "admin_user: $ADMIN_USER"
-    echo "credentials_file: $CREDENTIALS_FILE (root 0600: passphrase, TOTP secret and ten backup codes)"
+    echo "credentials_file: $CREDENTIALS_FILE (root 0600: passphrase and TOTP secret)"
     if [ "$show_credentials" -eq 1 ]; then
         cat "$CREDENTIALS_FILE"
     fi
@@ -95,6 +100,22 @@ if [ -e "$DONE_FILE" ] || [ -L "$DONE_FILE" ]; then
     show_summary
     exit 0
 fi
+
+check_admin_files() {
+    if [ -e "$CREDENTIALS_FILE" ] || [ -L "$CREDENTIALS_FILE" ]; then
+        if grep -qx 'secret .*' "$CREDENTIALS_FILE" 2>/dev/null && grep -q '^passphrase: ' "$CREDENTIALS_FILE" 2>/dev/null; then
+            fail "$CREDENTIALS_FILE exists but the install did not finish: it holds a complete credential set, so the account exists: keep the file, check that you can sign in with it, then see the README (recovery)"
+        fi
+        fail "$CREDENTIALS_FILE exists but the install did not finish: it is partial, the account may not exist: see the README (recovery) before removing anything"
+    fi
+    if [ -e "$ADMIN_WORK_FILE" ] || [ -L "$ADMIN_WORK_FILE" ]; then
+        if [ -L "$ADMIN_WORK_FILE" ] || [ ! -f "$ADMIN_WORK_FILE" ] || [ "$(head -n 1 "$ADMIN_WORK_FILE")" != "state: finished" ]; then
+            fail "$ADMIN_WORK_FILE shows an administrator creation that did not finish: the account may exist in Zitadel: see the README (recovery) before removing anything"
+        fi
+    fi
+}
+
+check_admin_files
 
 [ -x "$DOCKER" ] && [ -x "$CURL" ] || fail "docker and curl must be installed (apt install docker.io docker-compose-v2 curl)"
 
@@ -149,38 +170,29 @@ wait_ready() {
     return 1
 }
 
-print_tool_error() {
-    local line
-    line="$(grep -m 1 '^error ' <<<"$1" || true)"
-    line="${line//[^[:print:]]/}"
-    if [ -n "$line" ] && [[ $line != *"$2"* ]]; then
-        echo "install: ostyr-auth said: ${line:0:$ERROR_TEXT_BYTES}" >&2
+finalize_credentials() {
+    local content
+    if [ -L "$ADMIN_WORK_FILE" ] || [ ! -f "$ADMIN_WORK_FILE" ] || [ "$(stat -c %a:%h "$ADMIN_WORK_FILE")" != 600:1 ]; then
+        echo "install: $ADMIN_WORK_FILE is not a regular file of mode 600 with one link" >&2
+        return 1
     fi
+    content="$(cat "$ADMIN_WORK_FILE")"
+    if [[ ! $content =~ $WORK_FINISHED_RE ]]; then
+        echo "install: $ADMIN_WORK_FILE does not hold a finished credential set: see the README (recovery)" >&2
+        return 1
+    fi
+    rm -f "$STAGED_CREDENTIALS" && printf '%s\n' "$content" | grep -v '^state: ' >"$STAGED_CREDENTIALS" && chmod 0600 "$STAGED_CREDENTIALS" \
+        && mv -f "$STAGED_CREDENTIALS" "$CREDENTIALS_FILE" || return 1
+    rm -rf "$ADMIN_WORK_DIR"
 }
 
 bootstrap_admin() {
-    local passphrase output
-    if [ -e "$CREDENTIALS_FILE" ] || [ -L "$CREDENTIALS_FILE" ]; then
-        if grep -qx 'secret .*' "$CREDENTIALS_FILE" 2>/dev/null && grep -q '^passphrase: ' "$CREDENTIALS_FILE" 2>/dev/null; then
-            fail "$CREDENTIALS_FILE exists but the install did not finish: it holds a complete credential set, so the account exists: keep the file, check that you can sign in with it, then see the README (recovery)"
-        fi
-        fail "$CREDENTIALS_FILE exists but the install did not finish: it is partial, the account may not exist: see the README (recovery) before removing anything"
+    if [ ! -f "$ADMIN_WORK_FILE" ]; then
+        rm -rf "$ADMIN_WORK_DIR"
+        install -d -m 0700 -o "$ADMIN_WORK_UID" -g "$ADMIN_WORK_UID" "$ADMIN_WORK_DIR" || return 1
+        compose run --rm -T --no-deps "$ADMIN_SERVICE" /bin/sh "$ADMIN_SCRIPT" create || return 1
     fi
-    passphrase="$(head -c "$PASSPHRASE_BYTES" /dev/urandom | od -An -tx1 | tr -d ' \n')"
-    [ "${#passphrase}" -eq $((PASSPHRASE_BYTES * 2)) ] || fail "the passphrase could not be generated"
-    output="$(printf 'bootstrap %s %s\n' "$ADMIN_USER" "$passphrase" | compose run --rm -T --no-deps platform /usr/local/bin/ostyr-auth \
-        /var/lib/ostyr/accounts.json /var/lib/ostyr/audit-cli.log /run/secrets/store_key /etc/ostyr/compromised.txt)" || return 1
-    if [[ $output == error\ *the\ store\ already\ holds\ accounts* ]]; then
-        echo "install: the store already holds accounts: nothing was written, see the README (recovery)" >&2
-        return 1
-    fi
-    if [[ ! $output =~ $BOOTSTRAP_OUTPUT_RE ]]; then
-        print_tool_error "$output" "$passphrase"
-        echo "install: ostyr-auth did not answer with a secret line then a backup line: nothing was written, see the README (recovery)" >&2
-        return 1
-    fi
-    printf 'user: %s\npassphrase: %s\n%s\n' "$ADMIN_USER" "$passphrase" "$output" >"$CREDENTIALS_FILE" || return 1
-    chmod 0600 "$CREDENTIALS_FILE"
+    finalize_credentials
 }
 
 step init run_init
