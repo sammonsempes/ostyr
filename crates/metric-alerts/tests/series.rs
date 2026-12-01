@@ -716,6 +716,8 @@ fn infinity_spellings_stay_malformed() -> TestResult {
         "-1\tinf\n",
         "\tinf\n",
         "100\tinf\t1\n",
+        "100\t1e309\n",
+        "100\t\n",
     ]
     .iter()
     .for_each(|text| assert_eq!(read_series_body(script(*text)), Err(SeriesError::Malformed), "{text:?}"));

@@ -1,4 +1,5 @@
 use crate::error::PlatformError;
+use crate::metrics::secrets_usable;
 use crate::model::Module;
 use crate::traces::context_of;
 use alerts::settings::module_audit;
@@ -53,8 +54,15 @@ pub fn settings_refusal(path: &Path, error: EventsSettingsError) -> ConfigError 
 }
 
 
+pub fn load_usable(path: &Path) -> Result<FetchSettings, EventsSettingsError> {
+    let settings = load_events_settings(path)?;
+    secrets_usable(&settings)?;
+    Ok(settings)
+}
+
+
 pub fn settings_loader(path: PathBuf) -> Box<LoaderFn<FetchSettings>> {
-    Box::new(move || load_events_settings(&path).map_err(|error| settings_refusal(&path, error)))
+    Box::new(move || load_usable(&path).map_err(|error| settings_refusal(&path, error)))
 }
 
 
