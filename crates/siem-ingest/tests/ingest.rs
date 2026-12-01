@@ -598,3 +598,24 @@ fn nats_urls_and_subjects_follow_the_transport_rules() -> TestResult {
     assert!(check_name("nats_stream", &"a".repeat(LONG_NAME)).is_err());
     Ok(())
 }
+
+
+fn with_field(field: &str) -> String {
+    EVENT.replacen("\"event\":", &format!("{field},\"event\":"), 1)
+}
+
+
+#[test]
+fn an_out_of_range_event_is_refused_alone_at_admission_and_the_sink_is_called_once() -> TestResult {
+    let mut rig = build_rig("max_batch_messages: 3\n", 0)?;
+    assert!(push(&mut rig.batcher, &message(1))?.is_none());
+    assert!(push(&mut rig.batcher, &raw(TOKEN_TWO, &with_field(r#""source":{"port":99999}"#)))?.is_none());
+    let report = push(&mut rig.batcher, &raw(TOKEN_THREE, &with_field(r#""unknown":1e309"#)))?.ok_or("no flush")?;
+    assert_eq!(report.acknowledge, vec![1, TOKEN_TWO, TOKEN_THREE]);
+    assert_eq!(report.delivered, 1);
+    assert_eq!(sink_calls(&rig)?, vec![1]);
+    let reasons: Vec<&str> = report.dead_letters.iter().map(|dead| dead.reason.as_str()).collect();
+    assert_eq!(reasons.first(), Some(&"out_of_range:source.port"));
+    assert!(reasons.get(1).ok_or("no second reason")?.starts_with("not an ECS document: "));
+    Ok(())
+}

@@ -1,6 +1,7 @@
 use crate::model::{DeadGroups, DeadLetterClass, LoopReport};
-use crate::parse::{NOT_ECS_PREFIX, OVERSIZE_PREFIX};
+use crate::parse::{NOT_ECS_PREFIX, OUT_OF_RANGE_PREFIX, OVERSIZE_PREFIX};
 use crate::pipeline::POISON_REASON;
+use crate::range::schema_name;
 use serde_json::error::Category;
 use time::{Duration, OffsetDateTime};
 use tracing::{info, warn};
@@ -17,6 +18,7 @@ pub fn class_text(class: &DeadLetterClass) -> String {
     match class {
         DeadLetterClass::Oversize => "oversize".to_owned(),
         DeadLetterClass::NotEcs(category) => format!("not_ecs:{category:?}"),
+        DeadLetterClass::OutOfRange(name) => format!("{OUT_OF_RANGE_PREFIX}{name}"),
         DeadLetterClass::Poison => "poison".to_owned(),
         DeadLetterClass::Identity(name) => format!("identity_unusable:{name}"),
         DeadLetterClass::Other => "other".to_owned(),
@@ -43,6 +45,8 @@ pub fn class_of_reason(reason: &str) -> DeadLetterClass {
         DeadLetterClass::Oversize
     } else if let Some(rest) = reason.strip_prefix(NOT_ECS_PREFIX) {
         DeadLetterClass::NotEcs(category_of(rest))
+    } else if let Some(name) = reason.strip_prefix(OUT_OF_RANGE_PREFIX).and_then(schema_name) {
+        DeadLetterClass::OutOfRange(name)
     } else {
         DeadLetterClass::Other
     }

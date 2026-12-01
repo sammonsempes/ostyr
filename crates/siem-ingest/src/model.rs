@@ -186,6 +186,7 @@ pub struct Link {
 pub enum DeadLetterClass {
     Oversize,
     NotEcs(Category),
+    OutOfRange(&'static str),
     Poison,
     Identity(String),
     Other,
