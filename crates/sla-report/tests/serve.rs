@@ -18,11 +18,13 @@ use sla_report::settings::{load_settings, Live};
 use sla_report::types::StateMap;
 use std::cell::Cell;
 use std::fs;
+use std::io::{self, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tempfile::tempdir;
+use tracing::Dispatch;
 
 
 const START: i64 = 1_792_368_000;
@@ -437,5 +439,50 @@ fn a_wrong_argument_count_is_a_usage_error() -> TestResult {
 fn the_pause_ends_at_once_on_a_stop_flag_and_sleeps_otherwise() -> TestResult {
     pause(Duration::from_secs(ROUND), &AtomicBool::new(true));
     pause(ONE_SECOND, &AtomicBool::new(false));
+    Ok(())
+}
+
+
+#[derive(Clone)]
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+
+impl Write for Capture {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.0.lock().map_err(|_| io::Error::other("poisoned"))?.extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+
+static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish()));
+
+
+#[test]
+fn a_hand_edited_state_is_logged_at_start() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let fixture = fixture(REPORTS, rows)?;
+    fs::write(&fixture.site.state_file, format!("{{\"weekly-web\":{END}}}"))?;
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let shared = Arc::clone(&buffer);
+            move || Capture(Arc::clone(&shared))
+        })
+        .with_ansi(false)
+        .finish();
+    let served = tracing::dispatcher::with_default(&Dispatch::new(subscriber), || {
+        serving(&fixture.site.settings_file, ONE_ROUND, early_reload()?, &|| NOW, &no_wait)
+    });
+    served?;
+    let text = String::from_utf8(buffer.lock().map_err(|_| "poisoned")?.clone())?;
+    assert!(
+        text.contains("state at start") && text.contains(&format!("last_done_end={END}")),
+        "{text}"
+    );
     Ok(())
 }

@@ -881,18 +881,25 @@ async fn the_entry_of_another_start_cannot_be_reached_with_a_guessed_or_malforme
     let fx = passkey_fixture(&zit)?;
     let id = start_id(&fx, 1, "alice").await?;
     clear_calls(&zit);
+    let runtime = live_runtime(&fx)?;
     let long = "A".repeat(ID_ENCODED_LEN + 1);
-    let spaced = format!("{} ", &id[..ID_ENCODED_LEN - 1]);
-    let tail = &id[ID_ENCODED_LEN - 1..];
-    let other = format!("{}{}", &id[..ID_ENCODED_LEN - 1], if tail == "A" { "B" } else { "A" });
-    for wrong in ["", "short", long.as_str(), spaced.as_str(), other.as_str()] {
+    let spaced = format!("{} ", "A".repeat(ID_ENCODED_LEN - 1));
+    let plus = format!("{}+", "A".repeat(ID_ENCODED_LEN - 1));
+    let unstored = "A".repeat(ID_ENCODED_LEN);
+    let malformed = ["short", long.as_str(), spaced.as_str(), plus.as_str()];
+    for key in malformed {
+        lock_ceremonies(&fx.state).insert(key.to_owned(), entry(&runtime, "127.0.0.3", Some("777"), in_an_hour()));
+    }
+    for wrong in ["", unstored.as_str(), "short", long.as_str(), spaced.as_str(), plus.as_str()] {
         assert!(
             the_one_401(&shape(finish_with(&fx, SECOND_SOURCE, wrong, &good_assertion()).await?).await?),
             "{wrong}"
         );
     }
+    assert!(malformed.iter().all(|key| lock_ceremonies(&fx.state).contains_key(*key)));
+    assert!(lock_ceremonies(&fx.state).contains_key(&id));
+    assert_eq!(held(&fx), 1 + malformed.len());
     assert!(calls_of(&zit).is_empty());
-    assert_eq!(held(&fx), 1);
     Ok(())
 }
 
