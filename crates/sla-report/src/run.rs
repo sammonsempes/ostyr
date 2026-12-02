@@ -154,6 +154,17 @@ pub fn figures_category(error: &FiguresError) -> &'static str {
         Some(FigureError::Table(_)) => "table_out_of_retention",
         Some(FigureError::Fetch(FetchError::ReaderProfileChanged(_))) => "profile_changed",
         Some(FigureError::Fetch(FetchError::Malformed(_) | FetchError::TooLarge | FetchError::TooManyPoints)) => "malformed_reply",
+        Some(FigureError::Fetch(
+            FetchError::User
+            | FetchError::Url(_)
+            | FetchError::Password(_)
+            | FetchError::PasswordEncoding(_)
+            | FetchError::CaFile(_)
+            | FetchError::Config(_)
+            | FetchError::Timeout
+            | FetchError::Database,
+        )) => "settings",
+        Some(FigureError::Fetch(FetchError::Stopped)) => "stopped",
         Some(FigureError::Fetch(_)) => "transport",
         Some(FigureError::Timestamp(_) | FigureError::Sla(_)) => "invalid_figure",
         None => "unknown",
@@ -191,7 +202,9 @@ pub fn step_period(
             },
             Some(error) => {
                 let category = failure_category(&error);
-                tracing::warn!(period_start = period.start, category, "period not written, definition stopped: {error}");
+                let definition_id = definition.id.as_str();
+                let period_start = period.start;
+                tracing::warn!(definition_id, period_start, category, "definition stopped: {error}");
                 DefinitionRun {
                     progress: add_progress(total, failed_progress()),
                     stopped: true,
