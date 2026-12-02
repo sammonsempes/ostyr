@@ -10,7 +10,7 @@ use crate::server::public_refusal;
 use crate::state::{auth_context, auth_inputs, lock_auth};
 use crate::types::SharedState;
 use crate::zitadel_flow::ensure_local_login;
-use crate::zitadel_passkey_flow::zitadel_passkey_start;
+use crate::zitadel_passkey_flow::{zitadel_passkey_finish, zitadel_passkey_start};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
 use axum::response::{IntoResponse, Response};
@@ -323,6 +323,15 @@ pub async fn start_dispatch(app: &SharedState, request_id: &str, peer: IpAddr, b
 }
 
 
+/// With `zitadel_login` set the finish settles through Zitadel's session API; otherwise it is the local `core-auth` flow.
+pub async fn finish_dispatch(app: &SharedState, request_id: &str, peer: IpAddr, body: &[u8]) -> Result<Response, ApiError> {
+    match app.oidc.load_full().filter(|runtime| runtime.zitadel.is_some()) {
+        Some(runtime) => zitadel_passkey_finish(app, &runtime, request_id, peer, body).await,
+        None => finish_flow(app, request_id, peer, body),
+    }
+}
+
+
 #[utoipa::path(
     post,
     path = "/auth/passkey/start",
@@ -366,5 +375,5 @@ pub async fn finish_endpoint(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     body: Bytes,
 ) -> Response {
-    reply(finish_flow(&app, &request_id.0, peer.ip(), &body))
+    reply(finish_dispatch(&app, &request_id.0, peer.ip(), &body).await)
 }

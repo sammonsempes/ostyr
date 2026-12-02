@@ -848,10 +848,10 @@ async fn the_local_login_routes_answer_401_on_this_path() -> TestResult {
     let before = call_count(&zit);
     let start = send_from(&fx.router, client(1), request("POST", "/auth/passkey/start", None, Body::from("{}"))?).await?;
     assert_eq!(start.status(), StatusCode::SERVICE_UNAVAILABLE);
-    for (method, path) in [("POST", "/auth/passkey/finish"), ("GET", "/auth/oidc/start")] {
-        let response = send_from(&fx.router, client(1), request(method, path, None, Body::from("{}"))?).await?;
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
-    }
+    let finish = send_from(&fx.router, client(1), request("POST", "/auth/passkey/finish", None, Body::from("{}"))?).await?;
+    assert_eq!(finish.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let hosted = send_from(&fx.router, client(1), request("GET", "/auth/oidc/start", None, Body::from("{}"))?).await?;
+    assert_eq!(hosted.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(call_count(&zit), before);
     assert!(pending_empty(&fx)?);
     Ok(())

@@ -1021,7 +1021,7 @@ async fn every_start_waits_for_the_floor_after_its_zitadel_calls() -> TestResult
 
 
 #[tokio::test]
-async fn a_refusal_after_admission_is_floored_and_one_before_it_is_not() -> TestResult {
+async fn a_refusal_after_a_zitadel_call_is_floored_and_a_cap_refusal_or_one_before_admission_is_not() -> TestResult {
     let zit = new_zit();
     lock(&zit.flags).authorize_fails = true;
     let fx = passkey_fixture(&zit)?;
@@ -1034,8 +1034,16 @@ async fn a_refusal_after_admission_is_floored_and_one_before_it_is_not() -> Test
         .extend((0..PASSKEY_PENDING_PER_SOURCE).map(|i| (format!("held-{i}"), entry(&runtime, SOURCE_ONE, None, in_an_hour()))));
     clear_calls(&zit);
     assert_eq!(start_user(&fx.router, 1, "alice").await?.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(floors_of(&zit), [0]);
-    lock(&zit.floors).clear();
+    assert!(floors_of(&zit).is_empty());
+    assert!(calls_of(&zit).is_empty());
+    let global = live_runtime(&fx)?;
+    core_api::zitadel_passkey_flow::lock_ceremonies(&fx.state)
+        .extend((0..FILLED_SOURCES).map(|i| (format!("full-{i}"), entry(&global, &format!("s{i}"), None, in_an_hour()))));
+    assert_eq!(
+        start_user(&fx.router, SECOND_SOURCE, "alice").await?.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert!(floors_of(&zit).is_empty());
     assert_eq!(start_as(&fx.router, 1, &json!({"extra": 1})).await?.status(), StatusCode::BAD_REQUEST);
     assert!(floors_of(&zit).is_empty());
     Ok(())

@@ -438,6 +438,15 @@ pub struct ZitadelStartBody {
 }
 
 
+/// `POST /auth/passkey/finish` on the Zitadel path: the response stays raw until `parse_assertion` bounds and types it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZitadelFinishBody {
+    pub challenge_id: String,
+    pub response: Box<serde_json::value::RawValue>,
+}
+
+
 /// The options core-api rebuilds itself, never forwarded from Zitadel: no `allowCredentials`, so only discoverable credentials answer.
 #[derive(Debug, Serialize)]
 pub struct ZitadelPublicKey {
