@@ -86,6 +86,10 @@ pub const ASSERTION_REPLAYED_ID: &str = "COMMAND-Ioqu5";
 pub const USER_NOT_ACTIVE_ID: &str = "COMMAND-Df4b3";
 
 
+/// An assertion sent after the session's 120 s lifetime (measured live on v4.20.6): 400.
+pub const SESSION_EXPIRED_ID: &str = "COMMAND-Hkl3d";
+
+
 pub const START_LISTED_IDS: [&str; 4] = [
     crate::zitadel_login::USER_UNKNOWN_ID,
     crate::zitadel_login::USER_INACTIVE_ID,
@@ -94,9 +98,10 @@ pub const START_LISTED_IDS: [&str; 4] = [
 ];
 
 
-pub const ASSERT_LISTED_IDS: [&str; 4] = [
+pub const ASSERT_LISTED_IDS: [&str; 5] = [
     ASSERTION_REFUSED_ID,
     ASSERTION_REPLAYED_ID,
+    SESSION_EXPIRED_ID,
     crate::zitadel_login::USER_INACTIVE_ID,
     USER_NOT_ACTIVE_ID,
 ];

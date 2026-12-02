@@ -87,6 +87,10 @@ pub const ERROR_ID_PART_MAX: usize = 16;
 pub const REQUIRED_AMR: [&str; 2] = ["pwd", "otp"];
 
 
+/// The only `amr` of a passkey deployment: Zitadel's ID token after a passkey login has `["user", "mfa"]`, and the check demands every listed method.
+pub const PASSKEY_AMR: [&str; 1] = ["mfa"];
+
+
 pub const SECRET_TEXT_MAX: usize = 4_096;
 
 
@@ -215,6 +219,14 @@ pub struct ZitadelConfig {
 }
 
 
+/// What the one `oidc.mfa_amr` of the deployment says about the first factor: a password with a TOTP code, or a passkey alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginMode {
+    Password,
+    Passkey,
+}
+
+
 /// One login's snapshot of the provider settings: swapped whole with its `OidcRuntime`, never mixed.
 pub struct ZitadelRuntime {
     pub config: ZitadelConfig,
@@ -226,6 +238,7 @@ pub struct ZitadelRuntime {
     pub unknown_refusals: AtomicU64,
     pub fingerprint: String,
     pub rp_origin: Option<String>,
+    pub mode: LoginMode,
 }
 
 
@@ -361,14 +374,16 @@ pub fn login_prefix(text: &str) -> Option<String> {
 }
 
 
-/// The `oidc` file the Zitadel path runs under: its organisation is the tenant's, and the ID token must prove both factors.
-pub fn check_oidc_policy(config: &ZitadelConfig, oidc: &OidcConfig) -> Result<(), &'static str> {
+/// The `oidc` file the Zitadel path runs under: its organisation is the tenant's, and `mfa_amr` is `pwd` and `otp` (password mode) or exactly `[mfa]` (passkey mode).
+pub fn check_oidc_policy(config: &ZitadelConfig, oidc: &OidcConfig) -> Result<LoginMode, &'static str> {
     if oidc.organisation_id.as_deref() != Some(config.organisation_id.as_str()) {
         Err("the oidc file must set organisation_id to the zitadel_login organisation_id")
-    } else if REQUIRED_AMR.iter().any(|method| !oidc.mfa_amr.iter().any(|listed| listed == method)) {
-        Err("the oidc file mfa_amr must list pwd and otp")
+    } else if oidc.mfa_amr == PASSKEY_AMR {
+        Ok(LoginMode::Passkey)
+    } else if REQUIRED_AMR.iter().all(|method| oidc.mfa_amr.iter().any(|listed| listed == method)) {
+        Ok(LoginMode::Password)
     } else {
-        Ok(())
+        Err("the oidc file mfa_amr must list pwd and otp, or be exactly [mfa]")
     }
 }
 
@@ -483,8 +498,11 @@ pub fn load_zitadel(path: &Path, oidc: &OidcConfig) -> Result<ZitadelRuntime, St
     let text = String::from_utf8_lossy(&bytes);
     let config: ZitadelConfig = parse_document(&text, &path.display().to_string())?;
     let (origin, login_prefix) = check_config(&config, &oidc.issuer).map_err(zitadel_file_error)?;
-    check_oidc_policy(&config, oidc).map_err(zitadel_file_error)?;
+    let mode = check_oidc_policy(&config, oidc).map_err(zitadel_file_error)?;
     let rp_origin = check_passkey_party(&config).map_err(zitadel_file_error)?;
+    if mode == LoginMode::Password || rp_origin.is_none() {
+        tracing::warn!("zitadel passkey login routes are unavailable: they need mfa_amr [mfa], rp_id and rp_origin");
+    }
     let ca_pem = config.ca_file.as_deref().map(read_public).transpose()?;
     let agent = provider_agent(ca_pem.as_deref())?;
     let token_file = config.login_client_token_file.clone();
@@ -499,6 +517,7 @@ pub fn load_zitadel(path: &Path, oidc: &OidcConfig) -> Result<ZitadelRuntime, St
         unknown_refusals: AtomicU64::new(0),
         fingerprint,
         rp_origin,
+        mode,
     })
 }
 

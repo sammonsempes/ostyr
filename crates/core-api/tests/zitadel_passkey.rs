@@ -5,7 +5,8 @@ mod types;
 
 
 use core_api::zitadel_login::{
-    check_passkey_party, CallLimits, Granted, ZitadelConfig, ZitadelError, ZitadelRuntime, LOGIN_SESSION_LIFETIME_SECONDS, SESSION_CREATE_LIMITS,
+    check_passkey_party, CallLimits, Granted, LoginMode, ZitadelConfig, ZitadelError, ZitadelRuntime, LOGIN_SESSION_LIFETIME_SECONDS,
+    SESSION_CREATE_LIMITS,
 };
 use core_api::zitadel_passkey::{
     check_client_data, check_passkey_session, parse_assertion, passkey_login, set_passkey_assertion, start_passkey_session, PasskeyAssertion,
@@ -179,7 +180,8 @@ const LISTED_START: [(u16, &str); 4] = [
 ];
 
 
-const LISTED_ASSERT: [(u16, &str); 5] = [
+const LISTED_ASSERT: [(u16, &str); 6] = [
+    (STATUS_BAD_REQUEST, "COMMAND-Hkl3d"),
     (STATUS_ERROR, "WEBAU-3M9si"),
     (STATUS_BAD_REQUEST, "COMMAND-Ioqu5"),
     (STATUS_BAD_REQUEST, "SESSION-Gj4ko"),
@@ -367,6 +369,7 @@ fn runtime_with(
         unknown_refusals: Default::default(),
         fingerprint: "test".to_owned(),
         rp_origin: rp_origin.and_then(|text| check_passkey_party(&zitadel_config(rp_id, Some(text))).ok().flatten()),
+        mode: LoginMode::Passkey,
     }
 }
 
@@ -694,6 +697,22 @@ fn every_listed_assertion_refusal_maps_to_assertion_refused() -> TestResult {
         assert_eq!(assert_error(*status, &error_body(id))?, Some(ZitadelError::AssertionRefused), "{id}");
         Ok(())
     })
+}
+
+
+#[test]
+fn an_expired_session_assertion_is_a_listed_refusal_never_counted_as_unknown() -> TestResult {
+    let standin = standin();
+    let runtime = runtime(&standin);
+    let challenge = start(&runtime)?;
+    let assertion = assertion_of(&good_parts())?;
+    for (status, id) in LISTED_ASSERT {
+        override_with(&standin, "PATCH /v2/sessions/555", status, &error_body(id));
+        let outcome = set_passkey_assertion(&runtime, &token(), &challenge.session, &assertion);
+        assert_eq!(outcome.err(), Some(ZitadelError::AssertionRefused), "{id}");
+    }
+    assert_eq!(runtime.unknown_refusals.load(Ordering::Relaxed), 0);
+    Ok(())
 }
 
 

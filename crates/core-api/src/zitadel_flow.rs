@@ -6,7 +6,9 @@ use crate::oidc::{admit_with_room, count_callback_failure, deny, fetch, oidc_con
 use crate::routes::{check_room, REASON_LOCKED, TOKEN_TYPE};
 use crate::server::admit_connection;
 use crate::state::{auth_context, auth_inputs, lock_auth};
-use crate::zitadel_login::{decoy_check, open_auth_request, zitadel_login, AuthRequest, Credentials, ZitadelError, ZitadelRuntime, REFUSED_CODE};
+use crate::zitadel_login::{
+    decoy_check, open_auth_request, zitadel_login, AuthRequest, Credentials, Granted, LoginMode, ZitadelError, ZitadelRuntime, REFUSED_CODE,
+};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use core_audit::model::Outcome;
@@ -55,6 +57,9 @@ pub const REASON_RELOADED: &str = "reloaded";
 
 
 pub const REASON_BUSY: &str = "busy";
+
+
+pub const REASON_PASSWORD_DISABLED: &str = "password_disabled";
 
 
 pub const SCOPE_ACCOUNT: &str = "account";
@@ -389,6 +394,23 @@ pub fn failed_check(
 }
 
 
+/// The code exchange and the settlement of a granted login; the Zitadel session is kept only once `settle` returned Ok.
+pub fn settle_granted(
+    app: &ApiState,
+    runtime: &OidcRuntime,
+    request_id: &str,
+    source: &str,
+    granted: &mut Granted<'_>,
+) -> Result<SecretString, ApiError> {
+    let (pending, taken_generation) = take_login(app, runtime, request_id, &granted.callback)?;
+    let identity = fetch(runtime, pending, &granted.callback.code).map_err(|denial| exchange_refusal(app, request_id, source, denial))?;
+    let binding = (taken_generation, Some(granted.session.id.as_str()));
+    let token = settle(app, runtime, request_id, &identity, &granted.callback, binding).map_err(uniform_denial)?;
+    granted.session.keep = true;
+    Ok(token)
+}
+
+
 pub fn proceed(
     app: &ApiState,
     runtime: &OidcRuntime,
@@ -419,11 +441,7 @@ pub fn proceed(
             ApiError::InvalidCredentials,
         ))
     } else {
-        let (pending, taken_generation) = take_login(app, runtime, request_id, &granted.callback)?;
-        let identity = fetch(runtime, pending, &granted.callback.code).map_err(|denial| exchange_refusal(app, request_id, source, denial))?;
-        let binding = (taken_generation, Some(granted.session.id.as_str()));
-        let token = settle(app, runtime, request_id, &identity, &granted.callback, binding).map_err(uniform_denial)?;
-        granted.session.keep = true;
+        let token = settle_granted(app, runtime, request_id, source, &mut granted)?;
         clear_account_failures(app, name, source);
         Ok(token)
     }
@@ -458,8 +476,31 @@ pub fn flow_on_worker(app: &ApiState, runtime: &OidcRuntime, request_id: &str, r
 }
 
 
-/// The whole flow, `Granted` included, runs inside `spawn_blocking`: a slow Zitadel never holds an async worker.
+/// In passkey mode the password route is closed: the one 401, audited `password_disabled`, no Zitadel call.
 pub async fn zitadel_login_flow(
+    app: &Arc<ApiState>,
+    runtime: Arc<OidcRuntime>,
+    request_id: &str,
+    peer: IpAddr,
+    body: LoginBody,
+) -> Result<Response, ApiError> {
+    if runtime.zitadel.as_ref().is_some_and(|zitadel| zitadel.mode == LoginMode::Passkey) {
+        Err(refusal(
+            app,
+            request_id,
+            &rate_key(peer).to_string(),
+            REASON_PASSWORD_DISABLED,
+            Outcome::Denied,
+            ApiError::InvalidCredentials,
+        ))
+    } else {
+        password_login_flow(app, runtime, request_id, peer, body).await
+    }
+}
+
+
+/// The whole flow, `Granted` included, runs inside `spawn_blocking`: a slow Zitadel never holds an async worker.
+pub async fn password_login_flow(
     app: &Arc<ApiState>,
     runtime: Arc<OidcRuntime>,
     request_id: &str,

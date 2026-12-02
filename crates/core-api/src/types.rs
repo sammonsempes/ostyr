@@ -61,6 +61,10 @@ pub type VerifyPasswordFn = fn(&str, &str) -> Result<bool, AuthError>;
 pub type SharedHttpFn = Box<dyn Fn(HttpRequest) -> Result<HttpResponse, io::Error> + Send + Sync>;
 
 
+/// Holds a passkey start reply back until the floor after admission has passed; tests pass a recording fake.
+pub type FloorFn = fn(&crate::model::OidcRuntime, std::time::Instant);
+
+
 pub type ZitadelHttpFn = Box<dyn Fn(HttpRequest, crate::zitadel_login::CallLimits) -> Result<HttpResponse, io::Error> + Send + Sync>;
 
 
@@ -73,6 +77,10 @@ pub type IdpFlights = Mutex<BTreeMap<String, Flight>>;
 
 /// The verdict of a session check, empty until the check task has committed.
 pub type Flight = tokio::sync::watch::Receiver<Option<crate::idp_check::IdpVerdict>>;
+
+
+/// The passkey ceremonies in flight through Zitadel, by challenge id.
+pub type Ceremonies = Mutex<BTreeMap<String, crate::model::Ceremony>>;
 
 
 pub type SharedLimits = Arc<ArcSwap<Limits>>;

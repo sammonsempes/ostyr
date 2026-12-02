@@ -83,6 +83,10 @@ pub struct ApiState {
     pub zitadel_decoy_misses: AtomicU64,
     pub zitadel_down: AtomicBool,
     pub zitadel_outages: AtomicU64,
+    pub passkey_ceremonies: crate::types::Ceremonies,
+    pub ceremony_source_refused: AtomicU64,
+    pub ceremony_refused: AtomicU64,
+    pub passkey_floor: crate::types::FloorFn,
     pub idp_pool: DetachedPool,
     pub idp_flights: crate::types::IdpFlights,
     pub idp_deferred: AtomicU64,
@@ -172,6 +176,31 @@ pub struct OidcRuntime {
     pub generations: crate::types::PendingGenerations,
     pub refresh: core_auth::oidc::KeyRefreshGate,
     pub zitadel: Option<crate::zitadel_login::ZitadelRuntime>,
+}
+
+
+/// One passkey login started through Zitadel and not yet finished: held server side, keyed by a random id the browser echoes back.
+pub struct Ceremony {
+    pub runtime: Arc<OidcRuntime>,
+    pub source: String,
+    pub expires: OffsetDateTime,
+    pub stage: Stage,
+}
+
+
+/// A reservation counts against the caps from before the first Zitadel call; it becomes `Open` when the challenge exists.
+pub enum Stage {
+    Reserved,
+    Open(Box<Opened>),
+}
+
+
+/// The Zitadel side of a ceremony: the challenge session (none when the decoy user was missing too), the auth request and the decoy flag.
+pub struct Opened {
+    pub challenge: Option<crate::zitadel_passkey::PasskeyChallenge>,
+    pub request: crate::zitadel_login::AuthRequest,
+    pub username: Option<String>,
+    pub decoy: bool,
 }
 
 
@@ -398,6 +427,49 @@ pub struct PasskeyStartReply {
     pub challenge_id: String,
     #[schema(value_type = Object)]
     pub options: RequestChallengeResponse,
+}
+
+
+/// `POST /auth/passkey/start` on the Zitadel path: `{username}` only.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZitadelStartBody {
+    pub username: String,
+}
+
+
+/// `POST /auth/passkey/finish` on the Zitadel path: the response stays raw until `parse_assertion` bounds and types it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZitadelFinishBody {
+    pub challenge_id: String,
+    pub response: Box<serde_json::value::RawValue>,
+}
+
+
+/// The options core-api rebuilds itself, never forwarded from Zitadel: no `allowCredentials`, so only discoverable credentials answer.
+#[derive(Debug, Serialize)]
+pub struct ZitadelPublicKey {
+    pub challenge: String,
+    #[serde(rename = "rpId")]
+    pub rp_id: String,
+    pub timeout: u64,
+    #[serde(rename = "userVerification")]
+    pub user_verification: String,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct ZitadelOptions {
+    #[serde(rename = "publicKey")]
+    pub public_key: ZitadelPublicKey,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct ZitadelStartReply {
+    pub challenge_id: String,
+    pub options: ZitadelOptions,
 }
 
 
