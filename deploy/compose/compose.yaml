@@ -234,6 +234,8 @@ services:
         condition: service_completed_successfully
       clickhouse:
         condition: service_healthy
+      chschema:
+        condition: service_completed_successfully
     secrets: [pg_ca, clickhouse_ingest_password, nats_siem_password]
     volumes:
       - ./config:/etc/ostyr:ro

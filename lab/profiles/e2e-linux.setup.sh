@@ -26,6 +26,7 @@ readonly MUSL_TARGET="x86_64-unknown-linux-musl"
 readonly STORE_KEY_BYTES=32
 readonly STREAM_DUPLICATE_WINDOW_NS=600000000000
 readonly CONSUMER_ACK_WAIT="30s"
+readonly DEDUP_WINDOW=100000
 readonly SERVICES=(event-gateway relay siem-ingest detection alerts-api web-ui)
 
 lab_state="${1:?usage: e2e-linux.setup.sh <lab-state-dir> <lab-prefix>}"
@@ -329,10 +330,11 @@ client_target="$client_user@$client_address"
 log "installing on the datastore VM"
 tar -C "$stage/datastore" --owner=0 --group=0 -cf - . | ssh "${ssh_options[@]}" "$datastore_target" "sudo tar -C / -xpf -"
 scp "${ssh_options[@]}" "$repo_dir/lab/tests/fixtures/e2e-events.sql" "$datastore_target:/tmp/e2e-events.sql"
-ssh "${ssh_options[@]}" "$datastore_target" "sudo bash -s $STREAM_DUPLICATE_WINDOW_NS $CONSUMER_ACK_WAIT" <<'REMOTE'
+ssh "${ssh_options[@]}" "$datastore_target" "sudo bash -s $STREAM_DUPLICATE_WINDOW_NS $CONSUMER_ACK_WAIT $DEDUP_WINDOW" <<'REMOTE'
 set -euo pipefail
 duplicate_window_ns="$1"
 ACK_WAIT="$2"
+DEDUP_WINDOW="$3"
 source /etc/ostyr-lab/datastore.env
 for service_user in ostyr-gateway ostyr-relay ostyr-siem ostyr-detection ostyr-alerts ostyr-web; do
     id "$service_user" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin "$service_user"
@@ -369,6 +371,9 @@ clickhouse() {
 clickhouse 'CREATE DATABASE IF NOT EXISTS ostyr'
 clickhouse "$(cat /tmp/e2e-events.sql)"
 rm -f /tmp/e2e-events.sql
+clickhouse "ALTER TABLE ostyr.events MODIFY SETTING non_replicated_deduplication_window = $DEDUP_WINDOW"
+dedup_window="$(clickhouse "SELECT extract(engine_full, 'non_replicated_deduplication_window = ([0-9]+)') FROM system.tables WHERE database = 'ostyr' AND name = 'events'")"
+[[ "$dedup_window" == "$DEDUP_WINDOW" ]] || { echo "events deduplication window is '$dedup_window', expected $DEDUP_WINDOW" >&2; exit 1; }
 export NATS_PASSWORD
 nats() {
     /usr/local/share/ostyr-lab/client/nats --server "tls://$DATASTORE_DOMAIN:$NATS_PORT" --tlsfirst --tlsca "$DATASTORE_CA" --user "$NATS_USER" "$@"

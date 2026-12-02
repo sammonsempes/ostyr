@@ -454,6 +454,12 @@ pub fn stored_nanos(message: &jetstream::Message) -> Option<u64> {
 }
 
 
+/// The stream sequence of a message; none when the reply carries no usable one.
+pub fn stream_sequence(message: &jetstream::Message) -> Option<u64> {
+    message.info().ok().map(|info| info.stream_sequence)
+}
+
+
 /// A message with more headers than the cap is split off to be terminated, the rest become deliveries with a session token each.
 pub fn admit_messages(
     session: &mut Session,
@@ -472,6 +478,7 @@ pub fn admit_messages(
                 token,
                 message_ids: message_ids(&message),
                 stored_nanos: stored_nanos(&message),
+                stream_sequence: stream_sequence(&message),
             };
             session.held.insert(token, message);
             delivery

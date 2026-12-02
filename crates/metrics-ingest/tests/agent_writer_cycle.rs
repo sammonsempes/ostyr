@@ -47,6 +47,7 @@ fn delivery(index: usize) -> Delivery {
         token: u64::try_from(index).unwrap_or(u64::MAX),
         message_ids: vec![format!("a:agent-{index}:1:0")],
         stored_nanos: Some(NOW),
+        stream_sequence: None,
     }
 }
 

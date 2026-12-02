@@ -3,6 +3,7 @@
 pub mod batcher;
 pub mod clickhouse;
 pub mod dead;
+pub mod dedup;
 pub mod error;
 pub mod logging;
 pub mod model;

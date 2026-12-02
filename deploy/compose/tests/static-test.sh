@@ -13,6 +13,7 @@ readonly PROOF_FILE="${STATIC_TEST_PROOF_FILE:-$COMPOSE_DIR/tests/install-proof.
 readonly MARK_FILE="${STATIC_TEST_MARK_FILE:-$TESTS_DIR/mark-nats-passwords.sh}"
 readonly CH_CONFIG_FILE="${STATIC_TEST_CH_CONFIG_FILE:-$COMPOSE_DIR/config/clickhouse-config.xml}"
 readonly CH_SCHEMA_FILE="${STATIC_TEST_CH_SCHEMA_FILE:-$COMPOSE_DIR/config/clickhouse-schema.sql}"
+readonly CH_APPLY_FILE="${STATIC_TEST_CH_APPLY_FILE:-$COMPOSE_DIR/config/clickhouse-apply.sh}"
 readonly DOCKERFILE="${STATIC_TEST_DOCKERFILE:-$COMPOSE_DIR/image/Dockerfile}"
 readonly BUILD_FILE="${STATIC_TEST_BUILD_FILE:-$COMPOSE_DIR/build.sh}"
 readonly RBAC_SOURCE="${STATIC_TEST_RBAC_SOURCE:-$COMPOSE_DIR/../../crates/core-auth/src/rbac.rs}"
@@ -205,6 +206,11 @@ services_wait_for_natsinit() {
         named_service "$name" | grep -qx '      natsinit:' || return 1
         [[ "$(named_service "$name" | grep -A1 -x '      natsinit:' | tail -n 1)" == '        condition: service_completed_successfully' ]] || return 1
     done
+}
+
+siem_waits_for_chschema() {
+    named_service siem | grep -qx '      chschema:' \
+        && [[ "$(named_service siem | grep -A1 -x '      chschema:' | tail -n 1)" == '        condition: service_completed_successfully' ]]
 }
 
 readonly ZITADEL_IMAGE='ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363'
@@ -713,7 +719,8 @@ clickhouse_users_are_least_privilege() {
         && grep -qF '<query>GRANT SELECT ON $CLICKHOUSE_DATABASE.*</query>' <<<"$users" \
         && grep -qF '<query>GRANT INSERT ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF '<query>GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples</query>' <<<"$users" \
-        && [[ "$(grep -o 'GRANT ' <<<"$users" | wc -l)" -eq 5 ]] \
+        && [[ "$(grep -o 'GRANT ' <<<"$users" | wc -l)" -eq 6 ]] \
+        && grep -qF '<query>GRANT ALTER MODIFY SETTING ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF '<query>GRANT SELECT ON $CLICKHOUSE_DATABASE.events</query>' <<<"$users" \
         && grep -qF "<filter>tenant = '\$EVENTS_TENANT'</filter>" <<<"$users" && [[ "$(grep -c '<filter>' <<<"$users")" -eq 1 ]] \
         && grep -qx 'readonly EVENTS_TENANT=default' "$CH_INIT_FILE" \
@@ -722,6 +729,14 @@ clickhouse_users_are_least_privilege() {
 
 clickhouse_schema_is_idempotent() {
     ! grep '^CREATE ' "$CH_SCHEMA_FILE" | grep -q -v 'IF NOT EXISTS' && grep -q '^CREATE TABLE IF NOT EXISTS `events`$' "$CH_SCHEMA_FILE"
+}
+
+clickhouse_apply_sets_the_dedup_window() {
+    grep -qx 'readonly DEDUP_WINDOW=100000' "$CH_APPLY_FILE" \
+        && grep -qF "printf 'ALTER TABLE events MODIFY SETTING non_replicated_deduplication_window = %s' \"\$DEDUP_WINDOW\" >\"\$STATEMENT_FILE\"" "$CH_APPLY_FILE" \
+        && grep -qF "extract(engine_full, 'non_replicated_deduplication_window = ([0-9]+)') FROM system.tables" "$CH_APPLY_FILE" \
+        && grep -qF 'if [[ "$window" != "$DEDUP_WINDOW" ]]; then' "$CH_APPLY_FILE" \
+        && [[ "$(grep -c 'non_replicated_deduplication_window' "$CH_APPLY_FILE")" -eq 2 ]]
 }
 
 clickhouse_views_run_as_schema() {
@@ -1248,6 +1263,7 @@ expect "the metricalerts service is hardened, runs as 65527 and holds only the C
 expect "the detection service is hardened, runs as 65526 and holds only the CA, its password copy and its NATS password" detection_is_hardened
 expect "the natsinit service is hardened, runs as 65525 and holds only the CA and its admin password copy" natsinit_is_hardened
 expect "siem, metrics, detection and gateway start only after natsinit completed successfully" services_wait_for_natsinit
+expect "siem starts only after chschema completed successfully" siem_waits_for_chschema
 expect "the natsinit script reads the password from the secret file, never changes or deletes, and compares every field" natsinit_script_is_pinned
 expect "init.sh makes the natsinit password copy for 65525" init_makes_the_natsinit_secret
 expect "the detection settings file names only its own secrets and state directory" detection_file_uses_only_its_secrets
@@ -1281,6 +1297,7 @@ expect "ClickHouse has no default user, five hashed users on the compose subnet 
 expect "the ClickHouse schema file creates every object with IF NOT EXISTS" clickhouse_schema_is_idempotent
 expect "the ClickHouse materialised views run as schema, so the metrics writer needs no SELECT" clickhouse_views_run_as_schema
 expect "ClickHouse answers only POST / and GET /ping, no web page" clickhouse_serves_no_web_page
+expect "the chschema script sets the events deduplication window and reads it back" clickhouse_apply_sets_the_dedup_window
 expect "init.sh refuses a users file that differs from the rendered one" clickhouse_init_refuses_other_users
 expect "the chschema service keeps its data and log directories on tmpfs" chschema_has '^      - /var/lib/clickhouse$'
 expect "the ClickHouse certificate names DNS:clickhouse only" grep -qF 'make_leaf clickhouse_server clickhouse DNS:clickhouse "$scratch"' "$COMPOSE_DIR/init.sh"

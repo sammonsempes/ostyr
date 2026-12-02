@@ -48,6 +48,7 @@ fn document(text: &str) -> Document {
     Document {
         payload: text.as_bytes().to_vec(),
         timestamp: OffsetDateTime::UNIX_EPOCH,
+        identity: None,
     }
 }
 

@@ -54,6 +54,7 @@ NATSINIT_SECRETS = "    secrets: [pg_ca, nats_init_password]\n"
 NATSINIT_VOLUME = "      - ./config/nats-init.sh:/etc/ostyr-nats/init.sh:ro\n"
 NATSINIT_IMAGE = "    image: natsio/nats-box:0.19.7@sha256:ffce8bd103383f179f8c7f11cf645726acf5d17280706c530c3b342dbe16334c\n"
 WAIT_NATSINIT = "      natsinit:\n        condition: service_completed_successfully\n"
+WAIT_CHSCHEMA = "      chschema:\n        condition: service_completed_successfully\n"
 WAIT_NATS_ONLY = "      nats:\n        condition: service_started\n"
 
 
@@ -265,7 +266,11 @@ MUTANTS = {
     "metrics_waits_nats_only": lambda text: replace_in_whole_service(text, "  metrics:\n", WAIT_NATSINIT, WAIT_NATS_ONLY),
     "detection_waits_nats_only": lambda text: replace_in_whole_service(text, "  detection:\n", WAIT_NATSINIT, WAIT_NATS_ONLY),
     "gateway_waits_nats_only": lambda text: replace_in_whole_service(text, "  gateway:\n", WAIT_NATSINIT, WAIT_NATS_ONLY),
-    "siem_waits_started_only": lambda text: replace_in_whole_service(text, "  siem:\n", "condition: service_completed_successfully", "condition: service_started"),
+    "siem_chschema_dropped": lambda text: replace_in_whole_service(text, "  siem:\n", WAIT_CHSCHEMA, ""),
+    "siem_chschema_started_only": lambda text: replace_in_whole_service(
+        text, "  siem:\n", WAIT_CHSCHEMA, "      chschema:\n        condition: service_started\n"
+    ),
+    "siem_waits_started_only": lambda text: replace_in_whole_service(text, "  siem:\n", WAIT_NATSINIT, "      natsinit:\n        condition: service_started\n"),
     "zitadel_publish": lambda text: replace_in_whole_service(text, "\n  zitadel:\n", "    secrets: [zitadel_db, zitadel_masterkey, zitadel_tls_key", '    ports:\n      - "0.0.0.0:8080:8080"\n    secrets: [zitadel_db, zitadel_masterkey, zitadel_tls_key'),
     "zitadel_on_default": lambda text: replace_in_whole_service(text, "\n  zitadel:\n", "      zitadel_net: {}\n", "      zitadel_net: {}\n      default: {}\n"),
     "zitadel_env_masterkey": lambda text: replace_in_whole_service(text, "\n  zitadel:\n", "    sysctls:\n", "    environment:\n      RUST_LOG: info\n    sysctls:\n"),

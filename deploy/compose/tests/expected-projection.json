@@ -1018,6 +1018,10 @@
         "/etc/ostyr/siem-ingest.yaml"
       ],
       "depends_on": {
+        "chschema": {
+          "condition": "service_completed_successfully",
+          "required": true
+        },
         "clickhouse": {
           "condition": "service_healthy",
           "required": true
