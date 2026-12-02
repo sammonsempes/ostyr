@@ -4857,12 +4857,18 @@ dependencies = [
 name = "passkey-enrol"
 version = "0.0.0"
 dependencies = [
+ "core-api",
  "core-pg",
  "data-encoding",
  "getrandom 0.4.3",
+ "openidconnect",
  "pg-fake",
  "rcgen",
  "secrecy",
+ "serde",
+ "serde_bytes",
+ "serde_cbor_2",
+ "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
@@ -4870,6 +4876,7 @@ dependencies = [
  "tokio-postgres",
  "tracing",
  "tracing-subscriber",
+ "visible-text",
  "zeroize",
 ]
 

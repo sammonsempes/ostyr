@@ -24,3 +24,33 @@ pub enum EnrolError {
     #[error("the database refused: {0}")]
     Pg(#[from] PgError),
 }
+
+
+/// Fixed texts only: never serde text, never a byte of the peer's input.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum CeremonyError {
+    #[error("the credential is malformed")]
+    Malformed,
+    #[error("the client data is refused")]
+    ClientData,
+    #[error("the attestation is refused")]
+    Attestation,
+    #[error("the authenticator data is refused")]
+    AuthData,
+    #[error("the creation options are refused")]
+    Options,
+    #[error("the enrolment link is refused")]
+    Link,
+}
+
+
+/// What a Zitadel call refused: fixed texts only, never provider text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ZitadelFault {
+    #[error("the user cannot be enrolled")]
+    NotUsable,
+    #[error("the identity provider is unavailable")]
+    Unavailable,
+    #[error("the identity provider returned creation options that are refused")]
+    Options,
+}
