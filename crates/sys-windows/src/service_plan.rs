@@ -133,6 +133,9 @@ const MASK_ADMINISTRATORS: u32 = 0x000F_01FF;
 const MASK_READERS: u32 = 0x0002_008D;
 
 
+pub const SERVICE_MODE_WORD: &str = "service";
+
+
 const PROGRAM_EXTENSION: &str = ".exe";
 
 
@@ -255,6 +258,15 @@ pub fn check_readback_size(name: &str, image: &str) -> Result<(), ServiceError> 
 }
 
 
+/// The arguments that must be absolute local paths with their positions: all but a first argument that is exactly `SERVICE_MODE_WORD`.
+pub fn path_arguments(arguments: &[String]) -> impl Iterator<Item = (usize, &String)> {
+    arguments
+        .iter()
+        .enumerate()
+        .filter(|(index, argument)| *index != 0 || argument.as_str() != SERVICE_MODE_WORD)
+}
+
+
 /// The image path: the quoted executable then each argument quoted, every field checked, at most `MAX_COMMAND_LINE_UNITS` units.
 pub fn image_path(spec: &ServiceSpec) -> Result<String, ServiceError> {
     validate_service_name(&spec.name)?;
@@ -268,10 +280,7 @@ pub fn image_path(spec: &ServiceSpec) -> Result<String, ServiceError> {
             path: spec.executable.clone(),
             reason: "not an .exe",
         })?;
-    spec.arguments
-        .iter()
-        .enumerate()
-        .try_for_each(|(index, argument)| check_image_field(&format!("argument {index}"), argument))?;
+    path_arguments(&spec.arguments).try_for_each(|(index, argument)| check_image_field(&format!("argument {index}"), argument))?;
     let arguments = spec.arguments.iter().map(String::as_str).collect::<Vec<_>>();
     let image = command_line_text(&spec.executable, &arguments)?;
     check_readback_size(&spec.name, &image)?;

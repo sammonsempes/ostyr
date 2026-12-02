@@ -5,8 +5,8 @@ use crate::native::{judge_spool_entries, judge_spool_path, open_judged_trusted};
 use crate::service_plan::{
     binary_refused, check_image_field, check_reuse, compare_config, compare_service_dacl, control_answer, control_reply, directory_created,
     expected_config, expected_failure, heartbeat_beats, heartbeat_loop, image_path, is_local_disk_device, judge_failure, next_checkpoint,
-    parse_config, parse_failure_actions, parse_u32_answer, registration_error, status_fields, target_exists, validate_service_name, win32_code,
-    DIRECTORY_SDDL, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, EXECUTABLE_SDDL, HEARTBEAT_DIVISOR, MAX_EXECUTABLE_BYTES, PROBE_FILE_NAME,
+    parse_config, parse_failure_actions, parse_u32_answer, path_arguments, registration_error, status_fields, target_exists, validate_service_name,
+    win32_code, DIRECTORY_SDDL, ERROR_FAILED_SERVICE_CONTROLLER_CONNECT, EXECUTABLE_SDDL, HEARTBEAT_DIVISOR, MAX_EXECUTABLE_BYTES, PROBE_FILE_NAME,
     QUERY_BUFFER_BYTES, SERVICE_SDDL, SERVICE_SID_TYPE_NONE, STOP_WAIT_HINT_MILLIS,
 };
 use crate::sysmon_layout::words_to_bytes;
@@ -659,10 +659,7 @@ fn configure(service: SC_HANDLE, image: &str) -> Result<(), ServiceError> {
 pub fn register_service(spec: &ServiceSpec) -> Result<(), ServiceError> {
     let image = image_path(spec)?;
     check_volume("executable", &spec.executable)?;
-    spec.arguments
-        .iter()
-        .enumerate()
-        .try_for_each(|(index, argument)| check_volume(&format!("argument {index}"), argument))?;
+    path_arguments(&spec.arguments).try_for_each(|(index, argument)| check_volume(&format!("argument {index}"), argument))?;
     judge_binary(Path::new(&spec.executable))?;
     // SAFETY: both names are null (local machine, active database); a successful handle is owned by the guard below.
     let manager = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE) }
