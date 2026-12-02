@@ -17,6 +17,7 @@ readonly VALUE_PATTERN='^[A-Za-z0-9._:/-]{1,128}$'
 readonly READY_ATTEMPTS=60
 readonly READY_PAUSE=2
 readonly TOKEN_LIFETIME=300
+readonly MAX_RESPONSE_BYTES=1048576
 readonly MESSAGE_BYTES=200
 readonly TOTP_STEP=30
 readonly TOTP_DIGITS_MODULUS=1000000
@@ -32,6 +33,16 @@ readonly STAGED_SECRET="$SETTINGS_DIR/.oidc-client-secret.new"
 readonly STAGED_OIDC="$SETTINGS_DIR/.oidc.yaml.new"
 readonly STAGED_LOGIN="$SETTINGS_DIR/.zitadel-login.yaml.new"
 readonly STAGED_PLATFORM="$SETTINGS_DIR/.zitadel-platform.yaml.new"
+readonly ENROL_USER=enrol-client
+readonly ENROL_ROLE=ORG_OSTYR_ENROL
+readonly ENROL_PAT_EXPIRY=2030-01-01T00:00:00Z
+readonly ENROL_TOKEN_MAX_BYTES=512
+readonly ENROL_ID_MAX_LENGTH=32
+readonly ENROL_MEMBER_LIMIT=1000
+readonly ENROL_READ_ATTEMPTS=10
+readonly ENROL_READ_PAUSE=1
+readonly ENROL_TOKEN_FILE="$OUT_DIR/enrol-client.pat"
+readonly STAGED_ENROL="$OUT_DIR/.enrol-client.pat.new"
 
 bounded() {
     local text total
@@ -49,8 +60,8 @@ fail() {
     exit 1
 }
 
-trap 'rm -rf "$WORK"; rm -f "$STAGED_SECRET" "$STAGED_OIDC" "$STAGED_LOGIN" "$STAGED_PLATFORM"' EXIT
-rm -f "$STAGED_SECRET" "$STAGED_OIDC" "$STAGED_LOGIN" "$STAGED_PLATFORM"
+trap 'rm -rf "$WORK"; rm -f "$STAGED_SECRET" "$STAGED_OIDC" "$STAGED_LOGIN" "$STAGED_PLATFORM" "$STAGED_ENROL"' EXIT
+rm -f "$STAGED_SECRET" "$STAGED_OIDC" "$STAGED_LOGIN" "$STAGED_PLATFORM" "$STAGED_ENROL"
 rm -rf "$WORK"
 mkdir "$WORK"
 
@@ -124,7 +135,7 @@ fetch_token() {
 
 call() {
     local method="$1" path="$2" org="${3:-}" body="${4:-}"
-    printf 'Authorization: Bearer %s\n' "$(cat "$WORK/token")" >"$WORK/headers"
+    printf 'Authorization: Bearer %s\n' "$(cat "${CALL_TOKEN_FILE:-$WORK/token}")" >"$WORK/headers"
     if [ -n "$org" ]; then
         printf 'x-zitadel-orgid: %s\n' "$org" >>"$WORK/headers"
     fi
@@ -132,7 +143,7 @@ call() {
     if [ -n "$body" ]; then
         printf '%s' "$body" >"$WORK/body"
     fi
-    STATUS="$(curl --silent --show-error --output "$WORK/response" --write-out '%{http_code}' --cacert "$CA_FILE" --max-time 30 --request "$method" \
+    STATUS="$(curl --silent --show-error --output "$WORK/response" --write-out '%{http_code}' --cacert "$CA_FILE" --max-time 30 --max-filesize "$MAX_RESPONSE_BYTES" --request "$method" \
         --header "@$WORK/headers" --header 'Content-Type: application/json' --data-binary "@$WORK/body" "$BASE$path")" \
         || fail "$method $path got no answer from zitadel"
     rm -f "$WORK/headers" "$WORK/body"
@@ -147,6 +158,19 @@ must() {
     409) [ "$2" = /admin/v1/policies/login/second_factors ] && jq -e '.message | test("AlreadyExists")' "$WORK/response" >/dev/null 2>&1 || fail "$1 $2 answered 409: $(jq -r '.message // empty' "$WORK/response" 2>/dev/null | cut -c1-200)" ;;
     *) fail "$1 $2 answered $STATUS: $(jq -r '.message // empty' "$WORK/response" 2>/dev/null | cut -c1-200)" ;;
     esac
+}
+
+is_id() {
+    case "$1" in
+    '' | *[!0-9]*) return 1 ;;
+    esac
+    [ "${#1}" -le "$ENROL_ID_MAX_LENGTH" ]
+}
+
+is_token_file() {
+    local size
+    size="$(wc -c <"$1")"
+    [ "$size" -ge 1 ] && [ "$size" -le "$ENROL_TOKEN_MAX_BYTES" ] && [ "$(LC_ALL=C tr -d 'A-Za-z0-9._-' <"$1" | wc -c)" = 0 ]
 }
 
 wait_ready() {
@@ -241,6 +265,52 @@ check_live_project() {
         || fail 'the live application login base disagrees with the provisioning file'
 }
 
+check_enrol_memberships() {
+    local org="$1" id="$2" shape="$3"
+    must POST "/management/v1/users/$id/memberships/_search" "$org" '{}'
+    jq -e --arg org "$org" --arg role "$ENROL_ROLE" --arg shape "$shape" '(.result // []) as $found
+        | if ($found | length) == 0 then $shape == "loose"
+          else ($found | length) == 1 and $found[0].orgId == $org and $found[0].roles == [$role] and ($found[0].iam // false) == false
+              and ($found[0].projectId // "") == "" and ($found[0].projectGrantId // "") == "" end' "$WORK/response" >/dev/null \
+        || fail "the enrolment user has a membership other than $ENROL_ROLE in the tenant organisation, or one outside it: refused, never fixed silently"
+    must POST /management/v1/users/grants/_search "$org" "$(jq -n --arg id "$id" '{queries:[{userIdQuery:{userId:$id}}]}')"
+    [ "$(jq -r '(.result // []) | length' "$WORK/response")" = 0 ] || fail 'the enrolment user holds a user grant: refused, never fixed silently'
+}
+
+check_enrol_members() {
+    local org="$1" live_id="$2" holders
+    must POST /management/v1/orgs/me/members/_search "$org" "$(jq -n --argjson limit "$ENROL_MEMBER_LIMIT" '{query:{limit:$limit}}')"
+    jq -e '((.details.totalResult // "0") | tonumber) <= ((.result // []) | length)' "$WORK/response" >/dev/null \
+        || fail 'the member list of the tenant organisation is longer than one page: refused'
+    holders="$(jq -r --arg role "$ENROL_ROLE" '[(.result // [])[] | select((.roles // []) | index($role)) | .userId] | join(" ")' "$WORK/response")"
+    [ "$(printf '%s' "$holders" | wc -w)" -le 1 ] || fail "more than one member of the tenant organisation holds $ENROL_ROLE: refused"
+    [ -z "$holders" ] || [ "$holders" = "$live_id" ] || fail "the member of the tenant organisation holding $ENROL_ROLE is not the enrolment user: refused"
+}
+
+check_enrol_state() {
+    local org="$1" recorded_id
+    recorded_id="$(recorded_value "$SETTINGS_DIR/zitadel-login.yaml" enrol_user_id)"
+    must POST /v2/users '' "$(jq -n --arg user "$ENROL_USER" '{queries:[{userNameQuery:{userName:$user,method:"TEXT_QUERY_METHOD_EQUALS"}}]}')"
+    [ "$(jq -r --arg org "$org" '[.result[]? | select(.machine == null or .details.resourceOwner != $org)] | length' "$WORK/response")" = 0 ] \
+        || fail 'the enrolment user name is already taken by a user that is not a machine user of the tenant organisation'
+    LIVE_ENROL_ID="$(jq -r --arg org "$org" '[.result[]? | select(.details.resourceOwner == $org)][0].userId // empty' "$WORK/response")"
+    pin_recorded_id enrolment-user "$recorded_id" "$(recorded_value "$SETTINGS_DIR/zitadel-login.yaml" enrol_user)" "$ENROL_USER" "$LIVE_ENROL_ID"
+    if [ -n "$recorded_id" ]; then
+        is_id "$recorded_id" || fail 'the recorded enrolment user id is not a number'
+        call GET "/v2/users/$recorded_id"
+        case "$STATUS" in
+        200) jq -e --arg user "$ENROL_USER" --arg org "$org" '.user.username == $user and .user.details.resourceOwner == $org and .user.machine != null' "$WORK/response" >/dev/null \
+            || fail 'the recorded enrolment user is now another user, in another organisation or not a machine user: refused before any write' ;;
+        404) ;;
+        *) fail "GET the recorded enrolment user answered $STATUS" ;;
+        esac
+    fi
+    check_enrol_members "$org" "$LIVE_ENROL_ID"
+    if [ -n "$LIVE_ENROL_ID" ]; then
+        check_enrol_memberships "$org" "$LIVE_ENROL_ID" loose
+    fi
+}
+
 check_live_state() {
     local live_org admin_org admin_name
     LIVE_PROJECT_ID=''
@@ -265,6 +335,10 @@ check_live_state() {
         check_live_project "$live_org"
     fi
     check_recorded_ids "$LIVE_PROJECT_ID" "$LIVE_CLIENT_ID"
+    LIVE_ENROL_ID=''
+    if [ -n "$live_org" ]; then
+        check_enrol_state "$live_org"
+    fi
 }
 
 find_or_create_organisation() {
@@ -392,6 +466,117 @@ ensure_decoy() {
     fi
 }
 
+enrol_pause() {
+    sleep "$ENROL_READ_PAUSE"
+}
+
+enrol_memberships_settled() {
+    local attempt=0
+    while [ "$attempt" -lt "$ENROL_READ_ATTEMPTS" ]; do
+        must POST "/management/v1/users/$ENROL_ID/memberships/_search" "$ORG_ID" '{}'
+        if [ "$(jq -r '(.result // []) | length' "$WORK/response")" = 1 ]; then
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        enrol_pause
+    done
+    fail 'the enrolment user membership did not appear in the member read'
+}
+
+add_enrol_member() {
+    local attempt=0
+    while [ "$attempt" -lt "$ENROL_READ_ATTEMPTS" ]; do
+        call POST /management/v1/orgs/me/members "$ORG_ID" "$(jq -n --arg id "$ENROL_ID" --arg role "$ENROL_ROLE" '{userId:$id,roles:[$role]}')"
+        case "$STATUS" in
+        2??) return 0 ;;
+        esac
+        attempt=$((attempt + 1))
+        enrol_pause
+    done
+    fail "POST /management/v1/orgs/me/members answered $STATUS: $(jq -r '.message // empty' "$WORK/response" 2>/dev/null | cut -c1-200)"
+}
+
+enrol_token_kept() {
+    local recorded_pat now
+    recorded_pat="$(recorded_value "$SETTINGS_DIR/zitadel-login.yaml" enrol_pat_id)"
+    [ -s "$ENROL_TOKEN_FILE" ] && [ -n "$recorded_pat" ] && is_token_file "$ENROL_TOKEN_FILE" || return 1
+    now="$(jq -n -r 'now | todate')"
+    must POST "/management/v1/users/$ENROL_ID/pats/_search" "$ORG_ID" '{}'
+    jq -e --arg id "$recorded_pat" --arg now "$now" '(.result // []) as $found | ($found | length) == 1 and $found[0].id == $id and $found[0].expirationDate > $now' "$WORK/response" >/dev/null || return 1
+    must POST "/management/v1/users/$ENROL_ID/keys/_search" "$ORG_ID" '{}'
+    [ "$(jq -r '(.result // []) | length' "$WORK/response")" = 0 ] || return 1
+    must GET "/management/v1/users/$ENROL_ID" "$ORG_ID"
+    [ "$(jq -r '.user.machine.hasSecret // false' "$WORK/response")" = false ] || return 1
+    CALL_TOKEN_FILE="$ENROL_TOKEN_FILE"
+    call GET "/v2/users/$ENROL_ID"
+    CALL_TOKEN_FILE=''
+    [ "$STATUS" = 200 ] && jq -e --arg id "$ENROL_ID" '.user.userId == $id' "$WORK/response" >/dev/null || return 1
+    ENROL_PAT_ID="$recorded_pat"
+}
+
+stage_enrol_token() {
+    must POST "/management/v1/users/$ENROL_ID/pats" "$ORG_ID" "$(jq -n --arg expiry "$ENROL_PAT_EXPIRY" '{expirationDate:$expiry}')"
+    ENROL_PAT_ID="$(jq -r '.tokenId // empty' "$WORK/response")"
+    jq -j '.token // empty' "$WORK/response" >"$WORK/enrol-token"
+    is_id "$ENROL_PAT_ID" || fail 'zitadel returned a token id that is not a number'
+    is_token_file "$WORK/enrol-token" || fail 'zitadel returned a token outside the allowed alphabet or size'
+    must POST "/management/v1/users/$ENROL_ID/pats/_search" "$ORG_ID" '{}'
+    jq -e --arg id "$ENROL_PAT_ID" --arg expiry "$ENROL_PAT_EXPIRY" '[(.result // [])[] | select(.id == $id and .expirationDate == $expiry)] | length == 1' "$WORK/response" >/dev/null \
+        || fail 'the new enrolment token does not read back with its expiry'
+    cat "$WORK/enrol-token" >"$STAGED_ENROL"
+    chmod 0600 "$STAGED_ENROL"
+    rm -f "$WORK/enrol-token"
+    ENROL_NEW_TOKEN=1
+}
+
+ensure_enrol() {
+    local members
+    ENROL_NEW_TOKEN=0
+    ENROL_PAT_ID=''
+    must POST /v2/users '' "$(jq -n --arg user "$ENROL_USER" --arg org "$ORG_ID" '{queries:[{userNameQuery:{userName:$user,method:"TEXT_QUERY_METHOD_EQUALS"}},{organizationIdQuery:{organizationId:$org}}]}')"
+    ENROL_ID="$(jq -r '.result[0].userId // empty' "$WORK/response")"
+    if [ -z "$ENROL_ID" ]; then
+        must POST /management/v1/users/machine "$ORG_ID" "$(jq -n --arg user "$ENROL_USER" '{userName:$user,name:$user,description:"passkey enrolment service",accessTokenType:"ACCESS_TOKEN_TYPE_BEARER"}')"
+        ENROL_ID="$(jq -r '.userId // empty' "$WORK/response")"
+    fi
+    is_id "$ENROL_ID" || fail 'zitadel returned an enrolment user id that is not a number'
+    must POST /management/v1/orgs/me/members/_search "$ORG_ID" "$(jq -n --argjson limit "$ENROL_MEMBER_LIMIT" '{query:{limit:$limit}}')"
+    members="$(jq -r --arg id "$ENROL_ID" '[(.result // [])[] | select(.userId == $id)] | length' "$WORK/response")"
+    if [ "$members" = 0 ]; then
+        add_enrol_member
+    fi
+    enrol_memberships_settled
+    check_enrol_members "$ORG_ID" "$ENROL_ID"
+    check_enrol_memberships "$ORG_ID" "$ENROL_ID" strict
+    if ! enrol_token_kept; then
+        stage_enrol_token
+    fi
+}
+
+prune_enrol_credentials() {
+    local id removed_tokens=0 removed_keys=0 removed_secrets=0
+    if [ "$ENROL_NEW_TOKEN" = 1 ]; then
+        must POST "/management/v1/users/$ENROL_ID/pats/_search" "$ORG_ID" '{}'
+        for id in $(jq -r --arg keep "$ENROL_PAT_ID" '(.result // [])[] | select(.id != $keep) | .id' "$WORK/response"); do
+            is_id "$id" || fail 'zitadel returned a token id that is not a number'
+            must DELETE "/management/v1/users/$ENROL_ID/pats/$id" "$ORG_ID"
+            removed_tokens=$((removed_tokens + 1))
+        done
+        must POST "/management/v1/users/$ENROL_ID/keys/_search" "$ORG_ID" '{}'
+        for id in $(jq -r '(.result // [])[] | .id' "$WORK/response"); do
+            is_id "$id" || fail 'zitadel returned a key id that is not a number'
+            must DELETE "/management/v1/users/$ENROL_ID/keys/$id" "$ORG_ID"
+            removed_keys=$((removed_keys + 1))
+        done
+        must GET "/management/v1/users/$ENROL_ID" "$ORG_ID"
+        if [ "$(jq -r '.user.machine.hasSecret // false' "$WORK/response")" = true ]; then
+            must DELETE "/management/v1/users/$ENROL_ID/secret" "$ORG_ID"
+            removed_secrets=1
+        fi
+        printf 'enrolment user: removed %s other token(s), %s key(s), %s client secret(s)\n' "$removed_tokens" "$removed_keys" "$removed_secrets"
+    fi
+}
+
 write_settings() {
     umask 022
     printf 'issuer: %s\nclient_id: %s\nclient_secret: vault://zitadel/oidc-client-secret\nredirect_url: %s\ngroups_claim: %s\nscopes: [openid, %s, %s:%s, %s]\n' \
@@ -404,6 +589,7 @@ write_settings() {
     printf 'base_url: %s\nlogin_client_token_file: /run/secrets/zitadel_login_token\nca_file: /run/secrets/pg_ca\ntenant: %s\norganisation_id: %s\norganisation_domain: %s\nproject_id: %s\nrole_claim: %s\ndecoy_user: %s\n' \
         "$ISSUER" "$TENANT" "$ORG_ID" "$ORG_DOMAIN" "$PROJECT_ID" "$ROLE_CLAIM" "$DECOY_USER" >"$STAGED_LOGIN"
     printf 'project: %s\napplication: %s\ndecoy_user_id: %s\nclient_secret_client_id: %s\n' "$PROJECT" "$APPLICATION" "$DECOY_ID" "$CLIENT_ID" >>"$STAGED_LOGIN"
+    printf 'enrol_user: %s\nenrol_user_id: %s\nenrol_pat_id: %s\n' "$ENROL_USER" "$ENROL_ID" "$ENROL_PAT_ID" >>"$STAGED_LOGIN"
     printf 'base_url: %s\nlogin_base_uri: %s\norganisation_id: %s\ntenant: %s\ndecoy_user: %s\nlogin_client_token_file: /run/secrets/zitadel_login_token\nca_file: /run/secrets/pg_ca\n' \
         "$ISSUER" "$LOGIN_BASE_URI" "$ORG_ID" "$TENANT" "$DECOY_USER" >"$STAGED_PLATFORM"
     if [ -e "$STAGED_SECRET" ]; then
@@ -412,6 +598,9 @@ write_settings() {
     mv -f "$STAGED_OIDC" "$SETTINGS_DIR/oidc.yaml"
     mv -f "$STAGED_LOGIN" "$SETTINGS_DIR/zitadel-login.yaml"
     mv -f "$STAGED_PLATFORM" "$SETTINGS_DIR/zitadel-platform.yaml"
+    if [ -e "$STAGED_ENROL" ]; then
+        mv -f "$STAGED_ENROL" "$ENROL_TOKEN_FILE"
+    fi
 }
 
 validate_provisioning
@@ -435,5 +624,7 @@ set_policies
 find_or_create_project
 find_or_create_application
 ensure_decoy
+ensure_enrol
 write_settings
+prune_enrol_credentials
 printf 'zitadel provisioning finished: organisation %s, project %s\n' "$ORG_ID" "$PROJECT_ID"
