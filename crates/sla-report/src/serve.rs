@@ -5,6 +5,7 @@ use crate::figures::period_figure;
 use crate::model::{Period, ReportDefinition, RunSummary};
 use crate::report::default_report_limits;
 use crate::run::run_due;
+use crate::schedule::id_ok;
 use crate::settings::{load_settings, open_reports, open_service_settings_from, Live, ServiceSettings};
 use crate::state::{read_state, write_state};
 use crate::types::{EarlyStream, FiguresError, LiveFn, NowFn, PassFn, StateMap, WaitFn};
@@ -262,6 +263,16 @@ pub fn keep_signals<Config>(_early: EarlyStream, _engine: &Arc<ReloadEngine<Conf
 }
 
 
+/// Logs each stored definition's `last_done_end` once at start, so a hand edit of the state file leaves a trace; ids failing `id_ok` are only counted.
+pub fn log_state_at_start(state: &StateMap) {
+    state.iter().filter(|(id, _)| id_ok(id)).for_each(|(id, last_done_end)| {
+        info!(definition_id = id.as_str(), last_done_end, "state at start");
+    });
+    let ignored = state.keys().filter(|id| !id_ok(id)).count();
+    info!(ignored, "state ids refused at start");
+}
+
+
 /// One start read of the settings; its tenant, audit file, report file and state file are fixed for the life of the process.
 pub fn serving(
     settings_file: &Path,
@@ -281,6 +292,7 @@ pub fn serving(
     let _settings_signals = keep_signals(early.settings, &settings_engine);
     let _reports_signals = keep_signals(early.reports, &reports_engine);
     let mut state = read_state(&first.state_file)?;
+    log_state_at_start(&state);
     let stop = Arc::new(AtomicBool::new(false));
     flag_on_stop_signals(&stop)?;
     let live = || Live {

@@ -2,13 +2,15 @@ mod common;
 
 
 use common::types::TestResult;
+use core_config::error::ConfigError;
 use metric_alerts::fetch::{FetchError, LineFaults};
 use siem_schema::error::SchemaError;
 use sla_report::error::{FigureError, RunError, SlaError};
 use sla_report::model::{Cadence, Period, ReportDefinition, ReportFormat, SlaFigure};
 use sla_report::report::default_report_limits;
 use sla_report::run::{failure_category, figures_category, run_definition};
-use sla_report::types::FiguresError;
+use sla_report::serve::log_state_at_start;
+use sla_report::types::{FiguresError, StateMap};
 use std::io::{self, Write};
 use std::sync::{Arc, LazyLock, Mutex};
 use tracing::Dispatch;
@@ -90,6 +92,10 @@ fn a_figure_failure_is_logged_with_its_category_and_period_start() -> TestResult
     let text = String::from_utf8(buffer.lock().map_err(|_| "poisoned")?.clone())?;
     assert!(text.contains("category=\"table_out_of_retention\""), "{text}");
     assert!(text.contains("period_start=1792368000"), "{text}");
+    assert!(
+        text.contains("definition_id=weekly") || text.contains("definition_id=\"weekly\""),
+        "{text}"
+    );
     assert_eq!(text.matches("definition stopped").count(), 1);
     Ok(())
 }
@@ -107,7 +113,18 @@ fn every_figures_failure_has_a_fixed_category() -> TestResult {
         ),
         (Box::new(FigureError::Fetch(FetchError::TooLarge)), "malformed_reply"),
         (Box::new(FigureError::Fetch(FetchError::TooManyPoints)), "malformed_reply"),
-        (Box::new(FigureError::Fetch(FetchError::User)), "transport"),
+        (Box::new(FigureError::Fetch(FetchError::User)), "settings"),
+        (Box::new(FigureError::Fetch(FetchError::Timeout)), "settings"),
+        (Box::new(FigureError::Fetch(FetchError::Database)), "settings"),
+        (
+            Box::new(FigureError::Fetch(FetchError::Config(ConfigError::Io {
+                file: "x".to_string(),
+                source: io::Error::other("x"),
+            }))),
+            "settings",
+        ),
+        (Box::new(FigureError::Fetch(FetchError::Stopped)), "stopped"),
+        (Box::new(FigureError::Fetch(FetchError::Body(io::Error::other("x")))), "transport"),
         (Box::new(FigureError::Timestamp(narrow)), "invalid_figure"),
         (Box::new(FigureError::Sla(SlaError::InvalidPeriod { start: 0, end: 0 })), "invalid_figure"),
         ("other".into(), "unknown"),
@@ -115,5 +132,27 @@ fn every_figures_failure_has_a_fixed_category() -> TestResult {
     cases.iter().for_each(|(error, expected)| assert_eq!(figures_category(error), *expected));
     assert_eq!(failure_category(&RunError::InvalidId), "run");
     assert_eq!(failure_category(&RunError::Figures("x".into())), "unknown");
+    Ok(())
+}
+
+
+#[test]
+fn the_state_at_start_is_logged_once_per_valid_definition() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let shared = Arc::clone(&buffer);
+            move || Capture(Arc::clone(&shared))
+        })
+        .with_ansi(false)
+        .finish();
+    let state: StateMap = [("weekly".to_string(), WEEK_1019), ("bad id\nx".to_string(), 1)].into_iter().collect();
+    tracing::dispatcher::with_default(&Dispatch::new(subscriber), || log_state_at_start(&state));
+    let text = String::from_utf8(buffer.lock().map_err(|_| "poisoned")?.clone())?;
+    assert_eq!(text.matches("state at start").count(), 1, "{text}");
+    assert!(text.contains("last_done_end=1792368000"), "{text}");
+    assert!(text.contains("ignored=1"), "{text}");
+    assert!(!text.contains("bad id"), "{text}");
     Ok(())
 }
