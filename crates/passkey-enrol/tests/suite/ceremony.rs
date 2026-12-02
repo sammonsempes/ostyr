@@ -39,6 +39,9 @@ const TOO_MANY_KEYS: usize = 17;
 const DEEP: usize = 300;
 
 
+const NAME_CHARS: usize = 64;
+
+
 const CBOR_ARRAY_OF_ONE: u8 = 0x81;
 
 
@@ -629,7 +632,7 @@ fn zitadel_options_that_are_not_ours_are_refused() -> Result<(), Box<dyn Error>>
     set(&mut user_id, "/user/id", json!("not base64!"))?;
     assert_eq!(kept(&user_id).err(), Some(Some(CeremonyError::Options)));
     let mut name = zitadel_options();
-    set(&mut name, "/user/name", json!("caf\u{e9}"))?;
+    set(&mut name, "/user/name", json!("a\u{202e}b"))?;
     assert_eq!(kept(&name).err(), Some(Some(CeremonyError::Options)));
     let mut empty = zitadel_options();
     set(&mut empty, "/user/displayName", json!(""))?;
@@ -641,6 +644,41 @@ fn zitadel_options_that_are_not_ours_are_refused() -> Result<(), Box<dyn Error>>
     set(&mut missing, "/user", json!({}))?;
     assert_eq!(kept(&missing).err(), Some(Some(CeremonyError::Options)));
     assert_eq!(keep_options(&vec![b' '; OVERSIZE_BODY], RP_ID).err(), Some(CeremonyError::Options));
+    Ok(())
+}
+
+
+#[test]
+fn readable_names_are_kept_and_invisible_or_long_ones_refused() -> Result<(), Box<dyn Error>> {
+    let longest = "a".repeat(NAME_CHARS);
+    for shown in ["Zo\u{eb}", "\u{674e}\u{96f7}", "alice@example.test", longest.as_str()] {
+        let mut value = zitadel_options();
+        set(&mut value, "/user/displayName", json!(shown))?;
+        set(&mut value, "/user/name", json!(shown))?;
+        let options = kept(&value).map_err(|_| "kept")?;
+        assert_eq!(options.user_name, shown);
+        assert_eq!(options.user_display_name, shown);
+    }
+    let too_long = "a".repeat(NAME_CHARS + 1);
+    for hidden in [
+        "\u{202e}",
+        "\u{200b}",
+        "\u{3164}",
+        "a\u{200b}",
+        "a\u{3164}",
+        "a\nb",
+        "",
+        " ",
+        "***",
+        too_long.as_str(),
+    ] {
+        let mut value = zitadel_options();
+        set(&mut value, "/user/displayName", json!(hidden))?;
+        assert_eq!(kept(&value).err(), Some(Some(CeremonyError::Options)), "{hidden:?}");
+        let mut named = zitadel_options();
+        set(&mut named, "/user/name", json!(hidden))?;
+        assert_eq!(kept(&named).err(), Some(Some(CeremonyError::Options)), "{hidden:?}");
+    }
     Ok(())
 }
 

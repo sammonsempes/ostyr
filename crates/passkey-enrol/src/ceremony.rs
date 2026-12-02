@@ -3,7 +3,7 @@ use crate::error::CeremonyError;
 use crate::limits::{
     CHALLENGE_ENCODED_MAX, CHALLENGE_ENCODED_MIN, CLIENT_DATA_KEYS_MAX, CREDENTIAL_BODY_MAX, CREDENTIAL_ID_MAX, CREDENTIAL_ID_START,
     CREDENTIAL_LENGTH_INDEX, ENCODED_BLOB_MAX, ENCODED_ID_MAX, ES256, FLAGS_INDEX, FLAG_ATTESTED, FLAG_USER_PRESENT, FLAG_USER_VERIFIED,
-    MILLIS_PER_SECOND, OPTIONS_BODY_MAX, RP_ID_HASH_BYTES, RS256, TRANSPORTS_MAX, USER_HANDLE_ENCODED_MAX, USER_TEXT_MAX,
+    MILLIS_PER_SECOND, OPTIONS_BODY_MAX, RP_ID_HASH_BYTES, RS256, TRANSPORTS_MAX, USER_HANDLE_ENCODED_MAX, USER_NAME_CHARS_MAX,
 };
 use core_pg::scope::{tenant_scope, TenantScope};
 use data_encoding::BASE64URL_NOPAD;
@@ -13,6 +13,7 @@ use serde_bytes::ByteBuf;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use visible_text::{is_invisible, is_readable};
 
 
 pub const CLIENT_DATA_TYPE: &str = "webauthn.create";
@@ -129,9 +130,9 @@ pub fn is_encoded(text: &str, min: usize, max: usize) -> bool {
 }
 
 
-/// Printable ASCII only (space included), within 1 and `USER_TEXT_MAX` characters.
-pub fn is_visible_ascii(text: &str) -> bool {
-    (1..=USER_TEXT_MAX).contains(&text.len()) && text.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+/// At most `USER_NAME_CHARS_MAX` characters, none invisible or spoofable, and at least one letter or number that renders.
+pub fn is_shown_text(text: &str) -> bool {
+    text.chars().count() <= USER_NAME_CHARS_MAX && !text.chars().any(is_invisible) && is_readable(text)
 }
 
 
@@ -239,8 +240,8 @@ pub fn keep_options(public_key: &[u8], rp_id: &str) -> Result<KeptOptions, Cerem
         CeremonyError::Options,
     )?;
     ensure(is_encoded(&options.user.id, 1, USER_HANDLE_ENCODED_MAX), CeremonyError::Options)?;
-    ensure(is_visible_ascii(&options.user.name), CeremonyError::Options)?;
-    ensure(is_visible_ascii(&options.user.display_name), CeremonyError::Options)?;
+    ensure(is_shown_text(&options.user.name), CeremonyError::Options)?;
+    ensure(is_shown_text(&options.user.display_name), CeremonyError::Options)?;
     Ok(KeptOptions {
         challenge: options.challenge,
         user_id: options.user.id,

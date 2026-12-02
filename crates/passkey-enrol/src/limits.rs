@@ -87,9 +87,6 @@ pub const CHALLENGE_ENCODED_MAX: usize = 171;
 pub const USER_HANDLE_ENCODED_MAX: usize = 86;
 
 
-pub const USER_TEXT_MAX: usize = 128;
-
-
 pub const OPTIONS_BODY_MAX: usize = 16_384;
 
 
@@ -100,3 +97,16 @@ pub const RS256: i32 = -257;
 
 
 pub const MILLIS_PER_SECOND: u64 = 1_000;
+
+
+/// Reply cap of one Zitadel call (the creation options alone are capped at `OPTIONS_BODY_MAX`).
+pub const ZITADEL_REPLY_MAX: u64 = 32_768;
+
+
+pub const USER_NAME_CHARS_MAX: usize = 64;
+
+
+pub const PASSKEY_NAME_PREFIX: &str = "Ostyr enrolment";
+
+
+pub const DATE_CHARS_MAX: usize = 10;
