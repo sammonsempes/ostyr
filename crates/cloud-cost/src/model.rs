@@ -91,6 +91,7 @@ pub struct CostTable {
     pub seen_accounts: BTreeSet<String>,
     pub seen_days: Option<DayRange>,
     pub days_out_of_range: u64,
+    pub tags_refused: u64,
     pub other: OtherBucket,
     pub tag_other: OtherBucket,
     pub skipped: SkipCounts,
@@ -117,6 +118,7 @@ pub struct Row {
     pub currency: String,
     pub amount: Decimal,
     pub tags: Vec<(String, String)>,
+    pub tags_refused: u64,
 }
 
 

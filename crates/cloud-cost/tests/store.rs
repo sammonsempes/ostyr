@@ -255,6 +255,7 @@ fn an_empty_table_has_no_days_and_no_rows() -> TestResult {
         seen_accounts: BTreeSet::new(),
         seen_days: None,
         days_out_of_range: 0,
+        tags_refused: 0,
         other: OtherBucket {
             cost: Decimal::ZERO,
             count: 0,

@@ -31,7 +31,16 @@ const DECIMAL_MIN: &str = "-79228162514264337593543950335";
 const MALFORMED_ROWS: u64 = 3;
 
 
-const BAD_TAG_ROWS: u64 = 4;
+const BAD_TAG_ROWS: u64 = 2;
+
+
+const KEPT_ROWS: u64 = 3;
+
+
+const TWO_ROWS: u64 = 2;
+
+
+const REFUSED_TAGS: u64 = 2;
 
 
 const SERIES_CAP: usize = 2;
@@ -190,14 +199,15 @@ fn each_skip_reason_is_counted_and_the_row_skipped() -> Result<(), Box<dyn Error
         ..Limits::default()
     };
     let table = read(&rows, &limits)?;
-    assert_eq!(table.accepted, 1);
+    assert_eq!(table.accepted, KEPT_ROWS);
+    assert_eq!(table.tags_refused, REFUSED_TAGS);
     assert_eq!(skipped(&table, SkipReason::Oversized), 1);
     assert_eq!(skipped(&table, SkipReason::Malformed), MALFORMED_ROWS);
     assert_eq!(skipped(&table, SkipReason::BadAmount), MALFORMED_ROWS);
     assert_eq!(skipped(&table, SkipReason::BadDate), 1);
     assert_eq!(skipped(&table, SkipReason::BadTags), BAD_TAG_ROWS);
     assert_eq!(skipped(&table, SkipReason::MixedCurrency), 1);
-    assert_eq!(table.day_totals.get(&day(1)?), Some(&dec("5")?));
+    assert_eq!(table.day_totals.get(&day(1)?), Some(&dec("7")?));
     assert_eq!(table.currency.as_deref(), Some("USD"));
     Ok(())
 }
@@ -561,5 +571,39 @@ fn a_crafted_offset_day_is_skipped_never_a_panic() -> Result<(), Box<dyn Error>>
         DAY_REJECTED_ROWS
     );
     assert!(skipped(&table, SkipReason::DayOutOfRange) >= 1);
+    Ok(())
+}
+
+
+#[test]
+fn one_refused_tag_is_dropped_alone_and_counted() -> Result<(), Box<dyn Error>> {
+    let rows = vec![
+        row(
+            "4",
+            "acct1",
+            &at("2026-11-01"),
+            "Compute",
+            "{\"team\":\"web\",\"bad\":\"v\\u200b\",\"k\\u0007\":\"v\",\"env\":\"prod\"}",
+        ),
+        row("1", "acct1", &at("2026-11-01"), "Compute", ""),
+    ];
+    let table = read(&rows, &Limits::default())?;
+    assert_eq!(table.accepted, TWO_ROWS);
+    assert_eq!(table.tags_refused, REFUSED_TAGS);
+    assert!(table.skipped.is_empty());
+    assert_eq!(table.day_totals.get(&day(1)?), Some(&dec("5")?));
+    let kept: Vec<_> = table.by_tag.keys().map(|(_day, key, value)| (key.as_str(), value.as_str())).collect();
+    assert_eq!(kept, [("env", "prod"), ("team", "web")]);
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_account_label_still_refuses_the_row() -> Result<(), Box<dyn Error>> {
+    let rows = vec![row("4", "ac\u{202e}ct", &at("2026-11-01"), "Compute", r#"{"team":"web"}"#)];
+    let table = read(&rows, &Limits::default())?;
+    assert_eq!(table.accepted, 0);
+    assert_eq!(table.tags_refused, 0);
+    assert_eq!(skipped(&table, SkipReason::Malformed), 1);
     Ok(())
 }

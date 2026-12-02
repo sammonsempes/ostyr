@@ -110,15 +110,17 @@ pub fn parse_day(text: &str) -> Result<time::Date, SkipReason> {
 }
 
 
-pub fn parse_tags(text: &str, limits: &Limits) -> Result<Vec<(String, String)>, SkipReason> {
+pub fn parse_tags(text: &str, limits: &Limits) -> Result<(Vec<(String, String)>, u64), SkipReason> {
     let parsed = match text.trim().is_empty() {
         true => Ok(BTreeMap::new()),
         false => serde_json::from_str::<BTreeMap<String, String>>(text),
     };
     let pairs = parsed.map_err(|_| SkipReason::BadTags)?;
-    let valid = pairs.len() <= limits.max_tags_per_row && pairs.iter().all(|(key, value)| is_label(key) && !has_forbidden(value));
-    if valid {
-        Ok(pairs.into_iter().collect())
+    if pairs.len() <= limits.max_tags_per_row {
+        let total = pairs.len();
+        let kept: Vec<(String, String)> = pairs.into_iter().filter(|(key, value)| is_label(key) && !has_forbidden(value)).collect();
+        let refused = (total - kept.len()) as u64;
+        Ok((kept, refused))
     } else {
         Err(SkipReason::BadTags)
     }
@@ -144,9 +146,9 @@ pub fn build_row(record: &StringRecord, columns: &Columns, limits: &Limits) -> R
         let amount = parse_amount(field(record, columns.amount)).ok_or(SkipReason::BadAmount)?;
         let day =
             parse_day(field(record, columns.start)).and_then(|parsed| in_date_range(parsed).then_some(parsed).ok_or(SkipReason::DayOutOfRange))?;
-        let tags = match columns.tags {
+        let (tags, tags_refused) = match columns.tags {
             Some(index) => parse_tags(field(record, index), limits)?,
-            None => Vec::new(),
+            None => (Vec::new(), 0),
         };
         Ok(Row {
             day,
@@ -155,6 +157,7 @@ pub fn build_row(record: &StringRecord, columns: &Columns, limits: &Limits) -> R
             currency: currency.to_string(),
             amount,
             tags,
+            tags_refused,
         })
     } else {
         Err(SkipReason::Malformed)
@@ -238,9 +241,11 @@ pub fn post_row(state: &mut State, row: Row, limits: &Limits) -> Result<(), Cost
         service,
         amount,
         tags,
+        tags_refused,
         ..
     } = row;
     state.table.accepted += 1;
+    state.table.tags_refused += tags_refused;
     add_cost(state.table.day_totals.entry(day).or_insert(Decimal::ZERO), amount)?;
     let (within, label) = account_label(state, &account, limits);
     add_stored(
@@ -368,6 +373,7 @@ pub fn new_state(tenant: TenantScope) -> State {
             seen_accounts: BTreeSet::new(),
             seen_days: None,
             days_out_of_range: 0,
+            tags_refused: 0,
             other: OtherBucket {
                 cost: Decimal::ZERO,
                 count: 0,

@@ -49,6 +49,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     writeln!(out, "days {}", table.day_totals.len())?;
     writeln!(out, "other rows {} cost {}", table.other.count, table.other.cost)?;
     writeln!(out, "other tag pairs {} cost {}", table.tag_other.count, table.tag_other.cost)?;
+    writeln!(out, "tag_refused {}", table.tags_refused)?;
     table
         .skipped
         .iter()
