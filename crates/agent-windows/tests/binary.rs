@@ -19,6 +19,9 @@ use types::TestResult;
 const PROGRAM: &str = env!("CARGO_BIN_EXE_ostyr-agent-windows");
 
 
+const USAGE_LINE: &str = "usage: ostyr-agent-windows <state-dir> <spool> | ostyr-agent-windows service <state-dir> <spool>";
+
+
 const OWNER_ONLY: u32 = 0o700;
 
 
@@ -168,9 +171,25 @@ fn a_missing_or_extra_argument_is_a_one_line_usage_error_and_exit_one() -> TestR
         .try_for_each(|arguments| -> TestResult {
             let (status, text) = run_to_end(arguments)?;
             assert_eq!(status.code(), Some(1), "{text}");
-            assert_eq!(text.trim_end(), "usage: ostyr-agent-windows <state-dir> <spool>");
+            assert_eq!(text.trim_end(), USAGE_LINE);
             Ok(())
         })
+}
+
+
+#[test]
+fn the_service_mode_off_windows_is_a_named_refusal_that_opens_nothing() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path(), SETTINGS)?;
+    let (status, text) = run_to_end(&[Path::new("service"), &made.state, &made.spool])?;
+    assert_eq!(status.code(), Some(1), "{text}");
+    assert_eq!(text.trim_end(), "the service mode only runs on Windows");
+    assert!(!made.spool.exists());
+    assert!(!made.state.join("agent.log").exists());
+    let (install_status, install_text) = run_to_end(&[Path::new("install"), &made.spool])?;
+    assert_eq!(install_status.code(), Some(1), "{install_text}");
+    assert_eq!(install_text.trim_end(), USAGE_LINE);
+    Ok(())
 }
 
 

@@ -176,6 +176,7 @@ pub fn run_main(
         max_bytes: env.max_output_bytes,
         deadline_seconds: env.deadline_seconds,
         environment: None,
+        stop: None,
     };
     let context = ItemContext {
         channel,

@@ -2,18 +2,17 @@
 mod types;
 
 
-use agent_channel::spool_dirs::accept_any_entries;
 use agent_windows::agent_log::{
-    agent_log_path, capped_writer, failing_writer, file_length, file_writer, install_agent_log, log_paths, log_writer, open_rotated,
-    previous_log_path, LogOps, AGENT_LOG, CAP_MARKER, PRODUCTION_OPS,
+    agent_log_path, capped_writer, failing_writer, file_length, file_writer, log_lost_line, log_lost_note, log_paths, log_writer, open_rotated,
+    previous_log_path, unreported, CountedFile, LogGauge, LogOps, AGENT_LOG, CAP_MARKER, PRODUCTION_OPS,
 };
-use agent_windows::serve::{entry_paths, error_line, exit_code, ServeError, EXIT_LOG_REFUSED};
+use agent_windows::serve::entry_paths;
 use agent_windows::settings::validate_audit_file;
+use agent_windows::types::SharedGauge;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tempfile::tempdir;
 use types::TestResult;
 
@@ -21,13 +20,31 @@ use types::TestResult;
 const CAP: u64 = 64;
 
 
+const TWO_LOSSES: u64 = 2;
+
+
+const THREE_LOSSES: u64 = 3;
+
+
+const FOUR_LOSSES: u64 = 4;
+
+
+const FIVE_LOSSES: u64 = 5;
+
+
+const SIX_LOSSES: u64 = 6;
+
+
+const SEVEN_LOSSES: u64 = 7;
+
+
+const NINE_LOSSES: u64 = 9;
+
+
 const BELOW_CAP_EVENTS: usize = 2;
 
 
 const PAST_CAP_EVENTS: usize = 50;
-
-
-const INSTALLED_EVENTS: u32 = 10;
 
 
 const LINE: &[u8] = b"0123456789012345678901234567890123456789\n";
@@ -40,13 +57,6 @@ fn failing_length(_file: &File) -> io::Result<u64> {
 
 fn failing_clone(_file: &File) -> io::Result<File> {
     Err(io::Error::from(io::ErrorKind::PermissionDenied))
-}
-
-
-fn refuse_everything(_paths: &[PathBuf]) -> Result<(), sys_windows::types::DirAclError> {
-    Err(sys_windows::types::DirAclError::ReparsePoint {
-        path: PathBuf::from("refused-entry"),
-    })
 }
 
 
@@ -121,14 +131,15 @@ fn events_are_written_until_the_cap_then_one_marker_and_nothing_else() -> TestRe
     let root = tempdir()?;
     let path = root.path().join(AGENT_LOG);
     let file = open_rotated(&path, &root.path().join("agent.log.1"), CAP)?;
-    let marked = AtomicBool::new(false);
-    (0..BELOW_CAP_EVENTS).try_for_each(|_| written_by(&mut *log_writer(&file, CAP, &marked, PRODUCTION_OPS), LINE))?;
-    assert!(!marked.load(Ordering::SeqCst));
-    (0..PAST_CAP_EVENTS).try_for_each(|_| written_by(&mut *log_writer(&file, CAP, &marked, PRODUCTION_OPS), LINE))?;
+    let gauge = SharedGauge::default();
+    (0..BELOW_CAP_EVENTS).try_for_each(|_| written_by(&mut *log_writer(&file, CAP, &gauge, PRODUCTION_OPS), LINE))?;
+    assert!(!gauge.marked.load(Ordering::SeqCst));
+    (0..PAST_CAP_EVENTS).try_for_each(|_| written_by(&mut *log_writer(&file, CAP, &gauge, PRODUCTION_OPS), LINE))?;
     let text = fs::read_to_string(&path)?;
     assert_eq!(text.matches(CAP_MARKER.trim_end()).count(), 1);
     assert_eq!(text.len(), LINE.len() * BELOW_CAP_EVENTS + CAP_MARKER.len());
-    assert!(marked.load(Ordering::SeqCst));
+    assert!(gauge.marked.load(Ordering::SeqCst));
+    assert_eq!(gauge.lost.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
@@ -139,7 +150,7 @@ fn a_file_that_cannot_be_measured_or_cloned_or_written_fails_the_write_loudly() 
     let path = root.path().join(AGENT_LOG);
     fs::write(&path, "")?;
     let readonly = File::open(&path)?;
-    let marked = AtomicBool::new(false);
+    let gauge = SharedGauge::default();
     let no_length = LogOps {
         length_of: failing_length,
         ..PRODUCTION_OPS
@@ -148,41 +159,109 @@ fn a_file_that_cannot_be_measured_or_cloned_or_written_fails_the_write_loudly() 
         clone_of: failing_clone,
         ..PRODUCTION_OPS
     };
-    assert!(written_by(&mut *log_writer(&readonly, CAP, &marked, no_length), LINE).is_err());
-    assert!(written_by(&mut *log_writer(&readonly, CAP, &marked, no_clone), LINE).is_err());
-    assert!(written_by(&mut *file_writer(&readonly, PRODUCTION_OPS), LINE).is_err());
-    assert!(written_by(&mut *failing_writer(), LINE).is_err());
-    assert!(!marked.load(Ordering::SeqCst));
-    assert!(written_by(&mut *capped_writer(&readonly, &marked, no_clone), LINE).is_err());
-    marked.store(false, Ordering::SeqCst);
-    assert!(written_by(&mut *capped_writer(&readonly, &marked, PRODUCTION_OPS), LINE).is_err());
+    assert!(written_by(&mut *log_writer(&readonly, CAP, &gauge, no_length), LINE).is_err());
+    assert_eq!(gauge.lost.load(Ordering::SeqCst), 1);
+    assert!(written_by(&mut *log_writer(&readonly, CAP, &gauge, no_clone), LINE).is_err());
+    assert!(written_by(&mut *file_writer(&readonly, &gauge, PRODUCTION_OPS), LINE).is_err());
+    assert!(written_by(&mut *failing_writer(&gauge), LINE).is_err());
+    assert_eq!(gauge.lost.load(Ordering::SeqCst), FOUR_LOSSES);
+    assert!(!gauge.marked.load(Ordering::SeqCst));
+    assert!(written_by(&mut *capped_writer(&readonly, &gauge, no_clone), LINE).is_err());
+    assert_eq!(gauge.lost.load(Ordering::SeqCst), FIVE_LOSSES);
+    gauge.marked.store(false, Ordering::SeqCst);
+    assert!(written_by(&mut *capped_writer(&readonly, &gauge, PRODUCTION_OPS), LINE).is_err());
+    assert_eq!(gauge.lost.load(Ordering::SeqCst), SIX_LOSSES);
+    assert!(gauge.marked.load(Ordering::SeqCst));
+    assert!(written_by(&mut *capped_writer(&readonly, &gauge, PRODUCTION_OPS), LINE).is_ok());
+    assert_eq!(gauge.lost.load(Ordering::SeqCst), SIX_LOSSES);
     assert_eq!(file_length(&readonly)?, 0);
     Ok(())
 }
 
 
 #[test]
-fn the_installed_log_follows_the_cap_and_a_second_install_is_refused() -> TestResult {
+fn a_counted_file_counts_only_the_writes_that_fail() -> TestResult {
     let root = tempdir()?;
-    let state = root.path();
-    assert!(matches!(install_agent_log(state, refuse_everything, CAP), Err(ServeError::LogRefused(_))));
-    assert!(!agent_log_path(state).exists());
-    let missing = state.join("missing");
-    assert!(matches!(
-        install_agent_log(&missing, accept_any_entries, CAP),
-        Err(ServeError::LogRefused(_))
-    ));
-    install_agent_log(state, accept_any_entries, CAP)?;
-    (0..INSTALLED_EVENTS).for_each(|round| tracing::info!(round, "a line that fills the log"));
-    let text = fs::read_to_string(agent_log_path(state))?;
-    assert_eq!(text.matches(CAP_MARKER.trim_end()).count(), 1);
-    assert!(text.contains("a line that fills the log"));
-    let second = install_agent_log(state, accept_any_entries, CAP);
-    assert!(matches!(second, Err(ServeError::LogRefused(_))));
-    assert!(second
-        .as_ref()
-        .err()
-        .is_some_and(|error| error_line(error).starts_with("cannot open agent.log")));
-    assert_eq!(exit_code(&second), ExitCode::from(EXIT_LOG_REFUSED));
+    let path = root.path().join(AGENT_LOG);
+    fs::write(&path, "")?;
+    let gauge = SharedGauge::default();
+    let mut good = CountedFile {
+        file: fs::OpenOptions::new().append(true).open(&path)?,
+        gauge: gauge.clone(),
+    };
+    good.write_all(LINE)?;
+    good.flush()?;
+    assert_eq!(gauge.lost.load(Ordering::SeqCst), 0);
+    let mut readonly = CountedFile {
+        file: File::open(&path)?,
+        gauge: gauge.clone(),
+    };
+    assert!(readonly.write_all(LINE).is_err());
+    assert_eq!(gauge.lost.load(Ordering::SeqCst), 1);
+    assert_eq!(fs::read(&path)?, LINE);
+    Ok(())
+}
+
+
+#[test]
+fn each_loss_is_returned_once_per_counter() -> TestResult {
+    let (total, first, second) = (AtomicU64::new(THREE_LOSSES), AtomicU64::new(0), AtomicU64::new(0));
+    assert_eq!(unreported(&total, &first), THREE_LOSSES);
+    assert_eq!(unreported(&total, &first), 0);
+    assert_eq!(unreported(&total, &second), THREE_LOSSES);
+    total.store(FIVE_LOSSES, Ordering::SeqCst);
+    assert_eq!(unreported(&total, &first), TWO_LOSSES);
+    assert_eq!(unreported(&total, &second), TWO_LOSSES);
+    first.store(NINE_LOSSES, Ordering::SeqCst);
+    assert_eq!(unreported(&total, &first), 0);
+    assert_eq!(first.load(Ordering::SeqCst), FIVE_LOSSES);
+    Ok(())
+}
+
+
+#[test]
+fn the_note_and_the_spool_line_hold_only_fixed_text_and_the_count() -> TestResult {
+    assert_eq!(
+        log_lost_note(SEVEN_LOSSES),
+        format!("agent.log lost {SEVEN_LOSSES} writes while the disk refused them\n")
+    );
+    let line: serde_json::Value = serde_json::from_str(&log_lost_line(SEVEN_LOSSES))?;
+    assert_eq!(line.pointer("/agent/log_lost"), Some(&serde_json::json!(SEVEN_LOSSES)));
+    assert_eq!(line.pointer("/event/dataset"), Some(&serde_json::json!("ostyr.agent.log")));
+    assert_eq!(line.pointer("/event/kind"), Some(&serde_json::json!("state")));
+    Ok(())
+}
+
+
+#[test]
+fn a_log_that_fails_for_a_while_names_the_losses_once_when_the_disk_has_room_again() -> TestResult {
+    let root = tempdir()?;
+    let path = root.path().join(AGENT_LOG);
+    fs::write(&path, "")?;
+    let refusing = File::open(&path)?;
+    let working = fs::OpenOptions::new().append(true).open(&path)?;
+    let gauge = SharedGauge::default();
+    (0..THREE_LOSSES).for_each(|_| assert!(written_by(&mut *log_writer(&refusing, CAP, &gauge, PRODUCTION_OPS), LINE).is_err()));
+    assert_eq!(gauge.lost.load(Ordering::SeqCst), THREE_LOSSES);
+    assert_eq!(gauge.named.load(Ordering::SeqCst), 0);
+    written_by(&mut *log_writer(&working, CAP, &gauge, PRODUCTION_OPS), b"first\n")?;
+    written_by(&mut *log_writer(&working, CAP, &gauge, PRODUCTION_OPS), b"second\n")?;
+    assert_eq!(fs::read_to_string(&path)?, format!("{}first\nsecond\n", log_lost_note(THREE_LOSSES)));
+    assert_eq!(gauge.lost.load(Ordering::SeqCst), THREE_LOSSES);
+    assert_eq!(gauge.named.load(Ordering::SeqCst), THREE_LOSSES);
+    Ok(())
+}
+
+
+#[test]
+fn a_gauge_with_nothing_lost_writes_no_note() -> TestResult {
+    let root = tempdir()?;
+    let path = root.path().join(AGENT_LOG);
+    fs::write(&path, "")?;
+    let working = fs::OpenOptions::new().append(true).open(&path)?;
+    let gauge = LogGauge::default();
+    let shared = std::sync::Arc::new(gauge);
+    written_by(&mut *file_writer(&working, &shared, PRODUCTION_OPS), b"only\n")?;
+    assert_eq!(fs::read_to_string(&path)?, "only\n");
     Ok(())
 }
