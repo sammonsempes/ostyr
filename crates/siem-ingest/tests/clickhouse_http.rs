@@ -8,7 +8,8 @@ use core_audit::model::NewEntry;
 use core_config::reload::ReloadEngine;
 use private::write_private;
 use siem_ingest::clickhouse::clickhouse_sink;
-use siem_ingest::model::Document;
+use siem_ingest::dedup::insert_token;
+use siem_ingest::model::{Document, Identity};
 use siem_ingest::settings::{open_settings, IngestSettings};
 use siem_ingest::types::SinkFn;
 use socket2::{Domain, Socket, Type};
@@ -155,6 +156,7 @@ fn document(text: &str) -> Document {
     Document {
         payload: text.as_bytes().to_vec(),
         timestamp: OffsetDateTime::UNIX_EPOCH,
+        identity: None,
     }
 }
 
@@ -376,5 +378,93 @@ fn no_log_record_carries_the_server_body_or_the_row() -> Result<(), Box<dyn Erro
     assert!(!logged.contains("hunter2"));
     assert!(!logged.contains("s3cret"));
     assert!(!logged.contains(TRACE_PASSWORD));
+    Ok(())
+}
+
+
+const OK_REPLY: Reply = Reply {
+    status: "200 OK",
+    headers: "",
+    body: "",
+};
+
+
+const FIRST_SEQUENCE: u64 = 7;
+
+
+const STORED_NANOS: u64 = 1_800_000_000_000_000_000;
+
+
+fn identified(sequence: u64) -> Document {
+    Document {
+        identity: Some(Identity {
+            sequence,
+            stored_nanos: STORED_NANOS,
+        }),
+        ..document(EVENT)
+    }
+}
+
+
+fn request_to(tenant: &str, documents: &[Document]) -> Result<String, Box<dyn Error>> {
+    let mut rig = rig(LONG_TIMEOUT_MS, true)?;
+    let server = serve(rig.listener.take().ok_or("no listener")?, OK_REPLY);
+    (rig.sink)(tenant, documents).map_err(|error| error.to_string())?;
+    joined(server)
+}
+
+
+fn query_value(request: &str, name: &str) -> Option<String> {
+    let line = request.lines().next()?;
+    let query = line.split_once('?')?.1.split(' ').next()?;
+    query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix(name).and_then(|rest| rest.strip_prefix('=')))
+        .map(str::to_owned)
+}
+
+
+#[test]
+fn an_identified_insert_carries_the_token_and_enable() -> Result<(), Box<dyn Error>> {
+    let documents = [identified(FIRST_SEQUENCE), identified(FIRST_SEQUENCE + 1)];
+    let request = request_to("tenant-a", &documents)?;
+    let expected = insert_token("tenant-a", &documents).ok_or("no token")?;
+    assert_eq!(query_value(&request, "insert_deduplication_token"), Some(expected));
+    assert_eq!(query_value(&request, "deduplicate_insert"), Some("enable".to_owned()));
+    Ok(())
+}
+
+
+#[test]
+fn an_insert_with_an_unidentified_row_sends_disable_and_no_token() -> Result<(), Box<dyn Error>> {
+    let request = request_to("tenant-a", &[identified(FIRST_SEQUENCE), document(EVENT)])?;
+    assert_eq!(query_value(&request, "deduplicate_insert"), Some("disable".to_owned()));
+    assert_eq!(query_value(&request, "insert_deduplication_token"), None);
+    assert!(!request.contains("insert_deduplication_token"));
+    Ok(())
+}
+
+
+#[test]
+fn two_tenants_with_the_same_identities_send_different_tokens() -> Result<(), Box<dyn Error>> {
+    let documents = [identified(FIRST_SEQUENCE)];
+    let first = query_value(&request_to("tenant-a", &documents)?, "insert_deduplication_token");
+    let second = query_value(&request_to("tenant-b", &documents)?, "insert_deduplication_token");
+    assert!(first.is_some());
+    assert!(second.is_some());
+    assert_ne!(first, second);
+    Ok(())
+}
+
+
+#[test]
+fn a_resent_set_sends_the_same_token() -> Result<(), Box<dyn Error>> {
+    let first = request_to("tenant-a", &[identified(FIRST_SEQUENCE)])?;
+    let again = request_to("tenant-a", &[identified(FIRST_SEQUENCE)])?;
+    assert!(query_value(&first, "insert_deduplication_token").is_some());
+    assert_eq!(
+        query_value(&first, "insert_deduplication_token"),
+        query_value(&again, "insert_deduplication_token")
+    );
     Ok(())
 }

@@ -3,7 +3,7 @@ use crate::model::{Batch, Batcher, DeadLetter, Document, FlushReport, Message};
 use crate::parse::{check_message, is_host_metrics, truncate_reason};
 use crate::pipeline::poison_text;
 use crate::settings::{IngestSettings, MODULE};
-use crate::types::{ClockFn, SinkFn, SleepFn};
+use crate::types::{AckToken, ClockFn, SinkFn, SleepFn};
 use core_config::reload::{current_config, ReloadEngine};
 use std::sync::Arc;
 use std::time::Duration;
@@ -77,6 +77,7 @@ pub fn admit(batch: &mut Batch, message: &Message, verdict: Result<OffsetDateTim
                 Document {
                     payload: message.payload.clone(),
                     timestamp,
+                    identity: message.identity,
                 },
             ));
         }
@@ -167,12 +168,19 @@ pub fn flush(batcher: &mut Batcher) -> FlushReport {
 }
 
 
+/// The documents in stream-sequence order (one without identity last, in arrival order), so one set of messages always gives one order.
+pub fn sorted_by_sequence(mut documents: Vec<(AckToken, Document)>) -> Vec<(AckToken, Document)> {
+    documents.sort_by_key(|(_, document)| document.identity.map_or((true, 0), |identity| (false, identity.sequence)));
+    documents
+}
+
+
 /// `flush` on a settings snapshot the caller already took.
 pub fn flush_with(batcher: &mut Batcher, settings: &IngestSettings) -> FlushReport {
     let batch = std::mem::take(&mut batcher.batch);
     let tenant = batch.tenant.unwrap_or_else(|| NO_TENANT.to_owned());
     let skipped = batch.skipped;
-    let (tokens, documents): (Vec<_>, Vec<_>) = batch.documents.into_iter().unzip();
+    let (tokens, documents): (Vec<_>, Vec<_>) = sorted_by_sequence(batch.documents).into_iter().unzip();
     let dead_tokens: Vec<_> = batch.dead.iter().map(|dead| dead.token).collect();
     let failure = if documents.is_empty() {
         None

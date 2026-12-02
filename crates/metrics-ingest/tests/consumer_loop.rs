@@ -179,6 +179,7 @@ fn loop_wiring(calls: &Arc<AtomicUsize>, asked: &Arc<Mutex<Vec<usize>>>, redeliv
                     token: 1,
                     message_ids: vec!["a:agent:1:0".to_owned()],
                     stored_nanos: Some(NOW),
+                    stream_sequence: None,
                 }]
             } else {
                 Vec::new()

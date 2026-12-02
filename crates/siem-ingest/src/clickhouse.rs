@@ -1,3 +1,4 @@
+use crate::dedup::{dedup_params, insert_token};
 use crate::error::{InsertClass, InsertError};
 use crate::model::{Document, Flattening};
 use crate::settings::{is_loopback_http, IngestSettings};
@@ -117,14 +118,17 @@ pub fn insert_query(settings: &IngestSettings) -> String {
 
 
 /// One request with a global deadline from the settings; the table and database were validated as identifiers.
-pub fn insert_rows(agent: &Agent, settings: &IngestSettings, password: &str, body: Vec<u8>) -> Result<(), InsertError> {
+pub fn insert_rows(agent: &Agent, settings: &IngestSettings, password: &str, body: Vec<u8>, token: Option<&str>) -> Result<(), InsertError> {
     let query = insert_query(settings);
-    let params = [
+    let params: Vec<(&str, &str)> = [
         ("query", query.as_str()),
         ("database", settings.clickhouse_database.as_str()),
         ("input_format_skip_unknown_fields", "1"),
         ("date_time_input_format", "best_effort"),
-    ];
+    ]
+    .into_iter()
+    .chain(dedup_params(token))
+    .collect();
     let statement = Statement {
         agent,
         url: &settings.clickhouse_url,
@@ -148,7 +152,12 @@ pub fn clickhouse_sink(settings: Arc<ReloadEngine<IngestSettings>>) -> Box<SinkF
             InsertError::Class(InsertClass::ParseError)
         })?;
         let agent = agent_for(&snapshot)?;
-        insert_rows(&agent, &snapshot, &password, body)?;
+        let token = insert_token(tenant, documents);
+        let rows = documents.len();
+        if token.is_none() {
+            warn!(rows, "an insert holds a message without a stream identity, sent without deduplication");
+        }
+        insert_rows(&agent, &snapshot, &password, body, token.as_deref())?;
         Ok(())
     })
 }

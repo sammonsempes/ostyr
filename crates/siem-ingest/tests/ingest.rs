@@ -113,6 +113,7 @@ fn message(token: u64) -> Message {
         tenant: TENANT.to_owned(),
         payload: EVENT.as_bytes().to_vec(),
         token,
+        identity: None,
     }
 }
 
@@ -122,6 +123,7 @@ fn raw(token: u64, text: &str) -> Message {
         tenant: TENANT.to_owned(),
         payload: text.as_bytes().to_vec(),
         token,
+        identity: None,
     }
 }
 
@@ -261,6 +263,7 @@ fn dead_letters_are_acknowledged_without_reaching_the_sink() -> TestResult {
             tenant: TENANT.to_owned(),
             payload: vec![BAD_BYTE, BAD_BYTE],
             token: TOKEN_FIVE,
+            identity: None,
         },
     )?
     .ok_or("no flush on the fifth message")?;

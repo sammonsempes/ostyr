@@ -44,6 +44,9 @@ use tokio::runtime::Builder;
 const PAIR: usize = 2;
 
 
+const NAMED_SEQUENCE: u64 = 7;
+
+
 const POLLS: usize = 2000;
 
 
@@ -1157,6 +1160,11 @@ fn a_delivery_carries_every_message_id_and_the_stored_time() -> Result<(), Box<d
     assert!(second.message_ids.is_empty());
     assert_eq!(first.stored_nanos, Some(nats_stub::STORED_NANOS));
     assert_eq!(second.stored_nanos, Some(nats_stub::STORED_NANOS));
+    assert!(first.stream_sequence.is_some());
+    assert_eq!(
+        second.stream_sequence.zip(first.stream_sequence).map(|(later, earlier)| later - earlier),
+        Some(1)
+    );
     Ok(())
 }
 
@@ -1181,6 +1189,11 @@ fn a_reply_without_a_stored_time_gives_none() -> Result<(), Box<dyn Error + Send
     };
     assert_eq!(siem_ingest::nats::stored_nanos(&crafted("bad reply subject")), None);
     assert_eq!(siem_ingest::nats::stored_nanos(&crafted("$JS.ACK.events.d.1.1.1.0.0")), Some(0));
+    assert_eq!(siem_ingest::nats::stream_sequence(&crafted("bad reply subject")), None);
+    assert_eq!(
+        siem_ingest::nats::stream_sequence(&crafted("$JS.ACK.events.d.1.7.1.0.0")),
+        Some(NAMED_SEQUENCE)
+    );
     assert!(siem_ingest::nats::message_ids(&crafted("x")).is_empty());
     Ok(())
 }

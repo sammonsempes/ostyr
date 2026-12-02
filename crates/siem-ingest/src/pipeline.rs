@@ -1,7 +1,9 @@
 use crate::batcher::{backoff_delay, flush, flush_with, push, stage, tick};
 use crate::dead::{class_of_reason, log_dead_groups, log_summary, record_dead_letter, summary_due};
 use crate::error::{InsertClass, InsertError, PipelineError, PushError};
-use crate::model::{AckAction, Batcher, CycleReport, Delivery, FlushReport, LoopReport, Message, Pipeline, RangeVerdict, SplitBudget, Wiring};
+use crate::model::{
+    AckAction, Batcher, CycleReport, Delivery, FlushReport, Identity, LoopReport, Message, Pipeline, RangeVerdict, SplitBudget, Wiring,
+};
 use crate::parse::truncate_reason;
 use crate::settings::IngestSettings;
 use crate::tenant::{tenant_from_subject, EVENTS_SUBJECT_PREFIX};
@@ -297,6 +299,10 @@ pub fn accept(pipeline: &mut Pipeline, settings: &IngestSettings, delivery: Deli
                 tenant: tenant.to_owned(),
                 payload: delivery.payload,
                 token: delivery.token,
+                identity: delivery
+                    .stream_sequence
+                    .zip(delivery.stored_nanos)
+                    .map(|(sequence, stored_nanos)| Identity { sequence, stored_nanos }),
             };
             offer(pipeline, message, report);
         }
