@@ -18,3 +18,4 @@ pub mod state;
 pub mod types;
 pub mod zitadel_flow;
 pub mod zitadel_login;
+pub mod zitadel_passkey;

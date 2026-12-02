@@ -329,6 +329,8 @@ fn zitadel_config() -> ZitadelConfig {
         login_client_token_file: "/nonexistent".into(),
         decoy_user: "decoy".to_owned(),
         ca_file: None,
+        rp_id: None,
+        rp_origin: None,
     }
 }
 
@@ -344,6 +346,7 @@ fn runtime_with(standin: &Arc<Standin>, token: fn() -> Result<SecretString, Zita
         delete_failures: Default::default(),
         unknown_refusals: Default::default(),
         fingerprint: "test".to_owned(),
+        rp_origin: None,
     }
 }
 

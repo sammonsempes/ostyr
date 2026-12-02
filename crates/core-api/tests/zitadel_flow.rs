@@ -440,6 +440,8 @@ fn zitadel_config() -> ZitadelConfig {
         login_client_token_file: "/nonexistent".into(),
         decoy_user: "decoy".to_owned(),
         ca_file: None,
+        rp_id: None,
+        rp_origin: None,
     }
 }
 
@@ -455,6 +457,7 @@ fn runtime_for(zit: &Arc<Zit>) -> Result<OidcRuntime, TestError> {
         delete_failures: AtomicU64::new(0),
         unknown_refusals: AtomicU64::new(0),
         fingerprint: "zitadel".to_owned(),
+        rp_origin: None,
     };
     Ok(OidcRuntime {
         zitadel: Some(zitadel),
@@ -928,6 +931,7 @@ async fn the_pure_helpers_decide_as_documented() -> TestResult {
         delete_failures: AtomicU64::new(0),
         unknown_refusals: AtomicU64::new(0),
         fingerprint: String::new(),
+        rp_origin: None,
     };
     assert_eq!(login_name(&bare, "alice"), "alice");
     assert_eq!(classify_error(ZitadelError::Refused), ("refused", false));

@@ -1,0 +1,1 @@
+DELETE FROM passkey_enrolment_codes WHERE tenant = $1 AND (expires_at <= clock_timestamp() OR spent_at IS NOT NULL OR (claims >= $2::int AND (claimed_until IS NULL OR claimed_until <= clock_timestamp())))
