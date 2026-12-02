@@ -118,7 +118,9 @@ fn the_statements_pin_the_row_rules() -> Result<(), Box<dyn Error>> {
     assert!(CLAIM_SQL.contains("WHERE tenant = $1 AND code_digest = $2::bytea AND spent_at IS NULL AND expires_at > now()"));
     assert!(CLAIM_SQL.contains("AND (claimed_until IS NULL OR claimed_until < now()) AND claims < $4::int RETURNING user_id, claims"));
     assert!(SPEND_SQL.contains("SET spent_at = now()"));
-    assert!(SPEND_SQL.contains("WHERE tenant = $1 AND code_digest = $2::bytea AND claims = $3::int AND spent_at IS NULL AND claimed_until >= now()"));
+    assert!(SPEND_SQL.contains(
+        "WHERE tenant = $1 AND code_digest = $2::bytea AND claims = $3::int AND spent_at IS NULL AND claimed_until >= now() AND expires_at > now()"
+    ));
     Ok(())
 }
 

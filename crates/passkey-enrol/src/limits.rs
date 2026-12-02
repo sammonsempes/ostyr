@@ -33,3 +33,70 @@ pub const DIGEST_BYTES: usize = 32;
 
 
 pub const MAX_USER_ID_CHARS: usize = 32;
+
+
+/// Encoded length of `attestationObject` and `clientDataJSON` (4 096 decoded bytes).
+pub const ENCODED_BLOB_MAX: usize = 5_462;
+
+
+pub const ENCODED_ID_MAX: usize = 1_366;
+
+
+pub const CREDENTIAL_BODY_MAX: usize = 16_384;
+
+
+pub const TRANSPORTS_MAX: usize = 8;
+
+
+pub const CLIENT_DATA_KEYS_MAX: usize = 16;
+
+
+pub const CREDENTIAL_ID_MAX: usize = 1_023;
+
+
+pub const RP_ID_HASH_BYTES: usize = 32;
+
+
+pub const FLAGS_INDEX: usize = 32;
+
+
+pub const CREDENTIAL_LENGTH_INDEX: usize = 53;
+
+
+pub const CREDENTIAL_ID_START: usize = 55;
+
+
+pub const FLAG_USER_PRESENT: u8 = 0x01;
+
+
+pub const FLAG_USER_VERIFIED: u8 = 0x04;
+
+
+pub const FLAG_ATTESTED: u8 = 0x40;
+
+
+pub const BYTE_BITS: u32 = 8;
+
+
+pub const CHALLENGE_ENCODED_MIN: usize = 22;
+
+
+pub const CHALLENGE_ENCODED_MAX: usize = 171;
+
+
+pub const USER_HANDLE_ENCODED_MAX: usize = 86;
+
+
+pub const USER_TEXT_MAX: usize = 128;
+
+
+pub const OPTIONS_BODY_MAX: usize = 16_384;
+
+
+pub const ES256: i32 = -7;
+
+
+pub const RS256: i32 = -257;
+
+
+pub const MILLIS_PER_SECOND: u64 = 1_000;
