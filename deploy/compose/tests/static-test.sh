@@ -284,12 +284,16 @@ zitadel_key_directory_is_mounted_only_by_setup_and_init() {
 
 zitadel_authz_override_is_the_shipped_list_but_one_role() {
     local runtime="${STATIC_TEST_ZITADEL_RUNTIME:-$CONFIG_DIR/zitadel-runtime.yaml}" shipped="${STATIC_TEST_ZITADEL_SHIPPED:-$CONFIG_DIR/zitadel-authz-shipped.yaml}"
-    [[ "$(sed -n '/^InternalAuthZ:$/,$p' "$runtime")" == "$(awk '
+    local enrol_block=$'    - Role: "ORG_OSTYR_ENROL"\n      Permissions:\n        - "user.read"\n        - "user.credential.write"' expected
+    expected="$(awk '
         /^    - Role: "IAM_LOGIN_CLIENT"$/ {print; print "      Permissions:"; print "        - \"session.read\""; print "        - \"session.write\""; print "        - \"session.link\""; print "        - \"session.delete\""; skip = 1; next}
         skip && /^    - Role:/ {skip = 0}
         skip {next}
-        {print}' "$shipped")" ]] && [[ "$(sed -n '/^InternalAuthZ:$/,$p' "$shipped" | head -n 1)" == 'InternalAuthZ:' ]] \
-        && [[ "$(grep -c 'IAM_LOGIN_CLIENT' "$runtime")" -eq 1 ]] && [[ "$(grep -c '^    - Role:' "$runtime")" -eq "$(grep -c '^    - Role:' "$shipped")" ]]
+        {print}' "$shipped")"
+    [[ "$(sed -n '/^InternalAuthZ:$/,$p' "$runtime")" == "$expected"$'\n'"$enrol_block" ]] && [[ "$(sed -n '/^InternalAuthZ:$/,$p' "$shipped" | head -n 1)" == 'InternalAuthZ:' ]] \
+        && [[ "$(grep -c 'IAM_LOGIN_CLIENT' "$runtime")" -eq 1 ]] && [[ "$(grep -c '^    - Role:' "$runtime")" -eq "$(($(grep -c '^    - Role:' "$shipped") + 1))" ]] \
+        && [[ "$(grep -c 'ORG_OSTYR_ENROL' "$runtime")" -eq 1 ]] && ! grep -q 'ORG_OSTYR_ENROL' "$shipped" \
+        && grep -qxF 'readonly ENROL_ROLE=ORG_OSTYR_ENROL' "${STATIC_TEST_ZITADEL_INIT_FILE:-$CONFIG_DIR/zitadel-init.sh}"
 }
 
 zitadel_runtime_pins() {
@@ -312,7 +316,8 @@ zitadel_provisioning_names_the_five_roles() {
 zitadelinit_script_keeps_secrets_out_of_argv() {
     local script="${STATIC_TEST_ZITADEL_INIT_FILE:-$CONFIG_DIR/zitadel-init.sh}"
     grep -qx 'set -eu' "$script" && grep -qxF 'chmod 0600 "$ADMIN_KEY"' "$script" && grep -qxF '    rm -f "$WORK/key.pem"' "$script" && grep -qxF 'readonly WORK=/tmp/work' "$script" \
-        && grep -qF -- '--header "@$WORK/headers"' "$script" && grep -qF -- '--data-binary "@$WORK/body"' "$script" && grep -qF 'trap '"'"'rm -rf "$WORK"; rm -f "$STAGED_SECRET" "$STAGED_OIDC" "$STAGED_LOGIN" "$STAGED_PLATFORM"'"'"' EXIT' "$script" \
+        && grep -qF -- '--header "@$WORK/headers"' "$script" && grep -qF -- '--data-binary "@$WORK/body"' "$script" && grep -qF 'trap '"'"'rm -rf "$WORK"; rm -f "$STAGED_SECRET" "$STAGED_OIDC" "$STAGED_LOGIN" "$STAGED_PLATFORM" "$STAGED_ENROL"'"'"' EXIT' "$script" \
+        && grep -qxF 'rm -f "$STAGED_SECRET" "$STAGED_OIDC" "$STAGED_LOGIN" "$STAGED_PLATFORM" "$STAGED_ENROL"' "$script" \
         && grep -qxF 'readonly SETUP_HUMAN=setup-human@ostyr-instance-admin.zitadel' "$script" && grep -qxF '      UserName: setup-human' "$CONFIG_DIR/zitadel-steps.yaml" && grep -qxF '    Name: ostyr-instance-admin' "$CONFIG_DIR/zitadel-steps.yaml" && grep -qx 'ExternalDomain: zitadel' "$CONFIG_DIR/zitadel-runtime.yaml" && grep -qF 'userNameQuery:{userName:$user' "$script" \
         && ! grep -n -e 'set -x' -e '--user' -e ' -u ' -e '--data-urlencode' -e 'echo ' -e 'curl .*Bearer' -e 'curl .*assertion=' "$script" \
         && [[ "$(grep -c '^        sleep ' "$script")" -le 1 ]] && sh -n "$script"
@@ -475,7 +480,7 @@ zitadeladmin_names_a_dead_connection() {
     mkdir "$work/w"
     {
         printf 'set -eu\nreadonly WORK=%s/w\nreadonly CA_FILE=/nonexistent\nreadonly BASE=https://zitadel:8080\n' "$work"
-        sed -n '/^readonly MESSAGE_BYTES=/p;/^bounded() {$/,/^}$/p;/^fail() {$/,/^}$/p;/^call() {$/,/^}$/p' "$script"
+        sed -n '/^readonly MESSAGE_BYTES=/p;/^readonly MAX_RESPONSE_BYTES=/p;/^bounded() {$/,/^}$/p;/^fail() {$/,/^}$/p;/^call() {$/,/^}$/p' "$script"
         printf 'curl() { return 7; }\nprintf x >"$WORK/token"\ncall GET /v2/probe\nprintf "reached\\n"\n'
     } >"$work/lib.sh"
     output="$(sh "$work/lib.sh" 2>&1)" || status=$?
@@ -492,6 +497,37 @@ zitadeladmin_helpers_are_the_init_ones() {
     for name in TOTP_STEP TOTP_DIGITS_MODULUS HMAC_BLOCK HMAC_INNER_PAD HMAC_OUTER_PAD TOKEN_LIFETIME ADMIN_SCOPE; do
         [[ -n "$(grep -x "readonly $name=.*" "$init")" && "$(grep -x "readonly $name=.*" "$admin")" == "$(grep -x "readonly $name=.*" "$init")" ]] || return 1
     done
+}
+
+zitadel_enrol_token_is_mounted_by_nobody() {
+    local name members=""
+    ! grep -q 'enrol' "$COMPOSE_FILE" || return 1
+    for name in $(compose_service_names); do
+        if service_items "$name" volumes | grep -qE 'zitadel-out(:|$)'; then
+            members+="$name "
+        fi
+    done
+    [[ "$members" == 'zitadelinit zitadelsetup ' ]]
+}
+
+zitadelinit_provisions_the_enrolment_user() {
+    local script="${STATIC_TEST_ZITADEL_INIT_FILE:-$CONFIG_DIR/zitadel-init.sh}"
+    grep -qxF 'readonly ENROL_USER=enrol-client' "$script" && grep -qxF 'readonly ENROL_PAT_EXPIRY=2030-01-01T00:00:00Z' "$script" && grep -qxF 'readonly ENROL_TOKEN_MAX_BYTES=512' "$script" \
+        && grep -qxF 'readonly ENROL_TOKEN_FILE="$OUT_DIR/enrol-client.pat"' "$script" && grep -qxF 'readonly STAGED_ENROL="$OUT_DIR/.enrol-client.pat.new"' "$script" \
+        && grep -qF "tr -d 'A-Za-z0-9._-' <\"\$1\"" "$script" && grep -qF -- '--max-filesize "$MAX_RESPONSE_BYTES"' "$script" \
+        && grep -qxF '        check_enrol_state "$live_org"' "$script" && grep -qxF '    check_enrol_members "$org" "$LIVE_ENROL_ID"' "$script" \
+        && grep -qxF '    check_enrol_members "$ORG_ID" "$ENROL_ID"' "$script" && grep -qxF '    check_enrol_memberships "$ORG_ID" "$ENROL_ID" strict' "$script" \
+        && grep -qxF '        check_enrol_memberships "$org" "$LIVE_ENROL_ID" loose' "$script" && grep -qxF '    CALL_TOKEN_FILE="$ENROL_TOKEN_FILE"' "$script" \
+        && grep -qxF '        mv -f "$STAGED_ENROL" "$ENROL_TOKEN_FILE"' "$script" && grep -qxF '    ENROL_PAT_ID="$recorded_pat"' "$script" \
+        && grep -qxF '            must DELETE "/management/v1/users/$ENROL_ID/pats/$id" "$ORG_ID"' "$script" && grep -qxF '            must DELETE "/management/v1/users/$ENROL_ID/keys/$id" "$ORG_ID"' "$script" \
+        && grep -qxF '            must DELETE "/management/v1/users/$ENROL_ID/secret" "$ORG_ID"' "$script" \
+        && grep -qF 'length) == 1 and $found[0].id == $id and $found[0].expirationDate > $now' "$script" && grep -qF '.id == $id and .expirationDate == $expiry' "$script" \
+        && grep -qF 'then $shape == "loose"' "$script" && grep -qF '$found[0].roles == [$role]' "$script" && grep -qF 'the enrolment user holds a user grant' "$script" \
+        && grep -qF 'is now another user' "$script" && grep -qF 'holds $ENROL_ROLE: refused' "$script" && grep -qF 'is longer than one page' "$script" \
+        && grep -qF 'is already taken by a user that is not a machine user' "$script" && grep -qF 'enrol_user: %s\nenrol_user_id: %s\nenrol_pat_id: %s\n' "$script" \
+        && [[ "$(grep -n -e '^check_live_state$' -e '^ensure_decoy$' -e '^ensure_enrol$' -e '^write_settings$' -e '^prune_enrol_credentials$' "$script" | cut -d: -f2 | tr '\n' ' ')" \
+            == 'check_live_state ensure_decoy ensure_enrol write_settings prune_enrol_credentials ' ]] \
+        && ! grep -n -e 'arg token' -e 'argjson token' -e 'STAGED_ENROL=.*SETTINGS_DIR' -e 'ENROL_TOKEN_FILE=.*SETTINGS_DIR' -e 'enrol-client.pat.*SETTINGS_DIR' "$script"
 }
 
 zitadel_init_secrets_are_made() {
@@ -1211,7 +1247,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -1338,6 +1374,8 @@ expect "the zitadeladmin script cuts a long or non-printable message with an omi
 expect "the zitadeladmin TOTP and token helpers are byte-identical to the zitadelinit ones" zitadeladmin_helpers_are_the_init_ones
 expect "the zitadeladmin ids and TOTP secret are tested as whole values (a second line is refused) at every call site" zitadeladmin_checks_whole_values
 expect "the zitadeladmin call names a request that got no answer" zitadeladmin_names_a_dead_connection
+expect "no compose service mounts the enrolment token, and only zitadelsetup and zitadelinit mount the whole key directory" zitadel_enrol_token_is_mounted_by_nobody
+expect "the zitadelinit script provisions the enrolment user, role, token and pins as written (checks before any write, token off argv and out of the settings directory, expiry read back)" zitadelinit_provisions_the_enrolment_user
 expect "init.sh makes the zitadel certificate, masterkey, database password, database file and placeholders" zitadel_init_secrets_are_made
 expect "the zitadel PostgreSQL role has no privilege, a connection limit, its own database and one hba line on its own network" zitadel_postgres_role_is_least_privilege
 expect "pg_hba admits one role on one database" test "$(grep -c '^hostssl ostyr ostyr_service all scram-sha-256$' "$COMPOSE_DIR/config/pg_hba.conf")" -eq 1

@@ -18,6 +18,7 @@ readonly PASSPHRASE_RANDOM_BYTES=24
 readonly READY_ATTEMPTS=60
 readonly READY_PAUSE=2
 readonly TOKEN_LIFETIME=300
+readonly MAX_RESPONSE_BYTES=1048576
 readonly TOTP_STEP=30
 readonly TOTP_DIGITS_MODULUS=1000000
 readonly HMAC_BLOCK=64
@@ -92,7 +93,7 @@ fetch_token() {
 
 call() {
     local method="$1" path="$2" org="${3:-}" body="${4:-}"
-    printf 'Authorization: Bearer %s\n' "$(cat "$WORK/token")" >"$WORK/headers"
+    printf 'Authorization: Bearer %s\n' "$(cat "${CALL_TOKEN_FILE:-$WORK/token}")" >"$WORK/headers"
     if [ -n "$org" ]; then
         printf 'x-zitadel-orgid: %s\n' "$org" >>"$WORK/headers"
     fi
@@ -100,7 +101,7 @@ call() {
     if [ -n "$body" ]; then
         printf '%s' "$body" >"$WORK/body"
     fi
-    STATUS="$(curl --silent --show-error --output "$WORK/response" --write-out '%{http_code}' --cacert "$CA_FILE" --max-time 30 --request "$method" \
+    STATUS="$(curl --silent --show-error --output "$WORK/response" --write-out '%{http_code}' --cacert "$CA_FILE" --max-time 30 --max-filesize "$MAX_RESPONSE_BYTES" --request "$method" \
         --header "@$WORK/headers" --header 'Content-Type: application/json' --data-binary "@$WORK/body" "$BASE$path")" \
         || fail "$method $path got no answer from zitadel"
     rm -f "$WORK/headers" "$WORK/body"

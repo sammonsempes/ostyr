@@ -549,3 +549,7 @@ InternalAuthZ:
         - "user.global.read"
         - "user.grant.read"
         - "user.membership.read"
+    - Role: "ORG_OSTYR_ENROL"
+      Permissions:
+        - "user.read"
+        - "user.credential.write"
