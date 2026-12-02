@@ -1,67 +1,22 @@
 use crate::types::{SignatureError, VersionInfo, VersionParts};
+use object::endian::{LittleEndian as LE, U16};
+use object::pe;
+use object::pod::Pod;
+use object::read::pe::{ResourceDirectory, ResourceDirectoryTable};
+use object::read::ReadRef;
+use std::mem::size_of;
 
 
-const E_LFANEW_OFFSET: usize = 0x3C;
-
-
-const SECTION_COUNT_OFFSET: usize = 6;
-
-
-const OPTIONAL_SIZE_OFFSET: usize = 20;
-
-
-const OPTIONAL_HEADER_OFFSET: usize = 24;
-
-
-const MAGIC_PE32: u16 = 0x10B;
-
-
-const MAGIC_PE32_PLUS: u16 = 0x20B;
-
-
-const DIRECTORY_COUNT_OFFSET_PE32: usize = 92;
-
-
-const DIRECTORY_COUNT_OFFSET_PE32_PLUS: usize = 108;
-
-
-const DIRECTORY_ENTRY_BYTES: usize = 8;
-
-
-const RESOURCE_DIRECTORY_INDEX: usize = 2;
-
-
-const SECTION_HEADER_BYTES: usize = 40;
+const PE_SIGNATURE_BYTES: u64 = 4;
 
 
 const MAX_SECTIONS: usize = 96;
 
 
-const SECTION_VIRTUAL_ADDRESS: usize = 12;
-
-
-const SECTION_RAW_SIZE: usize = 16;
-
-
-const SECTION_RAW_POINTER: usize = 20;
-
-
-const RESOURCE_HEADER_BYTES: usize = 16;
-
-
-const RESOURCE_NAMED_COUNT: usize = 12;
-
-
-const RESOURCE_ID_COUNT: usize = 14;
-
-
-const RESOURCE_ENTRY_BYTES: usize = 8;
+const RESOURCE_DIRECTORY_INDEX: u64 = 2;
 
 
 const RT_VERSION: u32 = 16;
-
-
-const SUBDIRECTORY_FLAG: u32 = 0x8000_0000;
 
 
 const MAX_VERSION_BYTES: usize = 0x1_0000;
@@ -145,78 +100,87 @@ fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
 }
 
 
-fn usize_at(bytes: &[u8], offset: usize) -> Option<usize> {
-    u32_at(bytes, offset).and_then(|value| usize::try_from(value).ok())
-}
-
-
 fn align_word(offset: usize) -> usize {
     offset.next_multiple_of(WORD_BYTES)
 }
 
 
-fn directory_count_offset(magic: u16) -> Option<usize> {
+fn read_pod<Record: Pod>(bytes: &[u8], offset: u64) -> Option<&Record> {
+    bytes.read_at::<Record>(offset).ok()
+}
+
+
+fn optional_header_size(magic: u16) -> Option<u64> {
     match magic {
-        MAGIC_PE32 => Some(DIRECTORY_COUNT_OFFSET_PE32),
-        MAGIC_PE32_PLUS => Some(DIRECTORY_COUNT_OFFSET_PE32_PLUS),
+        pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC => u64::try_from(size_of::<pe::ImageOptionalHeader32>()).ok(),
+        pe::IMAGE_NT_OPTIONAL_HDR64_MAGIC => u64::try_from(size_of::<pe::ImageOptionalHeader64>()).ok(),
         _ => None,
     }
 }
 
 
-fn section_offset(bytes: &[u8], table: usize, index: usize, rva: usize) -> Option<usize> {
-    let base = table.checked_add(index.checked_mul(SECTION_HEADER_BYTES)?)?;
-    let virtual_address = usize_at(bytes, base.checked_add(SECTION_VIRTUAL_ADDRESS)?)?;
-    let raw_size = usize_at(bytes, base.checked_add(SECTION_RAW_SIZE)?)?;
-    let raw_pointer = usize_at(bytes, base.checked_add(SECTION_RAW_POINTER)?)?;
-    let inside = rva.checked_sub(virtual_address).filter(|delta| *delta < raw_size)?;
-    raw_pointer.checked_add(inside)
+fn directory_count(bytes: &[u8], optional: u64, magic: u16) -> Option<u32> {
+    match magic {
+        pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC => {
+            read_pod::<pe::ImageOptionalHeader32>(bytes, optional).map(|header| header.number_of_rva_and_sizes.get(LE))
+        }
+        _ => read_pod::<pe::ImageOptionalHeader64>(bytes, optional).map(|header| header.number_of_rva_and_sizes.get(LE)),
+    }
 }
 
 
-fn rva_to_offset(bytes: &[u8], table: usize, sections: usize, rva: usize) -> Option<usize> {
-    (0..sections.min(MAX_SECTIONS)).find_map(|index| section_offset(bytes, table, index, rva))
-}
-
-
-fn resource_entry(bytes: &[u8], directory: usize, wanted: Option<u32>) -> Option<u32> {
-    let named = usize::from(u16_at(bytes, directory.checked_add(RESOURCE_NAMED_COUNT)?)?);
-    let ids = usize::from(u16_at(bytes, directory.checked_add(RESOURCE_ID_COUNT)?)?);
-    let first = directory.checked_add(RESOURCE_HEADER_BYTES)?;
-    (0..named.checked_add(ids)?).find_map(|index| {
-        let entry = first.checked_add(index.checked_mul(RESOURCE_ENTRY_BYTES)?)?;
-        let name = u32_at(bytes, entry)?;
-        let offset = u32_at(bytes, entry.checked_add(WORD_BYTES)?)?;
-        wanted.map_or(Some(offset), |id| (index >= named && name == id).then_some(offset))
+fn rva_to_offset(bytes: &[u8], table: u64, sections: usize, rva: u32) -> Option<usize> {
+    let header_bytes = u64::try_from(size_of::<pe::ImageSectionHeader>()).ok()?;
+    (0..sections.min(MAX_SECTIONS)).find_map(|index| {
+        let at = table.checked_add(u64::try_from(index).ok()?.checked_mul(header_bytes)?)?;
+        let section = read_pod::<pe::ImageSectionHeader>(bytes, at)?;
+        let inside = rva
+            .checked_sub(section.virtual_address.get(LE))
+            .filter(|delta| *delta < section.size_of_raw_data.get(LE))?;
+        usize::try_from(section.pointer_to_raw_data.get(LE).checked_add(inside)?).ok()
     })
 }
 
 
-fn subdirectory(field: u32) -> Option<usize> {
-    (field & SUBDIRECTORY_FLAG != 0).then(|| usize::try_from(field & !SUBDIRECTORY_FLAG).ok())?
+fn first_table<'data>(entry: Option<&pe::ImageResourceDirectoryEntry>, directory: ResourceDirectory<'data>) -> Option<ResourceDirectoryTable<'data>> {
+    entry?.data(directory).ok()?.table()
 }
 
 
 fn version_data(bytes: &[u8]) -> Option<&[u8]> {
-    let pe = usize_at(bytes, E_LFANEW_OFFSET)?;
-    let optional = pe.checked_add(OPTIONAL_HEADER_OFFSET)?;
-    let sections = usize::from(u16_at(bytes, pe.checked_add(SECTION_COUNT_OFFSET)?)?);
-    let optional_size = usize::from(u16_at(bytes, pe.checked_add(OPTIONAL_SIZE_OFFSET)?)?);
-    let count_offset = optional.checked_add(directory_count_offset(u16_at(bytes, optional)?)?)?;
-    let directories = usize_at(bytes, count_offset)?;
-    (directories > RESOURCE_DIRECTORY_INDEX).then_some(())?;
-    let entry = count_offset
-        .checked_add(WORD_BYTES)?
-        .checked_add(RESOURCE_DIRECTORY_INDEX.checked_mul(DIRECTORY_ENTRY_BYTES)?)?;
-    let table = optional.checked_add(optional_size)?;
-    let root = rva_to_offset(bytes, table, sections, usize_at(bytes, entry)?)?;
-    let type_directory = root.checked_add(subdirectory(resource_entry(bytes, root, Some(RT_VERSION))?)?)?;
-    let name_directory = root.checked_add(subdirectory(resource_entry(bytes, type_directory, None)?)?)?;
-    let leaf_field = resource_entry(bytes, name_directory, None)?;
-    (leaf_field & SUBDIRECTORY_FLAG == 0).then_some(())?;
-    let data_entry = root.checked_add(usize::try_from(leaf_field).ok()?)?;
-    let start = rva_to_offset(bytes, table, sections, usize_at(bytes, data_entry)?)?;
-    let size = usize_at(bytes, data_entry.checked_add(WORD_BYTES)?)?;
+    let pe_offset = u64::from(read_pod::<pe::ImageDosHeader>(bytes, 0)?.nt_headers_offset());
+    let file_header = read_pod::<pe::ImageFileHeader>(bytes, pe_offset.checked_add(PE_SIGNATURE_BYTES)?)?;
+    let optional = pe_offset
+        .checked_add(PE_SIGNATURE_BYTES)?
+        .checked_add(u64::try_from(pe::IMAGE_SIZEOF_FILE_HEADER).ok()?)?;
+    let magic = read_pod::<U16<LE>>(bytes, optional)?.get(LE);
+    let directories = directory_count(bytes, optional, magic)?;
+    (u64::from(directories) > RESOURCE_DIRECTORY_INDEX).then_some(())?;
+    let entry_bytes = u64::try_from(size_of::<pe::ImageDataDirectory>()).ok()?;
+    let entry = optional
+        .checked_add(optional_header_size(magic)?)?
+        .checked_add(RESOURCE_DIRECTORY_INDEX.checked_mul(entry_bytes)?)?;
+    let table = optional.checked_add(u64::from(file_header.size_of_optional_header.get(LE)))?;
+    let sections = usize::from(file_header.number_of_sections.get(LE));
+    let root_offset = rva_to_offset(
+        bytes,
+        table,
+        sections,
+        read_pod::<pe::ImageDataDirectory>(bytes, entry)?.virtual_address.get(LE),
+    )?;
+    let directory = ResourceDirectory::new(bytes.get(root_offset..)?);
+    let root = directory.root().ok()?;
+    let named = usize::from(root.header.number_of_named_entries.get(LE));
+    let version_entry = root
+        .entries
+        .iter()
+        .skip(named)
+        .find(|candidate| candidate.name_or_id.get(LE) == RT_VERSION);
+    let type_directory = first_table(version_entry, directory)?;
+    let name_directory = first_table(type_directory.entries.first(), directory)?;
+    let leaf = name_directory.entries.first()?.data(directory).ok()?.data()?;
+    let start = rva_to_offset(bytes, table, sections, leaf.offset_to_data.get(LE))?;
+    let size = usize::try_from(leaf.size.get(LE)).ok()?;
     (size <= MAX_VERSION_BYTES).then_some(())?;
     bytes.get(start..start.checked_add(size)?)
 }
