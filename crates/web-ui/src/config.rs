@@ -1,5 +1,5 @@
 use crate::error::{ConfigIssue, MAX_API_CONNECTIONS, MAX_TIMEOUT_SECONDS, MIN_TIMEOUT_SECONDS};
-use crate::model::{ApiSection, RawApiSection, WebConfig, WebLimits};
+use crate::model::{ApiSection, LoginMode, RawApiSection, WebConfig, WebLimits};
 use core_api::model::TlsFiles;
 use core_config::error::ConfigError;
 use core_config::load::load_file;
@@ -106,6 +106,14 @@ pub fn tls_files(config: &WebConfig) -> Option<TlsFiles> {
 }
 
 
+pub fn login_name(mode: LoginMode) -> &'static str {
+    match mode {
+        LoginMode::Password => "password",
+        LoginMode::Passkey => "passkey",
+    }
+}
+
+
 /// The settings as `key to text`, the form the reload engine diffs.
 pub fn config_state(config: &WebConfig) -> ConfigState {
     let tls = config.tls.iter().flat_map(|section| {
@@ -122,6 +130,7 @@ pub fn config_state(config: &WebConfig) -> ConfigState {
         ("api.max_connections", config.api.max_connections.to_string()),
         ("max_sessions_per_user", config.max_sessions_per_user.to_string()),
         ("max_sessions", config.max_sessions.to_string()),
+        ("login", login_name(config.login).to_owned()),
         ("audit_file", config.audit_file.display().to_string()),
     ]
     .into_iter()
