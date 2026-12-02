@@ -26,6 +26,7 @@ case "${MUTANT:-}" in
     claim-tenant) sed -i 's/WHERE tenant = \$1 AND code_digest/WHERE $1::text IS NOT NULL AND code_digest/' "$crate/sql/claim.sql" ;;
     spend-generation) sed -i 's/claims = \$3::int/$3::int = $3::int/' "$crate/sql/spend.sql" ;;
     spend-window) sed -i 's/ AND claimed_until >= now()//' "$crate/sql/spend.sql" ;;
+    spend-expiry) sed -i 's/ AND expires_at > now() RETURNING 1/ RETURNING 1/' "$crate/sql/spend.sql" ;;
     spend-spent) sed -i 's/ AND spent_at IS NULL//' "$crate/sql/spend.sql" ;;
     issue-no-revoke) sed -i '0,/REVOKE_USER_SQL, &\[&user_id\]/{/REVOKE_USER_SQL, &\[&user_id\]/d}' "$crate/src/store.rs" ;;
     issue-no-lock) sed -i '0,/LOCK_SQL, &\[\]/{/LOCK_SQL, &\[\]/d}' "$crate/src/store.rs" ;;
@@ -134,6 +135,10 @@ past claimed_until acme "$G1"
 check "28 a spend after the window ran out" "claim_lost" "$(L spend acme "$G1" 60 2)"
 check "29 reclaim is generation 3" "claimed $USERA 3" "$(L claim acme "$G1" 60)"
 check "30 the current generation spends" "spent" "$(L spend acme "$G1" 60 3)"
+E1="$(code_of "$(L issue acme $USERA 300)")"
+check "30b claim before expiry" "claimed $USERA 1" "$(L claim acme "$E1" 60)"
+past expires_at acme "$E1"
+check "30c a spend after the code expired" "claim_lost" "$(L spend acme "$E1" 60 1)"
 
 first="$(L issue-many capt 1000 64)"
 check "31 64 open codes of one tenant" "issued=64 full=0" "$first"
