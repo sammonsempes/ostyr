@@ -208,6 +208,11 @@ services_wait_for_natsinit() {
     done
 }
 
+siem_waits_for_chschema() {
+    named_service siem | grep -qx '      chschema:' \
+        && [[ "$(named_service siem | grep -A1 -x '      chschema:' | tail -n 1)" == '        condition: service_completed_successfully' ]]
+}
+
 readonly ZITADEL_IMAGE='ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363'
 
 zitadel_service_pins() {
@@ -1258,6 +1263,7 @@ expect "the metricalerts service is hardened, runs as 65527 and holds only the C
 expect "the detection service is hardened, runs as 65526 and holds only the CA, its password copy and its NATS password" detection_is_hardened
 expect "the natsinit service is hardened, runs as 65525 and holds only the CA and its admin password copy" natsinit_is_hardened
 expect "siem, metrics, detection and gateway start only after natsinit completed successfully" services_wait_for_natsinit
+expect "siem starts only after chschema completed successfully" siem_waits_for_chschema
 expect "the natsinit script reads the password from the secret file, never changes or deletes, and compares every field" natsinit_script_is_pinned
 expect "init.sh makes the natsinit password copy for 65525" init_makes_the_natsinit_secret
 expect "the detection settings file names only its own secrets and state directory" detection_file_uses_only_its_secrets
