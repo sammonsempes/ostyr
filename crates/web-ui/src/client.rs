@@ -118,5 +118,6 @@ pub fn prepare(config: &WebConfig) -> Result<Prepared, WebError> {
         tls,
         user_sessions: config.max_sessions_per_user,
         sessions: config.max_sessions,
+        login: config.login,
     })
 }

@@ -7,7 +7,7 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -686,6 +686,7 @@ pub struct Prepared {
     pub tls: Option<Arc<ServerConfig>>,
     pub user_sessions: usize,
     pub sessions: usize,
+    pub login: LoginMode,
 }
 
 
@@ -695,6 +696,7 @@ pub struct WebState {
     pub attempts: AttemptTable,
     pub user_sessions_max: AtomicUsize,
     pub sessions_max: AtomicUsize,
+    pub passkey: AtomicBool,
     pub limits: WebLimits,
     pub clock: ClockFn,
     pub wall: WallFn,
@@ -767,6 +769,18 @@ pub struct WebConfig {
     pub max_sessions_per_user: usize,
     #[serde(default = "default_sessions")]
     pub max_sessions: usize,
+    #[serde(default)]
+    pub login: LoginMode,
+}
+
+
+/// How the sign-in page authenticates: the password form, or a passkey through core-api's passwordless routes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LoginMode {
+    #[default]
+    Password,
+    Passkey,
 }
 
 

@@ -21,6 +21,7 @@ use crate::pages::{
     posture_form_page, posture_page, posture_too_large_page, risk_entity_page, risk_page, shell_detail_page, shell_page, vuln_asset_page, vulns_page,
     STYLESHEET,
 };
+use crate::passkey::{passkey_finish_submit, passkey_start_submit};
 use crate::session::{
     admit_login, clear_cookie, cookie_value, create_session, csrf_matches, drop_session, find_session, new_secret, set_cookie, LANGUAGE_COOKIE,
     LANGUAGE_COOKIE_SECONDS, LOGIN_COOKIE, LOGIN_COOKIE_SECONDS, SESSION_COOKIE,
@@ -42,6 +43,7 @@ use maud::Markup;
 use secrecy::SecretString;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::Ordering;
 use tokio::time::timeout;
 use url::form_urlencoded;
 
@@ -394,6 +396,7 @@ pub async fn open_session(
 
 pub async fn submit_login(state: &WebState, source: IpAddr, headers: &HeaderMap, body: Body) -> Result<Response, Refused> {
     let language = language_of(headers);
+    require(!state.passkey.load(Ordering::SeqCst), language, StatusCode::NOT_FOUND, "error_not_found")?;
     require(admit_login(state, source), language, StatusCode::TOO_MANY_REQUESTS, "error_throttled")?;
     let form = read_form(body, &state.limits)
         .await
@@ -1553,6 +1556,8 @@ pub fn build_router(state: SharedWeb) -> Router {
         .route("/style.css", get(stylesheet))
         .route("/login", get(login_form).post(login_submit))
         .route("/logout", post(logout_submit))
+        .route("/login/passkey/start", post(passkey_start_submit))
+        .route("/login/passkey/finish", post(passkey_finish_submit))
         .route("/alerts", get(show_alerts))
         .route("/alerts/{id}", get(show_alert))
         .route("/cases", get(show_cases))

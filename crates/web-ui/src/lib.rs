@@ -6,6 +6,7 @@ pub mod config;
 pub mod error;
 pub mod model;
 pub mod pages;
+pub mod passkey;
 pub mod routes;
 pub mod serve;
 pub mod server;
