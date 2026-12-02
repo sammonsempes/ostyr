@@ -31,7 +31,16 @@ const DECIMAL_MIN: &str = "-79228162514264337593543950335";
 const MALFORMED_ROWS: u64 = 3;
 
 
-const BAD_TAG_ROWS: u64 = 4;
+const BAD_TAG_ROWS: u64 = 2;
+
+
+const KEPT_ROWS: u64 = 3;
+
+
+const TWO_ROWS: u64 = 2;
+
+
+const REFUSED_TAGS: u64 = 2;
 
 
 const SERIES_CAP: usize = 2;
@@ -43,10 +52,16 @@ const FIELD_CAP: usize = 24;
 const TAG_CAP: usize = 2;
 
 
+const EXTRA_TAGS: usize = 5;
+
+
 const ROW_COUNT: u64 = 5;
 
 
 const OTHER_ROWS: u64 = 2;
+
+
+const TAGS_FRAME_BYTES: usize = 11;
 
 
 pub struct Broken;
@@ -190,14 +205,15 @@ fn each_skip_reason_is_counted_and_the_row_skipped() -> Result<(), Box<dyn Error
         ..Limits::default()
     };
     let table = read(&rows, &limits)?;
-    assert_eq!(table.accepted, 1);
+    assert_eq!(table.accepted, KEPT_ROWS);
+    assert_eq!(table.tags_refused, REFUSED_TAGS);
     assert_eq!(skipped(&table, SkipReason::Oversized), 1);
     assert_eq!(skipped(&table, SkipReason::Malformed), MALFORMED_ROWS);
     assert_eq!(skipped(&table, SkipReason::BadAmount), MALFORMED_ROWS);
     assert_eq!(skipped(&table, SkipReason::BadDate), 1);
     assert_eq!(skipped(&table, SkipReason::BadTags), BAD_TAG_ROWS);
     assert_eq!(skipped(&table, SkipReason::MixedCurrency), 1);
-    assert_eq!(table.day_totals.get(&day(1)?), Some(&dec("5")?));
+    assert_eq!(table.day_totals.get(&day(1)?), Some(&dec("7")?));
     assert_eq!(table.currency.as_deref(), Some("USD"));
     Ok(())
 }
@@ -291,8 +307,29 @@ fn tag_pairs_per_row_are_capped_at_exactly_the_limit() -> Result<(), Box<dyn Err
         row("1", "acct1", &at("2026-11-01"), "Compute", r#"{"a":"1","b":"2","c":"3"}"#),
     ];
     let table = read(&rows, &limits)?;
+    assert_eq!(table.accepted, TWO_ROWS);
+    assert_eq!(table.tags_over_cap, 1);
+    assert!(table.skipped.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_row_over_the_tag_cap_keeps_its_cost_and_its_first_tags() -> Result<(), Box<dyn Error>> {
+    let limits = Limits::default();
+    let pairs: Vec<String> = (0..limits.max_tags_per_row + EXTRA_TAGS)
+        .map(|number| format!("\"t{number:03}\":\"v\""))
+        .collect();
+    let tags = format!("{{{}}}", pairs.join(","));
+    let rows = vec![row("7", "acct1", &at("2026-11-01"), "Compute", &tags)];
+    let table = read(&rows, &limits)?;
+    let first_dropped = format!("t{:03}", limits.max_tags_per_row);
     assert_eq!(table.accepted, 1);
-    assert_eq!(skipped(&table, SkipReason::BadTags), 1);
+    assert!(table.skipped.is_empty());
+    assert_eq!(table.tags_over_cap, EXTRA_TAGS as u64);
+    assert_eq!(table.day_totals.get(&day(1)?), Some(&dec("7")?));
+    assert_eq!(table.by_tag.len(), limits.max_tags_per_row);
+    assert!(table.by_tag.keys().all(|(_day, name, _value)| *name < first_dropped));
     Ok(())
 }
 
@@ -561,5 +598,102 @@ fn a_crafted_offset_day_is_skipped_never_a_panic() -> Result<(), Box<dyn Error>>
         DAY_REJECTED_ROWS
     );
     assert!(skipped(&table, SkipReason::DayOutOfRange) >= 1);
+    Ok(())
+}
+
+
+#[test]
+fn one_refused_tag_is_dropped_alone_and_counted() -> Result<(), Box<dyn Error>> {
+    let rows = vec![
+        row(
+            "4",
+            "acct1",
+            &at("2026-11-01"),
+            "Compute",
+            "{\"team\":\"web\",\"bad\":\"v\\u200b\",\"k\\u0007\":\"v\",\"env\":\"prod\"}",
+        ),
+        row("1", "acct1", &at("2026-11-01"), "Compute", ""),
+    ];
+    let table = read(&rows, &Limits::default())?;
+    assert_eq!(table.accepted, TWO_ROWS);
+    assert_eq!(table.tags_refused, REFUSED_TAGS);
+    assert!(table.skipped.is_empty());
+    assert_eq!(table.day_totals.get(&day(1)?), Some(&dec("5")?));
+    let kept: Vec<_> = table.by_tag.keys().map(|(_day, key, value)| (key.as_str(), value.as_str())).collect();
+    assert_eq!(kept, [("env", "prod"), ("team", "web")]);
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_account_label_still_refuses_the_row() -> Result<(), Box<dyn Error>> {
+    let rows = vec![row("4", "ac\u{202e}ct", &at("2026-11-01"), "Compute", r#"{"team":"web"}"#)];
+    let table = read(&rows, &Limits::default())?;
+    assert_eq!(table.accepted, 0);
+    assert_eq!(table.tags_refused, 0);
+    assert_eq!(skipped(&table, SkipReason::Malformed), 1);
+    Ok(())
+}
+
+
+#[test]
+fn an_oversized_tags_field_keeps_the_row_and_its_cost_without_tags() -> Result<(), Box<dyn Error>> {
+    let limits = Limits {
+        max_field_bytes: FIELD_CAP,
+        ..Limits::default()
+    };
+    let long_tags = format!("{{\"team\":\"{}\"}}", "v".repeat(FIELD_CAP));
+    let rows = vec![
+        row("500", "acct1", &at("2026-11-01"), "Compute", &long_tags),
+        row("5", "acct1", &at("2026-11-01"), "Compute", r#"{"team":"a"}"#),
+    ];
+    let table = read(&rows, &limits)?;
+    assert_eq!(table.accepted, TWO_ROWS);
+    assert_eq!(table.tags_oversized, 1);
+    assert!(table.skipped.is_empty());
+    assert_eq!(table.day_totals.get(&day(1)?), Some(&dec("505")?));
+    assert_eq!(table.by_tag.len(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn another_oversized_field_still_skips_the_row_and_is_not_a_tags_count() -> Result<(), Box<dyn Error>> {
+    let limits = Limits {
+        max_field_bytes: FIELD_CAP,
+        ..Limits::default()
+    };
+    let long_account = "a".repeat(FIELD_CAP + 1);
+    let long_tags = format!("{{\"team\":\"{}\"}}", "v".repeat(FIELD_CAP));
+    let rows = vec![
+        row("500", &long_account, &at("2026-11-01"), "Compute", "{}"),
+        row("500", &long_account, &at("2026-11-01"), "Compute", &long_tags),
+    ];
+    let table = read(&rows, &limits)?;
+    assert_eq!(table.accepted, 0);
+    assert_eq!(skipped(&table, SkipReason::Oversized), TWO_ROWS);
+    assert_eq!(table.tags_oversized, 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_tags_field_of_exactly_the_cap_is_parsed_and_one_byte_more_is_not() -> Result<(), Box<dyn Error>> {
+    let limits = Limits {
+        max_field_bytes: FIELD_CAP,
+        ..Limits::default()
+    };
+    let at_cap = format!("{{\"team\":\"{}\"}}", "v".repeat(FIELD_CAP - TAGS_FRAME_BYTES));
+    let over_cap = format!("{{\"team\":\"{}\"}}", "v".repeat(FIELD_CAP - TAGS_FRAME_BYTES + 1));
+    assert_eq!(at_cap.len(), FIELD_CAP);
+    let kept = read(&[row("5", "acct1", &at("2026-11-01"), "Compute", &at_cap)], &limits)?;
+    assert_eq!(kept.accepted, 1);
+    assert_eq!(kept.tags_oversized, 0);
+    assert_eq!(kept.by_tag.len(), 1);
+    let cut = read(&[row("5", "acct1", &at("2026-11-01"), "Compute", &over_cap)], &limits)?;
+    assert_eq!(cut.accepted, 1);
+    assert_eq!(cut.tags_oversized, 1);
+    assert!(cut.by_tag.is_empty());
+    assert!(cut.skipped.is_empty());
     Ok(())
 }
