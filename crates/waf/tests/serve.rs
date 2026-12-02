@@ -185,7 +185,14 @@ fn feed(receiver: Receiver<c_int>, registered: Option<String>) -> impl Fn() -> i
 }
 
 
-fn finish(sender: &Sender<c_int>, body: io::Result<()>) -> io::Result<()> {
+fn release_after_failure(program: &Path, body: &io::Result<()>) {
+    let released = body.is_ok() || fs::write(format!("{}.release", program.display()), "").is_ok();
+    tracing::debug!(released, "release for a runner held by a failed driver");
+}
+
+
+fn finish(sender: &Sender<c_int>, program: &Path, body: io::Result<()>) -> io::Result<()> {
+    release_after_failure(program, &body);
     let delivered = sender.send(SIGTERM).is_ok();
     tracing::debug!(delivered, "extra stop for a service whose driver failed");
     body
@@ -206,7 +213,7 @@ fn serve_driven(
 ) -> Result<(), Box<dyn Error>> {
     let (done, finished) = channel::<()>();
     let (served, driven, expired) = scope(|scope| {
-        let driver = scope.spawn(|| finish(sender, body()));
+        let driver = scope.spawn(|| finish(sender, &fixture.program, body()));
         let stopper = sender;
         let watchdog = scope.spawn(move || {
             let expired = finished.recv_timeout(HANG_GUARD).is_err();
@@ -232,7 +239,7 @@ fn send(sender: &Sender<c_int>, event: c_int) -> io::Result<()> {
 }
 
 
-fn wait_until(condition: &dyn Fn() -> bool) -> io::Result<()> {
+fn wait_until(what: &str, condition: &dyn Fn() -> bool) -> io::Result<()> {
     (0..POLL_ATTEMPTS)
         .find_map(|_| {
             let done = condition();
@@ -241,7 +248,7 @@ fn wait_until(condition: &dyn Fn() -> bool) -> io::Result<()> {
             }
             done.then_some(())
         })
-        .ok_or_else(|| io::Error::other("condition never held"))
+        .ok_or_else(|| io::Error::other(format!("hang guard: never saw {what}")))
 }
 
 
@@ -262,15 +269,17 @@ fn the_service_applies_follows_edits_refuses_a_bad_one_and_audits_under_all() ->
     let (sender, receiver) = channel();
     let source = feed(receiver, None);
     serve_driven(&fixture, fake, &source, &sender, &|| {
-        wait_until(&|| applied_count(&fixture) >= 1)?;
-        wait_until(&|| call_count(&fixture) >= TWO_CALLS)?;
+        wait_until("the first audit entry", &|| applied_count(&fixture) >= 1)?;
+        wait_until("the first two runner calls", &|| call_count(&fixture) >= TWO_CALLS)?;
         replace_until(&fixture.routes, MARKER_ROUTE, &|| applied_count(&fixture) >= TWO_CALLS)?;
         let applied = fs::read_to_string(&before_edit)?;
         check(applied.contains("marker-host.example.test"), "the edited route is published")?;
         let refused_before = audit_lines(&fixture).iter().filter(|line| line.contains("refused")).count();
         replace(&fixture.routes, BAD_TLS_ROUTE)?;
         send(&sender, SIGHUP)?;
-        wait_until(&|| audit_lines(&fixture).iter().filter(|line| line.contains("refused")).count() > refused_before)?;
+        wait_until("the refused audit entry", &|| {
+            audit_lines(&fixture).iter().filter(|line| line.contains("refused")).count() > refused_before
+        })?;
         check(fs::read_to_string(&before_edit)? == applied, "a refused edit keeps the old configuration")?;
         send(&sender, SIGTERM)
     })?;
@@ -444,7 +453,7 @@ fn slow_fake(handle: &OwnedFd, path: &Path, arguments: &[String], deadline: Dura
     if fs::remove_file(&hold).is_ok() {
         let registered = Path::new(&format!("{}.registered", path.display())).exists();
         fs::write(format!("{}.entered", path.display()), if registered { "registered" } else { "late" })?;
-        wait_until(&|| Path::new(&format!("{}.release", path.display())).exists())?;
+        wait_until("the release file", &|| Path::new(&format!("{}.release", path.display())).exists())?;
     }
     fake(handle, path, arguments, deadline)
 }
@@ -462,7 +471,7 @@ fn a_reload_in_flight_when_the_wait_returns_is_audited_and_published_before_serv
     let (sender, receiver) = channel();
     let source = feed(receiver, Some(format!("{program}.registered")));
     serve_driven(&fixture, slow_fake, &source, &sender, &|| {
-        wait_until(&|| applied_count(&fixture) >= 1)?;
+        wait_until("the first audit entry", &|| applied_count(&fixture) >= 1)?;
         fs::write(format!("{program}.hold"), "")?;
         replace_until(&fixture.routes, MARKER_ROUTE, &|| Path::new(&format!("{program}.entered")).exists())?;
         send(&sender, SIGTERM)?;
@@ -500,17 +509,18 @@ fn a_stop_during_a_hangup_reload_lets_neither_the_waiting_hangup_nor_the_watcher
     let (served, driven, expired) = scope(|scope| {
         let driver = scope.spawn(|| -> io::Result<()> {
             let body = (|| -> io::Result<()> {
-                wait_until(&|| applied_count(&fixture) >= 1)?;
+                wait_until("the first audit entry", &|| applied_count(&fixture) >= 1)?;
                 fs::write(format!("{program}.hold"), "")?;
                 replace_until(&fixture.routes, MARKER_ROUTE, &|| Path::new(&format!("{program}.entered")).exists())?;
                 sender.send(SIGHUP).map_err(io::Error::other)?;
                 let task = service_task.get().ok_or_else(|| io::Error::other("service task unknown"))?;
-                wait_until(&|| is_sleeping(task))?;
+                wait_until("the service thread to block on the gate", &|| is_sleeping(task))?;
                 replace(&fixture.routes, THIRD_ROUTE)?;
                 scope.spawn(|| forward(&sender, (&stopping, &on_stop), SIGTERM));
-                wait_until(&|| stopping.load(Ordering::SeqCst))?;
+                wait_until("the stop flag", &|| stopping.load(Ordering::SeqCst))?;
                 fs::write(format!("{program}.release"), "")
             })();
+            release_after_failure(&fixture.program, &body);
             let stopped = forward(&sender, (&stopping, &on_stop), SIGTERM);
             tracing::debug!(stopped, "extra stop for a service whose driver failed");
             body
@@ -618,7 +628,7 @@ fn a_stop_and_a_hangup_during_the_first_delivery_wait_for_its_audit_and_publish(
     let (sender, receiver) = channel();
     let source = feed(receiver, Some(format!("{program}.registered")));
     serve_driven(&fixture, slow_fake, &source, &sender, &|| {
-        wait_until(&|| Path::new(&format!("{program}.entered")).exists())?;
+        wait_until("the entered file", &|| Path::new(&format!("{program}.entered")).exists())?;
         check(
             fs::read_to_string(format!("{program}.entered"))? == "registered",
             "the signal source is registered before the first delivery",
@@ -671,13 +681,15 @@ fn refused_after_start(fixture: &Fixture, damage: &(dyn Fn(&Path) -> io::Result<
     let (sender, receiver) = channel();
     let source = feed(receiver, None);
     serve_driven(fixture, fake, &source, &sender, &|| {
-        wait_until(&|| applied_count(fixture) >= 1)?;
+        wait_until("the first audit entry", &|| applied_count(fixture) >= 1)?;
         replace_until(&fixture.routes, MARKER_ROUTE, &|| applied_count(fixture) >= TWO_CALLS)?;
         let calls_before = call_count(fixture);
         damage(fixture.dir.path())?;
         replace(&fixture.routes, ONE_ROUTE)?;
         send(&sender, SIGHUP)?;
-        wait_until(&|| audit_lines(fixture).iter().any(|line| line.contains("denied")))?;
+        wait_until("the denied audit entry", &|| {
+            audit_lines(fixture).iter().any(|line| line.contains("denied"))
+        })?;
         check(call_count(fixture) == calls_before, "a refused delivery runs nothing")?;
         check(leftover_stages(fixture)? == 0, "a refused delivery leaves no stage file")?;
         send(&sender, SIGTERM)
@@ -736,10 +748,10 @@ fn a_hangup_alone_reloads_then_the_stop_ends_the_service() -> Result<(), Box<dyn
     let (sender, receiver) = channel();
     let source = feed(receiver, None);
     serve_driven(&fixture, fake, &source, &sender, &|| {
-        wait_until(&|| applied_count(&fixture) >= 1)?;
+        wait_until("the first audit entry", &|| applied_count(&fixture) >= 1)?;
         replace(&fixture.routes, MARKER_ROUTE)?;
         send(&sender, SIGHUP)?;
-        wait_until(&|| call_count(&fixture) >= FOUR_CALLS)?;
+        wait_until("the fourth runner call", &|| call_count(&fixture) >= FOUR_CALLS)?;
         send(&sender, SIGTERM)
     })
 }
@@ -817,7 +829,7 @@ fn a_hangup_never_waits_for_room_and_a_stop_raises_the_flag_before_it_waits() ->
     assert!(!stopping.load(Ordering::SeqCst));
     scope(|scope| -> Result<(), Box<dyn Error>> {
         let stop = scope.spawn(|| forward(&sender, (&stopping, &action), SIGTERM));
-        wait_until(&|| stopping.load(Ordering::SeqCst))?;
+        wait_until("the stop flag", &|| stopping.load(Ordering::SeqCst))?;
         assert_eq!(receiver.recv_timeout(HANG_GUARD)?, SIGHUP);
         assert!(stop.join().map_err(|_| "stop thread panicked")?);
         Ok(())
