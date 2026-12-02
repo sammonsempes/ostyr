@@ -6,15 +6,16 @@ use agent_channel::model::ExecuteRefusal;
 use agent_command::model::{Action, Command, KeyClass, BOOT_ID_LENGTH, NONCE_LENGTH};
 use agent_linux::cursor::open_state_dir;
 use agent_linux::dispatch::{
-    admin_execute_fn, admin_queue, channel_listed, command_entry, endpoint_socket, kind_name, order_of, read_settings, reason_of, run_admin_worker,
-    run_order, run_with_admin, AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE,
+    admin_execute_fn, admin_queue, channel_listed, command_entry, endpoint_socket, kind_name, order_of, queue_order, read_settings, reason_of,
+    run_admin_worker, run_order, run_with_admin, until_end, AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE,
 };
 use agent_linux::error::IsolationError;
 use agent_linux::kill::{production_kill_env, read_self_cgroup_file, KillEnv, INVALID_PID};
 use agent_linux::model::{Endpoint, IsolationSettings, StateDir};
 use agent_linux::nft::run_nft_deadline;
 use agent_linux::reboot::{production_reboot_env, RebootEnv};
-use agent_linux::types::{NftFn, NftFuture};
+use agent_linux::stop::{production_stop_env, StopEnv};
+use agent_linux::types::{NftFn, NftFuture, SpoolLock};
 use core_audit::log::open_file_log;
 use core_config::types::SharedAuditFn;
 use serde_json::Value;
@@ -79,12 +80,14 @@ struct Rig {
     restart: Notify,
     kill: KillEnv,
     reboot: RebootEnv,
+    stop: StopEnv,
 }
 
 
 fn rig(settings_text: &str) -> Result<Rig, Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     let state = open_state_dir(&dir.path().join("cursor"))?;
+    let dir_spool = dir.path().join("spool");
     let log = Arc::new(open_file_log(&dir.path().join("audit"))?);
     fs::write(
         dir.path().join("linux.yaml"),
@@ -104,6 +107,10 @@ fn rig(settings_text: &str) -> Result<Rig, Box<dyn std::error::Error>> {
             now: Box::new(|| None),
             ..production_reboot_env()
         },
+        stop: StopEnv {
+            now: Box::new(|| None),
+            ..production_stop_env(dir_spool, SpoolLock::default(), || "2026-12-02T00:00:00Z".to_owned())
+        },
     })
 }
 
@@ -120,6 +127,7 @@ fn env<'a>(rig: &'a Rig, run: NftFn, channel: &'a [SocketAddr]) -> AdminEnv<'a> 
         restart: &rig.restart,
         kill: &rig.kill,
         reboot: &rig.reboot,
+        stop: &rig.stop,
     }
 }
 
@@ -242,7 +250,7 @@ fn only_the_four_actions_become_orders_and_each_keeps_kind_and_sequence() -> Tes
 fn the_executor_only_queues_and_refuses_what_it_cannot_take() -> TestResult {
     let _logging = scoped_logging();
     let (sender, mut receiver) = admin_queue();
-    let execute = admin_execute_fn(sender);
+    let execute = admin_execute_fn(sender, Arc::new(AtomicBool::new(false)));
     assert_eq!(execute(command(Action::Isolate, FIRST)), Ok(()));
     assert_eq!(receiver.try_recv()?, order(AdminKind::Isolate, FIRST));
     assert_eq!(execute(command(Action::Uninstall, SECOND)), Err(ExecuteRefusal::Invalid));
@@ -538,7 +546,7 @@ async fn an_nft_that_never_completes_ends_in_a_timeout_and_the_next_order_still_
     let rig = rig(GOOD)?;
     let channel = addresses(&[PLATFORM_CHANNEL])?;
     let (sender, receiver) = admin_queue();
-    let execute = admin_execute_fn(sender);
+    let execute = admin_execute_fn(sender, Arc::new(AtomicBool::new(false)));
     assert_eq!(execute(command(Action::Isolate, FIRST)), Ok(()));
     assert_eq!(execute(command(Action::Ping, SECOND)), Ok(()));
     drop(execute);
@@ -698,7 +706,7 @@ fn kill_command(process_id: u32, sequence: u64) -> Command {
 fn the_executor_queues_a_kill_as_its_target_never_the_command() -> TestResult {
     let _logging = scoped_logging();
     let (sender, mut receiver) = admin_queue();
-    let execute = admin_execute_fn(sender);
+    let execute = admin_execute_fn(sender, Arc::new(AtomicBool::new(false)));
     assert_eq!(execute(kill_command(PID, FIRST)), Ok(()));
     let queued = receiver.try_recv()?;
     assert_eq!(queued.sequence, FIRST);
@@ -770,7 +778,7 @@ async fn a_kill_order_is_never_run_as_an_isolation_order() -> TestResult {
 fn a_flood_of_kills_is_bounded_by_the_queue_and_the_rest_is_busy() -> TestResult {
     let _logging = scoped_logging();
     let (sender, receiver) = admin_queue();
-    let execute = admin_execute_fn(sender);
+    let execute = admin_execute_fn(sender, Arc::new(AtomicBool::new(false)));
     (0..ADMIN_QUEUE).for_each(|_slot| assert_eq!(execute(kill_command(PID, FIRST)), Ok(())));
     assert_eq!(execute(kill_command(PID, SECOND)), Err(ExecuteRefusal::Busy));
     assert_eq!(execute(kill_command(1, THIRD)), Err(ExecuteRefusal::Busy));
@@ -864,5 +872,158 @@ async fn a_reboot_order_is_never_run_as_an_isolation_order() -> TestResult {
     let env = env(&rig, never_called, &channel);
     let reboot = order_of(&reboot_command(FIRST)).ok_or("order")?;
     assert!(matches!(run_order(&env, reboot).await, Err(IsolationError::Usage)));
+    Ok(())
+}
+
+
+const STOP_SECONDS: u32 = 600;
+
+
+const STOP_NOW: u64 = 1_000_000;
+
+
+fn stop_command(sequence: u64) -> Command {
+    command(
+        Action::Stop {
+            resume_after_seconds: STOP_SECONDS,
+        },
+        sequence,
+    )
+}
+
+
+#[test]
+fn a_stop_becomes_an_order_with_its_delay_and_a_name() -> TestResult {
+    let queued = order_of(&stop_command(FIRST)).ok_or("order")?;
+    assert_eq!(
+        queued.kind,
+        AdminKind::Stop {
+            resume_after_seconds: STOP_SECONDS
+        }
+    );
+    assert_eq!(kind_name(queued.kind), "stop");
+    Ok(())
+}
+
+
+#[test]
+fn a_queued_stop_makes_every_later_order_busy_and_a_refused_stop_gives_the_latch_back() -> TestResult {
+    let _logging = scoped_logging();
+    let (sender, mut receiver) = admin_queue();
+    let latch = Arc::new(AtomicBool::new(false));
+    let execute = admin_execute_fn(sender, Arc::clone(&latch));
+    assert_eq!(execute(command(Action::Isolate, FIRST)), Ok(()));
+    assert_eq!(execute(stop_command(SECOND)), Ok(()));
+    assert!(latch.load(Ordering::SeqCst));
+    assert_eq!(execute(command(Action::Isolate, THIRD)), Err(ExecuteRefusal::Busy));
+    assert_eq!(execute(stop_command(THIRD)), Err(ExecuteRefusal::Busy));
+    assert_eq!(execute(kill_command(PID, THIRD)), Err(ExecuteRefusal::Busy));
+    assert_eq!(execute(command(Action::Uninstall, THIRD)), Err(ExecuteRefusal::Invalid));
+    assert_eq!((receiver.try_recv()?.kind, receiver.try_recv()?.sequence), (AdminKind::Isolate, SECOND));
+    assert!(receiver.try_recv().is_err());
+    latch.store(false, Ordering::SeqCst);
+    (0..ADMIN_QUEUE).for_each(|_slot| assert_eq!(execute(command(Action::Ping, FIRST)), Ok(())));
+    assert_eq!(execute(stop_command(THIRD)), Err(ExecuteRefusal::Busy));
+    assert!(!latch.load(Ordering::SeqCst));
+    Ok(())
+}
+
+
+#[test]
+fn a_stop_on_a_closed_queue_is_busy_and_leaves_no_latch() -> TestResult {
+    let _logging = scoped_logging();
+    let (sender, receiver) = admin_queue();
+    drop(receiver);
+    let latch = AtomicBool::new(false);
+    let stop = order_of(&stop_command(FIRST)).ok_or("order")?;
+    assert_eq!(queue_order(&sender, &latch, stop), Err(ExecuteRefusal::Busy));
+    assert!(!latch.load(Ordering::SeqCst));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_stop_order_is_never_run_as_an_isolation_order() -> TestResult {
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let env = env(&rig, never_called, &channel);
+    let stop = order_of(&stop_command(FIRST)).ok_or("order")?;
+    assert!(matches!(run_order(&env, stop).await, Err(IsolationError::Usage)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_worker_settles_a_stop_and_audits_the_fixed_word() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let env = env(&rig, never_called, &channel);
+    let (sender, receiver) = admin_queue();
+    sender.try_send(order_of(&stop_command(FIRST)).ok_or("order")?)?;
+    drop(sender);
+    run_admin_worker(receiver, &env, &AtomicBool::new(false)).await;
+    assert_eq!(
+        commands_of(&records(&rig)?),
+        vec![(
+            "command.stop".to_owned(),
+            "sequence 1".to_owned(),
+            "failed".to_owned(),
+            "clock_invalid".to_owned()
+        )]
+    );
+    assert!(!rig.stop.authorised_end.load(Ordering::SeqCst));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn until_end_returns_on_terminate_and_on_the_stop_notification() -> TestResult {
+    let ended = Notify::new();
+    until_end(async {}, &ended).await;
+    ended.notify_one();
+    until_end(std::future::pending::<()>(), &ended).await;
+    assert!(tokio::time::timeout(Duration::ZERO, until_end(std::future::pending::<()>(), &ended))
+        .await
+        .is_err());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_authorised_stop_ends_the_producers_once_it_is_settled_and_audited() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let working = StopEnv {
+        now: Box::new(|| Some(STOP_NOW)),
+        run: Box::new(|_spec| Box::pin(async { Ok(b"ActiveState=active\n".to_vec()) })),
+        systemd_dir: rig.dir.path().to_path_buf(),
+        ..production_stop_env(rig.dir.path().join("spool"), SpoolLock::default(), || "2026-12-02T00:00:00Z".to_owned())
+    };
+    let mut live = env(&rig, never_called, &channel);
+    live.stop = &working;
+    let (sender, receiver) = admin_queue();
+    sender.try_send(order_of(&stop_command(FIRST)).ok_or("order")?)?;
+    drop(sender);
+    let stopping = AtomicBool::new(false);
+    let ended = run_with_admin(
+        std::future::pending::<Result<(), ()>>(),
+        run_admin_worker(receiver, &live, &stopping),
+        until_end(std::future::pending::<()>(), &working.end_requested),
+        &stopping,
+    )
+    .await;
+    assert!(ended.is_none());
+    assert!(working.authorised_end.load(Ordering::SeqCst));
+    assert_eq!(
+        commands_of(&records(&rig)?),
+        vec![(
+            "command.stop".to_owned(),
+            "sequence 1".to_owned(),
+            "authorised".to_owned(),
+            "-".to_owned()
+        )]
+    );
     Ok(())
 }

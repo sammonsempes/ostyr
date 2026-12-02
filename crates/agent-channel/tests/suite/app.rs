@@ -1542,6 +1542,7 @@ fn each_supported_action_goes_to_its_own_executor_and_is_recorded_after_admissio
         isolate: Some(isolate),
         kill: None,
         reboot: None,
+        stop: None,
         restart: None,
     };
     assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, Action::Ping)), Ok(()));
@@ -1586,9 +1587,6 @@ fn a_supported_action_without_its_executor_and_every_other_action_is_refused_and
             prompt_user: false,
             deadline: 1,
         },
-        Action::Stop {
-            resume_after_seconds: agent_command::model::MIN_STOP_SECONDS,
-        },
         Action::Quarantine {
             path: "/tmp/a".to_owned(),
             sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
@@ -1612,7 +1610,7 @@ fn a_supported_action_without_its_executor_and_every_other_action_is_refused_and
 
 
 #[test]
-fn the_four_new_actions_reach_no_executor_even_when_every_executor_is_present() -> TestResult {
+fn the_three_new_actions_reach_no_executor_even_when_every_executor_is_present() -> TestResult {
     let _logging = scoped_logging();
     let (sender, mut receiver) = mpsc::channel(WORKER_ROOM);
     let calls = AtomicU32::new(0);
@@ -1627,13 +1625,11 @@ fn the_four_new_actions_reach_no_executor_even_when_every_executor_is_present() 
         isolate: Some(admit),
         kill: Some(admit),
         reboot: None,
+        stop: None,
         restart: None,
     };
     let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
     let actions = [
-        Action::Stop {
-            resume_after_seconds: agent_command::model::MIN_STOP_SECONDS,
-        },
         Action::Quarantine {
             path: "/tmp/a".to_owned(),
             sha256: sha256.clone(),
@@ -1850,6 +1846,7 @@ fn a_kill_goes_to_the_kill_executor_alone_and_is_recorded_only_after_it_admits()
         isolate: Some(other),
         kill: Some(kill),
         reboot: None,
+        stop: None,
         restart: None,
     };
     assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, kill_action())), Ok(()));
@@ -1941,5 +1938,40 @@ fn a_reboot_goes_to_the_reboot_executor_alone_and_without_one_is_unsupported() -
         dispatch_command(&sender, &without, action_command(SECOND, action)),
         Err(ExecuteRefusal::Unsupported)
     );
+    Ok(())
+}
+
+
+#[test]
+fn a_stop_goes_to_the_stop_executor_alone_and_without_one_is_unsupported() -> TestResult {
+    let (sender, mut receiver) = mpsc::channel(REBOOT_QUEUE);
+    let stops = AtomicU32::new(0);
+    let stop: &ExecuteFn<'_> = &|_command| {
+        stops.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let other: &ExecuteFn<'_> = &|_command| Err(ExecuteRefusal::Invalid);
+    let executors = Executors {
+        kill: Some(other),
+        reboot: Some(other),
+        stop: Some(stop),
+        ..Executors::default()
+    };
+    let action = Action::Stop {
+        resume_after_seconds: agent_command::model::MIN_STOP_SECONDS,
+    };
+    assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, action.clone())), Ok(()));
+    assert_eq!(stops.load(Ordering::SeqCst), 1);
+    assert_eq!(receiver.try_recv()?.sequence, FIRST);
+    let without = Executors {
+        kill: Some(other),
+        reboot: Some(other),
+        ..Executors::default()
+    };
+    assert_eq!(
+        dispatch_command(&sender, &without, action_command(SECOND, action)),
+        Err(ExecuteRefusal::Unsupported)
+    );
+    assert_eq!(stops.load(Ordering::SeqCst), 1);
     Ok(())
 }

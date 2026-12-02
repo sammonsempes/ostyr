@@ -8,3 +8,12 @@ pub type LoggedSchedule = Result<(Result<u64, &'static str>, String), Box<dyn Er
 
 
 pub type StateRow = (String, Option<String>);
+
+
+pub type TamperRow = (String, Option<u64>, Option<String>);
+
+
+pub type AuditRow = (String, String, String);
+
+
+pub type Seen = std::sync::Arc<parking_lot::Mutex<Vec<(std::path::PathBuf, Vec<String>, Option<Vec<(String, String)>>)>>>;

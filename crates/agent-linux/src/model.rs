@@ -97,6 +97,17 @@ pub const UMOUNT_PATH: &str = "/usr/bin/umount";
 pub const SYSTEMCTL_PATH: &str = "/usr/bin/systemctl";
 
 
+/// The unit the packages install; the resume of a Stop starts it.
+pub const AGENT_UNIT_NAME: &str = "ostyr-agent.service";
+
+
+pub const AGENT_PACKAGE_NAME: &str = "ostyr-agent";
+
+
+/// The exit status of an authorised end: the unit lists it in `RestartPreventExitStatus` and `SuccessExitStatus`.
+pub const AUTHORISED_STOP_EXIT: u8 = 78;
+
+
 pub const DEFAULT_CREDENTIALS_PATH: &str = "/etc/tetragon/tetragon.conf.d/enable-process-cred";
 
 
@@ -575,6 +586,7 @@ pub struct Totals {
     pub failures: u64,
     pub agent_runs: u64,
     pub waiting: bool,
+    pub authorised_end: bool,
 }
 
 

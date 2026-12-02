@@ -1,6 +1,6 @@
 #![cfg(unix)]
 use agent_linux::error::{ServeError, SourceError};
-use agent_linux::model::Totals;
+use agent_linux::model::{Totals, AUTHORISED_STOP_EXIT};
 use agent_linux::serve::{exit_code, main_exit, parse_args, sleep_pause};
 use std::fs;
 use std::io::{self, Write};
@@ -84,6 +84,25 @@ fn the_exit_code_follows_the_result_and_the_writes() -> Result<(), Box<dyn std::
     assert!(quiet.is_empty());
     assert_eq!(exit_code(Ok(Totals::default()), &mut Failing, &mut Failing), ExitCode::FAILURE);
     assert_eq!(exit_code(Err(ServeError::Usage), &mut Failing, &mut Failing), ExitCode::FAILURE);
+    Ok(())
+}
+
+
+#[test]
+fn an_authorised_end_always_exits_with_the_authorised_status_whatever_the_writes() -> Result<(), Box<dyn std::error::Error>> {
+    assert!(*TRACE_ANCHOR);
+    let authorised = Totals {
+        authorised_end: true,
+        ..Totals::default()
+    };
+    let mut out = Vec::new();
+    assert_eq!(exit_code(Ok(authorised), &mut out, &mut Vec::new()), ExitCode::from(AUTHORISED_STOP_EXIT));
+    assert!(String::from_utf8(out)?.contains("authorised_end: true"));
+    assert_eq!(
+        exit_code(Ok(authorised), &mut Failing, &mut Failing),
+        ExitCode::from(AUTHORISED_STOP_EXIT)
+    );
+    assert_ne!(ExitCode::from(AUTHORISED_STOP_EXIT), ExitCode::FAILURE);
     Ok(())
 }
 

@@ -50,6 +50,8 @@ pub mod settings;
 pub mod shell;
 #[cfg(unix)]
 pub mod spool;
+#[cfg(target_os = "linux")]
+pub mod stop;
 #[cfg(unix)]
 pub mod trusted;
 #[cfg(unix)]

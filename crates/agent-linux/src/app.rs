@@ -1,6 +1,6 @@
 use crate::capabilities::{announce, read_bounded, SYSTEM_ROOT};
 use crate::cursor::open_state_dir;
-use crate::dispatch::{admin_execute_fn, admin_queue, run_admin_worker, run_with_admin, AdminEnv};
+use crate::dispatch::{admin_execute_fn, admin_queue, run_admin_worker, run_with_admin, until_end, AdminEnv};
 use crate::error::SourceError;
 use crate::exec_events::{now_text, system_offset, ExecSink};
 use crate::exec_probe::{end_on_spool_error, run_exec_controller, spawn_thread, stop_exec_controller, Controller, ProbeEnv, PRODUCTION_PROBE};
@@ -16,6 +16,7 @@ use crate::run::run_source;
 use crate::sensor::{monotonic_seconds, run_sensor, run_update_command, SensorEnv};
 use crate::settings::open_settings_engine;
 use crate::shell::{shell_dial, store_path, switch_fn, switch_path};
+use crate::stop::{consume_marker, production_stop_env};
 use crate::types::{ProbeFn, RunFn, SpoolLock};
 use crate::updates::{run_updates, APT_LISTS_DIR, COUNTER_SUFFIX, MAX_UPDATE_EVENTS_PER_RUN};
 use agent_channel::agent_app::{load_agent_file, now_seconds, run_agent, AgentFile};
@@ -36,7 +37,7 @@ use core_config::watch::watch_files;
 use patch_inventory::limits::default_limits;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
@@ -73,6 +74,22 @@ pub fn source_paths(file: &LinuxFile, agent: &AgentFile) -> Paths {
 }
 
 
+/// An authorised stop ends the agent with its own marker whatever else failed while it wound down (the errors are logged); any other end is as it was.
+pub fn end_totals(authorised: bool, ended: Result<Totals, SourceError>) -> Result<Totals, SourceError> {
+    if authorised {
+        ended
+            .inspect_err(|error| tracing::error!(%error, "error while ending on an authorised stop"))
+            .ok();
+        Ok(Totals {
+            authorised_end: true,
+            ..Totals::default()
+        })
+    } else {
+        ended
+    }
+}
+
+
 /// The Linux agent with the production probe, ended cleanly by SIGTERM (the systemd stop): the handler is installed before anything starts.
 pub async fn run_linux(path: &Path, max_polls: u64, pause: &PauseFn, run: RunFn) -> Result<Totals, SourceError> {
     let mut terminated = signal(SignalKind::terminate())?;
@@ -104,6 +121,7 @@ pub async fn run_linux_with(
     let _watch = watch_files(Arc::clone(&reloadable), std::slice::from_ref(&path.to_path_buf()), debounce())?;
     let _signals = keep_signals(Arc::clone(&reloadable))?;
     let paths = source_paths(&file, &agent);
+    let stop_env = production_stop_env(paths.spool.clone(), Arc::clone(&paths.lock), now_text);
     announce(Path::new(SYSTEM_ROOT), &paths.spool, &paths.lock, read_bounded, now_seconds())?;
     let source = async {
         run_source(&shared, &paths, line_limit(&agent), max_polls, pause)
@@ -131,7 +149,7 @@ pub async fn run_linux_with(
     let restart = Notify::new();
     let restart_ref = &restart;
     let (admin_queue_sender, admin_orders) = admin_queue();
-    let admin_executor = admin_execute_fn(admin_queue_sender);
+    let admin_executor = admin_execute_fn(admin_queue_sender, Arc::clone(&stop_env.latch));
     let cycles = async move {
         let executors = Executors {
             shell: Some(executor.as_ref()),
@@ -140,6 +158,7 @@ pub async fn run_linux_with(
             isolate: Some(admin_executor.as_ref()),
             kill: Some(admin_executor.as_ref()),
             reboot: Some(admin_executor.as_ref()),
+            stop: Some(admin_executor.as_ref()),
             restart: Some(restart_ref),
         };
         let runs = run_agent_cycles(agent_ref, dirs_ref, max_polls, pause, &executors).await;
@@ -172,6 +191,7 @@ pub async fn run_linux_with(
     };
     let cursor_file = file.cursor_file.clone();
     let state = tokio::task::spawn_blocking(move || open_state_dir(&cursor_file)).await??;
+    consume_marker(&stop_env, &state, rustix::process::geteuid().as_raw())?;
     let canary = CanaryEnv {
         target: open_canary(&state, &file.cursor_file),
         spawn: spawn_touch,
@@ -194,6 +214,7 @@ pub async fn run_linux_with(
         restart: restart_ref,
         kill: &kill_env,
         reboot: &reboot_env,
+        stop: &stop_env,
     };
     let stopping = AtomicBool::new(false);
     let admin = run_admin_worker(admin_orders, &admin_env, &stopping);
@@ -264,7 +285,7 @@ pub async fn run_linux_with(
         Ok::<(), SourceError>(())
     };
     let producers = async { tokio::try_join!(source, cycles, sensor, updates, metrics, shell, exec_probe) };
-    let outcome = run_with_admin(producers, admin, terminate, &stopping).await;
+    let outcome = run_with_admin(producers, admin, until_end(terminate, &stop_env.end_requested), &stopping).await;
     let stopped = stop_exec_controller(controller, &exec_env, exec_audit.as_ref(), pause).await;
     let stop_result = end_on_spool_error(stopped);
     let finished = match outcome {
@@ -274,5 +295,8 @@ pub async fn run_linux_with(
             Ok(Totals::default())
         }
     };
-    finished.and_then(|totals| stop_result.map(|()| totals))
+    end_totals(
+        stop_env.authorised_end.load(Ordering::SeqCst),
+        finished.and_then(|totals| stop_result.map(|()| totals)),
+    )
 }
