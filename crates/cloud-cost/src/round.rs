@@ -4,7 +4,7 @@ use crate::alerting::{alert_batches, budget_alerts};
 use crate::evaluate::evaluate_budgets;
 use crate::fetch::fetch_new;
 use crate::fetch_model::{FetchEnv, FetchReport};
-use crate::model::{Limits, MonthKey};
+use crate::model::{CostTable, Limits, MonthKey};
 use crate::month::{month_table, plan_months, unevaluated_line, FIRST_DAY, MAX_MONTHS_PER_ROUND};
 use crate::outcome::{alerts_wording, store_error_outcome, Outcome};
 use crate::read::{printable, DailyQuery};
@@ -204,6 +204,7 @@ pub fn run_dated_round(world: &World<'_>, live: &LiveConfig, scope: &TenantScope
     let load = |_tenant: &str, export: &Export| {
         let started = Instant::now();
         let outcome = (world.load)(&live.load, export, now_ms, &|| started.elapsed());
+        log_export(&export.table);
         if outcome.as_ref().is_ok_and(|done| done.failure.is_none()) {
             covered.borrow_mut().extend(covered_days(&export.table));
         }
@@ -245,6 +246,48 @@ pub fn run_round(world: &World<'_>, live: &LiveConfig, scope: &TenantScope, now_
                 ..RoundReport::default()
             }
         }
+    }
+}
+
+
+/// The tag counts of one export on one line: tags refused alone, valid tags past the per-row cap and Tags fields over the field cap (counts only).
+pub fn export_tags_line(table: &CostTable) -> String {
+    format!(
+        "export_tags: tags_refused {} tags_over_cap {} tags_oversized {}",
+        table.tags_refused, table.tags_over_cap, table.tags_oversized
+    )
+}
+
+
+/// The rows skipped by one export, one `skipped <reason> <n>` per reason (counts only); `None` when no row was skipped.
+pub fn export_skips_line(table: &CostTable) -> Option<String> {
+    let named: Vec<String> = table
+        .skipped
+        .iter()
+        .map(|(reason, count)| format!("skipped {reason:?} {count}"))
+        .collect();
+    Some(named)
+        .filter(|list| !list.is_empty())
+        .map(|list| format!("export_skips: {}", list.join(", ")))
+}
+
+
+/// True when the export dropped or cut any tag.
+pub fn tags_flagged(table: &CostTable) -> bool {
+    table.tags_refused + table.tags_over_cap + table.tags_oversized > 0
+}
+
+
+/// The export's tag line (WARN when a count is non-zero, INFO otherwise) and its row skip line (WARN).
+pub fn log_export(table: &CostTable) {
+    let tags = export_tags_line(table);
+    if tags_flagged(table) {
+        warn!("{tags}");
+    } else {
+        info!("{tags}");
+    }
+    if let Some(skips) = export_skips_line(table) {
+        warn!("{skips}");
     }
 }
 
