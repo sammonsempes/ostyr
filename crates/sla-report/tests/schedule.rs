@@ -2,6 +2,7 @@ mod common;
 
 
 use common::types::TestResult;
+use core_config::rfc3339::Rfc3339Error;
 use sla_report::error::ScheduleError;
 use sla_report::model::{default_grace_seconds, Cadence, ReportDefinition, ReportFormat, ReportLimits, Span, DEFAULT_GRACE_SECONDS};
 use sla_report::schedule::{
@@ -637,6 +638,18 @@ fn service_cap_follows_the_limits() -> TestResult {
     assert!(matches!(
         validate_report_file(&file, "reports.yaml", &short_names),
         Err(ScheduleError::Invalid { field: "services", .. })
+    ));
+    Ok(())
+}
+
+
+#[test]
+fn helper_errors_convert_to_schedule_errors() -> TestResult {
+    assert!(matches!(ScheduleError::from(Rfc3339Error::Parse), ScheduleError::OutOfRange));
+    assert!(matches!(ScheduleError::from(Rfc3339Error::OutOfRange), ScheduleError::OutOfRange));
+    assert!(matches!(
+        ScheduleError::from(Rfc3339Error::Format(time::error::Format::StdIo(std::io::Error::other("injected")))),
+        ScheduleError::Format(_)
     ));
     Ok(())
 }

@@ -3,6 +3,7 @@
 use crate::error::SmartError;
 use crate::limits::MAX_THRESHOLDS_BYTES;
 use crate::model::{UpsFlag, UpsReport, UpsThresholds};
+use crate::parse::read_bounded;
 use serde::de::Error as _;
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -27,13 +28,8 @@ pub const MAX_CHARGE_THRESHOLD: u8 = 100;
 
 
 pub fn parse_upsc<Input: Read>(mut reader: Input, max_bytes: u64, max_lines: usize) -> Result<UpsReport, SmartError> {
-    let mut bytes = Vec::new();
-    reader.by_ref().take(max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        Err(SmartError::Oversized { limit: max_bytes })
-    } else {
-        collect(std::str::from_utf8(&bytes)?, max_lines)
-    }
+    let bytes = read_bounded(&mut reader, max_bytes)?;
+    collect(std::str::from_utf8(&bytes)?, max_lines)
 }
 
 

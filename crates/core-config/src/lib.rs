@@ -2,6 +2,7 @@
 
 pub mod apply;
 pub mod apply_cli;
+pub mod capped;
 pub mod cli;
 pub mod error;
 pub mod load;
@@ -12,6 +13,7 @@ pub mod parse;
 pub mod plan;
 pub mod reload;
 pub mod reload_cli;
+pub mod rfc3339;
 pub mod schema;
 pub mod secret;
 #[cfg(target_os = "linux")]
