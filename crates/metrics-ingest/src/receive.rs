@@ -140,7 +140,7 @@ pub fn partial_text(report: &ExportReport) -> String {
     let dropped: Vec<String> = report.dropped.iter().map(|(reason, count)| format!("{reason} {count}")).collect();
     let refused: Vec<String> = report.refused.iter().map(|(reason, count)| format!("{reason} {count}")).collect();
     format!(
-        "dropped [{}], refused [{}], not stored {}, outcome unknown {}",
+        "dropped [{}], refused [{}], not confirmed {}, outcome unknown {}",
         dropped.join(", "),
         refused.join(", "),
         report.unsent_rows,

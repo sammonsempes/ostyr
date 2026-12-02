@@ -569,7 +569,7 @@ async fn a_token_rotated_under_the_same_name_stops_the_request_in_flight() -> Te
         .partial_success
         .ok_or("no partial success")?;
     assert_eq!(partial.rejected_data_points, 1);
-    assert!(partial.error_message.contains("not stored 1"), "{}", partial.error_message);
+    assert!(partial.error_message.contains("not confirmed 1"), "{}", partial.error_message);
     assert!(untouched(&site.stub.listener)?);
     finished(site.stub)
 }
