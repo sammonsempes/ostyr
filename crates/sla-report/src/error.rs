@@ -1,4 +1,5 @@
 use crate::types::FiguresError;
+use core_config::rfc3339::Rfc3339Error;
 use thiserror::Error;
 
 
@@ -105,4 +106,15 @@ pub enum RunError {
     Export(#[from] ExportError),
     #[error("cannot write the report file")]
     Io(#[from] std::io::Error),
+}
+
+
+impl From<Rfc3339Error> for ScheduleError {
+    fn from(error: Rfc3339Error) -> Self {
+        match error {
+            Rfc3339Error::Component(inner) => Self::Time(inner),
+            Rfc3339Error::Format(inner) => Self::Format(inner),
+            Rfc3339Error::OutOfRange | Rfc3339Error::Parse => Self::OutOfRange,
+        }
+    }
 }

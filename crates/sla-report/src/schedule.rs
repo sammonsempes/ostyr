@@ -3,12 +3,12 @@ use crate::model::{Cadence, Period, ReportDefinition, ReportFile, ReportFormat, 
 use crate::report::default_report_limits;
 use core_config::error::ConfigError;
 use core_config::parse::{parse_document, read_text};
+use core_config::rfc3339::{check_unix_range, format_unix};
 use core_pg::scope::tenant_scope;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use time::format_description::well_known::Rfc3339;
 use time::{Date, Duration, Month, OffsetDateTime, PrimitiveDateTime, Time};
 
 
@@ -49,12 +49,6 @@ pub const MONTHS_PER_YEAR: u8 = 12;
 
 
 pub const MONTHS_PER_QUARTER: u8 = 3;
-
-
-pub const MIN_YEAR: i32 = 0;
-
-
-pub const MAX_YEAR: i32 = 9999;
 
 
 /// Reads at most `MAX_FILE_BYTES`, parses strictly and validates against the default report limits; `file` only labels errors.
@@ -161,14 +155,12 @@ pub fn offset_seconds(minutes: i32) -> Result<i64, ScheduleError> {
 
 /// The seconds unchanged when their UTC date is in the years RFC 3339 can write, else `OutOfRange`.
 pub fn check_rfc3339_range(seconds: i64) -> Result<i64, ScheduleError> {
-    let year = OffsetDateTime::from_unix_timestamp(seconds)?.year();
-    (MIN_YEAR..=MAX_YEAR).contains(&year).then_some(seconds).ok_or(ScheduleError::OutOfRange)
+    Ok(check_unix_range(seconds)?)
 }
 
 
 pub fn format_rfc3339(seconds: i64) -> Result<String, ScheduleError> {
-    let time = OffsetDateTime::from_unix_timestamp(check_rfc3339_range(seconds)?)?;
-    Ok(time.format(&Rfc3339)?)
+    Ok(format_unix(seconds)?)
 }
 
 
