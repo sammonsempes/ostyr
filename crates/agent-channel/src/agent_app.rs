@@ -247,12 +247,12 @@ pub fn dispatch_command(sender: &mpsc::Sender<Command>, executors: &Executors<'_
         Action::Isolate => route_supported(sender, executors.isolate, command),
         Action::Kill { .. } => route_supported(sender, executors.kill, command),
         Action::Reboot { .. } => route_supported(sender, executors.reboot, command),
+        Action::Stop { .. } => route_supported(sender, executors.stop, command),
         Action::RunScript { .. }
         | Action::Update { .. }
         | Action::Uninstall
         | Action::ChangePolicy { .. }
         | Action::InstallUpdates { .. }
-        | Action::Stop { .. }
         | Action::Quarantine { .. }
         | Action::RestoreQuarantine { .. }
         | Action::Scan { .. } => refuse_unsupported(&command),
