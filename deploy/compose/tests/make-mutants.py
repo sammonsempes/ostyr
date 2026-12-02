@@ -301,6 +301,8 @@ MUTANTS = {
     "platform_forwarding_on": lambda text: replace_in_whole_service(text, "\n  platform:\n", "net.ipv4.ip_forward=0", "net.ipv4.ip_forward=1"),
     "postgres_forwarding_on": lambda text: replace_in_whole_service(text, "\n  postgres:\n", "net.ipv4.ip_forward=0", "net.ipv4.ip_forward=1"),
     "platform_key_dir": lambda text: replace_in_whole_service(text, "\n  platform:\n", "      - state:/var/lib/ostyr\n", "      - state:/var/lib/ostyr\n      - ./secrets/zitadel-out:/run/zitadel-out\n"),
+    "platform_enrol_token": lambda text: replace_in_whole_service(text, "\n  platform:\n", "      - state:/var/lib/ostyr\n", "      - state:/var/lib/ostyr\n      - ./secrets/zitadel-out/enrol-client.pat:/run/secrets/enrol:ro\n"),
+    "zitadeladmin_enrol_token": lambda text: replace_in_whole_service(text, "\n  zitadeladmin:\n", "      - ./secrets/zitadel-settings:/run/zitadel-settings:ro\n", "      - ./secrets/zitadel-settings:/run/zitadel-settings:ro\n      - ./secrets/zitadel-out/enrol-client.pat:/run/zitadel-out/enrol-client.pat:ro\n"),
     "web_gets_login_token": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, zitadel_login_token]\n"),
     "web_secret_extra": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, zitadel_db_password]\n"),
 }
