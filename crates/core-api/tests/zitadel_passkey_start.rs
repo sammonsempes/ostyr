@@ -20,7 +20,8 @@ use core_api::zitadel_flow::admit_zitadel;
 use core_api::zitadel_login::{AuthRequest, CallLimits, LoginMode, OpenSession, ZitadelConfig, ZitadelError, ZitadelRuntime};
 use core_api::zitadel_passkey::PasskeyChallenge;
 use core_api::zitadel_passkey_flow::{
-    end_all, end_in_background, take_stale, CHALLENGE_ENCODED_LEN, PAIR_BYTES, PASSKEY_PENDING_MAX, PASSKEY_PENDING_PER_SOURCE,
+    end_all, end_in_background, hold_to_floor, take_stale, CHALLENGE_ENCODED_LEN, PAIR_BYTES, PASSKEY_PENDING_MAX, PASSKEY_PENDING_PER_SOURCE,
+    PASSKEY_START_FLOOR_MILLIS,
 };
 use core_auth::limiter::SOURCE_MAX_FAILURES;
 use core_auth::model::PendingLogin;
@@ -39,7 +40,7 @@ use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use tokio::time::timeout;
 use types::{TestError, TestResult};
@@ -134,6 +135,9 @@ const JWT_PARTS: usize = 3;
 const SESSION_CALLS: usize = 2;
 
 
+const START_CALLS: usize = 3;
+
+
 const MISSES: u64 = 3;
 
 
@@ -177,6 +181,7 @@ struct Zit {
     gate: Gate,
     gated: AtomicBool,
     hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    floors: Mutex<Vec<usize>>,
 }
 
 
@@ -281,6 +286,11 @@ fn stand_in(zit: &Zit, request: HttpRequest) -> Result<HttpResponse, io::Error> 
                 answer(STATUS_FOUND, &json!({}), Some(&format!("{LOGIN_PREFIX}{id}")))
             }
         }
+        ("GET", "/floor") => {
+            let reached = lock(&zit.calls).len();
+            lock(&zit.floors).push(reached);
+            answer(STATUS_OK, &json!({}), None)
+        }
         ("POST", "/v2/sessions") => create_session(zit, &request),
         ("DELETE", session) => {
             lock(&zit.calls).push(format!("DELETE {session}"));
@@ -318,6 +328,7 @@ fn new_zit() -> Arc<Zit> {
         },
         gated: AtomicBool::new(false),
         hook: Mutex::new(None),
+        floors: Mutex::new(Vec::new()),
     })
 }
 
@@ -381,6 +392,28 @@ static LOGGING: LazyLock<()> = LazyLock::new(|| {
 });
 
 
+fn recording_floor(runtime: &OidcRuntime, _started: Instant) {
+    let marker = openidconnect::http::Request::builder()
+        .method("GET")
+        .uri("https://idp.example/floor")
+        .body(Vec::new());
+    let limits = CallLimits {
+        max_bytes: 1,
+        deadline: HANG_GUARD,
+    };
+    runtime
+        .zitadel
+        .iter()
+        .zip(marker)
+        .for_each(|(zitadel, request)| drop((zitadel.http)(request, limits)));
+}
+
+
+fn floors_of(zit: &Zit) -> Vec<usize> {
+    lock(&zit.floors).clone()
+}
+
+
 fn passkey_fixture(zit: &Arc<Zit>) -> Result<Fixture, TestError> {
     fixture_over(runtime_for(zit, LoginMode::Passkey, Party::Full)?)
 }
@@ -391,6 +424,7 @@ fn fixture_over(runtime: OidcRuntime) -> Result<Fixture, TestError> {
     fixture_with(move |state| {
         Ok(ApiState {
             oidc: ArcSwapOption::from_pointee(runtime),
+            passkey_floor: recording_floor,
             ..state
         })
     })
@@ -966,5 +1000,57 @@ async fn without_zitadel_the_start_is_the_local_flow() -> TestResult {
     assert_eq!(call(&fx.router, "POST", ENDPOINT, None).await?.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(fx.dir.path().exists());
     assert_eq!(make_jwt(&json!({"sub": "user"}))?.split('.').count(), JWT_PARTS);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn every_start_waits_for_the_floor_after_its_zitadel_calls() -> TestResult {
+    let zit = new_zit();
+    lock(&zit.flags).none_exists = false;
+    let fx = passkey_fixture(&zit)?;
+    for (offset, name) in [(1, "alice"), (SECOND_SOURCE, "nobody"), (THIRD_SOURCE, "Bad Name")] {
+        clear_calls(&zit);
+        lock(&zit.floors).clear();
+        assert_eq!(start_user(&fx.router, offset, name).await?.status(), StatusCode::OK);
+        assert_eq!(floors_of(&zit), [calls_of(&zit).len()]);
+        assert_eq!(calls_of(&zit).len(), START_CALLS);
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refusal_after_admission_is_floored_and_one_before_it_is_not() -> TestResult {
+    let zit = new_zit();
+    lock(&zit.flags).authorize_fails = true;
+    let fx = passkey_fixture(&zit)?;
+    assert_eq!(start_user(&fx.router, 1, "alice").await?.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(floors_of(&zit), [1]);
+    lock(&zit.flags).authorize_fails = false;
+    lock(&zit.floors).clear();
+    let runtime = live_runtime(&fx)?;
+    core_api::zitadel_passkey_flow::lock_ceremonies(&fx.state)
+        .extend((0..PASSKEY_PENDING_PER_SOURCE).map(|i| (format!("held-{i}"), entry(&runtime, SOURCE_ONE, None, in_an_hour()))));
+    clear_calls(&zit);
+    assert_eq!(start_user(&fx.router, 1, "alice").await?.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(floors_of(&zit), [0]);
+    lock(&zit.floors).clear();
+    assert_eq!(start_as(&fx.router, 1, &json!({"extra": 1})).await?.status(), StatusCode::BAD_REQUEST);
+    assert!(floors_of(&zit).is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn the_real_floor_sleeps_out_the_rest_and_a_late_start_replies_at_once() -> TestResult {
+    let zit = new_zit();
+    let runtime = runtime_for(&zit, LoginMode::Passkey, Party::Full)?;
+    let floor = Duration::from_millis(PASSKEY_START_FLOOR_MILLIS);
+    let started = Instant::now();
+    hold_to_floor(&runtime, started);
+    assert!(started.elapsed() >= floor);
+    let late = Instant::now().checked_sub(Duration::from_secs(HOUR_SECONDS)).ok_or("no instant")?;
+    hold_to_floor(&runtime, late);
     Ok(())
 }

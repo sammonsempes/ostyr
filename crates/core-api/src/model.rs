@@ -86,6 +86,7 @@ pub struct ApiState {
     pub passkey_ceremonies: crate::types::Ceremonies,
     pub ceremony_source_refused: AtomicU64,
     pub ceremony_refused: AtomicU64,
+    pub passkey_floor: crate::types::FloorFn,
     pub idp_pool: DetachedPool,
     pub idp_flights: crate::types::IdpFlights,
     pub idp_deferred: AtomicU64,

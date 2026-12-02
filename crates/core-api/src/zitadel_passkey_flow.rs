@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 use tokio::runtime::Handle;
 use tokio::task::spawn_blocking;
@@ -41,6 +41,10 @@ pub const PAIR_BYTES: usize = 64;
 
 /// The encoded length of the challenge Zitadel issues (32 bytes, measured live on v4.20.6); any other length is a bad reply.
 pub const CHALLENGE_ENCODED_LEN: usize = 43;
+
+
+/// No start reply leaves earlier than this after admission, so the categories of user cost the same to the caller.
+pub const PASSKEY_START_FLOOR_MILLIS: u64 = 250;
 
 
 pub const MILLIS_PER_SECOND: u64 = 1_000;
@@ -150,6 +154,15 @@ pub fn refuse_cap(app: &ApiState, request_id: &str, source: &str, per_source: bo
         tracing::warn!(count, reason, "passkey ceremony cap reached");
     }
     refusal(app, request_id, source, reason, Outcome::Denied, error)
+}
+
+
+/// Sleeps out what is left of the floor since `started`; a start whose calls took longer replies at once.
+pub fn hold_to_floor(_runtime: &OidcRuntime, started: Instant) {
+    Duration::from_millis(PASSKEY_START_FLOOR_MILLIS)
+        .checked_sub(started.elapsed())
+        .iter()
+        .for_each(|left| std::thread::sleep(*left));
 }
 
 
@@ -370,7 +383,9 @@ pub async fn zitadel_passkey_start(
     let (worker, id) = (app.clone(), request_id.to_owned());
     spawn_blocking(move || {
         let held = admitted;
+        let started = Instant::now();
         let reply = start_on_worker(&worker, &runtime, &id, (&source, &rp_id), &parsed.username);
+        (worker.passkey_floor)(&runtime, started);
         drop(held);
         reply
     })
