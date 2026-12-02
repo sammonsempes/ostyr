@@ -67,6 +67,7 @@ pub struct ApiState {
     pub store_cache: std::sync::Mutex<Option<StoreCache>>,
     pub forwarders: ArcSwap<Vec<IpNet>>,
     pub ignored_forwarding: AtomicU64,
+    pub refused_page_policy: AtomicU64,
     pub detached: DetachedPool,
     pub detached_sources: ConnectionTable,
     pub detached_refused: AtomicU64,
