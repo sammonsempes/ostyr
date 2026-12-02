@@ -67,6 +67,7 @@ pub struct ApiState {
     pub store_cache: std::sync::Mutex<Option<StoreCache>>,
     pub forwarders: ArcSwap<Vec<IpNet>>,
     pub ignored_forwarding: AtomicU64,
+    pub refused_page_policy: AtomicU64,
     pub detached: DetachedPool,
     pub detached_sources: ConnectionTable,
     pub detached_refused: AtomicU64,
@@ -435,6 +436,15 @@ pub struct PasskeyStartReply {
 #[serde(deny_unknown_fields)]
 pub struct ZitadelStartBody {
     pub username: String,
+}
+
+
+/// `POST /auth/passkey/finish` on the Zitadel path: the response stays raw until `parse_assertion` bounds and types it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ZitadelFinishBody {
+    pub challenge_id: String,
+    pub response: Box<serde_json::value::RawValue>,
 }
 
 

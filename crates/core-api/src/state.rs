@@ -204,6 +204,7 @@ pub fn build_state(
         store_cache: Mutex::new(None),
         forwarders: ArcSwap::from_pointee(Vec::new()),
         ignored_forwarding: AtomicU64::new(0),
+        refused_page_policy: AtomicU64::new(0),
         detached: detached_pool(MAX_DETACHED_WRITES),
         detached_sources: ConnectionTable::default(),
         detached_refused: AtomicU64::new(0),

@@ -7,7 +7,7 @@ use crate::routes::{check_room, REASON_LOCKED, TOKEN_TYPE};
 use crate::server::admit_connection;
 use crate::state::{auth_context, auth_inputs, lock_auth};
 use crate::zitadel_login::{
-    decoy_check, open_auth_request, zitadel_login, AuthRequest, Credentials, LoginMode, ZitadelError, ZitadelRuntime, REFUSED_CODE,
+    decoy_check, open_auth_request, zitadel_login, AuthRequest, Credentials, Granted, LoginMode, ZitadelError, ZitadelRuntime, REFUSED_CODE,
 };
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -394,6 +394,23 @@ pub fn failed_check(
 }
 
 
+/// The code exchange and the settlement of a granted login; the Zitadel session is kept only once `settle` returned Ok.
+pub fn settle_granted(
+    app: &ApiState,
+    runtime: &OidcRuntime,
+    request_id: &str,
+    source: &str,
+    granted: &mut Granted<'_>,
+) -> Result<SecretString, ApiError> {
+    let (pending, taken_generation) = take_login(app, runtime, request_id, &granted.callback)?;
+    let identity = fetch(runtime, pending, &granted.callback.code).map_err(|denial| exchange_refusal(app, request_id, source, denial))?;
+    let binding = (taken_generation, Some(granted.session.id.as_str()));
+    let token = settle(app, runtime, request_id, &identity, &granted.callback, binding).map_err(uniform_denial)?;
+    granted.session.keep = true;
+    Ok(token)
+}
+
+
 pub fn proceed(
     app: &ApiState,
     runtime: &OidcRuntime,
@@ -424,11 +441,7 @@ pub fn proceed(
             ApiError::InvalidCredentials,
         ))
     } else {
-        let (pending, taken_generation) = take_login(app, runtime, request_id, &granted.callback)?;
-        let identity = fetch(runtime, pending, &granted.callback.code).map_err(|denial| exchange_refusal(app, request_id, source, denial))?;
-        let binding = (taken_generation, Some(granted.session.id.as_str()));
-        let token = settle(app, runtime, request_id, &identity, &granted.callback, binding).map_err(uniform_denial)?;
-        granted.session.keep = true;
+        let token = settle_granted(app, runtime, request_id, source, &mut granted)?;
         clear_account_failures(app, name, source);
         Ok(token)
     }

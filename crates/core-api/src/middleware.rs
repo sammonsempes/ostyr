@@ -13,8 +13,8 @@ use crate::types::{ConnectionTable, DetachedPermit, SenderPermit, SharedState};
 use axum::body::{to_bytes, Body};
 use axum::extract::{ConnectInfo, MatchedPath, Request, State};
 use axum::http::header::{
-    HeaderName, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_SECURITY_POLICY, CONTENT_TYPE, FORWARDED, REFERRER_POLICY,
-    STRICT_TRANSPORT_SECURITY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    HeaderName, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY_REPORT_ONLY, CONTENT_TYPE,
+    FORWARDED, REFERRER_POLICY, STRICT_TRANSPORT_SECURITY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
@@ -140,13 +140,56 @@ pub fn request_id(headers: &HeaderMap, random: RandomFn) -> Result<String, AuthE
 }
 
 
-pub fn decorate(headers: &mut HeaderMap, request_id: &str) {
-    SECURITY_HEADERS.iter().for_each(|(name, value)| {
-        headers.insert(name.clone(), value.clone());
+/// The one page policy a handler may keep: scripts, styles, images and fetches from the same origin only.
+pub const PAGE_CSP: &str = "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'self'; img-src 'self'; \
+frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+
+pub const REPORT_TO: HeaderName = HeaderName::from_static("report-to");
+
+
+pub const REPORTING_ENDPOINTS: HeaderName = HeaderName::from_static("reporting-endpoints");
+
+
+pub const REPORTING_HEADERS: [HeaderName; 3] = [CONTENT_SECURITY_POLICY_REPORT_ONLY, REPORT_TO, REPORTING_ENDPOINTS];
+
+
+/// True when the response holds exactly one `Content-Security-Policy` header and its bytes equal `PAGE_CSP`.
+pub fn page_policy_kept(headers: &HeaderMap) -> bool {
+    let mut values = headers.get_all(CONTENT_SECURITY_POLICY).iter();
+    matches!((values.next(), values.next()), (Some(value), None) if value.as_bytes() == PAGE_CSP.as_bytes())
+}
+
+
+/// Forces the security headers (a handler keeps only `PAGE_CSP`) and returns true when a handler policy was refused.
+pub fn decorate(headers: &mut HeaderMap, request_id: &str) -> bool {
+    let kept = page_policy_kept(headers);
+    let refused = !kept && headers.contains_key(CONTENT_SECURITY_POLICY);
+    REPORTING_HEADERS.iter().for_each(|name| {
+        headers.remove(name);
     });
+    SECURITY_HEADERS
+        .iter()
+        .filter(|(name, _)| !(kept && name == CONTENT_SECURITY_POLICY))
+        .for_each(|(name, value)| {
+            headers.insert(name.clone(), value.clone());
+        });
     HeaderValue::from_str(request_id).into_iter().for_each(|value| {
         headers.insert(REQUEST_ID_HEADER, value);
     });
+    refused
+}
+
+
+/// Counts a refused handler page policy and warns when the count is a power of two; never the header bytes.
+pub fn note_refused_page_policy(app: &ApiState) -> u64 {
+    let count = count_refusal(&app.refused_page_policy);
+    if count.is_power_of_two() {
+        tracing::dispatcher::with_default(&app.dispatch, || {
+            tracing::warn!(count, "handler content security policy refused");
+        });
+    }
+    count
 }
 
 
@@ -275,7 +318,9 @@ pub async fn edge(State(app): State<SharedState>, ConnectInfo(peer): ConnectInfo
             (UNAVAILABLE_ID.to_owned(), peer, error_response(&ApiError::Internal))
         }
     };
-    decorate(response.headers_mut(), &id);
+    if decorate(response.headers_mut(), &id) {
+        note_refused_page_policy(&app);
+    }
     let admitted = response
         .extensions()
         .get::<Arc<ApiIdentity>>()

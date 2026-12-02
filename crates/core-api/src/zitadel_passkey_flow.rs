@@ -1,19 +1,25 @@
 //! `POST /auth/passkey/start` through Zitadel (T1127B1): the caps, the ceremony map, the challenge of a real or a decoy user, the rebuilt options.
 
 use crate::middleware::rate_key;
-use crate::model::{ApiError, ApiState, Ceremony, OidcRuntime, Opened, Stage, ZitadelOptions, ZitadelPublicKey, ZitadelStartBody, ZitadelStartReply};
-use crate::oidc::{admit_with_room, oidc_context, refusal, store_pending};
-use crate::zitadel_flow::{
-    admit_zitadel, discard_pending, needed_login_room, note_provider, provider_refusal, valid_username, BALANCE_SUFFIX, REASON_BUSY,
+use crate::model::{
+    ApiError, ApiState, Ceremony, LoginReply, OidcRuntime, Opened, Stage, ZitadelFinishBody, ZitadelOptions, ZitadelPublicKey, ZitadelStartBody,
+    ZitadelStartReply,
 };
-use crate::zitadel_login::{delete_counted, open_auth_request, LoginMode, ZitadelError, ZitadelRuntime};
-use crate::zitadel_passkey::{start_passkey_session, PasskeyChallenge, PASSKEY_CEREMONY_SECONDS};
+use crate::oidc::{admit_with_room, count_callback_failure, oidc_context, refusal, store_pending};
+use crate::routes::TOKEN_TYPE;
+use crate::zitadel_flow::{
+    admit_zitadel, discard_pending, needed_login_room, note_provider, provider_refusal, settle_granted, valid_username, BALANCE_SUFFIX, REASON_BUSY,
+    REASON_RELOADED,
+};
+use crate::zitadel_login::{delete_counted, open_auth_request, AuthRequest, LoginMode, ZitadelError, ZitadelRuntime};
+use crate::zitadel_passkey::{is_encoded, parse_assertion, passkey_login, start_passkey_session, PasskeyChallenge, PASSKEY_CEREMONY_SECONDS};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use core_audit::model::Outcome;
 use core_auth::types::PendingMap;
 use data_encoding::BASE64URL_NOPAD;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
@@ -142,6 +148,16 @@ pub fn end_in_background(stale: Vec<Ceremony>) {
 }
 
 
+/// An expired ceremony that was opened and never finished counts one `source:` failure (R6); then every stale one is deleted off the request.
+pub fn expire_stale(app: &ApiState, request_id: &str, stale: Vec<Ceremony>, now: OffsetDateTime) {
+    stale
+        .iter()
+        .filter(|entry| entry.expires <= now && matches!(entry.stage, Stage::Open(_)))
+        .for_each(|entry| count_callback_failure(app, request_id, &entry.source));
+    end_in_background(stale);
+}
+
+
 /// A refused start for a full map: counted, warned at powers of two, audited, before any Zitadel call.
 pub fn refuse_cap(app: &ApiState, request_id: &str, source: &str, per_source: bool) -> ApiError {
     let (counter, reason, error) = if per_source {
@@ -197,7 +213,7 @@ pub fn reserve(
         };
         (verdict, stale)
     };
-    end_in_background(stale);
+    expire_stale(app, request_id, stale, now);
     verdict.map_err(|per_source| refuse_cap(app, request_id, source, per_source))
 }
 
@@ -318,12 +334,14 @@ pub fn run_start(
     zitadel: &ZitadelRuntime,
     request_id: &str,
     (source, rp_id): (&str, &str),
-    username: &str,
+    (username, admitted): (&str, Instant),
 ) -> Result<ZitadelStartReply, ApiError> {
     let now = (app.clock)();
     let (id, fallback) = random_texts(app)?;
     reserve(app, runtime, request_id, (source, &id), now)?;
-    let outcome = open_ceremony(app, runtime, zitadel, request_id, (source, username)).map(|opened| {
+    let reached = open_ceremony(app, runtime, zitadel, request_id, (source, username));
+    (app.passkey_floor)(runtime, admitted);
+    let outcome = reached.map(|opened| {
         let shown = opened.challenge.as_ref().map_or(fallback, |found| found.challenge.clone());
         let entry = Ceremony {
             runtime: runtime.clone(),
@@ -352,7 +370,7 @@ pub fn start_on_worker(
     runtime: &Arc<OidcRuntime>,
     request_id: &str,
     places: (&str, &str),
-    username: &str,
+    username: (&str, Instant),
 ) -> Result<ZitadelStartReply, ApiError> {
     runtime
         .zitadel
@@ -383,15 +401,200 @@ pub async fn zitadel_passkey_start(
     let (worker, id) = (app.clone(), request_id.to_owned());
     spawn_blocking(move || {
         let held = admitted;
-        let started = Instant::now();
-        let reply = start_on_worker(&worker, &runtime, &id, (&source, &rp_id), &parsed.username);
-        (worker.passkey_floor)(&runtime, started);
+        let reply = start_on_worker(&worker, &runtime, &id, (&source, &rp_id), (&parsed.username, Instant::now()));
         drop(held);
         reply
     })
     .await
     .map_err(|error| {
         tracing::error!(%error, "zitadel passkey start task failed");
+        ApiError::Internal
+    })?
+    .map(|reply| Json(reply).into_response())
+}
+
+
+/// The encoded length of a challenge id (32 random bytes).
+pub const ID_ENCODED_LEN: usize = 43;
+
+
+pub const REASON_ASSERTION_REFUSED: &str = "assertion_refused";
+
+
+pub const REASON_EXPIRED: &str = "expired";
+
+
+/// The one 401 of a refused assertion, audited `assertion_refused`; any other error goes through the provider mapping.
+pub fn finish_refusal(app: &ApiState, request_id: &str, source: &str, error: ZitadelError) -> ApiError {
+    if error == ZitadelError::AssertionRefused {
+        note_provider(app, true);
+        refusal(
+            app,
+            request_id,
+            source,
+            REASON_ASSERTION_REFUSED,
+            Outcome::Denied,
+            ApiError::InvalidCredentials,
+        )
+    } else {
+        provider_refusal(app, request_id, source, error)
+    }
+}
+
+
+/// Single use: under the map lock the entry named by the id is removed first, then the stale ones; an id of the wrong shape names nothing.
+pub fn take_entry(app: &ApiState, id: &str, live: Option<&Arc<OidcRuntime>>, now: OffsetDateTime) -> (Option<Ceremony>, Vec<Ceremony>) {
+    let mut map = lock_ceremonies(app);
+    let taken = is_encoded(id, ID_ENCODED_LEN, ID_ENCODED_LEN).then(|| map.remove(id)).flatten();
+    let stale = take_stale(&mut map, live, now);
+    (taken, stale)
+}
+
+
+/// Why an entry that was taken cannot be finished: its time ran out, or a reload swapped the runtime it belongs to.
+pub fn stale_reason(entry: &Ceremony, live: Option<&Arc<OidcRuntime>>, now: OffsetDateTime) -> Option<&'static str> {
+    if entry.expires <= now {
+        Some(REASON_EXPIRED)
+    } else if live.is_none_or(|current| !Arc::ptr_eq(current, &entry.runtime)) {
+        Some(REASON_RELOADED)
+    } else {
+        None
+    }
+}
+
+
+/// The entry of a finish, or the one 401: unknown, expired and reloaded entries all end here, the stale one deleted off the request.
+pub fn checked_entry(
+    app: &ApiState,
+    request_id: &str,
+    source: &str,
+    (taken, live): (Option<Ceremony>, Option<&Arc<OidcRuntime>>),
+    now: OffsetDateTime,
+) -> Result<Ceremony, ApiError> {
+    let denied = |reason: &str| refusal(app, request_id, source, reason, Outcome::Denied, ApiError::InvalidCredentials);
+    match taken {
+        None => Err(denied(REASON_EXPIRED)),
+        Some(entry) => match stale_reason(&entry, live, now) {
+            Some(reason) => {
+                end_in_background(vec![entry]);
+                Err(denied(reason))
+            }
+            None => Ok(entry),
+        },
+    }
+}
+
+
+/// The assertion goes to Zitadel on a started challenge; a decoy that accepts it is counted and still refused, and every refusal has deleted the session.
+pub fn login_on_challenge(
+    app: &ApiState,
+    runtime: &OidcRuntime,
+    zitadel: &ZitadelRuntime,
+    request_id: &str,
+    (request, decoy, found, source): (&AuthRequest, bool, PasskeyChallenge, &str),
+    response: &RawValue,
+) -> Result<SecretString, ApiError> {
+    match parse_assertion(response.get().as_bytes()) {
+        Ok(assertion) => {
+            let started = (app.clock)();
+            let mut granted = passkey_login(zitadel, &runtime.config, request, (found, &assertion), (started, source))
+                .map_err(|error| finish_refusal(app, request_id, source, error))?;
+            note_provider(app, true);
+            if decoy {
+                note_decoy_missing(app);
+                Err(finish_refusal(app, request_id, source, ZitadelError::AssertionRefused))
+            } else {
+                settle_granted(app, runtime, request_id, source, &mut granted)
+            }
+        }
+        Err(error) => {
+            delete_ceremony_session(runtime, &found.session.id);
+            Err(finish_refusal(app, request_id, source, error))
+        }
+    }
+}
+
+
+/// One opened ceremony: a decoy without a session sends nothing and is refused; the pending login goes on every exit.
+pub fn finish_open(
+    app: &ApiState,
+    runtime: &OidcRuntime,
+    zitadel: &ZitadelRuntime,
+    request_id: &str,
+    (opened, source): (Opened, &str),
+    response: &RawValue,
+) -> Result<SecretString, ApiError> {
+    let Opened {
+        challenge, request, decoy, ..
+    } = opened;
+    let outcome = match challenge {
+        Some(found) => login_on_challenge(app, runtime, zitadel, request_id, (&request, decoy, found, source), response),
+        None => Err(finish_refusal(app, request_id, source, ZitadelError::AssertionRefused)),
+    };
+    discard_pending(runtime, &request.state);
+    outcome
+}
+
+
+/// The entry's own runtime decides everything from here on, never the live one read again.
+pub fn finish_entry(app: &ApiState, request_id: &str, source: &str, entry: Ceremony, response: &RawValue) -> Result<LoginReply, ApiError> {
+    let Ceremony { runtime, stage, .. } = entry;
+    let zitadel = runtime.zitadel.as_ref().ok_or(ApiError::Unauthorized)?;
+    match stage {
+        Stage::Reserved => Err(refusal(
+            app,
+            request_id,
+            source,
+            REASON_EXPIRED,
+            Outcome::Denied,
+            ApiError::InvalidCredentials,
+        )),
+        Stage::Open(opened) => finish_open(app, &runtime, zitadel, request_id, (*opened, source), response).map(|token| LoginReply {
+            token: token.expose_secret().to_owned(),
+            token_type: TOKEN_TYPE.to_owned(),
+        }),
+    }
+}
+
+
+/// The whole finish on a blocking thread: stale entries out, this one taken, then the login; a refused finish counts one `source:` failure.
+pub fn run_finish(app: &ApiState, request_id: &str, source: &str, (id, response): (&str, &RawValue)) -> Result<LoginReply, ApiError> {
+    let now = (app.clock)();
+    let live = app.oidc.load_full();
+    let (taken, stale) = take_entry(app, id, live.as_ref(), now);
+    expire_stale(app, request_id, stale, now);
+    let outcome =
+        checked_entry(app, request_id, source, (taken, live.as_ref()), now).and_then(|entry| finish_entry(app, request_id, source, entry, response));
+    if matches!(outcome, Err(ApiError::InvalidCredentials)) {
+        count_callback_failure(app, request_id, source);
+    }
+    outcome
+}
+
+
+/// `POST /auth/passkey/finish` with `zitadel_login` set: admission first, then the whole flow on a blocking thread holding both slots.
+pub async fn zitadel_passkey_finish(
+    app: &Arc<ApiState>,
+    runtime: &OidcRuntime,
+    request_id: &str,
+    peer: IpAddr,
+    body: &[u8],
+) -> Result<Response, ApiError> {
+    runtime.zitadel.as_ref().ok_or(ApiError::PasskeysUnavailable).and_then(passkey_rp_id)?;
+    let parsed: ZitadelFinishBody = serde_json::from_slice(body).map_err(|_| ApiError::BadRequest)?;
+    let source = rate_key(peer).to_string();
+    admit_with_room(app, request_id, &source, needed_login_room)?;
+    let admitted = admit_zitadel(app, request_id, rate_key(peer), &source)?;
+    let (worker, id) = (app.clone(), request_id.to_owned());
+    spawn_blocking(move || {
+        let held = admitted;
+        let reply = run_finish(&worker, &id, &source, (&parsed.challenge_id, &parsed.response));
+        drop(held);
+        reply
+    })
+    .await
+    .map_err(|error| {
+        tracing::error!(%error, "zitadel passkey finish task failed");
         ApiError::Internal
     })?
     .map(|reply| Json(reply).into_response())
