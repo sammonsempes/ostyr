@@ -19,7 +19,8 @@ use types::TestResult;
 const PROGRAM: &str = env!("CARGO_BIN_EXE_ostyr-agent-windows");
 
 
-const USAGE_LINE: &str = "usage: ostyr-agent-windows <state-dir> <spool> | ostyr-agent-windows service <state-dir> <spool>";
+const USAGE_LINE: &str =
+    "usage: ostyr-agent-windows <state-dir> <spool> | ostyr-agent-windows service <state-dir> <spool> | ostyr-agent-windows install";
 
 
 const OWNER_ONLY: u32 = 0o700;
@@ -189,6 +190,9 @@ fn the_service_mode_off_windows_is_a_named_refusal_that_opens_nothing() -> TestR
     let (install_status, install_text) = run_to_end(&[Path::new("install"), &made.spool])?;
     assert_eq!(install_status.code(), Some(1), "{install_text}");
     assert_eq!(install_text.trim_end(), USAGE_LINE);
+    let (alone_status, alone_text) = run_to_end(&[Path::new("install")])?;
+    assert_eq!(alone_status.code(), Some(1), "{alone_text}");
+    assert_eq!(alone_text.trim_end(), "the install mode only runs on Windows");
     Ok(())
 }
 

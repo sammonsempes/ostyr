@@ -270,14 +270,16 @@ fn the_modes_are_parsed_before_anything_is_opened() -> TestResult {
             spool: "spool".into()
         }
     );
+    assert_eq!(parse_mode(&words(&["install"]))?, Mode::Install);
     [
         words(&[]),
         words(&["service"]),
         words(&["service", "state"]),
         words(&["service", "state", "spool", "more"]),
-        words(&["install"]),
         words(&["isolation", "status"]),
         words(&["install", "spool"]),
+        words(&["Install"]),
+        words(&["install", "state", "spool"]),
         words(&["service", "spool"]),
         words(&["isolation", "spool"]),
         words(&["state", "spool", "more"]),
