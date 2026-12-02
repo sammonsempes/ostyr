@@ -9,6 +9,7 @@ pub mod defender;
 pub mod defender_parse;
 pub mod defender_run;
 pub mod error;
+pub mod install;
 pub mod item;
 pub mod job_run;
 pub mod lines;

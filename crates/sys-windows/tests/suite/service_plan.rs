@@ -5,6 +5,9 @@ use sys_windows::service_plan::*;
 use sys_windows::types::{Ace, ControlAnswer, DirAclError, ParsedDescriptor, ServiceError, ServicePhase, ServiceSpec, StopReason};
 
 
+const BOTH_ARGUMENTS: usize = 2;
+
+
 const BASE: usize = 0x1000;
 
 
@@ -824,5 +827,38 @@ const PATH_NOT_FOUND: u32 = 3;
 fn only_the_two_exists_codes_mean_an_existing_target() -> TestResult {
     assert!(target_exists(FILE_EXISTS) && target_exists(ALREADY_EXISTS));
     assert!(!target_exists(ACCESS_DENIED) && !target_exists(0) && !target_exists(PATH_NOT_FOUND));
+    Ok(())
+}
+
+
+#[test]
+fn the_service_word_is_accepted_only_as_the_exact_first_argument() -> TestResult {
+    let with_word = |arguments: &[&str]| ServiceSpec {
+        arguments: arguments.iter().map(|argument| argument.to_string()).collect(),
+        ..spec()
+    };
+    assert_eq!(
+        image_path(&with_word(&["service", "C:\\ProgramData\\Ostyr\\state", "C:\\ProgramData\\Ostyr\\spool"]))?,
+        "\"C:\\Program Files\\Ostyr Agent\\agent.exe\" service C:\\ProgramData\\Ostyr\\state C:\\ProgramData\\Ostyr\\spool"
+    );
+    ["Service", "SERVICE", "servise", "service ", "\"service\"", "service\0x", "run"]
+        .iter()
+        .for_each(|word| {
+            assert!(
+                matches!(image_path(&with_word(&[word, "C:\\state"])), Err(ServiceError::BadPath { .. })),
+                "{word:?}"
+            )
+        });
+    assert!(matches!(
+        image_path(&with_word(&["C:\\state", "service"])),
+        Err(ServiceError::BadPath { .. })
+    ));
+    assert!(matches!(
+        image_path(&with_word(&["service", "service"])),
+        Err(ServiceError::BadPath { .. })
+    ));
+    assert!(matches!(image_path(&with_word(&["service", "-x"])), Err(ServiceError::BadPath { .. })));
+    assert_eq!(path_arguments(&with_word(&["service", "C:\\a"]).arguments).count(), 1);
+    assert_eq!(path_arguments(&with_word(&["C:\\a", "service"]).arguments).count(), BOTH_ARGUMENTS);
     Ok(())
 }

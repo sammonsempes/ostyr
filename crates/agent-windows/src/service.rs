@@ -167,7 +167,7 @@ pub struct Prepared {
 pub fn prepare(arguments: &[String], config: &ServiceConfig) -> Result<Prepared, ServeError> {
     let (state_dir, spool) = match parse_mode(arguments)? {
         Mode::Service { state_dir, spool } => Ok((state_dir, spool)),
-        Mode::Console { .. } => Err(ServeError::Usage),
+        Mode::Console { .. } | Mode::Install => Err(ServeError::Usage),
     }?;
     let judged = judged_state_directory(&state_dir).map_err(StartError::StateDir)?;
     let gauge = (config.install_log)(&judged, config.judge, MAX_LOG_BYTES)?;

@@ -38,13 +38,17 @@ use tokio::task::JoinError;
 use tracing::{info, warn};
 
 
-pub const USAGE: &str = "usage: ostyr-agent-windows <state-dir> <spool> | ostyr-agent-windows service <state-dir> <spool>";
+pub const USAGE: &str =
+    "usage: ostyr-agent-windows <state-dir> <spool> | ostyr-agent-windows service <state-dir> <spool> | ostyr-agent-windows install";
 
 
-pub const SERVICE_WORD: &str = "service";
+pub const SERVICE_WORD: &str = sys_windows::service_plan::SERVICE_MODE_WORD;
 
 
-pub const RESERVED_WORDS: [&str; 3] = [SERVICE_WORD, "install", "isolation"];
+pub const INSTALL_WORD: &str = "install";
+
+
+pub const RESERVED_WORDS: [&str; 3] = [SERVICE_WORD, INSTALL_WORD, "isolation"];
 
 
 pub const MAX_ROUNDS: u64 = 100_000_000;
@@ -110,6 +114,16 @@ pub enum ServeError {
     LogRefused(#[source] Box<dyn Error + Send + Sync>),
     #[error("the service mode only runs on Windows")]
     ServiceUnavailable,
+    #[error("the install mode only runs on Windows")]
+    InstallUnavailable,
+    #[error("the system volume is not C:, the installer refuses")]
+    SystemVolume,
+    #[error("the installed program is not named ostyr-agent-windows.exe")]
+    ProgramName,
+    #[error("cannot find or read the program")]
+    Program(#[source] std::io::Error),
+    #[error("cannot write the install report")]
+    Report(#[source] std::io::Error),
     #[error("the service manager refused")]
     Service(#[from] ServiceError),
     #[error("cannot build the runtime")]
@@ -175,6 +189,7 @@ pub fn judged_handle(directory: &JudgedDirectory) -> &File {
 pub enum Mode {
     Console { state_dir: PathBuf, spool: PathBuf },
     Service { state_dir: PathBuf, spool: PathBuf },
+    Install,
 }
 
 
@@ -185,6 +200,7 @@ pub fn parse_mode(arguments: &[String]) -> Result<Mode, ServeError> {
             state_dir: PathBuf::from(state_dir),
             spool: PathBuf::from(spool),
         }),
+        [word] if word == INSTALL_WORD => Ok(Mode::Install),
         [state_dir, spool] if !RESERVED_WORDS.contains(&state_dir.as_str()) => Ok(Mode::Console {
             state_dir: PathBuf::from(state_dir),
             spool: PathBuf::from(spool),
@@ -532,7 +548,7 @@ pub async fn start_with(
 pub async fn run(arguments: &[String], interrupt: InterruptWait) -> Result<(), ServeError> {
     let (state_dir, spool) = match parse_mode(arguments)? {
         Mode::Console { state_dir, spool } => Ok((state_dir, spool)),
-        Mode::Service { .. } => Err(ServeError::Usage),
+        Mode::Service { .. } | Mode::Install => Err(ServeError::Usage),
     }?;
     install_logging()?;
     start(
@@ -563,5 +579,6 @@ pub fn dispatch(arguments: &[String]) -> Result<(), ServeError> {
     match parse_mode(arguments)? {
         Mode::Console { .. } => run_console(arguments),
         Mode::Service { .. } => crate::service::run_service_mode(),
+        Mode::Install => crate::install::run_install_mode(),
     }
 }
