@@ -11,7 +11,7 @@ use prost::Message;
 use std::collections::BTreeMap;
 use std::iter::once;
 use std::mem::size_of;
-use unicode_general_category::{get_general_category, GeneralCategory};
+use visible_text::is_invisible;
 
 
 pub const RESERVED_PREFIX: &str = "ostyr.";
@@ -113,15 +113,9 @@ pub fn collect(request: &ExportMetricsServiceRequest, limits: &Limits, state: &m
 }
 
 
-/// Unicode control, format, line and paragraph separator characters, plus the bidirectional marks, Hangul fillers, the combining grapheme joiner and invisible characters listed below.
+/// Every character `visible_text::is_invisible` refuses.
 pub fn is_forbidden(character: char) -> bool {
-    matches!(
-        get_general_category(character),
-        GeneralCategory::Control | GeneralCategory::Format | GeneralCategory::LineSeparator | GeneralCategory::ParagraphSeparator
-    ) || matches!(
-        character,
-        '\u{034f}' | '\u{061c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
-    )
+    is_invisible(character)
 }
 
 
