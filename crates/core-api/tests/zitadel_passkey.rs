@@ -5,7 +5,8 @@ mod types;
 
 
 use core_api::zitadel_login::{
-    check_passkey_party, CallLimits, Granted, ZitadelConfig, ZitadelError, ZitadelRuntime, LOGIN_SESSION_LIFETIME_SECONDS, SESSION_CREATE_LIMITS,
+    check_passkey_party, CallLimits, Granted, LoginMode, ZitadelConfig, ZitadelError, ZitadelRuntime, LOGIN_SESSION_LIFETIME_SECONDS,
+    SESSION_CREATE_LIMITS,
 };
 use core_api::zitadel_passkey::{
     check_client_data, check_passkey_session, parse_assertion, passkey_login, set_passkey_assertion, start_passkey_session, PasskeyAssertion,
@@ -367,6 +368,7 @@ fn runtime_with(
         unknown_refusals: Default::default(),
         fingerprint: "test".to_owned(),
         rp_origin: rp_origin.and_then(|text| check_passkey_party(&zitadel_config(rp_id, Some(text))).ok().flatten()),
+        mode: LoginMode::Passkey,
     }
 }
 

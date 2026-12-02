@@ -7,6 +7,7 @@ use crate::reload::{content_digest, reseal_accounts, RELOAD_ACTOR};
 use crate::routes::{core_access, openapi_document};
 use crate::server::{public_refusal, read_public};
 use crate::types::{AccessTable, ConnectionTable, SenderSlots, SenderTable};
+use crate::zitadel_passkey_flow::hold_to_floor;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use core_audit::log::{open_file_log, AuditLog};
 use core_audit::model::Outcome;
@@ -219,6 +220,10 @@ pub fn build_state(
         zitadel_decoy_misses: AtomicU64::new(0),
         zitadel_down: AtomicBool::new(false),
         zitadel_outages: AtomicU64::new(0),
+        passkey_ceremonies: Mutex::new(BTreeMap::new()),
+        ceremony_source_refused: AtomicU64::new(0),
+        ceremony_refused: AtomicU64::new(0),
+        passkey_floor: hold_to_floor,
         idp_pool: detached_pool(MAX_IDP_CHECKS),
         idp_flights: Mutex::new(BTreeMap::new()),
         idp_deferred: AtomicU64::new(0),

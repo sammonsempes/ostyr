@@ -24,6 +24,7 @@ use core_api::oidc::{
 };
 use core_api::routes::core_access;
 use core_api::state::{build_state, build_state_from_files, lock_auth, refresh_accounts};
+use core_api::zitadel_login::LoginMode;
 use core_audit::log::{new_log, sync_file};
 use core_audit::model::GENESIS_HASH;
 use core_auth::cli::read_key_file;
@@ -1394,7 +1395,8 @@ fn the_zitadel_path_needs_the_organisation_both_factors_a_customer_tenant_and_a_
         format!("{CONFIG_TEXT}organisation_id: \"456\"\nmfa_amr: [pwd, otp]\n"),
         format!("{CONFIG_TEXT}organisation_id: \"123\"\nmfa_amr: [pwd]\n"),
         format!("{CONFIG_TEXT}organisation_id: \"123\"\nmfa_amr: [otp]\n"),
-        format!("{CONFIG_TEXT}organisation_id: \"123\"\nmfa_amr: [mfa]\n"),
+        format!("{CONFIG_TEXT}organisation_id: \"123\"\nmfa_amr: [mfa, user]\n"),
+        format!("{CONFIG_TEXT}organisation_id: \"123\"\nmfa_amr: [pwd, mfa]\n"),
     ];
     oidc_variants.iter().try_for_each(|text| -> TestResult {
         let mut files = oidc_files_in(dir.path(), text)?;
@@ -1446,4 +1448,32 @@ fn the_zitadel_file_takes_the_relying_party_pair_both_or_neither() -> TestResult
         assert!(matches!(load_oidc(&files, &catalog), Err(StartupError::ZitadelLoginFile(_))), "{text}");
         Ok(())
     })
+}
+
+
+#[test]
+fn the_login_mode_follows_mfa_amr_and_both_modes_load() -> TestResult {
+    let dir = tempdir()?;
+    let catalog = builtin_catalog();
+    let zitadel = dir.path().join("zitadel.yaml");
+    fs::write(
+        &zitadel,
+        format!("{ZITADEL_TEXT}rp_id: ostyr.example\nrp_origin: https://ostyr.example\n"),
+    )?;
+    let modes = [
+        ("[pwd, otp]", LoginMode::Password),
+        ("[pwd, otp, mfa]", LoginMode::Password),
+        ("[mfa]", LoginMode::Passkey),
+    ];
+    modes.iter().try_for_each(|(amr, expected)| -> TestResult {
+        let mut files = oidc_files_in(dir.path(), &format!("{CONFIG_TEXT}organisation_id: \"123\"\nmfa_amr: {amr}\n"))?;
+        files.zitadel_login = Some(zitadel.clone());
+        assert_eq!(load_oidc(&files, &catalog)?.zitadel.ok_or("no zitadel")?.mode, *expected, "{amr}");
+        Ok(())
+    })?;
+    let mut bare = oidc_files_in(dir.path(), &format!("{CONFIG_TEXT}organisation_id: \"123\"\nmfa_amr: [mfa]\n"))?;
+    fs::write(&zitadel, ZITADEL_TEXT)?;
+    bare.zitadel_login = Some(zitadel);
+    assert_eq!(load_oidc(&bare, &catalog)?.zitadel.ok_or("no zitadel")?.rp_origin, None);
+    Ok(())
 }
