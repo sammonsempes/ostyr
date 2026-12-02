@@ -14,6 +14,9 @@ const WORD: usize = 4;
 const SECTION_SIZE_AT: usize = 16;
 
 
+const SECTION_POINTER_AT: usize = 20;
+
+
 const OPTIONAL_AT: usize = 24;
 
 
@@ -93,6 +96,24 @@ const VALUE_BYTES_AT: usize = 2;
 
 
 const NOT_52: u16 = 40;
+
+
+const SECTION_HEADER_BYTES: usize = 40;
+
+
+const MAX_SECTIONS: usize = 96;
+
+
+const SHIFT: usize = 0x2000;
+
+
+const HIGH_BITS_VERSION_ID: u32 = 0x0001_0010;
+
+
+const LAST_ENTRY_ID: u32 = 2;
+
+
+const TWO_ENTRIES: u16 = 2;
 
 
 const MAX_BYTES_SANITY: u64 = 64 * 1024 * 1024;
@@ -491,5 +512,67 @@ fn only_the_first_blocks_of_a_table_are_read() -> TestResult {
 #[test]
 fn the_file_bound_is_sixty_four_mebibytes() -> TestResult {
     assert_eq!(MAX_FILE_BYTES, MAX_BYTES_SANITY);
+    Ok(())
+}
+
+
+fn shifted_with_section_at(index: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut bytes = pe_file(&sysmon_spec())?;
+    let table = section_table(MAGIC_PE32_PLUS);
+    let header = bytes.get(table..table + SECTION_HEADER_BYTES).ok_or("header")?.to_vec();
+    poke(&mut bytes, table, &[0; SECTION_HEADER_BYTES])?;
+    bytes.splice(RAW_POINTER..RAW_POINTER, vec![0u8; SHIFT]);
+    let target = table + index * SECTION_HEADER_BYTES;
+    poke(&mut bytes, target, &header)?;
+    poke_u32(&mut bytes, target + SECTION_POINTER_AT, u32::try_from(RAW_POINTER + SHIFT)?)?;
+    poke_u16(&mut bytes, PE_OFFSET + SECTION_COUNT_AT, u16::try_from(index + 1)?)?;
+    Ok(bytes)
+}
+
+
+#[test]
+fn the_first_entry_of_the_type_directory_is_the_one_read() -> TestResult {
+    let mut bytes = pe_file(&sysmon_spec())?;
+    let second = ROOT_DIRECTORY + TYPE_DIRECTORY + ENTRY_NAME_AT + SECOND_ENTRY;
+    poke_u16(&mut bytes, ROOT_DIRECTORY + TYPE_DIRECTORY + NAMED_AT + UNIT, TWO_ENTRIES)?;
+    poke_u32(&mut bytes, second, LAST_ENTRY_ID)?;
+    poke_u32(&mut bytes, second + WORD, u32::try_from(DATA_ENTRY)?)?;
+    assert!(parse_version(&bytes).is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn the_first_entry_of_the_name_directory_is_the_one_read() -> TestResult {
+    let mut bytes = pe_file(&sysmon_spec())?;
+    let second = ROOT_DIRECTORY + NAME_DIRECTORY + ENTRY_NAME_AT + SECOND_ENTRY;
+    poke_u16(&mut bytes, ROOT_DIRECTORY + NAME_DIRECTORY + NAMED_AT + UNIT, TWO_ENTRIES)?;
+    poke_u32(&mut bytes, second, LAST_ENTRY_ID)?;
+    poke_u32(&mut bytes, second + WORD, SUBDIRECTORY_FLAG | u32::try_from(TYPE_DIRECTORY)?)?;
+    assert!(parse_version(&bytes).is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn an_id_with_high_bits_set_is_never_taken_for_the_version_id() -> TestResult {
+    let mut bytes = pe_file(&sysmon_spec())?;
+    let real = bytes
+        .get(ROOT_DIRECTORY + ENTRY_NAME_AT..ROOT_DIRECTORY + ENTRY_NAME_AT + SECOND_ENTRY)
+        .ok_or("entry")?
+        .to_vec();
+    poke(&mut bytes, ROOT_DIRECTORY + ENTRY_NAME_AT + SECOND_ENTRY, &real)?;
+    poke_u16(&mut bytes, ROOT_DIRECTORY + NAMED_AT + UNIT, TWO_ENTRIES)?;
+    poke_u32(&mut bytes, ROOT_DIRECTORY + ENTRY_NAME_AT, HIGH_BITS_VERSION_ID)?;
+    poke_u32(&mut bytes, ROOT_DIRECTORY + ENTRY_OFFSET_AT, u32::try_from(DATA_ENTRY)?)?;
+    assert!(parse_version(&bytes).is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn only_the_first_ninety_six_sections_are_searched() -> TestResult {
+    assert!(parse_version(&shifted_with_section_at(MAX_SECTIONS - 1)?).is_ok());
+    assert!(refused(&shifted_with_section_at(MAX_SECTIONS)?));
     Ok(())
 }

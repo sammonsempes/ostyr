@@ -70,6 +70,10 @@ pub const BUDGET_RESERVE_SQL: &str =
     WHERE hunt_intel_alert_budget.used + EXCLUDED.used <= $4::bigint RETURNING used";
 
 
+/// Params: `$2` UTC day. Zero rows or the alerts already reserved that day, read under the tenant's lock.
+pub const BUDGET_USED_SQL: &str = "SELECT used FROM hunt_intel_alert_budget WHERE tenant = $1 AND day = $2";
+
+
 /// Params: `$2` oldest day kept. One row: the rows removed.
 pub const BUDGET_PRUNE_SQL: &str =
     "WITH gone AS (DELETE FROM hunt_intel_alert_budget WHERE tenant = $1 AND day < $2 RETURNING 1) SELECT count(*)::bigint FROM gone";
@@ -99,7 +103,7 @@ pub struct SettleError {
 }
 
 
-/// One tenant's round: the live set (sorted), the unix second, the most values to hunt now and the alerts to reserve from today's budget.
+/// One tenant's round: the live set (sorted), the unix second, the most values to hunt now and the alerts it asks to reserve (the grant is at most what is left today).
 #[derive(Debug, Clone, Copy)]
 pub struct Round<'round> {
     pub tenant: &'round str,
@@ -110,7 +114,7 @@ pub struct Round<'round> {
 }
 
 
-/// What the committed transaction left: the values to hunt, the alerts reserved (at most this many may be inserted), the rest still waiting, rows removed and stored, the budget left today.
+/// What the committed transaction left: the values to hunt, the alerts granted (reserved in the store; at most this many may be inserted), the rest still waiting, rows removed and stored, the budget left today.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settled {
     pub reserved: usize,
@@ -180,6 +184,19 @@ fn with_last(mut params: Vec<Param>, last: Param) -> Vec<Param> {
 }
 
 
+/// The alerts already reserved today, read under the tenant's lock (its own statement, so the snapshot follows the lock wait).
+pub async fn budget_used(run: &mut ExecFn<'_>, scope: &TenantScope, day: i64) -> Result<usize, SettleError> {
+    let rows = run(scope, BUDGET_USED_SQL, vec![Param::Int(day)])
+        .await
+        .map_err(|error| failure(SettleStage::Budget, &error))?;
+    match rows.as_slice() {
+        [] => Ok(0),
+        [count] => usize::try_from(*count).map_err(|error| failure(SettleStage::Budget, &error)),
+        _ => Err(failure(SettleStage::Budget, &StateError::BadReply)),
+    }
+}
+
+
 /// Everything between BEGIN and COMMIT, under the tenant's lock.
 pub async fn transact(run: &mut ExecFn<'_>, control: &mut ControlFn<'_>, scope: &TenantScope, round: &Round<'_>) -> Result<Settled, SettleError> {
     control(IDLE_SQL).await.map_err(|error| failure(SettleStage::Begin, &error))?;
@@ -189,6 +206,9 @@ pub async fn transact(run: &mut ExecFn<'_>, control: &mut ControlFn<'_>, scope: 
     (locked.len() == 1)
         .then_some(())
         .ok_or_else(|| failure(SettleStage::Lock, &StateError::BadReply))?;
+    let day = day_of(round.now);
+    let used = budget_used(run, scope, day).await?;
+    let grant = round.reserve.min(MAX_INTEL_HUNT_ALERTS_PER_DAY.saturating_sub(used));
     let live = arrays(round.live);
     let deleted = counted(run(scope, DELETE_SQL, live.clone()).await, SettleStage::Delete)?;
     let inserted = counted(
@@ -208,8 +228,7 @@ pub async fn transact(run: &mut ExecFn<'_>, control: &mut ControlFn<'_>, scope: 
     (stored <= MAX_HUNTED_PER_TENANT)
         .then_some(())
         .ok_or_else(|| failure(SettleStage::Cap, &format!("more than {MAX_HUNTED_PER_TENANT} stored values")))?;
-    let reserve = i64::try_from(round.reserve).map_err(|error| failure(SettleStage::Budget, &error))?;
-    let day = day_of(round.now);
+    let reserve = i64::try_from(grant).ok().ok_or(failure(SettleStage::Budget, &"count out of range"))?;
     let reservation = run(
         scope,
         BUDGET_RESERVE_SQL,
@@ -233,7 +252,7 @@ pub async fn transact(run: &mut ExecFn<'_>, control: &mut ControlFn<'_>, scope: 
     )?;
     let budget_left = MAX_INTEL_HUNT_ALERTS_PER_DAY.saturating_sub(total);
     Ok(Settled {
-        reserved: round.reserve,
+        reserved: grant,
         pending: unhunted.saturating_sub(new.len()),
         new,
         deleted,

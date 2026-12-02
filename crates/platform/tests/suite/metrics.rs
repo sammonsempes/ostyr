@@ -1,4 +1,5 @@
 use crate::fixture::{body_json, call, config_in, login, seed_accounts, ANALYST, AUDITOR, PG_TEXT, PINGER, READER};
+use crate::markers::leaks_in_chain;
 use crate::types::{TestError, TestResult};
 use axum::body::Body;
 use axum::http::StatusCode;
@@ -15,8 +16,8 @@ use metric_alerts::series::{NonFiniteBucket, NonFiniteKind, SeriesData, SeriesEr
 use platform::error::PlatformError;
 use platform::merge::{module_of, module_parts, start_only_keys, Runtimes, ACTOR};
 use platform::metrics::{
-    error_category, joined, metrics_file_of, now_seconds, open_metrics, series_failure, settings_loader, settings_refusal, MetricsRuntime,
-    METRICS_READS, SETTING_METRICS_FETCH_SETTINGS,
+    error_category, joined, metrics_file_of, non_finite_kind, now_seconds, open_metrics, series_failure, settings_loader, settings_refusal,
+    MetricsRuntime, METRICS_READS, SETTING_METRICS_FETCH_SETTINGS,
 };
 use platform::model::Module;
 use platform::permits::{module_cap, module_name, module_semaphores, pg_cap, refusal_status, NO_PG_CAP, SMALL_CAP};
@@ -886,22 +887,25 @@ async fn a_ca_file_that_every_read_would_refuse_is_refused_at_reload_and_the_old
 }
 
 
+const BEGIN_WITHOUT_END: &str = "-----BEGIN SECRETMARK-9f3a-----\nAAAA\n";
+
+
 #[test]
 fn a_refusal_for_a_secret_keeps_no_marker_and_no_source() -> TestResult {
     let dir = tempdir()?;
     let file = write_settings(dir.path(), 1)?;
-    fs::write(dir.path().join("metrics.pass"), MARKER)?;
-    fs::set_permissions(dir.path().join("metrics.pass"), fs::Permissions::from_mode(LOOSE_MODE))?;
-    let refusal = settings_loader(file)().err().ok_or("loaded")?;
-    let mut texts = vec![refusal.to_string(), format!("{refusal:?}")];
-    let mut source = std::error::Error::source(&refusal);
-    texts.extend(std::iter::from_fn(|| {
-        source.map(|error| {
-            source = error.source();
-            format!("{error} {error:?}")
-        })
-    }));
-    assert!(texts.iter().all(|text| !text.contains(MARKER)), "{texts:?}");
+    let ca = dir.path().join("unterminated.pem");
+    fs::write(&ca, BEGIN_WITHOUT_END)?;
+    fs::write(&file, format!("{}ca_file: {}\n", settings_text(dir.path(), 1), ca.display()))?;
+    let refusal = settings_loader(file.clone())().err().ok_or("loaded")?;
+    let leaked = leaks_in_chain(&refusal, MARKER);
+    assert!(leaked.is_empty(), "{leaked:?}");
+    fs::write(dir.path().join("metrics.pass"), [MARKER.as_bytes(), &NOT_UTF8].concat())?;
+    fs::set_permissions(dir.path().join("metrics.pass"), fs::Permissions::from_mode(OWNER_ONLY))?;
+    fs::write(&file, settings_text(dir.path(), 1))?;
+    let loose = settings_loader(file)().err().ok_or("loaded")?;
+    let loose_leaked = leaks_in_chain(&loose, MARKER);
+    assert!(loose_leaked.is_empty(), "{loose_leaked:?}");
     Ok(())
 }
 
@@ -926,5 +930,24 @@ async fn a_secret_written_after_the_settings_is_denied_until_the_next_reload() -
     private_file(&late, SECOND_PASSWORD)?;
     assert!(matches!(reload(&fixed.runtime.settings), ReloadOutcome::Applied { .. }));
     assert_eq!(current_config(&fixed.runtime.settings).password_file, late);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_non_finite_kinds_are_pinned_in_the_document_from_the_one_enum() -> TestResult {
+    let served = site("metrics", 1, true)?;
+    let token = login(&served.router, READER).await?;
+    let document = body_json(call(&served.router, "GET", "/openapi.json", Some(&token), Body::empty()).await?).await?;
+    let kinds = document
+        .pointer("/components/schemas/SeriesNonFiniteKind/enum")
+        .and_then(|values| values.as_array())
+        .ok_or("no enum")?;
+    assert_eq!(kinds, &["positive_overflow", "negative_overflow", "undefined"]);
+    let wire: Vec<_> = [NonFiniteKind::PositiveOverflow, NonFiniteKind::NegativeOverflow, NonFiniteKind::Undefined]
+        .into_iter()
+        .map(|kind| serde_json::to_value(non_finite_kind(kind)))
+        .collect::<Result<_, _>>()?;
+    assert_eq!(wire, kinds.clone());
     Ok(())
 }

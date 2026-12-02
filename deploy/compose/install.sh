@@ -181,7 +181,7 @@ finalize_credentials() {
         echo "install: $ADMIN_WORK_FILE does not hold a finished credential set: see the README (recovery)" >&2
         return 1
     fi
-    rm -f "$STAGED_CREDENTIALS" && grep -v '^state: ' "$ADMIN_WORK_FILE" >"$STAGED_CREDENTIALS" && chmod 0600 "$STAGED_CREDENTIALS" \
+    rm -f "$STAGED_CREDENTIALS" && printf '%s\n' "$content" | grep -v '^state: ' >"$STAGED_CREDENTIALS" && chmod 0600 "$STAGED_CREDENTIALS" \
         && mv -f "$STAGED_CREDENTIALS" "$CREDENTIALS_FILE" || return 1
     rm -rf "$ADMIN_WORK_DIR"
 }

@@ -223,6 +223,13 @@ probe_and_programs_are_clean() {
     [[ "$ok" -eq 0 ]]
 }
 
+credentials_come_from_the_checked_read() {
+    local body
+    body="$(sed -n '/^finalize_credentials() {$/,/^}$/p' "$SCRIPT_UNDER_TEST")"
+    grep -qF "printf '%s\n' \"\$content\" | grep -v '^state: ' >\"\$STAGED_CREDENTIALS\"" <<<"$body" && [[ "$(grep -c 'cat "\$ADMIN_WORK_FILE"' <<<"$body")" -eq 1 ]] \
+        && ! grep -q 'grep.*ADMIN_WORK_FILE' <<<"$body"
+}
+
 hostile_environment() {
     /usr/bin/env POSIXLY_CORRECT=1 FUNCNEST=1 BASH_ENV=/hostile/env CURL_HOME=/hostile SHELLOPTS=xtrace PS4=hostile HTTPS_PROXY=http://127.0.0.1:9 \
         TMPDIR=/hostile DOCKER_HOST=tcp://127.0.0.1:9 SSL_CERT_FILE=/hostile COMPOSE_FILE=/hostile/compose.yaml "$@"
@@ -375,6 +382,7 @@ run_checks() {
     rm -rf "$work"
     setup
     expect "a failed credentials write fails the bootstrap step and leaves no install-done" fails_when_the_credentials_cannot_be_written
+    expect "the credentials file is written from the text that was checked, never from a second read of the work file" credentials_come_from_the_checked_read
     rm -rf "$work"
 }
 
@@ -412,7 +420,8 @@ run_mutants() {
         'pending_allowed@@an unfinished administrator@@!= "state: finished" ]; then@@!= "state: pending" ]; then'
         'unfinished_check_removed@@an unfinished administrator@@    if [ -e "$ADMIN_WORK_FILE" ] || [ -L "$ADMIN_WORK_FILE" ]; then@@    if false; then'
         'finished_reruns_container@@a finished work file left by a killed run@@if [ ! -f "$ADMIN_WORK_FILE" ]; then@@if true; then'
-        'state_line_kept@@the happy path@@grep -v '"'"'^state: '"'"' "$ADMIN_WORK_FILE"@@cat "$ADMIN_WORK_FILE"'
+        'state_line_kept@@the happy path@@grep -v '"'"'^state: '"'"' >"$STAGED_CREDENTIALS"@@cat >"$STAGED_CREDENTIALS"'
+        'credentials_reread@@the credentials file is written from the text that was checked@@printf '"'"'%s\n'"'"' "$content" | grep -v '"'"'^state: '"'"' >"$STAGED_CREDENTIALS"@@grep -v '"'"'^state: '"'"' "$ADMIN_WORK_FILE" >"$STAGED_CREDENTIALS"'
         'staged_copy_kept@@the happy path@@mv -f "$STAGED_CREDENTIALS" "$CREDENTIALS_FILE" || return 1@@cp "$STAGED_CREDENTIALS" "$CREDENTIALS_FILE" || return 1'
         'show_flag_ignored@@--show-credentials prints@@if [ "$show_credentials" -eq 1 ]; then@@if false; then'
         'stale_credentials_overwritten@@a stale credentials file@@if [ -e "$CREDENTIALS_FILE" ] || [ -L "$CREDENTIALS_FILE" ]; then@@if false; then'

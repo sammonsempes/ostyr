@@ -86,16 +86,15 @@ pub enum SeriesNonFiniteKind {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, ToSchema)]
 pub struct SeriesNonFinite {
     pub ts: u64,
-    #[schema(value_type = SeriesNonFiniteKind)]
-    pub kind: &'static str,
+    pub kind: SeriesNonFiniteKind,
 }
 
 
-pub fn non_finite_name(kind: NonFiniteKind) -> &'static str {
+pub fn non_finite_kind(kind: NonFiniteKind) -> SeriesNonFiniteKind {
     match kind {
-        NonFiniteKind::PositiveOverflow => "positive_overflow",
-        NonFiniteKind::NegativeOverflow => "negative_overflow",
-        NonFiniteKind::Undefined => "undefined",
+        NonFiniteKind::PositiveOverflow => SeriesNonFiniteKind::PositiveOverflow,
+        NonFiniteKind::NegativeOverflow => SeriesNonFiniteKind::NegativeOverflow,
+        NonFiniteKind::Undefined => SeriesNonFiniteKind::Undefined,
     }
 }
 
@@ -103,7 +102,7 @@ pub fn non_finite_name(kind: NonFiniteKind) -> &'static str {
 pub fn non_finite_view(bucket: NonFiniteBucket) -> SeriesNonFinite {
     SeriesNonFinite {
         ts: bucket.ts,
-        kind: non_finite_name(bucket.kind),
+        kind: non_finite_kind(bucket.kind),
     }
 }
 

@@ -133,7 +133,8 @@ call() {
         printf '%s' "$body" >"$WORK/body"
     fi
     STATUS="$(curl --silent --show-error --output "$WORK/response" --write-out '%{http_code}' --cacert "$CA_FILE" --max-time 30 --request "$method" \
-        --header "@$WORK/headers" --header 'Content-Type: application/json' --data-binary "@$WORK/body" "$BASE$path")"
+        --header "@$WORK/headers" --header 'Content-Type: application/json' --data-binary "@$WORK/body" "$BASE$path")" \
+        || fail "$method $path got no answer from zitadel"
     rm -f "$WORK/headers" "$WORK/body"
 }
 

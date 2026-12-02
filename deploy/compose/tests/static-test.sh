@@ -47,6 +47,14 @@ proof_wrong_attempt_is_fresh() {
         && grep -qF -- '--data-urlencode "csrf=$wrong_csrf"' "$PROOF_FILE" && ! grep -F 'wrong_password' "$PROOF_FILE" | grep -qF -e '"$jar"' -e '"csrf=$csrf"'
 }
 
+proof_asserts_leaks_and_policy() {
+    grep -qF -- "readonly EXPECTED_LOCKOUT='lockout 0/0'" "$PROOF_FILE" && grep -qF -- "readonly EXPECTED_COMPLEXITY='complexity 8 true true true true'" "$PROOF_FILE" \
+        && grep -qF -- '[ "$inspect_control" -gt 0 ] || {' "$PROOF_FILE" && grep -qF -- '[ "$passphrase_in_inspect" = 0 ] || {' "$PROOF_FILE" \
+        && grep -qF -- '[ "$secret_in_inspect" = 0 ] || {' "$PROOF_FILE" && grep -qF -- '[ "$log_files" -gt 0 ] || {' "$PROOF_FILE" \
+        && grep -qF -- '[ "$passphrase_in_logs" = 0 ] || {' "$PROOF_FILE" && grep -qF -- '[ "$secret_in_logs" = 0 ] || {' "$PROOF_FILE" \
+        && grep -qF -- 'grep -qxF "$EXPECTED_LOCKOUT" <<<"$policy" || {' "$PROOF_FILE" && grep -qF -- 'grep -qxF "$EXPECTED_COMPLEXITY" <<<"$policy" || {' "$PROOF_FILE"
+}
+
 proof_asserts_statuses() {
     grep -qF -- 'readonly EXPECTED_LOGIN_STATUS=303' "$PROOF_FILE" && grep -qF -- 'readonly EXPECTED_ALERTS_STATUS=200' "$PROOF_FILE" \
         && grep -qF -- 'readonly EXPECTED_WRONG_STATUS=401' "$PROOF_FILE" \
@@ -425,6 +433,47 @@ zitadeladmin_cuts_what_it_prints() {
     [[ "$(sh "$work/lib.sh" "short text")" == "short text" ]] || result=1
     [[ "$(sh "$work/lib.sh" $'a\nb\x1b[31m')" == 'a?b??31m' ]] || result=1
     grep -qF 'fail "$1 $2 answered $STATUS: $reply"' "$script" && grep -qxF "    printf 'error: %s\\n' \"\$(bounded \"\$1\")\" >&2" "$script" || result=1
+    rm -rf "$work"
+    return "$result"
+}
+
+zitadeladmin_checks_whole_values() {
+    local script="${STATIC_TEST_ZITADEL_ADMIN_FILE:-$CONFIG_DIR/zitadel-admin.sh}" work result=0 value
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/zitadel-admin-values.XXXXXX")"
+    sed -n '/^readonly ID_MAX_LENGTH=/p;/^readonly SECRET_LENGTH=/p;/^is_id() {$/,/^}$/p;/^is_totp_secret() {$/,/^}$/p' "$script" >"$work/lib.sh"
+    printf 'is_id "$1"\n' >"$work/id.sh"
+    printf 'is_totp_secret "$1"\n' >"$work/secret.sh"
+    cat "$work/lib.sh" >>"$work/id.sh.full" && cat "$work/id.sh" >>"$work/id.sh.full" && cat "$work/lib.sh" "$work/secret.sh" >"$work/secret.sh.full"
+    for value in 123 1 12345678901234567890123456789012; do
+        sh "$work/id.sh.full" "$value" || result=1
+    done
+    for value in '' $'123\n../x' $'../x\n123' '12a' '-1' '123456789012345678901234567890123' $'123\n'; do
+        ! sh "$work/id.sh.full" "$value" || result=1
+    done
+    sh "$work/secret.sh.full" JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP || result=1
+    for value in '' $'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP\nx' $'JBSWY3DPEHPK3PXPJBSWY3DPEH\nPXP' jbswy3dpehpk3pxpjbswy3dpehpk3pxp JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PX1 JBSWY3DPEHPK3PXP; do
+        ! sh "$work/secret.sh.full" "$value" || result=1
+    done
+    rm -rf "$work"
+    [[ "$(grep -c '^    is_id "\$ORG_ID" || fail ' "$script")" -eq 1 && "$(grep -c '^    is_id "\$PROJECT_ID" || fail ' "$script")" -eq 1 ]] || result=1
+    [[ "$(grep -c '^    \[ -z "\$ADMIN_ID" \] || is_id "\$ADMIN_ID" || fail .zitadel returned a user id of an unexpected form.$' "$script")" -eq 1 ]] || result=1
+    [[ "$(grep -c '^    is_id "\$ADMIN_ID" || fail .zitadel returned a user id of an unexpected form.$' "$script")" -eq 1 ]] || result=1
+    [[ "$(grep -c '^    is_totp_secret "\$secret" || fail .zitadel returned a TOTP secret of an unexpected form.$' "$script")" -eq 1 ]] || result=1
+    ! grep -n -e 'grep -Eq "\$ID_PATTERN"' -e 'grep -Eq "\$SECRET_PATTERN"' "$script" || result=1
+    return "$result"
+}
+
+zitadeladmin_names_a_dead_connection() {
+    local script="${STATIC_TEST_ZITADEL_ADMIN_FILE:-$CONFIG_DIR/zitadel-admin.sh}" work result=0 output status=0
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/zitadel-admin-dead.XXXXXX")"
+    mkdir "$work/w"
+    {
+        printf 'set -eu\nreadonly WORK=%s/w\nreadonly CA_FILE=/nonexistent\nreadonly BASE=https://zitadel:8080\n' "$work"
+        sed -n '/^readonly MESSAGE_BYTES=/p;/^bounded() {$/,/^}$/p;/^fail() {$/,/^}$/p;/^call() {$/,/^}$/p' "$script"
+        printf 'curl() { return 7; }\nprintf x >"$WORK/token"\ncall GET /v2/probe\nprintf "reached\\n"\n'
+    } >"$work/lib.sh"
+    output="$(sh "$work/lib.sh" 2>&1)" || status=$?
+    [[ "$status" -eq 1 && "$output" == 'error: GET /v2/probe got no answer from zitadel' ]] || result=1
     rm -rf "$work"
     return "$result"
 }
@@ -1147,7 +1196,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -1245,6 +1294,7 @@ else
 fi
 expect "install-proof.sh sends the wrong passphrase in a fresh session with a fresh CSRF token" proof_wrong_attempt_is_fresh
 expect "install-proof.sh exits non-zero unless the good login, the alerts page and the wrong passphrase give the measured statuses" proof_asserts_statuses
+expect "install-proof.sh exits non-zero unless the inspect and log scans can see text, find neither secret, and the lockout and complexity policies are the expected ones" proof_asserts_leaks_and_policy
 expect "install-proof.sh never expands the passphrase, the TOTP secret or the code as an argument of an external command" proof_keeps_secrets_off_argv
 expect "init.sh bounds the JetStream file store" grep -qF 'max_file_store: $NATS_MAX_FILE_STORE' "$COMPOSE_DIR/init.sh"
 expect "the web address is pinned to that address" web_has 'ipv4_address: 172.29.63.10$'
@@ -1269,6 +1319,8 @@ expect "the zitadeladmin service is in the admin profile only, hardened, on zita
 expect "the zitadeladmin script keeps the passphrase, the TOTP secret and the bodies out of argv, writes pending before the user, the secret before the check and finished last" zitadeladmin_script_keeps_secrets_out_of_argv
 expect "the zitadeladmin script cuts a long or non-printable message with an omitted-byte count" zitadeladmin_cuts_what_it_prints
 expect "the zitadeladmin TOTP and token helpers are byte-identical to the zitadelinit ones" zitadeladmin_helpers_are_the_init_ones
+expect "the zitadeladmin ids and TOTP secret are tested as whole values (a second line is refused) at every call site" zitadeladmin_checks_whole_values
+expect "the zitadeladmin call names a request that got no answer" zitadeladmin_names_a_dead_connection
 expect "init.sh makes the zitadel certificate, masterkey, database password, database file and placeholders" zitadel_init_secrets_are_made
 expect "the zitadel PostgreSQL role has no privilege, a connection limit, its own database and one hba line on its own network" zitadel_postgres_role_is_least_privilege
 expect "pg_hba admits one role on one database" test "$(grep -c '^hostssl ostyr ostyr_service all scram-sha-256$' "$COMPOSE_DIR/config/pg_hba.conf")" -eq 1
