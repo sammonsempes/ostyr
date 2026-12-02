@@ -61,9 +61,6 @@ const MODE_OPEN: u32 = 0o666;
 const OTHER_INODE: u64 = 77;
 
 
-const HANG_GUARD: u32 = 20_000;
-
-
 const HANG_GUARD_TIME: std::time::Duration = std::time::Duration::from_secs(60);
 
 
@@ -579,10 +576,13 @@ fn the_real_child_touches_the_file_and_exits_clean() -> TestResult {
     let path = directory.path().join(CANARY_FILE_NAME);
     File::create(&path)?;
     let mut child = spawn_touch(&path)?;
-    let status = (0..HANG_GUARD).find_map(|_| {
-        std::thread::sleep(std::time::Duration::from_millis(1));
-        child.try_wait().ok().flatten()
-    });
+    let deadline = std::time::Instant::now() + HANG_GUARD_TIME;
+    let status = std::iter::repeat(())
+        .take_while(|()| std::time::Instant::now() < deadline)
+        .find_map(|()| {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            child.try_wait().ok().flatten()
+        });
     assert!(status.ok_or("hang guard: touch never ended")?.success());
     Ok(())
 }

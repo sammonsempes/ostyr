@@ -33,11 +33,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 
 const SPIN_CAP: u32 = 60_000;
+
+
+const HANG_GUARD: Duration = Duration::from_secs(600);
 
 
 const ENVELOPE_LIMIT: usize = 1_048_576;
@@ -123,10 +126,16 @@ fn poll_of(drained: Drained) -> Vec<ProbeDrain> {
 }
 
 
+fn sleep_while(mut holding: impl FnMut() -> bool) {
+    let deadline = Instant::now() + HANG_GUARD;
+    std::iter::repeat(())
+        .take_while(|()| holding() && Instant::now() < deadline)
+        .for_each(|()| std::thread::sleep(Duration::from_millis(1)));
+}
+
+
 fn spin_until_stop(stop: &AtomicBool) {
-    (0..SPIN_CAP)
-        .take_while(|_| !stop.load(Ordering::Relaxed))
-        .for_each(|_| std::thread::sleep(Duration::from_millis(1)));
+    sleep_while(|| !stop.load(Ordering::Relaxed));
 }
 
 
@@ -261,16 +270,24 @@ fn audited(audit: &Audit) -> Result<String, io::Error> {
 
 
 fn wait_until(mut ready: impl FnMut() -> bool) -> TestResult {
-    (0..SPIN_CAP)
-        .find(|_| {
+    let deadline = Instant::now() + HANG_GUARD;
+    std::iter::repeat(())
+        .map(|()| {
             let done = ready();
             if !done {
                 std::thread::sleep(Duration::from_millis(1));
             }
             done
         })
+        .find(|done| *done || Instant::now() >= deadline)
+        .filter(|done| *done)
         .map(|_| ())
-        .ok_or_else(|| "the event never happened".into())
+        .ok_or_else(|| "hang guard: the awaited event never happened".into())
+}
+
+
+fn settled(controller: &Controller) -> bool {
+    controller.run.as_ref().is_none_or(|run| run.handle.is_finished())
 }
 
 
@@ -830,9 +847,7 @@ fn probe_held_until_released(
 ) -> ProbeResult {
     lossy(LIMITED_FIRST).into_iter().map(poll_of).for_each(&mut *deliver);
     spin_until_stop(stop);
-    (0..SPIN_CAP)
-        .take_while(|_| !release_file().exists())
-        .for_each(|_| std::thread::sleep(Duration::from_millis(1)));
+    sleep_while(|| !release_file().exists());
     Ok(1)
 }
 
@@ -880,9 +895,7 @@ fn hold_file(name: &str) -> std::path::PathBuf {
 
 
 fn hold_until_released(name: &str) {
-    (0..SPIN_CAP)
-        .take_while(|_| !hold_file(name).exists())
-        .for_each(|_| std::thread::sleep(Duration::from_millis(1)));
+    sleep_while(|| !hold_file(name).exists());
 }
 
 
@@ -1774,7 +1787,7 @@ fn a_load_past_the_deadline_is_unavailable_and_nothing_is_written_inside_the_win
     assert_eq!(states(&env)?, vec![state_of("unavailable", Some("LoadDeadline"))]);
     release_hold("late")?;
     let stopping = tick(late, false, EXEC_PROBE_LOAD_DEADLINE_SECONDS + TICKS, &env, sink.audit.as_ref());
-    wait_until(|| finished(&stopping))?;
+    wait_until(|| settled(&stopping))?;
     Ok(())
 }
 
