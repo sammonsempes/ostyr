@@ -16,7 +16,7 @@ use core_api::idp_check::{
 };
 use core_api::model::{ApiState, OidcRuntime, Requirement, Rule};
 use core_api::state::{detached_pool, lock_auth};
-use core_api::zitadel_login::{CallLimits, ZitadelConfig, ZitadelError, ZitadelRuntime};
+use core_api::zitadel_login::{CallLimits, LoginMode, ZitadelConfig, ZitadelError, ZitadelRuntime};
 use core_auth::model::IdpBinding;
 use core_auth::random::os_random;
 use core_auth::rbac::builtin_catalog;
@@ -304,6 +304,8 @@ fn zitadel_config() -> ZitadelConfig {
         login_client_token_file: "/nonexistent".into(),
         decoy_user: "decoy".to_owned(),
         ca_file: None,
+        rp_id: None,
+        rp_origin: None,
     }
 }
 
@@ -330,6 +332,8 @@ fn runtime_with(zit: Option<&Arc<Zit>>, fingerprint: &str) -> Result<OidcRuntime
             delete_failures: AtomicU64::new(0),
             unknown_refusals: AtomicU64::new(0),
             fingerprint: fingerprint.to_owned(),
+            rp_origin: None,
+            mode: LoginMode::Password,
         }
     });
     Ok(OidcRuntime {

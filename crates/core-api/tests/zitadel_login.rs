@@ -7,9 +7,9 @@ mod types;
 use core_api::zitadel_login::{
     auth_request_id, bare_https_origin, check_config, classify, create_session, decoy_check, delete_counted, header_value, is_digits, is_error_id,
     is_tenant_name, is_visible_text, login_prefix, open_auth_request, read_callback, read_token, session_refusal, verified_since, zitadel_call,
-    zitadel_login, CallLimits, Credentials, Factor, Granted, ZitadelConfig, ZitadelError, ZitadelRuntime, AUTHORIZE_LIMITS, CALLBACK_LIMITS,
-    KNOWN_REFUSAL_IDS, LOGIN_SESSION_LIFETIME_SECONDS, MACHINE_USER_ID, NO_PASSWORD_ID, PASSWORD_WRONG_ID, SECOND_FACTOR_IDS, SESSION_CREATE_LIMITS,
-    SESSION_DELETE_LIMITS, SESSION_LIFETIME_SECONDS, SESSION_READ_LIMITS, USER_INACTIVE_ID,
+    zitadel_login, CallLimits, Credentials, Factor, Granted, LoginMode, ZitadelConfig, ZitadelError, ZitadelRuntime, AUTHORIZE_LIMITS,
+    CALLBACK_LIMITS, KNOWN_REFUSAL_IDS, LOGIN_SESSION_LIFETIME_SECONDS, MACHINE_USER_ID, NO_PASSWORD_ID, PASSWORD_WRONG_ID, SECOND_FACTOR_IDS,
+    SESSION_CREATE_LIMITS, SESSION_DELETE_LIMITS, SESSION_LIFETIME_SECONDS, SESSION_READ_LIMITS, USER_INACTIVE_ID,
 };
 use core_auth::error::OidcDenial;
 use core_auth::oidc::{parse_oidc_config, KeyRefreshGate, OidcConfig, OidcContext};
@@ -329,6 +329,8 @@ fn zitadel_config() -> ZitadelConfig {
         login_client_token_file: "/nonexistent".into(),
         decoy_user: "decoy".to_owned(),
         ca_file: None,
+        rp_id: None,
+        rp_origin: None,
     }
 }
 
@@ -344,6 +346,8 @@ fn runtime_with(standin: &Arc<Standin>, token: fn() -> Result<SecretString, Zita
         delete_failures: Default::default(),
         unknown_refusals: Default::default(),
         fingerprint: "test".to_owned(),
+        rp_origin: None,
+        mode: LoginMode::Password,
     }
 }
 

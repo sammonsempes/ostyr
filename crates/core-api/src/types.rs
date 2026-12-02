@@ -75,6 +75,10 @@ pub type IdpFlights = Mutex<BTreeMap<String, Flight>>;
 pub type Flight = tokio::sync::watch::Receiver<Option<crate::idp_check::IdpVerdict>>;
 
 
+/// The passkey ceremonies in flight through Zitadel, by challenge id.
+pub type Ceremonies = Mutex<BTreeMap<String, crate::model::Ceremony>>;
+
+
 pub type SharedLimits = Arc<ArcSwap<Limits>>;
 
 

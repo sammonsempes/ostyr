@@ -29,8 +29,8 @@ use core_api::zitadel_flow::{
     uniform_denial, valid_domain, valid_username, FlowRequest, LOGIN_ENTRIES_NEEDED, ZITADEL_LOGINS_PER_SOURCE,
 };
 use core_api::zitadel_login::{
-    CallLimits, ZitadelConfig, ZitadelError, ZitadelRuntime, MACHINE_USER_ID, NO_PASSWORD_ID, PASSWORD_WRONG_ID, REFUSED_CODE, SECOND_FACTOR_IDS,
-    USER_INACTIVE_ID, USER_UNKNOWN_ID,
+    CallLimits, LoginMode, ZitadelConfig, ZitadelError, ZitadelRuntime, MACHINE_USER_ID, NO_PASSWORD_ID, PASSWORD_WRONG_ID, REFUSED_CODE,
+    SECOND_FACTOR_IDS, USER_INACTIVE_ID, USER_UNKNOWN_ID,
 };
 use core_audit::log::{new_log, sync_file};
 use core_audit::model::GENESIS_HASH;
@@ -440,6 +440,8 @@ fn zitadel_config() -> ZitadelConfig {
         login_client_token_file: "/nonexistent".into(),
         decoy_user: "decoy".to_owned(),
         ca_file: None,
+        rp_id: None,
+        rp_origin: None,
     }
 }
 
@@ -455,6 +457,8 @@ fn runtime_for(zit: &Arc<Zit>) -> Result<OidcRuntime, TestError> {
         delete_failures: AtomicU64::new(0),
         unknown_refusals: AtomicU64::new(0),
         fingerprint: "zitadel".to_owned(),
+        rp_origin: None,
+        mode: LoginMode::Password,
     };
     Ok(OidcRuntime {
         zitadel: Some(zitadel),
@@ -842,11 +846,9 @@ async fn the_local_login_routes_answer_401_on_this_path() -> TestResult {
     let zit = new_zit();
     let fx = zitadel_fixture(&zit)?;
     let before = call_count(&zit);
-    for (method, path) in [
-        ("POST", "/auth/passkey/start"),
-        ("POST", "/auth/passkey/finish"),
-        ("GET", "/auth/oidc/start"),
-    ] {
+    let start = send_from(&fx.router, client(1), request("POST", "/auth/passkey/start", None, Body::from("{}"))?).await?;
+    assert_eq!(start.status(), StatusCode::SERVICE_UNAVAILABLE);
+    for (method, path) in [("POST", "/auth/passkey/finish"), ("GET", "/auth/oidc/start")] {
         let response = send_from(&fx.router, client(1), request(method, path, None, Body::from("{}"))?).await?;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
     }
@@ -928,6 +930,8 @@ async fn the_pure_helpers_decide_as_documented() -> TestResult {
         delete_failures: AtomicU64::new(0),
         unknown_refusals: AtomicU64::new(0),
         fingerprint: String::new(),
+        rp_origin: None,
+        mode: LoginMode::Password,
     };
     assert_eq!(login_name(&bare, "alice"), "alice");
     assert_eq!(classify_error(ZitadelError::Refused), ("refused", false));

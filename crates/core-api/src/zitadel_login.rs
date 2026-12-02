@@ -3,7 +3,7 @@
 use crate::error::StartupError;
 use crate::idp_check::IDP_CHECK_DEADLINE_SECONDS;
 use crate::oidc::provider_agent;
-use crate::passkey::forbidden_line;
+use crate::passkey::{forbidden_line, valid_origin, valid_rp_id};
 use crate::server::{public_refusal, read_private, read_public};
 use crate::types::{TokenFn, ZitadelHttpFn};
 use crate::zitadel_flow::{valid_domain, valid_username};
@@ -85,6 +85,10 @@ pub const ERROR_ID_PART_MAX: usize = 16;
 
 
 pub const REQUIRED_AMR: [&str; 2] = ["pwd", "otp"];
+
+
+/// The only `amr` of a passkey deployment: Zitadel's ID token after a passkey login has `["user", "mfa"]`, and the check demands every listed method.
+pub const PASSKEY_AMR: [&str; 1] = ["mfa"];
 
 
 pub const SECRET_TEXT_MAX: usize = 4_096;
@@ -189,6 +193,10 @@ pub enum ZitadelError {
     Start(OidcDenial),
     #[error("the identity provider request could not be built")]
     Internal,
+    #[error("the identity provider has no usable passkey user of that name")]
+    NoUsableUser,
+    #[error("the passkey assertion was refused")]
+    AssertionRefused,
 }
 
 
@@ -204,6 +212,18 @@ pub struct ZitadelConfig {
     pub decoy_user: String,
     pub login_client_token_file: PathBuf,
     pub ca_file: Option<PathBuf>,
+    #[serde(default)]
+    pub rp_id: Option<String>,
+    #[serde(default)]
+    pub rp_origin: Option<String>,
+}
+
+
+/// What the one `oidc.mfa_amr` of the deployment says about the first factor: a password with a TOTP code, or a passkey alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginMode {
+    Password,
+    Passkey,
 }
 
 
@@ -217,6 +237,8 @@ pub struct ZitadelRuntime {
     pub delete_failures: AtomicU64,
     pub unknown_refusals: AtomicU64,
     pub fingerprint: String,
+    pub rp_origin: Option<String>,
+    pub mode: LoginMode,
 }
 
 
@@ -277,6 +299,16 @@ pub struct Factors {
     pub user: Option<Factor>,
     pub password: Option<Factor>,
     pub totp: Option<Factor>,
+    #[serde(rename = "webAuthN")]
+    pub web_authn: Option<WebAuthnFactor>,
+}
+
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebAuthnFactor {
+    pub verified_at: Option<String>,
+    pub user_verified: Option<bool>,
 }
 
 
@@ -342,14 +374,16 @@ pub fn login_prefix(text: &str) -> Option<String> {
 }
 
 
-/// The `oidc` file the Zitadel path runs under: its organisation is the tenant's, and the ID token must prove both factors.
-pub fn check_oidc_policy(config: &ZitadelConfig, oidc: &OidcConfig) -> Result<(), &'static str> {
+/// The `oidc` file the Zitadel path runs under: its organisation is the tenant's, and `mfa_amr` is `pwd` and `otp` (password mode) or exactly `[mfa]` (passkey mode).
+pub fn check_oidc_policy(config: &ZitadelConfig, oidc: &OidcConfig) -> Result<LoginMode, &'static str> {
     if oidc.organisation_id.as_deref() != Some(config.organisation_id.as_str()) {
         Err("the oidc file must set organisation_id to the zitadel_login organisation_id")
-    } else if REQUIRED_AMR.iter().any(|method| !oidc.mfa_amr.iter().any(|listed| listed == method)) {
-        Err("the oidc file mfa_amr must list pwd and otp")
+    } else if oidc.mfa_amr == PASSKEY_AMR {
+        Ok(LoginMode::Passkey)
+    } else if REQUIRED_AMR.iter().all(|method| oidc.mfa_amr.iter().any(|listed| listed == method)) {
+        Ok(LoginMode::Password)
     } else {
-        Ok(())
+        Err("the oidc file mfa_amr must list pwd and otp, or be exactly [mfa]")
     }
 }
 
@@ -371,6 +405,23 @@ pub fn check_config(config: &ZitadelConfig, issuer: &str) -> Result<(String, Str
         Err("decoy_user is not a valid user name")
     } else {
         Ok((origin, prefix))
+    }
+}
+
+
+/// The relying party pair of a passkey login: both or neither, and the origin as a browser serialises it (computed once, never the raw text).
+pub fn check_passkey_party(config: &ZitadelConfig) -> Result<Option<String>, &'static str> {
+    match (config.rp_id.as_deref(), config.rp_origin.as_deref()) {
+        (None, None) => Ok(None),
+        (Some(rp_id), Some(rp_origin)) => {
+            let url = Url::parse(rp_origin).map_err(|_| "rp_origin is not a URL")?;
+            if valid_rp_id(rp_id) && valid_origin(&url, rp_id) {
+                Ok(Some(url.origin().ascii_serialization()))
+            } else {
+                Err("rp_id or rp_origin is not an https relying party")
+            }
+        }
+        _ => Err("rp_id and rp_origin must be set together"),
     }
 }
 
@@ -447,7 +498,11 @@ pub fn load_zitadel(path: &Path, oidc: &OidcConfig) -> Result<ZitadelRuntime, St
     let text = String::from_utf8_lossy(&bytes);
     let config: ZitadelConfig = parse_document(&text, &path.display().to_string())?;
     let (origin, login_prefix) = check_config(&config, &oidc.issuer).map_err(zitadel_file_error)?;
-    check_oidc_policy(&config, oidc).map_err(zitadel_file_error)?;
+    let mode = check_oidc_policy(&config, oidc).map_err(zitadel_file_error)?;
+    let rp_origin = check_passkey_party(&config).map_err(zitadel_file_error)?;
+    if mode == LoginMode::Password || rp_origin.is_none() {
+        tracing::warn!("zitadel passkey login routes are unavailable: they need mfa_amr [mfa], rp_id and rp_origin");
+    }
     let ca_pem = config.ca_file.as_deref().map(read_public).transpose()?;
     let agent = provider_agent(ca_pem.as_deref())?;
     let token_file = config.login_client_token_file.clone();
@@ -461,6 +516,8 @@ pub fn load_zitadel(path: &Path, oidc: &OidcConfig) -> Result<ZitadelRuntime, St
         delete_failures: AtomicU64::new(0),
         unknown_refusals: AtomicU64::new(0),
         fingerprint,
+        rp_origin,
+        mode,
     })
 }
 
@@ -486,8 +543,8 @@ pub fn is_error_id(text: &str) -> bool {
 
 
 /// A decoyed refusal with an id outside the known list is counted and warned at powers of two: an upgrade that renames an id shows up here.
-pub fn note_unknown_refusal(runtime: &ZitadelRuntime, ids: &[String]) {
-    if !ids.iter().any(|id| KNOWN_REFUSAL_IDS.contains(&id.as_str())) {
+pub fn note_unknown_refusal(runtime: &ZitadelRuntime, ids: &[String], known: &[&str]) {
+    if !ids.iter().any(|id| known.contains(&id.as_str())) {
         let count = runtime.unknown_refusals.fetch_add(1, Ordering::Relaxed).saturating_add(1);
         let shown = ids.iter().find(|id| is_error_id(id)).map_or("unrecognised", String::as_str);
         if count.is_power_of_two() {
@@ -519,7 +576,7 @@ pub fn session_refusal(runtime: &ZitadelRuntime, reply: &HttpResponse) -> Zitade
     } else if bad_request && SECOND_FACTOR_IDS.iter().any(|wanted| has(wanted)) {
         ZitadelError::SecondFactorWrong
     } else {
-        note_unknown_refusal(runtime, &ids);
+        note_unknown_refusal(runtime, &ids, &KNOWN_REFUSAL_IDS);
         ZitadelError::UnknownUser
     }
 }
