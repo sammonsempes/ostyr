@@ -412,7 +412,7 @@ fn a_target_is_never_read_again_by_path_after_it_is_judged() -> TestResult {
         service: None,
     };
     let _drive = Drive;
-    std::fs::create_dir_all(race_root("A"))?;
+    let _trusted_root = create_protected_directory(&race_root("A"))?;
     create_protected_directory(&race_root("A").join("prog"))?;
     std::fs::create_dir_all(race_root("B").join("prog"))?;
     let untrusted = race_root("B").join("prog").join("fake-agent.exe");
