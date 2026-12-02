@@ -24,6 +24,7 @@ mod sensor;
 mod settings;
 mod shell;
 mod spool;
+mod stop;
 mod support;
 mod trusted;
 mod types;

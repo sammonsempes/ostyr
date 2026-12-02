@@ -1,7 +1,7 @@
 use crate::support::{append, lines, scoped_logging, setup, EXEC, LEN_TWO, LINE_LIMIT, RELOADED_MILLIS, THREE, TWO};
 use crate::types::TestResult;
 use agent_channel::types::{PauseFn, PauseFuture};
-use agent_linux::app::{run_linux, run_linux_with, source_paths};
+use agent_linux::app::{end_totals, run_linux, run_linux_with, source_paths};
 use agent_linux::cursor::write_cursor;
 use agent_linux::error::{SensorError, SourceError};
 use agent_linux::exec_probe::{EXEC_PROBE_JOIN_POLL_MILLIS, THREAD_NAME};
@@ -420,5 +420,86 @@ async fn a_terminate_request_joins_the_probe_and_ends_the_agent_cleanly() -> Tes
     assert_eq!(audit.matches("exec_probe.load").count(), 1, "{audit}");
     assert_eq!(audit.matches("exec_probe.unload").count(), 1, "{audit}");
     assert!(audit.contains("unloaded"), "{audit}");
+    Ok(())
+}
+
+
+#[test]
+fn an_authorised_stop_ends_with_its_marker_even_when_the_wind_down_failed() -> TestResult {
+    let _logging = scoped_logging();
+    let failed = || Err(SourceError::Settings("wind-down failed".to_owned()));
+    let ended = end_totals(true, failed())?;
+    assert!(ended.authorised_end);
+    assert_eq!(
+        Totals {
+            authorised_end: false,
+            ..ended
+        },
+        Totals::default()
+    );
+    let clean = end_totals(
+        true,
+        Ok(Totals {
+            polls: THREE,
+            ..Totals::default()
+        }),
+    )?;
+    assert!(clean.authorised_end);
+    assert_eq!(clean.polls, 0);
+    assert!(end_totals(false, failed()).is_err());
+    let plain = end_totals(
+        false,
+        Ok(Totals {
+            polls: THREE,
+            ..Totals::default()
+        }),
+    )?;
+    assert!(!plain.authorised_end);
+    assert_eq!(plain.polls, THREE);
+    Ok(())
+}
+
+
+const MARKER_MODE: u32 = 0o600;
+
+
+fn plant_marker(dir: &std::path::Path, text: &str) -> TestResult {
+    let marker = dir.join("stop-authorised");
+    fs::write(&marker, text)?;
+    fs::set_permissions(&marker, fs::Permissions::from_mode(MARKER_MODE))?;
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_valid_stop_marker_is_consumed_at_start_and_spooled_resumed() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    plant_marker(dir.path(), "7 0\n")?;
+    run_linux(&config, 1, &|_| Box::pin(async {}), no_systemctl).await?;
+    let spooled = fs::read_to_string(dir.path().join("spool"))?;
+    assert!(spooled.contains("agent.tamper") && spooled.contains("\"resumed\""), "{spooled}");
+    assert!(!spooled.contains("marker_invalid"), "{spooled}");
+    assert!(!dir.path().join("stop-authorised").exists());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_invalid_stop_marker_is_set_aside_at_start_and_spooled_marker_invalid() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    plant_marker(dir.path(), "not a marker\n")?;
+    run_linux(&config, 1, &|_| Box::pin(async {}), no_systemctl).await?;
+    let spooled = fs::read_to_string(dir.path().join("spool"))?;
+    assert!(spooled.contains("marker_invalid"), "{spooled}");
+    assert!(!dir.path().join("stop-authorised").exists());
+    let aside = fs::read_dir(dir.path())?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("stop-authorised.corrupt-"))
+        .count();
+    assert_eq!(aside, 1);
     Ok(())
 }
