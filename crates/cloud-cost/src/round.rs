@@ -4,7 +4,7 @@ use crate::alerting::{alert_batches, budget_alerts};
 use crate::evaluate::evaluate_budgets;
 use crate::fetch::fetch_new;
 use crate::fetch_model::{FetchEnv, FetchReport};
-use crate::model::{Limits, MonthKey};
+use crate::model::{CostTable, Limits, MonthKey};
 use crate::month::{month_table, plan_months, unevaluated_line, FIRST_DAY, MAX_MONTHS_PER_ROUND};
 use crate::outcome::{alerts_wording, store_error_outcome, Outcome};
 use crate::read::{printable, DailyQuery};
@@ -204,6 +204,8 @@ pub fn run_dated_round(world: &World<'_>, live: &LiveConfig, scope: &TenantScope
     let load = |_tenant: &str, export: &Export| {
         let started = Instant::now();
         let outcome = (world.load)(&live.load, export, now_ms, &|| started.elapsed());
+        let tags = export_tags_line(&export.table);
+        info!("{tags}");
         if outcome.as_ref().is_ok_and(|done| done.failure.is_none()) {
             covered.borrow_mut().extend(covered_days(&export.table));
         }
@@ -246,6 +248,12 @@ pub fn run_round(world: &World<'_>, live: &LiveConfig, scope: &TenantScope, now_
             }
         }
     }
+}
+
+
+/// The tag counts of one export on one line: tags refused alone and valid tags past the per-row cap (counts only, never a tag text).
+pub fn export_tags_line(table: &CostTable) -> String {
+    format!("export_tags: tags_refused {} tags_over_cap {}", table.tags_refused, table.tags_over_cap)
 }
 
 

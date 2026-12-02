@@ -52,6 +52,9 @@ const FIELD_CAP: usize = 24;
 const TAG_CAP: usize = 2;
 
 
+const EXTRA_TAGS: usize = 5;
+
+
 const ROW_COUNT: u64 = 5;
 
 
@@ -301,8 +304,29 @@ fn tag_pairs_per_row_are_capped_at_exactly_the_limit() -> Result<(), Box<dyn Err
         row("1", "acct1", &at("2026-11-01"), "Compute", r#"{"a":"1","b":"2","c":"3"}"#),
     ];
     let table = read(&rows, &limits)?;
+    assert_eq!(table.accepted, TWO_ROWS);
+    assert_eq!(table.tags_over_cap, 1);
+    assert!(table.skipped.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_row_over_the_tag_cap_keeps_its_cost_and_its_first_tags() -> Result<(), Box<dyn Error>> {
+    let limits = Limits::default();
+    let pairs: Vec<String> = (0..limits.max_tags_per_row + EXTRA_TAGS)
+        .map(|number| format!("\"t{number:03}\":\"v\""))
+        .collect();
+    let tags = format!("{{{}}}", pairs.join(","));
+    let rows = vec![row("7", "acct1", &at("2026-11-01"), "Compute", &tags)];
+    let table = read(&rows, &limits)?;
+    let first_dropped = format!("t{:03}", limits.max_tags_per_row);
     assert_eq!(table.accepted, 1);
-    assert_eq!(skipped(&table, SkipReason::BadTags), 1);
+    assert!(table.skipped.is_empty());
+    assert_eq!(table.tags_over_cap, EXTRA_TAGS as u64);
+    assert_eq!(table.day_totals.get(&day(1)?), Some(&dec("7")?));
+    assert_eq!(table.by_tag.len(), limits.max_tags_per_row);
+    assert!(table.by_tag.keys().all(|(_day, name, _value)| *name < first_dropped));
     Ok(())
 }
 

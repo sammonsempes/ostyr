@@ -13,10 +13,10 @@ use alerts::error::StoreError;
 use cloud_cost::alerting::StoredAlerts;
 use cloud_cost::budget::load_budgets;
 use cloud_cost::fetch_error::{FetchError, LedgerFailure};
-use cloud_cost::fetch_model::{FetchReport, FetchSettings, FetchSource, DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_MAX_OBJECTS};
+use cloud_cost::fetch_model::{FetchReport, FetchSettings, FetchSource, HttpRequest, HttpResponse, DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_MAX_OBJECTS};
 use cloud_cost::ledger::{INSERT_OBJECT, SELECT_OBJECT, SYNC_SEEN};
 use cloud_cost::load::{BatchFailure, LoadError, LoadOutcome};
-use cloud_cost::model::MonthKey;
+use cloud_cost::model::{Limits, MonthKey};
 use cloud_cost::month::{plan_months, MAX_MONTHS_PER_ROUND};
 use cloud_cost::read::{DailyCost, DailyQuery, Dimension, ReadError};
 use cloud_cost::round::{
@@ -26,6 +26,7 @@ use cloud_cost::round::{
 use cloud_cost::service::{LiveConfig, ServiceSettings};
 use cloud_cost::settings::CostLoadConfig;
 use cloud_cost::source::Export;
+use cloud_cost::types::HttpFn;
 use core_pg::error::PgError;
 use core_pg::scope::tenant_scope;
 use logging::captured;
@@ -280,6 +281,11 @@ fn new_doubles() -> Doubles {
 
 
 fn round_with(live: &LiveConfig, doubles: &Doubles, now_ms: u64, retry: &[Date]) -> Result<RoundReport, Box<dyn Error>> {
+    round_over(live, doubles, now_ms, retry, &http)
+}
+
+
+fn round_over(live: &LiveConfig, doubles: &Doubles, now_ms: u64, retry: &[Date], export_http: &HttpFn<'_>) -> Result<RoundReport, Box<dyn Error>> {
     let scope = tenant_scope(TENANT)?;
     let exec = |sql: &str, params: &[String]| fake_ledger(&doubles.ledger, sql, params);
     let load = |_config: &CostLoadConfig, _export: &Export, _version: u64, elapsed: &dyn Fn() -> std::time::Duration| {
@@ -310,7 +316,7 @@ fn round_with(live: &LiveConfig, doubles: &Doubles, now_ms: u64, retry: &[Date])
     };
     let stop = || doubles.stop.get();
     let world = World {
-        http: &http,
+        http: export_http,
         exec: &exec,
         load: &load,
         read: &read,
@@ -738,5 +744,46 @@ fn every_fetch_count_is_on_the_round_line_and_every_gap_is_named() -> TestResult
     });
     assert!(text.contains("round done") && text.contains("round incomplete") && text.contains("budgets evaluated"));
     assert_eq!(text.matches("round incomplete").count(), 1);
+    Ok(())
+}
+
+
+const OVER_CAP_TAGS: usize = 5;
+
+
+const REFUSED_IN_REPORT: usize = 2;
+
+
+fn tag_object_body(extra_valid: usize) -> String {
+    let cap = Limits::default().max_tags_per_row;
+    let valid: Vec<String> = (0..cap + extra_valid).map(|number| format!("\"t{number:03}\":\"v\"")).collect();
+    let refused = "\"bad\":\"v\\u200b\",\"k\\u0007\":\"v\"";
+    let tags = format!("{{{},{refused}}}", valid.join(",")).replace('"', "\"\"");
+    format!("{}\n60,USD,acct,2026-01-05T10:00:00Z,compute,\"{tags}\"\n", s3::HEADER)
+}
+
+
+#[test]
+fn the_round_report_names_refused_and_over_cap_tags_per_export() -> TestResult {
+    logging::anchor();
+    let dir = tempdir()?;
+    let configured = live_config(&dir, vec![bucket_source()], BUDGET)?;
+    let doubles = new_doubles();
+    let body = tag_object_body(OVER_CAP_TAGS);
+    let serve = |request: &HttpRequest| {
+        if request.url.contains("jan.csv") {
+            Ok(HttpResponse {
+                status: s3::STATUS_OK,
+                body: body.clone().into_bytes(),
+            })
+        } else {
+            http(request)
+        }
+    };
+    let (report_run, text) = captured(|| round_over(&configured, &doubles, NOW_MS, &[], &serve));
+    let report = report_run?;
+    assert_eq!(report.fetch.loaded, 1);
+    assert!(text.contains(&format!("export_tags: tags_refused {REFUSED_IN_REPORT} tags_over_cap {OVER_CAP_TAGS}")));
+    assert!(!text.contains("t000"));
     Ok(())
 }

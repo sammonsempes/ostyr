@@ -92,6 +92,7 @@ pub struct CostTable {
     pub seen_days: Option<DayRange>,
     pub days_out_of_range: u64,
     pub tags_refused: u64,
+    pub tags_over_cap: u64,
     pub other: OtherBucket,
     pub tag_other: OtherBucket,
     pub skipped: SkipCounts,
@@ -119,6 +120,16 @@ pub struct Row {
     pub amount: Decimal,
     pub tags: Vec<(String, String)>,
     pub tags_refused: u64,
+    pub tags_over_cap: u64,
+}
+
+
+/// The tags of one row: kept, refused alone, and valid but past `max_tags_per_row`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TagsParsed {
+    pub kept: Vec<(String, String)>,
+    pub refused: u64,
+    pub over_cap: u64,
 }
 
 

@@ -50,6 +50,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     writeln!(out, "other rows {} cost {}", table.other.count, table.other.cost)?;
     writeln!(out, "other tag pairs {} cost {}", table.tag_other.count, table.tag_other.cost)?;
     writeln!(out, "tag_refused {}", table.tags_refused)?;
+    writeln!(out, "tag_over_cap {}", table.tags_over_cap)?;
     table
         .skipped
         .iter()

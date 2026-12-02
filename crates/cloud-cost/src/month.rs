@@ -201,6 +201,7 @@ pub fn rebuild_table(scope: &TenantScope, totals: &[DailyCost], services: &[Dail
         seen_days: None,
         days_out_of_range: 0,
         tags_refused: 0,
+        tags_over_cap: 0,
         other: empty_bucket(),
         tag_other: empty_bucket(),
         skipped: BTreeMap::new(),

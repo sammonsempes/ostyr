@@ -1,8 +1,8 @@
 use crate::error::CostError;
 use crate::load::MAX_TOTAL_ACCOUNTS;
 use crate::model::{
-    Columns, CostTable, Limits, OtherBucket, Row, SkipReason, State, DIMENSION_ACCOUNT_SERVICE, DIMENSION_OTHER, DIMENSION_TAG, DIMENSION_TAG_OTHER,
-    DIMENSION_TOTAL,
+    Columns, CostTable, Limits, OtherBucket, Row, SkipReason, State, TagsParsed, DIMENSION_ACCOUNT_SERVICE, DIMENSION_OTHER, DIMENSION_TAG,
+    DIMENSION_TAG_OTHER, DIMENSION_TOTAL,
 };
 use crate::types::{DayRange, SkipCounts, StoredKey};
 use core_pg::scope::{tenant_scope, TenantScope};
@@ -110,20 +110,19 @@ pub fn parse_day(text: &str) -> Result<time::Date, SkipReason> {
 }
 
 
-pub fn parse_tags(text: &str, limits: &Limits) -> Result<(Vec<(String, String)>, u64), SkipReason> {
+/// The tags of a row, the refused ones and the valid ones past the cap, in key order; the field is already under `max_field_bytes`.
+pub fn parse_tags(text: &str, limits: &Limits) -> Result<TagsParsed, SkipReason> {
     let parsed = match text.trim().is_empty() {
         true => Ok(BTreeMap::new()),
         false => serde_json::from_str::<BTreeMap<String, String>>(text),
     };
     let pairs = parsed.map_err(|_| SkipReason::BadTags)?;
-    if pairs.len() <= limits.max_tags_per_row {
-        let total = pairs.len();
-        let kept: Vec<(String, String)> = pairs.into_iter().filter(|(key, value)| is_label(key) && !has_forbidden(value)).collect();
-        let refused = (total - kept.len()) as u64;
-        Ok((kept, refused))
-    } else {
-        Err(SkipReason::BadTags)
-    }
+    let total = pairs.len();
+    let valid: Vec<(String, String)> = pairs.into_iter().filter(|(key, value)| is_label(key) && !has_forbidden(value)).collect();
+    let refused = (total - valid.len()) as u64;
+    let over_cap = valid.len().saturating_sub(limits.max_tags_per_row) as u64;
+    let kept: Vec<(String, String)> = valid.into_iter().take(limits.max_tags_per_row).collect();
+    Ok(TagsParsed { kept, refused, over_cap })
 }
 
 
@@ -146,9 +145,9 @@ pub fn build_row(record: &StringRecord, columns: &Columns, limits: &Limits) -> R
         let amount = parse_amount(field(record, columns.amount)).ok_or(SkipReason::BadAmount)?;
         let day =
             parse_day(field(record, columns.start)).and_then(|parsed| in_date_range(parsed).then_some(parsed).ok_or(SkipReason::DayOutOfRange))?;
-        let (tags, tags_refused) = match columns.tags {
+        let parsed_tags = match columns.tags {
             Some(index) => parse_tags(field(record, index), limits)?,
-            None => (Vec::new(), 0),
+            None => TagsParsed::default(),
         };
         Ok(Row {
             day,
@@ -156,8 +155,9 @@ pub fn build_row(record: &StringRecord, columns: &Columns, limits: &Limits) -> R
             service: service.to_string(),
             currency: currency.to_string(),
             amount,
-            tags,
-            tags_refused,
+            tags: parsed_tags.kept,
+            tags_refused: parsed_tags.refused,
+            tags_over_cap: parsed_tags.over_cap,
         })
     } else {
         Err(SkipReason::Malformed)
@@ -242,10 +242,12 @@ pub fn post_row(state: &mut State, row: Row, limits: &Limits) -> Result<(), Cost
         amount,
         tags,
         tags_refused,
+        tags_over_cap,
         ..
     } = row;
     state.table.accepted += 1;
     state.table.tags_refused += tags_refused;
+    state.table.tags_over_cap += tags_over_cap;
     add_cost(state.table.day_totals.entry(day).or_insert(Decimal::ZERO), amount)?;
     let (within, label) = account_label(state, &account, limits);
     add_stored(
@@ -374,6 +376,7 @@ pub fn new_state(tenant: TenantScope) -> State {
             seen_days: None,
             days_out_of_range: 0,
             tags_refused: 0,
+            tags_over_cap: 0,
             other: OtherBucket {
                 cost: Decimal::ZERO,
                 count: 0,
