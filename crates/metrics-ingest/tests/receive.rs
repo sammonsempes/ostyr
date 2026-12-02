@@ -265,7 +265,7 @@ fn a_failure_after_a_stored_batch_is_200_with_the_unsent_rows_counted() -> TestR
     assert_eq!(exported.reply.status, STATUS_OK);
     let (rejected, message) = partial(&exported)?;
     assert_eq!(rejected, i64::from(SIX) - 1);
-    assert!(message.contains("not stored 5"), "{message}");
+    assert!(message.contains("not confirmed 5"), "{message}");
     assert!(!message.contains(MARKER));
     assert_eq!(
         (exported.counts.stored, exported.counts.rejected, exported.counts.unknown),

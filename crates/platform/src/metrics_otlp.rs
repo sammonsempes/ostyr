@@ -289,7 +289,7 @@ pub fn joined(result: Result<Reply, JoinError>) -> Response {
     request_body(content = Vec<u8>, content_type = "application/x-protobuf"),
     security(("bearer" = [])),
     responses(
-        (status = 200, description = "ExportMetricsServiceResponse, with a partial success count when points were not stored"),
+        (status = 200, description = "ExportMetricsServiceResponse, with a partial success count when points were not confirmed"),
         (status = 400, description = "Malformed or refused request"),
         (status = 401, description = "Unknown token or a sender removed meanwhile"),
         (status = 413, description = "Body over the limit"),

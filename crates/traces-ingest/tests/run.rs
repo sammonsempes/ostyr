@@ -13,7 +13,7 @@ use socket2::{Domain, Socket, Type};
 use std::fs;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use stub::serve;
 use tempfile::{tempdir, TempDir};
@@ -463,8 +463,8 @@ fn every_write_of_the_report_can_fail() -> TestResult {
 const LOWERED_SPANS: usize = 10;
 
 
-fn shared(rig: &Rig, budget: &SpanBudget, bytes: &[u8]) -> Result<RunReport, Box<dyn std::error::Error>> {
-    let settings = load_traces_settings(&rig.settings)?;
+fn shared(settings_file: &Path, budget: &SpanBudget, bytes: &[u8]) -> Result<RunReport, Box<dyn std::error::Error>> {
+    let settings = load_traces_settings(settings_file)?;
     let sampling = Sampling::default();
     let context = Context {
         sampling: &sampling,
@@ -485,7 +485,7 @@ fn stays_charged(status: &'static str) -> TestResult {
     let rig = rig()?;
     let budget = SpanBudget::default();
     let server = serve(rig.listener.try_clone()?, vec![status]);
-    let report = shared(&rig, &budget, &good())?;
+    let report = shared(&rig.settings, &budget, &good())?;
     joined(server)?;
     assert_eq!((report.unsent_rows, report.unknown_rows, report.give_back_expired), (SPANS, SPANS, 0));
     assert_eq!(used(&budget)?, SPANS as u64);
@@ -520,7 +520,7 @@ fn a_reset_after_the_whole_body_was_read_stays_charged() -> TestResult {
         let (mut stream, _) = listener.accept()?;
         stub::read_request(&mut stream)
     });
-    let report = shared(&rig, &budget, &good())?;
+    let report = shared(&rig.settings, &budget, &good())?;
     let received = server.join().map_err(|_| "server thread panicked")??;
     assert!(received.contains("INSERT"), "the body was received");
     assert_eq!(
@@ -539,21 +539,20 @@ fn a_refused_connection_is_given_back_and_a_retry_in_the_same_window_stores_ever
     let closed = Socket::new(Domain::IPV4, Type::STREAM, None)?;
     closed.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())?;
     let port = closed.local_addr()?.as_socket().ok_or("not an inet address")?.port();
-    let refused_settings = fs::read_to_string(&rig.settings)?.replace(&rig.listener.local_addr()?.port().to_string(), &port.to_string());
-    let refused_rig = Rig {
-        dir: tempdir()?,
-        listener: rig.listener.try_clone()?,
-        settings: rig.dir.path().join("refused.yaml"),
-    };
-    fs::write(&refused_rig.settings, refused_settings)?;
-    let first = shared(&refused_rig, &budget, &good())?;
+    let refused_settings = format!(
+        "url: http://127.0.0.1:{port}\nuser: ostyr\npassword_file: {}\ndatabase: ostyr\ntable: trace_spans\ntimeout_ms: {LONG_TIMEOUT_MS}\n",
+        rig.dir.path().join("password").display()
+    );
+    let refused_settings_file = rig.dir.path().join("refused.yaml");
+    fs::write(&refused_settings_file, refused_settings)?;
+    let first = shared(&refused_settings_file, &budget, &good())?;
     assert_eq!(
         (first.unsent_rows, first.unknown_rows, first.failure),
         (SPANS, 0, Some(InsertClass::Unavailable))
     );
     assert_eq!(used(&budget)?, 0);
     let server = serve(rig.listener.try_clone()?, vec![OK]);
-    let second = shared(&rig, &budget, &good())?;
+    let second = shared(&rig.settings, &budget, &good())?;
     joined(server)?;
     assert_eq!((second.batches_sent, second.unsent_rows, second.unknown_rows), (1, 0, 0));
     assert_eq!(used(&budget)?, SPANS as u64);
@@ -586,7 +585,7 @@ fn refused_rows_are_given_back() -> TestResult {
     let rig = rig()?;
     let budget = SpanBudget::default();
     let old = NOW - YEAR_SECONDS * NANOS_PER_SECOND;
-    let report = shared(&rig, &budget, &request(vec![span(1, old, TRACE_ID_BYTES)]))?;
+    let report = shared(&rig.settings, &budget, &request(vec![span(1, old, TRACE_ID_BYTES)]))?;
     assert_eq!(report.refused.get(&RefusedSpan::TimestampOutOfRange), Some(&1));
     assert_eq!(used(&budget)?, 0);
     Ok(())
@@ -736,7 +735,7 @@ fn a_timed_out_batch_stays_charged_and_is_named_in_the_report() -> TestResult {
     let rig = rig()?;
     let budget = SpanBudget::default();
     let server = serve(rig.listener.try_clone()?, vec![GATEWAY_TIMEOUT]);
-    let report = shared(&rig, &budget, &good())?;
+    let report = shared(&rig.settings, &budget, &good())?;
     joined(server)?;
     assert_eq!((report.unsent_rows, report.unknown_rows, report.give_back_expired), (SPANS, SPANS, 0));
     assert_eq!(used(&budget)?, SPANS as u64);
