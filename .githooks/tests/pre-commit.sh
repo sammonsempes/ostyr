@@ -104,8 +104,14 @@ printf '%s' "$CLEAN_ADD$GAP$CLEAN_PICK$GAP$CLEAN_EXTRA$GAP${CLEAN_EXTRA/extra/un
 try "uncovered branch" refused "4/6 cargo llvm-cov"
 grep -qE 'pre-commit: uncovered .*crates/demo/src/lib\.rs lines [0-9]' "$SCRATCH/out.txt" || { echo "FAIL: no uncovered line naming the demo file"; tail -n 20 "$SCRATCH/out.txt"; exit 1; }
 
+KEPT=$(sed -n 's/^pre-commit: coverage export kept at //p' "$SCRATCH/out.txt")
+[ -s "$KEPT" ] || { echo "FAIL: no kept export at the printed path '$KEPT'"; exit 1; }
+KEPT_BEFORE=$(ls "$(dirname "$KEPT")" | wc -l)
+
 printf '%s' "$CLEAN_ADD$GAP$CLEAN_PICK$GAP$CLEAN_EXTRA" >crates/demo/src/lib.rs
 try "clean commit" accepted
+[ "$(ls "$(dirname "$KEPT")" | wc -l)" = "$KEPT_BEFORE" ] || { echo "FAIL: a passing step 4 kept an export"; exit 1; }
+[ -s "$KEPT" ] || { echo "FAIL: kept export gone after the hook exited"; exit 1; }
 
 W="$R/wt"
 MAIN_HOOKS="$R/.githooks"

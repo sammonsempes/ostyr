@@ -198,12 +198,22 @@ report_uncovered() {
   fi
 }
 
+KEPT_EXPORTS_MAX=5
+
+keep_export() {
+  local kept_dir="$TARGET/gates/kept-$(printf %s "$ROOT" | cksum | cut -d' ' -f1)" stale
+  if [ -s "$EXPORT" ] && mkdir -p "$kept_dir" && cp "$EXPORT" "$kept_dir/coverage-$$.json"; then
+    echo "pre-commit: coverage export kept at $kept_dir/coverage-$$.json" >&2
+    while IFS= read -r stale; do rm -f "$kept_dir/$stale"; done < <(ls -t "$kept_dir" | tail -n "+$((KEPT_EXPORTS_MAX + 1))")
+  fi
+}
+
 covered_tests() {
   local status=0
   pick_scratch
   TMPDIR="$SCRATCH" low cargo +nightly llvm-cov --offline --branch "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" --fail-under-lines 100 --json --output-path "$EXPORT" || status=$?
   rm -rf "$SCRATCH"
-  if [ "$status" != 0 ]; then report_uncovered; fi
+  if [ "$status" != 0 ]; then report_uncovered; keep_export; fi
   return "$status"
 }
 
