@@ -4,6 +4,7 @@ use crate::kill::{attempt, kill_entry, KillEnv, KillNotes, KillTarget, INVALID_P
 use crate::model::{Endpoint, IsolationSettings, LinuxFile, StateDir};
 use crate::reboot::{reboot_entry, schedule, RebootEnv, RebootTarget};
 use crate::settings::invalid_isolation_settings;
+use crate::stop::{settle_stop, StopEnv};
 use crate::types::NftFn;
 use agent_channel::model::ExecuteRefusal;
 use agent_channel::types::ExecuteFn;
@@ -18,6 +19,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use time::OffsetDateTime;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
@@ -69,6 +71,9 @@ pub enum AdminKind {
         deadline: u64,
         issued_at: u64,
     },
+    Stop {
+        resume_after_seconds: u32,
+    },
 }
 
 
@@ -92,6 +97,7 @@ pub struct AdminEnv<'a> {
     pub restart: &'a Notify,
     pub kill: &'a KillEnv,
     pub reboot: &'a RebootEnv,
+    pub stop: &'a StopEnv,
 }
 
 
@@ -102,6 +108,7 @@ pub fn kind_name(kind: AdminKind) -> &'static str {
         AdminKind::Isolate => "isolate",
         AdminKind::Kill { .. } => "kill",
         AdminKind::Reboot { .. } => "reboot",
+        AdminKind::Stop { .. } => "stop",
     }
 }
 
@@ -134,6 +141,9 @@ pub fn order_of(command: &Command) -> Option<AdminOrder> {
             deadline: *deadline,
             issued_at: command.issued_at,
         }),
+        Action::Stop { resume_after_seconds } => Some(AdminKind::Stop {
+            resume_after_seconds: *resume_after_seconds,
+        }),
         _ => None,
     };
     kind.map(|accepted| AdminOrder {
@@ -148,16 +158,34 @@ pub fn admin_queue() -> (Sender<AdminOrder>, Receiver<AdminOrder>) {
 }
 
 
-/// The executor of the three actions: it only queues and returns at once; a full or closed queue is `Busy`, any other action `Invalid`.
-pub fn admin_execute_fn(queue: Sender<AdminOrder>) -> Box<ExecuteFn<'static>> {
-    Box::new(move |command| match order_of(&command) {
-        Some(order) => queue.try_send(order).map_err(|refused| {
-            let kind = kind_name(order.kind);
-            let sequence = order.sequence;
+/// Queues one order; once a Stop is queued (`latch`) every later order is `Busy`, and a Stop that does not fit gives the latch back.
+pub fn queue_order(queue: &Sender<AdminOrder>, latch: &AtomicBool, order: AdminOrder) -> Result<(), ExecuteRefusal> {
+    let kind = kind_name(order.kind);
+    let sequence = order.sequence;
+    let ends = matches!(order.kind, AdminKind::Stop { .. });
+    let latched = if ends {
+        latch.swap(true, Ordering::SeqCst)
+    } else {
+        latch.load(Ordering::SeqCst)
+    };
+    if latched {
+        tracing::warn!(kind, sequence, "admin command refused, a stop is queued, command lost");
+        Err(ExecuteRefusal::Busy)
+    } else {
+        queue.try_send(order).map_err(|refused| {
             let closed = matches!(refused, TrySendError::Closed(_));
             tracing::warn!(kind, sequence, closed, "admin command refused, command lost");
+            latch.store(false, Ordering::SeqCst);
             ExecuteRefusal::Busy
-        }),
+        })
+    }
+}
+
+
+/// The executor of the admin actions: it only queues and returns at once; a full or closed queue, or a queued Stop, is `Busy`, any other action `Invalid`.
+pub fn admin_execute_fn(queue: Sender<AdminOrder>, latch: Arc<AtomicBool>) -> Box<ExecuteFn<'static>> {
+    Box::new(move |command| match order_of(&command) {
+        Some(order) => queue_order(&queue, &latch, order),
         None => Err(ExecuteRefusal::Invalid),
     })
 }
@@ -204,7 +232,7 @@ pub fn isolation_env<'a>(env: &AdminEnv<'a>) -> IsolationEnv<'a> {
 /// Runs one order; the success text is the status line of the audit.
 pub async fn run_order(env: &AdminEnv<'_>, order: AdminOrder) -> Result<String, IsolationError> {
     match order.kind {
-        AdminKind::Kill { .. } | AdminKind::Reboot { .. } => Err(IsolationError::Usage),
+        AdminKind::Kill { .. } | AdminKind::Reboot { .. } | AdminKind::Stop { .. } => Err(IsolationError::Usage),
         AdminKind::Ping => Ok("pong".to_owned()),
         AdminKind::CollectStatus => {
             let (file, digest) = read_settings(env.settings_file)?;
@@ -333,6 +361,9 @@ pub async fn settle_order(env: &AdminEnv<'_>, order: AdminOrder) {
             )
             .await
         }
+        AdminKind::Stop { resume_after_seconds } => {
+            settle_stop(env.stop, env.state, env.tenant, env.audit, order.sequence, resume_after_seconds).await
+        }
         AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate => settle_admin(env, order).await,
     }
 }
@@ -394,4 +425,13 @@ pub async fn run_with_admin<Done, Failure>(
         ended
     };
     tokio::join!(guarded, admin).0
+}
+
+
+/// Ends when the process is told to terminate or the worker has settled an authorised Stop.
+pub async fn until_end(terminate: impl Future<Output = ()>, end_requested: &Notify) {
+    tokio::select! {
+        () = terminate => {}
+        () = end_requested.notified() => {}
+    }
 }

@@ -1,7 +1,7 @@
 //! The `ostyr-agent-linux` entry point: arguments, log subscriber, the agent until `SIGTERM`, the totals on stdout.
 use crate::app::run_linux;
 use crate::error::ServeError;
-use crate::model::{Totals, MAX_POLLS};
+use crate::model::{Totals, AUTHORISED_STOP_EXIT, MAX_POLLS};
 use crate::sensor::run_command;
 use agent_channel::types::PauseFuture;
 use std::io::{self, Write};
@@ -32,7 +32,7 @@ pub async fn run_main(args: &[String]) -> Result<Totals, ServeError> {
 }
 
 
-/// Writes the totals of a clean end to `out` and the one-line error of any other to `err`; a failed write is logged and fails the exit.
+/// Writes the totals of a clean end to `out` and the one-line error of any other to `err`; a failed write is logged and fails the exit, except after an authorised stop, which always exits `AUTHORISED_STOP_EXIT`.
 pub fn exit_code(result: Result<Totals, ServeError>, out: &mut impl Write, err: &mut impl Write) -> ExitCode {
     let written = match &result {
         Ok(totals) => writeln!(out, "{totals:?}"),
@@ -43,7 +43,12 @@ pub fn exit_code(result: Result<Totals, ServeError>, out: &mut impl Write, err: 
         .err()
         .inspect(|error| tracing::error!(%error, "final line not written"))
         .is_some();
-    ExitCode::from(u8::from(result.is_err() || write_failed))
+    let authorised = matches!(&result, Ok(totals) if totals.authorised_end);
+    ExitCode::from(if authorised {
+        AUTHORISED_STOP_EXIT
+    } else {
+        u8::from(result.is_err() || write_failed)
+    })
 }
 
 

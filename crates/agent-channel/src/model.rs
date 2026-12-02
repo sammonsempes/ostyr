@@ -162,6 +162,7 @@ pub struct Executors<'a> {
     pub isolate: Option<&'a ExecuteFn<'a>>,
     pub kill: Option<&'a ExecuteFn<'a>>,
     pub reboot: Option<&'a ExecuteFn<'a>>,
+    pub stop: Option<&'a ExecuteFn<'a>>,
     pub restart: Option<&'a tokio::sync::Notify>,
 }
 
