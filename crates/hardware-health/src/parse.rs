@@ -4,6 +4,7 @@ use crate::error::SmartError;
 use crate::grammar::is_clean_ident;
 use crate::limits::MAX_JSON_NODES;
 use crate::model::{Attribute, Limits, NvmeHealth, Protocol, SmartReport, WhenFailed};
+use core_config::capped::{read_capped_bytes, CapError};
 use serde_json::Value;
 use std::io::Read;
 
@@ -61,13 +62,10 @@ pub fn json_nodes(bytes: &[u8]) -> usize {
 
 
 pub fn read_bounded(reader: &mut dyn Read, max_bytes: u64) -> Result<Vec<u8>, SmartError> {
-    let mut bytes = Vec::new();
-    reader.take(max_bytes.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > max_bytes {
-        Err(SmartError::Oversized { limit: max_bytes })
-    } else {
-        Ok(bytes)
-    }
+    read_capped_bytes(reader, max_bytes).map_err(|failure| match failure {
+        CapError::TooLarge => SmartError::Oversized { limit: max_bytes },
+        CapError::Io(source) => SmartError::Read(source),
+    })
 }
 
 

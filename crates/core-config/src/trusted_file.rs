@@ -1,5 +1,6 @@
 //! One trusted-file read: judged directory, no-follow regular file, owner, mode and link count judged on the handle that is read (Unix only).
 
+use crate::capped::{read_capped_bytes, CapError};
 use crate::trusted_dir::{open_readable_dir, TrustedDirError, GROUP_OTHER_WRITE};
 use rustix::fs::{fstat, openat, FileType, Mode, OFlags, RawMode};
 use rustix::io::Errno;
@@ -77,15 +78,10 @@ pub fn open_failure(errno: Errno) -> TrustedFileError {
 
 /// At most `max` bytes; one byte more is `TooLarge`.
 pub fn read_capped(reader: &mut dyn Read, max: u64) -> Result<Vec<u8>, TrustedFileError> {
-    let mut bytes = Vec::new();
-    Read::take(reader, max.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(TrustedFileError::Io)?;
-    if bytes.len() as u64 > max {
-        Err(TrustedFileError::TooLarge)
-    } else {
-        Ok(bytes)
-    }
+    read_capped_bytes(reader, max).map_err(|failure| match failure {
+        CapError::TooLarge => TrustedFileError::TooLarge,
+        CapError::Io(source) => TrustedFileError::Io(source),
+    })
 }
 
 

@@ -2,6 +2,7 @@
 
 pub mod apply;
 pub mod apply_cli;
+pub mod capped;
 pub mod cli;
 pub mod error;
 pub mod load;
