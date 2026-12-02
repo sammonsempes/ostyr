@@ -304,6 +304,8 @@ fn zitadel_config() -> ZitadelConfig {
         login_client_token_file: "/nonexistent".into(),
         decoy_user: "decoy".to_owned(),
         ca_file: None,
+        rp_id: None,
+        rp_origin: None,
     }
 }
 
@@ -330,6 +332,7 @@ fn runtime_with(zit: Option<&Arc<Zit>>, fingerprint: &str) -> Result<OidcRuntime
             delete_failures: AtomicU64::new(0),
             unknown_refusals: AtomicU64::new(0),
             fingerprint: fingerprint.to_owned(),
+            rp_origin: None,
         }
     });
     Ok(OidcRuntime {
