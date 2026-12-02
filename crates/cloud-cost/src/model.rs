@@ -91,6 +91,9 @@ pub struct CostTable {
     pub seen_accounts: BTreeSet<String>,
     pub seen_days: Option<DayRange>,
     pub days_out_of_range: u64,
+    pub tags_refused: u64,
+    pub tags_over_cap: u64,
+    pub tags_oversized: u64,
     pub other: OtherBucket,
     pub tag_other: OtherBucket,
     pub skipped: SkipCounts,
@@ -117,6 +120,19 @@ pub struct Row {
     pub currency: String,
     pub amount: Decimal,
     pub tags: Vec<(String, String)>,
+    pub tags_refused: u64,
+    pub tags_over_cap: u64,
+    pub tags_oversized: u64,
+}
+
+
+/// The tags of one row: kept, refused alone, valid but past `max_tags_per_row`, and a field over `max_field_bytes` left unparsed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TagsParsed {
+    pub kept: Vec<(String, String)>,
+    pub refused: u64,
+    pub over_cap: u64,
+    pub oversized: u64,
 }
 
 
