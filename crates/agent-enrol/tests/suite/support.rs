@@ -198,6 +198,24 @@ pub fn fill_pattern(bytes: &mut [u8]) -> Result<(), getrandom::Error> {
 }
 
 
+pub fn fill_ones(bytes: &mut [u8]) -> Result<(), getrandom::Error> {
+    bytes.fill(1);
+    Ok(())
+}
+
+
+pub fn fill_high(bytes: &mut [u8]) -> Result<(), getrandom::Error> {
+    bytes.fill(u8::MAX);
+    Ok(())
+}
+
+
+pub fn fill_zero(bytes: &mut [u8]) -> Result<(), getrandom::Error> {
+    bytes.fill(0);
+    Ok(())
+}
+
+
 pub fn fill_failing(_bytes: &mut [u8]) -> Result<(), getrandom::Error> {
     Err(getrandom::Error::UNSUPPORTED)
 }
@@ -242,4 +260,36 @@ pub fn logged(buffer: &Mutex<Vec<u8>>) -> String {
 
 pub fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+
+pub const PEM_LINE: usize = 64;
+
+
+pub const BEGIN_REQUEST: &str = "-----BEGIN CERTIFICATE REQUEST-----";
+
+
+pub const END_REQUEST: &str = "-----END CERTIFICATE REQUEST-----";
+
+
+pub const HOSTILE_CSR: &str = include_str!("vectors/p256_hostile.pem");
+
+
+pub const PLAIN_CSR: &str = include_str!("vectors/p256_sha256.pem");
+
+
+pub fn der_of(pem: &str) -> Result<Vec<u8>, data_encoding::DecodeError> {
+    let body: String = pem.lines().filter(|line| !line.starts_with("-----")).collect();
+    data_encoding::BASE64.decode(body.as_bytes())
+}
+
+
+pub fn request_pem(der: &[u8]) -> Result<String, std::str::Utf8Error> {
+    let encoded = data_encoding::BASE64.encode(der);
+    let lines = encoded
+        .as_bytes()
+        .chunks(PEM_LINE)
+        .map(std::str::from_utf8)
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(format!("{BEGIN_REQUEST}\n{}\n{END_REQUEST}\n", lines.join("\n")))
 }
