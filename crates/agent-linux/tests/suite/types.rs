@@ -17,3 +17,10 @@ pub type AuditRow = (String, String, String);
 
 
 pub type Seen = std::sync::Arc<parking_lot::Mutex<Vec<(std::path::PathBuf, Vec<String>, Option<Vec<(String, String)>>)>>>;
+
+
+pub type LoggedAudit = (
+    Box<core_config::types::SharedAuditFn>,
+    std::sync::Arc<core_config::types::SharedAuditFn>,
+    std::path::PathBuf,
+);
