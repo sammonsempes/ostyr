@@ -45,6 +45,9 @@ ALERTS_SECRETS = "    secrets: [pg_ca, metricalerts_pg_password, metricalerts_cl
 ALERTS_VOLUME = "      - alertsstate:/var/lib/ostyr-metric-alerts\n"
 DETECTION_SECRETS = "    secrets: [pg_ca, detection_pg_password, nats_detection_password]\n"
 DETECTION_VOLUME = "      - detectionstate:/var/lib/ostyr-detection\n"
+CERTS_NATS_ITEM = "      - source: nats_server_cert\n        target: /srv/certs/nats_server.crt\n"
+CERTS_VOLUME = "      - certsstate:/var/lib/ostyr-certs\n"
+CERTS_LAST_SECRET = "      - source: agent_ca\n        target: /srv/certs/agent_ca.crt\n"
 RELAY_NETWORKS = "      relay_edge: {}\n      relay_net:\n        ipv4_address: 172.29.64.12\n"
 RELAY_MOUNT = "      - ./config/relay:/etc/ostyr/relay:ro\n"
 RELAY_PORT = '    ports:\n      - "0.0.0.0:7443:7443"\n'
@@ -241,6 +244,19 @@ MUTANTS = {
     "metricalerts_bind_secrets": lambda text: replace_once(text, ALERTS_VOLUME, ALERTS_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
     "metricalerts_state_shared": lambda text: replace_once(text, ALERTS_VOLUME, "      - state:/var/lib/ostyr-metric-alerts\n"),
     "metricalerts_root": lambda text: replace_once(text, "    user: 65527:65527\n", "    user: 0:0\n"),
+    "certs_key_secret": lambda text: replace_once(text, CERTS_LAST_SECRET, CERTS_LAST_SECRET + "      - source: api_tls_key\n        target: /srv/certs/api_tls_key.crt\n"),
+    "certs_key_under_cert_name": lambda text: replace_once(
+        text, CERTS_NATS_ITEM, "      - source: nats_server_key\n        target: /srv/certs/nats_server.crt\n"
+    ),
+    "certs_agent_ca_key": lambda text: replace_once(text, CERTS_LAST_SECRET, CERTS_LAST_SECRET + "      - source: agent_ca\n        target: /srv/certs/agent_ca.key\n"),
+    "certs_cert_dropped": lambda text: replace_once(text, CERTS_NATS_ITEM, ""),
+    "certs_writable": lambda text: replace_once(text, "    read_only: true\n    user: 65524:65524\n", "    user: 65524:65524\n"),
+    "certs_uid_shared": lambda text: replace_once(text, "    user: 65524:65524\n", "    user: 65526:65526\n"),
+    "certs_root": lambda text: replace_once(text, "    user: 65524:65524\n", "    user: 0:0\n"),
+    "certs_cap_add": lambda text: replace_once(text, CERTS_VOLUME, CERTS_VOLUME + "    cap_add: [SYS_ADMIN]\n"),
+    "certs_publish": lambda text: replace_once(text, CERTS_VOLUME, CERTS_VOLUME + '    ports:\n      - "0.0.0.0:7004:7004"\n'),
+    "certs_bind_secrets": lambda text: replace_once(text, CERTS_VOLUME, CERTS_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
+    "certs_state_shared": lambda text: replace_once(text, CERTS_VOLUME, "      - state:/var/lib/ostyr-certs\n"),
     "detection_cap_add": lambda text: replace_once(text, DETECTION_SECRETS, DETECTION_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
     "detection_publish": lambda text: replace_once(text, DETECTION_SECRETS, DETECTION_SECRETS + '    ports:\n      - "0.0.0.0:7003:7003"\n'),
     "detection_secret_pg": lambda text: replace_once(

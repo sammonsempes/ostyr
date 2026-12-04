@@ -294,6 +294,39 @@ services:
     volumes:
       - ./config:/etc/ostyr:ro
       - detectionstate:/var/lib/ostyr-detection
+  certs:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 65524:65524
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["/usr/local/bin/ostyr-certs", "/etc/ostyr/certs.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    secrets:
+      - certs_pg_password
+      - source: api_tls_cert
+        target: /srv/certs/api_tls.crt
+      - source: gateway_tls_cert
+        target: /srv/certs/gateway_tls.crt
+      - source: nats_server_cert
+        target: /srv/certs/nats_server.crt
+      - source: clickhouse_server_cert
+        target: /srv/certs/clickhouse_server.crt
+      - source: pg_server_cert
+        target: /srv/certs/pg_server.crt
+      - source: zitadel_tls_cert
+        target: /srv/certs/zitadel_server.crt
+      - source: pg_ca
+        target: /srv/certs/pg_ca.crt
+      - source: agent_ca
+        target: /srv/certs/agent_ca.crt
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - certsstate:/var/lib/ostyr-certs
   zitadelschema:
     image: ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363
     read_only: true
@@ -437,6 +470,7 @@ volumes:
   metricsstate: {}
   alertsstate: {}
   detectionstate: {}
+  certsstate: {}
 secrets:
   pg_password:
     file: ./secrets/pg_password
@@ -498,6 +532,8 @@ secrets:
     file: ./secrets/nats_detection_password
   nats_init_password:
     file: ./secrets/nats_init_password
+  certs_pg_password:
+    file: ./secrets/certs_pg_password
   zitadel_db_password:
     file: ./secrets/zitadel_db_password
   zitadel_db:

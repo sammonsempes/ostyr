@@ -12,7 +12,9 @@
 !ostyr-metrics-ingest
 !ostyr-metric-alerts
 !ostyr-detect
+!ostyr-certs
 !siem-state
 !metrics-state
 !metric-alerts-state
 !detection-state
+!certs-state
