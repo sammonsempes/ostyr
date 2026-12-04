@@ -1,0 +1,26 @@
+flush ruleset
+
+table inet ostyr_waf {
+    counter egress_outside {
+    }
+
+    chain input {
+        type filter hook input priority 0; policy drop;
+        iif "lo" accept
+        ct state established,related accept
+        ip protocol icmp accept
+        meta l4proto ipv6-icmp accept
+        udp sport 67 udp dport 68 accept
+        tcp dport { 22, 80, 443 } accept
+    }
+
+    chain output {
+        type filter hook output priority 0; policy accept;
+        oif "lo" accept
+        ct state established,related accept
+        udp sport 68 udp dport 67 accept
+        ip daddr 192.168.0.0/16 accept
+        ip6 daddr { fe80::/10, ff02::/16 } accept
+        counter name egress_outside drop
+    }
+}

@@ -7,6 +7,7 @@ A profile is `lab/profiles/<name>.yaml`: a list of VMs (name, base_image, vcpu, 
 | `ubuntu-single` | one `ubuntu-2404` VM | T010, T011, T015, T020, T022, T023, T028 |
 | `ubuntu-docker` | one `ubuntu-docker` VM (`ubuntu-2404` plus Docker Engine and Compose, `egress: proxy`) | T795, `deploy/compose/tests/compose-lab.sh` |
 | `rustdesk-relay` | `rustdesk-relay` VM `relay` and an `ubuntu-2404` VM `client` (T995C: the scripted viewer and device halves run there) (RustDesk `hbbs` and `hbbr` 1.1.16, key required, relay only, firewall open on tcp 21115 to 21117 and udp 21116); proof `lab/images/tests/rustdesk-relay-test.sh` | T898 |
+| `waf-crowdsec` | `waf-crowdsec` VM `waf` (4 GB; Caddy 2.11.9 with the CrowdSec bouncer and AppSec modules built in the image, CrowdSec 1.8.2 LAPI on `127.0.0.1:8081` and AppSec on `127.0.0.1:7422`, firewall open on tcp 22, 80, 443 only) and an `ubuntu-2404` VM `client`; no `caddy.json` in the image, the test installs one; proof `lab/images/tests/waf-crowdsec-test.sh` | T988A |
 | `rocky-single` | one `rocky-9` VM, `egress: proxy` | T120B |
 | `ubuntu-pair` | `server` and `client` (attacks the server), both `ubuntu-2404` | T024, T025, T026, T027 |
 | `ubuntu-pair-proxy` | the two `ubuntu-pair` VMs (`server`, `client`) plus `egress: proxy`; use it when a task installs packages or pulls images on two VMs, `ubuntu-pair` has no egress | T391 |

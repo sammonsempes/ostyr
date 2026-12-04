@@ -1,0 +1,32 @@
+{
+  "admin": {"listen": "127.0.0.1:2019", "config": {"persist": false}},
+  "logging": {
+    "logs": {
+      "default": {"writer": {"output": "file", "filename": "/var/log/caddy/caddy.log", "mode": "0640"}},
+      "access": {"writer": {"output": "file", "filename": "/var/log/caddy/access.log", "mode": "0640"}, "encoder": {"format": "json"}, "include": ["http.log.access"]}
+    }
+  },
+  "apps": {
+    "crowdsec": {
+      "api_url": "http://127.0.0.1:8081",
+      "api_key": "{env.CROWDSEC_API_KEY}",
+      "appsec_url": "http://127.0.0.1:7422",
+      "ticker_interval": "2s",
+      "enable_hard_fails": false,
+      "appsec_fail_open": true,
+      "appsec_max_body_bytes": 1048576,
+      "appsec_timeout": "2s"
+    },
+    "http": {
+      "servers": {
+        "lab": {
+          "listen": [":80"],
+          "logs": {},
+          "routes": [
+            {"handle": [{"handler": "crowdsec"}, {"handler": "appsec"}, {"handler": "static_response", "status_code": 200, "body": "ok"}]}
+          ]
+        }
+      }
+    }
+  }
+}

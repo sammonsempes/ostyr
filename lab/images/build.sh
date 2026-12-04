@@ -53,6 +53,9 @@ inputs_fingerprint() {
         if [[ "$image" == "rustdesk-relay" ]]; then
             grep -P '^rustdesk-' "$LAB_DIR/images/pins.tsv"
         fi
+        if [[ "$image" == "waf-crowdsec" ]]; then
+            grep -P '^waf-' "$LAB_DIR/images/pins.tsv"
+        fi
     } | sha256sum | cut -d' ' -f1
 }
 
@@ -124,7 +127,7 @@ prepare_linux() {
     }
 
     case "$image" in
-        ubuntu-*|zitadel|k3s-node|backup-server|attacker|datastore|rustdesk-relay)
+        ubuntu-*|zitadel|k3s-node|backup-server|attacker|datastore|rustdesk-relay|waf-crowdsec)
             fetch "$base_url/SHA256SUMS" "$work_dir/SHA256SUMS"
             fetch "$base_url/SHA256SUMS.gpg" "$work_dir/SHA256SUMS.gpg"
             gpgv --keyring "$UBUNTU_CLOUDIMAGE_KEYRING" "$work_dir/SHA256SUMS.gpg" "$work_dir/SHA256SUMS" || die "SHA256SUMS signature check failed"
@@ -219,8 +222,22 @@ prepare_rustdesk() {
     extra_vars=(-var "hbbs_binary=$work_dir/hbbs-binary" -var "hbbr_binary=$work_dir/hbbr-binary")
 }
 
+prepare_waf_crowdsec() {
+    local row
+    for row in waf-go waf-crowdsec-key waf-crowdsec-deb waf-hub-index; do
+        [[ "$(pin_field "$row" 2)" =~ ^[0-9a-f]{64}$ ]] || die "no valid $row pin in $PINS_FILE"
+    done
+    extra_vars=(-var "go_url=$(pin_field waf-go 5)" -var "go_sha256=$(pin_field waf-go 2)"
+        -var "key_url=$(pin_field waf-crowdsec-key 5)" -var "key_sha256=$(pin_field waf-crowdsec-key 2)"
+        -var "crowdsec_deb_sha256=$(pin_field waf-crowdsec-deb 2)" -var "hub_index_sha256=$(pin_field waf-hub-index 2)")
+}
+
 extra_vars=()
 case "$image" in
+    waf-crowdsec)
+        prepare_linux
+        prepare_waf_crowdsec
+        ;;
     rustdesk-relay)
         prepare_linux
         prepare_rustdesk
