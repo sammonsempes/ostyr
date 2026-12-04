@@ -246,6 +246,28 @@ pub fn login_page(language: Language, csrf: &str, failed: bool) -> Markup {
 }
 
 
+pub const PASSKEY_SCRIPT: &str = include_str!("../static/passkey.js");
+
+
+pub fn passkey_login_page(language: Language, csrf: &str) -> Markup {
+    layout_with(
+        language,
+        "title_login",
+        None,
+        Some(csrf),
+        html! {
+            h1 { (text(language, "title_login")) }
+            div class="notice" id="passkey-error" hidden { (text(language, "login_passkey_failed")) }
+            form id="passkey-form" method="post" action="/login" data-csrf=(csrf) {
+                label { (text(language, "login_username")) input type="text" name="username" autocomplete="username webauthn" required maxlength="256"; }
+                button type="submit" { (text(language, "login_passkey_submit")) }
+            }
+            script src="/passkey.js" {}
+        },
+    )
+}
+
+
 pub fn error_page(language: Language, csrf: Option<&str>, message_key: &str) -> Markup {
     layout(
         language,

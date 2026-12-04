@@ -131,11 +131,13 @@ fn session_cookie(value: &str) -> Vec<String> {
 
 
 fn assert_hardened(reply: &Reply) {
+    assert_headers(reply, web_ui::routes::CSP);
+}
+
+
+fn assert_headers(reply: &Reply, policy: &str) {
     let header = |name: &str| reply.headers.get(name).and_then(|value| value.to_str().ok()).unwrap_or("");
-    assert_eq!(
-        header("content-security-policy"),
-        "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
-    );
+    assert_eq!(header("content-security-policy"), policy);
     assert_eq!(header("x-frame-options"), "DENY");
     assert_eq!(header("x-content-type-options"), "nosniff");
     assert_eq!(header("cache-control"), "no-store");
@@ -157,7 +159,7 @@ async fn login_page_sets_a_flagged_cookie_and_the_form() -> TestResult {
     let rig = harness(Mode::Normal).await?;
     let reply = fire(&rig, get("/login")).await?;
     assert_eq!(reply.status, StatusCode::OK);
-    assert_hardened(&reply);
+    assert_headers(&reply, web_ui::routes::LOGIN_CSP);
     let cookie = set_cookie_of(&reply, LOGIN_COOKIE).ok_or("no cookie")?;
     assert_flags(&cookie);
     assert_eq!(csrf_in(&reply.body), cookie_value_of(&cookie));
