@@ -8,11 +8,11 @@ use crate::api::{
 };
 use crate::model::{
     Alert, AlertDetailView, AlertPage, AssetDetailView, AssetPageView, AssetSummaryView, AttackListView, AttackReportItem, AttackReportView,
-    CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, EventRowView, EventsPageView, EventsQuery,
-    FindingView, FindingsView, GrcListView, GrcReportItem, GrcReportView, GroupListView, GroupView, Language, LeaseView, LinksPanel, LookupView,
-    ObservableView, ObservablesPanel, OncallAction, OncallAlertView, OncallListView, PostureFindingView, PostureRunView, PostureView, RiskDetailView,
-    RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView, StateAssetView,
-    StateListView, StateView, TriageView, VulnAssetView, VulnListView, VulnView,
+    BackupItem, BackupListView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, EventRowView,
+    EventsPageView, EventsQuery, FindingView, FindingsView, GrcListView, GrcReportItem, GrcReportView, GroupListView, GroupView, Language, LeaseView,
+    LinksPanel, LookupView, ObservableView, ObservablesPanel, OncallAction, OncallAlertView, OncallListView, PostureFindingView, PostureRunView,
+    PostureView, RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView,
+    StateAssetView, StateListView, StateView, TriageView, VulnAssetView, VulnListView, VulnView,
 };
 use crate::strings::{
     action_key, allowed_actions, case_severity_class, case_severity_key, dhcp_action_key, language_tag, posture_severity_key, posture_status_key,
@@ -204,6 +204,7 @@ pub fn layout_with(language: Language, title_key: &str, csrf: Option<&str>, swit
                         (go("/posture", text(language, "nav_posture")))
                         (go("/oncall", text(language, "nav_oncall")))
                         (go("/grc", text(language, "nav_grc")))
+                        (go("/backups", text(language, "nav_backups")))
                         (go("/attack-paths", text(language, "nav_attack_paths")))
                         (go("/remote-shell", text(language, "nav_shell")))
                         form method="post" action="/logout" {
@@ -2729,6 +2730,62 @@ pub fn grc_row(language: Language, item: &GrcReportItem) -> Markup {
     } else {
         html! { tr { td colspan=(GRC_COLUMNS) { (text(language, "report_unreadable")) } } }
     }
+}
+
+
+pub const BACKUP_COLUMNS: u32 = 8;
+
+
+/// One row of the backup list: every text goes through `clip_identity`, a time that is not RFC 3339 is shown as such, clipped.
+pub fn backup_row(language: Language, item: &BackupItem) -> Markup {
+    html! {
+        tr {
+            td { (clip_identity(language, &item.repository, MAX_FIELD_CHARS)) }
+            td { (clip_identity(language, &item.host, MAX_FIELD_CHARS)) }
+            td { (clip_identity(language, &item.path, MAX_FIELD_CHARS)) }
+            td { (clip_identity(language, &item.outcome, MAX_FIELD_CHARS)) }
+            td { (clip_identity(language, item.snapshot_id.as_deref().unwrap_or(""), MAX_FIELD_CHARS)) }
+            td { (clip_identity(language, item.snapshot_at.as_deref().unwrap_or(""), MAX_FIELD_CHARS)) }
+            td { (clip_identity(language, &item.tested_at, MAX_FIELD_CHARS)) }
+            td { (clip_identity(language, item.error_category.as_deref().unwrap_or(""), MAX_FIELD_CHARS)) }
+        }
+    }
+}
+
+
+pub fn backup_page(language: Language, csrf: &str, list: &BackupListView) -> Markup {
+    layout(
+        language,
+        "title_backups",
+        Some(csrf),
+        html! {
+            h1 { (text(language, "title_backups")) }
+            @if list.truncated {
+                div class="notice" { (text(language, "backups_truncated")) }
+            }
+            @if list.items.is_empty() {
+                div { (text(language, "backups_empty")) }
+            } @else {
+                table {
+                    thead {
+                        tr {
+                            th { (text(language, "col_repository")) }
+                            th { (text(language, "col_host")) }
+                            th { (text(language, "col_path")) }
+                            th { (text(language, "col_outcome")) }
+                            th { (text(language, "col_snapshot")) }
+                            th { (text(language, "col_snapshot_at")) }
+                            th { (text(language, "col_tested_at")) }
+                            th { (text(language, "col_error_category")) }
+                        }
+                    }
+                    tbody {
+                        @for item in &list.items { (backup_row(language, item)) }
+                    }
+                }
+            }
+        },
+    )
 }
 
 

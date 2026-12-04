@@ -1,9 +1,12 @@
+use crate::error::ReadError;
 use crate::model::SkipReason;
+use crate::read::RestoreTestList;
 use core_pg::error::PgError;
 use core_pg::scope::TenantScope;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use time::OffsetDateTime;
 
 
@@ -34,3 +37,10 @@ pub type InterruptWait = Pin<Box<dyn Future<Output = std::io::Result<()>>>>;
 #[cfg(unix)]
 pub type SettingsReader =
     std::sync::Arc<dyn Fn(&std::path::Path) -> Result<crate::service::ServiceSettings, core_config::error::ConfigError> + Send + Sync>;
+
+
+pub type ListFuture = Pin<Box<dyn Future<Output = Result<RestoreTestList, ReadError>> + Send>>;
+
+
+/// Reads the first `limit` rows (plus the truncation flag) of one tenant.
+pub type ListFn = Arc<dyn Fn(TenantScope, usize) -> ListFuture + Send + Sync>;

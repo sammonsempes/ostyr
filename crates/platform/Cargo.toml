@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 alert-grouping = { version = "0.0.0", path = "../alert-grouping" }
 alerts = { version = "0.0.0", path = "../alerts" }
+backup-monitor = { version = "0.0.0", path = "../backup-monitor" }
 attack-paths = { version = "0.0.0", path = "../attack-paths" }
 axum = "0.8"
 cases = { version = "0.0.0", path = "../cases" }

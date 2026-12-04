@@ -391,3 +391,85 @@ async fn a_bad_csv_id_is_a_404_without_a_call_and_an_api_refusal_is_our_page() -
     assert!(!refused.body.contains(CSV_STUB_BODY));
     Ok(())
 }
+
+
+#[tokio::test]
+async fn the_backup_list_shows_rows_both_languages_and_asks_a_fixed_limit() -> TestResult {
+    let rig = harness(Mode::Normal).await?;
+    let session = sign_in(&rig).await?;
+    let alerts = fire(&rig, get_with("/alerts", &session)).await?;
+    assert!(alerts.body.contains("action=\"/backups\""));
+    let list = fire(&rig, get_with("/backups?limit=5&tenant=b", &session)).await?;
+    assert_eq!(list.status, StatusCode::OK);
+    assert_hardened(&list);
+    for expected in [
+        "Backup restore tests",
+        "<td>repo-a</td>",
+        "<td>host-2</td>",
+        "<td>/srv/.ostyr-restore-canary</td>",
+        "<td>restored</td>",
+        "<td>run_error</td>",
+        "<td>timeout</td>",
+        "<td>2026-03-02T10:00:00Z</td>",
+        "<td>2026-03-01T09:00:00Z</td>",
+    ] {
+        assert!(list.body.contains(expected), "{expected}: {}", list.body);
+    }
+    assert!(!list.body.contains("More results exist"));
+    let french_request = Req {
+        language: Some("fr".to_owned()),
+        ..get_with("/backups", &session)
+    };
+    let french = fire(&rig, french_request).await?;
+    for expected in ["Tests de restauration des sauvegardes", "Dépôt", "Catégorie d'erreur"] {
+        assert!(french.body.contains(expected), "{expected}");
+    }
+    set_mode(&rig, Mode::StoredValue)?;
+    let empty = fire(&rig, get_with("/backups", &session)).await?;
+    assert!(empty.body.contains("No restore test result.") && !empty.body.contains("<table"));
+    let anonymous = fire(&rig, get("/backups")).await?;
+    assert_eq!(location_of(&anonymous).as_deref(), Some("/login"));
+    let paths = report_requests(&rig)?;
+    assert!(paths.iter().all(|path| path == "/backups/restore-tests?limit=100"), "{paths:?}");
+    assert_eq!(paths.len(), THREE_CALLS);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_cut_backup_list_says_so_and_hostile_text_is_inert() -> TestResult {
+    let rig = harness(Mode::Hostile).await?;
+    let session = sign_in(&rig).await?;
+    let list = fire(&rig, get_with("/backups", &session)).await?;
+    assert_eq!(list.status, StatusCode::OK);
+    assert!(list.body.contains("More results exist than are shown."));
+    assert_hostile_text_is_inert(&list.body);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn backup_api_failures_render_our_own_text() -> TestResult {
+    let rig = harness(Mode::Normal).await?;
+    let session = sign_in(&rig).await?;
+    for (mode, status) in [
+        (Mode::Status(StatusCode::FORBIDDEN), StatusCode::FORBIDDEN),
+        (Mode::Status(StatusCode::TOO_MANY_REQUESTS), StatusCode::TOO_MANY_REQUESTS),
+        (Mode::Status(StatusCode::INTERNAL_SERVER_ERROR), StatusCode::BAD_GATEWAY),
+        (Mode::Oversize, StatusCode::BAD_GATEWAY),
+        (Mode::BadCursor, StatusCode::BAD_GATEWAY),
+        (Mode::TooMany, StatusCode::BAD_GATEWAY),
+    ] {
+        set_mode(&rig, mode)?;
+        let reply = fire(&rig, get_with("/backups", &session)).await?;
+        assert_eq!(reply.status, status);
+        assert!(!reply.body.contains(LEAK));
+        assert_hardened(&reply);
+    }
+    set_mode(&rig, Mode::Normal)?;
+    let second = sign_in(&rig).await?;
+    set_mode(&rig, Mode::Status(StatusCode::UNAUTHORIZED))?;
+    let ended = fire(&rig, get_with("/backups", &second)).await?;
+    assert_eq!(location_of(&ended).as_deref(), Some("/login"));
+    Ok(())
+}
