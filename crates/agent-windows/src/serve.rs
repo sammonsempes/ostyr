@@ -3,11 +3,13 @@
 use crate::agent_file::{agent_file_path, judge_files, note_absent_state, platform_openers, read_agent_file, AgentFileError, Openers};
 use crate::agent_log::{log_lost_line, log_paths, unreported};
 use crate::cursor::{cursor_path, cursor_temporary_path};
+use crate::dispatch::{admin_execute_fn, admin_queue, run_admin_worker, AdminEnv, AdminKind, COMMAND_MODULE, MAX_ORDER_POLLS, STATUS_FN};
 use crate::error::RunError;
 use crate::model::{
     PollEnv, RunEnd, RunRequest, KNOWN_CHANNELS, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, QUERY_DEADLINE_SECONDS, WEVTUTIL_PATH,
 };
 use crate::round::{reload_once_per_refusal, run_round, RoundState, WingetHooks};
+use crate::session::{boxed_cycles, race, sleep_pause, then_stop, Ended, SessionConfig};
 use crate::settings::{audit_file_of, check_entries, observed_load_with, open_settings_from, settings_path, validate_settings, EntryCheck};
 use crate::settings::{OpenError, Settings, SettingsError, DEFAULT_MAX_SPOOL_BYTES};
 use crate::types::{InterruptWait, Pace, RunFn, SharedGauge, SharedObserved};
@@ -15,7 +17,7 @@ use crate::winget_find::locate_winget;
 use crate::winget_round::current_run_id;
 use agent_channel::agent_app::AgentFile;
 use agent_channel::error::AppError;
-use agent_channel::model::DEFAULT_MAX_MESSAGE_BYTES;
+use agent_channel::model::{Executors, DEFAULT_MAX_MESSAGE_BYTES};
 use agent_channel::spool::{append_locked, pause_between_lock_attempts, suffixed, ASIDE_SUFFIX, SENDING_SUFFIX, TEMPORARY_SUFFIX};
 use agent_channel::spool_dirs::{open_parent, open_spool_dirs_judged, platform_acl_judge, platform_entries_judge, SpoolDirs};
 use agent_channel::types::EntriesJudge;
@@ -36,7 +38,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use sys_windows::types::{DirAclError, ServiceError};
 use thiserror::Error;
-use tokio::task::JoinError;
+use tokio::task::{JoinError, JoinHandle};
 use tracing::{info, warn};
 
 
@@ -504,17 +506,18 @@ pub const NO_HOOKS: Hooks<'static> = Hooks {
 };
 
 
-/// Starts, then runs the rounds on a blocking thread until `interrupt` resolves (the stop flag is raised, then the sender dropped) or the cap is reached.
+/// Starts, then runs the rounds on a blocking thread and the channel session beside them until `interrupt` resolves or a cap is reached.
 pub async fn start(
     state_dir: &Path,
     spool: &Path,
-    max_rounds: u64,
+    limits: (u64, SessionConfig),
     run_fn: RunFn,
     pace: Pace,
     judge: EntriesJudge,
     interrupt: InterruptWait,
 ) -> Result<(), ServeError> {
-    start_with(state_dir, spool, max_rounds, (run_fn, pace, judge), (interrupt, &NO_HOOKS, None)).await
+    let (max_rounds, session) = limits;
+    start_with(state_dir, spool, max_rounds, (run_fn, pace, judge), (interrupt, &NO_HOOKS, None, session)).await
 }
 
 
@@ -528,47 +531,104 @@ pub fn begin_stop(stopping: &AtomicBool, round_sender: std::sync::mpsc::Sender<(
 }
 
 
-/// `start` with the status hooks: `running` only after the start checks passed, `stopping` as soon as the stop arrives (a failed report is logged, the stop goes on).
-pub async fn start_with(
-    state_dir: &Path,
-    spool: &Path,
-    max_rounds: u64,
-    parts: (RunFn, Pace, EntriesJudge),
-    wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>),
+/// The result of the body once the race is over and the session is gone: the rounds worker is joined here, never left running.
+pub async fn conclude(
+    ended: Ended,
+    worker: JoinHandle<Stop>,
+    stopping: &AtomicBool,
+    round_sender: std::sync::mpsc::Sender<()>,
+    hooks: &Hooks<'_>,
 ) -> Result<(), ServeError> {
-    let (run_fn, pace, judge) = parts;
-    let (interrupt, hooks, lost) = wiring;
-    let started = start_site(state_dir, spool, judge)?;
-    (hooks.running)()?;
-    let stopping = Arc::new(AtomicBool::new(false));
-    let worker_flag = Arc::clone(&stopping);
-    let (stop_sender, stop_receiver) = std::sync::mpsc::channel::<()>();
-    let (state_owned, spool_owned) = (state_dir.to_path_buf(), spool.to_path_buf());
-    let mut worker = tokio::task::spawn_blocking(move || {
-        serve_rounds(
-            &started,
-            (&state_owned, &spool_owned),
-            (max_rounds, run_fn, pace),
-            (&stop_receiver, &worker_flag),
-            lost.as_ref(),
-        )
-    });
-    let ended = tokio::select! {
-        biased;
-        waited = interrupt => {
-            begin_stop(&stopping, stop_sender, hooks);
+    let stop = match ended {
+        Ended::Interrupted(waited) => {
+            begin_stop(stopping, round_sender, hooks);
             waited.map_err(ServeError::Interrupt)?;
-            worker.await
-        },
-        done = &mut worker => done,
+            worker.await.map_err(ServeError::Worker)?
+        }
+        Ended::Rounds(done) => done.map_err(ServeError::Worker)?,
+        Ended::SessionEnded(cycles) => {
+            warn!(cycles, "the channel session reached its cycle cap");
+            drop(round_sender);
+            worker.await.map_err(ServeError::Worker)?;
+            Stop::RoundCap
+        }
     };
-    match ended.map_err(ServeError::Worker)? {
+    match stop {
         Stop::Interrupted => {
             info!("stopped on request");
             Ok(())
         }
         Stop::RoundCap => Err(ServeError::RoundCap),
     }
+}
+
+
+/// The admin worker's environment: the audit opened at start, the agent file's tenant.
+pub fn admin_env(started: &Started, state_dir: &Path) -> AdminEnv {
+    AdminEnv {
+        state_dir: state_dir.to_path_buf(),
+        status: STATUS_FN,
+        audit: Arc::clone(&started.audit),
+        context: ReloadContext {
+            actor_id: COMMAND_MODULE.to_owned(),
+            tenant: started.agent.tenant.clone(),
+            module: COMMAND_MODULE.to_owned(),
+            target: AUDIT_TARGET.to_owned(),
+            request_id: AUDIT_REQUEST.to_owned(),
+        },
+    }
+}
+
+
+/// `start` with the status hooks: `running` only after the start checks passed, `stopping` as soon as the stop arrives (a failed report is logged, the stop goes on). The session future is the only owner of the executors: when the race ends it is dropped, the flag is raised, the queue closes, and the admin worker settles the order in flight while the rounds worker is joined.
+pub async fn start_with(
+    state_dir: &Path,
+    spool: &Path,
+    max_rounds: u64,
+    parts: (RunFn, Pace, EntriesJudge),
+    wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig),
+) -> Result<(), ServeError> {
+    let (run_fn, pace, judge) = parts;
+    let (interrupt, hooks, lost, session) = wiring;
+    let started = Arc::new(start_site(state_dir, spool, judge)?);
+    (hooks.running)()?;
+    let stopping = Arc::new(AtomicBool::new(false));
+    let worker_flag = Arc::clone(&stopping);
+    let (stop_sender, stop_receiver) = std::sync::mpsc::channel::<()>();
+    let (state_owned, spool_owned) = (state_dir.to_path_buf(), spool.to_path_buf());
+    let worker_started = Arc::clone(&started);
+    let mut worker = tokio::task::spawn_blocking(move || {
+        serve_rounds(
+            &worker_started,
+            (&state_owned, &spool_owned),
+            (max_rounds, run_fn, pace),
+            (&stop_receiver, &worker_flag),
+            lost.as_ref(),
+        )
+    });
+    let (queue, orders) = admin_queue();
+    let env = admin_env(&started, state_dir);
+    let admin = run_admin_worker(orders, &env, &stopping, MAX_ORDER_POLLS);
+    let sessions = async {
+        let ping = admin_execute_fn(queue.clone(), AdminKind::Ping);
+        let status = admin_execute_fn(queue, AdminKind::CollectStatus);
+        let executors = Executors {
+            ping: Some(ping.as_ref()),
+            collect_status: Some(status.as_ref()),
+            ..Executors::default()
+        };
+        (session.cycles)(&started.agent, &started.spool_dirs, &executors, &session).await
+    };
+    let guarded = async {
+        let ended = race(
+            then_stop(interrupt, &stopping),
+            then_stop(&mut worker, &stopping),
+            then_stop(sessions, &stopping),
+        )
+        .await;
+        conclude(ended, worker, &stopping, stop_sender, hooks).await
+    };
+    tokio::join!(guarded, admin).0
 }
 
 
@@ -581,7 +641,14 @@ pub async fn run(arguments: &[String], interrupt: InterruptWait) -> Result<(), S
     start(
         &state_dir,
         &spool,
-        MAX_ROUNDS,
+        (
+            MAX_ROUNDS,
+            SessionConfig {
+                pause: sleep_pause,
+                max_cycles: MAX_ROUNDS,
+                cycles: boxed_cycles,
+            },
+        ),
         crate::run::run_process,
         seconds,
         platform_entries_judge,

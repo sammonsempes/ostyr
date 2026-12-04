@@ -1,0 +1,319 @@
+#![cfg(unix)]
+
+
+#[path = "common/agent.rs"]
+mod agent;
+#[path = "common/session.rs"]
+mod session;
+#[path = "session_support/types.rs"]
+mod session_support;
+#[path = "common/types.rs"]
+mod types;
+
+
+use agent::install_agent_file;
+use agent_channel::agent_app::AgentFile;
+use agent_channel::model::{ExecuteRefusal, Executors};
+use agent_channel::spool_dirs::{accept_any_entries, SpoolDirs};
+use agent_channel::types::{ExecuteFn, PauseFuture};
+use agent_windows::error::RunError;
+use agent_windows::model::{RunEnd, RunRequest};
+use agent_windows::serve::{start, start_site, ServeError, Stop};
+use agent_windows::session::{
+    boxed_cycles, note_failure, race, run_cycles, settle_run, sleep_pause, then_stop, Ended, SessionConfig, MAX_FAILURE_CHARS,
+};
+use agent_windows::types::InterruptWait;
+use serde_json::json;
+use session::{idle_session, never_pause, MANY_CYCLES};
+use session_support::Boxed;
+use std::fs;
+use std::future::{pending, ready};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tempfile::tempdir;
+use types::TestResult;
+
+
+const OWNER_ONLY: u32 = 0o700;
+
+
+const GOOD: &str = "audit_file: audit-log\n";
+
+
+const THREE_CYCLES: u64 = 3;
+
+
+const MANY_ROUNDS: u64 = 1_000_000;
+
+
+const HANG_GUARD_SECONDS: u64 = 120;
+
+
+const PARKED_SECONDS: u64 = 3_600;
+
+
+const FIRST_EXTRA: usize = 50;
+
+
+const SECOND_EXTRA: usize = 80;
+
+
+const FIVE: u8 = 5;
+
+
+const NONCE_BYTES: usize = 16;
+
+
+const ISSUED_AT: u64 = 1;
+
+
+const EXPIRES_AT: u64 = 2;
+
+
+const ZERO_BYTE: u8 = 0;
+
+
+const THIRD_ORDER: u64 = 3;
+
+
+const SECOND_ORDER: u64 = 2;
+
+
+const SESSION_CYCLES: u64 = 5;
+
+
+struct Site {
+    state: PathBuf,
+    spool: PathBuf,
+}
+
+
+fn site(root: &Path) -> Result<Site, Box<dyn std::error::Error>> {
+    let state = root.join("state");
+    let spool_dir = root.join("spool");
+    [&state, &spool_dir].iter().try_for_each(|directory| {
+        fs::create_dir(directory)?;
+        fs::set_permissions(directory, fs::Permissions::from_mode(OWNER_ONLY))
+    })?;
+    fs::write(state.join("settings.yaml"), GOOD)?;
+    install_agent_file(&state, &spool_dir.join("spool"))?;
+    Ok(Site {
+        state,
+        spool: spool_dir.join("spool"),
+    })
+}
+
+
+fn empty_output(_request: &RunRequest<'_>, _sink: &mut dyn FnMut(&[u8])) -> Result<RunEnd, RunError> {
+    Ok(RunEnd::Done)
+}
+
+
+fn parked(_seconds: u64) -> Duration {
+    Duration::from_secs(PARKED_SECONDS)
+}
+
+
+fn instant_pause(_delay: Duration) -> PauseFuture {
+    Box::pin(async {})
+}
+
+
+fn envelope(sequence: u64) -> serde_json::Value {
+    json!({
+        "key_id": "k", "key_class": "routine", "agent_id": "pc01", "tenant": "lab",
+        "issued_at": ISSUED_AT, "expires_at": EXPIRES_AT, "sequence": sequence, "nonce": vec![ZERO_BYTE; NONCE_BYTES], "action": "Ping",
+    })
+}
+
+
+fn sent(execute: &ExecuteFn<'_>, sequence: u64) -> Result<(), Box<dyn std::error::Error>> {
+    execute(serde_json::from_value(envelope(sequence))?).map_err(|refused: ExecuteRefusal| refused.to_string().into())
+}
+
+
+fn queue_orders(executors: &Executors<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    let others = [
+        executors.shell.is_some(),
+        executors.isolate.is_some(),
+        executors.kill.is_some(),
+        executors.reboot.is_some(),
+        executors.stop.is_some(),
+        executors.quarantine.is_some(),
+        executors.restart.is_some(),
+    ];
+    if others.iter().any(|present| *present) {
+        Err("an executor other than ping and collect_status is wired")?;
+    }
+    sent(executors.ping.ok_or("no ping executor")?, 1)?;
+    sent(executors.collect_status.ok_or("no status executor")?, SECOND_ORDER)?;
+    sent(executors.ping.ok_or("no ping executor")?, THIRD_ORDER)
+}
+
+
+fn queueing_session<'a>(_agent: &'a AgentFile, _dirs: &'a SpoolDirs, executors: &'a Executors<'a>, _config: &'a SessionConfig) -> Boxed<'a> {
+    Box::pin(async move {
+        match queue_orders(executors) {
+            Ok(()) => pending::<u64>().await,
+            Err(_) => 0,
+        }
+    })
+}
+
+
+fn ending_session<'a>(_agent: &'a AgentFile, _dirs: &'a SpoolDirs, _executors: &'a Executors<'a>, _config: &'a SessionConfig) -> Boxed<'a> {
+    Box::pin(async { SESSION_CYCLES })
+}
+
+
+fn config_with(cycles: agent_windows::types::CyclesFn) -> SessionConfig {
+    SessionConfig {
+        pause: never_pause,
+        max_cycles: MANY_CYCLES,
+        cycles,
+    }
+}
+
+
+fn yielding_interrupt() -> InterruptWait {
+    Box::pin(async {
+        tokio::task::yield_now().await;
+        Ok(())
+    })
+}
+
+
+fn run_body(
+    made: &Site,
+    rounds: u64,
+    config: SessionConfig,
+    pace: fn(u64) -> Duration,
+    interrupt: InterruptWait,
+) -> Result<Result<(), ServeError>, Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+    let guarded = async {
+        tokio::time::timeout(
+            Duration::from_secs(HANG_GUARD_SECONDS),
+            start(
+                &made.state,
+                &made.spool,
+                (rounds, config),
+                empty_output,
+                pace,
+                accept_any_entries,
+                interrupt,
+            ),
+        )
+        .await
+    };
+    Ok(runtime.block_on(guarded).map_err(|_| "hang guard: the service body did not end")?)
+}
+
+
+#[test]
+fn a_cause_is_logged_once_and_a_success_forgets_it() -> TestResult {
+    let mut last = None;
+    assert!(note_failure(&mut last, "refused"));
+    assert!(!note_failure(&mut last, "refused"));
+    assert!(note_failure(&mut last, "another"));
+    assert_eq!(settle_run(Ok(()), &mut last), 1);
+    assert_eq!(last, None);
+    assert_eq!(settle_run(Err("refused".to_owned()), &mut last), 0);
+    assert_eq!(last.as_deref(), Some("refused"));
+    Ok(())
+}
+
+
+#[test]
+fn a_long_cause_is_cut_and_two_causes_with_the_same_head_are_one() -> TestResult {
+    let mut last = None;
+    let first = "a".repeat(MAX_FAILURE_CHARS + FIRST_EXTRA);
+    let second = "a".repeat(MAX_FAILURE_CHARS + SECOND_EXTRA);
+    assert!(note_failure(&mut last, &first));
+    assert_eq!(last.as_deref().map(str::len), Some(MAX_FAILURE_CHARS));
+    assert!(!note_failure(&mut last, &second));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_cycles_run_the_agent_each_time_and_a_failed_run_never_ends_them() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    let started = start_site(&made.state, &made.spool, accept_any_entries)?;
+    let config = SessionConfig {
+        pause: instant_pause,
+        max_cycles: THREE_CYCLES,
+        cycles: boxed_cycles,
+    };
+    let executors = Executors::default();
+    assert_eq!(run_cycles(&started.agent, &started.spool_dirs, &executors, &config).await, 0);
+    let none = SessionConfig { max_cycles: 0, ..config };
+    assert_eq!(run_cycles(&started.agent, &started.spool_dirs, &executors, &none).await, 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_production_pause_sleeps_and_the_flag_is_raised_when_the_future_resolves() -> TestResult {
+    sleep_pause(Duration::ZERO).await;
+    let flag = AtomicBool::new(false);
+    assert_eq!(then_stop(ready(FIVE), &flag).await, FIVE);
+    assert!(flag.load(Ordering::SeqCst));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_race_names_the_first_that_resolves_in_a_fixed_order() -> TestResult {
+    let interrupted = race(ready(Ok(())), ready(Ok(Stop::RoundCap)), ready(1)).await;
+    assert!(matches!(interrupted, Ended::Interrupted(Ok(()))));
+    let rounds = race(pending(), ready(Ok(Stop::RoundCap)), ready(1)).await;
+    assert!(matches!(rounds, Ended::Rounds(Ok(Stop::RoundCap))));
+    let session = race(pending(), pending(), ready(1)).await;
+    assert!(matches!(session, Ended::SessionEnded(1)));
+    Ok(())
+}
+
+
+#[test]
+fn a_stop_with_orders_in_flight_settles_them_audits_them_and_logs_the_rest_lost() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    let result = run_body(&made, MANY_ROUNDS, config_with(queueing_session), parked, yielding_interrupt())?;
+    assert!(result.is_ok(), "{result:?}");
+    let audit = fs::read_to_string(made.state.join("audit-log"))?;
+    assert!(audit.contains("command.ping") && audit.contains("sequence 1"), "{audit}");
+    assert!(audit.contains("command.collect_status") && audit.contains("sequence 2"), "{audit}");
+    assert!(!audit.contains("sequence 3"), "{audit}");
+    assert!(audit.contains("\"tenant\":\"lab\""), "{audit}");
+    assert!(audit.contains("agent_windows_command"), "{audit}");
+    Ok(())
+}
+
+
+#[test]
+fn a_session_that_ends_stops_the_rounds_and_is_the_round_cap() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    let result = run_body(&made, MANY_ROUNDS, config_with(ending_session), parked, Box::pin(pending()))?;
+    assert!(matches!(result, Err(ServeError::RoundCap)), "{result:?}");
+    Ok(())
+}
+
+
+#[test]
+fn a_rounds_worker_that_ends_first_stops_the_session() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    let result = run_body(&made, 1, idle_session(), parked_zero, Box::pin(pending()))?;
+    assert!(matches!(result, Err(ServeError::RoundCap)), "{result:?}");
+    Ok(())
+}
+
+
+fn parked_zero(_seconds: u64) -> Duration {
+    Duration::ZERO
+}

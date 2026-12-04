@@ -7,6 +7,7 @@ use crate::serve::{
     error_line, exit_number, judged_state_directory, parse_mode, seconds, start_with, Hooks, JudgedDirectory, Mode, ServeError, StartError,
     MAX_ROUNDS,
 };
+use crate::session::{boxed_cycles, sleep_pause, SessionConfig};
 use crate::types::{BuildRuntimeFn, InstallLogFn, InterruptWait, Pace, RunFn, SpawnBridgeFn};
 use agent_channel::spool::{SPOOL_LOCK_PAUSE, SPOOL_REOPEN_ROUNDS};
 use agent_channel::spool_dirs::platform_entries_judge;
@@ -47,8 +48,12 @@ pub const STOP_APPENDS: u32 = 3;
 pub const FILE_WRITE_SECONDS: u64 = 5;
 
 
+/// The admin order in flight at a stop: a status read and its audit append, each within the file budget.
+pub const ADMIN_ORDER_SECONDS: u64 = 2 * FILE_WRITE_SECONDS;
+
+
 /// How long a stop may stay pending, the figure `run_service` and the runtime shutdown use; `computed_stop_budget` recomputes it.
-pub const MAX_STOP_PENDING_MILLIS: u64 = 305_000;
+pub const MAX_STOP_PENDING_MILLIS: u64 = 315_000;
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +73,7 @@ pub struct ServiceConfig {
     pub install_log: InstallLogFn,
     pub build_runtime: BuildRuntimeFn,
     pub spawn_bridge: SpawnBridgeFn,
+    pub session: SessionConfig,
 }
 
 
@@ -87,6 +93,11 @@ pub const PRODUCTION: ServiceConfig = ServiceConfig {
     install_log: install_agent_log,
     build_runtime: new_runtime,
     spawn_bridge: spawn_bridge_thread,
+    session: SessionConfig {
+        pause: sleep_pause,
+        max_cycles: MAX_ROUNDS,
+        cycles: boxed_cycles,
+    },
 };
 
 
@@ -116,10 +127,12 @@ pub fn stop_budget() -> Duration {
 }
 
 
-/// Kill and reap one child, then the appends a stop can still make, each with its whole spool lock budget and one write.
+/// Kill and reap one child, then the appends a stop can still make, each with its whole spool lock budget and one write, then the admin order in flight.
 pub fn computed_stop_budget() -> Duration {
     let lock_budget = SPOOL_LOCK_PAUSE * (SPOOL_REOPEN_ROUNDS * LOCK_ATTEMPTS);
-    Duration::from_secs(KILL_AND_REAP_SECONDS) + (lock_budget + Duration::from_secs(FILE_WRITE_SECONDS)) * STOP_APPENDS
+    Duration::from_secs(KILL_AND_REAP_SECONDS)
+        + (lock_budget + Duration::from_secs(FILE_WRITE_SECONDS)) * STOP_APPENDS
+        + Duration::from_secs(ADMIN_ORDER_SECONDS)
 }
 
 
@@ -196,7 +209,7 @@ pub fn run_prepared(prepared: &Prepared, stops: Receiver<StopReason>, hooks: &Ho
         &prepared.spool,
         config.max_rounds,
         (config.run_fn, config.pace, config.judge),
-        (stop_wait(notified), hooks, Some(Arc::clone(&prepared.gauge))),
+        (stop_wait(notified), hooks, Some(Arc::clone(&prepared.gauge)), config.session),
     ));
     done.store(true, Ordering::SeqCst);
     join_bridge(bridge);
