@@ -84,7 +84,7 @@ async fn public_page(file: AppFile, address: String) -> Result<(), Box<dyn Error
             tracing::warn!(%error, "cannot wait for the stop signal");
         }
     });
-    Ok(run_app_with(file, listener, shutdown, reader).await?)
+    Ok(run_app_with(file, listener, shutdown, (reader, None)).await?)
 }
 
 

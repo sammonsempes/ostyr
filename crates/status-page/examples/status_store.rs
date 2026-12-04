@@ -49,6 +49,7 @@ fn page_config(tenant: &str) -> PageConfig {
         tenant: tenant.to_owned(),
         title: "Status".to_owned(),
         checks: Vec::new(),
+        locations: Vec::new(),
         components: vec![ComponentConfig {
             name: "Website".to_owned(),
             service: SERVICE.to_owned(),

@@ -70,6 +70,7 @@ fn config() -> PageConfig {
         tenant: TENANT.to_string(),
         title: "Acme status".to_string(),
         checks: Vec::new(),
+        locations: Vec::new(),
         components: vec![
             component("Website", "svc-web-internal", Some(MID_PPM)),
             component("API", "svc-api-internal", None),

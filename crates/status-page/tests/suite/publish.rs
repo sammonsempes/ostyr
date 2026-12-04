@@ -131,6 +131,7 @@ fn config() -> PageConfig {
         tenant: TENANT.to_owned(),
         title: "Acme status".to_owned(),
         checks: Vec::new(),
+        locations: Vec::new(),
         components: vec![ComponentConfig {
             name: "Website".to_owned(),
             service: SERVICE.to_owned(),
@@ -626,6 +627,7 @@ fn files(dir: &Path, page: &str, with_pg: bool) -> Result<AppFile, std::io::Erro
         settings_file: dir.join("settings.yaml"),
         audit_file: dir.join("audit.log"),
         pg_file: with_pg.then(|| dir.join("pg.yaml")),
+        checks_fetch: None,
         listen_address: None,
     })
 }
@@ -645,7 +647,7 @@ async fn the_server_serves_the_store_page_once_the_first_read_lands_and_stops_th
         Box::pin(async {
             stopped.await.inspect_err(|error| tracing::warn!(%error, "stop signal dropped")).ok();
         }),
-        Some(reader(&shared)),
+        (Some(reader(&shared)), None),
     ));
     let text = page_with(address, "From the store").await?;
     assert!(text.contains("From the store") && !text.contains(OTHER_TITLE) && !text.contains("Sample incident"));
@@ -719,7 +721,7 @@ async fn the_page_answers_while_the_first_read_hangs_and_the_stop_cancels_the_re
         Box::pin(async {
             stopped.await.inspect_err(|error| tracing::warn!(%error, "stop signal dropped")).ok();
         }),
-        Some(hung),
+        (Some(hung), None),
     ));
     let text = fetch_page(address).await?;
     assert!(text.starts_with("HTTP/1.1 200"), "{text}");
@@ -926,14 +928,14 @@ async fn pg_file_and_the_reader_must_come_together_and_the_tenant_must_be_valid(
     let dir = tempdir()?;
     let shared = shared_with(Vec::new());
     let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let without_reader = run_app_with(files(dir.path(), PAGE, true)?, listener, Box::pin(std::future::ready(())), None).await;
+    let without_reader = run_app_with(files(dir.path(), PAGE, true)?, listener, Box::pin(std::future::ready(())), (None, None)).await;
     assert!(matches!(without_reader, Err(StatusPageError::ReaderMismatch)));
     let other = TcpListener::bind("127.0.0.1:0").await?;
     let without_file = run_app_with(
         files(dir.path(), PAGE, false)?,
         other,
         Box::pin(std::future::ready(())),
-        Some(reader(&shared)),
+        (Some(reader(&shared)), None),
     )
     .await;
     assert!(matches!(without_file, Err(StatusPageError::ReaderMismatch)));
@@ -942,7 +944,7 @@ async fn pg_file_and_the_reader_must_come_together_and_the_tenant_must_be_valid(
         files(dir.path(), BAD_TENANT_PAGE, true)?,
         third,
         Box::pin(std::future::ready(())),
-        Some(reader(&shared)),
+        (Some(reader(&shared)), None),
     )
     .await;
     assert!(matches!(bad, Err(StatusPageError::Pg(_))));

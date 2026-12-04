@@ -1,3 +1,4 @@
+use crate::checks::{is_location, is_stored_check, MAX_LOCATIONS, MAX_RECOVER_AFTER, MAX_STATE_QUERIES, MAX_STATE_WINDOW_SECONDS};
 use crate::error::StatusPageError;
 use crate::model::{ComponentConfig, ComponentState, Limits, PageConfig, RuleConfig};
 use crate::store::{check_marks, check_readable, is_refused};
@@ -65,6 +66,48 @@ pub fn validate_rule(config: &PageConfig, component: &ComponentConfig, rule: &Ru
 }
 
 
+pub fn invalid_checks(field: &'static str, reason: &'static str) -> StatusPageError {
+    StatusPageError::InvalidChecks { field, reason }
+}
+
+
+/// The locations and check ids the state queries are built from, and the bounds that keep a round small.
+pub fn validate_states(config: &PageConfig) -> Result<(), StatusPageError> {
+    let rules: Vec<(&ComponentConfig, &RuleConfig)> = config
+        .components
+        .iter()
+        .filter_map(|component| component.rule.as_ref().map(|rule| (component, rule)))
+        .collect();
+    let distinct: BTreeSet<&str> = config.checks.iter().map(String::as_str).collect();
+    let rule_checks: BTreeSet<&str> = rules.iter().flat_map(|(_, rule)| rule.checks.iter().map(String::as_str)).collect();
+    let unique: BTreeSet<&str> = config.locations.iter().map(String::as_str).collect();
+    check_count("locations", config.locations.len(), MAX_LOCATIONS)?;
+    check_count("state queries", rule_checks.len() * config.locations.len(), MAX_STATE_QUERIES)?;
+    rules.iter().try_for_each(|(component, rule)| {
+        if rule.window_seconds > MAX_STATE_WINDOW_SECONDS {
+            Err(rule_error(component, "window_seconds too large"))
+        } else if rule.recover_after > MAX_RECOVER_AFTER {
+            Err(rule_error(component, "recover_after too large"))
+        } else {
+            Ok(())
+        }
+    })?;
+    if !config.locations.iter().all(|location| is_location(location)) {
+        Err(invalid_checks("locations", "not an ASCII identifier"))
+    } else if unique.len() != config.locations.len() {
+        Err(invalid_checks("locations", "duplicate"))
+    } else if !rules.is_empty() && config.locations.is_empty() {
+        Err(invalid_checks("locations", "a rule needs at least one location"))
+    } else if !config.checks.iter().all(|check| is_stored_check(check)) {
+        Err(invalid_checks("checks", "not a stored check label"))
+    } else if distinct.len() != config.checks.len() {
+        Err(invalid_checks("checks", "duplicate"))
+    } else {
+        Ok(())
+    }
+}
+
+
 pub fn validate_config(config: &PageConfig, limits: &Limits) -> Result<(), StatusPageError> {
     let limit = limits.max_text_bytes;
     check_count("components", config.components.len(), limits.max_components)?;
@@ -80,6 +123,7 @@ pub fn validate_config(config: &PageConfig, limits: &Limits) -> Result<(), Statu
             .as_ref()
             .map_or(Ok(()), |rule| validate_rule(config, component, rule, limits))
     })?;
+    validate_states(config)?;
     let services: BTreeSet<&str> = config.components.iter().map(|component| component.service.as_str()).collect();
     if services.len() == config.components.len() {
         Ok(())

@@ -1,10 +1,11 @@
+use crate::store_model::PublishedRead;
 use crate::types::{NowFn, SharedSettings, SourceConnections};
 use arc_swap::ArcSwapOption;
 use ipnet::IpNet;
 use lru::LruCache;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize};
 use std::sync::{Arc, Mutex};
 
 
@@ -41,7 +42,26 @@ pub struct PageConfig {
     pub title: String,
     #[serde(default)]
     pub checks: Vec<String>,
+    #[serde(default)]
+    pub locations: Vec<String>,
     pub components: Vec<ComponentConfig>,
+}
+
+
+/// One (check, location) the round reads: the widest window and the most samples any rule on the check needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatePair {
+    pub check: String,
+    pub location: String,
+    pub window: u64,
+    pub limit: u64,
+}
+
+
+/// What one round's reader thread holds: the query function and the time since it started (injected in tests).
+pub struct StateFetcher {
+    pub fetch: crate::types::StateFetch,
+    pub elapsed: crate::types::RoundClock,
 }
 
 
@@ -410,6 +430,8 @@ pub struct PageState {
     pub omitted_ongoing_seen: AtomicUsize,
     pub omitted_size_seen: AtomicBool,
     pub refused_seen: (AtomicUsize, AtomicUsize),
+    pub held_read: ArcSwapOption<PublishedRead>,
+    pub states_seen: AtomicU8,
 }
 
 
