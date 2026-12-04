@@ -1,7 +1,10 @@
 use core_api::middleware::rate_key;
-use passkey_enrol::limits::{ENROL_DB_PERMITS, ENROL_PENDING_MAX, ENROL_PENDING_PER_TENANT, ENROL_STARTS_PER_SOURCE};
-use passkey_enrol::registry::{admit_claim, confirm, new_admission, pending, remove, reserve, warn_due, Busy, Refusal, Registry, Reservation};
+use passkey_enrol::limits::{DIGEST_BYTES, ENROL_DB_PERMITS, ENROL_PENDING_MAX, ENROL_PENDING_PER_TENANT, ENROL_STARTS_PER_SOURCE};
+use passkey_enrol::registry::{
+    admit_claim, attach, confirm, new_admission, pending, remove, reserve, warn_due, Busy, Ceremony, Refusal, Registry, Reservation,
+};
 use passkey_enrol::registry::{Admission, ClaimSlot};
+use passkey_enrol::store::Claim;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
@@ -315,4 +318,46 @@ fn a_database_refusal_frees_the_ipv4_behind_a_mapped_address() -> Result<(), Str
     slots.pop();
     assert!(admit_claim(&admission, IpAddr::V4(Ipv4Addr::from(MAPPED))).is_ok());
     Ok(())
+}
+
+
+#[test]
+fn a_ceremony_is_attached_to_its_reserved_entry_and_a_pruned_entry_takes_nothing() -> Result<(), String> {
+    let registry = Registry::default();
+    let now = Instant::now();
+    let reservation = reserve(&registry, now, ip(1), "t1", HOLD).map_err(|refusal| format!("{refusal:?}"))?;
+    attach(&reservation, ceremony("first"));
+    let kept = |held: &Registry| {
+        let state = held.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .entries
+            .iter()
+            .filter_map(|entry| entry.ceremony.as_ref().map(|found| found.ceremony_id.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kept(&registry), vec!["first".to_owned()]);
+    assert!(remove(&registry, confirm(reservation)));
+    let lost = reserve(&registry, now, ip(1), "t1", HOLD).map_err(|refusal| format!("{refusal:?}"))?;
+    assert!(remove(&registry, lost.id));
+    attach(&lost, ceremony("second"));
+    assert!(kept(&registry).is_empty());
+    Ok(())
+}
+
+
+fn ceremony(id: &str) -> Ceremony {
+    Ceremony {
+        ceremony_id: id.to_owned(),
+        claim: Claim {
+            tenant: "t1".to_owned(),
+            user_id: "1".to_owned(),
+            digest: secrecy::SecretBox::new(Box::new([0; DIGEST_BYTES])),
+            generation: 1,
+        },
+        passkey_id: "2".to_owned(),
+        challenge: "c".to_owned(),
+        rp_id: "r".to_owned(),
+        rp_origin: "o".to_owned(),
+        organisation_id: "3".to_owned(),
+    }
 }

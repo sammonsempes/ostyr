@@ -7,10 +7,11 @@ use core_api::types::SharedListener;
 use core_config::load::load_module;
 use passkey_enrol::error::ServeError;
 use passkey_enrol::serve::{
-    enrol_access, finish_code, interrupt_wait, serve_enrol, serve_with, stop_on, wait_for_signals, FINISH_PATH, PAGE_HTML, PAGE_PATH, PAGE_SCRIPT,
-    SCRIPT_PATH, START_PATH, UNAVAILABLE_BODY,
+    enrol_access, finish_code, interrupt_wait, real_http, serve_enrol, serve_with, stop_on, wait_for_signals, FINISH_PATH, PAGE_HTML, PAGE_PATH,
+    PAGE_SCRIPT, SCRIPT_PATH, START_PATH, UNAVAILABLE_BODY,
 };
-use passkey_enrol::types::InterruptWait;
+use passkey_enrol::start::NOT_USABLE_BODY;
+use passkey_enrol::types::{HttpBuilder, InterruptWait};
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply as PgReply};
 use pg_fake::types::Handler;
@@ -59,6 +60,9 @@ const STATUS_UNAVAILABLE: u16 = 503;
 
 
 const STATUS_UNAUTHORIZED: u16 = 401;
+
+
+const STATUS_BAD_REQUEST: u16 = 400;
 
 
 const KEY_BYTES: usize = 32;
@@ -156,9 +160,14 @@ pub struct Running {
 
 
 pub async fn start(arguments: Vec<String>) -> Result<Running, Box<dyn Error>> {
+    start_with(arguments, real_http).await
+}
+
+
+pub async fn start_with(arguments: Vec<String>, build_http: HttpBuilder) -> Result<Running, Box<dyn Error>> {
     let listener = new_listener();
     let running = listener.clone();
-    let task = tokio::spawn(async move { serve_enrol(&arguments, running, None).await });
+    let task = tokio::spawn(async move { serve_with(&arguments, running, None, build_http).await });
     let address = tokio::time::timeout(HANG_GUARD, listening_address(&listener))
         .await?
         .ok_or("the server did not start")?;
@@ -186,9 +195,14 @@ pub async fn stop(running: Running) -> Result<(), Box<dyn Error>> {
 
 
 pub async fn send(address: SocketAddr, method: &str, path: &str, body: &str) -> Result<Reply, Box<dyn Error>> {
+    send_with(address, (method, path), "", body).await
+}
+
+
+pub async fn send_with(address: SocketAddr, (method, path): (&str, &str), extra_headers: &str, body: &str) -> Result<Reply, Box<dyn Error>> {
     let mut stream = TcpStream::connect(address).await?;
     let request = format!(
-        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes()).await?;
@@ -266,13 +280,16 @@ async fn the_four_routes_answer_with_the_page_policy_and_the_forced_headers() ->
     assert_eq!(script.body, PAGE_SCRIPT);
     assert_eq!(header(&script, "content-type"), vec!["text/javascript; charset=utf-8"]);
     assert_r8(&script, true);
-    for path in [START_PATH, FINISH_PATH] {
-        let reply = send(running.address, "POST", path, "{}").await?;
-        assert_eq!(reply.status, STATUS_UNAVAILABLE, "{path}");
-        assert_eq!(reply.body, UNAVAILABLE_BODY);
-        assert_eq!(header(&reply, "content-type"), vec!["application/json"]);
-        assert_r8(&reply, false);
-    }
+    let finish = send(running.address, "POST", FINISH_PATH, "{}").await?;
+    assert_eq!(finish.status, STATUS_UNAVAILABLE);
+    assert_eq!(finish.body, UNAVAILABLE_BODY);
+    assert_eq!(header(&finish, "content-type"), vec!["application/json"]);
+    assert_r8(&finish, false);
+    let start_refused = send(running.address, "POST", START_PATH, "{}").await?;
+    assert_eq!(start_refused.status, STATUS_BAD_REQUEST);
+    assert_eq!(start_refused.body, NOT_USABLE_BODY);
+    assert_eq!(header(&start_refused, "content-type"), vec!["application/json"]);
+    assert_r8(&start_refused, false);
     let other = send(running.address, "GET", "/enrol/other", "").await?;
     assert_eq!(other.status, STATUS_UNAUTHORIZED);
     stop(running).await

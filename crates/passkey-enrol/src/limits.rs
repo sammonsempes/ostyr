@@ -126,3 +126,10 @@ pub const ENROL_PENDING_MAX: usize = 64;
 
 /// Claim statements running at once.
 pub const ENROL_DB_PERMITS: usize = 8;
+
+
+/// How long a started ceremony (and its claim) holds a code.
+pub const ENROL_CEREMONY_SECONDS: u64 = 300;
+
+
+pub const CEREMONY_ID_BYTES: usize = 32;
