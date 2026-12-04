@@ -40,6 +40,8 @@ pub mod osquery;
 pub mod quarantine;
 #[cfg(target_os = "linux")]
 pub mod reboot;
+#[cfg(target_os = "linux")]
+pub mod restore;
 #[cfg(unix)]
 pub mod run;
 #[cfg(unix)]
