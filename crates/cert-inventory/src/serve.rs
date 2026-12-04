@@ -1,12 +1,15 @@
 //! The `ostyr-certs` service: the local certificate scan stored for one tenant on a schedule, until the interrupt wait resolves; logs on stderr.
 
 
+use crate::alerting::{expiry_alerts, store_expiry_alerts};
 use crate::error::{InventoryStoreError, RoundError};
 use crate::model::{CertRecord, ScanOutcome, Source, SourceKind, StoreCounts, StoreLimits};
 use crate::scan::{scan, ScanSettings, MAX_DEPTH_CEILING, MAX_ROOTS};
 use crate::store::{store_records, DEFAULT_LIMITS, MIGRATIONS, MIGRATION_NAMESPACE, SOURCE_EXTRA_BYTES};
 use crate::types::{InterruptFn, InterruptWait, ReloadSignals, ServiceFuture, StopWatchFn, WaitFn};
+use alerts::error::StoreError;
 use alerts::pg::pg_executor;
+use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
@@ -111,6 +114,8 @@ pub struct RoundReport {
     pub examined: usize,
     pub scan_errors: usize,
     pub counts: StoreCounts,
+    pub alerts_computed: usize,
+    pub alerts_inserted: usize,
     pub gaps: RoundGaps,
 }
 
@@ -440,7 +445,10 @@ pub fn block_on_with_grace(future: ServiceFuture<'_>, grace: Duration) -> Result
 
 pub async fn migrate_store(pg: &PgSettings) -> Result<Vec<String>, PgError> {
     let client = connect(pg).await?;
-    migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS, Duration::from_secs(pg.statement_timeout_secs)).await
+    let deadline = Duration::from_secs(pg.statement_timeout_secs);
+    let mut applied = migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS, deadline).await?;
+    applied.extend(migrate(&client, ALERT_NAMESPACE, &ALERT_MIGRATIONS, deadline).await?);
+    Ok(applied)
 }
 
 
@@ -578,7 +586,9 @@ pub fn report(result: &Result<RoundReport, RoundError>) {
         Ok(round) => {
             let counts = round.counts;
             let (records, examined, scan_errors) = (round.records, round.examined, round.scan_errors);
+            let (alerts_computed, alerts_inserted) = (round.alerts_computed, round.alerts_inserted);
             info!(?counts, records, examined, scan_errors, "scan round stored");
+            info!(alerts_computed, alerts_inserted, "round expiry alerts stored");
             report_gaps(&round.gaps);
         }
         Err(failure) => report_failure(failure),
@@ -590,7 +600,9 @@ pub fn report(result: &Result<RoundReport, RoundError>) {
 pub fn outcome_unknown(error: &InventoryStoreError) -> bool {
     matches!(
         error,
-        InventoryStoreError::Pg(PgError::ClientDeadline { .. } | PgError::Client(_)) | InventoryStoreError::BadRow { .. }
+        InventoryStoreError::Pg(PgError::ClientDeadline { .. } | PgError::Client(_))
+            | InventoryStoreError::BadRow { .. }
+            | InventoryStoreError::Lease(StoreError::Pg(PgError::ClientDeadline { .. } | PgError::Client(_)) | StoreError::BadRow { .. })
     )
 }
 
@@ -601,7 +613,9 @@ pub fn failure_class(failure: &RoundError) -> &'static str {
         RoundError::Scan(_) => "scan_task",
         RoundError::Pg(_) => "connect",
         RoundError::Store { source, .. } if outcome_unknown(source) => UNKNOWN_CLASS,
+        RoundError::Alerts { source, .. } if outcome_unknown(source) => UNKNOWN_CLASS,
         RoundError::Store { .. } => "store",
+        RoundError::Alerts { .. } => "alerts",
     }
 }
 
@@ -610,6 +624,7 @@ pub fn failure_class(failure: &RoundError) -> &'static str {
 pub fn progress_of(failure: &RoundError) -> (usize, StoreCounts) {
     match failure {
         RoundError::Store { path_index, counts, .. } => (*path_index, *counts),
+        RoundError::Alerts { counts, .. } => (0, *counts),
         RoundError::Scan(_) | RoundError::Pg(_) => (0, StoreCounts::default()),
     }
 }
@@ -713,11 +728,21 @@ pub async fn one_round(pg: &PgSettings, scope: &TenantScope, live: &CertSettings
             })?,
         );
     }
+    let scanned: Vec<CertRecord> = outcome.records.iter().map(|entry| entry.record.clone()).collect();
+    let alerts = expiry_alerts(scope, &scanned, now);
+    let alerts_computed = alerts.len();
+    let alerts_inserted = store_expiry_alerts(&exec, scope, &alerts).await.map_err(|cause| RoundError::Alerts {
+        counts,
+        computed: alerts_computed,
+        source: Box::new(InventoryStoreError::Lease(cause)),
+    })?;
     Ok(RoundReport {
         records: outcome.records.len(),
         examined: outcome.examined,
         scan_errors: outcome.errors.len() + outcome.errors_omitted,
         counts,
+        alerts_computed,
+        alerts_inserted,
         gaps: gaps_of(&outcome, max_files),
     })
 }
