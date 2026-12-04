@@ -11,6 +11,7 @@ use crate::kill::{pid_namespace_inode, production_kill_env, read_self_cgroup_fil
 use crate::metrics::run_metrics;
 use crate::model::{LinuxFile, MetricsEnv, Paths, StateDir, Totals, UpdateEnv, LINUX_MODULE, NFT_PATH, SYSTEMCTL_PATH};
 use crate::nft::run_nft;
+use crate::quarantine::{production_quarantine_env, protected_files};
 use crate::reboot::production_reboot_env;
 use crate::run::run_source;
 use crate::sensor::{monotonic_seconds, run_sensor, run_update_command, SensorEnv};
@@ -159,6 +160,7 @@ pub async fn run_linux_with(
             kill: Some(admin_executor.as_ref()),
             reboot: Some(admin_executor.as_ref()),
             stop: Some(admin_executor.as_ref()),
+            quarantine: Some(admin_executor.as_ref()),
             restart: Some(restart_ref),
         };
         let runs = run_agent_cycles(agent_ref, dirs_ref, max_polls, pause, &executors).await;
@@ -202,6 +204,12 @@ pub async fn run_linux_with(
     let channel_addresses = endpoint_addresses(&agent)?;
     let kill_env = production_kill_env(read_self_cgroup_file);
     let reboot_env = production_reboot_env();
+    let quarantine_audit: Arc<core_config::types::SharedAuditFn> = Arc::from(shared_log_audit(&log));
+    let quarantine_env = production_quarantine_env(
+        protected_files(path, &file, &agent, &file.agent_file),
+        kill_env.own_cgroup.as_deref(),
+        quarantine_audit,
+    );
     let admin_audit = shared_log_audit(&log);
     let admin_env = AdminEnv {
         run: run_nft,
@@ -215,6 +223,7 @@ pub async fn run_linux_with(
         kill: &kill_env,
         reboot: &reboot_env,
         stop: &stop_env,
+        quarantine: &quarantine_env,
     };
     let stopping = AtomicBool::new(false);
     let admin = run_admin_worker(admin_orders, &admin_env, &stopping);

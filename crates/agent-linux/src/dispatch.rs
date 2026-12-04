@@ -2,6 +2,7 @@ use crate::error::IsolationError;
 use crate::isolation::{is_absent, isolate, list_arguments, status_audited, IsolationEnv};
 use crate::kill::{attempt, kill_entry, KillEnv, KillNotes, KillTarget, INVALID_PID};
 use crate::model::{Endpoint, IsolationSettings, LinuxFile, StateDir};
+use crate::quarantine::{settle_quarantine, QuarantineEnv, QuarantineTarget};
 use crate::reboot::{reboot_entry, schedule, RebootEnv, RebootTarget};
 use crate::settings::invalid_isolation_settings;
 use crate::stop::{settle_stop, StopEnv};
@@ -56,7 +57,7 @@ pub const REASON_FAILED: &str = "failed";
 
 
 /// The four actions the Linux agent runs itself besides the shell; a kill carries its target, never the command.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AdminKind {
     Ping,
     CollectStatus,
@@ -74,11 +75,12 @@ pub enum AdminKind {
     Stop {
         resume_after_seconds: u32,
     },
+    Quarantine(QuarantineTarget),
 }
 
 
 /// One verified command handed to the worker: its kind and its sequence only, never the command itself.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdminOrder {
     pub kind: AdminKind,
     pub sequence: u64,
@@ -98,10 +100,11 @@ pub struct AdminEnv<'a> {
     pub kill: &'a KillEnv,
     pub reboot: &'a RebootEnv,
     pub stop: &'a StopEnv,
+    pub quarantine: &'a QuarantineEnv,
 }
 
 
-pub fn kind_name(kind: AdminKind) -> &'static str {
+pub fn kind_name(kind: &AdminKind) -> &'static str {
     match kind {
         AdminKind::Ping => "ping",
         AdminKind::CollectStatus => "collect_status",
@@ -109,6 +112,7 @@ pub fn kind_name(kind: AdminKind) -> &'static str {
         AdminKind::Kill { .. } => "kill",
         AdminKind::Reboot { .. } => "reboot",
         AdminKind::Stop { .. } => "stop",
+        AdminKind::Quarantine(_) => "quarantine",
     }
 }
 
@@ -144,6 +148,11 @@ pub fn order_of(command: &Command) -> Option<AdminOrder> {
         Action::Stop { resume_after_seconds } => Some(AdminKind::Stop {
             resume_after_seconds: *resume_after_seconds,
         }),
+        Action::Quarantine { path, sha256, size } => Some(AdminKind::Quarantine(QuarantineTarget {
+            path: path.clone(),
+            sha256: sha256.clone(),
+            size: *size,
+        })),
         _ => None,
     };
     kind.map(|accepted| AdminOrder {
@@ -160,7 +169,7 @@ pub fn admin_queue() -> (Sender<AdminOrder>, Receiver<AdminOrder>) {
 
 /// Queues one order; once a Stop is queued (`latch`) every later order is `Busy`, and a Stop that does not fit gives the latch back.
 pub fn queue_order(queue: &Sender<AdminOrder>, latch: &AtomicBool, order: AdminOrder) -> Result<(), ExecuteRefusal> {
-    let kind = kind_name(order.kind);
+    let kind = kind_name(&order.kind);
     let sequence = order.sequence;
     let ends = matches!(order.kind, AdminKind::Stop { .. });
     let latched = if ends {
@@ -230,9 +239,9 @@ pub fn isolation_env<'a>(env: &AdminEnv<'a>) -> IsolationEnv<'a> {
 
 
 /// Runs one order; the success text is the status line of the audit.
-pub async fn run_order(env: &AdminEnv<'_>, order: AdminOrder) -> Result<String, IsolationError> {
+pub async fn run_order(env: &AdminEnv<'_>, order: &AdminOrder) -> Result<String, IsolationError> {
     match order.kind {
-        AdminKind::Kill { .. } | AdminKind::Reboot { .. } | AdminKind::Stop { .. } => Err(IsolationError::Usage),
+        AdminKind::Kill { .. } | AdminKind::Reboot { .. } | AdminKind::Stop { .. } | AdminKind::Quarantine(_) => Err(IsolationError::Usage),
         AdminKind::Ping => Ok("pong".to_owned()),
         AdminKind::CollectStatus => {
             let (file, digest) = read_settings(env.settings_file)?;
@@ -285,13 +294,13 @@ pub async fn table_state(env: &AdminEnv<'_>) -> &'static str {
 
 
 /// True when the failure came after the settings and channel checks, so a table may have been left.
-pub fn apply_failed(order: AdminOrder, outcome: &Result<String, IsolationError>) -> bool {
+pub fn apply_failed(order: &AdminOrder, outcome: &Result<String, IsolationError>) -> bool {
     order.kind == AdminKind::Isolate && matches!(outcome, Err(error) if matches!(reason_of(error), REASON_MISMATCH | REASON_TIMEOUT | REASON_FAILED))
 }
 
 
-pub fn command_entry(tenant: &str, order: AdminOrder, outcome: &Result<String, IsolationError>, table: Option<&str>) -> NewEntry {
-    let kind = kind_name(order.kind);
+pub fn command_entry(tenant: &str, order: &AdminOrder, outcome: &Result<String, IsolationError>, table: Option<&str>) -> NewEntry {
+    let kind = kind_name(&order.kind);
     let (result, reason, status) = match outcome {
         Ok(text) => ("ok", None, Some(text.clone())),
         Err(error) => ("failed", Some(reason_of(error)), None),
@@ -343,7 +352,7 @@ pub async fn settle_reboot(env: &AdminEnv<'_>, sequence: u64, target: RebootTarg
 
 /// Runs the order: a kill through `settle_kill`, any other one through `settle_admin`.
 pub async fn settle_order(env: &AdminEnv<'_>, order: AdminOrder) {
-    match order.kind {
+    match order.kind.clone() {
         AdminKind::Kill { pid, start_ticks, boot_id } => settle_kill(env, order.sequence, KillTarget { pid, start_ticks, boot_id }).await,
         AdminKind::Reboot {
             prompt_user,
@@ -364,15 +373,16 @@ pub async fn settle_order(env: &AdminEnv<'_>, order: AdminOrder) {
         AdminKind::Stop { resume_after_seconds } => {
             settle_stop(env.stop, env.state, env.tenant, env.audit, order.sequence, resume_after_seconds).await
         }
-        AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate => settle_admin(env, order).await,
+        AdminKind::Quarantine(target) => settle_quarantine(env.quarantine, env.state, env.tenant, env.audit, order.sequence, target).await,
+        AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate => settle_admin(env, &order).await,
     }
 }
 
 
 /// Runs the order, audits kind, sequence and result, and asks the channel to redial after a successful isolation.
-pub async fn settle_admin(env: &AdminEnv<'_>, order: AdminOrder) {
+pub async fn settle_admin(env: &AdminEnv<'_>, order: &AdminOrder) {
     let outcome = run_order(env, order).await;
-    let kind = kind_name(order.kind);
+    let kind = kind_name(&order.kind);
     let sequence = order.sequence;
     let result = if outcome.is_ok() { "ok" } else { "failed" };
     tracing::info!(kind, sequence, result, "admin command settled");
@@ -395,7 +405,7 @@ pub async fn run_admin_worker(orders: Receiver<AdminOrder>, env: &AdminEnv<'_>, 
     ReceiverStream::new(orders)
         .fold(0, |count, order| async move {
             if stopping.load(Ordering::SeqCst) {
-                let kind = kind_name(order.kind);
+                let kind = kind_name(&order.kind);
                 let sequence = order.sequence;
                 tracing::warn!(kind, sequence, "admin command not started at stop, command lost");
                 count
