@@ -1,4 +1,5 @@
 use crate::settings::SHIPPED;
+use crate::support::{pg_file, write_secret};
 use core_api::middleware::{PAGE_CSP, SECURITY_HEADERS};
 use core_api::model::Requirement;
 use core_api::server::{listening_address, new_listener, stop_listener};
@@ -6,10 +7,14 @@ use core_api::types::SharedListener;
 use core_config::load::load_module;
 use passkey_enrol::error::ServeError;
 use passkey_enrol::serve::{
-    enrol_access, finish_code, interrupt_wait, serve_enrol, stop_on, wait_for_signals, FINISH_PATH, PAGE_HTML, PAGE_PATH, PAGE_SCRIPT, SCRIPT_PATH,
-    START_PATH, UNAVAILABLE_BODY,
+    enrol_access, finish_code, interrupt_wait, serve_enrol, serve_with, stop_on, wait_for_signals, FINISH_PATH, PAGE_HTML, PAGE_PATH, PAGE_SCRIPT,
+    SCRIPT_PATH, START_PATH, UNAVAILABLE_BODY,
 };
 use passkey_enrol::types::InterruptWait;
+use pg_fake::certs::{loopback, make_pki};
+use pg_fake::fake::{self, Fake, Mode, Reply as PgReply};
+use pg_fake::types::Handler;
+use rcgen::SanType;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
@@ -17,6 +22,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -31,6 +37,12 @@ pub const HANG_GUARD: Duration = Duration::from_secs(60);
 
 
 const REFUSED_STATUSES: [u16; 3] = [STATUS_UNAUTHORIZED, STATUS_UNAVAILABLE, STATUS_UNAUTHORIZED];
+
+
+const RELOAD_POLLS: u32 = 400;
+
+
+const RELOAD_POLL: Duration = Duration::from_millis(50);
 
 
 const KEY_FILL: u8 = 5;
@@ -76,10 +88,48 @@ pub fn module_for(dir: &Path) -> Result<String, Box<dyn Error>> {
 }
 
 
-pub fn files_for(dir: &Path) -> Result<Vec<String>, Box<dyn Error>> {
+pub struct Env {
+    pub arguments: Vec<String>,
+    pub fake: Fake,
+}
+
+
+pub const TOKEN_TEXT: &str = "enrol-service-token";
+
+
+pub fn quiet() -> Handler {
+    Arc::new(|_sql| PgReply::Done)
+}
+
+
+pub fn files_for(dir: &Path, port: u16, ca_pem: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let token = dir.join("token");
+    write_secret(&token, TOKEN_TEXT.as_bytes())?;
+    fs::write(dir.join("zitadel-ca.pem"), ca_pem)?;
+    let pg = pg_file(dir, port, ca_pem)?;
     let enrol = dir.join("enrol.yaml");
-    fs::write(&enrol, SHIPPED)?;
+    let text = SHIPPED
+        .replace("/etc/ostyr-passkey-enrol/pg.yaml", &pg.display().to_string())
+        .replace("/run/secrets/enrol_zitadel_token", &token.display().to_string())
+        .replace(
+            "/etc/ostyr-passkey-enrol/zitadel-ca.pem",
+            &dir.join("zitadel-ca.pem").display().to_string(),
+        );
+    fs::write(&enrol, text)?;
     Ok(vec![module_for(dir)?, enrol.display().to_string()])
+}
+
+
+pub async fn env_with(dir: &Path, handler: Handler) -> Result<Env, Box<dyn Error>> {
+    let pki = make_pki(SanType::IpAddress(loopback()))?;
+    let fake = fake::start(Mode::Tls(pki.server), "p", handler).await?;
+    let arguments = files_for(dir, fake.port, &pki.ca_pem)?;
+    Ok(Env { arguments, fake })
+}
+
+
+pub async fn env(dir: &Path) -> Result<Env, Box<dyn Error>> {
+    env_with(dir, quiet()).await
 }
 
 
@@ -200,7 +250,8 @@ fn the_access_table_holds_exactly_the_four_public_routes() -> Result<(), Box<dyn
 #[tokio::test(flavor = "multi_thread")]
 async fn the_four_routes_answer_with_the_page_policy_and_the_forced_headers() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
-    let running = start(files_for(dir.path())?).await?;
+    let environment = env(dir.path()).await?;
+    let running = start(environment.arguments.clone()).await?;
     let page = send(running.address, "GET", PAGE_PATH, "").await?;
     assert_eq!(page.status, STATUS_OK);
     assert_eq!(page.body, PAGE_HTML);
@@ -227,7 +278,8 @@ async fn the_four_routes_answer_with_the_page_policy_and_the_forced_headers() ->
 #[tokio::test(flavor = "multi_thread")]
 async fn the_shipped_module_settings_refuse_every_login_route_without_a_session() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
-    let arguments = files_for(dir.path())?;
+    let environment = env(dir.path()).await?;
+    let arguments = environment.arguments.clone();
     let loaded = load_module(Path::new(arguments.first().ok_or("no module file")?))?;
     for key in loaded.settings.keys() {
         assert!(!key.starts_with("oidc") && key != "webauthn" && key != "zitadel_login", "{key}");
@@ -263,7 +315,8 @@ async fn the_shipped_module_settings_refuse_every_login_route_without_a_session(
 #[tokio::test]
 async fn a_start_with_the_wrong_arguments_or_files_fails_before_serving() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
-    let arguments = files_for(dir.path())?;
+    let environment = env(dir.path()).await?;
+    let arguments = environment.arguments.clone();
     let module = arguments.first().ok_or("no module")?.clone();
     let enrol = arguments.get(1).ok_or("no enrol file")?.clone();
     assert!(matches!(start_refused(&[]).await?, Err(ServeError::Usage)));
@@ -288,7 +341,8 @@ async fn a_start_with_the_wrong_arguments_or_files_fails_before_serving() -> Res
 #[tokio::test(flavor = "multi_thread")]
 async fn a_module_file_that_core_api_refuses_is_a_server_error() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
-    let arguments = files_for(dir.path())?;
+    let environment = env(dir.path()).await?;
+    let arguments = environment.arguments.clone();
     let module = arguments.first().ok_or("no module")?;
     fs::remove_file(dir.path().join("compromised.txt"))?;
     let result = start_refused(&arguments).await?;
@@ -300,7 +354,8 @@ async fn a_module_file_that_core_api_refuses_is_a_server_error() -> Result<(), B
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resolved_stop_wait_stops_the_server_and_a_failed_one_does_not() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
-    let running = start(files_for(dir.path())?).await?;
+    let environment = env(dir.path()).await?;
+    let running = start(environment.arguments.clone()).await?;
     let failed: InterruptWait = Box::pin(async { Err(std::io::Error::other("no signals")) });
     stop_on(running.listener.clone(), failed).await;
     assert_eq!(send(running.address, "GET", PAGE_PATH, "").await?.status, STATUS_OK);
@@ -334,4 +389,62 @@ fn the_exit_code_is_zero_after_a_clean_stop_and_one_with_a_line_for_an_error() -
     assert_eq!(finish_code(Err(ServeError::Usage), &mut failed)?, 1);
     assert!(String::from_utf8(failed)?.starts_with("usage: ostyr-passkey-enrol"));
     Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_service_migrates_its_namespace_before_it_serves() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let mut environment = env(dir.path()).await?;
+    let running = start(environment.arguments.clone()).await?;
+    let statements = crate::support::drain(&mut environment.fake.statements);
+    assert!(crate::support::count_of(&statements, "'passkey_enrol'") > 0, "{statements:?}");
+    stop(running).await
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_migration_or_a_bad_ca_file_or_a_failing_builder_fails_the_start() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let failing: Handler = Arc::new(|sql| {
+        if sql.contains("passkey_enrolment_codes") {
+            PgReply::Error("XX000")
+        } else {
+            PgReply::Done
+        }
+    });
+    let environment = env_with(dir.path(), failing).await?;
+    assert!(matches!(start_refused(&environment.arguments).await?, Err(ServeError::Pg(_))));
+    let other = tempdir()?;
+    let healthy = env(other.path()).await?;
+    fs::remove_file(other.path().join("zitadel-ca.pem"))?;
+    assert!(matches!(start_refused(&healthy.arguments).await?, Err(ServeError::Server(_))));
+    let refused = serve_with(&healthy.arguments, new_listener(), None, |_settings| Err(ServeError::Usage)).await;
+    assert!(matches!(refused, Err(ServeError::Usage)));
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_settings_files_reload_while_the_service_runs() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let environment = env(dir.path()).await?;
+    let running = start(environment.arguments.clone()).await?;
+    let audit = dir.path().join("audit.log");
+    let enrol = dir.path().join("enrol.yaml");
+    let pg = dir.path().join("pg.yaml");
+    fs::write(&enrol, fs::read_to_string(&enrol)?.replace("rp_name: Ostyr", "rp_name: Live"))?;
+    fs::write(&pg, fs::read_to_string(&pg)?.replace("database: ostyr", "database: other"))?;
+    let mut text = String::new();
+    for _poll in 0..RELOAD_POLLS {
+        if !(text.contains("enrol.yaml") && text.contains("pg.yaml")) {
+            tokio::time::sleep(RELOAD_POLL).await;
+            text = fs::read_to_string(&audit).unwrap_or_else(|error| error.to_string());
+        }
+    }
+    assert!(
+        text.contains("config.reload") && text.contains("enrol.yaml") && text.contains("pg.yaml"),
+        "{text}"
+    );
+    stop(running).await
 }

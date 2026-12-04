@@ -1,14 +1,17 @@
 //! The enrolment settings file: a strict ASCII reader, then typed checks that fail with fixed text.
 
 use core_api::passkey::{valid_origin, valid_rp_id};
-use core_api::zitadel_login::{bare_https_origin, is_digits, is_visible_text, ID_MAX_DIGITS};
+use core_api::zitadel_login::{bare_https_origin, is_digits, is_visible_text, read_token, ID_MAX_DIGITS};
 use core_config::error::ConfigError;
 use core_config::parse::{open_regular, parse_document, read_text_capped};
+use core_config::reload::{open_engine, ReloadContext, ReloadEngine};
 use core_config::strict::{refuse, refuse_features, refuse_forbidden_bytes, Rules};
+use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
 use core_pg::scope::tenant_scope;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use url::Url;
 
 
@@ -22,6 +25,18 @@ pub const MAX_RP_NAME_CHARS: usize = 64;
 
 
 pub const MAX_PATH_CHARS: usize = 255;
+
+
+pub const FORBIDDEN_TOKEN_ROOTS: [&str; 3] = ["/proc", "/sys", "/dev"];
+
+
+pub const ACTOR: &str = "passkey-enrol";
+
+
+pub const AUDIT_TENANT: &str = "default";
+
+
+pub const RELOAD_REQUEST: &str = "passkey-enrol-reload";
 
 
 pub const INVALID_SYNTAX: &str = "the settings file is not valid YAML";
@@ -44,13 +59,15 @@ pub struct TenantOrganisation {
 }
 
 
-/// `pg_settings` and `credential_token_file` are absolute paths (the token is read per call, never here).
+/// `pg_settings`, `credential_token_file` and `ca_file` are absolute paths; `pg_settings` and `ca_file` are read at start only, the token per call.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrolSettings {
     pub pg_settings: PathBuf,
     pub zitadel_base_url: String,
     pub credential_token_file: PathBuf,
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
     pub rp_id: String,
     pub rp_origin: String,
     pub rp_name: String,
@@ -76,10 +93,16 @@ pub fn is_clean_path(path: &Path) -> bool {
 
 
 pub fn check_paths(settings: &EnrolSettings, file: &str) -> Result<(), ConfigError> {
-    if is_clean_path(&settings.pg_settings) && is_clean_path(&settings.credential_token_file) {
-        Ok(())
+    let token = &settings.credential_token_file;
+    if !(is_clean_path(&settings.pg_settings) && is_clean_path(token) && settings.ca_file.iter().all(|path| is_clean_path(path))) {
+        Err(refused(
+            file,
+            "pg_settings, credential_token_file and ca_file must be clean absolute paths",
+        ))
+    } else if FORBIDDEN_TOKEN_ROOTS.iter().any(|root| token.starts_with(root)) {
+        Err(refused(file, "credential_token_file must not be under /proc, /sys or /dev"))
     } else {
-        Err(refused(file, "pg_settings and credential_token_file must be clean absolute paths"))
+        Ok(())
     }
 }
 
@@ -135,10 +158,80 @@ pub fn parse_enrol_settings(text: &str, file: &str) -> Result<EnrolSettings, Con
 }
 
 
-/// One capped read of a regular file, judged on the opened handle.
+/// One capped read of a regular file, judged on the opened handle; the token file is then opened through core-api's private open and judged on that handle.
 pub fn load_enrol_settings(path: &Path) -> Result<EnrolSettings, ConfigError> {
     let file = path.display().to_string();
     let mut handle = open_regular(path, &file)?;
     let text = read_text_capped(&mut handle, &file, MAX_SETTINGS_BYTES)?;
-    parse_enrol_settings(&text, &file)
+    let settings = parse_enrol_settings(&text, &file)?;
+    read_token(&settings.credential_token_file).map_err(|_| refused(&file, "credential_token_file is not a private regular file with a token"))?;
+    Ok(settings)
+}
+
+
+/// The Zitadel origin every request path is built from: `bare_https_origin`'s result, never the settings text.
+pub fn zitadel_origin(settings: &EnrolSettings) -> Result<String, ConfigError> {
+    bare_https_origin(&settings.zitadel_base_url).ok_or_else(|| refused("settings", "zitadel_base_url must be a bare https origin"))
+}
+
+
+pub fn path_text(path: Option<&PathBuf>) -> String {
+    path.map_or_else(String::new, |value| value.display().to_string())
+}
+
+
+/// One entry per setting, so the diff of a reload names what changed (a tenant map as `tenant=organisation` pairs).
+pub fn enrol_state(settings: &EnrolSettings) -> ConfigState {
+    let tenants: Vec<String> = settings
+        .tenants
+        .iter()
+        .map(|entry| format!("{}={}", entry.tenant, entry.organisation_id))
+        .collect();
+    [
+        ("pg_settings", settings.pg_settings.display().to_string()),
+        ("zitadel_base_url", settings.zitadel_base_url.clone()),
+        ("credential_token_file", settings.credential_token_file.display().to_string()),
+        ("ca_file", path_text(settings.ca_file.as_ref())),
+        ("rp_id", settings.rp_id.clone()),
+        ("rp_origin", settings.rp_origin.clone()),
+        ("rp_name", settings.rp_name.clone()),
+        ("tenants", tenants.join(",")),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect()
+}
+
+
+/// The first call returns the baseline the caller read; a later one reads the file and refuses a changed `pg_settings` or `ca_file` (start only).
+pub fn enrol_loader(path: PathBuf, baseline: EnrolSettings) -> Box<LoaderFn<EnrolSettings>> {
+    let seeded = AtomicBool::new(false);
+    Box::new(move || {
+        if seeded.swap(true, Ordering::SeqCst) {
+            let current = load_enrol_settings(&path)?;
+            if current.pg_settings == baseline.pg_settings && current.ca_file == baseline.ca_file {
+                Ok(current)
+            } else {
+                Err(refused(
+                    "settings",
+                    "pg_settings and ca_file are read at start only, restart the service to change them",
+                ))
+            }
+        } else {
+            Ok(baseline.clone())
+        }
+    })
+}
+
+
+/// The reload engine of the enrolment file over a baseline already read; a later invalid or start-only-changing file is refused and the old settings stay.
+pub fn open_enrol_engine(path: PathBuf, baseline: EnrolSettings, audit: Box<SharedAuditFn>) -> Result<ReloadEngine<EnrolSettings>, ConfigError> {
+    let context = ReloadContext {
+        actor_id: ACTOR.to_owned(),
+        tenant: AUDIT_TENANT.to_owned(),
+        module: ACTOR.to_owned(),
+        target: path.display().to_string(),
+        request_id: RELOAD_REQUEST.to_owned(),
+    };
+    open_engine(enrol_loader(path, baseline), enrol_state, Vec::new(), audit, context)
 }

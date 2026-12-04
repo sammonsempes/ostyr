@@ -54,7 +54,7 @@ const TIMEOUT_MILLIS: u64 = 300_000;
 const GRPC_NOT_FOUND: u8 = 5;
 
 
-fn locked<Held>(mutex: &Mutex<Held>) -> MutexGuard<'_, Held> {
+pub fn locked<Held>(mutex: &Mutex<Held>) -> MutexGuard<'_, Held> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -71,7 +71,7 @@ fn transport() -> Result<HttpResponse, io::Error> {
 }
 
 
-fn http_of(answer: Answer, log: &Log) -> ZitadelHttpFn {
+pub fn http_of(answer: Answer, log: &Log) -> ZitadelHttpFn {
     let seen = Arc::clone(log);
     Box::new(move |request: Request<Vec<u8>>, _limits| {
         locked(&seen).push(Seen {
@@ -99,7 +99,7 @@ fn bad_token() -> TokenFn {
 }
 
 
-fn claim_of(user: &str) -> Claim {
+pub fn claim_of(user: &str) -> Claim {
     Claim {
         tenant: "acme".to_owned(),
         user_id: user.to_owned(),
