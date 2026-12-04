@@ -285,6 +285,7 @@ pub fn fixture(dir: &Path) -> Result<Fixture, Box<dyn std::error::Error>> {
             certificate: server_tls.certificate,
             key: server_tls.key,
             agent_ca: server_tls.agent_ca,
+            device_ca: None,
             revocation_file: write_file(dir, "revoked.yaml", "revoked_serials: []\n", WORLD_READABLE_MODE)?,
             settings_file: write_file(dir, "settings.yaml", "{}\n", WORLD_READABLE_MODE)?,
             audit_file: dir.join("server-audit.log"),

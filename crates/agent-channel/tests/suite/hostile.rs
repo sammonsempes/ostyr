@@ -226,7 +226,7 @@ async fn start_mute_server(platform: &Platform, dir: &Path) -> Result<SocketAddr
     let paths = server_paths(dir, platform)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    let acceptor = TlsAcceptor::from(server_config(&paths)?);
+    let acceptor = TlsAcceptor::from(server_config(&paths)?.config);
     tokio::spawn(async move {
         match listener.accept().await {
             Ok((stream, _peer)) => match acceptor.accept(stream).await {

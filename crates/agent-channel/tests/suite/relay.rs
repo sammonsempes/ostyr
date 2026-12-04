@@ -183,6 +183,7 @@ async fn other_name_server(rig: &Rig, name: &str) -> Result<RunningServer, Box<d
         certificate: files.certificate,
         key: files.key,
         agent_ca: write_file(&directory, "agent-ca.pem", &rig.platform.agent_ca.pem, WORLD_READABLE_MODE)?,
+        device_ca: None,
     };
     start_server(&paths).await
 }
@@ -831,6 +832,7 @@ async fn a_pinned_endpoint_that_dies_after_selection_ends_the_run_and_keeps_the_
         certificate: server.certificate.clone(),
         key: server.key.clone(),
         agent_ca: server.agent_ca.clone(),
+        device_ca: None,
     };
     let single = crate::harness::start_single(&paths).await?;
     agent.server = single.address.to_string();

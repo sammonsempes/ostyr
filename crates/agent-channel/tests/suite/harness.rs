@@ -10,7 +10,7 @@ use agent_channel::server::{run_connection, serve};
 use agent_channel::services::channel_router;
 use agent_channel::settings::settings_of;
 use agent_channel::tls::{client_config, parse_private_key, provider, read_certificates, read_private_key, root_store, server_config};
-use agent_channel::types::{SharedClientConfig, SharedState};
+use agent_channel::types::{AgentOnlyVerifier, SharedClientConfig, SharedState};
 use axum::Router;
 use rustls::{ClientConfig, SupportedProtocolVersion};
 use std::error::Error;
@@ -82,6 +82,7 @@ pub fn server_paths(dir: &Path, platform: &Platform) -> Result<ServerTlsPaths, B
         certificate: files.certificate,
         key: files.key,
         agent_ca: write_file(dir, "agent-ca.pem", &platform.agent_ca.pem, WORLD_READABLE_MODE)?,
+        device_ca: None,
     })
 }
 
@@ -177,12 +178,13 @@ pub async fn start_single_with(paths: &ServerTlsPaths, revocation: Revocation) -
 }
 
 
-pub fn single_admission(state: &SharedState) -> Admission {
+pub fn single_admission(state: &SharedState, agent_only: Option<AgentOnlyVerifier>) -> Admission {
     let (_never_evicted, evicted) = oneshot::channel();
     Admission {
         connections: Arc::new(Semaphore::new(settings_of(state).max_total_connections)),
         capacity: settings_of(state).max_total_connections,
         evicted,
+        agent_only,
     }
 }
 
@@ -191,10 +193,12 @@ pub async fn start_single_state(paths: &ServerTlsPaths, revocation: Revocation, 
     init_logging()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    let acceptor = TlsAcceptor::from(server_config(paths)?);
+    let tls = server_config(paths)?;
+    let acceptor = TlsAcceptor::from(tls.config);
+    let agent_only = tls.agent_only;
     let handle = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.map_err(|error| ChannelError::Handshake(error_class(&error)))?;
-        let admission = single_admission(&state);
+        let admission = single_admission(&state, agent_only);
         run_connection(stream, acceptor, channel_router(Arc::clone(&state)), state, revocation.watcher, admission).await
     });
     Ok(SingleServer {
