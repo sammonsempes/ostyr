@@ -1,0 +1,11 @@
+name: ostyr-passkey-enrol
+version: 0.0.0
+listen: 0.0.0.0:8443
+settings:
+  tls_certificate: /run/secrets/enrol_tls_cert
+  tls_key: /run/secrets/enrol_tls_key
+  accounts_store: /var/lib/ostyr-passkey-enrol/accounts.json
+  audit_log: /var/lib/ostyr-passkey-enrol/audit.log
+  key_file: /run/secrets/enrol_store_key
+  compromised_list: /etc/ostyr-passkey-enrol/compromised.txt
+  trusted_forwarders: 172.29.63.10
