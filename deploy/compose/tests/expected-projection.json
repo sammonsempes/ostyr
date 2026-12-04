@@ -70,6 +70,10 @@
       "file": "secrets/api_tls.key",
       "name": "ostyr_api_tls_key"
     },
+    "certs_pg_password": {
+      "file": "secrets/certs_pg_password",
+      "name": "ostyr_certs_pg_password"
+    },
     "clickhouse_events_password": {
       "file": "secrets/clickhouse_events_password",
       "name": "ostyr_clickhouse_events_password"
@@ -204,6 +208,88 @@
     }
   },
   "services": {
+    "certs": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/usr/local/bin/ostyr-certs",
+        "/etc/ostyr/certs.yaml"
+      ],
+      "depends_on": {
+        "postgres": {
+          "condition": "service_healthy",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "image": "ostyr-platform:local",
+      "networks": {
+        "default": null
+      },
+      "pull_policy": "never",
+      "read_only": true,
+      "restart": "unless-stopped",
+      "secrets": [
+        {
+          "source": "certs_pg_password",
+          "target": "/run/secrets/certs_pg_password"
+        },
+        {
+          "source": "api_tls_cert",
+          "target": "/srv/certs/api_tls.crt"
+        },
+        {
+          "source": "gateway_tls_cert",
+          "target": "/srv/certs/gateway_tls.crt"
+        },
+        {
+          "source": "nats_server_cert",
+          "target": "/srv/certs/nats_server.crt"
+        },
+        {
+          "source": "clickhouse_server_cert",
+          "target": "/srv/certs/clickhouse_server.crt"
+        },
+        {
+          "source": "pg_server_cert",
+          "target": "/srv/certs/pg_server.crt"
+        },
+        {
+          "source": "zitadel_tls_cert",
+          "target": "/srv/certs/zitadel_server.crt"
+        },
+        {
+          "source": "pg_ca",
+          "target": "/srv/certs/pg_ca.crt"
+        },
+        {
+          "source": "agent_ca",
+          "target": "/srv/certs/agent_ca.crt"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "user": "65524:65524",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config",
+          "target": "/etc/ostyr",
+          "type": "bind"
+        },
+        {
+          "source": "certsstate",
+          "target": "/var/lib/ostyr-certs",
+          "type": "volume",
+          "volume": {}
+        }
+      ]
+    },
     "chschema": {
       "cap_drop": [
         "ALL"
@@ -1509,6 +1595,9 @@
   "volumes": {
     "alertsstate": {
       "name": "ostyr_alertsstate"
+    },
+    "certsstate": {
+      "name": "ostyr_certsstate"
     },
     "chdata": {
       "name": "ostyr_chdata"

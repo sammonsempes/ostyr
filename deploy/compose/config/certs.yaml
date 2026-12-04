@@ -1,0 +1,9 @@
+tenant: default
+pg_settings: /etc/ostyr/certs-pg.yaml
+audit_file: /var/lib/ostyr-certs/audit.log
+roots: [/srv/certs]
+host: ostyr-platform
+interval_seconds: 3600
+max_depth: 2
+deadline_seconds: 30
+max_certs: 1000

@@ -1,0 +1,5 @@
+host: postgres
+database: ostyr
+user: ostyr_service
+password_file: /run/secrets/certs_pg_password
+ca_file: /srv/certs/pg_ca.crt

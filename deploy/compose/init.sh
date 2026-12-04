@@ -20,6 +20,7 @@ readonly METRICS_UID=65528
 readonly ALERTS_UID=65527
 readonly DETECTION_UID=65526
 readonly NATSINIT_UID=65525
+readonly CERTS_UID=65524
 readonly CERT_DAYS=825
 readonly KEY_BYTES=32
 readonly ALNUM='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
@@ -50,7 +51,7 @@ readonly NATS_JS_PREFIX=JS.EVENTS.API
 readonly NATS_DEAD_SUBJECT='dead.events.*'
 readonly NATS_PULL_THRESHOLD=60s
 readonly NATS_CONSUMERS=(SIEM:siem_ingest:siem-ingest METRICS:metrics_ingest:metrics-ingest DETECTION:detection:detection)
-readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin)
+readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin)
 readonly CLICKHOUSE_USERS=(schema ingest reader metrics events)
 readonly CLICKHOUSE_SUBNET=172.29.63.0/24
 readonly CLICKHOUSE_DATABASE=ostyr
@@ -179,6 +180,7 @@ expected_owner() {
     metricalerts_pg_password | metricalerts_clickhouse_password) printf '%s:%s' "$ALERTS_UID" "$ALERTS_UID" ;;
     detection_pg_password | nats_detection_password) printf '%s:%s' "$DETECTION_UID" "$DETECTION_UID" ;;
     nats_init_password) printf '%s:%s' "$NATSINIT_UID" "$NATSINIT_UID" ;;
+    certs_pg_password) printf '%s:%s' "$CERTS_UID" "$CERTS_UID" ;;
     zitadel_server.key | zitadel_masterkey | zitadel_db.yaml | zitadel-out/login-client.pat | zitadel-settings/oidc-client-secret) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
     *) printf '0:0' ;;
     esac
@@ -187,7 +189,7 @@ expected_owner() {
 expected_mode() {
     case "$1" in
     *.crt) printf '644' ;;
-    playbooks_pg_password | metrics_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password | nats_init_password) printf '400' ;;
+    playbooks_pg_password | metrics_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password | nats_init_password | certs_pg_password) printf '400' ;;
     clickhouse_events_password) printf '400' ;;
     *) printf '600' ;;
     esac
@@ -733,6 +735,7 @@ make_copy_file metricalerts_clickhouse_password clickhouse_reader_password
 make_copy_file metrics_pg_password pg_service_password
 make_copy_file detection_pg_password pg_service_password
 make_copy_file nats_init_password nats_admin_password
+make_copy_file certs_pg_password pg_service_password
 make_masterkey
 make_random_file zitadel_db_password base64
 make_zitadel_db_yaml
