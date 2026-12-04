@@ -1,0 +1,69 @@
+/// Shortest lifetime of an issued code, in minutes.
+pub const MIN_TTL_MINUTES: u32 = 1;
+
+
+/// Longest lifetime of an issued code, in minutes.
+pub const MAX_TTL_MINUTES: u32 = 1_440;
+
+
+/// Lifetime of an issued code when `--ttl` is absent, in minutes.
+pub const DEFAULT_TTL_MINUTES: u32 = 60;
+
+
+pub const SECONDS_PER_MINUTE: u64 = 60;
+
+
+/// Shortest time a claim holds a code.
+pub const MIN_CLAIM_SECONDS: u64 = 10;
+
+
+/// Longest time a claim holds a code.
+pub const MAX_CLAIM_SECONDS: u64 = 300;
+
+
+/// Unspent rows of one tenant, open or not yet purged, at which `issue` refuses.
+pub const MAX_OPEN_CODES_PER_TENANT: i64 = 64;
+
+
+/// A code is burnt after this many claims.
+pub const MAX_CLAIMS: i32 = 5;
+
+
+/// A spent row is kept this many days as the record of the identity it minted, then purged by the next issue of its tenant.
+pub const SPENT_RETENTION_DAYS: i32 = 30;
+
+
+pub const CODE_BYTES: usize = 16;
+
+
+/// 16 bytes in lowercase hex.
+pub const CODE_CHARS: usize = 32;
+
+
+pub const DIGEST_BYTES: usize = 32;
+
+
+pub const SERIAL_BYTES: usize = 16;
+
+
+/// Highest bit of the first serial byte: set would make the DER integer negative.
+pub const SERIAL_SIGN_BIT: u8 = 0x80;
+
+
+pub const AGENT_ID_PREFIX: &str = "android-";
+
+
+/// 16 random bytes in lowercase hex.
+pub const AGENT_ID_HEX_CHARS: usize = 32;
+
+
+pub const MAX_TTL_DIGITS: usize = 4;
+
+
+pub const MAX_SETTINGS_BYTES: u64 = 16_384;
+
+
+pub const MAX_PATH_CHARS: usize = 255;
+
+
+pub const MAX_CA_BYTES: u64 = 65_536;
