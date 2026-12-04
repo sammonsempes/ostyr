@@ -286,7 +286,7 @@ fn the_query_binds_everything_as_parameters_on_the_raw_table_with_a_limit() -> T
     let query = state_query(&scope, &hostile, NOW)?;
     assert!(!query.sql.contains("OR 1=1") && !query.sql.contains("DROP") && !query.sql.contains(TENANT) && !query.sql.contains(METRIC_NAME));
     assert!(query.sql.contains("= {tenant:String}"));
-    assert!(query.sql.contains("min(`value`)") && query.sql.contains("FROM `metric_samples`"));
+    assert!(query.sql.contains("if(countIf(NOT isFinite(`value`)) > 0, nan, min(`value`))") && query.sql.contains("FROM `metric_samples`"));
     assert!(query.sql.contains("ORDER BY `ts` DESC\nLIMIT {limit:UInt64}"));
     assert!(query.sql.contains("> toDateTime64({from:UInt64}") && query.sql.contains("< toDateTime64({to:UInt64}"));
     assert_eq!(param(&query, "tenant").as_deref(), Some(TENANT));

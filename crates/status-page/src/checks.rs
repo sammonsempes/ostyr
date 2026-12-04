@@ -118,7 +118,7 @@ pub fn state_plan(config: &PageConfig) -> Vec<StatePair> {
 }
 
 
-/// Raw table, one second buckets, `min(value)` so a failed sample wins its second; tenant, metric, both labels, bounds and the limit are parameters only.
+/// Raw table, one second buckets, `if(countIf(NOT isFinite(value)) > 0, nan, min(value))` so a failed or non-finite sample wins its second; tenant, metric, both labels, bounds and the limit are parameters only.
 pub fn state_query(scope: &TenantScope, pair: &StatePair, now: u64) -> Result<MetricQuery, StateFault> {
     let table = MetricsTable::Raw;
     let labels = [
@@ -130,7 +130,7 @@ pub fn state_query(scope: &TenantScope, pair: &StatePair, now: u64) -> Result<Me
     let time = quote_identifier(time_column(table)).map_err(|_refused| StateFault::Query)?;
     let tenant_column = quote_identifier(TENANT_COLUMN).map_err(|_refused| StateFault::Query)?;
     let sql = format!(
-        "SELECT toUnixTimestamp({time}) AS `ts`, min(`value`) AS `value`\nFROM {name}\nWHERE {tenant_column} = {{tenant:String}}\n    AND `metric` = {{metric:String}}\n    AND {time} > toDateTime64({{from:UInt64}}, 3, 'UTC')\n    AND {time} < toDateTime64({{to:UInt64}}, 3, 'UTC')\n{}GROUP BY `ts`\nORDER BY `ts` DESC\nLIMIT {{limit:UInt64}}\n",
+        "SELECT toUnixTimestamp({time}) AS `ts`, if(countIf(NOT isFinite(`value`)) > 0, nan, min(`value`)) AS `value`\nFROM {name}\nWHERE {tenant_column} = {{tenant:String}}\n    AND `metric` = {{metric:String}}\n    AND {time} > toDateTime64({{from:UInt64}}, 3, 'UTC')\n    AND {time} < toDateTime64({{to:UInt64}}, 3, 'UTC')\n{}GROUP BY `ts`\nORDER BY `ts` DESC\nLIMIT {{limit:UInt64}}\n",
         clauses.concat()
     );
     let base = vec![
