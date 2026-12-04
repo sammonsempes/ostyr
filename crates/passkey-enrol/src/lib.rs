@@ -4,6 +4,7 @@ pub mod ceremony;
 pub mod code;
 pub mod error;
 pub mod limits;
+pub mod registry;
 pub mod serve;
 pub mod settings;
 pub mod store;
