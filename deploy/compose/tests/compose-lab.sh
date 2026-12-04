@@ -437,6 +437,21 @@ expect "the ingest secret files have the expected owners and modes" test "$(remo
     = "clickhouse_ingest_password 600 65529:65529 nats_siem_password 600 65529:65529 clickhouse_metrics_password 600 65528:65528 nats_metrics_password 600 65528:65528 metricalerts_pg_password 400 65527:65527 metricalerts_clickhouse_password 400 65527:65527"
 expect "the metrics database password copy is 400 for 65528 and equals pg_service_password" remote "cd compose && sudo stat -c '%a %u:%g' secrets/metrics_pg_password | grep -qx '400 65528:65528' && sudo cmp secrets/metrics_pg_password secrets/pg_service_password"
 expect "the metricalerts copies equal their sources" remote "cd compose && sudo cmp secrets/metricalerts_pg_password secrets/pg_service_password && sudo cmp secrets/metricalerts_clickhouse_password secrets/clickhouse_reader_password"
+certs_container="$(service_container certs)"
+certs_proofs="$(remote "cd compose && sudo bash tests/certs-proof.sh secrets/ca.crt $certs_container")"
+printf '%s\n' "$certs_proofs"
+for certificate_file in api_tls.crt gateway_tls.crt nats_server.crt clickhouse_server.crt pg_server.crt zitadel_server.crt ca.crt agent_ca.crt; do
+    expect "$certificate_file is in the certificate inventory with its expiry, read back through GET /certificates" grep -qx "cert $certificate_file 1 1" <<<"$certs_proofs"
+done
+expect "the inventory holds exactly the eight platform certificates" grep -qx 'listed_items 8' <<<"$certs_proofs"
+expect "the certs container mounts exactly eight certificate files and no key, nats.conf or users file" test "$(grep -c -x -e 'mounts 8' -e 'key_mounts 0' <<<"$certs_proofs")" = 2
+expect "the certs container mounts only its own password copy" grep -qx 'password_mounts 1' <<<"$certs_proofs"
+expect "certs runs as its own uid 65524" test "$(inspect_service certs '{{.Config.User}}')" = 65524:65524
+expect "the certs password copy is 400 for 65524 and equals pg_service_password" remote "cd compose && sudo stat -c '%a %u:%g' secrets/certs_pg_password | grep -qx '400 65524:65524' && sudo cmp secrets/certs_pg_password secrets/pg_service_password"
+expect "the certs root filesystem is read-only" test "$(inspect_service certs '{{.HostConfig.ReadonlyRootfs}}')" = true
+expect "the certs service drops every capability" test "$(inspect_service certs '{{.HostConfig.CapDrop}}')" = "[ALL]"
+expect "the certs service has no-new-privileges" test "$(inspect_service certs '{{.HostConfig.SecurityOpt}}')" = "[no-new-privileges:true]"
+expect "certs publishes no port" test -z "$(published_ports certs)"
 events_before_attacks="$(nats_box admin nats_admin_password stream info events --json | sed -n 's/.*"messages": *\([0-9]*\).*/\1/p' | head -n 1)"
 dead_before_attacks="$(nats_box admin nats_admin_password stream info dead --json | sed -n 's/.*"messages": *\([0-9]*\).*/\1/p' | head -n 1)"
 expect "siem_ingest cannot publish an event" test "$(nats_box siem_ingest nats_siem_password pub events.default x 2>&1 | grep -c -i 'permissions violation')" -ge 1
