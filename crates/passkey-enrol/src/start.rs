@@ -197,33 +197,40 @@ pub async fn run_start(runtime: &Arc<Runtime>, peer: IpAddr, body: &[u8], fill: 
 }
 
 
+/// One `enrol.passkey` record: tenant, Zitadel user and a fixed reason, never the code, a digest or the ceremony id.
+pub fn append_note(app: &SharedState, request_id: &str, note: &AuditNote, outcome: Outcome) -> Result<(), AuditError> {
+    let identity = app.identity.load();
+    append_declared(
+        &app.audit,
+        NewEntry {
+            timestamp: (app.clock)(),
+            actor: Actor {
+                kind: ActorKind::User,
+                id: AUDIT_ACTOR.to_owned(),
+            },
+            tenant: identity.tenant.clone(),
+            module: identity.module.clone(),
+            action: AUDIT_ACTION.to_owned(),
+            target: note.user_id.clone(),
+            outcome,
+            request_id: request_id.to_owned(),
+            justification: None,
+            parameters: [("tenant".to_owned(), note.tenant.clone()), ("reason".to_owned(), note.reason.to_owned())]
+                .into_iter()
+                .collect(),
+        },
+        &AUDIT_KEYS,
+    )
+    .map(|_record| ())
+}
+
+
 /// One `enrol.passkey` failure record for a refusal after the claim; none for a refusal before it.
 pub fn audit_refused(app: &SharedState, request_id: &str, refused: &Refused) -> Result<(), AuditError> {
-    refused.audited.iter().try_for_each(|note| {
-        let identity = app.identity.load();
-        append_declared(
-            &app.audit,
-            NewEntry {
-                timestamp: (app.clock)(),
-                actor: Actor {
-                    kind: ActorKind::User,
-                    id: AUDIT_ACTOR.to_owned(),
-                },
-                tenant: identity.tenant.clone(),
-                module: identity.module.clone(),
-                action: AUDIT_ACTION.to_owned(),
-                target: note.user_id.clone(),
-                outcome: Outcome::Failure,
-                request_id: request_id.to_owned(),
-                justification: None,
-                parameters: [("tenant".to_owned(), note.tenant.clone()), ("reason".to_owned(), note.reason.to_owned())]
-                    .into_iter()
-                    .collect(),
-            },
-            &AUDIT_KEYS,
-        )
-        .map(|_record| ())
-    })
+    refused
+        .audited
+        .iter()
+        .try_for_each(|note| append_note(app, request_id, note, Outcome::Failure))
 }
 
 

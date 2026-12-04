@@ -1,15 +1,16 @@
 //! The HTTP shell of the enrolment service on core-api: four public routes, the page and its script, the start route, finish answering a fixed 503.
 
 use crate::error::ServeError;
-use crate::limits::ENROL_DB_PERMITS;
-use crate::registry::{new_admission, Admission, Registry};
+use crate::finish::finish_endpoint;
+use crate::limits::{ENROL_DB_PERMITS, ENROL_FINISH_MAX};
+use crate::registry::{new_admission, new_finish_admission, Admission, FinishAdmission, Registry};
 use crate::settings::{load_enrol_settings, open_enrol_engine, zitadel_origin, EnrolSettings};
 use crate::start::start_endpoint;
 use crate::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use crate::types::{HttpBuilder, InterruptWait};
 use crate::zitadel::ZitadelTarget;
 use axum::http::header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::HeaderValue;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Router};
@@ -107,18 +108,13 @@ pub async fn script_endpoint() -> Response {
 }
 
 
-pub async fn unavailable_endpoint() -> Response {
-    (StatusCode::SERVICE_UNAVAILABLE, [(CONTENT_TYPE, JSON_TYPE)], UNAVAILABLE_BODY).into_response()
-}
-
-
 /// The four routes and no other; core-api's own routes stay mounted and refuse without a session.
 pub fn enrol_router() -> Router<SharedState> {
     Router::new()
         .route(PAGE_PATH, get(page_endpoint))
         .route(SCRIPT_PATH, get(script_endpoint))
         .route(START_PATH, post(start_endpoint))
-        .route(FINISH_PATH, post(unavailable_endpoint))
+        .route(FINISH_PATH, post(finish_endpoint))
 }
 
 
@@ -148,6 +144,7 @@ pub struct Runtime {
     pub http: ZitadelHttpFn,
     pub registry: Registry,
     pub admission: Admission,
+    pub finish: FinishAdmission,
 }
 
 
@@ -290,6 +287,7 @@ pub async fn serve_with(
         http,
         registry: Registry::default(),
         admission: new_admission(ENROL_DB_PERMITS),
+        finish: new_finish_admission(ENROL_FINISH_MAX),
     });
     tracing::info!(tenants, "enrolment settings loaded");
     tokio::spawn(announce(listener.clone()));

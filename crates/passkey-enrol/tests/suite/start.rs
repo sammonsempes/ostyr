@@ -236,7 +236,7 @@ async fn kit_with(tweak: fn(&mut EnrolSettings)) -> Result<Kit, Box<dyn Error>> 
 }
 
 
-fn runtime_on(dir: &Path, pg: &Path, tweak: fn(&mut EnrolSettings), log: &Log) -> Result<Built, Box<dyn Error>> {
+pub fn runtime_on(dir: &Path, pg: &Path, tweak: fn(&mut EnrolSettings), log: &Log) -> Result<Built, Box<dyn Error>> {
     let enrol_file = dir.join("enrol.yaml");
     fs::write(
         &enrol_file,
@@ -252,6 +252,7 @@ fn runtime_on(dir: &Path, pg: &Path, tweak: fn(&mut EnrolSettings), log: &Log) -
         http: logging_stand_in(log),
         registry: Registry::default(),
         admission: new_admission(ENROL_DB_PERMITS),
+        finish: passkey_enrol::registry::new_finish_admission(passkey_enrol::limits::ENROL_FINISH_MAX),
     });
     Ok((runtime, vec![enrol_entries, pg_entries]))
 }
@@ -679,6 +680,7 @@ async fn a_reload_during_the_start_leaves_the_ceremony_and_the_registration_on_t
         http: reloading,
         registry: Registry::default(),
         admission: new_admission(ENROL_DB_PERMITS),
+        finish: passkey_enrol::registry::new_finish_admission(passkey_enrol::limits::ENROL_FINISH_MAX),
     });
     let reply = run_start(&runtime, ip(1), body_of("acme", &code()).as_bytes(), fill_pattern)
         .await

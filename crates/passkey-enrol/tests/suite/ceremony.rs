@@ -324,6 +324,46 @@ fn the_client_data_challenge_must_equal_ours() -> Result<(), Box<dyn Error>> {
 
 
 #[test]
+fn the_expected_origin_is_compared_in_its_browser_serialisation() -> Result<(), Box<dyn Error>> {
+    let credential_text = good_json()?.to_string();
+    let credential = parse_credential(credential_text.as_bytes())?;
+    let same = [
+        "https://enrol.example.test/",
+        "https://ENROL.example.test",
+        "https://enrol.example.test:443",
+        "https://enrol.example.test/.",
+        "https://enrol%2eexample.test",
+        "https://enrol.example.test/path?query#fragment",
+    ];
+    for form in same {
+        assert_eq!(check_credential(&credential, CHALLENGE, (RP_ID, form)), Ok(()), "{form}");
+    }
+    let different = [
+        "https://evil.example.test",
+        "http://enrol.example.test",
+        "https://enrol.example.test:8443",
+        "not a url",
+        "data:text/plain,x",
+        "",
+    ];
+    for form in different {
+        assert_eq!(
+            check_credential(&credential, CHALLENGE, (RP_ID, form)),
+            Err(CeremonyError::ClientData),
+            "{form}"
+        );
+    }
+    let slashed = client_data("webauthn.create", CHALLENGE, "https://enrol.example.test/");
+    assert_eq!(run(&slashed, &good_attestation()?)?, Some(CeremonyError::ClientData));
+    assert_eq!(
+        passkey_enrol::ceremony::canonical_origin("https://A.example.test:443/x"),
+        Some("https://a.example.test".to_owned())
+    );
+    Ok(())
+}
+
+
+#[test]
 fn the_client_data_origin_must_equal_ours() -> Result<(), Box<dyn Error>> {
     let foreign = client_data("webauthn.create", CHALLENGE, "https://evil.example.test");
     assert_eq!(run(&foreign, &good_attestation()?)?, Some(CeremonyError::ClientData));

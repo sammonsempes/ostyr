@@ -133,3 +133,11 @@ pub const ENROL_CEREMONY_SECONDS: u64 = 300;
 
 
 pub const CEREMONY_ID_BYTES: usize = 32;
+
+
+/// Finish runs one folded source may have in flight.
+pub const ENROL_FINISH_PER_SOURCE: usize = 2;
+
+
+/// Finish runs in flight in the whole service.
+pub const ENROL_FINISH_MAX: usize = 16;
