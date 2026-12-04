@@ -5,7 +5,7 @@ use crate::model::{CertRecord, ExpiryState};
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use alerts::model::{Alert, Severity};
-use alerts::store::{insert_alerts, summarise, MAX_ALERTS_PER_INSERT};
+use alerts::store::{check_alert, insert_alerts, summarise, MAX_ALERTS_PER_INSERT, MAX_ENTITY_CHARS, MAX_TITLE_CHARS};
 use alerts::types::Executor;
 use core_pg::scope::{tenant_of, TenantScope};
 use serde_json::json;
@@ -126,11 +126,13 @@ pub fn alert_of(scope: &TenantScope, record: &CertRecord, now: i64) -> Option<Al
     let date = date_of(record.not_after)?;
     let tenant = tenant_of(scope).to_owned();
     let name = cn_of(&record.subject);
-    let label: String = name.map_or_else(
-        || record.fingerprint_sha256.chars().take(FINGERPRINT_SHORT_CHARS).collect(),
-        str::to_owned,
-    );
     let verb = if state == STATE_EXPIRED { "expired on" } else { "expires on" };
+    let short: String = record.fingerprint_sha256.chars().take(FINGERPRINT_SHORT_CHARS).collect();
+    let named = name
+        .map(|cn| format!("Certificate {cn} {verb} {date}"))
+        .filter(|title| title.chars().count() <= MAX_TITLE_CHARS);
+    let rule_title = named.unwrap_or_else(|| format!("Certificate {short} {verb} {date}"));
+    let host_name = name.filter(|cn| cn.chars().count() <= MAX_ENTITY_CHARS).map(str::to_owned);
     let event_ids = vec![format!("sha256:{}", record.fingerprint_sha256), format!("state:{state}")];
     let created_micros = micros_of(now);
     let state_start = state_start_of(record, state);
@@ -138,11 +140,11 @@ pub fn alert_of(scope: &TenantScope, record: &CertRecord, now: i64) -> Option<Al
         id: alert_id(&tenant, EXPIRY_RULE_ID, &event_ids),
         tenant,
         rule_id: EXPIRY_RULE_ID.to_owned(),
-        rule_title: format!("Certificate {label} {verb} {date}"),
+        rule_title,
         severity,
         event_time: micros_of(state_start).to_string(),
         created_micros,
-        host_name: name.map(str::to_owned),
+        host_name,
         user_name: None,
         event_ids,
         summary: summarise(&json!({
@@ -211,4 +213,24 @@ pub async fn store_expiry_alerts(exec: Executor<'_, '_>, scope: &TenantScope, al
         inserted += insert_alerts(exec, scope, batch).await?;
     }
     Ok(inserted)
+}
+
+
+/// Alerts the store would accept, and how many were refused by `check_alert` and left out.
+pub fn storable(scope: &TenantScope, alerts: Vec<Alert>) -> (Vec<Alert>, usize) {
+    let total = alerts.len();
+    let kept: Vec<Alert> = alerts.into_iter().filter(|alert| check_alert(scope, alert).is_ok()).collect();
+    let refused = total - kept.len();
+    (kept, refused)
+}
+
+
+/// Stores the alerts that pass `check_alert` alone; answers how many were new and how many were refused.
+pub async fn store_checked(exec: Executor<'_, '_>, scope: &TenantScope, alerts: Vec<Alert>) -> Result<(usize, usize), StoreError> {
+    let (kept, refused) = storable(scope, alerts);
+    let inserted = store_expiry_alerts(exec, scope, &kept).await?;
+    if refused > 0 {
+        tracing::warn!(refused, category = "check_alert", "expiry alerts refused by the alert store checks");
+    }
+    Ok((inserted, refused))
 }
