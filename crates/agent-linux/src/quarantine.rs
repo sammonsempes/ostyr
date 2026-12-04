@@ -226,6 +226,8 @@ pub enum Step {
     AfterRead,
     BeforeRename,
     AfterRename,
+    BeforeCreate,
+    AfterCreate,
 }
 
 
@@ -512,10 +514,17 @@ pub fn cgroup_pids(env: &QuarantineEnv) -> Result<Vec<u32>, Fault> {
 }
 
 
-/// Rebuilt for each order: the state directory, the listed directories, the listed files and every file mapped by the agent, PID 1 and the agent's cgroup.
-pub fn build_protected(env: &QuarantineEnv, state: &StateDir) -> Result<Protected, Fault> {
+/// The directories no order may cross: the state directory and the listed system directories (a restore needs only these).
+pub fn protected_directories(env: &QuarantineEnv, state: &StateDir) -> Result<Vec<FileId>, Fault> {
     let mut directories = identities(&env.directories)?;
     directories.push(identity_of(&fstat(&state.handle)?));
+    Ok(directories)
+}
+
+
+/// Rebuilt for each order: the state directory, the listed directories, the listed files and every file mapped by the agent, PID 1 and the agent's cgroup.
+pub fn build_protected(env: &QuarantineEnv, state: &StateDir) -> Result<Protected, Fault> {
+    let directories = protected_directories(env, state)?;
     let mut pids = env.pids.clone();
     pids.extend(cgroup_pids(env)?);
     if pids.len() > env.limits.max_processes {

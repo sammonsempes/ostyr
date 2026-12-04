@@ -100,6 +100,9 @@ const THIRD_SEQUENCE: u64 = 3;
 const WORKER_ROOM: usize = 4;
 
 
+const EXECUTOR_KINDS: usize = 8;
+
+
 const FOURTH_SEQUENCE: u64 = 4;
 
 
@@ -1606,35 +1609,85 @@ fn a_supported_action_without_its_executor_and_every_other_action_is_refused_and
 
 
 #[test]
-fn the_two_new_actions_reach_no_executor_even_when_every_executor_is_present() -> TestResult {
+fn only_the_restore_reaches_the_quarantine_executor_and_nothing_else_is_executed() -> TestResult {
     let _logging = scoped_logging();
     let (sender, mut receiver) = mpsc::channel(WORKER_ROOM);
-    let calls = AtomicU32::new(0);
-    let admit: &ExecuteFn<'_> = &|_command| {
-        calls.fetch_add(1, Ordering::SeqCst);
+    let shell_calls = AtomicU32::new(0);
+    let shell_admit: &ExecuteFn<'_> = &|_command| {
+        shell_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let ping_calls = AtomicU32::new(0);
+    let ping_admit: &ExecuteFn<'_> = &|_command| {
+        ping_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let collect_status_calls = AtomicU32::new(0);
+    let collect_status_admit: &ExecuteFn<'_> = &|_command| {
+        collect_status_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let isolate_calls = AtomicU32::new(0);
+    let isolate_admit: &ExecuteFn<'_> = &|_command| {
+        isolate_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let kill_calls = AtomicU32::new(0);
+    let kill_admit: &ExecuteFn<'_> = &|_command| {
+        kill_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let reboot_calls = AtomicU32::new(0);
+    let reboot_admit: &ExecuteFn<'_> = &|_command| {
+        reboot_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let stop_calls = AtomicU32::new(0);
+    let stop_admit: &ExecuteFn<'_> = &|_command| {
+        stop_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let quarantine_calls = AtomicU32::new(0);
+    let quarantine_admit: &ExecuteFn<'_> = &|_command| {
+        quarantine_calls.fetch_add(1, Ordering::SeqCst);
         Ok(())
     };
     let executors = Executors {
-        shell: Some(admit),
-        ping: Some(admit),
-        collect_status: Some(admit),
-        isolate: Some(admit),
-        kill: Some(admit),
-        reboot: Some(admit),
-        stop: Some(admit),
-        quarantine: Some(admit),
+        shell: Some(shell_admit),
+        ping: Some(ping_admit),
+        collect_status: Some(collect_status_admit),
+        isolate: Some(isolate_admit),
+        kill: Some(kill_admit),
+        reboot: Some(reboot_admit),
+        stop: Some(stop_admit),
+        quarantine: Some(quarantine_admit),
         restart: None,
     };
+    let counts = || {
+        [
+            shell_calls.load(Ordering::SeqCst),
+            ping_calls.load(Ordering::SeqCst),
+            collect_status_calls.load(Ordering::SeqCst),
+            isolate_calls.load(Ordering::SeqCst),
+            kill_calls.load(Ordering::SeqCst),
+            reboot_calls.load(Ordering::SeqCst),
+            stop_calls.load(Ordering::SeqCst),
+            quarantine_calls.load(Ordering::SeqCst),
+        ]
+    };
     let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
-    let actions = [Action::RestoreQuarantine { entry: 1, sha256 }, Action::Scan { path: "/tmp".to_owned() }];
-    actions.into_iter().for_each(|action| {
-        assert_eq!(
-            dispatch_command(&sender, &executors, action_command(FIRST, action)),
-            Err(ExecuteRefusal::Unsupported)
-        )
-    });
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        dispatch_command(&sender, &executors, action_command(FIRST, Action::Scan { path: "/tmp".to_owned() })),
+        Err(ExecuteRefusal::Unsupported)
+    );
+    assert_eq!(counts(), [0; EXECUTOR_KINDS]);
     assert!(receiver.try_recv().is_err());
+    assert_eq!(
+        dispatch_command(&sender, &executors, action_command(FIRST, Action::RestoreQuarantine { entry: 1, sha256 })),
+        Ok(())
+    );
+    assert_eq!(counts(), [0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(receiver.try_recv()?.sequence, FIRST);
     Ok(())
 }
 
