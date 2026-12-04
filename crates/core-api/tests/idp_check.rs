@@ -78,6 +78,9 @@ const CONCURRENT: usize = 20;
 const FLOOD: usize = 25;
 
 
+const REPLY_GUARD: Duration = Duration::from_secs(60);
+
+
 const WAIT_ATTEMPTS: usize = 100_000;
 
 
@@ -670,12 +673,18 @@ async fn twenty_concurrent_privileged_requests_on_one_session_make_one_call() ->
         CONCURRENT + OTHER_REQUESTS
     );
     assert_eq!(calls(&zit), 1);
-    let mut attempts = 0;
-    while !lock_flights_empty(&fx) && attempts < WAIT_ATTEMPTS {
-        tokio::task::yield_now().await;
-        attempts += 1;
+    flights_done(&fx).await?;
+    Ok(())
+}
+
+
+async fn flights_done(fx: &Fixture) -> TestResult {
+    let flights = std::mem::take(&mut *fx.state.idp_flights.lock().unwrap_or_else(PoisonError::into_inner));
+    for mut flight in flights.into_values() {
+        let ended = timeout(HANG_GUARD, flight.wait_for(|_| false)).await?;
+        assert!(ended.is_err());
     }
-    assert!(lock_flights_empty(&fx));
+    assert!(lock_flights_empty(fx));
     Ok(())
 }
 
@@ -968,13 +977,10 @@ async fn logout_revokes_first_and_deletes_the_zitadel_session_without_waiting_fo
             .map_err(|error| error.to_string())
     });
     timeout(HANG_GUARD, zit.arrived.notified()).await?;
-    let mut attempts = 0;
-    while !logout.is_finished() && attempts < WAIT_ATTEMPTS {
-        tokio::task::yield_now().await;
-        attempts += 1;
-    }
-    assert!(logout.is_finished(), "the reply waited for the Zitadel delete");
-    assert_eq!(logout.await?, Ok(STATUS_NO_CONTENT));
+    let replied = timeout(REPLY_GUARD, logout)
+        .await
+        .map_err(|_| "the reply waited for the Zitadel delete")?;
+    assert_eq!(replied?, Ok(STATUS_NO_CONTENT));
     assert!(!session_exists(&fx, &token));
     assert_eq!(status_of(&fx.router, "/auth/me", &token).await?, STATUS_UNAUTHORISED);
     release(&zit);
@@ -1094,11 +1100,7 @@ async fn a_check_whose_requester_left_still_audits_the_end_it_caused() -> TestRe
     assert!(set.join_next().await.is_some_and(|joined| joined.is_err()));
     release(&zit);
     pool_free(&fx).await?;
-    let mut attempts = 0;
-    while !lock_flights_empty(&fx) && attempts < WAIT_ATTEMPTS {
-        tokio::task::yield_now().await;
-        attempts += 1;
-    }
+    flights_done(&fx).await?;
     assert!(!session_exists(&fx, &token));
     assert_eq!(reasons(&fx)?, [REASON_IDP_ENDED]);
     Ok(())
