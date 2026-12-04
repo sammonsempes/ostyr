@@ -65,3 +65,7 @@ pub type BuildRuntimeFn = fn() -> std::io::Result<tokio::runtime::Runtime>;
 
 /// Starts the stop bridge thread.
 pub type SpawnBridgeFn = fn(crate::service::BridgeJob) -> std::io::Result<std::thread::JoinHandle<Option<crate::service::BridgeEnd>>>;
+
+
+/// Opens a file and judges it on the handle that is returned.
+pub type OpenFn = fn(&std::path::Path) -> Result<std::fs::File, sys_windows::types::DirAclError>;

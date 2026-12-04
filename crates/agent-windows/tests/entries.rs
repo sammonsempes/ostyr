@@ -1,10 +1,13 @@
 #![cfg(unix)]
 
 
+#[path = "common/agent.rs"]
+mod agent;
 #[path = "common/types.rs"]
 mod types;
 
 
+use agent::install_agent_file;
 use agent_channel::error::AppError;
 use agent_channel::spool_dirs::accept_any_entries;
 use agent_windows::serve::{entry_paths, error_line, judged_directory, start_site, StartError};
@@ -49,6 +52,7 @@ fn site(root: &Path) -> Result<Site, Box<dyn std::error::Error>> {
         fs::set_permissions(directory, fs::Permissions::from_mode(OWNER_ONLY))
     })?;
     fs::write(state.join("settings.yaml"), GOOD)?;
+    install_agent_file(&state, &spool_dir.join("spool"))?;
     Ok(Site {
         state,
         spool: spool_dir.join("spool"),
@@ -57,7 +61,7 @@ fn site(root: &Path) -> Result<Site, Box<dyn std::error::Error>> {
 
 
 fn is_settings(path: &Path) -> bool {
-    path.file_name().is_some_and(|name| name == "settings.yaml")
+    path.file_name().is_some_and(|name| name == "settings.yaml" || name == "agent.yaml")
 }
 
 
@@ -105,6 +109,7 @@ fn the_entry_list_holds_every_fixed_name_the_service_opens() -> TestResult {
     let listed = entry_paths(Path::new("state"), Path::new("spool/spool"), "audit-log");
     let expected: Vec<PathBuf> = [
         "state/settings.yaml",
+        "state/agent.yaml",
         "state/audit-log",
         "spool/spool",
         "state/sysmon.cursor",
