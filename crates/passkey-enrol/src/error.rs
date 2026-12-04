@@ -54,3 +54,17 @@ pub enum ZitadelFault {
     #[error("the identity provider returned creation options that are refused")]
     Options,
 }
+
+
+/// The ways the service stops: fixed texts and causes that hold no peer bytes.
+#[derive(Debug, Error)]
+pub enum ServeError {
+    #[error("usage: ostyr-passkey-enrol <module.yaml> <enrol.yaml>")]
+    Usage,
+    #[error("settings: {0}")]
+    Settings(#[from] core_config::error::ConfigError),
+    #[error("server: {0}")]
+    Server(#[from] core_api::error::StartupError),
+    #[error("cannot install the log subscriber: {0}")]
+    Subscriber(#[from] tracing::dispatcher::SetGlobalDefaultError),
+}

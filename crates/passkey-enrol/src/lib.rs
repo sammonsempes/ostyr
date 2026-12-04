@@ -4,6 +4,8 @@ pub mod ceremony;
 pub mod code;
 pub mod error;
 pub mod limits;
+pub mod serve;
+pub mod settings;
 pub mod store;
 pub mod types;
 pub mod zitadel;

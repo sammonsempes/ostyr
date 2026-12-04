@@ -6,7 +6,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
+axum = "0.8"
 core-api = { path = "../core-api" }
+core-config = { path = "../core-config" }
 core-pg = { path = "../core-pg" }
 data-encoding = "2.11.1"
 getrandom = "0.4.3"
@@ -18,8 +20,11 @@ serde_cbor_2 = "0.13"
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 tokio-postgres = "0.7"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json"] }
+url = "2"
 visible-text = { path = "../visible-text" }
 zeroize = "1"
 
@@ -27,8 +32,7 @@ zeroize = "1"
 pg-fake = { path = "../pg-fake" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-tracing-subscriber = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util"] }
 
 [lints]
 workspace = true
