@@ -248,13 +248,12 @@ pub fn dispatch_command(sender: &mpsc::Sender<Command>, executors: &Executors<'_
         Action::Kill { .. } => route_supported(sender, executors.kill, command),
         Action::Reboot { .. } => route_supported(sender, executors.reboot, command),
         Action::Stop { .. } => route_supported(sender, executors.stop, command),
-        Action::Quarantine { .. } => route_supported(sender, executors.quarantine, command),
+        Action::Quarantine { .. } | Action::RestoreQuarantine { .. } => route_supported(sender, executors.quarantine, command),
         Action::RunScript { .. }
         | Action::Update { .. }
         | Action::Uninstall
         | Action::ChangePolicy { .. }
         | Action::InstallUpdates { .. }
-        | Action::RestoreQuarantine { .. }
         | Action::Scan { .. } => refuse_unsupported(&command),
     }
 }

@@ -1048,6 +1048,73 @@ async fn the_worker_settles_a_quarantine_and_audits_the_fixed_word() -> TestResu
 }
 
 
+fn restore_command(entry: u64, sequence: u64) -> Command {
+    command(
+        Action::RestoreQuarantine {
+            entry,
+            sha256: format!("{:x}", Sha256::digest(QUARANTINED)),
+        },
+        sequence,
+    )
+}
+
+
+#[test]
+fn a_restore_becomes_an_order_with_its_target_and_a_name() -> TestResult {
+    let queued = order_of(&restore_command(FIRST, FIRST)).ok_or("order")?;
+    assert_eq!(kind_name(&queued.kind), "restore_quarantine");
+    assert!(matches!(&queued.kind, AdminKind::RestoreQuarantine(target) if target.entry == FIRST));
+    let (sender, mut receiver) = admin_queue();
+    let execute = admin_execute_fn(sender, Arc::new(AtomicBool::new(false)));
+    assert_eq!(execute(restore_command(FIRST, SECOND)), Ok(()));
+    assert_eq!(receiver.try_recv()?.sequence, SECOND);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_restore_order_is_never_run_as_an_isolation_order() -> TestResult {
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let env = env(&rig, never_called, &channel);
+    let queued = order_of(&restore_command(FIRST, FIRST)).ok_or("order")?;
+    assert!(matches!(run_order(&env, &queued).await, Err(IsolationError::Usage)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_worker_restores_a_quarantined_file_and_audits_the_fixed_words() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let env = env(&rig, never_called, &channel);
+    let work = tempfile::Builder::new().prefix("w-").tempdir()?;
+    let file = work.path().join("victim");
+    fs::write(&file, QUARANTINED)?;
+    let (sender, receiver) = admin_queue();
+    sender.try_send(order_of(&quarantine_command(&file, FIRST)).ok_or("order")?)?;
+    sender.try_send(order_of(&restore_command(FIRST, SECOND)).ok_or("order")?)?;
+    sender.try_send(order_of(&restore_command(FIRST, THIRD)).ok_or("order")?)?;
+    drop(sender);
+    run_admin_worker(receiver, &env, &AtomicBool::new(false)).await;
+    assert_eq!(fs::read(&file)?, QUARANTINED);
+    let records = records(&rig)?;
+    let rows: Vec<_> = commands_of(&records).into_iter().map(|row| (row.0, row.2, row.3)).collect();
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.0 == "command.restore_quarantine")
+            .cloned()
+            .collect::<Vec<_>>(),
+        vec![
+            ("command.restore_quarantine".to_owned(), "restored".to_owned(), "-".to_owned()),
+            ("command.restore_quarantine".to_owned(), "failed".to_owned(), "no_such_entry".to_owned())
+        ]
+    );
+    Ok(())
+}
+
+
 #[tokio::test]
 async fn until_end_returns_on_terminate_and_on_the_stop_notification() -> TestResult {
     let ended = Notify::new();

@@ -1606,7 +1606,7 @@ fn a_supported_action_without_its_executor_and_every_other_action_is_refused_and
 
 
 #[test]
-fn the_two_new_actions_reach_no_executor_even_when_every_executor_is_present() -> TestResult {
+fn only_the_restore_reaches_the_quarantine_executor_and_nothing_else_is_executed() -> TestResult {
     let _logging = scoped_logging();
     let (sender, mut receiver) = mpsc::channel(WORKER_ROOM);
     let calls = AtomicU32::new(0);
@@ -1626,15 +1626,18 @@ fn the_two_new_actions_reach_no_executor_even_when_every_executor_is_present() -
         restart: None,
     };
     let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
-    let actions = [Action::RestoreQuarantine { entry: 1, sha256 }, Action::Scan { path: "/tmp".to_owned() }];
-    actions.into_iter().for_each(|action| {
-        assert_eq!(
-            dispatch_command(&sender, &executors, action_command(FIRST, action)),
-            Err(ExecuteRefusal::Unsupported)
-        )
-    });
+    assert_eq!(
+        dispatch_command(&sender, &executors, action_command(FIRST, Action::Scan { path: "/tmp".to_owned() })),
+        Err(ExecuteRefusal::Unsupported)
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(receiver.try_recv().is_err());
+    assert_eq!(
+        dispatch_command(&sender, &executors, action_command(FIRST, Action::RestoreQuarantine { entry: 1, sha256 })),
+        Ok(())
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(receiver.try_recv()?.sequence, FIRST);
     Ok(())
 }
 

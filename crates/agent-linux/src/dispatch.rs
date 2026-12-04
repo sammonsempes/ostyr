@@ -4,6 +4,7 @@ use crate::kill::{attempt, kill_entry, KillEnv, KillNotes, KillTarget, INVALID_P
 use crate::model::{Endpoint, IsolationSettings, LinuxFile, StateDir};
 use crate::quarantine::{settle_quarantine, QuarantineEnv, QuarantineTarget};
 use crate::reboot::{reboot_entry, schedule, RebootEnv, RebootTarget};
+use crate::restore::{settle_restore, RestoreTarget};
 use crate::settings::invalid_isolation_settings;
 use crate::stop::{settle_stop, StopEnv};
 use crate::types::NftFn;
@@ -76,6 +77,7 @@ pub enum AdminKind {
         resume_after_seconds: u32,
     },
     Quarantine(QuarantineTarget),
+    RestoreQuarantine(RestoreTarget),
 }
 
 
@@ -113,6 +115,7 @@ pub fn kind_name(kind: &AdminKind) -> &'static str {
         AdminKind::Reboot { .. } => "reboot",
         AdminKind::Stop { .. } => "stop",
         AdminKind::Quarantine(_) => "quarantine",
+        AdminKind::RestoreQuarantine(_) => "restore_quarantine",
     }
 }
 
@@ -152,6 +155,10 @@ pub fn order_of(command: &Command) -> Option<AdminOrder> {
             path: path.clone(),
             sha256: sha256.clone(),
             size: *size,
+        })),
+        Action::RestoreQuarantine { entry, sha256 } => Some(AdminKind::RestoreQuarantine(RestoreTarget {
+            entry: *entry,
+            sha256: sha256.clone(),
         })),
         _ => None,
     };
@@ -241,7 +248,9 @@ pub fn isolation_env<'a>(env: &AdminEnv<'a>) -> IsolationEnv<'a> {
 /// Runs one order; the success text is the status line of the audit.
 pub async fn run_order(env: &AdminEnv<'_>, order: &AdminOrder) -> Result<String, IsolationError> {
     match order.kind {
-        AdminKind::Kill { .. } | AdminKind::Reboot { .. } | AdminKind::Stop { .. } | AdminKind::Quarantine(_) => Err(IsolationError::Usage),
+        AdminKind::Kill { .. } | AdminKind::Reboot { .. } | AdminKind::Stop { .. } | AdminKind::Quarantine(_) | AdminKind::RestoreQuarantine(_) => {
+            Err(IsolationError::Usage)
+        }
         AdminKind::Ping => Ok("pong".to_owned()),
         AdminKind::CollectStatus => {
             let (file, digest) = read_settings(env.settings_file)?;
@@ -374,6 +383,7 @@ pub async fn settle_order(env: &AdminEnv<'_>, order: AdminOrder) {
             settle_stop(env.stop, env.state, env.tenant, env.audit, order.sequence, resume_after_seconds).await
         }
         AdminKind::Quarantine(target) => settle_quarantine(env.quarantine, env.state, env.tenant, env.audit, order.sequence, target).await,
+        AdminKind::RestoreQuarantine(target) => settle_restore(env.quarantine, env.state, env.tenant, env.audit, order.sequence, target).await,
         AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate => settle_admin(env, &order).await,
     }
 }

@@ -21,6 +21,8 @@ mod osquery;
 mod quarantine;
 #[cfg(target_os = "linux")]
 mod reboot;
+#[cfg(target_os = "linux")]
+mod restore;
 mod run;
 mod sensor;
 mod settings;
