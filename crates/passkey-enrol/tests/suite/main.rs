@@ -8,6 +8,8 @@ mod registry;
 #[cfg(unix)]
 mod serve;
 mod settings;
+#[cfg(unix)]
+mod start;
 mod store;
 mod support;
 mod types;

@@ -9,6 +9,8 @@ use core_config::reload::{current_config, reload, reload_entry, ReloadEngine, Re
 use core_config::types::SharedAuditFn;
 use core_pg::settings::open_settings;
 use passkey_enrol::error::ZitadelFault;
+use passkey_enrol::limits::ENROL_DB_PERMITS;
+use passkey_enrol::registry::{new_admission, Registry};
 use passkey_enrol::serve::{
     keep_reloading, keep_signals, migrate_store, module_audit, pg_context, real_http, snapshot_target, startup_reload, take_snapshot, Runtime,
 };
@@ -220,6 +222,8 @@ pub fn runtime_for(rig: &Rig, log: &Log) -> Result<Runtime, Box<dyn Error>> {
         enrol: Arc::clone(&rig.engine),
         pg,
         http: http_of(answer, log),
+        registry: Registry::default(),
+        admission: new_admission(ENROL_DB_PERMITS),
     })
 }
 

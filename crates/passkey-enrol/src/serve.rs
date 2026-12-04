@@ -1,7 +1,10 @@
-//! The HTTP shell of the enrolment service on core-api: four public routes, the page and its script served, start and finish answering a fixed 503.
+//! The HTTP shell of the enrolment service on core-api: four public routes, the page and its script, the start route, finish answering a fixed 503.
 
 use crate::error::ServeError;
+use crate::limits::ENROL_DB_PERMITS;
+use crate::registry::{new_admission, Admission, Registry};
 use crate::settings::{load_enrol_settings, open_enrol_engine, zitadel_origin, EnrolSettings};
+use crate::start::start_endpoint;
 use crate::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use crate::types::{HttpBuilder, InterruptWait};
 use crate::zitadel::ZitadelTarget;
@@ -114,7 +117,7 @@ pub fn enrol_router() -> Router<SharedState> {
     Router::new()
         .route(PAGE_PATH, get(page_endpoint))
         .route(SCRIPT_PATH, get(script_endpoint))
-        .route(START_PATH, post(unavailable_endpoint))
+        .route(START_PATH, post(start_endpoint))
         .route(FINISH_PATH, post(unavailable_endpoint))
 }
 
@@ -143,6 +146,8 @@ pub struct Runtime {
     pub enrol: Arc<ReloadEngine<EnrolSettings>>,
     pub pg: Arc<ReloadEngine<PgSettings>>,
     pub http: ZitadelHttpFn,
+    pub registry: Registry,
+    pub admission: Admission,
 }
 
 
@@ -279,7 +284,13 @@ pub async fn serve_with(
     let _enrol_reload = keep_reloading(&enrol, Path::new(enrol_file))?;
     let _pg_reload = keep_reloading(&pg, &pg_file)?;
     let startup = vec![startup_reload(&enrol), startup_reload(&pg)];
-    let runtime = Arc::new(Runtime { enrol, pg, http });
+    let runtime = Arc::new(Runtime {
+        enrol,
+        pg,
+        http,
+        registry: Registry::default(),
+        admission: new_admission(ENROL_DB_PERMITS),
+    });
     tracing::info!(tenants, "enrolment settings loaded");
     tokio::spawn(announce(listener.clone()));
     run_loaded(

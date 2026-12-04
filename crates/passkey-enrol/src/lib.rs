@@ -7,6 +7,7 @@ pub mod limits;
 pub mod registry;
 pub mod serve;
 pub mod settings;
+pub mod start;
 pub mod store;
 pub mod types;
 pub mod zitadel;
