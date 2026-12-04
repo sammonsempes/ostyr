@@ -3,6 +3,8 @@
 
 #[path = "common/agent.rs"]
 mod agent;
+#[path = "common/session.rs"]
+mod session;
 #[path = "common/types.rs"]
 mod types;
 
@@ -14,6 +16,7 @@ use agent_windows::model::{RunEnd, RunRequest};
 use agent_windows::serve::{error_line, exit_code, install_logging, start, start_site, wait_or_stop, ServeError, StartError, EXIT_ROUND_CAP};
 use agent_windows::settings::SettingsError;
 use agent_windows::types::InterruptWait;
+use session::idle_session;
 use std::fs;
 use std::future::{pending, ready};
 use std::io;
@@ -184,7 +187,7 @@ fn at_cap(settings: Option<&str>, interrupt: InterruptWait) -> Result<Ran, Box<d
     let result = runtime.block_on(start(
         &made.state,
         &made.spool,
-        TWO_ROUNDS,
+        (TWO_ROUNDS, idle_session()),
         empty_output,
         instantly,
         accept_any_entries,
@@ -217,7 +220,7 @@ fn a_failed_round_is_logged_and_retried_until_the_cap() -> TestResult {
     let result = runtime.block_on(start(
         &made.state,
         &made.spool,
-        TWO_ROUNDS,
+        (TWO_ROUNDS, idle_session()),
         empty_output,
         instantly,
         accept_any_entries,

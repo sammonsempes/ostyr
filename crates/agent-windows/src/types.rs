@@ -69,3 +69,20 @@ pub type SpawnBridgeFn = fn(crate::service::BridgeJob) -> std::io::Result<std::t
 
 /// Opens a file and judges it on the handle that is returned.
 pub type OpenFn = fn(&std::path::Path) -> Result<std::fs::File, sys_windows::types::DirAclError>;
+
+
+/// The pause between two channel runs: a sleep in production, a future that never resolves or resolves at once in a test.
+pub type SessionPause = fn(std::time::Duration) -> agent_channel::types::PauseFuture;
+
+
+/// The settings read of a `CollectStatus`: the status line, or the fixed reason it failed.
+pub type StatusFn = fn(&std::path::Path) -> Result<String, &'static str>;
+
+
+/// The session's runs as a boxed future, so a test can stand in for it.
+pub type CyclesFn = for<'a> fn(
+    &'a agent_channel::agent_app::AgentFile,
+    &'a agent_channel::spool_dirs::SpoolDirs,
+    &'a agent_channel::model::Executors<'a>,
+    &'a crate::session::SessionConfig,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = u64> + 'a>>;

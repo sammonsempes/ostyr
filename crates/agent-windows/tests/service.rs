@@ -3,6 +3,8 @@
 
 #[path = "common/agent.rs"]
 mod agent;
+#[path = "common/session.rs"]
+mod session;
 #[path = "common/types.rs"]
 mod types;
 
@@ -21,12 +23,13 @@ use agent_windows::serve::{
 };
 use agent_windows::service::{
     bridge_step, computed_stop_budget, join_bridge, new_runtime, prepare, run_bridge, run_service_mode, service_exit_code, service_run,
-    spawn_bridge_thread, stop_budget, stop_wait, BridgeEnd, BridgeJob, ServiceConfig, FILE_WRITE_SECONDS, KILL_AND_REAP_SECONDS,
+    spawn_bridge_thread, stop_budget, stop_wait, BridgeEnd, BridgeJob, ServiceConfig, ADMIN_ORDER_SECONDS, FILE_WRITE_SECONDS, KILL_AND_REAP_SECONDS,
     MAX_STOP_PENDING_MILLIS, STOP_APPENDS,
 };
 use agent_windows::types::{Runner, SharedGauge};
 use core_export::ecs::to_json;
 use ecs_normalise::types::SeenIds;
+use session::idle_session;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
@@ -184,6 +187,7 @@ fn config(max_rounds: u64, pace: fn(u64) -> Duration) -> ServiceConfig {
         install_log: a_clean_log,
         build_runtime: new_runtime,
         spawn_bridge: spawn_bridge_thread,
+        session: idle_session(),
     }
 }
 
@@ -319,7 +323,9 @@ fn the_service_exit_codes_are_the_process_exit_codes() -> TestResult {
 #[test]
 fn the_stop_budget_is_recomputed_from_the_limits_it_covers() -> TestResult {
     let lock_budget = SPOOL_LOCK_PAUSE * (SPOOL_REOPEN_ROUNDS * LOCK_ATTEMPTS);
-    let expected = Duration::from_secs(KILL_AND_REAP_SECONDS) + (lock_budget + Duration::from_secs(FILE_WRITE_SECONDS)) * STOP_APPENDS;
+    let expected = Duration::from_secs(KILL_AND_REAP_SECONDS)
+        + (lock_budget + Duration::from_secs(FILE_WRITE_SECONDS)) * STOP_APPENDS
+        + Duration::from_secs(ADMIN_ORDER_SECONDS);
     assert_eq!(computed_stop_budget(), expected);
     assert_eq!(stop_budget(), expected);
     assert_eq!(Duration::from_millis(MAX_STOP_PENDING_MILLIS), expected);
