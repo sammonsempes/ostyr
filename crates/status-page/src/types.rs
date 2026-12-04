@@ -1,8 +1,10 @@
-use crate::error::StoreError;
-use crate::model::{PageSettings, PageState};
+use crate::error::{StateFault, StoreError};
+use crate::model::{PageSettings, PageState, StateFetcher};
 use crate::store_model::{IncidentRef, NewIncident, PublishedRead};
 use arc_swap::ArcSwap;
 use core_pg::scope::TenantScope;
+use metric_alerts::fetch::SeriesData;
+use metric_alerts::query::MetricQuery;
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::future::Future;
@@ -10,6 +12,7 @@ use std::io;
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio_stream::Stream;
 
@@ -48,6 +51,18 @@ pub type ReadFuture = Pin<Box<dyn Future<Output = Result<PublishedRead, StoreErr
 
 /// Reads the published incidents of the tenant scope on the declared services it is given; production connects to PostgreSQL, tests answer from memory.
 pub type IncidentReadFn = Box<dyn Fn(TenantScope, Vec<String>) -> ReadFuture + Send + Sync>;
+
+
+/// One state query with the longest time it may take.
+pub type StateFetch = Box<dyn Fn(&MetricQuery, Duration) -> Result<SeriesData, StateFault> + Send>;
+
+
+/// Time spent since the round's reader started.
+pub type RoundClock = Box<dyn Fn() -> Duration + Send>;
+
+
+/// Opens the check store for one round (settings read afresh); production is `connect_checks`, tests answer from memory.
+pub type StateConnectFn = Arc<dyn Fn() -> Result<StateFetcher, StateFault> + Send + Sync>;
 
 
 pub type Row = Vec<crate::store_model::Cell>;

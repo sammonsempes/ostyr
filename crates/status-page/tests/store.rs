@@ -387,6 +387,7 @@ fn config() -> PageConfig {
         tenant: TENANT_A.to_owned(),
         title: "Acme status".to_owned(),
         checks: Vec::new(),
+        locations: Vec::new(),
         components: vec![ComponentConfig {
             name: "Website".to_owned(),
             service: SERVICE.to_owned(),

@@ -2,6 +2,7 @@
 
 
 use crate::app::{run_app_with, AppFile};
+use crate::checks::connect_checks;
 use crate::error::{StatusPageError, StoreError};
 use crate::pg::execute;
 use crate::publish::{read_within, settings_cut};
@@ -96,11 +97,12 @@ pub async fn start(settings_file: &Path, wait: InterruptWait) -> Result<(), Box<
         ))?;
     }
     let reader = file.pg_file.clone().map(pg_reader);
+    let checks = file.checks_fetch.clone().map(connect_checks);
     let listener = TcpListener::bind(address)
         .await
         .map_err(|source| StatusPageError::Bind { address, source })?;
     let bound = listener.local_addr()?.to_string();
     tracing::info!(address = bound, "listening");
-    run_app_with(file, listener, Box::pin(stop_on(wait)), reader).await?;
+    run_app_with(file, listener, Box::pin(stop_on(wait)), (reader, checks)).await?;
     Ok(())
 }
