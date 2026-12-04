@@ -110,3 +110,19 @@ pub const PASSKEY_NAME_PREFIX: &str = "Ostyr enrolment";
 
 
 pub const DATE_CHARS_MAX: usize = 10;
+
+
+/// Pending ceremonies one folded source may hold.
+pub const ENROL_STARTS_PER_SOURCE: usize = 4;
+
+
+/// Pending ceremonies one tenant may hold.
+pub const ENROL_PENDING_PER_TENANT: usize = 16;
+
+
+/// Pending ceremonies in the whole service.
+pub const ENROL_PENDING_MAX: usize = 64;
+
+
+/// Claim statements running at once.
+pub const ENROL_DB_PERMITS: usize = 8;
