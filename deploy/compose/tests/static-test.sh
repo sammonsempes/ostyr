@@ -561,6 +561,13 @@ zitadelinit_provisions_the_enrolment_user() {
         && ! grep -n -e 'arg token' -e 'argjson token' -e 'STAGED_ENROL=.*SETTINGS_DIR' -e 'ENROL_TOKEN_FILE=.*SETTINGS_DIR' -e 'enrol-client.pat.*SETTINGS_DIR' "$script"
 }
 
+zitadelinit_sets_permission_check_v2() {
+    local script="${STATIC_TEST_ZITADEL_INIT_FILE:-$CONFIG_DIR/zitadel-init.sh}"
+    grep -qF '{loginV2:{required:true,baseUri:$uri},permissionCheckV2:true}' "$script" \
+        && grep -qF "[ \"\$(jq -r '.permissionCheckV2.enabled // false' \"\$WORK/response\")\" = true ] || fail 'the instance permission check v2 feature did not stick'" "$script" \
+        && [[ "$(sed -n '/^set_features() {$/,/^}/p' "$script" | grep -c -e 'must PUT /v2/features/instance' -e 'must GET /v2/features/instance')" -eq 2 ]]
+}
+
 zitadel_init_secrets_are_made() {
     grep -qF 'zitadel_server.key zitadel_server.crt agent_ca.crt' "$CH_INIT_FILE" && grep -qF 'make_leaf zitadel_server zitadel DNS:zitadel "$scratch"' "$CH_INIT_FILE" \
         && grep -qx 'make_masterkey' "$CH_INIT_FILE" && grep -qx 'make_random_file zitadel_db_password base64' "$CH_INIT_FILE" && grep -qx 'make_zitadel_db_yaml' "$CH_INIT_FILE" \
@@ -1410,6 +1417,7 @@ expect "the zitadeladmin TOTP and token helpers are byte-identical to the zitade
 expect "the zitadeladmin ids and TOTP secret are tested as whole values (a second line is refused) at every call site" zitadeladmin_checks_whole_values
 expect "the zitadeladmin call names a request that got no answer" zitadeladmin_names_a_dead_connection
 expect "no compose service mounts the enrolment token, and only zitadelsetup and zitadelinit mount the whole key directory" zitadel_enrol_token_is_mounted_by_nobody
+expect "the zitadelinit script turns on permissionCheckV2 in the feature PUT and reads it back, refusing by name when it did not stick" zitadelinit_sets_permission_check_v2
 expect "the zitadelinit script provisions the enrolment user, role, token and pins as written (checks before any write, token off argv and out of the settings directory, expiry read back)" zitadelinit_provisions_the_enrolment_user
 expect "init.sh makes the zitadel certificate, masterkey, database password, database file and placeholders" zitadel_init_secrets_are_made
 expect "the zitadel PostgreSQL role has no privilege, a connection limit, its own database and one hba line on its own network" zitadel_postgres_role_is_least_privilege

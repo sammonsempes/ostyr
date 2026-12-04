@@ -194,7 +194,10 @@ delete_setup_humans() {
 }
 
 set_features() {
-    must PUT /v2/features/instance '' "$(jq -n --arg uri "$LOGIN_BASE_URI" '{loginV2:{required:true,baseUri:$uri}}')"
+    must PUT /v2/features/instance '' "$(jq -n --arg uri "$LOGIN_BASE_URI" '{loginV2:{required:true,baseUri:$uri},permissionCheckV2:true}')"
+    must GET /v2/features/instance
+    [ "$(jq -r '.loginV2.baseUri // empty' "$WORK/response")" = "$LOGIN_BASE_URI" ] || fail 'the instance login base did not stick'
+    [ "$(jq -r '.permissionCheckV2.enabled // false' "$WORK/response")" = true ] || fail 'the instance permission check v2 feature did not stick'
 }
 
 set_policies() {
