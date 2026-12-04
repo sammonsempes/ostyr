@@ -32,6 +32,7 @@ fn files(dir: &Path, page: &str, settings: &str) -> Result<AppFile, std::io::Err
         settings_file: dir.join("settings.yaml"),
         audit_file: dir.join("audit.log"),
         pg_file: None,
+        checks_fetch: None,
         listen_address: None,
     })
 }
@@ -86,6 +87,7 @@ fn sample_inputs_degrade_the_first_component_only() -> TestResult {
         tenant: "acme".to_owned(),
         title: "t".to_owned(),
         checks: Vec::new(),
+        locations: Vec::new(),
         components: vec![
             ComponentConfig {
                 name: "A".to_owned(),
@@ -108,6 +110,7 @@ fn sample_inputs_degrade_the_first_component_only() -> TestResult {
     );
     assert_eq!(incidents.len(), 1);
     let empty = PageConfig {
+        locations: Vec::new(),
         components: Vec::new(),
         ..config
     };
@@ -152,6 +155,7 @@ fn logged_text(first_value: &str, extra: Option<(&str, &str)>) -> Result<String,
         settings_file: "settings.yaml".into(),
         audit_file: path.clone(),
         pg_file: None,
+        checks_fetch: None,
         listen_address: None,
     };
     let (first, rest) = AUDIT_DECLARED_KEYS.split_first().ok_or("no declared keys")?;

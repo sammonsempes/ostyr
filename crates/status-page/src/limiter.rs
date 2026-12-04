@@ -4,7 +4,7 @@ use arc_swap::ArcSwapOption;
 use lru::LruCache;
 use std::net::{IpAddr, Ipv6Addr};
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -57,6 +57,8 @@ pub fn new_state(tenant: String, settings: SharedSettings, now: Box<NowFn>) -> P
         omitted_ongoing_seen: AtomicUsize::new(0),
         omitted_size_seen: AtomicBool::new(false),
         refused_seen: (AtomicUsize::new(0), AtomicUsize::new(0)),
+        held_read: ArcSwapOption::empty(),
+        states_seen: AtomicU8::new(0),
     }
 }
 

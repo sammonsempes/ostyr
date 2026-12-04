@@ -69,6 +69,7 @@ fn config_with(rule: Option<RuleConfig>) -> PageConfig {
         tenant: TENANT.to_string(),
         title: "Acme status".to_string(),
         checks: vec![SECRET_CHECK.to_string(), "other".to_string()],
+        locations: vec!["loc-a".to_string()],
         components: vec![
             ComponentConfig {
                 name: "Website".to_string(),
@@ -373,6 +374,7 @@ fn declared_check_bounds() -> TestResult {
         id: "a".to_string(),
         tenant: "b".to_string(),
         title: "c".to_string(),
+        locations: Vec::new(),
         components: vec![ComponentConfig {
             name: "n".to_string(),
             service: "s".to_string(),
@@ -390,6 +392,7 @@ fn declared_check_bounds() -> TestResult {
     ));
     let long_rule = PageConfig {
         checks: vec!["a".to_string(), "b".to_string()],
+        locations: Vec::new(),
         components: vec![ComponentConfig {
             name: "n".to_string(),
             service: "s".to_string(),
@@ -414,6 +417,7 @@ fn declared_check_bounds() -> TestResult {
 fn rule_checks_count_is_bounded_separately() -> TestResult {
     let page = PageConfig {
         checks: vec!["a".to_string()],
+        locations: Vec::new(),
         components: vec![ComponentConfig {
             name: "n".to_string(),
             service: "s".to_string(),
@@ -458,7 +462,7 @@ fn rule_loads_from_yaml() -> TestResult {
     let path = dir.path().join("page.yaml");
     std::fs::write(
         &path,
-        "id: main\ntenant: acme\ntitle: t\nchecks: [c1]\ncomponents:\n  - name: W\n    service: s\n    rule:\n      checks: [c1]\n      \
+        "id: main\ntenant: acme\ntitle: t\nchecks: [c1]\nlocations: [l1]\ncomponents:\n  - name: W\n    service: s\n    rule:\n      checks: [c1]\n      \
 degraded_after: 1\n      down_after: 2\n      recover_after: 2\n      window_seconds: 60\n      unknown_state: degraded\n",
     )?;
     let loaded = status_page::config::load_config(&path, &DEFAULT_LIMITS)?;

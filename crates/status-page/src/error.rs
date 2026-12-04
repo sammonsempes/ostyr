@@ -24,6 +24,10 @@ pub enum StatusPageError {
     InvalidSettings(String),
     #[error("`pg_file` and the incident reader must be given together")]
     ReaderMismatch,
+    #[error("`checks_fetch` needs `pg_file`: without the incident store the page would serve the sample")]
+    ChecksWithoutStore,
+    #[error("page `{field}` refused: {reason}")]
+    InvalidChecks { field: &'static str, reason: &'static str },
     #[error(transparent)]
     Pg(#[from] core_pg::error::PgError),
     #[error("snapshot of tenant `{snapshot}` refused by the page of tenant `{page}`")]
@@ -63,4 +67,28 @@ pub enum StoreError {
     Pg(#[from] core_pg::error::PgError),
     #[error(transparent)]
     Lease(#[from] alerts::error::StoreError),
+}
+
+
+/// Why a round of check reads gave no states; every text is fixed: no SQL, label value or server text reaches it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum StateFault {
+    #[error("the check store settings could not be used")]
+    Settings,
+    #[error("a state query could not be built")]
+    Query,
+    #[error("a state query failed")]
+    Fetch,
+    #[error("a sample time is outside the supported range")]
+    Timestamp,
+    #[error("the samples read reach the results cap")]
+    Capacity,
+    #[error("the round budget is spent")]
+    Budget,
+    #[error("the service is stopping")]
+    Stopped,
+    #[error("the reader thread did not deliver")]
+    Thread,
+    #[error("the samples do not derive states")]
+    Derive,
 }

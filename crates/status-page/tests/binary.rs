@@ -1,6 +1,8 @@
 #![cfg(unix)]
 
 
+#[path = "checks/stub.rs"]
+mod stub;
 #[path = "common/types.rs"]
 mod types;
 
@@ -19,9 +21,10 @@ use std::net::TcpListener as StdListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
+use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -468,5 +471,123 @@ async fn the_reader_of_a_missing_settings_file_is_a_store_error() -> TestResult 
     let scope = core_pg::scope::tenant_scope("acme")?;
     let read = pg_reader(PathBuf::from("/nonexistent/pg.yaml"));
     assert!(read(scope, vec!["svc-web".to_owned()]).await.is_err());
+    Ok(())
+}
+
+
+const RULE_PAGE: &str = "id: main
+tenant: acme
+title: Acme status
+checks: [web]
+locations: [eu, us]
+components:
+  - name: Website
+    service: svc-web
+    rule:
+      checks: [web]
+      degraded_after: 1
+      down_after: 2
+      recover_after: 1
+      window_seconds: 300
+";
+
+
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+
+const HELD_CONNECTIONS: usize = 16;
+
+
+fn clock_seconds() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs())
+}
+
+
+fn checks_site(dir: &Path, port: u16) -> TestResult {
+    fs::write(dir.join("page.yaml"), RULE_PAGE)?;
+    let fetch = stub::write_fetch_file(dir, port)?;
+    let server = dir.join("server.yaml");
+    let text = fs::read_to_string(&server)?;
+    fs::write(&server, format!("{text}checks_fetch: {}\n", fetch.display()))?;
+    Ok(())
+}
+
+
+async fn page_containing(address: &str, needle: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let mut answer = get(address, "/status.json").await?;
+    let mut polls = 0;
+    while !answer.contains(needle) && polls < EXIT_POLLS {
+        tokio::time::sleep(EXIT_POLL_PAUSE).await;
+        answer = get(address, "/status.json").await?;
+        polls += 1;
+    }
+    assert!(answer.contains(needle), "{answer}");
+    Ok(answer)
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_feed_without_the_incident_store_is_refused_at_start() -> TestResult {
+    let dir = tempdir()?;
+    let server_file = write_server_file(dir.path(), None, "")?;
+    let text = fs::read_to_string(&server_file)?;
+    fs::write(&server_file, format!("{text}checks_fetch: {}\n", dir.path().join("fetch.yaml").display()))?;
+    refused_with(&run_to_end(&[&server_file])?, "`checks_fetch` needs `pg_file`")?;
+    let refusal = start(&server_file, stopped()).await.err().ok_or("expected a refusal")?;
+    assert!(refusal.to_string().contains("checks_fetch"), "{refusal}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_binary_shows_the_states_the_check_store_gives_and_never_a_check_or_a_location() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(serving_one_incident()).await?;
+    write_pg(dir.path(), fake.port, &ca_pem)?;
+    let server_file = write_server_file(dir.path(), Some(fake.port), "")?;
+    let site = stub::start_clickhouse(|request| {
+        let value = if request.contains("param_label_value_1=eu") { 0 } else { 1 };
+        format!("{}\t{value}\n", clock_seconds().saturating_sub(1))
+    })?;
+    checks_site(dir.path(), site.port)?;
+    let (child, mut reader) = spawn_service(&server_file)?;
+    let address = tokio::task::block_in_place(|| listening_address(&mut reader))?;
+    let answer = page_containing(&address, "degraded").await?;
+    assert!(
+        !answer.contains("\"eu\"") && !answer.contains("\"us\"") && !answer.contains("\"web\""),
+        "{answer}"
+    );
+    assert!(!site.requests.lock().map_err(|_poisoned| "lock")?.is_empty());
+    signal(&child, "TERM")?;
+    tokio::task::block_in_place(|| finish(child, reader))?;
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sigterm_ends_the_process_while_a_check_query_hangs() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(serving_one_incident()).await?;
+    write_pg(dir.path(), fake.port, &ca_pem)?;
+    let server_file = write_server_file(dir.path(), Some(fake.port), "")?;
+    let hung = StdListener::bind("127.0.0.1:0")?;
+    let port = hung.local_addr()?.port();
+    let (accepted, wait_accepted) = channel();
+    thread::spawn(move || {
+        let held: Vec<_> = hung
+            .incoming()
+            .take(HELD_CONNECTIONS)
+            .filter_map(Result::ok)
+            .inspect(|_| accepted.send(()).unwrap_or(()))
+            .collect();
+        held.len()
+    });
+    checks_site(dir.path(), port)?;
+    let (child, mut reader) = spawn_service(&server_file)?;
+    let address = tokio::task::block_in_place(|| listening_address(&mut reader))?;
+    wait_accepted.recv_timeout(HANG_GUARD)?;
+    assert!(get(&address, "/status.json").await?.starts_with("HTTP/1.1 200"));
+    signal(&child, "TERM")?;
+    tokio::task::block_in_place(|| finish(child, reader))?;
     Ok(())
 }

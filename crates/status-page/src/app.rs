@@ -2,14 +2,14 @@ use crate::config::load_config;
 use crate::error::StatusPageError;
 use crate::limiter::{new_state, system_millis};
 use crate::model::{ComponentState, IncidentInput, PageConfig, ServiceState, DEFAULT_LIMITS};
-use crate::publish::{publish_read, run_rounds, UNLIMITED_TICKS};
+use crate::publish::{publish_read, run_rounds_owned, UNLIMITED_TICKS};
 use crate::render::render;
 use crate::serve::serve;
 use crate::server::status_router;
 use crate::settings::open_settings_engine;
 use crate::snapshot::{publish, snapshot_of};
 use crate::store_model::PublishedRead;
-use crate::types::{IncidentReadFn, SharedState, ShutdownSignal};
+use crate::types::{IncidentReadFn, SharedState, ShutdownSignal, StateConnectFn};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_config::reload::{ReloadContext, RELOAD_DECLARED_KEYS};
 #[cfg(unix)]
@@ -46,6 +46,8 @@ pub struct AppFile {
     pub audit_file: PathBuf,
     #[serde(default)]
     pub pg_file: Option<PathBuf>,
+    #[serde(default)]
+    pub checks_fetch: Option<PathBuf>,
     #[serde(default)]
     pub listen_address: Option<SocketAddr>,
 }
@@ -113,17 +115,19 @@ pub fn sample_inputs(config: &PageConfig) -> (Vec<ServiceState>, Vec<IncidentInp
 
 /// Serves the sample page until `shutdown` completes; see `run_app_with`.
 pub async fn run_app(file: AppFile, listener: TcpListener, shutdown: ShutdownSignal) -> Result<(), StatusPageError> {
-    run_app_with(file, listener, shutdown, None).await
+    run_app_with(file, listener, shutdown, (None, None)).await
 }
 
 
 /// Publishes the fixed page without incidents at once, then reads the store in a spawned task (the first read, then the rounds) until it is aborted.
-pub fn start_publisher(config: Arc<PageConfig>, state: SharedState, read: IncidentReadFn) -> Result<JoinHandle<()>, StatusPageError> {
+pub fn start_publisher(
+    config: Arc<PageConfig>,
+    state: SharedState,
+    (read, checks): (IncidentReadFn, Option<StateConnectFn>),
+) -> Result<JoinHandle<()>, StatusPageError> {
     let scope = tenant_scope(&config.tenant)?;
     publish_read(&config, &state, &PublishedRead::default(), true)?;
-    Ok(tokio::spawn(
-        async move { run_rounds(&config, &state, &read, &scope, UNLIMITED_TICKS).await },
-    ))
+    Ok(tokio::spawn(run_rounds_owned(config, state, read, scope, (checks, UNLIMITED_TICKS))))
 }
 
 
@@ -132,10 +136,13 @@ pub async fn run_app_with(
     file: AppFile,
     listener: TcpListener,
     shutdown: ShutdownSignal,
-    read: Option<IncidentReadFn>,
+    (read, checks): (Option<IncidentReadFn>, Option<StateConnectFn>),
 ) -> Result<(), StatusPageError> {
     if file.pg_file.is_some() != read.is_some() {
         Err(StatusPageError::ReaderMismatch)?;
+    }
+    if checks.is_some() && read.is_none() {
+        Err(StatusPageError::ChecksWithoutStore)?;
     }
     let config = Arc::new(load_config(&file.page_file, &DEFAULT_LIMITS)?);
     let log = Arc::new(open_file_log(&file.audit_file)?);
@@ -150,7 +157,7 @@ pub async fn run_app_with(
     let _signals = reload_on_signals(Arc::clone(&engine), &[signal_hook::consts::SIGHUP])?;
     let state = Arc::new(new_state(config.tenant.clone(), settings, Box::new(system_millis)));
     let publishing = match read {
-        Some(reader) => Some(start_publisher(Arc::clone(&config), Arc::clone(&state), reader)?),
+        Some(reader) => Some(start_publisher(Arc::clone(&config), Arc::clone(&state), (reader, checks))?),
         None => {
             let (states, incidents) = sample_inputs(&config);
             let rendered = render(&config, &states, &incidents, &[], 0, &DEFAULT_LIMITS)?;

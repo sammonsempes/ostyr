@@ -1,16 +1,18 @@
+use crate::checks::{fault_news, read_states, MILLIS_PER_SECOND};
 use crate::error::{StatusPageError, StoreError};
-use crate::model::{IncidentInput, Omitted, PageConfig, PageState, RenderedPage, DEFAULT_LIMITS};
+use crate::model::{IncidentInput, Omitted, PageConfig, PageState, RenderedPage, ServiceState, DEFAULT_LIMITS};
 use crate::render::render_omitting;
 use crate::snapshot::{publish, snapshot_of};
 use crate::store::{check_marks, check_readable, check_required};
 use crate::store_model::PublishedRead;
-use crate::types::IncidentReadFn;
+use crate::types::{IncidentReadFn, StateConnectFn};
 use core_pg::query::{CLIENT_DEADLINE_MARGIN, QUERY_WINDOWS};
 use core_pg::scope::TenantScope;
 use core_pg::settings::MAX_DEADLINE_SECS;
 use futures_util::StreamExt;
 use std::cmp::Reverse;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{sleep, timeout, Instant};
 
@@ -103,6 +105,18 @@ pub fn fit_reason(size_cut: bool, refused: usize, beyond_limit: bool) -> &'stati
 
 /// Fits the page: unresolved stay, the resolved set is halved per attempt; returns what it leaves out, rows beyond the limit included.
 pub fn fit_page(config: &PageConfig, read: &PublishedRead, unread: bool, refused: usize) -> Result<(RenderedPage, Omitted), StatusPageError> {
+    fit_page_with(config, read, unread, refused, (&[], 0))
+}
+
+
+/// As `fit_page`, with the component states of the round and the clock (epoch seconds) the page is generated at.
+pub fn fit_page_with(
+    config: &PageConfig,
+    read: &PublishedRead,
+    unread: bool,
+    refused: usize,
+    (states, now): (&[ServiceState], i64),
+) -> Result<(RenderedPage, Omitted), StatusPageError> {
     let (mut published, unpublished): (Vec<IncidentInput>, Vec<IncidentInput>) =
         read.incidents.iter().cloned().partition(|incident| incident.published);
     published.sort_by_key(|incident| {
@@ -129,7 +143,7 @@ pub fn fit_page(config: &PageConfig, read: &PublishedRead, unread: bool, refused
                 reason: fit_reason(kept < published.len(), refused, beyond_limit),
                 unread,
             };
-            (render_omitting(config, &[], &subset, &[], 0, &DEFAULT_LIMITS, omitted), omitted)
+            (render_omitting(config, states, &subset, &[], now, &DEFAULT_LIMITS, omitted), omitted)
         })
         .find(|(rendered, _omitted)| !matches!(rendered, Err(StatusPageError::OutputTooLarge { .. })))
         .ok_or(StatusPageError::OutputTooLarge {
@@ -185,6 +199,18 @@ pub fn publish_page(config: &PageConfig, state: &PageState, read: &PublishedRead
 
 /// As `publish_page`; `unread` marks a page published before any store read succeeded. The tenant is checked before the refusal.
 pub fn publish_read(config: &PageConfig, state: &PageState, read: &PublishedRead, unread: bool) -> Result<Omitted, StatusPageError> {
+    publish_with(config, state, read, unread, (&[], 0))
+}
+
+
+/// As `publish_read`, with the component states of the round and its clock.
+pub fn publish_with(
+    config: &PageConfig,
+    state: &PageState,
+    read: &PublishedRead,
+    unread: bool,
+    round: (&[ServiceState], i64),
+) -> Result<Omitted, StatusPageError> {
     let foreign = read.incidents.iter().any(|incident| incident.tenant != config.tenant);
     if foreign {
         Err(StatusPageError::TenantMismatch)?;
@@ -193,24 +219,67 @@ pub fn publish_read(config: &PageConfig, state: &PageState, read: &PublishedRead
     if refusal_changed(state, (incidents_refused, updates_refused)) {
         tracing::warn!(incidents_refused, updates_refused, "unsafe stored text left out");
     }
-    let (rendered, omitted) = fit_page(config, &safe, unread, incidents_refused)?;
+    let (rendered, omitted) = fit_page_with(config, &safe, unread, incidents_refused, round)?;
     publish(state, snapshot_of(&config.tenant, &rendered)).map(|()| omitted)
 }
 
 
 /// The page before `serve` accepts: a failed read or render gives a page without incidents, never a missing one.
 pub async fn first_publish(config: &PageConfig, state: &PageState, read: &IncidentReadFn, scope: &TenantScope) -> Result<(), StatusPageError> {
+    first_publish_with(config, state, read, scope, None).await
+}
+
+
+/// Epoch seconds of the injected clock: the page's `generated_at` and the `now` of the state derivation.
+pub fn clock_seconds(state: &PageState) -> i64 {
+    i64::try_from((state.now)() / MILLIS_PER_SECOND).unwrap_or(i64::MAX)
+}
+
+
+/// This round's states: none without a check feed; a failed read gives none (every component `unknown`) and is logged once per change of its category.
+pub async fn round_states(
+    config: &PageConfig,
+    state: &PageState,
+    scope: &TenantScope,
+    connect: Option<&StateConnectFn>,
+    now: i64,
+) -> Vec<ServiceState> {
+    match connect {
+        None => Vec::new(),
+        Some(feed) => {
+            let outcome = read_states(config, scope, feed, now).await;
+            if let Some(fault) = fault_news(&state.states_seen, outcome.as_ref().err().copied()) {
+                let reason = fault.to_string();
+                tracing::warn!(reason, "page states unavailable, every component is unknown");
+            }
+            outcome.unwrap_or_else(|_fault| Vec::new())
+        }
+    }
+}
+
+
+/// As `first_publish`, with the component states read from the check store when `connect` is given.
+pub async fn first_publish_with(
+    config: &PageConfig,
+    state: &PageState,
+    read: &IncidentReadFn,
+    scope: &TenantScope,
+    connect: Option<&StateConnectFn>,
+) -> Result<(), StatusPageError> {
+    let now = clock_seconds(state);
     let fetched = fetch(read, scope, declared_services(config), READ_DEADLINE).await;
     let unread = fetched.is_err();
+    let states = round_states(config, state, scope, connect, now).await;
     let rows = fetched.unwrap_or_else(|error| {
         let class = error_class(&error);
         tracing::warn!(class, "first incident read failed");
         PublishedRead::default()
     });
-    let omitted = publish_read(config, state, &rows, unread).or_else(|error| {
+    state.held_read.store((!unread).then(|| Arc::new(rows.clone())));
+    let omitted = publish_with(config, state, &rows, unread, (&states, now)).or_else(|error| {
         let class = render_class(&error);
         tracing::warn!(class, "first render failed, publishing without incidents");
-        publish_read(config, state, &PublishedRead::default(), true)
+        publish_with(config, state, &PublishedRead::default(), true, (&states, now))
     })?;
     log_omitted(state, omitted);
     Ok(())
@@ -219,11 +288,36 @@ pub async fn first_publish(config: &PageConfig, state: &PageState, read: &Incide
 
 /// The first publish, then the rounds; a failing first publish is logged by class and the rounds still run.
 pub async fn run_rounds(config: &PageConfig, state: &PageState, read: &IncidentReadFn, scope: &TenantScope, ticks: u64) {
-    if let Err(error) = first_publish(config, state, read, scope).await {
+    run_rounds_with(config, state, read, scope, (&None, ticks)).await;
+}
+
+
+/// `run_rounds_with` over owned values, so it can be spawned.
+pub async fn run_rounds_owned(
+    config: Arc<PageConfig>,
+    state: Arc<PageState>,
+    read: IncidentReadFn,
+    scope: TenantScope,
+    (checks, ticks): (Option<StateConnectFn>, u64),
+) {
+    run_rounds_with(&config, &state, &read, &scope, (&checks, ticks)).await;
+}
+
+
+/// As `run_rounds`, with the component states read from the check store when a feed is given.
+pub async fn run_rounds_with(
+    config: &PageConfig,
+    state: &PageState,
+    read: &IncidentReadFn,
+    scope: &TenantScope,
+    (feed, ticks): (&Option<StateConnectFn>, u64),
+) {
+    let connect = feed.as_ref();
+    if let Err(error) = first_publish_with(config, state, read, scope, connect).await {
         let class = render_class(&error);
         tracing::warn!(class, "first publish failed");
     }
-    publisher(config, state, read, scope, ticks).await;
+    publisher_with(config, state, read, scope, (connect, ticks)).await;
 }
 
 
@@ -267,32 +361,58 @@ pub fn log_omitted(state: &PageState, left_out: Omitted) {
 }
 
 
-/// A failed read or render keeps the snapshot already served and logs the error class only.
+/// One round without a check feed; see `tick_with`.
 pub async fn tick(config: &PageConfig, state: &PageState, read: &IncidentReadFn, scope: &TenantScope) {
-    let failed = match fetch(read, scope, declared_services(config), READ_DEADLINE).await {
-        Ok(fetched) => publish_page(config, state, &fetched).map_or_else(
-            |error| Some(render_class(&error)),
-            |omitted| {
-                log_omitted(state, omitted);
-                None
-            },
-        ),
-        Err(error) => Some(error_class(&error)),
-    };
-    if let Some(class) = failed {
-        tracing::warn!(class, "incident publish failed, the previous page stays");
+    tick_with(config, state, read, scope, None).await;
+}
+
+
+/// One round: states derived whatever the incident read did; a failed read republishes the last good one; a failed render keeps the served page.
+pub async fn tick_with(config: &PageConfig, state: &PageState, read: &IncidentReadFn, scope: &TenantScope, connect: Option<&StateConnectFn>) {
+    let now = clock_seconds(state);
+    let fetched = fetch(read, scope, declared_services(config), READ_DEADLINE).await;
+    let states = round_states(config, state, scope, connect, now).await;
+    if let Ok(rows) = &fetched {
+        state.held_read.store(Some(Arc::new(rows.clone())));
+    }
+    let held = state.held_read.load_full();
+    let rows = held.as_deref().map_or_else(PublishedRead::default, Clone::clone);
+    let published = publish_with(config, state, &rows, held.is_none(), (&states, now)).map_or_else(
+        |error| Some(render_class(&error)),
+        |omitted| {
+            log_omitted(state, omitted);
+            None
+        },
+    );
+    if let Some(class) = fetched.as_ref().err().map(error_class) {
+        tracing::warn!(class, "incident read failed, the last good read is published");
+    }
+    if let Some(class) = published {
+        tracing::warn!(class, "page render failed, the previous page stays");
     }
 }
 
 
-/// Runs `ticks` rounds: wait the interval of the current settings, then read and publish; rounds never overlap and the ones a slow read covered are counted.
+/// Runs `ticks` rounds without a check feed; see `publisher_with`.
 pub async fn publisher(config: &PageConfig, state: &PageState, read: &IncidentReadFn, scope: &TenantScope, ticks: u64) {
+    publisher_with(config, state, read, scope, (None, ticks)).await;
+}
+
+
+/// Runs `ticks` rounds: wait the interval of the current settings, then read and publish; rounds never overlap and the ones a slow read covered are counted.
+pub async fn publisher_with(
+    config: &PageConfig,
+    state: &PageState,
+    read: &IncidentReadFn,
+    scope: &TenantScope,
+    (connect, ticks): (Option<&StateConnectFn>, u64),
+) {
     futures_util::stream::iter(0..ticks)
         .for_each(|_round| async {
             let interval_seconds = state.settings.load().publish_interval_seconds;
             sleep(Duration::from_secs(interval_seconds)).await;
             let started = Instant::now();
-            tick(config, state, read, scope).await;
+            tick_with(config, state, read, scope, connect).await;
             let skipped = started.elapsed().as_secs() / interval_seconds.max(1);
             state.publish_skipped.fetch_add(skipped, Ordering::SeqCst);
         })

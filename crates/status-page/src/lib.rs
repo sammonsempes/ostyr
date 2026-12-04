@@ -4,6 +4,7 @@ pub mod api;
 pub mod api_model;
 pub mod app;
 pub mod backend;
+pub mod checks;
 pub mod config;
 pub mod derive;
 pub mod error;
