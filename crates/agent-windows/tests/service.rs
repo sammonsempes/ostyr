@@ -1,10 +1,13 @@
 #![cfg(unix)]
 
 
+#[path = "common/agent.rs"]
+mod agent;
 #[path = "common/types.rs"]
 mod types;
 
 
+use agent::install_agent_file;
 use agent_channel::spool::{SPOOL_LOCK_PAUSE, SPOOL_REOPEN_ROUNDS};
 use agent_channel::spool_dirs::accept_any_entries;
 use agent_channel::types::EntriesJudge;
@@ -111,6 +114,7 @@ fn site(root: &Path, settings: Option<&str>) -> Result<Site, Box<dyn std::error:
         fs::set_permissions(directory, fs::Permissions::from_mode(OWNER_ONLY))
     })?;
     settings.map_or(Ok(()), |text| fs::write(state.join("settings.yaml"), text))?;
+    install_agent_file(&state, &spool_dir.join("spool"))?;
     Ok(Site {
         state,
         spool: spool_dir.join("spool"),

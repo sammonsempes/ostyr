@@ -1,10 +1,13 @@
 #![cfg(unix)]
 
 
+#[path = "common/agent.rs"]
+mod agent;
 #[path = "common/types.rs"]
 mod types;
 
 
+use agent::install_agent_file;
 use std::fs;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
@@ -79,6 +82,7 @@ fn site(root: &Path, settings: &str) -> Result<Site, Box<dyn std::error::Error>>
         fs::set_permissions(directory, fs::Permissions::from_mode(OWNER_ONLY))
     })?;
     fs::write(state.join("settings.yaml"), settings)?;
+    install_agent_file(&state, &spool_dir.join("spool"))?;
     Ok(Site {
         state,
         spool: spool_dir.join("spool"),
