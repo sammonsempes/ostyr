@@ -3,6 +3,7 @@
 pub mod ceremony;
 pub mod code;
 pub mod error;
+pub mod finish;
 pub mod limits;
 pub mod registry;
 pub mod serve;

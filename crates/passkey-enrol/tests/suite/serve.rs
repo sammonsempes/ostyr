@@ -8,7 +8,7 @@ use core_config::load::load_module;
 use passkey_enrol::error::ServeError;
 use passkey_enrol::serve::{
     enrol_access, finish_code, interrupt_wait, real_http, serve_enrol, serve_with, stop_on, wait_for_signals, FINISH_PATH, PAGE_HTML, PAGE_PATH,
-    PAGE_SCRIPT, SCRIPT_PATH, START_PATH, UNAVAILABLE_BODY,
+    PAGE_SCRIPT, SCRIPT_PATH, START_PATH,
 };
 use passkey_enrol::start::NOT_USABLE_BODY;
 use passkey_enrol::types::{HttpBuilder, InterruptWait};
@@ -281,8 +281,8 @@ async fn the_four_routes_answer_with_the_page_policy_and_the_forced_headers() ->
     assert_eq!(header(&script, "content-type"), vec!["text/javascript; charset=utf-8"]);
     assert_r8(&script, true);
     let finish = send(running.address, "POST", FINISH_PATH, "{}").await?;
-    assert_eq!(finish.status, STATUS_UNAVAILABLE);
-    assert_eq!(finish.body, UNAVAILABLE_BODY);
+    assert_eq!(finish.status, STATUS_BAD_REQUEST);
+    assert_eq!(finish.body, NOT_USABLE_BODY);
     assert_eq!(header(&finish, "content-type"), vec!["application/json"]);
     assert_r8(&finish, false);
     let start_refused = send(running.address, "POST", START_PATH, "{}").await?;

@@ -1,7 +1,8 @@
-use crate::limits::{ENROL_PENDING_MAX, ENROL_PENDING_PER_TENANT, ENROL_STARTS_PER_SOURCE};
+use crate::limits::{ENROL_FINISH_PER_SOURCE, ENROL_PENDING_MAX, ENROL_PENDING_PER_TENANT, ENROL_STARTS_PER_SOURCE};
 use crate::store::Claim;
 use core_api::middleware::rate_key;
-use std::collections::HashSet;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -222,6 +223,21 @@ pub fn remove(registry: &Registry, id: u64) -> bool {
 }
 
 
+/// Takes the ceremony out under the lock before any check (unknown or expired gives `None`, a known id is gone either way); ids compare by SHA-256.
+pub fn take_ceremony(registry: &Registry, now: Instant, ceremony_id: &str) -> Option<Ceremony> {
+    let wanted = Sha256::digest(ceremony_id.as_bytes());
+    let mut state = registry.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let position = state.entries.iter().position(|entry| {
+        entry
+            .ceremony
+            .as_ref()
+            .is_some_and(|ceremony| Sha256::digest(ceremony.ceremony_id.as_bytes()) == wanted)
+    });
+    let taken = position.map(|index| state.entries.remove(index));
+    taken.filter(|entry| entry.expires > now).and_then(|entry| entry.ceremony)
+}
+
+
 /// Pending ceremonies not yet expired at `now`.
 pub fn pending(registry: &Registry, now: Instant) -> usize {
     let state = registry.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -253,6 +269,83 @@ pub fn admit_claim(admission: &Admission, source: IpAddr) -> Result<ClaimSlot, B
             state.in_flight.remove(&folded);
             count_refusal(&mut state.refused_database, "claim database");
             Err(Busy::Database)
+        }
+    }
+}
+
+
+/// Which finish limit refused a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinishBusy {
+    Source,
+    Global,
+}
+
+
+#[derive(Debug, Default)]
+pub struct FinishState {
+    pub per_source: HashMap<IpAddr, usize>,
+    pub refused_source: u64,
+    pub refused_global: u64,
+}
+
+
+/// The finish admission: `ENROL_FINISH_PER_SOURCE` runs per folded source, then a global permit count; both are try-only.
+#[derive(Debug, Clone)]
+pub struct FinishAdmission {
+    pub state: Arc<Mutex<FinishState>>,
+    pub permits: Arc<Semaphore>,
+}
+
+
+/// Held for a whole finish run (spend, Zitadel, audit): frees the source count and the permit on drop.
+#[derive(Debug)]
+pub struct FinishSlot {
+    pub state: Arc<Mutex<FinishState>>,
+    pub source: IpAddr,
+    pub permit: OwnedSemaphorePermit,
+}
+
+
+impl Drop for FinishSlot {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.per_source.entry(self.source).and_modify(|held| *held = held.saturating_sub(1));
+        state.per_source.retain(|_, held| *held > 0);
+    }
+}
+
+
+pub fn new_finish_admission(permits: usize) -> FinishAdmission {
+    FinishAdmission {
+        state: Arc::new(Mutex::new(FinishState::default())),
+        permits: Arc::new(Semaphore::new(permits)),
+    }
+}
+
+
+/// Admits one finish before its ceremony is taken: the folded source must hold fewer than the cap and a global permit must be free.
+pub fn admit_finish(admission: &FinishAdmission, source: IpAddr) -> Result<FinishSlot, FinishBusy> {
+    let folded = rate_key(source);
+    let mut state = admission.state.lock().unwrap_or_else(PoisonError::into_inner);
+    let held = state.per_source.get(&folded).copied().unwrap_or(0);
+    if held >= ENROL_FINISH_PER_SOURCE {
+        count_refusal(&mut state.refused_source, "finish source");
+        Err(FinishBusy::Source)
+    } else {
+        match admission.permits.clone().try_acquire_owned() {
+            Ok(permit) => {
+                state.per_source.insert(folded, held + 1);
+                Ok(FinishSlot {
+                    state: Arc::clone(&admission.state),
+                    source: folded,
+                    permit,
+                })
+            }
+            Err(_) => {
+                count_refusal(&mut state.refused_global, "finish global");
+                Err(FinishBusy::Global)
+            }
         }
     }
 }
