@@ -84,6 +84,8 @@ readonly SKIPS=(
     "agent-windows|both_platform_opens_accept_an_installer_shaped_file|icacls is missing and C:\\ is user-owned under Wine"
     "agent-windows|the_trusted_open_refuses_a_user_writable_file_in_a_locked_directory|icacls is missing and C:\\ is user-owned under Wine"
     "agent-windows|the_secret_open_refuses_a_key_users_can_read_where_the_trusted_open_accepts_it|icacls is missing and C:\\ is user-owned under Wine"
+    "agent-windows|the_status_read_accepts_an_installer_shaped_settings_file|icacls is missing and C:\\ is user-owned under Wine"
+    "agent-windows|the_status_read_refuses_a_user_writable_settings_file_in_a_locked_directory|icacls is missing and C:\\ is user-owned under Wine"
     "sys-windows|a_critical_system_process_is_never_killed|Wine runs no csrss.exe and aborts on the unimplemented IsProcessCritical"
     "sys-windows|a_matching_process_is_killed_and_the_wait_saw_it_end|Wine aborts on the unimplemented kernel32 IsProcessCritical"
     "sys-windows|the_agent_process_is_refused|Wine aborts on the unimplemented kernel32 IsProcessCritical"
