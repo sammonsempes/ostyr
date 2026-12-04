@@ -2,7 +2,7 @@ use crate::model::Language;
 use crate::types::TextTable;
 
 
-pub const TEXT_COUNT: usize = 467;
+pub const TEXT_COUNT: usize = 469;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -19,6 +19,8 @@ pub const ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("login_totp", "Second factor code (if enrolled)"),
     ("login_submit", "Sign in"),
     ("login_failed", "Sign-in failed. Check the credentials and the second factor."),
+    ("login_passkey_submit", "Sign in with a passkey"),
+    ("login_passkey_failed", "Passkey sign-in failed."),
     ("nav_logout", "Sign out"),
     ("nav_alerts", "Alerts"),
     ("nav_language_en", "English"),
@@ -505,6 +507,8 @@ pub const FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("login_totp", "Code du second facteur (si activé)"),
     ("login_submit", "Se connecter"),
     ("login_failed", "Connexion refusée. Vérifiez les identifiants et le second facteur."),
+    ("login_passkey_submit", "Se connecter avec une clé d'accès"),
+    ("login_passkey_failed", "Connexion par clé d'accès refusée."),
     ("nav_logout", "Se déconnecter"),
     ("nav_alerts", "Alertes"),
     ("nav_language_en", "English"),

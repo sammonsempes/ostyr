@@ -17,9 +17,9 @@ use crate::model::{
 use crate::pages::{
     alert_page, alerts_page, asset_page, assets_page, attack_page, attack_report_page, case_page, case_page_all, case_page_full, case_page_with,
     cases_page, cert_page, certs_page, comment_unloaded_page, compliance_asset_page, compliance_page, dhcp_page, error_page, events_page, grc_page,
-    grc_report_page, groups_page, groups_too_large_page, hunts_page, login_page, oncall_alert_page, oncall_page, posture_changed_page,
-    posture_form_page, posture_page, posture_too_large_page, risk_entity_page, risk_page, shell_detail_page, shell_page, vuln_asset_page, vulns_page,
-    STYLESHEET,
+    grc_report_page, groups_page, groups_too_large_page, hunts_page, login_page, oncall_alert_page, oncall_page, passkey_login_page,
+    posture_changed_page, posture_form_page, posture_page, posture_too_large_page, risk_entity_page, risk_page, shell_detail_page, shell_page,
+    vuln_asset_page, vulns_page, PASSKEY_SCRIPT, STYLESHEET,
 };
 use crate::passkey::{passkey_finish_submit, passkey_start_submit};
 use crate::session::{
@@ -51,6 +51,13 @@ use url::form_urlencoded;
 pub const CSP: &str = "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 
+pub const LOGIN_CSP: &str =
+    "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'; script-src 'self'; connect-src 'self'";
+
+
+pub const LOGIN_CSP_PATHS: [&str; 2] = ["/login", "/passkey.js"];
+
+
 pub const SECURITY_HEADERS: [(HeaderName, HeaderValue); 6] = [
     (STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000; includeSubDomains")),
     (X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
@@ -80,10 +87,16 @@ pub const FALLBACK_LANGUAGE: Language = Language::English;
 
 
 pub async fn harden(request: Request, next: Next) -> Response {
+    let scripted = LOGIN_CSP_PATHS.contains(&request.uri().path());
     let mut response = next.run(request).await;
     SECURITY_HEADERS.iter().for_each(|(name, value)| {
         response.headers_mut().insert(name.clone(), value.clone());
     });
+    if scripted {
+        response
+            .headers_mut()
+            .insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(LOGIN_CSP));
+    }
     response
 }
 
@@ -277,6 +290,18 @@ pub async fn index() -> Response {
 }
 
 
+pub const SCRIPT_TYPE: HeaderValue = HeaderValue::from_static("text/javascript; charset=utf-8");
+
+
+pub async fn passkey_script(State(state): State<SharedWeb>, headers: HeaderMap) -> Response {
+    if state.passkey.load(Ordering::SeqCst) {
+        (StatusCode::OK, [(CONTENT_TYPE, SCRIPT_TYPE)], PASSKEY_SCRIPT).into_response()
+    } else {
+        refusal(language_of(&headers), None, StatusCode::NOT_FOUND, "error_not_found")
+    }
+}
+
+
 pub async fn stylesheet() -> Response {
     (StatusCode::OK, [(CONTENT_TYPE, CSS_TYPE)], STYLESHEET).into_response()
 }
@@ -311,10 +336,15 @@ pub async fn switch_language(State(state): State<SharedWeb>, Path(code): Path<St
 
 pub async fn login_form(State(state): State<SharedWeb>, headers: HeaderMap) -> Response {
     let language = language_of(&headers);
+    let passkey = state.passkey.load(Ordering::SeqCst);
     match new_secret(state.random) {
         Ok(csrf) => html_response(
             StatusCode::OK,
-            &login_page(language, &csrf, false),
+            &if passkey {
+                passkey_login_page(language, &csrf)
+            } else {
+                login_page(language, &csrf, false)
+            },
             &[set_cookie(LOGIN_COOKIE, &csrf, LOGIN_COOKIE_SECONDS)],
         ),
         Err(failure) => session_refusal(language, &failure),
@@ -1554,6 +1584,7 @@ pub fn build_router(state: SharedWeb) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/style.css", get(stylesheet))
+        .route("/passkey.js", get(passkey_script))
         .route("/login", get(login_form).post(login_submit))
         .route("/logout", post(logout_submit))
         .route("/login/passkey/start", post(passkey_start_submit))
