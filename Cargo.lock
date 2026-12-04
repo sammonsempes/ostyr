@@ -159,6 +159,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-enrol"
+version = "0.0.0"
+dependencies = [
+ "core-audit",
+ "core-config",
+ "core-pg",
+ "data-encoding",
+ "getrandom 0.4.3",
+ "pg-fake",
+ "rcgen",
+ "rustls-pki-types",
+ "secrecy",
+ "serde",
+ "sha2 0.10.9",
+ "siem-ingest",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "tokio-postgres",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
 name = "agent-linux"
 version = "0.0.0"
 dependencies = [

@@ -1,0 +1,1 @@
+UPDATE agent_enrolment_codes SET spent_at = now(), serial = $4::bytea, agent_id = $5 WHERE tenant = $1 AND code_digest = $2::bytea AND claims = $3::int AND spent_at IS NULL AND claimed_until >= now() AND expires_at > now() RETURNING 1
