@@ -1,6 +1,7 @@
 pg_settings: /etc/ostyr-passkey-enrol/pg.yaml
 zitadel_base_url: https://zitadel.example.test
 credential_token_file: /run/secrets/enrol_zitadel_token
+ca_file: /etc/ostyr-passkey-enrol/zitadel-ca.pem
 rp_id: ostyr.example.test
 rp_origin: https://ostyr.example.test
 rp_name: Ostyr

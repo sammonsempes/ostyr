@@ -1,22 +1,37 @@
 //! The HTTP shell of the enrolment service on core-api: four public routes, the page and its script served, start and finish answering a fixed 503.
 
 use crate::error::ServeError;
-use crate::settings::load_enrol_settings;
-use crate::types::InterruptWait;
+use crate::settings::{load_enrol_settings, open_enrol_engine, zitadel_origin, EnrolSettings};
+use crate::store::{MIGRATIONS, MIGRATION_NAMESPACE};
+use crate::types::{HttpBuilder, InterruptWait};
+use crate::zitadel::ZitadelTarget;
 use axum::http::header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::Router;
+use axum::{Extension, Router};
 use core_api::config::DEFAULT_LOG_LEVEL;
 use core_api::logging::reloadable_dispatch;
 use core_api::middleware::PAGE_CSP;
+use core_api::oidc::provider_agent;
+use core_api::reload::current_entry;
 use core_api::routes::{route_key, PUBLIC_RULE};
-use core_api::server::{listening_address, new_listener, run_loaded, stop_listener};
-use core_api::types::{AccessTable, LogLevelHandle, SharedListener, SharedState};
+use core_api::server::{listening_address, new_listener, read_public, run_loaded, stop_listener};
+use core_api::types::{AccessTable, LogLevelHandle, SharedListener, SharedState, StartupReloadFn, TokenFn, ZitadelHttpFn};
+use core_api::zitadel_login::{read_token, zitadel_call};
+use core_audit::error::AuditError;
+use core_audit::log::append_declared;
+use core_config::error::ConfigError;
 use core_config::load::load_module;
+use core_config::reload::{current_config, reload, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
+use core_config::types::SharedAuditFn;
+use core_config::watch::watch_files;
+use core_pg::connect::connect_current;
+use core_pg::migrate::migrate;
+use core_pg::settings::{open_settings, PgSettings};
 use std::io::stdout;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
@@ -52,6 +67,18 @@ pub const UNAVAILABLE_BODY: &str = "{\"error\":{\"code\":\"enrolment_unavailable
 
 
 pub const SHUTDOWN_GRACE_SECONDS: u64 = 5;
+
+
+pub const DEBOUNCE: Duration = Duration::from_millis(300);
+
+
+pub const NOT_OPEN: &str = "the module audit log is not open yet";
+
+
+pub const PG_REQUEST: &str = "passkey-enrol-pg-reload";
+
+
+pub const SIGHUP: i32 = 1;
 
 
 /// The page policy is exactly `PAGE_CSP`: core-api keeps no other handler policy.
@@ -111,25 +138,158 @@ pub async fn announce(listener: SharedListener) {
 }
 
 
-/// Both files are read once, at start (the settings are not reloaded in this slice); the module file is core-api's and reloads as usual.
+/// What every handler shares: the two live engines and the Zitadel transport (built once from the start settings).
+pub struct Runtime {
+    pub enrol: Arc<ReloadEngine<EnrolSettings>>,
+    pub pg: Arc<ReloadEngine<PgSettings>>,
+    pub http: ZitadelHttpFn,
+}
+
+
+/// One use of the settings: the whole file as it was when taken, the Zitadel origin from `bare_https_origin` and the token read per call from that file's path.
+pub struct Snapshot {
+    pub settings: Arc<EnrolSettings>,
+    pub origin: String,
+    pub token: TokenFn,
+}
+
+
+/// The Zitadel transport: the private CA of `ca_file` (read through the checked public reader) or the system roots, no redirect followed.
+pub fn real_http(settings: &EnrolSettings) -> Result<ZitadelHttpFn, ServeError> {
+    let pem = settings.ca_file.as_deref().map(read_public).transpose()?;
+    let agent = provider_agent(pem.as_deref())?;
+    Ok(Box::new(move |request, limits| zitadel_call(&agent, request, limits)))
+}
+
+
+/// One snapshot of the enrol settings for a ceremony; a reload afterwards changes nothing in it.
+pub fn take_snapshot(runtime: &Runtime) -> Result<Snapshot, ConfigError> {
+    let settings = current_config(&runtime.enrol);
+    let origin = zitadel_origin(&settings)?;
+    let token_file = settings.credential_token_file.clone();
+    Ok(Snapshot {
+        settings,
+        origin,
+        token: Box::new(move || read_token(&token_file)),
+    })
+}
+
+
+/// The Zitadel target of one tenant of the snapshot, built from its origin and its organisation; `None` for a tenant the file does not list.
+pub fn snapshot_target<'a>(runtime: &'a Runtime, snapshot: &'a Snapshot, tenant: &str) -> Option<ZitadelTarget<'a>> {
+    snapshot
+        .settings
+        .tenants
+        .iter()
+        .find(|entry| entry.tenant == tenant)
+        .map(|entry| ZitadelTarget {
+            origin: &snapshot.origin,
+            organisation_id: &entry.organisation_id,
+            http: &runtime.http,
+            token: &snapshot.token,
+        })
+}
+
+
+/// Appends to the module audit log once `run_loaded` has opened it; an entry before that is an error the engine logs.
+pub fn module_audit(listener: SharedListener) -> Box<SharedAuditFn> {
+    Box::new(move |entry| match listener.state.get() {
+        Some(state) => append_declared(&state.audit, current_entry(state, entry), &RELOAD_DECLARED_KEYS),
+        None => Err(AuditError::Io(std::io::Error::other(NOT_OPEN))),
+    })
+}
+
+
+pub fn pg_context(file: &Path) -> ReloadContext {
+    ReloadContext {
+        actor_id: crate::settings::ACTOR.to_owned(),
+        tenant: crate::settings::AUDIT_TENANT.to_owned(),
+        module: crate::settings::ACTOR.to_owned(),
+        target: file.display().to_string(),
+        request_id: PG_REQUEST.to_owned(),
+    }
+}
+
+
+/// The service's own table, created on a fresh database as every service of the stack does.
+pub async fn migrate_store(pg: &ReloadEngine<PgSettings>) -> Result<(), ServeError> {
+    let client = connect_current(pg).await?;
+    let deadline = Duration::from_secs(current_config(pg).statement_timeout_secs);
+    migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS, deadline).await?;
+    Ok(())
+}
+
+
+/// Replays a reload the engine refused before the audit log was open.
+pub fn startup_reload<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Config>>) -> StartupReloadFn {
+    let owned = Arc::clone(engine);
+    Box::new(move || reload(&owned))
+}
+
+
+#[cfg(unix)]
+pub fn keep_signals<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Config>>) -> Result<impl Sized, ServeError> {
+    Ok(core_config::signal::reload_on_signals(Arc::clone(engine), &[SIGHUP])?)
+}
+
+
+#[cfg(not(unix))]
+pub struct NoSignals;
+
+
+#[cfg(not(unix))]
+pub fn keep_signals<Config>(_engine: &Arc<ReloadEngine<Config>>) -> Result<NoSignals, ServeError> {
+    Ok(NoSignals)
+}
+
+
+/// Both settings files reload on a change and on `SIGHUP`; the guards live as long as the returned value.
+pub fn keep_reloading<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Config>>, file: &Path) -> Result<impl Sized, ServeError> {
+    let watch = watch_files(Arc::clone(engine), &[PathBuf::from(file)], DEBOUNCE)?;
+    let signals = keep_signals(engine)?;
+    Ok((watch, signals))
+}
+
+
+/// Both files are live: the enrol file (except `pg_settings` and `ca_file`) and the core-pg file reload on change and `SIGHUP`, audited in the module audit log; the module file is core-api's.
 pub async fn serve_enrol(arguments: &[String], listener: SharedListener, log: Option<LogLevelHandle>) -> Result<(), ServeError> {
+    serve_with(arguments, listener, log, real_http).await
+}
+
+
+/// As `serve_enrol` with the Zitadel transport builder injected.
+pub async fn serve_with(
+    arguments: &[String],
+    listener: SharedListener,
+    log: Option<LogLevelHandle>,
+    build_http: HttpBuilder,
+) -> Result<(), ServeError> {
     let (module_file, enrol_file) = match arguments {
         [module_file, enrol_file] => Ok((module_file, enrol_file)),
         _ => Err(ServeError::Usage),
     }?;
     let loaded = load_module(Path::new(module_file))?;
-    let settings = load_enrol_settings(Path::new(enrol_file))?;
-    let tenants = settings.tenants.len();
+    let baseline = load_enrol_settings(Path::new(enrol_file))?;
+    let http = build_http(&baseline)?;
+    let pg_file = baseline.pg_settings.clone();
+    let tenants = baseline.tenants.len();
+    let enrol = Arc::new(open_enrol_engine(PathBuf::from(enrol_file), baseline, module_audit(listener.clone()))?);
+    let pg = Arc::new(open_settings(pg_file.clone(), module_audit(listener.clone()), pg_context(&pg_file))?);
+    migrate_store(&pg).await?;
+    let _enrol_reload = keep_reloading(&enrol, Path::new(enrol_file))?;
+    let _pg_reload = keep_reloading(&pg, &pg_file)?;
+    let startup = vec![startup_reload(&enrol), startup_reload(&pg)];
+    let runtime = Arc::new(Runtime { enrol, pg, http });
     tracing::info!(tenants, "enrolment settings loaded");
     tokio::spawn(announce(listener.clone()));
     run_loaded(
         Path::new(module_file),
         loaded,
-        (enrol_router(), enrol_access(), Vec::new()),
+        (enrol_router().layer(Extension(runtime)), enrol_access(), Vec::new()),
         &[],
         listener,
         log,
-        Vec::new(),
+        startup,
     )
     .await?;
     Ok(())

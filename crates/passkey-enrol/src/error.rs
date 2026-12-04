@@ -65,6 +65,12 @@ pub enum ServeError {
     Settings(#[from] core_config::error::ConfigError),
     #[error("server: {0}")]
     Server(#[from] core_api::error::StartupError),
+    #[error("database: {0}")]
+    Pg(#[from] PgError),
+    #[error("cannot watch a settings file: {0}")]
+    Watch(#[from] core_config::error::WatchError),
+    #[error("cannot register the reload signal: {0}")]
+    Signals(#[from] std::io::Error),
     #[error("cannot install the log subscriber: {0}")]
     Subscriber(#[from] tracing::dispatcher::SetGlobalDefaultError),
 }
