@@ -131,17 +131,29 @@ pub fn write_secret(path: &Path, text: &[u8]) -> Result<(), Box<dyn Error>> {
 }
 
 
-pub fn settings_for(dir: &Path, port: u16, ca_pem: &str) -> Result<PgSettings, Box<dyn Error>> {
+pub fn pg_text(dir: &Path, port: u16, ca_pem: &str) -> Result<String, Box<dyn Error>> {
     let password_file = dir.join("pg.pass");
     let ca_file = dir.join("ca.pem");
     write_secret(&password_file, b"p")?;
     fs::write(&ca_file, ca_pem)?;
-    let text = format!(
+    Ok(format!(
         "host: 127.0.0.1\nport: {port}\ndatabase: ostyr\nuser: ostyr\npassword_file: {}\nca_file: {}\n",
         password_file.display(),
         ca_file.display()
-    );
-    Ok(parse_settings(&text, "pg.yaml")?)
+    ))
+}
+
+
+#[cfg(unix)]
+pub fn pg_file(dir: &Path, port: u16, ca_pem: &str) -> Result<std::path::PathBuf, Box<dyn Error>> {
+    let path = dir.join("pg.yaml");
+    fs::write(&path, pg_text(dir, port, ca_pem)?)?;
+    Ok(path)
+}
+
+
+pub fn settings_for(dir: &Path, port: u16, ca_pem: &str) -> Result<PgSettings, Box<dyn Error>> {
+    Ok(parse_settings(&pg_text(dir, port, ca_pem)?, "pg.yaml")?)
 }
 
 

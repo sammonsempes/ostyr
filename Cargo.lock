@@ -4871,6 +4871,7 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "core-api",
+ "core-audit",
  "core-config",
  "core-pg",
  "data-encoding",

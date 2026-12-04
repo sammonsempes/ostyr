@@ -1,5 +1,8 @@
+use crate::support::write_secret;
 use core_config::error::ConfigError;
-use passkey_enrol::settings::{is_clean_path, load_enrol_settings, parse_enrol_settings, MAX_SETTINGS_BYTES, MAX_TENANTS};
+use passkey_enrol::settings::{
+    enrol_state, is_clean_path, load_enrol_settings, parse_enrol_settings, path_text, zitadel_origin, MAX_SETTINGS_BYTES, MAX_TENANTS,
+};
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -22,6 +25,10 @@ const FIRST_ORGANISATION: usize = 1000;
 
 
 const FILE: &str = "enrol.yaml";
+
+
+#[cfg(unix)]
+const GROUP_READABLE: u32 = 0o644;
 
 
 const SECOND_TENANT_LINES: &str = "  - tenant: globex\n    organisation_id: \"280000000000000002\"\n";
@@ -159,12 +166,15 @@ fn paths_must_be_clean_and_absolute() -> Result<(), Box<dyn Error>> {
         let text = with("/etc/ostyr-passkey-enrol/pg.yaml", &format!("\"{bad}\""));
         assert_eq!(
             refusal(&text)?,
-            "pg_settings and credential_token_file must be clean absolute paths",
+            "pg_settings, credential_token_file and ca_file must be clean absolute paths",
             "{bad}"
         );
     }
     let token = with("/run/secrets/enrol_zitadel_token", "token");
-    assert_eq!(refusal(&token)?, "pg_settings and credential_token_file must be clean absolute paths");
+    assert_eq!(
+        refusal(&token)?,
+        "pg_settings, credential_token_file and ca_file must be clean absolute paths"
+    );
     assert!(is_clean_path(Path::new("/a/b")));
     assert!(!is_clean_path(Path::new(&format!("/{}", "a".repeat(OVER_PATH)))));
     Ok(())
@@ -198,16 +208,114 @@ fn the_tenant_list_is_bounded_and_valid() -> Result<(), Box<dyn Error>> {
 }
 
 
+pub fn shipped_in(dir: &Path) -> Result<String, Box<dyn Error>> {
+    let token = dir.join("token");
+    write_secret(&token, b"enrol-token")?;
+    Ok(with("/run/secrets/enrol_zitadel_token", &token.display().to_string()))
+}
+
+
 #[test]
 fn a_file_is_read_once_capped_and_regular() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     let path = dir.path().join(FILE);
-    fs::write(&path, SHIPPED)?;
+    let text = shipped_in(dir.path())?;
+    fs::write(&path, &text)?;
     assert_eq!(load_enrol_settings(&path)?.tenants.len(), SHIPPED_TENANTS);
-    let padded = format!("{SHIPPED}{}", " ".repeat(usize::try_from(MAX_SETTINGS_BYTES)?));
+    let padded = format!("{text}{}", " ".repeat(usize::try_from(MAX_SETTINGS_BYTES)?));
     fs::write(&path, padded)?;
     assert!(matches!(load_enrol_settings(&path), Err(ConfigError::TooLarge { .. })));
     assert!(matches!(load_enrol_settings(&dir.path().join("none.yaml")), Err(ConfigError::Io { .. })));
     assert!(load_enrol_settings(dir.path()).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn a_token_file_under_proc_sys_or_dev_is_refused_by_name() -> Result<(), Box<dyn Error>> {
+    for bad in ["/proc/self/environ", "/proc/1/cmdline", "/sys/kernel/notes", "/dev/null", "/dev/stdin"] {
+        let text = with("/run/secrets/enrol_zitadel_token", bad);
+        assert_eq!(refusal(&text)?, "credential_token_file must not be under /proc, /sys or /dev", "{bad}");
+    }
+    for fine in ["/procure/token", "/run/dev/token", "/system/token"] {
+        assert!(
+            parse_enrol_settings(&with("/run/secrets/enrol_zitadel_token", fine), FILE).is_ok(),
+            "{fine}"
+        );
+    }
+    Ok(())
+}
+
+
+#[test]
+#[cfg(unix)]
+fn a_token_file_is_judged_on_the_opened_handle_at_load() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let path = dir.path().join(FILE);
+    let token = dir.path().join("token");
+    let reason = "credential_token_file is not a private regular file with a token";
+    let rejected = |file: &Path| -> Result<bool, Box<dyn Error>> {
+        match load_enrol_settings(file) {
+            Err(ConfigError::WatchedFile { reason: found, .. }) => Ok(found == reason),
+            other => Err(format!("not refused by name: {other:?}").into()),
+        }
+    };
+    fs::write(&path, shipped_in(dir.path())?)?;
+    assert!(load_enrol_settings(&path).is_ok());
+    fs::set_permissions(&token, std::os::unix::fs::PermissionsExt::from_mode(GROUP_READABLE))?;
+    assert!(rejected(&path)?, "mode 0644");
+    fs::remove_file(&token)?;
+    assert!(rejected(&path)?, "missing");
+    let status = std::process::Command::new("mkfifo").arg(&token).status()?;
+    assert!(status.success());
+    assert!(rejected(&path)?, "fifo");
+    fs::remove_file(&token)?;
+    let target = dir.path().join("real-token");
+    write_secret(&target, b"enrol-token")?;
+    std::os::unix::fs::symlink(&target, &token)?;
+    assert!(rejected(&path)?, "symlink");
+    fs::remove_file(&token)?;
+    write_secret(&token, b"")?;
+    assert!(rejected(&path)?, "empty");
+    Ok(())
+}
+
+
+#[test]
+fn the_ca_file_is_optional_clean_and_start_only_state() -> Result<(), Box<dyn Error>> {
+    let shipped = parse_enrol_settings(SHIPPED, FILE)?;
+    assert_eq!(shipped.ca_file.as_deref(), Some(Path::new("/etc/ostyr-passkey-enrol/zitadel-ca.pem")));
+    let without = parse_enrol_settings(&with("ca_file: /etc/ostyr-passkey-enrol/zitadel-ca.pem\n", ""), FILE)?;
+    assert!(without.ca_file.is_none());
+    for bad in ["zitadel-ca.pem", "/etc/../ca.pem", "/etc/ca.pem/", "/etc/my ca.pem"] {
+        let text = with("/etc/ostyr-passkey-enrol/zitadel-ca.pem", bad);
+        assert_eq!(
+            refusal(&text)?,
+            "pg_settings, credential_token_file and ca_file must be clean absolute paths",
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        enrol_state(&shipped).get("ca_file").map(String::as_str),
+        Some("/etc/ostyr-passkey-enrol/zitadel-ca.pem")
+    );
+    assert_eq!(enrol_state(&without).get("ca_file").map(String::as_str), Some(""));
+    assert_eq!(path_text(None), "");
+    assert_eq!(
+        enrol_state(&shipped).get("tenants").map(String::as_str),
+        Some("acme=280000000000000001,globex=280000000000000002")
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_zitadel_origin_is_the_bare_origin_and_never_the_raw_text() -> Result<(), Box<dyn Error>> {
+    let slash = parse_enrol_settings(&with("https://zitadel.example.test\n", "https://zitadel.example.test/\n"), FILE)?;
+    assert_eq!(slash.zitadel_base_url, "https://zitadel.example.test/");
+    assert_eq!(zitadel_origin(&slash)?, "https://zitadel.example.test");
+    let mut bad = slash.clone();
+    bad.zitadel_base_url = "https://zitadel.example.test/path".to_owned();
+    assert!(zitadel_origin(&bad).is_err());
     Ok(())
 }
