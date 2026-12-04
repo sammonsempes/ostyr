@@ -5,6 +5,7 @@
 mod types;
 
 
+use alerts::error::StoreError;
 use cert_inventory::error::{InventoryStoreError, RoundError};
 use cert_inventory::model::{CertRecord, FoundCert, KeyType, ScanOutcome, SkipCounts, StoreCounts};
 use cert_inventory::serve::{
@@ -22,7 +23,7 @@ use core_pg::settings::load_settings as load_pg_settings;
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
 use pg_fake::types::Handler;
-use rcgen::{CertificateParams, KeyPair, SanType};
+use rcgen::{date_time_ymd, CertificateParams, KeyPair, SanType};
 use std::collections::BTreeMap;
 use std::fs;
 use std::future::{pending, ready, Future};
@@ -35,6 +36,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tempfile::tempdir;
+use time::OffsetDateTime;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, Semaphore};
 use tracing::dispatcher::{with_default, Dispatch};
@@ -55,6 +57,24 @@ const PG_PASSWORD: &str = "p";
 
 
 const STORE_MARKER: &str = "jsonb_to_recordset";
+
+
+const ALERT_MARKER: &str = "INSERT INTO alerts (";
+
+
+const NEAR_DAYS_AHEAD: i64 = 10;
+
+
+const YEAR_ONE: i32 = 2000;
+
+
+const YEAR_TWO: i32 = 2001;
+
+
+const THREE_FILES: usize = 3;
+
+
+const TWO_ALERTS: usize = 2;
 
 
 const TWO_ROUNDS: u64 = 2;
@@ -372,6 +392,25 @@ async fn a_failing_migration_fails_the_start() -> TestResult {
     let dir = tempdir()?;
     let (fake, ca_pem) = fake_with(Arc::new(|sql| {
         if sql.contains("CREATE TABLE IF NOT EXISTS public.schema_migrations") {
+            Reply::Error("XX000")
+        } else {
+            Reply::Done
+        }
+    }))
+    .await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let output = tokio::task::block_in_place(|| run_to_end(&[&settings_file]))?;
+    assert!(!output.status.success());
+    assert!(!output.stderr.is_empty());
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_alerts_migration_fails_the_start() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(Arc::new(|sql| {
+        if sql.contains("CREATE TABLE alerts (") {
             Reply::Error("XX000")
         } else {
             Reply::Done
@@ -809,6 +848,9 @@ fn round_with(gaps: RoundGaps) -> RoundReport {
         examined: 0,
         scan_errors: 0,
         counts: StoreCounts::default(),
+        alerts_computed: 0,
+        alerts_inserted: 0,
+        alerts_refused: 0,
         gaps,
     }
 }
@@ -1458,9 +1500,9 @@ async fn every_failure_has_a_fixed_class_and_its_progress() -> TestResult {
     assert_eq!(failure_class(&connect), "connect");
     assert_eq!(failure_class(&unknown), UNKNOWN_CLASS);
     assert_eq!(failure_class(&refused), "store");
-    assert_eq!(progress_of(&join), (0, StoreCounts::default()));
-    assert_eq!(progress_of(&connect), (0, StoreCounts::default()));
-    assert_eq!(progress_of(&unknown).0, 1);
+    assert_eq!(progress_of(&join), (Some(0), StoreCounts::default()));
+    assert_eq!(progress_of(&connect), (Some(0), StoreCounts::default()));
+    assert_eq!(progress_of(&unknown).0, Some(1));
     assert_eq!(progress_of(&unknown).1.inserted, INSERTED);
     Ok(())
 }
@@ -1502,7 +1544,7 @@ async fn a_connection_lost_in_the_second_store_keeps_the_first_counts_and_is_unk
     let pg = load_pg_settings(&dir.path().join("pg.yaml"))?;
     let failure = one_round(&pg, &tenant_scope("acme")?, &live).await.err().ok_or("expected an error")?;
     let (path_index, counts) = progress_of(&failure);
-    assert_eq!(path_index, 1);
+    assert_eq!(path_index, Some(1));
     assert_eq!(counts.inserted, 1);
     assert_eq!(failure_class(&failure), UNKNOWN_CLASS, "{failure:?}");
     Ok(())
@@ -1547,5 +1589,165 @@ async fn a_connect_failure_never_prints_the_file_it_names() -> TestResult {
     assert!(failure.to_string().contains("marker-ca-file"), "{failure}");
     let text = captured(|| report(&Err(failure)))?;
     assert!(text.contains("class=\"connect\"") && !text.contains("marker-ca-file"), "{text}");
+    Ok(())
+}
+
+
+fn dated_pem(name: &str, not_after: OffsetDateTime) -> Result<String, Box<dyn std::error::Error>> {
+    let key = KeyPair::generate()?;
+    let mut params = CertificateParams::new(vec![name.to_owned()])?;
+    params.not_before = date_time_ymd(YEAR_ONE, 1, 1);
+    params.not_after = not_after;
+    Ok(params.self_signed(&key)?.pem())
+}
+
+
+fn three_certificates(dir: &Path) -> TestResult {
+    let near = OffsetDateTime::now_utc() + time::Duration::days(NEAR_DAYS_AHEAD);
+    fs::write(
+        dir.join("certs/expired.pem"),
+        dated_pem("expired.example.test", date_time_ymd(YEAR_TWO, 1, 1))?,
+    )?;
+    fs::write(dir.join("certs/near.pem"), dated_pem("near.example.test", near)?)?;
+    Ok(())
+}
+
+
+fn statements(log: &Arc<Mutex<Vec<&'static str>>>, alert_reply: fn() -> Reply) -> Handler {
+    let seen = Arc::clone(log);
+    Arc::new(move |sql| {
+        let mut entries = seen.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sql.contains(ALERT_MARKER) {
+            entries.push("alerts");
+            alert_reply()
+        } else if sql.contains(STORE_MARKER) {
+            entries.push("store");
+            Reply::Rows(vec![["1", "0", "0"].map(str::to_owned).to_vec()])
+        } else {
+            Reply::Done
+        }
+    })
+}
+
+
+fn two_inserted() -> Reply {
+    Reply::Rows(vec![vec!["2".to_owned()]])
+}
+
+
+async fn round_over_three(handler: Handler) -> Result<Result<RoundReport, RoundError>, Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(handler).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    three_certificates(dir.path())?;
+    let live = load_settings(&settings_file)?;
+    let pg = load_pg_settings(&dir.path().join("pg.yaml"))?;
+    Ok(one_round(&pg, &tenant_scope("acme")?, &live).await)
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_stores_the_inventory_then_its_expiry_alerts() -> TestResult {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let round = round_over_three(statements(&log, two_inserted)).await??;
+    assert_eq!(
+        (round.records, round.alerts_computed, round.alerts_inserted),
+        (THREE_FILES, TWO_ALERTS, TWO_ALERTS)
+    );
+    assert_eq!(round.counts.inserted, THREE_FILES);
+    let entries = log.lock().map_err(|_poisoned| "poisoned")?.clone();
+    assert_eq!(entries.iter().filter(|entry| **entry == "alerts").count(), 1);
+    assert_eq!(entries.last(), Some(&"alerts"));
+    let text = captured(|| report(&Ok(round)))?;
+    assert!(text.contains("alerts_computed=2") && text.contains("alerts_inserted=2"), "{text}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_that_saw_no_certificate_calls_no_alert_statement() -> TestResult {
+    let dir = tempdir()?;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (fake, ca_pem) = fake_with(statements(&log, two_inserted)).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    fs::write(
+        &settings_file,
+        settings_text(dir.path(), &[("roots", format!("[{}]", dir.path().join("absent").display()))]),
+    )?;
+    let live = load_settings(&settings_file)?;
+    let pg = load_pg_settings(&dir.path().join("pg.yaml"))?;
+    let round = one_round(&pg, &tenant_scope("acme")?, &live).await?;
+    assert_eq!((round.alerts_computed, round.alerts_inserted), (0, 0));
+    assert!(log.lock().map_err(|_poisoned| "poisoned")?.is_empty());
+    Ok(())
+}
+
+
+fn refused() -> Reply {
+    Reply::Error("XX000")
+}
+
+
+fn bad_row_answer() -> Reply {
+    Reply::Drop
+}
+
+
+fn not_a_number() -> Reply {
+    Reply::Rows(vec![vec!["x".to_owned()]])
+}
+
+
+fn no_row() -> Reply {
+    Reply::Rows(Vec::new())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_lost_during_the_alerts_step_is_unknown_with_a_client_source() -> TestResult {
+    let stored = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&stored);
+    let handler: Handler = Arc::new(move |sql| {
+        if sql.contains(STORE_MARKER) {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Reply::Rows(vec![["1", "0", "0"].map(str::to_owned).to_vec()])
+        } else if counter.load(Ordering::SeqCst) >= THREE_FILES && !sql.contains(ALERT_MARKER) {
+            Reply::Drop
+        } else {
+            Reply::Done
+        }
+    });
+    let failure = round_over_three(handler).await?.err().ok_or("expected an error")?;
+    assert!(
+        matches!(
+            &failure,
+            RoundError::Alerts { source, .. } if matches!(**source, InventoryStoreError::Lease(StoreError::Pg(PgError::Client(_))))
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(failure_class(&failure), UNKNOWN_CLASS);
+    assert_eq!(progress_of(&failure).1.inserted, THREE_FILES);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_alert_store_failure_stops_the_round_loudly_with_the_inventory_counts() -> TestResult {
+    let cases = [
+        (refused as fn() -> Reply, "alerts"),
+        (not_a_number, "alerts"),
+        (bad_row_answer, UNKNOWN_CLASS),
+        (no_row, UNKNOWN_CLASS),
+    ];
+    for (reply, class) in cases {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let failure = round_over_three(statements(&log, reply)).await?.err().ok_or("expected an error")?;
+        assert!(matches!(failure, RoundError::Alerts { computed: TWO_ALERTS, .. }), "{failure:?}");
+        assert_eq!(failure_class(&failure), class, "{failure:?}");
+        assert_eq!(progress_of(&failure).1.inserted, THREE_FILES);
+        assert_eq!(progress_of(&failure).0, None);
+        let text = captured(|| report(&Err(failure)))?;
+        assert!(text.contains(class) && !text.contains("example.test"), "{text}");
+    }
     Ok(())
 }
