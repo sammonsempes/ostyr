@@ -39,7 +39,7 @@ readonly READY_ATTEMPTS=150
 readonly READY_PAUSE_SECONDS=2
 readonly STABLE_PAUSE_SECONDS=5
 readonly COMPLETED_SERVICES=(natsinit chschema)
-readonly RUNNING_SERVICES=(postgres platform web playbooks nats gateway relay clickhouse siem metrics metricalerts detection)
+readonly RUNNING_SERVICES=(postgres platform web playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs)
 readonly SHOW_FLAG=--show-credentials
 readonly WORK_FINISHED_RE=$'^state: finished\nuser: admin\npassphrase: Aa1![0-9a-f]{48}\nsecret [A-Z2-7]{32}$'
 

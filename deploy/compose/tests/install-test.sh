@@ -43,7 +43,7 @@ case "$2" in
         [ "$fail" != up ] || exit 1
         ;;
     ps)
-        for service in postgres platform web playbooks nats gateway relay clickhouse siem metrics metricalerts detection; do
+        for service in postgres platform web playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs; do
             state=running
             [ "$fail:$service" != wait:siem ] || state=restarting
             health=""
