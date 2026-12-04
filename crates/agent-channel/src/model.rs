@@ -1,8 +1,8 @@
 use crate::error::ChannelError;
 use crate::proto::{EventBatch, ShellCloseReason, ShellFrame};
 use crate::types::{
-    AuditSink, ClockFn, CommandSource, EventSink, ExecuteFn, IncomingConnections, NowFn, PendingRegistry, RevocationWatch, SharedSettings,
-    SharedState, ShellSink, ShellSource,
+    AgentOnlyVerifier, AuditSink, ClockFn, CommandSource, EventSink, ExecuteFn, IncomingConnections, NowFn, PendingRegistry, RevocationWatch,
+    SharedServerConfig, SharedSettings, SharedState, ShellSink, ShellSource,
 };
 use agent_command::model::Command;
 use axum::Router;
@@ -26,6 +26,10 @@ pub const MAX_TOTAL_CONNECTIONS_LIMIT: usize = 1_000_000;
 
 
 pub const IDENTITY_URI_PREFIX: &str = "urn:ostyr:agent:";
+
+
+/// The agent id prefix a certificate issued under the device CA must carry.
+pub const DEVICE_AGENT_PREFIX: &str = "android-";
 
 
 pub const MAX_IDENTITY_COMPONENT_LENGTH: usize = 64;
@@ -435,6 +439,15 @@ pub struct ServerTlsPaths {
     pub certificate: PathBuf,
     pub key: PathBuf,
     pub agent_ca: PathBuf,
+    pub device_ca: Option<PathBuf>,
+}
+
+
+/// The server TLS configuration, and when a device CA is set the verifier of the agent CA alone that tells which CA a chain verified under.
+#[derive(Clone)]
+pub struct ServerTls {
+    pub config: SharedServerConfig,
+    pub agent_only: Option<AgentOnlyVerifier>,
 }
 
 
@@ -638,6 +651,7 @@ pub struct Admission {
     pub connections: Arc<Semaphore>,
     pub capacity: usize,
     pub evicted: oneshot::Receiver<()>,
+    pub agent_only: Option<AgentOnlyVerifier>,
 }
 
 
@@ -697,6 +711,7 @@ pub struct RelayListener {
 #[derive(Clone)]
 pub struct Serving {
     pub acceptor: TlsAcceptor,
+    pub agent_only: Option<AgentOnlyVerifier>,
     pub router: Router,
     pub state: SharedState,
     pub revocations: RevocationWatch,

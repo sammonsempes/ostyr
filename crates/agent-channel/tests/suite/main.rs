@@ -1,5 +1,6 @@
 mod app;
 mod bounds;
+mod device_ca;
 mod harness;
 mod hostile;
 mod identity;

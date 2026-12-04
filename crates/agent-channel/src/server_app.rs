@@ -39,6 +39,8 @@ pub struct ServerFile {
     pub certificate: PathBuf,
     pub key: PathBuf,
     pub agent_ca: PathBuf,
+    #[serde(default)]
+    pub device_ca: Option<PathBuf>,
     pub revocation_file: PathBuf,
     pub settings_file: PathBuf,
     pub audit_file: PathBuf,
@@ -173,6 +175,7 @@ pub async fn run_server_with_clock(
         certificate: file.certificate,
         key: file.key,
         agent_ca: file.agent_ca,
+        device_ca: file.device_ca,
     })?;
     let (listener, relay) = listeners;
     let relay_listener = RelayListener {

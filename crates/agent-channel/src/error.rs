@@ -107,6 +107,8 @@ pub enum IdentityError {
     NegativeSerial,
     #[error("the URI name {0} is not urn:ostyr:agent:<tenant>:<agent-id>")]
     BadUri(String),
+    #[error("a certificate issued under the device CA must carry an agent id starting with android-")]
+    DeviceIdentity,
 }
 
 

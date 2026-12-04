@@ -1,5 +1,5 @@
 use rcgen::string::Ia5String;
-use rcgen::{date_time_ymd, BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType};
+use rcgen::{date_time_ymd, BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType};
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -133,6 +133,37 @@ pub fn make_intermediate(root: &Authority) -> Result<Authority, Box<dyn Error>> 
     let mut params = CertificateParams::new(Vec::<String>::new())?;
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let certificate = params.signed_by(&key, &root.issuer)?;
+    Ok(Authority {
+        pem: certificate.pem(),
+        issuer: Issuer::new(params, key),
+    })
+}
+
+
+pub fn named_params(name: &str) -> Result<CertificateParams, Box<dyn Error>> {
+    let mut params = CertificateParams::new(Vec::<String>::new())?;
+    params.distinguished_name.push(DnType::CommonName, name);
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    Ok(params)
+}
+
+
+pub fn make_named_authority(name: &str) -> Result<Authority, Box<dyn Error>> {
+    let key = KeyPair::generate()?;
+    let params = named_params(name)?;
+    let certificate = params.self_signed(&key)?;
+    Ok(Authority {
+        pem: certificate.pem(),
+        issuer: Issuer::new(params, key),
+    })
+}
+
+
+pub fn make_named_intermediate(root: &Authority, name: &str) -> Result<Authority, Box<dyn Error>> {
+    let key = KeyPair::generate()?;
+    let params = named_params(name)?;
     let certificate = params.signed_by(&key, &root.issuer)?;
     Ok(Authority {
         pem: certificate.pem(),

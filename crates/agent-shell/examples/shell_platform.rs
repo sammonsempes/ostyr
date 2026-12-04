@@ -120,6 +120,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         certificate: file.certificate.clone(),
         key: file.key.clone(),
         agent_ca: file.agent_ca.clone(),
+        device_ca: None,
     })?;
     let listener = TcpListener::bind(&file.listen).await?;
     let stop = tokio::time::sleep(Duration::from_secs(RUN_SECONDS)).shared();
