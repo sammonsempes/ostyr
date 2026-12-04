@@ -439,6 +439,28 @@ pub struct OncallListView {
 }
 
 
+/// One row of `GET /backups/restore-tests`: fixed words, names and RFC 3339 times, no tool output.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct BackupItem {
+    pub repository: String,
+    pub host: String,
+    pub path: String,
+    pub outcome: String,
+    pub snapshot_id: Option<String>,
+    pub snapshot_at: Option<String>,
+    pub tested_at: String,
+    pub error_category: Option<String>,
+}
+
+
+/// `truncated` is true when the tenant holds more rows than the API returned.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct BackupListView {
+    pub items: Vec<BackupItem>,
+    pub truncated: bool,
+}
+
+
 /// One row of `GET /grc/reports`: metadata only, the body is never listed.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct GrcReportItem {

@@ -16,6 +16,7 @@ pub enum Module {
     Grc,
     AttackPaths,
     Playbooks,
+    Backups,
     Traces,
     Commands,
     Events,

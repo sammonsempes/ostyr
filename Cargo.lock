@@ -784,7 +784,11 @@ dependencies = [
 name = "backup-monitor"
 version = "0.0.0"
 dependencies = [
+ "alerts",
+ "axum",
+ "core-api",
  "core-audit",
+ "core-auth",
  "core-config",
  "core-pg",
  "net-topology",
@@ -800,9 +804,11 @@ dependencies = [
  "time",
  "tokio",
  "tokio-postgres",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "unicode-general-category",
+ "utoipa",
 ]
 
 [[package]]
@@ -5189,6 +5195,7 @@ dependencies = [
  "arc-swap",
  "attack-paths",
  "axum",
+ "backup-monitor",
  "cases",
  "cert-inventory",
  "chrono",

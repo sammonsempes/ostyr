@@ -2,7 +2,7 @@ use crate::model::Language;
 use crate::types::TextTable;
 
 
-pub const TEXT_COUNT: usize = 469;
+pub const TEXT_COUNT: usize = 480;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -277,6 +277,17 @@ pub const ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("verdict_pass", "Passed"),
     ("verdict_all", "All"),
     ("nav_grc", "Compliance reports"),
+    ("nav_backups", "Backup restore tests"),
+    ("title_backups", "Backup restore tests"),
+    ("backups_empty", "No restore test result."),
+    ("backups_truncated", "More results exist than are shown."),
+    ("col_repository", "Repository"),
+    ("col_path", "Path"),
+    ("col_outcome", "Outcome"),
+    ("col_snapshot", "Snapshot"),
+    ("col_snapshot_at", "Snapshot time"),
+    ("col_tested_at", "Tested"),
+    ("col_error_category", "Error category"),
     ("nav_attack_paths", "Attack paths"),
     ("title_grc", "Compliance reports"),
     ("title_grc_report", "Compliance report"),
@@ -777,6 +788,17 @@ pub const FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("verdict_pass", "Conforme"),
     ("verdict_all", "Tous"),
     ("nav_grc", "Rapports de conformité"),
+    ("nav_backups", "Tests de restauration"),
+    ("title_backups", "Tests de restauration des sauvegardes"),
+    ("backups_empty", "Aucun résultat de test de restauration."),
+    ("backups_truncated", "Il existe plus de résultats que ceux affichés."),
+    ("col_repository", "Dépôt"),
+    ("col_path", "Chemin"),
+    ("col_outcome", "Résultat"),
+    ("col_snapshot", "Instantané"),
+    ("col_snapshot_at", "Heure de l'instantané"),
+    ("col_tested_at", "Testé"),
+    ("col_error_category", "Catégorie d'erreur"),
     ("nav_attack_paths", "Chemins d'attaque"),
     ("title_grc", "Rapports de conformité"),
     ("title_grc_report", "Rapport de conformité"),

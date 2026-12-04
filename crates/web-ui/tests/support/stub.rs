@@ -2174,6 +2174,7 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         .route("/oncall/alerts/{id}/acknowledge", post(oncall_acknowledge_handler))
         .route("/oncall/alerts/{id}/resolve", post(oncall_resolve_handler))
         .route("/grc/reports", get(grc_list_handler))
+        .route("/backups/restore-tests", get(backup_list_handler))
         .route("/grc/reports/{id}", get(grc_get_handler))
         .route("/grc/reports/{id}/csv", get(grc_csv_handler))
         .route("/attack-paths/reports", get(attack_list_handler))
@@ -2517,7 +2518,12 @@ pub fn report_list_reply(state: &StubState, uri: &axum::http::Uri, headers: &Hea
         match mode_of(state) {
             Mode::Status(status) => error_reply(status),
             Mode::Oversize => "x".repeat(OVERSIZE_BYTES).into_response(),
-            Mode::TooMany => Json(json!({"items": vec![normal.get("items").and_then(|items| items.get(0)).cloned(); REPORT_MANY]})).into_response(),
+            Mode::TooMany => {
+                let first = normal.get("items").and_then(|items| items.get(0)).cloned();
+                let mut many = normal.as_object().map_or_else(serde_json::Map::new, Clone::clone);
+                many.insert("items".to_string(), json!(vec![first; REPORT_MANY]));
+                Json(many).into_response()
+            }
             Mode::BadCursor => Json(json!({"items": "wrong"})).into_response(),
             Mode::Chunked => Json(json!({"items": []})).into_response(),
             Mode::Hostile => Json(hostile).into_response(),
@@ -2544,6 +2550,28 @@ pub fn report_get_reply(state: &StubState, uri: &axum::http::Uri, headers: &Head
     } else {
         error_reply(StatusCode::UNAUTHORIZED)
     }
+}
+
+
+pub fn backup_item(repository: &str, host: &str, outcome: &str, category: Option<&str>) -> Value {
+    json!({
+        "repository": repository, "host": host, "path": "/srv/.ostyr-restore-canary", "outcome": outcome,
+        "snapshot_id": category.map_or(Some(REPORT_DIGEST), |_word| None), "snapshot_at": category.map_or(Some("2026-03-01T09:00:00Z"), |_word| None),
+        "tested_at": "2026-03-02T10:00:00Z", "error_category": category,
+    })
+}
+
+
+pub async fn backup_list_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
+    let normal = if matches!(mode_of(&state), Mode::StoredValue) {
+        json!({"items": [], "truncated": false})
+    } else {
+        json!({"items": [backup_item("repo-a", "host-1", "restored", None), backup_item("repo-b", "host-2", "run_error", Some("timeout"))], "truncated": false})
+    };
+    let hostile = json!({"items": [
+        backup_item(&report_hostile_text(), &report_hostile_text(), &report_hostile_text(), Some(&report_hostile_text())),
+    ], "truncated": true});
+    report_list_reply(&state, &uri, &headers, normal, hostile)
 }
 
 

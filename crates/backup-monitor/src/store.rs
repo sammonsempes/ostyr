@@ -2,30 +2,15 @@
 
 use crate::error::RestoreStoreError;
 use crate::model::RestoreTest;
+pub use crate::read::{MIGRATIONS, MIGRATION_NAMESPACE};
 use crate::restic::{ResticError, MAX_HOST_BYTES};
 use crate::restore::{outcome_label, valid_canary_path, RestoreOutcome, RestoreResult};
 use crate::text::{valid_id, valid_text};
 use crate::types::{Executor, Row};
-use core_pg::migrate::Migration;
 use core_pg::scope::{tenant_of, TenantScope};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use time::OffsetDateTime;
-
-
-pub const MIGRATION_NAMESPACE: &str = "backup";
-
-
-pub const MIGRATIONS: [Migration; 2] = [
-    Migration {
-        version: "backup_0001",
-        sql: include_str!("../migrations/backup_0001.sql"),
-    },
-    Migration {
-        version: "backup_0002",
-        sql: include_str!("../migrations/backup_0002.sql"),
-    },
-];
 
 
 /// Rows of one tenant; at least the declarations cap of repositories, each with one test.
