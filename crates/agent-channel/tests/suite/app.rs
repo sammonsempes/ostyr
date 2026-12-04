@@ -1543,6 +1543,7 @@ fn each_supported_action_goes_to_its_own_executor_and_is_recorded_after_admissio
         kill: None,
         reboot: None,
         stop: None,
+        quarantine: None,
         restart: None,
     };
     assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, Action::Ping)), Ok(()));
@@ -1587,11 +1588,6 @@ fn a_supported_action_without_its_executor_and_every_other_action_is_refused_and
             prompt_user: false,
             deadline: 1,
         },
-        Action::Quarantine {
-            path: "/tmp/a".to_owned(),
-            sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
-            size: 1,
-        },
         Action::RestoreQuarantine {
             entry: 1,
             sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
@@ -1610,7 +1606,7 @@ fn a_supported_action_without_its_executor_and_every_other_action_is_refused_and
 
 
 #[test]
-fn the_three_new_actions_reach_no_executor_even_when_every_executor_is_present() -> TestResult {
+fn the_two_new_actions_reach_no_executor_even_when_every_executor_is_present() -> TestResult {
     let _logging = scoped_logging();
     let (sender, mut receiver) = mpsc::channel(WORKER_ROOM);
     let calls = AtomicU32::new(0);
@@ -1626,18 +1622,11 @@ fn the_three_new_actions_reach_no_executor_even_when_every_executor_is_present()
         kill: Some(admit),
         reboot: None,
         stop: None,
+        quarantine: None,
         restart: None,
     };
     let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned();
-    let actions = [
-        Action::Quarantine {
-            path: "/tmp/a".to_owned(),
-            sha256: sha256.clone(),
-            size: 1,
-        },
-        Action::RestoreQuarantine { entry: 1, sha256 },
-        Action::Scan { path: "/tmp".to_owned() },
-    ];
+    let actions = [Action::RestoreQuarantine { entry: 1, sha256 }, Action::Scan { path: "/tmp".to_owned() }];
     actions.into_iter().for_each(|action| {
         assert_eq!(
             dispatch_command(&sender, &executors, action_command(FIRST, action)),
@@ -1847,6 +1836,7 @@ fn a_kill_goes_to_the_kill_executor_alone_and_is_recorded_only_after_it_admits()
         kill: Some(kill),
         reboot: None,
         stop: None,
+        quarantine: None,
         restart: None,
     };
     assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, kill_action())), Ok(()));
@@ -1973,5 +1963,50 @@ fn a_stop_goes_to_the_stop_executor_alone_and_without_one_is_unsupported() -> Te
         Err(ExecuteRefusal::Unsupported)
     );
     assert_eq!(stops.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_quarantine_goes_to_the_quarantine_executor_alone_and_without_one_is_unsupported() -> TestResult {
+    let (sender, mut receiver) = mpsc::channel(REBOOT_QUEUE);
+    let taken = AtomicU32::new(0);
+    let quarantine: &ExecuteFn<'_> = &|_command| {
+        taken.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let other: &ExecuteFn<'_> = &|_command| Err(ExecuteRefusal::Invalid);
+    let executors = Executors {
+        stop: Some(other),
+        kill: Some(other),
+        quarantine: Some(quarantine),
+        ..Executors::default()
+    };
+    let action = Action::Quarantine {
+        path: "/tmp/a".to_owned(),
+        sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
+        size: 1,
+    };
+    assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, action.clone())), Ok(()));
+    assert_eq!(taken.load(Ordering::SeqCst), 1);
+    assert_eq!(receiver.try_recv()?.sequence, FIRST);
+    let without = Executors {
+        stop: Some(other),
+        ..Executors::default()
+    };
+    assert_eq!(
+        dispatch_command(&sender, &without, action_command(SECOND, action)),
+        Err(ExecuteRefusal::Unsupported)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_quarantine_record_keys_survive_the_declared_key_filter() -> TestResult {
+    let keys: &[&str] = &agent_channel::app::AGENT_CHANNEL_DECLARED_KEYS;
+    ["path", "still_running", "entry", "fs_magic", "errno"]
+        .iter()
+        .for_each(|key| assert!(keys.contains(key), "{key}"));
     Ok(())
 }

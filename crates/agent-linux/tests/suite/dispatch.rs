@@ -13,6 +13,7 @@ use agent_linux::error::IsolationError;
 use agent_linux::kill::{production_kill_env, read_self_cgroup_file, KillEnv, INVALID_PID};
 use agent_linux::model::{Endpoint, IsolationSettings, StateDir};
 use agent_linux::nft::run_nft_deadline;
+use agent_linux::quarantine::{production_quarantine_env, QuarantineEnv};
 use agent_linux::reboot::{production_reboot_env, RebootEnv};
 use agent_linux::stop::{production_stop_env, StopEnv};
 use agent_linux::types::{NftFn, NftFuture, SpoolLock};
@@ -81,6 +82,7 @@ struct Rig {
     kill: KillEnv,
     reboot: RebootEnv,
     stop: StopEnv,
+    quarantine: QuarantineEnv,
 }
 
 
@@ -107,6 +109,7 @@ fn rig(settings_text: &str) -> Result<Rig, Box<dyn std::error::Error>> {
             now: Box::new(|| None),
             ..production_reboot_env()
         },
+        quarantine: production_quarantine_env(Vec::new(), None),
         stop: StopEnv {
             now: Box::new(|| None),
             ..production_stop_env(dir_spool, SpoolLock::default(), || "2026-12-02T00:00:00Z".to_owned())
@@ -128,6 +131,7 @@ fn env<'a>(rig: &'a Rig, run: NftFn, channel: &'a [SocketAddr]) -> AdminEnv<'a> 
         kill: &rig.kill,
         reboot: &rig.reboot,
         stop: &rig.stop,
+        quarantine: &rig.quarantine,
     }
 }
 
@@ -232,16 +236,16 @@ fn only_the_four_actions_become_orders_and_each_keeps_kind_and_sequence() -> Tes
     assert_eq!(order_of(&kill(PID, &KILL_BOOT.to_ascii_uppercase())), None);
     assert_eq!(order_of(&kill(PID, "")), None);
     assert_eq!(
-        kind_name(AdminKind::Kill {
+        kind_name(&AdminKind::Kill {
             pid: 1,
             start_ticks: 1,
             boot_id: boot
         }),
         "kill"
     );
-    assert_eq!(kind_name(AdminKind::Ping), "ping");
-    assert_eq!(kind_name(AdminKind::CollectStatus), "collect_status");
-    assert_eq!(kind_name(AdminKind::Isolate), "isolate");
+    assert_eq!(kind_name(&AdminKind::Ping), "ping");
+    assert_eq!(kind_name(&AdminKind::CollectStatus), "collect_status");
+    assert_eq!(kind_name(&AdminKind::Isolate), "isolate");
     Ok(())
 }
 
@@ -341,7 +345,7 @@ fn every_failure_has_its_own_fixed_reason() -> TestResult {
     );
     let entry = command_entry(
         "t1",
-        order(AdminKind::Isolate, FIRST),
+        &order(AdminKind::Isolate, FIRST),
         &Err(IsolationError::Timeout),
         Some("table_absent"),
     );
@@ -389,7 +393,7 @@ async fn an_isolate_that_keeps_the_channel_applies_audits_and_asks_for_a_redial(
 async fn a_status_line_holds_the_isolation_status_the_version_and_the_digest_of_what_was_read() -> TestResult {
     let rig = rig(GOOD)?;
     let channel = addresses(&[PLATFORM_CHANNEL])?;
-    let text = run_order(&env(&rig, fake_nft, &channel), order(AdminKind::CollectStatus, FIRST)).await?;
+    let text = run_order(&env(&rig, fake_nft, &channel), &order(AdminKind::CollectStatus, FIRST)).await?;
     let digest = format!("{:x}", Sha256::digest(fs::read(rig.dir.path().join("linux.yaml"))?));
     assert_eq!(
         text,
@@ -416,7 +420,7 @@ async fn an_isolate_that_would_cut_the_channel_is_refused_before_any_nft_call() 
     let listed = rig(GOOD)?;
     let cases = [(&listed, &omits_relay), (&empty_list, &channel)];
     for (case, wanted) in cases {
-        let outcome = run_order(&env(case, never_called, wanted), order(AdminKind::Isolate, FIRST)).await;
+        let outcome = run_order(&env(case, never_called, wanted), &order(AdminKind::Isolate, FIRST)).await;
         assert!(matches!(outcome, Err(IsolationError::ChannelNotListed)));
         let (sender, receiver) = admin_queue();
         sender.try_send(order(AdminKind::Isolate, SECOND))?;
@@ -448,7 +452,7 @@ async fn an_invalid_or_unreadable_settings_file_refuses_both_actions_by_name() -
     drop(sender);
     run_admin_worker(receiver, &env(&invalid, never_called, &channel), &AtomicBool::new(false)).await;
     fs::remove_file(invalid.dir.path().join("linux.yaml"))?;
-    let unreadable = run_order(&env(&invalid, never_called, &channel), order(AdminKind::Isolate, THIRD)).await;
+    let unreadable = run_order(&env(&invalid, never_called, &channel), &order(AdminKind::Isolate, THIRD)).await;
     assert!(matches!(unreadable, Err(ref error) if reason_of(error) == "settings_unreadable"));
     let seen = commands_of(&records(&invalid)?);
     assert_eq!(
@@ -710,7 +714,7 @@ fn the_executor_queues_a_kill_as_its_target_never_the_command() -> TestResult {
     assert_eq!(execute(kill_command(PID, FIRST)), Ok(()));
     let queued = receiver.try_recv()?;
     assert_eq!(queued.sequence, FIRST);
-    assert_eq!(kind_name(queued.kind), "kill");
+    assert_eq!(kind_name(&queued.kind), "kill");
     Ok(())
 }
 
@@ -769,7 +773,7 @@ async fn a_kill_order_is_never_run_as_an_isolation_order() -> TestResult {
     let channel = addresses(&[PLATFORM_CHANNEL])?;
     let env = env(&rig, never_called, &channel);
     let kill = order_of(&kill_command(1, FIRST)).ok_or("order")?;
-    assert!(matches!(run_order(&env, kill).await, Err(IsolationError::Usage)));
+    assert!(matches!(run_order(&env, &kill).await, Err(IsolationError::Usage)));
     Ok(())
 }
 
@@ -818,7 +822,7 @@ fn a_reboot_becomes_an_order_with_its_issue_time_and_a_name() -> TestResult {
             issued_at: REBOOT_ISSUED
         }
     );
-    assert_eq!(kind_name(queued.kind), "reboot");
+    assert_eq!(kind_name(&queued.kind), "reboot");
     Ok(())
 }
 
@@ -871,7 +875,7 @@ async fn a_reboot_order_is_never_run_as_an_isolation_order() -> TestResult {
     let channel = addresses(&[PLATFORM_CHANNEL])?;
     let env = env(&rig, never_called, &channel);
     let reboot = order_of(&reboot_command(FIRST)).ok_or("order")?;
-    assert!(matches!(run_order(&env, reboot).await, Err(IsolationError::Usage)));
+    assert!(matches!(run_order(&env, &reboot).await, Err(IsolationError::Usage)));
     Ok(())
 }
 
@@ -901,7 +905,7 @@ fn a_stop_becomes_an_order_with_its_delay_and_a_name() -> TestResult {
             resume_after_seconds: STOP_SECONDS
         }
     );
-    assert_eq!(kind_name(queued.kind), "stop");
+    assert_eq!(kind_name(&queued.kind), "stop");
     Ok(())
 }
 
@@ -948,7 +952,7 @@ async fn a_stop_order_is_never_run_as_an_isolation_order() -> TestResult {
     let channel = addresses(&[PLATFORM_CHANNEL])?;
     let env = env(&rig, never_called, &channel);
     let stop = order_of(&stop_command(FIRST)).ok_or("order")?;
-    assert!(matches!(run_order(&env, stop).await, Err(IsolationError::Usage)));
+    assert!(matches!(run_order(&env, &stop).await, Err(IsolationError::Usage)));
     Ok(())
 }
 
@@ -973,6 +977,73 @@ async fn the_worker_settles_a_stop_and_audits_the_fixed_word() -> TestResult {
         )]
     );
     assert!(!rig.stop.authorised_end.load(Ordering::SeqCst));
+    Ok(())
+}
+
+
+const QUARANTINED: &[u8] = b"quarantined bytes";
+
+
+fn quarantine_command(path: &Path, sequence: u64) -> Command {
+    command(
+        Action::Quarantine {
+            path: path.display().to_string(),
+            sha256: format!("{:x}", Sha256::digest(QUARANTINED)),
+            size: QUARANTINED.len() as u64,
+        },
+        sequence,
+    )
+}
+
+
+#[test]
+fn a_quarantine_becomes_an_order_with_its_target_and_a_name() -> TestResult {
+    let queued = order_of(&quarantine_command(Path::new("/p/a"), FIRST)).ok_or("order")?;
+    assert_eq!(kind_name(&queued.kind), "quarantine");
+    assert!(matches!(&queued.kind, AdminKind::Quarantine(target) if target.path == "/p/a" && target.size == QUARANTINED.len() as u64));
+    let (sender, mut receiver) = admin_queue();
+    let execute = admin_execute_fn(sender, Arc::new(AtomicBool::new(false)));
+    assert_eq!(execute(quarantine_command(Path::new("/p/a"), SECOND)), Ok(()));
+    assert_eq!(receiver.try_recv()?.sequence, SECOND);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_quarantine_order_is_never_run_as_an_isolation_order() -> TestResult {
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let env = env(&rig, never_called, &channel);
+    let queued = order_of(&quarantine_command(Path::new("/p/a"), FIRST)).ok_or("order")?;
+    assert!(matches!(run_order(&env, &queued).await, Err(IsolationError::Usage)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_worker_settles_a_quarantine_and_audits_the_fixed_word() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let env = env(&rig, never_called, &channel);
+    let work = tempfile::Builder::new().prefix("w-").tempdir()?;
+    let file = work.path().join("victim");
+    fs::write(&file, QUARANTINED)?;
+    let (sender, receiver) = admin_queue();
+    sender.try_send(order_of(&quarantine_command(&file, FIRST)).ok_or("order")?)?;
+    sender.try_send(order_of(&quarantine_command(&file, SECOND)).ok_or("order")?)?;
+    drop(sender);
+    run_admin_worker(receiver, &env, &AtomicBool::new(false)).await;
+    assert!(!file.exists());
+    let records = records(&rig)?;
+    let rows: Vec<_> = commands_of(&records).into_iter().map(|row| (row.0, row.2, row.3)).collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("command.quarantine".to_owned(), "quarantined".to_owned(), "-".to_owned()),
+            ("command.quarantine".to_owned(), "failed".to_owned(), "no_such_file".to_owned())
+        ]
+    );
     Ok(())
 }
 

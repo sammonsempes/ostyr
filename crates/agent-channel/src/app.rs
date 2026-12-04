@@ -30,6 +30,14 @@ pub const TABLE_DECLARED_KEY: &str = "table";
 pub const KILL_DECLARED_KEYS: [&str; 3] = ["start_ticks", "cgroup", "errno"];
 
 
+/// The quarantine record keys: the escaped path, processes still running the file, the kept entry and the filesystem magic of a refusal.
+pub const QUARANTINE_DECLARED_KEYS: [&str; 3] = ["path", "still_running", "entry"];
+
+
+/// The filesystem magic named by an unsupported-filesystem refusal.
+pub const FS_MAGIC_DECLARED_KEY: &str = "fs_magic";
+
+
 /// The parameter keys this crate's records may keep: the reload keys, the presence key, the table state and the kill keys; any other value is stored as `[REDACTED]`.
 pub static AGENT_CHANNEL_DECLARED_KEYS: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
     RELOAD_DECLARED_KEYS
@@ -37,6 +45,8 @@ pub static AGENT_CHANNEL_DECLARED_KEYS: LazyLock<Vec<&'static str>> = LazyLock::
         .copied()
         .chain([PRESENCE_DECLARED_KEY, TABLE_DECLARED_KEY])
         .chain(KILL_DECLARED_KEYS)
+        .chain(QUARANTINE_DECLARED_KEYS)
+        .chain([FS_MAGIC_DECLARED_KEY])
         .collect()
 });
 

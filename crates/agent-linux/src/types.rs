@@ -217,3 +217,23 @@ pub type ReadScheduledFn = fn(&Path, usize) -> std::io::Result<Vec<u8>>;
 /// Starts the canary child on the canary file without waiting for it (production: `file_canary::spawn_touch`); a test double injects any program or a refusal.
 #[cfg(target_os = "linux")]
 pub type CanarySpawnFn = fn(&Path) -> std::io::Result<std::process::Child>;
+
+
+/// The `(st_dev, st_ino)` of a file: the identity every quarantine step compares.
+#[cfg(target_os = "linux")]
+pub type FileId = (u64, u64);
+
+
+/// Writes the bytes to a quarantine file and syncs it; a test double injects a failure.
+#[cfg(target_os = "linux")]
+pub type QuarantineWriteFn = fn(&std::fs::File, &[u8]) -> std::io::Result<()>;
+
+
+/// Syncs the vault directory; a test double injects a failure.
+#[cfg(target_os = "linux")]
+pub type SyncDirFn = fn(&OwnedFd) -> std::io::Result<()>;
+
+
+/// Runs around the rename of the original, given the parent directory and the name; a test double swaps or links the file there.
+#[cfg(target_os = "linux")]
+pub type QuarantineStepFn = fn(crate::quarantine::Step, &OwnedFd, &str);

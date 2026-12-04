@@ -18,6 +18,8 @@ mod metrics;
 mod nft;
 mod osquery;
 #[cfg(target_os = "linux")]
+mod quarantine;
+#[cfg(target_os = "linux")]
 mod reboot;
 mod run;
 mod sensor;
