@@ -2,14 +2,15 @@ use crate::error::{error_class, serve_kind, ChannelError, IdentityError};
 use crate::identity::{identity_from_chain, serials_from_chain};
 use crate::limits::{bounded_text, bump, open_slot};
 use crate::model::{
-    Admission, ChannelSettings, HeaderPermit, HeaderPhase, Identity, ListenerKind, PendingHandshake, RelayListener, ServerState, Serving, SlotKind,
-    IPV6_HOST_BITS, MAX_PROXY_HEADER_PENDING, MAX_PROXY_HEADER_PENDING_PER_RELAY, PROXY_HEADER_SECONDS, SERVER_KEEPALIVE_INTERVAL_SECONDS,
+    Admission, ChannelSettings, HeaderPermit, HeaderPhase, Identity, ListenerKind, PendingHandshake, RelayListener, ServerState, ServerTls, Serving,
+    SlotKind, IPV6_HOST_BITS, MAX_PROXY_HEADER_PENDING, MAX_PROXY_HEADER_PENDING_PER_RELAY, PROXY_HEADER_SECONDS, SERVER_KEEPALIVE_INTERVAL_SECONDS,
     SERVER_KEEPALIVE_TIMEOUT_SECONDS, TCP_KEEPALIVE_IDLE_SECONDS, TCP_KEEPALIVE_INTERVAL_SECONDS,
 };
 use crate::proxy::{count_refusal, read_proxy_header, take_header_permit, HeaderCaps};
 use crate::revocation::{revoked_in, revoked_now};
 use crate::settings::{resize_total, settings_of};
-use crate::types::{IncomingConnections, RevocationWatch, SharedServerConfig, SharedState, ShutdownSignal};
+use crate::tls::check_device_chain;
+use crate::types::{IncomingConnections, RevocationWatch, SharedState, ShutdownSignal};
 use axum::{Extension, Router};
 use futures_util::{FutureExt, StreamExt};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -32,7 +33,7 @@ use tower::ServiceExt;
 /// Accepts connections until `shutdown` completes; handshakes are capped per source and globally, authenticated connections are capped apart.
 pub async fn serve(
     incoming: IncomingConnections,
-    config: SharedServerConfig,
+    tls: ServerTls,
     router: Router,
     state: SharedState,
     revocations: RevocationWatch,
@@ -42,7 +43,7 @@ pub async fn serve(
         incoming: Box::pin(tokio_stream::empty()),
         header_limit: Duration::from_secs(PROXY_HEADER_SECONDS),
     };
-    serve_with_relay(incoming, relay, config, router, state, revocations, shutdown).await;
+    serve_with_relay(incoming, relay, tls, router, state, revocations, shutdown).await;
 }
 
 
@@ -50,7 +51,7 @@ pub async fn serve(
 pub async fn serve_with_relay(
     incoming: IncomingConnections,
     relay: RelayListener,
-    config: SharedServerConfig,
+    tls: ServerTls,
     router: Router,
     state: SharedState,
     revocations: RevocationWatch,
@@ -58,7 +59,8 @@ pub async fn serve_with_relay(
 ) {
     let initial = settings_of(&state).max_total_connections;
     let serving = Serving {
-        acceptor: TlsAcceptor::from(config),
+        acceptor: TlsAcceptor::from(tls.config),
+        agent_only: tls.agent_only,
         router,
         state,
         revocations,
@@ -120,6 +122,7 @@ pub fn admission_of(serving: &Serving, capacity: usize, evicted: oneshot::Receiv
         connections: Arc::clone(&serving.connections),
         capacity,
         evicted,
+        agent_only: serving.agent_only.clone(),
     }
 }
 
@@ -316,6 +319,7 @@ pub async fn run_connection(
     let settings = settings_of(&state);
     let tls = handshake(stream, acceptor, &state, settings.handshake_timeout_seconds, admission.evicted).await?;
     let identity = identity_from_chain(tls.get_ref().1.peer_certificates()).map_err(refuse)?;
+    check_device_chain(admission.agent_only.as_ref(), tls.get_ref().1.peer_certificates(), &identity).map_err(refuse)?;
     let serials = serials_from_chain(tls.get_ref().1.peer_certificates()).map_err(refuse)?;
     let revoked = revoked_now(&revocations, &serials);
     if revoked.is_empty() {

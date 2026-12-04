@@ -838,6 +838,7 @@ fn server_file(dir: &Path, listen: &str, relay_listen: Option<&str>) -> ServerFi
         certificate: dir.join("a"),
         key: dir.join("a"),
         agent_ca: dir.join("a"),
+        device_ca: None,
         revocation_file: dir.join("a"),
         settings_file: dir.join("a"),
         audit_file: dir.join("a"),
