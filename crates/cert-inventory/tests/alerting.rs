@@ -7,11 +7,11 @@ mod types;
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use alerts::model::Severity;
-use alerts::store::{MAX_ALERTS_PER_INSERT, MAX_EVENT_ID_CHARS, MAX_TITLE_CHARS};
+use alerts::store::{MAX_ALERTS_PER_INSERT, MAX_ENTITY_CHARS, MAX_EVENT_ID_CHARS, MAX_TITLE_CHARS};
 use alerts::types::RowFuture;
 use cert_inventory::alerting::{
-    alert_of, cn_of, date_of, expiry_alerts, is_dns_name, is_fingerprint, is_label, micros_of, store_expiry_alerts, EXPIRY_RULE_ID,
-    MAX_CREATED_MICROS, MAX_DNS_NAME_BYTES, MAX_LABEL_BYTES, MAX_NOW_SECONDS, MICROS_PER_SECOND, NEAR_DAYS,
+    alert_of, cn_of, date_of, expiry_alerts, is_dns_name, is_fingerprint, is_label, micros_of, storable, store_checked, store_expiry_alerts,
+    EXPIRY_RULE_ID, MAX_CREATED_MICROS, MAX_DNS_NAME_BYTES, MAX_LABEL_BYTES, MAX_NOW_SECONDS, MICROS_PER_SECOND, NEAR_DAYS,
 };
 use cert_inventory::expiry::SECONDS_PER_DAY;
 use cert_inventory::model::CertRecord;
@@ -50,6 +50,12 @@ const EXTRA: usize = 3;
 
 
 const HEX_LENGTH: usize = 64;
+
+
+const LONG_TAIL: usize = 60;
+
+
+const FITTING_TAIL: usize = 30;
 
 
 #[derive(Default)]
@@ -371,5 +377,54 @@ fn near_state_start_never_wraps() -> TestResult {
     let record = cert('a', "CN=a.example.com", SECONDS_PER_DAY);
     let alert = alert_of(&scope, &record, 0).ok_or("no alert")?;
     assert_eq!(alert.event_time, "0");
+    Ok(())
+}
+
+
+fn long_name() -> String {
+    let label = "a".repeat(MAX_LABEL_BYTES);
+    format!("{label}.{label}.{label}.{}", "b".repeat(LONG_TAIL))
+}
+
+
+#[test]
+fn a_long_common_name_gets_a_title_by_fingerprint() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let name = long_name();
+    assert!(is_dns_name(&name));
+    let alert = alert_of(&scope, &cert('c', &format!("CN={name}"), NOW - 1), NOW).ok_or("no alert")?;
+    assert_eq!(alert.rule_title, "Certificate cccccccccccc expired on 2023-11-14");
+    assert!(alert.rule_title.chars().count() <= MAX_TITLE_CHARS);
+    assert_eq!(alert.host_name.as_deref(), Some(name.as_str()));
+    assert!(name.chars().count() <= MAX_ENTITY_CHARS);
+    let fits = "a".repeat(MAX_LABEL_BYTES);
+    let near = alert_of(
+        &scope,
+        &cert('d', &format!("CN={fits}.{fits}.{fits}.{}", "b".repeat(FITTING_TAIL)), NOW + 1),
+        NOW,
+    )
+    .ok_or("no alert")?;
+    assert!(near.rule_title.starts_with(&format!("Certificate {fits}.")), "{}", near.rule_title);
+    assert!(near.rule_title.chars().count() <= MAX_TITLE_CHARS);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_alert_the_store_refuses_is_skipped_and_counted_alone() -> TestResult {
+    let scope = tenant_scope("acme")?;
+    let mut alerts = expiry_alerts(
+        &scope,
+        &[cert('a', "CN=a.example.com", NOW - 1), cert('b', "CN=b.example.com", NOW - 1)],
+        NOW,
+    );
+    let first = alerts.first_mut().ok_or("no alert")?;
+    first.rule_title = "x".repeat(MAX_TITLE_CHARS + 1);
+    let (kept, refused) = storable(&scope, alerts.clone());
+    assert_eq!((kept.len(), refused), (1, 1));
+    let store = Store::default();
+    let exec = executor(&store);
+    assert_eq!(store_checked(&exec, &scope, alerts).await?, (1, 1));
+    assert_eq!(store_checked(&exec, &scope, Vec::new()).await?, (0, 0));
     Ok(())
 }

@@ -137,6 +137,13 @@ pub enum RoundError {
         #[source]
         source: Box<InventoryStoreError>,
     },
+    #[error("store of the expiry alerts: {source}")]
+    Alerts {
+        counts: StoreCounts,
+        computed: usize,
+        #[source]
+        source: Box<InventoryStoreError>,
+    },
 }
 
 
