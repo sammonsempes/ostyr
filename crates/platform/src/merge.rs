@@ -22,6 +22,7 @@ use alerts::settings::SETTING_PG;
 use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
 use attack_paths::store::{MIGRATIONS as ATTACK_MIGRATIONS, MIGRATION_NAMESPACE as ATTACK_NAMESPACE};
 use axum::Router;
+use backup_monitor::read::{MIGRATIONS as BACKUP_MIGRATIONS, MIGRATION_NAMESPACE as BACKUP_NAMESPACE};
 use cases::store::{MIGRATIONS as CASE_MIGRATIONS, MIGRATION_NAMESPACE as CASE_NAMESPACE};
 use cert_inventory::store::{MIGRATIONS as CERT_MIGRATIONS, MIGRATION_NAMESPACE as CERT_NAMESPACE};
 use cloud_posture::store::{MIGRATIONS as POSTURE_MIGRATIONS, MIGRATION_NAMESPACE as POSTURE_NAMESPACE};
@@ -169,6 +170,9 @@ const ATTACK_PLAN: &[Migration] = &ATTACK_MIGRATIONS;
 const PLAYBOOK_PLAN: &[Migration] = &PLAYBOOK_MIGRATIONS;
 
 
+const BACKUP_PLAN: &[Migration] = &BACKUP_MIGRATIONS;
+
+
 const COMMANDS_PLAN: &[Migration] = &COMMANDS_MIGRATIONS;
 
 
@@ -190,6 +194,7 @@ pub fn module_of(name: &str) -> Option<Module> {
         "grc" => Some(Module::Grc),
         "attack_paths" => Some(Module::AttackPaths),
         "playbooks" => Some(Module::Playbooks),
+        "backups" => Some(Module::Backups),
         "traces" => Some(Module::Traces),
         "commands" => Some(Module::Commands),
         "events" => Some(Module::Events),
@@ -393,6 +398,10 @@ pub fn module_router(
             Arc::clone(engine),
             Arc::clone(permits),
         ))),
+        Module::Backups => Ok(backup_monitor::api::backup_router(backup_monitor::backend::pg_backend(
+            Arc::clone(engine),
+            Arc::clone(permits),
+        ))),
         Module::Grc => Ok(grc::api::grc_router(grc::backend::pg_backend(Arc::clone(engine), Arc::clone(permits)))),
         Module::AttackPaths => Ok(attack_paths::api::attack_paths_router(attack_paths::backend::pg_backend(
             Arc::clone(engine),
@@ -452,6 +461,7 @@ pub fn module_access(module: Module) -> AccessTable {
         Module::Posture => cloud_posture::api::posture_access(),
         Module::Status => status_page::api::status_access(),
         Module::Grc => grc::api::grc_access(),
+        Module::Backups => backup_monitor::api::backup_access(),
         Module::AttackPaths => attack_paths::api::attack_paths_access(),
         Module::Playbooks => response_playbooks::api::playbooks_access(),
         Module::Traces => traces_access(),
@@ -483,6 +493,7 @@ pub fn module_document(module: Module) -> OpenApiDocument {
         Module::Posture => cloud_posture::api::posture_document(),
         Module::Status => status_page::api::status_document(),
         Module::Grc => grc::api::grc_document(),
+        Module::Backups => backup_monitor::api::backup_document(),
         Module::AttackPaths => attack_paths::api::attack_paths_document(),
         Module::Playbooks => response_playbooks::api::playbooks_document(),
         Module::Traces => traces_document(),
@@ -529,6 +540,7 @@ pub fn migration_plan(modules: &[Module]) -> MigrationPlan {
         (wants(&[Module::Grc]), GRC_NAMESPACE, GRC_PLAN),
         (wants(&[Module::AttackPaths]), ATTACK_NAMESPACE, ATTACK_PLAN),
         (wants(&[Module::Playbooks]), PLAYBOOK_NAMESPACE, PLAYBOOK_PLAN),
+        (wants(&[Module::Backups]), BACKUP_NAMESPACE, BACKUP_PLAN),
         (wants(&[Module::Commands]), COMMANDS_NAMESPACE, COMMANDS_PLAN),
     ]
     .into_iter()

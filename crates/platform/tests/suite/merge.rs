@@ -1,5 +1,6 @@
 use crate::fixture::{parts_of, unweighted_parts};
 use crate::types::TestResult;
+use backup_monitor::read::MIGRATIONS as BACKUP_MIGRATIONS;
 use core_api::model::{Requirement, Rule};
 use core_api::routes::{core_access, route_key};
 use core_api::types::AccessTable;
@@ -8,7 +9,7 @@ use platform::merge::{merge_access, migration_plan, module_access};
 use platform::model::Module;
 
 
-const ALL: [Module; 16] = [
+const ALL: [Module; 17] = [
     Module::Alerts,
     Module::Cases,
     Module::Cmdb,
@@ -25,6 +26,7 @@ const ALL: [Module; 16] = [
     Module::Grc,
     Module::AttackPaths,
     Module::Playbooks,
+    Module::Backups,
 ];
 
 
@@ -137,6 +139,11 @@ fn migrations_run_in_dependency_order() -> TestResult {
     assert_eq!(names(&[Module::Status, Module::Alerts]), ["alerts", "status_page"]);
     assert_eq!(names(&[Module::Grc]), ["grc"]);
     assert_eq!(names(&[Module::Playbooks]), ["playbooks"]);
+    assert_eq!(names(&[Module::Backups]), ["backup"]);
+    assert_eq!(names(&[Module::Backups, Module::Alerts]), ["alerts", "backup"]);
+    assert!(migration_plan(&[Module::Backups])
+        .iter()
+        .all(|(_namespace, migrations)| migrations.len() == BACKUP_MIGRATIONS.len()));
     assert_eq!(names(&[Module::Playbooks, Module::Alerts]), ["alerts", "playbooks"]);
     assert_eq!(
         names(&[Module::AttackPaths, Module::Grc, Module::Alerts]),
@@ -168,7 +175,8 @@ fn migrations_run_in_dependency_order() -> TestResult {
             "status_page",
             "grc",
             "attack_paths",
-            "playbooks"
+            "playbooks",
+            "backup"
         ]
     );
     assert!(ALL.iter().all(|module| !migration_plan(&[*module]).is_empty()));
@@ -182,7 +190,7 @@ fn migrations_run_in_dependency_order() -> TestResult {
 #[test]
 fn module_parts_access_is_the_union_of_each_selected_module_table() -> TestResult {
     let (_dir, (_router, access, _documents)) = parts_of(
-        "alerts,cases,cmdb,risk,hunts,certificates,oncall,dhcp,compliance,vulnerabilities,remote_shell,posture,status,grc,attack_paths,playbooks",
+        "alerts,cases,cmdb,risk,hunts,certificates,oncall,dhcp,compliance,vulnerabilities,remote_shell,posture,status,grc,attack_paths,playbooks,backups",
     )?;
     let expected: Vec<String> = ALL.iter().flat_map(|module| module_access(*module).into_keys()).collect();
     assert_eq!(access.len(), expected.len());

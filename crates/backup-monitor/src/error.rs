@@ -61,6 +61,20 @@ pub enum RestoreStoreError {
 }
 
 
+/// The failures of the read route's store function: no variant carries a cell of the table.
+#[derive(Debug, Error)]
+pub enum ReadError {
+    #[error("the limit must be between 1 and {max}")]
+    BadLimit { max: usize },
+    #[error("the restore store failed")]
+    Store(#[source] PgError),
+    #[error("the restore store answered a row that cannot be read")]
+    BadRow,
+    #[error("the connection pool is full")]
+    Busy,
+}
+
+
 /// Where and why a listing failed to parse; serde's own message is dropped because it can echo listing text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JsonFailure {

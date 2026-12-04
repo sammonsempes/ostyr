@@ -6,7 +6,7 @@ use platform::merge::MAX_MODULES_CHARS;
 
 
 const ALL_MODULES: &str =
-    "alerts,cases,cmdb,risk,hunts,certificates,oncall,dhcp,compliance,vulnerabilities,remote_shell,posture,status,grc,attack_paths,playbooks";
+    "alerts,cases,cmdb,risk,hunts,certificates,oncall,dhcp,compliance,vulnerabilities,remote_shell,posture,status,grc,attack_paths,playbooks,backups";
 
 
 const ROUTES: [(&str, &str); 12] = [
@@ -35,6 +35,9 @@ const DHCP_QUERIES: [&str; 2] = [
 
 
 const COMPLIANCE_QUERIES: [&str; 2] = ["/compliance/state", "/compliance/assets/web01"];
+
+
+const BACKUP_PATH: &str = "/backups/restore-tests";
 
 
 const GRC_PATHS: [&str; 2] = ["/grc/reports", "/grc/reports/1"];
@@ -197,6 +200,7 @@ async fn the_longest_module_list_is_served_and_the_document_lists_every_path() -
     assert!(paths.get("/remote-shell/sessions").is_some());
     assert!(paths.get("/posture/accounts/{account}/findings").is_some());
     assert!(paths.get("/grc/reports").is_some());
+    assert!(paths.get(BACKUP_PATH).is_some());
     assert!(paths.get("/grc/reports/{id}").is_some());
     assert!(paths.get("/attack-paths/reports").is_some());
     assert!(paths.get("/attack-paths/reports/{id}").is_some());
@@ -232,7 +236,13 @@ const UNSELECTED_SECOND: [&str; 13] = [
 ];
 
 
-const UNSELECTED_THIRD: [&str; 4] = ["/grc/reports", "/grc/reports/1", "/attack-paths/reports", "/attack-paths/reports/1"];
+const UNSELECTED_THIRD: [&str; 5] = [
+    "/grc/reports",
+    "/grc/reports/1",
+    "/attack-paths/reports",
+    "/attack-paths/reports/1",
+    BACKUP_PATH,
+];
 
 
 async fn assert_denied_by_default(modules: &str, paths: &[&str]) -> TestResult {
@@ -406,6 +416,29 @@ async fn the_grc_and_attack_path_routes_need_their_permission_and_reach_their_ba
             assert!(denied(status(&fx.router, method, path, Some(&analyst)).await?), "{path} {method}");
         }
     }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_backup_route_needs_backup_read_reaches_its_backend_and_has_its_own_semaphore() -> TestResult {
+    let fx = fixture(ALL_MODULES)?;
+    let reader = login(&fx.router, READER).await?;
+    let analyst = login(&fx.router, ANALYST).await?;
+    assert_eq!(status(&fx.router, "GET", BACKUP_PATH, None).await?, StatusCode::UNAUTHORIZED);
+    assert_eq!(status(&fx.router, "GET", BACKUP_PATH, Some(&reader)).await?, StatusCode::FORBIDDEN);
+    let code = status(&fx.router, "GET", BACKUP_PATH, Some(&analyst)).await?;
+    assert!(!denied(code) && code != StatusCode::NOT_FOUND, "{code}");
+    for method in ["HEAD", "PUT", "POST", "DELETE"] {
+        assert!(denied(status(&fx.router, method, BACKUP_PATH, Some(&analyst)).await?), "{method}");
+    }
+    let permits = empty_permits(ALL_MODULES)?;
+    let limited = fixture_with_permits(ALL_MODULES, &permits)?;
+    let token = login(&limited.router, ANALYST).await?;
+    assert_eq!(
+        status(&limited.router, "GET", BACKUP_PATH, Some(&token)).await?,
+        StatusCode::TOO_MANY_REQUESTS
+    );
     Ok(())
 }
 

@@ -1,10 +1,10 @@
 use crate::error::{unavailable, ApiFailure};
 use crate::model::{
     Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AttackBodyScan, AttackListView,
-    AttackReportView, CaseDetailView, CasePageView, CertDetailView, CertListView, CommentView, DhcpQuery, EventsPageView, EventsQuery, FindingsView,
-    GrcBodyScan, GrcListView, GrcReportView, GroupListView, LookupView, NewObservable, ObservableListView, OncallAction, OncallAlertView,
-    OncallListView, PostureView, RiskDetailView, RiskListView, ShellListView, ShellQuery, ShellSessionView, StateAssetView, StateListView,
-    VulnAssetView, VulnListView,
+    AttackReportView, BackupListView, CaseDetailView, CasePageView, CertDetailView, CertListView, CommentView, DhcpQuery, EventsPageView,
+    EventsQuery, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView, LookupView, NewObservable, ObservableListView, OncallAction,
+    OncallAlertView, OncallListView, PostureView, RiskDetailView, RiskListView, ShellListView, ShellQuery, ShellSessionView, StateAssetView,
+    StateListView, VulnAssetView, VulnListView,
 };
 use crate::strings::checked_triage_status;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -1622,6 +1622,22 @@ pub fn grc_list_path(framework: Option<&str>) -> String {
         || format!("grc/reports?limit={REPORT_LIMIT}"),
         |name| format!("grc/reports?limit={REPORT_LIMIT}&framework={name}"),
     )
+}
+
+
+/// The rows one backup page asks for: the API's default, also the pre-scan cap.
+pub const BACKUP_LIMIT: usize = 100;
+
+
+pub fn backup_list_path() -> String {
+    format!("backups/restore-tests?limit={BACKUP_LIMIT}")
+}
+
+
+pub async fn list_backups(client: &ApiClient, source: IpAddr, token: &SecretString) -> Result<BackupListView, ApiFailure> {
+    let bytes = call(client, source, Method::GET, &backup_list_path(), Some(token), None).await?;
+    scan_state_items(&bytes, BACKUP_LIMIT)?;
+    serde_json::from_slice(&bytes).map_err(ApiFailure::from)
 }
 
 

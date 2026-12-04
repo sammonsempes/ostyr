@@ -1,5 +1,8 @@
 //! Restic and Borg snapshot listings: bounded parse, critical host coverage, deletion and retention findings (spec section 6).
 
+pub mod api;
+pub mod api_model;
+pub mod backend;
 #[cfg(unix)]
 pub mod borg;
 #[cfg(unix)]
@@ -12,6 +15,7 @@ pub mod error;
 pub mod indicator;
 pub mod model;
 pub mod parse;
+pub mod read;
 #[cfg(unix)]
 pub mod report;
 #[cfg(unix)]

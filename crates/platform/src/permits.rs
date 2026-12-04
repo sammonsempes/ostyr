@@ -26,7 +26,7 @@ pub const HUNTS_LATE_CLOSE: usize = 2;
 pub const NO_PG_CAP: usize = 0;
 
 
-pub const PLATFORM_PG_BUDGET: usize = 82;
+pub const PLATFORM_PG_BUDGET: usize = 86;
 
 
 /// The module's connection cap: an exhaustive match, so a new module without a cap does not compile.
@@ -46,7 +46,8 @@ pub fn module_cap(module: Module) -> usize {
         | Module::Status
         | Module::Grc
         | Module::AttackPaths
-        | Module::Playbooks => SMALL_CAP,
+        | Module::Playbooks
+        | Module::Backups => SMALL_CAP,
         Module::Traces | Module::MetricsOtlp => NO_PG_CAP,
         Module::Commands | Module::Events | Module::Metrics => SMALL_CAP,
     }
@@ -86,6 +87,7 @@ pub fn module_name(module: Module) -> &'static str {
         Module::Grc => "grc",
         Module::AttackPaths => "attack_paths",
         Module::Playbooks => "playbooks",
+        Module::Backups => "backups",
         Module::Traces => "traces",
         Module::Commands => "commands",
         Module::Events => "events",
