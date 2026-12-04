@@ -1,5 +1,6 @@
 //! The `ostyr-agent-windows` service: rounds over the settings file until the interrupt wait resolves; logs on stderr.
 
+use crate::agent_file::{agent_file_path, judge_files, note_absent_state, platform_openers, read_agent_file, AgentFileError, Openers};
 use crate::agent_log::{log_lost_line, log_paths, unreported};
 use crate::cursor::{cursor_path, cursor_temporary_path};
 use crate::error::RunError;
@@ -12,10 +13,11 @@ use crate::settings::{OpenError, Settings, SettingsError, DEFAULT_MAX_SPOOL_BYTE
 use crate::types::{InterruptWait, Pace, RunFn, SharedGauge, SharedObserved};
 use crate::winget_find::locate_winget;
 use crate::winget_round::current_run_id;
+use agent_channel::agent_app::AgentFile;
 use agent_channel::error::AppError;
 use agent_channel::model::DEFAULT_MAX_MESSAGE_BYTES;
 use agent_channel::spool::{append_locked, pause_between_lock_attempts, suffixed, ASIDE_SUFFIX, SENDING_SUFFIX, TEMPORARY_SUFFIX};
-use agent_channel::spool_dirs::{open_parent, platform_entries_judge};
+use agent_channel::spool_dirs::{open_parent, open_spool_dirs_judged, platform_acl_judge, platform_entries_judge, SpoolDirs};
 use agent_channel::types::EntriesJudge;
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, open_file_log, AuditLog};
@@ -97,6 +99,10 @@ pub enum StartError {
     Open(#[from] OpenError),
     #[error("audit file refused")]
     Audit(#[from] AuditError),
+    #[error("agent file")]
+    AgentFile(#[from] AgentFileError),
+    #[error("channel directories")]
+    ChannelDirs(#[source] AppError),
 }
 
 
@@ -147,6 +153,9 @@ pub struct Started {
     pub engine: ReloadEngine<Settings>,
     pub observed: SharedObserved,
     pub guards: [File; GUARD_COUNT],
+    pub agent: AgentFile,
+    pub spool_dirs: SpoolDirs,
+    pub audit: Arc<AuditLog<File>>,
 }
 
 
@@ -253,12 +262,17 @@ pub fn entry_paths(state_dir: &Path, spool: &Path, audit_file: &str) -> Vec<Path
     let channels = KNOWN_CHANNELS
         .iter()
         .flat_map(|channel| [cursor_path(state_dir, channel), cursor_temporary_path(state_dir, channel)]);
-    [settings_path(state_dir), state_dir.join(audit_file), spool.to_path_buf()]
-        .into_iter()
-        .chain(channels)
-        .chain(log_paths(state_dir))
-        .chain([suffixed(&sending, TEMPORARY_SUFFIX), suffixed(&sending, ASIDE_SUFFIX), sending])
-        .collect()
+    [
+        settings_path(state_dir),
+        agent_file_path(state_dir),
+        state_dir.join(audit_file),
+        spool.to_path_buf(),
+    ]
+    .into_iter()
+    .chain(channels)
+    .chain(log_paths(state_dir))
+    .chain([suffixed(&sending, TEMPORARY_SUFFIX), suffixed(&sending, ASIDE_SUFFIX), sending])
+    .collect()
 }
 
 
@@ -279,6 +293,12 @@ pub fn judged_state_directory(state_dir: &Path) -> Result<JudgedDirectory, AppEr
 
 /// Judges both directories (by a file path in each), then the settings file alone, reads it once, judges every entry, opens the audit file the read names and the engine on that same read; every later read of the file judges the entries again.
 pub fn start_site(state_dir: &Path, spool: &Path, judge: EntriesJudge) -> Result<Started, StartError> {
+    start_site_with(state_dir, spool, judge, &platform_openers())
+}
+
+
+/// `start_site` with the judged opens injected: the agent file, then `keys_file`, `key`, `certificate` and `platform_ca`, then the channel directories, all before the audit file is made.
+pub fn start_site_with(state_dir: &Path, spool: &Path, judge: EntriesJudge, openers: &Openers) -> Result<Started, StartError> {
     let file = settings_path(state_dir);
     let state_handle = judged_directory(&file).map_err(StartError::StateDir)?;
     let spool_handle = judged_directory(spool).map_err(StartError::SpoolDir)?;
@@ -295,12 +315,19 @@ pub fn start_site(state_dir: &Path, spool: &Path, judge: EntriesJudge) -> Result
         paths: entry_paths(state_dir, spool, audit_name),
     };
     check_entries(&check).map_err(StartError::Entry)?;
+    let agent = read_agent_file(state_dir, spool, openers)?;
+    judge_files(&agent, openers)?;
+    let spool_dirs = open_spool_dirs_judged(&agent, platform_acl_judge, judge).map_err(StartError::ChannelDirs)?;
+    note_absent_state(&agent.state_file);
     let log = Arc::new(open_file_log(&state_dir.join(audit_name))?);
     let engine = open_settings_from(file, first, boxed_reload_audit(&log), reload_context(), Arc::clone(&observed), check)?;
     Ok(Started {
         engine,
         observed,
         guards: [state_handle, spool_handle],
+        agent,
+        spool_dirs,
+        audit: log,
     })
 }
 
