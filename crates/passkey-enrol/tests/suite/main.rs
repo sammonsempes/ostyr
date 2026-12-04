@@ -2,6 +2,8 @@
 mod binary;
 mod ceremony;
 mod code;
+#[cfg(unix)]
+mod live;
 mod registry;
 #[cfg(unix)]
 mod serve;

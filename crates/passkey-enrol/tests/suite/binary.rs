@@ -1,4 +1,4 @@
-use crate::serve::{files_for, HANG_GUARD};
+use crate::serve::{env, HANG_GUARD};
 use serde_json::Value;
 use std::error::Error;
 use std::fs;
@@ -8,6 +8,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::thread::{spawn, JoinHandle};
 use tempfile::tempdir;
+use tokio::runtime::Runtime;
 
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_ostyr-passkey-enrol");
@@ -89,7 +90,9 @@ fn address_of(reader: &mut BufReader<ChildStdout>) -> Result<SocketAddr, Box<dyn
 #[test]
 fn the_binary_serves_the_page_and_stops_on_sigterm_with_exit_zero() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
-    let mut running = guarded_start(&files_for(dir.path())?)?;
+    let runtime = Runtime::new()?;
+    let environment = runtime.block_on(env(dir.path()))?;
+    let mut running = guarded_start(&environment.arguments)?;
     let mut reader = BufReader::new(running.child.stdout.take().ok_or("no stdout")?);
     let address = address_of(&mut reader)?;
     let mut stream = TcpStream::connect(address)?;
@@ -120,7 +123,9 @@ fn failing(arguments: &[String], needle: &str) -> Result<(), Box<dyn Error>> {
 fn the_binary_refuses_bad_arguments_and_settings_with_exit_one() -> Result<(), Box<dyn Error>> {
     failing(&[], "usage: ostyr-passkey-enrol")?;
     let dir = tempdir()?;
-    let arguments = files_for(dir.path())?;
+    let runtime = Runtime::new()?;
+    let environment = runtime.block_on(env(dir.path()))?;
+    let arguments = environment.arguments.clone();
     let enrol = dir.path().join("enrol.yaml");
     let shipped = fs::read_to_string(&enrol)?;
     fs::write(&enrol, shipped.replace("280000000000000002", "280000000000000001"))?;
