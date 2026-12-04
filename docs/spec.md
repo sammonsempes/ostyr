@@ -20,7 +20,7 @@ Ostyr is an IT platform that you host yourself. From one installation and one in
 - **It uses its own modules.** Its web interface and API sit behind its own WAF, and its users log in through its own identity provider, Zitadel, with no local accounts.
 - **One licence.** Every component, the endpoint agent included, is AGPL-3.0-only.
 
-**Scope.** This specification describes version 1, which is the final version: a function is either in it or dropped. The macOS agent and mobile device management need accounts held by the project owner and are listed separately (section 19).
+**Scope.** This specification describes version 1, which is the final version: a function is either in it or dropped. The macOS agent and iOS and iPadOS device management need accounts held by the project owner and are listed separately (section 19).
 
 **Tenants.** One installation can serve several tenants, each isolated from the others (section 12).
 
@@ -158,7 +158,7 @@ A device used remotely or on the move, without VPN, stays protected and managed 
 | Linux | Kernel 5.4 or later: RHEL/Rocky/Alma 8 and 9, Debian 11 and 12, Ubuntu 20.04 to 24.04, SUSE 15 | Full Tetragon mode (eBPF) |
 | Older Linux | Kernel 4.18 to 5.3 | Reduced mode: Tetragon with only the eBPF probes available on that kernel, reactive blocking only |
 
-The exact compatibility list is published and tested in continuous integration on every release. The macOS agent and mobile devices are not part of v1 (section 19).
+The exact compatibility list is published and tested in continuous integration on every release. The macOS agent, iOS and iPadOS are not part of v1 (section 19); Android devices are managed through Ostyr's own device policy controller (section 21).
 
 ### Non-persistent virtual desktops
 
@@ -1061,7 +1061,7 @@ Licences to be checked at every release; state known at the time of writing:
 Version 1 is the final version, with one exception: functions that need an external validation or an account that only the owner holds move to version 2. They are not part of this specification's v1 scope, and no other function is deferred.
 
 - **macOS agent**: needs an Apple Developer ID to sign and notarise the package. It would use osquery, `eslogger` and the unified log, with no custom Endpoint Security client.
-- **Mobile device management** (iOS, iPadOS and Android): needs an APNs MDM certificate and an Android Enterprise enrolment.
+- **Mobile device management for iOS and iPadOS**: needs an APNs MDM certificate. Android is in version 1 (section 21).
 
 ### Decisions on the open questions
 
@@ -1238,6 +1238,24 @@ These functions belong to the RMM module. They are the highest-risk part of the 
   - The project build shows a session indicator and, on workstations, asks the user's consent; consent and indicator cannot be disabled by the viewer.
   - Session opening follows the rules of remote shell: role, MFA, dual approval on critical assets, ticket link, and every opening, approval and end is audited. Every session is audited (who, which device, when, how long, consent) and never recorded: the session is encrypted end to end through the relay.
   - Unapproved third-party remote tools are detected and can be blocked (section 14).
+
+### Android device management
+
+- **What it does.** Management of Android phones, tablets and dedicated devices through Ostyr's own device policy controller (DPC), run in Device Owner mode. It needs no Android Enterprise enrolment, no Android Management API and no Google account.
+- **Components.** A thin DPC application (Kotlin) that applies a declarative list of actions and reports state; every decision (policy evaluation, compliance, approval) is made by the platform in Rust.
+- **State.** Devices are assets in the CMDB (PostgreSQL), reports are events in ClickHouse, policies and the application catalogue are files in Git; there is no new stateful component.
+- **Requirements.**
+  - Provisioning: a QR code on a factory-reset device carries the application download URL, its signature checksum and a single-use enrolment code bound to one tenant, which expires and is audited when used. The device generates its key in the Android Keystore and receives a client certificate. In the lab, provisioning uses `adb`; the QR path is checked on a real device.
+  - The DPC opens no listening port: every flow is initiated by the device, over mutual TLS like an agent.
+  - Inventory: model, Android version, security patch level, storage encryption, Device Owner state and installed applications, with versions compared against vulnerability data.
+  - Policies from Git, applied live and reported as compliance: password quality, storage encryption, screen lock timeout, camera, USB debugging and developer options, factory reset protection, certificates, Wi-Fi and VPN configuration, and kiosk mode for dedicated devices.
+  - Application management: silent install, update and removal of private packages, with allowlist and blocklist.
+  - OS update policy and security patch level compliance alerts.
+  - Security logs and network logs go into the SIEM through ECS, with detection rules.
+  - Commands: lock, wipe and lost mode. Each is signed, bounded and audited; wipe and lost mode need two-person approval.
+  - Retire removes the device from management, rotates or revokes its certificate and revokes unused enrolment codes.
+  - Remote desktop uses the RustDesk client under the rules of the remote desktop function: consent, relay only.
+  - The supported Android versions and the tested devices are published with the compatibility list (section 5).
 
 ## 22. Infrastructure and network
 
