@@ -5,7 +5,7 @@ use agent_linux::cursor::open_state_dir;
 use agent_linux::model::StateDir;
 use agent_linux::quarantine::{
     default_limits, fault, production_quarantine_env, quarantine, QuarantineEnv, QuarantineLimits, QuarantineTarget, Step, WORD_DIGEST, WORD_INVALID,
-    WORD_IO, WORD_NO_SUCH_FILE, WORD_UNSUPPORTED_FS,
+    WORD_IO, WORD_NO_SUCH_FILE, WORD_PROTECTED, WORD_UNSUPPORTED_FS,
 };
 use agent_linux::restore::{
     create_back, ensure_parent_unchanged, ensure_target_free, judge_vault_file, kept_fault, open_vault_file, parse_meta, restore, restore_record,
@@ -22,7 +22,10 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{chown, symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc;
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::{Builder, TempDir};
 
 
@@ -84,6 +87,21 @@ const OTHER_GROUP: u32 = 65_533;
 
 
 const MISSING_ENTRY: u64 = 99;
+
+
+const HANG_GUARD: Duration = Duration::from_secs(30);
+
+
+const HUGE_META_BYTES: u64 = 1_073_741_824;
+
+
+const META_CHILD: &str = "T948B_META_CHILD";
+
+
+const META_ADDRESS_SPACE: &str = "--as=700000000";
+
+
+const CHILD_GUARD_SECONDS: &str = "300";
 
 
 struct Rig {
@@ -228,6 +246,9 @@ fn an_edited_bin_of_the_same_size_and_a_different_command_digest_restore_nothing
     assert_eq!(word_of(restore(&rig.env, &rig.state, &order(entry, CONTENT))), WORD_DIGEST);
     assert!(!path.exists());
     assert!(bin.exists());
+    assert_eq!(word_of(restore(&rig.env, &rig.state, &order(entry, b"restore ME"))), WORD_DIGEST);
+    assert!(!path.exists());
+    assert!(bin.exists());
     Ok(())
 }
 
@@ -245,6 +266,25 @@ fn a_bin_grown_truncated_or_missing_is_corrupt_before_any_read() -> TestResult {
     assert_eq!(word_of(restore(&rig.env, &rig.state, &order(entry, CONTENT))), WORD_ENTRY_CORRUPT);
     assert!(!path.exists());
     Ok(())
+}
+
+
+fn guarded_word(rig: &Rig, target: &RestoreTarget) -> Result<&'static str, Box<dyn std::error::Error>> {
+    let (sender, receiver) = mpsc::channel();
+    let env = rig.env.clone();
+    let state = StateDir {
+        handle: rig.state.handle.try_clone()?,
+    };
+    let owned = target.clone();
+    std::thread::spawn(move || {
+        sender
+            .send(word_of(restore(&env, &state, &owned)))
+            .inspect_err(|error| tracing::warn!(%error, "guarded restore result lost"))
+            .ok();
+    });
+    receiver
+        .recv_timeout(HANG_GUARD)
+        .map_err(|_| "hang guard: the restore did not end".into())
 }
 
 
@@ -274,7 +314,7 @@ fn a_meta_or_bin_that_is_a_link_a_fifo_a_second_link_or_foreign_is_corrupt() -> 
     let bin_bytes = fs::read(&bin_path)?;
     let expected = order(entry, CONTENT);
     let check = |name: &str| -> TestResult {
-        assert_eq!(word_of(restore(&rig.env, &rig.state, &expected)), WORD_ENTRY_CORRUPT, "{name}");
+        assert_eq!(guarded_word(&rig, &expected)?, WORD_ENTRY_CORRUPT, "{name}");
         assert!(!path.exists(), "{name}");
         Ok(())
     };
@@ -601,5 +641,79 @@ async fn the_blocking_side_restores_and_the_audit_names_the_outcome() -> TestRes
             .map(|failed| failed.word),
         Some(WORD_NO_SUCH_ENTRY)
     );
+    Ok(())
+}
+
+
+fn forge_path(rig: &Rig, entry: u64, original: &str, forged: &Path) -> io::Result<()> {
+    let meta_path = vault(rig).join(format!("{entry}.meta"));
+    let text = fs::read_to_string(&meta_path)?;
+    let line = format!("path={original}\n");
+    fs::write(&meta_path, text.replace(&line, &format!("path={}\n", forged.display())))
+}
+
+
+#[test]
+fn a_record_naming_the_state_directory_the_vault_or_a_system_directory_is_protected() -> TestResult {
+    let mut rig = rig()?;
+    let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
+    let original = path.to_str().ok_or("path")?.to_owned();
+    let system = rig.work.join("system");
+    fs::create_dir(&system)?;
+    fs::set_permissions(&system, Permissions::from_mode(OPEN_DIRECTORY))?;
+    rig.env.directories = vec![system.clone()];
+    let state_dir = rig.dir.path().join("state");
+    let forged = [state_dir.join("forged"), vault(&rig).join("999.bin"), system.join("forged")];
+    forged.iter().try_for_each(|target| -> TestResult {
+        forge_path(&rig, entry, &original, target)?;
+        assert_eq!(
+            word_of(restore(&rig.env, &rig.state, &order(entry, CONTENT))),
+            WORD_PROTECTED,
+            "{}",
+            target.display()
+        );
+        assert!(!target.exists(), "{}", target.display());
+        forge_path(&rig, entry, target.to_str().ok_or("path")?, &path)?;
+        Ok(())
+    })?;
+    assert_eq!(word_of(restore(&rig.env, &rig.state, &order(entry, CONTENT))), "restored");
+    Ok(())
+}
+
+
+fn sparse_meta_is_corrupt() -> TestResult {
+    let rig = rig()?;
+    let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(vault(&rig).join(format!("{entry}.meta")))?
+        .set_len(HUGE_META_BYTES)?;
+    assert_eq!(word_of(restore(&rig.env, &rig.state, &order(entry, CONTENT))), WORD_ENTRY_CORRUPT);
+    assert!(!path.exists());
+    Ok(())
+}
+
+
+#[test]
+fn memory_limited_child_refuses_the_sparse_meta() -> TestResult {
+    std::env::var(META_CHILD).map_or(Ok(()), |_marker| sparse_meta_is_corrupt())
+}
+
+
+#[test]
+fn a_one_gib_sparse_meta_is_refused_without_reading_it_under_an_address_space_limit() -> TestResult {
+    let output = Command::new("timeout")
+        .args([CHILD_GUARD_SECONDS, "prlimit", META_ADDRESS_SPACE, "--"])
+        .arg(std::env::current_exe()?)
+        .args(["--exact", "restore::memory_limited_child_refuses_the_sparse_meta", "--test-threads=1"])
+        .env(META_CHILD, "1")
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "the child test did not run");
     Ok(())
 }
