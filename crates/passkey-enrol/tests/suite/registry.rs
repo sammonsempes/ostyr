@@ -1,5 +1,7 @@
+use core_api::middleware::rate_key;
 use passkey_enrol::limits::{ENROL_DB_PERMITS, ENROL_PENDING_MAX, ENROL_PENDING_PER_TENANT, ENROL_STARTS_PER_SOURCE};
 use passkey_enrol::registry::{admit_claim, confirm, new_admission, pending, remove, reserve, warn_due, Busy, Refusal, Registry, Reservation};
+use passkey_enrol::registry::{Admission, ClaimSlot};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
@@ -276,5 +278,41 @@ fn a_mapped_address_shares_the_claim_slot_of_its_ipv4() -> Result<(), String> {
     let slot = admit_claim(&admission, IpAddr::V4(Ipv4Addr::from(MAPPED))).map_err(|_| "first".to_owned())?;
     assert_eq!(admit_claim(&admission, mapped()).err(), Some(Busy::Source));
     drop(slot);
+    Ok(())
+}
+
+
+fn held_slots(admission: &Admission) -> Vec<ClaimSlot> {
+    (0..ENROL_DB_PERMITS).filter_map(|i| admit_claim(admission, ip(i)).ok()).collect()
+}
+
+
+#[test]
+fn a_database_refusal_frees_the_folded_ipv6_prefix() -> Result<(), String> {
+    let admission = new_admission(ENROL_DB_PERMITS);
+    let mut slots = held_slots(&admission);
+    assert_eq!(slots.len(), ENROL_DB_PERMITS);
+    assert_eq!(admit_claim(&admission, v6(FAR)).err(), Some(Busy::Database));
+    {
+        let state = admission.state.lock().map_err(|_| "lock".to_owned())?;
+        assert!(!state.in_flight.contains(&rate_key(v6(FAR))));
+    }
+    slots.pop();
+    assert!(admit_claim(&admission, v6(1)).is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn a_database_refusal_frees_the_ipv4_behind_a_mapped_address() -> Result<(), String> {
+    let admission = new_admission(ENROL_DB_PERMITS);
+    let mut slots = held_slots(&admission);
+    assert_eq!(admit_claim(&admission, mapped()).err(), Some(Busy::Database));
+    {
+        let state = admission.state.lock().map_err(|_| "lock".to_owned())?;
+        assert!(!state.in_flight.contains(&IpAddr::V4(Ipv4Addr::from(MAPPED))));
+    }
+    slots.pop();
+    assert!(admit_claim(&admission, IpAddr::V4(Ipv4Addr::from(MAPPED))).is_ok());
     Ok(())
 }
