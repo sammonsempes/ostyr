@@ -5,6 +5,7 @@ use crate::agent_log::{log_lost_line, log_paths, unreported};
 use crate::cursor::{cursor_path, cursor_temporary_path};
 use crate::dispatch::{admin_execute_fn, admin_queue, run_admin_worker, AdminEnv, AdminKind, COMMAND_MODULE, MAX_ORDER_POLLS, STATUS_FN};
 use crate::error::RunError;
+use crate::isolation::{IsolationEnv, ISOLATE_FN, ISOLATION_STATUS_FN};
 use crate::model::{
     PollEnv, RunEnd, RunRequest, KNOWN_CHANNELS, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, QUERY_DEADLINE_SECONDS, WEVTUTIL_PATH,
 };
@@ -18,6 +19,7 @@ use crate::winget_round::current_run_id;
 use agent_channel::agent_app::AgentFile;
 use agent_channel::error::AppError;
 use agent_channel::model::{Executors, DEFAULT_MAX_MESSAGE_BYTES};
+use agent_channel::relay::endpoint_addresses;
 use agent_channel::spool::{append_locked, pause_between_lock_attempts, suffixed, ASIDE_SUFFIX, SENDING_SUFFIX, TEMPORARY_SUFFIX};
 use agent_channel::spool_dirs::{open_parent, open_spool_dirs_judged, platform_acl_judge, platform_entries_judge, SpoolDirs};
 use agent_channel::types::EntriesJudge;
@@ -564,7 +566,11 @@ pub async fn conclude(
 
 
 /// The admin worker's environment: the audit opened at start, the agent file's tenant.
-pub fn admin_env(started: &Started, state_dir: &Path) -> AdminEnv {
+pub fn admin_env(started: &Started, state_dir: &Path, judge: EntriesJudge) -> AdminEnv {
+    let channel = endpoint_addresses(&started.agent).unwrap_or_else(|failure| {
+        warn!(%failure, "the channel endpoints are unreadable, an isolation will be refused");
+        Vec::new()
+    });
     AdminEnv {
         state_dir: state_dir.to_path_buf(),
         status: STATUS_FN,
@@ -575,6 +581,13 @@ pub fn admin_env(started: &Started, state_dir: &Path) -> AdminEnv {
             module: COMMAND_MODULE.to_owned(),
             target: AUDIT_TARGET.to_owned(),
             request_id: AUDIT_REQUEST.to_owned(),
+        },
+        isolation: IsolationEnv {
+            agent: started.agent.clone(),
+            channel,
+            judge,
+            isolate: ISOLATE_FN,
+            status: ISOLATION_STATUS_FN,
         },
     }
 }
@@ -607,14 +620,16 @@ pub async fn start_with(
         )
     });
     let (queue, orders) = admin_queue();
-    let env = admin_env(&started, state_dir);
+    let env = admin_env(&started, state_dir, judge);
     let admin = run_admin_worker(orders, &env, &stopping, MAX_ORDER_POLLS);
     let sessions = async {
         let ping = admin_execute_fn(queue.clone(), AdminKind::Ping);
-        let status = admin_execute_fn(queue, AdminKind::CollectStatus);
+        let status = admin_execute_fn(queue.clone(), AdminKind::CollectStatus);
+        let isolate = admin_execute_fn(queue, AdminKind::Isolate);
         let executors = Executors {
             ping: Some(ping.as_ref()),
             collect_status: Some(status.as_ref()),
+            isolate: Some(isolate.as_ref()),
             ..Executors::default()
         };
         (session.cycles)(&started.agent, &started.spool_dirs, &executors, &session).await

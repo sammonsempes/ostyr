@@ -52,8 +52,12 @@ pub const FILE_WRITE_SECONDS: u64 = 5;
 pub const ADMIN_ORDER_SECONDS: u64 = 2 * FILE_WRITE_SECONDS;
 
 
+/// An `Isolate` in flight at a stop adds the WFP transaction wait (`txnWaitTimeoutInMSec` 10 s) and one filter enumeration read-back, each bounded here at 10 s.
+pub const ISOLATE_WFP_SECONDS: u64 = 2 * ADMIN_ORDER_SECONDS;
+
+
 /// How long a stop may stay pending, the figure `run_service` and the runtime shutdown use; `computed_stop_budget` recomputes it.
-pub const MAX_STOP_PENDING_MILLIS: u64 = 315_000;
+pub const MAX_STOP_PENDING_MILLIS: u64 = 335_000;
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +137,7 @@ pub fn computed_stop_budget() -> Duration {
     Duration::from_secs(KILL_AND_REAP_SECONDS)
         + (lock_budget + Duration::from_secs(FILE_WRITE_SECONDS)) * STOP_APPENDS
         + Duration::from_secs(ADMIN_ORDER_SECONDS)
+        + Duration::from_secs(ISOLATE_WFP_SECONDS)
 }
 
 

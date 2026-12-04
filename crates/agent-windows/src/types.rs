@@ -86,3 +86,17 @@ pub type CyclesFn = for<'a> fn(
     &'a agent_channel::model::Executors<'a>,
     &'a crate::session::SessionConfig,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = u64> + 'a>>;
+
+
+/// The isolate call of sys-windows, or a test double.
+pub type IsolateFn = fn(&sys_windows::isolation_types::IsolationPlan) -> Result<(), sys_windows::isolation_types::IsolationError>;
+
+
+/// The isolation read-back of sys-windows, or a test double.
+pub type IsolationStatusFn = fn(
+    &sys_windows::isolation_types::IsolationPlan,
+) -> Result<sys_windows::isolation_types::IsolationStatus, sys_windows::isolation_types::IsolationError>;
+
+
+/// What an `Isolate` order settled to: the status line or the fixed reason, and the fixed word for the filters when they were looked at.
+pub type Settled = (Result<String, &'static str>, Option<&'static str>);

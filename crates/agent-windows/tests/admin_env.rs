@@ -97,7 +97,7 @@ fn installer_site() -> Result<Site, Box<dyn std::error::Error>> {
 fn the_production_admin_env_judges_the_settings_read() -> TestResult {
     let site = installer_site()?;
     let started = start_site(&site.state, &site.spool, platform_entries_judge)?;
-    let env = admin_env(&started, &site.state);
+    let env = admin_env(&started, &site.state, platform_entries_judge);
     let status = (env.status)(&env.state_dir)?;
     assert!(status.starts_with("isolation=unsupported version="), "{status}");
     icacls(&site.state.join("settings.yaml"), &["/grant", USERS_WRITE_GRANT])?;
