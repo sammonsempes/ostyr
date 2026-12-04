@@ -13,6 +13,7 @@ use serde_bytes::ByteBuf;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use url::{Origin, Url};
 use visible_text::{is_invisible, is_readable};
 
 
@@ -178,12 +179,25 @@ pub fn read_client_data(credential: &CreateCredential) -> Result<ClientData, Cer
 }
 
 
+/// The origin of `rp_origin` as a browser serialises it (scheme, lower-case host, default port dropped); `None` for an opaque origin.
+pub fn canonical_origin(rp_origin: &str) -> Option<String> {
+    Url::parse(rp_origin)
+        .ok()
+        .map(|url| url.origin())
+        .filter(Origin::is_tuple)
+        .map(|origin| origin.ascii_serialization())
+}
+
+
 /// Type, challenge and origin of the client data, and the cross-origin flag.
 pub fn check_client_data(credential: &CreateCredential, expected_challenge: &str, rp_origin: &str) -> Result<(), CeremonyError> {
     let data = read_client_data(credential)?;
     ensure(data.kind == CLIENT_DATA_TYPE, CeremonyError::ClientData)?;
     ensure(data.challenge == expected_challenge, CeremonyError::ClientData)?;
-    ensure(data.origin == rp_origin, CeremonyError::ClientData)?;
+    ensure(
+        canonical_origin(rp_origin).is_some_and(|origin| data.origin == origin),
+        CeremonyError::ClientData,
+    )?;
     ensure(data.cross_origin != Some(true), CeremonyError::ClientData)
 }
 

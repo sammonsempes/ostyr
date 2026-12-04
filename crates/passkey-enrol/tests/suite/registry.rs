@@ -1,9 +1,11 @@
 use core_api::middleware::rate_key;
-use passkey_enrol::limits::{DIGEST_BYTES, ENROL_DB_PERMITS, ENROL_PENDING_MAX, ENROL_PENDING_PER_TENANT, ENROL_STARTS_PER_SOURCE};
+use passkey_enrol::limits::{
+    DIGEST_BYTES, ENROL_DB_PERMITS, ENROL_FINISH_MAX, ENROL_FINISH_PER_SOURCE, ENROL_PENDING_MAX, ENROL_PENDING_PER_TENANT, ENROL_STARTS_PER_SOURCE,
+};
 use passkey_enrol::registry::{
     admit_claim, attach, confirm, new_admission, pending, remove, reserve, warn_due, Busy, Ceremony, Refusal, Registry, Reservation,
 };
-use passkey_enrol::registry::{Admission, ClaimSlot};
+use passkey_enrol::registry::{admit_finish, new_finish_admission, take_ceremony, Admission, ClaimSlot, FinishAdmission, FinishBusy};
 use passkey_enrol::store::Claim;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
@@ -45,6 +47,80 @@ fn fill(registry: &Registry, now: Instant, count: usize, tenant_of: impl Fn(usiz
     (0..count)
         .filter_map(|i| reserve(registry, now, ip(i + FAR), &tenant_of(i), HOLD).ok())
         .collect()
+}
+
+
+fn locked_finish(admission: &FinishAdmission) -> std::sync::MutexGuard<'_, passkey_enrol::registry::FinishState> {
+    admission.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+
+const THREE_ENTRIES: usize = 3;
+
+
+const DOC_PREFIX: u16 = 0x2001;
+
+
+const DOC_NET: u16 = 0xdb8;
+
+
+const FAR_HOST: u16 = 999;
+
+
+#[test]
+fn a_ceremony_is_taken_once_by_its_id_and_an_expired_or_unknown_id_gives_nothing() -> Result<(), String> {
+    let registry = Registry::default();
+    let now = Instant::now();
+    let held = reserve(&registry, now, ip(1), "t1", HOLD).map_err(|refusal| format!("{refusal:?}"))?;
+    attach(&held, ceremony("first"));
+    confirm(held);
+    let late = reserve(&registry, now, ip(OTHER), "t1", HOLD).map_err(|refusal| format!("{refusal:?}"))?;
+    attach(&late, ceremony("late"));
+    confirm(late);
+    let bare = reserve(&registry, now, ip(FAR), "t1", HOLD).map_err(|refusal| format!("{refusal:?}"))?;
+    confirm(bare);
+    assert!(take_ceremony(&registry, now, "unknown").is_none());
+    assert_eq!(pending(&registry, now), THREE_ENTRIES);
+    assert!(take_ceremony(&registry, now + HOLD + HOLD, "late").is_none());
+    assert_eq!(pending(&registry, now), OTHER);
+    assert_eq!(
+        take_ceremony(&registry, now, "first").map(|taken| taken.ceremony_id),
+        Some("first".to_owned())
+    );
+    assert!(take_ceremony(&registry, now, "first").is_none());
+    assert_eq!(pending(&registry, now), 1);
+    Ok(())
+}
+
+
+#[test]
+fn the_finish_admission_caps_a_folded_source_then_the_global_permits() -> Result<(), String> {
+    let admission = new_finish_admission(ENROL_FINISH_MAX);
+    let first = admit_finish(&admission, ip(1)).map_err(|busy| format!("{busy:?}"))?;
+    let second = admit_finish(&admission, ip(1)).map_err(|busy| format!("{busy:?}"))?;
+    assert_eq!(admit_finish(&admission, ip(1)).err(), Some(FinishBusy::Source));
+    assert_eq!(locked_finish(&admission).refused_source, 1);
+    let mapped = IpAddr::V6(Ipv4Addr::from(BASE + 1).to_ipv6_mapped());
+    assert_eq!(admit_finish(&admission, mapped).err(), Some(FinishBusy::Source));
+    let other = admit_finish(&admission, ip(OTHER)).map_err(|busy| format!("{busy:?}"))?;
+    drop(first);
+    let again = admit_finish(&admission, ip(1)).map_err(|busy| format!("{busy:?}"))?;
+    drop((second, other, again));
+    assert!(locked_finish(&admission).per_source.is_empty());
+    let one_prefix = |last: u16| IpAddr::V6(Ipv6Addr::new(DOC_PREFIX, DOC_NET, 0, 0, 0, 0, 0, last));
+    let held: Vec<_> = (0..ENROL_FINISH_PER_SOURCE)
+        .map(|i| admit_finish(&admission, one_prefix(u16::try_from(i).unwrap_or(0))))
+        .collect();
+    assert!(held.iter().all(Result::is_ok));
+    assert_eq!(admit_finish(&admission, one_prefix(FAR_HOST)).err(), Some(FinishBusy::Source));
+    drop(held);
+    let small = new_finish_admission(1);
+    let only = admit_finish(&small, ip(1)).map_err(|busy| format!("{busy:?}"))?;
+    assert_eq!(admit_finish(&small, ip(OTHER)).err(), Some(FinishBusy::Global));
+    assert_eq!(locked_finish(&small).refused_global, 1);
+    drop(only);
+    assert!(admit_finish(&small, ip(OTHER)).is_ok());
+    Ok(())
 }
 
 

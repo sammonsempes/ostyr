@@ -3,6 +3,8 @@ mod binary;
 mod ceremony;
 mod code;
 #[cfg(unix)]
+mod finish;
+#[cfg(unix)]
 mod live;
 mod registry;
 #[cfg(unix)]

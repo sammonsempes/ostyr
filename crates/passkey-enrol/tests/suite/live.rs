@@ -224,6 +224,7 @@ pub fn runtime_for(rig: &Rig, log: &Log) -> Result<Runtime, Box<dyn Error>> {
         http: http_of(answer, log),
         registry: Registry::default(),
         admission: new_admission(ENROL_DB_PERMITS),
+        finish: passkey_enrol::registry::new_finish_admission(passkey_enrol::limits::ENROL_FINISH_MAX),
     })
 }
 
