@@ -2,13 +2,14 @@
 
 use crate::agent_file::platform_openers;
 use crate::install::hex_text;
+use crate::isolation::{isolate_order, IsolationEnv};
 use crate::settings::{alphabet_text, parse_settings, settings_path, validate_settings, MAX_SETTINGS_BYTES};
-use crate::types::{OpenFn, StatusFn};
+use crate::types::{OpenFn, Settled, StatusFn};
 use agent_channel::model::ExecuteRefusal;
 use agent_channel::types::ExecuteFn;
 use core_audit::log::{append_declared, AuditLog};
 use core_audit::model::{NewEntry, Outcome};
-use core_config::reload::{reload_entry, ReloadContext, RELOAD_DECLARED_KEYS};
+use core_config::reload::{reload_entry, ReloadContext};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -41,6 +42,10 @@ pub const REASON_SETTINGS_UNREADABLE: &str = "settings_unreadable";
 pub const REASON_SETTINGS_INVALID: &str = "settings_invalid";
 
 
+/// The declared audit keys of every command record: the reload keys plus `filters`, else `filters` is stored redacted.
+pub const COMMAND_DECLARED_KEYS: [&str; 7] = ["result", "diff", "reason", "changed_settings", "changed_files", "diff_sha256", "filters"];
+
+
 pub const PING_STATUS: &str = "pong";
 
 
@@ -49,6 +54,7 @@ pub const PING_STATUS: &str = "pong";
 pub enum AdminKind {
     Ping,
     CollectStatus,
+    Isolate,
 }
 
 
@@ -66,6 +72,7 @@ pub struct AdminEnv {
     pub status: StatusFn,
     pub audit: Arc<AuditLog<File>>,
     pub context: ReloadContext,
+    pub isolation: IsolationEnv,
 }
 
 
@@ -73,6 +80,7 @@ pub fn kind_name(kind: AdminKind) -> &'static str {
     match kind {
         AdminKind::Ping => "ping",
         AdminKind::CollectStatus => "collect_status",
+        AdminKind::Isolate => "isolate",
     }
 }
 
@@ -143,24 +151,32 @@ pub fn judged_status(state_dir: &Path) -> Result<String, &'static str> {
 pub const STATUS_FN: StatusFn = judged_status;
 
 
-/// Runs one order; the success text is the status line of the audit. The read runs on the blocking pool.
-pub async fn run_order(env: &AdminEnv, order: AdminOrder) -> Result<String, &'static str> {
+/// Runs one order; the success text is the status line of the audit, and the filters word is set only after an `Isolate` looked at them.
+pub async fn run_settled(env: &AdminEnv, order: AdminOrder) -> Settled {
     match order.kind {
-        AdminKind::Ping => Ok(PING_STATUS.to_owned()),
+        AdminKind::Ping => (Ok(PING_STATUS.to_owned()), None),
         AdminKind::CollectStatus => {
             let state_dir = env.state_dir.clone();
             let status = env.status;
-            tokio::task::spawn_blocking(move || status(&state_dir)).await.unwrap_or_else(|failure| {
+            let read = tokio::task::spawn_blocking(move || status(&state_dir)).await.unwrap_or_else(|failure| {
                 error!(%failure, "the status read did not finish");
                 Err(REASON_SETTINGS_UNREADABLE)
-            })
+            });
+            (read, None)
         }
+        AdminKind::Isolate => isolate_order(&env.isolation).await,
     }
 }
 
 
+/// `run_settled` without the filters word.
+pub async fn run_order(env: &AdminEnv, order: AdminOrder) -> Result<String, &'static str> {
+    run_settled(env, order).await.0
+}
+
+
 /// The audit record of a settled order: fixed words and the status line only, never the command.
-pub fn command_entry(context: &ReloadContext, order: AdminOrder, outcome: &Result<String, &'static str>) -> NewEntry {
+pub fn command_entry(context: &ReloadContext, order: AdminOrder, outcome: &Result<String, &'static str>, filters: Option<&str>) -> NewEntry {
     let kind = kind_name(order.kind);
     let (result, reason, status) = match outcome {
         Ok(text) => ("ok", None, Some(text.clone())),
@@ -178,6 +194,7 @@ pub fn command_entry(context: &ReloadContext, order: AdminOrder, outcome: &Resul
         justification: status,
         parameters: std::iter::once(("result", result))
             .chain(reason.map(|fixed| ("reason", fixed)))
+            .chain(filters.map(|state| ("filters", state)))
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect(),
         ..base
@@ -187,12 +204,12 @@ pub fn command_entry(context: &ReloadContext, order: AdminOrder, outcome: &Resul
 
 /// Runs the order and audits kind, sequence and result once, through the audit opened at start.
 pub async fn settle_order(env: &AdminEnv, order: AdminOrder) {
-    let outcome = run_order(env, order).await;
+    let (outcome, filters) = run_settled(env, order).await;
     let kind = kind_name(order.kind);
     let sequence = order.sequence;
     let result = if outcome.is_ok() { "ok" } else { "failed" };
     info!(kind, sequence, result, "admin command settled");
-    append_declared(&env.audit, command_entry(&env.context, order, &outcome), &RELOAD_DECLARED_KEYS)
+    append_declared(&env.audit, command_entry(&env.context, order, &outcome, filters), &COMMAND_DECLARED_KEYS)
         .inspect_err(|failure| error!(%failure, "command audit failed"))
         .ok();
 }

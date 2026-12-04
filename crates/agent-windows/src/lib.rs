@@ -12,6 +12,7 @@ pub mod defender_run;
 pub mod dispatch;
 pub mod error;
 pub mod install;
+pub mod isolation;
 pub mod item;
 pub mod job_run;
 pub mod lines;

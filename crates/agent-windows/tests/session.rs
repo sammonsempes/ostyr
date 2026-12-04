@@ -137,7 +137,6 @@ fn sent(execute: &ExecuteFn<'_>, sequence: u64) -> Result<(), Box<dyn std::error
 fn queue_orders(executors: &Executors<'_>) -> Result<(), Box<dyn std::error::Error>> {
     let others = [
         executors.shell.is_some(),
-        executors.isolate.is_some(),
         executors.kill.is_some(),
         executors.reboot.is_some(),
         executors.stop.is_some(),
@@ -145,8 +144,9 @@ fn queue_orders(executors: &Executors<'_>) -> Result<(), Box<dyn std::error::Err
         executors.restart.is_some(),
     ];
     if others.iter().any(|present| *present) {
-        Err("an executor other than ping and collect_status is wired")?;
+        Err("an executor other than ping, collect_status and isolate is wired")?;
     }
+    executors.isolate.ok_or("no isolate executor")?;
     sent(executors.ping.ok_or("no ping executor")?, 1)?;
     sent(executors.collect_status.ok_or("no status executor")?, SECOND_ORDER)?;
     sent(executors.ping.ok_or("no ping executor")?, THIRD_ORDER)

@@ -1,6 +1,8 @@
 #![cfg(unix)]
 
 
+#[path = "common/isolation.rs"]
+mod isolation;
 #[path = "common/types.rs"]
 mod types;
 
@@ -16,6 +18,7 @@ use agent_windows::install::hex_text;
 use core_audit::log::genesis_log;
 use core_audit::model::Outcome;
 use core_config::reload::ReloadContext;
+use isolation::isolation_env;
 use serde_json::json;
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
@@ -149,6 +152,7 @@ fn logged(settings: Option<&str>) -> Result<Logged, Box<dyn std::error::Error>> 
             status: judged_status,
             audit: Arc::new(genesis_log(writer)),
             context: context(),
+            isolation: isolation_env(root.path())?,
         },
         log_path,
         _root: root,
@@ -336,7 +340,7 @@ fn the_audit_record_holds_fixed_words_the_tenant_and_the_status_line_only() -> T
         kind: AdminKind::CollectStatus,
         sequence: FIRST_SEQUENCE,
     };
-    let done = command_entry(&context(), order, &Ok("isolation=unsupported".to_owned()));
+    let done = command_entry(&context(), order, &Ok("isolation=unsupported".to_owned()), None);
     assert_eq!(done.action, "command.collect_status");
     assert_eq!(done.target, "sequence 7");
     assert_eq!(done.request_id, "command-collect_status-7");
@@ -346,7 +350,7 @@ fn the_audit_record_holds_fixed_words_the_tenant_and_the_status_line_only() -> T
     assert_eq!(done.justification.as_deref(), Some("isolation=unsupported"));
     assert_eq!(done.parameters.len(), 1);
     assert_eq!(done.parameters.get("result").map(String::as_str), Some("ok"));
-    let failed = command_entry(&context(), order, &Err(REASON_SETTINGS_INVALID));
+    let failed = command_entry(&context(), order, &Err(REASON_SETTINGS_INVALID), None);
     assert_eq!(failed.outcome, Outcome::Failure);
     assert_eq!(failed.justification, None);
     assert_eq!(failed.parameters.get("result").map(String::as_str), Some("failed"));
@@ -377,6 +381,7 @@ async fn a_settled_order_is_audited_once_and_a_failing_audit_is_logged_not_fatal
         status: judged_status,
         audit: Arc::new(genesis_log(File::open("/dev/null")?)),
         context: context(),
+        isolation: isolation_env(&made.env.state_dir)?,
     };
     settle_order(
         &broken,
