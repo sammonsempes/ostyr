@@ -1,4 +1,5 @@
 use crate::limits::{ENROL_PENDING_MAX, ENROL_PENDING_PER_TENANT, ENROL_STARTS_PER_SOURCE};
+use crate::store::Claim;
 use core_api::middleware::rate_key;
 use std::collections::HashSet;
 use std::net::IpAddr;
@@ -24,6 +25,19 @@ pub enum Busy {
 }
 
 
+/// What a started ceremony keeps for its finish: the claim, the Zitadel passkey id, the challenge and the settings snapshot it started under.
+#[derive(Debug)]
+pub struct Ceremony {
+    pub ceremony_id: String,
+    pub claim: Claim,
+    pub passkey_id: String,
+    pub challenge: String,
+    pub rp_id: String,
+    pub rp_origin: String,
+    pub organisation_id: String,
+}
+
+
 /// One pending ceremony.
 #[derive(Debug)]
 pub struct Entry {
@@ -31,6 +45,7 @@ pub struct Entry {
     pub source: IpAddr,
     pub tenant: String,
     pub expires: Instant,
+    pub ceremony: Option<Ceremony>,
 }
 
 
@@ -165,6 +180,7 @@ pub fn reserve(registry: &Registry, now: Instant, source: IpAddr, tenant: &str, 
                 source: folded,
                 tenant: tenant.to_owned(),
                 expires: now + hold,
+                ceremony: None,
             });
         }
     }
@@ -178,6 +194,15 @@ pub fn reserve(registry: &Registry, now: Instant, source: IpAddr, tenant: &str, 
         },
         Err,
     )
+}
+
+
+/// Stores the started ceremony in the reserved entry (a no-op when the entry was pruned: the finish then finds nothing).
+pub fn attach(reservation: &Reservation, ceremony: Ceremony) {
+    let mut state = reservation.state.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(entry) = state.entries.iter_mut().find(|entry| entry.id == reservation.id) {
+        entry.ceremony = Some(ceremony);
+    }
 }
 
 
