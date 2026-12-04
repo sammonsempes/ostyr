@@ -1,6 +1,6 @@
-use crate::error::ChannelError;
-use crate::model::{ClientTlsPaths, FileReaders, PrivateKeyPem, ServerTlsPaths, ALPN_H2};
-use crate::types::{SharedClientConfig, SharedServerConfig};
+use crate::error::{ChannelError, IdentityError};
+use crate::model::{ClientTlsPaths, FileReaders, Identity, PrivateKeyPem, ServerTls, ServerTlsPaths, ALPN_H2, DEVICE_AGENT_PREFIX};
+use crate::types::{AgentOnlyVerifier, SharedClientConfig};
 use core_config::secret_file::{open_secret, SecretFileError};
 use rustls::crypto::ring::default_provider;
 use rustls::crypto::CryptoProvider;
@@ -8,7 +8,7 @@ use rustls::server::WebPkiClientVerifier;
 use rustls::version::TLS13;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use secrecy::{ExposeSecret, SecretString};
 use std::io::Read;
 use std::path::Path;
@@ -92,17 +92,49 @@ pub fn single_authority(path: &Path) -> Result<Vec<CertificateDer<'static>>, Cha
 }
 
 
-/// TLS 1.3 only, client certificate required and verified against the agent CA.
-pub fn server_config(paths: &ServerTlsPaths) -> Result<SharedServerConfig, ChannelError> {
+/// The verifier of one authority's store, built once.
+pub fn verifier_of(roots: RootCertStore) -> Result<AgentOnlyVerifier, ChannelError> {
+    Ok(WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider()).build()?)
+}
+
+
+/// TLS 1.3 only, client certificate required and verified against the agent CA and, when set, the device CA (each one certificate).
+pub fn server_config(paths: &ServerTlsPaths) -> Result<ServerTls, ChannelError> {
     let certificates = read_certificates(&paths.certificate)?;
     let key = parse_private_key(&read_private_key(&paths.key)?, &paths.key)?;
-    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(store_of(single_authority(&paths.agent_ca)?)?), provider()).build()?;
+    let agent_roots = store_of(single_authority(&paths.agent_ca)?)?;
+    let device_roots = paths.device_ca.as_deref().map(single_authority).transpose()?;
+    let agent_only = device_roots.as_ref().map(|_| verifier_of(agent_roots.clone())).transpose()?;
+    let all_roots = device_roots
+        .into_iter()
+        .flatten()
+        .try_fold(agent_roots, |mut roots, certificate| roots.add(certificate).map(|()| roots))?;
+    let verifier = verifier_of(all_roots)?;
     let mut config = ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&TLS13])?
         .with_client_cert_verifier(verifier)
         .with_single_cert(certificates, key)?;
     config.alpn_protocols.push(ALPN_H2.to_vec());
-    Ok(Arc::new(config))
+    Ok(ServerTls {
+        config: Arc::new(config),
+        agent_only,
+    })
+}
+
+
+/// With a device CA set, a chain the agent CA alone does not verify chained to the device CA: its agent id must start with `android-`.
+pub fn check_device_chain(
+    agent_only: Option<&AgentOnlyVerifier>,
+    chain: Option<&[CertificateDer<'_>]>,
+    identity: &Identity,
+) -> Result<(), IdentityError> {
+    let (leaf, rest) = chain.and_then(<[CertificateDer<'_>]>::split_first).ok_or(IdentityError::NoCertificate)?;
+    let agent_chain = agent_only.is_none_or(|verifier| verifier.verify_client_cert(leaf, rest, UnixTime::now()).is_ok());
+    if agent_chain || identity.agent_id.starts_with(DEVICE_AGENT_PREFIX) {
+        Ok(())
+    } else {
+        Err(IdentityError::DeviceIdentity)
+    }
 }
 
 

@@ -42,6 +42,7 @@ fn server_file(dir: &Path) -> Result<ServerFile, Box<dyn Error + Send + Sync>> {
     Ok(ServerFile {
         listen: "127.0.0.1:0".to_owned(),
         relay_listen: None,
+        device_ca: None,
         agent_ca: certificate.clone(),
         certificate,
         key,
