@@ -107,6 +107,10 @@ start_sccache_server() {
   fi
 }
 
+refresh_sccache() {
+  if [ "${RUSTC_WRAPPER:-}" = sccache ]; then start_sccache_server; fi
+}
+
 export CARGO_INCREMENTAL=0
 if command -v sccache >/dev/null 2>&1; then
   export RUSTC_WRAPPER=sccache
@@ -219,6 +223,7 @@ covered_tests() {
 
 doc_tests() {
   local status=0
+  refresh_sccache
   pick_scratch
   TMPDIR="$SCRATCH" low cargo test --doc --offline "${PACKAGE_ARGS[@]+"${PACKAGE_ARGS[@]}"}" || status=$?
   rm -rf "$SCRATCH"
@@ -440,7 +445,8 @@ kernel_manifest_present() {
 }
 
 kernel_checks() {
-  check_cargo_directories &&
+  refresh_sccache &&
+    check_cargo_directories &&
     kernel_manifest_present &&
     low env EBPF_CHECK_ONLY=1 EBPF_OFFLINE=1 EBPF_NIGHTLY="$EBPF_NIGHTLY" lab/ebpf-build.sh "$EBPF_MANIFEST" &&
     low cargo +nightly fmt --check --manifest-path "$EBPF_MANIFEST" &&
