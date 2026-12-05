@@ -289,7 +289,7 @@ fn the_listen_port_is_never_a_local_backend() -> Result<(), Box<dyn Error>> {
     refused
         .iter()
         .for_each(|case| assert_eq!(check_backend(case), Err(BAD_BACKEND), "{case}"));
-    let accepted = ["10.0.0.1:8080", "a.test:8080", "127.0.0.1:8081"];
+    let accepted = ["10.0.0.1:8080", "a.test:8080", "127.0.0.1:8082"];
     accepted.iter().for_each(|case| assert!(check_backend(case).is_ok(), "{case}"));
     Ok(())
 }

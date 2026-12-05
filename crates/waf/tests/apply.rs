@@ -1790,3 +1790,77 @@ fn a_directory_under_a_stage_name_is_refused_with_the_stale_stage_cause() -> Res
     assert!(failure.to_string().contains("stale staged files"));
     Ok(())
 }
+
+
+const CROWDSEC_ROUTE: &str = "crowdsec:\n  enabled: true\nroutes:\n  - hosts: [a.example.test]\n    backends: [\"127.0.0.1:9001\"]\n";
+
+
+const UNKNOWN_KEY_ROUTE: &str =
+    "crowdsec:\n  enabled: true\n  appsec_url: http://10.0.0.5:7422\nroutes:\n  - hosts: [a.example.test]\n    backends: [\"127.0.0.1:9001\"]\n";
+
+
+const KEY_MARKER: &str = "KEY-MARKER-0123456789";
+
+
+#[test]
+fn the_service_delivers_the_key_placeholder_never_a_key_and_an_admin_that_never_persists() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture(CROWDSEC_ROUTE)?;
+    fs::write(fixture.dir.path().join("crowdsec.env"), format!("CROWDSEC_API_KEY={KEY_MARKER}\n"))?;
+    let (engine, audit) = engine_of(&fixture)?;
+    let published = final_text(&fixture)?;
+    let value: Value = serde_json::from_str(&published)?;
+    assert_eq!(
+        value.pointer("/apps/crowdsec/api_key").and_then(Value::as_str),
+        Some("{env.CROWDSEC_API_KEY}")
+    );
+    assert_eq!(value.pointer("/admin/config/persist"), Some(&Value::Bool(false)));
+    assert_eq!(fs::metadata(fixture.out.join("caddy.json"))?.permissions().mode() & MODE_BITS, OWNER_ONLY);
+    let state = format!("{:?}", applied_state(&current_config(&engine)));
+    assert!(!state.contains(KEY_MARKER) && !published.contains(KEY_MARKER) && !fs::read_to_string(audit)?.contains(KEY_MARKER));
+    assert!(calls(&fixture).iter().all(|call| !call.contains(KEY_MARKER)));
+    Ok(())
+}
+
+
+#[test]
+fn an_unknown_crowdsec_key_is_refused_at_start_and_on_reload_with_the_old_configuration_kept_and_audited() -> Result<(), Box<dyn Error>> {
+    let refused_start = fixture(UNKNOWN_KEY_ROUTE)?;
+    let failure = try_open(&refused_start)?.err().ok_or("opened")?;
+    assert!(!format!("{failure} {failure:?}").contains("10.0.0.5"));
+    assert!(calls(&refused_start).is_empty());
+    let fixture = fixture(CROWDSEC_ROUTE)?;
+    let (engine, audit) = engine_of(&fixture)?;
+    let running = current_config(&engine).json.clone();
+    let before = calls(&fixture).len();
+    fs::write(&fixture.routes, UNKNOWN_KEY_ROUTE)?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Refused { reason } if !reason.contains("10.0.0.5")));
+    assert_eq!(current_config(&engine).json, running);
+    assert_eq!(final_text(&fixture)?, running);
+    assert_eq!(calls(&fixture).len(), before);
+    let log = fs::read_to_string(audit)?;
+    assert!(log.contains("denied") && !log.contains("10.0.0.5"));
+    Ok(())
+}
+
+
+const REAL_KEY_MARKER: &str = "REAL-KEY-MARKER-9876543210";
+
+
+#[test]
+fn a_caddy_command_sees_the_stand_in_key_whatever_the_service_environment_holds() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture(ONE_ROUTE)?;
+    let out = fixture.dir.path().join("key-seen");
+    let program = fixture.dir.path().join("key-script");
+    install_script(&program, &format!("printf '%s' \"$CROWDSEC_API_KEY\" > {}", out.display()))?;
+    let status = Command::new(std::env::current_exe()?)
+        .args([CHILD_TEST, "--exact", "--test-threads", "1"])
+        .env(PROGRAM_VARIABLE, &program)
+        .env("CROWDSEC_API_KEY", REAL_KEY_MARKER)
+        .stdout(Stdio::null())
+        .status()?;
+    assert!(status.success());
+    let seen = fs::read_to_string(&out)?;
+    assert_eq!(seen, "ostyr-waf-validate-only");
+    assert!(!seen.contains(REAL_KEY_MARKER));
+    Ok(())
+}

@@ -4,6 +4,9 @@ table inet ostyr_waf {
     counter egress_outside {
     }
 
+    counter dns_queries {
+    }
+
     chain input {
         type filter hook input priority 0; policy drop;
         iif "lo" accept
@@ -16,6 +19,7 @@ table inet ostyr_waf {
 
     chain output {
         type filter hook output priority 0; policy accept;
+        ip daddr 127.0.0.53 udp dport 53 counter name dns_queries
         oif "lo" accept
         ct state established,related accept
         udp sport 68 udp dport 67 accept

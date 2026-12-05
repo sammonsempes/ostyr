@@ -1,7 +1,10 @@
 {
   "admin": {
     "listen": "unix//run/ostyr-waf/caddy-admin.sock",
-    "@id": "ostyr-f8094544fad9d6dde4d884d557f8d7c1"
+    "@id": "ostyr-956a584cc8674447cca70875e66b9ef8",
+    "config": {
+      "persist": false
+    }
   },
   "apps": {
     "http": {

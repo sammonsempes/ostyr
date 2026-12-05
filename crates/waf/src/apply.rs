@@ -1,5 +1,4 @@
 use crate::admin::{id_status, open_admin_directory, AdminDirectory};
-use crate::caddy::Admin;
 use crate::cadir::{ca_root_path, directory_text_ok, write_ca_root};
 use crate::cli::place_ca_root;
 use crate::error::{DeliverError, OpenError, WafError};
@@ -11,7 +10,7 @@ use crate::limits::{
     UNTRUSTED_SETTINGS, UNTRUSTED_SETTINGS_FILE, VALIDATE_STEP,
 };
 use crate::model::{Applied, ApplySettings, CommandStatus, Delivery, Rendered};
-use crate::render::render_text;
+use crate::render::{admin_section, render_text};
 use crate::types::{AuditProbeFn, RunnerFn};
 use core_audit::error::AuditError;
 use core_audit::model::Outcome;
@@ -216,18 +215,12 @@ pub fn render_applied_capped(settings: &ApplySettings, program: &Path, epoch: u6
         .transpose()
         .map_err(config_error)?;
     place_ca_root(&mut rendered.config, root_path.as_deref());
-    rendered.config.admin = Some(Admin {
-        listen: format!("{ADMIN_LISTEN_PREFIX}{}", settings.admin_socket),
-        id: None,
-    });
+    rendered.config.admin = Some(admin_section(format!("{ADMIN_LISTEN_PREFIX}{}", settings.admin_socket), None));
     let plain = serde_json::to_string_pretty(&rendered.config)
         .map_err(WafError::from)
         .map_err(config_error)?;
     let id = config_id(&plain);
-    rendered.config.admin = Some(Admin {
-        listen: format!("{ADMIN_LISTEN_PREFIX}{}", settings.admin_socket),
-        id: Some(id.clone()),
-    });
+    rendered.config.admin = Some(admin_section(format!("{ADMIN_LISTEN_PREFIX}{}", settings.admin_socket), Some(id.clone())));
     let json = serde_json::to_string_pretty(&rendered.config)
         .map_err(WafError::from)
         .map_err(config_error)?;

@@ -1,5 +1,5 @@
 {
-  "admin": {"listen": "127.0.0.1:2019", "config": {"persist": false}},
+  "admin": {"listen": "unix//run/ostyr-waf/caddy-admin.sock", "config": {"persist": false}},
   "logging": {
     "logs": {
       "default": {"writer": {"output": "file", "filename": "/var/log/caddy/caddy.log", "mode": "0640"}},

@@ -70,6 +70,47 @@ pub const FILE_LABEL: &str = "routes";
 pub const ADMIN_PORT: u16 = 2019;
 
 
+/// CrowdSec's local API port, loopback only; a route backend naming it on the local machine is refused.
+pub const LAPI_PORT: u16 = 8081;
+
+
+/// CrowdSec's AppSec port, loopback only; a route backend naming it on the local machine is refused.
+pub const APPSEC_PORT: u16 = 7422;
+
+
+/// The local API URL the bouncer talks to: a const, never a setting (it must name `LAPI_PORT`).
+pub const LAPI_URL: &str = "http://127.0.0.1:8081";
+
+
+/// The AppSec URL the bouncer talks to: a const, never a setting (it must name `APPSEC_PORT`).
+pub const APPSEC_URL: &str = "http://127.0.0.1:7422";
+
+
+/// The bouncer key as Caddy's replacer reads it from the service environment; `ostyr-waf` never reads the key.
+pub const API_KEY_PLACEHOLDER: &str = "{env.CROWDSEC_API_KEY}";
+
+
+/// The variable Caddy's replacer reads the bouncer key from.
+pub const KEY_VARIABLE: &str = "CROWDSEC_API_KEY";
+
+
+/// The value every Caddy command of `ostyr-waf` sees in that variable: `caddy validate` needs a non-empty key, the real one never reaches us.
+pub const KEY_STAND_IN: &str = "ostyr-waf-validate-only";
+
+
+pub const CROWDSEC_HANDLER: &str = "crowdsec";
+
+
+pub const APPSEC_HANDLER: &str = "appsec";
+
+
+/// Request body bytes the bouncer forwards to AppSec at most.
+pub const APPSEC_MAX_BODY_BYTES: u64 = 1_048_576;
+
+
+pub const APPSEC_TIMEOUT: &str = "2s";
+
+
 pub const LISTEN_PORT: u16 = 8080;
 
 
