@@ -67,3 +67,29 @@ pub const MAX_PATH_CHARS: usize = 255;
 
 
 pub const MAX_CA_BYTES: u64 = 65_536;
+
+
+/// A CSR in PEM is refused above this size before any decoding.
+pub const MAX_CSR_PEM_BYTES: usize = 4_096;
+
+
+/// An uncompressed P-256 point: `0x04`, X and Y.
+pub const P256_POINT_BYTES: usize = 65;
+
+
+pub const UNCOMPRESSED_POINT_TAG: u8 = 4;
+
+
+/// Longest validity the service signs, in days.
+pub const MAX_VALIDITY_DAYS: u32 = 825;
+
+
+/// `not_before` is set this far in the past so a device clock a little behind still accepts the certificate.
+pub const BACKDATE_MINUTES: i64 = 5;
+
+
+/// Bit forced on in the first serial byte: the DER integer stays positive and non-zero.
+pub const SERIAL_NONZERO_BIT: u8 = 0x40;
+
+
+pub const SERIAL_VALUE_MASK: u8 = 0x7f;

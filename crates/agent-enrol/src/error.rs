@@ -17,6 +17,10 @@ pub enum EnrolError {
     InvalidAgentId,
     #[error("the certificate serial is refused")]
     InvalidSerial,
+    #[error("the certificate validity is outside the allowed range")]
+    InvalidValidity,
+    #[error("the device certificate cannot be built")]
+    Certificate,
     #[error("the tenant already holds the maximum number of open enrolment codes")]
     TenantFull,
     #[error("the enrolment code is not usable")]
@@ -29,6 +33,26 @@ pub enum EnrolError {
     Random(#[from] getrandom::Error),
     #[error("the database refused: {0}")]
     Pg(#[from] PgError),
+}
+
+
+/// Why a CSR is refused: fixed texts only, never a byte of the request.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum CsrError {
+    #[error("the request is larger than the allowed size")]
+    TooLarge,
+    #[error("the request is not exactly one PEM certificate request block")]
+    Pem,
+    #[error("the request is not a valid PKCS#10 structure")]
+    Parse,
+    #[error("the request key is not an uncompressed P-256 key")]
+    KeyType,
+    #[error("the request signature algorithm is not ecdsa-with-SHA256")]
+    SignatureAlgorithm,
+    #[error("the request signature does not verify")]
+    Signature,
+    #[error("the request key cannot be used")]
+    Key,
 }
 
 
