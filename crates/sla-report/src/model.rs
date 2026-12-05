@@ -97,7 +97,7 @@ pub struct ReportLimits {
 }
 
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReportLine {
     pub name: String,
     pub objective_percent: String,
@@ -110,7 +110,7 @@ pub struct ReportLine {
 }
 
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct ReportTotals {
     pub services: usize,
     pub budget_used_seconds: i64,
@@ -119,7 +119,7 @@ pub struct ReportTotals {
 }
 
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Report {
     pub tenant: String,
     pub start: i64,
@@ -186,6 +186,27 @@ pub struct NewReport {
     pub start: i64,
     pub end: i64,
     pub body: String,
+}
+
+
+/// One stored report as the list shows it: metadata only, never the body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportMeta {
+    pub seq: i64,
+    pub report_id: String,
+    pub definition_id: String,
+    pub period_start: i64,
+    pub period_end: i64,
+    pub stored_at: i64,
+    pub bytes: u64,
+}
+
+
+/// One page of the list, newest first: `next` is the `seq` of the last row when older rows may remain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPage {
+    pub items: Vec<ReportMeta>,
+    pub next: Option<i64>,
 }
 
 

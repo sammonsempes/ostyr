@@ -3,7 +3,7 @@
 use crate::error::StoreError;
 use crate::model::{NewReport, StoreOutcome};
 use crate::store::{store_failure, store_report, MIGRATIONS, MIGRATION_NAMESPACE};
-use crate::types::ExecFn;
+use crate::types::{ExecFn, RowsFn};
 use core_pg::connect::connect_with_driver;
 use core_pg::error::PgError;
 use core_pg::migrate::migrate;
@@ -12,6 +12,7 @@ use core_pg::scope::TenantScope;
 use core_pg::settings::PgSettings;
 use core_pg::types::SqlParameter;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
@@ -114,4 +115,13 @@ pub fn session_store<'a>(
         let exec: &ExecFn<'_> = &|sql, params| pg_call((link, session), scope, stop, sql, params);
         store_report(exec, scope, report, cap)
     }
+}
+
+
+/// The read routes' statement runner over one shared connection: every statement under `deadline`, the tenant bound as `$1`.
+pub fn pg_rows_fn(client: Arc<Client>, deadline: Duration) -> RowsFn {
+    Arc::new(move |scope, sql, params| {
+        let held = Arc::clone(&client);
+        Box::pin(async move { pg_rows(&held, deadline, &scope, sql, params).await })
+    })
 }
