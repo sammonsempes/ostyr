@@ -96,6 +96,16 @@ fn rewrite(file: &Path, from: &str, to: &str) -> Result<(), Box<dyn Error>> {
 }
 
 
+/// Replaces the file in one rename: the SIGHUP of `sighup_reloads_through_keep_signals` reaches every engine of the process and must never read a half-written file.
+fn replace_atomically(file: &Path, from: &str, to: &str) -> Result<(), Box<dyn Error>> {
+    let text = fs::read_to_string(file)?;
+    assert!(text.contains(from), "{from}");
+    let next = file.with_extension("next");
+    fs::write(&next, text.replace(from, to))?;
+    Ok(fs::rename(&next, file)?)
+}
+
+
 fn refused_reason(outcome: ReloadOutcome) -> Result<String, Box<dyn Error>> {
     match outcome {
         ReloadOutcome::Refused { reason } => Ok(reason),
@@ -178,7 +188,7 @@ fn the_file_watch_reloads_on_a_change() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     let rig = rig(dir.path())?;
     let watching = keep_reloading(&rig.engine, &rig.enrol_file)?;
-    rewrite(&rig.enrol_file, "rp_name: Ostyr", "rp_name: Watched")?;
+    replace_atomically(&rig.enrol_file, "rp_name: Ostyr", "rp_name: Watched")?;
     rig.entries.recv_timeout(WAIT)?;
     settled(&rig.engine);
     assert_eq!(current_config(&rig.engine).rp_name, "Watched");
