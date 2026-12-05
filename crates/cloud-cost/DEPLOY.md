@@ -42,7 +42,7 @@ The user has no `readonly` profile (each read sends `readonly=2` itself), no row
 
 The longest stop is the larger of the start and of one fetch unit plus the whole evaluation. Every term is built from core-pg's constants: a database query takes at most `2 x statement + 5` seconds, a script `deadline + 5`.
 
-`start bound = 2 x connect_timeout_secs + script(statement) + script(migration deadline) + 4 x query + 7 x (migration deadline + 5)`
+`start bound = 2 x connect_timeout_secs + script(statement) + script(migration deadline) + 4 x query + 8 x (migration deadline + 5)`
 
 `fetch unit = max(3 x query + 10 x source timeout, 4 x query + source timeout + load timeout)`
 
@@ -50,7 +50,7 @@ The longest stop is the larger of the start and of one fetch unit plus the whole
 
 `stop bound = max(start bound, fetch unit + evaluation)`
 
-With the defaults (`connect_timeout_secs` 5, `statement_timeout_secs` 30, source `timeout_ms` 60 000, ClickHouse `timeout_ms` 30 000), 24 months and the most alerts one round can build (239 616) the start bound is 29 145 seconds, the fetch unit 795, the evaluation 33 360 and the stop bound 34 155 seconds. A typical round (1 month, no alert) has an evaluation of 90 seconds and a stop bound equal to the start bound, 29 145 seconds. At the ceilings (every timeout at its maximum, 3 600 seconds for the database and 600 000 ms for S3 and ClickHouse) the stop bound is 3 531 620 seconds. All of these are over an hour: set `TimeoutStopSec=infinity` and `Restart=on-failure` in the unit (PostgreSQL down at start exits 1 and the supervisor starts it again) and stop the service only when a stuck round is not expected to end; a `SIGKILL` can leave a ClickHouse load `in_progress` (the next load of the same export, or the documented `ALTER TABLE ... DELETE` in the crate notes, clears it) and a database statement committing unlogged.
+With the defaults (`connect_timeout_secs` 5, `statement_timeout_secs` 30, source `timeout_ms` 60 000, ClickHouse `timeout_ms` 30 000), 24 months and the most alerts one round can build (239 616) the start bound is 32 750 seconds, the fetch unit 795, the evaluation 33 360 and the stop bound 34 155 seconds. A typical round (1 month, no alert) has an evaluation of 90 seconds and a stop bound equal to the start bound, 32 750 seconds. At the ceilings (every timeout at its maximum, 3 600 seconds for the database and 600 000 ms for S3 and ClickHouse) the stop bound is 3 531 620 seconds. All of these are over an hour: set `TimeoutStopSec=infinity` and `Restart=on-failure` in the unit (PostgreSQL down at start exits 1 and the supervisor starts it again) and stop the service only when a stuck round is not expected to end; a `SIGKILL` can leave a ClickHouse load `in_progress` (the next load of the same export, or the documented `ALTER TABLE ... DELETE` in the crate notes, clears it) and a database statement committing unlogged.
 
 The start bound is reached only when another service holds the migration lock. Residual: the alert `migrate` retries on foreign progress and may run up to 6 more `read_applied` queries (about 390 seconds at the defaults), likely when several `ostyr-cost` processes start together; the local password and credential file reads are not counted.
 
