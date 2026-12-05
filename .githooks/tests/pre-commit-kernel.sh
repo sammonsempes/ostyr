@@ -15,6 +15,7 @@ cat >"$SCRATCH/bin/cargo" <<'S'
 #!/usr/bin/env bash
 echo "cargo $*" >>"$STUB_LOG"
 [ -z "${STUB_PLANT:-}" ] || mkdir -p .cargo
+[[ " $* " != *" --doc "* ]] || [ -z "${SCCACHE_POISON_AFTER_DOC:-}" ] || : >"$SCCACHE_POISONED"
 if [[ " $* " == *" clippy "* ]]; then
   previous=""
   clippy_dir=""
@@ -30,7 +31,23 @@ if [[ " $* " == *" clippy "* ]]; then
 fi
 [ -z "${STUB_FAIL:-}" ] || [[ " $* " != *" $STUB_FAIL "* ]]
 S
-chmod +x "$SCRATCH/bin/cargo"
+cat >"$SCRATCH/bin/sccache" <<'S'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--start-server" ]; then
+  echo "start tmpdir=${TMPDIR:-none}" >>"$SCCACHE_LOG"
+  : >"$SCCACHE_STARTED"
+fi
+if [ "${1:-}" = "rustc" ] && [ -e "${SCCACHE_POISONED:-/nonexistent}" ] && [ ! -e "$SCCACHE_STARTED" ]; then
+  echo "sccache: error: Failed to create temp dir /gone" >&2
+  exit 2
+fi
+exit 0
+S
+chmod +x "$SCRATCH/bin/cargo" "$SCRATCH/bin/sccache"
+export SCCACHE_LOG="$SCRATCH/sccache-log"
+export SCCACHE_STARTED="$SCRATCH/started"
+export SCCACHE_POISONED="$SCRATCH/poisoned"
+export SCCACHE_PROBE_PAUSE=0
 cat >"$SCRATCH/bin/gate" <<S
 #!/usr/bin/env bash
 if [ "\$1" = kernel-declared ]; then exec "$SCRATCH/gate-target/debug/coverage_gate" "\$@"; fi
@@ -479,6 +496,19 @@ if ! grep -qF "$R/.cargo exists" "$SCRATCH/out" || ! grep -qF "FAILED at step: k
   FAILS=$((FAILS + 1))
 fi
 rm -rf .cargo
+
+stage crates/ebpf-probes/ebpf/src/lib.rs
+declare_kernel
+echo y >plain.rs
+git add -A
+: >"$SCCACHE_LOG"
+rm -f "$SCCACHE_STARTED" "$SCCACHE_POISONED"
+run_hook GATE_SCOPE=full SCCACHE_POISON_AFTER_DOC=1
+if [ "$(cat "$SCCACHE_LOG")" != "start tmpdir=$HOME/.cache/sccache/tmp" ] || ! grep -qE '^cargo \+nightly fmt --check --manifest-path' "$STUB_LOG"; then
+  echo "FAIL: a server whose temp dir vanished before the kernel step must be restarted once under the stable TMPDIR"
+  cat "$SCCACHE_LOG" "$SCRATCH/out"
+  FAILS=$((FAILS + 1))
+fi
 
 if [ "$FAILS" -ne 0 ]; then
   echo "pre-commit-kernel: $FAILS failures"
