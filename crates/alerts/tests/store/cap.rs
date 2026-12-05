@@ -22,6 +22,12 @@ const WINDOW: u64 = 1_700_000_000_000_000;
 const CAP_MIGRATION_INDEX: usize = 6;
 
 
+const PLAN_MIGRATION_INDEX: usize = 7;
+
+
+const PIN_LINE: &str = "SET plan_cache_mode = force_generic_plan\n";
+
+
 const REFUSED: u64 = 7;
 
 
@@ -117,7 +123,7 @@ async fn the_rule_budget_refuses_bad_input_and_bad_answers() -> TestResult {
 #[test]
 fn the_cap_migration_holds_each_rust_constant_and_leaves_the_insert_alone() -> TestResult {
     check_embedded(&MIGRATIONS)?;
-    assert_eq!(MIGRATIONS.len(), CAP_MIGRATION_INDEX + 1);
+    assert_eq!(MIGRATIONS.len(), PLAN_MIGRATION_INDEX + 1);
     let sql = cap_migration()?;
     assert!(sql.contains(&format!("cap CONSTANT bigint := {MAX_NEW_ALERTS_PER_RULE_WINDOW};")));
     assert!(sql.contains(&format!("window_seconds CONSTANT bigint := {ALERT_CAP_WINDOW_SECONDS};")));
@@ -135,5 +141,25 @@ fn the_cap_migration_holds_each_rust_constant_and_leaves_the_insert_alone() -> T
     assert!(sql.contains("RETURN NULL;"));
     assert!(!sql.contains("ALTER TABLE") && !sql.contains("CREATE INDEX"));
     assert!(INSERT_SQL.contains("ON CONFLICT (tenant, id) DO NOTHING") && !INSERT_SQL.contains("alert_rule_budget"));
+    Ok(())
+}
+
+
+#[test]
+fn the_plan_migration_pins_the_lookup_plan_and_changes_nothing_else() -> TestResult {
+    check_embedded(&MIGRATIONS)?;
+    let pinned = MIGRATIONS.get(PLAN_MIGRATION_INDEX).ok_or("no plan migration")?;
+    assert_eq!(pinned.version, "008_alert_cap_generic_plan");
+    assert!(pinned.sql.starts_with("CREATE OR REPLACE FUNCTION alerts_cap_enforce()"));
+    assert_eq!(pinned.sql.matches(PIN_LINE).count(), 1);
+    assert!(!pinned.sql.contains("CREATE TRIGGER") && !pinned.sql.contains("CREATE TABLE"));
+    let function_start = cap_migration()?.find("CREATE FUNCTION alerts_cap_enforce()").ok_or("no function")?;
+    let function_end = cap_migration()?.find("CREATE TRIGGER alerts_cap").ok_or("no trigger")?;
+    let original = cap_migration()?.get(function_start..function_end).ok_or("bad cut")?.trim_end();
+    let restored = pinned
+        .sql
+        .replacen("CREATE OR REPLACE FUNCTION", "CREATE FUNCTION", 1)
+        .replacen(PIN_LINE, "", 1);
+    assert_eq!(restored.trim_end(), original);
     Ok(())
 }
