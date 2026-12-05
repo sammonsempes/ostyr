@@ -24,7 +24,7 @@ use agent_windows::serve::{
 use agent_windows::service::{
     bridge_step, computed_stop_budget, join_bridge, new_runtime, prepare, run_bridge, run_service_mode, service_exit_code, service_run,
     spawn_bridge_thread, stop_budget, stop_wait, BridgeEnd, BridgeJob, ServiceConfig, ADMIN_ORDER_SECONDS, FILE_WRITE_SECONDS, ISOLATE_WFP_SECONDS,
-    KILL_AND_REAP_SECONDS, MAX_STOP_PENDING_MILLIS, STOP_APPENDS,
+    KILL_AND_REAP_SECONDS, MAX_STOP_PENDING_MILLIS, RANGE_READ_SECONDS, STOP_APPENDS,
 };
 use agent_windows::types::{Runner, SharedGauge};
 use core_export::ecs::to_json;
@@ -326,7 +326,9 @@ fn the_stop_budget_is_recomputed_from_the_limits_it_covers() -> TestResult {
     let expected = Duration::from_secs(KILL_AND_REAP_SECONDS)
         + (lock_budget + Duration::from_secs(FILE_WRITE_SECONDS)) * STOP_APPENDS
         + Duration::from_secs(ADMIN_ORDER_SECONDS)
-        + Duration::from_secs(ISOLATE_WFP_SECONDS);
+        + Duration::from_secs(ISOLATE_WFP_SECONDS)
+        + Duration::from_secs(RANGE_READ_SECONDS);
+    assert_eq!(RANGE_READ_SECONDS, sys_windows::range_workers::PORT_RANGE_DEADLINE.as_secs());
     assert_eq!(computed_stop_budget(), expected);
     assert_eq!(stop_budget(), expected);
     assert_eq!(Duration::from_millis(MAX_STOP_PENDING_MILLIS), expected);

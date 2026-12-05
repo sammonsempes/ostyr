@@ -717,15 +717,15 @@ pub type SettingRow = (Option<u32>, Option<u32>);
 /// How many port range reads may be in flight at once: the live slots and their cap, shared by every clone.
 #[derive(Clone, Debug)]
 pub struct RangeWorkers {
-    pub slots: Arc<AtomicUsize>,
-    pub cap: usize,
+    pub(crate) slots: Arc<AtomicUsize>,
+    pub(crate) cap: usize,
 }
 
 
 /// One claimed slot of a `RangeWorkers`; dropping it, which a late worker does only when it ends, frees the slot.
 #[derive(Debug)]
 pub struct WorkerClaim {
-    pub slots: Arc<AtomicUsize>,
+    pub(crate) slots: Arc<AtomicUsize>,
 }
 
 

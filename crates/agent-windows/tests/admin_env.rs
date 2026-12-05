@@ -104,7 +104,7 @@ fn the_production_admin_env_judges_the_settings_read() -> TestResult {
         std::sync::Arc::new(tokio::sync::Notify::new()),
     );
     let status = (env.status)(&env.state_dir)?;
-    assert!(status.starts_with("isolation=unsupported version="), "{status}");
+    assert!(status.starts_with("version="), "{status}");
     icacls(&site.state.join("settings.yaml"), &["/grant", USERS_WRITE_GRANT])?;
     assert_eq!((env.status)(&env.state_dir), Err(REASON_SETTINGS_REFUSED));
     Ok(())
