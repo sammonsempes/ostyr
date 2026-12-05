@@ -47,7 +47,11 @@ signal-hook = "0.4.6"
 prost-build = "0.14"
 protox = "0.9"
 
+[features]
+unjudged-files = ["agent-command/unjudged-files"]
+
 [dev-dependencies]
+agent-channel = { path = ".", features = ["unjudged-files"] }
 ed25519-dalek = "3"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

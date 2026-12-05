@@ -139,6 +139,7 @@ pub fn check_device_chain(
 
 
 /// The readers that check the Unix mode of the key and read the files by path.
+#[cfg(any(unix, feature = "unjudged-files"))]
 pub fn plain_readers() -> FileReaders {
     FileReaders {
         key: read_private_key,
@@ -216,6 +217,7 @@ pub fn platform_readers() -> FileReaders {
 
 
 /// TLS 1.3 only, server certificate verified against the platform CA and the server name, client certificate presented.
+#[cfg(any(unix, feature = "unjudged-files"))]
 pub fn client_config(paths: &ClientTlsPaths) -> Result<SharedClientConfig, ChannelError> {
     client_config_with(paths, &plain_readers())
 }

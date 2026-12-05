@@ -47,6 +47,14 @@ jobs:
         shell: bash
         timeout-minutes: 15
         run: cargo clippy --locked --all-targets -p sys-windows -- -D warnings
+      - name: Build and lint agent-windows alone, without the unjudged readers
+        shell: bash
+        timeout-minutes: 30
+        run: |
+          cargo check --locked -p agent-windows --lib --bins
+          cargo clippy --locked --all-targets -p agent-windows -- -D warnings
+          cargo clippy --locked -p agent-channel --lib -- -D warnings
+          cargo clippy --locked -p agent-command --lib -- -D warnings
       - name: Run the tests of agent-channel
         shell: bash
         timeout-minutes: 15

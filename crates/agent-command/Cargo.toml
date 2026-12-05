@@ -23,7 +23,11 @@ visible-text = { version = "0.0.0", path = "../visible-text" }
 [target.'cfg(windows)'.dependencies]
 sys-windows = { path = "../sys-windows" }
 
+[features]
+unjudged-files = []
+
 [dev-dependencies]
+agent-command = { path = ".", features = ["unjudged-files"] }
 tempfile = "3"
 proptest = "1"
 unicode-general-category = "1"

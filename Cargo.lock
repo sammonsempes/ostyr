@@ -95,6 +95,7 @@ dependencies = [
 name = "agent-channel"
 version = "0.0.0"
 dependencies = [
+ "agent-channel",
  "agent-command",
  "arc-swap",
  "axum",
@@ -139,6 +140,7 @@ dependencies = [
 name = "agent-command"
 version = "0.0.0"
 dependencies = [
+ "agent-command",
  "atomicwrites",
  "core-audit",
  "core-config",
