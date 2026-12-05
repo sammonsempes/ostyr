@@ -6,7 +6,7 @@ use crate::quarantine::{
 use crate::types::FileId;
 use agent_command::action::{validate_quarantine, validate_restore};
 use core_audit::model::{NewEntry, Outcome};
-use rustix::fs::{fstat, openat, FileType, Mode, OFlags, Stat};
+use rustix::fs::{fremovexattr, fstat, linkat, openat, AtFlags, FileType, Mode, OFlags, Stat};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use std::fs::{File, Permissions};
@@ -52,6 +52,18 @@ pub const WORD_PARENT_CHANGED: &str = "parent_changed";
 
 
 pub const WORD_RESTORE_WRITE: &str = "restore_write_failed";
+
+
+pub const WORD_MODE_NOT_KEPT: &str = "restore_mode_not_kept";
+
+
+pub const WORD_SETID_UNSUPPORTED: &str = "setid_unsupported_filesystem";
+
+
+pub const ACL_ACCESS_XATTR: &str = "system.posix_acl_access";
+
+
+pub const SET_ID_BITS: u32 = 0o6_000;
 
 
 pub const WORD_ENTRY_KEPT: &str = "restored_entry_not_removed";
@@ -246,12 +258,49 @@ pub fn ensure_parent_unchanged(parent: &OwnedFd, meta: &Meta) -> Result<(), Faul
 }
 
 
-/// Write, sync, `fchown`, then `fchmod` last (a chown clears the setuid bits), then sync the parent.
-pub fn write_back(env: &QuarantineEnv, parent: &OwnedFd, file: &File, bytes: &[u8], meta: &Meta) -> io::Result<()> {
-    (env.write)(file, bytes)?;
+pub fn write_fault(errno: Errno) -> Fault {
+    Fault {
+        errno: Some(errno.raw_os_error()),
+        ..fault(WORD_RESTORE_WRITE)
+    }
+}
+
+
+/// A write failure keeps its errno when the error has one.
+pub fn io_fault(error: &io::Error) -> Fault {
+    error
+        .raw_os_error()
+        .map_or_else(|| fault(WORD_RESTORE_WRITE), |code| write_fault(Errno::from_raw_os_error(code)))
+}
+
+
+/// An answer that means there is no access ACL to remove: none set (`ENODATA`, older kernels) or a filesystem without ACLs.
+pub fn acl_absent(errno: Errno) -> bool {
+    errno == Errno::NODATA || errno == Errno::OPNOTSUPP
+}
+
+
+/// Removes the access ACL a default ACL of the parent gave the new file; an absent ACL or a filesystem without ACLs is fine.
+pub fn strip_acl(file: &File) -> io::Result<()> {
+    fremovexattr(file, ACL_ACCESS_XATTR).or_else(|errno| if acl_absent(errno) { Ok(()) } else { Err(errno) })?;
+    Ok(())
+}
+
+
+/// Strip the ACL, `fchown`, then `fchmod` last (a chown clears the set-id bits).
+pub fn finish_file(file: &File, meta: &Meta) -> io::Result<()> {
+    strip_acl(file)?;
     fchown(file, Some(meta.uid), Some(meta.gid))?;
-    file.set_permissions(Permissions::from_mode(meta.mode & PERMISSION_MASK))?;
-    (env.sync_dir)(parent)
+    file.set_permissions(Permissions::from_mode(meta.mode & PERMISSION_MASK))
+}
+
+
+/// The unnamed file as it will be linked: the recorded mode, owner and group, no name yet; returns its identity.
+pub fn verify_kept(file: &File, meta: &Meta) -> Result<FileId, Fault> {
+    let found = fstat(file)?;
+    let kept =
+        found.st_mode & PERMISSION_MASK == meta.mode & PERMISSION_MASK && found.st_uid == meta.uid && found.st_gid == meta.gid && found.st_nlink == 0;
+    kept.then(|| identity_of(&found)).ok_or_else(|| fault(WORD_MODE_NOT_KEPT))
 }
 
 
@@ -261,9 +310,11 @@ pub fn log_discard(failed: &Fault) {
 }
 
 
-/// Creates the file `O_EXCL` without following, writes it, and removes it again (after an identity check) when anything fails.
-pub fn create_back(env: &QuarantineEnv, parent: &OwnedFd, leaf: &str, bytes: &[u8], meta: &Meta) -> Result<(), Fault> {
-    (env.step)(Step::BeforeCreate, parent, leaf);
+/// The fallback for a filesystem without unnamed files: a record with a set-id bit is refused, any other is created by name.
+pub fn named_back(env: &QuarantineEnv, parent: &OwnedFd, leaf: &str, bytes: &[u8], meta: &Meta) -> Result<(), Fault> {
+    if meta.mode & SET_ID_BITS != 0 {
+        Err(fault(WORD_SETID_UNSUPPORTED))?;
+    }
     let created = File::from(
         openat(
             parent,
@@ -275,16 +326,52 @@ pub fn create_back(env: &QuarantineEnv, parent: &OwnedFd, leaf: &str, bytes: &[u
             if errno == Errno::EXIST {
                 fault(WORD_TARGET_EXISTS)
             } else {
-                errno.into()
+                write_fault(errno)
             }
         })?,
     );
     let id = identity_of(&fstat(&created)?);
     (env.step)(Step::AfterCreate, parent, leaf);
-    write_back(env, parent, &created, bytes, meta).map_err(|_| {
+    (env.write)(&created, bytes)
+        .and_then(|()| finish_file(&created, meta))
+        .and_then(|()| (env.sync_dir)(parent))
+        .map_err(|error| {
+            discard(parent, leaf, id).inspect_err(log_discard).ok();
+            io_fault(&error)
+        })
+}
+
+
+/// Builds the unnamed file complete (bytes, no ACL, owner, mode), checks it, and only then gives it its name.
+pub fn link_back(env: &QuarantineEnv, parent: &OwnedFd, leaf: &str, file: &File, bytes: &[u8], meta: &Meta) -> Result<(), Fault> {
+    (env.write)(file, bytes)
+        .and_then(|()| finish_file(file, meta))
+        .map_err(|error| io_fault(&error))?;
+    let id = verify_kept(file, meta)?;
+    (env.step)(Step::BeforeLink, parent, leaf);
+    linkat(file, "", parent, leaf, AtFlags::EMPTY_PATH).map_err(|errno| {
+        if errno == Errno::EXIST {
+            fault(WORD_TARGET_EXISTS)
+        } else {
+            write_fault(errno)
+        }
+    })?;
+    (env.step)(Step::AfterCreate, parent, leaf);
+    (env.sync_dir)(parent).map_err(|error| {
         discard(parent, leaf, id).inspect_err(log_discard).ok();
-        fault(WORD_RESTORE_WRITE)
+        io_fault(&error)
     })
+}
+
+
+/// Restores the file without a window where another user can reach it half made; falls back to a named create only where unnamed files are not supported.
+pub fn create_back(env: &QuarantineEnv, parent: &OwnedFd, leaf: &str, bytes: &[u8], meta: &Meta) -> Result<(), Fault> {
+    (env.step)(Step::BeforeCreate, parent, leaf);
+    match (env.unnamed)(parent) {
+        Ok(unnamed) => link_back(env, parent, leaf, &File::from(unnamed), bytes, meta),
+        Err(errno) if errno == Errno::OPNOTSUPP || errno == Errno::ISDIR => named_back(env, parent, leaf, bytes, meta),
+        Err(errno) => Err(write_fault(errno)),
+    }
 }
 
 

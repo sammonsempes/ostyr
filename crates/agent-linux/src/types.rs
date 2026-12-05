@@ -234,6 +234,11 @@ pub type QuarantineWriteFn = fn(&std::fs::File, &[u8]) -> std::io::Result<()>;
 pub type SyncDirFn = fn(&OwnedFd) -> std::io::Result<()>;
 
 
+/// Opens an unnamed writable file in the directory (`O_TMPFILE`); a test double injects any errno.
+#[cfg(target_os = "linux")]
+pub type UnnamedFn = fn(&OwnedFd) -> rustix::io::Result<OwnedFd>;
+
+
 /// Runs around the rename of the original, given the parent directory and the name; a test double swaps or links the file there.
 #[cfg(target_os = "linux")]
 pub type QuarantineStepFn = fn(crate::quarantine::Step, &OwnedFd, &str);
