@@ -5,7 +5,7 @@ use crate::agent_log::{log_lost_line, log_paths, unreported};
 use crate::cursor::{cursor_path, cursor_temporary_path};
 use crate::dispatch::{admin_execute_fn, admin_queue, run_admin_worker, AdminEnv, AdminKind, COMMAND_MODULE, MAX_ORDER_POLLS, STATUS_FN};
 use crate::error::RunError;
-use crate::isolation::{IsolationEnv, ISOLATE_FN, ISOLATION_STATUS_FN};
+use crate::isolation::{IsolationEnv, ISOLATE_FN, ISOLATION_READ_SECONDS, LISTING_FN, MAX_RANGE_WORKERS, MAX_STATUS_READS, RANGE_FN};
 use crate::model::{
     PollEnv, RunEnd, RunRequest, KNOWN_CHANNELS, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, QUERY_DEADLINE_SECONDS, WEVTUTIL_PATH,
 };
@@ -13,7 +13,7 @@ use crate::round::{reload_once_per_refusal, run_round, RoundState, WingetHooks};
 use crate::session::{boxed_cycles, race, sleep_pause, then_stop, Ended, SessionConfig};
 use crate::settings::{audit_file_of, check_entries, observed_load_with, open_settings_from, settings_path, validate_settings, EntryCheck};
 use crate::settings::{OpenError, Settings, SettingsError, DEFAULT_MAX_SPOOL_BYTES};
-use crate::types::{InterruptWait, IsolateFn, IsolationStatusFn, Pace, RunFn, SharedGauge, SharedObserved};
+use crate::types::{InterruptWait, IsolateWithFn, ListingFn, Pace, RangeReadFn, RunFn, SharedGauge, SharedObserved};
 use crate::winget_find::locate_winget;
 use crate::winget_round::current_run_id;
 use agent_channel::agent_app::AgentFile;
@@ -38,9 +38,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
+use sys_windows::range_workers::range_workers;
 use sys_windows::types::{DirAclError, ServiceError};
 use thiserror::Error;
-use tokio::sync::Notify;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::{JoinError, JoinHandle};
 use tracing::{info, warn};
 
@@ -588,9 +589,14 @@ pub fn admin_env(started: &Started, state_dir: &Path, judge: EntriesJudge, resta
             channel,
             judge,
             isolate: ISOLATE_FN,
-            status: ISOLATION_STATUS_FN,
+            listing: LISTING_FN,
+            range: RANGE_FN,
+            workers: range_workers(MAX_RANGE_WORKERS),
+            reads: range_workers(MAX_STATUS_READS),
+            read_timeout: Duration::from_secs(ISOLATION_READ_SECONDS),
         },
         restart,
+        last_isolate: Mutex::new(None),
     }
 }
 
@@ -603,18 +609,18 @@ pub async fn start_with(
     parts: (RunFn, Pace, EntriesJudge),
     wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig),
 ) -> Result<(), ServeError> {
-    start_with_isolation(state_dir, spool, max_rounds, parts, wiring, (ISOLATE_FN, ISOLATION_STATUS_FN)).await
+    start_with_isolation(state_dir, spool, max_rounds, parts, wiring, (ISOLATE_FN, LISTING_FN, RANGE_FN)).await
 }
 
 
-/// `start_with` with the isolate and status calls given: production passes `ISOLATE_FN` and `ISOLATION_STATUS_FN`, a test passes fakes.
+/// `start_with` with the isolate and status calls given: production passes `ISOLATE_FN`, `LISTING_FN` and `RANGE_FN`, a test passes fakes.
 pub async fn start_with_isolation(
     state_dir: &Path,
     spool: &Path,
     max_rounds: u64,
     parts: (RunFn, Pace, EntriesJudge),
     wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig),
-    calls: (IsolateFn, IsolationStatusFn),
+    calls: (IsolateWithFn, ListingFn, RangeReadFn),
 ) -> Result<(), ServeError> {
     let (run_fn, pace, judge) = parts;
     let (interrupt, hooks, lost, session) = wiring;
@@ -638,7 +644,8 @@ pub async fn start_with_isolation(
     let restart = Arc::new(Notify::new());
     let mut env = admin_env(&started, state_dir, judge, Arc::clone(&restart));
     env.isolation.isolate = calls.0;
-    env.isolation.status = calls.1;
+    env.isolation.listing = calls.1;
+    env.isolation.range = calls.2;
     let admin = run_admin_worker(orders, &env, &stopping, MAX_ORDER_POLLS);
     let sessions = async {
         let ping = admin_execute_fn(queue.clone(), AdminKind::Ping);

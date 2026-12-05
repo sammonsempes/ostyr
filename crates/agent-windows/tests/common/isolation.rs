@@ -4,14 +4,60 @@ use agent_channel::spool_dirs::accept_any_entries;
 use agent_windows::isolation::IsolationEnv;
 use core_config::parse::parse_document;
 use std::path::Path;
-use sys_windows::isolation_types::{IsolationError, IsolationPlan, IsolationStatus, Verdict};
+use std::sync::LazyLock;
+use std::time::Duration;
+use sys_windows::isolation_types::{IsolationError, IsolationPlan, IsolationStatus, ListedStatus, PortRange, PortRanges, RangeCheck, Verdict};
+use sys_windows::range_workers::range_workers;
+use sys_windows::types::RangeWorkers;
+
+
+static LOGGING: LazyLock<bool> = LazyLock::new(|| {
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(std::io::sink)
+            .finish(),
+    )
+    .is_ok()
+});
 
 
 pub const LISTED_SERVER: &str = "192.0.2.1:8443";
 
 
-pub fn applied(_plan: &IsolationPlan) -> Result<(), IsolationError> {
-    Ok(())
+pub const RANGE_LOW: u16 = 40_000;
+
+
+pub const RANGE_HIGH: u16 = 45_000;
+
+
+pub const WORKER_CAP: usize = 2;
+
+
+pub const READ_SECONDS: u64 = 30;
+
+
+/// The machine range the fake read returns: the apply and its read-back must both be handed exactly this one.
+pub fn machine_ranges() -> PortRanges {
+    let range = PortRange {
+        low: RANGE_LOW,
+        high: RANGE_HIGH,
+    };
+    PortRanges { v4: range, v6: range }
+}
+
+
+pub fn ranged(_workers: &RangeWorkers) -> Result<PortRanges, IsolationError> {
+    Ok(machine_ranges())
+}
+
+
+pub fn applied(_plan: &IsolationPlan, ranges: &PortRanges) -> Result<(), IsolationError> {
+    if *ranges == machine_ranges() {
+        Ok(())
+    } else {
+        Err(IsolationError::EmptyPlan)
+    }
 }
 
 
@@ -20,6 +66,17 @@ pub fn isolated(_plan: &IsolationPlan) -> Result<IsolationStatus, IsolationError
         verdict: Verdict::Isolated,
         findings: Vec::new(),
     })
+}
+
+
+/// A listing that is isolated and checked only when handed the machine range, unverified without one.
+pub fn listed_isolated(plan: &IsolationPlan, ranges: Option<&PortRanges>) -> Result<ListedStatus, IsolationError> {
+    let range = match ranges {
+        Some(given) if *given == machine_ranges() => Ok(RangeCheck::Checked),
+        Some(_) => Err(IsolationError::EmptyPlan),
+        None => Ok(RangeCheck::Unverified),
+    }?;
+    isolated(plan).map(|status| ListedStatus { status, range })
 }
 
 
@@ -42,6 +99,7 @@ pub fn agent_with(state: &Path, server: &str) -> Result<AgentFile, Box<dyn std::
 
 /// An isolation environment on a listed server, both WFP calls succeeding and every entry judged good.
 pub fn isolation_env(state: &Path) -> Result<IsolationEnv, Box<dyn std::error::Error>> {
+    LOGGING.then_some(()).ok_or("the global subscriber was taken")?;
     let agent = agent_with(state, LISTED_SERVER)?;
     let channel = endpoint_addresses(&agent)?;
     Ok(IsolationEnv {
@@ -49,6 +107,10 @@ pub fn isolation_env(state: &Path) -> Result<IsolationEnv, Box<dyn std::error::E
         channel,
         judge: accept_any_entries,
         isolate: applied,
-        status: isolated,
+        listing: listed_isolated,
+        range: ranged,
+        workers: range_workers(WORKER_CAP),
+        reads: range_workers(WORKER_CAP),
+        read_timeout: Duration::from_secs(READ_SECONDS),
     })
 }

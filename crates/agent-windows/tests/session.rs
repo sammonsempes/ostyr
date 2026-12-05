@@ -22,7 +22,7 @@ use agent_windows::serve::{start, start_site, start_with_isolation, ServeError, 
 use agent_windows::session::{
     boxed_cycles, note_failure, race, run_cycles, settle_run, sleep_pause, then_stop, Ended, SessionConfig, MAX_FAILURE_CHARS,
 };
-use agent_windows::types::{InterruptWait, IsolateFn, IsolationStatusFn};
+use agent_windows::types::{InterruptWait, IsolateWithFn, ListingFn, RangeReadFn};
 use serde_json::json;
 use session::{idle_session, never_pause, MANY_CYCLES};
 use session_support::Boxed;
@@ -32,12 +32,19 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use sys_windows::isolation_types::{IsolationError, IsolationPlan, IsolationStatus, Verdict};
+use sys_windows::isolation_types::{IsolationError, IsolationPlan, IsolationStatus, ListedStatus, PortRange, PortRanges, RangeCheck, Verdict};
+use sys_windows::types::RangeWorkers;
 use tempfile::tempdir;
 use types::TestResult;
 
 
 const OWNER_ONLY: u32 = 0o700;
+
+
+const FAKE_LOW: u16 = 40_000;
+
+
+const FAKE_HIGH: u16 = 45_000;
 
 
 const GOOD: &str = "audit_file: audit-log\n";
@@ -320,15 +327,32 @@ fn parked_zero(_seconds: u64) -> Duration {
 }
 
 
-fn applied_fake(_plan: &IsolationPlan) -> Result<(), IsolationError> {
+fn applied_fake(_plan: &IsolationPlan, _ranges: &PortRanges) -> Result<(), IsolationError> {
     Ok(())
 }
 
 
-fn active_fake(_plan: &IsolationPlan) -> Result<IsolationStatus, IsolationError> {
-    Ok(IsolationStatus {
-        verdict: Verdict::Isolated,
-        findings: Vec::new(),
+fn active_fake(_plan: &IsolationPlan, _ranges: Option<&PortRanges>) -> Result<ListedStatus, IsolationError> {
+    Ok(ListedStatus {
+        status: IsolationStatus {
+            verdict: Verdict::Isolated,
+            findings: Vec::new(),
+        },
+        range: RangeCheck::Checked,
+    })
+}
+
+
+fn range_fake(_workers: &RangeWorkers) -> Result<PortRanges, IsolationError> {
+    Ok(PortRanges {
+        v4: PortRange {
+            low: FAKE_LOW,
+            high: FAKE_HIGH,
+        },
+        v6: PortRange {
+            low: FAKE_LOW,
+            high: FAKE_HIGH,
+        },
     })
 }
 
@@ -366,7 +390,7 @@ fn isolate_then_wait_for_restart<'a>(
 }
 
 
-fn run_isolation(made: &Site, config: SessionConfig, calls: (IsolateFn, IsolationStatusFn)) -> TestResult {
+fn run_isolation(made: &Site, config: SessionConfig, calls: (IsolateWithFn, ListingFn, RangeReadFn)) -> TestResult {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     fs::write(made.state.join("command.state"), "")?;
     let agent_path = made.state.join("agent.yaml");
@@ -395,5 +419,5 @@ fn run_isolation(made: &Site, config: SessionConfig, calls: (IsolateFn, Isolatio
 fn start_with_wires_the_given_isolate_calls_and_the_restart_notify_to_the_session() -> TestResult {
     let root = tempdir()?;
     let made = site(root.path())?;
-    run_isolation(&made, config_with(isolate_then_wait_for_restart), (applied_fake, active_fake))
+    run_isolation(&made, config_with(isolate_then_wait_for_restart), (applied_fake, active_fake, range_fake))
 }
