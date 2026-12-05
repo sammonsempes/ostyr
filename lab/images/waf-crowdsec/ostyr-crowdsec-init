@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Runs as root before crowdsec starts (ExecStartPre=+): creates the local machine credentials and the Caddy bouncer key at first boot, never in the image.
+# The bouncer key goes straight into /etc/caddy/crowdsec.env (root, 0600) and is never printed or logged.
+set -euo pipefail
+
+readonly CREDENTIALS=/etc/crowdsec/local_api_credentials.yaml
+readonly KEY_ENV=/etc/caddy/crowdsec.env
+readonly BOUNCER_NAME=caddy
+
+umask 077
+if [[ ! -s "$CREDENTIALS" ]]; then
+    /usr/bin/cscli machines add --auto --force --error
+fi
+if [[ ! -s "$KEY_ENV" ]]; then
+    /usr/bin/cscli bouncers delete "$BOUNCER_NAME" >/dev/null 2>&1 || echo "no previous bouncer $BOUNCER_NAME to delete"
+    key="$(/usr/bin/cscli bouncers add "$BOUNCER_NAME" -o raw)"
+    install -m 600 -o root -g root /dev/null "$KEY_ENV"
+    printf 'CROWDSEC_API_KEY=%s\n' "$key" >"$KEY_ENV"
+fi
+chmod 600 "$CREDENTIALS" "$KEY_ENV"
+echo "crowdsec credentials and bouncer key present"

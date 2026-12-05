@@ -1,0 +1,31 @@
+[Unit]
+Description=Caddy with the CrowdSec bouncer and AppSec modules
+After=network-online.target crowdsec.service
+Wants=network-online.target crowdsec.service
+ConditionPathExists=/etc/caddy/caddy.json
+
+[Service]
+User=caddy
+Group=caddy
+EnvironmentFile=/etc/caddy/crowdsec.env
+ExecStart=/usr/bin/caddy run --config /etc/caddy/caddy.json
+ExecReload=/usr/bin/caddy reload --config /etc/caddy/caddy.json
+Restart=on-failure
+RestartSec=2s
+UMask=0027
+StateDirectory=caddy
+LogsDirectory=caddy
+LogsDirectoryMode=0750
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target
