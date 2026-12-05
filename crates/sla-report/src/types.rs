@@ -1,4 +1,5 @@
-use crate::model::{Period, SlaFigure};
+use crate::error::StoreError;
+use crate::model::{NewReport, Period, SlaFigure, StoreOutcome};
 
 
 pub type FiguresError = Box<dyn std::error::Error + Send + Sync>;
@@ -34,3 +35,11 @@ pub type EarlyStream = core_config::signal::EarlySignals;
 
 #[cfg(not(unix))]
 pub type EarlyStream = crate::serve::NoSignals;
+
+
+/// One statement of the store: its text and its text parameters (after the tenant), every column read as text.
+pub type ExecFn<'a> = dyn Fn(&'static str, Vec<String>) -> Result<Vec<Vec<String>>, StoreError> + 'a;
+
+
+/// Stores one finished report for the service tenant.
+pub type StoreFn<'a> = dyn Fn(&NewReport) -> Result<StoreOutcome, StoreError> + 'a;

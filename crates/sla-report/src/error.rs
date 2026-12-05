@@ -90,6 +90,26 @@ pub enum ScheduleError {
 }
 
 
+/// No variant holds database text, a parameter or a driver error: `Database` keeps a checked SQLSTATE code only.
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum StoreError {
+    #[error("the report body of {bytes} bytes is over the limit of {max} bytes")]
+    TooLarge { bytes: usize, max: usize },
+    #[error("the report is not of the store's tenant")]
+    TenantMismatch,
+    #[error("the store was stopped before the call")]
+    Stopped,
+    #[error("the store did not answer in time")]
+    Deadline,
+    #[error("the database refused the statement with SQLSTATE {code}")]
+    Database { code: String },
+    #[error("the database could not be used")]
+    Unavailable,
+    #[error("the database answered a row the store cannot read")]
+    BadRow,
+}
+
+
 #[derive(Debug, Error)]
 pub enum RunError {
     #[error("invalid report id")]
@@ -106,6 +126,8 @@ pub enum RunError {
     Export(#[from] ExportError),
     #[error("cannot write the report file")]
     Io(#[from] std::io::Error),
+    #[error("cannot store the report")]
+    Store(#[from] StoreError),
 }
 
 

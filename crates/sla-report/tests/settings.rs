@@ -11,6 +11,7 @@ use sla_report::settings::{
     load_settings, open_reports, open_service_settings_from, reload_context, reports_error, reports_loader, reports_state, settings_state,
     start_only_changed, validate_settings, ServiceSettings, MODULE,
 };
+use sla_report::store::{DEFAULT_MAX_REPORTS, MAX_REPORTS_LIMIT};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,7 +32,7 @@ fn rooted(unix_path: &str) -> PathBuf {
 const ROUND: u64 = 60;
 
 
-const FIELD_COUNT: usize = 8;
+const FIELD_COUNT: usize = 10;
 
 
 const GAP: i64 = 120;
@@ -52,6 +53,9 @@ const GAP_TOO_LONG: i64 = 86_401;
 const REPORTS: &str = "reports:\n  - id: weekly-web\n    tenant: acme\n    title: Weekly\n    services: [web]\n    cadence: weekly\n    utc_offset_minutes: 0\n    objective_ppm: 999000\n    formats: [csv]\n";
 
 
+const MAX_REPORTS: u64 = 50;
+
+
 fn settings() -> ServiceSettings {
     ServiceSettings {
         fetch_settings: rooted("/etc/sla/fetch.yaml"),
@@ -59,24 +63,28 @@ fn settings() -> ServiceSettings {
         output_dir: rooted("/var/sla/out"),
         state_file: rooted("/var/sla/state.yaml"),
         audit_file: rooted("/var/sla/audit.log"),
+        pg_settings: rooted("/etc/sla/pg.yaml"),
         tenant: "acme".to_owned(),
         round_seconds: ROUND,
         max_gap_seconds: GAP,
+        max_reports: MAX_REPORTS,
     }
 }
 
 
 fn text_of(settings: &ServiceSettings) -> String {
     format!(
-        "fetch_settings: {}\nreports_file: {}\noutput_dir: {}\nstate_file: {}\naudit_file: {}\ntenant: {}\nround_seconds: {}\nmax_gap_seconds: {}\n",
+        "fetch_settings: {}\nreports_file: {}\noutput_dir: {}\nstate_file: {}\naudit_file: {}\npg_settings: {}\ntenant: {}\nround_seconds: {}\nmax_gap_seconds: {}\nmax_reports: {}\n",
         settings.fetch_settings.display(),
         settings.reports_file.display(),
         settings.output_dir.display(),
         settings.state_file.display(),
         settings.audit_file.display(),
+        settings.pg_settings.display(),
         settings.tenant,
         settings.round_seconds,
-        settings.max_gap_seconds
+        settings.max_gap_seconds,
+        settings.max_reports
     )
 }
 
@@ -87,6 +95,17 @@ fn a_valid_file_loads() -> TestResult {
     let file = directory.path().join("service.yaml");
     fs::write(&file, text_of(&settings()))?;
     assert_eq!(load_settings(&file)?, settings());
+    Ok(())
+}
+
+
+#[test]
+fn max_reports_defaults_to_the_store_default() -> TestResult {
+    let directory = tempdir()?;
+    let file = directory.path().join("service.yaml");
+    let text = text_of(&settings()).replace(&format!("max_reports: {MAX_REPORTS}\n"), "");
+    fs::write(&file, text)?;
+    assert_eq!(load_settings(&file)?.max_reports, DEFAULT_MAX_REPORTS);
     Ok(())
 }
 
@@ -123,8 +142,16 @@ fn every_bound_is_checked() -> TestResult {
         max_gap_seconds: GAP_TOO_LONG,
         ..settings()
     };
+    let no_reports = ServiceSettings {
+        max_reports: 0,
+        ..settings()
+    };
+    let many_reports = ServiceSettings {
+        max_reports: MAX_REPORTS_LIMIT + 1,
+        ..settings()
+    };
     assert!(validate_settings(&settings()).is_ok());
-    [short, long, no_gap, negative_gap, long_gap]
+    [short, long, no_gap, negative_gap, long_gap, no_reports, many_reports]
         .iter()
         .for_each(|bad| assert!(validate_settings(bad).is_err()));
     Ok(())
@@ -148,7 +175,11 @@ fn every_path_must_be_absolute() -> TestResult {
             ..settings()
         },
         ServiceSettings {
-            audit_file: relative,
+            audit_file: relative.clone(),
+            ..settings()
+        },
+        ServiceSettings {
+            pg_settings: relative,
             ..settings()
         },
     ];
@@ -166,6 +197,7 @@ fn only_the_live_values_may_change() -> TestResult {
         fetch_settings: rooted("/etc/sla/other.yaml"),
         round_seconds: OTHER_ROUND,
         max_gap_seconds: GAP + 1,
+        max_reports: MAX_REPORTS + 1,
         ..settings()
     };
     assert!(!start_only_changed(&settings(), &live));
@@ -187,6 +219,10 @@ fn only_the_live_values_may_change() -> TestResult {
             ..settings()
         },
         ServiceSettings {
+            pg_settings: rooted("/other"),
+            ..settings()
+        },
+        ServiceSettings {
             tenant: "other".to_owned(),
             ..settings()
         },
@@ -203,6 +239,8 @@ fn the_state_lists_every_field() -> TestResult {
     assert_eq!(state.get("tenant").map(String::as_str), Some("acme"));
     assert_eq!(state.get("round_seconds").map(String::as_str), Some("60"));
     assert_eq!(state.get("max_gap_seconds").map(String::as_str), Some("120"));
+    assert_eq!(state.get("max_reports").map(String::as_str), Some("50"));
+    assert_eq!(state.get("pg_settings").map(String::as_str), Some("/etc/sla/pg.yaml"));
     Ok(())
 }
 

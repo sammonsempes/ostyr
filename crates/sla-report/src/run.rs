@@ -1,14 +1,19 @@
 use crate::error::{FigureError, RunError, ScheduleError, SlaError};
 use crate::export::{to_csv, to_json};
-use crate::model::{DefinitionRun, Period, Progress, Report, ReportDefinition, ReportFormat, ReportLimits, RunSummary, ServiceInput, WriteOutcome};
+use crate::model::{
+    DefinitionRun, NewReport, Period, Progress, Report, ReportDefinition, ReportFormat, ReportLimits, RunSummary, ServiceInput, StoreOutcome,
+    WriteOutcome,
+};
 use crate::report::build_report;
 use crate::schedule::{due_periods, format_rfc3339, id_ok, MAX_DUE_PERIODS};
-use crate::types::{FiguresError, FiguresFn};
+use crate::store::store_category;
+use crate::types::{FiguresError, FiguresFn, StoreFn};
 use metric_alerts::fetch::FetchError;
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
+use tracing::warn;
 
 
 pub fn period_stamp(start: i64) -> Result<String, ScheduleError> {
@@ -91,6 +96,9 @@ pub fn add_progress(left: Progress, right: Progress) -> Progress {
         written: left.written + right.written,
         already_written: left.already_written + right.already_written,
         failed: left.failed + right.failed,
+        stored: left.stored + right.stored,
+        already_stored: left.already_stored + right.already_stored,
+        evicted: left.evicted + right.evicted,
     }
 }
 
@@ -134,15 +142,77 @@ pub fn write_period(definition: &ReportDefinition, period: &Period, report: &Rep
 }
 
 
+/// The row the store takes: the id is the file-name stem and the body is the `to_json` output.
+pub fn new_report(definition: &ReportDefinition, period: &Period, report: &Report) -> Result<NewReport, RunError> {
+    let mut bytes = Vec::new();
+    to_json(report, &mut bytes)?;
+    Ok(NewReport {
+        tenant: report.tenant.clone(),
+        report_id: format!("{}_{}", definition.id, period_stamp(period.start)?),
+        definition_id: definition.id.clone(),
+        start: period.start,
+        end: period.end,
+        body: String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+
+
+pub fn count_stored(progress: Progress, outcome: StoreOutcome, definition_id: &str) -> Progress {
+    match outcome {
+        StoreOutcome::Stored { evicted } => {
+            if evicted > 0 {
+                warn!(definition_id, evicted, "sla report store: evicted oldest");
+            }
+            Progress {
+                stored: progress.stored + 1,
+                evicted: progress.evicted + evicted,
+                ..progress
+            }
+        }
+        StoreOutcome::AlreadyStored { conflict } => {
+            if conflict {
+                let category = "report_id_conflict";
+                warn!(definition_id, category, "sla report store: id kept");
+            }
+            Progress {
+                already_stored: progress.already_stored + 1,
+                ..progress
+            }
+        }
+    }
+}
+
+
+/// The store step after the files: a failure stops the definition like a file failure, so `last_done` never moves past an unstored period.
+pub fn store_period(
+    progress: Progress,
+    store: Option<&StoreFn>,
+    definition: &ReportDefinition,
+    period: &Period,
+    report: &Report,
+) -> (Progress, Option<RunError>) {
+    match store {
+        None => (progress, None),
+        Some(put) => match new_report(definition, period, report).and_then(|row| put(&row).map_err(RunError::Store)) {
+            Ok(outcome) => (count_stored(progress, outcome, &definition.id), None),
+            Err(error) => (progress, Some(error)),
+        },
+    }
+}
+
+
 pub fn run_period(
     definition: &ReportDefinition,
     period: &Period,
     figures: &FiguresFn,
-    out_dir: &Path,
+    (out_dir, store): (&Path, Option<&StoreFn>),
     limits: &ReportLimits,
 ) -> (Progress, Option<RunError>) {
     match period_report(definition, period, figures, limits) {
-        Ok(report) => write_period(definition, period, &report, out_dir),
+        Ok(report) => match write_period(definition, period, &report, out_dir) {
+            (progress, None) => store_period(progress, store, definition, period, &report),
+            failed => failed,
+        },
         Err(error) => (Progress::default(), Some(error)),
     }
 }
@@ -176,6 +246,7 @@ pub fn figures_category(error: &FiguresError) -> &'static str {
 pub fn failure_category(error: &RunError) -> &'static str {
     match error {
         RunError::Figures(source) => figures_category(source),
+        RunError::Store(source) => store_category(source),
         _ => "run",
     }
 }
@@ -186,13 +257,13 @@ pub fn step_period(
     definition: &ReportDefinition,
     period: &Period,
     figures: &FiguresFn,
-    out_dir: &Path,
+    sinks: (&Path, Option<&StoreFn>),
     limits: &ReportLimits,
 ) -> DefinitionRun {
     if state.stopped {
         state
     } else {
-        let (progress, failure) = run_period(definition, period, figures, out_dir, limits);
+        let (progress, failure) = run_period(definition, period, figures, sinks, limits);
         let total = add_progress(state.progress, progress);
         match failure {
             None => DefinitionRun {
@@ -219,7 +290,7 @@ pub fn step_period(
 pub fn run_definition(
     definition: &ReportDefinition,
     figures: &FiguresFn,
-    out_dir: &Path,
+    sinks: (&Path, Option<&StoreFn>),
     last_done: Option<i64>,
     now: i64,
     limits: &ReportLimits,
@@ -243,7 +314,7 @@ pub fn run_definition(
         }
         Ok(due) => due
             .iter()
-            .fold(start, |state, period| step_period(state, definition, period, figures, out_dir, limits)),
+            .fold(start, |state, period| step_period(state, definition, period, figures, sinks, limits)),
     }
 }
 
@@ -251,16 +322,19 @@ pub fn run_definition(
 pub fn run_due(
     definitions: &[ReportDefinition],
     figures: &FiguresFn,
-    out_dir: &Path,
+    sinks: (&Path, Option<&StoreFn>),
     last_done: &BTreeMap<String, i64>,
     now: i64,
     limits: &ReportLimits,
 ) -> RunSummary {
     definitions.iter().fold(RunSummary::default(), |mut summary, definition| {
-        let run = run_definition(definition, figures, out_dir, last_done.get(&definition.id).copied(), now, limits);
+        let run = run_definition(definition, figures, sinks, last_done.get(&definition.id).copied(), now, limits);
         summary.written += run.progress.written;
         summary.already_written += run.progress.already_written;
         summary.failed += run.progress.failed;
+        summary.stored += run.progress.stored;
+        summary.already_stored += run.progress.already_stored;
+        summary.evicted += run.progress.evicted;
         if let Some(end) = run.last_done {
             summary.last_done.insert(definition.id.clone(), end);
         }

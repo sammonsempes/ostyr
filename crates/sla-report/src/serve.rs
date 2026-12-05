@@ -1,18 +1,20 @@
 //! The `ostyr-sla-report` service: rounds of `run_due` over the report definitions until a stop signal; logs on stderr.
 
-use crate::error::StateError;
+use crate::error::{StateError, StoreError};
 use crate::figures::period_figure;
 use crate::model::{Period, ReportDefinition, RunSummary};
 use crate::report::default_report_limits;
 use crate::run::run_due;
 use crate::schedule::id_ok;
+use crate::session::{migrate_store, open_session, session_store, StoreLink};
 use crate::settings::{load_settings, open_reports, open_service_settings_from, Live, ServiceSettings};
 use crate::state::{read_state, write_state};
-use crate::types::{EarlyStream, FiguresError, LiveFn, NowFn, PassFn, StateMap, WaitFn};
+use crate::types::{EarlyStream, FiguresError, LiveFn, NowFn, PassFn, StateMap, StoreFn, WaitFn};
 use core_audit::log::open_file_log;
 use core_config::reload::{current_config, ReloadEngine};
 use core_config::watch::watch_files;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
+use core_pg::settings::load_settings as load_pg_settings;
 use metric_alerts::fetch::{agent_for, fetch_points, load_fetch_settings, read_key, FetchError};
 use metric_alerts::query::MetricQuery;
 use metric_alerts::serve::{boxed_reload_audit, flag_on_stop_signals, install_logging, system_now, DEBOUNCE};
@@ -60,10 +62,12 @@ pub enum PassFault {
     Clock(#[source] std::num::TryFromIntError),
     #[error("the metric store settings could not be used")]
     Fetch(#[from] FetchError),
+    #[error("the report store could not be reached")]
+    Store(#[from] StoreError),
 }
 
 
-/// Counts of one round: files written, files already there, definitions that failed, definitions of another tenant, state writes that failed and rounds not run.
+/// Counts of one round: files, definitions, state writes, rounds not run, and the reports stored, already stored and evicted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PassReport {
     pub written: usize,
@@ -72,6 +76,9 @@ pub struct PassReport {
     pub refused: usize,
     pub state_failed: usize,
     pub unavailable: usize,
+    pub stored: usize,
+    pub already_stored: usize,
+    pub evicted: usize,
 }
 
 
@@ -100,7 +107,7 @@ pub fn pause(duration: Duration, stop: &AtomicBool) {
 
 
 /// Only the definitions of the service tenant run, each with its own objective; the others are counted and skipped.
-pub fn run_round(fetch: FetchFn<'_>, scope: &TenantScope, live: &Live, state: &StateMap, now: i64) -> (RunSummary, usize) {
+pub fn run_round(fetch: FetchFn<'_>, scope: &TenantScope, live: &Live, state: &StateMap, (now, store): (i64, &StoreFn<'_>)) -> (RunSummary, usize) {
     let own: Vec<&ReportDefinition> = live.reports.reports.iter().filter(|report| report.tenant == tenant_of(scope)).collect();
     let refused = live.reports.reports.len() - own.len();
     let limits = default_report_limits();
@@ -112,7 +119,7 @@ pub fn run_round(fetch: FetchFn<'_>, scope: &TenantScope, live: &Live, state: &S
         let run = run_due(
             std::slice::from_ref(*definition),
             &figures,
-            &live.settings.output_dir,
+            (&live.settings.output_dir, Some(store)),
             state,
             now,
             &limits,
@@ -120,6 +127,9 @@ pub fn run_round(fetch: FetchFn<'_>, scope: &TenantScope, live: &Live, state: &S
         total.written += run.written;
         total.already_written += run.already_written;
         total.failed += run.failed;
+        total.stored += run.stored;
+        total.already_stored += run.already_stored;
+        total.evicted += run.evicted;
         total.last_done.extend(run.last_done);
         total
     });
@@ -141,15 +151,17 @@ pub fn store_state(path: &Path, state: &mut StateMap, last_done: StateMap) -> Re
 }
 
 
-pub fn run_pass(fetch: FetchFn<'_>, scope: &TenantScope, live: &Live, state: &mut StateMap, now: i64) -> PassReport {
-    let (summary, refused) = run_round(fetch, scope, live, state, now);
+pub fn run_pass(fetch: FetchFn<'_>, scope: &TenantScope, live: &Live, state: &mut StateMap, (now, store): (i64, &StoreFn<'_>)) -> PassReport {
+    let (summary, refused) = run_round(fetch, scope, live, state, (now, store));
     let (written, already_written, failed) = (summary.written, summary.already_written, summary.failed);
-    let stored = store_state(&live.settings.state_file, state, summary.last_done);
-    let state_failed = usize::from(stored.is_err());
-    if let Err(fault) = stored {
+    let saved = store_state(&live.settings.state_file, state, summary.last_done);
+    let state_failed = usize::from(saved.is_err());
+    if let Err(fault) = saved {
         warn!(%fault, "state not written, retrying next round");
     }
+    let (stored, already_stored, evicted) = (summary.stored, summary.already_stored, summary.evicted);
     info!(written, already_written, failed, refused, state_failed, "round done");
+    info!(stored, already_stored, evicted, "round stored");
     PassReport {
         written,
         already_written,
@@ -157,6 +169,9 @@ pub fn run_pass(fetch: FetchFn<'_>, scope: &TenantScope, live: &Live, state: &mu
         refused,
         state_failed,
         unavailable: 0,
+        stored,
+        already_stored,
+        evicted,
     }
 }
 
@@ -165,26 +180,29 @@ pub fn pass_fault_class(fault: &PassFault) -> &'static str {
     match fault {
         PassFault::Clock(_) => "clock",
         PassFault::Fetch(_) => "metric_store_settings",
+        PassFault::Store(_) => "store_unreachable",
     }
 }
 
 
 /// Settings are read again every round, so a swapped `fetch_settings` file applies to the next round.
-pub fn connected_pass(scope: &TenantScope, live: &Live, state: &mut StateMap, at: u64) -> Result<PassReport, PassFault> {
+pub fn connected_pass(scope: &TenantScope, live: &Live, link: &StoreLink, state: &mut StateMap, at: u64) -> Result<PassReport, PassFault> {
     let now = i64::try_from(at).map_err(PassFault::Clock)?;
+    let session = open_session(link)?;
+    let store = session_store(link, &session, scope, &live.stop, live.settings.max_reports);
     let fetch_settings = load_fetch_settings(&live.settings.fetch_settings)?;
     let agent = agent_for(&fetch_settings)?;
     let password = read_key(&fetch_settings)?;
     let timeout = Duration::from_millis(fetch_settings.timeout_ms);
     let fetch = |query: &MetricQuery| fetch_points(&agent, &fetch_settings, &password, query, timeout);
     let guarded = |query: &MetricQuery| guarded_fetch(&live.stop, &fetch, query);
-    Ok(run_pass(&guarded, scope, live, state, now))
+    Ok(run_pass(&guarded, scope, live, state, (now, &store)))
 }
 
 
 /// A round that cannot read its store settings runs nothing and is retried after the pause.
-pub fn one_pass(scope: &TenantScope, live: &Live, state: &mut StateMap, at: u64) -> PassReport {
-    connected_pass(scope, live, state, at).unwrap_or_else(|fault| {
+pub fn one_pass(scope: &TenantScope, live: &Live, link: &StoreLink, state: &mut StateMap, at: u64) -> PassReport {
+    connected_pass(scope, live, link, state, at).unwrap_or_else(|fault| {
         let class = pass_fault_class(&fault);
         warn!(class, "round not run, retrying after the pause");
         PassReport {
@@ -291,6 +309,11 @@ pub fn serving(
     let _reports_watch = watch_files(Arc::clone(&reports_engine), std::slice::from_ref(&first.reports_file), DEBOUNCE)?;
     let _settings_signals = keep_signals(early.settings, &settings_engine);
     let _reports_signals = keep_signals(early.reports, &reports_engine);
+    let link = StoreLink {
+        runtime: tokio::runtime::Builder::new_current_thread().enable_all().build()?,
+        settings: load_pg_settings(&first.pg_settings)?,
+    };
+    migrate_store(&link)?;
     let mut state = read_state(&first.state_file)?;
     log_state_at_start(&state);
     let stop = Arc::new(AtomicBool::new(false));
@@ -300,7 +323,7 @@ pub fn serving(
         reports: current_config(&reports_engine),
         stop: Arc::clone(&stop),
     };
-    let mut pass = |snapshot: &Live, at: u64| one_pass(&scope, snapshot, &mut state, at);
+    let mut pass = |snapshot: &Live, at: u64| one_pass(&scope, snapshot, &link, &mut state, at);
     let reports = first.reports_file.display().to_string();
     info!(reports, "serving");
     let end = serve(max_rounds, &stop, &live, now, &mut pass, wait);

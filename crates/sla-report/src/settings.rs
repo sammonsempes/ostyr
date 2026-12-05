@@ -3,6 +3,7 @@
 use crate::error::ScheduleError;
 use crate::model::ReportFile;
 use crate::schedule::load_report_file;
+use crate::store::{default_max_reports, MAX_REPORTS_LIMIT};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
 use core_config::load::load_file;
@@ -33,7 +34,7 @@ pub const MAX_ROUND_SECONDS: u64 = 3600;
 pub const MAX_GAP_SECONDS: u64 = 86_400;
 
 
-/// Start-only: `reports_file`, `output_dir`, `state_file`, `audit_file` and `tenant`. Live: `fetch_settings`, `round_seconds` and `max_gap_seconds`.
+/// Start-only: `reports_file`, `output_dir`, `state_file`, `audit_file`, `pg_settings` and `tenant`. Live: `fetch_settings`, `round_seconds`, `max_gap_seconds` and `max_reports`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
@@ -42,9 +43,12 @@ pub struct ServiceSettings {
     pub output_dir: PathBuf,
     pub state_file: PathBuf,
     pub audit_file: PathBuf,
+    pub pg_settings: PathBuf,
     pub tenant: String,
     pub round_seconds: u64,
     pub max_gap_seconds: i64,
+    #[serde(default = "default_max_reports")]
+    pub max_reports: u64,
 }
 
 
@@ -60,11 +64,13 @@ pub struct Live {
 pub fn validate_settings(settings: &ServiceSettings) -> Result<(), ConfigError> {
     within("round_seconds", settings.round_seconds, MIN_ROUND_SECONDS, MAX_ROUND_SECONDS)?;
     within("max_gap_seconds", settings.max_gap_seconds.max(0).unsigned_abs(), 1, MAX_GAP_SECONDS)?;
+    within("max_reports", settings.max_reports, 1, MAX_REPORTS_LIMIT)?;
     let paths = [
         ("reports_file", &settings.reports_file),
         ("output_dir", &settings.output_dir),
         ("state_file", &settings.state_file),
         ("audit_file", &settings.audit_file),
+        ("pg_settings", &settings.pg_settings),
     ];
     match paths.iter().find(|(_, path)| !path.is_absolute()) {
         Some((field, _)) => Err(setting_error(field, "must be an absolute path")),
@@ -86,6 +92,7 @@ pub fn start_only_changed(baseline: &ServiceSettings, current: &ServiceSettings)
         fetch_settings: baseline.fetch_settings.clone(),
         round_seconds: baseline.round_seconds,
         max_gap_seconds: baseline.max_gap_seconds,
+        max_reports: baseline.max_reports,
         ..current.clone()
     };
     same_live != *baseline
@@ -99,9 +106,11 @@ pub fn settings_state(settings: &ServiceSettings) -> ConfigState {
         ("output_dir", settings.output_dir.display().to_string()),
         ("state_file", settings.state_file.display().to_string()),
         ("audit_file", settings.audit_file.display().to_string()),
+        ("pg_settings", settings.pg_settings.display().to_string()),
         ("tenant", settings.tenant.clone()),
         ("round_seconds", settings.round_seconds.to_string()),
         ("max_gap_seconds", settings.max_gap_seconds.to_string()),
+        ("max_reports", settings.max_reports.to_string()),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
@@ -115,7 +124,7 @@ pub fn settings_loader(file: PathBuf, baseline: ServiceSettings) -> Box<LoaderFn
         if start_only_changed(&baseline, &current) {
             Err(setting_error(
                 "start-only",
-                "reports_file, output_dir, state_file, audit_file and tenant are read at start only, restart the service to change them",
+                "reports_file, output_dir, state_file, audit_file, pg_settings and tenant are read at start only, restart the service to change them",
             ))
         } else {
             Ok(current)

@@ -83,7 +83,7 @@ fn a_figure_failure_is_logged_with_its_category_and_period_start() -> TestResult
         run_definition(
             &definition(),
             &out_of_retention,
-            directory.path(),
+            (directory.path(), None),
             Some(WEEK_1019),
             NOW,
             &default_report_limits(),
