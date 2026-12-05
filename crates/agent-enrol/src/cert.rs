@@ -48,24 +48,26 @@ pub fn generate_serial(fill: FillFn) -> Result<[u8; SERIAL_BYTES], EnrolError> {
 }
 
 
-/// Signs a device certificate for `public_key` under `issuer`; nothing but the key comes from the request, the tenant is the caller's claim.
+/// Signs a device certificate for `public_key` under `issuer` (which ends at `issuer_not_after`); nothing but the key comes from the request, the tenant is the caller's claim.
 pub fn issue_certificate(
     tenant: &str,
     public_key: &SubjectPublicKeyInfo,
     issuer: &Issuer<'_, KeyPair>,
+    issuer_not_after: OffsetDateTime,
     now: OffsetDateTime,
     validity_days: u32,
     fill: FillFn,
 ) -> Result<IssuedCertificate, EnrolError> {
     check_tenant(tenant)?;
-    let not_after = validity_end(now, validity_days)?;
+    let not_before = now.checked_sub(Duration::minutes(BACKDATE_MINUTES)).ok_or(EnrolError::InvalidValidity)?;
+    let not_after = leaf_not_after(now, validity_days, issuer_not_after)?;
     let agent_id = generate_agent_id(fill)?;
     let serial = generate_serial(fill)?;
     let uri = Ia5String::try_from(format!("{IDENTITY_URI_PREFIX}{tenant}:{agent_id}")).map_err(|_refused| EnrolError::Certificate)?;
     let mut name = DistinguishedName::new();
     name.push(DnType::CommonName, agent_id.as_str());
     let mut params = CertificateParams::default();
-    params.not_before = now - Duration::minutes(BACKDATE_MINUTES);
+    params.not_before = not_before;
     params.not_after = not_after;
     params.serial_number = Some(SerialNumber::from_slice(serial.as_slice()));
     params.subject_alt_names = vec![SanType::URI(uri)];
@@ -98,4 +100,15 @@ pub fn validity_end(now: OffsetDateTime, validity_days: u32) -> Result<OffsetDat
         .filter(|days| (1..=MAX_VALIDITY_DAYS).contains(days))
         .and_then(|days| now.checked_add(Duration::days(i64::from(days))))
         .ok_or(EnrolError::InvalidValidity)
+}
+
+
+/// The leaf ends at the earlier of `now + validity_days` and the issuer's own end; an issuer already ended refuses to sign.
+pub fn leaf_not_after(now: OffsetDateTime, validity_days: u32, issuer_not_after: OffsetDateTime) -> Result<OffsetDateTime, EnrolError> {
+    let wanted = validity_end(now, validity_days)?;
+    if issuer_not_after > now {
+        Ok(wanted.min(issuer_not_after))
+    } else {
+        Err(EnrolError::IssuerExpired)
+    }
 }

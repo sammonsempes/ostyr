@@ -93,3 +93,11 @@ pub const SERIAL_NONZERO_BIT: u8 = 0x40;
 
 
 pub const SERIAL_VALUE_MASK: u8 = 0x7f;
+
+
+/// Claim statements running at once, all sources together.
+pub const ENROL_DB_PERMITS: usize = 8;
+
+
+/// Largest private key file read for the signing authority.
+pub const MAX_KEY_BYTES: u64 = 16_384;

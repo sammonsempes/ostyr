@@ -1,3 +1,4 @@
+mod admission;
 #[cfg(unix)]
 mod binary;
 mod cert;
@@ -6,6 +7,8 @@ mod cli;
 mod code;
 mod csr;
 mod error;
+mod issuer;
+mod service_settings;
 mod settings;
 mod store;
 mod support;

@@ -1,5 +1,6 @@
 use core_audit::error::AuditError;
 use core_config::error::ConfigError;
+use core_config::secret_file::SecretFileError;
 use core_pg::error::PgError;
 use thiserror::Error;
 
@@ -19,6 +20,16 @@ pub enum EnrolError {
     InvalidSerial,
     #[error("the certificate validity is outside the allowed range")]
     InvalidValidity,
+    #[error("the signing authority has expired")]
+    IssuerExpired,
+    #[error("the signing authority certificate is refused")]
+    IssuerCertificate,
+    #[error("the signing authority key is refused")]
+    IssuerKey,
+    #[error("the signing authority certificate file: {0}")]
+    IssuerCertificateFile(#[source] ConfigError),
+    #[error("the signing authority key file: {0}")]
+    IssuerKeyFile(#[source] SecretFileError),
     #[error("the device certificate cannot be built")]
     Certificate,
     #[error("the tenant already holds the maximum number of open enrolment codes")]
