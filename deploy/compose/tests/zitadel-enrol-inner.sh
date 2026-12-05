@@ -95,14 +95,17 @@ oracle_probe() {
     printf 'oracle_%s %s %s\n' "$label" "$STATUS" "$(jq -r 'if (.details // {}) | has("totalResult") then "present" else "absent" end' "$WORK/response")"
 }
 
+must POST /v2/sessions '' "$(jq -n --arg id "$reader" '{checks:{user:{userId:$id}}}')"
+session="$(jq -r '.sessionId // empty' "$WORK/response")"
 oracle_probe enrol_user_id as_enrol "$(jq -n --arg id "$reader" '{queries:[{userIdQuery:{id:$id}}]}')"
-oracle_probe enrol_ids as_enrol "$(jq -n --arg id "$reader" '{queries:[{idsQuery:{ids:[$id]}}]}')"
+oracle_probe enrol_ids as_enrol "$(jq -n --arg id "$session" '{queries:[{idsQuery:{ids:[$id]}}]}')"
 oracle_probe enrol_agent as_enrol '{"queries":[{"userAgentQuery":{"fingerprintId":"probe"}}]}'
 oracle_probe login_user_id as_login "$(jq -n --arg id "$reader" '{queries:[{userIdQuery:{id:$id}}]}')"
-oracle_probe login_ids as_login "$(jq -n --arg id "$reader" '{queries:[{idsQuery:{ids:[$id]}}]}')"
+oracle_probe login_ids as_login "$(jq -n --arg id "$session" '{queries:[{idsQuery:{ids:[$id]}}]}')"
 oracle_probe login_agent as_login '{"queries":[{"userAgentQuery":{"fingerprintId":"probe"}}]}'
 oracle_probe enrol_all as_enrol '{"queries":[]}'
 oracle_probe login_all as_login '{"queries":[]}'
+must DELETE "/v2/sessions/$session"
 must GET /v2/features/instance
 printf 'permission_check_v2 %s\n' "$(jq -r '.permissionCheckV2.enabled' "$WORK/response")"
 must DELETE "/v2/users/$probe"
