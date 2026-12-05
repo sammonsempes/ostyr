@@ -31,3 +31,7 @@ pub type AppendFn = fn(
 
 /// Opens the CLI audit log through the checked open; a test injects one that loses a creation race.
 pub type OpenFn = fn(&std::path::Path) -> Result<std::fs::File, crate::error::CliError>;
+
+
+/// Takes one snapshot of the live enrol settings.
+pub type SnapshotFn = fn(&crate::serve::Runtime) -> Result<crate::serve::Snapshot, core_config::error::ConfigError>;

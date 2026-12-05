@@ -249,7 +249,7 @@ pub struct Kit {
 }
 
 
-async fn kit_with(tweak: fn(&mut EnrolSettings)) -> Result<Kit, Box<dyn Error>> {
+pub async fn kit_with(tweak: fn(&mut EnrolSettings)) -> Result<Kit, Box<dyn Error>> {
     let script = new_script();
     let handler_script = Arc::clone(&script);
     let pki = make_pki(SanType::IpAddress(loopback()))?;

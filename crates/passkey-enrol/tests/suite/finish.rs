@@ -1,19 +1,21 @@
 use crate::serve::{applied_records, env_with, send, start_with, stop, HANG_GUARD};
-use crate::start::{runtime_on, stand_in};
+use crate::start::{kit_with, runtime_on, stand_in};
 use crate::support::{answer, count_of, drain, new_script, pg_file, Script, GENERATION};
 use crate::zitadel::locked;
 use core_api::types::ZitadelHttpFn;
 use core_api::zitadel_login::CallLimits;
+use core_config::error::ConfigError;
 use data_encoding::BASE64URL_NOPAD;
 use openidconnect::http::{Request, Response, StatusCode};
 use openidconnect::HttpResponse;
 use passkey_enrol::error::ServeError;
 use passkey_enrol::finish::{
-    answer_response, run_finish, task_outcome, verify_joined, Answer, ENROLLED_BODY, REASON_CLAIM_LOST, REASON_CREDENTIAL, REASON_ENROLLED,
-    REASON_SPEND, REASON_ZITADEL_REFUSED, REASON_ZITADEL_UNKNOWN,
+    answer_response, run_finish, spend_then_verify_with, task_outcome, verify_joined, Answer, ENROLLED_BODY, REASON_CLAIM_LOST, REASON_CREDENTIAL,
+    REASON_ENROLLED, REASON_SETTINGS, REASON_SPEND, REASON_ZITADEL_REFUSED, REASON_ZITADEL_UNKNOWN,
 };
 use passkey_enrol::limits::{DIGEST_BYTES, ENROL_FINISH_MAX};
 use passkey_enrol::registry::{attach, confirm, reserve, Ceremony};
+use passkey_enrol::serve::{Runtime, Snapshot};
 use passkey_enrol::serve::{FINISH_PATH, START_PATH, UNAVAILABLE_BODY};
 use passkey_enrol::settings::EnrolSettings;
 use passkey_enrol::start::{AuditNote, StartRefusal, NOT_USABLE_BODY};
@@ -838,5 +840,56 @@ async fn a_database_that_cannot_be_reached_at_the_spend_is_unavailable_and_sends
     );
     assert!(locked(&log).is_empty());
     drop(held);
+    Ok(())
+}
+
+
+const SETTINGS_MARKER: &str = "settings-marker-path";
+
+
+fn no_settings(_runtime: &Runtime) -> Result<Snapshot, ConfigError> {
+    Err(ConfigError::Io {
+        file: SETTINGS_MARKER.to_owned(),
+        source: io::Error::other(SETTINGS_MARKER),
+    })
+}
+
+
+fn credential_for_verify() -> Result<passkey_enrol::ceremony::CreateCredential, Box<dyn Error>> {
+    let value = credential("Y2hhbGxlbmdlLWNoYWxsZW5nZQ", &sound())?;
+    Ok(passkey_enrol::ceremony::parse_credential(value.to_string().as_bytes())?)
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settings_failure_after_the_spend_is_audited_by_its_own_reason_and_sends_nothing() -> Result<(), Box<dyn Error>> {
+    let mut kit = kit_with(|_settings| {}).await?;
+    kit.script.spend_row.store(true, Ordering::SeqCst);
+    let ceremony = Ceremony {
+        ceremony_id: "ceremony".to_owned(),
+        claim: Claim {
+            tenant: "acme".to_owned(),
+            user_id: USER_OK.to_owned(),
+            digest: secrecy::SecretBox::new(Box::new([0; DIGEST_BYTES])),
+            generation: GENERATION,
+        },
+        passkey_id: "2".to_owned(),
+        challenge: "Y2hhbGxlbmdlLWNoYWxsZW5nZQ".to_owned(),
+        rp_id: RP_ID.to_owned(),
+        rp_origin: ORIGIN.to_owned(),
+        organisation_id: "3".to_owned(),
+    };
+    let finished = spend_then_verify_with(&kit.runtime, no_settings, "2026-12-05", ceremony, credential_for_verify()?).await;
+    assert_eq!(finished.answer, Answer::Refused(StartRefusal::Unavailable));
+    let note = AuditNote {
+        tenant: "acme".to_owned(),
+        user_id: USER_OK.to_owned(),
+        reason: REASON_SETTINGS,
+    };
+    assert_eq!(finished.note, Some(note));
+    assert_ne!(REASON_SETTINGS, REASON_ZITADEL_UNKNOWN);
+    assert_eq!(count_of(&drain(&mut kit.fake.statements), SPEND_SQL), 1);
+    assert!(locked(&kit.log).is_empty());
+    assert!(!format!("{:?}", finished.note).contains(SETTINGS_MARKER));
     Ok(())
 }
