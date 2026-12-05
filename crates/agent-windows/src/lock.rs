@@ -26,9 +26,29 @@ pub fn lock_path(state_dir: &Path) -> PathBuf {
 }
 
 
-/// The production open: read and write, created when absent, never truncated.
+pub const FILE_SHARE_READ: u32 = 1;
+
+
+pub const FILE_SHARE_WRITE: u32 = 2;
+
+
+/// Windows: share read and write but not delete, so the held lock file can be neither removed nor renamed.
+#[cfg(windows)]
+pub fn restrict_sharing(options: &mut OpenOptions) {
+    std::os::windows::fs::OpenOptionsExt::share_mode(options, FILE_SHARE_READ | FILE_SHARE_WRITE);
+}
+
+
+#[cfg(not(windows))]
+pub fn restrict_sharing(_options: &mut OpenOptions) {}
+
+
+/// The production open: read and write, created when absent, never truncated, no delete sharing on Windows.
 pub fn open_lock_file(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    restrict_sharing(&mut options);
+    options.open(path)
 }
 
 
