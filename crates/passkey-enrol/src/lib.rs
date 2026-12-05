@@ -2,10 +2,13 @@
 
 pub mod ceremony;
 pub mod code;
+pub mod drift;
 pub mod error;
 pub mod finish;
 pub mod limits;
+pub mod recorded;
 pub mod registry;
+pub mod selfcheck;
 pub mod serve;
 pub mod settings;
 pub mod start;

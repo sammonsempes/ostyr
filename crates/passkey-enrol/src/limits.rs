@@ -141,3 +141,32 @@ pub const ENROL_FINISH_PER_SOURCE: usize = 2;
 
 /// Finish runs in flight in the whole service.
 pub const ENROL_FINISH_MAX: usize = 16;
+
+
+/// The recorded ids file is a flat file of about 20 short lines.
+pub const RECORDED_FILE_MAX: u64 = 8_192;
+
+
+pub const SELFCHECK_SECONDS: u64 = 60;
+
+
+/// Entries of one search reply that are parsed; one more is `extra_token` or `key_present` and nothing of the list is read further.
+pub const LIST_ENTRIES_MAX: usize = 16;
+
+
+/// Zitadel calls one check makes: two searches and one user read.
+pub const SELFCHECK_CALLS: u64 = 3;
+
+
+pub const MICROS_PER_SECOND: u64 = 1_000_000;
+
+
+pub const NANOS_PER_MICRO: i128 = 1_000;
+
+
+/// Tick count at which the ticker stops (a deterministic exit; about 1 900 years at one tick a minute).
+pub const SELFCHECK_ROUNDS: u64 = 1_000_000_000;
+
+
+/// Alerts waiting for a store that failed: the oldest are dropped, counted and warned, beyond this.
+pub const PENDING_ALERTS_MAX: usize = 1_024;

@@ -5,6 +5,7 @@ use crate::code::is_well_formed;
 use crate::error::{EnrolError, ZitadelFault};
 use crate::limits::{CEREMONY_ID_BYTES, ENROL_CEREMONY_SECONDS};
 use crate::registry::{admit_claim, attach, confirm, reserve, Ceremony};
+use crate::selfcheck::{enrolment_open, identity_of};
 use crate::serve::{take_snapshot, Runtime, Snapshot, JSON_TYPE, UNAVAILABLE_BODY};
 use crate::store::{claim, Claim};
 use crate::types::FillFn;
@@ -161,6 +162,10 @@ pub async fn run_start(runtime: &Arc<Runtime>, peer: IpAddr, body: &[u8], fill: 
     let tenant = tenant_of(&scope);
     let snapshot = take_snapshot(runtime).map_err(|_| plain(StartRefusal::Unavailable))?;
     let organisation = organisation_of(&snapshot, tenant).ok_or_else(|| plain(StartRefusal::NotUsable))?;
+    let identity = identity_of(&snapshot.settings, &snapshot.origin);
+    enrolment_open(&runtime.selfcheck, &identity)
+        .then_some(())
+        .ok_or_else(|| plain(StartRefusal::Unavailable))?;
     let ceremony_id = new_ceremony_id(fill).map_err(|_| plain(StartRefusal::Unavailable))?;
     let hold = Duration::from_secs(ENROL_CEREMONY_SECONDS);
     let reservation = reserve(&runtime.registry, Instant::now(), peer, tenant, hold).map_err(|_| plain(StartRefusal::Unavailable))?;

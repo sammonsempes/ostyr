@@ -225,6 +225,7 @@ pub fn runtime_for(rig: &Rig, log: &Log) -> Result<Runtime, Box<dyn Error>> {
         registry: Registry::default(),
         admission: new_admission(ENROL_DB_PERMITS),
         finish: passkey_enrol::registry::new_finish_admission(passkey_enrol::limits::ENROL_FINISH_MAX),
+        selfcheck: passkey_enrol::selfcheck::new_selfcheck(crate::support::fixed_clock),
     })
 }
 
@@ -269,6 +270,23 @@ async fn the_store_migration_runs_for_its_own_namespace_and_a_failure_is_an_erro
     migrate_store(&engine).await?;
     let statements = drain(&mut quiet.statements);
     assert!(count_of(&statements, "'passkey_enrol'") > 0, "{statements:?}");
+    assert!(count_of(&statements, "'alerts'") > 0, "{statements:?}");
+    let alerts_failing = fake::start(
+        Mode::Tls(Arc::clone(&pki.server)),
+        "p",
+        Arc::new(|sql| {
+            if sql.contains("alert_outbox") {
+                Reply::Error("XX000")
+            } else {
+                Reply::Done
+            }
+        }),
+    )
+    .await?;
+    write_secret(&pg, pg_text(dir.path(), alerts_failing.port, &pki.ca_pem)?.as_bytes())?;
+    let (third, _third_entries) = recording_audit(dir.path(), "third")?;
+    let alerts_broken = open_settings(pg.clone(), third, pg_context(&pg))?;
+    assert!(migrate_store(&alerts_broken).await.is_err());
     let failing = fake::start(
         Mode::Tls(pki.server),
         "p",

@@ -74,3 +74,17 @@ pub enum ServeError {
     #[error("cannot install the log subscriber: {0}")]
     Subscriber(#[from] tracing::dispatcher::SetGlobalDefaultError),
 }
+
+
+/// Why the recorded ids file gave no ids: fixed texts and the file error, never a byte of the file.
+#[derive(Debug, Error)]
+pub enum RecordedError {
+    #[error("cannot read the recorded ids file: {0}")]
+    Read(#[from] core_config::error::ConfigError),
+    #[error("the recorded ids file is not printable ASCII")]
+    NotAscii,
+    #[error("the recorded ids file does not hold enrol_user_id and enrol_pat_id exactly once each")]
+    Keys,
+    #[error("a recorded id is not digits")]
+    NotDigits,
+}

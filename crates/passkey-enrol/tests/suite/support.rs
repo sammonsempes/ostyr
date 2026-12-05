@@ -1,5 +1,9 @@
 use core_pg::connect::connect;
 use core_pg::settings::{parse_settings, PgSettings};
+#[cfg(unix)]
+use passkey_enrol::selfcheck::{identity_of, micros_of, new_selfcheck, Checked, SelfCheck, Verdict};
+#[cfg(unix)]
+use passkey_enrol::settings::{zitadel_origin, EnrolSettings};
 use passkey_enrol::store::{CLAIM_SQL, COUNT_SQL, INSERT_SQL, PURGE_SQL, SPEND_SQL};
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, int8_cell, Fake, Mode, Reply, INT4_OID, INT8_OID, TEXT_OID};
@@ -12,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
+use time::OffsetDateTime;
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio_postgres::Client;
 use tracing::Dispatch;
@@ -249,4 +254,33 @@ pub fn logged(buffer: &Mutex<Vec<u8>>) -> String {
 
 pub fn hex_of(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+
+pub const CLOCK_SECONDS: i64 = 1_800_000_000;
+
+
+pub const ENROL_USER: &str = "400000000000000001";
+
+
+pub const ENROL_PAT: &str = "400000000000000002";
+
+
+pub fn fixed_clock() -> OffsetDateTime {
+    OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(CLOCK_SECONDS)
+}
+
+
+/// A self-check holding a `Healthy` verdict of the identity these settings give, taken at the fixed clock; settings with no origin give none.
+#[cfg(unix)]
+pub fn healthy_for(settings: &EnrolSettings) -> SelfCheck {
+    let selfcheck = new_selfcheck(fixed_clock);
+    zitadel_origin(settings).iter().for_each(|origin| {
+        locked(&selfcheck.state).last = Some(Checked {
+            verdict: Verdict::Healthy,
+            identity: identity_of(settings, origin),
+            at_micros: micros_of(fixed_clock()),
+        });
+    });
+    selfcheck
 }

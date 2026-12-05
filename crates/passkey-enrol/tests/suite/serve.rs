@@ -1,5 +1,5 @@
 use crate::settings::SHIPPED;
-use crate::support::{pg_file, write_secret};
+use crate::support::{pg_file, write_secret, ENROL_PAT, ENROL_USER};
 use core_api::middleware::{PAGE_CSP, SECURITY_HEADERS};
 use core_api::model::Requirement;
 use core_api::server::{listening_address, new_listener, stop_listener};
@@ -29,6 +29,7 @@ use std::time::Duration;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 
@@ -114,11 +115,14 @@ pub fn files_for(dir: &Path, port: u16, ca_pem: &str) -> Result<Vec<String>, Box
     let token = dir.join("token");
     write_secret(&token, TOKEN_TEXT.as_bytes())?;
     fs::write(dir.join("zitadel-ca.pem"), ca_pem)?;
+    let recorded = dir.join("recorded.yaml");
+    fs::write(&recorded, format!("enrol_user_id: {ENROL_USER}\nenrol_pat_id: {ENROL_PAT}\n"))?;
     let pg = pg_file(dir, port, ca_pem)?;
     let enrol = dir.join("enrol.yaml");
     let text = SHIPPED
         .replace("/etc/ostyr-passkey-enrol/pg.yaml", &pg.display().to_string())
         .replace("/run/secrets/enrol_zitadel_token", &token.display().to_string())
+        .replace("/etc/ostyr-passkey-enrol/zitadel-login.yaml", &recorded.display().to_string())
         .replace(
             "/etc/ostyr-passkey-enrol/zitadel-ca.pem",
             &dir.join("zitadel-ca.pem").display().to_string(),
@@ -167,10 +171,13 @@ pub async fn start(arguments: Vec<String>) -> Result<Running, Box<dyn Error>> {
 pub async fn start_with(arguments: Vec<String>, build_http: HttpBuilder) -> Result<Running, Box<dyn Error>> {
     let listener = new_listener();
     let running = listener.clone();
-    let task = tokio::spawn(async move { serve_with(&arguments, running, None, build_http).await });
+    let ready = Arc::new(Notify::new());
+    let signal = Arc::clone(&ready);
+    let task = tokio::spawn(async move { serve_with(&arguments, running, None, build_http, Some(signal)).await });
     let address = tokio::time::timeout(HANG_GUARD, listening_address(&listener))
         .await?
         .ok_or("the server did not start")?;
+    tokio::time::timeout(HANG_GUARD, ready.notified()).await?;
     Ok(Running {
         _stopper: StopOnDrop(listener.clone()),
         listener,
@@ -440,7 +447,7 @@ async fn a_failing_migration_or_a_bad_ca_file_or_a_failing_builder_fails_the_sta
     let healthy = env(other.path()).await?;
     fs::remove_file(other.path().join("zitadel-ca.pem"))?;
     assert!(matches!(start_refused(&healthy.arguments).await?, Err(ServeError::Server(_))));
-    let refused = serve_with(&healthy.arguments, new_listener(), None, |_settings| Err(ServeError::Usage)).await;
+    let refused = serve_with(&healthy.arguments, new_listener(), None, |_settings| Err(ServeError::Usage), None).await;
     assert!(matches!(refused, Err(ServeError::Usage)));
     Ok(())
 }

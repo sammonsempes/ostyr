@@ -25,3 +25,12 @@ pub type Answer = Box<dyn Fn() -> Result<HttpResponse, io::Error> + Send + Sync>
 
 #[cfg(unix)]
 pub type Built = (Arc<Runtime>, Vec<Receiver<NewEntry>>);
+
+
+/// A Zitadel stand-in's answer to a method and a path: a status and a body, or a transport failure.
+pub type Answerer = fn(&str, &str) -> Result<(openidconnect::http::StatusCode, Vec<u8>), io::Error>;
+
+
+/// What the audit stand-in heard: the reason word, the user and the outcome.
+#[cfg(unix)]
+pub type Heard = Arc<Mutex<Vec<(String, String, core_audit::model::Outcome)>>>;

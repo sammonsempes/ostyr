@@ -1,4 +1,4 @@
-use crate::support::write_secret;
+use crate::support::{write_secret, ENROL_PAT, ENROL_USER};
 use core_config::error::ConfigError;
 use passkey_enrol::settings::{
     enrol_state, is_clean_path, load_enrol_settings, parse_enrol_settings, path_text, zitadel_origin, MAX_SETTINGS_BYTES, MAX_TENANTS,
@@ -211,7 +211,10 @@ fn the_tenant_list_is_bounded_and_valid() -> Result<(), Box<dyn Error>> {
 pub fn shipped_in(dir: &Path) -> Result<String, Box<dyn Error>> {
     let token = dir.join("token");
     write_secret(&token, b"enrol-token")?;
-    Ok(with("/run/secrets/enrol_zitadel_token", &token.display().to_string()))
+    let recorded = dir.join("recorded.yaml");
+    fs::write(&recorded, format!("enrol_user_id: {ENROL_USER}\nenrol_pat_id: {ENROL_PAT}\n"))?;
+    Ok(with("/run/secrets/enrol_zitadel_token", &token.display().to_string())
+        .replace("/etc/ostyr-passkey-enrol/zitadel-login.yaml", &recorded.display().to_string()))
 }
 
 
@@ -317,5 +320,27 @@ fn the_zitadel_origin_is_the_bare_origin_and_never_the_raw_text() -> Result<(), 
     let mut bad = slash.clone();
     bad.zitadel_base_url = "https://zitadel.example.test/path".to_owned();
     assert!(zitadel_origin(&bad).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn the_recorded_ids_file_is_required_clean_and_never_under_proc_sys_or_dev() -> Result<(), Box<dyn Error>> {
+    let shipped = parse_enrol_settings(SHIPPED, FILE)?;
+    assert_eq!(shipped.recorded_ids_file, Path::new("/etc/ostyr-passkey-enrol/zitadel-login.yaml"));
+    assert_eq!(
+        enrol_state(&shipped).get("recorded_ids_file").map(String::as_str),
+        Some("/etc/ostyr-passkey-enrol/zitadel-login.yaml")
+    );
+    let without = with("recorded_ids_file: /etc/ostyr-passkey-enrol/zitadel-login.yaml\n", "");
+    assert!(parse_enrol_settings(&without, FILE).is_err());
+    for bad in ["zitadel-login.yaml", "/etc/../x.yaml", "/etc/x.yaml/", "/etc/my x.yaml", "/etc//x.yaml"] {
+        let text = with("/etc/ostyr-passkey-enrol/zitadel-login.yaml", bad);
+        assert_eq!(refusal(&text)?, "recorded_ids_file must be a clean absolute path", "{bad}");
+    }
+    for bad in ["/proc/self/environ", "/sys/kernel/notes", "/dev/null"] {
+        let text = with("/etc/ostyr-passkey-enrol/zitadel-login.yaml", bad);
+        assert_eq!(refusal(&text)?, "recorded_ids_file must not be under /proc, /sys or /dev", "{bad}");
+    }
     Ok(())
 }
