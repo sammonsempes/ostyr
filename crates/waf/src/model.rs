@@ -23,6 +23,16 @@ pub struct RawFile {
     pub routes: Vec<Value>,
     #[serde(default)]
     pub tls: Option<RawTls>,
+    #[serde(default)]
+    pub crowdsec: Option<RawCrowdsec>,
+}
+
+
+/// The `crowdsec:` section holds `enabled` and nothing else: the URLs, the key and the mode are not settings.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawCrowdsec {
+    pub enabled: bool,
 }
 
 

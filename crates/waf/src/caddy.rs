@@ -15,11 +15,33 @@ pub struct Admin {
     pub listen: String,
     #[serde(rename = "@id", skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    pub config: AdminConfig,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct AdminConfig {
+    pub persist: bool,
+}
+
+
+/// The bouncer's app: fail open and loud when the local API or AppSec is down (`enable_hard_fails` and `appsec_fail_open`).
+#[derive(Debug, Serialize)]
+pub struct CrowdsecApp {
+    pub api_url: &'static str,
+    pub api_key: &'static str,
+    pub appsec_url: &'static str,
+    pub enable_hard_fails: bool,
+    pub appsec_fail_open: bool,
+    pub appsec_max_body_bytes: u64,
+    pub appsec_timeout: &'static str,
 }
 
 
 #[derive(Debug, Serialize)]
 pub struct Apps {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crowdsec: Option<CrowdsecApp>,
     pub http: Http,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls: Option<TlsApp>,
@@ -119,8 +141,15 @@ pub struct CaddyRoute {
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Handle {
+    Guard(GuardHandler),
     Proxy(Handler),
     Answer(StaticResponse),
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct GuardHandler {
+    pub handler: &'static str,
 }
 
 

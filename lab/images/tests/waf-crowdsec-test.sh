@@ -3,7 +3,10 @@
 # On a booted waf-crowdsec lab (LAB_PROFILE=waf-crowdsec lab/up.sh <task-id>): CrowdSec LAPI and AppSec and Caddy (bouncer modules) listen only where
 # the design says, nothing leaves the lab subnet, nothing phones home, the spec collections are installed, and a CRS test request is blocked (403) and
 # logged through a hand-written Caddy JSON (the ostyr-waf rendering is T988B). Stopping CrowdSec makes Caddy fail open and log it.
-# WAF_TEST_EXTRA_LISTENER=1 opens an extra listener and WAF_TEST_OUTSIDE_PROBE=1 makes one outside connection: both only prove the checks bite.
+# Caddy's admin API is a Unix socket in a 0700 directory of the caddy user: nobody gets no answer there and nothing listens on 2019. Every DNS name the
+# VM asks (systemd-resolved debug log, plus the nft counter on 127.0.0.53) is listed and none may end in crowdsec.net.
+# WAF_TEST_EXTRA_LISTENER=1 opens an extra listener, WAF_TEST_OUTSIDE_PROBE=1 makes one outside connection and WAF_TEST_DNS_PROBE=1 resolves a
+# crowdsec.net name: each only proves its check bites.
 set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/../../lib.sh"
@@ -17,7 +20,10 @@ readonly ADMIN_PORT=2019
 readonly EXTRA_LISTENER_PORT=9999
 readonly OUTSIDE_ADDRESS=1.1.1.1
 readonly ALLOWED_PUBLIC_PORTS='22 80 443'
-readonly ALLOWED_LOOPBACK_PORTS="$ADMIN_PORT $APPSEC_PORT $LAPI_PORT"
+readonly ADMIN_SOCKET=/run/ostyr-waf/caddy-admin.sock
+readonly ALLOWED_LOOPBACK_PORTS="$APPSEC_PORT $LAPI_PORT"
+readonly DNS_PROBE_NAME=hub-data.crowdsec.net
+readonly VISIBILITY_NAME=ostyr-visibility-probe.invalid
 readonly EXPECTED_COLLECTIONS='crowdsecurity/appsec-crs-inband crowdsecurity/appsec-generic-rules crowdsecurity/appsec-virtual-patching
 crowdsecurity/base-http-scenarios crowdsecurity/caddy crowdsecurity/http-cve crowdsecurity/http-dos crowdsecurity/http-extended-context
 crowdsecurity/whitelist-good-actors'
@@ -117,6 +123,24 @@ phone_home_absent() {
         ! grep -rqi crowdsec /etc/cron.d /etc/cron.daily /etc/cron.hourly /etc/cron.weekly 2>/dev/null"
 }
 
+admin_socket_closed_to_others() {
+    waf "test \"\$(sudo stat -c '%a %U' /run/ostyr-waf)\" = '700 caddy' && sudo test -S $ADMIN_SOCKET && \
+        ! sudo -u nobody curl --silent --max-time $CONNECT_TIMEOUT --unix-socket $ADMIN_SOCKET --output /dev/null http://localhost/config/ && \
+        ! curl --silent --max-time $CONNECT_TIMEOUT --output /dev/null http://127.0.0.1:$ADMIN_PORT/config/"
+}
+
+queried_names() {
+    waf "sudo journalctl -u systemd-resolved --since '$dns_since' --no-pager -o cat | sed -n 's/.*Looking up RR for \\([^ ]*\\) IN.*/\\1/p' | tr 'A-Z' 'a-z' | sort -u"
+}
+
+dns_names_clean() {
+    local names
+    names="$(queried_names)"
+    log "dns names asked: $(tr '\n' ' ' <<<"$names")"
+    log "dns queries seen on 127.0.0.53: $(waf "sudo nft list counter inet ostyr_waf dns_queries" | grep -o 'packets [0-9]*')"
+    grep -qx "$VISIBILITY_NAME" <<<"$names" && ! grep -q 'crowdsec\.net' <<<"$names"
+}
+
 egress_clean() {
     waf "sudo nft list counter inet ostyr_waf egress_outside | grep -q 'packets 0 '"
 }
@@ -139,6 +163,9 @@ fail_open_and_logged() {
 }
 
 gateway="${waf_address%.*}.1"
+dns_since="$(waf "date '+%Y-%m-%d %H:%M:%S'")"
+waf "sudo resolvectl log-level debug"
+waf "getent hosts $VISIBILITY_NAME || true"
 waf "sudo ip route replace default via $gateway"
 waf sudo systemctl restart crowdsec
 wait_for waf sudo systemctl is-active --quiet crowdsec || die "crowdsec did not start"
@@ -152,6 +179,9 @@ wait_for caddy_serves || die "caddy did not serve"
 if [[ "${WAF_TEST_EXTRA_LISTENER:-0}" == 1 ]]; then
     waf "sudo systemd-run --unit ostyr-extra-listener nc -l -p $EXTRA_LISTENER_PORT"
 fi
+if [[ "${WAF_TEST_DNS_PROBE:-0}" == 1 ]]; then
+    waf "getent hosts $DNS_PROBE_NAME || true"
+fi
 if [[ "${WAF_TEST_OUTSIDE_PROBE:-0}" == 1 ]]; then
     waf "nc -z -w $CONNECT_TIMEOUT $OUTSIDE_ADDRESS 443 || echo 'outside probe refused'"
 fi
@@ -163,14 +193,16 @@ check "phone-home absences (online_client, capi credentials, capi status, hub ti
 log "tcp listeners outside loopback: $(listener_ports public)"
 log "tcp listeners on loopback: $(listener_ports loopback)"
 check "outside listeners are within 22 80 443 and include ssh and http" outside_listeners_ok
-check "loopback listeners are admin, AppSec and LAPI only" test "$(listener_ports loopback)" = "$ALLOWED_LOOPBACK_PORTS "
+check "loopback listeners are AppSec and LAPI only (no 2019)" test "$(listener_ports loopback)" = "$ALLOWED_LOOPBACK_PORTS "
 for port in "$LAPI_PORT" "$APPSEC_PORT" "$ADMIN_PORT" 8080 6060; do
     check "client cannot reach tcp $port" port_closed_from_client "$port"
 done
 check "bouncer key file and local credentials are root 0600" waf "test \"\$(sudo stat -c '%a %U' /etc/caddy/crowdsec.env /etc/crowdsec/local_api_credentials.yaml | tr '\n' ' ')\" = '600 root 600 root '"
 check "a benign request is served" test "$(client_status 'q=hello')" = 200
 check "a CRS test request gets 403 and an AppSec event is logged" blocked_and_logged
+check "admin API is a 0700 caddy-owned Unix socket: nobody gets no answer, 2019 is closed" admin_socket_closed_to_others
 check "no connection left the lab subnet (nft counter)" egress_clean
+check "no crowdsec.net name was asked and the DNS log sees names (port 53 on 127.0.0.53)" dns_names_clean
 check "crowdsec stopped: request served (fail open) and caddy logged it" fail_open_and_logged
 ((failures == 0)) || die "$failures check(s) failed"
 log "all waf-crowdsec checks passed"

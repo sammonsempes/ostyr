@@ -1,6 +1,6 @@
 use crate::limits::{
-    ADMIN_PORT, DEFAULT_HEALTH_PATH, DEFAULT_INTERVAL_SECONDS, DOUBLE_SLASH, LISTEN_PORT, MAX_BACKENDS, MAX_HOSTS, MAX_HOST_BYTES,
-    MAX_INTERVAL_SECONDS, MAX_LABEL_BYTES, MAX_PATHS, MAX_PATH_BYTES, MAX_PORT_DIGITS, MIN_INTERVAL_SECONDS,
+    ADMIN_PORT, APPSEC_PORT, DEFAULT_HEALTH_PATH, DEFAULT_INTERVAL_SECONDS, DOUBLE_SLASH, LAPI_PORT, LISTEN_PORT, MAX_BACKENDS, MAX_HOSTS,
+    MAX_HOST_BYTES, MAX_INTERVAL_SECONDS, MAX_LABEL_BYTES, MAX_PATHS, MAX_PATH_BYTES, MAX_PORT_DIGITS, MIN_INTERVAL_SECONDS,
 };
 use crate::model::{RawHealth, RawRoute, Route};
 use serde_json::Value;
@@ -112,13 +112,13 @@ pub fn is_local(host: &str) -> bool {
 }
 
 
-/// `host:port` with a valid host and a port from 1 to 65535, never the local admin API or listen port.
+/// `host:port` with a valid host and a port from 1 to 65535, never the local admin API, listen, CrowdSec API or AppSec port.
 pub fn check_backend(backend: &str) -> Result<String, &'static str> {
     let (host, port) = backend.rsplit_once(':').ok_or(BAD_BACKEND)?;
     let digits = port.len() <= MAX_PORT_DIGITS && port.chars().all(|character| character.is_ascii_digit());
     let number = port.parse::<u16>().ok().filter(|value| digits && *value > 0).ok_or(BAD_BACKEND)?;
     let name = check_host(host).map_err(|_| BAD_BACKEND)?;
-    if [ADMIN_PORT, LISTEN_PORT].contains(&number) && is_local(&name) {
+    if [ADMIN_PORT, LISTEN_PORT, LAPI_PORT, APPSEC_PORT].contains(&number) && is_local(&name) {
         Err(BAD_BACKEND)
     } else {
         Ok(format!("{name}:{number}"))
