@@ -651,7 +651,7 @@ nats_conf_matches_golden() {
     mkdir "$work/secrets"
     chmod 0700 "$work/secrets"
     cp "$CH_INIT_FILE" "$work/init.sh"
-    if "$work/init.sh" golden.example >"$work/init.log" 2>&1; then
+    if bash "$work/init.sh" golden.example >"$work/init.log" 2>&1; then
         rendered="$(
             ADMIN_PASSWORD="$(cat "$work/secrets/nats_admin_password")" GATEWAY_PASSWORD="$(cat "$work/secrets/nats_gateway_password")" \
                 SIEM_PASSWORD="$(cat "$work/secrets/nats_siem_password")" METRICS_PASSWORD="$(cat "$work/secrets/nats_metrics_password")" DETECTION_PASSWORD="$(cat "$work/secrets/nats_detection_password")" \
@@ -672,10 +672,10 @@ nats_init_refuses_other_conf() {
     mkdir "$work/secrets"
     chmod 0700 "$work/secrets"
     cp "$CH_INIT_FILE" "$work/init.sh"
-    "$work/init.sh" refuse.example >"$work/first.log" 2>&1 || outcome=1
-    "$work/init.sh" refuse.example >"$work/same.log" 2>&1 || outcome=1
+    bash "$work/init.sh" refuse.example >"$work/first.log" 2>&1 || outcome=1
+    bash "$work/init.sh" refuse.example >"$work/same.log" 2>&1 || outcome=1
     printf '\n' >>"$work/secrets/nats.conf"
-    ! "$work/init.sh" refuse.example >"$work/edited.log" 2>&1 || outcome=1
+    ! bash "$work/init.sh" refuse.example >"$work/edited.log" 2>&1 || outcome=1
     grep -q 'nats.conf is not the file init.sh renders' "$work/edited.log" || outcome=1
     rm -rf "$work"
     [[ "$outcome" -eq 0 ]]
@@ -691,7 +691,7 @@ init_refuses_planted_secrets() {
     mkdir "$work/secrets"
     chmod 0700 "$work/secrets"
     cp "$CH_INIT_FILE" "$work/init.sh"
-    "$work/init.sh" planted.example >"$work/first.log" 2>&1 || outcome=1
+    bash "$work/init.sh" planted.example >"$work/first.log" 2>&1 || outcome=1
     for user in schema ingest reader metrics events; do
         names+=("clickhouse_${user}_password")
     done
@@ -704,17 +704,17 @@ init_refuses_planted_secrets() {
         for plant in "${planted_list[@]}"; do
             printf '%s' "$plant" >"$work/secrets/$name"
             rm -f "$work/secrets/nats.conf" "$work/secrets/clickhouse_users"
-            ! "$work/init.sh" planted.example >"$work/planted.log" 2>&1 || outcome=1
+            ! bash "$work/init.sh" planted.example >"$work/planted.log" 2>&1 || outcome=1
             grep -q "error: .*/secrets/$name is not the 44 base64 characters" "$work/planted.log" || outcome=1
             ! grep -qF -e "${plant:0:20}" "$work/planted.log" || outcome=1
             [[ ! -e "$work/secrets/clickhouse_users" ]] || outcome=1
             [[ "$name" == clickhouse_* || ! -e "$work/secrets/nats.conf" ]] || outcome=1
         done
         printf '%s\0%s' AAAAAAAAAAAAAAAAAAAAAA AAAAAAAAAAAAAAAAAAAAA >"$work/secrets/$name"
-        [[ "$name" != nats_admin_password && "$name" != clickhouse_reader_password ]] || ! "$work/init.sh" planted.example >"$work/planted.log" 2>&1 || outcome=1
+        [[ "$name" != nats_admin_password && "$name" != clickhouse_reader_password ]] || ! bash "$work/init.sh" planted.example >"$work/planted.log" 2>&1 || outcome=1
         cp "$work/good" "$work/secrets/$name"
     done
-    "$work/init.sh" planted.example >"$work/last.log" 2>&1 || outcome=1
+    bash "$work/init.sh" planted.example >"$work/last.log" 2>&1 || outcome=1
     rm -rf "$work"
     [[ "$outcome" -eq 0 ]]
 }
@@ -1042,7 +1042,7 @@ no_other_compose_input() {
 }
 
 dollar_outside_entrypoint() {
-    LC_ALL=C grep -v -x -F -f <(block_scalar_lines) "$COMPOSE_FILE" | grep -q -F '$'
+    [[ -n "$(LC_ALL=C grep -v -x -F -f <(block_scalar_lines) "$COMPOSE_FILE" | grep -F '$')" ]]
 }
 
 no_interpolation() {

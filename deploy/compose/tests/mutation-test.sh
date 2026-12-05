@@ -2,6 +2,8 @@
 # Usage: deploy/compose/tests/mutation-test.sh static
 #        deploy/compose/tests/mutation-test.sh parsed
 # MUTATION_TEST_ONLY=<regex on the mutant name> runs only the matching mutants and does not print the full-proof line.
+# MUTATION_TEST_JOBS=<n> runs n mutants at once (default: online CPUs halved, 1 to 16); the output is printed in the fixed mutant order.
+# MUTATION_TEST_TIMEOUT=<seconds> is the hang guard of each mutant (default 600): a mutant over it is "FAIL <name>: timed out".
 # Runs every mutated copy of compose.yaml (make-mutants.py) through one check and expects it refused by the named check.
 # static: static-test.sh on the host (no Docker). parsed: `docker compose config --format json` and config-check.py, run where Docker is
 # (the lab VM, from inside the compose directory), the mutated copies being written next to compose.yaml. dollar_default, esc_secopt, esc_pgcmd, esc_tmpfs, env_passthrough, bin_capadd, bin_pgsecret, bin_platform_cmd, flow_anchor and flow_alias are refused by the static check
@@ -109,7 +111,28 @@ readonly INTERPOLATION="compose.yaml interpolates no variable outside the entryp
 readonly EXTRA_PORT=$'services:\n  postgres:\n    ports:\n      - "5000:5000"\n'
 readonly MODE="${1:?usage: mutation-test.sh static|parsed}"
 readonly MUTANT_PREFIX="mutant-"
+readonly TIMED_OUT_MARK="@@mutant timed out@@"
+readonly DEFAULT_JOBS_MAX=16
+readonly DEFAULT_TIMEOUT=600
+readonly KILL_GRACE=10
+readonly TIMEOUT_STATUS=124
+readonly KILLED_STATUS=137
 failures=0
+default_jobs=$(($(nproc) / 2))
+default_jobs=$((default_jobs < 1 ? 1 : default_jobs > DEFAULT_JOBS_MAX ? DEFAULT_JOBS_MAX : default_jobs))
+readonly JOBS="${MUTATION_TEST_JOBS:-$default_jobs}"
+readonly MUTANT_TIMEOUT="${MUTATION_TEST_TIMEOUT:-$DEFAULT_TIMEOUT}"
+if ! [[ "$JOBS" =~ ^[1-9][0-9]*$ && "$MUTANT_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'MUTATION_TEST_JOBS and MUTATION_TEST_TIMEOUT must be positive integers\n' >&2
+    exit 2
+fi
+mkdir -p "$COMPOSE_DIR/../../target"
+RUN_ROOT="$(mktemp -d "$COMPOSE_DIR/../../target/mutants.$$.XXXXXX")"
+readonly RUN_ROOT
+trap 'rm -rf "$RUN_ROOT"' EXIT
+sequence=0
+job_ids=()
+job_names=()
 
 declare -A STATIC_REFUSAL=(
     [dash_newline]="$GRAMMAR" [ports_space]="$GRAMMAR" [ports_dquote]="$GRAMMAR" [ports_squote]="$GRAMMAR" [ports_explicit]="$GRAMMAR"
@@ -187,9 +210,58 @@ selected() {
     [[ -z "${MUTATION_TEST_ONLY:-}" || "$1" =~ $MUTATION_TEST_ONLY ]]
 }
 
+run_guarded() {
+    local status=0 output
+    output="$(timeout -k "$KILL_GRACE" "$MUTANT_TIMEOUT" "$@")" || status=$?
+    if [[ "$status" -eq "$TIMEOUT_STATUS" || "$status" -eq "$KILLED_STATUS" ]]; then
+        printf '%s' "$TIMED_OUT_MARK"
+    else
+        printf '%s' "$output"
+    fi
+}
+
+launch() {
+    local function="$1" name="$2" id
+    selected "$name" || return 0
+    sequence=$((sequence + 1))
+    id="$(printf '%05d' "$sequence")"
+    job_ids+=("$id")
+    job_names+=("$function $name")
+    while [[ "$(jobs -rp | wc -l)" -ge "$JOBS" ]]; do
+        wait -n || true
+    done
+    (
+        failures=0
+        scratch="$RUN_ROOT/job-$id"
+        mkdir -p "$scratch"
+        "$@" >"$RUN_ROOT/$id.out" 2>&1 || failures=$((failures + 1))
+        printf '%s\n' "$failures" >"$RUN_ROOT/$id.status"
+    ) &
+}
+
+collect() {
+    local i status
+    wait || true
+    for i in "${!job_ids[@]}"; do
+        cat "$RUN_ROOT/${job_ids[$i]}.out" 2>/dev/null || true
+        if [[ -f "$RUN_ROOT/${job_ids[$i]}.status" ]]; then
+            status="$(cat "$RUN_ROOT/${job_ids[$i]}.status")"
+            failures=$((failures + status))
+        else
+            printf 'FAIL %s: did not run (the job was killed)\n' "${job_names[$i]}"
+            failures=$((failures + 1))
+        fi
+    done
+    job_ids=()
+    job_names=()
+}
+
 report() {
     local description="$1" output="$2" expected="$3"
-    if grep -qxF "FAIL $expected" <<<"$output"; then
+    if [[ "$output" == "$TIMED_OUT_MARK" ]]; then
+        printf 'FAIL %s: timed out\n' "$description"
+        failures=$((failures + 1))
+    elif grep -qxF "FAIL $expected" <<<"$output"; then
         printf 'ok   %s refused by: %s\n' "$description" "$expected"
     else
         printf 'FAIL %s was not refused by: %s\n%s\n' "$description" "$expected" "$output"
@@ -200,7 +272,7 @@ report() {
 static_run() {
     local name="$1" output
     selected "$1" || return 0
-    output="$(STATIC_TEST_SKIP_PLANTED=1 STATIC_TEST_COMPOSE_FILE="$2/$name.yaml" "$TESTS_DIR/static-test.sh" 2>&1 || true)"
+    output="$(run_guarded env STATIC_TEST_SKIP_PLANTED=1 STATIC_TEST_COMPOSE_FILE="$2/$name.yaml" "$TESTS_DIR/static-test.sh" 2>&1)"
     report "static $name" "$output" "${STATIC_REFUSAL[$name]}"
 }
 
@@ -211,25 +283,29 @@ stray_static_run() {
     mkdir -p "$project"
     cp "$COMPOSE_DIR/compose.yaml" "$project/compose.yaml"
     add_stray_input "$name" "$project"
-    output="$(STATIC_TEST_SKIP_PLANTED=1 STATIC_TEST_PROJECT_DIR="$project" STATIC_TEST_COMPOSE_FILE="$project/compose.yaml" "$TESTS_DIR/static-test.sh" 2>&1 || true)"
+    output="$(run_guarded env STATIC_TEST_SKIP_PLANTED=1 STATIC_TEST_PROJECT_DIR="$project" STATIC_TEST_COMPOSE_FILE="$project/compose.yaml" "$TESTS_DIR/static-test.sh" 2>&1)"
     report "static $name" "$output" "${STRAY_REFUSAL[$name]}"
 }
 
 parsed_run() {
-    local name="$1" output
+    local name="$1" output rendered
     selected "$1" || return 0
-    output="$(docker compose --profile "*" -f "$COMPOSE_DIR/$MUTANT_PREFIX$name.yaml" config --format json | python3 -I "$TESTS_DIR/config-check.py" "$COMPOSE_DIR" "$TESTS_DIR/expected-projection.json" || true)"
+    rendered="$(run_guarded docker compose --profile "*" -f "$COMPOSE_DIR/$MUTANT_PREFIX$name.yaml" config --format json || true)"
+    output="$(run_guarded python3 -I "$TESTS_DIR/config-check.py" "$COMPOSE_DIR" "$TESTS_DIR/expected-projection.json" <<<"$rendered" || true)"
+    [[ "$rendered" != "$TIMED_OUT_MARK" ]] || output="$rendered"
     report "parsed $name" "$output" "${PARSED_REFUSAL[$name]}"
 }
 
 stray_parsed_run() {
-    local name="$1" project output
+    local name="$1" project output rendered
     selected "$1" || return 0
     project="$2/$name"
     mkdir -p "$project"
     cp -r "$COMPOSE_DIR/." "$project/"
     add_stray_input "$name" "$project"
-    output="$(cd "$project" && docker compose --profile "*" config --format json | python3 -I "$TESTS_DIR/config-check.py" "$project" "$TESTS_DIR/expected-projection.json" || true)"
+    rendered="$(cd "$project" && run_guarded docker compose --profile "*" config --format json || true)"
+    output="$(run_guarded python3 -I "$TESTS_DIR/config-check.py" "$project" "$TESTS_DIR/expected-projection.json" <<<"$rendered" || true)"
+    [[ "$rendered" != "$TIMED_OUT_MARK" ]] || output="$rendered"
     report "parsed $name" "$output" "${PARSED_REFUSAL[$name]}"
 }
 
@@ -244,7 +320,7 @@ file_static_run() {
         printf 'FAIL file %s: the mutation changed nothing\n' "$name"
         failures=$((failures + 1))
     else
-        output="$(env "$variable=$scratch/$name.file" "STATIC_TEST_EXTRA_KEYS=$extra_keys" "STATIC_TEST_SKIP_PLANTED=$skip_planted" "$TESTS_DIR/static-test.sh" 2>&1 || true)"
+        output="$(run_guarded env "$variable=$scratch/$name.file" "STATIC_TEST_EXTRA_KEYS=$extra_keys" "STATIC_TEST_SKIP_PLANTED=$skip_planted" "$TESTS_DIR/static-test.sh" 2>&1)"
         report "static $name" "$output" "$expected"
     fi
 }
@@ -259,266 +335,267 @@ config_static_run() {
         printf 'FAIL config %s: the mutation changed nothing\n' "$name"
         failures=$((failures + 1))
     else
-        output="$(STATIC_TEST_SKIP_PLANTED=1 STATIC_TEST_CONFIG_DIR="$scratch/config-$name" "$TESTS_DIR/static-test.sh" 2>&1 || true)"
+        output="$(run_guarded env STATIC_TEST_SKIP_PLANTED=1 STATIC_TEST_CONFIG_DIR="$scratch/config-$name" "$TESTS_DIR/static-test.sh" 2>&1)"
         report "static $name" "$output" "$expected"
     fi
 }
 
 file_static_runs() {
     local init="$COMPOSE_DIR/init.sh" compose="$COMPOSE_DIR/compose.yaml" config="$COMPOSE_DIR/config/clickhouse-config.xml" schema="$COMPOSE_DIR/config/clickhouse-schema.sql"
-    file_static_run metrics_select_granted STATIC_TEST_INIT_FILE "$init" 's|GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples|GRANT INSERT, SELECT ON $CLICKHOUSE_DATABASE.metric_samples|' "$CH_USERS"
-    file_static_run events_filter_removed STATIC_TEST_INIT_FILE "$init" '/<filter>tenant = /d' "$CH_USERS"
-    file_static_run events_select_widened STATIC_TEST_INIT_FILE "$init" 's|GRANT SELECT ON $CLICKHOUSE_DATABASE.events</query>|GRANT SELECT ON $CLICKHOUSE_DATABASE.*</query>|' "$CH_USERS"
-    file_static_run events_tenant_moved STATIC_TEST_INIT_FILE "$init" 's|^readonly EVENTS_TENANT=default$|readonly EVENTS_TENANT=other|' "$EVENTS_TENANT_LABEL"
-    file_static_run metrics_rollup_granted STATIC_TEST_INIT_FILE "$init" 's|GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples</query>|&<query>GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_rollup_1m</query>|' "$CH_USERS"
-    file_static_run view_definer_removed STATIC_TEST_CH_SCHEMA_FILE "$schema" '0,/ DEFINER = schema SQL SECURITY DEFINER AS$/s// AS/' "$CH_DEFINER"
-    file_static_run feature_tier_dropped STATIC_TEST_CH_CONFIG_FILE "$config" '/allow_feature_tier/d' "$CH_BOUNDED"
-    file_static_run partition_cap_lowered STATIC_TEST_CH_CONFIG_FILE "$config" 's|</clickhouse>|<max_partitions_per_insert_block>10</max_partitions_per_insert_block>\n&|' "$CH_PARTITION_CAP"
-    file_static_run handlers_defaults_back STATIC_TEST_CH_CONFIG_FILE "$config" 's|<http_handlers>|<http_handlers><defaults/>|' "$CH_NO_PAGE"
-    file_static_run handlers_play_added STATIC_TEST_CH_CONFIG_FILE "$config" 's|<url>/ping</url>|<url>/play</url>|' "$CH_NO_PAGE"
+    launch file_static_run metrics_select_granted STATIC_TEST_INIT_FILE "$init" 's|GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples|GRANT INSERT, SELECT ON $CLICKHOUSE_DATABASE.metric_samples|' "$CH_USERS"
+    launch file_static_run events_filter_removed STATIC_TEST_INIT_FILE "$init" '/<filter>tenant = /d' "$CH_USERS"
+    launch file_static_run events_select_widened STATIC_TEST_INIT_FILE "$init" 's|GRANT SELECT ON $CLICKHOUSE_DATABASE.events</query>|GRANT SELECT ON $CLICKHOUSE_DATABASE.*</query>|' "$CH_USERS"
+    launch file_static_run events_tenant_moved STATIC_TEST_INIT_FILE "$init" 's|^readonly EVENTS_TENANT=default$|readonly EVENTS_TENANT=other|' "$EVENTS_TENANT_LABEL"
+    launch file_static_run metrics_rollup_granted STATIC_TEST_INIT_FILE "$init" 's|GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_samples</query>|&<query>GRANT INSERT ON $CLICKHOUSE_DATABASE.metric_rollup_1m</query>|' "$CH_USERS"
+    launch file_static_run view_definer_removed STATIC_TEST_CH_SCHEMA_FILE "$schema" '0,/ DEFINER = schema SQL SECURITY DEFINER AS$/s// AS/' "$CH_DEFINER"
+    launch file_static_run feature_tier_dropped STATIC_TEST_CH_CONFIG_FILE "$config" '/allow_feature_tier/d' "$CH_BOUNDED"
+    launch file_static_run partition_cap_lowered STATIC_TEST_CH_CONFIG_FILE "$config" 's|</clickhouse>|<max_partitions_per_insert_block>10</max_partitions_per_insert_block>\n&|' "$CH_PARTITION_CAP"
+    launch file_static_run handlers_defaults_back STATIC_TEST_CH_CONFIG_FILE "$config" 's|<http_handlers>|<http_handlers><defaults/>|' "$CH_NO_PAGE"
+    launch file_static_run handlers_play_added STATIC_TEST_CH_CONFIG_FILE "$config" 's|<url>/ping</url>|<url>/play</url>|' "$CH_NO_PAGE"
     local apply="$COMPOSE_DIR/config/clickhouse-apply.sh"
-    file_static_run schema_alter_widened STATIC_TEST_INIT_FILE "$init" 's|GRANT ALTER MODIFY SETTING ON $CLICKHOUSE_DATABASE.events</query>|GRANT ALTER MODIFY SETTING ON $CLICKHOUSE_DATABASE.*</query>|' "$CH_USERS"
-    file_static_run dedup_window_zero STATIC_TEST_CH_APPLY_FILE "$apply" 's|^readonly DEDUP_WINDOW=100000$|readonly DEDUP_WINDOW=0|' "$CH_DEDUP"
-    file_static_run dedup_alter_removed STATIC_TEST_CH_APPLY_FILE "$apply" '/^printf .ALTER TABLE events MODIFY SETTING/d' "$CH_DEDUP"
-    file_static_run dedup_readback_removed STATIC_TEST_CH_APPLY_FILE "$apply" 's|if \[\[ "$window" != "$DEDUP_WINDOW" \]\]; then|if false; then|' "$CH_DEDUP"
+    launch file_static_run schema_alter_widened STATIC_TEST_INIT_FILE "$init" 's|GRANT ALTER MODIFY SETTING ON $CLICKHOUSE_DATABASE.events</query>|GRANT ALTER MODIFY SETTING ON $CLICKHOUSE_DATABASE.*</query>|' "$CH_USERS"
+    launch file_static_run dedup_window_zero STATIC_TEST_CH_APPLY_FILE "$apply" 's|^readonly DEDUP_WINDOW=100000$|readonly DEDUP_WINDOW=0|' "$CH_DEDUP"
+    launch file_static_run dedup_alter_removed STATIC_TEST_CH_APPLY_FILE "$apply" '/^printf .ALTER TABLE events MODIFY SETTING/d' "$CH_DEDUP"
+    launch file_static_run dedup_readback_removed STATIC_TEST_CH_APPLY_FILE "$apply" 's|if \[\[ "$window" != "$DEDUP_WINDOW" \]\]; then|if false; then|' "$CH_DEDUP"
     local natsinit="$COMPOSE_DIR/config/nats-init.sh"
-    file_static_run natsinit_password_argument STATIC_TEST_NATS_INIT_FILE "$natsinit" 's|--user "$USER_NAME" "$@"|--user "$USER_NAME" --password "$NATS_PASSWORD" "$@"|' "$NATSINIT_SCRIPT"
-    file_static_run natsinit_password_file_moved STATIC_TEST_NATS_INIT_FILE "$natsinit" 's|/run/secrets/nats_init_password|/run/secrets/nats_admin_password|' "$NATSINIT_SCRIPT"
-    file_static_run natsinit_stream_edit STATIC_TEST_NATS_INIT_FILE "$natsinit" 's|^        nats_cli stream add "$name"|        nats_cli stream edit "$name" --force\n&|' "$NATSINIT_SCRIPT"
-    file_static_run natsinit_stream_rm STATIC_TEST_NATS_INIT_FILE "$natsinit" 's|^        nats_cli stream add "$name"|        nats_cli stream rm "$name" --force\n&|' "$NATSINIT_SCRIPT"
-    file_static_run natsinit_refusal_text_removed STATIC_TEST_NATS_INIT_FILE "$natsinit" 's| (nothing was changed or deleted)||' "$NATSINIT_SCRIPT"
-    file_static_run natsinit_durable_dropped STATIC_TEST_NATS_INIT_FILE "$natsinit" 's|^for durable in siem-ingest metrics-ingest detection; do|for durable in siem-ingest metrics-ingest; do|' "$NATSINIT_SCRIPT"
-    file_static_run natsinit_events_unbounded STATIC_TEST_NATS_INIT_FILE "$natsinit" 's|^readonly EVENTS_MAX_BYTES=1073741824|readonly EVENTS_MAX_BYTES=-1|' "$NATSINIT_SCRIPT"
-    file_static_run natsinit_field_dropped STATIC_TEST_NATS_INIT_FILE "$natsinit" 's|allow_direct: true, ||' "$NATSINIT_SCRIPT"
-    file_static_run natsinit_uid_moved STATIC_TEST_INIT_FILE "$init" 's|^readonly NATSINIT_UID=65525$|readonly NATSINIT_UID=65526|' "$NATSINIT_INIT"
-    file_static_run natsinit_copy_source_moved STATIC_TEST_INIT_FILE "$init" 's|^make_copy_file nats_init_password nats_admin_password$|make_copy_file nats_init_password nats_gateway_password|' "$NATSINIT_INIT"
-    file_static_run gateway_san_widened STATIC_TEST_INIT_FILE "$init" 's|DNS:gateway "$scratch"|DNS:gateway,DNS:platform "$scratch"|' "$GATEWAY_SAN"
-    file_static_run service_name_dropped STATIC_TEST_INIT_FILE "$init" '/^readonly SERVICE_NAMES=/s| zitadeladmin)|)|' "$INIT_SERVICES"
-    file_static_run compose_service_added STATIC_TEST_COMPOSE_FILE "$compose" 's|^  chschema:$|  state:\n    image: x\n&|' "$INIT_SERVICES"
-    file_static_run compose_digit_service_added STATIC_TEST_COMPOSE_FILE "$compose" 's|^  chschema:$|  redis2:\n    image: x\n&|' "$INIT_SERVICES" redis2
-    file_static_run gateway_condition_disabled STATIC_TEST_INIT_FILE "$init" 's|if \[\[ "$actual" != "$expected" \]\]; then|if false; then|' "$INIT_BEHAVES"
-    file_static_run nats_create_export STATIC_TEST_INIT_FILE "$init" 's|accounts: \[$account\] }$|&\n        { service: "$JS.API.CONSUMER.CREATE.x", accounts: [$account] }|' "$NATS_SCOPED"
-    file_static_run nats_dead_to_gateway STATIC_TEST_INIT_FILE "$init" 's|accounts: \[SIEM, METRICS, DETECTION\] }|accounts: [SIEM, METRICS, DETECTION, GATEWAY] }|' "$NATS_SCOPED"
-    file_static_run nats_inbox_shared STATIC_TEST_INIT_FILE "$init" 's|"_INBOX_$user.>"|"_INBOX.>"|' "$NATS_SCOPED"
-    file_static_run nats_durable_shared STATIC_TEST_INIT_FILE "$init" 's| METRICS:metrics_ingest:metrics-ingest | METRICS:metrics_ingest:siem-ingest |' "$NATS_SCOPED"
-    file_static_run nats_stream_delete_export STATIC_TEST_INIT_FILE "$init" 's|^            { service: "$NATS_DEAD_SUBJECT", accounts: \[SIEM, METRICS, DETECTION\] }$|&\n            { service: "$JS.API.STREAM.DELETE.events", accounts: [SIEM] }|' "$NATS_GOLDEN"
-    file_static_run nats_stream_delete_import STATIC_TEST_INIT_FILE "$init" 's|^            { service: { account: EVENTS, subject: "$NATS_DEAD_SUBJECT" } }$|&\n            { service: { account: EVENTS, subject: "$JS.API.STREAM.DELETE.events" } }|' "$NATS_GOLDEN"
-    file_static_run nats_stream_delete_allow STATIC_TEST_INIT_FILE "$init" 's|^                        "$NATS_DEAD_SUBJECT"$|&\n                        "$JS.API.STREAM.DELETE.events"|' "$NATS_GOLDEN"
-    file_static_run nats_extra_subscribe STATIC_TEST_INIT_FILE "$init" 's|subscribe: { allow: \["_INBOX_$user.>"\] }|subscribe: { allow: ["_INBOX_$user.>", "events.*"] }|' "$NATS_GOLDEN"
-    file_static_run nats_variable_widening STATIC_TEST_INIT_FILE "$init" 's|^nats_consumer_account() {$|WIDEN=events.x\n&|; s|^                        "$NATS_DEAD_SUBJECT"$|&\n                        "\\$JS.API.STREAM.DELETE.$WIDEN"|' "$NATS_GOLDEN"
-    file_static_run nats_second_accounts_block STATIC_TEST_INIT_FILE "$init" 's|^$(nats_accounts "$admin_password".*$|&\naccounts { EVIL { jetstream: enabled } }|' "$NATS_GOLDEN"
-    file_static_run nats_include_added STATIC_TEST_INIT_FILE "$init" 's|^tls {$|include /run/secrets/evil.conf\n&|' "$NATS_GOLDEN"
-    file_static_run nats_authorization_block STATIC_TEST_INIT_FILE "$init" 's|^$(nats_accounts "$admin_password".*$|authorization { token: x }\n&|' "$NATS_GOLDEN"
-    file_static_run nats_accounts_redefined STATIC_TEST_INIT_FILE "$init" 's|^make_nats_conf() {$|nats_accounts() { printf "accounts { }\\n"; }\n\n&|' "$NATS_GOLDEN"
-    file_static_run nats_jetstream_widened STATIC_TEST_INIT_FILE "$init" 's|^                        "$NATS_DEAD_SUBJECT"$|&\n                        "\\$JS.API.STREAM.DELETE.events"|' "$NATS_GOLDEN"
-    file_static_run nats_refusal_removed STATIC_TEST_INIT_FILE "$init" '/^make_nats_conf() {$/,/^make_clickhouse_users() {$/s|if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then|if false; then|' "$NATS_REFUSES"
-    file_static_run nats_detection_dead_dropped STATIC_TEST_INIT_FILE "$init" 's|accounts: \[SIEM, METRICS, DETECTION\] }|accounts: [SIEM, METRICS] }|' "$NATS_SCOPED"
-    file_static_run nats_detection_durable_shared STATIC_TEST_INIT_FILE "$init" 's|DETECTION:detection:detection)|DETECTION:detection:siem-ingest)|' "$NATS_SCOPED"
-    file_static_run metrics_pg_copy_source_moved STATIC_TEST_INIT_FILE "$init" 's|^make_copy_file metrics_pg_password pg_service_password$|make_copy_file metrics_pg_password pg_password|' "$METRICS_CMDB"
-    file_static_run metrics_pg_mode_widened STATIC_TEST_INIT_FILE "$init" 's#playbooks_pg_password | metrics_pg_password |#playbooks_pg_password |#' "$METRICS_CMDB"
-    file_static_run metrics_pg_owner_moved STATIC_TEST_INIT_FILE "$init" 's#nats_metrics_password | metrics_pg_password) printf#nats_metrics_password) printf#' "$METRICS_CMDB"
-    config_static_run metrics_pg_host_moved metrics-ingest.yaml 's|^  host: postgres|  host: pg|' "$METRICS_CMDB"
-    config_static_run metrics_pg_superuser metrics-ingest.yaml 's|^  user: ostyr_service|  user: postgres|' "$METRICS_CMDB"
-    config_static_run metrics_pg_superuser_secret metrics-ingest.yaml 's|/run/secrets/metrics_pg_password|/run/secrets/pg_password|' "$INGEST_SECRETS"
-    file_static_run detection_uid_moved STATIC_TEST_INIT_FILE "$init" 's|^readonly DETECTION_UID=65526$|readonly DETECTION_UID=65527|' "$DETECTION_INIT"
-    file_static_run detection_copy_source_moved STATIC_TEST_INIT_FILE "$init" 's|^make_copy_file detection_pg_password pg_service_password$|make_copy_file detection_pg_password pg_password|' "$DETECTION_INIT"
-    file_static_run detection_copy_mode_widened STATIC_TEST_INIT_FILE "$init" 's#metricalerts_clickhouse_password | detection_pg_password |#metricalerts_clickhouse_password |#' "$DETECTION_INIT"
-    file_static_run certs_owner_moved STATIC_TEST_INIT_FILE "$init" 's#^    certs_pg_password) printf .*$#    certs_pg_password) printf "0:0" ;;#' "$CERTS_INIT"
-    file_static_run certs_mode_widened STATIC_TEST_INIT_FILE "$init" 's#| nats_init_password | certs_pg_password) printf#| nats_init_password) printf#' "$CERTS_INIT"
-    file_static_run certs_copy_source_moved STATIC_TEST_INIT_FILE "$init" 's|^make_copy_file certs_pg_password pg_service_password$|make_copy_file certs_pg_password pg_password|' "$CERTS_INIT"
-    file_static_run image_binary_missing STATIC_TEST_DOCKERFILE "$COMPOSE_DIR/image/Dockerfile" 's| ostyr-detect | |' "$IMAGE_BINARIES"
-    file_static_run detection_state_mode_removed STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" '/^chmod 0700 "$OUT_DIR\/detection-state"/d' "$DETECTION_STATE_PRIVATE"
-    file_static_run detection_state_file_mode_removed STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" '/^chmod 0600 "$OUT_DIR\/detection-state/d' "$DETECTION_STATE_PRIVATE"
-    file_static_run build_binary_mode_removed STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" '/^chmod 0755 "$OUT_DIR"\/ostyr-\*$/d' "$BINARIES_EXECUTABLE"
-    file_static_run build_bin_missing STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" 's| -p detection --bin ostyr-detect||' "$IMAGE_BINARIES"
-    file_static_run build_copy_missing STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" 's| target/release/ostyr-detect||' "$IMAGE_BINARIES"
+    launch file_static_run natsinit_password_argument STATIC_TEST_NATS_INIT_FILE "$natsinit" 's|--user "$USER_NAME" "$@"|--user "$USER_NAME" --password "$NATS_PASSWORD" "$@"|' "$NATSINIT_SCRIPT"
+    launch file_static_run natsinit_password_file_moved STATIC_TEST_NATS_INIT_FILE "$natsinit" 's|/run/secrets/nats_init_password|/run/secrets/nats_admin_password|' "$NATSINIT_SCRIPT"
+    launch file_static_run natsinit_stream_edit STATIC_TEST_NATS_INIT_FILE "$natsinit" 's|^        nats_cli stream add "$name"|        nats_cli stream edit "$name" --force\n&|' "$NATSINIT_SCRIPT"
+    launch file_static_run natsinit_stream_rm STATIC_TEST_NATS_INIT_FILE "$natsinit" 's|^        nats_cli stream add "$name"|        nats_cli stream rm "$name" --force\n&|' "$NATSINIT_SCRIPT"
+    launch file_static_run natsinit_refusal_text_removed STATIC_TEST_NATS_INIT_FILE "$natsinit" 's| (nothing was changed or deleted)||' "$NATSINIT_SCRIPT"
+    launch file_static_run natsinit_durable_dropped STATIC_TEST_NATS_INIT_FILE "$natsinit" 's|^for durable in siem-ingest metrics-ingest detection; do|for durable in siem-ingest metrics-ingest; do|' "$NATSINIT_SCRIPT"
+    launch file_static_run natsinit_events_unbounded STATIC_TEST_NATS_INIT_FILE "$natsinit" 's|^readonly EVENTS_MAX_BYTES=1073741824|readonly EVENTS_MAX_BYTES=-1|' "$NATSINIT_SCRIPT"
+    launch file_static_run natsinit_field_dropped STATIC_TEST_NATS_INIT_FILE "$natsinit" 's|allow_direct: true, ||' "$NATSINIT_SCRIPT"
+    launch file_static_run natsinit_uid_moved STATIC_TEST_INIT_FILE "$init" 's|^readonly NATSINIT_UID=65525$|readonly NATSINIT_UID=65526|' "$NATSINIT_INIT"
+    launch file_static_run natsinit_copy_source_moved STATIC_TEST_INIT_FILE "$init" 's|^make_copy_file nats_init_password nats_admin_password$|make_copy_file nats_init_password nats_gateway_password|' "$NATSINIT_INIT"
+    launch file_static_run gateway_san_widened STATIC_TEST_INIT_FILE "$init" 's|DNS:gateway "$scratch"|DNS:gateway,DNS:platform "$scratch"|' "$GATEWAY_SAN"
+    launch file_static_run service_name_dropped STATIC_TEST_INIT_FILE "$init" '/^readonly SERVICE_NAMES=/s| zitadeladmin)|)|' "$INIT_SERVICES"
+    launch file_static_run compose_service_added STATIC_TEST_COMPOSE_FILE "$compose" 's|^  chschema:$|  state:\n    image: x\n&|' "$INIT_SERVICES"
+    launch file_static_run compose_digit_service_added STATIC_TEST_COMPOSE_FILE "$compose" 's|^  chschema:$|  redis2:\n    image: x\n&|' "$INIT_SERVICES" redis2
+    launch file_static_run gateway_condition_disabled STATIC_TEST_INIT_FILE "$init" 's|if \[\[ "$actual" != "$expected" \]\]; then|if false; then|' "$INIT_BEHAVES"
+    launch file_static_run nats_create_export STATIC_TEST_INIT_FILE "$init" 's|accounts: \[$account\] }$|&\n        { service: "$JS.API.CONSUMER.CREATE.x", accounts: [$account] }|' "$NATS_SCOPED"
+    launch file_static_run nats_dead_to_gateway STATIC_TEST_INIT_FILE "$init" 's|accounts: \[SIEM, METRICS, DETECTION\] }|accounts: [SIEM, METRICS, DETECTION, GATEWAY] }|' "$NATS_SCOPED"
+    launch file_static_run nats_inbox_shared STATIC_TEST_INIT_FILE "$init" 's|"_INBOX_$user.>"|"_INBOX.>"|' "$NATS_SCOPED"
+    launch file_static_run nats_durable_shared STATIC_TEST_INIT_FILE "$init" 's| METRICS:metrics_ingest:metrics-ingest | METRICS:metrics_ingest:siem-ingest |' "$NATS_SCOPED"
+    launch file_static_run nats_stream_delete_export STATIC_TEST_INIT_FILE "$init" 's|^            { service: "$NATS_DEAD_SUBJECT", accounts: \[SIEM, METRICS, DETECTION\] }$|&\n            { service: "$JS.API.STREAM.DELETE.events", accounts: [SIEM] }|' "$NATS_GOLDEN"
+    launch file_static_run nats_stream_delete_import STATIC_TEST_INIT_FILE "$init" 's|^            { service: { account: EVENTS, subject: "$NATS_DEAD_SUBJECT" } }$|&\n            { service: { account: EVENTS, subject: "$JS.API.STREAM.DELETE.events" } }|' "$NATS_GOLDEN"
+    launch file_static_run nats_stream_delete_allow STATIC_TEST_INIT_FILE "$init" 's|^                        "$NATS_DEAD_SUBJECT"$|&\n                        "$JS.API.STREAM.DELETE.events"|' "$NATS_GOLDEN"
+    launch file_static_run nats_extra_subscribe STATIC_TEST_INIT_FILE "$init" 's|subscribe: { allow: \["_INBOX_$user.>"\] }|subscribe: { allow: ["_INBOX_$user.>", "events.*"] }|' "$NATS_GOLDEN"
+    launch file_static_run nats_variable_widening STATIC_TEST_INIT_FILE "$init" 's|^nats_consumer_account() {$|WIDEN=events.x\n&|; s|^                        "$NATS_DEAD_SUBJECT"$|&\n                        "\\$JS.API.STREAM.DELETE.$WIDEN"|' "$NATS_GOLDEN"
+    launch file_static_run nats_second_accounts_block STATIC_TEST_INIT_FILE "$init" 's|^$(nats_accounts "$admin_password".*$|&\naccounts { EVIL { jetstream: enabled } }|' "$NATS_GOLDEN"
+    launch file_static_run nats_include_added STATIC_TEST_INIT_FILE "$init" 's|^tls {$|include /run/secrets/evil.conf\n&|' "$NATS_GOLDEN"
+    launch file_static_run nats_authorization_block STATIC_TEST_INIT_FILE "$init" 's|^$(nats_accounts "$admin_password".*$|authorization { token: x }\n&|' "$NATS_GOLDEN"
+    launch file_static_run nats_accounts_redefined STATIC_TEST_INIT_FILE "$init" 's|^make_nats_conf() {$|nats_accounts() { printf "accounts { }\\n"; }\n\n&|' "$NATS_GOLDEN"
+    launch file_static_run nats_jetstream_widened STATIC_TEST_INIT_FILE "$init" 's|^                        "$NATS_DEAD_SUBJECT"$|&\n                        "\\$JS.API.STREAM.DELETE.events"|' "$NATS_GOLDEN"
+    launch file_static_run nats_refusal_removed STATIC_TEST_INIT_FILE "$init" '/^make_nats_conf() {$/,/^make_clickhouse_users() {$/s|if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then|if false; then|' "$NATS_REFUSES"
+    launch file_static_run nats_detection_dead_dropped STATIC_TEST_INIT_FILE "$init" 's|accounts: \[SIEM, METRICS, DETECTION\] }|accounts: [SIEM, METRICS] }|' "$NATS_SCOPED"
+    launch file_static_run nats_detection_durable_shared STATIC_TEST_INIT_FILE "$init" 's|DETECTION:detection:detection)|DETECTION:detection:siem-ingest)|' "$NATS_SCOPED"
+    launch file_static_run metrics_pg_copy_source_moved STATIC_TEST_INIT_FILE "$init" 's|^make_copy_file metrics_pg_password pg_service_password$|make_copy_file metrics_pg_password pg_password|' "$METRICS_CMDB"
+    launch file_static_run metrics_pg_mode_widened STATIC_TEST_INIT_FILE "$init" 's#playbooks_pg_password | metrics_pg_password |#playbooks_pg_password |#' "$METRICS_CMDB"
+    launch file_static_run metrics_pg_owner_moved STATIC_TEST_INIT_FILE "$init" 's#nats_metrics_password | metrics_pg_password) printf#nats_metrics_password) printf#' "$METRICS_CMDB"
+    launch config_static_run metrics_pg_host_moved metrics-ingest.yaml 's|^  host: postgres|  host: pg|' "$METRICS_CMDB"
+    launch config_static_run metrics_pg_superuser metrics-ingest.yaml 's|^  user: ostyr_service|  user: postgres|' "$METRICS_CMDB"
+    launch config_static_run metrics_pg_superuser_secret metrics-ingest.yaml 's|/run/secrets/metrics_pg_password|/run/secrets/pg_password|' "$INGEST_SECRETS"
+    launch file_static_run detection_uid_moved STATIC_TEST_INIT_FILE "$init" 's|^readonly DETECTION_UID=65526$|readonly DETECTION_UID=65527|' "$DETECTION_INIT"
+    launch file_static_run detection_copy_source_moved STATIC_TEST_INIT_FILE "$init" 's|^make_copy_file detection_pg_password pg_service_password$|make_copy_file detection_pg_password pg_password|' "$DETECTION_INIT"
+    launch file_static_run detection_copy_mode_widened STATIC_TEST_INIT_FILE "$init" 's#metricalerts_clickhouse_password | detection_pg_password |#metricalerts_clickhouse_password |#' "$DETECTION_INIT"
+    launch file_static_run certs_owner_moved STATIC_TEST_INIT_FILE "$init" 's#^    certs_pg_password) printf .*$#    certs_pg_password) printf "0:0" ;;#' "$CERTS_INIT"
+    launch file_static_run certs_mode_widened STATIC_TEST_INIT_FILE "$init" 's#| nats_init_password | certs_pg_password) printf#| nats_init_password) printf#' "$CERTS_INIT"
+    launch file_static_run certs_copy_source_moved STATIC_TEST_INIT_FILE "$init" 's|^make_copy_file certs_pg_password pg_service_password$|make_copy_file certs_pg_password pg_password|' "$CERTS_INIT"
+    launch file_static_run image_binary_missing STATIC_TEST_DOCKERFILE "$COMPOSE_DIR/image/Dockerfile" 's| ostyr-detect | |' "$IMAGE_BINARIES"
+    launch file_static_run detection_state_mode_removed STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" '/^chmod 0700 "$OUT_DIR\/detection-state"/d' "$DETECTION_STATE_PRIVATE"
+    launch file_static_run detection_state_file_mode_removed STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" '/^chmod 0600 "$OUT_DIR\/detection-state/d' "$DETECTION_STATE_PRIVATE"
+    launch file_static_run build_binary_mode_removed STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" '/^chmod 0755 "$OUT_DIR"\/ostyr-\*$/d' "$BINARIES_EXECUTABLE"
+    launch file_static_run build_bin_missing STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" 's| -p detection --bin ostyr-detect||' "$IMAGE_BINARIES"
+    launch file_static_run build_copy_missing STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" 's| target/release/ostyr-detect||' "$IMAGE_BINARIES"
     local zr="$COMPOSE_DIR/config/zitadel-runtime.yaml" zi="$COMPOSE_DIR/config/zitadel-init.sh" zp="$COMPOSE_DIR/config/zitadel.yaml"
-    file_static_run zitadel_login_client_widened STATIC_TEST_ZITADEL_RUNTIME "$zr" 's|^        - "session.delete"$|&\n        - "user.write"|' "$ZITADEL_AUTHZ"
-    file_static_run zitadel_other_role_widened STATIC_TEST_ZITADEL_RUNTIME "$zr" '0,/^    - Role: "ORG_OWNER"$/s|||' "$ZITADEL_AUTHZ"
-    file_static_run zitadel_tarpit_on STATIC_TEST_ZITADEL_RUNTIME "$zr" 's|^    MinFailedAttempts: 1000000$|    MinFailedAttempts: 5|' "$ZITADEL_RUNTIME"
-    file_static_run zitadel_tarpit_max STATIC_TEST_ZITADEL_RUNTIME "$zr" 's|^    MaxDuration: 0s$|    MaxDuration: 10s|' "$ZITADEL_RUNTIME"
-    file_static_run zitadel_external_domain STATIC_TEST_ZITADEL_RUNTIME "$zr" 's|^ExternalDomain: zitadel$|ExternalDomain: localhost|' "$ZITADEL_RUNTIME"
-    file_static_run zitadel_unknown_role STATIC_TEST_ZITADEL_PROVISIONING "$zp" 's|^  - auditor$|  - auditor\n  - superadmin|' "$ZITADEL_ROLES"
-    file_static_run zitadel_role_dropped STATIC_TEST_ZITADEL_PROVISIONING "$zp" '/^  - reader$/d' "$ZITADEL_ROLES"
+    launch file_static_run zitadel_login_client_widened STATIC_TEST_ZITADEL_RUNTIME "$zr" 's|^        - "session.delete"$|&\n        - "user.write"|' "$ZITADEL_AUTHZ"
+    launch file_static_run zitadel_other_role_widened STATIC_TEST_ZITADEL_RUNTIME "$zr" '0,/^    - Role: "ORG_OWNER"$/s|||' "$ZITADEL_AUTHZ"
+    launch file_static_run zitadel_tarpit_on STATIC_TEST_ZITADEL_RUNTIME "$zr" 's|^    MinFailedAttempts: 1000000$|    MinFailedAttempts: 5|' "$ZITADEL_RUNTIME"
+    launch file_static_run zitadel_tarpit_max STATIC_TEST_ZITADEL_RUNTIME "$zr" 's|^    MaxDuration: 0s$|    MaxDuration: 10s|' "$ZITADEL_RUNTIME"
+    launch file_static_run zitadel_external_domain STATIC_TEST_ZITADEL_RUNTIME "$zr" 's|^ExternalDomain: zitadel$|ExternalDomain: localhost|' "$ZITADEL_RUNTIME"
+    launch file_static_run zitadel_unknown_role STATIC_TEST_ZITADEL_PROVISIONING "$zp" 's|^  - auditor$|  - auditor\n  - superadmin|' "$ZITADEL_ROLES"
+    launch file_static_run zitadel_role_dropped STATIC_TEST_ZITADEL_PROVISIONING "$zp" '/^  - reader$/d' "$ZITADEL_ROLES"
     local za="$COMPOSE_DIR/config/zitadel-admin.sh"
-    file_static_run zitadeladmin_password_in_argv STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|--rawfile password "\$WORK/password"|--arg password "$(cat "$WORK/password")"|' "$ZITADEL_ADMIN_ARGV"
-    file_static_run zitadeladmin_code_in_argv STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|--rawfile code "\$WORK/code"|--arg code "$(cat "$WORK/code")"|' "$ZITADEL_ADMIN_ARGV"
-    file_static_run zitadeladmin_trace STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|^set -eu$|set -eux|' "$ZITADEL_ADMIN_ARGV"
-    file_static_run zitadeladmin_pending_dropped STATIC_TEST_ZITADEL_ADMIN_FILE "$za" '/^    write_credentials pending$/d' "$ZITADEL_ADMIN_ARGV"
-    file_static_run zitadeladmin_secret_after_check STATIC_TEST_ZITADEL_ADMIN_FILE "$za" '/^    write_credentials pending "\$secret"$/d' "$ZITADEL_ADMIN_ARGV"
-    file_static_run zitadeladmin_finished_early STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|^    write_credentials pending$|    write_credentials finished|' "$ZITADEL_ADMIN_ARGV"
-    file_static_run zitadeladmin_umask_dropped STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|^umask 077$|umask 022|' "$ZITADEL_ADMIN_ARGV"
-    file_static_run zitadeladmin_existing_user_allowed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|^    \[ -z "\$ADMIN_ID" \] .*$|    true|' "$ZITADEL_ADMIN_ARGV"
-    file_static_run zitadeladmin_unfinished_file_allowed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|^    if \[ -e "\$WORK_FILE" \] .*$|    if false; then|' "$ZITADEL_ADMIN_ARGV"
-    file_static_run zitadeladmin_lockout_unchecked STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|the lockout policy of the tenant organisation is not 0/0|ok|' "$ZITADEL_ADMIN_ARGV"
-    file_static_run zitadeladmin_cut_removed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|"\$((total - MESSAGE_BYTES))"|0|' "$ZITADEL_ADMIN_CUT"
-    file_static_run zitadeladmin_cut_longer STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|^readonly MESSAGE_BYTES=200$|readonly MESSAGE_BYTES=2000|' "$ZITADEL_ADMIN_CUT"
-    file_static_run zitadeladmin_control_bytes_kept STATIC_TEST_ZITADEL_ADMIN_FILE "$za" "s|tr -c 'A-Za-z0-9._:/ ,-' '?'|cat|" "$ZITADEL_ADMIN_CUT"
-    file_static_run zitadeladmin_fail_unbounded STATIC_TEST_ZITADEL_ADMIN_FILE "$za" "s|\"\$(bounded \"\$1\")\" >&2|\"\$1\" >\&2|" "$ZITADEL_ADMIN_CUT"
-    file_static_run zitadeladmin_find_check_removed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" '/^    \[ -z "\$ADMIN_ID" \] || is_id /d' "$ZITADEL_ADMIN_VALUES"
-    file_static_run zitadeladmin_create_check_removed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" '/^    is_id "\$ADMIN_ID" || fail/d' "$ZITADEL_ADMIN_VALUES"
-    file_static_run zitadeladmin_org_check_removed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" '/^    is_id "\$ORG_ID" || fail/d' "$ZITADEL_ADMIN_VALUES"
-    file_static_run zitadeladmin_project_check_removed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" '/^    is_id "\$PROJECT_ID" || fail/d' "$ZITADEL_ADMIN_VALUES"
-    file_static_run zitadeladmin_secret_check_removed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" '/^    is_totp_secret "\$secret" || fail/d' "$ZITADEL_ADMIN_VALUES"
-    file_static_run zitadeladmin_id_digits_unchecked STATIC_TEST_ZITADEL_ADMIN_FILE "$za" "s/^    '' | \*\[!0-9\]\*) return 1 ;;\$/    '') return 1 ;;/" "$ZITADEL_ADMIN_VALUES"
-    file_static_run zitadeladmin_secret_alphabet_unchecked STATIC_TEST_ZITADEL_ADMIN_FILE "$za" "s/^    '' | \*\[!A-Z2-7\]\*) return 1 ;;\$/    '') return 1 ;;/" "$ZITADEL_ADMIN_VALUES"
-    file_static_run zitadeladmin_id_per_line STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's/^    is_id "\$ADMIN_ID" || fail/    printf "%s" "$ADMIN_ID" | grep -Eq "^[0-9]{1,32}$" || fail/;s/^    \[ "\${#1}" -le .*$/    true/' "$ZITADEL_ADMIN_VALUES"
-    file_static_run zitadeladmin_dead_connection_unnamed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's/^        || fail "\$method \$path got no answer from zitadel"$/        || true/' "$ZITADEL_ADMIN_DEAD"
-    file_static_run zitadeladmin_totp_step_drifted STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|^readonly TOTP_STEP=30$|readonly TOTP_STEP=31|' "$ZITADEL_ADMIN_HELPERS"
-    file_static_run zitadeladmin_totp_offset_drifted STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|cut -c40|cut -c39|' "$ZITADEL_ADMIN_HELPERS"
-    file_static_run zitadelinit_platform_file_unrenamed STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    mv -f "\$STAGED_PLATFORM"/d' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_platform_file_without_login_uri STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|login_base_uri: %s\\norganisation_id|organisation_id|' "$ZITADEL_VALIDATES"
-    file_static_run zitadel_enrol_third_permission STATIC_TEST_ZITADEL_RUNTIME "$zr" '/ORG_OSTYR_ENROL/,$s|^        - "user.read"$|&\n        - "user.write"|' "$ZITADEL_AUTHZ"
-    file_static_run zitadel_enrol_user_write STATIC_TEST_ZITADEL_RUNTIME "$zr" '/ORG_OSTYR_ENROL/,$s|"user.credential.write"|"user.write"|' "$ZITADEL_AUTHZ"
-    file_static_run zitadel_enrol_passkey_write STATIC_TEST_ZITADEL_RUNTIME "$zr" '/ORG_OSTYR_ENROL/,$s|^        - "user.credential.write"$|&\n        - "user.passkey.write"|' "$ZITADEL_AUTHZ"
-    file_static_run zitadel_enrol_instance_wide STATIC_TEST_ZITADEL_RUNTIME "$zr" 's|ORG_OSTYR_ENROL|IAM_OSTYR_ENROL|' "$ZITADEL_AUTHZ"
-    file_static_run zitadel_enrol_role_renamed_in_init STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^readonly ENROL_ROLE=ORG_OSTYR_ENROL$|readonly ENROL_ROLE=ORG_OSTYR_ENROLE|' "$ZITADEL_AUTHZ"
-    file_static_run zitadelinit_permission_check_v2_dropped STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|,permissionCheckV2:true}|}|' "$ZITADEL_PERMISSION_CHECK"
-    file_static_run zitadelinit_permission_check_v2_false STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|,permissionCheckV2:true}|,permissionCheckV2:false}|' "$ZITADEL_PERMISSION_CHECK"
-    file_static_run zitadelinit_permission_check_v2_unread STATIC_TEST_ZITADEL_INIT_FILE "$zi" "s|permission check v2 feature did not stick|permission check v2 feature is odd|" "$ZITADEL_PERMISSION_CHECK"
-    file_static_run zitadelinit_enrol_token_in_settings STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^readonly STAGED_ENROL=.*|readonly STAGED_ENROL="$SETTINGS_DIR/.enrol-client.pat.new"|' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_token_alphabet_dropped STATIC_TEST_ZITADEL_INIT_FILE "$zi" "s|tr -d 'A-Za-z0-9._-' <\"\\\$1\"|cat <\"\\\$1\"|" "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_token_alphabet_widened STATIC_TEST_ZITADEL_INIT_FILE "$zi" "s|tr -d 'A-Za-z0-9._-'|tr -d 'A-Za-z0-9._ ;-'|" "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_state_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^        check_enrol_state "\$live_org"$/d' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_members_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    check_enrol_members "\$org" "\$LIVE_ENROL_ID"$/d' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_strict_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    check_enrol_memberships "\$ORG_ID" "\$ENROL_ID" strict$/d' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_loose_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^        check_enrol_memberships "\$org" "\$LIVE_ENROL_ID" loose$/d' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_grants_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|the enrolment user holds a user grant|ok|' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_roles_not_exact STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|\$found\[0\].roles == \[\$role\]|$found[0].roles != []|' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_strict_accepts_none STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|then \$shape == "loose"|then true|' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_prune_removed STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^prune_enrol_credentials$/d' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_prune_tokens_removed STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^            must DELETE "\/management\/v1\/users\/\$ENROL_ID\/pats\/\$id" "\$ORG_ID"$/d' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_prune_keys_removed STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^            must DELETE "\/management\/v1\/users\/\$ENROL_ID\/keys\/\$id" "\$ORG_ID"$/d' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_prune_secret_removed STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^            must DELETE "\/management\/v1\/users\/\$ENROL_ID\/secret" "\$ORG_ID"$/d' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_expiry_moved STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^readonly ENROL_PAT_EXPIRY=.*|readonly ENROL_PAT_EXPIRY=2099-01-01T00:00:00Z|' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_expiry_unread STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|and .expirationDate == \$expiry|and .expirationDate != null|' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_selfcheck_removed STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    CALL_TOKEN_FILE="\$ENROL_TOKEN_FILE"$/d' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_token_in_argv STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|--arg expiry "\$ENROL_PAT_EXPIRY"|--arg expiry "$ENROL_PAT_EXPIRY" --arg token "$(cat "$WORK/enrol-token")"|' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_commit_removed STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^        mv -f "\$STAGED_ENROL" "\$ENROL_TOKEN_FILE"$/d' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_before_decoy STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^ensure_decoy$|ensure_enrol|' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_response_unbounded STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's| --max-filesize "\$MAX_RESPONSE_BYTES"||' "$ZITADEL_ENROL_INIT"
-    file_static_run zitadelinit_enrol_kept_with_extra_token STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's#(\$found | length) == 1 and \$found\[0\].id#($found | length) >= 1 and $found[0].id#' "$ZITADEL_ENROL_INIT"
-    file_static_run build_account_store_mode_removed STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" '/^chmod 0600 "\$OUT_DIR\/state\/accounts.json"$/d' "$ACCOUNT_STORE"
-    file_static_run build_account_store_removed STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" '/accounts.json"$/{/^printf/d}' "$ACCOUNT_STORE"
-    file_static_run zitadelinit_key_chmod_removed STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^chmod 0600 "$ADMIN_KEY"$/d' "$ZITADEL_ARGV"
-    file_static_run zitadelinit_key_copy_kept STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    rm -f "$WORK\/key.pem"$/d' "$ZITADEL_ARGV"
-    file_static_run zitadelinit_bearer_in_argv STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|--header "@$WORK/headers"|--header "Authorization: Bearer $(cat "$WORK/token")"|' "$ZITADEL_ARGV"
-    file_static_run zitadelinit_deletes_every_human STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^readonly SETUP_HUMAN=setup-human@ostyr-instance-admin.zitadel$|readonly SETUP_HUMAN=ostyr-admin|' "$ZITADEL_ARGV"
-    file_static_run zitadelinit_trace STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^set -eu$|set -eux|' "$ZITADEL_ARGV"
-    file_static_run zitadelinit_unknown_role_allowed STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|BUILT_IN_ROLES=.reader analyst responder administrator auditor.|BUILT_IN_ROLES="reader analyst responder administrator auditor superadmin"|' "$ZITADEL_REFUSES"
-    file_static_run zitadelinit_disagreement_dropped STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|the live project roles disagree with the provisioning file|ok|' "$ZITADEL_REFUSES"
-    file_static_run zitadelinit_mfa_dropped STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|\.forceMfa = true | |' "$ZITADEL_REFUSES"
-    file_static_run zitadelinit_register_allowed STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|\.allowRegister = false|.allowRegister = true|' "$ZITADEL_REFUSES"
-    file_static_run zitadelinit_newline_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/does not end with a newline/d' "$ZITADEL_VALIDATION"
-    file_static_run zitadelinit_two_role_words STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/must hold exactly one role word/d' "$ZITADEL_VALIDATION"
-    file_static_run zitadelinit_tenant_dash STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^readonly TENANT_PATTERN=.*|readonly TENANT_PATTERN="^[A-Za-z0-9._-]{1,64}$"|' "$ZITADEL_VALIDATION"
-    file_static_run zitadelinit_tenant_long STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|{0,63}\$|{0,99}$|' "$ZITADEL_VALIDATION"
-    file_static_run zitadelinit_tenant_reserved STATIC_TEST_ZITADEL_INIT_FILE "$zi" "s|^readonly RESERVED_TENANTS=.*|readonly RESERVED_TENANTS='all'|" "$ZITADEL_VALIDATION"
-    file_static_run zitadelinit_recorded_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    check_recorded_settings "\$live_org"$/d' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_decoy_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    check_decoy_free "\$live_org"$/d' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_admin_org_by_name STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    \[ "\$ORGANISATION" != "\$admin_name" \]/d' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_admin_org_by_id STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    \[ "\$live_org" != "\$admin_org" \]/d' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_secret_written_live STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|>"\$STAGED_SECRET"|>"$SETTINGS_DIR/oidc-client-secret"|' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_ids_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    check_recorded_ids "\$LIVE_PROJECT_ID" "\$LIVE_CLIENT_ID"$/d' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_rename_allowed STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|a renamed \$kind is refused|ok|' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_id_mismatch_allowed STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|the live \$kind is not the one the settings directory records|ok|' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_secret_pairing_dropped STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's/ || \[ "\$(recorded_value "\$SETTINGS_DIR\/zitadel-login.yaml" client_secret_client_id)" != "\$CLIENT_ID" \]//' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_oidc_written_live STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^    mv -f "\$STAGED_OIDC" "\$SETTINGS_DIR/oidc.yaml"$|    cp "$STAGED_OIDC" "$SETTINGS_DIR/oidc.yaml"|' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_password_in_argv STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|--rawfile password "\$WORK/decoy-password"|--arg password "$(cat "$WORK/decoy-password")"|' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_totp_key_in_argv STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^    hex_digest=.*|    hex_digest="$(counter_bytes 1 \| openssl dgst -sha1 -mac HMAC -macopt "hexkey:$key_hex" -binary)"|' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_factor_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^        must DELETE "/admin/v1/policies/login/second_factors|        call DELETE "/admin/v1/policies/login/second_factors|' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_name_comparison_true STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's/^    \[ -z "\$recorded_name" \] || \[ "\$recorded_name" = "\$expected_name" \] \\$/    [ -z "$recorded_name" ] || true \\/' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_id_comparison_true STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's/ || \[ "\$recorded_id" = "\$live_id" \] \\$/ || true \\/' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_unresolved_id_allowed STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's/ || \[ -n "\$recorded_name" \] \\$/ || true \\/' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_pairing_not_recorded STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's/decoy_user_id: %s\\nclient_secret_client_id: %s/decoy_user_id: %s\\nclient_secret: %s/' "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_nul_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" "s/^    \\[ \"\$(LC_ALL=C tr .*/    LC_ALL=C grep -q '[^A-Za-z0-9._:\/ -]' \"\$PROVISIONING\" \\&\\& fail 'the provisioning file holds a byte outside its allowed set'/" "$ZITADEL_VALIDATES"
-    file_static_run zitadelinit_nul_unchecked_run STATIC_TEST_ZITADEL_INIT_FILE "$zi" "s/^    \\[ \"\$(LC_ALL=C tr .*/    LC_ALL=C grep -q '[^A-Za-z0-9._:\/ -]' \"\$PROVISIONING\" \\&\\& fail 'the provisioning file holds a byte outside its allowed set'/" "$ZITADEL_VALIDATION"
-    file_static_run zitadelinit_cut_removed STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|"\$((total - MESSAGE_BYTES))"|0|' "$ZITADEL_VALIDATION"
-    file_static_run zitadelinit_cut_longer STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^readonly MESSAGE_BYTES=200$|readonly MESSAGE_BYTES=2000|' "$ZITADEL_VALIDATION"
-    file_static_run zitadelinit_fail_unbounded STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|"\$(bounded "\$1")" >&2|"$1" >\&2|' "$ZITADEL_VALIDATION"
-    file_static_run zitadelinit_tenant_dot STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|A-Za-z0-9_-\]{0,63}|A-Za-z0-9_.-]{0,63}|' "$ZITADEL_VALIDATION"
-    file_static_run zitadelinit_org_domain_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^    must GET /management/v1/orgs/me "\$ORG_ID"$|    call GET /management/v1/orgs/me "$ORG_ID"|' "$ZITADEL_VALIDATES"
-    file_static_run zitadel_masterkey_unchecked STATIC_TEST_INIT_FILE "$init" 's|^make_masterkey$|true|' "$ZITADEL_SECRETS"
-    file_static_run zitadel_db_file_unchecked STATIC_TEST_INIT_FILE "$init" '/^make_zitadel_db_yaml() {$/,/^}/s|if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then|if false; then|' "$ZITADEL_SECRETS"
-    file_static_run zitadel_role_unlimited STATIC_TEST_PG_INIT_FILE "$COMPOSE_DIR/config/pg-init-service-role.sh" 's| CONNECTION LIMIT 20||' "$ZITADEL_PG"
-    file_static_run zitadel_role_superuser STATIC_TEST_PG_INIT_FILE "$COMPOSE_DIR/config/pg-init-service-role.sh" 's|CREATE ROLE zitadel LOGIN NOSUPERUSER|CREATE ROLE zitadel LOGIN SUPERUSER|' "$ZITADEL_PG"
-    config_static_run zitadel_hba_widened pg_hba.conf 's|172.29.67.0/24|all|' "$ZITADEL_PG"
-    config_static_run zitadel_hba_default_net pg_hba.conf 's|172.29.67.0/24|172.29.63.0/24|' "$ZITADEL_PG"
-    config_static_run events_user_reader events-fetch.yaml 's|^user: events|user: reader|' "$EVENTS_SETTINGS"
-    config_static_run events_database_moved events-fetch.yaml 's|^database: ostyr|database: default|' "$EVENTS_SETTINGS"
-    config_static_run detection_foreign_secret detection.yaml 's|/run/secrets/nats_detection_password|/run/secrets/nats_siem_password|' "$DETECTION_SECRETS"
-    config_static_run detection_pg_superuser_secret detection.yaml 's|/run/secrets/detection_pg_password|/run/secrets/pg_password|' "$DETECTION_SECRETS"
-    config_static_run detection_foreign_state detection.yaml 's|/var/lib/ostyr-detection/audit.log|/var/lib/ostyr-siem/audit.log|' "$DETECTION_SECRETS"
-    config_static_run detection_nats_siem detection.yaml 's|  nats_user: detection|  nats_user: siem_ingest|' "$DETECTION_USER"
-    config_static_run detection_durable_siem detection.yaml 's|  nats_consumer: detection|  nats_consumer: siem-ingest|' "$DETECTION_USER"
-    config_static_run detection_sink_file detection.yaml 's|^sink: postgres|sink: file|' "$DETECTION_USER"
-    config_static_run detection_pg_superuser detection.yaml 's|  user: ostyr_service|  user: postgres|' "$DETECTION_USER"
-    config_static_run detection_mapping_edited detection-mapping.yaml 's|process.executable|process.exe|' "$DETECTION_MAPPING"
-    config_static_run detection_rule_threshold detection-rules.yaml 's|    gte: 1|    gte: 2|' "$DETECTION_MAPPING"
-    config_static_run detection_v0_selection_on_image detection-rules.yaml 's|    ProcessName: whoami|    Image: whoami|' "$DETECTION_V0"
-    config_static_run detection_v0_rule_renamed detection-rules.yaml 's|^id: whoami-run-seen$|id: whoami-seen|' "$DETECTION_V0"
-    config_static_run detection_v0_grouped_by_host detection-rules.yaml '/^    - whoami-run$/a\  group-by:\n    - host.name' "$DETECTION_V0"
-    config_static_run detection_v0_mapping_line_dropped detection-mapping.yaml '/ProcessName: process.name/d' "$DETECTION_V0"
-    config_static_run relay_listen_wildcard gateway-server.yaml 's|^relay_listen: "172.29.64.11:7443"|relay_listen: "0.0.0.0:7443"|' "$AGREE"
-    config_static_run relay_sources_default_ip channel-settings.yaml 's|^relay_sources: \[172.29.64.12\]|relay_sources: [172.29.63.12]|' "$AGREE"
-    config_static_run relay_upstream_moved relay/relay.yaml 's|^upstream: "172.29.64.11:7443"|upstream: "172.29.63.11:7443"|' "$AGREE"
-    config_static_run siem_admin_clickhouse siem-ingest.yaml 's|^clickhouse_user: ingest|clickhouse_user: schema|' "$INGEST_USERS"
-    config_static_run metrics_nats_siem metrics-ingest.yaml 's|nats_user: metrics_ingest|nats_user: siem_ingest|' "$INGEST_USERS"
-    config_static_run alerts_writer_clickhouse metric-alerts-fetch.yaml 's|^user: reader|user: ingest|' "$INGEST_USERS"
-    config_static_run siem_foreign_secret siem-ingest.yaml 's|/run/secrets/nats_siem_password|/run/secrets/nats_metrics_password|' "$INGEST_SECRETS"
-    config_static_run certs_foreign_secret certs-pg.yaml 's|/run/secrets/certs_pg_password|/run/secrets/pg_service_password|' "$CERTS_INPUTS"
-    config_static_run certs_extra_root certs.yaml 's|^roots: \[/srv/certs\]|roots: [/srv/certs, /run/secrets]|' "$CERTS_INPUTS"
-    config_static_run certs_tenant_moved certs.yaml 's|^tenant: default|tenant: other|' "$CERTS_INPUTS"
-    config_static_run certs_foreign_state certs.yaml 's|/var/lib/ostyr-certs/|/var/lib/ostyr-siem/|' "$CERTS_INPUTS"
-    config_static_run alerts_foreign_state metric-alerts.yaml 's|/var/lib/ostyr-metric-alerts/|/var/lib/ostyr-siem/|' "$INGEST_SECRETS"
-    config_static_run alerts_pg_superuser_secret metric-alerts-pg.yaml 's|/run/secrets/metricalerts_pg_password|/run/secrets/pg_password|' "$INGEST_SECRETS"
-    file_static_run render_rereads_file STATIC_TEST_INIT_FILE "$init" 's|^    gateway_password=.*$|    gateway_password="$(cat "$SECRETS_DIR/nats_gateway_password")"|' "$RENDER_ONCE"
-    file_static_run mark_locale_removed STATIC_TEST_MARK_FILE "$TESTS_DIR/mark-nats-passwords.sh" '/^export LC_ALL=C$/d' "$MARK_REFUSES"
-    file_static_run base64_check_removed STATIC_TEST_INIT_FILE "$init" 's|if \[\[ ! "$content" =~ .*; then|if false; then|' "$PLANT_REFUSES"
-    file_static_run proof_wrong_reuses_csrf STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|"csrf=$wrong_csrf"|"csrf=$csrf"|' "$PROOF_FRESH"
-    file_static_run proof_wrong_reuses_jar STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|--cookie "$wrong_jar" --cookie-jar "$wrong_jar"|--cookie "$jar" --cookie-jar "$jar"|' "$PROOF_FRESH"
-    file_static_run proof_wrong_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$wrong_status" = .*$|true|' "$PROOF_STATUSES"
-    file_static_run proof_login_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$status" = "$EXPECTED_LOGIN_STATUS" \].*$|true|' "$PROOF_STATUSES"
-    file_static_run proof_alerts_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$alerts_status" = .*$|true|' "$PROOF_STATUSES"
-    file_static_run proof_inspect_control_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$inspect_control" -gt 0 \].*$|true|' "$PROOF_LEAKS"
-    file_static_run proof_passphrase_inspect_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$passphrase_in_inspect" = 0 \].*$|true|' "$PROOF_LEAKS"
-    file_static_run proof_secret_inspect_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$secret_in_inspect" = 0 \].*$|true|' "$PROOF_LEAKS"
-    file_static_run proof_log_files_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$log_files" -gt 0 \].*$|true|' "$PROOF_LEAKS"
-    file_static_run proof_passphrase_logs_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$passphrase_in_logs" = 0 \].*$|true|' "$PROOF_LEAKS"
-    file_static_run proof_secret_logs_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$secret_in_logs" = 0 \].*$|true|' "$PROOF_LEAKS"
-    file_static_run proof_lockout_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^grep -qxF "$EXPECTED_LOCKOUT".*$|true|' "$PROOF_LEAKS"
-    file_static_run proof_complexity_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^grep -qxF "$EXPECTED_COMPLEXITY".*$|true|' "$PROOF_LEAKS"
-    file_static_run proof_lockout_value_moved STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" "s|^readonly EXPECTED_LOCKOUT='lockout 0/0'|readonly EXPECTED_LOCKOUT='lockout 5/5'|" "$PROOF_LEAKS"
-    file_static_run proof_passphrase_in_argv STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|grep -cF -f "$scratch/password_pattern"|grep -cF "$passphrase"|' "$PROOF_ARGV"
-    file_static_run proof_secret_in_argv STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|grep -cF -f "$scratch/secret_pattern"|grep -cF "$secret"|' "$PROOF_ARGV"
-    file_static_run proof_code_in_argv STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's,^\[ -n "$code" \] ,grep -q "$code" /dev/null; &,' "$PROOF_ARGV"
-    file_static_run users_check_removed STATIC_TEST_INIT_FILE "$init" 's|if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then|if false; then|' "$CH_REFUSES"
+    launch file_static_run zitadeladmin_password_in_argv STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|--rawfile password "\$WORK/password"|--arg password "$(cat "$WORK/password")"|' "$ZITADEL_ADMIN_ARGV"
+    launch file_static_run zitadeladmin_code_in_argv STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|--rawfile code "\$WORK/code"|--arg code "$(cat "$WORK/code")"|' "$ZITADEL_ADMIN_ARGV"
+    launch file_static_run zitadeladmin_trace STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|^set -eu$|set -eux|' "$ZITADEL_ADMIN_ARGV"
+    launch file_static_run zitadeladmin_pending_dropped STATIC_TEST_ZITADEL_ADMIN_FILE "$za" '/^    write_credentials pending$/d' "$ZITADEL_ADMIN_ARGV"
+    launch file_static_run zitadeladmin_secret_after_check STATIC_TEST_ZITADEL_ADMIN_FILE "$za" '/^    write_credentials pending "\$secret"$/d' "$ZITADEL_ADMIN_ARGV"
+    launch file_static_run zitadeladmin_finished_early STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|^    write_credentials pending$|    write_credentials finished|' "$ZITADEL_ADMIN_ARGV"
+    launch file_static_run zitadeladmin_umask_dropped STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|^umask 077$|umask 022|' "$ZITADEL_ADMIN_ARGV"
+    launch file_static_run zitadeladmin_existing_user_allowed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|^    \[ -z "\$ADMIN_ID" \] .*$|    true|' "$ZITADEL_ADMIN_ARGV"
+    launch file_static_run zitadeladmin_unfinished_file_allowed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|^    if \[ -e "\$WORK_FILE" \] .*$|    if false; then|' "$ZITADEL_ADMIN_ARGV"
+    launch file_static_run zitadeladmin_lockout_unchecked STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|the lockout policy of the tenant organisation is not 0/0|ok|' "$ZITADEL_ADMIN_ARGV"
+    launch file_static_run zitadeladmin_cut_removed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|"\$((total - MESSAGE_BYTES))"|0|' "$ZITADEL_ADMIN_CUT"
+    launch file_static_run zitadeladmin_cut_longer STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|^readonly MESSAGE_BYTES=200$|readonly MESSAGE_BYTES=2000|' "$ZITADEL_ADMIN_CUT"
+    launch file_static_run zitadeladmin_control_bytes_kept STATIC_TEST_ZITADEL_ADMIN_FILE "$za" "s|tr -c 'A-Za-z0-9._:/ ,-' '?'|cat|" "$ZITADEL_ADMIN_CUT"
+    launch file_static_run zitadeladmin_fail_unbounded STATIC_TEST_ZITADEL_ADMIN_FILE "$za" "s|\"\$(bounded \"\$1\")\" >&2|\"\$1\" >\&2|" "$ZITADEL_ADMIN_CUT"
+    launch file_static_run zitadeladmin_find_check_removed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" '/^    \[ -z "\$ADMIN_ID" \] || is_id /d' "$ZITADEL_ADMIN_VALUES"
+    launch file_static_run zitadeladmin_create_check_removed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" '/^    is_id "\$ADMIN_ID" || fail/d' "$ZITADEL_ADMIN_VALUES"
+    launch file_static_run zitadeladmin_org_check_removed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" '/^    is_id "\$ORG_ID" || fail/d' "$ZITADEL_ADMIN_VALUES"
+    launch file_static_run zitadeladmin_project_check_removed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" '/^    is_id "\$PROJECT_ID" || fail/d' "$ZITADEL_ADMIN_VALUES"
+    launch file_static_run zitadeladmin_secret_check_removed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" '/^    is_totp_secret "\$secret" || fail/d' "$ZITADEL_ADMIN_VALUES"
+    launch file_static_run zitadeladmin_id_digits_unchecked STATIC_TEST_ZITADEL_ADMIN_FILE "$za" "s/^    '' | \*\[!0-9\]\*) return 1 ;;\$/    '') return 1 ;;/" "$ZITADEL_ADMIN_VALUES"
+    launch file_static_run zitadeladmin_secret_alphabet_unchecked STATIC_TEST_ZITADEL_ADMIN_FILE "$za" "s/^    '' | \*\[!A-Z2-7\]\*) return 1 ;;\$/    '') return 1 ;;/" "$ZITADEL_ADMIN_VALUES"
+    launch file_static_run zitadeladmin_id_per_line STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's/^    is_id "\$ADMIN_ID" || fail/    printf "%s" "$ADMIN_ID" | grep -Eq "^[0-9]{1,32}$" || fail/;s/^    \[ "\${#1}" -le .*$/    true/' "$ZITADEL_ADMIN_VALUES"
+    launch file_static_run zitadeladmin_dead_connection_unnamed STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's/^        || fail "\$method \$path got no answer from zitadel"$/        || true/' "$ZITADEL_ADMIN_DEAD"
+    launch file_static_run zitadeladmin_totp_step_drifted STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|^readonly TOTP_STEP=30$|readonly TOTP_STEP=31|' "$ZITADEL_ADMIN_HELPERS"
+    launch file_static_run zitadeladmin_totp_offset_drifted STATIC_TEST_ZITADEL_ADMIN_FILE "$za" 's|cut -c40|cut -c39|' "$ZITADEL_ADMIN_HELPERS"
+    launch file_static_run zitadelinit_platform_file_unrenamed STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    mv -f "\$STAGED_PLATFORM"/d' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_platform_file_without_login_uri STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|login_base_uri: %s\\norganisation_id|organisation_id|' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadel_enrol_third_permission STATIC_TEST_ZITADEL_RUNTIME "$zr" '/ORG_OSTYR_ENROL/,$s|^        - "user.read"$|&\n        - "user.write"|' "$ZITADEL_AUTHZ"
+    launch file_static_run zitadel_enrol_user_write STATIC_TEST_ZITADEL_RUNTIME "$zr" '/ORG_OSTYR_ENROL/,$s|"user.credential.write"|"user.write"|' "$ZITADEL_AUTHZ"
+    launch file_static_run zitadel_enrol_passkey_write STATIC_TEST_ZITADEL_RUNTIME "$zr" '/ORG_OSTYR_ENROL/,$s|^        - "user.credential.write"$|&\n        - "user.passkey.write"|' "$ZITADEL_AUTHZ"
+    launch file_static_run zitadel_enrol_instance_wide STATIC_TEST_ZITADEL_RUNTIME "$zr" 's|ORG_OSTYR_ENROL|IAM_OSTYR_ENROL|' "$ZITADEL_AUTHZ"
+    launch file_static_run zitadel_enrol_role_renamed_in_init STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^readonly ENROL_ROLE=ORG_OSTYR_ENROL$|readonly ENROL_ROLE=ORG_OSTYR_ENROLE|' "$ZITADEL_AUTHZ"
+    launch file_static_run zitadelinit_permission_check_v2_dropped STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|,permissionCheckV2:true}|}|' "$ZITADEL_PERMISSION_CHECK"
+    launch file_static_run zitadelinit_permission_check_v2_false STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|,permissionCheckV2:true}|,permissionCheckV2:false}|' "$ZITADEL_PERMISSION_CHECK"
+    launch file_static_run zitadelinit_permission_check_v2_unread STATIC_TEST_ZITADEL_INIT_FILE "$zi" "s|permission check v2 feature did not stick|permission check v2 feature is odd|" "$ZITADEL_PERMISSION_CHECK"
+    launch file_static_run zitadelinit_enrol_token_in_settings STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^readonly STAGED_ENROL=.*|readonly STAGED_ENROL="$SETTINGS_DIR/.enrol-client.pat.new"|' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_token_alphabet_dropped STATIC_TEST_ZITADEL_INIT_FILE "$zi" "s|tr -d 'A-Za-z0-9._-' <\"\\\$1\"|cat <\"\\\$1\"|" "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_token_alphabet_widened STATIC_TEST_ZITADEL_INIT_FILE "$zi" "s|tr -d 'A-Za-z0-9._-'|tr -d 'A-Za-z0-9._ ;-'|" "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_state_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^        check_enrol_state "\$live_org"$/d' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_members_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    check_enrol_members "\$org" "\$LIVE_ENROL_ID"$/d' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_strict_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    check_enrol_memberships "\$ORG_ID" "\$ENROL_ID" strict$/d' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_loose_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^        check_enrol_memberships "\$org" "\$LIVE_ENROL_ID" loose$/d' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_grants_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|the enrolment user holds a user grant|ok|' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_roles_not_exact STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|\$found\[0\].roles == \[\$role\]|$found[0].roles != []|' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_strict_accepts_none STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|then \$shape == "loose"|then true|' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_prune_removed STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^prune_enrol_credentials$/d' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_prune_tokens_removed STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^            must DELETE "\/management\/v1\/users\/\$ENROL_ID\/pats\/\$id" "\$ORG_ID"$/d' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_prune_keys_removed STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^            must DELETE "\/management\/v1\/users\/\$ENROL_ID\/keys\/\$id" "\$ORG_ID"$/d' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_prune_secret_removed STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^            must DELETE "\/management\/v1\/users\/\$ENROL_ID\/secret" "\$ORG_ID"$/d' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_expiry_moved STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^readonly ENROL_PAT_EXPIRY=.*|readonly ENROL_PAT_EXPIRY=2099-01-01T00:00:00Z|' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_expiry_unread STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|and .expirationDate == \$expiry|and .expirationDate != null|' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_selfcheck_removed STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    CALL_TOKEN_FILE="\$ENROL_TOKEN_FILE"$/d' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_token_in_argv STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|--arg expiry "\$ENROL_PAT_EXPIRY"|--arg expiry "$ENROL_PAT_EXPIRY" --arg token "$(cat "$WORK/enrol-token")"|' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_commit_removed STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^        mv -f "\$STAGED_ENROL" "\$ENROL_TOKEN_FILE"$/d' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_before_decoy STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^ensure_decoy$|ensure_enrol|' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_response_unbounded STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's| --max-filesize "\$MAX_RESPONSE_BYTES"||' "$ZITADEL_ENROL_INIT"
+    launch file_static_run zitadelinit_enrol_kept_with_extra_token STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's#(\$found | length) == 1 and \$found\[0\].id#($found | length) >= 1 and $found[0].id#' "$ZITADEL_ENROL_INIT"
+    launch file_static_run build_account_store_mode_removed STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" '/^chmod 0600 "\$OUT_DIR\/state\/accounts.json"$/d' "$ACCOUNT_STORE"
+    launch file_static_run build_account_store_removed STATIC_TEST_BUILD_FILE "$COMPOSE_DIR/build.sh" '/accounts.json"$/{/^printf/d}' "$ACCOUNT_STORE"
+    launch file_static_run zitadelinit_key_chmod_removed STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^chmod 0600 "$ADMIN_KEY"$/d' "$ZITADEL_ARGV"
+    launch file_static_run zitadelinit_key_copy_kept STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    rm -f "$WORK\/key.pem"$/d' "$ZITADEL_ARGV"
+    launch file_static_run zitadelinit_bearer_in_argv STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|--header "@$WORK/headers"|--header "Authorization: Bearer $(cat "$WORK/token")"|' "$ZITADEL_ARGV"
+    launch file_static_run zitadelinit_deletes_every_human STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^readonly SETUP_HUMAN=setup-human@ostyr-instance-admin.zitadel$|readonly SETUP_HUMAN=ostyr-admin|' "$ZITADEL_ARGV"
+    launch file_static_run zitadelinit_trace STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^set -eu$|set -eux|' "$ZITADEL_ARGV"
+    launch file_static_run zitadelinit_unknown_role_allowed STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|BUILT_IN_ROLES=.reader analyst responder administrator auditor.|BUILT_IN_ROLES="reader analyst responder administrator auditor superadmin"|' "$ZITADEL_REFUSES"
+    launch file_static_run zitadelinit_disagreement_dropped STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|the live project roles disagree with the provisioning file|ok|' "$ZITADEL_REFUSES"
+    launch file_static_run zitadelinit_mfa_dropped STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|\.forceMfa = true | |' "$ZITADEL_REFUSES"
+    launch file_static_run zitadelinit_register_allowed STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|\.allowRegister = false|.allowRegister = true|' "$ZITADEL_REFUSES"
+    launch file_static_run zitadelinit_newline_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/does not end with a newline/d' "$ZITADEL_VALIDATION"
+    launch file_static_run zitadelinit_two_role_words STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/must hold exactly one role word/d' "$ZITADEL_VALIDATION"
+    launch file_static_run zitadelinit_tenant_dash STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^readonly TENANT_PATTERN=.*|readonly TENANT_PATTERN="^[A-Za-z0-9._-]{1,64}$"|' "$ZITADEL_VALIDATION"
+    launch file_static_run zitadelinit_tenant_long STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|{0,63}\$|{0,99}$|' "$ZITADEL_VALIDATION"
+    launch file_static_run zitadelinit_tenant_reserved STATIC_TEST_ZITADEL_INIT_FILE "$zi" "s|^readonly RESERVED_TENANTS=.*|readonly RESERVED_TENANTS='all'|" "$ZITADEL_VALIDATION"
+    launch file_static_run zitadelinit_recorded_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    check_recorded_settings "\$live_org"$/d' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_decoy_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    check_decoy_free "\$live_org"$/d' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_admin_org_by_name STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    \[ "\$ORGANISATION" != "\$admin_name" \]/d' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_admin_org_by_id STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    \[ "\$live_org" != "\$admin_org" \]/d' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_secret_written_live STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|>"\$STAGED_SECRET"|>"$SETTINGS_DIR/oidc-client-secret"|' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_ids_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    check_recorded_ids "\$LIVE_PROJECT_ID" "\$LIVE_CLIENT_ID"$/d' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_rename_allowed STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|a renamed \$kind is refused|ok|' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_id_mismatch_allowed STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|the live \$kind is not the one the settings directory records|ok|' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_secret_pairing_dropped STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's/ || \[ "\$(recorded_value "\$SETTINGS_DIR\/zitadel-login.yaml" client_secret_client_id)" != "\$CLIENT_ID" \]//' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_oidc_written_live STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^    mv -f "\$STAGED_OIDC" "\$SETTINGS_DIR/oidc.yaml"$|    cp "$STAGED_OIDC" "$SETTINGS_DIR/oidc.yaml"|' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_password_in_argv STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|--rawfile password "\$WORK/decoy-password"|--arg password "$(cat "$WORK/decoy-password")"|' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_totp_key_in_argv STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^    hex_digest=.*|    hex_digest="$(counter_bytes 1 \| openssl dgst -sha1 -mac HMAC -macopt "hexkey:$key_hex" -binary)"|' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_factor_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^        must DELETE "/admin/v1/policies/login/second_factors|        call DELETE "/admin/v1/policies/login/second_factors|' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_name_comparison_true STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's/^    \[ -z "\$recorded_name" \] || \[ "\$recorded_name" = "\$expected_name" \] \\$/    [ -z "$recorded_name" ] || true \\/' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_id_comparison_true STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's/ || \[ "\$recorded_id" = "\$live_id" \] \\$/ || true \\/' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_unresolved_id_allowed STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's/ || \[ -n "\$recorded_name" \] \\$/ || true \\/' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_pairing_not_recorded STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's/decoy_user_id: %s\\nclient_secret_client_id: %s/decoy_user_id: %s\\nclient_secret: %s/' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_nul_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" "s/^    \\[ \"\$(LC_ALL=C tr .*/    LC_ALL=C grep -q '[^A-Za-z0-9._:\/ -]' \"\$PROVISIONING\" \\&\\& fail 'the provisioning file holds a byte outside its allowed set'/" "$ZITADEL_VALIDATES"
+    launch file_static_run zitadelinit_nul_unchecked_run STATIC_TEST_ZITADEL_INIT_FILE "$zi" "s/^    \\[ \"\$(LC_ALL=C tr .*/    LC_ALL=C grep -q '[^A-Za-z0-9._:\/ -]' \"\$PROVISIONING\" \\&\\& fail 'the provisioning file holds a byte outside its allowed set'/" "$ZITADEL_VALIDATION"
+    launch file_static_run zitadelinit_cut_removed STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|"\$((total - MESSAGE_BYTES))"|0|' "$ZITADEL_VALIDATION"
+    launch file_static_run zitadelinit_cut_longer STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^readonly MESSAGE_BYTES=200$|readonly MESSAGE_BYTES=2000|' "$ZITADEL_VALIDATION"
+    launch file_static_run zitadelinit_fail_unbounded STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|"\$(bounded "\$1")" >&2|"$1" >\&2|' "$ZITADEL_VALIDATION"
+    launch file_static_run zitadelinit_tenant_dot STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|A-Za-z0-9_-\]{0,63}|A-Za-z0-9_.-]{0,63}|' "$ZITADEL_VALIDATION"
+    launch file_static_run zitadelinit_org_domain_unchecked STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^    must GET /management/v1/orgs/me "\$ORG_ID"$|    call GET /management/v1/orgs/me "$ORG_ID"|' "$ZITADEL_VALIDATES"
+    launch file_static_run zitadel_masterkey_unchecked STATIC_TEST_INIT_FILE "$init" 's|^make_masterkey$|true|' "$ZITADEL_SECRETS"
+    launch file_static_run zitadel_db_file_unchecked STATIC_TEST_INIT_FILE "$init" '/^make_zitadel_db_yaml() {$/,/^}/s|if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then|if false; then|' "$ZITADEL_SECRETS"
+    launch file_static_run zitadel_role_unlimited STATIC_TEST_PG_INIT_FILE "$COMPOSE_DIR/config/pg-init-service-role.sh" 's| CONNECTION LIMIT 20||' "$ZITADEL_PG"
+    launch file_static_run zitadel_role_superuser STATIC_TEST_PG_INIT_FILE "$COMPOSE_DIR/config/pg-init-service-role.sh" 's|CREATE ROLE zitadel LOGIN NOSUPERUSER|CREATE ROLE zitadel LOGIN SUPERUSER|' "$ZITADEL_PG"
+    launch config_static_run zitadel_hba_widened pg_hba.conf 's|172.29.67.0/24|all|' "$ZITADEL_PG"
+    launch config_static_run zitadel_hba_default_net pg_hba.conf 's|172.29.67.0/24|172.29.63.0/24|' "$ZITADEL_PG"
+    launch config_static_run events_user_reader events-fetch.yaml 's|^user: events|user: reader|' "$EVENTS_SETTINGS"
+    launch config_static_run events_database_moved events-fetch.yaml 's|^database: ostyr|database: default|' "$EVENTS_SETTINGS"
+    launch config_static_run detection_foreign_secret detection.yaml 's|/run/secrets/nats_detection_password|/run/secrets/nats_siem_password|' "$DETECTION_SECRETS"
+    launch config_static_run detection_pg_superuser_secret detection.yaml 's|/run/secrets/detection_pg_password|/run/secrets/pg_password|' "$DETECTION_SECRETS"
+    launch config_static_run detection_foreign_state detection.yaml 's|/var/lib/ostyr-detection/audit.log|/var/lib/ostyr-siem/audit.log|' "$DETECTION_SECRETS"
+    launch config_static_run detection_nats_siem detection.yaml 's|  nats_user: detection|  nats_user: siem_ingest|' "$DETECTION_USER"
+    launch config_static_run detection_durable_siem detection.yaml 's|  nats_consumer: detection|  nats_consumer: siem-ingest|' "$DETECTION_USER"
+    launch config_static_run detection_sink_file detection.yaml 's|^sink: postgres|sink: file|' "$DETECTION_USER"
+    launch config_static_run detection_pg_superuser detection.yaml 's|  user: ostyr_service|  user: postgres|' "$DETECTION_USER"
+    launch config_static_run detection_mapping_edited detection-mapping.yaml 's|process.executable|process.exe|' "$DETECTION_MAPPING"
+    launch config_static_run detection_rule_threshold detection-rules.yaml 's|    gte: 1|    gte: 2|' "$DETECTION_MAPPING"
+    launch config_static_run detection_v0_selection_on_image detection-rules.yaml 's|    ProcessName: whoami|    Image: whoami|' "$DETECTION_V0"
+    launch config_static_run detection_v0_rule_renamed detection-rules.yaml 's|^id: whoami-run-seen$|id: whoami-seen|' "$DETECTION_V0"
+    launch config_static_run detection_v0_grouped_by_host detection-rules.yaml '/^    - whoami-run$/a\  group-by:\n    - host.name' "$DETECTION_V0"
+    launch config_static_run detection_v0_mapping_line_dropped detection-mapping.yaml '/ProcessName: process.name/d' "$DETECTION_V0"
+    launch config_static_run relay_listen_wildcard gateway-server.yaml 's|^relay_listen: "172.29.64.11:7443"|relay_listen: "0.0.0.0:7443"|' "$AGREE"
+    launch config_static_run relay_sources_default_ip channel-settings.yaml 's|^relay_sources: \[172.29.64.12\]|relay_sources: [172.29.63.12]|' "$AGREE"
+    launch config_static_run relay_upstream_moved relay/relay.yaml 's|^upstream: "172.29.64.11:7443"|upstream: "172.29.63.11:7443"|' "$AGREE"
+    launch config_static_run siem_admin_clickhouse siem-ingest.yaml 's|^clickhouse_user: ingest|clickhouse_user: schema|' "$INGEST_USERS"
+    launch config_static_run metrics_nats_siem metrics-ingest.yaml 's|nats_user: metrics_ingest|nats_user: siem_ingest|' "$INGEST_USERS"
+    launch config_static_run alerts_writer_clickhouse metric-alerts-fetch.yaml 's|^user: reader|user: ingest|' "$INGEST_USERS"
+    launch config_static_run siem_foreign_secret siem-ingest.yaml 's|/run/secrets/nats_siem_password|/run/secrets/nats_metrics_password|' "$INGEST_SECRETS"
+    launch config_static_run certs_foreign_secret certs-pg.yaml 's|/run/secrets/certs_pg_password|/run/secrets/pg_service_password|' "$CERTS_INPUTS"
+    launch config_static_run certs_extra_root certs.yaml 's|^roots: \[/srv/certs\]|roots: [/srv/certs, /run/secrets]|' "$CERTS_INPUTS"
+    launch config_static_run certs_tenant_moved certs.yaml 's|^tenant: default|tenant: other|' "$CERTS_INPUTS"
+    launch config_static_run certs_foreign_state certs.yaml 's|/var/lib/ostyr-certs/|/var/lib/ostyr-siem/|' "$CERTS_INPUTS"
+    launch config_static_run alerts_foreign_state metric-alerts.yaml 's|/var/lib/ostyr-metric-alerts/|/var/lib/ostyr-siem/|' "$INGEST_SECRETS"
+    launch config_static_run alerts_pg_superuser_secret metric-alerts-pg.yaml 's|/run/secrets/metricalerts_pg_password|/run/secrets/pg_password|' "$INGEST_SECRETS"
+    launch file_static_run render_rereads_file STATIC_TEST_INIT_FILE "$init" 's|^    gateway_password=.*$|    gateway_password="$(cat "$SECRETS_DIR/nats_gateway_password")"|' "$RENDER_ONCE"
+    launch file_static_run mark_locale_removed STATIC_TEST_MARK_FILE "$TESTS_DIR/mark-nats-passwords.sh" '/^export LC_ALL=C$/d' "$MARK_REFUSES"
+    launch file_static_run base64_check_removed STATIC_TEST_INIT_FILE "$init" 's|if \[\[ ! "$content" =~ .*; then|if false; then|' "$PLANT_REFUSES"
+    launch file_static_run proof_wrong_reuses_csrf STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|"csrf=$wrong_csrf"|"csrf=$csrf"|' "$PROOF_FRESH"
+    launch file_static_run proof_wrong_reuses_jar STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|--cookie "$wrong_jar" --cookie-jar "$wrong_jar"|--cookie "$jar" --cookie-jar "$jar"|' "$PROOF_FRESH"
+    launch file_static_run proof_wrong_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$wrong_status" = .*$|true|' "$PROOF_STATUSES"
+    launch file_static_run proof_login_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$status" = "$EXPECTED_LOGIN_STATUS" \].*$|true|' "$PROOF_STATUSES"
+    launch file_static_run proof_alerts_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$alerts_status" = .*$|true|' "$PROOF_STATUSES"
+    launch file_static_run proof_inspect_control_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$inspect_control" -gt 0 \].*$|true|' "$PROOF_LEAKS"
+    launch file_static_run proof_passphrase_inspect_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$passphrase_in_inspect" = 0 \].*$|true|' "$PROOF_LEAKS"
+    launch file_static_run proof_secret_inspect_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$secret_in_inspect" = 0 \].*$|true|' "$PROOF_LEAKS"
+    launch file_static_run proof_log_files_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$log_files" -gt 0 \].*$|true|' "$PROOF_LEAKS"
+    launch file_static_run proof_passphrase_logs_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$passphrase_in_logs" = 0 \].*$|true|' "$PROOF_LEAKS"
+    launch file_static_run proof_secret_logs_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^\[ "$secret_in_logs" = 0 \].*$|true|' "$PROOF_LEAKS"
+    launch file_static_run proof_lockout_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^grep -qxF "$EXPECTED_LOCKOUT".*$|true|' "$PROOF_LEAKS"
+    launch file_static_run proof_complexity_unasserted STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|^grep -qxF "$EXPECTED_COMPLEXITY".*$|true|' "$PROOF_LEAKS"
+    launch file_static_run proof_lockout_value_moved STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" "s|^readonly EXPECTED_LOCKOUT='lockout 0/0'|readonly EXPECTED_LOCKOUT='lockout 5/5'|" "$PROOF_LEAKS"
+    launch file_static_run proof_passphrase_in_argv STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|grep -cF -f "$scratch/password_pattern"|grep -cF "$passphrase"|' "$PROOF_ARGV"
+    launch file_static_run proof_secret_in_argv STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's|grep -cF -f "$scratch/secret_pattern"|grep -cF "$secret"|' "$PROOF_ARGV"
+    launch file_static_run proof_code_in_argv STATIC_TEST_PROOF_FILE "$TESTS_DIR/install-proof.sh" 's,^\[ -n "$code" \] ,grep -q "$code" /dev/null; &,' "$PROOF_ARGV"
+    launch file_static_run users_check_removed STATIC_TEST_INIT_FILE "$init" 's|if ! cmp -s "$SECRETS_DIR/$name" "$temporary"; then|if false; then|' "$CH_REFUSES"
 }
 
 if [[ "$MODE" == static ]]; then
-    mkdir -p "$COMPOSE_DIR/../../target"
-    scratch="$(mktemp -d "$COMPOSE_DIR/../../target/mutants.XXXXXX")"
+    scratch="$RUN_ROOT/scratch"
+    mkdir -p "$scratch"
     python3 -I "$TESTS_DIR/make-mutants.py" "$COMPOSE_DIR/compose.yaml" "$scratch"
     file_static_runs
     for name in "${!STATIC_REFUSAL[@]}"; do
-        static_run "$name" "$scratch"
+        launch static_run "$name" "$scratch"
     done
     for name in "${!STRAY_REFUSAL[@]}"; do
-        stray_static_run "$name" "$scratch"
+        launch stray_static_run "$name" "$scratch"
     done
-    rm -rf "$scratch"
+    collect
 else
     python3 -I "$TESTS_DIR/make-mutants.py" "$COMPOSE_DIR/compose.yaml" "$COMPOSE_DIR" "$MUTANT_PREFIX"
     for name in "${!STATIC_REFUSAL[@]}"; do
-        [[ -n "${PARSED_REFUSAL[$name]:-}" ]] && parsed_run "$name"
+        [[ -n "${PARSED_REFUSAL[$name]:-}" ]] && launch parsed_run "$name"
     done
+    collect
     rm -f "$COMPOSE_DIR/$MUTANT_PREFIX"*.yaml
-    mkdir -p "$COMPOSE_DIR/../../target"
-    scratch="$(mktemp -d "$COMPOSE_DIR/../../target/mutants.XXXXXX")"
+    scratch="$RUN_ROOT/scratch"
+    mkdir -p "$scratch"
     for name in "${!STRAY_REFUSAL[@]}"; do
-        stray_parsed_run "$name" "$scratch"
+        launch stray_parsed_run "$name" "$scratch"
     done
-    rm -rf "$scratch"
+    collect
 fi
 
 if [[ "$failures" -ne 0 ]]; then
