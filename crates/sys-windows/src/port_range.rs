@@ -14,6 +14,10 @@ pub const MIN_RANGE_COUNT: u32 = 255;
 pub const PORT_LIMIT: u32 = 65_536;
 
 
+/// The range Windows uses by default; the stand-in for a family whose installed range is not a range `netsh` accepts.
+pub const PLACEHOLDER_RANGE: PortRange = PortRange { low: 49_152, high: 65_535 };
+
+
 /// The `MSFT_NetTCPSetting` rows read at most: a machine has a handful of templates.
 pub const MAX_SETTING_ROWS: usize = 32;
 

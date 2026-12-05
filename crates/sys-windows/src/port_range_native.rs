@@ -2,7 +2,8 @@
 use crate::deadline::{run_bounded, spawn_thread};
 use crate::isolation_types::{IsolationError, PortRangeFault, PortRanges};
 use crate::port_range::{bounded_fault, ranges_from_rows, variant_number, MAX_SETTING_ROWS};
-use crate::types::SettingRow;
+use crate::range_workers::read_capped;
+use crate::types::{RangeWorkers, SettingRow};
 use std::time::Duration;
 use windows::core::{BSTR, PCWSTR};
 use windows::Win32::System::Com::{
@@ -180,4 +181,10 @@ fn read_rows() -> Result<Vec<SettingRow>, IsolationError> {
 pub fn read_port_ranges(deadline: Duration) -> Result<PortRanges, IsolationError> {
     let rows = run_bounded(deadline, spawn_thread, Box::new(read_rows)).map_err(bounded_fault)??;
     ranges_from_rows(&rows)
+}
+
+
+/// `read_port_ranges` under a cap on abandoned workers: at the cap no thread starts (`Busy`), and a worker that outlives its deadline keeps its slot until it ends.
+pub fn read_port_ranges_capped(deadline: Duration, workers: &RangeWorkers) -> Result<PortRanges, IsolationError> {
+    read_capped(deadline, workers, spawn_thread, Box::new(read_rows))
 }

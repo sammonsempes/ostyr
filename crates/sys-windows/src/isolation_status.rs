@@ -2,9 +2,10 @@ use crate::isolation_plan::{
     normalise, render_plan, FILTER_FLAG_CLEAR_ACTION_RIGHT, MAX_LISTED_FILTERS, PROVIDER_FLAG_DISABLED, PROVIDER_KEY, SUBLAYER_KEY, SUBLAYER_WEIGHT,
 };
 use crate::isolation_types::{
-    Action, ConditionValue, Field, FilterSpec, Finding, IsolationError, IsolationPlan, IsolationStatus, Layer, MismatchReason, ObjectFault,
-    PortRange, PortRanges, ProviderInfo, SubLayerInfo, Verdict,
+    Action, ConditionValue, Field, FilterSpec, Finding, IsolationError, IsolationPlan, IsolationStatus, Layer, ListedStatus, MismatchReason,
+    ObjectFault, PortRange, PortRanges, ProviderInfo, RangeCheck, SubLayerInfo, Verdict,
 };
+use crate::port_range::{validate_range, PLACEHOLDER_RANGE};
 
 
 /// True for a filter in Ostyr's sublayer or owned by Ostyr's provider.
@@ -195,5 +196,63 @@ pub fn name_range_change(
         })
     } else {
         Ok(status)
+    }
+}
+
+
+fn plausible(range: Option<PortRange>) -> Option<PortRange> {
+    range.filter(|found| {
+        let count = (u32::from(found.high) + 1).saturating_sub(u32::from(found.low));
+        validate_range(u32::from(found.low), count).is_ok()
+    })
+}
+
+
+fn unverified_ranges(listing: &[FilterSpec]) -> PortRanges {
+    let v4 = plausible(installed_range(listing, Layer::InboundTransportV4));
+    let v6 = plausible(installed_range(listing, Layer::InboundTransportV6));
+    PortRanges {
+        v4: v4.unwrap_or(PLACEHOLDER_RANGE),
+        v6: match (v4, v6) {
+            (Some(first), Some(second)) if first != second => first,
+            (_family, other) => other.unwrap_or(PLACEHOLDER_RANGE),
+        },
+    }
+}
+
+
+/// The status without the machine's range: an installed range counts only if `netsh` admits it, so a widened permit is a `Mismatch`, never `Isolated`.
+pub fn unverified_status(
+    plan: &IsolationPlan,
+    provider: Option<&ProviderInfo>,
+    sublayers: &[SubLayerInfo],
+    listing: &[FilterSpec],
+) -> Result<IsolationStatus, IsolationError> {
+    let expected = render_plan(plan, &unverified_ranges(listing))?;
+    Ok(isolation_status(&expected, provider, sublayers, listing))
+}
+
+
+/// Judges one read of the provider, sublayers and filters: with the machine's ranges (`Checked`, a moved range is named) or without (`Unverified`).
+pub fn judge_listing(
+    plan: &IsolationPlan,
+    ranges: Option<&PortRanges>,
+    provider: Option<&ProviderInfo>,
+    sublayers: &[SubLayerInfo],
+    listing: &[FilterSpec],
+) -> Result<ListedStatus, IsolationError> {
+    match ranges {
+        Some(current) => {
+            let expected = render_plan(plan, current)?;
+            let status = name_range_change(isolation_status(&expected, provider, sublayers, listing), plan, current, listing)?;
+            Ok(ListedStatus {
+                status,
+                range: RangeCheck::Checked,
+            })
+        }
+        None => Ok(ListedStatus {
+            status: unverified_status(plan, provider, sublayers, listing)?,
+            range: RangeCheck::Unverified,
+        }),
     }
 }

@@ -5,7 +5,7 @@ use sys_windows::isolation_plan::*;
 use sys_windows::isolation_status::*;
 use sys_windows::isolation_types::{
     Action, Condition, ConditionValue, Field, FilterSpec, Finding, IsolationError, IsolationPlan, IsolationStatus, Layer, MatchType, MismatchReason,
-    ObjectFault, PortRange, PortRanges, ProviderInfo, SubLayerInfo, Verdict,
+    ObjectFault, PortRange, PortRanges, ProviderInfo, RangeCheck, SubLayerInfo, Verdict,
 };
 
 
@@ -512,4 +512,141 @@ fn one_v4_plan() -> IsolationPlan {
     IsolationPlan {
         endpoints: vec![SocketAddr::new(IpAddr::V4(DOCUMENTATION_V4), PORT)],
     }
+}
+
+
+const ONE_RANGE: PortRanges = PortRanges { v4: V4_RANGE, v6: V4_RANGE };
+
+
+const WIDE: PortRange = PortRange { low: 1, high: 65_535 };
+
+
+const WIDE_AT_THE_FLOOR: PortRange = PortRange { low: 1_025, high: 65_535 };
+
+
+const JUST_UNDER_THE_COUNT: PortRange = PortRange { low: 60_000, high: 60_253 };
+
+
+const AT_THE_COUNT: PortRange = PortRange { low: 60_000, high: 60_254 };
+
+
+const REVERSED: PortRange = PortRange { low: 50_000, high: 49_000 };
+
+
+fn unverified(plan: &IsolationPlan, installed: &PortRanges) -> Result<IsolationStatus, IsolationError> {
+    unverified_status(plan, Some(&provider()), &[sublayer()], &render_plan(plan, installed)?)
+}
+
+
+fn differs(status: &IsolationStatus) -> bool {
+    matches!(status.verdict, Verdict::Mismatch(MismatchReason::Differs { .. }))
+}
+
+
+#[test]
+fn an_installed_range_the_grammar_admits_reads_isolated_without_the_machine_range() -> TestResult {
+    assert_eq!(unverified(&plan_both(), &ONE_RANGE)?.verdict, Verdict::Isolated);
+    assert_eq!(unverified(&one_v4_plan(), &MOVED_RANGES)?.verdict, Verdict::Isolated);
+    let moved = PortRanges {
+        v4: MOVED_RANGES.v4,
+        v6: MOVED_RANGES.v4,
+    };
+    assert_eq!(unverified(&plan_both(), &moved)?.verdict, Verdict::Isolated);
+    Ok(())
+}
+
+
+#[test]
+fn a_widened_permit_reads_mismatch_never_isolated() -> TestResult {
+    let wide = PortRanges { v4: WIDE, v6: WIDE };
+    assert!(differs(&unverified(&plan_both(), &wide)?));
+    assert!(differs(&unverified(&one_v4_plan(), &wide)?));
+    let v4_only = PortRanges { v4: WIDE, v6: V4_RANGE };
+    assert!(differs(&unverified(&plan_both(), &v4_only)?));
+    let v6_only = PortRanges { v4: V4_RANGE, v6: WIDE };
+    assert!(differs(&unverified(&plan_both(), &v6_only)?));
+    Ok(())
+}
+
+
+#[test]
+fn a_range_below_the_grammar_is_never_taken_as_installed() -> TestResult {
+    [JUST_UNDER_THE_COUNT, REVERSED].iter().try_for_each(|range| {
+        let both = PortRanges { v4: *range, v6: *range };
+        assert!(differs(&unverified(&plan_both(), &both)?));
+        let only = PortRanges { v4: V4_RANGE, v6: *range };
+        assert!(differs(&unverified(&plan_both(), &only)?));
+        Ok::<(), IsolationError>(())
+    })?;
+    let at_count = PortRanges {
+        v4: AT_THE_COUNT,
+        v6: AT_THE_COUNT,
+    };
+    assert_eq!(unverified(&plan_both(), &at_count)?.verdict, Verdict::Isolated);
+    Ok(())
+}
+
+
+#[test]
+fn a_valid_widened_range_cannot_be_told_from_a_real_one_and_stays_unverified() -> TestResult {
+    let wide = PortRanges {
+        v4: WIDE_AT_THE_FLOOR,
+        v6: WIDE_AT_THE_FLOOR,
+    };
+    assert_eq!(unverified(&plan_both(), &wide)?.verdict, Verdict::Isolated);
+    Ok(())
+}
+
+
+#[test]
+fn two_different_installed_ranges_are_a_difference_whatever_each_is() -> TestResult {
+    assert!(differs(&unverified(&plan_both(), &RANGES)?));
+    assert!(differs(&unverified(&plan_both(), &MOVED_RANGES)?));
+    Ok(())
+}
+
+
+#[test]
+fn an_unverified_status_keeps_absence_objects_findings_and_a_refused_plan() -> TestResult {
+    let plan = plan_both();
+    assert_eq!(unverified_status(&one_v4_plan(), None, &[], &[])?.verdict, Verdict::Absent);
+    let mut listing = render_plan(&plan, &ONE_RANGE)?;
+    listing.push(foreign(Layer::InboundTransportV4, Action::Permit, FILTER_FLAG_CLEAR_ACTION_RIGHT));
+    let status = unverified_status(&plan, Some(&provider()), &[sublayer()], &listing)?;
+    assert_eq!(status.verdict, Verdict::Isolated);
+    assert_eq!(status.findings.len(), 1);
+    let no_provider = unverified_status(&plan, None, &[sublayer()], &listing)?;
+    assert_eq!(no_provider.verdict, Verdict::Object(ObjectFault::ProviderMissing));
+    let empty = IsolationPlan { endpoints: Vec::new() };
+    assert!(matches!(unverified_status(&empty, None, &[], &[]), Err(IsolationError::EmptyPlan)));
+    Ok(())
+}
+
+
+#[test]
+fn a_judged_listing_says_whether_the_range_was_checked() -> TestResult {
+    let plan = plan_both();
+    let listing = render_plan(&plan, &RANGES)?;
+    let checked = judge_listing(&plan, Some(&RANGES), Some(&provider()), &[sublayer()], &listing)?;
+    assert_eq!((checked.status.verdict, checked.range), (Verdict::Isolated, RangeCheck::Checked));
+    let moved = judge_listing(&plan, Some(&MOVED_RANGES), Some(&provider()), &[sublayer()], &listing)?;
+    assert_eq!(
+        (moved.status.verdict, moved.range),
+        (Verdict::Mismatch(MismatchReason::PortRangeChanged), RangeCheck::Checked)
+    );
+    let blind = judge_listing(&plan, None, Some(&provider()), &[sublayer()], &listing)?;
+    assert_eq!(blind.range, RangeCheck::Unverified);
+    assert!(differs(&blind.status));
+    let same = render_plan(&plan, &ONE_RANGE)?;
+    let one = judge_listing(&plan, None, Some(&provider()), &[sublayer()], &same)?;
+    assert_eq!((one.status.verdict, one.range), (Verdict::Isolated, RangeCheck::Unverified));
+    let absent = judge_listing(&plan, None, None, &[], &[])?;
+    assert_eq!((absent.status.verdict, absent.range), (Verdict::Absent, RangeCheck::Unverified));
+    let empty = IsolationPlan { endpoints: Vec::new() };
+    assert!(matches!(
+        judge_listing(&empty, Some(&RANGES), None, &[], &[]),
+        Err(IsolationError::EmptyPlan)
+    ));
+    assert!(matches!(judge_listing(&empty, None, None, &[], &[]), Err(IsolationError::EmptyPlan)));
+    Ok(())
 }
