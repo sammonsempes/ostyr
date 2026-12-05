@@ -26,6 +26,7 @@ mod probes;
 mod process_judge;
 #[cfg(windows)]
 mod process_native;
+mod range_workers;
 mod ranges;
 #[cfg(windows)]
 mod service_native;

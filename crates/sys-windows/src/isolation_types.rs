@@ -53,6 +53,7 @@ pub enum PortRangeFault {
     NoRows,
     Disagree,
     Invalid,
+    Busy,
 }
 
 
@@ -244,4 +245,20 @@ pub enum Finding {
 pub struct IsolationStatus {
     pub verdict: Verdict,
     pub findings: Vec<Finding>,
+}
+
+
+/// Whether the dynamic port range was read for a status: `Unverified` means the installed range was judged without reading the machine's.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RangeCheck {
+    Checked,
+    Unverified,
+}
+
+
+/// A status and how its port range was judged.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListedStatus {
+    pub status: IsolationStatus,
+    pub range: RangeCheck,
 }

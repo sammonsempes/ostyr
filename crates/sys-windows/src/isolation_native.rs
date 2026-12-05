@@ -1,8 +1,9 @@
 #![cfg(windows)]
 use crate::isolation_plan::{render_plan, MAX_LISTED_FILTERS, PROVIDER_KEY, SUBLAYER_KEY, SUBLAYER_WEIGHT};
-use crate::isolation_status::{check_existing, compare_listing, is_ours, isolation_status, name_range_change};
+use crate::isolation_status::{check_existing, compare_listing, is_ours, judge_listing};
 use crate::isolation_types::{
-    FilterSpec, IsolationError, IsolationPlan, IsolationStatus, MismatchReason, PortRanges, ProviderInfo, ReleaseOutcome, SubLayerInfo, ADDRESS_BYTES,
+    FilterSpec, IsolationError, IsolationPlan, IsolationStatus, ListedStatus, MismatchReason, PortRanges, ProviderInfo, ReleaseOutcome, SubLayerInfo,
+    ADDRESS_BYTES,
 };
 use crate::isolation_wire::{
     blob_size, data_type, from_wire, range_value, to_wire, windows_failure, WireCondition, WireFilter, WireValue, DATA_BYTE_ARRAY16, DATA_RANGE,
@@ -10,10 +11,10 @@ use crate::isolation_wire::{
     LISTING_PAGE, MAX_LISTED_SUBLAYERS, MAX_WIRE_CONDITIONS, MAX_WIRE_DESCRIPTOR_BYTES, TRANSACTION_WAIT_MILLIS,
 };
 use crate::port_range_native::read_port_ranges;
+use crate::range_workers::PORT_RANGE_DEADLINE;
 use crate::types::{FilterRow, Guid};
 use std::ffi::c_void;
 use std::ptr::{from_mut, from_ref, null_mut};
-use std::time::Duration;
 use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
@@ -26,9 +27,6 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_MATCH_TYPE, FWP_RANGE0, FWP_UINT64, FWP_VALUE0, FWP_VALUE0_0,
 };
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
-
-
-const PORT_RANGE_DEADLINE: Duration = Duration::from_secs(10);
 
 
 const OBJECT_NAME: &str = "Ostyr isolation";
@@ -673,7 +671,13 @@ fn install(engine: &Engine, wires: &[WireFilter]) -> Result<(), IsolationError> 
 /// Blocks every flow except the plan's endpoints, loopback, neighbour discovery and DHCP: one transaction, then the filters are read back and compared, left in place on a mismatch.
 pub fn isolate(plan: &IsolationPlan) -> Result<(), IsolationError> {
     let ranges = read_port_ranges(PORT_RANGE_DEADLINE)?;
-    let expected = render_plan(plan, &ranges)?;
+    isolate_with(plan, &ranges)
+}
+
+
+/// `isolate` with the dynamic port range already read, so the caller owns how that read is bounded.
+pub fn isolate_with(plan: &IsolationPlan, ranges: &PortRanges) -> Result<(), IsolationError> {
+    let expected = render_plan(plan, ranges)?;
     let wires = expected.iter().map(to_wire).collect::<Result<Vec<_>, _>>()?;
     let engine = open_engine()?;
     install(&engine, &wires)?;
@@ -704,25 +708,25 @@ pub fn release() -> Result<ReleaseOutcome, IsolationError> {
 }
 
 
-fn read_state(engine: &Engine, plan: &IsolationPlan, ranges: &PortRanges) -> Result<IsolationStatus, IsolationError> {
-    let expected = render_plan(plan, ranges)?;
+fn read_listing(engine: &Engine, plan: &IsolationPlan, ranges: Option<&PortRanges>) -> Result<ListedStatus, IsolationError> {
     let transaction = begin_transaction(engine, TRANSACTION_READ_ONLY)?;
     let provider = read_provider(engine)?;
     let sublayers = list_sublayers(engine)?;
     let listing: Vec<FilterSpec> = list_filters(engine)?.into_iter().map(|(_id, spec)| spec).collect();
     commit(transaction)?;
-    name_range_change(
-        isolation_status(&expected, provider.as_ref(), &sublayers, &listing),
-        plan,
-        ranges,
-        &listing,
-    )
+    judge_listing(plan, ranges, provider.as_ref(), &sublayers, &listing)
 }
 
 
-/// Reads the provider, every sublayer and every filter in one read-only transaction and judges them against the plan.
+/// Reads the provider, every sublayer and every filter in one read-only transaction and judges them against the plan: `Some` ranges are the machine's (a moved range is named), `None` judges the installed range alone (`Unverified`).
+pub fn isolation_listing(plan: &IsolationPlan, ranges: Option<&PortRanges>) -> Result<ListedStatus, IsolationError> {
+    let engine = open_engine()?;
+    read_listing(&engine, plan, ranges)
+}
+
+
+/// Reads the machine's dynamic range, then the provider, every sublayer and every filter in one read-only transaction and judges them against the plan.
 pub fn isolation_status_of(plan: &IsolationPlan) -> Result<IsolationStatus, IsolationError> {
     let ranges = read_port_ranges(PORT_RANGE_DEADLINE)?;
-    let engine = open_engine()?;
-    read_state(&engine, plan, &ranges)
+    isolation_listing(plan, Some(&ranges)).map(|listed| listed.status)
 }

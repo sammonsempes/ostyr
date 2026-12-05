@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use thiserror::Error;
 
 
@@ -710,3 +712,25 @@ pub struct ProcessList {
 
 /// One `MSFT_NetTCPSetting` row: the dynamic range start and port count, each absent on a row that holds no range (the `Automatic` row).
 pub type SettingRow = (Option<u32>, Option<u32>);
+
+
+/// How many port range reads may be in flight at once: the live slots and their cap, shared by every clone.
+#[derive(Clone, Debug)]
+pub struct RangeWorkers {
+    pub slots: Arc<AtomicUsize>,
+    pub cap: usize,
+}
+
+
+/// One claimed slot of a `RangeWorkers`; dropping it, which a late worker does only when it ends, frees the slot.
+#[derive(Debug)]
+pub struct WorkerClaim {
+    pub slots: Arc<AtomicUsize>,
+}
+
+
+impl Drop for WorkerClaim {
+    fn drop(&mut self) {
+        self.slots.fetch_sub(1, Ordering::SeqCst);
+    }
+}
