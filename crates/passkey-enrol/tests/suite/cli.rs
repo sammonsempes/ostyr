@@ -192,6 +192,7 @@ pub fn deps() -> Deps {
         open: open_audit_file,
         clock: fixed_clock,
         fill: fill_pattern,
+        generate_key: crate::decoy::fixed_point,
         lock_attempts: PARALLEL_ATTEMPTS,
         lock_pause: Duration::from_millis(1),
     }

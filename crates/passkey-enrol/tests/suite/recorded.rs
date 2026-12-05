@@ -1,7 +1,7 @@
 use crate::support::{ENROL_PAT, ENROL_USER};
 use passkey_enrol::error::RecordedError;
 use passkey_enrol::limits::RECORDED_FILE_MAX;
-use passkey_enrol::recorded::{is_plain_ascii, read_recorded, value_of, PAT_KEY, USER_KEY};
+use passkey_enrol::recorded::{has_key, is_plain_ascii, read_decoy, read_recorded, value_of, DECOY_KEY, PAT_KEY, USER_KEY};
 use passkey_enrol::selfcheck::Recorded;
 use std::error::Error;
 use std::fs;
@@ -9,6 +9,9 @@ use tempfile::tempdir;
 
 
 const LONG_ID: usize = 40;
+
+
+const DECOY_ID: &str = "400000000000000010";
 
 
 const NOT_UTF8: &[u8] = &[0xff, 0xfe];
@@ -106,5 +109,42 @@ fn the_value_of_a_key_is_the_one_line_with_exactly_that_name() -> Result<(), Box
     assert_eq!(value_of("ab: 1\nb: 3\n", "b").ok(), Some("3"));
     assert_eq!(USER_KEY, "enrol_user_id");
     assert_eq!(PAT_KEY, "enrol_pat_id");
+    Ok(())
+}
+
+
+#[test]
+fn the_decoy_is_one_digit_value_apart_from_the_enrolment_user_and_every_fault_is_named() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let path = dir.path().join("zitadel-login.yaml");
+    let read_text = |text: &[u8]| -> Result<Result<String, RecordedError>, Box<dyn Error>> {
+        fs::write(&path, text)?;
+        Ok(read_decoy(&path))
+    };
+    let good = format!("enrol_user_id: {ENROL_USER}\ndecoy_user_id: {DECOY_ID}\n");
+    assert_eq!(read_text(good.as_bytes())?.ok().as_deref(), Some(DECOY_ID));
+    assert!(matches!(read_text(b"enrol_user_id: 1\n")?, Err(RecordedError::NoDecoy)));
+    assert!(matches!(read_text(b"decoy_user_id:5\nenrol_user_id: 1\n")?, Err(RecordedError::NoDecoy)));
+    assert!(matches!(
+        read_text(b"decoy_user_id: 5\ndecoy_user_id: 5\nenrol_user_id: 1\n")?,
+        Err(RecordedError::Keys)
+    ));
+    assert!(matches!(
+        read_text(b"decoy_user_id: 5x\nenrol_user_id: 1\n")?,
+        Err(RecordedError::NotDigits)
+    ));
+    assert!(matches!(read_text(b"decoy_user_id: 5\n")?, Err(RecordedError::Keys)));
+    assert!(matches!(
+        read_text(b"decoy_user_id: 5\nenrol_user_id: 5\n")?,
+        Err(RecordedError::DecoyIsEnrol)
+    ));
+    assert!(matches!(read_text(NOT_UTF8)?, Err(RecordedError::NotAscii)));
+    assert!(matches!(
+        read_text(b"decoy_user_id: 5\nenrol_user_id: 1\nx: \t\n")?,
+        Err(RecordedError::NotAscii)
+    ));
+    assert!(matches!(read_decoy(&dir.path().join("none")), Err(RecordedError::Read(_))));
+    assert!(has_key("a: 1\ndecoy_user_id: x\n", DECOY_KEY));
+    assert!(!has_key("a: 1\n", DECOY_KEY));
     Ok(())
 }

@@ -170,3 +170,35 @@ pub const SELFCHECK_ROUNDS: u64 = 1_000_000_000;
 
 /// Alerts waiting for a store that failed: the oldest are dropped, counted and warned, beyond this.
 pub const PENDING_ALERTS_MAX: usize = 1_024;
+
+
+/// An uncompressed P-256 point: `04 || x || y`.
+pub const POINT_BYTES: usize = 65;
+
+
+/// One affine coordinate of P-256.
+pub const COORDINATE_BYTES: usize = 32;
+
+
+/// Random credential id of the decoy passkey.
+pub const DECOY_CREDENTIAL_BYTES: usize = 32;
+
+
+/// The credential id length as the two big-endian bytes of authenticator data.
+pub const DECOY_CREDENTIAL_LENGTH: [u8; 2] = [0, 32];
+
+
+/// Signature counter (4 bytes) then AAGUID (16 bytes), all zero.
+pub const COUNTER_AND_AAGUID_BYTES: usize = 20;
+
+
+/// SEC1 tag of an uncompressed point.
+pub const POINT_TAG: u8 = 4;
+
+
+/// COSE EC2 key head: map of 5, kty 2, alg -7, crv 1, then the key `x` as a 32-byte string.
+pub const COSE_HEAD: [u8; 10] = [0xA5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20];
+
+
+/// COSE key `y` label and the head of its 32-byte string.
+pub const COSE_Y_HEAD: [u8; 3] = [0x22, 0x58, 0x20];

@@ -1,6 +1,7 @@
 use crate::ceremony::{keep_options, CreateCredential, KeptOptions};
 use crate::error::ZitadelFault;
-use crate::limits::{DATE_CHARS_MAX, PASSKEY_NAME_PREFIX, ZITADEL_REPLY_MAX};
+use crate::limits::{DATE_CHARS_MAX, LIST_ENTRIES_MAX, PASSKEY_NAME_PREFIX, ZITADEL_REPLY_MAX};
+use crate::selfcheck::{parse_body, parse_object};
 use crate::store::{check_user, Claim};
 use core_api::types::{TokenFn, ZitadelHttpFn};
 use core_api::zitadel_login::{
@@ -20,6 +21,9 @@ pub const USER_STATE_ACTIVE: &str = "USER_STATE_ACTIVE";
 
 
 pub const PASSKEY_AUTHENTICATOR: &str = "PASSKEY_AUTHENTICATOR_UNSPECIFIED";
+
+
+pub const PASSKEY_READY: &str = "AUTH_FACTOR_STATE_READY";
 
 
 pub const UNRECOGNISED_ID: &str = "unrecognised";
@@ -212,13 +216,19 @@ pub fn get_user(target: &ZitadelTarget, claim: &Claim) -> Result<(), ZitadelFaul
 }
 
 
-/// `POST /v2/users/{id}/passkeys`: the passkey id and only the kept creation options.
+/// The claim's own user: see `register_user`.
 pub fn register(target: &ZitadelTarget, claim: &Claim, rp_id: &str) -> Result<StartedPasskey, ZitadelFault> {
-    check_user(&claim.user_id).map_err(|_| ZitadelFault::NotUsable)?;
+    register_user(target, &claim.user_id, rp_id)
+}
+
+
+/// `POST /v2/users/{id}/passkeys`: the passkey id and only the kept creation options.
+pub fn register_user(target: &ZitadelTarget, user_id: &str, rp_id: &str) -> Result<StartedPasskey, ZitadelFault> {
+    check_user(user_id).map_err(|_| ZitadelFault::NotUsable)?;
     let token = bearer(target)?;
     let call = Call {
         method: Method::POST,
-        url: format!("{}/v2/users/{}/passkeys", target.origin, claim.user_id),
+        url: format!("{}/v2/users/{}/passkeys", target.origin, user_id),
         body: json!({"authenticator": PASSKEY_AUTHENTICATOR, "domain": rp_id}).to_string().into_bytes(),
     };
     let reply = transmit(target, &token, call)?;
@@ -263,8 +273,8 @@ pub fn verify_body(credential: &CreateCredential, name: &str) -> Value {
 
 
 /// The ids are checked and the token read before anything is sent: a failure there sent nothing, so it is `Refused`.
-pub fn prepare_verify(target: &ZitadelTarget, claim: &Claim, passkey_id: &str) -> Result<SecretString, VerifyOutcome> {
-    let ids_ok = check_user(&claim.user_id).is_ok() && is_digits(passkey_id, ID_MAX_DIGITS);
+pub fn prepare_verify(target: &ZitadelTarget, user_id: &str, passkey_id: &str) -> Result<SecretString, VerifyOutcome> {
+    let ids_ok = check_user(user_id).is_ok() && is_digits(passkey_id, ID_MAX_DIGITS);
     ids_ok.then_some(()).ok_or(VerifyOutcome::Refused)?;
     bearer(target).map_err(|_| VerifyOutcome::Refused)
 }
@@ -286,16 +296,80 @@ pub fn verify_outcome(reply: &HttpResponse) -> VerifyOutcome {
 }
 
 
-/// `POST /v2/users/{id}/passkeys/{passkeyId}` after the spend: nothing here undoes it and no failure is retried.
+/// The claim's own user: see `verify_user`.
 pub fn verify(target: &ZitadelTarget, (claim, passkey_id): (&Claim, &str), (credential, name): (&CreateCredential, &str)) -> VerifyOutcome {
-    prepare_verify(target, claim, passkey_id)
+    verify_user(target, (&claim.user_id, passkey_id), (credential, name))
+}
+
+
+/// `POST /v2/users/{id}/passkeys/{passkeyId}` after the spend: nothing here undoes it and no failure is retried.
+pub fn verify_user(target: &ZitadelTarget, (user_id, passkey_id): (&str, &str), (credential, name): (&CreateCredential, &str)) -> VerifyOutcome {
+    prepare_verify(target, user_id, passkey_id)
         .and_then(|token| {
             let call = Call {
                 method: Method::POST,
-                url: format!("{}/v2/users/{}/passkeys/{passkey_id}", target.origin, claim.user_id),
+                url: format!("{}/v2/users/{}/passkeys/{passkey_id}", target.origin, user_id),
                 body: verify_body(credential, name).to_string().into_bytes(),
             };
             transmit(target, &token, call).map_err(|_| VerifyOutcome::Unknown)
         })
         .map_or_else(|outcome| outcome, |reply| verify_outcome(&reply))
+}
+
+
+/// One entry of a user's passkey list (Zitadel lists only registrations that are ready; the state is still checked).
+#[derive(Debug, Deserialize)]
+pub struct PasskeyEntry {
+    pub state: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+
+#[derive(Deserialize)]
+pub struct PasskeyListing {
+    #[serde(default)]
+    pub result: Vec<Box<RawValue>>,
+}
+
+
+/// A list of more than `LIST_ENTRIES_MAX` entries is `Over` and nothing of it is parsed.
+#[derive(Debug)]
+pub enum Passkeys {
+    Over,
+    Entries(Vec<PasskeyEntry>),
+}
+
+
+/// The count of the list first, then each entry typed; a reply that is not the expected object is `None`.
+pub fn parse_passkeys(body: &[u8]) -> Option<Passkeys> {
+    let listing: PasskeyListing = parse_body(body)?;
+    if listing.result.len() > LIST_ENTRIES_MAX {
+        Some(Passkeys::Over)
+    } else {
+        listing
+            .result
+            .iter()
+            .map(|raw| parse_object::<PasskeyEntry>(raw.get()))
+            .collect::<Option<Vec<PasskeyEntry>>>()
+            .map(Passkeys::Entries)
+    }
+}
+
+
+/// `POST /v2/users/{id}/passkeys/_search` with an empty body: the user's ready passkeys, read under the reply cap.
+pub fn list_passkeys(target: &ZitadelTarget, user_id: &str) -> Result<Passkeys, ZitadelFault> {
+    check_user(user_id).map_err(|_| ZitadelFault::NotUsable)?;
+    let token = bearer(target)?;
+    let call = Call {
+        method: Method::POST,
+        url: format!("{}/v2/users/{}/passkeys/_search", target.origin, user_id),
+        body: json!({}).to_string().into_bytes(),
+    };
+    let reply = transmit(target, &token, call)?;
+    if reply.status().is_success() {
+        parse_passkeys(reply.body()).ok_or(ZitadelFault::Unavailable)
+    } else {
+        Err(fault_of(&reply))
+    }
 }

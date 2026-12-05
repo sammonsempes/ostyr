@@ -35,3 +35,7 @@ pub type OpenFn = fn(&std::path::Path) -> Result<std::fs::File, crate::error::Cl
 
 /// Takes one snapshot of the live enrol settings.
 pub type SnapshotFn = fn(&crate::serve::Runtime) -> Result<crate::serve::Snapshot, core_config::error::ConfigError>;
+
+
+/// Returns the 65-byte uncompressed public point of a fresh P-256 key whose private half is already dropped; a test injects a fixed one.
+pub type PublicKeyFn = fn() -> Result<[u8; crate::limits::POINT_BYTES], crate::error::CliError>;
