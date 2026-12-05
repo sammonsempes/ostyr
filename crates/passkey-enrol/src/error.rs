@@ -88,3 +88,53 @@ pub enum RecordedError {
     #[error("a recorded id is not digits")]
     NotDigits,
 }
+
+
+/// Why a CLI command refused or failed: fixed texts and causes that hold no code and no peer bytes.
+#[derive(Debug, Error)]
+pub enum CliError {
+    #[error("usage: ostyr-passkey-enrol issue|revoke <module.yaml> <enrol.yaml> <tenant> <user-id> (issue only: [--ttl-minutes N])")]
+    Usage,
+    #[error("an argument is refused")]
+    Argument,
+    #[error("the tenant is refused")]
+    InvalidTenant,
+    #[error("the user id is refused")]
+    InvalidUser,
+    #[error("the lifetime must be 1 to 4 digits of minutes, from 5 to 1440")]
+    InvalidTtl,
+    #[error("the tenant is not in the enrolment settings")]
+    UnknownTenant,
+    #[error("settings: {0}")]
+    Settings(#[from] core_config::error::ConfigError),
+    #[error("the module settings hold no audit_log")]
+    NoAuditLog,
+    #[error("the CLI audit log path is refused")]
+    AuditPath,
+    #[error("cannot build the identity provider transport: {0}")]
+    Transport(#[from] ServeError),
+    #[error("the user is not an active human of the tenant organisation")]
+    UserNotUsable,
+    #[error("the identity provider is unavailable")]
+    ZitadelUnavailable,
+    #[error("the enrolment link is refused")]
+    Link,
+    #[error("cli audit log busy")]
+    AuditBusy,
+    #[error("cannot lock the CLI audit log: {0}")]
+    Lock(#[source] std::io::Error),
+    #[error("cannot judge the audit log files: {0}")]
+    Identity(#[source] std::io::Error),
+    #[error("the CLI audit log: {0}")]
+    Audit(#[from] core_audit::error::AuditError),
+    #[error("the enrolment code table does not exist, start the service once to create it")]
+    NoTable,
+    #[error("{0}")]
+    Store(#[from] EnrolError),
+    #[error("database: {0}")]
+    Database(#[from] PgError),
+    #[error("cannot print the link: {0}")]
+    Print(#[source] std::io::Error),
+    #[error("cannot install the log subscriber: {0}")]
+    Subscriber(#[from] tracing::dispatcher::SetGlobalDefaultError),
+}
