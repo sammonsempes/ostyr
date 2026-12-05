@@ -1,5 +1,5 @@
 use crate::types::{Table, TriageKey, TriageRow};
-use alerts::store::{GET_SQL, INSERT_SQL, NEXT_SQL, TRIAGE_GET_SQL, TRIAGE_INSERT_SQL, TRIAGE_UPDATE_SQL};
+use alerts::store::{GET_SQL, INSERT_SQL, NEXT_SQL, RULE_BUDGET_SQL, TRIAGE_GET_SQL, TRIAGE_INSERT_SQL, TRIAGE_UPDATE_SQL};
 use alerts::types::Row;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, TenantScope};
@@ -201,6 +201,8 @@ pub fn handle(db: &Db, scope: &TenantScope, sql: &'static str, params: &[String]
                 insert(table, params)
             } else if [TRIAGE_GET_SQL, TRIAGE_INSERT_SQL, TRIAGE_UPDATE_SQL].contains(&sql) {
                 triage_statement(db, &tenants, scope, sql, params)
+            } else if sql == RULE_BUDGET_SQL {
+                Ok(Vec::new())
             } else if sql == GET_SQL {
                 Ok(table
                     .get(params.first().map_or("", String::as_str))

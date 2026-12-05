@@ -20,7 +20,7 @@ use std::time::Duration;
 use types::TestResult;
 
 
-const MIGRATION_COUNT: usize = 6;
+const MIGRATION_COUNT: usize = 7;
 
 
 const OBJECT_STATEMENTS: u64 = 4;

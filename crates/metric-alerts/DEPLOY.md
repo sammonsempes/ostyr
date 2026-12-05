@@ -12,8 +12,8 @@ A stop asked during the start waits for the start (the interrupt is read between
 
 start >= connect_timeout_secs + (migrations + 4) x (2 x statement_timeout_secs + 5) + (max(statement_timeout_secs, MIGRATION_DEADLINE 3600) + 5) + migrations x (migrations + 1) x (max(statement_timeout_secs, MIGRATION_DEADLINE 3600) + 5)
 
-migrations = 6 (the embedded alerts migrations)
+migrations = 7 (the embedded alerts migrations)
 
-At the defaults the start bound is 155670 s. At the ceilings the start bound is 230665 s.
+At the defaults the start bound is 206205 s. At the ceilings the start bound is 288340 s.
 
 Both are far above an hour: use `TimeoutStopSec=infinity`; in practice the start takes seconds and a long start waits for another process's migration lock. `SIGKILL` cuts a pass mid-statement and a statement already sent may still commit (the next pass re-stores it as a no-op).
