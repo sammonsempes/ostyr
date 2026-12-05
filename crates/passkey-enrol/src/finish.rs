@@ -3,9 +3,10 @@
 use crate::ceremony::{check_credential, parse_credential, CreateCredential};
 use crate::error::EnrolError;
 use crate::registry::{admit_finish, take_ceremony, Ceremony, FinishSlot};
-use crate::serve::{take_snapshot, Runtime, JSON_TYPE};
+use crate::serve::{take_snapshot, Runtime, Snapshot, JSON_TYPE};
 use crate::start::{append_note, refusal_response, AuditNote, StartRefusal};
 use crate::store::{spend, Claim};
+use crate::types::SnapshotFn;
 use crate::zitadel::{passkey_name, verify, VerifyOutcome, ZitadelTarget};
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, State};
@@ -126,21 +127,24 @@ pub fn after_verify(claim: &Claim, outcome: VerifyOutcome) -> Finished {
 
 
 /// The verify call on a blocking thread, so the awaiting task is the only thing a cancellation could drop; a failed thread is `Unknown`.
-pub async fn verify_blocking(runtime: &Arc<Runtime>, date: &str, ceremony: &Arc<Ceremony>, credential: CreateCredential) -> VerifyOutcome {
-    let snapshot = take_snapshot(runtime);
+pub async fn verify_blocking(
+    runtime: &Arc<Runtime>,
+    snapshot: Snapshot,
+    date: &str,
+    ceremony: &Arc<Ceremony>,
+    credential: CreateCredential,
+) -> VerifyOutcome {
     let name = passkey_name(date);
     let shared = Arc::clone(runtime);
     let kept = Arc::clone(ceremony);
     let call = tokio::task::spawn_blocking(move || {
-        snapshot.map_or(VerifyOutcome::Unknown, |taken| {
-            let target = ZitadelTarget {
-                origin: &taken.origin,
-                organisation_id: &kept.organisation_id,
-                http: &shared.http,
-                token: &taken.token,
-            };
-            verify(&target, (&kept.claim, &kept.passkey_id), (&credential, &name))
-        })
+        let target = ZitadelTarget {
+            origin: &snapshot.origin,
+            organisation_id: &kept.organisation_id,
+            http: &shared.http,
+            token: &snapshot.token,
+        };
+        verify(&target, (&kept.claim, &kept.passkey_id), (&credential, &name))
     })
     .await;
     verify_joined(call)
@@ -158,14 +162,34 @@ pub fn verify_joined(joined: Result<VerifyOutcome, JoinError>) -> VerifyOutcome 
 
 /// The spend, then the verify call, never retried: the relying party, passkey id and organisation are the ceremony's, the Zitadel origin and token the live settings'.
 pub async fn spend_then_verify(runtime: &Arc<Runtime>, date: &str, ceremony: Ceremony, credential: CreateCredential) -> Finished {
+    spend_then_verify_with(runtime, take_snapshot, date, ceremony, credential).await
+}
+
+
+/// The same with the settings snapshot taker injected: a snapshot that fails after the spend is `settings_unavailable`, and nothing is sent to Zitadel.
+pub async fn spend_then_verify_with(
+    runtime: &Arc<Runtime>,
+    take: SnapshotFn,
+    date: &str,
+    ceremony: Ceremony,
+    credential: CreateCredential,
+) -> Finished {
     let spent = spend_one(runtime, &ceremony.claim).await;
     match spent {
         Err(StartRefusal::NotUsable) => end(&ceremony.claim, Answer::Refused(StartRefusal::NotUsable), REASON_CLAIM_LOST),
         Err(StartRefusal::Unavailable) => end(&ceremony.claim, Answer::Refused(StartRefusal::Unavailable), REASON_SPEND),
         Ok(()) => {
             let kept = Arc::new(ceremony);
-            let outcome = verify_blocking(runtime, date, &kept, credential).await;
-            after_verify(&kept.claim, outcome)
+            match take(runtime) {
+                Err(_) => {
+                    tracing::warn!("enrolment settings unavailable after the spend");
+                    end(&kept.claim, Answer::Refused(StartRefusal::Unavailable), REASON_SETTINGS)
+                }
+                Ok(snapshot) => {
+                    let outcome = verify_blocking(runtime, snapshot, date, &kept, credential).await;
+                    after_verify(&kept.claim, outcome)
+                }
+            }
         }
     }
 }
