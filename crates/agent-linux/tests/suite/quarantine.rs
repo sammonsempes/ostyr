@@ -5,21 +5,21 @@ use agent_linux::cursor::open_state_dir;
 use agent_linux::model::StateDir;
 use agent_linux::quarantine::{
     admit_directory, build_protected, cgroup_pids, check_filesystem, check_mount_type, claim_slot, count_running, default_limits, descend_fault,
-    discard, drops_entry, ensure_free_entry, enter_directory, entry_of, fault, fill_random, identities, identity_of, judge_leaf, mapped_files,
-    meta_text, mount_id, mount_id_in, mount_type, mount_type_in, next_line, no_step, open_leaf, open_vault, pin, printable_type,
-    production_quarantine_env, put_back, quarantine, quarantine_record, read_verified, remove_original, rename_fault, rollback, run_count,
-    run_quarantine, running_record, settle_quarantine, spawn_named, split_path, staging_name, stat_identity, store, sync_vault, type_of_line,
-    unavailable_record, vault_room, vault_trusted, walk, write_synced, Done, Fault, Protected, QuarantineEnv, QuarantineLimits, QuarantineTarget,
-    Step, Stored, ALLOWED_FILESYSTEMS, COUNT_THREAD_NAME, MAX_CGROUP_PROCS_BYTES, STAGING_ATTEMPTS, STAGING_PREFIX, STAGING_RANDOM_BYTES,
-    WORD_CHANGED, WORD_CHANGED_NOT_RESTORED, WORD_COPIED_NOT_REMOVED, WORD_DIGEST, WORD_DISK_LOW, WORD_ENTRY_EXISTS, WORD_HARD_LINKED, WORD_INVALID,
-    WORD_IO, WORD_MOUNT_POINT, WORD_MOUNT_TABLE, WORD_NOT_DIRECTORY, WORD_NOT_REGULAR, WORD_NO_SUCH_FILE, WORD_OTHER_LINK, WORD_PROTECTED,
-    WORD_PROTECTED_UNKNOWN, WORD_SIZE_CHANGED, WORD_STAGING_TAKEN, WORD_STORE_FULL, WORD_STORE_WRITE, WORD_SYMLINK, WORD_UNSUPPORTED_FS,
-    WORD_VAULT_UNTRUSTED, WORD_WORKER,
+    discard, discard_leaf, drops_entry, ensure_free_entry, enter_directory, entry_of, fault, fill_random, identities, identity_of, judge_leaf,
+    judge_pin, mapped_files, meta_text, mount_id, mount_id_in, mount_type, mount_type_in, next_line, no_step, open_beneath, open_fault, open_leaf,
+    open_vault, pin, pinned_identity, printable_type, production_quarantine_env, put_back, quarantine, quarantine_record, read_verified,
+    remove_original, rename_fault, rollback, run_count, run_quarantine, running_record, settle_quarantine, spawn_named, split_path,
+    staged_is_original, staging_name, stat_identity, store, sync_vault, type_of_line, unavailable_record, vault_room, vault_trusted, walk,
+    write_synced, Done, Fault, Protected, QuarantineEnv, QuarantineLimits, QuarantineTarget, Step, Stored, ALLOWED_FILESYSTEMS, COUNT_THREAD_NAME,
+    MAX_CGROUP_PROCS_BYTES, STAGING_ATTEMPTS, STAGING_PREFIX, STAGING_RANDOM_BYTES, WORD_CHANGED, WORD_CHANGED_NOT_RESTORED, WORD_COPIED_NOT_REMOVED,
+    WORD_DIGEST, WORD_DISK_LOW, WORD_ENTRY_EXISTS, WORD_HARD_LINKED, WORD_INVALID, WORD_IO, WORD_MOUNT_POINT, WORD_MOUNT_TABLE, WORD_NOT_DIRECTORY,
+    WORD_NOT_REGULAR, WORD_NO_SUCH_FILE, WORD_OPENAT2_UNSUPPORTED, WORD_OTHER_LINK, WORD_PROTECTED, WORD_PROTECTED_UNKNOWN, WORD_SIZE_CHANGED,
+    WORD_STAGING_TAKEN, WORD_STORE_FULL, WORD_STORE_WRITE, WORD_SYMLINK, WORD_UNSUPPORTED_FS, WORD_VAULT_UNTRUSTED, WORD_WORKER,
 };
 use core_audit::log::open_file_log;
 use core_audit::model::Outcome;
 use core_config::types::SharedAuditFn;
-use rustix::fs::{linkat, mknodat, openat, unlinkat, AtFlags, FileType, Mode, OFlags, CWD};
+use rustix::fs::{linkat, mknodat, openat, renameat, symlinkat, unlinkat, AtFlags, FileType, Mode, OFlags, CWD};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, Permissions};
@@ -179,7 +179,7 @@ fn quiet_audit() -> Arc<SharedAuditFn> {
 
 fn leaf_in(parent: &OwnedFd, name: &str, parent_device: u64, size: u64, protected: &[(u64, u64)]) -> Result<(File, rustix::fs::Stat), Fault> {
     let mount = mount_id(&pin(parent, ".")?)?;
-    open_leaf(mount_type, parent, mount, name, parent_device, size, protected)
+    open_leaf(&test_env(PathBuf::new()), parent, mount, name, parent_device, size, protected)
 }
 
 
@@ -1292,10 +1292,11 @@ fn remove_original_needs_the_same_identity_it_was_given() -> TestResult {
     let file = File::open(&path)?;
     let id = identity_of(&rustix::fs::fstat(&file)?);
     let wrong = (id.0, id.1 + 1);
-    let failed = remove_original(&rig.env, &parent, "leaf", &file, wrong, 1).err();
+    let mount = mount_id(&pin(&parent, ".")?)?;
+    let failed = remove_original(&rig.env, &parent, mount, "leaf", &file, wrong, 1).err();
     assert_eq!(failed.as_ref().map(|found| found.word), Some(WORD_CHANGED));
     assert!(path.exists());
-    remove_original(&rig.env, &parent, "leaf", &file, id, 1)?;
+    remove_original(&rig.env, &parent, mount, "leaf", &file, id, 1)?;
     assert!(!path.exists());
     Ok(())
 }
@@ -1532,7 +1533,8 @@ fn a_mount_the_table_calls_fuse_is_refused_by_type_before_anything_below_it_is_o
     assert_eq!(word(quarantine(&env, &rig.state, &target)), Some(WORD_MOUNT_TABLE));
     let parent = root_fd(&rig.work)?;
     let parent_device = rustix::fs::fstat(&parent)?.st_dev;
-    let wrong_mount = open_leaf(sshfs_everywhere, &parent, 0, "leaf", parent_device, CONTENT.len() as u64, &[]).err();
+    env.mount_type = sshfs_everywhere;
+    let wrong_mount = open_leaf(&env, &parent, 0, "leaf", parent_device, CONTENT.len() as u64, &[]).err();
     assert_eq!(wrong_mount.and_then(|refusal| refusal.fs_type).as_deref(), Some("fuse.sshfs"));
     assert!(path.exists());
     Ok(())
@@ -1699,10 +1701,11 @@ fn the_descent_faults_split_a_link_a_file_and_any_other_errno() -> TestResult {
     let (_path, _target) = put(&rig, "file", CONTENT)?;
     symlink(&rig.work, rig.work.join("link"))?;
     let parent = root_fd(&rig.work)?;
-    assert_eq!(descend_fault(&parent, "link", Errno::NOTDIR).word, WORD_SYMLINK);
-    assert_eq!(descend_fault(&parent, "file", Errno::NOTDIR).word, WORD_NOT_DIRECTORY);
-    assert_eq!(descend_fault(&parent, "absent", Errno::NOTDIR).word, WORD_NO_SUCH_FILE);
-    assert_eq!(descend_fault(&parent, "file", Errno::ACCESS).word, WORD_IO);
+    let found = |name: &str| rustix::fs::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW);
+    assert_eq!(descend_fault(found("link"), Errno::NOTDIR).word, WORD_SYMLINK);
+    assert_eq!(descend_fault(found("file"), Errno::NOTDIR).word, WORD_NOT_DIRECTORY);
+    assert_eq!(descend_fault(found("absent"), Errno::NOTDIR).word, WORD_NO_SUCH_FILE);
+    assert_eq!(descend_fault(found("file"), Errno::ACCESS).word, WORD_IO);
     Ok(())
 }
 
@@ -1714,5 +1717,213 @@ fn a_count_thread_whose_audit_fails_still_releases_its_slot() -> TestResult {
     let slot = claim_slot(&rig.env.count_slot).ok_or("slot busy")?;
     run_count(rig.env.clone(), "t1".to_owned(), SEQUENCE, Done { entry: 1, id: (0, 0) }, slot);
     assert!(claim_slot(&rig.env.count_slot).is_some());
+    Ok(())
+}
+
+
+fn swap_for_same_bytes(step: Step, parent: &OwnedFd, name: &str) {
+    if step == Step::AfterPin {
+        openat(
+            parent,
+            "swap-tmp",
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(io::Error::from)
+        .and_then(|fd| write_synced(&File::from(fd), CONTENT))
+        .and_then(|()| renameat(parent, "swap-tmp", parent, name).map_err(io::Error::from))
+        .inspect_err(|error| tracing::warn!(%error, "same-bytes swap failed"))
+        .ok();
+    }
+}
+
+
+fn swap_for_symlink(step: Step, parent: &OwnedFd, name: &str) {
+    if step == Step::AfterPin {
+        unlinkat(parent, name, AtFlags::empty())
+            .and_then(|()| symlinkat("/etc/hostname", parent, name))
+            .inspect_err(|error| tracing::warn!(%error, "symlink swap failed"))
+            .ok();
+    }
+}
+
+
+fn swap_for_fifo(step: Step, parent: &OwnedFd, name: &str) {
+    if step == Step::AfterPin {
+        unlinkat(parent, name, AtFlags::empty())
+            .and_then(|()| mknodat(parent, name, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0))
+            .inspect_err(|error| tracing::warn!(%error, "fifo swap failed"))
+            .ok();
+    }
+}
+
+
+fn exdev_open(_parent: &OwnedFd, _name: &str) -> rustix::io::Result<OwnedFd> {
+    Err(Errno::XDEV)
+}
+
+
+fn enosys_open(_parent: &OwnedFd, _name: &str) -> rustix::io::Result<OwnedFd> {
+    Err(Errno::NOSYS)
+}
+
+
+fn guarded(env: &QuarantineEnv, state: &StateDir, target: &QuarantineTarget) -> Result<Result<Done, Fault>, Box<dyn std::error::Error>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let owned_env = env.clone();
+    let owned_state = StateDir {
+        handle: state.handle.try_clone()?,
+    };
+    let owned_target = target.clone();
+    std::thread::Builder::new().name("f007-order".to_owned()).spawn(move || {
+        sender
+            .send(quarantine(&owned_env, &owned_state, &owned_target))
+            .unwrap_or_else(|error| tracing::error!(%error, "receiver gone"));
+    })?;
+    Ok(receiver.recv_timeout(std::time::Duration::from_secs(HANG_SECONDS))?)
+}
+
+
+fn vault_is_empty(rig: &Rig) -> Result<bool, Box<dyn std::error::Error>> {
+    Ok(fs::read_dir(vault_of(rig))?.next().is_none())
+}
+
+
+#[test]
+fn a_mount_crossed_by_the_open_is_a_mount_point_with_its_errno_and_nothing_is_stored() -> TestResult {
+    let rig = rig()?;
+    let (path, target) = put(&rig, "leaf", CONTENT)?;
+    let mut env = rig.env.clone();
+    env.open_leaf = exdev_open;
+    let failed = quarantine(&env, &rig.state, &target).err().ok_or("admitted")?;
+    assert_eq!((failed.word, failed.errno), (WORD_MOUNT_POINT, Some(Errno::XDEV.raw_os_error())));
+    assert!(path.exists());
+    assert!(vault_is_empty(&rig)?);
+    Ok(())
+}
+
+
+#[test]
+fn a_kernel_without_openat2_refuses_by_name_and_never_opens_by_name() -> TestResult {
+    let rig = rig()?;
+    let (path, target) = put(&rig, "leaf", CONTENT)?;
+    let mut env = rig.env.clone();
+    env.open_leaf = enosys_open;
+    let failed = quarantine(&env, &rig.state, &target).err().ok_or("admitted")?;
+    assert_eq!((failed.word, failed.errno), (WORD_OPENAT2_UNSUPPORTED, None));
+    assert!(path.exists());
+    assert!(vault_is_empty(&rig)?);
+    Ok(())
+}
+
+
+#[test]
+fn the_open_fault_words_split_a_mount_a_link_a_missing_kernel_call_and_any_other_errno() -> TestResult {
+    assert_eq!(open_fault(Errno::XDEV).word, WORD_MOUNT_POINT);
+    assert_eq!(open_fault(Errno::LOOP).word, WORD_SYMLINK);
+    assert_eq!(open_fault(Errno::NOSYS).word, WORD_OPENAT2_UNSUPPORTED);
+    assert_eq!(open_fault(Errno::NXIO).word, WORD_IO);
+    assert_eq!(open_fault(Errno::NOENT).word, WORD_NO_SUCH_FILE);
+    Ok(())
+}
+
+
+#[test]
+fn the_production_open_refuses_a_mount_a_link_and_opens_a_plain_file() -> TestResult {
+    let rig = rig()?;
+    let (_path, _target) = put(&rig, "leaf", CONTENT)?;
+    symlink("leaf", rig.work.join("link"))?;
+    let root = root_fd(Path::new("/"))?;
+    assert_eq!(open_beneath(&root, "proc").err(), Some(Errno::XDEV));
+    let work = root_fd(&rig.work)?;
+    assert_eq!(open_beneath(&work, "link").err(), Some(Errno::LOOP));
+    let mut text = String::new();
+    File::from(open_beneath(&work, "leaf")?).read_to_string(&mut text)?;
+    assert_eq!(text.as_bytes(), CONTENT);
+    Ok(())
+}
+
+
+#[test]
+fn a_file_swapped_for_one_with_the_same_bytes_after_the_pin_is_changed() -> TestResult {
+    let rig = rig()?;
+    let (path, target) = put(&rig, "leaf", CONTENT)?;
+    let mut env = rig.env.clone();
+    env.step = swap_for_same_bytes;
+    let failed = guarded(&env, &rig.state, &target)?.err().ok_or("admitted")?;
+    assert_eq!(failed.word, WORD_CHANGED);
+    assert_eq!(fs::read(&path)?, CONTENT);
+    assert!(vault_is_empty(&rig)?);
+    Ok(())
+}
+
+
+#[test]
+fn a_link_or_a_fifo_swapped_in_after_the_pin_is_refused_without_a_hang() -> TestResult {
+    let rig = rig()?;
+    let (_path, target) = put(&rig, "leaf", CONTENT)?;
+    let mut env = rig.env.clone();
+    env.step = swap_for_symlink;
+    assert_eq!(guarded(&env, &rig.state, &target)?.err().map(|failed| failed.word), Some(WORD_SYMLINK));
+    let (_other, other_target) = put(&rig, "second", CONTENT)?;
+    env.step = swap_for_fifo;
+    assert_eq!(
+        guarded(&env, &rig.state, &other_target)?.err().map(|failed| failed.word),
+        Some(WORD_CHANGED)
+    );
+    assert!(vault_is_empty(&rig)?);
+    Ok(())
+}
+
+
+#[test]
+fn a_leaf_on_another_mount_is_a_mount_point_before_any_stat_of_it() -> TestResult {
+    let root = root_fd(Path::new("/"))?;
+    let parent_mount = mount_id(&pin(&root, ".")?)?;
+    let mut env = test_env(PathBuf::new());
+    env.mount_type = ext4_everywhere;
+    let refused = open_leaf(&env, &root, parent_mount, "proc", 0, 0, &[]).err().ok_or("admitted")?;
+    assert_eq!(refused.word, WORD_MOUNT_POINT);
+    assert_eq!(
+        judge_pin(&env, &pin(&root, "proc")?, parent_mount).err().map(|failed| failed.word),
+        Some(WORD_MOUNT_POINT)
+    );
+    assert_eq!(
+        pinned_identity(&pin(&root, "proc")?, parent_mount).err().map(|failed| failed.word),
+        Some(WORD_MOUNT_POINT)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_pinned_identity_is_read_on_the_parents_mount_and_the_staged_verdicts_split() -> TestResult {
+    let rig = rig()?;
+    let (path, _target) = put(&rig, "leaf", CONTENT)?;
+    let work = root_fd(&rig.work)?;
+    let parent_mount = mount_id(&pin(&work, ".")?)?;
+    let id = identity_of(&rustix::fs::fstat(File::open(&path)?)?);
+    assert_eq!(pinned_identity(&pin(&work, "leaf")?, parent_mount)?, id);
+    assert!(staged_is_original(Ok(id), id)?);
+    assert!(!staged_is_original(Ok((id.0, id.1 + 1)), id)?);
+    assert!(!staged_is_original(Err(fault(WORD_MOUNT_POINT)), id)?);
+    assert_eq!(staged_is_original(Err(fault(WORD_IO)), id).err().map(|failed| failed.word), Some(WORD_IO));
+    Ok(())
+}
+
+
+#[test]
+fn a_restored_name_is_discarded_only_when_it_is_ours_and_not_a_mount() -> TestResult {
+    let rig = rig()?;
+    let (path, _target) = put(&rig, "leaf", CONTENT)?;
+    let work = root_fd(&rig.work)?;
+    let id = identity_of(&rustix::fs::fstat(File::open(&path)?)?);
+    discard_leaf(&work, "leaf", (id.0, id.1 + 1))?;
+    assert!(path.exists());
+    discard_leaf(&work, "leaf", id)?;
+    assert!(!path.exists());
+    assert_eq!(discard_leaf(&work, "leaf", id).err().map(|failed| failed.word), Some(WORD_NO_SUCH_FILE));
+    let root = root_fd(Path::new("/"))?;
+    assert_eq!(discard_leaf(&root, "proc", id).err().map(|failed| failed.word), Some(WORD_MOUNT_POINT));
     Ok(())
 }

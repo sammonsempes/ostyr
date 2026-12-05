@@ -1,11 +1,12 @@
 use crate::model::{LinuxFile, StateDir, MOUNT_PATH, NFT_PATH, NSENTER_PATH, OSQUERYI_PATH, PRLIMIT_PATH, SYSTEMCTL_PATH, UMOUNT_PATH, UNSHARE_PATH};
 use crate::reboot::SHUTDOWN_PATH;
-use crate::types::{CountFn, CountSpawnFn, FileId, FillFn, MountTypeFn, QuarantineStepFn, QuarantineWriteFn, SyncDirFn, UnnamedFn};
+use crate::types::{CountFn, CountSpawnFn, FileId, FillFn, LeafOpenFn, MountTypeFn, QuarantineStepFn, QuarantineWriteFn, SyncDirFn, UnnamedFn};
 use agent_channel::agent_app::AgentFile;
 use agent_command::action::validate_quarantine;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use rustix::fs::{
-    fstat, fstatfs, fstatvfs, fsync, mkdirat, openat, renameat_with, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, Stat,
+    fstat, fstatfs, fstatvfs, fsync, mkdirat, openat, openat2, renameat_with, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags, RenameFlags,
+    ResolveFlags, Stat,
 };
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
@@ -223,6 +224,9 @@ pub const WORD_COPIED_NOT_REMOVED: &str = "copied_not_removed";
 pub const WORD_CHANGED: &str = "changed";
 
 
+pub const WORD_OPENAT2_UNSUPPORTED: &str = "openat2_unsupported";
+
+
 pub const WORD_CHANGED_NOT_RESTORED: &str = "changed_not_restored";
 
 
@@ -232,9 +236,10 @@ pub const WORD_OTHER_LINK: &str = "other_link_remains";
 pub const WORD_WORKER: &str = "worker_failed";
 
 
-/// Where an order is: after the read, before and after the rename of the original; the hook of a test runs at each point.
+/// Where an order is: after the leaf pin, after the read, before and after the rename of the original; the hook of a test runs at each point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
+    AfterPin,
     AfterRead,
     BeforeRename,
     AfterRename,
@@ -296,6 +301,7 @@ pub struct QuarantineEnv {
     pub write: QuarantineWriteFn,
     pub sync_dir: SyncDirFn,
     pub unnamed: UnnamedFn,
+    pub open_leaf: LeafOpenFn,
     pub step: QuarantineStepFn,
     pub mount_type: MountTypeFn,
     pub count: CountFn,
@@ -466,6 +472,7 @@ pub fn production_quarantine_env(
         write: write_synced,
         sync_dir: sync_vault,
         unnamed: open_unnamed,
+        open_leaf: open_beneath,
         step: no_step,
         mount_type,
         count: count_running,
@@ -705,10 +712,10 @@ pub fn descend(pinned: &OwnedFd) -> Result<OwnedFd, Errno> {
 }
 
 
-/// A failed descent: a link is `path_has_symlink`, another file `not_a_directory`.
-pub fn descend_fault(parent: &OwnedFd, component: &str, errno: Errno) -> Fault {
+/// A failed descent: a link is `path_has_symlink`, another file `not_a_directory`; the pin was taken before the mount was judged, so `fstat` of it never blocks.
+pub fn descend_fault(pinned: Result<Stat, Errno>, errno: Errno) -> Fault {
     if errno == Errno::NOTDIR {
-        match statat(parent, component, AtFlags::SYMLINK_NOFOLLOW) {
+        match pinned {
             Ok(found) if FileType::from_raw_mode(found.st_mode) == FileType::Symlink => fault(WORD_SYMLINK),
             Ok(_) => fault(WORD_NOT_DIRECTORY),
             Err(other) => other.into(),
@@ -729,7 +736,7 @@ pub fn enter_directory(
 ) -> Result<(OwnedFd, FileId, u64), Fault> {
     let pinned = pin(parent, component)?;
     let mount = judge_mount(reader, &pinned, previous)?;
-    let handle = descend(&pinned).map_err(|errno| descend_fault(parent, component, errno))?;
+    let handle = descend(&pinned).map_err(|errno| descend_fault(fstat(&pinned), errno))?;
     let (admitted, id) = admit_directory(handle, protected)?;
     Ok((admitted, id, mount))
 }
@@ -770,9 +777,49 @@ pub fn judge_leaf(stat: &Stat, size: u64, parent_device: u64, protected: &[FileI
 }
 
 
-/// `fstatat` without following, then an open without following, then the same judgement on the handle.
+/// The refusal of the by-handle open: a mount crossed, a link, or a kernel without `openat2`; nothing falls back to an open by name.
+pub fn open_fault(errno: Errno) -> Fault {
+    match errno {
+        Errno::XDEV => Fault {
+            errno: Some(errno.raw_os_error()),
+            ..fault(WORD_MOUNT_POINT)
+        },
+        Errno::LOOP => fault(WORD_SYMLINK),
+        Errno::NOSYS => fault(WORD_OPENAT2_UNSUPPORTED),
+        other => other.into(),
+    }
+}
+
+
+/// The production leaf open: one `openat2` that refuses a mount, a link and a magic link in the path, so a mount on the name is `EXDEV` and never reaches its driver.
+pub fn open_beneath(parent: &OwnedFd, name: &str) -> rustix::io::Result<OwnedFd> {
+    openat2(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS | ResolveFlags::BENEATH,
+    )
+}
+
+
+/// A pinned leaf judged without touching the name: its mount must be the parent's and it must be a regular file; returns its identity.
+pub fn judge_pin(env: &QuarantineEnv, pinned: &OwnedFd, parent_mount: u64) -> Result<FileId, Fault> {
+    if judge_mount(env.mount_type, pinned, Some(parent_mount))? != parent_mount {
+        Err(fault(WORD_MOUNT_POINT))?;
+    }
+    let found = fstat(pinned)?;
+    match FileType::from_raw_mode(found.st_mode) {
+        FileType::Symlink => Err(fault(WORD_SYMLINK)),
+        FileType::RegularFile => Ok(identity_of(&found)),
+        _ => Err(fault(WORD_NOT_REGULAR)),
+    }
+}
+
+
+/// Pins the leaf and judges the pin, then opens it once by `openat2`; the handle must be the pinned inode, and nothing is ever stat-ed or opened by name.
 pub fn open_leaf(
-    reader: MountTypeFn,
+    env: &QuarantineEnv,
     parent: &OwnedFd,
     parent_mount: u64,
     name: &str,
@@ -780,21 +827,15 @@ pub fn open_leaf(
     size: u64,
     protected: &[FileId],
 ) -> Result<(File, Stat), Fault> {
-    judge_mount(reader, &pin(parent, name)?, Some(parent_mount))?;
-    let named = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    match FileType::from_raw_mode(named.st_mode) {
-        FileType::Symlink => Err(fault(WORD_SYMLINK))?,
-        FileType::RegularFile => {}
-        _ => Err(fault(WORD_NOT_REGULAR))?,
-    }
-    let handle = File::from(openat(
-        parent,
-        name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?);
-    check_filesystem(&handle)?;
+    let pinned = pin(parent, name)?;
+    let pinned_id = judge_pin(env, &pinned, parent_mount)?;
+    (env.step)(Step::AfterPin, parent, name);
+    let handle = File::from((env.open_leaf)(parent, name).map_err(open_fault)?);
     let opened = fstat(&handle)?;
+    if identity_of(&opened) != pinned_id {
+        Err(fault(WORD_CHANGED))?;
+    }
+    check_filesystem(&handle)?;
     judge_leaf(&opened, size, parent_device, protected)?;
     Ok((handle, opened))
 }
@@ -944,6 +985,27 @@ pub fn discard(vault: &OwnedFd, name: &str, id: FileId) -> Result<(), Fault> {
 }
 
 
+/// The identity of a pinned name, read only when it is on the parent's mount: a mount there is `mount_point`, and `fstat` of the pin never reaches its driver.
+pub fn pinned_identity(pinned: &OwnedFd, parent_mount: u64) -> Result<FileId, Fault> {
+    if mount_id(pinned)? == parent_mount {
+        Ok(identity_of(&fstat(pinned)?))
+    } else {
+        Err(fault(WORD_MOUNT_POINT))
+    }
+}
+
+
+/// Removes a name of the target directory only while it is still the file this order created and not a mount: pinned, never stat-ed by name.
+pub fn discard_leaf(parent: &OwnedFd, name: &str, id: FileId) -> Result<(), Fault> {
+    let parent_mount = mount_id(&pin(parent, ".")?)?;
+    if pinned_identity(&pin(parent, name)?, parent_mount)? == id {
+        Ok(unlinkat(parent, name, AtFlags::empty())?)
+    } else {
+        Ok(())
+    }
+}
+
+
 pub fn rollback(vault: &OwnedFd, stored: &Stored) -> Result<(), Fault> {
     discard(vault, &format!("{}.bin", stored.entry), stored.bin)?;
     discard(vault, &format!("{}.meta", stored.entry), stored.meta)
@@ -1060,13 +1122,31 @@ pub fn stage(env: &QuarantineEnv, parent: &OwnedFd, name: &str, entry: u64) -> R
 }
 
 
-/// A staged rename, a check of the identity there, then `unlinkat`; another file there is put back.
-pub fn remove_original(env: &QuarantineEnv, parent: &OwnedFd, name: &str, file: &File, id: FileId, entry: u64) -> Result<(), Fault> {
+/// Whether the staged name still holds the removed file: another file or a mount there is no, any other failure is an error.
+pub fn staged_is_original(found: Result<FileId, Fault>, id: FileId) -> Result<bool, Fault> {
+    match found {
+        Ok(staged) => Ok(staged == id),
+        Err(failed) if failed.word == WORD_MOUNT_POINT => Ok(false),
+        Err(failed) => Err(failed),
+    }
+}
+
+
+/// A staged rename, a check of the identity there on a pin, then `unlinkat`; another file or a mount there is put back.
+pub fn remove_original(
+    env: &QuarantineEnv,
+    parent: &OwnedFd,
+    parent_mount: u64,
+    name: &str,
+    file: &File,
+    id: FileId,
+    entry: u64,
+) -> Result<(), Fault> {
     (env.step)(Step::BeforeRename, parent, name);
     let staged = stage(env, parent, name, entry)?;
     (env.step)(Step::AfterRename, parent, &staged);
-    let found = statat(parent, staged.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
-    if identity_of(&found) == id {
+    let found = pinned_identity(&pin(parent, staged.as_str())?, parent_mount);
+    if staged_is_original(found, id)? {
         unlinkat(parent, staged.as_str(), AtFlags::empty())?;
         if fstat(file)?.st_nlink == 0 {
             Ok(())
@@ -1084,12 +1164,12 @@ pub fn quarantine_entry(env: &QuarantineEnv, vault: &OwnedFd, protected: &Protec
     ensure_free_entry(vault, entry)?;
     let (directories, leaf) = split_path(&target.path)?;
     let (parent, parent_id, parent_mount) = walk(env.mount_type, &directories, &protected.directories)?;
-    let (file, stat) = open_leaf(env.mount_type, &parent, parent_mount, leaf, parent_id.0, target.size, &protected.files)?;
+    let (file, stat) = open_leaf(env, &parent, parent_mount, leaf, parent_id.0, target.size, &protected.files)?;
     let bytes = read_verified(&file, target)?;
     (env.step)(Step::AfterRead, &parent, leaf);
     let meta = meta_text(target, &stat, &fstat(&parent)?, OffsetDateTime::now_utc().unix_timestamp());
     let stored = store(env, vault, entry, &bytes, &meta)?;
-    match remove_original(env, &parent, leaf, &file, identity_of(&stat), entry) {
+    match remove_original(env, &parent, parent_mount, leaf, &file, identity_of(&stat), entry) {
         Ok(()) => Ok(Done {
             entry,
             id: identity_of(&stat),

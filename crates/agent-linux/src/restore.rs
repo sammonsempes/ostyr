@@ -1,7 +1,7 @@
 use crate::model::StateDir;
 use crate::quarantine::{
-    command_entry, discard, fault, identity_of, open_vault, pin, protected_directories, split_path, walk, Fault, QuarantineEnv, Step, WORD_DIGEST,
-    WORD_INVALID, WORD_NO_SUCH_FILE,
+    command_entry, discard, discard_leaf, fault, identity_of, open_vault, pin, protected_directories, split_path, walk, Fault, QuarantineEnv, Step,
+    WORD_DIGEST, WORD_INVALID, WORD_NO_SUCH_FILE,
 };
 use crate::types::FileId;
 use agent_command::action::{validate_quarantine, validate_restore};
@@ -336,7 +336,7 @@ pub fn named_back(env: &QuarantineEnv, parent: &OwnedFd, leaf: &str, bytes: &[u8
         .and_then(|()| finish_file(&created, meta))
         .and_then(|()| (env.sync_dir)(parent))
         .map_err(|error| {
-            discard(parent, leaf, id).inspect_err(log_discard).ok();
+            discard_leaf(parent, leaf, id).inspect_err(log_discard).ok();
             io_fault(&error)
         })
 }
@@ -358,7 +358,7 @@ pub fn link_back(env: &QuarantineEnv, parent: &OwnedFd, leaf: &str, file: &File,
     })?;
     (env.step)(Step::AfterCreate, parent, leaf);
     (env.sync_dir)(parent).map_err(|error| {
-        discard(parent, leaf, id).inspect_err(log_discard).ok();
+        discard_leaf(parent, leaf, id).inspect_err(log_discard).ok();
         io_fault(&error)
     })
 }

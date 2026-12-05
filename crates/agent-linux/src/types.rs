@@ -239,6 +239,11 @@ pub type SyncDirFn = fn(&OwnedFd) -> std::io::Result<()>;
 pub type UnnamedFn = fn(&OwnedFd) -> rustix::io::Result<OwnedFd>;
 
 
+/// Opens the leaf by name once its pin was judged (production: `quarantine::open_beneath`, an `openat2` refusing mounts and links); a test double injects any errno.
+#[cfg(target_os = "linux")]
+pub type LeafOpenFn = fn(&OwnedFd, &str) -> rustix::io::Result<OwnedFd>;
+
+
 /// Runs around the rename of the original, given the parent directory and the name; a test double swaps or links the file there.
 #[cfg(target_os = "linux")]
 pub type QuarantineStepFn = fn(crate::quarantine::Step, &OwnedFd, &str);
