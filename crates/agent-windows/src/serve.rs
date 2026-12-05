@@ -13,7 +13,7 @@ use crate::round::{reload_once_per_refusal, run_round, RoundState, WingetHooks};
 use crate::session::{boxed_cycles, race, sleep_pause, then_stop, Ended, SessionConfig};
 use crate::settings::{audit_file_of, check_entries, observed_load_with, open_settings_from, settings_path, validate_settings, EntryCheck};
 use crate::settings::{OpenError, Settings, SettingsError, DEFAULT_MAX_SPOOL_BYTES};
-use crate::types::{InterruptWait, Pace, RunFn, SharedGauge, SharedObserved};
+use crate::types::{InterruptWait, IsolateFn, IsolationStatusFn, Pace, RunFn, SharedGauge, SharedObserved};
 use crate::winget_find::locate_winget;
 use crate::winget_round::current_run_id;
 use agent_channel::agent_app::AgentFile;
@@ -40,6 +40,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use sys_windows::types::{DirAclError, ServiceError};
 use thiserror::Error;
+use tokio::sync::Notify;
 use tokio::task::{JoinError, JoinHandle};
 use tracing::{info, warn};
 
@@ -566,7 +567,7 @@ pub async fn conclude(
 
 
 /// The admin worker's environment: the audit opened at start, the agent file's tenant.
-pub fn admin_env(started: &Started, state_dir: &Path, judge: EntriesJudge) -> AdminEnv {
+pub fn admin_env(started: &Started, state_dir: &Path, judge: EntriesJudge, restart: Arc<Notify>) -> AdminEnv {
     let channel = endpoint_addresses(&started.agent).unwrap_or_else(|failure| {
         warn!(%failure, "the channel endpoints are unreadable, an isolation will be refused");
         Vec::new()
@@ -589,6 +590,7 @@ pub fn admin_env(started: &Started, state_dir: &Path, judge: EntriesJudge) -> Ad
             isolate: ISOLATE_FN,
             status: ISOLATION_STATUS_FN,
         },
+        restart,
     }
 }
 
@@ -600,6 +602,19 @@ pub async fn start_with(
     max_rounds: u64,
     parts: (RunFn, Pace, EntriesJudge),
     wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig),
+) -> Result<(), ServeError> {
+    start_with_isolation(state_dir, spool, max_rounds, parts, wiring, (ISOLATE_FN, ISOLATION_STATUS_FN)).await
+}
+
+
+/// `start_with` with the isolate and status calls given: production passes `ISOLATE_FN` and `ISOLATION_STATUS_FN`, a test passes fakes.
+pub async fn start_with_isolation(
+    state_dir: &Path,
+    spool: &Path,
+    max_rounds: u64,
+    parts: (RunFn, Pace, EntriesJudge),
+    wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig),
+    calls: (IsolateFn, IsolationStatusFn),
 ) -> Result<(), ServeError> {
     let (run_fn, pace, judge) = parts;
     let (interrupt, hooks, lost, session) = wiring;
@@ -620,7 +635,10 @@ pub async fn start_with(
         )
     });
     let (queue, orders) = admin_queue();
-    let env = admin_env(&started, state_dir, judge);
+    let restart = Arc::new(Notify::new());
+    let mut env = admin_env(&started, state_dir, judge, Arc::clone(&restart));
+    env.isolation.isolate = calls.0;
+    env.isolation.status = calls.1;
     let admin = run_admin_worker(orders, &env, &stopping, MAX_ORDER_POLLS);
     let sessions = async {
         let ping = admin_execute_fn(queue.clone(), AdminKind::Ping);
@@ -630,6 +648,7 @@ pub async fn start_with(
             ping: Some(ping.as_ref()),
             collect_status: Some(status.as_ref()),
             isolate: Some(isolate.as_ref()),
+            restart: Some(restart.as_ref()),
             ..Executors::default()
         };
         (session.cycles)(&started.agent, &started.spool_dirs, &executors, &session).await
