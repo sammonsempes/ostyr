@@ -1042,7 +1042,7 @@ no_other_compose_input() {
 }
 
 dollar_outside_entrypoint() {
-    LC_ALL=C grep -v -x -F -f <(block_scalar_lines) "$COMPOSE_FILE" | grep -q -F '$'
+    [[ -n "$(LC_ALL=C grep -v -x -F -f <(block_scalar_lines) "$COMPOSE_FILE" | grep -F '$')" ]]
 }
 
 no_interpolation() {
