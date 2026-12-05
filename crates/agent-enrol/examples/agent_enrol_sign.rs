@@ -22,7 +22,15 @@ fn main() -> Result<(), Box<dyn Error>> {
     let [tenant, csr_path, ca_path, key_path]: &[String; ARGUMENTS] = arguments.as_slice().try_into().map_err(|_refused| USAGE)?;
     let key = public_key_from_csr(&fs::read(csr_path)?)?;
     let issuer = Issuer::from_ca_cert_pem(&fs::read_to_string(ca_path)?, KeyPair::from_pem(&fs::read_to_string(key_path)?)?)?;
-    let issued = issue_certificate(tenant, &key, &issuer, OffsetDateTime::now_utc(), VALIDITY_DAYS, getrandom::fill)?;
+    let issued = issue_certificate(
+        tenant,
+        &key,
+        &issuer,
+        OffsetDateTime::now_utc() + time::Duration::days(i64::from(VALIDITY_DAYS)),
+        OffsetDateTime::now_utc(),
+        VALIDITY_DAYS,
+        getrandom::fill,
+    )?;
     writeln!(stdout(), "{}", issued.pem)?;
     writeln!(std::io::stderr(), "agent_id={} serial={}", issued.agent_id, issued.serial)?;
     Ok(())

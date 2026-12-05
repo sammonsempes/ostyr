@@ -162,6 +162,7 @@ dependencies = [
 name = "agent-enrol"
 version = "0.0.0"
 dependencies = [
+ "core-api",
  "core-audit",
  "core-config",
  "core-pg",
