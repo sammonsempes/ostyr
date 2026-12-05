@@ -1,3 +1,7 @@
+use pg_fake::certs::{loopback, make_pki};
+use pg_fake::fake::{self, Fake, Mode, Reply};
+use pg_fake::types::Handler;
+use rcgen::SanType;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -5,6 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::spawn;
+use tokio::runtime::Runtime;
 
 
 const HEADER_END: &str = "\r\n\r\n";
@@ -32,6 +37,9 @@ const ROUND_SECONDS: u64 = 60;
 
 
 const MAX_GAP_SECONDS: u64 = 120;
+
+
+const PG_STATEMENT_SECONDS: u64 = 5;
 
 
 pub const SETTINGS_CHECK_MARKER: &str = "`system`.`settings`";
@@ -66,7 +74,15 @@ pub struct Stub {
 }
 
 
+pub struct PgStub {
+    pub _runtime: Runtime,
+    pub _fake: Fake,
+}
+
+
 pub struct Site {
+    pub _pg: PgStub,
+    pub pg_file: PathBuf,
     pub settings_file: PathBuf,
     pub fetch_file: PathBuf,
     pub reports_file: PathBuf,
@@ -140,7 +156,54 @@ fn private_file(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::error::Err
 }
 
 
+pub const STORE_MARKER: &str = "SELECT outcome, evicted FROM sla_report_store";
+
+
+/// Answers the store function with `stored`, every other statement (the migration) with done.
+pub fn store_handler() -> Handler {
+    Arc::new(|sql| {
+        if sql.contains(STORE_MARKER) {
+            Reply::Rows(vec![vec!["stored".to_owned(), "0".to_owned()]])
+        } else {
+            Reply::Done
+        }
+    })
+}
+
+
+pub fn start_pg(dir: &Path, handler: Handler) -> Result<(PgStub, PathBuf), Box<dyn std::error::Error>> {
+    let runtime = Runtime::new()?;
+    let pki = make_pki(SanType::IpAddress(loopback()))?;
+    let fake = runtime.block_on(fake::start(Mode::Tls(pki.server), "p", handler))?;
+    private_file(&dir.join("pg.pass"), b"p")?;
+    fs::write(dir.join("ca.pem"), &pki.ca_pem)?;
+    let pg_file = dir.join("pg.yaml");
+    fs::write(
+        &pg_file,
+        format!(
+            "host: 127.0.0.1\nport: {}\ndatabase: ostyr\nuser: ostyr\npassword_file: {}\nca_file: {}\nstatement_timeout_secs: {PG_STATEMENT_SECONDS}\n",
+            fake.port,
+            dir.join("pg.pass").display(),
+            dir.join("ca.pem").display()
+        ),
+    )?;
+    Ok((
+        PgStub {
+            _runtime: runtime,
+            _fake: fake,
+        },
+        pg_file,
+    ))
+}
+
+
 pub fn write_site(dir: &Path, port: u16, reports: &str) -> Result<Site, Box<dyn std::error::Error>> {
+    write_site_with(dir, port, reports, store_handler())
+}
+
+
+pub fn write_site_with(dir: &Path, port: u16, reports: &str, handler: Handler) -> Result<Site, Box<dyn std::error::Error>> {
+    let (pg, pg_file) = start_pg(dir, handler)?;
     let out_dir = dir.join("out");
     fs::create_dir_all(&out_dir)?;
     private_file(&dir.join("ch.pass"), b"pw\n")?;
@@ -155,6 +218,8 @@ pub fn write_site(dir: &Path, port: u16, reports: &str) -> Result<Site, Box<dyn 
     let reports_file = dir.join("reports.yaml");
     fs::write(&reports_file, reports)?;
     let site = Site {
+        _pg: pg,
+        pg_file,
         settings_file: dir.join("service.yaml"),
         fetch_file,
         reports_file,
@@ -165,12 +230,13 @@ pub fn write_site(dir: &Path, port: u16, reports: &str) -> Result<Site, Box<dyn 
     fs::write(
         &site.settings_file,
         format!(
-            "fetch_settings: {}\nreports_file: {}\noutput_dir: {}\nstate_file: {}\naudit_file: {}\ntenant: acme\nround_seconds: {ROUND_SECONDS}\nmax_gap_seconds: {MAX_GAP_SECONDS}\n",
+            "fetch_settings: {}\nreports_file: {}\noutput_dir: {}\nstate_file: {}\naudit_file: {}\npg_settings: {}\ntenant: acme\nround_seconds: {ROUND_SECONDS}\nmax_gap_seconds: {MAX_GAP_SECONDS}\n",
             site.fetch_file.display(),
             site.reports_file.display(),
             site.out_dir.display(),
             site.state_file.display(),
             site.audit_file.display(),
+            site.pg_file.display(),
         ),
     )?;
     Ok(site)

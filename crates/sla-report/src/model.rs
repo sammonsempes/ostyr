@@ -177,6 +177,26 @@ pub struct Span {
 }
 
 
+/// One finished report as the store takes it: the id is the file-name stem, the body is the `to_json` output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewReport {
+    pub tenant: String,
+    pub report_id: String,
+    pub definition_id: String,
+    pub start: i64,
+    pub end: i64,
+    pub body: String,
+}
+
+
+/// What the store did with one report: `conflict` is an existing id whose period end differs (the cadence changed), kept as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreOutcome {
+    Stored { evicted: usize },
+    AlreadyStored { conflict: bool },
+}
+
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOutcome {
     Written,
@@ -189,6 +209,9 @@ pub struct Progress {
     pub written: usize,
     pub already_written: usize,
     pub failed: usize,
+    pub stored: usize,
+    pub already_stored: usize,
+    pub evicted: usize,
 }
 
 
@@ -205,6 +228,9 @@ pub struct RunSummary {
     pub written: usize,
     pub already_written: usize,
     pub failed: usize,
+    pub stored: usize,
+    pub already_stored: usize,
+    pub evicted: usize,
     pub last_done: BTreeMap<String, i64>,
 }
 

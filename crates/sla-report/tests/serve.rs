@@ -8,12 +8,17 @@ mod site;
 
 use common::types::TestResult;
 use core_pg::scope::tenant_scope;
-use site::{start_clickhouse, write_site, Site, Stub};
+use core_pg::settings::load_settings as load_pg_settings;
+use pg_fake::fake::Reply;
+use pg_fake::types::Handler;
+use site::{start_clickhouse, write_site, write_site_with, Site, Stub, STORE_MARKER};
+use sla_report::model::{NewReport, StoreOutcome};
 use sla_report::schedule::load_report_file;
 use sla_report::serve::{
     connected_pass, early_reload, exit_code, one_pass, pass_fault_class, pause, run, run_round, serve, serving, start, store_state, PassFault,
     PassReport, ServeError, ONE_SECOND,
 };
+use sla_report::session::StoreLink;
 use sla_report::settings::{load_settings, Live};
 use sla_report::types::StateMap;
 use std::cell::Cell;
@@ -111,11 +116,31 @@ fn fixture(reports: &str, reply: fn(&str) -> String) -> Result<Fixture, Box<dyn 
 }
 
 
+fn fixture_with(reports: &str, reply: fn(&str) -> String, handler: Handler) -> Result<Fixture, Box<dyn std::error::Error>> {
+    let directory = tempdir()?;
+    let stub = start_clickhouse(reply)?;
+    let site = write_site_with(directory.path(), stub.port, reports, handler)?;
+    Ok(Fixture {
+        _directory: directory,
+        stub,
+        site,
+    })
+}
+
+
 fn live_of(site: &Site) -> Result<Live, Box<dyn std::error::Error>> {
     Ok(Live {
         settings: Arc::new(load_settings(&site.settings_file)?),
         reports: Arc::new(load_report_file(&site.reports_file)?),
         stop: Arc::new(AtomicBool::new(false)),
+    })
+}
+
+
+fn link_of(site: &Site) -> Result<StoreLink, Box<dyn std::error::Error>> {
+    Ok(StoreLink {
+        runtime: tokio::runtime::Builder::new_current_thread().enable_all().build()?,
+        settings: load_pg_settings(&site.pg_file)?,
     })
 }
 
@@ -275,7 +300,7 @@ fn a_definition_of_another_tenant_is_refused_and_never_queried() -> TestResult {
     let live = live_of(&fixture.site)?;
     let scope = tenant_scope("acme")?;
     let mut state = StateMap::new();
-    let report = one_pass(&scope, &live, &mut state, NOW);
+    let report = one_pass(&scope, &live, &link_of(&fixture.site)?, &mut state, NOW);
     assert_eq!((report.written, report.failed, report.refused), (1, 0, 1));
     assert!(requests_of(&fixture.stub)?.iter().all(|request| !request.contains("param_tenant=other")));
     assert_eq!(file_names(&fixture.site)?, [format!("{WEEK_FILE}.csv")]);
@@ -289,7 +314,7 @@ fn a_malformed_reply_fails_the_definition_and_keeps_the_state() -> TestResult {
     let live = live_of(&fixture.site)?;
     let scope = tenant_scope("acme")?;
     let mut state = StateMap::new();
-    let report = one_pass(&scope, &live, &mut state, NOW);
+    let report = one_pass(&scope, &live, &link_of(&fixture.site)?, &mut state, NOW);
     assert_eq!((report.written, report.failed), (0, 1));
     assert!(state.is_empty());
     assert!(!fixture.site.state_file.exists());
@@ -305,7 +330,7 @@ fn a_stop_flag_sends_no_query() -> TestResult {
     live.stop.store(true, Ordering::SeqCst);
     let scope = tenant_scope("acme")?;
     let mut state = StateMap::new();
-    let report = one_pass(&scope, &live, &mut state, NOW);
+    let report = one_pass(&scope, &live, &link_of(&fixture.site)?, &mut state, NOW);
     assert_eq!(report.failed, 1);
     assert!(requests_of(&fixture.stub)?.is_empty());
     Ok(())
@@ -321,11 +346,11 @@ fn a_state_that_cannot_be_written_is_counted_and_the_files_stay() -> TestResult 
     live.settings = Arc::new(moved);
     let scope = tenant_scope("acme")?;
     let mut state = StateMap::new();
-    let report = one_pass(&scope, &live, &mut state, NOW);
+    let report = one_pass(&scope, &live, &link_of(&fixture.site)?, &mut state, NOW);
     assert_eq!((report.written, report.state_failed), (FORMAT_FILES, 1));
     assert!(state.is_empty());
     fs::create_dir(fixture.site.out_dir.join("absent"))?;
-    let again = one_pass(&scope, &live, &mut state, NOW);
+    let again = one_pass(&scope, &live, &link_of(&fixture.site)?, &mut state, NOW);
     assert_eq!(again.state_failed, 0);
     assert_eq!(state.get("weekly-web"), Some(&END));
     assert!(fixture.site.out_dir.join("absent").join("state.yaml").exists());
@@ -340,7 +365,7 @@ fn an_unreadable_store_settings_file_runs_nothing() -> TestResult {
     fs::remove_file(&fixture.site.fetch_file)?;
     let scope = tenant_scope("acme")?;
     let mut state = StateMap::new();
-    let report = one_pass(&scope, &live, &mut state, NOW);
+    let report = one_pass(&scope, &live, &link_of(&fixture.site)?, &mut state, NOW);
     assert_eq!(
         report,
         PassReport {
@@ -348,7 +373,9 @@ fn an_unreadable_store_settings_file_runs_nothing() -> TestResult {
             ..PassReport::default()
         }
     );
-    let fault = connected_pass(&scope, &live, &mut state, NOW).err().ok_or("no fault")?;
+    let fault = connected_pass(&scope, &live, &link_of(&fixture.site)?, &mut state, NOW)
+        .err()
+        .ok_or("no fault")?;
     assert_eq!(pass_fault_class(&fault), "metric_store_settings");
     Ok(())
 }
@@ -360,10 +387,12 @@ fn a_clock_beyond_i64_runs_nothing() -> TestResult {
     let live = live_of(&fixture.site)?;
     let scope = tenant_scope("acme")?;
     let mut state = StateMap::new();
-    let fault = connected_pass(&scope, &live, &mut state, u64::MAX).err().ok_or("no fault")?;
+    let fault = connected_pass(&scope, &live, &link_of(&fixture.site)?, &mut state, u64::MAX)
+        .err()
+        .ok_or("no fault")?;
     assert!(matches!(fault, PassFault::Clock(_)));
     assert_eq!(pass_fault_class(&fault), "clock");
-    assert_eq!(one_pass(&scope, &live, &mut state, u64::MAX).unavailable, 1);
+    assert_eq!(one_pass(&scope, &live, &link_of(&fixture.site)?, &mut state, u64::MAX).unavailable, 1);
     Ok(())
 }
 
@@ -375,7 +404,15 @@ fn run_round_uses_the_given_state() -> TestResult {
     let scope = tenant_scope("acme")?;
     let state = StateMap::from([("weekly-web".to_owned(), END)]);
     let fetch = |_query: &metric_alerts::query::MetricQuery| -> metric_alerts::types::FetchResult { Ok(Default::default()) };
-    let (summary, refused) = run_round(&fetch, &scope, &live, &state, NOW.cast_signed());
+    let (summary, refused) = run_round(
+        &fetch,
+        &scope,
+        &live,
+        &state,
+        (NOW.cast_signed(), &|_report: &NewReport| {
+            Ok(StoreOutcome::AlreadyStored { conflict: false })
+        }),
+    );
     assert_eq!((summary.written, summary.failed, refused), (0, 0, 0));
     let mut unchanged = state.clone();
     store_state(&live.settings.state_file, &mut unchanged, StateMap::new())?;
@@ -484,5 +521,119 @@ fn a_hand_edited_state_is_logged_at_start() -> TestResult {
         text.contains("state at start") && text.contains(&format!("last_done_end={END}")),
         "{text}"
     );
+    Ok(())
+}
+
+
+fn closed_port() -> std::io::Result<(socket2::Socket, u16)> {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+    socket.bind(&std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)).into())?;
+    let port = socket
+        .local_addr()?
+        .as_socket()
+        .ok_or_else(|| std::io::Error::other("not an inet address"))?
+        .port();
+    Ok((socket, port))
+}
+
+
+fn refused_link(site: &Site) -> Result<(StoreLink, socket2::Socket), Box<dyn std::error::Error>> {
+    let (held, held_port) = closed_port()?;
+    let text = fs::read_to_string(&site.pg_file)?;
+    let port = text.lines().find_map(|line| line.strip_prefix("port: ")).ok_or("no port")?.to_owned();
+    let moved = site.pg_file.with_file_name("refused.yaml");
+    fs::write(&moved, text.replace(&format!("port: {port}"), &format!("port: {}", held_port)))?;
+    let link = StoreLink {
+        runtime: tokio::runtime::Builder::new_current_thread().enable_all().build()?,
+        settings: load_pg_settings(&moved)?,
+    };
+    Ok((link, held))
+}
+
+
+#[test]
+fn a_round_stores_the_report_for_the_service_tenant() -> TestResult {
+    let mut fixture = fixture(REPORTS, rows)?;
+    serving(&fixture.site.settings_file, ONE_ROUND, early_reload()?, &|| NOW, &no_wait)?;
+    let statements: Vec<String> = std::iter::from_fn(|| fixture.site._pg._fake.statements.try_recv().ok()).collect();
+    let bound: Vec<&String> = statements
+        .iter()
+        .filter(|entry| entry.starts_with("PARAMS acme|weekly-web_20261019T000000Z|weekly-web|"))
+        .collect();
+    assert_eq!(bound.len(), 1, "{statements:?}");
+    assert!(
+        statements.iter().any(|entry| entry.contains("CREATE TABLE sla_report")),
+        "the migration did not run"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_store_failure_keeps_the_state_and_the_next_round_stores_the_period() -> TestResult {
+    let healthy = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&healthy);
+    let handler: Handler = Arc::new(move |sql| match (sql.contains(STORE_MARKER), flag.load(Ordering::SeqCst)) {
+        (true, false) => Reply::Error("57P03"),
+        (true, true) => Reply::Rows(vec![vec!["stored".to_owned(), "0".to_owned()]]),
+        _ => Reply::Done,
+    });
+    let fixture = fixture_with(REPORTS, rows, handler)?;
+    let live = live_of(&fixture.site)?;
+    let scope = tenant_scope("acme")?;
+    let link = link_of(&fixture.site)?;
+    let mut state = StateMap::new();
+    let report = one_pass(&scope, &live, &link, &mut state, NOW);
+    assert_eq!((report.written, report.failed, report.stored), (FORMAT_FILES, 1, 0));
+    assert!(state.is_empty());
+    assert!(!fixture.site.state_file.exists());
+    healthy.store(true, Ordering::SeqCst);
+    let again = one_pass(&scope, &live, &link, &mut state, NOW);
+    assert_eq!(
+        (again.written, again.already_written, again.failed, again.stored),
+        (0, FORMAT_FILES, 0, 1)
+    );
+    assert_eq!(state.get("weekly-web"), Some(&END));
+    Ok(())
+}
+
+
+#[test]
+fn an_unreachable_database_runs_nothing_and_is_a_named_fault() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    let live = live_of(&fixture.site)?;
+    let scope = tenant_scope("acme")?;
+    let (link, _held) = refused_link(&fixture.site)?;
+    let mut state = StateMap::new();
+    let report = one_pass(&scope, &live, &link, &mut state, NOW);
+    assert_eq!(
+        report,
+        PassReport {
+            unavailable: 1,
+            ..PassReport::default()
+        }
+    );
+    let fault = connected_pass(&scope, &live, &link, &mut state, NOW).err().ok_or("no fault")?;
+    assert_eq!(pass_fault_class(&fault), "store_unreachable");
+    assert!(requests_of(&fixture.stub)?.is_empty());
+    assert!(file_names(&fixture.site)?.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_migration_the_database_refuses_stops_the_start() -> TestResult {
+    let fixture = fixture_with(REPORTS, rows, Arc::new(|_sql| Reply::Error("42501")))?;
+    assert!(serving(&fixture.site.settings_file, ONE_ROUND, early_reload()?, &|| NOW, &no_wait).is_err());
+    assert!(file_names(&fixture.site)?.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_missing_database_settings_file_stops_the_start() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    fs::remove_file(&fixture.site.pg_file)?;
+    assert!(serving(&fixture.site.settings_file, ONE_ROUND, early_reload()?, &|| NOW, &no_wait).is_err());
     Ok(())
 }

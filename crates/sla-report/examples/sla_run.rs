@@ -55,7 +55,7 @@ fn scenario(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let summary = run_due(
         &definitions,
         &|service, period| lookup(&figures, service, period),
-        Path::new(out_dir),
+        (Path::new(out_dir), None),
         &last_done,
         now.parse::<i64>()?,
         &default_report_limits(),

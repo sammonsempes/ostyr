@@ -159,7 +159,7 @@ fn writes_every_format_of_every_due_period() -> TestResult {
     let summary = run_due(
         &definitions,
         &ok_figures,
-        dir.path(),
+        (dir.path(), None),
         &state(&["weekly", "other"]),
         NOW,
         &default_report_limits(),
@@ -183,8 +183,8 @@ fn a_rerun_writes_nothing() -> TestResult {
         definition("other", &["db"], &[ReportFormat::Csv]),
     ];
     let input = state(&["weekly", "other"]);
-    run_due(&definitions, &ok_figures, dir.path(), &input, NOW, &default_report_limits());
-    let again = run_due(&definitions, &ok_figures, dir.path(), &input, NOW, &default_report_limits());
+    run_due(&definitions, &ok_figures, (dir.path(), None), &input, NOW, &default_report_limits());
+    let again = run_due(&definitions, &ok_figures, (dir.path(), None), &input, NOW, &default_report_limits());
     assert_eq!((again.written, again.already_written, again.failed), (0, NINE, 0));
     assert_eq!(again.last_done.get("weekly"), Some(&WEEK_1109));
     assert_eq!(count_files(dir.path())?, NINE);
@@ -198,7 +198,14 @@ fn an_existing_csv_is_left_untouched() -> TestResult {
     let existing = dir.path().join("weekly_20261026T000000Z.csv");
     fs::write(&existing, b"mine")?;
     let definitions = [definition("weekly", &["web"], &both())];
-    let summary = run_due(&definitions, &ok_figures, dir.path(), &state(&["weekly"]), NOW, &default_report_limits());
+    let summary = run_due(
+        &definitions,
+        &ok_figures,
+        (dir.path(), None),
+        &state(&["weekly"]),
+        NOW,
+        &default_report_limits(),
+    );
     assert_eq!((summary.written, summary.already_written, summary.failed), (SIX - 1, 1, 0));
     assert_eq!(fs::read(&existing)?, b"mine");
     assert!(dir.path().join("weekly_20261026T000000Z.json").exists());
@@ -223,7 +230,7 @@ fn a_failing_figures_call_stops_the_definition() -> TestResult {
     let summary = run_due(
         &definitions,
         &fails_on_second,
-        dir.path(),
+        (dir.path(), None),
         &state(&["weekly"]),
         NOW,
         &default_report_limits(),
@@ -243,7 +250,7 @@ fn a_service_list_over_the_cap_is_a_counted_failure() -> TestResult {
         ..default_report_limits()
     };
     let definitions = [definition("weekly", &["web", "api"], &both())];
-    let summary = run_due(&definitions, &ok_figures, dir.path(), &BTreeMap::new(), NOW, &limits);
+    let summary = run_due(&definitions, &ok_figures, (dir.path(), None), &BTreeMap::new(), NOW, &limits);
     assert_eq!((summary.written, summary.failed), (0, 1));
     assert!(summary.last_done.is_empty());
     assert_eq!(count_files(dir.path())?, 0);
@@ -270,7 +277,14 @@ fn file_names_follow_the_offset() -> TestResult {
         utc_offset_minutes: OFFSET_PLUS_345,
         ..definition("plus", &["web"], &[ReportFormat::Csv])
     };
-    let summary = run_due(&[minus, plus], &ok_figures, dir.path(), &BTreeMap::new(), NOW, &default_report_limits());
+    let summary = run_due(
+        &[minus, plus],
+        &ok_figures,
+        (dir.path(), None),
+        &BTreeMap::new(),
+        NOW,
+        &default_report_limits(),
+    );
     assert_eq!((summary.written, summary.failed), (TWO, 0));
     assert!(dir.path().join("minus_20261026T050000Z.csv").exists());
     assert!(dir.path().join("plus_20261101T181500Z.csv").exists());
@@ -296,7 +310,14 @@ fn pdf_and_bad_names_are_refused() -> TestResult {
             ..definition("badoffset", &["web"], &[ReportFormat::Csv])
         },
     ];
-    let summary = run_due(&definitions, &ok_figures, dir.path(), &BTreeMap::new(), NOW, &default_report_limits());
+    let summary = run_due(
+        &definitions,
+        &ok_figures,
+        (dir.path(), None),
+        &BTreeMap::new(),
+        NOW,
+        &default_report_limits(),
+    );
     assert_eq!((summary.written, summary.failed), (0, THREE));
     assert_eq!(count_files(dir.path())?, 0);
     Ok(())
@@ -310,7 +331,7 @@ fn an_invalid_objective_is_a_counted_failure() -> TestResult {
         objective_ppm: BAD_OBJECTIVE,
         ..definition("weekly", &["web"], &[ReportFormat::Csv])
     };
-    let summary = run_due(&[bad], &ok_figures, dir.path(), &BTreeMap::new(), NOW, &default_report_limits());
+    let summary = run_due(&[bad], &ok_figures, (dir.path(), None), &BTreeMap::new(), NOW, &default_report_limits());
     assert_eq!((summary.written, summary.failed), (0, 1));
     Ok(())
 }
@@ -321,7 +342,14 @@ fn a_missing_directory_is_a_counted_failure() -> TestResult {
     let dir = tempfile::tempdir()?;
     let missing = dir.path().join("absent");
     let definitions = [definition("weekly", &["web"], &both())];
-    let summary = run_due(&definitions, &ok_figures, &missing, &BTreeMap::new(), NOW, &default_report_limits());
+    let summary = run_due(
+        &definitions,
+        &ok_figures,
+        (&missing, None),
+        &BTreeMap::new(),
+        NOW,
+        &default_report_limits(),
+    );
     assert_eq!((summary.written, summary.failed), (0, 1));
     assert!(summary.last_done.is_empty());
     Ok(())
@@ -333,7 +361,14 @@ fn nothing_due_keeps_the_previous_state() -> TestResult {
     let dir = tempfile::tempdir()?;
     let definitions = [definition("weekly", &["web"], &both())];
     let input = BTreeMap::from([("weekly".to_string(), WEEK_1109)]);
-    let summary = run_due(&definitions, &ok_figures, dir.path(), &input, WEEK_1109 + 1, &default_report_limits());
+    let summary = run_due(
+        &definitions,
+        &ok_figures,
+        (dir.path(), None),
+        &input,
+        WEEK_1109 + 1,
+        &default_report_limits(),
+    );
     assert_eq!((summary.written, summary.failed), (0, 0));
     assert_eq!(summary.last_done.get("weekly"), Some(&WEEK_1109));
     Ok(())
