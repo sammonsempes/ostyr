@@ -37,30 +37,37 @@ expect() {
 }
 
 proof_keeps_secrets_off_argv() {
-    local allowed='(printf '"'"'[^'"'"']*'"'"' "\$(passphrase|secret|code)" >"\$scratch/[a-z_]+"|\[ -n "\$(passphrase|code)" \]( && \[ -n "\$secret" \])? \|\| \{ echo "install-proof: [^"$]*" >&2; exit 1; \})$'
+    local allowed='(printf '"'"'[^'"'"']*'"'"' "\$\{?(link|second_link|third_link)(##\*\.)?\}?" >>?"\$scratch/[a-z_]+"|\[\[ "\$(link|second_link|third_link)" =~ .* \]\] \|\| \{ echo "install-proof: [^"$]*" >&2; exit 1; \})$'
     local offending
-    offending="$(LC_ALL=C grep -nE '\$\{?(passphrase|secret|code)([^A-Za-z0-9_]|$)' "$PROOF_FILE" | grep -vE "^[0-9]+:$allowed" || true)"
-    [[ -z "$offending" ]] && grep -qF 'grep -cF -f' "$PROOF_FILE"
+    offending="$(LC_ALL=C grep -nE '\$\{?(link|second_link|third_link)([^A-Za-z0-9_]|$)' "$PROOF_FILE" | grep -vE "^[0-9]+:$allowed" || true)"
+    [[ -z "$offending" ]] && grep -qF 'grep -cF -f' "$PROOF_FILE" && grep -qF 'grep -rlF -f' "$PROOF_FILE" && grep -qF 'grep -rlaF -f' "$PROOF_FILE"
 }
 
-proof_wrong_attempt_is_fresh() {
-    grep -qF -- '--cookie-jar "$wrong_jar" "$BASE/login")"' "$PROOF_FILE" && grep -qF -- '--cookie "$wrong_jar" --cookie-jar "$wrong_jar"' "$PROOF_FILE" \
-        && grep -qF -- '--data-urlencode "csrf=$wrong_csrf"' "$PROOF_FILE" && ! grep -F 'wrong_password' "$PROOF_FILE" | grep -qF -e '"$jar"' -e '"csrf=$csrf"'
+proof_reads_the_administrator_back() {
+    local before enrol after
+    before="$(grep -n -F 'before="$(probe)"' "$PROOF_FILE" | head -n 1 | cut -d: -f1)"
+    enrol="$(grep -n -F 'passkey-client.py' "$PROOF_FILE" | head -n 1 | cut -d: -f1)"
+    after="$(grep -n -F 'after="$(probe)"' "$PROOF_FILE" | head -n 1 | cut -d: -f1)"
+    [[ -n "$before" && -n "$enrol" && -n "$after" && "$before" -lt "$enrol" && "$enrol" -lt "$after" ]] \
+        && grep -qF -- 'readonly EXPECTED_STATE=USER_STATE_ACTIVE' "$PROOF_FILE" && grep -qF -- 'readonly EXPECTED_PASSKEY=AUTHENTICATION_METHOD_TYPE_PASSKEY' "$PROOF_FILE" \
+        && grep -qF -- 'grep -qxF "state $EXPECTED_STATE" <<<"$before" || {' "$PROOF_FILE" && grep -qF -- "grep -qxF 'authentication_methods none' <<<\"\$before\" || {" "$PROOF_FILE" \
+        && grep -qF -- 'grep -qxF "state $EXPECTED_STATE" <<<"$after" || {' "$PROOF_FILE" && grep -qF -- 'grep -qxF "authentication_methods $EXPECTED_PASSKEY" <<<"$after" || {' "$PROOF_FILE" \
+        && grep -qF -- 'grep -qxF "finish_status $EXPECTED_FINISH_STATUS" <<<"$enrol_output" || {' "$PROOF_FILE"
 }
 
 proof_asserts_leaks_and_policy() {
-    grep -qF -- "readonly EXPECTED_LOCKOUT='lockout 0/0'" "$PROOF_FILE" && grep -qF -- "readonly EXPECTED_COMPLEXITY='complexity 8 true true true true'" "$PROOF_FILE" \
-        && grep -qF -- '[ "$inspect_control" -gt 0 ] || {' "$PROOF_FILE" && grep -qF -- '[ "$passphrase_in_inspect" = 0 ] || {' "$PROOF_FILE" \
-        && grep -qF -- '[ "$secret_in_inspect" = 0 ] || {' "$PROOF_FILE" && grep -qF -- '[ "$log_files" -gt 0 ] || {' "$PROOF_FILE" \
-        && grep -qF -- '[ "$passphrase_in_logs" = 0 ] || {' "$PROOF_FILE" && grep -qF -- '[ "$secret_in_logs" = 0 ] || {' "$PROOF_FILE" \
-        && grep -qF -- 'grep -qxF "$EXPECTED_LOCKOUT" <<<"$policy" || {' "$PROOF_FILE" && grep -qF -- 'grep -qxF "$EXPECTED_COMPLEXITY" <<<"$policy" || {' "$PROOF_FILE"
+    grep -qF -- "readonly EXPECTED_LOCKOUT='lockout 0/0'" "$PROOF_FILE" \
+        && grep -qF -- '[ "$inspect_control" -gt 0 ] || {' "$PROOF_FILE" && grep -qF -- '[ "$code_in_inspect" = 0 ] || {' "$PROOF_FILE" \
+        && grep -qF -- '[ "$log_files" -gt 0 ] || {' "$PROOF_FILE" && grep -qF -- '[ "$code_in_logs" = 0 ] || {' "$PROOF_FILE" \
+        && grep -qF -- '[ "$volume_files" -gt 0 ] || {' "$PROOF_FILE" && grep -qF -- '[ "$code_in_volumes" = 0 ] || {' "$PROOF_FILE" \
+        && grep -qF -- '[ "$code_in_compose_dir" = 0 ] || {' "$PROOF_FILE" \
+        && grep -qF -- 'grep -qxF "$EXPECTED_LOCKOUT" <<<"$policy" || {' "$PROOF_FILE"
 }
 
 proof_asserts_statuses() {
-    grep -qF -- 'readonly EXPECTED_LOGIN_STATUS=303' "$PROOF_FILE" && grep -qF -- 'readonly EXPECTED_ALERTS_STATUS=200' "$PROOF_FILE" \
-        && grep -qF -- 'readonly EXPECTED_WRONG_STATUS=401' "$PROOF_FILE" \
-        && grep -qF -- '[ "$status" = "$EXPECTED_LOGIN_STATUS" ] || {' "$PROOF_FILE" && grep -qF -- '[ "$alerts_status" = "$EXPECTED_ALERTS_STATUS" ] || {' "$PROOF_FILE" \
-        && grep -qF -- '[ "$wrong_status" = "$EXPECTED_WRONG_STATUS" ] || {' "$PROOF_FILE"
+    grep -qF -- 'readonly EXPECTED_SPENT_STATUS=400' "$PROOF_FILE" && grep -qF -- 'readonly EXPECTED_START_STATUS=200' "$PROOF_FILE" && grep -qF -- 'readonly EXPECTED_FINISH_STATUS=200' "$PROOF_FILE" \
+        && grep -qF -- '[ "$spent_status" = "$EXPECTED_SPENT_STATUS" ] || {' "$PROOF_FILE" && grep -qF -- '[ "$superseded_status" = "$EXPECTED_SPENT_STATUS" ] || {' "$PROOF_FILE" \
+        && grep -qF -- '[ "$other_tenant_status" = "$EXPECTED_SPENT_STATUS" ] || {' "$PROOF_FILE" && grep -qF -- '[ "$fresh_status" = "$EXPECTED_START_STATUS" ] || {' "$PROOF_FILE"
 }
 
 absent() {
@@ -445,8 +452,8 @@ zitadeladmin_is_pinned() {
 
 zitadeladmin_steps_are_ordered() {
     local script="$1" previous=0 marker current
-    for marker in 'write_credentials pending' 'must POST /v2/users/human' 'must POST "/management/v1/users/$ADMIN_ID/grants"' 'must POST "/v2/users/$ADMIN_ID/totp" ' \
-        'write_credentials pending "$secret"' 'must POST "/v2/users/$ADMIN_ID/totp/verify"' 'write_credentials finished "$secret"'; do
+    for marker in 'write_work pending' 'must POST /v2/users/human' 'must POST "/management/v1/users/$ADMIN_ID/grants"' 'check_grant' \
+        'write_work finished "$ADMIN_ID"'; do
         current="$(grep -n -F -- "$marker" "$script" | head -n 1 | cut -d: -f1)"
         [[ -n "$current" && "$current" -gt "$previous" ]] || return 1
         previous="$current"
@@ -455,11 +462,10 @@ zitadeladmin_steps_are_ordered() {
 
 zitadeladmin_script_keeps_secrets_out_of_argv() {
     local script="${STATIC_TEST_ZITADEL_ADMIN_FILE:-$CONFIG_DIR/zitadel-admin.sh}"
-    grep -qx 'set -eu' "$script" && grep -qx 'umask 077' "$script" && grep -qxF 'readonly WORK=/tmp/work' "$script" && grep -qxF "readonly PASSPHRASE_PREFIX='Aa1!'" "$script" \
-        && grep -qF -- '--header "@$WORK/headers"' "$script" && grep -qF -- '--data-binary "@$WORK/body"' "$script" && grep -qF -- '--rawfile password "$WORK/password"' "$script" \
-        && grep -qF -- '--rawfile code "$WORK/code"' "$script" && grep -qF 'trap '"'"'rm -rf "$WORK"; rm -f "$STAGED_FILE"'"'"' EXIT' "$script" \
+    grep -qx 'set -eu' "$script" && grep -qx 'umask 077' "$script" && grep -qxF 'readonly WORK=/tmp/work' "$script" \
+        && grep -qF -- '--header "@$WORK/headers"' "$script" && grep -qF -- '--data-binary "@$WORK/body"' "$script" && grep -qF -- 'trap '"'"'rm -rf "$WORK"; rm -f "$STAGED_FILE"'"'"' EXIT' "$script" \
         && zitadeladmin_steps_are_ordered "$script" \
-        && ! grep -n -e 'set -x' -e '--arg password' -e '--arg code' -e '--arg secret' -e 'echo ' -e '--data-urlencode' -e 'curl .*Bearer' -e 'curl .*assertion=' "$script" \
+        && ! grep -n -e 'set -x' -e '--arg password' -e '--arg code' -e '--arg secret' -e 'echo ' -e 'password:{' -e '/totp' -e '--data-urlencode' -e 'curl .*Bearer' -e 'curl .*assertion=' "$script" \
         && grep -qF 'the lockout policy of the tenant organisation is not 0/0' "$script" \
         && grep -qxF '    [ -z "$ADMIN_ID" ] || fail "the user $ADMIN_USER already exists in the tenant organisation but the credentials were not kept, $RECOVERY"' "$script" \
         && grep -qxF '    if [ -e "$WORK_FILE" ] || [ -L "$WORK_FILE" ]; then' "$script" && [[ "$(grep -c '^        sleep ' "$script")" -le 1 ]] && sh -n "$script"
@@ -501,7 +507,7 @@ zitadeladmin_checks_whole_values() {
     [[ "$(grep -c '^    is_id "\$ORG_ID" || fail ' "$script")" -eq 1 && "$(grep -c '^    is_id "\$PROJECT_ID" || fail ' "$script")" -eq 1 ]] || result=1
     [[ "$(grep -c '^    \[ -z "\$ADMIN_ID" \] || is_id "\$ADMIN_ID" || fail .zitadel returned a user id of an unexpected form.$' "$script")" -eq 1 ]] || result=1
     [[ "$(grep -c '^    is_id "\$ADMIN_ID" || fail .zitadel returned a user id of an unexpected form.$' "$script")" -eq 1 ]] || result=1
-    [[ "$(grep -c '^    is_totp_secret "\$secret" || fail .zitadel returned a TOTP secret of an unexpected form.$' "$script")" -eq 1 ]] || result=1
+    [[ "$(grep -c 'is_totp_secret "\$secret"' "$script")" -eq 0 ]] || result=1
     ! grep -n -e 'grep -Eq "\$ID_PATTERN"' -e 'grep -Eq "\$SECRET_PATTERN"' "$script" || result=1
     return "$result"
 }
@@ -1430,7 +1436,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -1531,10 +1537,10 @@ else
     expect "issue-agent.sh and init.sh pass their behaviour checks (bundle, refusals, old stack)" "$TESTS_DIR/issue-agent-test.sh"
     expect "install.sh passes its behaviour checks (host grammar, steps, bootstrap, rerun, failures)" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh"
 fi
-expect "install-proof.sh sends the wrong passphrase in a fresh session with a fresh CSRF token" proof_wrong_attempt_is_fresh
-expect "install-proof.sh exits non-zero unless the good login, the alerts page and the wrong passphrase give the measured statuses" proof_asserts_statuses
-expect "install-proof.sh exits non-zero unless the inspect and log scans can see text, find neither secret, and the lockout and complexity policies are the expected ones" proof_asserts_leaks_and_policy
-expect "install-proof.sh never expands the passphrase, the TOTP secret or the code as an argument of an external command" proof_keeps_secrets_off_argv
+expect "install-proof.sh reads the administrator back before and after the enrolment, in that order, and exits non-zero unless it is active with no method, then exactly one passkey" proof_reads_the_administrator_back
+expect "install-proof.sh exits non-zero unless a used, a superseded and a wrong-tenant link are refused and the newest link starts" proof_asserts_statuses
+expect "install-proof.sh exits non-zero unless the inspect, log, volume and compose directory scans can see text, find no enrolment code, and the lockout policy is the expected one" proof_asserts_leaks_and_policy
+expect "install-proof.sh never expands an enrolment link or its code as an argument of an external command" proof_keeps_secrets_off_argv
 expect "init.sh bounds the JetStream file store" grep -qF 'max_file_store: $NATS_MAX_FILE_STORE' "$COMPOSE_DIR/init.sh"
 expect "the web address is pinned to that address" web_has 'ipv4_address: 172.29.63.10$'
 expect "web-ui.yaml serves TLS and verifies the API against the CA" web_yaml_serves_tls_and_verifies_api
@@ -1555,7 +1561,7 @@ expect "the zitadelinit script refuses unknown keys and roles, live disagreement
 expect "the zitadelinit script validates before its first write, stages its three outputs, and keeps the decoy secrets out of argv" zitadelinit_validates_before_writing
 expect "the zitadelinit validation refuses a missing final newline, two role words, a bad or reserved tenant, and passes the real file" zitadelinit_validation_runs
 expect "the zitadeladmin service is in the admin profile only, hardened, on zitadel_net only, and mounts its script, the machine key file read-only, the settings read-only and its work directory" zitadeladmin_is_pinned
-expect "the zitadeladmin script keeps the passphrase, the TOTP secret and the bodies out of argv, writes pending before the user, the secret before the check and finished last" zitadeladmin_script_keeps_secrets_out_of_argv
+expect "the zitadeladmin script keeps the bodies out of argv, sets no password and no TOTP, writes pending before the user and finished last with the user id" zitadeladmin_script_keeps_secrets_out_of_argv
 expect "the zitadeladmin script cuts a long or non-printable message with an omitted-byte count" zitadeladmin_cuts_what_it_prints
 expect "the zitadeladmin TOTP and token helpers are byte-identical to the zitadelinit ones" zitadeladmin_helpers_are_the_init_ones
 expect "the zitadeladmin ids and TOTP secret are tested as whole values (a second line is refused) at every call site" zitadeladmin_checks_whole_values

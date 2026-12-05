@@ -10,6 +10,8 @@ readonly LIBRARY=/tmp/admin-library.sh
 readonly ADMIN_SCRIPT=/etc/ostyr-zitadel-init/admin.sh
 readonly USERS_FILE=/run/admin-work/lab-users
 readonly USERS_STAGED=/run/admin-work/lab-users.new
+readonly PASSPHRASE_PREFIX='Aa1!'
+readonly PASSPHRASE_RANDOM_BYTES=24
 readonly USERS='lab-analyst:analyst lab-auditor:auditor lab-responder:responder lab-reader:reader lab-web:analyst'
 
 sed '/^case "\$MODE" in$/,$d' "$ADMIN_SCRIPT" >"$LIBRARY"

@@ -13,8 +13,6 @@ readonly WORK=/tmp/work
 readonly ADMIN_USER=admin
 readonly ADMIN_ROLE=administrator
 readonly ADMIN_SCOPE='openid urn:zitadel:iam:org:project:id:zitadel:aud'
-readonly PASSPHRASE_PREFIX='Aa1!'
-readonly PASSPHRASE_RANDOM_BYTES=24
 readonly READY_ATTEMPTS=60
 readonly READY_PAUSE=2
 readonly TOKEN_LIFETIME=300
@@ -206,43 +204,26 @@ check_policies() {
     must GET /management/v1/policies/lockout "$ORG_ID"
     [ "$(jq -r '"\(.policy.maxPasswordAttempts // 0)/\(.policy.maxOtpAttempts // 0)"' "$WORK/response")" = 0/0 ] \
         || fail 'the lockout policy of the tenant organisation is not 0/0: a locked login decoy would reopen the account-existence oracle'
-    must GET /management/v1/policies/password/complexity "$ORG_ID"
-    POLICY_LENGTH="$(jq -r '.policy.minLength // 0' "$WORK/response")"
-    printf '%s' "$POLICY_LENGTH" | grep -Eq '^[0-9]{1,4}$' || fail 'the password policy has no usable minimum length'
-    [ "$POLICY_LENGTH" -le "$((${#PASSPHRASE_PREFIX} + 2 * PASSPHRASE_RANDOM_BYTES))" ] || fail 'the password policy asks for more characters than the generated passphrase holds'
 }
 
-write_credentials() {
+write_work() {
     {
-        printf 'state: %s\nuser: %s\npassphrase: %s\n' "$1" "$ADMIN_USER" "$PASSPHRASE"
+        printf 'state: %s\nuser: %s\n' "$1" "$ADMIN_USER"
         if [ -n "${2:-}" ]; then
-            printf 'secret %s\n' "$2"
+            printf 'user_id: %s\n' "$2"
         fi
     } >"$STAGED_FILE"
     mv -f "$STAGED_FILE" "$WORK_FILE"
 }
 
 create_admin() {
-    local secret key_hex
-    printf '%s%s' "$PASSPHRASE_PREFIX" "$(openssl rand -hex "$PASSPHRASE_RANDOM_BYTES")" >"$WORK/password"
-    PASSPHRASE="$(cat "$WORK/password")"
-    write_credentials pending
-    must POST /v2/users/human '' "$(jq -n --arg user "$ADMIN_USER" --arg org "$ORG_ID" --rawfile password "$WORK/password" '{
+    write_work pending
+    must POST /v2/users/human '' "$(jq -n --arg user "$ADMIN_USER" --arg org "$ORG_ID" '{
         username:$user,organization:{orgId:$org},profile:{givenName:"Ostyr",familyName:"Administrator"},
-        email:{email:($user + "@admin.invalid"),isVerified:true},password:{password:$password,changeRequired:false}}')"
-    rm -f "$WORK/password"
+        email:{email:($user + "@admin.invalid"),isVerified:true}}')"
     ADMIN_ID="$(jq -r .userId "$WORK/response")"
     is_id "$ADMIN_ID" || fail 'zitadel returned a user id of an unexpected form'
     must POST "/management/v1/users/$ADMIN_ID/grants" "$ORG_ID" "$(jq -n --arg project "$PROJECT_ID" --arg role "$ADMIN_ROLE" '{projectId:$project,roleKeys:[$role]}')"
-    must POST "/v2/users/$ADMIN_ID/totp" '' '{}'
-    secret="$(jq -r .secret "$WORK/response")"
-    is_totp_secret "$secret" || fail 'zitadel returned a TOTP secret of an unexpected form'
-    write_credentials pending "$secret"
-    key_hex="$(base32_to_hex "$secret")"
-    printf '%s' "$(totp_code "$key_hex")" >"$WORK/code"
-    must POST "/v2/users/$ADMIN_ID/totp/verify" '' "$(jq -n --rawfile code "$WORK/code" '{code:$code}')"
-    rm -f "$WORK/code"
-    write_credentials finished "$secret"
 }
 
 check_grant() {
@@ -260,7 +241,8 @@ run_create() {
     check_policies
     create_admin
     check_grant
-    printf 'admin: created %s in the tenant organisation, with the %s grant and a verified TOTP\n' "$ADMIN_USER" "$ADMIN_ROLE"
+    write_work finished "$ADMIN_ID"
+    printf 'admin: created %s in the tenant organisation, with the %s grant and no password\n' "$ADMIN_USER" "$ADMIN_ROLE"
 }
 
 run_delete() {
