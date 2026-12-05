@@ -7,8 +7,11 @@ publish = false
 
 [dependencies]
 alerts = { version = "0.0.0", path = "../alerts" }
+axum = "0.8"
 base64 = "0.22"
+core-api = { version = "0.0.0", path = "../core-api" }
 core-audit = { version = "0.0.0", path = "../core-audit" }
+core-auth = { version = "0.0.0", path = "../core-auth" }
 core-config = { version = "0.0.0", path = "../core-config" }
 core-pg = { version = "0.0.0", path = "../core-pg" }
 csv = "1"
@@ -24,6 +27,7 @@ sha2 = "0.10"
 siem-ingest = { version = "0.0.0", path = "../siem-ingest" }
 thiserror = "2"
 time = { version = "0.3", features = ["serde-well-known", "macros"] }
+tokio = { version = "1", features = ["rt", "sync"] }
 tracing-subscriber = "0.3"
 tracing = { version = "0.1", features = ["max_level_debug", "release_max_level_debug"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
@@ -33,13 +37,14 @@ uuid = { version = "1", default-features = false }
 zeroize = "1"
 
 [dev-dependencies]
+tower = { version = "0.5", default-features = false, features = ["util"] }
 proptest = "1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
 socket2 = "0.6"
 tempfile = "3"
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "macros", "net"] }
 tracing-log = "0.2"
 
 [lints]
