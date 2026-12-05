@@ -319,6 +319,40 @@ MUTANTS = {
     "platform_key_dir": lambda text: replace_in_whole_service(text, "\n  platform:\n", "      - state:/var/lib/ostyr\n", "      - state:/var/lib/ostyr\n      - ./secrets/zitadel-out:/run/zitadel-out\n"),
     "platform_enrol_token": lambda text: replace_in_whole_service(text, "\n  platform:\n", "      - state:/var/lib/ostyr\n", "      - state:/var/lib/ostyr\n      - ./secrets/zitadel-out/enrol-client.pat:/run/secrets/enrol:ro\n"),
     "zitadeladmin_enrol_token": lambda text: replace_in_whole_service(text, "\n  zitadeladmin:\n", "      - ./secrets/zitadel-settings:/run/zitadel-settings:ro\n", "      - ./secrets/zitadel-settings:/run/zitadel-settings:ro\n      - ./secrets/zitadel-out/enrol-client.pat:/run/zitadel-out/enrol-client.pat:ro\n"),
+    "passkeyenrol_cap_add": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "    cap_drop: [ALL]\n", "    cap_drop: [ALL]\n    cap_add: [NET_ADMIN]\n"),
+    "passkeyenrol_secret_extra": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "api_tls_cert, enrol_store_key]", "api_tls_cert, enrol_store_key, pg_password]"),
+    "passkeyenrol_secret_login_token": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "api_tls_cert, enrol_store_key]", "api_tls_cert, enrol_store_key, zitadel_login_token]"),
+    "passkeyenrol_root": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "    user: 65532:65532\n", "    user: 0:0\n"),
+    "passkeyenrol_publish_other": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "0.0.0.0:9445:8443", "0.0.0.0:9446:8443"),
+    "passkeyenrol_publish_extra": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", '      - "0.0.0.0:9445:8443"', '      - "0.0.0.0:9445:8443"\n      - "0.0.0.0:5002:5002"'),
+    "passkeyenrol_publish_unbound": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "0.0.0.0:9445:8443", "9445:8443"),
+    "passkeyenrol_state_shared": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n", "      - state:/var/lib/ostyr-passkey-enrol\n"),
+    "passkeyenrol_forwarding_on": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "net.ipv4.ip_forward=0", "net.ipv4.ip_forward=1"),
+    "passkeyenrol_on_default": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "      zitadel_net: {}\n", "      zitadel_net: {}\n      default: {}\n"),
+    "passkeyenrol_profile_dropped": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "    profiles: [passkey]\n", ""),
+    "passkeyenrol_depends_init_dropped": lambda text: replace_in_whole_service(
+        text, "\n  passkeyenrol:\n", "      zitadelinit:\n        condition: service_completed_successfully\n", ""
+    ),
+    "passkeyenrol_writable_root": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "    read_only: true\n", ""),
+    "passkeyenrol_token_bind": lambda text: replace_in_whole_service(
+        text, "\n  passkeyenrol:\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n      - ./secrets/zitadel-passkey/enrol-client.pat:/run/secrets/enrol:ro\n"
+    ),
+    "passkeyenrol_passkey_dir_writable": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "/run/ostyr-passkey:ro", "/run/ostyr-passkey"),
+    "passkeyenrol_key_dir": lambda text: replace_in_whole_service(
+        text, "\n  passkeyenrol:\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n      - ./secrets/zitadel-out:/run/zitadel-out:ro\n"
+    ),
+    "platform_passkey_dir": lambda text: replace_in_whole_service(text, "\n  platform:\n", "      - state:/var/lib/ostyr\n", "      - state:/var/lib/ostyr\n      - ./secrets/zitadel-passkey:/run/zitadel-passkey:ro\n"),
+    "zitadelsetup_passkey_dir": lambda text: replace_in_whole_service(
+        text, "\n  zitadelsetup:\n", "      - ./secrets/zitadel-out:/run/zitadel-out", "      - ./secrets/zitadel-out:/run/zitadel-out\n      - ./secrets/zitadel-passkey:/run/zitadel-passkey"
+    ),
+    "zitadelinit_passkey_dir_readonly": lambda text: replace_in_whole_service(text, "\n  zitadelinit:\n", "/run/zitadel-passkey\n", "/run/zitadel-passkey:ro\n"),
+    "zitadelinit_rp_writable": lambda text: replace_in_whole_service(text, "\n  zitadelinit:\n", "/run/passkey-rp:ro", "/run/passkey-rp"),
+    "zitadelinit_passkey_dir_dropped": lambda text: replace_in_whole_service(text, "\n  zitadelinit:\n", "      - ./secrets/zitadel-passkey:/run/zitadel-passkey\n", ""),
+    "web_on_passkey_pg": lambda text: replace_in_whole_service(text, "\n  web:\n", "        ipv4_address: 172.29.63.10\n", "        ipv4_address: 172.29.63.10\n      passkey_pg: {}\n"),
+    "web_on_passkey_edge": lambda text: replace_in_whole_service(text, "\n  web:\n", "        ipv4_address: 172.29.63.10\n", "        ipv4_address: 172.29.63.10\n      passkey_edge: {}\n"),
+    "postgres_passkey_pg_dropped": lambda text: replace_in_whole_service(text, "\n  postgres:\n", "      passkey_pg: {}\n", ""),
+    "passkey_pg_not_internal": lambda text: replace_once(text, "  passkey_pg:\n    internal: true\n", "  passkey_pg:\n    internal: false\n"),
+    "web_gets_enrol_store_key": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, enrol_store_key]\n"),
     "web_gets_login_token": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, zitadel_login_token]\n"),
     "web_secret_extra": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, zitadel_db_password]\n"),
 }

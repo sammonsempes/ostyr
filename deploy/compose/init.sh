@@ -42,6 +42,9 @@ readonly MASTERKEY_LENGTH=32
 readonly ZITADEL_DATABASE=zitadel
 readonly ZITADEL_OUT_DIR=zitadel-out
 readonly ZITADEL_SETTINGS_DIR=zitadel-settings
+readonly ZITADEL_PASSKEY_DIR=zitadel-passkey
+readonly PASSKEY_RP_DIR=passkey-rp
+readonly PASSKEY_RP_FILE=passkey-rp.yaml
 readonly ZITADEL_PLACEHOLDERS=(zitadel-out/login-client.pat zitadel-settings/oidc-client-secret)
 readonly PLATFORM_CN=ostyr-platform
 readonly NATS_PORT=4222
@@ -51,7 +54,7 @@ readonly NATS_JS_PREFIX=JS.EVENTS.API
 readonly NATS_DEAD_SUBJECT='dead.events.*'
 readonly NATS_PULL_THRESHOLD=60s
 readonly NATS_CONSUMERS=(SIEM:siem_ingest:siem-ingest METRICS:metrics_ingest:metrics-ingest DETECTION:detection:detection)
-readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin)
+readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol)
 readonly CLICKHOUSE_USERS=(schema ingest reader metrics events)
 readonly CLICKHOUSE_SUBNET=172.29.63.0/24
 readonly CLICKHOUSE_DATABASE=ostyr
@@ -169,7 +172,7 @@ is_present() {
 
 expected_owner() {
     case "$1" in
-    api_tls.key | pg_service_password | store.key) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
+    api_tls.key | pg_service_password | store.key | enrol_store.key) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
     clickhouse_events_password) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
     gateway_tls.key | nats_gateway_password) printf '%s:%s' "$GATEWAY_UID" "$GATEWAY_UID" ;;
     playbooks_pg_password) printf '%s:%s' "$PLAYBOOKS_UID" "$PLAYBOOKS_UID" ;;
@@ -190,7 +193,7 @@ expected_mode() {
     case "$1" in
     *.crt) printf '644' ;;
     playbooks_pg_password | metrics_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password | nats_init_password | certs_pg_password) printf '400' ;;
-    clickhouse_events_password) printf '400' ;;
+    clickhouse_events_password | enrol_store.key) printf '400' ;;
     *) printf '600' ;;
     esac
 }
@@ -523,7 +526,7 @@ CONF
 
 make_zitadel_placeholders() {
     local directory name temporary
-    for directory in "$ZITADEL_OUT_DIR" "$ZITADEL_SETTINGS_DIR"; do
+    for directory in "$ZITADEL_OUT_DIR" "$ZITADEL_SETTINGS_DIR" "$ZITADEL_PASSKEY_DIR"; do
         if [[ -L "$SECRETS_DIR/$directory" ]]; then
             printf 'error: %s is a symlink, refused\n' "$SECRETS_DIR/$directory" >&2
             exit 1
@@ -544,6 +547,41 @@ make_zitadel_placeholders() {
             ln "$temporary" "$SECRETS_DIR/$name"
         fi
     done
+}
+
+make_passkey_rp() {
+    local directory="$SECRETS_DIR/$PASSKEY_RP_DIR" path temporary expected content
+    if [[ "$host_name" =~ $ADDRESS_PATTERN ]]; then
+        if is_present "$directory" && [[ -n "$(ls -A "$directory")" ]]; then
+            printf 'error: %s is not empty but the host %s is an IPv4 address, which has no WebAuthn relying party id: remove it and rerun\n' "$directory" "$host_name" >&2
+            exit 1
+        fi
+    else
+        path="$directory/$PASSKEY_RP_FILE"
+        expected="rp_id: ${host_name,,}"
+        if [[ -L "$directory" ]]; then
+            printf 'error: %s is a symlink, refused\n' "$directory" >&2
+            exit 1
+        fi
+        mkdir -p "$directory"
+        if [[ "$(stat -c %u:%g:%a "$directory")" != 0:0:755 ]]; then
+            chown -h 0:0 "$directory"
+            chmod 0755 "$directory"
+        fi
+        if is_present "$path"; then
+            content="$(cat "$path"; printf x)"
+            if [[ -L "$path" || ! -f "$path" || "$(stat -c %u:%g:%a:%h "$path")" != 0:0:644:1 || "$content" != "$expected"$'\n'x ]]; then
+                printf 'error: %s must be the root-owned 0644 file holding exactly "%s" (another public host was given): remove it and rerun\n' "$path" "$expected" >&2
+                exit 1
+            fi
+        else
+            temporary="$(mktemp "$scratch/passkey-rp.XXXXXX")"
+            printf '%s\n' "$expected" >"$temporary"
+            chown -h 0:0 "$temporary"
+            chmod 0644 "$temporary"
+            ln "$temporary" "$path"
+        fi
+    fi
 }
 
 make_leaf() {
@@ -719,6 +757,7 @@ warn_gateway_san
 make_random_file pg_password base64
 make_random_file pg_service_password base64
 make_random_file store.key raw
+make_random_file enrol_store.key raw
 make_copy_file playbooks_pg_password pg_service_password
 make_random_file nats_gateway_password base64
 make_random_file nats_admin_password base64
@@ -740,4 +779,5 @@ make_masterkey
 make_random_file zitadel_db_password base64
 make_zitadel_db_yaml
 make_zitadel_placeholders
+make_passkey_rp
 printf 'secrets ready in %s\n' "$SECRETS_DIR"

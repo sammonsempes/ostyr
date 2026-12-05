@@ -2,7 +2,7 @@
 # shellcheck shell=dash
 set -eu
 . /explore/lib.sh
-readonly ENROL_TOKEN=/run/zitadel-out/enrol-client.pat
+readonly ENROL_TOKEN=/run/zitadel-passkey/enrol-client.pat
 readonly LOGIN_TOKEN=/run/zitadel-out/login-client.pat
 readonly PROBE_HUMAN=enrol-proof-human
 readonly PASSKEY_DOMAIN=lab.example
@@ -88,6 +88,7 @@ as_enrol DELETE "/v2/users/$probe"
 report enrol_delete_human
 as_enrol POST /v2/sessions/search '' '{"queries":[]}'
 report enrol_list_sessions
+printf 'enrol_list_sessions_returned %s sessions, keys of the first: %s\n' "$(jq -r '(.sessions // []) | length' "$WORK/response")" "$(jq -r '(.sessions // [])[0] // {} | keys | join(",")' "$WORK/response")"
 
 oracle_probe() {
     local label="$1" caller="$2" body="$3"
