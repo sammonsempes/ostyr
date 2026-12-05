@@ -1,9 +1,9 @@
 #!/bin/bash -p
-# Usage: sudo deploy/compose/install.sh <public-host> [--show-credentials]      (root, on a fresh Ubuntu 24.04 host with Docker)
+# Usage: sudo deploy/compose/install.sh <public-host> [--new-admin-link]      (root, on a fresh Ubuntu 24.04 host with Docker)
 # One first run: init.sh, build.sh, docker compose up -d, wait until every service is running (healthy where it has a check) or completed, create the first
-# administrator in Zitadel through the instance machine key (a one-shot container) and print the web URL, the CA file to trust and where the credentials were written
-# (secrets/admin-credentials, root 0600).
-# The passphrase and the TOTP secret reach the terminal only with --show-credentials. A rerun on an installed stack changes nothing and says so.
+# administrator in Zitadel through the instance machine key (a one-shot container, no password and no TOTP) and print one single-use passkey enrolment link
+# (issued by ostyr-passkey-enrol) with the web URL and the CA file to trust. The link reaches the terminal only, never a file.
+# A rerun on an installed stack changes nothing and says so; --new-admin-link issues a fresh link. The public host must be a DNS name (a passkey needs a domain).
 set -euo pipefail
 PATH=/usr/bin:/bin
 source_path="${BASH_SOURCE[0]}"
@@ -19,13 +19,16 @@ ulimit -c 0
 COMPOSE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly COMPOSE_DIR
 readonly SECRETS_DIR="$COMPOSE_DIR/secrets"
-readonly CREDENTIALS_FILE="$SECRETS_DIR/admin-credentials"
+readonly ADMIN_USER_FILE="$SECRETS_DIR/admin-user"
+readonly OLD_CREDENTIALS_FILE="$SECRETS_DIR/admin-credentials"
+readonly ZITADEL_CONFIG="$COMPOSE_DIR/config/zitadel.yaml"
 readonly DONE_FILE="$SECRETS_DIR/install-done"
 readonly BASH_BIN=/bin/bash
 readonly DOCKER=/usr/bin/docker
 readonly CURL=/usr/bin/curl
 readonly ENV_BIN=/usr/bin/env
 readonly HOST_RE='^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$'
+readonly ADDRESS_PATTERN='^[0123456789]+(\.[0123456789]+){3}$'
 readonly WEB_PORT=9443
 readonly API_PORT=8443
 readonly PASSKEY_PORT=9445
@@ -38,14 +41,22 @@ readonly ADMIN_SCRIPT=/etc/ostyr-zitadel-init/admin.sh
 readonly ADMIN_WORK_DIR="$SECRETS_DIR/admin-work"
 readonly ADMIN_WORK_FILE="$ADMIN_WORK_DIR/credentials"
 readonly ADMIN_WORK_UID=65532
-readonly STAGED_CREDENTIALS="$SECRETS_DIR/.admin-credentials.new"
+readonly STAGED_ADMIN_USER="$SECRETS_DIR/.admin-user.new"
+readonly ENROL_BIN=/usr/local/bin/ostyr-passkey-enrol
+readonly ENROL_MODULE_FILE=/etc/ostyr/passkey-enrol-module.yaml
+readonly ENROL_SETTINGS_FILE=/run/ostyr-passkey/passkey-enrol.yaml
+readonly LINK_TTL_MINUTES=60
+readonly LINK_RE='^https://[a-z0-9.-]+:9445/enrol#[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$'
+readonly TENANT_RE='^tenant: [A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
+readonly ADMIN_USER_RE=$'^user: admin\nuser_id: [0-9]{1,32}\n$'
+readonly NEW_LINK_FLAG=--new-admin-link
 readonly READY_ATTEMPTS=150
 readonly READY_PAUSE_SECONDS=2
 readonly STABLE_PAUSE_SECONDS=5
 readonly COMPLETED_SERVICES=(natsinit chschema)
 readonly RUNNING_SERVICES=(postgres platform web playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs)
 readonly SHOW_FLAG=--show-credentials
-readonly WORK_FINISHED_RE=$'^state: finished\nuser: admin\npassphrase: Aa1![0-9a-f]{48}\nsecret [A-Z2-7]{32}$'
+readonly WORK_FINISHED_RE=$'^state: finished\nuser: admin\nuser_id: [0-9]{1,32}$'
 
 fail() {
     echo "install: $1" >&2
@@ -57,25 +68,32 @@ for exported_name in $(compgen -e); do
     [[ $ALLOWED_ENVIRONMENT == *" $exported_name "* ]] || fail "the environment holds $exported_name after the clean restart: refusing to go on"
 done
 
-[ $# -ge 1 ] && [ $# -le 2 ] || fail "usage: install.sh <public-host> [$SHOW_FLAG]"
+readonly USAGE="usage: install.sh <public-host> [$NEW_LINK_FLAG]"
+[ $# -ge 1 ] && [ $# -le 2 ] || fail "$USAGE"
 readonly PUBLIC_HOST="$1"
-show_credentials=0
+new_link=0
 if [ $# -eq 2 ]; then
-    [ "$2" = "$SHOW_FLAG" ] || fail "usage: install.sh <public-host> [$SHOW_FLAG]"
-    show_credentials=1
+    case "$2" in
+    "$NEW_LINK_FLAG") new_link=1 ;;
+    "$SHOW_FLAG") fail "$SHOW_FLAG is gone: the first administrator has no password and no TOTP secret, the enrolment link replaces them (see the README)" ;;
+    *) fail "$USAGE" ;;
+    esac
 fi
-readonly show_credentials
+readonly new_link
 [ "$(id -u)" -eq 0 ] || fail "run as root"
 if [[ ! $PUBLIC_HOST =~ $HOST_RE ]]; then
-    fail "the public host must be a DNS name or an IPv4 address of letters, digits, '.' and '-', not starting or ending with '-' (253 characters at most)"
+    fail "the public host must be a DNS name of letters, digits, '.' and '-', not starting or ending with '-' (253 characters at most)"
+fi
+if [[ $PUBLIC_HOST =~ $ADDRESS_PATTERN ]]; then
+    fail "the public host is an IPv4 address: passkey login needs a DNS name for the server (an /etc/hosts line is enough for a lab): nothing was changed"
 fi
 
 clean() {
     "$ENV_BIN" -i PATH=/usr/bin:/bin HOME="$ROOT_HOME" "$@"
 }
 
-profile_arguments=()
-extra_services=()
+profile_arguments=(--profile "$PASSKEY_PROFILE")
+extra_services=("$PASSKEY_SERVICE")
 
 compose() {
     (cd "$COMPOSE_DIR" && clean "$DOCKER" compose "${profile_arguments[@]}" "$@")
@@ -92,28 +110,95 @@ show_summary() {
     echo "web: https://$PUBLIC_HOST:$WEB_PORT/login"
     echo "ca_file_to_trust: $SECRETS_DIR/ca.crt"
     echo "admin_user: $ADMIN_USER"
-    echo "credentials_file: $CREDENTIALS_FILE (root 0600: passphrase and TOTP secret)"
-    if [ "$show_credentials" -eq 1 ]; then
-        cat "$CREDENTIALS_FILE"
-    fi
+    echo "admin_user_file: $ADMIN_USER_FILE (root 0600: the user id, no secret)"
 }
 
+installed=0
 if [ -e "$DONE_FILE" ] || [ -L "$DONE_FILE" ]; then
     if [ -L "$DONE_FILE" ] || [ ! -f "$DONE_FILE" ] || [ "$(stat -c %u:%a:%h "$DONE_FILE")" != 0:600:1 ]; then
         fail "$DONE_FILE must be a regular file owned by root, mode 600, with one link"
     fi
     [ "$(head -n 1 "$DONE_FILE")" = "host: $PUBLIC_HOST" ] || fail "this stack was installed for another public host ($(head -n 1 "$DONE_FILE")): nothing was changed"
-    echo "install: already installed for $PUBLIC_HOST, nothing changed"
-    show_summary
-    exit 0
+    installed=1
+    if [ "$new_link" -eq 0 ]; then
+        echo "install: already installed for $PUBLIC_HOST, nothing changed"
+        show_summary
+        echo "install: run install.sh $PUBLIC_HOST $NEW_LINK_FLAG for a new single-use enrolment link"
+        exit 0
+    fi
+fi
+if [ "$new_link" -eq 1 ]; then
+    [ "$installed" -eq 1 ] || fail "$NEW_LINK_FLAG needs an installed stack: $DONE_FILE is absent, nothing was changed"
+    [ -f "$ADMIN_USER_FILE" ] && [ ! -L "$ADMIN_USER_FILE" ] || fail "$ADMIN_USER_FILE is absent: an older install, see the README (administrator recovery): nothing was changed"
 fi
 
+read_admin_user_id() {
+    local content
+    if [ -L "$ADMIN_USER_FILE" ] || [ ! -f "$ADMIN_USER_FILE" ] || [ "$(stat -c %u:%a:%h "$ADMIN_USER_FILE")" != 0:600:1 ]; then
+        echo "install: $ADMIN_USER_FILE is not a regular file owned by root, mode 600, with one link" >&2
+        return 1
+    fi
+    content="$(cat "$ADMIN_USER_FILE"; printf x)"
+    content="${content%x}"
+    if [[ ! $content =~ $ADMIN_USER_RE ]]; then
+        echo "install: $ADMIN_USER_FILE does not hold exactly the user name and the user id" >&2
+        return 1
+    fi
+    ADMIN_USER_ID="${content##*user_id: }"
+    ADMIN_USER_ID="${ADMIN_USER_ID%$'\n'}"
+}
+
+read_tenant() {
+    local lines
+    lines="$(grep '^tenant:' "$ZITADEL_CONFIG")" || {
+        echo "install: $ZITADEL_CONFIG has no tenant line" >&2
+        return 1
+    }
+    if [[ ! $lines =~ $TENANT_RE ]]; then
+        echo "install: $ZITADEL_CONFIG must hold exactly one tenant line of the form 'tenant: <name>'" >&2
+        return 1
+    fi
+    TENANT="${lines#tenant: }"
+}
+
+revoke_admin_link() {
+    echo "install: the link was not printed: revoking every code of the administrator" >&2
+    compose exec -T "$PASSKEY_SERVICE" "$ENROL_BIN" revoke "$ENROL_MODULE_FILE" "$ENROL_SETTINGS_FILE" "$TENANT" "$ADMIN_USER_ID" >/dev/null \
+        || echo "install: the revoke failed too: a code may be live, see the README (administrator recovery)" >&2
+}
+
+issue_admin_link() {
+    local link
+    read_admin_user_id || return 1
+    read_tenant || return 1
+    link="$(compose exec -T "$PASSKEY_SERVICE" "$ENROL_BIN" issue "$ENROL_MODULE_FILE" "$ENROL_SETTINGS_FILE" "$TENANT" "$ADMIN_USER_ID" \
+        --ttl-minutes "$LINK_TTL_MINUTES")" || {
+        echo "install: the enrolment command failed" >&2
+        revoke_admin_link
+        return 1
+    }
+    if [[ ! $link =~ $LINK_RE || ${link%%#*} != "https://${PUBLIC_HOST,,}:$PASSKEY_PORT/enrol" ]]; then
+        echo "install: the enrolment command printed something that is not a link (not shown)" >&2
+        revoke_admin_link
+        return 1
+    fi
+    printf 'admin_enrolment_link: %s\n' "$link" || return 1
+    echo "admin_enrolment_link_note: single use, expires in $LINK_TTL_MINUTES minutes, open it in a browser that trusts $SECRETS_DIR/ca.crt"
+}
+
+passkey_service_is_running() {
+    local states name state code health
+    states="$(compose ps -a --format '{{.Service}} {{.State}} {{.ExitCode}} {{.Health}}')" || return 1
+    read -r name state code health <<<"$(grep -m 1 "^$PASSKEY_SERVICE " <<<"$states" || echo "$PASSKEY_SERVICE missing")"
+    [ "$state" = running ]
+}
+
 check_admin_files() {
-    if [ -e "$CREDENTIALS_FILE" ] || [ -L "$CREDENTIALS_FILE" ]; then
-        if grep -qx 'secret .*' "$CREDENTIALS_FILE" 2>/dev/null && grep -q '^passphrase: ' "$CREDENTIALS_FILE" 2>/dev/null; then
-            fail "$CREDENTIALS_FILE exists but the install did not finish: it holds a complete credential set, so the account exists: keep the file, check that you can sign in with it, then see the README (recovery)"
-        fi
-        fail "$CREDENTIALS_FILE exists but the install did not finish: it is partial, the account may not exist: see the README (recovery) before removing anything"
+    if [ -e "$ADMIN_USER_FILE" ] || [ -L "$ADMIN_USER_FILE" ]; then
+        fail "$ADMIN_USER_FILE exists but the install did not finish: the account exists: keep the file, write $DONE_FILE by hand, then see the README (recovery, state 1)"
+    fi
+    if [ -e "$OLD_CREDENTIALS_FILE" ] || [ -L "$OLD_CREDENTIALS_FILE" ]; then
+        fail "$OLD_CREDENTIALS_FILE is a file of an older installer: the account may exist: see the README (recovery) before removing anything"
     fi
     if [ -e "$ADMIN_WORK_FILE" ] || [ -L "$ADMIN_WORK_FILE" ]; then
         if [ -L "$ADMIN_WORK_FILE" ] || [ ! -f "$ADMIN_WORK_FILE" ] || [ "$(head -n 1 "$ADMIN_WORK_FILE")" != "state: finished" ]; then
@@ -122,7 +207,9 @@ check_admin_files() {
     fi
 }
 
-check_admin_files
+if [ "$installed" -eq 0 ]; then
+    check_admin_files
+fi
 
 [ -x "$DOCKER" ] && [ -x "$CURL" ] || fail "docker and curl must be installed (apt install docker.io docker-compose-v2 curl)"
 
@@ -131,17 +218,26 @@ readonly ROOT_HOME
 [ -n "$ROOT_HOME" ] && [ -d "$ROOT_HOME" ] || fail "root has no home directory"
 clean "$DOCKER" compose version >/dev/null 2>&1 || fail "the docker compose plugin is missing (apt install docker-compose-v2)"
 
-run_init() {
-    clean "$BASH_BIN" -p "$COMPOSE_DIR/init.sh" "$PUBLIC_HOST"
+run_admin_link() {
+    echo "install: step admin-link"
+    issue_admin_link || fail "step admin-link failed: run install.sh $PUBLIC_HOST $NEW_LINK_FLAG"
 }
 
-detect_passkey() {
-    if [ -f "$PASSKEY_RP_FILE" ] && [ ! -L "$PASSKEY_RP_FILE" ]; then
-        profile_arguments=(--profile "$PASSKEY_PROFILE")
-        extra_services=("$PASSKEY_SERVICE")
-    else
-        echo "install: the passkey enrolment service is off: an IPv4 address has no WebAuthn relying party id, use a DNS name to turn it on"
+if [ "$new_link" -eq 1 ]; then
+    passkey_service_is_running || fail "the service $PASSKEY_SERVICE is not running: start it (docker compose --profile $PASSKEY_PROFILE up -d), nothing was printed"
+    run_admin_link
+    exit 0
+fi
+
+check_passkey_rp_file() {
+    if [ ! -f "$PASSKEY_RP_FILE" ] || [ -L "$PASSKEY_RP_FILE" ]; then
+        echo "install: init.sh wrote no passkey relying party file $PASSKEY_RP_FILE" >&2
+        return 1
     fi
+}
+
+run_init() {
+    clean "$BASH_BIN" -p "$COMPOSE_DIR/init.sh" "$PUBLIC_HOST" && check_passkey_rp_file
 }
 
 run_build() {
@@ -166,7 +262,7 @@ all_ready() {
         [ "$state" = exited ] && [ "$code" = 0 ] || return 1
     done
     clean "$CURL" -q --noproxy '*' --silent --fail --max-time 5 --cacert "$SECRETS_DIR/ca.crt" --resolve "$PUBLIC_HOST:$API_PORT:127.0.0.1" "https://$PUBLIC_HOST:$API_PORT/health" >/dev/null || return 1
-    [ "${#extra_services[@]}" -eq 0 ] || clean "$CURL" -q --noproxy '*' --silent --fail --max-time 5 --cacert "$SECRETS_DIR/ca.crt" --resolve "$PUBLIC_HOST:$PASSKEY_PORT:127.0.0.1" "https://$PUBLIC_HOST:$PASSKEY_PORT/enrol" >/dev/null
+    clean "$CURL" -q --noproxy '*' --silent --fail --max-time 5 --cacert "$SECRETS_DIR/ca.crt" --resolve "$PUBLIC_HOST:$PASSKEY_PORT:127.0.0.1" "https://$PUBLIC_HOST:$PASSKEY_PORT/enrol" >/dev/null
 }
 
 wait_ready() {
@@ -187,19 +283,20 @@ wait_ready() {
     return 1
 }
 
-finalize_credentials() {
-    local content
+finalize_admin_user() {
+    local content user_id
     if [ -L "$ADMIN_WORK_FILE" ] || [ ! -f "$ADMIN_WORK_FILE" ] || [ "$(stat -c %a:%h "$ADMIN_WORK_FILE")" != 600:1 ]; then
         echo "install: $ADMIN_WORK_FILE is not a regular file of mode 600 with one link" >&2
         return 1
     fi
     content="$(cat "$ADMIN_WORK_FILE")"
     if [[ ! $content =~ $WORK_FINISHED_RE ]]; then
-        echo "install: $ADMIN_WORK_FILE does not hold a finished credential set: see the README (recovery)" >&2
+        echo "install: $ADMIN_WORK_FILE does not hold a finished administrator: see the README (recovery)" >&2
         return 1
     fi
-    rm -f "$STAGED_CREDENTIALS" && printf '%s\n' "$content" | grep -v '^state: ' >"$STAGED_CREDENTIALS" && chmod 0600 "$STAGED_CREDENTIALS" \
-        && mv -f "$STAGED_CREDENTIALS" "$CREDENTIALS_FILE" || return 1
+    user_id="${content##*user_id: }"
+    rm -f "$STAGED_ADMIN_USER" && printf 'user: %s\nuser_id: %s\n' "$ADMIN_USER" "$user_id" >"$STAGED_ADMIN_USER" && chmod 0600 "$STAGED_ADMIN_USER" \
+        && mv -f "$STAGED_ADMIN_USER" "$ADMIN_USER_FILE" || return 1
     rm -rf "$ADMIN_WORK_DIR"
 }
 
@@ -209,16 +306,16 @@ bootstrap_admin() {
         install -d -m 0700 -o "$ADMIN_WORK_UID" -g "$ADMIN_WORK_UID" "$ADMIN_WORK_DIR" || return 1
         compose run --rm -T --no-deps "$ADMIN_SERVICE" /bin/sh "$ADMIN_SCRIPT" create || return 1
     fi
-    finalize_credentials
+    finalize_admin_user
 }
 
 step init run_init
-detect_passkey
 step build run_build
 step up compose up -d
 step wait-healthy wait_ready
 step bootstrap-admin bootstrap_admin
 printf 'host: %s\ndate: %s\n' "$PUBLIC_HOST" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$DONE_FILE"
 chmod 0600 "$DONE_FILE"
+run_admin_link
 echo "install: done"
 show_summary

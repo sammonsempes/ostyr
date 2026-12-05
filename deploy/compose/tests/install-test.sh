@@ -10,7 +10,7 @@ readonly TESTS_DIR COMPOSE_DIR
 readonly MODE="${1:-checks}"
 readonly SCRIPT_UNDER_TEST="${INSTALL_TEST_SCRIPT:-$COMPOSE_DIR/install.sh}"
 readonly GOOD_HOST=pc01.example
-readonly TOTP_SECRET=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP
+readonly ADMIN_ID=402660428703875586
 readonly LONG_HOST_LENGTH=300
 failures=0
 
@@ -30,7 +30,8 @@ setup() {
     work="$(mktemp -d "$COMPOSE_DIR/../../target/install.XXXXXX")"
     chmod 0755 "$work"
     work="$(cd "$work" && pwd -P)"
-    mkdir "$work/compose"
+    mkdir "$work/compose" "$work/compose/config"
+    printf 'tenant: default\norganisation: ostyr-default\n' >"$work/compose/config/zitadel.yaml"
     cat >"$work/docker-stub" <<'STUB'
 #!/bin/bash
 here="$(dirname "$0")"
@@ -58,6 +59,7 @@ case "$subcommand" in
             *"--profile passkey"*)
                 pstate=running
                 [ "$fail" != passkeywait ] || pstate=restarting
+                [ "$fail" != passkeystopped ] || pstate=exited
                 echo "passkeyenrol $pstate 0 "
                 ;;
         esac
@@ -69,14 +71,32 @@ case "$subcommand" in
         stat -c %a:%u "$work_dir" >"$here/workdir.stat" 2>/dev/null || true
         passphrase="Aa1!$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
         mkdir -p "$work_dir"
-        [ "$fail" != pending ] || { printf 'state: pending\nuser: admin\npassphrase: %s\n' "$passphrase" >"$work_dir/credentials"; exit 1; }
-        [ "$fail" != badpass ] || { printf 'state: finished\nuser: admin\npassphrase: short\nsecret JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP\n' >"$work_dir/credentials"; exit 0; }
-        [ "$fail" != latefail ] || { printf 'state: finished\nuser: admin\npassphrase: %s\nsecret JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP\n' "$passphrase" >"$work_dir/credentials"; exit 1; }
-        [ "$fail" != badsecret ] || { printf 'state: finished\nuser: admin\npassphrase: %s\nsecret jbswy3dpehpk3pxp\n' "$passphrase" >"$work_dir/credentials"; exit 0; }
+        [ "$fail" != pending ] || { printf 'state: pending\nuser: admin\n' >"$work_dir/credentials"; exit 1; }
+        [ "$fail" != badid ] || { printf 'state: finished\nuser: admin\nuser_id: 12a\n' >"$work_dir/credentials"; exit 0; }
+        [ "$fail" != latefail ] || { printf 'state: finished\nuser: admin\nuser_id: 402660428703875586\n' >"$work_dir/credentials"; exit 1; }
+        [ "$fail" != extraline ] || { printf 'state: finished\nuser: admin\nuser_id: 402660428703875586\npassphrase: x\n' >"$work_dir/credentials"; exit 0; }
         [ "$fail" != shortfile ] || { printf 'state: finished\nuser: admin\n' >"$work_dir/credentials"; exit 0; }
-        [ "$fail" != writecred ] || mkdir "$here/compose/secrets/.admin-credentials.new"
-        printf 'state: finished\nuser: admin\npassphrase: %s\nsecret %s\n' "$passphrase" "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP" >"$work_dir/credentials"
-        echo "admin: created admin in the tenant organisation, with the administrator grant and a verified TOTP"
+        [ "$fail" != writecred ] || mkdir "$here/compose/secrets/.admin-user.new"
+        printf 'state: finished\nuser: admin\nuser_id: 402660428703875586\n' >"$work_dir/credentials"
+        echo "admin: created admin in the tenant organisation, with the administrator grant and no password"
+        ;;
+    exec)
+        fail_mode="$fail"
+        case "$*" in
+            *" issue "*)
+                case "$fail_mode" in issuefail | revokefail) echo "enrol: the service is unreachable"; exit 1 ;; esac
+                code="$(head -c 32 /dev/urandom | base64 -w 0 | tr '+/' '-_' | tr -d '=' | head -c 43)"
+                link="https://pc01.example:9445/enrol#default.$code"
+                [ "$fail_mode" != badlink ] || link="https://evil.example:9445/enrol#default.$code"
+                [ "$fail_mode" != twolines ] || link="$link"$'\n'"extra"
+                printf '%s\n' "$link"
+                printf '%s\n' "$code" >>"$here/codes.log"
+                ;;
+            *" revoke "*)
+                echo "revoke $*" >>"$here/revoke.log"
+                [ "$fail_mode" != revokefail ] || exit 1
+                ;;
+        esac
         ;;
 esac
 STUB
@@ -98,14 +118,12 @@ echo "init.sh $* COMPOSE_FILE=${COMPOSE_FILE:-unset}" >>"$here/calls.log"
 mkdir -p "$(dirname "$0")/secrets"
 chmod 0700 "$(dirname "$0")/secrets"
 touch "$(dirname "$0")/secrets/ca.crt"
-if [ -e "$here/passkey" ]; then
-    mkdir -p "$(dirname "$0")/secrets/passkey-rp"
-    if [ "$(cat "$here/passkey")" = link ]; then
-        ln -s /etc/hostname "$(dirname "$0")/secrets/passkey-rp/passkey-rp.yaml"
-    else
-        printf 'rp_id: pc01.example\n' >"$(dirname "$0")/secrets/passkey-rp/passkey-rp.yaml"
-    fi
-fi
+mkdir -p "$(dirname "$0")/secrets/passkey-rp"
+case "$(cat "$here/passkey" 2>/dev/null || true)" in
+    none) ;;
+    link) ln -s /etc/hostname "$(dirname "$0")/secrets/passkey-rp/passkey-rp.yaml" ;;
+    *) printf 'rp_id: pc01.example\n' >"$(dirname "$0")/secrets/passkey-rp/passkey-rp.yaml" ;;
+esac
 STUB
     cat >"$work/compose/build.sh" <<'STUB'
 #!/bin/bash
@@ -153,30 +171,34 @@ refuses_non_root() {
 }
 
 happy_path() {
-    local ok=0 log passphrase steps
+    local ok=0 log steps link code
     log="$(run_install "$GOOD_HOST")" || ok=1
     steps="$(grep '^install: step' <<<"$log" | tr '\n' ' ')"
-    [[ "$steps" == "install: step init install: step build install: step up install: step wait-healthy install: step bootstrap-admin " ]] || ok=1
+    [[ "$steps" == "install: step init install: step build install: step up install: step wait-healthy install: step bootstrap-admin install: step admin-link " ]] || ok=1
     grep -qx "web: https://$GOOD_HOST:9443/login" <<<"$log" || ok=1
     grep -qx "ca_file_to_trust: $secrets/ca.crt" <<<"$log" || ok=1
-    grep -qx "credentials_file: $secrets/admin-credentials (root 0600: passphrase and TOTP secret)" <<<"$log" || ok=1
-    passphrase="$(sed -n 's/^passphrase: //p' "$secrets/admin-credentials")"
-    [[ "$passphrase" =~ ^Aa1![0-9a-f]{48}$ ]] || ok=1
-    ! grep -qF "$passphrase" <<<"$log" || ok=1
-    ! grep -qF "$TOTP_SECRET" <<<"$log" || ok=1
-    ! grep -qF "$passphrase" "$work/calls.log" || ok=1
+    grep -qx "admin_user_file: $secrets/admin-user (root 0600: the user id, no secret)" <<<"$log" || ok=1
+    [[ "$(grep -c '^admin_enrolment_link: ' <<<"$log")" -eq 1 ]] || ok=1
+    link="$(sed -n 's/^admin_enrolment_link: //p' <<<"$log")"
+    [[ "$link" =~ ^https://pc01\.example:9445/enrol#default\.[A-Za-z0-9_-]{43}$ ]] || ok=1
+    code="${link##*.}"
+    [[ -n "$code" && "$code" != "$link" ]] || ok=1
+    grep -qF 'single use, expires in 60 minutes' <<<"$log" || ok=1
+    ! grep -rqF -- "$code" "$work/compose" "$work/calls.log" "$work/docker.env" "$work/curl.log" "$work/init.env" || ok=1
+    [[ "$(grep -c "$code" <<<"$log")" -eq 1 ]] || ok=1
+    grep -qxF "docker compose --profile passkey exec -T passkeyenrol /usr/local/bin/ostyr-passkey-enrol issue /etc/ostyr/passkey-enrol-module.yaml /run/ostyr-passkey/passkey-enrol.yaml default $ADMIN_ID --ttl-minutes 60 COMPOSE_FILE=unset" "$work/calls.log" || ok=1
+    ! grep -E -e ' exec .*(--user|--env| -e )' "$work/calls.log" || ok=1
+    ! grep -qiE 'passphrase|totp|secret ' <<<"$log" || ok=1
     grep -qF -- 'run --rm -T --no-deps zitadeladmin /bin/sh /etc/ostyr-zitadel-init/admin.sh create' "$work/calls.log" || ok=1
     ! grep -qF 'ostyr-auth' "$work/calls.log" || ok=1
     grep -qF "init.sh $GOOD_HOST" "$work/calls.log" || ok=1
     grep -qF 'build.sh' "$work/calls.log" || ok=1
     ! grep -v 'COMPOSE_FILE=unset$' "$work/calls.log" || ok=1
     ! grep -qE '^(OSTYR_INSTALL_CLEAN|LC_ALL)=' "$work/curl.log" "$work/init.env" "$work/docker.env" || ok=1
-    [[ "$(stat -c %u:%a:%h "$secrets/admin-credentials")" == 0:600:1 ]] || ok=1
-    [[ "$(wc -l <"$secrets/admin-credentials")" -eq 3 ]] || ok=1
-    grep -qxF 'user: admin' "$secrets/admin-credentials" || ok=1
-    ! grep -q '^state' "$secrets/admin-credentials" || ok=1
-    grep -qxF "secret $TOTP_SECRET" "$secrets/admin-credentials" || ok=1
-    [[ ! -e "$secrets/admin-work" && ! -e "$secrets/.admin-credentials.new" ]] || ok=1
+    [[ "$(stat -c %u:%a:%h "$secrets/admin-user")" == 0:600:1 ]] || ok=1
+    [[ "$(cat "$secrets/admin-user")" == $'user: admin\nuser_id: '"$ADMIN_ID" ]] || ok=1
+    [[ ! -e "$secrets/admin-credentials" ]] || ok=1
+    [[ ! -e "$secrets/admin-work" && ! -e "$secrets/.admin-user.new" ]] || ok=1
     [[ "$(cat "$work/workdir.stat")" == 700:65532 ]] || ok=1
     [[ "$(stat -c %u:%a:%h "$secrets/install-done")" == 0:600:1 ]] || ok=1
     [[ "$(head -n 1 "$secrets/install-done")" == "host: $GOOD_HOST" ]] || ok=1
@@ -186,23 +208,50 @@ happy_path() {
 rerun_changes_nothing() {
     local ok=0 before log
     run_install "$GOOD_HOST" >/dev/null || return 1
-    before="$(cksum "$work/calls.log" "$secrets/admin-credentials" "$secrets/install-done" "$secrets/ca.crt")"
+    before="$(cksum "$work/calls.log" "$secrets/admin-user" "$secrets/install-done" "$secrets/ca.crt")"
     log="$(run_install "$GOOD_HOST")" || ok=1
     grep -qF "install: already installed for $GOOD_HOST, nothing changed" <<<"$log" || ok=1
     grep -qx "web: https://$GOOD_HOST:9443/login" <<<"$log" || ok=1
-    [[ "$(cksum "$work/calls.log" "$secrets/admin-credentials" "$secrets/install-done" "$secrets/ca.crt")" == "$before" ]] || ok=1
+    grep -qF "install.sh $GOOD_HOST --new-admin-link" <<<"$log" || ok=1
+    ! grep -qF 'admin_enrolment_link' <<<"$log" || ok=1
+    [[ "$(cksum "$work/calls.log" "$secrets/admin-user" "$secrets/install-done" "$secrets/ca.crt")" == "$before" ]] || ok=1
     log="$(run_install other.example)" && ok=1
     grep -qF 'installed for another public host (host: pc01.example)' <<<"$log" || ok=1
-    [[ "$(cksum "$work/calls.log" "$secrets/admin-credentials" "$secrets/install-done" "$secrets/ca.crt")" == "$before" ]] || ok=1
+    ! grep -qF 'admin_enrolment_link' <<<"$log" || ok=1
+    [[ "$(cksum "$work/calls.log" "$secrets/admin-user" "$secrets/install-done" "$secrets/ca.crt")" == "$before" ]] || ok=1
     [[ "$ok" -eq 0 ]]
 }
 
-shows_credentials_on_request() {
+refuses_the_old_credentials_flag() {
     local ok=0 log
-    log="$(run_install "$GOOD_HOST" --show-credentials)" || ok=1
-    grep -qxF "passphrase: $(sed -n 's/^passphrase: //p' "$secrets/admin-credentials")" <<<"$log" || ok=1
-    grep -qxF "secret $TOTP_SECRET" <<<"$log" || ok=1
+    log="$(run_install "$GOOD_HOST" --show-credentials)" && ok=1
+    grep -qF -- '--show-credentials is gone' <<<"$log" || ok=1
+    nothing_ran || ok=1
     [[ "$ok" -eq 0 ]]
+}
+
+refuses_an_ipv4_host() {
+    local ok=0 log host
+    for host in 192.0.2.10 0.0.0.0 999.1.1.1 007.1.1.1 1.2.3.4; do
+        log="$(run_install "$host")" && ok=1
+        grep -qF 'the public host is an IPv4 address' <<<"$log" || ok=1
+        grep -qF 'nothing was changed' <<<"$log" || ok=1
+        nothing_ran || ok=1
+    done
+    mkdir -p "$secrets"
+    chmod 0700 "$secrets"
+    printf 'host: 192.0.2.10\ndate: x\n' >"$secrets/install-done"
+    chmod 0600 "$secrets/install-done"
+    log="$(run_install 192.0.2.10)" && ok=1
+    grep -qF 'the public host is an IPv4 address' <<<"$log" || ok=1
+    log="$(run_install 192.0.2.10 --new-admin-link)" && ok=1
+    grep -qF 'the public host is an IPv4 address' <<<"$log" || ok=1
+    [[ ! -e "$work/calls.log" && "$(cat "$secrets/install-done")" == $'host: 192.0.2.10\ndate: x' ]] || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
+init_and_ipv4_patterns_agree() {
+    [[ "$(grep -m1 '^readonly ADDRESS_PATTERN=' "$SCRIPT_UNDER_TEST")" == "$(grep -m1 '^readonly ADDRESS_PATTERN=' "$COMPOSE_DIR/init.sh")" ]]
 }
 
 failed_step_is_named() {
@@ -216,7 +265,7 @@ failed_step_is_named() {
         grep -qxF "install: step $name failed" <<<"$log" || ok=1
         later="$(grep -A9 "^install: step $name\$" <<<"$log" | grep -c '^install: step [a-z-]*$' || true)"
         [[ "$later" -eq 1 ]] || ok=1
-        [[ ! -e "$secrets/install-done" && ! -e "$secrets/admin-credentials" ]] || ok=1
+        [[ ! -e "$secrets/install-done" && ! -e "$secrets/admin-user" ]] || ok=1
         rm -f "$work/fail"
         if [[ "$step" != init ]]; then
             log="$(run_install "$GOOD_HOST")" || ok=1
@@ -232,6 +281,7 @@ probe_and_programs_are_clean() {
     [[ "$(head -n 1 "$work/curl.log")" == arg:-q ]] || ok=1
     grep -qxF 'arg:--noproxy' "$work/curl.log" || ok=1
     grep -qxF 'arg:*' "$work/curl.log" || ok=1
+    [[ "$(grep -c '^call:-q --noproxy \* ' "$work/curl-calls.log")" -eq "$(wc -l <"$work/curl-calls.log")" ]] || ok=1
     grep -qxF 'arg:--cacert' "$work/curl.log" || ok=1
     ! grep -E '^(http_proxy|https_proxy|CURL_HOME|COMPOSE_FILE)=' "$work/curl.log" || ok=1
     grep -qx 'HOME=.*' "$work/curl.log" || ok=1
@@ -241,11 +291,11 @@ probe_and_programs_are_clean() {
     [[ "$ok" -eq 0 ]]
 }
 
-credentials_come_from_the_checked_read() {
+admin_user_comes_from_the_checked_read() {
     local body
-    body="$(sed -n '/^finalize_credentials() {$/,/^}$/p' "$SCRIPT_UNDER_TEST")"
-    grep -qF "printf '%s\n' \"\$content\" | grep -v '^state: ' >\"\$STAGED_CREDENTIALS\"" <<<"$body" && [[ "$(grep -c 'cat "\$ADMIN_WORK_FILE"' <<<"$body")" -eq 1 ]] \
-        && ! grep -q 'grep.*ADMIN_WORK_FILE' <<<"$body"
+    body="$(sed -n '/^finalize_admin_user() {$/,/^}$/p' "$SCRIPT_UNDER_TEST")"
+    grep -qF "printf 'user: %s\nuser_id: %s\n' \"\$ADMIN_USER\" \"\$user_id\" >\"\$STAGED_ADMIN_USER\"" <<<"$body" && [[ "$(grep -c 'cat "\$ADMIN_WORK_FILE"' <<<"$body")" -eq 1 ]] \
+        && ! grep -q 'grep.*ADMIN_WORK_FILE' <<<"$body" && grep -qxF '    user_id="${content##*user_id: }"' <<<"$body"
 }
 
 hostile_environment() {
@@ -273,7 +323,7 @@ marker_with_a_hostile_variable_is_refused() {
     [[ "$ok" -eq 0 ]]
 }
 
-fails_when_the_credentials_cannot_be_written() {
+fails_when_the_admin_user_cannot_be_written() {
     local ok=0 log
     printf 'writecred' >"$work/fail"
     log="$(run_install "$GOOD_HOST")" && ok=1
@@ -284,31 +334,33 @@ fails_when_the_credentials_cannot_be_written() {
 
 refuses_a_bad_container_result() {
     local ok=0 log mode
-    for mode in exists badsecret shortfile badpass latefail; do
+    for mode in exists badid shortfile extraline latefail; do
         rm -rf "$work/compose/secrets" "$work/calls.log" "$work/fail"
         printf '%s' "$mode" >"$work/fail"
         log="$(run_install "$GOOD_HOST")" && ok=1
         grep -qxF 'install: step bootstrap-admin failed' <<<"$log" || ok=1
-        [[ ! -e "$secrets/install-done" && ! -e "$secrets/admin-credentials" ]] || ok=1
+        [[ ! -e "$secrets/install-done" && ! -e "$secrets/admin-user" ]] || ok=1
+        ! grep -qF 'admin_enrolment_link' <<<"$log" || ok=1
         [[ $mode != exists ]] || grep -qF 'error: the user admin already exists in the tenant organisation but the credentials were not kept' <<<"$log" || ok=1
-        [[ $mode == exists || $mode == latefail ]] || grep -qF 'does not hold a finished credential set: see the README (recovery)' <<<"$log" || ok=1
+        [[ $mode == exists || $mode == latefail ]] || grep -qF 'does not hold a finished administrator: see the README (recovery)' <<<"$log" || ok=1
     done
     [[ "$ok" -eq 0 ]]
 }
 
-refuses_a_stale_credentials_file() {
+refuses_a_stale_admin_file() {
     local ok=0 log
     mkdir -p "$secrets"
     chmod 0700 "$secrets"
-    printf 'old\n' >"$secrets/admin-credentials"
+    printf 'user: admin\nuser_id: 1\n' >"$secrets/admin-user"
     log="$(run_install "$GOOD_HOST")" && ok=1
     grep -qF 'exists but the install did not finish' <<<"$log" || ok=1
-    grep -qF 'it is partial' <<<"$log" || ok=1
-    [[ "$(cat "$secrets/admin-credentials")" == old && ! -e "$secrets/install-done" && ! -e "$work/calls.log" ]] || ok=1
-    printf 'user: admin\npassphrase: x\nsecret ABC\n' >"$secrets/admin-credentials"
+    grep -qF 'the account exists' <<<"$log" || ok=1
+    [[ "$(cat "$secrets/admin-user")" == $'user: admin\nuser_id: 1' && ! -e "$secrets/install-done" && ! -e "$work/calls.log" ]] || ok=1
+    rm -f "$secrets/admin-user"
+    printf 'old\n' >"$secrets/admin-credentials"
     log="$(run_install "$GOOD_HOST")" && ok=1
-    grep -qF 'it holds a complete credential set' <<<"$log" || ok=1
-    [[ ! -e "$work/calls.log" ]] || ok=1
+    grep -qF 'is a file of an older installer' <<<"$log" || ok=1
+    [[ "$(cat "$secrets/admin-credentials")" == old && ! -e "$work/calls.log" ]] || ok=1
     [[ "$ok" -eq 0 ]]
 }
 
@@ -317,7 +369,7 @@ refuses_an_unfinished_admin_before_any_step() {
     printf 'pending' >"$work/fail"
     log="$(run_install "$GOOD_HOST")" && ok=1
     grep -qxF 'install: step bootstrap-admin failed' <<<"$log" || ok=1
-    [[ "$(head -n 1 "$secrets/admin-work/credentials")" == 'state: pending' && ! -e "$secrets/admin-credentials" ]] || ok=1
+    [[ "$(head -n 1 "$secrets/admin-work/credentials")" == 'state: pending' && ! -e "$secrets/admin-user" ]] || ok=1
     rm -f "$work/fail" "$work/calls.log"
     log="$(run_install "$GOOD_HOST")" && ok=1
     grep -qF 'shows an administrator creation that did not finish' <<<"$log" || ok=1
@@ -337,18 +389,17 @@ finishes_a_finished_work_file_without_the_container() {
     local ok=0 log
     mkdir -p "$secrets/admin-work"
     chmod 0700 "$secrets/admin-work"
-    printf 'state: finished\nuser: admin\npassphrase: Aa1!%s\nsecret %s\n' "$(printf '0%.0s' $(seq 1 48))" "$TOTP_SECRET" >"$secrets/admin-work/credentials"
+    printf 'state: finished\nuser: admin\nuser_id: %s\n' "$ADMIN_ID" >"$secrets/admin-work/credentials"
     chmod 0600 "$secrets/admin-work/credentials"
     log="$(run_install "$GOOD_HOST")" || ok=1
     ! grep -qF 'zitadeladmin' "$work/calls.log" || ok=1
-    grep -qxF "secret $TOTP_SECRET" "$secrets/admin-credentials" || ok=1
+    [[ "$(cat "$secrets/admin-user")" == $'user: admin\nuser_id: '"$ADMIN_ID" ]] || ok=1
     [[ ! -e "$secrets/admin-work" && -e "$secrets/install-done" ]] || ok=1
     [[ "$ok" -eq 0 ]]
 }
 
-passkey_profile_follows_the_relying_party_file() {
+passkey_profile_is_always_on() {
     local ok=0 log
-    printf 'file' >"$work/passkey"
     log="$(run_install "$GOOD_HOST")" || ok=1
     ! grep -qF 'passkey enrolment service is off' <<<"$log" || ok=1
     grep -qF 'docker compose --profile passkey up -d' "$work/calls.log" || ok=1
@@ -360,26 +411,133 @@ passkey_profile_follows_the_relying_party_file() {
     log="$(run_install "$GOOD_HOST")" && ok=1
     grep -qxF 'install: step wait-healthy failed' <<<"$log" || ok=1
     rm -rf "$work/compose/secrets" "$work/calls.log" "$work/curl-calls.log" "$work/fail"
-    printf 'link' >"$work/passkey"
-    log="$(run_install "$GOOD_HOST")" || ok=1
-    grep -qF 'passkey enrolment service is off' <<<"$log" || ok=1
-    ! grep -qF 'profile' "$work/calls.log" || ok=1
-    rm -rf "$work/compose/secrets" "$work/calls.log" "$work/curl-calls.log" "$work/passkey"
-    log="$(run_install "$GOOD_HOST")" || ok=1
-    grep -qxF 'install: the passkey enrolment service is off: an IPv4 address has no WebAuthn relying party id, use a DNS name to turn it on' <<<"$log" || ok=1
-    ! grep -qF 'profile' "$work/calls.log" || ok=1
-    ! grep -qF ':9445' "$work/curl-calls.log" || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
+refuses_a_missing_relying_party_file() {
+    local ok=0 log mode
+    for mode in none link; do
+        rm -rf "$work/compose/secrets" "$work/calls.log" "$work/curl-calls.log"
+        printf '%s' "$mode" >"$work/passkey"
+        log="$(run_install "$GOOD_HOST")" && ok=1
+        grep -qxF 'install: step init failed' <<<"$log" || ok=1
+        grep -qF 'init.sh wrote no passkey relying party file' <<<"$log" || ok=1
+        ! grep -qF 'passkey enrolment service is off' <<<"$log" || ok=1
+        [[ ! -e "$secrets/install-done" ]] || ok=1
+        ! grep -qF 'build.sh' "$work/calls.log" || ok=1
+    done
+    rm -f "$work/passkey"
     [[ "$ok" -eq 0 ]]
 }
 
 refuses_a_work_file_that_is_not_private() {
     local ok=0 log
     mkdir -p "$secrets/admin-work"
-    printf 'state: finished\nuser: admin\npassphrase: Aa1!%s\nsecret %s\n' "$(printf '0%.0s' $(seq 1 48))" "$TOTP_SECRET" >"$secrets/admin-work/credentials"
+    printf 'state: finished\nuser: admin\nuser_id: %s\n' "$ADMIN_ID" >"$secrets/admin-work/credentials"
     chmod 0644 "$secrets/admin-work/credentials"
     log="$(run_install "$GOOD_HOST")" && ok=1
     grep -qF 'is not a regular file of mode 600 with one link' <<<"$log" || ok=1
-    [[ ! -e "$secrets/admin-credentials" && ! -e "$secrets/install-done" ]] || ok=1
+    [[ ! -e "$secrets/admin-user" && ! -e "$secrets/install-done" ]] || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
+a_failed_link_revokes_and_names_the_recovery() {
+    local ok=0 log mode
+    for mode in issuefail badlink twolines revokefail; do
+        rm -rf "$work/compose/secrets" "$work/calls.log" "$work/fail" "$work/codes.log" "$work/revoke.log"
+        printf '%s' "$mode" >"$work/fail"
+        log="$(run_install "$GOOD_HOST")" && ok=1
+        grep -qxF "install: step admin-link failed: run install.sh $GOOD_HOST --new-admin-link" <<<"$log" || ok=1
+        ! grep -qF 'admin_enrolment_link' <<<"$log" || ok=1
+        ! grep -qF 'evil.example' <<<"$log" || ok=1
+        ! grep -qxF 'extra' <<<"$log" || ok=1
+        [[ "$mode" == issuefail || "$mode" == revokefail || "$(grep -c -F -f "$work/codes.log" <<<"$log")" -eq 0 ]] || ok=1
+        [[ "$(grep -c ' revoke ' "$work/calls.log")" -eq 1 ]] || ok=1
+        grep -qF "revoke /etc/ostyr/passkey-enrol-module.yaml /run/ostyr-passkey/passkey-enrol.yaml default $ADMIN_ID" "$work/revoke.log" || ok=1
+        [[ "$mode" != revokefail ]] || grep -qF 'the revoke failed too' <<<"$log" || ok=1
+        [[ -e "$secrets/install-done" && -e "$secrets/admin-user" ]] || ok=1
+        rm -f "$work/fail"
+        log="$(run_install "$GOOD_HOST")" || ok=1
+        grep -qF "install: already installed for $GOOD_HOST" <<<"$log" || ok=1
+        grep -qF -- '--new-admin-link' <<<"$log" || ok=1
+    done
+    [[ "$ok" -eq 0 ]]
+}
+
+new_admin_link_issues_a_fresh_link() {
+    local ok=0 log link before
+    run_install "$GOOD_HOST" >/dev/null || return 1
+    : >"$work/calls.log"
+    before="$(cksum "$secrets/admin-user" "$secrets/install-done" "$secrets/ca.crt")"
+    log="$(run_install "$GOOD_HOST" --new-admin-link)" || ok=1
+    [[ "$(grep -c '^admin_enrolment_link: ' <<<"$log")" -eq 1 ]] || ok=1
+    link="$(sed -n 's/^admin_enrolment_link: //p' <<<"$log")"
+    [[ "$link" =~ ^https://pc01\.example:9445/enrol#default\.[A-Za-z0-9_-]{43}$ ]] || ok=1
+    [[ "$(grep -c ' exec ' "$work/calls.log")" -eq 1 ]] || ok=1
+    ! grep -qE ' (up|run|build|--profile passkey init)' <<<"$(grep -v ' exec \| ps ' "$work/calls.log")" || ok=1
+    ! grep -qE 'init.sh|build.sh' "$work/calls.log" || ok=1
+    ! grep -rqF -- "${link##*.}" "$work/compose" "$work/calls.log" || ok=1
+    [[ "$(cksum "$secrets/admin-user" "$secrets/install-done" "$secrets/ca.crt")" == "$before" ]] || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
+new_admin_link_refusals() {
+    local ok=0 log variant
+    log="$(run_install "$GOOD_HOST" --new-admin-link)" && ok=1
+    grep -qF 'needs an installed stack' <<<"$log" || ok=1
+    nothing_ran || ok=1
+    run_install "$GOOD_HOST" >/dev/null || return 1
+    : >"$work/calls.log"
+    log="$(run_install other.example --new-admin-link)" && ok=1
+    grep -qF 'installed for another public host' <<<"$log" || ok=1
+    [[ ! -s "$work/calls.log" ]] || ok=1
+    mv "$secrets/admin-user" "$secrets/admin-user.keep"
+    printf 'user: admin\npassphrase: x\n' >"$secrets/admin-credentials"
+    log="$(run_install "$GOOD_HOST" --new-admin-link)" && ok=1
+    grep -qF 'is absent: an older install, see the README (administrator recovery)' <<<"$log" || ok=1
+    [[ ! -s "$work/calls.log" ]] || ok=1
+    rm -f "$secrets/admin-credentials"
+    for variant in $'user: admin\nuser_id: 12a\n' $'user: admin\nuser_id: 1\nextra: 1\n' $'user: admin\nuser_id: 1\n\n' $'user: root\nuser_id: 1\n' 'user: admin' \
+        $'user: admin\nuser_id: 123456789012345678901234567890123\n' $'user: admin\nuser_id: 1\nuser_id: 2\n'; do
+        printf '%s' "$variant" >"$secrets/admin-user"
+        chmod 0600 "$secrets/admin-user"
+        log="$(run_install "$GOOD_HOST" --new-admin-link)" && ok=1
+        grep -qF 'does not hold exactly the user name and the user id' <<<"$log" || ok=1
+        grep -qF "install.sh $GOOD_HOST --new-admin-link" <<<"$log" || ok=1
+        [[ ! -s "$work/calls.log" ]] || ! grep -q ' exec ' "$work/calls.log" || ok=1
+    done
+    printf 'user: admin\nuser_id: 1\n' >"$secrets/admin-user"
+    chmod 0644 "$secrets/admin-user"
+    log="$(run_install "$GOOD_HOST" --new-admin-link)" && ok=1
+    grep -qF 'is not a regular file owned by root, mode 600, with one link' <<<"$log" || ok=1
+    rm -f "$secrets/admin-user"
+    ln -s "$secrets/admin-user.keep" "$secrets/admin-user"
+    log="$(run_install "$GOOD_HOST" --new-admin-link)" && ok=1
+    grep -qF 'is absent: an older install' <<<"$log" || ok=1
+    rm -f "$secrets/admin-user"
+    mv "$secrets/admin-user.keep" "$secrets/admin-user"
+    printf 'passkeystopped' >"$work/fail"
+    log="$(run_install "$GOOD_HOST" --new-admin-link)" && ok=1
+    grep -qF 'the service passkeyenrol is not running' <<<"$log" || ok=1
+    ! grep -qF 'admin_enrolment_link' <<<"$log" || ok=1
+    ! grep -q ' exec ' "$work/calls.log" || ok=1
+    rm -f "$work/fail"
+    [[ "$ok" -eq 0 ]]
+}
+
+new_admin_link_tenant_file() {
+    local ok=0 log variant
+    run_install "$GOOD_HOST" >/dev/null || return 1
+    : >"$work/calls.log"
+    for variant in $'organisation: x\n' $'tenant: default\ntenant: other\n' $'tenant: -x\n' $'tenant: a b\n' $'tenant: default \n' $'tenant: a.b\n' \
+        "tenant: $(head -c 65 /dev/zero | tr '\0' a)"; do
+        printf '%s' "$variant" >"$work/compose/config/zitadel.yaml"
+        log="$(run_install "$GOOD_HOST" --new-admin-link)" && ok=1
+        grep -qF "install.sh $GOOD_HOST --new-admin-link" <<<"$log" || ok=1
+        grep -qE 'has no tenant line|must hold exactly one tenant line' <<<"$log" || ok=1
+        ! grep -qF 'admin_enrolment_link:' <<<"$log" || ok=1
+        ! grep -q ' exec ' "$work/calls.log" || ok=1
+    done
     [[ "$ok" -eq 0 ]]
 }
 
@@ -387,21 +545,33 @@ run_checks() {
     setup
     expect "a hostile public host (dash, flag, semicolon, newline, 300 characters, dot or dash at an end, space, substitution, empty) is refused before any step" refuses_hostile_hosts
     expect "a non-root caller is refused" refuses_non_root
+    expect "--show-credentials is refused by name before any step" refuses_the_old_credentials_flag
+    expect "an IPv4 install host is refused before any step, installed stack included, and the pattern is init.sh's" refuses_an_ipv4_host
+    expect "the IPv4 pattern of install.sh is byte-equal to the one of init.sh" init_and_ipv4_patterns_agree
     rm -rf "$work"
     setup
-    expect "the happy path runs the five steps in order, prints the URL, CA file and credentials path, keeps the secrets off the terminal and out of every argument, and cleans the environment" happy_path
+    expect "the happy path runs the six steps in order, prints one enrolment link once, keeps it out of every file and argument, and cleans the environment" happy_path
     rm -rf "$work"
     setup
     expect "a rerun on an installed stack changes nothing, says so, and another host is refused" rerun_changes_nothing
     rm -rf "$work"
     setup
-    expect "--show-credentials prints the passphrase and the TOTP secret" shows_credentials_on_request
+    expect "--new-admin-link issues one fresh link, runs nothing else and leaves every file unchanged" new_admin_link_issues_a_fresh_link
+    rm -rf "$work"
+    setup
+    expect "--new-admin-link is refused by name before any compose call without install-done, for another host, without a valid admin-user, and with passkeyenrol stopped" new_admin_link_refusals
+    rm -rf "$work"
+    setup
+    expect "--new-admin-link reads the tenant from exactly one valid line of zitadel.yaml and refuses every other shape" new_admin_link_tenant_file
+    rm -rf "$work"
+    setup
+    expect "a failed or malformed link revokes every code, prints nothing, names the recovery and leaves the stack installed" a_failed_link_revokes_and_names_the_recovery
     rm -rf "$work"
     setup
     expect "a failed step is named, stops the run and leaves no marker, and a rerun finishes" failed_step_is_named
     rm -rf "$work"
     setup
-    expect "a stale credentials file is refused and kept" refuses_a_stale_credentials_file
+    expect "an admin-user file without install-done and an old admin-credentials file are refused and kept" refuses_a_stale_admin_file
     rm -rf "$work"
     setup
     expect "the curl probe and every docker, curl and bash call run through clean, ignoring the caller's proxy and curl variables" probe_and_programs_are_clean
@@ -425,11 +595,14 @@ run_checks() {
     expect "a work file that is not mode 600 with one link is refused and nothing is written" refuses_a_work_file_that_is_not_private
     rm -rf "$work"
     setup
-    expect "the passkey profile, the passkeyenrol wait and the 9445 probe follow the relying party file, and an IP host gets one named line and no profile" passkey_profile_follows_the_relying_party_file
+    expect "the passkey profile, the passkeyenrol wait and the 9445 probe are always on" passkey_profile_is_always_on
     rm -rf "$work"
     setup
-    expect "a failed credentials write fails the bootstrap step and leaves no install-done" fails_when_the_credentials_cannot_be_written
-    expect "the credentials file is written from the text that was checked, never from a second read of the work file" credentials_come_from_the_checked_read
+    expect "a missing or linked relying party file fails step init by name" refuses_a_missing_relying_party_file
+    rm -rf "$work"
+    setup
+    expect "a failed admin-user write fails the bootstrap step and leaves no install-done" fails_when_the_admin_user_cannot_be_written
+    expect "the admin-user file is written from the text that was checked, never from a second read of the work file" admin_user_comes_from_the_checked_read
     rm -rf "$work"
 }
 
@@ -440,6 +613,10 @@ run_mutants() {
         'host_semicolon@@a hostile public host@@[A-Za-z0-9.-]{0,251}@@[A-Za-z0-9.;-]{0,251}'
         'host_unbounded@@a hostile public host@@{0,251}@@{0,2510}'
         'no_root@@a non-root caller is refused@@[ "$(id -u)" -eq 0 ] || fail "run as root"@@true'
+        'ipv4_check_removed@@an IPv4 install host is refused@@if [[ $PUBLIC_HOST =~ $ADDRESS_PATTERN ]]; then@@if false; then'
+        'ipv4_refused_only_when_fresh@@an IPv4 install host is refused@@if [[ $PUBLIC_HOST =~ $ADDRESS_PATTERN ]]; then@@if [[ $PUBLIC_HOST =~ $ADDRESS_PATTERN && ! -e "$DONE_FILE" ]]; then'
+        'ipv4_pattern_drifted@@the IPv4 pattern of install.sh is byte-equal@@(\.[0123456789]+){3}$'"'"'@@(\.[0123456789]+){3,4}$'"'"
+        'show_flag_accepted@@--show-credentials is refused by name@@"$SHOW_FLAG") fail "$SHOW_FLAG is gone@@"$SHOW_FLAG") new_link=0 ;; "$SHOW_FLAG"x) fail "$SHOW_FLAG is gone'
         'done_check_removed@@a rerun on an installed stack@@if [ -e "$DONE_FILE" ] || [ -L "$DONE_FILE" ]; then@@if false; then'
         'other_host_allowed@@a rerun on an installed stack@@= "host: $PUBLIC_HOST" ]@@!= "" ]'
         'step_name_lost@@a failed step is named@@fail "step $name failed"@@fail "failed"'
@@ -447,36 +624,49 @@ run_mutants() {
         'bootstrap_skipped@@a failed step is named@@step bootstrap-admin bootstrap_admin@@step bootstrap-admin true'
         'init_skipped@@the happy path@@step init run_init@@step init true'
         'container_run_loses_no_deps@@the happy path@@ --no-deps "$ADMIN_SERVICE"@@ "$ADMIN_SERVICE"'
-        'passphrase_in_argv@@the happy path@@run --rm -T --no-deps@@run --rm -T -e "P=$(cat "$ADMIN_WORK_FILE")" --no-deps'
+        'exec_env_added@@the happy path@@compose exec -T "$PASSKEY_SERVICE" "$ENROL_BIN" issue@@compose exec -T -e X=1 "$PASSKEY_SERVICE" "$ENROL_BIN" issue'
+        'exec_user_added@@the happy path@@compose exec -T "$PASSKEY_SERVICE" "$ENROL_BIN" issue@@compose exec -T --user root "$PASSKEY_SERVICE" "$ENROL_BIN" issue'
+        'link_ttl_dropped@@the happy path@@        --ttl-minutes "$LINK_TTL_MINUTES")" || {@@        )" || {'
+        'link_ttl_changed@@the happy path@@readonly LINK_TTL_MINUTES=60@@readonly LINK_TTL_MINUTES=600'
+        'link_printed_twice@@the happy path@@printf '"'"'admin_enrolment_link: %s\n'"'"' "$link" || return 1@@printf '"'"'admin_enrolment_link: %s\n'"'"' "$link" && printf '"'"'admin_enrolment_link: %s\n'"'"' "$link" || return 1'
         'work_dir_public@@the happy path@@install -d -m 0700 -o@@install -d -m 0755 -o'
-        'credentials_mode@@the happy path@@chmod 0600 "$STAGED_CREDENTIALS"@@chmod 0644 "$STAGED_CREDENTIALS"'
+        'admin_user_mode@@the happy path@@chmod 0600 "$STAGED_ADMIN_USER"@@chmod 0644 "$STAGED_ADMIN_USER"'
         'done_mode@@the happy path@@chmod 0600 "$DONE_FILE"@@chmod 0644 "$DONE_FILE"'
-        'show_by_default@@the happy path@@show_credentials=0@@show_credentials=1'
+        'done_not_written_before_link@@the happy path@@"$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$DONE_FILE"@@"$(date -u +%Y-%m-%dT%H:%M:%SZ)" >/dev/null'
+        'admin_user_extra_line@@the happy path@@printf '"'"'user: %s\nuser_id: %s\n'"'"' "$ADMIN_USER" "$user_id"@@printf '"'"'state: x\nuser: %s\nuser_id: %s\n'"'"' "$ADMIN_USER" "$user_id"'
         'environment_kept@@the happy path@@"$ENV_BIN" -i PATH=/usr/bin:/bin HOME="$ROOT_HOME" "$@"@@"$@"'
         'probe_outside_clean@@the curl probe and every@@clean "$CURL" -q --noproxy@@"$CURL" -q --noproxy'
         'probe_proxy_allowed@@the curl probe and every@@-q --noproxy '"'*'"' --silent@@--silent'
-        'credentials_write_unchecked@@a failed credentials write@@&& mv -f "$STAGED_CREDENTIALS" "$CREDENTIALS_FILE" || return 1@@&& mv -f "$STAGED_CREDENTIALS" "$CREDENTIALS_FILE" || true'
+        'admin_user_write_unchecked@@a failed admin-user write@@&& mv -f "$STAGED_ADMIN_USER" "$ADMIN_USER_FILE" || return 1@@&& mv -f "$STAGED_ADMIN_USER" "$ADMIN_USER_FILE" || true'
         'reexec_removed@@the clean restart keeps@@exec /usr/bin/env -i@@true /usr/bin/env -i'
         'environment_audit_removed@@a pre-set restart marker@@[[ $ALLOWED_ENVIRONMENT == *" $exported_name "* ]] ||@@true ||'
         'finished_check_removed@@an error or a malformed result@@if [[ ! $content =~ $WORK_FINISHED_RE ]]; then@@if false; then'
-        'secret_regex_loose@@an error or a malformed result@@secret [A-Z2-7]{32}$@@secret .+$'
-        'passphrase_regex_loose@@an error or a malformed result@@passphrase: Aa1![0-9a-f]{48}@@passphrase: .+'
+        'work_id_regex_loose@@an error or a malformed result@@user_id: [0-9]{1,32}$'"'"'@@user_id: .+$'"'"
         'exit_ignored@@an error or a malformed result@@"$ADMIN_SCRIPT" create || return 1@@"$ADMIN_SCRIPT" create || true'
         'work_mode_unchecked@@a work file that is not mode 600@@ || [ "$(stat -c %a:%h "$ADMIN_WORK_FILE")" != 600:1 ]@@'
         'work_symlink_followed@@an unfinished administrator@@if [ -L "$ADMIN_WORK_FILE" ] || [ ! -f "$ADMIN_WORK_FILE" ] || [ "$(head -n 1 "$ADMIN_WORK_FILE")" != "state: finished" ]; then@@if [ ! -f "$ADMIN_WORK_FILE" ] || [ "$(head -n 1 "$ADMIN_WORK_FILE")" != "state: finished" ]; then'
         'pending_allowed@@an unfinished administrator@@!= "state: finished" ]; then@@!= "state: pending" ]; then'
         'unfinished_check_removed@@an unfinished administrator@@    if [ -e "$ADMIN_WORK_FILE" ] || [ -L "$ADMIN_WORK_FILE" ]; then@@    if false; then'
         'finished_reruns_container@@a finished work file left by a killed run@@if [ ! -f "$ADMIN_WORK_FILE" ]; then@@if true; then'
-        'state_line_kept@@the happy path@@grep -v '"'"'^state: '"'"' >"$STAGED_CREDENTIALS"@@cat >"$STAGED_CREDENTIALS"'
-        'credentials_reread@@the credentials file is written from the text that was checked@@printf '"'"'%s\n'"'"' "$content" | grep -v '"'"'^state: '"'"' >"$STAGED_CREDENTIALS"@@grep -v '"'"'^state: '"'"' "$ADMIN_WORK_FILE" >"$STAGED_CREDENTIALS"'
-        'staged_copy_kept@@the happy path@@mv -f "$STAGED_CREDENTIALS" "$CREDENTIALS_FILE" || return 1@@cp "$STAGED_CREDENTIALS" "$CREDENTIALS_FILE" || return 1'
-        'show_flag_ignored@@--show-credentials prints@@if [ "$show_credentials" -eq 1 ]; then@@if false; then'
+        'admin_user_reread@@the admin-user file is written from the text that was checked@@user_id="${content##*user_id: }"@@user_id="$(sed -n '"'"'s/^user_id: //p'"'"' "$ADMIN_WORK_FILE")"'
+        'staged_copy_kept@@the happy path@@mv -f "$STAGED_ADMIN_USER" "$ADMIN_USER_FILE" || return 1@@cp "$STAGED_ADMIN_USER" "$ADMIN_USER_FILE" || return 1'
         'passkey_profile_dropped@@the passkey profile, the passkeyenrol wait@@profile_arguments=(--profile "$PASSKEY_PROFILE")@@profile_arguments=()'
         'passkey_wait_dropped@@the passkey profile, the passkeyenrol wait@@extra_services=("$PASSKEY_SERVICE")@@extra_services=()'
-        'passkey_probe_dropped@@the passkey profile, the passkeyenrol wait@@[ "${#extra_services[@]}" -eq 0 ] ||@@true ||'
-        'passkey_always_on@@the passkey profile, the passkeyenrol wait@@if [ -f "$PASSKEY_RP_FILE" ] && [ ! -L "$PASSKEY_RP_FILE" ]; then@@if true; then'
-        'passkey_link_followed@@the passkey profile, the passkeyenrol wait@@if [ -f "$PASSKEY_RP_FILE" ] && [ ! -L "$PASSKEY_RP_FILE" ]; then@@if [ -e "$PASSKEY_RP_FILE" ] || [ -L "$PASSKEY_RP_FILE" ]; then'
-        'stale_credentials_overwritten@@a stale credentials file@@if [ -e "$CREDENTIALS_FILE" ] || [ -L "$CREDENTIALS_FILE" ]; then@@if false; then'
+        'passkey_probe_dropped@@the passkey profile, the passkeyenrol wait@@clean "$CURL" -q --noproxy '"'*'"' --silent --fail --max-time 5 --cacert "$SECRETS_DIR/ca.crt" --resolve "$PUBLIC_HOST:$PASSKEY_PORT:127.0.0.1" "https://$PUBLIC_HOST:$PASSKEY_PORT/enrol" >/dev/null@@true'
+        'rp_file_check_removed@@a missing or linked relying party file@@if [ ! -f "$PASSKEY_RP_FILE" ] || [ -L "$PASSKEY_RP_FILE" ]; then@@if false; then'
+        'rp_link_followed@@a missing or linked relying party file@@if [ ! -f "$PASSKEY_RP_FILE" ] || [ -L "$PASSKEY_RP_FILE" ]; then@@if [ ! -e "$PASSKEY_RP_FILE" ]; then'
+        'stale_admin_user_overwritten@@an admin-user file without install-done@@if [ -e "$ADMIN_USER_FILE" ] || [ -L "$ADMIN_USER_FILE" ]; then@@if false; then'
+        'new_link_without_done@@--new-admin-link is refused by name@@[ "$installed" -eq 1 ] || fail "$NEW_LINK_FLAG needs@@true || fail "$NEW_LINK_FLAG needs'
+        'admin_user_absent_allowed@@--new-admin-link is refused by name@@[ -f "$ADMIN_USER_FILE" ] && [ ! -L "$ADMIN_USER_FILE" ] || fail "$ADMIN_USER_FILE is absent@@true || fail "$ADMIN_USER_FILE is absent'
+        'admin_user_regex_loose@@--new-admin-link is refused by name@@user_id: [0-9]{1,32}\n$'"'"'@@user_id: .*$'"'"
+        'admin_user_mode_unchecked@@--new-admin-link is refused by name@@ || [ "$(stat -c %u:%a:%h "$ADMIN_USER_FILE")" != 0:600:1 ]@@'
+        'passkey_not_running_allowed@@--new-admin-link is refused by name@@passkey_service_is_running || fail@@true || fail'
+        'tenant_regex_loose@@--new-admin-link reads the tenant@@tenant: [A-Za-z0-9][A-Za-z0-9_-]{0,63}$'"'"'@@tenant: .*$'"'"
+        'link_regex_unanchored@@a failed or malformed link revokes@@[A-Za-z0-9_-]{43}$'"'"'@@[A-Za-z0-9_-]{43}'"'"
+        'link_host_unchecked@@a failed or malformed link revokes@@|| ${link%%#*} != "https://${PUBLIC_HOST,,}:$PASSKEY_PORT/enrol" ]]@@]]'
+        'revoke_not_run@@a failed or malformed link revokes@@"$ENROL_BIN" revoke "$ENROL_MODULE_FILE"@@"$ENROL_BIN" status "$ENROL_MODULE_FILE"'
+        'revoke_failure_hidden@@a failed or malformed link revokes@@|| echo "install: the revoke failed too: a code may be live, see the README (administrator recovery)" >&2@@|| true'
+        'link_failure_unnamed@@a failed or malformed link revokes@@issue_admin_link || fail "step admin-link failed: run install.sh $PUBLIC_HOST $NEW_LINK_FLAG"@@issue_admin_link || fail "step admin-link failed"'
     )
     for entry in "${mutants[@]}"; do
         name="${entry%%@@*}"
