@@ -4,18 +4,18 @@ use agent_channel::app::shared_log_audit;
 use agent_linux::cursor::open_state_dir;
 use agent_linux::model::StateDir;
 use agent_linux::quarantine::{
-    default_limits, fault, production_quarantine_env, quarantine, QuarantineEnv, QuarantineLimits, QuarantineTarget, Step, WORD_DIGEST, WORD_INVALID,
-    WORD_IO, WORD_NO_SUCH_FILE, WORD_PROTECTED, WORD_UNSUPPORTED_FS,
+    default_limits, fault, open_unnamed, production_quarantine_env, quarantine, QuarantineEnv, QuarantineLimits, QuarantineTarget, Step, WORD_DIGEST,
+    WORD_INVALID, WORD_IO, WORD_NO_SUCH_FILE, WORD_PROTECTED, WORD_UNSUPPORTED_FS,
 };
 use agent_linux::restore::{
-    create_back, ensure_parent_unchanged, ensure_target_free, judge_vault_file, kept_fault, open_vault_file, parse_meta, restore, restore_record,
-    run_restore, settle_restore, Meta, RestoreTarget, Restored, MAX_META_BYTES, WORD_ENTRY_CORRUPT, WORD_ENTRY_KEPT, WORD_NO_SUCH_ENTRY,
-    WORD_PARENT_CHANGED, WORD_RESTORE_WRITE, WORD_TARGET_EXISTS,
+    acl_absent, create_back, ensure_parent_unchanged, ensure_target_free, judge_vault_file, kept_fault, open_vault_file, parse_meta, restore,
+    restore_record, run_restore, settle_restore, strip_acl, verify_kept, Meta, RestoreTarget, Restored, MAX_META_BYTES, WORD_ENTRY_CORRUPT,
+    WORD_ENTRY_KEPT, WORD_MODE_NOT_KEPT, WORD_NO_SUCH_ENTRY, WORD_PARENT_CHANGED, WORD_RESTORE_WRITE, WORD_SETID_UNSUPPORTED, WORD_TARGET_EXISTS,
 };
 use core_audit::log::open_file_log;
 use core_audit::model::Outcome;
 use core_config::types::SharedAuditFn;
-use rustix::fs::{fstat, linkat, mknodat, openat, unlinkat, AtFlags, FileType, Mode, OFlags};
+use rustix::fs::{fstat, getxattr, linkat, mknodat, openat, setxattr, unlinkat, AtFlags, FileType, Mode, OFlags, XattrFlags};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, Permissions};
 use std::io;
@@ -87,6 +87,57 @@ const OTHER_GROUP: u32 = 65_533;
 
 
 const MISSING_ENTRY: u64 = 99;
+
+
+const NAME_TOO_LONG: i32 = 36;
+
+
+const READ_ONLY_FILESYSTEM: i32 = 30;
+
+
+const BAD_DESCRIPTOR: i32 = 9;
+
+
+const SETGID_FILE: u32 = 0o2755;
+
+
+const REGULAR_FILE_TYPE: u32 = 0o100_000;
+
+
+const ACL_VERSION: u32 = 2;
+
+
+const ACL_USER_OBJ: u16 = 0x01;
+
+
+const ACL_USER: u16 = 0x02;
+
+
+const ACL_GROUP_OBJ: u16 = 0x04;
+
+
+const ACL_MASK: u16 = 0x10;
+
+
+const ACL_OTHER: u16 = 0x20;
+
+
+const ACL_ALL: u16 = 7;
+
+
+const ACL_READ_EXECUTE: u16 = 5;
+
+
+const ACL_NO_ID: u32 = u32::MAX;
+
+
+const ACL_DEFAULT_XATTR: &str = "system.posix_acl_default";
+
+
+const ACL_ACCESS_XATTR: &str = "system.posix_acl_access";
+
+
+const XATTR_BUFFER: usize = 256;
 
 
 const HANG_GUARD: Duration = Duration::from_secs(30);
@@ -520,9 +571,22 @@ fn a_failed_write_leaves_no_partial_file_and_keeps_the_entry() -> TestResult {
 
 
 #[test]
-fn a_partial_file_replaced_before_its_removal_is_never_unlinked() -> TestResult {
+fn a_linked_file_replaced_before_its_removal_is_never_unlinked() -> TestResult {
     let mut rig = rig()?;
     let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
+    rig.env.sync_dir = failing_sync;
+    rig.env.step = swap_after_create;
+    assert_eq!(word_of(restore(&rig.env, &rig.state, &order(entry, CONTENT))), WORD_RESTORE_WRITE);
+    assert_eq!(fs::read(&path)?, b"other");
+    Ok(())
+}
+
+
+#[test]
+fn a_named_fallback_file_replaced_before_its_removal_is_never_unlinked() -> TestResult {
+    let mut rig = rig()?;
+    let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
+    rig.env.unnamed = unnamed_notsup;
     rig.env.write = failing_write;
     rig.env.step = swap_after_create;
     assert_eq!(word_of(restore(&rig.env, &rig.state, &order(entry, CONTENT))), WORD_RESTORE_WRITE);
@@ -555,11 +619,25 @@ fn blank_meta() -> Meta {
 
 
 #[test]
-fn a_partial_file_that_vanished_is_reported_as_a_write_failure_and_the_removal_failure_is_logged() -> TestResult {
+fn a_linked_file_that_vanished_is_reported_as_a_write_failure_and_the_removal_failure_is_logged() -> TestResult {
     let _logging = scoped_logging();
     let mut rig = rig()?;
     let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
-    rig.env.write = failing_write;
+    rig.env.sync_dir = failing_sync;
+    rig.env.step = remove_after_create;
+    assert_eq!(word_of(restore(&rig.env, &rig.state, &order(entry, CONTENT))), WORD_RESTORE_WRITE);
+    assert!(!path.exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_named_fallback_file_that_vanished_is_reported_as_a_write_failure_and_the_removal_failure_is_logged() -> TestResult {
+    let _logging = scoped_logging();
+    let mut rig = rig()?;
+    let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
+    rig.env.unnamed = unnamed_notsup;
+    rig.env.sync_dir = failing_sync;
     rig.env.step = remove_after_create;
     assert_eq!(word_of(restore(&rig.env, &rig.state, &order(entry, CONTENT))), WORD_RESTORE_WRITE);
     assert!(!path.exists());
@@ -573,8 +651,16 @@ fn a_name_the_system_cannot_use_is_an_io_failure_at_the_pin_and_at_the_create() 
     let parent = rustix::fs::open(&rig.work, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
     let long_name = "x".repeat(LONG_NAME);
     assert_eq!(ensure_target_free(&parent, &long_name).err().map(|failed| failed.word), Some(WORD_IO));
-    let refused = create_back(&rig.env, &parent, &long_name, CONTENT, &blank_meta()).err();
-    assert_eq!(refused.map(|failed| failed.word), Some(WORD_IO));
+    let refused = create_back(&rig.env, &parent, &long_name, CONTENT, &blank_meta())
+        .err()
+        .ok_or("refused")?;
+    assert_eq!((refused.word, refused.errno), (WORD_RESTORE_WRITE, Some(NAME_TOO_LONG)));
+    let named = QuarantineEnv {
+        unnamed: unnamed_notsup,
+        ..rig.env.clone()
+    };
+    let refused_named = create_back(&named, &parent, &long_name, CONTENT, &blank_meta()).err().ok_or("refused")?;
+    assert_eq!((refused_named.word, refused_named.errno), (WORD_RESTORE_WRITE, Some(NAME_TOO_LONG)));
     Ok(())
 }
 
@@ -715,5 +801,266 @@ fn a_one_gib_sparse_meta_is_refused_without_reading_it_under_an_address_space_li
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"), "the child test did not run");
+    Ok(())
+}
+
+
+fn failing_sync(_parent: &OwnedFd) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Other))
+}
+
+
+fn noop_write(_file: &File, _bytes: &[u8]) -> io::Result<()> {
+    Ok(())
+}
+
+
+fn unnamed_notsup(_parent: &OwnedFd) -> rustix::io::Result<OwnedFd> {
+    Err(rustix::io::Errno::OPNOTSUPP)
+}
+
+
+fn unnamed_isdir(_parent: &OwnedFd) -> rustix::io::Result<OwnedFd> {
+    Err(rustix::io::Errno::ISDIR)
+}
+
+
+fn unnamed_rofs(_parent: &OwnedFd) -> rustix::io::Result<OwnedFd> {
+    Err(rustix::io::Errno::ROFS)
+}
+
+
+fn unnamed_path_descriptor(parent: &OwnedFd) -> rustix::io::Result<OwnedFd> {
+    openat(parent, ".", OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())
+}
+
+
+fn unnamed_named_file(parent: &OwnedFd) -> rustix::io::Result<OwnedFd> {
+    openat(
+        parent,
+        "decoy",
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )
+}
+
+
+fn mark_name_state(step: Step, parent: &OwnedFd, name: &str) {
+    if step == Step::BeforeLink {
+        let marker = if openat(parent, name, OFlags::PATH | OFlags::NOFOLLOW, Mode::empty()).is_ok() {
+            "named"
+        } else {
+            "nameless"
+        };
+        openat(
+            parent,
+            format!("{name}.{marker}"),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+            Mode::RUSR,
+        )
+        .inspect_err(|error| tracing::warn!(%error, "marker failed"))
+        .ok();
+    }
+}
+
+
+fn recorded(mode: u32) -> Meta {
+    Meta {
+        mode: REGULAR_FILE_TYPE | mode,
+        uid: rustix::process::geteuid().as_raw(),
+        gid: rustix::process::getegid().as_raw(),
+        ..blank_meta()
+    }
+}
+
+
+fn acl_entry(tag: u16, permissions: u16, id: u32) -> Vec<u8> {
+    [
+        tag.to_le_bytes().as_slice(),
+        permissions.to_le_bytes().as_slice(),
+        id.to_le_bytes().as_slice(),
+    ]
+    .concat()
+}
+
+
+fn default_acl_naming(user: u32) -> Vec<u8> {
+    [
+        ACL_VERSION.to_le_bytes().to_vec(),
+        acl_entry(ACL_USER_OBJ, ACL_ALL, ACL_NO_ID),
+        acl_entry(ACL_USER, ACL_ALL, user),
+        acl_entry(ACL_GROUP_OBJ, ACL_READ_EXECUTE, ACL_NO_ID),
+        acl_entry(ACL_MASK, ACL_ALL, ACL_NO_ID),
+        acl_entry(ACL_OTHER, ACL_READ_EXECUTE, ACL_NO_ID),
+    ]
+    .concat()
+}
+
+
+fn names_in(directory: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut names = fs::read_dir(directory)?
+        .map(|found| found.map(|item| item.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort();
+    Ok(names)
+}
+
+
+#[test]
+fn the_file_has_no_name_until_its_owner_group_and_mode_are_final() -> TestResult {
+    let mut rig = rig()?;
+    let (path, entry) = stored(&rig, "leaf", SETGID_FILE)?;
+    rig.env.step = mark_name_state;
+    assert_eq!(word_of(restore(&rig.env, &rig.state, &order(entry, CONTENT))), "restored");
+    assert_eq!(names_in(&rig.work)?, ["leaf", "leaf.nameless"]);
+    let found = fs::metadata(&path)?;
+    assert_eq!(found.mode() & PERMISSION_BITS, SETGID_FILE);
+    assert_eq!(found.gid(), OTHER_GROUP);
+    assert_eq!(fs::read(&path)?, CONTENT);
+    Ok(())
+}
+
+
+#[test]
+fn a_default_acl_of_the_parent_leaves_no_access_acl_on_the_restored_file() -> TestResult {
+    let rig = rig()?;
+    let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
+    setxattr(&rig.work, ACL_DEFAULT_XATTR, &default_acl_naming(FOREIGN_OWNER), XattrFlags::empty())?;
+    assert_eq!(word_of(restore(&rig.env, &rig.state, &order(entry, CONTENT))), "restored");
+    let mut buffer = [u8::default(); XATTR_BUFFER];
+    assert_eq!(getxattr(&path, ACL_ACCESS_XATTR, &mut buffer).err(), Some(rustix::io::Errno::NODATA));
+    assert_eq!(fs::metadata(&path)?.mode() & PERMISSION_BITS, PLAIN_FILE);
+    assert_eq!(names_in(&rig.work)?, ["leaf"]);
+    Ok(())
+}
+
+
+#[test]
+fn the_acl_strip_accepts_an_absent_acl_and_a_filesystem_without_acls_and_names_any_other_errno() -> TestResult {
+    let rig = rig()?;
+    let plain = File::create(rig.work.join("plain"))?;
+    strip_acl(&plain)?;
+    assert!(acl_absent(rustix::io::Errno::NODATA) && acl_absent(rustix::io::Errno::OPNOTSUPP) && !acl_absent(rustix::io::Errno::BADF));
+    strip_acl(&File::open("/proc/self/status")?)?;
+    let parent = rustix::fs::open(&rig.work, OFlags::PATH | OFlags::DIRECTORY, Mode::empty())?;
+    let refused = strip_acl(&File::from(parent)).err().and_then(|error| error.raw_os_error());
+    assert_eq!(refused, Some(BAD_DESCRIPTOR));
+    Ok(())
+}
+
+
+#[test]
+fn an_acl_strip_failing_with_another_errno_creates_no_name_and_is_audited_with_it() -> TestResult {
+    let mut rig = rig()?;
+    let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
+    rig.env.unnamed = unnamed_path_descriptor;
+    rig.env.write = noop_write;
+    let refused = restore(&rig.env, &rig.state, &order(entry, CONTENT)).err().ok_or("refused")?;
+    assert_eq!((refused.word, refused.errno), (WORD_RESTORE_WRITE, Some(BAD_DESCRIPTOR)));
+    assert!(!path.exists());
+    assert!(vault(&rig).join(format!("{entry}.meta")).exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_file_that_is_not_as_recorded_is_refused_before_any_link_by_name() -> TestResult {
+    let rig = rig()?;
+    let parent = rustix::fs::open(&rig.work, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())?;
+    let unnamed = File::from(open_unnamed(&parent)?);
+    let word = |meta: &Meta| verify_kept(&unnamed, meta).err().map(|failed| failed.word);
+    assert_eq!(word(&recorded(OWNER_WRITE)), None);
+    assert_eq!(word(&recorded(PLAIN_FILE)), Some(WORD_MODE_NOT_KEPT));
+    assert_eq!(
+        word(&Meta {
+            uid: FOREIGN_OWNER,
+            ..recorded(OWNER_WRITE)
+        }),
+        Some(WORD_MODE_NOT_KEPT)
+    );
+    assert_eq!(
+        word(&Meta {
+            gid: FOREIGN_OWNER,
+            ..recorded(OWNER_WRITE)
+        }),
+        Some(WORD_MODE_NOT_KEPT)
+    );
+    let named = File::create(rig.work.join("named"))?;
+    fs::set_permissions(rig.work.join("named"), Permissions::from_mode(OWNER_WRITE))?;
+    assert_eq!(
+        verify_kept(&named, &recorded(OWNER_WRITE)).err().map(|failed| failed.word),
+        Some(WORD_MODE_NOT_KEPT)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_file_that_already_has_a_name_is_never_linked_again() -> TestResult {
+    let mut rig = rig()?;
+    let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
+    rig.env.unnamed = unnamed_named_file;
+    assert_eq!(word_of(restore(&rig.env, &rig.state, &order(entry, CONTENT))), WORD_MODE_NOT_KEPT);
+    assert!(!path.exists());
+    assert_eq!(names_in(&rig.work)?, ["decoy"]);
+    assert!(vault(&rig).join(format!("{entry}.bin")).exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_filesystem_without_unnamed_files_restores_a_plain_record_by_name() -> TestResult {
+    let mut rig = rig()?;
+    let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
+    rig.env.unnamed = unnamed_notsup;
+    assert_eq!(word_of(restore(&rig.env, &rig.state, &order(entry, CONTENT))), "restored");
+    assert_eq!(fs::read(&path)?, CONTENT);
+    assert_eq!(fs::metadata(&path)?.mode() & PERMISSION_BITS, PLAIN_FILE);
+    let (second, again) = stored(&rig, "second", PLAIN_FILE)?;
+    rig.env.unnamed = unnamed_isdir;
+    assert_eq!(word_of(restore(&rig.env, &rig.state, &order(again, CONTENT))), "restored");
+    assert_eq!(fs::read(&second)?, CONTENT);
+    Ok(())
+}
+
+
+#[test]
+fn a_filesystem_without_unnamed_files_refuses_a_set_id_record_before_creating_anything() -> TestResult {
+    let mut rig = rig()?;
+    let setuid = stored(&rig, "uid", SETUID_FILE)?;
+    let setgid = stored(&rig, "gid", SETGID_FILE)?;
+    rig.env.unnamed = unnamed_notsup;
+    [setuid, setgid].iter().try_for_each(|(path, entry)| -> TestResult {
+        assert_eq!(word_of(restore(&rig.env, &rig.state, &order(*entry, CONTENT))), WORD_SETID_UNSUPPORTED);
+        assert!(!path.exists());
+        assert!(vault(&rig).join(format!("{entry}.meta")).exists());
+        Ok(())
+    })?;
+    assert_eq!(names_in(&rig.work)?, Vec::<String>::new());
+    Ok(())
+}
+
+
+#[test]
+fn any_other_errno_of_the_unnamed_open_is_a_write_failure_never_the_fallback() -> TestResult {
+    let mut rig = rig()?;
+    let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
+    rig.env.unnamed = unnamed_rofs;
+    let refused = restore(&rig.env, &rig.state, &order(entry, CONTENT)).err().ok_or("refused")?;
+    assert_eq!((refused.word, refused.errno), (WORD_RESTORE_WRITE, Some(READ_ONLY_FILESYSTEM)));
+    assert!(!path.exists());
+    assert!(vault(&rig).join(format!("{entry}.meta")).exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_name_taken_before_the_fallback_create_is_target_exists_and_stays() -> TestResult {
+    let mut rig = rig()?;
+    let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
+    rig.env.unnamed = unnamed_notsup;
+    rig.env.step = occupy_before;
+    assert_eq!(word_of(restore(&rig.env, &rig.state, &order(entry, CONTENT))), WORD_TARGET_EXISTS);
+    assert_eq!(fs::read(&path)?, b"occupant");
     Ok(())
 }

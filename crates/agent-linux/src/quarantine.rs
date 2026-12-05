@@ -1,6 +1,6 @@
 use crate::model::{LinuxFile, StateDir, MOUNT_PATH, NFT_PATH, NSENTER_PATH, OSQUERYI_PATH, PRLIMIT_PATH, SYSTEMCTL_PATH, UMOUNT_PATH, UNSHARE_PATH};
 use crate::reboot::SHUTDOWN_PATH;
-use crate::types::{CountFn, CountSpawnFn, FileId, FillFn, MountTypeFn, QuarantineStepFn, QuarantineWriteFn, SyncDirFn};
+use crate::types::{CountFn, CountSpawnFn, FileId, FillFn, MountTypeFn, QuarantineStepFn, QuarantineWriteFn, SyncDirFn, UnnamedFn};
 use agent_channel::agent_app::AgentFile;
 use agent_command::action::validate_quarantine;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
@@ -239,6 +239,7 @@ pub enum Step {
     BeforeRename,
     AfterRename,
     BeforeCreate,
+    BeforeLink,
     AfterCreate,
 }
 
@@ -294,6 +295,7 @@ pub struct QuarantineEnv {
     pub limits: QuarantineLimits,
     pub write: QuarantineWriteFn,
     pub sync_dir: SyncDirFn,
+    pub unnamed: UnnamedFn,
     pub step: QuarantineStepFn,
     pub mount_type: MountTypeFn,
     pub count: CountFn,
@@ -410,6 +412,11 @@ pub fn write_synced(file: &File, bytes: &[u8]) -> io::Result<()> {
 }
 
 
+pub fn open_unnamed(parent: &OwnedFd) -> rustix::io::Result<OwnedFd> {
+    openat(parent, ".", OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC, Mode::RUSR | Mode::WUSR)
+}
+
+
 pub fn sync_vault(directory: &OwnedFd) -> io::Result<()> {
     Ok(fsync(directory)?)
 }
@@ -458,6 +465,7 @@ pub fn production_quarantine_env(
         limits: default_limits(),
         write: write_synced,
         sync_dir: sync_vault,
+        unnamed: open_unnamed,
         step: no_step,
         mount_type,
         count: count_running,
