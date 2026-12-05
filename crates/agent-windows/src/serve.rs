@@ -6,9 +6,11 @@ use crate::cursor::{cursor_path, cursor_temporary_path};
 use crate::dispatch::{admin_execute_fn, admin_queue, run_admin_worker, AdminEnv, AdminKind, COMMAND_MODULE, MAX_ORDER_POLLS, STATUS_FN};
 use crate::error::RunError;
 use crate::isolation::{IsolationEnv, ISOLATE_FN, ISOLATION_READ_SECONDS, LISTING_FN, MAX_RANGE_WORKERS, MAX_STATUS_READS, RANGE_FN};
+use crate::lock::{lock_path, take_lock, LockError};
 use crate::model::{
     PollEnv, RunEnd, RunRequest, KNOWN_CHANNELS, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, QUERY_DEADLINE_SECONDS, WEVTUTIL_PATH,
 };
+use crate::release::{parse_action, state_at_start, IsolationAction};
 use crate::round::{reload_once_per_refusal, run_round, RoundState, WingetHooks};
 use crate::session::{boxed_cycles, race, sleep_pause, then_stop, Ended, SessionConfig};
 use crate::settings::{audit_file_of, check_entries, observed_load_with, open_settings_from, settings_path, validate_settings, EntryCheck};
@@ -56,7 +58,10 @@ pub const SERVICE_WORD: &str = sys_windows::service_plan::SERVICE_MODE_WORD;
 pub const INSTALL_WORD: &str = "install";
 
 
-pub const RESERVED_WORDS: [&str; 3] = [SERVICE_WORD, INSTALL_WORD, "isolation"];
+pub const ISOLATION_WORD: &str = "isolation";
+
+
+pub const RESERVED_WORDS: [&str; 3] = [SERVICE_WORD, INSTALL_WORD, ISOLATION_WORD];
 
 
 pub const MAX_ROUNDS: u64 = 100_000_000;
@@ -109,6 +114,8 @@ pub enum StartError {
     AgentFile(#[from] AgentFileError),
     #[error("channel directories")]
     ChannelDirs(#[source] AppError),
+    #[error("agent lock")]
+    Lock(#[from] LockError),
 }
 
 
@@ -136,6 +143,12 @@ pub enum ServeError {
     Program(#[source] std::io::Error),
     #[error("cannot write the install report")]
     Report(#[source] std::io::Error),
+    #[error("not_elevated: run the isolation commands from an elevated prompt")]
+    NotElevated,
+    #[error("isolation release failed: {0}")]
+    ReleaseFailed(&'static str),
+    #[error("isolation release could not be audited")]
+    ReleaseAudit(#[source] AuditError),
     #[error("the service manager refused")]
     Service(#[from] ServiceError),
     #[error("cannot build the runtime")]
@@ -162,6 +175,7 @@ pub struct Started {
     pub agent: AgentFile,
     pub spool_dirs: SpoolDirs,
     pub audit: Arc<AuditLog<File>>,
+    pub lock: File,
 }
 
 
@@ -202,9 +216,20 @@ pub fn judged_handle(directory: &JudgedDirectory) -> &File {
 /// The two ways the process is started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
-    Console { state_dir: PathBuf, spool: PathBuf },
-    Service { state_dir: PathBuf, spool: PathBuf },
+    Console {
+        state_dir: PathBuf,
+        spool: PathBuf,
+    },
+    Service {
+        state_dir: PathBuf,
+        spool: PathBuf,
+    },
     Install,
+    Isolation {
+        action: IsolationAction,
+        state_dir: PathBuf,
+        spool: PathBuf,
+    },
 }
 
 
@@ -216,6 +241,13 @@ pub fn parse_mode(arguments: &[String]) -> Result<Mode, ServeError> {
             spool: PathBuf::from(spool),
         }),
         [word] if word == INSTALL_WORD => Ok(Mode::Install),
+        [word, action_word, state_dir, spool] if word == ISOLATION_WORD => parse_action(action_word)
+            .map(|action| Mode::Isolation {
+                action,
+                state_dir: PathBuf::from(state_dir),
+                spool: PathBuf::from(spool),
+            })
+            .ok_or(ServeError::Usage),
         [state_dir, spool] if !RESERVED_WORDS.contains(&state_dir.as_str()) => Ok(Mode::Console {
             state_dir: PathBuf::from(state_dir),
             spool: PathBuf::from(spool),
@@ -272,6 +304,7 @@ pub fn entry_paths(state_dir: &Path, spool: &Path, audit_file: &str) -> Vec<Path
         settings_path(state_dir),
         agent_file_path(state_dir),
         state_dir.join(audit_file),
+        lock_path(state_dir),
         spool.to_path_buf(),
     ]
     .into_iter()
@@ -308,6 +341,7 @@ pub fn start_site_with(state_dir: &Path, spool: &Path, judge: EntriesJudge, open
     let file = settings_path(state_dir);
     let state_handle = judged_directory(&file).map_err(StartError::StateDir)?;
     let spool_handle = judged_directory(spool).map_err(StartError::SpoolDir)?;
+    let lock = take_lock(state_dir)?;
     let observed = SharedObserved::default();
     let settings_only = EntryCheck {
         judge,
@@ -334,6 +368,7 @@ pub fn start_site_with(state_dir: &Path, spool: &Path, judge: EntriesJudge, open
         agent,
         spool_dirs,
         audit: log,
+        lock,
     })
 }
 
@@ -625,6 +660,12 @@ pub async fn start_with_isolation(
     let (run_fn, pace, judge) = parts;
     let (interrupt, hooks, lost, session) = wiring;
     let started = Arc::new(start_site(state_dir, spool, judge)?);
+    let restart = Arc::new(Notify::new());
+    let mut env = admin_env(&started, state_dir, judge, Arc::clone(&restart));
+    env.isolation.isolate = calls.0;
+    env.isolation.listing = calls.1;
+    env.isolation.range = calls.2;
+    state_at_start(&env.isolation, &started.audit).await;
     (hooks.running)()?;
     let stopping = Arc::new(AtomicBool::new(false));
     let worker_flag = Arc::clone(&stopping);
@@ -641,11 +682,6 @@ pub async fn start_with_isolation(
         )
     });
     let (queue, orders) = admin_queue();
-    let restart = Arc::new(Notify::new());
-    let mut env = admin_env(&started, state_dir, judge, Arc::clone(&restart));
-    env.isolation.isolate = calls.0;
-    env.isolation.listing = calls.1;
-    env.isolation.range = calls.2;
     let admin = run_admin_worker(orders, &env, &stopping, MAX_ORDER_POLLS);
     let sessions = async {
         let ping = admin_execute_fn(queue.clone(), AdminKind::Ping);
@@ -676,7 +712,7 @@ pub async fn start_with_isolation(
 pub async fn run(arguments: &[String], interrupt: InterruptWait) -> Result<(), ServeError> {
     let (state_dir, spool) = match parse_mode(arguments)? {
         Mode::Console { state_dir, spool } => Ok((state_dir, spool)),
-        Mode::Service { .. } | Mode::Install => Err(ServeError::Usage),
+        Mode::Service { .. } | Mode::Install | Mode::Isolation { .. } => Err(ServeError::Usage),
     }?;
     install_logging()?;
     start(
@@ -715,5 +751,6 @@ pub fn dispatch(arguments: &[String]) -> Result<(), ServeError> {
         Mode::Console { .. } => run_console(arguments),
         Mode::Service { .. } => crate::service::run_service_mode(),
         Mode::Install => crate::install::run_install_mode(),
+        Mode::Isolation { action, state_dir, spool } => crate::release::run_isolation_mode(action, &state_dir, &spool),
     }
 }

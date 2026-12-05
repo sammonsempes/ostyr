@@ -755,7 +755,7 @@ fn the_production_bridge_thread_carries_a_stop_to_its_receiver() -> TestResult {
 
 #[test]
 fn the_console_run_refuses_any_other_mode_before_opening_anything() -> TestResult {
-    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let words = |items: &[&str]| items.iter().map(ToString::to_string).collect::<Vec<String>>();
     let refused = [words(&[]), words(&["service", "state", "spool"]), words(&["install", "spool"])];
     refused.iter().try_for_each(|arguments| -> TestResult {

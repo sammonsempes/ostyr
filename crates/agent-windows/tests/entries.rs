@@ -111,6 +111,7 @@ fn the_entry_list_holds_every_fixed_name_the_service_opens() -> TestResult {
         "state/settings.yaml",
         "state/agent.yaml",
         "state/audit-log",
+        "state/agent.lock",
         "spool/spool",
         "state/sysmon.cursor",
         "state/sysmon.cursor.tmp",
@@ -140,9 +141,17 @@ fn each_entry_that_exists_and_is_refused_stops_the_start() -> TestResult {
         let refused = start_site(&made.state, &made.spool, refuse_existing_entries).err();
         assert!(matches!(refused, Some(StartError::Entry(_))), "{path:?}: {refused:?}");
         fs::remove_file(path)?;
+        let lock = made.state.join("agent.lock");
+        if lock.exists() {
+            fs::remove_file(&lock)?;
+        }
         Ok(())
     })?;
-    start_site(&made.state, &made.spool, refuse_existing_entries)?;
+    let refused = start_site(&made.state, &made.spool, refuse_existing_entries).err();
+    assert!(
+        matches!(&refused, Some(StartError::Entry(DirAclError::UntrustedOwner { path, .. })) if path.ends_with("agent.lock")),
+        "{refused:?}"
+    );
     Ok(())
 }
 

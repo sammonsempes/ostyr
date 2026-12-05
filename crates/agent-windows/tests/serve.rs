@@ -183,7 +183,7 @@ struct Ran {
 fn at_cap(settings: Option<&str>, interrupt: InterruptWait) -> Result<Ran, Box<dyn std::error::Error>> {
     let root = tempdir()?;
     let made = site(root.path(), settings)?;
-    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let result = runtime.block_on(start(
         &made.state,
         &made.spool,
@@ -216,7 +216,7 @@ fn a_failed_round_is_logged_and_retried_until_the_cap() -> TestResult {
     let root = tempdir()?;
     let made = site(root.path(), Some(GOOD))?;
     fs::create_dir(&made.spool)?;
-    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     let result = runtime.block_on(start(
         &made.state,
         &made.spool,
