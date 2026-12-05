@@ -40,6 +40,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use sys_windows::types::{DirAclError, ServiceError};
 use thiserror::Error;
+use tokio::sync::Notify;
 use tokio::task::{JoinError, JoinHandle};
 use tracing::{info, warn};
 
@@ -566,7 +567,7 @@ pub async fn conclude(
 
 
 /// The admin worker's environment: the audit opened at start, the agent file's tenant.
-pub fn admin_env(started: &Started, state_dir: &Path, judge: EntriesJudge) -> AdminEnv {
+pub fn admin_env(started: &Started, state_dir: &Path, judge: EntriesJudge, restart: Arc<Notify>) -> AdminEnv {
     let channel = endpoint_addresses(&started.agent).unwrap_or_else(|failure| {
         warn!(%failure, "the channel endpoints are unreadable, an isolation will be refused");
         Vec::new()
@@ -589,6 +590,7 @@ pub fn admin_env(started: &Started, state_dir: &Path, judge: EntriesJudge) -> Ad
             isolate: ISOLATE_FN,
             status: ISOLATION_STATUS_FN,
         },
+        restart,
     }
 }
 
@@ -620,7 +622,8 @@ pub async fn start_with(
         )
     });
     let (queue, orders) = admin_queue();
-    let env = admin_env(&started, state_dir, judge);
+    let restart = Arc::new(Notify::new());
+    let env = admin_env(&started, state_dir, judge, Arc::clone(&restart));
     let admin = run_admin_worker(orders, &env, &stopping, MAX_ORDER_POLLS);
     let sessions = async {
         let ping = admin_execute_fn(queue.clone(), AdminKind::Ping);
@@ -630,6 +633,7 @@ pub async fn start_with(
             ping: Some(ping.as_ref()),
             collect_status: Some(status.as_ref()),
             isolate: Some(isolate.as_ref()),
+            restart: Some(restart.as_ref()),
             ..Executors::default()
         };
         (session.cycles)(&started.agent, &started.spool_dirs, &executors, &session).await

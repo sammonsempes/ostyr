@@ -141,12 +141,12 @@ fn queue_orders(executors: &Executors<'_>) -> Result<(), Box<dyn std::error::Err
         executors.reboot.is_some(),
         executors.stop.is_some(),
         executors.quarantine.is_some(),
-        executors.restart.is_some(),
     ];
     if others.iter().any(|present| *present) {
-        Err("an executor other than ping, collect_status and isolate is wired")?;
+        Err("an executor other than ping, collect_status, isolate and restart is wired")?;
     }
     executors.isolate.ok_or("no isolate executor")?;
+    executors.restart.ok_or("no restart notify")?;
     sent(executors.ping.ok_or("no ping executor")?, 1)?;
     sent(executors.collect_status.ok_or("no status executor")?, SECOND_ORDER)?;
     sent(executors.ping.ok_or("no ping executor")?, THIRD_ORDER)

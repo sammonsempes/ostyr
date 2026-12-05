@@ -460,6 +460,7 @@ fn logged(isolate: agent_windows::types::IsolateFn, status: agent_windows::types
                 request_id: "reload".to_owned(),
             },
             isolation,
+            restart: Arc::new(tokio::sync::Notify::new()),
         },
         log_path,
         _root: root,
@@ -549,14 +550,35 @@ fn the_production_admin_env_uses_the_session_endpoints_and_an_unreadable_one_lis
     let root = tempdir()?;
     let (state, spool) = site(root.path())?;
     let started = start_site(&state, &spool, accept_any_entries)?;
-    let env = admin_env(&started, &state, accept_any_entries);
+    let env = admin_env(&started, &state, accept_any_entries, Arc::new(tokio::sync::Notify::new()));
     assert_eq!(env.isolation.channel, vec![address("127.0.0.1:8443")?]);
     assert_eq!(env.isolation.agent.tenant, "lab");
     let broken = Started {
         agent: agent_with(&state, "not-an-endpoint")?,
         ..started
     };
-    let none = admin_env(&broken, &state, accept_any_entries);
+    let none = admin_env(&broken, &state, accept_any_entries, Arc::new(tokio::sync::Notify::new()));
     assert!(none.isolation.channel.is_empty());
+    Ok(())
+}
+
+
+async fn redial_asked(made: &Logged, kind: AdminKind) -> bool {
+    let (queue, orders) = agent_windows::dispatch::admin_queue();
+    let sent = queue.try_send(AdminOrder { kind, sequence: SEQUENCE });
+    drop(queue);
+    run_admin_worker(orders, &made.env, &AtomicBool::new(false), MAX_ORDER_POLLS).await;
+    sent.is_ok() && tokio::time::timeout(std::time::Duration::ZERO, made.env.restart.notified()).await.is_ok()
+}
+
+
+#[tokio::test]
+async fn a_successful_isolate_asks_the_channel_to_redial_and_nothing_else_does() -> TestResult {
+    assert!(redial_asked(&logged(applied, isolated)?, AdminKind::Isolate).await);
+    assert!(!redial_asked(&logged(mismatching, isolated)?, AdminKind::Isolate).await);
+    assert!(!redial_asked(&logged(failing, absent)?, AdminKind::Isolate).await);
+    assert!(!redial_asked(&logged(unavailable, isolated)?, AdminKind::Isolate).await);
+    assert!(!redial_asked(&logged(applied, isolated)?, AdminKind::Ping).await);
+    assert!(!redial_asked(&logged(applied, isolated)?, AdminKind::CollectStatus).await);
     Ok(())
 }

@@ -18,6 +18,7 @@ use std::sync::Arc;
 use sys_windows::service_plan::executable_digest;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
+use tokio::sync::Notify;
 use tracing::{error, info, warn};
 
 
@@ -73,6 +74,7 @@ pub struct AdminEnv {
     pub audit: Arc<AuditLog<File>>,
     pub context: ReloadContext,
     pub isolation: IsolationEnv,
+    pub restart: Arc<Notify>,
 }
 
 
@@ -202,7 +204,7 @@ pub fn command_entry(context: &ReloadContext, order: AdminOrder, outcome: &Resul
 }
 
 
-/// Runs the order and audits kind, sequence and result once, through the audit opened at start.
+/// Runs the order and audits kind, sequence and result once, through the audit opened at start; a successful isolation asks the channel to redial.
 pub async fn settle_order(env: &AdminEnv, order: AdminOrder) {
     let (outcome, filters) = run_settled(env, order).await;
     let kind = kind_name(order.kind);
@@ -212,6 +214,9 @@ pub async fn settle_order(env: &AdminEnv, order: AdminOrder) {
     append_declared(&env.audit, command_entry(&env.context, order, &outcome, filters), &COMMAND_DECLARED_KEYS)
         .inspect_err(|failure| error!(%failure, "command audit failed"))
         .ok();
+    if order.kind == AdminKind::Isolate && outcome.is_ok() {
+        env.restart.notify_one();
+    }
 }
 
 
