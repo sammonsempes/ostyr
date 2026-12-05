@@ -1587,6 +1587,37 @@ fn the_walk_stays_on_the_pinned_directory_when_its_name_is_swapped_after_the_jud
 }
 
 
+static SYMLINK_BASE: LazyLock<PathBuf> = LazyLock::new(|| std::env::temp_dir().join(format!("q-link-swap-{}", std::process::id())));
+
+
+fn swap_link_for_directory(_id: u64) -> Result<String, Fault> {
+    let base: &Path = &SYMLINK_BASE;
+    fs::rename(base.join("victim"), base.join("moved"))
+        .and_then(|()| fs::rename(base.join("decoy"), base.join("victim")))
+        .map_err(|error| {
+            tracing::warn!(%error, "link swap failed");
+            fault(WORD_IO)
+        })?;
+    Ok("ext4".to_owned())
+}
+
+
+#[test]
+fn a_failed_descent_judges_the_pinned_link_not_the_name_swapped_after_the_pin() -> TestResult {
+    let base: &Path = &SYMLINK_BASE;
+    fs::create_dir_all(base.join("decoy"))?;
+    std::os::unix::fs::symlink(base.join("decoy"), base.join("victim"))?;
+    let parent = root_fd(base)?;
+    let entered = enter_directory(swap_link_for_directory, &parent, "victim", None, &[]);
+    let swapped = base.join("victim").is_dir() && fs::symlink_metadata(base.join("moved"))?.file_type().is_symlink();
+    fs::remove_dir_all(base)?;
+    let refused = entered.err().ok_or("the pinned link was entered")?;
+    assert!(swapped);
+    assert_eq!(refused.word, WORD_SYMLINK);
+    Ok(())
+}
+
+
 fn held_count(env: &QuarantineEnv, _id: (u64, u64)) -> Result<usize, Fault> {
     (0..HANG_STEPS).find(|_| {
         let released = env.proc_root.join("release").exists();
