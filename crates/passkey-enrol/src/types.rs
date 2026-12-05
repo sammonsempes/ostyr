@@ -19,3 +19,15 @@ pub type SelfAuditFn<'a> = &'a (dyn Fn(&str, &str, core_audit::model::Outcome) -
 
 /// The blocking part of a check, injectable so a test can make it fail or panic.
 pub type CheckFn = fn(&crate::serve::Runtime) -> Result<crate::drift::CheckOutcome, core_config::error::ConfigError>;
+
+
+/// Appends one audit record with its declared parameter keys; a test injects one that fails.
+pub type AppendFn = fn(
+    &core_audit::log::AuditLog<std::fs::File>,
+    core_audit::model::NewEntry,
+    &[&str],
+) -> Result<core_audit::model::Record, core_audit::error::AuditError>;
+
+
+/// Opens the CLI audit log through the checked open; a test injects one that loses a creation race.
+pub type OpenFn = fn(&std::path::Path) -> Result<std::fs::File, crate::error::CliError>;

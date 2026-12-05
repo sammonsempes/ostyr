@@ -1,6 +1,8 @@
 #[cfg(unix)]
 mod binary;
 mod ceremony;
+#[cfg(unix)]
+mod cli;
 mod code;
 #[cfg(unix)]
 mod drift;

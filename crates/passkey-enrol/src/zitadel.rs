@@ -185,24 +185,30 @@ pub fn ensure_organisation(target: &ZitadelTarget) -> Result<(), ZitadelFault> {
 }
 
 
-/// `GET /v2/users/{id}`: the user must be the claim's, in the tenant organisation, human and active; the claim's id is re-checked before the path.
-pub fn get_user(target: &ZitadelTarget, claim: &Claim) -> Result<(), ZitadelFault> {
-    check_user(&claim.user_id).map_err(|_| ZitadelFault::NotUsable)?;
+/// `GET /v2/users/{id}` for a user id alone: in the tenant organisation, human and active; the id is re-checked before the path.
+pub fn get_user_id(target: &ZitadelTarget, user_id: &str) -> Result<(), ZitadelFault> {
+    check_user(user_id).map_err(|_| ZitadelFault::NotUsable)?;
     ensure_organisation(target)?;
     let token = bearer(target)?;
     let call = Call {
         method: Method::GET,
-        url: format!("{}/v2/users/{}", target.origin, claim.user_id),
+        url: format!("{}/v2/users/{}", target.origin, user_id),
         body: Vec::new(),
     };
     let reply = transmit(target, &token, call)?;
     if !reply.status().is_success() {
         Err(fault_of(&reply))
-    } else if is_usable_user(reply.body(), &claim.user_id, target.organisation_id) {
+    } else if is_usable_user(reply.body(), user_id, target.organisation_id) {
         Ok(())
     } else {
         Err(ZitadelFault::NotUsable)
     }
+}
+
+
+/// The claim's own user: see `get_user_id`.
+pub fn get_user(target: &ZitadelTarget, claim: &Claim) -> Result<(), ZitadelFault> {
+    get_user_id(target, &claim.user_id)
 }
 
 
