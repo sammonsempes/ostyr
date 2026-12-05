@@ -5,13 +5,14 @@ use agent_linux::cursor::open_state_dir;
 use agent_linux::model::StateDir;
 use agent_linux::quarantine::{
     admit_directory, build_protected, cgroup_pids, check_filesystem, check_mount_type, claim_slot, count_running, default_limits, descend_fault,
-    discard, drops_entry, ensure_free_entry, enter_directory, entry_of, fault, identities, identity_of, judge_leaf, mapped_files, meta_text,
-    mount_id, mount_id_in, mount_type, mount_type_in, next_line, no_step, open_leaf, open_vault, pin, printable_type, production_quarantine_env,
-    put_back, quarantine, quarantine_record, read_verified, remove_original, rename_fault, rollback, run_count, run_quarantine, running_record,
-    settle_quarantine, split_path, stat_identity, store, sync_vault, type_of_line, vault_room, vault_trusted, walk, write_synced, Done, Fault,
-    Protected, QuarantineEnv, QuarantineLimits, QuarantineTarget, Step, Stored, ALLOWED_FILESYSTEMS, MAX_CGROUP_PROCS_BYTES, WORD_CHANGED,
-    WORD_CHANGED_NOT_RESTORED, WORD_COPIED_NOT_REMOVED, WORD_DIGEST, WORD_DISK_LOW, WORD_ENTRY_EXISTS, WORD_HARD_LINKED, WORD_INVALID, WORD_IO,
-    WORD_MOUNT_POINT, WORD_MOUNT_TABLE, WORD_NOT_DIRECTORY, WORD_NOT_REGULAR, WORD_NO_SUCH_FILE, WORD_OTHER_LINK, WORD_PROTECTED,
+    discard, drops_entry, ensure_free_entry, enter_directory, entry_of, fault, fill_random, identities, identity_of, judge_leaf, mapped_files,
+    meta_text, mount_id, mount_id_in, mount_type, mount_type_in, next_line, no_step, open_leaf, open_vault, pin, printable_type,
+    production_quarantine_env, put_back, quarantine, quarantine_record, read_verified, remove_original, rename_fault, rollback, run_count,
+    run_quarantine, running_record, settle_quarantine, spawn_named, split_path, staging_name, stat_identity, store, sync_vault, type_of_line,
+    unavailable_record, vault_room, vault_trusted, walk, write_synced, Done, Fault, Protected, QuarantineEnv, QuarantineLimits, QuarantineTarget,
+    Step, Stored, ALLOWED_FILESYSTEMS, COUNT_THREAD_NAME, MAX_CGROUP_PROCS_BYTES, STAGING_ATTEMPTS, STAGING_PREFIX, STAGING_RANDOM_BYTES,
+    WORD_CHANGED, WORD_CHANGED_NOT_RESTORED, WORD_COPIED_NOT_REMOVED, WORD_DIGEST, WORD_DISK_LOW, WORD_ENTRY_EXISTS, WORD_HARD_LINKED, WORD_INVALID,
+    WORD_IO, WORD_MOUNT_POINT, WORD_MOUNT_TABLE, WORD_NOT_DIRECTORY, WORD_NOT_REGULAR, WORD_NO_SUCH_FILE, WORD_OTHER_LINK, WORD_PROTECTED,
     WORD_PROTECTED_UNKNOWN, WORD_SIZE_CHANGED, WORD_STAGING_TAKEN, WORD_STORE_FULL, WORD_STORE_WRITE, WORD_SYMLINK, WORD_UNSUPPORTED_FS,
     WORD_VAULT_UNTRUSTED, WORD_WORKER,
 };
@@ -117,6 +118,9 @@ const NAME_MAX_PLUS: usize = 300;
 
 
 const HANG_STEPS: usize = 10_000;
+
+
+const HANG_SECONDS: u64 = 30;
 
 
 const ONE_MILLI: u64 = 1;
@@ -841,7 +845,7 @@ fn a_quarantine_moves_exactly_the_file_into_the_vault() -> TestResult {
     let done = quarantine(&rig.env, &rig.state, &target).map_err(|failed| failed.word)?;
     assert_eq!(done.entry, 1);
     assert!(!path.exists());
-    assert!(!rig.work.join(".ostyr-q-1").exists());
+    assert!(staging_leftovers(&rig)?.is_empty());
     assert_eq!(fs::read(vault_of(&rig).join("1.bin"))?, CONTENT);
     assert_eq!(
         fs::metadata(vault_of(&rig).join("1.bin"))?.permissions().mode() & PERMISSION_BITS,
@@ -946,7 +950,7 @@ fn a_file_swapped_after_the_read_is_put_back_and_the_entry_removed() -> TestResu
     assert!(path.exists());
     assert_eq!(fs::read(&path)?, b"");
     assert!(fs::read_dir(vault_of(&rig))?.next().is_none());
-    assert!(!rig.work.join(".ostyr-q-1").exists());
+    assert!(staging_leftovers(&rig)?.is_empty());
     Ok(())
 }
 
@@ -980,14 +984,183 @@ fn a_link_added_after_the_open_is_reported_and_the_entry_kept() -> TestResult {
 }
 
 
+const TAKEN_ZEROS: &str = ".ostyr-q-1-0000000000000000";
+
+
+const TAKEN_ONES: &str = ".ostyr-q-1-0101010101010101";
+
+
+const MANY_NAMES: usize = 1_000;
+
+
+const SUFFIX_HIGH: u8 = 0xab;
+
+
+const SUFFIX_LOW: u8 = 0x01;
+
+
+fn staging_leftovers(rig: &Rig) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let names = fs::read_dir(&rig.work)?
+        .map(|entry| entry.map(|found| found.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(names.into_iter().filter(|name| name.starts_with(STAGING_PREFIX)).collect())
+}
+
+
+fn zeros_fill(_attempt: usize, buffer: &mut [u8]) -> io::Result<()> {
+    buffer.fill(0);
+    Ok(())
+}
+
+
+fn ones_after_one_fill(attempt: usize, buffer: &mut [u8]) -> io::Result<()> {
+    buffer.fill(u8::from(attempt >= 1));
+    Ok(())
+}
+
+
+fn ones_after_cap_fill(attempt: usize, buffer: &mut [u8]) -> io::Result<()> {
+    buffer.fill(u8::from(attempt >= STAGING_ATTEMPTS));
+    Ok(())
+}
+
+
+fn failing_fill(_attempt: usize, _buffer: &mut [u8]) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::Other))
+}
+
+
+fn refusing_spawn(_work: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::WouldBlock))
+}
+
+
 #[test]
-fn a_pre_created_staging_name_refuses_and_removes_the_entry() -> TestResult {
+fn a_name_taken_on_every_attempt_refuses_and_removes_the_entry() -> TestResult {
     let rig = rig()?;
     let (path, target) = put(&rig, "leaf", CONTENT)?;
-    fs::create_dir(rig.work.join(".ostyr-q-1"))?;
-    assert_eq!(word(quarantine(&rig.env, &rig.state, &target)), Some(WORD_STAGING_TAKEN));
+    fs::create_dir(rig.work.join(TAKEN_ZEROS))?;
+    let mut env = rig.env.clone();
+    env.fill = zeros_fill;
+    assert_eq!(word(quarantine(&env, &rig.state, &target)), Some(WORD_STAGING_TAKEN));
     assert!(path.exists());
     assert!(fs::read_dir(vault_of(&rig))?.next().is_none());
+    Ok(())
+}
+
+
+#[test]
+fn a_second_attempt_takes_a_fresh_name_when_the_first_is_taken() -> TestResult {
+    let rig = rig()?;
+    let (path, target) = put(&rig, "leaf", CONTENT)?;
+    fs::create_dir(rig.work.join(TAKEN_ZEROS))?;
+    let mut env = rig.env.clone();
+    env.fill = ones_after_one_fill;
+    assert!(quarantine(&env, &rig.state, &target).is_ok());
+    assert!(!path.exists());
+    assert!(rig.work.join(TAKEN_ZEROS).is_dir());
+    assert!(!rig.work.join(TAKEN_ONES).exists());
+    Ok(())
+}
+
+
+#[test]
+fn the_attempts_stop_at_the_cap() -> TestResult {
+    let rig = rig()?;
+    let (path, target) = put(&rig, "leaf", CONTENT)?;
+    fs::create_dir(rig.work.join(TAKEN_ZEROS))?;
+    let mut env = rig.env.clone();
+    env.fill = ones_after_cap_fill;
+    assert_eq!(word(quarantine(&env, &rig.state, &target)), Some(WORD_STAGING_TAKEN));
+    assert!(path.exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_failing_random_source_is_a_named_refusal_with_the_original_in_place() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let (path, target) = put(&rig, "leaf", CONTENT)?;
+    let mut env = rig.env.clone();
+    env.fill = failing_fill;
+    assert_eq!(word(quarantine(&env, &rig.state, &target)), Some(WORD_STAGING_TAKEN));
+    assert!(path.exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_thousand_pre_created_staging_names_do_not_stop_a_quarantine() -> TestResult {
+    let rig = rig()?;
+    let (path, target) = put(&rig, "leaf", CONTENT)?;
+    (0..MANY_NAMES).try_for_each(|number| fs::create_dir(rig.work.join(format!("{STAGING_PREFIX}{number}"))))?;
+    assert!(quarantine(&rig.env, &rig.state, &target).is_ok());
+    assert!(!path.exists());
+    assert_eq!(staging_leftovers(&rig)?.len(), MANY_NAMES);
+    Ok(())
+}
+
+
+#[test]
+fn the_staging_name_is_the_entry_and_sixteen_lowercase_hex_digits() -> TestResult {
+    assert_eq!(staging_name(FIVE, &[SUFFIX_HIGH, SUFFIX_LOW]), ".ostyr-q-5-ab01");
+    let mut first = [u8::default(); STAGING_RANDOM_BYTES];
+    let mut second = [u8::default(); STAGING_RANDOM_BYTES];
+    fill_random(0, &mut first)?;
+    fill_random(0, &mut second)?;
+    assert_ne!(first, second);
+    assert_eq!(staging_name(1, &first).len(), STAGING_PREFIX.len() + TWO + STAGING_RANDOM_BYTES * TWO);
+    Ok(())
+}
+
+
+#[test]
+fn the_count_work_runs_on_a_named_thread() -> TestResult {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    spawn_named(Box::new(move || {
+        sender
+            .send(std::thread::current().name().map(str::to_owned))
+            .unwrap_or_else(|error| tracing::error!(%error, "receiver gone"));
+    }))?;
+    let name = receiver.recv_timeout(std::time::Duration::from_secs(HANG_SECONDS))?;
+    assert_eq!(name.as_deref(), Some(COUNT_THREAD_NAME));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_count_thread_that_cannot_start_frees_the_slot_and_audits_unavailable() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let (audit, running, log_path) = logged(&rig)?;
+    let mut env = rig.env.clone();
+    env.spawn = refusing_spawn;
+    env.running_audit = running;
+    let (path, target) = put(&rig, "leaf", CONTENT)?;
+    settle_quarantine(&env, &rig.state, "t1", &*audit, SEQUENCE, target).await;
+    assert!(!path.exists());
+    let text = fs::read_to_string(&log_path)?;
+    assert!(text.contains("quarantined") && text.contains("started"));
+    assert!(text.contains("command.quarantine.running") && text.contains("unavailable") && text.contains("WouldBlock"));
+    assert!(claim_slot(&env.count_slot).is_some());
+    let record = unavailable_record("t1", SEQUENCE, 1, io::ErrorKind::WouldBlock);
+    assert_eq!(record.parameters.get("count").map(String::as_str), Some("unavailable"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_failing_audit_of_the_unavailable_record_is_logged_not_fatal() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let (audit, _running, _log_path) = logged(&rig)?;
+    let mut env = rig.env.clone();
+    env.spawn = refusing_spawn;
+    env.running_audit = Arc::new(Box::new(|_| Err(core_audit::error::AuditError::LogPoisoned)));
+    let (_path, target) = put(&rig, "leaf", CONTENT)?;
+    settle_quarantine(&env, &rig.state, "t1", &*audit, SEQUENCE, target).await;
+    assert!(claim_slot(&env.count_slot).is_some());
     Ok(())
 }
 
