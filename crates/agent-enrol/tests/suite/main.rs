@@ -8,6 +8,7 @@ mod code;
 mod csr;
 mod error;
 mod issuer;
+mod serve;
 mod service_settings;
 mod settings;
 mod store;

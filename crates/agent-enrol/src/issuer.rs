@@ -73,3 +73,11 @@ pub fn load_issuer(certificate_file: &Path, key_file: &Path) -> Result<DeviceIss
         Err(EnrolError::IssuerCertificate)
     }
 }
+
+
+/// The platform CA text handed to the device: exactly one PEM certificate, the very bytes that were checked.
+pub fn load_platform_ca(path: &Path) -> Result<String, EnrolError> {
+    let bytes = read_bytes_capped(path, MAX_CA_BYTES).map_err(EnrolError::PlatformCaFile)?;
+    single_certificate(&bytes).map_err(|_refused| EnrolError::PlatformCa)?;
+    String::from_utf8(bytes).map_err(|_refused| EnrolError::PlatformCa)
+}

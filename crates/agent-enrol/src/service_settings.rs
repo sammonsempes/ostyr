@@ -18,11 +18,12 @@ pub const AUDIT_TENANT: &str = "default";
 pub const RELOAD_REQUEST: &str = "agent-enrol-reload";
 
 
-/// `pg_settings`, `device_ca_file` and `device_ca_key_file` are absolute paths read at start only; the two numbers reload live.
+/// `pg_settings`, `ca_file` (the platform CA handed to the device), `device_ca_file` and `device_ca_key_file` are absolute paths read at start only; the two numbers reload live.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
     pub pg_settings: PathBuf,
+    pub ca_file: PathBuf,
     pub device_ca_file: PathBuf,
     pub device_ca_key_file: PathBuf,
     pub validity_days: u32,
@@ -32,11 +33,16 @@ pub struct ServiceSettings {
 
 /// Paths clean and distinct, validity 1 to 825 days, claim hold 10 to 300 seconds.
 pub fn validate_service_settings(settings: &ServiceSettings, file: &str) -> Result<(), ConfigError> {
-    let paths = [&settings.pg_settings, &settings.device_ca_file, &settings.device_ca_key_file];
+    let paths = [
+        &settings.pg_settings,
+        &settings.ca_file,
+        &settings.device_ca_file,
+        &settings.device_ca_key_file,
+    ];
     if !paths.into_iter().all(|path| is_clean_path(path)) {
         Err(refused(
             file,
-            "pg_settings, device_ca_file and device_ca_key_file must be clean absolute paths",
+            "pg_settings, ca_file, device_ca_file and device_ca_key_file must be clean absolute paths",
         ))
     } else if !(1..=MAX_VALIDITY_DAYS).contains(&settings.validity_days) {
         Err(refused(file, "validity_days must be 1 to 825"))
@@ -71,6 +77,7 @@ pub fn load_service_settings(path: &Path) -> Result<ServiceSettings, ConfigError
 pub fn service_state(settings: &ServiceSettings) -> ConfigState {
     [
         ("pg_settings", settings.pg_settings.display().to_string()),
+        ("ca_file", settings.ca_file.display().to_string()),
         ("device_ca_file", settings.device_ca_file.display().to_string()),
         ("device_ca_key_file", settings.device_ca_key_file.display().to_string()),
         ("validity_days", settings.validity_days.to_string()),
@@ -89,6 +96,7 @@ pub fn service_loader(path: PathBuf, baseline: ServiceSettings) -> Box<LoaderFn<
         if seeded.swap(true, Ordering::SeqCst) {
             let current = load_service_settings(&path)?;
             if current.pg_settings == baseline.pg_settings
+                && current.ca_file == baseline.ca_file
                 && current.device_ca_file == baseline.device_ca_file
                 && current.device_ca_key_file == baseline.device_ca_key_file
             {
@@ -96,7 +104,7 @@ pub fn service_loader(path: PathBuf, baseline: ServiceSettings) -> Box<LoaderFn<
             } else {
                 Err(refused(
                     "settings",
-                    "pg_settings, device_ca_file and device_ca_key_file are read at start only, restart the service to change them",
+                    "pg_settings, ca_file, device_ca_file and device_ca_key_file are read at start only, restart the service to change them",
                 ))
             }
         } else {

@@ -162,6 +162,7 @@ dependencies = [
 name = "agent-enrol"
 version = "0.0.0"
 dependencies = [
+ "axum",
  "core-api",
  "core-audit",
  "core-config",
@@ -173,6 +174,7 @@ dependencies = [
  "rustls-pki-types",
  "secrecy",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "siem-ingest",
  "tempfile",

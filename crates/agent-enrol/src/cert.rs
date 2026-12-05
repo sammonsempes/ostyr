@@ -21,6 +21,7 @@ const IDENTITY_URI_PREFIX: &str = "urn:ostyr:agent:";
 pub struct IssuedCertificate {
     pub pem: String,
     pub serial: String,
+    pub serial_bytes: [u8; SERIAL_BYTES],
     pub agent_id: String,
 }
 
@@ -80,6 +81,7 @@ pub fn issue_certificate(
     Ok(IssuedCertificate {
         pem: certificate.pem(),
         serial: HEXLOWER.encode(serial.as_slice()),
+        serial_bytes: serial,
         agent_id,
     })
 }

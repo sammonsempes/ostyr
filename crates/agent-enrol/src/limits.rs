@@ -101,3 +101,7 @@ pub const ENROL_DB_PERMITS: usize = 8;
 
 /// Largest private key file read for the signing authority.
 pub const MAX_KEY_BYTES: u64 = 16_384;
+
+
+/// The enrolment request body, read before any parse (core-api's own cap is the same).
+pub const MAX_BODY_BYTES: usize = 16_384;
