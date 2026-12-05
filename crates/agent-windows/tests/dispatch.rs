@@ -153,6 +153,7 @@ fn logged(settings: Option<&str>) -> Result<Logged, Box<dyn std::error::Error>> 
             audit: Arc::new(genesis_log(writer)),
             context: context(),
             isolation: isolation_env(root.path())?,
+            restart: Arc::new(tokio::sync::Notify::new()),
         },
         log_path,
         _root: root,
@@ -382,6 +383,7 @@ async fn a_settled_order_is_audited_once_and_a_failing_audit_is_logged_not_fatal
         audit: Arc::new(genesis_log(File::open("/dev/null")?)),
         context: context(),
         isolation: isolation_env(&made.env.state_dir)?,
+        restart: Arc::new(tokio::sync::Notify::new()),
     };
     settle_order(
         &broken,

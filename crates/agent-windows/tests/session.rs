@@ -18,11 +18,11 @@ use agent_channel::spool_dirs::{accept_any_entries, SpoolDirs};
 use agent_channel::types::{ExecuteFn, PauseFuture};
 use agent_windows::error::RunError;
 use agent_windows::model::{RunEnd, RunRequest};
-use agent_windows::serve::{start, start_site, ServeError, Stop};
+use agent_windows::serve::{start, start_site, start_with_isolation, ServeError, Stop, NO_HOOKS};
 use agent_windows::session::{
     boxed_cycles, note_failure, race, run_cycles, settle_run, sleep_pause, then_stop, Ended, SessionConfig, MAX_FAILURE_CHARS,
 };
-use agent_windows::types::InterruptWait;
+use agent_windows::types::{InterruptWait, IsolateFn, IsolationStatusFn};
 use serde_json::json;
 use session::{idle_session, never_pause, MANY_CYCLES};
 use session_support::Boxed;
@@ -32,6 +32,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use sys_windows::isolation_types::{IsolationError, IsolationPlan, IsolationStatus, Verdict};
 use tempfile::tempdir;
 use types::TestResult;
 
@@ -141,12 +142,12 @@ fn queue_orders(executors: &Executors<'_>) -> Result<(), Box<dyn std::error::Err
         executors.reboot.is_some(),
         executors.stop.is_some(),
         executors.quarantine.is_some(),
-        executors.restart.is_some(),
     ];
     if others.iter().any(|present| *present) {
-        Err("an executor other than ping, collect_status and isolate is wired")?;
+        Err("an executor other than ping, collect_status, isolate and restart is wired")?;
     }
     executors.isolate.ok_or("no isolate executor")?;
+    executors.restart.ok_or("no restart notify")?;
     sent(executors.ping.ok_or("no ping executor")?, 1)?;
     sent(executors.collect_status.ok_or("no status executor")?, SECOND_ORDER)?;
     sent(executors.ping.ok_or("no ping executor")?, THIRD_ORDER)
@@ -316,4 +317,83 @@ fn a_rounds_worker_that_ends_first_stops_the_session() -> TestResult {
 
 fn parked_zero(_seconds: u64) -> Duration {
     Duration::ZERO
+}
+
+
+fn applied_fake(_plan: &IsolationPlan) -> Result<(), IsolationError> {
+    Ok(())
+}
+
+
+fn active_fake(_plan: &IsolationPlan) -> Result<IsolationStatus, IsolationError> {
+    Ok(IsolationStatus {
+        verdict: Verdict::Isolated,
+        findings: Vec::new(),
+    })
+}
+
+
+fn isolate_envelope() -> serde_json::Value {
+    json!({
+        "key_id": "k", "key_class": "routine", "agent_id": "pc01", "tenant": "lab",
+        "issued_at": ISSUED_AT, "expires_at": EXPIRES_AT, "sequence": 1, "nonce": vec![ZERO_BYTE; NONCE_BYTES], "action": "Isolate",
+    })
+}
+
+
+fn queue_isolate(executors: &Executors<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    let isolate = executors.isolate.ok_or("no isolate executor")?;
+    isolate(serde_json::from_value(isolate_envelope())?).map_err(|refused: ExecuteRefusal| refused.to_string())?;
+    Ok(())
+}
+
+
+fn isolate_then_wait_for_restart<'a>(
+    _agent: &'a AgentFile,
+    _dirs: &'a SpoolDirs,
+    executors: &'a Executors<'a>,
+    _config: &'a SessionConfig,
+) -> Boxed<'a> {
+    Box::pin(async move {
+        match (queue_isolate(executors), executors.restart) {
+            (Ok(()), Some(restart)) => {
+                restart.notified().await;
+                SESSION_CYCLES
+            }
+            _ => 0,
+        }
+    })
+}
+
+
+fn run_isolation(made: &Site, config: SessionConfig, calls: (IsolateFn, IsolationStatusFn)) -> TestResult {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+    fs::write(made.state.join("command.state"), "")?;
+    let agent_path = made.state.join("agent.yaml");
+    fs::write(&agent_path, fs::read_to_string(&agent_path)?.replace("127.0.0.1:8443", "192.0.2.1:8443"))?;
+    let guarded = async {
+        tokio::time::timeout(
+            Duration::from_secs(HANG_GUARD_SECONDS),
+            start_with_isolation(
+                &made.state,
+                &made.spool,
+                MANY_ROUNDS,
+                (empty_output, parked, accept_any_entries),
+                (Box::pin(pending()), &NO_HOOKS, None, config),
+                calls,
+            ),
+        )
+        .await
+    };
+    let result = runtime.block_on(guarded).map_err(|_| "hang guard: the redial was never asked")?;
+    assert!(matches!(result, Err(ServeError::RoundCap)), "{result:?}");
+    Ok(())
+}
+
+
+#[test]
+fn start_with_wires_the_given_isolate_calls_and_the_restart_notify_to_the_session() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    run_isolation(&made, config_with(isolate_then_wait_for_restart), (applied_fake, active_fake))
 }
