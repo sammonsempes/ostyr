@@ -61,7 +61,7 @@ absent() {
 }
 
 compose() {
-    remote "cd compose && sudo docker compose $*"
+    remote "cd compose && sudo docker compose --profile passkey $*"
 }
 
 wait_ready() {
@@ -73,7 +73,7 @@ copy_into_vm() {
 }
 
 remote_bare "sudo mkdir -p $VM_WORK_DIR && sudo chown root:root $VM_WORK_DIR && sudo chmod 0755 $VM_WORK_DIR"
-remote "if [ -d compose ]; then cd compose && sudo docker compose down -v; fi"
+remote "if [ -d compose ]; then cd compose && sudo docker compose --profile '*' down -v; fi"
 remote "sudo rm -rf compose image && sudo mkdir -p compose image"
 copy_into_vm "$COMPOSE_DIR" compose --exclude=secrets
 remote "sudo chown -R root:root compose && sudo chmod -R go-w compose"
@@ -157,7 +157,7 @@ expect "the API answers /health over TLS" wait_ready
 compose "ps"
 
 remote "cd compose && sudo install -d -m 0700 -o 65532 -g 65532 secrets/admin-work"
-lab_users_output="$(remote "cd compose && sudo docker compose run --rm -T --no-deps -v \$PWD/tests/zitadel-users.sh:/etc/ostyr-zitadel-init/users.sh:ro zitadeladmin /bin/sh /etc/ostyr-zitadel-init/users.sh </dev/null" | tail -n 1)"
+lab_users_output="$(remote "cd compose && sudo docker compose --profile passkey run --rm -T --no-deps -v \$PWD/tests/zitadel-users.sh:/etc/ostyr-zitadel-init/users.sh:ro zitadeladmin /bin/sh /etc/ostyr-zitadel-init/users.sh </dev/null" | tail -n 1)"
 expect "the machine key created $LAB_USER_COUNT test users (one per role, plus a second analyst for the web sign-in), each with a password and a verified TOTP" test "$lab_users_output" = "lab users created: $LAB_USER_COUNT"
 expect "the test users file is private to root's one-shot owner and holds one line per user" test "$(remote "sudo stat -c '%a %u' compose/secrets/admin-work/lab-users")/$(remote "sudo awk 'END { print NR }' compose/secrets/admin-work/lab-users")" = "600 65532/$LAB_USER_COUNT"
 login_lines="$(remote "cd compose && sudo bash tests/login-proof.sh secrets/ca.crt lab-analyst")"
@@ -174,7 +174,7 @@ proof_value() {
     printf '%s\n' "$pg_proofs" | sed -n "s/^$1 //p"
 }
 
-pg_proofs="$(remote_stdin "cd compose && sudo docker compose exec -T postgres bash -s" <"$TESTS_DIR/pg-proofs.sh")"
+pg_proofs="$(remote_stdin "cd compose && sudo docker compose --profile passkey exec -T postgres bash -s" <"$TESTS_DIR/pg-proofs.sh")"
 printf '%s\n' "$pg_proofs"
 expect "the service role is not a superuser" test "$(proof_value superuser)" = f
 expect "the service role cannot create roles" test "$(proof_value createrole)" = f
@@ -187,13 +187,13 @@ expect "a plain-text connection is refused by pg_hba" test "$(proof_value plain)
 expect "the service role cannot reach another database" test "$(proof_value otherdb)" = 1
 expect "the superuser cannot log in over the network" test "$(proof_value superlogin)" = 1
 
-platform_container="$(remote "cd compose && sudo docker compose ps -q platform")"
+platform_container="$(remote "cd compose && sudo docker compose --profile passkey ps -q platform")"
 expect "the platform image runs as user 65532" test "$(remote "sudo docker inspect --format '{{.Config.User}}' $platform_container")" = 65532:65532
 expect "the platform root filesystem is read-only" test "$(remote "sudo docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' $platform_container")" = true
 expect "the platform drops every capability" test "$(remote "sudo docker inspect --format '{{.HostConfig.CapDrop}}' $platform_container")" = "[ALL]"
 expect "the platform has no-new-privileges" test "$(remote "sudo docker inspect --format '{{.HostConfig.SecurityOpt}}' $platform_container")" = "[no-new-privileges:true]"
 expect "no secret value is in the platform environment" absent remote "sudo docker inspect --format '{{.Config.Env}}' $platform_container | grep -i -e password -e BEGIN"
-expect "only the API, web and relay ports are published on the host" test "$(remote "sudo ss -ltnp | grep docker-proxy | awk '{print \$4}' | sed 's/.*://' | sort -un | xargs")" = "7443 8443 9443"
+expect "only the API, web, relay and passkey enrolment ports are published on the host" test "$(remote "sudo ss -ltnp | grep docker-proxy | awk '{print \$4}' | sed 's/.*://' | sort -un | xargs")" = "7443 8443 9443 9445"
 project_listing="$(remote "find compose -mindepth 1 -maxdepth 1 ! -name secrets -printf '%f\\n' | sort | xargs")"
 host_listing="$(find "$COMPOSE_DIR" -mindepth 1 -maxdepth 1 ! -name secrets -printf '%f\n' | sort | xargs)"
 expect "the lab project directory holds only the committed files plus the generated secrets" test "$project_listing" = "$host_listing"
@@ -226,7 +226,7 @@ expect "the alert list renders through the web service (200)" test "$(printf '%s
 expect "plain HTTP on the web port is not served" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^plain_http_status //p')" != 200
 forged_body="$(remote "sudo curl --silent --cacert compose/secrets/ca.crt -H 'Forwarded: for=1.2.3.4' https://localhost:$API_PORT/health")"
 printf 'info health with a forged Forwarded header from the host: %s\n' "$forged_body"
-web_container="$(remote "cd compose && sudo docker compose ps -q web")"
+web_container="$(remote "cd compose && sudo docker compose --profile passkey ps -q web")"
 expect "the web image runs as user 65532" test "$(remote "sudo docker inspect --format '{{.Config.User}}' $web_container")" = 65532:65532
 expect "the web root filesystem is read-only" test "$(remote "sudo docker inspect --format '{{.HostConfig.ReadonlyRootfs}}' $web_container")" = true
 expect "the web service drops every capability" test "$(remote "sudo docker inspect --format '{{.HostConfig.CapDrop}}' $web_container")" = "[ALL]"
@@ -240,7 +240,7 @@ expect "a client on the compose network without the service password cannot open
 query_migrations() {
     local script
     script="PGPASSWORD=\"\$(cat /run/pgtls/service_password)\" psql \"host=postgres dbname=ostyr user=ostyr_service sslmode=verify-full sslrootcert=/run/secrets/pg_ca\" -At -c \"$1\""
-    remote_stdin "cd compose && sudo docker compose exec -T postgres bash -s" <<<"$script"
+    remote_stdin "cd compose && sudo docker compose --profile passkey exec -T postgres bash -s" <<<"$script"
 }
 
 readonly MODULE_COUNT=16
@@ -267,15 +267,15 @@ expect "the analyst has no audit.read: the remote shell list is 403" test "$(sed
 expect "the analyst has no status.write: opening an incident is 403" test "$(sed -n 's/^analyst_on_status_write //p' <<<"$module_lines")" = 403
 migrations="$(query_migrations 'select namespace || chr(32) || count(*) from public.schema_migrations group by namespace order by namespace')"
 printf 'migrations applied:\n%s\n' "$migrations"
-readonly MIGRATION_NAMESPACES=15
-expect "the 15 modules with a store (risk reads alerts) applied their migrations, each in its own namespace" test "$(grep -c -E '^[a-z_]+ [0-9]+$' <<<"$migrations")" -eq "$MIGRATION_NAMESPACES"
+readonly MIGRATION_NAMESPACES=16
+expect "the 15 modules with a store (risk reads alerts) and the passkey enrolment service applied their migrations, each in its own namespace" test "$(grep -c -E '^[a-z_]+ [0-9]+$' <<<"$migrations")" -eq "$MIGRATION_NAMESPACES"
 migrations_before="$(query_migrations 'select count(*) from public.schema_migrations')"
 compose "restart"
 expect "the API answers after a restart on the same pgdata" wait_ready
 migrations_after="$(query_migrations 'select count(*) from public.schema_migrations')"
 expect "a restart on an existing pgdata applies no migration again" test "$migrations_before" = "$migrations_after"
 
-playbooks_container="$(remote "cd compose && sudo docker compose ps -q playbooks")"
+playbooks_container="$(remote "cd compose && sudo docker compose --profile passkey ps -q playbooks")"
 inspect_playbooks() {
     remote "sudo docker inspect --format '$1' $playbooks_container"
 }
@@ -291,8 +291,8 @@ expect "the password copy is mode 400 and owned by 65533" test "$(remote "cd com
 expect "the password copy holds the service password" remote "cd compose && sudo cmp secrets/playbooks_pg_password secrets/pg_service_password"
 alert_sql="INSERT INTO alerts (tenant, id, rule_id, rule_title, severity, event_time, created, host_name, event_ids, summary, summary_truncated, summary_original_bytes) VALUES ('default', encode(sha256('t843'::bytea), 'hex'), 'lab-rule', 'Lab alert', 'high', '2026-11-24T00:00:00Z', 1, 'ws-0042', '[]'::jsonb, '{\\\"process\\\":{\\\"name\\\":\\\"whoami\\\"}}', false, 29)"
 printf 'info alert stored: %s\n' "$(query_migrations "$alert_sql")"
-expect "the playbooks service logs a round that read and simulated the alert" remote "cd compose && for attempt in \$(seq 1 $READY_ATTEMPTS); do sudo docker compose logs playbooks 2>&1 | grep -q 'playbooks round: 1 read, 1 simulated, 1 matches' && exit 0; sleep 2; done; exit 1"
-remote "cd compose && sudo docker compose logs playbooks 2>&1 | tail -n 20"
+expect "the playbooks service logs a round that read and simulated the alert" remote "cd compose && for attempt in \$(seq 1 $READY_ATTEMPTS); do sudo docker compose --profile passkey logs playbooks 2>&1 | grep -q 'playbooks round: 1 read, 1 simulated, 1 matches' && exit 0; sleep 2; done; exit 1"
+remote "cd compose && sudo docker compose --profile passkey logs playbooks 2>&1 | tail -n 20"
 expect "the round deleted the alert from the feed" test "$(query_migrations "select count(*) from playbook_outbox")" = 0
 expect "the playbooks service is still running after the round" test "$(inspect_playbooks '{{.State.Running}} {{.RestartCount}}')" = "true 0"
 
@@ -304,7 +304,7 @@ nats_box() {
 }
 
 service_container() {
-    remote "cd compose && sudo docker compose ps -q $1"
+    remote "cd compose && sudo docker compose --profile passkey ps -q $1"
 }
 
 inspect_service() {
@@ -347,17 +347,17 @@ expect "init.sh refuses a nats.conf that is not its own rendering (one line only
     && sudo sh -c 'echo x >natsplant/secrets/nats.conf' && sudo chmod 0600 natsplant/secrets/nats.conf && cd natsplant && ! sudo ./init.sh lab.example 2>&1 | grep -q 'secrets ready' \
     && sudo ./init.sh lab.example 2>&1 | grep -q 'nats.conf is not the file init.sh renders'"
 remote "sudo rm -rf natsplant"
-expect "the gateway logs that it serves" remote "cd compose && for attempt in \$(seq 1 $LOG_ATTEMPTS); do sudo docker compose logs gateway 2>&1 | grep -q 'serving' && exit 0; sleep 2; done; exit 1"
-expect "the relay logs no start error" absent remote "cd compose && sudo docker compose logs relay 2>&1 | grep -e ERROR -e WARN"
+expect "the gateway logs that it serves" remote "cd compose && for attempt in \$(seq 1 $LOG_ATTEMPTS); do sudo docker compose --profile passkey logs gateway 2>&1 | grep -q 'serving' && exit 0; sleep 2; done; exit 1"
+expect "the relay logs no start error" absent remote "cd compose && sudo docker compose --profile passkey logs relay 2>&1 | grep -e ERROR -e WARN"
 
-expect "natsinit finished and exited 0 with no manual NATS command" remote "cd compose && sudo docker compose ps -a --format '{{.Service}} {{.State}} {{.ExitCode}}' | grep -qx 'natsinit exited 0'"
-expect "natsinit logged that the streams and durables are ready" remote "cd compose && sudo docker compose logs natsinit 2>&1 | grep -q 'natsinit: streams and durables ready'"
+expect "natsinit finished and exited 0 with no manual NATS command" remote "cd compose && sudo docker compose --profile passkey ps -a --format '{{.Service}} {{.State}} {{.ExitCode}}' | grep -qx 'natsinit exited 0'"
+expect "natsinit logged that the streams and durables are ready" remote "cd compose && sudo docker compose --profile passkey logs natsinit 2>&1 | grep -q 'natsinit: streams and durables ready'"
 expect "the events stream exists in the events account" nats_box admin nats_admin_password stream info events
 expect "the dead stream exists" nats_box admin nats_admin_password stream info dead
 for durable in siem-ingest metrics-ingest detection; do
     expect "the durable $durable exists on the events stream" nats_box admin nats_admin_password consumer info events "$durable"
 done
-expect "natsinit is not given the admin password in its container configuration or process list" test "$(remote "cd compose && sudo docker inspect \$(sudo docker compose ps -a -q natsinit) | grep -c -F \$(sudo cat secrets/nats_admin_password)")" = 0
+expect "natsinit is not given the admin password in its container configuration or process list" test "$(remote "cd compose && sudo docker inspect \$(sudo docker compose --profile passkey ps -a -q natsinit) | grep -c -F \$(sudo cat secrets/nats_admin_password)")" = 0
 expect "natsinit mounts the password copy owned by 65525, mode 400, equal to the admin password" test "$(remote "cd compose && sudo stat -c '%a %u:%g' secrets/nats_init_password && sudo cmp secrets/nats_init_password secrets/nats_admin_password && echo same" | xargs)" = "400 65525:65525 same"
 natsinit_state() {
     nats_box admin nats_admin_password stream info events --json | grep -v -e last_ts -e first_ts -e '"time"' -e '"ts"' | sha256sum
@@ -365,25 +365,25 @@ natsinit_state() {
     nats_box admin nats_admin_password consumer info events siem-ingest --json | grep -e '"created"' -e ack_wait
 }
 natsinit_before="$(natsinit_state)"
-natsinit_rerun="$(remote "cd compose && sudo docker compose run --rm natsinit 2>&1; echo exit=\$?")"
+natsinit_rerun="$(remote "cd compose && sudo docker compose --profile passkey run --rm natsinit 2>&1; echo exit=\$?")"
 printf '%s\n' "$natsinit_rerun"
 expect "a rerun of natsinit exits 0 and creates nothing" test "$(grep -c -e 'created' <<<"$natsinit_rerun")" = 0 -a "$(grep -c 'exit=0' <<<"$natsinit_rerun")" = 1
 expect "a rerun of natsinit leaves both streams and a durable unchanged" test "$(natsinit_state)" = "$natsinit_before"
-container_fingerprint="sudo docker compose ps -a -q | xargs sudo docker inspect --format '{{.Name}} {{.Id}} {{if or (eq .Name \"/ostyr-natsinit-1\") (eq .Name \"/ostyr-chschema-1\") (eq .Name \"/ostyr-zitadelschema-1\") (eq .Name \"/ostyr-zitadelsetup-1\") (eq .Name \"/ostyr-zitadelinit-1\")}}-{{else}}{{.State.StartedAt}}{{end}}' | sort | sha256sum"
-expect "a second docker compose up -d recreates and restarts no container (the one-shots only run again)" test "$(remote "cd compose && $container_fingerprint")" \
-    = "$(remote "cd compose && sudo docker compose up -d >/dev/null 2>&1; $container_fingerprint")"
+container_fingerprint="sudo docker compose --profile passkey ps -a -q | xargs sudo docker inspect --format '{{.Name}} {{.Id}} {{if or (eq .Name \"/ostyr-natsinit-1\") (eq .Name \"/ostyr-chschema-1\") (eq .Name \"/ostyr-zitadelschema-1\") (eq .Name \"/ostyr-zitadelsetup-1\") (eq .Name \"/ostyr-zitadelinit-1\")}}-{{else}}{{.State.StartedAt}}{{end}}' | sort | sha256sum"
+expect "a second docker compose --profile passkey up -d recreates and restarts no container (the one-shots only run again)" test "$(remote "cd compose && $container_fingerprint")" \
+    = "$(remote "cd compose && sudo docker compose --profile passkey up -d >/dev/null 2>&1; $container_fingerprint")"
 nats_box admin nats_admin_password stream edit events --max-bytes=2000000 --force >/dev/null
-natsinit_refused="$(remote "cd compose && sudo docker compose run --rm natsinit 2>&1; echo exit=\$?")"
+natsinit_refused="$(remote "cd compose && sudo docker compose --profile passkey run --rm natsinit 2>&1; echo exit=\$?")"
 printf '%s\n' "$natsinit_refused"
 expect "a stream with one different field is refused by name with the field named and a non-zero exit" test "$(grep -c -e 'stream events differs from the expected configuration on: max_bytes' <<<"$natsinit_refused")" = 1 -a "$(grep -c 'exit=1' <<<"$natsinit_refused")" = 1
 expect "the refused stream was neither edited back nor deleted" test "$(nats_box admin nats_admin_password stream info events --json | sed -n 's/.*"max_bytes": *\([0-9]*\).*/\1/p' | head -n 1)" = 2000000
 nats_box admin nats_admin_password stream edit events --max-bytes=1073741824 --force >/dev/null
 nats_box admin nats_admin_password consumer edit events siem-ingest --wait 31s --force >/dev/null
-natsinit_durable_refused="$(remote "cd compose && sudo docker compose run --rm natsinit 2>&1; echo exit=\$?")"
+natsinit_durable_refused="$(remote "cd compose && sudo docker compose --profile passkey run --rm natsinit 2>&1; echo exit=\$?")"
 printf '%s\n' "$natsinit_durable_refused"
 expect "a durable with a different ack_wait is refused by name with the field named" test "$(grep -c -e 'durable siem-ingest differs from the expected configuration on: ack_wait' <<<"$natsinit_durable_refused")" = 1 -a "$(grep -c 'exit=1' <<<"$natsinit_durable_refused")" = 1
 nats_box admin nats_admin_password consumer edit events siem-ingest --wait 30s --force >/dev/null
-expect "natsinit passes again once the fields are restored" remote "cd compose && sudo docker compose run --rm natsinit 2>&1 | grep -q 'natsinit: streams and durables ready'"
+expect "natsinit passes again once the fields are restored" remote "cd compose && sudo docker compose --profile passkey run --rm natsinit 2>&1 | grep -q 'natsinit: streams and durables ready'"
 expect "the gateway user cannot publish outside events.*" test "$(nats_box gateway nats_gateway_password pub other.subject x 2>&1 | grep -c -i 'permissions violation')" -ge 1
 expect "the gateway user cannot call the JetStream API" test "$(nats_box gateway nats_gateway_password pub "'\$JS.API.STREAM.LIST'" x 2>&1 | grep -c -i 'permissions violation')" -ge 1
 expect "the gateway user cannot publish on a nested events subject" test "$(nats_box gateway nats_gateway_password pub events.a.b x 2>&1 | grep -c -i 'permissions violation')" -ge 1
@@ -404,9 +404,9 @@ printf '%s\n' "$stream_view"
 expect "nats stream view shows the batch on events.default" grep -q 't853 batch through the relay' <<<"$stream_view"
 stream_messages="$(nats_box admin nats_admin_password stream info events --json | sed -n 's/.*"messages": *\([0-9]*\).*/\1/p' | head -n 1)"
 expect "the events stream holds exactly the two events of the batch (a log line and a host metrics line)" test "$stream_messages" = 2
-expect "the gateway logged both refused clients (none, other CA) as failed handshakes" remote "cd compose && for attempt in \$(seq 1 $LOG_ATTEMPTS); do [ \$(sudo docker compose logs gateway 2>&1 | grep -c 'TLS handshake failed') -ge 2 ] && exit 0; sleep 2; done; exit 1"
-expect "the gateway published exactly two batches" test "$(remote "cd compose && sudo docker compose logs gateway 2>&1 | grep -c 'a batch was published'")" = 2
-remote "cd compose && sudo docker compose logs gateway 2>&1 | tail -n 20"
+expect "the gateway logged both refused clients (none, other CA) as failed handshakes" remote "cd compose && for attempt in \$(seq 1 $LOG_ATTEMPTS); do [ \$(sudo docker compose --profile passkey logs gateway 2>&1 | grep -c 'TLS handshake failed') -ge 2 ] && exit 0; sleep 2; done; exit 1"
+expect "the gateway published exactly two batches" test "$(remote "cd compose && sudo docker compose --profile passkey logs gateway 2>&1 | grep -c 'a batch was published'")" = 2
+remote "cd compose && sudo docker compose --profile passkey logs gateway 2>&1 | tail -n 20"
 expect "no event reached the stream from the clients that were refused" test "$(nats_box admin nats_admin_password stream info events --json | sed -n 's/.*"messages": *\([0-9]*\).*/\1/p' | head -n 1)" = 2
 expect "a container on ostyr_default cannot reach the gateway relay port at all (curl fails)" test "$(remote "sudo docker run --rm --network ostyr_default $NATS_BOX_IMAGE curl -sk --max-time 8 -o /dev/null https://172.29.64.11:7443/; echo \$?")" -ne 0
 isolation_proofs="$(remote_stdin "cd compose && sudo bash -s -- $NATS_BOX_IMAGE" <"$TESTS_DIR/relay-isolation-proof.sh")"
@@ -549,11 +549,11 @@ expect "no s_server proof process is left listening on 9555 to 9557" absent remo
 expect "the live nats.conf equals the committed golden file once the passwords are replaced by markers" remote "cd compose && sudo cat secrets/nats.conf | sudo env ADMIN_PASSWORD=\$(sudo cat secrets/nats_admin_password) GATEWAY_PASSWORD=\$(sudo cat secrets/nats_gateway_password) SIEM_PASSWORD=\$(sudo cat secrets/nats_siem_password) METRICS_PASSWORD=\$(sudo cat secrets/nats_metrics_password) DETECTION_PASSWORD=\$(sudo cat secrets/nats_detection_password) tests/mark-nats-passwords.sh | diff - tests/expected-nats.conf"
 expect "init.sh refuses a nats.conf with an added line, by name, and changes nothing" remote "sudo rm -rf $VM_WORK_DIR/init-copy && sudo mkdir -p $VM_WORK_DIR/init-copy && sudo cp -a compose/. $VM_WORK_DIR/init-copy/ && cd $VM_WORK_DIR/init-copy && printf 'authorization { token: x }\\n' | sudo tee -a secrets/nats.conf >/dev/null && before=\$(sudo sha256sum secrets/nats.conf) && sudo ./init.sh lab.example 2>&1 | tee /dev/stderr | grep -q 'nats.conf is not the file init.sh renders' && test \"\$before\" = \"\$(sudo sha256sum secrets/nats.conf)\"; status=\$?; sudo rm -rf $VM_WORK_DIR/init-copy; exit \$status"
 expect "init.sh warns by name about a gateway certificate with an extra name or a newline name, and changes no file" remote "sudo rm -rf $VM_WORK_DIR/init-copy && sudo mkdir -p $VM_WORK_DIR/init-copy && sudo cp -a compose/. $VM_WORK_DIR/init-copy/ && sudo compose/tests/gateway-san-proof.sh $VM_WORK_DIR/init-copy | tee /dev/stderr | grep -c '^ok' | grep -qx 2; status=\$?; sudo rm -rf $VM_WORK_DIR/init-copy; exit \$status"
-expect "chschema finished and exited 0" remote "cd compose && for attempt in \$(seq 1 $LOG_ATTEMPTS); do sudo docker compose ps -a --format '{{.Service}} {{.State}} {{.ExitCode}}' | grep -qx 'chschema exited 0' && exit 0; sleep 2; done; exit 1"
-expect "chschema logged its statement count" remote "cd compose && sudo docker compose logs chschema 2>&1 | grep -q 'schema applied: 9 statements'"
-expect "chschema runs again with no error (idempotent)" remote "cd compose && sudo docker compose run --rm chschema 2>&1 | grep -q 'schema applied: 9 statements'"
-expect "clickhouse is healthy" remote "cd compose && sudo docker compose ps clickhouse --format '{{.Health}}' | grep -qx healthy"
-expect "clickhouse publishes no port" absent remote "cd compose && sudo docker compose port clickhouse 8443 | grep -q ."
+expect "chschema finished and exited 0" remote "cd compose && for attempt in \$(seq 1 $LOG_ATTEMPTS); do sudo docker compose --profile passkey ps -a --format '{{.Service}} {{.State}} {{.ExitCode}}' | grep -qx 'chschema exited 0' && exit 0; sleep 2; done; exit 1"
+expect "chschema logged its statement count" remote "cd compose && sudo docker compose --profile passkey logs chschema 2>&1 | grep -q 'schema applied: 9 statements'"
+expect "chschema runs again with no error (idempotent)" remote "cd compose && sudo docker compose --profile passkey run --rm chschema 2>&1 | grep -q 'schema applied: 9 statements'"
+expect "clickhouse is healthy" remote "cd compose && sudo docker compose --profile passkey ps clickhouse --format '{{.Health}}' | grep -qx healthy"
+expect "clickhouse publishes no port" absent remote "cd compose && sudo docker compose --profile passkey port clickhouse 8443 | grep -q ."
 expect "clickhouse key and users file belong to uid 101 and are mode 600" test "$(remote "cd compose && sudo stat -c '%u %a' secrets/clickhouse_server.key secrets/clickhouse_users | sort -u")" = "101 600"
 expect "the ClickHouse certificate names only DNS:clickhouse" test "$(remote "cd compose && sudo openssl x509 -in secrets/clickhouse_server.crt -noout -ext subjectAltName | grep -c 'DNS:clickhouse$'")" = 1
 expect "the ClickHouse certificate verifies against the compose CA" remote "cd compose && sudo openssl verify -CAfile secrets/ca.crt secrets/clickhouse_server.crt"
@@ -596,7 +596,7 @@ zitadel_value() {
 }
 expect "zitadel is healthy and zitadelinit exited 0" test "$(zitadel_value zitadel_health)/$(zitadel_value zitadelinit_exit)" = "healthy/0"
 expect "the second zitadelinit run exits 0 and finishes by the same line" test "$(zitadel_value rerun_exit)/$(zitadel_value rerun_last_line)" = "0/zitadel provisioning finished:"
-expect "docker compose port zitadel prints no host port and no zitadel container publishes one" test "$(zitadel_value zitadel_port_output)/$(zitadel_value zitadel_published)" = "[:0]/[0]"
+expect "docker compose --profile passkey port zitadel prints no host port and no zitadel container publishes one" test "$(zitadel_value zitadel_port_output)/$(zitadel_value zitadel_published)" = "[:0]/[0]"
 expect "the probe works from the members (platform by name, zitadelinit by address)" test "$(zitadel_value control_platform_by_name)/$(zitadel_value control_zitadelinit_by_ip)" = "0/0"
 for service in web gateway relay siem metrics metricalerts detection playbooks natsinit chschema nats clickhouse; do
     expect "$service cannot resolve or reach zitadel (6 and 28)" test "$(zitadel_value reach_name_$service)/$(zitadel_value reach_ip_$service)" = "6/28"
@@ -644,6 +644,26 @@ expect "ORG_OWNER granted by hand, ORG_OWNER only, a renamed user, a second ORG_
 expect "after restoring the state a rerun exits 0 and changes nothing" test "$(enrol_value attack_restored_rerun_exit)/$(enrol_value attack_restored_idempotent)" = "0/yes"
 expect "an extra token, an extra key and a deleted token file each give a new token with the others removed, and a deleted user is recreated with a readable tenant human" test "$(enrol_value attack_extra_pat_exit)$(enrol_value attack_extra_pat_rotated)$(enrol_value attack_extra_pat_removed_line)/$(enrol_value attack_extra_key_exit)$(enrol_value attack_extra_key_removed_line)/$(enrol_value attack_token_file_removed_exit)$(enrol_value attack_token_file_removed_rotated)/$(enrol_value attack_user_deleted_exit)$(enrol_value attack_user_deleted_recreated)/$(enrol_value after_recreate_enrol_get_tenant_human)" = "0yes1/01/0yes/0yes/200 1"
 
+remote "python3 -I -c 'import cryptography' 2>/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-cryptography" >/dev/null
+expect "a zitadelinit run repairs the enrolment user the earlier proofs polluted (extra key and token removed) and exits 0" remote "cd compose && sudo docker compose --profile passkey run --rm -T zitadelinit </dev/null 2>&1 | grep -q '^zitadel provisioning finished'"
+passkey_proofs="$(remote "cd compose && sudo bash tests/passkey-proof.sh lab.example")"
+printf '%s\n' "$passkey_proofs"
+passkey_value() {
+    printf '%s\n' "$passkey_proofs" | sed -n "s/^$1 //p"
+}
+expect "passkeyenrol runs, its link names the public origin on 9445, and a page, its script and a wrong code answer 200, 200, 400" test "$(passkey_value service_state)/$(passkey_value link_shape)/$(passkey_value page_status)/$(passkey_value script_status)/$(passkey_value bad_code_start_status)" = "running/https://lab.example:9445/enrol#default.<code>/200/200/400"
+expect "an enrolment with the link succeeds (start 200, finish 200), the spent code is refused (400) and a forged Forwarded header changes nothing (200)" test "$(passkey_value start_status)/$(passkey_value finish_status)/$(passkey_value reuse_start_status)/$(passkey_value forged_forwarded_page_status)" = "200/200/400/200"
+expect "the credential enrolled on port 9445 signs a Zitadel login with the web origin on 9443, an unregistered key does not" test "$(passkey_value login_from_web_origin)/$(passkey_value login_with_unregistered_key | sed 's/_[0-9]*$//')" = "accepted/refused"
+expect "the service is read-only, drops every capability, runs as 65532, publishes 0.0.0.0:9445 alone and sits on passkey_edge, passkey_pg and zitadel_net only" test "$(passkey_value service_cap_drop)/$(passkey_value service_ports)/$(passkey_value service_networks)" = "[ALL] true 65532:65532 [no-new-privileges:true]/8443/tcp=0.0.0.0:9445 9443/tcp= /ostyr_passkey_edge ostyr_passkey_pg ostyr_zitadel_net "
+expect "after a zitadelinit repair that rotated the token the service opens starts again with no restart" test "$(passkey_value starts_open_without_restart)" = yes
+readonly ENROL_SOURCE_CODE=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+remote "sudo cat compose/secrets/ca.crt" >"$REPO_DIR/target/$task_id-passkey-ca.crt"
+client_status="$(curl --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' --cacert "$REPO_DIR/target/$task_id-passkey-ca.crt" --resolve "lab.example:9445:$vm_address" \
+    -H 'Content-Type: application/json' -H 'Forwarded: for=203.0.113.9' -H 'X-Forwarded-For: 203.0.113.9' --data '{"tenant":"default","code":"'"$ENROL_SOURCE_CODE"'"}' https://lab.example:9445/enrol/start || true)"
+audit_source="$(remote "sudo docker run --rm -v ostyr_passkeystate:/s:ro ostyr-zitadel-init:local tail -n 1 /s/audit.log </dev/null | grep -o '\"parameters\":{[^}]*}'" || true)"
+printf 'info the source the service saw for a request from the lab host with forged Forwarded headers: %s\n' "$audit_source"
+expect "a request from another machine with forged Forwarded and X-Forwarded-For headers is counted under that machine's own address, never the forged one or the bridge gateway" test "$client_status" = 400 -a -n "$audit_source" -a "$(grep -c -e 203.0.113.9 -e 172.29.68.1 <<<"$audit_source")" = 0
+expect "only passkeyenrol mounts the token directory, and the token is in no docker inspect, container log or image layer" test "$(passkey_value token_mounted_by)/$(passkey_value token_in_inspect)$(passkey_value token_in_logs)$(passkey_value token_in_image_layers)" = "/ostyr-passkeyenrol-1 /000"
 if [[ "$failures" -ne 0 ]]; then
     printf '%s check(s) failed\n' "$failures" >&2
     exit 1

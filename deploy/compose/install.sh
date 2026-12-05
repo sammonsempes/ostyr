@@ -28,6 +28,10 @@ readonly ENV_BIN=/usr/bin/env
 readonly HOST_RE='^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$'
 readonly WEB_PORT=9443
 readonly API_PORT=8443
+readonly PASSKEY_PORT=9445
+readonly PASSKEY_PROFILE=passkey
+readonly PASSKEY_SERVICE=passkeyenrol
+readonly PASSKEY_RP_FILE="$SECRETS_DIR/passkey-rp/passkey-rp.yaml"
 readonly ADMIN_USER=admin
 readonly ADMIN_SERVICE=zitadeladmin
 readonly ADMIN_SCRIPT=/etc/ostyr-zitadel-init/admin.sh
@@ -70,8 +74,11 @@ clean() {
     "$ENV_BIN" -i PATH=/usr/bin:/bin HOME="$ROOT_HOME" "$@"
 }
 
+profile_arguments=()
+extra_services=()
+
 compose() {
-    (cd "$COMPOSE_DIR" && clean "$DOCKER" compose "$@")
+    (cd "$COMPOSE_DIR" && clean "$DOCKER" compose "${profile_arguments[@]}" "$@")
 }
 
 step() {
@@ -128,6 +135,15 @@ run_init() {
     clean "$BASH_BIN" -p "$COMPOSE_DIR/init.sh" "$PUBLIC_HOST"
 }
 
+detect_passkey() {
+    if [ -f "$PASSKEY_RP_FILE" ] && [ ! -L "$PASSKEY_RP_FILE" ]; then
+        profile_arguments=(--profile "$PASSKEY_PROFILE")
+        extra_services=("$PASSKEY_SERVICE")
+    else
+        echo "install: the passkey enrolment service is off: an IPv4 address has no WebAuthn relying party id, use a DNS name to turn it on"
+    fi
+}
+
 run_build() {
     clean "$BASH_BIN" -p "$COMPOSE_DIR/build.sh" >/dev/null
 }
@@ -140,7 +156,7 @@ service_line() {
 all_ready() {
     local states service name state code health
     states="$(compose ps -a --format '{{.Service}} {{.State}} {{.ExitCode}} {{.Health}}')" || return 1
-    for service in "${RUNNING_SERVICES[@]}"; do
+    for service in "${RUNNING_SERVICES[@]}" "${extra_services[@]}"; do
         read -r name state code health <<<"$(service_line "$service" "$states")"
         [ "$state" = running ] || return 1
         [ -z "${health:-}" ] || [ "${health:-}" = healthy ] || return 1
@@ -149,7 +165,8 @@ all_ready() {
         read -r name state code health <<<"$(service_line "$service" "$states")"
         [ "$state" = exited ] && [ "$code" = 0 ] || return 1
     done
-    clean "$CURL" -q --noproxy '*' --silent --fail --max-time 5 --cacert "$SECRETS_DIR/ca.crt" --resolve "$PUBLIC_HOST:$API_PORT:127.0.0.1" "https://$PUBLIC_HOST:$API_PORT/health" >/dev/null
+    clean "$CURL" -q --noproxy '*' --silent --fail --max-time 5 --cacert "$SECRETS_DIR/ca.crt" --resolve "$PUBLIC_HOST:$API_PORT:127.0.0.1" "https://$PUBLIC_HOST:$API_PORT/health" >/dev/null || return 1
+    [ "${#extra_services[@]}" -eq 0 ] || clean "$CURL" -q --noproxy '*' --silent --fail --max-time 5 --cacert "$SECRETS_DIR/ca.crt" --resolve "$PUBLIC_HOST:$PASSKEY_PORT:127.0.0.1" "https://$PUBLIC_HOST:$PASSKEY_PORT/enrol" >/dev/null
 }
 
 wait_ready() {
@@ -196,6 +213,7 @@ bootstrap_admin() {
 }
 
 step init run_init
+detect_passkey
 step build run_build
 step up compose up -d
 step wait-healthy wait_ready

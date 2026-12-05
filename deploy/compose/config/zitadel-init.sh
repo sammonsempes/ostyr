@@ -41,8 +41,19 @@ readonly ENROL_ID_MAX_LENGTH=32
 readonly ENROL_MEMBER_LIMIT=1000
 readonly ENROL_READ_ATTEMPTS=10
 readonly ENROL_READ_PAUSE=1
-readonly ENROL_TOKEN_FILE="$OUT_DIR/enrol-client.pat"
-readonly STAGED_ENROL="$OUT_DIR/.enrol-client.pat.new"
+readonly RP_FILE_MAX_BYTES=300
+readonly PASSKEY_DIR=/run/zitadel-passkey
+readonly PASSKEY_RP_FILE=/run/passkey-rp/passkey-rp.yaml
+readonly RP_PATTERN='^rp_id: [a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$'
+readonly PASSKEY_PORT=9445
+readonly PASSKEY_RP_NAME=Ostyr
+readonly ENROL_TOKEN_FILE="$PASSKEY_DIR/enrol-client.pat"
+readonly STAGED_ENROL="$PASSKEY_DIR/.enrol-client.pat.new"
+readonly ENROL_IDS_FILE="$PASSKEY_DIR/enrol-ids.yaml"
+readonly STAGED_IDS="$PASSKEY_DIR/.enrol-ids.yaml.new"
+readonly ENROL_SETTINGS_FILE="$PASSKEY_DIR/passkey-enrol.yaml"
+readonly STAGED_PASSKEY="$PASSKEY_DIR/.passkey-enrol.yaml.new"
+readonly LEFTOVER_ENROL_TOKEN="$OUT_DIR/enrol-client.pat"
 
 bounded() {
     local text total
@@ -60,8 +71,8 @@ fail() {
     exit 1
 }
 
-trap 'rm -rf "$WORK"; rm -f "$STAGED_SECRET" "$STAGED_OIDC" "$STAGED_LOGIN" "$STAGED_PLATFORM" "$STAGED_ENROL"' EXIT
-rm -f "$STAGED_SECRET" "$STAGED_OIDC" "$STAGED_LOGIN" "$STAGED_PLATFORM" "$STAGED_ENROL"
+trap 'rm -rf "$WORK"; rm -f "$STAGED_SECRET" "$STAGED_OIDC" "$STAGED_LOGIN" "$STAGED_PLATFORM" "$STAGED_ENROL" "$STAGED_IDS" "$STAGED_PASSKEY"' EXIT
+rm -f "$STAGED_SECRET" "$STAGED_OIDC" "$STAGED_LOGIN" "$STAGED_PLATFORM" "$STAGED_ENROL" "$STAGED_IDS" "$STAGED_PASSKEY"
 rm -rf "$WORK"
 mkdir "$WORK"
 
@@ -601,12 +612,39 @@ write_settings() {
     mv -f "$STAGED_OIDC" "$SETTINGS_DIR/oidc.yaml"
     mv -f "$STAGED_LOGIN" "$SETTINGS_DIR/zitadel-login.yaml"
     mv -f "$STAGED_PLATFORM" "$SETTINGS_DIR/zitadel-platform.yaml"
-    if [ -e "$STAGED_ENROL" ]; then
-        mv -f "$STAGED_ENROL" "$ENROL_TOKEN_FILE"
+}
+
+read_passkey_rp() {
+    local line
+    RP_ID=''
+    if [ -e "$PASSKEY_RP_FILE" ]; then
+        [ -f "$PASSKEY_RP_FILE" ] && [ ! -L "$PASSKEY_RP_FILE" ] || fail "$PASSKEY_RP_FILE is not a regular file: refused"
+        [ "$(wc -l <"$PASSKEY_RP_FILE")" = 1 ] && [ "$(wc -c <"$PASSKEY_RP_FILE")" -le "$RP_FILE_MAX_BYTES" ] || fail "$PASSKEY_RP_FILE is not one short line: refused"
+        line="$(cat "$PASSKEY_RP_FILE")"
+        printf '%s\n' "$line" | grep -Eq "$RP_PATTERN" || fail "$PASSKEY_RP_FILE does not hold exactly one rp_id line of a lowercase DNS name: refused"
+        RP_ID="${line#rp_id: }"
     fi
 }
 
+write_passkey_files() {
+    umask 077
+    if [ -e "$STAGED_ENROL" ]; then
+        mv -f "$STAGED_ENROL" "$ENROL_TOKEN_FILE"
+    fi
+    printf 'enrol_user_id: %s\nenrol_pat_id: %s\n' "$ENROL_ID" "$ENROL_PAT_ID" >"$STAGED_IDS"
+    mv -f "$STAGED_IDS" "$ENROL_IDS_FILE"
+    if [ -n "$RP_ID" ]; then
+        printf 'pg_settings: /etc/ostyr/pg.yaml\nzitadel_base_url: %s\ncredential_token_file: /run/ostyr-passkey/enrol-client.pat\nrecorded_ids_file: /run/ostyr-passkey/enrol-ids.yaml\nca_file: /run/secrets/pg_ca\n' \
+            "$ISSUER" >"$STAGED_PASSKEY"
+        printf 'rp_id: %s\nrp_origin: https://%s:%s\nrp_name: %s\ntenants:\n  - tenant: %s\n    organisation_id: "%s"\n' \
+            "$RP_ID" "$RP_ID" "$PASSKEY_PORT" "$PASSKEY_RP_NAME" "$TENANT" "$ORG_ID" >>"$STAGED_PASSKEY"
+        mv -f "$STAGED_PASSKEY" "$ENROL_SETTINGS_FILE"
+    fi
+    rm -f "$LEFTOVER_ENROL_TOKEN"
+}
+
 validate_provisioning
+read_passkey_rp
 TENANT="$(provisioning_value tenant)"
 ORGANISATION="$(provisioning_value organisation)"
 PROJECT="$(provisioning_value project)"
@@ -629,5 +667,6 @@ find_or_create_application
 ensure_decoy
 ensure_enrol
 write_settings
+write_passkey_files
 prune_enrol_credentials
 printf 'zitadel provisioning finished: organisation %s, project %s\n' "$ORG_ID" "$PROJECT_ID"

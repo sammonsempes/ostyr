@@ -37,7 +37,9 @@ here="$(dirname "$0")"
 env >"$here/docker.env"
 echo "docker $* COMPOSE_FILE=${COMPOSE_FILE:-unset}" >>"$here/calls.log"
 fail="$(cat "$here/fail" 2>/dev/null || true)"
-case "$2" in
+subcommand="$2"
+[ "$2" != --profile ] || subcommand="$4"
+case "$subcommand" in
     version) exit 0 ;;
     up)
         [ "$fail" != up ] || exit 1
@@ -52,6 +54,13 @@ case "$2" in
         done
         echo "natsinit exited 0 "
         echo "chschema exited 0 "
+        case "$*" in
+            *"--profile passkey"*)
+                pstate=running
+                [ "$fail" != passkeywait ] || pstate=restarting
+                echo "passkeyenrol $pstate 0 "
+                ;;
+        esac
         ;;
     run)
         work_dir="$here/compose/secrets/admin-work"
@@ -78,6 +87,7 @@ here="$(dirname "$0")"
     printf 'arg:%s\n' "$@"
     env
 } >"$here/curl.log"
+printf 'call:%s\n' "$*" >>"$here/curl-calls.log"
 STUB
     cat >"$work/compose/init.sh" <<'STUB'
 #!/bin/bash
@@ -88,6 +98,14 @@ echo "init.sh $* COMPOSE_FILE=${COMPOSE_FILE:-unset}" >>"$here/calls.log"
 mkdir -p "$(dirname "$0")/secrets"
 chmod 0700 "$(dirname "$0")/secrets"
 touch "$(dirname "$0")/secrets/ca.crt"
+if [ -e "$here/passkey" ]; then
+    mkdir -p "$(dirname "$0")/secrets/passkey-rp"
+    if [ "$(cat "$here/passkey")" = link ]; then
+        ln -s /etc/hostname "$(dirname "$0")/secrets/passkey-rp/passkey-rp.yaml"
+    else
+        printf 'rp_id: pc01.example\n' >"$(dirname "$0")/secrets/passkey-rp/passkey-rp.yaml"
+    fi
+fi
 STUB
     cat >"$work/compose/build.sh" <<'STUB'
 #!/bin/bash
@@ -328,6 +346,32 @@ finishes_a_finished_work_file_without_the_container() {
     [[ "$ok" -eq 0 ]]
 }
 
+passkey_profile_follows_the_relying_party_file() {
+    local ok=0 log
+    printf 'file' >"$work/passkey"
+    log="$(run_install "$GOOD_HOST")" || ok=1
+    ! grep -qF 'passkey enrolment service is off' <<<"$log" || ok=1
+    grep -qF 'docker compose --profile passkey up -d' "$work/calls.log" || ok=1
+    grep -qF 'docker compose --profile passkey ps -a' "$work/calls.log" || ok=1
+    [[ "$(grep '^docker compose ' "$work/calls.log" | grep -vc '^docker compose version')" -eq "$(grep -c '^docker compose --profile passkey ' "$work/calls.log")" ]] || ok=1
+    grep -qxF "call:-q --noproxy * --silent --fail --max-time 5 --cacert $secrets/ca.crt --resolve $GOOD_HOST:9445:127.0.0.1 https://$GOOD_HOST:9445/enrol" "$work/curl-calls.log" || ok=1
+    rm -rf "$work/compose/secrets" "$work/calls.log" "$work/curl-calls.log"
+    printf 'passkeywait' >"$work/fail"
+    log="$(run_install "$GOOD_HOST")" && ok=1
+    grep -qxF 'install: step wait-healthy failed' <<<"$log" || ok=1
+    rm -rf "$work/compose/secrets" "$work/calls.log" "$work/curl-calls.log" "$work/fail"
+    printf 'link' >"$work/passkey"
+    log="$(run_install "$GOOD_HOST")" || ok=1
+    grep -qF 'passkey enrolment service is off' <<<"$log" || ok=1
+    ! grep -qF 'profile' "$work/calls.log" || ok=1
+    rm -rf "$work/compose/secrets" "$work/calls.log" "$work/curl-calls.log" "$work/passkey"
+    log="$(run_install "$GOOD_HOST")" || ok=1
+    grep -qxF 'install: the passkey enrolment service is off: an IPv4 address has no WebAuthn relying party id, use a DNS name to turn it on' <<<"$log" || ok=1
+    ! grep -qF 'profile' "$work/calls.log" || ok=1
+    ! grep -qF ':9445' "$work/curl-calls.log" || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
 refuses_a_work_file_that_is_not_private() {
     local ok=0 log
     mkdir -p "$secrets/admin-work"
@@ -381,6 +425,9 @@ run_checks() {
     expect "a work file that is not mode 600 with one link is refused and nothing is written" refuses_a_work_file_that_is_not_private
     rm -rf "$work"
     setup
+    expect "the passkey profile, the passkeyenrol wait and the 9445 probe follow the relying party file, and an IP host gets one named line and no profile" passkey_profile_follows_the_relying_party_file
+    rm -rf "$work"
+    setup
     expect "a failed credentials write fails the bootstrap step and leaves no install-done" fails_when_the_credentials_cannot_be_written
     expect "the credentials file is written from the text that was checked, never from a second read of the work file" credentials_come_from_the_checked_read
     rm -rf "$work"
@@ -424,6 +471,11 @@ run_mutants() {
         'credentials_reread@@the credentials file is written from the text that was checked@@printf '"'"'%s\n'"'"' "$content" | grep -v '"'"'^state: '"'"' >"$STAGED_CREDENTIALS"@@grep -v '"'"'^state: '"'"' "$ADMIN_WORK_FILE" >"$STAGED_CREDENTIALS"'
         'staged_copy_kept@@the happy path@@mv -f "$STAGED_CREDENTIALS" "$CREDENTIALS_FILE" || return 1@@cp "$STAGED_CREDENTIALS" "$CREDENTIALS_FILE" || return 1'
         'show_flag_ignored@@--show-credentials prints@@if [ "$show_credentials" -eq 1 ]; then@@if false; then'
+        'passkey_profile_dropped@@the passkey profile, the passkeyenrol wait@@profile_arguments=(--profile "$PASSKEY_PROFILE")@@profile_arguments=()'
+        'passkey_wait_dropped@@the passkey profile, the passkeyenrol wait@@extra_services=("$PASSKEY_SERVICE")@@extra_services=()'
+        'passkey_probe_dropped@@the passkey profile, the passkeyenrol wait@@[ "${#extra_services[@]}" -eq 0 ] ||@@true ||'
+        'passkey_always_on@@the passkey profile, the passkeyenrol wait@@if [ -f "$PASSKEY_RP_FILE" ] && [ ! -L "$PASSKEY_RP_FILE" ]; then@@if true; then'
+        'passkey_link_followed@@the passkey profile, the passkeyenrol wait@@if [ -f "$PASSKEY_RP_FILE" ] && [ ! -L "$PASSKEY_RP_FILE" ]; then@@if [ -e "$PASSKEY_RP_FILE" ] || [ -L "$PASSKEY_RP_FILE" ]; then'
         'stale_credentials_overwritten@@a stale credentials file@@if [ -e "$CREDENTIALS_FILE" ] || [ -L "$CREDENTIALS_FILE" ]; then@@if false; then'
     )
     for entry in "${mutants[@]}"; do

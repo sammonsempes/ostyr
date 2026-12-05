@@ -12,6 +12,27 @@
       },
       "name": "ostyr_default"
     },
+    "passkey_edge": {
+      "ipam": {
+        "config": [
+          {
+            "subnet": "172.29.68.0/24"
+          }
+        ]
+      },
+      "name": "ostyr_passkey_edge"
+    },
+    "passkey_pg": {
+      "internal": true,
+      "ipam": {
+        "config": [
+          {
+            "subnet": "172.29.69.0/24"
+          }
+        ]
+      },
+      "name": "ostyr_passkey_pg"
+    },
     "relay_edge": {
       "ipam": {
         "config": [
@@ -105,6 +126,10 @@
     "detection_pg_password": {
       "file": "secrets/detection_pg_password",
       "name": "ostyr_detection_pg_password"
+    },
+    "enrol_store_key": {
+      "file": "secrets/enrol_store.key",
+      "name": "ostyr_enrol_store_key"
     },
     "gateway_tls_cert": {
       "file": "secrets/gateway_tls.crt",
@@ -775,6 +800,103 @@
         }
       ]
     },
+    "passkeyenrol": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/usr/local/bin/ostyr-passkey-enrol",
+        "/etc/ostyr/passkey-enrol-module.yaml",
+        "/run/ostyr-passkey/passkey-enrol.yaml"
+      ],
+      "depends_on": {
+        "postgres": {
+          "condition": "service_healthy",
+          "required": true
+        },
+        "zitadelinit": {
+          "condition": "service_completed_successfully",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "image": "ostyr-platform:local",
+      "networks": {
+        "passkey_edge": {},
+        "passkey_pg": {},
+        "zitadel_net": {}
+      },
+      "ports": [
+        {
+          "host_ip": "0.0.0.0",
+          "mode": "ingress",
+          "protocol": "tcp",
+          "published": "9445",
+          "target": 8443
+        }
+      ],
+      "profiles": [
+        "passkey"
+      ],
+      "pull_policy": "never",
+      "read_only": true,
+      "restart": "unless-stopped",
+      "secrets": [
+        {
+          "source": "pg_service_password",
+          "target": "/run/secrets/pg_service_password"
+        },
+        {
+          "source": "pg_ca",
+          "target": "/run/secrets/pg_ca"
+        },
+        {
+          "source": "api_tls_key",
+          "target": "/run/secrets/api_tls_key"
+        },
+        {
+          "source": "api_tls_cert",
+          "target": "/run/secrets/api_tls_cert"
+        },
+        {
+          "source": "enrol_store_key",
+          "target": "/run/secrets/enrol_store_key"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "sysctls": {
+        "net.ipv4.ip_forward": "0"
+      },
+      "user": "65532:65532",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config",
+          "target": "/etc/ostyr",
+          "type": "bind"
+        },
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "secrets/zitadel-passkey",
+          "target": "/run/ostyr-passkey",
+          "type": "bind"
+        },
+        {
+          "source": "passkeystate",
+          "target": "/var/lib/ostyr-passkey-enrol",
+          "type": "volume",
+          "volume": {}
+        }
+      ]
+    },
     "platform": {
       "cap_drop": [
         "ALL"
@@ -967,6 +1089,7 @@
       "image": "postgres:16@sha256:dd2bf3ce2dc83a81674cf7f217fcfd8a5009a4b325dda5b843bfee82a06cff6f",
       "networks": {
         "default": {},
+        "passkey_pg": {},
         "zitadel_pg": {}
       },
       "read_only": true,
@@ -1456,6 +1579,23 @@
           "source": "secrets/zitadel-settings",
           "target": "/run/zitadel-settings",
           "type": "bind"
+        },
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "source": "secrets/zitadel-passkey",
+          "target": "/run/zitadel-passkey",
+          "type": "bind"
+        },
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "secrets/passkey-rp",
+          "target": "/run/passkey-rp",
+          "type": "bind"
         }
       ]
     },
@@ -1613,6 +1753,9 @@
     },
     "natsdata": {
       "name": "ostyr_natsdata"
+    },
+    "passkeystate": {
+      "name": "ostyr_passkeystate"
     },
     "pgdata": {
       "name": "ostyr_pgdata"

@@ -36,6 +36,7 @@ services:
     networks:
       default: {}
       zitadel_pg: {}
+      passkey_pg: {}
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro
@@ -327,6 +328,34 @@ services:
     volumes:
       - ./config:/etc/ostyr:ro
       - certsstate:/var/lib/ostyr-certs
+  passkeyenrol:
+    image: ostyr-platform:local
+    pull_policy: never
+    profiles: [passkey]
+    restart: unless-stopped
+    read_only: true
+    user: 65532:65532
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["/usr/local/bin/ostyr-passkey-enrol", "/etc/ostyr/passkey-enrol-module.yaml", "/run/ostyr-passkey/passkey-enrol.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      zitadelinit:
+        condition: service_completed_successfully
+    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, enrol_store_key]
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      passkey_edge: {}
+      passkey_pg: {}
+      zitadel_net: {}
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - ./secrets/zitadel-passkey:/run/ostyr-passkey:ro
+      - passkeystate:/var/lib/ostyr-passkey-enrol
+    ports:
+      - "0.0.0.0:9445:8443"
   zitadelschema:
     image: ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363
     read_only: true
@@ -408,6 +437,8 @@ services:
       - ./config/zitadel.yaml:/etc/ostyr-zitadel-init/zitadel.yaml:ro
       - ./secrets/zitadel-out:/run/zitadel-out
       - ./secrets/zitadel-settings:/run/zitadel-settings
+      - ./secrets/zitadel-passkey:/run/zitadel-passkey
+      - ./secrets/passkey-rp:/run/passkey-rp:ro
     tmpfs:
       - /tmp:uid=65532,mode=0700
   zitadeladmin:
@@ -457,6 +488,15 @@ networks:
     ipam:
       config:
         - subnet: 172.29.67.0/24
+  passkey_edge:
+    ipam:
+      config:
+        - subnet: 172.29.68.0/24
+  passkey_pg:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.69.0/24
 volumes:
   pgdata: {}
   state: {}
@@ -471,6 +511,7 @@ volumes:
   alertsstate: {}
   detectionstate: {}
   certsstate: {}
+  passkeystate: {}
 secrets:
   pg_password:
     file: ./secrets/pg_password
@@ -546,3 +587,5 @@ secrets:
     file: ./secrets/zitadel_server.crt
   zitadel_login_token:
     file: ./secrets/zitadel-out/login-client.pat
+  enrol_store_key:
+    file: ./secrets/enrol_store.key

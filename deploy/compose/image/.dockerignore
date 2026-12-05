@@ -18,3 +18,5 @@
 !metric-alerts-state
 !detection-state
 !certs-state
+!ostyr-passkey-enrol
+!passkey-state
