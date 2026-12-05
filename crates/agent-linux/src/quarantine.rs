@@ -1,6 +1,6 @@
 use crate::model::{LinuxFile, StateDir, MOUNT_PATH, NFT_PATH, NSENTER_PATH, OSQUERYI_PATH, PRLIMIT_PATH, SYSTEMCTL_PATH, UMOUNT_PATH, UNSHARE_PATH};
 use crate::reboot::SHUTDOWN_PATH;
-use crate::types::{CountFn, FileId, MountTypeFn, QuarantineStepFn, QuarantineWriteFn, SyncDirFn};
+use crate::types::{CountFn, CountSpawnFn, FileId, FillFn, MountTypeFn, QuarantineStepFn, QuarantineWriteFn, SyncDirFn};
 use agent_channel::agent_app::AgentFile;
 use agent_command::action::validate_quarantine;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
@@ -27,6 +27,18 @@ pub const VAULT_NAME: &str = "quarantine";
 
 
 pub const STAGING_PREFIX: &str = ".ostyr-q-";
+
+
+pub const STAGING_ATTEMPTS: usize = 4;
+
+
+pub const STAGING_RANDOM_BYTES: usize = 8;
+
+
+pub const COUNT_THREAD_NAME: &str = "quarantine-count";
+
+
+pub const COUNT_UNAVAILABLE: &str = "unavailable";
 
 
 pub const MAX_QUARANTINE_ENTRIES: usize = 1_024;
@@ -285,6 +297,8 @@ pub struct QuarantineEnv {
     pub step: QuarantineStepFn,
     pub mount_type: MountTypeFn,
     pub count: CountFn,
+    pub fill: FillFn,
+    pub spawn: CountSpawnFn,
     pub count_slot: Arc<AtomicBool>,
     pub running_audit: Arc<core_config::types::SharedAuditFn>,
 }
@@ -447,6 +461,8 @@ pub fn production_quarantine_env(
         step: no_step,
         mount_type,
         count: count_running,
+        fill: fill_random,
+        spawn: spawn_named,
         count_slot: Arc::new(AtomicBool::new(false)),
         running_audit,
     }
@@ -947,8 +963,26 @@ pub fn store(env: &QuarantineEnv, vault: &OwnedFd, entry: u64, bytes: &[u8], met
 }
 
 
-pub fn staging_name(entry: u64) -> String {
-    format!("{STAGING_PREFIX}{entry}")
+pub fn staging_name(entry: u64, suffix: &[u8]) -> String {
+    let hex = suffix.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    format!("{STAGING_PREFIX}{entry}-{hex}")
+}
+
+
+/// Fills the buffer from the kernel's random source; the attempt number is for test doubles.
+pub fn fill_random(_attempt: usize, buffer: &mut [u8]) -> io::Result<()> {
+    rustix::rand::getrandom(buffer, rustix::rand::GetRandomFlags::empty())
+        .map(|_filled| ())
+        .map_err(io::Error::from)
+}
+
+
+/// Runs the closure on a named thread; the handle is dropped, the thread detached.
+pub fn spawn_named(work: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name(COUNT_THREAD_NAME.to_owned())
+        .spawn(work)
+        .map(|_handle| ())
 }
 
 
@@ -989,11 +1023,39 @@ pub fn count_running(env: &QuarantineEnv, id: FileId) -> Result<usize, Fault> {
 }
 
 
-/// `renameat2(NOREPLACE)` to the staging name, a check of the identity there, then `unlinkat`; another file there is put back.
+/// One attempt at a fresh staging name: the name when the rename took it, none when it was taken or the random source failed.
+pub fn try_stage(env: &QuarantineEnv, parent: &OwnedFd, name: &str, entry: u64, attempt: usize) -> Result<Option<String>, Fault> {
+    let mut suffix = [u8::default(); STAGING_RANDOM_BYTES];
+    match (env.fill)(attempt, &mut suffix) {
+        Ok(()) => {
+            let staged = staging_name(entry, &suffix);
+            match renameat_with(parent, name, parent, staged.as_str(), RenameFlags::NOREPLACE) {
+                Ok(()) => Ok(Some(staged)),
+                Err(Errno::EXIST) => Ok(None),
+                Err(other) => Err(rename_fault(other)),
+            }
+        }
+        Err(error) => {
+            let kind = error.kind();
+            tracing::warn!(?kind, "staging name random source failed");
+            Ok(None)
+        }
+    }
+}
+
+
+/// Moves the original to a random staging name, at most `STAGING_ATTEMPTS` names tried; all taken is `staging_name_taken`.
+pub fn stage(env: &QuarantineEnv, parent: &OwnedFd, name: &str, entry: u64) -> Result<String, Fault> {
+    (0..STAGING_ATTEMPTS)
+        .find_map(|attempt| try_stage(env, parent, name, entry, attempt).transpose())
+        .unwrap_or_else(|| Err(fault(WORD_STAGING_TAKEN)))
+}
+
+
+/// A staged rename, a check of the identity there, then `unlinkat`; another file there is put back.
 pub fn remove_original(env: &QuarantineEnv, parent: &OwnedFd, name: &str, file: &File, id: FileId, entry: u64) -> Result<(), Fault> {
-    let staged = staging_name(entry);
     (env.step)(Step::BeforeRename, parent, name);
-    renameat_with(parent, name, parent, staged.as_str(), RenameFlags::NOREPLACE).map_err(rename_fault)?;
+    let staged = stage(env, parent, name, entry)?;
     (env.step)(Step::AfterRename, parent, &staged);
     let found = statat(parent, staged.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
     if identity_of(&found) == id {
@@ -1108,6 +1170,19 @@ pub fn running_record(tenant: &str, sequence: u64, entry: u64, counted: &Result<
 }
 
 
+/// The follow-up record when the count thread could not start: fixed words and the error kind only.
+pub fn unavailable_record(tenant: &str, sequence: u64, entry: u64, kind: io::ErrorKind) -> NewEntry {
+    command_entry(
+        tenant,
+        sequence,
+        "command.quarantine.running",
+        Outcome::Failure,
+        Some(entry.to_string()),
+        vec![("count", COUNT_UNAVAILABLE.to_owned()), ("reason", format!("{kind:?}"))],
+    )
+}
+
+
 pub fn command_entry(
     tenant: &str,
     sequence: u64,
@@ -1173,6 +1248,13 @@ pub async fn settle_quarantine(
         let owned_env = env.clone();
         let owned_tenant = tenant.to_owned();
         let owned_done = *done;
-        std::thread::spawn(move || run_count(owned_env, owned_tenant, sequence, owned_done, held));
+        let started = (env.spawn)(Box::new(move || run_count(owned_env, owned_tenant, sequence, owned_done, held)));
+        if let Err(error) = started {
+            let kind = error.kind();
+            tracing::error!(?kind, "count thread not started");
+            (env.running_audit)(unavailable_record(tenant, sequence, done.entry, kind))
+                .inspect_err(|failed| tracing::error!(%failed, "command audit failed"))
+                .ok();
+        }
     }
 }

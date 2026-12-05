@@ -247,3 +247,13 @@ pub type MountTypeFn = fn(u64) -> Result<String, crate::quarantine::Fault>;
 /// Counts the processes that run a removed file (production: `quarantine::count_running`); a test double blocks or answers.
 #[cfg(target_os = "linux")]
 pub type CountFn = fn(&crate::quarantine::QuarantineEnv, FileId) -> Result<usize, crate::quarantine::Fault>;
+
+
+/// Fills the random suffix of a staging name, given the attempt number; a test double names the suffix.
+#[cfg(target_os = "linux")]
+pub type FillFn = fn(usize, &mut [u8]) -> std::io::Result<()>;
+
+
+/// Starts the count work on a thread (production: a named `std::thread`); a test double refuses.
+#[cfg(target_os = "linux")]
+pub type CountSpawnFn = fn(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>;

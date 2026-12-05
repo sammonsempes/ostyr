@@ -22,7 +22,7 @@ libc = "0.2"
 linux-fim = { path = "../linux-fim" }
 patch-inventory = { path = "../patch-inventory" }
 parking_lot = "0.12"
-rustix = { version = "1", features = ["event", "fs", "process", "time"] }
+rustix = { version = "1", features = ["event", "fs", "process", "rand", "time"] }
 futures-util = "0.3"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 serde = { version = "1", features = ["derive"] }
