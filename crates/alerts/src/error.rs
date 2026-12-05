@@ -9,6 +9,8 @@ pub enum StoreError {
     TooManyAlerts { limit: usize },
     #[error("alert tenant differs from the scope")]
     TenantMismatch,
+    #[error("the rule id is reserved for the alert cap")]
+    ReservedRule,
     #[error("alert id is not the one derived from its tenant, rule and events")]
     IdMismatch,
     #[error("field `{field}` is empty")]

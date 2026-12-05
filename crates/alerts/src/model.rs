@@ -291,3 +291,12 @@ pub struct TriageRequest {
     /// The version read from the detail; absent while the alert has no triage.
     pub version: Option<i64>,
 }
+
+
+/// The budget row of one (tenant, rule): the window it counts in (microseconds) and the alerts admitted and refused in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleBudget {
+    pub window_start_micros: u64,
+    pub admitted: u64,
+    pub refused: u64,
+}

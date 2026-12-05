@@ -8,7 +8,7 @@ use alerts::error::StoreError;
 use alerts::id::alert_id;
 use alerts::model::{Page, TriageChange, TriageStatus};
 use alerts::pg::{pg_executor, pg_rows};
-use alerts::store::{get_triage, list_alerts, set_triage};
+use alerts::store::{get_triage, list_alerts, rule_budget, set_triage};
 use certs::{loopback, make_pki};
 use core_api::logging::reloadable_dispatch;
 use core_audit::log::{append, genesis_log};
@@ -48,6 +48,12 @@ const PAGE_SIZE: usize = 10;
 
 
 const TRIAGE_TIME: u64 = 5;
+
+
+const BUDGET_ADMITTED: u64 = 1_000;
+
+
+const BUDGET_REFUSED: u64 = 5;
 
 
 pub async fn client_with(handler: Handler) -> Result<(Client, Fake, TempDir), Box<dyn Error>> {
@@ -100,6 +106,29 @@ async fn pg_rows_binds_the_tenant_first_and_returns_text_columns() -> Result<(),
     assert_eq!(rows.first().map(Vec::as_slice), Some(["a".to_owned(), "b".to_owned()].as_slice()));
     let statements = drain(&mut fake.statements);
     assert!(statements.iter().any(|entry| entry == "PARAMS acme|note"), "{statements:?}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn rule_budget_runs_on_a_real_client_scoped_to_the_tenant() -> Result<(), Box<dyn Error>> {
+    let handler: Handler = Arc::new(|sql| {
+        if sql.contains("FROM alert_rule_budget") {
+            Reply::Rows(vec![vec![
+                "1700000000000000".to_owned(),
+                BUDGET_ADMITTED.to_string(),
+                BUDGET_REFUSED.to_string(),
+            ]])
+        } else {
+            Reply::Done
+        }
+    });
+    let (client, mut fake, _dir) = client_with(handler).await?;
+    let exec = pg_executor(&client, DEADLINE);
+    let budget = rule_budget(&exec, &tenant_scope("acme")?, "cert.expiry").await?.ok_or("no budget")?;
+    assert_eq!((budget.admitted, budget.refused), (BUDGET_ADMITTED, BUDGET_REFUSED));
+    let statements = drain(&mut fake.statements);
+    assert!(statements.iter().any(|entry| entry == "PARAMS acme|cert.expiry"), "{statements:?}");
     Ok(())
 }
 

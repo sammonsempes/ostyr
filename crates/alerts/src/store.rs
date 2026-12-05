@@ -1,7 +1,8 @@
 use crate::error::StoreError;
 use crate::id::{alert_id, is_alert_id};
 use crate::model::{
-    Alert, AlertDetail, AlertPage, Cursor, FeedItem, FeedRow, Page, Severity, Summary, Triage, TriageChange, TriageStatus, Triaged, SEVERITY_COLUMN,
+    Alert, AlertDetail, AlertPage, Cursor, FeedItem, FeedRow, Page, RuleBudget, Severity, Summary, Triage, TriageChange, TriageStatus, Triaged,
+    SEVERITY_COLUMN,
 };
 use crate::types::{Executor, Row};
 use core_pg::migrate::Migration;
@@ -15,7 +16,7 @@ use unicode_general_category::{get_general_category, GeneralCategory};
 pub const MIGRATION_NAMESPACE: &str = "alerts";
 
 
-pub const MIGRATIONS: [Migration; 6] = [
+pub const MIGRATIONS: [Migration; 7] = [
     Migration {
         version: "001_alerts",
         sql: include_str!("../migrations/001_alerts.sql"),
@@ -40,7 +41,37 @@ pub const MIGRATIONS: [Migration; 6] = [
         version: "006_playbook_outbox",
         sql: include_str!("../migrations/006_playbook_outbox.sql"),
     },
+    Migration {
+        version: "007_alert_rule_cap",
+        sql: include_str!("../migrations/007_alert_rule_cap.sql"),
+    },
 ];
+
+
+/// New alerts one (tenant, rule) may store per window; the same literal is in `007_alert_rule_cap.sql` and a test pins it.
+pub const MAX_NEW_ALERTS_PER_RULE_WINDOW: u64 = 1_000;
+
+
+/// Length of the fixed budget window, on the database clock.
+pub const ALERT_CAP_WINDOW_SECONDS: u64 = 3_600;
+
+
+/// The rule id of the "cap reached" alert; a producer may not use it.
+pub const CAP_RULE_ID: &str = "alerts.cap_reached";
+
+
+/// `$1` tenant, `$2` rule id: the budget row of the window, as (window start, admitted, refused).
+pub const RULE_BUDGET_SQL: &str =
+    "SELECT window_start::text, admitted::text, refused::text FROM alert_rule_budget WHERE tenant = $1 AND rule_id = $2::text";
+
+
+pub const BUDGET_WINDOW_COLUMN: usize = 0;
+
+
+pub const BUDGET_ADMITTED_COLUMN: usize = 1;
+
+
+pub const BUDGET_REFUSED_COLUMN: usize = 2;
 
 
 /// One statement (one implicit transaction): `$1` tenant, `$2` JSON array of alerts; answers the number of rows that were new.
@@ -314,6 +345,8 @@ pub fn check_summary(summary: &Summary) -> Result<(), StoreError> {
 pub fn check_alert(scope: &TenantScope, alert: &Alert) -> Result<(), StoreError> {
     if alert.tenant != tenant_of(scope) {
         Err(StoreError::TenantMismatch)
+    } else if alert.rule_id == CAP_RULE_ID {
+        Err(StoreError::ReservedRule)
     } else {
         check_text("rule_id", &alert.rule_id, MAX_RULE_ID_CHARS)?;
         check_text("rule_title", &alert.rule_title, MAX_TITLE_CHARS)?;
@@ -469,6 +502,28 @@ pub async fn insert_alerts(exec: Executor<'_, '_>, scope: &TenantScope, alerts: 
                 .map_err(|source| StoreError::BadNumber { column: 0, source })
         }
     }
+}
+
+
+/// The id of the "cap reached" alert of one (tenant, rule, window): `alert_id` over the rule id and the window start in microseconds.
+pub fn cap_alert_id(tenant: &str, rule_id: &str, window_start_micros: u64) -> String {
+    alert_id(tenant, CAP_RULE_ID, &[rule_id.to_owned(), window_start_micros.to_string()])
+}
+
+
+/// The budget of one rule under the scope's tenant, `None` when the rule never stored an alert.
+pub async fn rule_budget(exec: Executor<'_, '_>, scope: &TenantScope, rule_id: &str) -> Result<Option<RuleBudget>, StoreError> {
+    check_text("rule_id", rule_id, MAX_RULE_ID_CHARS)?;
+    let rows = exec(scope.clone(), RULE_BUDGET_SQL, vec![rule_id.to_owned()]).await?;
+    rows.first()
+        .map(|row| {
+            Ok(RuleBudget {
+                window_start_micros: number(row, BUDGET_WINDOW_COLUMN)?,
+                admitted: number(row, BUDGET_ADMITTED_COLUMN)?,
+                refused: number(row, BUDGET_REFUSED_COLUMN)?,
+            })
+        })
+        .transpose()
 }
 
 
