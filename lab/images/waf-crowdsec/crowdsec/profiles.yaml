@@ -1,0 +1,4 @@
+name: detection_only
+filters:
+ - Alert.Remediation == true
+on_success: break

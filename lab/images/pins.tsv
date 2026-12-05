@@ -8,3 +8,7 @@ sysmon	00ecf1b46aec99299d3ae0bca79dc621458bd014b20b509d7c5c8e8c8611aa54	Sysmon.z
 rustdesk-image	8ecdab65deb7c84652a626380e31d11a8f1fbafd97916d57f95c20628f943c00	rustdesk-server-1.1.16-index	2026-11-25	https://registry-1.docker.io/v2/rustdesk/rustdesk-server/manifests/1.1.16
 rustdesk-hbbs	374c821722b04f6d7ef063c78bc5b4db7109b8b9613508822d803e31fdc5b625	hbbs-1.1.16	2026-11-25	https://registry-1.docker.io/v2/rustdesk/rustdesk-server/blobs/sha256:be90be096fd9a45ca86d7010e7153467fe66ae7b395bcae9e046b3dfb927bfd5
 rustdesk-hbbr	3ad04953242db5a9a78d45d41d13b9c6ecff651881e3a7f594f8b36a321e2457	hbbr-1.1.16	2026-11-25	https://registry-1.docker.io/v2/rustdesk/rustdesk-server/blobs/sha256:d94d70d66ff6ff2242c915fd9db16295a69dff0c5a33fb88b0b0b892726f44c0
+waf-go	9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec	go1.26.11.linux-amd64.tar.gz	2026-12-04	https://go.dev/dl/go1.26.11.linux-amd64.tar.gz
+waf-crowdsec-key	cd5729fe6f95d29efc48f1cfe63e0d4a3088506cf99f3cf74b572c4b70429980	crowdsec-gpgkey.asc	2026-12-04	https://packagecloud.io/crowdsec/crowdsec/gpgkey
+waf-crowdsec-deb	d534ad21e6eed3d82a8fd748fa19f34970e95bfccd99735c0ebebcbad1e6366e	crowdsec_1.8.2_amd64.deb	2026-12-04	https://packagecloud.io/crowdsec/crowdsec/ubuntu/pool/noble/main/c/crowdsec/crowdsec_1.8.2_amd64.deb
+waf-hub-index	18a8914b34fa8ca82d2cc6ca1b9d60a111c2b0c2fbc7f0497f640ebab22bafa2	crowdsec-hub-index.json	2026-12-04	https://cdn-hub.crowdsec.net/crowdsecurity/
