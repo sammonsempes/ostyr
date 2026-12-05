@@ -192,8 +192,8 @@ pub fn deps() -> Deps {
         open: open_audit_file,
         clock: fixed_clock,
         fill: fill_pattern,
-        lock_attempts: TEST_LOCK_ATTEMPTS,
-        lock_pause: Duration::ZERO,
+        lock_attempts: PARALLEL_ATTEMPTS,
+        lock_pause: Duration::from_millis(1),
     }
 }
 
@@ -731,10 +731,15 @@ async fn a_held_audit_lock_refuses_with_the_named_busy_error_before_any_database
     let mut rig = rig().await?;
     let held = open_audit_file(&cli_log(&rig))?;
     held.try_lock()?;
-    let issued = ran(&command(&rig, "issue", "acme", USER, &[]), &deps()).await?;
+    let impatient = Deps {
+        lock_attempts: TEST_LOCK_ATTEMPTS,
+        lock_pause: Duration::ZERO,
+        ..deps()
+    };
+    let issued = ran(&command(&rig, "issue", "acme", USER, &[]), &impatient).await?;
     assert_eq!((issued.code, issued.out.as_str()), (1, ""));
     assert!(issued.err.contains("cli audit log busy"), "{}", issued.err);
-    let revoked = ran(&command(&rig, "revoke", "acme", USER, &[]), &deps()).await?;
+    let revoked = ran(&command(&rig, "revoke", "acme", USER, &[]), &impatient).await?;
     assert!(revoked.err.contains("cli audit log busy"));
     assert!(statements(&mut rig).is_empty());
     drop(held);
