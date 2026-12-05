@@ -154,6 +154,7 @@ fn logged(settings: Option<&str>) -> Result<Logged, Box<dyn std::error::Error>> 
             context: context(),
             isolation: isolation_env(root.path())?,
             restart: Arc::new(tokio::sync::Notify::new()),
+            last_isolate: tokio::sync::Mutex::new(None),
         },
         log_path,
         _root: root,
@@ -206,10 +207,7 @@ fn the_status_line_names_the_version_and_the_digest_of_exactly_the_bytes_read() 
     fs::write(root.path().join("other.yaml"), other)?;
     let from_path = collect_status(root.path(), open_plain)?;
     let digest = hex_text(&executable_digest(GOOD.as_bytes()));
-    assert_eq!(
-        from_path,
-        format!("isolation=unsupported version={AGENT_WINDOWS_VERSION} settings_sha256={digest}")
-    );
+    assert_eq!(from_path, format!("version={AGENT_WINDOWS_VERSION} settings_sha256={digest}"));
     let from_handle = collect_status(root.path(), open_other)?;
     let other_digest = hex_text(&executable_digest(other.as_bytes()));
     assert!(from_handle.ends_with(&format!("settings_sha256={other_digest}")), "{from_handle}");
@@ -272,7 +270,7 @@ fn the_judged_read_of_the_platform_names_a_missing_file_refused() -> TestResult 
     let root = tempdir()?;
     assert_eq!(judged_status(root.path()), Err(REASON_SETTINGS_REFUSED));
     fs::write(root.path().join("settings.yaml"), GOOD)?;
-    assert!(judged_status(root.path())?.starts_with("isolation=unsupported version="));
+    assert!(judged_status(root.path())?.starts_with("version="));
     Ok(())
 }
 
@@ -297,7 +295,10 @@ async fn a_ping_is_pong_and_a_status_order_reads_the_settings_on_the_blocking_po
         },
     )
     .await?;
-    assert!(status.starts_with("isolation=unsupported version="), "{status}");
+    assert!(
+        status.starts_with("isolation=active range=checked read=ok foreign_sublayers=0 hard_permits=0 callouts=0 last_isolate=none last_isolate_sequence=none version="),
+        "{status}"
+    );
     Ok(())
 }
 
@@ -384,6 +385,7 @@ async fn a_settled_order_is_audited_once_and_a_failing_audit_is_logged_not_fatal
         context: context(),
         isolation: isolation_env(&made.env.state_dir)?,
         restart: Arc::new(tokio::sync::Notify::new()),
+        last_isolate: tokio::sync::Mutex::new(None),
     };
     settle_order(
         &broken,

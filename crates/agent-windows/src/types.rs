@@ -88,14 +88,27 @@ pub type CyclesFn = for<'a> fn(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = u64> + 'a>>;
 
 
-/// The isolate call of sys-windows, or a test double.
-pub type IsolateFn = fn(&sys_windows::isolation_types::IsolationPlan) -> Result<(), sys_windows::isolation_types::IsolationError>;
-
-
-/// The isolation read-back of sys-windows, or a test double.
-pub type IsolationStatusFn = fn(
+/// The isolate call of sys-windows with the range already read, or a test double.
+pub type IsolateWithFn = fn(
     &sys_windows::isolation_types::IsolationPlan,
-) -> Result<sys_windows::isolation_types::IsolationStatus, sys_windows::isolation_types::IsolationError>;
+    &sys_windows::isolation_types::PortRanges,
+) -> Result<(), sys_windows::isolation_types::IsolationError>;
+
+
+/// The isolation listing of sys-windows (`None` ranges judge the installed range alone), or a test double.
+pub type ListingFn = fn(
+    &sys_windows::isolation_types::IsolationPlan,
+    Option<&sys_windows::isolation_types::PortRanges>,
+) -> Result<sys_windows::isolation_types::ListedStatus, sys_windows::isolation_types::IsolationError>;
+
+
+/// The capped read of the machine's dynamic port range, or a test double.
+pub type RangeReadFn =
+    fn(&sys_windows::types::RangeWorkers) -> Result<sys_windows::isolation_types::PortRanges, sys_windows::isolation_types::IsolationError>;
+
+
+/// The last Isolate order of this run: its sequence and its outcome word; none before the first.
+pub type LastIsolate = Option<(u64, Result<(), &'static str>)>;
 
 
 /// What an `Isolate` order settled to: the status line or the fixed reason, and the fixed word for the filters when they were looked at.

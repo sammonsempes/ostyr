@@ -13,15 +13,17 @@ use agent::install_agent_file;
 use agent_channel::spool_dirs::accept_any_entries;
 use agent_windows::dispatch::{run_admin_worker, run_settled, AdminEnv, AdminKind, AdminOrder, COMMAND_DECLARED_KEYS, MAX_ORDER_POLLS};
 use agent_windows::isolation::{
-    apply, channel_listed, counts_text, engine_missing_isolate, engine_missing_status, filters_word, isolate_order, prepare, reason_of,
-    settle_applied, state_check, state_word, Applied, IsolationEnv, FILTERS_ABSENT, FILTERS_APPLIED, FILTERS_UNKNOWN, ISOLATE_FN,
-    ISOLATION_STATUS_FN, REASON_ENDPOINT_NOT_LISTED, REASON_FAILED, REASON_MISMATCH, REASON_PLAN_REFUSED, REASON_STATE_ABSENT, REASON_STATE_REFUSED,
-    REASON_WFP_UNAVAILABLE, STATE_ABSENT, STATE_ACTIVE, STATE_ACTIVE_OVERRIDABLE, STATE_MISMATCH, STATE_UNKNOWN,
+    apply, channel_listed, counts_text, engine_missing_isolate, engine_missing_listing, engine_missing_range, filters_word, head_text, isolate_order,
+    isolation_head, prepare, range_word, read_listing, read_word, reason_of, settle_applied, state_check, state_word, Applied, IsolationEnv,
+    FILTERS_ABSENT, FILTERS_APPLIED, FILTERS_UNKNOWN, ISOLATE_FN, ISOLATION_READ_SECONDS, LISTING_FN, MAX_RANGE_WORKERS, MAX_STATUS_READS, RANGE_FN,
+    READ_BUSY, READ_FAILED, READ_PLAN_REFUSED, READ_TIMEOUT, READ_WFP_UNAVAILABLE, REASON_ENDPOINT_NOT_LISTED, REASON_FAILED, REASON_MISMATCH,
+    REASON_PLAN_REFUSED, REASON_RANGE_UNAVAILABLE, REASON_STATE_ABSENT, REASON_STATE_REFUSED, REASON_WFP_UNAVAILABLE, STATE_ABSENT, STATE_ACTIVE,
+    STATE_ACTIVE_OVERRIDABLE, STATE_MISMATCH, STATE_UNKNOWN,
 };
 use agent_windows::serve::{admin_env, start_site, Started};
 use core_audit::log::genesis_log;
 use core_config::reload::{ReloadContext, RELOAD_DECLARED_KEYS};
-use isolation::{agent_with, applied, isolated, isolation_env, LISTED_SERVER};
+use isolation::{agent_with, applied, isolated, isolation_env, listed_isolated, machine_ranges, ranged, LISTED_SERVER, WORKER_CAP};
 use std::fs::{self, OpenOptions};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -33,7 +35,9 @@ use sys_windows::isolation_types::{
     Field, Finding, IsolationError, IsolationPlan, IsolationStatus, Layer, MatchType, MismatchReason, ObjectFault, PlanFault, PortRange, PortRanges,
     Verdict,
 };
-use sys_windows::types::DirAclError;
+use sys_windows::isolation_types::{ListedStatus, PortRangeFault, RangeCheck};
+use sys_windows::range_workers::{claim_worker, range_workers};
+use sys_windows::types::{DirAclError, RangeWorkers};
 use tempfile::tempdir;
 use types::TestResult;
 
@@ -56,6 +60,9 @@ const CAP: usize = 5;
 const SECOND: u64 = 2;
 
 
+const EXPECTED_CAP: usize = 2;
+
+
 const LOW: u16 = 49_152;
 
 
@@ -76,22 +83,22 @@ fn windows_failure() -> IsolationError {
 }
 
 
-fn failing(_plan: &IsolationPlan) -> Result<(), IsolationError> {
+fn failing(_plan: &IsolationPlan, _ranges: &PortRanges) -> Result<(), IsolationError> {
     Err(windows_failure())
 }
 
 
-fn unavailable(_plan: &IsolationPlan) -> Result<(), IsolationError> {
+fn unavailable(_plan: &IsolationPlan, _ranges: &PortRanges) -> Result<(), IsolationError> {
     Err(IsolationError::EngineUnavailable { code: ENGINE_CODE })
 }
 
 
-fn mismatching(_plan: &IsolationPlan) -> Result<(), IsolationError> {
+fn mismatching(_plan: &IsolationPlan, _ranges: &PortRanges) -> Result<(), IsolationError> {
     Err(IsolationError::Mismatch(MismatchReason::Differs { missing: 1, extra: 1 }))
 }
 
 
-fn panicking(_plan: &IsolationPlan) -> Result<(), IsolationError> {
+fn panicking(_plan: &IsolationPlan, _ranges: &PortRanges) -> Result<(), IsolationError> {
     std::panic::resume_unwind(Box::new(ZERO_BYTE))
 }
 
@@ -101,6 +108,47 @@ fn absent(_plan: &IsolationPlan) -> Result<IsolationStatus, IsolationError> {
         verdict: Verdict::Absent,
         findings: Vec::new(),
     })
+}
+
+
+fn listed_absent(plan: &IsolationPlan, _ranges: Option<&PortRanges>) -> Result<ListedStatus, IsolationError> {
+    absent(plan).map(|status| ListedStatus {
+        status,
+        range: RangeCheck::Checked,
+    })
+}
+
+
+fn listed_unreadable(_plan: &IsolationPlan, _ranges: Option<&PortRanges>) -> Result<ListedStatus, IsolationError> {
+    Err(windows_failure())
+}
+
+
+fn listed_unavailable(_plan: &IsolationPlan, _ranges: Option<&PortRanges>) -> Result<ListedStatus, IsolationError> {
+    Err(IsolationError::EngineUnavailable { code: ENGINE_CODE })
+}
+
+
+fn listed_panicking(_plan: &IsolationPlan, _ranges: Option<&PortRanges>) -> Result<ListedStatus, IsolationError> {
+    std::panic::resume_unwind(Box::new(ZERO_BYTE))
+}
+
+
+fn listed_refused(_plan: &IsolationPlan, _ranges: Option<&PortRanges>) -> Result<ListedStatus, IsolationError> {
+    Err(IsolationError::EmptyPlan)
+}
+
+
+fn listed_overridable(plan: &IsolationPlan, ranges: Option<&PortRanges>) -> Result<ListedStatus, IsolationError> {
+    overridable(plan).map(|status| ListedStatus {
+        status,
+        range: ranges.map_or(RangeCheck::Unverified, |_given| RangeCheck::Checked),
+    })
+}
+
+
+fn range_unreadable(_workers: &RangeWorkers) -> Result<PortRanges, IsolationError> {
+    Err(IsolationError::PortRange(PortRangeFault::Unreadable))
 }
 
 
@@ -179,6 +227,8 @@ fn the_fixed_reason_of_each_error_never_carries_its_text() -> TestResult {
     );
     assert_eq!(reason_of(&IsolationError::Mismatch(MismatchReason::PortRangeChanged)), REASON_MISMATCH);
     assert_eq!(reason_of(&windows_failure()), REASON_FAILED);
+    assert_eq!(reason_of(&IsolationError::PortRange(PortRangeFault::Busy)), REASON_RANGE_UNAVAILABLE);
+    assert_eq!(reason_of(&IsolationError::PortRange(PortRangeFault::Timeout)), REASON_RANGE_UNAVAILABLE);
     assert_eq!(reason_of(&IsolationError::Unrenderable), REASON_FAILED);
     Ok(())
 }
@@ -233,7 +283,7 @@ fn every_check_runs_before_any_wfp_call_and_names_its_reason() -> TestResult {
     let root = tempdir()?;
     let failing_env = |env: IsolationEnv| IsolationEnv {
         isolate: failing,
-        status: unreadable,
+        listing: listed_unreadable,
         ..env
     };
     assert_eq!(prepare(&failing_env(isolation_env(root.path())?)).err(), Some(REASON_STATE_ABSENT));
@@ -268,7 +318,7 @@ async fn a_refused_order_never_reaches_the_wfp_calls() -> TestResult {
     let root = tempdir()?;
     let loud = |env: IsolationEnv| IsolationEnv {
         isolate: failing,
-        status: unreadable,
+        listing: listed_unreadable,
         ..env
     };
     let unlisted = loud(IsolationEnv {
@@ -288,17 +338,18 @@ fn the_read_back_runs_once_after_an_apply_that_may_have_left_filters_and_never_a
     let plan = IsolationPlan {
         endpoints: vec![address(LISTED_SERVER)?],
     };
-    let done = apply(applied, isolated, &plan);
+    let workers = range_workers(WORKER_CAP);
+    let done = apply((applied, listed_isolated, ranged), &workers, &plan);
     assert!(done.applied.is_ok() && matches!(done.read, Some(Ok(_))));
-    assert!(apply(unavailable, isolated, &plan).read.is_none());
-    assert!(apply(refused_plan, isolated, &plan).read.is_none());
-    assert!(apply(mismatching, isolated, &plan).read.is_some());
-    assert!(apply(failing, absent, &plan).read.is_some());
+    assert!(apply((unavailable, listed_isolated, ranged), &workers, &plan).read.is_none());
+    assert!(apply((refused_plan, listed_isolated, ranged), &workers, &plan).read.is_none());
+    assert!(apply((mismatching, listed_isolated, ranged), &workers, &plan).read.is_some());
+    assert!(apply((failing, listed_absent, ranged), &workers, &plan).read.is_some());
     Ok(())
 }
 
 
-fn refused_plan(_plan: &IsolationPlan) -> Result<(), IsolationError> {
+fn refused_plan(_plan: &IsolationPlan, _ranges: &PortRanges) -> Result<(), IsolationError> {
     Err(IsolationError::EmptyPlan)
 }
 
@@ -400,7 +451,7 @@ async fn the_order_applies_on_the_blocking_pool_and_reports_what_the_read_back_f
     assert_eq!(filters, Some(FILTERS_APPLIED));
     let broken = IsolationEnv {
         isolate: failing,
-        status: absent,
+        listing: listed_absent,
         ..with_state(root.path())?
     };
     assert_eq!(isolate_order(&broken).await, (Err(REASON_FAILED), Some(FILTERS_ABSENT)));
@@ -437,14 +488,14 @@ struct Logged {
 }
 
 
-fn logged(isolate: agent_windows::types::IsolateFn, status: agent_windows::types::IsolationStatusFn) -> Result<Logged, Box<dyn std::error::Error>> {
+fn logged(isolate: agent_windows::types::IsolateWithFn, listing: agent_windows::types::ListingFn) -> Result<Logged, Box<dyn std::error::Error>> {
     let root = tempdir()?;
     fs::write(root.path().join("settings.yaml"), "audit_file: audit-log\n")?;
     let log_path = root.path().join("channel.log");
     let writer = OpenOptions::new().create(true).append(true).open(&log_path)?;
     let isolation = IsolationEnv {
         isolate,
-        status,
+        listing,
         ..with_state(root.path())?
     };
     Ok(Logged {
@@ -461,6 +512,7 @@ fn logged(isolate: agent_windows::types::IsolateFn, status: agent_windows::types
             },
             isolation,
             restart: Arc::new(tokio::sync::Notify::new()),
+            last_isolate: tokio::sync::Mutex::new(None),
         },
         log_path,
         _root: root,
@@ -482,15 +534,15 @@ async fn audited(made: &Logged) -> Result<String, Box<dyn std::error::Error>> {
 
 #[tokio::test]
 async fn the_audit_record_of_an_isolate_reads_back_the_filters_word_and_never_redacts_it() -> TestResult {
-    let done_ok = audited(&logged(applied, isolated)?).await?;
+    let done_ok = audited(&logged(applied, listed_isolated)?).await?;
     assert!(done_ok.contains("command.isolate") && done_ok.contains("sequence 9"), "{done_ok}");
     assert!(done_ok.contains("filters_applied") && !done_ok.contains("REDACTED"), "{done_ok}");
-    let failed = audited(&logged(mismatching, isolated)?).await?;
+    let failed = audited(&logged(mismatching, listed_isolated)?).await?;
     assert!(failed.contains("\"reason\":\"mismatch\"") || failed.contains("mismatch"), "{failed}");
     assert!(failed.contains("filters_applied") && !failed.contains("REDACTED"), "{failed}");
-    let gone = audited(&logged(failing, absent)?).await?;
+    let gone = audited(&logged(failing, listed_absent)?).await?;
     assert!(gone.contains("filters_absent"), "{gone}");
-    let refused = audited(&logged(unavailable, isolated)?).await?;
+    let refused = audited(&logged(unavailable, listed_isolated)?).await?;
     assert!(refused.contains("wfp_unavailable") && !refused.contains("filters"), "{refused}");
     Ok(())
 }
@@ -498,7 +550,7 @@ async fn the_audit_record_of_an_isolate_reads_back_the_filters_word_and_never_re
 
 #[tokio::test]
 async fn run_settled_gives_no_filters_word_to_the_other_orders() -> TestResult {
-    let made = logged(applied, isolated)?;
+    let made = logged(applied, listed_isolated)?;
     let ping = run_settled(
         &made.env,
         AdminOrder {
@@ -516,7 +568,7 @@ async fn run_settled_gives_no_filters_word_to_the_other_orders() -> TestResult {
         },
     )
     .await;
-    assert!(status.0?.starts_with("isolation=unsupported") && status.1.is_none());
+    assert!(status.0?.starts_with("isolation=active range=checked read=ok") && status.1.is_none());
     Ok(())
 }
 
@@ -524,10 +576,23 @@ async fn run_settled_gives_no_filters_word_to_the_other_orders() -> TestResult {
 #[test]
 fn off_windows_the_production_calls_say_the_engine_is_missing() -> TestResult {
     let one = plan()?;
-    assert!(matches!(engine_missing_isolate(&one), Err(IsolationError::EngineUnavailable { code: 0 })));
-    assert!(matches!(engine_missing_status(&one), Err(IsolationError::EngineUnavailable { code: 0 })));
-    assert!(matches!((ISOLATE_FN)(&one), Err(IsolationError::EngineUnavailable { .. })));
-    assert!(matches!((ISOLATION_STATUS_FN)(&one), Err(IsolationError::EngineUnavailable { .. })));
+    let ranges = machine_ranges();
+    let workers = range_workers(WORKER_CAP);
+    assert!(matches!(
+        engine_missing_isolate(&one, &ranges),
+        Err(IsolationError::EngineUnavailable { code: 0 })
+    ));
+    assert!(matches!(
+        engine_missing_listing(&one, None),
+        Err(IsolationError::EngineUnavailable { code: 0 })
+    ));
+    assert!(matches!(
+        engine_missing_range(&workers),
+        Err(IsolationError::EngineUnavailable { code: 0 })
+    ));
+    assert!(matches!((ISOLATE_FN)(&one, &ranges), Err(IsolationError::EngineUnavailable { .. })));
+    assert!(matches!((LISTING_FN)(&one, Some(&ranges)), Err(IsolationError::EngineUnavailable { .. })));
+    assert!(matches!((RANGE_FN)(&workers), Err(IsolationError::EngineUnavailable { .. })));
     Ok(())
 }
 
@@ -551,6 +616,10 @@ fn the_production_admin_env_uses_the_session_endpoints_and_an_unreadable_one_lis
     let (state, spool) = site(root.path())?;
     let started = start_site(&state, &spool, accept_any_entries)?;
     let env = admin_env(&started, &state, accept_any_entries, Arc::new(tokio::sync::Notify::new()));
+    assert_eq!(env.isolation.read_timeout, std::time::Duration::from_secs(ISOLATION_READ_SECONDS));
+    assert_eq!(claim_pair(&env.isolation.workers), EXPECTED_CAP);
+    assert_eq!(claim_pair(&env.isolation.reads), EXPECTED_CAP);
+    assert_eq!((MAX_RANGE_WORKERS, MAX_STATUS_READS), (EXPECTED_CAP, EXPECTED_CAP));
     assert_eq!(env.isolation.channel, vec![address("127.0.0.1:8443")?]);
     assert_eq!(env.isolation.agent.tenant, "lab");
     let broken = Started {
@@ -574,11 +643,297 @@ async fn redial_asked(made: &Logged, kind: AdminKind) -> bool {
 
 #[tokio::test]
 async fn a_successful_isolate_asks_the_channel_to_redial_and_nothing_else_does() -> TestResult {
-    assert!(redial_asked(&logged(applied, isolated)?, AdminKind::Isolate).await);
-    assert!(!redial_asked(&logged(mismatching, isolated)?, AdminKind::Isolate).await);
-    assert!(!redial_asked(&logged(failing, absent)?, AdminKind::Isolate).await);
-    assert!(!redial_asked(&logged(unavailable, isolated)?, AdminKind::Isolate).await);
-    assert!(!redial_asked(&logged(applied, isolated)?, AdminKind::Ping).await);
-    assert!(!redial_asked(&logged(applied, isolated)?, AdminKind::CollectStatus).await);
+    assert!(redial_asked(&logged(applied, listed_isolated)?, AdminKind::Isolate).await);
+    assert!(!redial_asked(&logged(mismatching, listed_isolated)?, AdminKind::Isolate).await);
+    assert!(!redial_asked(&logged(failing, listed_absent)?, AdminKind::Isolate).await);
+    assert!(!redial_asked(&logged(unavailable, listed_isolated)?, AdminKind::Isolate).await);
+    assert!(!redial_asked(&logged(applied, listed_isolated)?, AdminKind::Ping).await);
+    assert!(!redial_asked(&logged(applied, listed_isolated)?, AdminKind::CollectStatus).await);
+    Ok(())
+}
+
+
+fn claim_pair(workers: &RangeWorkers) -> usize {
+    let claims: Vec<_> = (0..=MAX_STATUS_READS.max(MAX_RANGE_WORKERS) + 1)
+        .map_while(|_| claim_worker(workers))
+        .collect();
+    claims.len()
+}
+
+
+#[test]
+fn the_range_is_read_once_and_the_apply_and_the_read_back_both_get_exactly_that_range() -> TestResult {
+    let workers = range_workers(WORKER_CAP);
+    let done = apply((applied, listed_isolated, ranged), &workers, &plan()?);
+    assert!(done.applied.is_ok(), "the apply got another range");
+    assert!(matches!(done.read, Some(Ok(_))), "the read-back got another range");
+    Ok(())
+}
+
+
+fn listed_only_with_range(plan: &IsolationPlan, ranges: Option<&PortRanges>) -> Result<ListedStatus, IsolationError> {
+    match ranges {
+        Some(_) => listed_isolated(plan, ranges),
+        None => Err(IsolationError::EmptyPlan),
+    }
+}
+
+
+#[test]
+fn the_read_back_of_an_apply_is_never_asked_without_the_range() -> TestResult {
+    let workers = range_workers(WORKER_CAP);
+    let done = apply((applied, listed_only_with_range, ranged), &workers, &plan()?);
+    assert!(matches!(done.read, Some(Ok(_))), "the read-back was asked without the range");
+    Ok(())
+}
+
+
+fn ranged_through_pool(workers: &RangeWorkers) -> Result<PortRanges, IsolationError> {
+    match claim_worker(workers) {
+        Some(_claim) => ranged(workers),
+        None => Err(IsolationError::PortRange(PortRangeFault::Busy)),
+    }
+}
+
+
+#[tokio::test]
+async fn the_status_range_read_draws_on_the_shared_range_pool() -> TestResult {
+    let root = tempdir()?;
+    let env = IsolationEnv {
+        range: ranged_through_pool,
+        workers: range_workers(1),
+        ..with_state(root.path())?
+    };
+    assert!(isolation_head(&env).await.starts_with("isolation=active range=checked read=ok"));
+    let held = claim_worker(&env.workers).ok_or("the pool had no free slot")?;
+    assert!(isolation_head(&env).await.starts_with("isolation=active range=unverified read=ok"));
+    drop(held);
+    assert!(isolation_head(&env).await.starts_with("isolation=active range=checked read=ok"));
+    Ok(())
+}
+
+
+fn ranged_once(workers: &RangeWorkers) -> Result<PortRanges, IsolationError> {
+    match claim_worker(workers) {
+        Some(claim) => {
+            std::mem::forget(claim);
+            ranged(workers)
+        }
+        None => Err(IsolationError::PortRange(PortRangeFault::Busy)),
+    }
+}
+
+
+#[test]
+fn the_range_is_asked_for_exactly_once_per_apply() -> TestResult {
+    let workers = range_workers(1);
+    let done = apply((applied, listed_isolated, ranged_once), &workers, &plan()?);
+    assert!(done.applied.is_ok() && matches!(done.read, Some(Ok(_))), "a second range read was made");
+    Ok(())
+}
+
+
+#[test]
+fn no_range_means_no_apply_and_no_read_back_and_a_named_reason_without_a_filters_word() -> TestResult {
+    let workers = range_workers(WORKER_CAP);
+    let done = apply((panicking, listed_isolated, range_unreadable), &workers, &plan()?);
+    assert!(matches!(done.applied, Err(IsolationError::PortRange(PortRangeFault::Unreadable))) && done.read.is_none());
+    assert_eq!(settle_applied(done), (Err(REASON_RANGE_UNAVAILABLE), None));
+    Ok(())
+}
+
+
+fn text_of(answer: &Result<ListedStatus, &'static str>) -> String {
+    head_text(answer)
+}
+
+
+#[test]
+fn the_head_of_the_status_line_is_fixed_words_and_counts_only() -> TestResult {
+    let checked = listed_overridable(&plan()?, Some(&machine_ranges()));
+    assert_eq!(
+        text_of(&checked.map_err(|_| READ_FAILED)),
+        "isolation=active_overridable range=checked read=ok foreign_sublayers=0 hard_permits=1 callouts=0"
+    );
+    let unverified = listed_overridable(&plan()?, None);
+    assert!(text_of(&unverified.map_err(|_| READ_FAILED)).contains("range=unverified"));
+    let absent_listing = listed_absent(&plan()?, None);
+    assert!(text_of(&absent_listing.map_err(|_| READ_FAILED)).starts_with("isolation=absent range=checked read=ok"));
+    [READ_PLAN_REFUSED, READ_WFP_UNAVAILABLE, READ_FAILED, READ_TIMEOUT, READ_BUSY]
+        .iter()
+        .for_each(|word| {
+            assert_eq!(text_of(&Err(word)), format!("isolation=unknown range=none read={word}"));
+        });
+    assert_eq!(range_word(RangeCheck::Checked), "checked");
+    assert_eq!(range_word(RangeCheck::Unverified), "unverified");
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_read_is_a_named_word_and_never_the_state_absent() -> TestResult {
+    assert_eq!(read_word(&IsolationError::EmptyPlan), READ_PLAN_REFUSED);
+    assert_eq!(read_word(&IsolationError::EngineUnavailable { code: 1 }), READ_WFP_UNAVAILABLE);
+    assert_eq!(read_word(&windows_failure()), READ_FAILED);
+    assert_eq!(read_word(&IsolationError::PortRange(PortRangeFault::Busy)), READ_FAILED);
+    let root = tempdir()?;
+    let env = with_state(root.path())?;
+    let workers = range_workers(WORKER_CAP);
+    let failed = read_listing(&env.agent, (listed_unreadable, ranged), &workers);
+    assert_eq!(failed.err(), Some(READ_FAILED));
+    let refused = read_listing(&env.agent, (listed_refused, ranged), &workers);
+    assert_eq!(refused.err(), Some(READ_PLAN_REFUSED));
+    let unparsable = agent_with(root.path(), "not-an-endpoint")?;
+    assert_eq!(
+        read_listing(&unparsable, (listed_isolated, ranged), &workers).err(),
+        Some(READ_PLAN_REFUSED)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_range_read_lists_without_it_and_says_so() -> TestResult {
+    let root = tempdir()?;
+    let env = with_state(root.path())?;
+    let workers = range_workers(WORKER_CAP);
+    let listed = read_listing(&env.agent, (listed_isolated, range_unreadable), &workers).map_err(|word| word.to_owned())?;
+    assert_eq!(listed.range, RangeCheck::Unverified);
+    let checked = read_listing(&env.agent, (listed_isolated, ranged), &workers).map_err(|word| word.to_owned())?;
+    assert_eq!(checked.range, RangeCheck::Checked);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_isolation_head_names_every_read_outcome() -> TestResult {
+    let root = tempdir()?;
+    let env = with_state(root.path())?;
+    assert!(isolation_head(&env).await.starts_with("isolation=active range=checked read=ok"));
+    let down = IsolationEnv {
+        listing: listed_unavailable,
+        ..with_state(root.path())?
+    };
+    assert_eq!(isolation_head(&down).await, "isolation=unknown range=none read=wfp_unavailable");
+    let broken = IsolationEnv {
+        listing: listed_unreadable,
+        ..with_state(root.path())?
+    };
+    assert_eq!(isolation_head(&broken).await, "isolation=unknown range=none read=failed");
+    let crashed = IsolationEnv {
+        listing: listed_panicking,
+        ..with_state(root.path())?
+    };
+    assert_eq!(isolation_head(&crashed).await, "isolation=unknown range=none read=failed");
+    let none = IsolationEnv {
+        reads: range_workers(0),
+        ..with_state(root.path())?
+    };
+    assert_eq!(isolation_head(&none).await, "isolation=unknown range=none read=busy");
+    let fallback = IsolationEnv {
+        range: range_unreadable,
+        ..with_state(root.path())?
+    };
+    assert!(isolation_head(&fallback).await.starts_with("isolation=active range=unverified read=ok"));
+    Ok(())
+}
+
+
+static GATE: std::sync::LazyLock<std::sync::Barrier> = std::sync::LazyLock::new(|| std::sync::Barrier::new(2));
+
+
+fn listed_held(plan: &IsolationPlan, ranges: Option<&PortRanges>) -> Result<ListedStatus, IsolationError> {
+    GATE.wait();
+    listed_isolated(plan, ranges)
+}
+
+
+const SHORT_READ_MILLIS: u64 = 20;
+
+
+const HANG_GUARD_SECONDS: u64 = 60;
+
+
+#[test]
+fn a_read_that_does_not_answer_is_cut_abandoned_and_keeps_its_slot_until_it_ends() -> TestResult {
+    let root = tempdir()?;
+    let env = IsolationEnv {
+        listing: listed_held,
+        read_timeout: std::time::Duration::from_millis(SHORT_READ_MILLIS),
+        reads: range_workers(1),
+        ..with_state(root.path())?
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+    let guard = std::time::Duration::from_secs(HANG_GUARD_SECONDS);
+    let heads = runtime.block_on(async {
+        let first = tokio::time::timeout(guard, isolation_head(&env)).await;
+        let second = tokio::time::timeout(guard, isolation_head(&env)).await;
+        let _release = std::thread::spawn(|| GATE.wait());
+        (first, second)
+    });
+    runtime.shutdown_timeout(guard);
+    assert_eq!(heads.0?, "isolation=unknown range=none read=timeout");
+    assert_eq!(heads.1?, "isolation=unknown range=none read=busy");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_last_isolate_is_kept_for_every_outcome_and_only_by_an_isolate() -> TestResult {
+    let ask = |kind: AdminKind, sequence: u64| AdminOrder { kind, sequence };
+    let made = logged(applied, listed_isolated)?;
+    assert!(made.env.last_isolate.lock().await.is_none());
+    let (queue, orders) = agent_windows::dispatch::admin_queue();
+    queue.try_send(ask(AdminKind::Isolate, SEQUENCE))?;
+    drop(queue);
+    run_admin_worker(orders, &made.env, &AtomicBool::new(false), MAX_ORDER_POLLS).await;
+    assert_eq!(*made.env.last_isolate.lock().await, Some((SEQUENCE, Ok(()))));
+    let status = run_settled(&made.env, ask(AdminKind::CollectStatus, SECOND)).await.0?;
+    assert!(status.contains("last_isolate=ok last_isolate_sequence=9 version="), "{status}");
+    let failing_run = logged(failing, listed_absent)?;
+    let (failed_queue, failed_orders) = agent_windows::dispatch::admin_queue();
+    failed_queue.try_send(ask(AdminKind::Isolate, SECOND))?;
+    drop(failed_queue);
+    run_admin_worker(failed_orders, &failing_run.env, &AtomicBool::new(false), MAX_ORDER_POLLS).await;
+    assert_eq!(*failing_run.env.last_isolate.lock().await, Some((SECOND, Err(REASON_FAILED))));
+    let failed_status = run_settled(&failing_run.env, ask(AdminKind::CollectStatus, 1)).await.0?;
+    assert!(
+        failed_status.contains("last_isolate=failed:failed last_isolate_sequence=2 version="),
+        "{failed_status}"
+    );
+    let (ping_queue, ping_orders) = agent_windows::dispatch::admin_queue();
+    ping_queue.try_send(ask(AdminKind::Ping, 1))?;
+    drop(ping_queue);
+    run_admin_worker(ping_orders, &failing_run.env, &AtomicBool::new(false), MAX_ORDER_POLLS).await;
+    assert_eq!(*failing_run.env.last_isolate.lock().await, Some((SECOND, Err(REASON_FAILED))));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refusal_before_any_wfp_call_and_a_missing_range_are_also_the_last_isolate() -> TestResult {
+    let made = logged(applied, listed_isolated)?;
+    fs::remove_file(made.env.isolation.agent.state_file.clone())?;
+    let (queue, orders) = agent_windows::dispatch::admin_queue();
+    queue.try_send(AdminOrder {
+        kind: AdminKind::Isolate,
+        sequence: SEQUENCE,
+    })?;
+    drop(queue);
+    run_admin_worker(orders, &made.env, &AtomicBool::new(false), MAX_ORDER_POLLS).await;
+    assert_eq!(*made.env.last_isolate.lock().await, Some((SEQUENCE, Err(REASON_STATE_ABSENT))));
+    let no_range = logged(applied, listed_isolated)?;
+    let mut env = no_range.env;
+    env.isolation.range = range_unreadable;
+    let (range_queue, range_orders) = agent_windows::dispatch::admin_queue();
+    range_queue.try_send(AdminOrder {
+        kind: AdminKind::Isolate,
+        sequence: SECOND,
+    })?;
+    drop(range_queue);
+    run_admin_worker(range_orders, &env, &AtomicBool::new(false), MAX_ORDER_POLLS).await;
+    assert_eq!(*env.last_isolate.lock().await, Some((SECOND, Err(REASON_RANGE_UNAVAILABLE))));
+    let line = fs::read_to_string(&no_range.log_path)?;
+    assert!(line.contains(REASON_RANGE_UNAVAILABLE) && !line.contains("filters"), "{line}");
     Ok(())
 }

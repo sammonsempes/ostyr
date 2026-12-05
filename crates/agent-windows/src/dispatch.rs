@@ -2,9 +2,9 @@
 
 use crate::agent_file::platform_openers;
 use crate::install::hex_text;
-use crate::isolation::{isolate_order, IsolationEnv};
+use crate::isolation::{isolate_order, isolation_head, IsolationEnv};
 use crate::settings::{alphabet_text, parse_settings, settings_path, validate_settings, MAX_SETTINGS_BYTES};
-use crate::types::{OpenFn, Settled, StatusFn};
+use crate::types::{LastIsolate, OpenFn, Settled, StatusFn};
 use agent_channel::model::ExecuteRefusal;
 use agent_channel::types::ExecuteFn;
 use core_audit::log::{append_declared, AuditLog};
@@ -18,7 +18,7 @@ use std::sync::Arc;
 use sys_windows::service_plan::executable_digest;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
-use tokio::sync::Notify;
+use tokio::sync::{Mutex, Notify};
 use tracing::{error, info, warn};
 
 
@@ -75,6 +75,7 @@ pub struct AdminEnv {
     pub context: ReloadContext,
     pub isolation: IsolationEnv,
     pub restart: Arc<Notify>,
+    pub last_isolate: Mutex<LastIsolate>,
 }
 
 
@@ -118,6 +119,16 @@ pub fn admin_execute_fn(queue: Sender<AdminOrder>, kind: AdminKind) -> Box<Execu
 }
 
 
+/// The `last_isolate` words of the status line: this run only, `none` before the first Isolate order settled.
+pub fn last_isolate_text(last: &LastIsolate) -> String {
+    match last {
+        None => "last_isolate=none last_isolate_sequence=none".to_owned(),
+        Some((sequence, Ok(()))) => format!("last_isolate=ok last_isolate_sequence={sequence}"),
+        Some((sequence, Err(reason))) => format!("last_isolate=failed:{reason} last_isolate_sequence={sequence}"),
+    }
+}
+
+
 /// Reads `settings.yaml` once through the judged open, at most `MAX_SETTINGS_BYTES + 1` bytes, and parses, validates and digests exactly those bytes.
 pub fn collect_status(state_dir: &Path, open: OpenFn) -> Result<String, &'static str> {
     let path = settings_path(state_dir);
@@ -134,7 +145,7 @@ pub fn collect_status(state_dir: &Path, open: OpenFn) -> Result<String, &'static
     validate_settings(&settings).map_err(|_| REASON_SETTINGS_INVALID)?;
     if within {
         Ok(format!(
-            "isolation=unsupported version={AGENT_WINDOWS_VERSION} settings_sha256={}",
+            "version={AGENT_WINDOWS_VERSION} settings_sha256={}",
             hex_text(&executable_digest(&bytes))
         ))
     } else {
@@ -164,7 +175,14 @@ pub async fn run_settled(env: &AdminEnv, order: AdminOrder) -> Settled {
                 error!(%failure, "the status read did not finish");
                 Err(REASON_SETTINGS_UNREADABLE)
             });
-            (read, None)
+            match read {
+                Ok(tail) => {
+                    let head = isolation_head(&env.isolation).await;
+                    let last = last_isolate_text(&*env.last_isolate.lock().await);
+                    (Ok(format!("{head} {last} {tail}")), None)
+                }
+                Err(reason) => (Err(reason), None),
+            }
         }
         AdminKind::Isolate => isolate_order(&env.isolation).await,
     }
@@ -214,6 +232,9 @@ pub async fn settle_order(env: &AdminEnv, order: AdminOrder) {
     append_declared(&env.audit, command_entry(&env.context, order, &outcome, filters), &COMMAND_DECLARED_KEYS)
         .inspect_err(|failure| error!(%failure, "command audit failed"))
         .ok();
+    if order.kind == AdminKind::Isolate {
+        *env.last_isolate.lock().await = Some((sequence, outcome.as_ref().map(|_status| ()).map_err(|reason| *reason)));
+    }
     if order.kind == AdminKind::Isolate && outcome.is_ok() {
         env.restart.notify_one();
     }

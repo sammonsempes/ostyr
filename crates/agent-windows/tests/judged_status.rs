@@ -72,7 +72,7 @@ fn locked_state() -> Result<(TempDir, PathBuf), Box<dyn std::error::Error>> {
 fn the_status_read_accepts_an_installer_shaped_settings_file() -> TestResult {
     let (_parent, state) = locked_state()?;
     let status = (STATUS_FN)(&state)?;
-    assert!(status.starts_with("isolation=unsupported version="), "{status}");
+    assert!(status.starts_with("version="), "{status}");
     Ok(())
 }
 

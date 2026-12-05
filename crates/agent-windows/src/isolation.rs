@@ -1,17 +1,20 @@
 //! The `Isolate` order: the plan is the session's own endpoints, every check runs before any filter, the read-back decides the audit words.
 
-use crate::types::{IsolateFn, IsolationStatusFn, Settled};
+use crate::types::{IsolateWithFn, ListingFn, RangeReadFn, Settled};
 use agent_channel::agent_app::AgentFile;
 use agent_channel::relay::endpoint_addresses;
 use agent_channel::spool_dirs::spool_entry_paths;
 use agent_channel::types::EntriesJudge;
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 use sys_windows::isolation_plan::render_plan;
 use sys_windows::isolation_types::{
-    Action, ConditionValue, Field, FilterSpec, Finding, IsolationError, IsolationPlan, IsolationStatus, Layer, MatchType, PortRange, PortRanges,
-    Verdict,
+    Action, ConditionValue, Field, FilterSpec, Finding, IsolationError, IsolationPlan, IsolationStatus, Layer, ListedStatus, MatchType, PortRange,
+    PortRanges, RangeCheck, Verdict,
 };
-use tracing::{error, warn};
+use sys_windows::range_workers::claim_worker;
+use sys_windows::types::RangeWorkers;
+use tracing::{debug, error, warn};
 
 
 pub const REASON_PLAN_REFUSED: &str = "plan_refused";
@@ -24,6 +27,36 @@ pub const REASON_MISMATCH: &str = "mismatch";
 
 
 pub const REASON_FAILED: &str = "failed";
+
+
+pub const REASON_RANGE_UNAVAILABLE: &str = "range_unavailable";
+
+
+/// Abandoned dynamic range reads allowed at once for the Isolate order.
+pub const MAX_RANGE_WORKERS: usize = 2;
+
+
+/// Abandoned CollectStatus isolation reads allowed at once.
+pub const MAX_STATUS_READS: usize = 2;
+
+
+/// The deadline of one CollectStatus isolation read; the WFP and WMI calls cannot be cancelled, a cut read is abandoned.
+pub const ISOLATION_READ_SECONDS: u64 = 20;
+
+
+pub const READ_PLAN_REFUSED: &str = "plan_refused";
+
+
+pub const READ_WFP_UNAVAILABLE: &str = "wfp_unavailable";
+
+
+pub const READ_FAILED: &str = "failed";
+
+
+pub const READ_TIMEOUT: &str = "timeout";
+
+
+pub const READ_BUSY: &str = "busy";
 
 
 pub const REASON_ENDPOINT_NOT_LISTED: &str = "channel_endpoint_not_listed";
@@ -71,8 +104,12 @@ pub struct IsolationEnv {
     pub agent: AgentFile,
     pub channel: Vec<SocketAddr>,
     pub judge: EntriesJudge,
-    pub isolate: IsolateFn,
-    pub status: IsolationStatusFn,
+    pub isolate: IsolateWithFn,
+    pub listing: ListingFn,
+    pub range: RangeReadFn,
+    pub workers: RangeWorkers,
+    pub reads: RangeWorkers,
+    pub read_timeout: Duration,
 }
 
 
@@ -84,32 +121,53 @@ pub struct Applied {
 
 
 #[cfg(windows)]
-pub const ISOLATE_FN: IsolateFn = sys_windows::isolation_native::isolate;
+pub const ISOLATE_FN: IsolateWithFn = sys_windows::isolation_native::isolate_with;
 
 
 #[cfg(windows)]
-pub const ISOLATION_STATUS_FN: IsolationStatusFn = sys_windows::isolation_native::isolation_status_of;
+pub const LISTING_FN: ListingFn = sys_windows::isolation_native::isolation_listing;
 
 
-/// Off Windows there is no filtering engine: both calls answer `EngineUnavailable`.
+/// The machine's dynamic range under the capped, bounded read of sys-windows.
+#[cfg(windows)]
+pub fn read_range(workers: &RangeWorkers) -> Result<PortRanges, IsolationError> {
+    sys_windows::port_range_native::read_port_ranges_capped(sys_windows::range_workers::PORT_RANGE_DEADLINE, workers)
+}
+
+
+#[cfg(windows)]
+pub const RANGE_FN: RangeReadFn = read_range;
+
+
+/// Off Windows there is no filtering engine: every call answers `EngineUnavailable`.
 #[cfg(not(windows))]
-pub fn engine_missing_isolate(_plan: &IsolationPlan) -> Result<(), IsolationError> {
+pub fn engine_missing_isolate(_plan: &IsolationPlan, _ranges: &PortRanges) -> Result<(), IsolationError> {
     Err(IsolationError::EngineUnavailable { code: 0 })
 }
 
 
 #[cfg(not(windows))]
-pub fn engine_missing_status(_plan: &IsolationPlan) -> Result<IsolationStatus, IsolationError> {
+pub fn engine_missing_listing(_plan: &IsolationPlan, _ranges: Option<&PortRanges>) -> Result<ListedStatus, IsolationError> {
     Err(IsolationError::EngineUnavailable { code: 0 })
 }
 
 
 #[cfg(not(windows))]
-pub const ISOLATE_FN: IsolateFn = engine_missing_isolate;
+pub fn engine_missing_range(_workers: &RangeWorkers) -> Result<PortRanges, IsolationError> {
+    Err(IsolationError::EngineUnavailable { code: 0 })
+}
 
 
 #[cfg(not(windows))]
-pub const ISOLATION_STATUS_FN: IsolationStatusFn = engine_missing_status;
+pub const ISOLATE_FN: IsolateWithFn = engine_missing_isolate;
+
+
+#[cfg(not(windows))]
+pub const LISTING_FN: ListingFn = engine_missing_listing;
+
+
+#[cfg(not(windows))]
+pub const RANGE_FN: RangeReadFn = engine_missing_range;
 
 
 /// The fixed reason of a failed call, never the error text.
@@ -117,6 +175,7 @@ pub fn reason_of(error: &IsolationError) -> &'static str {
     match error {
         IsolationError::EmptyPlan | IsolationError::TooManyEndpoints { .. } | IsolationError::Endpoint { .. } => REASON_PLAN_REFUSED,
         IsolationError::EngineUnavailable { .. } => REASON_WFP_UNAVAILABLE,
+        IsolationError::PortRange(_) => REASON_RANGE_UNAVAILABLE,
         IsolationError::Mismatch(_) => REASON_MISMATCH,
         _ => REASON_FAILED,
     }
@@ -200,17 +259,26 @@ pub fn prepare(env: &IsolationEnv) -> Result<IsolationPlan, &'static str> {
 }
 
 
-/// Applies the plan, then reads it back once unless nothing can have been applied (a refused plan, a stopped engine).
-pub fn apply(isolate: IsolateFn, status: IsolationStatusFn, plan: &IsolationPlan) -> Applied {
-    let applied = isolate(plan);
-    let touched = applied
-        .as_ref()
-        .err()
-        .map(reason_of)
-        .is_none_or(|reason| reason == REASON_MISMATCH || reason == REASON_FAILED);
-    Applied {
-        read: touched.then(|| status(plan)),
-        applied,
+/// Reads the range once, applies the plan with it, then reads it back with the same range unless nothing can have been applied (no range, a refused plan, a stopped engine).
+pub fn apply(calls: (IsolateWithFn, ListingFn, RangeReadFn), workers: &RangeWorkers, plan: &IsolationPlan) -> Applied {
+    let (isolate, listing, range) = calls;
+    match range(workers) {
+        Err(failure) => Applied {
+            applied: Err(failure),
+            read: None,
+        },
+        Ok(ranges) => {
+            let applied = isolate(plan, &ranges);
+            let touched = applied
+                .as_ref()
+                .err()
+                .map(reason_of)
+                .is_none_or(|reason| reason == REASON_MISMATCH || reason == REASON_FAILED);
+            Applied {
+                read: touched.then(|| listing(plan, Some(&ranges)).map(|listed| listed.status)),
+                applied,
+            }
+        }
     }
 }
 
@@ -269,8 +337,9 @@ pub async fn isolate_order(env: &IsolationEnv) -> Settled {
     match prepare(env) {
         Err(reason) => (Err(reason), None),
         Ok(plan) => {
-            let (isolate, status) = (env.isolate, env.status);
-            tokio::task::spawn_blocking(move || settle_applied(apply(isolate, status, &plan)))
+            let calls = (env.isolate, env.listing, env.range);
+            let workers = env.workers.clone();
+            tokio::task::spawn_blocking(move || settle_applied(apply(calls, &workers, &plan)))
                 .await
                 .unwrap_or_else(|failure| {
                     error!(%failure, "the isolation did not finish");
@@ -278,4 +347,79 @@ pub async fn isolate_order(env: &IsolationEnv) -> Settled {
                 })
         }
     }
+}
+
+
+/// The fixed read word of a failed listing, never the error text.
+pub fn read_word(error: &IsolationError) -> &'static str {
+    match reason_of(error) {
+        REASON_PLAN_REFUSED => READ_PLAN_REFUSED,
+        REASON_WFP_UNAVAILABLE => READ_WFP_UNAVAILABLE,
+        _ => READ_FAILED,
+    }
+}
+
+
+/// The range word of a listing.
+pub fn range_word(range: RangeCheck) -> &'static str {
+    match range {
+        RangeCheck::Checked => "checked",
+        RangeCheck::Unverified => "unverified",
+    }
+}
+
+
+/// The plan from the agent file, the range through the capped read (any failure lists without it), then one listing.
+pub fn read_listing(agent: &AgentFile, calls: (ListingFn, RangeReadFn), workers: &RangeWorkers) -> Result<ListedStatus, &'static str> {
+    let endpoints = endpoint_addresses(agent).map_err(|failure| {
+        warn!(%failure, "the status read refused the agent file endpoints");
+        READ_PLAN_REFUSED
+    })?;
+    let plan = IsolationPlan { endpoints };
+    let (listing, range) = calls;
+    let ranges = range(workers)
+        .inspect_err(|_failure| debug!("the port range read failed, listing without it"))
+        .ok();
+    listing(&plan, ranges.as_ref()).map_err(|failure| read_word(&failure))
+}
+
+
+/// The isolation part of the status line: fixed words and counts only.
+pub fn head_text(answer: &Result<ListedStatus, &'static str>) -> String {
+    match answer {
+        Ok(listed) => format!(
+            "isolation={} range={} read=ok {}",
+            state_word(&listed.status),
+            range_word(listed.range),
+            counts_text(&listed.status)
+        ),
+        Err(word) => format!("isolation={STATE_UNKNOWN} range=none read={word}"),
+    }
+}
+
+
+/// One isolation read under the second cap and its own deadline: at the cap nothing starts (`busy`), a cut read is abandoned and keeps its slot until it ends.
+pub async fn isolation_head(env: &IsolationEnv) -> String {
+    let answer = match claim_worker(&env.reads) {
+        None => Err(READ_BUSY),
+        Some(claim) => {
+            let (agent, workers, calls) = (env.agent.clone(), env.workers.clone(), (env.listing, env.range));
+            let task = tokio::task::spawn_blocking(move || {
+                let answer = read_listing(&agent, calls, &workers);
+                drop(claim);
+                let word = answer.as_ref().err().copied().unwrap_or("ok");
+                debug!(read = word, "isolation status read finished");
+                answer
+            });
+            match tokio::time::timeout(env.read_timeout, task).await {
+                Ok(Ok(done)) => done,
+                Ok(Err(failure)) => {
+                    error!(%failure, "the isolation status read did not finish");
+                    Err(READ_FAILED)
+                }
+                Err(_elapsed) => Err(READ_TIMEOUT),
+            }
+        }
+    };
+    head_text(&answer)
 }

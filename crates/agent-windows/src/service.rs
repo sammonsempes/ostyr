@@ -56,8 +56,12 @@ pub const ADMIN_ORDER_SECONDS: u64 = 2 * FILE_WRITE_SECONDS;
 pub const ISOLATE_WFP_SECONDS: u64 = 2 * ADMIN_ORDER_SECONDS;
 
 
+/// The dynamic range read an Isolate order makes before its transaction (sys-windows `PORT_RANGE_DEADLINE`, pinned by a test).
+pub const RANGE_READ_SECONDS: u64 = 10;
+
+
 /// How long a stop may stay pending, the figure `run_service` and the runtime shutdown use; `computed_stop_budget` recomputes it.
-pub const MAX_STOP_PENDING_MILLIS: u64 = 335_000;
+pub const MAX_STOP_PENDING_MILLIS: u64 = 345_000;
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +142,7 @@ pub fn computed_stop_budget() -> Duration {
         + (lock_budget + Duration::from_secs(FILE_WRITE_SECONDS)) * STOP_APPENDS
         + Duration::from_secs(ADMIN_ORDER_SECONDS)
         + Duration::from_secs(ISOLATE_WFP_SECONDS)
+        + Duration::from_secs(RANGE_READ_SECONDS)
 }
 
 
