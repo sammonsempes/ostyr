@@ -3,10 +3,14 @@ mod binary;
 mod ceremony;
 mod code;
 #[cfg(unix)]
+mod drift;
+#[cfg(unix)]
 mod finish;
 #[cfg(unix)]
 mod live;
+mod recorded;
 mod registry;
+mod selfcheck;
 #[cfg(unix)]
 mod serve;
 mod settings;

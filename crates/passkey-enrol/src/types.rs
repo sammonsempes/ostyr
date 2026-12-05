@@ -7,3 +7,15 @@ pub type InterruptWait = std::pin::Pin<Box<dyn std::future::Future<Output = std:
 
 /// Builds the Zitadel transport from the start settings (the real one reads `ca_file`); a test injects a function pointer of its own.
 pub type HttpBuilder = fn(&crate::settings::EnrolSettings) -> Result<core_api::types::ZitadelHttpFn, crate::error::ServeError>;
+
+
+/// One pause between two self-checks; a test injects one that returns at once.
+pub type WaitFn = fn(std::time::Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+
+/// Appends the audit record of a self-check transition: the reason word, the recorded user id and the outcome.
+pub type SelfAuditFn<'a> = &'a (dyn Fn(&str, &str, core_audit::model::Outcome) -> Result<(), core_audit::error::AuditError> + Sync);
+
+
+/// The blocking part of a check, injectable so a test can make it fail or panic.
+pub type CheckFn = fn(&crate::serve::Runtime) -> Result<crate::drift::CheckOutcome, core_config::error::ConfigError>;

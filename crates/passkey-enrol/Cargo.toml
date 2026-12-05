@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+alerts = { path = "../alerts" }
 axum = "0.8"
 core-api = { path = "../core-api" }
 core-audit = { path = "../core-audit" }
@@ -21,6 +22,7 @@ serde_cbor_2 = "0.13"
 serde_json = { version = "1", features = ["raw_value"] }
 sha2 = "0.10"
 thiserror = "2"
+time = "0.3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 tokio-postgres = "0.7"
 tracing = "0.1"

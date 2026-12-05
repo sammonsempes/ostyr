@@ -1,14 +1,18 @@
 //! The HTTP shell of the enrolment service on core-api: four public routes, the page and its script, the start route, finish answering a fixed 503.
 
+use crate::drift::{run_ticker, tick_audited};
 use crate::error::ServeError;
 use crate::finish::finish_endpoint;
+use crate::limits::SELFCHECK_ROUNDS;
 use crate::limits::{ENROL_DB_PERMITS, ENROL_FINISH_MAX};
 use crate::registry::{new_admission, new_finish_admission, Admission, FinishAdmission, Registry};
+use crate::selfcheck::{new_selfcheck, SelfCheck};
 use crate::settings::{load_enrol_settings, open_enrol_engine, zitadel_origin, EnrolSettings};
 use crate::start::start_endpoint;
 use crate::store::{MIGRATIONS, MIGRATION_NAMESPACE};
-use crate::types::{HttpBuilder, InterruptWait};
+use crate::types::{HttpBuilder, InterruptWait, WaitFn};
 use crate::zitadel::ZitadelTarget;
+use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
 use axum::http::header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use axum::http::HeaderValue;
 use axum::response::{IntoResponse, Response};
@@ -37,6 +41,7 @@ use std::io::stdout;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Notify;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 
@@ -145,6 +150,7 @@ pub struct Runtime {
     pub registry: Registry,
     pub admission: Admission,
     pub finish: FinishAdmission,
+    pub selfcheck: SelfCheck,
 }
 
 
@@ -213,11 +219,12 @@ pub fn pg_context(file: &Path) -> ReloadContext {
 }
 
 
-/// The service's own table, created on a fresh database as every service of the stack does.
+/// The service's own table and the alert store's, created on a fresh database as every service of the stack does.
 pub async fn migrate_store(pg: &ReloadEngine<PgSettings>) -> Result<(), ServeError> {
     let client = connect_current(pg).await?;
     let deadline = Duration::from_secs(current_config(pg).statement_timeout_secs);
     migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS, deadline).await?;
+    migrate(&client, ALERT_NAMESPACE, &ALERT_MIGRATIONS, deadline).await?;
     Ok(())
 }
 
@@ -255,16 +262,17 @@ pub fn keep_reloading<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<C
 
 /// Both files are live: the enrol file (except `pg_settings` and `ca_file`) and the core-pg file reload on change and `SIGHUP`, audited in the module audit log; the module file is core-api's.
 pub async fn serve_enrol(arguments: &[String], listener: SharedListener, log: Option<LogLevelHandle>) -> Result<(), ServeError> {
-    serve_with(arguments, listener, log, real_http).await
+    serve_with(arguments, listener, log, real_http, None).await
 }
 
 
-/// As `serve_enrol` with the Zitadel transport builder injected.
+/// As `serve_enrol` with the Zitadel transport builder and the first-check signal injected.
 pub async fn serve_with(
     arguments: &[String],
     listener: SharedListener,
     log: Option<LogLevelHandle>,
     build_http: HttpBuilder,
+    ready: Option<Arc<Notify>>,
 ) -> Result<(), ServeError> {
     let (module_file, enrol_file) = match arguments {
         [module_file, enrol_file] => Ok((module_file, enrol_file)),
@@ -288,9 +296,11 @@ pub async fn serve_with(
         registry: Registry::default(),
         admission: new_admission(ENROL_DB_PERMITS),
         finish: new_finish_admission(ENROL_FINISH_MAX),
+        selfcheck: new_selfcheck(time::OffsetDateTime::now_utc),
     });
     tracing::info!(tenants, "enrolment settings loaded");
     tokio::spawn(announce(listener.clone()));
+    tokio::spawn(start_selfcheck(Arc::clone(&runtime), listener.clone(), SELFCHECK_ROUNDS, pause, ready));
     run_loaded(
         Path::new(module_file),
         loaded,
@@ -302,6 +312,22 @@ pub async fn serve_with(
     )
     .await?;
     Ok(())
+}
+
+
+/// One pause of the self-check ticker.
+pub fn pause(duration: Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    Box::pin(tokio::time::sleep(duration))
+}
+
+
+/// A check as soon as the server listens (so its audit log is open), then one a minute for `rounds` rounds; `ready` is told after the first.
+pub async fn start_selfcheck(runtime: Arc<Runtime>, listener: SharedListener, rounds: u64, wait: WaitFn, ready: Option<Arc<Notify>>) {
+    let listening = listening_address(&listener).await.is_some();
+    tracing::debug!(listening, "enrolment credential check starts");
+    tick_audited(&runtime, &listener).await;
+    ready.iter().for_each(|signal| signal.notify_one());
+    run_ticker(runtime, listener, rounds, wait).await;
 }
 
 

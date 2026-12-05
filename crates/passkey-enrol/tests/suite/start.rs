@@ -1,7 +1,9 @@
 use crate::live::recording_audit;
 use crate::serve::{env_with, send, send_with, start_with, stop};
 use crate::settings::shipped_in;
-use crate::support::{answer, count_of, drain, fill_failing, fill_pattern, new_script, pg_file, Script, GENERATION};
+use crate::support::{
+    answer, count_of, drain, fill_failing, fill_pattern, healthy_for, new_script, pg_file, Script, ENROL_PAT, ENROL_USER, GENERATION,
+};
 use crate::types::{Built, Log, Seen};
 use crate::zitadel::locked;
 use core_api::types::{TokenFn, ZitadelHttpFn};
@@ -14,6 +16,7 @@ use openidconnect::HttpResponse;
 use passkey_enrol::error::{ServeError, ZitadelFault};
 use passkey_enrol::limits::{CODE_CHARS, ENROL_DB_PERMITS, ENROL_PENDING_PER_TENANT, ENROL_STARTS_PER_SOURCE};
 use passkey_enrol::registry::{admit_claim, new_admission, pending, Registry};
+use passkey_enrol::selfcheck::{Reason, Verdict, VERDICT_MAX_AGE_MICROS};
 use passkey_enrol::serve::{pg_context, Runtime, START_PATH, UNAVAILABLE_BODY};
 use passkey_enrol::settings::{load_enrol_settings, open_enrol_engine, EnrolSettings};
 use passkey_enrol::start::{
@@ -163,8 +166,38 @@ fn registration(rp_id: &str) -> Value {
 }
 
 
+pub const FAR_EXPIRY: &str = "2099-01-01T00:00:00Z";
+
+
+fn healthy_entry(kind: &str) -> Value {
+    json!({"result": [{"id": ENROL_PAT, "userId": ENROL_USER, "expirationDate": FAR_EXPIRY}], "kind": kind})
+}
+
+
+/// The three self-check calls answered as a healthy enrolment machine user: its one recorded token, no key, no secret.
+pub fn healthy_self_check(method: &str, path: &str) -> Option<Result<HttpResponse, io::Error>> {
+    match (method, path) {
+        ("POST", "/v2/users/pats/search") => Some(json_reply(StatusCode::OK, &healthy_entry("pats"))),
+        ("POST", "/v2/users/keys/search") => Some(json_reply(StatusCode::OK, &json!({}))),
+        ("GET", user) if user.ends_with(ENROL_USER) => Some(json_reply(
+            StatusCode::OK,
+            &json!({"user": {"userId": ENROL_USER, "machine": {"name": "enrol-client"}}}),
+        )),
+        _ => None,
+    }
+}
+
+
 /// A stateless Zitadel stand-in: the user id in the path picks the answer.
-pub fn stand_in(request: Request<Vec<u8>>, _limits: CallLimits) -> Result<HttpResponse, io::Error> {
+pub fn stand_in(request: Request<Vec<u8>>, limits: CallLimits) -> Result<HttpResponse, io::Error> {
+    match healthy_self_check(request.method().as_str(), request.uri().path()) {
+        Some(answer) => answer,
+        None => per_user_stand_in(request, limits),
+    }
+}
+
+
+pub fn per_user_stand_in(request: Request<Vec<u8>>, _limits: CallLimits) -> Result<HttpResponse, io::Error> {
     let path = request.uri().path().to_owned();
     let parts: Vec<&str> = path.split('/').collect();
     let user = parts.get(USER_PART).copied().unwrap_or("");
@@ -246,6 +279,7 @@ pub fn runtime_on(dir: &Path, pg: &Path, tweak: fn(&mut EnrolSettings), log: &Lo
     tweak(&mut baseline);
     let (enrol_audit, enrol_entries) = recording_audit(dir, "enrol-audit")?;
     let (pg_audit, pg_entries) = recording_audit(dir, "pg-audit")?;
+    let selfcheck = healthy_for(&baseline);
     let runtime = Arc::new(Runtime {
         enrol: Arc::new(open_enrol_engine(enrol_file, baseline, enrol_audit)?),
         pg: Arc::new(open_settings(pg.to_path_buf(), pg_audit, pg_context(pg))?),
@@ -253,6 +287,7 @@ pub fn runtime_on(dir: &Path, pg: &Path, tweak: fn(&mut EnrolSettings), log: &Lo
         registry: Registry::default(),
         admission: new_admission(ENROL_DB_PERMITS),
         finish: passkey_enrol::registry::new_finish_admission(passkey_enrol::limits::ENROL_FINISH_MAX),
+        selfcheck,
     });
     Ok((runtime, vec![enrol_entries, pg_entries]))
 }
@@ -674,6 +709,7 @@ async fn a_reload_during_the_start_leaves_the_ceremony_and_the_registration_on_t
         }
         stand_in(request, limits)
     });
+    let selfcheck = healthy_for(&current_config(&kit.runtime.enrol));
     let runtime = Arc::new(Runtime {
         enrol: Arc::clone(&kit.runtime.enrol),
         pg: Arc::clone(&kit.runtime.pg),
@@ -681,6 +717,7 @@ async fn a_reload_during_the_start_leaves_the_ceremony_and_the_registration_on_t
         registry: Registry::default(),
         admission: new_admission(ENROL_DB_PERMITS),
         finish: passkey_enrol::registry::new_finish_admission(passkey_enrol::limits::ENROL_FINISH_MAX),
+        selfcheck,
     });
     let reply = run_start(&runtime, ip(1), body_of("acme", &code()).as_bytes(), fill_pattern)
         .await
@@ -850,4 +887,69 @@ async fn a_failing_audit_log_turns_a_refused_start_into_a_500() -> Result<(), Bo
     let direct = audit_refused(state, "request", &plain(StartRefusal::NotUsable));
     assert!(direct.is_ok());
     stop_served(served).await
+}
+
+
+fn set_last(kit: &Kit, change: impl FnMut(&mut passkey_enrol::selfcheck::Checked)) {
+    locked(&kit.runtime.selfcheck.state).last.iter_mut().for_each(change);
+}
+
+
+fn drop_verdict(kit: &Kit) {
+    locked(&kit.runtime.selfcheck.state).last = None;
+}
+
+
+async fn refused_before_any_io(kit: &mut Kit) -> Result<(), Box<dyn Error>> {
+    let refused = start_as(kit, ip(1), &body_of("acme", &code())).await;
+    assert_eq!(refused.err(), Some(plain(StartRefusal::Unavailable)));
+    assert_eq!(claims_sent(kit), 0);
+    assert_eq!(calls_made(kit), 0);
+    assert_eq!(pending(&kit.runtime.registry, Instant::now()), 0);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_is_refused_before_any_claim_without_a_verdict_or_on_a_drift_or_a_stale_one() -> Result<(), Box<dyn Error>> {
+    let mut kit = kit().await?;
+    claim_for(&kit, USER_OK);
+    let healthy = locked(&kit.runtime.selfcheck.state).last.clone().ok_or("no verdict")?;
+    drop_verdict(&kit);
+    refused_before_any_io(&mut kit).await?;
+    locked(&kit.runtime.selfcheck.state).last = Some(healthy);
+    set_last(&kit, |last| last.verdict = Verdict::Drift(Reason::KeyPresent));
+    refused_before_any_io(&mut kit).await?;
+    set_last(&kit, |last| last.verdict = Verdict::Healthy);
+    set_last(&kit, |last| last.at_micros -= VERDICT_MAX_AGE_MICROS + 1);
+    refused_before_any_io(&mut kit).await?;
+    set_last(&kit, |last| last.at_micros += VERDICT_MAX_AGE_MICROS + 1);
+    assert!(start_as(&kit, ip(1), &body_of("acme", &code())).await.is_ok());
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_verdict_is_not_reused_after_the_recorded_ids_change_and_serves_again_when_they_return() -> Result<(), Box<dyn Error>> {
+    let mut kit = kit().await?;
+    claim_for(&kit, USER_OK);
+    let settings = current_config(&kit.runtime.enrol);
+    let original = fs::read_to_string(&settings.recorded_ids_file)?;
+    fs::write(&settings.recorded_ids_file, original.replace(ENROL_PAT, "400000000000000077"))?;
+    refused_before_any_io(&mut kit).await?;
+    fs::write(&settings.recorded_ids_file, "enrol_user_id: nope\n")?;
+    refused_before_any_io(&mut kit).await?;
+    fs::write(&settings.recorded_ids_file, original)?;
+    assert!(start_as(&kit, ip(1), &body_of("acme", &code())).await.is_ok());
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_tenant_is_still_the_one_refusal_whatever_the_verdict() -> Result<(), Box<dyn Error>> {
+    let kit = kit().await?;
+    drop_verdict(&kit);
+    let refused = start_as(&kit, ip(1), &body_of("nobody", &code())).await;
+    assert_eq!(refused.err(), Some(plain(StartRefusal::NotUsable)));
+    Ok(())
 }

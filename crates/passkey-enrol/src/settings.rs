@@ -59,13 +59,14 @@ pub struct TenantOrganisation {
 }
 
 
-/// `pg_settings`, `credential_token_file` and `ca_file` are absolute paths; `pg_settings` and `ca_file` are read at start only, the token per call.
+/// `pg_settings`, `credential_token_file`, `recorded_ids_file` and `ca_file` are absolute paths; `pg_settings` and `ca_file` are read at start only, the token and the recorded ids per use.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrolSettings {
     pub pg_settings: PathBuf,
     pub zitadel_base_url: String,
     pub credential_token_file: PathBuf,
+    pub recorded_ids_file: PathBuf,
     #[serde(default)]
     pub ca_file: Option<PathBuf>,
     pub rp_id: String,
@@ -101,6 +102,10 @@ pub fn check_paths(settings: &EnrolSettings, file: &str) -> Result<(), ConfigErr
         ))
     } else if FORBIDDEN_TOKEN_ROOTS.iter().any(|root| token.starts_with(root)) {
         Err(refused(file, "credential_token_file must not be under /proc, /sys or /dev"))
+    } else if !is_clean_path(&settings.recorded_ids_file) {
+        Err(refused(file, "recorded_ids_file must be a clean absolute path"))
+    } else if FORBIDDEN_TOKEN_ROOTS.iter().any(|root| settings.recorded_ids_file.starts_with(root)) {
+        Err(refused(file, "recorded_ids_file must not be under /proc, /sys or /dev"))
     } else {
         Ok(())
     }
@@ -191,6 +196,7 @@ pub fn enrol_state(settings: &EnrolSettings) -> ConfigState {
         ("pg_settings", settings.pg_settings.display().to_string()),
         ("zitadel_base_url", settings.zitadel_base_url.clone()),
         ("credential_token_file", settings.credential_token_file.display().to_string()),
+        ("recorded_ids_file", settings.recorded_ids_file.display().to_string()),
         ("ca_file", path_text(settings.ca_file.as_ref())),
         ("rp_id", settings.rp_id.clone()),
         ("rp_origin", settings.rp_origin.clone()),
