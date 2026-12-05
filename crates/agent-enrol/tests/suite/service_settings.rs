@@ -12,13 +12,13 @@ use tempfile::tempdir;
 
 
 const GOOD: &str =
-    "pg_settings: /etc/e/pg.yaml\ndevice_ca_file: /etc/e/ca.pem\ndevice_ca_key_file: /etc/e/ca.key\nvalidity_days: 365\nclaim_seconds: 60\n";
+    "pg_settings: /etc/e/pg.yaml\nca_file: /etc/e/platform.pem\ndevice_ca_file: /etc/e/ca.pem\ndevice_ca_key_file: /etc/e/ca.key\nvalidity_days: 365\nclaim_seconds: 60\n";
 
 
 const MAX_BYTES: usize = 16_384;
 
 
-const SETTING_COUNT: usize = 5;
+const SETTING_COUNT: usize = 6;
 
 
 const DAYS: u32 = 365;
@@ -58,6 +58,7 @@ fn each_bound_is_enforced_at_both_ends() -> Result<(), Box<dyn Error>> {
         ("claim_seconds: 60", "claim_seconds: 9", "10 to 300"),
         ("claim_seconds: 60", "claim_seconds: 301", "10 to 300"),
         ("/etc/e/ca.key", "relative/ca.key", "clean absolute paths"),
+        ("/etc/e/platform.pem", "relative/p.pem", "clean absolute paths"),
         ("/etc/e/ca.pem", "/etc/e/../ca.pem", "clean absolute paths"),
         ("/etc/e/pg.yaml", "/etc/e/pg.yaml/", "clean absolute paths"),
     ]
@@ -124,7 +125,7 @@ fn a_reload_applies_the_live_keys_and_refuses_each_start_only_key() -> Result<()
     assert_eq!(reload(&engine), ReloadOutcome::Unchanged);
     fs::write(&file, GOOD.replace("claim_seconds: 60", "claim_seconds: 61"))?;
     assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
-    ["/etc/e/pg.yaml", "/etc/e/ca.pem", "/etc/e/ca.key"]
+    ["/etc/e/pg.yaml", "/etc/e/platform.pem", "/etc/e/ca.pem", "/etc/e/ca.key"]
         .iter()
         .try_for_each(|path| -> Result<(), Box<dyn Error>> {
             fs::write(&file, GOOD.replace(path, "/etc/other/x"))?;

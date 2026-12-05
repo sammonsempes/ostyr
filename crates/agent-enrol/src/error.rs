@@ -1,5 +1,7 @@
+use core_api::error::StartupError;
 use core_audit::error::AuditError;
 use core_config::error::ConfigError;
+use core_config::error::WatchError;
 use core_config::secret_file::SecretFileError;
 use core_pg::error::PgError;
 use thiserror::Error;
@@ -30,6 +32,10 @@ pub enum EnrolError {
     IssuerCertificateFile(#[source] ConfigError),
     #[error("the signing authority key file: {0}")]
     IssuerKeyFile(#[source] SecretFileError),
+    #[error("the platform CA certificate is refused")]
+    PlatformCa,
+    #[error("the platform CA certificate file: {0}")]
+    PlatformCaFile(#[source] ConfigError),
     #[error("the device certificate cannot be built")]
     Certificate,
     #[error("the tenant already holds the maximum number of open enrolment codes")]
@@ -88,4 +94,26 @@ pub enum CliError {
     Pg(#[from] PgError),
     #[error("cannot write the output: {0}")]
     Output(#[from] std::io::Error),
+}
+
+
+/// The ways the service stops: fixed texts and causes that hold no peer bytes.
+#[derive(Debug, Error)]
+pub enum ServeError {
+    #[error("usage: ostyr-agent-enrol serve <module.yaml> <service.yaml>")]
+    Usage,
+    #[error("settings: {0}")]
+    Settings(#[from] ConfigError),
+    #[error("{0}")]
+    Enrol(#[from] EnrolError),
+    #[error("server: {0}")]
+    Server(#[from] StartupError),
+    #[error("database: {0}")]
+    Pg(#[from] PgError),
+    #[error("cannot watch a settings file: {0}")]
+    Watch(#[from] WatchError),
+    #[error("cannot register the reload signal: {0}")]
+    Signals(#[from] std::io::Error),
+    #[error("cannot install the log subscriber: {0}")]
+    Subscriber(#[from] tracing::dispatcher::SetGlobalDefaultError),
 }

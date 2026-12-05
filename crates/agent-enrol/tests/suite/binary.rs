@@ -1,9 +1,14 @@
+use crate::serve::{body_of, world};
+use crate::support::{CODE, PLAIN_CSR};
+use serde_json::Value;
 use std::error::Error;
-use std::io::Read;
-use std::process::{Child, Command, Stdio};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::thread::{spawn, JoinHandle};
 use std::time::Duration;
+use tokio::runtime::Runtime;
 
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_ostyr-agent-enrol");
@@ -77,4 +82,61 @@ fn the_binary_refuses_bad_arguments_and_settings_with_exit_one() -> Result<(), B
     failing(&[], "usage: ostyr-agent-enrol")?;
     failing(&["issue-code", "-x"], "the tenant name is refused")?;
     failing(&["--settings", "/nonexistent/enrol.yaml", "issue-code", "acme"], "settings:")
+}
+
+
+const SERVING_MARKER: &str = "\"serving\"";
+
+
+fn serving_address(line: &str) -> Result<Option<SocketAddr>, Box<dyn Error>> {
+    if line.contains(SERVING_MARKER) {
+        let json: Value = serde_json::from_str(line)?;
+        Ok(Some(json.get("address").and_then(Value::as_str).ok_or("no address")?.parse()?))
+    } else {
+        Ok(None)
+    }
+}
+
+
+fn address_of(reader: &mut BufReader<ChildStdout>) -> Result<SocketAddr, Box<dyn Error>> {
+    reader
+        .by_ref()
+        .lines()
+        .map(|line| serving_address(&line?))
+        .find_map(Result::transpose)
+        .ok_or("the child ended before it served")?
+}
+
+
+#[test]
+fn the_binary_serves_one_enrolment_and_stops_on_sigterm_with_exit_zero() -> Result<(), Box<dyn Error>> {
+    let runtime = Runtime::new()?;
+    let environment = runtime.block_on(world())?;
+    let arguments: Vec<&str> = environment.arguments.iter().map(String::as_str).collect();
+    let mut running = guarded_start(&arguments)?;
+    let mut reader = BufReader::new(running.child.stdout.take().ok_or("no stdout")?);
+    let address = address_of(&mut reader)?;
+    let body = body_of("acme", CODE, PLAIN_CSR);
+    let request = format!(
+        "POST /enrol/device HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = TcpStream::connect(address)?;
+    stream.write_all(request.as_bytes())?;
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply)?;
+    assert!(reply.starts_with("HTTP/1.1 200") && reply.contains("BEGIN CERTIFICATE"), "{reply}");
+    let status = Command::new("kill").arg("-TERM").arg(running.child.id().to_string()).status()?;
+    assert!(status.success());
+    let mut rest = String::new();
+    reader.read_to_string(&mut rest)?;
+    assert!(running.child.wait()?.success(), "{rest}");
+    Ok(())
+}
+
+
+#[test]
+fn the_binary_refuses_a_bad_serve_command_with_exit_one() -> Result<(), Box<dyn Error>> {
+    failing(&["serve"], "usage: ostyr-agent-enrol serve")?;
+    failing(&["serve", "/nonexistent/module.yaml", "/nonexistent/service.yaml"], "settings:")
 }

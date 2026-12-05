@@ -2,7 +2,7 @@ use crate::support::{fill_pattern, restrict, PLAIN_CSR};
 use agent_enrol::cert::issue_certificate;
 use agent_enrol::csr::public_key_from_csr;
 use agent_enrol::error::EnrolError;
-use agent_enrol::issuer::{load_issuer, read_limited, single_certificate};
+use agent_enrol::issuer::{load_issuer, load_platform_ca, read_limited, single_certificate};
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair, KeyUsagePurpose};
 use std::error::Error;
 use std::fs;
@@ -219,5 +219,33 @@ fn a_ca_whose_key_usage_the_signer_cannot_read_is_refused() -> Result<(), Box<dy
     fs::write(&key, BAD_KEY_USAGE_KEY)?;
     restrict(&key)?;
     assert!(matches!(refusal(load_issuer(&certificate, &key))?, EnrolError::IssuerCertificate));
+    Ok(())
+}
+
+
+#[test]
+fn the_platform_ca_is_exactly_one_certificate_read_once() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let set = files(dir.path(), true)?;
+    assert_eq!(load_platform_ca(&set.certificate)?, set.certificate_pem);
+    let two = dir.path().join("two.pem");
+    fs::write(&two, format!("{0}{0}", set.certificate_pem))?;
+    assert!(matches!(load_platform_ca(&two), Err(EnrolError::PlatformCa)));
+    let none = dir.path().join("none.pem");
+    fs::write(&none, "no certificate here\n")?;
+    assert!(matches!(load_platform_ca(&none), Err(EnrolError::PlatformCa)));
+    let binary = dir.path().join("binary.pem");
+    let mut bytes = NOT_UTF8.to_vec();
+    bytes.extend_from_slice(b"\n");
+    bytes.extend_from_slice(set.certificate_pem.as_bytes());
+    fs::write(&binary, bytes)?;
+    assert!(matches!(load_platform_ca(&binary), Err(EnrolError::PlatformCa)));
+    assert!(matches!(
+        load_platform_ca(&dir.path().join("missing.pem")),
+        Err(EnrolError::PlatformCaFile(_))
+    ));
+    let large = dir.path().join("large.pem");
+    fs::write(&large, vec![b'a'; MAX_CA_BYTES])?;
+    assert!(matches!(load_platform_ca(&large), Err(EnrolError::PlatformCaFile(_))));
     Ok(())
 }

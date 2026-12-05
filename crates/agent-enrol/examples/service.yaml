@@ -1,0 +1,6 @@
+pg_settings: /etc/ostyr-agent-enrol/pg.yaml
+ca_file: /etc/ostyr-agent-enrol/ca.pem
+device_ca_file: /etc/ostyr-agent-enrol/device_ca.pem
+device_ca_key_file: /run/secrets/device_ca_key
+validity_days: 825
+claim_seconds: 60
