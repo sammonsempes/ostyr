@@ -113,3 +113,15 @@ pub type LastIsolate = Option<(u64, Result<(), &'static str>)>;
 
 /// What an `Isolate` order settled to: the status line or the fixed reason, and the fixed word for the filters when they were looked at.
 pub type Settled = (Result<String, &'static str>, Option<&'static str>);
+
+
+/// Opens the lock file of the state directory, or a test double.
+pub type OpenLockFn = fn(&std::path::Path) -> std::io::Result<std::fs::File>;
+
+
+/// Takes the exclusive lock without waiting, or a test double.
+pub type LockFn = fn(&std::fs::File) -> Result<(), std::fs::TryLockError>;
+
+
+/// The release of sys-windows, or a test double.
+pub type ReleaseFn = fn() -> Result<sys_windows::isolation_types::ReleaseOutcome, sys_windows::isolation_types::IsolationError>;

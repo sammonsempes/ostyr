@@ -1,6 +1,6 @@
 //! The `Isolate` order: the plan is the session's own endpoints, every check runs before any filter, the read-back decides the audit words.
 
-use crate::types::{IsolateWithFn, ListingFn, RangeReadFn, Settled};
+use crate::types::{IsolateWithFn, ListingFn, RangeReadFn, ReleaseFn, Settled};
 use agent_channel::agent_app::AgentFile;
 use agent_channel::relay::endpoint_addresses;
 use agent_channel::spool_dirs::spool_entry_paths;
@@ -125,6 +125,10 @@ pub const ISOLATE_FN: IsolateWithFn = sys_windows::isolation_native::isolate_wit
 
 
 #[cfg(windows)]
+pub const RELEASE_FN: ReleaseFn = sys_windows::isolation_native::release;
+
+
+#[cfg(windows)]
 pub const LISTING_FN: ListingFn = sys_windows::isolation_native::isolation_listing;
 
 
@@ -144,6 +148,16 @@ pub const RANGE_FN: RangeReadFn = read_range;
 pub fn engine_missing_isolate(_plan: &IsolationPlan, _ranges: &PortRanges) -> Result<(), IsolationError> {
     Err(IsolationError::EngineUnavailable { code: 0 })
 }
+
+
+#[cfg(not(windows))]
+pub fn engine_missing_release() -> Result<sys_windows::isolation_types::ReleaseOutcome, IsolationError> {
+    Err(IsolationError::EngineUnavailable { code: 0 })
+}
+
+
+#[cfg(not(windows))]
+pub const RELEASE_FN: ReleaseFn = engine_missing_release;
 
 
 #[cfg(not(windows))]
@@ -399,8 +413,8 @@ pub fn head_text(answer: &Result<ListedStatus, &'static str>) -> String {
 
 
 /// One isolation read under the second cap and its own deadline: at the cap nothing starts (`busy`), a cut read is abandoned and keeps its slot until it ends.
-pub async fn isolation_head(env: &IsolationEnv) -> String {
-    let answer = match claim_worker(&env.reads) {
+pub async fn isolation_read(env: &IsolationEnv) -> Result<ListedStatus, &'static str> {
+    match claim_worker(&env.reads) {
         None => Err(READ_BUSY),
         Some(claim) => {
             let (agent, workers, calls) = (env.agent.clone(), env.workers.clone(), (env.listing, env.range));
@@ -420,6 +434,11 @@ pub async fn isolation_head(env: &IsolationEnv) -> String {
                 Err(_elapsed) => Err(READ_TIMEOUT),
             }
         }
-    };
-    head_text(&answer)
+    }
+}
+
+
+/// The isolation part of the status line from one capped read.
+pub async fn isolation_head(env: &IsolationEnv) -> String {
+    head_text(&isolation_read(env).await)
 }
