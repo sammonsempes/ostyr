@@ -3,13 +3,15 @@
 use crate::fetch::{agent_for, fetch_points, load_fetch_settings, read_key, FetchError};
 use crate::model::RuleFile;
 use crate::service::{
-    load_settings, open_rules, open_service_settings_from, run_pass, serve, Live, PassReport, ServeEnd, ServiceSettings, MAX_ROUNDS,
+    load_settings, open_rules, open_service_settings_from, run_pass, serve, touch_heartbeat, Heartbeat, Live, PassReport, ServeEnd, ServiceSettings,
+    MAX_ROUNDS,
 };
 use crate::signals::{drain_reloads, signal_stoppers, stop_reloaders, watch_stopper, Reloaders};
 use crate::types::{InterruptWait, NowFn, PassFuture, ReloadStreams, StartRead, TenantStates, Timestamp, WaitFn};
 use alerts::pg::pg_executor;
 use alerts::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
+use core_config::heartbeat::{remove_stale, HeartbeatState};
 use core_config::reload::{current_config, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::SharedAuditFn;
 use core_pg::connect::connect;
@@ -225,7 +227,12 @@ pub async fn serve_started(
     let mut pass = |snapshot: Live, at: Timestamp| -> PassFuture { Box::pin(one_pass(Arc::clone(&pg), Arc::clone(&states), snapshot, at)) };
     let tenants = first.tenants.len();
     info!(tenants, "serving");
-    let end = serve(max_rounds, &live, now, &mut pass, wait, &mut interrupt).await?;
+    let mut heartbeat = Heartbeat {
+        path: first.heartbeat_file.clone(),
+        state: HeartbeatState::default(),
+    };
+    touch_heartbeat(&mut heartbeat);
+    let end = serve(max_rounds, &live, now, &mut pass, wait, &mut interrupt, &mut heartbeat).await?;
     Ok(if end.interrupted { Stop::Interrupted } else { Stop::Capped(end) })
 }
 
@@ -241,6 +248,10 @@ pub async fn serving_with(
     streams: ReloadStreams,
 ) -> Result<Stop, Box<dyn Error>> {
     let start_settings = first_read(settings_file)?;
+    start_settings
+        .heartbeat_file
+        .iter()
+        .try_for_each(|path| remove_stale(path, &[settings_file, &start_settings.pg_settings, &start_settings.audit_file]))?;
     let log = Arc::new(open_file_log(&start_settings.audit_file)?);
     let settings_engine = Arc::new(open_service_settings_from(settings_file, start_settings, boxed_reload_audit(&log))?);
     let first = current_config(&settings_engine);
