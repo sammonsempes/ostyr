@@ -51,6 +51,7 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            vcsInfo.include = false
             if (signingStore.isPresent) {
                 signingConfig = signingConfigs.getByName("lab")
             }
