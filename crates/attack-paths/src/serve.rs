@@ -7,7 +7,7 @@ use crate::input::{is_unchanged, open_stamped, run_mid_read, untouched};
 use crate::model::{Graph, Limits, NodeKind, PathSet};
 use crate::paths::paths_to_critical;
 use crate::seal::{seal_tags, SEAL_COMMAND};
-use crate::settings::{boxed_reload_audit, load_settings, open_attack_settings, pg_digest, AttackSettings, TenantEntry};
+use crate::settings::{boxed_reload_audit, load_settings, open_attack_settings, pg_digest, AttackSettings, TenantEntry, MAX_INTERVAL_SECONDS};
 use crate::store::{store_report, StoreOutcome, MIGRATIONS, MIGRATION_NAMESPACE};
 use crate::tags::load_tags_with;
 use crate::types::{Executor, HangupFn, Hangups, InterruptFn, InterruptWait, MidRead, RoundResult, ServiceFuture, StopWatchFn, WaitFn};
@@ -16,6 +16,7 @@ use ad_posture::model::Snapshot;
 use ad_posture::snapshot::read_snapshot;
 use alerts::pg::pg_executor;
 use core_audit::log::open_file_log;
+use core_config::heartbeat::{beat, remove_stale, HeartbeatState, HEARTBEAT_PERIOD_SECONDS};
 use core_config::parse::read_file;
 use core_config::reload::{current_config, ReloadEngine};
 use core_config::watch::watch_files;
@@ -27,10 +28,10 @@ use std::error::Error;
 use std::fmt::Display;
 use std::future::pending;
 use std::io::{self, stderr, stdout};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use time::OffsetDateTime;
 use tokio::task::spawn_blocking;
 use tracing::{error, info, warn};
@@ -43,6 +44,12 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 
 
 const ROUNDS: u64 = 1_000_000_000;
+
+
+const HEARTBEAT_PERIOD: Duration = Duration::from_secs(HEARTBEAT_PERIOD_SECONDS);
+
+
+const MAX_WAIT_STEPS: u64 = MAX_INTERVAL_SECONDS.div_ceil(HEARTBEAT_PERIOD_SECONDS);
 
 
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -217,6 +224,10 @@ pub async fn start(settings_file: &Path, rounds: u64, interrupt: InterruptFn, ha
     let mut interrupted = interrupt()?;
     let hangups = hangup()?;
     let baseline = load_settings(settings_file)?;
+    baseline
+        .heartbeat_file
+        .iter()
+        .try_for_each(|path| remove_stale(path, &[settings_file, &baseline.pg_settings, &baseline.audit_file]))?;
     let pg_file = baseline.pg_settings.clone();
     let pg_text = read_file(&pg_file)?;
     let pg = parse_pg_settings(&pg_text, &pg_file.display().to_string())?;
@@ -269,7 +280,12 @@ pub async fn serve(
     } else {
         let tenants = current_config(engine).tenants.len();
         info!(tenants, "serving");
-        run_rounds(rounds, engine, pg, wait, interrupt, interrupted).await
+        let mut heartbeat = Heartbeat {
+            path: current_config(engine).heartbeat_file.clone(),
+            state: HeartbeatState::default(),
+        };
+        touch_heartbeat(&mut heartbeat);
+        run_rounds(rounds, engine, pg, wait, interrupt, interrupted, &mut heartbeat).await
     }
 }
 
@@ -338,7 +354,46 @@ pub async fn run_until_interrupt(
 }
 
 
-/// A failed round is logged and the next one waits for the interval, so a broken database never makes a hot loop.
+/// The heartbeat file of the service and the state of its touches; no path means no heartbeat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heartbeat {
+    pub path: Option<PathBuf>,
+    pub state: HeartbeatState,
+}
+
+
+/// One touch of the heartbeat file, if one is configured; a failure is logged on change and never stops the service.
+pub fn touch_heartbeat(heartbeat: &mut Heartbeat) {
+    if let Some(path) = &heartbeat.path {
+        heartbeat.state = beat(path, SystemTime::now(), heartbeat.state);
+    }
+}
+
+
+/// Waits the interval in steps of at most `HEARTBEAT_PERIOD`, touching after each step whatever the live interval; the answer is whether the interrupt ended it.
+pub async fn wait_beating(wait: WaitFn, interval: Duration, interrupted: &mut InterruptWait, heartbeat: &mut Heartbeat) -> io::Result<bool> {
+    let mut elapsed = Duration::ZERO;
+    let mut stopped = false;
+    for _step in 0..MAX_WAIT_STEPS {
+        if !stopped && elapsed < interval {
+            let step = (interval - elapsed).min(HEARTBEAT_PERIOD);
+            let waited = tokio::select! {
+                biased;
+                waited = &mut *interrupted => Some(waited),
+                () = wait(step) => None,
+            };
+            stopped = waited.transpose()?.is_some();
+            elapsed += step;
+            if !stopped {
+                touch_heartbeat(heartbeat);
+            }
+        }
+    }
+    Ok(stopped)
+}
+
+
+/// A failed round is logged and the next one waits for the interval, so a broken database never makes a hot loop; each finished round touches the heartbeat.
 pub async fn run_rounds(
     rounds: u64,
     engine: &ReloadEngine<AttackSettings>,
@@ -346,6 +401,7 @@ pub async fn run_rounds(
     wait: WaitFn,
     interrupt: InterruptFn,
     interrupted: &mut InterruptWait,
+    heartbeat: &mut Heartbeat,
 ) -> Result<(), Box<dyn Error>> {
     let mut stopped = false;
     let mut done = 0;
@@ -358,13 +414,9 @@ pub async fn run_rounds(
         stopped = run_until_interrupt("round", round, interrupt, interrupted).await?;
         done += 1;
         if !stopped {
+            touch_heartbeat(heartbeat);
             let next = current_config(engine);
-            let waited = tokio::select! {
-                biased;
-                waited = &mut *interrupted => Some(waited),
-                () = wait(Duration::from_secs(next.interval_seconds)) => None,
-            };
-            stopped = waited.transpose()?.is_some();
+            stopped = wait_beating(wait, Duration::from_secs(next.interval_seconds), interrupted, heartbeat).await?;
         }
     }
     Ok(())
