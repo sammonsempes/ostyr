@@ -932,3 +932,66 @@ pub struct ShellFacts {
     pub opened_at: String,
     pub end: Option<ShellEnd>,
 }
+
+
+/// One row of `GET /sla/reports`: metadata only, the figures are read with the report.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SlaReportItem {
+    pub report_id: String,
+    pub definition_id: String,
+    pub period_start: i64,
+    pub period_end: i64,
+    pub stored_at: i64,
+    pub bytes: u64,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SlaListView {
+    pub items: Vec<SlaReportItem>,
+    pub next_cursor: Option<String>,
+}
+
+
+/// One service line of a stored SLA report.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SlaLineView {
+    pub name: String,
+    pub objective_percent: String,
+    pub availability_percent: Option<String>,
+    pub budget_used_seconds: i64,
+    pub budget_allowed_seconds: i64,
+    pub down_seconds: i64,
+    pub unknown_seconds: i64,
+    pub method: String,
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct SlaTotalsView {
+    pub services: u64,
+    pub budget_used_seconds: i64,
+    pub down_seconds: i64,
+    pub unknown_seconds: i64,
+}
+
+
+/// The stored report body: the lines stay raw slices until their count is checked.
+#[derive(Debug, Deserialize)]
+pub struct SlaBodyScan<'a> {
+    pub start: i64,
+    pub end: i64,
+    #[serde(borrow)]
+    pub lines: Vec<&'a RawValue>,
+    pub totals: SlaTotalsView,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlaReportView {
+    pub id: String,
+    pub start: i64,
+    pub end: i64,
+    pub lines: Vec<SlaLineView>,
+    pub totals: SlaTotalsView,
+}
