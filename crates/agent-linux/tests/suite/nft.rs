@@ -95,3 +95,14 @@ async fn the_command_runs_with_the_c_locale_so_an_absent_table_is_recognised() -
     assert_eq!(run_nft_with(PathBuf::from("/bin/sh"), echo, kill_group).await?, "C\n");
     Ok(())
 }
+
+
+#[tokio::test]
+async fn the_nft_child_environment_is_exactly_the_cleared_set() -> TestResult {
+    let output = run_nft_with(PathBuf::from("/usr/bin/env"), Vec::new(), kill_group).await?;
+    let mut variables: Vec<&str> = output.lines().collect();
+    variables.sort();
+    assert_eq!(variables, vec!["LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin"]);
+    assert!(std::env::vars().count() > variables.len());
+    Ok(())
+}
