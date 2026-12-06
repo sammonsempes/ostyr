@@ -24,3 +24,7 @@ Before each delivery (the first at start included), staged files `.apply-<pid>.j
 ## Signals at start
 
 `SIGHUP`, `SIGINT` and `SIGTERM` are registered before the settings are read, so none of them kills the process during start-up: they are queued and handled once the first delivery is audited and published. A refused or unknown first delivery is audited and exits 1.
+
+## Client address and health checks
+
+Every proxied request carries `Forwarded: for=<TCP peer>` set by Caddy (IPv4 only: an IPv6 client gets a value a core-api backend refuses with 400) and no `X-Forwarded-For`. Active health checks send `Forwarded: for=0.0.0.0`. Health requests per backend per minute are the route's path keys x 60 / `interval_seconds`; keep that under the backend's `rate_max_requests` (core-api: 30 per 60 s), or the backend answers 429 and is marked down (503).
