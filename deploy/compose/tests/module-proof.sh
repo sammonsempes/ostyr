@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Usage: module-proof.sh <ca-file>   (as root in the compose directory inside the lab VM, after zitadel-users.sh made the test users)
-# Signs in through core-api /auth/login (Zitadel checks the password and the TOTP code) as lab-analyst, lab-auditor, lab-responder and lab-reader; the session
+# Usage: module-proof.sh <ca-file>   (as root in the compose directory inside the lab VM, after lab-enrol.sh enrolled the test users)
+# Signs in through core-api /auth/passkey/start and /finish (a passkey enrolled by lab-enrol.sh) as lab-analyst, lab-auditor, lab-responder and lab-reader; the session
 # tokens stay in 0600 header files, never in an argument.
 # The API admits 30 requests per source per minute, so the script pauses a window before it starts and after every 24 requests.
 # One line per mounted module: "<module> <OpenAPI template listed 1|0> <no token> <token of the role that owns the route> <reader token>" (HTTP codes).
@@ -52,7 +52,7 @@ sleep "$RATE_PAUSE_SECONDS"
 curl --silent --fail --cacert "$CA" "$BASE/openapi.json" >"$OPENAPI_FILE"
 requests=1
 for role in analyst auditor responder reader; do
-    pace 1
+    pace 2
     lab_login_header "lab-$role" "$CA" "$BASE" "$HEADER_DIR/$role"
     printf 'login_%s %s\n' "$role" "$(grep -c 'Bearer .' "$HEADER_DIR/$role")"
 done

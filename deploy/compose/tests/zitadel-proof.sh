@@ -163,6 +163,6 @@ wait "$tracer" 2>/dev/null
 printf 'decoy_recreate_saw_openssl %s\n' "$(grep -c 'openssl' "$WORK/exec2.log")"
 printf 'decoy_create_argv_leaks %s\n' "$(grep -c -e 'Aa1!' -e hexkey "$WORK/exec2.log")"
 docker compose run --rm -T -v "$WORK/explore:/explore:ro" zitadelinit /bin/sh /explore/readback.sh 2>&1 | grep -v '^ Container' >"$WORK/readback2.txt"
-printf 'decoy_recreated %s\n' "$(grep -q '^decoy_methods AUTHENTICATION_METHOD_TYPE_PASSWORD,AUTHENTICATION_METHOD_TYPE_TOTP$' "$WORK/readback2.txt" && echo yes || echo no)"
+printf 'decoy_recreated %s\n' "$(grep -q '^decoy_methods $' "$WORK/readback2.txt" && echo yes || echo no)"
 
 bash tests/zitadel-tarpit.sh

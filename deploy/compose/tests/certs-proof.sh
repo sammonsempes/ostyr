@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: certs-proof.sh <ca-file> <container>   (as root in the compose directory inside the lab VM, after zitadel-users.sh made the test users)
+# Usage: certs-proof.sh <ca-file> <container>   (as root in the compose directory inside the lab VM, after lab-enrol.sh enrolled the test users)
 # Reads the certificate inventory back through the API as lab-analyst and prints, per platform certificate, "cert <file> <listed 1|0> <expiry matches 1|0>",
 # then the mounts of the certs container: "mounts <count of files under /srv/certs>" and "key_mounts <count of key, conf or user-file mounts>".
 set -uo pipefail
@@ -8,7 +8,6 @@ umask 077
 readonly CA="${1:?usage: certs-proof.sh <ca-file> <container>}"
 readonly CONTAINER="${2:?usage: certs-proof.sh <ca-file> <container>}"
 readonly BASE=https://localhost:8443
-readonly TOTP_STEP_PAUSE_SECONDS=31
 readonly PAGE_LIMIT=100
 readonly CERT_FILES=(api_tls.crt gateway_tls.crt nats_server.crt clickhouse_server.crt pg_server.crt zitadel_server.crt ca.crt agent_ca.crt)
 WORK_DIR="$(mktemp -d)"
@@ -17,7 +16,6 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 # shellcheck source=lab-login.sh
 . "${BASH_SOURCE[0]%/*}/lab-login.sh"
 
-sleep "$TOTP_STEP_PAUSE_SECONDS"
 lab_login_header lab-analyst "$CA" "$BASE" "$WORK_DIR/header"
 curl --silent --cacert "$CA" -H "@$WORK_DIR/header" "$BASE/certificates?limit=$PAGE_LIMIT" >"$WORK_DIR/list.json"
 printf 'listed_items %s\n' "$(jq '.items | length' "$WORK_DIR/list.json")"

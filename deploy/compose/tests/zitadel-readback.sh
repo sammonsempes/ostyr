@@ -19,6 +19,10 @@ must POST "/management/v1/projects/$project/roles/_search" "$tenant_org" '{}'
 printf 'roles %s\n' "$(jq -r '[.result[].key] | sort | join(",")' "$WORK/response")"
 must GET /admin/v1/policies/login
 printf 'login_policy %s\n' "$(jq -r '.policy | "\(.forceMfa) \(.allowRegister // false) \(.allowExternalIdp // false) \(.ignoreUnknownUsernames) \(.disableLoginWithEmail) \(.disableLoginWithPhone) \(.secondFactors | join(","))"' "$WORK/response")"
+must GET /management/v1/policies/login "$tenant_org"
+printf 'org_login_policy %s\n' "$(jq -r '.policy | "\(.isDefault // false) \(.allowUsernamePassword // false) \(.allowRegister // false) \(.allowExternalIdp // false) \(.forceMfa // false) \(.passwordlessType) \(.ignoreUnknownUsernames // false) \((.secondFactors // []) | length) \((.multiFactors // []) | length)"' "$WORK/response")"
+must GET "/v2/settings/login?ctx.orgId=$tenant_org"
+printf 'org_login_settings %s\n' "$(jq -r '.settings | "\(.resourceOwnerType) \(.passkeysType) \(.allowUsernamePassword // false)"' "$WORK/response")"
 must GET /admin/v1/policies/lockout
 printf 'lockout %s\n' "$(jq -r '"\(.policy.maxPasswordAttempts // 0)/\(.policy.maxOtpAttempts // 0)"' "$WORK/response")"
 must GET /admin/v1/policies/password/complexity
