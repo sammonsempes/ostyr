@@ -9,6 +9,7 @@ pub mod logging;
 pub mod middleware;
 pub mod model;
 pub mod oidc;
+pub mod paging;
 pub mod passkey;
 pub mod previous;
 pub mod reload;

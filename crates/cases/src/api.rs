@@ -18,17 +18,16 @@ use alerts::error::StoreError;
 use axum::extract::rejection::{PathRejection, QueryRejection};
 use axum::extract::DefaultBodyLimit;
 use axum::extract::{Path, Query};
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use core_api::failure::reply;
-use core_api::model::{ApiError, ApiIdentity, ErrorBody, ErrorDetail, Requirement, Rule};
+use core_api::model::{ApiError, ApiIdentity, ErrorBody, Requirement, Rule};
+use core_api::paging;
 use core_api::routes::route_key;
 use core_api::types::{AccessTable, SharedState};
 use core_auth::rbac::{PERMISSION_CASES_READ, PERMISSION_CASES_WRITE};
 use core_pg::scope::{tenant_scope, TenantScope};
-use data_encoding::BASE64URL_NOPAD;
 use std::sync::Arc;
 use utoipa::openapi::OpenApi as OpenApiDocument;
 use utoipa::OpenApi;
@@ -98,29 +97,17 @@ pub fn scope_of(identity: &ApiIdentity) -> Result<TenantScope, CaseStoreError> {
 
 
 pub fn parse_limit(text: Option<&str>) -> Result<usize, CaseStoreError> {
-    text.map_or(Ok(DEFAULT_LIMIT), |digits| {
-        digits
-            .bytes()
-            .all(|byte| byte.is_ascii_digit())
-            .then(|| digits.parse::<usize>().ok())
-            .flatten()
-            .filter(|size| (1..=MAX_PAGE_SIZE).contains(size))
-            .ok_or(CaseStoreError::BadPageSize { limit: MAX_PAGE_SIZE })
-    })
+    paging::parse_page_limit(text, DEFAULT_LIMIT, MAX_PAGE_SIZE).ok_or(CaseStoreError::BadPageSize { limit: MAX_PAGE_SIZE })
 }
 
 
 pub fn encode_cursor(cursor: &CaseCursor) -> String {
-    BASE64URL_NOPAD.encode(format_cursor(cursor).as_bytes())
+    paging::encode_cursor_text(&format_cursor(cursor))
 }
 
 
 pub fn decode_cursor(text: &str) -> Result<CaseCursor, CaseStoreError> {
-    let bytes = (text.len() <= MAX_CURSOR_CHARS)
-        .then(|| BASE64URL_NOPAD.decode(text.as_bytes()).ok())
-        .flatten()
-        .ok_or(CaseStoreError::BadCursor)?;
-    let decoded = String::from_utf8(bytes).map_err(|_source| CaseStoreError::BadCursor)?;
+    let decoded = paging::decode_cursor_text(text, MAX_CURSOR_CHARS).ok_or(CaseStoreError::BadCursor)?;
     parse_cursor(&decoded)
 }
 
@@ -147,13 +134,7 @@ pub fn store_failure(error: &CaseStoreError) -> ApiError {
 
 
 pub fn not_found() -> Response {
-    let body = ErrorBody {
-        error: ErrorDetail {
-            code: NOT_FOUND_CODE.to_owned(),
-            message: NOT_FOUND_MESSAGE.to_owned(),
-        },
-    };
-    (StatusCode::NOT_FOUND, Json(body)).into_response()
+    paging::not_found_reply(NOT_FOUND_CODE, NOT_FOUND_MESSAGE)
 }
 
 
