@@ -13,7 +13,7 @@ cat >"$SCRATCH/bin/cargo" <<'S'
 #!/usr/bin/env bash
 [[ " $* " != *" kernel-declared "* ]] || echo absent
 [[ " $* " != *" llvm-cov "* ]] || [ -z "${SCCACHE_POISON_ON:-}" ] || : >"$SCCACHE_POISONED"
-echo "cargo wrapper=${RUSTC_WRAPPER:-none} dir=${SCCACHE_DIR:-none} size=${SCCACHE_CACHE_SIZE:-none} inc=${CARGO_INCREMENTAL} uds=${SCCACHE_SERVER_UDS:-none}" >>"$STUB_LOG"
+echo "cargo wrapper=${RUSTC_WRAPPER:-none} dir=${SCCACHE_DIR:-none} size=${SCCACHE_CACHE_SIZE:-none} inc=${CARGO_INCREMENTAL} uds=${SCCACHE_SERVER_UDS:-none} debug=${CARGO_PROFILE_DEV_DEBUG:-none}" >>"$STUB_LOG"
 S
 cat >"$SCRATCH/bin/sccache" <<'S'
 #!/usr/bin/env bash
@@ -63,7 +63,7 @@ FAILS=0
 
 : >"$STUB_LOG"
 env PATH="$SCRATCH/bin:/usr/bin:/bin" "$HERE/.githooks/pre-commit" >/dev/null 2>&1
-if grep -qv "wrapper=sccache dir=$HOME/.cache/sccache size=20G inc=0 uds=/tmp/sccache-$(id -u).sock" "$STUB_LOG"; then
+if grep -qv "wrapper=$HERE/.githooks/sccache-wrapper.sh dir=$HOME/.cache/sccache size=200G inc=0 uds=/tmp/sccache-$(id -u).sock debug=0" "$STUB_LOG"; then
   echo "FAIL: wrapper missing with sccache present"
   cat "$STUB_LOG"
   FAILS=$((FAILS + 1))
@@ -71,7 +71,7 @@ fi
 
 : >"$STUB_LOG"
 env PATH="$SCRATCH/nobin" "$HERE/.githooks/pre-commit" >/dev/null 2>&1
-if grep -qv "wrapper=none dir=none size=none inc=0 uds=none" "$STUB_LOG"; then
+if grep -qv "wrapper=none dir=none size=none inc=0 uds=none debug=0" "$STUB_LOG"; then
   echo "FAIL: wrapper set without sccache"
   cat "$STUB_LOG"
   FAILS=$((FAILS + 1))
@@ -80,6 +80,14 @@ fi
 env PATH="$SCRATCH/bin:/usr/bin:/bin" SCCACHE_SERVER_UDS=/run/custom.sock "$HERE/.githooks/pre-commit" >/dev/null 2>&1
 if grep -qv "uds=/run/custom.sock" "$STUB_LOG"; then
   echo "FAIL: existing SCCACHE_SERVER_UDS not kept"
+  cat "$STUB_LOG"
+  FAILS=$((FAILS + 1))
+fi
+
+: >"$STUB_LOG"
+env PATH="$SCRATCH/bin:/usr/bin:/bin" CARGO_PROFILE_DEV_DEBUG=line-tables-only "$HERE/.githooks/pre-commit" >/dev/null 2>&1
+if [ ! -s "$STUB_LOG" ] || grep -qv "debug=line-tables-only" "$STUB_LOG"; then
+  echo "FAIL: an exported CARGO_PROFILE_DEV_DEBUG is not kept"
   cat "$STUB_LOG"
   FAILS=$((FAILS + 1))
 fi
@@ -159,6 +167,28 @@ if [ -s "$STUB_LOG" ] || [ -s "$SCCACHE_LOG" ]; then
   echo "FAIL: cargo or a server start after a repeated probe failure"
   FAILS=$((FAILS + 1))
 fi
+mkdir -p "$SCRATCH/copy"
+cp "$HERE/.githooks/pre-commit" "$SCRATCH/copy/pre-commit"
+: >"$STUB_LOG"
+env PATH="$SCRATCH/bin:/usr/bin:/bin" "$SCRATCH/copy/pre-commit" >/dev/null 2>&1
+if [ ! -s "$STUB_LOG" ] || grep -qv "wrapper=sccache dir=" "$STUB_LOG"; then
+  echo "FAIL: a hook without the wrapper file next to it does not fall back to plain sccache"
+  cat "$STUB_LOG"
+  FAILS=$((FAILS + 1))
+fi
+
+mkdir -p "$SCRATCH/wrapbin"
+cat >"$SCRATCH/wrapbin/sccache" <<'S'
+#!/usr/bin/env bash
+echo "args=$* target=${CARGO_TARGET_DIR:-unset} covtarget=${CARGO_LLVM_COV_TARGET_DIR:-unset} covbuild=${CARGO_LLVM_COV_BUILD_DIR:-unset} keep=${CARGO_PKG_NAME:-unset}"
+S
+chmod +x "$SCRATCH/wrapbin/sccache"
+WRAPPED=$(env PATH="$SCRATCH/wrapbin:/usr/bin:/bin" CARGO_TARGET_DIR=/a CARGO_LLVM_COV_TARGET_DIR=/b CARGO_LLVM_COV_BUILD_DIR=/c CARGO_PKG_NAME=kept "$HERE/.githooks/sccache-wrapper.sh" rustc --crate-name x)
+if [ "$WRAPPED" != "args=rustc --crate-name x target=unset covtarget=unset covbuild=unset keep=kept" ]; then
+  echo "FAIL: the sccache wrapper must drop the three target directory variables and keep the rest: $WRAPPED"
+  FAILS=$((FAILS + 1))
+fi
+
 reset_stub_state
 env PATH="$SCRATCH/bin:/usr/bin:/bin" SCCACHE_POISON_ON=1 "$HERE/.githooks/pre-commit" >/dev/null 2>&1
 if [ "$(cat "$SCCACHE_LOG")" != "start tmpdir=$HOME/.cache/sccache/tmp" ]; then
