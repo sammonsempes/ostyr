@@ -107,18 +107,23 @@ fn every_bad_upstream_tls_refuses_its_route_alone_with_the_fixed_text() -> Resul
     let made = std::process::Command::new("mkfifo").arg(&fifo).status()?;
     assert!(made.success());
     let missing = dir.path().join("missing.pem");
-    let bad_routes = [
-        secured_route(&oversize.to_string_lossy(), SERVER_NAME),
-        secured_route(&not_pem.to_string_lossy(), SERVER_NAME),
-        secured_route(&key.to_string_lossy(), SERVER_NAME),
-        secured_route(&link.to_string_lossy(), SERVER_NAME),
-        secured_route(&fifo.to_string_lossy(), SERVER_NAME),
-        secured_route(&missing.to_string_lossy(), SERVER_NAME),
-        secured_route("relative.pem", SERVER_NAME),
-        secured_route("/a/../b.pem", SERVER_NAME),
-        secured_route(&good, "bad name"),
-        secured_route(&good, ""),
-    ];
+    let odd_names = ["ca+A.pem", "ca A.pem", "caA.pem."].map(|name| dir.path().join(name));
+    odd_names.iter().try_for_each(|odd| fs::copy(CA_PEM, odd).map(drop))?;
+    let odd_routes = odd_names.iter().map(|odd| secured_route(&odd.to_string_lossy(), SERVER_NAME));
+    let bad_routes: Vec<Value> = odd_routes
+        .chain([
+            secured_route(&oversize.to_string_lossy(), SERVER_NAME),
+            secured_route(&not_pem.to_string_lossy(), SERVER_NAME),
+            secured_route(&key.to_string_lossy(), SERVER_NAME),
+            secured_route(&link.to_string_lossy(), SERVER_NAME),
+            secured_route(&fifo.to_string_lossy(), SERVER_NAME),
+            secured_route(&missing.to_string_lossy(), SERVER_NAME),
+            secured_route("relative.pem", SERVER_NAME),
+            secured_route("/a/../b.pem", SERVER_NAME),
+            secured_route(&good, "bad name"),
+            secured_route(&good, ""),
+        ])
+        .collect();
     bad_routes.iter().try_for_each(|route| -> Result<(), Box<dyn Error>> {
         let (config, reasons) = config_of(&routes_text(route))?;
         assert_eq!(reasons, vec![BAD_UPSTREAM_TLS], "{route}");
