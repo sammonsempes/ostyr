@@ -10,10 +10,16 @@ use sha2::{Digest, Sha256};
 pub const MIGRATION_NAMESPACE: &str = "grc";
 
 
-pub const MIGRATIONS: [Migration; 1] = [Migration {
-    version: "grc_0001",
-    sql: include_str!("../migrations/grc_0001.sql"),
-}];
+pub const MIGRATIONS: [Migration; 2] = [
+    Migration {
+        version: "grc_0001",
+        sql: include_str!("../migrations/grc_0001.sql"),
+    },
+    Migration {
+        version: "grc_0002",
+        sql: include_str!("../migrations/grc_0002.sql"),
+    },
+];
 
 
 /// Largest stored report body, in bytes of `to_json`; a larger one is refused, never cut.

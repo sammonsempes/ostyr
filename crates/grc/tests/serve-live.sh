@@ -83,6 +83,16 @@ check "a control with no producer is named not assessable" "not assessable" \
 write_manual dpo
 waitrounds 2 || echo "FAIL second round not seen"
 check "a manual edit applied without restart: second report" 2 "$(reports)"
+write_manual ciso
+waitrounds 3 || echo "FAIL third round not seen"
+check "A, B, A: the third report is stored again, not already stored" 3 "$(reports)"
+P -c "SELECT id, generated, digest FROM grc_report WHERE tenant = 'acme' AND framework = 'nis2' ORDER BY id"
+check "A, B, A: the newest report carries the first digest" "$(P -c "SELECT digest FROM grc_report WHERE tenant = 'acme' ORDER BY id LIMIT 1")" \
+    "$(P -c "SELECT digest FROM grc_report WHERE tenant = 'acme' ORDER BY id DESC LIMIT 1")"
+check "A, B, A: the middle digest differs" 1 "$(P -c "SELECT count(DISTINCT digest) - 1 FROM grc_report WHERE tenant = 'acme'")"
+write_manual dpo
+waitrounds 4 || echo "FAIL fourth round not seen"
+check "back to B stores a fourth row" 4 "$(reports)"
 contains "the reload was applied" "configuration reloaded" "$(cat "$work/err.log")"
 contains "the reload is audited under tenant all" '"tenant":"all"' "$(cat "$work/audit.log")"
 contains "the audit names the changed manual record" "manual.art21-2-a" "$(cat "$work/audit.log")"
@@ -105,6 +115,9 @@ check "art21-2-b has no evidence once its indicator is ambiguous" "not assessabl
 rm -f "$work/indicators/dupkey.json" "$work/indicators/nan.json" "$work/indicators/huge.json" "$work/indicators/big.json" "$work/indicators/fifo.json" "$work/indicators/cases-copy.json"
 
 echo "ATTACK 2: a refused manual file leaves the old snapshot in force"
+before="$(rounds)"
+kill -HUP "$service_pid"
+waitrounds $((before + 1)) || echo "FAIL no settling round after the hangup"
 before="$(rounds)"
 reports_before="$(reports)"
 printf 'evidence: nope\n' >"$work/manual.bad"
@@ -169,6 +182,7 @@ rm -f "$work/indicators/zz-cmdb.json"
 
 echo "ATTACK D: a stop during a held migration lock waits for start, a SIGKILL leaves no half state"
 mkdir -p "$work/d/indicators"
+chmod 700 "$work/d"
 cp "$work/manual.yaml" "$work/d/manual.yaml"
 sed "s/^database: .*/database: $DB2/" "$work/pg.yaml" >"$work/d/pg.yaml"
 printf 'tenant: acme\npg_settings: %s/d/pg.yaml\naudit_file: %s/d/audit.log\nindicators_dir: %s/d/indicators\nmanual_file: %s/d/manual.yaml\nframeworks: [builtin:nis2]\ninterval_seconds: 300\nmax_reports: 1000\n' \

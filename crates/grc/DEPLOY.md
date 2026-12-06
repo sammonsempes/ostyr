@@ -40,9 +40,13 @@ Set the service unit's `TimeoutStopSec` to the start bound plus a minute, comput
 
 ## Reports
 
-Each framework stores one report per round whose inputs changed, up to `max_reports` per tenant (at most 1 000). At 8 frameworks and an hourly interval that is up to 192 reports a day, so the cap is reached in about 5 days when every round changes; a round that hits the cap logs an error line and stores nothing. A store whose outcome cannot be known (a lost reply) is logged as unknown and counted apart: read the reports back to learn whether it committed.
+Each framework stores one report per round whose inputs changed, up to `max_reports` per tenant (at most 1 000). At 8 frameworks and an hourly interval that is up to 192 reports a day, so the cap is reached in about 5 days when every round changes; a round that hits the cap logs an error line and stores nothing. A report is `already_stored` only when it equals the newest report of the same tenant and framework (same date and digest): a change A, B, back to A within one day stores three rows, so the newest row always shows the current state. A flapping framework therefore stores one row per round (up to 288 per framework per day at 300 s; 8 frameworks fill the 1 000 cap in about 10 h); at the cap only the `report cap reached` error and `cap_reached` in `grc round done` name it, and API readers get the stale newest report. A store whose outcome cannot be known (a lost reply) is logged as unknown and counted apart: read the reports back to learn whether it committed.
 
 A producer that can write into `indicators_dir` can name any indicator for the tenant: the directory is a trust boundary and belongs to the producers' account only.
+
+## Upgrade
+
+Migration `grc_0002` replaces the report store function and drops the four-column unique constraint. An older binary refuses a database where `grc_0002` is applied (`plan_migrations`), so upgrade every `ostyr-grc` together.
 
 ## Logs
 
