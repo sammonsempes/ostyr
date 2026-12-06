@@ -128,6 +128,8 @@ pub struct DetectionFile {
     pub ingest: IngestSettings,
     #[serde(default)]
     pub retro: Option<RetroSection>,
+    #[serde(default)]
+    pub heartbeat_file: Option<PathBuf>,
 }
 
 
@@ -154,7 +156,12 @@ pub struct RetroConfig {
 pub struct RetroHandle {
     pub thread: JoinHandle<()>,
     pub done: Arc<AtomicBool>,
+    pub ended: Arc<AtomicBool>,
 }
+
+
+/// Raises its flag when the retro thread's closure ends, by return or by panic.
+pub struct EndGuard(pub Arc<AtomicBool>);
 
 
 /// The alerts file as a writer plus the ids it holds on disk; `damaged` remembers a failed write; `rotate` starts a new file once `max_stored` ids are held.
@@ -186,6 +193,7 @@ pub struct FixedPaths {
     pub alerts_file: PathBuf,
     pub sink: SinkKind,
     pub retro_tenants: Option<Vec<String>>,
+    pub heartbeat_file: Option<PathBuf>,
 }
 
 

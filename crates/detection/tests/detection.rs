@@ -26,6 +26,8 @@ use detection::detect::{
     new_detector, record_of, restore_state, save_all, valid_tenant,
 };
 use detection::error::{DetectionError, SinkError};
+#[cfg(unix)]
+use detection::heartbeat::Beating;
 use detection::id::{event_identity, payload_hash, set_digest, MAX_EVENT_ID_CHARS};
 #[cfg(unix)]
 use detection::model::RetroService;
@@ -41,6 +43,8 @@ use detection::pg::{
 use detection::retro_start::real_adapters;
 #[cfg(unix)]
 use detection::retro_thread::guarded_insert;
+#[cfg(unix)]
+use detection::run::run_detection_beating;
 use detection::run::{detection_pipeline, run_detection, run_service};
 #[cfg(unix)]
 use detection::settings::open_retro_engine;
@@ -2932,4 +2936,140 @@ fn write_secret(path: impl AsRef<std::path::Path>, content: impl AsRef<[u8]>) ->
 #[cfg(not(unix))]
 fn write_secret(path: impl AsRef<std::path::Path>, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     std::fs::write(path.as_ref(), content)
+}
+
+
+#[cfg(unix)]
+const BEAT_PERIOD_MS: u64 = 60_000;
+
+
+#[cfg(unix)]
+const BEAT_START_MS: u64 = 7000;
+
+
+#[cfg(unix)]
+const BEAT_CYCLES: usize = 4;
+
+
+#[cfg(unix)]
+struct BeatObserved {
+    at_boundary: Vec<Option<u128>>,
+    in_cycle: Vec<Option<u128>>,
+}
+
+
+#[cfg(unix)]
+fn beat_mtime(path: &Path) -> Option<u128> {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_millis())
+}
+
+
+#[cfg(unix)]
+fn beat_record(seen: &Arc<Mutex<Vec<Option<u128>>>>, path: &Path) {
+    if let Ok(mut list) = seen.lock() {
+        list.push(beat_mtime(path));
+    }
+}
+
+
+#[cfg(unix)]
+fn beating_at(path: Option<PathBuf>, clock: &Arc<AtomicU64>, ended: Option<Arc<AtomicBool>>) -> Beating {
+    let reading = Arc::clone(clock);
+    Beating {
+        path,
+        now: Box::new(move || {
+            let millis = reading.load(Ordering::SeqCst);
+            (millis, std::time::UNIX_EPOCH + Duration::from_millis(millis))
+        }),
+        touch: core_config::heartbeat::beat,
+        retro_ended: ended,
+    }
+}
+
+
+#[cfg(unix)]
+fn drive_beating(path: Option<PathBuf>, ended: Option<Arc<AtomicBool>>, script: &[u64]) -> Result<BeatObserved, Box<dyn Error + Send + Sync>> {
+    let bench = bench(&[WHOAMI, SEEN_ONCE])?;
+    fs::create_dir_all(bench.dir.path().join("checkpoints"))?;
+    let probe = bench.dir.path().join("probe");
+    let watched = path.clone().unwrap_or(probe);
+    let detector = Arc::new(default_gear(&bench).detector);
+    let in_cycle: Arc<Mutex<Vec<Option<u128>>>> = Arc::default();
+    let at_boundary: Arc<Mutex<Vec<Option<u128>>>> = Arc::default();
+    let clock = Arc::new(AtomicU64::new(BEAT_START_MS));
+    let fetching = Arc::clone(&in_cycle);
+    let fetch_probe = watched.clone();
+    let wiring = Wiring {
+        fetch: Box::new(move |_| {
+            beat_record(&fetching, &fetch_probe);
+            Err("bus down".into())
+        }),
+        ack: Box::new(|_, _| Ok(())),
+        dead_letter: Box::new(|_, _, _| Ok(())),
+        progress: Arc::new(|| Ok(())),
+        pulls: Default::default(),
+    };
+    let mut pipeline = detection_pipeline(Arc::clone(&bench.ingest), Arc::clone(&detector), wiring, (fixed_clock, no_sleep));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let boundary = Arc::clone(&at_boundary);
+    let steps = script.to_vec();
+    let moving = Arc::clone(&clock);
+    let stop = Box::new(move || {
+        let call = counter.fetch_add(1, Ordering::SeqCst);
+        beat_record(&boundary, &watched);
+        if let Some(next) = steps.get(call) {
+            moving.store(*next, Ordering::SeqCst);
+        }
+        call >= BEAT_CYCLES
+    });
+    run_detection_beating(&mut pipeline, detector, stop, beating_at(path, &clock, ended))?;
+    let first = at_boundary.lock().map_err(|_| "poisoned")?.clone();
+    let second = in_cycle.lock().map_err(|_| "poisoned")?.clone();
+    Ok(BeatObserved {
+        at_boundary: first,
+        in_cycle: second,
+    })
+}
+
+
+#[cfg(unix)]
+#[test]
+fn the_file_is_touched_once_a_period_at_a_cycle_boundary_after_a_completed_cycle_and_never_inside_a_cycle() -> TestResult {
+    let dir = tempdir()?;
+    let script = [
+        BEAT_START_MS,
+        BEAT_START_MS + BEAT_PERIOD_MS - 1,
+        BEAT_START_MS + BEAT_PERIOD_MS,
+        BEAT_START_MS + BEAT_PERIOD_MS,
+    ];
+    let seen = drive_beating(Some(dir.path().join("beat")), None, &script)?;
+    let first = Some(u128::from(BEAT_START_MS));
+    let second = Some(u128::from(BEAT_START_MS + BEAT_PERIOD_MS));
+    assert_eq!(seen.at_boundary, [None, first, first, second, second]);
+    assert_eq!(seen.in_cycle, [None, first, first, second]);
+    Ok(())
+}
+
+
+#[cfg(unix)]
+#[test]
+fn an_ended_retro_thread_stops_the_touches_and_no_file_means_none() -> TestResult {
+    let dir = tempdir()?;
+    let script = [
+        BEAT_START_MS,
+        BEAT_START_MS + BEAT_PERIOD_MS,
+        BEAT_START_MS + BEAT_PERIOD_MS,
+        BEAT_START_MS + BEAT_PERIOD_MS,
+    ];
+    let ended = Arc::new(AtomicBool::new(true));
+    let stopped = drive_beating(Some(dir.path().join("beat")), Some(ended), &script)?;
+    assert!(stopped.at_boundary.iter().chain(&stopped.in_cycle).all(Option::is_none));
+    let silent = drive_beating(None, None, &script)?;
+    assert!(silent.at_boundary.iter().chain(&silent.in_cycle).all(Option::is_none));
+    Ok(())
 }

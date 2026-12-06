@@ -57,6 +57,8 @@ pub enum SinkError {
 pub enum DetectionError {
     #[error(transparent)]
     Config(#[from] ConfigError),
+    #[error("the heartbeat file is refused: {0}")]
+    Heartbeat(#[from] core_config::heartbeat::HeartbeatError),
     #[error(transparent)]
     Ingest(#[from] IngestError),
     #[error(transparent)]
