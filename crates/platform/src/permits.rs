@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::Response;
 use axum::Router;
+use cloud_cost::api::MAX_COST_READS;
 use intel_feeds::api::MAX_IOC_READS;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -52,6 +53,7 @@ pub fn module_cap(module: Module) -> usize {
         Module::Traces | Module::MetricsOtlp => NO_PG_CAP,
         Module::Commands | Module::Events | Module::Metrics | Module::Software | Module::Sla => SMALL_CAP,
         Module::Intel => MAX_IOC_READS,
+        Module::Cost => MAX_COST_READS,
     }
 }
 
@@ -59,7 +61,7 @@ pub fn module_cap(module: Module) -> usize {
 /// The PostgreSQL connections a module can hold, split from its semaphore size: traces holds none.
 pub fn pg_cap(module: Module) -> usize {
     match module {
-        Module::Traces | Module::Events | Module::MetricsOtlp | Module::Metrics | Module::Software | Module::Intel => NO_PG_CAP,
+        Module::Traces | Module::Events | Module::MetricsOtlp | Module::Metrics | Module::Software | Module::Intel | Module::Cost => NO_PG_CAP,
         other => module_cap(other),
     }
 }
@@ -98,6 +100,7 @@ pub fn module_name(module: Module) -> &'static str {
         Module::Software => "software",
         Module::Sla => "sla",
         Module::Intel => "intel",
+        Module::Cost => "cost",
     }
 }
 
@@ -181,7 +184,7 @@ pub async fn count_refusals(State(counter): State<RefusalCounter>, request: Requ
 
 /// The software and intel modules have no connection pool: their refusals are not connection caps and are never counted or logged as one.
 pub fn counted<RouterState: Clone + Send + Sync + 'static>(router: Router<RouterState>, module: Module) -> Router<RouterState> {
-    if module == Module::Software || module == Module::Intel {
+    if module == Module::Software || module == Module::Intel || module == Module::Cost {
         router
     } else {
         router.layer(from_fn_with_state(refusal_counter(module), count_refusals))

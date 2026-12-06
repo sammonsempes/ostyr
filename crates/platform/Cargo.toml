@@ -13,6 +13,7 @@ attack-paths = { version = "0.0.0", path = "../attack-paths" }
 axum = "0.8"
 cases = { version = "0.0.0", path = "../cases" }
 cert-inventory = { version = "0.0.0", path = "../cert-inventory" }
+cloud-cost = { version = "0.0.0", path = "../cloud-cost" }
 cloud-posture = { version = "0.0.0", path = "../cloud-posture" }
 cmdb = { version = "0.0.0", path = "../cmdb" }
 compliance = { version = "0.0.0", path = "../compliance" }
