@@ -36,6 +36,17 @@ GRANT SELECT, INSERT, ALTER DELETE, CREATE DATABASE, CREATE TABLE ON <database>.
 
 The user has no `readonly` profile (each read sends `readonly=2` itself), no row policy on `system.*` or on the cost tables, and no `ALTER SETTINGS PROFILE` or `CREATE ROW POLICY` grant. Residual: one writer shared by every tenant's process can delete any tenant's rows (every statement binds the tenant in the code, the server does not enforce it); the same holds for the PostgreSQL user and the ledger tables. Give each tenant's process its own database and user where that matters.
 
+## ClickHouse reader of the cost route
+
+`GET /costs/daily` (`cost_router`, mounted by a later platform slice) reads with its own user, never the writer above (`cost_backend` refuses a reader named among the loader users). It needs `SELECT` on the cost table and on `<table>_load_state` only:
+
+```sql
+GRANT SELECT ON <database>.cloud_cost_daily TO <reader>
+GRANT SELECT ON <database>.cloud_cost_daily_load_state TO <reader>
+```
+
+No `readonly` profile, no row policy on `system.*`, on the cost table or on the state table, no `ALTER` or `INSERT`. Its `timeout_ms` is at most 60 000 (a read holds one of four permits for that long).
+
 ## Stopping
 
 `SIGTERM` and `SIGINT` never cut a load or a read: the unit in flight (one object with its ledger row, or one evaluation read or alert insert) finishes, objects and sources not reached count `stopped` and nothing is written for them, the evaluation of the round then runs to its end, then the process exits 0. Shutdown order: round ended, file watcher stopped, `SIGHUP` worker joined, then the reload gate.
