@@ -10,12 +10,13 @@ use cert_inventory::error::{InventoryStoreError, RoundError};
 use cert_inventory::model::{CertRecord, FoundCert, KeyType, ScanOutcome, SkipCounts, StoreCounts};
 use cert_inventory::serve::{
     block_on_with_grace, boxed_reload_audit, by_path, encoded, failure_class, gap_text, gaps_of, is_host, listen_for_signals, load_settings,
-    one_round, open_cert_settings_from, pause, pg_digest, progress_of, report, serve_then_quiesce, start, start_only_changed, start_only_field,
-    sum_counts, ReloadThread, RoundGaps, RoundReport, MAX_DEADLINE_SECONDS, MAX_HOST_BYTES, MAX_INTERVAL_SECONDS, MIN_INTERVAL_SECONDS,
-    UNKNOWN_CLASS,
+    one_round, open_cert_settings_from, pause, pg_digest, progress_of, report, serve_then_quiesce, settings_state, start, start_only_changed,
+    start_only_field, sum_counts, wait_beating, Heartbeat, ReloadThread, RoundGaps, RoundReport, MAX_DEADLINE_SECONDS, MAX_HOST_BYTES,
+    MAX_INTERVAL_SECONDS, MIN_INTERVAL_SECONDS, UNKNOWN_CLASS,
 };
 use cert_inventory::types::{InterruptFn, InterruptWait, StopWatchFn, WaitFn};
 use core_audit::log::open_file_log;
+use core_config::heartbeat::HeartbeatState;
 use core_config::reload::{reload, ReloadOutcome};
 use core_pg::error::PgError;
 use core_pg::scope::tenant_scope;
@@ -28,13 +29,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::future::{pending, ready, Future};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tempfile::tempdir;
 use time::OffsetDateTime;
 use tokio::runtime::Handle;
@@ -1749,5 +1750,271 @@ async fn an_alert_store_failure_stops_the_round_loudly_with_the_inventory_counts
         let text = captured(|| report(&Err(failure)))?;
         assert!(text.contains(class) && !text.contains("example.test"), "{text}");
     }
+    Ok(())
+}
+
+
+const A_DAY: Duration = Duration::from_secs(86_400);
+
+
+const FRESH_AFTER: Duration = Duration::from_secs(172_800);
+
+
+const PERIOD_SECONDS: u64 = 60;
+
+
+const SOME_HOURS: Duration = Duration::from_secs(3_600);
+
+
+const TOO_LONG_BYTES: usize = 4_096;
+
+
+fn age(path: &Path) -> TestResult {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(OWNER_ONLY)
+        .open(path)?
+        .set_modified(SystemTime::UNIX_EPOCH + A_DAY)?;
+    Ok(())
+}
+
+
+fn fresh(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|time| time > SystemTime::UNIX_EPOCH + FRESH_AFTER)
+}
+
+
+fn beating(path: &Path) -> Heartbeat {
+    Heartbeat {
+        path: Some(path.to_path_buf()),
+        state: HeartbeatState::default(),
+    }
+}
+
+
+fn with_heartbeat(dir: &Path, beat: &Path) -> TestResult {
+    fs::write(
+        dir.join("certs.yaml"),
+        settings_text(dir, &[("heartbeat_file", beat.display().to_string())]),
+    )?;
+    Ok(())
+}
+
+
+fn short_waits_only(duration: Duration) -> Pin<Box<dyn Future<Output = ()>>> {
+    if duration > Duration::from_secs(PERIOD_SECONDS) {
+        Box::pin(pending())
+    } else {
+        Box::pin(ready(()))
+    }
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_round_end_touches_the_heartbeat_while_the_wait_never_ends() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let aged = Arc::new(AtomicBool::new(false));
+    let (handler_beat, handler_aged) = (beat.clone(), Arc::clone(&aged));
+    let (fake, ca_pem) = fake_with(Arc::new(move |sql| {
+        if sql.contains(STORE_MARKER) {
+            let done = age(&handler_beat).is_ok();
+            handler_aged.store(done, Ordering::SeqCst);
+            Reply::Rows(vec![["1", "0", "0"].map(str::to_owned).to_vec()])
+        } else {
+            Reply::Done
+        }
+    }))
+    .await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    with_heartbeat(dir.path(), &beat)?;
+    let service = start(&settings_file, ONE_ROUND, never, forever);
+    let watcher = async {
+        let mut attempts = 0;
+        while !(aged.load(Ordering::SeqCst) && fresh(&beat)) && attempts < MAX_POLLS {
+            tokio::time::sleep(POLL_PAUSE).await;
+            attempts += 1;
+        }
+        aged.load(Ordering::SeqCst) && fresh(&beat)
+    };
+    let touched = tokio::select! {
+        ended = service => Err(format!("the service ended: {ended:?}")),
+        seen = watcher => Ok(seen),
+    }?;
+    assert!(touched, "the heartbeat was not touched after the round");
+    assert_eq!(fs::metadata(&beat)?.len(), 0);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_migration_removes_the_stale_file_and_never_touches() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let (fake, ca_pem) = fake_with(Arc::new(|_sql| Reply::Error("XX000"))).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    with_heartbeat(dir.path(), &beat)?;
+    age(&beat)?;
+    let ended = start(&settings_file, ONE_ROUND, never, instant).await;
+    assert!(ended.is_err());
+    assert!(
+        fs::symlink_metadata(&beat).is_err(),
+        "a stale heartbeat survived the start or a touch came before serving"
+    );
+    drop(fake);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_heartbeat_that_cannot_be_removed_stops_the_start() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    fs::create_dir(&beat)?;
+    let (fake, ca_pem) = fake_with(storing()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    with_heartbeat(dir.path(), &beat)?;
+    let failure = start(&settings_file, ONE_ROUND, never, instant).await.err().ok_or("expected an error")?;
+    assert!(failure.to_string().contains("heartbeat"), "{failure}");
+    drop(fake);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_that_cannot_be_touched_never_stops_the_service_and_is_logged_once() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("missing/beat");
+    let (fake, ca_pem) = fake_with(storing()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    with_heartbeat(dir.path(), &beat)?;
+    let (ended, log) = captured_async(start(&settings_file, TWO_ROUNDS, never, instant)).await?;
+    ended?;
+    assert_eq!(log.matches("heartbeat touch failing").count(), 1, "{log}");
+    assert!(!log.contains("recovered"), "{log}");
+    assert_eq!(statements_after(fake).await, TWO_ROUNDS as usize);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wait_touches_every_period_whatever_the_interval() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    age(&beat)?;
+    let mut interrupted = never()?;
+    let mut heartbeat = beating(&beat);
+    let stopped = tokio::time::timeout(HANG_GUARD, wait_beating(short_waits_only, SOME_HOURS, &mut interrupted, &mut heartbeat)).await??;
+    assert!(!stopped);
+    assert!(fresh(&beat));
+    let mut interrupted_again = never()?;
+    let short = tokio::time::timeout(
+        HANG_GUARD,
+        wait_beating(
+            short_waits_only,
+            Duration::from_secs(PERIOD_SECONDS + 1),
+            &mut interrupted_again,
+            &mut heartbeat,
+        ),
+    )
+    .await??;
+    assert!(!short);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_longest_interval_is_beaten_once_a_period_to_its_end() -> TestResult {
+    let dir = tempdir()?;
+    let mut interrupted = never()?;
+    let mut heartbeat = beating(&dir.path().join("missing/beat"));
+    let stopped = tokio::time::timeout(
+        HANG_GUARD,
+        wait_beating(instant, Duration::from_secs(MAX_INTERVAL_SECONDS), &mut interrupted, &mut heartbeat),
+    )
+    .await??;
+    assert!(!stopped);
+    assert_eq!(heartbeat.state.failures, MAX_INTERVAL_SECONDS / PERIOD_SECONDS);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupt_ends_the_wait_without_a_touch_and_an_interrupt_error_is_returned() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    age(&beat)?;
+    let mut heartbeat = beating(&beat);
+    let mut interrupted = at_once()?;
+    assert!(wait_beating(instant, SOME_HOURS, &mut interrupted, &mut heartbeat).await?);
+    assert!(!fresh(&beat));
+    let mut failing = failing_wait()?;
+    assert!(wait_beating(instant, SOME_HOURS, &mut failing, &mut heartbeat).await.is_err());
+    let mut unused = Heartbeat {
+        path: None,
+        state: HeartbeatState::default(),
+    };
+    let mut quiet = never()?;
+    assert!(!wait_beating(instant, SOME_HOURS, &mut quiet, &mut unused).await?);
+    assert!(!fresh(&beat));
+    Ok(())
+}
+
+
+#[test]
+fn the_heartbeat_path_is_validated_and_start_only() -> TestResult {
+    let dir = tempdir()?;
+    let settings_file = dir.path().join("certs.yaml");
+    let pg = dir.path().join("pg.yaml");
+    let audit = dir.path().join("audit.log");
+    let refused = [
+        ("beat".to_owned(), "absolute"),
+        (settings_file.display().to_string(), "differ"),
+        (pg.display().to_string(), "differ"),
+        (audit.display().to_string(), "differ"),
+        (format!("/{}", "a".repeat(TOO_LONG_BYTES)), "too long"),
+        (format!("{}/../audit.log", dir.path().display()), ".."),
+        (format!("{}//certs.yaml", dir.path().display()), "differ"),
+        (format!("{}/./audit.log", dir.path().display()), "differ"),
+    ];
+    refused.iter().try_for_each(|(path, marker)| -> TestResult {
+        fs::write(&settings_file, settings_text(dir.path(), &[("heartbeat_file", path.clone())]))?;
+        let failure = load_settings(&settings_file).err().ok_or("expected a refusal")?.to_string();
+        assert!(failure.contains("heartbeat_file") && failure.contains(marker), "{failure}");
+        Ok(())
+    })?;
+    fs::write(&settings_file, settings_text(dir.path(), &[]))?;
+    let baseline = load_settings(&settings_file)?;
+    assert_eq!(baseline.heartbeat_file, None);
+    fs::write(&settings_file, settings_text(dir.path(), &[("heartbeat_file", "/run/beat".to_owned())]))?;
+    let changed = load_settings(&settings_file)?;
+    assert_eq!(start_only_field(&baseline, &changed), Some("heartbeat_file"));
+    assert!(settings_state(&changed).contains_key("heartbeat_file"));
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_changing_the_heartbeat_file_is_refused_and_audited() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(storing()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let baseline = load_settings(&settings_file)?;
+    let pg_text = fs::read_to_string(&baseline.pg_settings)?;
+    let audit_file = baseline.audit_file.clone();
+    let audit = boxed_reload_audit(open_file_log(&audit_file)?);
+    let engine = open_cert_settings_from(&settings_file, baseline, pg_digest(&pg_text), audit)?;
+    with_heartbeat(dir.path(), &dir.path().join("beat"))?;
+    let outcome = reload(&engine);
+    assert!(
+        matches!(&outcome, ReloadOutcome::Refused { reason } if reason.contains("heartbeat_file")),
+        "{outcome:?}"
+    );
+    assert!(fs::read_to_string(&audit_file)?.contains("denied"));
+    drop(fake);
     Ok(())
 }
