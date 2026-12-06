@@ -41,6 +41,10 @@ pub type PurgedCounts = std::collections::BTreeMap<String, usize>;
 pub type AuditPurgeFn<'audit> = &'audit dyn Fn(&PurgedCounts);
 
 
+/// Touches the heartbeat file, if one is configured; a failure never stops the service.
+pub type BeatFn<'beat> = &'beat dyn Fn();
+
+
 /// Returns the current live settings snapshot (read again just before a purge).
 pub type LiveSettingsFn<'live> = &'live dyn Fn() -> crate::alert_source::SourceSettings;
 

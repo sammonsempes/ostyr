@@ -10,13 +10,14 @@ use crate::limits::{
 use crate::model::AlertNotice;
 use crate::rows::{cell_int, cell_text};
 use crate::store::{run, valid_text};
-use crate::types::{AuditPurgeFn, LiveSettingsFn, NowFn, PurgedCounts, ReportFn, Row, TenantOutcome, WaitFn};
+use crate::types::{AuditPurgeFn, BeatFn, LiveSettingsFn, NowFn, PurgedCounts, ReportFn, Row, TenantOutcome, WaitFn};
 use crate::validate::{check_between, check_name};
 use alerts::error::StoreError as AlertsError;
 use alerts::model::{Alert as SourceAlert, Severity};
 use alerts::store::{alert_from_row, MAX_PAGE_SIZE};
 use alerts::types::{Executor as AlertsExecutor, Row as AlertsRow};
 use chrono::{DateTime, Utc};
+use core_config::heartbeat::HEARTBEAT_PERIOD_SECONDS;
 use core_config::parse::parse_document;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_scope, TenantScope};
@@ -121,13 +122,14 @@ pub struct Round {
 }
 
 
-/// The injected clock, sleep, report and purge audit (called once per round that purged something) of `run_rounds`.
+/// The injected clock, sleep, report, purge audit (called once per round that purged something) and heartbeat touch of `run_rounds`.
 #[derive(Clone, Copy)]
 pub struct RoundHooks<'audit> {
     pub now: NowFn,
     pub wait: WaitFn,
     pub report: ReportFn,
     pub audit_purge: AuditPurgeFn<'audit>,
+    pub beat: BeatFn<'audit>,
 }
 
 
@@ -483,7 +485,20 @@ pub async fn run_rounds<Executor, Pending>(
             (hooks.audit_purge)(counts);
         }
         (hooks.report)(&round);
-        (hooks.wait)(Duration::from_secs(settings.interval_seconds)).await;
+        (hooks.beat)();
+        wait_beating(hooks, Duration::from_secs(settings.interval_seconds)).await;
+    }
+}
+
+
+/// Waits the interval in steps of at most `HEARTBEAT_PERIOD_SECONDS`, touching the heartbeat after each step whatever the live interval.
+pub async fn wait_beating(hooks: &RoundHooks<'_>, interval: Duration) {
+    let seconds = interval.as_secs();
+    let steps = seconds.div_ceil(HEARTBEAT_PERIOD_SECONDS).max(1);
+    for step in 0..steps {
+        let left = seconds.saturating_sub(step * HEARTBEAT_PERIOD_SECONDS).min(HEARTBEAT_PERIOD_SECONDS);
+        (hooks.wait)(Duration::from_secs(left)).await;
+        (hooks.beat)();
     }
 }
 

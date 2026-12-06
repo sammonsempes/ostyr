@@ -610,6 +610,7 @@ async fn rounds_poll_report_and_wait_the_given_number_of_times() -> TestResult {
         wait: instant,
         report: quiet,
         audit_purge: &|_counts| (),
+        beat: &|| (),
     };
     run_rounds(ROUNDS, &alerts_exec, &mut exec, "poller-a", &hooks, &|| settings.clone()).await;
     assert_eq!(lock(&source.reads).len(), ROUNDS * settings.tenants.len());
@@ -1118,6 +1119,7 @@ async fn rounds_without_the_lease_report_it_and_page_nothing() -> TestResult {
         wait: instant,
         report: quiet,
         audit_purge: &|_counts| (),
+        beat: &|| (),
     };
     run_rounds(ROUNDS, &alerts_exec, &mut exec, "poller-a", &hooks, &|| settings.clone()).await;
     assert!(lock(&source.reads).is_empty() && count_for(&db, "acme") == 0);
@@ -1212,6 +1214,7 @@ async fn purged_rows_are_reported_per_tenant_and_audited_once_per_round() -> Tes
         wait: instant,
         report: quiet,
         audit_purge: &record,
+        beat: &|| (),
     };
     run_rounds(TWICE, &alerts_exec, &mut exec, "poller-a", &hooks, &|| settings.clone()).await;
     let expected = BTreeMap::from([("ghost".to_owned(), THREE), ("phantom".to_owned(), 1)]);
@@ -1376,6 +1379,7 @@ async fn a_tenant_added_after_the_first_round_is_polled_from_the_second() -> Tes
         wait: instant,
         report: quiet,
         audit_purge: &|_counts| (),
+        beat: &|| (),
     };
     let calls = AtomicUsize::new(0);
     let live = || {
@@ -1388,5 +1392,95 @@ async fn a_tenant_added_after_the_first_round_is_polled_from_the_second() -> Tes
     run_rounds(THREE_ROUNDS, &alerts_exec, &mut exec, "poller-a", &hooks, &live).await;
     let gamma_reads = lock(&source.reads).iter().filter(|tenant| tenant.as_str() == "gamma").count();
     assert_eq!(gamma_reads, THREE_ROUNDS - 1);
+    Ok(())
+}
+
+
+const BEAT_PERIOD_SECONDS: u64 = 60;
+
+
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+
+const WAIT_STEPS: usize = 3;
+
+
+const LONG_INTERVAL: &str = "interval_seconds: 150";
+
+
+fn short_waits_only(interval: Duration) -> Pin<Box<dyn std::future::Future<Output = ()>>> {
+    if interval > Duration::from_secs(BEAT_PERIOD_SECONDS) {
+        Box::pin(std::future::pending())
+    } else {
+        Box::pin(ready(()))
+    }
+}
+
+
+fn events_of(log: &Mutex<Vec<&'static str>>) -> Vec<&'static str> {
+    lock(log).clone()
+}
+
+
+fn note(log: &Mutex<Vec<&'static str>>, event: &'static str) {
+    lock(log).push(event);
+}
+
+
+#[tokio::test]
+async fn the_heartbeat_is_touched_after_the_round_and_after_every_wait_step_and_never_during_the_round() -> TestResult {
+    let source = SourceDb::default();
+    let db = new_db();
+    let long = parse_source_settings(&VALID_SETTINGS.replace("interval_seconds: 30", LONG_INTERVAL), "source.yaml", load_time())?;
+    add(&source, "acme", "e1", BASE_CREATED, "t");
+    let alerts_exec = source_exec(&source, &db);
+    let mut inner = exec_for(&db);
+    let log = Mutex::new(Vec::new());
+    let mut exec = |scope: &TenantScope, statement: Statement| {
+        note(&log, "statement");
+        inner(scope, statement)
+    };
+    let beat = || note(&log, "beat");
+    let hooks = RoundHooks {
+        now: poll_time,
+        wait: short_waits_only,
+        report: quiet,
+        audit_purge: &|_counts| (),
+        beat: &beat,
+    };
+    tokio::time::timeout(HANG_GUARD, run_rounds(1, &alerts_exec, &mut exec, "poller-a", &hooks, &|| long.clone())).await?;
+    let events = events_of(&log);
+    let beats = events.iter().filter(|event| **event == "beat").count();
+    assert_eq!(beats, 1 + WAIT_STEPS, "{events:?}");
+    assert!(
+        events.iter().rev().take(beats).all(|event| *event == "beat"),
+        "a beat came before the round ended: {events:?}"
+    );
+    assert!(events.contains(&"statement"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_zero_interval_still_waits_and_beats_once() -> TestResult {
+    let source = SourceDb::default();
+    let db = new_db();
+    let zero = SourceSettings {
+        interval_seconds: 0,
+        ..settings()?
+    };
+    let alerts_exec = source_exec(&source, &db);
+    let mut exec = exec_for(&db);
+    let log = Mutex::new(Vec::new());
+    let beat = || note(&log, "beat");
+    let hooks = RoundHooks {
+        now: poll_time,
+        wait: instant,
+        report: quiet,
+        audit_purge: &|_counts| (),
+        beat: &beat,
+    };
+    run_rounds(1, &alerts_exec, &mut exec, "poller-a", &hooks, &|| zero.clone()).await;
+    assert_eq!(events_of(&log), vec!["beat", "beat"]);
     Ok(())
 }

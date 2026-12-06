@@ -19,6 +19,7 @@ use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_audit::tenant::AUDIT_TENANT;
 use core_audit::types::ParameterMap;
 use core_config::error::ConfigError;
+use core_config::heartbeat::{beat, check_heartbeat_path, remove_stale, HeartbeatState};
 use core_config::load::load_file;
 use core_config::reload::{bounded_value, current_config, open_engine, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
@@ -29,6 +30,7 @@ use core_pg::migrate::migrate;
 use core_pg::scope::{tenant_of, TenantScope};
 use core_pg::settings::{load_settings as load_pg_settings, PgSettings};
 use serde::Deserialize;
+use std::cell::Cell;
 use std::error::Error;
 use std::fs::File;
 use std::future::Future;
@@ -37,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use time::OffsetDateTime;
 use tokio::task::JoinHandle;
 use tokio_postgres::types::ToSql;
@@ -81,14 +83,23 @@ pub const FAILURE_EXIT_CODE: u8 = 1;
 pub const MILLIS_PER_SECOND: u64 = 1_000;
 
 
-/// `pg_settings`, `label` and `audit_file` are read at start only (absolute paths); `source` is live.
+/// `pg_settings`, `label`, `audit_file` and the optional `heartbeat_file` are read at start only (absolute paths); `source` is live.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
     pub pg_settings: PathBuf,
     pub label: String,
     pub audit_file: PathBuf,
+    #[serde(default)]
+    pub heartbeat_file: Option<PathBuf>,
     pub source: SourceSettings,
+}
+
+
+/// The heartbeat file of the service and the state of its touches; no path means no heartbeat.
+pub struct Heartbeat {
+    pub path: Option<PathBuf>,
+    pub state: Cell<HeartbeatState>,
 }
 
 
@@ -131,6 +142,9 @@ pub fn validate_service(settings: &ServiceSettings, now: chrono::DateTime<Utc>) 
 pub fn load_service(file: &Path) -> Result<ServiceSettings, ConfigError> {
     let settings: ServiceSettings = load_file(file)?;
     validate_service(&settings, Utc::now())?;
+    settings.heartbeat_file.iter().try_for_each(|path| {
+        check_heartbeat_path(path, file, &[&settings.pg_settings, &settings.audit_file]).map_err(|reason| setting_error("heartbeat_file", reason))
+    })?;
     Ok(settings)
 }
 
@@ -140,6 +154,7 @@ pub fn service_state(settings: &ServiceSettings) -> ConfigState {
         ("pg_settings", settings.pg_settings.display().to_string()),
         ("label", settings.label.clone()),
         ("audit_file", settings.audit_file.display().to_string()),
+        ("heartbeat_file", format!("{:?}", settings.heartbeat_file)),
         ("tenants", format!("{:?}", settings.source.tenants)),
         ("max_per_poll", settings.source.max_per_poll.to_string()),
         ("interval_seconds", settings.source.interval_seconds.to_string()),
@@ -168,7 +183,7 @@ pub fn service_loader(file: PathBuf, baseline: ServiceSettings) -> Box<LoaderFn<
         if start_only_changed(&baseline, &current) {
             Err(setting_error(
                 "start-only",
-                "pg_settings, label and audit_file are read at start only, restart the service to change them",
+                "pg_settings, label, audit_file and heartbeat_file are read at start only, restart the service to change them",
             ))
         } else {
             Ok(current)
@@ -265,6 +280,14 @@ pub fn round_summary(round: &Round) -> String {
         .collect();
     let leased = round.leased.as_ref().map_or_else(|failure| failure.to_string(), ToString::to_string);
     format!("leased={leased} purged={purged} {}", tenants.join(" "))
+}
+
+
+/// One touch of the heartbeat file, if one is configured; a failure is logged on change and never stops the service.
+pub fn touch_heartbeat(heartbeat: &Heartbeat) {
+    if let Some(path) = &heartbeat.path {
+        heartbeat.state.set(beat(path, SystemTime::now(), heartbeat.state.get()));
+    }
 }
 
 
@@ -409,6 +432,7 @@ pub async fn one_round(
     holder: &str,
     purge_deadlines: PurgeDeadlines,
     audit: &dyn Fn(&PurgedCounts),
+    heartbeat: &Heartbeat,
 ) -> bool {
     let deadline = Duration::from_secs(pg.statement_timeout_secs);
     let hooks = RoundHooks {
@@ -416,6 +440,7 @@ pub async fn one_round(
         wait: pause,
         report,
         audit_purge: audit,
+        beat: &|| touch_heartbeat(heartbeat),
     };
     let stuck = AtomicBool::new(false);
     let alerts_exec = alerts_executor(client, deadline, purge_deadlines, &stuck);
@@ -434,9 +459,10 @@ pub async fn poll_round(
     holder: &str,
     purge_deadlines: PurgeDeadlines,
     audit: &dyn Fn(&PurgedCounts),
+    heartbeat: &Heartbeat,
 ) {
     refresh(session, pg).await;
-    if one_round(&session.client, pg, engine, holder, purge_deadlines, audit).await {
+    if one_round(&session.client, pg, engine, holder, purge_deadlines, audit, heartbeat).await {
         warn!("a statement hit its deadline, replacing the session");
         replace_session(session, pg).await;
     }
@@ -451,6 +477,7 @@ pub async fn poll_rounds(
     holder: &str,
     rounds: usize,
     audit: &dyn Fn(&PurgedCounts),
+    heartbeat: &Heartbeat,
 ) -> Finish {
     let purge_deadline = Duration::from_millis(PURGE_CLIENT_DEADLINE_MILLIS);
     let purge_deadlines = PurgeDeadlines {
@@ -458,7 +485,7 @@ pub async fn poll_rounds(
         rollback: purge_deadline,
     };
     for _round in 0..rounds {
-        poll_round(session, pg, engine, holder, purge_deadlines, audit).await;
+        poll_round(session, pg, engine, holder, purge_deadlines, audit, heartbeat).await;
     }
     warn!("the round cap was reached, exiting so the supervisor restarts the poller");
     Finish::RoundCap
@@ -528,6 +555,11 @@ pub async fn start(settings_file: &Path, rounds: usize, interrupt: InterruptWait
 pub async fn start_with(first_read: StartRead, settings_file: &Path, rounds: usize, interrupt: InterruptWait) -> Result<Finish, Box<dyn Error>> {
     let baseline = first_read(settings_file)?;
     let log = Arc::new(open_file_log(&baseline.audit_file)?);
+    remove_heartbeat(&baseline)?;
+    let heartbeat = Heartbeat {
+        path: baseline.heartbeat_file.clone(),
+        state: Cell::new(HeartbeatState::default()),
+    };
     let engine = Arc::new(open_service_settings(settings_file, baseline, boxed_reload_audit(&log))?);
     let _watch = watch_files(Arc::clone(&engine), &[settings_file.to_path_buf()], DEBOUNCE)?;
     let _signals = keep_signals(&engine)?;
@@ -539,6 +571,7 @@ pub async fn start_with(first_read: StartRead, settings_file: &Path, rounds: usi
     migrate(&session.client, MIGRATION_NAMESPACE, &MIGRATIONS, deadline).await?;
     let holder = process_holder(Some(&begin.label), "", std::process::id(), os_random)?;
     let audit = |counts: &PurgedCounts| audit_purge(&|entry| append_to(&log, entry), counts);
+    touch_heartbeat(&heartbeat);
     info!(holder, "serving");
     tokio::select! {
         biased;
@@ -546,8 +579,17 @@ pub async fn start_with(first_read: StartRead, settings_file: &Path, rounds: usi
             waited?;
             Ok(Finish::Interrupted)
         },
-        finish = poll_rounds(&mut session, &pg, &engine, &holder, rounds, &audit) => Ok(finish),
+        finish = poll_rounds(&mut session, &pg, &engine, &holder, rounds, &audit, &heartbeat) => Ok(finish),
     }
+}
+
+
+/// Removes a stale heartbeat file before the settings watch starts; a refusal stops the start.
+pub fn remove_heartbeat(settings: &ServiceSettings) -> Result<(), core_config::heartbeat::HeartbeatError> {
+    settings
+        .heartbeat_file
+        .iter()
+        .try_for_each(|path| remove_stale(path, &[&settings.pg_settings, &settings.audit_file]))
 }
 
 
