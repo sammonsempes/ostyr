@@ -42,6 +42,7 @@ fn valid_lists_parse_in_order_and_trim() -> TestResult {
     assert_eq!(module_of("attack_paths"), Some(Module::AttackPaths));
     assert_eq!(module_of("playbooks"), Some(Module::Playbooks));
     assert_eq!(module_of("backups"), Some(Module::Backups));
+    assert_eq!(module_of("sla"), Some(Module::Sla));
     assert_eq!(module_of("attack-paths"), None);
     assert_eq!(module_of("hunt"), None);
     Ok(())

@@ -23,4 +23,5 @@ pub enum Module {
     MetricsOtlp,
     Metrics,
     Software,
+    Sla,
 }

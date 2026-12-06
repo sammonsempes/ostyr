@@ -14,6 +14,7 @@ use crate::metrics::{metrics_access, metrics_document, metrics_mounted, MetricsR
 use crate::metrics_otlp::{metrics_otlp_access, metrics_otlp_document, metrics_otlp_router, MetricsOtlpRuntime, SETTING_METRICS_OTLP_SETTINGS};
 use crate::model::Module;
 use crate::permits::{counted, permits_of};
+use crate::sla::sla_mounted;
 use crate::software::{read_default, software_mounted, SoftwareRuntime, SETTING_ASSIGNMENT_FILE, SETTING_CATALOGUE_FILE, SETTING_INVENTORY_DIR};
 use crate::traces::{
     traces_access, traces_document, traces_router, TracesRuntime, SETTING_SENDERS_FILE, SETTING_TRACES_SAMPLING, SETTING_TRACES_SETTINGS,
@@ -206,6 +207,7 @@ pub fn module_of(name: &str) -> Option<Module> {
         "metrics_otlp" => Some(Module::MetricsOtlp),
         "metrics" => Some(Module::Metrics),
         "software" => Some(Module::Software),
+        "sla" => Some(Module::Sla),
         _ => None,
     }
 }
@@ -429,6 +431,7 @@ pub fn module_router(
         Module::Software => software
             .ok_or(PlatformError::MissingSoftwareRuntime)
             .map(|held| software_mounted(held, permits, read_default)),
+        Module::Sla => Ok(sla_mounted(engine, permits)),
         Module::Events => events
             .ok_or(PlatformError::MissingEventsRuntime)
             .map(|held| events_mounted(held, permits)),
@@ -481,6 +484,7 @@ pub fn module_access(module: Module) -> AccessTable {
         Module::MetricsOtlp => metrics_otlp_access(),
         Module::Metrics => metrics_access(),
         Module::Software => software_catalog::api::software_access(),
+        Module::Sla => sla_report::api::sla_access(),
     }
 }
 
@@ -514,6 +518,7 @@ pub fn module_document(module: Module) -> OpenApiDocument {
         Module::MetricsOtlp => metrics_otlp_document(),
         Module::Metrics => metrics_document(),
         Module::Software => software_catalog::api::software_document(),
+        Module::Sla => sla_report::api::sla_document(),
     }
 }
 

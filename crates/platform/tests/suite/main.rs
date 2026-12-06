@@ -26,6 +26,8 @@ mod serving;
 mod silences;
 mod single_read;
 #[cfg(unix)]
+mod sla;
+#[cfg(unix)]
 mod software;
 mod status;
 #[cfg(unix)]
