@@ -5,6 +5,8 @@ mod ceremony;
 mod cli;
 mod code;
 #[cfg(unix)]
+mod decoy;
+#[cfg(unix)]
 mod drift;
 #[cfg(unix)]
 mod finish;

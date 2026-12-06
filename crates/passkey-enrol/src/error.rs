@@ -87,13 +87,17 @@ pub enum RecordedError {
     Keys,
     #[error("a recorded id is not digits")]
     NotDigits,
+    #[error("no decoy recorded")]
+    NoDecoy,
+    #[error("the recorded decoy is the enrolment user")]
+    DecoyIsEnrol,
 }
 
 
 /// Why a CLI command refused or failed: fixed texts and causes that hold no code and no peer bytes.
 #[derive(Debug, Error)]
 pub enum CliError {
-    #[error("usage: ostyr-passkey-enrol issue|revoke <module.yaml> <enrol.yaml> <tenant> <user-id> (issue only: [--ttl-minutes N])")]
+    #[error("usage: ostyr-passkey-enrol issue|revoke <module.yaml> <enrol.yaml> <tenant> <user-id> (issue only: [--ttl-minutes N]) or decoy <module.yaml> <enrol.yaml> <tenant>")]
     Usage,
     #[error("an argument is refused")]
     Argument,
@@ -135,6 +139,16 @@ pub enum CliError {
     Database(#[from] PgError),
     #[error("cannot print the link: {0}")]
     Print(#[source] std::io::Error),
+    #[error("{0}")]
+    Recorded(#[from] RecordedError),
+    #[error("decoy list over bound")]
+    DecoyListOver,
+    #[error("the identity provider refused the decoy passkey")]
+    DecoyRefused,
+    #[error("the decoy passkey may or may not be registered, run the command again")]
+    DecoyUnknown,
+    #[error("cannot generate the decoy key")]
+    Key,
     #[error("cannot install the log subscriber: {0}")]
     Subscriber(#[from] tracing::dispatcher::SetGlobalDefaultError),
 }

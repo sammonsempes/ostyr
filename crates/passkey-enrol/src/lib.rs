@@ -3,6 +3,7 @@
 pub mod ceremony;
 pub mod cli;
 pub mod code;
+pub mod decoy;
 pub mod drift;
 pub mod error;
 pub mod finish;
