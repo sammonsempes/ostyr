@@ -138,6 +138,24 @@ pub const MAX_SENSOR_INTERVAL_SECONDS: u64 = 30;
 pub const MAX_RESTARTS_PER_HOUR_CEILING: u64 = 60;
 
 
+pub const MIN_PACKAGES_INTERVAL_SECONDS: u64 = 3_600;
+
+
+pub const DEFAULT_PACKAGES_INTERVAL_SECONDS: u64 = 86_400;
+
+
+pub const MAX_PACKAGES_INTERVAL_SECONDS: u64 = 604_800;
+
+
+pub const MIN_PACKAGES_DEADLINE_SECONDS: u64 = 10;
+
+
+pub const DEFAULT_PACKAGES_DEADLINE_SECONDS: u64 = 120;
+
+
+pub const MAX_PACKAGES_DEADLINE_SECONDS: u64 = 600;
+
+
 pub const MIN_UPDATE_INTERVAL_SECONDS: u64 = 300;
 
 
@@ -275,6 +293,78 @@ impl Default for UpdateSettings {
             deadline_seconds: DEFAULT_UPDATE_DEADLINE_SECONDS,
         }
     }
+}
+
+
+/// The live-reloaded installed-package inventory: off until an operator turns it on, seconds between runs, and the deadline of the `dpkg-query` child.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct PackagesSettings {
+    pub enabled: bool,
+    pub interval_seconds: u64,
+    pub deadline_seconds: u64,
+}
+
+
+impl Default for PackagesSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_seconds: DEFAULT_PACKAGES_INTERVAL_SECONDS,
+            deadline_seconds: DEFAULT_PACKAGES_DEADLINE_SECONDS,
+        }
+    }
+}
+
+
+/// One installed package as `dpkg-query` lists it, every field already checked against its grammar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Package {
+    pub name: String,
+    pub architecture: String,
+    pub version: String,
+    pub source_name: String,
+    pub source_version: String,
+}
+
+
+/// Why one `dpkg-query` line is not an event; the name is a key of the summary's `skipped`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PackageSkip {
+    LineTooLong,
+    Malformed,
+    BadName,
+    UnparsableVersion,
+    NoSource,
+    NotInstalled,
+    ConfigFiles,
+    UnknownStatus,
+}
+
+
+/// The kept packages (at most the event cap), the skipped lines per reason and the valid packages left out by the cap.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PackageList {
+    pub packages: Vec<Package>,
+    pub skipped: BTreeMap<PackageSkip, usize>,
+    pub truncated: usize,
+}
+
+
+/// Where the package inventory reads and writes; `run` is injected, the program path is a constant of `packages.rs`, `root` and `read` give the host identity.
+#[derive(Clone, Debug)]
+pub struct PackageEnv {
+    pub root: PathBuf,
+    pub read: ReadFn,
+    pub spool: PathBuf,
+    pub sending: PathBuf,
+    pub counter_file: PathBuf,
+    pub state: Arc<StateDir>,
+    pub lock: SpoolLock,
+    pub line_limit: usize,
+    pub max_events: usize,
+    pub run: UpdateRunFn,
+    pub stamp: StampFn,
 }
 
 
@@ -481,6 +571,8 @@ pub struct LinuxFile {
     pub sensor: SensorSettings,
     #[serde(default)]
     pub updates: UpdateSettings,
+    #[serde(default)]
+    pub packages: PackagesSettings,
     #[serde(default)]
     pub osquery: OsquerySettings,
     #[serde(default)]
