@@ -543,7 +543,8 @@ fn the_setting_is_part_of_the_state_and_a_toggle_is_applied() -> TestResult {
     fs::write(&path, SETTINGS_HEAD)?;
     let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
     let context = reload_context(&path, "agent_linux", "tenant", "reload");
-    let (engine, _shared, _sensor, _updates, _osquery, _metrics, exec_probe) = open_settings_engine(path.clone(), shared_log_audit(&log), context)?;
+    let (engine, _shared, _sensor, _updates, _osquery, _metrics, exec_probe, _packages) =
+        open_settings_engine(path.clone(), shared_log_audit(&log), context)?;
     assert!(!exec_probe.load().enabled);
     assert_eq!(state_value(&path)?, "false");
     fs::write(&path, format!("{SETTINGS_HEAD}exec_probe:\n  enabled: true\n"))?;

@@ -2,7 +2,8 @@ use crate::error::CapabilityError;
 use crate::error::IsolationError;
 use crate::error::SensorError;
 use crate::model::{
-    CommandSpec, ExecProbeSettings, Failure, LinuxFile, MetricsSettings, OsquerySettings, Paths, SensorSettings, SourceSettings, UpdateSettings,
+    CommandSpec, ExecProbeSettings, Failure, LinuxFile, MetricsSettings, OsquerySettings, PackagesSettings, Paths, SensorSettings, SourceSettings,
+    UpdateSettings,
 };
 use arc_swap::ArcSwap;
 use core_config::reload::ReloadEngine;
@@ -73,6 +74,9 @@ pub type StatFn = fn(&Path) -> rustix::io::Result<rustix::fs::StatVfs>;
 pub type SharedUpdates = Arc<ArcSwap<UpdateSettings>>;
 
 
+pub type SharedPackages = Arc<ArcSwap<PackagesSettings>>;
+
+
 pub type SharedOsquery = Arc<ArcSwap<OsquerySettings>>;
 
 
@@ -120,6 +124,7 @@ pub type SettingsEngine = (
     SharedOsquery,
     SharedMetrics,
     SharedExecProbe,
+    SharedPackages,
 );
 
 

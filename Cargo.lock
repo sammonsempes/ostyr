@@ -268,6 +268,7 @@ dependencies = [
  "core-export",
  "ecs-normalise",
  "patch-inventory",
+ "rcgen",
  "serde",
  "serde_json",
  "sys-windows",

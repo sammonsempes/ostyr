@@ -9,8 +9,9 @@ use crate::file_events::own_process;
 use crate::hostmetrics::statvfs_path;
 use crate::kill::{pid_namespace_inode, production_kill_env, read_self_cgroup_file};
 use crate::metrics::run_metrics;
-use crate::model::{LinuxFile, MetricsEnv, Paths, StateDir, Totals, UpdateEnv, LINUX_MODULE, NFT_PATH, SYSTEMCTL_PATH};
+use crate::model::{LinuxFile, MetricsEnv, PackageEnv, Paths, StateDir, Totals, UpdateEnv, LINUX_MODULE, NFT_PATH, SYSTEMCTL_PATH};
 use crate::nft::run_nft;
+use crate::packages::{run_packages, MAX_PACKAGE_EVENTS_PER_RUN, PACKAGES_COUNTER_SUFFIX};
 use crate::quarantine::{production_quarantine_env, protected_files};
 use crate::reboot::production_reboot_env;
 use crate::run::run_source;
@@ -27,6 +28,7 @@ use agent_channel::relay::{endpoint_addresses, HoldDown};
 use agent_channel::spool::{line_limit, suffixed, SENDING_SUFFIX};
 use agent_channel::spool_dirs::{open_parent, open_spool_dirs, SpoolDirs};
 use agent_channel::types::PauseFn;
+use agent_command::model::ResetMemory;
 use agent_shell::compose::production_shared;
 use agent_shell::hooks::production_hooks;
 use agent_shell::model::{SharedHooks, SHELL_ACCOUNT};
@@ -51,13 +53,38 @@ pub const AGENT_CYCLE_SECONDS: u64 = 5;
 
 /// Runs the agent `max_runs` times, every run with the same executors; a failed run is logged and the next one starts after the pause. Returns the runs that succeeded.
 pub async fn run_agent_cycles(agent: &AgentFile, checked: &SpoolDirs, max_runs: u64, pause: &PauseFn, executors: &Executors<'_>) -> u64 {
-    let mut succeeded = 0;
     let hold = HoldDown::default();
+    let hold_ref = &hold;
+    cycle_runs(max_runs, pause, |memory| run_once(agent, checked, pause, executors, hold_ref, memory)).await
+}
+
+
+/// One production agent run with the process's `ResetMemory`; true when it succeeded, a failure is logged.
+pub async fn run_once(
+    agent: &AgentFile,
+    checked: &SpoolDirs,
+    pause: &PauseFn,
+    executors: &Executors<'_>,
+    hold: &HoldDown,
+    memory: Arc<ResetMemory>,
+) -> bool {
+    run_agent(agent, checked, pause, executors, hold, &memory)
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "agent run failed"))
+        .is_ok()
+}
+
+
+/// The loop of `run_agent_cycles`: one `ResetMemory` for the whole process, handed to every run; returns the runs that succeeded.
+pub async fn cycle_runs<Run, Outcome>(max_runs: u64, pause: &PauseFn, run: Run) -> u64
+where
+    Run: Fn(Arc<ResetMemory>) -> Outcome,
+    Outcome: Future<Output = bool>,
+{
+    let mut succeeded = 0;
+    let memory = Arc::new(ResetMemory::default());
     for _ in 0..max_runs {
-        let outcome = run_agent(agent, checked, pause, executors, &hold)
-            .await
-            .inspect_err(|error| tracing::warn!(%error, "agent run failed"));
-        succeeded += u64::from(outcome.is_ok());
+        succeeded += u64::from(run(Arc::clone(&memory)).await);
         pause(Duration::from_secs(AGENT_CYCLE_SECONDS)).await;
     }
     succeeded
@@ -116,7 +143,7 @@ pub async fn run_linux_with(
     let _audit_dir = open_parent(&file.audit_file)?;
     let log = Arc::new(open_file_log(&file.audit_file)?);
     let context = reload_context(path, LINUX_MODULE, &agent.tenant, "agent-linux-reload");
-    let (engine, shared, sensor_settings, update_settings, _osquery, metrics_settings, exec_probe_settings) =
+    let (engine, shared, sensor_settings, update_settings, _osquery, metrics_settings, exec_probe_settings, package_settings) =
         open_settings_engine(path.to_path_buf(), shared_log_audit(&log), context)?;
     let reloadable = Arc::new(engine);
     let _watch = watch_files(Arc::clone(&reloadable), std::slice::from_ref(&path.to_path_buf()), debounce())?;
@@ -201,6 +228,9 @@ pub async fn run_linux_with(
     let admin_state = StateDir {
         handle: state.handle.try_clone()?,
     };
+    let package_state = StateDir {
+        handle: state.handle.try_clone()?,
+    };
     let channel_addresses = endpoint_addresses(&agent)?;
     let kill_env = production_kill_env(read_self_cgroup_file);
     let reboot_env = production_reboot_env();
@@ -246,6 +276,32 @@ pub async fn run_linux_with(
         run_updates(&update_settings, &shared, &update_env, max_polls, pause, &monotonic_seconds, &now_seconds)
             .await
             .map(|_| ())
+    };
+    let package_env = PackageEnv {
+        root: PathBuf::from(SYSTEM_ROOT),
+        read: read_bounded,
+        spool: paths.spool.clone(),
+        sending: paths.sending.clone(),
+        counter_file: suffixed(&file.cursor_file, PACKAGES_COUNTER_SUFFIX),
+        state: Arc::new(package_state),
+        lock: Arc::clone(&paths.lock),
+        line_limit: line_limit(&agent),
+        max_events: MAX_PACKAGE_EVENTS_PER_RUN,
+        run: run_update_command,
+        stamp: now_text,
+    };
+    let packages = async {
+        run_packages(
+            &package_settings,
+            &shared,
+            &package_env,
+            max_polls,
+            pause,
+            &monotonic_seconds,
+            &now_seconds,
+        )
+        .await
+        .map(|_| ())
     };
     let metrics_env = MetricsEnv {
         root: PathBuf::from(SYSTEM_ROOT),
@@ -293,12 +349,12 @@ pub async fn run_linux_with(
         end_on_spool_error(ended)?;
         Ok::<(), SourceError>(())
     };
-    let producers = async { tokio::try_join!(source, cycles, sensor, updates, metrics, shell, exec_probe) };
+    let producers = async { tokio::try_join!(source, cycles, sensor, updates, packages, metrics, shell, exec_probe) };
     let outcome = run_with_admin(producers, admin, until_end(terminate, &stop_env.end_requested), &stopping).await;
     let stopped = stop_exec_controller(controller, &exec_env, exec_audit.as_ref(), pause).await;
     let stop_result = end_on_spool_error(stopped);
     let finished = match outcome {
-        Some(joined) => joined.map(|(totals, runs, (), (), (), _handled, ())| Totals { agent_runs: runs, ..totals }),
+        Some(joined) => joined.map(|(totals, runs, (), (), (), (), _handled, ())| Totals { agent_runs: runs, ..totals }),
         None => {
             tracing::info!("terminated, the agent stops");
             Ok(Totals::default())

@@ -141,7 +141,7 @@ pub fn judge_files(file: &AgentFile, openers: &Openers) -> Result<(), AgentFileE
 pub fn note_absent_state(state_file: &Path) -> bool {
     let absent = matches!(std::fs::symlink_metadata(state_file), Err(ref error) if error.kind() == std::io::ErrorKind::NotFound);
     if absent {
-        warn!("verifier state absent, sequences start at 0");
+        warn!("verifier state absent, commands issued before the floor are refused");
     }
     absent
 }

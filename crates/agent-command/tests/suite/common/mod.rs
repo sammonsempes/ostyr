@@ -13,7 +13,7 @@ use ed25519_dalek::SigningKey;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 use tempfile::TempDir;
 use tracing::Dispatch;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
@@ -25,6 +25,22 @@ pub static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_s
 pub fn capture_dispatch(writer: BoxMakeWriter) -> Dispatch {
     LazyLock::force(&ANCHOR);
     log_dispatch(writer)
+}
+
+
+#[derive(Clone)]
+pub struct SharedBuffer(pub Arc<Mutex<Vec<u8>>>);
+
+
+impl Write for SharedBuffer {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend_from_slice(buffer);
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 
@@ -138,10 +154,16 @@ pub fn verifier_with(engine: Arc<ReloadEngine<TrustedKeys>>, last_sequence: u64)
         AGENT,
         TENANT,
         engine,
-        Sequences {
-            routine: last_sequence,
-            sensitive: last_sequence,
-        },
+        (
+            Sequences {
+                routine: last_sequence,
+                sensitive: last_sequence,
+                floor: 0,
+            },
+            false,
+        ),
+        &Arc::default(),
+        0,
         Box::new(|_sequences| Ok(())),
     )
 }
