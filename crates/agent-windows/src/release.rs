@@ -6,18 +6,19 @@ use crate::isolation::{
     counts_text, head_text, isolation_read, read_listing, reason_of, state_word, IsolationEnv, FILTERS_ABSENT, FILTERS_UNKNOWN, LISTING_FN,
     MAX_RANGE_WORKERS, RANGE_FN, REASON_MISMATCH, RELEASE_FN, STATE_ABSENT, STATE_ACTIVE, STATE_ACTIVE_OVERRIDABLE, STATE_MISMATCH,
 };
-use crate::lock::LockError;
-use crate::serve::{judged_state_directory, start_site_with, ServeError, StartError, Started};
+use crate::lock::{open_existing_lock_file, LockError};
+use crate::serve::{judged_state_directory, start_site_opening, ServeError, SiteOpens, StartError, Started};
 use crate::types::{ListingFn, RangeReadFn, ReleaseFn};
 use agent_channel::agent_app::AgentFile;
 use agent_channel::error::AppError;
 use agent_channel::relay::endpoint_addresses;
 use agent_channel::spool_dirs::platform_entries_judge;
 use agent_channel::types::EntriesJudge;
-use core_audit::log::{append_declared, AuditLog};
+use core_audit::error::AuditError;
+use core_audit::log::{append_declared, continue_log, AuditLog};
 use core_audit::model::{NewEntry, Outcome};
 use core_config::reload::{reload_entry, ReloadContext};
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 use sys_windows::isolation_types::{IsolationError, IsolationPlan, ListedStatus, ReleaseOutcome, Verdict};
@@ -179,11 +180,26 @@ pub fn release_audited(started: &Started, ops: &IsolationOps) -> Result<&'static
 }
 
 
+/// The release open of the audit file: read and append, never created, continued on that same handle.
+pub fn open_existing_audit_file(path: &Path) -> Result<AuditLog<File>, AuditError> {
+    continue_log(OpenOptions::new().read(true).append(true).create(false).open(path)?)
+}
+
+
+/// `isolation release` never creates a file of the state directory.
+pub const RELEASE_OPENS: SiteOpens = SiteOpens {
+    lock: open_existing_lock_file,
+    audit: open_existing_audit_file,
+};
+
+
 /// A refusal of the state directory or of the lock file for lack of rights is `NotElevated` (the directory is writable by SYSTEM and Administrators only); anything else keeps its own error.
 pub fn named_start_error(failure: StartError) -> ServeError {
     match &failure {
         StartError::StateDir(AppError::Io(denied)) if denied.kind() == ErrorKind::PermissionDenied => ServeError::NotElevated,
         StartError::Lock(LockError::NotElevated(_)) => ServeError::NotElevated,
+        StartError::Lock(LockError::Io(missing)) if missing.kind() == ErrorKind::NotFound => ServeError::SiteNotStarted,
+        StartError::Audit(AuditError::Io(missing)) if missing.kind() == ErrorKind::NotFound => ServeError::SiteNotStarted,
         _ => ServeError::Start(failure),
     }
 }
@@ -200,7 +216,7 @@ pub fn run_isolation_with(
     let (judge, openers, ops) = tools;
     match action {
         IsolationAction::Release => {
-            let started = start_site_with(state_dir, spool, judge, openers).map_err(named_start_error)?;
+            let started = start_site_opening(state_dir, spool, judge, (openers, &RELEASE_OPENS)).map_err(named_start_error)?;
             let word = release_audited(&started, ops)?;
             writeln!(out, "isolation release {word}").map_err(ServeError::Report)
         }

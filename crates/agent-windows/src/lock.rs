@@ -52,6 +52,15 @@ pub fn open_lock_file(path: &Path) -> std::io::Result<File> {
 }
 
 
+/// The release open: the same options and sharing, but the file must already exist (a missing one is `NotFound`, nothing is created).
+pub fn open_existing_lock_file(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(false);
+    restrict_sharing(&mut options);
+    options.open(path)
+}
+
+
 /// The production lock: exclusive, never waiting.
 pub fn try_lock_exclusive(file: &File) -> Result<(), TryLockError> {
     file.try_lock()

@@ -10,7 +10,8 @@ use agent::{install_agent_file, PKI_FILES};
 use agent_channel::spool_dirs::platform_entries_judge;
 use agent_windows::dispatch::REASON_SETTINGS_REFUSED;
 use agent_windows::lock::lock_path;
-use agent_windows::serve::{admin_env, start_site};
+use agent_windows::release::{run_isolation_mode, IsolationAction};
+use agent_windows::serve::{admin_env, start_site, ServeError};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
@@ -123,5 +124,17 @@ fn a_lock_file_owned_by_the_runner_account_is_refused_at_start() -> TestResult {
         .err()
         .map(|error| format!("{error:?}"));
     assert!(refused.is_some_and(|text| text.contains("UntrustedOwner") && text.contains("agent.lock")));
+    Ok(())
+}
+
+
+#[test]
+fn a_release_on_an_installer_site_without_a_lock_is_refused_and_creates_no_lock() -> TestResult {
+    let site = installer_site()?;
+    std::fs::remove_file(lock_path(&site.state))?;
+    let refused = run_isolation_mode(IsolationAction::Release, &site.state, &site.spool).err();
+    assert!(matches!(refused, Some(ServeError::SiteNotStarted)), "{refused:?}");
+    assert!(!lock_path(&site.state).exists());
+    assert!(!site.state.join("audit-log").exists());
     Ok(())
 }
