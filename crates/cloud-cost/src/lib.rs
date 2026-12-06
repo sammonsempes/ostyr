@@ -1,6 +1,8 @@
 //! FOCUS billing export parse, daily cost aggregates, budget alerts, the idempotent ClickHouse load and the S3 export fetch (spec section 23).
 
 pub mod alerting;
+pub mod api;
+pub mod api_model;
 pub mod budget;
 pub mod error;
 pub mod evaluate;
