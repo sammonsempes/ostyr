@@ -29,6 +29,9 @@ const SIGNER_CALLS: usize = 2;
 const PART: usize = 16;
 
 
+const SEGMENTS: usize = 3;
+
+
 const SECOND_END: usize = 32;
 
 
@@ -50,6 +53,27 @@ fn counting_fill(buffer: &mut [u8]) -> Result<(), getrandom::Error> {
         .enumerate()
         .for_each(|(index, byte)| *byte = u8::try_from(index).unwrap_or(0));
     Ok(())
+}
+
+
+fn segments_fill(buffer: &mut [u8], bytes: [u8; SEGMENTS]) -> Result<(), getrandom::Error> {
+    buffer.chunks_mut(PART).zip(bytes).for_each(|(segment, byte)| segment.fill(byte));
+    Ok(())
+}
+
+
+fn equal_nonces_fill(buffer: &mut [u8]) -> Result<(), getrandom::Error> {
+    segments_fill(buffer, [1, SAME_BYTE, SAME_BYTE])
+}
+
+
+fn session_equals_viewer_fill(buffer: &mut [u8]) -> Result<(), getrandom::Error> {
+    segments_fill(buffer, [SAME_BYTE, SAME_BYTE, 1])
+}
+
+
+fn session_equals_device_fill(buffer: &mut [u8]) -> Result<(), getrandom::Error> {
+    segments_fill(buffer, [SAME_BYTE, 1, SAME_BYTE])
 }
 
 
@@ -198,6 +222,30 @@ fn equal_nonces_are_refused_before_any_signature() -> TestResult {
     assert!(matches!(result.err().ok_or("issued")?, PairError::SameNonce));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     Ok(())
+}
+
+
+#[test]
+fn equal_nonces_with_a_different_session_are_refused_before_any_signature() -> TestResult {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let signer = counting_signer(Arc::clone(&calls), usize::MAX);
+    let result = issue_pair(&signer, KEY_ID, equal_nonces_fill, NOW, TENANT, SUBJECT, PEER);
+    assert!(matches!(result.err().ok_or("issued")?, PairError::SameNonce));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_session_equal_to_one_nonce_is_issued_when_the_nonces_differ() -> TestResult {
+    let signer = memory_signer(signing_key(RELAY_SEED));
+    [session_equals_viewer_fill, session_equals_device_fill]
+        .into_iter()
+        .try_for_each(|fill| -> TestResult {
+            let pair = issue_pair(&signer, KEY_ID, fill, NOW, TENANT, SUBJECT, PEER)?;
+            assert_ne!(pair.viewer_token, pair.device_token);
+            Ok(())
+        })
 }
 
 
