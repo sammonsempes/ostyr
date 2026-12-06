@@ -11,6 +11,7 @@ mod types;
 
 use core_config::reload::{reload, ReloadOutcome};
 use grc::builtin::BUILTIN;
+use grc::model::Producer;
 use grc::service::{
     declarations_state, load_declarations, open_declarations, start_only_changed, watched_files, Declarations, Signals, MAX_FRAMEWORKS,
 };
@@ -29,6 +30,9 @@ const NIS2_CONTROLS: usize = 10;
 
 
 const PG_PORT: u16 = 5432;
+
+
+const HOSTILE_NAMES: usize = 1_000;
 
 
 fn fresh(frameworks: &str) -> Result<(TempDir, Site), Box<dyn std::error::Error>> {
@@ -235,5 +239,55 @@ fn a_swap_between_the_start_read_and_the_engine_open_is_refused() -> TestResult 
         .err()
         .ok_or("accepted")?;
     assert!(refusal.to_string().contains("start-only"), "{refusal}");
+    Ok(())
+}
+
+
+#[test]
+fn produce_indicators_defaults_empty_and_accepts_only_the_closed_list() -> TestResult {
+    let (_dir, site) = fresh("[builtin:nis2]")?;
+    let good = settings_text(&site, "[builtin:nis2]", INTERVAL);
+    assert!(load_declarations(&site.settings_file)?.settings.produce_indicators.is_empty());
+    let with = |list: &str| format!("{good}produce_indicators: {list}\n");
+    fs::write(&site.settings_file, with("[vuln_kev]"))?;
+    assert_eq!(
+        load_declarations(&site.settings_file)?.settings.produce_indicators,
+        vec![Producer::VulnKev]
+    );
+    refused(&site, &with("[vuln_kev, vuln_kev]"), "produce_indicators")?;
+    refused(&site, &with("[vuln_kev, vuln_kev, vuln_kev]"), "produce_indicators")?;
+    refused(&site, &with(&format!("[{}]", ["vuln_kev"; HOSTILE_NAMES].join(", "))), "listed twice")?;
+    refused(&site, &with("[nope]"), "unknown variant")?;
+    refused(&site, &with("[\"vuln_kev\\0\"]"), "unknown variant")?;
+    refused(&site, &with("[\"v\u{fc}ln_kev\"]"), "unknown variant")?;
+    refused(&site, &with("vuln_kev"), "produce_indicators")
+}
+
+
+#[test]
+fn produce_indicators_is_live_and_named_in_the_reload_state() -> TestResult {
+    let (_dir, site) = fresh("[builtin:nis2]")?;
+    let (_trail, audit) = recording_audit();
+    let engine = open_declarations(
+        &site.settings_file,
+        real_reader(),
+        declarations_of(&site)?,
+        audit,
+        Arc::new(Signals::default()),
+    )?;
+    let base = declarations_of(&site)?;
+    assert_eq!(declarations_state(&base).get("produce_indicators").map(String::as_str), Some(""));
+    let mut enabled = base.clone();
+    enabled.settings.produce_indicators = vec![Producer::VulnKev];
+    assert!(!start_only_changed(&base, &enabled));
+    assert_eq!(
+        declarations_state(&enabled).get("produce_indicators").map(String::as_str),
+        Some("vuln_kev")
+    );
+    fs::write(
+        &site.settings_file,
+        format!("{}produce_indicators: [vuln_kev]\n", settings_text(&site, "[builtin:nis2]", INTERVAL)),
+    )?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { keys } if keys == vec!["produce_indicators".to_owned()]));
     Ok(())
 }
