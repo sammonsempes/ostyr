@@ -115,6 +115,7 @@ fn document(text: &str, identity: Option<Identity>) -> Document {
         payload: text.as_bytes().to_vec(),
         timestamp: OffsetDateTime::UNIX_EPOCH,
         identity,
+        agent_id: None,
     }
 }
 

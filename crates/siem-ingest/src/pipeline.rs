@@ -1,6 +1,7 @@
 use crate::batcher::{backoff_delay, flush, flush_with, push, stage, tick};
 use crate::dead::{class_of_reason, log_dead_groups, log_summary, record_dead_letter, summary_due};
 use crate::error::{InsertClass, InsertError, PipelineError, PushError};
+use crate::identity::{add_counts, agent_from_ids, count_refusal, log_identity_counts, MAX_AGENT_ID_BYTES};
 use crate::model::{
     AckAction, Batcher, CycleReport, Delivery, FlushReport, Identity, LoopReport, Message, Pipeline, RangeVerdict, SplitBudget, Wiring,
 };
@@ -295,10 +296,18 @@ pub fn offer(pipeline: &mut Pipeline, message: Message, report: &mut CycleReport
 pub fn accept(pipeline: &mut Pipeline, settings: &IngestSettings, delivery: Delivery, report: &mut CycleReport) {
     match tenant_from_subject(&delivery.subject, EVENTS_SUBJECT_PREFIX, settings.max_tenant_bytes) {
         Ok(tenant) => {
+            let agent_id = match agent_from_ids(&delivery.message_ids, tenant, MAX_AGENT_ID_BYTES) {
+                Ok(agent) => Some(agent.to_owned()),
+                Err(refusal) => {
+                    count_refusal(&mut report.identity, refusal);
+                    None
+                }
+            };
             let message = Message {
                 tenant: tenant.to_owned(),
                 payload: delivery.payload,
                 token: delivery.token,
+                agent_id,
                 identity: delivery
                     .stream_sequence
                     .zip(delivery.stored_nanos)
@@ -336,6 +345,7 @@ pub fn run_cycle_parts(pipeline: &mut Pipeline) -> (CycleReport, Result<(), Pipe
             .into_iter()
             .for_each(|delivery| accept(pipeline, &settings, delivery, &mut report));
         drain_pull_counts(pipeline, &mut report);
+        log_identity_counts(&report.identity);
     });
     let aged = tick(&mut pipeline.batcher);
     aged.into_iter().for_each(|done| settle(pipeline, done, &mut report));
@@ -362,6 +372,7 @@ pub fn add_cycle(summary: &mut LoopReport, cycle: &CycleReport) {
     summary.dead_letter_failed = summary.dead_letter_failed.saturating_add(cycle.dead_letter_failed as u64);
     summary.pull_byte_cap = summary.pull_byte_cap.saturating_add(cycle.pull_byte_cap);
     summary.head_pulled_alone = summary.head_pulled_alone.saturating_add(cycle.head_pulled_alone);
+    add_counts(&mut summary.identity, &cycle.identity);
 }
 
 

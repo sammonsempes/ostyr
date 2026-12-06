@@ -1,3 +1,4 @@
+use crate::identity::REFUSAL_CLASS_COUNT;
 use crate::settings::IngestSettings;
 use crate::types::{AckFn, AckToken, ClockFn, DeadLetterFn, FetchFn, PendingMap, ProgressFn, SinkFn, SleepFn};
 use core_config::reload::ReloadEngine;
@@ -16,6 +17,7 @@ pub struct Message {
     pub payload: Vec<u8>,
     pub token: AckToken,
     pub identity: Option<Identity>,
+    pub agent_id: Option<String>,
 }
 
 
@@ -33,6 +35,7 @@ pub struct Document {
     pub payload: Vec<u8>,
     pub timestamp: OffsetDateTime,
     pub identity: Option<Identity>,
+    pub agent_id: Option<String>,
 }
 
 
@@ -114,6 +117,13 @@ pub enum AckAction {
 }
 
 
+/// Messages whose gateway header gave no usable agent id, by `IdentityRefusal` class in `REFUSAL_CLASSES` order; their rows hold an empty `agent.id`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct IdentityCounts {
+    pub classes: [u64; REFUSAL_CLASS_COUNT],
+}
+
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CycleReport {
     pub fetched: usize,
@@ -126,6 +136,7 @@ pub struct CycleReport {
     pub ack_failures: usize,
     pub pull_byte_cap: u64,
     pub head_pulled_alone: u64,
+    pub identity: IdentityCounts,
 }
 
 
@@ -139,6 +150,7 @@ pub struct LoopReport {
     pub dead_letter_backoffs: u64,
     pub pull_byte_cap: u64,
     pub head_pulled_alone: u64,
+    pub identity: IdentityCounts,
 }
 
 

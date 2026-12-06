@@ -120,7 +120,8 @@ CREATE TABLE IF NOT EXISTS `events`
     `ostyr.package.skipped.unknown_status` UInt64,
     `ostyr.package.skipped.event_too_long` UInt64,
     `host.os.platform` LowCardinality(String),
-    `host.os.version` LowCardinality(String)
+    `host.os.version` LowCardinality(String),
+    `agent.id` LowCardinality(String)
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)

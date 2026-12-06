@@ -131,6 +131,7 @@ fn document() -> Document {
         payload: EVENT.as_bytes().to_vec(),
         timestamp: OffsetDateTime::UNIX_EPOCH,
         identity: None,
+        agent_id: None,
     }
 }
 

@@ -4,7 +4,8 @@ use core_audit::model::NewEntry;
 use siem_ingest::batcher::{new_batcher, push};
 use siem_ingest::dead::{MAX_DEAD_LETTER_GROUPS, SUMMARY_SECONDS};
 use siem_ingest::error::{InsertClass, InsertError, PipelineError};
-use siem_ingest::model::{AckAction, CycleReport, Delivery, FlushReport, LoopReport, Message, Pipeline, Wiring};
+use siem_ingest::identity::{counts_text, IdentityRefusal, MAX_AGENT_ID_BYTES, REFUSAL_CLASSES, REFUSAL_CLASS_COUNT};
+use siem_ingest::model::{AckAction, CycleReport, Delivery, FlushReport, IdentityCounts, LoopReport, Message, Pipeline, Wiring};
 use siem_ingest::parse::{is_host_metrics, HOST_DATASET};
 use siem_ingest::pipeline::{
     dead_letter, new_pipeline, pending_bytes, poison_text, run_cycle, run_loop, run_loop_capped, settle, too_many_parts_text, MAX_LOOP_CYCLES,
@@ -98,6 +99,7 @@ pub struct Rig {
     pub dead_fails: Arc<AtomicBool>,
     pub clock: Arc<AtomicI64>,
     pub delays: Arc<Mutex<Vec<Duration>>>,
+    pub agents: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
 
@@ -123,6 +125,8 @@ fn rig(yaml: &str) -> Result<Rig, Box<dyn Error>> {
     let dead_fails = Arc::new(AtomicBool::new(false));
     let clock = Arc::new(AtomicI64::new(START));
     let delays: Arc<Mutex<Vec<Duration>>> = Arc::default();
+    let agents: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    let sink_agents = Arc::clone(&agents);
     let sink_lines = Arc::clone(&lines);
     let sink_failure = Arc::clone(&sink_error);
     let sink_poison = Arc::clone(&poison);
@@ -134,6 +138,12 @@ fn rig(yaml: &str) -> Result<Rig, Box<dyn Error>> {
         Arc::new(engine),
         Box::new(move |tenant, documents| {
             record(&sink_lines, format!("sink:{tenant}:{}", documents.len()))?;
+            sink_agents.lock().map_err(|_| "poisoned")?.push(
+                documents
+                    .iter()
+                    .map(|document| document.agent_id.as_deref().unwrap_or("").to_owned())
+                    .collect(),
+            );
             let failure = sink_failure.lock().map_err(|_| "poisoned")?.clone();
             let malformed = documents.len() > 1
                 || documents
@@ -197,6 +207,7 @@ fn rig(yaml: &str) -> Result<Rig, Box<dyn Error>> {
         dead_fails,
         clock,
         delays,
+        agents,
     })
 }
 
@@ -458,6 +469,7 @@ fn the_loop_backs_off_on_a_dead_bus_and_restarts_after_a_success() -> Result<(),
             dead_letter_backoffs: 0,
             pull_byte_cap: 0,
             head_pulled_alone: 0,
+            identity: Default::default(),
         }
     );
     let expected: Vec<Duration> = [FIRST_DELAY_MS, SECOND_DELAY_MS, THIRD_DELAY_MS]
@@ -541,6 +553,7 @@ fn an_isolated_message_the_batcher_refuses_is_naked_not_left_pending() -> Result
         payload: EVENT.as_bytes().to_vec(),
         token,
         identity: None,
+        agent_id: None,
     };
     push(&mut rig.pipeline.batcher, &message(TOKEN_THREE))?;
     [TOKEN_ONE, TOKEN_TWO].into_iter().for_each(|token| {
@@ -780,6 +793,7 @@ fn a_dead_letter_published_directly_is_recorded_for_its_tenant() -> Result<(), B
         payload: b"x".to_vec(),
         token: TOKEN_ONE,
         identity: None,
+        agent_id: None,
     };
     rig.pipeline.pending.insert(TOKEN_ONE, message);
     let mut report = CycleReport::default();
@@ -800,6 +814,7 @@ fn the_dead_letter_groups_are_logged_before_a_fetch_error_returns() -> Result<()
         payload: b"x".to_vec(),
         token: TOKEN_ONE,
         identity: None,
+        agent_id: None,
     };
     rig.pipeline.pending.insert(TOKEN_ONE, message);
     let mut report = CycleReport::default();
@@ -1024,6 +1039,7 @@ fn a_too_many_parts_chunk_stops_the_sends_whatever_the_batch_size_setting() -> R
                 payload: EVENT.as_bytes().to_vec(),
                 token: *token,
                 identity: None,
+                agent_id: None,
             },
         );
     });
@@ -1055,6 +1071,7 @@ fn a_chunk_message_the_batcher_refuses_is_handed_back() -> Result<(), Box<dyn Er
         payload: EVENT.as_bytes().to_vec(),
         token,
         identity: None,
+        agent_id: None,
     };
     push(&mut rig.pipeline.batcher, &message(0))?;
     let tokens: Vec<u64> = (1..=(CHUNK_LIMIT as u64 + 1)).collect();
@@ -1076,5 +1093,116 @@ fn a_chunk_message_the_batcher_refuses_is_handed_back() -> Result<(), Box<dyn Er
     assert_eq!(report.acknowledged, TWO);
     assert_eq!(report.dead_lettered, 0);
     assert!(rig.pipeline.pending.is_empty());
+    Ok(())
+}
+
+
+fn with_ids(mut item: Delivery, ids: &[&str]) -> Delivery {
+    item.message_ids = ids.iter().map(|id| (*id).to_owned()).collect();
+    item
+}
+
+
+fn agents(rig: &Rig) -> Result<Vec<Vec<String>>, Box<dyn Error>> {
+    Ok(rig.agents.lock().map_err(|_| "poisoned")?.clone())
+}
+
+
+#[test]
+fn the_agent_id_comes_from_the_header_and_reaches_the_sink() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig("max_batch_messages: 2\n")?;
+    let long = format!("tenant-a:{}:1:0", "a".repeat(MAX_AGENT_ID_BYTES));
+    enqueue(
+        &rig,
+        vec![
+            with_ids(delivery("events.tenant-a", EVENT, TOKEN_ONE), &["tenant-a:pc-01:7:0"]),
+            with_ids(delivery("events.tenant-a", EVENT, TOKEN_TWO), &[long.as_str()]),
+        ],
+    )?;
+    let report = run_cycle(&mut rig.pipeline)?;
+    assert_eq!(agents(&rig)?, [vec!["pc-01".to_owned(), "a".repeat(MAX_AGENT_ID_BYTES)]]);
+    assert_eq!(report.identity, IdentityCounts::default());
+    Ok(())
+}
+
+
+#[test]
+fn every_refusal_class_is_inserted_empty_counted_by_name_and_logged_once_without_the_id() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig("max_batch_messages: 10\n")?;
+    let too_long = format!("tenant-a:{}:1:0", "a".repeat(MAX_AGENT_ID_BYTES + 1));
+    let secret = "tenant-a:SECRETAGENT.x:1:0";
+    let forms: Vec<Vec<&str>> = vec![
+        vec![],
+        vec!["tenant-a:a:1:0", "tenant-a:a:1:0"],
+        vec!["tenant-a:a:1"],
+        vec!["tenant-a:a:1:0:9"],
+        vec!["tenant-b:a:1:0"],
+        vec!["tenant-a:a.b:1:0"],
+        vec![too_long.as_str()],
+        vec![secret],
+        vec!["tenant-a:a:01:0"],
+        vec!["tenant-a:a:1:00"],
+    ];
+    let items: Vec<Delivery> = forms
+        .iter()
+        .enumerate()
+        .map(|(position, ids)| with_ids(delivery("events.tenant-a", EVENT, position as u64 + 1), ids))
+        .collect();
+    enqueue(&rig, items)?;
+    let (outcome, logs) = captured(|| run_cycle(&mut rig.pipeline))?;
+    let report = outcome?;
+    assert_eq!((report.acknowledged, report.refused, report.dead_lettered), (forms.len(), 0, 0));
+    assert_eq!(agents(&rig)?, [vec![String::new(); forms.len()]]);
+    assert_eq!(
+        counts_text(&report.identity),
+        "no_message_id=1 repeated_message_id=1 wrong_part_count=2 tenant_mismatch=1 bad_agent_id=3 bad_sequence=1 bad_index=1"
+    );
+    assert_eq!(REFUSAL_CLASSES.len(), REFUSAL_CLASS_COUNT);
+    assert_eq!(logs.matches("events inserted with an empty agent id").count(), 1, "{logs}");
+    assert!(
+        logs.contains("no_message_id=1") && logs.contains("bad_agent_id=3") && logs.contains("tenant_mismatch=1"),
+        "{logs}"
+    );
+    assert!(!logs.contains("SECRETAGENT") && !logs.contains("tenant-b"), "{logs}");
+    assert_eq!(IdentityRefusal::BadIndex.to_string(), "bad_index");
+    let (quiet, quiet_logs) = captured(|| run_cycle(&mut rig.pipeline))?;
+    assert_eq!(
+        (quiet?.identity, quiet_logs.contains("empty agent id")),
+        (IdentityCounts::default(), false)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_loop_report_sums_the_refusals_per_class() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig("max_batch_messages: 1\n")?;
+    enqueue(&rig, vec![delivery("events.tenant-a", EVENT, TOKEN_ONE)])?;
+    enqueue(&rig, vec![with_ids(delivery("events.tenant-a", EVENT, TOKEN_TWO), &["tenant-b:a:1:0"])])?;
+    let summary = run_loop(&mut rig.pipeline, &stop_after(THREE as u64));
+    assert_eq!(counts_text(&summary.identity), "no_message_id=1 tenant_mismatch=1");
+    Ok(())
+}
+
+
+#[test]
+fn the_agent_id_survives_the_carry_and_the_halving_of_a_poison_batch() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig("max_batch_messages: 3\nretry_attempts: 1\n")?;
+    rig.split_poison.store(true, Ordering::SeqCst);
+    let bad = EVENT.replace("\"kind\":\"event\"", "\"kind\":\"BAD\"");
+    enqueue(
+        &rig,
+        vec![
+            with_ids(delivery("events.tenant-a", EVENT, TOKEN_ONE), &["tenant-a:one:1:0"]),
+            with_ids(delivery("events.tenant-a", &bad, TOKEN_TWO), &["tenant-a:two:2:0"]),
+            with_ids(delivery("events.tenant-a", EVENT, TOKEN_THREE), &["tenant-a:three:3:0"]),
+        ],
+    )?;
+    run_cycle(&mut rig.pipeline)?;
+    let inserted: Vec<String> = agents(&rig)?.into_iter().flatten().collect();
+    ["one", "three"]
+        .iter()
+        .for_each(|name| assert!(inserted.iter().any(|seen| seen == name), "{name} missing in {inserted:?}"));
+    assert!(!inserted.iter().any(|seen| seen.is_empty()), "{inserted:?}");
     Ok(())
 }

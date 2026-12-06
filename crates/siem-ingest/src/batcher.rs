@@ -78,6 +78,7 @@ pub fn admit(batch: &mut Batch, message: &Message, verdict: Result<OffsetDateTim
                     payload: message.payload.clone(),
                     timestamp,
                     identity: message.identity,
+                    agent_id: message.agent_id.clone(),
                 },
             ));
         }

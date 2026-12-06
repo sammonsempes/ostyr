@@ -10,7 +10,7 @@ pub const TENANT_COLUMN: &str = "tenant";
 pub const TENANT_TIER_COLUMN: &str = "tenant_tier";
 
 
-const DEFAULT_COLUMNS: [(&str, ColumnType); 121] = [
+const DEFAULT_COLUMNS: [(&str, ColumnType); 122] = [
     (TIMESTAMP_COLUMN, ColumnType::Timestamp),
     (TENANT_COLUMN, ColumnType::LowCardinalityText),
     (TENANT_TIER_COLUMN, ColumnType::LowCardinalityText),
@@ -132,6 +132,7 @@ const DEFAULT_COLUMNS: [(&str, ColumnType); 121] = [
     ("ostyr.package.skipped.event_too_long", ColumnType::UInt64),
     ("host.os.platform", ColumnType::LowCardinalityText),
     ("host.os.version", ColumnType::LowCardinalityText),
+    ("agent.id", ColumnType::LowCardinalityText),
 ];
 
 
