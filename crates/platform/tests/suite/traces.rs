@@ -15,7 +15,7 @@ use opentelemetry_proto::tonic::collector::trace::v1::{ExportTraceServiceRequest
 use opentelemetry_proto::tonic::common::v1::{any_value::Value as AnyKind, AnyValue, KeyValue};
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
 use platform::error::PlatformError;
-use platform::merge::{module_of, module_parts, module_router, start_only_keys, Runtimes, ACTOR};
+use platform::merge::{module_of, module_parts, module_router, start_only_keys, Runtimes, Selected, ACTOR};
 use platform::model::Module;
 use platform::permits::module_semaphores;
 use platform::traces::{
@@ -620,16 +620,36 @@ fn the_module_needs_its_three_files_and_tls() -> TestResult {
 #[test]
 fn the_tls_settings_are_start_only_while_traces_are_served() -> TestResult {
     assert!(
-        start_only_keys(false, true, false, false, false, false, false).contains(&"tls_key")
-            && start_only_keys(false, true, false, false, false, false, false).contains(&"tls_certificate")
+        start_only_keys(Selected {
+            traces_selected: true,
+            ..Selected::default()
+        })
+        .contains(&"tls_key")
+            && start_only_keys(Selected {
+                traces_selected: true,
+                ..Selected::default()
+            })
+            .contains(&"tls_certificate")
     );
-    assert!(!start_only_keys(false, false, false, false, false, false, false).contains(&"tls_key"));
-    assert!(start_only_keys(false, true, false, false, false, false, false).contains(&TENANT_START_ONLY));
-    assert!(start_only_keys(true, false, false, false, false, false, false).contains(&TENANT_START_ONLY));
-    assert!(start_only_keys(false, false, true, false, false, false, false).contains(&TENANT_START_ONLY));
-    assert!(!start_only_keys(false, false, false, false, false, false, false).contains(&TENANT_START_ONLY));
+    assert!(!start_only_keys(Selected::default()).contains(&"tls_key"));
+    assert!(start_only_keys(Selected {
+        traces_selected: true,
+        ..Selected::default()
+    })
+    .contains(&TENANT_START_ONLY));
+    assert!(start_only_keys(Selected {
+        page_selected: true,
+        ..Selected::default()
+    })
+    .contains(&TENANT_START_ONLY));
+    assert!(start_only_keys(Selected {
+        commands_selected: true,
+        ..Selected::default()
+    })
+    .contains(&TENANT_START_ONLY));
+    assert!(!start_only_keys(Selected::default()).contains(&TENANT_START_ONLY));
     for key in [SETTING_TRACES_SETTINGS, SETTING_TRACES_SAMPLING, SETTING_SENDERS_FILE] {
-        assert!(start_only_keys(false, false, false, false, false, false, false).contains(&key), "{key}");
+        assert!(start_only_keys(Selected::default()).contains(&key), "{key}");
     }
     assert_eq!(module_of("traces"), Some(Module::Traces));
     Ok(())

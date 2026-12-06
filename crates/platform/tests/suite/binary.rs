@@ -1069,3 +1069,76 @@ async fn a_live_tenant_change_is_refused_when_software_is_served() -> TestResult
     );
     Ok(())
 }
+
+
+fn intel_lines(dir: &Path) -> Result<String, TestError> {
+    private_file(&dir.join("intel.pass"), b"secret\n")?;
+    fs::write(
+        dir.join("intel-reader.yaml"),
+        format!(
+            "url: http://127.0.0.1:1\nuser: reader_acme\npassword_file: {}\ndatabase: ostyr\ntable: iocs\n",
+            dir.join("intel.pass").display()
+        ),
+    )?;
+    fs::write(
+        dir.join("intel-feeds.yaml"),
+        format!(
+            "feeds: []\nclickhouse:\n  url: http://127.0.0.1:1\n  user: loader_acme\n  password_file: {}\n  database: ostyr\n  table: iocs\n  dictionary: d\n  tenant: acme\n",
+            dir.join("intel.pass").display()
+        ),
+    )?;
+    Ok(format!(
+        "  intel.reader_file: {}\n  intel.loader_feeds_file: {}\n",
+        dir.join("intel-reader.yaml").display(),
+        dir.join("intel-feeds.yaml").display()
+    ))
+}
+
+
+#[test]
+fn an_invalid_intel_reader_file_refuses_the_start_by_key() -> TestResult {
+    let dir = tempdir()?;
+    let extra = intel_lines(dir.path())?;
+    fs::write(dir.path().join("intel-reader.yaml"), "unknown_key: 1\n")?;
+    let module_file = write_site(dir.path(), CLOSED_PORT, "", "intel", &extra)?;
+    refused_with(&run_to_end(&[&module_file])?, "settings.intel.reader_file is invalid")
+}
+
+
+#[test]
+fn intel_without_its_files_names_the_key() -> TestResult {
+    let dir = tempdir()?;
+    let module_file = write_site(dir.path(), CLOSED_PORT, "", "intel", "")?;
+    refused_with(&run_to_end(&[&module_file])?, "intel.reader_file")
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_binary_serves_intel_and_exits_cleanly_on_the_interrupt() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = intel_lines(dir.path())?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "alerts,intel", &extra)?;
+    tokio::task::block_in_place(|| serve_then_interrupt(&module_file))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_tenant_change_is_refused_when_intel_is_served() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = intel_lines(dir.path())?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "intel", &extra)?;
+    let edit = || {
+        Ok(fs::write(
+            &module_file,
+            fs::read_to_string(&module_file)?.replace("tenant: acme", "tenant: other"),
+        )?)
+    };
+    let audit = tokio::task::block_in_place(|| edit_then_reload(&module_file, &edit, "read at start only"))?;
+    assert!(
+        audit.contains("config.reload") && audit.contains("denied") && audit.contains("tenant"),
+        "{audit}"
+    );
+    Ok(())
+}

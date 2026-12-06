@@ -33,6 +33,7 @@ tracing = { version = "0.1", features = ["max_level_debug", "release_max_level_d
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 visible-text = { version = "0.0.0", path = "../visible-text" }
 url = "2"
+utoipa = "5"
 uuid = { version = "1", default-features = false }
 zeroize = "1"
 

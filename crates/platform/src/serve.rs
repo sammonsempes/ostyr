@@ -6,9 +6,10 @@ use crate::commands::{commands_files_of, open_commands};
 #[cfg(windows)]
 use crate::commands_unsupported::{commands_files_of, open_commands};
 use crate::events::{events_file_of, open_events};
+use crate::intel::{intel_files_of, open_intel};
 use crate::merge::{
     check_page_tenant, load_page_services, migration_plan, module_parts, modules_of, page_file_of, silences_file_of, start_only_keys,
-    weights_file_of, Runtimes, ACTOR,
+    weights_file_of, Runtimes, Selected, ACTOR,
 };
 use crate::metrics::{metrics_file_of, open_metrics};
 use crate::metrics_otlp::{append_record, metrics_otlp_files_of, open_metrics_otlp};
@@ -24,7 +25,7 @@ use core_api::config::DEFAULT_LOG_LEVEL;
 use core_api::logging::reloadable_dispatch;
 use core_api::server::{listening_address, new_listener, run_loaded, stop_listener};
 use core_api::types::{SharedListener, StartupReloadFn};
-use core_config::load::load_module;
+use core_config::load::{load_file, load_module};
 use core_config::reload::{open_engine, reload, ReloadContext, ReloadEngine};
 #[cfg(unix)]
 use core_config::signal::reload_on_signals;
@@ -104,6 +105,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let events_file = events_file_of(&loaded.settings, &modules)?;
     let metrics_file = metrics_file_of(&loaded.settings, &modules)?;
     let software_files = software_files_of(&loaded.settings, &modules)?;
+    let intel_files = intel_files_of(&loaded.settings, &modules)?;
     let page = page_file_of(&loaded.settings, &modules)?
         .map(|file| load_page_services(&file))
         .transpose()?
@@ -203,6 +205,10 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         _ => None,
     };
     let software = software_files.map(|files| open_software(files, &tenant));
+    let intel = intel_files
+        .as_ref()
+        .map(|files| open_intel(files, &tenant, load_file, load_file))
+        .transpose()?;
     let commands = commands_files
         .as_ref()
         .map(|files| open_commands(files, Path::new(module_file), &tenant, &loaded.name, &listener))
@@ -237,6 +243,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             metrics_otlp: metrics_otlp.as_ref(),
             metrics: metrics.as_ref(),
             software: software.as_ref(),
+            intel: intel.as_ref(),
             silences: silence_engine.as_ref(),
             clock: None,
         },
@@ -261,15 +268,16 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         Path::new(module_file),
         loaded,
         (router, access, documents),
-        &start_only_keys(
-            page.is_some(),
-            traces.is_some() || metrics_otlp.is_some(),
-            commands.is_some(),
-            silence_engine.is_some(),
-            events.is_some(),
-            metrics.is_some(),
-            software.is_some(),
-        ),
+        &start_only_keys(Selected {
+            page_selected: page.is_some(),
+            traces_selected: traces.is_some() || metrics_otlp.is_some(),
+            commands_selected: commands.is_some(),
+            silences_selected: silence_engine.is_some(),
+            events_selected: events.is_some(),
+            metrics_selected: metrics.is_some(),
+            software_selected: software.is_some(),
+            intel_selected: intel.is_some(),
+        }),
         listener,
         Some(log),
         startup_reloads,

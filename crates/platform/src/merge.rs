@@ -10,6 +10,7 @@ use crate::commands_unsupported::{
 };
 use crate::error::PlatformError;
 use crate::events::{events_mounted, EventsRuntime, SETTING_EVENTS_SETTINGS};
+use crate::intel::{intel_mounted, IntelRuntime, SETTING_INTEL_LOADER_FEEDS_FILE, SETTING_INTEL_READER_FILE};
 use crate::metrics::{metrics_access, metrics_document, metrics_mounted, MetricsRuntime, SETTING_METRICS_FETCH_SETTINGS};
 use crate::metrics_otlp::{metrics_otlp_access, metrics_otlp_document, metrics_otlp_router, MetricsOtlpRuntime, SETTING_METRICS_OTLP_SETTINGS};
 use crate::model::Module;
@@ -79,7 +80,7 @@ pub const SETTING_PAGE_FILE: &str = "status.page_file";
 pub const SETTING_SILENCES_FILE: &str = "oncall.silences_file";
 
 
-pub const BASE_START_ONLY: [&str; 16] = [
+pub const BASE_START_ONLY: [&str; 18] = [
     SETTING_PG,
     SETTING_MODULES,
     SETTING_WEIGHTS_FILE,
@@ -96,6 +97,8 @@ pub const BASE_START_ONLY: [&str; 16] = [
     SETTING_CATALOGUE_FILE,
     SETTING_ASSIGNMENT_FILE,
     SETTING_INVENTORY_DIR,
+    SETTING_INTEL_READER_FILE,
+    SETTING_INTEL_LOADER_FEEDS_FILE,
 ];
 
 
@@ -103,24 +106,37 @@ pub const BASE_START_ONLY: [&str; 16] = [
 pub const TLS_START_ONLY: [&str; 2] = [SETTING_TLS_CERTIFICATE, SETTING_TLS_KEY];
 
 
+/// Which modules are served, for the start-only entries.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Selected {
+    pub page_selected: bool,
+    pub traces_selected: bool,
+    pub commands_selected: bool,
+    pub silences_selected: bool,
+    pub events_selected: bool,
+    pub metrics_selected: bool,
+    pub software_selected: bool,
+    pub intel_selected: bool,
+}
+
+
 /// The start-only entries: the settings read at start, the file `tenant` while the status page, traces, commands or the silence files are served (the page tenant was checked against it, and the traces reload engines audit under the start tenant), and the TLS settings while traces are served.
-pub fn start_only_keys(
-    page_selected: bool,
-    traces_selected: bool,
-    commands_selected: bool,
-    silences_selected: bool,
-    events_selected: bool,
-    metrics_selected: bool,
-    software_selected: bool,
-) -> Vec<&'static str> {
+pub fn start_only_keys(selected: Selected) -> Vec<&'static str> {
     BASE_START_ONLY
         .iter()
         .copied()
         .chain(
-            (page_selected || traces_selected || commands_selected || silences_selected || events_selected || metrics_selected || software_selected)
+            (selected.page_selected
+                || selected.traces_selected
+                || selected.commands_selected
+                || selected.silences_selected
+                || selected.events_selected
+                || selected.metrics_selected
+                || selected.software_selected
+                || selected.intel_selected)
                 .then_some(TENANT_START_ONLY),
         )
-        .chain(traces_selected.then_some(TLS_START_ONLY).into_iter().flatten())
+        .chain(selected.traces_selected.then_some(TLS_START_ONLY).into_iter().flatten())
         .collect()
 }
 
@@ -208,6 +224,7 @@ pub fn module_of(name: &str) -> Option<Module> {
         "metrics" => Some(Module::Metrics),
         "software" => Some(Module::Software),
         "sla" => Some(Module::Sla),
+        "intel" => Some(Module::Intel),
         _ => None,
     }
 }
@@ -337,6 +354,7 @@ pub struct Runtimes<'a> {
     pub metrics_otlp: Option<&'a MetricsOtlpRuntime>,
     pub metrics: Option<&'a MetricsRuntime>,
     pub software: Option<&'a SoftwareRuntime>,
+    pub intel: Option<&'a IntelRuntime>,
     pub clock: Option<NowFn>,
 }
 
@@ -357,6 +375,7 @@ pub fn module_router(
         metrics_otlp,
         metrics,
         software,
+        intel,
         clock,
     } = runtimes;
     match module {
@@ -432,6 +451,7 @@ pub fn module_router(
             .ok_or(PlatformError::MissingSoftwareRuntime)
             .map(|held| software_mounted(held, permits, read_default)),
         Module::Sla => Ok(sla_mounted(engine, permits)),
+        Module::Intel => intel.ok_or(PlatformError::MissingIntelRuntime).map(|held| intel_mounted(held, permits)),
         Module::Events => events
             .ok_or(PlatformError::MissingEventsRuntime)
             .map(|held| events_mounted(held, permits)),
@@ -485,6 +505,7 @@ pub fn module_access(module: Module) -> AccessTable {
         Module::Metrics => metrics_access(),
         Module::Software => software_catalog::api::software_access(),
         Module::Sla => sla_report::api::sla_access(),
+        Module::Intel => intel_feeds::api::intel_access(),
     }
 }
 
@@ -519,6 +540,7 @@ pub fn module_document(module: Module) -> OpenApiDocument {
         Module::Metrics => metrics_document(),
         Module::Software => software_catalog::api::software_document(),
         Module::Sla => sla_report::api::sla_document(),
+        Module::Intel => intel_feeds::api::intel_document(),
     }
 }
 

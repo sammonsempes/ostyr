@@ -9,8 +9,8 @@ use base64::Engine;
 use core_api::model::{ApiIdentity, Requirement};
 use core_api::routes::route_key;
 use intel_feeds::api::{
-    body_error, decode_cursor, encode_cursor, failure_parts, failure_response, intel_access, ioc_backend, ioc_readers, iocs_flow, parse_kind,
-    parse_limit, parse_query, take_once, type_of_hex, DEFAULT_IOC_LIMIT, IOC_PATH, MAX_IOC_QUERY_BYTES,
+    body_error, decode_cursor, encode_cursor, failure_parts, failure_response, intel_access, intel_document, ioc_backend, ioc_readers, iocs_flow,
+    parse_kind, parse_limit, parse_query, take_once, type_of_hex, DEFAULT_IOC_LIMIT, IOC_PATH, MAX_IOC_QUERY_BYTES,
 };
 use intel_feeds::api_model::{IocBackend, IocFailure, IocItem, IocKeyset, IocPage, IocQueryError, IocRequest, IocSetupError, IocSkips};
 use intel_feeds::export_config::{ExportConfigError, ExportReader};
@@ -377,6 +377,26 @@ fn the_access_table_asks_for_alerts_read_on_the_route() -> TestResult {
     assert!(matches!(&rule.requirement, Requirement::Permission(name) if name == "alerts.read"));
     assert!(!rule.sensitive);
     assert_eq!(table.len(), 1);
+    Ok(())
+}
+
+
+const DOCUMENTED_PARAMETERS: usize = 3;
+
+
+#[test]
+fn the_document_describes_the_route_its_replies_and_its_schemas() -> TestResult {
+    let document = serde_json::to_value(intel_document())?;
+    let operation = document.pointer("/paths/~1intel~1iocs/get").ok_or("no operation")?;
+    let responses = operation.get("responses").and_then(Value::as_object).ok_or("no responses")?;
+    for status in ["200", "400", "401", "403", "404", "502", "503"] {
+        assert!(responses.contains_key(status), "{status}");
+    }
+    let parameters = operation.get("parameters").and_then(Value::as_array).ok_or("no parameters")?;
+    assert_eq!(parameters.len(), DOCUMENTED_PARAMETERS);
+    for schema in ["IocPageView", "IocView", "IocSkips", "ErrorBody"] {
+        assert!(document.pointer(&format!("/components/schemas/{schema}")).is_some(), "{schema}");
+    }
     Ok(())
 }
 

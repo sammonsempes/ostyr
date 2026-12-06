@@ -10,6 +10,8 @@ mod commands_unit;
 mod events;
 mod fifo;
 mod fixture;
+#[cfg(unix)]
+mod intel;
 mod log_filter;
 #[cfg(unix)]
 mod markers;

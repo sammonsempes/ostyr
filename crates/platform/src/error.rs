@@ -57,6 +57,20 @@ pub enum PlatformError {
     MissingSoftwareSetting(&'static str),
     #[error("the software module has no runtime")]
     MissingSoftwareRuntime,
+    #[error("settings.{0} is required by the intel module")]
+    MissingIntelSetting(&'static str),
+    #[error("settings.{key} {reason}")]
+    IntelFile { key: &'static str, reason: &'static str },
+    #[error("settings.intel.reader_file is refused")]
+    IntelReader,
+    #[error("the intel reader password file or CA cannot be used")]
+    IntelSecrets,
+    #[error("settings.intel.loader_feeds_file has no clickhouse section")]
+    IntelLoaderMissing,
+    #[error("settings.intel.loader_feeds_file tenant differs from the module file tenant")]
+    IntelLoaderTenantMismatch,
+    #[error("the intel module has no runtime")]
+    MissingIntelRuntime,
     #[error("a selected module has no connection semaphore")]
     MissingPermits,
 }

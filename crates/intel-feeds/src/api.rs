@@ -1,5 +1,5 @@
 use crate::api_model::{
-    IocBackend, IocFailure, IocItem, IocKeyset, IocPage, IocPageView, IocQueryError, IocRequest, IocSetupError, IocState, IocView,
+    IocBackend, IocFailure, IocItem, IocKeyset, IocPage, IocPageView, IocQueryError, IocRequest, IocSetupError, IocSkips, IocState, IocView,
 };
 use crate::config::feed_name_ok;
 use crate::export::type_label;
@@ -38,6 +38,8 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use url::form_urlencoded;
+use utoipa::openapi::OpenApi as OpenApiDocument;
+use utoipa::OpenApi;
 
 
 pub const IOC_PATH: &str = "/intel/iocs";
@@ -476,6 +478,25 @@ pub fn failure_response(failure: &IocFailure) -> Response {
 }
 
 
+#[utoipa::path(
+    get,
+    path = "/intel/iocs",
+    params(
+        ("limit" = Option<usize>, Query, description = "Page size, digits only"),
+        ("cursor" = Option<String>, Query, description = "The next_cursor of the previous page"),
+        ("kind" = Option<String>, Query, description = "One IOC type")
+    ),
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "One page of the tenant's live IOCs", body = IocPageView),
+        (status = 400, description = "Invalid query", body = ErrorBody),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied", body = ErrorBody),
+        (status = 404, description = "No IOC reader is configured for this tenant", body = ErrorBody),
+        (status = 502, description = "The IOC store gave an unusable reply", body = ErrorBody),
+        (status = 503, description = "The IOC reader is busy or the store is unavailable", body = ErrorBody)
+    )
+)]
 pub async fn iocs_endpoint(
     Extension(identity): Extension<Arc<ApiIdentity>>,
     Extension(backend): Extension<IocBackend>,
@@ -484,6 +505,16 @@ pub async fn iocs_endpoint(
     iocs_flow(&identity, &backend, raw.as_deref())
         .await
         .unwrap_or_else(|failure| failure_response(&failure))
+}
+
+
+#[derive(OpenApi)]
+#[openapi(paths(iocs_endpoint), components(schemas(IocPageView, IocView, IocSkips, ErrorBody)))]
+pub struct IntelDoc;
+
+
+pub fn intel_document() -> OpenApiDocument {
+    IntelDoc::openapi()
 }
 
 

@@ -7,6 +7,7 @@ use axum::http::StatusCode;
 use axum::middleware::{from_fn_with_state, Next};
 use axum::response::Response;
 use axum::Router;
+use intel_feeds::api::MAX_IOC_READS;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use strum::VariantArray;
@@ -50,6 +51,7 @@ pub fn module_cap(module: Module) -> usize {
         | Module::Backups => SMALL_CAP,
         Module::Traces | Module::MetricsOtlp => NO_PG_CAP,
         Module::Commands | Module::Events | Module::Metrics | Module::Software | Module::Sla => SMALL_CAP,
+        Module::Intel => MAX_IOC_READS,
     }
 }
 
@@ -57,7 +59,7 @@ pub fn module_cap(module: Module) -> usize {
 /// The PostgreSQL connections a module can hold, split from its semaphore size: traces holds none.
 pub fn pg_cap(module: Module) -> usize {
     match module {
-        Module::Traces | Module::Events | Module::MetricsOtlp | Module::Metrics | Module::Software => NO_PG_CAP,
+        Module::Traces | Module::Events | Module::MetricsOtlp | Module::Metrics | Module::Software | Module::Intel => NO_PG_CAP,
         other => module_cap(other),
     }
 }
@@ -95,6 +97,7 @@ pub fn module_name(module: Module) -> &'static str {
         Module::Metrics => "metrics",
         Module::Software => "software",
         Module::Sla => "sla",
+        Module::Intel => "intel",
     }
 }
 
@@ -136,7 +139,7 @@ pub struct RefusalCounter {
 
 /// The status the module answers when its pool is full: its 429, and for risk its fixed 503.
 pub fn refusal_status(module: Module) -> StatusCode {
-    if module == Module::Risk || module == Module::Events {
+    if module == Module::Risk || module == Module::Events || module == Module::Intel {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::TOO_MANY_REQUESTS
@@ -176,9 +179,9 @@ pub async fn count_refusals(State(counter): State<RefusalCounter>, request: Requ
 }
 
 
-/// The software module has no connection pool: its 429 is not a connection cap and is never counted or logged as one.
+/// The software and intel modules have no connection pool: their refusals are not connection caps and are never counted or logged as one.
 pub fn counted<RouterState: Clone + Send + Sync + 'static>(router: Router<RouterState>, module: Module) -> Router<RouterState> {
-    if module == Module::Software {
+    if module == Module::Software || module == Module::Intel {
         router
     } else {
         router.layer(from_fn_with_state(refusal_counter(module), count_refusals))

@@ -24,4 +24,5 @@ pub enum Module {
     Metrics,
     Software,
     Sla,
+    Intel,
 }

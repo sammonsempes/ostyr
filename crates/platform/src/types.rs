@@ -51,5 +51,9 @@ pub type SeriesReadFn = fn(
 ) -> Result<metric_alerts::series::SeriesData, metric_alerts::series::SeriesError>;
 
 
+/// The read of one start-only file of the intel module, injectable so a test counts the reads; production passes `load_file`.
+pub type LoadFn<Document> = fn(&Path) -> Result<Document, core_config::error::ConfigError>;
+
+
 /// The wall clock in seconds.
 pub type NowSecondsFn = fn() -> u64;
