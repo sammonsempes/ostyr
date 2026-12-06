@@ -38,13 +38,17 @@ done
 metadata_digest="$(sha256sum "$DPC_DIR/gradle/verification-metadata.xml" | cut -d' ' -f1)"
 mkdir -p "$RO_CACHE_ROOT"
 generation="$RO_CACHE_ROOT/gen-$(date +%s)"
+[[ ! -e "$generation" ]] || die "$generation already exists: a generation name is never reused"
 mkdir -p "$generation/modules-2"
 rsync -a --exclude='*.lock' --exclude='gc.properties' "$FILL_HOME/caches/modules-2/" "$generation/modules-2/"
 : >"$generation/filled-$metadata_digest"
+if [[ -n "$current" ]]; then
+    missing="$(comm -23 <(cd "$current/modules-2/files-2.1" && find . -type f | sort) <(cd "$generation/modules-2/files-2.1" && find . -type f | sort))"
+    if [[ -z "$missing" ]]; then find "$current" -maxdepth 1 -name 'filled-*' -exec cp -p {} "$generation/" \;; fi
+fi
 chmod -R a-w "$generation"
 ln -sfn "$generation" "$RO_CACHE_ROOT/current.new"
 mv -T "$RO_CACHE_ROOT/current.new" "$RO_CACHE_ROOT/current"
-for old in $(find "$RO_CACHE_ROOT" -maxdepth 1 -name 'gen-*' -mmin +"$KEEP_MINUTES"); do
-    if [[ "$(realpath "$old")" != "$(realpath "$RO_CACHE_ROOT/current")" ]]; then chmod -R u+w "$old" && rm -rf "$old"; fi
-done
+current_now="$(realpath "$RO_CACHE_ROOT/current")"
+find "$RO_CACHE_ROOT" -maxdepth 1 -name 'gen-*' -mmin +"$KEEP_MINUTES" ! -path "$current_now" -exec chmod -R u+w {} \; -exec rm -rf {} \;
 echo "fill-cache.sh: published $generation"

@@ -59,7 +59,7 @@ check_gate_base() {
     { git merge-base --is-ancestor "$GATE_BASE_SHA" HEAD || refuse "GATE_SCOPE base $GATE_BASE_SHA is not an ancestor of HEAD (refused)"; } &&
     { git diff --quiet --ignore-submodules=none || refuse "GATE_SCOPE=diff: the working tree differs from HEAD (refused)"; } &&
     { git diff --cached --quiet --ignore-submodules=none || refuse "GATE_SCOPE=diff: the index differs from HEAD (refused)"; } &&
-    { [ -z "$(git ls-files --others --exclude-standard -- crates tools)" ] || refuse "GATE_SCOPE=diff: untracked files under crates or tools (refused)"; } &&
+    { [ -z "$(git ls-files --others --exclude-standard -- crates tools android)" ] || refuse "GATE_SCOPE=diff: untracked files under crates, tools or android (refused)"; } &&
     { ! git diff --quiet --ignore-submodules=none "$GATE_BASE_SHA" HEAD || refuse "GATE_SCOPE=diff: $GATE_BASE_SHA and HEAD have the same tree, nothing to gate (refused)"; }
 }
 
@@ -319,7 +319,7 @@ docs_only() {
   while IFS= read -r path; do
     case "$path" in
       backlog/* | .cache/* | NOTES.md | */NOTES.md) ;;
-      crates/* | tools/* | lab/* | docs/*) return 1 ;;
+      crates/* | tools/* | lab/* | docs/* | android/*) return 1 ;;
       *.md) ;;
       *) return 1 ;;
     esac
@@ -371,7 +371,7 @@ compute_scope() {
   SCOPE_DIRS=()
   SCOPE_REASON=""
   local staged path line metadata
-  staged=$(changed --name-only --no-renames)
+  staged=$(changed --name-only --no-renames | grep -v '^android/' || true)
   if [ "${GATE_SCOPE:-}" = full ]; then
     SCOPE_REASON="GATE_SCOPE=full"
   elif [ -z "$staged" ]; then
@@ -516,6 +516,71 @@ kernel_only_commit() {
   done
 }
 
+ANDROID_GATE="${ANDROID_GATE:-android/dpc/gate.sh}"
+ANDROID_GATE_TIMEOUT_DEFAULT=3600
+ANDROID_GATE_TIMEOUT_SECONDS="${ANDROID_GATE_TIMEOUT_SECONDS:-$ANDROID_GATE_TIMEOUT_DEFAULT}"
+ANDROID_GATE_KILL_AFTER_SECONDS=60
+
+android_touched() {
+  local path
+  local -a staged
+  if [ "${GATE_SCOPE:-}" = full ]; then return 0; fi
+  mapfile -d '' staged < <(changed --name-only -z --no-renames)
+  for path in "${staged[@]+"${staged[@]}"}"; do
+    case "$path" in
+      android/* | .githooks/*) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+android_gate() {
+  local status=0
+  low timeout --kill-after="$ANDROID_GATE_KILL_AFTER_SECONDS" "$ANDROID_GATE_TIMEOUT_SECONDS" "$ANDROID_GATE" --offline || status=$?
+  case "$status" in
+    124 | 137) echo "pre-commit: android gate timed out after $ANDROID_GATE_TIMEOUT_SECONDS s" >&2 ;;
+  esac
+  return "$status"
+}
+
+android_stage() {
+  if android_touched; then
+    step "android dpc: gate.sh --offline" android_gate
+  else
+    echo "pre-commit: android step skipped (no android path in scope)" >&2
+  fi
+}
+
+android_only_commit() {
+  local path
+  local -a staged
+  if [ "${GATE_SCOPE:-}" = full ]; then return 1; fi
+  mapfile -d '' staged < <(changed --name-only -z --no-renames)
+  [ "${#staged[@]}" -gt 0 ] || return 1
+  for path in "${staged[@]}"; do
+    case "$path" in
+      android/*) ;;
+      *) return 1 ;;
+    esac
+  done
+  ! git grep -q -F android/ -- crates tools lab
+}
+
+if [ "$ANDROID_GATE" != android/dpc/gate.sh ]; then
+  echo "pre-commit: override ANDROID_GATE=$ANDROID_GATE" >&2
+fi
+if [ "$ANDROID_GATE_TIMEOUT_SECONDS" != "$ANDROID_GATE_TIMEOUT_DEFAULT" ]; then
+  echo "pre-commit: override ANDROID_GATE_TIMEOUT_SECONDS=$ANDROID_GATE_TIMEOUT_SECONDS" >&2
+fi
+
+if android_only_commit; then
+  echo "pre-commit: android-only commit, the Rust steps are skipped" >&2
+  step "custom_lint" lint
+  android_stage
+  echo "pre-commit: all steps passed" >&2
+  exit 0
+fi
+
 if [ "$EBPF_NO_PANIC" != lab/ebpf-no-panic.sh ]; then
   echo "pre-commit: override EBPF_NO_PANIC=$EBPF_NO_PANIC" >&2
 fi
@@ -538,4 +603,5 @@ step "4/6 cargo llvm-cov" covered_tests
 step "5/6 coverage_gate" gate
 step "6/6 cargo test --doc" doc_tests
 kernel_stage
+android_stage
 echo "pre-commit: all steps passed" >&2

@@ -2,7 +2,7 @@ com.android	Apache-2.0
 androidx	Apache-2.0
 com.google	Apache-2.0 (checker-framework under org.checkerframework: MIT)
 com.pinterest	MIT
-com.git	Apache-2.0 (ajalt clikt, ben-manes caffeine)
+com.github	Apache-2.0 (ajalt clikt, ben-manes caffeine)
 com.sun	EDL-1.0 or CDDL+GPLv2 classpath exception
 com.ibm.icu	Unicode-3.0
 com.squareup	Apache-2.0
@@ -40,5 +40,7 @@ net.sf	MIT (jopt-simple), BSD or public domain (kxml)
 jakarta	EDL-1.0 or CDDL+GPLv2 classpath exception
 javax	CDDL+GPLv2 classpath exception or Apache-2.0
 junit	EPL-1.0
-commons-	Apache-2.0
+commons-codec	Apache-2.0
+commons-io	Apache-2.0
+commons-logging	Apache-2.0
 ch.qos.logback	EPL-1.0 or LGPL-2.1

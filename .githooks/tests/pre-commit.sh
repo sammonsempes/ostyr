@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export ANDROID_GATE=/bin/true
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 export PATH="$HOME/.cargo/bin:$PATH"
 cd "$HERE"
