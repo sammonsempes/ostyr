@@ -1,6 +1,7 @@
 use crate::error::IsolationError;
 use crate::sensor::{kill_group, GroupKill};
 use crate::types::{KillFn, NftFuture};
+use crate::updates::child_environment;
 use rustix::process::Pid;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -13,13 +14,6 @@ pub const MAX_NFT_OUTPUT_BYTES: u64 = 32_768;
 
 
 pub const MAX_NFT_STDERR_BYTES: u64 = 512;
-
-
-/// `LC_ALL=C` keeps the English error text that `is_absent` matches under any locale.
-pub const LOCALE_NAME: &str = "LC_ALL";
-
-
-pub const LOCALE_VALUE: &str = "C";
 
 
 pub const NFT_DEADLINE_SECONDS: u64 = 10;
@@ -50,11 +44,12 @@ pub async fn read_stderr<Pipe: AsyncRead + Unpin>(pipe: Option<Pipe>, cap: u64) 
 }
 
 
-/// Runs the program in its own process group with bounded output and a group kill on every early end.
+/// Runs the program, environment cleared to `child_environment` (`LC_ALL=C` keeps the English text `is_absent` matches), in its own process group with bounded output and a group kill on every early end.
 pub async fn run_nft_with(program: PathBuf, arguments: Vec<String>, kill: KillFn) -> Result<String, IsolationError> {
     let mut child = Command::new(program)
         .args(arguments)
-        .env(LOCALE_NAME, LOCALE_VALUE)
+        .env_clear()
+        .envs(child_environment())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
