@@ -19,6 +19,7 @@ mod kill;
 mod metrics;
 mod nft;
 mod osquery;
+mod package_stream;
 mod packages;
 #[cfg(target_os = "linux")]
 mod quarantine;

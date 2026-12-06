@@ -1,8 +1,11 @@
+use crate::error::SensorError;
 use crate::error::SourceError;
 use crate::hostmetrics::read_identity;
-use crate::model::{Failure, HostIdentity, Package, PackageEnv, PackageList, PackageSkip, PackagesSettings, SourceSettings, SummaryFacts};
+use crate::model::{
+    Failure, HostIdentity, LineCut, Package, PackageEnv, PackageLine, PackageList, PackageSkip, PackagesSettings, SourceSettings, SummaryFacts,
+};
 use crate::spool::{append_locked, append_within};
-use crate::types::{SharedPackages, SharedSource};
+use crate::types::{FoldState, SharedPackages, SharedSource};
 use crate::updates::{
     claim_run_id, command, failure_of_command, outcome_name, present, OUTCOME_COUNTER_RESET, OUTCOME_OK, OUTCOME_SPOOL_FULL, SKIP_EVENT_TOO_LONG,
 };
@@ -13,6 +16,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::iter::once;
 use std::time::Duration;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 
 pub const PACKAGES_DPKG_QUERY_PATH: &str = "/usr/bin/dpkg-query";
@@ -21,8 +25,7 @@ pub const PACKAGES_DPKG_QUERY_PATH: &str = "/usr/bin/dpkg-query";
 pub const PACKAGES_LIST_ARGUMENT: &str = "-W";
 
 
-pub const PACKAGES_SHOWFORMAT: &str =
-    r"--showformat=${Package}\t${Architecture}\t${Version}\t${db:Status-Abbrev}\t${source:Package}\t${source:Version}\n";
+pub const PACKAGES_SHOWFORMAT: &str = r"--showformat=${Package}\t${Architecture}\t${Version}\t${db:Status-Abbrev}\t${Source}\n";
 
 
 pub const PACKAGES_COUNTER_SUFFIX: &str = ".packages-run";
@@ -34,7 +37,7 @@ pub const DATASET_PACKAGES: &str = "ostyr.packages";
 pub const DATASET_PACKAGES_SUMMARY: &str = "ostyr.packages.summary";
 
 
-pub const MAX_PACKAGES_OUTPUT_BYTES: u64 = 8_388_608;
+pub const MAX_PACKAGES_STREAM_BYTES: u64 = 1_073_741_824;
 
 
 pub const MAX_PACKAGE_LINE_BYTES: usize = 512;
@@ -51,7 +54,7 @@ pub const PACKAGES_SPOOL_DIVISOR: u64 = 4;
 pub const PACKAGES_DISABLED_RECHECK_SECONDS: u64 = 60;
 
 
-pub const PACKAGE_FIELDS: usize = 6;
+pub const PACKAGE_FIELDS: usize = 5;
 
 
 pub const STATUS_STATE_INDEX: usize = 1;
@@ -70,7 +73,8 @@ pub fn package_skip_name(reason: PackageSkip) -> &'static str {
         PackageSkip::Malformed => "malformed",
         PackageSkip::BadName => "bad_name",
         PackageSkip::UnparsableVersion => "unparsable_version",
-        PackageSkip::NoSource => "no_source",
+        PackageSkip::BadSource => "bad_source",
+        PackageSkip::MultiLine => "multi_line",
         PackageSkip::NotInstalled => "not_installed",
         PackageSkip::ConfigFiles => "config_files",
         PackageSkip::UnknownStatus => "unknown_status",
@@ -99,56 +103,191 @@ pub fn check_status(status: &str) -> Result<(), PackageSkip> {
 }
 
 
+/// The source of a package: empty means the package itself, `NAME` or `NAME (VERSION)` in one exact form, anything else is refused.
+pub fn source_of(raw: &str, name: &str, version: &str) -> Result<(String, String), PackageSkip> {
+    if raw.is_empty() {
+        Ok((name.to_owned(), version.to_owned()))
+    } else if is_dpkg_name(raw) {
+        Ok((raw.to_owned(), version.to_owned()))
+    } else {
+        raw.split_once(' ')
+            .filter(|(source_name, _)| is_dpkg_name(source_name))
+            .and_then(|(source_name, rest)| {
+                rest.strip_prefix('(')
+                    .and_then(|inner| inner.strip_suffix(')'))
+                    .filter(|source_version| is_package_version(source_version))
+                    .map(|source_version| (source_name.to_owned(), source_version.to_owned()))
+            })
+            .ok_or(PackageSkip::BadSource)
+    }
+}
+
+
 /// One decoded line: the fields in the order of `PACKAGES_SHOWFORMAT`.
 pub fn package_of(fields: &[&str; PACKAGE_FIELDS]) -> Result<Package, PackageSkip> {
-    let [name, architecture, version, status, source_name, source_version] = *fields;
+    let [name, architecture, version, status, source] = *fields;
     check_status(status)?;
-    if source_name.is_empty() || source_version.is_empty() {
-        Err(PackageSkip::NoSource)
-    } else if !is_dpkg_name(name) || !is_dpkg_name(source_name) || !is_dpkg_architecture(architecture) {
+    if !is_dpkg_name(name) || !is_dpkg_architecture(architecture) {
         Err(PackageSkip::BadName)
-    } else if !is_package_version(version) || !is_package_version(source_version) {
+    } else if !is_package_version(version) {
         Err(PackageSkip::UnparsableVersion)
     } else {
+        let (source_name, source_version) = source_of(source, name, version)?;
         Ok(Package {
             name: name.to_owned(),
             architecture: architecture.to_owned(),
             version: version.to_owned(),
-            source_name: source_name.to_owned(),
-            source_version: source_version.to_owned(),
+            source_name,
+            source_version,
         })
     }
 }
 
 
-/// One line without its newline: the byte cap is checked before any decode.
+/// One line without its newline: the byte cap is checked before any decode, the last field keeps any further tab.
 pub fn parse_line(line: &[u8]) -> Result<Package, PackageSkip> {
     if line.len() > MAX_PACKAGE_LINE_BYTES {
         Err(PackageSkip::LineTooLong)
     } else {
         let text = std::str::from_utf8(line).map_err(|_| PackageSkip::Malformed)?;
-        let fields: Vec<&str> = text.split('\t').collect();
+        let fields: Vec<&str> = text.splitn(PACKAGE_FIELDS, '\t').collect();
         match <&[&str; PACKAGE_FIELDS]>::try_from(fields.as_slice()) {
-            Ok(six) => package_of(six),
+            Ok(five) => package_of(five),
             Err(_) => Err(PackageSkip::Malformed),
         }
     }
 }
 
 
-/// The packages of the listing, at most `max_events` kept while parsing; a refused line is only counted, its text goes nowhere.
+/// A line that starts with a space or a tab continues the previous record (a multi-line field).
+pub fn is_continuation(first: Option<u8>) -> bool {
+    matches!(first, Some(b' ' | b'\t'))
+}
+
+
+/// Counts one finished record: kept up to `max_events`, else truncated or skipped under its reason.
+pub fn settle(mut list: PackageList, record: Option<Result<Package, PackageSkip>>, max_events: usize) -> PackageList {
+    match record {
+        Some(Ok(package)) if list.packages.len() < max_events => list.packages.push(package),
+        Some(Ok(_)) => list.truncated += 1,
+        Some(Err(reason)) => *list.skipped.entry(reason).or_insert(0) += 1,
+        None => {}
+    }
+    list
+}
+
+
+/// The first byte of a finished line.
+pub fn first_of(line: &PackageLine) -> Option<u8> {
+    match line {
+        PackageLine::Kept(bytes) => bytes.first().copied(),
+        PackageLine::Long { first } => *first,
+    }
+}
+
+
+/// One whole line without its newline as data: its bytes within the cap, else only its first byte.
+pub fn line_of(bytes: &[u8]) -> PackageLine {
+    if bytes.len() > MAX_PACKAGE_LINE_BYTES {
+        PackageLine::Long {
+            first: bytes.first().copied(),
+        }
+    } else {
+        PackageLine::Kept(bytes.to_vec())
+    }
+}
+
+
+/// The one fold of the listing: a continuation (decided on the first byte, before the length) marks the waiting record multi-line, any other line settles it and waits itself.
+pub fn fold_line(state: FoldState, line: &PackageLine, max_events: usize) -> FoldState {
+    let (list, pending) = state;
+    if is_continuation(first_of(line)) {
+        (list, Some(Err(PackageSkip::MultiLine)))
+    } else {
+        let parsed = match line {
+            PackageLine::Kept(bytes) => parse_line(bytes),
+            PackageLine::Long { .. } => Err(PackageSkip::LineTooLong),
+        };
+        (settle(list, pending, max_events), Some(parsed))
+    }
+}
+
+
+/// The packages of the listing, at most `max_events` kept while parsing; a refused record is only counted, its text goes nowhere; a record settles once the next line is no continuation.
 pub fn parse_packages(output: &[u8], max_events: usize) -> PackageList {
-    output
+    let (list, last) = output
         .split_inclusive(|byte| *byte == b'\n')
-        .fold(PackageList::default(), |mut list, segment| {
-            let line = segment.strip_suffix(b"\n").unwrap_or(segment);
-            match parse_line(line) {
-                Ok(package) if list.packages.len() < max_events => list.packages.push(package),
-                Ok(_) => list.truncated += 1,
-                Err(reason) => *list.skipped.entry(reason).or_insert(0) += 1,
+        .fold((PackageList::default(), None), |state, segment| {
+            let line = line_of(segment.strip_suffix(b"\n").unwrap_or(segment));
+            fold_line(state, &line, max_events)
+        });
+    settle(list, last, max_events)
+}
+
+
+/// Adds the bytes of one line piece to the cut: at most `MAX_PACKAGE_LINE_BYTES + 1` are kept, the rest is dropped as it arrives.
+pub fn absorb(cut: LineCut, piece: &[u8]) -> LineCut {
+    let room = (MAX_PACKAGE_LINE_BYTES + 1).saturating_sub(cut.buffer.len());
+    let first = cut.first.or_else(|| piece.first().copied());
+    let mut buffer = cut.buffer;
+    buffer.extend(piece.iter().take(room));
+    LineCut { buffer, first }
+}
+
+
+/// The line a cut holds once its newline arrived.
+pub fn finish_cut(cut: &LineCut) -> PackageLine {
+    if cut.buffer.len() > MAX_PACKAGE_LINE_BYTES {
+        PackageLine::Long { first: cut.first }
+    } else {
+        PackageLine::Kept(cut.buffer.clone())
+    }
+}
+
+
+/// Feeds one chunk of the stream: the new cut and the lines the chunk finished; no I/O.
+pub fn feed(cut: LineCut, chunk: &[u8]) -> (LineCut, Vec<PackageLine>) {
+    chunk
+        .split_inclusive(|byte| *byte == b'\n')
+        .fold((cut, Vec::new()), |(open, mut done), piece| {
+            let (body, terminated) = match piece.strip_suffix(b"\n") {
+                Some(body) => (body, true),
+                None => (piece, false),
+            };
+            let grown = absorb(open, body);
+            if terminated {
+                done.push(finish_cut(&grown));
+                (LineCut::default(), done)
+            } else {
+                (grown, done)
             }
-            list
         })
+}
+
+
+/// Reads the listing as a stream, one line at a time: at most `budget` bytes in all (over it `TooLarge`, nothing waited for), a last line with no newline counts, the I/O error keeps its kind only.
+pub async fn read_package_lines(reader: &mut (dyn AsyncBufRead + Unpin + Send), budget: u64, max_events: usize) -> Result<PackageList, SensorError> {
+    let mut cut = LineCut::default();
+    let mut state: FoldState = (PackageList::default(), None);
+    let mut total: u64 = 0;
+    let mut ended = false;
+    while !ended && total <= budget.min(MAX_PACKAGES_STREAM_BYTES) {
+        let chunk = reader.fill_buf().await?;
+        let length = chunk.len();
+        let (next, lines) = feed(std::mem::take(&mut cut), chunk);
+        cut = next;
+        state = lines.iter().fold(state, |folded, line| fold_line(folded, line, max_events));
+        reader.consume(length);
+        total += length as u64;
+        ended = length == 0;
+    }
+    if ended {
+        let last = cut.first.map(|_| finish_cut(&cut));
+        let (list, pending) = last.iter().fold(state, |folded, line| fold_line(folded, line, max_events));
+        Ok(settle(list, pending, max_events))
+    } else {
+        Err(SensorError::TooLarge(budget))
+    }
 }
 
 
@@ -202,15 +341,15 @@ pub fn packages_spool_cap(max_spool_bytes: u64) -> u64 {
 }
 
 
-/// `dpkg-query` over the whole database, through the injected runner: only `child_environment()`, exit 0 only, output capped.
-pub async fn collect_packages(env: &PackageEnv, deadline: Duration) -> Result<Vec<u8>, Failure> {
+/// `dpkg-query` over the whole database, through the injected streaming runner: only `child_environment()`, exit 0 only, the byte budget in `max_output`.
+pub async fn collect_packages(env: &PackageEnv, deadline: Duration) -> Result<PackageList, Failure> {
     let spec = command(
         PACKAGES_DPKG_QUERY_PATH,
         &[PACKAGES_LIST_ARGUMENT, PACKAGES_SHOWFORMAT],
         &[0],
-        MAX_PACKAGES_OUTPUT_BYTES,
+        MAX_PACKAGES_STREAM_BYTES,
     );
-    (env.run)(spec, deadline).await.map_err(failure_of_command)
+    (env.run)(spec, deadline, env.max_events).await.map_err(failure_of_command)
 }
 
 
@@ -218,12 +357,12 @@ pub async fn collect_packages(env: &PackageEnv, deadline: Duration) -> Result<Ve
 pub fn append_run(
     env: &PackageEnv,
     source: &SourceSettings,
-    collected: &Result<Vec<u8>, Failure>,
+    collected: &Result<PackageList, Failure>,
     (run_id, reset): (u64, bool),
 ) -> Result<(), SourceError> {
     let (list, outcome, exit_code) = match (collected, reset) {
         (_, true) => (PackageList::default(), OUTCOME_COUNTER_RESET, None),
-        (Ok(output), false) => (parse_packages(output, env.max_events), OUTCOME_OK, None),
+        (Ok(found), false) => (found.clone(), OUTCOME_OK, None),
         (Err(failure), false) => (
             PackageList::default(),
             outcome_name(*failure),
@@ -269,7 +408,7 @@ pub fn append_run(
 
 
 /// On a blocking thread: persist the run id, then append. `false` when the run id could not be persisted and nothing was appended.
-pub fn publish(env: &PackageEnv, source: &SourceSettings, collected: &Result<Vec<u8>, Failure>, now: u64) -> Result<bool, SourceError> {
+pub fn publish(env: &PackageEnv, source: &SourceSettings, collected: &Result<PackageList, Failure>, now: u64) -> Result<bool, SourceError> {
     match claim_run_id(&env.state, &env.counter_file, now) {
         Ok(claimed) => append_run(env, source, collected, claimed).map(|()| true),
         Err(error) => {

@@ -4,13 +4,13 @@ use agent_channel::types::PauseFuture;
 use agent_linux::capabilities::read_bounded;
 use agent_linux::cursor::open_state_dir;
 use agent_linux::error::{SensorError, SourceError};
-use agent_linux::model::{CommandSpec, HostIdentity, PackageEnv, PackageSkip, PackagesSettings, SourceSettings, SummaryFacts};
+use agent_linux::model::{CommandSpec, HostIdentity, Package, PackageEnv, PackageList, PackageSkip, PackagesSettings, SourceSettings, SummaryFacts};
 use agent_linux::packages::{
     check_status, collect_packages, event_line, is_package_version, package_skip_name, packages_spool_cap, parse_line, parse_packages, publish,
-    round_pause, run_packages, summary_line, DATASET_PACKAGES, MAX_PACKAGES_OUTPUT_BYTES, MAX_PACKAGE_LINE_BYTES, PACKAGES_DISABLED_RECHECK_SECONDS,
+    round_pause, run_packages, summary_line, DATASET_PACKAGES, MAX_PACKAGES_STREAM_BYTES, MAX_PACKAGE_LINE_BYTES, PACKAGES_DISABLED_RECHECK_SECONDS,
     PACKAGES_DPKG_QUERY_PATH, PACKAGES_SHOWFORMAT, PACKAGES_SPOOL_DIVISOR,
 };
-use agent_linux::types::{SharedPackages, SharedSource, SpoolLock, UpdateFuture, UpdateRunFn};
+use agent_linux::types::{PackageFuture, PackageRunFn, SharedPackages, SharedSource, SpoolLock};
 use agent_linux::updates::child_environment;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
@@ -24,13 +24,13 @@ use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 
 
-const GOOD: &str = "libssl3t64\tamd64\t3.0.13-0ubuntu3.4\tii \topenssl\t3.0.13-0ubuntu3.4\n";
+const GOOD: &str = "libssl3t64\tamd64\t3.0.13-0ubuntu3.4\tii \topenssl (3.0.13-0ubuntu3.4)\n";
 
 
-const SECOND: &str = "bsdutils\tamd64\t1:2.39.3-9ubuntu6.1\tii \tutil-linux\t2.39.3-9ubuntu6.1\n";
+const SECOND: &str = "bsdutils\tamd64\t1:2.39.3-9ubuntu6.1\tii \tutil-linux (2.39.3-9ubuntu6.1)\n";
 
 
-const REMOVED_NOT_PURGED: &str = "oldpkg\tamd64\t1.0\trc \toldsrc\t1.0\n";
+const REMOVED_NOT_PURGED: &str = "oldpkg\tamd64\t1.0\trc \toldsrc\n";
 
 
 const NOW: u64 = 4_000_000_000;
@@ -69,7 +69,13 @@ const BIG_SPOOL: u64 = 1_000_000;
 const FAILURE_KINDS: usize = 4;
 
 
-const SKIP_REASONS: usize = 8;
+const HOSTILE_RECORDS: usize = 100;
+
+
+const TWO_BAD_SOURCES: usize = 2;
+
+
+const SKIP_REASONS: usize = 9;
 
 
 const RUN_ID: u64 = 7;
@@ -104,47 +110,59 @@ fn fixed_stamp() -> String {
 }
 
 
-fn describe(spec: CommandSpec, deadline: Duration) -> UpdateFuture {
+fn describe(spec: CommandSpec, deadline: Duration, max_events: usize) -> PackageFuture {
     let text = format!(
-        "{:?}|{:?}|{:?}|{:?}|{}|{:?}",
+        "{:?}|{:?}|{:?}|{:?}|{}|{:?}|{max_events}",
         spec.program, spec.arguments, spec.environment, spec.accepted_codes, spec.max_output, deadline
     );
-    Box::pin(async move { Ok(text.into_bytes()) })
+    let package = Package {
+        name: text,
+        architecture: String::new(),
+        version: String::new(),
+        source_name: String::new(),
+        source_version: String::new(),
+    };
+    Box::pin(async move {
+        Ok(PackageList {
+            packages: vec![package],
+            ..PackageList::default()
+        })
+    })
 }
 
 
-fn listing(_: CommandSpec, _: Duration) -> UpdateFuture {
+fn listing(_: CommandSpec, _: Duration, max_events: usize) -> PackageFuture {
     let text = format!("{GOOD}{SECOND}{REMOVED_NOT_PURGED}");
-    Box::pin(async move { Ok(text.into_bytes()) })
+    Box::pin(async move { Ok(parse_packages(text.as_bytes(), max_events)) })
 }
 
 
-fn failing(error: SensorError) -> UpdateFuture {
+fn failing(error: SensorError) -> PackageFuture {
     Box::pin(async move { Err(error) })
 }
 
 
-fn timed_out(_: CommandSpec, _: Duration) -> UpdateFuture {
+fn timed_out(_: CommandSpec, _: Duration, _: usize) -> PackageFuture {
     failing(SensorError::Timeout)
 }
 
 
-fn too_large(_: CommandSpec, _: Duration) -> UpdateFuture {
+fn too_large(_: CommandSpec, _: Duration, _: usize) -> PackageFuture {
     failing(SensorError::TooLarge(1))
 }
 
 
-fn exited(_: CommandSpec, _: Duration) -> UpdateFuture {
+fn exited(_: CommandSpec, _: Duration, _: usize) -> PackageFuture {
     failing(SensorError::Exit(Some(1)))
 }
 
 
-fn not_spawned(_: CommandSpec, _: Duration) -> UpdateFuture {
+fn not_spawned(_: CommandSpec, _: Duration, _: usize) -> PackageFuture {
     failing(SensorError::Io(io::Error::other("no such program")))
 }
 
 
-fn fixture(run: UpdateRunFn) -> Result<Fixture, Box<dyn std::error::Error>> {
+fn fixture(run: PackageRunFn) -> Result<Fixture, Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     let root = dir.path().join("root");
     fs::create_dir_all(root.join("etc"))?;
@@ -235,22 +253,17 @@ fn a_good_line_gives_the_binary_and_the_source() -> TestResult {
 #[test]
 fn every_refused_line_is_counted_under_its_own_reason() -> TestResult {
     let cases: &[(&str, PackageSkip)] = &[
-        ("a\tamd64\t1\tii \tsrc", PackageSkip::Malformed),
-        ("a\tamd64\t1\tii \tsrc\t1\textra", PackageSkip::Malformed),
+        ("a\tamd64\t1\tii ", PackageSkip::Malformed),
         ("", PackageSkip::Malformed),
-        ("a\tamd64\t1\tnn \tsrc\t1", PackageSkip::NotInstalled),
-        ("a\tamd64\t1\trc \tsrc\t1", PackageSkip::ConfigFiles),
-        ("a\tamd64\t1\tix \tsrc\t1", PackageSkip::UnknownStatus),
-        ("a\tamd64\t1\ti\tsrc\t1", PackageSkip::UnknownStatus),
-        ("a\tamd64\t1\tii \t\t1", PackageSkip::NoSource),
-        ("a\tamd64\t1\tii \tsrc\t", PackageSkip::NoSource),
-        ("A\tamd64\t1\tii \tsrc\t1", PackageSkip::BadName),
-        ("a\tamd64\t1\tii \tSRC\t1", PackageSkip::BadName),
-        ("a\tAMD\t1\tii \tsrc\t1", PackageSkip::BadName),
-        ("a\tamd64\t-1\tii \tsrc\t1", PackageSkip::UnparsableVersion),
-        ("a\tamd64\t\u{1b}[31m\tii \tsrc\t1", PackageSkip::UnparsableVersion),
-        ("a\tamd64\t1\tii \tsrc\t1 2", PackageSkip::UnparsableVersion),
-        ("a\tamd64\t\tii \tsrc\t1", PackageSkip::UnparsableVersion),
+        ("a\tamd64\t1\tnn \tsrc", PackageSkip::NotInstalled),
+        ("a\tamd64\t1\trc \tsrc", PackageSkip::ConfigFiles),
+        ("a\tamd64\t1\tix \tsrc", PackageSkip::UnknownStatus),
+        ("a\tamd64\t1\ti\tsrc", PackageSkip::UnknownStatus),
+        ("A\tamd64\t1\tii \tsrc", PackageSkip::BadName),
+        ("a\tAMD\t1\tii \tsrc", PackageSkip::BadName),
+        ("a\tamd64\t-1\tii \tsrc", PackageSkip::UnparsableVersion),
+        ("a\tamd64\t\u{1b}[31m\tii \tsrc", PackageSkip::UnparsableVersion),
+        ("a\tamd64\t\tii \tsrc", PackageSkip::UnparsableVersion),
     ];
     for (text, reason) in cases {
         assert_eq!(skipped_of(text), Some(*reason), "{text:?}");
@@ -264,13 +277,126 @@ fn every_refused_line_is_counted_under_its_own_reason() -> TestResult {
 fn a_name_with_a_hostile_character_is_refused_and_never_reaches_a_line() -> TestResult {
     let hostile = ["e\u{202e}vil", "x\u{3164}y", "tab\tname", "a\u{1b}b", "ünï"];
     for name in hostile {
-        let line = format!("{name}\tamd64\t1\tii \tsrc\t1");
+        let line = format!("{name}\tamd64\t1\tii \tsrc");
         assert!(parse_line(line.as_bytes()).is_err(), "{name:?}");
     }
-    let output = format!("e\u{202e}vil\tamd64\t1\tii \tsrc\t1\n{GOOD}");
+    let output = format!("e\u{202e}vil\tamd64\t1\tii \tsrc\n{GOOD}");
     let list = parse_packages(output.as_bytes(), OVERLONG);
     assert_eq!(list.packages.len(), 1);
     assert_eq!(list.skipped.get(&PackageSkip::BadName), Some(&1));
+    Ok(())
+}
+
+
+fn line_with_source(source: &str) -> String {
+    format!("x\tamd64\t2.0\tii \t{source}")
+}
+
+
+fn package_source(source: &str) -> Result<(String, String), PackageSkip> {
+    parse_line(line_with_source(source).as_bytes()).map(|package| (package.source_name, package.source_version))
+}
+
+
+#[test]
+fn the_source_grammar_accepts_three_forms_and_refuses_everything_else() -> TestResult {
+    assert_eq!(package_source(""), Ok(("x".to_owned(), "2.0".to_owned())));
+    assert_eq!(package_source("src"), Ok(("src".to_owned(), "2.0".to_owned())));
+    assert_eq!(package_source("src (1:1.0~rc+b-1)"), Ok(("src".to_owned(), "1:1.0~rc+b-1".to_owned())));
+    let hostile = [
+        "x (1.0\u{1b}[31m)",
+        "x (-1.0)",
+        "x\u{3164} (1.0)",
+        "x (1.0)\tq-ml",
+        "x(1.0)",
+        "x  (1.0)",
+        "x (1.0) extra",
+        "x (1.0",
+        "(1.0)",
+        "X (1.0)",
+        "x (1.0 )",
+        "x ()",
+        "x (1.0)\t",
+        "x\t(1.0)",
+        "x (1.0))",
+        " x (1.0)",
+    ];
+    for source in hostile {
+        assert_eq!(package_source(source), Err(PackageSkip::BadSource), "{source:?}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_source_version_is_the_parsed_one_not_the_binary_version() -> TestResult {
+    let (name, version) = package_source("util-linux (2.39.3)").map_err(|_| "refused")?;
+    assert_eq!((name.as_str(), version.as_str()), ("util-linux", "2.39.3"));
+    Ok(())
+}
+
+
+#[test]
+fn a_bad_source_is_refused_alone_and_the_rest_is_kept() -> TestResult {
+    let output = format!("{GOOD}x\tamd64\t1\tii \tx (-1.0)\ny\tamd64\t1\tii \ty (1.0\u{1b}[31m)\n{SECOND}");
+    let list = parse_packages(output.as_bytes(), OVERLONG);
+    assert_eq!(list.packages.len(), GOOD_COUNT);
+    assert_eq!(list.skipped.get(&PackageSkip::BadSource), Some(&TWO_BAD_SOURCES));
+    assert_eq!(list.skipped.len(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_multi_line_record_is_refused_once_with_all_its_continuation_lines() -> TestResult {
+    let forged = "evil\tamd64\t1\tii \tevil";
+    let output = format!("{GOOD}q\tamd64\t1\tii \tq\n {forged}\n\t{forged}\n{SECOND}");
+    let list = parse_packages(output.as_bytes(), OVERLONG);
+    assert_eq!(list.packages.len(), GOOD_COUNT);
+    assert_eq!(list.skipped.get(&PackageSkip::MultiLine), Some(&1));
+    assert_eq!(list.skipped.len(), 1);
+    let source = format!("{GOOD}q\tamd64\t1\tii \t\n zz\n{SECOND}");
+    let empty = parse_packages(source.as_bytes(), OVERLONG);
+    assert_eq!(empty.packages.len(), GOOD_COUNT);
+    assert_eq!(empty.skipped.get(&PackageSkip::MultiLine), Some(&1));
+    let architecture = format!("{GOOD}q\tamd64\n x\t1\tii \tq\n{SECOND}");
+    let split = parse_packages(architecture.as_bytes(), OVERLONG);
+    assert_eq!(split.packages.len(), GOOD_COUNT);
+    assert_eq!(split.skipped.get(&PackageSkip::MultiLine), Some(&1));
+    Ok(())
+}
+
+
+#[test]
+fn a_leading_continuation_is_refused_once_and_one_count_per_record() -> TestResult {
+    let output = format!(" first\n second\n{GOOD}");
+    let list = parse_packages(output.as_bytes(), OVERLONG);
+    assert_eq!(list.packages.len(), 1);
+    assert_eq!(list.skipped.get(&PackageSkip::MultiLine), Some(&1));
+    let many: String = (0..HOSTILE_RECORDS).map(|_| "q\tamd64\t1\tii \tq\n a\n b\n c\n").collect();
+    let counted = parse_packages(many.as_bytes(), OVERLONG);
+    assert!(counted.packages.is_empty());
+    assert_eq!(counted.skipped.get(&PackageSkip::MultiLine), Some(&HOSTILE_RECORDS));
+    Ok(())
+}
+
+
+#[test]
+fn the_record_before_a_continuation_at_the_end_of_input_is_refused() -> TestResult {
+    let output = format!("{GOOD}q\tamd64\t1\tii \tq\n tail");
+    let list = parse_packages(output.as_bytes(), OVERLONG);
+    assert_eq!(list.packages.len(), 1);
+    assert_eq!(list.skipped.get(&PackageSkip::MultiLine), Some(&1));
+    Ok(())
+}
+
+
+#[test]
+fn a_bad_version_is_refused_alone_and_the_rest_is_kept() -> TestResult {
+    let output = format!("{GOOD}b\tamd64\t1 2\tii \tb\n{SECOND}");
+    let list = parse_packages(output.as_bytes(), OVERLONG);
+    assert_eq!(list.packages.len(), GOOD_COUNT);
+    assert_eq!(list.skipped.get(&PackageSkip::UnparsableVersion), Some(&1));
     Ok(())
 }
 
@@ -293,7 +419,7 @@ fn the_line_cap_is_checked_before_any_decode() -> TestResult {
 fn a_listing_keeps_files_on_disk_states_and_counts_the_rest() -> TestResult {
     let kept: String = ["ii ", "iH ", "iU ", "iF ", "iW ", "it ", "ix "]
         .iter()
-        .map(|status| format!("p\tall\t1\t{status}\ts\t1\n"))
+        .map(|status| format!("p\tall\t1\t{status}\ts\n"))
         .collect();
     let list = parse_packages(kept.as_bytes(), OVERLONG);
     assert_eq!(list.packages.len(), SIX_STATES);
@@ -345,7 +471,8 @@ fn skip_names_are_distinct_words() -> TestResult {
         PackageSkip::Malformed,
         PackageSkip::BadName,
         PackageSkip::UnparsableVersion,
-        PackageSkip::NoSource,
+        PackageSkip::BadSource,
+        PackageSkip::MultiLine,
         PackageSkip::NotInstalled,
         PackageSkip::ConfigFiles,
         PackageSkip::UnknownStatus,
@@ -363,7 +490,7 @@ async fn the_child_is_dpkg_query_by_absolute_path_with_only_the_fixed_environmen
     let described = collect_packages(&fixture.env, Duration::from_secs(DEADLINE))
         .await
         .map_err(|_| "failed")?;
-    let text = String::from_utf8(described)?;
+    let text = described.packages.first().ok_or("no description")?.name.clone();
     assert!(text.contains(&format!("{PACKAGES_DPKG_QUERY_PATH:?}")), "{text}");
     assert!(text.contains(&format!(
         "{:?}",
@@ -371,9 +498,11 @@ async fn the_child_is_dpkg_query_by_absolute_path_with_only_the_fixed_environmen
     )));
     assert!(text.contains(&format!("{:?}", Some(child_environment()))));
     assert!(text.contains("[0]"));
-    assert!(text.contains(&MAX_PACKAGES_OUTPUT_BYTES.to_string()));
+    assert!(text.contains(&MAX_PACKAGES_STREAM_BYTES.to_string()));
+    assert!(text.ends_with(&format!("|{OVERLONG}")));
     assert!(text.contains("120s"));
-    assert!(PACKAGES_SHOWFORMAT.contains("${source:Package}"));
+    assert!(PACKAGES_SHOWFORMAT.contains("${Source}"));
+    assert!(!PACKAGES_SHOWFORMAT.contains("${source:"));
     assert!(PACKAGES_SHOWFORMAT.contains("${Package}"));
     assert!(!PACKAGES_SHOWFORMAT.contains("binary:Package"));
     Ok(())
@@ -427,7 +556,7 @@ async fn an_unreadable_identity_leaves_the_os_fields_absent() -> TestResult {
 
 #[tokio::test]
 async fn every_failed_run_appends_only_a_summary_with_its_outcome() -> TestResult {
-    let cases: [(UpdateRunFn, &str); FAILURE_KINDS] = [
+    let cases: [(PackageRunFn, &str); FAILURE_KINDS] = [
         (timed_out, "timed_out"),
         (too_large, "too_large"),
         (exited, "exit"),
@@ -631,7 +760,7 @@ fn publish_names_the_failure_when_the_spool_cannot_be_measured() -> TestResult {
     let mut fixture = fixture(listing)?;
     fs::write(fixture.dir.path().join("spool-file"), "x")?;
     fixture.env.spool = fixture.dir.path().join("spool-file").join("below");
-    assert!(publish(&fixture.env, &SourceSettings::default(), &Ok(Vec::new()), NOW).is_err());
+    assert!(publish(&fixture.env, &SourceSettings::default(), &Ok(PackageList::default()), NOW).is_err());
     Ok(())
 }
 

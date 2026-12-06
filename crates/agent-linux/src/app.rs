@@ -15,7 +15,7 @@ use crate::packages::{run_packages, MAX_PACKAGE_EVENTS_PER_RUN, PACKAGES_COUNTER
 use crate::quarantine::{production_quarantine_env, protected_files};
 use crate::reboot::production_reboot_env;
 use crate::run::run_source;
-use crate::sensor::{monotonic_seconds, run_sensor, run_update_command, SensorEnv};
+use crate::sensor::{monotonic_seconds, run_package_command, run_sensor, run_update_command, SensorEnv};
 use crate::settings::open_settings_engine;
 use crate::shell::{shell_dial, store_path, switch_fn, switch_path};
 use crate::stop::{consume_marker, production_stop_env};
@@ -287,7 +287,7 @@ pub async fn run_linux_with(
         lock: Arc::clone(&paths.lock),
         line_limit: line_limit(&agent),
         max_events: MAX_PACKAGE_EVENTS_PER_RUN,
-        run: run_update_command,
+        run: run_package_command,
         stamp: now_text,
     };
     let packages = async {
