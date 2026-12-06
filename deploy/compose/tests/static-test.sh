@@ -600,7 +600,7 @@ passkey_scripts_behave() {
         sed -n '/^readonly RP_PATTERN=/p;/^readonly PASSKEY_PORT=/p;/^readonly PASSKEY_RP_NAME=/p;/^readonly RP_FILE_MAX_BYTES=/p;/^readonly ENROL_TOKEN_FILE=/p;/^readonly STAGED_ENROL=/p' "$script"
         sed -n '/^readonly ENROL_IDS_FILE=/p;/^readonly STAGED_IDS=/p;/^readonly ENROL_SETTINGS_FILE=/p;/^readonly STAGED_PASSKEY=/p;/^readonly LEFTOVER_ENROL_TOKEN=/p' "$script"
         sed -n '/^read_passkey_rp() {$/,/^}$/p;/^write_passkey_files() {$/,/^}$/p' "$script"
-        printf 'ISSUER=https://zitadel:8080\nTENANT=default\nORG_ID=280000000000000001\nENROL_ID=280000000000000002\nENROL_PAT_ID=280000000000000003\n'
+        printf 'ISSUER=https://zitadel:8080\nTENANT=default\nORG_ID=280000000000000001\nENROL_ID=280000000000000002\nENROL_PAT_ID=280000000000000003\nDECOY_ID=280000000000000004\n'
     } >"$work/lib.sh"
     printf 'read_passkey_rp\nprintf "rp=%%s\\n" "$RP_ID"\n' >"$work/read.sh"
     cat "$work/lib.sh" "$work/read.sh" >"$work/head.sh"
@@ -625,7 +625,7 @@ passkey_scripts_behave() {
     printf 'read_passkey_rp\numask 022\nprintf "%%s" planted-token >"$STAGED_ENROL"\nchmod 0600 "$STAGED_ENROL"\nprintf "%%s" old-token >"$LEFTOVER_ENROL_TOKEN"\nwrite_passkey_files\nprintf "done\\n"\n' >"$work/write.sh"
     cat "$work/lib.sh" "$work/write.sh" >"$work/head.sh"
     sh "$work/head.sh" >"$work/write.out" 2>&1 || result=1
-    [[ "$(cat "$work/dir/enrol-ids.yaml")" == "$(printf 'enrol_user_id: 280000000000000002\nenrol_pat_id: 280000000000000003')" ]] || result=1
+    [[ "$(cat "$work/dir/enrol-ids.yaml")" == "$(printf 'enrol_user_id: 280000000000000002\nenrol_pat_id: 280000000000000003\ndecoy_user_id: 280000000000000004')" ]] || result=1
     [[ "$(cat "$work/dir/passkey-enrol.yaml")" == "$(printf '%s\n' 'pg_settings: /etc/ostyr/pg.yaml' 'zitadel_base_url: https://zitadel:8080' 'credential_token_file: /run/ostyr-passkey/enrol-client.pat' \
         'recorded_ids_file: /run/ostyr-passkey/enrol-ids.yaml' 'ca_file: /run/secrets/pg_ca' 'rp_id: lab.example' 'rp_origin: https://lab.example:9445' 'rp_name: Ostyr' 'tenants:' \
         '  - tenant: default' '    organisation_id: "280000000000000001"')" ]] || result=1

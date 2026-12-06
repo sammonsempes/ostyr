@@ -495,6 +495,8 @@ file_static_runs() {
     launch file_static_run passkey_rp_port_moved STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^readonly PASSKEY_PORT=9445$|readonly PASSKEY_PORT=9446|' "$PASSKEY_SCRIPTS"
     launch file_static_run passkey_org_swapped STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|"\$TENANT" "\$ORG_ID" >>"\$STAGED_PASSKEY"|"$ORG_ID" "$TENANT" >>"$STAGED_PASSKEY"|' "$PASSKEY_SCRIPTS"
     launch file_static_run passkey_leftover_kept STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    rm -f "\$LEFTOVER_ENROL_TOKEN"$/d' "$PASSKEY_SCRIPTS"
+    launch file_static_run passkey_decoy_id_unrecorded STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|\\ndecoy_user_id: %s\\n|\\n|;s|"\$ENROL_PAT_ID" "\$DECOY_ID"|"$ENROL_PAT_ID"|' "$PASSKEY_SCRIPTS"
+    launch file_static_run passkey_decoy_id_is_enrol STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|"\$ENROL_PAT_ID" "\$DECOY_ID"|"$ENROL_PAT_ID" "$ENROL_ID"|' "$PASSKEY_SCRIPTS"
     launch file_static_run passkey_ids_unwritten STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^    mv -f "\$STAGED_IDS" "\$ENROL_IDS_FILE"$/d' "$PASSKEY_SCRIPTS"
     launch file_static_run passkey_settings_without_rp STATIC_TEST_ZITADEL_INIT_FILE "$zi" 's|^    if \[ -n "\$RP_ID" \]; then$|    if true; then|' "$PASSKEY_SCRIPTS"
     launch file_static_run passkey_umask_dropped STATIC_TEST_ZITADEL_INIT_FILE "$zi" '/^write_passkey_files() {$/,/^}$/{/^    umask 077$/d}' "$PASSKEY_SCRIPTS"

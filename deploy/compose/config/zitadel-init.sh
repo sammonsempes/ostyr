@@ -631,7 +631,7 @@ write_passkey_files() {
     if [ -e "$STAGED_ENROL" ]; then
         mv -f "$STAGED_ENROL" "$ENROL_TOKEN_FILE"
     fi
-    printf 'enrol_user_id: %s\nenrol_pat_id: %s\n' "$ENROL_ID" "$ENROL_PAT_ID" >"$STAGED_IDS"
+    printf 'enrol_user_id: %s\nenrol_pat_id: %s\ndecoy_user_id: %s\n' "$ENROL_ID" "$ENROL_PAT_ID" "$DECOY_ID" >"$STAGED_IDS"
     mv -f "$STAGED_IDS" "$ENROL_IDS_FILE"
     if [ -n "$RP_ID" ]; then
         printf 'pg_settings: /etc/ostyr/pg.yaml\nzitadel_base_url: %s\ncredential_token_file: /run/ostyr-passkey/enrol-client.pat\nrecorded_ids_file: /run/ostyr-passkey/enrol-ids.yaml\nca_file: /run/secrets/pg_ca\n' \
