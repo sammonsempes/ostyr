@@ -51,3 +51,7 @@ Migration `grc_0002` replaces the report store function and drops the four-colum
 ## Logs
 
 Plain text on stderr. Log records of the PostgreSQL driver are dropped.
+
+## Heartbeat
+
+The optional `heartbeat_file` setting (start-only, absolute) names a file whose modification time the service updates once serving, after every round and every 60 seconds of the wait. Put it on a dedicated tmpfs owned by the service user and check it with `ostyr-healthcheck file-age <path> <max age>`; the max age is 60 seconds plus the round bound above plus a margin, and `start_period` covers the start bound.
