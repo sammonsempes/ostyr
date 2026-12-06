@@ -5,6 +5,7 @@ use crate::model::{MAX_DEPTH, MAX_PATHS};
 use core_audit::log::{append_declared, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
+use core_config::heartbeat::check_heartbeat_path;
 use core_config::load::load_file;
 use core_config::parse::read_file;
 use core_config::reload::{open_engine, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
@@ -48,7 +49,7 @@ pub struct TenantEntry {
 }
 
 
-/// Start-only: `tenants`, `pg_settings` and `audit_file`. Live: the interval, the statement deadline and the two search limits.
+/// Start-only: `tenants`, `pg_settings`, `audit_file` and the optional `heartbeat_file`. Live: the interval, the statement deadline and the two search limits.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttackSettings {
@@ -59,6 +60,7 @@ pub struct AttackSettings {
     pub deadline_seconds: u64,
     pub max_depth: usize,
     pub max_paths: usize,
+    pub heartbeat_file: Option<PathBuf>,
 }
 
 
@@ -120,6 +122,9 @@ pub fn validate_settings(settings: &AttackSettings) -> Result<(), ConfigError> {
 pub fn load_settings(file: &Path) -> Result<AttackSettings, ConfigError> {
     let settings: AttackSettings = load_file(file)?;
     validate_settings(&settings)?;
+    settings.heartbeat_file.iter().try_for_each(|path| {
+        check_heartbeat_path(path, file, &[&settings.pg_settings, &settings.audit_file]).map_err(|reason| setting_error("heartbeat_file", reason))
+    })?;
     Ok(settings)
 }
 
@@ -130,6 +135,7 @@ pub fn start_only_field(baseline: &AttackSettings, current: &AttackSettings) -> 
         (baseline.tenants != current.tenants).then_some("tenants"),
         (baseline.pg_settings != current.pg_settings).then_some("pg_settings"),
         (baseline.audit_file != current.audit_file).then_some("audit_file"),
+        (baseline.heartbeat_file != current.heartbeat_file).then_some("heartbeat_file"),
     ]
     .into_iter()
     .flatten()
@@ -142,6 +148,7 @@ pub fn settings_state(settings: &AttackSettings) -> ConfigState {
         ("tenants", format!("{:?}", settings.tenants)),
         ("pg_settings", settings.pg_settings.display().to_string()),
         ("audit_file", settings.audit_file.display().to_string()),
+        ("heartbeat_file", format!("{:?}", settings.heartbeat_file)),
         ("interval_seconds", settings.interval_seconds.to_string()),
         ("deadline_seconds", settings.deadline_seconds.to_string()),
         ("max_depth", settings.max_depth.to_string()),
