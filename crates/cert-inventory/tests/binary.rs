@@ -1885,6 +1885,42 @@ async fn a_stale_heartbeat_that_cannot_be_removed_stops_the_start() -> TestResul
 }
 
 
+const SHARED_FILE_TEXT: &str = "heartbeat file is the same file as another file of the service";
+
+
+const LINKED_CONTENT: &[u8] = b"content that must survive\n";
+
+
+async fn start_with_heartbeat_linked_to(name: &str) -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let (fake, ca_pem) = fake_with(storing()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let linked = dir.path().join(name);
+    private_file(&linked, LINKED_CONTENT)?;
+    fs::hard_link(&linked, &beat)?;
+    with_heartbeat(dir.path(), &beat)?;
+    let failure = start(&settings_file, ONE_ROUND, never, instant).await.err().ok_or("expected an error")?;
+    assert!(failure.to_string().contains(SHARED_FILE_TEXT), "{failure}");
+    assert_eq!(fs::read(&linked)?, LINKED_CONTENT);
+    assert!(fs::symlink_metadata(&beat).is_ok());
+    drop(fake);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_hard_linked_to_the_audit_log_stops_the_start_and_keeps_it() -> TestResult {
+    start_with_heartbeat_linked_to("audit.log").await
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_hard_linked_to_the_pg_settings_stops_the_start_and_keeps_them() -> TestResult {
+    start_with_heartbeat_linked_to("pg.yaml").await
+}
+
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_heartbeat_that_cannot_be_touched_never_stops_the_service_and_is_logged_once() -> TestResult {
     let dir = tempdir()?;
