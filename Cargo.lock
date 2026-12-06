@@ -95,6 +95,7 @@ dependencies = [
 name = "agent-channel"
 version = "0.0.0"
 dependencies = [
+ "agent-channel",
  "agent-command",
  "arc-swap",
  "axum",
@@ -118,6 +119,7 @@ dependencies = [
  "same-file",
  "secrecy",
  "serde",
+ "serde_json",
  "signal-hook",
  "socket2",
  "sys-windows",
@@ -139,6 +141,7 @@ dependencies = [
 name = "agent-command"
 version = "0.0.0"
 dependencies = [
+ "agent-command",
  "atomicwrites",
  "core-audit",
  "core-config",

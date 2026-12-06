@@ -73,6 +73,10 @@ pub enum DirAclError {
     IdentityMismatch { path: PathBuf },
     #[error("cannot open {} for the walk: {kind:?}", .path.display())]
     Open { path: PathBuf, kind: std::io::ErrorKind },
+    #[error("cannot open {} to read it: {kind:?}", .path.display())]
+    FileOpen { path: PathBuf, kind: std::io::ErrorKind },
+    #[error("cannot read {}: {kind:?}", .path.display())]
+    FileRead { path: PathBuf, kind: std::io::ErrorKind },
     #[error("{} grants {bits:#010x} to {sid}, which is not a trusted principal and may not read it", .path.display())]
     UntrustedRead { path: PathBuf, sid: String, bits: u32 },
     #[error("{} is held open by another process", .path.display())]

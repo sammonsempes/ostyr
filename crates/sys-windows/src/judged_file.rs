@@ -44,7 +44,7 @@ pub fn open_error(path: &Path, error: &std::io::Error) -> DirAclError {
     if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
         DirAclError::InUse { path: path.to_path_buf() }
     } else {
-        DirAclError::Open {
+        DirAclError::FileOpen {
             path: path.to_path_buf(),
             kind: error.kind(),
         }
@@ -57,7 +57,7 @@ pub fn read_judged(source: &mut dyn Read, path: &Path, max: u64) -> Result<Vec<u
     let mut bytes = Vec::new();
     Read::take(source, max.saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(|error| DirAclError::Open {
+        .map_err(|error| DirAclError::FileRead {
             path: path.to_path_buf(),
             kind: error.kind(),
         })?;

@@ -16,6 +16,7 @@ use agent_command::keys::keys_state;
 use agent_command::model::{Action, Command, Verifier};
 use agent_command::verify::open_verifier;
 use core_audit::log::{open_file_log, owner_only};
+#[cfg(any(unix, feature = "unjudged-files"))]
 use core_config::load::load_file;
 use core_config::reload::open_engine;
 use core_config::watch::watch_files;
@@ -96,6 +97,7 @@ pub struct Worker {
 }
 
 
+#[cfg(any(unix, feature = "unjudged-files"))]
 pub fn load_agent_file(path: &Path) -> Result<AgentFile, AppError> {
     let file = load_file::<AgentFile>(path)?;
     endpoint_addresses(&file)?;
