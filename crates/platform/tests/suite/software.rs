@@ -9,7 +9,7 @@ use core_api::state::build_state_from_files;
 use core_api::types::SharedState;
 use core_config::types::SettingsMap;
 use platform::error::PlatformError;
-use platform::merge::{module_document, module_of, module_parts, module_router, modules_of, start_only_keys, Runtimes, ACTOR};
+use platform::merge::{module_document, module_of, module_parts, module_router, modules_of, start_only_keys, Runtimes, Selected, ACTOR};
 use platform::model::Module;
 use platform::permits::{module_cap, module_name, module_semaphores, pg_cap, refusal_status, NO_PG_CAP, SMALL_CAP};
 use platform::software::{
@@ -322,10 +322,14 @@ fn the_three_paths_are_required_only_with_software_and_are_start_only() -> TestR
     let runtime: SoftwareRuntime = open_software(found, TENANT);
     assert_eq!(runtime.tenant, TENANT);
     for key in [SETTING_CATALOGUE_FILE, SETTING_ASSIGNMENT_FILE, SETTING_INVENTORY_DIR] {
-        assert!(start_only_keys(false, false, false, false, false, false, false).contains(&key), "{key}");
+        assert!(start_only_keys(Selected::default()).contains(&key), "{key}");
     }
-    assert!(start_only_keys(false, false, false, false, false, false, true).contains(&core_api::reload::TENANT_START_ONLY));
-    assert!(!start_only_keys(false, false, false, false, false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(start_only_keys(Selected {
+        software_selected: true,
+        ..Selected::default()
+    })
+    .contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(!start_only_keys(Selected::default()).contains(&core_api::reload::TENANT_START_ONLY));
     Ok(())
 }
 

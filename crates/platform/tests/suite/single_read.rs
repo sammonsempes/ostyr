@@ -5,7 +5,7 @@ use core_api::server::{listening_address, new_listener, run_loaded, stop_listene
 use core_api::types::{AccessTable, StartupReloadFn};
 use core_config::load::load_module;
 use core_config::reload::{current_config, ReloadOutcome};
-use platform::merge::start_only_keys;
+use platform::merge::{start_only_keys, Selected};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -219,9 +219,13 @@ const TENANT_PINNED: [&str; 1] = [core_api::reload::TENANT_START_ONLY];
 
 #[test]
 fn the_tenant_is_pinned_only_while_the_status_page_is_served() -> TestResult {
-    assert!(start_only_keys(true, false, false, false, false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
-    assert!(!start_only_keys(false, false, false, false, false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
-    assert!(start_only_keys(false, false, false, false, false, false, false).contains(&"modules"));
+    assert!(start_only_keys(Selected {
+        page_selected: true,
+        ..Selected::default()
+    })
+    .contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(!start_only_keys(Selected::default()).contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(start_only_keys(Selected::default()).contains(&"modules"));
     Ok(())
 }
 

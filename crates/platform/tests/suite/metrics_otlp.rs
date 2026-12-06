@@ -18,7 +18,7 @@ use opentelemetry_proto::tonic::metrics::v1::{
     metric::Data, number_data_point::Value as NumberKind, Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics,
 };
 use platform::error::PlatformError;
-use platform::merge::{module_of, module_parts, module_router, start_only_keys, Runtimes, ACTOR};
+use platform::merge::{module_of, module_parts, module_router, start_only_keys, Runtimes, Selected, ACTOR};
 use platform::metrics_otlp::{
     audited, export_entry, export_outcome, joined, metrics_otlp_access, metrics_otlp_document, metrics_otlp_files_of, open_metrics_otlp, process,
     response_of, settings_state, MetricsOtlpFiles, MetricsOtlpRuntime, METRICS_PATH, SETTING_METRICS_OTLP_SETTINGS,
@@ -646,8 +646,12 @@ fn the_module_needs_its_two_files_and_tls_and_holds_no_pg_connection() -> TestRe
     assert_eq!(pg_cap(Module::MetricsOtlp), 0);
     assert_eq!(module_name(Module::MetricsOtlp), "metrics_otlp");
     assert_eq!(module_of("metrics_otlp"), Some(Module::MetricsOtlp));
-    assert!(start_only_keys(false, true, false, false, false, false, false).contains(&"tls_key"));
-    assert!(start_only_keys(false, false, false, false, false, false, false).contains(&SETTING_METRICS_OTLP_SETTINGS));
+    assert!(start_only_keys(Selected {
+        traces_selected: true,
+        ..Selected::default()
+    })
+    .contains(&"tls_key"));
+    assert!(start_only_keys(Selected::default()).contains(&SETTING_METRICS_OTLP_SETTINGS));
     Ok(())
 }
 

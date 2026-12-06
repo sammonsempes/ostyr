@@ -14,7 +14,7 @@ use metric_alerts::fetch::FetchSettings;
 use metric_alerts::query::MetricQuery;
 use metric_alerts::series::{NonFiniteBucket, NonFiniteKind, SeriesData, SeriesError};
 use platform::error::PlatformError;
-use platform::merge::{module_of, module_parts, start_only_keys, Runtimes, ACTOR};
+use platform::merge::{module_of, module_parts, start_only_keys, Runtimes, Selected, ACTOR};
 use platform::metrics::{
     error_category, joined, metrics_file_of, non_finite_kind, now_seconds, open_metrics, series_failure, settings_loader, settings_refusal,
     MetricsRuntime, METRICS_READS, SETTING_METRICS_FETCH_SETTINGS,
@@ -387,7 +387,7 @@ fn the_settings_key_is_required_only_with_metrics_and_is_start_only() -> TestRes
     assert!(PlatformError::MissingMetricsSettings.to_string().contains(SETTING_METRICS_FETCH_SETTINGS));
     settings.insert(SETTING_METRICS_FETCH_SETTINGS.to_owned(), "/etc/m.yaml".to_owned());
     assert_eq!(metrics_file_of(&settings, &[Module::Metrics])?, Some(PathBuf::from("/etc/m.yaml")));
-    assert!(start_only_keys(false, false, false, false, false, false, false).contains(&SETTING_METRICS_FETCH_SETTINGS));
+    assert!(start_only_keys(Selected::default()).contains(&SETTING_METRICS_FETCH_SETTINGS));
     Ok(())
 }
 
@@ -635,8 +635,12 @@ async fn a_platform_without_the_module_denies_the_path_and_hides_it_from_the_doc
 
 #[test]
 fn the_tenant_is_start_only_with_metrics() -> TestResult {
-    assert!(start_only_keys(false, false, false, false, false, true, false).contains(&core_api::reload::TENANT_START_ONLY));
-    assert!(!start_only_keys(false, false, false, false, false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(start_only_keys(Selected {
+        metrics_selected: true,
+        ..Selected::default()
+    })
+    .contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(!start_only_keys(Selected::default()).contains(&core_api::reload::TENANT_START_ONLY));
     Ok(())
 }
 

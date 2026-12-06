@@ -10,7 +10,7 @@ use core_api::types::SharedState;
 use core_config::reload::{reload, ReloadContext, ReloadOutcome};
 use core_config::types::SettingsMap;
 use oncall::silence_file::{open_silence_engine, snapshot_of};
-use platform::merge::{module_parts, silences_file_of, start_only_keys, Runtimes, ACTOR, SETTING_SILENCES_FILE};
+use platform::merge::{module_parts, silences_file_of, start_only_keys, Runtimes, Selected, ACTOR, SETTING_SILENCES_FILE};
 use platform::model::Module;
 use serde_json::json;
 use std::fs;
@@ -129,7 +129,11 @@ async fn the_merged_route_serves_the_live_reloaded_silences_of_the_caller_tenant
 
 #[test]
 fn the_tenant_is_start_only_while_the_silence_files_are_served() -> TestResult {
-    assert!(start_only_keys(false, false, false, true, false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
-    assert!(!start_only_keys(false, false, false, false, false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(start_only_keys(Selected {
+        silences_selected: true,
+        ..Selected::default()
+    })
+    .contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(!start_only_keys(Selected::default()).contains(&core_api::reload::TENANT_START_ONLY));
     Ok(())
 }

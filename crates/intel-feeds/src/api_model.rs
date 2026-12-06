@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
+use utoipa::ToSchema;
 
 
 /// The last row of a page: its type and the uppercase hex of its value, as the server wrote it.
@@ -48,7 +49,7 @@ pub enum IocQueryError {
 
 
 /// Rows left out of a page, by reason, plus the served rows whose feed name is withheld.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, ToSchema)]
 pub struct IocSkips {
     pub not_utf8: u64,
     pub too_broad: u64,
@@ -87,7 +88,7 @@ pub struct IocState {
 }
 
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct IocView {
     #[serde(rename = "type")]
     pub ioc_type: String,
@@ -101,7 +102,7 @@ pub struct IocView {
 }
 
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct IocPageView {
     pub items: Vec<IocView>,
     pub skipped: IocSkips,

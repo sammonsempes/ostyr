@@ -16,7 +16,7 @@ use platform::error::PlatformError;
 use platform::events::{
     events_file_of, now_ms, open_events, permitted_backend, settings_loader, settings_refusal, settings_state, EventsRuntime, SETTING_EVENTS_SETTINGS,
 };
-use platform::merge::{module_of, module_parts, modules_of, start_only_keys, Runtimes, ACTOR};
+use platform::merge::{module_of, module_parts, modules_of, start_only_keys, Runtimes, Selected, ACTOR};
 use platform::model::Module;
 use platform::permits::{module_cap, module_name, module_semaphores, pg_cap, refusal_status, NO_PG_CAP, SMALL_CAP};
 use std::fs;
@@ -312,9 +312,13 @@ fn the_settings_key_is_required_only_with_events_and_is_start_only() -> TestResu
     assert!(PlatformError::MissingEventsSettings.to_string().contains(SETTING_EVENTS_SETTINGS));
     settings.insert(SETTING_EVENTS_SETTINGS.to_owned(), "/etc/e.yaml".to_owned());
     assert_eq!(events_file_of(&settings, &[Module::Events])?, Some(PathBuf::from("/etc/e.yaml")));
-    assert!(start_only_keys(false, false, false, false, false, false, false).contains(&SETTING_EVENTS_SETTINGS));
-    assert!(start_only_keys(false, false, false, false, true, false, false).contains(&core_api::reload::TENANT_START_ONLY));
-    assert!(!start_only_keys(false, false, false, false, false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(start_only_keys(Selected::default()).contains(&SETTING_EVENTS_SETTINGS));
+    assert!(start_only_keys(Selected {
+        events_selected: true,
+        ..Selected::default()
+    })
+    .contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(!start_only_keys(Selected::default()).contains(&core_api::reload::TENANT_START_ONLY));
     Ok(())
 }
 
