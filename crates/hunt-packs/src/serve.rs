@@ -5,13 +5,14 @@ use crate::backend::execute;
 use crate::clock::Reading;
 use crate::error::shown_text;
 use crate::finding_alerts::Publication;
+use crate::heartbeat::{remove_stale_heartbeat, touch_heartbeat, Heartbeat};
 use crate::model::HuntPack;
 use crate::publish::{check_alerts_current, publish_pg};
 use crate::reconnect::{live_client, Link};
 use crate::reload_signal::{early_reload, spawn_reload, stop_reload, stop_reload_thread};
 use crate::run::{run_pack, HuntOutcome, RunError};
 use crate::schedule::due_runs;
-use crate::service::{run_service, ServiceReport, SettingsSource};
+use crate::service::{run_service, Liveness, ServiceReport, SettingsSource};
 use crate::settings::{open_hunt_from, HuntSettings, HuntSettingsError};
 use crate::stat_model::{stat_pack, StatHunt};
 use crate::stat_run::run_stat;
@@ -20,6 +21,7 @@ use crate::tick::Hooks;
 use crate::types::{EarlyReload, InterruptWait, PublishFuture, ReaderRunFn, SleepFuture, StopFn};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
+use core_config::heartbeat::HeartbeatState;
 use core_config::load::load_file;
 use core_config::reload::{current_config, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::SharedAuditFn;
@@ -266,6 +268,8 @@ pub async fn start_audited(
 ) -> Result<ServiceReport, Box<dyn Error>> {
     let context = reload_context(hunt_file);
     let engine = Arc::new(open_hunt_from(hunt_file.to_path_buf(), first, audit, context)?);
+    let opened = current_config(&engine);
+    remove_stale_heartbeat(opened.heartbeat_file.as_deref(), hunt_file, &opened.pg_settings, &opened.audit_file)?;
     let guard = spawn_reload(reload, &engine);
     let served = serve_engine(hunt_file, &engine, rounds, interrupt).await;
     stop_reload(guard, stop).await;
@@ -351,8 +355,17 @@ pub async fn serve_rounds(
     let mut sleep = |seconds: u64| -> SleepFuture { Box::pin(tokio::time::sleep(Duration::from_secs(seconds))) };
     tokio::spawn(forward_interrupt(interrupt, stop_tx));
     let source = SettingsSource { engine, path: hunt_file };
+    let mut heartbeat = Heartbeat {
+        path: current_config(engine).heartbeat_file.clone(),
+        state: HeartbeatState::default(),
+    };
+    touch_heartbeat(&mut heartbeat);
+    let mut live = Liveness {
+        stop: &mut stop_rx,
+        heartbeat: &mut heartbeat,
+    };
     info!("serving");
-    Ok(run_service(&source, &mut clock, &mut sleep, &mut stop_rx, rounds, &mut exec, &mut hooks).await)
+    Ok(run_service(&source, &mut clock, &mut sleep, &mut live, rounds, &mut exec, &mut hooks).await)
 }
 
 

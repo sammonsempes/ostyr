@@ -623,6 +623,7 @@ fn stat_settings(clickhouse: PathBuf, hunt: StatHunt) -> HuntSettings {
         max_runs_per_tick: 1,
         stat_hunts: vec![hunt],
         intel_trigger: None,
+        heartbeat_file: None,
     }
 }
 
@@ -957,5 +958,99 @@ async fn a_finding_goes_through_the_service_publish_transaction_and_its_alert_is
     assert!(at("INSERT INTO alerts") < at("INSERT INTO cases"));
     assert!(at("INSERT INTO cases") < at("INSERT INTO hunt_pack_runs"));
     assert!(at("INSERT INTO hunt_pack_runs") < at(COMMIT_SQL));
+    Ok(())
+}
+
+
+fn with_heartbeat(settings_file: &Path, beat: &Path) -> TestResult {
+    let text = fs::read_to_string(settings_file)?;
+    fs::write(settings_file, format!("{text}heartbeat_file: {}\n", beat.display()))?;
+    Ok(())
+}
+
+
+fn stale_beat(beat: &Path) -> TestResult {
+    private_file(beat, b"")
+}
+
+
+#[test]
+fn a_failed_connect_removes_the_stale_heartbeat_and_never_touches() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let settings_file = write_site(dir.path(), CLOSED_PORT, "")?;
+    with_heartbeat(&settings_file, &beat)?;
+    stale_beat(&beat)?;
+    let output = run_to_end(&[&settings_file])?;
+    assert!(!output.status.success());
+    assert!(
+        fs::symlink_metadata(&beat).is_err(),
+        "a stale heartbeat survived the start or a touch came before serving"
+    );
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_touch_comes_once_serving_after_the_stale_file_went() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let seen_stale = Arc::new(AtomicBool::new(false));
+    let seen_at_round = Arc::new(AtomicBool::new(false));
+    let (watched, stale_flag, round_flag) = (beat.clone(), Arc::clone(&seen_stale), Arc::clone(&seen_at_round));
+    let inner = accepting();
+    let rounds_began = AtomicBool::new(false);
+    let (fake, ca_pem) = fake_with(Arc::new(move |sql| {
+        let present = fs::symlink_metadata(&watched).is_ok();
+        if sql.contains(GET_SQL) {
+            round_flag.store(present, Ordering::SeqCst);
+        } else if !rounds_began.load(Ordering::SeqCst) {
+            stale_flag.fetch_or(present, Ordering::SeqCst);
+            rounds_began.store(sql.contains(case_replies::CASES_MARK), Ordering::SeqCst);
+        }
+        inner(sql)
+    }))
+    .await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    with_heartbeat(&settings_file, &beat)?;
+    stale_beat(&beat)?;
+    let report = start(&settings_file, u64::MAX, after_the_first_round(fake), early_reload()?).await?;
+    assert_eq!(report.rounds, 1);
+    assert!(!seen_stale.load(Ordering::SeqCst), "the heartbeat existed before serving");
+    assert!(seen_at_round.load(Ordering::SeqCst), "no touch before the first round");
+    assert_eq!(fs::metadata(&beat)?.len(), 0);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_during_the_start_never_touches_the_heartbeat() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    with_heartbeat(&settings_file, &beat)?;
+    let report = start(&settings_file, u64::MAX, Box::pin(ready(Ok(()))), early_reload()?).await?;
+    assert_eq!(report.rounds, 0);
+    assert!(fs::symlink_metadata(&beat).is_err());
+    drop(fake);
+    Ok(())
+}
+
+
+#[test]
+fn a_stale_heartbeat_that_cannot_be_removed_and_a_path_aimed_at_the_audit_stop_the_start() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let settings_file = write_site(dir.path(), CLOSED_PORT, "")?;
+    with_heartbeat(&settings_file, &beat)?;
+    fs::create_dir(&beat)?;
+    refused_with(&run_to_end(&[&settings_file])?, "heartbeat")?;
+    assert!(beat.is_dir());
+    let aimed = tempdir()?;
+    let other = write_site(aimed.path(), CLOSED_PORT, "")?;
+    with_heartbeat(&other, &aimed.path().join("audit.log"))?;
+    refused_with(&run_to_end(&[&other])?, "heartbeat_file")?;
+    assert_eq!(fs::metadata(aimed.path().join("audit.log"))?.len(), 0);
     Ok(())
 }

@@ -1,13 +1,19 @@
 use crate::types::TestResult;
 use core_audit::log::{append, genesis_log};
 use core_config::reload::{current_config, reload, ReloadContext, ReloadOutcome};
-use hunt_packs::settings::{hunt_state, open_hunt, open_hunt_from, tick_limits, validate_hunt, HuntSettings, HuntSettingsError, OpenError};
+use hunt_packs::settings::{
+    hunt_state, open_hunt, open_hunt_from, tick_limits, validate_heartbeat, validate_hunt, HuntSettings, HuntSettingsError, OpenError,
+};
 use hunt_packs::tick::DEFAULT_MAX_TENANTS;
 use std::fs;
 use std::io;
+use std::sync::{Arc, Mutex};
 
 
 const MINUTE: u64 = 60;
+
+
+const TOO_LONG_PATH: usize = 4_100;
 
 
 const TOO_SHORT: u64 = 9;
@@ -31,6 +37,7 @@ fn settings() -> HuntSettings {
         max_runs_per_tick: 1,
         stat_hunts: Vec::new(),
         intel_trigger: None,
+        heartbeat_file: None,
     }
 }
 
@@ -205,5 +212,103 @@ fn statistical_hunts_are_read_validated_and_shown_in_the_state() -> TestResult {
     let tagged = STAT_HUNTS.replace("rarity:", "!Rarity");
     assert!(open_text(&format!("{BASE}tick_seconds: 60\n{tagged}")).is_err());
     assert!(hunt_state(&settings()).contains_key("stat_hunts"));
+    Ok(())
+}
+
+
+fn reload_context() -> ReloadContext {
+    ReloadContext {
+        actor_id: "t".to_owned(),
+        tenant: core_audit::tenant::AUDIT_TENANT.to_owned(),
+        module: "t".to_owned(),
+        target: "t".to_owned(),
+        request_id: "t".to_owned(),
+    }
+}
+
+
+#[test]
+fn the_heartbeat_path_is_validated_against_the_files_the_service_uses() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("hunt.yaml");
+    let refused = [
+        ("beat".to_owned(), "absolute"),
+        (file.display().to_string(), "differ"),
+        ("/p".to_owned(), "differ"),
+        ("/a/audit.log".to_owned(), "differ"),
+        (format!("/{}", "a".repeat(TOO_LONG_PATH)), "too long"),
+        ("/run/x/../beat".to_owned(), ".."),
+    ];
+    refused.iter().try_for_each(|(path, marker)| -> TestResult {
+        let candidate = HuntSettings {
+            heartbeat_file: Some(path.into()),
+            ..settings()
+        };
+        let failure = validate_heartbeat(&candidate, &file).err().ok_or("expected a refusal")?.to_string();
+        assert!(failure.contains("heartbeat_file") && failure.contains(marker), "{failure}");
+        Ok(())
+    })?;
+    let accepted = HuntSettings {
+        heartbeat_file: Some("/run/ostyr-heartbeat/beat".into()),
+        ..settings()
+    };
+    let plain = genesis_log(io::sink());
+    assert!(validate_heartbeat(&accepted, &file).is_ok());
+    assert!(validate_heartbeat(&settings(), &file).is_ok());
+    assert!(hunt_state(&accepted).contains_key("heartbeat_file"));
+    assert!(matches!(
+        open_hunt_from(
+            file.clone(),
+            HuntSettings {
+                heartbeat_file: Some(file.clone()),
+                ..settings()
+            },
+            Box::new(move |entry| append(&plain, entry)),
+            reload_context()
+        ),
+        Err(OpenError::Invalid(HuntSettingsError::Heartbeat(_)))
+    ));
+    Ok(())
+}
+
+
+#[test]
+fn a_reload_changing_or_breaking_the_heartbeat_file_is_refused_and_audited() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("hunt.yaml");
+    let audited = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&audited);
+    let log = genesis_log(io::sink());
+    let started = HuntSettings {
+        heartbeat_file: Some("/run/ostyr-heartbeat/beat".into()),
+        ..settings()
+    };
+    let engine = open_hunt_from(
+        file.clone(),
+        started,
+        Box::new(move |entry| {
+            sink.lock()
+                .map_err(|_| core_audit::error::AuditError::LogPoisoned)?
+                .push(format!("{:?}", entry.outcome));
+            append(&log, entry)
+        }),
+        reload_context(),
+    )?;
+    let changes = [
+        ("heartbeat_file: /run/ostyr-heartbeat/other\n", "restart"),
+        ("heartbeat_file: relative\n", "absolute"),
+        ("", "restart"),
+    ];
+    changes.iter().try_for_each(|(line, marker)| -> TestResult {
+        fs::write(&file, format!("{BASE}tick_seconds: 60\n{line}"))?;
+        let outcome = reload(&engine);
+        assert!(
+            matches!(&outcome, ReloadOutcome::Refused { reason } if reason.contains(marker)),
+            "{outcome:?}"
+        );
+        assert_eq!(current_config(&engine).heartbeat_file, Some("/run/ostyr-heartbeat/beat".into()));
+        Ok(())
+    })?;
+    assert_eq!(audited.lock().map_err(|_| "poisoned")?.len(), changes.len());
     Ok(())
 }
