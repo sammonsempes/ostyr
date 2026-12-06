@@ -3,8 +3,8 @@ use crate::model::{
     Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AttackBodyScan, AttackListView,
     AttackReportView, BackupListView, CaseDetailView, CasePageView, CertDetailView, CertListView, CommentView, DhcpQuery, EventsPageView,
     EventsQuery, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView, LookupView, NewObservable, ObservableListView, OncallAction,
-    OncallAlertView, OncallListView, PostureView, RiskDetailView, RiskListView, ShellListView, ShellQuery, ShellSessionView, StateAssetView,
-    StateListView, VulnAssetView, VulnListView,
+    OncallAlertView, OncallListView, PostureView, RiskDetailView, RiskListView, ShellListView, ShellQuery, ShellSessionView, SlaBodyScan,
+    SlaListView, SlaReportView, StateAssetView, StateListView, VulnAssetView, VulnListView,
 };
 use crate::strings::checked_triage_status;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -1638,6 +1638,131 @@ pub async fn list_backups(client: &ApiClient, source: IpAddr, token: &SecretStri
     let bytes = call(client, source, Method::GET, &backup_list_path(), Some(token), None).await?;
     scan_state_items(&bytes, BACKUP_LIMIT)?;
     serde_json::from_slice(&bytes).map_err(ApiFailure::from)
+}
+
+
+/// The sla-report `MAX_LIST_LIMIT`, sent as `limit` and the pre-scan cap.
+pub const SLA_LIST_LIMIT: usize = 200;
+
+
+/// The sla-report `DEFAULT_MAX_SERVICES`: the most lines one report holds.
+pub const SLA_LINES_LIMIT: usize = 500;
+
+
+/// The sla-report `MAX_CSV_BYTES`.
+pub const SLA_CSV_LIMIT: usize = 4_194_304;
+
+
+/// The sla-report `MAX_REPORT_ID_BYTES`.
+pub const SLA_ID_BYTES: usize = 81;
+
+
+/// The sla-report `MAX_CURSOR_DIGITS`.
+pub const SLA_CURSOR_DIGITS: usize = 19;
+
+
+/// The sla-report period stamp `YYYYMMDDTHHMMSSZ`.
+pub const SLA_STAMP_CHARS: usize = 16;
+
+
+pub const SLA_STAMP_T_AT: usize = 8;
+
+
+pub const SLA_STAMP_Z_AT: usize = 15;
+
+
+pub fn sla_stamp_ok(stamp: &str) -> bool {
+    stamp.len() == SLA_STAMP_CHARS
+        && stamp.char_indices().all(|(index, character)| match index {
+            SLA_STAMP_T_AT => character == 'T',
+            SLA_STAMP_Z_AT => character == 'Z',
+            _ => character.is_ascii_digit(),
+        })
+}
+
+
+pub fn sla_definition_ok(text: &str) -> bool {
+    let mut characters = text.chars();
+    characters.next().is_some_and(|first| first.is_ascii_alphanumeric())
+        && characters.all(|next| next.is_ascii_alphanumeric() || matches!(next, '_' | '.' | '-'))
+}
+
+
+/// The sla-report `report_id_ok`: a definition id, `_` and the 16-character period stamp, at most 81 ASCII bytes.
+pub fn valid_sla_report_id(id: &str) -> bool {
+    id.len() <= SLA_ID_BYTES
+        && id.is_ascii()
+        && id
+            .rsplit_once('_')
+            .is_some_and(|(head, stamp)| sla_definition_ok(head) && sla_stamp_ok(stamp))
+}
+
+
+/// The sla-report `parse_cursor`: one to 19 digits, no leading zero, a positive `i64`.
+pub fn valid_sla_cursor(text: &str) -> bool {
+    text.len() <= SLA_CURSOR_DIGITS && !text.starts_with('0') && text.bytes().all(|byte| byte.is_ascii_digit()) && text.parse::<i64>().is_ok()
+}
+
+
+pub fn sla_list_path(cursor: Option<&str>) -> String {
+    cursor.map_or_else(
+        || format!("sla/reports?limit={SLA_LIST_LIMIT}"),
+        |digits| format!("sla/reports?limit={SLA_LIST_LIMIT}&cursor={digits}"),
+    )
+}
+
+
+/// A cursor outside the grammar is a 400 without any call; a `next_cursor` outside it is a malformed answer.
+pub async fn list_sla(client: &ApiClient, source: IpAddr, token: &SecretString, cursor: Option<&str>) -> Result<SlaListView, ApiFailure> {
+    match cursor.filter(|digits| !valid_sla_cursor(digits)) {
+        Some(_refused) => Err(ApiFailure::BadRequest),
+        None => {
+            let bytes = call(client, source, Method::GET, &sla_list_path(cursor), Some(token), None).await?;
+            scan_state_items(&bytes, SLA_LIST_LIMIT)?;
+            let list: SlaListView = serde_json::from_slice(&bytes)?;
+            match list.next_cursor.as_deref().filter(|digits| !valid_sla_cursor(digits)) {
+                Some(_refused) => Err(ApiFailure::Malformed("next cursor")),
+                None => Ok(list),
+            }
+        }
+    }
+}
+
+
+/// An id outside the module's grammar is a missing report without any call; the lines are counted on raw slices before they are decoded.
+pub async fn get_sla(client: &ApiClient, source: IpAddr, token: &SecretString, id: &str) -> Result<SlaReportView, ApiFailure> {
+    if valid_sla_report_id(id) {
+        let bytes = call(client, source, Method::GET, &format!("sla/reports/{id}"), Some(token), None).await?;
+        let scan: SlaBodyScan = serde_json::from_slice(&bytes)?;
+        if scan.lines.len() > SLA_LINES_LIMIT {
+            Err(ApiFailure::Malformed("too many lines"))
+        } else {
+            let lines = scan
+                .lines
+                .iter()
+                .map(|raw| serde_json::from_str(raw.get()))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(SlaReportView {
+                id: id.to_owned(),
+                start: scan.start,
+                end: scan.end,
+                lines,
+                totals: scan.totals,
+            })
+        }
+    } else {
+        Err(ApiFailure::NotFound)
+    }
+}
+
+
+/// The CSV export of a stored report, the API's bytes under the CSV cap.
+pub async fn get_sla_csv(client: &ApiClient, source: IpAddr, token: &SecretString, id: &str) -> Result<Vec<u8>, ApiFailure> {
+    if valid_sla_report_id(id) {
+        call_limited(client, source, &format!("sla/reports/{id}/csv"), token, SLA_CSV_LIMIT).await
+    } else {
+        Err(ApiFailure::NotFound)
+    }
 }
 
 

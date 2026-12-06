@@ -2,7 +2,7 @@ use crate::model::Language;
 use crate::types::TextTable;
 
 
-pub const TEXT_COUNT: usize = 480;
+pub const TEXT_COUNT: usize = 496;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -276,6 +276,22 @@ pub const ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("verdict_excepted", "Excepted"),
     ("verdict_pass", "Passed"),
     ("verdict_all", "All"),
+    ("nav_sla", "SLA reports"),
+    ("title_sla", "SLA reports"),
+    ("title_sla_report", "SLA report"),
+    ("report_back_sla", "Back to SLA reports"),
+    ("sla_next", "Older reports"),
+    ("col_definition", "Definition"),
+    ("col_period_start", "Period start"),
+    ("col_period_end", "Period end"),
+    ("col_objective", "Objective"),
+    ("col_availability", "Availability"),
+    ("col_budget_used", "Budget used (s)"),
+    ("col_budget_allowed", "Budget allowed (s)"),
+    ("col_down", "Down (s)"),
+    ("col_unknown", "Unknown (s)"),
+    ("col_method", "Method"),
+    ("sla_services", "Services"),
     ("nav_grc", "Compliance reports"),
     ("nav_backups", "Backup restore tests"),
     ("title_backups", "Backup restore tests"),
@@ -787,6 +803,22 @@ pub const FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("verdict_excepted", "Exception"),
     ("verdict_pass", "Conforme"),
     ("verdict_all", "Tous"),
+    ("nav_sla", "Rapports SLA"),
+    ("title_sla", "Rapports SLA"),
+    ("title_sla_report", "Rapport SLA"),
+    ("report_back_sla", "Retour aux rapports SLA"),
+    ("sla_next", "Rapports plus anciens"),
+    ("col_definition", "Définition"),
+    ("col_period_start", "Début de période"),
+    ("col_period_end", "Fin de période"),
+    ("col_objective", "Objectif"),
+    ("col_availability", "Disponibilité"),
+    ("col_budget_used", "Budget consommé (s)"),
+    ("col_budget_allowed", "Budget autorisé (s)"),
+    ("col_down", "Indisponible (s)"),
+    ("col_unknown", "Inconnu (s)"),
+    ("col_method", "Méthode"),
+    ("sla_services", "Services"),
     ("nav_grc", "Rapports de conformité"),
     ("nav_backups", "Tests de restauration"),
     ("title_backups", "Tests de restauration des sauvegardes"),

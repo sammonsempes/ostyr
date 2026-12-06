@@ -2177,6 +2177,9 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         .route("/backups/restore-tests", get(backup_list_handler))
         .route("/grc/reports/{id}", get(grc_get_handler))
         .route("/grc/reports/{id}/csv", get(grc_csv_handler))
+        .route("/sla/reports", get(sla_list_handler))
+        .route("/sla/reports/{id}", get(sla_get_handler))
+        .route("/sla/reports/{id}/csv", get(sla_csv_handler))
         .route("/attack-paths/reports", get(attack_list_handler))
         .route("/attack-paths/reports/{id}", get(attack_get_handler))
         .route("/cases", get(cases_handler))
@@ -2637,6 +2640,139 @@ pub async fn attack_get_handler(State(state): State<Arc<StubState>>, headers: He
 
 
 pub const CSV_STUB_BODY: &str = "control,title\r\nc1,'=x\r\n";
+
+
+pub const SLA_ID: &str = "weekly_20260301T000000Z";
+
+
+pub const SLA_OLDER_ID: &str = "weekly_20260222T000000Z";
+
+
+pub const SLA_CURSOR: &str = "42";
+
+
+pub const SLA_LINES_TOO_MANY: usize = 501;
+
+
+pub const SLA_ITEMS_TOO_MANY: usize = 201;
+
+
+pub const SLA_CSV_OVERSIZE_BYTES: usize = 4_300_000;
+
+
+pub const SLA_START: i64 = 1_772_323_200;
+
+
+pub const SLA_END: i64 = 1_772_928_000;
+
+
+pub const SLA_BYTES: u64 = 321;
+
+
+pub const SLA_USED: i64 = 5;
+
+
+pub const SLA_ALLOWED: i64 = 604;
+
+
+pub const SLA_DOWN: i64 = 6;
+
+
+pub const SLA_UNKNOWN: i64 = 7;
+
+
+pub const SLA_SERVICES: u64 = 2;
+
+
+pub const SLA_TOTAL_USED: i64 = 9;
+
+
+pub const SLA_TOTAL_DOWN: i64 = 10;
+
+
+pub const SLA_TOTAL_UNKNOWN: i64 = 11;
+
+
+pub fn sla_item(report_id: &str, definition: &str) -> Value {
+    json!({"report_id": report_id, "definition_id": definition, "period_start": SLA_START, "period_end": SLA_END, "stored_at": REPORT_STORED_AT, "bytes": SLA_BYTES})
+}
+
+
+pub fn sla_line(name: &str, availability: Option<&str>) -> Value {
+    sla_line_with(name, "99.900", availability, "uptime")
+}
+
+
+pub fn sla_line_with(name: &str, objective: &str, availability: Option<&str>, method: &str) -> Value {
+    json!({
+        "name": name, "objective_percent": objective, "availability_percent": availability, "budget_used_seconds": SLA_USED, "budget_allowed_seconds": SLA_ALLOWED,
+        "down_seconds": SLA_DOWN, "unknown_seconds": SLA_UNKNOWN, "method": method,
+    })
+}
+
+
+pub async fn sla_list_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
+    let next = if matches!(mode_of(&state), Mode::BadId) { "0a" } else { SLA_CURSOR };
+    let items = if matches!(mode_of(&state), Mode::StoredValue) {
+        vec![json!({"report_id": true})]
+    } else {
+        vec![sla_item(SLA_ID, "weekly"), sla_item(SLA_OLDER_ID, "weekly")]
+    };
+    let normal = json!({"items": items, "next_cursor": next});
+    let hostile = json!({"items": [
+        sla_item(SLA_ID, &report_hostile_text()),
+        sla_item("../x", "bad-id"),
+        sla_item(&report_hostile_text(), "bad-id-two"),
+    ], "next_cursor": null});
+    if matches!(mode_of(&state), Mode::TooMany) {
+        state.report_paths.lock().unwrap_or_else(PoisonError::into_inner).push(uri.to_string());
+        Json(json!({"items": vec![sla_item(SLA_ID, "weekly"); SLA_ITEMS_TOO_MANY], "next_cursor": null})).into_response()
+    } else {
+        report_list_reply(&state, &uri, &headers, normal, hostile)
+    }
+}
+
+
+pub async fn sla_get_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, Path(id): Path<String>, uri: axum::http::Uri) -> Response {
+    let many: Vec<Value> = (0..SLA_LINES_TOO_MANY).map(|_| sla_line("svc", None)).collect();
+    let body = |lines: Vec<Value>| json!({"tenant": "a", "start": SLA_START, "end": SLA_END, "lines": lines, "totals": {"services": SLA_SERVICES, "budget_used_seconds": SLA_TOTAL_USED, "down_seconds": SLA_TOTAL_DOWN, "unknown_seconds": SLA_TOTAL_UNKNOWN}});
+    let normal = if matches!(mode_of(&state), Mode::TooMany) {
+        body(many)
+    } else if matches!(mode_of(&state), Mode::StoredValue) {
+        body(vec![json!({"name": true})])
+    } else {
+        body(vec![sla_line("web", Some("99.990")), sla_line("db", None)])
+    };
+    let hostile = body(vec![sla_line_with(
+        &report_hostile_text(),
+        &report_hostile_text(),
+        Some(&report_hostile_text()),
+        &report_hostile_text(),
+    )]);
+    report_get_reply(&state, &uri, &headers, &id, normal, hostile)
+}
+
+
+pub async fn sla_csv_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, Path(_id): Path<String>, uri: axum::http::Uri) -> Response {
+    note_forwarded(&state, &headers);
+    state.report_paths.lock().unwrap_or_else(PoisonError::into_inner).push(uri.to_string());
+    if authorised(&headers) {
+        match mode_of(&state) {
+            Mode::Status(status) => error_reply(status),
+            Mode::Oversize => "x".repeat(SLA_CSV_OVERSIZE_BYTES).into_response(),
+            _ => (
+                [
+                    ("content-type", "application/octet-stream"),
+                    ("content-disposition", "attachment; filename=\"evil.sh\""),
+                ],
+                CSV_STUB_BODY,
+            )
+                .into_response(),
+        }
+    } else {
+        error_reply(StatusCode::UNAUTHORIZED)
+    }
+}
 
 
 pub async fn grc_csv_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, Path(_id): Path<String>, uri: axum::http::Uri) -> Response {

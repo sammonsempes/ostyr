@@ -1,10 +1,10 @@
 use crate::api::{
     encode_asset_id, oncall_action_name, oncall_action_states, parse_dhcp_address, parse_dhcp_mac, risk_kind, valid_asset_id, valid_case_id,
-    valid_dhcp_hostname, valid_id, valid_oncall_text, valid_pack_id, valid_shell_hash, valid_shell_reference, valid_shell_subject, valid_state_asset,
-    valid_state_id, valid_vuln_asset, valid_vuln_field, vuln_score, CERT_FILTERS, EVENTS_WINDOWS, ID_LENGTH, MAX_COMMENT_CHARS,
-    MAX_EVENTS_HOST_BYTES, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_ONCALL_FINGERPRINT_BYTES, MAX_RISK_VALUE, MAX_SHELL_REFERENCE_BYTES,
-    MAX_SHELL_SUBJECT_BYTES, MAX_SOURCE_CHARS, MAX_STATE_ID_CHARS, MIN_SHELL_FRAMES, OBSERVABLE_IOCS, OBSERVABLE_KINDS, OBSERVABLE_PAPS,
-    OBSERVABLE_TLPS, RISK_KINDS, RUN_CHANGED_KEY, SHELL_OPEN_ONLY, STATE_VERDICTS, VERDICT_ALL, VULN_CVSS_MAX, VULN_EPSS_MAX,
+    valid_dhcp_hostname, valid_id, valid_oncall_text, valid_pack_id, valid_shell_hash, valid_shell_reference, valid_shell_subject,
+    valid_sla_report_id, valid_state_asset, valid_state_id, valid_vuln_asset, valid_vuln_field, vuln_score, CERT_FILTERS, EVENTS_WINDOWS, ID_LENGTH,
+    MAX_COMMENT_CHARS, MAX_EVENTS_HOST_BYTES, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_ONCALL_FINGERPRINT_BYTES, MAX_RISK_VALUE,
+    MAX_SHELL_REFERENCE_BYTES, MAX_SHELL_SUBJECT_BYTES, MAX_SOURCE_CHARS, MAX_STATE_ID_CHARS, MIN_SHELL_FRAMES, OBSERVABLE_IOCS, OBSERVABLE_KINDS,
+    OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS, RUN_CHANGED_KEY, SHELL_OPEN_ONLY, STATE_VERDICTS, VERDICT_ALL, VULN_CVSS_MAX, VULN_EPSS_MAX,
 };
 use crate::model::{
     Alert, AlertDetailView, AlertPage, AssetDetailView, AssetPageView, AssetSummaryView, AttackListView, AttackReportItem, AttackReportView,
@@ -12,7 +12,8 @@ use crate::model::{
     EventsPageView, EventsQuery, FindingView, FindingsView, GrcListView, GrcReportItem, GrcReportView, GroupListView, GroupView, Language, LeaseView,
     LinksPanel, LookupView, ObservableView, ObservablesPanel, OncallAction, OncallAlertView, OncallListView, PostureFindingView, PostureRunView,
     PostureView, RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView,
-    StateAssetView, StateListView, StateView, TriageView, VulnAssetView, VulnListView, VulnView,
+    SlaLineView, SlaListView, SlaReportItem, SlaReportView, StateAssetView, StateListView, StateView, TriageView, VulnAssetView, VulnListView,
+    VulnView,
 };
 use crate::strings::{
     action_key, allowed_actions, case_severity_class, case_severity_key, dhcp_action_key, language_tag, posture_severity_key, posture_status_key,
@@ -204,6 +205,7 @@ pub fn layout_with(language: Language, title_key: &str, csrf: Option<&str>, swit
                         (go("/posture", text(language, "nav_posture")))
                         (go("/oncall", text(language, "nav_oncall")))
                         (go("/grc", text(language, "nav_grc")))
+                        (go("/sla", text(language, "nav_sla")))
                         (go("/backups", text(language, "nav_backups")))
                         (go("/attack-paths", text(language, "nav_attack_paths")))
                         (go("/remote-shell", text(language, "nav_shell")))
@@ -2853,6 +2855,123 @@ pub fn grc_report_page(language: Language, csrf: &str, report: &GrcReportView) -
             }
             (go(&format!("/grc/{}/csv", report.id), text(language, "report_csv")))
             (go("/grc", text(language, "report_back_grc")))
+        },
+    )
+}
+
+
+pub const SLA_COLUMNS: u32 = 6;
+
+
+/// One row of the SLA list: an id outside the module's grammar is the fixed unreadable row, the definition goes through `clip_identity`.
+pub fn sla_row(language: Language, item: &SlaReportItem) -> Markup {
+    if valid_sla_report_id(&item.report_id) {
+        html! {
+            tr {
+                td { (go(&format!("/sla/{}", item.report_id), &item.report_id)) }
+                td { (clip_identity(language, &item.definition_id, MAX_FIELD_CHARS)) }
+                td { (format_time(language, item.period_start)) }
+                td { (format_time(language, item.period_end)) }
+                td { (item.bytes) }
+                td { (format_time(language, item.stored_at)) }
+            }
+        }
+    } else {
+        html! { tr { td colspan=(SLA_COLUMNS) { (text(language, "report_unreadable")) } } }
+    }
+}
+
+
+pub fn sla_page(language: Language, csrf: &str, list: &SlaListView) -> Markup {
+    layout(
+        language,
+        "title_sla",
+        Some(csrf),
+        html! {
+            h1 { (text(language, "title_sla")) }
+            @if list.items.is_empty() {
+                div { (text(language, "report_empty")) }
+            } @else {
+                table {
+                    thead {
+                        tr {
+                            th { (text(language, "col_report_id")) }
+                            th { (text(language, "col_definition")) }
+                            th { (text(language, "col_period_start")) }
+                            th { (text(language, "col_period_end")) }
+                            th { (text(language, "col_report_bytes")) }
+                            th { (text(language, "col_stored_at")) }
+                        }
+                    }
+                    tbody {
+                        @for item in &list.items { (sla_row(language, item)) }
+                    }
+                }
+            }
+            @if let Some(cursor) = &list.next_cursor {
+                form method="get" action="/sla" class="go" {
+                    input type="hidden" name="cursor" value=(cursor);
+                    button type="submit" { (text(language, "sla_next")) }
+                }
+            }
+        },
+    )
+}
+
+
+/// One service line: every text goes through `clip_identity`, an absent availability is `-`.
+pub fn sla_line_row(language: Language, line: &SlaLineView) -> Markup {
+    html! {
+        tr {
+            td { (clip_identity(language, &line.name, MAX_FIELD_CHARS)) }
+            td { (clip_identity(language, &line.objective_percent, MAX_FIELD_CHARS)) }
+            td { (clip_identity(language, line.availability_percent.as_deref().unwrap_or("-"), MAX_FIELD_CHARS)) }
+            td { (line.budget_used_seconds) }
+            td { (line.budget_allowed_seconds) }
+            td { (line.down_seconds) }
+            td { (line.unknown_seconds) }
+            td { (clip_identity(language, &line.method, MAX_FIELD_CHARS)) }
+        }
+    }
+}
+
+
+pub fn sla_report_page(language: Language, csrf: &str, report: &SlaReportView) -> Markup {
+    layout(
+        language,
+        "title_sla_report",
+        Some(csrf),
+        html! {
+            h1 { (text(language, "title_sla_report")) " " (report.id) }
+            table {
+                tbody {
+                    (fact_row(language, "col_period_start", &format_time(language, report.start)))
+                    (fact_row(language, "col_period_end", &format_time(language, report.end)))
+                    (fact_row(language, "sla_services", &report.totals.services.to_string()))
+                    (fact_row(language, "col_budget_used", &report.totals.budget_used_seconds.to_string()))
+                    (fact_row(language, "col_down", &report.totals.down_seconds.to_string()))
+                    (fact_row(language, "col_unknown", &report.totals.unknown_seconds.to_string()))
+                }
+            }
+            table {
+                thead {
+                    tr {
+                        th { (text(language, "col_name")) }
+                        th { (text(language, "col_objective")) }
+                        th { (text(language, "col_availability")) }
+                        th { (text(language, "col_budget_used")) }
+                        th { (text(language, "col_budget_allowed")) }
+                        th { (text(language, "col_down")) }
+                        th { (text(language, "col_unknown")) }
+                        th { (text(language, "col_method")) }
+                    }
+                }
+                tbody {
+                    @for line in &report.lines { (sla_line_row(language, line)) }
+                }
+            }
+            (go(&format!("/sla/{}/csv", report.id), text(language, "report_csv")))
+            (go("/sla", text(language, "report_back_sla")))
         },
     )
 }
