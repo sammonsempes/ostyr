@@ -18,9 +18,16 @@ sudo apt-get install -y docker.io docker-compose-v2 curl build-essential protobu
   proxy = "http://<proxy>:3128"
   ```
 
+- Behind a proxy, the image builds (`apt` inside the `zitadel-init` image) need root's `~/.docker/config.json` to carry it too, with the compose service names in `noProxy` (Docker injects these variables into every container, and the services reach each other by name):
+
+  ```json
+  {"proxies":{"default":{"httpProxy":"http://<proxy>:3128","httpsProxy":"http://<proxy>:3128","noProxy":"localhost,127.0.0.1,postgres,platform,web,playbooks,nats,natsinit,gateway,relay,clickhouse,chschema,siem,metrics,metricalerts,detection,certs,passkeyenrol,zitadelschema,zitadelsetup,zitadel,zitadelinit,zitadeladmin"}}}
+  ```
+
+  Without it `install.sh` stops at `install: step build failed` on that `apt-get`; after writing the file, rerun it.
 - The checkout must be owned by root and not group- or other-writable, along its whole path (`init.sh` refuses it otherwise): `sudo git clone <repository> /srv/ostyr`, or `sudo chmod -R go-w /srv/ostyr` on a copy.
 
-Build host (any machine with Rust and the eBPF toolchain, the server works): builds the agent stage, copied to each endpoint. Endpoint: Ubuntu 24.04 or another systemd Linux with eBPF, root, no other software. No Tetragon.
+Build host (any machine with Rust and the eBPF toolchain): builds the agent stage, copied to each endpoint. `deploy/agent-linux/build.sh` refuses any cargo config file by name, so it cannot run as root on a server whose `~/.cargo/config.toml` carries the proxy above: build the stage on a machine without that file (or build it before writing the file, on a network that reaches crates.io directly). Endpoint: Ubuntu 24.04 or another systemd Linux with eBPF, root, no other software. No Tetragon.
 
 ## 1. Install the server
 
@@ -125,7 +132,7 @@ The V0 detection rule `whoami-run-seen` (`deploy/compose/config/detection-rules.
 Sign in at `https://<server-name>:9443/login` with the administrator's passkey; the page sends you to `/alerts`. Then open:
 
 - `/alerts`: a row `High  Whoami run seen` within a minute (the Host column reads `(none)`: agent events carry no host name yet).
-- `/events`: the process events of the endpoint (dataset `ostyr.exec`, a `whoami` row among them).
+- `/events`: the process events of the endpoint (dataset `ostyr.exec`, a `whoami` row among them). The page lists the newest rows first and every login to the endpoint adds a dozen `ostyr.exec` rows (`bash`, `cat`, `curl`), so the `whoami` row may sit behind the `Older events` button.
 - `/assets`: a row `name:agent:pc01` (kind `server`, `in_service`) for the enrolled agent, written within the hour of its first metrics.
 
 The rule `tmp-process-seen` (a process run from `/tmp`) does not fire on agent events yet: they carry no executable path.
