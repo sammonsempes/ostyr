@@ -1,11 +1,12 @@
 //! The operator commands `issue` and `revoke`: one enrolment link on stdout, logs on stderr, every action audited in the CLI's own log.
 
 use crate::ceremony::canonical_origin;
+use crate::decoy::{generate_point, run_decoy, DECOY_COMMAND};
 use crate::error::{CliError, EnrolError, ZitadelFault};
 use crate::serve::real_http;
 use crate::settings::{load_enrol_settings, zitadel_origin, EnrolSettings, ACTOR};
 use crate::store::{check_user, issue_with, revoke_user};
-use crate::types::{AppendFn, FillFn, HttpBuilder, OpenFn};
+use crate::types::{AppendFn, FillFn, HttpBuilder, OpenFn, PublicKeyFn};
 use crate::zitadel::{get_user_id, ZitadelTarget};
 use core_api::config::SETTING_AUDIT_LOG;
 use core_api::types::TokenFn;
@@ -100,6 +101,7 @@ pub const UNDEFINED_TABLE: &str = "42P01";
 pub enum CommandKind {
     Issue,
     Revoke,
+    Decoy,
 }
 
 
@@ -122,6 +124,7 @@ pub struct Deps {
     pub open: OpenFn,
     pub clock: fn() -> OffsetDateTime,
     pub fill: FillFn,
+    pub generate_key: PublicKeyFn,
     pub lock_attempts: u32,
     pub lock_pause: Duration,
 }
@@ -133,6 +136,7 @@ pub const PRODUCTION: Deps = Deps {
     open: open_audit_file,
     clock: OffsetDateTime::now_utc,
     fill: getrandom::fill,
+    generate_key: generate_point,
     lock_attempts: LOCK_ATTEMPTS,
     lock_pause: Duration::from_millis(LOCK_PAUSE_MILLIS),
 };
@@ -149,7 +153,9 @@ pub struct Prepared {
 
 /// True when the first argument is a command of this module; any other first argument is the service.
 pub fn is_command(arguments: &[String]) -> bool {
-    arguments.first().is_some_and(|first| first == ISSUE_COMMAND || first == REVOKE_COMMAND)
+    arguments
+        .first()
+        .is_some_and(|first| first == ISSUE_COMMAND || first == REVOKE_COMMAND || first == DECOY_COMMAND)
 }
 
 
@@ -173,33 +179,40 @@ pub fn kind_of(command: &str) -> Result<CommandKind, CliError> {
     match command {
         ISSUE_COMMAND => Ok(CommandKind::Issue),
         REVOKE_COMMAND => Ok(CommandKind::Revoke),
+        DECOY_COMMAND => Ok(CommandKind::Decoy),
         _ => Err(CliError::Usage),
     }
 }
 
 
-/// `issue|revoke <module> <enrol> <tenant> <user-id>`, and for `issue` alone `--ttl-minutes N` as the last two arguments.
+/// `issue|revoke <module> <enrol> <tenant> <user-id>`, and for `issue` alone `--ttl-minutes N` as the last two arguments; `decoy <module> <enrol> <tenant>` takes no user id.
 pub fn parse_arguments(arguments: &[String]) -> Result<Request, CliError> {
     let (command, rest) = arguments.split_first().ok_or(CliError::Usage)?;
     let kind = kind_of(command)?;
     let (module, enrol, tenant, user, minutes) = match (kind, rest) {
-        (_, [first, second, third, fourth]) => Ok((first, second, third, fourth, None)),
-        (CommandKind::Issue, [first, second, third, fourth, flag, text]) if flag == TTL_FLAG => Ok((first, second, third, fourth, Some(text))),
+        (CommandKind::Decoy, [first, second, third]) => Ok((first, second, third, None, None)),
+        (CommandKind::Issue | CommandKind::Revoke, [first, second, third, fourth]) => Ok((first, second, third, Some(fourth), None)),
+        (CommandKind::Issue, [first, second, third, fourth, flag, text]) if flag == TTL_FLAG => Ok((first, second, third, Some(fourth), Some(text))),
         _ => Err(CliError::Usage),
     }?;
     ensure(
-        ![module, enrol, tenant, user].iter().any(|argument| argument.starts_with('-')),
+        ![Some(module), Some(enrol), Some(tenant), user]
+            .iter()
+            .flatten()
+            .any(|argument| argument.starts_with('-')),
         CliError::Argument,
     )?;
     ensure(tenant_scope(tenant).is_ok() && !tenant.contains('.'), CliError::InvalidTenant)?;
-    check_user(user).map_err(|_refused| CliError::InvalidUser)?;
+    let user_id = user.map_or(Ok(String::new()), |text| {
+        check_user(text).map(|()| text.clone()).map_err(|_refused| CliError::InvalidUser)
+    })?;
     let ttl_minutes = minutes.map_or(Ok(DEFAULT_TTL_MINUTES), |text| parse_ttl(text))?;
     Ok(Request {
         kind,
         module: PathBuf::from(module),
         enrol: PathBuf::from(enrol),
         tenant: tenant.clone(),
-        user_id: user.clone(),
+        user_id,
         ttl_minutes,
     })
 }
@@ -257,6 +270,18 @@ pub fn fault_refusal(fault: ZitadelFault) -> CliError {
 
 /// The enrolment token reads the user: in the tenant's organisation, human and active.
 pub fn check_user_usable(prepared: &Prepared, request: &Request, build_http: HttpBuilder) -> Result<(), CliError> {
+    with_target(prepared, build_http, |target| {
+        get_user_id(target, &request.user_id).map_err(fault_refusal)
+    })
+}
+
+
+/// Builds the Zitadel transport, origin and token reader of the tenant, then runs `work` against them.
+pub fn with_target<Output>(
+    prepared: &Prepared,
+    build_http: HttpBuilder,
+    work: impl FnOnce(&ZitadelTarget) -> Result<Output, CliError>,
+) -> Result<Output, CliError> {
     let http = build_http(&prepared.settings)?;
     let origin = zitadel_origin(&prepared.settings)?;
     let token_file = prepared.settings.credential_token_file.clone();
@@ -267,7 +292,7 @@ pub fn check_user_usable(prepared: &Prepared, request: &Request, build_http: Htt
         http: &http,
         token: &token,
     };
-    get_user_id(&target, &request.user_id).map_err(fault_refusal)
+    work(&target)
 }
 
 
@@ -465,6 +490,7 @@ pub async fn run_request(request: &Request, deps: &Deps, out: &mut dyn Write) ->
     match request.kind {
         CommandKind::Issue => run_issue(request, &prepared, deps, out).await,
         CommandKind::Revoke => run_revoke(request, &prepared, deps).await,
+        CommandKind::Decoy => run_decoy(request, &prepared, deps),
     }
 }
 

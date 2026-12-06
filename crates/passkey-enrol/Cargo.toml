@@ -15,6 +15,7 @@ core-pg = { path = "../core-pg" }
 data-encoding = "2.11.1"
 getrandom = "0.4.3"
 openidconnect = { version = "4.1.0", default-features = false }
+ring = "0.17"
 secrecy = "0.10.3"
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"

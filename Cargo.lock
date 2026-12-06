@@ -4931,6 +4931,7 @@ dependencies = [
  "openidconnect",
  "pg-fake",
  "rcgen",
+ "ring",
  "secrecy",
  "serde",
  "serde_bytes",
