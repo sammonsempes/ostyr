@@ -4,6 +4,7 @@ mod common;
 use alerts::types::RowFuture;
 use common::types::TestResult;
 use core_audit::log::open_file_log;
+use core_config::heartbeat::HeartbeatState;
 use core_config::reload::{current_config, reload, ReloadOutcome};
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
@@ -12,8 +13,8 @@ use metric_alerts::query::MetricQuery;
 use metric_alerts::round::RoundStates;
 use metric_alerts::serve::{boxed_reload_audit, exit_code, seconds_since_epoch, ServeError};
 use metric_alerts::service::{
-    load_settings, next_now, open_rules, open_service_settings_from, run_pass, serve, tenant_round, tenants_of, Live, PassReport, ServeEnd,
-    ServiceSettings, MAX_TENANTS,
+    load_settings, next_now, open_rules, open_service_settings_from, run_pass, serve, tenant_round, tenants_of, Heartbeat, Live, PassReport,
+    ServeEnd, ServiceSettings, MAX_TENANTS,
 };
 use metric_alerts::types::{FetchResult, InterruptWait, PassFuture, TenantStates, Timestamp};
 use serde_json::Value;
@@ -105,6 +106,14 @@ fn settings_text(round_seconds: u64, max_tenants: usize, tenants: &str, audit_pa
 }
 
 
+fn no_heartbeat() -> Heartbeat {
+    Heartbeat {
+        path: None,
+        state: HeartbeatState::default(),
+    }
+}
+
+
 fn settings_of(tenants: &[&str]) -> ServiceSettings {
     ServiceSettings {
         fetch_settings: absolute("/f.yaml").into(),
@@ -114,6 +123,7 @@ fn settings_of(tenants: &[&str]) -> ServiceSettings {
         round_seconds: ROUND_SECONDS,
         max_tenants: MAX_TENANTS,
         audit_file: absolute("/a.log").into(),
+        heartbeat_file: None,
     }
 }
 
@@ -553,7 +563,7 @@ async fn a_clock_step_backwards_runs_nothing_that_round_and_each_round_pauses() 
     };
     let live = || live_of(&["a"], vec![threshold_rule()]);
     let mut interrupt: InterruptWait = Box::pin(pending());
-    let end = serve(FOUR_ROUNDS, &live, &now, &mut pass, &wait, &mut interrupt).await?;
+    let end = serve(FOUR_ROUNDS, &live, &now, &mut pass, &wait, &mut interrupt, &mut no_heartbeat()).await?;
     assert_eq!(
         end,
         ServeEnd {

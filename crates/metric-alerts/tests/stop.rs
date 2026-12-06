@@ -2,8 +2,9 @@ mod common;
 
 
 use common::types::TestResult;
+use core_config::heartbeat::HeartbeatState;
 use metric_alerts::model::RuleFile;
-use metric_alerts::service::{serve, Live, PassReport, ServeEnd, ServiceSettings};
+use metric_alerts::service::{serve, Heartbeat, Live, PassReport, ServeEnd, ServiceSettings};
 use metric_alerts::signals::Reloaders;
 use metric_alerts::types::{InterruptWait, PassFuture};
 use std::cell::Cell;
@@ -44,11 +45,20 @@ fn live() -> Live {
         round_seconds: ROUND_SECONDS,
         max_tenants: MAX_TENANTS,
         audit_file: PathBuf::from("/a.log"),
+        heartbeat_file: None,
     };
     Live {
         settings: Arc::new(settings),
         rules: Arc::new(RuleFile { rules: Vec::new() }),
         stop: Arc::new(AtomicBool::new(false)),
+    }
+}
+
+
+fn no_heartbeat() -> Heartbeat {
+    Heartbeat {
+        path: None,
+        state: HeartbeatState::default(),
     }
 }
 
@@ -89,7 +99,8 @@ async fn an_interrupt_during_a_pass_lets_the_pass_finish_and_ends_the_service_af
         })
     };
     let now = || NOW;
-    let serving = serve(ONE_ROUND + 1, &live, &now, &mut pass, &wait_forever, &mut interrupt);
+    let mut no_beat = no_heartbeat();
+    let serving = serve(ONE_ROUND + 1, &live, &now, &mut pass, &wait_forever, &mut interrupt, &mut no_beat);
     let driver = async {
         entered.await?;
         interrupt_sender.send(()).map_err(|()| "interrupt receiver gone")?;
@@ -125,7 +136,7 @@ async fn an_interrupt_before_the_first_round_runs_no_pass() -> TestResult {
         Box::pin(ready(PassReport::default()))
     };
     let now = || NOW;
-    let end = serve(u64::MAX, &live, &now, &mut pass, &wait_forever, &mut interrupt).await?;
+    let end = serve(u64::MAX, &live, &now, &mut pass, &wait_forever, &mut interrupt, &mut no_heartbeat()).await?;
     assert_eq!(passes.load(Ordering::SeqCst), 0);
     assert_eq!(
         end,
@@ -155,7 +166,7 @@ async fn an_interrupt_during_the_pause_ends_the_service_after_that_round() -> Te
         waits.set(waits.get() + 1);
         wait_forever(duration)
     };
-    let end = serve(u64::MAX, &live, &now, &mut pass, &wait, &mut interrupt).await?;
+    let end = serve(u64::MAX, &live, &now, &mut pass, &wait, &mut interrupt, &mut no_heartbeat()).await?;
     assert_eq!(end.rounds, ONE_ROUND);
     assert!(end.interrupted);
     assert_eq!(waits.get(), 1);
@@ -172,7 +183,7 @@ async fn an_interrupt_source_that_fails_during_the_pause_is_an_error() -> TestRe
         Box::pin(ready(PassReport::default()))
     };
     let now = || NOW;
-    let error = serve(u64::MAX, &live, &now, &mut pass, &wait_forever, &mut interrupt)
+    let error = serve(u64::MAX, &live, &now, &mut pass, &wait_forever, &mut interrupt, &mut no_heartbeat())
         .await
         .err()
         .ok_or("expected the failed interrupt source")?;
