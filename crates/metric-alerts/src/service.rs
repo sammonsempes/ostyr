@@ -12,6 +12,7 @@ use alerts::error::StoreError;
 use alerts::types::Executor;
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
+use core_config::heartbeat::{beat, check_heartbeat_path, HeartbeatState, HEARTBEAT_PERIOD_SECONDS};
 use core_config::load::load_file;
 use core_config::reload::{open_engine, ReloadContext, ReloadEngine};
 use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
@@ -23,7 +24,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -40,6 +41,12 @@ pub const MAX_TENANTS: usize = 100;
 pub const MAX_ROUNDS: u64 = 10_000_000;
 
 
+pub const HEARTBEAT_PERIOD: Duration = Duration::from_secs(HEARTBEAT_PERIOD_SECONDS);
+
+
+pub const MAX_WAIT_STEPS: u64 = MAX_ROUND_SECONDS.div_ceil(HEARTBEAT_PERIOD_SECONDS);
+
+
 pub const MODULE: &str = "metric-alerts";
 
 
@@ -49,7 +56,7 @@ pub const SETTINGS_REQUEST: &str = "settings";
 pub const RULES_REQUEST: &str = "rules";
 
 
-/// Start-only: `rules_file`, `pg_settings` and `audit_file`. Live: `fetch_settings`, `tenants`, `round_seconds` and `max_tenants`.
+/// Start-only: `rules_file`, `pg_settings`, `audit_file` and the optional `heartbeat_file`. Live: `fetch_settings`, `tenants`, `round_seconds` and `max_tenants`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
@@ -60,6 +67,7 @@ pub struct ServiceSettings {
     pub round_seconds: u64,
     pub max_tenants: usize,
     pub audit_file: PathBuf,
+    pub heartbeat_file: Option<PathBuf>,
 }
 
 
@@ -140,6 +148,14 @@ pub fn validate_settings(settings: &ServiceSettings) -> Result<(), ConfigError> 
 }
 
 
+/// The heartbeat path is checked against the settings file, the PostgreSQL settings file and the audit file.
+pub fn validate_heartbeat(settings: &ServiceSettings, file: &Path) -> Result<(), ConfigError> {
+    settings.heartbeat_file.iter().try_for_each(|path| {
+        check_heartbeat_path(path, file, &[&settings.pg_settings, &settings.audit_file]).map_err(|reason| setting_error("heartbeat_file", reason))
+    })
+}
+
+
 /// Everything except the four live values must equal the start-up snapshot.
 pub fn start_only_changed(baseline: &ServiceSettings, current: &ServiceSettings) -> bool {
     let same_live = ServiceSettings {
@@ -156,6 +172,7 @@ pub fn start_only_changed(baseline: &ServiceSettings, current: &ServiceSettings)
 pub fn load_settings(file: &Path) -> Result<ServiceSettings, ConfigError> {
     let settings: ServiceSettings = load_file(file)?;
     validate_settings(&settings)?;
+    validate_heartbeat(&settings, file)?;
     Ok(settings)
 }
 
@@ -169,6 +186,7 @@ pub fn settings_state(settings: &ServiceSettings) -> ConfigState {
         ("round_seconds", settings.round_seconds.to_string()),
         ("max_tenants", settings.max_tenants.to_string()),
         ("audit_file", settings.audit_file.display().to_string()),
+        ("heartbeat_file", format!("{:?}", settings.heartbeat_file)),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
@@ -182,7 +200,7 @@ pub fn settings_loader(file: PathBuf, baseline: ServiceSettings) -> Box<LoaderFn
         if start_only_changed(&baseline, &current) {
             Err(setting_error(
                 "start-only",
-                "rules_file, pg_settings and audit_file are read at start only, restart the service to change them",
+                "rules_file, pg_settings, audit_file and heartbeat_file are read at start only, restart the service to change them",
             ))
         } else {
             Ok(current)
@@ -391,6 +409,45 @@ pub async fn run_pass(exec: Executor<'_, '_>, fetch: FetchFn<'_>, live: &Live, n
 }
 
 
+/// The heartbeat file of the service and the state of its touches; no path means no heartbeat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heartbeat {
+    pub path: Option<PathBuf>,
+    pub state: HeartbeatState,
+}
+
+
+/// One touch of the heartbeat file, if one is configured; a failure is logged on change and never stops the service.
+pub fn touch_heartbeat(heartbeat: &mut Heartbeat) {
+    if let Some(path) = &heartbeat.path {
+        heartbeat.state = beat(path, SystemTime::now(), heartbeat.state);
+    }
+}
+
+
+/// Waits the pause in steps of at most `HEARTBEAT_PERIOD`, touching after each step; the answer is whether the interrupt ended it.
+pub async fn wait_beating(wait: &WaitFn<'_>, pause: Duration, interrupt: &mut InterruptWait, heartbeat: &mut Heartbeat) -> io::Result<bool> {
+    let mut elapsed = Duration::ZERO;
+    let mut stopped = false;
+    for _step in 0..MAX_WAIT_STEPS {
+        if !stopped && elapsed < pause {
+            let step = (pause - elapsed).min(HEARTBEAT_PERIOD);
+            let waited = tokio::select! {
+                biased;
+                waited = &mut *interrupt => Some(waited),
+                () = wait(step) => None,
+            };
+            stopped = waited.transpose()?.is_some();
+            elapsed += step;
+            if !stopped {
+                touch_heartbeat(heartbeat);
+            }
+        }
+    }
+    Ok(stopped)
+}
+
+
 /// Looks at the interrupt without waiting: an interrupt that came during a pass or the start is seen here, between passes.
 pub async fn interrupt_asked(interrupt: &mut InterruptWait) -> io::Result<bool> {
     let asked = tokio::select! {
@@ -402,7 +459,7 @@ pub async fn interrupt_asked(interrupt: &mut InterruptWait) -> io::Result<bool> 
 }
 
 
-/// Runs at most `max_rounds` rounds, one clock reading each, pausing between them. The interrupt is raced only against the pause and looked at between passes: a pass in flight, a store statement included, always finishes.
+/// Runs at most `max_rounds` rounds, one clock reading each, pausing between them. The interrupt is raced only against the pause and looked at between passes: a pass in flight, a store statement included, always finishes; each finished pass touches the heartbeat and so does each step of at most `HEARTBEAT_PERIOD` of the pause.
 pub async fn serve(
     max_rounds: u64,
     live: &LiveFn<'_>,
@@ -410,6 +467,7 @@ pub async fn serve(
     pass: &mut PassFn<'_>,
     wait: &WaitFn<'_>,
     interrupt: &mut InterruptWait,
+    heartbeat: &mut Heartbeat,
 ) -> io::Result<ServeEnd> {
     let mut rounds = 0;
     let mut clock_skips = 0;
@@ -424,6 +482,7 @@ pub async fn serve(
             match next_now(previous, reading) {
                 Some(at) => {
                     pass(snapshot, at).await;
+                    touch_heartbeat(heartbeat);
                     previous = Some(at);
                 }
                 None => {
@@ -432,11 +491,7 @@ pub async fn serve(
                 }
             }
             rounds += 1;
-            interrupted = tokio::select! {
-                biased;
-                waited = &mut *interrupt => waited.map(|()| true),
-                () = wait(pause) => Ok(false),
-            }?;
+            interrupted = wait_beating(wait, pause, interrupt, heartbeat).await?;
         }
     }
     Ok(ServeEnd {
