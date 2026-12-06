@@ -465,6 +465,33 @@ fn cursors_round_trip_and_a_longest_id_fits() -> TestResult {
 }
 
 
+const PADDING_ZEROS: usize = 700;
+
+
+const SHORT_ZEROS: usize = 10;
+
+
+#[test]
+fn a_cursor_over_the_cap_is_refused_by_both_decoders() -> TestResult {
+    let valid = encode_cursor(&CaseCursor {
+        created_at: BASE_TIME,
+        id: "a".repeat(MAX_ID_CHARS),
+    });
+    assert!(decode_cursor(&valid).is_ok());
+    let padded = BASE64URL_NOPAD.encode(format!("{}5.abc", "0".repeat(PADDING_ZEROS)).as_bytes());
+    assert!(padded.len() > MAX_CURSOR_CHARS);
+    assert!(matches!(decode_cursor(&padded), Err(CaseStoreError::BadCursor)));
+    let short = BASE64URL_NOPAD.encode(format!("{}5.abc", "0".repeat(SHORT_ZEROS)).as_bytes());
+    assert!(short.len() <= MAX_CURSOR_CHARS);
+    assert_eq!(decode_cursor(&short)?.id, "abc");
+    assert!(matches!(
+        cases::links_api::decode_link_cursor(&BASE64URL_NOPAD.encode("a".repeat(MAX_CURSOR_CHARS).as_bytes())),
+        Err(CaseStoreError::BadCursor)
+    ));
+    Ok(())
+}
+
+
 #[test]
 fn store_failures_map_to_stable_errors_and_an_empty_page_has_no_cursor() -> TestResult {
     assert_eq!(store_failure(&CaseStoreError::BadCursor), ApiError::BadRequest);

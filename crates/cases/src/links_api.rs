@@ -11,7 +11,7 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use core_api::failure::reply;
 use core_api::model::{ApiError, ApiIdentity, Authenticated, ErrorBody};
-use data_encoding::BASE64URL_NOPAD;
+use core_api::paging;
 use std::sync::Arc;
 
 
@@ -31,18 +31,13 @@ pub const LINK_BODY_LIMIT: usize = 1_024;
 
 
 pub fn encode_link_cursor(alert_id: &str) -> String {
-    BASE64URL_NOPAD.encode(alert_id.as_bytes())
+    paging::encode_cursor_text(alert_id)
 }
 
 
 /// Base64url of a 64-character lowercase hexadecimal alert id, checked before any store call.
 pub fn decode_link_cursor(text: &str) -> Result<String, CaseStoreError> {
-    let bytes = (text.len() <= MAX_CURSOR_CHARS)
-        .then(|| BASE64URL_NOPAD.decode(text.as_bytes()).ok())
-        .flatten()
-        .ok_or(CaseStoreError::BadCursor)?;
-    String::from_utf8(bytes)
-        .ok()
+    paging::decode_cursor_text(text, MAX_CURSOR_CHARS)
         .filter(|alert_id| is_alert_id(alert_id))
         .ok_or(CaseStoreError::BadCursor)
 }
