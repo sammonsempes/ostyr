@@ -14,6 +14,7 @@ use crate::metrics::{metrics_file_of, open_metrics};
 use crate::metrics_otlp::{append_record, metrics_otlp_files_of, open_metrics_otlp};
 use crate::model::Module;
 use crate::permits::{module_semaphores, start_permits};
+use crate::software::{open_software, software_files_of};
 use crate::traces::{open_traces, require_tls, senders_startup, traces_files_of};
 use crate::types::InterruptWait;
 use alerts::backend::{lease, LOG_IGNORED_CRATE};
@@ -102,6 +103,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let commands_files = commands_files_of(&loaded.settings, &modules)?;
     let events_file = events_file_of(&loaded.settings, &modules)?;
     let metrics_file = metrics_file_of(&loaded.settings, &modules)?;
+    let software_files = software_files_of(&loaded.settings, &modules)?;
     let page = page_file_of(&loaded.settings, &modules)?
         .map(|file| load_page_services(&file))
         .transpose()?
@@ -200,6 +202,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         (Some(runtime), Some(file)) => Some(keep_live(&runtime.settings, file)?),
         _ => None,
     };
+    let software = software_files.map(|files| open_software(files, &tenant));
     let commands = commands_files
         .as_ref()
         .map(|files| open_commands(files, Path::new(module_file), &tenant, &loaded.name, &listener))
@@ -233,6 +236,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             events: events.as_ref(),
             metrics_otlp: metrics_otlp.as_ref(),
             metrics: metrics.as_ref(),
+            software: software.as_ref(),
             silences: silence_engine.as_ref(),
             clock: None,
         },
@@ -264,6 +268,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             silence_engine.is_some(),
             events.is_some(),
             metrics.is_some(),
+            software.is_some(),
         ),
         listener,
         Some(log),

@@ -1,6 +1,9 @@
 use crate::model::Module;
 use core_api::types::ModuleParts;
 use core_pg::migrate::Migration;
+use software_catalog::api_model::PlanView;
+use software_catalog::read::SoftwareFiles;
+use software_catalog::read_error::ReadError;
 use status_page::error::StatusPageError;
 use status_page::model::PageConfig;
 use std::future::Future;
@@ -15,6 +18,10 @@ pub type MigrationPlan = Vec<(&'static str, &'static [Migration])>;
 
 
 pub type Parts = ModuleParts;
+
+
+/// The read of one software plan, injectable so a test can use small limits.
+pub type ReadFn = fn(&SoftwareFiles, &str) -> Result<PlanView, ReadError>;
 
 
 /// One connection semaphore per selected module.

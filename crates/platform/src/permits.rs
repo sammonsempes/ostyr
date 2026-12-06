@@ -49,7 +49,7 @@ pub fn module_cap(module: Module) -> usize {
         | Module::Playbooks
         | Module::Backups => SMALL_CAP,
         Module::Traces | Module::MetricsOtlp => NO_PG_CAP,
-        Module::Commands | Module::Events | Module::Metrics => SMALL_CAP,
+        Module::Commands | Module::Events | Module::Metrics | Module::Software => SMALL_CAP,
     }
 }
 
@@ -57,7 +57,7 @@ pub fn module_cap(module: Module) -> usize {
 /// The PostgreSQL connections a module can hold, split from its semaphore size: traces holds none.
 pub fn pg_cap(module: Module) -> usize {
     match module {
-        Module::Traces | Module::Events | Module::MetricsOtlp | Module::Metrics => NO_PG_CAP,
+        Module::Traces | Module::Events | Module::MetricsOtlp | Module::Metrics | Module::Software => NO_PG_CAP,
         other => module_cap(other),
     }
 }
@@ -93,6 +93,7 @@ pub fn module_name(module: Module) -> &'static str {
         Module::Events => "events",
         Module::MetricsOtlp => "metrics_otlp",
         Module::Metrics => "metrics",
+        Module::Software => "software",
     }
 }
 
@@ -174,6 +175,11 @@ pub async fn count_refusals(State(counter): State<RefusalCounter>, request: Requ
 }
 
 
+/// The software module has no connection pool: its 429 is not a connection cap and is never counted or logged as one.
 pub fn counted<RouterState: Clone + Send + Sync + 'static>(router: Router<RouterState>, module: Module) -> Router<RouterState> {
-    router.layer(from_fn_with_state(refusal_counter(module), count_refusals))
+    if module == Module::Software {
+        router
+    } else {
+        router.layer(from_fn_with_state(refusal_counter(module), count_refusals))
+    }
 }

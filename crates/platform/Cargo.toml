@@ -31,6 +31,7 @@ remote-shell = { version = "0.0.0", path = "../remote-shell" }
 response-playbooks = { version = "0.0.0", path = "../response-playbooks" }
 risk-score = { version = "0.0.0", path = "../risk-score" }
 siem-schema = { version = "0.0.0", path = "../siem-schema" }
+software-catalog = { version = "0.0.0", path = "../software-catalog" }
 status-page = { version = "0.0.0", path = "../status-page" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -312,9 +312,9 @@ fn the_settings_key_is_required_only_with_events_and_is_start_only() -> TestResu
     assert!(PlatformError::MissingEventsSettings.to_string().contains(SETTING_EVENTS_SETTINGS));
     settings.insert(SETTING_EVENTS_SETTINGS.to_owned(), "/etc/e.yaml".to_owned());
     assert_eq!(events_file_of(&settings, &[Module::Events])?, Some(PathBuf::from("/etc/e.yaml")));
-    assert!(start_only_keys(false, false, false, false, false, false).contains(&SETTING_EVENTS_SETTINGS));
-    assert!(start_only_keys(false, false, false, false, true, false).contains(&core_api::reload::TENANT_START_ONLY));
-    assert!(!start_only_keys(false, false, false, false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(start_only_keys(false, false, false, false, false, false, false).contains(&SETTING_EVENTS_SETTINGS));
+    assert!(start_only_keys(false, false, false, false, true, false, false).contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(!start_only_keys(false, false, false, false, false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
     Ok(())
 }
 

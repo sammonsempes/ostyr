@@ -242,12 +242,12 @@ async fn a_cancelled_task_is_a_fixed_500_and_the_recorded_issue_is_taken_once() 
 #[test]
 fn the_module_is_wired_into_names_start_only_keys_migrations_caps_and_access() -> TestResult {
     assert_eq!(module_of("commands"), Some(Module::Commands));
-    assert!(start_only_keys(false, false, true, false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
-    assert!(!start_only_keys(false, false, false, false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
-    assert!(start_only_keys(false, false, false, false, false, false).contains(&"commands.keys_file"));
-    assert!(start_only_keys(false, false, false, false, false, false).contains(&"commands.dir"));
-    assert!(!start_only_keys(false, false, false, false, false, false).contains(&"commands.key_id"));
-    assert!(!start_only_keys(false, false, false, false, false, false).contains(&"commands.routine_seed_file"));
+    assert!(start_only_keys(false, false, true, false, false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(!start_only_keys(false, false, false, false, false, false, false).contains(&core_api::reload::TENANT_START_ONLY));
+    assert!(start_only_keys(false, false, false, false, false, false, false).contains(&"commands.keys_file"));
+    assert!(start_only_keys(false, false, false, false, false, false, false).contains(&"commands.dir"));
+    assert!(!start_only_keys(false, false, false, false, false, false, false).contains(&"commands.key_id"));
+    assert!(!start_only_keys(false, false, false, false, false, false, false).contains(&"commands.routine_seed_file"));
     assert!(migration_plan(&[Module::Commands])
         .iter()
         .any(|(namespace, _)| *namespace == "command_issue"));

@@ -22,4 +22,5 @@ pub enum Module {
     Events,
     MetricsOtlp,
     Metrics,
+    Software,
 }
