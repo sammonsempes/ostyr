@@ -2,7 +2,7 @@
 
 use crate::serve::Stop;
 use crate::types::{CyclesFn, SessionPause};
-use agent_channel::agent_app::{run_agent, AgentFile};
+use agent_channel::agent_app::{run_agent, AgentFile, ResetMemory};
 use agent_channel::model::Executors;
 use agent_channel::relay::HoldDown;
 use agent_channel::spool_dirs::SpoolDirs;
@@ -10,6 +10,7 @@ use agent_channel::types::{PauseFn, PauseFuture};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::task::JoinError;
 use tracing::warn;
@@ -86,8 +87,15 @@ pub fn settle_run(result: Result<(), String>, last: &mut Option<String>) -> u64 
 
 
 /// One agent run over the platform's judged readers (`run_agent`, never a plain reader); the failure is its text.
-pub async fn run_once(agent: &AgentFile, checked: &SpoolDirs, executors: &Executors<'_>, pause: &PauseFn, hold: &HoldDown) -> Result<(), String> {
-    run_agent(agent, checked, pause, executors, hold)
+pub async fn run_once(
+    agent: &AgentFile,
+    checked: &SpoolDirs,
+    executors: &Executors<'_>,
+    pause: &PauseFn,
+    hold: &HoldDown,
+    memory: &Arc<ResetMemory>,
+) -> Result<(), String> {
+    run_agent(agent, checked, pause, executors, hold, memory)
         .await
         .map(drop)
         .map_err(|failure| failure.to_string())
@@ -97,11 +105,12 @@ pub async fn run_once(agent: &AgentFile, checked: &SpoolDirs, executors: &Execut
 /// Runs the agent `max_cycles` times with the same executors; a failed run is logged and the next one starts after the pause. Returns the runs that succeeded.
 pub async fn run_cycles(agent: &AgentFile, checked: &SpoolDirs, executors: &Executors<'_>, session: &SessionConfig) -> u64 {
     let hold = HoldDown::default();
+    let memory = Arc::new(ResetMemory::default());
     let pause = &session.pause;
     let mut succeeded = 0;
     let mut last = None;
     for _ in 0..session.max_cycles {
-        let result = run_once(agent, checked, executors, pause, &hold).await;
+        let result = run_once(agent, checked, executors, pause, &hold, &memory).await;
         succeeded += settle_run(result, &mut last);
         pause(Duration::from_secs(AGENT_CYCLE_SECONDS)).await;
     }

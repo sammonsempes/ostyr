@@ -14,6 +14,9 @@ pub const ROUTINE_LABEL: &str = "routine";
 pub const SENSITIVE_LABEL: &str = "sensitive";
 
 
+pub const FLOOR_LABEL: &str = "floor";
+
+
 pub fn parse_number(path: &Path, text: &str) -> Result<u64, StoreError> {
     text.parse::<u64>().map_err(|source| StoreError::Corrupt {
         path: path.to_path_buf(),
@@ -22,28 +25,35 @@ pub fn parse_number(path: &Path, text: &str) -> Result<u64, StoreError> {
 }
 
 
-/// One number is the old single-sequence file, read as both classes; otherwise `routine <n> sensitive <n>`.
+/// One number is the old single-sequence file, read as both classes; otherwise `routine <n> sensitive <n>` with an optional `floor <t>`.
 pub fn parse_sequences(path: &Path, text: &str) -> Result<Sequences, StoreError> {
     let words: Vec<&str> = text.split_whitespace().collect();
     match words.as_slice() {
         [both] => parse_number(path, both).map(|sequence| Sequences {
             routine: sequence,
             sensitive: sequence,
+            floor: 0,
         }),
         [ROUTINE_LABEL, routine, SENSITIVE_LABEL, sensitive] => Ok(Sequences {
             routine: parse_number(path, routine)?,
             sensitive: parse_number(path, sensitive)?,
+            floor: 0,
+        }),
+        [ROUTINE_LABEL, routine, SENSITIVE_LABEL, sensitive, FLOOR_LABEL, floor] => Ok(Sequences {
+            routine: parse_number(path, routine)?,
+            sensitive: parse_number(path, sensitive)?,
+            floor: parse_number(path, floor)?,
         }),
         _ => Err(StoreError::Layout { path: path.to_path_buf() }),
     }
 }
 
 
-/// A missing file is a fresh agent (0); an unreadable or corrupt one is an error, never 0, so a replay cannot be re-accepted.
-pub fn load_sequences(path: &Path) -> Result<Sequences, StoreError> {
+/// A missing file is a fresh agent (0, flagged absent by the same read); an unreadable or corrupt one is an error, never 0.
+pub fn load_sequences(path: &Path) -> Result<(Sequences, bool), StoreError> {
     match fs::read_to_string(path) {
-        Ok(text) => parse_sequences(path, &text),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Sequences::default()),
+        Ok(text) => parse_sequences(path, &text).map(|sequences| (sequences, false)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok((Sequences::default(), true)),
         Err(source) => Err(StoreError::Io {
             path: path.to_path_buf(),
             source,
@@ -76,12 +86,20 @@ pub fn private_options() -> OpenOptions {
 }
 
 
+/// The one line a save writes: the floor is written only when it is set, so a never-reset file keeps its old form.
+pub fn sequences_line(sequences: &Sequences) -> String {
+    let base = format!("{ROUTINE_LABEL} {} {SENSITIVE_LABEL} {}", sequences.routine, sequences.sensitive);
+    if sequences.floor == 0 {
+        base
+    } else {
+        format!("{base} {FLOOR_LABEL} {}", sequences.floor)
+    }
+}
+
+
 pub fn save_sequences(path: &Path, sequences: &Sequences) -> io::Result<()> {
     AtomicFile::new(path, AllowOverwrite)
-        .write_with_options(
-            |file| writeln!(file, "{ROUTINE_LABEL} {} {SENSITIVE_LABEL} {}", sequences.routine, sequences.sensitive),
-            private_options(),
-        )
+        .write_with_options(|file| writeln!(file, "{}", sequences_line(sequences)), private_options())
         .map_err(|failure| match failure {
             AtomicError::Internal(error) | AtomicError::User(error) => error,
         })

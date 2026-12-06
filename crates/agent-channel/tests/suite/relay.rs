@@ -774,6 +774,7 @@ async fn run_held(agent: &AgentFile, hold: &HoldDown) -> Result<agent_channel::a
         &|_delay| Box::pin(std::future::ready(())),
         &Executors::default(),
         hold,
+        &std::sync::Arc::default(),
         &plain_readers(),
     ))
     .await??)

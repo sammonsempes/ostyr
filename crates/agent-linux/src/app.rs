@@ -27,6 +27,7 @@ use agent_channel::relay::{endpoint_addresses, HoldDown};
 use agent_channel::spool::{line_limit, suffixed, SENDING_SUFFIX};
 use agent_channel::spool_dirs::{open_parent, open_spool_dirs, SpoolDirs};
 use agent_channel::types::PauseFn;
+use agent_command::model::ResetMemory;
 use agent_shell::compose::production_shared;
 use agent_shell::hooks::production_hooks;
 use agent_shell::model::{SharedHooks, SHELL_ACCOUNT};
@@ -53,8 +54,9 @@ pub const AGENT_CYCLE_SECONDS: u64 = 5;
 pub async fn run_agent_cycles(agent: &AgentFile, checked: &SpoolDirs, max_runs: u64, pause: &PauseFn, executors: &Executors<'_>) -> u64 {
     let mut succeeded = 0;
     let hold = HoldDown::default();
+    let memory = Arc::new(ResetMemory::default());
     for _ in 0..max_runs {
-        let outcome = run_agent(agent, checked, pause, executors, &hold)
+        let outcome = run_agent(agent, checked, pause, executors, &hold, &memory)
             .await
             .inspect_err(|error| tracing::warn!(%error, "agent run failed"));
         succeeded += u64::from(outcome.is_ok());
