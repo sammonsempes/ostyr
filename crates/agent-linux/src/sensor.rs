@@ -1,8 +1,9 @@
 use crate::error::{SensorError, SourceError};
 use crate::exec_events::now_text;
-use crate::model::{CommandSpec, SensorSettings};
+use crate::model::{CommandSpec, PackageList, SensorSettings};
+use crate::packages::read_package_lines;
 use crate::spool::append_locked;
-use crate::types::{KillFn, RunFn, RunFuture, SharedSensor, SpoolLock, UpdateFuture};
+use crate::types::{KillFn, PackageFuture, RunFn, RunFuture, SharedSensor, SpoolLock, UpdateFuture};
 use crate::updates::child_environment;
 use agent_channel::types::{ClockFn, PauseFn};
 use core_audit::ecs::ECS_VERSION;
@@ -21,8 +22,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 use time::OffsetDateTime;
-use tokio::io::AsyncReadExt;
-use tokio::process::Command;
+use tokio::io::{AsyncReadExt, BufReader};
+use tokio::process::{Child, ChildStdout, Command};
 
 
 pub const SENSOR_NAME: &str = "tetragon";
@@ -306,37 +307,74 @@ pub async fn run_bounded_with(program: PathBuf, arguments: Vec<String>, kill: Ki
 }
 
 
-/// The generalised runner: own process group, stdin and stderr null, standard output read at most `max_output` bytes, success only on an accepted exit code, the environment always cleared: the spec's own, or `child_environment` when it sets none.
-pub async fn run_spec_with(spec: CommandSpec, kill: KillFn) -> Result<Vec<u8>, SensorError> {
-    let mut command = Command::new(spec.program);
+/// A started command: the child, the guard that kills its group, and its standard output.
+#[derive(Debug)]
+pub struct Spawned {
+    pub child: Child,
+    pub guard: GroupKill,
+    pub stdout: Option<ChildStdout>,
+}
+
+
+/// Starts the command in its own process group, stdin and stderr null, the environment always cleared: the spec's own, or `child_environment` when it sets none.
+pub fn spawn_spec(spec: &CommandSpec, kill: KillFn) -> io::Result<Spawned> {
+    let mut command = Command::new(&spec.program);
     command
-        .args(spec.arguments)
+        .args(&spec.arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .process_group(0);
-    command.env_clear().envs(spec.environment.unwrap_or_else(child_environment));
+    command.env_clear().envs(spec.environment.clone().unwrap_or_else(child_environment));
     let mut child = command.spawn()?;
-    let mut guard = GroupKill {
+    let guard = GroupKill {
         group: child.id().and_then(|id| Pid::from_raw(id as i32)),
         kill,
     };
+    let stdout = child.stdout.take();
+    Ok(Spawned { child, guard, stdout })
+}
+
+
+/// Waits for the child, disarms the group kill (the child is reaped), and succeeds only on an accepted exit code.
+pub async fn finish(mut child: Child, mut guard: GroupKill, accepted_codes: &[i32]) -> Result<(), SensorError> {
+    let status = child.wait().await?;
+    guard.group = None;
+    if status.code().is_some_and(|code| accepted_codes.contains(&code)) {
+        Ok(())
+    } else {
+        Err(SensorError::Exit(status.code()))
+    }
+}
+
+
+/// The generalised runner: standard output read at most `max_output` bytes, success only on an accepted exit code.
+pub async fn run_spec_with(spec: CommandSpec, kill: KillFn) -> Result<Vec<u8>, SensorError> {
+    let Spawned { child, guard, stdout } = spawn_spec(&spec, kill)?;
     let mut output = Vec::new();
-    for pipe in child.stdout.take().into_iter() {
+    for pipe in stdout.into_iter() {
         pipe.take(spec.max_output + 1).read_to_end(&mut output).await?;
     }
     if output.len() as u64 > spec.max_output {
         Err(SensorError::TooLarge(spec.max_output))
     } else {
-        let status = child.wait().await?;
-        guard.group = None;
-        if status.code().is_some_and(|code| spec.accepted_codes.contains(&code)) {
-            Ok(output)
-        } else {
-            Err(SensorError::Exit(status.code()))
-        }
+        finish(child, guard, &spec.accepted_codes).await?;
+        Ok(output)
     }
+}
+
+
+/// The listing runner: standard output read as a stream of lines (one oversized line is refused alone), at most `max_output` bytes in all; the list is returned only after a clean accepted exit.
+pub async fn run_spec_lines_with(spec: CommandSpec, kill: KillFn, max_events: usize) -> Result<PackageList, SensorError> {
+    let Spawned { child, guard, stdout } = spawn_spec(&spec, kill)?;
+    let mut list = PackageList::default();
+    for pipe in stdout.into_iter() {
+        let mut reader = BufReader::new(pipe);
+        list = read_package_lines(&mut reader, spec.max_output, max_events).await?;
+    }
+    finish(child, guard, &spec.accepted_codes).await?;
+    Ok(list)
 }
 
 
@@ -345,6 +383,20 @@ pub async fn run_spec_deadline(spec: CommandSpec, deadline: Duration) -> Result<
     tokio::time::timeout(deadline, run_spec_with(spec, kill_group))
         .await
         .map_err(|_| SensorError::Timeout)?
+}
+
+
+/// The listing runner under a deadline covering spawn, read and wait: when it passes the future is dropped, which kills the whole process group.
+pub async fn run_lines_deadline(spec: CommandSpec, deadline: Duration, max_events: usize) -> Result<PackageList, SensorError> {
+    tokio::time::timeout(deadline, run_spec_lines_with(spec, kill_group, max_events))
+        .await
+        .map_err(|_| SensorError::Timeout)?
+}
+
+
+/// The production `PackageRunFn`.
+pub fn run_package_command(spec: CommandSpec, deadline: Duration, max_events: usize) -> PackageFuture {
+    Box::pin(run_lines_deadline(spec, deadline, max_events))
 }
 
 

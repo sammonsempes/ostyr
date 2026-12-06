@@ -2,8 +2,8 @@ use crate::error::CapabilityError;
 use crate::error::IsolationError;
 use crate::error::SensorError;
 use crate::model::{
-    CommandSpec, ExecProbeSettings, Failure, LinuxFile, MetricsSettings, OsquerySettings, PackagesSettings, Paths, SensorSettings, SourceSettings,
-    UpdateSettings,
+    CommandSpec, ExecProbeSettings, Failure, LinuxFile, MetricsSettings, OsquerySettings, Package, PackageList, PackageSkip, PackagesSettings, Paths,
+    SensorSettings, SourceSettings, UpdateSettings,
 };
 use arc_swap::ArcSwap;
 use core_config::reload::ReloadEngine;
@@ -277,3 +277,14 @@ pub type CountSpawnFn = fn(Box<dyn FnOnce() + Send + 'static>) -> std::io::Resul
 /// Starts an order on a thread of its own (production: a named `std::thread`); a test double refuses or drops the work.
 #[cfg(target_os = "linux")]
 pub type OrderSpawnFn = fn(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>;
+
+
+pub type PackageFuture = Pin<Box<dyn Future<Output = Result<PackageList, SensorError>> + Send>>;
+
+
+/// Runs the package listing under a deadline and returns its parsed packages (at most the event cap kept); a test double injects a canned list.
+pub type PackageRunFn = fn(CommandSpec, Duration, usize) -> PackageFuture;
+
+
+/// The fold of the listing: the list so far and the record waiting for its continuation lines.
+pub type FoldState = (PackageList, Option<Result<Package, PackageSkip>>);

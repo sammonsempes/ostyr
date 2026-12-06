@@ -1,4 +1,4 @@
-use crate::types::{ReadFn, ReleaseFn, SpoolLock, StampFn, StatFn, UpdateRunFn};
+use crate::types::{PackageRunFn, ReadFn, ReleaseFn, SpoolLock, StampFn, StatFn, UpdateRunFn};
 use linux_fim::model::WatchSets;
 use patch_inventory::model::Limits;
 use serde::Deserialize;
@@ -364,8 +364,24 @@ pub struct PackageEnv {
     pub lock: SpoolLock,
     pub line_limit: usize,
     pub max_events: usize,
-    pub run: UpdateRunFn,
+    pub run: PackageRunFn,
     pub stamp: StampFn,
+}
+
+
+/// The line being cut from the stream: at most `MAX_PACKAGE_LINE_BYTES + 1` bytes are kept, the first byte decides a continuation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LineCut {
+    pub buffer: Vec<u8>,
+    pub first: Option<u8>,
+}
+
+
+/// One finished line: its bytes when within the cap, else only its first byte.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PackageLine {
+    Kept(Vec<u8>),
+    Long { first: Option<u8> },
 }
 
 

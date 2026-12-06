@@ -4,13 +4,13 @@ use agent_channel::types::PauseFuture;
 use agent_linux::capabilities::read_bounded;
 use agent_linux::cursor::open_state_dir;
 use agent_linux::error::{SensorError, SourceError};
-use agent_linux::model::{CommandSpec, HostIdentity, PackageEnv, PackageSkip, PackagesSettings, SourceSettings, SummaryFacts};
+use agent_linux::model::{CommandSpec, HostIdentity, Package, PackageEnv, PackageList, PackageSkip, PackagesSettings, SourceSettings, SummaryFacts};
 use agent_linux::packages::{
     check_status, collect_packages, event_line, is_package_version, package_skip_name, packages_spool_cap, parse_line, parse_packages, publish,
-    round_pause, run_packages, summary_line, DATASET_PACKAGES, MAX_PACKAGES_OUTPUT_BYTES, MAX_PACKAGE_LINE_BYTES, PACKAGES_DISABLED_RECHECK_SECONDS,
+    round_pause, run_packages, summary_line, DATASET_PACKAGES, MAX_PACKAGES_STREAM_BYTES, MAX_PACKAGE_LINE_BYTES, PACKAGES_DISABLED_RECHECK_SECONDS,
     PACKAGES_DPKG_QUERY_PATH, PACKAGES_SHOWFORMAT, PACKAGES_SPOOL_DIVISOR,
 };
-use agent_linux::types::{SharedPackages, SharedSource, SpoolLock, UpdateFuture, UpdateRunFn};
+use agent_linux::types::{PackageFuture, PackageRunFn, SharedPackages, SharedSource, SpoolLock};
 use agent_linux::updates::child_environment;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
@@ -110,47 +110,59 @@ fn fixed_stamp() -> String {
 }
 
 
-fn describe(spec: CommandSpec, deadline: Duration) -> UpdateFuture {
+fn describe(spec: CommandSpec, deadline: Duration, max_events: usize) -> PackageFuture {
     let text = format!(
-        "{:?}|{:?}|{:?}|{:?}|{}|{:?}",
+        "{:?}|{:?}|{:?}|{:?}|{}|{:?}|{max_events}",
         spec.program, spec.arguments, spec.environment, spec.accepted_codes, spec.max_output, deadline
     );
-    Box::pin(async move { Ok(text.into_bytes()) })
+    let package = Package {
+        name: text,
+        architecture: String::new(),
+        version: String::new(),
+        source_name: String::new(),
+        source_version: String::new(),
+    };
+    Box::pin(async move {
+        Ok(PackageList {
+            packages: vec![package],
+            ..PackageList::default()
+        })
+    })
 }
 
 
-fn listing(_: CommandSpec, _: Duration) -> UpdateFuture {
+fn listing(_: CommandSpec, _: Duration, max_events: usize) -> PackageFuture {
     let text = format!("{GOOD}{SECOND}{REMOVED_NOT_PURGED}");
-    Box::pin(async move { Ok(text.into_bytes()) })
+    Box::pin(async move { Ok(parse_packages(text.as_bytes(), max_events)) })
 }
 
 
-fn failing(error: SensorError) -> UpdateFuture {
+fn failing(error: SensorError) -> PackageFuture {
     Box::pin(async move { Err(error) })
 }
 
 
-fn timed_out(_: CommandSpec, _: Duration) -> UpdateFuture {
+fn timed_out(_: CommandSpec, _: Duration, _: usize) -> PackageFuture {
     failing(SensorError::Timeout)
 }
 
 
-fn too_large(_: CommandSpec, _: Duration) -> UpdateFuture {
+fn too_large(_: CommandSpec, _: Duration, _: usize) -> PackageFuture {
     failing(SensorError::TooLarge(1))
 }
 
 
-fn exited(_: CommandSpec, _: Duration) -> UpdateFuture {
+fn exited(_: CommandSpec, _: Duration, _: usize) -> PackageFuture {
     failing(SensorError::Exit(Some(1)))
 }
 
 
-fn not_spawned(_: CommandSpec, _: Duration) -> UpdateFuture {
+fn not_spawned(_: CommandSpec, _: Duration, _: usize) -> PackageFuture {
     failing(SensorError::Io(io::Error::other("no such program")))
 }
 
 
-fn fixture(run: UpdateRunFn) -> Result<Fixture, Box<dyn std::error::Error>> {
+fn fixture(run: PackageRunFn) -> Result<Fixture, Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     let root = dir.path().join("root");
     fs::create_dir_all(root.join("etc"))?;
@@ -478,7 +490,7 @@ async fn the_child_is_dpkg_query_by_absolute_path_with_only_the_fixed_environmen
     let described = collect_packages(&fixture.env, Duration::from_secs(DEADLINE))
         .await
         .map_err(|_| "failed")?;
-    let text = String::from_utf8(described)?;
+    let text = described.packages.first().ok_or("no description")?.name.clone();
     assert!(text.contains(&format!("{PACKAGES_DPKG_QUERY_PATH:?}")), "{text}");
     assert!(text.contains(&format!(
         "{:?}",
@@ -486,7 +498,8 @@ async fn the_child_is_dpkg_query_by_absolute_path_with_only_the_fixed_environmen
     )));
     assert!(text.contains(&format!("{:?}", Some(child_environment()))));
     assert!(text.contains("[0]"));
-    assert!(text.contains(&MAX_PACKAGES_OUTPUT_BYTES.to_string()));
+    assert!(text.contains(&MAX_PACKAGES_STREAM_BYTES.to_string()));
+    assert!(text.ends_with(&format!("|{OVERLONG}")));
     assert!(text.contains("120s"));
     assert!(PACKAGES_SHOWFORMAT.contains("${Source}"));
     assert!(!PACKAGES_SHOWFORMAT.contains("${source:"));
@@ -543,7 +556,7 @@ async fn an_unreadable_identity_leaves_the_os_fields_absent() -> TestResult {
 
 #[tokio::test]
 async fn every_failed_run_appends_only_a_summary_with_its_outcome() -> TestResult {
-    let cases: [(UpdateRunFn, &str); FAILURE_KINDS] = [
+    let cases: [(PackageRunFn, &str); FAILURE_KINDS] = [
         (timed_out, "timed_out"),
         (too_large, "too_large"),
         (exited, "exit"),
@@ -747,7 +760,7 @@ fn publish_names_the_failure_when_the_spool_cannot_be_measured() -> TestResult {
     let mut fixture = fixture(listing)?;
     fs::write(fixture.dir.path().join("spool-file"), "x")?;
     fixture.env.spool = fixture.dir.path().join("spool-file").join("below");
-    assert!(publish(&fixture.env, &SourceSettings::default(), &Ok(Vec::new()), NOW).is_err());
+    assert!(publish(&fixture.env, &SourceSettings::default(), &Ok(PackageList::default()), NOW).is_err());
     Ok(())
 }
 
