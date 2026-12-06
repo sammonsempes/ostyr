@@ -1,5 +1,5 @@
 use crate::common::types::TestResult;
-use crate::common::{capture_dispatch, setup, NOW, SEED_LENGTH};
+use crate::common::{capture_dispatch, setup, SharedBuffer, NOW, SEED_LENGTH};
 use agent_command::cli::{
     parse_action, parse_class, parse_sequence, seconds_since_epoch, signing_key_from, verify_session, write_keypair, write_signed,
 };
@@ -228,22 +228,6 @@ fn a_clock_before_the_epoch_reads_as_zero() -> TestResult {
     assert_eq!(seconds_since_epoch(before), 0);
     assert_eq!(seconds_since_epoch(Ok(Duration::from_secs(NOW))), NOW);
     Ok(())
-}
-
-
-#[derive(Clone)]
-struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
-
-
-impl Write for SharedBuffer {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).extend_from_slice(buffer);
-        Ok(buffer.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 

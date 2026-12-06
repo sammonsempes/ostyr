@@ -270,6 +270,23 @@ pub struct RawKeyFile {
 pub struct Sequences {
     pub routine: u64,
     pub sensitive: u64,
+    pub floor: u64,
+}
+
+
+/// What one process remembers across the per-cycle verifiers: the first open, the newest accepted `issued_at`, the floor already logged.
+#[derive(Debug, Default)]
+pub struct FloorMemory {
+    pub first_open: Option<u64>,
+    pub accepted_max: Option<u64>,
+    pub logged_floor: Option<u64>,
+}
+
+
+/// One per process, shared by every `open_verifier` of its connection cycles.
+#[derive(Debug, Default)]
+pub struct ResetMemory {
+    pub inner: Mutex<FloorMemory>,
 }
 
 
@@ -279,5 +296,7 @@ pub struct Verifier {
     pub tenant: String,
     pub keys: Arc<ReloadEngine<TrustedKeys>>,
     pub last_sequences: Mutex<Sequences>,
+    pub issued_floor: u64,
+    pub memory: Arc<ResetMemory>,
     pub save: Box<SaveFn>,
 }
