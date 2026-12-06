@@ -1,13 +1,13 @@
 use crate::api::{
     cert_filter, checked_observable, events_window, get_alert, get_asset, get_attack, get_case, get_cert, get_dhcp, get_grc, get_grc_csv,
-    get_oncall_alert, get_posture, get_risk_entity, get_shell_session, get_state_asset, get_vuln_asset, list_alerts, list_assets, list_attack,
-    list_backups, list_case_links, list_case_observables, list_cases, list_certs, list_events, list_findings, list_grc, list_groups, list_oncall,
-    list_risk, list_shell_sessions, list_states, list_vulns, login, logout, parse_dhcp_address, parse_dhcp_mac, parse_dhcp_time, parse_dhcp_window,
-    post_alert_triage, post_case_action, post_case_comment, post_case_link, post_case_observable, post_oncall_change, probe_dhcp, probe_posture,
-    risk_kind, shell_open_filter, valid_asset_cursor, valid_case_id, valid_cert_cursor, valid_cursor, valid_events_cursor, valid_events_host,
-    valid_hunt_cursor, valid_id, valid_shell_cursor, valid_shell_filter_requester, valid_shell_reference, valid_state_cursor, valid_state_id,
-    valid_vuln_cursor, verdict_filter, DEFAULT_EVENTS_WINDOW, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS,
-    RUN_CHANGED_KEY, SECONDS_PER_DAY, VERDICT_DEFAULT,
+    get_oncall_alert, get_posture, get_risk_entity, get_shell_session, get_sla, get_sla_csv, get_state_asset, get_vuln_asset, list_alerts,
+    list_assets, list_attack, list_backups, list_case_links, list_case_observables, list_cases, list_certs, list_events, list_findings, list_grc,
+    list_groups, list_oncall, list_risk, list_shell_sessions, list_sla, list_states, list_vulns, login, logout, parse_dhcp_address, parse_dhcp_mac,
+    parse_dhcp_time, parse_dhcp_window, post_alert_triage, post_case_action, post_case_comment, post_case_link, post_case_observable,
+    post_oncall_change, probe_dhcp, probe_posture, risk_kind, shell_open_filter, valid_asset_cursor, valid_case_id, valid_cert_cursor, valid_cursor,
+    valid_events_cursor, valid_events_host, valid_hunt_cursor, valid_id, valid_shell_cursor, valid_shell_filter_requester, valid_shell_reference,
+    valid_state_cursor, valid_state_id, valid_vuln_cursor, verdict_filter, DEFAULT_EVENTS_WINDOW, MAX_COMMENT_CHARS, MAX_NOTE_CHARS,
+    MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS, RUN_CHANGED_KEY, SECONDS_PER_DAY, VERDICT_DEFAULT,
 };
 use crate::error::{ApiFailure, FormRefusal, SessionError};
 use crate::model::{
@@ -19,7 +19,7 @@ use crate::pages::{
     case_page_with, cases_page, cert_page, certs_page, comment_unloaded_page, compliance_asset_page, compliance_page, dhcp_page, error_page,
     events_page, grc_page, grc_report_page, groups_page, groups_too_large_page, hunts_page, login_page, oncall_alert_page, oncall_page,
     passkey_login_page, posture_changed_page, posture_form_page, posture_page, posture_too_large_page, risk_entity_page, risk_page,
-    shell_detail_page, shell_page, vuln_asset_page, vulns_page, PASSKEY_SCRIPT, STYLESHEET,
+    shell_detail_page, shell_page, sla_page, sla_report_page, vuln_asset_page, vulns_page, PASSKEY_SCRIPT, STYLESHEET,
 };
 use crate::passkey::{passkey_finish_submit, passkey_start_submit};
 use crate::session::{
@@ -1261,6 +1261,91 @@ pub async fn show_grc_csv(
 }
 
 
+pub fn parse_sla_cursor(query: &BTreeMap<String, String>) -> Option<&str> {
+    query.get("cursor").map(String::as_str).filter(|digits| !digits.is_empty())
+}
+
+
+pub async fn show_sla_page(state: &WebState, source: IpAddr, headers: &HeaderMap, query: &BTreeMap<String, String>) -> Result<Response, Refused> {
+    let language = language_of(headers);
+    let principal = current_principal(state, headers)?;
+    let client = state.api.load_full();
+    let list = list_sla(&client, source, &principal.token, parse_sla_cursor(query))
+        .await
+        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
+    Ok(html_response(StatusCode::OK, &sla_page(language, &principal.csrf, &list), &[]))
+}
+
+
+pub async fn show_sla(
+    State(state): State<SharedWeb>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<BTreeMap<String, String>>,
+) -> Response {
+    merge(show_sla_page(&state, peer.ip(), &headers, &query).await)
+}
+
+
+pub async fn show_sla_report_page(state: &WebState, source: IpAddr, headers: &HeaderMap, id: &str) -> Result<Response, Refused> {
+    let language = language_of(headers);
+    let principal = current_principal(state, headers)?;
+    let client = state.api.load_full();
+    let report = get_sla(&client, source, &principal.token, id)
+        .await
+        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
+    Ok(html_response(StatusCode::OK, &sla_report_page(language, &principal.csrf, &report), &[]))
+}
+
+
+pub async fn show_sla_report(
+    State(state): State<SharedWeb>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    merge(show_sla_report_page(&state, peer.ip(), &headers, &id).await)
+}
+
+
+pub const SLA_CSV_DISPOSITION: &str = "attachment; filename=\"sla-report.csv\"";
+
+
+/// The API's CSV bytes as an attachment under the same fixed headers the platform sends.
+pub fn sla_csv_download(bytes: Vec<u8>) -> Response {
+    (
+        [
+            (CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (CONTENT_DISPOSITION, SLA_CSV_DISPOSITION),
+            (CACHE_CONTROL, "no-store"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+
+pub async fn show_sla_csv_page(state: &WebState, source: IpAddr, headers: &HeaderMap, id: &str) -> Result<Response, Refused> {
+    let language = language_of(headers);
+    let principal = current_principal(state, headers)?;
+    let client = state.api.load_full();
+    let bytes = get_sla_csv(&client, source, &principal.token, id)
+        .await
+        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
+    Ok(sla_csv_download(bytes))
+}
+
+
+pub async fn show_sla_csv(
+    State(state): State<SharedWeb>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    merge(show_sla_csv_page(&state, peer.ip(), &headers, &id).await)
+}
+
+
 pub async fn show_attack_page(state: &WebState, source: IpAddr, headers: &HeaderMap) -> Result<Response, Refused> {
     let language = language_of(headers);
     let principal = current_principal(state, headers)?;
@@ -1635,6 +1720,9 @@ pub fn build_router(state: SharedWeb) -> Router {
         .route("/backups", get(show_backups))
         .route("/grc/{id}", get(show_grc_report))
         .route("/grc/{id}/csv", get(show_grc_csv))
+        .route("/sla", get(show_sla))
+        .route("/sla/{id}", get(show_sla_report))
+        .route("/sla/{id}/csv", get(show_sla_csv))
         .route("/attack-paths", get(show_attack))
         .route("/attack-paths/{id}", get(show_attack_report))
         .route("/alerts/{id}/triage", post(alert_triage_submit))
