@@ -7,3 +7,4 @@ api:
   ca: /run/secrets/pg_ca
   timeout_seconds: 10
 audit_file: /var/lib/ostyr/web-audit.log
+login: passkey

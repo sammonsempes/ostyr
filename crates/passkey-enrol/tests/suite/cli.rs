@@ -1,4 +1,4 @@
-use crate::serve::{env_with, TOKEN_TEXT};
+use crate::serve::{env_with, RECORDED_DECOY, TOKEN_TEXT};
 use crate::support::{answer, count_of, drain, fill_pattern, fixed_clock, new_script, Script, CLOCK_SECONDS, FILL_BYTE, USER};
 use core_api::zitadel_login::CallLimits;
 use core_audit::log::append_declared;
@@ -1010,5 +1010,94 @@ fn a_creation_race_is_retried_once_and_any_other_open_failure_is_final() -> Resu
     assert!(open_racing(&path, lose_the_creation_race).is_ok());
     assert!(matches!(open_racing(&path, always_exists), Err(CliError::Audit(_))));
     assert!(matches!(open_racing(&path, always_denied), Err(CliError::Audit(_))));
+    Ok(())
+}
+
+
+fn refusing_deps() -> Deps {
+    Deps {
+        build_http: refusing_builder,
+        ..deps()
+    }
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn issue_refuses_the_recorded_decoy_before_any_zitadel_call_row_or_audit() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig().await?;
+    let decoy = ran(&command(&rig, "issue", "acme", RECORDED_DECOY, &[]), &refusing_deps()).await?;
+    assert_eq!((decoy.code, decoy.out.as_str()), (1, ""));
+    assert_eq!(decoy.err.lines().count(), 1);
+    assert!(decoy.err.contains("the decoy user cannot be enrolled"));
+    assert!(!decoy.err.contains(RECORDED_DECOY));
+    assert!(statements(&mut rig).is_empty());
+    assert!(!cli_log(&rig).exists());
+    let normal = ran(&command(&rig, "issue", "acme", USER, &[]), &refusing_deps()).await?;
+    assert!(normal.err.contains("transport"));
+    let issued = ran(&command(&rig, "issue", "acme", USER, &[]), &deps()).await?;
+    assert_eq!(issued.code, 0);
+    assert_eq!(issued.out.lines().count(), 1);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spellings_of_the_decoy_id_are_refused_by_the_grammar_before_the_comparison() -> Result<(), Box<dyn Error>> {
+    let rig = rig().await?;
+    let spaced = format!(" {RECORDED_DECOY}");
+    let trailing = format!("{RECORDED_DECOY} ");
+    let encoded = RECORDED_DECOY.replace('2', "%32");
+    let wide = RECORDED_DECOY.replacen('2', "\u{ff12}", 1);
+    for variant in [spaced, trailing, encoded, wide] {
+        let result = ran(&command(&rig, "issue", "acme", &variant, &[]), &refusing_deps()).await?;
+        assert_eq!(result.code, 1, "{variant}");
+        assert!(result.err.contains("the user id is refused"), "{variant}");
+    }
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_or_decoyless_recorded_file_refuses_every_issue_by_name() -> Result<(), Box<dyn Error>> {
+    let mut rig = rig().await?;
+    let recorded = rig.dir.path().join("recorded.yaml");
+    let missing_key = format!("enrol_user_id: {USER}\nenrol_pat_id: 400000000000000002\n");
+    let oversized = "x".repeat(usize::try_from(passkey_enrol::limits::RECORDED_FILE_MAX)? + 1);
+    for text in [
+        String::new(),
+        missing_key,
+        oversized,
+        "\u{e9}".to_owned(),
+        "decoy_user_id: 5\n".to_owned(),
+    ] {
+        fs::write(&recorded, &text)?;
+        let result = ran(&command(&rig, "issue", "acme", USER, &[]), &refusing_deps()).await?;
+        assert_eq!((result.code, result.out.as_str()), (1, ""));
+        assert!(result.err.contains("the decoy user is not recorded"));
+        assert!(!result.err.contains("transport"));
+    }
+    fs::remove_file(&recorded)?;
+    let absent = ran(&command(&rig, "issue", "acme", USER, &[]), &refusing_deps()).await?;
+    assert!(absent.err.contains("the decoy user is not recorded"));
+    fs::create_dir(&recorded)?;
+    let directory = ran(&command(&rig, "issue", "acme", USER, &[]), &refusing_deps()).await?;
+    assert!(directory.err.contains("the decoy user is not recorded"));
+    fs::remove_dir(&recorded)?;
+    fs::write(rig.dir.path().join("target.yaml"), "decoy_user_id: 5\n")?;
+    std::os::unix::fs::symlink(rig.dir.path().join("target.yaml"), &recorded)?;
+    let linked = ran(&command(&rig, "issue", "acme", USER, &[]), &refusing_deps()).await?;
+    assert!(linked.err.contains("the decoy user is not recorded"));
+    assert!(statements(&mut rig).is_empty());
+    assert!(!cli_log(&rig).exists());
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_stays_allowed_for_the_decoy() -> Result<(), Box<dyn Error>> {
+    let rig = rig().await?;
+    let result = ran(&command(&rig, "revoke", "acme", RECORDED_DECOY, &[]), &refusing_deps()).await?;
+    assert_eq!(result.code, 0);
+    assert_eq!(reasons(&rig)?, vec![REASON_REVOKED.to_owned()]);
     Ok(())
 }

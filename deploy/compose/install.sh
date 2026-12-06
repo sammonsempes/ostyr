@@ -3,7 +3,7 @@
 # One first run: init.sh, build.sh, docker compose up -d, wait until every service is running (healthy where it has a check) or completed, create the first
 # administrator in Zitadel through the instance machine key (a one-shot container, no password and no TOTP) and print one single-use passkey enrolment link
 # (issued by ostyr-passkey-enrol) with the web URL and the CA file to trust. The link reaches the terminal only, never a file.
-# A rerun on an installed stack changes nothing and says so; --new-admin-link issues a fresh link. The public host must be a DNS name (a passkey needs a domain).
+# A rerun on an installed stack runs the decoy passkey step (present or registered) and changes nothing else; --new-admin-link issues a fresh link. The public host must be a DNS name (a passkey needs a domain).
 set -euo pipefail
 PATH=/usr/bin:/bin
 source_path="${BASH_SOURCE[0]}"
@@ -27,6 +27,9 @@ readonly BASH_BIN=/bin/bash
 readonly DOCKER=/usr/bin/docker
 readonly CURL=/usr/bin/curl
 readonly ENV_BIN=/usr/bin/env
+readonly TIMEOUT_BIN=/usr/bin/timeout
+readonly DECOY_TIMEOUT_SECONDS=120
+readonly DECOY_KILL_SECONDS=10
 readonly HOST_RE='^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$'
 readonly ADDRESS_PATTERN='^[0123456789]+(\.[0123456789]+){3}$'
 readonly WEB_PORT=9443
@@ -120,12 +123,6 @@ if [ -e "$DONE_FILE" ] || [ -L "$DONE_FILE" ]; then
     fi
     [ "$(head -n 1 "$DONE_FILE")" = "host: $PUBLIC_HOST" ] || fail "this stack was installed for another public host ($(head -n 1 "$DONE_FILE")): nothing was changed"
     installed=1
-    if [ "$new_link" -eq 0 ]; then
-        echo "install: already installed for $PUBLIC_HOST, nothing changed"
-        show_summary
-        echo "install: run install.sh $PUBLIC_HOST $NEW_LINK_FLAG for a new single-use enrolment link"
-        exit 0
-    fi
 fi
 if [ "$new_link" -eq 1 ]; then
     [ "$installed" -eq 1 ] || fail "$NEW_LINK_FLAG needs an installed stack: $DONE_FILE is absent, nothing was changed"
@@ -193,6 +190,12 @@ passkey_service_is_running() {
     [ "$state" = running ]
 }
 
+run_decoy() {
+    read_tenant || return 1
+    (cd "$COMPOSE_DIR" && clean "$TIMEOUT_BIN" --kill-after="$DECOY_KILL_SECONDS" "$DECOY_TIMEOUT_SECONDS" "$DOCKER" compose "${profile_arguments[@]}" exec -T "$PASSKEY_SERVICE" \
+        "$ENROL_BIN" decoy "$ENROL_MODULE_FILE" "$ENROL_SETTINGS_FILE" "$TENANT" >/dev/null </dev/null)
+}
+
 check_admin_files() {
     if [ -e "$ADMIN_USER_FILE" ] || [ -L "$ADMIN_USER_FILE" ]; then
         fail "$ADMIN_USER_FILE exists but the install did not finish: the account exists: keep the file, write $DONE_FILE by hand, then see the README (recovery, state 1)"
@@ -223,9 +226,16 @@ run_admin_link() {
     issue_admin_link || fail "step admin-link failed: run install.sh $PUBLIC_HOST $NEW_LINK_FLAG"
 }
 
-if [ "$new_link" -eq 1 ]; then
+if [ "$installed" -eq 1 ]; then
     passkey_service_is_running || fail "the service $PASSKEY_SERVICE is not running: start it (docker compose --profile $PASSKEY_PROFILE up -d), nothing was printed"
-    run_admin_link
+    step decoy run_decoy
+    if [ "$new_link" -eq 1 ]; then
+        run_admin_link
+    else
+        echo "install: already installed for $PUBLIC_HOST, decoy passkey present or registered"
+        show_summary
+        echo "install: run install.sh $PUBLIC_HOST $NEW_LINK_FLAG for a new single-use enrolment link"
+    fi
     exit 0
 fi
 
@@ -313,6 +323,7 @@ step init run_init
 step build run_build
 step up compose up -d
 step wait-healthy wait_ready
+step decoy run_decoy
 step bootstrap-admin bootstrap_admin
 printf 'host: %s\ndate: %s\n' "$PUBLIC_HOST" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$DONE_FILE"
 chmod 0600 "$DONE_FILE"

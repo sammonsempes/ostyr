@@ -3,6 +3,7 @@
 use crate::ceremony::canonical_origin;
 use crate::decoy::{generate_point, run_decoy, DECOY_COMMAND};
 use crate::error::{CliError, EnrolError, ZitadelFault};
+use crate::recorded::read_decoy;
 use crate::serve::real_http;
 use crate::settings::{load_enrol_settings, zitadel_origin, EnrolSettings, ACTOR};
 use crate::store::{check_user, issue_with, revoke_user};
@@ -449,9 +450,21 @@ pub async fn deliver(
 }
 
 
+/// Refuses the recorded login decoy by name, and refuses everything when the decoy cannot be read (fail closed); no Zitadel, audit or store call before it.
+pub fn refuse_decoy(prepared: &Prepared, request: &Request) -> Result<(), CliError> {
+    let decoy = read_decoy(&prepared.settings.recorded_ids_file).map_err(|error| {
+        let reason = error.to_string();
+        tracing::warn!(reason, "the recorded decoy cannot be read");
+        CliError::DecoyUnrecorded
+    })?;
+    ensure(decoy != request.user_id, CliError::DecoyUser)
+}
+
+
 /// Checks the user, takes the audit lock, issues, audits, then prints the link as the only stdout line.
 pub async fn run_issue(request: &Request, prepared: &Prepared, deps: &Deps, out: &mut dyn Write) -> Result<(), CliError> {
     let prefix = link_prefix(&prepared.settings.rp_origin, &request.tenant)?;
+    refuse_decoy(prepared, request)?;
     check_user_usable(prepared, request, deps.build_http)?;
     let log = open_cli_audit(prepared, deps)?;
     let (client, deadline) = connect_store(&prepared.settings).await?;

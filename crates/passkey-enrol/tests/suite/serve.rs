@@ -103,6 +103,9 @@ pub struct Env {
 }
 
 
+pub const RECORDED_DECOY: &str = "280000000000000010";
+
+
 pub const TOKEN_TEXT: &str = "enrol-service-token";
 
 
@@ -116,7 +119,10 @@ pub fn files_for(dir: &Path, port: u16, ca_pem: &str) -> Result<Vec<String>, Box
     write_secret(&token, TOKEN_TEXT.as_bytes())?;
     fs::write(dir.join("zitadel-ca.pem"), ca_pem)?;
     let recorded = dir.join("recorded.yaml");
-    fs::write(&recorded, format!("enrol_user_id: {ENROL_USER}\nenrol_pat_id: {ENROL_PAT}\n"))?;
+    fs::write(
+        &recorded,
+        format!("enrol_user_id: {ENROL_USER}\nenrol_pat_id: {ENROL_PAT}\ndecoy_user_id: {RECORDED_DECOY}\n"),
+    )?;
     let pg = pg_file(dir, port, ca_pem)?;
     let enrol = dir.join("enrol.yaml");
     let text = SHIPPED
