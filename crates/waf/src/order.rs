@@ -1,8 +1,9 @@
 use crate::caddy::CaddyRoute;
 use crate::error::WafError;
-use crate::limits::{CATCH_ALL_UPSTREAMS, ROUTE_INDENT_BYTES, ROUTE_SEPARATOR_BYTES, SUBJECT_BYTES};
+use crate::limits::{CATCH_ALL_UPSTREAMS, MAX_LISTEN_PORTS, ROUTE_INDENT_BYTES, ROUTE_SEPARATOR_BYTES, SUBJECT_BYTES};
 use crate::model::{Budget, Refusal, Route, Tls};
-use crate::render::{caddy_config, caddy_route};
+use crate::render::{caddy_config, caddy_route, ports_config};
+use crate::types::OwnerKey;
 use crate::validate::{prefix_key, SHADOWED};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,6 +12,9 @@ pub const TOO_MANY_RENDERED: &str = "too many rendered routes";
 
 
 pub const TOO_MANY_BYTES: &str = "too many rendered bytes";
+
+
+pub const TOO_MANY_LISTEN_PORTS: &str = "too many listen ports";
 
 
 /// The path keys of a route, the empty key standing for every path of its hosts.
@@ -24,13 +28,14 @@ pub fn route_keys(route: &Route) -> BTreeSet<&str> {
 }
 
 
-/// The first route owning any (host, key) pair of `route`; when none does, the pairs are recorded for `index`.
-pub fn claim(owners: &mut BTreeMap<(String, String), usize>, index: usize, route: &Route) -> Option<usize> {
+/// The first route owning any (port, host, key) triple of `route`; when none does, the triples are recorded for `index`.
+pub fn claim(owners: &mut BTreeMap<OwnerKey, usize>, index: usize, route: &Route) -> Option<usize> {
     let keys = route_keys(route);
-    let pairs: Vec<(String, String)> = route
+    let port = route.listen_port;
+    let pairs: Vec<OwnerKey> = route
         .hosts
         .iter()
-        .flat_map(|host| keys.iter().map(move |key| (host.clone(), (*key).to_string())))
+        .flat_map(|host| keys.iter().map(move |key| (port, host.clone(), (*key).to_string())))
         .collect();
     let first = pairs.iter().filter_map(|pair| owners.get(pair).copied()).min();
     if first.is_none() {
@@ -56,6 +61,48 @@ pub fn place(accepted: Vec<(usize, Route)>) -> (Vec<(usize, Route)>, Vec<Refusal
         None => kept.push((index, route)),
     });
     (kept, shadowed)
+}
+
+
+/// Keeps routes in file order while their listen ports stay within `MAX_LISTEN_PORTS`; the first route that would add one more and every later one are refused.
+pub fn cap_listen_ports(placed: Vec<(usize, Route)>) -> (Vec<(usize, Route)>, Vec<Refusal>) {
+    let mut ports: BTreeSet<Option<u16>> = BTreeSet::new();
+    let mut stopped = false;
+    let mut kept = Vec::new();
+    let mut refused = Vec::new();
+    placed.into_iter().for_each(|(index, route)| {
+        stopped = stopped || (!ports.contains(&route.listen_port) && ports.len() >= MAX_LISTEN_PORTS);
+        if stopped {
+            refused.push(Refusal {
+                index,
+                reason: TOO_MANY_LISTEN_PORTS,
+                shadowed_by: None,
+            });
+        } else {
+            ports.insert(route.listen_port);
+            kept.push((index, route));
+        }
+    });
+    (kept, refused)
+}
+
+
+/// The bytes each placed route adds through its server: the two fixed routes and the framing of a port not seen before, in order.
+pub fn server_extras(placed: &[(usize, Route)], (tls, crowdsec): (Option<&Tls>, bool)) -> Result<Vec<usize>, WafError> {
+    let mut seen: BTreeSet<Option<u16>> = BTreeSet::new();
+    placed
+        .iter()
+        .map(|(_, route)| {
+            if seen.contains(&route.listen_port) {
+                Ok(0)
+            } else {
+                let before = serde_json::to_vec_pretty(&ports_config(&seen, tls, crowdsec))?.len();
+                seen.insert(route.listen_port);
+                let after = serde_json::to_vec_pretty(&ports_config(&seen, tls, crowdsec))?.len();
+                Ok(after - before)
+            }
+        })
+        .collect()
 }
 
 
@@ -119,18 +166,22 @@ pub fn cap_rendered(
     let mut kept = Vec::new();
     let mut refused = Vec::new();
     let sizes = route_sizes(&placed, (tls, crowdsec))?;
-    placed.into_iter().zip(sizes).for_each(|((index, route), size)| {
-        upstreams += route_upstreams(&route);
-        bytes += size;
-        stopped = stopped.or_else(|| overflow(upstreams, bytes, budget));
-        match stopped {
-            Some(reason) => refused.push(Refusal {
-                index,
-                reason,
-                shadowed_by: None,
-            }),
-            None => kept.push(route),
-        }
-    });
+    let extras = server_extras(&placed, (tls, crowdsec))?;
+    placed
+        .into_iter()
+        .zip(sizes.into_iter().zip(extras))
+        .for_each(|((index, route), (size, extra))| {
+            upstreams += route_upstreams(&route);
+            bytes += size + extra;
+            stopped = stopped.or_else(|| overflow(upstreams, bytes, budget));
+            match stopped {
+                Some(reason) => refused.push(Refusal {
+                    index,
+                    reason,
+                    shadowed_by: None,
+                }),
+                None => kept.push(route),
+            }
+        });
     Ok((kept, refused))
 }

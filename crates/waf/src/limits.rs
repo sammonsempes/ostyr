@@ -52,9 +52,6 @@ pub const DEFAULT_INTERVAL_SECONDS: u64 = 10;
 pub const DEFAULT_HEALTH_PATH: &str = "/";
 
 
-pub const LISTEN_ADDRESS: &str = ":8080";
-
-
 pub const SERVER_NAME: &str = "main";
 
 
@@ -114,10 +111,44 @@ pub const APPSEC_TIMEOUT: &str = "2s";
 pub const LISTEN_PORT: u16 = 8080;
 
 
+/// The default port with a `tls:` section.
+pub const TLS_PORT: u16 = 443;
+
+
+/// The plain HTTP port, never a listen port of a route with a `tls:` section.
+pub const HTTP_PORT: u16 = 80;
+
+
+/// Distinct listen ports the routes of one file may name, the default port included when a route stays on it.
+pub const MAX_LISTEN_PORTS: usize = 8;
+
+
+pub const SERVER_PROTOCOLS: [&str; 2] = ["h1", "h2"];
+
+
+pub const PORT_SERVER_PREFIX: &str = "port";
+
+
 pub const LOOP_DETECTED: u16 = 508;
 
 
 pub const PROXIED_HEADER: &str = "X-Ostyr-Proxied";
+
+
+/// The header the backend reads the client address from; Caddy sets it, replacing every inbound value.
+pub const FORWARDED_HEADER: &str = "Forwarded";
+
+
+/// The value Caddy sends: the TCP peer, never a client-supplied text (IPv4 only, an IPv6 peer gets a value the backend refuses).
+pub const FORWARDED_CLIENT: &str = "for={http.request.remote.host}";
+
+
+/// The value of active health checks: no TCP peer can hold 0.0.0.0, so a check never shares a rate bucket with a client.
+pub const FORWARDED_HEALTH: &str = "for=0.0.0.0";
+
+
+/// The header Caddy deletes from every proxied request.
+pub const FORWARDED_FOR_LEGACY: &str = "X-Forwarded-For";
 
 
 pub const PROXIED_VALUE: &str = "1";
@@ -133,9 +164,6 @@ pub const STATIC_RESPONSE: &str = "static_response";
 
 
 pub const ROUTE_SEPARATOR_BYTES: usize = 2;
-
-
-pub const TLS_LISTEN_ADDRESS: &str = ":443";
 
 
 pub const PROTOCOL_MIN: &str = "tls1.2";

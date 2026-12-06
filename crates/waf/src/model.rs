@@ -93,6 +93,8 @@ pub struct RawRoute {
     pub paths: Vec<String>,
     pub backends: Vec<String>,
     pub health: Option<RawHealth>,
+    #[serde(default)]
+    pub listen_port: Option<Value>,
 }
 
 
@@ -112,6 +114,7 @@ pub struct Route {
     pub backends: Vec<String>,
     pub health_path: String,
     pub interval_seconds: u64,
+    pub listen_port: Option<u16>,
 }
 
 

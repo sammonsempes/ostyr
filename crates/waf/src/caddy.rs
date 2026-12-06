@@ -108,6 +108,7 @@ pub struct Http {
 #[derive(Debug, Serialize)]
 pub struct Server {
     pub listen: Vec<String>,
+    pub protocols: Vec<&'static str>,
     pub automatic_https: AutomaticHttps,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tls_connection_policies: Vec<ConnectionPolicy>,
@@ -142,7 +143,7 @@ pub struct CaddyRoute {
 #[serde(untagged)]
 pub enum Handle {
     Guard(GuardHandler),
-    Proxy(Handler),
+    Proxy(Box<Handler>),
     Answer(StaticResponse),
 }
 
@@ -191,6 +192,8 @@ pub struct Headers {
 #[derive(Debug, Serialize)]
 pub struct RequestHeaders {
     pub set: BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub delete: Vec<String>,
 }
 
 
@@ -211,6 +214,7 @@ pub struct HealthChecks {
 pub struct Active {
     pub uri: String,
     pub interval: String,
+    pub headers: BTreeMap<String, Vec<String>>,
 }
 
 
