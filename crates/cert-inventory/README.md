@@ -22,4 +22,4 @@ A SIGKILL from the supervisor before the round ends is the one case that can lea
 
 ## Settings
 
-`tenant`, `pg_settings` (the file too), `audit_file` and `roots` are read at start only: a reload that finds any of them changed is refused and audited `denied`. Restart the service to change them.
+`tenant`, `pg_settings` (the file too), `audit_file`, `roots` and the optional `heartbeat_file` (an absolute path on a tmpfs owned by the service user: its modification time is touched after each round and every 60 seconds while waiting, for `ostyr-healthcheck file-age`) are read at start only: a reload that finds any of them changed is refused and audited `denied`. Restart the service to change them.

@@ -5,6 +5,7 @@ pub mod apply_cli;
 pub mod capped;
 pub mod cli;
 pub mod error;
+pub mod heartbeat;
 pub mod load;
 pub mod main_helpers;
 pub mod merge;

@@ -13,6 +13,7 @@ use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
+use core_config::heartbeat::{beat, check_heartbeat_path, remove_stale, HeartbeatState, HEARTBEAT_PERIOD_SECONDS};
 use core_config::load::load_file;
 use core_config::parse::read_file;
 use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
@@ -33,7 +34,7 @@ use std::io::{self, stderr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use time::OffsetDateTime;
 use tokio::task::spawn_blocking;
 use tracing::{error, info, warn};
@@ -46,6 +47,12 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 
 
 const ROUNDS: u64 = 1_000_000_000;
+
+
+const HEARTBEAT_PERIOD: Duration = Duration::from_secs(HEARTBEAT_PERIOD_SECONDS);
+
+
+const MAX_WAIT_STEPS: u64 = 2_000;
 
 
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -72,7 +79,7 @@ pub const SETTINGS_REQUEST: &str = "settings";
 pub const UNKNOWN_CLASS: &str = "store_unknown";
 
 
-/// Start-only: `tenant`, `pg_settings`, `audit_file` and `roots`. Live: the host label, the interval, the depth, the deadline and the certificate cap.
+/// Start-only: `tenant`, `pg_settings`, `audit_file`, `roots` and the optional `heartbeat_file`. Live: the host label, the interval, the depth, the deadline and the certificate cap.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CertSettings {
@@ -85,6 +92,7 @@ pub struct CertSettings {
     pub max_depth: usize,
     pub deadline_seconds: u64,
     pub max_certs: usize,
+    pub heartbeat_file: Option<PathBuf>,
 }
 
 
@@ -166,6 +174,9 @@ pub fn validate_settings(settings: &CertSettings) -> Result<(), ConfigError> {
         "every root must be an absolute path",
     )?;
     require(settings.audit_file.is_absolute(), "audit_file", "must be an absolute path")?;
+    settings.heartbeat_file.iter().try_for_each(|path| {
+        check_heartbeat_path(path, &[&settings.pg_settings, &settings.audit_file]).map_err(|reason| setting_error("heartbeat_file", reason))
+    })?;
     require(is_host(&settings.host), "host", HOST_RULE)?;
     within("interval_seconds", settings.interval_seconds, MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS)?;
     within("max_depth", settings.max_depth as u64, 1, MAX_DEPTH_CEILING as u64)?;
@@ -177,6 +188,11 @@ pub fn validate_settings(settings: &CertSettings) -> Result<(), ConfigError> {
 pub fn load_settings(file: &Path) -> Result<CertSettings, ConfigError> {
     let settings: CertSettings = load_file(file)?;
     validate_settings(&settings)?;
+    require(
+        settings.heartbeat_file.as_deref() != Some(file),
+        "heartbeat_file",
+        "must differ from the settings, pg_settings and audit_file paths",
+    )?;
     Ok(settings)
 }
 
@@ -188,6 +204,7 @@ pub fn start_only_field(baseline: &CertSettings, current: &CertSettings) -> Opti
         (baseline.pg_settings != current.pg_settings).then_some("pg_settings"),
         (baseline.audit_file != current.audit_file).then_some("audit_file"),
         (baseline.roots != current.roots).then_some("roots"),
+        (baseline.heartbeat_file != current.heartbeat_file).then_some("heartbeat_file"),
     ]
     .into_iter()
     .flatten()
@@ -207,6 +224,7 @@ pub fn settings_state(settings: &CertSettings) -> ConfigState {
         ("pg_settings", settings.pg_settings.display().to_string()),
         ("audit_file", settings.audit_file.display().to_string()),
         ("roots", format!("{:?}", settings.roots)),
+        ("heartbeat_file", format!("{:?}", settings.heartbeat_file)),
         ("host", settings.host.clone()),
         ("interval_seconds", settings.interval_seconds.to_string()),
         ("max_depth", settings.max_depth.to_string()),
@@ -375,6 +393,7 @@ pub async fn start(settings_file: &Path, rounds: u64, interrupt: InterruptFn, wa
     let reload_signals = arm_reload_signal()?;
     let mut interrupted = interrupt()?;
     let baseline = load_settings(settings_file)?;
+    baseline.heartbeat_file.iter().try_for_each(|path| remove_stale(path))?;
     let pg_file = baseline.pg_settings.clone();
     let pg_text = read_file(&pg_file)?;
     let pg = parse_pg_settings(&pg_text, &pg_file.display().to_string())?;
@@ -429,7 +448,12 @@ pub async fn serve(
             done?;
             let scope = tenant_scope(&first.tenant)?;
             info!(tenant = first.tenant, "serving");
-            run_rounds(rounds, engine, pg, &scope, wait, interrupt, interrupted).await
+            let mut heartbeat = Heartbeat {
+                path: first.heartbeat_file.clone(),
+                state: HeartbeatState::default(),
+            };
+            touch_heartbeat(&mut heartbeat);
+            run_rounds(rounds, engine, pg, &scope, Hooks { wait, interrupt }, interrupted, &mut heartbeat).await
         }
     }
 }
@@ -507,30 +531,73 @@ pub async fn round_until_interrupt(
 }
 
 
-/// A failed round is logged and the next one waits for the interval, so a broken database never makes a hot loop.
+/// The injected wait and interrupt functions of the round loop.
+#[derive(Clone, Copy)]
+pub struct Hooks {
+    pub wait: WaitFn,
+    pub interrupt: InterruptFn,
+}
+
+
+/// The heartbeat file of the service and the state of its touches; no path means no heartbeat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heartbeat {
+    pub path: Option<PathBuf>,
+    pub state: HeartbeatState,
+}
+
+
+/// One touch of the heartbeat file, if one is configured; a failure is logged on change and never stops the service.
+pub fn touch_heartbeat(heartbeat: &mut Heartbeat) {
+    if let Some(path) = &heartbeat.path {
+        heartbeat.state = beat(path, SystemTime::now(), heartbeat.state);
+    }
+}
+
+
+/// Waits the interval in steps of at most `HEARTBEAT_PERIOD`, touching after each step whatever the live interval; the answer is whether the interrupt ended it.
+pub async fn wait_beating(wait: WaitFn, interval: Duration, interrupted: &mut InterruptWait, heartbeat: &mut Heartbeat) -> io::Result<bool> {
+    let mut elapsed = Duration::ZERO;
+    let mut stopped = false;
+    for _step in 0..MAX_WAIT_STEPS {
+        if !stopped && elapsed < interval {
+            let step = (interval - elapsed).min(HEARTBEAT_PERIOD);
+            let waited = tokio::select! {
+                biased;
+                waited = &mut *interrupted => Some(waited),
+                () = wait(step) => None,
+            };
+            stopped = waited.transpose()?.is_some();
+            elapsed += step;
+            if !stopped {
+                touch_heartbeat(heartbeat);
+            }
+        }
+    }
+    Ok(stopped)
+}
+
+
+/// A failed round is logged and the next one waits for the interval, so a broken database never makes a hot loop; each finished round touches the heartbeat.
 pub async fn run_rounds(
     rounds: u64,
     engine: &ReloadEngine<CertSettings>,
     pg: &PgSettings,
     scope: &TenantScope,
-    wait: WaitFn,
-    interrupt: InterruptFn,
+    hooks: Hooks,
     interrupted: &mut InterruptWait,
+    heartbeat: &mut Heartbeat,
 ) -> Result<(), Box<dyn Error>> {
     let mut stopped = false;
     let mut done = 0;
     while !stopped && done < rounds.min(ROUNDS) {
         let live = current_config(engine);
-        stopped = round_until_interrupt(pg, scope, &live, interrupt, interrupted).await?;
+        stopped = round_until_interrupt(pg, scope, &live, hooks.interrupt, interrupted).await?;
         done += 1;
         if !stopped {
+            touch_heartbeat(heartbeat);
             let next = current_config(engine);
-            let waited = tokio::select! {
-                biased;
-                waited = &mut *interrupted => Some(waited),
-                () = wait(Duration::from_secs(next.interval_seconds)) => None,
-            };
-            stopped = waited.transpose()?.is_some();
+            stopped = wait_beating(hooks.wait, Duration::from_secs(next.interval_seconds), interrupted, heartbeat).await?;
         }
     }
     Ok(())
