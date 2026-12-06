@@ -112,18 +112,33 @@ fn recorded(calls: &Calls) -> Vec<Call> {
 }
 
 
+const MIGRATION_COUNT: usize = 2;
+
+
 #[test]
 fn the_migration_is_one_file_with_the_lock_and_the_pinned_search_path() -> TestResult {
     assert_eq!(MIGRATION_NAMESPACE, "grc");
-    assert_eq!(MIGRATIONS.len(), 1);
+    assert_eq!(MIGRATIONS.len(), MIGRATION_COUNT);
     let sql = MIGRATIONS.first().ok_or("no migration")?.sql;
     assert!(sql.contains("pg_advisory_xact_lock(hashtextextended('grc_report/' || p_tenant, 0))"));
     assert!(sql.contains("SET search_path = pg_catalog, public, pg_temp"));
     assert!(sql.contains("UNIQUE (tenant, framework, generated, digest)"));
+    let second = MIGRATIONS.get(1).ok_or("no second migration")?;
+    assert_eq!(second.version, "grc_0002");
+    let newest = second.sql;
+    assert!(newest.contains("DROP CONSTRAINT grc_report_tenant_framework_generated_digest_key;"));
+    assert!(!newest.contains("IF EXISTS"));
+    assert!(newest.contains("CREATE INDEX grc_report_tenant_framework_id ON grc_report (tenant, framework, id);"));
+    assert!(!newest.contains("CONCURRENTLY"));
+    assert!(newest.contains("pg_advisory_xact_lock(hashtextextended('grc_report/' || p_tenant, 0))"));
+    assert!(newest.contains("SET search_path = pg_catalog, public, pg_temp"));
+    assert!(newest.contains("WHERE r.tenant = p_tenant AND r.framework = p_framework ORDER BY r.id DESC LIMIT 1"));
+    assert!(newest.contains("newest_generated = p_generated::date AND newest_digest = p_digest"));
+    assert!(newest.contains("held >= p_cap"));
     assert!(sql.contains("PRIMARY KEY (tenant, id)"));
     assert!(sql.contains("octet_length(body) <= 1048576"));
     assert!(sql.contains("held >= p_cap"));
-    assert_eq!(plan_migrations(&[], &MIGRATIONS).map(|plan| plan.len())?, 1);
+    assert_eq!(plan_migrations(&[], &MIGRATIONS).map(|plan| plan.len())?, MIGRATION_COUNT);
     Ok(())
 }
 
