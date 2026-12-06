@@ -4,17 +4,19 @@ use agent_channel::app::shared_log_audit;
 use agent_linux::cursor::open_state_dir;
 use agent_linux::model::StateDir;
 use agent_linux::quarantine::{
-    admit_directory, build_protected, cgroup_pids, check_filesystem, check_mount_type, claim_slot, count_running, default_limits, descend_fault,
-    discard, discard_leaf, drops_entry, ensure_free_entry, enter_directory, entry_of, fault, fill_random, identities, identity_of, judge_leaf,
-    judge_pin, mapped_files, meta_text, mount_id, mount_id_in, mount_type, mount_type_in, next_line, no_step, open_beneath, open_fault, open_leaf,
-    open_vault, pin, pinned_identity, printable_type, production_quarantine_env, put_back, quarantine, quarantine_record, read_verified,
-    remove_original, rename_fault, rollback, run_count, run_quarantine, running_record, settle_quarantine, spawn_named, split_path,
-    staged_is_original, staging_name, stat_identity, store, sync_vault, type_of_line, unavailable_record, vault_room, vault_trusted, walk,
-    write_synced, Done, Fault, Protected, QuarantineEnv, QuarantineLimits, QuarantineTarget, Step, Stored, ALLOWED_FILESYSTEMS, COUNT_THREAD_NAME,
-    MAX_CGROUP_PROCS_BYTES, STAGING_ATTEMPTS, STAGING_PREFIX, STAGING_RANDOM_BYTES, WORD_CHANGED, WORD_CHANGED_NOT_RESTORED, WORD_COPIED_NOT_REMOVED,
-    WORD_DIGEST, WORD_DISK_LOW, WORD_ENTRY_EXISTS, WORD_HARD_LINKED, WORD_INVALID, WORD_IO, WORD_MOUNT_POINT, WORD_MOUNT_TABLE, WORD_NOT_DIRECTORY,
+    admit_directory, build_protected, cgroup_pids, check_filesystem, check_mount_type, claim_slot, count_running, default_limits, deliver,
+    descend_fault, discard, discard_leaf, drops_entry, ensure_free_entry, enter_directory, entry_of, fault, fill_random, identities, identity_of,
+    judge_leaf, judge_pin, mapped_files, meta_text, mount_id, mount_id_in, mount_type, mount_type_in, next_line, no_step, open_beneath, open_fault,
+    open_leaf, open_vault, pin, pinned_identity, printable_type, production_quarantine_env, put_back, quarantine, quarantine_record,
+    quarantine_started_record, read_verified, remove_original, rename_fault, rollback, run_count, run_on_order_thread, run_quarantine,
+    running_record, settle_quarantine, spawn_named, spawn_order, split_path, staged_is_original, staging_name, stat_identity, store, sync_vault,
+    type_of_line, unavailable_fault, unavailable_record, vault_room, vault_trusted, walk, write_synced, Done, Fault, Protected, QuarantineEnv,
+    QuarantineLimits, QuarantineTarget, Step, Stored, ALLOWED_FILESYSTEMS, COUNT_THREAD_NAME, MAX_CGROUP_PROCS_BYTES, ORDER_THREAD_NAME,
+    STAGING_ATTEMPTS, STAGING_PREFIX, STAGING_RANDOM_BYTES, WORD_CHANGED, WORD_CHANGED_NOT_RESTORED, WORD_COPIED_NOT_REMOVED, WORD_DIGEST,
+    WORD_DISK_LOW, WORD_ENTRY_EXISTS, WORD_HARD_LINKED, WORD_INVALID, WORD_IO, WORD_MOUNT_POINT, WORD_MOUNT_TABLE, WORD_NOT_DIRECTORY,
     WORD_NOT_REGULAR, WORD_NO_SUCH_FILE, WORD_OPENAT2_UNSUPPORTED, WORD_OTHER_LINK, WORD_PROTECTED, WORD_PROTECTED_UNKNOWN, WORD_SIZE_CHANGED,
-    WORD_STAGING_TAKEN, WORD_STORE_FULL, WORD_STORE_WRITE, WORD_SYMLINK, WORD_UNSUPPORTED_FS, WORD_VAULT_UNTRUSTED, WORD_WORKER,
+    WORD_STAGING_TAKEN, WORD_STORE_FULL, WORD_STORE_WRITE, WORD_SYMLINK, WORD_UNSUPPORTED_FS, WORD_VAULT_UNTRUSTED, WORD_WORKER_LOST,
+    WORD_WORKER_UNAVAILABLE,
 };
 use core_audit::log::open_file_log;
 use core_audit::model::Outcome;
@@ -342,16 +344,6 @@ fn faults_keep_one_fixed_word_and_the_errno() -> TestResult {
         Fault::from(io::Error::from_raw_os_error(Errno::NOENT.raw_os_error())).word,
         WORD_NO_SUCH_FILE
     );
-    Ok(())
-}
-
-
-#[tokio::test]
-async fn a_cancelled_blocking_task_is_the_worker_word() -> TestResult {
-    let handle = tokio::spawn(std::future::pending::<()>());
-    handle.abort();
-    let joined = handle.await;
-    assert_eq!(joined.map_err(Fault::from).err().map(|failed| failed.word), Some(WORD_WORKER));
     Ok(())
 }
 
@@ -1367,12 +1359,10 @@ async fn the_worker_side_runs_on_the_blocking_pool_and_audits_the_outcome() -> T
     settle_quarantine(&rig.env, &rig.state, "t1", &*audit, SEQUENCE, target).await;
     assert!(fs::read_to_string(&log_path)?.contains("no_such_file"));
     let failing: Box<SharedAuditFn> = Box::new(|_| Err(core_audit::error::AuditError::LogPoisoned));
-    let (_other, other_target) = put(&rig, "again", CONTENT)?;
+    let (other, other_target) = put(&rig, "again", CONTENT)?;
     settle_quarantine(&rig.env, &rig.state, "t1", &*failing, SEQUENCE, other_target.clone()).await;
-    assert_eq!(
-        run_quarantine(&rig.env, &rig.state, &other_target).await.err().map(|failed| failed.word),
-        Some(WORD_NO_SUCH_FILE)
-    );
+    assert!(other.exists());
+    assert!(run_quarantine(&rig.env, &rig.state, &other_target).await.is_ok());
     Ok(())
 }
 
@@ -1956,5 +1946,158 @@ fn a_restored_name_is_discarded_only_when_it_is_ours_and_not_a_mount() -> TestRe
     assert_eq!(discard_leaf(&work, "leaf", id).err().map(|failed| failed.word), Some(WORD_NO_SUCH_FILE));
     let root = root_fd(Path::new("/"))?;
     assert_eq!(discard_leaf(&root, "proc", id).err().map(|failed| failed.word), Some(WORD_MOUNT_POINT));
+    Ok(())
+}
+
+
+fn dropping_spawn(_work: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+    Ok(())
+}
+
+
+fn unwinding_step(_step: Step, _parent: &OwnedFd, _name: &str) {
+    std::panic::resume_unwind(Box::new(ORDER_THREAD_NAME));
+}
+
+
+async fn guard<Output>(future: impl std::future::Future<Output = Output>) -> Result<Output, Box<dyn std::error::Error>> {
+    Ok(tokio::time::timeout(std::time::Duration::from_secs(HANG_SECONDS), future).await?)
+}
+
+
+#[tokio::test]
+async fn the_intent_record_precedes_the_outcome_with_the_same_sequence() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let (path, target) = put(&rig, "leaf", CONTENT)?;
+    let (audit, log_path) = audit_of(&rig)?;
+    guard(settle_quarantine(&rig.env, &rig.state, "t1", &*audit, SEQUENCE, target)).await?;
+    assert!(!path.exists());
+    let text = fs::read_to_string(&log_path)?;
+    let started = text.find("command.quarantine.started");
+    let outcome = text.find("quarantined");
+    assert!(started.is_some() && outcome.is_some() && started < outcome);
+    let record = quarantine_started_record("t1", SEQUENCE, "/p");
+    assert_eq!(record.request_id, format!("command-quarantine-started-{SEQUENCE}"));
+    assert_eq!(record.outcome, Outcome::Success);
+    assert_eq!(record.justification, None);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_intent_that_cannot_be_written_leaves_the_file_and_writes_no_outcome() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let (path, target) = put(&rig, "leaf", CONTENT)?;
+    let (audit, running, log_path) = logged(&rig)?;
+    let mut env = rig.env.clone();
+    env.running_audit = running;
+    let failing: Box<SharedAuditFn> = Box::new(|_| Err(core_audit::error::AuditError::LogPoisoned));
+    guard(settle_quarantine(&env, &rig.state, "t1", &*failing, SEQUENCE, target)).await?;
+    assert!(path.exists());
+    assert!(!vault_of(&rig).exists());
+    assert!(fs::read_to_string(&log_path)?.is_empty());
+    drop(audit);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_order_thread_that_cannot_start_audits_worker_unavailable_and_keeps_the_file() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let (path, target) = put(&rig, "leaf", CONTENT)?;
+    let (audit, log_path) = audit_of(&rig)?;
+    let mut env = rig.env.clone();
+    env.order_spawn = refusing_spawn;
+    guard(settle_quarantine(&env, &rig.state, "t1", &*audit, SEQUENCE, target)).await?;
+    assert!(path.exists());
+    assert!(!vault_of(&rig).exists());
+    let text = fs::read_to_string(&log_path)?;
+    assert!(text.contains("command.quarantine.started") && text.contains(WORD_WORKER_UNAVAILABLE));
+    assert!(!text.contains("quarantined"));
+    let refused = unavailable_fault(&io::Error::from_raw_os_error(Errno::AGAIN.raw_os_error()));
+    assert_eq!(refused.word, WORD_WORKER_UNAVAILABLE);
+    assert_eq!(refused.errno, Some(Errno::AGAIN.raw_os_error()));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_order_closure_dropped_unrun_is_worker_lost() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let (path, target) = put(&rig, "leaf", CONTENT)?;
+    let (audit, log_path) = audit_of(&rig)?;
+    let mut env = rig.env.clone();
+    env.order_spawn = dropping_spawn;
+    guard(settle_quarantine(&env, &rig.state, "t1", &*audit, SEQUENCE, target)).await?;
+    assert!(path.exists());
+    let text = fs::read_to_string(&log_path)?;
+    assert!(text.contains(WORD_WORKER_LOST) && !text.contains("quarantined"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_order_that_unwinds_is_worker_lost_with_no_entry() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let (_path, target) = put(&rig, "leaf", CONTENT)?;
+    let (audit, log_path) = audit_of(&rig)?;
+    let mut env = rig.env.clone();
+    env.step = unwinding_step;
+    guard(settle_quarantine(&env, &rig.state, "t1", &*audit, SEQUENCE, target)).await?;
+    let text = fs::read_to_string(&log_path)?;
+    assert!(text.contains("command.quarantine.started") && text.contains(WORD_WORKER_LOST));
+    assert!(!text.contains("quarantined") && !text.contains("\"entry\""));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_order_runs_on_the_named_order_thread_and_its_result_comes_back() -> TestResult {
+    let named = guard(run_on_order_thread(spawn_order, || std::thread::current().name().map(str::to_owned))).await??;
+    assert_eq!(named.as_deref(), Some(ORDER_THREAD_NAME));
+    Ok(())
+}
+
+
+#[test]
+fn a_result_nobody_awaits_is_logged_not_fatal() -> TestResult {
+    let _logging = scoped_logging();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    drop(receiver);
+    deliver(sender, STAGING_ATTEMPTS);
+    Ok(())
+}
+
+
+#[test]
+fn the_staging_attempts_are_four() -> TestResult {
+    assert_eq!(STAGING_ATTEMPTS, TWO * TWO);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_outcome_that_cannot_be_audited_after_the_intent_is_logged_not_fatal() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let (path, target) = put(&rig, "leaf", CONTENT)?;
+    let (real, log_path) = audit_of(&rig)?;
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let intent_only: Box<SharedAuditFn> = Box::new(move |entry| {
+        if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            real(entry)
+        } else {
+            Err(core_audit::error::AuditError::LogPoisoned)
+        }
+    });
+    guard(settle_quarantine(&rig.env, &rig.state, "t1", &*intent_only, SEQUENCE, target)).await?;
+    assert!(!path.exists());
+    let text = fs::read_to_string(&log_path)?;
+    assert!(text.contains("command.quarantine.started") && !text.contains("quarantined"));
     Ok(())
 }

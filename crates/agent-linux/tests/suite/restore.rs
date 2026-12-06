@@ -5,12 +5,13 @@ use agent_linux::cursor::open_state_dir;
 use agent_linux::model::StateDir;
 use agent_linux::quarantine::{
     default_limits, fault, open_unnamed, production_quarantine_env, quarantine, QuarantineEnv, QuarantineLimits, QuarantineTarget, Step, WORD_DIGEST,
-    WORD_INVALID, WORD_IO, WORD_NO_SUCH_FILE, WORD_PROTECTED, WORD_UNSUPPORTED_FS,
+    WORD_INVALID, WORD_IO, WORD_NO_SUCH_FILE, WORD_PROTECTED, WORD_UNSUPPORTED_FS, WORD_WORKER_LOST, WORD_WORKER_UNAVAILABLE,
 };
 use agent_linux::restore::{
     acl_absent, create_back, ensure_parent_unchanged, ensure_target_free, judge_vault_file, kept_fault, open_vault_file, parse_meta, restore,
-    restore_record, run_restore, settle_restore, strip_acl, verify_kept, Meta, RestoreTarget, Restored, MAX_META_BYTES, WORD_ENTRY_CORRUPT,
-    WORD_ENTRY_KEPT, WORD_MODE_NOT_KEPT, WORD_NO_SUCH_ENTRY, WORD_PARENT_CHANGED, WORD_RESTORE_WRITE, WORD_SETID_UNSUPPORTED, WORD_TARGET_EXISTS,
+    restore_record, restore_started_record, settle_restore, strip_acl, verify_kept, Meta, RestoreTarget, Restored, MAX_META_BYTES,
+    WORD_ENTRY_CORRUPT, WORD_ENTRY_KEPT, WORD_MODE_NOT_KEPT, WORD_NO_SUCH_ENTRY, WORD_PARENT_CHANGED, WORD_RESTORE_WRITE, WORD_SETID_UNSUPPORTED,
+    WORD_TARGET_EXISTS,
 };
 use core_audit::log::open_file_log;
 use core_audit::model::Outcome;
@@ -718,15 +719,6 @@ async fn the_blocking_side_restores_and_the_audit_names_the_outcome() -> TestRes
     settle_restore(&rig.env, &rig.state, "t1", &*audit, SEQUENCE, order(entry, CONTENT)).await;
     let text = fs::read_to_string(&log_path)?;
     assert!(text.contains("command.restore_quarantine") && text.contains("restored") && text.contains("no_such_entry"));
-    let failing: Box<SharedAuditFn> = Box::new(|_| Err(core_audit::error::AuditError::LogPoisoned));
-    settle_restore(&rig.env, &rig.state, "t1", &*failing, SEQUENCE, order(entry, CONTENT)).await;
-    assert_eq!(
-        run_restore(&rig.env, &rig.state, &order(entry, CONTENT))
-            .await
-            .err()
-            .map(|failed| failed.word),
-        Some(WORD_NO_SUCH_ENTRY)
-    );
     Ok(())
 }
 
@@ -1062,5 +1054,134 @@ fn a_name_taken_before_the_fallback_create_is_target_exists_and_stays() -> TestR
     rig.env.step = occupy_before;
     assert_eq!(word_of(restore(&rig.env, &rig.state, &order(entry, CONTENT))), WORD_TARGET_EXISTS);
     assert_eq!(fs::read(&path)?, b"occupant");
+    Ok(())
+}
+
+
+fn refusing_order(_work: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+    Err(io::Error::from(io::ErrorKind::WouldBlock))
+}
+
+
+fn dropping_order(_work: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+    Ok(())
+}
+
+
+fn unwinding_step(_step: Step, _parent: &OwnedFd, _name: &str) {
+    std::panic::resume_unwind(Box::new(WORD_WORKER_LOST));
+}
+
+
+async fn guard<Output>(future: impl std::future::Future<Output = Output>) -> Result<Output, Box<dyn std::error::Error>> {
+    Ok(tokio::time::timeout(Duration::from_secs(HANG_SECONDS), future).await?)
+}
+
+
+const HANG_SECONDS: u64 = 30;
+
+
+fn logged_audit(rig: &Rig) -> Result<(Box<SharedAuditFn>, PathBuf), Box<dyn std::error::Error>> {
+    let log_path = rig.dir.path().join("audit");
+    let log = Arc::new(open_file_log(&log_path)?);
+    Ok((shared_log_audit(&log), log_path))
+}
+
+
+#[tokio::test]
+async fn the_restore_intent_precedes_the_outcome_with_the_same_sequence() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
+    let (audit, log_path) = logged_audit(&rig)?;
+    guard(settle_restore(&rig.env, &rig.state, "t1", &*audit, SEQUENCE, order(entry, CONTENT))).await?;
+    assert!(path.exists());
+    let text = fs::read_to_string(&log_path)?;
+    let started = text.find("command.restore_quarantine.started");
+    let outcome = text.find("restored");
+    assert!(started.is_some() && outcome.is_some() && started < outcome);
+    assert!(text.contains("command-restore_quarantine-started-9") && text.contains("command-restore_quarantine-9"));
+    assert_eq!(restore_started_record("t1", SEQUENCE, entry).justification, Some(entry.to_string()));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_restore_intent_that_cannot_be_written_leaves_the_vault_alone() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
+    let failing: Box<SharedAuditFn> = Box::new(|_| Err(core_audit::error::AuditError::LogPoisoned));
+    guard(settle_restore(&rig.env, &rig.state, "t1", &*failing, SEQUENCE, order(entry, CONTENT))).await?;
+    assert!(!path.exists());
+    assert!(vault(&rig).join(format!("{entry}.meta")).exists());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_restore_thread_that_cannot_start_audits_worker_unavailable_and_keeps_the_vault() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
+    let (audit, log_path) = logged_audit(&rig)?;
+    let mut env = rig.env.clone();
+    env.order_spawn = refusing_order;
+    guard(settle_restore(&env, &rig.state, "t1", &*audit, SEQUENCE, order(entry, CONTENT))).await?;
+    assert!(!path.exists());
+    assert!(vault(&rig).join(format!("{entry}.meta")).exists());
+    let text = fs::read_to_string(&log_path)?;
+    assert!(text.contains("command.restore_quarantine.started") && text.contains(WORD_WORKER_UNAVAILABLE) && !text.contains("restored"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_restore_closure_dropped_unrun_is_worker_lost() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let (_path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
+    let (audit, log_path) = logged_audit(&rig)?;
+    let mut env = rig.env.clone();
+    env.order_spawn = dropping_order;
+    guard(settle_restore(&env, &rig.state, "t1", &*audit, SEQUENCE, order(entry, CONTENT))).await?;
+    assert!(fs::read_to_string(&log_path)?.contains(WORD_WORKER_LOST));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_restore_that_unwinds_is_worker_lost() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let (_path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
+    let (audit, log_path) = logged_audit(&rig)?;
+    let mut env = rig.env.clone();
+    env.step = unwinding_step;
+    guard(settle_restore(&env, &rig.state, "t1", &*audit, SEQUENCE, order(entry, CONTENT))).await?;
+    let text = fs::read_to_string(&log_path)?;
+    assert!(text.contains("command.restore_quarantine.started") && text.contains(WORD_WORKER_LOST) && !text.contains("restored"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_restore_outcome_that_cannot_be_audited_after_the_intent_is_logged_not_fatal() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig()?;
+    let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
+    let (real, log_path) = logged_audit(&rig)?;
+    let first = std::sync::atomic::AtomicBool::new(true);
+    let intent_only: Box<SharedAuditFn> = Box::new(move |record| {
+        if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            real(record)
+        } else {
+            Err(core_audit::error::AuditError::LogPoisoned)
+        }
+    });
+    guard(settle_restore(&rig.env, &rig.state, "t1", &*intent_only, SEQUENCE, order(entry, CONTENT))).await?;
+    assert!(path.exists());
+    let text = fs::read_to_string(&log_path)?;
+    assert!(text.contains("command.restore_quarantine.started") && !text.contains("restored"));
     Ok(())
 }

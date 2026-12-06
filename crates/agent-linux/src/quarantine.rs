@@ -1,6 +1,8 @@
 use crate::model::{LinuxFile, StateDir, MOUNT_PATH, NFT_PATH, NSENTER_PATH, OSQUERYI_PATH, PRLIMIT_PATH, SYSTEMCTL_PATH, UMOUNT_PATH, UNSHARE_PATH};
 use crate::reboot::SHUTDOWN_PATH;
-use crate::types::{CountFn, CountSpawnFn, FileId, FillFn, LeafOpenFn, MountTypeFn, QuarantineStepFn, QuarantineWriteFn, SyncDirFn, UnnamedFn};
+use crate::types::{
+    CountFn, CountSpawnFn, FileId, FillFn, LeafOpenFn, MountTypeFn, OrderSpawnFn, QuarantineStepFn, QuarantineWriteFn, SyncDirFn, UnnamedFn,
+};
 use agent_channel::agent_app::AgentFile;
 use agent_command::action::validate_quarantine;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
@@ -37,6 +39,9 @@ pub const STAGING_RANDOM_BYTES: usize = 8;
 
 
 pub const COUNT_THREAD_NAME: &str = "quarantine-count";
+
+
+pub const ORDER_THREAD_NAME: &str = "quarantine-order";
 
 
 pub const COUNT_UNAVAILABLE: &str = "unavailable";
@@ -233,7 +238,10 @@ pub const WORD_CHANGED_NOT_RESTORED: &str = "changed_not_restored";
 pub const WORD_OTHER_LINK: &str = "other_link_remains";
 
 
-pub const WORD_WORKER: &str = "worker_failed";
+pub const WORD_WORKER_UNAVAILABLE: &str = "worker_unavailable";
+
+
+pub const WORD_WORKER_LOST: &str = "worker_lost";
 
 
 /// Where an order is: after the leaf pin, after the read, before and after the rename of the original; the hook of a test runs at each point.
@@ -307,6 +315,7 @@ pub struct QuarantineEnv {
     pub count: CountFn,
     pub fill: FillFn,
     pub spawn: CountSpawnFn,
+    pub order_spawn: OrderSpawnFn,
     pub count_slot: Arc<AtomicBool>,
     pub running_audit: Arc<core_config::types::SharedAuditFn>,
 }
@@ -380,13 +389,6 @@ impl From<io::Error> for Fault {
         error
             .raw_os_error()
             .map_or_else(|| fault(WORD_IO), |code| Errno::from_raw_os_error(code).into())
-    }
-}
-
-
-impl From<tokio::task::JoinError> for Fault {
-    fn from(_error: tokio::task::JoinError) -> Self {
-        fault(WORD_WORKER)
     }
 }
 
@@ -478,6 +480,7 @@ pub fn production_quarantine_env(
         count: count_running,
         fill: fill_random,
         spawn: spawn_named,
+        order_spawn: spawn_order,
         count_slot: Arc::new(AtomicBool::new(false)),
         running_audit,
     }
@@ -1047,6 +1050,15 @@ pub fn fill_random(_attempt: usize, buffer: &mut [u8]) -> io::Result<()> {
 }
 
 
+/// Runs the order on a named thread outside the blocking pool; the handle is dropped, the thread detached.
+pub fn spawn_order(work: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name(ORDER_THREAD_NAME.to_owned())
+        .spawn(work)
+        .map(|_handle| ())
+}
+
+
 /// Runs the closure on a named thread; the handle is dropped, the thread detached.
 pub fn spawn_named(work: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
     std::thread::Builder::new()
@@ -1196,14 +1208,59 @@ pub fn quarantine(env: &QuarantineEnv, state: &StateDir, target: &QuarantineTarg
 }
 
 
-/// Runs the order on the blocking pool with its own copies, so the worker never blocks the channel.
+/// Hands the result to the awaiting worker; a worker that stopped waiting is logged.
+pub fn deliver<Output>(sender: tokio::sync::oneshot::Sender<Output>, value: Output) {
+    sender
+        .send(value)
+        .map_err(|_lost| ())
+        .inspect_err(|()| tracing::warn!("order result not awaited"))
+        .ok();
+}
+
+
+/// The fault of an order thread that could not start: the original is untouched.
+pub fn unavailable_fault(error: &io::Error) -> Fault {
+    let kind = error.kind();
+    tracing::error!(?kind, "order thread not started");
+    Fault {
+        errno: error.raw_os_error(),
+        ..fault(WORD_WORKER_UNAVAILABLE)
+    }
+}
+
+
+/// Runs the work on its own named thread and awaits its result; a thread that cannot start or ends without a result is a fault.
+pub async fn run_on_order_thread<Output: Send + 'static>(
+    spawn: OrderSpawnFn,
+    work: impl FnOnce() -> Output + Send + 'static,
+) -> Result<Output, Fault> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    spawn(Box::new(move || deliver(sender, work()))).map_err(|error| unavailable_fault(&error))?;
+    receiver.await.map_err(|_lost| fault(WORD_WORKER_LOST))
+}
+
+
+/// Runs the order on its own thread with its own copies, so the worker never blocks the channel.
 pub async fn run_quarantine(env: &QuarantineEnv, state: &StateDir, target: &QuarantineTarget) -> Result<Done, Fault> {
     let owned_env = env.clone();
     let owned_state = StateDir {
         handle: state.handle.try_clone()?,
     };
     let owned_target = target.clone();
-    tokio::task::spawn_blocking(move || quarantine(&owned_env, &owned_state, &owned_target)).await?
+    run_on_order_thread(env.order_spawn, move || quarantine(&owned_env, &owned_state, &owned_target)).await?
+}
+
+
+/// The write-ahead record: the intent only, written and synced before the first change; no outcome record for its sequence means the file state is unknown.
+pub fn quarantine_started_record(tenant: &str, sequence: u64, path: &str) -> NewEntry {
+    command_entry(
+        tenant,
+        sequence,
+        "command.quarantine.started",
+        Outcome::Success,
+        None,
+        vec![("path", path.to_owned())],
+    )
 }
 
 
@@ -1317,6 +1374,24 @@ pub fn run_count(env: QuarantineEnv, tenant: String, sequence: u64, done: Done, 
 
 /// Runs a quarantine and audits it; the count of running processes runs on its own thread, never on the worker.
 pub async fn settle_quarantine(
+    env: &QuarantineEnv,
+    state: &StateDir,
+    tenant: &str,
+    audit: &core_config::types::SharedAuditFn,
+    sequence: u64,
+    target: QuarantineTarget,
+) {
+    let intent = audit(quarantine_started_record(tenant, sequence, &target.path));
+    if let Err(error) = intent {
+        tracing::error!(sequence, %error, "quarantine intent not recorded, order not run");
+    } else {
+        run_settled_quarantine(env, state, tenant, audit, sequence, target).await;
+    }
+}
+
+
+/// Runs the order once its intent is recorded, and audits the outcome.
+pub async fn run_settled_quarantine(
     env: &QuarantineEnv,
     state: &StateDir,
     tenant: &str,

@@ -267,3 +267,8 @@ pub type FillFn = fn(usize, &mut [u8]) -> std::io::Result<()>;
 /// Starts the count work on a thread (production: a named `std::thread`); a test double refuses.
 #[cfg(target_os = "linux")]
 pub type CountSpawnFn = fn(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>;
+
+
+/// Starts an order on a thread of its own (production: a named `std::thread`); a test double refuses or drops the work.
+#[cfg(target_os = "linux")]
+pub type OrderSpawnFn = fn(Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()>;
