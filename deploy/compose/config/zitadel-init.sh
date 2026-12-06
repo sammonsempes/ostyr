@@ -19,13 +19,8 @@ readonly READY_PAUSE=2
 readonly TOKEN_LIFETIME=300
 readonly MAX_RESPONSE_BYTES=1048576
 readonly MESSAGE_BYTES=200
-readonly TOTP_STEP=30
-readonly TOTP_DIGITS_MODULUS=1000000
 readonly MIN_PASSWORD_LENGTH=8
 readonly SETUP_HUMAN=setup-human@ostyr-instance-admin.zitadel
-readonly HMAC_BLOCK=64
-readonly HMAC_INNER_PAD=54
-readonly HMAC_OUTER_PAD=92
 readonly TENANT_PATTERN='^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$'
 readonly RESERVED_TENANTS='all platform'
 readonly RECOVERY='to reprovision, remove the directory secrets/zitadel-settings/ on the host and run docker compose run --rm zitadelinit'
@@ -46,6 +41,7 @@ readonly PASSKEY_DIR=/run/zitadel-passkey
 readonly PASSKEY_RP_FILE=/run/passkey-rp/passkey-rp.yaml
 readonly RP_PATTERN='^rp_id: [a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$'
 readonly PASSKEY_PORT=9445
+readonly WEB_PORT=9443
 readonly PASSKEY_RP_NAME=Ostyr
 readonly ENROL_TOKEN_FILE="$PASSKEY_DIR/enrol-client.pat"
 readonly STAGED_ENROL="$PASSKEY_DIR/.enrol-client.pat.new"
@@ -226,6 +222,42 @@ set_policies() {
     must PUT /admin/v1/policies/password/complexity '' "{\"minLength\":$MIN_PASSWORD_LENGTH,\"hasUppercase\":true,\"hasLowercase\":true,\"hasNumber\":true,\"hasSymbol\":true}"
 }
 
+org_login_policy_body() {
+    jq -n -c '{allowUsernamePassword:false,allowRegister:false,allowExternalIdp:false,forceMfa:false,forceMfaLocalOnly:false,passwordlessType:"PASSWORDLESS_TYPE_ALLOWED",
+        hidePasswordReset:true,ignoreUnknownUsernames:true,allowDomainDiscovery:false,disableLoginWithEmail:true,disableLoginWithPhone:true}'
+}
+
+org_login_policy_unchanged() {
+    local body="$1"
+    jq -e --argjson want "$body" '.policy as $p | ($p.isDefault // false) == false and ($want | to_entries | all(.value as $value | ($p[.key] // false) == $value))' \
+        "$WORK/response" >/dev/null
+}
+
+set_org_login_policy() {
+    local method=PUT body
+    body="$(org_login_policy_body)"
+    must GET /management/v1/policies/login "$ORG_ID"
+    if [ "$(jq -r '.policy.isDefault // false' "$WORK/response")" = true ]; then
+        method=POST
+    fi
+    if org_login_policy_unchanged "$body"; then
+        printf 'org login policy unchanged\n'
+    else
+        must "$method" /management/v1/policies/login "$ORG_ID" "$body"
+    fi
+    must GET "/v2/settings/login?ctx.orgId=$ORG_ID"
+    jq -e '.settings as $s | $s.resourceOwnerType == "RESOURCE_OWNER_TYPE_ORG" and $s.passkeysType == "PASSKEYS_TYPE_ALLOWED" and ($s.allowUsernamePassword // false) == false
+        and ($s.allowRegister // false) == false and ($s.allowExternalIdp // false) == false and ($s.forceMfa // false) == false and ($s.secondFactors // []) == []
+        and ($s.multiFactors // []) == [] and $s.ignoreUnknownUsernames == true' "$WORK/response" >/dev/null \
+        || fail 'the tenant organisation login policy did not read back as passkey-only'
+}
+
+check_org_login_policy() {
+    must GET "/v2/settings/login?ctx.orgId=$1"
+    jq -e '.settings as $s | $s.resourceOwnerType != "RESOURCE_OWNER_TYPE_ORG" or ((($s.secondFactors // []) | length) == 0 and (($s.multiFactors // []) | length) == 0)' "$WORK/response" >/dev/null \
+        || fail 'the live tenant organisation login policy lists a second or multi factor: refused before any write'
+}
+
 recorded_value() {
     sed -n "s/^$2: //p" "$1" 2>/dev/null | head -n 1
 }
@@ -342,6 +374,7 @@ check_live_state() {
     check_recorded_settings "$live_org"
     check_decoy_free "$live_org"
     if [ -n "$live_org" ]; then
+        check_org_login_policy "$live_org"
         must POST /management/v1/projects/_search "$live_org" "$(jq -n --arg name "$PROJECT" '{queries:[{nameQuery:{name:$name,method:"TEXT_QUERY_METHOD_EQUALS"}}]}')"
         LIVE_PROJECT_ID="$(jq -r '.result[0].id // empty' "$WORK/response")"
     fi
@@ -408,75 +441,13 @@ find_or_create_application() {
     fi
 }
 
-base32_to_hex() {
-    printf '%s' "$1" | tr 'a-z' 'A-Z' | awk 'BEGIN { alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567" }
-        { for (i = 1; i <= length($0); i++) { value = index(alphabet, substr($0, i, 1)) - 1; for (bit = 4; bit >= 0; bit--) { printf "%d", int(value / 2 ^ bit) % 2 } } }' \
-        | awk '{ for (i = 1; i + 7 <= length($0); i += 8) { printf "%02x", strtonum_bits(substr($0, i, 8)) } }
-        function strtonum_bits(bits,    n, j) { n = 0; for (j = 1; j <= 8; j++) { n = n * 2 + substr(bits, j, 1) } return n }'
-}
-
-counter_bytes() {
-    local shift_bits
-    for shift_bits in 56 48 40 32 24 16 8 0; do
-        printf "\\$(printf '%03o' "$((($1 >> shift_bits) & 255))")"
-    done
-}
-
-hex_to_binary() {
-    local rest="$1" pair
-    while [ -n "$rest" ]; do
-        pair="${rest%"${rest#??}"}"
-        rest="${rest#??}"
-        printf "\\$(printf '%03o' "$((0x$pair))")"
-    done
-}
-
-xor_pad() {
-    printf '%s' "$1" | awk -v pad="$2" -v block="$HMAC_BLOCK" 'function xor8(a, b,    result, bit, weight) {
-            result = 0
-            for (bit = 0; bit < 8; bit++) { weight = 2 ^ bit; if ((int(a / weight) % 2) != (int(b / weight) % 2)) { result += weight } }
-            return result
-        }
-        { digits = "0123456789abcdef"; used = length($0) / 2; if (used > block) { exit 1 }
-          for (i = 0; i < block; i++) {
-              key_byte = 0
-              if (i < used) { key_byte = (index(digits, substr($0, 2 * i + 1, 1)) - 1) * 16 + index(digits, substr($0, 2 * i + 2, 1)) - 1 }
-              mixed = xor8(key_byte, pad); printf "%s%s", substr(digits, int(mixed / 16) + 1, 1), substr(digits, mixed % 16 + 1, 1)
-          } }'
-}
-
-sha1_hex() {
-    openssl dgst -sha1 -binary | od -An -tx1 | tr -d ' \n'
-}
-
-totp_code() {
-    local key_hex="$1" inner_pad outer_pad inner_digest hex_digest offset truncated
-    inner_pad="$(xor_pad "$key_hex" "$HMAC_INNER_PAD")" || fail 'the TOTP key is longer than one HMAC block'
-    outer_pad="$(xor_pad "$key_hex" "$HMAC_OUTER_PAD")" || fail 'the TOTP key is longer than one HMAC block'
-    inner_digest="$({ hex_to_binary "$inner_pad"; counter_bytes "$(($(date +%s) / TOTP_STEP))"; } | sha1_hex)"
-    hex_digest="$({ hex_to_binary "$outer_pad"; hex_to_binary "$inner_digest"; } | sha1_hex)"
-    offset="$((0x$(printf '%s' "$hex_digest" | cut -c40)))"
-    truncated="$((0x$(printf '%s' "$hex_digest" | cut -c$((offset * 2 + 1))-$((offset * 2 + 8))) & 0x7fffffff))"
-    printf '%06d' "$((truncated % TOTP_DIGITS_MODULUS))"
-}
-
 ensure_decoy() {
-    local secret key_hex
     must POST /v2/users '' "$(jq -n --arg user "$DECOY_USER" --arg org "$ORG_ID" '{queries:[{userNameQuery:{userName:$user,method:"TEXT_QUERY_METHOD_EQUALS"}},{organizationIdQuery:{organizationId:$org}}]}')"
     DECOY_ID="$(jq -r '.result[0].userId // empty' "$WORK/response")"
     if [ -z "$DECOY_ID" ]; then
-        printf 'Aa1!%s' "$(openssl rand -base64 24)" >"$WORK/decoy-password"
-        must POST /v2/users/human '' "$(jq -n --arg user "$DECOY_USER" --arg org "$ORG_ID" --rawfile password "$WORK/decoy-password" '{
-            username:$user,organization:{orgId:$org},profile:{givenName:"Decoy",familyName:"User"},
-            email:{email:($user + "@decoy.invalid"),isVerified:true},password:{password:$password,changeRequired:false}}')"
-        rm -f "$WORK/decoy-password"
+        must POST /v2/users/human '' "$(jq -n --arg user "$DECOY_USER" --arg org "$ORG_ID" '{
+            username:$user,organization:{orgId:$org},profile:{givenName:"Decoy",familyName:"User"},email:{email:($user + "@decoy.invalid"),isVerified:true}}')"
         DECOY_ID="$(jq -r .userId "$WORK/response")"
-        must POST "/v2/users/$DECOY_ID/totp" '' '{}'
-        secret="$(jq -r .secret "$WORK/response")"
-        key_hex="$(base32_to_hex "$secret")"
-        printf '%s' "$(totp_code "$key_hex")" >"$WORK/decoy-code"
-        must POST "/v2/users/$DECOY_ID/totp/verify" '' "$(jq -n --rawfile code "$WORK/decoy-code" '{code:$code}')"
-        rm -f "$WORK/decoy-code"
     fi
 }
 
@@ -599,13 +570,16 @@ write_settings() {
     for role in $BUILT_IN_ROLES; do
         printf '  %s: [%s]\n' "$role" "$role" >>"$STAGED_OIDC"
     done
-    printf 'additional_audiences: [%s]\norganisation_id: %s\nmfa_amr: [pwd, otp]\n' "$PROJECT_ID" "$ORG_ID" >>"$STAGED_OIDC"
+    printf 'additional_audiences: [%s]\norganisation_id: %s\nmfa_amr: [mfa]\n' "$PROJECT_ID" "$ORG_ID" >>"$STAGED_OIDC"
     printf 'base_url: %s\nlogin_client_token_file: /run/secrets/zitadel_login_token\nca_file: /run/secrets/pg_ca\ntenant: %s\norganisation_id: %s\norganisation_domain: %s\nproject_id: %s\nrole_claim: %s\ndecoy_user: %s\n' \
         "$ISSUER" "$TENANT" "$ORG_ID" "$ORG_DOMAIN" "$PROJECT_ID" "$ROLE_CLAIM" "$DECOY_USER" >"$STAGED_LOGIN"
     printf 'project: %s\napplication: %s\ndecoy_user_id: %s\nclient_secret_client_id: %s\n' "$PROJECT" "$APPLICATION" "$DECOY_ID" "$CLIENT_ID" >>"$STAGED_LOGIN"
     printf 'enrol_user: %s\nenrol_user_id: %s\nenrol_pat_id: %s\n' "$ENROL_USER" "$ENROL_ID" "$ENROL_PAT_ID" >>"$STAGED_LOGIN"
     printf 'base_url: %s\nlogin_base_uri: %s\norganisation_id: %s\ntenant: %s\ndecoy_user: %s\nlogin_client_token_file: /run/secrets/zitadel_login_token\nca_file: /run/secrets/pg_ca\n' \
         "$ISSUER" "$LOGIN_BASE_URI" "$ORG_ID" "$TENANT" "$DECOY_USER" >"$STAGED_PLATFORM"
+    if [ -n "$RP_ID" ]; then
+        printf 'rp_id: %s\nrp_origin: https://%s:%s\n' "$RP_ID" "$RP_ID" "$WEB_PORT" >>"$STAGED_PLATFORM"
+    fi
     if [ -e "$STAGED_SECRET" ]; then
         mv -f "$STAGED_SECRET" "$SETTINGS_DIR/oidc-client-secret"
     fi
@@ -631,7 +605,7 @@ write_passkey_files() {
     if [ -e "$STAGED_ENROL" ]; then
         mv -f "$STAGED_ENROL" "$ENROL_TOKEN_FILE"
     fi
-    printf 'enrol_user_id: %s\nenrol_pat_id: %s\n' "$ENROL_ID" "$ENROL_PAT_ID" >"$STAGED_IDS"
+    printf 'enrol_user_id: %s\nenrol_pat_id: %s\ndecoy_user_id: %s\n' "$ENROL_ID" "$ENROL_PAT_ID" "$DECOY_ID" >"$STAGED_IDS"
     mv -f "$STAGED_IDS" "$ENROL_IDS_FILE"
     if [ -n "$RP_ID" ]; then
         printf 'pg_settings: /etc/ostyr/pg.yaml\nzitadel_base_url: %s\ncredential_token_file: /run/ostyr-passkey/enrol-client.pat\nrecorded_ids_file: /run/ostyr-passkey/enrol-ids.yaml\nca_file: /run/secrets/pg_ca\n' \
@@ -662,6 +636,7 @@ find_or_create_organisation
 delete_setup_humans
 set_features
 set_policies
+set_org_login_policy
 find_or_create_project
 find_or_create_application
 ensure_decoy

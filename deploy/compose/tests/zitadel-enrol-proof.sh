@@ -26,6 +26,7 @@ recorded() {
 
 mkdir -p "$WORK/explore"
 sed -n '/^validate_provisioning$/q;p' config/zitadel-init.sh >"$WORK/explore/lib.sh"
+sed -n '/^readonly TOTP_STEP=/p;/^readonly TOTP_DIGITS_MODULUS=/p;/^readonly HMAC_BLOCK=/p;/^readonly HMAC_INNER_PAD=/p;/^readonly HMAC_OUTER_PAD=/p;/^base32_to_hex() {$/,/^}$/p;/^counter_bytes() {$/,/^}$/p;/^hex_to_binary() {$/,/^}$/p;/^xor_pad() {$/,/^}$/p;/^sha1_hex() {$/,/^}$/p;/^totp_code() {$/,/^}$/p' config/zitadel-admin.sh >>"$WORK/explore/lib.sh"
 printf 'ISSUER=https://zitadel:8080\nBASE=$ISSUER\nDECOY_USER=ostyr-decoy\nfetch_token\n' >>"$WORK/explore/lib.sh"
 cp tests/zitadel-enrol-inner.sh "$WORK/explore/inner.sh"
 cp tests/zitadel-enrol-mutate.sh "$WORK/explore/mutate.sh"
