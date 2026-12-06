@@ -3,13 +3,14 @@ use crate::schedule::MAX_GRACE_SECONDS;
 use crate::stat_model::{validate_stat_hunts, StatHunt};
 use crate::tick::{check_limits, TickError, TickLimits, DEFAULT_MAX_RUNS, DEFAULT_MAX_RUNS_PER_TICK, DEFAULT_MAX_TENANTS};
 use core_config::error::ConfigError;
+use core_config::heartbeat::check_heartbeat_path;
 use core_config::load::load_file;
 use core_config::reload::{open_engine, ReloadContext, ReloadEngine, Subscriber};
 use core_config::types::{ConfigState, SharedAuditFn};
 use intel_feeds::config::ClickhouseConfig;
 use metric_alerts::fetch::{load_fetch_settings, FetchError};
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 
@@ -46,6 +47,8 @@ pub struct HuntSettings {
     pub stat_hunts: Vec<StatHunt>,
     #[serde(default)]
     pub intel_trigger: Option<IntelTrigger>,
+    #[serde(default)]
+    pub heartbeat_file: Option<PathBuf>,
 }
 
 
@@ -67,6 +70,10 @@ pub enum HuntSettingsError {
     Intel(#[from] IntelTriggerError),
     #[error("intel_trigger: the hunt ClickHouse settings could not be read")]
     LoaderSettings(#[source] FetchError),
+    #[error("heartbeat_file can only change with a restart")]
+    HeartbeatStartOnly,
+    #[error("heartbeat_file {0}")]
+    Heartbeat(&'static str),
     #[error("tick limits refused")]
     Limits(#[from] TickError),
 }
@@ -116,6 +123,14 @@ pub fn validate_intel(settings: &HuntSettings) -> Result<(), HuntSettingsError> 
 }
 
 
+/// The path rules of `heartbeat_file`: absolute, bounded, and neither the settings file nor `pg_settings` nor `audit_file`.
+pub fn validate_heartbeat(settings: &HuntSettings, settings_file: &Path) -> Result<(), HuntSettingsError> {
+    settings.heartbeat_file.as_ref().map_or(Ok(()), |path| {
+        check_heartbeat_path(path, settings_file, &[&settings.pg_settings, &settings.audit_file]).map_err(HuntSettingsError::Heartbeat)
+    })
+}
+
+
 /// The readers the settings name, none when the trigger is off.
 pub fn readers_of(settings: &HuntSettings) -> Vec<ClickhouseConfig> {
     settings.intel_trigger.as_ref().map_or_else(Vec::new, |trigger| trigger.readers.clone())
@@ -134,6 +149,7 @@ pub fn hunt_state(settings: &HuntSettings) -> ConfigState {
         ("max_runs_per_tick", settings.max_runs_per_tick.to_string()),
         ("stat_hunts", format!("{:?}", settings.stat_hunts)),
         ("intel_trigger", format!("{:?}", settings.intel_trigger)),
+        ("heartbeat_file", format!("{:?}", settings.heartbeat_file)),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
@@ -141,18 +157,33 @@ pub fn hunt_state(settings: &HuntSettings) -> ConfigState {
 }
 
 
-/// Validates a reload: the bounds, and `pg_settings`, `audit_file` and the intel readers equal to the ones the service started with.
-pub fn hunt_subscriber(started_with: PathBuf, started_audit: PathBuf, started_readers: Vec<ClickhouseConfig>) -> Subscriber<HuntSettings> {
+/// What a reload must leave as the service started: the start-only values.
+#[derive(Debug, Clone)]
+pub struct StartedWith {
+    pub settings_file: PathBuf,
+    pub pg_settings: PathBuf,
+    pub audit_file: PathBuf,
+    pub readers: Vec<ClickhouseConfig>,
+    pub heartbeat_file: Option<PathBuf>,
+}
+
+
+/// Validates a reload: the bounds, and `pg_settings`, `audit_file`, the intel readers and `heartbeat_file` equal to the ones the service started with.
+pub fn hunt_subscriber(started: StartedWith) -> Subscriber<HuntSettings> {
     Subscriber {
         section: HUNT_SECTION.to_owned(),
         validate: Box::new(move |config| {
             validate_hunt(config)?;
-            (config.pg_settings == started_with && config.audit_file == started_audit)
+            validate_heartbeat(config, &started.settings_file)?;
+            (config.pg_settings == started.pg_settings && config.audit_file == started.audit_file)
                 .then_some(())
                 .ok_or(HuntSettingsError::StartOnly)?;
-            (readers_of(config) == started_readers)
+            (readers_of(config) == started.readers)
                 .then_some(())
                 .ok_or(HuntSettingsError::IntelStartOnly)?;
+            (config.heartbeat_file == started.heartbeat_file)
+                .then_some(())
+                .ok_or(HuntSettingsError::HeartbeatStartOnly)?;
             Ok(())
         }),
         apply: Box::new(|_config| ()),
@@ -175,6 +206,14 @@ pub fn open_hunt_from(
     context: ReloadContext,
 ) -> Result<ReloadEngine<HuntSettings>, OpenError> {
     validate_hunt(&first)?;
+    validate_heartbeat(&first, &path)?;
+    let started = StartedWith {
+        settings_file: path.clone(),
+        pg_settings: first.pg_settings.clone(),
+        audit_file: first.audit_file.clone(),
+        readers: readers_of(&first),
+        heartbeat_file: first.heartbeat_file.clone(),
+    };
     let seeded = AtomicBool::new(false);
     let seed = first.clone();
     let loader = move || {
@@ -185,8 +224,6 @@ pub fn open_hunt_from(
         }
     };
     let mut engine = open_engine(Box::new(loader), hunt_state, Vec::new(), audit, context)?;
-    engine
-        .subscribers
-        .push(hunt_subscriber(first.pg_settings.clone(), first.audit_file.clone(), readers_of(&first)));
+    engine.subscribers.push(hunt_subscriber(started));
     Ok(engine)
 }

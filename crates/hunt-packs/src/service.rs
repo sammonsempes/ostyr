@@ -1,5 +1,6 @@
 use crate::clock::{judge, ClockGuard, Verdict};
 use crate::error::{shown_path, shown_text};
+use crate::heartbeat::{pause_beating, touch_heartbeat, Heartbeat};
 use crate::packs::load_packs_partial;
 use crate::settings::{tick_limits, HuntSettings};
 use crate::stat_model::merge_stat_packs;
@@ -159,21 +160,19 @@ where
 }
 
 
-/// Sleeps `seconds`, woken early by `stop`; a dropped sender counts as a stop.
-pub async fn pause(sleep: &mut SleepFn<'_>, stop: &mut Receiver<bool>, seconds: u64) -> bool {
-    tokio::select! {
-        () = sleep(seconds) => false,
-        changed = stop.changed() => changed.is_err(),
-    }
+/// What tells the loop to end and what shows it alive: the stop watch and the heartbeat file.
+pub struct Liveness<'live> {
+    pub stop: &'live mut Receiver<bool>,
+    pub heartbeat: &'live mut Heartbeat,
 }
 
 
-/// The loop: `while !stopped && rounds < max_ticks`, each round one reload, one clock check, at most one tick, then a sleep.
+/// The loop: `while !stopped && rounds < max_ticks`, each round one reload, one clock check, at most one tick, a heartbeat touch, then a sleep that touches every heartbeat period.
 pub async fn run_service<Executor, Pending>(
     source: &SettingsSource<'_>,
     clock: &mut ClockFn<'_>,
     sleep: &mut SleepFn<'_>,
-    stop: &mut Receiver<bool>,
+    live: &mut Liveness<'_>,
     max_ticks: u64,
     exec: &mut Executor,
     hooks: &mut Hooks<'_>,
@@ -188,9 +187,10 @@ where
         closed: false,
         refused_digest: None,
     };
-    while !state.closed && !*stop.borrow() && state.report.rounds < max_ticks.min(MAX_ROUNDS) {
+    while !state.closed && !*live.stop.borrow() && state.report.rounds < max_ticks.min(MAX_ROUNDS) {
         let seconds = round(source, clock, exec, hooks, &mut state).await;
-        state.closed = pause(sleep, stop, seconds).await;
+        touch_heartbeat(live.heartbeat);
+        state.closed = pause_beating(sleep, live.stop, seconds, live.heartbeat).await;
     }
     let ServiceState { report, .. } = state;
     let (rounds, ticks) = (report.rounds, report.ticks);
