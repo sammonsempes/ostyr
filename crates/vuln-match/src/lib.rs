@@ -20,6 +20,7 @@ pub mod rematch;
 pub mod scoring;
 pub mod serve;
 pub mod service;
+pub mod source;
 pub mod store;
 pub mod text;
 pub mod types;

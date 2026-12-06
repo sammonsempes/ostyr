@@ -44,5 +44,13 @@ pub type StartRead = fn(&std::path::Path) -> Result<crate::service::ServiceSetti
 pub type FindingKey = (String, String, String, String);
 
 
+/// The settings check of one round, given the reader's limit pairs.
+pub type ProfileFn<'a> = dyn Fn(&[(&'static str, String)]) -> Result<(), crate::error::SourceError> + 'a;
+
+
+/// One statement to the event store: the reply body, at most `Call.max_body_bytes` plus one byte.
+pub type SendFn<'a> = dyn Fn(&crate::source::Call) -> Result<Vec<u8>, crate::error::SourceError> + 'a;
+
+
 /// What the signal thread runs for each received signal.
 pub type SignalHandler = Box<dyn Fn(std::os::raw::c_int) + Send>;
