@@ -1,7 +1,7 @@
 //! The retro thread: its own PostgreSQL connection, rounds of a few steps, the interrupt read before each step, one step never cut.
 
 use crate::error::{CursorError, DetectionError, SinkError};
-use crate::model::{AlertRecord, RetroAdapters, RetroParts, RetroService};
+use crate::model::{AlertRecord, EndGuard, RetroAdapters, RetroParts, RetroService};
 use crate::pg::{open_pg_store, system_micros};
 use crate::retro::{RetroQuery, RetroSettings};
 use crate::retro_cursor::{prune_tenants, RetroCursors};
@@ -164,6 +164,13 @@ pub fn pause(stop: &dyn Fn() -> bool, sleep: &dyn Fn(Duration)) {
 }
 
 
+impl Drop for EndGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+
 /// A loop that ends without a stop is named at once, not only when the service joins it.
 pub fn log_end(rounds: u64, stopped: bool) {
     if stopped {
@@ -206,12 +213,15 @@ pub fn spawn_retro(parts: RetroParts, stop: Arc<SharedStopFn>, adapters: RetroAd
     };
     let done = Arc::new(AtomicBool::new(false));
     let seen_by_thread = Arc::clone(&done);
+    let ended = Arc::new(AtomicBool::new(false));
+    let guard = EndGuard(Arc::clone(&ended));
     let thread = thread::Builder::new()
         .name(THREAD_NAME.to_owned())
         .spawn(move || {
+            let _ends_with_the_thread = &guard;
             let halted = move || stop() || seen_by_thread.load(Ordering::SeqCst);
             retro_loop(&service, &adapters, state, &halted, (system_clock, &real_sleep, MAX_RETRO_ROUNDS));
         })
         .map_err(DetectionError::RetroThread)?;
-    Ok(crate::model::RetroHandle { thread, done })
+    Ok(crate::model::RetroHandle { thread, done, ended })
 }

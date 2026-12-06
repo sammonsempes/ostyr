@@ -1,5 +1,6 @@
 use crate::detect::{checkpoint_if_dirty, detection_sink, new_detector, save_all};
 use crate::error::DetectionError;
+use crate::heartbeat::{pulse_once, real_now, Beating, Pulse};
 use crate::model::{
     AlertStore, CommitPolicy, Detector, RetroParts, SinkKind, INGEST_REQUEST_ID, MAX_ALERTS_PER_BATCH, MAX_COMMIT_ATTEMPTS, MAX_ROTATED_FILES,
     MAX_STORED_ALERTS, MAX_TENANTS, MODULE, PG_REQUEST_ID, RETRO_REQUEST_ID, RULES_REQUEST_ID,
@@ -7,13 +8,16 @@ use crate::model::{
 use crate::pg::{open_pg_store, system_micros};
 use crate::reload_signals::{early_reloads, spawn_reload, stop_reloads};
 use crate::retro_start::{finish_retro, real_adapters, start_retro};
-use crate::settings::{fixed_paths, load_detection_file, open_ingest, open_pg_engine, open_retro_engine, open_rules_engine};
+use crate::settings::{
+    check_heartbeat_setting, fixed_paths, heartbeat_others, load_detection_file, open_ingest, open_pg_engine, open_retro_engine, open_rules_engine,
+};
 use crate::state_dir::open_state_dir;
 use crate::store::open_alert_store;
 use crate::types::{AlertSinkFn, ClockFn, ReloadGuard, SharedStopFn, SleepFn};
 use agent_channel::app::{alerting_audit, debounce, reload_context, shared_log_audit};
 use core_audit::log::open_file_log;
 use core_audit::tenant::AUDIT_TENANT;
+use core_config::heartbeat::{beat, remove_stale};
 use core_config::reload::ReloadEngine;
 use core_config::watch::{stop_watcher, watch_files};
 use siem_ingest::batcher::{new_batcher, real_sleep, system_clock};
@@ -22,6 +26,7 @@ use siem_ingest::nats::nats_wiring;
 use siem_ingest::pipeline::{new_pipeline, run_loop};
 use siem_ingest::settings::IngestSettings;
 use siem_ingest::types::StopFn;
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -39,9 +44,28 @@ pub fn detection_pipeline(
 
 /// Runs the bus loop until `stop`, saving the windows after every cycle that committed a batch (so after its acknowledgement) and once at the end.
 pub fn run_detection(pipeline: &mut Pipeline, detector: Arc<Detector>, stop: Box<StopFn>) -> Result<LoopReport, DetectionError> {
+    let beating = Beating {
+        path: None,
+        now: Box::new(real_now),
+        touch: beat,
+        retro_ended: None,
+    };
+    run_detection_beating(pipeline, detector, stop, beating)
+}
+
+
+/// `run_detection` that also touches the heartbeat file at a cycle boundary once a period has passed: a cycle stuck in a commit never reaches it.
+pub fn run_detection_beating(
+    pipeline: &mut Pipeline,
+    detector: Arc<Detector>,
+    stop: Box<StopFn>,
+    beating: Beating,
+) -> Result<LoopReport, DetectionError> {
     let saver = Arc::clone(&detector);
+    let pulse = Cell::new(Pulse::default());
     let checkpointing = move || {
         checkpoint_if_dirty(&saver);
+        pulse.set(pulse_once(pulse.get(), &beating));
         stop()
     };
     let summary = run_loop(pipeline, &checkpointing);
@@ -54,6 +78,10 @@ pub fn run_detection(pipeline: &mut Pipeline, detector: Arc<Detector>, stop: Box
 pub fn run_service(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkFn) -> Result<LoopReport, DetectionError> {
     let early = early_reloads()?;
     let file = load_detection_file(path)?;
+    check_heartbeat_setting(&file, path)?;
+    file.heartbeat_file
+        .iter()
+        .try_for_each(|heartbeat| remove_stale(heartbeat, &heartbeat_others(&file)).map_err(DetectionError::from))?;
     let log = Arc::new(open_file_log(&file.audit_file)?);
     let ingest = Arc::new(open_ingest(
         path.to_path_buf(),
@@ -154,7 +182,13 @@ pub fn run_service(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkFn) ->
     let started = start_retro(retro_parts, Arc::clone(&shared_stop), real_adapters());
     let outcome = started.and_then(|retro_handle| {
         let mut pipeline = detection_pipeline(ingest, Arc::clone(&detector), wiring, (system_clock, real_sleep));
-        let loop_outcome = run_detection(&mut pipeline, detector, Box::new(move || (*shared_stop)()));
+        let beating = Beating {
+            path: file.heartbeat_file.clone(),
+            now: Box::new(real_now),
+            touch: beat,
+            retro_ended: retro_handle.as_ref().map(|handle| Arc::clone(&handle.ended)),
+        };
+        let loop_outcome = run_detection_beating(&mut pipeline, detector, Box::new(move || (*shared_stop)()), beating);
         finish_retro(retro_handle);
         loop_outcome
     });

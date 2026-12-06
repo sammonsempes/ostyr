@@ -7,6 +7,7 @@ mod nats_stub;
 
 use binary_types::{TestError, TestResult};
 use detection::serve::{directives_of, exit_of, exit_status, install_logging, service_with, warn_unreadable_directives, Exit, ServeError};
+use detection::settings::{check_fixed, fixed_paths, load_detection_file};
 use detection::types::StopFlag;
 use nats_stub::{kill_connections, lock, start_stub, wait_until, Queued};
 use serde_json::Value;
@@ -161,7 +162,12 @@ fn signal(running: &Running, name: &str) -> TestResult {
 }
 
 
-fn finish(mut running: Running) -> TestResult {
+fn finish(running: Running) -> TestResult {
+    finish_collecting(running).map(|_lines| ())
+}
+
+
+fn finish_collecting(mut running: Running) -> Result<Vec<String>, TestError> {
     let mut rest: Vec<String> = Vec::new();
     let ended = std::iter::repeat_with(|| running.lines.recv_timeout(HANG_GUARD)).find_map(|received| match received {
         Ok(line) => {
@@ -173,7 +179,7 @@ fn finish(mut running: Running) -> TestResult {
     if ended == Some(RecvTimeoutError::Disconnected) {
         let exit = running.child.wait()?;
         assert!(exit.success(), "{exit:?} {rest:?}");
-        Ok(())
+        Ok(rest)
     } else {
         Err(format!("hang guard: the child still runs after {HANG_GUARD:?}: {rest:?}").into())
     }
@@ -321,5 +327,141 @@ fn the_in_process_helpers_install_one_subscriber_then_name_every_refusal() -> Te
     warn_unreadable_directives(&readable);
     warn_unreadable_directives(&unreadable);
     warn_unreadable_directives(&absent);
+    Ok(())
+}
+
+
+const POLL_ATTEMPTS: u32 = 1200;
+
+
+const POLL_PAUSE: Duration = Duration::from_millis(50);
+
+
+const FAILING_MARKER: &str = "heartbeat touch failing";
+
+
+const OVERLONG_PATH: usize = 4100;
+
+
+const PLANTED: &str = "keep";
+
+
+fn with_heartbeat(dir: &Path, port: u16, heartbeat: &str) -> Result<PathBuf, TestError> {
+    let path = write_files(dir, port, true)?;
+    fs::write(&path, format!("{}heartbeat_file: {heartbeat}\n", fs::read_to_string(&path)?))?;
+    Ok(path)
+}
+
+
+fn poll(mut condition: impl FnMut() -> bool) -> TestResult {
+    let reached = (0..POLL_ATTEMPTS).find_map(|_| {
+        if condition() {
+            Some(())
+        } else {
+            std::thread::sleep(POLL_PAUSE);
+            None
+        }
+    });
+    reached.ok_or_else(|| "hang guard: the condition was never reached".into())
+}
+
+
+fn refused_start(path: &Path) -> TestResult {
+    let mut running = spawn_child(path)?;
+    let mut status = None;
+    poll(|| {
+        status = running.child.try_wait().ok().flatten();
+        status.is_some()
+    })?;
+    let lines: Vec<String> = std::iter::repeat_with(|| running.lines.recv_timeout(HANG_GUARD))
+        .map_while(Result::ok)
+        .collect();
+    assert!(status.is_some_and(|exit| !exit.success()), "{status:?} {lines:?}");
+    assert!(lines.iter().any(|line| line.contains("heartbeat")), "{lines:?}");
+    Ok(())
+}
+
+
+#[test]
+fn the_binary_replaces_a_planted_link_and_touches_the_heartbeat_after_a_cycle() -> TestResult {
+    let dir = tempdir()?;
+    let stub = start_stub(None, |_| ())?;
+    let beat = dir.path().join("beat");
+    let victim = dir.path().join("victim");
+    fs::write(&victim, PLANTED)?;
+    std::os::unix::fs::symlink(&victim, &beat)?;
+    let path = with_heartbeat(dir.path(), stub.port, &beat.display().to_string())?;
+    let running = spawn_child(&path)?;
+    poll(|| fs::symlink_metadata(&beat).is_ok_and(|metadata| metadata.file_type().is_file()))?;
+    assert_eq!(fs::read_to_string(&victim)?, PLANTED);
+    assert_eq!(fs::metadata(&beat)?.len(), 0);
+    signal(&running, "-INT")?;
+    finish(running)?;
+    kill_connections(&stub);
+    Ok(())
+}
+
+
+#[test]
+fn a_heartbeat_file_that_is_refused_stops_the_start_and_names_the_setting() -> TestResult {
+    let dir = tempdir()?;
+    let base = dir.path().display().to_string();
+    let long = format!("/{}", "a".repeat(OVERLONG_PATH));
+    let nonempty = dir.path().join("nonempty");
+    fs::write(&nonempty, PLANTED)?;
+    let linked = dir.path().join("linked");
+    fs::write(&linked, "")?;
+    fs::hard_link(&linked, dir.path().join("second"))?;
+    let refused = [
+        "beat".to_owned(),
+        long,
+        format!("{base}/../beat"),
+        format!("{base}/audit.log"),
+        format!("{base}/detection.yaml"),
+        format!("{base}/alerts.jsonl"),
+        format!("{base}/mapping.yaml"),
+        format!("{base}/rules.yaml"),
+        nonempty.display().to_string(),
+        linked.display().to_string(),
+    ];
+    refused.iter().try_for_each(|heartbeat| {
+        let path = with_heartbeat(dir.path(), 1, heartbeat)?;
+        refused_start(&path)
+    })?;
+    assert_eq!(fs::read_to_string(&nonempty)?, PLANTED);
+    Ok(())
+}
+
+
+#[test]
+fn a_heartbeat_that_cannot_be_touched_is_logged_once_and_the_service_keeps_running() -> TestResult {
+    let dir = tempdir()?;
+    let stub = start_stub(None, |_| ())?;
+    let beat = dir.path().join("absent").join("beat");
+    let path = with_heartbeat(dir.path(), stub.port, &beat.display().to_string())?;
+    let running = spawn_child(&path)?;
+    wait_for_lines(&running, FAILING_MARKER, 1)?;
+    signal(&running, "-INT")?;
+    let lines = finish_collecting(running)?;
+    kill_connections(&stub);
+    assert_eq!(lines.iter().filter(|line| line.contains(FAILING_MARKER)).count(), 0, "{lines:?}");
+    assert!(!beat.exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_reload_that_changes_the_heartbeat_file_is_refused_against_the_start_baseline() -> TestResult {
+    let dir = tempdir()?;
+    let first = with_heartbeat(dir.path(), 1, "/run/ostyr-heartbeat/beat")?;
+    let baseline = fixed_paths(&load_detection_file(&first)?);
+    assert!(check_fixed(&baseline, load_detection_file(&first)?).is_ok());
+    let changed = with_heartbeat(dir.path(), 1, "/run/ostyr-heartbeat/other")?;
+    assert!(check_fixed(&baseline, load_detection_file(&changed)?).is_err());
+    let dropped = write_files(dir.path(), 1, true)?;
+    let error = check_fixed(&baseline, load_detection_file(&dropped)?)
+        .err()
+        .map(|failure| failure.to_string());
+    assert!(error.is_some_and(|text| text.contains("heartbeat_file")));
     Ok(())
 }
