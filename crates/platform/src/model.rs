@@ -25,4 +25,5 @@ pub enum Module {
     Software,
     Sla,
     Intel,
+    Cost,
 }

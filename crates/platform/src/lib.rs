@@ -3,6 +3,7 @@
 pub mod commands;
 #[cfg(windows)]
 pub mod commands_unsupported;
+pub mod cost;
 pub mod error;
 pub mod events;
 pub mod intel;

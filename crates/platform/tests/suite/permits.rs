@@ -91,7 +91,7 @@ fn every_module_has_exactly_one_row_with_a_cap_and_a_name_that_parses_back() -> 
     let names = Module::VARIANTS.iter().map(|module| module_name(*module)).collect::<Vec<_>>();
     assert_eq!(
         names.join(", "),
-        format!("{ALL_MODULES}, traces, commands, events, metrics_otlp, metrics, software, sla, intel")
+        format!("{ALL_MODULES}, traces, commands, events, metrics_otlp, metrics, software, sla, intel, cost")
     );
     for module in all_modules() {
         assert_eq!(
@@ -248,6 +248,8 @@ async fn the_layer_counts_only_the_module_refusal_status() -> TestResult {
     assert_eq!(warnings_for(Module::Software, "/429").await?, 0);
     assert_eq!(warnings_for(Module::Intel, "/503").await?, 0);
     assert_eq!(warnings_for(Module::Intel, "/429").await?, 0);
+    assert_eq!(warnings_for(Module::Cost, "/429").await?, 0);
+    assert_eq!(warnings_for(Module::Cost, "/503").await?, 0);
     Ok(())
 }
 

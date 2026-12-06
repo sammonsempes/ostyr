@@ -8,6 +8,7 @@ use crate::commands_unsupported::{
     commands_access, commands_document, commands_mounted, CommandsRuntime, MIGRATIONS as COMMANDS_MIGRATIONS,
     MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_COMMANDS_DIR, SETTING_KEYS_FILE,
 };
+use crate::cost::{cost_mounted, CostRuntime, SETTING_COST_LOADER_FILE, SETTING_COST_READER_FILE};
 use crate::error::PlatformError;
 use crate::events::{events_mounted, EventsRuntime, SETTING_EVENTS_SETTINGS};
 use crate::intel::{intel_mounted, IntelRuntime, SETTING_INTEL_LOADER_FEEDS_FILE, SETTING_INTEL_READER_FILE};
@@ -80,7 +81,7 @@ pub const SETTING_PAGE_FILE: &str = "status.page_file";
 pub const SETTING_SILENCES_FILE: &str = "oncall.silences_file";
 
 
-pub const BASE_START_ONLY: [&str; 18] = [
+pub const BASE_START_ONLY: [&str; 20] = [
     SETTING_PG,
     SETTING_MODULES,
     SETTING_WEIGHTS_FILE,
@@ -99,6 +100,8 @@ pub const BASE_START_ONLY: [&str; 18] = [
     SETTING_INVENTORY_DIR,
     SETTING_INTEL_READER_FILE,
     SETTING_INTEL_LOADER_FEEDS_FILE,
+    SETTING_COST_READER_FILE,
+    SETTING_COST_LOADER_FILE,
 ];
 
 
@@ -117,6 +120,7 @@ pub struct Selected {
     pub metrics_selected: bool,
     pub software_selected: bool,
     pub intel_selected: bool,
+    pub cost_selected: bool,
 }
 
 
@@ -133,7 +137,8 @@ pub fn start_only_keys(selected: Selected) -> Vec<&'static str> {
                 || selected.events_selected
                 || selected.metrics_selected
                 || selected.software_selected
-                || selected.intel_selected)
+                || selected.intel_selected
+                || selected.cost_selected)
                 .then_some(TENANT_START_ONLY),
         )
         .chain(selected.traces_selected.then_some(TLS_START_ONLY).into_iter().flatten())
@@ -225,6 +230,7 @@ pub fn module_of(name: &str) -> Option<Module> {
         "software" => Some(Module::Software),
         "sla" => Some(Module::Sla),
         "intel" => Some(Module::Intel),
+        "cost" => Some(Module::Cost),
         _ => None,
     }
 }
@@ -355,6 +361,7 @@ pub struct Runtimes<'a> {
     pub metrics: Option<&'a MetricsRuntime>,
     pub software: Option<&'a SoftwareRuntime>,
     pub intel: Option<&'a IntelRuntime>,
+    pub cost: Option<&'a CostRuntime>,
     pub clock: Option<NowFn>,
 }
 
@@ -376,6 +383,7 @@ pub fn module_router(
         metrics,
         software,
         intel,
+        cost,
         clock,
     } = runtimes;
     match module {
@@ -452,6 +460,7 @@ pub fn module_router(
             .map(|held| software_mounted(held, permits, read_default)),
         Module::Sla => Ok(sla_mounted(engine, permits)),
         Module::Intel => intel.ok_or(PlatformError::MissingIntelRuntime).map(|held| intel_mounted(held, permits)),
+        Module::Cost => cost.ok_or(PlatformError::MissingCostRuntime).map(|held| cost_mounted(held, permits)),
         Module::Events => events
             .ok_or(PlatformError::MissingEventsRuntime)
             .map(|held| events_mounted(held, permits)),
@@ -506,6 +515,7 @@ pub fn module_access(module: Module) -> AccessTable {
         Module::Software => software_catalog::api::software_access(),
         Module::Sla => sla_report::api::sla_access(),
         Module::Intel => intel_feeds::api::intel_access(),
+        Module::Cost => cloud_cost::api::cost_access(),
     }
 }
 
@@ -541,6 +551,7 @@ pub fn module_document(module: Module) -> OpenApiDocument {
         Module::Software => software_catalog::api::software_document(),
         Module::Sla => sla_report::api::sla_document(),
         Module::Intel => intel_feeds::api::intel_document(),
+        Module::Cost => cloud_cost::api::cost_document(),
     }
 }
 

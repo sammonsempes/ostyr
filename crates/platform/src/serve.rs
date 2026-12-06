@@ -5,6 +5,7 @@
 use crate::commands::{commands_files_of, open_commands};
 #[cfg(windows)]
 use crate::commands_unsupported::{commands_files_of, open_commands};
+use crate::cost::{cost_files_of, open_cost};
 use crate::events::{events_file_of, open_events};
 use crate::intel::{intel_files_of, open_intel};
 use crate::merge::{
@@ -106,6 +107,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let metrics_file = metrics_file_of(&loaded.settings, &modules)?;
     let software_files = software_files_of(&loaded.settings, &modules)?;
     let intel_files = intel_files_of(&loaded.settings, &modules)?;
+    let cost_files = cost_files_of(&loaded.settings, &modules)?;
     let page = page_file_of(&loaded.settings, &modules)?
         .map(|file| load_page_services(&file))
         .transpose()?
@@ -209,6 +211,10 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         .as_ref()
         .map(|files| open_intel(files, &tenant, load_file, load_file))
         .transpose()?;
+    let cost = cost_files
+        .as_ref()
+        .map(|files| open_cost(files, &tenant, load_file, load_file))
+        .transpose()?;
     let commands = commands_files
         .as_ref()
         .map(|files| open_commands(files, Path::new(module_file), &tenant, &loaded.name, &listener))
@@ -244,6 +250,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             metrics: metrics.as_ref(),
             software: software.as_ref(),
             intel: intel.as_ref(),
+            cost: cost.as_ref(),
             silences: silence_engine.as_ref(),
             clock: None,
         },
@@ -277,6 +284,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             metrics_selected: metrics.is_some(),
             software_selected: software.is_some(),
             intel_selected: intel.is_some(),
+            cost_selected: cost.is_some(),
         }),
         listener,
         Some(log),
