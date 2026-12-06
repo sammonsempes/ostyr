@@ -1,0 +1,44 @@
+com.android	Apache-2.0
+androidx	Apache-2.0
+com.google	Apache-2.0 (checker-framework under org.checkerframework: MIT)
+com.pinterest	MIT
+com.git	Apache-2.0 (ajalt clikt, ben-manes caffeine)
+com.sun	EDL-1.0 or CDDL+GPLv2 classpath exception
+com.ibm.icu	Unicode-3.0
+com.squareup	Apache-2.0
+com.almworks	Apache-2.0 (sqlite4java)
+com.googlecode	MPL-1.1 (juniversalchardet)
+dev.detekt	Apache-2.0
+dev.drewhamilton	Apache-2.0
+io.github	Apache-2.0 (detekt sarif4k, oshai kotlin-logging)
+org.jetbrains	Apache-2.0
+org.robolectric	MIT
+org.ow2	BSD-3-Clause (ASM)
+org.apache	Apache-2.0 (groovy, commons, httpcomponents)
+org.jacoco	EPL-2.0
+org.bouncycastle	MIT-style
+org.slf4j	MIT
+org.sonatype	Apache-2.0 (parent POMs)
+org.junit	EPL-2.0
+org.glassfish	EDL-1.0 or CDDL+GPLv2 classpath exception
+org.checkerframework	MIT
+org.hamcrest	BSD-3-Clause
+org.eclipse	EDL-1.0 or EPL-2.0 (ee4j)
+org.ec4j	Apache-2.0
+org.yaml	Apache-2.0 (snakeyaml)
+org.snakeyaml	Apache-2.0
+org.tensorflow	Apache-2.0
+org.opentest4j	Apache-2.0
+org.jvnet	EDL-1.0 (staxex)
+org.jspecify	Apache-2.0
+org.jlleitschuh	MIT (ktlint-gradle)
+org.jdom	Apache-style
+org.conscrypt	Apache-2.0
+org.bitbucket	Apache-2.0 (jose4j)
+net.java	Apache-2.0 or LGPL-2.1 (jna)
+net.sf	MIT (jopt-simple), BSD or public domain (kxml)
+jakarta	EDL-1.0 or CDDL+GPLv2 classpath exception
+javax	CDDL+GPLv2 classpath exception or Apache-2.0
+junit	EPL-1.0
+commons-	Apache-2.0
+ch.qos.logback	EPL-1.0 or LGPL-2.1
