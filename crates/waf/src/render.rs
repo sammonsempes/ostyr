@@ -5,9 +5,10 @@ use crate::caddy::{
 };
 use crate::error::WafError;
 use crate::limits::{
-    ACME_MODULE, API_KEY_PLACEHOLDER, APPSEC_HANDLER, APPSEC_MAX_BODY_BYTES, APPSEC_TIMEOUT, APPSEC_URL, CROWDSEC_HANDLER, FILE_LABEL, HSTS_HEADER,
-    INTERNAL_MODULE, LAPI_URL, LISTEN_ADDRESS, LOOP_DETECTED, MAX_FILE_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND,
-    PASSIVE_FAIL_SECONDS, PASSIVE_MAX_FAILS, PROTOCOL_MIN, PROXIED_HEADER, PROXIED_VALUE, SERVER_NAME, STATIC_RESPONSE, TLS_LISTEN_ADDRESS,
+    ACME_MODULE, API_KEY_PLACEHOLDER, APPSEC_HANDLER, APPSEC_MAX_BODY_BYTES, APPSEC_TIMEOUT, APPSEC_URL, CROWDSEC_HANDLER, FILE_LABEL,
+    FORWARDED_CLIENT, FORWARDED_FOR_LEGACY, FORWARDED_HEADER, FORWARDED_HEALTH, HSTS_HEADER, INTERNAL_MODULE, LAPI_URL, LISTEN_ADDRESS,
+    LOOP_DETECTED, MAX_FILE_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND, PASSIVE_FAIL_SECONDS, PASSIVE_MAX_FAILS,
+    PROTOCOL_MIN, PROXIED_HEADER, PROXIED_VALUE, SERVER_NAME, STATIC_RESPONSE, TLS_LISTEN_ADDRESS,
 };
 use crate::model::{Budget, Issuer, RawFile, Refusal, Rendered, Route, RouteCount, Tls};
 use crate::order::{cap_rendered, place, route_keys};
@@ -34,13 +35,14 @@ pub fn caddy_route(route: &Route, key: &str, hsts: Option<&str>, crowdsec: bool)
         }],
         handle: guard_handlers(crowdsec)
             .into_iter()
-            .chain([Handle::Proxy(Handler {
+            .chain([Handle::Proxy(Box::new(Handler {
                 handler: REVERSE_PROXY,
                 upstreams: route.backends.iter().map(|dial| Upstream { dial: dial.clone() }).collect(),
                 health_checks: HealthChecks {
                     active: Active {
                         uri: route.health_path.clone(),
                         interval: format!("{}s", route.interval_seconds),
+                        headers: BTreeMap::from([(FORWARDED_HEADER.to_string(), vec![FORWARDED_HEALTH.to_string()])]),
                     },
                     passive: Passive {
                         fail_duration: format!("{PASSIVE_FAIL_SECONDS}s"),
@@ -49,13 +51,18 @@ pub fn caddy_route(route: &Route, key: &str, hsts: Option<&str>, crowdsec: bool)
                 },
                 headers: Headers {
                     request: RequestHeaders {
-                        set: BTreeMap::from([(PROXIED_HEADER.to_string(), vec![PROXIED_VALUE.to_string()])]),
+                        set: BTreeMap::from([
+                            (PROXIED_HEADER.to_string(), vec![PROXIED_VALUE.to_string()]),
+                            (FORWARDED_HEADER.to_string(), vec![FORWARDED_CLIENT.to_string()]),
+                        ]),
+                        delete: vec![FORWARDED_FOR_LEGACY.to_string()],
                     },
                     response: hsts.map(|value| RequestHeaders {
                         set: BTreeMap::from([(HSTS_HEADER.to_string(), vec![value.to_string()])]),
+                        delete: Vec::new(),
                     }),
                 },
-            })])
+            }))])
             .collect(),
     }
 }

@@ -1,7 +1,7 @@
 {
   "admin": {
     "listen": "unix//run/ostyr-waf/caddy-admin.sock",
-    "@id": "ostyr-956a584cc8674447cca70875e66b9ef8",
+    "@id": "ostyr-7c4863f566efaaf3ff56fb0f696207b8",
     "config": {
       "persist": false
     }
@@ -57,7 +57,12 @@
                   "health_checks": {
                     "active": {
                       "uri": "/health",
-                      "interval": "20s"
+                      "interval": "20s",
+                      "headers": {
+                        "Forwarded": [
+                          "for=0.0.0.0"
+                        ]
+                      }
                     },
                     "passive": {
                       "fail_duration": "30s",
@@ -67,10 +72,16 @@
                   "headers": {
                     "request": {
                       "set": {
+                        "Forwarded": [
+                          "for={http.request.remote.host}"
+                        ],
                         "X-Ostyr-Proxied": [
                           "1"
                         ]
-                      }
+                      },
+                      "delete": [
+                        "X-Forwarded-For"
+                      ]
                     }
                   }
                 }
@@ -99,7 +110,12 @@
                   "health_checks": {
                     "active": {
                       "uri": "/",
-                      "interval": "10s"
+                      "interval": "10s",
+                      "headers": {
+                        "Forwarded": [
+                          "for=0.0.0.0"
+                        ]
+                      }
                     },
                     "passive": {
                       "fail_duration": "30s",
@@ -109,10 +125,16 @@
                   "headers": {
                     "request": {
                       "set": {
+                        "Forwarded": [
+                          "for={http.request.remote.host}"
+                        ],
                         "X-Ostyr-Proxied": [
                           "1"
                         ]
-                      }
+                      },
+                      "delete": [
+                        "X-Forwarded-For"
+                      ]
                     }
                   }
                 }

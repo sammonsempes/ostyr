@@ -120,6 +120,22 @@ pub const LOOP_DETECTED: u16 = 508;
 pub const PROXIED_HEADER: &str = "X-Ostyr-Proxied";
 
 
+/// The header the backend reads the client address from; Caddy sets it, replacing every inbound value.
+pub const FORWARDED_HEADER: &str = "Forwarded";
+
+
+/// The value Caddy sends: the TCP peer, never a client-supplied text (IPv4 only, an IPv6 peer gets a value the backend refuses).
+pub const FORWARDED_CLIENT: &str = "for={http.request.remote.host}";
+
+
+/// The value of active health checks: no TCP peer can hold 0.0.0.0, so a check never shares a rate bucket with a client.
+pub const FORWARDED_HEALTH: &str = "for=0.0.0.0";
+
+
+/// The header Caddy deletes from every proxied request.
+pub const FORWARDED_FOR_LEGACY: &str = "X-Forwarded-For";
+
+
 pub const PROXIED_VALUE: &str = "1";
 
 
