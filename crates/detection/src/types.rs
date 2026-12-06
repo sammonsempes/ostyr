@@ -2,6 +2,7 @@ use crate::error::{CursorError, RetroError, SinkError};
 use crate::model::{AlertRecord, AlertStore, PgStore};
 use crate::retro::{RetroOutcome, RetroQuery, RetroReply, RetroRequest, RetroSettings};
 use crate::retro_cursor::RetroCursors;
+use core_config::heartbeat::HeartbeatState;
 use siem_ingest::error::InsertClass;
 use sigma_sql::mapping::FieldMapping;
 use std::collections::BTreeMap;
@@ -9,7 +10,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use stream_correlation::engine::Engine;
 use time::OffsetDateTime;
 
@@ -136,3 +137,11 @@ pub type ReloadGuard = NoReload;
 
 /// A (tenant, rule fingerprint) pair of the retro round.
 pub type PairKey = (String, String);
+
+
+/// The monotonic milliseconds and the wall time of one reading, injected so a test fixes the clock.
+pub type NowFn = dyn Fn() -> (u64, SystemTime);
+
+
+/// One touch of the heartbeat file; a failure is folded into the returned state.
+pub type TouchFn = fn(&Path, SystemTime, HeartbeatState) -> HeartbeatState;

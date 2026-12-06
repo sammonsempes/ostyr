@@ -4,6 +4,7 @@ use crate::retro::validate_retro;
 use crate::retro_round::MAX_RETRO_RULES;
 use crate::retro_rules::{select_retro_rules, LOSS_ID_PREFIX, RETRO_ID_PREFIX};
 use core_config::error::ConfigError;
+use core_config::heartbeat::check_heartbeat_path;
 use core_config::load::load_file;
 use core_config::parse::read_file;
 use core_config::reload::Subscriber;
@@ -38,6 +39,7 @@ pub fn fixed_paths(file: &DetectionFile) -> FixedPaths {
         alerts_file: file.alerts_file.clone(),
         sink: file.sink,
         retro_tenants: file.retro.as_ref().map(|section| section.tenants.clone()),
+        heartbeat_file: file.heartbeat_file.clone(),
     }
 }
 
@@ -48,7 +50,7 @@ pub fn check_fixed(baseline: &FixedPaths, file: DetectionFile) -> Result<Detecti
         Ok(file)
     } else {
         Err(ConfigError::WatchedFile {
-            file: "audit_file, checkpoint_dir, alerts_file, sink, retro.tenants".to_owned(),
+            file: "audit_file, checkpoint_dir, alerts_file, sink, retro.tenants, heartbeat_file".to_owned(),
             reason: "read at start only, restart the service to change it".to_owned(),
         })
     }
@@ -146,6 +148,26 @@ pub fn open_retro_engine(
     context: ReloadContext,
 ) -> Result<ReloadEngine<RetroConfig>, DetectionError> {
     Ok(open_engine(retro_loader(path, baseline), retro_state, Vec::new(), audit, context)?)
+}
+
+
+/// The files the service reads or appends to, which a heartbeat file must never be.
+pub fn heartbeat_others(file: &DetectionFile) -> Vec<&Path> {
+    [file.audit_file.as_path(), file.alerts_file.as_path(), file.mapping_file.as_path()]
+        .into_iter()
+        .chain(file.rule_files.iter().map(PathBuf::as_path))
+        .collect()
+}
+
+
+/// The `heartbeat_file` rules of core-config: absolute, bounded, and none of the service's own files.
+pub fn check_heartbeat_setting(file: &DetectionFile, settings: &Path) -> Result<(), ConfigError> {
+    file.heartbeat_file.iter().try_for_each(|path| {
+        check_heartbeat_path(path, settings, &heartbeat_others(file)).map_err(|reason| ConfigError::WatchedFile {
+            file: "heartbeat_file".to_owned(),
+            reason: reason.to_owned(),
+        })
+    })
 }
 
 

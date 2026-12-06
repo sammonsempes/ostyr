@@ -541,7 +541,10 @@ fn the_thread_runs_rounds_until_it_is_finished_and_a_missing_retro_section_start
         }
     });
     assert!(seen);
+    assert!(!handle.ended.load(Ordering::SeqCst));
+    let ended = Arc::clone(&handle.ended);
     assert!(finish_retro(Some(handle)));
+    assert!(ended.load(Ordering::SeqCst));
     assert!(finish_retro(None));
     let none = start_retro(None, Arc::new(never), fake())?;
     assert!(none.is_none());
@@ -554,7 +557,9 @@ fn a_started_thread_ends_on_the_service_stop_too() -> TestResult {
     let mut rig = rig("[t0]")?;
     let parts = rig.parts.take().ok_or("no parts")?;
     let handle = start_retro(Some(parts), Arc::new(|| true), fake())?.ok_or("not started")?;
+    let ended = Arc::clone(&handle.ended);
     assert!(handle.thread.join().is_ok());
+    assert!(ended.load(Ordering::SeqCst));
     Ok(())
 }
 
