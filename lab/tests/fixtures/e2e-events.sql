@@ -101,7 +101,26 @@ CREATE TABLE IF NOT EXISTS ostyr.`events`
     `ostyr.update.skipped.control_characters` UInt64,
     `ostyr.update.skipped.line_too_long` UInt64,
     `ostyr.update.skipped.unparsable_version` UInt64,
-    `ostyr.update.skipped.event_too_long` UInt64
+    `ostyr.update.skipped.event_too_long` UInt64,
+    `ostyr.package.run_id` UInt64,
+    `ostyr.package.count` UInt64,
+    `ostyr.package.source_name` String,
+    `ostyr.package.source_version` String,
+    `ostyr.package.outcome` LowCardinality(String),
+    `ostyr.package.exit_code` Int32,
+    `ostyr.package.truncated` UInt64,
+    `ostyr.package.counter_reset` UInt64,
+    `ostyr.package.skipped.line_too_long` UInt64,
+    `ostyr.package.skipped.malformed` UInt64,
+    `ostyr.package.skipped.bad_name` UInt64,
+    `ostyr.package.skipped.unparsable_version` UInt64,
+    `ostyr.package.skipped.no_source` UInt64,
+    `ostyr.package.skipped.not_installed` UInt64,
+    `ostyr.package.skipped.config_files` UInt64,
+    `ostyr.package.skipped.unknown_status` UInt64,
+    `ostyr.package.skipped.event_too_long` UInt64,
+    `host.os.platform` LowCardinality(String),
+    `host.os.version` LowCardinality(String)
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)

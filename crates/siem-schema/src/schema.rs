@@ -10,7 +10,7 @@ pub const TENANT_COLUMN: &str = "tenant";
 pub const TENANT_TIER_COLUMN: &str = "tenant_tier";
 
 
-const DEFAULT_COLUMNS: [(&str, ColumnType); 102] = [
+const DEFAULT_COLUMNS: [(&str, ColumnType); 121] = [
     (TIMESTAMP_COLUMN, ColumnType::Timestamp),
     (TENANT_COLUMN, ColumnType::LowCardinalityText),
     (TENANT_TIER_COLUMN, ColumnType::LowCardinalityText),
@@ -113,6 +113,25 @@ const DEFAULT_COLUMNS: [(&str, ColumnType); 102] = [
     ("ostyr.update.skipped.line_too_long", ColumnType::UInt64),
     ("ostyr.update.skipped.unparsable_version", ColumnType::UInt64),
     ("ostyr.update.skipped.event_too_long", ColumnType::UInt64),
+    ("ostyr.package.run_id", ColumnType::UInt64),
+    ("ostyr.package.count", ColumnType::UInt64),
+    ("ostyr.package.source_name", ColumnType::Text),
+    ("ostyr.package.source_version", ColumnType::Text),
+    ("ostyr.package.outcome", ColumnType::LowCardinalityText),
+    ("ostyr.package.exit_code", ColumnType::Int32),
+    ("ostyr.package.truncated", ColumnType::UInt64),
+    ("ostyr.package.counter_reset", ColumnType::UInt64),
+    ("ostyr.package.skipped.line_too_long", ColumnType::UInt64),
+    ("ostyr.package.skipped.malformed", ColumnType::UInt64),
+    ("ostyr.package.skipped.bad_name", ColumnType::UInt64),
+    ("ostyr.package.skipped.unparsable_version", ColumnType::UInt64),
+    ("ostyr.package.skipped.no_source", ColumnType::UInt64),
+    ("ostyr.package.skipped.not_installed", ColumnType::UInt64),
+    ("ostyr.package.skipped.config_files", ColumnType::UInt64),
+    ("ostyr.package.skipped.unknown_status", ColumnType::UInt64),
+    ("ostyr.package.skipped.event_too_long", ColumnType::UInt64),
+    ("host.os.platform", ColumnType::LowCardinalityText),
+    ("host.os.version", ColumnType::LowCardinalityText),
 ];
 
 

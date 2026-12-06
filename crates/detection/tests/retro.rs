@@ -1146,7 +1146,7 @@ const AGENT_ONLY_PREFIXES: [&str; 3] = ["ostyr.", "agent.", "package."];
 
 #[test]
 fn the_hashed_columns_are_the_schema_columns_without_tenant_tier_and_time() -> TestResult {
-    let excluded = ["tenant", "tenant_tier", "@timestamp"];
+    let excluded = ["tenant", "tenant_tier", "@timestamp", "host.os.platform", "host.os.version"];
     let schema: Vec<String> = default_columns()
         .into_iter()
         .map(|column| column.name)
