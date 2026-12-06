@@ -27,6 +27,9 @@ use time::OffsetDateTime;
 const EVENT: &str = r#"{"@timestamp":"2026-01-01T00:00:00Z","ecs":{"version":"8.11"},"event":{"kind":"event"},"tenant":"evil"}"#;
 
 
+const CLAIMING_EVENT: &str = r#"{"@timestamp":"2026-01-01T00:00:00Z","ecs":{"version":"8.11"},"event":{"kind":"event"},"agent.id":"victim"}"#;
+
+
 const HEADER_END: &str = "\r\n\r\n";
 
 
@@ -157,6 +160,7 @@ fn document(text: &str) -> Document {
         payload: text.as_bytes().to_vec(),
         timestamp: OffsetDateTime::UNIX_EPOCH,
         identity: None,
+        agent_id: None,
     }
 }
 
@@ -370,11 +374,15 @@ fn no_log_record_carries_the_server_body_or_the_row() -> Result<(), Box<dyn Erro
             body: "",
         },
     );
-    (sent.sink)("tenant-a", &[document(EVENT)]).map_err(|error| error.to_string())?;
+    (sent.sink)("tenant-a", &[document(CLAIMING_EVENT)]).map_err(|error| error.to_string())?;
     assert!(joined(server)?.contains(TRACE_PASSWORD));
     assert!(log::STATIC_MAX_LEVEL <= log::LevelFilter::Debug);
     let logged = String::from_utf8(capture.0.lock().map_err(|_| "poisoned")?.clone())?;
     assert!(logged.contains("could not be rendered"), "{logged}");
+    assert!(
+        logged.contains("payload claims on authoritative or case-variant columns dropped") && !logged.contains("victim"),
+        "{logged}"
+    );
     assert!(!logged.contains("hunter2"));
     assert!(!logged.contains("s3cret"));
     assert!(!logged.contains(TRACE_PASSWORD));

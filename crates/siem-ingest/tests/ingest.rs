@@ -114,6 +114,7 @@ fn message(token: u64) -> Message {
         payload: EVENT.as_bytes().to_vec(),
         token,
         identity: None,
+        agent_id: None,
     }
 }
 
@@ -124,6 +125,7 @@ fn raw(token: u64, text: &str) -> Message {
         payload: text.as_bytes().to_vec(),
         token,
         identity: None,
+        agent_id: None,
     }
 }
 
@@ -264,6 +266,7 @@ fn dead_letters_are_acknowledged_without_reaching_the_sink() -> TestResult {
             payload: vec![BAD_BYTE, BAD_BYTE],
             token: TOKEN_FIVE,
             identity: None,
+            agent_id: None,
         },
     )?
     .ok_or("no flush on the fifth message")?;

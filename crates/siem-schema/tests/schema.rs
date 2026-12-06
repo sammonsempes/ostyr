@@ -25,7 +25,7 @@ const PRE_PROBE_COLUMN_COUNT: usize = 43;
 const CODE_ADDS: &str = "ADD COLUMN `event.code` LowCardinality(String), ADD COLUMN `event.provider` LowCardinality(String)";
 
 
-const AGENT_FIELDS: [(&str, &str); 71] = [
+const AGENT_FIELDS: [(&str, &str); 72] = [
     ("agent.fim.type", "LowCardinality(String)"),
     ("agent.fim.path", "String"),
     ("agent.fim.process", "String"),
@@ -97,6 +97,7 @@ const AGENT_FIELDS: [(&str, &str); 71] = [
     ("ostyr.package.skipped.event_too_long", "UInt64"),
     ("host.os.platform", "LowCardinality(String)"),
     ("host.os.version", "LowCardinality(String)"),
+    ("agent.id", "LowCardinality(String)"),
 ];
 
 

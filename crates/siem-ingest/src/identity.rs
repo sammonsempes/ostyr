@@ -1,9 +1,26 @@
-use siem_ingest::tenant::is_tenant_char;
+use crate::model::IdentityCounts;
+use crate::tenant::is_tenant_char;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::str::FromStr;
+use tracing::warn;
 
 
 pub const MESSAGE_ID_PARTS: usize = 4;
+
+
+pub const REFUSAL_CLASS_COUNT: usize = 8;
+
+
+pub const REFUSAL_CLASSES: [IdentityRefusal; REFUSAL_CLASS_COUNT] = [
+    IdentityRefusal::MissingId,
+    IdentityRefusal::RepeatedId,
+    IdentityRefusal::WrongPartCount,
+    IdentityRefusal::WrongTenant,
+    IdentityRefusal::BadAgent,
+    IdentityRefusal::BadSequence,
+    IdentityRefusal::BadIndex,
+    IdentityRefusal::NoStoredTime,
+];
 
 
 pub const ID_SEPARATOR: char = ':';
@@ -85,4 +102,55 @@ pub fn agent_from_ids<'a>(message_ids: &'a [String], tenant: &str, max_agent_byt
 /// The stream's stored time stands for the receive time, so every redelivery of a message carries the same one.
 pub fn stored_time(stored_nanos: Option<u64>) -> Result<u64, IdentityRefusal> {
     stored_nanos.ok_or(IdentityRefusal::NoStoredTime)
+}
+
+
+/// The longest agent id accepted from a gateway header: the certificate component cap of `agent-channel`, pinned equal by an event-gateway test.
+pub const MAX_AGENT_ID_BYTES: usize = 64;
+
+
+/// The position of a refusal class in `REFUSAL_CLASSES` and in `IdentityCounts.classes`.
+pub fn class_position(refusal: IdentityRefusal) -> usize {
+    REFUSAL_CLASSES.iter().position(|class| *class == refusal).unwrap_or(REFUSAL_CLASS_COUNT)
+}
+
+
+/// Counts one refusal, saturating.
+pub fn count_refusal(counts: &mut IdentityCounts, refusal: IdentityRefusal) {
+    counts
+        .classes
+        .get_mut(class_position(refusal))
+        .into_iter()
+        .for_each(|slot| *slot = slot.saturating_add(1));
+}
+
+
+/// Adds `more` to `total`, saturating per class.
+pub fn add_counts(total: &mut IdentityCounts, more: &IdentityCounts) {
+    total
+        .classes
+        .iter_mut()
+        .zip(more.classes.iter())
+        .for_each(|(slot, extra)| *slot = slot.saturating_add(*extra));
+}
+
+
+/// `class=count` for every class with a nonzero count, by fixed class name only.
+pub fn counts_text(counts: &IdentityCounts) -> String {
+    REFUSAL_CLASSES
+        .iter()
+        .zip(counts.classes.iter())
+        .filter(|(_, amount)| **amount > 0)
+        .map(|(class, amount)| format!("{class}={amount}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+
+/// One line per cycle with a nonzero count: the classes and their counts, never the id's text.
+pub fn log_identity_counts(counts: &IdentityCounts) {
+    let text = counts_text(counts);
+    if !text.is_empty() {
+        warn!(classes = %text, "events inserted with an empty agent id");
+    }
 }
