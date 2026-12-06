@@ -92,6 +92,24 @@ pub enum IssueError {
 }
 
 
+/// Fixed texts: never the tenant, subject, peer or a token.
+#[derive(Debug, Error)]
+pub enum PairError {
+    #[error("the tenant is invalid")]
+    Tenant,
+    #[error("the viewer subject is invalid")]
+    Subject,
+    #[error("the device peer id is invalid")]
+    Peer,
+    #[error("cannot draw random bytes: {0}")]
+    Random(#[from] getrandom::Error),
+    #[error("both tokens drew the same nonce")]
+    SameNonce,
+    #[error("the pair cannot be issued: {0}")]
+    Issue(#[from] IssueError),
+}
+
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum VerifierError {
     #[error("the live token cap must be between 1 and the ceiling")]
@@ -122,6 +140,8 @@ pub enum CliError {
     Request(#[from] serde_json::Error),
     #[error(transparent)]
     Issue(#[from] IssueError),
+    #[error(transparent)]
+    Pair(#[from] PairError),
     #[error("cannot draw random bytes: {0}")]
     Random(#[from] getrandom::Error),
     #[error("cannot write: {0}")]

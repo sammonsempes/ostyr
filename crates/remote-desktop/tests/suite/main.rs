@@ -12,6 +12,7 @@ mod gate_io;
 mod keys;
 #[cfg(unix)]
 mod live;
+mod pair;
 mod replay;
 mod roles;
 mod token;
