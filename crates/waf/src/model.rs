@@ -93,6 +93,33 @@ pub struct RawRoute {
     pub paths: Vec<String>,
     pub backends: Vec<String>,
     pub health: Option<RawHealth>,
+    #[serde(default)]
+    pub listen_port: Option<Value>,
+    #[serde(default, deserialize_with = "present_upstream_tls")]
+    pub upstream_tls: Option<RawUpstreamTls>,
+}
+
+
+/// The `upstream_tls:` key of a route: both fields required, and a `null` is a refusal, never a route without TLS.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawUpstreamTls {
+    pub ca_file: String,
+    pub server_name: String,
+}
+
+
+/// A written `upstream_tls` must be a whole section: `null` fails here instead of reading as an absent key.
+pub fn present_upstream_tls<'de, Input: Deserializer<'de>>(deserializer: Input) -> Result<Option<RawUpstreamTls>, Input::Error> {
+    RawUpstreamTls::deserialize(deserializer).map(Some)
+}
+
+
+/// The checked backend TLS of a route: the base64 DER of each pinned certificate and the name the backend must present.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamTls {
+    pub root_ca_pool: Vec<String>,
+    pub server_name: String,
 }
 
 
@@ -112,6 +139,8 @@ pub struct Route {
     pub backends: Vec<String>,
     pub health_path: String,
     pub interval_seconds: u64,
+    pub listen_port: Option<u16>,
+    pub upstream_tls: Option<UpstreamTls>,
 }
 
 

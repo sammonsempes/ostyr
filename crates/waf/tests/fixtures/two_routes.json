@@ -6,6 +6,10 @@
           "listen": [
             ":8080"
           ],
+          "protocols": [
+            "h1",
+            "h2"
+          ],
           "automatic_https": {
             "disable": true
           },

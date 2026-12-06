@@ -52,9 +52,6 @@ pub const DEFAULT_INTERVAL_SECONDS: u64 = 10;
 pub const DEFAULT_HEALTH_PATH: &str = "/";
 
 
-pub const LISTEN_ADDRESS: &str = ":8080";
-
-
 pub const SERVER_NAME: &str = "main";
 
 
@@ -114,6 +111,24 @@ pub const APPSEC_TIMEOUT: &str = "2s";
 pub const LISTEN_PORT: u16 = 8080;
 
 
+/// The default port with a `tls:` section.
+pub const TLS_PORT: u16 = 443;
+
+
+/// The plain HTTP port, never a listen port of a route with a `tls:` section.
+pub const HTTP_PORT: u16 = 80;
+
+
+/// Distinct listen ports the routes of one file may name, the default port included when a route stays on it.
+pub const MAX_LISTEN_PORTS: usize = 8;
+
+
+pub const SERVER_PROTOCOLS: [&str; 2] = ["h1", "h2"];
+
+
+pub const PORT_SERVER_PREFIX: &str = "port";
+
+
 pub const LOOP_DETECTED: u16 = 508;
 
 
@@ -149,9 +164,6 @@ pub const STATIC_RESPONSE: &str = "static_response";
 
 
 pub const ROUTE_SEPARATOR_BYTES: usize = 2;
-
-
-pub const TLS_LISTEN_ADDRESS: &str = ":443";
 
 
 pub const PROTOCOL_MIN: &str = "tls1.2";
@@ -375,3 +387,7 @@ pub const MAX_DIRECTORY_SCAN: usize = 10_000;
 
 /// Worst case of the read, parse, render and staging of one delivery under the size caps, measured on the lab (T910E); the stop bound counts it.
 pub const RENDER_BOUND_SECONDS: u64 = 30;
+
+
+/// The Caddy transport protocol of a backend with TLS.
+pub const TRANSPORT_PROTOCOL: &str = "http";

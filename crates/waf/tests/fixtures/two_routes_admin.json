@@ -1,7 +1,7 @@
 {
   "admin": {
     "listen": "unix//run/ostyr-waf/caddy-admin.sock",
-    "@id": "ostyr-7c4863f566efaaf3ff56fb0f696207b8",
+    "@id": "ostyr-e64c5a302c46d1fab1eec3d4c4eaa682",
     "config": {
       "persist": false
     }
@@ -12,6 +12,10 @@
         "main": {
           "listen": [
             ":8080"
+          ],
+          "protocols": [
+            "h1",
+            "h2"
           ],
           "automatic_https": {
             "disable": true
