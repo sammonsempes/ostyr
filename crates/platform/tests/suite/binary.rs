@@ -1123,6 +1123,94 @@ async fn the_binary_serves_intel_and_exits_cleanly_on_the_interrupt() -> TestRes
 }
 
 
+fn cost_lines(dir: &Path) -> Result<String, TestError> {
+    private_file(&dir.join("cost.pass"), b"secret\n")?;
+    let text = |user: &str| {
+        format!(
+            "url: http://127.0.0.1:1\nuser: {user}\npassword_file: {}\ndatabase: ostyr\ntable: cloud_cost_daily\ntenant: acme\n",
+            dir.join("cost.pass").display()
+        )
+    };
+    fs::write(dir.join("cost-reader.yaml"), text("reader_acme"))?;
+    fs::write(dir.join("cost-loader.yaml"), text("loader_acme"))?;
+    Ok(format!(
+        "  cost.reader_file: {}\n  cost.loader_file: {}\n",
+        dir.join("cost-reader.yaml").display(),
+        dir.join("cost-loader.yaml").display()
+    ))
+}
+
+
+#[test]
+fn an_invalid_cost_reader_file_refuses_the_start_by_key() -> TestResult {
+    let dir = tempdir()?;
+    let extra = cost_lines(dir.path())?;
+    fs::write(dir.path().join("cost-reader.yaml"), "unknown_key: 1\n")?;
+    let module_file = write_site(dir.path(), CLOSED_PORT, "", "cost", &extra)?;
+    refused_with(&run_to_end(&[&module_file])?, "settings.cost.reader_file is invalid")
+}
+
+
+#[test]
+fn cost_without_its_files_names_the_key() -> TestResult {
+    let dir = tempdir()?;
+    let module_file = write_site(dir.path(), CLOSED_PORT, "", "cost", "")?;
+    refused_with(&run_to_end(&[&module_file])?, "cost.reader_file")
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_binary_serves_cost_and_exits_cleanly_on_the_interrupt() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = cost_lines(dir.path())?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "alerts,cost", &extra)?;
+    tokio::task::block_in_place(|| serve_then_interrupt(&module_file))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_tenant_change_is_refused_when_cost_is_served() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = cost_lines(dir.path())?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "cost", &extra)?;
+    let edit = || {
+        Ok(fs::write(
+            &module_file,
+            fs::read_to_string(&module_file)?.replace("tenant: acme", "tenant: other"),
+        )?)
+    };
+    let audit = tokio::task::block_in_place(|| edit_then_reload(&module_file, &edit, "read at start only"))?;
+    assert!(
+        audit.contains("config.reload") && audit.contains("denied") && audit.contains("tenant"),
+        "{audit}"
+    );
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_change_of_a_cost_file_path_is_refused_and_audited() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = cost_lines(dir.path())?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "cost", &extra)?;
+    let edit = || {
+        Ok(fs::write(
+            &module_file,
+            fs::read_to_string(&module_file)?.replace("cost-reader.yaml", "cost-loader.yaml"),
+        )?)
+    };
+    let audit = tokio::task::block_in_place(|| edit_then_reload(&module_file, &edit, "read at start only"))?;
+    assert!(
+        audit.contains("config.reload") && audit.contains("denied") && audit.contains("cost.reader_file"),
+        "{audit}"
+    );
+    Ok(())
+}
+
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_live_tenant_change_is_refused_when_intel_is_served() -> TestResult {
     let dir = tempdir()?;

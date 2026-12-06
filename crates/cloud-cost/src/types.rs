@@ -106,3 +106,12 @@ pub type ReloadGuard = core_config::signal::SignalGuard;
 
 #[cfg(not(unix))]
 pub type ReloadGuard = crate::serve::NoSignals;
+
+
+/// One bounded read of the stored daily costs for the route: settings, tenant, query and caps in, rows out (`read_cost`, or a double in tests).
+pub type CostReadFn = fn(
+    &crate::settings::CostLoadConfig,
+    &str,
+    &crate::read::DailyQuery,
+    crate::read::ReadCaps,
+) -> Result<Vec<crate::read::DailyCost>, crate::read::ReadError>;

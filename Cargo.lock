@@ -1289,7 +1289,10 @@ name = "cloud-cost"
 version = "0.0.0"
 dependencies = [
  "alerts",
+ "axum",
+ "core-api",
  "core-audit",
+ "core-auth",
  "core-config",
  "core-pg",
  "csv",
@@ -1313,10 +1316,12 @@ dependencies = [
  "time",
  "tokio",
  "tokio-postgres",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "ureq 3.5.1",
  "url",
+ "utoipa",
 ]
 
 [[package]]
@@ -5253,6 +5258,7 @@ dependencies = [
  "cases",
  "cert-inventory",
  "chrono",
+ "cloud-cost",
  "cloud-posture",
  "cmdb",
  "command-issue",

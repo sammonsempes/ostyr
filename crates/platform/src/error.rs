@@ -71,6 +71,20 @@ pub enum PlatformError {
     IntelLoaderTenantMismatch,
     #[error("the intel module has no runtime")]
     MissingIntelRuntime,
+    #[error("settings.{0} is required by the cost module")]
+    MissingCostSetting(&'static str),
+    #[error("settings.{key} {reason}")]
+    CostFile { key: &'static str, reason: &'static str },
+    #[error("settings.cost.reader_file is refused")]
+    CostReader,
+    #[error("the cost reader password file or CA cannot be used")]
+    CostSecrets,
+    #[error("settings.cost.loader_file tenant differs from the module file tenant")]
+    CostLoaderTenantMismatch,
+    #[error("settings.cost.reader_file tenant differs from the module file tenant")]
+    CostReaderTenantMismatch,
+    #[error("the cost module has no runtime")]
+    MissingCostRuntime,
     #[error("a selected module has no connection semaphore")]
     MissingPermits,
 }
