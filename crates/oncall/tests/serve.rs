@@ -10,6 +10,7 @@ mod types;
 use alerts::id::alert_id;
 use core_audit::error::AuditError;
 use core_audit::log::open_file_log;
+use core_config::heartbeat::HeartbeatState;
 use core_config::reload::{current_config, reload, ReloadOutcome};
 use core_pg::connect::connect;
 use core_pg::error::PgError;
@@ -17,12 +18,12 @@ use core_pg::scope::tenant_scope;
 use core_pg::settings::{load_settings as load_pg_settings, PgSettings};
 use oncall::alert_source::{Round, TenantCounts};
 use oncall::error::{SourceError, StoreError};
-use oncall::serve::ServiceSettings;
 use oncall::serve::{
     audit_purge, boxed_reload_audit, finish_code, interrupt_wait, is_deadline, load_service, note_deadline, open_service_settings, open_session,
     pause, poll_round, purge_entry, purge_rows, refresh, report, round_summary, service_state, start, start_only_changed, start_with, store_deadline,
-    validate_service, wait_for_signals, watched_rows, Finish, PurgeDeadlines, FAILURE_EXIT_CODE, ROUND_CAP_EXIT_CODE,
+    touch_heartbeat, validate_service, wait_for_signals, watched_rows, Finish, PurgeDeadlines, FAILURE_EXIT_CODE, ROUND_CAP_EXIT_CODE,
 };
+use oncall::serve::{Heartbeat, ServiceSettings};
 use oncall::types::{InterruptWait, PurgedCounts};
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, int8_cell, Fake, Mode, Reply, INT8_OID, TEXT_OID};
@@ -33,11 +34,12 @@ use std::cell::Cell;
 use std::fs;
 use std::future::{pending, ready};
 use std::io::{self, BufRead, BufReader, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tempfile::tempdir;
 use types::TestResult;
 
@@ -55,6 +57,14 @@ const PG_PASSWORD: &str = "p";
 
 
 const ONE_ROUND: usize = 1;
+
+
+fn no_heartbeat() -> Heartbeat {
+    Heartbeat {
+        path: None,
+        state: Cell::new(HeartbeatState::default()),
+    }
+}
 
 
 const MAX_YIELDS: usize = 10_000;
@@ -846,6 +856,7 @@ async fn a_session_that_hit_a_deadline_is_replaced_after_the_round() -> TestResu
         "holder-a",
         deadlines(Duration::ZERO, HUNG_ROLLBACK),
         &|_counts| (),
+        &no_heartbeat(),
     )
     .await;
     assert_ne!(session.driver.id(), before, "the stuck session was kept");
@@ -864,7 +875,16 @@ async fn a_round_without_a_deadline_keeps_its_session() -> TestResult {
     let engine = open_service_settings(&settings_file, load_service(&settings_file)?, boxed_reload_audit(&log))?;
     let mut session = session_of(&pg).await?;
     let before = session.driver.id();
-    poll_round(&mut session, &pg, &engine, "holder-a", deadlines(GENEROUS, GENEROUS), &|_counts| ()).await;
+    poll_round(
+        &mut session,
+        &pg,
+        &engine,
+        "holder-a",
+        deadlines(GENEROUS, GENEROUS),
+        &|_counts| (),
+        &no_heartbeat(),
+    )
+    .await;
     assert_eq!(session.driver.id(), before);
     Ok(())
 }
@@ -890,5 +910,216 @@ async fn a_closed_session_is_replaced_once_and_a_failed_replacement_is_retried_l
     let down = load_pg_settings(&dir.path().join("pg-down.yaml"))?;
     refresh(&mut session, &down).await;
     assert!(session.client.is_closed());
+    Ok(())
+}
+
+
+const OWNER_ONLY: u32 = 0o600;
+
+
+const A_DAY: Duration = Duration::from_secs(86_400);
+
+
+fn age(path: &Path) -> TestResult {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(OWNER_ONLY)
+        .open(path)?
+        .set_modified(SystemTime::UNIX_EPOCH + A_DAY)?;
+    Ok(())
+}
+
+
+fn fresh(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|time| time > SystemTime::UNIX_EPOCH + A_DAY + A_DAY)
+}
+
+
+fn with_heartbeat(dir: &Path, beat: &Path) -> TestResult {
+    let text = fs::read_to_string(dir.join("oncall.yaml"))?;
+    fs::write(dir.join("oncall.yaml"), format!("heartbeat_file: {}\n{text}", beat.display()))?;
+    Ok(())
+}
+
+
+fn beating(path: &Path) -> Heartbeat {
+    Heartbeat {
+        path: Some(path.to_path_buf()),
+        state: Cell::new(HeartbeatState::default()),
+    }
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serving_touches_the_heartbeat_and_removes_a_stale_one_first() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    with_heartbeat(dir.path(), &beat)?;
+    age(&beat)?;
+    let finish = start(&settings_file, ONE_ROUND, never()).await?;
+    assert_eq!(finish, Finish::RoundCap);
+    assert!(fresh(&beat), "the heartbeat was not touched");
+    assert_eq!(fs::metadata(&beat)?.len(), 0);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_touch_comes_once_serving_before_the_first_round() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let seen = Arc::new(AtomicBool::new(false));
+    let (handler_beat, handler_seen) = (beat.clone(), Arc::clone(&seen));
+    let (fake, ca_pem) = fake_with(Arc::new(move |sql| {
+        if sql.starts_with("INSERT INTO oncall_poller_lease") {
+            handler_seen.store(fs::symlink_metadata(&handler_beat).is_ok(), Ordering::SeqCst);
+        }
+        Reply::Done
+    }))
+    .await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    with_heartbeat(dir.path(), &beat)?;
+    start(&settings_file, ONE_ROUND, never()).await?;
+    assert!(seen.load(Ordering::SeqCst), "no heartbeat existed when the first round began");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_migration_removes_the_stale_heartbeat_and_never_touches() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let (fake, ca_pem) = fake_with(Arc::new(|_sql| Reply::Error("XX000"))).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    with_heartbeat(dir.path(), &beat)?;
+    age(&beat)?;
+    assert!(start(&settings_file, ONE_ROUND, never()).await.is_err());
+    assert!(
+        fs::symlink_metadata(&beat).is_err(),
+        "a stale heartbeat survived or a touch came before serving"
+    );
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stale_heartbeat_that_cannot_be_removed_stops_the_start() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    fs::create_dir(&beat)?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    with_heartbeat(dir.path(), &beat)?;
+    let failure = start(&settings_file, ONE_ROUND, never()).await.err().ok_or("expected an error")?;
+    assert!(failure.to_string().contains("heartbeat"), "{failure}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_that_cannot_be_touched_never_stops_the_service() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("missing/beat");
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    with_heartbeat(dir.path(), &beat)?;
+    assert_eq!(start(&settings_file, TWO_ROUNDS, never()).await?, Finish::RoundCap);
+    Ok(())
+}
+
+
+const TWO_ROUNDS: usize = 2;
+
+
+const TWO_FAILURES: u64 = 2;
+
+
+#[test]
+fn the_touch_state_is_carried_and_counted_and_an_absent_path_is_a_no_op() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let heartbeat = beating(&dir.path().join("missing/beat"));
+    touch_heartbeat(&heartbeat);
+    touch_heartbeat(&heartbeat);
+    assert_eq!(
+        heartbeat.state.get(),
+        HeartbeatState {
+            failing: true,
+            failures: TWO_FAILURES
+        }
+    );
+    let recovering = Heartbeat {
+        path: Some(beat.clone()),
+        state: Cell::new(heartbeat.state.get()),
+    };
+    touch_heartbeat(&recovering);
+    assert_eq!(
+        recovering.state.get(),
+        HeartbeatState {
+            failing: false,
+            failures: TWO_FAILURES
+        }
+    );
+    assert!(beat.exists());
+    let unused = no_heartbeat();
+    touch_heartbeat(&unused);
+    assert_eq!(unused.state.get(), HeartbeatState::default());
+    Ok(())
+}
+
+
+#[test]
+fn the_heartbeat_path_is_validated_and_start_only() -> TestResult {
+    let dir = tempdir()?;
+    let settings_file = write_site(dir.path(), CLOSED_PORT, "")?;
+    let plain = fs::read_to_string(&settings_file)?;
+    let refused = [
+        ("beat".to_owned(), "absolute"),
+        (settings_file.display().to_string(), "differ"),
+        (dir.path().join("pg.yaml").display().to_string(), "differ"),
+        (dir.path().join("audit.log").display().to_string(), "differ"),
+        (format!("/{}", "a".repeat(HEARTBEAT_TOO_LONG)), "too long"),
+        (format!("{}/../audit.log", dir.path().display()), ".."),
+    ];
+    refused.iter().try_for_each(|(path, marker)| -> TestResult {
+        fs::write(&settings_file, format!("heartbeat_file: {path}\n{plain}"))?;
+        let failure = load_service(&settings_file).err().ok_or("expected a refusal")?.to_string();
+        assert!(failure.contains("heartbeat_file") && failure.contains(marker), "{failure}");
+        Ok(())
+    })?;
+    fs::write(&settings_file, &plain)?;
+    let baseline = load_service(&settings_file)?;
+    assert_eq!(baseline.heartbeat_file, None);
+    fs::write(&settings_file, format!("heartbeat_file: /run/beat\n{plain}"))?;
+    let changed = load_service(&settings_file)?;
+    assert!(start_only_changed(&baseline, &changed));
+    assert!(service_state(&changed).contains_key("heartbeat_file"));
+    Ok(())
+}
+
+
+const HEARTBEAT_TOO_LONG: usize = 5_000;
+
+
+#[test]
+fn a_reload_changing_the_heartbeat_file_is_refused_and_audited() -> TestResult {
+    let dir = tempdir()?;
+    let settings_file = write_site(dir.path(), CLOSED_PORT, "")?;
+    let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
+    let engine = open_service_settings(&settings_file, load_service(&settings_file)?, boxed_reload_audit(&log))?;
+    with_heartbeat(dir.path(), &dir.path().join("beat"))?;
+    let outcome = reload(&engine);
+    assert!(
+        matches!(&outcome, ReloadOutcome::Refused { reason } if reason.contains("heartbeat_file")),
+        "{outcome:?}"
+    );
+    assert!(current_config(&engine).heartbeat_file.is_none());
+    assert!(fs::read_to_string(dir.path().join("audit.log"))?.contains("denied"));
     Ok(())
 }
