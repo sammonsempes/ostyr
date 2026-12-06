@@ -1,10 +1,11 @@
 //! The `ostyr-grc` service: rounds on a schedule until a stop; a round in flight always runs to its end, logs on stderr.
 
 use crate::round::run_round;
-use crate::service::{load_declarations, open_declarations, watched_files, Declarations, Signals};
+use crate::service::{load_declarations, open_declarations, watched_files, Declarations, Signals, MAX_INTERVAL_SECONDS};
 use crate::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use crate::types::{ClockFn, DeclarationsReader, PauseFn, PauseFuture, WatchGuard};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
+use core_config::heartbeat::{beat, remove_stale, HeartbeatState, HEARTBEAT_PERIOD_SECONDS};
 use core_config::reload::{current_config, reload, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::SharedAuditFn;
 use core_config::watch::watch_files;
@@ -17,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use time::OffsetDateTime;
 use tracing::{info, warn};
@@ -36,6 +37,12 @@ pub const MAX_SIGNALS: u64 = 1_000_000;
 
 
 pub const MAX_SPURIOUS_WAKES: u64 = 1_000;
+
+
+pub const HEARTBEAT_PERIOD: Duration = Duration::from_secs(HEARTBEAT_PERIOD_SECONDS);
+
+
+pub const MAX_WAIT_STEPS: u64 = MAX_INTERVAL_SECONDS.div_ceil(HEARTBEAT_PERIOD_SECONDS);
 
 
 #[derive(Debug, Error)]
@@ -215,6 +222,41 @@ pub async fn wait_pending(signals: &Signals) {
 }
 
 
+/// The heartbeat file of the service and the state of its touches; no path means no heartbeat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heartbeat {
+    pub path: Option<PathBuf>,
+    pub state: HeartbeatState,
+}
+
+
+/// One touch of the heartbeat file, if one is configured; a failure is logged on change and never stops the service.
+pub fn touch_heartbeat(heartbeat: &mut Heartbeat) {
+    if let Some(path) = &heartbeat.path {
+        heartbeat.state = beat(path, SystemTime::now(), heartbeat.state);
+    }
+}
+
+
+/// Waits the interval in steps of at most `HEARTBEAT_PERIOD`, touching after each step whatever the live interval; a pending flag ends it without a touch.
+pub async fn wait_beating(signals: &Signals, pause_for: &PauseFn, interval: Duration, heartbeat: &mut Heartbeat) {
+    let mut elapsed = Duration::ZERO;
+    let mut ended = false;
+    for _step in 0..MAX_WAIT_STEPS {
+        if !ended && elapsed < interval {
+            let step = (interval - elapsed).min(HEARTBEAT_PERIOD);
+            tokio::select! {
+                () = wait_pending(signals) => ended = true,
+                () = pause_for(step) => {
+                    elapsed += step;
+                    touch_heartbeat(heartbeat);
+                }
+            }
+        }
+    }
+}
+
+
 /// Rounds until a stop is recorded (the first round always runs); the stop is read only between rounds.
 pub async fn serve_rounds(
     engine: &Arc<ReloadEngine<Declarations>>,
@@ -225,16 +267,19 @@ pub async fn serve_rounds(
 ) -> RoundsEnd {
     let mut rounds = 0;
     let mut watching = Watching::default();
+    let mut heartbeat = Heartbeat {
+        path: current_config(engine).settings.heartbeat_file.clone(),
+        state: HeartbeatState::default(),
+    };
+    touch_heartbeat(&mut heartbeat);
     while rounds < max_rounds.min(MAX_ROUNDS) && (rounds == 0 || !signals.stop.load(Ordering::SeqCst)) {
         refresh_watch(engine, settings_file, &mut watching);
         let snapshot = current_config(engine);
         run_round(&snapshot, clock).await;
         rounds += 1;
+        touch_heartbeat(&mut heartbeat);
         let interval = Duration::from_secs(current_config(engine).settings.interval_seconds);
-        tokio::select! {
-            () = wait_pending(signals) => (),
-            () = pause_for(interval) => (),
-        }
+        wait_beating(signals, pause_for, interval, &mut heartbeat).await;
         signals.applied.store(false, Ordering::SeqCst);
         if signals.hangup.swap(false, Ordering::SeqCst) {
             info!("hangup received, reloading the declarations");
@@ -261,6 +306,11 @@ pub struct Seams<'a> {
 /// One start read is the baseline and the audit path; the engine then reads again and must agree on every start-only value.
 pub async fn start(settings_file: &Path, seams: &Seams<'_>, signals: &Arc<Signals>) -> Result<RoundsEnd, Box<dyn Error>> {
     let baseline = (seams.read)(settings_file)?;
+    let settings = &baseline.settings;
+    settings
+        .heartbeat_file
+        .iter()
+        .try_for_each(|path| remove_stale(path, &[settings_file, &settings.pg_settings, &settings.audit_file]))?;
     let log = Arc::new(open_file_log(&baseline.settings.audit_file)?);
     let first_pg = baseline.pg.clone();
     let engine = Arc::new(open_declarations(
