@@ -108,14 +108,18 @@ start_sccache_server() {
 }
 
 refresh_sccache() {
-  if [ "${RUSTC_WRAPPER:-}" = sccache ]; then start_sccache_server; fi
+  if [ -n "${SCCACHE_ACTIVE:-}" ]; then start_sccache_server; fi
 }
 
 export CARGO_INCREMENTAL=0
+export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
+HOOK_DIR=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+SCCACHE_WRAPPER="$HOOK_DIR/sccache-wrapper.sh"
 if command -v sccache >/dev/null 2>&1; then
-  export RUSTC_WRAPPER=sccache
+  SCCACHE_ACTIVE=1
+  if [ -x "$SCCACHE_WRAPPER" ]; then export RUSTC_WRAPPER="$SCCACHE_WRAPPER"; else export RUSTC_WRAPPER=sccache; fi
   export SCCACHE_DIR="${SCCACHE_DIR:-$HOME/.cache/sccache}"
-  export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-20G}"
+  export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-200G}"
   export SCCACHE_SERVER_UDS="${SCCACHE_SERVER_UDS:-/tmp/sccache-$(id -u).sock}"
   start_sccache_server
 fi
