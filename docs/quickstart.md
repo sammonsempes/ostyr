@@ -1,6 +1,6 @@
 # Quickstart: one server, one Linux endpoint, first alert
 
-Every command below ran on two cold Ubuntu 24.04 VMs (2 vCPU, 4 GB, 20 GB disk): `server` (192.168.102.157 in the run, written `<server-ip>` here) and `endpoint` (`<endpoint-ip>`). Replace the names, never the order.
+Every command below ran on two cold Ubuntu 24.04 VMs (2 vCPU, 4 GB, 20 GB disk): `server` (192.168.102.157 in the run, written `<server-ip>` here, named `<server-name>` in DNS or `/etc/hosts`) and `endpoint` (`<endpoint-ip>`). Replace the names, never the order.
 
 ## Requirements
 
@@ -18,46 +18,67 @@ sudo apt-get install -y docker.io docker-compose-v2 curl build-essential protobu
   proxy = "http://<proxy>:3128"
   ```
 
+- Behind a proxy, the image builds (`apt` inside the `zitadel-init` image) need root's `~/.docker/config.json` to carry it too, with the compose service names in `noProxy` (Docker injects these variables into every container, and the services reach each other by name):
+
+  ```json
+  {"proxies":{"default":{"httpProxy":"http://<proxy>:3128","httpsProxy":"http://<proxy>:3128","noProxy":"localhost,127.0.0.1,postgres,platform,web,playbooks,nats,natsinit,gateway,relay,clickhouse,chschema,siem,metrics,metricalerts,detection,certs,passkeyenrol,zitadelschema,zitadelsetup,zitadel,zitadelinit,zitadeladmin"}}}
+  ```
+
+  Without it `install.sh` stops at `install: step build failed` on that `apt-get`; after writing the file, rerun it.
 - The checkout must be owned by root and not group- or other-writable, along its whole path (`init.sh` refuses it otherwise): `sudo git clone <repository> /srv/ostyr`, or `sudo chmod -R go-w /srv/ostyr` on a copy.
 
-Build host (any machine with Rust and the eBPF toolchain, the server works): builds the agent stage, copied to each endpoint. Endpoint: Ubuntu 24.04 or another systemd Linux with eBPF, root, no other software. No Tetragon.
+Build host (any machine with Rust and the eBPF toolchain): builds the agent stage, copied to each endpoint. `deploy/agent-linux/build.sh` refuses any cargo config file by name, so it cannot run as root on a server whose `~/.cargo/config.toml` carries the proxy above: build the stage on a machine without that file (or build it before writing the file, on a network that reaches crates.io directly). Endpoint: Ubuntu 24.04 or another systemd Linux with eBPF, root, no other software. No Tetragon.
 
 ## 1. Install the server
 
+A passkey is bound to a domain, so the server needs a DNS name (`<server-name>`, for example `ostyr.lab`): `install.sh` refuses an IPv4 address before changing anything. In a lab, a line `<server-ip> <server-name>` in `/etc/hosts` of the server and of the machine whose browser you use is enough.
+
 ```sh
 cd /srv/ostyr/deploy/compose
-sudo ./install.sh <server-ip>
+sudo ./install.sh <server-name>
 ```
 
-`<server-ip>` is the address or DNS name the browser and the agents use. The first run took about 30 minutes cold (a release build of the whole platform, the image builds and pulls, the Zitadel start); a rerun changes nothing. It ends with:
+The first run took about 30 minutes cold (a release build of the whole platform, the image builds and pulls, the Zitadel start); every step is idempotent, so after a failure fix the cause and rerun. It ends with:
 
 ```
 install: step init
 install: step build
 install: step up
 install: step wait-healthy
+install: step decoy
 install: step bootstrap-admin
-admin: created admin in the tenant organisation, with the administrator grant and a verified TOTP
+install: step admin-link
+admin_enrolment_link: https://<server-name>:9445/enrol#default.<code>
+admin_enrolment_link_note: single use, expires in 60 minutes, open it in a browser that trusts /srv/ostyr/deploy/compose/secrets/ca.crt
 install: done
-web: https://192.168.102.157:9443/login
+web: https://<server-name>:9443/login
 ca_file_to_trust: /srv/ostyr/deploy/compose/secrets/ca.crt
 admin_user: admin
-credentials_file: /srv/ostyr/deploy/compose/secrets/admin-credentials (root 0600: passphrase and TOTP secret)
+admin_user_file: /srv/ostyr/deploy/compose/secrets/admin-user (root 0600: the user id, no secret)
 ```
 
-The installer created the first administrator, `admin`, in Zitadel, with the `administrator` role and a TOTP. Every person signs in through Zitadel; there is no local account. The credentials are in `secrets/admin-credentials` (read it with `sudo cat`, or rerun with `--show-credentials`):
+The installer created the first administrator, `admin`, in Zitadel, with the `administrator` role and no password and no second factor: the only way in is a passkey. Every person signs in through Zitadel; there is no local account.
 
-```
-user: admin
-passphrase: <52 characters>
-secret <32 base32 characters>
+Enrol the administrator's passkey:
+
+1. Copy `secrets/ca.crt` to the machine of the browser and trust it there.
+2. Open the `admin_enrolment_link` in that browser and register a passkey (a platform authenticator or a security key). The link is single use and expires after 60 minutes. It is printed once, to the terminal only: never to a file.
+3. Sign in at `https://<server-name>:9443/login` with that passkey.
+
+Link lost, expired or not shown (and no passkey registered yet)? Issue a new one; each new link cancels the earlier ones:
+
+```sh
+cd /srv/ostyr/deploy/compose
+sudo ./install.sh <server-name> --new-admin-link
 ```
 
-`secret` is the TOTP secret: enter it as the key in an authenticator app (time-based, SHA-1, 6 digits, 30 s). Zitadel issues no backup codes. Copy the CA file `secrets/ca.crt` to the machine of the browser and trust it there. If the install stops on an administrator that cannot be completed, or the authenticator or the passphrase is lost, follow "Administrator recovery" in `deploy/compose/README.md`.
+A plain rerun of `install.sh <server-name>` on an installed stack prints no link: it checks the login decoy passkey, shows the web URL and names the flag above. Another host name is refused.
+
+Recovery: a lost passkey, or a link that may have been seen by someone else and used, means deleting the administrator through the machine key and rerunning `install.sh`; the commands are under "Administrator recovery" in `deploy/compose/README.md`, which also covers an install that stopped on an administrator that cannot be completed.
 
 ## 2. Issue an enrolment bundle
 
-On the server, for tenant `default` and agent `pc01` (letters, digits, `_` and `-`, never a `.`), giving the address the endpoint reaches the relay at:
+On the server, for tenant `default` and agent `pc01` (letters, digits, `_` and `-`, never a `.`), giving the IPv4 address the endpoint reaches the relay at (`issue-agent.sh` takes an address, not a name):
 
 ```sh
 cd /srv/ostyr/deploy/compose
@@ -108,10 +129,10 @@ The V0 detection rule `whoami-run-seen` (`deploy/compose/config/detection-rules.
 /usr/bin/whoami
 ```
 
-Sign in at `https://<server-ip>:9443/login`: the web interface's own page asks for the user `admin`, the passphrase and the current TOTP code, and sends you to `/alerts`. Then open:
+Sign in at `https://<server-name>:9443/login` with the administrator's passkey; the page sends you to `/alerts`. Then open:
 
 - `/alerts`: a row `High  Whoami run seen` within a minute (the Host column reads `(none)`: agent events carry no host name yet).
-- `/events`: the process events of the endpoint (dataset `ostyr.exec`, a `whoami` row among them).
+- `/events`: the process events of the endpoint (dataset `ostyr.exec`, a `whoami` row among them). The page lists the newest rows first and every login to the endpoint adds a dozen `ostyr.exec` rows (`bash`, `cat`, `curl`), so the `whoami` row may sit behind the `Older events` button.
 - `/assets`: a row `name:agent:pc01` (kind `server`, `in_service`) for the enrolled agent, written within the hour of its first metrics.
 
 The rule `tmp-process-seen` (a process run from `/tmp`) does not fire on agent events yet: they carry no executable path.
@@ -141,8 +162,8 @@ Server (stops the containers and deletes their data volumes: alerts, events and 
 
 ```sh
 cd /srv/ostyr/deploy/compose
-sudo docker compose down -v
+sudo docker compose --profile passkey down -v
 sudo docker rmi ostyr-platform:local
 ```
 
-`secrets/` stays: it holds the CA, the keys, the administrator credential and `install-done`, so a later `install.sh` on the same checkout reports `already installed` and starts nothing. For a fresh install, remove the stack first (above), then `sudo rm -rf secrets` in `deploy/compose`: the new install creates a new administrator. Delete it (and the checkout) last, and run `sudo rm -rf` on `/root/bundle-pc01` and `/root/ostyr-bundle` too.
+`secrets/` stays: it holds the CA, the keys, the administrator's user id and `install-done`, so a later `install.sh` on the same checkout reports `already installed` and starts nothing. For a fresh install, remove the stack first (above), then `sudo rm -rf secrets` in `deploy/compose`: the new install creates a new administrator and a new enrolment link. Delete it (and the checkout) last, and run `sudo rm -rf` on `/root/bundle-pc01` and `/root/ostyr-bundle` too.

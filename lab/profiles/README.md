@@ -11,6 +11,7 @@ A profile is `lab/profiles/<name>.yaml`: a list of VMs (name, base_image, vcpu, 
 | `rocky-single` | one `rocky-9` VM, `egress: proxy` | T120B |
 | `ubuntu-pair` | `server` and `client` (attacks the server), both `ubuntu-2404` | T024, T025, T026, T027 |
 | `ubuntu-pair-proxy` | the two `ubuntu-pair` VMs (`server`, `client`) plus `egress: proxy`; use it when a task installs packages or pulls images on two VMs, `ubuntu-pair` has no egress | T391 |
+| `v0-pair` | `server` (`ubuntu-docker`, 40 GB disk) and `client` (`ubuntu-2404`), `egress: proxy`; the V0 flow of `docs/quickstart.md` on cold VMs, proof `lab/tests/v0-flow.sh` (with `lab/tests/v0-web-client.sh`, which runs on `client`) | T1059 |
 | `linux-matrix` | `ubuntu` (`ubuntu-2404`), `rocky9` (`rocky-9`), `rocky8` (`rocky-8`, kernel 4.18), `debian` (`debian-12`) | T012 |
 | `windows-domain` | `dc` (`ws2022-dc`, 4 GB) promotes `lab.ostyr.test`; `ws` (`win11`, 8 GB) joins it; 3 quota units | T013 |
 | `windows-single` | one `win11` VM `ws` (4 vCPU, 8 GB, UEFI, TPM, 2 quota units), no domain, no egress; `windows-single.setup.sh` installs Sysmon from the zip pinned as `sysmon` in `images/pins.tsv` (SHA-256 checked on the host, then `Get-AuthenticodeSignature` of `Sysmon64.exe` must be `Valid` with `O=Microsoft Corporation`), starts it with the default configuration and reads back the service and one `Microsoft-Windows-Sysmon/Operational` event. The host downloads the zip (`LAB_SYSMON_ZIP=<path>` uses a local file). Measured under KVM: 210 s for the whole `up.sh` (SSH, then Sysmon setup) | T651 |

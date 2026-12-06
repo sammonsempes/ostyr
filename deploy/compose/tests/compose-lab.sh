@@ -23,8 +23,10 @@ PG_IMAGE="$(sed -n 's/^    image: \(postgres:.*\)$/\1/p' "$COMPOSE_DIR/compose.y
 readonly PG_IMAGE
 readonly VM_WORK_DIR=/srv/ostyr-lab
 readonly LOCK_PROOF_WAIT_SECONDS=3
-readonly TOTP_STEP_PAUSE_SECONDS=31
-readonly LAB_USER_COUNT=5
+readonly LAB_USER_COUNT=7
+readonly LAB_ENROLLED_COUNT=6
+readonly PUBLIC_HOST=lab.example
+readonly RATE_PAUSE_SECONDS=61
 
 task_id="${1:?usage: compose-lab.sh <task-id>}"
 lab_state="$REPO_DIR/lab/state/$task_id"
@@ -152,13 +154,23 @@ expect "init.sh accepts the file it rendered" remote "cd plant && sudo ./init.sh
 expect "the installed certificates verify against the CA" remote "cd compose && sudo openssl verify -CAfile secrets/ca.crt secrets/pg_server.crt secrets/api_tls.crt"
 remote "cd compose && sudo find secrets -exec stat -c '%a %u %n' {} +"
 
-compose "up -d"
+remote "cd compose && sudo cp build.sh /tmp/build.sh.keep && printf '#!/bin/sh\nexit 0\n' | sudo tee build.sh >/dev/null"
+install_output="$(remote "cd compose && sudo ./install.sh $PUBLIC_HOST" 2>&1 || true)"
+remote "cd compose && sudo cp /tmp/build.sh.keep build.sh"
+printf '%s\n' "$install_output" | sed 's|^admin_enrolment_link: .*|admin_enrolment_link: <not shown>|'
+expect "install.sh brought the stack up, created the administrator and printed one enrolment link on 9445 (the image build step was a stub: the lab built the images)" \
+    test "$(grep -c -x -e 'install: done' <<<"$install_output")/$(grep -c -E "^admin_enrolment_link: https://$PUBLIC_HOST:9445/enrol#default\.[A-Za-z0-9_-]{43}\$" <<<"$install_output")" = "1/1"
 expect "the API answers /health over TLS" wait_ready
 compose "ps"
 
 remote "cd compose && sudo install -d -m 0700 -o 65532 -g 65532 secrets/admin-work"
+trap 'remote "cd compose && sudo rm -rf secrets/admin-work/keys" >/dev/null 2>&1 || true' EXIT
 lab_users_output="$(remote "cd compose && sudo docker compose --profile passkey run --rm -T --no-deps -v \$PWD/tests/zitadel-users.sh:/etc/ostyr-zitadel-init/users.sh:ro zitadeladmin /bin/sh /etc/ostyr-zitadel-init/users.sh </dev/null" | tail -n 1)"
-expect "the machine key created $LAB_USER_COUNT test users (one per role, plus a second analyst for the web sign-in), each with a password and a verified TOTP" test "$lab_users_output" = "lab users created: $LAB_USER_COUNT"
+expect "the machine key created $LAB_USER_COUNT test humans (one per role, a second analyst for the web sign-in, an inactive one and one that never enrols), each with no password and no TOTP" test "$lab_users_output" = "lab users created: $LAB_USER_COUNT"
+remote "python3 -I -c 'import cryptography' 2>/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-cryptography" >/dev/null
+lab_enrol_output="$(remote "cd compose && sudo bash tests/lab-enrol.sh $PUBLIC_HOST" | tail -n 1)"
+expect "ostyr-passkey-enrol issued a link for each test human but lab-nopasskey and the software authenticator redeemed it on 9445" test "$lab_enrol_output" = "enrolled $LAB_ENROLLED_COUNT"
+expect "the lab inactive user was deactivated after its enrolment" test "$(remote "cd compose && sudo docker compose --profile passkey run --rm -T --no-deps -v \$PWD/tests/zitadel-users.sh:/etc/ostyr-zitadel-init/users.sh:ro zitadeladmin /bin/sh /etc/ostyr-zitadel-init/users.sh deactivate </dev/null" | tail -n 1)" = "lab user deactivated: lab-inactive"
 expect "the test users file is private to root's one-shot owner and holds one line per user" test "$(remote "sudo stat -c '%a %u' compose/secrets/admin-work/lab-users")/$(remote "sudo awk 'END { print NR }' compose/secrets/admin-work/lab-users")" = "600 65532/$LAB_USER_COUNT"
 login_lines="$(remote "cd compose && sudo bash tests/login-proof.sh secrets/ca.crt lab-analyst")"
 printf '%s\n' "$login_lines"
@@ -166,7 +178,6 @@ expect "the analyst signs in through Zitadel and reads /alerts, /cases, /assets 
 
 compose "restart"
 expect "the API answers again after a restart" wait_ready
-remote_bare "sleep $TOTP_STEP_PAUSE_SECONDS"
 login_lines="$(remote "cd compose && sudo bash tests/login-proof.sh secrets/ca.crt lab-analyst")"
 expect "the account and the data survive a restart (a new sign-in through Zitadel still reads the four routes)" test "$(tr '\n' ' ' <<<"$login_lines")" = "token 1 route/alerts 200 route/cases 200 route/assets 200 route/risk/entities 200 "
 
@@ -219,9 +230,9 @@ remote "ss -ltn"
 
 web_proofs="$(remote "cd compose && sudo bash tests/web-proof.sh secrets/ca.crt")"
 printf '%s\n' "$web_proofs"
-expect "the web sign-in page is served over TLS" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^login_page //p')" = 1
-expect "a wrong passphrase through the web service is refused (401)" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^wrong_password_status //p')" = 401
-expect "the sign-in through the web service redirects (303)" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^login_status //p')" = 303
+expect "the passkey sign-in page is served over TLS" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^login_page //p')" = 1
+expect "a passkey assertion signed by a key that is not the user's is refused through the web service (401)" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^wrong_key_status //p')" = 401
+expect "the passkey sign-in through the web service succeeds (200) and a password form is a 404" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^login_status //p')/$(printf '%s\n' "$web_proofs" | sed -n 's/^password_post_status //p')" = "200/404"
 expect "the alert list renders through the web service (200)" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^alerts_status //p')" = 200
 expect "plain HTTP on the web port is not served" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^plain_http_status //p')" != 200
 forged_body="$(remote "sudo curl --silent --cacert compose/secrets/ca.crt -H 'Forwarded: for=1.2.3.4' https://localhost:$API_PORT/health")"
@@ -607,9 +618,12 @@ expect "the instance key, the login token, the masterkey and the client secret a
 expect "no running container mounts the instance key directory" test "$(zitadel_value running_containers_mounting_key_directory)" = 0
 expect "no secret, JWT or bearer is in any argv (strace), docker inspect, log or image layer" test "$(zitadel_value secret_in_argv)$(zitadel_value jwt_or_bearer_in_argv)$(zitadel_value secret_in_inspect)$(zitadel_value secret_in_logs)$(zitadel_value secret_in_image_layers)" = 00000
 expect "the strace saw the curl calls (the argv check can see them)" test "$(zitadel_value strace_has_curl)" -gt 0
-expect "after provisioning the humans are the decoy and the five test users, the decoy being in the tenant organisation, with a password and a TOTP" test "$(zitadel_value readback_humans)/$(zitadel_value readback_decoy_methods)" = "lab-analyst,lab-auditor,lab-reader,lab-responder,lab-web,ostyr-decoy/AUTHENTICATION_METHOD_TYPE_PASSWORD,AUTHENTICATION_METHOD_TYPE_TOTP" -a "$(zitadel_value readback_decoy_org)" = "$(zitadel_value readback_tenant_org)"
+expect "after provisioning the humans are the administrator, the decoy and the seven test users, the decoy being in the tenant organisation, with one passkey and no password and no TOTP" test "$(zitadel_value readback_humans)/$(zitadel_value readback_decoy_methods)" = "admin,lab-analyst,lab-auditor,lab-inactive,lab-nopasskey,lab-reader,lab-responder,lab-web,ostyr-decoy/AUTHENTICATION_METHOD_TYPE_PASSKEY" -a "$(zitadel_value readback_decoy_org)" = "$(zitadel_value readback_tenant_org)"
 expect "the two organisations are the admin one and the tenant one, the five roles exist" test "$(zitadel_value readback_organisations)/$(zitadel_value readback_roles)" = "ostyr-default,ostyr-instance-admin/administrator,analyst,auditor,reader,responder"
-expect "the login policy forces MFA with OTP only, no register, no external IdP, unknown names ignored, no email or phone login" test "$(zitadel_value readback_login_policy)" = "true false false true true true SECOND_FACTOR_TYPE_OTP"
+expect "the instance login policy (the instance-admin organisation only) still forces MFA with OTP only, no register, no external IdP, unknown names ignored, no email or phone login" test "$(zitadel_value readback_login_policy)" = "true false false true true true SECOND_FACTOR_TYPE_OTP"
+expect "the tenant organisation has its own login policy: custom, no password, no register, no external IdP, no forced MFA, passkeys allowed, unknown names ignored, no second or multi factor" test "$(zitadel_value readback_org_login_policy)" = "false false false false false PASSWORDLESS_TYPE_ALLOWED true 0 0"
+expect "the v2 login settings of the tenant organisation read back as an organisation policy with passkeys allowed and no password" test "$(zitadel_value readback_org_login_settings)" = "RESOURCE_OWNER_TYPE_ORG PASSKEYS_TYPE_ALLOWED false"
+expect "oidc.yaml names the amr mfa and zitadel-platform.yaml the relying party of the public name on the web port, the one passkey-rp read" remote "cd compose && sudo grep -qx 'mfa_amr: \[mfa\]' secrets/zitadel-settings/oidc.yaml && sudo grep -qx 'rp_id: $PUBLIC_HOST' secrets/zitadel-settings/zitadel-platform.yaml && sudo grep -qx 'rp_origin: https://$PUBLIC_HOST:9443' secrets/zitadel-settings/zitadel-platform.yaml"
 expect "lockout is 0/0, the complexity is 8 with upper, lower, number and symbol, login V2 is required at core-api" test "$(zitadel_value readback_lockout)/$(zitadel_value readback_complexity)/$(zitadel_value readback_feature_login_v2)" = "0/0/8 true true true true/true https://platform:8443/login"
 expect "the settings files hold the live client id, project id, tenant organisation id and the role claim" test "$(zitadel_value settings_client_id_matches)$(zitadel_value settings_audience_matches)$(zitadel_value settings_org_matches)$(zitadel_value settings_project_matches)$(zitadel_value settings_org_scope_matches)$(zitadel_value settings_role_map)" = "yesyesyesyes15"
 expect "the login client can list only itself, and cannot read the decoy, set a password, register a TOTP, create a user, add a member or read the admin organisation" test "$(zitadel_value login_client_list_users_v2)/$(zitadel_value login_client_list_users_management)/$(zitadel_value login_client_get_decoy)/$(zitadel_value login_client_set_password)/$(zitadel_value login_client_register_totp)/$(zitadel_value login_client_create_user)/$(zitadel_value login_client_add_instance_member)/$(zitadel_value login_client_get_admin_org)/$(zitadel_value login_client_list_orgs)" = "200 users login-client/403/403/403/403/403/403/403/403"
@@ -621,7 +635,7 @@ expect "the same failure with the secret file present and paired leaves the live
 expect "a secret file paired with another client id is regenerated, the pairing is recorded again, and the next run keeps it" test "$(sed -n 's/^attack_pairing_exit //p;s/^attack_pairing_secret_regenerated //p;s/^attack_pairing_recorded_client_restored //p;s/^attack_pairing_rerun_secret_kept //p' <<<"$zitadel_attacks" | tr '\n' ' ')" = "0 yes yes yes "
 expect "the same failure with the secret written straight to the live file (mutant) is caught by that proof" test "$(sed -n 's/^attack_mid_run_mutant_secret_present //p' <<<"$zitadel_attacks")" = yes -a "$(sed -n 's/^attack_mid_run_mutant_files_unchanged //p' <<<"$zitadel_attacks")" = no
 expect "the strace check sees a planted 207-character needle in an argv (it can fail)" test "$(zitadel_value strace_planted_long_needle_seen)" -ge 1
-expect "a decoy created under strace has no password prefix and no HMAC key in any argv" test "$(zitadel_value decoy_create_argv_leaks)/$(zitadel_value decoy_recreated)" = "0/yes"
+expect "a decoy recreated under strace has no password prefix and no HMAC key in any argv and no authentication method" test "$(zitadel_value decoy_create_argv_leaks)/$(zitadel_value decoy_recreated)" = "0/yes"
 expect "the login client creates and deletes a session" test "$(zitadel_value login_client_session_create)/$(zitadel_value login_client_session_delete)" = "201/200"
 expect "25 failed password checks cost the same at the start and at the end (the tarpit is off), and the user is not locked" test "$(zitadel_value tarpit_last_avg_ms)" -lt "$(( $(zitadel_value tarpit_first_avg_ms) * 3 / 2 + 200 ))" -a "$(zitadel_value after_failures_user_check)" = 201
 
@@ -644,7 +658,6 @@ expect "ORG_OWNER granted by hand, ORG_OWNER only, a renamed user, a second ORG_
 expect "after restoring the state a rerun exits 0 and changes nothing" test "$(enrol_value attack_restored_rerun_exit)/$(enrol_value attack_restored_idempotent)" = "0/yes"
 expect "an extra token, an extra key and a deleted token file each give a new token with the others removed, and a deleted user is recreated with a readable tenant human" test "$(enrol_value attack_extra_pat_exit)$(enrol_value attack_extra_pat_rotated)$(enrol_value attack_extra_pat_removed_line)/$(enrol_value attack_extra_key_exit)$(enrol_value attack_extra_key_removed_line)/$(enrol_value attack_token_file_removed_exit)$(enrol_value attack_token_file_removed_rotated)/$(enrol_value attack_user_deleted_exit)$(enrol_value attack_user_deleted_recreated)/$(enrol_value after_recreate_enrol_get_tenant_human)" = "0yes1/01/0yes/0yes/200 1"
 
-remote "python3 -I -c 'import cryptography' 2>/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-cryptography" >/dev/null
 expect "a zitadelinit run repairs the enrolment user the earlier proofs polluted (extra key and token removed) and exits 0" remote "cd compose && sudo docker compose --profile passkey run --rm -T zitadelinit </dev/null 2>&1 | grep -q '^zitadel provisioning finished'"
 passkey_proofs="$(remote "cd compose && sudo bash tests/passkey-proof.sh lab.example")"
 printf '%s\n' "$passkey_proofs"
@@ -664,6 +677,35 @@ audit_source="$(remote "sudo docker run --rm -v ostyr_passkeystate:/s:ro ostyr-z
 printf 'info the source the service saw for a request from the lab host with forged Forwarded headers: %s\n' "$audit_source"
 expect "a request from another machine with forged Forwarded and X-Forwarded-For headers is counted under that machine's own address, never the forged one or the bridge gateway" test "$client_status" = 400 -a -n "$audit_source" -a "$(grep -c -e 203.0.113.9 -e 172.29.68.1 <<<"$audit_source")" = 0
 expect "only passkeyenrol mounts the token directory, and the token is in no docker inspect, container log or image layer" test "$(passkey_value token_mounted_by)/$(passkey_value token_in_inspect)$(passkey_value token_in_logs)$(passkey_value token_in_image_layers)" = "/ostyr-passkeyenrol-1 /000"
+remote_stdin_link() {
+    printf '%s\n' "$1" | remote_stdin "cd compose && sudo bash tests/passkey-login-proof.sh secrets/ca.crt $2"
+}
+
+decoy_register_output="$(remote "cd compose && sudo ./install.sh $PUBLIC_HOST --new-admin-link" 2>&1 || true)"
+admin_link="$(sed -n 's/^admin_enrolment_link: //p' <<<"$decoy_register_output")"
+tamper_output="$(remote "cd compose && sudo docker compose --profile passkey run --rm -T --no-deps -v \$PWD/tests/zitadel-decoy.sh:/etc/ostyr-zitadel-init/decoy.sh:ro zitadeladmin /bin/sh /etc/ostyr-zitadel-init/decoy.sh tamper </dev/null" | tail -n 1)"
+tamper_run="$(remote "cd compose && sudo docker compose --profile passkey run --rm -T zitadelinit </dev/null 2>&1; echo exit=\$?")"
+printf '%s\n' "$tamper_run" | tail -n 3
+expect "a second factor added by hand to the tenant organisation login policy is refused by name before any write" test "$tamper_output" = "org second factor added" -a "$(grep -c 'the live tenant organisation login policy lists a second or multi factor: refused before any write' <<<"$tamper_run")" = 1 -a "$(tail -n 1 <<<"$tamper_run")" = "exit=1"
+expect "the hand-made second factor is removed again, zitadelinit passes and finds the tenant organisation policy unchanged" test "$(remote "cd compose && sudo docker compose --profile passkey run --rm -T --no-deps -v \$PWD/tests/zitadel-decoy.sh:/etc/ostyr-zitadel-init/decoy.sh:ro zitadeladmin /bin/sh /etc/ostyr-zitadel-init/decoy.sh restore </dev/null" | tail -n 1)" = "org second factor removed" -a "$(remote "cd compose && sudo docker compose --profile passkey run --rm -T zitadelinit </dev/null 2>&1" | grep -c -e '^org login policy unchanged$' -e '^zitadel provisioning finished')" = 2
+expect "install.sh rerun registered a passkey for the decoy recreated by the earlier proofs and printed one new link" test "$(grep -c -x -e 'install: step decoy' <<<"$decoy_register_output")/$(grep -c '^admin_enrolment_link: https://' <<<"$decoy_register_output")" = "1/1"
+login_proofs="$(remote_stdin_link "$admin_link" "")"
+printf '%s\n' "$login_proofs"
+login_value() {
+    printf '%s\n' "$login_proofs" | sed -n "s/^$1 //p"
+}
+expect "the administrator enrolled by the install.sh link on 9445 signs in through the web service on 9443 and lists /alerts with the session cookie" test "$(login_value admin_enrol)/$(login_value admin_web_login)/$(login_value admin_alerts_status)" = "enrolled/200/200"
+expect "a Zitadel session password check is refused for the administrator and for a lab user (400 COMMAND-Dft32), core-api POST /auth/login is 401 with a password_disabled audit line, and web POST /login is 404" test "$(login_value zitadel_password_admin)/$(login_value zitadel_password_user)/$(login_value api_password_login)/$(login_value web_password_post)" = "400 COMMAND-Dft32/400 COMMAND-Dft32/401/404" -a "$(login_value api_password_audited)" -ge 1
+for unknown_kind in nobody-here lab-inactive lab-nopasskey; do
+    expect "$unknown_kind gets a start reply with the administrator's key set and lengths and a finish byte-identical to a wrong-key administrator finish" test "$(login_value "start_shape_$unknown_kind")/$(login_value "finish_$unknown_kind")" = "same/identical"
+done
+expect "the platform log holds no decoy warning after those logins (the decoy has its passkey)" test "$(login_value decoy_warnings)" = 0
+remote_bare "sleep $RATE_PAUSE_SECONDS"
+expect "the negative control deleted the decoy passkey with the instance key" test "$(remote "cd compose && sudo docker compose --profile passkey run --rm -T --no-deps -v \$PWD/tests/zitadel-decoy.sh:/etc/ostyr-zitadel-init/decoy.sh:ro zitadeladmin /bin/sh /etc/ostyr-zitadel-init/decoy.sh delete </dev/null" | tail -n 1)" = "decoy passkeys deleted: 1"
+expect "one unknown-user login with no decoy passkey makes the warning count 1 (the check can fail)" test "$(remote "cd compose && sudo bash tests/passkey-login-proof.sh secrets/ca.crt unknown </dev/null" | sed -n 's/^decoy_warnings //p')" = 1
+remote "cd compose && sudo ./install.sh $PUBLIC_HOST" >/dev/null 2>&1 || true
+remote_bare "sleep $RATE_PAUSE_SECONDS"
+expect "after install.sh rerun registered the decoy passkey the next unknown-user login leaves the warning count at 1" test "$(remote "cd compose && sudo bash tests/passkey-login-proof.sh secrets/ca.crt unknown </dev/null" | sed -n 's/^decoy_warnings //p')" = 1
 if [[ "$failures" -ne 0 ]]; then
     printf '%s check(s) failed\n' "$failures" >&2
     exit 1

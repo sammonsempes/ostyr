@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Usage: login-proof.sh <ca-file> <user>   (as root in the compose directory inside the lab VM, after zitadel-users.sh made the test users)
-# Signs in through core-api /auth/login (Zitadel checks the password and the TOTP code) and prints "name value" lines: whether a session token came back, and the HTTP code of
-# four module routes with it. A second run needs a later 30-second TOTP step than the first.
+# Usage: login-proof.sh <ca-file> <user>   (as root in the compose directory inside the lab VM, after lab-enrol.sh enrolled the test users)
+# Signs in through core-api /auth/passkey/start and /finish (a passkey enrolled by lab-enrol.sh) and prints "name value" lines: whether a session token came back, and the HTTP code of
+# four module routes with it.
 set -euo pipefail
 umask 077
 
