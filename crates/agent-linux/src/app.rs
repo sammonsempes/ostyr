@@ -27,6 +27,7 @@ use agent_channel::relay::{endpoint_addresses, HoldDown};
 use agent_channel::spool::{line_limit, suffixed, SENDING_SUFFIX};
 use agent_channel::spool_dirs::{open_parent, open_spool_dirs, SpoolDirs};
 use agent_channel::types::PauseFn;
+use agent_command::model::ResetMemory;
 use agent_shell::compose::production_shared;
 use agent_shell::hooks::production_hooks;
 use agent_shell::model::{SharedHooks, SHELL_ACCOUNT};
@@ -51,13 +52,28 @@ pub const AGENT_CYCLE_SECONDS: u64 = 5;
 
 /// Runs the agent `max_runs` times, every run with the same executors; a failed run is logged and the next one starts after the pause. Returns the runs that succeeded.
 pub async fn run_agent_cycles(agent: &AgentFile, checked: &SpoolDirs, max_runs: u64, pause: &PauseFn, executors: &Executors<'_>) -> u64 {
-    let mut succeeded = 0;
     let hold = HoldDown::default();
-    for _ in 0..max_runs {
-        let outcome = run_agent(agent, checked, pause, executors, &hold)
+    let hold_ref = &hold;
+    cycle_runs(max_runs, pause, |memory| async move {
+        run_agent(agent, checked, pause, executors, hold_ref, &memory)
             .await
-            .inspect_err(|error| tracing::warn!(%error, "agent run failed"));
-        succeeded += u64::from(outcome.is_ok());
+            .inspect_err(|error| tracing::warn!(%error, "agent run failed"))
+            .is_ok()
+    })
+    .await
+}
+
+
+/// The loop of `run_agent_cycles`: one `ResetMemory` for the whole process, handed to every run; returns the runs that succeeded.
+pub async fn cycle_runs<Run, Outcome>(max_runs: u64, pause: &PauseFn, run: Run) -> u64
+where
+    Run: Fn(Arc<ResetMemory>) -> Outcome,
+    Outcome: Future<Output = bool>,
+{
+    let mut succeeded = 0;
+    let memory = Arc::new(ResetMemory::default());
+    for _ in 0..max_runs {
+        succeeded += u64::from(run(Arc::clone(&memory)).await);
         pause(Duration::from_secs(AGENT_CYCLE_SECONDS)).await;
     }
     succeeded

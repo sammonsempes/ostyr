@@ -473,7 +473,9 @@ pub fn agent_verifier(dir: &std::path::Path) -> Result<agent_command::model::Ver
         "agent-1",
         "acme",
         engine,
-        Sequences::default(),
+        (Sequences::default(), false),
+        &Arc::default(),
+        0,
         Box::new(|_sequences| Ok(())),
     ))
 }
