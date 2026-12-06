@@ -3,7 +3,8 @@
 use crate::builtin::{resolve_framework, BUILTIN_PREFIX};
 use crate::error::GrcError;
 use crate::inputs::load_manual;
-use crate::model::{Framework, ManualEvidence};
+use crate::model::{Framework, ManualEvidence, Producer};
+use crate::produce::producer_name;
 use crate::store::MAX_REPORTS_PER_TENANT;
 use crate::types::DeclarationsReader;
 use core_audit::tenant::AUDIT_TENANT;
@@ -37,7 +38,7 @@ pub const MAX_INTERVAL_SECONDS: u64 = 86_400;
 pub const MAX_FRAMEWORKS: usize = 8;
 
 
-/// Start-only: `tenant`, `pg_settings`, `audit_file`, `indicators_dir`, `manual_file` and the database connection fields. Live: the rest.
+/// Start-only: `tenant`, `pg_settings`, `audit_file`, `indicators_dir`, `manual_file` and the database connection fields. Live: the rest, `produce_indicators` included.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
@@ -49,6 +50,8 @@ pub struct ServiceSettings {
     pub frameworks: Vec<String>,
     pub interval_seconds: u64,
     pub max_reports: i64,
+    #[serde(default)]
+    pub produce_indicators: Vec<Producer>,
 }
 
 
@@ -102,8 +105,11 @@ pub fn validate_settings(settings: &ServiceSettings) -> Result<(), ConfigError> 
         MAX_REPORTS_PER_TENANT as u64,
     )?;
     let distinct: BTreeSet<&String> = settings.frameworks.iter().collect();
+    let producers: BTreeSet<&Producer> = settings.produce_indicators.iter().collect();
     if distinct.len() != settings.frameworks.len() {
         Err(setting_error("frameworks", "an entry is listed twice"))
+    } else if producers.len() != settings.produce_indicators.len() {
+        Err(setting_error("produce_indicators", "an entry is listed twice"))
     } else if settings.audit_file.is_absolute() {
         Ok(())
     } else {
@@ -163,6 +169,7 @@ pub fn start_only_changed(baseline: &Declarations, current: &Declarations) -> bo
         frameworks: baseline.settings.frameworks.clone(),
         interval_seconds: baseline.settings.interval_seconds,
         max_reports: baseline.settings.max_reports,
+        produce_indicators: baseline.settings.produce_indicators.clone(),
         ..current.settings.clone()
     } != baseline.settings;
     let pg_changed = PgSettings {
@@ -192,6 +199,15 @@ pub fn declarations_state(declarations: &Declarations) -> ConfigState {
         ("frameworks", settings.frameworks.join(",")),
         ("interval_seconds", settings.interval_seconds.to_string()),
         ("max_reports", settings.max_reports.to_string()),
+        (
+            "produce_indicators",
+            settings
+                .produce_indicators
+                .iter()
+                .map(|producer| producer_name(*producer))
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
         ("pg.host", pg.host.clone()),
         ("pg.port", pg.port.to_string()),
         ("pg.database", pg.database.clone()),

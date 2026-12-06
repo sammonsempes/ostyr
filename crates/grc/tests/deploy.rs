@@ -1,6 +1,7 @@
 use core_pg::migrate::{MIGRATION_CLIENT_MARGIN, MIGRATION_DEADLINE};
 use core_pg::query::CLIENT_DEADLINE_MARGIN;
 use core_pg::settings::{default_connect_timeout, default_statement_timeout};
+use grc::produce::PRODUCERS;
 use grc::service::MAX_FRAMEWORKS;
 
 
@@ -15,6 +16,9 @@ const DEPLOY: &str = include_str!("../DEPLOY.md");
 
 
 const STATEMENTS_PER_FRAMEWORK: u64 = 3;
+
+
+const PRODUCER_STATEMENTS: u64 = PRODUCERS.len() as u64;
 
 
 const QUERY_FACTOR: u64 = 2;
@@ -49,7 +53,7 @@ pub fn grouped(number: u64) -> String {
 
 
 pub fn round_bound(connect: u64, statement: u64) -> u64 {
-    connect + MAX_FRAMEWORKS as u64 * STATEMENTS_PER_FRAMEWORK * QUERY_FACTOR * (statement + CLIENT_DEADLINE_MARGIN.as_secs())
+    connect + (MAX_FRAMEWORKS as u64 * STATEMENTS_PER_FRAMEWORK + PRODUCER_STATEMENTS) * QUERY_FACTOR * (statement + CLIENT_DEADLINE_MARGIN.as_secs())
 }
 
 
@@ -85,6 +89,7 @@ fn the_documented_stop_bounds_are_the_ones_the_constants_give() -> TestResult {
         grouped(MIGRATION_DEADLINE.as_secs()),
         MIGRATION_CLIENT_MARGIN.as_secs()
     )));
+    assert!(DEPLOY.contains("round bound = connect_timeout_secs + (24 + P) x 2 x (statement_timeout_secs + 5)"));
     assert!(DEPLOY.contains("start bound = connect_timeout_secs + 3 x (3 600 + 5) + 5 x 2 x (statement_timeout_secs + 5) + round bound"));
     Ok(())
 }

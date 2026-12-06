@@ -99,3 +99,11 @@ pub struct Report {
     pub version: u32,
     pub results: Vec<ControlResult>,
 }
+
+
+/// An indicator the service computes in process from the tenant store; a closed list, so a settings name outside it is refused at parse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Producer {
+    VulnKev,
+}

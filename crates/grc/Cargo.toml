@@ -26,6 +26,7 @@ tokio = { version = "1", features = ["rt", "sync", "time", "macros", "signal"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
 utoipa = { version = "5", features = ["axum_extras"] }
+vuln-match = { version = "0.0.0", path = "../vuln-match" }
 
 [dev-dependencies]
 pg-fake = { version = "0.0.0", path = "../pg-fake" }

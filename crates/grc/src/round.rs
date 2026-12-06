@@ -4,6 +4,7 @@ use crate::error::{GrcError, StoreError};
 use crate::evaluate::evaluate_framework;
 use crate::inputs::load_indicators;
 use crate::model::{Framework, IndicatorValue, ManualEvidence};
+use crate::produce::{merge_produced, produce_round};
 use crate::report::{build_report, ComplianceReport};
 use crate::risk::Register;
 use crate::service::Declarations;
@@ -56,6 +57,9 @@ pub struct Gathered {
     pub scan_cut: bool,
     pub unreadable: usize,
     pub unreadable_directory: bool,
+    pub reserved: usize,
+    pub produce_failed: usize,
+    pub produce_none: usize,
 }
 
 
@@ -69,6 +73,8 @@ pub struct RoundSummary {
     pub changed: usize,
     pub no_evidence: usize,
     pub unavailable: bool,
+    pub produce_failed: usize,
+    pub produce_none: usize,
 }
 
 
@@ -245,6 +251,9 @@ pub fn gather_indicators_from_listing(listing: impl Iterator<Item = std::io::Res
         scan_cut,
         unreadable,
         unreadable_directory: false,
+        reserved: 0,
+        produce_failed: 0,
+        produce_none: 0,
     }
 }
 
@@ -371,7 +380,17 @@ pub async fn run_round(declarations: &Declarations, clock: &ClockFn) -> RoundSum
     let summary = match connect(&declarations.pg).await {
         Ok(client) => {
             let exec = pg_executor(&client, Duration::from_secs(declarations.pg.statement_timeout_secs));
-            run_round_with(&exec, declarations, &gathered, now).await
+            let tenant = declarations.settings.tenant.as_str();
+            let producers = declarations.settings.produce_indicators.as_slice();
+            let produced = produce_round(&exec, tenant, producers, now).await;
+            let merged = merge_produced(gathered, producers, produced, tenant);
+            let (produce_failed, produce_none) = (merged.produce_failed, merged.produce_none);
+            let ran = run_round_with(&exec, declarations, &merged, now).await;
+            RoundSummary {
+                produce_failed,
+                produce_none,
+                ..ran
+            }
         }
         Err(fault) => {
             warn!(%fault, "database unreachable, round not run, retrying after the pause");
@@ -383,6 +402,8 @@ pub async fn run_round(declarations: &Declarations, clock: &ClockFn) -> RoundSum
     };
     let (stored, already_stored, cap_reached) = (summary.stored, summary.already_stored, summary.cap_reached);
     let (failed, unknown) = (summary.failed, summary.unknown);
-    info!(stored, already_stored, cap_reached, failed, unknown, "grc round done");
+    let (produce_failed, produce_none) = (summary.produce_failed, summary.produce_none);
+    let produce = format!("failed={produce_failed} none={produce_none}");
+    info!(stored, already_stored, cap_reached, failed, unknown, produce, "grc round done");
     summary
 }
