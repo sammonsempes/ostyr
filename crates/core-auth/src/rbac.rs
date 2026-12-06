@@ -55,6 +55,9 @@ pub const PERMISSION_PLAYBOOKS_READ: &str = "playbooks.read";
 pub const PERMISSION_BACKUP_READ: &str = "backup.read";
 
 
+pub const PERMISSION_SOFTWARE_READ: &str = "software.read";
+
+
 pub const PERMISSION_ONCALL_READ: &str = "oncall.read";
 
 
@@ -146,6 +149,7 @@ pub fn builtin_catalog() -> RoleCatalog {
         PERMISSION_ATTACK_PATHS_READ,
         PERMISSION_GRC_READ,
         PERMISSION_PLAYBOOKS_READ,
+        PERMISSION_SOFTWARE_READ,
         PERMISSION_BACKUP_READ,
         PERMISSION_ONCALL_READ,
         PERMISSION_ONCALL_ACKNOWLEDGE,
@@ -178,6 +182,7 @@ pub fn builtin_catalog() -> RoleCatalog {
         PERMISSION_ATTACK_PATHS_READ,
         PERMISSION_GRC_READ,
         PERMISSION_PLAYBOOKS_READ,
+        PERMISSION_SOFTWARE_READ,
         PERMISSION_BACKUP_READ,
         PERMISSION_ONCALL_READ,
         PERMISSION_ONCALL_ACKNOWLEDGE,

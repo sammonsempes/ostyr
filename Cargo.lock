@@ -5276,6 +5276,7 @@ dependencies = [
  "sha2 0.10.9",
  "siem-schema",
  "signal-hook",
+ "software-catalog",
  "status-page",
  "strum",
  "tempfile",
@@ -7096,11 +7097,20 @@ dependencies = [
 name = "software-catalog"
 version = "0.0.0"
 dependencies = [
+ "axum",
+ "core-api",
+ "core-auth",
  "core-config",
  "patch-inventory",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tracing",
+ "utoipa",
  "vuln-match",
 ]
 

@@ -14,6 +14,7 @@ use crate::metrics::{metrics_access, metrics_document, metrics_mounted, MetricsR
 use crate::metrics_otlp::{metrics_otlp_access, metrics_otlp_document, metrics_otlp_router, MetricsOtlpRuntime, SETTING_METRICS_OTLP_SETTINGS};
 use crate::model::Module;
 use crate::permits::{counted, permits_of};
+use crate::software::{read_default, software_mounted, SoftwareRuntime, SETTING_ASSIGNMENT_FILE, SETTING_CATALOGUE_FILE, SETTING_INVENTORY_DIR};
 use crate::traces::{
     traces_access, traces_document, traces_router, TracesRuntime, SETTING_SENDERS_FILE, SETTING_TRACES_SAMPLING, SETTING_TRACES_SETTINGS,
 };
@@ -77,7 +78,7 @@ pub const SETTING_PAGE_FILE: &str = "status.page_file";
 pub const SETTING_SILENCES_FILE: &str = "oncall.silences_file";
 
 
-pub const BASE_START_ONLY: [&str; 13] = [
+pub const BASE_START_ONLY: [&str; 16] = [
     SETTING_PG,
     SETTING_MODULES,
     SETTING_WEIGHTS_FILE,
@@ -91,6 +92,9 @@ pub const BASE_START_ONLY: [&str; 13] = [
     SETTING_EVENTS_SETTINGS,
     SETTING_METRICS_OTLP_SETTINGS,
     SETTING_METRICS_FETCH_SETTINGS,
+    SETTING_CATALOGUE_FILE,
+    SETTING_ASSIGNMENT_FILE,
+    SETTING_INVENTORY_DIR,
 ];
 
 
@@ -106,12 +110,13 @@ pub fn start_only_keys(
     silences_selected: bool,
     events_selected: bool,
     metrics_selected: bool,
+    software_selected: bool,
 ) -> Vec<&'static str> {
     BASE_START_ONLY
         .iter()
         .copied()
         .chain(
-            (page_selected || traces_selected || commands_selected || silences_selected || events_selected || metrics_selected)
+            (page_selected || traces_selected || commands_selected || silences_selected || events_selected || metrics_selected || software_selected)
                 .then_some(TENANT_START_ONLY),
         )
         .chain(traces_selected.then_some(TLS_START_ONLY).into_iter().flatten())
@@ -200,6 +205,7 @@ pub fn module_of(name: &str) -> Option<Module> {
         "events" => Some(Module::Events),
         "metrics_otlp" => Some(Module::MetricsOtlp),
         "metrics" => Some(Module::Metrics),
+        "software" => Some(Module::Software),
         _ => None,
     }
 }
@@ -328,6 +334,7 @@ pub struct Runtimes<'a> {
     pub events: Option<&'a EventsRuntime>,
     pub metrics_otlp: Option<&'a MetricsOtlpRuntime>,
     pub metrics: Option<&'a MetricsRuntime>,
+    pub software: Option<&'a SoftwareRuntime>,
     pub clock: Option<NowFn>,
 }
 
@@ -347,6 +354,7 @@ pub fn module_router(
         events,
         metrics_otlp,
         metrics,
+        software,
         clock,
     } = runtimes;
     match module {
@@ -418,6 +426,9 @@ pub fn module_router(
         Module::Metrics => metrics
             .ok_or(PlatformError::MissingMetricsRuntime)
             .map(|held| metrics_mounted(held, permits)),
+        Module::Software => software
+            .ok_or(PlatformError::MissingSoftwareRuntime)
+            .map(|held| software_mounted(held, permits, read_default)),
         Module::Events => events
             .ok_or(PlatformError::MissingEventsRuntime)
             .map(|held| events_mounted(held, permits)),
@@ -469,6 +480,7 @@ pub fn module_access(module: Module) -> AccessTable {
         Module::Events => hunt_packs::events_api::events_access(),
         Module::MetricsOtlp => metrics_otlp_access(),
         Module::Metrics => metrics_access(),
+        Module::Software => software_catalog::api::software_access(),
     }
 }
 
@@ -501,6 +513,7 @@ pub fn module_document(module: Module) -> OpenApiDocument {
         Module::Events => hunt_packs::events_api::events_document(),
         Module::MetricsOtlp => metrics_otlp_document(),
         Module::Metrics => metrics_document(),
+        Module::Software => software_catalog::api::software_document(),
     }
 }
 
