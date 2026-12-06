@@ -121,7 +121,9 @@ CREATE TABLE `events_cold`
     `ostyr.package.skipped.event_too_long` UInt64,
     `host.os.platform` LowCardinality(String),
     `host.os.version` LowCardinality(String),
-    `agent.id` LowCardinality(String)
+    `agent.id` LowCardinality(String),
+    `ostyr.package.skipped.bad_source` UInt64,
+    `ostyr.package.skipped.multi_line` UInt64
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)
