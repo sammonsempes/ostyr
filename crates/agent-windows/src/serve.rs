@@ -6,7 +6,7 @@ use crate::cursor::{cursor_path, cursor_temporary_path};
 use crate::dispatch::{admin_execute_fn, admin_queue, run_admin_worker, AdminEnv, AdminKind, COMMAND_MODULE, MAX_ORDER_POLLS, STATUS_FN};
 use crate::error::RunError;
 use crate::isolation::{IsolationEnv, ISOLATE_FN, ISOLATION_READ_SECONDS, LISTING_FN, MAX_RANGE_WORKERS, MAX_STATUS_READS, RANGE_FN};
-use crate::lock::{lock_path, take_lock, LockError};
+use crate::lock::{lock_path, open_lock_file, take_lock_with, try_lock_exclusive, LockError};
 use crate::model::{
     PollEnv, RunEnd, RunRequest, KNOWN_CHANNELS, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, QUERY_DEADLINE_SECONDS, WEVTUTIL_PATH,
 };
@@ -15,7 +15,7 @@ use crate::round::{reload_once_per_refusal, run_round, RoundState, WingetHooks};
 use crate::session::{boxed_cycles, race, sleep_pause, then_stop, Ended, SessionConfig};
 use crate::settings::{audit_file_of, check_entries, observed_load_with, open_settings_from, settings_path, validate_settings, EntryCheck};
 use crate::settings::{OpenError, Settings, SettingsError, DEFAULT_MAX_SPOOL_BYTES};
-use crate::types::{InterruptWait, IsolateWithFn, ListingFn, Pace, RangeReadFn, RunFn, SharedGauge, SharedObserved};
+use crate::types::{InterruptWait, IsolateWithFn, ListingFn, OpenAuditFn, OpenLockFn, Pace, RangeReadFn, RunFn, SharedGauge, SharedObserved};
 use crate::winget_find::locate_winget;
 use crate::winget_round::current_run_id;
 use agent_channel::agent_app::AgentFile;
@@ -119,6 +119,21 @@ pub enum StartError {
 }
 
 
+/// The two files a start creates when absent: the service passes the creating opens, `isolation release` the existing-only ones.
+#[derive(Clone, Copy)]
+pub struct SiteOpens {
+    pub lock: OpenLockFn,
+    pub audit: OpenAuditFn,
+}
+
+
+/// What the service and the console form pass: both files are created when absent.
+pub const CREATING_OPENS: SiteOpens = SiteOpens {
+    lock: open_lock_file,
+    audit: open_file_log,
+};
+
+
 #[derive(Debug, Error)]
 pub enum ServeError {
     #[error("{USAGE}")]
@@ -145,6 +160,8 @@ pub enum ServeError {
     Report(#[source] std::io::Error),
     #[error("not_elevated: run the isolation commands from an elevated prompt")]
     NotElevated,
+    #[error("site_not_started: start the Ostyr service once, then run isolation release")]
+    SiteNotStarted,
     #[error("isolation release failed: {0}")]
     ReleaseFailed(&'static str),
     #[error("isolation release could not be audited")]
@@ -338,10 +355,17 @@ pub fn start_site(state_dir: &Path, spool: &Path, judge: EntriesJudge) -> Result
 
 /// `start_site` with the judged opens injected: the agent file, then `keys_file`, `key`, `certificate` and `platform_ca`, then the channel directories, all before the audit file is made.
 pub fn start_site_with(state_dir: &Path, spool: &Path, judge: EntriesJudge, openers: &Openers) -> Result<Started, StartError> {
+    start_site_opening(state_dir, spool, judge, (openers, &CREATING_OPENS))
+}
+
+
+/// `start_site_with` with the lock and audit opens injected.
+pub fn start_site_opening(state_dir: &Path, spool: &Path, judge: EntriesJudge, tools: (&Openers, &SiteOpens)) -> Result<Started, StartError> {
+    let (openers, opens) = tools;
     let file = settings_path(state_dir);
     let state_handle = judged_directory(&file).map_err(StartError::StateDir)?;
     let spool_handle = judged_directory(spool).map_err(StartError::SpoolDir)?;
-    let lock = take_lock(state_dir)?;
+    let lock = take_lock_with(&lock_path(state_dir), opens.lock, try_lock_exclusive)?;
     let observed = SharedObserved::default();
     let settings_only = EntryCheck {
         judge,
@@ -359,7 +383,7 @@ pub fn start_site_with(state_dir: &Path, spool: &Path, judge: EntriesJudge, open
     judge_files(&agent, openers)?;
     let spool_dirs = open_spool_dirs_judged(&agent, platform_acl_judge, judge).map_err(StartError::ChannelDirs)?;
     note_absent_state(&agent.state_file);
-    let log = Arc::new(open_file_log(&state_dir.join(audit_name))?);
+    let log = Arc::new((opens.audit)(&state_dir.join(audit_name))?);
     let engine = open_settings_from(file, first, boxed_reload_audit(&log), reload_context(), Arc::clone(&observed), check)?;
     Ok(Started {
         engine,

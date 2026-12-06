@@ -119,6 +119,10 @@ pub type Settled = (Result<String, &'static str>, Option<&'static str>);
 pub type OpenLockFn = fn(&std::path::Path) -> std::io::Result<std::fs::File>;
 
 
+/// Opens (and continues) the audit file of the state directory, or a test double.
+pub type OpenAuditFn = fn(&std::path::Path) -> Result<core_audit::log::AuditLog<std::fs::File>, core_audit::error::AuditError>;
+
+
 /// Takes the exclusive lock without waiting, or a test double.
 pub type LockFn = fn(&std::fs::File) -> Result<(), std::fs::TryLockError>;
 

@@ -96,6 +96,22 @@ struct Site {
 
 
 fn site(root: &Path) -> Result<Site, Box<dyn std::error::Error>> {
+    let made = fresh_site(root)?;
+    drop(start_site(&made.state, &made.spool, accept_any_entries)?);
+    Ok(made)
+}
+
+
+fn listing_of(directory: &Path) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut names = fs::read_dir(directory)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<String>, std::io::Error>>()?;
+    names.sort();
+    Ok(names)
+}
+
+
+fn fresh_site(root: &Path) -> Result<Site, Box<dyn std::error::Error>> {
     let state = root.join("state");
     let spool_dir = root.join("spool");
     [&state, &spool_dir].iter().try_for_each(|directory| {
@@ -580,5 +596,89 @@ fn a_refusal_for_lack_of_rights_is_not_elevated_and_every_other_start_error_keep
         ServeError::Start(StartError::SpoolDir(_))
     ));
     assert!(ServeError::NotElevated.to_string().starts_with("not_elevated"));
+    Ok(())
+}
+
+
+#[test]
+fn a_release_on_a_site_never_started_is_refused_and_creates_nothing() -> TestResult {
+    let root = tempdir()?;
+    let made = fresh_site(root.path())?;
+    let before = (listing_of(&made.state)?, listing_of(made.spool.parent().ok_or("no parent")?)?);
+    let (result, out) = run_command(IsolationAction::Release, &made, &ops_with(release_done, listing_absent));
+    let refused = result.err().ok_or("the release ran on a site never started")?;
+    assert!(matches!(refused, ServeError::SiteNotStarted), "{refused:?}");
+    assert_eq!(
+        agent_windows::serve::error_line(&refused),
+        "site_not_started: start the Ostyr service once, then run isolation release"
+    );
+    assert!(out.is_empty(), "{out}");
+    let after = (listing_of(&made.state)?, listing_of(made.spool.parent().ok_or("no parent")?)?);
+    assert_eq!(before, after);
+    assert!(!made.state.join("agent.lock").exists());
+    assert!(!made.state.join("audit-log").exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_release_with_a_lock_but_no_audit_file_is_the_same_refusal_and_creates_no_audit() -> TestResult {
+    let root = tempdir()?;
+    let made = fresh_site(root.path())?;
+    fs::write(made.state.join("agent.lock"), b"")?;
+    let before = listing_of(&made.state)?;
+    let (result, out) = run_command(IsolationAction::Release, &made, &ops_with(release_done, listing_absent));
+    assert!(matches!(result, Err(ServeError::SiteNotStarted)), "{result:?}");
+    assert!(out.is_empty(), "{out}");
+    assert_eq!(before, listing_of(&made.state)?);
+    assert!(!made.state.join("audit-log").exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_service_start_on_a_fresh_site_creates_the_lock_and_the_audit_file() -> TestResult {
+    let root = tempdir()?;
+    let made = fresh_site(root.path())?;
+    let started = start_site(&made.state, &made.spool, accept_any_entries)?;
+    assert!(made.state.join("agent.lock").is_file());
+    assert!(made.state.join("audit-log").is_file());
+    drop(started);
+    Ok(())
+}
+
+
+#[test]
+fn a_release_on_a_lock_that_is_a_directory_keeps_its_own_error() -> TestResult {
+    let root = tempdir()?;
+    let made = fresh_site(root.path())?;
+    fs::create_dir(made.state.join("agent.lock"))?;
+    let (result, _out) = run_command(IsolationAction::Release, &made, &ops_with(release_done, listing_absent));
+    let refused = result.err().ok_or("accepted")?;
+    assert!(!matches!(refused, ServeError::SiteNotStarted), "{refused:?}");
+    Ok(())
+}
+
+
+#[test]
+fn only_a_missing_file_is_the_site_not_started_refusal() -> TestResult {
+    let missing = || std::io::Error::from(std::io::ErrorKind::NotFound);
+    let other = || std::io::Error::other("disk");
+    assert!(matches!(
+        named_start_error(StartError::Lock(LockError::Io(missing()))),
+        ServeError::SiteNotStarted
+    ));
+    assert!(matches!(
+        named_start_error(StartError::Audit(core_audit::error::AuditError::Io(missing()))),
+        ServeError::SiteNotStarted
+    ));
+    assert!(matches!(
+        named_start_error(StartError::Lock(LockError::Io(other()))),
+        ServeError::Start(StartError::Lock(LockError::Io(_)))
+    ));
+    assert!(matches!(
+        named_start_error(StartError::Audit(core_audit::error::AuditError::Io(other()))),
+        ServeError::Start(StartError::Audit(_))
+    ));
     Ok(())
 }

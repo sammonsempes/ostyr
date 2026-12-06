@@ -9,7 +9,9 @@ mod types;
 use agent::{install_agent_file, PKI_FILES};
 use agent_channel::spool_dirs::platform_entries_judge;
 use agent_windows::dispatch::REASON_SETTINGS_REFUSED;
-use agent_windows::serve::{admin_env, start_site};
+use agent_windows::lock::lock_path;
+use agent_windows::release::{run_isolation_mode, IsolationAction};
+use agent_windows::serve::{admin_env, start_site, ServeError};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
@@ -82,9 +84,11 @@ fn installer_site() -> Result<Site, Box<dyn std::error::Error>> {
     [&state, &spool_dir].iter().try_for_each(std::fs::create_dir)?;
     std::fs::write(state.join("settings.yaml"), SETTINGS)?;
     install_agent_file(&state, &spool)?;
+    std::fs::File::create(lock_path(&state))?;
     [&state, &pki, &spool_dir].iter().try_for_each(|directory| lock_directory(directory))?;
     PKI_FILES.iter().try_for_each(|name| lock_file(&pki.join(name)))?;
     ["settings.yaml", "agent.yaml"].iter().try_for_each(|name| lock_file(&state.join(name)))?;
+    lock_file(&lock_path(&state))?;
     Ok(Site {
         _parent: parent,
         state,
@@ -107,5 +111,30 @@ fn the_production_admin_env_judges_the_settings_read() -> TestResult {
     assert!(status.starts_with("version="), "{status}");
     icacls(&site.state.join("settings.yaml"), &["/grant", USERS_WRITE_GRANT])?;
     assert_eq!((env.status)(&env.state_dir), Err(REASON_SETTINGS_REFUSED));
+    Ok(())
+}
+
+
+#[test]
+fn a_lock_file_owned_by_the_runner_account_is_refused_at_start() -> TestResult {
+    let site = installer_site()?;
+    let account = std::env::var("USERNAME")?;
+    icacls(&lock_path(&site.state), &["/setowner", &account])?;
+    let refused = start_site(&site.state, &site.spool, platform_entries_judge)
+        .err()
+        .map(|error| format!("{error:?}"));
+    assert!(refused.is_some_and(|text| text.contains("UntrustedOwner") && text.contains("agent.lock")));
+    Ok(())
+}
+
+
+#[test]
+fn a_release_on_an_installer_site_without_a_lock_is_refused_and_creates_no_lock() -> TestResult {
+    let site = installer_site()?;
+    std::fs::remove_file(lock_path(&site.state))?;
+    let refused = run_isolation_mode(IsolationAction::Release, &site.state, &site.spool).err();
+    assert!(matches!(refused, Some(ServeError::SiteNotStarted)), "{refused:?}");
+    assert!(!lock_path(&site.state).exists());
+    assert!(!site.state.join("audit-log").exists());
     Ok(())
 }
