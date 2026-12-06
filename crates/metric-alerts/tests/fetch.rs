@@ -6,7 +6,7 @@ mod stub;
 
 
 use common::types::TestResult;
-use hold::{endless, half_reply, stall};
+use hold::{endless, half_reply, join_guarded, stall};
 use metric_alerts::fetch::{
     agent_for, class_text, default_timeout_ms, escape_param, fetch_points, left_of, load_fetch_settings, parse_line, parse_points, read_key,
     read_points, request_points_timed, validate_fetch_settings, FetchError, FetchSettings, LineFault, LineFaults, NonFiniteBucket, NonFiniteKind,
@@ -379,7 +379,7 @@ fn a_reply_that_never_comes_hits_the_deadline() -> TestResult {
     let server = stall(bound, held);
     let outcome = fetch(port, DEADLINE)?;
     release.send(())?;
-    server.join().map_err(|_| "server panicked")??;
+    join_guarded(server)?;
     assert!(matches!(outcome, Err(FetchError::Failed(InsertClass::Timeout))));
     Ok(())
 }
@@ -392,7 +392,7 @@ fn a_body_that_never_ends_hits_the_deadline() -> TestResult {
     let server = half_reply(bound, held);
     let outcome = fetch(port, DEADLINE)?;
     release.send(())?;
-    server.join().map_err(|_| "server panicked")??;
+    join_guarded(server)?;
     let ended = matches!(outcome, Err(FetchError::Body(_)) | Err(FetchError::Failed(InsertClass::Timeout)));
     assert!(ended, "{outcome:?}");
     Ok(())

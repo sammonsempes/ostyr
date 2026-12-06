@@ -41,7 +41,13 @@ pub const CLEAN_NAMES: [&str; 19] = [
 /// Answers the settings check of a read with a profile that changed nothing outside the pins; returns the check request.
 pub fn serve_check(listener: &TcpListener) -> io::Result<String> {
     let (mut stream, _) = listener.accept()?;
-    let seen = read_request(&mut stream)?;
+    answer_check(&mut stream)
+}
+
+
+/// Reads the settings check from an accepted connection and answers it with a clean profile; returns the request.
+pub fn answer_check(stream: &mut TcpStream) -> io::Result<String> {
+    let seen = read_request(stream)?;
     let body = format!("{}\n", CLEAN_NAMES.join("\n"));
     let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
     stream.write_all(head.as_bytes())?;
