@@ -12,7 +12,7 @@ use crate::service::{
     ROUND_KEYS,
 };
 use crate::store::{WriteCounts, MIGRATIONS, MIGRATION_NAMESPACE};
-use crate::types::{Clock, InterruptWait, SettingsReader};
+use crate::types::{Clock, DueFuture, DueWait, ElapsedClock, InterruptWait, SettingsReader};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_config::reload::{current_config, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::SharedAuditFn;
@@ -55,6 +55,24 @@ pub struct StartOptions {
     pub rounds: usize,
     pub euid: u32,
     pub clock: Clock,
+    pub schedule: Schedule,
+}
+
+
+/// The schedule clock: seconds elapsed since the service started, and the wait until a due time (seconds since start).
+#[derive(Clone)]
+pub struct Schedule {
+    pub elapsed: ElapsedClock,
+    pub wait: DueWait,
+}
+
+
+/// The real clock: elapsed seconds of the start instant and a sleep until `started + due`.
+pub fn production_schedule() -> Schedule {
+    Schedule {
+        elapsed: Arc::new(|started: Instant| started.elapsed().as_secs()),
+        wait: Arc::new(|started: Instant, due: u64| -> DueFuture { Box::pin(sleep_until(started + Duration::from_secs(due))) }),
+    }
 }
 
 
@@ -68,6 +86,7 @@ pub struct Service {
     pub settings: Arc<ReloadEngine<ServiceSettings>>,
     pub declarations: Arc<ReloadEngine<Declarations>>,
     pub stop: Arc<AtomicBool>,
+    pub schedule: Schedule,
 }
 
 
@@ -111,6 +130,7 @@ pub fn production_options(euid: u32) -> StartOptions {
         rounds: MAX_PASSES,
         euid,
         clock: OffsetDateTime::now_utc,
+        schedule: production_schedule(),
     }
 }
 
@@ -204,6 +224,7 @@ pub async fn start(settings_file: &Path, options: StartOptions, mut interrupt: I
         settings,
         declarations,
         stop: Arc::new(AtomicBool::new(false)),
+        schedule: options.schedule,
     };
     let tenant = baseline.tenant;
     info!(tenant, "serving");
@@ -260,7 +281,7 @@ async fn check_turn(
     let flag = Arc::clone(&service.stop);
     let start = cursor.check_start;
     let (done, interrupted) = run_job(move || check_round(&shared, &declarations, start, &flag), &service.stop, interrupt).await?;
-    let (next, missed) = next_due(cursor.check_due, live.interval_seconds, started.elapsed().as_secs());
+    let (next, missed) = next_due(cursor.check_due, live.interval_seconds, (service.schedule.elapsed)(started));
     cursor.check_due = next;
     match done {
         Ok(round) => finish_check(service, cursor, &round, missed)?,
@@ -293,7 +314,7 @@ async fn restore_turn(
     let flag = Arc::clone(&service.stop);
     let start = cursor.restore_start;
     let (done, interrupted) = run_job(move || restore_round(&shared, &declarations, start, &flag), &service.stop, interrupt).await?;
-    let (next, missed) = next_due(cursor.restore_due, live.restore_interval_seconds, started.elapsed().as_secs());
+    let (next, missed) = next_due(cursor.restore_due, live.restore_interval_seconds, (service.schedule.elapsed)(started));
     cursor.restore_due = next;
     match done {
         Ok(run) => finish_restore(service, cursor, &run, missed).await?,
@@ -321,7 +342,7 @@ async fn finish_restore(service: &Service, cursor: &mut Cursor, run: &RestoreRun
 
 
 /// Waits for the earlier due time or the interrupt; true when interrupted.
-async fn wait_for_due(cursor: &Cursor, started: Instant, interrupt: &mut InterruptWait) -> Result<bool, Box<dyn Error>> {
+async fn wait_for_due(service: &Service, cursor: &Cursor, started: Instant, interrupt: &mut InterruptWait) -> Result<bool, Box<dyn Error>> {
     let due = cursor.check_due.min(cursor.restore_due);
     tokio::select! {
         biased;
@@ -329,13 +350,8 @@ async fn wait_for_due(cursor: &Cursor, started: Instant, interrupt: &mut Interru
             waited?;
             Ok(true)
         }
-        () = sleep_until(started + Duration::from_secs(due)) => Ok(false),
+        () = (service.schedule.wait)(started, due) => Ok(false),
     }
-}
-
-
-fn elapsed_seconds(started: Instant) -> u64 {
-    started.elapsed().as_secs()
 }
 
 
@@ -347,15 +363,15 @@ pub async fn serve(service: &Service, rounds: usize, interrupt: &mut InterruptWa
     let mut done = 0;
     while !stopped && done < rounds.min(MAX_PASSES) {
         let live = current_config(&service.settings);
-        if elapsed_seconds(started) >= cursor.check_due {
+        if (service.schedule.elapsed)(started) >= cursor.check_due {
             stopped = check_turn(service, &mut cursor, &live, started, interrupt).await?;
         }
-        if !stopped && elapsed_seconds(started) >= cursor.restore_due {
+        if !stopped && (service.schedule.elapsed)(started) >= cursor.restore_due {
             stopped = restore_turn(service, &mut cursor, &live, started, interrupt).await?;
         }
         done += 1;
         if !stopped && done < rounds {
-            stopped = wait_for_due(&cursor, started, interrupt).await?;
+            stopped = wait_for_due(service, &cursor, started, interrupt).await?;
         }
     }
     Ok(())

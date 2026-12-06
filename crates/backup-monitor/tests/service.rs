@@ -15,7 +15,8 @@ use backup_monitor::model::{Limits, Listing, SkipReason};
 use backup_monitor::report::report_directory;
 use backup_monitor::secrets::open_secrets_dir;
 use backup_monitor::serve::{
-    exit_code, interrupt_wait, production_options, refuse_root, reload_audit, run_job, run_main, run_with_euid, start, Cursor, StartOptions,
+    exit_code, interrupt_wait, production_options, production_schedule, refuse_root, reload_audit, run_job, run_main, run_with_euid, start, Cursor,
+    Schedule, StartOptions,
 };
 use backup_monitor::service::{
     check_outcome, check_parameters, check_round, declarations_loader, declarations_refusal, declarations_state, failure_category, load_settings,
@@ -44,7 +45,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use time::macros::datetime;
@@ -87,6 +88,12 @@ const POLL: Duration = Duration::from_millis(50);
 
 
 const SHORT_INTERVAL: u64 = 1;
+
+
+const ELAPSED_SECONDS: u64 = 5;
+
+
+const DUE_SECONDS: u64 = 7;
 
 
 const LIVE_INTERVAL: u64 = 7200;
@@ -160,6 +167,20 @@ fn options(site: &Site, rounds: usize, max_round: Duration) -> StartOptions {
         rounds,
         euid: euid(),
         clock,
+        schedule: production_schedule(),
+    }
+}
+
+
+fn virtual_schedule() -> Schedule {
+    let now = Arc::new(AtomicU64::new(0));
+    let read = Arc::clone(&now);
+    Schedule {
+        elapsed: Arc::new(move |_started| read.load(Ordering::SeqCst)),
+        wait: Arc::new(move |_started, due| {
+            now.store(due, Ordering::SeqCst);
+            Box::pin(ready(()))
+        }),
     }
 }
 
@@ -756,6 +777,7 @@ async fn two_passes_run_both_schedules_each_time() -> TestResult {
     });
     let mut built = options(&site, TWO_ROUNDS, Duration::from_secs(MAX_ROUND_SECONDS));
     built.read = quick;
+    built.schedule = virtual_schedule();
     start(&site.settings, built, never()).await?;
     assert_eq!(records(&site)?.len(), FOUR);
     Ok(())
@@ -1042,6 +1064,7 @@ async fn a_state_directory_swapped_during_a_round_refuses_the_next_rounds_and_au
     });
     let mut built = options(&site, TWO_ROUNDS, Duration::from_secs(MAX_ROUND_SECONDS));
     built.read = quick;
+    built.schedule = virtual_schedule();
     let service = start(&site.settings, built, never());
     let driver = async {
         wait_for(&site.bin.join("blocked")).await?;
@@ -1084,6 +1107,7 @@ async fn passes_with(check_interval: u64, restore_interval: u64) -> Result<usize
     });
     let mut built = options(&site, TWO_ROUNDS, Duration::from_secs(MAX_ROUND_SECONDS));
     built.read = uneven;
+    built.schedule = virtual_schedule();
     start(&site.settings, built, never()).await?;
     Ok(records(&site)?.len())
 }
@@ -1102,6 +1126,7 @@ async fn repositories_run_by(tested: usize, only: &str) -> Result<Vec<String>, B
     });
     let mut built = options(&site, TWO_ROUNDS, Duration::ZERO);
     built.read = quick;
+    built.schedule = virtual_schedule();
     start(&site.settings, built, never()).await?;
     let text = fs::read_to_string(site.bin.join("args"))?;
     Ok(text
@@ -1295,3 +1320,15 @@ fn the_audited_round_names_every_skipped_listing_entry_by_reason() -> TestResult
 
 
 const SKIPPED_KEYS: usize = 8;
+
+
+#[tokio::test(start_paused = true)]
+async fn the_production_options_carry_the_real_schedule_clock() -> TestResult {
+    let schedule = production_options(1).schedule;
+    let started = tokio::time::Instant::now();
+    tokio::time::advance(Duration::from_secs(ELAPSED_SECONDS)).await;
+    assert_eq!((schedule.elapsed)(started), ELAPSED_SECONDS);
+    (schedule.wait)(started, DUE_SECONDS).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(DUE_SECONDS));
+    Ok(())
+}

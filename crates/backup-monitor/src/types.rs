@@ -44,3 +44,15 @@ pub type ListFuture = Pin<Box<dyn Future<Output = Result<RestoreTestList, ReadEr
 
 /// Reads the first `limit` rows (plus the truncation flag) of one tenant.
 pub type ListFn = Arc<dyn Fn(TenantScope, usize) -> ListFuture + Send + Sync>;
+
+
+#[cfg(unix)]
+pub type ElapsedClock = Arc<dyn Fn(tokio::time::Instant) -> u64 + Send + Sync>;
+
+
+#[cfg(unix)]
+pub type DueFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+
+#[cfg(unix)]
+pub type DueWait = Arc<dyn Fn(tokio::time::Instant, u64) -> DueFuture + Send + Sync>;
