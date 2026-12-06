@@ -195,7 +195,7 @@ pub fn decode_cursor(token: &str) -> Result<Cursor, CursorError> {
 }
 
 
-fn type_list(types: Option<&[IocType]>) -> Result<String, StoreError> {
+pub fn type_list(types: Option<&[IocType]>) -> Result<String, StoreError> {
     let chosen = types.unwrap_or(&ALL_TYPES);
     if chosen.is_empty() {
         Err(StoreError::Identifier("types".to_owned()))

@@ -3618,8 +3618,11 @@ name = "intel-feeds"
 version = "0.0.0"
 dependencies = [
  "alerts",
+ "axum",
  "base64 0.22.1",
+ "core-api",
  "core-audit",
+ "core-auth",
  "core-config",
  "core-pg",
  "csv",
@@ -3645,6 +3648,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tower",
  "tracing",
  "tracing-log",
  "tracing-subscriber",

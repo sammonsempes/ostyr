@@ -1,5 +1,7 @@
 //! Threat intelligence feed parsing into a normalised IOC model.
 
+pub mod api;
+pub mod api_model;
 pub mod budget;
 pub mod canon;
 pub mod cli;

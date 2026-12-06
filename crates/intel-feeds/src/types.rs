@@ -1,7 +1,9 @@
+use crate::api_model::{IocPage, IocRequest};
 use crate::budget::Stored;
 use crate::config::{ClickhouseConfig, FeedConfig, FeedsFile};
 use crate::error::{EntryError, TaxiiError};
 use crate::export::ExportSummary;
+use crate::export_config::ExportReader;
 use crate::load::{LoadError, LoadOutcome};
 use crate::misp::TlpReading;
 use crate::model::{FeedSummary, Ioc, IocType, RawEntry};
@@ -103,3 +105,7 @@ pub type Cursors = BTreeMap<CursorKey, OffsetDateTime>;
 
 /// Waits at most the duration and answers true when a stop was requested.
 pub type StopWaitFn<'a> = dyn Fn(Duration) -> bool + 'a;
+
+
+/// The blocking read of one page: the tenant's reader, the tenant, the clock and the checked request.
+pub type IocReadFn = fn(&ExportReader, &str, OffsetDateTime, &IocRequest) -> Result<IocPage, ReadError>;
