@@ -278,6 +278,7 @@ pub fn fixture(dir: &Path) -> Result<Fixture, Box<dyn std::error::Error>> {
     fs::write(agent_commands.join("1-valid"), signed(1)?)?;
     fs::write(agent_commands.join("2-junk"), b"junk")?;
     let spool = write_file(dir, "spool.txt", "{\"event\":1}\n{\"event\":2}\n", PRIVATE_MODE)?;
+    write_file(dir, "agent-state.json", "routine 0 sensitive 0\n", PRIVATE_MODE)?;
     Ok(Fixture {
         server: ServerFile {
             listen: "127.0.0.1:0".to_owned(),
@@ -391,12 +392,22 @@ fn accepting_pings() -> Executors<'static> {
 
 
 async fn run_with(agent: &AgentFile, dirs: &SpoolDirs) -> Result<agent_channel::agent_app::AgentOutcome, Box<dyn std::error::Error>> {
+    run_with_memory(agent, dirs, &std::sync::Arc::default()).await
+}
+
+
+async fn run_with_memory(
+    agent: &AgentFile,
+    dirs: &SpoolDirs,
+    memory: &std::sync::Arc<agent_channel::agent_app::ResetMemory>,
+) -> Result<agent_channel::agent_app::AgentOutcome, Box<dyn std::error::Error>> {
     Ok(bounded(run_agent_with(
         agent,
         dirs,
         &|delay| Box::pin(no_pause(delay)),
         &accepting_pings(),
         &HoldDown::default(),
+        memory,
         &plain_readers(),
     ))
     .await??)
@@ -442,6 +453,79 @@ async fn a_batch_lands_once_a_resent_batch_is_deduplicated_and_a_command_reaches
 
 
 #[tokio::test]
+async fn an_agent_started_without_its_state_file_refuses_a_command_issued_before_its_start() -> TestResult {
+    let _logging = scoped_logging();
+    let dir = long_tempdir()?;
+    let Fixture { server, mut agent } = fixture(dir.path())?;
+    fs::remove_file(&agent.state_file)?;
+    let listener = bind_server(&server).await?;
+    agent.server = listener.local_addr()?.to_string();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(run_server(
+        server.clone(),
+        listener,
+        None,
+        Box::pin(async move {
+            if let Err(error) = stopped.await {
+                tracing::warn!(%error, "stop sender dropped");
+            }
+        }),
+        file_events(&server)?,
+        None,
+    ));
+    let first = run_once(&agent).await?;
+    assert_eq!((first.run.accepted, first.run.refused, first.executed), (0, TWICE_COUNT, 0));
+    assert!(!agent.state_file.exists());
+    stop.send(()).map_err(|()| "server already stopped")?;
+    bounded(handle).await???;
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn two_cycles_share_one_memory_and_the_second_refuses_the_resent_command_after_the_state_is_deleted() -> TestResult {
+    let _logging = scoped_logging();
+    let dir = long_tempdir()?;
+    let Fixture { server, mut agent } = fixture(dir.path())?;
+    let listener = bind_server(&server).await?;
+    agent.server = listener.local_addr()?.to_string();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(run_server(
+        server.clone(),
+        listener,
+        None,
+        Box::pin(async move {
+            if let Err(error) = stopped.await {
+                tracing::warn!(%error, "stop sender dropped");
+            }
+        }),
+        file_events(&server)?,
+        None,
+    ));
+    let memory = std::sync::Arc::new(agent_channel::agent_app::ResetMemory::default());
+    let dirs = open_spool_dirs_with(&agent, accept_any_acl)?;
+    let first = run_with_memory(&agent, &dirs, &memory).await?;
+    assert_eq!((first.run.accepted, first.run.refused, first.executed), (1, 1, 1));
+    let remembered = {
+        let state = memory.inner.lock().map_err(|_| "poisoned")?;
+        (state.first_open, state.accepted_max)
+    };
+    assert!(remembered.0.is_some() && remembered.1.is_some());
+    fs::remove_file(&agent.state_file)?;
+    let second = run_with_memory(&agent, &dirs, &memory).await?;
+    assert_eq!((second.run.accepted, second.run.refused, second.executed), (0, TWICE_COUNT, 0));
+    let kept = {
+        let state = memory.inner.lock().map_err(|_| "poisoned")?;
+        (state.first_open, state.accepted_max)
+    };
+    assert_eq!(kept, remembered);
+    stop.send(()).map_err(|()| "server already stopped")?;
+    bounded(handle).await???;
+    Ok(())
+}
+
+
+#[tokio::test]
 async fn a_restart_request_ends_the_run_without_failure_and_keeps_the_spool() -> TestResult {
     let _logging = scoped_logging();
     let dir = long_tempdir()?;
@@ -474,6 +558,7 @@ async fn a_restart_request_ends_the_run_without_failure_and_keeps_the_spool() ->
         &|delay| Box::pin(no_pause(delay)),
         &executors,
         &HoldDown::default(),
+        &std::sync::Arc::default(),
         &plain_readers(),
     ))
     .await??;
@@ -1301,7 +1386,7 @@ async fn a_failing_event_delivery_never_keeps_a_command_from_the_agent() -> Test
         shared_log_audit(&log),
         reload_context(&agent.keys_file, "test", "acme", "keys"),
     )?);
-    let verifier = open_verifier(&agent.agent_id, &agent.tenant, keys, &agent.state_file)?;
+    let verifier = open_verifier(&agent.agent_id, &agent.tenant, keys, &agent.state_file, &Arc::default(), 0)?;
     let (sender, receiver) = mpsc::channel(WORKER_QUEUE_FOR_TEST);
     let execute = execute_fn(sender);
     let pauses = Arc::new(AtomicU32::new(0));
@@ -1394,7 +1479,7 @@ async fn both_streams_stop_when_the_server_is_gone() -> TestResult {
         shared_log_audit(&log),
         reload_context(&agent.keys_file, "test", "acme", "keys"),
     )?);
-    let verifier = open_verifier(&agent.agent_id, &agent.tenant, keys, &agent.state_file)?;
+    let verifier = open_verifier(&agent.agent_id, &agent.tenant, keys, &agent.state_file, &Arc::default(), 0)?;
     let (sender, _receiver) = mpsc::channel(WORKER_QUEUE_FOR_TEST);
     let execute = execute_fn(sender);
     let (delivery, run) = bounded(run_streams(

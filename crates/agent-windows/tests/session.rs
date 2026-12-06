@@ -20,7 +20,7 @@ use agent_windows::error::RunError;
 use agent_windows::model::{RunEnd, RunRequest};
 use agent_windows::serve::{start, start_site, start_with_isolation, ServeError, Stop, NO_HOOKS};
 use agent_windows::session::{
-    boxed_cycles, note_failure, race, run_cycles, settle_run, sleep_pause, then_stop, Ended, SessionConfig, MAX_FAILURE_CHARS,
+    boxed_cycles, cycle_runs, note_failure, race, run_cycles, settle_run, sleep_pause, then_stop, Ended, SessionConfig, MAX_FAILURE_CHARS,
 };
 use agent_windows::types::{InterruptWait, IsolateWithFn, ListingFn, RangeReadFn};
 use serde_json::json;
@@ -36,6 +36,9 @@ use sys_windows::isolation_types::{IsolationError, IsolationPlan, IsolationStatu
 use sys_windows::types::RangeWorkers;
 use tempfile::tempdir;
 use types::TestResult;
+
+
+const PAIR: usize = 2;
 
 
 const OWNER_ONLY: u32 = 0o700;
@@ -420,4 +423,27 @@ fn start_with_wires_the_given_isolate_calls_and_the_restart_notify_to_the_sessio
     let root = tempdir()?;
     let made = site(root.path())?;
     run_isolation(&made, config_with(isolate_then_wait_for_restart), (applied_fake, active_fake, range_fake))
+}
+
+
+#[tokio::test]
+async fn every_cycle_gets_the_one_reset_memory_made_before_the_first_run() -> TestResult {
+    let seen: std::sync::Arc<std::sync::Mutex<Vec<std::sync::Arc<agent_channel::agent_app::ResetMemory>>>> = std::sync::Arc::default();
+    let shared = std::sync::Arc::clone(&seen);
+    let pause = |_: Duration| -> PauseFuture { Box::pin(async {}) };
+    let succeeded = cycle_runs(THREE_CYCLES, &pause, move |memory| {
+        let cycle_seen = std::sync::Arc::clone(&shared);
+        async move {
+            cycle_seen.lock().map_err(|error| error.to_string())?.push(memory);
+            Ok(())
+        }
+    })
+    .await;
+    assert_eq!(succeeded, THREE_CYCLES);
+    let memories = seen.lock().map_err(|error| error.to_string())?;
+    assert_eq!(memories.len(), usize::try_from(THREE_CYCLES)?);
+    assert!(memories
+        .windows(PAIR)
+        .all(|pair| matches!(pair, [first, second] if std::sync::Arc::ptr_eq(first, second))));
+    Ok(())
 }

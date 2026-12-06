@@ -2,8 +2,8 @@ use crate::action::validate_action;
 use crate::codec::{decode_exact, signing_message};
 use crate::error::{CommandError, StoreError};
 use crate::model::{
-    Action, Command, Envelope, KeyClass, Sequences, TrustedKey, TrustedKeys, Verifier, CLOCK_SKEW_SECONDS, EXCLUSIVE_ACTIONS, MAX_LIFETIME_SECONDS,
-    MAX_SEQUENCE_ADVANCE,
+    Action, Command, Envelope, KeyClass, ResetMemory, Sequences, TrustedKey, TrustedKeys, Verifier, CLOCK_SKEW_SECONDS, EXCLUSIVE_ACTIONS,
+    MAX_LIFETIME_SECONDS, MAX_SEQUENCE_ADVANCE,
 };
 use crate::store::{check_state_private, file_saver, load_sequences};
 use crate::types::SaveFn;
@@ -14,33 +14,79 @@ use std::sync::{Arc, Mutex, PoisonError};
 use tracing::warn;
 
 
-/// The state file must be private; the stored sequences are loaded now: a corrupt store stops the agent instead of re-opening the replay window.
-pub fn open_verifier(agent_id: &str, tenant: &str, keys: Arc<ReloadEngine<TrustedKeys>>, state_file: &Path) -> Result<Verifier, StoreError> {
+/// The state file must be private; a corrupt store stops the agent; an absent one floors `issued_at` (see `floor_after_open`).
+pub fn open_verifier(
+    agent_id: &str,
+    tenant: &str,
+    keys: Arc<ReloadEngine<TrustedKeys>>,
+    state_file: &Path,
+    memory: &Arc<ResetMemory>,
+    now: u64,
+) -> Result<Verifier, StoreError> {
     check_state_private(state_file)?;
     Ok(open_verifier_with(
         agent_id,
         tenant,
         keys,
         load_sequences(state_file)?,
+        memory,
+        now,
         file_saver(state_file.to_path_buf()),
     ))
 }
 
 
+/// `loaded` is the sequences and whether the file was absent, as `load_sequences` returns them.
 pub fn open_verifier_with(
     agent_id: &str,
     tenant: &str,
     keys: Arc<ReloadEngine<TrustedKeys>>,
-    last_sequences: Sequences,
+    loaded: (Sequences, bool),
+    memory: &Arc<ResetMemory>,
+    now: u64,
     save: Box<SaveFn>,
 ) -> Verifier {
+    let (stored, absent) = loaded;
+    let issued_floor = floor_after_open(absent, stored.floor, memory, now);
+    let last_sequences = Sequences {
+        floor: issued_floor,
+        ..stored
+    };
     Verifier {
         agent_id: agent_id.to_owned(),
         tenant: tenant.to_owned(),
         keys,
         last_sequences: Mutex::new(last_sequences),
+        issued_floor,
+        memory: Arc::clone(memory),
         save,
     }
+}
+
+
+/// Present state: the stored floor, no log. Absent: the later of one past (the process's first open plus the skew) and one past the newest accepted `issued_at`; one WARN per new floor, no value.
+pub fn floor_after_open(absent: bool, stored_floor: u64, memory: &ResetMemory, now: u64) -> u64 {
+    let mut state = memory.inner.lock().unwrap_or_else(PoisonError::into_inner);
+    let first_open = *state.first_open.get_or_insert(now);
+    if absent {
+        let after_start = first_open.saturating_add(CLOCK_SKEW_SECONDS).saturating_add(1);
+        let after_accepted = state.accepted_max.unwrap_or(0).saturating_add(1);
+        let floor = after_start.max(after_accepted);
+        if state.logged_floor != Some(floor) {
+            state.logged_floor = Some(floor);
+            warn!("verifier state absent, commands issued before the floor are refused");
+        }
+        floor
+    } else {
+        stored_floor
+    }
+}
+
+
+/// Raises the newest accepted `issued_at`; called under the sequence lock, after the save.
+pub fn note_accepted(memory: &ResetMemory, issued_at: u64) {
+    let mut state = memory.inner.lock().unwrap_or_else(PoisonError::into_inner);
+    state.accepted_max = Some(state.accepted_max.map_or(issued_at, |newest| newest.max(issued_at)));
 }
 
 
@@ -141,6 +187,15 @@ pub fn check_times(command: &Command, now: u64) -> Result<(), CommandError> {
 }
 
 
+pub fn check_floor(verifier: &Verifier, command: &Command) -> Result<(), CommandError> {
+    if command.issued_at < verifier.issued_floor {
+        Err(CommandError::IssuedBeforeStateReset)
+    } else {
+        Ok(())
+    }
+}
+
+
 pub fn check_class(class: KeyClass, action: &Action) -> Result<(), CommandError> {
     if action_is_sensitive(action) && class != KeyClass::Sensitive {
         Err(CommandError::SensitiveActionNeedsSensitiveKey)
@@ -203,6 +258,7 @@ pub fn accept_sequence(verifier: &Verifier, first: &TrustedKey, command: &Comman
         };
         (verifier.save)(&advanced).map_err(CommandError::Store)?;
         *last = advanced;
+        note_accepted(&verifier.memory, command.issued_at);
         Ok(())
     }
 }
@@ -219,6 +275,7 @@ pub fn check_with(verifier: &Verifier, bytes: &[u8], now: u64, exclusive: &[&str
     check_binding(&envelope.key_id, key, &command)?;
     check_target(verifier, &command)?;
     check_times(&command, now)?;
+    check_floor(verifier, &command)?;
     validate_action(&command.action)?;
     check_class(key.class, &command.action)?;
     check_scope(key, &command.action, exclusive)?;
