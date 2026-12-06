@@ -92,6 +92,14 @@ case "$subcommand" in
                 printf '%s\n' "$link"
                 printf '%s\n' "$code" >>"$here/codes.log"
                 ;;
+            *" decoy "*)
+                echo "decoy $*" >>"$here/decoy.log"
+                case "$fail_mode" in
+                    decoyfail) exit 1 ;;
+                    decoyhang) exec sleep 30 ;;
+                    decoyout) echo "decoy_registered" ;;
+                esac
+                ;;
             *" revoke "*)
                 echo "revoke $*" >>"$here/revoke.log"
                 [ "$fail_mode" != revokefail ] || exit 1
@@ -134,7 +142,7 @@ STUB
     chmod 0755 "$work/docker-stub" "$work/curl-stub" "$work/compose/init.sh" "$work/compose/build.sh"
     sed -e "s|^readonly DOCKER=/usr/bin/docker\$|readonly DOCKER=$work/docker-stub|" -e "s|^readonly CURL=/usr/bin/curl\$|readonly CURL=$work/curl-stub|" \
         -e 's|^readonly READY_ATTEMPTS=150$|readonly READY_ATTEMPTS=3|' -e 's|^readonly READY_PAUSE_SECONDS=2$|readonly READY_PAUSE_SECONDS=0|' \
-        -e 's|^readonly STABLE_PAUSE_SECONDS=5$|readonly STABLE_PAUSE_SECONDS=0|' "$SCRIPT_UNDER_TEST" >"$work/compose/install.sh"
+        -e 's|^readonly STABLE_PAUSE_SECONDS=5$|readonly STABLE_PAUSE_SECONDS=0|' -e 's|^readonly DECOY_TIMEOUT_SECONDS=120$|readonly DECOY_TIMEOUT_SECONDS=2|' "$SCRIPT_UNDER_TEST" >"$work/compose/install.sh"
     chmod 0755 "$work/compose/install.sh"
     install="$work/compose/install.sh"
     secrets="$work/compose/secrets"
@@ -174,7 +182,7 @@ happy_path() {
     local ok=0 log steps link code
     log="$(run_install "$GOOD_HOST")" || ok=1
     steps="$(grep '^install: step' <<<"$log" | tr '\n' ' ')"
-    [[ "$steps" == "install: step init install: step build install: step up install: step wait-healthy install: step bootstrap-admin install: step admin-link " ]] || ok=1
+    [[ "$steps" == "install: step init install: step build install: step up install: step wait-healthy install: step decoy install: step bootstrap-admin install: step admin-link " ]] || ok=1
     grep -qx "web: https://$GOOD_HOST:9443/login" <<<"$log" || ok=1
     grep -qx "ca_file_to_trust: $secrets/ca.crt" <<<"$log" || ok=1
     grep -qx "admin_user_file: $secrets/admin-user (root 0600: the user id, no secret)" <<<"$log" || ok=1
@@ -185,9 +193,12 @@ happy_path() {
     [[ -n "$code" && "$code" != "$link" ]] || ok=1
     grep -qF 'single use, expires in 60 minutes' <<<"$log" || ok=1
     ! grep -rqF -- "$code" "$work/compose" "$work/calls.log" "$work/docker.env" "$work/curl.log" "$work/init.env" || ok=1
-    [[ "$(grep -c "$code" <<<"$log")" -eq 1 ]] || ok=1
+    [[ "$(grep -cF -- "$code" <<<"$log")" -eq 1 ]] || ok=1
     grep -qxF "docker compose --profile passkey exec -T passkeyenrol /usr/local/bin/ostyr-passkey-enrol issue /etc/ostyr/passkey-enrol-module.yaml /run/ostyr-passkey/passkey-enrol.yaml default $ADMIN_ID --ttl-minutes 60 COMPOSE_FILE=unset" "$work/calls.log" || ok=1
     ! grep -E -e ' exec .*(--user|--env| -e )' "$work/calls.log" || ok=1
+    [[ "$(grep -c ' decoy ' "$work/calls.log")" -eq 1 ]] || ok=1
+    grep -qxF "docker compose --profile passkey exec -T passkeyenrol /usr/local/bin/ostyr-passkey-enrol decoy /etc/ostyr/passkey-enrol-module.yaml /run/ostyr-passkey/passkey-enrol.yaml default COMPOSE_FILE=unset" "$work/calls.log" || ok=1
+    [[ "$(grep -n ' decoy ' "$work/calls.log" | cut -d: -f1)" -lt "$(grep -n 'admin.sh create' "$work/calls.log" | cut -d: -f1)" ]] || ok=1
     ! grep -qiE 'passphrase|totp|secret ' <<<"$log" || ok=1
     grep -qF -- 'run --rm -T --no-deps zitadeladmin /bin/sh /etc/ostyr-zitadel-init/admin.sh create' "$work/calls.log" || ok=1
     ! grep -qF 'ostyr-auth' "$work/calls.log" || ok=1
@@ -208,17 +219,23 @@ happy_path() {
 rerun_changes_nothing() {
     local ok=0 before log
     run_install "$GOOD_HOST" >/dev/null || return 1
-    before="$(cksum "$work/calls.log" "$secrets/admin-user" "$secrets/install-done" "$secrets/ca.crt")"
+    before="$(cksum "$secrets/admin-user" "$secrets/install-done" "$secrets/ca.crt")"
+    : >"$work/calls.log"
     log="$(run_install "$GOOD_HOST")" || ok=1
-    grep -qF "install: already installed for $GOOD_HOST, nothing changed" <<<"$log" || ok=1
+    grep -qF "install: already installed for $GOOD_HOST, decoy passkey present or registered" <<<"$log" || ok=1
+    [[ "$(grep -c '^install: step' <<<"$log")" -eq 1 ]] && grep -qx 'install: step decoy' <<<"$log" || ok=1
+    [[ "$(grep -c ' exec ' "$work/calls.log")" -eq 1 && "$(grep -c ' decoy ' "$work/calls.log")" -eq 1 ]] || ok=1
+    ! grep -qE ' (up|run|build)|init.sh|build.sh' <<<"$(grep -v ' exec \| ps \| version' "$work/calls.log")" || ok=1
     grep -qx "web: https://$GOOD_HOST:9443/login" <<<"$log" || ok=1
     grep -qF "install.sh $GOOD_HOST --new-admin-link" <<<"$log" || ok=1
     ! grep -qF 'admin_enrolment_link' <<<"$log" || ok=1
-    [[ "$(cksum "$work/calls.log" "$secrets/admin-user" "$secrets/install-done" "$secrets/ca.crt")" == "$before" ]] || ok=1
+    [[ "$(cksum "$secrets/admin-user" "$secrets/install-done" "$secrets/ca.crt")" == "$before" ]] || ok=1
+    : >"$work/calls.log"
     log="$(run_install other.example)" && ok=1
     grep -qF 'installed for another public host (host: pc01.example)' <<<"$log" || ok=1
     ! grep -qF 'admin_enrolment_link' <<<"$log" || ok=1
-    [[ "$(cksum "$work/calls.log" "$secrets/admin-user" "$secrets/install-done" "$secrets/ca.crt")" == "$before" ]] || ok=1
+    [[ ! -s "$work/calls.log" ]] || ok=1
+    [[ "$(cksum "$secrets/admin-user" "$secrets/install-done" "$secrets/ca.crt")" == "$before" ]] || ok=1
     [[ "$ok" -eq 0 ]]
 }
 
@@ -256,7 +273,7 @@ init_and_ipv4_patterns_agree() {
 
 failed_step_is_named() {
     local ok=0 step name log later
-    for entry in init:init build:build up:up wait:wait-healthy bootstrap:bootstrap-admin; do
+    for entry in init:init build:build up:up wait:wait-healthy decoyfail:decoy bootstrap:bootstrap-admin; do
         step="${entry%%:*}"
         name="${entry#*:}"
         rm -rf "$work/compose/secrets" "$work/calls.log" "$work/fail"
@@ -473,7 +490,8 @@ new_admin_link_issues_a_fresh_link() {
     [[ "$(grep -c '^admin_enrolment_link: ' <<<"$log")" -eq 1 ]] || ok=1
     link="$(sed -n 's/^admin_enrolment_link: //p' <<<"$log")"
     [[ "$link" =~ ^https://pc01\.example:9445/enrol#default\.[A-Za-z0-9_-]{43}$ ]] || ok=1
-    [[ "$(grep -c ' exec ' "$work/calls.log")" -eq 1 ]] || ok=1
+    [[ "$(grep -c ' exec ' "$work/calls.log")" -eq 2 && "$(grep -c ' decoy ' "$work/calls.log")" -eq 1 ]] || ok=1
+    [[ "$(grep -n ' decoy ' "$work/calls.log" | cut -d: -f1)" -lt "$(grep -n ' issue ' "$work/calls.log" | cut -d: -f1)" ]] || ok=1
     ! grep -qE ' (up|run|build|--profile passkey init)' <<<"$(grep -v ' exec \| ps ' "$work/calls.log")" || ok=1
     ! grep -qE 'init.sh|build.sh' "$work/calls.log" || ok=1
     ! grep -rqF -- "${link##*.}" "$work/compose" "$work/calls.log" || ok=1
@@ -504,7 +522,7 @@ new_admin_link_refusals() {
         log="$(run_install "$GOOD_HOST" --new-admin-link)" && ok=1
         grep -qF 'does not hold exactly the user name and the user id' <<<"$log" || ok=1
         grep -qF "install.sh $GOOD_HOST --new-admin-link" <<<"$log" || ok=1
-        [[ ! -s "$work/calls.log" ]] || ! grep -q ' exec ' "$work/calls.log" || ok=1
+        ! grep -q ' issue ' "$work/calls.log" || ok=1
     done
     printf 'user: admin\nuser_id: 1\n' >"$secrets/admin-user"
     chmod 0644 "$secrets/admin-user"
@@ -516,11 +534,43 @@ new_admin_link_refusals() {
     grep -qF 'is absent: an older install' <<<"$log" || ok=1
     rm -f "$secrets/admin-user"
     mv "$secrets/admin-user.keep" "$secrets/admin-user"
+: >"$work/calls.log"
     printf 'passkeystopped' >"$work/fail"
     log="$(run_install "$GOOD_HOST" --new-admin-link)" && ok=1
     grep -qF 'the service passkeyenrol is not running' <<<"$log" || ok=1
     ! grep -qF 'admin_enrolment_link' <<<"$log" || ok=1
     ! grep -q ' exec ' "$work/calls.log" || ok=1
+    rm -f "$work/fail"
+    [[ "$ok" -eq 0 ]]
+}
+
+decoy_failure_stops_before_any_link() {
+    local ok=0 log mode
+    for mode in decoyfail decoyhang; do
+        rm -rf "$work/compose/secrets" "$work/calls.log" "$work/fail" "$work/codes.log" "$work/decoy.log"
+        printf '%s' "$mode" >"$work/fail"
+        log="$(run_install "$GOOD_HOST")" && ok=1
+        grep -qxF 'install: step decoy failed' <<<"$log" || ok=1
+        ! grep -qF 'admin_enrolment_link' <<<"$log" || ok=1
+        ! grep -qE 'step (bootstrap-admin|admin-link)' <<<"$log" || ok=1
+        [[ ! -e "$secrets/install-done" && ! -e "$secrets/admin-user" ]] || ok=1
+        [[ "$(grep -c ' decoy ' "$work/calls.log")" -eq 1 && ! -e "$work/codes.log" ]] || ok=1
+        rm -f "$work/fail"
+        run_install "$GOOD_HOST" >/dev/null || ok=1
+        printf '%s' "$mode" >"$work/fail"
+        : >"$work/calls.log"
+        log="$(run_install "$GOOD_HOST")" && ok=1
+        grep -qxF 'install: step decoy failed' <<<"$log" || ok=1
+        ! grep -qF 'already installed' <<<"$log" || ok=1
+        log="$(run_install "$GOOD_HOST" --new-admin-link)" && ok=1
+        grep -qxF 'install: step decoy failed' <<<"$log" || ok=1
+        ! grep -qF 'admin_enrolment_link' <<<"$log" || ok=1
+        ! grep -q ' issue ' "$work/calls.log" || ok=1
+        rm -f "$work/fail"
+    done
+    printf 'decoyout' >"$work/fail"
+    log="$(run_install "$GOOD_HOST")" || ok=1
+    [[ "$(grep -c 'decoy_registered' <<<"$log")" -eq 0 ]] || ok=1
     rm -f "$work/fail"
     [[ "$ok" -eq 0 ]]
 }
@@ -533,7 +583,7 @@ new_admin_link_tenant_file() {
         "tenant: $(head -c 65 /dev/zero | tr '\0' a)"; do
         printf '%s' "$variant" >"$work/compose/config/zitadel.yaml"
         log="$(run_install "$GOOD_HOST" --new-admin-link)" && ok=1
-        grep -qF "install.sh $GOOD_HOST --new-admin-link" <<<"$log" || ok=1
+        grep -qxF 'install: step decoy failed' <<<"$log" || ok=1
         grep -qE 'has no tenant line|must hold exactly one tenant line' <<<"$log" || ok=1
         ! grep -qF 'admin_enrolment_link:' <<<"$log" || ok=1
         ! grep -q ' exec ' "$work/calls.log" || ok=1
@@ -560,6 +610,9 @@ run_checks() {
     rm -rf "$work"
     setup
     expect "--new-admin-link is refused by name before any compose call without install-done, for another host, without a valid admin-user, and with passkeyenrol stopped" new_admin_link_refusals
+    rm -rf "$work"
+    setup
+    expect "a failed or hung decoy step is named, issues no link, and fails the install, the rerun and --new-admin-link, and its stdout is never shown" decoy_failure_stops_before_any_link
     rm -rf "$work"
     setup
     expect "--new-admin-link reads the tenant from exactly one valid line of zitadel.yaml and refuses every other shape" new_admin_link_tenant_file
@@ -661,12 +714,19 @@ run_mutants() {
         'admin_user_regex_loose@@--new-admin-link is refused by name@@user_id: [0-9]{1,32}\n$'"'"'@@user_id: .*$'"'"
         'admin_user_mode_unchecked@@--new-admin-link is refused by name@@ || [ "$(stat -c %u:%a:%h "$ADMIN_USER_FILE")" != 0:600:1 ]@@'
         'passkey_not_running_allowed@@--new-admin-link is refused by name@@passkey_service_is_running || fail@@true || fail'
-        'tenant_regex_loose@@--new-admin-link reads the tenant@@tenant: [A-Za-z0-9][A-Za-z0-9_-]{0,63}$'"'"'@@tenant: .*$'"'"
-        'link_regex_unanchored@@a failed or malformed link revokes@@[A-Za-z0-9_-]{43}$'"'"'@@[A-Za-z0-9_-]{43}'"'"
-        'link_host_unchecked@@a failed or malformed link revokes@@|| ${link%%#*} != "https://${PUBLIC_HOST,,}:$PASSKEY_PORT/enrol" ]]@@]]'
-        'revoke_not_run@@a failed or malformed link revokes@@"$ENROL_BIN" revoke "$ENROL_MODULE_FILE"@@"$ENROL_BIN" status "$ENROL_MODULE_FILE"'
-        'revoke_failure_hidden@@a failed or malformed link revokes@@|| echo "install: the revoke failed too: a code may be live, see the README (administrator recovery)" >&2@@|| true'
-        'link_failure_unnamed@@a failed or malformed link revokes@@issue_admin_link || fail "step admin-link failed: run install.sh $PUBLIC_HOST $NEW_LINK_FLAG"@@issue_admin_link || fail "step admin-link failed"'
+        'decoy_step_skipped@@the happy path@@step wait-healthy wait_ready
+step decoy run_decoy@@step wait-healthy wait_ready
+step decoy true'
+        'decoy_after_admin@@the happy path@@step wait-healthy wait_ready
+step decoy run_decoy
+step bootstrap-admin bootstrap_admin@@step wait-healthy wait_ready
+step bootstrap-admin bootstrap_admin
+step decoy run_decoy'
+        'decoy_rerun_skipped@@a rerun on an installed stack@@    step decoy run_decoy
+    if [ "$new_link" -eq 1 ]; then@@    if [ "$new_link" -eq 1 ]; then'
+        'decoy_exit_ignored@@a failed or hung decoy step@@"$TENANT" >/dev/null)@@"$TENANT" >/dev/null) || true'
+        'decoy_stdout_shown@@a failed or hung decoy step@@"$TENANT" >/dev/null)@@"$TENANT")'
+        'decoy_timeout_removed@@a failed or hung decoy step@@clean "$TIMEOUT_BIN" "$DECOY_TIMEOUT_SECONDS" "$DOCKER"@@clean "$DOCKER"'
     )
     for entry in "${mutants[@]}"; do
         name="${entry%%@@*}"

@@ -392,7 +392,7 @@ zitadelinit_validates_before_writing() {
         && grep -qF 'mv -f "$STAGED_LOGIN" "$SETTINGS_DIR/zitadel-login.yaml"' "$script" && grep -qF 'mv -f "$STAGED_PLATFORM" "$SETTINGS_DIR/zitadel-platform.yaml"' "$script" \
         && grep -qF 'login_base_uri: %s\norganisation_id: %s\ntenant: %s\ndecoy_user: %s\nlogin_client_token_file' "$script" && grep -qF 'mv -f "$STAGED_SECRET" "$SETTINGS_DIR/oidc-client-secret"' "$script" \
         && ! grep -n -e '>"\$secret_file"' -e '>"\$SETTINGS_DIR' -e '>>"\$SETTINGS_DIR' -e '--arg password' -e '--arg code' -e 'hexkey' -e '-hmac' -e '^ *call DELETE' -e '^ *call POST /admin' "$script" \
-        && grep -qF -- '--rawfile password "$WORK/decoy-password"' "$script" && grep -qF -- '--rawfile code "$WORK/decoy-code"' "$script"
+        && ! grep -n -e 'decoy-password' -e 'decoy-code' -e '/totp' -e 'password:{' "$script"
 }
 
 zitadelinit_validation_runs() {
@@ -529,10 +529,10 @@ zitadeladmin_names_a_dead_connection() {
 
 zitadeladmin_helpers_are_the_init_ones() {
     local admin="${STATIC_TEST_ZITADEL_ADMIN_FILE:-$CONFIG_DIR/zitadel-admin.sh}" init="${STATIC_TEST_ZITADEL_INIT_FILE:-$CONFIG_DIR/zitadel-init.sh}" name
-    for name in b64url fetch_token call wait_ready base32_to_hex counter_bytes hex_to_binary xor_pad sha1_hex totp_code; do
+    for name in b64url fetch_token call wait_ready; do
         [[ -n "$(sed -n "/^$name() {\$/,/^}\$/p" "$init")" && "$(sed -n "/^$name() {\$/,/^}\$/p" "$admin")" == "$(sed -n "/^$name() {\$/,/^}\$/p" "$init")" ]] || return 1
     done
-    for name in TOTP_STEP TOTP_DIGITS_MODULUS HMAC_BLOCK HMAC_INNER_PAD HMAC_OUTER_PAD TOKEN_LIFETIME ADMIN_SCOPE; do
+    for name in TOKEN_LIFETIME ADMIN_SCOPE; do
         [[ -n "$(grep -x "readonly $name=.*" "$init")" && "$(grep -x "readonly $name=.*" "$admin")" == "$(grep -x "readonly $name=.*" "$init")" ]] || return 1
     done
 }
@@ -600,7 +600,7 @@ passkey_scripts_behave() {
         sed -n '/^readonly RP_PATTERN=/p;/^readonly PASSKEY_PORT=/p;/^readonly PASSKEY_RP_NAME=/p;/^readonly RP_FILE_MAX_BYTES=/p;/^readonly ENROL_TOKEN_FILE=/p;/^readonly STAGED_ENROL=/p' "$script"
         sed -n '/^readonly ENROL_IDS_FILE=/p;/^readonly STAGED_IDS=/p;/^readonly ENROL_SETTINGS_FILE=/p;/^readonly STAGED_PASSKEY=/p;/^readonly LEFTOVER_ENROL_TOKEN=/p' "$script"
         sed -n '/^read_passkey_rp() {$/,/^}$/p;/^write_passkey_files() {$/,/^}$/p' "$script"
-        printf 'ISSUER=https://zitadel:8080\nTENANT=default\nORG_ID=280000000000000001\nENROL_ID=280000000000000002\nENROL_PAT_ID=280000000000000003\n'
+        printf 'ISSUER=https://zitadel:8080\nTENANT=default\nORG_ID=280000000000000001\nENROL_ID=280000000000000002\nENROL_PAT_ID=280000000000000003\nDECOY_ID=280000000000000004\n'
     } >"$work/lib.sh"
     printf 'read_passkey_rp\nprintf "rp=%%s\\n" "$RP_ID"\n' >"$work/read.sh"
     cat "$work/lib.sh" "$work/read.sh" >"$work/head.sh"
@@ -625,7 +625,7 @@ passkey_scripts_behave() {
     printf 'read_passkey_rp\numask 022\nprintf "%%s" planted-token >"$STAGED_ENROL"\nchmod 0600 "$STAGED_ENROL"\nprintf "%%s" old-token >"$LEFTOVER_ENROL_TOKEN"\nwrite_passkey_files\nprintf "done\\n"\n' >"$work/write.sh"
     cat "$work/lib.sh" "$work/write.sh" >"$work/head.sh"
     sh "$work/head.sh" >"$work/write.out" 2>&1 || result=1
-    [[ "$(cat "$work/dir/enrol-ids.yaml")" == "$(printf 'enrol_user_id: 280000000000000002\nenrol_pat_id: 280000000000000003')" ]] || result=1
+    [[ "$(cat "$work/dir/enrol-ids.yaml")" == "$(printf 'enrol_user_id: 280000000000000002\nenrol_pat_id: 280000000000000003\ndecoy_user_id: 280000000000000004')" ]] || result=1
     [[ "$(cat "$work/dir/passkey-enrol.yaml")" == "$(printf '%s\n' 'pg_settings: /etc/ostyr/pg.yaml' 'zitadel_base_url: https://zitadel:8080' 'credential_token_file: /run/ostyr-passkey/enrol-client.pat' \
         'recorded_ids_file: /run/ostyr-passkey/enrol-ids.yaml' 'ca_file: /run/secrets/pg_ca' 'rp_id: lab.example' 'rp_origin: https://lab.example:9445' 'rp_name: Ostyr' 'tenants:' \
         '  - tenant: default' '    organisation_id: "280000000000000001"')" ]] || result=1
@@ -687,6 +687,81 @@ init_renders_the_passkey_files() {
     rm -rf "$work"
     [[ "$outcome" -eq 0 ]]
 }
+
+org_login_policy_behaves() {
+    local script="${STATIC_TEST_ZITADEL_INIT_FILE:-$CONFIG_DIR/zitadel-init.sh}" work result=0 field
+    mkdir -p "$COMPOSE_DIR/../../target"
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/org-policy.XXXXXX")"
+    mkdir "$work/w"
+    {
+        printf 'set -eu\nWORK=%s/w\nORG_ID=280000000000000001\nfail() { printf "error: %%s\\n" "$1" >&2; exit 1; }\n' "$work"
+        printf 'must() { printf "%%s %%s\\n" "$1" "$2" >>"$WORK/calls"; case "$1 $2" in\n'
+        printf '"GET /management/v1/policies/login") cp "$WORK/../policy.json" "$WORK/response" ;;\n'
+        printf '"GET /v2/settings/login?ctx.orgId=280000000000000001") cp "$WORK/../settings.json" "$WORK/response" ;;\nesac; }\n'
+        sed -n '/^org_login_policy_body() {$/,/^}$/p;/^org_login_policy_unchanged() {$/,/^}$/p;/^set_org_login_policy() {$/,/^}$/p;/^check_org_login_policy() {$/,/^}$/p' "$script"
+    } >"$work/lib.sh"
+    printf 'set_org_login_policy\n' >"$work/set.sh"
+    printf 'check_org_login_policy 280000000000000001\n' >"$work/check.sh"
+    cat "$work/lib.sh" "$work/set.sh" >"$work/set.full"
+    cat "$work/lib.sh" "$work/check.sh" >"$work/check.full"
+    printf '%s' '{"settings":{"resourceOwnerType":"RESOURCE_OWNER_TYPE_ORG","passkeysType":"PASSKEYS_TYPE_ALLOWED","ignoreUnknownUsernames":true,"hidePasswordReset":true}}' >"$work/settings.good"
+    cp "$work/settings.good" "$work/settings.json"
+    printf '%s' '{"policy":{"passwordlessType":"PASSWORDLESS_TYPE_ALLOWED","hidePasswordReset":true,"ignoreUnknownUsernames":true,"disableLoginWithEmail":true,"disableLoginWithPhone":true}}' >"$work/same.json"
+    printf '%s' '{"policy":{"isDefault":true,"allowUsernamePassword":true}}' >"$work/policy.json"
+    : >"$work/w/calls"
+    sh "$work/set.full" >"$work/out" 2>&1 || result=1
+    [[ "$(tr '\n' ',' <"$work/w/calls")" == 'GET /management/v1/policies/login,POST /management/v1/policies/login,GET /v2/settings/login?ctx.orgId=280000000000000001,' ]] || result=1
+    jq '.policy.isDefault = true' "$work/same.json" >"$work/policy.json"
+    : >"$work/w/calls"
+    sh "$work/set.full" >"$work/out" 2>&1 || result=1
+    [[ "$(tr '\n' ',' <"$work/w/calls")" == 'GET /management/v1/policies/login,POST /management/v1/policies/login,GET /v2/settings/login?ctx.orgId=280000000000000001,' ]] || result=1
+    for field in absent false; do
+        jq --arg field "$field" 'if $field == "false" then .policy.isDefault = false else . end' "$work/same.json" >"$work/policy.json"
+        : >"$work/w/calls"
+        sh "$work/set.full" >"$work/out" 2>&1 || result=1
+        [[ "$(tr '\n' ',' <"$work/w/calls")" == 'GET /management/v1/policies/login,GET /v2/settings/login?ctx.orgId=280000000000000001,' && "$(cat "$work/out")" == 'org login policy unchanged' ]] || result=1
+    done
+    for field in allowUsernamePassword allowRegister allowExternalIdp forceMfa forceMfaLocalOnly passwordlessType hidePasswordReset ignoreUnknownUsernames allowDomainDiscovery \
+        disableLoginWithEmail disableLoginWithPhone; do
+        jq --arg field "$field" '.policy[$field] = (if $field == "passwordlessType" then "PASSWORDLESS_TYPE_NOT_ALLOWED" else ((.policy[$field] // false) | not) end)' "$work/same.json" >"$work/policy.json"
+        : >"$work/w/calls"
+        sh "$work/set.full" >"$work/out" 2>&1 || result=1
+        [[ "$(tr '\n' ',' <"$work/w/calls")" == 'GET /management/v1/policies/login,PUT /management/v1/policies/login,GET /v2/settings/login?ctx.orgId=280000000000000001,' ]] || result=1
+    done
+    cp "$work/same.json" "$work/policy.json"
+    for field in '.settings.allowUsernamePassword = true' '.settings.allowRegister = true' '.settings.allowExternalIdp = true' '.settings.forceMfa = true' \
+        '.settings.secondFactors = ["SECOND_FACTOR_TYPE_OTP"]' '.settings.multiFactors = ["MULTI_FACTOR_TYPE_U2F_WITH_VERIFICATION"]' '.settings.ignoreUnknownUsernames = false' \
+        '.settings.passkeysType = "PASSKEYS_TYPE_NOT_ALLOWED"' '.settings.resourceOwnerType = "RESOURCE_OWNER_TYPE_INSTANCE"'; do
+        jq "$field" "$work/settings.good" >"$work/settings.json"
+        if sh "$work/set.full" >"$work/out" 2>&1 || ! grep -q 'did not read back as passkey-only' "$work/out"; then
+            result=1
+        fi
+    done
+    cp "$work/settings.good" "$work/settings.json"
+    sh "$work/check.full" >"$work/out" 2>&1 || result=1
+    for field in '.settings.secondFactors = ["SECOND_FACTOR_TYPE_OTP"]' '.settings.multiFactors = ["MULTI_FACTOR_TYPE_U2F_WITH_VERIFICATION"]'; do
+        jq "$field" "$work/settings.good" >"$work/settings.json"
+        if sh "$work/check.full" >"$work/out" 2>&1 || ! grep -q 'refused before any write' "$work/out"; then
+            result=1
+        fi
+    done
+    jq '.settings.resourceOwnerType = "RESOURCE_OWNER_TYPE_INSTANCE" | .settings.secondFactors = ["SECOND_FACTOR_TYPE_OTP"]' "$work/settings.good" >"$work/settings.json"
+    sh "$work/check.full" >"$work/out" 2>&1 || result=1
+    grep -qxF '        check_org_login_policy "$live_org"' "$script" || result=1
+    [[ "$(grep -n -e '^set_policies$' -e '^set_org_login_policy$' -e '^find_or_create_project$' "$script" | cut -d: -f2 | tr '\n' ' ')" == 'set_policies set_org_login_policy find_or_create_project ' ]] || result=1
+    rm -rf "$work"
+    return "$result"
+}
+
+passkey_login_files_agree() {
+    local script="${STATIC_TEST_ZITADEL_INIT_FILE:-$CONFIG_DIR/zitadel-init.sh}" web="${STATIC_TEST_WEB_UI_FILE:-$CONFIG_DIR/web-ui.yaml}" module="${STATIC_TEST_MODULE_FILE:-$CONFIG_DIR/module.yaml}"
+    grep -qF "nmfa_amr: [mfa]\\n' " "$script" && [[ "$(grep -c 'mfa_amr' "$script")" -eq 1 ]] \
+        && grep -qxF "        printf 'rp_id: %s\\nrp_origin: https://%s:%s\\n' \"\$RP_ID\" \"\$RP_ID\" \"\$WEB_PORT\" >>\"\$STAGED_PLATFORM\"" "$script" \
+        && [[ "$(grep -B1 -F "rp_id: %s\\nrp_origin: https://%s:%s\\n' \"\$RP_ID\" \"\$RP_ID\" \"\$WEB_PORT\"" "$script" | head -n 1)" == '    if [ -n "$RP_ID" ]; then' ]] \
+        && grep -qxF 'readonly WEB_PORT=9443' "$script" \
+        && ! sed '/^read_passkey_rp() {$/,/^}$/d' "$script" | grep -q 'RP_ID=' && grep -qxF 'login: passkey' "$web" && ! grep -q -i -e webauthn -e passkey "$module"
+}
+
 
 zitadelinit_provisions_the_enrolment_user() {
     local script="${STATIC_TEST_ZITADEL_INIT_FILE:-$CONFIG_DIR/zitadel-init.sh}"
@@ -1436,7 +1511,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -1558,16 +1633,18 @@ expect "the zitadel runtime and steps files pin the domain, TLS, tarpit off, no 
 expect "the zitadel provisioning file names exactly the five core-auth roles" zitadel_provisioning_names_the_five_roles
 expect "the zitadelinit script keeps the key, the token and the bodies out of argv and removes the key copy" zitadelinit_script_keeps_secrets_out_of_argv
 expect "the zitadelinit script refuses unknown keys and roles, live disagreement, and forces the login policy" zitadelinit_script_refuses_what_it_does_not_know
-expect "the zitadelinit script validates before its first write, stages its three outputs, and keeps the decoy secrets out of argv" zitadelinit_validates_before_writing
+expect "the zitadelinit script validates before its first write, stages its three outputs, and gives the decoy no password and no TOTP" zitadelinit_validates_before_writing
 expect "the zitadelinit validation refuses a missing final newline, two role words, a bad or reserved tenant, and passes the real file" zitadelinit_validation_runs
 expect "the zitadeladmin service is in the admin profile only, hardened, on zitadel_net only, and mounts its script, the machine key file read-only, the settings read-only and its work directory" zitadeladmin_is_pinned
 expect "the zitadeladmin script keeps the bodies out of argv, sets no password and no TOTP, writes pending before the user and finished last with the user id" zitadeladmin_script_keeps_secrets_out_of_argv
 expect "the zitadeladmin script cuts a long or non-printable message with an omitted-byte count" zitadeladmin_cuts_what_it_prints
-expect "the zitadeladmin TOTP and token helpers are byte-identical to the zitadelinit ones" zitadeladmin_helpers_are_the_init_ones
+expect "the zitadeladmin token helpers are byte-identical to the zitadelinit ones" zitadeladmin_helpers_are_the_init_ones
 expect "the zitadeladmin ids and TOTP secret are tested as whole values (a second line is refused) at every call site" zitadeladmin_checks_whole_values
 expect "the zitadeladmin call names a request that got no answer" zitadeladmin_names_a_dead_connection
 expect "no compose file line names the enrolment token, only zitadelinit (read-write) and passkeyenrol (read-only) bind zitadel-passkey, only zitadelinit binds passkey-rp, and only zitadelsetup and zitadelinit bind the key directory" zitadel_enrol_token_is_mounted_by_nobody
 expect "the passkeyenrol service is hardened, in the passkey profile, on passkey_edge, passkey_pg and zitadel_net only, publishes 9445 alone and holds no forwarder" passkeyenrol_is_hardened
+expect "zitadelinit sets the tenant organisation login policy to passkey-only, writing nothing when it already is, and refuses a live factor list" org_login_policy_behaves
+expect "the oidc file names the mfa amr, the platform file the relying party of the one passkey-rp read, web-ui the passkey login and the module file no webauthn" passkey_login_files_agree
 expect "zitadelinit reads the relying party file and writes the token, ids and settings of the enrolment service as designed (loaded functions, planted files)" passkey_scripts_behave
 expect "init.sh renders the relying party file and the store key once, refuses another host and an IPv4 host that has a leftover" init_renders_the_passkey_files
 expect "the zitadelinit script turns on permissionCheckV2 in the feature PUT and reads it back, refusing by name when it did not stick" zitadelinit_sets_permission_check_v2
