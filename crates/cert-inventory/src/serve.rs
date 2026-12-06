@@ -52,7 +52,7 @@ const ROUNDS: u64 = 1_000_000_000;
 const HEARTBEAT_PERIOD: Duration = Duration::from_secs(HEARTBEAT_PERIOD_SECONDS);
 
 
-const MAX_WAIT_STEPS: u64 = 2_000;
+const MAX_WAIT_STEPS: u64 = MAX_INTERVAL_SECONDS.div_ceil(HEARTBEAT_PERIOD_SECONDS);
 
 
 pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -174,9 +174,6 @@ pub fn validate_settings(settings: &CertSettings) -> Result<(), ConfigError> {
         "every root must be an absolute path",
     )?;
     require(settings.audit_file.is_absolute(), "audit_file", "must be an absolute path")?;
-    settings.heartbeat_file.iter().try_for_each(|path| {
-        check_heartbeat_path(path, &[&settings.pg_settings, &settings.audit_file]).map_err(|reason| setting_error("heartbeat_file", reason))
-    })?;
     require(is_host(&settings.host), "host", HOST_RULE)?;
     within("interval_seconds", settings.interval_seconds, MIN_INTERVAL_SECONDS, MAX_INTERVAL_SECONDS)?;
     within("max_depth", settings.max_depth as u64, 1, MAX_DEPTH_CEILING as u64)?;
@@ -188,11 +185,9 @@ pub fn validate_settings(settings: &CertSettings) -> Result<(), ConfigError> {
 pub fn load_settings(file: &Path) -> Result<CertSettings, ConfigError> {
     let settings: CertSettings = load_file(file)?;
     validate_settings(&settings)?;
-    require(
-        settings.heartbeat_file.as_deref() != Some(file),
-        "heartbeat_file",
-        "must differ from the settings, pg_settings and audit_file paths",
-    )?;
+    settings.heartbeat_file.iter().try_for_each(|path| {
+        check_heartbeat_path(path, file, &[&settings.pg_settings, &settings.audit_file]).map_err(|reason| setting_error("heartbeat_file", reason))
+    })?;
     Ok(settings)
 }
 
@@ -393,7 +388,10 @@ pub async fn start(settings_file: &Path, rounds: u64, interrupt: InterruptFn, wa
     let reload_signals = arm_reload_signal()?;
     let mut interrupted = interrupt()?;
     let baseline = load_settings(settings_file)?;
-    baseline.heartbeat_file.iter().try_for_each(|path| remove_stale(path))?;
+    baseline
+        .heartbeat_file
+        .iter()
+        .try_for_each(|path| remove_stale(path, &[settings_file, &baseline.pg_settings, &baseline.audit_file]))?;
     let pg_file = baseline.pg_settings.clone();
     let pg_text = read_file(&pg_file)?;
     let pg = parse_pg_settings(&pg_text, &pg_file.display().to_string())?;

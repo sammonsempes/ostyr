@@ -60,10 +60,16 @@ pub type NameEqFn = fn(&OsStr, &OsStr) -> bool;
 pub type PathCheckFn = fn(&Path) -> Result<(), crate::error::WatchError>;
 
 
-/// The open of a heartbeat path, injected so that a failing open can be tested.
-pub type OpenFn = fn(&Path) -> std::io::Result<std::fs::File>;
+/// The device and inode of a file.
+#[cfg(unix)]
+pub type FileIdentity = (u64, u64);
 
 
 /// The metadata of an opened heartbeat handle, injected so that a failing inspection can be tested.
 #[cfg(unix)]
 pub type InspectFn = fn(&std::fs::File) -> std::io::Result<std::fs::Metadata>;
+
+
+/// The unlink of a stale heartbeat below its held parent, injected so that a failing unlink can be tested.
+#[cfg(unix)]
+pub type UnlinkFn = fn(&std::os::fd::OwnedFd, &std::ffi::OsStr) -> rustix::io::Result<()>;

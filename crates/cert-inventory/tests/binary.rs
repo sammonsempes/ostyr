@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::future::{pending, ready, Future};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
@@ -1774,6 +1774,7 @@ fn age(path: &Path) -> TestResult {
         .write(true)
         .create(true)
         .truncate(false)
+        .mode(OWNER_ONLY)
         .open(path)?
         .set_modified(SystemTime::UNIX_EPOCH + A_DAY)?;
     Ok(())
@@ -1927,6 +1928,22 @@ async fn the_wait_touches_every_period_whatever_the_interval() -> TestResult {
 
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_longest_interval_is_beaten_once_a_period_to_its_end() -> TestResult {
+    let dir = tempdir()?;
+    let mut interrupted = never()?;
+    let mut heartbeat = beating(&dir.path().join("missing/beat"));
+    let stopped = tokio::time::timeout(
+        HANG_GUARD,
+        wait_beating(instant, Duration::from_secs(MAX_INTERVAL_SECONDS), &mut interrupted, &mut heartbeat),
+    )
+    .await??;
+    assert!(!stopped);
+    assert_eq!(heartbeat.state.failures, MAX_INTERVAL_SECONDS / PERIOD_SECONDS);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_interrupt_ends_the_wait_without_a_touch_and_an_interrupt_error_is_returned() -> TestResult {
     let dir = tempdir()?;
     let beat = dir.path().join("beat");
@@ -1960,6 +1977,9 @@ fn the_heartbeat_path_is_validated_and_start_only() -> TestResult {
         (pg.display().to_string(), "differ"),
         (audit.display().to_string(), "differ"),
         (format!("/{}", "a".repeat(TOO_LONG_BYTES)), "too long"),
+        (format!("{}/../audit.log", dir.path().display()), ".."),
+        (format!("{}//certs.yaml", dir.path().display()), "differ"),
+        (format!("{}/./audit.log", dir.path().display()), "differ"),
     ];
     refused.iter().try_for_each(|(path, marker)| -> TestResult {
         fs::write(&settings_file, settings_text(dir.path(), &[("heartbeat_file", path.clone())]))?;
