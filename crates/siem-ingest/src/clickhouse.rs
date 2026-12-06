@@ -22,7 +22,7 @@ pub const MAX_JSON_DEPTH: usize = 130;
 
 
 /// The longest `default_columns()` name (`ostyr.update.skipped.unparsable_version`), pinned by a test; a longer flattened key holds no column.
-pub const MAX_FLAT_KEY_BYTES: usize = 39;
+pub const MAX_FLAT_KEY_BYTES: usize = 40;
 
 
 pub fn join_key(prefix: &str, key: &str) -> String {
