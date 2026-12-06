@@ -3,6 +3,7 @@ use crate::model::{
     IssueRequest, Line, RelayClaims, Role, Verifier, GROUP_OTHER_MASK, MAX_SEED_FILE_BYTES, MAX_TOKEN_BYTES, PUBLIC_FILE_MODE, SEED_FILE_MODE,
     SESSION_ID_LENGTH,
 };
+use crate::pair::issue_pair;
 use crate::sign::{memory_signer, new_identifiers};
 use crate::token::{issue_token, verify_token};
 use crate::types::FillFn;
@@ -19,6 +20,9 @@ use zeroize::Zeroizing;
 
 
 pub const ISSUE_USAGE: &str = "issue <seed-file> <claims-json>";
+
+
+pub const PAIR_USAGE: &str = "pair <seed-file> <key-id> <tenant> <viewer-subject> <device-peer-id>";
 
 
 /// A token, a carriage return and a line feed, plus one byte to tell an oversize line from a full one.
@@ -195,6 +199,22 @@ pub fn write_issued<Output: Write>(args: &[&str], now: u64, fill: FillFn, out: &
             Ok(())
         }
         _ => Err(CliError::Usage(ISSUE_USAGE)),
+    }
+}
+
+
+/// Writes `session <hex>`, `viewer <token>` and `device <token>` of one freshly issued pair, nothing when any part fails.
+pub fn write_pair<Output: Write>(args: &[&str], now: u64, fill: FillFn, out: &mut Output) -> Result<(), CliError> {
+    match args {
+        [seed_file, key_id, tenant, subject, peer] => {
+            let signer = memory_signer(read_signing_key(Path::new(seed_file))?);
+            let pair = issue_pair(&signer, key_id, fill, now, tenant, subject, peer)?;
+            let (viewer, device) = (&pair.viewer_token, &pair.device_token);
+            let text = format!("session {}\nviewer {viewer}\ndevice {device}\n", HEXLOWER.encode(&pair.session_id));
+            out.write_all(text.as_bytes())?;
+            Ok(())
+        }
+        _ => Err(CliError::Usage(PAIR_USAGE)),
     }
 }
 

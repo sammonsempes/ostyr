@@ -1,7 +1,7 @@
 use core_audit::log::{append, genesis_log};
 use core_config::reload::ReloadContext;
 use core_config::watch::watch_files;
-use remote_desktop::cli::{check_seed_handle, verify_session, write_issued, write_keypair_files};
+use remote_desktop::cli::{check_seed_handle, verify_session, write_issued, write_keypair_files, write_pair};
 use remote_desktop::keys::open_keys_engine;
 use remote_desktop::model::{Role, DEFAULT_LIVE_TOKENS};
 use remote_desktop::sign::os_random;
@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const DEBOUNCE: Duration = Duration::from_millis(300);
 
 
-const USAGE: &str = "usage: relay_token keygen <seed-file> <public-file> (new files: seed mode 600, public mode 644) | issue <seed-file> <claims-json> | verify <keys-file> <viewer|device> <peer> <tenant> [<agent-command-keys-file>]";
+const USAGE: &str = "usage: relay_token keygen <seed-file> <public-file> (new files: seed mode 600, public mode 644) | issue <seed-file> <claims-json> | pair <seed-file> <key-id> <tenant> <viewer-subject> <device-peer-id> | verify <keys-file> <viewer|device> <peer> <tenant> [<agent-command-keys-file>]";
 
 
 fn now_seconds() -> u64 {
@@ -69,6 +69,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             check_seed_handle,
         )?),
         ["issue", rest @ ..] => Ok(write_issued(rest, now_seconds(), os_random, &mut stdout())?),
+        ["pair", rest @ ..] => Ok(write_pair(rest, now_seconds(), os_random, &mut stdout())?),
         ["verify", keys_file, role, peer, tenant] => verify(keys_file, role, peer, tenant, None),
         ["verify", keys_file, role, peer, tenant, agent_keys] => verify(keys_file, role, peer, tenant, Some(agent_keys)),
         _ => Err(USAGE.into()),

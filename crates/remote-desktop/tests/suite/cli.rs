@@ -755,3 +755,48 @@ fn a_given_session_id_is_signed_into_both_tokens_and_a_bad_one_is_refused() -> T
     ));
     Ok(())
 }
+
+
+#[cfg(unix)]
+#[test]
+fn pair_prints_a_session_and_two_tokens_that_verify() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = seed_file(&dir, "pair", &HEXLOWER.encode(&[RELAY_SEED; SEED_LENGTH]), OWNER_ONLY)?;
+    let mut out = Vec::new();
+    remote_desktop::cli::write_pair(&[&path, "relay-1", TENANT, "alice", PEER], NOW, os_random, &mut out)?;
+    let text = String::from_utf8(out)?;
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), TOKEN_KINDS + 1);
+    let tokens: Vec<&str> = lines.iter().filter_map(|line| line.split_once(' ')).map(|(_, token)| token).collect();
+    assert!(lines
+        .iter()
+        .zip(["session ", "viewer ", "device "])
+        .all(|(line, prefix)| line.starts_with(prefix)));
+    let setup = setup()?;
+    let viewer = tokens.get(1).ok_or("no viewer")?;
+    let device = tokens.get(TOKEN_KINDS).ok_or("no device")?;
+    remote_desktop::token::verify_token(&setup.verifier, viewer, Role::Viewer, PEER, TENANT, NOW)?;
+    remote_desktop::token::verify_token(&setup.verifier, device, Role::Device, PEER, TENANT, NOW)?;
+    Ok(())
+}
+
+
+#[cfg(unix)]
+#[test]
+fn pair_refuses_bad_usage_a_bad_subject_and_a_bad_seed_without_output() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = seed_file(&dir, "pair", &HEXLOWER.encode(&[RELAY_SEED; SEED_LENGTH]), OWNER_ONLY)?;
+    let mut out = Vec::new();
+    assert!(matches!(
+        remote_desktop::cli::write_pair(&[&path], NOW, os_random, &mut out),
+        Err(CliError::Usage(_))
+    ));
+    assert!(matches!(
+        remote_desktop::cli::write_pair(&[&path, "relay-1", TENANT, "-x", PEER], NOW, os_random, &mut out),
+        Err(CliError::Pair(_))
+    ));
+    assert!(remote_desktop::cli::write_pair(&["/nonexistent-seed", "relay-1", TENANT, "alice", PEER], NOW, os_random, &mut out).is_err());
+    assert!(out.is_empty());
+    assert!(remote_desktop::cli::write_pair(&[&path, "relay-1", TENANT, "alice", PEER], NOW, os_random, &mut FailingWriter).is_err());
+    Ok(())
+}
