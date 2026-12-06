@@ -1,4 +1,6 @@
 mod clock;
+#[cfg(unix)]
+mod heartbeat;
 mod settings;
 mod types;
 
@@ -11,12 +13,13 @@ use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, TenantScope};
 use hunt_packs::clock::Reading;
 use hunt_packs::finding_alerts::Publication;
+use hunt_packs::heartbeat::Heartbeat;
 use hunt_packs::model::{Cost, HuntPack};
 use hunt_packs::packs::{load_packs_partial, MAX_ENTRIES};
 use hunt_packs::publish::{publish_window, PublishError, Stage};
 use hunt_packs::run::{HuntOutcome, RunError};
 use hunt_packs::schedule::due_runs;
-use hunt_packs::service::{reload_round, run_service, settings_digest, tick_round, ServiceReport, SettingsSource};
+use hunt_packs::service::{reload_round, run_service, settings_digest, tick_round, Liveness, ServiceReport, SettingsSource};
 use hunt_packs::settings::{open_hunt, HuntSettings};
 use hunt_packs::stat_model::{StatHunt, Statistic};
 use hunt_packs::store::{Param, GET_SQL, SET_SQL};
@@ -226,11 +229,31 @@ fn publish_over(store: &Rc<Store>) -> impl FnMut(Publication) -> PublishFuture {
 
 
 async fn drive(rig: &Rig, max_ticks: u64, hang: bool, on_sleep: &mut OnSleep<'_>) -> Result<ServiceReport, Box<dyn Error>> {
+    drive_beating(rig, max_ticks, hang, on_sleep, &mut Heartbeat::default()).await
+}
+
+
+async fn drive_beating(
+    rig: &Rig,
+    max_ticks: u64,
+    hang: bool,
+    on_sleep: &mut OnSleep<'_>,
+    heartbeat: &mut Heartbeat,
+) -> Result<ServiceReport, Box<dyn Error>> {
     let store: Store = RefCell::new(HashMap::new());
     let mut exec = exec_over(&store);
     let shared = Rc::clone(&rig.log);
+    let slept = Rc::new(Cell::new(false));
+    let before_sleep = Rc::clone(&slept);
+    let beat_path = heartbeat.path.clone();
+    let early_errors = Rc::clone(&rig.errors);
     let mut runner = move |pack: &HuntPack, tenant: &str, end: i64| -> Result<HuntOutcome, RunError> {
         shared.borrow_mut().push((tenant.to_owned(), pack.id.clone(), end));
+        if !before_sleep.get() && beat_path.as_ref().is_some_and(|path| path.symlink_metadata().is_ok()) {
+            early_errors
+                .borrow_mut()
+                .push("the heartbeat was touched before the first round completed".to_owned());
+        }
         Ok(HuntOutcome {
             matches: 0,
             finding: false,
@@ -251,6 +274,7 @@ async fn drive(rig: &Rig, max_ticks: u64, hang: bool, on_sleep: &mut OnSleep<'_>
     };
     let calls = Cell::new(FIRST_CALL);
     let mut sleep = |seconds: u64| -> SleepFuture {
+        slept.set(true);
         if let Err(error) = on_sleep(calls.get(), rig) {
             rig.errors.borrow_mut().push(error.to_string());
         }
@@ -265,12 +289,13 @@ async fn drive(rig: &Rig, max_ticks: u64, hang: bool, on_sleep: &mut OnSleep<'_>
         }
     };
     let mut stop = rig.stop_rx.clone();
+    let mut live = Liveness { stop: &mut stop, heartbeat };
     let hunt_file = rig.dir.path().join("hunt.yaml");
     let source = SettingsSource {
         engine: &rig.engine,
         path: &hunt_file,
     };
-    let report = run_service(&source, &mut clock, &mut sleep, &mut stop, max_ticks, &mut exec, &mut hooks).await;
+    let report = run_service(&source, &mut clock, &mut sleep, &mut live, max_ticks, &mut exec, &mut hooks).await;
     let failures = rig.errors.borrow().clone();
     failures.is_empty().then_some(report).ok_or_else(|| failures.join(", ").into())
 }

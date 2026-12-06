@@ -12,6 +12,7 @@ pub mod error;
 pub mod events;
 pub mod events_api;
 pub mod finding_alerts;
+pub mod heartbeat;
 pub mod intel_run;
 pub mod intel_store;
 pub mod intel_trigger;

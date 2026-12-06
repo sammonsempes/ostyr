@@ -460,6 +460,7 @@ fn settings(clickhouse: &Path, trigger: Option<IntelTrigger>) -> HuntSettings {
         max_runs_per_tick: 1,
         stat_hunts: Vec::new(),
         intel_trigger: trigger,
+        heartbeat_file: None,
     }
 }
 
