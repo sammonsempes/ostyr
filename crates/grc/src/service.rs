@@ -9,6 +9,7 @@ use crate::store::MAX_REPORTS_PER_TENANT;
 use crate::types::DeclarationsReader;
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
+use core_config::heartbeat::check_heartbeat_path;
 use core_config::load::load_file;
 use core_config::reload::{open_engine, ReloadContext, ReloadEngine, Subscriber};
 use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
@@ -38,7 +39,7 @@ pub const MAX_INTERVAL_SECONDS: u64 = 86_400;
 pub const MAX_FRAMEWORKS: usize = 8;
 
 
-/// Start-only: `tenant`, `pg_settings`, `audit_file`, `indicators_dir`, `manual_file` and the database connection fields. Live: the rest, `produce_indicators` included.
+/// Start-only: `tenant`, `pg_settings`, `audit_file`, `indicators_dir`, `manual_file`, the optional `heartbeat_file` and the database connection fields. Live: the rest, `produce_indicators` included.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
@@ -47,6 +48,7 @@ pub struct ServiceSettings {
     pub audit_file: PathBuf,
     pub indicators_dir: PathBuf,
     pub manual_file: PathBuf,
+    pub heartbeat_file: Option<PathBuf>,
     pub frameworks: Vec<String>,
     pub interval_seconds: u64,
     pub max_reports: i64,
@@ -145,6 +147,9 @@ pub fn validate_frameworks(frameworks: &[Framework]) -> Result<(), ConfigError> 
 pub fn load_declarations(file: &Path) -> Result<Declarations, ConfigError> {
     let settings: ServiceSettings = load_file(file)?;
     validate_settings(&settings)?;
+    settings.heartbeat_file.iter().try_for_each(|path| {
+        check_heartbeat_path(path, file, &[&settings.pg_settings, &settings.audit_file]).map_err(|reason| setting_error("heartbeat_file", reason))
+    })?;
     let pg = load_pg_settings(&settings.pg_settings)?;
     let frameworks = settings
         .frameworks
@@ -196,6 +201,7 @@ pub fn declarations_state(declarations: &Declarations) -> ConfigState {
         ("audit_file", settings.audit_file.display().to_string()),
         ("indicators_dir", settings.indicators_dir.display().to_string()),
         ("manual_file", settings.manual_file.display().to_string()),
+        ("heartbeat_file", format!("{:?}", settings.heartbeat_file)),
         ("frameworks", settings.frameworks.join(",")),
         ("interval_seconds", settings.interval_seconds.to_string()),
         ("max_reports", settings.max_reports.to_string()),
