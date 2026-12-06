@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export ANDROID_GATE=/bin/true
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 mkdir -p "${CARGO_TARGET_DIR:-$PWD/target}"
 SCRATCH=$(mktemp -d -p "${CARGO_TARGET_DIR:-$PWD/target}")
