@@ -4,7 +4,7 @@ use siem_ingest::clickhouse::{
     EXCEPTION_CODE_HEADER, MAX_PASSWORD_BYTES,
 };
 use siem_ingest::error::{InsertClass, InsertError, SettingsError};
-use siem_ingest::model::Document;
+use siem_ingest::model::{ClaimCounts, Document};
 use siem_ingest::settings::{check_url, settings_state, validate_settings, IngestSettings, MAX_URL_BYTES};
 use std::error::Error;
 use std::io::{self, Read};
@@ -78,7 +78,15 @@ fn flatten_turns_nested_objects_into_dotted_keys() -> Result<(), Box<dyn Error>>
 #[test]
 fn tenant_column_comes_from_the_subject_and_tier_never_from_the_body() -> Result<(), Box<dyn Error>> {
     let (body, ignored) = render_rows("tenant-a", &[document(NESTED), document(NESTED)])?;
-    assert_eq!(ignored, 0);
+    assert_eq!(
+        ignored,
+        ClaimCounts {
+            tenant: TWO_ROWS,
+            tenant_tier: TWO_ROWS,
+            agent_id: 0,
+            case_variants: 0
+        }
+    );
     let text = String::from_utf8(body)?;
     let rows: Vec<Value> = text.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
     assert_eq!(rows.len(), TWO_ROWS);
@@ -306,7 +314,7 @@ fn a_lax_symlinked_or_fifo_password_file_is_refused() -> Result<(), Box<dyn Erro
 }
 
 
-fn rendered_rows(documents: &[Document]) -> Result<(Vec<Value>, usize), Box<dyn Error>> {
+fn rendered_rows(documents: &[Document]) -> Result<(Vec<Value>, ClaimCounts), Box<dyn Error>> {
     let (body, ignored) = render_rows("tenant-a", documents)?;
     let rows: Vec<Value> = String::from_utf8(body)?.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
     Ok((rows, ignored))
@@ -334,7 +342,7 @@ fn agent_id_is_the_header_id_or_empty_and_a_payload_claim_is_removed_and_counted
     ];
     let documents: Vec<Document> = forms.iter().map(|form| with_agent(form, Some("real"))).collect();
     let (rows, ignored) = rendered_rows(&documents)?;
-    assert_eq!(ignored, forms.len());
+    assert_eq!(ignored.agent_id, forms.len());
     assert!(
         rows.iter().all(|row| row.get("agent.id") == Some(&Value::String("real".to_owned()))),
         "{rows:?}"
@@ -343,13 +351,13 @@ fn agent_id_is_the_header_id_or_empty_and_a_payload_claim_is_removed_and_counted
         .iter()
         .all(|row| row.as_object().is_some_and(|map| !map.keys().any(|key| key.starts_with("agent.id.")))));
     let (empty, none_ignored) = rendered_rows(&[with_agent(r#"{"agent.id":"victim"}"#, None), with_agent("{}", None)])?;
-    assert_eq!(none_ignored, 1);
+    assert_eq!(none_ignored.agent_id, 1);
     assert!(
         empty.iter().all(|row| row.get("agent.id") == Some(&Value::String(String::new()))),
         "{empty:?}"
     );
     let (neighbour, none) = rendered_rows(&[with_agent(r#"{"agent":{"identity":"x","idx":"y"}}"#, Some("real"))])?;
-    assert_eq!(none, 0);
+    assert_eq!(none, ClaimCounts::default());
     assert!(neighbour
         .iter()
         .all(|row| row.get("agent.identity").is_some() && row.get("agent.idx").is_some()));

@@ -264,6 +264,16 @@ pub struct Flattening {
 }
 
 
+/// How many payload keys a render dropped: claims on the three authoritative columns, and ASCII-case variants of any other schema column.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ClaimCounts {
+    pub tenant: usize,
+    pub tenant_tier: usize,
+    pub agent_id: usize,
+    pub case_variants: usize,
+}
+
+
 /// The inserts one top-level settle may spend on splitting refused batches, and when the bus was last told the messages are still in work.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SplitBudget {

@@ -1,6 +1,6 @@
 use crate::dedup::{dedup_params, insert_token};
 use crate::error::{InsertClass, InsertError};
-use crate::model::{Document, Flattening};
+use crate::model::{ClaimCounts, Document, Flattening};
 use crate::settings::{is_loopback_http, IngestSettings};
 use crate::types::SinkFn;
 pub use core_clickhouse::client::{
@@ -10,9 +10,10 @@ pub use core_clickhouse::client::{
 use core_clickhouse::client::{post_statement, Statement};
 use core_config::reload::{current_config, ReloadEngine};
 use serde_json::{Map, Value};
-use siem_schema::schema::{TENANT_COLUMN, TENANT_TIER_COLUMN};
+use siem_schema::schema::{default_columns, TENANT_COLUMN, TENANT_TIER_COLUMN};
+use std::collections::HashMap;
 use std::fs::File;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tracing::warn;
 use ureq::Agent;
@@ -95,29 +96,104 @@ pub fn flatten_event(payload: &[u8]) -> Result<Map<String, Value>, serde_json::E
 pub const AGENT_ID_COLUMN: &str = "agent.id";
 
 
-/// Removes `agent.id` and anything under it from a flattened row; true when the payload had any.
-pub fn strip_agent_id(row: &mut Map<String, Value>) -> bool {
-    let before = row.len();
-    row.retain(|key, _| key != AGENT_ID_COLUMN && !key.starts_with(AGENT_ID_PREFIX));
-    row.len() != before
+/// Every schema column by its ASCII-lowercase name: ClickHouse matches JSONEachRow keys ignoring ASCII case, so a case variant fills the column.
+pub static COLUMN_BY_FOLD: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
+    default_columns()
+        .into_iter()
+        .map(|column| (column.name.to_ascii_lowercase(), column.name))
+        .collect()
+});
+
+
+/// What a flattened payload key claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyClaim {
+    Free,
+    Tenant,
+    TenantTier,
+    AgentId,
+    CaseVariant,
 }
 
 
-/// One JSONEachRow line per document, and how many payloads claimed an `agent.id`: that column is the gateway header id or empty.
-pub fn render_rows(tenant: &str, documents: &[Document]) -> Result<(Vec<u8>, usize), serde_json::Error> {
-    documents.iter().try_fold((Vec::new(), 0), |(mut body, ignored), document| {
-        let mut row = flatten_event(&document.payload)?;
-        row.remove(TENANT_TIER_COLUMN);
-        row.insert(TENANT_COLUMN.to_owned(), Value::String(tenant.to_owned()));
-        let claimed = strip_agent_id(&mut row);
-        row.insert(
-            AGENT_ID_COLUMN.to_owned(),
-            Value::String(document.agent_id.as_deref().unwrap_or("").to_owned()),
-        );
-        body.extend_from_slice(Value::Object(row).to_string().as_bytes());
-        body.push(b'\n');
-        Ok((body, ignored + usize::from(claimed)))
-    })
+/// True when the key starts with `agent.id.` in any ASCII case; a byte compare, so a multi-byte character at the cut never panics.
+pub fn has_agent_id_prefix(key: &str) -> bool {
+    key.as_bytes()
+        .get(..AGENT_ID_PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(AGENT_ID_PREFIX.as_bytes()))
+}
+
+
+/// The authoritative columns are claimed in every ASCII case, the exact key included; any other schema column only by a non-exact case variant.
+pub fn claim_of(key: &str) -> KeyClaim {
+    let folded = key.to_ascii_lowercase();
+    if folded == TENANT_COLUMN {
+        KeyClaim::Tenant
+    } else if folded == TENANT_TIER_COLUMN {
+        KeyClaim::TenantTier
+    } else if folded == AGENT_ID_COLUMN || has_agent_id_prefix(key) {
+        KeyClaim::AgentId
+    } else if COLUMN_BY_FOLD.get(&folded).is_some_and(|column| column != key) {
+        KeyClaim::CaseVariant
+    } else {
+        KeyClaim::Free
+    }
+}
+
+
+/// Removes every key that claims an authoritative column or is a case variant of a schema column, and counts them.
+pub fn strip_claims(row: &mut Map<String, Value>) -> ClaimCounts {
+    let mut counts = ClaimCounts::default();
+    row.retain(|key, _| match claim_of(key) {
+        KeyClaim::Free => true,
+        KeyClaim::Tenant => {
+            counts.tenant += 1;
+            false
+        }
+        KeyClaim::TenantTier => {
+            counts.tenant_tier += 1;
+            false
+        }
+        KeyClaim::AgentId => {
+            counts.agent_id += 1;
+            false
+        }
+        KeyClaim::CaseVariant => {
+            counts.case_variants += 1;
+            false
+        }
+    });
+    counts
+}
+
+
+/// Sums two counts.
+pub fn add_counts(left: ClaimCounts, right: ClaimCounts) -> ClaimCounts {
+    ClaimCounts {
+        tenant: left.tenant + right.tenant,
+        tenant_tier: left.tenant_tier + right.tenant_tier,
+        agent_id: left.agent_id + right.agent_id,
+        case_variants: left.case_variants + right.case_variants,
+    }
+}
+
+
+/// One JSONEachRow line per document and what the payloads claimed: `tenant` is the subject's, `agent.id` the header id or empty, `tenant_tier` unset.
+pub fn render_rows(tenant: &str, documents: &[Document]) -> Result<(Vec<u8>, ClaimCounts), serde_json::Error> {
+    documents
+        .iter()
+        .try_fold((Vec::new(), ClaimCounts::default()), |(mut body, total), document| {
+            let mut row = flatten_event(&document.payload)?;
+            let claimed = strip_claims(&mut row);
+            row.insert(TENANT_COLUMN.to_owned(), Value::String(tenant.to_owned()));
+            row.insert(
+                AGENT_ID_COLUMN.to_owned(),
+                Value::String(document.agent_id.as_deref().unwrap_or("").to_owned()),
+            );
+            body.extend_from_slice(Value::Object(row).to_string().as_bytes());
+            body.push(b'\n');
+            Ok((body, add_counts(total, claimed)))
+        })
 }
 
 
@@ -162,6 +238,12 @@ pub fn insert_rows(agent: &Agent, settings: &IngestSettings, password: &str, bod
 }
 
 
+/// One warn per insert, counts only, never a key or a value.
+pub fn log_claims(counts: ClaimCounts) {
+    warn!(?counts, "payload claims on authoritative or case-variant columns dropped");
+}
+
+
 /// The sink for the batcher: one settings snapshot, one password read and one CA read per call, so a live swap applies from the next batch.
 pub fn clickhouse_sink(settings: Arc<ReloadEngine<IngestSettings>>) -> Box<SinkFn> {
     Box::new(move |tenant, documents| {
@@ -172,8 +254,8 @@ pub fn clickhouse_sink(settings: Arc<ReloadEngine<IngestSettings>>) -> Box<SinkF
             warn!(?class, "an event could not be rendered as a row");
             InsertError::Class(InsertClass::ParseError)
         })?;
-        if ignored > 0 {
-            warn!(ignored, "payload agent ids ignored, the gateway header's id is stored");
+        if ignored != ClaimCounts::default() {
+            log_claims(ignored);
         }
         let agent = agent_for(&snapshot)?;
         let token = insert_token(tenant, documents);

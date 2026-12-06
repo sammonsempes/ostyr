@@ -379,7 +379,10 @@ fn no_log_record_carries_the_server_body_or_the_row() -> Result<(), Box<dyn Erro
     assert!(log::STATIC_MAX_LEVEL <= log::LevelFilter::Debug);
     let logged = String::from_utf8(capture.0.lock().map_err(|_| "poisoned")?.clone())?;
     assert!(logged.contains("could not be rendered"), "{logged}");
-    assert!(logged.contains("payload agent ids ignored") && !logged.contains("victim"), "{logged}");
+    assert!(
+        logged.contains("payload claims on authoritative or case-variant columns dropped") && !logged.contains("victim"),
+        "{logged}"
+    );
     assert!(!logged.contains("hunter2"));
     assert!(!logged.contains("s3cret"));
     assert!(!logged.contains(TRACE_PASSWORD));
