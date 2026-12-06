@@ -313,17 +313,18 @@ check_published_migrations() {
 if ! check_published_migrations; then exit 1; fi
 
 docs_only() {
-  local staged path
-  staged=$(changed --name-only --diff-filter=ACMRD)
-  [ -n "$staged" ] || return 1
-  while IFS= read -r path; do
+  local path
+  local -a staged
+  mapfile -d '' staged < <(changed --name-only -z --no-renames)
+  [ "${#staged[@]}" -gt 0 ] || return 1
+  for path in "${staged[@]}"; do
     case "$path" in
       backlog/* | .cache/* | NOTES.md | */NOTES.md) ;;
       crates/* | tools/* | lab/* | docs/* | android/*) return 1 ;;
       *.md) ;;
       *) return 1 ;;
     esac
-  done <<<"$staged"
+  done
 }
 
 if docs_only; then
@@ -551,6 +552,16 @@ android_stage() {
   fi
 }
 
+android_unreferenced() {
+  local status=0
+  if [ -n "$GATE_BASE_SHA" ]; then
+    git grep -q -F android/ HEAD -- crates tools lab || status=$?
+  else
+    git grep --cached -q -F android/ -- crates tools lab || status=$?
+  fi
+  [ "$status" = 1 ]
+}
+
 android_only_commit() {
   local path
   local -a staged
@@ -563,7 +574,7 @@ android_only_commit() {
       *) return 1 ;;
     esac
   done
-  ! git grep -q -F android/ -- crates tools lab
+  android_unreferenced
 }
 
 if [ "$ANDROID_GATE" != android/dpc/gate.sh ]; then

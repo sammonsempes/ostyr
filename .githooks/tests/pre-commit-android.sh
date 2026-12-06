@@ -139,4 +139,53 @@ run_commit "hanging gate" ANDROID_GATE="$SCRATCH/bin/gate-sleep" ANDROID_GATE_TI
 expect "hanging gate: exit 1" '[ "$RC" = 1 ]'
 expect "hanging gate: timed out" 'said "android gate timed out after 2 s"'
 expect "hanging gate: override printed" 'said "override ANDROID_GATE_TIMEOUT_SECONDS=2"'
+mkdir -p crates/b
+echo 'see android/dpc here' >crates/b/mention.txt
+git add -A
+git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@example.com commit -q -m mention2
+rm crates/b/mention.txt
+echo line >android/dpc/app/src/main/kotlin/E.kt
+git add android/dpc/app/src/main/kotlin/E.kt
+run_commit "unstaged deletion of a reader"
+expect "unstaged deletion: not android-only" '! said "android-only commit"'
+expect "unstaged deletion: cargo ran" cargo_ran
+git checkout -q -- crates/b/mention.txt
+git rm -q -f crates/b/mention.txt
+git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@example.com commit -q -m unmention2
+
+mkdir -p "$SCRATCH/fakebin"
+cat >"$SCRATCH/fakebin/git" <<'S'
+#!/usr/bin/env bash
+if [[ " $* " == *" grep "* ]]; then exit 2; fi
+exec /usr/bin/git "$@"
+S
+chmod +x "$SCRATCH/fakebin/git"
+stage android/dpc/app/src/main/kotlin/F.kt
+: >"$STUB_LOG"
+RC=0
+env PATH="$SCRATCH/fakebin:$PATH" .githooks/pre-commit >"$SCRATCH/out" 2>&1 || RC=$?
+expect "search failure: not android-only" '! said "android-only commit"'
+expect "search failure: cargo ran" cargo_ran
+
+mkdir -p crates/b
+echo 'see android/dpc here' >crates/b/mention.txt
+git add -A
+git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@example.com commit -q -m mention3
+stage android/dpc/app/src/main/kotlin/G.kt
+git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@example.com commit -q -m android3
+: >"$STUB_LOG"
+RC=0
+env GATE_SCOPE=diff:HEAD~1 .githooks/pre-commit >"$SCRATCH/out" 2>&1 || RC=$?
+expect "diff scope: reader at HEAD, not android-only" '! said "android-only commit"'
+expect "diff scope: exit 0" "[ $RC = 0 ]"
+git rm -q -f crates/b/mention.txt
+git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@example.com commit -q -m unmention3
+stage android/dpc/app/src/main/kotlin/H.kt
+git -c core.hooksPath=/dev/null -c user.name=t -c user.email=t@example.com commit -q -m android4
+: >"$STUB_LOG"
+RC=0
+env GATE_SCOPE=diff:HEAD~1 .githooks/pre-commit >"$SCRATCH/out" 2>&1 || RC=$?
+expect "diff scope: no reader, android-only" 'said "android-only commit"'
+expect "diff scope: android-only no cargo" '! cargo_ran'
+expect "diff scope: android-only exit 0" "[ $RC = 0 ]"
 exit "$FAILS"
