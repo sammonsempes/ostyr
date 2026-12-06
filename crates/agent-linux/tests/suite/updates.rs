@@ -804,8 +804,11 @@ async fn the_environment_is_cleared_to_exactly_two_variables() -> TestResult {
         max_output: INHERITED_CAP,
         ..spec
     };
-    let inherited_output = run_spec_with(inherited, refused_kill).await?;
-    assert!(String::from_utf8(inherited_output)?.lines().count() > STRING_ROUNDS);
+    let default_output = run_spec_with(inherited, refused_kill).await?;
+    let mut default_variables: Vec<String> = String::from_utf8(default_output)?.lines().map(str::to_owned).collect();
+    default_variables.sort();
+    assert_eq!(default_variables, variables);
+    assert!(std::env::vars().count() > variables.len());
     Ok(())
 }
 

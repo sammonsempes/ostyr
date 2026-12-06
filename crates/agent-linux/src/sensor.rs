@@ -3,6 +3,7 @@ use crate::exec_events::now_text;
 use crate::model::{CommandSpec, SensorSettings};
 use crate::spool::append_locked;
 use crate::types::{KillFn, RunFn, RunFuture, SharedSensor, SpoolLock, UpdateFuture};
+use crate::updates::child_environment;
 use agent_channel::types::{ClockFn, PauseFn};
 use core_audit::ecs::ECS_VERSION;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
@@ -305,7 +306,7 @@ pub async fn run_bounded_with(program: PathBuf, arguments: Vec<String>, kill: Ki
 }
 
 
-/// The generalised runner: own process group, stdin and stderr null, standard output read at most `max_output` bytes, success only on an accepted exit code, the environment cleared when the spec sets one.
+/// The generalised runner: own process group, stdin and stderr null, standard output read at most `max_output` bytes, success only on an accepted exit code, the environment always cleared: the spec's own, or `child_environment` when it sets none.
 pub async fn run_spec_with(spec: CommandSpec, kill: KillFn) -> Result<Vec<u8>, SensorError> {
     let mut command = Command::new(spec.program);
     command
@@ -315,9 +316,7 @@ pub async fn run_spec_with(spec: CommandSpec, kill: KillFn) -> Result<Vec<u8>, S
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .process_group(0);
-    spec.environment.into_iter().for_each(|variables| {
-        command.env_clear().envs(variables);
-    });
+    command.env_clear().envs(spec.environment.unwrap_or_else(child_environment));
     let mut child = command.spawn()?;
     let mut guard = GroupKill {
         group: child.id().and_then(|id| Pid::from_raw(id as i32)),

@@ -2,15 +2,15 @@ use crate::error::SourceError;
 use crate::fim::load_with_plan;
 use crate::hostmetrics::MAX_MOUNTS;
 use crate::model::{
-    LinuxFile, MetricsSettings, OsquerySettings, SensorSettings, SourceSettings, UpdateSettings, MAX_DNS_RESOLVERS, MAX_ENDPOINTS,
+    LinuxFile, MetricsSettings, OsquerySettings, PackagesSettings, SensorSettings, SourceSettings, UpdateSettings, MAX_DNS_RESOLVERS, MAX_ENDPOINTS,
     MAX_LINES_PER_POLL_CEILING, MAX_LINE_BYTES_CEILING, MAX_METRICS_INTERVAL_SECONDS, MAX_OSQUERY_DEADLINE_SECONDS, MAX_OSQUERY_MEMORY_BYTES,
-    MAX_OSQUERY_TEMP_BYTES, MAX_OSQUERY_TEMP_TOTAL_BYTES, MAX_POLL_MILLIS, MAX_RESTARTS_PER_HOUR_CEILING, MAX_SENSOR_INTERVAL_SECONDS,
-    MAX_SENSOR_WINDOW_SECONDS, MAX_SPOOL_BYTES_CEILING, MAX_UPDATE_DEADLINE_SECONDS, MAX_UPDATE_INTERVAL_SECONDS, MIN_METRICS_INTERVAL_SECONDS,
-    MIN_OSQUERY_MEMORY_BYTES, MIN_OSQUERY_TEMP_BYTES, MIN_OSQUERY_TEMP_TOTAL_BYTES, MIN_UPDATE_INTERVAL_SECONDS, SETTINGS_SECTION,
-    TEMP_TOTAL_MEMORY_DIVISOR,
+    MAX_OSQUERY_TEMP_BYTES, MAX_OSQUERY_TEMP_TOTAL_BYTES, MAX_PACKAGES_DEADLINE_SECONDS, MAX_PACKAGES_INTERVAL_SECONDS, MAX_POLL_MILLIS,
+    MAX_RESTARTS_PER_HOUR_CEILING, MAX_SENSOR_INTERVAL_SECONDS, MAX_SENSOR_WINDOW_SECONDS, MAX_SPOOL_BYTES_CEILING, MAX_UPDATE_DEADLINE_SECONDS,
+    MAX_UPDATE_INTERVAL_SECONDS, MIN_METRICS_INTERVAL_SECONDS, MIN_OSQUERY_MEMORY_BYTES, MIN_OSQUERY_TEMP_BYTES, MIN_OSQUERY_TEMP_TOTAL_BYTES,
+    MIN_PACKAGES_DEADLINE_SECONDS, MIN_PACKAGES_INTERVAL_SECONDS, MIN_UPDATE_INTERVAL_SECONDS, SETTINGS_SECTION, TEMP_TOTAL_MEMORY_DIVISOR,
 };
 use crate::trusted::read_trusted_capped;
-use crate::types::{SettingsEngine, SharedExecProbe, SharedMetrics, SharedOsquery, SharedSensor, SharedSource, SharedUpdates};
+use crate::types::{SettingsEngine, SharedExecProbe, SharedMetrics, SharedOsquery, SharedPackages, SharedSensor, SharedSource, SharedUpdates};
 use agent_channel::relay::ipv4_embedding;
 use arc_swap::ArcSwap;
 use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, Subscriber};
@@ -72,6 +72,24 @@ pub fn invalid_update_settings(settings: &UpdateSettings) -> Vec<&'static str> {
         (
             "updates.deadline_seconds",
             settings.deadline_seconds == 0 || settings.deadline_seconds > MAX_UPDATE_DEADLINE_SECONDS,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, invalid)| invalid.then_some(name))
+    .collect()
+}
+
+
+/// Names of the package settings out of range: an interval or a deadline outside its range.
+pub fn invalid_packages_settings(settings: &PackagesSettings) -> Vec<&'static str> {
+    [
+        (
+            "packages.interval_seconds",
+            !(MIN_PACKAGES_INTERVAL_SECONDS..=MAX_PACKAGES_INTERVAL_SECONDS).contains(&settings.interval_seconds),
+        ),
+        (
+            "packages.deadline_seconds",
+            !(MIN_PACKAGES_DEADLINE_SECONDS..=MAX_PACKAGES_DEADLINE_SECONDS).contains(&settings.deadline_seconds),
         ),
     ]
     .into_iter()
@@ -175,6 +193,7 @@ pub fn validate_file(file: &LinuxFile) -> Result<(), SourceError> {
         .into_iter()
         .chain(invalid_isolation_settings(file))
         .chain(invalid_update_settings(&file.updates))
+        .chain(invalid_packages_settings(&file.packages))
         .chain(invalid_osquery_settings(&file.osquery))
         .chain(invalid_metrics_settings(&file.metrics))
         .collect();
@@ -202,6 +221,8 @@ pub fn settings_state(file: &LinuxFile) -> ConfigState {
         ("sensor_max_restarts_per_hour", file.sensor.max_restarts_per_hour),
         ("updates_interval_seconds", file.updates.interval_seconds),
         ("updates_deadline_seconds", file.updates.deadline_seconds),
+        ("packages_interval_seconds", file.packages.interval_seconds),
+        ("packages_deadline_seconds", file.packages.deadline_seconds),
         ("metrics_interval_seconds", file.metrics.interval_seconds),
         ("osquery_deadline_seconds", file.osquery.deadline_seconds),
         ("osquery_max_memory_bytes", file.osquery.max_memory_bytes),
@@ -210,6 +231,7 @@ pub fn settings_state(file: &LinuxFile) -> ConfigState {
     ])
     .map(|(name, value)| (format!("{SETTINGS_SECTION}.{name}"), value.to_string()))
     .chain([(format!("{SETTINGS_SECTION}.updates_manager"), format!("{:?}", file.updates.manager))])
+    .chain([(format!("{SETTINGS_SECTION}.packages_enabled"), file.packages.enabled.to_string())])
     .chain([(format!("{SETTINGS_SECTION}.exec_probe_enabled"), file.exec_probe.enabled.to_string())])
     .chain([(format!("{SETTINGS_SECTION}.metrics_mounts"), format!("{:?}", file.metrics.mounts))])
     .chain(fim_state(file))
@@ -246,6 +268,7 @@ pub fn settings_subscriber(
     osquery: SharedOsquery,
     metrics: SharedMetrics,
     exec_probe: SharedExecProbe,
+    packages: SharedPackages,
 ) -> Subscriber<LinuxFile> {
     Subscriber {
         section: SETTINGS_SECTION.to_owned(),
@@ -257,6 +280,7 @@ pub fn settings_subscriber(
             osquery.store(Arc::new(applied.osquery.clone()));
             metrics.store(Arc::new(applied.metrics.clone()));
             exec_probe.store(Arc::new(applied.exec_probe));
+            packages.store(Arc::new(applied.packages.clone()));
         }),
     }
 }
@@ -273,6 +297,7 @@ pub fn open_settings_engine(path: PathBuf, audit: Box<SharedAuditFn>, context: R
     let osquery: SharedOsquery = Arc::new(ArcSwap::from_pointee(first.osquery.clone()));
     let metrics: SharedMetrics = Arc::new(ArcSwap::from_pointee(first.metrics.clone()));
     let exec_probe: SharedExecProbe = Arc::new(ArcSwap::from_pointee(first.exec_probe));
+    let packages: SharedPackages = Arc::new(ArcSwap::from_pointee(first.packages.clone()));
     let subscribed = ReloadEngine {
         subscribers: vec![settings_subscriber(
             Arc::clone(&shared),
@@ -281,8 +306,9 @@ pub fn open_settings_engine(path: PathBuf, audit: Box<SharedAuditFn>, context: R
             Arc::clone(&osquery),
             Arc::clone(&metrics),
             Arc::clone(&exec_probe),
+            Arc::clone(&packages),
         )],
         ..engine
     };
-    Ok((subscribed, shared, sensor, updates, osquery, metrics, exec_probe))
+    Ok((subscribed, shared, sensor, updates, osquery, metrics, exec_probe, packages))
 }

@@ -11,12 +11,16 @@ use agent_linux::model::{
     MIN_OSQUERY_MEMORY_BYTES, MIN_OSQUERY_TEMP_BYTES, MIN_OSQUERY_TEMP_TOTAL_BYTES,
 };
 use agent_linux::model::{
+    PackagesSettings, DEFAULT_PACKAGES_DEADLINE_SECONDS, DEFAULT_PACKAGES_INTERVAL_SECONDS, MAX_PACKAGES_DEADLINE_SECONDS,
+    MAX_PACKAGES_INTERVAL_SECONDS, MIN_PACKAGES_DEADLINE_SECONDS, MIN_PACKAGES_INTERVAL_SECONDS,
+};
+use agent_linux::model::{
     SensorSettings, SourceSettings, DEFAULT_POLL_MILLIS, MAX_LINES_PER_POLL_CEILING, MAX_LINE_BYTES_CEILING, MAX_POLL_MILLIS,
     MAX_RESTARTS_PER_HOUR_CEILING, MAX_SENSOR_INTERVAL_SECONDS, MAX_SENSOR_WINDOW_SECONDS, MAX_SPOOL_BYTES_CEILING,
 };
 use agent_linux::settings::{
-    invalid_osquery_settings, invalid_sensor_settings, invalid_settings, invalid_update_settings, open_settings_engine, settings_loader,
-    settings_state, validate_settings,
+    invalid_osquery_settings, invalid_packages_settings, invalid_sensor_settings, invalid_settings, invalid_update_settings, open_settings_engine,
+    settings_loader, settings_state, validate_settings,
 };
 use core_audit::log::open_file_log;
 use core_config::load::load_file;
@@ -28,6 +32,9 @@ use tempfile::tempdir;
 
 
 const RELOADED_DEADLINE: u64 = 9;
+
+
+const BOTH_INVALID: usize = 2;
 
 
 const RELOADED_METRICS_INTERVAL: u64 = 20;
@@ -65,7 +72,8 @@ fn a_reload_applies_to_the_shared_settings_and_an_invalid_one_is_refused() -> Te
     write_settings(&path, "")?;
     let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
     let context = reload_context(&path, "agent_linux", "tenant", "reload");
-    let (engine, shared, _sensor, _updates, _osquery, _metrics, _exec_probe) = open_settings_engine(path.clone(), shared_log_audit(&log), context)?;
+    let (engine, shared, _sensor, _updates, _osquery, _metrics, _exec_probe, _packages) =
+        open_settings_engine(path.clone(), shared_log_audit(&log), context)?;
     assert_eq!(shared.load().poll_millis, DEFAULT_POLL_MILLIS);
     write_settings(&path, &format!("settings:\n  poll_millis: {RELOADED_MILLIS}\n"))?;
     assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
@@ -199,7 +207,7 @@ fn sensor_bounds_are_refused_at_zero_and_over_their_ceiling_and_a_reload_applies
     ));
     write_settings(&path, "")?;
     let context_again = reload_context(&path, "agent_linux", "tenant", "reload");
-    let (engine, _shared, sensor, _updates, _osquery, _metrics, _exec_probe) =
+    let (engine, _shared, sensor, _updates, _osquery, _metrics, _exec_probe, _packages) =
         open_settings_engine(path.clone(), shared_log_audit(&log), context_again)?;
     write_settings(&path, "sensor:\n  window_seconds: 7\n")?;
     assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
@@ -218,7 +226,8 @@ fn update_settings_are_validated_and_live_reloaded() -> TestResult {
     write_settings(&path, "")?;
     let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
     let context = reload_context(&path, "agent_linux", "tenant", "reload");
-    let (engine, _shared, _sensor, updates, _osquery, _metrics, _exec_probe) = open_settings_engine(path.clone(), shared_log_audit(&log), context)?;
+    let (engine, _shared, _sensor, updates, _osquery, _metrics, _exec_probe, _packages) =
+        open_settings_engine(path.clone(), shared_log_audit(&log), context)?;
     assert_eq!(updates.load().manager, Manager::None);
     assert_eq!(updates.load().interval_seconds, DEFAULT_UPDATE_INTERVAL_SECONDS);
     write_settings(&path, "updates:\n  manager: dnf\n  interval_seconds: 300\n  deadline_seconds: 9\n")?;
@@ -263,7 +272,8 @@ fn metric_settings_are_validated_and_live_reloaded() -> TestResult {
     write_settings(&path, "")?;
     let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
     let context = reload_context(&path, "agent_linux", "tenant", "reload");
-    let (engine, _shared, _sensor, _updates, _osquery, metrics, _exec_probe) = open_settings_engine(path.clone(), shared_log_audit(&log), context)?;
+    let (engine, _shared, _sensor, _updates, _osquery, metrics, _exec_probe, _packages) =
+        open_settings_engine(path.clone(), shared_log_audit(&log), context)?;
     assert_eq!(metrics.load().interval_seconds, DEFAULT_METRICS_INTERVAL_SECONDS);
     assert_eq!(metrics.load().mounts, vec![PathBuf::from("/")]);
     write_settings(&path, "metrics:\n  interval_seconds: 20\n  mounts: [/, /var]\n")?;
@@ -290,7 +300,8 @@ fn osquery_settings_are_validated_and_live_reloaded() -> TestResult {
     write_settings(&path, "")?;
     let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
     let context = reload_context(&path, "agent_linux", "tenant", "reload");
-    let (engine, _shared, _sensor, _updates, osquery, _metrics, _exec_probe) = open_settings_engine(path.clone(), shared_log_audit(&log), context)?;
+    let (engine, _shared, _sensor, _updates, osquery, _metrics, _exec_probe, _packages) =
+        open_settings_engine(path.clone(), shared_log_audit(&log), context)?;
     assert_eq!(osquery.load().as_ref(), &OsquerySettings::default());
     write_settings(&path, "osquery:\n  deadline_seconds: 9\n")?;
     assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
@@ -378,5 +389,59 @@ fn osquery_settings_are_validated_and_live_reloaded() -> TestResult {
     };
     assert!(invalid_osquery_settings(&quarter_exactly).is_empty());
     assert!(invalid_osquery_settings(&OsquerySettings::default()).is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn package_settings_are_validated_and_live_reloaded() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("agent-linux.yaml");
+    write_settings(&path, "")?;
+    let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
+    let context = reload_context(&path, "agent_linux", "tenant", "reload");
+    let (engine, _shared, _sensor, _updates, _osquery, _metrics, _exec_probe, packages) =
+        open_settings_engine(path.clone(), shared_log_audit(&log), context)?;
+    assert!(!packages.load().enabled);
+    assert_eq!(packages.load().interval_seconds, DEFAULT_PACKAGES_INTERVAL_SECONDS);
+    assert_eq!(packages.load().deadline_seconds, DEFAULT_PACKAGES_DEADLINE_SECONDS);
+    write_settings(&path, "packages:\n  enabled: true\n")?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    assert!(packages.load().enabled);
+    for hostile in [
+        "packages:\n  enabled: true\n  program: /bin/evil\n",
+        "packages:\n  interval_seconds: 3599\n",
+        "packages:\n  interval_seconds: 604801\n",
+        "packages:\n  deadline_seconds: 9\n",
+        "packages:\n  deadline_seconds: 601\n",
+    ] {
+        write_settings(&path, hostile)?;
+        assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }));
+        assert!(packages.load().enabled);
+    }
+    write_settings(&path, "packages:\n  enabled: false\n")?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    assert!(!packages.load().enabled);
+    let state = settings_state(&load_file::<agent_linux::model::LinuxFile>(&path)?);
+    assert!(state
+        .iter()
+        .any(|(name, value)| name == "agent_linux.packages_enabled" && value == "false"));
+    assert!(state.iter().any(|(name, _)| name == "agent_linux.packages_interval_seconds"));
+    assert!(state.iter().any(|(name, _)| name == "agent_linux.packages_deadline_seconds"));
+    assert!(invalid_packages_settings(&PackagesSettings::default()).is_empty());
+    let edges = [
+        (MIN_PACKAGES_INTERVAL_SECONDS, MIN_PACKAGES_DEADLINE_SECONDS, 0),
+        (MAX_PACKAGES_INTERVAL_SECONDS, MAX_PACKAGES_DEADLINE_SECONDS, 0),
+        (MIN_PACKAGES_INTERVAL_SECONDS - 1, MAX_PACKAGES_DEADLINE_SECONDS + 1, BOTH_INVALID),
+        (MAX_PACKAGES_INTERVAL_SECONDS + 1, MIN_PACKAGES_DEADLINE_SECONDS - 1, BOTH_INVALID),
+    ];
+    for (interval_seconds, deadline_seconds, bad) in edges {
+        let settings = PackagesSettings {
+            enabled: true,
+            interval_seconds,
+            deadline_seconds,
+        };
+        assert_eq!(invalid_packages_settings(&settings).len(), bad);
+    }
     Ok(())
 }
