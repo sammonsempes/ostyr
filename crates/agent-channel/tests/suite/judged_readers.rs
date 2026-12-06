@@ -121,6 +121,7 @@ async fn refused_run(readers: &FileReaders) -> Result<(AppError, AgentFile), Box
         &|_delay| Box::pin(std::future::ready(())),
         &Executors::default(),
         &HoldDown::default(),
+        &std::sync::Arc::default(),
         readers,
     )
     .await
@@ -197,6 +198,7 @@ async fn the_production_run_reads_the_keys_file_through_the_platform_readers() -
         &|_delay| Box::pin(std::future::ready(())),
         &Executors::default(),
         &HoldDown::default(),
+        &std::sync::Arc::default(),
     )
     .await
     .err();

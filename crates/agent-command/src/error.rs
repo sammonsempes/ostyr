@@ -99,6 +99,8 @@ pub enum CommandError {
     Expired,
     #[error("command is issued in the future beyond the clock skew")]
     IssuedInFuture,
+    #[error("command issued before the sequence state was recreated")]
+    IssuedBeforeStateReset,
     #[error("invalid action: {0}")]
     InvalidAction(#[from] ActionError),
     #[error("sensitive action signed by a routine key")]

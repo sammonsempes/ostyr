@@ -512,7 +512,15 @@ fn each_agent_keeps_its_own_sequence_and_every_envelope_verifies() -> TestResult
     )?;
     assert_eq!(signed.len(), count);
     signed.iter().try_for_each(|item| {
-        let verifier = open_verifier_with(&item.device, "acme", engine.clone(), Sequences::default(), Box::new(|_sequences| Ok(())));
+        let verifier = open_verifier_with(
+            &item.device,
+            "acme",
+            engine.clone(),
+            (Sequences::default(), false),
+            &Arc::default(),
+            0,
+            Box::new(|_sequences| Ok(())),
+        );
         verify_command(&verifier, &item.envelope, NOW).map(|command| assert_eq!(command.sequence, FIRST_SEQUENCE))
     })?;
     Ok(())

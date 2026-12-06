@@ -40,7 +40,7 @@ fn verify(keys_file: &str, state_file: &str, audit_file: &str, agent_id: &str, t
         context,
     )?);
     let _watcher = watch_files(Arc::clone(&engine), &[PathBuf::from(keys_file)], DEBOUNCE)?;
-    let verifier = open_verifier(agent_id, tenant, engine, Path::new(state_file))?;
+    let verifier = open_verifier(agent_id, tenant, engine, Path::new(state_file), &Arc::default(), now_seconds())?;
     verify_session(&verifier, stdin().lock(), &mut stdout(), now_seconds)?;
     Ok(())
 }
