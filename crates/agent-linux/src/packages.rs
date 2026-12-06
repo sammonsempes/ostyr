@@ -21,8 +21,7 @@ pub const PACKAGES_DPKG_QUERY_PATH: &str = "/usr/bin/dpkg-query";
 pub const PACKAGES_LIST_ARGUMENT: &str = "-W";
 
 
-pub const PACKAGES_SHOWFORMAT: &str =
-    r"--showformat=${Package}\t${Architecture}\t${Version}\t${db:Status-Abbrev}\t${source:Package}\t${source:Version}\n";
+pub const PACKAGES_SHOWFORMAT: &str = r"--showformat=${Package}\t${Architecture}\t${Version}\t${db:Status-Abbrev}\t${Source}\n";
 
 
 pub const PACKAGES_COUNTER_SUFFIX: &str = ".packages-run";
@@ -51,7 +50,7 @@ pub const PACKAGES_SPOOL_DIVISOR: u64 = 4;
 pub const PACKAGES_DISABLED_RECHECK_SECONDS: u64 = 60;
 
 
-pub const PACKAGE_FIELDS: usize = 6;
+pub const PACKAGE_FIELDS: usize = 5;
 
 
 pub const STATUS_STATE_INDEX: usize = 1;
@@ -70,7 +69,8 @@ pub fn package_skip_name(reason: PackageSkip) -> &'static str {
         PackageSkip::Malformed => "malformed",
         PackageSkip::BadName => "bad_name",
         PackageSkip::UnparsableVersion => "unparsable_version",
-        PackageSkip::NoSource => "no_source",
+        PackageSkip::BadSource => "bad_source",
+        PackageSkip::MultiLine => "multi_line",
         PackageSkip::NotInstalled => "not_installed",
         PackageSkip::ConfigFiles => "config_files",
         PackageSkip::UnknownStatus => "unknown_status",
@@ -99,56 +99,93 @@ pub fn check_status(status: &str) -> Result<(), PackageSkip> {
 }
 
 
+/// The source of a package: empty means the package itself, `NAME` or `NAME (VERSION)` in one exact form, anything else is refused.
+pub fn source_of(raw: &str, name: &str, version: &str) -> Result<(String, String), PackageSkip> {
+    if raw.is_empty() {
+        Ok((name.to_owned(), version.to_owned()))
+    } else if is_dpkg_name(raw) {
+        Ok((raw.to_owned(), version.to_owned()))
+    } else {
+        raw.split_once(' ')
+            .filter(|(source_name, _)| is_dpkg_name(source_name))
+            .and_then(|(source_name, rest)| {
+                rest.strip_prefix('(')
+                    .and_then(|inner| inner.strip_suffix(')'))
+                    .filter(|source_version| is_package_version(source_version))
+                    .map(|source_version| (source_name.to_owned(), source_version.to_owned()))
+            })
+            .ok_or(PackageSkip::BadSource)
+    }
+}
+
+
 /// One decoded line: the fields in the order of `PACKAGES_SHOWFORMAT`.
 pub fn package_of(fields: &[&str; PACKAGE_FIELDS]) -> Result<Package, PackageSkip> {
-    let [name, architecture, version, status, source_name, source_version] = *fields;
+    let [name, architecture, version, status, source] = *fields;
     check_status(status)?;
-    if source_name.is_empty() || source_version.is_empty() {
-        Err(PackageSkip::NoSource)
-    } else if !is_dpkg_name(name) || !is_dpkg_name(source_name) || !is_dpkg_architecture(architecture) {
+    if !is_dpkg_name(name) || !is_dpkg_architecture(architecture) {
         Err(PackageSkip::BadName)
-    } else if !is_package_version(version) || !is_package_version(source_version) {
+    } else if !is_package_version(version) {
         Err(PackageSkip::UnparsableVersion)
     } else {
+        let (source_name, source_version) = source_of(source, name, version)?;
         Ok(Package {
             name: name.to_owned(),
             architecture: architecture.to_owned(),
             version: version.to_owned(),
-            source_name: source_name.to_owned(),
-            source_version: source_version.to_owned(),
+            source_name,
+            source_version,
         })
     }
 }
 
 
-/// One line without its newline: the byte cap is checked before any decode.
+/// One line without its newline: the byte cap is checked before any decode, the last field keeps any further tab.
 pub fn parse_line(line: &[u8]) -> Result<Package, PackageSkip> {
     if line.len() > MAX_PACKAGE_LINE_BYTES {
         Err(PackageSkip::LineTooLong)
     } else {
         let text = std::str::from_utf8(line).map_err(|_| PackageSkip::Malformed)?;
-        let fields: Vec<&str> = text.split('\t').collect();
+        let fields: Vec<&str> = text.splitn(PACKAGE_FIELDS, '\t').collect();
         match <&[&str; PACKAGE_FIELDS]>::try_from(fields.as_slice()) {
-            Ok(six) => package_of(six),
+            Ok(five) => package_of(five),
             Err(_) => Err(PackageSkip::Malformed),
         }
     }
 }
 
 
-/// The packages of the listing, at most `max_events` kept while parsing; a refused line is only counted, its text goes nowhere.
+/// A line that starts with a space or a tab continues the previous record (a multi-line field).
+pub fn is_continuation(line: &[u8]) -> bool {
+    matches!(line.first(), Some(b' ' | b'\t'))
+}
+
+
+/// Counts one finished record: kept up to `max_events`, else truncated or skipped under its reason.
+pub fn settle(mut list: PackageList, record: Option<Result<Package, PackageSkip>>, max_events: usize) -> PackageList {
+    match record {
+        Some(Ok(package)) if list.packages.len() < max_events => list.packages.push(package),
+        Some(Ok(_)) => list.truncated += 1,
+        Some(Err(reason)) => *list.skipped.entry(reason).or_insert(0) += 1,
+        None => {}
+    }
+    list
+}
+
+
+/// The packages of the listing, at most `max_events` kept while parsing; a refused record is only counted, its text goes nowhere; a record settles once the next line is no continuation.
 pub fn parse_packages(output: &[u8], max_events: usize) -> PackageList {
-    output
+    let (list, last) = output
         .split_inclusive(|byte| *byte == b'\n')
-        .fold(PackageList::default(), |mut list, segment| {
+        .fold((PackageList::default(), None), |(list, pending), segment| {
             let line = segment.strip_suffix(b"\n").unwrap_or(segment);
-            match parse_line(line) {
-                Ok(package) if list.packages.len() < max_events => list.packages.push(package),
-                Ok(_) => list.truncated += 1,
-                Err(reason) => *list.skipped.entry(reason).or_insert(0) += 1,
+            if is_continuation(line) {
+                (list, Some(Err(PackageSkip::MultiLine)))
+            } else {
+                (settle(list, pending, max_events), Some(parse_line(line)))
             }
-            list
-        })
+        });
+    settle(list, last, max_events)
 }
 
 
