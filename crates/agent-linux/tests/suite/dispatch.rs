@@ -1040,7 +1040,9 @@ async fn the_worker_settles_a_quarantine_and_audits_the_fixed_word() -> TestResu
     assert_eq!(
         rows,
         vec![
+            ("command.quarantine.started".to_owned(), "-".to_owned(), "-".to_owned()),
             ("command.quarantine".to_owned(), "quarantined".to_owned(), "-".to_owned()),
+            ("command.quarantine.started".to_owned(), "-".to_owned(), "-".to_owned()),
             ("command.quarantine".to_owned(), "failed".to_owned(), "no_such_file".to_owned())
         ]
     );

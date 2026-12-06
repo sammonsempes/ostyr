@@ -1,7 +1,7 @@
 use crate::model::StateDir;
 use crate::quarantine::{
-    command_entry, discard, discard_leaf, fault, identity_of, open_vault, pin, protected_directories, split_path, walk, Fault, QuarantineEnv, Step,
-    WORD_DIGEST, WORD_INVALID, WORD_NO_SUCH_FILE,
+    command_entry, discard, discard_leaf, fault, identity_of, open_vault, pin, protected_directories, run_on_order_thread, split_path, walk, Fault,
+    QuarantineEnv, Step, WORD_DIGEST, WORD_INVALID, WORD_NO_SUCH_FILE,
 };
 use crate::types::FileId;
 use agent_command::action::{validate_quarantine, validate_restore};
@@ -34,6 +34,9 @@ pub const META_FIELDS: usize = 9;
 
 
 pub const RESTORE_ACTION: &str = "command.restore_quarantine";
+
+
+pub const RESTORE_STARTED_ACTION: &str = "command.restore_quarantine.started";
 
 
 pub const WORD_RESTORED: &str = "restored";
@@ -409,14 +412,14 @@ pub fn restore(env: &QuarantineEnv, state: &StateDir, target: &RestoreTarget) ->
 }
 
 
-/// Runs the order on the blocking pool with its own copies, so the worker never blocks the channel.
+/// Runs the order on its own thread with its own copies, so the worker never blocks the channel.
 pub async fn run_restore(env: &QuarantineEnv, state: &StateDir, target: &RestoreTarget) -> Result<Restored, Fault> {
     let owned_env = env.clone();
     let owned_state = StateDir {
         handle: state.handle.try_clone()?,
     };
     let owned_target = target.clone();
-    tokio::task::spawn_blocking(move || restore(&owned_env, &owned_state, &owned_target)).await?
+    run_on_order_thread(env.order_spawn, move || restore(&owned_env, &owned_state, &owned_target)).await?
 }
 
 
@@ -438,8 +441,39 @@ pub fn restore_record(tenant: &str, sequence: u64, entry: u64, result: &Result<R
 }
 
 
+/// The write-ahead record: the intent only, written and synced before the first change; no outcome record for its sequence means the file state is unknown.
+pub fn restore_started_record(tenant: &str, sequence: u64, entry: u64) -> NewEntry {
+    command_entry(
+        tenant,
+        sequence,
+        RESTORE_STARTED_ACTION,
+        Outcome::Success,
+        Some(entry.to_string()),
+        Vec::new(),
+    )
+}
+
+
 /// Runs a restore and audits it.
 pub async fn settle_restore(
+    env: &QuarantineEnv,
+    state: &StateDir,
+    tenant: &str,
+    audit: &core_config::types::SharedAuditFn,
+    sequence: u64,
+    target: RestoreTarget,
+) {
+    let intent = audit(restore_started_record(tenant, sequence, target.entry));
+    if let Err(error) = intent {
+        tracing::error!(sequence, %error, "restore intent not recorded, order not run");
+    } else {
+        run_settled_restore(env, state, tenant, audit, sequence, target).await;
+    }
+}
+
+
+/// Runs the order once its intent is recorded, and audits the outcome.
+pub async fn run_settled_restore(
     env: &QuarantineEnv,
     state: &StateDir,
     tenant: &str,
