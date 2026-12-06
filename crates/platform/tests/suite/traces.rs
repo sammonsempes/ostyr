@@ -620,16 +620,16 @@ fn the_module_needs_its_three_files_and_tls() -> TestResult {
 #[test]
 fn the_tls_settings_are_start_only_while_traces_are_served() -> TestResult {
     assert!(
-        start_only_keys(false, true, false, false, false, false).contains(&"tls_key")
-            && start_only_keys(false, true, false, false, false, false).contains(&"tls_certificate")
+        start_only_keys(false, true, false, false, false, false, false).contains(&"tls_key")
+            && start_only_keys(false, true, false, false, false, false, false).contains(&"tls_certificate")
     );
-    assert!(!start_only_keys(false, false, false, false, false, false).contains(&"tls_key"));
-    assert!(start_only_keys(false, true, false, false, false, false).contains(&TENANT_START_ONLY));
-    assert!(start_only_keys(true, false, false, false, false, false).contains(&TENANT_START_ONLY));
-    assert!(start_only_keys(false, false, true, false, false, false).contains(&TENANT_START_ONLY));
-    assert!(!start_only_keys(false, false, false, false, false, false).contains(&TENANT_START_ONLY));
+    assert!(!start_only_keys(false, false, false, false, false, false, false).contains(&"tls_key"));
+    assert!(start_only_keys(false, true, false, false, false, false, false).contains(&TENANT_START_ONLY));
+    assert!(start_only_keys(true, false, false, false, false, false, false).contains(&TENANT_START_ONLY));
+    assert!(start_only_keys(false, false, true, false, false, false, false).contains(&TENANT_START_ONLY));
+    assert!(!start_only_keys(false, false, false, false, false, false, false).contains(&TENANT_START_ONLY));
     for key in [SETTING_TRACES_SETTINGS, SETTING_TRACES_SAMPLING, SETTING_SENDERS_FILE] {
-        assert!(start_only_keys(false, false, false, false, false, false).contains(&key), "{key}");
+        assert!(start_only_keys(false, false, false, false, false, false, false).contains(&key), "{key}");
     }
     assert_eq!(module_of("traces"), Some(Module::Traces));
     Ok(())

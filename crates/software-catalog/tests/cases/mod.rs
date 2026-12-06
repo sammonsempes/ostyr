@@ -1,3 +1,4 @@
+mod api;
 mod args;
 mod available;
 mod catalogue;
@@ -8,4 +9,5 @@ mod installed_winget;
 mod plan;
 mod plan_case;
 mod plan_gaps;
+mod read;
 mod text;

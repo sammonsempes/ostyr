@@ -53,6 +53,10 @@ pub enum PlatformError {
     MetricsSettings,
     #[error("the metrics module has no runtime")]
     MissingMetricsRuntime,
+    #[error("settings.{0} is required by the software module")]
+    MissingSoftwareSetting(&'static str),
+    #[error("the software module has no runtime")]
+    MissingSoftwareRuntime,
     #[error("a selected module has no connection semaphore")]
     MissingPermits,
 }

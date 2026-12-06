@@ -646,8 +646,8 @@ fn the_module_needs_its_two_files_and_tls_and_holds_no_pg_connection() -> TestRe
     assert_eq!(pg_cap(Module::MetricsOtlp), 0);
     assert_eq!(module_name(Module::MetricsOtlp), "metrics_otlp");
     assert_eq!(module_of("metrics_otlp"), Some(Module::MetricsOtlp));
-    assert!(start_only_keys(false, true, false, false, false, false).contains(&"tls_key"));
-    assert!(start_only_keys(false, false, false, false, false, false).contains(&SETTING_METRICS_OTLP_SETTINGS));
+    assert!(start_only_keys(false, true, false, false, false, false, false).contains(&"tls_key"));
+    assert!(start_only_keys(false, false, false, false, false, false, false).contains(&SETTING_METRICS_OTLP_SETTINGS));
     Ok(())
 }
 

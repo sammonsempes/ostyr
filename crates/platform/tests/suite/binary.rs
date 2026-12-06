@@ -1017,3 +1017,55 @@ async fn an_events_settings_file_with_a_missing_password_fails_the_start() -> Te
     let output = tokio::task::block_in_place(|| run_guarded(&module_file))?;
     refused_with(&output, "password file")
 }
+
+
+fn software_lines(dir: &Path) -> Result<String, TestError> {
+    fs::write(dir.join("software-catalogue.yaml"), "entries: []\n")?;
+    fs::write(dir.join("software-assignment.yaml"), "install: []\n")?;
+    fs::create_dir_all(dir.join("software-inventory"))?;
+    Ok(format!(
+        "  software.catalogue_file: {}\n  software.assignment_file: {}\n  software.inventory_dir: {}\n",
+        dir.join("software-catalogue.yaml").display(),
+        dir.join("software-assignment.yaml").display(),
+        dir.join("software-inventory").display()
+    ))
+}
+
+
+#[test]
+fn software_without_its_paths_names_the_key() -> TestResult {
+    let dir = tempdir()?;
+    let module_file = write_site(dir.path(), CLOSED_PORT, "", "software", "")?;
+    refused_with(&run_to_end(&[&module_file])?, "software.catalogue_file")
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_binary_serves_software_and_exits_cleanly_on_the_interrupt() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = software_lines(dir.path())?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "alerts,software", &extra)?;
+    tokio::task::block_in_place(|| serve_then_interrupt(&module_file))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_tenant_change_is_refused_when_software_is_served() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = software_lines(dir.path())?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "software", &extra)?;
+    let edit = || {
+        Ok(fs::write(
+            &module_file,
+            fs::read_to_string(&module_file)?.replace("tenant: acme", "tenant: other"),
+        )?)
+    };
+    let audit = tokio::task::block_in_place(|| edit_then_reload(&module_file, &edit, "read at start only"))?;
+    assert!(
+        audit.contains("config.reload") && audit.contains("denied") && audit.contains("tenant"),
+        "{audit}"
+    );
+    Ok(())
+}
