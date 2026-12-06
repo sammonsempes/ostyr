@@ -49,6 +49,7 @@ fn document(text: &str) -> Document {
         payload: text.as_bytes().to_vec(),
         timestamp: OffsetDateTime::UNIX_EPOCH,
         identity: None,
+        agent_id: None,
     }
 }
 
@@ -76,7 +77,8 @@ fn flatten_turns_nested_objects_into_dotted_keys() -> Result<(), Box<dyn Error>>
 
 #[test]
 fn tenant_column_comes_from_the_subject_and_tier_never_from_the_body() -> Result<(), Box<dyn Error>> {
-    let body = render_rows("tenant-a", &[document(NESTED), document(NESTED)])?;
+    let (body, ignored) = render_rows("tenant-a", &[document(NESTED), document(NESTED)])?;
+    assert_eq!(ignored, 0);
     let text = String::from_utf8(body)?;
     let rows: Vec<Value> = text.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
     assert_eq!(rows.len(), TWO_ROWS);
@@ -300,5 +302,56 @@ fn a_lax_symlinked_or_fifo_password_file_is_refused() -> Result<(), Box<dyn Erro
     assert!(std::process::Command::new("mkfifo").arg(&fifo).status()?.success());
     assert!(matches!(read_password(&fifo), Err(InsertError::CredentialsFile(_))));
     assert!(matches!(read_password(&dir.path().join("none")), Err(InsertError::Credentials(_))));
+    Ok(())
+}
+
+
+fn rendered_rows(documents: &[Document]) -> Result<(Vec<Value>, usize), Box<dyn Error>> {
+    let (body, ignored) = render_rows("tenant-a", documents)?;
+    let rows: Vec<Value> = String::from_utf8(body)?.lines().map(serde_json::from_str).collect::<Result<_, _>>()?;
+    Ok((rows, ignored))
+}
+
+
+fn with_agent(text: &str, agent: Option<&str>) -> Document {
+    Document {
+        agent_id: agent.map(str::to_owned),
+        ..document(text)
+    }
+}
+
+
+#[test]
+fn agent_id_is_the_header_id_or_empty_and_a_payload_claim_is_removed_and_counted() -> Result<(), Box<dyn Error>> {
+    let forms = [
+        r#"{"agent.id":"victim"}"#,
+        r#"{"agent":{"id":"victim"}}"#,
+        r#"{"agent.id":7}"#,
+        r#"{"agent.id":{"x":"victim"}}"#,
+        r#"{"agent.id":"dotted","agent":{"id":"nested"}}"#,
+        r#"{"agent.id":["victim"]}"#,
+        r#"{"agent.id.x":"victim"}"#,
+    ];
+    let documents: Vec<Document> = forms.iter().map(|form| with_agent(form, Some("real"))).collect();
+    let (rows, ignored) = rendered_rows(&documents)?;
+    assert_eq!(ignored, forms.len());
+    assert!(
+        rows.iter().all(|row| row.get("agent.id") == Some(&Value::String("real".to_owned()))),
+        "{rows:?}"
+    );
+    assert!(rows
+        .iter()
+        .all(|row| row.as_object().is_some_and(|map| !map.keys().any(|key| key.starts_with("agent.id.")))));
+    let (empty, none_ignored) = rendered_rows(&[with_agent(r#"{"agent.id":"victim"}"#, None), with_agent("{}", None)])?;
+    assert_eq!(none_ignored, 1);
+    assert!(
+        empty.iter().all(|row| row.get("agent.id") == Some(&Value::String(String::new()))),
+        "{empty:?}"
+    );
+    let (neighbour, none) = rendered_rows(&[with_agent(r#"{"agent":{"identity":"x","idx":"y"}}"#, Some("real"))])?;
+    assert_eq!(none, 0);
+    assert!(neighbour
+        .iter()
+        .all(|row| row.get("agent.identity").is_some() && row.get("agent.idx").is_some()));
     Ok(())
 }

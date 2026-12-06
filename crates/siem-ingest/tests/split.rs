@@ -680,6 +680,7 @@ fn a_re_pushed_row_the_batcher_refuses_is_handed_back() -> Result<(), Box<dyn Er
         payload: payload(token, false).into_bytes(),
         token,
         identity: None,
+        agent_id: None,
     };
     let tokens: Vec<u64> = (1..=ROWS_8 - HALVED_U64).collect();
     tokens.iter().for_each(|token| {
@@ -708,6 +709,7 @@ fn a_flush_report_that_names_the_poison_text_is_split() -> Result<(), Box<dyn Er
                 payload: payload(*token, *token == 1).into_bytes(),
                 token: *token,
                 identity: None,
+                agent_id: None,
             },
         );
     });

@@ -8,7 +8,6 @@ pub mod consume;
 pub mod consumer_settings;
 pub mod decode;
 pub mod host;
-pub mod identity;
 pub mod insert;
 pub mod model;
 pub mod receive;
