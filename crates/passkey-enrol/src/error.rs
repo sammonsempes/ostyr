@@ -105,6 +105,10 @@ pub enum CliError {
     InvalidTenant,
     #[error("the user id is refused")]
     InvalidUser,
+    #[error("the decoy user cannot be enrolled")]
+    DecoyUser,
+    #[error("the decoy user is not recorded, so no link can be issued")]
+    DecoyUnrecorded,
     #[error("the lifetime must be 1 to 4 digits of minutes, from 5 to 1440")]
     InvalidTtl,
     #[error("the tenant is not in the enrolment settings")]
