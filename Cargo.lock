@@ -5280,6 +5280,7 @@ dependencies = [
  "sha2 0.10.9",
  "siem-schema",
  "signal-hook",
+ "sla-report",
  "software-catalog",
  "status-page",
  "strum",

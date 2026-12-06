@@ -11,6 +11,7 @@ pub mod metrics_otlp;
 pub mod model;
 pub mod permits;
 pub mod serve;
+pub mod sla;
 pub mod software;
 pub mod traces;
 pub mod types;
