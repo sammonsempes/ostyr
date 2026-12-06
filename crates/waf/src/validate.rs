@@ -1,8 +1,9 @@
 use crate::limits::{
-    ADMIN_PORT, APPSEC_PORT, DEFAULT_HEALTH_PATH, DEFAULT_INTERVAL_SECONDS, DOUBLE_SLASH, LAPI_PORT, LISTEN_PORT, MAX_BACKENDS, MAX_HOSTS,
-    MAX_HOST_BYTES, MAX_INTERVAL_SECONDS, MAX_LABEL_BYTES, MAX_PATHS, MAX_PATH_BYTES, MAX_PORT_DIGITS, MIN_INTERVAL_SECONDS,
+    ADMIN_PORT, APPSEC_PORT, DEFAULT_HEALTH_PATH, DEFAULT_INTERVAL_SECONDS, DOUBLE_SLASH, HTTP_PORT, LAPI_PORT, LISTEN_PORT, MAX_BACKENDS, MAX_HOSTS,
+    MAX_HOST_BYTES, MAX_INTERVAL_SECONDS, MAX_LABEL_BYTES, MAX_PATHS, MAX_PATH_BYTES, MAX_PORT_DIGITS, MIN_INTERVAL_SECONDS, TLS_PORT,
 };
 use crate::model::{RawHealth, RawRoute, Route};
+use crate::tls::check_upstream_tls;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
@@ -36,6 +37,9 @@ pub const BAD_BACKEND: &str = "invalid backend";
 
 
 pub const BAD_HEALTH: &str = "invalid health check";
+
+
+pub const BAD_LISTEN_PORT: &str = "invalid listen port";
 
 
 /// A route whose host list repeats a host.
@@ -126,6 +130,50 @@ pub fn check_backend(backend: &str) -> Result<String, &'static str> {
 }
 
 
+/// The optional `listen_port`: a whole number from 1 to 65535 that is never a port of the admin API, the default listener or CrowdSec.
+pub fn check_listen_port(value: Option<&Value>) -> Result<Option<u16>, &'static str> {
+    value
+        .map(|port| {
+            port.as_u64()
+                .and_then(|number| u16::try_from(number).ok())
+                .filter(|number| *number > 0 && ![ADMIN_PORT, LISTEN_PORT, LAPI_PORT, APPSEC_PORT].contains(number))
+                .ok_or(BAD_LISTEN_PORT)
+        })
+        .transpose()
+}
+
+
+/// The port a route listens on: its own, else the default one of the file.
+pub fn effective_port(listen_port: Option<u16>, secured: bool) -> u16 {
+    listen_port.unwrap_or(if secured { TLS_PORT } else { LISTEN_PORT })
+}
+
+
+/// With a `tls:` section ports 80 and 443 belong to Caddy's own redirect and default listener.
+pub fn check_secure_port(route: Route, secured: bool) -> Result<Route, &'static str> {
+    if secured && route.listen_port.is_some_and(|port| port == HTTP_PORT || port == TLS_PORT) {
+        Err(BAD_LISTEN_PORT)
+    } else {
+        Ok(route)
+    }
+}
+
+
+/// A local backend on a port some route listens on would loop through the entry point.
+pub fn check_listener_loop(route: Route, listeners: &BTreeSet<u16>) -> Result<Route, &'static str> {
+    let looping = route.backends.iter().any(|backend| {
+        backend
+            .rsplit_once(':')
+            .is_some_and(|(host, port)| is_local(host) && port.parse::<u16>().is_ok_and(|number| listeners.contains(&number)))
+    });
+    if looping {
+        Err(BAD_BACKEND)
+    } else {
+        Ok(route)
+    }
+}
+
+
 /// The prefix without its trailing slashes: the empty string stands for the root.
 pub fn prefix_key(prefix: &str) -> &str {
     prefix.trim_end_matches('/')
@@ -187,12 +235,16 @@ pub fn convert_route(value: Value) -> Result<Route, &'static str> {
         let checked_paths = raw.paths.iter().map(|path| check_path(path)).collect::<Result<Vec<_>, _>>()?;
         let backends = raw.backends.iter().map(|backend| check_backend(backend)).collect::<Result<Vec<_>, _>>()?;
         let (health_path, interval_seconds) = check_health(raw.health)?;
+        let listen_port = check_listen_port(raw.listen_port.as_ref())?;
+        let upstream_tls = raw.upstream_tls.map(check_upstream_tls).transpose()?;
         Ok(Route {
             hosts,
             prefixes: checked_paths,
             backends,
             health_path,
             interval_seconds,
+            listen_port,
+            upstream_tls,
         })
     }
 }

@@ -1,18 +1,19 @@
 use crate::caddy::{
     Active, Admin, AdminConfig, Apps, Authorities, AutomaticHttps, Automation, CaddyConfig, CaddyRoute, ConnectionPolicy, CrowdsecApp, GuardHandler,
     Handle, Handler, Headers, HealthChecks, Http, IssuerConfig, LocalAuthority, Matcher, Passive, PkiApp, Policy, RequestHeaders, Server,
-    StaticResponse, TlsApp, Upstream,
+    StaticResponse, TlsApp, Transport, TransportTls, Upstream,
 };
 use crate::error::WafError;
 use crate::limits::{
-    ACME_MODULE, API_KEY_PLACEHOLDER, APPSEC_HANDLER, APPSEC_MAX_BODY_BYTES, APPSEC_TIMEOUT, APPSEC_URL, CROWDSEC_HANDLER, FILE_LABEL, HSTS_HEADER,
-    INTERNAL_MODULE, LAPI_URL, LISTEN_ADDRESS, LOOP_DETECTED, MAX_FILE_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND,
-    PASSIVE_FAIL_SECONDS, PASSIVE_MAX_FAILS, PROTOCOL_MIN, PROXIED_HEADER, PROXIED_VALUE, SERVER_NAME, STATIC_RESPONSE, TLS_LISTEN_ADDRESS,
+    ACME_MODULE, API_KEY_PLACEHOLDER, APPSEC_HANDLER, APPSEC_MAX_BODY_BYTES, APPSEC_TIMEOUT, APPSEC_URL, CROWDSEC_HANDLER, FILE_LABEL,
+    FORWARDED_CLIENT, FORWARDED_FOR_LEGACY, FORWARDED_HEADER, FORWARDED_HEALTH, HSTS_HEADER, INTERNAL_MODULE, LAPI_URL, LOOP_DETECTED,
+    MAX_FILE_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND, PASSIVE_FAIL_SECONDS, PASSIVE_MAX_FAILS, PORT_SERVER_PREFIX,
+    PROTOCOL_MIN, PROXIED_HEADER, PROXIED_VALUE, SERVER_NAME, SERVER_PROTOCOLS, STATIC_RESPONSE, TRANSPORT_PROTOCOL,
 };
 use crate::model::{Budget, Issuer, RawFile, Refusal, Rendered, Route, RouteCount, Tls};
-use crate::order::{cap_rendered, place, route_keys};
+use crate::order::{cap_listen_ports, cap_rendered, place, route_keys};
 use crate::tls::check_tls;
-use crate::validate::{convert_route, path_patterns};
+use crate::validate::{check_listener_loop, check_secure_port, convert_route, effective_port, path_patterns};
 use core_config::parse::{parse_document, read_text_capped};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,13 +35,14 @@ pub fn caddy_route(route: &Route, key: &str, hsts: Option<&str>, crowdsec: bool)
         }],
         handle: guard_handlers(crowdsec)
             .into_iter()
-            .chain([Handle::Proxy(Handler {
+            .chain([Handle::Proxy(Box::new(Handler {
                 handler: REVERSE_PROXY,
                 upstreams: route.backends.iter().map(|dial| Upstream { dial: dial.clone() }).collect(),
                 health_checks: HealthChecks {
                     active: Active {
                         uri: route.health_path.clone(),
                         interval: format!("{}s", route.interval_seconds),
+                        headers: BTreeMap::from([(FORWARDED_HEADER.to_string(), vec![FORWARDED_HEALTH.to_string()])]),
                     },
                     passive: Passive {
                         fail_duration: format!("{PASSIVE_FAIL_SECONDS}s"),
@@ -49,13 +51,25 @@ pub fn caddy_route(route: &Route, key: &str, hsts: Option<&str>, crowdsec: bool)
                 },
                 headers: Headers {
                     request: RequestHeaders {
-                        set: BTreeMap::from([(PROXIED_HEADER.to_string(), vec![PROXIED_VALUE.to_string()])]),
+                        set: BTreeMap::from([
+                            (PROXIED_HEADER.to_string(), vec![PROXIED_VALUE.to_string()]),
+                            (FORWARDED_HEADER.to_string(), vec![FORWARDED_CLIENT.to_string()]),
+                        ]),
+                        delete: vec![FORWARDED_FOR_LEGACY.to_string()],
                     },
                     response: hsts.map(|value| RequestHeaders {
                         set: BTreeMap::from([(HSTS_HEADER.to_string(), vec![value.to_string()])]),
+                        delete: Vec::new(),
                     }),
                 },
-            })])
+                transport: route.upstream_tls.as_ref().map(|backend| Transport {
+                    protocol: TRANSPORT_PROTOCOL,
+                    tls: TransportTls {
+                        root_ca_pool: backend.root_ca_pool.clone(),
+                        server_name: backend.server_name.clone(),
+                    },
+                }),
+            }))])
             .collect(),
     }
 }
@@ -172,20 +186,21 @@ pub fn no_trust_install() -> PkiApp {
 }
 
 
-/// Longer path keys first, ties in file order, then the catch-all: Caddy runs the first matching route only.
-pub fn caddy_config(routes: Vec<Route>, tls: Option<&Tls>, crowdsec: bool) -> CaddyConfig {
+/// The server of one listen port: the loop route, then the routes with longer path keys first and ties in file order, then the 404.
+pub fn server_for(port: Option<u16>, routes: &[&Route], tls: Option<&Tls>, crowdsec: bool) -> Server {
     let hsts = tls.and_then(|value| value.hsts.as_deref());
+    let secured = tls.is_some();
     let mut entries: Vec<(&Route, &str)> = routes
         .iter()
-        .flat_map(|route| route_keys(route).into_iter().map(move |key| (route, key)))
+        .flat_map(|route| route_keys(route).into_iter().map(move |key| (*route, key)))
         .collect();
     entries.sort_by_key(|(_, key)| Reverse(key.len()));
     let mut ordered: Vec<CaddyRoute> = vec![loop_route()];
     ordered.extend(entries.into_iter().map(|(route, key)| caddy_route(route, key, hsts, crowdsec)));
     ordered.push(not_found_route());
-    let secured = tls.is_some();
-    let server = Server {
-        listen: vec![(if secured { TLS_LISTEN_ADDRESS } else { LISTEN_ADDRESS }).to_string()],
+    Server {
+        listen: vec![format!(":{}", effective_port(port, secured))],
+        protocols: SERVER_PROTOCOLS.to_vec(),
         automatic_https: AutomaticHttps {
             disable: (!secured).then_some(true),
             disable_redirects: secured.then_some(false),
@@ -196,19 +211,47 @@ pub fn caddy_config(routes: Vec<Route>, tls: Option<&Tls>, crowdsec: bool) -> Ca
             Vec::new()
         },
         routes: ordered,
-    };
-    let tls_section = tls.map(|value| tls_app(value, &routes));
+    }
+}
+
+
+/// `main` for the default port, one name per other port.
+pub fn server_name(port: Option<u16>) -> String {
+    port.map_or_else(|| SERVER_NAME.to_string(), |number| format!("{PORT_SERVER_PREFIX}{number}"))
+}
+
+
+/// One server per listen port, the default one always there; `routes` only feed the tls subjects.
+pub fn config_from_groups(groups: &BTreeMap<Option<u16>, Vec<&Route>>, routes: &[Route], tls: Option<&Tls>, crowdsec: bool) -> CaddyConfig {
+    let servers = groups
+        .iter()
+        .map(|(port, members)| (server_name(*port), server_for(*port, members, tls, crowdsec)))
+        .collect();
     CaddyConfig {
         admin: None,
         apps: Apps {
             crowdsec: crowdsec.then(crowdsec_app),
-            http: Http {
-                servers: BTreeMap::from([(SERVER_NAME.to_string(), server)]),
-            },
-            tls: tls_section,
+            http: Http { servers },
+            tls: tls.map(|value| tls_app(value, routes)),
             pki: tls.map(|_| no_trust_install()),
         },
     }
+}
+
+
+/// The configuration of routeless servers on `ports`, to measure what a server costs in bytes.
+pub fn ports_config(ports: &BTreeSet<Option<u16>>, tls: Option<&Tls>, crowdsec: bool) -> CaddyConfig {
+    let mut groups: BTreeMap<Option<u16>, Vec<&Route>> = ports.iter().map(|port| (*port, Vec::new())).collect();
+    groups.entry(None).or_default();
+    config_from_groups(&groups, &[], tls, crowdsec)
+}
+
+
+/// The routes grouped by listen port into one server each.
+pub fn caddy_config(routes: Vec<Route>, tls: Option<&Tls>, crowdsec: bool) -> CaddyConfig {
+    let mut groups: BTreeMap<Option<u16>, Vec<&Route>> = BTreeMap::from([(None, Vec::new())]);
+    routes.iter().for_each(|route| groups.entry(route.listen_port).or_default().push(route));
+    config_from_groups(&groups, &routes, tls, crowdsec)
 }
 
 
@@ -233,7 +276,22 @@ pub fn render_text_capped(text: &str, budget: &Budget) -> Result<Rendered, WafEr
     } else {
         let file: RawFile = parse_document(text, FILE_LABEL)?;
         let tls = file.tls.map(check_tls).transpose()?;
-        let outcomes = file.routes.into_iter().map(convert_route).enumerate();
+        let secured = tls.is_some();
+        let checked: Vec<Result<Route, &'static str>> = file
+            .routes
+            .into_iter()
+            .map(|value| convert_route(value).and_then(|route| check_secure_port(route, secured)))
+            .collect();
+        let listeners: BTreeSet<u16> = checked
+            .iter()
+            .flatten()
+            .map(|route| effective_port(route.listen_port, secured))
+            .chain([effective_port(None, secured)])
+            .collect();
+        let outcomes = checked
+            .into_iter()
+            .map(|outcome| outcome.and_then(|route| check_listener_loop(route, &listeners)))
+            .enumerate();
         let (accepted, rejected): (Vec<_>, Vec<_>) = outcomes.partition(|(_, outcome)| outcome.is_ok());
         let mut refused: Vec<Refusal> = rejected
             .into_iter()
@@ -249,10 +307,12 @@ pub fn render_text_capped(text: &str, budget: &Budget) -> Result<Rendered, WafEr
             .into_iter()
             .filter_map(|(index, outcome)| outcome.ok().map(|route| (index, route)))
             .collect();
-        let (placed, shadowed) = place(converted);
+        let (unique, shadowed) = place(converted);
+        let (placed, over_ports) = cap_listen_ports(unique);
         let crowdsec = file.crowdsec.is_some_and(|section| section.enabled);
         let (routes, over_cap) = cap_rendered(placed, budget, (tls.as_ref(), crowdsec))?;
         refused.extend(shadowed);
+        refused.extend(over_ports);
         refused.extend(over_cap);
         refused.sort_by_key(|refusal| refusal.index);
         refused.iter().for_each(|refusal| {

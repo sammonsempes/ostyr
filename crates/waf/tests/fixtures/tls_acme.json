@@ -6,6 +6,10 @@
           "listen": [
             ":443"
           ],
+          "protocols": [
+            "h1",
+            "h2"
+          ],
           "automatic_https": {
             "disable_redirects": false
           },
@@ -55,7 +59,12 @@
                   "health_checks": {
                     "active": {
                       "uri": "/",
-                      "interval": "10s"
+                      "interval": "10s",
+                      "headers": {
+                        "Forwarded": [
+                          "for=0.0.0.0"
+                        ]
+                      }
                     },
                     "passive": {
                       "fail_duration": "30s",
@@ -65,10 +74,16 @@
                   "headers": {
                     "request": {
                       "set": {
+                        "Forwarded": [
+                          "for={http.request.remote.host}"
+                        ],
                         "X-Ostyr-Proxied": [
                           "1"
                         ]
-                      }
+                      },
+                      "delete": [
+                        "X-Forwarded-For"
+                      ]
                     },
                     "response": {
                       "set": {
@@ -101,7 +116,12 @@
                   "health_checks": {
                     "active": {
                       "uri": "/",
-                      "interval": "10s"
+                      "interval": "10s",
+                      "headers": {
+                        "Forwarded": [
+                          "for=0.0.0.0"
+                        ]
+                      }
                     },
                     "passive": {
                       "fail_duration": "30s",
@@ -111,10 +131,16 @@
                   "headers": {
                     "request": {
                       "set": {
+                        "Forwarded": [
+                          "for={http.request.remote.host}"
+                        ],
                         "X-Ostyr-Proxied": [
                           "1"
                         ]
-                      }
+                      },
+                      "delete": [
+                        "X-Forwarded-For"
+                      ]
                     },
                     "response": {
                       "set": {

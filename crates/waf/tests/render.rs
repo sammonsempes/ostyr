@@ -388,3 +388,28 @@ fn the_first_route_stops_a_proxied_request_and_every_proxy_sets_the_marker() -> 
     );
     Ok(())
 }
+
+
+#[test]
+fn every_proxy_replaces_the_forwarded_header_and_deletes_the_legacy_one_and_checks_send_a_fixed_value() -> Result<(), Box<dyn Error>> {
+    let rendered = render_text(&json!({ "routes": [good_route()] }).to_string())?;
+    let value: Value = serde_json::to_value(&rendered.config)?;
+    let proxy = value.pointer("/apps/http/servers/main/routes/1/handle/0");
+    assert_eq!(
+        proxy.and_then(|handler| handler.pointer("/headers/request/set/Forwarded")),
+        Some(&json!(["for={http.request.remote.host}"]))
+    );
+    assert_eq!(
+        proxy.and_then(|handler| handler.pointer("/headers/request/delete")),
+        Some(&json!(["X-Forwarded-For"]))
+    );
+    assert_eq!(
+        proxy.and_then(|handler| handler.pointer("/health_checks/active/headers/Forwarded")),
+        Some(&json!(["for=0.0.0.0"]))
+    );
+    let first = value.pointer("/apps/http/servers/main/routes/0");
+    assert!(first.is_some_and(|route| !route.to_string().contains("Forwarded")));
+    let last = value.pointer("/apps/http/servers/main/routes/2");
+    assert!(last.is_some_and(|route| !route.to_string().contains("Forwarded")));
+    Ok(())
+}

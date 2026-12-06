@@ -1,7 +1,7 @@
 {
   "admin": {
     "listen": "unix//run/ostyr-waf/caddy-admin.sock",
-    "@id": "ostyr-956a584cc8674447cca70875e66b9ef8",
+    "@id": "ostyr-e64c5a302c46d1fab1eec3d4c4eaa682",
     "config": {
       "persist": false
     }
@@ -12,6 +12,10 @@
         "main": {
           "listen": [
             ":8080"
+          ],
+          "protocols": [
+            "h1",
+            "h2"
           ],
           "automatic_https": {
             "disable": true
@@ -57,7 +61,12 @@
                   "health_checks": {
                     "active": {
                       "uri": "/health",
-                      "interval": "20s"
+                      "interval": "20s",
+                      "headers": {
+                        "Forwarded": [
+                          "for=0.0.0.0"
+                        ]
+                      }
                     },
                     "passive": {
                       "fail_duration": "30s",
@@ -67,10 +76,16 @@
                   "headers": {
                     "request": {
                       "set": {
+                        "Forwarded": [
+                          "for={http.request.remote.host}"
+                        ],
                         "X-Ostyr-Proxied": [
                           "1"
                         ]
-                      }
+                      },
+                      "delete": [
+                        "X-Forwarded-For"
+                      ]
                     }
                   }
                 }
@@ -99,7 +114,12 @@
                   "health_checks": {
                     "active": {
                       "uri": "/",
-                      "interval": "10s"
+                      "interval": "10s",
+                      "headers": {
+                        "Forwarded": [
+                          "for=0.0.0.0"
+                        ]
+                      }
                     },
                     "passive": {
                       "fail_duration": "30s",
@@ -109,10 +129,16 @@
                   "headers": {
                     "request": {
                       "set": {
+                        "Forwarded": [
+                          "for={http.request.remote.host}"
+                        ],
                         "X-Ostyr-Proxied": [
                           "1"
                         ]
-                      }
+                      },
+                      "delete": [
+                        "X-Forwarded-For"
+                      ]
                     }
                   }
                 }
