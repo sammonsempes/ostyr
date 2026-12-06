@@ -100,6 +100,8 @@ pub struct StubState {
     pub oncall_paths: Mutex<Vec<String>>,
     pub oncall_state: Mutex<Option<String>>,
     pub report_paths: Mutex<Vec<String>>,
+    pub playbook_paths: Mutex<Vec<String>>,
+    pub playbook_reply: Mutex<Option<String>>,
     pub writes: Mutex<Vec<String>>,
     pub requests: AtomicUsize,
     pub conflict: Mutex<Option<String>>,
@@ -2128,6 +2130,8 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         oncall_paths: Mutex::new(Vec::new()),
         oncall_state: Mutex::new(None),
         report_paths: Mutex::new(Vec::new()),
+        playbook_paths: Mutex::new(Vec::new()),
+        playbook_reply: Mutex::new(None),
         writes: Mutex::new(Vec::new()),
         requests: AtomicUsize::new(0),
         conflict: Mutex::new(None),
@@ -2180,6 +2184,8 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         .route("/sla/reports", get(sla_list_handler))
         .route("/sla/reports/{id}", get(sla_get_handler))
         .route("/sla/reports/{id}/csv", get(sla_csv_handler))
+        .route("/playbooks/runs", get(playbook_list_handler))
+        .route("/playbooks/runs/{id}", get(playbook_run_handler))
         .route("/attack-paths/reports", get(attack_list_handler))
         .route("/attack-paths/reports/{id}", get(attack_get_handler))
         .route("/cases", get(cases_handler))
@@ -2792,5 +2798,96 @@ pub async fn grc_csv_handler(State(state): State<Arc<StubState>>, headers: Heade
         }
     } else {
         error_reply(StatusCode::UNAUTHORIZED)
+    }
+}
+
+
+pub const PLAYBOOK_MAX_LIMIT: usize = 100;
+
+
+pub const PLAYBOOK_CURSOR: &str = "77";
+
+
+pub const PLAYBOOK_CREATED: i64 = 1_772_323_200;
+
+
+pub const PLAYBOOK_STEPS: u64 = 3;
+
+
+pub const PLAYBOOK_OMITTED_EVENTS: u64 = 12;
+
+
+pub fn playbook_item(id: &str, text: &str) -> Value {
+    json!({"id": id, "alert_id": text, "playbook": text, "mode": text, "outcome": text, "steps": PLAYBOOK_STEPS, "created": PLAYBOOK_CREATED})
+}
+
+
+pub fn playbook_run_json(id: &str, text: &str, trace: Value) -> Value {
+    let mut run = playbook_item(id, text);
+    if let Some(object) = run.as_object_mut() {
+        object.insert("trace".to_owned(), trace);
+    }
+    run
+}
+
+
+pub fn playbook_default_trace() -> Value {
+    json!([
+        {"kind": "step", "outcome": "ok", "path": "p/1", "action": "isolate", "connector": "edr", "step": "s1", "params": {"host": "asset", "reason": "text"}},
+        {"kind": "omitted", "events": PLAYBOOK_OMITTED_EVENTS}
+    ])
+}
+
+
+pub fn playbook_json_reply(body: String) -> Response {
+    ([("content-type", "application/json")], body).into_response()
+}
+
+
+pub fn playbook_limit_refused(uri: &axum::http::Uri) -> bool {
+    uri.query()
+        .unwrap_or("")
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("limit="))
+        .any(|value| value.parse::<usize>().map_or(true, |limit| limit == 0 || limit > PLAYBOOK_MAX_LIMIT))
+}
+
+
+pub async fn playbook_list_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, uri: axum::http::Uri) -> Response {
+    note_forwarded(&state, &headers);
+    state.playbook_paths.lock().unwrap_or_else(PoisonError::into_inner).push(uri.to_string());
+    let forged = state.playbook_reply.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if !authorised(&headers) {
+        error_reply(StatusCode::UNAUTHORIZED)
+    } else if playbook_limit_refused(&uri) {
+        error_reply(StatusCode::BAD_REQUEST)
+    } else {
+        match (mode_of(&state), forged) {
+            (Mode::Status(status), _) => error_reply(status),
+            (_, Some(body)) => playbook_json_reply(body),
+            _ => Json(json!({
+                "items": [playbook_item(&id_of('a'), "nightly"), playbook_item(&id_of('b'), "nightly")],
+                "next_cursor": PLAYBOOK_CURSOR
+            }))
+            .into_response(),
+        }
+    }
+}
+
+
+pub async fn playbook_run_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, Path(id): Path<String>, uri: axum::http::Uri) -> Response {
+    note_forwarded(&state, &headers);
+    state.playbook_paths.lock().unwrap_or_else(PoisonError::into_inner).push(uri.to_string());
+    let forged = state.playbook_reply.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if !authorised(&headers) {
+        error_reply(StatusCode::UNAUTHORIZED)
+    } else if uri.query().is_some() {
+        error_reply(StatusCode::BAD_REQUEST)
+    } else {
+        match (mode_of(&state), forged) {
+            (Mode::Status(status), _) => error_reply(status),
+            (_, Some(body)) => playbook_json_reply(body),
+            _ => Json(playbook_run_json(&id, "nightly", playbook_default_trace())).into_response(),
+        }
     }
 }

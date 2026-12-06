@@ -14,6 +14,8 @@ mod logging;
 mod observable_flows;
 #[path = "support/oncall_flows.rs"]
 mod oncall_flows;
+#[path = "support/playbook_flows.rs"]
+mod playbook_flows;
 #[path = "support/posture_flows.rs"]
 mod posture_flows;
 #[path = "support/report_flows.rs"]

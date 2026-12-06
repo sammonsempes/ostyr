@@ -5,6 +5,7 @@ use secrecy::SecretString;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -994,4 +995,69 @@ pub struct SlaReportView {
     pub end: i64,
     pub lines: Vec<SlaLineView>,
     pub totals: SlaTotalsView,
+}
+
+
+/// One row of `GET /playbooks/runs`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PlaybookRunItem {
+    pub id: String,
+    pub alert_id: String,
+    pub playbook: String,
+    pub mode: String,
+    pub outcome: String,
+    pub steps: u64,
+    pub created: i64,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct PlaybookListView {
+    pub items: Vec<PlaybookRunItem>,
+    pub next_cursor: Option<String>,
+}
+
+
+/// The stored run: the trace stays raw slices until its length is checked.
+#[derive(Debug, Deserialize)]
+pub struct PlaybookRunScan<'a> {
+    pub id: String,
+    pub alert_id: String,
+    pub playbook: String,
+    pub mode: String,
+    pub outcome: String,
+    pub steps: u64,
+    pub created: i64,
+    #[serde(borrow)]
+    pub trace: Vec<&'a RawValue>,
+}
+
+
+/// One trace element as the module rebuilds it: parameter names and kind words, never values.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceStepView {
+    pub kind: Option<String>,
+    pub outcome: Option<String>,
+    pub path: Option<String>,
+    pub action: Option<String>,
+    pub connector: Option<String>,
+    pub step: Option<String>,
+    pub events: Option<u64>,
+    pub params: Option<BTreeMap<String, String>>,
+}
+
+
+/// The trace of one run: every element decoded alone (`None` is an unreadable one), or only its length when it is too long.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlaybookTrace {
+    Steps(Vec<Option<TraceStepView>>),
+    TooLarge(usize),
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaybookRunView {
+    pub run: PlaybookRunItem,
+    pub trace: PlaybookTrace,
 }

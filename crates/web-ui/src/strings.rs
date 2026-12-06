@@ -2,13 +2,13 @@ use crate::model::Language;
 use crate::types::TextTable;
 
 
-pub const TEXT_COUNT: usize = 496;
+pub const TEXT_COUNT: usize = 514;
 
 
 pub const MISSING_TEXT: &str = "???";
 
 
-pub const ENGLISH: [(&str, &str); TEXT_COUNT] = [
+pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("app_name", "Ostyr"),
     ("title_login", "Sign in"),
     ("title_alerts", "Alerts"),
@@ -292,6 +292,24 @@ pub const ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("col_unknown", "Unknown (s)"),
     ("col_method", "Method"),
     ("sla_services", "Services"),
+    ("nav_playbooks", "Playbook runs"),
+    ("title_playbooks", "Playbook runs"),
+    ("title_playbook_run", "Playbook run"),
+    ("playbook_back", "Back to playbook runs"),
+    ("playbook_next", "Older runs"),
+    ("playbook_empty", "No playbook run."),
+    ("playbook_trace", "Trace"),
+    ("playbook_trace_large", "Trace too large to show ({count} steps)."),
+    ("playbook_step_unreadable", "Unreadable step."),
+    ("playbook_omitted", "{count} more events omitted"),
+    ("col_run_id", "Run"),
+    ("col_alert", "Alert"),
+    ("col_playbook", "Playbook"),
+    ("col_mode", "Mode"),
+    ("col_steps", "Steps"),
+    ("col_connector", "Connector"),
+    ("col_step", "Step"),
+    ("col_params", "Parameters"),
     ("nav_grc", "Compliance reports"),
     ("nav_backups", "Backup restore tests"),
     ("title_backups", "Backup restore tests"),
@@ -523,7 +541,7 @@ pub const ENGLISH: [(&str, &str); TEXT_COUNT] = [
 ];
 
 
-pub const FRENCH: [(&str, &str); TEXT_COUNT] = [
+pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("app_name", "Ostyr"),
     ("title_login", "Connexion"),
     ("title_alerts", "Alertes"),
@@ -819,6 +837,24 @@ pub const FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("col_unknown", "Inconnu (s)"),
     ("col_method", "Méthode"),
     ("sla_services", "Services"),
+    ("nav_playbooks", "Exécutions de playbooks"),
+    ("title_playbooks", "Exécutions de playbooks"),
+    ("title_playbook_run", "Exécution de playbook"),
+    ("playbook_back", "Retour aux exécutions de playbooks"),
+    ("playbook_next", "Exécutions plus anciennes"),
+    ("playbook_empty", "Aucune exécution de playbook."),
+    ("playbook_trace", "Trace"),
+    ("playbook_trace_large", "Trace trop grande pour être affichée ({count} étapes)."),
+    ("playbook_step_unreadable", "Étape illisible."),
+    ("playbook_omitted", "{count} événements de plus omis"),
+    ("col_run_id", "Exécution"),
+    ("col_alert", "Alerte"),
+    ("col_playbook", "Playbook"),
+    ("col_mode", "Mode"),
+    ("col_steps", "Étapes"),
+    ("col_connector", "Connecteur"),
+    ("col_step", "Étape"),
+    ("col_params", "Paramètres"),
     ("nav_grc", "Rapports de conformité"),
     ("nav_backups", "Tests de restauration"),
     ("title_backups", "Tests de restauration des sauvegardes"),

@@ -10,10 +10,10 @@ use crate::model::{
     Alert, AlertDetailView, AlertPage, AssetDetailView, AssetPageView, AssetSummaryView, AttackListView, AttackReportItem, AttackReportView,
     BackupItem, BackupListView, CaseDetailView, CasePageView, CaseSummaryView, CertDetailView, CertListView, CertView, CommentView, EventRowView,
     EventsPageView, EventsQuery, FindingView, FindingsView, GrcListView, GrcReportItem, GrcReportView, GroupListView, GroupView, Language, LeaseView,
-    LinksPanel, LookupView, ObservableView, ObservablesPanel, OncallAction, OncallAlertView, OncallListView, PostureFindingView, PostureRunView,
-    PostureView, RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView, ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView,
-    SlaLineView, SlaListView, SlaReportItem, SlaReportView, StateAssetView, StateListView, StateView, TriageView, VulnAssetView, VulnListView,
-    VulnView,
+    LinksPanel, LookupView, ObservableView, ObservablesPanel, OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem,
+    PlaybookRunView, PlaybookTrace, PostureFindingView, PostureRunView, PostureView, RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView,
+    ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView, SlaLineView, SlaListView, SlaReportItem, SlaReportView, StateAssetView,
+    StateListView, StateView, TraceStepView, TriageView, VulnAssetView, VulnListView, VulnView,
 };
 use crate::strings::{
     action_key, allowed_actions, case_severity_class, case_severity_key, dhcp_action_key, language_tag, posture_severity_key, posture_status_key,
@@ -206,6 +206,7 @@ pub fn layout_with(language: Language, title_key: &str, csrf: Option<&str>, swit
                         (go("/oncall", text(language, "nav_oncall")))
                         (go("/grc", text(language, "nav_grc")))
                         (go("/sla", text(language, "nav_sla")))
+                        (go("/playbooks", text(language, "nav_playbooks")))
                         (go("/backups", text(language, "nav_backups")))
                         (go("/attack-paths", text(language, "nav_attack_paths")))
                         (go("/remote-shell", text(language, "nav_shell")))
@@ -2972,6 +2973,162 @@ pub fn sla_report_page(language: Language, csrf: &str, report: &SlaReportView) -
             }
             (go(&format!("/sla/{}/csv", report.id), text(language, "report_csv")))
             (go("/sla", text(language, "report_back_sla")))
+        },
+    )
+}
+
+
+pub const PLAYBOOK_COLUMNS: u32 = 7;
+
+
+/// One row of the playbook run list: an id outside the run grammar is the fixed unreadable row, every other text goes through `clip_identity`.
+pub fn playbook_row(language: Language, item: &PlaybookRunItem) -> Markup {
+    if valid_id(&item.id) {
+        html! {
+            tr {
+                td { (go(&format!("/playbooks/{}", item.id), &item.id)) }
+                td { (clip_identity(language, &item.alert_id, MAX_FIELD_CHARS)) }
+                td { (clip_identity(language, &item.playbook, MAX_FIELD_CHARS)) }
+                td { (clip_identity(language, &item.mode, MAX_FIELD_CHARS)) }
+                td { (clip_identity(language, &item.outcome, MAX_FIELD_CHARS)) }
+                td { (item.steps) }
+                td { (format_time(language, item.created)) }
+            }
+        }
+    } else {
+        html! { tr { td colspan=(PLAYBOOK_COLUMNS) { (text(language, "report_unreadable")) } } }
+    }
+}
+
+
+pub fn playbook_page(language: Language, csrf: &str, list: &PlaybookListView) -> Markup {
+    layout(
+        language,
+        "title_playbooks",
+        Some(csrf),
+        html! {
+            h1 { (text(language, "title_playbooks")) }
+            @if list.items.is_empty() {
+                div { (text(language, "playbook_empty")) }
+            } @else {
+                table {
+                    thead {
+                        tr {
+                            th { (text(language, "col_run_id")) }
+                            th { (text(language, "col_alert")) }
+                            th { (text(language, "col_playbook")) }
+                            th { (text(language, "col_mode")) }
+                            th { (text(language, "col_outcome")) }
+                            th { (text(language, "col_steps")) }
+                            th { (text(language, "col_created")) }
+                        }
+                    }
+                    tbody {
+                        @for item in &list.items { (playbook_row(language, item)) }
+                    }
+                }
+            }
+            @if let Some(cursor) = &list.next_cursor {
+                form method="get" action="/playbooks" class="go" {
+                    input type="hidden" name="cursor" value=(cursor);
+                    button type="submit" { (text(language, "playbook_next")) }
+                }
+            }
+        },
+    )
+}
+
+
+/// One optional trace text: `clip_identity`, `-` when absent.
+pub fn trace_text(language: Language, value: Option<&String>) -> String {
+    clip_identity(language, value.map_or("-", String::as_str), MAX_FIELD_CHARS)
+}
+
+
+/// The parameters as `name: kind` lines, then the omitted-events line of an `omitted` element.
+pub fn trace_params_cell(language: Language, step: &TraceStepView) -> Markup {
+    let omitted = step.events.filter(|_| step.kind.as_deref() == Some(OMITTED_KIND));
+    html! {
+        @for (name, kind) in step.params.iter().flatten() {
+            div { (clip_identity(language, name, MAX_FIELD_CHARS)) ": " (clip_identity(language, kind, MAX_FIELD_CHARS)) }
+        }
+        @if let Some(count) = omitted {
+            div { (counted_notice(language, "playbook_omitted", "playbook_omitted", count)) }
+        }
+    }
+}
+
+
+/// The `kind` the module gives the element that stands for events it cut.
+pub const OMITTED_KIND: &str = "omitted";
+
+
+/// One trace element: an element that did not decode is the fixed unreadable row, the others still show.
+pub fn trace_row(language: Language, step: Option<&TraceStepView>) -> Markup {
+    match step {
+        Some(found) => html! {
+            tr {
+                td { (trace_text(language, found.kind.as_ref())) }
+                td { (trace_text(language, found.outcome.as_ref())) }
+                td { (trace_text(language, found.path.as_ref())) }
+                td { (trace_text(language, found.action.as_ref())) }
+                td { (trace_text(language, found.connector.as_ref())) }
+                td { (trace_text(language, found.step.as_ref())) }
+                td { (trace_params_cell(language, found)) }
+            }
+        },
+        None => html! { tr { td colspan=(PLAYBOOK_COLUMNS) { (text(language, "playbook_step_unreadable")) } } },
+    }
+}
+
+
+pub fn playbook_trace_table(language: Language, trace: &PlaybookTrace) -> Markup {
+    match trace {
+        PlaybookTrace::TooLarge(count) => html! {
+            div { (text(language, "playbook_trace_large").replace("{count}", &count.to_string())) }
+        },
+        PlaybookTrace::Steps(steps) => html! {
+            table {
+                thead {
+                    tr {
+                        th { (text(language, "col_kind")) }
+                        th { (text(language, "col_outcome")) }
+                        th { (text(language, "col_path")) }
+                        th { (text(language, "col_action")) }
+                        th { (text(language, "col_connector")) }
+                        th { (text(language, "col_step")) }
+                        th { (text(language, "col_params")) }
+                    }
+                }
+                tbody {
+                    @for step in steps { (trace_row(language, step.as_ref())) }
+                }
+            }
+        },
+    }
+}
+
+
+pub fn playbook_run_page(language: Language, csrf: &str, view: &PlaybookRunView) -> Markup {
+    layout(
+        language,
+        "title_playbook_run",
+        Some(csrf),
+        html! {
+            h1 { (text(language, "title_playbook_run")) " " (view.run.id) }
+            table {
+                tbody {
+                    (fact_row(language, "col_alert", &clip_identity(language, &view.run.alert_id, MAX_FIELD_CHARS)))
+                    (fact_row(language, "col_playbook", &clip_identity(language, &view.run.playbook, MAX_FIELD_CHARS)))
+                    (fact_row(language, "col_mode", &clip_identity(language, &view.run.mode, MAX_FIELD_CHARS)))
+                    (fact_row(language, "col_outcome", &clip_identity(language, &view.run.outcome, MAX_FIELD_CHARS)))
+                    (fact_row(language, "col_steps", &view.run.steps.to_string()))
+                    (fact_row(language, "col_created", &format_time(language, view.run.created)))
+                }
+            }
+            h2 { (text(language, "playbook_trace")) }
+            (playbook_trace_table(language, &view.trace))
+            (go("/playbooks", text(language, "playbook_back")))
         },
     )
 }
