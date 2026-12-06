@@ -35,3 +35,7 @@ pub type AuditProbeFn = dyn Fn() -> io::Result<AuditIdentity> + Send + Sync;
 
 /// What the signal thread runs before it queues a stop: the service sets it to the engine's `begin_stop`.
 pub type StopAction = dyn Fn() + Send + Sync;
+
+
+/// A route claim: listen port (none for the default one), host and path key.
+pub type OwnerKey = (Option<u16>, String, String);

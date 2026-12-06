@@ -7,7 +7,7 @@ use crate::limits::{
 };
 #[cfg(unix)]
 use crate::limits::{UNTRUSTED_CA_ROOT_DIR, UNTRUSTED_CA_ROOT_FILE};
-use crate::model::{CaRoot, Issuer, RawIssuer, RawTls, Tls};
+use crate::model::{CaRoot, Issuer, RawIssuer, RawTls, RawUpstreamTls, Tls, UpstreamTls};
 use crate::validate::{check_host, check_raw_path};
 #[cfg(not(unix))]
 use core_config::error::ConfigError;
@@ -46,6 +46,10 @@ pub const NOT_ONLY_CERTIFICATES: &str = "ca_root_file holds a section that is no
 
 
 pub const NOT_X509: &str = "ca_root_file holds a certificate section that is not an X.509 certificate";
+
+
+/// The one refusal text of a route's `upstream_tls`: never the path, the bytes or the cause.
+pub const BAD_UPSTREAM_TLS: &str = "invalid upstream_tls";
 
 
 pub const BAD_HSTS: &str = "invalid hsts_max_age_seconds";
@@ -128,8 +132,8 @@ pub fn is_x509(der: &[u8]) -> bool {
 }
 
 
-/// The certificates of `text` re-encoded as PEM, nothing else of the text; a section that is not a certificate or a malformed one refuses it all.
-pub fn check_pem(text: &str) -> Result<String, &'static str> {
+/// The certificates of `text` as DER; a section that is not a certificate or a malformed one refuses it all.
+pub fn check_der(text: &str) -> Result<Vec<CertificateDer<'_>>, &'static str> {
     if stray_marker(text) {
         Err(NOT_ONLY_CERTIFICATES)?;
     }
@@ -143,8 +147,27 @@ pub fn check_pem(text: &str) -> Result<String, &'static str> {
     } else if !certificates.iter().all(|der| is_x509(der)) {
         Err(NOT_X509)
     } else {
-        Ok(certificates.iter().map(|der| encode_certificate(der)).collect())
+        Ok(certificates)
     }
+}
+
+
+/// The certificates of `text` re-encoded as PEM, nothing else of the text; a section that is not a certificate or a malformed one refuses it all.
+pub fn check_pem(text: &str) -> Result<String, &'static str> {
+    check_der(text).map(|certificates| certificates.iter().map(|der| encode_certificate(der)).collect())
+}
+
+
+/// The backend TLS of a route: the CA file read through the judged path, certificates only, and a DNS server name; any failure is one fixed text.
+pub fn check_upstream_tls(raw: RawUpstreamTls) -> Result<UpstreamTls, &'static str> {
+    let path = check_raw_path(&raw.ca_file).map_err(|_| BAD_UPSTREAM_TLS)?;
+    let text = read_root_text(path).map_err(|_| BAD_UPSTREAM_TLS)?;
+    let certificates = check_der(&text).map_err(|_| BAD_UPSTREAM_TLS)?;
+    let server_name = check_host(&raw.server_name).map_err(|_| BAD_UPSTREAM_TLS)?;
+    Ok(UpstreamTls {
+        root_ca_pool: certificates.iter().map(|der| BASE64.encode(der)).collect(),
+        server_name,
+    })
 }
 
 

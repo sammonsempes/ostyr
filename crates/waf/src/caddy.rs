@@ -108,6 +108,7 @@ pub struct Http {
 #[derive(Debug, Serialize)]
 pub struct Server {
     pub listen: Vec<String>,
+    pub protocols: Vec<&'static str>,
     pub automatic_https: AutomaticHttps,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tls_connection_policies: Vec<ConnectionPolicy>,
@@ -177,6 +178,23 @@ pub struct Handler {
     pub upstreams: Vec<Upstream>,
     pub health_checks: HealthChecks,
     pub headers: Headers,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport: Option<Transport>,
+}
+
+
+/// The HTTP transport to the backend with TLS verified against the pinned pool: there is no `insecure_skip_verify` field.
+#[derive(Debug, Serialize)]
+pub struct Transport {
+    pub protocol: &'static str,
+    pub tls: TransportTls,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct TransportTls {
+    pub root_ca_pool: Vec<String>,
+    pub server_name: String,
 }
 
 
