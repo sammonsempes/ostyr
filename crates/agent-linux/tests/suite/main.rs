@@ -1,6 +1,8 @@
 #![cfg(unix)]
 mod capabilities;
+mod carrier;
 mod cursor;
+mod cycles;
 #[cfg(target_os = "linux")]
 mod dispatch;
 mod exec_events;

@@ -52,10 +52,17 @@ async fn a_run_reads_the_keys_file_through_the_judge_and_refuses_one_in_a_user_d
         executed_file: at("executed.log"),
     };
     let dirs = open_spool_dirs_judged(&agent, accept_acl, accept_any_entries)?;
-    let failure = run_once(&agent, &dirs, &Executors::default(), &instant_pause, &HoldDown::default())
-        .await
-        .err()
-        .ok_or("the run was accepted")?;
+    let failure = run_once(
+        &agent,
+        &dirs,
+        &Executors::default(),
+        &instant_pause,
+        &HoldDown::default(),
+        &std::sync::Arc::default(),
+    )
+    .await
+    .err()
+    .ok_or("the run was accepted")?;
     assert!(failure.contains("keys.yaml") && failure.contains("not a trusted principal"), "{failure}");
     Ok(())
 }

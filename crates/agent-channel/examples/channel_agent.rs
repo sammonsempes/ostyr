@@ -3,6 +3,7 @@ use agent_channel::agent_app::{platform_agent_loader, run_agent};
 use agent_channel::model::Executors;
 use agent_channel::relay::{is_held, HoldDown};
 use agent_channel::spool_dirs::open_spool_dirs;
+use agent_command::model::ResetMemory;
 use std::error::Error;
 use std::io::{stdout, Write};
 use std::path::Path;
@@ -26,6 +27,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let file = platform_agent_loader()(Path::new(&path))?;
     let dirs = open_spool_dirs(&file)?;
     let hold = HoldDown::default();
+    let memory = std::sync::Arc::new(ResetMemory::default());
     for run in 0..runs {
         match run_agent(
             &file,
@@ -33,6 +35,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             &|delay: Duration| Box::pin(tokio::time::sleep(delay)),
             &Executors::default(),
             &hold,
+            &memory,
         )
         .await
         {

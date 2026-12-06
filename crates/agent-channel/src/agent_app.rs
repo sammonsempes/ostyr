@@ -13,6 +13,7 @@ use crate::tls::{client_config_with, platform_readers};
 use crate::types::{AgentLoader, DialFn, ExecuteFn, PauseFn, SharedClientConfig, StopFuture};
 use agent_command::cli::seconds_since_epoch;
 use agent_command::keys::keys_state;
+pub use agent_command::model::ResetMemory;
 use agent_command::model::{Action, Command, Verifier};
 use agent_command::verify::open_verifier;
 use core_audit::log::{open_file_log, owner_only};
@@ -425,8 +426,9 @@ pub async fn run_agent(
     pause: &PauseFn,
     executors: &Executors<'_>,
     hold: &HoldDown,
+    memory: &Arc<ResetMemory>,
 ) -> Result<AgentOutcome, AppError> {
-    run_agent_with(file, checked, pause, executors, hold, &platform_readers()).await
+    run_agent_with(file, checked, pause, executors, hold, memory, &platform_readers()).await
 }
 
 
@@ -437,6 +439,7 @@ pub async fn run_agent_with(
     pause: &PauseFn,
     executors: &Executors<'_>,
     hold: &HoldDown,
+    memory: &Arc<ResetMemory>,
     readers: &FileReaders,
 ) -> Result<AgentOutcome, AppError> {
     let addresses = endpoint_addresses(file)?;
@@ -467,7 +470,7 @@ pub async fn run_agent_with(
     .await??;
     let _watch = watch_files(Arc::clone(&keys), std::slice::from_ref(&file.keys_file), debounce())?;
     let _signals = keep_signals(Arc::clone(&keys))?;
-    let verifier = open_verifier(&file.agent_id, &file.tenant, keys, &file.state_file)?;
+    let verifier = open_verifier(&file.agent_id, &file.tenant, keys, &file.state_file, memory, now_seconds())?;
     let worker = start_worker(&file.executed_file)?;
     let sender = worker.sender;
     let execute = |command: Command| dispatch_command(&sender, executors, command);
