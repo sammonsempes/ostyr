@@ -13,7 +13,7 @@ use pg_fake::types::Handler;
 use rcgen::SanType;
 use sla_report::error::StoreError;
 use sla_report::model::{NewReport, StoreOutcome};
-use sla_report::session::{migrate_store, open_session, pg_call, pg_rows, session_store, StoreLink};
+use sla_report::session::{migrate_store, open_session, pg_call, pg_rows, pg_rows_fn, session_store, StoreLink};
 use sla_report::store::STORE_SQL;
 use std::io::{self, Write};
 use std::net::TcpListener;
@@ -386,5 +386,32 @@ fn a_database_failure_is_logged_by_category_and_never_with_the_driver_text() -> 
             .iter()
             .for_each(|marker| assert!(!lowered.contains(marker), "{marker} in {text}"));
     });
+    Ok(())
+}
+
+
+#[test]
+fn the_read_runner_binds_the_tenant_first_and_returns_text_rows() -> TestResult {
+    let mut pg = start_fake(
+        handler(|sql| {
+            if sql.contains("FROM sla_report") {
+                Reply::Rows(vec![vec!["7".to_owned()]])
+            } else {
+                Reply::Done
+            }
+        }),
+        (STATEMENT_SECONDS, STATEMENT_SECONDS),
+    )?;
+    let link = link(pg.dir.path(), false)?;
+    let session = open_session(&link)?;
+    let client = Arc::new(session.client);
+    let rows = pg_rows_fn(Arc::clone(&client), Duration::from_secs(STATEMENT_SECONDS));
+    let scope = tenant_scope("acme")?;
+    let found = link
+        .runtime
+        .block_on(rows(scope, sla_report::read::GET_SQL, vec!["weekly_20261001T000000Z".to_owned()]))?;
+    assert_eq!(found, vec![vec!["7".to_owned()]]);
+    let seen = bound(&mut pg);
+    assert_eq!(seen, vec!["PARAMS acme|weekly_20261001T000000Z".to_owned()]);
     Ok(())
 }
