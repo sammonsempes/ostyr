@@ -42,8 +42,8 @@ pub fn neutralise_cell(cell: &str) -> String {
 pub fn csv_record(line: &ReportLine) -> [String; CSV_COLUMNS] {
     [
         neutralise_cell(&line.name),
-        line.objective_percent.clone(),
-        line.availability_percent.as_deref().unwrap_or("").to_string(),
+        neutralise_cell(&line.objective_percent),
+        neutralise_cell(line.availability_percent.as_deref().unwrap_or("")),
         line.budget_used_seconds.to_string(),
         line.budget_allowed_seconds.to_string(),
         line.down_seconds.to_string(),

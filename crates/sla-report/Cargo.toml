@@ -6,7 +6,10 @@ license.workspace = true
 publish = false
 
 [dependencies]
+axum = "0.8"
+core-api = { version = "0.0.0", path = "../core-api" }
 core-audit = { version = "0.0.0", path = "../core-audit" }
+core-auth = { version = "0.0.0", path = "../core-auth" }
 core-config = { version = "0.0.0", path = "../core-config" }
 core-pg = { version = "0.0.0", path = "../core-pg" }
 csv = "1"
@@ -17,16 +20,18 @@ siem-schema = { version = "0.0.0", path = "../siem-schema" }
 tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", features = ["formatting"] }
-tokio = { version = "1", features = ["rt", "time"] }
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 tokio-postgres = "0.7"
 tracing = "0.1"
 tracing-subscriber = "0.3"
+utoipa = { version = "5", features = ["axum_extras"] }
 visible-text = { version = "0.0.0", path = "../visible-text" }
 
 
 [dev-dependencies]
+tower = { version = "0.5", default-features = false, features = ["util"] }
 socket2 = "0.6"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "test-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "test-util"] }
 pg-fake = { version = "0.0.0", path = "../pg-fake" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 unicode-properties = { version = "0.1", default-features = false, features = ["general-category"] }

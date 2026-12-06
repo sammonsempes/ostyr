@@ -41,5 +41,17 @@ pub type EarlyStream = crate::serve::NoSignals;
 pub type ExecFn<'a> = dyn Fn(&'static str, Vec<String>) -> Result<Vec<Vec<String>>, StoreError> + 'a;
 
 
+pub type RowsFuture = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Vec<String>>, core_pg::error::PgError>> + Send>>;
+
+
+/// Runs one read statement for a tenant: the tenant is bound as `$1`, the parameters start at `$2`, every column comes back as text.
+pub type RowsFn = std::sync::Arc<dyn Fn(core_pg::scope::TenantScope, &'static str, Vec<String>) -> RowsFuture + Send + Sync>;
+
+
 /// Stores one finished report for the service tenant.
 pub type StoreFn<'a> = dyn Fn(&NewReport) -> Result<StoreOutcome, StoreError> + 'a;
+
+
+/// Renders the CSV answer of a decoded report while the read permit is held.
+pub type CsvRender =
+    fn(&crate::api_model::SlaState, &crate::api_model::StoredBody, usize) -> Result<axum::response::Response, core_api::model::ApiError>;

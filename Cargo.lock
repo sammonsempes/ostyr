@@ -7033,7 +7033,10 @@ dependencies = [
 name = "sla-report"
 version = "0.0.0"
 dependencies = [
+ "axum",
+ "core-api",
  "core-audit",
+ "core-auth",
  "core-config",
  "core-pg",
  "csv",
@@ -7051,9 +7054,11 @@ dependencies = [
  "time",
  "tokio",
  "tokio-postgres",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "unicode-properties",
+ "utoipa",
  "visible-text",
 ]
 
