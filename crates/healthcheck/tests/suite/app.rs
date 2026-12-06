@@ -7,6 +7,9 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 
+const NOT_FOUND: u16 = 404;
+
+
 struct FailingWriter;
 
 
@@ -48,6 +51,8 @@ fn args(words: &[&str]) -> Vec<OsString> {
 fn run_dispatches_each_mode() -> io::Result<()> {
     assert_eq!(run(&args(&["tcp", "127.0.0.1:1", "500"]), connect_ok, stat_file, now), Outcome::Ok);
     assert_eq!(run(&args(&["file-age", "/x", "5"]), connect_ok, stat_file, now), Outcome::Ok);
+    let missing_ca = args(&["https", "127.0.0.1:1", "platform", "/absent-ca.pem", "/health", "500"]);
+    assert_eq!(run(&missing_ca, connect_ok, stat_file, now), Outcome::Ca);
     assert_eq!(run(&args(&["nope"]), connect_ok, stat_file, now), Outcome::Usage);
     Ok(())
 }
@@ -64,6 +69,10 @@ fn every_line_is_fixed_text() -> io::Result<()> {
         (Outcome::NotRegular, "not a regular file"),
         (Outcome::Future, "future"),
         (Outcome::Usage, "usage"),
+        (Outcome::Ca, "ca"),
+        (Outcome::Tls, "tls"),
+        (Outcome::BadReply, "bad reply"),
+        (Outcome::Status(NOT_FOUND), "status 404"),
         (Outcome::Failed(ErrorKind::PermissionDenied), "failed PermissionDenied"),
     ];
     lines.iter().for_each(|(outcome, text)| assert_eq!(outcome.to_string(), *text));

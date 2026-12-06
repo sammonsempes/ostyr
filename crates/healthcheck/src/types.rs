@@ -1,4 +1,4 @@
-use crate::model::FileFacts;
+use crate::model::{FileFacts, Outcome};
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -12,3 +12,6 @@ pub type StatFn = fn(&Path) -> io::Result<FileFacts>;
 
 
 pub type NowFn = fn() -> SystemTime;
+
+
+pub type Probe<Value> = Result<Value, Outcome>;
