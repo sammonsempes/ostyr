@@ -13,6 +13,7 @@ pub mod gate;
 pub mod gate_model;
 pub mod keys;
 pub mod model;
+pub mod pair;
 pub mod replay;
 pub mod sign;
 pub mod token;

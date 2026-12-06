@@ -15,6 +15,13 @@ pub const MAX_LIFETIME_SECONDS: u64 = 120;
 pub const MAX_TOKEN_BYTES: usize = 512;
 
 
+pub const ISSUE_LIFETIME_SECONDS: u64 = 60;
+
+
+/// A compile-time check: the subtraction underflows, and the build fails, when the issue lifetime exceeds the verifier maximum.
+const _: u64 = MAX_LIFETIME_SECONDS - ISSUE_LIFETIME_SECONDS;
+
+
 pub const DEFAULT_LIVE_TOKENS: usize = 10_000;
 
 
@@ -58,6 +65,10 @@ pub const SESSION_ID_LENGTH: usize = 16;
 
 
 pub const IDENTIFIER_COUNT: usize = 2;
+
+
+/// A pair draws its session id, viewer nonce and device nonce in one buffer.
+pub const PAIR_IDENTIFIER_COUNT: usize = 3;
 
 
 pub const RELAY_SIGNING_CONTEXT: &[u8] = b"ostyr-relay-token-v1\0";
@@ -255,6 +266,15 @@ pub enum RendezvousUnion {
 pub struct RendezvousMessage {
     #[prost(oneof = "RendezvousUnion", tags = "18")]
     pub union: Option<RendezvousUnion>,
+}
+
+
+/// A viewer token and a device token of one session; no `Debug` and no `Display`, so a token never reaches a log or an error.
+pub struct IssuedPair {
+    pub session_id: [u8; SESSION_ID_LENGTH],
+    pub viewer_token: String,
+    pub device_token: String,
+    pub expires_at: u64,
 }
 
 
