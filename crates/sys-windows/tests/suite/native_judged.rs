@@ -261,7 +261,7 @@ fn a_directory_is_refused_as_a_file() -> TestResult {
     lock_directory(&directory)?;
     let verdict = open_judged_secret(&directory).map(drop);
     assert!(
-        matches!(verdict, Err(DirAclError::NotRegularFile { .. }) | Err(DirAclError::Open { .. })),
+        matches!(verdict, Err(DirAclError::NotRegularFile { .. }) | Err(DirAclError::FileOpen { .. })),
         "{verdict:?}"
     );
     Ok(())
@@ -278,6 +278,6 @@ fn a_file_held_open_for_writing_is_in_use_and_a_missing_one_is_an_open_failure()
     drop(writer);
     open_judged_secret(&file)?;
     let missing = open_judged_secret(&leaf.join("absent.key")).map(drop);
-    assert!(matches!(missing, Err(DirAclError::Open { .. })), "{missing:?}");
+    assert!(matches!(missing, Err(DirAclError::FileOpen { .. })), "{missing:?}");
     Ok(())
 }

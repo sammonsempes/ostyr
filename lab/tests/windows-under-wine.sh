@@ -57,6 +57,7 @@ readonly SKIPS=(
     "sys-windows|sixty_spawns_against_concurrent_sibling_commands_never_hang|Wine cmd.exe spawns are too slow for the hang guard"
     "sys-windows|a_reader_blocked_in_a_read_ends_with_the_close|Wine's pseudo-console delivers no output"
     "sys-windows|a_shell_computes_a_sum_and_the_result_is_read_back|Wine's pseudo-console delivers no output"
+    "agent-channel|the_real_workspace_enables_the_feature_only_through_dev_dependencies|Wine cannot run the host cargo (windows-latest runs it)"
     "sys-windows|the_shell_environment_is_exactly_the_fixed_list|Wine's pseudo-console delivers no output"
     "sys-windows|a_duplicated_pipe_end_cannot_hang_the_close|Wine's pseudo-console delivers no output"
     "sys-windows|a_breakaway_from_inside_the_session_is_refused|Wine's pseudo-console delivers no output"
@@ -103,6 +104,73 @@ else
     echo "clippy ($TARGET, ${CLIPPY_CRATES[*]}): failed ($(grep -m1 -A1 -E '^(error|warning)' "$clippy_log" | tr '\n' ' '), see $clippy_log)"
     failed_total=$((failed_total + 1))
 fi
+readonly UNJUDGED_NAMES=(client_config plain_readers load_agent_file keys_loader open_keys_engine)
+alone_log="$LOG_DIR/agent-windows-alone.log"
+tree_log="$LOG_DIR/agent-windows-tree.log"
+if cargo check --locked --target "$TARGET" -p agent-windows --lib --bins >"$alone_log" 2>&1 \
+    && cargo clippy --locked --all-targets --target "$TARGET" -p agent-windows -- -D warnings >>"$alone_log" 2>&1 \
+    && cargo clippy --locked --target "$TARGET" -p agent-channel --lib -- -D warnings >>"$alone_log" 2>&1 \
+    && cargo clippy --locked --target "$TARGET" -p agent-command --lib -- -D warnings >>"$alone_log" 2>&1 \
+    && cargo tree --locked -e normal,build,features --target "$TARGET" -p agent-windows >"$tree_log" 2>>"$alone_log" \
+    && [ "$(grep -c 'unjudged-files' "$tree_log")" -eq 0 ]; then
+    echo "agent-windows alone and the featureless libraries ($TARGET): passed (resolved tree names no unjudged-files)"
+else
+    echo "agent-windows alone and the featureless libraries ($TARGET): failed ($(grep -m1 -A1 -E '^(error|warning)' "$alone_log" | tr '\n' ' ')$(grep -m1 'unjudged-files' "$tree_log" 2>/dev/null | sed 's/^/resolved tree names unjudged-files: /'), see $alone_log)"
+    failed_total=$((failed_total + 1))
+fi
+
+probe_dir="$ROOT/target/unjudged-probe"
+probe_log="$LOG_DIR/unjudged-probe.log"
+rm -rf "$probe_dir"
+mkdir -p "$probe_dir/src"
+cp "$ROOT/Cargo.lock" "$probe_dir/Cargo.lock"
+cat >"$probe_dir/Cargo.toml" <<PROBE
+[package]
+name = "unjudged-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+agent-channel = { path = "$ROOT/crates/agent-channel" }
+agent-command = { path = "$ROOT/crates/agent-command" }
+
+[workspace]
+PROBE
+cat >"$probe_dir/src/lib.rs" <<'PROBE'
+pub fn probe_client_config() {
+    agent_channel::tls::client_config();
+}
+
+pub fn probe_plain_readers() {
+    agent_channel::tls::plain_readers();
+}
+
+pub fn probe_load_agent_file() {
+    agent_channel::agent_app::load_agent_file();
+}
+
+pub fn probe_keys_loader() {
+    agent_command::keys::keys_loader();
+}
+
+pub fn probe_open_keys_engine() {
+    agent_command::keys::open_keys_engine();
+}
+PROBE
+(cd "$probe_dir" && cargo check --offline --target "$TARGET") >"$probe_log" 2>&1
+probe_errors=$(grep -cE '^error\[E04(25|32)\]' "$probe_log")
+probe_missing=""
+for name in "${UNJUDGED_NAMES[@]}"; do
+    grep -qE "^error\[E0425\]: cannot find function \`$name\` in module" "$probe_log" || probe_missing="$probe_missing $name"
+done
+if [ "$probe_errors" -eq 5 ] && [ -z "$probe_missing" ]; then
+    echo "unjudged probe ($TARGET): passed (exactly five names refused, one error each)"
+else
+    echo "unjudged probe ($TARGET): failed ($probe_errors errors, not refused:$probe_missing, see $probe_log)"
+    failed_total=$((failed_total + 1))
+fi
+
 for crate in "${crates[@]}"; do
     log="$LOG_DIR/$crate.log"
     skip_args=()

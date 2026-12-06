@@ -313,7 +313,7 @@ fn a_sharing_violation_is_in_use_and_any_other_failure_keeps_only_its_kind() -> 
     let other = open_error(path, &io::Error::new(io::ErrorKind::NotFound, "secret peer text"));
     assert!(matches!(
         other,
-        DirAclError::Open {
+        DirAclError::FileOpen {
             kind: io::ErrorKind::NotFound,
             ..
         }
@@ -353,11 +353,26 @@ fn a_read_stops_one_byte_past_the_cap_and_names_the_file() -> TestResult {
     let broken = read_judged(&mut Broken, path, MAX_BYTES).err().ok_or("read did not fail")?;
     assert!(matches!(
         broken,
-        DirAclError::Open {
+        DirAclError::FileRead {
             kind: io::ErrorKind::PermissionDenied,
             ..
         }
     ));
     assert!(!format!("{broken:?}{broken}").contains("secret peer text"));
+    Ok(())
+}
+
+
+#[test]
+fn a_file_open_and_a_file_read_have_fixed_texts_and_no_source() -> TestResult {
+    let path = Path::new("agent.key");
+    let open = open_error(path, &io::Error::new(io::ErrorKind::NotFound, "secret peer text"));
+    let read = read_judged(&mut Broken, path, MAX_BYTES).err().ok_or("read did not fail")?;
+    assert_eq!(open.to_string(), "cannot open agent.key to read it: NotFound");
+    assert_eq!(read.to_string(), "cannot read agent.key: PermissionDenied");
+    assert_eq!(format!("{open:?}"), r#"FileOpen { path: "agent.key", kind: NotFound }"#);
+    assert_eq!(format!("{read:?}"), r#"FileRead { path: "agent.key", kind: PermissionDenied }"#);
+    assert!(std::error::Error::source(&open).is_none());
+    assert!(std::error::Error::source(&read).is_none());
     Ok(())
 }

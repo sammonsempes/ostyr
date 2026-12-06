@@ -1,9 +1,13 @@
 use crate::error::KeyFileError;
 use crate::model::{KeyClass, RawKey, RawKeyFile, TrustedKey, TrustedKeys, ACTION_NAMES, EXCLUSIVE_ACTIONS, SENSITIVE_ACTION_NAMES};
 use core_config::error::ConfigError;
+#[cfg(any(unix, feature = "unjudged-files"))]
 use core_config::load::load_file;
+#[cfg(any(unix, feature = "unjudged-files"))]
 use core_config::reload::{open_engine, ReloadContext, ReloadEngine};
-use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
+#[cfg(any(unix, feature = "unjudged-files"))]
+use core_config::types::SharedAuditFn;
+use core_config::types::{ConfigState, LoaderFn};
 use data_encoding::HEXLOWER;
 use ed25519_dalek::{VerifyingKey, PUBLIC_KEY_LENGTH};
 use std::collections::{BTreeMap, BTreeSet};
@@ -132,6 +136,7 @@ pub fn keys_state(keys: &TrustedKeys) -> ConfigState {
 }
 
 
+#[cfg(any(unix, feature = "unjudged-files"))]
 pub fn keys_loader(path: PathBuf) -> Box<LoaderFn<TrustedKeys>> {
     Box::new(move || load_file::<TrustedKeys>(&path))
 }
@@ -155,6 +160,7 @@ pub fn keys_loader_judged(path: PathBuf) -> Box<LoaderFn<TrustedKeys>> {
 }
 
 
+#[cfg(any(unix, feature = "unjudged-files"))]
 pub fn open_keys_engine(path: PathBuf, audit: Box<SharedAuditFn>, context: ReloadContext) -> Result<ReloadEngine<TrustedKeys>, ConfigError> {
     open_engine(keys_loader(path), keys_state, Vec::new(), audit, context)
 }
