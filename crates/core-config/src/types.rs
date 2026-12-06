@@ -58,3 +58,12 @@ pub type NameEqFn = fn(&OsStr, &OsStr) -> bool;
 
 
 pub type PathCheckFn = fn(&Path) -> Result<(), crate::error::WatchError>;
+
+
+/// The open of a heartbeat path, injected so that a failing open can be tested.
+pub type OpenFn = fn(&Path) -> std::io::Result<std::fs::File>;
+
+
+/// The metadata of an opened heartbeat handle, injected so that a failing inspection can be tested.
+#[cfg(unix)]
+pub type InspectFn = fn(&std::fs::File) -> std::io::Result<std::fs::Metadata>;
