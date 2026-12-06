@@ -55,7 +55,7 @@ jobs:
           cargo clippy --locked --all-targets -p agent-windows -- -D warnings
           cargo clippy --locked -p agent-channel --lib -- -D warnings
           cargo clippy --locked -p agent-command --lib -- -D warnings
-          cargo tree --locked -e normal,build,features --target x86_64-pc-windows-msvc -p agent-windows > agent-windows-tree.txt
+          cargo tree --locked -e normal,build --target x86_64-pc-windows-msvc -p agent-windows -f '{p} {f}' > agent-windows-tree.txt
           if grep -q 'unjudged-files' agent-windows-tree.txt; then echo "agent-windows resolves unjudged-files"; grep 'unjudged-files' agent-windows-tree.txt; exit 1; fi
       - name: Run the tests of agent-channel
         shell: bash

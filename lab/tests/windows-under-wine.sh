@@ -111,7 +111,7 @@ if cargo check --locked --target "$TARGET" -p agent-windows --lib --bins >"$alon
     && cargo clippy --locked --all-targets --target "$TARGET" -p agent-windows -- -D warnings >>"$alone_log" 2>&1 \
     && cargo clippy --locked --target "$TARGET" -p agent-channel --lib -- -D warnings >>"$alone_log" 2>&1 \
     && cargo clippy --locked --target "$TARGET" -p agent-command --lib -- -D warnings >>"$alone_log" 2>&1 \
-    && cargo tree --locked -e normal,build,features --target "$TARGET" -p agent-windows >"$tree_log" 2>>"$alone_log" \
+    && cargo tree --locked -e normal,build --target "$TARGET" -p agent-windows -f '{p} {f}' >"$tree_log" 2>>"$alone_log" \
     && [ "$(grep -c 'unjudged-files' "$tree_log")" -eq 0 ]; then
     echo "agent-windows alone and the featureless libraries ($TARGET): passed (resolved tree names no unjudged-files)"
 else
