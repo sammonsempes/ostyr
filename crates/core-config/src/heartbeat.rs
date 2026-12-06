@@ -15,7 +15,7 @@ use std::os::fd::OwnedFd;
 #[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use tracing::{info, warn};
 
@@ -290,6 +290,150 @@ pub fn next_state(state: HeartbeatState, outcome: Result<(), HeartbeatError>) ->
 /// One touch of the heartbeat file; a failure never stops the service.
 pub fn beat(path: &Path, now: SystemTime, state: HeartbeatState) -> HeartbeatState {
     next_state(state, touch(path, now))
+}
+
+
+/// The longest wait before a round that follows an unreached one, in seconds.
+pub const UNREACHED_RETRY_SECONDS: u64 = 300;
+
+
+/// The essential stores a round may call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreName {
+    Pg,
+    ClickHouse,
+    Nats,
+}
+
+
+/// The number of essential stores.
+pub const STORE_COUNT: usize = 3;
+
+
+/// Every store in the order the verdict names the first unreached one.
+pub const ALL_STORES: [StoreName; STORE_COUNT] = [StoreName::Pg, StoreName::ClickHouse, StoreName::Nats];
+
+
+/// What one round did with one store: called, and whether at least one call returned `Ok`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreRecord {
+    pub store: StoreName,
+    pub called: bool,
+    pub ok: bool,
+}
+
+
+/// The per-store record of one round, one slot per store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoundRecord {
+    pub stores: [StoreRecord; STORE_COUNT],
+}
+
+
+/// Whether the last round reached its stores; the first verdict once serving is `Reached`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Verdict {
+    #[default]
+    Reached,
+    Unreached {
+        store: StoreName,
+    },
+}
+
+
+/// The current verdict and how many times it has changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VerdictState {
+    pub verdict: Verdict,
+    pub changes: u64,
+}
+
+
+pub fn empty_slot(store: StoreName) -> StoreRecord {
+    StoreRecord {
+        store,
+        called: false,
+        ok: false,
+    }
+}
+
+
+/// A cleared record for a new round.
+pub fn round_start() -> RoundRecord {
+    RoundRecord {
+        stores: ALL_STORES.map(empty_slot),
+    }
+}
+
+
+/// Notes one call to a store; `ok` sticks once any call of the round returned `Ok`.
+pub fn record_call(record: &mut RoundRecord, store: StoreName, ok: bool) {
+    record.stores.iter_mut().filter(|slot| slot.store == store).for_each(|slot| {
+        slot.called = true;
+        slot.ok |= ok;
+    });
+}
+
+
+/// Notes the result of one call without reading the value or the error.
+pub fn record_result<Value, Failure>(record: &mut RoundRecord, store: StoreName, result: &Result<Value, Failure>) {
+    record_call(record, store, result.is_ok());
+}
+
+
+/// A store called with no `Ok` answer is unreached (first in enum order); no call keeps `previous`.
+pub fn round_verdict(record: &RoundRecord, previous: Verdict) -> Verdict {
+    let silent = record.stores.iter().find(|slot| slot.called && !slot.ok);
+    let any_called = record.stores.iter().any(|slot| slot.called);
+    match silent {
+        Some(slot) => Verdict::Unreached { store: slot.store },
+        None if any_called => Verdict::Reached,
+        None => previous,
+    }
+}
+
+
+/// The fixed word that names a store in a log line.
+pub fn store_label(store: StoreName) -> &'static str {
+    match store {
+        StoreName::Pg => "pg",
+        StoreName::ClickHouse => "clickhouse",
+        StoreName::Nats => "nats",
+    }
+}
+
+
+/// Adopts a verdict; a change is logged once in fixed words and counted.
+pub fn next_verdict(state: VerdictState, verdict: Verdict) -> VerdictState {
+    let changed = state.verdict != verdict;
+    let changes = state.changes + u64::from(changed);
+    match verdict {
+        Verdict::Unreached { store } if changed => {
+            let label = store_label(store);
+            warn!(label, changes, "store unreached, heartbeat paused");
+        }
+        Verdict::Reached if changed => info!(changes, "stores reached, heartbeat resumed"),
+        Verdict::Reached | Verdict::Unreached { .. } => {}
+    }
+    VerdictState { verdict, changes }
+}
+
+
+/// A touch only while the verdict is `Reached`.
+pub fn beat_if_reached(path: &Path, now: SystemTime, state: HeartbeatState, verdict: Verdict) -> HeartbeatState {
+    match verdict {
+        Verdict::Reached => beat(path, now, state),
+        Verdict::Unreached { .. } => state,
+    }
+}
+
+
+/// The wait before the next round: capped at `UNREACHED_RETRY_SECONDS` after an unreached one.
+pub fn next_wait(verdict: Verdict, live_interval: Duration) -> Duration {
+    match verdict {
+        Verdict::Reached => live_interval,
+        Verdict::Unreached { .. } => live_interval.min(Duration::from_secs(UNREACHED_RETRY_SECONDS)),
+    }
 }
 
 
