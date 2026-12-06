@@ -3,8 +3,9 @@ use crate::model::{
     Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AttackBodyScan, AttackListView,
     AttackReportView, BackupListView, CaseDetailView, CasePageView, CertDetailView, CertListView, CommentView, DhcpQuery, EventsPageView,
     EventsQuery, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView, LookupView, NewObservable, ObservableListView, OncallAction,
-    OncallAlertView, OncallListView, PostureView, RiskDetailView, RiskListView, ShellListView, ShellQuery, ShellSessionView, SlaBodyScan,
-    SlaListView, SlaReportView, StateAssetView, StateListView, VulnAssetView, VulnListView,
+    OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunScan, PlaybookRunView, PlaybookTrace, PostureView, RiskDetailView,
+    RiskListView, ShellListView, ShellQuery, ShellSessionView, SlaBodyScan, SlaListView, SlaReportView, StateAssetView, StateListView, TraceStepView,
+    VulnAssetView, VulnListView,
 };
 use crate::strings::checked_triage_status;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -1760,6 +1761,97 @@ pub async fn get_sla(client: &ApiClient, source: IpAddr, token: &SecretString, i
 pub async fn get_sla_csv(client: &ApiClient, source: IpAddr, token: &SecretString, id: &str) -> Result<Vec<u8>, ApiFailure> {
     if valid_sla_report_id(id) {
         call_limited(client, source, &format!("sla/reports/{id}/csv"), token, SLA_CSV_LIMIT).await
+    } else {
+        Err(ApiFailure::NotFound)
+    }
+}
+
+
+/// The response-playbooks `MAX_PAGE_SIZE`: sent as `limit` and the pre-scan cap (the module answers 400 above it).
+pub const PLAYBOOK_LIST_LIMIT: usize = 100;
+
+
+/// The most bytes one run reply may hold: the module's stored trace text cap, the API escapes and wraps it.
+pub const PLAYBOOK_RUN_BODY_LIMIT: usize = 262_144;
+
+
+/// More trace elements than this is a fixed line, never a partial trace.
+pub const PLAYBOOK_TRACE_ELEMENTS: usize = 2_048;
+
+
+/// The response-playbooks `MAX_CURSOR_DIGITS` is the SLA one: the cursor is `valid_sla_cursor`.
+pub fn playbook_list_path(cursor: Option<&str>) -> String {
+    cursor.map_or_else(
+        || format!("playbooks/runs?limit={PLAYBOOK_LIST_LIMIT}"),
+        |digits| format!("playbooks/runs?limit={PLAYBOOK_LIST_LIMIT}&cursor={digits}"),
+    )
+}
+
+
+/// A cursor outside the grammar is a 400 without any call; a `next_cursor` outside it is a malformed answer.
+pub async fn list_playbook_runs(
+    client: &ApiClient,
+    source: IpAddr,
+    token: &SecretString,
+    cursor: Option<&str>,
+) -> Result<PlaybookListView, ApiFailure> {
+    match cursor.filter(|digits| !valid_sla_cursor(digits)) {
+        Some(_refused) => Err(ApiFailure::BadRequest),
+        None => {
+            let bytes = call(client, source, Method::GET, &playbook_list_path(cursor), Some(token), None).await?;
+            scan_state_items(&bytes, PLAYBOOK_LIST_LIMIT)?;
+            let list: PlaybookListView = serde_json::from_slice(&bytes)?;
+            match list.next_cursor.as_deref().filter(|digits| !valid_sla_cursor(digits)) {
+                Some(_refused) => Err(ApiFailure::Malformed("next cursor")),
+                None => Ok(list),
+            }
+        }
+    }
+}
+
+
+/// One trace element alone: one that does not decode is `None` and logged by class only (serde's message repeats peer text).
+pub fn decode_trace_step(raw: &RawValue) -> Option<TraceStepView> {
+    serde_json::from_str(raw.get()).map(Some).unwrap_or_else(|failure| {
+        let class = ApiFailure::from(failure);
+        tracing::warn!(class = %class, "playbook trace step unreadable");
+        None
+    })
+}
+
+
+/// The run and its trace: more than `PLAYBOOK_TRACE_ELEMENTS` elements is only counted, otherwise each is decoded alone.
+pub fn playbook_run_view(scan: &PlaybookRunScan) -> PlaybookRunView {
+    let trace = if scan.trace.len() > PLAYBOOK_TRACE_ELEMENTS {
+        PlaybookTrace::TooLarge(scan.trace.len())
+    } else {
+        PlaybookTrace::Steps(scan.trace.iter().map(|raw| decode_trace_step(raw)).collect())
+    };
+    PlaybookRunView {
+        run: PlaybookRunItem {
+            id: scan.id.clone(),
+            alert_id: scan.alert_id.clone(),
+            playbook: scan.playbook.clone(),
+            mode: scan.mode.clone(),
+            outcome: scan.outcome.clone(),
+            steps: scan.steps,
+            created: scan.created,
+        },
+        trace,
+    }
+}
+
+
+/// An id outside the run grammar is a missing run without any call; the path has no query; a reply for another id is malformed.
+pub async fn get_playbook_run(client: &ApiClient, source: IpAddr, token: &SecretString, id: &str) -> Result<PlaybookRunView, ApiFailure> {
+    if valid_id(id) {
+        let bytes = call_limited(client, source, &format!("playbooks/runs/{id}"), token, PLAYBOOK_RUN_BODY_LIMIT).await?;
+        let scan: PlaybookRunScan = serde_json::from_slice(&bytes)?;
+        if scan.id == id {
+            Ok(playbook_run_view(&scan))
+        } else {
+            Err(ApiFailure::Malformed("run id"))
+        }
     } else {
         Err(ApiFailure::NotFound)
     }
