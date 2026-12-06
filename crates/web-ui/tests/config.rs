@@ -29,10 +29,13 @@ const TIMEOUT: u64 = 5;
 const WATCHED_WITH_TLS: usize = 4;
 
 
-const PLAIN_KEYS: usize = 8;
+const PLAIN_KEYS: usize = 9;
 
 
 const GOOD_COUNT: usize = 2;
+
+
+const LISTED_ENTRIES: usize = 2;
 
 
 const HUGE_BYTES: usize = 1_048_577;
@@ -208,5 +211,25 @@ fn connection_and_session_caps_are_settings_with_ranges() -> TestResult {
         ..defaults
     };
     assert!(web_ui::client::prepare(&invalid).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn trusted_forwarders_are_a_setting_checked_by_prepare() -> TestResult {
+    let defaults = load(&yaml("", ""))?;
+    assert!(defaults.trusted_forwarders.is_empty());
+    assert!(web_ui::client::prepare(&defaults)?.forwarders.is_empty());
+    let listed = WebConfig {
+        trusted_forwarders: "10.1.0.0/16, 192.0.2.7".to_owned(),
+        ..defaults.clone()
+    };
+    assert_eq!(web_ui::client::prepare(&listed)?.forwarders.len(), LISTED_ENTRIES);
+    assert_ne!(config_state(&listed), config_state(&defaults));
+    let too_wide = WebConfig {
+        trusted_forwarders: "10.0.0.0/8".to_owned(),
+        ..defaults
+    };
+    assert!(web_ui::client::prepare(&too_wide).is_err());
     Ok(())
 }

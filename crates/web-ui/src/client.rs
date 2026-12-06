@@ -1,6 +1,7 @@
 use crate::config::tls_files;
 use crate::error::{WebError, MAX_SESSIONS, MAX_USER_SESSIONS};
 use crate::model::{ApiClient, ApiSection, Prepared, WebConfig};
+use core_api::config::parse_forwarders;
 use core_api::server::load_tls;
 use core_config::parse::read_text_capped;
 use reqwest::redirect::Policy;
@@ -110,6 +111,7 @@ pub fn check_sessions(count: usize) -> Result<(), WebError> {
 pub fn prepare(config: &WebConfig) -> Result<Prepared, WebError> {
     check_user_sessions(config.max_sessions_per_user)?;
     check_sessions(config.max_sessions)?;
+    let forwarders = parse_forwarders(&config.trusted_forwarders)?;
     let tls = tls_files(config)
         .map(|files| load_tls(&files).map(|loaded| Arc::new(loaded.config)))
         .transpose()?;
@@ -119,5 +121,6 @@ pub fn prepare(config: &WebConfig) -> Result<Prepared, WebError> {
         user_sessions: config.max_sessions_per_user,
         sessions: config.max_sessions,
         login: config.login,
+        forwarders,
     })
 }

@@ -1,6 +1,7 @@
 use crate::error::StartupError;
 use crate::model::{ApiConfig, Limits, OidcFiles, TlsFiles};
 use crate::state::{MAX_TRACKED_ATTEMPTS, MAX_TRACKED_SOURCES, RATE_MAX_REQUESTS, RATE_WINDOW_SECONDS};
+use crate::types::Forwarders;
 use core_config::model::ModuleConfig;
 use core_config::types::BoxError;
 use ipnet::IpNet;
@@ -214,10 +215,10 @@ pub fn parse_forwarder(text: &str) -> Result<IpNet, StartupError> {
 }
 
 
-/// The comma separated `trusted_forwarders` setting (default empty); more than `MAX_TRUSTED_FORWARDERS` entries or an empty entry is refused.
-pub fn forwarders(module: &ModuleConfig) -> Result<Vec<IpNet>, StartupError> {
-    let text = module.settings.get(SETTING_TRUSTED_FORWARDERS).map_or("", |value| value.trim());
-    let entries: Vec<&str> = text.split(',').map(str::trim).filter(|_| !text.is_empty()).collect();
+/// The comma separated `trusted_forwarders` text (empty gives an empty list); more than `MAX_TRUSTED_FORWARDERS` entries or an empty entry is refused.
+pub fn parse_forwarders(text: &str) -> Result<Forwarders, StartupError> {
+    let trimmed = text.trim();
+    let entries: Vec<&str> = trimmed.split(',').map(str::trim).filter(|_| !trimmed.is_empty()).collect();
     if entries.len() > MAX_TRUSTED_FORWARDERS {
         Err(StartupError::OutOfRange {
             name: SETTING_TRUSTED_FORWARDERS,
@@ -227,6 +228,12 @@ pub fn forwarders(module: &ModuleConfig) -> Result<Vec<IpNet>, StartupError> {
     } else {
         entries.into_iter().map(parse_forwarder).collect()
     }
+}
+
+
+/// The `trusted_forwarders` setting of a module (default empty), through `parse_forwarders`.
+pub fn forwarders(module: &ModuleConfig) -> Result<Forwarders, StartupError> {
+    parse_forwarders(module.settings.get(SETTING_TRUSTED_FORWARDERS).map_or("", String::as_str))
 }
 
 

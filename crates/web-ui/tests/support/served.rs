@@ -304,3 +304,64 @@ async fn a_served_config_applies_its_session_caps_from_the_start() -> TestResult
     serving.await??;
     Ok(())
 }
+
+
+const TRUSTED_LOOPBACK: &str = "trusted_forwarders: \"127.0.0.0/24\"\n";
+
+
+const TOO_WIDE: &str = "trusted_forwarders: \"127.0.0.0/8\"\n";
+
+
+#[tokio::test]
+async fn a_reload_of_only_the_trusted_forwarders_applies_and_an_invalid_one_keeps_the_old_list() -> TestResult {
+    let api = start_stub(Mode::Normal).await?;
+    let dir = tempdir()?;
+    let base = format!("http://{}/", api.address);
+    let file = settings_with(&dir, &base, "")?;
+    let running = open_running(&file)?;
+    assert_eq!(login_through(&running.router).await?, StatusCode::SEE_OTHER);
+    settings_with(&dir, &base, TRUSTED_LOOPBACK)?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(running.state.forwarders.load().len(), 1);
+    assert_eq!(login_through(&running.router).await?, StatusCode::BAD_REQUEST);
+    settings_with(&dir, &base, TOO_WIDE)?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Refused { .. }));
+    assert_eq!(running.state.forwarders.load().len(), 1);
+    assert_eq!(login_through(&running.router).await?, StatusCode::BAD_REQUEST);
+    settings_with(&dir, &base, "")?;
+    assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
+    assert!(running.state.forwarders.load().is_empty());
+    assert_eq!(login_through(&running.router).await?, StatusCode::SEE_OTHER);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_served_config_applies_its_trusted_forwarders_from_the_start() -> TestResult {
+    let api = start_stub(Mode::Normal).await?;
+    let dir = tempdir()?;
+    let file = settings_with(&dir, &format!("http://{}/", api.address), TRUSTED_LOOPBACK)?;
+    let handle = ServerHandle::new();
+    let serving = tokio::spawn({
+        let stopping = handle.clone();
+        async move { serve_web(&file, stopping).await }
+    });
+    let address = handle.listening().await.ok_or("not listening")?;
+    let client = reqwest::Client::builder()
+        .use_preconfigured_tls(client_tls(None)?)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    assert_eq!(served_login(&client, address.port(), "alice").await?, StatusCode::BAD_REQUEST);
+    let named = client
+        .post(format!("http://127.0.0.1:{}/login", address.port()))
+        .header("forwarded", "for=192.0.2.1")
+        .header("cookie", "__Host-ostyr_login=abc")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("csrf=abc&username=alice&password=secret")
+        .send()
+        .await?;
+    assert_eq!(named.status(), StatusCode::SEE_OTHER);
+    handle.graceful_shutdown(None);
+    serving.await??;
+    Ok(())
+}

@@ -7,7 +7,7 @@ use crate::api::{
     post_case_observable, post_oncall_change, probe_dhcp, probe_posture, risk_kind, shell_open_filter, valid_asset_cursor, valid_case_id,
     valid_cert_cursor, valid_cursor, valid_events_cursor, valid_events_host, valid_hunt_cursor, valid_id, valid_shell_cursor,
     valid_shell_filter_requester, valid_shell_reference, valid_state_cursor, valid_state_id, valid_vuln_cursor, verdict_filter,
-    DEFAULT_EVENTS_WINDOW, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS, RUN_CHANGED_KEY, SECONDS_PER_DAY,
+    DEFAULT_EVENTS_WINDOW, FORWARDED, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS, RUN_CHANGED_KEY, SECONDS_PER_DAY,
     VERDICT_DEFAULT,
 };
 use crate::error::{ApiFailure, FormRefusal, SessionError};
@@ -36,15 +36,16 @@ use axum::http::header::{
     STRICT_TRANSPORT_SECURITY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, StatusCode};
-use axum::middleware::{from_fn, Next};
+use axum::middleware::{from_fn, from_fn_with_state, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
+use core_api::middleware::{forwarded_address, X_FORWARDED_FOR};
 use maud::Markup;
 use secrecy::SecretString;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::time::timeout;
 use url::form_urlencoded;
 
@@ -85,6 +86,47 @@ pub const NO_WEIGHT: f32 = 0.0;
 
 
 pub const FALLBACK_LANGUAGE: Language = Language::English;
+
+
+/// Counts one forwarding header event and warns when the count is a power of two, so the log stays bounded and never carries header text.
+pub fn note_forwarding(counter: &AtomicU64, what: &'static str) -> u64 {
+    let count = counter.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    if count.is_power_of_two() {
+        tracing::warn!(count, what, "forwarding headers handled");
+    }
+    count
+}
+
+
+/// The source of a request: the TCP peer, unless the peer is a trusted forwarder, which must then name the client (`None`, never its own address).
+pub fn resolve_source(state: &WebState, peer: SocketAddr, headers: &HeaderMap) -> Option<SocketAddr> {
+    let canonical = peer.ip().to_canonical();
+    if state.forwarders.load().iter().any(|network| network.contains(&canonical)) {
+        forwarded_address(headers).map(|address| SocketAddr::new(address, peer.port()))
+    } else {
+        if headers.contains_key(FORWARDED) || headers.contains_key(X_FORWARDED_FOR) {
+            note_forwarding(&state.ignored_forwarding, "ignored");
+        }
+        Some(peer)
+    }
+}
+
+
+/// Outermost layer: replaces the connection address by the forwarded client address of a trusted forwarder, else 400.
+pub async fn forwarding(State(state): State<SharedWeb>, mut request: Request, next: Next) -> Response {
+    let peer = request.extensions().get::<ConnectInfo<SocketAddr>>().map(|connection| connection.0);
+    match peer.map(|address| resolve_source(&state, address, request.headers())) {
+        Some(None) => {
+            note_forwarding(&state.refused_forwarding, "refused");
+            StatusCode::BAD_REQUEST.into_response()
+        }
+        Some(Some(source)) => {
+            request.extensions_mut().insert(ConnectInfo(source));
+            next.run(request).await
+        }
+        None => next.run(request).await,
+    }
+}
 
 
 pub async fn harden(request: Request, next: Next) -> Response {
@@ -1783,6 +1825,7 @@ pub fn build_router(state: SharedWeb) -> Router {
         .route("/language/{code}", post(switch_language))
         .fallback(not_found)
         .layer(from_fn(harden))
+        .layer(from_fn_with_state(state.clone(), forwarding))
         .with_state(state)
 }
 

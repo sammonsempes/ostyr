@@ -16,7 +16,7 @@ use core_config::reload::{ReloadContext, ReloadEngine, Subscriber, RELOAD_DECLAR
 use core_config::types::{BoxError, SharedAuditFn};
 use core_config::watch::watch_files;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
@@ -67,6 +67,9 @@ pub fn new_state(client: ApiClient, limits: WebLimits, clock: ClockFn, wall: Wal
         user_sessions_max: AtomicUsize::new(DEFAULT_USER_SESSIONS),
         sessions_max: AtomicUsize::new(DEFAULT_SESSIONS),
         passkey: AtomicBool::new(false),
+        forwarders: ArcSwap::from_pointee(Vec::new()),
+        ignored_forwarding: AtomicU64::new(0),
+        refused_forwarding: AtomicU64::new(0),
         limits,
         clock,
         wall,
@@ -97,6 +100,7 @@ pub fn apply_pending(state: &WebState, tls: &Option<RustlsConfig>, pending: &Pen
         state.user_sessions_max.store(ready.user_sessions, Ordering::SeqCst);
         state.sessions_max.store(ready.sessions, Ordering::SeqCst);
         state.passkey.store(ready.login == LoginMode::Passkey, Ordering::SeqCst);
+        state.forwarders.store(Arc::new(ready.forwarders));
         tls.iter().zip(ready.tls).for_each(|(handle, config)| handle.reload_from_config(config));
     });
 }
@@ -166,6 +170,7 @@ pub async fn serve_web(settings_file: &Path, handle: ServerHandle) -> Result<(),
     state.user_sessions_max.store(prepared.user_sessions, Ordering::SeqCst);
     state.sessions_max.store(prepared.sessions, Ordering::SeqCst);
     state.passkey.store(prepared.login == LoginMode::Passkey, Ordering::SeqCst);
+    state.forwarders.store(Arc::new(prepared.forwarders));
     let tls = prepared.tls.map(RustlsConfig::from_config);
     let subscriber = reload_subscriber(config.clone(), state.clone(), tls.clone(), PendingRuntime::default());
     let engine = Arc::new(build_engine(config.clone(), settings_file, subscriber, audit));
