@@ -323,6 +323,9 @@ MUTANTS = {
     "oncall_bind_secrets": lambda text: replace_once(text, ONCALL_VOLUME, ONCALL_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
     "oncall_state_shared": lambda text: replace_once(text, ONCALL_VOLUME, "      - state:/var/lib/ostyr-oncall\n"),
     "oncall_uid_reuses_65521": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 65521:65521\n"),
+    "waf_uid_on_other_service": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 61183:61183\n"),
+    "waf_uid_below_waf_floor": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 60705:60705\n"),
+    "waf_uid_in_range_not_top": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 61000:61000\n"),
     "oncall_stop_grace_dropped": lambda text: replace_once(text, "    stop_grace_period: 40s\n", ""),
     "oncall_postgres_wait_dropped": lambda text: replace_in_whole_service(
         text, "\n  oncall:\n", "    depends_on:\n      postgres:\n        condition: service_healthy\n", ""
