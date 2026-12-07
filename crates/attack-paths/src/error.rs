@@ -131,6 +131,18 @@ pub enum TenantError {
     Store(#[from] StoreError),
     #[error("the snapshot changed while it was read")]
     SnapshotChanged,
+    #[error("the snapshot has no valid seal: it must end with the 82 byte seal suffix and hold no other seal key")]
+    InputUnsealed,
+    #[error("the snapshot does not match its seal: it was cut, spliced or changed after it was sealed")]
+    InputSealMismatch,
+    #[error("the snapshot count is missing, not an unsigned integer or not the number of its entries")]
+    InputCountMismatch,
+    #[error("the snapshot capture time is missing, not an RFC 3339 date-time or outside years 0 to 9999")]
+    InputBadCaptured,
+    #[error("the snapshot is older than max_snapshot_age_seconds")]
+    InputStale,
+    #[error("the snapshot capture time is in the future")]
+    InputFromFuture,
     #[error("the blocking task failed")]
     Join(#[from] tokio::task::JoinError),
 }

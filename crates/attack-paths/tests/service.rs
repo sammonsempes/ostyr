@@ -19,6 +19,7 @@ use attack_paths::settings::{
     boxed_reload_audit, load_settings, open_attack_settings, pg_digest, reload_context, settings_state, start_only_field, AttackSettings,
     TenantEntry, MAX_DEADLINE_SECONDS, MAX_INTERVAL_SECONDS, MAX_TENANTS, MIN_INTERVAL_SECONDS,
 };
+use attack_paths::snapshot::{DEFAULT_MAX_SNAPSHOT_AGE_SECONDS, MAX_SNAPSHOT_AGE_SECONDS, MIN_SNAPSHOT_AGE_SECONDS};
 use attack_paths::store::StoreOutcome;
 use attack_paths::tags::sealed_text;
 use attack_paths::types::{Hangups, InterruptWait, ServiceFuture, StopWatchFn};
@@ -46,6 +47,7 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 use tempfile::tempdir;
+use time::OffsetDateTime;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, Semaphore};
 use tracing::dispatcher::{with_default, Dispatch};
@@ -165,7 +167,7 @@ fn tenants_block(dir: &Path, names: &[&str]) -> String {
         .iter()
         .map(|name| {
             format!(
-                "\n  - tenant: {name}\n    snapshot_file: {}\n    tags_file: {}",
+                "\n  - tenant: {name}\n    snapshot_file: {}\n    tags_file: {}\n    require_seal: false",
                 dir.join(format!("{name}.json")).display(),
                 dir.join(format!("{name}.tags.yaml")).display()
             )
@@ -550,8 +552,13 @@ fn entry_of(dir: &Path, name: &str) -> TenantEntry {
         tenant: name.to_owned(),
         snapshot_file: dir.join(format!("{name}.json")),
         tags_file: dir.join(format!("{name}.tags.yaml")),
+        require_seal: false,
+        max_snapshot_age_seconds: DEFAULT_MAX_SNAPSHOT_AGE_SECONDS,
     }
 }
+
+
+const NOW: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
 
 
 const LIMITS: Limits = Limits {
@@ -564,7 +571,7 @@ const LIMITS: Limits = Limits {
 fn a_tenant_is_computed_from_its_snapshot_and_tags() -> TestResult {
     let dir = tempdir()?;
     write_site(dir.path(), CLOSED_PORT, "")?;
-    let computed = compute(&entry_of(dir.path(), "acme"), LIMITS)?;
+    let computed = compute(&entry_of(dir.path(), "acme"), LIMITS, NOW)?;
     assert_eq!(computed.found.paths.len(), 1);
     assert_eq!((computed.gaps.nodes, computed.gaps.edges), (NODES, EDGES));
     assert!(!computed.found.truncated && !computed.gaps.graph_truncated);
@@ -578,7 +585,7 @@ fn an_unreadable_entry_marks_the_report_truncated() -> TestResult {
     let dir = tempdir()?;
     write_site(dir.path(), CLOSED_PORT, "")?;
     fs::write(dir.path().join("acme.json"), SNAPSHOT_WITH_UNREADABLE)?;
-    let computed = compute(&entry_of(dir.path(), "acme"), LIMITS)?;
+    let computed = compute(&entry_of(dir.path(), "acme"), LIMITS, NOW)?;
     assert!(computed.found.truncated && computed.gaps.graph_truncated);
     assert_eq!(computed.found.paths.len(), 1);
     Ok(())
@@ -597,7 +604,7 @@ fn a_tag_naming_a_node_cut_at_the_node_cap_is_skipped_and_counted() -> TestResul
         dir.path().join("acme.tags.yaml"),
         sealed_text(&format!("critical:\n  - \"{}\"\n", node_id(&format!("CN=u{MAX_NODES},DC=lab")))),
     )?;
-    let computed = compute(&entry_of(dir.path(), "acme"), LIMITS)?;
+    let computed = compute(&entry_of(dir.path(), "acme"), LIMITS, NOW)?;
     assert_eq!(computed.gaps.skipped_tags, 1);
     assert!(computed.found.truncated);
     assert_eq!(computed.gaps.nodes, MAX_NODES);
@@ -611,18 +618,18 @@ fn a_missing_or_malformed_input_fails_that_tenant_by_name() -> TestResult {
     write_site(dir.path(), CLOSED_PORT, "")?;
     let entry = entry_of(dir.path(), "acme");
     fs::remove_file(&entry.snapshot_file)?;
-    assert!(matches!(compute(&entry, LIMITS), Err(TenantError::File(ConfigError::Io { .. }))));
+    assert!(matches!(compute(&entry, LIMITS, NOW), Err(TenantError::File(ConfigError::Io { .. }))));
     fs::write(&entry.snapshot_file, "{")?;
-    assert!(matches!(compute(&entry, LIMITS), Err(TenantError::Snapshot(_))));
+    assert!(matches!(compute(&entry, LIMITS, NOW), Err(TenantError::Snapshot(_))));
     fs::write(&entry.snapshot_file, SNAPSHOT)?;
     fs::write(&entry.tags_file, sealed_text("critical:\n  - nowhere\n"))?;
     assert!(matches!(
-        compute(&entry, LIMITS),
+        compute(&entry, LIMITS, NOW),
         Err(TenantError::Tags(TagsError::UnknownNode { index: 0 }))
     ));
     fs::write(&entry.tags_file, tags_text())?;
     let none = Limits { max_depth: 0, max_paths: 1 };
-    assert!(matches!(compute(&entry, none), Err(TenantError::Paths(_))));
+    assert!(matches!(compute(&entry, none, NOW), Err(TenantError::Paths(_))));
     Ok(())
 }
 
@@ -633,7 +640,7 @@ fn a_snapshot_over_its_byte_bound_is_a_named_failure() -> TestResult {
     write_site(dir.path(), CLOSED_PORT, "")?;
     let entry = entry_of(dir.path(), "acme");
     fs::File::create(&entry.snapshot_file)?.set_len(DEFAULT_MAX_BYTES + 1)?;
-    let failure = compute(&entry, LIMITS).err().ok_or("expected a failure")?;
+    let failure = compute(&entry, LIMITS, NOW).err().ok_or("expected a failure")?;
     assert!(matches!(failure, TenantError::SnapshotBound { bound: "bytes", .. }), "{failure}");
     assert!(failure.to_string().contains("bytes"));
     Ok(())
@@ -646,7 +653,7 @@ fn a_tag_file_over_its_cap_is_a_named_failure() -> TestResult {
     write_site(dir.path(), CLOSED_PORT, "")?;
     let entry = entry_of(dir.path(), "acme");
     fs::File::create(&entry.tags_file)?.set_len(MAX_FILE_BYTES + 1)?;
-    let failure = compute(&entry, LIMITS).err().ok_or("expected a failure")?;
+    let failure = compute(&entry, LIMITS, NOW).err().ok_or("expected a failure")?;
     assert!(
         matches!(failure, TenantError::Tags(TagsError::Config(ConfigError::TooLarge { .. }))),
         "{failure}"
@@ -675,7 +682,7 @@ fn a_fifo_in_place_of_the_snapshot_is_refused_without_blocking() -> TestResult {
     let entry = entry_of(dir.path(), "acme");
     fs::remove_file(&entry.snapshot_file)?;
     make_fifo(&entry.snapshot_file)?;
-    let outcome = guarded(move || compute(&entry, LIMITS))?;
+    let outcome = guarded(move || compute(&entry, LIMITS, NOW))?;
     assert!(matches!(outcome, Err(TenantError::File(ConfigError::WatchedFile { .. }))));
     Ok(())
 }
@@ -691,13 +698,13 @@ fn a_symlink_in_place_of_either_input_is_refused_whatever_it_points_to() -> Test
     fs::remove_file(&entry.tags_file)?;
     std::os::unix::fs::symlink(&pipe, &entry.tags_file)?;
     let blocked = entry.clone();
-    let outcome = guarded(move || compute(&blocked, LIMITS))?;
+    let outcome = guarded(move || compute(&blocked, LIMITS, NOW))?;
     assert!(matches!(outcome, Err(TenantError::Tags(TagsError::Config(ConfigError::Io { .. })))));
     fs::remove_file(&entry.tags_file)?;
     fs::write(dir.path().join("real.tags.yaml"), tags_text())?;
     std::os::unix::fs::symlink(dir.path().join("real.tags.yaml"), &entry.tags_file)?;
     assert!(matches!(
-        compute(&entry, LIMITS),
+        compute(&entry, LIMITS, NOW),
         Err(TenantError::Tags(TagsError::Config(ConfigError::Io { .. })))
     ));
     fs::remove_file(&entry.tags_file)?;
@@ -705,7 +712,7 @@ fn a_symlink_in_place_of_either_input_is_refused_whatever_it_points_to() -> Test
     fs::write(dir.path().join("other.json"), SNAPSHOT)?;
     fs::remove_file(&entry.snapshot_file)?;
     std::os::unix::fs::symlink(dir.path().join("other.json"), &entry.snapshot_file)?;
-    assert!(matches!(compute(&entry, LIMITS), Err(TenantError::File(ConfigError::Io { .. }))));
+    assert!(matches!(compute(&entry, LIMITS, NOW), Err(TenantError::File(ConfigError::Io { .. }))));
     Ok(())
 }
 
@@ -760,11 +767,11 @@ fn a_tag_file_cut_while_it_was_read_is_refused_for_that_tenant_by_name() -> Test
     write_site(dir.path(), CLOSED_PORT, "")?;
     let entry = entry_of(dir.path(), "acme");
     fs::write(&entry.tags_file, sealed_text("critical:\n  - nowhere\n"))?;
-    let failure = compute_with(&entry, LIMITS, truncate_tags).err().ok_or("expected a failure")?;
+    let failure = compute_with(&entry, LIMITS, truncate_tags, NOW).err().ok_or("expected a failure")?;
     assert!(matches!(failure, TenantError::Tags(TagsError::Changed)), "{failure}");
     assert_eq!(failure_class(&failure), CLASS_INPUT_CHANGED);
     fs::write(&entry.tags_file, tags_text())?;
-    assert_eq!(compute(&entry, LIMITS)?.found.paths.len(), 1);
+    assert_eq!(compute(&entry, LIMITS, NOW)?.found.paths.len(), 1);
     Ok(())
 }
 
@@ -781,16 +788,16 @@ fn a_tag_file_without_its_trailer_is_incomplete_for_that_tenant_by_name() -> Tes
     let legacy = "critical: []\ncomplete: true\n".to_string();
     [cut_at_line, no_newline, doubled, legacy].iter().try_for_each(|text| -> TestResult {
         fs::write(&entry.tags_file, text)?;
-        let failure = compute(&entry, LIMITS).err().ok_or("expected a failure")?;
+        let failure = compute(&entry, LIMITS, NOW).err().ok_or("expected a failure")?;
         assert_eq!(failure_class(&failure), CLASS_INPUT_INCOMPLETE, "{failure}");
         Ok(())
     })?;
     fs::write(&entry.tags_file, "critical:\n  - a\n")?;
-    let missing = compute(&entry, LIMITS).err().ok_or("expected a failure")?;
+    let missing = compute(&entry, LIMITS, NOW).err().ok_or("expected a failure")?;
     assert!(matches!(missing, TenantError::Tags(TagsError::Incomplete)), "{missing}");
     assert_eq!(failure_class(&missing), CLASS_INPUT_INCOMPLETE);
     fs::write(&entry.tags_file, tags_text())?;
-    assert_eq!(compute(&entry, LIMITS)?.found.paths.len(), 1);
+    assert_eq!(compute(&entry, LIMITS, NOW)?.found.paths.len(), 1);
     Ok(())
 }
 
@@ -802,7 +809,7 @@ fn a_hostile_trailer_reaches_neither_the_error_nor_the_log() -> TestResult {
     let entry = entry_of(dir.path(), "acme");
     let junk = "J".repeat(JUNK_BYTES);
     fs::write(&entry.tags_file, format!("critical: []\ncomplete: sha256:\u{1b}[31m{junk}\n"))?;
-    let failure = compute(&entry, LIMITS).err().ok_or("expected a failure")?;
+    let failure = compute(&entry, LIMITS, NOW).err().ok_or("expected a failure")?;
     assert_eq!(failure_class(&failure), CLASS_INPUT_INCOMPLETE);
     let shown = [failure.to_string(), format!("{failure:?}")];
     assert!(shown.iter().all(|text| !text.contains('\u{1b}') && !text.contains("JJJJ")), "{shown:?}");
@@ -818,7 +825,7 @@ fn a_tag_file_whose_change_time_moved_during_the_read_is_refused() -> TestResult
     let dir = tempdir()?;
     write_site(dir.path(), CLOSED_PORT, "")?;
     let entry = entry_of(dir.path(), "acme");
-    let failure = compute_with(&entry, LIMITS, chmod_tags).err().ok_or("expected a failure")?;
+    let failure = compute_with(&entry, LIMITS, chmod_tags, NOW).err().ok_or("expected a failure")?;
     assert!(matches!(failure, TenantError::Tags(TagsError::Changed)), "{failure}");
     Ok(())
 }
@@ -829,11 +836,11 @@ fn a_snapshot_changed_while_it_was_read_is_refused_by_size_or_by_time() -> TestR
     let dir = tempdir()?;
     write_site(dir.path(), CLOSED_PORT, "")?;
     let entry = entry_of(dir.path(), "acme");
-    let grown = compute_with(&entry, LIMITS, append_snapshot).err().ok_or("expected a failure")?;
+    let grown = compute_with(&entry, LIMITS, append_snapshot, NOW).err().ok_or("expected a failure")?;
     assert!(matches!(grown, TenantError::SnapshotChanged), "{grown}");
     assert_eq!(failure_class(&grown), CLASS_INPUT_CHANGED);
     fs::write(&entry.snapshot_file, SNAPSHOT)?;
-    let touched = compute_with(&entry, LIMITS, touch_snapshot).err().ok_or("expected a failure")?;
+    let touched = compute_with(&entry, LIMITS, touch_snapshot, NOW).err().ok_or("expected a failure")?;
     assert!(matches!(touched, TenantError::SnapshotChanged), "{touched}");
     Ok(())
 }
@@ -845,7 +852,7 @@ fn a_failing_hook_is_a_named_file_error() -> TestResult {
     write_site(dir.path(), CLOSED_PORT, "")?;
     let entry = entry_of(dir.path(), "acme");
     assert!(matches!(
-        compute_with(&entry, LIMITS, failing_hook),
+        compute_with(&entry, LIMITS, failing_hook, NOW),
         Err(TenantError::File(ConfigError::Io { .. }))
     ));
     Ok(())
@@ -861,9 +868,9 @@ fn a_changed_input_fails_one_tenant_and_the_next_one_is_stored() -> TestResult {
     let second = entry_of(dir.path(), "beta");
     fs::write(&second.snapshot_file, SNAPSHOT)?;
     fs::write(&second.tags_file, tags_text())?;
-    let refused = compute_with(&first, LIMITS, truncate_tags).err().ok_or("expected a failure")?;
+    let refused = compute_with(&first, LIMITS, truncate_tags, NOW).err().ok_or("expected a failure")?;
     assert!(matches!(refused, TenantError::Tags(TagsError::Changed)), "{refused}");
-    assert_eq!(compute_with(&second, LIMITS, truncate_tags_of_acme_only)?.found.paths.len(), 1);
+    assert_eq!(compute_with(&second, LIMITS, truncate_tags_of_acme_only, NOW)?.found.paths.len(), 1);
     Ok(())
 }
 
@@ -978,6 +985,8 @@ fn clean() -> GraphGaps {
         graph_truncated: false,
         incomplete_nodes: 0,
         skipped_tags: 0,
+        seal_absent: false,
+        captured_absent: false,
     }
 }
 
@@ -1954,4 +1963,81 @@ async fn a_heartbeat_hard_linked_to_the_audit_log_is_refused_and_left_untouched(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_heartbeat_hard_linked_to_the_pg_settings_is_refused_and_left_untouched() -> TestResult {
     start_refused_for_link("pg.yaml").await
+}
+
+
+fn tenant_yaml(dir: &Path, extra: &str) -> String {
+    format!(
+        "\n  - tenant: acme\n    snapshot_file: {}\n    tags_file: {}{extra}\n",
+        dir.join("acme.json").display(),
+        dir.join("acme.tags.yaml").display()
+    )
+}
+
+
+#[test]
+fn the_seal_and_age_settings_default_to_strict_and_are_bounded_per_tenant() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("a.yaml");
+    fs::write(&file, settings_text(dir.path(), &[("tenants", tenant_yaml(dir.path(), ""))]))?;
+    let loaded = load_settings(&file)?;
+    let entry = loaded.tenants.first().ok_or("no tenant")?;
+    assert!(entry.require_seal);
+    assert_eq!(entry.max_snapshot_age_seconds, DEFAULT_MAX_SNAPSHOT_AGE_SECONDS);
+    let relaxed = tenant_yaml(dir.path(), "\n    require_seal: false\n    max_snapshot_age_seconds: 3600");
+    fs::write(&file, settings_text(dir.path(), &[("tenants", relaxed)]))?;
+    let relaxed_entry = load_settings(&file)?.tenants.into_iter().next().ok_or("no tenant")?;
+    assert!(!relaxed_entry.require_seal && relaxed_entry.max_snapshot_age_seconds == MIN_SNAPSHOT_AGE_SECONDS);
+    [MIN_SNAPSHOT_AGE_SECONDS - 1, MAX_SNAPSHOT_AGE_SECONDS + 1]
+        .iter()
+        .try_for_each(|value| -> TestResult {
+            let text = tenant_yaml(dir.path(), &format!("\n    max_snapshot_age_seconds: {value}"));
+            let refusal = bad_value(dir.path(), &[("tenants", text)])?;
+            assert!(refusal.contains("max_snapshot_age_seconds"), "{refusal}");
+            Ok(())
+        })?;
+    let top = tenant_yaml(dir.path(), &format!("\n    max_snapshot_age_seconds: {MAX_SNAPSHOT_AGE_SECONDS}"));
+    fs::write(&file, settings_text(dir.path(), &[("tenants", top)]))?;
+    assert!(load_settings(&file).is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn a_tenants_seal_and_age_settings_are_live_but_its_name_and_paths_are_not() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("a.yaml");
+    fs::write(&file, settings_text(dir.path(), &[("tenants", tenant_yaml(dir.path(), ""))]))?;
+    let baseline = load_settings(&file)?;
+    let live = tenant_yaml(dir.path(), "\n    require_seal: false\n    max_snapshot_age_seconds: 7200");
+    fs::write(&file, settings_text(dir.path(), &[("tenants", live)]))?;
+    assert_eq!(start_only_field(&baseline, &load_settings(&file)?), None);
+    let renamed = tenants_block(dir.path(), &["other"]);
+    fs::write(&file, settings_text(dir.path(), &[("tenants", renamed)]))?;
+    assert_eq!(start_only_field(&baseline, &load_settings(&file)?), Some("tenants"));
+    let more = tenants_block(dir.path(), &["acme", "beta"]);
+    fs::write(&file, settings_text(dir.path(), &[("tenants", more)]))?;
+    assert_eq!(start_only_field(&baseline, &load_settings(&file)?), Some("tenants"));
+    Ok(())
+}
+
+
+#[test]
+fn a_snapshot_accepted_without_its_seal_or_capture_time_is_logged_each_round() -> TestResult {
+    let unsealed = GraphGaps {
+        seal_absent: true,
+        ..clean()
+    };
+    let uncaptured = GraphGaps {
+        captured_absent: true,
+        ..clean()
+    };
+    let text = captured(|| {
+        report_gaps("acme", &unsealed);
+        report_gaps("beta", &uncaptured);
+    })?;
+    assert!(text.contains("tenant=\"acme\" seal=\"absent\" captured=\"ok\""), "{text}");
+    assert!(text.contains("tenant=\"beta\" seal=\"ok\" captured=\"absent\""), "{text}");
+    assert!(!captured(|| report_gaps("acme", &clean()))?.contains("seal"));
+    Ok(())
 }

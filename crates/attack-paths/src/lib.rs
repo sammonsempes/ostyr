@@ -12,6 +12,7 @@ pub mod report;
 pub mod seal;
 pub mod serve;
 pub mod settings;
+pub mod snapshot;
 pub mod store;
 pub mod tags;
 pub mod types;
