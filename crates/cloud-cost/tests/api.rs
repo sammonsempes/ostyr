@@ -76,7 +76,7 @@ const ACCOUNT_BYTES: usize = 1024;
 const OVER_ACCOUNT_BYTES: usize = 1025;
 
 
-const VALID_UP_TO: usize = 37;
+const VALID_UP_TO: usize = 48271;
 
 
 const MEBIBYTE: u64 = 1_048_576;
