@@ -3,6 +3,7 @@
 use crate::budget::{read_stored, Stored};
 use crate::config::{feeds_loader, feeds_state, feeds_subscriber, validate_feeds, ClickhouseConfig, FeedConfig, FeedsError, FeedsFile};
 use crate::error::TaxiiError;
+use crate::heartbeat::{check_heartbeat, conclude_round, guarded_of, heartbeat_for, pause_beating, pause_of, Heartbeat};
 use crate::limits::{MAX_INTERVAL_SECONDS, MAX_ROUNDS, MIN_INTERVAL_SECONDS, ROUND_CAP_EXIT_CODE};
 use crate::load::{fresh_token, load_rows, migrate_legacy, LoadError, LoadOutcome};
 use crate::model::Ioc;
@@ -15,6 +16,7 @@ use core_audit::error::AuditError;
 use core_audit::log::{append_declared, open_file_log};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
+use core_config::heartbeat::{remove_stale, HeartbeatError};
 use core_config::load::load_file;
 use core_config::reload::{current_config, open_engine, reload, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::signal::{stream_only_guard, SignalGuard};
@@ -51,6 +53,8 @@ pub struct ServiceSettings {
     pub feeds_file: PathBuf,
     pub audit_file: PathBuf,
     pub interval_seconds: u64,
+    #[serde(default)]
+    pub heartbeat_file: Option<PathBuf>,
 }
 
 
@@ -74,6 +78,8 @@ pub enum ServiceError {
     Signals(#[from] io::Error),
     #[error("the legacy rows could not be copied: {0}")]
     Migrate(#[source] LoadError),
+    #[error("the stale heartbeat file could not be cleared")]
+    Heartbeat(#[from] HeartbeatError),
 }
 
 
@@ -211,14 +217,48 @@ pub fn service_engine(inner: Box<LoaderFn<FeedsFile>>, audit: Box<SharedAuditFn>
 }
 
 
+/// The loader of the feeds file with the heartbeat rules on top: a load, the first one included, that would put a file the service reads or writes on the heartbeat path is refused.
+pub fn heartbeat_loader(inner: Box<LoaderFn<FeedsFile>>, settings: &ServiceSettings, settings_file: &Path) -> Box<LoaderFn<FeedsFile>> {
+    let (heartbeat, audit, feeds, own) = (
+        settings.heartbeat_file.clone(),
+        settings.audit_file.clone(),
+        settings.feeds_file.clone(),
+        settings_file.to_path_buf(),
+    );
+    Box::new(move || {
+        let config = inner()?;
+        heartbeat.iter().try_for_each(|path| {
+            check_heartbeat(path, &guarded_of(&own, &audit, &feeds, &config)).map_err(|reason| ConfigError::WatchedFile {
+                file: "heartbeat_file".to_owned(),
+                reason: reason.to_owned(),
+            })
+        })?;
+        Ok(config)
+    })
+}
+
+
+/// Removes a stale heartbeat file before serving, judged against the files of the first configuration.
+pub fn clear_stale_heartbeat(settings: &ServiceSettings, settings_file: &Path, engine: &ReloadEngine<FeedsFile>) -> Result<(), HeartbeatError> {
+    let guarded = guarded_of(settings_file, &settings.audit_file, &settings.feeds_file, &current_config(engine));
+    let others: Vec<&Path> = std::iter::once(guarded.settings.as_path())
+        .chain(guarded.files.iter().map(PathBuf::as_path))
+        .collect();
+    settings.heartbeat_file.iter().try_for_each(|path| remove_stale(path, &others))
+}
+
+
 /// Reads the settings once, opens the audit log at the path of that read and the engine over the feeds file.
 pub fn open_service(args: &[String]) -> Result<Service, ServiceError> {
-    let settings: ServiceSettings = load_file(&parse_args(args)?)?;
+    let settings_file = parse_args(args)?;
+    let settings: ServiceSettings = load_file(&settings_file)?;
     validate_settings(&settings)?;
     let log = open_file_log(&settings.audit_file)?;
     let audit: Box<SharedAuditFn> = Box::new(move |entry| append_declared(&log, entry, &RELOAD_DECLARED_KEYS));
     let target = settings.feeds_file.display().to_string();
-    let engine = Arc::new(service_engine(feeds_loader(settings.feeds_file.clone()), audit, &target)?);
+    let loader = heartbeat_loader(feeds_loader(settings.feeds_file.clone()), &settings, &settings_file);
+    let engine = Arc::new(service_engine(loader, audit, &target)?);
+    clear_stale_heartbeat(&settings, &settings_file, &engine)?;
     Ok(Service { settings, engine })
 }
 
@@ -245,12 +285,26 @@ pub fn serve_rounds<'a>(
     hooks: &ServeHooks,
     max_rounds: u64,
 ) -> (LoopEnd, MutexGuard<'a, ()>) {
+    serve_beating(engine, interval, hooks, max_rounds, &mut heartbeat_for(None))
+}
+
+
+/// `serve_rounds` with a heartbeat: touched after a healthy round and every heartbeat period of its pause; an unhealthy round is followed by a pause of at most `UNREACHED_RETRY_SECONDS`.
+pub fn serve_beating<'a>(
+    engine: &'a ReloadEngine<FeedsFile>,
+    interval: Duration,
+    hooks: &ServeHooks,
+    max_rounds: u64,
+    heartbeat: &mut Heartbeat,
+) -> (LoopEnd, MutexGuard<'a, ()>) {
     let mut cursors = Cursors::new();
     let stopped = (0..max_rounds)
         .try_fold((), |(), _| {
             let started = (hooks.round.clock)();
-            run_round(&current_config(engine), &mut cursors, &hooks.round);
-            if (hooks.wait)(left_of(interval, started, (hooks.round.clock)())) {
+            let report = run_round(&current_config(engine), &mut cursors, &hooks.round);
+            conclude_round(heartbeat, &report);
+            let pause = pause_of(heartbeat.health, left_of(interval, started, (hooks.round.clock)()));
+            if pause_beating(hooks.wait, pause, heartbeat) {
                 Err(())
             } else {
                 Ok(())
@@ -391,11 +445,13 @@ pub fn run_main(args: &[String]) -> Result<LoopEnd, ServiceError> {
         end: &recording,
     };
     info!("intel service started");
-    let (ended, _drained) = serve_rounds(
+    let mut heartbeat = heartbeat_for(service.settings.heartbeat_file.clone());
+    let (ended, _drained) = serve_beating(
         &service.engine,
         Duration::from_secs(service.settings.interval_seconds),
         &hooks,
         MAX_ROUNDS,
+        &mut heartbeat,
     );
     join_reload(reload_thread);
     Ok(ended)
