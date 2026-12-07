@@ -14,6 +14,8 @@ pub mod export_config;
 pub mod export_page;
 pub mod files;
 pub mod formats;
+#[cfg(unix)]
+pub mod heartbeat;
 pub mod limits;
 pub mod lines;
 pub mod load;
