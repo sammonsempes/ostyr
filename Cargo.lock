@@ -5279,6 +5279,7 @@ dependencies = [
  "intel-feeds",
  "metric-alerts",
  "metrics-ingest",
+ "notify",
  "oncall",
  "opentelemetry-proto",
  "pg-fake",
