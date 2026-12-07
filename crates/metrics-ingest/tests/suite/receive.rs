@@ -1,11 +1,8 @@
 #![cfg(unix)]
 
-mod common;
-#[path = "common/stub.rs"]
-mod stub;
 
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
+use crate::stub::serve;
 use metrics_ingest::cardinality::CardinalityState;
 use metrics_ingest::insert::EncodeError;
 use metrics_ingest::model::Limits;
@@ -29,7 +26,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread::spawn;
 use std::time::Duration;
-use stub::serve;
 use tempfile::{tempdir, TempDir};
 
 

@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use metrics_ingest::decode::{is_forbidden, text_problem};
 use metrics_ingest::model::DropReason;
 use unicode_general_category::{get_general_category, GeneralCategory};

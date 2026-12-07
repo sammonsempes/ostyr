@@ -1,13 +1,10 @@
 #![cfg(unix)]
-#[path = "../../siem-ingest/tests/nats_stub/mod.rs"]
-mod nats_stub;
-mod serve_support;
 
 
-use nats_stub::{kill_connections, lock, start_stub, wait_until, Queued};
+use crate::nats_stub::{kill_connections, lock, start_stub, wait_until, Queued};
+use crate::serve_support::types::{TestError, TestResult};
+use crate::serve_support::{settings_text, write_settings, EVENT};
 use serde_json::Value;
-use serve_support::types::{TestError, TestResult};
-use serve_support::{settings_text, write_settings, EVENT};
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::symlink;

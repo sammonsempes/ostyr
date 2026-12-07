@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use metrics_ingest::insert::{encode_row, encode_rows, in_range, insert_batches, moment, EncodeError, InsertError, RefusedRow};
 use metrics_ingest::model::{Bucket, Limits, MetricKind, SampleRow};
 use serde_json::Value;

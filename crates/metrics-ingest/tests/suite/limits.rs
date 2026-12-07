@@ -1,9 +1,5 @@
-mod common;
-#[path = "limits/types.rs"]
-mod types;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
+use crate::limits_types::{Row, Setter};
 use core_pg::error::PgError;
 use metrics_ingest::cardinality::CardinalityState;
 use metrics_ingest::cli::{error_text, run_cli, CliError, USAGE};
@@ -16,7 +12,6 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::tempdir;
-use types::{Row, Setter};
 
 
 fn base() -> MetricsSettings {

@@ -1,11 +1,6 @@
-mod common;
-#[path = "common/stall.rs"]
-mod stall;
-#[path = "common/stub.rs"]
-mod stub;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
+use crate::stall::stall;
+use crate::stub::serve;
 use metrics_ingest::cardinality::CardinalityState;
 use metrics_ingest::cli::{run_cli, CliError};
 use metrics_ingest::insert::RefusedRow;
@@ -20,7 +15,6 @@ use opentelemetry_proto::tonic::metrics::v1::{
 };
 use prost::Message;
 use siem_ingest::error::InsertClass;
-use stall::stall;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
@@ -29,7 +23,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::channel;
 use std::time::Duration;
-use stub::serve;
 use tempfile::{tempdir, TempDir};
 
 

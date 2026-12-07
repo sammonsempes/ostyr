@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use metrics_ingest::cardinality::CardinalityState;
 use metrics_ingest::cli::{run_cli, run_host_files, CliError};
 use metrics_ingest::host::{host_rows, MAX_HOST_EVENT_BYTES, MAX_MOUNTS};

@@ -1,12 +1,6 @@
-mod common;
-#[path = "consume_support/types.rs"]
-mod consume_types;
-#[path = "common/stub.rs"]
-mod stub;
-
-
-use common::types::TestResult;
-use consume_types::{Acks, Bodies, Dead};
+use crate::common::types::TestResult;
+use crate::consume_types::{Acks, Bodies, Dead};
+use crate::stub::serve;
 use core_config::types::BoxError;
 use metrics_ingest::agent_writer::idle_front;
 use metrics_ingest::cardinality::CardinalityState;
@@ -20,7 +14,6 @@ use siem_ingest::settings::IngestSettings;
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use stub::serve;
 use tempfile::tempdir;
 
 
