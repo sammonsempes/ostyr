@@ -25,6 +25,7 @@ readonly GRC_UID=65523
 readonly ATTACK_PATHS_UID=65522
 readonly HUNT_UID=65521
 readonly ONCALL_UID=65520
+readonly WAF_UID=61183
 readonly CERT_DAYS=825
 readonly KEY_BYTES=32
 readonly ALNUM='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
@@ -34,6 +35,9 @@ readonly NAME_MAX=253
 readonly TLS_FILES=(ca.crt pg_server.key pg_server.crt api_tls.key api_tls.crt gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt clickhouse_server.key clickhouse_server.crt zitadel_server.key zitadel_server.crt agent_ca.crt agent_ca.key agent.key agent.crt)
 readonly NON_AGENT_FILES=(ca.crt pg_server.key pg_server.crt api_tls.key api_tls.crt gateway_tls.key gateway_tls.crt nats_server.key nats_server.crt clickhouse_server.key clickhouse_server.crt zitadel_server.key zitadel_server.crt)
 readonly AGENT_FILES=(agent_ca.crt agent_ca.key agent.key agent.crt)
+readonly WAF_DIR=waf
+readonly WAF_FRONT_FILES=(waf/front.key waf/front.crt)
+readonly WAF_ROUTES_DIR=/etc/ostyr-waf/routes
 readonly AGENT_TENANT=default
 readonly AGENT_ID=lab-agent
 readonly ADDRESS_PATTERN='^[0123456789]+(\.[0123456789]+){3}$'
@@ -192,6 +196,7 @@ expected_owner() {
     attack_paths_pg_password) printf '%s:%s' "$ATTACK_PATHS_UID" "$ATTACK_PATHS_UID" ;;
     hunt_pg_password | hunt_clickhouse_password) printf '%s:%s' "$HUNT_UID" "$HUNT_UID" ;;
     oncall_pg_password) printf '%s:%s' "$ONCALL_UID" "$ONCALL_UID" ;;
+    waf/front.key) printf '%s:%s' "$WAF_UID" "$WAF_UID" ;;
     zitadel_server.key | zitadel_masterkey | zitadel_db.yaml | zitadel-out/login-client.pat | zitadel-settings/oidc-client-secret) printf '%s:%s' "$SERVICE_UID" "$SERVICE_UID" ;;
     *) printf '0:0' ;;
     esac
@@ -199,7 +204,7 @@ expected_owner() {
 
 expected_mode() {
     case "$1" in
-    *.crt) printf '644' ;;
+    *.crt | waf/routes.yaml | waf/settings.yaml) printf '644' ;;
     playbooks_pg_password | metrics_pg_password | metricalerts_pg_password | metricalerts_clickhouse_password | detection_pg_password | nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password) printf '400' ;;
     clickhouse_events_password | enrol_store.key) printf '400' ;;
     *) printf '600' ;;
@@ -671,6 +676,12 @@ make_certificates() {
     make_leaf nats_server nats DNS:nats "$scratch"
     make_leaf clickhouse_server clickhouse DNS:clickhouse "$scratch"
     make_leaf zitadel_server zitadel DNS:zitadel "$scratch"
+    if is_waf_host; then
+        make_leaf waf_front ostyr-waf "DNS:${host_name,,}" "$scratch"
+        mkdir "$scratch/$WAF_DIR"
+        mv "$scratch/waf_front.key" "$scratch/waf/front.key"
+        mv "$scratch/waf_front.crt" "$scratch/waf/front.crt"
+    fi
     make_agent_files
     verify_scratch
     stage_agent_files
@@ -687,6 +698,12 @@ make_certificates() {
     stage_file clickhouse_server.crt 0644 root:root
     stage_file zitadel_server.key 0600 "$SERVICE_UID:$SERVICE_UID"
     stage_file zitadel_server.crt 0644 root:root
+    if is_waf_host; then
+        stage_file waf/front.key 0600 "$WAF_UID:$WAF_UID"
+        stage_file waf/front.crt 0644 root:root
+        publish_names+=("${WAF_FRONT_FILES[@]}")
+        make_waf_directory
+    fi
     publish_set
 }
 
@@ -717,6 +734,114 @@ make_agent_set() {
 
 verify_scratch() {
     openssl verify -CAfile "$scratch/ca.crt" "$scratch/pg_server.crt" "$scratch/api_tls.crt" "$scratch/gateway_tls.crt" "$scratch/nats_server.crt" "$scratch/clickhouse_server.crt" "$scratch/zitadel_server.crt" >/dev/null
+    if is_waf_host; then
+        openssl verify -CAfile "$scratch/ca.crt" "$scratch/waf/front.crt" >/dev/null
+    fi
+}
+
+is_waf_host() {
+    [[ ! "$host_name" =~ $ADDRESS_PATTERN ]]
+}
+
+make_waf_directory() {
+    local directory="$SECRETS_DIR/$WAF_DIR"
+    if [[ -L "$directory" ]]; then
+        printf 'error: %s is a symlink, refused\n' "$directory" >&2
+        exit 1
+    fi
+    mkdir -p "$directory"
+    chown -h "$WAF_UID:$WAF_UID" "$directory"
+    chmod 0700 "$directory"
+}
+
+check_waf_directory() {
+    local directory="$SECRETS_DIR/$WAF_DIR"
+    if [[ -L "$directory" || ! -d "$directory" || "$(stat -c %u:%g:%a "$directory")" != "$WAF_UID:$WAF_UID:700" ]]; then
+        printf 'error: %s must be a directory owned by %s with mode 700, not a link, remove it and rerun\n' "$directory" "$WAF_UID" >&2
+        exit 1
+    fi
+}
+
+require_waf_front() {
+    local name absent=0
+    if is_waf_host; then
+        for name in "${WAF_FRONT_FILES[@]}"; do
+            if ! is_present "$SECRETS_DIR/$name"; then
+                absent=$((absent + 1))
+            fi
+        done
+        if [[ "$absent" -eq "${#WAF_FRONT_FILES[@]}" ]]; then
+            printf 'error: %s and %s are missing: this TLS set was made before the WAF front pair\n' "${WAF_FRONT_FILES[@]}" >&2
+            printf 'the front pair is signed by the compose CA, whose key is deleted: the only fix is to remove every TLS file (%s) from %s and rerun init.sh, which reissues the whole set and breaks every agent bundle platform-ca.pem and every enrolled agent\n' "${TLS_FILES[*]}" "$SECRETS_DIR" >&2
+            exit 1
+        fi
+        if [[ "$absent" -ne 0 ]]; then
+            printf 'error: the WAF front pair is incomplete (%s and %s must both exist): remove both and see the message of a set without them\n' "${WAF_FRONT_FILES[@]}" >&2
+            exit 1
+        fi
+        check_waf_directory
+        for name in "${WAF_FRONT_FILES[@]}"; do
+            check_present "$name"
+        done
+    fi
+}
+
+refuse_waf_front_without_set() {
+    local name
+    for name in "${WAF_FRONT_FILES[@]}"; do
+        if is_waf_host && is_present "$SECRETS_DIR/$name"; then
+            printf 'error: %s exists but the TLS set is missing: remove %s/%s and rerun\n' "$SECRETS_DIR/$name" "$SECRETS_DIR" "$WAF_DIR" >&2
+            exit 1
+        fi
+    done
+}
+
+make_waf_text_file() {
+    local name="$WAF_DIR/$1" source="$2" temporary
+    if is_present "$SECRETS_DIR/$name"; then
+        check_present "$name"
+    else
+        temporary="$(mktemp "$scratch/waf-$1.XXXXXX")"
+        cat "$source" >"$temporary"
+        chown -h 0:0 "$temporary"
+        chmod 0644 "$temporary"
+        ln "$temporary" "$SECRETS_DIR/$name"
+    fi
+}
+
+waf_routes_text() {
+    local host="${host_name,,}" port upstream
+    printf 'tls:\n  issuer: file\n  certificate_file: %s/front.crt\n  key_file: %s/front.key\nroutes:\n' "$WAF_ROUTES_DIR" "$WAF_ROUTES_DIR"
+    for upstream in 8443:platform:8443 9443:web:9443; do
+        port="${upstream%%:*}"
+        printf '  - hosts: [%s]\n    listen_port: %s\n    backends: ["%s"]\n' "$host" "$port" "${upstream#*:}"
+        printf '    upstream_tls:\n      ca_file: %s/upstream-ca.crt\n      server_name: platform\n' "$WAF_ROUTES_DIR"
+        printf '    health:\n      path: /health\n      interval_seconds: 10\n'
+    done
+}
+
+waf_settings_text() {
+    printf 'routes_file: %s/routes.yaml\nout_dir: /var/lib/ostyr-waf/out\n' "$WAF_ROUTES_DIR"
+    printf 'admin_socket: /var/lib/ostyr-waf-admin/admin/caddy-admin.sock\naudit_file: /var/lib/ostyr-waf/audit/waf-audit.log\ndeadline_seconds: 30\n'
+}
+
+make_waf_files() {
+    local source
+    if is_waf_host; then
+        check_waf_directory
+        if is_present "$SECRETS_DIR/$WAF_DIR/upstream-ca.crt" && ! cmp -s "$SECRETS_DIR/$WAF_DIR/upstream-ca.crt" "$SECRETS_DIR/ca.crt"; then
+            printf 'error: %s differs from ca.crt, refused: remove it and rerun\n' "$SECRETS_DIR/$WAF_DIR/upstream-ca.crt" >&2
+            exit 1
+        fi
+        make_waf_text_file upstream-ca.crt "$SECRETS_DIR/ca.crt"
+        source="$(mktemp "$scratch/waf-text.XXXXXX")"
+        waf_routes_text >"$source"
+        make_waf_text_file routes.yaml "$source"
+        waf_settings_text >"$source"
+        make_waf_text_file settings.yaml "$source"
+    else
+        printf 'note: the host %s is an IPv4 address, which has no name for the WAF front certificate: secrets/waf is not made\n' "$host_name" >&2
+    fi
 }
 
 missing_tls_files() {
@@ -740,8 +865,10 @@ scratch="$(mktemp -d "$SECRETS_DIR/.tls.XXXXXX")"
 missing="$(missing_tls_files | tr '\n' ' ')"
 if [[ -n "$missing" ]]; then
     if [[ "$missing" == "${TLS_FILES[*]} " ]]; then
+        refuse_waf_front_without_set
         make_certificates
     elif [[ "$missing" == "${AGENT_FILES[*]} " ]]; then
+        require_waf_front
         make_agent_set
     elif [[ "$missing" == "agent_ca.key " ]]; then
         printf 'error: agent_ca.key is missing: this secrets directory was made before agent enrolment kept the agent CA key\n' >&2
@@ -756,6 +883,7 @@ else
     for tls_name in "${TLS_FILES[@]}"; do
         check_present "$tls_name"
     done
+    require_waf_front
 fi
 if ! openssl x509 -in "$SECRETS_DIR/api_tls.crt" -noout -ext subjectAltName | grep -Eq 'DNS:platform(,|$)'; then
     printf 'warning: api_tls.crt has no DNS:platform name, so the web service cannot verify the API\n' >&2
@@ -793,4 +921,5 @@ make_random_file zitadel_db_password base64
 make_zitadel_db_yaml
 make_zitadel_placeholders
 make_passkey_rp
+make_waf_files
 printf 'secrets ready in %s\n' "$SECRETS_DIR"

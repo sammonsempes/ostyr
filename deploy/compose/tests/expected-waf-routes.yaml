@@ -1,0 +1,23 @@
+tls:
+  issuer: file
+  certificate_file: /etc/ostyr-waf/routes/front.crt
+  key_file: /etc/ostyr-waf/routes/front.key
+routes:
+  - hosts: [lab.example]
+    listen_port: 8443
+    backends: ["platform:8443"]
+    upstream_tls:
+      ca_file: /etc/ostyr-waf/routes/upstream-ca.crt
+      server_name: platform
+    health:
+      path: /health
+      interval_seconds: 10
+  - hosts: [lab.example]
+    listen_port: 9443
+    backends: ["web:9443"]
+    upstream_tls:
+      ca_file: /etc/ostyr-waf/routes/upstream-ca.crt
+      server_name: platform
+    health:
+      path: /health
+      interval_seconds: 10
