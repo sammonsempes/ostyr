@@ -1,4 +1,4 @@
-use crate::common::gate::{frame_of, HANG_GUARD_SECONDS};
+use crate::common::gate::{frame_of, wait_until, HANG_GUARD_SECONDS};
 use crate::common::types::TestResult;
 use crate::common::{bind_held, claims, held_listener, host_ip, host_socket, relay_keys_text, signing_key, PEER, RELAY_SEED, TENANT};
 use remote_desktop::app::{
@@ -368,6 +368,35 @@ async fn run_from_args_refuses_root_usage_and_a_busy_port_then_runs_until_stoppe
     });
     drop(stop);
     timeout(Duration::from_secs(HANG_GUARD_SECONDS), serving).await???;
+    Ok(())
+}
+
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn run_from_args_binds_exactly_the_configured_address_not_the_wildcard() -> TestResult {
+    let held = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = held.local_addr()?.port();
+    let configured: SocketAddr = format!("127.0.0.2:{port}").parse()?;
+    let env = env_with(&settings_text(&host_socket(UPSTREAM_PORT)?, TENANT, "").replace("127.0.0.1:21117", &configured.to_string()))?;
+    let args = [env.paths.settings.display().to_string(), env.paths.audit.display().to_string()];
+    let (stop, stopped) = oneshot::channel::<()>();
+    let serving = tokio::spawn(async move {
+        run_from_args(
+            &args,
+            USER,
+            Box::pin(async move {
+                drop(stopped.await);
+            }),
+        )
+        .await
+    });
+    wait_until(|| serving.is_finished() || std::net::TcpStream::connect(configured).is_ok()).await;
+    assert!(!serving.is_finished());
+    assert!(std::net::TcpStream::connect(configured).is_ok());
+    drop(stop);
+    timeout(Duration::from_secs(HANG_GUARD_SECONDS), serving).await???;
+    drop(held);
     Ok(())
 }
 
