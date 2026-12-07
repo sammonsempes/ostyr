@@ -32,7 +32,7 @@ fn rooted(unix_path: &str) -> PathBuf {
 const ROUND: u64 = 60;
 
 
-const FIELD_COUNT: usize = 10;
+const FIELD_COUNT: usize = 11;
 
 
 const GAP: i64 = 120;
@@ -68,6 +68,7 @@ fn settings() -> ServiceSettings {
         round_seconds: ROUND,
         max_gap_seconds: GAP,
         max_reports: MAX_REPORTS,
+        heartbeat_file: None,
     }
 }
 
@@ -278,6 +279,22 @@ fn a_reload_applies_live_values_and_refuses_start_only_changes() -> TestResult {
     fs::write(&file, text_of(&moved))?;
     assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }));
     assert_eq!(current_config(&engine).tenant, "acme");
+    Ok(())
+}
+
+
+#[test]
+fn the_heartbeat_file_is_start_only_and_listed_in_the_state() -> TestResult {
+    let moved = ServiceSettings {
+        heartbeat_file: Some(rooted("/run/sla/beat")),
+        ..settings()
+    };
+    assert!(start_only_changed(&settings(), &moved));
+    assert_eq!(
+        settings_state(&moved).get("heartbeat_file"),
+        Some(&rooted("/run/sla/beat").display().to_string())
+    );
+    assert_eq!(settings_state(&settings()).get("heartbeat_file"), Some(&String::new()));
     Ok(())
 }
 

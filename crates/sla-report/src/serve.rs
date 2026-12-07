@@ -2,6 +2,7 @@
 
 use crate::error::{StateError, StoreError};
 use crate::figures::period_figure;
+use crate::heartbeat::{adopt_class, classify, pause_beating, prepare_heartbeat, touch_if_healthy, wait_for, Health};
 use crate::model::{Period, ReportDefinition, RunSummary};
 use crate::report::default_report_limits;
 use crate::run::run_due;
@@ -20,13 +21,14 @@ use metric_alerts::query::MetricQuery;
 use metric_alerts::serve::{boxed_reload_audit, flag_on_stop_signals, install_logging, system_now, DEBOUNCE};
 use metric_alerts::service::{guarded_fetch, next_now};
 use metric_alerts::types::FetchFn;
+use std::cell::Cell;
 use std::error::Error;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use tracing::{error, info, warn};
 
@@ -79,6 +81,7 @@ pub struct PassReport {
     pub stored: usize,
     pub already_stored: usize,
     pub evicted: usize,
+    pub unhealthy: usize,
 }
 
 
@@ -130,6 +133,7 @@ pub fn run_round(fetch: FetchFn<'_>, scope: &TenantScope, live: &Live, state: &S
         total.stored += run.stored;
         total.already_stored += run.already_stored;
         total.evicted += run.evicted;
+        total.unhealthy += run.unhealthy;
         total.last_done.extend(run.last_done);
         total
     });
@@ -172,6 +176,7 @@ pub fn run_pass(fetch: FetchFn<'_>, scope: &TenantScope, live: &Live, state: &mu
         stored,
         already_stored,
         evicted,
+        unhealthy: summary.unhealthy,
     }
 }
 
@@ -323,10 +328,21 @@ pub fn serving(
         reports: current_config(&reports_engine),
         stop: Arc::clone(&stop),
     };
-    let mut pass = |snapshot: &Live, at: u64| one_pass(&scope, snapshot, &link, &mut state, at);
+    let beat_path = prepare_heartbeat(&first, settings_file)?;
+    let health = Cell::new(Health::default());
+    let mut pass = |snapshot: &Live, at: u64| {
+        let report = one_pass(&scope, snapshot, &link, &mut state, at);
+        let judged = adopt_class(health.get(), classify(&report));
+        health.set(touch_if_healthy(judged, beat_path.as_deref(), SystemTime::now()));
+        report
+    };
+    let beating_wait = |duration: Duration, stop_flag: &AtomicBool| {
+        let step_done = || health.set(touch_if_healthy(health.get(), beat_path.as_deref(), SystemTime::now()));
+        pause_beating(wait_for(health.get(), duration), stop_flag, wait, &step_done);
+    };
     let reports = first.reports_file.display().to_string();
     info!(reports, "serving");
-    let end = serve(max_rounds, &stop, &live, now, &mut pass, wait);
+    let end = serve(max_rounds, &stop, &live, now, &mut pass, &beating_wait);
     Ok((end, stop.load(Ordering::SeqCst)))
 }
 
