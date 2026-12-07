@@ -19,6 +19,8 @@ rpm-version = "0.5"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+metric-alerts = { version = "0.0.0", path = "../metric-alerts" }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 sha2 = "0.10"
 thiserror = "2"
@@ -32,7 +34,6 @@ utoipa = { version = "5", features = ["axum_extras"] }
 signal-hook = "0.4.6"
 
 [dev-dependencies]
-metric-alerts = { version = "0.0.0", path = "../metric-alerts" }
 pg-fake = { version = "0.0.0", path = "../pg-fake" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "test-util", "io-util"] }

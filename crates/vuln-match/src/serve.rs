@@ -1,10 +1,11 @@
 //! The `ostyr-vuln` service: scheduled rounds until the interrupt wait resolves; logs on stderr.
 
+use crate::clickhouse::read_over_http;
 use crate::service::{
-    load_settings, log_round, open_service_settings_from, refresh, scan_round, stopped, Loaded, RoundReport, ServiceSettings, MAX_ROUNDS,
+    load_settings, log_round, open_service_settings_from, refresh, scan_round, stopped, Inputs, Loaded, RoundReport, ServiceSettings, MAX_ROUNDS,
 };
 use crate::store::{MIGRATIONS, MIGRATION_DEADLINE, MIGRATION_NAMESPACE};
-use crate::types::{InterruptWait, NowFn, StartRead, WaitFn};
+use crate::types::{InterruptWait, InventoryRead, NowFn, StartRead, WaitFn};
 use alerts::pg::pg_executor;
 use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
@@ -69,6 +70,15 @@ pub struct Hooks<'a> {
     pub wrap_audit: &'a dyn Fn(Box<SharedAuditFn>) -> Box<SharedAuditFn>,
     pub ready: &'a dyn Fn(),
     pub before_drain: &'a dyn Fn(),
+    pub read_source: &'a InventoryRead<'a>,
+}
+
+
+/// What the rounds take from outside: the clock, the sleep between rounds and the ClickHouse inventory read.
+pub struct Environment<'a> {
+    pub now: &'a NowFn<'a>,
+    pub wait: &'a WaitFn<'a>,
+    pub read_source: &'a InventoryRead<'a>,
 }
 
 
@@ -85,6 +95,7 @@ pub fn plain_hooks() -> Hooks<'static> {
         wrap_audit: &same_audit,
         ready: &nothing,
         before_drain: &nothing,
+        read_source: &read_over_http,
     }
 }
 
@@ -195,19 +206,12 @@ pub fn boxed_reload_audit(log: &Arc<AuditLog<File>>) -> Box<SharedAuditFn> {
 
 
 /// One round: a store that cannot be reached runs nothing and is retried after the pause.
-pub async fn one_round(
-    pg: &PgSettings,
-    scope: &TenantScope,
-    settings: &ServiceSettings,
-    loaded: &Loaded,
-    now_micros: u64,
-    stop: &Receiver<bool>,
-) -> RoundReport {
+pub async fn one_round(pg: &PgSettings, scope: &TenantScope, inputs: &Inputs<'_>, now_micros: u64, stop: &Receiver<bool>) -> RoundReport {
     match connect(pg).await {
         Ok(client) => {
             let exec = pg_executor(&client, SCAN_DEADLINE);
             let rebuild_exec = pg_executor(&client, MIGRATION_DEADLINE);
-            scan_round(&exec, &rebuild_exec, scope, settings, loaded, now_micros, stop).await
+            scan_round(&exec, &rebuild_exec, scope, inputs, now_micros, stop).await
         }
         Err(error) => {
             warn!(%error, "the findings store is unreachable, retrying after the pause");
@@ -226,8 +230,7 @@ pub async fn serve_rounds(
     pg: &PgSettings,
     scope: &TenantScope,
     max_rounds: u64,
-    now: &NowFn<'_>,
-    wait: &WaitFn<'_>,
+    environment: &Environment<'_>,
     stop: &mut Receiver<bool>,
 ) -> Stop {
     let mut loaded = Loaded::default();
@@ -236,10 +239,15 @@ pub async fn serve_rounds(
         let settings = current_config(engine);
         let (fresh, degraded) = refresh(loaded, &settings);
         loaded = fresh;
-        let report = one_round(pg, scope, &settings, &loaded, now(), stop).await;
+        let inputs = Inputs {
+            settings: &settings,
+            loaded: &loaded,
+            read_source: environment.read_source,
+        };
+        let report = one_round(pg, scope, &inputs, (environment.now)(), stop).await;
         log_round(&report, degraded);
         tokio::select! {
-            _ = wait(Duration::from_secs(settings.round_seconds)) => (),
+            _ = (environment.wait)(Duration::from_secs(settings.round_seconds)) => (),
             _ = stop.changed() => (),
         }
     }
@@ -310,7 +318,12 @@ pub async fn serving_with(
     }
     (hooks.ready)();
     info!(tenant = first.tenant, "serving");
-    let ended = serve_rounds(&engine, &pg, &scope, max_rounds, now, wait, &mut stop).await;
+    let environment = Environment {
+        now,
+        wait,
+        read_source: hooks.read_source,
+    };
+    let ended = serve_rounds(&engine, &pg, &scope, max_rounds, &environment, &mut stop).await;
     (hooks.before_drain)();
     watch.stop();
     drop(signals);

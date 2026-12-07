@@ -18,10 +18,13 @@ use std::sync::atomic::Ordering;
 use tempfile::tempdir;
 use tokio::sync::watch::{channel, Receiver};
 use types::TestResult;
+use vuln_match::error::SourceError;
+use vuln_match::service::Inputs;
 use vuln_match::service::{
     default_caps, findings_of, keep, load_epss, load_kev, load_osv, load_settings, log_round, open_service_settings_from, refresh, scan_asset,
     scan_rebuilding, scan_round, settings_state, start_only_changed, stopped, validate_settings, LoadError, Loaded, RoundReport, ServiceSettings,
 };
+use vuln_match::source::Scan;
 use vuln_match::store::MIGRATION_DEADLINE;
 
 
@@ -86,10 +89,24 @@ fn loaded_of(settings: &ServiceSettings) -> Result<Loaded, Box<dyn std::error::E
 }
 
 
+fn no_reader(_file: &std::path::Path, _tenant: &str, _now: i64, _max_age: i64) -> Result<Scan, SourceError> {
+    Err(SourceError::Setup)
+}
+
+
+fn inputs_of<'a>(settings: &'a ServiceSettings, loaded: &'a Loaded) -> Inputs<'a> {
+    Inputs {
+        settings,
+        loaded,
+        read_source: &no_reader,
+    }
+}
+
+
 async fn round(store: &FakeStore, settings: &ServiceSettings, loaded: &Loaded, now: u64) -> Result<RoundReport, Box<dyn std::error::Error>> {
     let (_sender, stop) = running()?;
     let exec = executor(store);
-    Ok(scan_round(&exec, &exec, &tenant_scope(TENANT)?, settings, loaded, now, &stop).await)
+    Ok(scan_round(&exec, &exec, &tenant_scope(TENANT)?, &inputs_of(settings, loaded), now, &stop).await)
 }
 
 
@@ -418,7 +435,15 @@ async fn a_stop_between_assets_ends_the_round_without_cutting_a_scan() -> TestRe
     let (sender, stop) = running()?;
     sender.send_replace(true);
     let exec = executor(&store);
-    let report = scan_round(&exec, &exec, &tenant_scope(TENANT)?, &settings, &loaded_of(&settings)?, NOW, &stop).await;
+    let report = scan_round(
+        &exec,
+        &exec,
+        &tenant_scope(TENANT)?,
+        &inputs_of(&settings, &loaded_of(&settings)?),
+        NOW,
+        &stop,
+    )
+    .await;
     assert!(report.stopped && report.scanned == 0);
     assert!(stopped(&stop));
     Ok(())
@@ -659,10 +684,10 @@ async fn an_unfinished_round_is_named_in_the_report() -> TestResult {
     let (sender, stop) = running()?;
     let exec = executor(&store);
     let loaded = loaded_of(&settings)?;
-    let report = scan_round(&exec, &exec, &tenant_scope(TENANT)?, &settings, &loaded, NOW, &stop).await;
+    let report = scan_round(&exec, &exec, &tenant_scope(TENANT)?, &inputs_of(&settings, &loaded), NOW, &stop).await;
     assert!(!report.stopped);
     sender.send_replace(true);
-    let cut = scan_round(&exec, &exec, &tenant_scope(TENANT)?, &settings, &loaded, NOW, &stop).await;
+    let cut = scan_round(&exec, &exec, &tenant_scope(TENANT)?, &inputs_of(&settings, &loaded), NOW, &stop).await;
     assert!(cut.stopped);
     log_round(&report, 0);
     log_round(&cut, 1);

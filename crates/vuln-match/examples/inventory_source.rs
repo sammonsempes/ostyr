@@ -1,41 +1,15 @@
-use core_clickhouse::client::{post_statement, Statement};
-use core_clickhouse::error::InsertClass;
-use core_clickhouse::reader_profile::{changed_statement, url_settings, violations};
-use metric_alerts::fetch::{agent_for, escape_param, load_fetch_settings, read_key, FetchSettings};
+use core_clickhouse::reader_profile::{changed_statement, violations};
+use metric_alerts::fetch::{agent_for, load_fetch_settings, read_key};
 use std::error::Error;
-use std::io::{stdout, Read, Write};
+use std::io::{stdout, Write};
 use std::path::Path;
 use std::process::ExitCode;
-use std::time::Duration;
+use vuln_match::clickhouse::{post, CHECK_BYTES, MAX_BODY_BYTES};
 use vuln_match::error::SourceError;
 use vuln_match::source::{read_inventory, Call, ReadLimits, DEFAULT_MAX_AGE_SECONDS};
 
 
 const USAGE: &str = "usage: inventory_source <reader-settings.yaml> <tenant> <now-seconds> [<max-devices> [<summary-rows-to-read> [<max-age-seconds> [<run-rows-to-read>]]]]";
-
-
-const CODE_ROWS: u32 = 158;
-
-
-const CODE_BYTES: u32 = 307;
-
-
-const CODE_TIME: u32 = 159;
-
-
-const CODE_TOO_SLOW: u32 = 160;
-
-
-const CODE_RESULT: u32 = 396;
-
-
-const TIMEOUT_SECONDS: u64 = 30;
-
-
-const CHECK_BYTES: u64 = 4_096;
-
-
-const MAX_BODY_BYTES: u64 = 33_554_432;
 
 
 const ARG_PATH: usize = 0;
@@ -57,53 +31,6 @@ const ARG_AGE: usize = 5;
 
 
 const ARG_RUN_ROWS: usize = 6;
-
-
-fn failure_of(code: Option<u32>, class: InsertClass) -> SourceError {
-    match (code, class) {
-        (Some(CODE_ROWS | CODE_BYTES | CODE_TIME | CODE_TOO_SLOW | CODE_RESULT), _) => SourceError::ReadLimit,
-        (_, InsertClass::Timeout | InsertClass::Unavailable) => SourceError::Unavailable,
-        _ => SourceError::Refused,
-    }
-}
-
-
-fn post(settings: &FetchSettings, password: &str, statement: &str, params: &[(&str, &str)], max_bytes: u64) -> Result<Vec<u8>, SourceError> {
-    let agent = agent_for(settings).map_err(|_source| SourceError::Setup)?;
-    let urls = url_settings(settings.database.as_deref());
-    let named: Vec<(String, String)> = params
-        .iter()
-        .map(|(name, value)| (format!("param_{name}"), escape_param(value)))
-        .chain(urls.iter().map(|(name, value)| ((*name).to_owned(), value.clone())))
-        .collect();
-    let pairs: Vec<(&str, &str)> = named.iter().map(|(name, value)| (name.as_str(), value.as_str())).collect();
-    let posted = post_statement(
-        &Statement {
-            agent: &agent,
-            url: &settings.url,
-            params: &pairs,
-            user: &settings.user,
-            key: password,
-            timeout: Duration::from_secs(TIMEOUT_SECONDS),
-        },
-        statement.as_bytes().to_vec(),
-    )
-    .map_err(|class| failure_of(None, class))?;
-    match posted.class {
-        Some(class) => Err(failure_of(posted.code, class)),
-        None => {
-            let mut bytes = Vec::new();
-            posted
-                .response
-                .into_body()
-                .into_reader()
-                .take(max_bytes.saturating_add(1))
-                .read_to_end(&mut bytes)
-                .map_err(|_source| SourceError::Unavailable)?;
-            Ok(bytes)
-        }
-    }
-}
 
 
 fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
@@ -132,8 +59,9 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     let max_age: i64 = args.get(ARG_AGE).map(|text| text.parse()).transpose()?.unwrap_or(DEFAULT_MAX_AGE_SECONDS);
     let settings = load_fetch_settings(Path::new(path))?;
     let password = read_key(&settings)?;
+    let agent = agent_for(&settings)?;
     let profile = |own: &[(&'static str, String)]| {
-        let bytes = post(&settings, &password, &changed_statement(), &[], CHECK_BYTES)?;
+        let bytes = post(&agent, &settings, &password, &changed_statement(), &[], CHECK_BYTES)?;
         match violations(&bytes, own, settings.database.as_deref()) {
             0 => Ok(()),
             found => Err(SourceError::ProfileChanged(found)),
@@ -141,7 +69,14 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
     };
     let send = |call: &Call| {
         let params: Vec<(&str, &str)> = call.params.iter().map(|(name, value)| (*name, value.as_str())).collect();
-        post(&settings, &password, &call.statement, &params, call.max_body_bytes.min(MAX_BODY_BYTES))
+        post(
+            &agent,
+            &settings,
+            &password,
+            &call.statement,
+            &params,
+            call.max_body_bytes.min(MAX_BODY_BYTES),
+        )
     };
     let scan = read_inventory(&profile, &send, tenant, now, max_age, &limits)?;
     let mut out = stdout();
