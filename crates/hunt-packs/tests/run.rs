@@ -375,7 +375,7 @@ fn server_failures_keep_only_the_class() -> TestResult {
         let (outcome, _) = run_against(status, extra, SECRET.as_bytes().to_vec())?;
         let error = outcome.err().ok_or("accepted")?;
         let text = format!("{error} {error:?}");
-        assert!(matches!(&error, RunError::Failed(found) if *found == class), "{text}");
+        assert!(matches!(&error, RunError::Answered(found) if *found == class), "{text}");
         assert!(!text.contains(SECRET) && !text.contains(PASSWORD) && !text.contains("SELECT"), "{text}");
         Ok::<(), Box<dyn std::error::Error>>(())
     })
@@ -477,7 +477,7 @@ fn pack_refusals_are_told_from_an_outage() -> TestResult {
 #[test]
 fn an_unknown_code_is_still_an_outage() -> TestResult {
     let (outcome, _) = run_against("500 Internal Server Error", "X-ClickHouse-Exception-Code: 999\r\n", Vec::new())?;
-    assert!(matches!(outcome, Err(RunError::Failed(InsertClass::Unavailable))), "{outcome:?}");
+    assert!(matches!(outcome, Err(RunError::Answered(InsertClass::Unavailable))), "{outcome:?}");
     assert_eq!(pack_refusal(None), None);
     assert_eq!(pack_refusal(Some(1)), None);
     Ok(())

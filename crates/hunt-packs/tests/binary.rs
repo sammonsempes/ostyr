@@ -8,6 +8,8 @@ mod common;
 mod gate;
 #[path = "common/stub.rs"]
 mod stub;
+#[path = "binary/types.rs"]
+mod types;
 
 
 use common::types::TestResult;
@@ -39,7 +41,7 @@ use signal_hook::iterator::Signals;
 use std::collections::BTreeMap;
 use std::fs;
 use std::future::ready;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::panic::resume_unwind;
@@ -50,10 +52,11 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, OnceLock};
 use std::thread::spawn;
 use std::time::{Duration, Instant};
-use stub::reply;
+use stub::{accept_guarded, read_request, reply, serve, serve_check};
 use tempfile::tempdir;
 use time::OffsetDateTime;
 use tokio::sync::watch;
+use types::Stub;
 
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_ostyr-hunt");
@@ -1052,5 +1055,218 @@ fn a_stale_heartbeat_that_cannot_be_removed_and_a_path_aimed_at_the_audit_stop_t
     with_heartbeat(&other, &aimed.path().join("audit.log"))?;
     refused_with(&run_to_end(&[&other])?, "heartbeat_file")?;
     assert_eq!(fs::metadata(aimed.path().join("audit.log"))?.len(), 0);
+    Ok(())
+}
+
+
+fn refused_get() -> Reply {
+    Reply::Error("42501")
+}
+
+
+fn no_stored_end() -> Reply {
+    Reply::Typed {
+        parameters: vec![TEXT_OID, TEXT_OID],
+        columns: vec![INT8_OID],
+        rows: Vec::new(),
+    }
+}
+
+
+async fn heartbeat_after_one_round(answer_get: fn() -> Reply) -> Result<bool, Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let watched = beat.clone();
+    let inner = accepting();
+    let (mut fake, ca_pem) = fake_with(Arc::new(move |sql| {
+        if sql.contains(GET_SQL) {
+            if let Err(error) = fs::remove_file(&watched) {
+                tracing::warn!(%error, "the heartbeat file could not be removed");
+            }
+            answer_get()
+        } else {
+            inner(sql)
+        }
+    }))
+    .await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    with_heartbeat(&settings_file, &beat)?;
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let waiter: InterruptWait = Box::pin(async move { stop_rx.await.map_err(io::Error::other) });
+    let reload = early_reload()?;
+    let watching = async {
+        let seen = wait_for_round(&mut fake).await;
+        stop_tx.send(()).is_ok().then_some(seen)
+    };
+    let (served, stopped_at) = tokio::join!(start(&settings_file, u64::MAX, waiter, reload), watching);
+    stopped_at.ok_or("the stop was not sent")??;
+    let report = served.map_err(|error| error.to_string())?;
+    assert_eq!(report.rounds, 1);
+    Ok(fs::symlink_metadata(&beat).is_ok())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_whose_every_statement_was_refused_leaves_the_heartbeat_untouched() -> TestResult {
+    assert!(!heartbeat_after_one_round(refused_get).await?, "an unreached round touched the heartbeat");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_whose_statements_were_answered_touches_the_heartbeat_at_its_end() -> TestResult {
+    assert!(
+        heartbeat_after_one_round(no_stored_end).await?,
+        "a reached round did not touch the heartbeat"
+    );
+    Ok(())
+}
+
+
+const CUT_BODY_LENGTH: usize = 64;
+
+
+fn exception_after_clean_check(listener: &TcpListener, code: &str) -> io::Result<()> {
+    serve_check(listener)?;
+    let stream = accept_guarded(listener)?;
+    let extra = format!("X-ClickHouse-Exception-Code: {code}\r\n");
+    serve(stream, "500 Internal Server Error", &extra, b"Code: refused")?;
+    Ok(())
+}
+
+
+fn unknown_table(listener: &TcpListener) -> io::Result<()> {
+    exception_after_clean_check(listener, "60")
+}
+
+
+fn unknown_function(listener: &TcpListener) -> io::Result<()> {
+    exception_after_clean_check(listener, "46")
+}
+
+
+fn unparsable_text(listener: &TcpListener) -> io::Result<()> {
+    exception_after_clean_check(listener, "6")
+}
+
+
+fn memory_limit(listener: &TcpListener) -> io::Result<()> {
+    exception_after_clean_check(listener, "241")
+}
+
+
+fn clean_count(listener: &TcpListener) -> io::Result<()> {
+    serve_check(listener)?;
+    let stream = accept_guarded(listener)?;
+    serve(stream, "200 OK", "", b"0\n")?;
+    Ok(())
+}
+
+
+fn dropped_before_the_check_answer(listener: &TcpListener) -> io::Result<()> {
+    drop(accept_guarded(listener)?);
+    Ok(())
+}
+
+
+fn dropped_after_a_clean_check(listener: &TcpListener) -> io::Result<()> {
+    serve_check(listener)?;
+    drop(accept_guarded(listener)?);
+    Ok(())
+}
+
+
+fn body_cut_after_a_clean_check(listener: &TcpListener) -> io::Result<()> {
+    serve_check(listener)?;
+    let mut stream = accept_guarded(listener)?;
+    read_request(&mut stream)?;
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {CUT_BODY_LENGTH}\r\nConnection: close\r\n\r\n");
+    stream.write_all(head.as_bytes())?;
+    stream.write_all(b"1")?;
+    Ok(())
+}
+
+
+fn check_answered_with_an_error(listener: &TcpListener) -> io::Result<()> {
+    let stream = accept_guarded(listener)?;
+    serve(stream, "503 Service Unavailable", "", b"")?;
+    Ok(())
+}
+
+
+async fn beat_after_one_run(stub: Stub) -> Result<bool, Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let watched = beat.clone();
+    let inner = accepting();
+    let (fake, ca_pem) = fake_with(Arc::new(move |sql| {
+        if sql.contains(GET_SQL) {
+            if let Err(error) = fs::remove_file(&watched) {
+                tracing::warn!(%error, "the heartbeat file could not be removed");
+            }
+            no_stored_end()
+        } else {
+            inner(sql)
+        }
+    }))
+    .await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let clickhouse = write_clickhouse(dir.path(), listener.local_addr()?.port())?;
+    let text = fs::read_to_string(&settings_file)?;
+    let absent = dir.path().join("absent-ch.yaml").display().to_string();
+    fs::write(&settings_file, text.replace(&absent, &clickhouse.display().to_string()))?;
+    with_heartbeat(&settings_file, &beat)?;
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = spawn(move || -> io::Result<()> {
+        stub(&listener)?;
+        done_tx.send(()).map_err(|()| io::Error::other("the service ended before the stub did"))
+    });
+    let waiter: InterruptWait = Box::pin(async move { done_rx.await.map_err(io::Error::other) });
+    let report = start(&settings_file, u64::MAX, waiter, early_reload()?)
+        .await
+        .map_err(|error| error.to_string())?;
+    server.join().map_err(|_| "the stub panicked")??;
+    assert_eq!(report.rounds, 1);
+    drop(fake);
+    Ok(fs::symlink_metadata(&beat).is_ok())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clickhouse_that_never_answers_leaves_the_heartbeat_untouched() -> TestResult {
+    assert!(
+        !beat_after_one_run(dropped_before_the_check_answer).await?,
+        "a dead ClickHouse touched the heartbeat"
+    );
+    assert!(
+        !beat_after_one_run(check_answered_with_an_error).await?,
+        "a refused settings check touched the heartbeat"
+    );
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_connection_cut_after_a_clean_check_leaves_the_heartbeat_untouched() -> TestResult {
+    assert!(
+        !beat_after_one_run(dropped_after_a_clean_check).await?,
+        "a cut connection touched the heartbeat"
+    );
+    assert!(
+        !beat_after_one_run(body_cut_after_a_clean_check).await?,
+        "a cut body touched the heartbeat"
+    );
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_the_server_answered_never_makes_the_service_unhealthy_whatever_the_error() -> TestResult {
+    assert!(beat_after_one_run(clean_count).await?, "a clean count did not touch");
+    assert!(beat_after_one_run(unknown_table).await?, "code 60 made the service unhealthy");
+    assert!(beat_after_one_run(unknown_function).await?, "code 46 made the service unhealthy");
+    assert!(beat_after_one_run(unparsable_text).await?, "a parse error made the service unhealthy");
+    assert!(beat_after_one_run(memory_limit).await?, "a capacity error made the service unhealthy");
     Ok(())
 }
