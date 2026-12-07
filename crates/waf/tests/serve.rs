@@ -994,6 +994,34 @@ fn the_audit_directory_is_compared_with_the_routes_directory_by_identity() -> Re
 
 
 #[test]
+fn the_audit_directory_refusal_keeps_the_errno_of_each_read() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let dir = fixture.dir.path().display().to_string();
+    let audit = format!("{dir}/audit/audit.log");
+    let settings = settings_for(&fixture, &audit);
+    let audit_read = check_audit_directory(&settings, &audit, failing_directory).err().ok_or("accepted")?;
+    assert!(
+        matches!(&audit_read, ServeError::AuditDirectoryUnreadable(cause) if cause.raw_os_error() == Some(EIO)),
+        "{audit_read:?}"
+    );
+    let routes_read = check_audit_directory(&settings, &audit, failing_routes_directory)
+        .err()
+        .ok_or("accepted")?;
+    assert!(
+        matches!(&routes_read, ServeError::AuditDirectoryUnreadable(cause) if cause.raw_os_error() == Some(EIO)),
+        "{routes_read:?}"
+    );
+    let missing = format!("{dir}/absent/audit.log");
+    let absent = check_audit_directory(&settings, &missing, path_identity).err().ok_or("accepted")?;
+    let kinds: Vec<io::ErrorKind> = std::iter::successors(absent.source(), |inner: &&(dyn Error + 'static)| (*inner).source())
+        .filter_map(|inner| inner.downcast_ref::<io::Error>().map(io::Error::kind))
+        .collect();
+    assert!(kinds.contains(&io::ErrorKind::NotFound), "{kinds:?}");
+    Ok(())
+}
+
+
+#[test]
 fn the_audit_directory_is_judged_by_the_audit_rules_not_the_work_directory_rules() -> Result<(), Box<dyn Error>> {
     let fixture = fixture()?;
     let dir = fixture.dir.path().display().to_string();
