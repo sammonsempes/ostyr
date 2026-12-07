@@ -1,4 +1,5 @@
 use crate::error::{IngestError, SettingsError};
+use crate::heartbeat::check_heartbeat_setting;
 use crate::nats_settings::*;
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
@@ -137,6 +138,7 @@ pub struct IngestSettings {
     pub nats_ping_interval_ms: u64,
     pub nats_max_headers: usize,
     pub audit_file: Option<PathBuf>,
+    pub heartbeat_file: Option<PathBuf>,
 }
 
 
@@ -174,6 +176,7 @@ impl Default for IngestSettings {
             nats_ping_interval_ms: DEFAULT_NATS_PING_INTERVAL_MS,
             nats_max_headers: DEFAULT_NATS_MAX_HEADERS,
             audit_file: None,
+            heartbeat_file: None,
         }
     }
 }
@@ -360,6 +363,13 @@ pub fn settings_state(settings: &IngestSettings) -> ConfigState {
             "audit_file",
             settings.audit_file.as_ref().map_or_else(String::new, |path| path.display().to_string()),
         ),
+        (
+            "heartbeat_file",
+            settings
+                .heartbeat_file
+                .as_ref()
+                .map_or_else(String::new, |path| path.display().to_string()),
+        ),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
@@ -390,13 +400,23 @@ pub fn settings_loader(path: PathBuf, baseline: IngestSettings) -> Box<LoaderFn<
     Box::new(move || {
         if seeded.swap(true, Ordering::SeqCst) {
             let current: IngestSettings = load_file(&path)?;
-            if current.audit_file == baseline.audit_file {
-                Ok(current)
-            } else {
+            if current.audit_file != baseline.audit_file {
                 Err(ConfigError::WatchedFile {
                     file: "settings.audit_file".to_owned(),
                     reason: "the audit file is read at start only, restart the service to change it".to_owned(),
                 })
+            } else if current.heartbeat_file != baseline.heartbeat_file {
+                Err(ConfigError::WatchedFile {
+                    file: "settings.heartbeat_file".to_owned(),
+                    reason: "the heartbeat file is read at start only, restart the service to change it".to_owned(),
+                })
+            } else {
+                check_heartbeat_setting(&path, &current)
+                    .map(|()| current)
+                    .map_err(|reason| ConfigError::WatchedFile {
+                        file: "settings.heartbeat_file".to_owned(),
+                        reason: reason.to_owned(),
+                    })
             }
         } else {
             Ok(baseline.clone())

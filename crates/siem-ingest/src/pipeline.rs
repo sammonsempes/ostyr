@@ -1,6 +1,7 @@
 use crate::batcher::{backoff_delay, flush, flush_with, push, stage, tick};
 use crate::dead::{class_of_reason, log_dead_groups, log_summary, record_dead_letter, summary_due};
 use crate::error::{InsertClass, InsertError, PipelineError, PushError};
+use crate::heartbeat::{pause_steps, pulse_once, real_now, BeatReport, Beating, Pulse};
 use crate::identity::{add_counts, agent_from_ids, count_refusal, log_identity_counts, MAX_AGENT_ID_BYTES};
 use crate::model::{
     AckAction, Batcher, CycleReport, Delivery, FlushReport, Identity, LoopReport, Message, Pipeline, RangeVerdict, SplitBudget, Wiring,
@@ -8,10 +9,12 @@ use crate::model::{
 use crate::parse::truncate_reason;
 use crate::settings::IngestSettings;
 use crate::tenant::{tenant_from_subject, EVENTS_SUBJECT_PREFIX};
-use crate::types::{AckToken, StopFn};
+use crate::types::{AckToken, SharedRecord, StopFn};
+use core_config::heartbeat::{beat_if_reached, next_verdict, next_wait, round_start, round_verdict, Verdict, VerdictState};
 use core_config::reload::current_config;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
@@ -376,11 +379,15 @@ pub fn add_cycle(summary: &mut LoopReport, cycle: &CycleReport) {
 }
 
 
-/// Sleeps the batcher delay for this streak position and moves the streak on.
-pub fn back_off(pipeline: &Pipeline, streak: &mut u32) {
+/// Sleeps the batcher delay for this streak position in steps of at most one period, each followed by a boundary, and moves the streak on.
+pub fn back_off(pipeline: &Pipeline, streak: &mut u32, beating: &Beating, pulse: Pulse, verdict: Verdict) -> Pulse {
     let settings = current_config(&pipeline.batcher.settings);
-    (pipeline.batcher.sleep)(backoff_delay(&settings, *streak));
+    let delay = next_wait(verdict, backoff_delay(&settings, *streak));
     *streak = streak.saturating_add(1);
+    pause_steps(delay).into_iter().fold(pulse, |held, step| {
+        (pipeline.batcher.sleep)(step);
+        pulse_once(held, beating, verdict)
+    })
 }
 
 
@@ -390,26 +397,45 @@ pub fn run_loop(pipeline: &mut Pipeline, stop: &StopFn) -> LoopReport {
 }
 
 
-/// `run_loop` with an explicit cycle cap.
+/// `run_loop` with an explicit cycle cap and no heartbeat.
 pub fn run_loop_capped(pipeline: &mut Pipeline, stop: &StopFn, cap: u64) -> LoopReport {
+    let record: SharedRecord = Arc::new(Mutex::new(round_start()));
+    let beating = Beating {
+        path: None,
+        now: &real_now,
+        touch: beat_if_reached,
+        record: &record,
+    };
+    run_loop_beating(pipeline, stop, cap, &beating).0
+}
+
+
+/// The loop with a heartbeat: each cycle's record gives a verdict, and a boundary touches the file only while it is `Reached`.
+pub fn run_loop_beating(pipeline: &mut Pipeline, stop: &StopFn, cap: u64, beating: &Beating) -> (LoopReport, BeatReport) {
     let mut summary = LoopReport::default();
     let mut streak: u32 = 0;
     let mut last_summary = (pipeline.batcher.clock)();
+    let mut verdicts = VerdictState::default();
+    let mut pulse = Pulse::default();
     while !stop() && summary.cycles < cap.min(MAX_LOOP_CYCLES) {
         summary.cycles += 1;
+        *beating.record.lock().unwrap_or_else(PoisonError::into_inner) = round_start();
         let (cycle, outcome) = run_cycle_parts(pipeline);
         add_cycle(&mut summary, &cycle);
+        let round = *beating.record.lock().unwrap_or_else(PoisonError::into_inner);
+        verdicts = next_verdict(verdicts, round_verdict(&round, verdicts.verdict));
+        pulse = pulse_once(pulse, beating, verdicts.verdict);
         match outcome {
             Err(error) => {
                 let reason = truncate_reason(&error.to_string());
                 warn!(error = %reason, streak, "bus fetch failed, backing off");
-                back_off(pipeline, &mut streak);
+                pulse = back_off(pipeline, &mut streak, beating, pulse, verdicts.verdict);
                 summary.fetch_failures += 1;
             }
             Ok(()) if cycle.dead_letter_failed > 0 => {
                 let failed = cycle.dead_letter_failed;
                 warn!(failed, streak, "dead-letter publish failed, backing off");
-                back_off(pipeline, &mut streak);
+                pulse = back_off(pipeline, &mut streak, beating, pulse, verdicts.verdict);
                 summary.dead_letter_backoffs += 1;
             }
             Ok(()) => streak = 0,
@@ -420,5 +446,10 @@ pub fn run_loop_capped(pipeline: &mut Pipeline, stop: &StopFn, cap: u64) -> Loop
             last_summary = now;
         }
     }
-    summary
+    let report = BeatReport {
+        verdict_changes: verdicts.changes,
+        touches: pulse.touches,
+        touch_failures: pulse.state.failures,
+    };
+    (summary, report)
 }

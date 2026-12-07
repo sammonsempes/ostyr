@@ -5,6 +5,7 @@ pub mod clickhouse;
 pub mod dead;
 pub mod dedup;
 pub mod error;
+pub mod heartbeat;
 pub mod identity;
 pub mod logging;
 pub mod model;
