@@ -4,6 +4,7 @@ use crate::alerting::{kev_alerts, store_kev_alerts};
 use crate::epss::{parse_epss, EpssLimits, EpssScores};
 use crate::error::{EpssError, FeedError, KevError, SourceSettingError, StoreError};
 use crate::feed::{default_limits, load_feed_reader};
+use crate::heartbeat::{validate_heartbeat, FEEDS_OR_CLOCK, INVENTORY_UNREADABLE};
 use crate::inventory::{list_inventory, read_inventory};
 use crate::kev::{parse_kev, KevCatalogue, KevLimits};
 use crate::limits::{
@@ -16,7 +17,7 @@ use crate::scoring::{cap_aliases_counted, score_findings};
 use crate::source::{Scan, DEFAULT_MAX_AGE_SECONDS, MAX_MAX_AGE_SECONDS, MIN_MAX_AGE_SECONDS};
 use crate::store::{finding_doc, open_findings_of_asset, rebuild_counters, record_scan_capped};
 use crate::text::bounded_text;
-use crate::types::{FindingKey, GapCounts, InventoryRead};
+use crate::types::{FindingKey, GapCounts, InventoryRead, Pulse};
 use alerts::types::Executor;
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
@@ -103,7 +104,7 @@ pub fn default_max_age_seconds() -> i64 {
 }
 
 
-/// Start-only: `tenant`, `pg_settings` and `audit_file`. Live: everything else. `inventory_source` absent reads `inventory_dir`.
+/// Start-only: `tenant`, `pg_settings`, `audit_file` and `heartbeat_file`. Live: everything else. `inventory_source` absent reads `inventory_dir`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
@@ -120,6 +121,8 @@ pub struct ServiceSettings {
     pub epss_file: PathBuf,
     pub feed: FeedSettings,
     pub round_seconds: u64,
+    #[serde(default)]
+    pub heartbeat_file: Option<PathBuf>,
 }
 
 
@@ -151,6 +154,7 @@ pub struct RoundReport {
     pub stopped: bool,
     pub anonymous: u64,
     pub gaps: GapCounts,
+    pub unhealthy: Option<&'static str>,
 }
 
 
@@ -159,6 +163,7 @@ pub struct Store<'a, 'b, 'c> {
     pub exec: Executor<'a, 'b>,
     pub rebuild_exec: Executor<'a, 'b>,
     pub scope: &'c TenantScope,
+    pub pulse: &'c Pulse<'c>,
 }
 
 
@@ -175,6 +180,7 @@ pub struct Inputs<'a> {
     pub settings: &'a ServiceSettings,
     pub loaded: &'a Loaded,
     pub read_source: &'a InventoryRead<'a>,
+    pub pulse: &'a Pulse<'a>,
 }
 
 
@@ -278,13 +284,17 @@ pub fn validate_settings(settings: &ServiceSettings) -> Result<(), ConfigError> 
 pub fn load_settings(file: &Path) -> Result<ServiceSettings, ConfigError> {
     let settings: ServiceSettings = load_file(file)?;
     validate_settings(&settings)?;
+    validate_heartbeat(&settings, file)?;
     Ok(settings)
 }
 
 
 /// Everything except the live values must equal the start-up snapshot.
 pub fn start_only_changed(baseline: &ServiceSettings, current: &ServiceSettings) -> bool {
-    baseline.tenant != current.tenant || baseline.pg_settings != current.pg_settings || baseline.audit_file != current.audit_file
+    baseline.tenant != current.tenant
+        || baseline.pg_settings != current.pg_settings
+        || baseline.audit_file != current.audit_file
+        || baseline.heartbeat_file != current.heartbeat_file
 }
 
 
@@ -313,6 +323,7 @@ pub fn settings_state(settings: &ServiceSettings) -> ConfigState {
         ("ecosystems", format!("{:?}", settings.feed.ecosystems)),
         ("prefix_licences", format!("{:?}", settings.feed.prefix_licences)),
         ("round_seconds", settings.round_seconds.to_string()),
+        ("heartbeat_file", format!("{:?}", settings.heartbeat_file)),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
@@ -326,7 +337,7 @@ pub fn settings_loader(file: PathBuf, baseline: ServiceSettings) -> Box<LoaderFn
         if start_only_changed(&baseline, &current) {
             Err(setting_error(
                 "start-only",
-                "tenant, pg_settings and audit_file are read at start only, restart the service to change them",
+                "tenant, pg_settings, audit_file and heartbeat_file are read at start only, restart the service to change them",
             ))
         } else {
             Ok(current)
@@ -609,6 +620,7 @@ pub async fn scan_packages(
     match scan_asset(store.exec, store.rebuild_exec, store.scope, asset, &findings, feeds.kev, now_micros).await {
         Ok(scan) => {
             report.scanned += 1;
+            (store.pulse)();
             report.findings += scan.stored;
             report.alerts += scan.alerts;
             report.alerts_failed += usize::from(scan.alerts_failed);
@@ -623,9 +635,10 @@ pub async fn scan_packages(
 }
 
 
-pub fn skipped_report() -> RoundReport {
+pub fn skipped_report(class: &'static str) -> RoundReport {
     RoundReport {
         skipped: true,
+        unhealthy: Some(class),
         ..RoundReport::default()
     }
 }
@@ -657,7 +670,7 @@ pub async fn scan_directory(store: &Store<'_, '_, '_>, dir: &Path, feeds: &Feeds
         }
         Err(error) => {
             warn!(%error, "the inventory directory cannot be listed, nothing is scanned");
-            skipped_report()
+            skipped_report(INVENTORY_UNREADABLE)
         }
     }
 }
@@ -700,7 +713,12 @@ pub async fn scan_round<'a, 'b>(
     let settings = inputs.settings;
     match (&inputs.loaded.records, &inputs.loaded.kev, &inputs.loaded.epss) {
         (Some(records), Some(kev), Some(epss)) if now_micros > 0 => {
-            let store = Store { exec, rebuild_exec, scope };
+            let store = Store {
+                exec,
+                rebuild_exec,
+                scope,
+                pulse: inputs.pulse,
+            };
             let feeds = Feeds { records, kev, epss };
             match effective_source(settings) {
                 InventorySource::Dir(dir) => scan_directory(&store, &dir, &feeds, now_micros, stop).await,
@@ -710,7 +728,7 @@ pub async fn scan_round<'a, 'b>(
                         Ok(scan) => scan_devices(&store, &scan, &feeds, now_micros, stop).await,
                         Err(error) => {
                             warn!(%error, "the inventory cannot be read from ClickHouse, nothing is scanned");
-                            skipped_report()
+                            skipped_report(INVENTORY_UNREADABLE)
                         }
                     }
                 }
@@ -718,7 +736,7 @@ pub async fn scan_round<'a, 'b>(
         }
         _ => {
             warn!("a feed is not loaded or the clock is unset, nothing is scanned");
-            skipped_report()
+            skipped_report(FEEDS_OR_CLOCK)
         }
     }
 }

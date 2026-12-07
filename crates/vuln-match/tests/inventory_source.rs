@@ -125,6 +125,7 @@ async fn round_with(
         settings,
         loaded: &loaded,
         read_source: &reader,
+        pulse: &|| (),
     };
     let (sender, stop) = channel(false);
     sender.send_replace(stopped_first);
@@ -194,6 +195,7 @@ async fn a_source_that_fails_scans_nothing_and_resolves_nothing() -> TestResult 
     };
     let report = round_with(&store, &settings, Err(SourceError::SummaryScanLimit), &seen, NOW, false).await?;
     assert!(report.skipped);
+    assert_eq!(report.unhealthy, Some(vuln_match::heartbeat::INVENTORY_UNREADABLE));
     assert_eq!(report.scanned, 0);
     assert!(store.scans.lock().map_err(|_poisoned| "poisoned")?.is_empty());
     let unset = round_with(&store, &settings, Ok(mixed_scan()), &seen, 0, false).await?;
