@@ -10,7 +10,7 @@ mod types;
 use alerts::id::alert_id;
 use core_audit::error::AuditError;
 use core_audit::log::open_file_log;
-use core_config::heartbeat::{round_start, HeartbeatState, RoundRecord, StoreName, Verdict, VerdictState};
+use core_config::heartbeat::{round_start, unreached_only, HeartbeatState, RoundRecord, StoreName, Verdict, VerdictState};
 use core_config::reload::{current_config, reload, ReloadOutcome};
 use core_pg::connect::connect;
 use core_pg::error::PgError;
@@ -1207,7 +1207,7 @@ async fn a_round_where_every_statement_is_refused_pauses_the_heartbeat_until_one
     let down = Arc::new(AtomicBool::new(true));
     one_polled_round(refusing_when(&down, serving(true)), &heartbeat).await?;
     assert!(!fresh(&beat), "a round that reached nothing touched the heartbeat");
-    assert_eq!(heartbeat.verdict.get().verdict, Verdict::Unreached { store: StoreName::Pg });
+    assert_eq!(heartbeat.verdict.get().verdict, unreached_only(StoreName::Pg));
     assert_eq!(heartbeat.verdict.get().changes, 1);
     down.store(false, Ordering::SeqCst);
     one_polled_round(refusing_when(&down, serving(true)), &heartbeat).await?;
@@ -1239,7 +1239,7 @@ async fn a_refused_lease_statement_alone_is_unreached_because_the_lease_executor
     });
     one_polled_round(handler, &heartbeat).await?;
     assert!(!fresh(&beat));
-    assert_eq!(heartbeat.verdict.get().verdict, Verdict::Unreached { store: StoreName::Pg });
+    assert_eq!(heartbeat.verdict.get().verdict, unreached_only(StoreName::Pg));
     Ok(())
 }
 

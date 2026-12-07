@@ -337,6 +337,7 @@ pub enum Verdict {
     Reached,
     Unreached {
         store: StoreName,
+        flags: [bool; STORE_COUNT],
     },
 }
 
@@ -381,15 +382,45 @@ pub fn record_result<Value, Failure>(record: &mut RoundRecord, store: StoreName,
 }
 
 
-/// A store called with no `Ok` answer is unreached (first in enum order); no call keeps `previous`.
-pub fn round_verdict(record: &RoundRecord, previous: Verdict) -> Verdict {
-    let silent = record.stores.iter().find(|slot| slot.called && !slot.ok);
-    let any_called = record.stores.iter().any(|slot| slot.called);
-    match silent {
-        Some(slot) => Verdict::Unreached { store: slot.store },
-        None if any_called => Verdict::Reached,
-        None => previous,
+/// The per-store unreached flags a verdict carries; all false when `Reached`.
+pub fn verdict_flags(verdict: Verdict) -> [bool; STORE_COUNT] {
+    match verdict {
+        Verdict::Reached => [false; STORE_COUNT],
+        Verdict::Unreached { flags, .. } => flags,
     }
+}
+
+
+/// `Reached` when no flag is set, else `Unreached` naming the first flagged store in enum order.
+pub fn verdict_of_flags(flags: [bool; STORE_COUNT]) -> Verdict {
+    let first = ALL_STORES.iter().zip(flags).find(|(_, flagged)| *flagged).map(|(store, _)| *store);
+    match first {
+        Some(store) => Verdict::Unreached { store, flags },
+        None => Verdict::Reached,
+    }
+}
+
+
+/// An `Unreached` verdict with only `store` flagged.
+pub fn unreached_only(store: StoreName) -> Verdict {
+    let mut flags = [false; STORE_COUNT];
+    flags
+        .iter_mut()
+        .zip(ALL_STORES)
+        .filter(|(_, candidate)| *candidate == store)
+        .for_each(|(flag, _)| *flag = true);
+    verdict_of_flags(flags)
+}
+
+
+/// A store called with no `Ok` answer is flagged, one called with an `Ok` answer is cleared, one not called keeps its flag.
+pub fn round_verdict(record: &RoundRecord, previous: Verdict) -> Verdict {
+    let mut flags = verdict_flags(previous);
+    flags
+        .iter_mut()
+        .zip(record.stores.iter())
+        .for_each(|(flag, slot)| *flag = if slot.called { !slot.ok } else { *flag });
+    verdict_of_flags(flags)
 }
 
 
@@ -403,18 +434,29 @@ pub fn store_label(store: StoreName) -> &'static str {
 }
 
 
-/// Adopts a verdict; a change is logged once in fixed words and counted.
+/// Logs one flag that changed, by its fixed label.
+pub fn log_flag(store: StoreName, flagged: bool, all_clear: bool, changes: u64) {
+    let label = store_label(store);
+    match (flagged, all_clear) {
+        (true, _) => warn!(label, changes, "store unreached, heartbeat paused"),
+        (false, true) => info!(label, changes, "stores reached, heartbeat resumed"),
+        (false, false) => info!(label, changes, "store reached again, others still unreached"),
+    }
+}
+
+
+/// Adopts a verdict; each flag that changes is logged once in fixed words and the change is counted.
 pub fn next_verdict(state: VerdictState, verdict: Verdict) -> VerdictState {
     let changed = state.verdict != verdict;
     let changes = state.changes + u64::from(changed);
-    match verdict {
-        Verdict::Unreached { store } if changed => {
-            let label = store_label(store);
-            warn!(label, changes, "store unreached, heartbeat paused");
-        }
-        Verdict::Reached if changed => info!(changes, "stores reached, heartbeat resumed"),
-        Verdict::Reached | Verdict::Unreached { .. } => {}
-    }
+    let before = verdict_flags(state.verdict);
+    let after = verdict_flags(verdict);
+    ALL_STORES
+        .iter()
+        .zip(before)
+        .zip(after)
+        .filter(|((_, was), now)| was != now)
+        .for_each(|((store, _), now)| log_flag(*store, now, verdict == Verdict::Reached, changes));
     VerdictState { verdict, changes }
 }
 

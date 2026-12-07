@@ -7,7 +7,7 @@ use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
 use core_audit::model::NewEntry;
 use core_config::error::ConfigError;
-use core_config::heartbeat::{beat_if_reached, HeartbeatState, Verdict, HEARTBEAT_PERIOD_SECONDS};
+use core_config::heartbeat::{beat_if_reached, unreached_only, HeartbeatState, Verdict, HEARTBEAT_PERIOD_SECONDS};
 use core_config::reload::{reload, ReloadOutcome};
 use core_config::types::SharedAuditFn;
 use core_pg::settings::PgSettings;
@@ -189,9 +189,9 @@ fn nothing_is_touched_before_the_first_cycle_or_while_a_store_is_unreached() -> 
     let dir = tempdir()?;
     let file = dir.path().join("beat");
     let run = drive(&["down", "event", "event", "empty"], true, 0, &file)?;
-    assert_eq!(run.seen, vec![false, false, false, false, true]);
-    assert_eq!(run.summary.touches, 1);
-    assert_eq!(run.summary.verdict_changes, THREE);
+    assert_eq!(run.seen, vec![false, false, false, false, false]);
+    assert_eq!(run.summary.touches, 0);
+    assert_eq!(run.summary.verdict_changes, TWO);
     assert_eq!(run.sent, TWO);
     assert_eq!(run.summary.failures, THREE);
     Ok(())
@@ -281,13 +281,7 @@ fn an_unreached_boundary_does_not_spend_the_period() -> TestResult {
         now: &now,
         touch: beat_if_reached,
     };
-    let unreached = pulse_once(
-        Pulse::default(),
-        &beating,
-        Verdict::Unreached {
-            store: core_config::heartbeat::StoreName::Nats,
-        },
-    );
+    let unreached = pulse_once(Pulse::default(), &beating, unreached_only(core_config::heartbeat::StoreName::Nats));
     assert_eq!(unreached, Pulse::default());
     assert!(!file.exists());
     let reached = pulse_once(unreached, &beating, Verdict::Reached);

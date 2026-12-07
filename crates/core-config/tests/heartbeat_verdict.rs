@@ -6,8 +6,8 @@ mod types;
 
 
 use core_config::heartbeat::{
-    beat_if_reached, next_verdict, next_wait, record_call, record_result, round_start, round_verdict, store_label, HeartbeatState, StoreName,
-    Verdict, VerdictState, UNREACHED_RETRY_SECONDS,
+    beat_if_reached, next_verdict, next_wait, record_call, record_result, round_start, round_verdict, store_label, unreached_only, verdict_flags,
+    verdict_of_flags, HeartbeatState, StoreName, Verdict, VerdictState, STORE_COUNT, UNREACHED_RETRY_SECONDS,
 };
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -29,7 +29,7 @@ const TWO_CHANGES: u64 = 2;
 
 
 fn unreached(store: StoreName) -> Verdict {
-    Verdict::Unreached { store }
+    unreached_only(store)
 }
 
 
@@ -56,7 +56,8 @@ fn one_ok_among_errors_reads_as_reached() -> TestResult {
     record_call(&mut record, StoreName::ClickHouse, false);
     record_call(&mut record, StoreName::ClickHouse, true);
     record_call(&mut record, StoreName::ClickHouse, false);
-    assert_eq!(round_verdict(&record, unreached(StoreName::Nats)), Verdict::Reached);
+    assert_eq!(round_verdict(&record, Verdict::Reached), Verdict::Reached);
+    assert_eq!(round_verdict(&record, unreached(StoreName::ClickHouse)), Verdict::Reached);
     Ok(())
 }
 
@@ -76,7 +77,15 @@ fn the_first_unreached_store_in_enum_order_is_named() -> TestResult {
     record_call(&mut record, StoreName::Nats, false);
     record_call(&mut record, StoreName::ClickHouse, false);
     record_call(&mut record, StoreName::Pg, true);
-    assert_eq!(round_verdict(&record, Verdict::Reached), unreached(StoreName::ClickHouse));
+    let verdict = round_verdict(&record, Verdict::Reached);
+    assert_eq!(verdict_flags(verdict), [false, true, true]);
+    assert!(matches!(
+        verdict,
+        Verdict::Unreached {
+            store: StoreName::ClickHouse,
+            ..
+        }
+    ));
     Ok(())
 }
 
@@ -90,7 +99,8 @@ fn the_result_wrapper_counts_ok_and_err_apart() -> TestResult {
     let mut serving = round_start();
     let answered: Result<u8, String> = Ok(1);
     record_result(&mut serving, StoreName::Nats, &answered);
-    assert_eq!(round_verdict(&serving, unreached(StoreName::Pg)), Verdict::Reached);
+    assert_eq!(round_verdict(&serving, unreached(StoreName::Nats)), Verdict::Reached);
+    assert_eq!(round_verdict(&serving, unreached(StoreName::Pg)), unreached(StoreName::Pg));
     Ok(())
 }
 
@@ -154,5 +164,93 @@ fn each_store_has_a_fixed_label() -> TestResult {
     assert_eq!(store_label(StoreName::Pg), "pg");
     assert_eq!(store_label(StoreName::ClickHouse), "clickhouse");
     assert_eq!(store_label(StoreName::Nats), "nats");
+    Ok(())
+}
+
+
+fn round_of(calls: &[(StoreName, bool)]) -> core_config::heartbeat::RoundRecord {
+    let mut record = round_start();
+    calls.iter().for_each(|(store, ok)| record_call(&mut record, *store, *ok));
+    record
+}
+
+
+#[test]
+fn flags_round_trip_through_the_verdict() -> TestResult {
+    assert_eq!(verdict_flags(Verdict::Reached), [false; STORE_COUNT]);
+    assert_eq!(verdict_of_flags([false; STORE_COUNT]), Verdict::Reached);
+    let both = verdict_of_flags([false, true, true]);
+    assert_eq!(verdict_flags(both), [false, true, true]);
+    assert!(matches!(
+        both,
+        Verdict::Unreached {
+            store: StoreName::ClickHouse,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+
+#[test]
+fn a_called_store_with_no_ok_is_flagged_and_names_the_first() -> TestResult {
+    let verdict = round_verdict(&round_of(&[(StoreName::Nats, false)]), unreached(StoreName::ClickHouse));
+    assert_eq!(verdict_flags(verdict), [false, true, true]);
+    assert_eq!(verdict, verdict_of_flags([false, true, true]));
+    assert!(matches!(
+        verdict,
+        Verdict::Unreached {
+            store: StoreName::ClickHouse,
+            ..
+        }
+    ));
+    Ok(())
+}
+
+
+#[test]
+fn a_store_not_called_keeps_its_flag() -> TestResult {
+    let verdict = round_verdict(&round_of(&[(StoreName::Nats, true)]), unreached(StoreName::ClickHouse));
+    assert_eq!(verdict, unreached(StoreName::ClickHouse));
+    let silent = round_verdict(&round_of(&[(StoreName::Nats, true)]), unreached(StoreName::Nats));
+    assert_eq!(silent, Verdict::Reached);
+    let named = round_verdict(&round_of(&[(StoreName::ClickHouse, true)]), unreached(StoreName::Nats));
+    assert_eq!(named, unreached(StoreName::Nats));
+    Ok(())
+}
+
+
+#[test]
+fn a_called_store_with_an_ok_clears_only_its_own_flag() -> TestResult {
+    let two_down = verdict_of_flags([false, true, true]);
+    let verdict = round_verdict(&round_of(&[(StoreName::ClickHouse, true)]), two_down);
+    assert_eq!(verdict, unreached(StoreName::Nats));
+    let other = round_verdict(&round_of(&[(StoreName::Nats, true)]), two_down);
+    assert_eq!(other, unreached(StoreName::ClickHouse));
+    Ok(())
+}
+
+
+#[test]
+fn the_attack_sequence_keeps_clickhouse_flagged_until_its_own_ok() -> TestResult {
+    let first = round_verdict(&round_of(&[(StoreName::ClickHouse, false)]), Verdict::Reached);
+    assert_eq!(first, unreached(StoreName::ClickHouse));
+    let second = round_verdict(&round_of(&[(StoreName::Nats, false)]), first);
+    assert_eq!(verdict_flags(second), [false, true, true]);
+    let third = round_verdict(&round_of(&[(StoreName::Nats, true)]), second);
+    assert_eq!(third, unreached(StoreName::ClickHouse));
+    let fourth = round_verdict(&round_of(&[(StoreName::ClickHouse, true)]), third);
+    assert_eq!(fourth, Verdict::Reached);
+    Ok(())
+}
+
+
+#[test]
+fn a_flag_change_is_counted_and_a_swap_of_flagged_stores_too() -> TestResult {
+    let down = next_verdict(VerdictState::default(), unreached(StoreName::Pg));
+    let swapped = next_verdict(down, unreached(StoreName::Nats));
+    assert_eq!(swapped.changes, TWO_CHANGES);
+    let more = next_verdict(swapped, verdict_of_flags([false, true, true]));
+    assert_eq!(more.changes, TWO_CHANGES + 1);
     Ok(())
 }
