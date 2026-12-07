@@ -5,7 +5,9 @@ mod common;
 
 
 use common::types::TestResult;
-use core_config::heartbeat::{record_call, round_start, HeartbeatState, RoundRecord, StoreName, Verdict, VerdictState, UNREACHED_RETRY_SECONDS};
+use core_config::heartbeat::{
+    record_call, round_start, unreached_only, HeartbeatState, RoundRecord, StoreName, Verdict, VerdictState, UNREACHED_RETRY_SECONDS,
+};
 use core_pg::error::PgError;
 use core_pg::scope::tenant_scope;
 use metric_alerts::fetch::{FetchError, SeriesData};
@@ -178,7 +180,7 @@ async fn the_heartbeat_follows_the_pass_verdict_and_a_pass_with_no_call_keeps_it
             report_of(&[(StoreName::ClickHouse, true), (StoreName::Pg, true)]),
             report_of(&[(StoreName::ClickHouse, false)]),
             PassReport::default(),
-            report_of(&[(StoreName::Pg, true)]),
+            report_of(&[(StoreName::ClickHouse, true)]),
         ],
         &seen,
         &beat,
@@ -230,7 +232,7 @@ async fn an_unreached_pass_pauses_the_file_and_caps_the_wait_at_the_retry() -> T
     )
     .await??;
     assert!(!fresh(&beat), "the wait touched while a store was unreached");
-    assert_eq!(heartbeat.verdict.verdict, Verdict::Unreached { store: StoreName::Pg });
+    assert_eq!(heartbeat.verdict.verdict, unreached_only(StoreName::Pg));
     assert_eq!(
         waits_total(&waits)?,
         (
@@ -287,12 +289,7 @@ async fn a_clock_skipped_round_makes_no_call_and_keeps_the_verdict() -> TestResu
     .await??;
     assert_eq!(end.clock_skips, THREE_ROUNDS - 1);
     assert!(!fresh(&beat), "a skipped round touched the file");
-    assert_eq!(
-        heartbeat.verdict.verdict,
-        Verdict::Unreached {
-            store: StoreName::ClickHouse
-        }
-    );
+    assert_eq!(heartbeat.verdict.verdict, unreached_only(StoreName::ClickHouse));
     assert_eq!(heartbeat.verdict.changes, 1);
     assert_eq!(waits_total(&waits)?.1, Duration::from_secs(UNREACHED_RETRY_SECONDS * THREE_ROUNDS));
     Ok(())
@@ -301,15 +298,13 @@ async fn a_clock_skipped_round_makes_no_call_and_keeps_the_verdict() -> TestResu
 
 #[test]
 fn the_pass_verdict_reads_the_record_and_keeps_the_previous_one_without_a_call() -> TestResult {
-    let before = Verdict::Unreached { store: StoreName::Pg };
+    let before = unreached_only(StoreName::Pg);
     assert_eq!(pass_verdict(&PassReport::default(), before), before);
     assert_eq!(pass_verdict(&report_of(&[]), before), before);
     assert_eq!(pass_verdict(&report_of(&[(StoreName::Pg, true)]), before), Verdict::Reached);
     assert_eq!(
         pass_verdict(&report_of(&[(StoreName::ClickHouse, false)]), Verdict::Reached),
-        Verdict::Unreached {
-            store: StoreName::ClickHouse
-        }
+        unreached_only(StoreName::ClickHouse)
     );
     Ok(())
 }
@@ -333,7 +328,7 @@ async fn every_postgresql_statement_result_is_recorded_whatever_the_answer() -> 
             },
             Verdict::Reached
         ),
-        Verdict::Unreached { store: StoreName::Pg }
+        unreached_only(StoreName::Pg)
     );
     let working = recording_executor(|_scope, _sql, _params| Box::pin(ready(Ok(Vec::new()))), &record);
     assert!(working(scope, "SELECT 1", Vec::new()).await.is_ok());
@@ -366,9 +361,7 @@ fn every_clickhouse_fetch_result_is_recorded_and_passed_on_unchanged() -> TestRe
             },
             Verdict::Reached
         ),
-        Verdict::Unreached {
-            store: StoreName::ClickHouse
-        }
+        unreached_only(StoreName::ClickHouse)
     );
     let answered = note_fetch(&record, Ok(SeriesData::default()));
     assert_eq!(answered?, SeriesData::default());

@@ -8,7 +8,7 @@ mod types;
 use alerts::id::alert_id;
 use core_audit::log::open_file_log;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
-use core_config::heartbeat::{round_verdict, StoreName, Verdict};
+use core_config::heartbeat::{round_verdict, unreached_only, StoreName, Verdict};
 use core_pg::error::PgError;
 use core_pg::scope::tenant_scope;
 use core_pg::settings::{load_settings as load_pg_settings, PgSettings};
@@ -584,10 +584,9 @@ fn round_site(dir: &Path, port: u16, ca_pem: &str) -> Result<RoundSite, Box<dyn 
 }
 
 
-async fn verdict_of_a_round(site: RoundSite) -> Result<(bool, Verdict), Box<dyn std::error::Error>> {
+async fn verdict_of_a_round(site: RoundSite, previous: Verdict) -> Result<(bool, Verdict), Box<dyn std::error::Error>> {
     let scope = Arc::new(tenant_scope("acme")?);
     let (result, record) = one_round(site.pg, scope, site.log, Arc::new(Mutex::new(Default::default())), site.live).await;
-    let previous = Verdict::Unreached { store: StoreName::Nats };
     Ok((result.is_ok(), round_verdict(&record, previous)))
 }
 
@@ -596,12 +595,12 @@ async fn verdict_of_a_round(site: RoundSite) -> Result<(bool, Verdict), Box<dyn 
 async fn a_round_that_connects_and_reads_is_reached_and_a_refusal_is_not() -> TestResult {
     let dir = tempdir()?;
     let (fake, ca_pem) = fake_with(accepting()).await?;
-    let (ok, verdict) = verdict_of_a_round(round_site(dir.path(), fake.port, &ca_pem)?).await?;
+    let (ok, verdict) = verdict_of_a_round(round_site(dir.path(), fake.port, &ca_pem)?, unreached_only(StoreName::Pg)).await?;
     assert_eq!((ok, verdict), (true, Verdict::Reached));
     let failing_dir = tempdir()?;
     let (failing, failing_ca) = fake_with(Arc::new(|sql| if sql.contains(FEED_TABLE) { Reply::Error("XX000") } else { Reply::Done })).await?;
-    let (failed, refused) = verdict_of_a_round(round_site(failing_dir.path(), failing.port, &failing_ca)?).await?;
-    assert_eq!((failed, refused), (false, Verdict::Unreached { store: StoreName::Pg }));
+    let (failed, refused) = verdict_of_a_round(round_site(failing_dir.path(), failing.port, &failing_ca)?, Verdict::Reached).await?;
+    assert_eq!((failed, refused), (false, unreached_only(StoreName::Pg)));
     Ok(())
 }
 
@@ -609,8 +608,8 @@ async fn a_round_that_connects_and_reads_is_reached_and_a_refusal_is_not() -> Te
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_connection_is_an_unreached_round() -> TestResult {
     let dir = tempdir()?;
-    let (ok, verdict) = verdict_of_a_round(round_site(dir.path(), CLOSED_PORT, "")?).await?;
-    assert_eq!((ok, verdict), (false, Verdict::Unreached { store: StoreName::Pg }));
+    let (ok, verdict) = verdict_of_a_round(round_site(dir.path(), CLOSED_PORT, "")?, Verdict::Reached).await?;
+    assert_eq!((ok, verdict), (false, unreached_only(StoreName::Pg)));
     Ok(())
 }
 

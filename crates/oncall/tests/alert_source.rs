@@ -7,7 +7,7 @@ use alerts::model::{Alert as SourceAlert, Severity, Summary};
 use alerts::store::GET_SQL;
 use alerts::types::RowFuture;
 use chrono::{DateTime, Utc};
-use core_config::heartbeat::{record_result, round_start, StoreName, Verdict, VerdictState, UNREACHED_RETRY_SECONDS};
+use core_config::heartbeat::{record_result, round_start, unreached_only, StoreName, Verdict, VerdictState, UNREACHED_RETRY_SECONDS};
 use core_pg::error::PgError;
 use core_pg::migrate::check_embedded;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
@@ -1531,7 +1531,7 @@ async fn an_unreached_round_waits_at_most_the_retry_cap_and_the_verdict_follows_
         verdict: &verdict,
     };
     run_rounds(1, &alerts_exec, &mut refused, "poller-a", &hooks, &|| hour.clone()).await;
-    assert_eq!(verdict.get().verdict, Verdict::Unreached { store: StoreName::Pg });
+    assert_eq!(verdict.get().verdict, unreached_only(StoreName::Pg));
     assert_eq!(verdict.get().changes, 1);
     assert_eq!(events_of(&log).len(), 1 + RETRY_STEPS);
     assert_eq!(u64::try_from(RETRY_STEPS)? * BEAT_PERIOD_SECONDS, UNREACHED_RETRY_SECONDS);
@@ -1562,7 +1562,7 @@ async fn a_round_that_calls_no_store_keeps_the_previous_verdict() -> TestResult 
     let mut exec = exec_for(&db);
     let record = Mutex::new(round_start());
     let unreached = VerdictState {
-        verdict: Verdict::Unreached { store: StoreName::Pg },
+        verdict: unreached_only(StoreName::Pg),
         changes: 1,
     };
     let verdict = StdCell::new(unreached);
@@ -1615,6 +1615,6 @@ async fn a_reached_round_does_not_carry_into_the_next_round_on_the_same_record()
         ready(result)
     };
     run_rounds(1, &alerts_exec, &mut refused, "poller-a", &hooks, &|| settings.clone()).await;
-    assert_eq!(verdict.get().verdict, Verdict::Unreached { store: StoreName::Pg });
+    assert_eq!(verdict.get().verdict, unreached_only(StoreName::Pg));
     Ok(())
 }

@@ -1,7 +1,7 @@
 use crate::types::TestResult;
 use crate::{drive, drive_beating, rig, write_hunt, Rig, START};
 use core_config::heartbeat::{
-    round_start, round_verdict, HeartbeatState, StoreName, Verdict, VerdictState, HEARTBEAT_PERIOD_SECONDS, UNREACHED_RETRY_SECONDS,
+    round_start, round_verdict, unreached_only, HeartbeatState, StoreName, Verdict, VerdictState, HEARTBEAT_PERIOD_SECONDS, UNREACHED_RETRY_SECONDS,
 };
 use core_pg::error::PgError;
 use hunt_packs::heartbeat::{
@@ -299,7 +299,7 @@ const JUMP: i64 = 86_400;
 
 
 fn unreached(store: StoreName) -> Verdict {
-    Verdict::Unreached { store }
+    unreached_only(store)
 }
 
 
@@ -484,7 +484,7 @@ fn each_run_error_is_classified_as_not_sent_answered_or_unanswered() -> TestResu
     assert_eq!(round_verdict(&untouched, Verdict::Reached), Verdict::Reached);
     note_clickhouse(&record, &Err(RunError::PackRefused(PackRefusal::Query)));
     let refused = *record.lock().map_err(|_| "poisoned")?;
-    assert_eq!(round_verdict(&refused, unreached(StoreName::Pg)), Verdict::Reached);
+    assert_eq!(round_verdict(&refused, unreached(StoreName::ClickHouse)), Verdict::Reached);
     Ok(())
 }
 
