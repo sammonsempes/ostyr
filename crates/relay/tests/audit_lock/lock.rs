@@ -31,6 +31,7 @@ fn paths_in(dir: &Path) -> Result<Paths, io::Error> {
     Ok(Paths {
         settings,
         audit: dir.join("audit.log"),
+        heartbeat: None,
     })
 }
 

@@ -1,20 +1,22 @@
 use crate::admission::{admit, gauges, new_admission};
 use crate::copy::relay_halves;
 use crate::header::proxy_header;
-use crate::model::{Accepted, Bounds, Counters, End, Halves, Options, Permit, Refusal, RelaySettings, Server, Summary};
+use crate::model::{Accepted, Beating, Bounds, Counters, End, Event, Halves, Options, Permit, Refusal, RelaySettings, Server, Summary};
 use crate::types::{AcceptFn, ConnectFn, ConnectFuture, NodelayFn, SharedStop, ShutdownSignal};
+use core_config::heartbeat::beat;
 use core_config::reload::{current_config, ReloadEngine};
 use futures_util::{stream, FutureExt, StreamExt};
 use rustix::io::Errno;
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
-use tokio::time::{interval_at, sleep, timeout, Instant};
+use tokio::time::{interval, interval_at, sleep, timeout, Instant, MissedTickBehavior};
 
 
 pub const RESOURCE_ERRNOS: [i32; 4] = [
@@ -52,9 +54,18 @@ pub fn record(counters: &Counters, end: End) {
         End::Idle => bump(&counters.idle_end),
         End::Lifetime => bump(&counters.lifetime_end),
         End::Cut => bump(&counters.shutdown_cut),
-        End::ConnectFailed => bump(&counters.connect_failed),
-        End::ConnectTimeout => bump(&counters.connect_timeout),
-        End::HeaderFailed => bump(&counters.header_failed),
+        End::ConnectFailed => {
+            bump(&counters.window_upstream_failed);
+            bump(&counters.connect_failed);
+        }
+        End::ConnectTimeout => {
+            bump(&counters.window_upstream_failed);
+            bump(&counters.connect_timeout);
+        }
+        End::HeaderFailed => {
+            bump(&counters.window_upstream_failed);
+            bump(&counters.header_failed);
+        }
     }
 }
 
@@ -75,7 +86,10 @@ pub async fn relay_connection(server: &Server, client: Halves, header: &[u8], se
         Err(_elapsed) => End::ConnectTimeout,
         Ok(Err(_error)) => End::ConnectFailed,
         Ok(Ok(upstream)) => match write_header(upstream, header, bounds.connect).await {
-            Ok(ready) => relay_halves(client, ready, &bounds, server.cut.subscribe()).await,
+            Ok(ready) => {
+                bump(&server.counters.window_upstream_ok);
+                relay_halves(client, ready, &bounds, server.cut.subscribe()).await
+            }
             Err(end) => end,
         },
     }
@@ -134,18 +148,70 @@ pub async fn handle_accepted(server: &Arc<Server>, result: io::Result<Accepted>,
 }
 
 
-/// Accepts until `stop` completes; a pending accept is dropped then.
-pub async fn accept_loop(server: Arc<Server>, accept: AcceptFn, stop: SharedStop, pause: Duration) {
-    let accepting = &accept;
-    stream::unfold((), |()| async move { Some((accepting().await, ())) })
-        .take_until(stop)
-        .for_each(|result| handle_accepted(&server, result, pause))
-        .await;
+/// Whether the window's upstream connects reached the server: a success wins, a failure alone loses, no attempt keeps `previous`.
+pub fn window_reached(ok: u64, failed: u64, previous: bool) -> bool {
+    if ok > 0 {
+        true
+    } else if failed > 0 {
+        false
+    } else {
+        previous
+    }
+}
+
+
+/// Logs a change of the upstream verdict once, in fixed words.
+pub fn log_verdict(previous: bool, reached: bool) {
+    if previous && !reached {
+        tracing::warn!("upstream unreached, heartbeat paused");
+    } else if reached && !previous {
+        tracing::info!("upstream reached, heartbeat resumed");
+    }
 }
 
 
 fn take(counter: &AtomicU64) -> u64 {
     counter.swap(0, Ordering::Relaxed)
+}
+
+
+/// One tick: adopts the window verdict, then touches the heartbeat file only while it is reached.
+pub fn heartbeat_tick(server: &Server, beating: Beating, now: SystemTime) -> Beating {
+    let ok = take(&server.counters.window_upstream_ok);
+    let failed = take(&server.counters.window_upstream_failed);
+    let reached = window_reached(ok, failed, beating.reached);
+    log_verdict(beating.reached, reached);
+    let state = match (&server.heartbeat, reached) {
+        (Some(path), true) => beat(path, now, beating.state),
+        _ => beating.state,
+    };
+    Beating { reached, state }
+}
+
+
+/// Accepts until `stop` completes, with a heartbeat tick merged into the same stream; a pending accept is dropped then.
+pub async fn accept_loop(server: Arc<Server>, accept: AcceptFn, stop: SharedStop, pause: Duration, heartbeat_every: Duration) {
+    let accepting = &accept;
+    let accepts = stream::unfold((), |()| async move { Some((Event::Accept(accepting().await), ())) });
+    let mut ticker = interval(heartbeat_every);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let ticks = stream::unfold(ticker, |mut waiting| async move {
+        waiting.tick().await;
+        Some((Event::Tick, waiting))
+    });
+    let served = &server;
+    stream::select(accepts, ticks)
+        .take_until(stop)
+        .fold(Beating::default(), |beating, event| async move {
+            match event {
+                Event::Accept(result) => {
+                    handle_accepted(served, result, pause).await;
+                    beating
+                }
+                Event::Tick => heartbeat_tick(served, beating, SystemTime::now()),
+            }
+        })
+        .await;
 }
 
 
@@ -210,6 +276,7 @@ pub async fn run_relay(
     engine: Arc<ReloadEngine<RelaySettings>>,
     stop: ShutdownSignal,
     options: Options,
+    heartbeat: Option<PathBuf>,
 ) -> usize {
     let (cut, _first_receiver) = watch::channel(false);
     let server = Arc::new(Server {
@@ -218,10 +285,11 @@ pub async fn run_relay(
         counters: Counters::default(),
         connect,
         cut,
+        heartbeat,
     });
     let stopped = stop.shared();
     tokio::spawn(summary_loop(Arc::clone(&server), options.summary_every, stopped.clone()));
-    accept_loop(Arc::clone(&server), accept, stopped, options.accept_pause).await;
+    accept_loop(Arc::clone(&server), accept, stopped, options.accept_pause, options.heartbeat_every).await;
     drain(&server, options.shutdown_grace).await
 }
 
