@@ -9,10 +9,13 @@ use crate::round::{evaluate_round, store_round, RoundError, RoundStates};
 use crate::rules::load_rules;
 use crate::types::{FetchFn, FetchResult, InterruptWait, LiveFn, NowFn, PassFn, TenantStates, Timestamp, WaitFn};
 use alerts::error::StoreError;
-use alerts::types::Executor;
+use alerts::types::{Executor, RowFuture};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
-use core_config::heartbeat::{beat, check_heartbeat_path, HeartbeatState, HEARTBEAT_PERIOD_SECONDS};
+use core_config::heartbeat::{
+    beat_if_reached, check_heartbeat_path, next_verdict, next_wait, record_result, round_verdict, HeartbeatState, RoundRecord, StoreName, Verdict,
+    VerdictState, HEARTBEAT_PERIOD_SECONDS,
+};
 use core_config::load::load_file;
 use core_config::reload::{open_engine, ReloadContext, ReloadEngine};
 use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
@@ -23,7 +26,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use tracing::{info, warn};
@@ -80,13 +83,14 @@ pub struct Live {
 }
 
 
-/// Fixed-size counts of one pass: tenants run, tenants refused by name, tenants whose round failed, and passes not run at all.
+/// Fixed-size counts of one pass and, in `record`, what it called on each essential store (`None` keeps the verdict).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PassReport {
     pub tenants: usize,
     pub refused: usize,
     pub failed: usize,
     pub unavailable: usize,
+    pub record: Option<RoundRecord>,
 }
 
 
@@ -405,6 +409,7 @@ pub async fn run_pass(exec: Executor<'_, '_>, fetch: FetchFn<'_>, live: &Live, n
         refused,
         failed,
         unavailable: 0,
+        record: None,
     }
 }
 
@@ -414,13 +419,49 @@ pub async fn run_pass(exec: Executor<'_, '_>, fetch: FetchFn<'_>, live: &Live, n
 pub struct Heartbeat {
     pub path: Option<PathBuf>,
     pub state: HeartbeatState,
+    pub verdict: VerdictState,
 }
 
 
-/// One touch of the heartbeat file, if one is configured; a failure is logged on change and never stops the service.
+/// One touch of the heartbeat file, if one is configured and the last pass reached its stores; a failure is logged on change and never stops the service.
 pub fn touch_heartbeat(heartbeat: &mut Heartbeat) {
     if let Some(path) = &heartbeat.path {
-        heartbeat.state = beat(path, SystemTime::now(), heartbeat.state);
+        heartbeat.state = beat_if_reached(path, SystemTime::now(), heartbeat.state, heartbeat.verdict.verdict);
+    }
+}
+
+
+/// The verdict of a pass: a pass that called no store (or a double with no record) keeps the previous one.
+pub fn pass_verdict(report: &PassReport, previous: Verdict) -> Verdict {
+    report.record.map_or(previous, |record| round_verdict(&record, previous))
+}
+
+
+/// Notes the result of one call to an essential store in the pass record.
+pub fn note_call<Value, Failure>(record: &Mutex<RoundRecord>, store: StoreName, result: &Result<Value, Failure>) {
+    record_result(&mut record.lock().unwrap_or_else(PoisonError::into_inner), store, result);
+}
+
+
+/// The ClickHouse fetch result is noted and passed on unchanged.
+pub fn note_fetch(record: &Mutex<RoundRecord>, result: FetchResult) -> FetchResult {
+    note_call(record, StoreName::ClickHouse, &result);
+    result
+}
+
+
+/// The executor that notes every PostgreSQL statement result in the pass record, whatever the answer.
+pub fn recording_executor<'a>(
+    inner: impl Fn(TenantScope, &'static str, Vec<String>) -> RowFuture<'a> + 'a,
+    record: &'a Mutex<RoundRecord>,
+) -> impl Fn(TenantScope, &'static str, Vec<String>) -> RowFuture<'a> + 'a {
+    move |scope, sql, params| -> RowFuture<'a> {
+        let pending = inner(scope, sql, params);
+        Box::pin(async move {
+            let result = pending.await;
+            note_call(record, StoreName::Pg, &result);
+            result
+        })
     }
 }
 
@@ -459,7 +500,7 @@ pub async fn interrupt_asked(interrupt: &mut InterruptWait) -> io::Result<bool> 
 }
 
 
-/// Runs at most `max_rounds` rounds, one clock reading each, pausing between them. The interrupt is raced only against the pause and looked at between passes: a pass in flight, a store statement included, always finishes; each finished pass touches the heartbeat and so does each step of at most `HEARTBEAT_PERIOD` of the pause.
+/// Runs at most `max_rounds` rounds, one clock reading each, pausing between them. The interrupt is raced only against the pause and looked at between passes: a pass in flight, a store statement included, always finishes; a pass that reached its stores touches the heartbeat and so does each step of at most `HEARTBEAT_PERIOD` of the pause, while the verdict is `Reached`; after an unreached pass the pause is capped at `UNREACHED_RETRY_SECONDS`.
 pub async fn serve(
     max_rounds: u64,
     live: &LiveFn<'_>,
@@ -481,7 +522,8 @@ pub async fn serve(
             let reading = now();
             match next_now(previous, reading) {
                 Some(at) => {
-                    pass(snapshot, at).await;
+                    let report = pass(snapshot, at).await;
+                    heartbeat.verdict = next_verdict(heartbeat.verdict, pass_verdict(&report, heartbeat.verdict.verdict));
                     touch_heartbeat(heartbeat);
                     previous = Some(at);
                 }
@@ -491,7 +533,7 @@ pub async fn serve(
                 }
             }
             rounds += 1;
-            interrupted = wait_beating(wait, pause, interrupt, heartbeat).await?;
+            interrupted = wait_beating(wait, next_wait(heartbeat.verdict.verdict, pause), interrupt, heartbeat).await?;
         }
     }
     Ok(ServeEnd {

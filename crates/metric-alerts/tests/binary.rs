@@ -8,6 +8,7 @@ mod stub;
 
 use common::types::TestResult;
 use core_config::error::ConfigError;
+use core_config::heartbeat::{record_call, round_start, StoreName};
 use metric_alerts::serve::{one_pass, pause, run, serving_with, start, system_now, ServeError};
 use metric_alerts::service::{load_settings, ServiceSettings};
 use metric_alerts::service::{Live, PassReport};
@@ -52,6 +53,9 @@ const FETCH_TIMEOUT_MS: u64 = 2000;
 
 
 const QUIET_POINT: &[u8] = b"1700000000\t10\n";
+
+
+const FIRING_POINT: &[u8] = b"1700000000\t95\n";
 
 
 const RULES: &str = "rules:\n  - id: disk\n    metric: disk.used\n    condition: {kind: threshold, direction: above, threshold: 90}\n    close_after: 60\n    severity: high\n    runbook: https://r.example.org\n";
@@ -373,17 +377,71 @@ async fn a_pass_that_reaches_neither_store_runs_nothing_and_counts_it() -> TestR
     let pg = Arc::new(core_pg::settings::load_settings(&site.dir.join("pg.yaml"))?);
     let states = Arc::new(Mutex::new(metric_alerts::types::TenantStates::new()));
     let unreachable = one_pass(Arc::clone(&pg), Arc::clone(&states), live.clone(), system_now()).await;
+    let refused_connect = {
+        let mut record = round_start();
+        record_call(&mut record, StoreName::Pg, false);
+        record
+    };
     assert_eq!(
         unreachable,
         PassReport {
             unavailable: 1,
+            record: Some(refused_connect),
             ..PassReport::default()
         }
     );
     fs::remove_file(site.dir.join("fetch.yaml"))?;
     let missing = one_pass(pg, Arc::clone(&states), live, system_now()).await;
     assert_eq!(missing.unavailable, 1);
+    assert_eq!(missing.record, Some(round_start()));
     assert!(states.lock().await.is_empty());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_pass_records_the_clickhouse_fetch_that_was_refused_and_not_a_bare_connect() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let (_closed, port) = closed_socket()?;
+    let site = write_site(dir.path(), fake.port, &ca_pem, port, "[a]")?;
+    let live = Live {
+        settings: Arc::new(metric_alerts::service::load_settings(&site.settings_file)?),
+        rules: Arc::new(metric_alerts::rules::load_rules(&site.dir.join("rules.yaml"))?),
+        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let pg = Arc::new(core_pg::settings::load_settings(&site.dir.join("pg.yaml"))?);
+    let states = Arc::new(Mutex::new(metric_alerts::types::TenantStates::new()));
+    let report = one_pass(pg, states, live, system_now()).await;
+    let mut expected = round_start();
+    record_call(&mut expected, StoreName::ClickHouse, false);
+    assert_eq!(report.unavailable, 0);
+    assert_eq!(report.record, Some(expected));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_pass_records_a_failed_alert_store_statement_through_the_connected_executor() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(Arc::new(|_| Reply::Error("statement refused"))).await?;
+    let clickhouse = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let fetch_port = clickhouse.local_addr()?.port();
+    let stub = reply(clickhouse, "200 OK", "", FIRING_POINT.to_vec());
+    let site = write_site(dir.path(), fake.port, &ca_pem, fetch_port, "[a]")?;
+    let live = Live {
+        settings: Arc::new(metric_alerts::service::load_settings(&site.settings_file)?),
+        rules: Arc::new(metric_alerts::rules::load_rules(&site.dir.join("rules.yaml"))?),
+        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+    let pg = Arc::new(core_pg::settings::load_settings(&site.dir.join("pg.yaml"))?);
+    let states = Arc::new(Mutex::new(metric_alerts::types::TenantStates::new()));
+    let report = one_pass(pg, states, live, system_now()).await;
+    let mut expected = round_start();
+    record_call(&mut expected, StoreName::Pg, false);
+    record_call(&mut expected, StoreName::ClickHouse, true);
+    assert_eq!(report.record, Some(expected));
+    stub.join().map_err(|_panic| "the stub panicked")??;
     Ok(())
 }
 

@@ -6,7 +6,7 @@ mod common;
 
 use common::types::TestResult;
 use core_audit::log::open_file_log;
-use core_config::heartbeat::HeartbeatState;
+use core_config::heartbeat::{HeartbeatState, VerdictState};
 use core_config::reload::{reload, ReloadOutcome};
 use metric_alerts::serve::{boxed_reload_audit, serving_with, Stop};
 use metric_alerts::service::{
@@ -130,6 +130,7 @@ fn beating(path: &Path) -> Heartbeat {
     Heartbeat {
         path: Some(path.to_path_buf()),
         state: HeartbeatState::default(),
+        verdict: VerdictState::default(),
     }
 }
 
@@ -329,6 +330,7 @@ async fn an_interrupt_ends_the_wait_without_a_touch_and_an_interrupt_error_is_re
     let mut unused = Heartbeat {
         path: None,
         state: HeartbeatState::default(),
+        verdict: VerdictState::default(),
     };
     let mut quiet = never();
     assert!(!wait_beating(&instant, SOME_MINUTES, &mut quiet, &mut unused).await?);
