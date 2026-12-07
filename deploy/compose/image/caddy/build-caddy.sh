@@ -13,6 +13,7 @@ output="${3:?output binary}"
 update_dir="${4:-}"
 source "$here/modules.env"
 
+export CGO_ENABLED=0
 export PATH="$go_root/bin:$work_dir/gopath/bin:$PATH"
 export GOPATH="$work_dir/gopath" GOCACHE="$work_dir/gocache" GOTOOLCHAIN=local
 export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GONOSUMDB='' GONOSUMCHECK='' GOPRIVATE='' GOINSECURE='' GONOPROXY='' GOFLAGS=''

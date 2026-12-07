@@ -120,6 +120,11 @@ build {
     destination = "/tmp"
   }
 
+  provisioner "file" {
+    source      = "${path.root}/../../deploy/compose/image/caddy"
+    destination = "/tmp"
+  }
+
   provisioner "shell" {
     environment_vars = [
       "GO_URL=${var.go_url}",

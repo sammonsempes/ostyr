@@ -5,6 +5,7 @@
 set -euo pipefail
 
 readonly SRC=/tmp/waf-crowdsec
+readonly CADDY_SRC=/tmp/caddy
 readonly GO_ROOT=/opt/ostyr-build/go
 readonly BUILD_DIR=/opt/ostyr-build/work
 readonly KEYRING=/usr/share/keyrings/crowdsec-build.gpg
@@ -46,7 +47,7 @@ mkdir -p "$GO_ROOT.extract"
 tar -xzf /opt/ostyr-build/go.tar.gz -C "$GO_ROOT.extract"
 mv "$GO_ROOT.extract/go" "$GO_ROOT"
 mkdir -p "$BUILD_DIR"
-bash "$SRC/build-caddy.sh" "$GO_ROOT" "$BUILD_DIR" /tmp/caddy-built
+bash "$CADDY_SRC/build-caddy.sh" "$GO_ROOT" "$BUILD_DIR" /tmp/caddy-built
 install -m 755 -o root -g root /tmp/caddy-built /usr/bin/caddy
 rm -rf /opt/ostyr-build /tmp/caddy-built
 
