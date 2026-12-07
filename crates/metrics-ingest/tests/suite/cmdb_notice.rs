@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
 use core_audit::model::NewEntry;

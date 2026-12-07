@@ -1,11 +1,6 @@
-#[path = "calls_support/types.rs"]
-mod agent_types;
-mod common;
-
-
-use agent_types::Calls;
+use crate::agent_types::Calls;
+use crate::common::types::TestResult;
 use cmdb::error::{CmdbError, StoreError};
-use common::types::TestResult;
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
 use core_audit::model::NewEntry;

@@ -1,10 +1,5 @@
-#[path = "acks_support/types.rs"]
-mod agent_acks;
-mod common;
-
-
-use agent_acks::Acks;
-use common::types::TestResult;
+use crate::agent_acks::Acks;
+use crate::common::types::TestResult;
 use core_config::types::BoxError;
 use metrics_ingest::agent_writer::{start_writer, sync_front, WriteReport};
 use metrics_ingest::cardinality::CardinalityState;

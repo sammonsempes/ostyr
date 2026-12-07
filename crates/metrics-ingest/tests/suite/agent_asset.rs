@@ -1,9 +1,6 @@
-mod common;
-
-
+use crate::common::types::TestResult;
 use cmdb::model::{AssetKind, IdentityKey};
 use cmdb::reconcile::check_observation;
-use common::types::TestResult;
 use metrics_ingest::agent_asset::{
     admit_write, agent_observation, descriptive_of, last_seen_text, rate_standing, refused_text, release_slot, shorten_slot, take_slot, Admission,
     AgentAssetRefusal, Descriptive, FieldRefusal, RateState, CMDB_WRITE_INTERVAL_SECONDS, HOST_NAME, IDENTITY_REFUSED, LAST_SEEN,

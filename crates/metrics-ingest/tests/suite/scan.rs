@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use metrics_ingest::cardinality::CardinalityState;
 use metrics_ingest::decode::decode_request;
 use metrics_ingest::model::{Limits, Refusal, Totals};

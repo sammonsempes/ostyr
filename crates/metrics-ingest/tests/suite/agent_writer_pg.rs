@@ -1,9 +1,8 @@
 #![cfg(unix)]
-mod common;
 
 
+use crate::common::types::TestResult;
 use cmdb::error::StoreError;
-use common::types::TestResult;
 use core_pg::scope::tenant_scope;
 use core_pg::settings::{parse_settings, PgSettings};
 use metrics_ingest::agent_asset::{agent_observation, descriptive_of};
