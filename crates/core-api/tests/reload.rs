@@ -91,7 +91,7 @@ const LOCALHOST_NAME: &str = "localhost";
 const LOOPBACK: &str = "127.0.0.1:0";
 
 
-const HEALTH_REQUEST: &str = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+const HEALTH_REQUEST: &str = "GET /openapi.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
 
 const LOW_LIMIT: u32 = 2;

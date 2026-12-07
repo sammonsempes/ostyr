@@ -34,7 +34,7 @@ const WORLD_READABLE: u32 = 0o644;
 const LOCALHOST_NAME: &str = "localhost";
 
 
-const HEALTH_REQUEST: &str = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+const HEALTH_REQUEST: &str = "GET /openapi.json HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
 
 
 struct Pki {
@@ -150,7 +150,7 @@ async fn plain_http_serves_on_loopback() -> TestResult {
     let address = listening(&handle).await?;
     let reply = read_response(TcpStream::connect(address).await?).await?;
     assert!(reply.starts_with("HTTP/1.1 200 OK"));
-    assert!(reply.contains("\"status\":\"ok\""));
+    assert!(reply.contains("\"openapi\""));
     assert!(fx.state.auth.lock().map_err(|_| "poisoned")?.sessions.is_empty());
     handle.shutdown();
     assert!(running.await?.is_ok());

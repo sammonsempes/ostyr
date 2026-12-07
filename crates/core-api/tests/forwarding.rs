@@ -98,12 +98,12 @@ fn record_of(fx: &Fixture) -> Result<serde_json::Value, TestError> {
 #[tokio::test]
 async fn a_forwarding_header_from_an_untrusted_peer_is_ignored_and_counted() -> TestResult {
     let fx = fixture()?;
-    let plain = send_from(&fx.router, client(FORWARDER_OFFSET), with_headers("/health", &["for=203.0.113.9"])?).await?;
+    let plain = send_from(&fx.router, client(FORWARDER_OFFSET), with_headers("/openapi.json", &["for=203.0.113.9"])?).await?;
     assert_eq!(plain.status(), StatusCode::OK);
-    let mut spoofed = request("GET", "/health", None, Body::empty())?;
+    let mut spoofed = request("GET", "/openapi.json", None, Body::empty())?;
     spoofed.headers_mut().insert("x-forwarded-for", HeaderValue::from_static("203.0.113.10"));
     send_from(&fx.router, client(FORWARDER_OFFSET), spoofed).await?;
-    send(&fx.router, request("GET", "/health", None, Body::empty())?).await?;
+    send(&fx.router, request("GET", "/openapi.json", None, Body::empty())?).await?;
     let token = login_token(&fx.router).await?;
     assert_eq!(call(&fx.router, "GET", "/example/ping", Some(&token)).await?.status(), StatusCode::OK);
     assert_eq!(fx.state.ignored_forwarding.load(Ordering::Relaxed), IGNORED_HEADERS);
@@ -119,21 +119,41 @@ async fn a_trusted_forwarder_keys_the_rate_limit_on_the_forwarded_address() -> T
     send_from(
         &fx.router,
         client(FORWARDER_OFFSET),
-        with_headers("/health", &["for=198.51.100.7;proto=https"])?,
+        with_headers("/openapi.json", &["for=198.51.100.7;proto=https"])?,
     )
     .await?;
     send_from(
         &fx.router,
         client(FORWARDER_OFFSET),
-        with_headers("/health", &["For=\"[2001:db8:1:2::9]\""])?,
+        with_headers("/openapi.json", &["For=\"[2001:db8:1:2::9]\""])?,
     )
     .await?;
-    send_from(&fx.router, client(FORWARDER_OFFSET), with_headers("/health", &["for=\"198.51.100.9\""])?).await?;
+    send_from(
+        &fx.router,
+        client(FORWARDER_OFFSET),
+        with_headers("/openapi.json", &["for=\"198.51.100.9\""])?,
+    )
+    .await?;
     assert_eq!(
         limiter_keys(&fx)?,
         ["198.51.100.7".to_owned(), "198.51.100.9".to_owned(), "2001:db8:1:2::".to_owned()]
     );
     assert_eq!(fx.state.ignored_forwarding.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn health_from_a_trusted_forwarder_without_forwarded_is_400() -> TestResult {
+    let fx = fixture()?;
+    trust(&fx, &[FORWARDER_NETWORK])?;
+    let bare = send_from(&fx.router, client(FORWARDER_OFFSET), with_headers("/health", &[])?).await?;
+    assert_eq!(bare.status(), StatusCode::BAD_REQUEST);
+    let forged = send_from(&fx.router, client(FORWARDER_OFFSET), with_headers("/health", &["for=unknown"])?).await?;
+    assert_eq!(forged.status(), StatusCode::BAD_REQUEST);
+    let good = send_from(&fx.router, client(FORWARDER_OFFSET), with_headers("/health", &["for=0.0.0.0"])?).await?;
+    assert_eq!(good.status(), StatusCode::OK);
+    assert!(limiter_keys(&fx)?.is_empty());
     Ok(())
 }
 
