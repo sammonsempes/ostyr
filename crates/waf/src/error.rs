@@ -14,6 +14,8 @@ pub enum WafError {
     BadTls(&'static str),
     #[error("the ACME CA root file is untrusted or unreadable")]
     CaRoot(#[source] ConfigError),
+    #[error("the front certificate file is untrusted or unreadable")]
+    FrontCertificate(#[source] ConfigError),
     #[error("untrusted CA root directory: {0}")]
     BadCaDir(&'static str),
     #[error("cannot write the CA root file")]

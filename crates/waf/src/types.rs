@@ -39,3 +39,7 @@ pub type StopAction = dyn Fn() + Send + Sync;
 
 /// A route claim: listen port (none for the default one), host and path key.
 pub type OwnerKey = (Option<u16>, String, String);
+
+
+/// The clock the certificate dates are judged against, as Unix seconds; injected so a test never reads the real time.
+pub type NowFn = fn() -> i64;
