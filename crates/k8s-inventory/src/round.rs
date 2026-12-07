@@ -11,6 +11,8 @@ use cmdb::types::TruthMap;
 use core_pg::connect::connect;
 use core_pg::error::PgError;
 use core_pg::settings::PgSettings;
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 use thiserror::Error;
 use tracing::{info, warn};
@@ -60,6 +62,12 @@ pub async fn one_round(pg: &PgSettings, live: &LiveSettings) -> Result<SyncRepor
     let client = connect(pg).await?;
     let exec = pg_executor(&client, Duration::from_secs(pg.statement_timeout_secs));
     Ok(sync(&exec, &live.fetch, &inventory, &TruthMap::default(), &limits_of(&live.service)).await?)
+}
+
+
+/// The production round as a function pointer, for the service loop.
+pub fn boxed_round<'a>(pg: &'a PgSettings, live: &'a LiveSettings) -> Pin<Box<dyn Future<Output = Result<SyncReport, RoundFault>> + 'a>> {
+    Box::pin(one_round(pg, live))
 }
 
 

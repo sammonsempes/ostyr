@@ -11,10 +11,12 @@ mod types;
 
 use api::{answer, review_answer, review_of, rig, seen_of, Answer, Rig, Seen, BAD_REQUEST, CREATED, NOT_FOUND, OK, TOKEN};
 use apitypes::Handler;
+use core_config::heartbeat::HeartbeatState;
 use core_pg::error::PgError;
 use k8s_inventory::access::{NAMESPACES_PATH, REVIEW_PATH, RULES_PATH};
 use k8s_inventory::error::{pg_category, FetchError};
 use k8s_inventory::fetch::{NODES_PATH, PODS_PATH};
+use k8s_inventory::heartbeat::{conclude_round, Health, Heartbeat};
 use k8s_inventory::round::{fault_class, one_round, RoundFault};
 use k8s_inventory::serve::{exit_code, pause, run, serving_with, start, ServeError, Stop};
 use k8s_inventory::service::{load_service_settings, LiveSettings};
@@ -850,4 +852,89 @@ async fn the_start_logs_the_legacy_mac_count_of_the_tenant() -> TestResult {
     assert!(line.contains(&format!("tenant={}", rig.settings.tenant)), "{line}");
     signal(&running, "-TERM")?;
     tokio::task::block_in_place(|| exits_zero(&mut running))
+}
+
+
+fn with_heartbeat(site: &Site, beat: &Path) -> TestResult {
+    let mut body = fs::read_to_string(&site.settings_file)?;
+    body.push_str(&format!("heartbeat_file: {}\n", beat.display()));
+    fs::write(&site.settings_file, body)?;
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_entry_point_touches_the_heartbeat_after_an_ok_round() -> TestResult {
+    let state = behaviour(false, false);
+    let rig = rig(handler_of(&state))?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let site = write_site(&rig, fake.port, &ca_pem)?;
+    let beat_dir = tempfile::tempdir()?;
+    let beat = beat_dir.path().join("beat");
+    with_heartbeat(&site, &beat)?;
+    let stopped = serving_with(
+        load_service_settings,
+        &site.settings_file,
+        ONE_ROUND,
+        at_once,
+        never(),
+        quiet_reload_signals()?,
+    )
+    .await?;
+    assert_eq!(stopped, Stop::Capped(ONE_ROUND));
+    assert!(beat.exists());
+    assert_eq!(fs::metadata(&beat)?.len(), 0);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_writable_token_removes_the_stale_file_and_leaves_none() -> TestResult {
+    let state = behaviour(true, true);
+    let rig = rig(handler_of(&state))?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let site = write_site(&rig, fake.port, &ca_pem)?;
+    let beat_dir = tempfile::tempdir()?;
+    let beat = beat_dir.path().join("beat");
+    private_file(&beat, b"")?;
+    with_heartbeat(&site, &beat)?;
+    serving_with(
+        load_service_settings,
+        &site.settings_file,
+        ONE_ROUND,
+        at_once,
+        never(),
+        quiet_reload_signals()?,
+    )
+    .await?;
+    assert!(!beat.exists());
+    assert_eq!(state.pod_lists.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_connection_to_the_store_does_not_touch() -> TestResult {
+    let state = behaviour(false, true);
+    let rig = rig(handler_of(&state))?;
+    let (_closed, port) = closed_socket()?;
+    let site = write_site(&rig, port, "")?;
+    let pg = core_pg::settings::load_settings(&site.dir.join("pg.yaml"))?;
+    let live = LiveSettings {
+        service: load_service_settings(&site.settings_file)?,
+        fetch: load_settings(&site.dir.join("fetch.yaml"))?,
+    };
+    let beat_dir = tempfile::tempdir()?;
+    let beat = beat_dir.path().join("beat");
+    let mut heartbeat = Heartbeat {
+        path: Some(beat.clone()),
+        state: HeartbeatState::default(),
+        health: Health::Healthy,
+    };
+    let result = one_round(&pg, &live).await;
+    assert!(matches!(result, Err(RoundFault::Pg(_))));
+    conclude_round(&mut heartbeat, &result);
+    assert!(!beat.exists());
+    assert_eq!(heartbeat.health, Health::Unhealthy("cmdb_store"));
+    Ok(())
 }

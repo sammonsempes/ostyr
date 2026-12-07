@@ -10,6 +10,7 @@ use core_audit::log::{append_declared, open_file_log};
 use core_config::reload::{current_config, reload, ReloadEngine, ReloadOutcome, RELOAD_DECLARED_KEYS};
 use core_pg::settings::load_settings as load_pg;
 use core_redact::value::redact_text;
+use k8s_inventory::round::boxed_round;
 use k8s_inventory::serve::{announce, announce_interrupts, audit_start, boxed_reload_audit, drain_reloads, listing_entry, serve, stop_asked};
 use k8s_inventory::service::{
     limits_of, load_service_settings, open_service_settings_from, settings_state, start_only_changes, LiveSettings, MAX_INTERVAL_SECONDS,
@@ -367,6 +368,7 @@ fn serve_itself_drains_the_reload_in_flight_before_it_returns() -> TestResult {
                 &pg,
                 u64::MAX,
                 k8s_inventory::serve::pause,
+                boxed_round,
                 &mut stop,
                 Reloaders::default(),
             ))
@@ -633,7 +635,15 @@ fn the_reload_sources_are_stopped_and_joined_before_serve_returns() -> TestResul
     assert_eq!(Arc::strong_count(&engine), HELD_BY_SIGNAL_THREAD);
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let mut stop: InterruptWait = Box::pin(ready(Ok(())));
-    runtime.block_on(serve(&engine, &pg, u64::MAX, k8s_inventory::serve::pause, &mut stop, reloaders))?;
+    runtime.block_on(serve(
+        &engine,
+        &pg,
+        u64::MAX,
+        k8s_inventory::serve::pause,
+        boxed_round,
+        &mut stop,
+        reloaders,
+    ))?;
     assert!(stopped.load(Ordering::SeqCst));
     assert_eq!(Arc::strong_count(&engine), 1);
     Ok(())
