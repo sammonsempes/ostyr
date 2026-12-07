@@ -357,7 +357,6 @@ async fn deny_by_default_and_permission_checks() -> TestResult {
         ("GET", "/example/secret"),
         ("GET", "/nowhere"),
         ("PUT", "/auth/me"),
-        ("HEAD", "/health"),
     ];
     for (method, path) in anonymous {
         let response = call(&fx.router, method, path, None).await?;
@@ -391,15 +390,72 @@ async fn rate_limit_is_per_source() -> TestResult {
     let total = usize::try_from(RATE_MAX_REQUESTS)? + EXTRA_REQUESTS;
     let mut statuses = Vec::new();
     for _ in 0..total {
-        statuses.push(call(&fx.router, "GET", "/health", None).await?.status());
+        statuses.push(call(&fx.router, "GET", "/openapi.json", None).await?.status());
     }
     assert_eq!(statuses.first(), Some(&StatusCode::OK));
     assert_eq!(statuses.last(), Some(&StatusCode::TOO_MANY_REQUESTS));
-    let limited = call(&fx.router, "GET", "/health", None).await?;
+    let limited = call(&fx.router, "GET", "/openapi.json", None).await?;
     assert!(limited.headers().contains_key("x-content-type-options"));
     assert_eq!(body_json(limited).await?.pointer("/error/code"), Some(&json!("too_many_requests")));
-    let other = send_from(&fx.router, client(OTHER_SOURCE), request("GET", "/health", None, Body::empty())?).await?;
+    let other = send_from(&fx.router, client(OTHER_SOURCE), request("GET", "/openapi.json", None, Body::empty())?).await?;
     assert_eq!(other.status(), StatusCode::OK);
+    let health = call(&fx.router, "GET", "/health", None).await?;
+    assert_eq!(health.status(), StatusCode::OK);
+    Ok(())
+}
+
+
+const HEALTH_TABLE: usize = 2;
+
+
+const FRESH_SOURCE: u8 = 200;
+
+
+fn health_table(state: ApiState) -> Result<ApiState, TestError> {
+    Ok(with_limits(state, |limits| limits.max_sources = HEALTH_TABLE))
+}
+
+
+#[tokio::test]
+async fn health_answers_200_while_the_limiter_table_is_full() -> TestResult {
+    let fx = fixture_with(health_table)?;
+    for offset in 0..=HEALTH_TABLE {
+        let offset_byte = u8::try_from(offset)?;
+        send_from(&fx.router, client(offset_byte), request("GET", "/openapi.json", None, Body::empty())?).await?;
+    }
+    let fresh = client(FRESH_SOURCE);
+    let health = send_from(&fx.router, fresh, request("GET", "/health", None, Body::empty())?).await?;
+    assert_eq!(health.status(), StatusCode::OK);
+    let refused = send_from(&fx.router, fresh, request("GET", "/openapi.json", None, Body::empty())?).await?;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    let merged = send_from(&fx.router, fresh, request("GET", "/example/ping", None, Body::empty())?).await?;
+    assert_eq!(merged.status(), StatusCode::TOO_MANY_REQUESTS);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn health_keeps_security_headers_and_one_log_line() -> TestResult {
+    let events = logged_events("/health", "GET", None).await?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events.first().and_then(|event| event.get("result")), Some(&json!("success")));
+    let fx = fixture()?;
+    let response = call(&fx.router, "GET", "/health", None).await?;
+    SECURITY_HEADERS
+        .iter()
+        .for_each(|(name, value)| assert_eq!(response.headers().get(name), Some(value)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn health_post_is_405_and_writes_no_audit() -> TestResult {
+    let fx = fixture()?;
+    for method in ["POST", "PUT", "DELETE"] {
+        assert_eq!(call(&fx.router, method, "/health", None).await?.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+    assert_eq!(call(&fx.router, "HEAD", "/health", None).await?.status(), StatusCode::OK);
+    assert!(audit_lines(&fx)?.iter().all(|line| line.get("action") != Some(&json!("api.request"))));
     Ok(())
 }
 

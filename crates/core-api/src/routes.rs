@@ -152,7 +152,6 @@ pub fn openapi_document(module: &str) -> OpenApiDocument {
 
 pub fn build_router(state: SharedState, extra: Router<SharedState>) -> Router {
     Router::new()
-        .route("/health", get(health_endpoint))
         .route("/openapi.json", get(openapi_endpoint))
         .route("/auth/login", post(login_endpoint))
         .route("/auth/logout", post(logout_endpoint))
@@ -166,6 +165,7 @@ pub fn build_router(state: SharedState, extra: Router<SharedState>) -> Router {
         .layer(from_fn_with_state(state.clone(), body_deadline))
         .layer(from_fn_with_state(state.clone(), guard))
         .layer(from_fn_with_state(state.clone(), limit))
+        .route("/health", get(health_endpoint))
         .layer(from_fn_with_state(state.clone(), edge))
         .with_state(state)
 }
