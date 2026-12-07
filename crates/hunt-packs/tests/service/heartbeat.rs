@@ -1,9 +1,18 @@
 use crate::types::TestResult;
 use crate::{drive, drive_beating, rig, write_hunt, Rig, START};
-use core_config::heartbeat::{HeartbeatState, HEARTBEAT_PERIOD_SECONDS};
-use hunt_packs::heartbeat::{pause_beating, remove_stale_heartbeat, touch_heartbeat, Heartbeat, MAX_PAUSE_STEPS};
+use core_config::heartbeat::{
+    round_start, round_verdict, unreached_only, HeartbeatState, StoreName, Verdict, VerdictState, HEARTBEAT_PERIOD_SECONDS, UNREACHED_RETRY_SECONDS,
+};
+use core_pg::error::PgError;
+use hunt_packs::heartbeat::{
+    begin_round, clickhouse_answer, note_clickhouse, note_pg, pause_beating, pause_seconds, remove_stale_heartbeat, touch_heartbeat, Heartbeat,
+    MAX_PAUSE_STEPS,
+};
+use hunt_packs::run::{HuntOutcome, PackRefusal, RunError};
 use hunt_packs::settings::MAX_TICK_SECONDS;
 use hunt_packs::types::SleepFuture;
+use hunt_stats::error::StatsError;
+use siem_ingest::error::InsertClass;
 use std::cell::RefCell;
 use std::fs;
 use std::future::{pending, ready};
@@ -60,6 +69,7 @@ fn beating(path: &Path) -> Heartbeat {
     Heartbeat {
         path: Some(path.to_path_buf()),
         state: HeartbeatState::default(),
+        verdict: VerdictState::default(),
     }
 }
 
@@ -266,5 +276,225 @@ fn a_heartbeat_below_a_symlinked_directory_is_refused_as_not_a_directory_and_the
         .map(|error| error.to_string());
     assert_eq!(refused.as_deref(), Some("heartbeat file io failed: not a directory"));
     assert!(present(&audit));
+    Ok(())
+}
+
+
+const TWO_ROUNDS: u64 = 2;
+
+
+const BOTH_TENANTS: &str = "[a, b]";
+
+
+const RETRY_STEPS: usize = (UNREACHED_RETRY_SECONDS / HEARTBEAT_PERIOD_SECONDS) as usize;
+
+
+const LONGEST_TICK: u64 = 3_600;
+
+
+const SECOND_ROUND_FIRST_STEP: usize = RETRY_STEPS;
+
+
+const JUMP: i64 = 86_400;
+
+
+fn unreached(store: StoreName) -> Verdict {
+    unreached_only(store)
+}
+
+
+fn watcher(beat: &Path, seen: &Rc<RefCell<Vec<bool>>>) -> impl FnMut(usize, &Rig) -> io::Result<()> {
+    let record = Rc::clone(seen);
+    let watched = beat.to_path_buf();
+    move |_index, _rig| {
+        record.borrow_mut().push(present(&watched));
+        if present(&watched) {
+            fs::remove_file(&watched)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+
+#[tokio::test]
+async fn a_round_whose_statements_all_failed_pauses_the_heartbeat_and_retries_within_the_cap() -> TestResult {
+    let rig = rig()?;
+    write_hunt(&rig, "/nonexistent/pg.yaml", LONGEST_TICK, BOTH_TENANTS)?;
+    rig.pg_down.set(true);
+    let beat = rig.dir.path().join("beat");
+    let mut heartbeat = beating(&beat);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut on_sleep = watcher(&beat, &seen);
+    let report = drive_beating(&rig, 1, false, &mut on_sleep, &mut heartbeat).await?;
+    assert_eq!(report.rounds, 1);
+    assert_eq!(heartbeat.verdict.verdict, unreached(StoreName::Pg));
+    assert_eq!(heartbeat.verdict.changes, 1);
+    assert_eq!(seen.borrow().len(), RETRY_STEPS, "the pause was not cut to the retry cap");
+    assert!(
+        seen.borrow().iter().all(|touched| !*touched),
+        "an unreached pause touched: {:?}",
+        seen.borrow()
+    );
+    assert!(!present(&beat));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_next_reached_round_touches_again_and_the_verdict_changes_back_once() -> TestResult {
+    let rig = rig()?;
+    write_hunt(&rig, "/nonexistent/pg.yaml", LONGEST_TICK, BOTH_TENANTS)?;
+    rig.pg_down.set(true);
+    let beat = rig.dir.path().join("beat");
+    let mut heartbeat = beating(&beat);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut watch = watcher(&beat, &seen);
+    let mut on_sleep = |index: usize, stage: &Rig| -> io::Result<()> {
+        stage.pg_down.set(false);
+        watch(index, stage)
+    };
+    let report = drive_beating(&rig, TWO_ROUNDS, false, &mut on_sleep, &mut heartbeat).await?;
+    assert_eq!(report.rounds, TWO_ROUNDS);
+    assert_eq!(heartbeat.verdict.verdict, Verdict::Reached);
+    assert_eq!(heartbeat.verdict.changes, TWO_ROUNDS);
+    let steps = seen.borrow();
+    assert!(steps.iter().take(SECOND_ROUND_FIRST_STEP).all(|touched| !*touched), "{steps:?}");
+    assert_eq!(
+        steps.get(SECOND_ROUND_FIRST_STEP),
+        Some(&true),
+        "the reached round did not touch: {steps:?}"
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_reached_round_followed_by_an_unreached_one_leaves_the_second_untouched() -> TestResult {
+    let rig = rig()?;
+    let beat = rig.dir.path().join("beat");
+    let mut heartbeat = beating(&beat);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut watch = watcher(&beat, &seen);
+    let mut on_sleep = |index: usize, stage: &Rig| -> io::Result<()> {
+        stage.pg_down.set(true);
+        watch(index, stage)
+    };
+    let report = drive_beating(&rig, TWO_ROUNDS, false, &mut on_sleep, &mut heartbeat).await?;
+    assert_eq!(report.rounds, TWO_ROUNDS);
+    assert_eq!(heartbeat.verdict.verdict, unreached(StoreName::Pg));
+    let steps = seen.borrow();
+    assert_eq!(steps.first(), Some(&true), "the reached round did not touch: {steps:?}");
+    assert!(!present(&beat), "the unreached round touched: {steps:?}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_round_the_clock_skipped_keeps_the_unreached_verdict() -> TestResult {
+    let rig = rig()?;
+    rig.pg_down.set(true);
+    let beat = rig.dir.path().join("beat");
+    let mut heartbeat = beating(&beat);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut watch = watcher(&beat, &seen);
+    let mut on_sleep = |index: usize, stage: &Rig| -> io::Result<()> {
+        stage.pg_down.set(false);
+        stage.wall.set(stage.wall.get() + JUMP);
+        watch(index, stage)
+    };
+    let report = drive_beating(&rig, TWO_ROUNDS, false, &mut on_sleep, &mut heartbeat).await?;
+    assert_eq!(report.clock_jumps, 1);
+    assert_eq!(heartbeat.verdict.verdict, unreached(StoreName::Pg));
+    assert_eq!(heartbeat.verdict.changes, 1);
+    assert!(seen.borrow().iter().all(|touched| !*touched), "{:?}", seen.borrow());
+    assert!(!present(&beat));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_clickhouse_that_answered_no_run_makes_the_round_unreached_even_with_postgres_up() -> TestResult {
+    let rig = rig()?;
+    rig.ch_down.set(true);
+    let beat = rig.dir.path().join("beat");
+    let mut heartbeat = beating(&beat);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let mut on_sleep = watcher(&beat, &seen);
+    drive_beating(&rig, 1, false, &mut on_sleep, &mut heartbeat).await?;
+    assert_eq!(heartbeat.verdict.verdict, unreached(StoreName::ClickHouse));
+    assert!(!present(&beat));
+    Ok(())
+}
+
+
+#[test]
+fn one_failed_call_among_answered_ones_still_reads_as_reached_and_only_failures_read_as_unreached() -> TestResult {
+    let record = Mutex::new(round_start());
+    note_pg(&record, &Err::<(), ()>(()));
+    let failed_only = *record.lock().map_err(|_| "poisoned")?;
+    assert_eq!(round_verdict(&failed_only, Verdict::Reached), unreached(StoreName::Pg));
+    note_pg(&record, &Ok::<(), ()>(()));
+    let mixed = *record.lock().map_err(|_| "poisoned")?;
+    assert_eq!(round_verdict(&mixed, unreached(StoreName::Pg)), Verdict::Reached);
+    begin_round(&record);
+    let cleared = *record.lock().map_err(|_| "poisoned")?;
+    assert_eq!(round_verdict(&cleared, unreached(StoreName::Pg)), unreached(StoreName::Pg));
+    Ok(())
+}
+
+
+#[test]
+fn each_run_error_is_classified_as_not_sent_answered_or_unanswered() -> TestResult {
+    let outcome = HuntOutcome {
+        matches: 0,
+        finding: false,
+        bound: None,
+        entities: None,
+    };
+    assert_eq!(clickhouse_answer(&Ok(outcome)), Some(true));
+    let not_sent = [
+        RunError::UnsupportedSource,
+        RunError::Tenant(PgError::InvalidTenant),
+        RunError::NoByteLimit,
+        RunError::PackSettings,
+        RunError::Window,
+    ];
+    assert!(not_sent.into_iter().all(|error| clickhouse_answer(&Err(error)).is_none()));
+    let answered = [
+        RunError::Answered(InsertClass::Unavailable),
+        RunError::Answered(InsertClass::ParseError),
+        RunError::PackRefused(PackRefusal::Query),
+        RunError::PackRefused(PackRefusal::Cost),
+        RunError::Malformed,
+        RunError::BadRows,
+        RunError::Stats(StatsError::IntervalOverflow),
+    ];
+    assert!(answered.into_iter().all(|error| clickhouse_answer(&Err(error)) == Some(true)));
+    let unanswered = [
+        RunError::Failed(InsertClass::Unavailable),
+        RunError::Failed(InsertClass::Unauthorized),
+        RunError::ReaderProfileChanged(1),
+        RunError::Body(io::Error::other("cut")),
+    ];
+    assert!(unanswered.into_iter().all(|error| clickhouse_answer(&Err(error)) == Some(false)));
+    let record = Mutex::new(round_start());
+    note_clickhouse(&record, &Err(RunError::PackSettings));
+    let untouched = *record.lock().map_err(|_| "poisoned")?;
+    assert_eq!(round_verdict(&untouched, Verdict::Reached), Verdict::Reached);
+    note_clickhouse(&record, &Err(RunError::PackRefused(PackRefusal::Query)));
+    let refused = *record.lock().map_err(|_| "poisoned")?;
+    assert_eq!(round_verdict(&refused, unreached(StoreName::ClickHouse)), Verdict::Reached);
+    Ok(())
+}
+
+
+#[test]
+fn the_pause_after_an_unreached_round_is_capped_and_after_a_reached_one_is_not() -> TestResult {
+    let mut heartbeat = Heartbeat::default();
+    assert_eq!(pause_seconds(&heartbeat, LONGEST_TICK), LONGEST_TICK);
+    heartbeat.verdict.verdict = unreached(StoreName::Pg);
+    assert_eq!(pause_seconds(&heartbeat, LONGEST_TICK), UNREACHED_RETRY_SECONDS);
+    assert_eq!(pause_seconds(&heartbeat, 1), 1);
     Ok(())
 }

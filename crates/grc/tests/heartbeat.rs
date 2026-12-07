@@ -10,7 +10,7 @@ mod types;
 
 
 use core_config::heartbeat::{
-    round_start, HeartbeatState, RoundRecord, StoreName, Verdict, VerdictState, HEARTBEAT_PERIOD_SECONDS, UNREACHED_RETRY_SECONDS,
+    round_start, unreached_only, HeartbeatState, RoundRecord, StoreName, VerdictState, HEARTBEAT_PERIOD_SECONDS, UNREACHED_RETRY_SECONDS,
 };
 use core_config::reload::ReloadEngine;
 use core_config::reload::{reload, ReloadOutcome};
@@ -608,7 +608,7 @@ async fn an_unreached_verdict_stops_the_wait_steps_and_the_direct_touch() -> Tes
     let signals = Signals::default();
     let mut heartbeat = beating(&beat);
     heartbeat.verdict = VerdictState {
-        verdict: Verdict::Unreached { store: StoreName::Pg },
+        verdict: unreached_only(StoreName::Pg),
         changes: 1,
     };
     wait_beating(&signals, &at_once, Duration::from_secs(INTERVAL), &mut heartbeat).await;

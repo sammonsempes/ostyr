@@ -11,7 +11,7 @@ use core_audit::error::AuditError;
 use core_audit::log::{append, append_declared, genesis_log};
 use core_audit::model::{NewEntry, Outcome as AuditOutcome};
 use core_audit::verify::MAX_RECORD_BYTES;
-use core_config::heartbeat::{record_call, round_start, RoundRecord, StoreName, Verdict};
+use core_config::heartbeat::{record_call, round_start, unreached_only, RoundRecord, StoreName, Verdict};
 use core_config::reload::{reload, ReloadOutcome};
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
@@ -1828,7 +1828,7 @@ async fn an_unreached_round_pauses_the_touch_and_caps_the_wait() -> TestResult {
     let unreached = one_round_with(&env, &mut heartbeat, record_with(Some(false))).await;
     assert_eq!(unreached, Duration::from_secs(CAP_SECONDS));
     assert!(!path.exists());
-    assert_eq!(heartbeat.verdict.verdict, Verdict::Unreached { store: StoreName::Pg });
+    assert_eq!(heartbeat.verdict.verdict, unreached_only(StoreName::Pg));
     let silent = one_round_with(&env, &mut heartbeat, record_with(None)).await;
     assert_eq!(silent, Duration::from_secs(CAP_SECONDS));
     assert!(!path.exists());
@@ -1856,7 +1856,7 @@ async fn the_wait_touches_in_steps_only_while_reached() -> TestResult {
     wait_beating(sleeping, Duration::from_secs(TWO_STEPS_SECONDS), &mut heartbeat).await;
     assert!(!is_old()?);
     old()?;
-    heartbeat.verdict.verdict = Verdict::Unreached { store: StoreName::Pg };
+    heartbeat.verdict.verdict = unreached_only(StoreName::Pg);
     wait_beating(sleeping, Duration::from_secs(TWO_STEPS_SECONDS), &mut heartbeat).await;
     assert!(is_old()?);
     Ok(())

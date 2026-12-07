@@ -8,12 +8,13 @@ mod types;
 use alerts::error::StoreError;
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
+use core_config::heartbeat::{round_start, RoundRecord};
 use core_config::reload::{current_config, ReloadContext, ReloadEngine};
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, TenantScope};
 use hunt_packs::clock::Reading;
 use hunt_packs::finding_alerts::Publication;
-use hunt_packs::heartbeat::Heartbeat;
+use hunt_packs::heartbeat::{note_clickhouse, note_pg, Heartbeat};
 use hunt_packs::model::{Cost, HuntPack};
 use hunt_packs::packs::{load_packs_partial, MAX_ENTRIES};
 use hunt_packs::publish::{publish_window, PublishError, Stage};
@@ -118,6 +119,9 @@ pub struct Rig {
     pub errors: Rc<RefCell<Vec<String>>>,
     pub stop_tx: watch::Sender<bool>,
     pub stop_rx: watch::Receiver<bool>,
+    pub record: Mutex<RoundRecord>,
+    pub pg_down: Cell<bool>,
+    pub ch_down: Cell<bool>,
 }
 
 
@@ -172,6 +176,9 @@ fn rig() -> Result<Rig, Box<dyn Error>> {
         errors: Rc::new(RefCell::new(Vec::new())),
         stop_tx,
         stop_rx,
+        record: Mutex::new(round_start()),
+        pg_down: Cell::new(false),
+        ch_down: Cell::new(false),
     })
 }
 
@@ -191,8 +198,16 @@ fn answer(store: &Store, scope: &TenantScope, sql: &'static str, params: &[Param
 }
 
 
-fn exec_over(store: &Store) -> impl FnMut(&TenantScope, &'static str, Vec<Param>) -> Ready<Result<Vec<i64>, PgError>> + '_ {
-    |scope, sql, params| ready(answer(store, scope, sql, &params))
+fn exec_over<'a>(store: &'a Store, rig: &'a Rig) -> impl FnMut(&TenantScope, &'static str, Vec<Param>) -> Ready<Result<Vec<i64>, PgError>> + 'a {
+    |scope, sql, params| {
+        let result = if rig.pg_down.get() {
+            Err(PgError::InvalidTenant)
+        } else {
+            answer(store, scope, sql, &params)
+        };
+        note_pg(&rig.record, &result);
+        ready(result)
+    }
 }
 
 
@@ -241,7 +256,7 @@ async fn drive_beating(
     heartbeat: &mut Heartbeat,
 ) -> Result<ServiceReport, Box<dyn Error>> {
     let store: Store = RefCell::new(HashMap::new());
-    let mut exec = exec_over(&store);
+    let mut exec = exec_over(&store, rig);
     let shared = Rc::clone(&rig.log);
     let slept = Rc::new(Cell::new(false));
     let before_sleep = Rc::clone(&slept);
@@ -254,12 +269,18 @@ async fn drive_beating(
                 .borrow_mut()
                 .push("the heartbeat was touched before the first round completed".to_owned());
         }
-        Ok(HuntOutcome {
-            matches: 0,
-            finding: false,
-            bound: None,
-            entities: None,
-        })
+        let result = if rig.ch_down.get() {
+            Err(RunError::Body(io::Error::other("down")))
+        } else {
+            Ok(HuntOutcome {
+                matches: 0,
+                finding: false,
+                bound: None,
+                entities: None,
+            })
+        };
+        note_clickhouse(&rig.record, &result);
+        result
     };
     let mut idle = idle_publish;
     let mut hooks = Hooks {
@@ -289,7 +310,11 @@ async fn drive_beating(
         }
     };
     let mut stop = rig.stop_rx.clone();
-    let mut live = Liveness { stop: &mut stop, heartbeat };
+    let mut live = Liveness {
+        record: &rig.record,
+        stop: &mut stop,
+        heartbeat,
+    };
     let hunt_file = rig.dir.path().join("hunt.yaml");
     let source = SettingsSource {
         engine: &rig.engine,
@@ -643,7 +668,7 @@ async fn a_tick_refused_for_its_limits_is_counted() -> TestResult {
     let mut settings = (*current_config(&rig.engine)).clone();
     settings.tenants = (0..=DEFAULT_MAX_TENANTS).map(|index| format!("t{index}")).collect();
     let store: Store = RefCell::new(HashMap::new());
-    let mut exec = exec_over(&store);
+    let mut exec = exec_over(&store, &rig);
     let mut runner = |_pack: &HuntPack, _tenant: &str, _end: i64| -> Result<HuntOutcome, RunError> { Err(RunError::Window) };
     let mut idle = idle_publish;
     let mut hooks = Hooks {
@@ -718,7 +743,7 @@ async fn statistical_hunts_are_scheduled_beside_the_packs_and_a_clash_is_dropped
         stat_hunt(Statistic::Beaconing { min_regularity_ppm: 1 }),
     ];
     let store: Store = RefCell::new(HashMap::new());
-    let mut exec = exec_over(&store);
+    let mut exec = exec_over(&store, &rig);
     let seen = Rc::clone(&rig.log);
     let mut runner = move |pack: &HuntPack, tenant: &str, end: i64| -> Result<HuntOutcome, RunError> {
         seen.borrow_mut().push((tenant.to_owned(), pack.id.clone(), end));
@@ -746,7 +771,7 @@ async fn a_finding_refused_for_good_is_counted_in_the_service_report() -> TestRe
     let mut settings = (*current_config(&rig.engine)).clone();
     settings.tenants = vec!["a".to_owned()];
     let store: Rc<Store> = Rc::new(RefCell::new(HashMap::new()));
-    let mut exec = exec_over(&store);
+    let mut exec = exec_over(&store, &rig);
     let mut persisting = publish_over(&store);
     let mut runner = |_pack: &HuntPack, _tenant: &str, _end: i64| -> Result<HuntOutcome, RunError> {
         Ok(HuntOutcome {

@@ -16,7 +16,7 @@ use cert_inventory::serve::{
 };
 use cert_inventory::types::{InterruptFn, InterruptWait, StopWatchFn, WaitFn};
 use core_audit::log::open_file_log;
-use core_config::heartbeat::{round_start, round_verdict, HeartbeatState, StoreName, Verdict, VerdictState};
+use core_config::heartbeat::{round_start, round_verdict, unreached_only, HeartbeatState, StoreName, Verdict, VerdictState};
 use core_config::reload::{reload, ReloadOutcome};
 use core_pg::error::PgError;
 use core_pg::scope::tenant_scope;
@@ -2172,7 +2172,7 @@ async fn a_refused_connect_is_recorded_as_an_unreached_store() -> TestResult {
     let record = Mutex::new(round_start());
     assert!(one_round_recorded(&pg, &tenant_scope("acme")?, &live, &record).await.is_err());
     let finished = *record.lock().map_err(|_poisoned| "poisoned")?;
-    assert_eq!(round_verdict(&finished, Verdict::Reached), Verdict::Unreached { store: StoreName::Pg });
+    assert_eq!(round_verdict(&finished, Verdict::Reached), unreached_only(StoreName::Pg));
     Ok(())
 }
 
@@ -2190,7 +2190,7 @@ async fn a_failed_alert_statement_after_a_stored_batch_still_reaches_postgres() 
     let failure = one_round_recorded(&pg, &tenant_scope("acme")?, &live, &record).await;
     assert!(matches!(failure, Err(RoundError::Alerts { .. })));
     let finished = *record.lock().map_err(|_poisoned| "poisoned")?;
-    assert_eq!(round_verdict(&finished, Verdict::Unreached { store: StoreName::Pg }), Verdict::Reached);
+    assert_eq!(round_verdict(&finished, unreached_only(StoreName::Pg)), Verdict::Reached);
     Ok(())
 }
 
@@ -2203,7 +2203,7 @@ async fn the_wait_never_touches_while_the_verdict_is_unreached() -> TestResult {
     let mut interrupted = never()?;
     let mut heartbeat = beating(&beat);
     heartbeat.verdict = VerdictState {
-        verdict: Verdict::Unreached { store: StoreName::Pg },
+        verdict: unreached_only(StoreName::Pg),
         changes: 1,
     };
     assert!(!wait_beating(instant, SOME_HOURS, &mut interrupted, &mut heartbeat).await?);
