@@ -74,7 +74,7 @@ const SIZE_FIVE: usize = 5;
 const SIZE_EIGHT: usize = 8;
 
 
-const STATE_FIELDS: usize = 31;
+const STATE_FIELDS: usize = 32;
 
 
 const BAD_BYTE: u8 = 0xff;

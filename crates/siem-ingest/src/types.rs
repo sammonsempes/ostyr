@@ -1,9 +1,10 @@
 use crate::model::{AckAction, Delivery, Document, Message};
+use core_config::heartbeat::{HeartbeatState, RoundRecord, Verdict};
 use core_config::types::BoxError;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use time::OffsetDateTime;
 
 
@@ -48,3 +49,14 @@ pub type ConnectionFields<'a> = (
 
 
 pub use core_clickhouse::types::Limits;
+
+
+/// The calls the loop's two essential stores answered in the current round, shared with the wrappers of the fetch and the insert.
+pub type SharedRecord = Arc<Mutex<RoundRecord>>;
+
+
+/// The monotonic milliseconds and the wall clock of one boundary.
+pub type BeatNowFn<'a> = dyn Fn() -> (u64, SystemTime) + 'a;
+
+
+pub type TouchFn = fn(&Path, SystemTime, HeartbeatState, Verdict) -> HeartbeatState;

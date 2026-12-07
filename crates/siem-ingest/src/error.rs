@@ -211,4 +211,8 @@ pub enum ServeError {
     Nats(#[from] NatsError),
     #[error("watching the settings file: {0}")]
     Watch(#[from] WatchError),
+    #[error("heartbeat_file {0}")]
+    HeartbeatSetting(&'static str),
+    #[error("the stale heartbeat file cannot be removed: {0}")]
+    HeartbeatStale(#[from] core_config::heartbeat::HeartbeatError),
 }

@@ -2,13 +2,15 @@
 use crate::batcher::{new_batcher, real_sleep, system_clock};
 use crate::clickhouse::clickhouse_sink;
 use crate::error::ServeError;
+use crate::heartbeat::{check_heartbeat_setting, real_now, recording_fetch, recording_sink, remove_stale_at_start, Beating};
 use crate::logging::build_subscriber;
-use crate::model::Ended;
+use crate::model::{Ended, Wiring};
 use crate::nats::nats_wiring;
-use crate::pipeline::{new_pipeline, run_loop_capped, MAX_LOOP_CYCLES};
+use crate::pipeline::{new_pipeline, run_loop_beating, MAX_LOOP_CYCLES};
 use crate::settings::{load_settings, open_settings_from, IngestSettings};
-use crate::types::StopFn;
+use crate::types::{SharedRecord, SleepFn, StopFn};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
+use core_config::heartbeat::{beat_if_reached, round_start};
 use core_config::reload::RELOAD_DECLARED_KEYS;
 use core_config::types::SharedAuditFn;
 use core_config::watch::watch_files;
@@ -16,7 +18,7 @@ use std::fs::File;
 use std::io::{stderr, stdout, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -96,20 +98,43 @@ pub fn run(arguments: &[String], stop: &StopFn, cap: u64) -> Result<Ended, Serve
 
 /// Runs on settings the caller already read: that one value gives the audit path, the first settings and the start-only baseline.
 pub fn run_from(settings_file: &Path, baseline: IngestSettings, stop: &StopFn, cap: u64) -> Result<Ended, ServeError> {
+    run_from_with(settings_file, baseline, stop, cap, Box::new(real_sleep))
+}
+
+
+/// `run_from` with the loop's pause injected, so a test sees every wait and the state of the heartbeat file at that moment.
+pub fn run_from_with(settings_file: &Path, baseline: IngestSettings, stop: &StopFn, cap: u64, sleep: Box<SleepFn>) -> Result<Ended, ServeError> {
     let audit_path = baseline.audit_file.clone().ok_or(ServeError::NoAuditFile)?;
+    check_heartbeat_setting(settings_file, &baseline).map_err(ServeError::HeartbeatSetting)?;
     let audit_log = Arc::new(open_file_log(&audit_path)?);
+    remove_stale_at_start(settings_file, &baseline)?;
+    let heartbeat_path = baseline.heartbeat_file.clone();
     let engine = Arc::new(open_settings_from(settings_file.to_path_buf(), baseline, boxed_reload_audit(&audit_log))?);
     let _settings_signals = keep_signals(&engine)?;
+    let record: SharedRecord = Arc::new(Mutex::new(round_start()));
     let batcher = new_batcher(
         Arc::clone(&engine),
-        clickhouse_sink(Arc::clone(&engine)),
+        recording_sink(clickhouse_sink(Arc::clone(&engine)), Arc::clone(&record)),
         Box::new(system_clock),
-        Box::new(real_sleep),
+        sleep,
     );
-    let mut pipeline = new_pipeline(batcher, nats_wiring(Arc::clone(&engine))?);
+    let nats = nats_wiring(Arc::clone(&engine))?;
+    let wiring = Wiring {
+        fetch: recording_fetch(nats.fetch, Arc::clone(&record)),
+        ..nats
+    };
+    let mut pipeline = new_pipeline(batcher, wiring);
     let _settings_watch = watch_files(Arc::clone(&engine), &[settings_file.to_path_buf()], DEBOUNCE)?;
+    let beating = Beating {
+        path: heartbeat_path.as_deref(),
+        now: &real_now,
+        touch: beat_if_reached,
+        record: &record,
+    };
     info!("ostyr-siem-ingest serving");
-    let summary = run_loop_capped(&mut pipeline, stop, cap);
+    let (summary, beats) = run_loop_beating(&mut pipeline, stop, cap, &beating);
+    let (touches, failures, changes) = (beats.touches, beats.touch_failures, beats.verdict_changes);
+    info!(touches, failures, changes, "ostyr-siem-ingest heartbeat totals");
     if summary.cycles >= cap && !stop() {
         let cycles = summary.cycles;
         warn!(cycles, "ostyr-siem-ingest cycle cap reached, restart requested");
