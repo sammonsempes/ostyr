@@ -7,7 +7,6 @@ ConditionPathExists=/etc/caddy/caddy.json
 [Service]
 User=caddy
 Group=caddy
-EnvironmentFile=/etc/caddy/crowdsec.env
 ExecStart=/usr/bin/caddy run --config /etc/caddy/caddy.json
 ExecReload=/usr/bin/caddy reload --config /etc/caddy/caddy.json
 Restart=on-failure

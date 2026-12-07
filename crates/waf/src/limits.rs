@@ -67,31 +67,39 @@ pub const FILE_LABEL: &str = "routes";
 pub const ADMIN_PORT: u16 = 2019;
 
 
-/// CrowdSec's local API port, loopback only; a route backend naming it on the local machine is refused.
+/// The address of the CrowdSec container; a route backend naming it on any port is refused.
+pub const CROWDSEC_ADDRESS: &str = "172.29.75.11";
+
+
+/// The host name Docker DNS gives the CrowdSec container; a route backend naming it is refused.
+pub const CROWDSEC_NAME: &str = "crowdsec";
+
+
+/// CrowdSec's local API port on `CROWDSEC_ADDRESS`.
 pub const LAPI_PORT: u16 = 8081;
 
 
-/// CrowdSec's AppSec port, loopback only; a route backend naming it on the local machine is refused.
+/// CrowdSec's AppSec port on `CROWDSEC_ADDRESS`.
 pub const APPSEC_PORT: u16 = 7422;
 
 
-/// The local API URL the bouncer talks to: a const, never a setting (it must name `LAPI_PORT`).
-pub const LAPI_URL: &str = "http://127.0.0.1:8081";
+/// The local API URL the bouncer talks to: a const, never a setting (it must name `CROWDSEC_ADDRESS` and `LAPI_PORT`).
+pub const LAPI_URL: &str = "http://172.29.75.11:8081";
 
 
-/// The AppSec URL the bouncer talks to: a const, never a setting (it must name `APPSEC_PORT`).
-pub const APPSEC_URL: &str = "http://127.0.0.1:7422";
+/// The AppSec URL the bouncer talks to: a const, never a setting (it must name `CROWDSEC_ADDRESS` and `APPSEC_PORT`).
+pub const APPSEC_URL: &str = "http://172.29.75.11:7422";
 
 
-/// The bouncer key as Caddy's replacer reads it from the service environment; `ostyr-waf` never reads the key.
-pub const API_KEY_PLACEHOLDER: &str = "{env.CROWDSEC_API_KEY}";
+/// The path of the bouncer key file: Caddy reads it at run and at validate; `ostyr-waf` never reads it.
+pub const KEY_FILE: &str = "/etc/ostyr-waf/crowdsec/bouncer.key";
 
 
-/// The variable Caddy's replacer reads the bouncer key from.
-pub const KEY_VARIABLE: &str = "CROWDSEC_API_KEY";
+/// The bouncer key as Caddy's replacer reads it from `KEY_FILE`; the validated document is byte-identical to the one Caddy runs.
+pub const API_KEY_PLACEHOLDER: &str = "{file./etc/ostyr-waf/crowdsec/bouncer.key}";
 
 
-/// The value every Caddy command of `ostyr-waf` sees in that variable: `caddy validate` needs a non-empty key, the real one never reaches us.
+/// The text of the non-secret stand-in file at `KEY_FILE` in the `wafapply` container (`caddy validate` refuses an empty key); never the real key.
 pub const KEY_STAND_IN: &str = "ostyr-waf-validate-only";
 
 

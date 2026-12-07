@@ -1,7 +1,7 @@
 use serde_json::{json, Value};
 use std::error::Error;
 use waf::error::WafError;
-use waf::limits::{API_KEY_PLACEHOLDER, APPSEC_PORT, APPSEC_URL, LAPI_PORT, LAPI_URL};
+use waf::limits::{API_KEY_PLACEHOLDER, APPSEC_PORT, APPSEC_URL, CROWDSEC_ADDRESS, KEY_FILE, KEY_STAND_IN, LAPI_PORT, LAPI_URL};
 use waf::model::Budget;
 use waf::order::TOO_MANY_BYTES;
 use waf::render::{render_text, render_text_capped};
@@ -67,21 +67,25 @@ fn server_routes(value: &Value) -> Result<&Vec<Value>, Box<dyn Error>> {
 
 
 #[test]
-fn the_consts_name_the_loopback_ports_they_are_refused_for() -> Result<(), Box<dyn Error>> {
-    assert_eq!(LAPI_URL, format!("http://127.0.0.1:{LAPI_PORT}"));
-    assert_eq!(APPSEC_URL, format!("http://127.0.0.1:{APPSEC_PORT}"));
+fn the_consts_name_the_crowdsec_address_and_the_ports_they_are_refused_for() -> Result<(), Box<dyn Error>> {
+    assert_eq!(CROWDSEC_ADDRESS, "172.29.75.11");
+    assert_eq!(LAPI_URL, format!("http://{CROWDSEC_ADDRESS}:{LAPI_PORT}"));
+    assert_eq!(APPSEC_URL, format!("http://{CROWDSEC_ADDRESS}:{APPSEC_PORT}"));
+    assert_eq!(API_KEY_PLACEHOLDER, format!("{{file.{KEY_FILE}}}"));
     Ok(())
 }
 
 
 #[test]
-fn enabled_renders_the_bouncer_app_with_loopback_urls_fail_open_and_the_key_placeholder_only() -> Result<(), Box<dyn Error>> {
+fn enabled_renders_the_bouncer_app_with_the_crowdsec_urls_fail_open_and_the_key_placeholder_only() -> Result<(), Box<dyn Error>> {
     let value = rendered_value(&text_with(Some(json!({"enabled": true}))))?;
     let app = value.pointer("/apps/crowdsec").ok_or("no crowdsec app")?;
     assert_eq!(app.get("api_url").and_then(Value::as_str), Some(LAPI_URL));
     assert_eq!(app.get("appsec_url").and_then(Value::as_str), Some(APPSEC_URL));
     assert_eq!(app.get("api_key").and_then(Value::as_str), Some(API_KEY_PLACEHOLDER));
-    assert_eq!(API_KEY_PLACEHOLDER, "{env.CROWDSEC_API_KEY}");
+    assert_eq!(API_KEY_PLACEHOLDER, "{file./etc/ostyr-waf/crowdsec/bouncer.key}");
+    let text = serde_json::to_string(&value)?;
+    assert!(!text.contains("CROWDSEC_API_KEY") && !text.contains(KEY_STAND_IN) && !text.contains("127.0.0.1:8081"));
     assert_eq!(app.get("enable_hard_fails"), Some(&json!(false)));
     assert_eq!(app.get("appsec_fail_open"), Some(&json!(true)));
     assert_eq!(app.get("appsec_max_body_bytes"), Some(&json!(BODY_CAP)));

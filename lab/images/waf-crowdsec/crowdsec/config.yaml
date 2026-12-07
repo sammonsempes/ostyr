@@ -36,11 +36,12 @@ api:
     credentials_path: /etc/crowdsec/local_api_credentials.yaml
   server:
     log_level: info
-    listen_uri: 127.0.0.1:8081
+    listen_uri: 172.29.75.11:8081
     profiles_path: /etc/crowdsec/profiles.yaml
     console_path: /etc/crowdsec/console.yaml
     trusted_ips:
       - 127.0.0.1
+      - 172.29.75.11
       - ::1
 prometheus:
   enabled: false

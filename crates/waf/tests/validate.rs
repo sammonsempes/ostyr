@@ -6,8 +6,8 @@ use waf::limits::{
 };
 use waf::model::RawHealth;
 use waf::validate::{
-    check_backend, check_counts, check_health, check_host, check_path, convert_route, is_local, path_patterns, prefix_key, BAD_BACKEND, BAD_HEALTH,
-    BAD_HOST, BAD_PATH, MALFORMED, NO_BACKEND, NO_HOST, TOO_MANY_BACKENDS, TOO_MANY_HOSTS, TOO_MANY_PATHS,
+    check_backend, check_counts, check_health, check_host, check_path, convert_route, is_crowdsec, is_local, path_patterns, prefix_key, BAD_BACKEND,
+    BAD_HEALTH, BAD_HOST, BAD_PATH, MALFORMED, NO_BACKEND, NO_HOST, TOO_MANY_BACKENDS, TOO_MANY_HOSTS, TOO_MANY_PATHS,
 };
 
 
@@ -291,5 +291,36 @@ fn the_listen_port_is_never_a_local_backend() -> Result<(), Box<dyn Error>> {
         .for_each(|case| assert_eq!(check_backend(case), Err(BAD_BACKEND), "{case}"));
     let accepted = ["10.0.0.1:8080", "a.test:8080", "127.0.0.1:8082"];
     accepted.iter().for_each(|case| assert!(check_backend(case).is_ok(), "{case}"));
+    Ok(())
+}
+
+
+#[test]
+fn the_crowdsec_container_is_never_a_backend_on_any_port_in_any_form() -> Result<(), Box<dyn Error>> {
+    let refused = [
+        "172.29.75.11:80",
+        "172.29.75.11:8081",
+        "172.29.75.11:7422",
+        "crowdsec:443",
+        "CrowdSec:443",
+        "2887600907:80",
+        "0254.035.0113.013:80",
+        "0xac.0x1d.0x4b.0xb:80",
+        "172.29.75.011:80",
+        "1.2.3.4.5:80",
+    ];
+    refused
+        .iter()
+        .for_each(|case| assert_eq!(check_backend(case), Err(BAD_BACKEND), "{case}"));
+    let accepted = [
+        "172.29.75.12:80",
+        "172.29.75.1:8081",
+        "crowdsec.example.test:443",
+        "crowdsecs:443",
+        "10.0.0.1:80",
+    ];
+    accepted.iter().for_each(|case| assert!(check_backend(case).is_ok(), "{case}"));
+    assert_eq!(check_backend("[::ffff:172.29.75.11]:80"), Err(BAD_BACKEND));
+    assert!(is_crowdsec("crowdsec") && !is_crowdsec("10.0.0.1"));
     Ok(())
 }

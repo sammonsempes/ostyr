@@ -1,6 +1,4 @@
 #[cfg(target_os = "linux")]
-use crate::limits::{KEY_STAND_IN, KEY_VARIABLE};
-#[cfg(target_os = "linux")]
 use crate::model::CommandStatus;
 #[cfg(target_os = "linux")]
 use crate::types::WaitFn;
@@ -74,11 +72,10 @@ pub fn stop(child: &mut Child) {
 pub fn leave_alone(_program: &Path) {}
 
 
-/// Starts the child with null standard streams and a stand-in bouncer key (`caddy validate` provisions the bouncer, which refuses an empty key); past the deadline or on a failed wait the group is killed and reaped.
+/// Starts the child with null standard streams (the bouncer key is a file Caddy reads, a stand-in in `wafapply`); past the deadline or on a failed wait the group is killed and reaped.
 #[cfg(target_os = "linux")]
 pub fn spawn_and_wait(program: &Path, arguments: &[String], deadline: Duration, wait: WaitFn) -> io::Result<CommandStatus> {
     let mut command = Command::new(program);
-    command.env(KEY_VARIABLE, KEY_STAND_IN);
     let mut child = own_group(command.args(arguments).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())).spawn()?;
     match wait(&mut child, deadline) {
         Ok(Some(status)) if status.success() => Ok(CommandStatus::Success),

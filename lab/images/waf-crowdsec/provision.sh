@@ -90,6 +90,10 @@ install -m 755 "$SRC/ostyr-crowdsec-init" /usr/local/sbin/ostyr-crowdsec-init
 
 useradd --system --home-dir /var/lib/caddy --no-create-home --shell /usr/sbin/nologin caddy
 install -d -m 755 /etc/caddy
+install -d -m 750 -o root -g caddy /etc/ostyr-waf /etc/ostyr-waf/crowdsec
+install -d -m 755 /etc/systemd/network
+install -m 644 "$SRC/dummy0.netdev" /etc/systemd/network/10-dummy0.netdev
+install -m 644 "$SRC/dummy0.network" /etc/systemd/network/10-dummy0.network
 install -d -m 750 -o caddy -g caddy /var/log/caddy
 install -m 640 -o caddy -g caddy /dev/null /var/log/caddy/access.log
 install -m 644 "$SRC/caddy.logrotate" /etc/logrotate.d/caddy

@@ -1817,7 +1817,7 @@ fn the_service_delivers_the_key_placeholder_never_a_key_and_an_admin_that_never_
     let value: Value = serde_json::from_str(&published)?;
     assert_eq!(
         value.pointer("/apps/crowdsec/api_key").and_then(Value::as_str),
-        Some("{env.CROWDSEC_API_KEY}")
+        Some("{file./etc/ostyr-waf/crowdsec/bouncer.key}")
     );
     assert_eq!(value.pointer("/admin/config/persist"), Some(&Value::Bool(false)));
     assert_eq!(fs::metadata(fixture.out.join("caddy.json"))?.permissions().mode() & MODE_BITS, OWNER_ONLY);
@@ -1849,11 +1849,8 @@ fn an_unknown_crowdsec_key_is_refused_at_start_and_on_reload_with_the_old_config
 }
 
 
-const REAL_KEY_MARKER: &str = "REAL-KEY-MARKER-9876543210";
-
-
 #[test]
-fn a_caddy_command_sees_the_stand_in_key_whatever_the_service_environment_holds() -> Result<(), Box<dyn Error>> {
+fn a_caddy_command_is_given_no_key_variable_the_key_is_a_file_caddy_reads() -> Result<(), Box<dyn Error>> {
     let fixture = fixture(ONE_ROUTE)?;
     let out = fixture.dir.path().join("key-seen");
     let program = fixture.dir.path().join("key-script");
@@ -1861,12 +1858,11 @@ fn a_caddy_command_sees_the_stand_in_key_whatever_the_service_environment_holds(
     let status = Command::new(std::env::current_exe()?)
         .args([CHILD_TEST, "--exact", "--test-threads", "1"])
         .env(PROGRAM_VARIABLE, &program)
-        .env("CROWDSEC_API_KEY", REAL_KEY_MARKER)
+        .env_remove("CROWDSEC_API_KEY")
         .stdout(Stdio::null())
         .status()?;
     assert!(status.success());
     let seen = fs::read_to_string(&out)?;
-    assert_eq!(seen, "ostyr-waf-validate-only");
-    assert!(!seen.contains(REAL_KEY_MARKER));
+    assert_eq!(seen, "");
     Ok(())
 }

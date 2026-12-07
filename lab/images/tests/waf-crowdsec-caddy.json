@@ -8,9 +8,9 @@
   },
   "apps": {
     "crowdsec": {
-      "api_url": "http://127.0.0.1:8081",
-      "api_key": "{env.CROWDSEC_API_KEY}",
-      "appsec_url": "http://127.0.0.1:7422",
+      "api_url": "http://172.29.75.11:8081",
+      "api_key": "{file./etc/ostyr-waf/crowdsec/bouncer.key}",
+      "appsec_url": "http://172.29.75.11:7422",
       "ticker_interval": "2s",
       "enable_hard_fails": false,
       "appsec_fail_open": true,

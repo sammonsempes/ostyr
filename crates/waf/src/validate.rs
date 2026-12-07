@@ -1,6 +1,7 @@
 use crate::limits::{
-    ADMIN_PORT, APPSEC_PORT, DEFAULT_HEALTH_PATH, DEFAULT_INTERVAL_SECONDS, DOUBLE_SLASH, HTTP_PORT, LAPI_PORT, LISTEN_PORT, MAX_BACKENDS, MAX_HOSTS,
-    MAX_HOST_BYTES, MAX_INTERVAL_SECONDS, MAX_LABEL_BYTES, MAX_PATHS, MAX_PATH_BYTES, MAX_PORT_DIGITS, MIN_INTERVAL_SECONDS, TLS_PORT,
+    ADMIN_PORT, APPSEC_PORT, CROWDSEC_ADDRESS, CROWDSEC_NAME, DEFAULT_HEALTH_PATH, DEFAULT_INTERVAL_SECONDS, DOUBLE_SLASH, HTTP_PORT, LAPI_PORT,
+    LISTEN_PORT, MAX_BACKENDS, MAX_HOSTS, MAX_HOST_BYTES, MAX_INTERVAL_SECONDS, MAX_LABEL_BYTES, MAX_PATHS, MAX_PATH_BYTES, MAX_PORT_DIGITS,
+    MIN_INTERVAL_SECONDS, TLS_PORT,
 };
 use crate::model::{RawHealth, RawRoute, Route};
 use crate::tls::check_upstream_tls_in;
@@ -102,13 +103,16 @@ pub fn check_path(path: &str) -> Result<String, &'static str> {
 }
 
 
+fn is_numeric(host: &str) -> bool {
+    host.rsplit('.')
+        .next()
+        .is_some_and(|label| label.starts_with(|character: char| character.is_ascii_digit()))
+}
+
+
 /// A name or address that reaches the local machine, numeric forms such as `2130706433` or `0x7f.0.0.1` included.
 pub fn is_local(host: &str) -> bool {
-    let numeric = host
-        .rsplit('.')
-        .next()
-        .is_some_and(|label| label.starts_with(|character: char| character.is_ascii_digit()));
-    if numeric {
+    if is_numeric(host) {
         host.parse::<Ipv4Addr>()
             .map_or(true, |address| address.is_loopback() || address.is_unspecified())
     } else {
@@ -117,13 +121,24 @@ pub fn is_local(host: &str) -> bool {
 }
 
 
-/// `host:port` with a valid host and a port from 1 to 65535, never the local admin API, listen, CrowdSec API or AppSec port.
+/// The CrowdSec container by name, by address, or by any numeric form that is not the canonical dotted quad of another address.
+pub fn is_crowdsec(host: &str) -> bool {
+    if is_numeric(host) {
+        host.parse::<Ipv4Addr>().map_or(true, |address| address.to_string() == CROWDSEC_ADDRESS)
+    } else {
+        host == CROWDSEC_NAME
+    }
+}
+
+
+/// `host:port` with a valid host and a port from 1 to 65535, never the local admin API, listen, CrowdSec API or AppSec port, and never the CrowdSec container on any port.
 pub fn check_backend(backend: &str) -> Result<String, &'static str> {
     let (host, port) = backend.rsplit_once(':').ok_or(BAD_BACKEND)?;
     let digits = port.len() <= MAX_PORT_DIGITS && port.chars().all(|character| character.is_ascii_digit());
     let number = port.parse::<u16>().ok().filter(|value| digits && *value > 0).ok_or(BAD_BACKEND)?;
     let name = check_host(host).map_err(|_| BAD_BACKEND)?;
-    if [ADMIN_PORT, LISTEN_PORT, LAPI_PORT, APPSEC_PORT].contains(&number) && is_local(&name) {
+    let local_port = [ADMIN_PORT, LISTEN_PORT, LAPI_PORT, APPSEC_PORT].contains(&number) && is_local(&name);
+    if local_port || is_crowdsec(&name) {
         Err(BAD_BACKEND)
     } else {
         Ok(format!("{name}:{number}"))
