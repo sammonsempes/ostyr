@@ -3,9 +3,9 @@
 
 use crate::alerting::{expiry_alerts, store_checked};
 use crate::error::{InventoryStoreError, RoundError};
-use crate::model::{CertFilter, CertRecord, ScanOutcome, Source, SourceKind, StoreCounts, StoreLimits};
+use crate::model::{CertRecord, ScanOutcome, Source, SourceKind, StoreCounts, StoreLimits};
 use crate::scan::{scan, ScanSettings, MAX_DEPTH_CEILING, MAX_ROOTS};
-use crate::store::{list_certificates, store_records, DEFAULT_LIMITS, MIGRATIONS, MIGRATION_NAMESPACE, SOURCE_EXTRA_BYTES};
+use crate::store::{probe_store, store_records, DEFAULT_LIMITS, MIGRATIONS, MIGRATION_NAMESPACE, SOURCE_EXTRA_BYTES};
 use crate::types::{InterruptFn, InterruptWait, ReloadSignals, ServiceFuture, StopWatchFn, WaitFn};
 use alerts::error::StoreError;
 use alerts::pg::pg_executor;
@@ -778,6 +778,17 @@ pub fn note_statement<Value, Failure>(record: &Mutex<RoundRecord>, result: &Resu
 }
 
 
+/// Whether the round has made any PostgreSQL call so far, connect included.
+pub fn pg_called(record: &Mutex<RoundRecord>) -> bool {
+    record
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .stores
+        .iter()
+        .any(|slot| slot.store == StoreName::Pg && slot.called)
+}
+
+
 /// The executor that notes every statement result in the round record, whatever the answer.
 pub fn recording_executor<'a>(
     inner: impl Fn(TenantScope, &'static str, Vec<String>) -> RowFuture<'a> + 'a,
@@ -824,9 +835,6 @@ pub async fn one_round_recorded(
     };
     let mut counts = StoreCounts::default();
     let paths = by_path(&outcome);
-    if paths.is_empty() && list_certificates(&exec, scope, &CertFilter::default(), None, 1).await.is_err() {
-        warn!("the read of an empty round failed");
-    }
     for (path_index, (path, records)) in paths.iter().enumerate() {
         let source = Source {
             kind: SourceKind::Scan,
@@ -850,6 +858,9 @@ pub async fn one_round_recorded(
         computed: alerts_computed,
         source: Box::new(InventoryStoreError::Lease(cause)),
     })?;
+    if !pg_called(record) && probe_store(&exec, scope).await.is_err() {
+        warn!("the probe of a silent round failed");
+    }
     Ok(RoundReport {
         records: outcome.records.len(),
         examined: outcome.examined,

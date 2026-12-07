@@ -14,9 +14,10 @@ use cert_inventory::serve::{
     start_only_changed, start_only_field, sum_counts, wait_beating, Heartbeat, ReloadThread, RoundGaps, RoundReport, MAX_DEADLINE_SECONDS,
     MAX_HOST_BYTES, MAX_INTERVAL_SECONDS, MIN_INTERVAL_SECONDS, UNKNOWN_CLASS,
 };
+use cert_inventory::store::PROBE_SQL;
 use cert_inventory::types::{InterruptFn, InterruptWait, StopWatchFn, WaitFn};
 use core_audit::log::open_file_log;
-use core_config::heartbeat::{round_start, round_verdict, unreached_only, HeartbeatState, StoreName, Verdict, VerdictState};
+use core_config::heartbeat::{round_start, round_verdict, unreached_only, HeartbeatState, RoundRecord, StoreName, Verdict, VerdictState};
 use core_config::reload::{reload, ReloadOutcome};
 use core_pg::error::PgError;
 use core_pg::scope::tenant_scope;
@@ -24,7 +25,7 @@ use core_pg::settings::load_settings as load_pg_settings;
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
 use pg_fake::types::Handler;
-use rcgen::{date_time_ymd, CertificateParams, KeyPair, SanType};
+use rcgen::{date_time_ymd, CertificateParams, DnType, KeyPair, SanType};
 use std::collections::BTreeMap;
 use std::fs;
 use std::future::{pending, ready, Future};
@@ -2058,7 +2059,7 @@ async fn a_reload_changing_the_heartbeat_file_is_refused_and_audited() -> TestRe
 }
 
 
-const LIST_MARKER: &str = "ORDER BY cert_inventory.not_after";
+const PROBE_MARKER: &str = "SELECT fingerprint FROM cert_inventory";
 
 
 const CAPPED_STEPS: usize = 5;
@@ -2146,8 +2147,8 @@ async fn the_heartbeat_resumes_after_one_reached_round() -> TestResult {
 
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_round_that_finds_nothing_reads_postgres_and_beats_when_it_answers() -> TestResult {
-    let (touched, log) = serve_aged(LIST_MARKER, 0, no_row, ONE_ROUND, instant, true).await?;
+async fn a_round_that_finds_nothing_probes_postgres_and_beats_when_it_answers() -> TestResult {
+    let (touched, log) = serve_aged(PROBE_MARKER, 0, no_row, ONE_ROUND, instant, true).await?;
     assert!(touched, "{log}");
     Ok(())
 }
@@ -2155,9 +2156,9 @@ async fn a_round_that_finds_nothing_reads_postgres_and_beats_when_it_answers() -
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_round_that_finds_nothing_and_cannot_read_postgres_pauses_the_heartbeat() -> TestResult {
-    let (touched, log) = serve_aged(LIST_MARKER, usize::MAX, no_row, ONE_ROUND, instant, true).await?;
+    let (touched, log) = serve_aged(PROBE_MARKER, usize::MAX, no_row, ONE_ROUND, instant, true).await?;
     assert!(!touched, "{log}");
-    assert!(log.contains("the read of an empty round failed"), "{log}");
+    assert!(log.contains("the probe of a silent round failed"), "{log}");
     assert!(log.contains("store unreached, heartbeat paused"), "{log}");
     Ok(())
 }
@@ -2208,5 +2209,152 @@ async fn the_wait_never_touches_while_the_verdict_is_unreached() -> TestResult {
     };
     assert!(!wait_beating(instant, SOME_HOURS, &mut interrupted, &mut heartbeat).await?);
     assert!(!fresh(&beat));
+    Ok(())
+}
+
+
+fn nul_subject_pem() -> Result<String, Box<dyn std::error::Error>> {
+    let key = KeyPair::generate()?;
+    let mut params = CertificateParams::new(vec!["late.example.test".to_owned()])?;
+    params.distinguished_name.push(DnType::CommonName, "a\0b");
+    Ok(params.self_signed(&key)?.pem())
+}
+
+
+fn only_a_refused_certificate(dir: &Path) -> TestResult {
+    fs::remove_file(dir.join("certs/one.pem"))?;
+    fs::remove_file(dir.join("certs/broken.pem"))?;
+    fs::write(dir.join("certs/late.pem"), nul_subject_pem()?)?;
+    Ok(())
+}
+
+
+fn probes_counted(probes: &Arc<AtomicUsize>, reply: fn() -> Reply) -> Handler {
+    let counter = Arc::clone(probes);
+    Arc::new(move |sql| {
+        if sql.contains(PROBE_MARKER) {
+            counter.fetch_add(1, Ordering::SeqCst);
+            reply()
+        } else if sql.contains(STORE_MARKER) {
+            Reply::Rows(vec![["1", "0", "0"].map(str::to_owned).to_vec()])
+        } else {
+            Reply::Done
+        }
+    })
+}
+
+
+async fn round_recorded(handler: Handler, refused_only: bool) -> Result<(RoundRecord, Verdict), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(handler).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    if refused_only {
+        only_a_refused_certificate(dir.path())?;
+    }
+    let live = load_settings(&settings_file)?;
+    let pg = load_pg_settings(&dir.path().join("pg.yaml"))?;
+    let record = Mutex::new(round_start());
+    let round = one_round_recorded(&pg, &tenant_scope("acme")?, &live, &record).await?;
+    assert_eq!(
+        (round.counts.refused_record, round.counts.inserted),
+        if refused_only { (1, 0) } else { (0, 1) }
+    );
+    let finished = *record.lock().map_err(|_poisoned| "poisoned")?;
+    Ok((finished, round_verdict(&finished, Verdict::Reached)))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_of_refused_records_probes_once_and_reads_as_reached() -> TestResult {
+    let probes = Arc::new(AtomicUsize::new(0));
+    let (finished, verdict) = round_recorded(probes_counted(&probes, no_row), true).await?;
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    assert!(finished.stores.iter().any(|slot| slot.store == StoreName::Pg && slot.called && slot.ok));
+    assert_eq!(verdict, Verdict::Reached);
+    Ok(())
+}
+
+
+const PLANTED_FILES: usize = 5;
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_planted_refused_certificates_still_cost_one_probe() -> TestResult {
+    let dir = tempdir()?;
+    let probes = Arc::new(AtomicUsize::new(0));
+    let (fake, ca_pem) = fake_with(probes_counted(&probes, no_row)).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    only_a_refused_certificate(dir.path())?;
+    for index in 0..PLANTED_FILES {
+        fs::write(dir.path().join(format!("certs/planted-{index}.pem")), nul_subject_pem()?)?;
+    }
+    let live = load_settings(&settings_file)?;
+    let pg = load_pg_settings(&dir.path().join("pg.yaml"))?;
+    let round = one_round(&pg, &tenant_scope("acme")?, &live).await?;
+    assert_eq!(round.counts.refused_record, PLANTED_FILES + 1);
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_of_refused_records_whose_probe_fails_is_unreached() -> TestResult {
+    let probes = Arc::new(AtomicUsize::new(0));
+    let (_finished, verdict) = round_recorded(probes_counted(&probes, refused), true).await?;
+    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    assert_eq!(verdict, unreached_only(StoreName::Pg));
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_that_stored_a_record_issues_no_probe() -> TestResult {
+    let probes = Arc::new(AtomicUsize::new(0));
+    let (_finished, verdict) = round_recorded(probes_counted(&probes, refused), false).await?;
+    assert_eq!(probes.load(Ordering::SeqCst), 0);
+    assert_eq!(verdict, Verdict::Reached);
+    Ok(())
+}
+
+
+#[test]
+fn the_probe_statement_reads_one_key_column_of_one_row() -> TestResult {
+    assert_eq!(
+        PROBE_SQL,
+        "SELECT fingerprint FROM cert_inventory WHERE tenant = $1 ORDER BY fingerprint LIMIT 1"
+    );
+    assert!(PROBE_SQL.starts_with("SELECT fingerprint FROM "));
+    assert!(!PROBE_SQL.contains('*') && !PROBE_SQL.contains(','));
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_of_refused_records_cannot_read_postgres_pauses_the_heartbeat() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let (fake, ca_pem) = fake_with(aging_on(PROBE_MARKER, beat.clone(), usize::MAX, refused, no_row)).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    only_a_refused_certificate(dir.path())?;
+    with_heartbeat(dir.path(), &beat)?;
+    let (ended, log) = captured_async(start(&settings_file, ONE_ROUND, never, instant)).await?;
+    ended?;
+    assert!(!fresh(&beat), "{log}");
+    assert!(log.contains("store unreached, heartbeat paused"), "{log}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_of_refused_records_through_serve_beats_when_the_probe_answers() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let (fake, ca_pem) = fake_with(aging_on(PROBE_MARKER, beat.clone(), 0, refused, no_row)).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    only_a_refused_certificate(dir.path())?;
+    with_heartbeat(dir.path(), &beat)?;
+    let (ended, log) = captured_async(start(&settings_file, ONE_ROUND, never, instant)).await?;
+    ended?;
+    assert!(fresh(&beat), "{log}");
     Ok(())
 }
