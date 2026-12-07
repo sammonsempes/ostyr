@@ -47,6 +47,9 @@ const HOUR: i64 = 3600;
 const TWO_ROUNDS: u64 = 2;
 
 
+const THREE_ROUNDS: u64 = 3;
+
+
 const REQUESTS_PER_FIGURE: usize = 2;
 
 
@@ -315,10 +318,33 @@ fn a_malformed_reply_fails_the_definition_and_keeps_the_state() -> TestResult {
     let scope = tenant_scope("acme")?;
     let mut state = StateMap::new();
     let report = one_pass(&scope, &live, &link_of(&fixture.site)?, &mut state, NOW);
-    assert_eq!((report.written, report.failed), (0, 1));
+    assert_eq!((report.written, report.failed, report.unhealthy), (0, 1, 0));
     assert!(state.is_empty());
     assert!(!fixture.site.state_file.exists());
     assert!(file_names(&fixture.site)?.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_metric_store_that_refuses_connections_is_unhealthy_and_a_clean_round_is_not() -> TestResult {
+    let fixture = fixture(REPORTS, rows)?;
+    let live = live_of(&fixture.site)?;
+    let scope = tenant_scope("acme")?;
+    let mut state = StateMap::new();
+    let link = link_of(&fixture.site)?;
+    let clean = one_pass(&scope, &live, &link, &mut state, NOW);
+    assert_eq!((clean.failed, clean.unhealthy, clean.state_failed, clean.unavailable), (0, 0, 0, 0));
+    let (_held, held_port) = closed_port()?;
+    let text = fs::read_to_string(&fixture.site.fetch_file)?;
+    let port = text
+        .lines()
+        .find_map(|line| line.strip_prefix("url: http://127.0.0.1:"))
+        .ok_or("no url")?
+        .to_owned();
+    fs::write(&fixture.site.fetch_file, text.replace(&port, &held_port.to_string()))?;
+    let down = one_pass(&scope, &live, &link, &mut StateMap::new(), NOW);
+    assert_eq!((down.failed, down.unhealthy), (1, 1));
     Ok(())
 }
 
@@ -331,7 +357,7 @@ fn a_stop_flag_sends_no_query() -> TestResult {
     let scope = tenant_scope("acme")?;
     let mut state = StateMap::new();
     let report = one_pass(&scope, &live, &link_of(&fixture.site)?, &mut state, NOW);
-    assert_eq!(report.failed, 1);
+    assert_eq!((report.failed, report.unhealthy), (1, 0));
     assert!(requests_of(&fixture.stub)?.is_empty());
     Ok(())
 }
@@ -525,6 +551,34 @@ fn a_hand_edited_state_is_logged_at_start() -> TestResult {
 }
 
 
+#[test]
+fn the_health_is_logged_once_per_change_and_never_per_round() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let fixture = fixture(REPORTS, rows)?;
+    let reading = Cell::new(NOW);
+    let now = || {
+        reading.set(reading.get() + 1);
+        reading.get()
+    };
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let shared = Arc::clone(&buffer);
+            move || Capture(Arc::clone(&shared))
+        })
+        .with_ansi(false)
+        .finish();
+    let served = tracing::dispatcher::with_default(&Dispatch::new(subscriber), || {
+        serving(&fixture.site.settings_file, THREE_ROUNDS, early_reload()?, &now, &no_wait)
+    });
+    served?;
+    let text = String::from_utf8(buffer.lock().map_err(|_| "poisoned")?.clone())?;
+    assert_eq!(text.matches("round health changed").count(), 1, "{text}");
+    assert!(text.contains("label=\"healthy\""), "{text}");
+    Ok(())
+}
+
+
 fn closed_port() -> std::io::Result<(socket2::Socket, u16)> {
     let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
     socket.bind(&std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)).into())?;
@@ -584,14 +638,14 @@ fn a_store_failure_keeps_the_state_and_the_next_round_stores_the_period() -> Tes
     let link = link_of(&fixture.site)?;
     let mut state = StateMap::new();
     let report = one_pass(&scope, &live, &link, &mut state, NOW);
-    assert_eq!((report.written, report.failed, report.stored), (FORMAT_FILES, 1, 0));
+    assert_eq!((report.written, report.failed, report.stored, report.unhealthy), (FORMAT_FILES, 1, 0, 1));
     assert!(state.is_empty());
     assert!(!fixture.site.state_file.exists());
     healthy.store(true, Ordering::SeqCst);
     let again = one_pass(&scope, &live, &link, &mut state, NOW);
     assert_eq!(
-        (again.written, again.already_written, again.failed, again.stored),
-        (0, FORMAT_FILES, 0, 1)
+        (again.written, again.already_written, again.failed, again.stored, again.unhealthy),
+        (0, FORMAT_FILES, 0, 1, 0)
     );
     assert_eq!(state.get("weekly-web"), Some(&END));
     Ok(())
