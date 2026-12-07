@@ -52,6 +52,7 @@ pub struct LiveContext {
     pub keys_watch: WatchHolder,
     pub switch: Arc<ListenSwitch>,
     pub applied: Mutex<GateSettings>,
+    pub bind: BindFn,
 }
 
 
@@ -301,7 +302,7 @@ pub fn stage_listener(context: &LiveContext, new: &GateSettings) -> Result<(), B
     if new.listen != current {
         let mut staged = context.switch.staged.lock().unwrap_or_else(PoisonError::into_inner);
         drop(staged.take());
-        *staged = Some(bind_nonblocking(new.listen)?);
+        *staged = Some((context.bind)(new.listen)?);
     }
     Ok(())
 }
@@ -371,7 +372,7 @@ pub fn settings_subscriber(context: &Arc<LiveContext>) -> Subscriber<GateSetting
 
 
 /// Opens the audit log under its lock, the settings, the relay key and the live engines; the first load must be valid.
-pub fn open_runtime(paths: &Paths, limits: Limits) -> Result<(Runtime, GateSettings), AppError> {
+pub fn open_runtime(paths: &Paths, limits: Limits, bind: BindFn) -> Result<(Runtime, GateSettings), AppError> {
     let (opened_log, audit_lock) = open_locked_log(&paths.audit)?;
     let log = Arc::new(opened_log);
     let settings = read_settings(&paths.settings)?;
@@ -399,6 +400,7 @@ pub fn open_runtime(paths: &Paths, limits: Limits) -> Result<(Runtime, GateSetti
         keys_watch: Mutex::new(None),
         switch: Arc::new(ListenSwitch::default()),
         applied: Mutex::new(settings.clone()),
+        bind,
     });
     let settings_engine = Arc::new(open_engine(
         settings_loader(paths.settings.clone(), settings.clone(), relay.clone()),
@@ -453,8 +455,8 @@ pub async fn run_from_args(args: &[String], euid: u32, stop: ShutdownSignal) -> 
 pub async fn run_from_args_with(args: &[String], euid: u32, stop: ShutdownSignal, bind: BindFn) -> Result<(), AppError> {
     refuse_root(euid)?;
     let paths = parse_args(args)?;
-    let (runtime, settings) = open_runtime(&paths, Limits::default())?;
-    let listener = TcpListener::from_std(bind(settings.listen)?)?;
+    let (runtime, settings) = open_runtime(&paths, Limits::default(), bind)?;
+    let listener = TcpListener::from_std((runtime.context.bind)(settings.listen)?)?;
     run_runtime(runtime, listener, stop).await
 }
 
