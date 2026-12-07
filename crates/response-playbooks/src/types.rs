@@ -56,3 +56,10 @@ pub type RunListFn =
 
 /// Reads one run of a tenant by id.
 pub type RunGetFn = std::sync::Arc<dyn Fn(core_pg::scope::TenantScope, String) -> ReadFuture<Option<crate::api_model::RunDetail>> + Send + Sync>;
+
+
+/// What one round returns: its outcome and the record of its PostgreSQL calls.
+pub type Rounded = (
+    Result<crate::service::Outcome, crate::error::RoundError>,
+    core_config::heartbeat::RoundRecord,
+);

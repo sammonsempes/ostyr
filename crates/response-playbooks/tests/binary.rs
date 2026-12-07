@@ -8,13 +8,17 @@ mod types;
 use alerts::id::alert_id;
 use core_audit::log::open_file_log;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
+use core_config::heartbeat::{round_verdict, StoreName, Verdict};
 use core_pg::error::PgError;
+use core_pg::scope::tenant_scope;
 use core_pg::settings::{load_settings as load_pg_settings, PgSettings};
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
 use pg_fake::types::Handler;
 use rcgen::SanType;
-use response_playbooks::serve::{boxed_reload_audit, migrate_retrying, shared_reload_audit, start};
+use response_playbooks::bundle::load_bundle;
+use response_playbooks::serve::{boxed_reload_audit, migrate_retrying, one_round, shared_reload_audit, start};
+use response_playbooks::service::{load_settings, Live};
 use response_playbooks::types::{InterruptWait, MigrationRun};
 use std::collections::BTreeMap;
 use std::fs;
@@ -28,6 +32,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
 use time::OffsetDateTime;
+use tokio::sync::Mutex;
 use types::TestResult;
 
 
@@ -491,5 +496,157 @@ async fn the_search_path_check_is_retried_by_name_and_bounded_and_nothing_else_i
 fn start_reads_the_settings_file_once() -> TestResult {
     let source = fs::read_to_string(fixture("../src/serve.rs"))?;
     assert_eq!(source.matches("load_settings(").count(), 1);
+    Ok(())
+}
+
+
+fn with_heartbeat(settings_file: &Path, beat: &Path) -> TestResult {
+    let mut file = fs::OpenOptions::new().append(true).open(settings_file)?;
+    writeln!(file, "heartbeat_file: {}", beat.display())?;
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_touch_comes_once_the_migrations_returned() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    with_heartbeat(&settings_file, &beat)?;
+    start(&settings_file, 0, never()).await?;
+    assert!(beat.exists());
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_migration_leaves_no_heartbeat_file() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let (fake, ca_pem) = fake_with(Arc::new(|sql| {
+        if sql.contains("CREATE TABLE IF NOT EXISTS public.schema_migrations") {
+            Reply::Error("XX000")
+        } else {
+            Reply::Done
+        }
+    }))
+    .await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    with_heartbeat(&settings_file, &beat)?;
+    assert!(start(&settings_file, 0, never()).await.is_err());
+    assert!(!beat.exists());
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_path_that_is_a_link_of_a_service_file_is_refused_and_the_file_kept() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    drop(open_file_log(&dir.path().join("audit.log"))?);
+    ["pg.yaml", "audit.log"].iter().try_for_each(|name| -> TestResult {
+        let beat = dir.path().join(format!("beat-{name}"));
+        fs::hard_link(dir.path().join(name), &beat)?;
+        let before = fs::read(dir.path().join(name))?;
+        let mut text = fs::read_to_string(&settings_file)?;
+        text.push_str(&format!("heartbeat_file: {}\n", beat.display()));
+        let linked = dir.path().join(format!("linked-{name}.yaml"));
+        fs::write(&linked, text)?;
+        let refused = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(start(&linked, 0, never())));
+        assert!(refused.is_err());
+        assert_eq!(fs::read(dir.path().join(name))?, before);
+        assert!(beat.exists());
+        Ok(())
+    })
+}
+
+
+pub struct RoundSite {
+    pub pg: Arc<PgSettings>,
+    pub log: Arc<core_audit::log::AuditLog<fs::File>>,
+    pub live: Live,
+}
+
+
+fn round_site(dir: &Path, port: u16, ca_pem: &str) -> Result<RoundSite, Box<dyn std::error::Error>> {
+    let settings_file = write_site(dir, port, ca_pem)?;
+    let settings = load_settings(&settings_file)?;
+    Ok(RoundSite {
+        pg: Arc::new(load_pg_settings(&settings.pg_settings)?),
+        log: Arc::new(open_file_log(&settings.audit_file)?),
+        live: Live {
+            bundle: Arc::new(load_bundle(&settings.catalogue, &settings.inventory, &settings.playbooks)?),
+            settings: Arc::new(settings),
+        },
+    })
+}
+
+
+async fn verdict_of_a_round(site: RoundSite) -> Result<(bool, Verdict), Box<dyn std::error::Error>> {
+    let scope = Arc::new(tenant_scope("acme")?);
+    let (result, record) = one_round(site.pg, scope, site.log, Arc::new(Mutex::new(Default::default())), site.live).await;
+    let previous = Verdict::Unreached { store: StoreName::Nats };
+    Ok((result.is_ok(), round_verdict(&record, previous)))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_that_connects_and_reads_is_reached_and_a_refusal_is_not() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let (ok, verdict) = verdict_of_a_round(round_site(dir.path(), fake.port, &ca_pem)?).await?;
+    assert_eq!((ok, verdict), (true, Verdict::Reached));
+    let failing_dir = tempdir()?;
+    let (failing, failing_ca) = fake_with(Arc::new(|sql| if sql.contains(FEED_TABLE) { Reply::Error("XX000") } else { Reply::Done })).await?;
+    let (failed, refused) = verdict_of_a_round(round_site(failing_dir.path(), failing.port, &failing_ca)?).await?;
+    assert_eq!((failed, refused), (false, Verdict::Unreached { store: StoreName::Pg }));
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_connection_is_an_unreached_round() -> TestResult {
+    let dir = tempdir()?;
+    let (ok, verdict) = verdict_of_a_round(round_site(dir.path(), CLOSED_PORT, "")?).await?;
+    assert_eq!((ok, verdict), (false, Verdict::Unreached { store: StoreName::Pg }));
+    Ok(())
+}
+
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_path_that_reaches_the_audit_file_through_a_linked_directory_is_refused_and_the_file_kept() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    private_file(&dir.path().join("audit.log"), b"")?;
+    std::os::unix::fs::symlink(dir.path(), dir.path().join("alias"))?;
+    with_heartbeat(&settings_file, &dir.path().join("alias").join("audit.log"))?;
+    let refused = start(&settings_file, 0, never()).await.err().ok_or("started")?;
+    assert!(refused.to_string().contains("not a directory"), "{refused}");
+    assert!(dir.path().join("audit.log").exists());
+    Ok(())
+}
+
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_path_that_is_the_audit_file_reached_through_a_linked_directory_leaves_the_empty_audit_file() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let real = dir.path().join("real");
+    fs::create_dir(&real)?;
+    private_file(&real.join("audit.log"), b"")?;
+    std::os::unix::fs::symlink(&real, dir.path().join("alias"))?;
+    let aliased = dir.path().join("alias").join("audit.log");
+    let text = fs::read_to_string(&settings_file)?.replace(&dir.path().join("audit.log").display().to_string(), &aliased.display().to_string());
+    fs::write(&settings_file, text)?;
+    with_heartbeat(&settings_file, &real.join("audit.log"))?;
+    let refused = start(&settings_file, 0, never()).await.err().ok_or("started")?;
+    assert!(refused.to_string().contains("same file as another file"), "{refused}");
+    assert!(real.join("audit.log").exists());
     Ok(())
 }

@@ -4,13 +4,17 @@ use crate::error::RoundError;
 use crate::feed::alert_json;
 use crate::render::write_dry_run_redacted;
 use crate::runs::{run_rows, store_runs, RunRow, BOUND_NAME, MAX_PLAYBOOK_RUNS};
-use crate::types::{ControlFn, LiveFn, NowFn, WaitFn};
+use crate::types::{ControlFn, LiveFn, NowFn, Rounded, WaitFn};
 use alerts::id::is_alert_id;
 use alerts::model::{FeedItem, FeedRow};
 use alerts::store::{ack_playbook_feed, read_playbook_feed, MAX_PAGE_SIZE};
 use alerts::types::{AuditAppendFn, Executor as StoreExec};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome as AuditOutcome};
 use core_config::error::ConfigError;
+use core_config::heartbeat::{
+    beat_if_reached, check_heartbeat_path, next_verdict, next_wait, record_call, record_result, round_verdict, HeartbeatState, RoundRecord,
+    StoreName, VerdictState, HEARTBEAT_PERIOD_SECONDS,
+};
 use core_config::load::load_file;
 use core_config::reload::{open_engine, ReloadContext, ReloadEngine};
 use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
@@ -22,8 +26,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
+use std::time::{Duration, SystemTime};
 use time::OffsetDateTime;
 use tokio::task::spawn_blocking;
 use tracing::{error, info, warn};
@@ -68,6 +72,12 @@ pub const MAX_PLAYBOOK_FILES: usize = 256;
 pub const MAX_BACKOFF_SHIFT: u32 = 5;
 
 
+pub const HEARTBEAT_PERIOD: Duration = Duration::from_secs(HEARTBEAT_PERIOD_SECONDS);
+
+
+pub const MAX_WAIT_STEPS: u64 = (MAX_INTERVAL_SECONDS << MAX_BACKOFF_SHIFT).div_ceil(HEARTBEAT_PERIOD_SECONDS);
+
+
 pub const LOUD_AFTER_FAILURES: u32 = 2;
 
 
@@ -97,7 +107,7 @@ pub const ROUND_KEYS: [&str; 16] = [
 pub const BOUNDS_KEY: &str = "bounds";
 
 
-/// Start-only: `tenant`, `pg_settings` and every path. Live: the interval, the page size and the dry-run limits.
+/// Start-only: `tenant`, `pg_settings`, every path and the optional `heartbeat_file`. Live: the interval, the page size and the dry-run limits.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
@@ -109,6 +119,7 @@ pub struct ServiceSettings {
     pub limits_file: PathBuf,
     pub scratch_dir: PathBuf,
     pub audit_file: PathBuf,
+    pub heartbeat_file: Option<PathBuf>,
     pub poll_interval_seconds: u64,
     pub page_size: usize,
     pub max_matches_per_alert: usize,
@@ -203,9 +214,27 @@ pub fn start_only_changed(baseline: &ServiceSettings, current: &ServiceSettings)
 }
 
 
+/// Every file the service reads or appends to, besides the settings file: a heartbeat file may never be one of them.
+pub fn protected_paths(settings: &ServiceSettings) -> Vec<&Path> {
+    [
+        settings.pg_settings.as_path(),
+        settings.audit_file.as_path(),
+        settings.catalogue.as_path(),
+        settings.inventory.as_path(),
+        settings.limits_file.as_path(),
+    ]
+    .into_iter()
+    .chain(settings.playbooks.iter().map(PathBuf::as_path))
+    .collect()
+}
+
+
 pub fn load_settings(file: &Path) -> Result<ServiceSettings, ConfigError> {
     let settings: ServiceSettings = load_file(file)?;
     validate_settings(&settings)?;
+    settings.heartbeat_file.iter().try_for_each(|path| {
+        check_heartbeat_path(path, file, &protected_paths(&settings)).map_err(|reason| setting_error("heartbeat_file", reason))
+    })?;
     Ok(settings)
 }
 
@@ -220,6 +249,7 @@ pub fn settings_state(settings: &ServiceSettings) -> ConfigState {
         ("limits_file", settings.limits_file.display().to_string()),
         ("scratch_dir", settings.scratch_dir.display().to_string()),
         ("audit_file", settings.audit_file.display().to_string()),
+        ("heartbeat_file", format!("{:?}", settings.heartbeat_file)),
         ("poll_interval_seconds", settings.poll_interval_seconds.to_string()),
         ("page_size", settings.page_size.to_string()),
         ("max_matches_per_alert", settings.max_matches_per_alert.to_string()),
@@ -655,19 +685,67 @@ pub fn log_round(outcome: &Result<Outcome, RoundError>, failures: u32) {
 }
 
 
-/// `rounds` rounds, each on the snapshot `live()` returns at its start; a failed round keeps its rows and the wait doubles up to a cap.
-pub async fn serve<Round, Pending>(rounds: usize, live: LiveFn<'_>, round: &mut Round, wait: WaitFn)
+/// The heartbeat file of the service, the state of its touches and the verdict of the last round; no path means no heartbeat.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Heartbeat {
+    pub path: Option<PathBuf>,
+    pub state: HeartbeatState,
+    pub verdict: VerdictState,
+}
+
+
+/// One touch of the heartbeat file while the verdict is reached; a failure is logged on change and never stops the service.
+pub fn touch_heartbeat(heartbeat: &mut Heartbeat) {
+    if let Some(path) = &heartbeat.path {
+        heartbeat.state = beat_if_reached(path, SystemTime::now(), heartbeat.state, heartbeat.verdict.verdict);
+    }
+}
+
+
+/// Waits in steps of at most `HEARTBEAT_PERIOD`, touching after each step while the verdict is reached.
+pub async fn wait_beating(wait: WaitFn, total: Duration, heartbeat: &mut Heartbeat) {
+    let mut elapsed = Duration::ZERO;
+    for _step in 0..MAX_WAIT_STEPS {
+        if elapsed < total {
+            let step = (total - elapsed).min(HEARTBEAT_PERIOD);
+            wait(step).await;
+            elapsed += step;
+            touch_heartbeat(heartbeat);
+        }
+    }
+}
+
+
+/// `rounds` rounds on a snapshot each; a failed round keeps its rows, the wait doubles up to a cap, the round's PostgreSQL record decides the touches.
+pub async fn serve<Round, Pending>(rounds: usize, live: LiveFn<'_>, round: &mut Round, wait: WaitFn, heartbeat: &mut Heartbeat)
 where
     Round: FnMut(Live) -> Pending,
-    Pending: Future<Output = Result<Outcome, RoundError>>,
+    Pending: Future<Output = Rounded>,
 {
     let mut failures: u32 = 0;
     for _round in 0..rounds {
         let snapshot = live();
         let interval = snapshot.settings.poll_interval_seconds;
-        let outcome = round(snapshot).await;
+        let (outcome, record) = round(snapshot).await;
         failures = next_failures(failures, &outcome);
         log_round(&outcome, failures);
-        wait(backoff(interval, failures)).await;
+        let verdict = round_verdict(&record, heartbeat.verdict.verdict);
+        heartbeat.verdict = next_verdict(heartbeat.verdict, verdict);
+        touch_heartbeat(heartbeat);
+        wait_beating(wait, next_wait(verdict, backoff(interval, failures)), heartbeat).await;
+    }
+}
+
+
+/// Notes the statement results of the round: an answer sticks as reached, a refusal as unreached unless another answers.
+pub fn note<Value, Failure>(record: &StdMutex<RoundRecord>, result: &Result<Value, Failure>) {
+    record_result(&mut record.lock().unwrap_or_else(PoisonError::into_inner), StoreName::Pg, result);
+}
+
+
+/// Notes a refused connection only: a connection that opens proves nothing until a statement answers.
+pub fn note_refused<Value, Failure>(record: &StdMutex<RoundRecord>, result: &Result<Value, Failure>) {
+    if result.is_err() {
+        record_call(&mut record.lock().unwrap_or_else(PoisonError::into_inner), StoreName::Pg, false);
     }
 }

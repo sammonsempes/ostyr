@@ -11,6 +11,7 @@ use core_audit::error::AuditError;
 use core_audit::log::{append, append_declared, genesis_log};
 use core_audit::model::{NewEntry, Outcome as AuditOutcome};
 use core_audit::verify::MAX_RECORD_BYTES;
+use core_config::heartbeat::{record_call, round_start, RoundRecord, StoreName, Verdict};
 use core_config::reload::{reload, ReloadOutcome};
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
@@ -27,22 +28,26 @@ use response_playbooks::runs::{
 };
 use response_playbooks::service::{
     backoff, bounded_name, is_loud, is_replay, list, load_settings, log_partial_ack, next_failures, next_replays, open_service_settings, outcome_of,
-    round_entry, run_id, run_round, serve, shown_id, sort_page, start_only_changed, validate_settings, Db, Live, Outcome, Replays, ServiceSettings,
-    Sorted, INVALID_ID, MAX_BACKOFF_SHIFT, MAX_FEED_AGE_SECONDS, MAX_NAME_BYTES, MAX_RECORD_NAMES, MAX_REPLAYED_ROUNDS, NO_RANGE_REQUEST, ROUND_KEYS,
+    round_entry, run_id, run_round, serve, settings_state, shown_id, sort_page, start_only_changed, touch_heartbeat, validate_settings, wait_beating,
+    Db, Heartbeat, Live, Outcome, Replays, ServiceSettings, Sorted, INVALID_ID, MAX_BACKOFF_SHIFT, MAX_FEED_AGE_SECONDS, MAX_NAME_BYTES,
+    MAX_RECORD_NAMES, MAX_REPLAYED_ROUNDS, NO_RANGE_REQUEST, ROUND_KEYS,
 };
 use response_playbooks::service::{log_pruned, log_round};
-use response_playbooks::types::ControlFuture;
 use response_playbooks::types::ParamMap;
+use response_playbooks::types::{ControlFuture, Rounded};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::future::ready;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
+use std::time::UNIX_EPOCH;
 use tempfile::{tempdir, TempDir};
 use time::OffsetDateTime;
+use tokio::time::Instant;
 use tracing::dispatcher::set_default;
 use tracing::Dispatch;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
@@ -409,6 +414,7 @@ pub fn settings_in(dir: &Path) -> ServiceSettings {
         limits_file: dir.join("limits.yaml"),
         scratch_dir: dir.to_path_buf(),
         audit_file: dir.join("audit.log"),
+        heartbeat_file: None,
         poll_interval_seconds: 1,
         page_size: MAX_PAGE_SIZE,
         max_matches_per_alert: THREE,
@@ -1137,9 +1143,9 @@ async fn the_service_loop_takes_a_snapshot_per_round_and_survives_failures() -> 
         lock(&seen).push(snapshot.settings.page_size);
         let outcome = failing_then_fine(calls);
         calls += 1;
-        ready(outcome)
+        ready((outcome, round_start()))
     };
-    serve(FIVE, &live, &mut one_round, wait).await;
+    serve(FIVE, &live, &mut one_round, wait, &mut Heartbeat::default()).await;
     assert_eq!(calls, FIVE);
     assert_eq!(lock(&seen).len(), FIVE);
     Ok(())
@@ -1773,5 +1779,174 @@ async fn a_marked_alert_never_reaches_a_log_line_or_an_error_text_on_any_run_pat
     assert!(texts.len() > breakers.len());
     assert!(texts.iter().all(|text| !text.contains(MARKER)), "{texts:?}");
     assert!(texts.iter().any(|text| text.contains("dry run task failed")));
+    Ok(())
+}
+
+
+const DAY_SECONDS: u64 = 86_400;
+
+
+const POLL_SECONDS: u64 = 3_600;
+
+
+const CAP_SECONDS: u64 = 300;
+
+
+const TWO_STEPS_SECONDS: u64 = 100;
+
+
+pub fn sleeping(duration: Duration) -> Pin<Box<dyn std::future::Future<Output = ()>>> {
+    Box::pin(tokio::time::sleep(duration))
+}
+
+
+pub fn record_with(answer: Option<bool>) -> RoundRecord {
+    let mut record = round_start();
+    answer.iter().for_each(|good| record_call(&mut record, StoreName::Pg, *good));
+    record
+}
+
+
+pub async fn one_round_with(env: &Env, heartbeat: &mut Heartbeat, record: RoundRecord) -> Duration {
+    let live = || env.live.clone();
+    let mut round = |_snapshot: Live| ready::<Rounded>((Ok(Outcome::default()), record));
+    let started = Instant::now();
+    serve(1, &live, &mut round, sleeping, heartbeat).await;
+    started.elapsed()
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn an_unreached_round_pauses_the_touch_and_caps_the_wait() -> TestResult {
+    let env = env_with(|settings| settings.poll_interval_seconds = POLL_SECONDS)?;
+    let dir = tempdir()?;
+    let path = dir.path().join("beat");
+    let mut heartbeat = Heartbeat {
+        path: Some(path.clone()),
+        ..Heartbeat::default()
+    };
+    let unreached = one_round_with(&env, &mut heartbeat, record_with(Some(false))).await;
+    assert_eq!(unreached, Duration::from_secs(CAP_SECONDS));
+    assert!(!path.exists());
+    assert_eq!(heartbeat.verdict.verdict, Verdict::Unreached { store: StoreName::Pg });
+    let silent = one_round_with(&env, &mut heartbeat, record_with(None)).await;
+    assert_eq!(silent, Duration::from_secs(CAP_SECONDS));
+    assert!(!path.exists());
+    let reached = one_round_with(&env, &mut heartbeat, record_with(Some(true))).await;
+    assert_eq!(reached, Duration::from_secs(POLL_SECONDS));
+    assert!(path.exists());
+    assert_eq!((heartbeat.verdict.verdict, heartbeat.verdict.changes), (Verdict::Reached, TWO as u64));
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_touches_in_steps_only_while_reached() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("beat");
+    let mut heartbeat = Heartbeat {
+        path: Some(path.clone()),
+        ..Heartbeat::default()
+    };
+    touch_heartbeat(&mut heartbeat);
+    let old = || -> TestResult { Ok(fs::File::options().write(true).open(&path)?.set_modified(UNIX_EPOCH)?) };
+    let is_old =
+        || -> Result<bool, Box<dyn std::error::Error>> { Ok(fs::metadata(&path)?.modified()? < UNIX_EPOCH + Duration::from_secs(DAY_SECONDS)) };
+    old()?;
+    wait_beating(sleeping, Duration::from_secs(TWO_STEPS_SECONDS), &mut heartbeat).await;
+    assert!(!is_old()?);
+    old()?;
+    heartbeat.verdict.verdict = Verdict::Unreached { store: StoreName::Pg };
+    wait_beating(sleeping, Duration::from_secs(TWO_STEPS_SECONDS), &mut heartbeat).await;
+    assert!(is_old()?);
+    Ok(())
+}
+
+
+const THREE_STEPS_SECONDS: u64 = 150;
+
+
+#[tokio::test(start_paused = true)]
+async fn a_wait_of_150_seconds_is_three_steps_and_three_touches() -> TestResult {
+    let dir = tempdir()?;
+    let mut heartbeat = Heartbeat {
+        path: Some(dir.path().join("missing").join("beat")),
+        ..Heartbeat::default()
+    };
+    let started = Instant::now();
+    wait_beating(sleeping, Duration::from_secs(THREE_STEPS_SECONDS), &mut heartbeat).await;
+    assert_eq!(started.elapsed(), Duration::from_secs(THREE_STEPS_SECONDS));
+    assert_eq!(heartbeat.state.failures, THREE as u64);
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_touch_never_stops_the_loop() -> TestResult {
+    let env = env()?;
+    let dir = tempdir()?;
+    let mut heartbeat = Heartbeat {
+        path: Some(dir.path().join("missing").join("beat")),
+        ..Heartbeat::default()
+    };
+    one_round_with(&env, &mut heartbeat, record_with(Some(true))).await;
+    assert!(heartbeat.state.failing);
+    Ok(())
+}
+
+
+#[test]
+fn the_heartbeat_file_may_be_none_of_the_files_the_service_reads() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("service.yaml");
+    let base = settings_in(dir.path());
+    let first_playbook = base.playbooks.first().ok_or("no playbook")?.clone();
+    let named = [
+        base.pg_settings.clone(),
+        base.audit_file.clone(),
+        base.catalogue.clone(),
+        base.inventory.clone(),
+        base.limits_file.clone(),
+        first_playbook,
+        file.clone(),
+    ];
+    named.iter().try_for_each(|path| -> TestResult {
+        fs::write(&file, format!("{}heartbeat_file: {}\n", yaml_of(&base, TWO, "acme"), path.display()))?;
+        let refused = load_settings(&file).err().ok_or("accepted")?.to_string();
+        assert!(refused.contains("heartbeat_file"), "{refused}");
+        Ok(())
+    })?;
+    fs::write(&file, format!("{}heartbeat_file: relative/beat\n", yaml_of(&base, TWO, "acme")))?;
+    assert!(load_settings(&file).is_err());
+    let own = dir.path().join("beat");
+    fs::write(&file, format!("{}heartbeat_file: {}\n", yaml_of(&base, TWO, "acme"), own.display()))?;
+    assert_eq!(load_settings(&file)?.heartbeat_file, Some(own));
+    Ok(())
+}
+
+
+#[test]
+fn the_heartbeat_file_is_start_only_and_in_the_settings_state() -> TestResult {
+    let dir = tempdir()?;
+    let file = dir.path().join("service.yaml");
+    let base = settings_in(dir.path());
+    let mut moved = base.clone();
+    moved.heartbeat_file = Some(dir.path().join("beat"));
+    assert!(start_only_changed(&base, &moved));
+    assert_eq!(
+        settings_state(&moved).get("heartbeat_file").map(String::as_str),
+        Some(format!("{:?}", moved.heartbeat_file).as_str())
+    );
+    fs::write(&file, yaml_of(&base, TWO, "acme"))?;
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::new(genesis_log(Buffer { bytes: Arc::clone(&bytes) }));
+    let engine = open_service_settings(&file, Box::new(move |entry| append(&log, entry)))?;
+    fs::write(
+        &file,
+        format!("{}heartbeat_file: {}\n", yaml_of(&base, TWO, "acme"), dir.path().join("beat").display()),
+    )?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }));
+    assert_eq!(core_config::reload::current_config(&engine).heartbeat_file, None);
+    assert!(String::from_utf8(lock(&bytes).clone())?.contains("denied"));
     Ok(())
 }
