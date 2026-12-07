@@ -3,7 +3,8 @@ use crate::common::types::TestResult;
 use crate::common::{claims, host_ip, host_socket, relay_keys_text, signing_key, PEER, RELAY_SEED, TENANT};
 use remote_desktop::app::{
     check_allowlist, exit_code, invalid_settings, is_local_address, lock_audit, open_locked_log, open_runtime, parse_args, read_relay_key,
-    read_settings, refuse_root, reload_context, run_from_args, run_runtime, shared_audit, stop_signals, validate_settings, GateSettings, Paths,
+    read_settings, refuse_root, reload_context, run_from_args, run_from_args_with, run_runtime, shared_audit, stop_signals, validate_settings,
+    GateSettings, Paths,
 };
 use remote_desktop::error::AppError;
 use remote_desktop::frame::{decode_request_relay, read_frame_async};
@@ -14,6 +15,7 @@ use remote_desktop::sign::memory_signer;
 use remote_desktop::token::issue_token;
 use rustix::process::{getpid, kill_process, Signal};
 use std::fs;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Command, ExitCode};
 use std::time::Duration;
@@ -325,6 +327,13 @@ async fn a_viewer_and_a_device_over_real_sockets_reach_a_fake_hbbr_through_the_g
 }
 
 
+pub fn bind_any_port(_configured: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+
 #[tokio::test]
 async fn run_from_args_refuses_root_usage_and_a_busy_port_then_runs_until_stopped() -> TestResult {
     let (_keep, never) = oneshot::channel::<()>();
@@ -336,20 +345,21 @@ async fn run_from_args_refuses_root_usage_and_a_busy_port_then_runs_until_stoppe
     let busy_port = held.local_addr()?.port();
     let busy = env_with(&settings_text(&host_socket(UPSTREAM_PORT)?, TENANT, "").replace("21117", &busy_port.to_string()))?;
     let args = [busy.paths.settings.display().to_string(), busy.paths.audit.display().to_string()];
-    assert!(matches!(run_from_args(&args, USER, pending()).await, Err(AppError::Io(_))));
-    let probe = TcpListener::bind("127.0.0.1:0").await?;
-    let free_port = probe.local_addr()?.port();
-    drop(probe);
-    let running = env_with(&settings_text(&host_socket(UPSTREAM_PORT)?, TENANT, "").replace("21117", &free_port.to_string()))?;
+    assert!(matches!(
+        timeout(Duration::from_secs(HANG_GUARD_SECONDS), run_from_args(&args, USER, pending())).await?,
+        Err(AppError::Io(_))
+    ));
+    let running = env_with(&settings_text(&host_socket(UPSTREAM_PORT)?, TENANT, ""))?;
     let run_args = [running.paths.settings.display().to_string(), running.paths.audit.display().to_string()];
     let (stop, stopped) = oneshot::channel::<()>();
     let serving = tokio::spawn(async move {
-        run_from_args(
+        run_from_args_with(
             &run_args,
             USER,
             Box::pin(async move {
                 drop(stopped.await);
             }),
+            bind_any_port,
         )
         .await
     });

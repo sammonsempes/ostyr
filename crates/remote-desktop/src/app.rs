@@ -13,7 +13,7 @@ use crate::keys::{load_keys, open_shared_keys_engine};
 use crate::model::{KeyPaths, RelayKeys, Verifier, DEFAULT_LIVE_TOKENS};
 use crate::sign::os_random;
 use crate::token::open_verifier;
-use crate::types::{BoxError, GateCell, ShutdownSignal, WatchHolder};
+use crate::types::{BindFn, BoxError, GateCell, ShutdownSignal, WatchHolder};
 use core_audit::log::{append_declared, continue_log, open_checked, AuditLog, SYSTEM_OPENER};
 use core_audit::tenant::PLATFORM_TENANT;
 use core_config::error::{ConfigError, WatchError};
@@ -445,10 +445,16 @@ pub async fn run_runtime(runtime: Runtime, listener: TcpListener, stop: Shutdown
 
 
 pub async fn run_from_args(args: &[String], euid: u32, stop: ShutdownSignal) -> Result<(), AppError> {
+    run_from_args_with(args, euid, stop, bind_nonblocking).await
+}
+
+
+/// `run_from_args` with the listener binder injected: production passes `bind_nonblocking`, which binds exactly the configured address.
+pub async fn run_from_args_with(args: &[String], euid: u32, stop: ShutdownSignal, bind: BindFn) -> Result<(), AppError> {
     refuse_root(euid)?;
     let paths = parse_args(args)?;
     let (runtime, settings) = open_runtime(&paths, Limits::default())?;
-    let listener = TcpListener::bind(settings.listen).await?;
+    let listener = TcpListener::from_std(bind(settings.listen)?)?;
     run_runtime(runtime, listener, stop).await
 }
 
