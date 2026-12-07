@@ -8233,6 +8233,7 @@ dependencies = [
  "tracing",
  "tracing-log",
  "tracing-subscriber",
+ "ureq 3.5.1",
  "utoipa",
  "zip",
 ]

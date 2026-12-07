@@ -30,10 +30,12 @@ use tempfile::tempdir;
 use tokio::sync::watch::channel;
 use tracing::Level;
 use types::TestResult;
+use vuln_match::clickhouse::read_over_http;
 use vuln_match::serve::{
     exit_with, interrupted_now, micros_since_epoch, one_round, pause, plain_hooks, run, serve_rounds, serving_with, spawn_signal_worker, start,
-    system_now_micros, Hooks, ServeError, Stop, DEBOUNCE, EXIT_ROUND_CAP, LOG_OFF_TARGETS,
+    system_now_micros, Environment, Hooks, ServeError, Stop, DEBOUNCE, EXIT_ROUND_CAP, LOG_OFF_TARGETS,
 };
+use vuln_match::service::Inputs;
 use vuln_match::service::{load_settings, refresh, Loaded, ServiceSettings};
 use vuln_match::types::InterruptWait;
 
@@ -66,6 +68,24 @@ fn never() -> InterruptWait {
 
 fn at_once(_duration: Duration) -> Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(ready(()))
+}
+
+
+fn inputs_of<'a>(settings: &'a ServiceSettings, loaded: &'a Loaded) -> Inputs<'a> {
+    Inputs {
+        settings,
+        loaded,
+        read_source: &read_over_http,
+    }
+}
+
+
+fn environment() -> Environment<'static> {
+    Environment {
+        now: &fixed_now,
+        wait: &never_wakes,
+        read_source: &read_over_http,
+    }
 }
 
 
@@ -273,6 +293,7 @@ async fn a_start_hook_sees_the_audit_wrapper_and_the_ready_point() -> TestResult
         wrap_audit: &wrap,
         ready: &ready_hook,
         before_drain: &nothing,
+        read_source: &read_over_http,
     };
     serving_with(load_settings, &site.settings, ONE_ROUND, &fixed_now, &at_once, never(), &hooks).await?;
     assert_eq!(
@@ -299,7 +320,7 @@ async fn a_store_that_cannot_be_reached_runs_no_round_and_the_service_retries() 
     let pg = load_pg_settings(&dead.pg)?;
     let (_sender, stop) = channel(false);
     let (loaded, _degraded) = refresh(Loaded::default(), &settings);
-    let report = one_round(&pg, &tenant_scope(TENANT)?, &settings, &loaded, NOW, &stop).await;
+    let report = one_round(&pg, &tenant_scope(TENANT)?, &inputs_of(&settings, &loaded), NOW, &stop).await;
     assert!(report.skipped);
     drop(closed);
     Ok(())
@@ -318,7 +339,7 @@ async fn rounds_stop_at_the_flag_and_a_wait_is_cut_short_by_it() -> TestResult {
     let (sender, mut stop) = channel(false);
     sender.send_replace(true);
     assert_eq!(
-        serve_rounds(&engine, &pg, &scope, u64::MAX, &fixed_now, &never_wakes, &mut stop).await,
+        serve_rounds(&engine, &pg, &scope, u64::MAX, &environment(), &mut stop).await,
         Stop::Interrupted
     );
     let (waker, mut waiting) = channel(false);
@@ -326,10 +347,8 @@ async fn rounds_stop_at_the_flag_and_a_wait_is_cut_short_by_it() -> TestResult {
         tokio::task::yield_now().await;
         waker.send_replace(true);
     };
-    let (ended, ()) = tokio::join!(
-        serve_rounds(&engine, &pg, &scope, u64::MAX, &fixed_now, &never_wakes, &mut waiting),
-        cutter
-    );
+    let env = environment();
+    let (ended, ()) = tokio::join!(serve_rounds(&engine, &pg, &scope, u64::MAX, &env, &mut waiting), cutter);
     assert_eq!(ended, Stop::Interrupted);
     Ok(())
 }
@@ -398,7 +417,8 @@ async fn a_stop_never_cuts_a_scan_in_flight_and_ends_the_round_before_the_next_a
     let (sender, stop) = channel(false);
     let (loaded, _degraded) = refresh(Loaded::default(), &settings);
     let scope = tenant_scope(TENANT)?;
-    let round = one_round(&pg, &scope, &settings, &loaded, NOW, &stop);
+    let inputs = inputs_of(&settings, &loaded);
+    let round = one_round(&pg, &scope, &inputs, NOW, &stop);
     let driver = async {
         let reached = tokio::task::spawn_blocking(move || entered_rx.recv_timeout(HANG_GUARD).is_ok()).await;
         assert!(reached.is_ok_and(|inside| inside), "no scan reached the store");
