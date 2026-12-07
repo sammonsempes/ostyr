@@ -8,13 +8,15 @@ mod types;
 use fake::{install_script, is_gone, scratch};
 use net_topology::model::RunFailure;
 use net_topology::runner::{
-    read_output, reap_killed, run_command, run_command_with_env, run_command_with_input, run_lldpcli, sigchld_ignored, wait_exit, wait_polls,
-    MAX_DEADLINE_SECONDS, MAX_STATUS_BYTES, WAIT_POLL_MILLIS,
+    read_output, read_output_with, reap_killed, run_command, run_command_with_env, run_command_with_input, run_lldpcli, sigchld_ignored, wait_exit,
+    wait_polls, MAX_DEADLINE_SECONDS, MAX_STATUS_BYTES, WAIT_POLL_MILLIS,
 };
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{mpsc, LazyLock};
+use std::thread;
 use std::time::{Duration, Instant};
 use types::TestResult;
 
@@ -268,6 +270,15 @@ fn a_child_that_cannot_be_waited_on_is_unwaitable_and_not_signalled() -> TestRes
 
 
 #[test]
+fn an_open_silent_pipe_times_out_at_the_deadline() -> TestResult {
+    let (mut reader, writer) = std::io::pipe()?;
+    assert_eq!(read_output(&mut reader, HUGE_CAP, Instant::now() + IMPATIENT), Err(RunFailure::TimedOut));
+    drop(writer);
+    Ok(())
+}
+
+
+#[test]
 fn an_expired_deadline_stops_the_read_even_with_data_in_the_pipe() -> TestResult {
     let (mut reader, mut writer) = std::io::pipe()?;
     writer.write_all(b"data that is already there")?;
@@ -277,6 +288,48 @@ fn an_expired_deadline_stops_the_read_even_with_data_in_the_pipe() -> TestResult
     open_writer.write_all(b"fine")?;
     drop(open_writer);
     assert_eq!(read_output(&mut open_reader, HUGE_CAP, Instant::now() + PATIENT), Ok(b"fine".to_vec()));
+    Ok(())
+}
+
+
+static FIXED_INSTANT: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+
+fn fixed_clock() -> Instant {
+    *FIXED_INSTANT
+}
+
+
+#[test]
+fn a_clock_at_exactly_the_deadline_times_out_with_data_in_the_pipe() -> TestResult {
+    let (mut reader, mut writer) = std::io::pipe()?;
+    writer.write_all(b"data that is already there")?;
+    drop(writer);
+    assert_eq!(
+        read_output_with(&mut reader, HUGE_CAP, *FIXED_INSTANT, fixed_clock),
+        Err(RunFailure::TimedOut)
+    );
+    Ok(())
+}
+
+
+/// Only bounds the hang of a mutant, never a speed bound.
+const HANG_GUARD: Duration = Duration::from_secs(5);
+
+
+#[test]
+fn a_silent_pipe_with_a_clock_short_of_the_deadline_times_out_when_poll_finds_nothing() -> TestResult {
+    let (mut reader, writer) = std::io::pipe()?;
+    let (sender, receiver) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        let outcome = read_output_with(&mut reader, HUGE_CAP, *FIXED_INSTANT + IMPATIENT, fixed_clock);
+        sender.send(outcome).is_ok()
+    });
+    let received = receiver.recv_timeout(HANG_GUARD);
+    drop(writer);
+    let sent = handle.join().map_err(|_| "reader thread panicked")?;
+    assert!(sent);
+    assert_eq!(received, Ok(Err(RunFailure::TimedOut)));
     Ok(())
 }
 
