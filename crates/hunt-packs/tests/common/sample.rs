@@ -22,7 +22,7 @@ pub const SECONDS: u64 = 10;
 pub const BYTES: u64 = 1_000_000;
 
 
-pub const TIMEOUT_MS: u64 = 10_000;
+pub const TIMEOUT_MS: u64 = 20_000;
 
 
 pub const PASSWORD: &str = "HUNTPW-7d1e";

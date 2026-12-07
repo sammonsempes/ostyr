@@ -1,4 +1,5 @@
 use crate::error::shown_id;
+use crate::events::{MILLIS_PER_SECOND, TIMEOUT_MARGIN_MS};
 use crate::model::{EntityKind, HuntPack, Source};
 use crate::types::StatementFn;
 use chrono::{DateTime, Datelike, Utc};
@@ -92,6 +93,8 @@ pub enum RunError {
     PackSettings,
     #[error("the window leaves the supported date range")]
     Window,
+    #[error("pack refused: max_seconds {max_seconds} does not fit the client timeout_ms {timeout_ms} (it needs max_seconds plus one second)")]
+    PackOutlivesDeadline { max_seconds: u64, timeout_ms: u64 },
     #[error("run refused: {}", class_text(*.0))]
     Failed(InsertClass),
     #[error("run refused: {}", class_text(*.0))]
@@ -204,6 +207,17 @@ pub fn pack_limits(pack: &HuntPack) -> Result<Vec<(&'static str, String)>, RunEr
 }
 
 
+/// The pack's own `max_execution_time` plus the margin must fit the client deadline, so the server's limit always fires first; an overflow is refused too.
+pub fn check_deadline(max_seconds: u64, timeout_ms: u64) -> Result<(), RunError> {
+    max_seconds
+        .checked_mul(MILLIS_PER_SECOND)
+        .and_then(|millis| millis.checked_add(TIMEOUT_MARGIN_MS))
+        .filter(|needed| *needed <= timeout_ms)
+        .map(|_| ())
+        .ok_or(RunError::PackOutlivesDeadline { max_seconds, timeout_ms })
+}
+
+
 /// The time left of the one deadline (`budget` reads it now); a spent budget sends nothing.
 pub fn left_of(budget: &dyn Fn() -> Duration) -> Result<Duration, RunError> {
     let left = budget();
@@ -292,6 +306,7 @@ pub fn fetch_reply(
     let window_start = window_text(now.checked_sub(pack.window_seconds).ok_or(RunError::Window)?)?;
     let limits = pack_limits(pack)?;
     (!mentions_settings(&pack.query)).then_some(()).ok_or(RunError::PackSettings)?;
+    check_deadline(pack.cost.max_seconds, settings.timeout_ms)?;
     check_profile(agent, settings, password, &limits, left_of(budget)?)?;
     let params = [
         ("tenant", tenant_of(&scope)),

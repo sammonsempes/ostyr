@@ -444,6 +444,12 @@ fn one_failed_call_among_answered_ones_still_reads_as_reached_and_only_failures_
 }
 
 
+const SLOW_SECONDS: u64 = 60;
+
+
+const SHORT_DEADLINE_MS: u64 = 30_000;
+
+
 #[test]
 fn each_run_error_is_classified_as_not_sent_answered_or_unanswered() -> TestResult {
     let outcome = HuntOutcome {
@@ -459,6 +465,10 @@ fn each_run_error_is_classified_as_not_sent_answered_or_unanswered() -> TestResu
         RunError::NoByteLimit,
         RunError::PackSettings,
         RunError::Window,
+        RunError::PackOutlivesDeadline {
+            max_seconds: SLOW_SECONDS,
+            timeout_ms: SHORT_DEADLINE_MS,
+        },
     ];
     assert!(not_sent.into_iter().all(|error| clickhouse_answer(&Err(error)).is_none()));
     let answered = [
@@ -482,6 +492,16 @@ fn each_run_error_is_classified_as_not_sent_answered_or_unanswered() -> TestResu
     note_clickhouse(&record, &Err(RunError::PackSettings));
     let untouched = *record.lock().map_err(|_| "poisoned")?;
     assert_eq!(round_verdict(&untouched, Verdict::Reached), Verdict::Reached);
+    let outlived = || {
+        Err(RunError::PackOutlivesDeadline {
+            max_seconds: SLOW_SECONDS,
+            timeout_ms: SHORT_DEADLINE_MS,
+        })
+    };
+    note_clickhouse(&record, &outlived());
+    let still = *record.lock().map_err(|_| "poisoned")?;
+    assert_eq!(round_verdict(&still, Verdict::Reached), Verdict::Reached);
+    assert_eq!(round_verdict(&still, unreached(StoreName::ClickHouse)), unreached(StoreName::ClickHouse));
     note_clickhouse(&record, &Err(RunError::PackRefused(PackRefusal::Query)));
     let refused = *record.lock().map_err(|_| "poisoned")?;
     assert_eq!(round_verdict(&refused, unreached(StoreName::ClickHouse)), Verdict::Reached);
