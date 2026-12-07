@@ -11,6 +11,7 @@ axum = "0.8"
 core-api = { version = "0.0.0", path = "../core-api" }
 core-auth = { version = "0.0.0", path = "../core-auth" }
 core-pg = { version = "0.0.0", path = "../core-pg" }
+core-clickhouse = { version = "0.0.0", path = "../core-clickhouse" }
 core-config = { version = "0.0.0", path = "../core-config" }
 core-audit = { version = "0.0.0", path = "../core-audit" }
 debversion = { version = "0.5", default-features = false }
@@ -31,6 +32,7 @@ utoipa = { version = "5", features = ["axum_extras"] }
 signal-hook = "0.4.6"
 
 [dev-dependencies]
+metric-alerts = { version = "0.0.0", path = "../metric-alerts" }
 pg-fake = { version = "0.0.0", path = "../pg-fake" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "test-util", "io-util"] }
