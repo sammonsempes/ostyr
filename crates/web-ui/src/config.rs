@@ -131,6 +131,7 @@ pub fn config_state(config: &WebConfig) -> ConfigState {
         ("max_sessions_per_user", config.max_sessions_per_user.to_string()),
         ("max_sessions", config.max_sessions.to_string()),
         ("login", login_name(config.login).to_owned()),
+        ("trusted_forwarders", config.trusted_forwarders.clone()),
         ("audit_file", config.audit_file.display().to_string()),
     ]
     .into_iter()

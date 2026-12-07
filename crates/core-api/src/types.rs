@@ -4,6 +4,7 @@ use axum::Router;
 use core_auth::error::AuthError;
 use core_config::reload::ReloadOutcome;
 use core_config::secret::SecretRef;
+use ipnet::IpNet;
 use openidconnect::{HttpRequest, HttpResponse};
 use secrecy::SecretString;
 use std::collections::BTreeMap;
@@ -14,6 +15,10 @@ use tokio::sync::OwnedSemaphorePermit;
 
 
 pub type SharedState = Arc<ApiState>;
+
+
+/// The trusted forwarder networks of a `trusted_forwarders` setting.
+pub type Forwarders = Vec<IpNet>;
 
 
 /// A module's extra router, access table and OpenAPI documents, as handed to `run_loaded`.

@@ -1,5 +1,6 @@
 use crate::types::{AttemptTable, ClockFn, Random, SessionTable, WallFn};
 use arc_swap::ArcSwap;
+use core_api::types::Forwarders;
 use rustls::ServerConfig;
 use secrecy::SecretString;
 use serde::Deserialize;
@@ -8,7 +9,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -710,6 +711,7 @@ pub struct Prepared {
     pub user_sessions: usize,
     pub sessions: usize,
     pub login: LoginMode,
+    pub forwarders: Forwarders,
 }
 
 
@@ -720,6 +722,9 @@ pub struct WebState {
     pub user_sessions_max: AtomicUsize,
     pub sessions_max: AtomicUsize,
     pub passkey: AtomicBool,
+    pub forwarders: ArcSwap<Forwarders>,
+    pub ignored_forwarding: AtomicU64,
+    pub refused_forwarding: AtomicU64,
     pub limits: WebLimits,
     pub clock: ClockFn,
     pub wall: WallFn,
@@ -794,6 +799,8 @@ pub struct WebConfig {
     pub max_sessions: usize,
     #[serde(default)]
     pub login: LoginMode,
+    #[serde(default)]
+    pub trusted_forwarders: String,
 }
 
 

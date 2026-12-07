@@ -2,6 +2,8 @@
 mod dhcp_flows;
 #[path = "support/events_flows.rs"]
 mod events_flows;
+#[path = "support/forwarding_flows.rs"]
+mod forwarding_flows;
 #[path = "support/group_flows.rs"]
 mod group_flows;
 #[path = "support/harness.rs"]

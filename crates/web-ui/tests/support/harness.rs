@@ -64,6 +64,8 @@ pub struct Req {
     pub language: Option<String>,
     pub body: Option<String>,
     pub source: u8,
+    pub headers: Vec<(String, String)>,
+    pub peer: Option<IpAddr>,
 }
 
 
@@ -144,8 +146,12 @@ pub async fn fire_body(router: &Router, request: Req, body: Body) -> Result<Repl
     if let Some(language) = &request.language {
         builder = builder.header("accept-language", language);
     }
+    for (name, value) in &request.headers {
+        builder = builder.header(name, value);
+    }
     let mut built = builder.body(body)?;
-    let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(LOOPBACK_FIRST, 0, 0, request.source)), CLIENT_PORT);
+    let address = request.peer.unwrap_or(IpAddr::V4(Ipv4Addr::new(LOOPBACK_FIRST, 0, 0, request.source)));
+    let peer = SocketAddr::new(address, CLIENT_PORT);
     built.extensions_mut().insert(ConnectInfo(peer));
     let response = router.clone().oneshot(built).await?;
     let (parts, response_body) = response.into_parts();
