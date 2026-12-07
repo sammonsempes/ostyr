@@ -381,6 +381,7 @@ fn live_of(dir: &Path, yaml: &str) -> Result<LiveConfig, Box<dyn std::error::Err
             pg_settings: dir.join("pg.yaml"),
             audit_file: dir.join("audit.log"),
             clickhouse_settings: None,
+            heartbeat_file: None,
         },
         checks: load_checks(&file)?,
         roots: vec![vec![1]],
@@ -742,6 +743,7 @@ fn service_settings_need_absolute_paths_and_known_keys() -> TestResult {
         pg_settings: PathBuf::from("/p"),
         audit_file: PathBuf::from("/a"),
         clickhouse_settings: None,
+        heartbeat_file: None,
     };
     assert!(validate_service(&settings).is_ok());
     Ok(())
@@ -968,8 +970,9 @@ fn a_store_call_with_no_database_fails_and_keeps_no_session() -> TestResult {
     let pg = load_pg_settings(&dir.path().join("pg.yaml"))?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let session = Mutex::new(None);
+    let record = Mutex::new(core_config::heartbeat::round_start());
     let scope = tenant_scope("acme")?;
-    assert!(store_alerts(&runtime, &session, &pg, &scope, &[]).is_err());
+    assert!(store_alerts(&runtime, &session, &pg, &scope, &[], &record).is_err());
     assert!(session.lock().map_err(|_poisoned| "poisoned")?.is_none());
     assert!(settings_file.exists());
     Ok(())
@@ -983,8 +986,9 @@ fn a_stop_before_the_lazy_inventory_connect_stores_nothing_and_connects_nothing(
     let pg = load_pg_settings(&dir.path().join("pg.yaml"))?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let session = Mutex::new(None);
+    let record = Mutex::new(core_config::heartbeat::round_start());
     let scope = tenant_scope("acme")?;
-    let answered = store_inventory(&runtime, &session, &pg, &scope, &[], 1, &|| true)?;
+    let answered = store_inventory(&runtime, &session, &pg, &scope, &[], 1, (&|| true, &record))?;
     assert!(answered.is_empty());
     assert!(session.lock().map_err(|_poisoned| "poisoned")?.is_none());
     Ok(())
@@ -998,8 +1002,9 @@ fn an_inventory_store_call_with_no_database_fails_and_keeps_no_session() -> Test
     let pg = load_pg_settings(&dir.path().join("pg.yaml"))?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let session = Mutex::new(None);
+    let record = Mutex::new(core_config::heartbeat::round_start());
     let scope = tenant_scope("acme")?;
-    assert!(store_inventory(&runtime, &session, &pg, &scope, &[], 1, &|| false).is_err());
+    assert!(store_inventory(&runtime, &session, &pg, &scope, &[], 1, (&|| false, &record)).is_err());
     assert!(session.lock().map_err(|_poisoned| "poisoned")?.is_none());
     Ok(())
 }
@@ -1042,10 +1047,11 @@ async fn an_open_inventory_session_is_kept_and_reused_by_the_next_call() -> Test
             .build()
             .map_err(|failure| failure.to_string())?;
         let session = Mutex::new(None);
+        let record = Mutex::new(core_config::heartbeat::round_start());
         let scope = tenant_scope("acme").map_err(|failure| failure.to_string())?;
-        store_inventory(&runtime, &session, &pg, &scope, &[], 1, &|| false).map_err(|failure| failure.to_string())?;
+        store_inventory(&runtime, &session, &pg, &scope, &[], 1, (&|| false, &record)).map_err(|failure| failure.to_string())?;
         let kept = session.lock().map_err(|_poisoned| "poisoned")?.is_some();
-        store_inventory(&runtime, &session, &pg, &scope, &[], 1, &|| false).map_err(|failure| failure.to_string())?;
+        store_inventory(&runtime, &session, &pg, &scope, &[], 1, (&|| false, &record)).map_err(|failure| failure.to_string())?;
         let still = session.lock().map_err(|_poisoned| "poisoned")?.is_some();
         Ok((kept, still))
     })

@@ -2,6 +2,10 @@
 
 use crate::alerting::store_outage_alerts;
 use crate::error::ProbeError;
+use crate::heartbeat::{
+    begin_round, check_heartbeat, clickhouse_call, conclude_round, note_clickhouse, note_connect, pause_for, prepare_heartbeat, recording_executor,
+    touch_if_due, touch_served, Beat, Heartbeat,
+};
 use crate::inventory::{log_inventory, note_leaf, round_records, store_pending, store_round};
 use crate::load::{icmp_host, load_checks};
 use crate::model::{Check, CheckFile, CheckKind};
@@ -26,6 +30,7 @@ use cert_inventory::store::{DEFAULT_LIMITS, MIGRATIONS as CERT_MIGRATIONS, MIGRA
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
+use core_config::heartbeat::{round_start, RoundRecord};
 use core_config::load::load_file;
 use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
@@ -107,6 +112,8 @@ pub struct ServiceSettings {
     pub audit_file: PathBuf,
     #[serde(default)]
     pub clickhouse_settings: Option<PathBuf>,
+    #[serde(default)]
+    pub heartbeat_file: Option<PathBuf>,
 }
 
 
@@ -214,6 +221,8 @@ pub fn validate_service(settings: &ServiceSettings) -> Result<(), ConfigError> {
         Err(setting_error("checks_file", "must be an absolute path"))
     } else if settings.clickhouse_settings.as_ref().is_some_and(|file| !file.is_absolute()) {
         Err(setting_error("clickhouse_settings", "must be an absolute path"))
+    } else if settings.heartbeat_file.as_ref().is_some_and(|file| !file.is_absolute()) {
+        Err(setting_error("heartbeat_file", "must be an absolute path"))
     } else {
         Ok(())
     }
@@ -261,10 +270,11 @@ pub fn live_loader(file: PathBuf, baseline: ServiceSettings) -> Box<LoaderFn<Liv
         if settings != baseline {
             Err(setting_error(
                 "start-only",
-                "tenant, location, checks_file, pg_settings, clickhouse_settings and audit_file are read at start only, restart the service to change them",
+                "tenant, location, checks_file, pg_settings, clickhouse_settings, heartbeat_file and audit_file are read at start only, restart the service to change them",
             ))
         } else {
             let (checks, skipped) = skip_refused_literals(load_checks(&settings.checks_file)?);
+            check_heartbeat(&settings, &file, &checks)?;
             let roots =
                 crate::http::load_roots(checks.ca_file.as_deref()).map_err(|_refused| setting_error("ca_file", "cannot be read within the caps"))?;
             let generation = next_generation(&memory, &checks);
@@ -507,14 +517,23 @@ pub fn store_alerts(
     pg: &PgSettings,
     scope: &TenantScope,
     alerts: &[Alert],
+    record: &Mutex<RoundRecord>,
 ) -> Result<usize, StoreError> {
     let mut held = session.lock().unwrap_or_else(PoisonError::into_inner);
     let current = match held.take() {
         Some(open) => open,
-        None => runtime.block_on(open_session(pg))?,
+        None => {
+            let opened = runtime.block_on(open_session(pg));
+            note_connect(record, &opened);
+            opened?
+        }
     };
     let deadline = Duration::from_secs(pg.statement_timeout_secs);
-    let outcome = runtime.block_on(store_outage_alerts(&pg_executor(&current.client, deadline), scope, alerts));
+    let outcome = runtime.block_on(store_outage_alerts(
+        &recording_executor(pg_executor(&current.client, deadline), record),
+        scope,
+        alerts,
+    ));
     if outcome.is_ok() {
         *held = Some(current);
     }
@@ -530,19 +549,24 @@ pub fn store_inventory(
     scope: &TenantScope,
     pending: &[crate::inventory::Pending],
     now: i64,
-    stopped: &dyn Fn() -> bool,
+    watch: (&dyn Fn() -> bool, &Mutex<RoundRecord>),
 ) -> Result<Vec<StoreCounts>, InventoryStoreError> {
+    let (stopped, record) = watch;
     let mut held = session.lock().unwrap_or_else(PoisonError::into_inner);
     let opened = match held.take() {
         Some(open) => Some(open),
         None if stopped() => None,
-        None => Some(runtime.block_on(open_session(pg)).map_err(InventoryStoreError::from)?),
+        None => {
+            let connected = runtime.block_on(open_session(pg));
+            note_connect(record, &connected);
+            Some(connected.map_err(InventoryStoreError::from)?)
+        }
     };
     match opened {
         Some(current) => {
             let deadline = Duration::from_secs(pg.statement_timeout_secs);
             let outcome = runtime.block_on(store_pending(
-                &pg_executor(&current.client, deadline),
+                &recording_executor(pg_executor(&current.client, deadline), record),
                 scope,
                 pending,
                 now,
@@ -602,7 +626,7 @@ pub fn log_round(report: &RoundReport, refused_total: u64, idle: u64) -> u64 {
 }
 
 
-/// The rounds: each one reads the live snapshot, applies a new checks generation, probes, stores; the pause is stop-aware and never zero.
+/// The rounds without a heartbeat file.
 pub fn serve_rounds(
     runner: &mut Runner,
     engine: &ReloadEngine<LiveConfig>,
@@ -612,6 +636,27 @@ pub fn serve_rounds(
     control: &RunControl,
     samples_file: Option<&Path>,
 ) -> Finish {
+    let heartbeat = Mutex::new(Heartbeat::default());
+    let record = Mutex::new(round_start());
+    let beat = Beat {
+        heartbeat: &heartbeat,
+        record: &record,
+    };
+    serve_beating(runner, engine, scope, stores, (tools, control), (samples_file, &beat))
+}
+
+
+/// The rounds: each one reads the live snapshot, applies a new checks generation, probes, stores; the pause is stop-aware and never zero. A probe touches the heartbeat when a period passed, a round that reached its stores touches it.
+pub fn serve_beating(
+    runner: &mut Runner,
+    engine: &ReloadEngine<LiveConfig>,
+    scope: &TenantScope,
+    stores: (&crate::types::Store<'_>, &InventoryStore<'_>),
+    run: (&ProbeTools, &RunControl),
+    heartbeat: (Option<&Path>, &Beat),
+) -> Finish {
+    let (tools, control) = run;
+    let (samples_file, beat) = heartbeat;
     let (store, inventory) = stores;
     let refusals = Refusals::default();
     let mut remembered = Remembered::new();
@@ -623,7 +668,9 @@ pub fn serve_rounds(
         applied = apply_live(runner, &live, applied);
         let probed: Mutex<Vec<Probed>> = Mutex::new(Vec::new());
         let leaves: Leaves = Mutex::new(BTreeMap::new());
+        begin_round(beat);
         let probe = |check: &Check| {
+            touch_if_due(beat, (tools.clock)());
             let succeeded = probe_check(check, &live, tools, &refusals, &leaves);
             let result = probed_of(&check.name, check.kind, succeeded, tools.wall_nanos);
             probed.lock().unwrap_or_else(PoisonError::into_inner).push(result);
@@ -642,7 +689,7 @@ pub fn serve_rounds(
         };
         let report = run_round(runner, &context);
         let results = std::mem::take(&mut *probed.lock().unwrap_or_else(PoisonError::into_inner));
-        send_samples(samples_file, scope, &runner.location, &results, tools);
+        note_clickhouse(beat.record, send_samples(samples_file, scope, &runner.location, &results, tools));
         let seen = std::mem::take(&mut *leaves.lock().unwrap_or_else(PoisonError::into_inner));
         remembered.retain(|name, _fingerprint| live.checks.checks.iter().any(|check| check.kind == CheckKind::Tls && &check.name == name));
         if !control.stop.load(Ordering::Relaxed) {
@@ -651,7 +698,8 @@ pub fn serve_rounds(
             log_inventory(&store_round(&pending, counted, &mut remembered, inventory, now));
         }
         idle = log_round(&report, refusals.total.load(Ordering::Relaxed), idle);
-        pause(control, ROUND_PAUSE);
+        conclude_round(beat, (tools.clock)());
+        pause(control, pause_for(beat, ROUND_PAUSE));
     });
     if control.stop.load(Ordering::Relaxed) {
         Finish::Interrupted
@@ -662,17 +710,18 @@ pub fn serve_rounds(
 }
 
 
-/// Sends the round's results as samples when a settings file is declared; a round with no result reads nothing.
-pub fn send_samples(file: Option<&Path>, scope: &TenantScope, location: &str, results: &[Probed], tools: &ProbeTools) {
+/// Sends the round's results as samples when a settings file is declared; a round with no result reads nothing. Answers what the round says about ClickHouse.
+pub fn send_samples(file: Option<&Path>, scope: &TenantScope, location: &str, results: &[Probed], tools: &ProbeTools) -> Option<bool> {
     if let Some(settings_file) = file.filter(|_declared| !results.is_empty()) {
         let rows = sample_rows(scope, location, results);
         let timeless = (results.len() - rows.len()) as u64;
         let begun = (tools.clock)();
         let elapsed = || (tools.clock)().saturating_sub(begun);
-        record(
-            tools.samples,
-            &send_round(settings_file, &rows, timeless, tools.wall_nanos, &elapsed, tools.send),
-        );
+        let report = send_round(settings_file, &rows, timeless, tools.wall_nanos, &elapsed, tools.send);
+        record(tools.samples, &report);
+        clickhouse_call(&report)
+    } else {
+        None
     }
 }
 
@@ -817,7 +866,8 @@ pub fn start_with(first_read: StartRead, settings_file: &Path, control: &RunCont
     let watched = [settings_file.to_path_buf(), baseline.checks_file.clone()];
     let watch = watch_files(Arc::clone(&engine), &watched, DEBOUNCE)?;
     let guard = keep_signals(early, &engine);
-    let outcome = serve_store(&baseline, &mut runner, &engine, &scope, control, tools);
+    let outcome = prepare_heartbeat(&baseline, settings_file, &current_config(&engine).checks)
+        .and_then(|beat_path| serve_store(&baseline, beat_path, &mut runner, &engine, &scope, control, tools));
     stop_reloads(Box::new(move || stop_watcher(watch)), guard, &engine);
     outcome
 }
@@ -826,6 +876,7 @@ pub fn start_with(first_read: StartRead, settings_file: &Path, control: &RunCont
 /// Connects, migrates and serves the rounds: the part of the start that can fail once the reload sources run.
 pub fn serve_store(
     baseline: &ServiceSettings,
+    beat_path: Option<PathBuf>,
     runner: &mut Runner,
     engine: &ReloadEngine<LiveConfig>,
     scope: &TenantScope,
@@ -849,23 +900,33 @@ pub fn serve_store(
     ))?;
     let session = Mutex::new(Some(first));
     let inventory_session = Mutex::new(None);
-    let store = |alerts: &[Alert]| store_alerts(&runtime, &session, &pg, scope, alerts);
+    let heartbeat = Mutex::new(Heartbeat {
+        path: beat_path,
+        ..Heartbeat::default()
+    });
+    let record = Mutex::new(round_start());
+    let beat = Beat {
+        heartbeat: &heartbeat,
+        record: &record,
+    };
+    touch_served(&beat, (tools.clock)());
+    let store = |alerts: &[Alert]| store_alerts(&runtime, &session, &pg, scope, alerts, &record);
     let inventory_stopped = || control.stop.load(Ordering::Relaxed);
-    let inventory =
-        |pending: &[crate::inventory::Pending], now: i64| store_inventory(&runtime, &inventory_session, &pg, scope, pending, now, &inventory_stopped);
+    let inventory = |pending: &[crate::inventory::Pending], now: i64| {
+        store_inventory(&runtime, &inventory_session, &pg, scope, pending, now, (&inventory_stopped, &record))
+    };
     match &baseline.clickhouse_settings {
         Some(_file) => info!("samples enabled"),
         None => info!("samples disabled: no clickhouse_settings"),
     }
     info!("serving");
-    Ok(serve_rounds(
+    Ok(serve_beating(
         runner,
         engine,
         scope,
         (&store, &inventory),
-        tools,
-        control,
-        baseline.clickhouse_settings.as_deref(),
+        (tools, control),
+        (baseline.clickhouse_settings.as_deref(), &beat),
     ))
 }
 
