@@ -46,6 +46,10 @@ pub const LIST_FIRST_SQL: &str = "SELECT fingerprint, subject, issuer, array_to_
                                   WHERE tenant = $1 AND not_after < $2::text::bigint ORDER BY cert_inventory.not_after, cert_inventory.fingerprint LIMIT $3::text::bigint";
 
 
+/// The probe of a round that made no statement: one key column of one row, the answer is only recorded.
+pub const PROBE_SQL: &str = "SELECT fingerprint FROM cert_inventory WHERE tenant = $1 ORDER BY fingerprint LIMIT 1";
+
+
 pub const LIST_NEXT_SQL: &str =
     "SELECT fingerprint, subject, issuer, array_to_json(dns_names)::text, not_before::text, not_after::text AS not_after_text, key_type, \
                                  COALESCE(key_bits::text, ''), self_signed::text, first_seen::text, last_seen::text FROM cert_inventory \
@@ -409,6 +413,15 @@ pub async fn list_certificates(
             next_cursor,
         })
     }
+}
+
+
+/// Reads one fingerprint of the tenant so that the recording executor notes a PostgreSQL call; no row is parsed.
+pub async fn probe_store(exec: Executor<'_, '_>, scope: &TenantScope) -> Result<(), InventoryStoreError> {
+    exec(scope.clone(), PROBE_SQL, Vec::new())
+        .await
+        .map(|_rows| ())
+        .map_err(InventoryStoreError::from)
 }
 
 
