@@ -235,21 +235,17 @@ fn started(fixture: &Fixture) -> Result<Started, Box<dyn Error>> {
 }
 
 
-fn calls(fixture: &Fixture) -> usize {
-    fs::read_to_string(format!("{}.calls", fixture.program.display())).map_or(0, |text| text.lines().count())
+fn calls(fixture: &Fixture) -> io::Result<usize> {
+    read_calls(&format!("{}.calls", fixture.program.display())).map(|text| text.lines().count())
 }
 
 
-fn redeliveries(fixture: &Fixture) -> Vec<serde_json::Value> {
-    fs::read_to_string(fixture.dir.path().join("audit").join("audit.log")).map_or_else(
-        |_| Vec::new(),
-        |text| {
-            text.lines()
-                .filter(|line| line.contains("waf.redeliver"))
-                .filter_map(|line| serde_json::from_str(line).ok())
-                .collect()
-        },
-    )
+fn redeliveries(fixture: &Fixture) -> Result<Vec<serde_json::Value>, Box<dyn Error>> {
+    let text = read_calls(&fixture.dir.path().join("audit").join("audit.log").display().to_string())?;
+    text.lines()
+        .filter(|line| line.contains("waf.redeliver"))
+        .map(|line| serde_json::from_str(line).map_err(Into::into))
+        .collect()
 }
 
 
@@ -275,11 +271,11 @@ fn recheck(engine: &ReloadEngine<Applied>, wiring: (RunnerFn, Option<&AuditProbe
 fn a_present_id_causes_no_delivery_and_no_audit() -> Result<(), Box<dyn Error>> {
     let fixture = fixture()?;
     let running = started(&fixture)?;
-    let before = calls(&fixture);
+    let before = calls(&fixture)?;
     assert_eq!(before, CALLS_PER_DELIVERY);
     assert_eq!(recheck(&running.engine, wiring(&running, present)), RecheckOutcome::Present);
-    assert_eq!(calls(&fixture), before);
-    assert!(redeliveries(&fixture).is_empty());
+    assert_eq!(calls(&fixture)?, before);
+    assert!(redeliveries(&fixture)?.is_empty());
     Ok(())
 }
 
@@ -288,10 +284,10 @@ fn a_present_id_causes_no_delivery_and_no_audit() -> Result<(), Box<dyn Error>> 
 fn a_404_causes_one_delivery_and_one_audit_record_with_the_reason() -> Result<(), Box<dyn Error>> {
     let fixture = fixture()?;
     let running = started(&fixture)?;
-    let before = calls(&fixture);
+    let before = calls(&fixture)?;
     assert_eq!(recheck(&running.engine, wiring(&running, missing)), RecheckOutcome::Missing);
-    assert_eq!(calls(&fixture), before + CALLS_PER_DELIVERY);
-    let records = redeliveries(&fixture);
+    assert_eq!(calls(&fixture)?, before + CALLS_PER_DELIVERY);
+    let records = redeliveries(&fixture)?;
     assert_eq!(records.len(), 1);
     let record = records.first().ok_or("no record")?;
     assert_eq!(parameter(record, "reason").as_deref(), Some("missing"));
@@ -312,12 +308,12 @@ fn a_404_causes_one_delivery_and_one_audit_record_with_the_reason() -> Result<()
 fn no_answer_and_an_odd_status_each_cause_one_delivery_classed_no_answer() -> Result<(), Box<dyn Error>> {
     let fixture = fixture()?;
     let running = started(&fixture)?;
-    let before = calls(&fixture);
+    let before = calls(&fixture)?;
     assert_eq!(recheck(&running.engine, wiring(&running, silent)), RecheckOutcome::NoAnswer);
-    assert_eq!(calls(&fixture), before + CALLS_PER_DELIVERY);
+    assert_eq!(calls(&fixture)?, before + CALLS_PER_DELIVERY);
     assert_eq!(recheck(&running.engine, wiring(&running, odd)), RecheckOutcome::NoAnswer);
-    assert_eq!(calls(&fixture), before + TWO_DELIVERIES);
-    let records = redeliveries(&fixture);
+    assert_eq!(calls(&fixture)?, before + TWO_DELIVERIES);
+    let records = redeliveries(&fixture)?;
     assert!(records.iter().all(|record| parameter(record, "reason").as_deref() == Some("no_answer")));
     assert_eq!(records.len(), TWO);
     assert_eq!(reason_of(RecheckOutcome::NoAnswer), "no_answer");
@@ -331,12 +327,12 @@ fn no_answer_and_an_odd_status_each_cause_one_delivery_classed_no_answer() -> Re
 fn two_ticks_with_caddy_still_missing_give_two_deliveries_never_two_in_one_tick() -> Result<(), Box<dyn Error>> {
     let fixture = fixture()?;
     let running = started(&fixture)?;
-    let before = calls(&fixture);
+    let before = calls(&fixture)?;
     let one = run_rechecks(std::iter::repeat_n((), 1), &running.engine, wiring(&running, missing));
-    assert_eq!((one, calls(&fixture)), (1, before + CALLS_PER_DELIVERY));
+    assert_eq!((one, calls(&fixture)?), (1, before + CALLS_PER_DELIVERY));
     let two = run_rechecks(std::iter::repeat_n((), TWO), &running.engine, wiring(&running, missing));
-    assert_eq!((two, calls(&fixture)), (u64::try_from(TWO)?, before + THREE_DELIVERIES));
-    assert_eq!(redeliveries(&fixture).len(), THREE);
+    assert_eq!((two, calls(&fixture)?), (u64::try_from(TWO)?, before + THREE_DELIVERIES));
+    assert_eq!(redeliveries(&fixture)?.len(), THREE);
     Ok(())
 }
 
@@ -371,7 +367,7 @@ fn wait_until(what: &str, condition: &dyn Fn() -> bool) -> io::Result<()> {
 fn a_recheck_waits_for_the_reload_gate_and_delivers_once_after_it() -> Result<(), Box<dyn Error>> {
     let fixture = fixture()?;
     let running = started(&fixture)?;
-    let before = calls(&fixture);
+    let before = calls(&fixture)?;
     let held = running.engine.gate.lock().unwrap_or_else(PoisonError::into_inner);
     let (task_sender, task_receiver) = channel::<io::Result<String>>();
     let (outcome, waited) = scope(|scope| {
@@ -388,11 +384,11 @@ fn a_recheck_waits_for_the_reload_gate_and_delivers_once_after_it() -> Result<()
         let held_calls = calls(&fixture);
         drop(held);
         let outcome = worker.join();
-        (outcome, waited.map(|()| held_calls))
+        (outcome, waited.and(held_calls))
     });
     assert_eq!(waited?, before);
     assert_eq!(outcome.map_err(|_| "worker panicked")?, RecheckOutcome::Missing);
-    assert_eq!(calls(&fixture), before + CALLS_PER_DELIVERY);
+    assert_eq!(calls(&fixture)?, before + CALLS_PER_DELIVERY);
     Ok(())
 }
 
@@ -401,7 +397,7 @@ fn a_recheck_waits_for_the_reload_gate_and_delivers_once_after_it() -> Result<()
 fn a_raised_stop_starts_no_delivery_and_the_ticks_end_with_the_channel() -> Result<(), Box<dyn Error>> {
     let fixture = fixture()?;
     let running = started(&fixture)?;
-    let before = calls(&fixture);
+    let before = calls(&fixture)?;
     begin_stop(&running.engine);
     assert_eq!(recheck(&running.engine, wiring(&running, missing)), RecheckOutcome::Stopping);
     let (sender, receiver) = channel::<()>();
@@ -409,9 +405,9 @@ fn a_raised_stop_starts_no_delivery_and_the_ticks_end_with_the_channel() -> Resu
     drop(sender);
     let ticks = tick_source(&running.engine, &receiver, queued);
     assert_eq!(run_rechecks(ticks, &running.engine, wiring(&running, missing)), 0);
-    assert_eq!(calls(&fixture), before);
+    assert_eq!(calls(&fixture)?, before);
     assert!(running.engine.stopping.load(Ordering::SeqCst));
-    assert!(redeliveries(&fixture).is_empty());
+    assert!(redeliveries(&fixture)?.is_empty());
     Ok(())
 }
 
@@ -501,7 +497,7 @@ fn a_failed_redelivery_is_audited_as_failed_and_its_text_never_reaches_a_log_or_
     fs::write(format!("{}.fail", fixture.program.display()), "")?;
     let (outcome, text) = captured(|| recheck(&running.engine, wiring(&running, missing)));
     assert_eq!(outcome, RecheckOutcome::Missing);
-    let records = redeliveries(&fixture);
+    let records = redeliveries(&fixture)?;
     let record = records.first().ok_or("no record")?;
     assert_eq!(parameter(record, "result").as_deref(), Some("failed"));
     assert_eq!(record.pointer("/outcome").and_then(serde_json::Value::as_str), Some("failure"));
@@ -518,10 +514,10 @@ fn an_unjudged_admin_directory_counts_as_no_answer_and_redelivers() -> Result<()
     let fixture = fixture()?;
     let running = started(&fixture)?;
     fs::set_permissions(fixture.dir.path().join("admin"), fs::Permissions::from_mode(GROUP_WRITABLE))?;
-    let before = calls(&fixture);
+    let before = calls(&fixture)?;
     assert_eq!(recheck(&running.engine, wiring(&running, present)), RecheckOutcome::NoAnswer);
-    assert_eq!(calls(&fixture), before);
-    assert_eq!(redeliveries(&fixture).len(), 1);
+    assert_eq!(calls(&fixture)?, before);
+    assert_eq!(redeliveries(&fixture)?.len(), 1);
     Ok(())
 }
 
@@ -546,8 +542,8 @@ fn stop_source() -> io::Result<SignalFeed> {
 fn the_service_ends_its_recheck_thread_with_the_stop_and_serves_normally() -> Result<(), Box<dyn Error>> {
     let fixture = fixture()?;
     serve_with_recheck(&fixture.settings_file, (&fixture.program, fake), &stop_source, (present, blocked))?;
-    assert_eq!(calls(&fixture), CALLS_PER_DELIVERY);
-    assert!(redeliveries(&fixture).is_empty());
+    assert_eq!(calls(&fixture)?, CALLS_PER_DELIVERY);
+    assert!(redeliveries(&fixture)?.is_empty());
     Ok(())
 }
 
@@ -572,13 +568,13 @@ fn an_audit_failure_of_the_redelivery_is_reported_and_the_delivery_still_happene
         (Ok(sink), Some(Arc::clone(&probe))),
         service_context(&fixture.settings_file),
     )?;
-    let before = calls(&fixture);
+    let before = calls(&fixture)?;
     failing.store(true, Ordering::SeqCst);
     let (outcome, text) = captured(|| recheck(&engine, (fake, Some(probe.as_ref()), missing)));
     assert_eq!(outcome, RecheckOutcome::Missing);
-    assert_eq!(calls(&fixture), before + CALLS_PER_DELIVERY);
+    assert_eq!(calls(&fixture)?, before + CALLS_PER_DELIVERY);
     assert!(text.contains("cannot audit the redelivery"));
-    assert!(redeliveries(&fixture).is_empty());
+    assert!(redeliveries(&fixture)?.is_empty());
     Ok(())
 }
 
@@ -606,7 +602,9 @@ fn the_service_runs_one_recheck_per_tick_and_ends_the_thread_with_the_stop() -> 
     };
     let served = scope(|scope| {
         let service = scope.spawn(|| serve_with_recheck(&fixture.settings_file, (&fixture.program, fake), &source, (missing, one_tick)));
-        let waited = wait_until("the recheck record before the stop", &|| redeliveries(&fixture).len() == 1);
+        let waited = wait_until("the recheck record before the stop", &|| {
+            redeliveries(&fixture).is_ok_and(|records| records.len() == 1)
+        });
         let sent = sender.send(SIGTERM);
         (service.join(), waited, sent)
     });
@@ -614,8 +612,8 @@ fn the_service_runs_one_recheck_per_tick_and_ends_the_thread_with_the_stop() -> 
     sent?;
     waited?;
     result.map_err(|_| "service panicked")??;
-    assert_eq!(calls(&fixture), CALLS_PER_DELIVERY + CALLS_PER_DELIVERY);
-    assert_eq!(redeliveries(&fixture).len(), 1);
+    assert_eq!(calls(&fixture)?, CALLS_PER_DELIVERY + CALLS_PER_DELIVERY);
+    assert_eq!(redeliveries(&fixture)?.len(), 1);
     assert!(ONE_TICK.get().is_some());
     Ok(())
 }
@@ -635,7 +633,7 @@ fn held(_admin: &AdminDirectory, _id: &str, _deadline: Duration) -> io::Result<u
 fn a_stop_raised_during_the_status_read_starts_no_delivery_and_writes_no_record() -> Result<(), Box<dyn Error>> {
     let fixture = fixture()?;
     let running = started(&fixture)?;
-    let before = calls(&fixture);
+    let before = calls(&fixture)?;
     let outcome = scope(|scope| {
         let worker = scope.spawn(|| recheck(&running.engine, wiring(&running, held)));
         HELD.wait();
@@ -644,8 +642,8 @@ fn a_stop_raised_during_the_status_read_starts_no_delivery_and_writes_no_record(
         worker.join()
     });
     assert_eq!(outcome.map_err(|_| "worker panicked")?, RecheckOutcome::Stopping);
-    assert_eq!(calls(&fixture), before);
-    assert!(redeliveries(&fixture).is_empty());
+    assert_eq!(calls(&fixture)?, before);
+    assert!(redeliveries(&fixture)?.is_empty());
     Ok(())
 }
 
@@ -676,8 +674,134 @@ fn a_caddy_missing_for_many_ticks_warns_only_at_power_of_two_counts_with_the_del
     assert!(lines
         .iter()
         .all(|line| line.contains("result=\"failed\"") || line.contains("result=failed")));
-    assert_eq!(redeliveries(&fixture).len(), FIVE_TICKS);
+    assert_eq!(redeliveries(&fixture)?.len(), FIVE_TICKS);
     let (_, good) = captured(|| recheck_step(0, (RecheckOutcome::Missing, true)));
     assert!(warnings(&good).iter().any(|line| line.contains("redelivered")));
     Ok(())
+}
+
+
+static STATUS_READ: OnceLock<()> = OnceLock::new();
+
+
+fn counting(_admin: &AdminDirectory, _id: &str, _deadline: Duration) -> io::Result<u16> {
+    STATUS_READ.set(()).map_err(|()| io::Error::other("read twice"))?;
+    Ok(STATUS_NOT_FOUND)
+}
+
+
+#[test]
+fn a_raised_stop_makes_no_status_read_at_all() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let running = started(&fixture)?;
+    begin_stop(&running.engine);
+    assert_eq!(recheck(&running.engine, wiring(&running, counting)), RecheckOutcome::Stopping);
+    assert!(STATUS_READ.get().is_none());
+    Ok(())
+}
+
+
+static ENDED: OnceLock<()> = OnceLock::new();
+
+
+fn observed(stop: &Receiver<()>, _interval: Duration) -> bool {
+    let alive = stop.recv().is_ok();
+    if !alive {
+        ENDED.set(()).unwrap_or_else(|()| tracing::debug!("ended twice"));
+    }
+    alive
+}
+
+
+#[test]
+fn the_recheck_thread_ends_when_the_service_stops() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    serve_with_recheck(&fixture.settings_file, (&fixture.program, fake), &stop_source, (present, observed))?;
+    wait_until("the recheck thread ending", &|| ENDED.get().is_some())?;
+    Ok(())
+}
+
+
+const LINKED_NAME: &str = "linked-audit";
+
+
+static LINKS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
+
+
+static LINK_TICK: OnceLock<()> = OnceLock::new();
+
+
+fn link_then_tick(stop: &Receiver<()>, _interval: Duration) -> bool {
+    if LINK_TICK.set(()).is_ok() {
+        if let Some((from, to)) = LINKS.get() {
+            if let Err(failure) = fs::hard_link(from, to) {
+                tracing::debug!(%failure, "cannot link the audit file");
+            }
+        }
+        true
+    } else {
+        stop.recv().is_ok()
+    }
+}
+
+
+fn assert_refused_as_failed(fixture: &Fixture, caddy_before: &[u8], calls_before: usize) -> Result<(), Box<dyn Error>> {
+    let records = redeliveries(fixture)?;
+    let record = records.first().ok_or("no record")?;
+    assert_eq!(parameter(record, "result").as_deref(), Some("failed"));
+    assert_eq!(fs::read(fixture.dir.path().join("out").join("caddy.json"))?, caddy_before);
+    assert_eq!(calls(fixture)?, calls_before);
+    Ok(())
+}
+
+
+#[test]
+fn a_recheck_with_the_audit_sink_hard_linked_into_the_out_dir_is_refused_and_caddy_json_stays() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let running = started(&fixture)?;
+    let caddy_before = fs::read(fixture.dir.path().join("out").join("caddy.json"))?;
+    let calls_before = calls(&fixture)?;
+    fs::hard_link(
+        fixture.dir.path().join("audit").join("audit.log"),
+        fixture.dir.path().join("out").join(LINKED_NAME),
+    )?;
+    assert_eq!(recheck(&running.engine, wiring(&running, missing)), RecheckOutcome::Missing);
+    assert_refused_as_failed(&fixture, &caddy_before, calls_before)
+}
+
+
+#[test]
+fn the_service_recheck_refuses_a_delivery_when_the_audit_sink_is_hard_linked_into_the_out_dir() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    LINKS
+        .set((
+            fixture.dir.path().join("audit").join("audit.log"),
+            fixture.dir.path().join("out").join(LINKED_NAME),
+        ))
+        .map_err(|_| "links set twice")?;
+    let (sender, receiver) = channel::<c_int>();
+    let queue = Mutex::new(Some(receiver));
+    let source = move || -> io::Result<SignalFeed> {
+        let taken = queue.lock().unwrap_or_else(PoisonError::into_inner).take();
+        taken.ok_or_else(|| io::Error::other("source called twice")).map(|events| SignalFeed {
+            events,
+            stopping: Arc::new(AtomicBool::new(false)),
+            on_stop: Arc::new(OnceLock::new()),
+        })
+    };
+    let served = scope(|scope| {
+        let service = scope.spawn(|| serve_with_recheck(&fixture.settings_file, (&fixture.program, fake), &source, (missing, link_then_tick)));
+        let waited = wait_until("the refused recheck record", &|| {
+            redeliveries(&fixture).is_ok_and(|records| records.len() == 1)
+        });
+        let sent = sender.send(SIGTERM);
+        (service.join(), waited, sent)
+    });
+    let (result, waited, sent) = served;
+    sent?;
+    waited?;
+    result.map_err(|_| "service panicked")??;
+    let first_delivery = fs::read(fixture.dir.path().join("out").join("caddy.json"))?;
+    assert!(!first_delivery.is_empty());
+    assert_refused_as_failed(&fixture, &first_delivery, CALLS_PER_DELIVERY)
 }
