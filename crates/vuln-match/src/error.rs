@@ -128,6 +128,32 @@ pub enum StoreError {
 }
 
 
+/// Every text is fixed: the server's message, a row, the statement, the URL and the password never reach an error.
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum SourceError {
+    #[error("the tenant is not valid")]
+    Tenant,
+    #[error("the inventory age is outside {min} to {max} seconds or the clock is out of range")]
+    Window { min: i64, max: i64 },
+    #[error("reader_profile_changed: {0} setting(s) outside the allowed list")]
+    ProfileChanged(usize),
+    #[error("the read passed its limit")]
+    ReadLimit,
+    #[error("summary_scan_limit: the summary scan passed its limit")]
+    SummaryScanLimit,
+    #[error("the reply is longer than its limit")]
+    BodyTooLarge,
+    #[error("the reply is malformed")]
+    Malformed,
+    #[error("the event store is unavailable")]
+    Unavailable,
+    #[error("the event store refused the read")]
+    Refused,
+    #[error("the reader settings could not be used")]
+    Setup,
+}
+
+
 /// No variant carries a stored text.
 #[derive(Debug, Error)]
 pub enum IndicatorError {
