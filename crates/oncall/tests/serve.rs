@@ -10,7 +10,7 @@ mod types;
 use alerts::id::alert_id;
 use core_audit::error::AuditError;
 use core_audit::log::open_file_log;
-use core_config::heartbeat::HeartbeatState;
+use core_config::heartbeat::{round_start, HeartbeatState, RoundRecord, StoreName, Verdict, VerdictState};
 use core_config::reload::{current_config, reload, ReloadOutcome};
 use core_pg::connect::connect;
 use core_pg::error::PgError;
@@ -18,13 +18,13 @@ use core_pg::scope::tenant_scope;
 use core_pg::settings::{load_settings as load_pg_settings, PgSettings};
 use oncall::alert_source::{Round, TenantCounts};
 use oncall::error::{SourceError, StoreError};
+use oncall::serve::{alerts_executor, watched_execute, Heartbeat, ServiceSettings};
 use oncall::serve::{
     audit_purge, boxed_reload_audit, finish_code, interrupt_wait, is_deadline, load_service, note_deadline, open_service_settings, open_session,
     pause, poll_round, purge_entry, purge_rows, refresh, remove_heartbeat, report, round_summary, service_state, start, start_only_changed,
     start_with, store_deadline, touch_heartbeat, validate_service, wait_for_signals, watched_rows, Finish, PurgeDeadlines, FAILURE_EXIT_CODE,
     ROUND_CAP_EXIT_CODE,
 };
-use oncall::serve::{Heartbeat, ServiceSettings};
 use oncall::types::{InterruptWait, PurgedCounts};
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, int8_cell, Fake, Mode, Reply, INT8_OID, TEXT_OID};
@@ -39,7 +39,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use tempfile::tempdir;
 use types::TestResult;
@@ -64,6 +64,7 @@ fn no_heartbeat() -> Heartbeat {
     Heartbeat {
         path: None,
         state: Cell::new(HeartbeatState::default()),
+        verdict: Cell::new(VerdictState::default()),
     }
 }
 
@@ -587,12 +588,16 @@ fn only_a_deadline_marks_the_session_as_stuck() -> TestResult {
 #[tokio::test]
 async fn a_row_future_is_passed_through_and_a_deadline_is_noted() -> TestResult {
     let stuck = AtomicBool::new(false);
-    let rows = watched_rows(Box::pin(ready(Ok(vec![vec!["x".to_owned()]]))), &stuck).await?;
+    let rows = watched_rows(Box::pin(ready(Ok(vec![vec!["x".to_owned()]]))), &stuck, &Mutex::new(round_start())).await?;
     assert_eq!(rows.len(), 1);
     assert!(!stuck.load(Ordering::Relaxed));
-    assert!(watched_rows(Box::pin(ready(Err(PgError::ClientDeadline { seconds: 1 }))), &stuck)
-        .await
-        .is_err());
+    assert!(watched_rows(
+        Box::pin(ready(Err(PgError::ClientDeadline { seconds: 1 }))),
+        &stuck,
+        &Mutex::new(round_start())
+    )
+    .await
+    .is_err());
     assert!(stuck.load(Ordering::Relaxed));
     Ok(())
 }
@@ -951,6 +956,7 @@ fn beating(path: &Path) -> Heartbeat {
     Heartbeat {
         path: Some(path.to_path_buf()),
         state: Cell::new(HeartbeatState::default()),
+        verdict: Cell::new(VerdictState::default()),
     }
 }
 
@@ -1096,6 +1102,7 @@ fn the_touch_state_is_carried_and_counted_and_an_absent_path_is_a_no_op() -> Tes
     let recovering = Heartbeat {
         path: Some(beat.clone()),
         state: Cell::new(heartbeat.state.get()),
+        verdict: Cell::new(VerdictState::default()),
     };
     touch_heartbeat(&recovering);
     assert_eq!(
@@ -1162,3 +1169,145 @@ fn a_reload_changing_the_heartbeat_file_is_refused_and_audited() -> TestResult {
     assert!(fs::read_to_string(dir.path().join("audit.log"))?.contains("denied"));
     Ok(())
 }
+
+
+async fn one_polled_round(handler: Handler, heartbeat: &Heartbeat) -> TestResult {
+    let (_fake, pg, client, dir) = connected(handler).await?;
+    drop(client);
+    let settings_file = dir.path().join("oncall.yaml");
+    let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
+    let engine = open_service_settings(&settings_file, load_service(&settings_file)?, boxed_reload_audit(&log))?;
+    let mut session = session_of(&pg).await?;
+    poll_round(
+        &mut session,
+        &pg,
+        &engine,
+        "holder-a",
+        deadlines(GENEROUS, GENEROUS),
+        &|_counts| (),
+        heartbeat,
+    )
+    .await;
+    Ok(())
+}
+
+
+fn refusing_when(down: &Arc<AtomicBool>, up: Handler) -> Handler {
+    let flag = Arc::clone(down);
+    Arc::new(move |sql| if flag.load(Ordering::SeqCst) { Reply::Error("57P01") } else { up(sql) })
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_where_every_statement_is_refused_pauses_the_heartbeat_until_one_is_answered() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    age(&beat)?;
+    let heartbeat = beating(&beat);
+    let down = Arc::new(AtomicBool::new(true));
+    one_polled_round(refusing_when(&down, serving(true)), &heartbeat).await?;
+    assert!(!fresh(&beat), "a round that reached nothing touched the heartbeat");
+    assert_eq!(heartbeat.verdict.get().verdict, Verdict::Unreached { store: StoreName::Pg });
+    assert_eq!(heartbeat.verdict.get().changes, 1);
+    down.store(false, Ordering::SeqCst);
+    one_polled_round(refusing_when(&down, serving(true)), &heartbeat).await?;
+    assert!(fresh(&beat), "a reached round did not resume the heartbeat");
+    assert_eq!(
+        heartbeat.verdict.get(),
+        VerdictState {
+            verdict: Verdict::Reached,
+            changes: TWO_CHANGES
+        }
+    );
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_lease_statement_alone_is_unreached_because_the_lease_executor_is_recorded() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    age(&beat)?;
+    let heartbeat = beating(&beat);
+    let inner = serving(true);
+    let handler: Handler = Arc::new(move |sql| {
+        if sql.starts_with("INSERT INTO oncall_poller_lease") {
+            Reply::Error("42501")
+        } else {
+            inner(sql)
+        }
+    });
+    one_polled_round(handler, &heartbeat).await?;
+    assert!(!fresh(&beat));
+    assert_eq!(heartbeat.verdict.get().verdict, Verdict::Unreached { store: StoreName::Pg });
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passive_poller_whose_lease_answers_false_is_reached() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    age(&beat)?;
+    let heartbeat = beating(&beat);
+    one_polled_round(serving(false), &heartbeat).await?;
+    assert!(fresh(&beat));
+    assert_eq!(heartbeat.verdict.get(), VerdictState::default());
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hostile_alert_row_never_pauses_the_heartbeat() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    age(&beat)?;
+    let heartbeat = beating(&beat);
+    let inner = serving(true);
+    let handler: Handler = Arc::new(move |sql| {
+        if sql.starts_with("SELECT a.id") {
+            Reply::Rows(vec![vec!["\u{1b}[31mnot an alert".to_owned()]])
+        } else {
+            inner(sql)
+        }
+    });
+    one_polled_round(handler, &heartbeat).await?;
+    assert!(fresh(&beat));
+    assert_eq!(heartbeat.verdict.get(), VerdictState::default());
+    Ok(())
+}
+
+
+fn noted(record: &Mutex<RoundRecord>) -> (bool, bool) {
+    let held = record.lock().unwrap_or_else(PoisonError::into_inner);
+    held.stores
+        .iter()
+        .find(|slot| slot.store == StoreName::Pg)
+        .map_or((false, false), |slot| (slot.called, slot.ok))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn both_executors_note_every_statement_result_and_a_purge_counts_too() -> TestResult {
+    let (_fake, _pg, client, _dir) = connected(serving(true)).await?;
+    let stuck = AtomicBool::new(false);
+    let first = Mutex::new(round_start());
+    let alerts = alerts_executor(&client, GENEROUS, deadlines(GENEROUS, GENEROUS), &stuck, &first);
+    let answered = alerts(scope()?, "SELECT 1", Vec::new()).await.is_ok();
+    assert_eq!(noted(&first), (true, answered));
+    let second = Mutex::new(round_start());
+    let statement = oncall::alert::Statement {
+        sql: "SELECT 1",
+        params: Vec::new(),
+    };
+    let executed = watched_execute(&client, GENEROUS, scope()?, statement, &stuck, &second).await.is_ok();
+    assert_eq!(noted(&second), (true, executed));
+    let third = Mutex::new(round_start());
+    let purging_exec = alerts_executor(&client, GENEROUS, deadlines(GENEROUS, GENEROUS), &stuck, &third);
+    let purged = purging_exec(scope()?, oncall::alert_source::PURGE_SQL, purge_params()).await.is_ok();
+    assert_eq!(noted(&third), (true, purged));
+    Ok(())
+}
+
+
+const TWO_CHANGES: u64 = 2;
