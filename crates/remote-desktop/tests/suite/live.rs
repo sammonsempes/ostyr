@@ -1,18 +1,23 @@
 use crate::common::gate::{client, frame_of, wait_until, DEVICE_IP, HANG_GUARD_SECONDS, VIEWER_IP};
 use crate::common::types::TestResult;
-use crate::common::{host_ip, key_entry, relay_keys_text, replace_file, signing_key, KEY_ID, OTHER_SEED, PEER, RELAY_SEED, TENANT};
+use crate::common::{
+    bind_held, held_listener, host_ip, key_entry, relay_keys_text, replace_file, signing_key, KEY_ID, OTHER_SEED, PEER, RELAY_SEED, TENANT,
+};
 use core_config::reload::{current_config, reload, ReloadOutcome};
-use remote_desktop::app::{apply_keys, apply_settings, live_gate, open_runtime, run_runtime, stage_listener, LiveContext, Paths, Runtime};
+use remote_desktop::app::{
+    apply_keys, apply_settings, bind_nonblocking, live_gate, open_runtime, run_runtime, stage_listener, LiveContext, Paths, Runtime,
+};
 use remote_desktop::frame::{decode_request_relay, read_frame_async};
 use remote_desktop::gate::{accept_or_switch, audit_purge, handle_connection, refuse_half, settings_state, switch_listener, unix_now};
 use remote_desktop::gate_model::{GateSettings, Limits, ListenSwitch, PendingHalf};
 use remote_desktop::model::{ConnType, RelayClaims, RequestRelay, Role, NONCE_LENGTH, SESSION_ID_LENGTH};
 use remote_desktop::sign::memory_signer;
 use remote_desktop::token::issue_token;
+use remote_desktop::types::BindFn;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -73,7 +78,7 @@ fn keys_path(dir: &TempDir) -> PathBuf {
 }
 
 
-async fn start_listening(listen: &str) -> Result<Live, Box<dyn std::error::Error>> {
+async fn start_listening(listen: &str, bind: BindFn) -> Result<Live, Box<dyn std::error::Error>> {
     let hbbr = TcpListener::bind((host_ip()?, 0)).await?;
     let dir = tempfile::tempdir()?;
     let now = unix_now();
@@ -92,13 +97,13 @@ async fn start_listening(listen: &str) -> Result<Live, Box<dyn std::error::Error
         audit: dir.path().join("audit.log"),
     };
     fs::write(&paths.settings, settings)?;
-    let (runtime, _settings) = open_runtime(&paths, Limits::default())?;
+    let (runtime, _settings) = open_runtime(&paths, Limits::default(), bind)?;
     Ok(Live { dir, paths, runtime, hbbr })
 }
 
 
 async fn start() -> Result<Live, Box<dyn std::error::Error>> {
-    start_listening(UNUSED_PORT_TEXT).await
+    start_listening(UNUSED_PORT_TEXT, bind_nonblocking).await
 }
 
 
@@ -425,9 +430,24 @@ async fn the_relay_key_content_or_path_changing_is_refused_and_the_old_key_kept(
 }
 
 
-async fn free_address() -> Result<SocketAddr, Box<dyn std::error::Error>> {
-    let probe = TcpListener::bind((host_ip()?, 0)).await?;
-    Ok(probe.local_addr()?)
+static RELOAD_HELD: LazyLock<std::io::Result<std::net::TcpListener>> = LazyLock::new(held_listener);
+
+
+static STAGING_HELD: LazyLock<std::io::Result<std::net::TcpListener>> = LazyLock::new(held_listener);
+
+
+fn bind_reload_held(configured: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    bind_held(&RELOAD_HELD, configured)
+}
+
+
+fn bind_staging_held(configured: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    bind_held(&STAGING_HELD, configured)
+}
+
+
+fn held_address(held: &std::io::Result<std::net::TcpListener>) -> Result<SocketAddr, Box<dyn std::error::Error>> {
+    Ok(held.as_ref().map_err(|error| error.to_string())?.local_addr()?)
 }
 
 
@@ -440,14 +460,14 @@ fn stop_of(stopped: oneshot::Receiver<()>) -> remote_desktop::types::ShutdownSig
 
 #[tokio::test]
 async fn a_changed_listen_is_bound_before_the_old_socket_is_dropped_and_a_busy_one_is_refused() -> TestResult {
-    let first = free_address().await?;
-    let live = start_listening(&first.to_string()).await?;
+    let listener = TcpListener::bind((host_ip()?, 0)).await?;
+    let first = listener.local_addr()?;
+    let live = start_listening(&first.to_string(), bind_reload_held).await?;
     let hbbr = hbbr_text(&live)?;
     let keys = keys_path(&live.dir);
     let settings_engine = Arc::clone(&live.runtime.settings_engine);
     let context = Arc::clone(&live.runtime.context);
     let gate = Arc::clone(&live.runtime.gate);
-    let listener = TcpListener::bind(first).await?;
     let (stop, stopped) = oneshot::channel::<()>();
     let serving = tokio::spawn(run_runtime(live.runtime, listener, stop_of(stopped)));
     let held = TcpListener::bind("127.0.0.1:0").await?;
@@ -463,7 +483,7 @@ async fn a_changed_listen_is_bound_before_the_old_socket_is_dropped_and_a_busy_o
     assert!(matches!(reload(&settings_engine), ReloadOutcome::Refused { .. }));
     assert_eq!(current_config(&settings_engine).listen, first);
     assert!(TcpStream::connect(first).await.is_ok());
-    let second = free_address().await?;
+    let second = held_address(&RELOAD_HELD)?;
     replace_file(&live.paths.settings, &text(&second.to_string()))?;
     reload(&settings_engine);
     wait_until(|| context.switch.staged.lock().unwrap_or_else(PoisonError::into_inner).is_none()).await;
@@ -487,12 +507,10 @@ async fn a_changed_listen_is_bound_before_the_old_socket_is_dropped_and_a_busy_o
 
 #[tokio::test]
 async fn a_wildcard_listen_is_not_replaced_by_a_specific_address_on_the_same_port() -> TestResult {
-    let probe = TcpListener::bind("0.0.0.0:0").await?;
-    let port = probe.local_addr()?.port();
-    drop(probe);
+    let listener = TcpListener::bind("0.0.0.0:0").await?;
+    let port = listener.local_addr()?.port();
     let wildcard = format!("0.0.0.0:{port}");
-    let live = start_listening(&wildcard).await?;
-    let listener = TcpListener::bind(&wildcard).await?;
+    let live = start_listening(&wildcard, bind_nonblocking).await?;
     let specific = format!("127.0.0.1:{port}");
     rewrite_settings(&live, &specific, &hbbr_text(&live)?, TENANT, &keys_path(&live.dir), "")?;
     assert!(matches!(reload(&live.runtime.settings_engine), ReloadOutcome::Refused { .. }));
@@ -503,7 +521,7 @@ async fn a_wildcard_listen_is_not_replaced_by_a_specific_address_on_the_same_por
 }
 
 
-fn standalone(live: &Live, gate: remote_desktop::types::GateCell) -> LiveContext {
+fn standalone(live: &Live, gate: remote_desktop::types::GateCell, bind: BindFn) -> LiveContext {
     LiveContext {
         gate,
         paths: Arc::clone(&live.runtime.context.paths),
@@ -511,6 +529,7 @@ fn standalone(live: &Live, gate: remote_desktop::types::GateCell) -> LiveContext
         keys_watch: Mutex::new(None),
         switch: Arc::new(ListenSwitch::default()),
         applied: Mutex::new((*current_config(&live.runtime.settings_engine)).clone()),
+        bind,
     }
 }
 
@@ -532,7 +551,7 @@ async fn hooks_that_run_before_the_gate_exists_only_log() -> TestResult {
     assert!(live_gate(&empty).is_none());
     assert!(live_gate(&live.runtime.context.gate).is_some());
     apply_keys(&empty, &current_config(&live.runtime.context.keys_engine));
-    let context = standalone(&live, empty);
+    let context = standalone(&live, empty, bind_nonblocking);
     let mut changed = current_settings_of(&live);
     changed.tenant = OTHER_TENANT.to_owned();
     apply_settings(&context, &changed);
@@ -545,7 +564,7 @@ async fn hooks_that_run_before_the_gate_exists_only_log() -> TestResult {
 #[tokio::test]
 async fn key_files_that_cannot_be_watched_are_logged_and_the_old_keys_stay() -> TestResult {
     let live = start().await?;
-    let context = standalone(&live, Arc::clone(&live.runtime.context.gate));
+    let context = standalone(&live, Arc::clone(&live.runtime.context.gate), bind_nonblocking);
     let mut moved = current_settings_of(&live);
     moved.keys_file = live.dir.path().join("absent-directory").join("keys.yaml");
     apply_settings(&context, &moved);
@@ -558,11 +577,13 @@ async fn key_files_that_cannot_be_watched_are_logged_and_the_old_keys_stay() -> 
 #[tokio::test]
 async fn a_listen_change_signals_the_accept_loop_and_other_changes_do_not() -> TestResult {
     let live = start().await?;
-    let context = standalone(&live, Arc::clone(&live.runtime.context.gate));
+    let context = standalone(&live, Arc::clone(&live.runtime.context.gate), bind_nonblocking);
     let mut changed = current_settings_of(&live);
-    changed.upstream = free_address().await?;
+    let upstream_holder = TcpListener::bind((host_ip()?, 0)).await?;
+    let listen_holder = TcpListener::bind((host_ip()?, 0)).await?;
+    changed.upstream = upstream_holder.local_addr()?;
     apply_settings(&context, &changed);
-    changed.listen = free_address().await?;
+    changed.listen = listen_holder.local_addr()?;
     apply_settings(&context, &changed);
     guarded(context.switch.notify.notified()).await?;
     assert!(
@@ -577,12 +598,12 @@ async fn a_listen_change_signals_the_accept_loop_and_other_changes_do_not() -> T
 #[tokio::test]
 async fn staging_binds_a_changed_listen_replaces_a_stale_one_and_refuses_a_busy_one() -> TestResult {
     let live = start().await?;
-    let context = standalone(&live, Arc::clone(&live.runtime.context.gate));
+    let context = standalone(&live, Arc::clone(&live.runtime.context.gate), bind_staging_held);
     let unchanged = current_settings_of(&live);
     stage_listener(&context, &unchanged).map_err(|error| error.to_string())?;
     assert!(context.switch.staged.lock().unwrap_or_else(PoisonError::into_inner).is_none());
     let mut changed = unchanged;
-    changed.listen = free_address().await?;
+    changed.listen = held_address(&STAGING_HELD)?;
     stage_listener(&context, &changed).map_err(|error| error.to_string())?;
     stage_listener(&context, &changed).map_err(|error| error.to_string())?;
     let staged_address = context

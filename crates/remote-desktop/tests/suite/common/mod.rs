@@ -226,3 +226,23 @@ pub fn host_ip() -> Result<std::net::IpAddr, io::Error> {
 pub fn host_socket(port: u16) -> Result<String, io::Error> {
     Ok(format!("{}:{port}", host_ip()?))
 }
+
+
+/// A binder over a listener the test holds: the held address is cloned, any other address is bound exactly.
+#[cfg(unix)]
+pub fn bind_held(held: &io::Result<std::net::TcpListener>, address: std::net::SocketAddr) -> io::Result<std::net::TcpListener> {
+    let listener = held.as_ref().map_err(|error| io::Error::from(error.kind()))?;
+    if listener.local_addr()? == address {
+        listener.try_clone()
+    } else {
+        remote_desktop::app::bind_nonblocking(address)
+    }
+}
+
+
+#[cfg(unix)]
+pub fn held_listener() -> io::Result<std::net::TcpListener> {
+    let listener = std::net::TcpListener::bind((host_ip()?, 0))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}

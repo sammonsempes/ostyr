@@ -1,10 +1,10 @@
 use crate::common::gate::{frame_of, HANG_GUARD_SECONDS};
 use crate::common::types::TestResult;
-use crate::common::{claims, host_ip, host_socket, relay_keys_text, signing_key, PEER, RELAY_SEED, TENANT};
+use crate::common::{bind_held, claims, held_listener, host_ip, host_socket, relay_keys_text, signing_key, PEER, RELAY_SEED, TENANT};
 use remote_desktop::app::{
-    check_allowlist, exit_code, invalid_settings, is_local_address, lock_audit, open_locked_log, open_runtime, parse_args, read_relay_key,
-    read_settings, refuse_root, reload_context, run_from_args, run_from_args_with, run_runtime, shared_audit, stop_signals, validate_settings,
-    GateSettings, Paths,
+    bind_nonblocking, check_allowlist, exit_code, invalid_settings, is_local_address, lock_audit, open_locked_log, open_runtime, parse_args,
+    read_relay_key, read_settings, refuse_root, reload_context, run_from_args, run_from_args_with, run_runtime, shared_audit, stop_signals,
+    validate_settings, GateSettings, Paths,
 };
 use remote_desktop::error::AppError;
 use remote_desktop::frame::{decode_request_relay, read_frame_async};
@@ -18,6 +18,7 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Command, ExitCode};
+use std::sync::LazyLock;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -261,32 +262,32 @@ fn the_audit_log_has_one_writer_and_shared_audit_appends_declared_keys() -> Test
 fn open_runtime_refuses_each_bad_input() -> TestResult {
     let invalid = env_with(&settings_text(&host_socket(UPSTREAM_PORT)?, "-x", ""))?;
     assert!(matches!(
-        first_error(open_runtime(&invalid.paths, Limits::default()).map(|_| ())),
+        first_error(open_runtime(&invalid.paths, Limits::default(), bind_nonblocking).map(|_| ())),
         Ok(AppError::Invalid(_))
     ));
     let no_key = env()?;
     fs::remove_file(no_key.dir.path().join("relay.pub"))?;
     assert!(matches!(
-        first_error(open_runtime(&no_key.paths, Limits::default()).map(|_| ())),
+        first_error(open_runtime(&no_key.paths, Limits::default(), bind_nonblocking).map(|_| ())),
         Ok(AppError::Config(_))
     ));
     let bad_keys = env()?;
     fs::write(bad_keys.dir.path().join("keys.yaml"), "keys: nope\n")?;
     assert!(matches!(
-        first_error(open_runtime(&bad_keys.paths, Limits::default()).map(|_| ())),
+        first_error(open_runtime(&bad_keys.paths, Limits::default(), bind_nonblocking).map(|_| ())),
         Ok(AppError::Config(_))
     ));
     let good = env()?;
-    let (_runtime, settings) = open_runtime(&good.paths, Limits::default())?;
+    let (_runtime, settings) = open_runtime(&good.paths, Limits::default(), bind_nonblocking)?;
     assert_eq!(settings.tenant, TENANT);
     assert!(matches!(
-        first_error(open_runtime(&good.paths, Limits::default()).map(|_| ())),
+        first_error(open_runtime(&good.paths, Limits::default(), bind_nonblocking).map(|_| ())),
         Ok(AppError::AuditLocked(_))
     ));
     let no_settings = env()?;
     fs::remove_file(&no_settings.paths.settings)?;
     assert!(matches!(
-        first_error(open_runtime(&no_settings.paths, Limits::default()).map(|_| ())),
+        first_error(open_runtime(&no_settings.paths, Limits::default(), bind_nonblocking).map(|_| ())),
         Ok(AppError::Config(_))
     ));
     Ok(())
@@ -297,7 +298,7 @@ fn open_runtime_refuses_each_bad_input() -> TestResult {
 async fn a_viewer_and_a_device_over_real_sockets_reach_a_fake_hbbr_through_the_gate() -> TestResult {
     let hbbr = TcpListener::bind((host_ip()?, 0)).await?;
     let good = env_with(&settings_text(&hbbr.local_addr()?.to_string(), TENANT, ""))?;
-    let (runtime, _settings) = open_runtime(&good.paths, Limits::default())?;
+    let (runtime, _settings) = open_runtime(&good.paths, Limits::default(), bind_nonblocking)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let gate_address = listener.local_addr()?;
     let (stop, stopped) = oneshot::channel::<()>();
@@ -327,10 +328,11 @@ async fn a_viewer_and_a_device_over_real_sockets_reach_a_fake_hbbr_through_the_g
 }
 
 
-pub fn bind_any_port(_configured: SocketAddr) -> std::io::Result<std::net::TcpListener> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    listener.set_nonblocking(true)?;
-    Ok(listener)
+static RUNNING_HELD: LazyLock<std::io::Result<std::net::TcpListener>> = LazyLock::new(held_listener);
+
+
+pub fn bind_running_held(configured: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    bind_held(&RUNNING_HELD, configured)
 }
 
 
@@ -349,7 +351,8 @@ async fn run_from_args_refuses_root_usage_and_a_busy_port_then_runs_until_stoppe
         timeout(Duration::from_secs(HANG_GUARD_SECONDS), run_from_args(&args, USER, pending())).await?,
         Err(AppError::Io(_))
     ));
-    let running = env_with(&settings_text(&host_socket(UPSTREAM_PORT)?, TENANT, ""))?;
+    let held_address = RUNNING_HELD.as_ref().map_err(|error| error.to_string())?.local_addr()?;
+    let running = env_with(&settings_text(&host_socket(UPSTREAM_PORT)?, TENANT, "").replace("127.0.0.1:21117", &held_address.to_string()))?;
     let run_args = [running.paths.settings.display().to_string(), running.paths.audit.display().to_string()];
     let (stop, stopped) = oneshot::channel::<()>();
     let serving = tokio::spawn(async move {
@@ -359,7 +362,7 @@ async fn run_from_args_refuses_root_usage_and_a_busy_port_then_runs_until_stoppe
             Box::pin(async move {
                 drop(stopped.await);
             }),
-            bind_any_port,
+            bind_running_held,
         )
         .await
     });
@@ -385,5 +388,20 @@ async fn stop_signals_complete_on_term_and_on_int() -> TestResult {
 fn the_binary_refuses_a_missing_argument_list() -> TestResult {
     let output = Command::new(env!("CARGO_BIN_EXE_ostyr-rd-gate")).output()?;
     assert!(!output.status.success());
+    Ok(())
+}
+
+
+#[test]
+fn bind_nonblocking_binds_exactly_the_address_and_refuses_a_held_one() -> TestResult {
+    let address = SocketAddr::new(host_ip()?, 0);
+    let listener = bind_nonblocking(address)?;
+    assert_eq!(listener.local_addr()?.ip(), address.ip());
+    assert_ne!(listener.local_addr()?.port(), 0);
+    let held = listener.local_addr()?;
+    assert_eq!(
+        bind_nonblocking(held).err().map(|error| error.kind()),
+        Some(std::io::ErrorKind::AddrInUse)
+    );
     Ok(())
 }
