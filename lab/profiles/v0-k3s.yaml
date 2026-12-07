@@ -1,0 +1,11 @@
+egress: proxy
+vms:
+  - name: server
+    base_image: ubuntu-docker.qcow2
+    vcpu: 2
+    ssh_user: ubuntu
+    disk_gb: 40
+  - name: k3s
+    base_image: k3s-node.qcow2
+    vcpu: 2
+    ssh_user: ubuntu
