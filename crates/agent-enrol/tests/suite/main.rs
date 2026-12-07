@@ -8,6 +8,8 @@ mod code;
 mod csr;
 mod error;
 mod issuer;
+#[cfg(unix)]
+mod lock;
 mod serve;
 mod service_settings;
 mod settings;

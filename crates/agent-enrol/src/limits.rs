@@ -105,3 +105,11 @@ pub const MAX_KEY_BYTES: u64 = 16_384;
 
 /// The enrolment request body, read before any parse (core-api's own cap is the same).
 pub const MAX_BODY_BYTES: usize = 16_384;
+
+
+/// Times the audit log lock is tried before `issue-code` gives up.
+pub const LOCK_ATTEMPTS: u32 = 20;
+
+
+/// Pause between two tries of the audit log lock, in milliseconds.
+pub const LOCK_PAUSE_MILLIS: u64 = 250;

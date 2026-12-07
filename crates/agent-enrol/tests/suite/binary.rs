@@ -11,14 +11,14 @@ use std::time::Duration;
 use tokio::runtime::Runtime;
 
 
-const PROGRAM: &str = env!("CARGO_BIN_EXE_ostyr-agent-enrol");
+pub const PROGRAM: &str = env!("CARGO_BIN_EXE_ostyr-agent-enrol");
 
 
 const HANG_GUARD: Duration = Duration::from_secs(600);
 
 
-struct Guarded {
-    child: Child,
+pub struct Guarded {
+    pub child: Child,
     disarm: Sender<()>,
     _guard: JoinHandle<()>,
 }
@@ -39,7 +39,7 @@ impl Drop for Guarded {
 }
 
 
-fn guarded_start(arguments: &[&str]) -> Result<Guarded, Box<dyn Error>> {
+pub fn guarded_start(arguments: &[&str]) -> Result<Guarded, Box<dyn Error>> {
     let child = Command::new(PROGRAM)
         .args(arguments)
         .stdin(Stdio::null())
