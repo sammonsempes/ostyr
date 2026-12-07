@@ -8,13 +8,14 @@ mod types;
 use fake::{install_script, is_gone, scratch};
 use net_topology::model::RunFailure;
 use net_topology::runner::{
-    read_output, reap_killed, run_command, run_command_with_env, run_command_with_input, run_lldpcli, sigchld_ignored, wait_exit, wait_polls,
-    MAX_DEADLINE_SECONDS, MAX_STATUS_BYTES, WAIT_POLL_MILLIS,
+    read_output, read_output_with, reap_killed, run_command, run_command_with_env, run_command_with_input, run_lldpcli, sigchld_ignored, wait_exit,
+    wait_polls, MAX_DEADLINE_SECONDS, MAX_STATUS_BYTES, WAIT_POLL_MILLIS,
 };
 use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use types::TestResult;
 
@@ -286,6 +287,27 @@ fn an_expired_deadline_stops_the_read_even_with_data_in_the_pipe() -> TestResult
     open_writer.write_all(b"fine")?;
     drop(open_writer);
     assert_eq!(read_output(&mut open_reader, HUGE_CAP, Instant::now() + PATIENT), Ok(b"fine".to_vec()));
+    Ok(())
+}
+
+
+static FIXED_INSTANT: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+
+fn fixed_clock() -> Instant {
+    *FIXED_INSTANT
+}
+
+
+#[test]
+fn a_clock_at_exactly_the_deadline_times_out_with_data_in_the_pipe() -> TestResult {
+    let (mut reader, mut writer) = std::io::pipe()?;
+    writer.write_all(b"data that is already there")?;
+    drop(writer);
+    assert_eq!(
+        read_output_with(&mut reader, HUGE_CAP, *FIXED_INSTANT, fixed_clock),
+        Err(RunFailure::TimedOut)
+    );
     Ok(())
 }
 
