@@ -522,6 +522,38 @@ fn lab_cold_fixture_matches_the_renderer() -> Result<(), SchemaError> {
 }
 
 
+const E2E_FIXTURE: &str = include_str!("../../../lab/tests/fixtures/e2e-events.sql");
+
+
+const E2E_DAYS: u32 = 30;
+
+
+const E2E_DATABASE_PREFIX: &str = "ostyr.";
+
+
+fn e2e_ttl() -> TtlSettings {
+    TtlSettings {
+        default_days: E2E_DAYS,
+        ..plain_ttl()
+    }
+}
+
+
+#[test]
+fn e2e_fixture_matches_the_renderer() -> Result<(), SchemaError> {
+    let sql = render_create_table("events", &default_columns(), &e2e_ttl())?;
+    let qualified = sql.replacen(
+        "CREATE TABLE `events`",
+        &format!("CREATE TABLE IF NOT EXISTS {E2E_DATABASE_PREFIX}`events`"),
+        1,
+    );
+    let prefixed = qualified.replacen(&format!("toIntervalDay({E2E_DAYS})\n"), &format!("toIntervalDay({E2E_DAYS}) DELETE\n"), 1);
+    assert_eq!(E2E_FIXTURE, prefixed);
+    assert!(prefixed.contains("`agent.id`") && prefixed.contains("`ostyr.package.skipped.multi_line`"));
+    Ok(())
+}
+
+
 fn field_adds() -> String {
     AGENT_FIELDS
         .iter()
