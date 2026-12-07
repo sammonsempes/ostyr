@@ -87,7 +87,8 @@ pub async fn run(arguments: &[String], signals: SignalsFn) -> Result<(), Box<dyn
 
 /// Serves the page on `listen_address` of the server file (start only, required) until the wait resolves.
 pub async fn start(settings_file: &Path, wait: InterruptWait) -> Result<(), Box<dyn Error>> {
-    let file: AppFile = load_file(settings_file)?;
+    let mut file: AppFile = load_file(settings_file)?;
+    file.server_file = Some(settings_file.to_path_buf());
     let address = file
         .listen_address
         .ok_or_else(|| StatusPageError::InvalidSettings("server file: listen_address is required".to_owned()))?;

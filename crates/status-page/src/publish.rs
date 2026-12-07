@@ -1,5 +1,6 @@
 use crate::checks::{fault_news, read_states, MILLIS_PER_SECOND};
 use crate::error::{StatusPageError, StoreError};
+use crate::heartbeat::{adopt_round, new_heartbeat, pause_beating, round_class, touch_if_healthy, Heartbeat, RoundHealth};
 use crate::model::{IncidentInput, Omitted, PageConfig, PageState, RenderedPage, ServiceState, DEFAULT_LIMITS};
 use crate::render::render_omitting;
 use crate::snapshot::{publish, snapshot_of};
@@ -9,12 +10,11 @@ use crate::types::{IncidentReadFn, StateConnectFn};
 use core_pg::query::{CLIENT_DEADLINE_MARGIN, QUERY_WINDOWS};
 use core_pg::scope::TenantScope;
 use core_pg::settings::MAX_DEADLINE_SECS;
-use futures_util::StreamExt;
 use std::cmp::Reverse;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::{sleep, timeout, Instant};
+use tokio::time::{timeout, Instant};
 
 
 pub const READER_QUERIES: u64 = 3;
@@ -244,15 +244,28 @@ pub async fn round_states(
     connect: Option<&StateConnectFn>,
     now: i64,
 ) -> Vec<ServiceState> {
+    round_outcome(config, state, scope, connect, now).await.0
+}
+
+
+/// As `round_states`, with whether the read of the states succeeded (true without a check feed).
+pub async fn round_outcome(
+    config: &PageConfig,
+    state: &PageState,
+    scope: &TenantScope,
+    connect: Option<&StateConnectFn>,
+    now: i64,
+) -> (Vec<ServiceState>, bool) {
     match connect {
-        None => Vec::new(),
+        None => (Vec::new(), true),
         Some(feed) => {
             let outcome = read_states(config, scope, feed, now).await;
             if let Some(fault) = fault_news(&state.states_seen, outcome.as_ref().err().copied()) {
                 let reason = fault.to_string();
                 tracing::warn!(reason, "page states unavailable, every component is unknown");
             }
-            outcome.unwrap_or_else(|_fault| Vec::new())
+            let read = outcome.is_ok();
+            (outcome.unwrap_or_else(|_fault| Vec::new()), read)
         }
     }
 }
@@ -300,7 +313,20 @@ pub async fn run_rounds_owned(
     scope: TenantScope,
     (checks, ticks): (Option<StateConnectFn>, u64),
 ) {
-    run_rounds_with(&config, &state, &read, &scope, (&checks, ticks)).await;
+    run_rounds_beating(config, state, read, scope, (checks, ticks, new_heartbeat(None))).await;
+}
+
+
+/// `run_rounds_with` over owned values and a heartbeat, so it can be spawned.
+pub async fn run_rounds_beating(
+    config: Arc<PageConfig>,
+    state: Arc<PageState>,
+    read: IncidentReadFn,
+    scope: TenantScope,
+    (checks, ticks, mut heartbeat): (Option<StateConnectFn>, u64, Heartbeat),
+) {
+    first_publish_logged(&config, &state, &read, &scope, checks.as_ref()).await;
+    publisher_beating(&config, &state, &read, &scope, (checks.as_ref(), ticks, &mut heartbeat)).await;
 }
 
 
@@ -313,11 +339,23 @@ pub async fn run_rounds_with(
     (feed, ticks): (&Option<StateConnectFn>, u64),
 ) {
     let connect = feed.as_ref();
+    first_publish_logged(config, state, read, scope, connect).await;
+    publisher_with(config, state, read, scope, (connect, ticks)).await;
+}
+
+
+/// The first publish; a failure is logged by class and the rounds still run.
+pub async fn first_publish_logged(
+    config: &PageConfig,
+    state: &PageState,
+    read: &IncidentReadFn,
+    scope: &TenantScope,
+    connect: Option<&StateConnectFn>,
+) {
     if let Err(error) = first_publish_with(config, state, read, scope, connect).await {
         let class = render_class(&error);
         tracing::warn!(class, "first publish failed");
     }
-    publisher_with(config, state, read, scope, (connect, ticks)).await;
 }
 
 
@@ -368,10 +406,16 @@ pub async fn tick(config: &PageConfig, state: &PageState, read: &IncidentReadFn,
 
 
 /// One round: states derived whatever the incident read did; a failed read republishes the last good one; a failed render keeps the served page.
-pub async fn tick_with(config: &PageConfig, state: &PageState, read: &IncidentReadFn, scope: &TenantScope, connect: Option<&StateConnectFn>) {
+pub async fn tick_with(
+    config: &PageConfig,
+    state: &PageState,
+    read: &IncidentReadFn,
+    scope: &TenantScope,
+    connect: Option<&StateConnectFn>,
+) -> RoundHealth {
     let now = clock_seconds(state);
     let fetched = fetch(read, scope, declared_services(config), READ_DEADLINE).await;
-    let states = round_states(config, state, scope, connect, now).await;
+    let (states, states_read) = round_outcome(config, state, scope, connect, now).await;
     if let Ok(rows) = &fetched {
         state.held_read.store(Some(Arc::new(rows.clone())));
     }
@@ -390,6 +434,11 @@ pub async fn tick_with(config: &PageConfig, state: &PageState, read: &IncidentRe
     if let Some(class) = published {
         tracing::warn!(class, "page render failed, the previous page stays");
     }
+    RoundHealth {
+        fetched: fetched.is_ok(),
+        states: states_read,
+        published: published.is_none(),
+    }
 }
 
 
@@ -407,14 +456,26 @@ pub async fn publisher_with(
     scope: &TenantScope,
     (connect, ticks): (Option<&StateConnectFn>, u64),
 ) {
-    futures_util::stream::iter(0..ticks)
-        .for_each(|_round| async {
-            let interval_seconds = state.settings.load().publish_interval_seconds;
-            sleep(Duration::from_secs(interval_seconds)).await;
-            let started = Instant::now();
-            tick_with(config, state, read, scope, connect).await;
-            let skipped = started.elapsed().as_secs() / interval_seconds.max(1);
-            state.publish_skipped.fetch_add(skipped, Ordering::SeqCst);
-        })
-        .await;
+    publisher_beating(config, state, read, scope, (connect, ticks, &mut new_heartbeat(None))).await;
+}
+
+
+/// As `publisher_with`, with the heartbeat: touched after a healthy round and every heartbeat period of the pause while healthy; after an unhealthy round the pause is capped.
+pub async fn publisher_beating(
+    config: &PageConfig,
+    state: &PageState,
+    read: &IncidentReadFn,
+    scope: &TenantScope,
+    (connect, ticks, heartbeat): (Option<&StateConnectFn>, u64, &mut Heartbeat),
+) {
+    for _round in 0..ticks {
+        let interval_seconds = state.settings.load().publish_interval_seconds;
+        pause_beating(heartbeat, interval_seconds).await;
+        let started = Instant::now();
+        let health = tick_with(config, state, read, scope, connect).await;
+        let skipped = started.elapsed().as_secs() / interval_seconds.max(1);
+        state.publish_skipped.fetch_add(skipped, Ordering::SeqCst);
+        adopt_round(heartbeat, round_class(health));
+        touch_if_healthy(heartbeat);
+    }
 }

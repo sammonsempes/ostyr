@@ -8,6 +8,7 @@ pub mod checks;
 pub mod config;
 pub mod derive;
 pub mod error;
+pub mod heartbeat;
 pub mod html;
 pub mod limiter;
 pub mod model;

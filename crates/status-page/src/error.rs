@@ -28,6 +28,12 @@ pub enum StatusPageError {
     ChecksWithoutStore,
     #[error("page `{field}` refused: {reason}")]
     InvalidChecks { field: &'static str, reason: &'static str },
+    #[error("`heartbeat_file` needs `pg_file`: the sample page has no rounds")]
+    HeartbeatWithoutStore,
+    #[error("heartbeat_file {0}")]
+    Heartbeat(&'static str),
+    #[error(transparent)]
+    HeartbeatFile(#[from] core_config::heartbeat::HeartbeatError),
     #[error(transparent)]
     Pg(#[from] core_pg::error::PgError),
     #[error("snapshot of tenant `{snapshot}` refused by the page of tenant `{page}`")]

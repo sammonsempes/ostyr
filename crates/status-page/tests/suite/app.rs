@@ -34,6 +34,8 @@ fn files(dir: &Path, page: &str, settings: &str) -> Result<AppFile, std::io::Err
         pg_file: None,
         checks_fetch: None,
         listen_address: None,
+        heartbeat_file: None,
+        server_file: None,
     })
 }
 
@@ -157,6 +159,8 @@ fn logged_text(first_value: &str, extra: Option<(&str, &str)>) -> Result<String,
         pg_file: None,
         checks_fetch: None,
         listen_address: None,
+        heartbeat_file: None,
+        server_file: None,
     };
     let (first, rest) = AUDIT_DECLARED_KEYS.split_first().ok_or("no declared keys")?;
     let (second, others) = rest.split_first().ok_or("one declared key")?;

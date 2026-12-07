@@ -17,6 +17,7 @@ use status_page::settings::{shared_settings, validate_settings};
 use status_page::store_model::PublishedRead;
 use status_page::types::IncidentReadFn;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -629,6 +630,8 @@ fn files(dir: &Path, page: &str, with_pg: bool) -> Result<AppFile, std::io::Erro
         pg_file: with_pg.then(|| dir.join("pg.yaml")),
         checks_fetch: None,
         listen_address: None,
+        heartbeat_file: None,
+        server_file: None,
     })
 }
 
@@ -654,6 +657,59 @@ async fn the_server_serves_the_store_page_once_the_first_read_lands_and_stops_th
     assert!(text.contains("unknown") && !text.contains("operational"));
     stop.send(()).map_err(|()| "server gone")?;
     running.await??;
+    Ok(())
+}
+
+
+const PRIVATE_DIRECTORY: u32 = 0o700;
+
+
+const PRIVATE_FILE: u32 = 0o600;
+
+
+const BEAT_WAIT_SECONDS: u64 = 600;
+
+
+#[tokio::test(start_paused = true)]
+async fn the_server_hands_the_checked_heartbeat_path_to_the_publisher() -> TestResult {
+    let root = tempdir()?;
+    let (conf, secrets, run) = (root.path().join("conf"), root.path().join("secrets"), root.path().join("run"));
+    [&conf, &secrets, &run].into_iter().try_for_each(fs::create_dir)?;
+    fs::set_permissions(&run, fs::Permissions::from_mode(PRIVATE_DIRECTORY))?;
+    fs::write(secrets.join("pg.pass"), b"p\n")?;
+    fs::set_permissions(secrets.join("pg.pass"), fs::Permissions::from_mode(PRIVATE_FILE))?;
+    fs::write(
+        conf.join("pg.yaml"),
+        format!(
+            "host: 127.0.0.1\nport: 5432\ndatabase: ostyr\nuser: ostyr\npassword_file: {}\nca_file: {}\n",
+            secrets.join("pg.pass").display(),
+            secrets.join("pg-ca.pem").display()
+        ),
+    )?;
+    fs::write(secrets.join("pg-ca.pem"), b"ca\n")?;
+    fs::write(conf.join("server.yaml"), "x: 1\n")?;
+    let beat = run.join("beat");
+    let file = AppFile {
+        heartbeat_file: Some(beat.clone()),
+        server_file: Some(conf.join("server.yaml")),
+        ..files(&conf, PAGE, true)?
+    };
+    let shared = shared_with(vec![incident(TENANT, "From the store")]);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let (stop, stopped) = oneshot::channel::<()>();
+    let running = tokio::spawn(run_app_with(
+        file,
+        listener,
+        Box::pin(async {
+            stopped.await.inspect_err(|error| tracing::warn!(%error, "stop signal dropped")).ok();
+        }),
+        (Some(reader(&shared)), None),
+    ));
+    sleep(Duration::from_secs(BEAT_WAIT_SECONDS)).await;
+    let appeared = fs::symlink_metadata(&beat).is_ok();
+    stop.send(()).map_err(|()| "server gone")?;
+    running.await??;
+    assert!(appeared, "no heartbeat file after a healthy round");
     Ok(())
 }
 
