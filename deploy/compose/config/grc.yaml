@@ -1,0 +1,8 @@
+tenant: default
+pg_settings: /etc/ostyr/grc-pg.yaml
+audit_file: /var/lib/ostyr-grc/audit.log
+indicators_dir: /var/lib/ostyr-grc/indicators
+manual_file: /etc/ostyr/grc-manual.yaml
+frameworks: [builtin:nis2]
+interval_seconds: 3600
+max_reports: 1000

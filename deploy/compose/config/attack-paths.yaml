@@ -1,0 +1,10 @@
+pg_settings: /etc/ostyr/attack-paths-pg.yaml
+audit_file: /var/lib/ostyr-attack-paths/audit.log
+tenants:
+  - tenant: default
+    snapshot_file: /var/lib/ostyr-attack-paths/default/snapshot.json
+    tags_file: /etc/ostyr/attack-paths-tags.yaml
+interval_seconds: 3600
+deadline_seconds: 10
+max_depth: 8
+max_paths: 10000

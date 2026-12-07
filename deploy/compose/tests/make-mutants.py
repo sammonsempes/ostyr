@@ -48,6 +48,10 @@ DETECTION_VOLUME = "      - detectionstate:/var/lib/ostyr-detection\n"
 CERTS_NATS_ITEM = "      - source: nats_server_cert\n        target: /srv/certs/nats_server.crt\n"
 CERTS_VOLUME = "      - certsstate:/var/lib/ostyr-certs\n"
 CERTS_LAST_SECRET = "      - source: agent_ca\n        target: /srv/certs/agent_ca.crt\n"
+GRC_SECRETS = "    secrets: [pg_ca, grc_pg_password]\n"
+GRC_VOLUME = "      - grcstate:/var/lib/ostyr-grc\n"
+ATTACK_SECRETS = "    secrets: [pg_ca, attack_paths_pg_password]\n"
+ATTACK_VOLUME = "      - attackpathsstate:/var/lib/ostyr-attack-paths\n"
 RELAY_NETWORKS = "      relay_edge: {}\n      relay_net:\n        ipv4_address: 172.29.64.12\n"
 RELAY_MOUNT = "      - ./config/relay:/etc/ostyr/relay:ro\n"
 RELAY_PORT = '    ports:\n      - "0.0.0.0:7443:7443"\n'
@@ -257,6 +261,35 @@ MUTANTS = {
     "certs_publish": lambda text: replace_once(text, CERTS_VOLUME, CERTS_VOLUME + '    ports:\n      - "0.0.0.0:7004:7004"\n'),
     "certs_bind_secrets": lambda text: replace_once(text, CERTS_VOLUME, CERTS_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
     "certs_state_shared": lambda text: replace_once(text, CERTS_VOLUME, "      - state:/var/lib/ostyr-certs\n"),
+    "grc_key_secret": lambda text: replace_once(text, GRC_SECRETS, GRC_SECRETS.replace("]", ", api_tls_key]")),
+    "grc_secret_other": lambda text: replace_once(text, GRC_SECRETS, GRC_SECRETS.replace("]", ", attack_paths_pg_password]")),
+    "grc_writable": lambda text: replace_once(text, "    read_only: true\n    user: 65523:65523\n", "    user: 65523:65523\n"),
+    "grc_root": lambda text: replace_once(text, "    user: 65523:65523\n", "    user: 0:0\n"),
+    "grc_user_dropped": lambda text: replace_once(text, "    user: 65523:65523\n", ""),
+    "grc_cap_add": lambda text: replace_once(text, GRC_VOLUME, GRC_VOLUME + "    cap_add: [SYS_ADMIN]\n"),
+    "grc_publish": lambda text: replace_once(text, GRC_VOLUME, GRC_VOLUME + '    ports:\n      - "0.0.0.0:7005:7005"\n'),
+    "grc_bind_secrets": lambda text: replace_once(text, GRC_VOLUME, GRC_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
+    "grc_state_shared": lambda text: replace_once(text, GRC_VOLUME, "      - state:/var/lib/ostyr-grc\n"),
+    "attackpaths_key_secret": lambda text: replace_once(text, ATTACK_SECRETS, ATTACK_SECRETS.replace("]", ", api_tls_key]")),
+    "attackpaths_secret_other": lambda text: replace_once(text, ATTACK_SECRETS, ATTACK_SECRETS.replace("]", ", grc_pg_password]")),
+    "attackpaths_writable": lambda text: replace_once(text, "    read_only: true\n    user: 65522:65522\n", "    user: 65522:65522\n"),
+    "attackpaths_root": lambda text: replace_once(text, "    user: 65522:65522\n", "    user: 0:0\n"),
+    "attackpaths_user_dropped": lambda text: replace_once(text, "    user: 65522:65522\n", ""),
+    "attackpaths_cap_add": lambda text: replace_once(text, ATTACK_VOLUME, ATTACK_VOLUME + "    cap_add: [SYS_ADMIN]\n"),
+    "attackpaths_publish": lambda text: replace_once(text, ATTACK_VOLUME, ATTACK_VOLUME + '    ports:\n      - "0.0.0.0:7006:7006"\n'),
+    "attackpaths_bind_secrets": lambda text: replace_once(text, ATTACK_VOLUME, ATTACK_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
+    "attackpaths_state_shared": lambda text: replace_once(text, ATTACK_VOLUME, "      - state:/var/lib/ostyr-attack-paths\n"),
+    "grc_uid_shared": lambda text: replace_once(text, "    user: 65523:65523\n", "    user: 65533:65533\n"),
+    "attackpaths_uid_shared": lambda text: replace_once(text, "    user: 65522:65522\n", "    user: 65523:65523\n"),
+    "attackpaths_uid_outside_floor": lambda text: replace_once(text, "    user: 65522:65522\n", "    user: 61500:61500\n"),
+    "attackpaths_gid_differs": lambda text: replace_once(text, "    user: 65522:65522\n", "    user: 65522:65532\n"),
+    "new_service_reuses_65532": lambda text: replace_once(text, "    user: 65522:65522\n", "    user: 65532:65532\n"),
+    "grc_stop_grace_dropped": lambda text: replace_once(text, "    stop_grace_period: 755s\n", ""),
+    "grc_stop_grace_shortened": lambda text: replace_once(text, "    stop_grace_period: 755s\n", "    stop_grace_period: 10s\n"),
+    "attackpaths_stop_grace_dropped": lambda text: replace_once(text, "    stop_grace_period: 60s\n", ""),
+    "grc_postgres_wait_dropped": lambda text: replace_in_whole_service(
+        text, "\n  grc:\n", "    depends_on:\n      postgres:\n        condition: service_healthy\n", ""
+    ),
     "detection_cap_add": lambda text: replace_once(text, DETECTION_SECRETS, DETECTION_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
     "detection_publish": lambda text: replace_once(text, DETECTION_SECRETS, DETECTION_SECRETS + '    ports:\n      - "0.0.0.0:7003:7003"\n'),
     "detection_secret_pg": lambda text: replace_once(

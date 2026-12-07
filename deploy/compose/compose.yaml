@@ -328,6 +328,40 @@ services:
     volumes:
       - ./config:/etc/ostyr:ro
       - certsstate:/var/lib/ostyr-certs
+  grc:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 65523:65523
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 755s
+    command: ["/usr/local/bin/ostyr-grc", "/etc/ostyr/grc.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    secrets: [pg_ca, grc_pg_password]
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - grcstate:/var/lib/ostyr-grc
+  attackpaths:
+    image: ostyr-platform:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 65522:65522
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 60s
+    command: ["/usr/local/bin/ostyr-attack-paths", "/etc/ostyr/attack-paths.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    secrets: [pg_ca, attack_paths_pg_password]
+    volumes:
+      - ./config:/etc/ostyr:ro
+      - attackpathsstate:/var/lib/ostyr-attack-paths
   passkeyenrol:
     image: ostyr-platform:local
     pull_policy: never
@@ -511,6 +545,8 @@ volumes:
   alertsstate: {}
   detectionstate: {}
   certsstate: {}
+  grcstate: {}
+  attackpathsstate: {}
   passkeystate: {}
 secrets:
   pg_password:
@@ -575,6 +611,10 @@ secrets:
     file: ./secrets/nats_init_password
   certs_pg_password:
     file: ./secrets/certs_pg_password
+  grc_pg_password:
+    file: ./secrets/grc_pg_password
+  attack_paths_pg_password:
+    file: ./secrets/attack_paths_pg_password
   zitadel_db_password:
     file: ./secrets/zitadel_db_password
   zitadel_db:

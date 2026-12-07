@@ -13,10 +13,14 @@
 !ostyr-metric-alerts
 !ostyr-detect
 !ostyr-certs
+!ostyr-grc
+!ostyr-attack-paths
 !siem-state
 !metrics-state
 !metric-alerts-state
 !detection-state
 !certs-state
+!grc-state
+!attack-paths-state
 !ostyr-passkey-enrol
 !passkey-state
