@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# Runs on the client VM of a datastore-pair lab after live-service.sh setup: live-heartbeat.remote.sh <prep|good|badkey|inside|symca|pg-start|pg-wait-stale|pg-wait-fresh|leak> (driven by live-heartbeat.sh).
+set -euo pipefail
+
+readonly DIR=/tmp/t989b
+readonly CA=/etc/ostyr-lab/ca.pem
+readonly S3_URL=https://datastore.lab.test:3910
+readonly CURL_CONNECT_TIMEOUT=5
+readonly CURL_MAX_TIME=60
+readonly WAIT_POLLS=150
+readonly WAIT_SECONDS=2
+readonly MAX_AGE_SECONDS=150
+readonly STILL_SECONDS=20
+
+cd "$DIR"
+stage="${1:?stage}"
+month="$(date -u +%Y-%m)"
+heartbeat="/tmp/t989b-hb/hb"
+fail() { printf 'FAIL %s\n' "$1" >&2; exit 1; }
+ok() { printf 'ok %s\n' "$1"; }
+expect() { [[ "$2" == "$3" ]] || fail "$1: got '$2', wanted '$3'"; ok "$1 = $3"; }
+health() { ./ostyr-healthcheck file-age "$heartbeat" "$MAX_AGE_SECONDS" || true; }
+s3put() {
+    curl -sS --fail --connect-timeout "$CURL_CONNECT_TIMEOUT" --max-time "$CURL_MAX_TIME" --cacert "$CA" --aws-sigv4 "aws:amz:garage:s3" \
+        --user "$(sudo cat /etc/ostyr-lab/s3-access-key):$(sudo cat /etc/ostyr-lab/s3-secret-key)" -T "$2" "$S3_URL/ostyr/$1" >/dev/null
+}
+rounds() { grep -c 'round done' service.log || true; }
+wait_rounds() {
+    local wanted="$1" polls
+    for ((polls = 0; polls < WAIT_POLLS; polls++)); do
+        [[ "$(rounds)" -ge "$wanted" ]] && return 0
+        sleep "$WAIT_SECONDS"
+    done
+    fail "fewer than $wanted rounds in the log"
+}
+wait_health() {
+    local wanted="$1" polls
+    for ((polls = 0; polls < WAIT_POLLS; polls++)); do
+        [[ "$(health)" == "$wanted" ]] && return 0
+        sleep "$WAIT_SECONDS"
+    done
+    fail "the healthcheck never said '$wanted' (last: '$(health)')"
+}
+start_service() {
+    : >service.log
+    ./ostyr-cost service.yaml >/dev/null 2>service.log </dev/null &
+    echo $! >service.pid
+}
+stop_service() {
+    local pid polls
+    pid="$(cat service.pid)"
+    kill -TERM "$pid"
+    for ((polls = 0; polls < WAIT_POLLS; polls++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep "$WAIT_SECONDS"
+    done
+    if kill -0 "$pid" 2>/dev/null; then fail "the service is still running after SIGTERM"; fi
+    set +e
+    wait "$pid" 2>/dev/null
+    exit_code=$?
+    set -e
+    if [[ "$exit_code" == 127 ]]; then ok "the service ended after SIGTERM (started by an earlier stage)"; else expect "exit code" "$exit_code" 0; fi
+}
+
+case "$stage" in
+    prep)
+        pkill -x ostyr-cost || true
+        sleep 2
+        chmod 755 "$DIR"
+        mkdir -p /tmp/t989b-hb
+        chmod 700 /tmp/t989b-hb
+        grep -q '^heartbeat_file:' service.yaml || printf 'heartbeat_file: %s\n' "$heartbeat" >>service.yaml
+        head -c 64 /dev/urandom >bad.csv.gz
+        s3put exports/hb-bad.csv.gz bad.csv.gz
+        printf 'BilledCost,BillingCurrency,BillingAccountId,ChargePeriodStart,ServiceName,Tags\n3,USD,a,%s-02T00:00:00Z,compute,\n' "$month" >hb-good.csv
+        s3put exports/hb-good.csv hb-good.csv
+        cp secrets/acme/s3.key s3.key.good
+        printf 'budgets:\n  - name: cloud\n    scope: all\n    monthly: 1000000\n    currency: USD\n    thresholds: [50]\n    daily_change: {factor: 1000, min_amount: 1000000}\n' >budgets.yaml
+        ok "prepared: heartbeat_file in service.yaml, a bad gzip object and a good one in the bucket"
+        ;;
+    good)
+        start_service
+        wait_rounds 1
+        grep 'round done' service.log | head -n 1
+        refused="$(grep 'round done' service.log | head -n 1 | grep -o 'permanent_refused [0-9]*' | cut -d' ' -f2)"
+        [[ "$refused" -ge 2 ]] || fail "the bad gzip object and the bomb were not both refused alone (permanent_refused $refused)"
+        wait_health ok
+        ok "healthcheck after a round with a bad gzip object = ok"
+        grep 'heartbeat resumed' service.log || fail "no resumed line"
+        stop_service
+        ;;
+    badkey)
+        printf 'WRONGACCESS\nWRONGSECRET\n' >secrets/acme/s3.key
+        start_service
+        wait_rounds 1
+        grep 'round done' service.log | head -n 1
+        grep -q 'failed_sources \["main"' service.log || fail "the source did not fail"
+        expect "healthcheck with a bad S3 key" "$(health)" missing
+        grep 'heartbeat paused' service.log || fail "no paused line"
+        sleep "$STILL_SECONDS"
+        expect "healthcheck still missing after a pause" "$(health)" missing
+        stop_service
+        cp s3.key.good secrets/acme/s3.key
+        chmod 600 secrets/acme/s3.key
+        ;;
+    inside)
+        sed "s|^heartbeat_file:.*|heartbeat_file: $DIR/hb|" service.yaml >inside.yaml
+        set +e
+        timeout 30 ./ostyr-cost inside.yaml >inside.out 2>&1 </dev/null
+        exit_code=$?
+        set -e
+        expect "exit code with a heartbeat inside the audit directory" "$exit_code" 1
+        grep -q 'heartbeat_file' inside.out || fail "the refusal does not name heartbeat_file"
+        cat inside.out
+        ;;
+    symca)
+        rm -rf /tmp/t989b-real /tmp/t989b-link
+        mkdir /tmp/t989b-real
+        cp "$CA" /tmp/t989b-real/target.pem
+        ln -s /tmp/t989b-real/target.pem /tmp/t989b-real/ca.pem
+        ln -s /tmp/t989b-real /tmp/t989b-link
+        sed "s|^ca_file:.*|ca_file: /tmp/t989b-link/ca.pem|" clickhouse.yaml >clickhouse-link.yaml
+        chmod 600 clickhouse-link.yaml
+        sed "s|^clickhouse_settings:.*|clickhouse_settings: $DIR/clickhouse-link.yaml|; s|^heartbeat_file:.*|heartbeat_file: /tmp/t989b-real/ca.pem|" service.yaml >symca.yaml
+        set +e
+        timeout 30 ./ostyr-cost symca.yaml >symca.out 2>&1 </dev/null
+        exit_code=$?
+        set -e
+        expect "exit code with a heartbeat at the real path of a symlinked CA directory" "$exit_code" 1
+        grep -q 'heartbeat_file' symca.out || fail "the refusal does not name heartbeat_file"
+        [[ -L /tmp/t989b-real/ca.pem ]] || fail "the CA symlink was removed"
+        ok "the CA symlink is kept"
+        cat symca.out
+        ;;
+    pg-start)
+        start_service
+        wait_rounds 1
+        wait_health ok
+        ok "healthcheck before PostgreSQL stops = ok"
+        ;;
+    pg-wait-stale)
+        wait_health stale
+        grep 'store_unreachable' service.log | head -n 1
+        before="$(stat -c %Y "$heartbeat")"
+        sleep "$STILL_SECONDS"
+        expect "the heartbeat does not advance while PostgreSQL is down" "$(stat -c %Y "$heartbeat")" "$before"
+        grep -c 'heartbeat paused' service.log | grep -qx 1 || fail "paused was not logged exactly once"
+        ;;
+    pg-wait-fresh)
+        wait_health ok
+        grep 'heartbeat resumed' service.log | tail -n 1
+        stop_service
+        ;;
+    leak)
+        leaked=0
+        for secret in "$(cat pg.password)" "$(cat ch.password)" "$(sed -n 2p secrets/acme/s3.key)"; do
+            found="$( (grep -c -F -- "$secret" service.log audit.log || true) | awk -F: '{ total += $2 } END { print total + 0 }')"
+            leaked=$((leaked + found))
+        done
+        expect "log and audit lines holding a secret" "$leaked" 0
+        ;;
+    *) fail "unknown stage $stage" ;;
+esac
