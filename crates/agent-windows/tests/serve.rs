@@ -41,6 +41,21 @@ const DEFENDER_AND_WINGET_LINES: usize = 2;
 const TWO_ROUNDS: u64 = 2;
 
 
+const MANY_ROUNDS: u64 = 1_000_000;
+
+
+const LONG_PAUSE_SECONDS: u64 = 3_600;
+
+
+const SPOOL_POLL: Duration = Duration::from_millis(5);
+
+
+const SPOOL_POLL_CAP: u32 = 1_000_000;
+
+
+const HANG_GUARD: Duration = Duration::from_secs(120);
+
+
 const GOOD: &str = "audit_file: audit-log\n";
 
 
@@ -57,6 +72,21 @@ fn empty_output(_request: &RunRequest<'_>, _sink: &mut dyn FnMut(&[u8])) -> Resu
 
 fn instantly(_seconds: u64) -> Duration {
     Duration::ZERO
+}
+
+
+fn one_hour(_seconds: u64) -> Duration {
+    Duration::from_secs(LONG_PAUSE_SECONDS)
+}
+
+
+async fn spooled_lines_reach(spool: PathBuf, wanted: usize) -> io::Result<()> {
+    let mut attempts = 0;
+    while fs::read_to_string(&spool).map_or(0, |text| text.lines().count()) < wanted && attempts < SPOOL_POLL_CAP {
+        tokio::time::sleep(SPOOL_POLL).await;
+        attempts += 1;
+    }
+    Ok(())
 }
 
 
@@ -233,8 +263,29 @@ fn a_failed_round_is_logged_and_retried_until_the_cap() -> TestResult {
 
 #[test]
 fn an_interrupt_ends_the_rounds_cleanly() -> TestResult {
-    let Ran { result, made, _root } = at_cap(Some(GOOD), Box::pin(ready(Ok(()))))?;
-    assert!(result.is_ok());
+    let root = tempdir()?;
+    let made = site(root.path(), Some(GOOD))?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+    let interrupt: InterruptWait = Box::pin(spooled_lines_reach(made.spool.clone(), DEFENDER_AND_WINGET_LINES));
+    let guarded = async {
+        tokio::time::timeout(
+            HANG_GUARD,
+            start(
+                &made.state,
+                &made.spool,
+                (MANY_ROUNDS, idle_session()),
+                empty_output,
+                one_hour,
+                accept_any_entries,
+                interrupt,
+            ),
+        )
+        .await
+    };
+    let outcome = runtime.block_on(guarded);
+    runtime.shutdown_background();
+    let result = outcome?;
+    assert!(result.is_ok(), "{result:?}");
     assert_eq!(exit_code(&result), ExitCode::SUCCESS);
     let spooled = fs::read_to_string(&made.spool)?;
     assert_eq!(
