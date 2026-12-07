@@ -3,8 +3,8 @@
 use crate::fetch::{agent_for, fetch_points, load_fetch_settings, read_key, FetchError};
 use crate::model::RuleFile;
 use crate::service::{
-    load_settings, note_call, note_fetch, open_rules, open_service_settings_from, recording_executor, run_pass, serve, touch_heartbeat, Heartbeat,
-    Live, PassReport, ServeEnd, ServiceSettings, MAX_ROUNDS,
+    load_settings, note_call, note_connect_if_quiet, note_fetch, open_rules, open_service_settings_from, recording_executor, run_pass, serve,
+    touch_heartbeat, Heartbeat, Live, PassReport, ServeEnd, ServiceSettings, MAX_ROUNDS,
 };
 use crate::signals::{drain_reloads, signal_stoppers, stop_reloaders, watch_stopper, Reloaders};
 use crate::types::{InterruptWait, NowFn, PassFuture, ReloadStreams, StartRead, TenantStates, Timestamp, WaitFn};
@@ -172,7 +172,9 @@ pub async fn connected_pass(
     let timeout = Duration::from_millis(fetch_settings.timeout_ms);
     let fetch = |query: &_| note_fetch(record, fetch_points(&agent, &fetch_settings, &password, query, timeout));
     let mut tenant_states = states.lock().await;
-    Ok(run_pass(&exec, &fetch, live, now, &mut tenant_states).await)
+    let report = run_pass(&exec, &fetch, live, now, &mut tenant_states).await;
+    note_connect_if_quiet(record);
+    Ok(report)
 }
 
 

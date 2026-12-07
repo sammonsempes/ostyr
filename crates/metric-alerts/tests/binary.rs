@@ -8,10 +8,10 @@ mod stub;
 
 use common::types::TestResult;
 use core_config::error::ConfigError;
-use core_config::heartbeat::{record_call, round_start, StoreName};
+use core_config::heartbeat::{record_call, round_start, unreached_only, verdict_of_flags, StoreName};
 use metric_alerts::serve::{one_pass, pause, run, serving_with, start, system_now, ServeError};
 use metric_alerts::service::{load_settings, ServiceSettings};
-use metric_alerts::service::{Live, PassReport};
+use metric_alerts::service::{pass_verdict, Live, PassReport};
 use metric_alerts::signals::quiet_reload_streams;
 use metric_alerts::types::InterruptWait;
 use pg_fake::certs::{loopback, make_pki};
@@ -400,7 +400,7 @@ async fn a_pass_that_reaches_neither_store_runs_nothing_and_counts_it() -> TestR
 
 
 #[tokio::test]
-async fn a_pass_records_the_clickhouse_fetch_that_was_refused_and_not_a_bare_connect() -> TestResult {
+async fn a_pass_with_clickhouse_refused_and_no_statement_records_the_connect_and_the_refused_fetch() -> TestResult {
     let dir = tempdir()?;
     let (fake, ca_pem) = fake_with(accepting()).await?;
     let (_closed, port) = closed_socket()?;
@@ -414,9 +414,12 @@ async fn a_pass_records_the_clickhouse_fetch_that_was_refused_and_not_a_bare_con
     let states = Arc::new(Mutex::new(metric_alerts::types::TenantStates::new()));
     let report = one_pass(pg, states, live, system_now()).await;
     let mut expected = round_start();
+    record_call(&mut expected, StoreName::Pg, true);
     record_call(&mut expected, StoreName::ClickHouse, false);
     assert_eq!(report.unavailable, 0);
     assert_eq!(report.record, Some(expected));
+    let stale = unreached_only(StoreName::Pg);
+    assert_eq!(pass_verdict(&report, stale), verdict_of_flags([false, true, false]));
     Ok(())
 }
 
