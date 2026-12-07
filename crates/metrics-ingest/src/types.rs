@@ -4,6 +4,7 @@ use crate::insert::{Batch, InsertError};
 use crate::model::{DropReason, Limits, Outcome};
 use crate::run::{RunError, RunReport};
 use crate::settings::MetricsSettings;
+use core_config::heartbeat::{HeartbeatState, Verdict};
 use core_config::reload::ReloadEngine;
 use core_pg::settings::PgSettings;
 use prost::DecodeError;
@@ -13,7 +14,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::runtime::Runtime;
 
 
@@ -68,7 +69,19 @@ pub type Tally = BTreeMap<String, u64>;
 pub type StoreFn = dyn Fn(&MetricsSettings, &[Batch]) -> Result<usize, InsertError>;
 
 
+/// The same send with a shorter life: the loop wraps the injected one in a closure that records the call.
+pub type RecordedStoreFn<'a> = dyn Fn(&MetricsSettings, &[Batch]) -> Result<usize, InsertError> + 'a;
+
+
 pub type NowFn = dyn Fn() -> u64;
+
+
+/// The monotonic milliseconds that pace the heartbeat and the wall time written on the file.
+pub type BeatNowFn<'a> = dyn Fn() -> (u64, SystemTime) + 'a;
+
+
+/// One touch of the heartbeat file, made only while the verdict is reached; a failure is folded into the returned state.
+pub type TouchFn = fn(&Path, SystemTime, HeartbeatState, Verdict) -> HeartbeatState;
 
 
 /// Raised by SIGINT and SIGTERM, read by the loop between two cycles.

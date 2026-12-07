@@ -7,6 +7,7 @@ mod serve_support;
 use core_audit::log::continue_log;
 use core_audit::model::Outcome;
 use core_config::error::WatchError;
+use core_config::heartbeat::HeartbeatError;
 use core_config::reload::{reload_entry, ReloadContext};
 use metrics_ingest::consumer_settings::context_for;
 use metrics_ingest::consumer_settings::{ConsumerSettingsError, OpenError};
@@ -16,13 +17,15 @@ use serve_support::types::{TestError, TestResult};
 use serve_support::{settings_text, write_settings, EVENT};
 use siem_ingest::error::NatsError;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, ErrorKind};
 use std::net::TcpListener;
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::thread::spawn;
-use tempfile::tempdir;
+use tempfile::{tempdir, TempDir};
 
 
 static SUBSCRIBER: LazyLock<bool> = LazyLock::new(|| {
@@ -32,6 +35,9 @@ static SUBSCRIBER: LazyLock<bool> = LazyLock::new(|| {
 
 
 const TWO: usize = 2;
+
+
+const TWO_LINKS: u64 = 2;
 
 
 const LONG_DIFF: usize = 10_000;
@@ -230,5 +236,202 @@ fn every_failure_kind_has_a_fixed_one_line_text() -> TestResult {
         reason: "z",
     });
     assert_eq!(audit_path.to_string(), "audit_file z");
+    Ok(())
+}
+
+
+const AUDIT_TEXT: &str = "audit bytes";
+
+
+const PRIVATE_MODE: u32 = 0o600;
+
+
+struct Setup {
+    dir: TempDir,
+    audit: PathBuf,
+    heartbeat: PathBuf,
+}
+
+
+fn heartbeat_setup() -> Result<Setup, TestError> {
+    let dir = tempdir()?;
+    let audit = dir.path().join("audit.log");
+    let heartbeat = dir.path().join("beat");
+    Ok(Setup { dir, audit, heartbeat })
+}
+
+
+fn settings_with(setup: &Setup, port: u16, extra_ingest: &str, heartbeat: &Path) -> Result<PathBuf, TestError> {
+    let text = format!(
+        "{}heartbeat_file: {}\n",
+        settings_text(port, &setup.audit, extra_ingest),
+        heartbeat.display()
+    );
+    write_settings(setup.dir.path(), &text)
+}
+
+
+fn start_with(path: &Path, stopped: bool, cycles: u64) -> Result<Exit, ServeError> {
+    let stop = Arc::new(AtomicBool::new(stopped));
+    run(&[path.display().to_string()], &stop, cycles)
+}
+
+
+fn refused_heartbeat(path: &Path) -> Result<HeartbeatError, TestError> {
+    match start_with(path, true, 1) {
+        Err(ServeError::Heartbeat(refusal)) => Ok(refusal),
+        other => Err(format!("not a heartbeat refusal: {other:?}").into()),
+    }
+}
+
+
+fn write_private(path: &Path, text: &str) -> TestResult {
+    fs::write(path, text)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE_MODE))?;
+    Ok(())
+}
+
+
+fn audit_untouched(setup: &Setup) -> TestResult {
+    assert_eq!(fs::read_to_string(&setup.audit)?, AUDIT_TEXT);
+    Ok(())
+}
+
+
+#[test]
+fn a_stop_before_serving_leaves_no_heartbeat_and_removes_a_stale_one() -> TestResult {
+    let setup = heartbeat_setup()?;
+    let path = settings_with(&setup, 1, "", &setup.heartbeat)?;
+    assert_eq!(start_with(&path, true, 1)?, Exit::Stopped);
+    assert!(!setup.heartbeat.exists());
+    write_private(&setup.heartbeat, "")?;
+    assert_eq!(start_with(&path, true, 1)?, Exit::Stopped);
+    assert!(!setup.heartbeat.exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_fifo_and_a_symlink_at_the_path_are_removed_and_the_target_is_untouched() -> TestResult {
+    let setup = heartbeat_setup()?;
+    let victim = setup.dir.path().join("victim");
+    write_private(&victim, AUDIT_TEXT)?;
+    let path = settings_with(&setup, 1, "", &setup.heartbeat)?;
+    symlink(&victim, &setup.heartbeat)?;
+    assert_eq!(start_with(&path, true, 1)?, Exit::Stopped);
+    assert!(fs::symlink_metadata(&setup.heartbeat).is_err());
+    assert_eq!(fs::read_to_string(&victim)?, AUDIT_TEXT);
+    assert!(Command::new("mkfifo").arg(&setup.heartbeat).status()?.success());
+    assert_eq!(start_with(&path, true, 1)?, Exit::Stopped);
+    assert!(fs::symlink_metadata(&setup.heartbeat).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn a_non_empty_file_at_the_path_is_refused_and_kept() -> TestResult {
+    let setup = heartbeat_setup()?;
+    write_private(&setup.heartbeat, "keep me")?;
+    let path = settings_with(&setup, 1, "", &setup.heartbeat)?;
+    assert_eq!(refused_heartbeat(&path)?, HeartbeatError::NotEmpty);
+    assert_eq!(fs::read_to_string(&setup.heartbeat)?, "keep me");
+    Ok(())
+}
+
+
+#[test]
+fn a_hard_link_of_the_audit_file_is_refused_and_both_names_stay() -> TestResult {
+    let setup = heartbeat_setup()?;
+    write_private(&setup.audit, AUDIT_TEXT)?;
+    fs::hard_link(&setup.audit, &setup.heartbeat)?;
+    let path = settings_with(&setup, 1, "", &setup.heartbeat)?;
+    assert_eq!(refused_heartbeat(&path)?, HeartbeatError::Shared);
+    audit_untouched(&setup)?;
+    assert_eq!(fs::metadata(&setup.heartbeat)?.nlink(), TWO_LINKS);
+    Ok(())
+}
+
+
+#[test]
+fn a_hard_link_of_a_store_settings_file_is_refused_and_both_names_stay() -> TestResult {
+    let setup = heartbeat_setup()?;
+    let password = setup.dir.path().join("clickhouse.password");
+    write_private(&password, "secret")?;
+    fs::hard_link(&password, &setup.heartbeat)?;
+    let extra = format!("  clickhouse_password_file: {}\n", password.display());
+    let path = settings_with(&setup, 1, &extra, &setup.heartbeat)?;
+    assert_eq!(refused_heartbeat(&path)?, HeartbeatError::Shared);
+    assert_eq!(fs::read_to_string(&password)?, "secret");
+    assert_eq!(fs::metadata(&setup.heartbeat)?.nlink(), TWO_LINKS);
+    Ok(())
+}
+
+
+#[test]
+fn a_hard_link_of_the_settings_file_is_refused_and_both_names_stay() -> TestResult {
+    let setup = heartbeat_setup()?;
+    let path = settings_with(&setup, 1, "", &setup.heartbeat)?;
+    fs::hard_link(&path, &setup.heartbeat)?;
+    assert_eq!(refused_heartbeat(&path)?, HeartbeatError::Shared);
+    assert_eq!(fs::metadata(&path)?.nlink(), TWO_LINKS);
+    assert!(fs::read_to_string(&setup.heartbeat)?.contains("heartbeat_file"));
+    Ok(())
+}
+
+
+#[test]
+fn a_protected_file_reached_through_a_symlinked_parent_is_refused_and_kept() -> TestResult {
+    let setup = heartbeat_setup()?;
+    write_private(&setup.audit, AUDIT_TEXT)?;
+    let alias = setup.dir.path().join("alias");
+    symlink(setup.dir.path(), &alias)?;
+    let path = settings_with(&setup, 1, "", &alias.join("audit.log"))?;
+    let refusal = refused_heartbeat(&path);
+    assert!(
+        matches!(
+            refusal,
+            Ok(HeartbeatError::Io {
+                kind: ErrorKind::NotADirectory
+            })
+        ),
+        "{refusal:?}"
+    );
+    audit_untouched(&setup)?;
+    Ok(())
+}
+
+
+#[test]
+fn a_heartbeat_setting_that_names_a_service_file_is_refused_at_start() -> TestResult {
+    let setup = heartbeat_setup()?;
+    let same_as_audit = settings_with(&setup, 1, "", &setup.audit)?;
+    assert!(matches!(start_with(&same_as_audit, true, 1), Err(ServeError::Config(_))));
+    let relative = settings_with(&setup, 1, "", Path::new("beat"))?;
+    assert!(matches!(start_with(&relative, true, 1), Err(ServeError::Config(_))));
+    assert!(!setup.audit.exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_service_that_reached_its_bus_touches_the_file_after_its_first_cycle() -> TestResult {
+    let setup = heartbeat_setup()?;
+    let stub = start_stub(None, |_| ())?;
+    let path = settings_with(&setup, stub.port, "", &setup.heartbeat)?;
+    let outcome = start_with(&path, false, 1);
+    kill_connections(&stub);
+    assert_eq!(outcome?, Exit::CycleCap);
+    assert_eq!(fs::metadata(&setup.heartbeat)?.len(), 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_service_whose_bus_does_not_answer_never_touches_the_file() -> TestResult {
+    let setup = heartbeat_setup()?;
+    let held = TcpListener::bind("127.0.0.1:0")?;
+    let path = settings_with(&setup, held.local_addr()?.port(), "", &setup.heartbeat)?;
+    assert_eq!(start_with(&path, false, 1)?, Exit::CycleCap);
+    assert!(!setup.heartbeat.exists());
     Ok(())
 }

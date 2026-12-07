@@ -1,12 +1,14 @@
 use crate::agent_writer::{log_cycle, offer_agent, sync_front, CmdbFront, Offer};
 use crate::cardinality::CardinalityState;
 use crate::consumer_settings::{metrics_view, Engines, MAX_METRICS_BATCH_MESSAGES};
+use crate::heartbeat::{pulse_once, Beating, Pulse};
 use crate::host::{classify_event, host_rows};
 use crate::insert::{encode_rows, insert_batches, Batch, EncodeError, InsertError, RefusedRow};
 use crate::model::{DropReason, HostCaller, Refusal};
 use crate::send::clickhouse_sender;
 use crate::settings::MetricsSettings;
-use crate::types::{Dropped, NowFn, StoreFn, Tally};
+use crate::types::{Dropped, NowFn, RecordedStoreFn, StoreFn, Tally};
+use core_config::heartbeat::{next_verdict, next_wait, record_call, record_result, round_start, round_verdict, StoreName, VerdictState};
 use core_config::reload::current_config;
 use core_config::types::BoxError;
 use siem_ingest::batcher::backoff_delay;
@@ -17,6 +19,7 @@ use siem_ingest::parse::truncate_reason;
 use siem_ingest::settings::IngestSettings;
 use siem_ingest::tenant::{tenant_from_subject, EVENTS_SUBJECT_PREFIX};
 use siem_ingest::types::{AckToken, SleepFn, StopFn};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::time::Instant;
 use thiserror::Error;
@@ -53,6 +56,9 @@ pub struct ConsumeReport {
 pub struct LoopSummary {
     pub cycles: u64,
     pub failures: u64,
+    pub touches: u64,
+    pub touch_failures: u64,
+    pub verdict_changes: u64,
 }
 
 
@@ -79,6 +85,7 @@ pub struct Hooks<'a> {
     pub now: &'a NowFn,
     pub sleep: &'a SleepFn,
     pub send: &'a StoreFn,
+    pub beating: &'a Beating<'a>,
     pub max_cycles: u64,
 }
 
@@ -209,7 +216,7 @@ pub fn triage(scope: &Scope, states: (&mut CardinalityState, &mut CmdbFront), ga
 
 
 /// Encodes and sends every row of the fetch; the refused rows are returned for counting.
-pub fn store(scope: &Scope, gather: &Gather, now_nanos: u64, send: &StoreFn) -> Result<BTreeMap<RefusedRow, u64>, ConsumeError> {
+pub fn store(scope: &Scope, gather: &Gather, now_nanos: u64, send: &RecordedStoreFn) -> Result<BTreeMap<RefusedRow, u64>, ConsumeError> {
     let encoded = encode_rows(&gather.rows, &scope.metrics.limits, now_nanos)?;
     if !encoded.batches.is_empty() {
         send(scope.metrics, &encoded.batches)?;
@@ -248,7 +255,7 @@ pub fn run_cycle(
     wiring: &mut Wiring,
     (ingest, metrics): (&IngestSettings, &MetricsSettings),
     (state, front): (&mut CardinalityState, &mut CmdbFront),
-    (now_nanos, send): (u64, &StoreFn),
+    (now_nanos, send): (u64, &RecordedStoreFn),
 ) -> Result<ConsumeReport, ConsumeError> {
     let max = ingest.max_batch_messages.min(MAX_METRICS_BATCH_MESSAGES);
     let deliveries = (wiring.fetch)(max).map_err(ConsumeError::Fetch)?;
@@ -307,12 +314,23 @@ pub fn run_loop(
 ) -> LoopSummary {
     let mut summary = LoopSummary::default();
     let mut streak: u32 = 0;
+    let mut verdicts = VerdictState::default();
+    let mut pulse = Pulse::default();
     while !stop() && summary.cycles < hooks.max_cycles.min(MAX_LOOP_CYCLES) {
         summary.cycles += 1;
         let ingest = current_config(&engines.ingest);
         let metrics = metrics_view(&ingest, &current_config(&engines.limits));
         sync_front(front, &current_config(&engines.cmdb));
-        match run_cycle(wiring, (&ingest, &metrics), (&mut *state, &mut *front), ((hooks.now)(), hooks.send)) {
+        let record = RefCell::new(round_start());
+        let recording = |settings: &MetricsSettings, batches: &[Batch]| {
+            let sent = (hooks.send)(settings, batches);
+            record_result(&mut record.borrow_mut(), StoreName::ClickHouse, &sent);
+            sent
+        };
+        let outcome = run_cycle(wiring, (&ingest, &metrics), (&mut *state, &mut *front), ((hooks.now)(), &recording));
+        record_call(&mut record.borrow_mut(), StoreName::Nats, !matches!(outcome, Err(ConsumeError::Fetch(_))));
+        verdicts = next_verdict(verdicts, round_verdict(&record.borrow(), verdicts.verdict));
+        match outcome {
             Ok(report) => {
                 log_report(&report);
                 streak = 0;
@@ -320,11 +338,15 @@ pub fn run_loop(
             Err(error) => {
                 let text = truncate_reason(&error.to_string());
                 warn!(error = %text, streak, "metrics consumer cycle failed, backing off");
-                (hooks.sleep)(backoff_delay(&ingest, streak));
+                (hooks.sleep)(next_wait(verdicts.verdict, backoff_delay(&ingest, streak)));
                 streak = streak.saturating_add(1);
                 summary.failures += 1;
             }
         }
+        pulse = pulse_once(pulse, hooks.beating, verdicts.verdict);
     }
+    summary.touches = pulse.touches;
+    summary.touch_failures = pulse.state.failures;
+    summary.verdict_changes = verdicts.changes;
     summary
 }

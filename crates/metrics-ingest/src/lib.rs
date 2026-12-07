@@ -7,6 +7,7 @@ pub mod cli;
 pub mod consume;
 pub mod consumer_settings;
 pub mod decode;
+pub mod heartbeat;
 pub mod host;
 pub mod insert;
 pub mod model;

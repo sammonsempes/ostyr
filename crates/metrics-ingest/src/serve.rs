@@ -5,11 +5,13 @@ use crate::agent_writer::{log_notice, monotonic_seconds, pg_write, start_writer,
 use crate::cardinality::CardinalityState;
 use crate::consume::{clickhouse_store, run_loop, Hooks, MAX_LOOP_CYCLES};
 use crate::consumer_settings::{open_engines, validate_audit_file, ConsumerFile, ConsumerSettingsError, OpenError};
+use crate::heartbeat::{check_heartbeat_setting, heartbeat_others, real_now, Beating};
 use crate::types::StopFlag;
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::model::{NewEntry, Record};
 use core_config::error::{ConfigError, WatchError};
+use core_config::heartbeat::{beat_if_reached, remove_stale, HeartbeatError};
 use core_config::load::load_file;
 use core_config::reload::{bounded_parameter, current_config, RELOAD_DECLARED_KEYS};
 use core_config::signal::reload_on_signals;
@@ -67,6 +69,8 @@ pub enum ServeError {
     Watch(#[from] WatchError),
     #[error("{0}")]
     Config(#[from] ConfigError),
+    #[error("the heartbeat file is refused: {0}")]
+    Heartbeat(#[from] HeartbeatError),
     #[error("{0}")]
     Nats(#[from] NatsError),
     #[error("cannot register the signal handlers: {0}")]
@@ -180,6 +184,10 @@ pub fn run(arguments: &[String], stop: &StopFlag, max_cycles: u64) -> Result<Exi
 pub fn serve_file(path: &Path, stop: &StopFlag, max_cycles: u64) -> Result<Exit, ServeError> {
     let file = load_file::<ConsumerFile>(path)?;
     validate_audit_file(&file.audit_file)?;
+    check_heartbeat_setting(&file, path)?;
+    let protected: Vec<&Path> = heartbeat_others(&file).into_iter().chain([path]).collect();
+    file.heartbeat_file.iter().try_for_each(|heartbeat| remove_stale(heartbeat, &protected))?;
+    let heartbeat_path = file.heartbeat_file.clone();
     let log = Arc::new(open_file_log(&file.audit_file)?);
     let engines = open_engines(path.to_path_buf(), file, &audit_to_file(&log))?;
     let debounce = Duration::from_millis(DEBOUNCE_MILLIS);
@@ -198,10 +206,16 @@ pub fn serve_file(path: &Path, stop: &StopFlag, max_cycles: u64) -> Result<Exit,
         Arc::new(monotonic_seconds),
         CMDB_QUEUE_CAPACITY,
     )?;
+    let beating = Beating {
+        path: heartbeat_path.as_deref(),
+        now: &real_now,
+        touch: beat_if_reached,
+    };
     let hooks = Hooks {
         now: &now_nanos,
         sleep: &|delay: Duration| sleep(delay),
         send: &clickhouse_store,
+        beating: &beating,
         max_cycles,
     };
     let watched = Arc::clone(stop);
