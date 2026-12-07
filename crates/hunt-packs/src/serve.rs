@@ -5,7 +5,7 @@ use crate::backend::execute;
 use crate::clock::Reading;
 use crate::error::shown_text;
 use crate::finding_alerts::Publication;
-use crate::heartbeat::{remove_stale_heartbeat, touch_heartbeat, Heartbeat};
+use crate::heartbeat::{note_clickhouse, note_pg, remove_stale_heartbeat, touch_heartbeat, Heartbeat};
 use crate::model::HuntPack;
 use crate::publish::{check_alerts_current, publish_pg};
 use crate::reconnect::{live_client, Link};
@@ -21,7 +21,7 @@ use crate::tick::Hooks;
 use crate::types::{EarlyReload, InterruptWait, PublishFuture, ReaderRunFn, SleepFuture, StopFn};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
-use core_config::heartbeat::HeartbeatState;
+use core_config::heartbeat::{round_start, HeartbeatState, VerdictState};
 use core_config::load::load_file;
 use core_config::reload::{current_config, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::SharedAuditFn;
@@ -336,14 +336,34 @@ pub async fn serve_rounds(
         failures: 0,
         retry_at: None,
     }));
-    let mut exec = |scope: &TenantScope, sql: &'static str, params: Vec<Param>| store_execute(&link, &shared_pg, scope.clone(), sql, params);
-    let mut runner = |pack: &HuntPack, tenant: &str, end: i64| run_either(&current_config(engine), pack, tenant, end);
+    let record = Arc::new(Mutex::new(round_start()));
+    let mut exec = |scope: &TenantScope, sql: &'static str, params: Vec<Param>| {
+        let noted = Arc::clone(&record);
+        let pending = store_execute(&link, &shared_pg, scope.clone(), sql, params);
+        async move {
+            let result = pending.await;
+            note_pg(&noted, &result);
+            result
+        }
+    };
+    let mut runner = |pack: &HuntPack, tenant: &str, end: i64| {
+        let result = run_either(&current_config(engine), pack, tenant, end);
+        note_clickhouse(&record, &result);
+        result
+    };
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let flag = stop_rx.clone();
     let stopped = move || *flag.borrow();
     let publish_flag = stop_rx.clone();
-    let mut publisher =
-        |publication: Publication| -> PublishFuture { publish_owned(Arc::clone(&link), Arc::clone(&shared_pg), publish_flag.clone(), publication) };
+    let mut publisher = |publication: Publication| -> PublishFuture {
+        let noted = Arc::clone(&record);
+        let pending = publish_owned(Arc::clone(&link), Arc::clone(&shared_pg), publish_flag.clone(), publication);
+        Box::pin(async move {
+            let result = pending.await;
+            note_pg(&noted, &result);
+            result
+        })
+    };
     let mut hooks = Hooks {
         run: &mut runner,
         due: due_runs,
@@ -358,9 +378,11 @@ pub async fn serve_rounds(
     let mut heartbeat = Heartbeat {
         path: current_config(engine).heartbeat_file.clone(),
         state: HeartbeatState::default(),
+        verdict: VerdictState::default(),
     };
     touch_heartbeat(&mut heartbeat);
     let mut live = Liveness {
+        record: &record,
         stop: &mut stop_rx,
         heartbeat: &mut heartbeat,
     };
