@@ -1,5 +1,7 @@
 mod app;
 mod harness;
+#[cfg(unix)]
+mod heartbeat;
 mod limiter;
 mod proxy;
 mod publish;
