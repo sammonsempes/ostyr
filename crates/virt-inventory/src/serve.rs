@@ -2,6 +2,7 @@
 
 use crate::error::{RoundError, ServiceError};
 use crate::hangup::{arm_hangup, follow_hangup};
+use crate::heartbeat::{conclude_round, initial_heartbeat, next_pause, pause_beating, remove_stale_heartbeat};
 use crate::model::{Context, Live, RoundReport};
 use crate::service::{load_live, open_live_engine, production_round, round_entry, ROUND_KEYS};
 use crate::stop::{arm_stops, follow_stops};
@@ -146,6 +147,7 @@ pub async fn serve(
 ) -> Result<usize, Box<dyn Error>> {
     let mut done = 0;
     let mut stopped = false;
+    let mut heartbeat = initial_heartbeat(current_config(engine).service.heartbeat_file.clone());
     while !stopped && done < max_rounds.min(MAX_ROUNDS) {
         stopped = stop_pending(interrupted).await?;
         if !stopped {
@@ -159,16 +161,10 @@ pub async fn serve(
             log_round(&result);
             append_declared(audit, round_entry(&live.fetch.cluster, &result), &ROUND_KEYS)?;
             done += 1;
+            conclude_round(&mut heartbeat, &result);
             if done < max_rounds.min(MAX_ROUNDS) {
-                let interval = Duration::from_secs(current_config(engine).service.interval_seconds);
-                stopped = tokio::select! {
-                    biased;
-                    waited = &mut *interrupted => {
-                        waited?;
-                        true
-                    }
-                    () = wait(interval) => false,
-                };
+                let interval = next_pause(&heartbeat.health, Duration::from_secs(current_config(engine).service.interval_seconds));
+                stopped = pause_beating(wait, interval, interrupted, &mut heartbeat).await?;
             }
         }
     }
@@ -222,6 +218,7 @@ pub async fn start(settings_file: &Path, round: RoundFn, wait: WaitFn, max_round
     let hangup = arm_hangup()?;
     let stops = arm_stops()?;
     let baseline = load_live(settings_file)?;
+    remove_stale_heartbeat(&baseline, settings_file)?;
     let audit = Arc::new(open_file_log(&baseline.service.audit_file)?);
     let pg = load_pg_settings(&baseline.service.pg_settings)?;
     let watched = [settings_file.to_path_buf(), baseline.service.fetch_settings.clone()];

@@ -38,6 +38,9 @@ use virt_inventory::types::{InterruptWait, RoundFuture, WaitFuture};
 const THREE_ROUNDS: usize = 3;
 
 
+const RETRY_CAP_SECONDS: u64 = 300;
+
+
 const TWO_ROUNDS: usize = 2;
 
 
@@ -305,6 +308,53 @@ async fn a_failed_round_is_audited_and_the_interval_still_runs_between_rounds() 
     let done = serve(&open.engine, &open.audit, &pg, failing_round, at_once, THREE_ROUNDS, &mut never).await?;
     assert_eq!(done, THREE_ROUNDS);
     assert_eq!(records_in(&site.audit_file)?.len(), THREE_ROUNDS);
+    Ok(())
+}
+
+
+fn only_the_retry_cap(duration: Duration) -> WaitFuture {
+    Box::pin(async move {
+        if duration != Duration::from_secs(RETRY_CAP_SECONDS) {
+            pending::<()>().await;
+        }
+    })
+}
+
+
+#[tokio::test]
+async fn the_wait_after_a_failed_round_is_capped_at_the_retry_limit_whatever_the_interval() -> TestResult {
+    let dir = tempdir()?;
+    let site = write_site(dir.path(), 1, "", 1, "", "")?;
+    edit(&site.settings_file, "interval_seconds: 60", "interval_seconds: 3600")?;
+    let open = open_for(&site)?;
+    let pg = load_pg_settings(&dir.path().join("pg.yaml"))?;
+    let mut never: InterruptWait = Box::pin(pending());
+    let done = timeout(
+        HANG_GUARD,
+        serve(&open.engine, &open.audit, &pg, failing_round, only_the_retry_cap, TWO_ROUNDS, &mut never),
+    )
+    .await??;
+    assert_eq!(done, TWO_ROUNDS);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_change_of_the_heartbeat_file_is_a_start_only_refusal() -> TestResult {
+    let dir = tempdir()?;
+    let beats = tempdir()?;
+    let site = write_site(dir.path(), 1, "", 1, "", "")?;
+    let open = open_for(&site)?;
+    let before = fs::read_to_string(&site.settings_file)?;
+    fs::write(
+        &site.settings_file,
+        format!("{before}heartbeat_file: {}\n", beats.path().join("beat").display()),
+    )?;
+    let outcome = reload(&open.engine);
+    assert!(
+        matches!(&outcome, ReloadOutcome::Refused { reason } if reason.contains("heartbeat_file")),
+        "{outcome:?}"
+    );
     Ok(())
 }
 

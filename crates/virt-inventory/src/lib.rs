@@ -6,6 +6,7 @@ pub mod diff;
 pub mod error;
 pub mod fetch;
 pub mod hangup;
+pub mod heartbeat;
 pub mod inventory;
 pub mod limits;
 pub mod model;

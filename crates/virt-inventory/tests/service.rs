@@ -87,6 +87,7 @@ fn settings_of(interval_seconds: u64, max_assets: usize, max_child_rows: usize) 
         interval_seconds,
         max_assets,
         max_child_rows,
+        heartbeat_file: None,
     }
 }
 

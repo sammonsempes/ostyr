@@ -14,17 +14,19 @@ mod types;
 use payloads::{ADMIN, AUDITOR, RESOURCES};
 use pg_fake::fake::{Fake, Reply};
 use site::{applying, pg_with, write_site, Site};
+use socket2::{Domain, Socket, Type};
 use stand_in::{reply, spawn_stand_in, Hold, Reply as StandInReply, StandIn};
 use std::error::Error;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::{spawn, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tempfile::{tempdir, TempDir};
 use types::TestResult;
 
@@ -477,5 +479,121 @@ async fn the_start_logs_the_legacy_mac_count_of_the_tenant() -> TestResult {
     let line = tokio::task::block_in_place(|| wait_for_line(&mut running, "cmdb.mac_legacy count=3"))?;
     assert!(line.contains("tenant=acme"), "{line}");
     tokio::task::block_in_place(|| stop_with(&mut running, "-TERM"))?;
+    Ok(())
+}
+
+
+const A_DAY: Duration = Duration::from_secs(86_400);
+
+
+const FRESH_AFTER: Duration = Duration::from_secs(172_800);
+
+
+const OWNER_ONLY: u32 = 0o600;
+
+
+fn aged_heartbeat(path: &Path) -> TestResult {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(OWNER_ONLY)
+        .open(path)?
+        .set_modified(SystemTime::UNIX_EPOCH + A_DAY)?;
+    Ok(())
+}
+
+
+fn heartbeat_is_fresh(path: &Path) -> bool {
+    fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|time| time > SystemTime::UNIX_EPOCH + FRESH_AFTER)
+}
+
+
+fn heartbeat_line(beats: &TempDir) -> String {
+    format!("heartbeat_file: {}\n", beats.path().join("beat").display())
+}
+
+
+fn held_port() -> Result<(Socket, u16), Box<dyn Error>> {
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    socket.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())?;
+    let port = socket.local_addr()?.as_socket().ok_or("no port")?.port();
+    Ok((socket, port))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_service_touches_the_heartbeat_after_an_ok_round_and_replaces_a_stale_one_at_start() -> TestResult {
+    let dir = tempdir()?;
+    let beats = tempdir()?;
+    let beat = beats.path().join("beat");
+    aged_heartbeat(&beat)?;
+    let (fake, pg_ca) = pg_with(applying()).await?;
+    let stand_in = spawn_stand_in(vec![reply(OK, AUDITOR), reply(OK, RESOURCES)])?;
+    let site = write_site(dir.path(), fake.port, &pg_ca, stand_in.port, &stand_in.ca_pem, &heartbeat_line(&beats))?;
+    let mut running = spawn_service(&site.settings_file)?;
+    let line = tokio::task::block_in_place(|| wait_for_line(&mut running, ROUND_DONE))?;
+    tokio::task::block_in_place(|| stop_with(&mut running, "-TERM"))?;
+    assert!(line.contains(ROUND_DONE), "{line}");
+    assert!(heartbeat_is_fresh(&beat));
+    assert_eq!(fs::metadata(&beat)?.len(), 0);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_token_leaves_no_heartbeat_and_removes_the_stale_one() -> TestResult {
+    let dir = tempdir()?;
+    let beats = tempdir()?;
+    let beat = beats.path().join("beat");
+    aged_heartbeat(&beat)?;
+    let (fake, pg_ca) = pg_with(applying()).await?;
+    let stand_in = spawn_stand_in(vec![reply(OK, ADMIN)])?;
+    let site = write_site(dir.path(), fake.port, &pg_ca, stand_in.port, &stand_in.ca_pem, &heartbeat_line(&beats))?;
+    let mut running = spawn_service(&site.settings_file)?;
+    tokio::task::block_in_place(|| wait_for_line(&mut running, ROUND_FAILED))?;
+    tokio::task::block_in_place(|| stop_with(&mut running, "-TERM"))?;
+    assert!(fs::symlink_metadata(&beat).is_err());
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_connection_to_the_source_leaves_no_heartbeat() -> TestResult {
+    let dir = tempdir()?;
+    let beats = tempdir()?;
+    let (fake, pg_ca) = pg_with(applying()).await?;
+    let (held, port) = held_port()?;
+    let site = write_site(dir.path(), fake.port, &pg_ca, port, "", &heartbeat_line(&beats))?;
+    let mut running = spawn_service(&site.settings_file)?;
+    tokio::task::block_in_place(|| wait_for_line(&mut running, ROUND_FAILED))?;
+    tokio::task::block_in_place(|| stop_with(&mut running, "-TERM"))?;
+    assert!(fs::symlink_metadata(beats.path().join("beat")).is_err());
+    drop(held);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_sync_leaves_no_heartbeat() -> TestResult {
+    let dir = tempdir()?;
+    let beats = tempdir()?;
+    let (fake, pg_ca) = pg_with(Arc::new(|sql| {
+        if sql == cmdb::store::APPLY_SQL {
+            Reply::Error("XX000")
+        } else {
+            Reply::Done
+        }
+    }))
+    .await?;
+    let stand_in = spawn_stand_in(vec![reply(OK, AUDITOR), reply(OK, RESOURCES)])?;
+    let site = write_site(dir.path(), fake.port, &pg_ca, stand_in.port, &stand_in.ca_pem, &heartbeat_line(&beats))?;
+    let mut running = spawn_service(&site.settings_file)?;
+    tokio::task::block_in_place(|| wait_for_line(&mut running, ROUND_FAILED))?;
+    tokio::task::block_in_place(|| stop_with(&mut running, "-TERM"))?;
+    assert!(fs::symlink_metadata(beats.path().join("beat")).is_err());
+    assert!(fs::read_to_string(&site.audit_file)?.contains("\"round_error\":\"sync_failed\""));
     Ok(())
 }
