@@ -946,62 +946,93 @@ init_renders_the_passkey_files() {
 readonly WAF_DOCKERFILE="${STATIC_TEST_WAF_DOCKERFILE:-$COMPOSE_DIR/image/waf.Dockerfile}"
 readonly WAF_BOOTSTRAP_FILE="${STATIC_TEST_WAF_BOOTSTRAP_FILE:-$COMPOSE_DIR/image/waf-bootstrap.json}"
 readonly WAF_BOOTSTRAP='{"admin":{"listen":"unix//var/lib/ostyr-waf-admin/admin/caddy-admin.sock","config":{"persist":false}}}'
-readonly CADDY_DEB_DIGEST=3a71aa97c7d85ea7a285717601306bf45d6f701073875ab689e893fabf6a819c
-readonly CADDY_BINARY_DIGEST=9681d054b6e5137d53f6d027188b349e0603fd12ea6334bd0d49da6755432f1b
+readonly CADDY_DIR="${STATIC_TEST_CADDY_DIR:-$COMPOSE_DIR/image/caddy}"
+readonly CADDY_SCRIPT_FILE="${STATIC_TEST_CADDY_SCRIPT_FILE:-$CADDY_DIR/build-caddy.sh}"
+readonly CADDY_MODULES_FILE="${STATIC_TEST_CADDY_MODULES_FILE:-$CADDY_DIR/modules.env}"
+readonly GO_SUM_FILE="${STATIC_TEST_GO_SUM_FILE:-$CADDY_DIR/go.sum}"
+readonly PINS_FILE="${STATIC_TEST_PINS_FILE:-$COMPOSE_DIR/../../lab/images/pins.tsv}"
+readonly CADDY_MODULES_LIST="${STATIC_TEST_CADDY_MODULES_LIST:-$TESTS_DIR/expected-caddy-modules.txt}"
+readonly CADDY_MODULES_LIST_DIGEST=06d4487947e707649c358b1e43e7065335cf0b06730adf99980c7e36d6b62e7c
+readonly CADDY_BINARY_DIGEST=8b918a3f946b31b7aa57dcf5fc6baa2ed762706b96aa6bbc614c72a5027dda98
+readonly GO_SUM_DIGEST=28949879f3716a27b24337644dff49cd464b1726e0bbf45eee0c75550d0cbc61
+readonly UBUNTU_INDEX_DIGEST=168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+readonly CADDY_SCRIPT_ENVIRONMENT='export CGO_ENABLED=0
+export PATH="$go_root/bin:$work_dir/gopath/bin:$PATH"
+export GOPATH="$work_dir/gopath" GOCACHE="$work_dir/gocache" GOTOOLCHAIN=local
+export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GONOSUMDB='"''"' GONOSUMCHECK='"''"' GOPRIVATE='"''"' GOINSECURE='"''"' GONOPROXY='"''"' GOFLAGS='"''"'
+export TMPDIR="$work_dir/xcaddy-tmp"
+GOFLAGS=-mod=readonly go build -trimpath -ldflags '"'-w -s'"' -o "$output" .'
+readonly CADDY_MODULES='CADDY_MODULE=github.com/caddyserver/caddy/v2
+CADDY_VERSION=v2.11.9
+XCADDY_MODULE=github.com/caddyserver/xcaddy
+XCADDY_VERSION=v0.4.7
+BOUNCER_MODULE=github.com/hslatman/caddy-crowdsec-bouncer
+BOUNCER_VERSION=v0.15.1'
 
 bootstrap_is_pinned() {
     [[ "$(cat "$WAF_BOOTSTRAP_FILE"; printf x)" == "$WAF_BOOTSTRAP"x ]] && grep -qxF 'COPY --chown=0:0 bootstrap.json /etc/ostyr-waf/bootstrap.json' "$WAF_DOCKERFILE"
 }
 
 waf_image_is_pinned() {
-    local expected
-    expected="$(printf '%s\n' "$(head -n 1 "$DOCKERFILE")" \
-        'COPY --chown=0:0 caddy /usr/bin/caddy' \
+    local expected platform_from
+    platform_from="$(head -n 1 "$DOCKERFILE")"
+    expected="$(printf '%s\n' "$platform_from AS ca-bundle" \
+        "FROM ubuntu:24.04@sha256:$UBUNTU_INDEX_DIGEST AS caddy-build" \
+        'COPY --from=ca-bundle /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt' \
+        'COPY go.tar.gz /tmp/go.tar.gz' \
+        'COPY caddy-build/ /build/src/' \
+        'RUN mkdir /opt/go /out && tar -xzf /tmp/go.tar.gz -C /opt/go --strip-components=1 && bash /build/src/build-caddy.sh /opt/go /build/work /out/caddy' \
+        "RUN chmod 0755 /out/caddy && echo \"$CADDY_BINARY_DIGEST  /out/caddy\" | sha256sum --check -" \
+        "$platform_from" \
+        'COPY --from=caddy-build --chown=0:0 /out/caddy /usr/bin/caddy' \
         'COPY --chown=0:0 ostyr-waf /usr/local/bin/ostyr-waf' \
         'COPY --chown=0:0 bootstrap.json /etc/ostyr-waf/bootstrap.json' \
         'COPY --chown=61183:61183 admin-state/ /var/lib/ostyr-waf-admin/' \
         'COPY --chown=61183:61183 waf-state/ /var/lib/ostyr-waf/' \
         'USER 61183:61183')"
-    [[ "$(cat "$WAF_DOCKERFILE")" == "$expected" && "$(head -n 1 "$WAF_DOCKERFILE")" == FROM\ gcr.io/distroless/cc-debian13:nonroot@sha256:* ]] \
+    [[ "$(cat "$WAF_DOCKERFILE")" == "$expected" && "$platform_from" == FROM\ gcr.io/distroless/cc-debian13:nonroot@sha256:* ]] \
         && [[ -z "$(grep -iE 'caddy|waf' "$DOCKERFILE" || true)" ]] \
-        && grep -qxF "readonly CADDY_DEB_SHA256=$CADDY_DEB_DIGEST" "$BUILD_FILE" && grep -qxF "readonly CADDY_BINARY_SHA256=$CADDY_BINARY_DIGEST" "$BUILD_FILE" \
-        && grep -qxF 'readonly CADDY_DEB_URL="https://launchpad.net/ubuntu/+archive/primary/+files/$CADDY_DEB"' "$BUILD_FILE" \
-        && grep -qxF 'readonly CADDY_DEB=caddy_2.6.2-6ubuntu0.24.04.3_amd64.deb' "$BUILD_FILE" \
-        && grep -qxF '    dpkg-deb --fsys-tarfile "$private" | tar -xOf - ./usr/bin/caddy >"$binary"' "$BUILD_FILE" \
-        && grep -qxF '    chmod 0755 "$binary"' "$BUILD_FILE" && grep -qxF '    docker build -t ostyr-waf:local "$OUT_DIR/waf"' "$BUILD_FILE" \
-        && [[ -z "$(sed -n '/^fetch_caddy() {$/,/^}$/p' "$BUILD_FILE" | grep -E '(^|[^a-z])ln( |$)' || true)" ]]
+        && [[ "$(awk -F'\t' '$1 == "ubuntu-index" {print $2}' "$PINS_FILE")" == "$UBUNTU_INDEX_DIGEST" ]] \
+        && [[ -z "$(grep -iE 'launchpad|dpkg-deb|gpgv|CADDY_DEB|fetch_caddy' "$BUILD_FILE" || true)" ]] \
+        && grep -qxF '    fetch_go' "$BUILD_FILE" && grep -qxF '    cp -R "$COMPOSE_DIR/image/caddy" "$OUT_DIR/waf/caddy-build"' "$BUILD_FILE" \
+        && grep -qxF '    docker build -t ostyr-waf:local "$OUT_DIR/waf"' "$BUILD_FILE"
 }
 
-fetch_caddy_enforces_both_digests() {
-    local work outcome=0 binary_digest zeros
+caddy_build_is_pinned() {
+    [[ "$(grep -E '^(export |GOFLAGS=)' "$CADDY_SCRIPT_FILE")" == "$CADDY_SCRIPT_ENVIRONMENT" ]] \
+        && [[ "$(grep -vE '^#' "$CADDY_SCRIPT_FILE" | grep -cE 'go (build|install)|GO[A-Z]*=|CGO')" -eq 5 ]] \
+        && [[ "$(cat "$CADDY_MODULES_FILE")" == "$CADDY_MODULES" ]] \
+        && [[ "$(sha256sum <"$GO_SUM_FILE" | cut -d' ' -f1)" == "$GO_SUM_DIGEST" ]] \
+        && [[ "$(awk -F'\t' '$1 == "waf-go" {print $2}' "$PINS_FILE")" == 9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec ]] \
+        && [[ -z "$(find "$CADDY_DIR" -mindepth 1 ! -name build-caddy.sh ! -name modules.env ! -name go.mod ! -name go.sum -print)" ]]
+}
+
+fetch_go_enforces_the_pinned_digest() {
+    local work outcome=0 zeros
     zeros="$(printf '0%.0s' {1..64})"
     mkdir -p "$COMPOSE_DIR/../../target"
-    work="$(mktemp -d "$COMPOSE_DIR/../../target/fetch-caddy.XXXXXX")"
-    mkdir -p "$work/pkg/usr/bin" "$work/pkg/DEBIAN" "$work/out/waf" "$work/dl"
-    printf 'Package: caddy\nVersion: 1\nArchitecture: amd64\nMaintainer: x <x@example.test>\nDescription: x\n' >"$work/pkg/DEBIAN/control"
-    printf 'fake caddy\n' >"$work/pkg/usr/bin/caddy"
-    chmod 0600 "$work/pkg/usr/bin/caddy"
-    dpkg-deb --build "$work/pkg" "$work/dl/caddy.deb" >/dev/null 2>&1 || outcome=1
-    sed -n '/^digest_of() {$/,/^}$/p;/^fetch_caddy() {$/,/^}$/p' "$BUILD_FILE" >"$work/functions.sh"
-    binary_digest="$(sha256sum "$work/pkg/usr/bin/caddy" | cut -d' ' -f1)"
-    printf 'set -euo pipefail\nDOWNLOAD_DIR=%s/dl\nOUT_DIR=%s/out\nCADDY_DEB=caddy.deb\nCADDY_DEB_URL=http://127.0.0.1:9/none\nCADDY_DEB_SHA256=%s\nCADDY_BINARY_SHA256=%s\n' \
-        "$work" "$work" "$(sha256sum "$work/dl/caddy.deb" | cut -d' ' -f1)" "$binary_digest" >"$work/good.sh"
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/fetch-go.XXXXXX")"
+    mkdir -p "$work/out/waf" "$work/dl"
+    printf 'fake go\n' >"$work/dl/go.tar.gz"
+    sed -n '/^digest_of() {$/,/^}$/p;/^pin_field() {$/,/^}$/p;/^fetch_go() {$/,/^}$/p' "$BUILD_FILE" >"$work/functions.sh"
+    printf 'waf-go\t%s\tgo.tar.gz\t2026-12-07\thttp://127.0.0.1:9/none\n' "$(sha256sum "$work/dl/go.tar.gz" | cut -d' ' -f1)" >"$work/pins.tsv"
+    printf 'set -euo pipefail\nDOWNLOAD_DIR=%s/dl\nOUT_DIR=%s/out\nPINS_FILE=%s/pins.tsv\nGO_PIN_ROW=waf-go\n' "$work" "$work" "$work" >"$work/good.sh"
     cat "$work/functions.sh" >>"$work/good.sh"
-    printf 'fetch_caddy\n' >>"$work/good.sh"
+    printf 'fetch_go\n' >>"$work/good.sh"
     bash "$work/good.sh" >"$work/good.log" 2>&1 || outcome=1
-    [[ "$(stat -c %a "$work/out/waf/caddy")" == 755 && "$(cat "$work/out/waf/caddy")" == 'fake caddy' && -f "$work/dl/caddy.deb" && "$(ls "$work/out/waf")" == caddy ]] || outcome=1
-    rm -f "$work/out/waf/caddy"
-    sed "s|^CADDY_DEB_SHA256=.*|CADDY_DEB_SHA256=$zeros|" "$work/good.sh" >"$work/bad-deb.sh"
-    if bash "$work/bad-deb.sh" >"$work/bad-deb.log" 2>&1 || ! grep -q "$work/dl/caddy.deb" "$work/bad-deb.log" || [[ -e "$work/dl/caddy.deb" || -e "$work/out/waf/caddy" ]]; then
-        outcome=1
-    fi
-    dpkg-deb --build "$work/pkg" "$work/dl/caddy.deb" >/dev/null 2>&1 || outcome=1
-    sed "s|^CADDY_BINARY_SHA256=.*|CADDY_BINARY_SHA256=$zeros|" "$work/good.sh" >"$work/bad-binary.sh"
-    if bash "$work/bad-binary.sh" >"$work/bad-binary.log" 2>&1 || ! grep -q "$work/dl/caddy.deb" "$work/bad-binary.log" || [[ -e "$work/dl/caddy.deb" || -e "$work/out/waf/caddy" ]]; then
+    [[ "$(cat "$work/out/waf/go.tar.gz")" == 'fake go' && -f "$work/dl/go.tar.gz" ]] || outcome=1
+    rm -f "$work/out/waf/go.tar.gz"
+    sed -i "s|\t[0-9a-f]\{64\}\t|\t$zeros\t|" "$work/pins.tsv"
+    if bash "$work/good.sh" >"$work/bad.log" 2>&1 || ! grep -q "$work/dl/go.tar.gz" "$work/bad.log" || [[ -e "$work/dl/go.tar.gz" || -e "$work/out/waf/go.tar.gz" ]]; then
         outcome=1
     fi
     rm -rf "$work"
     [[ "$outcome" -eq 0 ]]
+}
+
+caddy_modules_listed() {
+    [[ "$(sha256sum <"$CADDY_MODULES_LIST" | cut -d' ' -f1)" == "$CADDY_MODULES_LIST_DIGEST" ]] \
+        && grep -qxF http.handlers.appsec "$CADDY_MODULES_LIST" && grep -qxF http.handlers.crowdsec "$CADDY_MODULES_LIST" && grep -qxF crowdsec "$CADDY_MODULES_LIST"
 }
 
 waf_state_dirs_are_private() {
@@ -1011,7 +1042,7 @@ waf_state_dirs_are_private() {
     stage="$work/out"
     mkdir -p "$stage/waf" "$work/functions"
     {
-        printf 'COMPOSE_DIR=%s\nOUT_DIR=%s\nfetch_caddy() { :; }\n' "$COMPOSE_DIR" "$stage"
+        printf 'COMPOSE_DIR=%s\nOUT_DIR=%s\nfetch_go() { :; }\n' "$COMPOSE_DIR" "$stage"
         sed -n '/^build_waf_context() {$/,/^}$/p' "$BUILD_FILE"
         printf 'mkdir -p "%s/target/release"\ntouch "%s/target/release/ostyr-waf"\ncd "%s"\nbuild_waf_context\n' "$work" "$work" "$work"
     } >"$work/functions/run.sh"
@@ -2087,8 +2118,10 @@ expect "init.sh renders the relying party file and the store key once, refuses a
 expect "the zitadelinit script turns on permissionCheckV2 in the feature PUT and reads it back, refusing by name when it did not stick" zitadelinit_sets_permission_check_v2
 expect "the zitadelinit script provisions the enrolment user, role, token and pins as written (checks before any write, token off argv and out of the settings directory, expiry read back)" zitadelinit_provisions_the_enrolment_user
 expect "the WAF bootstrap file is exactly the pinned Caddy admin socket configuration with persistence off" bootstrap_is_pinned
-expect "the WAF image has the pinned Caddy, ostyr-waf, the bootstrap file and private directories for uid 61183 only, and the platform image holds none of it" waf_image_is_pinned
-expect "build.sh refuses a Caddy package or binary whose SHA-256 differs from the pinned one, names and deletes the file" fetch_caddy_enforces_both_digests
+expect "the WAF image builds the pinned Caddy from source, holds ostyr-waf, the bootstrap file and private directories for uid 61183 only, and the platform image holds none of it" waf_image_is_pinned
+expect "the shared Caddy build source pins its environment, versions, go.sum and Go toolchain row, and holds no other file" caddy_build_is_pinned
+expect "the committed caddy list-modules output is the pinned one and holds the CrowdSec bouncer and AppSec modules (layer4 is a named residual)" caddy_modules_listed
+expect "build.sh refuses a Go toolchain whose SHA-256 differs from the pins.tsv row, names and deletes the file" fetch_go_enforces_the_pinned_digest
 expect "build.sh makes the WAF state directories 0700 even under umask 022 (the real staging function run in scratch)" waf_state_dirs_are_private
 expect "the real init.sh writes secrets/waf with the golden routes and settings, a P-256 front certificate for the host alone, exact owners, modes and links, and refuses each deviation" waf_files_match_golden
 expect "the uid pin admits the waf group at 61183 and nothing else in 60706 to 61183" uid_pin_handles_the_waf_range

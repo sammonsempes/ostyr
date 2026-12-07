@@ -12,3 +12,4 @@ waf-go	9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec	go1.26.1
 waf-crowdsec-key	cd5729fe6f95d29efc48f1cfe63e0d4a3088506cf99f3cf74b572c4b70429980	crowdsec-gpgkey.asc	2026-12-04	https://packagecloud.io/crowdsec/crowdsec/gpgkey
 waf-crowdsec-deb	d534ad21e6eed3d82a8fd748fa19f34970e95bfccd99735c0ebebcbad1e6366e	crowdsec_1.8.2_amd64.deb	2026-12-04	https://packagecloud.io/crowdsec/crowdsec/ubuntu/pool/noble/main/c/crowdsec/crowdsec_1.8.2_amd64.deb
 waf-hub-index	18a8914b34fa8ca82d2cc6ca1b9d60a111c2b0c2fbc7f0497f640ebab22bafa2	crowdsec-hub-index.json	2026-12-04	https://cdn-hub.crowdsec.net/crowdsecurity/
+ubuntu-index	168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391	ubuntu-24.04-index	2026-12-07	https://registry-1.docker.io/v2/library/ubuntu/manifests/24.04
