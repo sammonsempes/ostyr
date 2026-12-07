@@ -1,5 +1,5 @@
 use crate::fixture::{config_in, seed_reader, Fixture};
-use crate::http::{audit_lines, client, login_body, send_from};
+use crate::http::{audit_lines, client, guarded, login_body, send_from};
 use crate::logging::capture_dispatch;
 use crate::types::{TestError, TestResult};
 use axum::body::{Body, Bytes};
@@ -17,7 +17,6 @@ use data_encoding::HEXLOWER;
 use sha2::{Digest, Sha256};
 use std::convert::Infallible;
 use std::fs::{self, File};
-use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -27,9 +26,6 @@ use tokio::task::JoinHandle;
 use tokio_stream::StreamExt;
 use tower::ServiceExt;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
-
-
-const HANG_GUARD: Duration = Duration::from_secs(120);
 
 
 const BLOCKING_GUARD: Duration = Duration::from_secs(20);
@@ -211,13 +207,6 @@ fn counted_body(reads: &Arc<AtomicUsize>) -> Body {
         counter.fetch_add(1, Ordering::SeqCst);
         Ok::<Bytes, Infallible>(Bytes::from(vec![u8::MIN; CHUNK_BYTES]))
     }))
-}
-
-
-async fn guarded<Output>(work: impl Future<Output = Output>) -> Result<Output, TestError> {
-    tokio::time::timeout(HANG_GUARD, work)
-        .await
-        .map_err(|_| "hang guard: the test did not finish".into())
 }
 
 

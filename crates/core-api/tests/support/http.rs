@@ -5,8 +5,13 @@ use axum::extract::ConnectInfo;
 use axum::http::{Request, Response};
 use axum::Router;
 use std::fs;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
 use tower::ServiceExt;
+
+
+pub const HANG_GUARD: Duration = Duration::from_secs(120);
 
 
 pub const CLIENT_PORT: u16 = 40_000;
@@ -34,7 +39,14 @@ pub fn request(method: &str, path: &str, token: Option<&str>, body: Body) -> Res
 
 pub async fn send_from(router: &Router, source: SocketAddr, mut request: Request<Body>) -> Result<Response<Body>, TestError> {
     request.extensions_mut().insert(ConnectInfo(source));
-    Ok(router.clone().oneshot(request).await?)
+    Ok(guarded(router.clone().oneshot(request)).await??)
+}
+
+
+pub async fn guarded<Output>(work: impl Future<Output = Output>) -> Result<Output, TestError> {
+    tokio::time::timeout(HANG_GUARD, work)
+        .await
+        .map_err(|_| "hang guard: the test did not finish".into())
 }
 
 
