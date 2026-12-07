@@ -31,6 +31,7 @@ use tokio::sync::watch::channel;
 use tracing::Level;
 use types::TestResult;
 use vuln_match::clickhouse::read_over_http;
+use vuln_match::heartbeat::Heartbeat;
 use vuln_match::serve::{
     exit_with, interrupted_now, micros_since_epoch, one_round, pause, plain_hooks, run, serve_rounds, serving_with, spawn_signal_worker, start,
     system_now_micros, Environment, Hooks, ServeError, Stop, DEBOUNCE, EXIT_ROUND_CAP, LOG_OFF_TARGETS,
@@ -76,15 +77,17 @@ fn inputs_of<'a>(settings: &'a ServiceSettings, loaded: &'a Loaded) -> Inputs<'a
         settings,
         loaded,
         read_source: &read_over_http,
+        pulse: &|| (),
     }
 }
 
 
-fn environment() -> Environment<'static> {
+fn environment(heartbeat: &Mutex<Heartbeat>) -> Environment<'_> {
     Environment {
         now: &fixed_now,
         wait: &never_wakes,
         read_source: &read_over_http,
+        heartbeat,
     }
 }
 
@@ -322,6 +325,7 @@ async fn a_store_that_cannot_be_reached_runs_no_round_and_the_service_retries() 
     let (loaded, _degraded) = refresh(Loaded::default(), &settings);
     let report = one_round(&pg, &tenant_scope(TENANT)?, &inputs_of(&settings, &loaded), NOW, &stop).await;
     assert!(report.skipped);
+    assert_eq!(report.unhealthy, Some(vuln_match::heartbeat::STORE_UNREACHABLE));
     drop(closed);
     Ok(())
 }
@@ -339,7 +343,7 @@ async fn rounds_stop_at_the_flag_and_a_wait_is_cut_short_by_it() -> TestResult {
     let (sender, mut stop) = channel(false);
     sender.send_replace(true);
     assert_eq!(
-        serve_rounds(&engine, &pg, &scope, u64::MAX, &environment(), &mut stop).await,
+        serve_rounds(&engine, &pg, &scope, u64::MAX, &environment(&Mutex::default()), &mut stop).await,
         Stop::Interrupted
     );
     let (waker, mut waiting) = channel(false);
@@ -347,7 +351,8 @@ async fn rounds_stop_at_the_flag_and_a_wait_is_cut_short_by_it() -> TestResult {
         tokio::task::yield_now().await;
         waker.send_replace(true);
     };
-    let env = environment();
+    let cell = Mutex::default();
+    let env = environment(&cell);
     let (ended, ()) = tokio::join!(serve_rounds(&engine, &pg, &scope, u64::MAX, &env, &mut waiting), cutter);
     assert_eq!(ended, Stop::Interrupted);
     Ok(())

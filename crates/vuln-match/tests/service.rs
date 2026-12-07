@@ -19,6 +19,7 @@ use tempfile::tempdir;
 use tokio::sync::watch::{channel, Receiver};
 use types::TestResult;
 use vuln_match::error::SourceError;
+use vuln_match::heartbeat::{health_of, Health, ALL_ASSETS_FAILED, FEEDS_OR_CLOCK, INVENTORY_UNREADABLE};
 use vuln_match::service::Inputs;
 use vuln_match::service::{
     default_caps, findings_of, keep, load_epss, load_kev, load_osv, load_settings, log_round, open_service_settings_from, refresh, scan_asset,
@@ -99,6 +100,7 @@ fn inputs_of<'a>(settings: &'a ServiceSettings, loaded: &'a Loaded) -> Inputs<'a
         settings,
         loaded,
         read_source: &no_reader,
+        pulse: &|| (),
     }
 }
 
@@ -382,6 +384,40 @@ async fn a_failed_store_call_fails_the_asset_alone() -> TestResult {
     };
     let report = round(&store, &settings, &loaded_of(&settings)?, NOW).await?;
     assert_eq!((report.scanned, report.failed_assets), (1, 1));
+    assert_eq!(health_of(&report), Health::Healthy);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_pulse_runs_once_per_accepted_asset_and_a_store_that_fails_every_asset_is_unhealthy() -> TestResult {
+    let dir = tempdir()?;
+    let (site, settings) = site_in(dir.path())?;
+    fs::write(site.inventory.join("a.json"), VULNERABLE)?;
+    fs::write(site.inventory.join("b.json"), VULNERABLE)?;
+    let loaded = loaded_of(&settings)?;
+    let (_sender, stop) = running()?;
+    let pulses = std::sync::atomic::AtomicUsize::new(0);
+    let pulse = || {
+        pulses.fetch_add(1, Ordering::SeqCst);
+    };
+    let inputs = Inputs {
+        pulse: &pulse,
+        ..inputs_of(&settings, &loaded)
+    };
+    let healthy = FakeStore::default();
+    let healthy_exec = executor(&healthy);
+    scan_round(&healthy_exec, &healthy_exec, &tenant_scope(TENANT)?, &inputs, NOW, &stop).await;
+    assert_eq!(pulses.swap(0, Ordering::SeqCst), TWO_ASSETS);
+    fs::remove_file(site.inventory.join("b.json"))?;
+    let failing = FakeStore {
+        fail_asset: Some("a"),
+        ..FakeStore::default()
+    };
+    let failing_exec = executor(&failing);
+    let report = scan_round(&failing_exec, &failing_exec, &tenant_scope(TENANT)?, &inputs, NOW, &stop).await;
+    assert_eq!(pulses.load(Ordering::SeqCst), 0);
+    assert_eq!(health_of(&report), Health::Unhealthy(ALL_ASSETS_FAILED));
     Ok(())
 }
 
@@ -406,9 +442,11 @@ async fn a_round_without_a_feed_or_a_clock_scans_nothing() -> TestResult {
         ..loaded_of(&settings)?
     };
     for loaded in [&no_records, &no_kev, &no_epss] {
-        assert!(round(&store, &settings, loaded, NOW).await?.skipped);
+        let report = round(&store, &settings, loaded, NOW).await?;
+        assert!(report.skipped);
+        assert_eq!(report.unhealthy, Some(FEEDS_OR_CLOCK));
     }
-    assert!(round(&store, &settings, &full, 0).await?.skipped);
+    assert_eq!(round(&store, &settings, &full, 0).await?.unhealthy, Some(FEEDS_OR_CLOCK));
     assert!(store.scans.lock().map_err(|_poisoned| "poisoned")?.is_empty());
     Ok(())
 }
@@ -420,7 +458,9 @@ async fn an_unreadable_inventory_directory_scans_nothing() -> TestResult {
     let (site, settings) = site_in(dir.path())?;
     fs::remove_dir(&site.inventory)?;
     let store = FakeStore::default();
-    assert!(round(&store, &settings, &loaded_of(&settings)?, NOW).await?.skipped);
+    let report = round(&store, &settings, &loaded_of(&settings)?, NOW).await?;
+    assert!(report.skipped);
+    assert_eq!(report.unhealthy, Some(INVENTORY_UNREADABLE));
     Ok(())
 }
 

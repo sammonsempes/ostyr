@@ -62,3 +62,7 @@ pub type GapCounts = BTreeMap<String, (usize, String)>;
 
 /// One round's read of the ClickHouse inventory: the reader settings file, the tenant, the clock in seconds and the window of the summaries in seconds.
 pub type InventoryRead<'a> = dyn Fn(&std::path::Path, &str, i64, i64) -> Result<crate::source::Scan, crate::error::SourceError> + 'a;
+
+
+/// Called after each asset the store accepted: touches the heartbeat when one is due.
+pub type Pulse<'a> = dyn Fn() + 'a;
