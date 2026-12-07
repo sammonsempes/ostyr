@@ -210,9 +210,12 @@ compose_uids() {
 readonly GROUP_65532="platform web passkeyenrol zitadelschema zitadelsetup zitadel zitadelinit zitadeladmin"
 readonly UID_FLOOR=65520
 readonly UID_CEILING=65534
+readonly WAF_UID_FLOOR=60706
+readonly WAF_UID_CEILING=61183
+readonly GROUP_WAF="waf wafapply"
 
-compose_uids_are_unique_and_in_range() {
-    compose_uids | awk -v group=" $GROUP_65532 " -v floor="$UID_FLOOR" -v ceiling="$UID_CEILING" '
+uid_lines_are_valid() {
+    awk -v group=" $GROUP_65532 " -v wafgroup=" $GROUP_WAF " -v floor="$UID_FLOOR" -v ceiling="$UID_CEILING" -v wafFloor="$WAF_UID_FLOOR" -v wafCeiling="$WAF_UID_CEILING" '
         {
             if ($3 == "-") {
                 if ($2 == "ostyr-platform:local" && $1 != "platform" && $1 != "web") bad = 1
@@ -221,7 +224,9 @@ compose_uids_are_unique_and_in_range() {
             split($3, parts, ":")
             uid = parts[1] + 0
             if (parts[1] !~ /^[0-9]+$/ || parts[1] != parts[2]) bad = 1
-            if (uid == 65532) {
+            if (uid >= wafFloor && uid <= wafCeiling) {
+                if (uid != wafCeiling || index(wafgroup, " " $1 " ") == 0) bad = 1
+            } else if (uid == 65532) {
                 if (index(group, " " $1 " ") == 0) bad = 1
             } else {
                 if (uid != 101 && (uid < floor || uid > ceiling)) bad = 1
@@ -231,6 +236,17 @@ compose_uids_are_unique_and_in_range() {
             count++
         }
         END {exit (bad || count == 0)}'
+}
+
+compose_uids_are_unique_and_in_range() {
+    compose_uids | uid_lines_are_valid
+}
+
+uid_pin_handles_the_waf_range() {
+    local good=$'waf ostyr-waf:local 61183:61183\nwafapply ostyr-waf:local 61183:61183\nweb ostyr-platform:local 65532:65532'
+    uid_lines_are_valid <<<"$good" && uid_lines_are_valid <<<$'waf x 61183:61183' \
+        && ! uid_lines_are_valid <<<$'other x 61183:61183' && ! uid_lines_are_valid <<<$'waf x 60706:60706' && ! uid_lines_are_valid <<<$'waf x 61000:61000' \
+        && ! uid_lines_are_valid <<<$'waf x 61184:61184' && ! uid_lines_are_valid <<<$'waf x 61183:61182'
 }
 
 grc_files_are_pinned() {
@@ -923,6 +939,140 @@ init_renders_the_passkey_files() {
     if bash "$work/dns/init.sh" Lab.Example >"$work/mode.log" 2>&1 || ! grep -q 'enrol_store.key must have mode 400' "$work/mode.log"; then
         outcome=1
     fi
+    rm -rf "$work"
+    [[ "$outcome" -eq 0 ]]
+}
+
+readonly WAF_DOCKERFILE="${STATIC_TEST_WAF_DOCKERFILE:-$COMPOSE_DIR/image/waf.Dockerfile}"
+readonly WAF_BOOTSTRAP_FILE="${STATIC_TEST_WAF_BOOTSTRAP_FILE:-$COMPOSE_DIR/image/waf-bootstrap.json}"
+readonly WAF_BOOTSTRAP='{"admin":{"listen":"unix//var/lib/ostyr-waf-admin/admin/caddy-admin.sock","config":{"persist":false}}}'
+readonly CADDY_DEB_DIGEST=3a71aa97c7d85ea7a285717601306bf45d6f701073875ab689e893fabf6a819c
+readonly CADDY_BINARY_DIGEST=9681d054b6e5137d53f6d027188b349e0603fd12ea6334bd0d49da6755432f1b
+
+bootstrap_is_pinned() {
+    [[ "$(cat "$WAF_BOOTSTRAP_FILE"; printf x)" == "$WAF_BOOTSTRAP"x ]] && grep -qxF 'COPY --chown=0:0 bootstrap.json /etc/ostyr-waf/bootstrap.json' "$WAF_DOCKERFILE"
+}
+
+waf_image_is_pinned() {
+    local expected
+    expected="$(printf '%s\n' "$(head -n 1 "$DOCKERFILE")" \
+        'COPY --chown=0:0 caddy /usr/bin/caddy' \
+        'COPY --chown=0:0 ostyr-waf /usr/local/bin/ostyr-waf' \
+        'COPY --chown=0:0 bootstrap.json /etc/ostyr-waf/bootstrap.json' \
+        'COPY --chown=61183:61183 admin-state/ /var/lib/ostyr-waf-admin/' \
+        'COPY --chown=61183:61183 waf-state/ /var/lib/ostyr-waf/' \
+        'USER 61183:61183')"
+    [[ "$(cat "$WAF_DOCKERFILE")" == "$expected" && "$(head -n 1 "$WAF_DOCKERFILE")" == FROM\ gcr.io/distroless/cc-debian13:nonroot@sha256:* ]] \
+        && [[ -z "$(grep -iE 'caddy|waf' "$DOCKERFILE" || true)" ]] \
+        && grep -qxF "readonly CADDY_DEB_SHA256=$CADDY_DEB_DIGEST" "$BUILD_FILE" && grep -qxF "readonly CADDY_BINARY_SHA256=$CADDY_BINARY_DIGEST" "$BUILD_FILE" \
+        && grep -qxF 'readonly CADDY_DEB_URL="https://launchpad.net/ubuntu/+archive/primary/+files/$CADDY_DEB"' "$BUILD_FILE" \
+        && grep -qxF 'readonly CADDY_DEB=caddy_2.6.2-6ubuntu0.24.04.3_amd64.deb' "$BUILD_FILE" \
+        && grep -qxF '    dpkg-deb --fsys-tarfile "$private" | tar -xOf - ./usr/bin/caddy >"$binary"' "$BUILD_FILE" \
+        && grep -qxF '    chmod 0755 "$binary"' "$BUILD_FILE" && grep -qxF '    docker build -t ostyr-waf:local "$OUT_DIR/waf"' "$BUILD_FILE" \
+        && [[ -z "$(sed -n '/^fetch_caddy() {$/,/^}$/p' "$BUILD_FILE" | grep -E '(^|[^a-z])ln( |$)' || true)" ]]
+}
+
+fetch_caddy_enforces_both_digests() {
+    local work outcome=0 binary_digest zeros
+    zeros="$(printf '0%.0s' {1..64})"
+    mkdir -p "$COMPOSE_DIR/../../target"
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/fetch-caddy.XXXXXX")"
+    mkdir -p "$work/pkg/usr/bin" "$work/pkg/DEBIAN" "$work/out/waf" "$work/dl"
+    printf 'Package: caddy\nVersion: 1\nArchitecture: amd64\nMaintainer: x <x@example.test>\nDescription: x\n' >"$work/pkg/DEBIAN/control"
+    printf 'fake caddy\n' >"$work/pkg/usr/bin/caddy"
+    chmod 0600 "$work/pkg/usr/bin/caddy"
+    dpkg-deb --build "$work/pkg" "$work/dl/caddy.deb" >/dev/null 2>&1 || outcome=1
+    sed -n '/^digest_of() {$/,/^}$/p;/^fetch_caddy() {$/,/^}$/p' "$BUILD_FILE" >"$work/functions.sh"
+    binary_digest="$(sha256sum "$work/pkg/usr/bin/caddy" | cut -d' ' -f1)"
+    printf 'set -euo pipefail\nDOWNLOAD_DIR=%s/dl\nOUT_DIR=%s/out\nCADDY_DEB=caddy.deb\nCADDY_DEB_URL=http://127.0.0.1:9/none\nCADDY_DEB_SHA256=%s\nCADDY_BINARY_SHA256=%s\n' \
+        "$work" "$work" "$(sha256sum "$work/dl/caddy.deb" | cut -d' ' -f1)" "$binary_digest" >"$work/good.sh"
+    cat "$work/functions.sh" >>"$work/good.sh"
+    printf 'fetch_caddy\n' >>"$work/good.sh"
+    bash "$work/good.sh" >"$work/good.log" 2>&1 || outcome=1
+    [[ "$(stat -c %a "$work/out/waf/caddy")" == 755 && "$(cat "$work/out/waf/caddy")" == 'fake caddy' && -f "$work/dl/caddy.deb" && "$(ls "$work/out/waf")" == caddy ]] || outcome=1
+    rm -f "$work/out/waf/caddy"
+    sed "s|^CADDY_DEB_SHA256=.*|CADDY_DEB_SHA256=$zeros|" "$work/good.sh" >"$work/bad-deb.sh"
+    if bash "$work/bad-deb.sh" >"$work/bad-deb.log" 2>&1 || ! grep -q "$work/dl/caddy.deb" "$work/bad-deb.log" || [[ -e "$work/dl/caddy.deb" || -e "$work/out/waf/caddy" ]]; then
+        outcome=1
+    fi
+    dpkg-deb --build "$work/pkg" "$work/dl/caddy.deb" >/dev/null 2>&1 || outcome=1
+    sed "s|^CADDY_BINARY_SHA256=.*|CADDY_BINARY_SHA256=$zeros|" "$work/good.sh" >"$work/bad-binary.sh"
+    if bash "$work/bad-binary.sh" >"$work/bad-binary.log" 2>&1 || ! grep -q "$work/dl/caddy.deb" "$work/bad-binary.log" || [[ -e "$work/dl/caddy.deb" || -e "$work/out/waf/caddy" ]]; then
+        outcome=1
+    fi
+    rm -rf "$work"
+    [[ "$outcome" -eq 0 ]]
+}
+
+waf_files_match_golden() {
+    local work outcome=0 secrets name before sans
+    mkdir -p "$COMPOSE_DIR/../../target"
+    work="$(mktemp -d "$COMPOSE_DIR/../../target/waf-files.XXXXXX")"
+    chmod 0755 "$work"
+    mkdir "$work/dns" "$work/dns/secrets" "$work/ip" "$work/ip/secrets"
+    chmod 0700 "$work/dns/secrets" "$work/ip/secrets"
+    cp "$CH_INIT_FILE" "$work/dns/init.sh"
+    cp "$CH_INIT_FILE" "$work/ip/init.sh"
+    secrets="$work/dns/secrets"
+    bash "$work/dns/init.sh" Lab.Example >"$work/dns.log" 2>&1 || outcome=1
+    [[ "$(stat -c %u:%g:%a "$secrets/waf")" == 61183:61183:700 && "$(ls -A "$secrets/waf" | tr '\n' ' ')" == 'front.crt front.key routes.yaml settings.yaml upstream-ca.crt ' ]] || outcome=1
+    [[ "$(stat -c %u:%g:%a:%h "$secrets/waf/front.key")" == 61183:61183:600:1 ]] || outcome=1
+    for name in front.crt upstream-ca.crt routes.yaml settings.yaml; do
+        [[ "$(stat -c %u:%g:%a:%h "$secrets/waf/$name")" == 0:0:644:1 ]] || outcome=1
+    done
+    cmp -s "$secrets/waf/upstream-ca.crt" "$secrets/ca.crt" || outcome=1
+    cmp -s "$secrets/waf/routes.yaml" "$TESTS_DIR/expected-waf-routes.yaml" || outcome=1
+    cmp -s "$secrets/waf/settings.yaml" "$TESTS_DIR/expected-waf-settings.yaml" || outcome=1
+    sans="$(openssl x509 -in "$secrets/waf/front.crt" -noout -ext subjectAltName)"
+    [[ "$sans" == $'X509v3 Subject Alternative Name: \n    DNS:lab.example' ]] || outcome=1
+    [[ "$(openssl x509 -in "$secrets/waf/front.crt" -noout -ext extendedKeyUsage)" == $'X509v3 Extended Key Usage: \n    TLS Web Server Authentication' ]] || outcome=1
+    openssl x509 -in "$secrets/waf/front.crt" -noout -text >"$work/front.txt"
+    { grep -q 'Public Key Algorithm: id-ecPublicKey' "$work/front.txt" && grep -q 'ASN1 OID: prime256v1' "$work/front.txt"; } || outcome=1
+    openssl verify -CAfile "$secrets/ca.crt" "$secrets/waf/front.crt" >/dev/null 2>&1 || outcome=1
+    [[ "$(openssl pkey -in "$secrets/waf/front.key" -pubout)" == "$(openssl x509 -in "$secrets/waf/front.crt" -noout -pubkey)" ]] || outcome=1
+    [[ -z "$(find "$secrets" -name 'ca.key' -o -name '.tls.*')" ]] || outcome=1
+    find "$secrets" -type f -exec sha256sum {} + | sort >"$work/before"
+    printf '# edited\n' >>"$secrets/waf/routes.yaml"
+    bash "$work/dns/init.sh" Lab.Example >>"$work/dns.log" 2>&1 || outcome=1
+    [[ "$(tail -n 1 "$secrets/waf/routes.yaml")" == '# edited' ]] || outcome=1
+    cp "$TESTS_DIR/expected-waf-routes.yaml" "$secrets/waf/routes.yaml"
+    find "$secrets" -type f -exec sha256sum {} + | sort | cmp -s - "$work/before" || outcome=1
+    chmod 0640 "$secrets/waf/front.key"
+    if bash "$work/dns/init.sh" Lab.Example >"$work/mode.log" 2>&1 || ! grep -q 'waf/front.key must have mode 600' "$work/mode.log"; then
+        outcome=1
+    fi
+    chmod 0600 "$secrets/waf/front.key"
+    ln "$secrets/waf/front.key" "$work/second-link"
+    if bash "$work/dns/init.sh" Lab.Example >"$work/link.log" 2>&1 || ! grep -q 'more than one hard link' "$work/link.log"; then
+        outcome=1
+    fi
+    rm -f "$work/second-link"
+    chown 0:0 "$secrets/waf/front.key"
+    if bash "$work/dns/init.sh" Lab.Example >"$work/owner.log" 2>&1 || ! grep -q 'waf/front.key must be a regular file owned by 61183:61183' "$work/owner.log"; then
+        outcome=1
+    fi
+    chown 61183:61183 "$secrets/waf/front.key"
+    chown 0:0 "$secrets/waf"
+    if bash "$work/dns/init.sh" Lab.Example >"$work/dir.log" 2>&1 || ! grep -q 'must be a directory owned by 61183' "$work/dir.log"; then
+        outcome=1
+    fi
+    chown 61183:61183 "$secrets/waf"
+    cp "$secrets/waf/upstream-ca.crt" "$work/ca-copy"
+    printf 'other\n' >>"$secrets/waf/upstream-ca.crt"
+    if bash "$work/dns/init.sh" Lab.Example >"$work/ca.log" 2>&1 || ! grep -q 'upstream-ca.crt differs from ca.crt' "$work/ca.log"; then
+        outcome=1
+    fi
+    cp "$work/ca-copy" "$secrets/waf/upstream-ca.crt"
+    before="$(find "$secrets" -type f -exec sha256sum {} + | sort | tr '\n' ' ')"
+    mv "$secrets/waf" "$work/waf-moved"
+    if bash "$work/dns/init.sh" Lab.Example >"$work/old.log" 2>&1 || ! grep -q 'platform-ca.pem' "$work/old.log" || [[ -e "$secrets/waf" ]]; then
+        outcome=1
+    fi
+    mv "$work/waf-moved" "$secrets/waf"
+    [[ "$(find "$secrets" -type f -exec sha256sum {} + | sort | tr '\n' ' ')" == "$before" ]] || outcome=1
+    bash "$work/ip/init.sh" 192.0.2.7 >"$work/ip.log" 2>&1 || outcome=1
+    { [[ ! -e "$work/ip/secrets/waf" ]] && [[ "$(grep -c 'is an IPv4 address, which has no name for the WAF front certificate' "$work/ip.log")" == 1 ]]; } || outcome=1
+    bash "$work/ip/init.sh" 192.0.2.7 >"$work/ip2.log" 2>&1 || outcome=1
     rm -rf "$work"
     [[ "$outcome" -eq 0 ]]
 }
@@ -1912,6 +2062,11 @@ expect "zitadelinit reads the relying party file and writes the token, ids and s
 expect "init.sh renders the relying party file and the store key once, refuses another host and an IPv4 host that has a leftover" init_renders_the_passkey_files
 expect "the zitadelinit script turns on permissionCheckV2 in the feature PUT and reads it back, refusing by name when it did not stick" zitadelinit_sets_permission_check_v2
 expect "the zitadelinit script provisions the enrolment user, role, token and pins as written (checks before any write, token off argv and out of the settings directory, expiry read back)" zitadelinit_provisions_the_enrolment_user
+expect "the WAF bootstrap file is exactly the pinned Caddy admin socket configuration with persistence off" bootstrap_is_pinned
+expect "the WAF image has the pinned Caddy, ostyr-waf, the bootstrap file and private directories for uid 61183 only, and the platform image holds none of it" waf_image_is_pinned
+expect "build.sh refuses a Caddy package or binary whose SHA-256 differs from the pinned one, names and deletes the file" fetch_caddy_enforces_both_digests
+expect "the real init.sh writes secrets/waf with the golden routes and settings, a P-256 front certificate for the host alone, exact owners, modes and links, and refuses each deviation" waf_files_match_golden
+expect "the uid pin admits the waf group at 61183 and nothing else in 60706 to 61183" uid_pin_handles_the_waf_range
 expect "init.sh makes the zitadel certificate, masterkey, database password, database file and placeholders" zitadel_init_secrets_are_made
 expect "the zitadel PostgreSQL role has no privilege, a connection limit, its own database and one hba line on its own network" zitadel_postgres_role_is_least_privilege
 expect "pg_hba admits one role on one database" test "$(grep -c '^hostssl ostyr ostyr_service all scram-sha-256$' "$COMPOSE_DIR/config/pg_hba.conf")" -eq 1

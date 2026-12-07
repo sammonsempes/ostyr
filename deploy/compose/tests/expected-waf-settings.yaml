@@ -1,0 +1,5 @@
+routes_file: /etc/ostyr-waf/routes/routes.yaml
+out_dir: /var/lib/ostyr-waf/out
+admin_socket: /var/lib/ostyr-waf-admin/admin/caddy-admin.sock
+audit_file: /var/lib/ostyr-waf/audit/waf-audit.log
+deadline_seconds: 30
