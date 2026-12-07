@@ -1,3 +1,4 @@
+use crate::https::check_https;
 use crate::limits::{STATUS_FAILED, STATUS_OK};
 use crate::model::{Command, Outcome};
 use crate::parse::parse_args;
@@ -12,6 +13,7 @@ pub fn run(args: &[OsString], connect: ConnectFn, stat: StatFn, now: NowFn) -> O
     match parse_args(args) {
         Ok(Command::Tcp { address, deadline }) => check_tcp(&address, deadline, connect),
         Ok(Command::FileAge { path, max_age }) => check_file_age(&path, max_age, now, stat),
+        Ok(Command::Https(request)) => check_https(&request),
         Err(_) => Outcome::Usage,
     }
 }

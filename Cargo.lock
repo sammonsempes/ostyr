@@ -3101,6 +3101,10 @@ dependencies = [
 name = "healthcheck"
 version = "0.0.0"
 dependencies = [
+ "core-config",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
  "socket2",
  "tempfile",
  "thiserror 2.0.21",
