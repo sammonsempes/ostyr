@@ -122,6 +122,8 @@ pub struct ListenerSettings {
     pub spool_dir: Option<String>,
     #[serde(default)]
     pub agent_spool_file: Option<String>,
+    #[serde(default)]
+    pub heartbeat_file: Option<String>,
     #[serde(skip)]
     pub bind_failed: Arc<AtomicBool>,
 }
@@ -178,4 +180,5 @@ pub struct ServicePaths {
     pub audit_file: PathBuf,
     pub spool_dir: PathBuf,
     pub agent_spool_file: Option<PathBuf>,
+    pub heartbeat_file: Option<PathBuf>,
 }

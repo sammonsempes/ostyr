@@ -353,6 +353,7 @@ fn start_only_settings_are_named() -> TestResult {
     assert_eq!(start_only_change(&base, &spool), Some("spool_dir"));
     let agent = site_collector::listen_model::ListenerSettings {
         agent_spool_file: None,
+        heartbeat_file: None,
         ..base.clone()
     };
     assert_eq!(start_only_change(&base, &agent), Some("agent_spool_file"));

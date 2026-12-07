@@ -1,5 +1,6 @@
 use crate::listen_model::ListenerStats;
-use crate::types::{AuditOpenFn, GateHookFn, HookFn, LossFn};
+use crate::types::{AuditOpenFn, GateHookFn, HookFn, LossFn, Millis};
+use core_config::heartbeat::HeartbeatState;
 use std::fmt;
 use std::time::Duration;
 
@@ -79,6 +80,9 @@ pub const QUEUE_COLUMN: usize = 4;
 pub const HEX_RADIX: u32 = 16;
 
 
+pub const MILLIS_PER_SECOND: u64 = 1000;
+
+
 pub const PROGRAM: &str = "ostyr-site-collector";
 
 
@@ -147,4 +151,25 @@ pub struct TickMarks {
     pub stats: ListenerStats,
     pub kernel: KernelMark,
     pub kernel_total: u64,
+    pub health: Health,
+}
+
+
+/// Whether the last forward tick shows a collector that works; the class of a stop is a fixed word.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Health {
+    #[default]
+    Healthy,
+    AgentSpoolFull,
+    ForwardFailed,
+    ReceiveFailed,
+}
+
+
+/// The heartbeat touches of the receive loop: the core state, the loop time of the last touch and the health of the last tick.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HeartbeatTrack {
+    pub state: HeartbeatState,
+    pub last_touch: Option<Millis>,
+    pub health: Health,
 }

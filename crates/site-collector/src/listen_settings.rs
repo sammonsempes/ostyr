@@ -96,6 +96,7 @@ pub fn settings_state(settings: &ListenerSettings) -> ConfigState {
         ("audit_file", format!("{:?}", settings.audit_file)),
         ("spool_dir", format!("{:?}", settings.spool_dir)),
         ("agent_spool_file", format!("{:?}", settings.agent_spool_file)),
+        ("heartbeat_file", format!("{:?}", settings.heartbeat_file)),
     ]
     .into_iter()
     .chain(
@@ -181,6 +182,7 @@ pub fn start_only_change(started: &ListenerSettings, candidate: &ListenerSetting
         ("audit_file", started.audit_file != candidate.audit_file),
         ("spool_dir", started.spool_dir != candidate.spool_dir),
         ("agent_spool_file", started.agent_spool_file != candidate.agent_spool_file),
+        ("heartbeat_file", started.heartbeat_file != candidate.heartbeat_file),
     ]
     .into_iter()
     .find_map(|(name, changed)| changed.then_some(name))
@@ -203,10 +205,14 @@ pub fn service_paths(settings: &ListenerSettings) -> Result<ServicePaths, Listen
             .map(PathBuf::from)
             .ok_or(ListenError::MissingPath(name))
     };
+    if settings.heartbeat_file.is_some() && settings.agent_spool_file.is_none() {
+        Err(ListenError::HeartbeatWithoutAgentSpool)?;
+    }
     Ok(ServicePaths {
         audit_file: required("audit_file", &settings.audit_file)?,
         spool_dir: required("spool_dir", &settings.spool_dir)?,
         agent_spool_file: settings.agent_spool_file.as_ref().map(PathBuf::from),
+        heartbeat_file: settings.heartbeat_file.as_ref().map(PathBuf::from),
     })
 }
 
