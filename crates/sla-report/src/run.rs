@@ -1,4 +1,4 @@
-use crate::error::{FigureError, RunError, ScheduleError, SlaError};
+use crate::error::{FigureError, RunError, ScheduleError, SlaError, StoreError};
 use crate::export::{to_csv, to_json};
 use crate::model::{
     DefinitionRun, NewReport, Period, Progress, Report, ReportDefinition, ReportFormat, ReportLimits, RunSummary, ServiceInput, StoreOutcome,
@@ -99,6 +99,7 @@ pub fn add_progress(left: Progress, right: Progress) -> Progress {
         stored: left.stored + right.stored,
         already_stored: left.already_stored + right.already_stored,
         evicted: left.evicted + right.evicted,
+        unhealthy: left.unhealthy + right.unhealthy,
     }
 }
 
@@ -252,6 +253,16 @@ pub fn failure_category(error: &RunError) -> &'static str {
 }
 
 
+/// Whether a failure says a store or the metric store is out of reach; data and refusal categories stay healthy.
+pub fn failure_unhealthy(error: &RunError) -> bool {
+    match error {
+        RunError::Figures(source) => matches!(figures_category(source), "settings" | "transport" | "profile_changed"),
+        RunError::Store(source) => matches!(source, StoreError::Database { .. } | StoreError::Deadline | StoreError::Unavailable),
+        _ => false,
+    }
+}
+
+
 pub fn step_period(
     state: DefinitionRun,
     definition: &ReportDefinition,
@@ -277,7 +288,13 @@ pub fn step_period(
                 let period_start = period.start;
                 tracing::warn!(definition_id, period_start, category, "definition stopped: {error}");
                 DefinitionRun {
-                    progress: add_progress(total, failed_progress()),
+                    progress: add_progress(
+                        total,
+                        Progress {
+                            unhealthy: usize::from(failure_unhealthy(&error)),
+                            ..failed_progress()
+                        },
+                    ),
                     stopped: true,
                     ..state
                 }
@@ -335,6 +352,7 @@ pub fn run_due(
         summary.stored += run.progress.stored;
         summary.already_stored += run.progress.already_stored;
         summary.evicted += run.progress.evicted;
+        summary.unhealthy += run.progress.unhealthy;
         if let Some(end) = run.last_done {
             summary.last_done.insert(definition.id.clone(), end);
         }

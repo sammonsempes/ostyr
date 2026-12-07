@@ -1,6 +1,7 @@
 //! The service settings file and the reload engines of the settings and of the report definitions.
 
 use crate::error::ScheduleError;
+use crate::heartbeat::check_heartbeat;
 use crate::model::ReportFile;
 use crate::schedule::load_report_file;
 use crate::store::{default_max_reports, MAX_REPORTS_LIMIT};
@@ -34,7 +35,7 @@ pub const MAX_ROUND_SECONDS: u64 = 3600;
 pub const MAX_GAP_SECONDS: u64 = 86_400;
 
 
-/// Start-only: `reports_file`, `output_dir`, `state_file`, `audit_file`, `pg_settings` and `tenant`. Live: `fetch_settings`, `round_seconds`, `max_gap_seconds` and `max_reports`.
+/// Start-only: `heartbeat_file`, `reports_file`, `output_dir`, `state_file`, `audit_file`, `pg_settings` and `tenant`. Live: `fetch_settings`, `round_seconds`, `max_gap_seconds` and `max_reports`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
@@ -49,6 +50,8 @@ pub struct ServiceSettings {
     pub max_gap_seconds: i64,
     #[serde(default = "default_max_reports")]
     pub max_reports: u64,
+    #[serde(default)]
+    pub heartbeat_file: Option<PathBuf>,
 }
 
 
@@ -82,6 +85,7 @@ pub fn validate_settings(settings: &ServiceSettings) -> Result<(), ConfigError> 
 pub fn load_settings(file: &Path) -> Result<ServiceSettings, ConfigError> {
     let settings: ServiceSettings = load_file(file)?;
     validate_settings(&settings)?;
+    check_heartbeat(&settings, file)?;
     Ok(settings)
 }
 
@@ -111,6 +115,13 @@ pub fn settings_state(settings: &ServiceSettings) -> ConfigState {
         ("round_seconds", settings.round_seconds.to_string()),
         ("max_gap_seconds", settings.max_gap_seconds.to_string()),
         ("max_reports", settings.max_reports.to_string()),
+        (
+            "heartbeat_file",
+            settings
+                .heartbeat_file
+                .as_ref()
+                .map_or_else(String::new, |path| path.display().to_string()),
+        ),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
@@ -124,7 +135,7 @@ pub fn settings_loader(file: PathBuf, baseline: ServiceSettings) -> Box<LoaderFn
         if start_only_changed(&baseline, &current) {
             Err(setting_error(
                 "start-only",
-                "reports_file, output_dir, state_file, audit_file, pg_settings and tenant are read at start only, restart the service to change them",
+                "heartbeat_file, reports_file, output_dir, state_file, audit_file, pg_settings and tenant are read at start only, restart the service to change them",
             ))
         } else {
             Ok(current)

@@ -233,6 +233,7 @@ pub struct Progress {
     pub stored: usize,
     pub already_stored: usize,
     pub evicted: usize,
+    pub unhealthy: usize,
 }
 
 
@@ -252,6 +253,7 @@ pub struct RunSummary {
     pub stored: usize,
     pub already_stored: usize,
     pub evicted: usize,
+    pub unhealthy: usize,
     pub last_done: BTreeMap<String, i64>,
 }
 

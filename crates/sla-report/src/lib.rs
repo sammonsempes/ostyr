@@ -6,6 +6,7 @@ pub mod availability;
 pub mod error;
 pub mod export;
 pub mod figures;
+pub mod heartbeat;
 pub mod model;
 pub mod read;
 pub mod report;
