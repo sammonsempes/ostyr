@@ -19,7 +19,7 @@ pub enum SettingsError {
 
 #[derive(Debug, Error)]
 pub enum RelayError {
-    #[error("usage: ostyr-relay <relay.yaml> <audit-file>")]
+    #[error("usage: ostyr-relay <relay.yaml> <audit-file> [<heartbeat-file>]")]
     Usage,
     #[error("refusing to run as root: use an unprivileged user with CAP_NET_BIND_SERVICE")]
     Root,
@@ -35,6 +35,10 @@ pub enum RelayError {
     AuditLockFailed(#[source] io::Error),
     #[error("the audit file was replaced while the relay was starting")]
     AuditReplaced,
+    #[error("heartbeat file {0}")]
+    HeartbeatPath(&'static str),
+    #[error("heartbeat: {0}")]
+    Heartbeat(#[from] core_config::heartbeat::HeartbeatError),
     #[error("io: {0}")]
     Io(#[from] io::Error),
 }

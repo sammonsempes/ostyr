@@ -38,6 +38,9 @@ const PAUSE: Duration = Duration::from_millis(100);
 const GRACE: Duration = Duration::from_secs(1);
 
 
+const BEAT: Duration = Duration::from_secs(60);
+
+
 const WINDOW: Duration = Duration::from_secs(60);
 
 
@@ -52,6 +55,7 @@ fn make_server(rig: &Rig, connect: ConnectFn) -> Arc<Server> {
         counters: Counters::default(),
         connect,
         cut,
+        heartbeat: None,
     })
 }
 
@@ -84,6 +88,7 @@ fn options() -> Options {
         shutdown_grace: GRACE,
         summary_every: WINDOW,
         accept_pause: PAUSE,
+        heartbeat_every: BEAT,
     }
 }
 
@@ -257,7 +262,7 @@ async fn a_resource_error_pauses_the_accept_loop() -> TestResult {
     let calls = Arc::new(AtomicUsize::new(0));
     let accept = scripted_accept(vec![Err(resource_error())], Arc::clone(&calls));
     let (_stop, stopped) = shared_stopper();
-    let running = tokio::spawn(accept_loop(Arc::clone(&server), accept, stopped, PAUSE));
+    let running = tokio::spawn(accept_loop(Arc::clone(&server), accept, stopped, PAUSE, BEAT));
     settle().await;
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(load(&server.counters.accept_error), 1);
@@ -279,7 +284,7 @@ async fn a_per_connection_error_costs_no_pause() -> TestResult {
     let calls = Arc::new(AtomicUsize::new(0));
     let accept = scripted_accept(vec![Err(aborted()), Err(aborted())], Arc::clone(&calls));
     let (_stop, stopped) = shared_stopper();
-    let running = tokio::spawn(accept_loop(Arc::clone(&server), accept, stopped, PAUSE));
+    let running = tokio::spawn(accept_loop(Arc::clone(&server), accept, stopped, PAUSE, BEAT));
     settle().await;
     assert_eq!(calls.load(Ordering::SeqCst), THREE);
     assert_eq!(load(&server.counters.accept_error), TWO as u64);
@@ -295,7 +300,7 @@ async fn the_accept_loop_ends_at_stop() -> TestResult {
     let calls = Arc::new(AtomicUsize::new(0));
     let accept = scripted_accept(Vec::new(), calls);
     let (stop, stopped) = shared_stopper();
-    let running = tokio::spawn(accept_loop(server, accept, stopped, PAUSE));
+    let running = tokio::spawn(accept_loop(server, accept, stopped, PAUSE, BEAT));
     settle().await;
     stop.send(()).map_err(|()| "stop dropped")?;
     running.await?;
@@ -411,7 +416,7 @@ async fn run_relay_stops_with_nothing_cut_when_connections_finish() -> TestResul
     };
     let accept = scripted_accept(vec![Ok(item)], calls);
     let (stop, signal) = stopper();
-    let running = tokio::spawn(run_relay(accept, connect, Arc::clone(&rig.engine), signal, options()));
+    let running = tokio::spawn(run_relay(accept, connect, Arc::clone(&rig.engine), signal, options(), None));
     settle().await;
     stop.send(()).map_err(|()| "stop dropped")?;
     settle().await;
@@ -437,7 +442,7 @@ async fn run_relay_cuts_what_is_left_after_the_grace() -> TestResult {
     };
     let accept = scripted_accept(vec![Ok(item)], Arc::new(AtomicUsize::new(0)));
     let (stop, signal) = stopper();
-    let running = tokio::spawn(run_relay(accept, connect, Arc::clone(&rig.engine), signal, options()));
+    let running = tokio::spawn(run_relay(accept, connect, Arc::clone(&rig.engine), signal, options(), None));
     settle().await;
     stop.send(()).map_err(|()| "stop dropped")?;
     assert_eq!(running.await?, 1);

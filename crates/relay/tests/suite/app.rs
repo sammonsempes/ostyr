@@ -146,7 +146,10 @@ fn arguments_are_the_settings_and_audit_paths() -> TestResult {
     let paths = parse_args(&strings(&["relay.yaml", "audit.log"]))?;
     assert_eq!(paths.settings, Path::new("relay.yaml"));
     assert_eq!(paths.audit, Path::new("audit.log"));
-    [strings(&[]), strings(&["one"]), strings(&["one", "two", "three"])]
+    assert_eq!(paths.heartbeat, None);
+    let beating = parse_args(&strings(&["relay.yaml", "audit.log", "/run/hb/relay"]))?;
+    assert_eq!(beating.heartbeat.as_deref(), Some(Path::new("/run/hb/relay")));
+    [strings(&[]), strings(&["one"]), strings(&["one", "two", "three", "four"])]
         .iter()
         .for_each(|args| assert!(matches!(parse_args(args), Err(RelayError::Usage))));
     Ok(())
@@ -227,6 +230,7 @@ async fn the_relay_forwards_audits_start_and_stop_and_reloads_on_file_change() -
         &Paths {
             settings: settings.clone(),
             audit: audit.clone(),
+            heartbeat: None,
         },
         HUGE_SOFT,
     )?;
@@ -351,6 +355,7 @@ async fn the_first_upstream_bytes_are_the_proxy_header_of_the_accepted_socket() 
         &Paths {
             settings,
             audit: dir.path().join("audit.log"),
+            heartbeat: None,
         },
         HUGE_SOFT,
     )?;
@@ -375,6 +380,7 @@ fn paths_in(dir: &Path) -> Result<Paths, io::Error> {
     Ok(Paths {
         settings,
         audit: dir.join("audit.log"),
+        heartbeat: None,
     })
 }
 

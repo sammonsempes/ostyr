@@ -5,6 +5,7 @@ use crate::server::{run_relay, tcp_accept, tcp_connect};
 use crate::settings::{nofile_soft_limit, open_settings_engine};
 use crate::types::ShutdownSignal;
 use core_audit::log::{continue_log, open_checked, AuditLog, SYSTEM_OPENER};
+use core_config::heartbeat::{check_heartbeat_path, remove_stale};
 use core_config::reload::current_config;
 use core_config::signal::reload_on_signals;
 use core_config::watch::watch_files;
@@ -25,6 +26,12 @@ pub fn parse_args(args: &[String]) -> Result<Paths, RelayError> {
         [settings, audit] => Ok(Paths {
             settings: PathBuf::from(settings),
             audit: PathBuf::from(audit),
+            heartbeat: None,
+        }),
+        [settings, audit, heartbeat] => Ok(Paths {
+            settings: PathBuf::from(settings),
+            audit: PathBuf::from(audit),
+            heartbeat: Some(PathBuf::from(heartbeat)),
         }),
         _ => Err(RelayError::Usage),
     }
@@ -79,6 +86,18 @@ pub fn open_locked_log(path: &Path, lock: &dyn Fn(&File) -> Result<(), RelayErro
 }
 
 
+/// The heartbeat path rules, then the removal of a stale file, before the engine and the watch.
+pub fn prepare_heartbeat(paths: &Paths) -> Result<(), RelayError> {
+    match &paths.heartbeat {
+        None => Ok(()),
+        Some(heartbeat) => {
+            check_heartbeat_path(heartbeat, &paths.settings, &[&paths.audit]).map_err(RelayError::HeartbeatPath)?;
+            Ok(remove_stale(heartbeat, &[&paths.settings, &paths.audit])?)
+        }
+    }
+}
+
+
 /// Opens the audit log under its lock, then opens the settings engine; the first settings must be valid.
 pub fn open_runtime(paths: &Paths, soft: u64) -> Result<Runtime, RelayError> {
     open_runtime_with(paths, soft, &lock_audit)
@@ -89,6 +108,7 @@ pub fn open_runtime(paths: &Paths, soft: u64) -> Result<Runtime, RelayError> {
 pub fn open_runtime_with(paths: &Paths, soft: u64, lock: &dyn Fn(&File) -> Result<(), RelayError>) -> Result<Runtime, RelayError> {
     let (opened_log, audit_lock) = open_locked_log(&paths.audit, lock)?;
     let log = Arc::new(opened_log);
+    prepare_heartbeat(paths)?;
     let engine = Arc::new(open_settings_engine(
         paths.settings.clone(),
         shared_audit(&log),
@@ -100,6 +120,7 @@ pub fn open_runtime_with(paths: &Paths, soft: u64, lock: &dyn Fn(&File) -> Resul
         engine,
         audit_lock,
         settings_path: paths.settings.clone(),
+        heartbeat: paths.heartbeat.clone(),
     })
 }
 
@@ -113,9 +134,21 @@ pub async fn run_runtime(runtime: Runtime, listener: TcpListener, stop: Shutdown
     )?;
     let _signals = reload_on_signals(Arc::clone(&runtime.engine), &[signal_hook::consts::SIGHUP])?;
     let settings = current_config(&runtime.engine);
-    let started = [("listen", settings.listen.to_string()), ("upstream", settings.upstream.to_string())];
+    let heartbeat_file = runtime.heartbeat.iter().map(|path| ("heartbeat_file", path.display().to_string()));
+    let started: Vec<(&str, String)> = [("listen", settings.listen.to_string()), ("upstream", settings.upstream.to_string())]
+        .into_iter()
+        .chain(heartbeat_file)
+        .collect();
     append_entry(&runtime.log, lifecycle_entry(&runtime.settings_path, START_ACTION, &started))?;
-    let cut = run_relay(tcp_accept(listener), tcp_connect(), Arc::clone(&runtime.engine), stop, options).await;
+    let cut = run_relay(
+        tcp_accept(listener),
+        tcp_connect(),
+        Arc::clone(&runtime.engine),
+        stop,
+        options,
+        runtime.heartbeat.clone(),
+    )
+    .await;
     append_entry(
         &runtime.log,
         lifecycle_entry(&runtime.settings_path, STOP_ACTION, &[("cut", cut.to_string())]),
