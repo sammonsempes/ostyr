@@ -88,6 +88,10 @@ pub enum CliError {
     CaFile,
     #[error("audit: {0}")]
     Audit(#[from] AuditError),
+    #[error("the audit log is busy: another issue-code holds it")]
+    AuditLockBusy,
+    #[error("cannot lock the audit log: {0}")]
+    Lock(#[source] std::io::Error),
     #[error("enrolment: {0}")]
     Enrol(#[from] EnrolError),
     #[error("database: {0}")]

@@ -159,10 +159,18 @@ pub struct Rig {
 
 
 pub async fn rig() -> Result<Rig, Box<dyn Error>> {
+    rig_with(answer).await
+}
+
+
+pub async fn rig_with<Wrapped>(wrapped: Wrapped) -> Result<Rig, Box<dyn Error>>
+where
+    Wrapped: Fn(&Script, &str) -> Reply + Send + Sync + 'static,
+{
     let script = new_script();
     let handler_script = Arc::clone(&script);
     let pki = make_pki(SanType::IpAddress(loopback()))?;
-    let fake = fake::start(Mode::Tls(pki.server), "p", Arc::new(move |sql| answer(&handler_script, sql))).await?;
+    let fake = fake::start(Mode::Tls(pki.server), "p", Arc::new(move |sql| wrapped(&handler_script, sql))).await?;
     let dir = tempdir()?;
     let settings = settings_for(dir.path(), fake.port, &pki.ca_pem)?;
     let client = connect(&settings).await?;
