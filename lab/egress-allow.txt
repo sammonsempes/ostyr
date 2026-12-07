@@ -31,3 +31,4 @@ clients2.googleusercontent.com
 cdn.winget.microsoft.com
 storeedgefd.dsx.mp.microsoft.com
 cdn.powershellgallery.com
+chromium.googlesource.com
