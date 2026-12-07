@@ -1,11 +1,13 @@
 //! The `ostyr-grc` service: rounds on a schedule until a stop; a round in flight always runs to its end, logs on stderr.
 
-use crate::round::run_round;
+use crate::round::run_round_recorded;
 use crate::service::{load_declarations, open_declarations, watched_files, Declarations, Signals, MAX_INTERVAL_SECONDS};
 use crate::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use crate::types::{ClockFn, DeclarationsReader, PauseFn, PauseFuture, WatchGuard};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
-use core_config::heartbeat::{beat, remove_stale, HeartbeatState, HEARTBEAT_PERIOD_SECONDS};
+use core_config::heartbeat::{
+    beat_if_reached, next_verdict, next_wait, remove_stale, round_start, round_verdict, HeartbeatState, VerdictState, HEARTBEAT_PERIOD_SECONDS,
+};
 use core_config::reload::{current_config, reload, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::SharedAuditFn;
 use core_config::watch::watch_files;
@@ -17,7 +19,7 @@ use std::io::stderr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -227,18 +229,19 @@ pub async fn wait_pending(signals: &Signals) {
 pub struct Heartbeat {
     pub path: Option<PathBuf>,
     pub state: HeartbeatState,
+    pub verdict: VerdictState,
 }
 
 
-/// One touch of the heartbeat file, if one is configured; a failure is logged on change and never stops the service.
+/// One touch of the heartbeat file, if one is configured and the last round reached PostgreSQL; a failure is logged on change and never stops the service.
 pub fn touch_heartbeat(heartbeat: &mut Heartbeat) {
     if let Some(path) = &heartbeat.path {
-        heartbeat.state = beat(path, SystemTime::now(), heartbeat.state);
+        heartbeat.state = beat_if_reached(path, SystemTime::now(), heartbeat.state, heartbeat.verdict.verdict);
     }
 }
 
 
-/// Waits the interval in steps of at most `HEARTBEAT_PERIOD`, touching after each step whatever the live interval; a pending flag ends it without a touch.
+/// Waits the interval in steps of at most `HEARTBEAT_PERIOD`, touching after each step while the verdict is `Reached`; a pending flag ends it without a touch.
 pub async fn wait_beating(signals: &Signals, pause_for: &PauseFn, interval: Duration, heartbeat: &mut Heartbeat) {
     let mut elapsed = Duration::ZERO;
     let mut ended = false;
@@ -270,15 +273,22 @@ pub async fn serve_rounds(
     let mut heartbeat = Heartbeat {
         path: current_config(engine).settings.heartbeat_file.clone(),
         state: HeartbeatState::default(),
+        verdict: VerdictState::default(),
     };
     touch_heartbeat(&mut heartbeat);
     while rounds < max_rounds.min(MAX_ROUNDS) && (rounds == 0 || !signals.stop.load(Ordering::SeqCst)) {
         refresh_watch(engine, settings_file, &mut watching);
         let snapshot = current_config(engine);
-        run_round(&snapshot, clock).await;
+        let record = Mutex::new(round_start());
+        run_round_recorded(&snapshot, clock, &record).await;
         rounds += 1;
+        let finished = *record.lock().unwrap_or_else(PoisonError::into_inner);
+        heartbeat.verdict = next_verdict(heartbeat.verdict, round_verdict(&finished, heartbeat.verdict.verdict));
         touch_heartbeat(&mut heartbeat);
-        let interval = Duration::from_secs(current_config(engine).settings.interval_seconds);
+        let interval = next_wait(
+            heartbeat.verdict.verdict,
+            Duration::from_secs(current_config(engine).settings.interval_seconds),
+        );
         wait_beating(signals, pause_for, interval, &mut heartbeat).await;
         signals.applied.store(false, Ordering::SeqCst);
         if signals.hangup.swap(false, Ordering::SeqCst) {
