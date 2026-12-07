@@ -288,7 +288,7 @@ fn a_store_that_cannot_be_reached_runs_nothing_and_is_named() -> TestResult {
     });
     let report = report_run?;
     assert!(report.store_unreachable && report.fetch.listed == 0);
-    assert!(text.contains("store_unreachable"));
+    assert!(text.contains("store_unreachable") && text.contains("class=\"connect_timeout\"") && !text.contains("failure="));
     assert_eq!(probe.loads.get(), 0);
     assert!(!live_state(&live).is_empty());
     Ok(())

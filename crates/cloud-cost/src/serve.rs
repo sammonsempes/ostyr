@@ -2,6 +2,7 @@
 
 use crate::alerting::store_budget_alerts;
 use crate::fetch_error::LedgerFailure;
+use crate::heartbeat::{conclude_round, next_wait, prepare_heartbeat, touch_if_healthy, Heartbeat, SLICES_PER_BEAT};
 use crate::ledger::LEDGER_DDL;
 use crate::load::load_table;
 use crate::read::read_daily;
@@ -185,6 +186,22 @@ pub fn log_dispatch(writer: BoxMakeWriter) -> Dispatch {
 }
 
 
+/// A fixed word for a failed connection: a TLS failure can list the peer certificate's names, so no `Debug` of the error is logged.
+pub fn pg_class(failure: &PgError) -> &'static str {
+    match failure {
+        PgError::ConnectTimeout { .. } => "connect_timeout",
+        PgError::Handshake(_) => "tls",
+        PgError::Server { .. } => "server",
+        PgError::Io { .. }
+        | PgError::NotRegular { .. }
+        | PgError::SecretSymlink { .. }
+        | PgError::SecretMode { .. }
+        | PgError::SecretOwner { .. } => "credentials_file",
+        _other => "connect_failed",
+    }
+}
+
+
 pub async fn open_session(pg: &PgSettings) -> Result<Session, PgError> {
     connect_with_driver(pg).await.map(|(client, driver)| Session { client, driver })
 }
@@ -255,7 +272,8 @@ pub fn one_round(
             run_round(&world, live, scope, (tools.now_ms)(), retry)
         }
         Err(failure) => {
-            warn!(?failure, "store_unreachable: the store cannot be reached, retrying after the pause");
+            let class = pg_class(&failure);
+            warn!(class, "store_unreachable: the store cannot be reached, retrying after the pause");
             RoundReport {
                 store_unreachable: true,
                 ..RoundReport::default()
@@ -266,11 +284,14 @@ pub fn one_round(
 
 
 /// Sleeps `total` in slices, reading the stop flag before each, so a stop is seen within one slice.
-pub fn pause(control: &RunControl, tools: &Tools<'_>, total: Duration) {
+pub fn pause(control: &RunControl, tools: &Tools<'_>, heartbeat: &mut Heartbeat, total: Duration) {
     let slices = total.as_millis() / PAUSE_SLICE.as_millis();
-    (0..slices)
-        .take_while(|_slice| !control.stop.load(Ordering::Relaxed))
-        .for_each(|_slice| (tools.sleep)(PAUSE_SLICE));
+    (0..slices).take_while(|_slice| !control.stop.load(Ordering::Relaxed)).for_each(|slice| {
+        (tools.sleep)(PAUSE_SLICE);
+        if (slice + 1) % SLICES_PER_BEAT == 0 && !control.stop.load(Ordering::Relaxed) {
+            touch_if_healthy(heartbeat);
+        }
+    });
 }
 
 
@@ -294,13 +315,19 @@ pub fn serve_rounds(
     control: &RunControl,
 ) -> Finish {
     let mut retry: Vec<Date> = Vec::new();
+    let mut heartbeat = Heartbeat {
+        path: current_config(engine).settings.heartbeat_file.clone(),
+        ..Heartbeat::default()
+    };
     let limit = control.rounds.min(MAX_ROUNDS);
     (0..limit).take_while(|_round| !control.stop.load(Ordering::Relaxed)).for_each(|_round| {
         let live = current_config(engine);
         let report = one_round(tools, runtime, pg, &live, scope, control.stop, &retry);
         log_round(&report);
+        conclude_round(&mut heartbeat, &report);
         retry = next_retry(report, &retry);
-        pause(control, tools, Duration::from_secs(live.settings.interval_seconds));
+        let wait = next_wait(heartbeat.health, Duration::from_secs(live.settings.interval_seconds));
+        pause(control, tools, &mut heartbeat, wait);
     });
     if control.stop.load(Ordering::Relaxed) {
         Finish::Interrupted
@@ -341,6 +368,9 @@ pub fn start_with(first_read: StartRead, settings_file: &Path, control: &RunCont
     let scope = tenant_scope(&baseline.tenant)?;
     let log = Arc::new(open_file_log(&baseline.audit_file)?);
     let engine = Arc::new(open_live(settings_file, baseline.clone(), boxed_reload_audit(&log))?);
+    let pg = load_pg_settings(&baseline.pg_settings)?;
+    let started = current_config(&engine);
+    prepare_heartbeat(settings_file, &baseline, &started, &pg)?;
     let watched = [
         settings_file.to_path_buf(),
         baseline.sources_file.clone(),
@@ -349,7 +379,7 @@ pub fn start_with(first_read: StartRead, settings_file: &Path, control: &RunCont
     ];
     let watch = watch_files(Arc::clone(&engine), &watched, DEBOUNCE)?;
     let guard = keep_signals(early, &engine);
-    let outcome = serve_store(&baseline.pg_settings, tools, &engine, &scope, control);
+    let outcome = serve_store(&pg, tools, &engine, &scope, control);
     stop_reloads(Box::new(move || stop_watcher(watch)), guard, &engine);
     outcome
 }
@@ -357,21 +387,20 @@ pub fn start_with(first_read: StartRead, settings_file: &Path, control: &RunCont
 
 /// Connects, creates the ledger, migrates the alert store and serves the rounds: the part of the start that can fail once the reload sources run.
 pub fn serve_store(
-    pg_file: &Path,
+    pg: &PgSettings,
     tools: &Tools<'_>,
     engine: &ReloadEngine<LiveConfig>,
     scope: &TenantScope,
     control: &RunControl,
 ) -> Result<Finish, Box<dyn Error>> {
-    let pg = load_pg_settings(pg_file)?;
     let runtime = Builder::new_current_thread().enable_all().build()?;
     let deadline = Duration::from_secs(pg.statement_timeout_secs);
-    let first = runtime.block_on(open_session(&pg))?;
+    let first = runtime.block_on(open_session(pg))?;
     runtime.block_on(execute_script(&first.client, LEDGER_DDL, deadline))?;
     runtime.block_on(migrate(&first.client, ALERT_NAMESPACE, &ALERT_MIGRATIONS, deadline))?;
     drop(first);
     info!("serving");
-    Ok(serve_rounds(tools, &runtime, &pg, engine, scope, control))
+    Ok(serve_rounds(tools, &runtime, pg, engine, scope, control))
 }
 
 
