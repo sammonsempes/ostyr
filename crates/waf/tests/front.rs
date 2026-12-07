@@ -773,6 +773,7 @@ fn settings_of(started: &Running) -> ApplySettings {
         retired_caddy_program: false,
         admin_socket: started.dir.path().join("admin").join("sock").display().to_string(),
         deadline_seconds: SETTINGS_DEADLINE,
+        recheck_seconds: waf::limits::DEFAULT_RECHECK_SECONDS,
         audit_file: None,
     }
 }

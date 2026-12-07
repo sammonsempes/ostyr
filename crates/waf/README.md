@@ -4,11 +4,15 @@
 
 ## Settings
 
-`routes_file`, `out_dir`, `admin_socket` and `audit_file` are plain absolute paths. `deadline_seconds` is 1 to 120 (default 30).
+`routes_file`, `out_dir`, `admin_socket` and `audit_file` are plain absolute paths. `deadline_seconds` is 1 to 120 (default 30). `recheck_seconds` is 5 to 300 (default 10, applied by a reload): see "Caddy restarts".
 
 - `audit_file` must not be the settings file, the routes file, `<out_dir>/caddy.json` or any file in the routes file's directory (the service refuses to start; that directory is watched, and every `ca_file`, `certificate_file` and `key_file` must sit directly in it). On every delivery the open audit file is compared by device and inode with `caddy.json` and the other files the delivery creates in `out_dir`, and must have one link: a symlink, bind mount or hard link made at any time refuses that delivery (audited `denied`, the old configuration kept).
 - The directories of the settings file, the routes file and `ca_root_file` must be owned by the service user (root under the shipped unit) and not writable by group or others.
 - Caddy must listen for its admin API on `admin_socket` (a Unix socket whose parent directory is 0700 and owned by the service user). With the CrowdSec bouncer (`crowdsec: {enabled: true}` in the routes file) the admin API must never be a TCP port: any local user could read the bouncer key through it. Run Caddy and `ostyr-waf` as the same user (`caddy`) with `RuntimeDirectory=ostyr-waf` and `RuntimeDirectoryMode=0700`.
+
+## Caddy restarts
+
+Every `recheck_seconds` the service asks Caddy's admin socket whether it still holds the current configuration (`GET /id/<id>`). When Caddy answers 404 (a restarted Caddy runs its bootstrap configuration) or does not answer within `deadline_seconds`, the service delivers the current configuration again (one delivery per check, never beside a reload) and writes one `waf.redeliver` audit record with `reason` `missing` or `no_answer` and `result` `redelivered` or `failed`. A run of failed checks is logged at counts 1, 2, 4, 8 and so on, and once when Caddy holds the configuration again.
 
 ## Stopping
 

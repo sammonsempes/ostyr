@@ -394,6 +394,7 @@ fn the_audit_path_of_the_running_settings_must_be_the_opened_one() -> Result<(),
         retired_caddy_program: false,
         admin_socket: format!("{}/admin/sock", fixture.dir.path().display()),
         deadline_seconds: 1,
+        recheck_seconds: waf::limits::DEFAULT_RECHECK_SECONDS,
         audit_file: Some(audit.clone()),
     };
     let applied = render_applied(&settings, &fixture.program, 0)?;
@@ -590,6 +591,7 @@ fn the_audit_file_is_never_the_settings_routes_or_published_file() -> Result<(),
         retired_caddy_program: false,
         admin_socket: format!("{dir}/admin/sock"),
         deadline_seconds: 1,
+        recheck_seconds: waf::limits::DEFAULT_RECHECK_SECONDS,
         audit_file: None,
     };
     fs::write(format!("{dir}/out/caddy.json"), "{}")?;

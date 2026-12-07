@@ -201,6 +201,8 @@ pub struct ApplySettings {
     pub admin_socket: String,
     #[serde(default = "default_deadline")]
     pub deadline_seconds: u64,
+    #[serde(default = "default_recheck")]
+    pub recheck_seconds: u64,
     #[serde(default)]
     pub audit_file: Option<String>,
 }
@@ -219,6 +221,21 @@ pub fn default_socket() -> String {
 
 pub fn default_deadline() -> u64 {
     crate::limits::DEFAULT_DEADLINE_SECONDS
+}
+
+
+pub fn default_recheck() -> u64 {
+    crate::limits::DEFAULT_RECHECK_SECONDS
+}
+
+
+/// What one recheck found: Caddy holds the configuration, lost it, did not answer, or the service is stopping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecheckOutcome {
+    Stopping,
+    Present,
+    Missing,
+    NoAnswer,
 }
 
 

@@ -247,6 +247,39 @@ pub const MAX_DEADLINE_SECONDS: u64 = 120;
 pub const DEFAULT_DEADLINE_SECONDS: u64 = 30;
 
 
+pub const MIN_RECHECK_SECONDS: u64 = 5;
+
+
+pub const MAX_RECHECK_SECONDS: u64 = 300;
+
+
+pub const DEFAULT_RECHECK_SECONDS: u64 = 10;
+
+
+pub const RECHECK_STATE_KEY: &str = "waf.recheck_seconds";
+
+
+pub const REDELIVER_ACTION: &str = "waf.redeliver";
+
+
+pub const REASON_PARAMETER: &str = "reason";
+
+
+pub const REASON_MISSING: &str = "missing";
+
+
+pub const REASON_NO_ANSWER: &str = "no_answer";
+
+
+pub const REDELIVERED_RESULT: &str = "redelivered";
+
+
+pub const REDELIVERY_FAILED_RESULT: &str = "failed";
+
+
+pub const STATUS_NOT_FOUND: u16 = 404;
+
+
 /// The only binary the root apply runs; no setting, variable or file field can name another.
 pub const CADDY_PROGRAM: &str = "/usr/bin/caddy";
 

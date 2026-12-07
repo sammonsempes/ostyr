@@ -179,6 +179,7 @@ fn applied_with(json_text: &str, key: Option<&str>) -> Applied {
             retired_caddy_program: false,
             admin_socket: "/r/sock".to_owned(),
             deadline_seconds: 1,
+            recheck_seconds: waf::limits::DEFAULT_RECHECK_SECONDS,
             audit_file: None,
         },
         program: "/usr/bin/caddy".into(),

@@ -1,9 +1,11 @@
+use crate::admin::id_status;
 use crate::apply::{load_trusted_settings_file, open_apply_audited_guarded, production_program};
 use crate::error::ServeError;
 use crate::limits::{AUDIT_DECLARED_KEYS, DEBOUNCE_MILLIS, FINAL_NAME, SERVICE_ACTOR, SERVICE_MODULE, SERVICE_REQUEST_ID, SIGNAL_QUEUE};
 use crate::model::{Applied, ApplySettings, SignalFeed};
+use crate::recheck::{run_rechecks, tick_source, wait_for_tick};
 use crate::runner::run_with_deadline;
-use crate::types::{AuditIdentity, AuditProbeFn, RunnerFn, SignalSourceFn, StopAction};
+use crate::types::{AuditIdentity, AuditProbeFn, RunnerFn, SignalSourceFn, StatusFn, StopAction, TickWaitFn};
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
@@ -20,7 +22,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -156,6 +158,17 @@ pub fn signal_batches(events: &Receiver<c_int>) -> impl Iterator<Item = Vec<c_in
 
 /// Applies the routes, then reloads on a file change or SIGHUP until a stop signal arrives; every signal sent from the first call on is queued, and a raised stop flag starts no new delivery.
 pub fn serve_with_program(settings_file: &Path, program: &Path, runner: RunnerFn, source: &SignalSourceFn) -> Result<(), ServeError> {
+    serve_with_recheck(settings_file, (program, runner), source, (id_status, wait_for_tick))
+}
+
+
+/// `serve_with_program` with the recheck's status query and tick wait injected; the recheck redelivers when Caddy lost the configuration.
+pub fn serve_with_recheck(
+    settings_file: &Path,
+    (program, runner): (&Path, RunnerFn),
+    source: &SignalSourceFn,
+    (status, wait): (StatusFn, TickWaitFn),
+) -> Result<(), ServeError> {
     let feed = source()?;
     let first = load_trusted_settings_file(settings_file)?;
     let audit_path = first.audit_file.clone().ok_or(ServeError::NoAuditFile)?;
@@ -164,7 +177,7 @@ pub fn serve_with_program(settings_file: &Path, program: &Path, runner: RunnerFn
         Ok((opened_sink, opened_probe)) => (Ok(opened_sink), Some(opened_probe)),
         Err(failure) => (Err(failure), None),
     };
-    let opened = open_apply_audited_guarded(settings_file, (program, runner), (sink, probe), service_context(settings_file))?;
+    let opened = open_apply_audited_guarded(settings_file, (program, runner), (sink, probe.clone()), service_context(settings_file))?;
     let engine = Arc::new(opened);
     let running = current_config(&engine);
     check_audit_path(&running, &audit_path)?;
@@ -183,6 +196,15 @@ pub fn serve_with_program(settings_file: &Path, program: &Path, runner: RunnerFn
     if feed.stopping.load(Ordering::SeqCst) {
         begin_stop(&engine);
     }
+    let (stop_sender, stop_receiver) = channel::<()>();
+    let rechecked = Arc::clone(&engine);
+    thread::spawn(move || {
+        run_rechecks(
+            tick_source(&rechecked, &stop_receiver, wait),
+            &rechecked,
+            (runner, probe.as_deref(), status),
+        )
+    });
     info!("ostyr-waf running");
     signal_batches(&feed.events).find(|batch| {
         let stop = batch.iter().any(|signal| *signal != SIGHUP);
@@ -193,6 +215,7 @@ pub fn serve_with_program(settings_file: &Path, program: &Path, runner: RunnerFn
     });
     info!("ostyr-waf stopping");
     begin_stop(&engine);
+    drop(stop_sender);
     drop(watcher);
     drop(directory_watcher);
     let in_flight_reload = engine.gate.lock().unwrap_or_else(PoisonError::into_inner);
