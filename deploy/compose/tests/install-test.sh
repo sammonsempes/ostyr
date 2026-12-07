@@ -46,7 +46,7 @@ case "$subcommand" in
         [ "$fail" != up ] || exit 1
         ;;
     ps)
-        for service in postgres platform web playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs grc attackpaths; do
+        for service in postgres platform web playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs grc attackpaths hunt oncall; do
             state=running
             [ "$fail:$service" != wait:siem ] || state=restarting
             health=""

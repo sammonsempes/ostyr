@@ -15,6 +15,8 @@
 !ostyr-certs
 !ostyr-grc
 !ostyr-attack-paths
+!ostyr-hunt
+!ostyr-oncall
 !siem-state
 !metrics-state
 !metric-alerts-state
@@ -22,5 +24,7 @@
 !certs-state
 !grc-state
 !attack-paths-state
+!hunt-state
+!oncall-state
 !ostyr-passkey-enrol
 !passkey-state

@@ -20,7 +20,7 @@ readonly RBAC_SOURCE="${STATIC_TEST_RBAC_SOURCE:-$COMPOSE_DIR/../../crates/core-
 readonly MAPPING_SOURCE="${STATIC_TEST_MAPPING_SOURCE:-$COMPOSE_DIR/../../crates/sigma-sql/mappings/ecs.yaml}"
 readonly CONFIG_DIR="${STATIC_TEST_CONFIG_DIR:-$COMPOSE_DIR/config}"
 readonly PROJECT_DIR="${STATIC_TEST_PROJECT_DIR:-$COMPOSE_DIR}"
-readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password stop_grace_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target ${STATIC_TEST_EXTRA_KEYS:-}"
+readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password stop_grace_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target ${STATIC_TEST_EXTRA_KEYS:-}"
 readonly FLOW_KEYS="cap_drop cap_add security_opt secrets command test profiles"
 readonly BLOCK_KEYS="ports volumes services networks sysctls"
 failures=0
@@ -278,7 +278,7 @@ init_makes_the_grc_and_attackpaths_secrets() {
     grep -qx 'readonly GRC_UID=65523' "$CH_INIT_FILE" && grep -qx 'readonly ATTACK_PATHS_UID=65522' "$CH_INIT_FILE" \
         && grep -qF 'grc_pg_password) printf '"'"'%s:%s'"'"' "$GRC_UID" "$GRC_UID" ;;' "$CH_INIT_FILE" \
         && grep -qF 'attack_paths_pg_password) printf '"'"'%s:%s'"'"' "$ATTACK_PATHS_UID" "$ATTACK_PATHS_UID" ;;' "$CH_INIT_FILE" \
-        && grep -qF '| certs_pg_password | grc_pg_password | attack_paths_pg_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
+        && grep -qF '| certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
         && grep -qx 'make_copy_file grc_pg_password pg_service_password' "$CH_INIT_FILE" && grep -qx 'make_copy_file attack_paths_pg_password pg_service_password' "$CH_INIT_FILE"
 }
 
@@ -287,6 +287,110 @@ build_makes_the_grc_and_attackpaths_state_private() {
         && grep -qx 'chmod 0700 "\$OUT_DIR/grc-state" "\$OUT_DIR/grc-state/indicators" "\$OUT_DIR/attack-paths-state" "\$OUT_DIR/attack-paths-state/default"' "$BUILD_FILE" \
         && grep -qx 'chmod 0600 "\$OUT_DIR/grc-state/.keep" "\$OUT_DIR/grc-state/indicators/.keep" "\$OUT_DIR/attack-paths-state/.keep" "\$OUT_DIR/attack-paths-state/default/.keep"' "$BUILD_FILE" \
         && grep -qx 'COPY --chown=65523:65523 grc-state/ /var/lib/ostyr-grc/' "$DOCKERFILE" && grep -qx 'COPY --chown=65522:65522 attack-paths-state/ /var/lib/ostyr-attack-paths/' "$DOCKERFILE"
+}
+
+hunt_is_hardened() {
+    local block
+    block="$(named_service hunt)"
+    consumer_is_hardened hunt 65521 'pg_ca, hunt_pg_password, hunt_clickhouse_password' '"/usr/local/bin/ostyr-hunt", "/etc/ostyr/hunt.yaml"' huntstate:/var/lib/ostyr-hunt \
+        && [[ "$(grep -A1 -x '      postgres:' <<<"$block" | tail -n 1)" == '        condition: service_healthy' ]] \
+        && [[ "$(grep -A1 -x '      clickhouse:' <<<"$block" | tail -n 1)" == '        condition: service_healthy' ]] \
+        && [[ "$(grep -A1 -x '      chschema:' <<<"$block" | tail -n 1)" == '        condition: service_completed_successfully' ]] \
+        && ! grep -q -e '_key' -e clickhouse_reader -e clickhouse_ingest -e clickhouse_metrics -e clickhouse_events -e clickhouse_users -e nats_ -e certs_ -e grc_ -e attack_paths -e oncall_ \
+            -e metricalerts -e detection_ -e playbooks_ -e pg_service_password -e '[ []pg_password' <<<"$block"
+}
+
+oncall_is_hardened() {
+    local block
+    block="$(named_service oncall)"
+    consumer_is_hardened oncall 65520 'pg_ca, oncall_pg_password' '"/usr/local/bin/ostyr-oncall", "/etc/ostyr/oncall.yaml"' oncallstate:/var/lib/ostyr-oncall \
+        && [[ "$(grep -A1 -x '      postgres:' <<<"$block" | tail -n 1)" == '        condition: service_healthy' ]] \
+        && ! grep -q -e '_key' -e clickhouse_ -e nats_ -e certs_ -e grc_ -e attack_paths -e hunt_ -e metricalerts -e detection_ -e playbooks_ -e pg_service_password -e '[ []pg_password' <<<"$block"
+}
+
+readonly HUNT_STATEMENTS_PER_ROUND=2
+readonly HUNT_ROLLBACK_SECONDS=10
+readonly HUNT_CLIENT_MARGIN_SECONDS=5
+readonly MILLIS_PER_SECOND=1000
+
+hunt_stop_grace_is_the_stop_bound() {
+    local connect statement timeout_ms run bound expected
+    connect="$(setting_number "$CONFIG_DIR/hunt-pg.yaml" connect_timeout_secs)" && statement="$(setting_number "$CONFIG_DIR/hunt-pg.yaml" statement_timeout_secs)" \
+        && timeout_ms="$(setting_number "$CONFIG_DIR/hunt-ch.yaml" timeout_ms)" || return 1
+    run=$((timeout_ms / MILLIS_PER_SECOND))
+    bound=$((connect + HUNT_STATEMENTS_PER_ROUND * statement + HUNT_CLIENT_MARGIN_SECONDS + HUNT_ROLLBACK_SECONDS + HUNT_CLIENT_MARGIN_SECONDS))
+    [[ "$run" -le "$bound" ]] || bound="$run"
+    expected=$((bound + STOP_MARGIN_SECONDS))
+    [[ "$(stop_grace_seconds hunt)" == "$expected" ]]
+}
+
+oncall_stop_grace_is_the_statement_bound() {
+    local statement
+    statement="$(setting_number "$CONFIG_DIR/oncall-pg.yaml" statement_timeout_secs)" || return 1
+    [[ "$(stop_grace_seconds oncall)" == "$((statement + STOP_MARGIN_SECONDS))" ]]
+}
+
+hunt_files_are_pinned() {
+    local module_tenant expected
+    module_tenant="$(sed -n 's/^tenant: //p' "$CONFIG_DIR/module.yaml")"
+    expected="$(printf '%s\n' 'pg_settings: /etc/ostyr/hunt-pg.yaml' 'clickhouse_settings: /etc/ostyr/hunt-ch.yaml' 'packs_dir: /etc/ostyr/hunt-packs' \
+        'audit_file: /var/lib/ostyr-hunt/audit.log' "tenants: [$module_tenant]" 'tick_seconds: 60' 'grace_seconds: 300')"
+    [[ -n "$module_tenant" && "$module_tenant" == "$(sed -n 's/^readonly EVENTS_TENANT=//p' "$CH_INIT_FILE")" && "$(cat "$CONFIG_DIR/hunt.yaml")" == "$expected" ]] \
+        && [[ "$(cat "$CONFIG_DIR/hunt-pg.yaml")" == "$(printf '%s\n' 'host: postgres' 'database: ostyr' 'user: ostyr_service' 'password_file: /run/secrets/hunt_pg_password' \
+            'ca_file: /run/secrets/pg_ca' 'connect_timeout_secs: 5' 'statement_timeout_secs: 10')" ]] \
+        && [[ "$(cat "$CONFIG_DIR/hunt-ch.yaml")" == "$(printf '%s\n' 'url: "https://clickhouse:8443"' 'user: events' 'password_file: /run/secrets/hunt_clickhouse_password' \
+            'ca_file: /run/secrets/pg_ca' 'timeout_ms: 65000' 'database: ostyr')" ]]
+}
+
+oncall_files_are_pinned() {
+    local module_tenant expected
+    module_tenant="$(sed -n 's/^tenant: //p' "$CONFIG_DIR/module.yaml")"
+    expected="$(printf '%s\n' 'pg_settings: /etc/ostyr/oncall-pg.yaml' 'label: compose' 'audit_file: /var/lib/ostyr-oncall/audit.log' 'source:' "  tenants: [$module_tenant]" \
+        '  max_per_poll: 100' '  interval_seconds: 10' '  severity_map:' '    informational: info' '    low: info' '    medium: ticket' '    high: page' '    critical: page-now')"
+    [[ -n "$module_tenant" && "$(cat "$CONFIG_DIR/oncall.yaml")" == "$expected" ]] \
+        && [[ "$(cat "$CONFIG_DIR/oncall-pg.yaml")" == "$(printf '%s\n' 'host: postgres' 'database: ostyr' 'user: ostyr_service' 'password_file: /run/secrets/oncall_pg_password' \
+            'ca_file: /run/secrets/pg_ca' 'connect_timeout_secs: 5' 'statement_timeout_secs: 10')" ]]
+}
+
+hunt_and_oncall_settings_are_pinned() {
+    hunt_files_are_pinned && oncall_files_are_pinned
+}
+
+hunt_timeout_covers_the_largest_pack_cost() {
+    local timeout_ms largest
+    timeout_ms="$(setting_number "$CONFIG_DIR/hunt-ch.yaml" timeout_ms)" || return 1
+    largest="$(sed -n 's/^      max_seconds: \([0-9][0-9]*\)$/\1/p' "$CONFIG_DIR"/hunt-packs/*.yaml | sort -n | tail -n 1)"
+    [[ -n "$largest" && "$timeout_ms" -ge $((largest * MILLIS_PER_SECOND + HUNT_CLIENT_MARGIN_SECONDS * MILLIS_PER_SECOND)) ]]
+}
+
+hunt_packs_are_the_shipped_examples() {
+    local examples="$COMPOSE_DIR/../../crates/hunt-packs/examples/packs" name
+    for name in clickhouse-rare-parent-child.yaml clickhouse-beaconing.yaml; do
+        cmp -s "$examples/$name" "$CONFIG_DIR/hunt-packs/$name" || return 1
+    done
+    [[ "$(find "$CONFIG_DIR/hunt-packs" -mindepth 1 | wc -l)" -eq 2 ]]
+}
+
+hunt_and_oncall_files_are_plain_ascii() {
+    local name
+    for name in hunt.yaml hunt-pg.yaml hunt-ch.yaml oncall.yaml oncall-pg.yaml; do
+        [[ -f "$CONFIG_DIR/$name" ]] && ! LC_ALL=C grep -q -e '[^ -~]' -e '[!&*|>%@`]' "$CONFIG_DIR/$name" || return 1
+    done
+}
+
+init_makes_the_hunt_and_oncall_secrets() {
+    grep -qx 'readonly HUNT_UID=65521' "$CH_INIT_FILE" && grep -qx 'readonly ONCALL_UID=65520' "$CH_INIT_FILE" \
+        && grep -qF 'hunt_pg_password | hunt_clickhouse_password) printf '"'"'%s:%s'"'"' "$HUNT_UID" "$HUNT_UID" ;;' "$CH_INIT_FILE" \
+        && grep -qF 'oncall_pg_password) printf '"'"'%s:%s'"'"' "$ONCALL_UID" "$ONCALL_UID" ;;' "$CH_INIT_FILE" \
+        && grep -qF '| attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password) printf '"'"'400'"'"' ;;' "$CH_INIT_FILE" \
+        && grep -qx 'make_copy_file hunt_pg_password pg_service_password' "$CH_INIT_FILE" && grep -qx 'make_copy_file hunt_clickhouse_password clickhouse_events_password' "$CH_INIT_FILE" \
+        && grep -qx 'make_copy_file oncall_pg_password pg_service_password' "$CH_INIT_FILE"
+}
+
+build_makes_the_hunt_and_oncall_state_private() {
+    grep -qx 'mkdir -p "\$OUT_DIR/hunt-state" "\$OUT_DIR/oncall-state"' "$BUILD_FILE" && grep -qx 'chmod 0700 "\$OUT_DIR/hunt-state" "\$OUT_DIR/oncall-state"' "$BUILD_FILE" \
+        && grep -qx 'chmod 0600 "\$OUT_DIR/hunt-state/.keep" "\$OUT_DIR/oncall-state/.keep"' "$BUILD_FILE" \
+        && grep -qx 'COPY --chown=65521:65521 hunt-state/ /var/lib/ostyr-hunt/' "$DOCKERFILE" && grep -qx 'COPY --chown=65520:65520 oncall-state/ /var/lib/ostyr-oncall/' "$DOCKERFILE"
 }
 
 certs_secret_block() {
@@ -317,7 +421,7 @@ certs_file_uses_only_its_inputs() {
 
 init_makes_the_certs_secret() {
     grep -qx 'readonly CERTS_UID=65524' "$CH_INIT_FILE" && grep -qF 'certs_pg_password) printf '"'"'%s:%s'"'"' "$CERTS_UID" "$CERTS_UID" ;;' "$CH_INIT_FILE" \
-        && grep -qF '| nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password) printf' "$CH_INIT_FILE" && grep -qx 'make_copy_file certs_pg_password pg_service_password' "$CH_INIT_FILE"
+        && grep -qF '| nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password) printf' "$CH_INIT_FILE" && grep -qx 'make_copy_file certs_pg_password pg_service_password' "$CH_INIT_FILE"
 }
 
 detection_file_uses_only_its_secrets() {
@@ -358,7 +462,7 @@ metrics_cmdb_is_wired() {
 
 init_makes_the_detection_secrets() {
     grep -qx 'readonly DETECTION_UID=65526' "$CH_INIT_FILE" && grep -qF 'detection_pg_password | nats_detection_password) printf' "$CH_INIT_FILE" \
-        && grep -qF '| metricalerts_clickhouse_password | detection_pg_password | nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password) printf' "$CH_INIT_FILE" \
+        && grep -qF '| metricalerts_clickhouse_password | detection_pg_password | nats_init_password | certs_pg_password | grc_pg_password | attack_paths_pg_password | hunt_pg_password | hunt_clickhouse_password | oncall_pg_password) printf' "$CH_INIT_FILE" \
         && grep -qx 'make_copy_file detection_pg_password pg_service_password' "$CH_INIT_FILE" && grep -qx 'make_random_file nats_detection_password base64' "$CH_INIT_FILE"
 }
 
@@ -1472,6 +1576,8 @@ every_service_mounts_only_its_volumes() {
         && [[ "$(service_items certs volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - certsstate:/var/lib/ostyr-certs' ]] \
         && [[ "$(service_items grc volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - grcstate:/var/lib/ostyr-grc' ]] \
         && [[ "$(service_items attackpaths volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - attackpathsstate:/var/lib/ostyr-attack-paths' ]] \
+        && [[ "$(service_items hunt volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - huntstate:/var/lib/ostyr-hunt' ]] \
+        && [[ "$(service_items oncall volumes)" == '      - ./config:/etc/ostyr:ro'$'\n''      - oncallstate:/var/lib/ostyr-oncall' ]] \
         && [[ "$(service_items natsinit volumes)" == '      - ./config/nats-init.sh:/etc/ostyr-nats/init.sh:ro' ]]
 }
 
@@ -1481,7 +1587,7 @@ clickhouse_mounts_only_its_volumes() {
 }
 
 only_postgres_adds_capabilities() {
-    ! service_has_key siem cap_add && ! service_has_key metrics cap_add && ! service_has_key metricalerts cap_add && ! service_has_key detection cap_add && ! service_has_key detection ports && ! service_has_key certs ports && ! service_has_key certs cap_add && ! service_has_key grc ports && ! service_has_key grc cap_add && ! service_has_key attackpaths ports && ! service_has_key attackpaths cap_add && ! service_has_key siem ports && ! service_has_key metrics ports \
+    ! service_has_key siem cap_add && ! service_has_key metrics cap_add && ! service_has_key metricalerts cap_add && ! service_has_key detection cap_add && ! service_has_key detection ports && ! service_has_key certs ports && ! service_has_key certs cap_add && ! service_has_key grc ports && ! service_has_key grc cap_add && ! service_has_key attackpaths ports && ! service_has_key attackpaths cap_add && ! service_has_key hunt ports && ! service_has_key hunt cap_add && ! service_has_key oncall ports && ! service_has_key oncall cap_add && ! service_has_key siem ports && ! service_has_key metrics ports \
         && ! service_has_key metricalerts ports && only_postgres_adds_capabilities_listed
 }
 
@@ -1493,7 +1599,7 @@ only_postgres_adds_capabilities_listed() {
 
 definitions_are_pinned() {
     local expected
-    expected="$(printf '%s\n' 'volumes:' '  pgdata: {}' '  state: {}' '  webstate: {}' '  playbooksstate: {}' '  natsdata: {}' '  gatewaystate: {}' '  relaystate: {}' '  chdata: {}' '  siemstate: {}' '  metricsstate: {}' '  alertsstate: {}' '  detectionstate: {}' '  certsstate: {}' '  grcstate: {}' '  attackpathsstate: {}' '  passkeystate: {}' 'secrets:' \
+    expected="$(printf '%s\n' 'volumes:' '  pgdata: {}' '  state: {}' '  webstate: {}' '  playbooksstate: {}' '  natsdata: {}' '  gatewaystate: {}' '  relaystate: {}' '  chdata: {}' '  siemstate: {}' '  metricsstate: {}' '  alertsstate: {}' '  detectionstate: {}' '  certsstate: {}' '  grcstate: {}' '  attackpathsstate: {}' '  huntstate: {}' '  oncallstate: {}' '  passkeystate: {}' 'secrets:' \
         '  pg_password:' '    file: ./secrets/pg_password' '  pg_service_password:' '    file: ./secrets/pg_service_password' \
         '  pg_server_key:' '    file: ./secrets/pg_server.key' '  pg_server_cert:' '    file: ./secrets/pg_server.crt' \
         '  pg_ca:' '    file: ./secrets/ca.crt' '  playbooks_pg_password:' '    file: ./secrets/playbooks_pg_password' '  api_tls_key:' '    file: ./secrets/api_tls.key' '  api_tls_cert:' '    file: ./secrets/api_tls.crt' \
@@ -1505,7 +1611,7 @@ definitions_are_pinned() {
         '  clickhouse_ingest_password:' '    file: ./secrets/clickhouse_ingest_password' '  clickhouse_metrics_password:' '    file: ./secrets/clickhouse_metrics_password' '  clickhouse_events_password:' '    file: ./secrets/clickhouse_events_password' \
         '  nats_siem_password:' '    file: ./secrets/nats_siem_password' '  nats_metrics_password:' '    file: ./secrets/nats_metrics_password' '  metrics_pg_password:' '    file: ./secrets/metrics_pg_password' \
         '  metricalerts_pg_password:' '    file: ./secrets/metricalerts_pg_password' '  metricalerts_clickhouse_password:' '    file: ./secrets/metricalerts_clickhouse_password' \
-        '  detection_pg_password:' '    file: ./secrets/detection_pg_password' '  nats_detection_password:' '    file: ./secrets/nats_detection_password' '  nats_init_password:' '    file: ./secrets/nats_init_password' '  certs_pg_password:' '    file: ./secrets/certs_pg_password' '  grc_pg_password:' '    file: ./secrets/grc_pg_password' '  attack_paths_pg_password:' '    file: ./secrets/attack_paths_pg_password' \
+        '  detection_pg_password:' '    file: ./secrets/detection_pg_password' '  nats_detection_password:' '    file: ./secrets/nats_detection_password' '  nats_init_password:' '    file: ./secrets/nats_init_password' '  certs_pg_password:' '    file: ./secrets/certs_pg_password' '  grc_pg_password:' '    file: ./secrets/grc_pg_password' '  attack_paths_pg_password:' '    file: ./secrets/attack_paths_pg_password' '  hunt_pg_password:' '    file: ./secrets/hunt_pg_password' '  hunt_clickhouse_password:' '    file: ./secrets/hunt_clickhouse_password' '  oncall_pg_password:' '    file: ./secrets/oncall_pg_password' \
         '  zitadel_db_password:' '    file: ./secrets/zitadel_db_password' '  zitadel_db:' '    file: ./secrets/zitadel_db.yaml' '  zitadel_masterkey:' '    file: ./secrets/zitadel_masterkey' \
         '  zitadel_tls_key:' '    file: ./secrets/zitadel_server.key' '  zitadel_tls_cert:' '    file: ./secrets/zitadel_server.crt' '  zitadel_login_token:' '    file: ./secrets/zitadel-out/login-client.pat' \
         '  enrol_store_key:' '    file: ./secrets/enrol_store.key')"
@@ -1648,7 +1754,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -1689,7 +1795,7 @@ expect "the NATS user gateway publishes events.* only and subscribes to its own 
     grep -qF 'permissions: { publish: { allow: ["events.*"] }, subscribe: { allow: ["_INBOX_gateway.>"] } }' "$COMPOSE_DIR/init.sh"
 expect "the gateway certificate names DNS:gateway only" grep -qF 'make_leaf gateway_tls ostyr-gateway DNS:gateway "$scratch"' "$CH_INIT_FILE"
 expect "init.sh refuses every compose service name as the public host name" \
-    grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol)' "$CH_INIT_FILE"
+    grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol)' "$CH_INIT_FILE"
 expect "init.sh lists exactly the services of compose.yaml" init_lists_compose_services
 expect "init.sh warns by name about a gateway certificate with more names, and changes no file" init_warnings_behave
 expect "init.sh warns by name about a gateway certificate with more names" init_warns_on_old_files
@@ -1706,6 +1812,16 @@ expect "the attack-paths tag file is the 82-byte trailer sealing an empty body" 
 expect "the grc and attack-paths files hold no byte outside printable ASCII and no YAML tag, anchor, alias or block scalar character" grc_and_attackpaths_files_are_plain_ascii
 expect "init.sh hands the grc and attack-paths password copies to 65523 and 65522 mode 0400" init_makes_the_grc_and_attackpaths_secrets
 expect "build.sh and the Dockerfile make the grc and attack-paths state directories private and owned by their uids" build_makes_the_grc_and_attackpaths_state_private
+expect "the hunt service is hardened, runs as 65521, waits for postgres, clickhouse and chschema and holds only the CA and its two password copies" hunt_is_hardened
+expect "the oncall service is hardened, runs as 65520, waits for postgres and holds only the CA and its password copy" oncall_is_hardened
+expect "the hunt stop grace period is the stop bound of its shipped settings plus 30 seconds" hunt_stop_grace_is_the_stop_bound
+expect "the oncall stop grace period is the statement timeout plus 30 seconds" oncall_stop_grace_is_the_statement_bound
+expect "the hunt and oncall settings files are exactly the shipped ones: module tenant, events user, own password files, no stat hunt, intel trigger or heartbeat" hunt_and_oncall_settings_are_pinned
+expect "the hunt ClickHouse deadline covers the largest shipped pack cost.max_seconds plus 5 seconds" hunt_timeout_covers_the_largest_pack_cost
+expect "the hunt packs directory holds byte copies of the two shipped ClickHouse example packs and nothing else" hunt_packs_are_the_shipped_examples
+expect "the hunt and oncall files hold no byte outside printable ASCII and no YAML tag, anchor, alias or block scalar character" hunt_and_oncall_files_are_plain_ascii
+expect "init.sh hands the hunt and oncall password copies to 65521 and 65520 mode 0400" init_makes_the_hunt_and_oncall_secrets
+expect "build.sh and the Dockerfile make the hunt and oncall state directories private and owned by their uids" build_makes_the_hunt_and_oncall_state_private
 expect "the siem service is hardened, runs as 65529 and holds only the CA and its two passwords" siem_is_hardened
 expect "the metrics service is hardened, runs as 65528 and holds only the CA, its two passwords and its database password copy" metrics_is_hardened
 expect "metrics reads the CMDB with a database password copy it owns and never waits for postgres" metrics_cmdb_is_wired

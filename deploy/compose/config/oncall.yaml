@@ -1,0 +1,13 @@
+pg_settings: /etc/ostyr/oncall-pg.yaml
+label: compose
+audit_file: /var/lib/ostyr-oncall/audit.log
+source:
+  tenants: [default]
+  max_per_poll: 100
+  interval_seconds: 10
+  severity_map:
+    informational: info
+    low: info
+    medium: ticket
+    high: page
+    critical: page-now

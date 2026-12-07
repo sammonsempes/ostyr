@@ -52,6 +52,10 @@ GRC_SECRETS = "    secrets: [pg_ca, grc_pg_password]\n"
 GRC_VOLUME = "      - grcstate:/var/lib/ostyr-grc\n"
 ATTACK_SECRETS = "    secrets: [pg_ca, attack_paths_pg_password]\n"
 ATTACK_VOLUME = "      - attackpathsstate:/var/lib/ostyr-attack-paths\n"
+HUNT_SECRETS = "    secrets: [pg_ca, hunt_pg_password, hunt_clickhouse_password]\n"
+HUNT_VOLUME = "      - huntstate:/var/lib/ostyr-hunt\n"
+ONCALL_SECRETS = "    secrets: [pg_ca, oncall_pg_password]\n"
+ONCALL_VOLUME = "      - oncallstate:/var/lib/ostyr-oncall\n"
 RELAY_NETWORKS = "      relay_edge: {}\n      relay_net:\n        ipv4_address: 172.29.64.12\n"
 RELAY_MOUNT = "      - ./config/relay:/etc/ostyr/relay:ro\n"
 RELAY_PORT = '    ports:\n      - "0.0.0.0:7443:7443"\n'
@@ -289,6 +293,39 @@ MUTANTS = {
     "attackpaths_stop_grace_dropped": lambda text: replace_once(text, "    stop_grace_period: 60s\n", ""),
     "grc_postgres_wait_dropped": lambda text: replace_in_whole_service(
         text, "\n  grc:\n", "    depends_on:\n      postgres:\n        condition: service_healthy\n", ""
+    ),
+    "hunt_key_secret": lambda text: replace_once(text, HUNT_SECRETS, HUNT_SECRETS.replace("]", ", api_tls_key]")),
+    "hunt_secret_reader": lambda text: replace_once(text, HUNT_SECRETS, HUNT_SECRETS.replace("]", ", clickhouse_events_password]")),
+    "hunt_secret_other": lambda text: replace_once(text, HUNT_SECRETS, HUNT_SECRETS.replace("]", ", oncall_pg_password]")),
+    "hunt_writable": lambda text: replace_once(text, "    read_only: true\n    user: 65521:65521\n", "    user: 65521:65521\n"),
+    "hunt_root": lambda text: replace_once(text, "    user: 65521:65521\n", "    user: 0:0\n"),
+    "hunt_user_dropped": lambda text: replace_once(text, "    user: 65521:65521\n", ""),
+    "hunt_cap_add": lambda text: replace_once(text, HUNT_VOLUME, HUNT_VOLUME + "    cap_add: [SYS_ADMIN]\n"),
+    "hunt_publish": lambda text: replace_once(text, HUNT_VOLUME, HUNT_VOLUME + '    ports:\n      - "0.0.0.0:7007:7007"\n'),
+    "hunt_bind_secrets": lambda text: replace_once(text, HUNT_VOLUME, HUNT_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
+    "hunt_state_shared": lambda text: replace_once(text, HUNT_VOLUME, "      - state:/var/lib/ostyr-hunt\n"),
+    "hunt_uid_shared": lambda text: replace_once(text, "    user: 65521:65521\n", "    user: 65522:65522\n"),
+    "hunt_stop_grace_dropped": lambda text: replace_once(text, "    stop_grace_period: 95s\n", ""),
+    "hunt_stop_grace_shortened": lambda text: replace_once(text, "    stop_grace_period: 95s\n", "    stop_grace_period: 10s\n"),
+    "hunt_clickhouse_wait_dropped": lambda text: replace_in_whole_service(
+        text, "\n  hunt:\n", "      clickhouse:\n        condition: service_healthy\n", ""
+    ),
+    "hunt_chschema_wait_dropped": lambda text: replace_in_whole_service(
+        text, "\n  hunt:\n", "      chschema:\n        condition: service_completed_successfully\n", ""
+    ),
+    "oncall_key_secret": lambda text: replace_once(text, ONCALL_SECRETS, ONCALL_SECRETS.replace("]", ", api_tls_key]")),
+    "oncall_secret_other": lambda text: replace_once(text, ONCALL_SECRETS, ONCALL_SECRETS.replace("]", ", hunt_pg_password]")),
+    "oncall_writable": lambda text: replace_once(text, "    read_only: true\n    user: 65520:65520\n", "    user: 65520:65520\n"),
+    "oncall_root": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 0:0\n"),
+    "oncall_user_dropped": lambda text: replace_once(text, "    user: 65520:65520\n", ""),
+    "oncall_cap_add": lambda text: replace_once(text, ONCALL_VOLUME, ONCALL_VOLUME + "    cap_add: [SYS_ADMIN]\n"),
+    "oncall_publish": lambda text: replace_once(text, ONCALL_VOLUME, ONCALL_VOLUME + '    ports:\n      - "0.0.0.0:7008:7008"\n'),
+    "oncall_bind_secrets": lambda text: replace_once(text, ONCALL_VOLUME, ONCALL_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
+    "oncall_state_shared": lambda text: replace_once(text, ONCALL_VOLUME, "      - state:/var/lib/ostyr-oncall\n"),
+    "oncall_uid_reuses_65521": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 65521:65521\n"),
+    "oncall_stop_grace_dropped": lambda text: replace_once(text, "    stop_grace_period: 40s\n", ""),
+    "oncall_postgres_wait_dropped": lambda text: replace_in_whole_service(
+        text, "\n  oncall:\n", "    depends_on:\n      postgres:\n        condition: service_healthy\n", ""
     ),
     "detection_cap_add": lambda text: replace_once(text, DETECTION_SECRETS, DETECTION_SECRETS + "    cap_add: [SYS_ADMIN]\n"),
     "detection_publish": lambda text: replace_once(text, DETECTION_SECRETS, DETECTION_SECRETS + '    ports:\n      - "0.0.0.0:7003:7003"\n'),
