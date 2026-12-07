@@ -1,3 +1,5 @@
+#[path = "common/capture.rs"]
+mod capture;
 #[path = "common/types.rs"]
 mod types;
 
@@ -6,6 +8,7 @@ use alerts::id::alert_id;
 use alerts::model::{Alert as SourceAlert, Severity, Summary};
 use alerts::store::GET_SQL;
 use alerts::types::RowFuture;
+use capture::{Capture, ANCHOR};
 use chrono::{DateTime, Utc};
 use core_config::heartbeat::{record_result, round_start, unreached_only, StoreName, Verdict, VerdictState, UNREACHED_RETRY_SECONDS};
 use core_pg::error::PgError;
@@ -13,9 +16,10 @@ use core_pg::migrate::check_embedded;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
 use oncall::alert::{Cell, Param, Statement};
 use oncall::alert_source::{
-    alert_notice, clean_text, count_answer, map_severity, parse_source_settings, poll_all, poll_tenant, purge_statements, purge_unpolled,
-    purged_counts, record_alert, run_rounds, skip_backlog, source_details, take_lease, validate_source_settings, Round, RoundHooks, SourceSettings,
-    TenantCounts, DETAILS_SQL, FINGERPRINT_PREFIX, LEASE_SQL, PURGE_SQL, RECORD_SQL, SKIP_SQL, UNRECORDED_SQL,
+    add_counts, alert_notice, clean_text, count_answer, map_severity, named_id, parse_source_settings, poll_all, poll_tenant, purge_statements,
+    purge_unpolled, purged_counts, record_alert, row_level, run_rounds, skip_backlog, source_details, take_lease, validate_source_settings, Round,
+    RoundHooks, SourceSettings, TenantCounts, CONSUME_SQL, DETAILS_SQL, FINGERPRINT_PREFIX, INVALID_ID_TEXT, LEASE_SQL, PURGE_SQL, RECORD_SQL,
+    SKIP_SQL, UNRECORDED_SQL,
 };
 use oncall::error::{OncallError, SourceError, StoreError};
 use oncall::limits::{
@@ -31,8 +35,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::{ready, Ready};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
+use tracing::instrument::WithSubscriber;
+use tracing::Dispatch;
 use types::TestResult;
 
 
@@ -109,6 +115,9 @@ struct SourceDb {
     purge_error: Mutex<Option<PgError>>,
     lease_lost_at_purge: Mutex<bool>,
     queued: Mutex<BTreeMap<String, i64>>,
+    tamper: Mutex<BTreeMap<String, (usize, String)>>,
+    consumed: Mutex<Vec<(String, String)>>,
+    consume_fail: Mutex<bool>,
 }
 
 
@@ -301,6 +310,29 @@ fn skip_handle(db: &SourceDb, recorded: &Arc<Mutex<Db>>, scope: &TenantScope, pa
 }
 
 
+fn tampered_row(db: &SourceDb, alert: &SourceAlert) -> Vec<String> {
+    let mut row = source_row(alert);
+    if let Some((column, value)) = lock(&db.tamper).get(&alert.id) {
+        if let Some(cell) = row.get_mut(*column) {
+            cell.clone_from(value);
+        }
+    }
+    row
+}
+
+
+fn consume_handle(db: &SourceDb, scope: &TenantScope, params: &[String]) -> Result<Vec<Vec<String>>, PgError> {
+    let id = params.first().ok_or_else(malformed)?.clone();
+    lock(&db.consumed).push((tenant_of(scope).to_owned(), id.clone()));
+    if *lock(&db.consume_fail) {
+        Err(PgError::InvalidTenant)
+    } else {
+        lock(&db.gone).push((tenant_of(scope).to_owned(), id));
+        Ok(Vec::new())
+    }
+}
+
+
 fn source_handle(
     db: &SourceDb,
     recorded: &Arc<Mutex<Db>>,
@@ -316,6 +348,8 @@ fn source_handle(
         purge_handle(db, recorded, scope, params)
     } else if sql == SKIP_SQL {
         skip_handle(db, recorded, scope, params)
+    } else if sql == CONSUME_SQL {
+        consume_handle(db, scope, params)
     } else {
         assert_eq!(sql, UNRECORDED_SQL);
         lock(&db.reads).push(tenant_of(scope).to_owned());
@@ -327,7 +361,7 @@ fn source_handle(
             .iter()
             .filter(|alert| queued_micros(db, alert) >= since)
             .take(limit)
-            .map(source_row)
+            .map(|alert| tampered_row(db, alert))
             .collect())
     }
 }
@@ -848,10 +882,8 @@ async fn the_alert_read_refuses_malformed_input_and_rows() -> TestResult {
         Box::pin(ready(Ok(vec![vec!["only one column".to_owned()]])))
     };
     let mut exec = exec_for(&db);
-    assert!(matches!(
-        poll_tenant(&broken, &mut exec, &settings, "acme", poll_time()).await,
-        Err(SourceError::Alerts(_))
-    ));
+    let counts = poll_tenant(&broken, &mut exec, &settings, "acme", poll_time()).await?;
+    assert_eq!((counts.opened, counts.unreadable), (0, 1));
     Ok(())
 }
 
@@ -1617,4 +1649,281 @@ async fn a_reached_round_does_not_carry_into_the_next_round_on_the_same_record()
     run_rounds(1, &alerts_exec, &mut refused, "poller-a", &hooks, &|| settings.clone()).await;
     assert_eq!(verdict.get().verdict, unreached_only(StoreName::Pg));
     Ok(())
+}
+
+
+const COLUMN_EVENT_IDS: usize = 8;
+
+
+const COLUMN_ORIGINAL_BYTES: usize = 11;
+
+
+const WIDE_PAGE: usize = 3;
+
+
+const BAD_CELLS: [(usize, &str); 6] = [
+    (3, "bogus"),
+    (5, "-1"),
+    (5, "99999999999999999999"),
+    (10, "maybe"),
+    (COLUMN_EVENT_IDS, "[1]"),
+    (COLUMN_EVENT_IDS, "\"x\""),
+];
+
+
+fn tamper(source: &SourceDb, tenant: &str, name: &str, column: usize, value: &str) {
+    lock(&source.tamper).insert(alert_id(tenant, "rule", &[name.to_owned()]), (column, value.to_owned()));
+}
+
+
+fn wide_settings() -> Result<SourceSettings, OncallError> {
+    Ok(SourceSettings {
+        max_per_poll: WIDE_PAGE,
+        ..settings()?
+    })
+}
+
+
+async fn bad_row_between_good(column: usize, value: &str) -> TestResult {
+    let source = SourceDb::default();
+    let db = new_db();
+    let settings = wide_settings()?;
+    add(&source, "acme", "e1", BASE_CREATED, "t");
+    add(&source, "acme", "e2", BASE_CREATED + 1, "t");
+    add(&source, "acme", "e3", BASE_CREATED + TWICE as u64, "t");
+    tamper(&source, "acme", "e2", column, value);
+    let alerts_exec = source_exec(&source, &db);
+    let mut exec = exec_for(&db);
+    let counts = poll_tenant(&alerts_exec, &mut exec, &settings, "acme", poll_time()).await?;
+    assert_eq!((counts.opened, counts.unreadable), (CAP, 1));
+    assert_eq!(count_for(&db, "acme"), CAP);
+    assert!(visible(&source, &db, "acme").is_empty());
+    assert_eq!(lock(&source.consumed).len(), 1);
+    let again = poll_tenant(&alerts_exec, &mut exec, &settings, "acme", poll_time()).await?;
+    assert_eq!(again, TenantCounts::default());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn every_unreadable_column_is_refused_alone() -> TestResult {
+    for (column, value) in BAD_CELLS {
+        bad_row_between_good(column, value).await?;
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_event_list_that_is_an_object_is_refused_alone() -> TestResult {
+    bad_row_between_good(COLUMN_EVENT_IDS, "{}").await
+}
+
+
+#[tokio::test]
+async fn a_negative_original_size_is_refused_alone() -> TestResult {
+    bad_row_between_good(COLUMN_ORIGINAL_BYTES, "-1").await
+}
+
+
+#[tokio::test]
+async fn an_id_that_cannot_be_a_fingerprint_is_refused_alone() -> TestResult {
+    let source = SourceDb::default();
+    let db = new_db();
+    let settings = wide_settings()?;
+    add(&source, "acme", "e1", BASE_CREATED, "t");
+    let mut spaced = source_alert("acme", "e2", BASE_CREATED + 1, "t");
+    spaced.id = "bad  id".to_owned();
+    lock(&source.alerts).push(("acme".to_owned(), spaced));
+    add(&source, "acme", "e3", BASE_CREATED + TWICE as u64, "t");
+    let alerts_exec = source_exec(&source, &db);
+    let mut exec = exec_for(&db);
+    let counts = poll_tenant(&alerts_exec, &mut exec, &settings, "acme", poll_time()).await?;
+    assert_eq!((counts.opened, counts.unreadable), (CAP, 1));
+    assert_eq!(lock(&source.consumed).clone(), vec![("acme".to_owned(), "bad  id".to_owned())]);
+    assert!(visible(&source, &db, "acme").is_empty());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_page_of_bad_rows_is_drained_and_the_good_row_behind_is_paged_next_round() -> TestResult {
+    let source = SourceDb::default();
+    let db = new_db();
+    let settings = settings()?;
+    add(&source, "acme", "b1", BASE_CREATED, "t");
+    add(&source, "acme", "b2", BASE_CREATED + 1, "t");
+    add(&source, "acme", "good", BASE_CREATED + TWICE as u64, "t");
+    tamper(&source, "acme", "b1", COLUMN_EVENT_IDS, "{}");
+    tamper(&source, "acme", "b2", COLUMN_EVENT_IDS, "[1]");
+    let alerts_exec = source_exec(&source, &db);
+    let mut exec = exec_for(&db);
+    let first = poll_tenant(&alerts_exec, &mut exec, &settings, "acme", poll_time()).await?;
+    assert_eq!((first.opened, first.unreadable), (0, settings.max_per_poll));
+    let second = poll_tenant(&alerts_exec, &mut exec, &settings, "acme", poll_time()).await?;
+    assert_eq!((second.opened, second.unreadable), (1, 0));
+    Ok(())
+}
+
+
+async fn other_tenant_run(poison: bool) -> Result<(TenantCounts, Vec<(String, String)>, usize), Box<dyn std::error::Error>> {
+    let source = SourceDb::default();
+    let db = new_db();
+    let settings = settings()?;
+    add(&source, "acme", "a1", BASE_CREATED, "t");
+    add(&source, "other", "o1", BASE_CREATED, "t");
+    add(&source, "other", "o2", BASE_CREATED + 1, "t");
+    if poison {
+        tamper(&source, "acme", "a1", COLUMN_EVENT_IDS, "{}");
+    }
+    let alerts_exec = source_exec(&source, &db);
+    let mut exec = exec_for(&db);
+    let round = poll_all(&alerts_exec, &mut exec, &settings, "poller-a", poll_time, &|| settings.clone()).await;
+    let other = round
+        .outcomes
+        .iter()
+        .find(|(name, _outcome)| name == "other")
+        .and_then(|(_name, outcome)| outcome.as_ref().ok().copied())
+        .ok_or("other tenant missing")?;
+    let consumed = lock(&source.consumed).clone();
+    Ok((other, consumed, count_for(&db, "other")))
+}
+
+
+#[tokio::test]
+async fn a_poisoned_tenant_leaves_the_other_tenants_counts_unchanged() -> TestResult {
+    let (clean, clean_consumed, clean_recorded) = other_tenant_run(false).await?;
+    let (poisoned, consumed, recorded) = other_tenant_run(true).await?;
+    assert_eq!(clean, poisoned);
+    assert_eq!((clean_recorded, recorded), (CAP, CAP));
+    assert!(clean_consumed.is_empty());
+    assert!(consumed.iter().all(|(tenant, _id)| tenant == "acme"));
+    assert_eq!(consumed.len(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn the_consume_statement_is_the_one_row_delete_of_the_polled_tenant() -> TestResult {
+    assert!(CONSUME_SQL.starts_with("DELETE FROM alert_outbox WHERE tenant = $1 AND id = $2"));
+    assert!(!CONSUME_SQL.contains(';'));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_unmapped_severity_and_a_failing_consume_are_still_the_tenants_error() -> TestResult {
+    let source = SourceDb::default();
+    let db = new_db();
+    add(&source, "acme", "e1", BASE_CREATED, "t");
+    let unmapped = SourceSettings {
+        severity_map: BTreeMap::new(),
+        ..settings()?
+    };
+    let alerts_exec = source_exec(&source, &db);
+    let mut exec = exec_for(&db);
+    assert!(matches!(
+        poll_tenant(&alerts_exec, &mut exec, &unmapped, "acme", poll_time()).await,
+        Err(SourceError::Unmapped { .. })
+    ));
+    assert!(lock(&source.consumed).is_empty());
+    tamper(&source, "acme", "e1", COLUMN_EVENT_IDS, "{}");
+    *lock(&source.consume_fail) = true;
+    assert!(matches!(
+        poll_tenant(&alerts_exec, &mut exec, &settings()?, "acme", poll_time()).await,
+        Err(SourceError::Alerts(_))
+    ));
+    assert_eq!(lock(&source.consumed).len(), 1);
+    Ok(())
+}
+
+
+fn empty_row_exec(_scope: TenantScope, sql: &'static str, _params: Vec<String>) -> RowFuture<'static> {
+    let rows = if sql == UNRECORDED_SQL {
+        vec![Vec::new()]
+    } else {
+        vec![vec!["0".to_owned()]]
+    };
+    Box::pin(ready(Ok(rows)))
+}
+
+
+#[tokio::test]
+async fn a_row_without_an_id_column_is_the_tenants_error() -> TestResult {
+    let db = new_db();
+    let mut exec = exec_for(&db);
+    assert!(poll_tenant(&empty_row_exec, &mut exec, &settings()?, "acme", poll_time()).await.is_err());
+    Ok(())
+}
+
+
+#[test]
+fn only_an_alert_id_is_named_and_only_a_fingerprint_refusal_is_row_level() -> TestResult {
+    let id = alert_id("acme", "rule", &["e".to_owned()]);
+    assert_eq!(named_id(&id), id);
+    assert_eq!(named_id("MARKER  x"), INVALID_ID_TEXT);
+    let refused = row_level(Err(StoreError::InvalidFingerprint { max: 1 }.into()))?;
+    assert!(refused.is_none());
+    assert!(row_level(Err(StoreError::Conflict.into())).is_err());
+    assert_eq!(row_level(Ok(TenantCounts::default()))?, Some(TenantCounts::default()));
+    let more = TenantCounts {
+        unreadable: TWICE,
+        ..TenantCounts::default()
+    };
+    assert_eq!(add_counts(TenantCounts::default(), more).unreadable, TWICE);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refused_row_is_named_by_count_and_id_only() -> TestResult {
+    let named = refused_logs(false).await?;
+    assert!(named.contains("acme") && named.contains("count 2"), "{named}");
+    assert!(named.contains(&alert_id("acme", "rule", &["MARKER".to_owned()])), "{named}");
+    assert!(!named.contains("MARKER"), "{named}");
+    let unnamed = refused_logs(true).await?;
+    assert!(unnamed.contains("count 2") && unnamed.contains("first id invalid"), "{unnamed}");
+    assert!(!unnamed.contains("MARKER"), "{unnamed}");
+    Ok(())
+}
+
+
+async fn refused_logs(spaced_first: bool) -> Result<String, Box<dyn std::error::Error>> {
+    let source = SourceDb::default();
+    let db = new_db();
+    let settings = wide_settings()?;
+    let mut spaced = source_alert("acme", "e2", BASE_CREATED, "t");
+    spaced.id = "MARKER  x".to_owned();
+    if spaced_first {
+        lock(&source.alerts).push(("acme".to_owned(), spaced.clone()));
+    }
+    add(&source, "acme", "MARKER", BASE_CREATED + 1, "t");
+    tamper(&source, "acme", "MARKER", COLUMN_EVENT_IDS, "\"MARKER\"");
+    if !spaced_first {
+        lock(&source.alerts).push((
+            "acme".to_owned(),
+            SourceAlert {
+                created_micros: BASE_CREATED + TWICE as u64,
+                ..spaced
+            },
+        ));
+    }
+    let capture = Capture(Arc::default());
+    LazyLock::force(&ANCHOR);
+    let dispatch = Dispatch::new(
+        tracing_subscriber::fmt()
+            .with_writer({
+                let sink = capture.clone();
+                move || sink.clone()
+            })
+            .finish(),
+    );
+    let alerts_exec = source_exec(&source, &db);
+    let mut exec = exec_for(&db);
+    let counts = poll_tenant(&alerts_exec, &mut exec, &settings, "acme", poll_time())
+        .with_subscriber(dispatch)
+        .await?;
+    assert_eq!(counts.unreadable, CAP);
+    let bytes = capture.0.lock().map_err(|error| error.to_string())?.clone();
+    Ok(String::from_utf8(bytes)?)
 }

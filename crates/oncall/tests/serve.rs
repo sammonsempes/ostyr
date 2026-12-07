@@ -664,12 +664,14 @@ fn the_round_summary_names_every_outcome() -> TestResult {
             "acme".to_owned(),
             Ok(TenantCounts {
                 opened: TWO_OPENED,
+                unreadable: TWO_OPENED,
                 ..TenantCounts::default()
             }),
         )],
     };
     let line = round_summary(&fine);
     assert!(line.contains("leased=true") && line.contains("acme=opened:2"), "{line}");
+    assert!(line.contains("unreadable:2"), "{line}");
     report(&fine);
     Ok(())
 }

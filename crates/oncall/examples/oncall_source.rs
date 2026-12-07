@@ -106,8 +106,8 @@ fn summary(round: &Round) -> String {
                 outcome.as_ref().map_or_else(
                     |error| error.to_string(),
                     |counts| format!(
-                        "opened:{} already:{} conflict:{} skipped_backlog:{}",
-                        counts.opened, counts.already, counts.conflict, counts.skipped_backlog
+                        "opened:{} already:{} conflict:{} skipped_backlog:{} unreadable:{}",
+                        counts.opened, counts.already, counts.conflict, counts.skipped_backlog, counts.unreadable
                     )
                 )
             )
