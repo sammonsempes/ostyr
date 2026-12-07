@@ -1,5 +1,5 @@
 use crate::fixture::{config_in, keep, seed_reader, Fixture, PASSWORD, READER};
-use crate::http::{audit_lines, body_json, client, login_body, login_token, request, send_from};
+use crate::http::{audit_lines, body_json, client, guarded, login_body, login_token, request, send_from, HANG_GUARD};
 use crate::limits::with_limits;
 use crate::logging::capture_dispatch;
 use crate::types::{TestError, TestResult};
@@ -21,7 +21,6 @@ use core_audit::log::append_declared;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use std::convert::Infallible;
 use std::fs::{self, File};
-use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -36,9 +35,6 @@ use tokio::task::JoinHandle;
 use tokio_stream::wrappers::ReceiverStream;
 use tower::ServiceExt;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
-
-
-const HANG_GUARD: Duration = Duration::from_secs(120);
 
 
 const SHORT_WAIT: Duration = Duration::from_millis(50);
@@ -272,13 +268,6 @@ async fn reads_idle(fx: &Fixture) -> TestResult {
 }
 
 
-async fn guarded<Output>(work: impl Future<Output = Output>) -> Result<Output, TestError> {
-    tokio::time::timeout(HANG_GUARD, work)
-        .await
-        .map_err(|_| "hang guard: the test did not finish".into())
-}
-
-
 async fn yield_often() {
     for _ in 0..YIELDS {
         tokio::task::yield_now().await;
@@ -421,7 +410,7 @@ async fn read_flood() -> TestResult {
         .map(|_| start_client(&fx, client(1), "GET", ROUTE_HOLD, &token))
         .collect::<Result<Vec<_>, _>>()?;
     arrived(&holds, share).await?;
-    let refused = start_client(&fx, client(1), "GET", ROUTE_HOLD, &token)?.await??;
+    let refused = guarded(start_client(&fx, client(1), "GET", ROUTE_HOLD, &token)?).await???;
     assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(fx.state.detached_reads_refused.load(Ordering::SeqCst), 1);
     assert_eq!(fx.state.detached_refused.load(Ordering::SeqCst), 0);
@@ -430,7 +419,7 @@ async fn read_flood() -> TestResult {
     arrived(&holds, TWO_STARTED).await?;
     holds.gate.add_permits(MAX_DETACHED_READS_PER_SOURCE + usize::try_from(TWO_STARTED)?);
     for waiting in held.into_iter().chain([other, write]) {
-        assert_eq!(waiting.await??.status(), StatusCode::OK);
+        assert_eq!(guarded(waiting).await???.status(), StatusCode::OK);
     }
     assert_eq!(fx.state.detached_refused.load(Ordering::SeqCst), 0);
     Ok(())
@@ -454,12 +443,12 @@ async fn full_read_pool() -> TestResult {
     let token = login_token(&fx.router).await?;
     let first = start_client(&fx, client(1), "GET", ROUTE_HOLD, &token)?;
     arrived(&holds, 1).await?;
-    let refused = start_client(&fx, client(OTHER_SOURCE), "GET", ROUTE_HOLD, &token)?.await??;
+    let refused = guarded(start_client(&fx, client(OTHER_SOURCE), "GET", ROUTE_HOLD, &token)?).await???;
     assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(fx.state.detached_reads_refused.load(Ordering::SeqCst), 1);
     assert_eq!(fx.state.detached_refused.load(Ordering::SeqCst), 0);
     holds.gate.add_permits(1);
-    assert_eq!(first.await??.status(), StatusCode::OK);
+    assert_eq!(guarded(first).await???.status(), StatusCode::OK);
     Ok(())
 }
 
@@ -473,7 +462,7 @@ async fn shutdown_does_not_wait_for_a_detached_read() -> TestResult {
     arrived(&holds, 1).await?;
     assert!(drain_detached(&fx.state, HANG_GUARD).await);
     holds.gate.add_permits(1);
-    assert_eq!(read.await??.status(), StatusCode::OK);
+    assert_eq!(guarded(read).await???.status(), StatusCode::OK);
     Ok(())
 }
 
@@ -530,7 +519,7 @@ async fn full_pool() -> TestResult {
     let token = login_token(&fx.router).await?;
     let first = start_client(&fx, client(1), "POST", ROUTE_HOLD, &token)?;
     arrived(&holds, 1).await?;
-    let refused = start_client(&fx, client(OTHER_SOURCE), "POST", ROUTE_HOLD, &token)?.await??;
+    let refused = guarded(start_client(&fx, client(OTHER_SOURCE), "POST", ROUTE_HOLD, &token)?).await???;
     assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
     let body = body_json(refused).await?;
     assert_eq!(body.get("error").and_then(|error| field(error, "code")), Some("busy"));
@@ -541,7 +530,7 @@ async fn full_pool() -> TestResult {
     assert_eq!(exchange.first().and_then(status_parameter), Some("503"));
     assert_eq!(holds.effect.load(Ordering::SeqCst), 0);
     holds.gate.add_permits(1);
-    assert_eq!(first.await??.status(), StatusCode::OK);
+    assert_eq!(guarded(first).await???.status(), StatusCode::OK);
     assert_eq!(holds.effect.load(Ordering::SeqCst), 1);
     assert_eq!(records(&fx, REQUEST_ACTION, Some("POST /example/hold"))?.len(), IDLE_REFERENCES);
     Ok(())
@@ -563,13 +552,13 @@ async fn source_share() -> TestResult {
         .map(|_| start_client(&fx, client(1), "POST", ROUTE_HOLD, &token))
         .collect::<Result<Vec<_>, _>>()?;
     arrived(&holds, share).await?;
-    let refused = start_client(&fx, client(1), "POST", ROUTE_HOLD, &token)?.await??;
+    let refused = guarded(start_client(&fx, client(1), "POST", ROUTE_HOLD, &token)?).await???;
     assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
     let other = start_client(&fx, client(OTHER_SOURCE), "POST", ROUTE_HOLD, &token)?;
     arrived(&holds, 1).await?;
     holds.gate.add_permits(MAX_DETACHED_PER_SOURCE + 1);
     for waiting in held.into_iter().chain([other]) {
-        assert_eq!(waiting.await??.status(), StatusCode::OK);
+        assert_eq!(guarded(waiting).await???.status(), StatusCode::OK);
     }
     assert_eq!(holds.effect.load(Ordering::SeqCst), MAX_DETACHED_PER_SOURCE + 1);
     assert_eq!(fx.state.detached_refused.load(Ordering::SeqCst), 1);
@@ -681,7 +670,7 @@ async fn an_injected_small_pool_drains_at_once_when_idle() -> TestResult {
     arrived(&holds, 1).await?;
     assert!(!drain_detached(&fx.state, SHORT_WAIT).await);
     holds.gate.add_permits(1);
-    assert_eq!(write.await??.status(), StatusCode::OK);
+    assert_eq!(guarded(write).await???.status(), StatusCode::OK);
     assert!(drain_detached(&fx.state, HANG_GUARD).await);
     Ok(())
 }
