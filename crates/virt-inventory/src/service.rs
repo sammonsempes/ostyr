@@ -3,6 +3,7 @@
 use crate::cmdb_sync::sync;
 use crate::error::{FetchError, ParseError, ReadOnlyError, RoundError, ServiceError};
 use crate::fetch::fetch_inventory;
+use crate::heartbeat::check_path;
 use crate::inventory::{inventory_items, inventory_skipped};
 use crate::model::{Context, Live, Parsed, RoundReport};
 use crate::settings::load_settings;
@@ -101,6 +102,8 @@ pub struct ServiceSettings {
     pub max_assets: usize,
     #[serde(default = "default_max_child_rows")]
     pub max_child_rows: usize,
+    #[serde(default)]
+    pub heartbeat_file: Option<PathBuf>,
 }
 
 
@@ -165,6 +168,11 @@ pub fn load_live_with(file: &Path, pinned: Option<&Path>) -> Result<Live, Config
         .then_some(())
         .ok_or_else(|| refuse(SERVICE_FILE, format!("fetch_settings: {START_ONLY}")))?;
     let fetch = load_settings(&service.fetch_settings).map_err(|error| refuse(FETCH_FILE, error.to_string()))?;
+    service
+        .heartbeat_file
+        .iter()
+        .try_for_each(|path| check_path(path, file, &service, &fetch))
+        .map_err(|reason| refuse(SERVICE_FILE, format!("heartbeat_file {reason}")))?;
     Ok(Live { service, fetch, limits })
 }
 
@@ -182,6 +190,7 @@ pub fn live_state(live: &Live) -> ConfigState {
         ("service::interval_seconds", live.service.interval_seconds.to_string()),
         ("service::max_assets", live.service.max_assets.to_string()),
         ("service::max_child_rows", live.service.max_child_rows.to_string()),
+        ("service::heartbeat_file", format!("{:?}", live.service.heartbeat_file)),
         ("fetch::api_url", live.fetch.api_url.clone()),
         ("fetch::ca_file", live.fetch.ca_file.display().to_string()),
         ("fetch::token_file", live.fetch.token_file.display().to_string()),
