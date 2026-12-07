@@ -3,15 +3,15 @@
 use crate::fetch::{agent_for, fetch_points, load_fetch_settings, read_key, FetchError};
 use crate::model::RuleFile;
 use crate::service::{
-    load_settings, open_rules, open_service_settings_from, run_pass, serve, touch_heartbeat, Heartbeat, Live, PassReport, ServeEnd, ServiceSettings,
-    MAX_ROUNDS,
+    load_settings, note_call, note_fetch, open_rules, open_service_settings_from, recording_executor, run_pass, serve, touch_heartbeat, Heartbeat,
+    Live, PassReport, ServeEnd, ServiceSettings, MAX_ROUNDS,
 };
 use crate::signals::{drain_reloads, signal_stoppers, stop_reloaders, watch_stopper, Reloaders};
 use crate::types::{InterruptWait, NowFn, PassFuture, ReloadStreams, StartRead, TenantStates, Timestamp, WaitFn};
 use alerts::pg::pg_executor;
 use alerts::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
-use core_config::heartbeat::{remove_stale, HeartbeatState};
+use core_config::heartbeat::{remove_stale, round_start, HeartbeatState, RoundRecord, StoreName, VerdictState};
 use core_config::reload::{current_config, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::SharedAuditFn;
 use core_pg::connect::connect;
@@ -26,7 +26,7 @@ use std::path::Path;
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as RecordLock, PoisonError};
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::Mutex;
@@ -157,28 +157,41 @@ pub fn pass_fault_class(fault: &PassFault) -> &'static str {
 
 
 /// Settings are read again every pass, so a swapped `fetch_settings` file applies to the next round.
-pub async fn connected_pass(pg: &PgSettings, states: &Mutex<TenantStates>, live: &Live, now: Timestamp) -> Result<PassReport, PassFault> {
+pub async fn connected_pass(
+    pg: &PgSettings,
+    states: &Mutex<TenantStates>,
+    live: &Live,
+    now: Timestamp,
+    record: &RecordLock<RoundRecord>,
+) -> Result<PassReport, PassFault> {
     let fetch_settings = load_fetch_settings(&live.settings.fetch_settings)?;
     let agent = agent_for(&fetch_settings)?;
     let password = read_key(&fetch_settings)?;
-    let client = connect(pg).await?;
-    let exec = pg_executor(&client, Duration::from_secs(pg.statement_timeout_secs));
+    let client = connect(pg).await.inspect_err(|_| note_call::<(), ()>(record, StoreName::Pg, &Err(())))?;
+    let exec = recording_executor(pg_executor(&client, Duration::from_secs(pg.statement_timeout_secs)), record);
     let timeout = Duration::from_millis(fetch_settings.timeout_ms);
-    let fetch = |query: &_| fetch_points(&agent, &fetch_settings, &password, query, timeout);
+    let fetch = |query: &_| note_fetch(record, fetch_points(&agent, &fetch_settings, &password, query, timeout));
     let mut tenant_states = states.lock().await;
     Ok(run_pass(&exec, &fetch, live, now, &mut tenant_states).await)
 }
 
 
-/// A pass that cannot reach a store runs nothing and is retried after the next pause.
+/// A pass that cannot reach a store runs nothing and is retried after the next pause; the report carries what the pass called on each store.
 pub async fn one_pass(pg: Arc<PgSettings>, states: Arc<Mutex<TenantStates>>, live: Live, now: Timestamp) -> PassReport {
-    match connected_pass(&pg, &states, &live, now).await {
-        Ok(report) => report,
+    let record = RecordLock::new(round_start());
+    let outcome = connected_pass(&pg, &states, &live, now, &record).await;
+    let finished = *record.lock().unwrap_or_else(PoisonError::into_inner);
+    match outcome {
+        Ok(report) => PassReport {
+            record: Some(finished),
+            ..report
+        },
         Err(fault) => {
             let class = pass_fault_class(&fault);
             warn!(class, "round not run, retrying after the pause");
             PassReport {
                 unavailable: 1,
+                record: Some(finished),
                 ..PassReport::default()
             }
         }
@@ -230,6 +243,7 @@ pub async fn serve_started(
     let mut heartbeat = Heartbeat {
         path: first.heartbeat_file.clone(),
         state: HeartbeatState::default(),
+        verdict: VerdictState::default(),
     };
     touch_heartbeat(&mut heartbeat);
     let end = serve(max_rounds, &live, now, &mut pass, wait, &mut interrupt, &mut heartbeat).await?;

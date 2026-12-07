@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 
@@ -78,3 +79,7 @@ pub struct ReloadStreams {
 #[cfg(not(unix))]
 #[derive(Debug)]
 pub struct ReloadStreams;
+
+
+/// The pauses a wait double was asked for, shared with the test that reads them.
+pub type Waits = Arc<Mutex<Vec<Duration>>>;
