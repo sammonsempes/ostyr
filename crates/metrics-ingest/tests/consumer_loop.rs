@@ -5,6 +5,7 @@ use common::types::TestResult;
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
 use core_audit::model::NewEntry;
+use core_config::heartbeat::beat_if_reached;
 use core_config::reload::{current_config, reload, ReloadOutcome};
 use core_config::types::SharedAuditFn;
 use metrics_ingest::agent_writer::idle_front;
@@ -13,6 +14,7 @@ use metrics_ingest::consume::{run_loop, Hooks};
 use metrics_ingest::consumer_settings::{
     limits_state, metrics_view, open_consumer, validate_consumer, ConsumerSettingsError, Engines, OpenError, MAX_METRICS_BATCH_MESSAGES,
 };
+use metrics_ingest::heartbeat::{real_now, Beating};
 use metrics_ingest::insert::{Batch, InsertError};
 use metrics_ingest::settings::MetricsSettings;
 use siem_ingest::model::{Delivery, Wiring};
@@ -216,10 +218,12 @@ fn the_loop_backs_off_after_a_failed_insert_stores_the_redelivery_and_never_relo
     };
     let sleep = move |delay: Duration| held(&sleep_log).push(delay);
     let now = || NOW;
+    let beating = no_beat();
     let hooks = Hooks {
         now: &now,
         sleep: &sleep,
         send: &send,
+        beating: &beating,
         max_cycles: CYCLE_CAP,
     };
     let seen = Arc::clone(&calls);
@@ -249,10 +253,12 @@ fn a_loop_that_is_stopped_at_once_runs_no_cycle() -> TestResult {
     let send = |_: &MetricsSettings, _: &[Batch]| -> Result<usize, InsertError> { Ok(0) };
     let sleep = |_: Duration| ();
     let now = || NOW;
+    let beating = no_beat();
     let hooks = Hooks {
         now: &now,
         sleep: &sleep,
         send: &send,
+        beating: &beating,
         max_cycles: CYCLE_CAP,
     };
     let summary = run_loop(
@@ -276,10 +282,12 @@ fn a_loop_that_is_never_stopped_ends_at_its_cycle_cap() -> TestResult {
     let send = |_: &MetricsSettings, _: &[Batch]| -> Result<usize, InsertError> { Ok(0) };
     let sleep = |_: Duration| ();
     let now = || NOW;
+    let beating = no_beat();
     let hooks = Hooks {
         now: &now,
         sleep: &sleep,
         send: &send,
+        beating: &beating,
         max_cycles: SMALL_CAP,
     };
     let summary = run_loop(
@@ -331,4 +339,13 @@ fn a_reload_that_names_another_audit_file_is_refused_whole_and_a_plain_edit_is_a
     assert!(matches!(reload(&engines.ingest), ReloadOutcome::Applied { .. }));
     assert_eq!(current_config(&engines.ingest).max_batch_messages, SEVEN);
     Ok(())
+}
+
+
+fn no_beat() -> Beating<'static> {
+    Beating {
+        path: None,
+        now: &real_now,
+        touch: beat_if_reached,
+    }
 }

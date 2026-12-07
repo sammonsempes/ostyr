@@ -48,6 +48,7 @@ pub struct ConsumerFile {
     pub limits: Limits,
     pub cmdb_postgres: Option<PgSettings>,
     pub audit_file: PathBuf,
+    pub heartbeat_file: Option<PathBuf>,
 }
 
 
@@ -147,14 +148,30 @@ pub fn shared_audit(audit: &Arc<SharedAuditFn>) -> Box<SharedAuditFn> {
 }
 
 
-/// A reload whose file names another audit log is refused whole: the log is opened once at start.
-pub fn same_audit_file(loaded: &ConsumerFile, running: &Path) -> Result<(), ConfigError> {
-    if loaded.audit_file == running {
+/// The paths read at start only: the audit log and the optional heartbeat file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedPaths {
+    pub audit_file: PathBuf,
+    pub heartbeat_file: Option<PathBuf>,
+}
+
+
+pub fn fixed_paths(file: &ConsumerFile) -> FixedPaths {
+    FixedPaths {
+        audit_file: file.audit_file.clone(),
+        heartbeat_file: file.heartbeat_file.clone(),
+    }
+}
+
+
+/// A reload whose file names another audit log or heartbeat file is refused whole: both are opened once at start.
+pub fn same_fixed_paths(loaded: &ConsumerFile, running: &FixedPaths) -> Result<(), ConfigError> {
+    if fixed_paths(loaded) == *running {
         Ok(())
     } else {
         Err(ConfigError::WatchedFile {
-            file: AUDIT_FILE_KEY.to_owned(),
-            reason: "audit_file is read at start only, restart to change it".to_owned(),
+            file: "audit_file, heartbeat_file".to_owned(),
+            reason: "read at start only, restart to change it".to_owned(),
         })
     }
 }
@@ -176,14 +193,14 @@ pub fn validate_audit_file(audit_file: &Path) -> Result<(), ConsumerSettingsErro
 /// The first load of an engine is the part already parsed and validated, so the file is read once at open; later loads read the file again.
 pub fn first_then_file<Part: Send + 'static>(
     first: Part,
-    (path, audit_file): (PathBuf, PathBuf),
+    (path, fixed): (PathBuf, FixedPaths),
     pick: fn(ConsumerFile) -> Part,
 ) -> Box<LoaderFn<Part>> {
     let pending = Mutex::new(Some(first));
     Box::new(move || match pending.lock().unwrap_or_else(PoisonError::into_inner).take() {
         Some(part) => Ok(part),
         None => load_file::<ConsumerFile>(&path)
-            .and_then(|loaded| same_audit_file(&loaded, &audit_file).map(|()| loaded))
+            .and_then(|loaded| same_fixed_paths(&loaded, &fixed).map(|()| loaded))
             .map(pick),
     })
 }
@@ -200,9 +217,10 @@ pub fn open_consumer(path: PathBuf, audit: &Arc<SharedAuditFn>) -> Result<Engine
 /// The engines of an already parsed file, so a caller that needs `audit_file` first reads the file once.
 pub fn open_engines(path: PathBuf, file: ConsumerFile, audit: &Arc<SharedAuditFn>) -> Result<Engines, OpenError> {
     validate_consumer(&file.ingest)?;
+    let fixed = fixed_paths(&file);
     validate_limits(&file.limits)?;
     let ingest = open_engine(
-        first_then_file(file.ingest, (path.clone(), file.audit_file.clone()), |loaded| loaded.ingest),
+        first_then_file(file.ingest, (path.clone(), fixed.clone()), |loaded| loaded.ingest),
         settings_state,
         vec![Subscriber {
             section: INGEST_SECTION.to_owned(),
@@ -214,7 +232,7 @@ pub fn open_engines(path: PathBuf, file: ConsumerFile, audit: &Arc<SharedAuditFn
     )
     .map_err(OpenError::from);
     let limits = open_engine(
-        first_then_file(file.limits, (path.clone(), file.audit_file.clone()), |loaded| loaded.limits),
+        first_then_file(file.limits, (path.clone(), fixed.clone()), |loaded| loaded.limits),
         limits_state,
         vec![Subscriber {
             section: LIMITS_SECTION.to_owned(),
@@ -227,7 +245,7 @@ pub fn open_engines(path: PathBuf, file: ConsumerFile, audit: &Arc<SharedAuditFn
     .map_err(OpenError::from);
     let known = AtomicBool::new(file.cmdb_postgres.is_some());
     let cmdb = open_engine(
-        first_then_file(file.cmdb_postgres, (path.clone(), file.audit_file), |loaded| loaded.cmdb_postgres),
+        first_then_file(file.cmdb_postgres, (path.clone(), fixed), |loaded| loaded.cmdb_postgres),
         cmdb_state,
         vec![Subscriber {
             section: CMDB_SECTION.to_owned(),
