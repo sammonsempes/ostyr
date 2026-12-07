@@ -7,10 +7,10 @@ mod types;
 
 use std::error::Error;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{ChildStdin, Command, Output, Stdio};
 use tempfile::{tempdir, TempDir};
 use types::TestResult;
 
@@ -30,6 +30,9 @@ const KEY_FILL: u8 = 5;
 const PASSWORD: &str = "Lab-Admin-Pass-1";
 
 
+const OVERSIZED_INPUT_BYTES: usize = 1024 * 1024;
+
+
 fn site(dir: &Path) -> Result<Vec<String>, Box<dyn Error>> {
     let key = dir.join("store.key");
     fs::write(&key, [KEY_FILL; KEY_BYTES])?;
@@ -42,6 +45,14 @@ fn site(dir: &Path) -> Result<Vec<String>, Box<dyn Error>> {
 }
 
 
+fn feed(mut stdin: ChildStdin, input: &str) -> Result<(), Box<dyn Error>> {
+    match stdin.write_all(input.as_bytes()) {
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
+        other => Ok(other?),
+    }
+}
+
+
 fn run_with(arguments: &[String], input: &str) -> Result<Output, Box<dyn Error>> {
     let mut child = Command::new(PROGRAM)
         .args(arguments)
@@ -49,7 +60,7 @@ fn run_with(arguments: &[String], input: &str) -> Result<Output, Box<dyn Error>>
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
-    child.stdin.take().ok_or("no stdin")?.write_all(input.as_bytes())?;
+    feed(child.stdin.take().ok_or("no stdin")?, input)?;
     Ok(child.wait_with_output()?)
 }
 
@@ -64,6 +75,16 @@ fn prepared() -> Result<(TempDir, Vec<String>), Box<dyn Error>> {
 #[test]
 fn no_argument_prints_the_usage_and_fails() -> TestResult {
     let output = run_with(&[], "")?;
+    let text = String::from_utf8(output.stderr)?;
+    assert!(!output.status.success());
+    assert!(text.contains("usage: ostyr-auth <store>"), "{text}");
+    Ok(())
+}
+
+
+#[test]
+fn a_child_that_exits_before_reading_its_input_is_not_a_write_failure() -> TestResult {
+    let output = run_with(&[], &"x".repeat(OVERSIZED_INPUT_BYTES))?;
     let text = String::from_utf8(output.stderr)?;
     assert!(!output.status.success());
     assert!(text.contains("usage: ostyr-auth <store>"), "{text}");
