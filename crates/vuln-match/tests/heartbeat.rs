@@ -881,3 +881,45 @@ async fn each_accepted_asset_pulses_the_heartbeat_before_the_round_ends() -> Tes
     assert_eq!(observations, vec![false, false, true, true, true]);
     Ok(())
 }
+
+
+const A_DAY_SECONDS: u64 = 86_400;
+
+
+const TWO_PERIODS_AND_A_SECOND: u64 = 121;
+
+
+async fn waited_steps(health: Health, seconds: u64) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
+    let waits = Mutex::new(Vec::new());
+    let wait = |duration: Duration| -> Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        if let Ok(mut seen) = waits.lock() {
+            seen.push(duration.as_secs());
+        }
+        Box::pin(ready(()))
+    };
+    let now = || NOW;
+    let (_sender, mut stop) = channel(false);
+    let dir = tempdir()?;
+    let cell = cell_of(Heartbeat {
+        health,
+        ..beating(&dir.path().join("beat"))
+    });
+    let planned = pause_seconds(&cell, seconds);
+    tokio::time::timeout(HANG_GUARD, pause_beating(&wait, &now, &cell, &mut stop, planned)).await?;
+    let seen = waits.lock().map_err(|_poisoned| "poisoned")?.clone();
+    Ok(seen)
+}
+
+
+#[tokio::test]
+async fn the_waited_steps_sum_to_the_planned_pause_each_within_one_period() -> TestResult {
+    let remainder = waited_steps(Health::Healthy, TWO_PERIODS_AND_A_SECOND).await?;
+    assert_eq!(remainder, vec![HEARTBEAT_PERIOD_SECONDS, HEARTBEAT_PERIOD_SECONDS, 1]);
+    let day = waited_steps(Health::Healthy, A_DAY_SECONDS).await?;
+    assert_eq!(day.iter().sum::<u64>(), A_DAY_SECONDS);
+    assert!(day.iter().all(|step| *step <= HEARTBEAT_PERIOD_SECONDS && *step > 0));
+    let capped = waited_steps(Health::NotRead, A_DAY_SECONDS).await?;
+    assert_eq!(capped.iter().sum::<u64>(), UNREACHED_RETRY_SECONDS);
+    assert!(capped.iter().all(|step| *step <= HEARTBEAT_PERIOD_SECONDS && *step > 0));
+    Ok(())
+}

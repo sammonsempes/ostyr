@@ -781,3 +781,37 @@ fn a_preparation_against_an_empty_settings_path_is_refused() -> TestResult {
     assert!(prepare_heartbeat(&settings, Path::new("")).is_err());
     Ok(())
 }
+
+
+const A_DAY_SECONDS: u64 = 86_400;
+
+
+const TWO_PERIODS_AND_A_SECOND: u64 = 121;
+
+
+fn waited_steps(pause: Duration) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
+    let waited = Mutex::new(Vec::new());
+    let stop = AtomicBool::new(false);
+    let wait = |step: Duration, _stop: &AtomicBool| {
+        if let Ok(mut list) = waited.lock() {
+            list.push(step.as_secs());
+        }
+    };
+    pause_beating(pause, &stop, &wait, &|| {});
+    let seen = waited.lock().map_err(|_| "poisoned")?.clone();
+    Ok(seen)
+}
+
+
+#[test]
+fn the_waited_steps_sum_to_the_planned_pause_each_within_one_period() -> TestResult {
+    let healthy_day = waited_steps(wait_for(health(HealthClass::Healthy), Duration::from_secs(A_DAY_SECONDS)))?;
+    assert_eq!(healthy_day.iter().sum::<u64>(), A_DAY_SECONDS);
+    assert!(healthy_day.iter().all(|step| *step <= PERIOD && *step > 0));
+    let remainder = waited_steps(Duration::from_secs(TWO_PERIODS_AND_A_SECOND))?;
+    assert_eq!(remainder, [PERIOD, PERIOD, 1]);
+    let capped = waited_steps(wait_for(health(HealthClass::StoreFailed), Duration::from_secs(A_DAY_SECONDS)))?;
+    assert_eq!(capped.iter().sum::<u64>(), RETRY_CAP);
+    assert!(capped.iter().all(|step| *step <= PERIOD && *step > 0));
+    Ok(())
+}
