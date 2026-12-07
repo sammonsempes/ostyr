@@ -67,6 +67,8 @@ pub enum DeliverError {
     TimedOut { step: &'static str, seconds: u64 },
     #[error("caddy {step} did not finish and the running configuration is unknown")]
     Unknown { step: &'static str },
+    #[error("the rendered file cannot take the front key")]
+    Stage,
     #[error("untrusted admin socket directory")]
     AdminDir(#[source] WafError),
 }
@@ -114,6 +116,8 @@ pub enum ServeError {
     AuditPathChanged,
     #[error("audit_file names the settings file, the routes file or the published caddy.json")]
     AuditPathClash,
+    #[error("audit_file sits in the routes file's directory, which is watched")]
+    AuditInRoutesDirectory,
     #[error("the start was refused")]
     Open(#[from] OpenError),
     #[error("cannot watch the settings and routes files")]

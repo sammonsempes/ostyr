@@ -243,7 +243,8 @@ fn issue(authority: &Authority, wanted: &Spec) -> Result<Issued, Box<dyn Error>>
 
 
 struct Place {
-    dir: tempfile::TempDir,
+    keep: Option<tempfile::TempDir>,
+    root: PathBuf,
     certificate: PathBuf,
     key: PathBuf,
 }
@@ -258,12 +259,20 @@ fn put(path: &Path, text: &str, mode: u32) -> Result<(), Box<dyn Error>> {
 
 fn place(chain: &str, key: &str, key_mode: u32) -> Result<Place, Box<dyn Error>> {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
-    let certificate = dir.path().join("front.crt");
-    let key_path = dir.path().join("front.key");
+    let mut placed = place_in(dir.path(), chain, key, key_mode)?;
+    placed.keep = Some(dir);
+    Ok(placed)
+}
+
+
+fn place_in(root: &Path, chain: &str, key: &str, key_mode: u32) -> Result<Place, Box<dyn Error>> {
+    let certificate = root.join("front.crt");
+    let key_path = root.join("front.key");
     put(&certificate, chain, WORLD_READABLE)?;
     put(&key_path, key, key_mode)?;
     Ok(Place {
-        dir,
+        keep: None,
+        root: root.to_path_buf(),
         certificate,
         key: key_path,
     })
@@ -559,7 +568,7 @@ fn the_key_file_is_judged_before_it_is_parsed() -> Result<(), Box<dyn Error>> {
     let group = place(&chain, &leaf.key, GROUP_READABLE)?;
     assert_eq!(reason(render(&routes_yaml(&group, &["a.example.test"]), now_ok)), Some(KEY_MODE));
     let linked = place(&chain, &leaf.key, PRIVATE)?;
-    let target = linked.dir.path().join("real.key");
+    let target = linked.root.join("real.key");
     fs::rename(&linked.key, &target)?;
     symlink(&target, &linked.key)?;
     assert_eq!(reason(render(&routes_yaml(&linked, &["a.example.test"]), now_ok)), Some(KEY_UNTRUSTED));
@@ -573,7 +582,7 @@ fn the_key_file_is_judged_before_it_is_parsed() -> Result<(), Box<dyn Error>> {
     fs::set_permissions(&binary.key, fs::Permissions::from_mode(PRIVATE))?;
     assert_eq!(reason(render(&routes_yaml(&binary, &["a.example.test"]), now_ok)), Some(KEY_UNTRUSTED));
     let shared_directory = place(&chain, &leaf.key, PRIVATE)?;
-    fs::set_permissions(shared_directory.dir.path(), fs::Permissions::from_mode(GROUP_WRITABLE_DIRECTORY))?;
+    fs::set_permissions(&shared_directory.root, fs::Permissions::from_mode(GROUP_WRITABLE_DIRECTORY))?;
     assert!(render(&routes_yaml(&shared_directory, &["a.example.test"]), now_ok).is_err());
     Ok(())
 }
@@ -772,15 +781,16 @@ fn settings_of(started: &Running) -> ApplySettings {
 #[test]
 fn the_key_only_reaches_the_staged_file_and_the_published_one() -> Result<(), Box<dyn Error>> {
     let (_top, middle, leaf) = standard()?;
-    let here = place(&chain_of(&leaf, &middle), &leaf.key, PRIVATE)?;
-    let started = running(&routes_yaml(&here, &["a.example.test"]))?;
+    let started = running("")?;
+    let here = place_in(started.dir.path(), &chain_of(&leaf, &middle), &leaf.key, PRIVATE)?;
+    fs::write(&started.routes, routes_yaml(&here, &["a.example.test"]))?;
     let applied = render_applied(&settings_of(&started), &started.program, 0)?;
     let marker = marker_of(&leaf.key)?;
     assert_eq!(applied.json.matches(FRONT_KEY_PLACEHOLDER).count(), 1);
     assert!(!applied.json.contains(&marker));
     assert!(!format!("{applied:?}").contains(&marker));
     assert!(!format!("{:?}", applied_state(&applied)).contains(&marker));
-    let staged = staged_json(&applied);
+    let staged = staged_json(&applied)?;
     assert!(staged.expose_secret().contains(&marker));
     assert!(!staged.expose_secret().contains(FRONT_KEY_PLACEHOLDER));
     let parsed: serde_json::Value = serde_json::from_str(staged.expose_secret())?;
@@ -810,8 +820,9 @@ fn context() -> ReloadContext {
 #[test]
 fn a_rotation_applies_and_a_half_written_one_keeps_the_old_configuration() -> Result<(), Box<dyn Error>> {
     let (_top, middle, first) = standard()?;
-    let here = place(&chain_of(&first, &middle), &first.key, PRIVATE)?;
-    let started = running(&routes_yaml(&here, &["a.example.test"]))?;
+    let started = running("")?;
+    let here = place_in(started.dir.path(), &chain_of(&first, &middle), &first.key, PRIVATE)?;
+    fs::write(&started.routes, routes_yaml(&here, &["a.example.test"]))?;
     let log = Arc::new(open_file_log(&started.audit)?);
     let engine = open_apply_with_program(
         &started.settings_file,

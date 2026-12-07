@@ -3,10 +3,11 @@ use crate::limits::{
     MAX_HOST_BYTES, MAX_INTERVAL_SECONDS, MAX_LABEL_BYTES, MAX_PATHS, MAX_PATH_BYTES, MAX_PORT_DIGITS, MIN_INTERVAL_SECONDS, TLS_PORT,
 };
 use crate::model::{RawHealth, RawRoute, Route};
-use crate::tls::check_upstream_tls;
+use crate::tls::check_upstream_tls_in;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
+use std::path::Path;
 
 
 pub const MALFORMED: &str = "malformed route";
@@ -218,8 +219,20 @@ pub fn check_counts(value: &Value) -> Result<(), &'static str> {
 }
 
 
-/// Converts one route value, or says why the route is refused.
+/// True when no directory is demanded or the file sits directly in it.
+pub fn in_directory(path: &str, directory: Option<&Path>) -> bool {
+    directory.is_none_or(|expected| Path::new(path).parent() == Some(expected))
+}
+
+
+/// Converts one route value with no demand on where its files sit.
 pub fn convert_route(value: Value) -> Result<Route, &'static str> {
+    convert_route_in(value, None)
+}
+
+
+/// Converts one route value, or says why the route is refused; a file of the route must sit directly in `directory` when given.
+pub fn convert_route_in(value: Value, directory: Option<&Path>) -> Result<Route, &'static str> {
     check_counts(&value)?;
     let raw: RawRoute = serde_json::from_value(value).map_err(|_| MALFORMED)?;
     if raw.hosts.is_empty() {
@@ -236,7 +249,7 @@ pub fn convert_route(value: Value) -> Result<Route, &'static str> {
         let backends = raw.backends.iter().map(|backend| check_backend(backend)).collect::<Result<Vec<_>, _>>()?;
         let (health_path, interval_seconds) = check_health(raw.health)?;
         let listen_port = check_listen_port(raw.listen_port.as_ref())?;
-        let upstream_tls = raw.upstream_tls.map(check_upstream_tls).transpose()?;
+        let upstream_tls = raw.upstream_tls.map(|section| check_upstream_tls_in(section, directory)).transpose()?;
         Ok(Route {
             hosts,
             prefixes: checked_paths,

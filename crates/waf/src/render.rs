@@ -12,13 +12,14 @@ use crate::limits::{
 };
 use crate::model::{Budget, Issuer, RawFile, Refusal, Rendered, Route, RouteCount, Tls};
 use crate::order::{cap_listen_ports, cap_rendered, place, route_keys};
-use crate::tls::{check_covered, check_tls_at, system_now};
+use crate::tls::{check_covered, check_tls_in, system_now};
 use crate::types::NowFn;
-use crate::validate::{check_listener_loop, check_secure_port, convert_route, effective_port, path_patterns};
+use crate::validate::{check_listener_loop, check_secure_port, convert_route_in, effective_port, path_patterns};
 use core_config::parse::{parse_document, read_text_capped};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::path::Path;
 use tracing::warn;
 
 
@@ -250,7 +251,9 @@ pub fn config_from_groups(groups: &BTreeMap<Option<u16>, Vec<&Route>>, routes: &
             crowdsec: crowdsec.then(crowdsec_app),
             http: Http { servers },
             tls: tls.map(|value| tls_app(value, routes)),
-            pki: tls.map(|_| no_trust_install()),
+            pki: tls
+                .filter(|value| !matches!(value.issuer, Issuer::File { .. }))
+                .map(|_| no_trust_install()),
         },
     }
 }
@@ -292,13 +295,19 @@ pub fn render_text_capped(text: &str, budget: &Budget) -> Result<Rendered, WafEr
 
 /// `render_text_capped` with the clock the front certificate's dates are judged against.
 pub fn render_text_at(text: &str, budget: &Budget, now: NowFn) -> Result<Rendered, WafError> {
+    render_text_in(text, budget, now, None)
+}
+
+
+/// `render_text_at` that demands every file the render reads directly in `directory` when given.
+pub fn render_text_in(text: &str, budget: &Budget, now: NowFn, directory: Option<&Path>) -> Result<Rendered, WafError> {
     let counted: RouteCount = parse_document(text, FILE_LABEL)?;
     let count = counted.routes.len();
     if count > MAX_ROUTES {
         Err(WafError::TooManyRoutes { count, max: MAX_ROUTES })
     } else {
         let file: RawFile = parse_document(text, FILE_LABEL)?;
-        let (tls, front_key) = match file.tls.map(|raw| check_tls_at(raw, now)).transpose()? {
+        let (tls, front_key) = match file.tls.map(|raw| check_tls_in(raw, now, directory)).transpose()? {
             Some((checked_tls, key)) => (Some(checked_tls), key),
             None => (None, None),
         };
@@ -307,7 +316,7 @@ pub fn render_text_at(text: &str, budget: &Budget, now: NowFn) -> Result<Rendere
             .routes
             .into_iter()
             .map(|value| {
-                convert_route(value)
+                convert_route_in(value, directory)
                     .and_then(|route| check_secure_port(route, secured))
                     .and_then(|route| check_covered(route, tls.as_ref().map(|front| &front.issuer)))
             })

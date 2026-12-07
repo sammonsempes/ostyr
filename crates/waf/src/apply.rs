@@ -4,13 +4,14 @@ use crate::cli::place_ca_root;
 use crate::error::{DeliverError, OpenError, WafError};
 use crate::limits::{
     ADMIN_LISTEN_PREFIX, APPLIED_RESULT, APPLY_SECTION, CADDY_PROGRAM, DEADLINE_STATE_KEY, EPOCH_STATE_KEY, FILE_LABEL, FINAL_NAME,
-    FRONT_KEY_PLACEHOLDER, ID_HEX_CHARS, ID_PREFIX, LATE_PARAMETER, MAX_DEADLINE_SECONDS, MAX_DIRECTORY_SCAN, MAX_FILE_BYTES, MAX_JSON_BYTES,
-    MAX_REFUSED_LISTED, MIN_DEADLINE_SECONDS, REFUSED_RESULT, REFUSED_STATE_KEY, RELOAD_STEP, RESULT_PARAMETER, RETIRED_PROGRAM_SETTING,
-    ROUTES_STATE_KEY, SETTINGS_LABEL, STAGE_MODE, STAGE_PREFIX, STAGE_SUFFIX, START_DIFF, STATUS_OK, TEMP_PREFIX, TEMP_SUFFIX, UNTRUSTED_PROGRAM,
-    UNTRUSTED_ROUTES, UNTRUSTED_ROUTES_FILE, UNTRUSTED_SETTINGS, UNTRUSTED_SETTINGS_FILE, VALIDATE_STEP,
+    FRONT_KEY_POINTER, ID_HEX_CHARS, ID_PREFIX, LATE_PARAMETER, MAX_DEADLINE_SECONDS, MAX_DIRECTORY_SCAN, MAX_FILE_BYTES, MAX_JSON_BYTES,
+    MAX_REFUSED_LISTED, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MIN_DEADLINE_SECONDS, REFUSED_RESULT, REFUSED_STATE_KEY, RELOAD_STEP,
+    RESULT_PARAMETER, RETIRED_PROGRAM_SETTING, ROUTES_STATE_KEY, SETTINGS_LABEL, STAGE_MODE, STAGE_PREFIX, STAGE_SUFFIX, START_DIFF, STATUS_OK,
+    TEMP_PREFIX, TEMP_SUFFIX, UNTRUSTED_PROGRAM, UNTRUSTED_ROUTES, UNTRUSTED_ROUTES_FILE, UNTRUSTED_SETTINGS, UNTRUSTED_SETTINGS_FILE, VALIDATE_STEP,
 };
-use crate::model::{Applied, ApplySettings, CommandStatus, Delivery, Rendered};
-use crate::render::{admin_section, render_text};
+use crate::model::{Applied, ApplySettings, Budget, CommandStatus, Delivery, Rendered};
+use crate::render::{admin_section, render_text_in};
+use crate::tls::system_now;
 use crate::types::{AuditProbeFn, RunnerFn};
 use core_audit::error::AuditError;
 use core_audit::model::Outcome;
@@ -136,7 +137,11 @@ pub fn load_trusted_settings_file(path: &Path) -> Result<ApplySettings, ConfigEr
 /// The routes file read through its judged directory, then rendered from those bytes.
 pub fn load_trusted_routes(path: &Path) -> Result<Rendered, ConfigError> {
     let text = read_trusted_text(path, FILE_LABEL, UNTRUSTED_ROUTES, UNTRUSTED_ROUTES_FILE, MAX_FILE_BYTES)?;
-    render_text(&text).map_err(config_error)
+    let budget = Budget {
+        upstreams: MAX_RENDERED_UPSTREAMS,
+        bytes: MAX_RENDERED_BYTES,
+    };
+    render_text_in(&text, &budget, system_now, path.parent()).map_err(config_error)
 }
 
 
@@ -441,15 +446,18 @@ pub fn run_steps(
 
 
 /// The bytes Caddy reads: the rendered JSON with the one key placeholder replaced by the key, never kept anywhere else.
-pub fn staged_json(applied: &Applied) -> SecretString {
-    let quoted = format!("\"{FRONT_KEY_PLACEHOLDER}\"");
-    let text = match &applied.front_key {
-        Some(key) => applied
-            .json
-            .replacen(&quoted, &Value::String(key.expose_secret().to_owned()).to_string(), 1),
-        None => applied.json.clone(),
-    };
-    SecretString::from(text)
+pub fn staged_json(applied: &Applied) -> Result<SecretString, DeliverError> {
+    match &applied.front_key {
+        Some(key) => {
+            let mut document: Value = serde_json::from_str(&applied.json).map_err(|_| DeliverError::Stage)?;
+            let slot = document.pointer_mut(FRONT_KEY_POINTER).ok_or(DeliverError::Stage)?;
+            *slot = Value::String(key.expose_secret().to_owned());
+            serde_json::to_string_pretty(&document)
+                .map(SecretString::from)
+                .map_err(|_| DeliverError::Stage)
+        }
+        None => Ok(SecretString::from(applied.json.clone())),
+    }
 }
 
 
@@ -477,7 +485,7 @@ pub fn deliver(applied: &Applied, runner: RunnerFn, probe: Option<&AuditProbeFn>
         .try_for_each(|root| write_ca_root(out_dir, root))
         .map_err(DeliverError::CaRoot)?;
     let staged_path = format!("{}/{name}", settings.out_dir);
-    let staged = staged_json(applied);
+    let staged = staged_json(applied)?;
     let outcome = stage_file(&directory, &name, staged.expose_secret().as_bytes())
         .and_then(|()| run_steps(settings, (runner, &handle, &applied.program), &staged_path, &admin, &applied.id))
         .and_then(|delivery| publish(&directory, &name).map(|()| delivery));

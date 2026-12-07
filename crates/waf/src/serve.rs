@@ -9,7 +9,7 @@ use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::reload::{begin_stop, current_config, reload, ReloadContext, ReloadEngine};
 use core_config::types::SharedAuditFn;
-use core_config::watch::watch_files;
+use core_config::watch::{parent_of, watch_directory, watch_files};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use std::error::Error;
@@ -19,7 +19,7 @@ use std::os::raw::c_int;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, OnceLock, PoisonError};
 use std::thread;
@@ -129,7 +129,11 @@ pub fn check_audit_distinct(settings_file: &Path, settings: &ApplySettings, audi
     let clash = [settings_file.display().to_string(), settings.routes_file.clone(), published]
         .iter()
         .any(|other| same_file(audit, other));
-    (!clash).then_some(()).ok_or(ServeError::AuditPathClash)
+    (!clash).then_some(()).ok_or(ServeError::AuditPathClash)?;
+    let routes_directory = Path::new(&settings.routes_file).parent();
+    (Path::new(audit).parent() != routes_directory)
+        .then_some(())
+        .ok_or(ServeError::AuditInRoutesDirectory)
 }
 
 
@@ -167,6 +171,12 @@ pub fn serve_with_program(settings_file: &Path, program: &Path, runner: RunnerFn
     check_audit_distinct(settings_file, &running.settings, &audit_path)?;
     let watched = [PathBuf::from(&running.settings.routes_file), settings_file.to_path_buf()];
     let watcher = watch_files(Arc::clone(&engine), &watched, Duration::from_millis(DEBOUNCE_MILLIS))?;
+    let directory_watcher = watch_directory(
+        Arc::clone(&engine),
+        &parent_of(Path::new(&running.settings.routes_file)),
+        Duration::from_millis(DEBOUNCE_MILLIS),
+        Arc::new(AtomicUsize::new(0)),
+    )?;
     let stopper = Arc::clone(&engine);
     let action_set = feed.on_stop.set(Box::new(move || begin_stop(&stopper))).is_ok();
     debug!(action_set, "stop action set");
@@ -184,6 +194,7 @@ pub fn serve_with_program(settings_file: &Path, program: &Path, runner: RunnerFn
     info!("ostyr-waf stopping");
     begin_stop(&engine);
     drop(watcher);
+    drop(directory_watcher);
     let in_flight_reload = engine.gate.lock().unwrap_or_else(PoisonError::into_inner);
     std::mem::forget(in_flight_reload);
     Ok(())

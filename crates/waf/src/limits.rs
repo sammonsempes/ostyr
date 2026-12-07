@@ -415,6 +415,9 @@ pub const PEM_PKCS8_END: &str = "-----END PRIVATE KEY-----";
 
 
 /// What stands for the front key everywhere but in the staged file: the state, the audit, the config id and every rendered text.
+pub const FRONT_KEY_POINTER: &str = "/apps/tls/certificates/load_pem/0/key";
+
+
 pub const FRONT_KEY_PLACEHOLDER: &str = "[front key omitted]";
 
 
@@ -423,3 +426,12 @@ pub const UNTRUSTED_CERTIFICATE_DIR: &str =
 
 
 pub const UNTRUSTED_CERTIFICATE_FILE: &str = "the certificate_file must be a regular file owned by root or this user, closed to group and others";
+
+
+pub const CA_FILE_OUTSIDE: &str = "ca_file must sit directly in the routes file's directory";
+
+
+pub const CERTIFICATE_OUTSIDE: &str = "certificate_file must sit directly in the routes file's directory";
+
+
+pub const KEY_OUTSIDE: &str = "key_file must sit directly in the routes file's directory";
