@@ -463,6 +463,30 @@ expect "the certs root filesystem is read-only" test "$(inspect_service certs '{
 expect "the certs service drops every capability" test "$(inspect_service certs '{{.HostConfig.CapDrop}}')" = "[ALL]"
 expect "the certs service has no-new-privileges" test "$(inspect_service certs '{{.HostConfig.SecurityOpt}}')" = "[no-new-privileges:true]"
 expect "certs publishes no port" test -z "$(published_ports certs)"
+grc_container="$(service_container grc)"
+attack_container="$(service_container attackpaths)"
+grc_attack_proofs="$(remote "cd compose && sudo bash tests/grc-attack-proof.sh secrets/ca.crt $grc_container $attack_container")"
+printf '%s\n' "$grc_attack_proofs"
+expect "grc completed a round (grc round done in its log)" grep -qx 'grc_round_logged 1' <<<"$grc_attack_proofs"
+expect "GET /grc/reports answers 200 with one nis2 report for the platform tenant and the report body reads back" test "$(grep -c -x -e 'grc_status 200' -e 'grc_items 1' -e 'grc_framework nis2' -e 'grc_body_status 200' <<<"$grc_attack_proofs")" = 4
+expect "attackpaths completed a round that failed by name (no snapshot): tenant default, class tenant_failed" test "$(grep -c -x -E -e 'attack_round_logged 1' -e 'attack_failed_tenant_class [1-9][0-9]*' <<<"$grc_attack_proofs")" = 2
+expect "GET /attack-paths/reports answers 200 with an empty list" test "$(grep -c -x -e 'attack_status 200' -e 'attack_items 0' <<<"$grc_attack_proofs")" = 2
+expect "each new service restarted at most three times (the start race with another module's migration, then the PostgreSQL restarts of this proof)" test "$(grep -c -x -e 'grc_restarts [0-3]' -e 'attack_restarts [0-3]' <<<"$grc_attack_proofs")" = 2
+expect "grc mounts exactly its settings directory, its state volume, the CA and its password copy" grep -qx 'grc_mounts /etc/ostyr /run/secrets/grc_pg_password /run/secrets/pg_ca /var/lib/ostyr-grc' <<<"$grc_attack_proofs"
+expect "attackpaths mounts exactly its settings directory, its state volume, the CA and its password copy" \
+    grep -qx 'attack_mounts /etc/ostyr /run/secrets/attack_paths_pg_password /run/secrets/pg_ca /var/lib/ostyr-attack-paths' <<<"$grc_attack_proofs"
+expect "SIGTERM (docker stop) stops both new services with exit code 0, never killed" test "$(grep -c -x -e 'grc_exit_code 0' -e 'attack_exit_code 0' -e 'grc_stopped_by_signal 1' -e 'attack_stopped_by_signal 1' <<<"$grc_attack_proofs")" = 4
+expect "the stop grace periods are the shipped 755 and 60 seconds" test "$(grep -c -x -e 'grc_stop_timeout 755' -e 'attack_stop_timeout 60' <<<"$grc_attack_proofs")" = 2
+expect "grc and attackpaths run as their own uids 65523 and 65522" test "$(inspect_service grc '{{.Config.User}}') $(inspect_service attackpaths '{{.Config.User}}')" = "65523:65523 65522:65522"
+expect "the grc and attackpaths password copies are 400 for their uid and equal pg_service_password" remote "cd compose && sudo stat -c '%n %a %u:%g' secrets/grc_pg_password secrets/attack_paths_pg_password | xargs \
+    | grep -qx 'secrets/grc_pg_password 400 65523:65523 secrets/attack_paths_pg_password 400 65522:65522' && sudo cmp secrets/grc_pg_password secrets/pg_service_password && sudo cmp secrets/attack_paths_pg_password secrets/pg_service_password"
+for service in grc attackpaths; do
+    expect "the $service root filesystem is read-only" test "$(inspect_service "$service" '{{.HostConfig.ReadonlyRootfs}}')" = true
+    expect "the $service service drops every capability" test "$(inspect_service "$service" '{{.HostConfig.CapDrop}}')" = "[ALL]"
+    expect "the $service service has no-new-privileges" test "$(inspect_service "$service" '{{.HostConfig.SecurityOpt}}')" = "[no-new-privileges:true]"
+    expect "$service publishes no port" test -z "$(published_ports "$service")"
+    expect "$service is running after the stop and start" test "$(inspect_service "$service" '{{.State.Running}}')" = true
+done
 events_before_attacks="$(nats_box admin nats_admin_password stream info events --json | sed -n 's/.*"messages": *\([0-9]*\).*/\1/p' | head -n 1)"
 dead_before_attacks="$(nats_box admin nats_admin_password stream info dead --json | sed -n 's/.*"messages": *\([0-9]*\).*/\1/p' | head -n 1)"
 expect "siem_ingest cannot publish an event" test "$(nats_box siem_ingest nats_siem_password pub events.default x 2>&1 | grep -c -i 'permissions violation')" -ge 1

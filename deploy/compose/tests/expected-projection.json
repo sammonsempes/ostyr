@@ -91,6 +91,10 @@
       "file": "secrets/api_tls.key",
       "name": "ostyr_api_tls_key"
     },
+    "attack_paths_pg_password": {
+      "file": "secrets/attack_paths_pg_password",
+      "name": "ostyr_attack_paths_pg_password"
+    },
     "certs_pg_password": {
       "file": "secrets/certs_pg_password",
       "name": "ostyr_certs_pg_password"
@@ -138,6 +142,10 @@
     "gateway_tls_key": {
       "file": "secrets/gateway_tls.key",
       "name": "ostyr_gateway_tls_key"
+    },
+    "grc_pg_password": {
+      "file": "secrets/grc_pg_password",
+      "name": "ostyr_grc_pg_password"
     },
     "metricalerts_clickhouse_password": {
       "file": "secrets/metricalerts_clickhouse_password",
@@ -233,6 +241,61 @@
     }
   },
   "services": {
+    "attackpaths": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/usr/local/bin/ostyr-attack-paths",
+        "/etc/ostyr/attack-paths.yaml"
+      ],
+      "depends_on": {
+        "postgres": {
+          "condition": "service_healthy",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "image": "ostyr-platform:local",
+      "networks": {
+        "default": null
+      },
+      "pull_policy": "never",
+      "read_only": true,
+      "restart": "unless-stopped",
+      "secrets": [
+        {
+          "source": "pg_ca",
+          "target": "/run/secrets/pg_ca"
+        },
+        {
+          "source": "attack_paths_pg_password",
+          "target": "/run/secrets/attack_paths_pg_password"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "stop_grace_period": "1m0s",
+      "user": "65522:65522",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config",
+          "target": "/etc/ostyr",
+          "type": "bind"
+        },
+        {
+          "source": "attackpathsstate",
+          "target": "/var/lib/ostyr-attack-paths",
+          "type": "volume",
+          "volume": {}
+        }
+      ]
+    },
     "certs": {
       "cap_drop": [
         "ALL"
@@ -577,6 +640,61 @@
         {
           "source": "gatewaystate",
           "target": "/var/lib/ostyr-gateway",
+          "type": "volume",
+          "volume": {}
+        }
+      ]
+    },
+    "grc": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/usr/local/bin/ostyr-grc",
+        "/etc/ostyr/grc.yaml"
+      ],
+      "depends_on": {
+        "postgres": {
+          "condition": "service_healthy",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "image": "ostyr-platform:local",
+      "networks": {
+        "default": null
+      },
+      "pull_policy": "never",
+      "read_only": true,
+      "restart": "unless-stopped",
+      "secrets": [
+        {
+          "source": "pg_ca",
+          "target": "/run/secrets/pg_ca"
+        },
+        {
+          "source": "grc_pg_password",
+          "target": "/run/secrets/grc_pg_password"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "stop_grace_period": "12m35s",
+      "user": "65523:65523",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config",
+          "target": "/etc/ostyr",
+          "type": "bind"
+        },
+        {
+          "source": "grcstate",
+          "target": "/var/lib/ostyr-grc",
           "type": "volume",
           "volume": {}
         }
@@ -1736,6 +1854,9 @@
     "alertsstate": {
       "name": "ostyr_alertsstate"
     },
+    "attackpathsstate": {
+      "name": "ostyr_attackpathsstate"
+    },
     "certsstate": {
       "name": "ostyr_certsstate"
     },
@@ -1747,6 +1868,9 @@
     },
     "gatewaystate": {
       "name": "ostyr_gatewaystate"
+    },
+    "grcstate": {
+      "name": "ostyr_grcstate"
     },
     "metricsstate": {
       "name": "ostyr_metricsstate"
