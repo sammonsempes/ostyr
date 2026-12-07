@@ -629,6 +629,32 @@ async fn language_follows_the_header_then_the_explicit_switch() -> TestResult {
 }
 
 
+#[tokio::test]
+async fn the_health_route_answers_ok_without_a_session_or_api_call() -> TestResult {
+    let rig = harness(Mode::Normal).await?;
+    let reply = fire(&rig, get("/health")).await?;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.body, "ok\n");
+    let header = |name: &str| reply.headers.get(name).and_then(|value| value.to_str().ok()).unwrap_or("");
+    assert_eq!(header("content-type"), "text/plain; charset=utf-8");
+    assert_eq!(header("cache-control"), "no-store");
+    assert_eq!(rig.stub.state.requests.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_health_route_refuses_post_with_405_and_security_headers() -> TestResult {
+    let rig = harness(Mode::Normal).await?;
+    let reply = fire(&rig, post_form("/health", Vec::new(), "")).await?;
+    assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_hardened(&reply);
+    assert_hardened(&fire(&rig, get("/health")).await?);
+    assert_eq!(rig.stub.state.requests.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+
 #[test]
 fn accept_language_parsing() -> TestResult {
     assert_eq!(accept_language("fr"), Some(Language::French));

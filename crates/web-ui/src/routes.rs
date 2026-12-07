@@ -350,6 +350,20 @@ pub async fn stylesheet() -> Response {
 }
 
 
+pub const HEALTH_BODY: &str = "ok\n";
+
+
+/// Liveness only: no state, no API call.
+pub async fn health() -> Response {
+    (
+        StatusCode::OK,
+        [(CONTENT_TYPE, "text/plain; charset=utf-8"), (CACHE_CONTROL, "no-store")],
+        HEALTH_BODY,
+    )
+        .into_response()
+}
+
+
 pub async fn not_found(headers: HeaderMap) -> Response {
     refusal(language_of(&headers), None, StatusCode::NOT_FOUND, "error_not_found")
 }
@@ -1775,6 +1789,7 @@ pub fn build_router(state: SharedWeb) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/style.css", get(stylesheet))
+        .route("/health", get(health))
         .route("/passkey.js", get(passkey_script))
         .route("/login", get(login_form).post(login_submit))
         .route("/logout", post(logout_submit))
