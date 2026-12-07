@@ -122,7 +122,7 @@ pub const SETTINGS_FILE_CLASS: &str = "settings file";
 pub const ALLOWED_PUNCTUATION: &[u8] = b" \n._:[]-\"'";
 
 
-pub const DECLARED_KEYS: [&str; 9] = [
+pub const DECLARED_KEYS: [&str; 10] = [
     "result",
     "diff",
     "reason",
@@ -132,6 +132,7 @@ pub const DECLARED_KEYS: [&str; 9] = [
     "listen",
     "upstream",
     "cut",
+    "heartbeat_file",
 ];
 
 
@@ -236,6 +237,8 @@ pub struct Counters {
     pub peer_unknown: AtomicU64,
     pub completed: AtomicU64,
     pub shutdown_cut: AtomicU64,
+    pub window_upstream_ok: AtomicU64,
+    pub window_upstream_failed: AtomicU64,
 }
 
 
@@ -265,6 +268,7 @@ pub struct Server {
     pub counters: Counters,
     pub connect: ConnectFn,
     pub cut: watch::Sender<bool>,
+    pub heartbeat: Option<std::path::PathBuf>,
 }
 
 
@@ -273,6 +277,7 @@ pub struct Options {
     pub shutdown_grace: Duration,
     pub summary_every: Duration,
     pub accept_pause: Duration,
+    pub heartbeat_every: Duration,
 }
 
 
@@ -282,6 +287,7 @@ impl Default for Options {
             shutdown_grace: Duration::from_secs(SHUTDOWN_GRACE_SECONDS),
             summary_every: Duration::from_secs(SUMMARY_SECONDS),
             accept_pause: Duration::from_millis(ACCEPT_ERROR_PAUSE_MILLIS),
+            heartbeat_every: Duration::from_secs(core_config::heartbeat::HEARTBEAT_PERIOD_SECONDS),
         }
     }
 }
@@ -291,6 +297,7 @@ impl Default for Options {
 pub struct Paths {
     pub settings: std::path::PathBuf,
     pub audit: std::path::PathBuf,
+    pub heartbeat: Option<std::path::PathBuf>,
 }
 
 
@@ -300,4 +307,30 @@ pub struct Runtime {
     pub engine: Arc<core_config::reload::ReloadEngine<RelaySettings>>,
     pub audit_lock: std::fs::File,
     pub settings_path: std::path::PathBuf,
+    pub heartbeat: Option<std::path::PathBuf>,
+}
+
+
+/// One event of the merged accept and heartbeat stream.
+pub enum Event {
+    Accept(io::Result<Accepted>),
+    Tick,
+}
+
+
+/// Whether the last window's upstream connects succeeded (starts true) and the touch state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Beating {
+    pub reached: bool,
+    pub state: core_config::heartbeat::HeartbeatState,
+}
+
+
+impl Default for Beating {
+    fn default() -> Self {
+        Self {
+            reached: true,
+            state: core_config::heartbeat::HeartbeatState::default(),
+        }
+    }
 }
