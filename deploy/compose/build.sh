@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Usage: deploy/compose/build.sh
+# Usage: deploy/compose/build.sh [crowdsec]
+# `crowdsec` builds only the image ostyr-crowdsec:local (the CrowdSec package is downloaded and checked against lab/images/pins.tsv; the build fetches the hub).
 # Builds ostyr-platform, ostyr-web-ui, ostyr-playbooks, ostyr-event-gateway, ostyr-relay, ostyr-siem-ingest, ostyr-metrics-ingest, ostyr-metric-alerts, ostyr-detect, ostyr-certs, ostyr-grc, ostyr-attack-paths, ostyr-hunt, ostyr-oncall and ostyr-passkey-enrol and the container build context under target/deploy-compose/image; then, when Docker is here, the image
 # ostyr-platform:local. Without Docker the context is left for a host that has it (the lab copies it).
 set -euo pipefail
@@ -11,6 +12,7 @@ DOWNLOAD_DIR="$REPO_DIR/target/deploy-compose/downloads"
 readonly COMPOSE_DIR REPO_DIR OUT_DIR DOWNLOAD_DIR
 readonly PINS_FILE="$REPO_DIR/lab/images/pins.tsv"
 readonly GO_PIN_ROW=waf-go
+readonly CROWDSEC_DEB_PIN_ROW=waf-crowdsec-deb
 export PATH="$HOME/.cargo/bin:$PATH"
 cd "$REPO_DIR"
 
@@ -41,6 +43,34 @@ fetch_go() {
     fi
 }
 
+fetch_crowdsec_deb() {
+    local url sha256 name private="$OUT_DIR/crowdsec/crowdsec.deb"
+    sha256="$(pin_field "$CROWDSEC_DEB_PIN_ROW" 2)"
+    name="$(pin_field "$CROWDSEC_DEB_PIN_ROW" 3)"
+    url="$(pin_field "$CROWDSEC_DEB_PIN_ROW" 5)"
+    mkdir -p "$DOWNLOAD_DIR"
+    if [[ ! -f "$DOWNLOAD_DIR/$name" ]]; then
+        curl --fail --silent --show-error --location --output "$DOWNLOAD_DIR/$name.part" "$url"
+        mv "$DOWNLOAD_DIR/$name.part" "$DOWNLOAD_DIR/$name"
+    fi
+    cp "$DOWNLOAD_DIR/$name" "$private"
+    if [[ "$(digest_of "$private")" != "$sha256" ]]; then
+        rm -f "$private" "$DOWNLOAD_DIR/$name"
+        printf 'error: %s is not the CrowdSec package pinned in lab/images/pins.tsv (SHA-256 mismatch), deleted\n' "$DOWNLOAD_DIR/$name" >&2
+        exit 1
+    fi
+}
+
+build_crowdsec_context() {
+    rm -rf "$OUT_DIR/crowdsec"
+    mkdir -p "$OUT_DIR/crowdsec/config"
+    fetch_crowdsec_deb
+    cp "$COMPOSE_DIR/config/crowdsec/data-files.sha256" "$OUT_DIR/crowdsec/data-files.sha256"
+    cp "$REPO_DIR/lab/images/crowdsec-hub-baseline.raw" "$OUT_DIR/crowdsec/hub-baseline.raw"
+    cp "$COMPOSE_DIR/config/crowdsec/config.yaml" "$COMPOSE_DIR/config/crowdsec/profiles.yaml" "$COMPOSE_DIR/config/crowdsec/console.yaml" "$COMPOSE_DIR/config/crowdsec/appsec.yaml" "$OUT_DIR/crowdsec/config/"
+    cp "$COMPOSE_DIR/image/crowdsec.Dockerfile" "$OUT_DIR/crowdsec/Dockerfile"
+}
+
 build_waf_context() {
     mkdir -p "$OUT_DIR/waf/admin-state/admin" "$OUT_DIR/waf/waf-state/out" "$OUT_DIR/waf/waf-state/audit"
     chmod 0700 "$OUT_DIR/waf/admin-state" "$OUT_DIR/waf/admin-state/admin" "$OUT_DIR/waf/waf-state" "$OUT_DIR/waf/waf-state/out" "$OUT_DIR/waf/waf-state/audit"
@@ -51,6 +81,14 @@ build_waf_context() {
     cp "$COMPOSE_DIR/image/waf.Dockerfile" "$OUT_DIR/waf/Dockerfile"
     cp "$COMPOSE_DIR/image/waf-bootstrap.json" "$OUT_DIR/waf/bootstrap.json"
 }
+
+if [[ "${1:-}" == crowdsec ]]; then
+    mkdir -p "$OUT_DIR"
+    build_crowdsec_context
+    docker build -t ostyr-crowdsec:local "$OUT_DIR/crowdsec"
+    printf '%s\n' "$OUT_DIR"
+    exit 0
+fi
 
 cargo build --release --locked -p platform --bin ostyr-platform -p web-ui --bin ostyr-web-ui -p response-playbooks --bin ostyr-playbooks \
     -p event-gateway --bin ostyr-event-gateway -p relay --bin ostyr-relay -p siem-ingest --bin ostyr-siem-ingest -p metrics-ingest --bin ostyr-metrics-ingest \
@@ -90,11 +128,13 @@ cp "$COMPOSE_DIR/image/Dockerfile" "$COMPOSE_DIR/image/.dockerignore" "$OUT_DIR/
 mkdir -p "$OUT_DIR/zitadel-init"
 cp "$COMPOSE_DIR/image/zitadel-init.Dockerfile" "$OUT_DIR/zitadel-init/Dockerfile"
 build_waf_context
+build_crowdsec_context
 
 if command -v docker >/dev/null; then
     docker build -t ostyr-platform:local "$OUT_DIR"
     docker build -t ostyr-waf:local "$OUT_DIR/waf"
     docker build -t ostyr-zitadel-init:local "$OUT_DIR/zitadel-init"
+    docker build -t ostyr-crowdsec:local "$OUT_DIR/crowdsec"
 else
     printf 'docker is not installed here: build the image from %s\n' "$OUT_DIR" >&2
 fi
