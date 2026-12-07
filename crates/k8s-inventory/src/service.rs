@@ -1,6 +1,7 @@
 //! The service settings of `ostyr-k8s-inventory`: one tenant per process, the live values, the start-only baseline and the reload engine.
 
 use crate::error::FetchError;
+use crate::heartbeat::validate_heartbeat;
 use crate::settings::{load_settings, FetchSettings};
 use cmdb::model::{Limits, DEFAULT_MAX_ASSETS, DEFAULT_MAX_CHILD_ROWS};
 use core_audit::tenant::AUDIT_TENANT;
@@ -28,13 +29,14 @@ pub const MODULE: &str = "k8s-inventory";
 pub const SETTINGS_REQUEST: &str = "settings";
 
 
-/// Start-only: `fetch_settings`, `pg_settings` and `audit_file`. Live: `interval_seconds`, `max_assets` and `max_child_rows`.
+/// Start-only: `fetch_settings`, `pg_settings`, `audit_file` and `heartbeat_file`. Live: `interval_seconds`, `max_assets` and `max_child_rows`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
     pub fetch_settings: PathBuf,
     pub pg_settings: PathBuf,
     pub audit_file: PathBuf,
+    pub heartbeat_file: Option<PathBuf>,
     pub interval_seconds: u64,
     pub max_assets: Option<usize>,
     pub max_child_rows: Option<usize>,
@@ -146,6 +148,7 @@ pub fn settings_state(live: &LiveSettings) -> ConfigState {
         ("fetch_settings", settings.fetch_settings.display().to_string()),
         ("pg_settings", settings.pg_settings.display().to_string()),
         ("audit_file", settings.audit_file.display().to_string()),
+        ("heartbeat_file", format!("{:?}", settings.heartbeat_file)),
         ("interval_seconds", settings.interval_seconds.to_string()),
         ("max_assets", format!("{:?}", settings.max_assets)),
         ("max_child_rows", format!("{:?}", settings.max_child_rows)),
@@ -182,6 +185,7 @@ pub fn reread(file: &Path, fetch_file: &Path, baseline: &LiveSettings) -> Result
     let service = load_service_settings(file)?;
     let fetch = load_settings(fetch_file).map_err(fetch_refusal)?;
     let current = LiveSettings { service, fetch };
+    validate_heartbeat(&current, file, fetch_file)?;
     let changed = start_only_changes(baseline, &current);
     if changed.is_empty() {
         Ok(current)

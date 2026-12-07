@@ -1,15 +1,17 @@
 //! The `ostyr-k8s-inventory` service: one round per interval until the interrupt wait resolves; logs on stderr.
 
-use crate::round::{log_round, one_round};
+use crate::heartbeat::{conclude_round, pause_beating, pause_seconds, remove_stale_heartbeat, validate_heartbeat, Health, Heartbeat, NOT_READ_YET};
+use crate::round::{boxed_round, log_round};
 use crate::service::{load_service_settings, open_service_settings_from, LiveSettings};
 use crate::settings::load_settings as load_fetch_settings;
 use crate::signals::{reload_on_signals, stop_reloaders, Reloaders};
-use crate::types::{InterruptWait, ReloadSignals, StartRead, WaitFn};
+use crate::types::{InterruptWait, ReloadSignals, RoundFn, StartRead, WaitFn};
 use cmdb::pg::report_legacy_macs;
 use cmdb::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::model::Outcome;
+use core_config::heartbeat::HeartbeatState;
 use core_config::reload::{current_config, reload_entry, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::SharedAuditFn;
 use core_config::watch::watch_files;
@@ -181,29 +183,33 @@ pub fn audit_start(engine: &ReloadEngine<LiveSettings>) -> Result<(), AuditError
 }
 
 
-/// Rounds run to their end (the interrupt is looked at between rounds only); then the reload sources are joined and the gate taken.
+/// Rounds run to their end (the interrupt is looked at between rounds and between pause steps); then the reload sources are joined and the gate taken.
 pub async fn serve(
     engine: &ReloadEngine<LiveSettings>,
     pg: &PgSettings,
     max_rounds: u64,
     wait: WaitFn,
+    round: RoundFn,
     interrupt: &mut InterruptWait,
     reloaders: Reloaders,
 ) -> Result<Stop, Box<dyn Error>> {
     let mut rounds = 0;
     let mut stopped = false;
+    let mut heartbeat = Heartbeat {
+        path: current_config(engine).service.heartbeat_file.clone(),
+        state: HeartbeatState::default(),
+        health: Health::Unhealthy(NOT_READ_YET),
+    };
     while !stopped && rounds < MAX_ROUNDS.min(max_rounds) {
         stopped = stop_asked(interrupt).await?;
         if !stopped {
             let live = current_config(engine);
-            log_round(&one_round(pg, &live).await);
+            let result = round(pg, &live).await;
+            log_round(&result);
+            conclude_round(&mut heartbeat, &result);
             rounds += 1;
-            let pause_for = Duration::from_secs(live.service.interval_seconds);
-            stopped = tokio::select! {
-                biased;
-                waited = &mut *interrupt => waited.map(|()| true),
-                () = wait(pause_for) => Ok(false),
-            }?;
+            let pause_for = pause_seconds(heartbeat.health, live.service.interval_seconds);
+            stopped = pause_beating(wait, interrupt, pause_for, &mut heartbeat).await?;
         }
     }
     stop_reloaders(reloaders);
@@ -229,6 +235,20 @@ pub async fn serving_with(
     settings_file: &Path,
     max_rounds: u64,
     wait: WaitFn,
+    interrupt: InterruptWait,
+    reload_signals: ReloadSignals,
+) -> Result<Stop, Box<dyn Error>> {
+    serving_through(boxed_round, first_read, settings_file, max_rounds, wait, interrupt, reload_signals).await
+}
+
+
+/// `serving_with` with the round injected.
+pub async fn serving_through(
+    round: RoundFn,
+    first_read: StartRead,
+    settings_file: &Path,
+    max_rounds: u64,
+    wait: WaitFn,
     mut interrupt: InterruptWait,
     reload_signals: ReloadSignals,
 ) -> Result<Stop, Box<dyn Error>> {
@@ -236,11 +256,13 @@ pub async fn serving_with(
     let service_file = absolute(settings_file)?;
     let fetch_file = absolute(&start_service.fetch_settings)?;
     let start_fetch = load_fetch_settings(&fetch_file)?;
-    let log = Arc::new(open_file_log(&start_service.audit_file)?);
     let baseline = LiveSettings {
         service: start_service,
         fetch: start_fetch,
     };
+    validate_heartbeat(&baseline, &service_file, &fetch_file)?;
+    let log = Arc::new(open_file_log(&baseline.service.audit_file)?);
+    remove_stale_heartbeat(&baseline, &service_file, &fetch_file)?;
     let engine = Arc::new(open_service_settings_from(
         &service_file,
         &fetch_file,
@@ -255,7 +277,7 @@ pub async fn serving_with(
     match prepare_store(&engine).await {
         Ok(pg) => {
             info!("serving");
-            serve(&engine, &pg, max_rounds, wait, &mut interrupt, reloaders).await
+            serve(&engine, &pg, max_rounds, wait, round, &mut interrupt, reloaders).await
         }
         Err(error) => {
             stop_reloaders(reloaders);
