@@ -176,3 +176,21 @@ async fn a_request_without_a_connection_address_is_passed_on_unchanged() -> Test
     assert_eq!(rig.router.clone().oneshot(request).await?.status(), StatusCode::OK);
     Ok(())
 }
+
+
+#[tokio::test]
+async fn a_trusted_forwarder_without_forwarded_gets_400_on_health() -> TestResult {
+    let rig = harness(Mode::Normal).await?;
+    trust(&rig, LISTED)?;
+    let bare = Req {
+        headers: Vec::new(),
+        ..get("/health")
+    };
+    assert_eq!(fire(&rig, bare).await?.status, StatusCode::BAD_REQUEST);
+    let named_health = Req {
+        headers: header_pairs(&[("forwarded", SOURCE_A)]),
+        ..get("/health")
+    };
+    assert_eq!(fire(&rig, named_health).await?.status, StatusCode::OK);
+    Ok(())
+}
