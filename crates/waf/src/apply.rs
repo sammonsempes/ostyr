@@ -5,9 +5,10 @@ use crate::error::{DeliverError, OpenError, WafError};
 use crate::limits::{
     ADMIN_LISTEN_PREFIX, APPLIED_RESULT, APPLY_SECTION, CADDY_PROGRAM, DEADLINE_STATE_KEY, EPOCH_STATE_KEY, FILE_LABEL, FINAL_NAME,
     FRONT_KEY_POINTER, ID_HEX_CHARS, ID_PREFIX, LATE_PARAMETER, MAX_DEADLINE_SECONDS, MAX_DIRECTORY_SCAN, MAX_FILE_BYTES, MAX_JSON_BYTES,
-    MAX_REFUSED_LISTED, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MIN_DEADLINE_SECONDS, REFUSED_RESULT, REFUSED_STATE_KEY, RELOAD_STEP,
-    RESULT_PARAMETER, RETIRED_PROGRAM_SETTING, ROUTES_STATE_KEY, SETTINGS_LABEL, STAGE_MODE, STAGE_PREFIX, STAGE_SUFFIX, START_DIFF, STATUS_OK,
-    TEMP_PREFIX, TEMP_SUFFIX, UNTRUSTED_PROGRAM, UNTRUSTED_ROUTES, UNTRUSTED_ROUTES_FILE, UNTRUSTED_SETTINGS, UNTRUSTED_SETTINGS_FILE, VALIDATE_STEP,
+    MAX_RECHECK_SECONDS, MAX_REFUSED_LISTED, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MIN_DEADLINE_SECONDS, MIN_RECHECK_SECONDS,
+    RECHECK_STATE_KEY, REFUSED_RESULT, REFUSED_STATE_KEY, RELOAD_STEP, RESULT_PARAMETER, RETIRED_PROGRAM_SETTING, ROUTES_STATE_KEY, SETTINGS_LABEL,
+    STAGE_MODE, STAGE_PREFIX, STAGE_SUFFIX, START_DIFF, STATUS_OK, TEMP_PREFIX, TEMP_SUFFIX, UNTRUSTED_PROGRAM, UNTRUSTED_ROUTES,
+    UNTRUSTED_ROUTES_FILE, UNTRUSTED_SETTINGS, UNTRUSTED_SETTINGS_FILE, VALIDATE_STEP,
 };
 use crate::model::{Applied, ApplySettings, Budget, CommandStatus, Delivery, Rendered};
 use crate::render::{admin_section, render_text_in};
@@ -87,6 +88,10 @@ pub fn check_settings(settings: ApplySettings) -> Result<ApplySettings, ConfigEr
         .contains(&settings.deadline_seconds)
         .then_some(())
         .ok_or_else(|| refuse_setting(format!("deadline_seconds is outside {MIN_DEADLINE_SECONDS} to {MAX_DEADLINE_SECONDS}")))?;
+    (MIN_RECHECK_SECONDS..=MAX_RECHECK_SECONDS)
+        .contains(&settings.recheck_seconds)
+        .then_some(())
+        .ok_or_else(|| refuse_setting(format!("recheck_seconds is outside {MIN_RECHECK_SECONDS} to {MAX_RECHECK_SECONDS}")))?;
     Ok(settings)
 }
 
@@ -274,6 +279,7 @@ pub fn applied_state(applied: &Applied) -> ConfigState {
         (REFUSED_STATE_KEY.to_owned(), refused_text(applied)),
         (EPOCH_STATE_KEY.to_owned(), applied.epoch.to_string()),
         (DEADLINE_STATE_KEY.to_owned(), applied.settings.deadline_seconds.to_string()),
+        (RECHECK_STATE_KEY.to_owned(), applied.settings.recheck_seconds.to_string()),
     ])
 }
 

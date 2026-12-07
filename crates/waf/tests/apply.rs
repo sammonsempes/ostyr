@@ -177,6 +177,7 @@ fn settings_of(fixture: &Fixture) -> ApplySettings {
         retired_caddy_program: false,
         admin_socket: fixture.admin.join("sock").to_string_lossy().into_owned(),
         deadline_seconds: SETTINGS_DEADLINE,
+        recheck_seconds: waf::limits::DEFAULT_RECHECK_SECONDS,
         audit_file: None,
     }
 }
@@ -567,6 +568,7 @@ fn the_refused_list_is_cut_with_a_visible_marker() -> Result<(), Box<dyn Error>>
             retired_caddy_program: false,
             admin_socket: "/s".to_owned(),
             deadline_seconds: SETTINGS_DEADLINE,
+            recheck_seconds: waf::limits::DEFAULT_RECHECK_SECONDS,
             audit_file: None,
         },
         json: "{}".to_owned(),
@@ -577,13 +579,13 @@ fn the_refused_list_is_cut_with_a_visible_marker() -> Result<(), Box<dyn Error>>
     let text = refused_text(&applied);
     assert!(text.starts_with("40 refused: 0,1,2"));
     assert!(text.ends_with(&format!(",{} [{} more omitted]", LISTED - 1, REFUSED_COUNT - LISTED)));
-    assert_eq!(applied_state(&applied).len(), FOUR_KEYS);
+    assert_eq!(applied_state(&applied).len(), STATE_KEYS);
     assert!(!applied_state(&applied).contains_key("waf.caddy_program"));
     Ok(())
 }
 
 
-const FOUR_KEYS: usize = 4;
+const STATE_KEYS: usize = 5;
 
 
 #[test]
@@ -702,6 +704,7 @@ fn deadline_and_program_follow_the_settings_file_and_the_rest_is_start_only() ->
         &fixture,
         &ApplySettings {
             deadline_seconds: OTHER_DEADLINE,
+            recheck_seconds: waf::limits::DEFAULT_RECHECK_SECONDS,
             ..base.clone()
         },
     )?;
@@ -825,11 +828,13 @@ fn settings_are_strict_and_bounded() -> Result<(), Box<dyn Error>> {
     assert!(bad_paths.into_iter().all(|settings| check_settings(settings).is_err()));
     assert!(check_settings(ApplySettings {
         deadline_seconds: 0,
+        recheck_seconds: waf::limits::DEFAULT_RECHECK_SECONDS,
         ..good.clone()
     })
     .is_err());
     assert!(check_settings(ApplySettings {
         deadline_seconds: TOO_LONG_DEADLINE,
+        recheck_seconds: waf::limits::DEFAULT_RECHECK_SECONDS,
         ..good.clone()
     })
     .is_err());

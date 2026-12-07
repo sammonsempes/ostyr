@@ -43,3 +43,12 @@ pub type OwnerKey = (Option<u16>, String, String);
 
 /// The clock the certificate dates are judged against, as Unix seconds; injected so a test never reads the real time.
 pub type NowFn = fn() -> i64;
+
+
+/// Asks the admin socket for the status of `GET /id/<id>` under a deadline; injected so a test never needs a Caddy.
+#[cfg(target_os = "linux")]
+pub type StatusFn = fn(&crate::admin::AdminDirectory, &str, Duration) -> io::Result<u16>;
+
+
+/// Waits one recheck interval; true when it elapsed, false when the stop channel fired or closed.
+pub type TickWaitFn = fn(&std::sync::mpsc::Receiver<()>, Duration) -> bool;

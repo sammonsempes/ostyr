@@ -13,6 +13,8 @@ pub mod front;
 pub mod limits;
 pub mod model;
 pub mod order;
+#[cfg(target_os = "linux")]
+pub mod recheck;
 pub mod render;
 pub mod runner;
 #[cfg(target_os = "linux")]
