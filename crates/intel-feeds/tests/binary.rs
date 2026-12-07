@@ -337,3 +337,31 @@ fn a_fifo_and_a_device_symlink_as_feed_files_are_named_failed_feeds_and_the_stop
     server.join().map_err(|_| "server panicked")??;
     Ok(())
 }
+
+
+#[test]
+fn a_healthy_round_touches_the_configured_heartbeat_file_before_the_stop() -> TestResult {
+    let lab = lab()?;
+    let beat_dir = tempdir()?;
+    let beat = beat_dir.path().join("beat");
+    let feeds = feeds_text(&lab, "tenant-a", "")?.replace("  - name: gone\n    format: crowdsec\n    path: gone.txt\n", "");
+    fs::write(lab.dir.path().join("feeds.yaml"), feeds)?;
+    let settings = lab.dir.path().join("settings.yaml");
+    fs::write(
+        &settings,
+        format!(
+            "feeds_file: {0}/feeds.yaml\naudit_file: {0}/audit.jsonl\ninterval_seconds: {INTERVAL_SECONDS}\nheartbeat_file: {1}\n",
+            lab.dir.path().display(),
+            beat.display()
+        ),
+    )?;
+    let server = serve(lab.listener.try_clone()?, REQUESTS_PER_ROUND);
+    let mut running = start(&settings)?;
+    wait_for(&mut running, "intel round done")?;
+    signal(&running, Signal::TERM)?;
+    assert!(wait_exit(&mut running)?.success());
+    server.join().map_err(|_| "server panicked")??;
+    assert!(fs::metadata(&beat)?.is_file());
+    assert!(!running.seen.iter().any(|line| line.contains("intel round failed")));
+    Ok(())
+}

@@ -5,7 +5,6 @@ use crate::config::{FeedConfig, FeedFormat, FeedsFile};
 use crate::limits::MAX_LOGGED_FEED_NAMES;
 use crate::load::{summarise, LoadSummary};
 use crate::model::{Collector, FeedSummary, Merged};
-use crate::read::ReadError;
 use crate::run::{held_records, ingest, merge_collected};
 use crate::sample::bounded_text;
 use crate::taxii::PollOutcome;
@@ -13,6 +12,10 @@ use crate::types::{ClockFn, CursorKey, Cursors, LoadFn, OpenFn, PollFn, StoredFn
 use std::collections::BTreeSet;
 use time::OffsetDateTime;
 use tracing::{info, warn};
+
+
+/// The fixed class of a round whose stored rows could not be read: no cause text, which may hold server text.
+pub const STORED_UNREADABLE: &str = "stored_count_unreadable";
 
 
 pub const NO_CLICKHOUSE: &str = "the feeds file has no clickhouse section";
@@ -185,14 +188,14 @@ pub fn log_stored_cap(summaries: &[FeedSummary], stored: &Stored) {
 
 
 /// A round whose stored rows cannot be read touches nothing: no feed is read or polled, nothing is loaded, every cursor stays.
-pub fn unreadable_round(config: &FeedsFile, failure: &ReadError) -> RoundReport {
+pub fn unreadable_round(config: &FeedsFile) -> RoundReport {
     let report = RoundReport {
         feeds: config.feeds.len(),
         failed_feeds: Vec::new(),
         iocs: 0,
         warned: 0,
         load: None,
-        load_error: Some(format!("stored_count_unreadable: {failure}")),
+        load_error: Some(STORED_UNREADABLE.to_owned()),
     };
     log_round(&report);
     report
@@ -205,7 +208,7 @@ pub fn run_round(config: &FeedsFile, cursors: &mut Cursors, hooks: &RoundHooks) 
     let stored = config.clickhouse.as_ref().map(|clickhouse| (hooks.stored)(clickhouse, now)).transpose();
     match stored {
         Ok(budget) => run_with(config, cursors, hooks, now, budget.as_ref().unwrap_or(&NO_STORED)),
-        Err(failure) => unreadable_round(config, &failure),
+        Err(_) => unreadable_round(config),
     }
 }
 

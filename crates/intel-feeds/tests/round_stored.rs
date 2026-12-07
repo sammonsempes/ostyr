@@ -242,7 +242,7 @@ fn an_unreadable_stored_count_is_a_failed_round_that_reads_polls_and_loads_nothi
     let report = run_round(&loader, &mut cursors, &hooks);
     assert_eq!(touched.get(), 0);
     assert_eq!((report.feeds, report.iocs, report.load.is_none()), (THREE, 0, true));
-    assert!(report.load_error.is_some_and(|text| text.starts_with("stored_count_unreadable")));
+    assert!(report.load_error.is_some_and(|text| text == "stored_count_unreadable"));
     assert_eq!(cursors.get(&tx_key(&loader)?), Some(&OLDER));
     Ok(())
 }
