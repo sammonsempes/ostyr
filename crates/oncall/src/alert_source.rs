@@ -13,6 +13,7 @@ use crate::store::{run, valid_text};
 use crate::types::{AuditPurgeFn, BeatFn, LiveSettingsFn, NowFn, PurgedCounts, ReportFn, Row, TenantOutcome, WaitFn};
 use crate::validate::{check_between, check_name};
 use alerts::error::StoreError as AlertsError;
+use alerts::id::is_alert_id;
 use alerts::model::{Alert as SourceAlert, Severity};
 use alerts::store::{alert_from_row, MAX_PAGE_SIZE};
 use alerts::types::{Executor as AlertsExecutor, Row as AlertsRow};
@@ -43,6 +44,9 @@ pub const STATEMENT_CANCELLED: &str = "57014";
 pub const FINGERPRINT_PREFIX: &str = "alert:";
 
 
+pub const INVALID_ID_TEXT: &str = "invalid";
+
+
 /// Params: `$2` limit, `$3` the tenant's `added_at` (epoch if none): rows queued since, in arrival order, joined to alerts (`GET_SQL` columns).
 pub const UNRECORDED_SQL: &str = "SELECT a.id, a.rule_id, a.rule_title, a.severity, a.event_time, a.created::text, COALESCE(a.host_name, ''), \
     COALESCE(a.user_name, ''), a.event_ids::text, a.summary, a.summary_truncated::text, a.summary_original_bytes::text \
@@ -60,6 +64,10 @@ pub const RECORD_SQL: &str = "WITH already AS (SELECT 1 FROM oncall_alert_detail
     ON CONFLICT (tenant, source_alert) DO NOTHING RETURNING alert), \
     consumed AS (DELETE FROM alert_outbox WHERE tenant = $1 AND id = $8::text) \
     SELECT (SELECT count(*) FROM detail), (SELECT count(*) FROM already)";
+
+
+/// Params: `$2` the raw text of the first column of a row the poll refused. Consumes that one outbox row of the tenant; the `alerts` row stays.
+pub const CONSUME_SQL: &str = "DELETE FROM alert_outbox WHERE tenant = $1 AND id = $2::text";
 
 
 /// Params: `$2` JSON array of the polled tenants, `$3` limit, `$4` poller id, `$5` margin in milliseconds; `$1` must be a polled tenant. Drops at most `$3` rows of unpolled tenants and only while `$4` holds a lease with more than `$5` ms left (checked inside this statement, the lease row share-locked until the purge ends); answers (tenant, count) rows, or one row with an empty tenant when it does not hold it.
@@ -105,13 +113,14 @@ pub struct SourceSettings {
 }
 
 
-/// What one poll or one record did: new on-call alerts, alerts already recorded, alerts whose key a live on-call alert held, backlog rows skipped.
+/// What one poll or one record did: new on-call alerts, alerts already recorded, alerts whose key a live on-call alert held, backlog rows skipped, rows refused alone (unreadable or not fingerprintable, consumed).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TenantCounts {
     pub opened: usize,
     pub already: usize,
     pub conflict: usize,
     pub skipped_backlog: usize,
+    pub unreadable: usize,
 }
 
 
@@ -267,6 +276,7 @@ where
             already: usize::from(already > 0),
             conflict: usize::from(conflict),
             skipped_backlog: 0,
+            unreadable: 0,
         })
     }
 }
@@ -278,6 +288,7 @@ pub fn add_counts(total: TenantCounts, more: TenantCounts) -> TenantCounts {
         already: total.already + more.already,
         conflict: total.conflict + more.conflict,
         skipped_backlog: total.skipped_backlog + more.skipped_backlog,
+        unreadable: total.unreadable + more.unreadable,
     }
 }
 
@@ -390,18 +401,67 @@ where
     let rows = alerts_exec(scope.clone(), UNRECORDED_SQL, vec![settings.max_per_poll.to_string(), since])
         .await
         .map_err(AlertsError::from)?;
-    let unrecorded = rows
-        .iter()
-        .map(|row| alert_from_row(&scope, row))
-        .collect::<Result<Vec<SourceAlert>, AlertsError>>()?;
     let mut counts = TenantCounts {
         skipped_backlog,
         ..TenantCounts::default()
     };
-    for alert in unrecorded.iter().take(settings.max_per_poll) {
-        counts = add_counts(counts, record_alert(exec, &scope, settings, alert, now).await?);
+    let mut first_refused: Option<String> = None;
+    for row in rows.iter().take(settings.max_per_poll) {
+        match poll_row(exec, &scope, settings, row, now).await? {
+            Some(more) => counts = add_counts(counts, more),
+            None => {
+                let id = row.first().ok_or(AlertsError::BadRow { column: 0 })?;
+                alerts_exec(scope.clone(), CONSUME_SQL, vec![id.clone()])
+                    .await
+                    .map_err(AlertsError::from)?;
+                counts.unreadable += 1;
+                first_refused.get_or_insert_with(|| named_id(id));
+            }
+        }
+    }
+    if let Some(first) = first_refused {
+        let unreadable = counts.unreadable;
+        warn!("outbox rows refused and consumed: tenant {tenant}, count {unreadable}, first id {first}");
     }
     Ok(counts)
+}
+
+
+/// The id as text only when it is an alert id; any other text is never logged.
+pub fn named_id(text: &str) -> String {
+    if is_alert_id(text) {
+        text.to_owned()
+    } else {
+        INVALID_ID_TEXT.to_owned()
+    }
+}
+
+
+/// `None` when the row alone is refused (unreadable, or an id that cannot be a fingerprint); every other error is the tenant's.
+pub async fn poll_row<Executor, Pending>(
+    exec: &mut Executor,
+    scope: &TenantScope,
+    settings: &SourceSettings,
+    row: &AlertsRow,
+    now: DateTime<Utc>,
+) -> Result<Option<TenantCounts>, SourceError>
+where
+    Executor: FnMut(&TenantScope, Statement) -> Pending,
+    Pending: Future<Output = Result<Vec<Row>, StoreError>>,
+{
+    match alert_from_row(scope, row) {
+        Ok(alert) => row_level(record_alert(exec, scope, settings, &alert, now).await),
+        Err(_unreadable) => Ok(None),
+    }
+}
+
+
+pub fn row_level(result: Result<TenantCounts, SourceError>) -> Result<Option<TenantCounts>, SourceError> {
+    match result {
+        Ok(counts) => Ok(Some(counts)),
+        Err(SourceError::Store(StoreError::InvalidFingerprint { .. })) => Ok(None),
+        Err(other) => Err(other),
+    }
 }
 
 
