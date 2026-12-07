@@ -1,6 +1,6 @@
 use crate::clock::{judge, ClockGuard, Verdict};
 use crate::error::{shown_path, shown_text};
-use crate::heartbeat::{pause_beating, touch_heartbeat, Heartbeat};
+use crate::heartbeat::{begin_round, conclude_round, pause_beating, pause_seconds, Heartbeat};
 use crate::packs::load_packs_partial;
 use crate::settings::{tick_limits, HuntSettings};
 use crate::stat_model::merge_stat_packs;
@@ -8,6 +8,7 @@ use crate::store::Param;
 use crate::tick::{tick, Hooks};
 use crate::types::{ClockFn, SleepFn};
 use core_config::error::ConfigError;
+use core_config::heartbeat::RoundRecord;
 use core_config::parse::{read_text_capped, MAX_FILE_BYTES};
 use core_config::reload::{current_config, reload, ReloadEngine, ReloadOutcome};
 use core_pg::error::PgError;
@@ -16,6 +17,7 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::future::Future;
 use std::path::Path;
+use std::sync::Mutex;
 use tokio::sync::watch::Receiver;
 use tracing::{debug, info, warn};
 
@@ -160,14 +162,15 @@ where
 }
 
 
-/// What tells the loop to end and what shows it alive: the stop watch and the heartbeat file.
+/// What tells the loop to end and what shows it alive: the stop watch, the heartbeat file and the record of the stores the round reached.
 pub struct Liveness<'live> {
+    pub record: &'live Mutex<RoundRecord>,
     pub stop: &'live mut Receiver<bool>,
     pub heartbeat: &'live mut Heartbeat,
 }
 
 
-/// The loop: `while !stopped && rounds < max_ticks`, each round one reload, one clock check, at most one tick, a heartbeat touch, then a sleep that touches every heartbeat period.
+/// The loop: `while !stopped && rounds < max_ticks`, each round one reload, one clock check, at most one tick, a verdict and, when the stores were reached, a heartbeat touch, then a sleep that touches every heartbeat period.
 pub async fn run_service<Executor, Pending>(
     source: &SettingsSource<'_>,
     clock: &mut ClockFn<'_>,
@@ -188,9 +191,11 @@ where
         refused_digest: None,
     };
     while !state.closed && !*live.stop.borrow() && state.report.rounds < max_ticks.min(MAX_ROUNDS) {
+        begin_round(live.record);
         let seconds = round(source, clock, exec, hooks, &mut state).await;
-        touch_heartbeat(live.heartbeat);
-        state.closed = pause_beating(sleep, live.stop, seconds, live.heartbeat).await;
+        conclude_round(live.heartbeat, live.record);
+        let pause = pause_seconds(live.heartbeat, seconds);
+        state.closed = pause_beating(sleep, live.stop, pause, live.heartbeat).await;
     }
     let ServiceState { report, .. } = state;
     let (rounds, ticks) = (report.rounds, report.ticks);

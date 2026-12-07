@@ -94,6 +94,8 @@ pub enum RunError {
     Window,
     #[error("run refused: {}", class_text(*.0))]
     Failed(InsertClass),
+    #[error("run refused: {}", class_text(*.0))]
+    Answered(InsertClass),
     #[error("{}", refusal_text(*.0))]
     PackRefused(PackRefusal),
     #[error("reader_profile_changed: {0} setting(s) outside the allowed list")]
@@ -301,7 +303,7 @@ pub fn fetch_reply(
     let refusal = pack_refusal(code).filter(|_| !response.status().is_success());
     match (refusal, classify_reply(response.status(), code)) {
         (Some(refused), _) => Err(RunError::PackRefused(refused)),
-        (None, Some(class)) => Err(RunError::Failed(class)),
+        (None, Some(class)) => Err(RunError::Answered(class)),
         (None, None) => Ok(response),
     }
 }
