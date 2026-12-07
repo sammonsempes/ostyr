@@ -17,13 +17,15 @@ use alerts::model::{Alert as SourceAlert, Severity};
 use alerts::store::{alert_from_row, MAX_PAGE_SIZE};
 use alerts::types::{Executor as AlertsExecutor, Row as AlertsRow};
 use chrono::{DateTime, Utc};
-use core_config::heartbeat::HEARTBEAT_PERIOD_SECONDS;
+use core_config::heartbeat::{next_verdict, next_wait, round_start, round_verdict, RoundRecord, VerdictState, HEARTBEAT_PERIOD_SECONDS};
 use core_config::parse::parse_document;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_scope, TenantScope};
 use serde::Deserialize;
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tracing::warn;
 
@@ -130,6 +132,8 @@ pub struct RoundHooks<'audit> {
     pub report: ReportFn,
     pub audit_purge: AuditPurgeFn<'audit>,
     pub beat: BeatFn<'audit>,
+    pub record: &'audit Mutex<RoundRecord>,
+    pub verdict: &'audit Cell<VerdictState>,
 }
 
 
@@ -460,7 +464,7 @@ where
 }
 
 
-/// `rounds` polls, each on the snapshot `live()` returns at its start, `report` after each and `wait` for the interval between them; a poller that lost the lease logs it once, until it holds it again.
+/// `rounds` polls (each one clears `hooks.record` first, then the verdict follows the statements the executors noted), each on the snapshot `live()` returns at its start, `report` after each and `wait` for the interval between them; a poller that lost the lease logs it once, until it holds it again.
 pub async fn run_rounds<Executor, Pending>(
     rounds: usize,
     alerts_exec: AlertsExecutor<'_, '_>,
@@ -475,6 +479,7 @@ pub async fn run_rounds<Executor, Pending>(
     let mut warned = false;
     for _round in 0..rounds {
         let settings = live();
+        *hooks.record.lock().unwrap_or_else(PoisonError::into_inner) = round_start();
         let round = poll_all(alerts_exec, exec, &settings, holder, hooks.now, live).await;
         if matches!(round.leased, Ok(false)) && !warned {
             warn!("another on-call poller holds the lease: this poller does nothing until it expires");
@@ -485,13 +490,17 @@ pub async fn run_rounds<Executor, Pending>(
             (hooks.audit_purge)(counts);
         }
         (hooks.report)(&round);
+        let finished = *hooks.record.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = hooks.verdict.get();
+        let state = next_verdict(previous, round_verdict(&finished, previous.verdict));
+        hooks.verdict.set(state);
         (hooks.beat)();
-        wait_beating(hooks, Duration::from_secs(settings.interval_seconds)).await;
+        wait_beating(hooks, next_wait(state.verdict, Duration::from_secs(settings.interval_seconds))).await;
     }
 }
 
 
-/// Waits the interval in steps of at most `HEARTBEAT_PERIOD_SECONDS`, touching the heartbeat after each step whatever the live interval.
+/// Waits the interval in steps of at most `HEARTBEAT_PERIOD_SECONDS`, calling `beat` after each step (the service's hook touches only while the verdict is `Reached`).
 pub async fn wait_beating(hooks: &RoundHooks<'_>, interval: Duration) {
     let seconds = interval.as_secs();
     let steps = seconds.div_ceil(HEARTBEAT_PERIOD_SECONDS).max(1);

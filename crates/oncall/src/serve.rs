@@ -19,7 +19,9 @@ use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_audit::tenant::AUDIT_TENANT;
 use core_audit::types::ParameterMap;
 use core_config::error::ConfigError;
-use core_config::heartbeat::{beat, check_heartbeat_path, remove_stale, HeartbeatState};
+use core_config::heartbeat::{
+    beat_if_reached, check_heartbeat_path, record_result, remove_stale, round_start, HeartbeatState, RoundRecord, StoreName, VerdictState,
+};
 use core_config::load::load_file;
 use core_config::reload::{bounded_value, current_config, open_engine, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
@@ -38,7 +40,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use time::OffsetDateTime;
 use tokio::task::JoinHandle;
@@ -100,6 +102,7 @@ pub struct ServiceSettings {
 pub struct Heartbeat {
     pub path: Option<PathBuf>,
     pub state: Cell<HeartbeatState>,
+    pub verdict: Cell<VerdictState>,
 }
 
 
@@ -283,10 +286,15 @@ pub fn round_summary(round: &Round) -> String {
 }
 
 
-/// One touch of the heartbeat file, if one is configured; a failure is logged on change and never stops the service.
+/// One touch of the heartbeat file, if one is configured and the verdict is `Reached`; a failure is logged on change and never stops the service.
 pub fn touch_heartbeat(heartbeat: &Heartbeat) {
     if let Some(path) = &heartbeat.path {
-        heartbeat.state.set(beat(path, SystemTime::now(), heartbeat.state.get()));
+        heartbeat.state.set(beat_if_reached(
+            path,
+            SystemTime::now(),
+            heartbeat.state.get(),
+            heartbeat.verdict.get().verdict,
+        ));
     }
 }
 
@@ -351,8 +359,15 @@ pub fn note_deadline(stuck: &AtomicBool, deadline_hit: bool) {
 }
 
 
-pub async fn watched_rows(pending: RowFuture<'_>, stuck: &AtomicBool) -> Result<Vec<Vec<String>>, PgError> {
+/// Notes the result of one PostgreSQL statement in the round record; a connect and BEGIN, COMMIT or ROLLBACK are not statements.
+pub fn note_statement<Value, Failure>(record: &Mutex<RoundRecord>, result: &Result<Value, Failure>) {
+    record_result(&mut record.lock().unwrap_or_else(PoisonError::into_inner), StoreName::Pg, result);
+}
+
+
+pub async fn watched_rows(pending: RowFuture<'_>, stuck: &AtomicBool, record: &Mutex<RoundRecord>) -> Result<Vec<Vec<String>>, PgError> {
     let result = pending.await;
+    note_statement(record, &result);
     note_deadline(stuck, result.as_ref().err().is_some_and(is_deadline));
     result
 }
@@ -364,8 +379,10 @@ pub async fn watched_execute(
     scope: TenantScope,
     statement: Statement,
     stuck: &AtomicBool,
+    record: &Mutex<RoundRecord>,
 ) -> Result<Vec<Row>, StoreError> {
     let result = execute(client, deadline, scope, statement).await;
+    note_statement(record, &result);
     note_deadline(stuck, result.as_ref().err().is_some_and(store_deadline));
     result
 }
@@ -376,13 +393,14 @@ pub fn alerts_executor<'a>(
     deadline: Duration,
     purge_deadlines: PurgeDeadlines,
     stuck: &'a AtomicBool,
+    record: &'a Mutex<RoundRecord>,
 ) -> impl Fn(TenantScope, &'static str, Vec<String>) -> RowFuture<'a> + 'a {
     let plain = pg_executor(client, deadline);
     move |scope, sql, params| -> RowFuture<'a> {
         if sql == PURGE_SQL {
-            Box::pin(watched_rows(Box::pin(purge_rows(client, purge_deadlines, scope, params)), stuck))
+            Box::pin(watched_rows(Box::pin(purge_rows(client, purge_deadlines, scope, params)), stuck, record))
         } else {
-            Box::pin(watched_rows(plain(scope, sql, params), stuck))
+            Box::pin(watched_rows(plain(scope, sql, params), stuck, record))
         }
     }
 }
@@ -435,16 +453,19 @@ pub async fn one_round(
     heartbeat: &Heartbeat,
 ) -> bool {
     let deadline = Duration::from_secs(pg.statement_timeout_secs);
+    let record = Mutex::new(round_start());
     let hooks = RoundHooks {
         now: Utc::now,
         wait: pause,
         report,
         audit_purge: audit,
         beat: &|| touch_heartbeat(heartbeat),
+        record: &record,
+        verdict: &heartbeat.verdict,
     };
     let stuck = AtomicBool::new(false);
-    let alerts_exec = alerts_executor(client, deadline, purge_deadlines, &stuck);
-    let mut exec = |scope: &TenantScope, statement: Statement| watched_execute(client, deadline, scope.clone(), statement, &stuck);
+    let alerts_exec = alerts_executor(client, deadline, purge_deadlines, &stuck, &record);
+    let mut exec = |scope: &TenantScope, statement: Statement| watched_execute(client, deadline, scope.clone(), statement, &stuck, &record);
     let live = || current_config(engine).source.clone();
     run_rounds(1, &alerts_exec, &mut exec, holder, &hooks, &live).await;
     stuck.load(Ordering::Relaxed)
@@ -559,6 +580,7 @@ pub async fn start_with(first_read: StartRead, settings_file: &Path, rounds: usi
     let heartbeat = Heartbeat {
         path: baseline.heartbeat_file.clone(),
         state: Cell::new(HeartbeatState::default()),
+        verdict: Cell::new(VerdictState::default()),
     };
     let engine = Arc::new(open_service_settings(settings_file, baseline, boxed_reload_audit(&log))?);
     let _watch = watch_files(Arc::clone(&engine), &[settings_file.to_path_buf()], DEBOUNCE)?;

@@ -7,6 +7,7 @@ use alerts::model::{Alert as SourceAlert, Severity, Summary};
 use alerts::store::GET_SQL;
 use alerts::types::RowFuture;
 use chrono::{DateTime, Utc};
+use core_config::heartbeat::{record_result, round_start, StoreName, Verdict, VerdictState, UNREACHED_RETRY_SECONDS};
 use core_pg::error::PgError;
 use core_pg::migrate::check_embedded;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
@@ -25,6 +26,7 @@ use oncall::model::{Channel, ChannelKind};
 use oncall::render::render;
 use oncall::store::MIGRATIONS;
 use oncall::types::Row;
+use std::cell::Cell as StdCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::{ready, Ready};
 use std::pin::Pin;
@@ -611,6 +613,8 @@ async fn rounds_poll_report_and_wait_the_given_number_of_times() -> TestResult {
         report: quiet,
         audit_purge: &|_counts| (),
         beat: &|| (),
+        record: &Mutex::new(round_start()),
+        verdict: &StdCell::new(VerdictState::default()),
     };
     run_rounds(ROUNDS, &alerts_exec, &mut exec, "poller-a", &hooks, &|| settings.clone()).await;
     assert_eq!(lock(&source.reads).len(), ROUNDS * settings.tenants.len());
@@ -1120,6 +1124,8 @@ async fn rounds_without_the_lease_report_it_and_page_nothing() -> TestResult {
         report: quiet,
         audit_purge: &|_counts| (),
         beat: &|| (),
+        record: &Mutex::new(round_start()),
+        verdict: &StdCell::new(VerdictState::default()),
     };
     run_rounds(ROUNDS, &alerts_exec, &mut exec, "poller-a", &hooks, &|| settings.clone()).await;
     assert!(lock(&source.reads).is_empty() && count_for(&db, "acme") == 0);
@@ -1215,6 +1221,8 @@ async fn purged_rows_are_reported_per_tenant_and_audited_once_per_round() -> Tes
         report: quiet,
         audit_purge: &record,
         beat: &|| (),
+        record: &Mutex::new(round_start()),
+        verdict: &StdCell::new(VerdictState::default()),
     };
     run_rounds(TWICE, &alerts_exec, &mut exec, "poller-a", &hooks, &|| settings.clone()).await;
     let expected = BTreeMap::from([("ghost".to_owned(), THREE), ("phantom".to_owned(), 1)]);
@@ -1380,6 +1388,8 @@ async fn a_tenant_added_after_the_first_round_is_polled_from_the_second() -> Tes
         report: quiet,
         audit_purge: &|_counts| (),
         beat: &|| (),
+        record: &Mutex::new(round_start()),
+        verdict: &StdCell::new(VerdictState::default()),
     };
     let calls = AtomicUsize::new(0);
     let live = || {
@@ -1447,6 +1457,8 @@ async fn the_heartbeat_is_touched_after_the_round_and_after_every_wait_step_and_
         report: quiet,
         audit_purge: &|_counts| (),
         beat: &beat,
+        record: &Mutex::new(round_start()),
+        verdict: &StdCell::new(VerdictState::default()),
     };
     tokio::time::timeout(HANG_GUARD, run_rounds(1, &alerts_exec, &mut exec, "poller-a", &hooks, &|| long.clone())).await?;
     let events = events_of(&log);
@@ -1479,8 +1491,130 @@ async fn a_zero_interval_still_waits_and_beats_once() -> TestResult {
         report: quiet,
         audit_purge: &|_counts| (),
         beat: &beat,
+        record: &Mutex::new(round_start()),
+        verdict: &StdCell::new(VerdictState::default()),
     };
     run_rounds(1, &alerts_exec, &mut exec, "poller-a", &hooks, &|| zero.clone()).await;
     assert_eq!(events_of(&log), vec!["beat", "beat"]);
+    Ok(())
+}
+
+
+const HOUR_INTERVAL: &str = "interval_seconds: 3600";
+
+
+const RETRY_STEPS: usize = 5;
+
+
+#[tokio::test]
+async fn an_unreached_round_waits_at_most_the_retry_cap_and_the_verdict_follows_the_statements() -> TestResult {
+    let source = SourceDb::default();
+    let db = new_db();
+    let hour = parse_source_settings(&VALID_SETTINGS.replace("interval_seconds: 30", HOUR_INTERVAL), "source.yaml", load_time())?;
+    let alerts_exec = source_exec(&source, &db);
+    let record = Mutex::new(round_start());
+    let verdict = StdCell::new(VerdictState::default());
+    let mut refused = |_scope: &TenantScope, _statement: Statement| {
+        let result: Result<Vec<Row>, StoreError> = Err(StoreError::NotFound);
+        record_result(&mut lock(&record), StoreName::Pg, &result);
+        ready(result)
+    };
+    let log = Mutex::new(Vec::new());
+    let beat = || note(&log, "beat");
+    let hooks = RoundHooks {
+        now: poll_time,
+        wait: instant,
+        report: quiet,
+        audit_purge: &|_counts| (),
+        beat: &beat,
+        record: &record,
+        verdict: &verdict,
+    };
+    run_rounds(1, &alerts_exec, &mut refused, "poller-a", &hooks, &|| hour.clone()).await;
+    assert_eq!(verdict.get().verdict, Verdict::Unreached { store: StoreName::Pg });
+    assert_eq!(verdict.get().changes, 1);
+    assert_eq!(events_of(&log).len(), 1 + RETRY_STEPS);
+    assert_eq!(u64::try_from(RETRY_STEPS)? * BEAT_PERIOD_SECONDS, UNREACHED_RETRY_SECONDS);
+    let mut healthy = exec_for(&db);
+    let mut noted = |scope: &TenantScope, statement: Statement| {
+        let result = healthy(scope, statement).into_inner();
+        record_result(&mut lock(&record), StoreName::Pg, &result);
+        ready(result)
+    };
+    run_rounds(1, &alerts_exec, &mut noted, "poller-a", &hooks, &|| hour.clone()).await;
+    assert_eq!(
+        verdict.get(),
+        VerdictState {
+            verdict: Verdict::Reached,
+            changes: TWO_CHANGES
+        }
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_round_that_calls_no_store_keeps_the_previous_verdict() -> TestResult {
+    let source = SourceDb::default();
+    let db = new_db();
+    let settings = settings()?;
+    let alerts_exec = source_exec(&source, &db);
+    let mut exec = exec_for(&db);
+    let record = Mutex::new(round_start());
+    let unreached = VerdictState {
+        verdict: Verdict::Unreached { store: StoreName::Pg },
+        changes: 1,
+    };
+    let verdict = StdCell::new(unreached);
+    let hooks = RoundHooks {
+        now: poll_time,
+        wait: instant,
+        report: quiet,
+        audit_purge: &|_counts| (),
+        beat: &|| (),
+        record: &record,
+        verdict: &verdict,
+    };
+    run_rounds(1, &alerts_exec, &mut exec, "poller-a", &hooks, &|| settings.clone()).await;
+    assert_eq!(verdict.get(), unreached);
+    Ok(())
+}
+
+
+const TWO_CHANGES: u64 = 2;
+
+
+#[tokio::test]
+async fn a_reached_round_does_not_carry_into_the_next_round_on_the_same_record() -> TestResult {
+    let source = SourceDb::default();
+    let db = new_db();
+    let settings = settings()?;
+    let alerts_exec = source_exec(&source, &db);
+    let record = Mutex::new(round_start());
+    let verdict = StdCell::new(VerdictState::default());
+    let hooks = RoundHooks {
+        now: poll_time,
+        wait: instant,
+        report: quiet,
+        audit_purge: &|_counts| (),
+        beat: &|| (),
+        record: &record,
+        verdict: &verdict,
+    };
+    let mut healthy = exec_for(&db);
+    let mut noted = |scope: &TenantScope, statement: Statement| {
+        let result = healthy(scope, statement).into_inner();
+        record_result(&mut lock(&record), StoreName::Pg, &result);
+        ready(result)
+    };
+    run_rounds(1, &alerts_exec, &mut noted, "poller-a", &hooks, &|| settings.clone()).await;
+    assert_eq!(verdict.get().verdict, Verdict::Reached);
+    let mut refused = |_scope: &TenantScope, _statement: Statement| {
+        let result: Result<Vec<Row>, StoreError> = Err(StoreError::NotFound);
+        record_result(&mut lock(&record), StoreName::Pg, &result);
+        ready(result)
+    };
+    run_rounds(1, &alerts_exec, &mut refused, "poller-a", &hooks, &|| settings.clone()).await;
+    assert_eq!(verdict.get().verdict, Verdict::Unreached { store: StoreName::Pg });
     Ok(())
 }
