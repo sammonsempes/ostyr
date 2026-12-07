@@ -3,7 +3,7 @@ use crate::codec::{decode_exact, signing_message};
 use crate::error::{CommandError, StoreError};
 use crate::model::{
     Action, Command, Envelope, KeyClass, ResetMemory, Sequences, TrustedKey, TrustedKeys, Verifier, CLOCK_SKEW_SECONDS, EXCLUSIVE_ACTIONS,
-    MAX_LIFETIME_SECONDS, MAX_SEQUENCE_ADVANCE,
+    MAX_ADOPTED_SEQUENCE, MAX_LIFETIME_SECONDS, MAX_SEQUENCE_ADVANCE,
 };
 use crate::store::{check_state_private, file_saver, load_sequences};
 use crate::types::SaveFn;
@@ -58,6 +58,7 @@ pub fn open_verifier_with(
         keys,
         last_sequences: Mutex::new(last_sequences),
         issued_floor,
+        absent,
         memory: Arc::clone(memory),
         save,
     }
@@ -83,10 +84,42 @@ pub fn floor_after_open(absent: bool, stored_floor: u64, memory: &ResetMemory, n
 }
 
 
-/// Raises the newest accepted `issued_at`; called under the sequence lock, after the save.
-pub fn note_accepted(memory: &ResetMemory, issued_at: u64) {
+/// Raises the newest accepted `issued_at` and the saved sequence of the class; called under the sequence lock, after the save.
+pub fn note_accepted(memory: &ResetMemory, issued_at: u64, class: KeyClass, sequence: u64) {
     let mut state = memory.inner.lock().unwrap_or_else(PoisonError::into_inner);
     state.accepted_max = Some(state.accepted_max.map_or(issued_at, |newest| newest.max(issued_at)));
+    match class {
+        KeyClass::Routine => state.accepted_sequences.routine = Some(sequence),
+        KeyClass::Sensitive => state.accepted_sequences.sensitive = Some(sequence),
+    }
+}
+
+
+/// The sequence this process last saved for the class, if any.
+pub fn remembered_sequence(memory: &ResetMemory, class: KeyClass) -> Option<u64> {
+    let state = memory.inner.lock().unwrap_or_else(PoisonError::into_inner);
+    match class {
+        KeyClass::Routine => state.accepted_sequences.routine,
+        KeyClass::Sensitive => state.accepted_sequences.sensitive,
+    }
+}
+
+
+pub fn class_name(class: KeyClass) -> &'static str {
+    match class {
+        KeyClass::Routine => "routine",
+        KeyClass::Sensitive => "sensitive",
+    }
+}
+
+
+/// An adopting order may reach `MAX_ADOPTED_SEQUENCE`; every other order stays within `MAX_SEQUENCE_ADVANCE` of the previous one.
+pub fn within_advance(sequence: u64, previous: u64, adopting: bool) -> bool {
+    if adopting {
+        sequence <= MAX_ADOPTED_SEQUENCE
+    } else {
+        sequence - previous <= MAX_SEQUENCE_ADVANCE
+    }
 }
 
 
@@ -240,13 +273,16 @@ pub fn accept_sequence(verifier: &Verifier, first: &TrustedKey, command: &Comman
     recheck_signer(verifier, first, command, now, exclusive)?;
     let class = first.class;
     let sequence = command.sequence;
-    let previous = match class {
+    let remembered = remembered_sequence(&verifier.memory, class);
+    let adopting = verifier.absent && remembered.is_none();
+    let stored = match class {
         KeyClass::Routine => last.routine,
         KeyClass::Sensitive => last.sensitive,
     };
+    let previous = stored.max(remembered.unwrap_or(0));
     if sequence <= previous {
         Err(CommandError::ReplayedSequence)
-    } else if sequence - previous > MAX_SEQUENCE_ADVANCE {
+    } else if !within_advance(sequence, previous, adopting) {
         Err(CommandError::SequenceJump)
     } else {
         let advanced = match class {
@@ -258,7 +294,12 @@ pub fn accept_sequence(verifier: &Verifier, first: &TrustedKey, command: &Comman
         };
         (verifier.save)(&advanced).map_err(CommandError::Store)?;
         *last = advanced;
-        note_accepted(&verifier.memory, command.issued_at);
+        note_accepted(&verifier.memory, command.issued_at, class, sequence);
+        let adopted = adopting && sequence - previous > MAX_SEQUENCE_ADVANCE;
+        let name = class_name(class);
+        if adopted {
+            warn!(class = name, "sequence adopted after state loss");
+        }
         Ok(())
     }
 }
