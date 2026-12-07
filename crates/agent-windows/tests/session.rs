@@ -20,7 +20,8 @@ use agent_windows::error::RunError;
 use agent_windows::model::{RunEnd, RunRequest};
 use agent_windows::serve::{start, start_site, start_with_isolation, ServeError, Stop, NO_HOOKS};
 use agent_windows::session::{
-    boxed_cycles, cycle_runs, note_failure, race, run_cycles, settle_run, sleep_pause, then_stop, Ended, SessionConfig, MAX_FAILURE_CHARS,
+    boxed_cycles, cycle_runs, note_failure, race, run_cycles, settle_run, sleep_pause, then_stop, Ended, SessionConfig, FAILURE_CUT_MARKER,
+    MAX_FAILURE_CHARS,
 };
 use agent_windows::types::{InterruptWait, IsolateWithFn, ListingFn, RangeReadFn};
 use serde_json::json;
@@ -28,9 +29,11 @@ use session::{idle_session, never_pause, MANY_CYCLES};
 use session_support::Boxed;
 use std::fs;
 use std::future::{pending, ready};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use sys_windows::isolation_types::{IsolationError, IsolationPlan, IsolationStatus, ListedStatus, PortRange, PortRanges, RangeCheck, Verdict};
 use sys_windows::types::RangeWorkers;
@@ -445,5 +448,92 @@ async fn every_cycle_gets_the_one_reset_memory_made_before_the_first_run() -> Te
     assert!(memories
         .windows(PAIR)
         .all(|pair| matches!(pair, [first, second] if std::sync::Arc::ptr_eq(first, second))));
+    Ok(())
+}
+
+
+static ANCHOR: LazyLock<tracing::Dispatch> = LazyLock::new(|| tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
+
+
+struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+
+impl Write for CaptureWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_poisoned| std::io::Error::other("capture poisoned"))
+            .map(|mut held| {
+                held.extend_from_slice(bytes);
+                bytes.len()
+            })
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+
+fn logged_text(failures: &[String]) -> Result<String, Box<dyn std::error::Error>> {
+    LazyLock::force(&ANCHOR);
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let writer = Arc::clone(&buffer);
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || CaptureWriter(Arc::clone(&writer)))
+        .finish();
+    {
+        let _capture = tracing::subscriber::set_default(subscriber);
+        let mut last = None;
+        failures.iter().for_each(|failure| {
+            note_failure(&mut last, failure);
+        });
+    }
+    let text = String::from_utf8(buffer.lock().map_err(|_| "poisoned")?.clone())?;
+    Ok(text)
+}
+
+
+const EXACT_CAUSE_CHARS: usize = 200;
+
+
+const ONE_OVER_CHARS: usize = 201;
+
+
+const LONG_CAUSE_CHARS: usize = 5_000;
+
+
+#[test]
+fn a_cause_of_exactly_the_limit_is_logged_whole_with_no_marker() -> TestResult {
+    let text = logged_text(&["b".repeat(EXACT_CAUSE_CHARS)])?;
+    assert!(text.contains(&"b".repeat(EXACT_CAUSE_CHARS)));
+    assert!(!text.contains(FAILURE_CUT_MARKER));
+    Ok(())
+}
+
+
+#[test]
+fn a_cut_cause_carries_the_marker_and_the_omitted_count() -> TestResult {
+    let one = logged_text(&[format!("{}!", "c".repeat(EXACT_CAUSE_CHARS))])?;
+    assert!(one.contains(&format!("{}...[cut, 1 characters omitted]", "c".repeat(MAX_FAILURE_CHARS))));
+    assert!(!one.contains('!'));
+    let long = logged_text(&["d".repeat(LONG_CAUSE_CHARS)])?;
+    assert!(long.contains(&format!("{}...[cut, 4800 characters omitted]", "d".repeat(MAX_FAILURE_CHARS))));
+    assert!(!long.contains(&"d".repeat(ONE_OVER_CHARS)));
+    Ok(())
+}
+
+
+#[test]
+fn a_multibyte_cause_is_counted_in_characters_and_two_equal_heads_log_once() -> TestResult {
+    let first = "é".repeat(LONG_CAUSE_CHARS);
+    let second = "é".repeat(ONE_OVER_CHARS);
+    let text = logged_text(&[first, second])?;
+    assert_eq!(text.matches("agent run failed").count(), 1);
+    assert!(text.contains("4800 characters omitted"));
+    let marker_only = logged_text(&[FAILURE_CUT_MARKER.to_owned()])?;
+    assert!(marker_only.contains(FAILURE_CUT_MARKER));
+    assert!(!marker_only.contains("characters omitted"));
     Ok(())
 }
