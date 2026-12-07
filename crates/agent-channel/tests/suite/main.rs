@@ -37,6 +37,7 @@ mod spool_refused;
 mod spool_sibling;
 mod state;
 mod status_wire;
+mod tick;
 mod tls;
 mod types;
 mod unary;

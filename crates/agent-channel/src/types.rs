@@ -30,6 +30,14 @@ pub type EventWriter = Box<dyn Write + Send>;
 pub type SyncFn = Box<dyn Fn() -> io::Result<()> + Send>;
 
 
+/// Called by the accept loop on every tick of the server; it is synchronous and never waits.
+pub type TickFn = Box<dyn FnMut() + Send>;
+
+
+/// The ticks of the accept loop, merged with its connections.
+pub type TickStream = Pin<Box<dyn Stream<Item = ()> + Send>>;
+
+
 /// Connections in their TLS handshake, locked only to register one or to evict one.
 pub type PendingRegistry = Arc<Mutex<Vec<PendingHandshake>>>;
 

@@ -2,6 +2,7 @@ use agent_channel::error::AppError;
 use async_nats::jetstream::context::PublishErrorKind;
 use core_audit::error::AuditError;
 use core_config::error::{ConfigError, WatchError};
+use core_config::heartbeat::HeartbeatError;
 use serde_json::error::Category;
 use siem_ingest::error::{NatsError, SettingsError};
 use std::path::PathBuf;
@@ -47,6 +48,10 @@ pub enum GatewayError {
     },
     #[error(transparent)]
     Watch(#[from] WatchError),
+    #[error("heartbeat_file {0}")]
+    HeartbeatSetting(&'static str),
+    #[error(transparent)]
+    Heartbeat(#[from] HeartbeatError),
     #[error("input or output failed: {0}")]
     Io(#[from] std::io::Error),
 }

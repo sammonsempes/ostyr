@@ -176,9 +176,27 @@ pub async fn deliver(gateway: &Gateway, settings: &Arc<GatewaySettings>, identit
     let plan = outgoing_events(identity, batch, settings, client.max_payload())?;
     count_event_refusals(&gateway.refusals, &plan);
     log_event_refusals(identity, batch.sequence, &plan);
-    try_join_all(plan.events.into_iter().map(|event| publish_one(&jetstream, event)))
+    let planned = !plan.events.is_empty();
+    count_attempt(gateway, planned);
+    let outcome = try_join_all(plan.events.into_iter().map(|event| publish_one(&jetstream, event)))
         .await
-        .map(|_| ())
+        .map(|_| ());
+    count_confirmation(gateway, planned, &outcome);
+    outcome
+}
+
+
+/// A batch with at least one event to publish is an attempt of the heartbeat window; refusals before the publish count in neither counter.
+pub fn count_attempt(gateway: &Gateway, planned: bool) {
+    gateway.window_attempted.fetch_add(u64::from(planned), Ordering::SeqCst);
+}
+
+
+/// A planned batch whose every event JetStream confirmed is a confirmation of the heartbeat window.
+pub fn count_confirmation(gateway: &Gateway, planned: bool, outcome: &Result<(), GatewayError>) {
+    gateway
+        .window_confirmed
+        .fetch_add(u64::from(planned && outcome.is_ok()), Ordering::SeqCst);
 }
 
 
