@@ -1,6 +1,7 @@
 //! The `ostyr-vuln` service: scheduled rounds until the interrupt wait resolves; logs on stderr.
 
 use crate::clickhouse::read_over_http;
+use crate::heartbeat::{conclude_round, pause_beating, pause_seconds, prepare_heartbeat, touch_after_asset, Heartbeat, STORE_UNREACHABLE};
 use crate::service::{
     load_settings, log_round, open_service_settings_from, refresh, scan_round, stopped, Inputs, Loaded, RoundReport, ServiceSettings, MAX_ROUNDS,
 };
@@ -25,7 +26,7 @@ use std::io::Write;
 use std::path::Path;
 use std::pin::Pin;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, SystemTimeError, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::watch::{channel, Receiver};
@@ -79,6 +80,7 @@ pub struct Environment<'a> {
     pub now: &'a NowFn<'a>,
     pub wait: &'a WaitFn<'a>,
     pub read_source: &'a InventoryRead<'a>,
+    pub heartbeat: &'a Mutex<Heartbeat>,
 }
 
 
@@ -213,10 +215,11 @@ pub async fn one_round(pg: &PgSettings, scope: &TenantScope, inputs: &Inputs<'_>
             let rebuild_exec = pg_executor(&client, MIGRATION_DEADLINE);
             scan_round(&exec, &rebuild_exec, scope, inputs, now_micros, stop).await
         }
-        Err(error) => {
-            warn!(%error, "the findings store is unreachable, retrying after the pause");
+        Err(_unreachable) => {
+            warn!("the findings store is unreachable, retrying after the pause");
             RoundReport {
                 skipped: true,
+                unhealthy: Some(STORE_UNREACHABLE),
                 ..RoundReport::default()
             }
         }
@@ -239,17 +242,18 @@ pub async fn serve_rounds(
         let settings = current_config(engine);
         let (fresh, degraded) = refresh(loaded, &settings);
         loaded = fresh;
+        let pulse = || touch_after_asset(environment.heartbeat, (environment.now)());
         let inputs = Inputs {
             settings: &settings,
             loaded: &loaded,
             read_source: environment.read_source,
+            pulse: &pulse,
         };
         let report = one_round(pg, scope, &inputs, (environment.now)(), stop).await;
         log_round(&report, degraded);
-        tokio::select! {
-            _ = (environment.wait)(Duration::from_secs(settings.round_seconds)) => (),
-            _ = stop.changed() => (),
-        }
+        conclude_round(environment.heartbeat, &report, (environment.now)());
+        let seconds = pause_seconds(environment.heartbeat, settings.round_seconds);
+        pause_beating(environment.wait, environment.now, environment.heartbeat, stop, seconds).await;
     }
     if stopped(stop) {
         Stop::Interrupted
@@ -302,6 +306,7 @@ pub async fn serving_with(
     let first = current_config(&engine);
     let scope = tenant_scope(&first.tenant)?;
     let pg = load_pg_settings(&first.pg_settings)?;
+    let heartbeat = Mutex::new(prepare_heartbeat(&first, settings_file, &pg)?);
     let signals = keep_signals(&engine)?;
     migrate_stores(&pg).await?;
     let watch = watch_files(Arc::clone(&engine), &[settings_file.to_path_buf()], DEBOUNCE)?;
@@ -322,6 +327,7 @@ pub async fn serving_with(
         now,
         wait,
         read_source: hooks.read_source,
+        heartbeat: &heartbeat,
     };
     let ended = serve_rounds(&engine, &pg, &scope, max_rounds, &environment, &mut stop).await;
     (hooks.before_drain)();

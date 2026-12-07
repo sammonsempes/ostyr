@@ -9,6 +9,7 @@ pub mod eol;
 pub mod epss;
 pub mod error;
 pub mod feed;
+pub mod heartbeat;
 pub mod indicator;
 pub mod inventory;
 pub mod kev;
