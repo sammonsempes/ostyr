@@ -156,6 +156,7 @@ fn live_config(dir: &TempDir, sources: Vec<FetchSource>, budgets: &str) -> Resul
             budgets_file: PathBuf::from("/budgets.yaml"),
             clickhouse_settings: PathBuf::from("/clickhouse.yaml"),
             interval_seconds: INTERVAL,
+            heartbeat_file: None,
         },
         fetch: FetchSettings {
             secrets_dir: dir.path().to_path_buf(),
