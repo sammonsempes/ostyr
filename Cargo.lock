@@ -3,6 +3,18 @@
 version = 4
 
 [[package]]
+name = "ad-export"
+version = "0.0.0"
+dependencies = [
+ "core-config",
+ "core-pg",
+ "secrecy",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ad-posture"
 version = "0.0.0"
 dependencies = [
