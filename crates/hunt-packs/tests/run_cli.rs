@@ -5,6 +5,7 @@ mod stub;
 
 use common::types::TestResult;
 use hunt_packs::cli::{run_cli, run_files, RunCliError, USAGE};
+use hunt_packs::run::RunError;
 use std::fs;
 use std::io::{self, Write};
 use std::net::TcpListener;
@@ -37,6 +38,16 @@ const PACKS: &str = "packs:
     schedule_seconds: 300
     window_seconds: 300
     cost: { max_rows: 10, max_seconds: 1, max_bytes_read: 1000 }
+    baseline: { max_matches: 1 }
+  - id: slow
+    title: Slow
+    hypothesis: H
+    technique: T1059
+    source: clickhouse
+    query: SELECT 1 WHERE {tenant:String} != '' AND {window_start:DateTime64(3)} < {window_end:DateTime64(3)}
+    schedule_seconds: 300
+    window_seconds: 300
+    cost: { max_rows: 10, max_seconds: 60, max_bytes_read: 1000 }
     baseline: { max_matches: 1 }
 ";
 
@@ -159,4 +170,18 @@ fn write_secret(path: impl AsRef<std::path::Path>, content: impl AsRef<[u8]>) ->
 #[cfg(not(unix))]
 fn write_secret(path: impl AsRef<std::path::Path>, content: impl AsRef<[u8]>) -> std::io::Result<()> {
     std::fs::write(path.as_ref(), content)
+}
+
+
+#[test]
+fn a_pack_that_outlives_the_client_deadline_is_refused_before_any_connection() -> TestResult {
+    let bound = TcpListener::bind("127.0.0.1:0")?;
+    bound.set_nonblocking(true)?;
+    let (_dir, args) = files(bound.local_addr()?.port())?;
+    let mut out = Vec::new();
+    let refused = run_cli(&with_arg(&args, ID_ARG, "slow"), &mut out);
+    assert!(matches!(refused, Err(RunCliError::Run(RunError::PackOutlivesDeadline { .. }))));
+    assert!(out.is_empty());
+    assert_eq!(bound.accept().err().map(|found| found.kind()), Some(io::ErrorKind::WouldBlock));
+    Ok(())
 }

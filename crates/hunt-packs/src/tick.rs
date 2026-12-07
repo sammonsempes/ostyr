@@ -2,7 +2,7 @@ use crate::error::shown_id;
 use crate::finding_alerts::{Publication, Target, MICROS_PER_SECOND};
 use crate::model::{HuntPack, Source};
 use crate::publish::{add_counts, CaseCounts, PublishError, Stage};
-use crate::run::HuntOutcome;
+use crate::run::{HuntOutcome, RunError};
 use crate::schedule::{RunWindow, ScheduleError};
 use crate::stat_model::finding_of;
 use crate::store::{last_done, record_done, Param, StateError};
@@ -83,6 +83,7 @@ pub enum TickError {
 pub enum PackStatus {
     Done,
     Deferred,
+    OutlivesDeadline,
     StateInFuture,
     FutureEnd,
     RunFailed(String),
@@ -121,6 +122,7 @@ pub struct PackReport {
 pub struct TickReport {
     pub packs: Vec<PackReport>,
     pub deferred: usize,
+    pub outlived: usize,
     pub skipped_osquery: usize,
     pub refused_tenants: usize,
     pub findings_failed: usize,
@@ -345,8 +347,9 @@ pub async fn run_window<Executor, Pending>(
     } else if window.end > now {
         report.status = PackStatus::FutureEnd;
     } else {
-        report.attempted += 1;
-        match (hooks.run)(pack, &report.tenant, window.end) {
+        let result = (hooks.run)(pack, &report.tenant, window.end);
+        report.attempted += usize::from(!matches!(result, Err(RunError::PackOutlivesDeadline { .. })));
+        match result {
             Ok(outcome) => {
                 let scope = PersistScope {
                     tenant: &report.tenant,
@@ -370,6 +373,7 @@ pub async fn run_window<Executor, Pending>(
                     Err(status) => report.status = status,
                 }
             }
+            Err(RunError::PackOutlivesDeadline { .. }) => report.status = PackStatus::OutlivesDeadline,
             Err(error) => report.status = PackStatus::RunFailed(error.to_string()),
         }
     }
@@ -467,6 +471,7 @@ where
                 let entry = tick_pack(exec, tenant, pack, &slice, &mut *hooks, &mut alerts_down).await;
                 budget = budget.saturating_sub(entry.attempted);
                 report.deferred += usize::from(entry.status == PackStatus::Deferred);
+                report.outlived += usize::from(entry.status == PackStatus::OutlivesDeadline);
                 report.findings_refused += entry.findings_refused;
                 report.findings_failed += usize::from(matches!(entry.status, PackStatus::FindingStoreFailed(_)));
                 report.stores_failed += usize::from(matches!(
@@ -486,10 +491,10 @@ where
             }
         }
     }
-    let (seen, late, osq) = (report.packs.len(), report.deferred, report.skipped_osquery);
+    let (seen, late, osq, outlived) = (report.packs.len(), report.deferred, report.skipped_osquery, report.outlived);
     let runs: usize = report.packs.iter().map(|entry| entry.runs.len()).sum();
     let (failed, refusals, stopped) = (report.stores_failed, report.findings_refused, report.stopped);
-    info!("hunt tick: {seen} packs, {runs} runs, {late} deferred, {osq} skipped, {failed} store failed, {refusals} refused, {stopped} stopped");
+    info!("hunt tick: {seen} packs, {runs} runs, {late} deferred, {outlived} outlived the client deadline, {osq} skipped, {failed} store failed, {refusals} refused, {stopped} stopped");
     let (written, skipped_alerts, down, store_down) = (report.alerts_inserted, report.alerts_refused, report.alerts_failed, report.alerts_skipped);
     info!("hunt alerts: {written} written, {skipped_alerts} refused, {down} store failed, {store_down} skipped (alerts_store_down)");
     let (opened, over, unattached, cases_down) = (

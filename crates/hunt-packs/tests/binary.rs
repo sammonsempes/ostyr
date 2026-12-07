@@ -23,6 +23,7 @@ use core_pg::transaction::{BEGIN_SQL, COMMIT_SQL};
 use hunt_packs::model::HuntPack;
 use hunt_packs::packs::load_file;
 use hunt_packs::reload_signal::{early_reload, stop_reload, stop_reload_thread};
+use hunt_packs::run::RunError;
 use hunt_packs::serve::{
     boxed_reload_audit, forward_interrupt, read_clock, reload_context, rollback_bound, run_either, run_one, setup_failed, start, start_audited,
     start_bound, start_from, stat_hunt_of, statement_bound, stop_bound, MIGRATE_READS,
@@ -95,6 +96,12 @@ const TICK_SECONDS: u64 = 10;
 const STAT_ROWS: u32 = 10;
 
 
+const CLICKHOUSE_TIMEOUT_MS: u64 = 60_000;
+
+
+const SHORT_TIMEOUT_MS: u64 = 30_000;
+
+
 const SAMPLE_PACK: &str = "examples/packs/clickhouse-rare-parent-child.yaml";
 
 
@@ -112,12 +119,17 @@ fn private_file(path: &Path, bytes: &[u8]) -> TestResult {
 
 
 fn write_clickhouse(dir: &Path, port: u16) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    write_clickhouse_with(dir, port, CLICKHOUSE_TIMEOUT_MS)
+}
+
+
+fn write_clickhouse_with(dir: &Path, port: u16, timeout_ms: u64) -> Result<PathBuf, Box<dyn std::error::Error>> {
     private_file(&dir.join("ch.pass"), b"HUNTPW")?;
     let file = dir.join("ch.yaml");
     fs::write(
         &file,
         format!(
-            "url: http://127.0.0.1:{port}\nuser: ostyr\npassword_file: {}\ntimeout_ms: 5000\n",
+            "url: http://127.0.0.1:{port}\nuser: ostyr\npassword_file: {}\ntimeout_ms: {timeout_ms}\n",
             dir.join("ch.pass").display()
         ),
     )?;
@@ -668,6 +680,26 @@ fn a_statistical_hunt_runs_through_the_statistical_path_and_a_pack_through_the_c
     let sent = count_server.join().map_err(|_| "the stub panicked")??;
     assert_eq!((counted.matches, counted.bound), (0, None));
     assert!(sent.contains("SELECT count() FROM ("), "{sent}");
+    Ok(())
+}
+
+
+#[test]
+fn run_either_refuses_a_pack_and_a_statistical_hunt_that_outlive_the_deadline() -> TestResult {
+    let dir = tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let clickhouse = write_clickhouse_with(dir.path(), listener.local_addr()?.port(), SHORT_TIMEOUT_MS)?;
+    let mut hunt = rare_hunt()?;
+    hunt.cost.max_seconds = SHORT_TIMEOUT_MS / hunt_packs::events::MILLIS_PER_SECOND;
+    let settings = stat_settings(clickhouse, hunt.clone());
+    let mut slow = pack()?;
+    slow.cost.max_seconds = SHORT_TIMEOUT_MS / hunt_packs::events::MILLIS_PER_SECOND;
+    for candidate in [stat_pack(&hunt), slow] {
+        let refused = run_either(&settings, &candidate, "acme", SOME_END);
+        assert!(matches!(refused, Err(RunError::PackOutlivesDeadline { .. })), "{refused:?}");
+    }
+    assert_eq!(listener.accept().err().map(|found| found.kind()), Some(io::ErrorKind::WouldBlock));
     Ok(())
 }
 

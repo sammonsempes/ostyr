@@ -29,7 +29,7 @@ url: https://$DATASTORE_DOMAIN:$CLICKHOUSE_HTTPS_PORT
 user: $CLICKHOUSE_USER
 password_file: $WORK/ch.password
 ca_file: $DATASTORE_CA
-timeout_ms: 20000
+timeout_ms: 30000
 EOF
 cat >"$WORK/module.yaml" <<EOF
 name: risk

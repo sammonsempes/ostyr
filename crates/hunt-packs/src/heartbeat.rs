@@ -50,7 +50,14 @@ pub fn note_pg<Value, Failure>(record: &Mutex<RoundRecord>, result: &Result<Valu
 pub fn clickhouse_answer(result: &Result<HuntOutcome, RunError>) -> Option<bool> {
     match result {
         Ok(_) => Some(true),
-        Err(RunError::UnsupportedSource | RunError::Tenant(_) | RunError::NoByteLimit | RunError::PackSettings | RunError::Window) => None,
+        Err(
+            RunError::UnsupportedSource
+            | RunError::Tenant(_)
+            | RunError::NoByteLimit
+            | RunError::PackSettings
+            | RunError::Window
+            | RunError::PackOutlivesDeadline { .. },
+        ) => None,
         Err(RunError::Answered(_) | RunError::PackRefused(_) | RunError::Malformed | RunError::BadRows | RunError::Stats(_)) => Some(true),
         Err(RunError::Failed(_) | RunError::ReaderProfileChanged(_) | RunError::Body(_)) => Some(false),
     }

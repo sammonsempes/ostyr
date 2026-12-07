@@ -1702,3 +1702,59 @@ async fn a_failed_case_store_rolls_back_counts_once_and_skips_the_later_windows(
     assert_eq!(next.cases.opened, 1);
     Ok(())
 }
+
+
+const SLOW_SECONDS: u64 = 60;
+
+
+const SHORT_DEADLINE_MS: u64 = 30_000;
+
+
+fn outliving_first(candidate: &HuntPack, _tenant: &str, _end: i64) -> Result<HuntOutcome, RunError> {
+    if candidate.id == "a-slow" {
+        Err(RunError::PackOutlivesDeadline {
+            max_seconds: SLOW_SECONDS,
+            timeout_ms: SHORT_DEADLINE_MS,
+        })
+    } else {
+        Ok(HuntOutcome {
+            matches: 0,
+            finding: false,
+            bound: None,
+            entities: None,
+        })
+    }
+}
+
+
+#[tokio::test]
+async fn a_pack_that_outlives_the_deadline_uses_no_run_of_the_tick_and_ends_for_this_tick() -> TestResult {
+    let (store, calls, _log) = fresh();
+    let mut publish = publisher(&store, &calls);
+    let mut exec = fake(&store, &calls);
+    record_done(&mut exec, "a", "a-slow", H2).await?;
+    record_done(&mut exec, "a", "b-fast", H4).await?;
+    let packs = [pack("b-fast", Source::Clickhouse), pack("a-slow", Source::Clickhouse)];
+    let limits = TickLimits {
+        max_runs_per_tick: 1,
+        ..TickLimits::default()
+    };
+    let mut run = outliving_first;
+    let report = tick(
+        &tenants(&["a"]),
+        &packs,
+        H5 + SLACK,
+        &limits,
+        &mut exec,
+        &mut hooks(&mut run, &mut publish),
+    )
+    .await?;
+    let slow = report.packs.first().ok_or("no slow entry")?;
+    assert_eq!((slow.pack_id.as_str(), slow.attempted, slow.runs.len()), ("a-slow", 0, 0));
+    assert_eq!(slow.status, PackStatus::OutlivesDeadline);
+    let fast = report.packs.get(1).ok_or("no fast entry")?;
+    assert_eq!((fast.pack_id.as_str(), fast.attempted, fast.runs.len()), ("b-fast", 1, 1));
+    assert_eq!(fast.status, PackStatus::Done);
+    assert_eq!((report.outlived, report.deferred), (1, 0));
+    Ok(())
+}
