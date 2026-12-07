@@ -1,8 +1,8 @@
 use crate::support::{drain, fill_failing, fill_pattern, locked, pg_text, rig, Rig, CODE, DEADLINE, TENANT};
-use agent_enrol::cli::{check_tenant, finish_code, issue_audited, issue_entry, parse_arguments, parse_ttl, run_with, IssueRequest};
+use agent_enrol::cli::{check_tenant, finish_code, issue_audited, issue_entry, parse_arguments, parse_ttl, run_with, IssueRequest, Tools};
 use agent_enrol::error::CliError;
 use agent_enrol::store::{COUNT_SQL, INSERT_SQL};
-use core_audit::log::genesis_log;
+use core_audit::log::{append_declared, genesis_log};
 use data_encoding::HEXLOWER;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::CertificateDer;
@@ -77,7 +77,7 @@ fn strings(words: &[&str]) -> Vec<String> {
 }
 
 
-fn files(rig: &Rig) -> Result<Files, Box<dyn Error>> {
+pub fn files(rig: &Rig) -> Result<Files, Box<dyn Error>> {
     let dir = rig.dir.path();
     let pg = dir.join("pg.yaml");
     fs::write(&pg, pg_text(dir, rig.fake.port, &rig.ca_pem)?)?;
@@ -103,7 +103,7 @@ fn files(rig: &Rig) -> Result<Files, Box<dyn Error>> {
 }
 
 
-fn arguments(files: &Files, rest: &[&str]) -> Vec<String> {
+pub fn arguments(files: &Files, rest: &[&str]) -> Vec<String> {
     let mut all = vec!["--settings".to_owned(), files.settings.display().to_string()];
     all.extend(strings(rest));
     all
@@ -328,6 +328,14 @@ async fn a_failing_random_source_issues_nothing() -> Result<(), Box<dyn Error>> 
 }
 
 
+fn tools<Audit: Write>() -> Tools<Audit> {
+    Tools {
+        fill: fill_pattern,
+        append: append_declared::<Audit>,
+    }
+}
+
+
 fn request() -> IssueRequest {
     IssueRequest {
         settings: PathBuf::from("/unused"),
@@ -342,7 +350,7 @@ async fn a_code_whose_audit_record_cannot_be_written_is_never_printed() -> Resul
     let rig = rig().await?;
     let audit = genesis_log(FailAfter { limit: 0, written: 0 });
     let mut out = Vec::new();
-    let result = issue_audited(&rig.client, &audit, &request(), "digest", &mut out, fill_pattern, DEADLINE).await;
+    let result = issue_audited(&rig.client, &audit, &request(), "digest", &mut out, tools(), DEADLINE).await;
     assert!(matches!(result, Err(CliError::Audit(_))));
     assert!(out.is_empty());
     Ok(())
@@ -357,7 +365,7 @@ async fn a_closed_output_is_a_named_error_at_each_of_the_three_lines() -> Result
     for limit in [0, first, second] {
         let audit = genesis_log(Vec::new());
         let mut out = FailAfter { limit, written: 0 };
-        let result = issue_audited(&rig.client, &audit, &request(), "digest", &mut out, fill_pattern, DEADLINE).await;
+        let result = issue_audited(&rig.client, &audit, &request(), "digest", &mut out, tools(), DEADLINE).await;
         assert!(matches!(result, Err(CliError::Output(_))), "{limit}");
         assert_eq!(out.written, limit, "{limit}");
     }
