@@ -2,6 +2,9 @@
 
 use crate::borg::private_handle;
 use crate::check::RoundOutcome;
+use crate::heartbeat::{
+    check_class, next_due_for, note_class, prepare_heartbeat, restore_class, touch_heartbeat, Heartbeat, Turn, MAX_JOB_TICKS, MAX_PAUSE_STEPS,
+};
 use crate::model::{Declarations, Limits};
 use crate::report::report_directory;
 use crate::secrets::open_secrets_dir;
@@ -14,6 +17,7 @@ use crate::service::{
 use crate::store::{WriteCounts, MIGRATIONS, MIGRATION_NAMESPACE};
 use crate::types::{Clock, DueFuture, DueWait, ElapsedClock, InterruptWait, SettingsReader};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
+use core_config::heartbeat::HEARTBEAT_PERIOD_SECONDS;
 use core_config::reload::{current_config, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::SharedAuditFn;
 use core_config::watch::watch_files;
@@ -30,8 +34,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::task::spawn_blocking;
-use tokio::time::{sleep_until, Instant};
+use tokio::task::{spawn_blocking, JoinHandle};
+use tokio::time::{sleep, sleep_until, Instant};
 use tracing::{error, info, warn};
 
 
@@ -198,6 +202,7 @@ pub async fn start(settings_file: &Path, options: StartOptions, mut interrupt: I
     let _declarations_signals = keep_signals(&declarations)?;
     let _settings_signals = keep_signals(&settings)?;
     let pg = Arc::new(load_pg_settings(&baseline.pg_settings)?);
+    let mut heartbeat = prepare_heartbeat(&baseline, settings_file, &pg)?;
     let scope = tenant_scope(&baseline.tenant)?;
     let secrets = open_secrets_dir(&baseline.secrets_dir, options.euid)?;
     let state_handle = private_handle(&baseline.state_dir, options.euid)?;
@@ -228,7 +233,7 @@ pub async fn start(settings_file: &Path, options: StartOptions, mut interrupt: I
     };
     let tenant = baseline.tenant;
     info!(tenant, "serving");
-    serve(&service, options.rounds, &mut interrupt).await
+    serve(&service, options.rounds, &mut interrupt, &mut heartbeat).await
 }
 
 
@@ -237,16 +242,62 @@ pub async fn run_job<Output: Send + 'static>(
     work: impl FnOnce() -> Output + Send + 'static,
     stop: &AtomicBool,
     interrupt: &mut InterruptWait,
+    heartbeat: &mut Heartbeat,
 ) -> Result<(Output, bool), Box<dyn Error>> {
     let mut handle = spawn_blocking(work);
+    let mut ticks = 0;
+    let mut early = None;
+    while early.is_none() && ticks < MAX_JOB_TICKS {
+        early = tick_wait(&mut handle, stop, interrupt).await?;
+        if early.is_none() {
+            touch_heartbeat(heartbeat);
+            ticks += 1;
+        }
+    }
+    match early {
+        Some(done) => Ok(done),
+        None => finish_job(&mut handle, stop, interrupt).await,
+    }
+}
+
+
+/// The interrupt came: no new command starts, and the job is awaited to the end.
+pub async fn interrupted_job<Output>(
+    handle: &mut JoinHandle<Output>,
+    stop: &AtomicBool,
+    waited: std::io::Result<()>,
+) -> Result<(Output, bool), Box<dyn Error>> {
+    stop.store(true, Ordering::SeqCst);
+    waited?;
+    Ok((handle.await?, true))
+}
+
+
+/// Waits for the job or the interrupt; `None` when one heartbeat period passed first.
+pub async fn tick_wait<Output>(
+    handle: &mut JoinHandle<Output>,
+    stop: &AtomicBool,
+    interrupt: &mut InterruptWait,
+) -> Result<Option<(Output, bool)>, Box<dyn Error>> {
     tokio::select! {
         biased;
-        waited = &mut *interrupt => {
-            stop.store(true, Ordering::SeqCst);
-            waited?;
-            Ok((handle.await?, true))
-        }
-        joined = &mut handle => Ok((joined?, false)),
+        waited = &mut *interrupt => interrupted_job(handle, stop, waited).await.map(Some),
+        joined = &mut *handle => Ok(Some((joined?, false))),
+        () = sleep(Duration::from_secs(HEARTBEAT_PERIOD_SECONDS)) => Ok(None),
+    }
+}
+
+
+/// Waits for the job or the interrupt with no more ticks.
+pub async fn finish_job<Output>(
+    handle: &mut JoinHandle<Output>,
+    stop: &AtomicBool,
+    interrupt: &mut InterruptWait,
+) -> Result<(Output, bool), Box<dyn Error>> {
+    tokio::select! {
+        biased;
+        waited = &mut *interrupt => interrupted_job(handle, stop, waited).await,
+        joined = &mut *handle => Ok((joined?, false)),
     }
 }
 
@@ -275,14 +326,19 @@ async fn check_turn(
     live: &ServiceSettings,
     started: Instant,
     interrupt: &mut InterruptWait,
+    heartbeat: &mut Heartbeat,
 ) -> Result<bool, Box<dyn Error>> {
     let declarations = current_config(&service.declarations);
     let shared = Arc::clone(&service.shared);
     let flag = Arc::clone(&service.stop);
     let start = cursor.check_start;
-    let (done, interrupted) = run_job(move || check_round(&shared, &declarations, start, &flag), &service.stop, interrupt).await?;
-    let (next, missed) = next_due(cursor.check_due, live.interval_seconds, (service.schedule.elapsed)(started));
-    cursor.check_due = next;
+    let work = move || check_round(&shared, &declarations, start, &flag);
+    let (done, interrupted) = run_job(work, &service.stop, interrupt, heartbeat).await?;
+    let now = (service.schedule.elapsed)(started);
+    let (next, missed) = next_due(cursor.check_due, live.interval_seconds, now);
+    let class = check_class(&done);
+    cursor.check_due = next_due_for(class, next, now);
+    note_class(heartbeat, Turn::Check, class);
     match done {
         Ok(round) => finish_check(service, cursor, &round, missed)?,
         Err(refusal) => {
@@ -291,6 +347,7 @@ async fn check_turn(
             audit_round(service, CHECK_ACTION, core_audit::model::Outcome::Failure, refused_parameters(&refusal))?;
         }
     }
+    touch_heartbeat(heartbeat);
     Ok(interrupted)
 }
 
@@ -308,27 +365,42 @@ async fn restore_turn(
     live: &ServiceSettings,
     started: Instant,
     interrupt: &mut InterruptWait,
+    heartbeat: &mut Heartbeat,
+    held: &mut Option<RestoreRun>,
 ) -> Result<bool, Box<dyn Error>> {
     let declarations = current_config(&service.declarations);
     let shared = Arc::clone(&service.shared);
     let flag = Arc::clone(&service.stop);
     let start = cursor.restore_start;
-    let (done, interrupted) = run_job(move || restore_round(&shared, &declarations, start, &flag), &service.stop, interrupt).await?;
-    let (next, missed) = next_due(cursor.restore_due, live.restore_interval_seconds, (service.schedule.elapsed)(started));
-    cursor.restore_due = next;
-    match done {
-        Ok(run) => finish_restore(service, cursor, &run, missed).await?,
+    let work = move || restore_round(&shared, &declarations, start, &flag);
+    let (done, interrupted) = match held.take() {
+        Some(run) => (Ok(run), false),
+        None => run_job(work, &service.stop, interrupt, heartbeat).await?,
+    };
+    let now = (service.schedule.elapsed)(started);
+    let (next, missed) = next_due(cursor.restore_due, live.restore_interval_seconds, now);
+    let class = match done {
+        Ok(run) => {
+            let stored = finish_restore(service, cursor, &run, missed).await?;
+            *held = (!stored).then_some(run);
+            restore_class(false, stored)
+        }
         Err(refusal) => {
             let reason = refusal.to_string();
             warn!(reason, "restore round refused");
             audit_round(service, RESTORE_ACTION, core_audit::model::Outcome::Failure, refused_parameters(&refusal))?;
+            restore_class(true, false)
         }
-    }
+    };
+    cursor.restore_due = next_due_for(class, next, now);
+    note_class(heartbeat, Turn::Restore, class);
+    touch_heartbeat(heartbeat);
     Ok(interrupted)
 }
 
 
-async fn finish_restore(service: &Service, cursor: &mut Cursor, run: &RestoreRun, missed: u64) -> Result<(), Box<dyn Error>> {
+/// Stores the results and audits the round; true when the store took them.
+async fn finish_restore(service: &Service, cursor: &mut Cursor, run: &RestoreRun, missed: u64) -> Result<bool, Box<dyn Error>> {
     let stored: Result<WriteCounts, StoreFailure> = store_restore(&service.pg, &service.scope, run).await;
     cursor.restore_start = run.next_start;
     log_restore(run, &stored, missed);
@@ -337,13 +409,13 @@ async fn finish_restore(service: &Service, cursor: &mut Cursor, run: &RestoreRun
         RESTORE_ACTION,
         restore_outcome(run, &stored),
         restore_parameters(run, &stored, missed),
-    )
+    )?;
+    Ok(stored.is_ok())
 }
 
 
-/// Waits for the earlier due time or the interrupt; true when interrupted.
-async fn wait_for_due(service: &Service, cursor: &Cursor, started: Instant, interrupt: &mut InterruptWait) -> Result<bool, Box<dyn Error>> {
-    let due = cursor.check_due.min(cursor.restore_due);
+/// Waits until `due` or the interrupt; true when interrupted.
+async fn wait_until(service: &Service, started: Instant, due: u64, interrupt: &mut InterruptWait) -> Result<bool, Box<dyn Error>> {
     tokio::select! {
         biased;
         waited = &mut *interrupt => {
@@ -355,23 +427,47 @@ async fn wait_for_due(service: &Service, cursor: &Cursor, started: Instant, inte
 }
 
 
+/// Waits for the earlier due time in steps of one heartbeat period, touching after each step while healthy; true when interrupted.
+async fn wait_for_due(
+    service: &Service,
+    cursor: &Cursor,
+    started: Instant,
+    interrupt: &mut InterruptWait,
+    heartbeat: &mut Heartbeat,
+) -> Result<bool, Box<dyn Error>> {
+    let due = cursor.check_due.min(cursor.restore_due);
+    let mut stopped = false;
+    let mut steps = 0;
+    while !stopped && (service.schedule.elapsed)(started) < due && steps < MAX_PAUSE_STEPS {
+        let step_due = due.min((service.schedule.elapsed)(started).saturating_add(HEARTBEAT_PERIOD_SECONDS));
+        stopped = wait_until(service, started, step_due, interrupt).await?;
+        steps += 1;
+        if !stopped {
+            touch_heartbeat(heartbeat);
+        }
+    }
+    Ok(stopped)
+}
+
+
 /// At most `rounds` passes; a pass runs each schedule that is due, one after the other, so rounds never overlap.
-pub async fn serve(service: &Service, rounds: usize, interrupt: &mut InterruptWait) -> Result<(), Box<dyn Error>> {
+pub async fn serve(service: &Service, rounds: usize, interrupt: &mut InterruptWait, heartbeat: &mut Heartbeat) -> Result<(), Box<dyn Error>> {
     let started = Instant::now();
     let mut cursor = Cursor::default();
+    let mut held: Option<RestoreRun> = None;
     let mut stopped = false;
     let mut done = 0;
     while !stopped && done < rounds.min(MAX_PASSES) {
         let live = current_config(&service.settings);
         if (service.schedule.elapsed)(started) >= cursor.check_due {
-            stopped = check_turn(service, &mut cursor, &live, started, interrupt).await?;
+            stopped = check_turn(service, &mut cursor, &live, started, interrupt, heartbeat).await?;
         }
         if !stopped && (service.schedule.elapsed)(started) >= cursor.restore_due {
-            stopped = restore_turn(service, &mut cursor, &live, started, interrupt).await?;
+            stopped = restore_turn(service, &mut cursor, &live, started, interrupt, heartbeat, &mut held).await?;
         }
         done += 1;
         if !stopped && done < rounds {
-            stopped = wait_for_due(service, &cursor, started, interrupt).await?;
+            stopped = wait_for_due(service, &cursor, started, interrupt, heartbeat).await?;
         }
     }
     Ok(())
