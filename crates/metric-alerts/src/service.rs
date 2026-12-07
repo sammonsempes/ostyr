@@ -443,6 +443,20 @@ pub fn note_call<Value, Failure>(record: &Mutex<RoundRecord>, store: StoreName, 
 }
 
 
+/// A connect that succeeded counts as a PostgreSQL call only when the pass ran no statement, so statements alone decide otherwise.
+pub fn note_connect_if_quiet(record: &Mutex<RoundRecord>) {
+    let quiet = !record
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .stores
+        .iter()
+        .any(|slot| slot.store == StoreName::Pg && slot.called);
+    if quiet {
+        note_call::<(), ()>(record, StoreName::Pg, &Ok(()));
+    }
+}
+
+
 /// The ClickHouse fetch result is noted and passed on unchanged.
 pub fn note_fetch(record: &Mutex<RoundRecord>, result: FetchResult) -> FetchResult {
     note_call(record, StoreName::ClickHouse, &result);
