@@ -391,3 +391,35 @@ pub const RENDER_BOUND_SECONDS: u64 = 30;
 
 /// The Caddy transport protocol of a backend with TLS.
 pub const TRANSPORT_PROTOCOL: &str = "http";
+
+
+pub const MAX_KEY_BYTES: u64 = 16_384;
+
+
+pub const MAX_CHAIN_CERTIFICATES: usize = 4;
+
+
+pub const CERTIFICATE_LABEL: &str = "certificate_file";
+
+
+pub const KEY_LABEL: &str = "key_file";
+
+
+pub const PEM_END: &str = "-----END ";
+
+
+pub const PEM_PKCS8_BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+
+
+pub const PEM_PKCS8_END: &str = "-----END PRIVATE KEY-----";
+
+
+/// What stands for the front key everywhere but in the staged file: the state, the audit, the config id and every rendered text.
+pub const FRONT_KEY_PLACEHOLDER: &str = "[front key omitted]";
+
+
+pub const UNTRUSTED_CERTIFICATE_DIR: &str =
+    "the certificate_file directory must be absolute, owned by the running user (not root for another user) and closed to group and others";
+
+
+pub const UNTRUSTED_CERTIFICATE_FILE: &str = "the certificate_file must be a regular file owned by root or this user, closed to group and others";

@@ -571,6 +571,7 @@ fn the_refused_list_is_cut_with_a_visible_marker() -> Result<(), Box<dyn Error>>
         },
         json: "{}".to_owned(),
         ca_root: None,
+        front_key: None,
         refused,
     };
     let text = refused_text(&applied);

@@ -70,7 +70,24 @@ pub struct LocalAuthority {
 
 #[derive(Debug, Serialize)]
 pub struct TlsApp {
-    pub automation: Automation,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation: Option<Automation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub certificates: Option<Certificates>,
+}
+
+
+/// The front certificate loaded inline; the key is a placeholder everywhere but in the staged file.
+#[derive(Debug, Serialize)]
+pub struct Certificates {
+    pub load_pem: Vec<LoadPem>,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct LoadPem {
+    pub certificate: String,
+    pub key: &'static str,
 }
 
 
@@ -120,6 +137,8 @@ pub struct Server {
 pub struct AutomaticHttps {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disable_certificates: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disable_redirects: Option<bool>,
 }
