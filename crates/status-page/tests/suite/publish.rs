@@ -629,6 +629,8 @@ fn files(dir: &Path, page: &str, with_pg: bool) -> Result<AppFile, std::io::Erro
         pg_file: with_pg.then(|| dir.join("pg.yaml")),
         checks_fetch: None,
         listen_address: None,
+        heartbeat_file: None,
+        server_file: None,
     })
 }
 
