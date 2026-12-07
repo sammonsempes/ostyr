@@ -78,6 +78,8 @@ fn raw(issuer: RawIssuer) -> RawTls {
         directory: None,
         email: None,
         ca_root_file: None,
+        certificate_file: None,
+        key_file: None,
         hsts_max_age_seconds: None,
         hsts_include_subdomains: false,
     }

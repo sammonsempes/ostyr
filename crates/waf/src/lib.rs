@@ -8,6 +8,8 @@ pub mod caddy;
 pub mod cadir;
 pub mod cli;
 pub mod error;
+#[cfg(unix)]
+pub mod front;
 pub mod limits;
 pub mod model;
 pub mod order;
