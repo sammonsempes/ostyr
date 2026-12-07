@@ -1,8 +1,5 @@
-mod common;
-
-
-use common::fixture;
-use common::types::TestResult;
+use crate::common::fixture;
+use crate::common::types::TestResult;
 use core_config::error::ConfigError;
 use core_config::load::{load_layered, load_module_for_tenant};
 use core_config::merge::merge_documents;

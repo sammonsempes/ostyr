@@ -1,14 +1,10 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::types::TestResult;
 use core_config::error::WatchError;
 use core_config::watch::{
     accept_path, after_drive, check_windows_path, is_plain_file_name, is_short_name, names_equal_exact, names_equal_ignoring_case, same_name,
 };
 use std::ffi::OsStr;
 use std::path::Path;
-use types::TestResult;
 
 
 #[test]

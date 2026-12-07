@@ -1,8 +1,7 @@
 #![cfg(unix)]
-#[path = "common/types.rs"]
-mod types;
 
 
+use crate::common::types::TestResult;
 use core_config::trusted_dir::{check_trusted_path, open_trusted_dir, TrustedDirError};
 use rustix::fs::fstat;
 use std::error::Error;
@@ -11,7 +10,6 @@ use std::io;
 use std::os::unix::fs::{chown, symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use types::TestResult;
 
 
 const PRIVATE_MODE: u32 = 0o700;

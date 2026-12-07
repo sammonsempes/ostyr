@@ -1,10 +1,6 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::types::TestResult;
 use core_config::rfc3339::{check_unix_range, format_rfc3339, format_unix, parse_rfc3339, Rfc3339Error, Rfc3339Refusals};
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
-use types::TestResult;
 
 
 const YEAR_0_START: i64 = -62_167_219_200;

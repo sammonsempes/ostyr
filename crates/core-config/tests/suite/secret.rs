@@ -1,9 +1,5 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::types::TestResult;
 use core_config::secret::{PlaintextSecret, SecretRef, SECRET_PREFIXES};
-use types::TestResult;
 
 
 const EXPECTED_PREFIXES: usize = 2;

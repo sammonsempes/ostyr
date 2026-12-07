@@ -1,12 +1,8 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::types::TestResult;
 use core_config::strict::{
     feature_reason_with, refuse_features, refuse_features_sops, refuse_features_with, Rules, ANCHORS_REFUSED, BLOCKS_REFUSED, FLOW_REFUSED,
 };
 use serde_saphyr::granit_parser::{Event, Parser};
-use types::TestResult;
 
 
 const FILE: &str = "sops.yaml";

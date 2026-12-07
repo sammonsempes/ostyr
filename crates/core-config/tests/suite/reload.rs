@@ -1,10 +1,6 @@
-mod common;
-#[path = "common/reload.rs"]
-mod support;
-
-
-use common::fixture;
-use common::types::TestResult;
+use crate::common::fixture;
+use crate::common::reload::{context, engine_for, entries, module_text, recording_audit, replace_file, retention};
+use crate::common::types::TestResult;
 use core_audit::error::AuditError;
 use core_audit::model::Outcome;
 use core_config::model::ModuleConfig;
@@ -14,7 +10,6 @@ use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use support::{context, engine_for, entries, module_text, recording_audit, replace_file, retention};
 use tempfile::tempdir;
 
 

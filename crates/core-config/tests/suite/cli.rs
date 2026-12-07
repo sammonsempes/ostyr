@@ -1,8 +1,5 @@
-mod common;
-
-
-use common::fixture;
-use common::types::TestResult;
+use crate::common::fixture;
+use crate::common::types::TestResult;
 use core_config::cli::{run, run_reporting, CliError, USAGE};
 use std::error::Error;
 use std::io::{self, Write};

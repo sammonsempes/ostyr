@@ -1,10 +1,6 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::types::TestResult;
 use core_config::capped::{read_capped_bytes, CapError};
 use std::io::{self, Read};
-use types::TestResult;
 
 
 const CAP: u64 = 4;
