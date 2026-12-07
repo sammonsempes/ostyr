@@ -629,3 +629,24 @@ async fn a_heartbeat_path_that_reaches_the_audit_file_through_a_linked_directory
     assert!(dir.path().join("audit.log").exists());
     Ok(())
 }
+
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_path_that_is_the_audit_file_reached_through_a_linked_directory_leaves_the_empty_audit_file() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let real = dir.path().join("real");
+    fs::create_dir(&real)?;
+    private_file(&real.join("audit.log"), b"")?;
+    std::os::unix::fs::symlink(&real, dir.path().join("alias"))?;
+    let aliased = dir.path().join("alias").join("audit.log");
+    let text = fs::read_to_string(&settings_file)?.replace(&dir.path().join("audit.log").display().to_string(), &aliased.display().to_string());
+    fs::write(&settings_file, text)?;
+    with_heartbeat(&settings_file, &real.join("audit.log"))?;
+    let refused = start(&settings_file, 0, never()).await.err().ok_or("started")?;
+    assert!(refused.to_string().contains("same file as another file"), "{refused}");
+    assert!(real.join("audit.log").exists());
+    Ok(())
+}
