@@ -50,7 +50,7 @@ pub const INVALID_ID_TEXT: &str = "invalid";
 /// Params: `$2` limit, `$3` the tenant's `added_at` (epoch if none): rows queued since, in arrival order, joined to alerts (`GET_SQL` columns).
 pub const UNRECORDED_SQL: &str = "SELECT a.id, a.rule_id, a.rule_title, a.severity, a.event_time, a.created::text, COALESCE(a.host_name, ''), \
     COALESCE(a.user_name, ''), a.event_ids::text, a.summary, a.summary_truncated::text, a.summary_original_bytes::text \
-    FROM alert_outbox o JOIN alerts a ON a.tenant = o.tenant AND a.id = o.id \
+    FROM alert_outbox o CROSS JOIN LATERAL (SELECT * FROM alerts al WHERE al.tenant = o.tenant AND al.id = o.id LIMIT 1) a \
     WHERE o.tenant = $1 AND o.queued_at >= LEAST($3::text::timestamptz, now()) ORDER BY o.seq LIMIT $2::text::bigint";
 
 
@@ -62,12 +62,12 @@ pub const RECORD_SQL: &str = "WITH already AS (SELECT 1 FROM oncall_alert_detail
     detail AS (INSERT INTO oncall_alert_details (tenant, alert, source_alert, severity, title, host, username) \
     SELECT $1::text, id, $8::text, $4::text, $5::text, $6::text, $7::text FROM new_alert \
     ON CONFLICT (tenant, source_alert) DO NOTHING RETURNING alert), \
-    consumed AS (DELETE FROM alert_outbox WHERE tenant = $1 AND id = $8::text) \
+    consumed AS (DELETE FROM alert_outbox WHERE (tenant, id) >= ($1, $8::text) AND (tenant, id) <= ($1, $8::text)) \
     SELECT (SELECT count(*) FROM detail), (SELECT count(*) FROM already)";
 
 
 /// Params: `$2` the raw text of the first column of a row the poll refused. Consumes that one outbox row of the tenant; the `alerts` row stays.
-pub const CONSUME_SQL: &str = "DELETE FROM alert_outbox WHERE tenant = $1 AND id = $2::text";
+pub const CONSUME_SQL: &str = "DELETE FROM alert_outbox WHERE (tenant, id) >= ($1, $2::text) AND (tenant, id) <= ($1, $2::text)";
 
 
 /// Params: `$2` JSON array of the polled tenants, `$3` limit, `$4` poller id, `$5` margin in milliseconds; `$1` must be a polled tenant. Drops at most `$3` rows of unpolled tenants and only while `$4` holds a lease with more than `$5` ms left (checked inside this statement, the lease row share-locked until the purge ends); answers (tenant, count) rows, or one row with an empty tenant when it does not hold it.
@@ -83,8 +83,8 @@ pub const PURGE_SQL: &str = "WITH RECURSIVE held AS (SELECT 1 FROM oncall_poller
 
 
 /// Params: `$2` the tenant's `added_at`, `$3` limit. Consumes the tenant's outbox rows queued before `added_at` (never later than now); answers the number consumed.
-pub const SKIP_SQL: &str = "WITH gone AS (DELETE FROM alert_outbox WHERE tenant = $1 AND id IN (SELECT id FROM alert_outbox \
-    WHERE tenant = $1 AND queued_at < LEAST($2::text::timestamptz, now()) ORDER BY queued_at LIMIT $3::text::bigint) RETURNING 1) \
+pub const SKIP_SQL: &str = "WITH gone AS (DELETE FROM alert_outbox WHERE ctid = ANY(ARRAY(SELECT ctid FROM alert_outbox \
+    WHERE tenant = $1 AND queued_at < LEAST($2::text::timestamptz, now()) ORDER BY queued_at LIMIT $3::text::bigint)) RETURNING 1) \
     SELECT count(*)::text FROM gone";
 
 
