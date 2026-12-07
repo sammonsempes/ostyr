@@ -4,7 +4,7 @@ mod common;
 use alerts::types::RowFuture;
 use common::types::TestResult;
 use core_audit::log::open_file_log;
-use core_config::heartbeat::HeartbeatState;
+use core_config::heartbeat::{HeartbeatState, VerdictState};
 use core_config::reload::{current_config, reload, ReloadOutcome};
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
@@ -110,6 +110,7 @@ fn no_heartbeat() -> Heartbeat {
     Heartbeat {
         path: None,
         state: HeartbeatState::default(),
+        verdict: VerdictState::default(),
     }
 }
 
@@ -443,7 +444,8 @@ async fn a_firing_for_one_tenant_is_stored_for_that_tenant_only_with_states_kept
             tenants: TWO,
             refused: 0,
             failed: 0,
-            unavailable: 0
+            unavailable: 0,
+            record: None
         }
     );
     assert_eq!(stored_by(&store)?, vec![("a".to_owned(), "metric.disk".to_owned())]);

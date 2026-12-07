@@ -2,7 +2,7 @@ mod common;
 
 
 use common::types::TestResult;
-use core_config::heartbeat::HeartbeatState;
+use core_config::heartbeat::{HeartbeatState, VerdictState};
 use metric_alerts::model::RuleFile;
 use metric_alerts::service::{serve, Heartbeat, Live, PassReport, ServeEnd, ServiceSettings};
 use metric_alerts::signals::Reloaders;
@@ -59,6 +59,7 @@ fn no_heartbeat() -> Heartbeat {
     Heartbeat {
         path: None,
         state: HeartbeatState::default(),
+        verdict: VerdictState::default(),
     }
 }
 
