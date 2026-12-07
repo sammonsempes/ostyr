@@ -21,7 +21,7 @@ use waf::apply::{check_settings, load_trusted_settings_file, open_apply_audited_
 use waf::limits::STATUS_NOT_FOUND;
 use waf::model::{Applied, CommandStatus, RecheckOutcome, SignalFeed};
 use waf::recheck::{classify, reason_of, recheck_once, recheck_step, run_rechecks, tick_source, wait_for_tick};
-use waf::serve::{open_sink, serve_with_recheck, service_context};
+use waf::serve::{open_sink, path_identity, serve_with_recheck, service_context};
 use waf::types::{AuditProbeFn, RunnerFn, StatusFn};
 
 
@@ -541,7 +541,13 @@ fn stop_source() -> io::Result<SignalFeed> {
 #[test]
 fn the_service_ends_its_recheck_thread_with_the_stop_and_serves_normally() -> Result<(), Box<dyn Error>> {
     let fixture = fixture()?;
-    serve_with_recheck(&fixture.settings_file, (&fixture.program, fake), &stop_source, (present, blocked))?;
+    serve_with_recheck(
+        &fixture.settings_file,
+        (&fixture.program, fake),
+        &stop_source,
+        (present, blocked),
+        path_identity,
+    )?;
     assert_eq!(calls(&fixture)?, CALLS_PER_DELIVERY);
     assert!(redeliveries(&fixture)?.is_empty());
     Ok(())
@@ -601,7 +607,15 @@ fn the_service_runs_one_recheck_per_tick_and_ends_the_thread_with_the_stop() -> 
         })
     };
     let served = scope(|scope| {
-        let service = scope.spawn(|| serve_with_recheck(&fixture.settings_file, (&fixture.program, fake), &source, (missing, one_tick)));
+        let service = scope.spawn(|| {
+            serve_with_recheck(
+                &fixture.settings_file,
+                (&fixture.program, fake),
+                &source,
+                (missing, one_tick),
+                path_identity,
+            )
+        });
         let waited = wait_until("the recheck record before the stop", &|| {
             redeliveries(&fixture).is_ok_and(|records| records.len() == 1)
         });
@@ -716,7 +730,13 @@ fn observed(stop: &Receiver<()>, _interval: Duration) -> bool {
 #[test]
 fn the_recheck_thread_ends_when_the_service_stops() -> Result<(), Box<dyn Error>> {
     let fixture = fixture()?;
-    serve_with_recheck(&fixture.settings_file, (&fixture.program, fake), &stop_source, (present, observed))?;
+    serve_with_recheck(
+        &fixture.settings_file,
+        (&fixture.program, fake),
+        &stop_source,
+        (present, observed),
+        path_identity,
+    )?;
     wait_until("the recheck thread ending", &|| ENDED.get().is_some())?;
     Ok(())
 }
@@ -790,7 +810,15 @@ fn the_service_recheck_refuses_a_delivery_when_the_audit_sink_is_hard_linked_int
         })
     };
     let served = scope(|scope| {
-        let service = scope.spawn(|| serve_with_recheck(&fixture.settings_file, (&fixture.program, fake), &source, (missing, link_then_tick)));
+        let service = scope.spawn(|| {
+            serve_with_recheck(
+                &fixture.settings_file,
+                (&fixture.program, fake),
+                &source,
+                (missing, link_then_tick),
+                path_identity,
+            )
+        });
         let waited = wait_until("the refused recheck record", &|| {
             redeliveries(&fixture).is_ok_and(|records| records.len() == 1)
         });

@@ -52,3 +52,13 @@ pub type StatusFn = fn(&crate::admin::AdminDirectory, &str, Duration) -> io::Res
 
 /// Waits one recheck interval; true when it elapsed, false when the stop channel fired or closed.
 pub type TickWaitFn = fn(&std::sync::mpsc::Receiver<()>, Duration) -> bool;
+
+
+/// Device and inode of an open directory; injected so a test can give two paths one identity or make the read fail.
+#[cfg(target_os = "linux")]
+pub type DirectoryIdentityFn = fn(&OwnedFd) -> io::Result<(u64, u64)>;
+
+
+/// Device and inode of the directory a path text names, read through the trusted opens; the flag is true for the audit file's parent.
+#[cfg(target_os = "linux")]
+pub type PathIdentityFn = fn(&Path, bool) -> io::Result<(u64, u64)>;
