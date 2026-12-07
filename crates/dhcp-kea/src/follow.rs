@@ -362,7 +362,7 @@ fn read_new(opened: Opened, state: &mut FollowState, limits: &Limits, counts: &m
 }
 
 
-fn compacted_path(path: &Path) -> PathBuf {
+pub fn compacted_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(COMPACTED_SUFFIX);
     PathBuf::from(name)
