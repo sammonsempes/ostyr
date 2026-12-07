@@ -6,7 +6,7 @@ use core_config::types::{BoxError, ConfigState, SharedAuditFn};
 use siem_ingest::error::SettingsError;
 use siem_ingest::nats_settings::{check_name, check_nats_url, check_optional_path};
 use siem_ingest::settings::{check_order, check_range};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 
 /// A user and its password file go together, and neither combines with a credentials file.
@@ -74,10 +74,35 @@ pub fn settings_state(settings: &GatewaySettings) -> ConfigState {
 }
 
 
-pub fn validate_subscriber() -> Subscriber<GatewaySettings> {
+/// The three NATS files are never the heartbeat file: a touch would bump the mtime of a secret.
+pub fn check_heartbeat_clash(settings: &GatewaySettings, heartbeat: Option<&Path>) -> Result<(), SettingsError> {
+    [
+        ("nats_ca_file", settings.nats_ca_file.as_deref()),
+        ("nats_credentials_file", settings.nats_credentials_file.as_deref()),
+        ("nats_password_file", settings.nats_password_file.as_deref()),
+    ]
+    .into_iter()
+    .try_for_each(|(field, file)| {
+        if heartbeat.is_some() && file == heartbeat {
+            Err(SettingsError::Invalid {
+                field,
+                reason: "must differ from heartbeat_file",
+            })
+        } else {
+            Ok(())
+        }
+    })
+}
+
+
+pub fn validate_subscriber(heartbeat: Option<PathBuf>) -> Subscriber<GatewaySettings> {
     Subscriber {
         section: SECTION.to_owned(),
-        validate: Box::new(|settings| validate_settings(settings).map_err(BoxError::from)),
+        validate: Box::new(move |settings| {
+            validate_settings(settings)
+                .and_then(|()| check_heartbeat_clash(settings, heartbeat.as_deref()))
+                .map_err(BoxError::from)
+        }),
         apply: Box::new(|_| ()),
     }
 }
@@ -85,10 +110,21 @@ pub fn validate_subscriber() -> Subscriber<GatewaySettings> {
 
 /// Fails when the file is unreadable or its first settings are invalid; a later invalid file is refused by `reload` and the old settings stay.
 pub fn open_settings(path: PathBuf, audit: Box<SharedAuditFn>, context: ReloadContext) -> Result<ReloadEngine<GatewaySettings>, GatewayError> {
+    open_settings_guarding(path, audit, context, None)
+}
+
+
+/// `open_settings` whose reloads also refuse a NATS file equal to the heartbeat file.
+pub fn open_settings_guarding(
+    path: PathBuf,
+    audit: Box<SharedAuditFn>,
+    context: ReloadContext,
+    heartbeat: Option<PathBuf>,
+) -> Result<ReloadEngine<GatewaySettings>, GatewayError> {
     let engine = open_engine(
         Box::new(move || load_file(&path)),
         settings_state,
-        vec![validate_subscriber()],
+        vec![validate_subscriber(heartbeat)],
         audit,
         context,
     )?;

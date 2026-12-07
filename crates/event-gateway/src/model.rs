@@ -1,5 +1,6 @@
 use async_nats::jetstream::Context;
 use async_nats::Client;
+use core_config::heartbeat::HeartbeatState;
 use core_config::reload::ReloadEngine;
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -117,6 +118,8 @@ pub struct Gateway {
     pub link: Mutex<Link>,
     pub in_flight: Arc<AtomicUsize>,
     pub refusals: Arc<Refusals>,
+    pub window_attempted: AtomicU64,
+    pub window_confirmed: AtomicU64,
 }
 
 
@@ -190,4 +193,31 @@ impl Drop for Slot {
 pub struct GatewayFile {
     pub settings_file: PathBuf,
     pub audit_file: PathBuf,
+    #[serde(default)]
+    pub heartbeat_file: Option<PathBuf>,
+}
+
+
+/// What the heartbeat tick carries between two ticks: the last NATS check, the last window verdict and the touch state.
+pub struct TickState {
+    pub gateway: Arc<Gateway>,
+    pub path: PathBuf,
+    pub check_result: Arc<AtomicBool>,
+    pub check_running: Arc<AtomicBool>,
+    pub reached: bool,
+    pub healthy: bool,
+    pub beat: HeartbeatState,
+}
+
+
+/// Held by the one NATS check in flight; `Drop` lets the next tick start another.
+pub struct CheckGuard {
+    pub running: Arc<AtomicBool>,
+}
+
+
+impl Drop for CheckGuard {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+    }
 }

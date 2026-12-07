@@ -3,7 +3,7 @@ use crate::app::{alerting_audit, debounce, keep_signals, reload_context, shared_
 use crate::commands::command_source;
 use crate::error::AppError;
 use crate::limits::system_now;
-use crate::model::{Counters, RelayListener, ServerState, ServerTlsPaths, PROXY_HEADER_SECONDS};
+use crate::model::{Counters, RelayListener, ServerState, ServerTick, ServerTlsPaths, PROXY_HEADER_SECONDS};
 use crate::presence::watch_silence;
 use crate::revocation::open_revocation_engine;
 use crate::server::serve_with_relay;
@@ -99,7 +99,19 @@ pub async fn run_server(
     events: EventSink,
     ready: Option<ReadySender>,
 ) -> Result<(), AppError> {
-    run_server_with_clock(file, (listener, relay), shutdown, events, Box::new(system_now), ready).await
+    run_server_with_clock(file, (listener, relay), shutdown, events, Box::new(system_now), (ready, None)).await
+}
+
+
+/// `run_server` with a callback the accept loop runs every `tick.period`, inside the loop (a stalled loop stops it).
+pub async fn run_server_ticking(
+    file: ServerFile,
+    listeners: (TcpListener, Option<TcpListener>),
+    shutdown: ShutdownSignal,
+    events: EventSink,
+    (ready, tick): (Option<ReadySender>, ServerTick),
+) -> Result<(), AppError> {
+    run_server_with_clock(file, listeners, shutdown, events, Box::new(system_now), (ready, Some(tick))).await
 }
 
 
@@ -138,7 +150,7 @@ pub async fn run_server_with_clock(
     shutdown: ShutdownSignal,
     events: EventSink,
     now: Box<NowFn>,
-    ready: Option<ReadySender>,
+    (ready, tick): (Option<ReadySender>, Option<ServerTick>),
 ) -> Result<(), AppError> {
     let log = Arc::new(open_file_log(&file.audit_file).map_err(|source| AppError::AuditFile {
         path: file.audit_file.clone(),
@@ -192,7 +204,7 @@ pub async fn run_server_with_clock(
         channel_router(Arc::clone(&state)),
         state,
         revocations,
-        Box::pin(stop),
+        (Box::pin(stop), tick),
     )
     .await;
     Ok(silence.await?)

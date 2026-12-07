@@ -208,11 +208,14 @@ async fn start_rig(change: impl FnOnce(&mut ChannelSettings), header_limit: Dura
         channel_router(Arc::clone(&state)),
         Arc::clone(&state),
         revocation.watcher,
-        Box::pin(async move {
-            if let Err(error) = receiver.await {
-                tracing::warn!(%error, "shutdown sender dropped");
-            }
-        }),
+        (
+            Box::pin(async move {
+                if let Err(error) = receiver.await {
+                    tracing::warn!(%error, "shutdown sender dropped");
+                }
+            }),
+            None,
+        ),
     ));
     Ok(Rig {
         direct,

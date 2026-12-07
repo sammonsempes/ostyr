@@ -1,6 +1,7 @@
 //! The `ostyr-event-gateway` service: the agent channel with the JetStream sink until SIGINT or SIGTERM; logs on stderr.
 
 
+use crate::heartbeat::prepare_heartbeat;
 use crate::run::{load_gateway_file, run_gateway};
 use agent_channel::server_app::{bind_relay, bind_server, load_server_file};
 use agent_channel::types::ShutdownSignal;
@@ -61,6 +62,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error + Send + Sync
     tracing::subscriber::set_global_default(build_subscriber(stderr, directives.as_deref())?)?;
     let server = load_server_file(Path::new(server_path))?;
     let gateway = load_gateway_file(Path::new(gateway_path))?;
+    prepare_heartbeat(Path::new(server_path), Path::new(gateway_path), &server, &gateway)?;
     let listener = bind_server(&server).await?;
     let relay = bind_relay(&server).await?;
     let address = listener.local_addr()?;
