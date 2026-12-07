@@ -5,6 +5,7 @@ pub mod bounds;
 pub mod decision;
 pub mod dns;
 pub mod error;
+pub mod heartbeat;
 pub mod http;
 pub mod inventory;
 pub mod load;
