@@ -53,7 +53,9 @@ fn directory() -> Result<tempfile::TempDir, Box<dyn Error>> {
 
 fn settings(dir: &Path, with_audit: bool) -> Result<String, Box<dyn Error>> {
     let audit = if with_audit {
-        format!("audit_file: {}/audit.log\n", dir.display())
+        fs::create_dir(dir.join("audit"))?;
+        fs::set_permissions(dir.join("audit"), fs::Permissions::from_mode(OPEN_DIRECTORY))?;
+        format!("audit_file: {}/audit/audit.log\n", dir.display())
     } else {
         String::new()
     };
@@ -95,7 +97,7 @@ fn a_settings_file_without_an_audit_path_exits_one() -> Result<(), Box<dyn Error
     let (code, text) = run_binary(&[&settings(dir.path(), false)?])?;
     assert_eq!(code, Some(1));
     assert!(text.contains("names no audit_file"));
-    assert!(!dir.path().join("audit.log").exists());
+    assert!(!dir.path().join("audit").join("audit.log").exists());
     Ok(())
 }
 
@@ -106,6 +108,6 @@ fn a_refused_start_exits_one_and_is_audited() -> Result<(), Box<dyn Error>> {
     let (code, text) = run_binary(&[&settings(dir.path(), true)?])?;
     assert_eq!(code, Some(1));
     assert!(text.contains("ostyr-waf: "));
-    assert!(fs::read_to_string(dir.path().join("audit.log"))?.contains("denied"));
+    assert!(fs::read_to_string(dir.path().join("audit").join("audit.log"))?.contains("denied"));
     Ok(())
 }

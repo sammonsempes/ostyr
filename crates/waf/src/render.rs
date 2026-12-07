@@ -1,23 +1,25 @@
 use crate::caddy::{
-    Active, Admin, AdminConfig, Apps, Authorities, AutomaticHttps, Automation, CaddyConfig, CaddyRoute, ConnectionPolicy, CrowdsecApp, GuardHandler,
-    Handle, Handler, Headers, HealthChecks, Http, IssuerConfig, LocalAuthority, Matcher, Passive, PkiApp, Policy, RequestHeaders, Server,
-    StaticResponse, TlsApp, Transport, TransportTls, Upstream,
+    Active, Admin, AdminConfig, Apps, Authorities, AutomaticHttps, Automation, CaddyConfig, CaddyRoute, Certificates, ConnectionPolicy, CrowdsecApp,
+    GuardHandler, Handle, Handler, Headers, HealthChecks, Http, IssuerConfig, LoadPem, LocalAuthority, Matcher, Passive, PkiApp, Policy,
+    RequestHeaders, Server, StaticResponse, TlsApp, Transport, TransportTls, Upstream,
 };
 use crate::error::WafError;
 use crate::limits::{
     ACME_MODULE, API_KEY_PLACEHOLDER, APPSEC_HANDLER, APPSEC_MAX_BODY_BYTES, APPSEC_TIMEOUT, APPSEC_URL, CROWDSEC_HANDLER, FILE_LABEL,
-    FORWARDED_CLIENT, FORWARDED_FOR_LEGACY, FORWARDED_HEADER, FORWARDED_HEALTH, HSTS_HEADER, INTERNAL_MODULE, LAPI_URL, LOOP_DETECTED,
-    MAX_FILE_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND, PASSIVE_FAIL_SECONDS, PASSIVE_MAX_FAILS, PORT_SERVER_PREFIX,
-    PROTOCOL_MIN, PROXIED_HEADER, PROXIED_VALUE, SERVER_NAME, SERVER_PROTOCOLS, STATIC_RESPONSE, TRANSPORT_PROTOCOL,
+    FORWARDED_CLIENT, FORWARDED_FOR_LEGACY, FORWARDED_HEADER, FORWARDED_HEALTH, FRONT_KEY_PLACEHOLDER, HSTS_HEADER, INTERNAL_MODULE, LAPI_URL,
+    LOOP_DETECTED, MAX_FILE_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND, PASSIVE_FAIL_SECONDS, PASSIVE_MAX_FAILS,
+    PORT_SERVER_PREFIX, PROTOCOL_MIN, PROXIED_HEADER, PROXIED_VALUE, SERVER_NAME, SERVER_PROTOCOLS, STATIC_RESPONSE, TRANSPORT_PROTOCOL,
 };
 use crate::model::{Budget, Issuer, RawFile, Refusal, Rendered, Route, RouteCount, Tls};
 use crate::order::{cap_listen_ports, cap_rendered, place, route_keys};
-use crate::tls::check_tls;
-use crate::validate::{check_listener_loop, check_secure_port, convert_route, effective_port, path_patterns};
+use crate::tls::{check_covered, check_tls_in, system_now};
+use crate::types::NowFn;
+use crate::validate::{check_listener_loop, check_secure_port, convert_route_in, effective_port, path_patterns};
 use core_config::parse::{parse_document, read_text_capped};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::path::Path;
 use tracing::warn;
 
 
@@ -140,38 +142,52 @@ pub fn not_found_route() -> CaddyRoute {
 }
 
 
-/// The ACME or internal issuer of the single automation policy.
-pub fn issuer_config(issuer: &Issuer) -> IssuerConfig {
+/// The ACME or internal issuer of the single automation policy; the file issuer has none and gives its certificate PEM instead.
+pub fn issuer_config(issuer: &Issuer) -> Result<IssuerConfig, &str> {
     match issuer {
-        Issuer::Acme { directory, email, ca_root } => IssuerConfig {
+        Issuer::Acme { directory, email, ca_root } => Ok(IssuerConfig {
             module: ACME_MODULE,
             ca: Some(directory.clone()),
             email: Some(email.clone()),
             trusted_roots_pem_files: ca_root.iter().map(|root| root.name.clone()).collect(),
-        },
-        Issuer::Internal => IssuerConfig {
+        }),
+        Issuer::Internal => Ok(IssuerConfig {
             module: INTERNAL_MODULE,
             ca: None,
             email: None,
             trusted_roots_pem_files: Vec::new(),
-        },
+        }),
+        Issuer::File { certificate, .. } => Err(certificate),
     }
 }
 
 
-/// The `tls` app: one policy whose subjects are exactly the hosts of the accepted routes, so no other name can trigger issuance.
+/// The `tls` app: one policy whose subjects are exactly the hosts of the accepted routes, so no other name can trigger issuance; the file issuer has no policy at all.
 pub fn tls_app(tls: &Tls, routes: &[Route]) -> TlsApp {
     let subjects: BTreeSet<String> = routes.iter().flat_map(|route| route.hosts.iter().cloned()).collect();
-    let policies = if subjects.is_empty() {
-        Vec::new()
-    } else {
-        vec![Policy {
-            subjects: subjects.into_iter().collect(),
-            issuers: vec![issuer_config(&tls.issuer)],
-        }]
-    };
-    TlsApp {
-        automation: Automation { policies },
+    match issuer_config(&tls.issuer) {
+        Ok(issuer) => TlsApp {
+            automation: Some(Automation {
+                policies: if subjects.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![Policy {
+                        subjects: subjects.into_iter().collect(),
+                        issuers: vec![issuer],
+                    }]
+                },
+            }),
+            certificates: None,
+        },
+        Err(certificate) => TlsApp {
+            automation: None,
+            certificates: Some(Certificates {
+                load_pem: vec![LoadPem {
+                    certificate: certificate.to_owned(),
+                    key: FRONT_KEY_PLACEHOLDER,
+                }],
+            }),
+        },
     }
 }
 
@@ -190,6 +206,7 @@ pub fn no_trust_install() -> PkiApp {
 pub fn server_for(port: Option<u16>, routes: &[&Route], tls: Option<&Tls>, crowdsec: bool) -> Server {
     let hsts = tls.and_then(|value| value.hsts.as_deref());
     let secured = tls.is_some();
+    let loaded = tls.is_some_and(|value| matches!(value.issuer, Issuer::File { .. }));
     let mut entries: Vec<(&Route, &str)> = routes
         .iter()
         .flat_map(|route| route_keys(route).into_iter().map(move |key| (*route, key)))
@@ -203,6 +220,7 @@ pub fn server_for(port: Option<u16>, routes: &[&Route], tls: Option<&Tls>, crowd
         protocols: SERVER_PROTOCOLS.to_vec(),
         automatic_https: AutomaticHttps {
             disable: (!secured).then_some(true),
+            disable_certificates: loaded.then_some(true),
             disable_redirects: secured.then_some(false),
         },
         tls_connection_policies: if secured {
@@ -233,7 +251,9 @@ pub fn config_from_groups(groups: &BTreeMap<Option<u16>, Vec<&Route>>, routes: &
             crowdsec: crowdsec.then(crowdsec_app),
             http: Http { servers },
             tls: tls.map(|value| tls_app(value, routes)),
-            pki: tls.map(|_| no_trust_install()),
+            pki: tls
+                .filter(|value| !matches!(value.issuer, Issuer::File { .. }))
+                .map(|_| no_trust_install()),
         },
     }
 }
@@ -269,18 +289,37 @@ pub fn render_text(text: &str) -> Result<Rendered, WafError> {
 
 /// `render_text` with an explicit budget on the rendered upstreams and bytes.
 pub fn render_text_capped(text: &str, budget: &Budget) -> Result<Rendered, WafError> {
+    render_text_at(text, budget, system_now)
+}
+
+
+/// `render_text_capped` with the clock the front certificate's dates are judged against.
+pub fn render_text_at(text: &str, budget: &Budget, now: NowFn) -> Result<Rendered, WafError> {
+    render_text_in(text, budget, now, None)
+}
+
+
+/// `render_text_at` that demands every file the render reads directly in `directory` when given.
+pub fn render_text_in(text: &str, budget: &Budget, now: NowFn, directory: Option<&Path>) -> Result<Rendered, WafError> {
     let counted: RouteCount = parse_document(text, FILE_LABEL)?;
     let count = counted.routes.len();
     if count > MAX_ROUTES {
         Err(WafError::TooManyRoutes { count, max: MAX_ROUTES })
     } else {
         let file: RawFile = parse_document(text, FILE_LABEL)?;
-        let tls = file.tls.map(check_tls).transpose()?;
+        let (tls, front_key) = match file.tls.map(|raw| check_tls_in(raw, now, directory)).transpose()? {
+            Some((checked_tls, key)) => (Some(checked_tls), key),
+            None => (None, None),
+        };
         let secured = tls.is_some();
         let checked: Vec<Result<Route, &'static str>> = file
             .routes
             .into_iter()
-            .map(|value| convert_route(value).and_then(|route| check_secure_port(route, secured)))
+            .map(|value| {
+                convert_route_in(value, directory)
+                    .and_then(|route| check_secure_port(route, secured))
+                    .and_then(|route| check_covered(route, tls.as_ref().map(|front| &front.issuer)))
+            })
             .collect();
         let listeners: BTreeSet<u16> = checked
             .iter()
@@ -321,11 +360,12 @@ pub fn render_text_capped(text: &str, budget: &Budget) -> Result<Rendered, WafEr
         });
         let ca_root = tls.as_ref().and_then(|value| match &value.issuer {
             Issuer::Acme { ca_root, .. } => ca_root.clone(),
-            Issuer::Internal => None,
+            Issuer::Internal | Issuer::File { .. } => None,
         });
         Ok(Rendered {
             config: caddy_config(routes, tls.as_ref(), crowdsec),
             ca_root,
+            front_key,
             refused,
         })
     }

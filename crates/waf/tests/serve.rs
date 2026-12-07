@@ -94,7 +94,7 @@ fn fixture_with(settings_for: &dyn Fn(&Path) -> String) -> Result<Fixture, Box<d
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let routes = dir.path().join("routes.yaml");
     fs::write(&routes, ONE_ROUTE)?;
-    ["out", "admin"].iter().try_for_each(|name| -> io::Result<()> {
+    ["out", "admin", "audit"].iter().try_for_each(|name| -> io::Result<()> {
         fs::create_dir(dir.path().join(name))?;
         fs::set_permissions(dir.path().join(name), fs::Permissions::from_mode(OPEN_DIRECTORY))
     })?;
@@ -114,7 +114,7 @@ fn fixture_with(settings_for: &dyn Fn(&Path) -> String) -> Result<Fixture, Box<d
 
 
 fn fixture() -> Result<Fixture, Box<dyn Error>> {
-    fixture_with(&|dir| settings_text(dir, &format!("{}/audit.log", dir.display())))
+    fixture_with(&|dir| settings_text(dir, &format!("{}/audit/audit.log", dir.display())))
 }
 
 
@@ -253,7 +253,8 @@ fn wait_until(what: &str, condition: &dyn Fn() -> bool) -> io::Result<()> {
 
 
 fn audit_lines(fixture: &Fixture) -> Vec<String> {
-    fs::read_to_string(fixture.dir.path().join("audit.log")).map_or_else(|_| Vec::new(), |text| text.lines().map(str::to_owned).collect())
+    fs::read_to_string(fixture.dir.path().join("audit").join("audit.log"))
+        .map_or_else(|_| Vec::new(), |text| text.lines().map(str::to_owned).collect())
 }
 
 
@@ -290,6 +291,35 @@ fn the_service_applies_follows_edits_refuses_a_bad_one_and_audits_under_all() ->
 }
 
 
+const BACKEND_CA: &str = "tests/fixtures/ca.pem";
+
+
+#[test]
+fn a_change_to_a_file_beside_the_routes_file_reloads_without_a_signal() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let ca = fixture.dir.path().join("backend-ca.pem");
+    let original = fs::read_to_string(BACKEND_CA)?;
+    fs::write(&ca, &original)?;
+    fs::write(
+        &fixture.routes,
+        format!(
+            "routes:\n  - hosts: [a.example.test]\n    backends: [\"127.0.0.1:9001\"]\n    upstream_tls: {{ca_file: {}, server_name: backend.internal}}\n",
+            ca.display()
+        ),
+    )?;
+    let published = fixture.dir.path().join("out/caddy.json");
+    let (sender, receiver) = channel();
+    let source = feed(receiver, None);
+    serve_driven(&fixture, fake, &source, &sender, &|| {
+        wait_until("the first audit entry", &|| applied_count(&fixture) >= 1)?;
+        let first = fs::read_to_string(&published)?;
+        replace_until(&ca, &format!("{original}{original}"), &|| applied_count(&fixture) >= TWO_CALLS)?;
+        check(fs::read_to_string(&published)? != first, "the rotated CA is published")?;
+        send(&sender, SIGTERM)
+    })
+}
+
+
 #[test]
 fn a_settings_file_without_an_audit_path_is_refused_before_anything_runs() -> Result<(), Box<dyn Error>> {
     let fixture = fixture_with(&|dir| {
@@ -309,7 +339,7 @@ fn a_settings_file_without_an_audit_path_is_refused_before_anything_runs() -> Re
 
 #[test]
 fn an_unusable_audit_file_stops_the_start() -> Result<(), Box<dyn Error>> {
-    let fixture = fixture_with(&|dir| settings_text(dir, &format!("{}/out", dir.display())))?;
+    let fixture = fixture_with(&|dir| settings_text(dir, &format!("{}/audit/missing/audit.log", dir.display())))?;
     let failure = serve_with_program(&fixture.settings_file, &fixture.program, fake, &queue(&[]))
         .err()
         .ok_or("started")?;
@@ -357,7 +387,7 @@ fn a_refused_first_configuration_is_audited_and_stops() -> Result<(), Box<dyn Er
 #[test]
 fn the_audit_path_of_the_running_settings_must_be_the_opened_one() -> Result<(), Box<dyn Error>> {
     let fixture = fixture()?;
-    let audit = format!("{}/audit.log", fixture.dir.path().display());
+    let audit = format!("{}/audit/audit.log", fixture.dir.path().display());
     let settings = ApplySettings {
         routes_file: format!("{}/routes.yaml", fixture.dir.path().display()),
         out_dir: format!("{}/out", fixture.dir.path().display()),
@@ -578,7 +608,11 @@ fn the_audit_file_is_never_the_settings_routes_or_published_file() -> Result<(),
         ));
         Ok(())
     })?;
-    check_audit_distinct(&fixture.settings_file, &settings, &format!("{dir}/audit.log"))?;
+    check_audit_distinct(&fixture.settings_file, &settings, &format!("{dir}/audit/audit.log"))?;
+    assert!(matches!(
+        check_audit_distinct(&fixture.settings_file, &settings, &format!("{dir}/audit.log")),
+        Err(ServeError::AuditInRoutesDirectory)
+    ));
     assert!(!same_file("/nonexistent-a", "/nonexistent-b"));
     Ok(())
 }
@@ -700,7 +734,9 @@ fn refused_after_start(fixture: &Fixture, damage: &(dyn Fn(&Path) -> io::Result<
 #[test]
 fn a_hard_link_made_after_the_start_refuses_the_next_delivery_and_keeps_the_old_configuration() -> Result<(), Box<dyn Error>> {
     let fixture = fixture()?;
-    refused_after_start(&fixture, &|dir| fs::hard_link(dir.join("audit.log"), dir.join("out/second-name")))
+    refused_after_start(&fixture, &|dir| {
+        fs::hard_link(dir.join("audit").join("audit.log"), dir.join("out/second-name"))
+    })
 }
 
 
@@ -709,7 +745,7 @@ fn an_audit_file_made_the_published_file_after_the_start_refuses_the_next_delive
     let fixture = fixture()?;
     refused_after_start(&fixture, &|dir| {
         fs::remove_file(dir.join("out/caddy.json"))?;
-        fs::hard_link(dir.join("audit.log"), dir.join("out/caddy.json"))
+        fs::hard_link(dir.join("audit").join("audit.log"), dir.join("out/caddy.json"))
     })
 }
 
@@ -845,7 +881,7 @@ fn a_hangup_never_waits_for_room_and_a_stop_raises_the_flag_before_it_waits() ->
 #[test]
 fn a_hangup_after_a_raised_stop_starts_no_delivery_and_without_it_starts_one() -> Result<(), Box<dyn Error>> {
     let fixture = fixture()?;
-    let (sink, probe) = open_sink(&format!("{}/audit.log", fixture.dir.path().display()))?;
+    let (sink, probe) = open_sink(&format!("{}/audit/audit.log", fixture.dir.path().display()))?;
     let engine = open_apply_audited_guarded(
         &fixture.settings_file,
         (&fixture.program, fake),

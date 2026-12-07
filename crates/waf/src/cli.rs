@@ -17,7 +17,11 @@ pub fn refusal_line(refusal: &Refusal) -> String {
 
 /// Points every issuer that trusts a private root at `path`, the file written from the checked bytes.
 pub fn place_ca_root(config: &mut CaddyConfig, path: Option<&str>) {
-    let policies = config.apps.tls.iter_mut().flat_map(|app| app.automation.policies.iter_mut());
+    let policies = config
+        .apps
+        .tls
+        .iter_mut()
+        .flat_map(|app| app.automation.iter_mut().flat_map(|automation| automation.policies.iter_mut()));
     policies
         .flat_map(|policy| policy.issuers.iter_mut())
         .filter(|issuer| !issuer.trusted_roots_pem_files.is_empty())

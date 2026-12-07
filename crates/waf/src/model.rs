@@ -1,8 +1,10 @@
 use crate::caddy::CaddyConfig;
 use crate::types::StopAction;
+use secrecy::SecretString;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::os::raw::c_int;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -41,6 +43,7 @@ pub struct RawCrowdsec {
 pub enum RawIssuer {
     Acme,
     Internal,
+    File,
 }
 
 
@@ -51,6 +54,8 @@ pub struct RawTls {
     pub directory: Option<String>,
     pub email: Option<String>,
     pub ca_root_file: Option<String>,
+    pub certificate_file: Option<String>,
+    pub key_file: Option<String>,
     pub hsts_max_age_seconds: Option<u64>,
     #[serde(default)]
     pub hsts_include_subdomains: bool,
@@ -74,6 +79,10 @@ pub enum Issuer {
         ca_root: Option<CaRoot>,
     },
     Internal,
+    File {
+        certificate: String,
+        names: BTreeSet<String>,
+    },
 }
 
 
@@ -157,6 +166,7 @@ pub struct Refusal {
 pub struct Rendered {
     pub config: CaddyConfig,
     pub ca_root: Option<CaRoot>,
+    pub front_key: Option<SecretString>,
     pub refused: Vec<Refusal>,
 }
 
@@ -221,6 +231,7 @@ pub struct Applied {
     pub program: PathBuf,
     pub json: String,
     pub ca_root: Option<CaRoot>,
+    pub front_key: Option<SecretString>,
     pub refused: Vec<Refusal>,
 }
 

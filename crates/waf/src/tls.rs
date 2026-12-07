@@ -1,14 +1,20 @@
 #[cfg(unix)]
 use crate::apply::read_trusted_text;
 use crate::error::WafError;
+#[cfg(unix)]
+use crate::front::{check_front, read_certificate_text, read_key_text, BAD_CERTIFICATE_PATH, BAD_KEY_PATH};
 use crate::limits::{
-    CA_ROOT_LABEL, CA_ROOT_PREFIX, CA_ROOT_SUFFIX, DEFAULT_HSTS_SECONDS, HTTPS_PREFIX, MAX_CA_ROOT_BYTES, MAX_DIRECTORY_BYTES, MAX_EMAIL_BYTES,
-    MAX_HSTS_SECONDS, MAX_LOCAL_BYTES, MAX_PORT_DIGITS, PEM_BEGIN, PEM_CERTIFICATE_BEGIN, PEM_CERTIFICATE_END, PEM_DASHES, PEM_LINE_CHARS,
+    CA_FILE_OUTSIDE, CA_ROOT_LABEL, CA_ROOT_PREFIX, CA_ROOT_SUFFIX, DEFAULT_HSTS_SECONDS, HTTPS_PREFIX, MAX_CA_ROOT_BYTES, MAX_DIRECTORY_BYTES,
+    MAX_EMAIL_BYTES, MAX_HSTS_SECONDS, MAX_LOCAL_BYTES, MAX_PORT_DIGITS, PEM_BEGIN, PEM_CERTIFICATE_BEGIN, PEM_CERTIFICATE_END, PEM_DASHES,
+    PEM_LINE_CHARS,
 };
 #[cfg(unix)]
+use crate::limits::{CERTIFICATE_OUTSIDE, KEY_OUTSIDE};
+#[cfg(unix)]
 use crate::limits::{UNTRUSTED_CA_ROOT_DIR, UNTRUSTED_CA_ROOT_FILE};
-use crate::model::{CaRoot, Issuer, RawIssuer, RawTls, RawUpstreamTls, Tls, UpstreamTls};
-use crate::validate::{check_host, check_raw_path};
+use crate::model::{CaRoot, Issuer, RawIssuer, RawTls, RawUpstreamTls, Route, Tls, UpstreamTls};
+use crate::types::NowFn;
+use crate::validate::{check_host, check_raw_path, in_directory};
 #[cfg(not(unix))]
 use core_config::error::ConfigError;
 #[cfg(not(unix))]
@@ -16,11 +22,13 @@ use core_config::parse::read_text_capped;
 use data_encoding::{BASE64, HEXLOWER};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::CertificateDer;
+use secrecy::SecretString;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 #[cfg(not(unix))]
 use std::fs::File;
-#[cfg(unix)]
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 use x509_parser::parse_x509_certificate;
 
 
@@ -158,9 +166,10 @@ pub fn check_pem(text: &str) -> Result<String, &'static str> {
 }
 
 
-/// The backend TLS of a route: the CA file read through the judged path, certificates only, and a DNS server name; any failure is one fixed text.
-pub fn check_upstream_tls(raw: RawUpstreamTls) -> Result<UpstreamTls, &'static str> {
+/// The backend TLS of a route: the CA file (directly in `directory` when given), certificates only, and a DNS server name; one fixed text on failure.
+pub fn check_upstream_tls_in(raw: RawUpstreamTls, directory: Option<&Path>) -> Result<UpstreamTls, &'static str> {
     let path = check_raw_path(&raw.ca_file).map_err(|_| BAD_UPSTREAM_TLS)?;
+    in_directory(path, directory).then_some(()).ok_or(CA_FILE_OUTSIDE)?;
     let text = read_root_text(path).map_err(|_| BAD_UPSTREAM_TLS)?;
     let certificates = check_der(&text).map_err(|_| BAD_UPSTREAM_TLS)?;
     let server_name = check_host(&raw.server_name).map_err(|_| BAD_UPSTREAM_TLS)?;
@@ -232,13 +241,97 @@ fn acme_issuer(raw: RawTls) -> Result<Issuer, WafError> {
 }
 
 
-/// Validates the `tls:` section; any failure refuses the whole file.
+pub const FILE_FIELDS: &str = "the file issuer takes only certificate_file and key_file";
+
+
+pub const FILE_FIELDS_MISSING: &str = "the file issuer needs a certificate_file and a key_file";
+
+
+pub const NOT_FILE_ISSUER: &str = "certificate_file and key_file belong to the file issuer";
+
+
+pub const FILE_NOT_SUPPORTED: &str = "the file issuer is not supported on this platform";
+
+
+pub const HOST_NOT_COVERED: &str = "host not covered by the certificate";
+
+
+/// The front pair of the file issuer: the key read on one judged handle, the chain checked against it and the clock.
+#[cfg(unix)]
+pub fn file_issuer(raw: RawTls, now: NowFn, directory: Option<&Path>) -> Result<(Issuer, SecretString), WafError> {
+    let none_else = raw.directory.is_none() && raw.email.is_none() && raw.ca_root_file.is_none();
+    let (certificate_file, key_file) = raw.certificate_file.zip(raw.key_file).ok_or(WafError::BadTls(FILE_FIELDS_MISSING))?;
+    none_else.then_some(()).ok_or(WafError::BadTls(FILE_FIELDS))?;
+    let certificate_path = check_raw_path(&certificate_file).map_err(|_| WafError::BadTls(BAD_CERTIFICATE_PATH))?;
+    let key_path = check_raw_path(&key_file).map_err(|_| WafError::BadTls(BAD_KEY_PATH))?;
+    in_directory(certificate_path, directory)
+        .then_some(())
+        .ok_or(WafError::BadTls(CERTIFICATE_OUTSIDE))?;
+    in_directory(key_path, directory).then_some(()).ok_or(WafError::BadTls(KEY_OUTSIDE))?;
+    let text = read_certificate_text(certificate_path)?;
+    let key = read_key_text(key_path).map_err(|refused| WafError::BadTls(refused.0))?;
+    check_front(&text, &key, now).map(|issuer| (issuer, key)).map_err(WafError::BadTls)
+}
+
+
+/// The file issuer needs the Unix file checks.
+#[cfg(not(unix))]
+pub fn file_issuer(_raw: RawTls, _now: NowFn, _directory: Option<&Path>) -> Result<(Issuer, SecretString), WafError> {
+    Err(WafError::BadTls(FILE_NOT_SUPPORTED))
+}
+
+
+/// The host is a DNS name of the certificate, or one label below a one-label wildcard name.
+pub fn host_covered(names: &BTreeSet<String>, host: &str) -> bool {
+    names.contains(host) || host.split_once('.').is_some_and(|(_, parent)| names.contains(&format!("*.{parent}")))
+}
+
+
+/// A route is served only under hosts the front certificate names; other issuers cover every host.
+pub fn check_covered(route: Route, issuer: Option<&Issuer>) -> Result<Route, &'static str> {
+    let names = issuer.and_then(|value| match value {
+        Issuer::File { names, .. } => Some(names),
+        _ => None,
+    });
+    if names.is_none_or(|set| route.hosts.iter().all(|host| host_covered(set, host))) {
+        Ok(route)
+    } else {
+        Err(HOST_NOT_COVERED)
+    }
+}
+
+
+/// Validates the `tls:` section with the real clock; the key of a file issuer is dropped.
 pub fn check_tls(raw: RawTls) -> Result<Tls, WafError> {
+    check_tls_at(raw, system_now).map(|(tls, _)| tls)
+}
+
+
+/// The current Unix time; a clock before 1970 reads 0, so every certificate is not yet valid.
+pub fn system_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+}
+
+
+/// Validates the `tls:` section against `now`; any failure refuses the whole file. The key of a file issuer comes back apart from the `Tls`.
+pub fn check_tls_at(raw: RawTls, now: NowFn) -> Result<(Tls, Option<SecretString>), WafError> {
+    check_tls_in(raw, now, None)
+}
+
+
+/// `check_tls_at` with the certificate and key files demanded directly in `directory` when given.
+pub fn check_tls_in(raw: RawTls, now: NowFn, directory: Option<&Path>) -> Result<(Tls, Option<SecretString>), WafError> {
     let hsts = check_hsts(raw.hsts_max_age_seconds, raw.hsts_include_subdomains).map_err(WafError::BadTls)?;
-    let issuer = match raw.issuer {
-        RawIssuer::Internal if raw.directory.is_none() && raw.email.is_none() && raw.ca_root_file.is_none() => Ok(Issuer::Internal),
+    (raw.issuer == RawIssuer::File || (raw.certificate_file.is_none() && raw.key_file.is_none()))
+        .then_some(())
+        .ok_or(WafError::BadTls(NOT_FILE_ISSUER))?;
+    let (issuer, key) = match raw.issuer {
+        RawIssuer::Internal if raw.directory.is_none() && raw.email.is_none() && raw.ca_root_file.is_none() => Ok((Issuer::Internal, None)),
         RawIssuer::Internal => Err(WafError::BadTls(INTERNAL_FIELDS)),
-        RawIssuer::Acme => acme_issuer(raw),
+        RawIssuer::Acme => acme_issuer(raw).map(|issuer| (issuer, None)),
+        RawIssuer::File => file_issuer(raw, now, directory).map(|(issuer, key)| (issuer, Some(key))),
     }?;
-    Ok(Tls { issuer, hsts })
+    Ok((Tls { issuer, hsts }, key))
 }
