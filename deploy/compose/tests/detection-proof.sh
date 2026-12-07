@@ -69,7 +69,7 @@ violations() {
 printf 'publish %s\n' "$(nats_as admin nats_admin_password pub events.default "$(event_json t981a-1 "/tmp/$PAYLOAD_MARKER" lab-host default)" | tr '\n' ' ')"
 printf 'alert_rows %s\n' "$(wait_for_alerts default)"
 printf 'alert_line %s\n' "$(sql "select rule_id || ' ' || severity || ' ' || host_name from alerts where tenant = 'default' and rule_id like '$RULE_PATTERN' limit 1")"
-printf 'outbox_rows %s\n' "$(sql "select count(*) from alert_outbox o join alerts a on a.tenant = o.tenant and a.id = o.id where a.tenant = 'default' and a.rule_id like '$RULE_PATTERN'")"
+printf 'outbox_rows %s\n' "$(sql "select (select count(*) from alert_outbox o join alerts a on a.tenant = o.tenant and a.id = o.id where a.tenant = 'default' and a.rule_id like '$RULE_PATTERN') + (select count(*) from oncall_alert_details d join alerts a on a.tenant = d.tenant and a.id::text = d.source_alert where a.tenant = 'default' and a.rule_id like '$RULE_PATTERN')")"
 
 docker compose restart detection >/dev/null 2>&1
 sleep "$RESTART_PAUSE_SECONDS"

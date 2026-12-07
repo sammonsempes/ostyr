@@ -147,6 +147,14 @@
       "file": "secrets/grc_pg_password",
       "name": "ostyr_grc_pg_password"
     },
+    "hunt_clickhouse_password": {
+      "file": "secrets/hunt_clickhouse_password",
+      "name": "ostyr_hunt_clickhouse_password"
+    },
+    "hunt_pg_password": {
+      "file": "secrets/hunt_pg_password",
+      "name": "ostyr_hunt_pg_password"
+    },
     "metricalerts_clickhouse_password": {
       "file": "secrets/metricalerts_clickhouse_password",
       "name": "ostyr_metricalerts_clickhouse_password"
@@ -190,6 +198,10 @@
     "nats_siem_password": {
       "file": "secrets/nats_siem_password",
       "name": "ostyr_nats_siem_password"
+    },
+    "oncall_pg_password": {
+      "file": "secrets/oncall_pg_password",
+      "name": "ostyr_oncall_pg_password"
     },
     "pg_ca": {
       "file": "secrets/ca.crt",
@@ -700,6 +712,73 @@
         }
       ]
     },
+    "hunt": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/usr/local/bin/ostyr-hunt",
+        "/etc/ostyr/hunt.yaml"
+      ],
+      "depends_on": {
+        "chschema": {
+          "condition": "service_completed_successfully",
+          "required": true
+        },
+        "clickhouse": {
+          "condition": "service_healthy",
+          "required": true
+        },
+        "postgres": {
+          "condition": "service_healthy",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "image": "ostyr-platform:local",
+      "networks": {
+        "default": null
+      },
+      "pull_policy": "never",
+      "read_only": true,
+      "restart": "unless-stopped",
+      "secrets": [
+        {
+          "source": "pg_ca",
+          "target": "/run/secrets/pg_ca"
+        },
+        {
+          "source": "hunt_pg_password",
+          "target": "/run/secrets/hunt_pg_password"
+        },
+        {
+          "source": "hunt_clickhouse_password",
+          "target": "/run/secrets/hunt_clickhouse_password"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "stop_grace_period": "1m35s",
+      "user": "65521:65521",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config",
+          "target": "/etc/ostyr",
+          "type": "bind"
+        },
+        {
+          "source": "huntstate",
+          "target": "/var/lib/ostyr-hunt",
+          "type": "volume",
+          "volume": {}
+        }
+      ]
+    },
     "metricalerts": {
       "cap_drop": [
         "ALL"
@@ -915,6 +994,61 @@
           "source": "config/nats-init.sh",
           "target": "/etc/ostyr-nats/init.sh",
           "type": "bind"
+        }
+      ]
+    },
+    "oncall": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/usr/local/bin/ostyr-oncall",
+        "/etc/ostyr/oncall.yaml"
+      ],
+      "depends_on": {
+        "postgres": {
+          "condition": "service_healthy",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "image": "ostyr-platform:local",
+      "networks": {
+        "default": null
+      },
+      "pull_policy": "never",
+      "read_only": true,
+      "restart": "unless-stopped",
+      "secrets": [
+        {
+          "source": "pg_ca",
+          "target": "/run/secrets/pg_ca"
+        },
+        {
+          "source": "oncall_pg_password",
+          "target": "/run/secrets/oncall_pg_password"
+        }
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "stop_grace_period": "40s",
+      "user": "65520:65520",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config",
+          "target": "/etc/ostyr",
+          "type": "bind"
+        },
+        {
+          "source": "oncallstate",
+          "target": "/var/lib/ostyr-oncall",
+          "type": "volume",
+          "volume": {}
         }
       ]
     },
@@ -1872,11 +2006,17 @@
     "grcstate": {
       "name": "ostyr_grcstate"
     },
+    "huntstate": {
+      "name": "ostyr_huntstate"
+    },
     "metricsstate": {
       "name": "ostyr_metricsstate"
     },
     "natsdata": {
       "name": "ostyr_natsdata"
+    },
+    "oncallstate": {
+      "name": "ostyr_oncallstate"
     },
     "passkeystate": {
       "name": "ostyr_passkeystate"

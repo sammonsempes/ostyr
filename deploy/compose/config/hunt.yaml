@@ -1,0 +1,7 @@
+pg_settings: /etc/ostyr/hunt-pg.yaml
+clickhouse_settings: /etc/ostyr/hunt-ch.yaml
+packs_dir: /etc/ostyr/hunt-packs
+audit_file: /var/lib/ostyr-hunt/audit.log
+tenants: [default]
+tick_seconds: 60
+grace_seconds: 300

@@ -487,6 +487,35 @@ for service in grc attackpaths; do
     expect "$service publishes no port" test -z "$(published_ports "$service")"
     expect "$service is running after the stop and start" test "$(inspect_service "$service" '{{.State.Running}}')" = true
 done
+hunt_container="$(service_container hunt)"
+oncall_container="$(service_container oncall)"
+hunt_proofs="$(remote "cd compose && sudo bash tests/hunt-oncall-proof.sh secrets/ca.crt $hunt_container $oncall_container $NATS_BOX_IMAGE")"
+printf '%s\n' "$hunt_proofs"
+expect "hunt logged a tick with no store failure" grep -qx 'hunt_tick_logged 1' <<<"$hunt_proofs"
+expect "no hunt tick line reports a store failure" grep -qx 'hunt_tick_failed_lines 0' <<<"$hunt_proofs"
+expect "the seeded rows are visible to reader for both tenants, to events for the platform tenant only" test "$(grep -c -x -e 'rows_default_as_reader 7' -e 'rows_other_as_reader 7' -e 'rows_default_as_events 7' -e 'rows_other_as_events 0' <<<"$hunt_proofs")" = 4
+expect "hunt_pack_runs holds the two shipped packs for the platform tenant, before and after the reset" test "$(grep -c -x -e 'hunt_pack_runs_first 2' -e 'hunt_pack_runs 2' <<<"$hunt_proofs")" = 2
+expect "the hunt stored an alert hunt.rare-parent-child and no finding of another tenant" test "$(grep -c -x -e 'hunt_alert_rows [1-9][0-9]*' -e 'hunt_other_tenant_findings 0' <<<"$hunt_proofs")" = 2
+expect "GET /hunts/findings answers 200 as lab-analyst and lists rare-parent-child" test "$(grep -c -x -e 'findings_status 200' -e 'findings_rare_parent_child [1-9][0-9]*' <<<"$hunt_proofs")" = 2
+expect "oncall round line shows the lease held and an opened alert" grep -qx 'oncall_opened_logged 1' <<<"$hunt_proofs"
+expect "GET /oncall/alerts is 200 as lab-analyst, lists the on-call alert whose fingerprint is the hunt alert id, and 403 as lab-reader" test "$(grep -c -x -e 'oncall_status 200' -e 'oncall_recorded_hunt_alert [1-9][0-9]*' -e 'oncall_lists_hunt_alert [1-9][0-9]*' -e 'oncall_reader_status 403' <<<"$hunt_proofs")" = 4
+expect "each of hunt and oncall restarted at most three times" test "$(grep -c -x -e 'hunt_restarts [0-3]' -e 'oncall_restarts [0-3]' <<<"$hunt_proofs")" = 2
+expect "hunt mounts exactly its settings directory, state volume, the CA and its two password copies" grep -qx 'hunt_mounts /etc/ostyr /run/secrets/hunt_clickhouse_password /run/secrets/hunt_pg_password /run/secrets/pg_ca /var/lib/ostyr-hunt' <<<"$hunt_proofs"
+expect "oncall mounts exactly its settings directory, state volume, the CA and its password copy" grep -qx 'oncall_mounts /etc/ostyr /run/secrets/oncall_pg_password /run/secrets/pg_ca /var/lib/ostyr-oncall' <<<"$hunt_proofs"
+expect "SIGTERM stops hunt and oncall with exit code 0, never killed, hunt within 95 seconds and oncall within 10" test "$(grep -c -x -e 'hunt_exit_code 0' -e 'oncall_exit_code 0' -e 'hunt_stopped_by_signal 1' -e 'oncall_stopped_by_signal 1' -e 'hunt_stop_seconds [0-9]' -e 'hunt_stop_seconds [1-8][0-9]' -e 'hunt_stop_seconds 9[0-5]' -e 'oncall_stop_seconds [0-9]' -e 'oncall_stop_seconds 10' <<<"$hunt_proofs")" = 6
+expect "the stop grace periods are the shipped 95 and 40 seconds" test "$(grep -c -x -e 'hunt_stop_timeout 95' -e 'oncall_stop_timeout 40' <<<"$hunt_proofs")" = 2
+expect "a restarted oncall holds the lease again within the wait" grep -qx 'oncall_leased_true_after_restart 1' <<<"$hunt_proofs"
+expect "hunt and oncall run as their own uids 65521 and 65520" test "$(inspect_service hunt '{{.Config.User}}') $(inspect_service oncall '{{.Config.User}}')" = "65521:65521 65520:65520"
+expect "the hunt and oncall copies are 400 for their uid and equal their sources" remote "cd compose && sudo stat -c '%n %a %u:%g' secrets/hunt_pg_password secrets/hunt_clickhouse_password secrets/oncall_pg_password | xargs \
+    | grep -qx 'secrets/hunt_pg_password 400 65521:65521 secrets/hunt_clickhouse_password 400 65521:65521 secrets/oncall_pg_password 400 65520:65520' && sudo cmp secrets/hunt_pg_password secrets/pg_service_password \
+    && sudo cmp secrets/hunt_clickhouse_password secrets/clickhouse_events_password && sudo cmp secrets/oncall_pg_password secrets/pg_service_password"
+for service in hunt oncall; do
+    expect "the $service root filesystem is read-only" test "$(inspect_service "$service" '{{.HostConfig.ReadonlyRootfs}}')" = true
+    expect "the $service service drops every capability" test "$(inspect_service "$service" '{{.HostConfig.CapDrop}}')" = "[ALL]"
+    expect "the $service service has no-new-privileges" test "$(inspect_service "$service" '{{.HostConfig.SecurityOpt}}')" = "[no-new-privileges:true]"
+    expect "$service publishes no port" test -z "$(published_ports "$service")"
+    expect "$service is running after the stop and start" test "$(inspect_service "$service" '{{.State.Running}}')" = true
+done
 events_before_attacks="$(nats_box admin nats_admin_password stream info events --json | sed -n 's/.*"messages": *\([0-9]*\).*/\1/p' | head -n 1)"
 dead_before_attacks="$(nats_box admin nats_admin_password stream info dead --json | sed -n 's/.*"messages": *\([0-9]*\).*/\1/p' | head -n 1)"
 expect "siem_ingest cannot publish an event" test "$(nats_box siem_ingest nats_siem_password pub events.default x 2>&1 | grep -c -i 'permissions violation')" -ge 1
