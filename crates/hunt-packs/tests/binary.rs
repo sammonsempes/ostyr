@@ -1054,3 +1054,67 @@ fn a_stale_heartbeat_that_cannot_be_removed_and_a_path_aimed_at_the_audit_stop_t
     assert_eq!(fs::metadata(aimed.path().join("audit.log"))?.len(), 0);
     Ok(())
 }
+
+
+fn refused_get() -> Reply {
+    Reply::Error("42501")
+}
+
+
+fn no_stored_end() -> Reply {
+    Reply::Typed {
+        parameters: vec![TEXT_OID, TEXT_OID],
+        columns: vec![INT8_OID],
+        rows: Vec::new(),
+    }
+}
+
+
+async fn heartbeat_after_one_round(answer_get: fn() -> Reply) -> Result<bool, Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let watched = beat.clone();
+    let inner = accepting();
+    let (mut fake, ca_pem) = fake_with(Arc::new(move |sql| {
+        if sql.contains(GET_SQL) {
+            if let Err(error) = fs::remove_file(&watched) {
+                tracing::warn!(%error, "the heartbeat file could not be removed");
+            }
+            answer_get()
+        } else {
+            inner(sql)
+        }
+    }))
+    .await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    with_heartbeat(&settings_file, &beat)?;
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let waiter: InterruptWait = Box::pin(async move { stop_rx.await.map_err(io::Error::other) });
+    let reload = early_reload()?;
+    let watching = async {
+        let seen = wait_for_round(&mut fake).await;
+        stop_tx.send(()).is_ok().then_some(seen)
+    };
+    let (served, stopped_at) = tokio::join!(start(&settings_file, u64::MAX, waiter, reload), watching);
+    stopped_at.ok_or("the stop was not sent")??;
+    let report = served.map_err(|error| error.to_string())?;
+    assert_eq!(report.rounds, 1);
+    Ok(fs::symlink_metadata(&beat).is_ok())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_whose_every_statement_was_refused_leaves_the_heartbeat_untouched() -> TestResult {
+    assert!(!heartbeat_after_one_round(refused_get).await?, "an unreached round touched the heartbeat");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_whose_statements_were_answered_touches_the_heartbeat_at_its_end() -> TestResult {
+    assert!(
+        heartbeat_after_one_round(no_stored_end).await?,
+        "a reached round did not touch the heartbeat"
+    );
+    Ok(())
+}
