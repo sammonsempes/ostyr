@@ -4,6 +4,7 @@ use crate::borg::{private_handle, BorgError, BORG_PROGRAM};
 use crate::check::{rotated_turns, run_round_with, RoundContext, RoundControl, RoundOutcome};
 use crate::declarations::load_declarations;
 use crate::error::{BackupError, RestoreStoreError};
+use crate::heartbeat::validate_heartbeat;
 use crate::model::{CoverageStatus, Declarations, FindingKind, Limits, SkipReason};
 use crate::restic::RESTIC_PROGRAM;
 use crate::restore::{restore_plan, restore_test, RestoreOutcome, RestoreResult, RestoreTarget};
@@ -117,6 +118,8 @@ pub struct ServiceSettings {
     pub audit_file: PathBuf,
     pub interval_seconds: u64,
     pub restore_interval_seconds: u64,
+    #[serde(default)]
+    pub heartbeat_file: Option<PathBuf>,
 }
 
 
@@ -233,6 +236,7 @@ pub fn validate_settings(settings: &ServiceSettings) -> Result<(), ConfigError> 
 pub fn load_settings(file: &Path) -> Result<ServiceSettings, ConfigError> {
     let settings: ServiceSettings = load_file(file)?;
     validate_settings(&settings)?;
+    validate_heartbeat(&settings, file, None)?;
     Ok(settings)
 }
 
@@ -258,6 +262,7 @@ pub fn settings_state(settings: &ServiceSettings) -> ConfigState {
         ("audit_file", settings.audit_file.display().to_string()),
         ("interval_seconds", settings.interval_seconds.to_string()),
         ("restore_interval_seconds", settings.restore_interval_seconds.to_string()),
+        ("heartbeat_file", format!("{:?}", settings.heartbeat_file)),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))
