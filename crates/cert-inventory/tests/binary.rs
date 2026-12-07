@@ -10,13 +10,13 @@ use cert_inventory::error::{InventoryStoreError, RoundError};
 use cert_inventory::model::{CertRecord, FoundCert, KeyType, ScanOutcome, SkipCounts, StoreCounts};
 use cert_inventory::serve::{
     block_on_with_grace, boxed_reload_audit, by_path, encoded, failure_class, gap_text, gaps_of, is_host, listen_for_signals, load_settings,
-    one_round, open_cert_settings_from, pause, pg_digest, progress_of, report, serve_then_quiesce, settings_state, start, start_only_changed,
-    start_only_field, sum_counts, wait_beating, Heartbeat, ReloadThread, RoundGaps, RoundReport, MAX_DEADLINE_SECONDS, MAX_HOST_BYTES,
-    MAX_INTERVAL_SECONDS, MIN_INTERVAL_SECONDS, UNKNOWN_CLASS,
+    one_round, one_round_recorded, open_cert_settings_from, pause, pg_digest, progress_of, report, serve_then_quiesce, settings_state, start,
+    start_only_changed, start_only_field, sum_counts, wait_beating, Heartbeat, ReloadThread, RoundGaps, RoundReport, MAX_DEADLINE_SECONDS,
+    MAX_HOST_BYTES, MAX_INTERVAL_SECONDS, MIN_INTERVAL_SECONDS, UNKNOWN_CLASS,
 };
 use cert_inventory::types::{InterruptFn, InterruptWait, StopWatchFn, WaitFn};
 use core_audit::log::open_file_log;
-use core_config::heartbeat::HeartbeatState;
+use core_config::heartbeat::{round_start, round_verdict, HeartbeatState, StoreName, Verdict, VerdictState};
 use core_config::reload::{reload, ReloadOutcome};
 use core_pg::error::PgError;
 use core_pg::scope::tenant_scope;
@@ -1792,6 +1792,7 @@ fn beating(path: &Path) -> Heartbeat {
     Heartbeat {
         path: Some(path.to_path_buf()),
         state: HeartbeatState::default(),
+        verdict: VerdictState::default(),
     }
 }
 
@@ -1993,6 +1994,7 @@ async fn an_interrupt_ends_the_wait_without_a_touch_and_an_interrupt_error_is_re
     let mut unused = Heartbeat {
         path: None,
         state: HeartbeatState::default(),
+        verdict: VerdictState::default(),
     };
     let mut quiet = never()?;
     assert!(!wait_beating(instant, SOME_HOURS, &mut quiet, &mut unused).await?);
@@ -2052,5 +2054,159 @@ async fn a_reload_changing_the_heartbeat_file_is_refused_and_audited() -> TestRe
     );
     assert!(fs::read_to_string(&audit_file)?.contains("denied"));
     drop(fake);
+    Ok(())
+}
+
+
+const LIST_MARKER: &str = "ORDER BY cert_inventory.not_after";
+
+
+const CAPPED_STEPS: usize = 5;
+
+
+static CAPPED_WAITS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(0));
+
+
+fn counted_wait(_duration: Duration) -> Pin<Box<dyn Future<Output = ()>>> {
+    CAPPED_WAITS.add_permits(1);
+    Box::pin(ready(()))
+}
+
+
+fn aging_on(marker: &'static str, beat: PathBuf, failures: usize, failing_reply: fn() -> Reply, ok_reply: fn() -> Reply) -> Handler {
+    let seen = Arc::new(AtomicUsize::new(0));
+    Arc::new(move |sql| {
+        if sql.contains(marker) {
+            let attempt = seen.fetch_add(1, Ordering::SeqCst);
+            let reply = if attempt < failures { failing_reply } else { ok_reply };
+            age(&beat).map_or(Reply::Drop, |()| reply())
+        } else {
+            Reply::Done
+        }
+    })
+}
+
+
+fn one_row() -> Reply {
+    Reply::Rows(vec![["1", "0", "0"].map(str::to_owned).to_vec()])
+}
+
+
+async fn serve_aged(
+    marker: &'static str,
+    failures: usize,
+    ok_reply: fn() -> Reply,
+    rounds: u64,
+    wait: WaitFn,
+    empty_roots: bool,
+) -> Result<(bool, String), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    let (fake, ca_pem) = fake_with(aging_on(marker, beat.clone(), failures, refused, ok_reply)).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    with_heartbeat(dir.path(), &beat)?;
+    if empty_roots {
+        fs::write(
+            &settings_file,
+            settings_text(
+                dir.path(),
+                &[
+                    ("heartbeat_file", beat.display().to_string()),
+                    ("roots", format!("[{}]", dir.path().join("absent").display())),
+                ],
+            ),
+        )?;
+    }
+    let (ended, log) = captured_async(start(&settings_file, rounds, never, wait)).await?;
+    ended?;
+    drop(fake);
+    Ok((fresh(&beat), log))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_whose_statements_all_fail_pauses_the_heartbeat_and_caps_the_wait() -> TestResult {
+    let (touched, log) = serve_aged(STORE_MARKER, usize::MAX, one_row, ONE_ROUND, counted_wait, false).await?;
+    assert!(!touched, "{log}");
+    assert_eq!(log.matches("store unreached, heartbeat paused").count(), 1, "{log}");
+    assert!(log.contains("pg"), "{log}");
+    assert_eq!(CAPPED_WAITS.available_permits(), CAPPED_STEPS, "{log}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_heartbeat_resumes_after_one_reached_round() -> TestResult {
+    let (touched, log) = serve_aged(STORE_MARKER, 1, one_row, TWO_ROUNDS, instant, false).await?;
+    assert!(touched, "{log}");
+    assert_eq!(log.matches("store unreached, heartbeat paused").count(), 1, "{log}");
+    assert_eq!(log.matches("stores reached, heartbeat resumed").count(), 1, "{log}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_that_finds_nothing_reads_postgres_and_beats_when_it_answers() -> TestResult {
+    let (touched, log) = serve_aged(LIST_MARKER, 0, no_row, ONE_ROUND, instant, true).await?;
+    assert!(touched, "{log}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_that_finds_nothing_and_cannot_read_postgres_pauses_the_heartbeat() -> TestResult {
+    let (touched, log) = serve_aged(LIST_MARKER, usize::MAX, no_row, ONE_ROUND, instant, true).await?;
+    assert!(!touched, "{log}");
+    assert!(log.contains("the read of an empty round failed"), "{log}");
+    assert!(log.contains("store unreached, heartbeat paused"), "{log}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_connect_is_recorded_as_an_unreached_store() -> TestResult {
+    let dir = tempdir()?;
+    let settings_file = write_site(dir.path(), CLOSED_PORT, "")?;
+    let live = load_settings(&settings_file)?;
+    let pg = load_pg_settings(&dir.path().join("pg.yaml"))?;
+    let record = Mutex::new(round_start());
+    assert!(one_round_recorded(&pg, &tenant_scope("acme")?, &live, &record).await.is_err());
+    let finished = *record.lock().map_err(|_poisoned| "poisoned")?;
+    assert_eq!(round_verdict(&finished, Verdict::Reached), Verdict::Unreached { store: StoreName::Pg });
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_alert_statement_after_a_stored_batch_still_reaches_postgres() -> TestResult {
+    let dir = tempdir()?;
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let (fake, ca_pem) = fake_with(statements(&log, refused)).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    three_certificates(dir.path())?;
+    let live = load_settings(&settings_file)?;
+    let pg = load_pg_settings(&dir.path().join("pg.yaml"))?;
+    let record = Mutex::new(round_start());
+    let failure = one_round_recorded(&pg, &tenant_scope("acme")?, &live, &record).await;
+    assert!(matches!(failure, Err(RoundError::Alerts { .. })));
+    let finished = *record.lock().map_err(|_poisoned| "poisoned")?;
+    assert_eq!(round_verdict(&finished, Verdict::Unreached { store: StoreName::Pg }), Verdict::Reached);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wait_never_touches_while_the_verdict_is_unreached() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    age(&beat)?;
+    let mut interrupted = never()?;
+    let mut heartbeat = beating(&beat);
+    heartbeat.verdict = VerdictState {
+        verdict: Verdict::Unreached { store: StoreName::Pg },
+        changes: 1,
+    };
+    assert!(!wait_beating(instant, SOME_HOURS, &mut interrupted, &mut heartbeat).await?);
+    assert!(!fresh(&beat));
     Ok(())
 }

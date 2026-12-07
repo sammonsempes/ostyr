@@ -3,17 +3,21 @@
 
 use crate::alerting::{expiry_alerts, store_checked};
 use crate::error::{InventoryStoreError, RoundError};
-use crate::model::{CertRecord, ScanOutcome, Source, SourceKind, StoreCounts, StoreLimits};
+use crate::model::{CertFilter, CertRecord, ScanOutcome, Source, SourceKind, StoreCounts, StoreLimits};
 use crate::scan::{scan, ScanSettings, MAX_DEPTH_CEILING, MAX_ROOTS};
-use crate::store::{store_records, DEFAULT_LIMITS, MIGRATIONS, MIGRATION_NAMESPACE, SOURCE_EXTRA_BYTES};
+use crate::store::{list_certificates, store_records, DEFAULT_LIMITS, MIGRATIONS, MIGRATION_NAMESPACE, SOURCE_EXTRA_BYTES};
 use crate::types::{InterruptFn, InterruptWait, ReloadSignals, ServiceFuture, StopWatchFn, WaitFn};
 use alerts::error::StoreError;
 use alerts::pg::pg_executor;
 use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
+use alerts::types::RowFuture;
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
-use core_config::heartbeat::{beat, check_heartbeat_path, remove_stale, HeartbeatState, HEARTBEAT_PERIOD_SECONDS};
+use core_config::heartbeat::{
+    beat_if_reached, check_heartbeat_path, next_verdict, next_wait, record_result, remove_stale, round_start, round_verdict, HeartbeatState,
+    RoundRecord, StoreName, VerdictState, HEARTBEAT_PERIOD_SECONDS,
+};
 use core_config::load::load_file;
 use core_config::parse::read_file;
 use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
@@ -33,7 +37,7 @@ use std::future::Future;
 use std::io::{self, stderr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use time::OffsetDateTime;
 use tokio::task::spawn_blocking;
@@ -449,6 +453,7 @@ pub async fn serve(
             let mut heartbeat = Heartbeat {
                 path: first.heartbeat_file.clone(),
                 state: HeartbeatState::default(),
+                verdict: VerdictState::default(),
             };
             touch_heartbeat(&mut heartbeat);
             run_rounds(rounds, engine, pg, &scope, Hooks { wait, interrupt }, interrupted, &mut heartbeat).await
@@ -506,10 +511,11 @@ pub async fn round_until_interrupt(
     pg: &PgSettings,
     scope: &TenantScope,
     live: &CertSettings,
+    record: &Mutex<RoundRecord>,
     interrupt: InterruptFn,
     interrupted: &mut InterruptWait,
 ) -> Result<bool, Box<dyn Error>> {
-    let mut round = Box::pin(one_round(pg, scope, live));
+    let mut round = Box::pin(one_round_recorded(pg, scope, live, record));
     let ended = tokio::select! {
         biased;
         result = &mut round => RoundEnd::Finished(Box::new(result)),
@@ -542,18 +548,19 @@ pub struct Hooks {
 pub struct Heartbeat {
     pub path: Option<PathBuf>,
     pub state: HeartbeatState,
+    pub verdict: VerdictState,
 }
 
 
-/// One touch of the heartbeat file, if one is configured; a failure is logged on change and never stops the service.
+/// One touch of the heartbeat file, if one is configured and the last round reached PostgreSQL; a failure is logged on change and never stops the service.
 pub fn touch_heartbeat(heartbeat: &mut Heartbeat) {
     if let Some(path) = &heartbeat.path {
-        heartbeat.state = beat(path, SystemTime::now(), heartbeat.state);
+        heartbeat.state = beat_if_reached(path, SystemTime::now(), heartbeat.state, heartbeat.verdict.verdict);
     }
 }
 
 
-/// Waits the interval in steps of at most `HEARTBEAT_PERIOD`, touching after each step whatever the live interval; the answer is whether the interrupt ended it.
+/// Waits the interval in steps of at most `HEARTBEAT_PERIOD`, touching after each step while the verdict is `Reached`; the answer is whether the interrupt ended it.
 pub async fn wait_beating(wait: WaitFn, interval: Duration, interrupted: &mut InterruptWait, heartbeat: &mut Heartbeat) -> io::Result<bool> {
     let mut elapsed = Duration::ZERO;
     let mut stopped = false;
@@ -576,7 +583,7 @@ pub async fn wait_beating(wait: WaitFn, interval: Duration, interrupted: &mut In
 }
 
 
-/// A failed round is logged and the next one waits for the interval, so a broken database never makes a hot loop; each finished round touches the heartbeat.
+/// A failed round is logged and the next one waits for the interval, so a broken database never makes a hot loop; a round that reached PostgreSQL touches the heartbeat, one that did not pauses it and retries within `UNREACHED_RETRY_SECONDS`.
 pub async fn run_rounds(
     rounds: u64,
     engine: &ReloadEngine<CertSettings>,
@@ -590,12 +597,16 @@ pub async fn run_rounds(
     let mut done = 0;
     while !stopped && done < rounds.min(ROUNDS) {
         let live = current_config(engine);
-        stopped = round_until_interrupt(pg, scope, &live, hooks.interrupt, interrupted).await?;
+        let record = Mutex::new(round_start());
+        stopped = round_until_interrupt(pg, scope, &live, &record, hooks.interrupt, interrupted).await?;
         done += 1;
         if !stopped {
+            let finished = *record.lock().unwrap_or_else(PoisonError::into_inner);
+            heartbeat.verdict = next_verdict(heartbeat.verdict, round_verdict(&finished, heartbeat.verdict.verdict));
             touch_heartbeat(heartbeat);
             let next = current_config(engine);
-            stopped = wait_beating(hooks.wait, Duration::from_secs(next.interval_seconds), interrupted, heartbeat).await?;
+            let interval = next_wait(heartbeat.verdict.verdict, Duration::from_secs(next.interval_seconds));
+            stopped = wait_beating(hooks.wait, interval, interrupted, heartbeat).await?;
         }
     }
     Ok(())
@@ -761,8 +772,41 @@ pub fn sum_counts(left: StoreCounts, right: StoreCounts) -> StoreCounts {
 }
 
 
-/// One scan of the roots on the blocking pool, then one sighting per (certificate, path) stored for the tenant.
+/// Notes the result of one PostgreSQL statement in the round record.
+pub fn note_statement<Value, Failure>(record: &Mutex<RoundRecord>, result: &Result<Value, Failure>) {
+    record_result(&mut record.lock().unwrap_or_else(PoisonError::into_inner), StoreName::Pg, result);
+}
+
+
+/// The executor that notes every statement result in the round record, whatever the answer.
+pub fn recording_executor<'a>(
+    inner: impl Fn(TenantScope, &'static str, Vec<String>) -> RowFuture<'a> + 'a,
+    record: &'a Mutex<RoundRecord>,
+) -> impl Fn(TenantScope, &'static str, Vec<String>) -> RowFuture<'a> + 'a {
+    move |scope, sql, params| -> RowFuture<'a> {
+        let pending = inner(scope, sql, params);
+        Box::pin(async move {
+            let result = pending.await;
+            note_statement(record, &result);
+            result
+        })
+    }
+}
+
+
+/// One round with a throwaway record, for callers that do not read the verdict.
 pub async fn one_round(pg: &PgSettings, scope: &TenantScope, live: &CertSettings) -> Result<RoundReport, RoundError> {
+    one_round_recorded(pg, scope, live, &Mutex::new(round_start())).await
+}
+
+
+/// One scan of the roots on the blocking pool, then one sighting per (certificate, path) stored for the tenant; a refused connect and every statement are recorded.
+pub async fn one_round_recorded(
+    pg: &PgSettings,
+    scope: &TenantScope,
+    live: &CertSettings,
+    record: &Mutex<RoundRecord>,
+) -> Result<RoundReport, RoundError> {
     let scan_settings = ScanSettings {
         roots: live.roots.clone(),
         max_depth: live.max_depth,
@@ -771,15 +815,19 @@ pub async fn one_round(pg: &PgSettings, scope: &TenantScope, live: &CertSettings
     let max_files = scan_settings.max_files;
     let outcome = spawn_blocking(move || scan(&scan_settings)).await?;
     outcome.errors.iter().for_each(|text| warn!(text = text.as_str(), "scan error"));
-    let client = connect(pg).await?;
-    let exec = pg_executor(&client, Duration::from_secs(live.deadline_seconds));
+    let client = connect(pg).await.inspect_err(|_| note_statement::<(), ()>(record, &Err(())))?;
+    let exec = recording_executor(pg_executor(&client, Duration::from_secs(live.deadline_seconds)), record);
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let limits = StoreLimits {
         max_certs: live.max_certs,
         ..DEFAULT_LIMITS
     };
     let mut counts = StoreCounts::default();
-    for (path_index, (path, records)) in by_path(&outcome).iter().enumerate() {
+    let paths = by_path(&outcome);
+    if paths.is_empty() && list_certificates(&exec, scope, &CertFilter::default(), None, 1).await.is_err() {
+        warn!("the read of an empty round failed");
+    }
+    for (path_index, (path, records)) in paths.iter().enumerate() {
         let source = Source {
             kind: SourceKind::Scan,
             reference: format!("{}:{}", live.host, encoded(path)),
