@@ -1,6 +1,5 @@
 #![cfg(target_os = "linux")]
 
-use core_audit::error::AuditError;
 use core_audit::tenant::AUDIT_TENANT;
 use rustix::fs::{openat, Mode, OFlags, CWD};
 use signal_hook::consts::{SIGHUP, SIGTERM};
@@ -22,11 +21,11 @@ use waf::apply::{
     check_settings, check_start_only, is_stage_name, open_apply_audited_guarded, remove_names, render_applied, stale_stage_names,
     stale_stage_names_capped,
 };
-use waf::error::{OpenError, ServeError};
+use waf::error::ServeError;
 use waf::model::{ApplySettings, CommandStatus, SignalFeed};
 use waf::serve::{
-    check_audit_distinct, check_audit_path, error_line, exit_code, forward, open_sink, parse_args, reload_on_hangup, same_file, serve_with_program,
-    service_context, signal_batches,
+    check_audit_directory, check_audit_distinct, check_audit_path, error_line, exit_code, forward, open_sink, parse_args, path_identity,
+    reload_on_hangup, same_file, serve_with_program, serve_with_recheck, service_context, signal_batches,
 };
 use waf::types::RunnerFn;
 
@@ -71,6 +70,12 @@ const THIRD_ROUTE: &str = "routes:\n  - hosts: [third-host.example.test]\n    ba
 
 
 const DOT_ENTRIES: usize = 2;
+
+
+const EIO: i32 = 5;
+
+
+const OTHER_IDENTITY: (u64, u64) = (2, 2);
 
 
 struct Fixture {
@@ -343,7 +348,7 @@ fn an_unusable_audit_file_stops_the_start() -> Result<(), Box<dyn Error>> {
     let failure = serve_with_program(&fixture.settings_file, &fixture.program, fake, &queue(&[]))
         .err()
         .ok_or("started")?;
-    assert!(matches!(failure, ServeError::Open(_)));
+    assert!(matches!(failure, ServeError::AuditDirectoryUnreadable(_)), "{failure:?}");
     assert_eq!(call_count(&fixture), 0);
     Ok(())
 }
@@ -701,13 +706,7 @@ fn an_audit_file_reached_through_a_symlinked_directory_of_out_dir_is_refused() -
     let failure = serve_with_program(&fixture.settings_file, &fixture.program, fake, &queue(&[SIGTERM]))
         .err()
         .ok_or("started")?;
-    assert!(
-        matches!(
-            failure,
-            ServeError::Open(OpenError::NoSink(AuditError::Io(_)) | OpenError::NoSinkAndRefused { .. })
-        ),
-        "{failure:?}"
-    );
+    assert!(matches!(failure, ServeError::AuditDirectoryUnreadable(_)), "{failure:?}");
     assert_eq!(call_count(&fixture), 0);
     Ok(())
 }
@@ -914,5 +913,182 @@ fn a_directory_over_the_scan_bound_is_refused_and_one_at_the_bound_is_listed() -
     assert_eq!(stale_stage_names_capped(&handle, entries)?, vec![".apply-9.json".to_owned()]);
     assert!(stale_stage_names_capped(&handle, entries - 1).is_err());
     assert!(stale_stage_names_capped(&handle, 0).is_err());
+    Ok(())
+}
+
+
+fn same_directory(_path: &Path, _audit_parent: bool) -> io::Result<(u64, u64)> {
+    Ok((1, 1))
+}
+
+
+fn failing_directory(path: &Path, audit_parent: bool) -> io::Result<(u64, u64)> {
+    (!audit_parent && path.ends_with("routes.yaml"))
+        .then_some((1, 1))
+        .ok_or_else(|| io::Error::from_raw_os_error(EIO))
+}
+
+
+fn failing_routes_directory(_path: &Path, audit_parent: bool) -> io::Result<(u64, u64)> {
+    audit_parent.then_some((1, 1)).ok_or_else(|| io::Error::from_raw_os_error(EIO))
+}
+
+
+fn distinct_until_the_audit_file_exists(path: &Path, audit_parent: bool) -> io::Result<(u64, u64)> {
+    Ok(if audit_parent && !path.exists() { OTHER_IDENTITY } else { (1, 1) })
+}
+
+
+fn settings_for(fixture: &Fixture, audit: &str) -> ApplySettings {
+    let dir = fixture.dir.path().display();
+    ApplySettings {
+        routes_file: format!("{dir}/routes.yaml"),
+        out_dir: format!("{dir}/out"),
+        retired_caddy_program: false,
+        admin_socket: format!("{dir}/admin/sock"),
+        deadline_seconds: 1,
+        recheck_seconds: waf::limits::DEFAULT_RECHECK_SECONDS,
+        audit_file: Some(audit.to_owned()),
+    }
+}
+
+
+#[test]
+fn the_audit_directory_is_compared_with_the_routes_directory_by_identity() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let dir = fixture.dir.path().display().to_string();
+    let audit = format!("{dir}/audit/audit.log");
+    let settings = settings_for(&fixture, &audit);
+    check_audit_directory(&settings, &audit, path_identity)?;
+    assert!(matches!(
+        check_audit_directory(&settings, &audit, same_directory),
+        Err(ServeError::AuditInRoutesDirectory)
+    ));
+    assert!(matches!(
+        check_audit_directory(&settings, &format!("{dir}/not-yet.log"), path_identity),
+        Err(ServeError::AuditInRoutesDirectory)
+    ));
+    assert!(matches!(
+        check_audit_directory(&settings, &audit, failing_directory),
+        Err(ServeError::AuditDirectoryUnreadable(_))
+    ));
+    assert!(matches!(
+        check_audit_directory(&settings, &audit, failing_routes_directory),
+        Err(ServeError::AuditDirectoryUnreadable(_))
+    ));
+    let missing = format!("{dir}/absent/audit.log");
+    assert!(matches!(
+        check_audit_directory(&settings, &missing, path_identity),
+        Err(ServeError::AuditDirectoryUnreadable(_))
+    ));
+    let refused = check_audit_directory(&settings, &missing, path_identity).err().ok_or("accepted")?;
+    let causes: Vec<String> = std::iter::successors(refused.source(), |inner: &&(dyn Error + 'static)| (*inner).source())
+        .map(|inner| format!("{inner} {inner:?}"))
+        .collect();
+    let text = format!("{refused} {refused:?} {}", causes.join(" "));
+    assert!(!causes.is_empty());
+    assert!(!text.contains(&dir), "{text}");
+    assert!(!text.contains("absent"), "{text}");
+    Ok(())
+}
+
+
+#[test]
+fn the_audit_directory_refusal_keeps_the_errno_of_each_read() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let dir = fixture.dir.path().display().to_string();
+    let audit = format!("{dir}/audit/audit.log");
+    let settings = settings_for(&fixture, &audit);
+    let audit_read = check_audit_directory(&settings, &audit, failing_directory).err().ok_or("accepted")?;
+    assert!(
+        matches!(&audit_read, ServeError::AuditDirectoryUnreadable(cause) if cause.raw_os_error() == Some(EIO)),
+        "{audit_read:?}"
+    );
+    let routes_read = check_audit_directory(&settings, &audit, failing_routes_directory)
+        .err()
+        .ok_or("accepted")?;
+    assert!(
+        matches!(&routes_read, ServeError::AuditDirectoryUnreadable(cause) if cause.raw_os_error() == Some(EIO)),
+        "{routes_read:?}"
+    );
+    let missing = format!("{dir}/absent/audit.log");
+    let absent = check_audit_directory(&settings, &missing, path_identity).err().ok_or("accepted")?;
+    let kinds: Vec<io::ErrorKind> = std::iter::successors(absent.source(), |inner: &&(dyn Error + 'static)| (*inner).source())
+        .filter_map(|inner| inner.downcast_ref::<io::Error>().map(io::Error::kind))
+        .collect();
+    assert!(kinds.contains(&io::ErrorKind::NotFound), "{kinds:?}");
+    Ok(())
+}
+
+
+#[test]
+fn the_audit_directory_is_judged_by_the_audit_rules_not_the_work_directory_rules() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let dir = fixture.dir.path().display().to_string();
+    let plain = path_identity(Path::new(&format!("{dir}/audit/audit.log")), true)?;
+    let dotted = path_identity(Path::new(&format!("{dir}/audit/../audit/audit.log")), true)?;
+    assert_eq!(plain, dotted);
+    Ok(())
+}
+
+
+#[test]
+fn a_service_whose_directories_share_an_identity_is_refused_at_start_before_anything_runs() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let failure = serve_with_recheck(
+        &fixture.settings_file,
+        (&fixture.program, fake),
+        &queue(&[SIGTERM]),
+        (waf::admin::id_status, waf::recheck::wait_for_tick),
+        same_directory,
+    )
+    .err()
+    .ok_or("started")?;
+    assert!(matches!(failure, ServeError::AuditInRoutesDirectory), "{failure:?}");
+    assert_eq!(call_count(&fixture), 0);
+    Ok(())
+}
+
+
+#[test]
+fn the_identity_check_runs_again_on_the_engines_own_read() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let failure = serve_with_recheck(
+        &fixture.settings_file,
+        (&fixture.program, fake),
+        &queue(&[SIGTERM]),
+        (waf::admin::id_status, waf::recheck::wait_for_tick),
+        distinct_until_the_audit_file_exists,
+    )
+    .err()
+    .ok_or("started")?;
+    assert!(matches!(failure, ServeError::AuditInRoutesDirectory), "{failure:?}");
+    Ok(())
+}
+
+
+#[test]
+fn an_audit_path_that_is_a_directory_stops_the_start_at_the_sink() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture_with(&|dir| settings_text(dir, &format!("{}/audit/sub", dir.display())))?;
+    fs::create_dir(fixture.dir.path().join("audit/sub"))?;
+    let failure = serve_with_program(&fixture.settings_file, &fixture.program, fake, &queue(&[]))
+        .err()
+        .ok_or("started")?;
+    assert!(matches!(failure, ServeError::Open(_)), "{failure:?}");
+    assert_eq!(call_count(&fixture), 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_routes_directory_that_cannot_be_opened_is_unreadable_for_the_real_reader() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture()?;
+    let audit = format!("{}/audit/audit.log", fixture.dir.path().display());
+    let mut settings = settings_for(&fixture, &audit);
+    settings.routes_file = "/nonexistent-f052/routes.yaml".to_owned();
+    assert!(matches!(
+        check_audit_directory(&settings, &audit, path_identity),
+        Err(ServeError::AuditDirectoryUnreadable(_))
+    ));
     Ok(())
 }
