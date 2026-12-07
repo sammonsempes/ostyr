@@ -2,19 +2,21 @@
 
 use crate::alerting::{kev_alerts, store_kev_alerts};
 use crate::epss::{parse_epss, EpssLimits, EpssScores};
-use crate::error::{EpssError, FeedError, KevError, StoreError};
+use crate::error::{EpssError, FeedError, KevError, SourceSettingError, StoreError};
 use crate::feed::{default_limits, load_feed_reader};
 use crate::inventory::{list_inventory, read_inventory};
 use crate::kev::{parse_kev, KevCatalogue, KevLimits};
 use crate::limits::{
-    MAX_ALIASES_PER_FINDING, MAX_ECOSYSTEM_CHARS, MAX_FEED_ECOSYSTEMS, MAX_FINDINGS_PER_SCAN, MAX_OPEN_FINDINGS_PER_TENANT,
+    MAX_ALIASES_PER_FINDING, MAX_ECOSYSTEM_CHARS, MAX_FEED_ECOSYSTEMS, MAX_FINDINGS_PER_SCAN, MAX_LOGGED_NAME_CHARS, MAX_OPEN_FINDINGS_PER_TENANT,
     MAX_RESOLVED_FINDINGS_PER_ASSET, MAX_RESOLVED_FINDINGS_PER_TENANT,
 };
 use crate::matcher::match_inventory;
 use crate::model::{AssetFinding, Criticality, FeedSettings, Omitted, OsvRecord, Package, ScanCaps, ScanOutcome, ScoredFinding};
 use crate::scoring::{cap_aliases_counted, score_findings};
+use crate::source::{Scan, DEFAULT_MAX_AGE_SECONDS, MAX_MAX_AGE_SECONDS, MIN_MAX_AGE_SECONDS};
 use crate::store::{finding_doc, open_findings_of_asset, rebuild_counters, record_scan_capped};
-use crate::types::FindingKey;
+use crate::text::bounded_text;
+use crate::types::{FindingKey, GapCounts, InventoryRead};
 use alerts::types::Executor;
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
@@ -22,7 +24,7 @@ use core_config::load::load_file;
 use core_config::parse::open_regular;
 use core_config::reload::{open_engine, ReloadContext, ReloadEngine};
 use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
-use core_pg::scope::{tenant_scope, TenantScope};
+use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::io::BufReader;
@@ -54,7 +56,54 @@ pub const UNSCORED_CVSS: f64 = 0.0;
 pub const UNSCORED_EPSS: f64 = 0.0;
 
 
-/// Start-only: `tenant`, `pg_settings` and `audit_file`. Live: everything else.
+pub const DIR_PREFIX: &str = "dir:";
+
+
+pub const CLICKHOUSE_PREFIX: &str = "clickhouse:";
+
+
+pub const MICROS_PER_SECOND: u64 = 1_000_000;
+
+
+/// Where a round reads the inventories: a directory of `<asset>.json` files, or the tenant's package events in ClickHouse through a reader settings file.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "String")]
+pub enum InventorySource {
+    Dir(PathBuf),
+    ClickHouse(PathBuf),
+}
+
+
+impl TryFrom<String> for InventorySource {
+    type Error = SourceSettingError;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let dir = text.strip_prefix(DIR_PREFIX).map(|path| InventorySource::Dir(PathBuf::from(path)));
+        let clickhouse = text
+            .strip_prefix(CLICKHOUSE_PREFIX)
+            .map(|path| InventorySource::ClickHouse(PathBuf::from(path)));
+        match dir.or(clickhouse) {
+            Some(source) if source_path(&source).is_absolute() => Ok(source),
+            Some(_relative) => Err(SourceSettingError::Relative),
+            None => Err(SourceSettingError::Form),
+        }
+    }
+}
+
+
+pub fn source_path(source: &InventorySource) -> &Path {
+    match source {
+        InventorySource::Dir(path) | InventorySource::ClickHouse(path) => path,
+    }
+}
+
+
+pub fn default_max_age_seconds() -> i64 {
+    DEFAULT_MAX_AGE_SECONDS
+}
+
+
+/// Start-only: `tenant`, `pg_settings` and `audit_file`. Live: everything else. `inventory_source` absent reads `inventory_dir`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
@@ -62,6 +111,10 @@ pub struct ServiceSettings {
     pub pg_settings: PathBuf,
     pub audit_file: PathBuf,
     pub inventory_dir: PathBuf,
+    #[serde(default)]
+    pub inventory_source: Option<InventorySource>,
+    #[serde(default = "default_max_age_seconds")]
+    pub inventory_max_age_seconds: i64,
     pub osv_archive: PathBuf,
     pub kev_file: PathBuf,
     pub epss_file: PathBuf,
@@ -93,9 +146,35 @@ pub struct RoundReport {
     pub aliases_omitted: u64,
     pub kev_omitted: u64,
     pub skipped: bool,
-    pub left_out: usize,
+    pub left_out: u64,
     pub first_left_out: Option<String>,
     pub stopped: bool,
+    pub anonymous: u64,
+    pub gaps: GapCounts,
+}
+
+
+/// The stores one round writes to: the scan executor, the one with the rebuild deadline and the tenant.
+pub struct Store<'a, 'b, 'c> {
+    pub exec: Executor<'a, 'b>,
+    pub rebuild_exec: Executor<'a, 'b>,
+    pub scope: &'c TenantScope,
+}
+
+
+/// The three feeds in force for one round.
+pub struct Feeds<'a> {
+    pub records: &'a [OsvRecord],
+    pub kev: &'a KevCatalogue,
+    pub epss: &'a EpssScores,
+}
+
+
+/// What one round reads: the settings snapshot, the feeds and the ClickHouse reader.
+pub struct Inputs<'a> {
+    pub settings: &'a ServiceSettings,
+    pub loaded: &'a Loaded,
+    pub read_source: &'a InventoryRead<'a>,
 }
 
 
@@ -154,6 +233,18 @@ pub fn validate_ecosystems(ecosystems: &[String]) -> Result<(), ConfigError> {
 }
 
 
+pub fn validate_max_age(seconds: i64) -> Result<(), ConfigError> {
+    if (MIN_MAX_AGE_SECONDS..=MAX_MAX_AGE_SECONDS).contains(&seconds) {
+        Ok(())
+    } else {
+        Err(setting_error(
+            "inventory_max_age_seconds",
+            &format!("must be between {MIN_MAX_AGE_SECONDS} and {MAX_MAX_AGE_SECONDS}"),
+        ))
+    }
+}
+
+
 pub fn validate_settings(settings: &ServiceSettings) -> Result<(), ConfigError> {
     let paths = [
         ("pg_settings", &settings.pg_settings),
@@ -171,6 +262,7 @@ pub fn validate_settings(settings: &ServiceSettings) -> Result<(), ConfigError> 
         }
     })?;
     validate_ecosystems(&settings.feed.ecosystems)?;
+    validate_max_age(settings.inventory_max_age_seconds)?;
     tenant_scope(&settings.tenant).map_err(|_bad| setting_error("tenant", "not a valid tenant name"))?;
     if (MIN_ROUND_SECONDS..=MAX_ROUND_SECONDS).contains(&settings.round_seconds) {
         Ok(())
@@ -196,12 +288,23 @@ pub fn start_only_changed(baseline: &ServiceSettings, current: &ServiceSettings)
 }
 
 
+/// The source of this round: the setting, else the inventory directory.
+pub fn effective_source(settings: &ServiceSettings) -> InventorySource {
+    settings
+        .inventory_source
+        .clone()
+        .unwrap_or_else(|| InventorySource::Dir(settings.inventory_dir.clone()))
+}
+
+
 pub fn settings_state(settings: &ServiceSettings) -> ConfigState {
     [
         ("tenant", settings.tenant.clone()),
         ("pg_settings", settings.pg_settings.display().to_string()),
         ("audit_file", settings.audit_file.display().to_string()),
         ("inventory_dir", settings.inventory_dir.display().to_string()),
+        ("inventory_source", format!("{:?}", effective_source(settings))),
+        ("inventory_max_age_seconds", settings.inventory_max_age_seconds.to_string()),
         ("osv_archive", settings.osv_archive.display().to_string()),
         ("kev_file", settings.kev_file.display().to_string()),
         ("epss_file", settings.epss_file.display().to_string()),
@@ -483,72 +586,154 @@ pub async fn scan_asset(
 }
 
 
+/// Counts one device under a reason; the first device named is the first seen.
+pub fn note_gap(gaps: &mut GapCounts, reason: &str, device: &str) {
+    gaps.entry(reason.to_owned())
+        .and_modify(|(devices, _first)| *devices += 1)
+        .or_insert_with(|| (1, device.to_owned()));
+}
+
+
+/// Stores one asset's inventory and adds its outcome to the report.
+pub async fn scan_packages(
+    store: &Store<'_, '_, '_>,
+    asset: &str,
+    packages: &[Package],
+    feeds: &Feeds<'_>,
+    now_micros: u64,
+    report: &mut RoundReport,
+) {
+    let (findings, omitted) = findings_with_omissions(asset, packages, feeds.records, feeds.epss, feeds.kev);
+    report.aliases_omitted += omitted.aliases;
+    report.kev_omitted += omitted.kev;
+    match scan_asset(store.exec, store.rebuild_exec, store.scope, asset, &findings, feeds.kev, now_micros).await {
+        Ok(scan) => {
+            report.scanned += 1;
+            report.findings += scan.stored;
+            report.alerts += scan.alerts;
+            report.alerts_failed += usize::from(scan.alerts_failed);
+            report.refused_findings += scan.refused;
+            report.no_room += scan.no_room;
+        }
+        Err(error) => {
+            report.failed_assets += 1;
+            warn!(asset, %error, "the asset scan failed, its findings are unchanged");
+        }
+    }
+}
+
+
+pub fn skipped_report() -> RoundReport {
+    RoundReport {
+        skipped: true,
+        ..RoundReport::default()
+    }
+}
+
+
 /// One round over the inventory directory; an asset whose file is missing or refused is not scanned, so its findings stay as they are.
-pub async fn scan_round(
-    exec: Executor<'_, '_>,
-    rebuild_exec: Executor<'_, '_>,
+pub async fn scan_directory(store: &Store<'_, '_, '_>, dir: &Path, feeds: &Feeds<'_>, now_micros: u64, stop: &Receiver<bool>) -> RoundReport {
+    match list_inventory(dir) {
+        Ok(listing) => {
+            let mut report = RoundReport {
+                refused_files: listing.refused,
+                left_out: listing.left_out as u64,
+                first_left_out: listing.first_left_out,
+                ..RoundReport::default()
+            };
+            let mut reached = 0;
+            for (asset, path) in listing.files.iter().take_while(|_| !stopped(stop)) {
+                reached += 1;
+                match read_inventory(path) {
+                    Ok(packages) => scan_packages(store, asset, &packages, feeds, now_micros, &mut report).await,
+                    Err(error) => {
+                        report.refused_files += 1;
+                        warn!(asset, %error, "inventory file refused, the asset is not scanned");
+                    }
+                }
+            }
+            report.stopped = reached < listing.files.len();
+            report
+        }
+        Err(error) => {
+            warn!(%error, "the inventory directory cannot be listed, nothing is scanned");
+            skipped_report()
+        }
+    }
+}
+
+
+/// One round over the devices read from ClickHouse; a device with a gap is not scanned (its findings stay) and is named in the report, as is a device whose newest run was passed over.
+pub async fn scan_devices(store: &Store<'_, '_, '_>, scan: &Scan, feeds: &Feeds<'_>, now_micros: u64, stop: &Receiver<bool>) -> RoundReport {
+    let mut report = RoundReport {
+        left_out: scan.left_out,
+        first_left_out: scan.first_left_out.clone(),
+        anonymous: scan.anonymous,
+        ..RoundReport::default()
+    };
+    let mut reached = 0;
+    for device in scan.devices.iter().take_while(|_| !stopped(stop)) {
+        reached += 1;
+        device
+            .newest_gap
+            .iter()
+            .for_each(|gap| note_gap(&mut report.gaps, &format!("newest_{gap}"), &device.agent));
+        match &device.inventory {
+            Ok(packages) => scan_packages(store, &device.agent, packages, feeds, now_micros, &mut report).await,
+            Err(gap) => note_gap(&mut report.gaps, &gap.to_string(), &device.agent),
+        }
+    }
+    report.stopped = reached < scan.devices.len();
+    report
+}
+
+
+/// One round: the feeds must be loaded and the clock set, then the inventories come from the source in force; a source that fails scans nothing and leaves every finding as it is.
+pub async fn scan_round<'a, 'b>(
+    exec: Executor<'a, 'b>,
+    rebuild_exec: Executor<'a, 'b>,
     scope: &TenantScope,
-    settings: &ServiceSettings,
-    loaded: &Loaded,
+    inputs: &Inputs<'_>,
     now_micros: u64,
     stop: &Receiver<bool>,
 ) -> RoundReport {
-    match (&loaded.records, &loaded.kev, &loaded.epss) {
-        (Some(records), Some(kev), Some(epss)) if now_micros > 0 => match list_inventory(&settings.inventory_dir) {
-            Ok(listing) => {
-                let mut report = RoundReport {
-                    refused_files: listing.refused,
-                    left_out: listing.left_out,
-                    first_left_out: listing.first_left_out,
-                    ..RoundReport::default()
-                };
-                let mut reached = 0;
-                for (asset, path) in listing.files.iter().take_while(|_| !stopped(stop)) {
-                    reached += 1;
-                    match read_inventory(path) {
-                        Ok(packages) => {
-                            let (findings, omitted) = findings_with_omissions(asset, &packages, records, epss, kev);
-                            report.aliases_omitted += omitted.aliases;
-                            report.kev_omitted += omitted.kev;
-                            match scan_asset(exec, rebuild_exec, scope, asset, &findings, kev, now_micros).await {
-                                Ok(scan) => {
-                                    report.scanned += 1;
-                                    report.findings += scan.stored;
-                                    report.alerts += scan.alerts;
-                                    report.alerts_failed += usize::from(scan.alerts_failed);
-                                    report.refused_findings += scan.refused;
-                                    report.no_room += scan.no_room;
-                                }
-                                Err(error) => {
-                                    report.failed_assets += 1;
-                                    warn!(asset, %error, "the asset scan failed, its findings are unchanged");
-                                }
-                            }
-                        }
+    let settings = inputs.settings;
+    match (&inputs.loaded.records, &inputs.loaded.kev, &inputs.loaded.epss) {
+        (Some(records), Some(kev), Some(epss)) if now_micros > 0 => {
+            let store = Store { exec, rebuild_exec, scope };
+            let feeds = Feeds { records, kev, epss };
+            match effective_source(settings) {
+                InventorySource::Dir(dir) => scan_directory(&store, &dir, &feeds, now_micros, stop).await,
+                InventorySource::ClickHouse(file) => {
+                    let now_secs = (now_micros / MICROS_PER_SECOND) as i64;
+                    match (inputs.read_source)(&file, tenant_of(scope), now_secs, settings.inventory_max_age_seconds) {
+                        Ok(scan) => scan_devices(&store, &scan, &feeds, now_micros, stop).await,
                         Err(error) => {
-                            report.refused_files += 1;
-                            warn!(asset, %error, "inventory file refused, the asset is not scanned");
+                            warn!(%error, "the inventory cannot be read from ClickHouse, nothing is scanned");
+                            skipped_report()
                         }
                     }
                 }
-                report.stopped = reached < listing.files.len();
-                report
-            }
-            Err(error) => {
-                warn!(%error, "the inventory directory cannot be listed, nothing is scanned");
-                RoundReport {
-                    skipped: true,
-                    ..RoundReport::default()
-                }
-            }
-        },
-        _ => {
-            warn!("a feed is not loaded or the clock is unset, nothing is scanned");
-            RoundReport {
-                skipped: true,
-                ..RoundReport::default()
             }
         }
+        _ => {
+            warn!("a feed is not loaded or the clock is unset, nothing is scanned");
+            skipped_report()
+        }
+    }
+}
+
+
+/// `reason=devices first="id"` per reason, in reason order; `none` when no device has a gap.
+pub fn gaps_text(gaps: &GapCounts) -> String {
+    let listed: Vec<String> = gaps
+        .iter()
+        .map(|(reason, (devices, first))| format!("{reason}={devices} first={:?}", bounded_text(first, MAX_LOGGED_NAME_CHARS)))
+        .collect();
+    if listed.is_empty() {
+        "none".to_owned()
+    } else {
+        listed.join(",")
     }
 }
 
@@ -561,10 +746,12 @@ pub fn log_round(report: &RoundReport, degraded: usize) {
     let (refused_findings, no_room, alerts_failed) = (report.refused_findings, report.no_room, report.alerts_failed);
     let limits = format!("left_out={left_out} first_left_out={first_left_out:?} stopped={stopped} skipped={skipped}");
     let (aliases_omitted, kev_omitted) = (report.aliases_omitted, report.kev_omitted);
+    let (anonymous, gaps) = (report.anonymous, gaps_text(&report.gaps));
     let refusals = format!(
-        "refused_findings={refused_findings} no_room={no_room} alerts_failed={alerts_failed} aliases_omitted={aliases_omitted} kev_omitted={kev_omitted}"
+        "refused_findings={refused_findings} no_room={no_room} alerts_failed={alerts_failed} aliases_omitted={aliases_omitted} kev_omitted={kev_omitted} \
+         anonymous={anonymous} device_gaps={gaps}"
     );
-    if left_out > 0 || stopped || skipped || refused_findings > 0 || no_room > 0 || alerts_failed > 0 || kev_omitted > 0 {
+    if left_out > 0 || stopped || skipped || refused_findings > 0 || no_room > 0 || alerts_failed > 0 || kev_omitted > 0 || !report.gaps.is_empty() {
         warn!("round incomplete {limits} {refusals}");
     } else {
         info!("round complete {limits} {refusals}");
