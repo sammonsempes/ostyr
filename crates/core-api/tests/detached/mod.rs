@@ -251,7 +251,7 @@ async fn abandon(client: JoinHandle<Result<Response<Body>, Infallible>>) -> Test
 
 
 async fn arrived(holds: &Holds, count: u32) -> TestResult {
-    holds.started.acquire_many(count).await?.forget();
+    guarded(holds.started.acquire_many(count)).await??.forget();
     Ok(())
 }
 

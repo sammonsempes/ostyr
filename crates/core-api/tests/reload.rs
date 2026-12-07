@@ -1328,8 +1328,13 @@ const SHORT_HEADER_TIMEOUT: &str = "  header_read_timeout_seconds: 1\n";
 const PROBE_PAUSE: Duration = Duration::from_secs(5);
 
 
-fn free_address() -> Result<String, TestError> {
-    Ok(std::net::TcpListener::bind(LOOPBACK)?.local_addr()?.to_string())
+const SECOND_LOOPBACK: &str = "127.0.0.2";
+
+
+fn held_address() -> Result<(std::net::TcpListener, String), TestError> {
+    let holder = std::net::TcpListener::bind(LOOPBACK)?;
+    let address = format!("{SECOND_LOOPBACK}:{}", holder.local_addr()?.port());
+    Ok((holder, address))
 }
 
 
@@ -1367,10 +1372,13 @@ async fn refused_after(dir: &Path, before: usize) -> Result<bool, TestError> {
 
 async fn move_listen(listener: &SharedListener, dir: &Path, path: &Path, extra: &str, old: SocketAddr) -> Result<SocketAddr, TestError> {
     let mut moved = None;
+    let mut holders = Vec::new();
     let mut attempts = 0;
     while moved.is_none() && attempts < MOVE_ATTEMPTS {
         let before = refusals(dir)?;
-        fs::write(path, module_text(dir, "example", &free_address()?, extra)?)?;
+        let (holder, address) = held_address()?;
+        holders.push(holder);
+        fs::write(path, module_text(dir, "example", &address, extra)?)?;
         let switched = tokio::select! {
             () = listener.switched.notified() => true,
             seen = refused_after(dir, before) => !seen?,
@@ -1789,8 +1797,10 @@ fn a_moved_accounts_store_revokes_the_sessions_and_audits_it_once() -> TestResul
 fn a_reload_after_a_stop_starts_no_new_generation() -> TestResult {
     let running = live("")?;
     stop_listener(&running.listener, None);
-    fs::write(&running.module_file, module_text(running.dir.path(), "example", &free_address()?, "")?)?;
+    let (holder, address) = held_address()?;
+    fs::write(&running.module_file, module_text(running.dir.path(), "example", &address, "")?)?;
     assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
+    drop(holder);
     assert_eq!(generation_of(&running.listener)?, Some(0));
     Ok(())
 }
