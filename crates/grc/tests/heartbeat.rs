@@ -9,10 +9,14 @@ mod trail;
 mod types;
 
 
-use core_config::heartbeat::{HeartbeatState, HEARTBEAT_PERIOD_SECONDS};
+use core_config::heartbeat::{
+    round_start, HeartbeatState, RoundRecord, StoreName, Verdict, VerdictState, HEARTBEAT_PERIOD_SECONDS, UNREACHED_RETRY_SECONDS,
+};
+use core_config::reload::ReloadEngine;
 use core_config::reload::{reload, ReloadOutcome};
+use grc::round::{note_statement, recording_executor, run_round_recorded};
 use grc::serve::{serve_rounds, start, system_clock, touch_heartbeat, wait_beating, Heartbeat, Seams, MAX_WAIT_STEPS};
-use grc::service::{declarations_state, load_declarations, open_declarations, start_only_changed, Signals, MAX_INTERVAL_SECONDS};
+use grc::service::{declarations_state, load_declarations, open_declarations, start_only_changed, Declarations, Signals, MAX_INTERVAL_SECONDS};
 use grc::types::{ClockFn, DeclarationsReader, PauseFuture};
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
@@ -52,6 +56,12 @@ const WHOLE_INTERVAL_STEPS: u64 = 5;
 
 
 const TWO_PERIODS: u64 = 2;
+
+
+const TWO_ROUNDS: u64 = 2;
+
+
+const TWO_ROUND_COUNT: usize = 2;
 
 
 static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
@@ -132,6 +142,7 @@ fn beating(path: &Path) -> Heartbeat {
     Heartbeat {
         path: Some(path.to_path_buf()),
         state: HeartbeatState::default(),
+        verdict: VerdictState::default(),
     }
 }
 
@@ -277,6 +288,7 @@ async fn a_pending_flag_ends_the_wait_without_a_touch_and_no_path_touches_nothin
     let mut unused = Heartbeat {
         path: None,
         state: HeartbeatState::default(),
+        verdict: VerdictState::default(),
     };
     touch_heartbeat(&mut unused);
     assert_eq!(unused.state, HeartbeatState::default());
@@ -286,7 +298,9 @@ async fn a_pending_flag_ends_the_wait_without_a_touch_and_no_path_touches_nothin
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_first_touch_comes_before_the_round_and_a_touch_follows_every_finished_round() -> TestResult {
-    let (dir, site, _held) = fresh_site()?;
+    let dir = tempdir()?;
+    let (served, ca_pem) = answering_fake().await?;
+    let site = write_site(dir.path(), served.port, &ca_pem, "[builtin:nis2]")?;
     let beat = dir.path().join("beat");
     with_beat(&site, &beat)?;
     let signals = Arc::new(Signals::default());
@@ -320,7 +334,9 @@ async fn the_first_touch_comes_before_the_round_and_a_touch_follows_every_finish
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_touch_that_fails_never_stops_the_service_and_is_logged_once() -> TestResult {
-    let (dir, site, _held) = fresh_site()?;
+    let dir = tempdir()?;
+    let (served, ca_pem) = answering_fake().await?;
+    let site = write_site(dir.path(), served.port, &ca_pem, "[builtin:nis2]")?;
     with_beat(&site, &dir.path().join("missing/beat"))?;
     let signals = Arc::new(Signals::default());
     let baseline = load_declarations(&site.settings_file)?;
@@ -446,4 +462,266 @@ async fn a_heartbeat_hard_linked_to_the_audit_file_refuses_the_start_and_leaves_
 #[tokio::test(flavor = "multi_thread")]
 async fn a_heartbeat_hard_linked_to_the_pg_settings_refuses_the_start_and_leaves_it_untouched() -> TestResult {
     start_refused_for_link(pg_of).await
+}
+
+
+const LONG_INTERVAL: u64 = 3_600;
+
+
+const UNREACHED_STEPS: usize = 5;
+
+
+const REACHED_STEPS: usize = 60;
+
+
+fn with_interval(site: &Site, seconds: u64) -> TestResult {
+    let text = fs::read_to_string(&site.settings_file)?;
+    fs::write(
+        &site.settings_file,
+        text.replace(&format!("interval_seconds: {INTERVAL}"), &format!("interval_seconds: {seconds}")),
+    )?;
+    Ok(())
+}
+
+
+fn engine_of(site: &Site, signals: &Arc<Signals>) -> Result<Arc<ReloadEngine<Declarations>>, Box<dyn std::error::Error>> {
+    let baseline = load_declarations(&site.settings_file)?;
+    let (_trail, audit) = recording_audit();
+    Ok(Arc::new(open_declarations(
+        &site.settings_file,
+        real_reader(),
+        baseline,
+        audit,
+        Arc::clone(signals),
+    )?))
+}
+
+
+async fn switching_fake(broken: Arc<AtomicBool>) -> Result<(Fake, String), Box<dyn std::error::Error>> {
+    let pki = make_pki(SanType::IpAddress(loopback()))?;
+    let handler = Arc::new(move |sql: &str| {
+        if broken.load(Ordering::SeqCst) && (sql.contains("grc_report_store") || sql.contains("FROM grc_report")) {
+            Reply::Error("refused")
+        } else if sql.contains("grc_report_store") {
+            Reply::Rows(vec![vec!["stored".to_owned(), "7".to_owned()]])
+        } else if sql.contains("FROM grc_report") {
+            Reply::Rows(Vec::new())
+        } else {
+            Reply::Done
+        }
+    });
+    let started = fake::start(Mode::Tls(pki.server), "p", handler).await?;
+    Ok((started, pki.ca_pem))
+}
+
+
+fn watching_pause(beat: PathBuf, seen: &Arc<Mutex<Vec<(Duration, bool)>>>) -> impl Fn(Duration) -> PauseFuture + Sync {
+    let log = Arc::clone(seen);
+    move |duration: Duration| -> PauseFuture {
+        log.lock().unwrap_or_else(PoisonError::into_inner).push((duration, fresh(&beat)));
+        Box::pin(std::future::ready(()))
+    }
+}
+
+
+fn aging_clock(beat: PathBuf, plan: Option<(Arc<AtomicBool>, Vec<bool>)>) -> Box<ClockFn> {
+    let calls = Arc::new(Mutex::new(0));
+    Box::new(move || {
+        if let Err(error) = age(&beat) {
+            tracing::error!(%error, "test aging failed");
+        }
+        let index = {
+            let mut guard = calls.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard += 1;
+            *guard - 1
+        };
+        if let Some((flag, broken_rounds)) = &plan {
+            flag.store(broken_rounds.get(index).copied().unwrap_or(false), Ordering::SeqCst);
+        }
+        time::OffsetDateTime::UNIX_EPOCH
+    })
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreached_database_pauses_the_touches_and_caps_the_retry() -> TestResult {
+    let (dir, site, _held) = fresh_site()?;
+    with_interval(&site, LONG_INTERVAL)?;
+    let beat = dir.path().join("beat");
+    with_beat(&site, &beat)?;
+    let signals = Arc::new(Signals::default());
+    let engine = engine_of(&site, &signals)?;
+    let seen: Arc<Mutex<Vec<(Duration, bool)>>> = Arc::default();
+    let pause = watching_pause(beat.clone(), &seen);
+    let clock = aging_clock(beat.clone(), None);
+    let (end, log) = captured(serve_rounds(&engine, &site.settings_file, &signals, (&*clock, &pause), TWO_ROUNDS)).await?;
+    assert_eq!(end.rounds, TWO_ROUNDS);
+    let steps = seen.lock().map_err(|_poisoned| "poisoned")?.clone();
+    assert_eq!(steps.len(), UNREACHED_STEPS * TWO_ROUND_COUNT, "{steps:?}");
+    assert!(
+        steps.iter().all(|(_duration, touched)| !touched),
+        "a touch followed an unreached round: {steps:?}"
+    );
+    assert!(!fresh(&beat));
+    assert_eq!(
+        steps.iter().map(|(duration, _touched)| duration.as_secs()).sum::<u64>(),
+        UNREACHED_RETRY_SECONDS * TWO_ROUNDS
+    );
+    assert_eq!(log.matches("store unreached, heartbeat paused").count(), 1, "{log}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_statements_pause_the_touches_and_one_reached_round_resumes_them() -> TestResult {
+    let dir = tempdir()?;
+    let broken = Arc::new(AtomicBool::new(true));
+    let (served, ca_pem) = switching_fake(Arc::clone(&broken)).await?;
+    let site = write_site(dir.path(), served.port, &ca_pem, "[builtin:nis2]")?;
+    with_interval(&site, LONG_INTERVAL)?;
+    let beat = dir.path().join("beat");
+    with_beat(&site, &beat)?;
+    let signals = Arc::new(Signals::default());
+    let engine = engine_of(&site, &signals)?;
+    let seen: Arc<Mutex<Vec<(Duration, bool)>>> = Arc::default();
+    let pause = watching_pause(beat.clone(), &seen);
+    let clock = aging_clock(beat.clone(), Some((Arc::clone(&broken), vec![true, false])));
+    let (end, log) = captured(serve_rounds(&engine, &site.settings_file, &signals, (&*clock, &pause), TWO_ROUNDS)).await?;
+    assert_eq!(end.rounds, TWO_ROUNDS);
+    let steps = seen.lock().map_err(|_poisoned| "poisoned")?.clone();
+    assert_eq!(steps.len(), UNREACHED_STEPS + REACHED_STEPS, "{steps:?}");
+    let (first, second) = steps.split_at(UNREACHED_STEPS);
+    assert!(first.iter().all(|(_duration, touched)| !touched), "{first:?}");
+    assert!(second.iter().all(|(_duration, touched)| *touched), "{second:?}");
+    assert!(fresh(&beat));
+    assert_eq!(log.matches("store unreached, heartbeat paused").count(), 1, "{log}");
+    assert_eq!(log.matches("stores reached, heartbeat resumed").count(), 1, "{log}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_unreached_verdict_stops_the_wait_steps_and_the_direct_touch() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    age(&beat)?;
+    let signals = Signals::default();
+    let mut heartbeat = beating(&beat);
+    heartbeat.verdict = VerdictState {
+        verdict: Verdict::Unreached { store: StoreName::Pg },
+        changes: 1,
+    };
+    wait_beating(&signals, &at_once, Duration::from_secs(INTERVAL), &mut heartbeat).await;
+    touch_heartbeat(&mut heartbeat);
+    assert!(!fresh(&beat));
+    assert_eq!(heartbeat.state, HeartbeatState::default());
+    Ok(())
+}
+
+
+const DEADLINE_SECONDS: u64 = 5;
+
+
+fn deadline() -> core_pg::error::PgError {
+    core_pg::error::PgError::ClientDeadline { seconds: DEADLINE_SECONDS }
+}
+
+
+fn pg_slot(record: &Mutex<RoundRecord>) -> Result<(bool, bool), Box<dyn std::error::Error>> {
+    let found = *record.lock().map_err(|_poisoned| "poisoned")?;
+    let slot = found.stores.iter().find(|slot| slot.store == StoreName::Pg).ok_or("no pg slot")?;
+    Ok((slot.called, slot.ok))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_connect_is_recorded_as_not_ok() -> TestResult {
+    let (_dir, site, _held) = fresh_site()?;
+    let refused = load_declarations(&site.settings_file)?;
+    let record = Mutex::new(round_start());
+    run_round_recorded(&refused, &system_clock, &record).await;
+    assert_eq!(pg_slot(&record)?, (true, false));
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answering_database_is_recorded_as_ok() -> TestResult {
+    let dir = tempdir()?;
+    let (served, ca_pem) = answering_fake().await?;
+    let site = write_site(dir.path(), served.port, &ca_pem, "[builtin:nis2]")?;
+    let declarations = load_declarations(&site.settings_file)?;
+    let record = Mutex::new(round_start());
+    run_round_recorded(&declarations, &system_clock, &record).await;
+    assert_eq!(pg_slot(&record)?, (true, true));
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_recording_executor_notes_every_answer_and_returns_it_unchanged() -> TestResult {
+    let record: Mutex<RoundRecord> = Mutex::new(round_start());
+    let scope = core_pg::scope::tenant_scope("acme")?;
+    let answers = Mutex::new(vec![Ok(vec![vec!["x".to_owned()]]), Err(deadline())]);
+    let inner = |_scope: core_pg::scope::TenantScope, _sql: &'static str, _params: Vec<String>| -> grc::types::RowFuture<'_> {
+        let next = answers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_else(|| Err(deadline()));
+        Box::pin(std::future::ready(next))
+    };
+    let exec = recording_executor(inner, &record);
+    assert!(exec(scope.clone(), "select 1", Vec::new()).await.is_err());
+    assert_eq!(pg_slot(&record)?, (true, false));
+    assert_eq!(exec(scope, "select 1", Vec::new()).await?, vec![vec!["x".to_owned()]]);
+    assert_eq!(pg_slot(&record)?, (true, true));
+    note_statement::<(), ()>(&record, &Err(()));
+    Ok(())
+}
+
+
+fn empty_frameworks_reader(site: &Site) -> Result<(Declarations, DeclarationsReader), Box<dyn std::error::Error>> {
+    let mut baseline = load_declarations(&site.settings_file)?;
+    baseline.frameworks = Vec::new();
+    let served = baseline.clone();
+    let reader: DeclarationsReader = Arc::new(move |_file: &Path| Ok(served.clone()));
+    Ok((baseline, reader))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_that_connects_and_makes_no_statement_keeps_the_unreached_verdict() -> TestResult {
+    let dir = tempdir()?;
+    let (served, ca_pem) = answering_fake().await?;
+    let site = write_site(dir.path(), served.port, &ca_pem, "[builtin:nis2]")?;
+    with_interval(&site, LONG_INTERVAL)?;
+    let beat = dir.path().join("beat");
+    with_beat(&site, &beat)?;
+    let signals = Arc::new(Signals::default());
+    let (baseline, reader) = empty_frameworks_reader(&site)?;
+    let (_trail, audit) = recording_audit();
+    let engine = Arc::new(open_declarations(&site.settings_file, reader, baseline, audit, Arc::clone(&signals))?);
+    let password = dir.path().join("pg.pass");
+    fs::write(&password, "wrong")?;
+    let seen: Arc<Mutex<Vec<(Duration, bool)>>> = Arc::default();
+    let log = Arc::clone(&seen);
+    let beat_seen = beat.clone();
+    let pause = move |duration: Duration| -> PauseFuture {
+        log.lock().unwrap_or_else(PoisonError::into_inner).push((duration, fresh(&beat_seen)));
+        if let Err(error) = fs::write(&password, "p") {
+            tracing::error!(%error, "test password restore failed");
+        }
+        Box::pin(std::future::ready(()))
+    };
+    let clock = aging_clock(beat.clone(), None);
+    let (end, text) = captured(serve_rounds(&engine, &site.settings_file, &signals, (&*clock, &pause), TWO_ROUNDS)).await?;
+    assert_eq!(end.rounds, TWO_ROUNDS);
+    let steps = seen.lock().map_err(|_poisoned| "poisoned")?.clone();
+    assert_eq!(steps.len(), UNREACHED_STEPS * TWO_ROUND_COUNT, "{steps:?}");
+    assert!(steps.iter().all(|(_duration, touched)| !touched), "{steps:?}");
+    assert!(!fresh(&beat));
+    assert_eq!(text.matches("store unreached, heartbeat paused").count(), 1, "{text}");
+    assert_eq!(text.matches("stores reached, heartbeat resumed").count(), 0, "{text}");
+    Ok(())
 }

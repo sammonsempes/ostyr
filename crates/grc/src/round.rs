@@ -9,13 +9,16 @@ use crate::report::{build_report, ComplianceReport};
 use crate::risk::Register;
 use crate::service::Declarations;
 use crate::store::{get_report, list_reports, store_report_with_cap, StoreOutcome};
-use crate::types::{ClockFn, Executor};
+use crate::types::{ClockFn, Executor, RowFuture};
 use alerts::pg::pg_executor;
+use core_config::heartbeat::{record_result, round_start, RoundRecord, StoreName};
 use core_pg::connect::connect;
 use core_pg::error::PgError;
+use core_pg::scope::TenantScope;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -367,8 +370,36 @@ pub async fn run_round_with(exec: Executor<'_, '_>, declarations: &Declarations,
 }
 
 
-/// One round: read the indicator directory, connect with the snapshot's database settings, run every framework.
+/// Notes the result of one PostgreSQL statement in the round record.
+pub fn note_statement<Value, Failure>(record: &Mutex<RoundRecord>, result: &Result<Value, Failure>) {
+    record_result(&mut record.lock().unwrap_or_else(PoisonError::into_inner), StoreName::Pg, result);
+}
+
+
+/// The executor that notes every statement result in the round record, whatever the answer.
+pub fn recording_executor<'a>(
+    inner: impl Fn(TenantScope, &'static str, Vec<String>) -> RowFuture<'a> + 'a,
+    record: &'a Mutex<RoundRecord>,
+) -> impl Fn(TenantScope, &'static str, Vec<String>) -> RowFuture<'a> + 'a {
+    move |scope, sql, params| -> RowFuture<'a> {
+        let pending = inner(scope, sql, params);
+        Box::pin(async move {
+            let result = pending.await;
+            note_statement(record, &result);
+            result
+        })
+    }
+}
+
+
+/// One round with a throwaway record, for callers that do not read the verdict.
 pub async fn run_round(declarations: &Declarations, clock: &ClockFn) -> RoundSummary {
+    run_round_recorded(declarations, clock, &Mutex::new(round_start())).await
+}
+
+
+/// One round: read the indicator directory, connect with the snapshot's database settings, run every framework; a refused connect and every statement are recorded.
+pub async fn run_round_recorded(declarations: &Declarations, clock: &ClockFn, record: &Mutex<RoundRecord>) -> RoundSummary {
     let now = clock();
     let gathered = gather_indicators(&declarations.settings.indicators_dir, &declarations.settings.tenant);
     let files = gathered.files;
@@ -379,7 +410,7 @@ pub async fn run_round(declarations: &Declarations, clock: &ClockFn) -> RoundSum
     info!(files, refused_files, beyond_cap, foreign, duplicated, "indicator files read");
     let summary = match connect(&declarations.pg).await {
         Ok(client) => {
-            let exec = pg_executor(&client, Duration::from_secs(declarations.pg.statement_timeout_secs));
+            let exec = recording_executor(pg_executor(&client, Duration::from_secs(declarations.pg.statement_timeout_secs)), record);
             let tenant = declarations.settings.tenant.as_str();
             let producers = declarations.settings.produce_indicators.as_slice();
             let produced = produce_round(&exec, tenant, producers, now).await;
@@ -393,6 +424,7 @@ pub async fn run_round(declarations: &Declarations, clock: &ClockFn) -> RoundSum
             }
         }
         Err(fault) => {
+            note_statement::<(), ()>(record, &Err(()));
             warn!(%fault, "database unreachable, round not run, retrying after the pause");
             RoundSummary {
                 unavailable: true,
