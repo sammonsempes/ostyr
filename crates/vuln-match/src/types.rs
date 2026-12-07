@@ -54,3 +54,11 @@ pub type SendFn<'a> = dyn Fn(&crate::source::Call) -> Result<Vec<u8>, crate::err
 
 /// What the signal thread runs for each received signal.
 pub type SignalHandler = Box<dyn Fn(std::os::raw::c_int) + Send>;
+
+
+/// Per reason, how many devices it kept unscanned (or whose newest run it passed over) and the first of them.
+pub type GapCounts = BTreeMap<String, (usize, String)>;
+
+
+/// One round's read of the ClickHouse inventory: the reader settings file, the tenant, the clock in seconds and the window of the summaries in seconds.
+pub type InventoryRead<'a> = dyn Fn(&std::path::Path, &str, i64, i64) -> Result<crate::source::Scan, crate::error::SourceError> + 'a;

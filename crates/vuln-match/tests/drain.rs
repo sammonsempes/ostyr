@@ -117,6 +117,7 @@ async fn a_reload_in_flight_finishes_its_audit_record_before_the_service_returns
             wrap_audit: &wrap,
             ready: &ready_hook,
             before_drain: &before_drain,
+            read_source: &vuln_match::clickhouse::read_over_http,
         };
         let interrupt: InterruptWait = Box::pin(async move {
             match stop_receiver.await {

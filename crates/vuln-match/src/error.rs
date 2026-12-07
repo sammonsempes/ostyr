@@ -154,6 +154,16 @@ pub enum SourceError {
 }
 
 
+/// The `inventory_source` setting text is not one of the two forms.
+#[derive(Debug, Clone, Copy, Error, PartialEq, Eq)]
+pub enum SourceSettingError {
+    #[error("inventory_source must be `dir:<absolute path>` or `clickhouse:<absolute path of the reader settings file>`")]
+    Form,
+    #[error("the path of inventory_source must be absolute")]
+    Relative,
+}
+
+
 /// No variant carries a stored text.
 #[derive(Debug, Error)]
 pub enum IndicatorError {
