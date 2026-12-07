@@ -14,6 +14,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/../../lib.sh"
 readonly CONNECT_TIMEOUT=3
 readonly READY_ATTEMPTS=60
 readonly READY_DELAY_SECONDS=2
+readonly CROWDSEC_ADDRESS=172.29.75.11
+readonly KEY_FILE=/etc/ostyr-waf/crowdsec/bouncer.key
 readonly LAPI_PORT=8081
 readonly APPSEC_PORT=7422
 readonly ADMIN_PORT=2019
@@ -78,7 +80,7 @@ lapi_ready() {
 }
 
 appsec_ready() {
-    waf "curl --silent --output /dev/null --max-time $CONNECT_TIMEOUT http://127.0.0.1:$APPSEC_PORT/"
+    waf "curl --silent --output /dev/null --max-time $CONNECT_TIMEOUT http://$CROWDSEC_ADDRESS:$APPSEC_PORT/"
 }
 
 caddy_serves() {
@@ -92,9 +94,9 @@ client_status() {
 listener_ports() {
     local scope="$1" filter
     if [[ "$scope" == public ]]; then
-        filter='$4 !~ /^(127\.|\[::1\])/'
+        filter='$4 !~ /^(127\.|172\.29\.75\.11:|\[::1\])/'
     else
-        filter='$4 ~ /^(127\.0\.0\.1|\[::1\]):/ && $4 !~ /:53$/'
+        filter='$4 ~ /^(127\.0\.0\.1|172\.29\.75\.11|\[::1\]):/ && $4 !~ /:53$/'
     fi
     waf "sudo ss -H -l -n -t | awk '$filter {n = split(\$4, parts, \":\"); print parts[n]}' | sort -un | tr '\n' ' '"
 }
@@ -197,7 +199,11 @@ check "loopback listeners are AppSec and LAPI only (no 2019)" test "$(listener_p
 for port in "$LAPI_PORT" "$APPSEC_PORT" "$ADMIN_PORT" 8080 6060; do
     check "client cannot reach tcp $port" port_closed_from_client "$port"
 done
-check "bouncer key file and local credentials are root 0600" waf "test \"\$(sudo stat -c '%a %U' /etc/caddy/crowdsec.env /etc/crowdsec/local_api_credentials.yaml | tr '\n' ' ')\" = '600 root 600 root '"
+check "bouncer key file is 0440 root:caddy with no newline, local credentials are root 0600, no key in the unit environment" waf \
+    "test \"\$(sudo stat -c '%a %U:%G' $KEY_FILE)\" = '440 root:caddy' && test \"\$(sudo stat -c '%a %U' /etc/crowdsec/local_api_credentials.yaml)\" = '600 root' && \
+    test \"\$(sudo tail -c 1 $KEY_FILE | wc -l)\" = 0 && ! test -e /etc/caddy/crowdsec.env && ! sudo cat /proc/\$(systemctl show -p MainPID --value caddy)/environ | grep -q CROWDSEC_API_KEY"
+check "crowdsec listens on dummy0 $CROWDSEC_ADDRESS, never on loopback" waf "ip -4 addr show dummy0 | grep -q 'inet $CROWDSEC_ADDRESS/32' && ! curl --silent --max-time $CONNECT_TIMEOUT --output /dev/null http://127.0.0.1:$LAPI_PORT/"
+check "the key never reaches a caddy log" waf "! sudo grep -rqF \"\$(sudo cat $KEY_FILE)\" /var/log/caddy"
 check "a benign request is served" test "$(client_status 'q=hello')" = 200
 check "a CRS test request gets 403 and an AppSec event is logged" blocked_and_logged
 check "admin API is a 0700 caddy-owned Unix socket: nobody gets no answer, 2019 is closed" admin_socket_closed_to_others
