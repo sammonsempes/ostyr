@@ -3,17 +3,15 @@
 
 use crate::ad::{apply_ad_tags, graph_from_snapshot};
 use crate::error::{StoreError, TagsError, TenantError};
-use crate::input::{is_unchanged, open_stamped, run_mid_read, untouched};
+use crate::input::untouched;
 use crate::model::{Graph, Limits, NodeKind, PathSet};
 use crate::paths::paths_to_critical;
 use crate::seal::{seal_tags, SEAL_COMMAND};
 use crate::settings::{boxed_reload_audit, load_settings, open_attack_settings, pg_digest, AttackSettings, TenantEntry, MAX_INTERVAL_SECONDS};
+use crate::snapshot::{read_snapshot_stable, SnapshotPolicy, SnapshotRead};
 use crate::store::{store_report, StoreOutcome, MIGRATIONS, MIGRATION_NAMESPACE};
 use crate::tags::load_tags_with;
 use crate::types::{Executor, HangupFn, Hangups, InterruptFn, InterruptWait, MidRead, RoundResult, ServiceFuture, StopWatchFn, WaitFn};
-use ad_posture::limits::Limits as SnapshotLimits;
-use ad_posture::model::Snapshot;
-use ad_posture::snapshot::read_snapshot;
 use alerts::pg::pg_executor;
 use core_audit::log::open_file_log;
 use core_config::heartbeat::{beat, remove_stale, HeartbeatState, HEARTBEAT_PERIOD_SECONDS};
@@ -74,6 +72,24 @@ pub const CLASS_INPUT_CHANGED: &str = "input_changed";
 pub const CLASS_INPUT_INCOMPLETE: &str = "input_incomplete";
 
 
+pub const CLASS_INPUT_UNSEALED: &str = "input_unsealed";
+
+
+pub const CLASS_INPUT_SEAL_MISMATCH: &str = "input_seal_mismatch";
+
+
+pub const CLASS_INPUT_COUNT_MISMATCH: &str = "input_count_mismatch";
+
+
+pub const CLASS_INPUT_BAD_CAPTURED: &str = "input_bad_captured";
+
+
+pub const CLASS_INPUT_STALE: &str = "input_stale";
+
+
+pub const CLASS_INPUT_FROM_FUTURE: &str = "input_from_future";
+
+
 /// What the graph build and the tag file left out of one tenant's report, as counts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphGaps {
@@ -82,6 +98,8 @@ pub struct GraphGaps {
     pub graph_truncated: bool,
     pub incomplete_nodes: usize,
     pub skipped_tags: usize,
+    pub seal_absent: bool,
+    pub captured_absent: bool,
 }
 
 
@@ -424,14 +442,23 @@ pub async fn run_rounds(
 
 
 /// Reads the snapshot and the tag file through handles checked as regular files, builds the graph and searches it; the users and workstations are the entry points.
-pub fn compute(entry: &TenantEntry, limits: Limits) -> Result<Computed, TenantError> {
-    compute_with(entry, limits, untouched)
+pub fn compute(entry: &TenantEntry, limits: Limits, now: OffsetDateTime) -> Result<Computed, TenantError> {
+    compute_with(entry, limits, untouched, now)
 }
 
 
 /// `compute` with a hook run after each file was read, so a test changes a file at that exact point.
-pub fn compute_with(entry: &TenantEntry, limits: Limits, mid_read: MidRead) -> Result<Computed, TenantError> {
-    let snapshot = read_snapshot_stable(&entry.snapshot_file, mid_read)?;
+pub fn compute_with(entry: &TenantEntry, limits: Limits, mid_read: MidRead, now: OffsetDateTime) -> Result<Computed, TenantError> {
+    let policy = SnapshotPolicy {
+        require_seal: entry.require_seal,
+        max_age_seconds: entry.max_snapshot_age_seconds,
+        now,
+    };
+    let SnapshotRead {
+        snapshot,
+        seal_absent,
+        captured_absent,
+    } = read_snapshot_stable(&entry.snapshot_file, mid_read, &policy)?;
     snapshot.bounds.first().map_or(Ok(()), |hit| {
         Err(TenantError::SnapshotBound {
             bound: hit.bound,
@@ -455,6 +482,8 @@ pub fn compute_with(entry: &TenantEntry, limits: Limits, mid_read: MidRead) -> R
         graph_truncated: built.truncated,
         incomplete_nodes: built.incomplete.len(),
         skipped_tags,
+        seal_absent,
+        captured_absent,
     };
     Ok(Computed {
         graph: built.graph,
@@ -464,22 +493,12 @@ pub fn compute_with(entry: &TenantEntry, limits: Limits, mid_read: MidRead) -> R
 }
 
 
-/// The snapshot through a handle opened without following a symlink; it is refused when the handle changed while it was read.
-pub fn read_snapshot_stable(path: &Path, mid_read: MidRead) -> Result<Snapshot, TenantError> {
-    let name = path.display().to_string();
-    let (handle, before) = open_stamped(path, &name)?;
-    let read = read_snapshot(&handle, &SnapshotLimits::default());
-    run_mid_read(mid_read, path, &name)?;
-    is_unchanged(&handle, &before, &name)?.then_some(()).ok_or(TenantError::SnapshotChanged)?;
-    Ok(read?)
-}
-
-
 /// One tenant: the blocking read and search on the blocking pool, then one stored report.
 pub async fn tenant_round(exec: Executor<'_, '_>, entry: &TenantEntry, limits: Limits) -> Result<TenantReport, TenantError> {
     let owned = entry.clone();
-    let computed = spawn_blocking(move || compute(&owned, limits)).await??;
-    let outcome = store_report(exec, &entry.tenant, &computed.graph, &computed.found, OffsetDateTime::now_utc()).await?;
+    let now = OffsetDateTime::now_utc();
+    let computed = spawn_blocking(move || compute(&owned, limits, now)).await??;
+    let outcome = store_report(exec, &entry.tenant, &computed.graph, &computed.found, now).await?;
     Ok(TenantReport {
         outcome,
         paths: computed.found.paths.len(),
@@ -509,6 +528,12 @@ pub fn failure_class(failure: &TenantError) -> &'static str {
     match failure {
         TenantError::SnapshotChanged | TenantError::Tags(TagsError::Changed) => CLASS_INPUT_CHANGED,
         TenantError::Tags(TagsError::Incomplete | TagsError::Altered | TagsError::CarriageReturn) => CLASS_INPUT_INCOMPLETE,
+        TenantError::InputUnsealed => CLASS_INPUT_UNSEALED,
+        TenantError::InputSealMismatch => CLASS_INPUT_SEAL_MISMATCH,
+        TenantError::InputCountMismatch => CLASS_INPUT_COUNT_MISMATCH,
+        TenantError::InputBadCaptured => CLASS_INPUT_BAD_CAPTURED,
+        TenantError::InputStale => CLASS_INPUT_STALE,
+        TenantError::InputFromFuture => CLASS_INPUT_FROM_FUTURE,
         TenantError::Store(StoreError::Store(PgError::Server { .. } | PgError::StatementTimeout { .. } | PgError::ConnectTimeout { .. })) => {
             CLASS_FAILED
         }
@@ -570,5 +595,19 @@ pub fn report_gaps(tenant: &str, gaps: &GraphGaps) {
     let (truncated, incomplete, skipped) = (gaps.graph_truncated, gaps.incomplete_nodes, gaps.skipped_tags);
     if truncated || incomplete > 0 || skipped > 0 {
         warn!(tenant, truncated, incomplete, skipped, "incomplete graph, report marked truncated");
+    }
+    if gaps.seal_absent || gaps.captured_absent {
+        let (seal, captured) = (absence(gaps.seal_absent), absence(gaps.captured_absent));
+        warn!(tenant, seal, captured, "snapshot accepted without a seal or capture time");
+    }
+}
+
+
+/// The log word of a check the tenant went without: `absent`, or `ok`.
+pub fn absence(missing: bool) -> &'static str {
+    if missing {
+        "absent"
+    } else {
+        "ok"
     }
 }

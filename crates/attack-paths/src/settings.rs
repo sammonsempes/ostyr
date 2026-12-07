@@ -2,6 +2,7 @@
 
 
 use crate::model::{MAX_DEPTH, MAX_PATHS};
+use crate::snapshot::{DEFAULT_MAX_SNAPSHOT_AGE_SECONDS, MAX_SNAPSHOT_AGE_SECONDS, MIN_SNAPSHOT_AGE_SECONDS};
 use core_audit::log::{append_declared, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
@@ -39,13 +40,27 @@ pub const SETTINGS_REQUEST: &str = "settings";
 pub const ACTOR: &str = "ostyr-attack-paths";
 
 
-/// One tenant's inputs: the latest `ad-posture` snapshot (JSON) and the manual tag file (YAML), both overwritten in place by their producers.
+/// One tenant's inputs: the `ad-posture` snapshot (JSON) and the manual tag file (YAML); `require_seal` and the age bound are live, the rest start-only.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TenantEntry {
     pub tenant: String,
     pub snapshot_file: PathBuf,
     pub tags_file: PathBuf,
+    #[serde(default = "default_require_seal")]
+    pub require_seal: bool,
+    #[serde(default = "default_max_snapshot_age")]
+    pub max_snapshot_age_seconds: u32,
+}
+
+
+pub fn default_require_seal() -> bool {
+    true
+}
+
+
+pub fn default_max_snapshot_age() -> u32 {
+    DEFAULT_MAX_SNAPSHOT_AGE_SECONDS
 }
 
 
@@ -92,6 +107,14 @@ pub fn require(holds: bool, field: &str, reason: &str) -> Result<(), ConfigError
 
 pub fn validate_tenants(tenants: &[TenantEntry]) -> Result<(), ConfigError> {
     within("tenants", tenants.len() as u64, 1, MAX_TENANTS as u64)?;
+    tenants.iter().try_for_each(|entry| {
+        within(
+            "max_snapshot_age_seconds",
+            u64::from(entry.max_snapshot_age_seconds),
+            u64::from(MIN_SNAPSHOT_AGE_SECONDS),
+            u64::from(MAX_SNAPSHOT_AGE_SECONDS),
+        )
+    })?;
     tenants
         .iter()
         .try_for_each(|entry| tenant_scope(&entry.tenant).map(|_scope| ()))
@@ -129,10 +152,16 @@ pub fn load_settings(file: &Path) -> Result<AttackSettings, ConfigError> {
 }
 
 
-/// The first start-only field that differs from the start-up snapshot; the four live values may change.
+/// The fixed part of a tenant entry: its name and its two paths.
+pub fn tenant_identity(entry: &TenantEntry) -> (&str, &Path, &Path) {
+    (entry.tenant.as_str(), entry.snapshot_file.as_path(), entry.tags_file.as_path())
+}
+
+
+/// The first start-only field that differs from the start-up snapshot; the live values (including each tenant's seal and age settings) may change.
 pub fn start_only_field(baseline: &AttackSettings, current: &AttackSettings) -> Option<&'static str> {
     [
-        (baseline.tenants != current.tenants).then_some("tenants"),
+        (!same_tenants(&baseline.tenants, &current.tenants)).then_some("tenants"),
         (baseline.pg_settings != current.pg_settings).then_some("pg_settings"),
         (baseline.audit_file != current.audit_file).then_some("audit_file"),
         (baseline.heartbeat_file != current.heartbeat_file).then_some("heartbeat_file"),
@@ -140,6 +169,15 @@ pub fn start_only_field(baseline: &AttackSettings, current: &AttackSettings) -> 
     .into_iter()
     .flatten()
     .next()
+}
+
+
+pub fn same_tenants(baseline: &[TenantEntry], current: &[TenantEntry]) -> bool {
+    baseline.len() == current.len()
+        && baseline
+            .iter()
+            .zip(current)
+            .all(|(left, right)| tenant_identity(left) == tenant_identity(right))
 }
 
 

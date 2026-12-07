@@ -31,6 +31,20 @@ pub const REASON_DUPLICATE: &str = "duplicate DN";
 pub const FIELD_DN: &str = "distinguishedName";
 
 
+/// Opens the seal that ends a sealed snapshot: the digest follows, then `"}`.
+pub const SEAL_PREFIX: &[u8] = b",\"seal\":\"sha256:";
+
+
+pub const SEAL_CLOSE: &[u8] = b"\"}";
+
+
+pub const SEAL_DIGEST_BYTES: usize = 64;
+
+
+/// Bytes of the seal suffix that ends a sealed snapshot.
+pub const SEAL_SUFFIX_BYTES: usize = SEAL_PREFIX.len() + SEAL_DIGEST_BYTES + SEAL_CLOSE.len();
+
+
 /// Keeps a JSON `null` as a token (`Option` alone would read it as an absent attribute), so it is refused as a wrong shape.
 pub fn keep_raw<'de, Source: Deserializer<'de>>(source: Source) -> Result<Option<&'de RawValue>, Source::Error> {
     <&RawValue>::deserialize(source).map(Some)
@@ -422,4 +436,29 @@ pub fn read_captured<Source: Read>(source: Source, limits: &Limits) -> Result<Ca
 /// The entries alone, for the posture checks that need no capture time.
 pub fn read_snapshot<Source: Read>(source: Source, limits: &Limits) -> Result<Snapshot, SnapshotError> {
     read_captured(source, limits).map(|read| read.snapshot)
+}
+
+
+/// Lowercase hex SHA-256 of the body of a sealed snapshot.
+pub fn seal_digest(body: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(body))
+}
+
+
+/// The body followed by its seal suffix; the body is the compact object `{"captured":"..","count":N,"entries":[..]` without its closing brace.
+pub fn sealed_snapshot(body: &[u8]) -> Vec<u8> {
+    [body, SEAL_PREFIX, seal_digest(body).as_bytes(), SEAL_CLOSE].concat()
+}
+
+
+fn is_lower_hex(byte: &u8) -> bool {
+    byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)
+}
+
+
+/// The body and the 64 digest characters of a document that ends with exactly the 82 byte seal suffix, `None` otherwise (nothing is trimmed).
+pub fn split_seal(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (body, tail) = bytes.split_last_chunk::<SEAL_SUFFIX_BYTES>()?;
+    let digits = tail.as_slice().strip_prefix(SEAL_PREFIX)?.strip_suffix(SEAL_CLOSE)?;
+    digits.iter().all(is_lower_hex).then_some((body, digits))
 }
