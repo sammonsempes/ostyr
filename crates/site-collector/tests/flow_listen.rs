@@ -232,6 +232,7 @@ fn flow_settings() -> ListenerSettings {
         audit_file: None,
         spool_dir: None,
         agent_spool_file: None,
+        heartbeat_file: None,
         bind_failed: Arc::default(),
     }
 }

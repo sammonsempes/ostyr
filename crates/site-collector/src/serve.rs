@@ -2,17 +2,18 @@ use crate::agent_dir::open_agent_spool;
 use crate::error::{DropsUnavailable, ForwardError, ServeError};
 use crate::forward::{forward_error_kind, forward_pass, write_cursor};
 use crate::forward_model::{ForwardLimits, ForwardReport, MAX_AGENT_SPOOL_BYTES};
+use crate::heartbeat::{classify, heartbeat_tick, prepare_heartbeat};
 use crate::kernel_drops::{log_kernel_drops, socket_drops, socket_pending, start_mark};
 use crate::listen::{drain_queue, open_runtime, receive_buffer_len, receive_cycle};
 use crate::listen_model::{Bound, ListenerSettings, ListenerStats, Runtime, SharedSocket, MAX_CYCLES};
 use crate::listen_settings::{open_listener_engine_from, service_paths};
 use crate::serve_model::{
-    AdmissionDrops, Hooks, KernelMark, ServiceEvent, SocketDrops, SpoolDrops, TickMarks, ACTOR_ID, ADMISSION_LOSSES, DEBOUNCE_MILLIS, EVENT_POLL,
-    FIRST_YEAR, FORWARD_INTERVAL_MS, MAX_DRAIN_READS, MAX_EVENTS, MODULE_NAME, PROGRAM, SECONDS_PER_YEAR, SEGMENT_BYTES, TOTAL_BYTES,
+    AdmissionDrops, HeartbeatTrack, Hooks, KernelMark, ServiceEvent, SocketDrops, SpoolDrops, TickMarks, ACTOR_ID, ADMISSION_LOSSES, DEBOUNCE_MILLIS,
+    EVENT_POLL, FIRST_YEAR, FORWARD_INTERVAL_MS, MAX_DRAIN_READS, MAX_EVENTS, MODULE_NAME, PROGRAM, SECONDS_PER_YEAR, SEGMENT_BYTES, TOTAL_BYTES,
 };
 use crate::spool::{open_spool, spool_stats, sync_range};
 use crate::spool_model::{Spool, SpoolConfig};
-use crate::types::{AuditOpenFn, DropsFn, EventFn, HookFn, Millis, NonblockingFn, NowFn, PendingFn};
+use crate::types::{AuditOpenFn, CursorWriter, DropsFn, EventFn, HookFn, Millis, NonblockingFn, NowFn, PendingFn, SyncFn};
 use core_audit::log::{append_declared, open_file_log};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::load::load_file;
@@ -128,15 +129,29 @@ pub fn log_admission_drops(listen: &str, drops: &AdmissionDrops) {
 
 /// Every forward interval: the forward pass when the agent spool is set, then the spool, admission and kernel loss deltas.
 pub fn forward_tick(runtime: &mut Runtime, agent_spool: Option<&Path>, max_records: usize, marks: &mut TickMarks, listener: (&Arc<Bound>, DropsFn)) {
+    forward_tick_with(runtime, agent_spool, max_records, marks, listener, (write_cursor, sync_range));
+}
+
+
+/// `forward_tick` with the cursor writer and the sync injected; the health of the pass lands in `marks.health`.
+pub fn forward_tick_with(
+    runtime: &mut Runtime,
+    agent_spool: Option<&Path>,
+    max_records: usize,
+    marks: &mut TickMarks,
+    listener: (&Arc<Bound>, DropsFn),
+    io: (CursorWriter, SyncFn),
+) {
     if let Some(path) = agent_spool {
         let limits = ForwardLimits {
             kind: runtime.applied.kind,
             max_records,
             agent_spool_max_bytes: MAX_AGENT_SPOOL_BYTES,
         };
-        let outcome = forward_pass(&mut runtime.spool, path, &limits, OffsetDateTime::now_utc(), write_cursor, sync_range);
+        let outcome = forward_pass(&mut runtime.spool, path, &limits, OffsetDateTime::now_utc(), io.0, io.1);
         let templates = format!("{:?}", runtime.templates.stats);
         log_forward(&outcome, &templates);
+        marks.health = classify(&outcome, runtime.stats.receive_errors, marks.stats.receive_errors);
     }
     log_losses(runtime, marks, listener);
 }
@@ -195,15 +210,17 @@ pub fn receive_and_forward(
     engine: &ReloadEngine<ListenerSettings>,
     shared: &SharedSocket,
     shutdown: &AtomicBool,
-    agent_spool: Option<&Path>,
+    targets: (Option<&Path>, Option<&Path>),
     before_forward: &HookFn,
     start: (KernelMark, Instant),
 ) -> TickMarks {
+    let (agent_spool, heartbeat) = targets;
     let (kernel_start, started) = start;
     let now = || elapsed_millis(started);
     let mut buffer = vec![0u8; receive_buffer_len(runtime.applied.kind)];
     let mut recv = |target: &mut [u8]| shared.bound.load().socket.recv_from(target);
     let mut last_forward: Option<Millis> = None;
+    let mut track = HeartbeatTrack::default();
     let mut marks = TickMarks {
         kernel: kernel_start,
         ..TickMarks::default()
@@ -220,6 +237,9 @@ pub fn receive_and_forward(
                 &mut marks,
                 (&current, socket_drops),
             );
+            heartbeat
+                .into_iter()
+                .for_each(|path| heartbeat_tick(&mut track, path, marks.health, (now(), SystemTime::now())));
             last_forward = Some(now());
         }
     });
@@ -291,6 +311,7 @@ pub fn run_service(args: &[String], events: &EventFn, hooks: &Hooks) -> Result<L
     let first: ListenerSettings = load_file(&settings_path)?;
     let paths = service_paths(&first)?;
     let agent_spool = paths.agent_spool_file.as_deref().map(open_agent_spool).transpose()?;
+    let heartbeat = prepare_heartbeat(&settings_path, &paths)?;
     let audit = (hooks.open_audit)(&paths.audit_file)?;
     let (opened, shared) = open_listener_engine_from(first, settings_path.clone(), audit, service_context(&settings_path))?;
     let engine = Arc::new(opened);
@@ -326,7 +347,7 @@ pub fn run_service(args: &[String], events: &EventFn, hooks: &Hooks) -> Result<L
                 &engine,
                 &shared,
                 &shutdown,
-                spool_file,
+                (spool_file, heartbeat.as_deref()),
                 hooks.before_forward,
                 (kernel_start, started),
             );

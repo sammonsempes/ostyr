@@ -14,6 +14,7 @@ pub mod flow_model;
 pub mod forward;
 pub mod forward_model;
 pub mod frame;
+pub mod heartbeat;
 #[cfg(unix)]
 pub mod kernel_drops;
 pub mod listen;

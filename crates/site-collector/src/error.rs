@@ -90,6 +90,10 @@ pub enum ListenError {
     StartOnly(&'static str),
     #[error("the settings file must name {0}")]
     MissingPath(&'static str),
+    #[error("heartbeat_file needs agent_spool_file: with no agent spool nothing is forwarded")]
+    HeartbeatWithoutAgentSpool,
+    #[error("heartbeat_file {0}")]
+    BadHeartbeat(&'static str),
     #[error("the admission limits are invalid")]
     Limits(#[from] ConfigError),
     #[error("the settings file cannot be loaded")]
@@ -173,6 +177,8 @@ pub enum ServeError {
     Spool(#[from] SpoolError),
     #[error("the agent spool directory is refused")]
     AgentSpool(#[from] agent_channel::error::AppError),
+    #[error("the heartbeat file is refused")]
+    Heartbeat(#[from] core_config::heartbeat::HeartbeatError),
     #[error("the audit file cannot be opened")]
     Audit(#[from] core_audit::error::AuditError),
     #[error("the settings file cannot be watched")]
