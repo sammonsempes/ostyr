@@ -11,6 +11,7 @@ pub mod fetch_error;
 pub mod fetch_model;
 pub mod fetch_settings;
 pub mod focus;
+pub mod heartbeat;
 pub mod ledger;
 pub mod listing;
 pub mod load;

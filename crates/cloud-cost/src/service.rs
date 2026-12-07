@@ -3,6 +3,7 @@
 use crate::budget::load_budgets;
 use crate::fetch_model::FetchSettings;
 use crate::fetch_settings::{parse_fetch_settings, validate_settings};
+use crate::heartbeat::check_snapshot;
 use crate::model::Budgets;
 use crate::settings::{validate_config, CostLoadConfig};
 use core_audit::tenant::AUDIT_TENANT;
@@ -35,7 +36,7 @@ pub const MAX_INTERVAL_SECONDS: u64 = 86_400;
 pub const STATE_DIGEST_CHARS: usize = 16;
 
 
-/// Start-only: every key but `interval_seconds`. The three named files are read again at each reload; their paths are fixed.
+/// Start-only: every key but `interval_seconds`, the optional `heartbeat_file` included. The three named files are read again at each reload; their paths are fixed.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceSettings {
@@ -46,6 +47,8 @@ pub struct ServiceSettings {
     pub budgets_file: PathBuf,
     pub clickhouse_settings: PathBuf,
     pub interval_seconds: u64,
+    #[serde(default)]
+    pub heartbeat_file: Option<PathBuf>,
 }
 
 
@@ -176,10 +179,11 @@ pub fn live_loader(file: PathBuf, baseline: ServiceSettings) -> Box<LoaderFn<Liv
         if start_only_changed(&baseline, &settings) {
             Err(setting_error(
                 "start-only",
-                "tenant, pg_settings, audit_file, sources_file, budgets_file and clickhouse_settings are read at start only, restart the service to change them",
+                "tenant, pg_settings, audit_file, sources_file, budgets_file, clickhouse_settings and heartbeat_file are read at start only, restart the service to change them",
             ))
         } else {
             let live = read_live(&settings)?;
+            check_snapshot(&file, &settings, &live, None).map_err(|reason| setting_error("heartbeat_file", reason))?;
             let mut held = secrets.lock().unwrap_or_else(PoisonError::into_inner);
             let start_dir = held.get_or_insert_with(|| live.fetch.secrets_dir.clone());
             if *start_dir == live.fetch.secrets_dir {

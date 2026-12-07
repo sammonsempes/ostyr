@@ -59,13 +59,18 @@ pub fn settings_of(rig: &Rig, interval: u64) -> ServiceSettings {
         budgets_file: at(rig, "budgets.yaml"),
         clickhouse_settings: at(rig, "clickhouse.yaml"),
         interval_seconds: interval,
+        heartbeat_file: None,
     }
 }
 
 
 pub fn service_text(settings: &ServiceSettings) -> String {
+    let heartbeat = settings
+        .heartbeat_file
+        .as_ref()
+        .map_or_else(String::new, |path| format!("heartbeat_file: {}\n", path.display()));
     format!(
-        "tenant: {}\npg_settings: {}\naudit_file: {}\nsources_file: {}\nbudgets_file: {}\nclickhouse_settings: {}\ninterval_seconds: {}\n",
+        "tenant: {}\npg_settings: {}\naudit_file: {}\nsources_file: {}\nbudgets_file: {}\nclickhouse_settings: {}\ninterval_seconds: {}\n{heartbeat}",
         settings.tenant,
         settings.pg_settings.display(),
         settings.audit_file.display(),
