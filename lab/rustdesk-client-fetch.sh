@@ -6,7 +6,7 @@
 set -euo pipefail
 
 readonly RUSTDESK_VERSION="1.5.3"
-readonly RUSTDESK_SHA256="${LAB_RUSTDESK_SHA256:-81096d2f65fd43352540c351bca15bb0712a2a6f9efa4c95e9fff25cb97b3b81}"
+readonly RUSTDESK_SHA256="81096d2f65fd43352540c351bca15bb0712a2a6f9efa4c95e9fff25cb97b3b81"
 readonly RUSTDESK_FILE="rustdesk-$RUSTDESK_VERSION-x86_64.deb"
 readonly RELEASE_URL="https://github.com/rustdesk/rustdesk/releases/download/$RUSTDESK_VERSION/$RUSTDESK_FILE"
 readonly MIRROR_URL="https://downloads.sourceforge.net/project/rustdesk.mirror/$RUSTDESK_VERSION/$RUSTDESK_FILE"

@@ -23,6 +23,13 @@ readonly READY_ATTEMPTS=30
 readonly AUDIT_ATTEMPTS=24
 readonly AUDIT_DELAY_SECONDS=5
 readonly HEARTBEAT_BYTES=21
+readonly LAN_DISCOVERY_PORT=21119
+readonly PRIVILEGED_PORT_LIMIT=1024
+readonly MAX_RANDOM_UDP_PORTS=2
+readonly RETRY_DELAYS="0 1 3 7 15"
+readonly RETRY_TOLERANCE_SECONDS=0.5
+readonly MIN_DISTINCT_OPENINGS=2
+readonly WORLD_WRITABLE_SOCKETS=4
 readonly LINK_FORMS=("connection/new/@ID@?password=@PASSWORD@" "@ID@" "connection/new/@ID@")
 
 task_id="${1:?usage: rd-client-probe.sh <task-id> <gate binary> <relay_token example>}"
@@ -82,9 +89,47 @@ true'
 restart_client() { vm_script "$1" "$CLIENT_RESTART"; }
 
 listeners() {
-    local name="$1"
+    local name="$1" label="$2"
     vm "$name" "sudo ss -H -tulpn" | awk '$5 !~ /^(127\.|\[::1\]|::1)/ {name = $NF; sub(/.*\(\("/, "", name); sub(/".*/, "", name); print "  " $1, $2, $5, name}' | sort -u |
-        tee -a "$output"
+        tee -a "$output" >"$work/sockets-$name-$label.txt"
+}
+
+socket_set_ok() {
+    awk -v mode="$2" -v discovery="$LAN_DISCOVERY_PORT" -v privileged="$PRIVILEGED_PORT_LIMIT" -v maxrandom="$MAX_RANDOM_UDP_PORTS" '
+        { count = split($3, parts, ":"); port = parts[count] + 0
+          if ($4 == "sshd" || $4 == "systemd-network") next
+          rustdesk++
+          if ($4 != "rustdesk" || $1 ~ /^tcp/) bad = 1; else if (port == discovery) found = 1; else if (port >= privileged) random++; else bad = 1 }
+        END { if (mode == "none") exit !(!bad && rustdesk == 0); exit !(!bad && found && random >= 1 && random <= maxrandom) }' "$1"
+}
+
+retry_delays_ok() {
+    sed -n -E 's/.* opened at \+([0-9.]+)s$/\1/p' "$1" | awk -v set="$RETRY_DELAYS" -v tolerance="$RETRY_TOLERANCE_SECONDS" -v minimum="$MIN_DISTINCT_OPENINGS" '
+        BEGIN { members = split(set, allowed, " ") }
+        { matched = 0; for (i = 1; i <= members; i++) { gap = $1 - allowed[i]; if (gap < 0) gap = -gap; if (gap <= tolerance) { matched = i } }
+          if (!matched) bad = 1; else seen[matched] = 1 }
+        END { for (key in seen) distinct++; exit !(NR > 0 && !bad && distinct >= minimum) }'
+}
+
+ipc_sockets_ok() {
+    local socket found=0
+    for socket in ipc_service ipc_uinput_control ipc_uinput_keyboard ipc_uinput_mouse; do
+        if grep -q -E "^ +srw-rw-rw- root:root /tmp/RustDesk-service/$socket\$" "$1"; then
+            found=$((found + 1))
+        fi
+    done
+    test "$found" = "$WORLD_WRITABLE_SOCKETS"
+}
+
+copy_to() {
+    local name="$1"
+    shift
+    timeout "$SSH_TIMEOUT" scp "${ssh_options[@]}" "$@" "${user[$name]}@${address[$name]}:/tmp/"
+}
+
+decode_on_relay() {
+    copy_to relay "$here/rd-frame-fields.py"
+    vm relay "sudo python3 -I /tmp/rd-frame-fields.py /tmp/m/$1 $RELAY_PORT"
 }
 
 extra_tcp_listeners() {
@@ -110,12 +155,13 @@ cleanup_leaks() {
     check "no password, peer id or RustDesk key text in the probe output" test "$leaks" = 0
 }
 
+"$here/rd-probe-static.sh" "$here" || die "the static checks of the probe failed"
 password="$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 
 say "== (a) pinned client: second channel on the host, then the release host from each VM"
 "$here/../rustdesk-client-fetch.sh" host "$work/deb" | tee -a "$output"
 for name in device viewer; do
-    scp "${ssh_options[@]}" "$here/../rustdesk-client-fetch.sh" "${user[$name]}@${address[$name]}:/tmp/"
+    copy_to "$name" "$here/../rustdesk-client-fetch.sh"
     say "$name: $(vm_script "$name" 'sudo bash /tmp/rustdesk-client-fetch.sh vm 2>&1 | grep -E "^(rustdesk deb sha256|rustdesk [0-9])"' | tr '\n' ' ')"
 done
 
@@ -128,20 +174,23 @@ done
 say "== (f) sockets at rest: the client service alone, default options"
 for name in device viewer; do
     say "$name service only:"
-    listeners "$name"
+    listeners "$name" service
+    check "$name: the service alone opens no socket off loopback" socket_set_ok "$work/sockets-$name-service.txt" none
 done
 say "== (f) the client UI started, default options"
 for name in device viewer; do
     restart_client "$name"
     say "$name default options:"
-    listeners "$name"
+    listeners "$name" default
+    check "$name: the UI opens udp $LAN_DISCOVERY_PORT and random udp ports only, no tcp" socket_set_ok "$work/sockets-$name-default.txt" ui
 done
 for option in direct-server enable-lan-discovery; do
     for name in device viewer; do
         vm "$name" "sudo rustdesk --option $option N"
         restart_client "$name"
         say "$name with $option=N:"
-        listeners "$name"
+        listeners "$name" "$option"
+        check "$name with $option=N: the same socket set" socket_set_ok "$work/sockets-$name-$option.txt" ui
     done
 done
 vm device "sudo rustdesk --option allow-always-relay Y; sudo env DISPLAY=:99 rustdesk --password $password >/dev/null 2>&1 || true"
@@ -152,8 +201,8 @@ vm relay "sudo mkdir -p /tmp/m && sudo chmod 1777 /tmp/m; P=\$(sudo ss -H -tlpn 
 vm relay "cd /tmp/m && sudo -b timeout $CAPTURE_SECONDS /opt/ostyr/rustdesk/hbbr -k _ -p $RELAY_PORT >/tmp/m/hbbr-key.log 2>&1 </dev/null; sleep 1"
 capture_start relay keyed.pcap "tcp port $RELAY_PORT"
 stock_connect "$LINK_WAIT"
-vm relay "sudo cat /tmp/m/keyed.pcap" >"$work/keyed.pcap"
-python3 -I "$here/rd-frame-fields.py" "$work/keyed.pcap" "$RELAY_PORT" | tee -a "$output" >"$work/keyed.txt"
+decode_on_relay keyed.pcap | tee -a "$output" >"$work/keyed.txt"
+check "the connections open at the measured retry delays ($RETRY_DELAYS s)" retry_delays_ok "$work/keyed.txt"
 check "hbbr with -k _ refuses the stock halves" vm relay "grep -q 'Relay authentication failed' /tmp/m/hbbr-key.log"
 check "the device half sends no id (field 1) and no token (field 8) in its first frame" grep -q -E '^  first to-relay: frame length [0-9]+ fields 18:len=[0-9]+ \{2:len=36 6:len=44\}$' "$work/keyed.txt"
 check "the viewer half sends id, uuid and licence key (fields 1, 2, 6)" grep -q -E '\{1:len=[0-9]+ 2:len=36 6:len=44\}' "$work/keyed.txt"
@@ -170,11 +219,11 @@ say "viewer session: relay requests $before then $(relay_requests); both halves 
 say "(f) during the session:"
 for name in device viewer; do
     say "$name:"
-    listeners "$name"
+    listeners "$name" session
+    check "$name during the session: the same socket set" socket_set_ok "$work/sockets-$name-session.txt" ui
 done
 check "no tcp listener but sshd on the device and the viewer during the session" test "$(extra_tcp_listeners device)$(extra_tcp_listeners viewer)" = 00
-vm relay "sudo cat /tmp/m/open.pcap" >"$work/open.pcap"
-python3 -I "$here/rd-frame-fields.py" "$work/open.pcap" "$RELAY_PORT" | tee -a "$output" >"$work/open.txt"
+decode_on_relay open.pcap | tee -a "$output" >"$work/open.txt"
 check "an idle session sends $HEARTBEAT_BYTES-byte packets in both directions, about once a second" test "$(grep -o " [+0-9.s]*:[tf]$HEARTBEAT_BYTES" "$work/open.txt" | wc -l)" -ge "$MIN_HEARTBEATS"
 packets_between="$(vm viewer "sudo tcpdump -nr /tmp/m/direct.pcap 2>/dev/null | wc -l")"
 check "no packet between the device and the viewer during the session ($packets_between seen)" test "$packets_between" = 0
@@ -190,14 +239,16 @@ for body in (b\"x\" * $OVERSIZE_FRAME_BYTES, b\"\\x08\\x01\" * $CAP_FIELDS):
     s.close()
 '"
 sleep 2
-vm relay "sudo cat /tmp/m/hostile.pcap" >"$work/hostile.pcap"
-python3 -I "$here/rd-frame-fields.py" "$work/hostile.pcap" "$RELAY_PORT" | tee -a "$output" >"$work/hostile.txt"
+decode_on_relay hostile.pcap | tee -a "$output" >"$work/hostile.txt"
 check "the oversize frame is refused by length" grep -q "refused: frame length $OVERSIZE_FRAME_BYTES over 1024" "$work/hostile.txt"
 check "the frame with too many fields is not described" grep -q 'over the field cap' "$work/hostile.txt"
 
 say "== (g) local IPC sockets and config files on the device (mode owner:group path)"
-vm device "sudo find /tmp -maxdepth 2 -path '/tmp/RustDesk*' -printf '%M %u:%g %p\n' | sort | sed 's/^/  /'; sudo find /root/.config/rustdesk /home/ubuntu/.config/rustdesk -printf '%M %u:%g %p\n' | sort | sed 's/^/  /'" | tee -a "$output"
-say "world-writable sockets: $(vm device "sudo find /tmp -maxdepth 2 -path '/tmp/RustDesk*' -type s -perm -0002 | wc -l")"
+vm device "sudo find /tmp -maxdepth 2 -path '/tmp/RustDesk*' -printf '%M %u:%g %p\n' | sort | sed 's/^/  /'; sudo find /root/.config/rustdesk /home/ubuntu/.config/rustdesk -printf '%M %u:%g %p\n' | sort | sed 's/^/  /'" | tee -a "$output" >"$work/ipc.txt"
+world_writable="$(vm device "sudo find /tmp -maxdepth 2 -path '/tmp/RustDesk*' -type s -perm -0002 | wc -l")"
+say "world-writable sockets: $world_writable"
+check "the four /tmp/RustDesk-service sockets are srw-rw-rw- as measured" ipc_sockets_ok "$work/ipc.txt"
+check "exactly $WORLD_WRITABLE_SOCKETS world-writable sockets" test "$world_writable" = "$WORLD_WRITABLE_SOCKETS"
 
 say "== (h) deep link forms on the viewer (relay requests before and after, where the password text lands)"
 for form in "${LINK_FORMS[@]}"; do
@@ -225,8 +276,8 @@ keys:
     not_after: $(($(date +%s) + CAPTURE_SECONDS))
     revoked: false
 EOF
-scp "${ssh_options[@]}" "$gate_binary" "$work/rd-relay-keys.yaml" "$images_dir/ostyr-rd-gate.service" "$images_dir/rd-gate.yaml.in" "$images_dir/ostyr-rd-gate-start" \
-    "$images_dir/ostyr-rustdesk-start" "$images_dir/ostyr-rustdesk.nft" "${user[relay]}@$relay_address:/tmp/"
+copy_to relay "$gate_binary" "$work/rd-relay-keys.yaml" "$images_dir/ostyr-rd-gate.service" "$images_dir/rd-gate.yaml.in" "$images_dir/ostyr-rd-gate-start" \
+    "$images_dir/ostyr-rustdesk-start" "$images_dir/ostyr-rustdesk.nft"
 vm relay "id ostyr-rd-gate >/dev/null 2>&1 || sudo useradd --system --home-dir /var/lib/ostyr-rd-gate --no-create-home --shell /usr/sbin/nologin ostyr-rd-gate; \
     sudo install -m 755 /tmp/ostyr-rd-gate /usr/local/bin/ostyr-rd-gate && sudo install -d -m 755 /etc/ostyr && \
     sudo install -m 644 /tmp/rd-relay-keys.yaml /etc/ostyr/rd-relay-keys.yaml && sudo install -m 644 /tmp/rd-gate.yaml.in /etc/ostyr/rd-gate.yaml.in && \
@@ -253,6 +304,7 @@ audit_reasons | tee -a "$output"
 check "the audit names the device half as bad_peer and the viewer half as malformed" test "$(audit_reasons | grep -c -E 'bad_peer|malformed')" = 2
 
 cleanup_leaks
+check "no raw pcap, peer id, uuid or RustDesk key text in the host scratch directory" "$here/rd-scratch-check.sh" "$work" "$device_id" "$relay_key" "$password"
 say "artefacts: $work"
 ((failures == 0)) || die "$failures check(s) failed"
 say "all rd-client probe checks passed"

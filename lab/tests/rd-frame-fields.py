@@ -14,6 +14,11 @@ MAX_PACKETS = 40
 MAX_PCAP_BYTES = 64 * 1024 * 1024
 ETHERNET = 1
 PCAP_MAGIC = 0xA1B2C3D4
+PCAP_HEADER = 24
+RECORD_HEADER = 16
+IP_MINIMUM = 20
+TCP_MINIMUM = 20
+MALFORMED = "rd-frame-fields: malformed pcap"
 ETHERNET_HEADER = 14
 IPV4_ETHERTYPE = 0x0800
 TCP_PROTOCOL = 6
@@ -87,21 +92,31 @@ def describe_frame(payload):
 def packets(path, port):
     with open(path, "rb") as handle:
         data = handle.read(MAX_PCAP_BYTES)
-    magic, _, _, _, _, _, linktype = struct.unpack("<IHHiIII", data[:24])
+    if len(data) < PCAP_HEADER:
+        raise SystemExit(MALFORMED)
+    magic, _, _, _, _, _, linktype = struct.unpack("<IHHiIII", data[:PCAP_HEADER])
     if magic != PCAP_MAGIC or linktype != ETHERNET:
         raise SystemExit("only classic little-endian ethernet pcap is read")
-    position = 24
-    while position + 16 <= len(data):
-        seconds, micros, captured, _ = struct.unpack("<IIII", data[position:position + 16])
-        frame = data[position + 16:position + 16 + captured]
-        position += 16 + captured
-        if len(frame) < ETHERNET_HEADER + 20 or struct.unpack(">H", frame[12:14])[0] != IPV4_ETHERTYPE:
+    position = PCAP_HEADER
+    while position < len(data):
+        if position + RECORD_HEADER > len(data):
+            raise SystemExit(MALFORMED)
+        seconds, micros, captured, _ = struct.unpack("<IIII", data[position:position + RECORD_HEADER])
+        if position + RECORD_HEADER + captured > len(data):
+            raise SystemExit(MALFORMED)
+        frame = data[position + RECORD_HEADER:position + RECORD_HEADER + captured]
+        position += RECORD_HEADER + captured
+        if len(frame) < ETHERNET_HEADER + IP_MINIMUM or struct.unpack(">H", frame[12:14])[0] != IPV4_ETHERTYPE:
             continue
         ip = frame[ETHERNET_HEADER:]
         ip_length = (ip[0] & 15) * 4
+        if ip_length < IP_MINIMUM or ip_length > len(ip) or struct.unpack(">H", ip[2:4])[0] < ip_length:
+            raise SystemExit(MALFORMED)
         if ip[9] != TCP_PROTOCOL:
             continue
         tcp = ip[ip_length:]
+        if len(tcp) < TCP_MINIMUM or (tcp[12] >> 4) * 4 < TCP_MINIMUM or (tcp[12] >> 4) * 4 > len(tcp):
+            raise SystemExit(MALFORMED)
         source_port, destination_port, sequence = struct.unpack(">HHI", tcp[:8])
         flags = tcp[13]
         payload = tcp[(tcp[12] >> 4) * 4:struct.unpack(">H", ip[2:4])[0] - ip_length]
