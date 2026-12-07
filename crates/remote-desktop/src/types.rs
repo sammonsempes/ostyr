@@ -44,6 +44,10 @@ pub type NowFn = fn() -> u64;
 pub type KeepaliveFn = fn(&TcpStream) -> io::Result<()>;
 
 
+/// Binds a non-blocking listener on the given address.
+pub type BindFn = fn(SocketAddr) -> io::Result<std::net::TcpListener>;
+
+
 pub type SharedStop = Shared<ShutdownSignal>;
 
 
