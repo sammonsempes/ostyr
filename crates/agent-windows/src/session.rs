@@ -24,6 +24,10 @@ pub const AGENT_CYCLE_SECONDS: u64 = 5;
 pub const MAX_FAILURE_CHARS: usize = 200;
 
 
+/// Start of the visible cut marker a logged cause carries when it was longer than `MAX_FAILURE_CHARS`.
+pub const FAILURE_CUT_MARKER: &str = "...[cut";
+
+
 /// The production pause: a real sleep.
 pub fn sleep_pause(delay: Duration) -> PauseFuture {
     Box::pin(tokio::time::sleep(delay))
@@ -59,12 +63,18 @@ pub enum Ended {
 }
 
 
-/// The refusal of a run is logged once per distinct cause, never once per cycle; the text is cut at `MAX_FAILURE_CHARS`.
+/// The refusal of a run is logged once per distinct cause, never once per cycle; the logged text is cut at `MAX_FAILURE_CHARS` and then says how many characters were omitted.
 pub fn note_failure(last: &mut Option<String>, failure: &str) -> bool {
     let cut: String = failure.chars().take(MAX_FAILURE_CHARS).collect();
     let fresh = last.as_deref() != Some(cut.as_str());
+    let omitted = failure.chars().count().saturating_sub(MAX_FAILURE_CHARS);
+    let logged = if omitted > 0 {
+        format!("{cut}{FAILURE_CUT_MARKER}, {omitted} characters omitted]")
+    } else {
+        cut.clone()
+    };
     if fresh {
-        warn!(failure = cut, "agent run failed");
+        warn!(failure = logged, "agent run failed");
         *last = Some(cut);
     }
     fresh
