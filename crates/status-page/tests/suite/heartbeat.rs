@@ -742,3 +742,31 @@ async fn a_failed_state_read_is_a_round_that_is_not_healthy_and_a_good_one_is() 
     assert!(round.state.held_read.load_full().is_some());
     Ok(())
 }
+
+
+const A_DAY_SECONDS: u64 = 86_400;
+
+
+const TWO_PERIODS_AND_A_SECOND: u64 = 121;
+
+
+#[test]
+fn the_steps_sum_to_the_planned_pause_each_within_one_period() -> TestResult {
+    let remainder = pause_steps(TWO_PERIODS_AND_A_SECOND).collect::<Vec<_>>();
+    assert_eq!(remainder, vec![HEARTBEAT_PERIOD_SECONDS, HEARTBEAT_PERIOD_SECONDS, 1]);
+    let day = pause_steps(A_DAY_SECONDS).collect::<Vec<_>>();
+    assert_eq!(day.iter().sum::<u64>(), A_DAY_SECONDS);
+    assert!(day.iter().all(|step| *step <= HEARTBEAT_PERIOD_SECONDS && *step > 0));
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_healthy_pause_lasts_exactly_the_interval_on_the_paused_clock() -> TestResult {
+    let mut healthy = new_heartbeat(None);
+    adopt_round(&mut healthy, None);
+    let started = Instant::now();
+    timeout(HANG_GUARD, pause_beating(&mut healthy, TWO_PERIODS_AND_A_SECOND)).await?;
+    assert_eq!(started.elapsed(), Duration::from_secs(TWO_PERIODS_AND_A_SECOND));
+    Ok(())
+}

@@ -37,6 +37,9 @@ const SIXTY: u64 = 60;
 const THIRTY: u64 = 30;
 
 
+const TWO_PERIODS_AND_A_SECOND: u64 = 121;
+
+
 const A_STEP_AND_A_HALF: u64 = 90;
 
 
@@ -149,5 +152,22 @@ fn the_pause_is_cut_in_heartbeat_periods_and_touches_after_each_step() -> TestRe
     let mut without = healthy(None);
     runtime.block_on(pause_beating(recording_wait, seconds, &mut never, &mut without))?;
     assert_eq!(marks_of(root)?, [format!("00000-{}-untouched", SIXTY + A_STEP_AND_A_HALF)]);
+    restart_marks(root)?;
+    let mut remainder = healthy(Some(&beat_of(root)));
+    age(&beat_of(root))?;
+    runtime.block_on(pause_beating(
+        recording_wait,
+        Duration::from_secs(TWO_PERIODS_AND_A_SECOND),
+        &mut never,
+        &mut remainder,
+    ))?;
+    assert_eq!(
+        marks_of(root)?,
+        [
+            format!("00000-{SIXTY}-untouched"),
+            format!("00001-{SIXTY}-touched"),
+            "00002-1-touched".to_string()
+        ]
+    );
     Ok(())
 }
