@@ -11,6 +11,7 @@ use backup_monitor::borg::private_handle;
 use backup_monitor::check::{CheckError, RepositoryCheck, RoundOutcome};
 use backup_monitor::declarations::load_declarations;
 use backup_monitor::error::{BackupError, RestoreStoreError};
+use backup_monitor::heartbeat::new_heartbeat;
 use backup_monitor::model::{Limits, Listing, SkipReason};
 use backup_monitor::report::report_directory;
 use backup_monitor::secrets::open_secrets_dir;
@@ -117,7 +118,7 @@ const NO_CONNECTION_PORT: u16 = 1;
 const WORLD_READABLE: u32 = 0o755;
 
 
-const SETTING_COUNT: usize = 8;
+const SETTING_COUNT: usize = 9;
 
 
 const DIGEST_LENGTH: usize = 64;
@@ -386,6 +387,10 @@ fn the_settings_are_bounded_and_only_the_intervals_are_live() -> TestResult {
     assert!(start_only_changed(
         &base,
         &with(|settings| settings.declarations_file = PathBuf::from("/x"))
+    ));
+    assert!(start_only_changed(
+        &base,
+        &with(|settings| settings.heartbeat_file = Some(PathBuf::from("/x")))
     ));
     assert_eq!(settings_state(&base).len(), SETTING_COUNT);
     Ok(())
@@ -883,7 +888,7 @@ async fn a_failing_interrupt_wait_is_an_error_in_a_round_and_while_waiting() -> 
     drop(sender);
     let late: InterruptWait = interrupt_from(receiver);
     let stop = AtomicBool::new(false);
-    let other = run_job(|| (), &stop, &mut late_failure()).await;
+    let other = run_job(|| (), &stop, &mut late_failure(), &mut new_heartbeat(None)).await;
     assert!(other.is_err());
     drop(late);
     Ok(())
@@ -899,7 +904,7 @@ fn late_failure() -> InterruptWait {
 async fn a_job_that_ends_first_returns_its_value_not_interrupted() -> TestResult {
     let stop = AtomicBool::new(false);
     let mut wait = never();
-    let (value, interrupted) = run_job(|| THREE, &stop, &mut wait).await?;
+    let (value, interrupted) = run_job(|| THREE, &stop, &mut wait, &mut new_heartbeat(None)).await?;
     assert_eq!((value, interrupted), (THREE, false));
     assert!(!stop.load(Ordering::SeqCst));
     Ok(())

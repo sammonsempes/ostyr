@@ -20,6 +20,11 @@ if [ -e "$dir/block" ] && [ "$(cat "$dir/block")" = "$verb" ]; then
 fi
 if [ -e "$dir/delay" ]; then sleep "$(cat "$dir/delay")"; fi
 if [ -e "$dir/fail_$verb" ]; then exit 1; fi
+if [ -e "$dir/dead" ]; then
+  case "$*" in
+  *"$(cat "$dir/dead")"*) exit 1 ;;
+  esac
+fi
 case "$verb" in
 dump) cat "$dir/canary" ;;
 list) cat "$dir/list.txt" ;;
