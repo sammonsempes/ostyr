@@ -32,3 +32,7 @@ cdn.winget.microsoft.com
 storeedgefd.dsx.mp.microsoft.com
 cdn.powershellgallery.com
 chromium.googlesource.com
+go.dev
+proxy.golang.org
+sum.golang.org
+storage.googleapis.com

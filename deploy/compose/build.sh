@@ -9,10 +9,8 @@ REPO_DIR="$(dirname "$(dirname "$COMPOSE_DIR")")"
 OUT_DIR="$REPO_DIR/target/deploy-compose/image"
 DOWNLOAD_DIR="$REPO_DIR/target/deploy-compose/downloads"
 readonly COMPOSE_DIR REPO_DIR OUT_DIR DOWNLOAD_DIR
-readonly CADDY_DEB=caddy_2.6.2-6ubuntu0.24.04.3_amd64.deb
-readonly CADDY_DEB_URL="https://launchpad.net/ubuntu/+archive/primary/+files/$CADDY_DEB"
-readonly CADDY_DEB_SHA256=3a71aa97c7d85ea7a285717601306bf45d6f701073875ab689e893fabf6a819c
-readonly CADDY_BINARY_SHA256=9681d054b6e5137d53f6d027188b349e0603fd12ea6334bd0d49da6755432f1b
+readonly PINS_FILE="$REPO_DIR/lab/images/pins.tsv"
+readonly GO_PIN_ROW=waf-go
 export PATH="$HOME/.cargo/bin:$PATH"
 cd "$REPO_DIR"
 
@@ -20,34 +18,34 @@ digest_of() {
     sha256sum "$1" | cut -d' ' -f1
 }
 
-fetch_caddy() {
-    local deb="$DOWNLOAD_DIR/$CADDY_DEB" private binary="$OUT_DIR/waf/caddy"
+pin_field() {
+    awk -F'\t' -v row="$1" -v field="$2" '$1 == row {print $field}' "$PINS_FILE"
+}
+
+fetch_go() {
+    local url sha256 name tarball private="$OUT_DIR/waf/go.tar.gz"
+    sha256="$(pin_field "$GO_PIN_ROW" 2)"
+    name="$(pin_field "$GO_PIN_ROW" 3)"
+    url="$(pin_field "$GO_PIN_ROW" 5)"
     mkdir -p "$DOWNLOAD_DIR"
-    if [[ ! -f "$deb" ]]; then
-        curl --fail --silent --show-error --location --output "$deb.part" "$CADDY_DEB_URL"
-        mv "$deb.part" "$deb"
+    if [[ ! -f "$DOWNLOAD_DIR/$name" ]]; then
+        curl --fail --silent --show-error --location --output "$DOWNLOAD_DIR/$name.part" "$url"
+        mv "$DOWNLOAD_DIR/$name.part" "$DOWNLOAD_DIR/$name"
     fi
-    private="$(mktemp "$OUT_DIR/waf/caddy-deb.XXXXXX")"
-    cp "$deb" "$private"
-    if [[ "$(digest_of "$private")" != "$CADDY_DEB_SHA256" ]]; then
-        rm -f "$private" "$deb"
-        printf 'error: %s is not the Caddy package pinned in build.sh (SHA-256 mismatch), deleted\n' "$deb" >&2
+    tarball="$DOWNLOAD_DIR/$name"
+    cp "$tarball" "$private"
+    if [[ "$(digest_of "$private")" != "$sha256" ]]; then
+        rm -f "$private" "$tarball"
+        printf 'error: %s is not the Go toolchain pinned in lab/images/pins.tsv (SHA-256 mismatch), deleted\n' "$tarball" >&2
         exit 1
     fi
-    dpkg-deb --fsys-tarfile "$private" | tar -xOf - ./usr/bin/caddy >"$binary"
-    rm -f "$private"
-    if [[ "$(digest_of "$binary")" != "$CADDY_BINARY_SHA256" ]]; then
-        rm -f "$binary" "$deb"
-        printf 'error: the caddy binary of %s is not the one pinned in build.sh (SHA-256 mismatch), deleted with the package\n' "$deb" >&2
-        exit 1
-    fi
-    chmod 0755 "$binary"
 }
 
 build_waf_context() {
     mkdir -p "$OUT_DIR/waf/admin-state/admin" "$OUT_DIR/waf/waf-state/out" "$OUT_DIR/waf/waf-state/audit"
     chmod 0700 "$OUT_DIR/waf/admin-state" "$OUT_DIR/waf/admin-state/admin" "$OUT_DIR/waf/waf-state" "$OUT_DIR/waf/waf-state/out" "$OUT_DIR/waf/waf-state/audit"
-    fetch_caddy
+    fetch_go
+    cp -R "$COMPOSE_DIR/image/caddy" "$OUT_DIR/waf/caddy-build"
     cp target/release/ostyr-waf "$OUT_DIR/waf/ostyr-waf"
     chmod 0755 "$OUT_DIR/waf/ostyr-waf"
     cp "$COMPOSE_DIR/image/waf.Dockerfile" "$OUT_DIR/waf/Dockerfile"

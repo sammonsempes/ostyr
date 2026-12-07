@@ -7,7 +7,7 @@ set -euo pipefail
 COMPOSE_DIR="${1:?usage: waf-files-proof.sh <compose-dir>}"
 readonly COMPOSE_DIR
 readonly IMAGE=ostyr-waf:local
-readonly PINNED_BINARY=9681d054b6e5137d53f6d027188b349e0603fd12ea6334bd0d49da6755432f1b
+readonly PINNED_BINARY=8b918a3f946b31b7aa57dcf5fc6baa2ed762706b96aa6bbc614c72a5027dda98
 readonly NAME_PREFIX=waf-proof
 readonly APPLY_WAIT_ATTEMPTS=30
 scratch="$(mktemp -d)"
@@ -20,8 +20,13 @@ cleanup() {
 trap cleanup EXIT
 
 docker run --rm --entrypoint /usr/bin/caddy "$IMAGE" version
+docker run --rm --entrypoint /usr/bin/caddy "$IMAGE" list-modules >"$scratch/modules.txt"
+cmp "$scratch/modules.txt" "$(dirname "${BASH_SOURCE[0]}")/expected-caddy-modules.txt"
+printf 'caddy list-modules equals expected-caddy-modules.txt\n'
 docker create --name "$NAME_PREFIX-copy" --entrypoint /usr/bin/caddy "$IMAGE" >/dev/null
 docker cp "$NAME_PREFIX-copy:/usr/bin/caddy" "$scratch/caddy"
+docker cp "$NAME_PREFIX-copy:/usr/bin/caddy" - | tar -tvf - | tee "$scratch/caddy-entry.txt"
+grep -q '^-rwxr-xr-x 0/0 ' "$scratch/caddy-entry.txt"
 digest="$(sha256sum "$scratch/caddy" | cut -d' ' -f1)"
 printf 'caddy binary sha256 in the image: %s\n' "$digest"
 [[ "$digest" == "$PINNED_BINARY" ]]

@@ -37,6 +37,7 @@ inputs_fingerprint() {
     case "$image" in
         win11|ws2022-dc) files+=(windows) ;;
         rocky-*) files+=("keys/$image.asc") ;;
+        waf-crowdsec) files+=(../../deploy/compose/image/caddy) ;;
     esac
     [[ ! -d "$LAB_DIR/images/$image" ]] || files+=("$image")
     {
