@@ -16,6 +16,10 @@ pub const MAX_LIFETIME_SECONDS: u64 = 600;
 pub const MAX_SEQUENCE_ADVANCE: u64 = 1_000;
 
 
+/// Largest sequence a verifier adopts after a state loss (F022): the producers' bigint.
+pub const MAX_ADOPTED_SEQUENCE: u64 = i64::MAX as u64;
+
+
 pub const MAX_PACKAGES: usize = 256;
 
 
@@ -274,9 +278,18 @@ pub struct Sequences {
 }
 
 
-/// What one process remembers across the per-cycle verifiers: the first open, the newest accepted `issued_at`, the floor already logged.
+/// The newest sequence this process saved per key class; `None` until one was saved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AcceptedSequences {
+    pub routine: Option<u64>,
+    pub sensitive: Option<u64>,
+}
+
+
+/// What one process remembers across the per-cycle verifiers: the first open, the newest accepted `issued_at`, the floor already logged, the saved sequences.
 #[derive(Debug, Default)]
 pub struct FloorMemory {
+    pub accepted_sequences: AcceptedSequences,
     pub first_open: Option<u64>,
     pub accepted_max: Option<u64>,
     pub logged_floor: Option<u64>,
@@ -297,6 +310,7 @@ pub struct Verifier {
     pub keys: Arc<ReloadEngine<TrustedKeys>>,
     pub last_sequences: Mutex<Sequences>,
     pub issued_floor: u64,
+    pub absent: bool,
     pub memory: Arc<ResetMemory>,
     pub save: Box<SaveFn>,
 }

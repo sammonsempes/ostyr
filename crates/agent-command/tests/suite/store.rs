@@ -260,6 +260,7 @@ fn the_classes_have_independent_sequences_on_disk() -> TestResult {
 fn a_jump_over_the_cap_is_refused_without_advancing_anything() -> TestResult {
     let setup = setup()?;
     let state = setup.keys_path.with_file_name("sequence");
+    save_sequences(&state, &both(0))?;
     let verifier = open_verifier(
         crate::common::AGENT,
         crate::common::TENANT,
@@ -274,7 +275,7 @@ fn a_jump_over_the_cap_is_refused_without_advancing_anything() -> TestResult {
         assert!(matches!(refusal, Err(CommandError::SequenceJump)));
         Ok(())
     })?;
-    assert_eq!(load_sequences(&state)?, (Sequences::default(), true));
+    assert_eq!(load_sequences(&state)?, (both(0), false));
     assert!(verify_command(&verifier, &sensitive_envelope(&command(1, Action::Isolate))?, NOW).is_ok());
     assert!(verify_command(&verifier, &routine_envelope(&command(MAX_SEQUENCE_ADVANCE, Action::Ping))?, NOW).is_ok());
     assert_eq!(
@@ -283,7 +284,7 @@ fn a_jump_over_the_cap_is_refused_without_advancing_anything() -> TestResult {
             Sequences {
                 routine: MAX_SEQUENCE_ADVANCE,
                 sensitive: 1,
-                floor: OPEN_FLOOR,
+                floor: 0,
             },
             false
         )
@@ -500,7 +501,7 @@ fn an_accepted_issue_time_raises_the_floor_after_the_file_is_deleted() -> TestRe
     let reopened = open_at(&setup, &state, &memory, accepted_at + OPEN_GAP)?;
     assert_eq!(reopened.issued_floor, accepted_at + 1);
     assert!(refused_by_floor(&reopened, &envelope, accepted_at));
-    assert!(verify_command(&reopened, &issued(1, accepted_at + 1)?, accepted_at + 1).is_ok());
+    assert!(verify_command(&reopened, &issued(SECOND + 1, accepted_at + 1)?, accepted_at + 1).is_ok());
     Ok(())
 }
 
@@ -538,7 +539,7 @@ fn a_present_open_keeps_the_accepted_issue_time() -> TestResult {
     fs::remove_file(&state)?;
     let reopened = open_at(&setup, &state, &memory, accepted_at + OPEN_GAP)?;
     assert!(refused_by_floor(&reopened, &envelope, accepted_at));
-    assert!(verify_command(&reopened, &issued(1, accepted_at + 1)?, accepted_at + 1).is_ok());
+    assert!(verify_command(&reopened, &issued(SECOND, accepted_at + 1)?, accepted_at + 1).is_ok());
     Ok(())
 }
 
@@ -713,5 +714,214 @@ fn a_present_state_with_a_stored_floor_logs_nothing() -> TestResult {
         Ok(())
     })?;
     assert_eq!(count, 0);
+    Ok(())
+}
+
+
+const ADOPTED: u64 = 5_000;
+
+
+const FAR: u64 = MAX_SEQUENCE_ADVANCE + 1;
+
+
+fn sequence_of(result: Result<agent_command::model::Command, CommandError>) -> Option<CommandError> {
+    result.err()
+}
+
+
+fn adopt_open(setup: &Setup, state: &Path, memory: &Arc<ResetMemory>) -> Result<Verifier, StoreError> {
+    open_at(setup, state, memory, OPEN_NOW)
+}
+
+
+fn ping(sequence: u64) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    routine_envelope(&command(sequence, Action::Ping))
+}
+
+
+fn isolate(sequence: u64) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    sensitive_envelope(&command(sequence, Action::Isolate))
+}
+
+
+#[test]
+fn an_absent_state_adopts_a_high_sequence_once_then_the_cap_applies() -> TestResult {
+    let setup = setup()?;
+    let state = absent_path(&setup, "adopt-1");
+    let verifier = adopt_open(&setup, &state, &Arc::default())?;
+    assert!(verify_command(&verifier, &ping(ADOPTED)?, NOW).is_ok());
+    assert!(verify_command(&verifier, &ping(ADOPTED + 1)?, NOW).is_ok());
+    assert!(matches!(
+        sequence_of(verify_command(&verifier, &ping(ADOPTED + 1 + FAR)?, NOW)),
+        Some(CommandError::SequenceJump)
+    ));
+    assert_eq!(load_sequences(&state)?.0.routine, ADOPTED + 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_present_state_never_adopts() -> TestResult {
+    let setup = setup()?;
+    let state = absent_path(&setup, "adopt-2");
+    save_sequences(&state, &both(OPEN_GAP))?;
+    let verifier = adopt_open(&setup, &state, &Arc::default())?;
+    assert!(matches!(
+        sequence_of(verify_command(&verifier, &ping(ADOPTED)?, NOW)),
+        Some(CommandError::SequenceJump)
+    ));
+    assert!(matches!(
+        sequence_of(verify_command(&verifier, &isolate(ADOPTED)?, NOW)),
+        Some(CommandError::SequenceJump)
+    ));
+    Ok(())
+}
+
+
+#[test]
+fn adoption_then_deletion_resumes_from_memory_without_a_second_adoption() -> TestResult {
+    let setup = setup()?;
+    let state = absent_path(&setup, "adopt-3");
+    let memory = Arc::new(ResetMemory::default());
+    let first = adopt_open(&setup, &state, &memory)?;
+    assert!(verify_command(&first, &ping(ADOPTED)?, NOW).is_ok());
+    fs::remove_file(&state)?;
+    let reopened = adopt_open(&setup, &state, &memory)?;
+    let later = NOW + 1;
+    let replay = verify_command(&reopened, &issued(ADOPTED, later)?, later);
+    assert!(matches!(sequence_of(replay), Some(CommandError::ReplayedSequence)));
+    assert!(verify_command(&reopened, &issued(ADOPTED + 1, later)?, later).is_ok());
+    let jump = verify_command(&reopened, &issued(ADOPTED + 1 + FAR, later)?, later);
+    assert!(matches!(sequence_of(jump), Some(CommandError::SequenceJump)));
+    Ok(())
+}
+
+
+#[test]
+fn a_class_accepted_normally_then_deleted_does_not_adopt() -> TestResult {
+    let setup = setup()?;
+    let state = absent_path(&setup, "adopt-4");
+    save_sequences(&state, &both(0))?;
+    let memory = Arc::new(ResetMemory::default());
+    let first = adopt_open(&setup, &state, &memory)?;
+    assert!(verify_command(&first, &ping(1)?, NOW).is_ok());
+    fs::remove_file(&state)?;
+    let reopened = adopt_open(&setup, &state, &memory)?;
+    let later = NOW + 1;
+    let jump = verify_command(&reopened, &issued(ADOPTED, later)?, later);
+    assert!(matches!(sequence_of(jump), Some(CommandError::SequenceJump)));
+    assert!(verify_command(&reopened, &issued_sensitive(ADOPTED, later)?, later).is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn two_verifiers_on_one_memory_adopt_an_envelope_only_once() -> TestResult {
+    let setup = setup()?;
+    let state = absent_path(&setup, "adopt-5");
+    let memory = Arc::new(ResetMemory::default());
+    let first = adopt_open(&setup, &state, &memory)?;
+    let second = adopt_open(&setup, &state, &memory)?;
+    let envelope = ping(ADOPTED)?;
+    assert!(verify_command(&first, &envelope, NOW).is_ok());
+    assert!(matches!(
+        sequence_of(verify_command(&second, &envelope, NOW)),
+        Some(CommandError::ReplayedSequence)
+    ));
+    Ok(())
+}
+
+
+#[test]
+fn the_adoption_bound_is_i64_max() -> TestResult {
+    let setup = setup()?;
+    let limit = i64::MAX as u64;
+    let refused = [limit + 1, u64::MAX];
+    refused.iter().try_for_each(|sequence| -> TestResult {
+        let verifier = adopt_open(&setup, &absent_path(&setup, "adopt-6"), &Arc::default())?;
+        assert!(matches!(
+            sequence_of(verify_command(&verifier, &ping(*sequence)?, NOW)),
+            Some(CommandError::SequenceJump)
+        ));
+        Ok(())
+    })?;
+    let verifier = adopt_open(&setup, &absent_path(&setup, "adopt-6"), &Arc::default())?;
+    assert!(verify_command(&verifier, &ping(limit)?, NOW).is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn routine_and_sensitive_adopt_independently() -> TestResult {
+    let setup = setup()?;
+    let state = absent_path(&setup, "adopt-7");
+    let verifier = adopt_open(&setup, &state, &Arc::default())?;
+    assert!(verify_command(&verifier, &ping(ADOPTED)?, NOW).is_ok());
+    assert!(sequence_of(verify_command(&verifier, &isolate(ADOPTED + FAR)?, NOW)).is_none());
+    assert!(matches!(
+        sequence_of(verify_command(&verifier, &ping(ADOPTED + FAR)?, NOW)),
+        Some(CommandError::SequenceJump)
+    ));
+    Ok(())
+}
+
+
+#[test]
+fn an_order_issued_before_the_floor_is_refused_whatever_its_sequence() -> TestResult {
+    let setup = setup()?;
+    let verifier = open_at(&setup, &absent_path(&setup, "adopt-8"), &Arc::default(), NOW)?;
+    assert!(refused_by_floor(&verifier, &issued(ADOPTED, NOW)?, NOW));
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_save_leaves_the_adoption_open() -> TestResult {
+    let setup = setup()?;
+    let failing = Arc::new(AtomicBool::new(true));
+    let switch = Arc::clone(&failing);
+    let memory = Arc::new(ResetMemory::default());
+    let verifier = open_verifier_with(
+        crate::common::AGENT,
+        crate::common::TENANT,
+        Arc::clone(&setup.engine),
+        (Sequences::default(), true),
+        &memory,
+        OPEN_NOW,
+        Box::new(move |_sequences| {
+            if switch.load(Ordering::SeqCst) {
+                Err(io::Error::other("disk full"))
+            } else {
+                Ok(())
+            }
+        }),
+    );
+    assert!(matches!(
+        sequence_of(verify_command(&verifier, &ping(ADOPTED)?, NOW)),
+        Some(CommandError::Store(_))
+    ));
+    assert_eq!(memory.inner.lock().map_err(|_| "poisoned")?.accepted_sequences.routine, None);
+    failing.store(false, Ordering::SeqCst);
+    assert!(verify_command(&verifier, &ping(ADOPTED)?, NOW).is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn the_adoption_warning_names_the_class_only() -> TestResult {
+    let setup = setup()?;
+    let buffer = SharedBuffer(Arc::new(Mutex::new(Vec::new())));
+    let sink = buffer.clone();
+    let dispatch = capture_dispatch(BoxMakeWriter::new(move || sink.clone()));
+    tracing::dispatcher::with_default(&dispatch, || -> TestResult {
+        let verifier = adopt_open(&setup, &absent_path(&setup, "adopt-9"), &Arc::default())?;
+        assert!(verify_command(&verifier, &ping(ADOPTED)?, NOW).is_ok());
+        assert!(verify_command(&verifier, &ping(ADOPTED + 1)?, NOW).is_ok());
+        Ok(())
+    })?;
+    let text = String::from_utf8(buffer.0.lock().map_err(|_| "poisoned")?.clone())?;
+    assert_eq!(text.matches("sequence adopted after state loss").count(), 1);
+    assert!(text.contains("routine"));
+    assert!(!text.contains(&ADOPTED.to_string()));
     Ok(())
 }
