@@ -663,6 +663,20 @@ pub enum ListenerKind {
 }
 
 
+/// A callback the accept loop runs every `period`, inside the loop itself.
+pub struct ServerTick {
+    pub period: Duration,
+    pub on_tick: crate::types::TickFn,
+}
+
+
+/// What the accept loop wakes for: a connection of one listener, or a tick.
+pub enum LoopEvent {
+    Accepted(ListenerKind, std::io::Result<tokio::net::TcpStream>),
+    Tick,
+}
+
+
 /// Why a relayed connection was refused before its TLS handshake; each variant has its own counter and fixed text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProxyRefusal {

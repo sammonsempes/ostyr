@@ -2,15 +2,15 @@ use crate::error::{error_class, serve_kind, ChannelError, IdentityError};
 use crate::identity::{identity_from_chain, serials_from_chain};
 use crate::limits::{bounded_text, bump, open_slot};
 use crate::model::{
-    Admission, ChannelSettings, HeaderPermit, HeaderPhase, Identity, ListenerKind, PendingHandshake, RelayListener, ServerState, ServerTls, Serving,
-    SlotKind, IPV6_HOST_BITS, MAX_PROXY_HEADER_PENDING, MAX_PROXY_HEADER_PENDING_PER_RELAY, PROXY_HEADER_SECONDS, SERVER_KEEPALIVE_INTERVAL_SECONDS,
-    SERVER_KEEPALIVE_TIMEOUT_SECONDS, TCP_KEEPALIVE_IDLE_SECONDS, TCP_KEEPALIVE_INTERVAL_SECONDS,
+    Admission, ChannelSettings, HeaderPermit, HeaderPhase, Identity, ListenerKind, LoopEvent, PendingHandshake, RelayListener, ServerState,
+    ServerTick, ServerTls, Serving, SlotKind, IPV6_HOST_BITS, MAX_PROXY_HEADER_PENDING, MAX_PROXY_HEADER_PENDING_PER_RELAY, PROXY_HEADER_SECONDS,
+    SERVER_KEEPALIVE_INTERVAL_SECONDS, SERVER_KEEPALIVE_TIMEOUT_SECONDS, TCP_KEEPALIVE_IDLE_SECONDS, TCP_KEEPALIVE_INTERVAL_SECONDS,
 };
 use crate::proxy::{count_refusal, read_proxy_header, take_header_permit, HeaderCaps};
 use crate::revocation::{revoked_in, revoked_now};
 use crate::settings::{resize_total, settings_of};
 use crate::tls::check_device_chain;
-use crate::types::{IncomingConnections, RevocationWatch, SharedState, ShutdownSignal};
+use crate::types::{IncomingConnections, RevocationWatch, SharedState, ShutdownSignal, TickFn, TickStream};
 use axum::{Extension, Router};
 use futures_util::{FutureExt, StreamExt};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -24,10 +24,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, Notify, Semaphore};
-use tokio::time::timeout;
+use tokio::time::{timeout, MissedTickBehavior};
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
+
+
+/// The shortest tick period: a zero period would make the interval panic.
+pub const MIN_TICK_PERIOD: Duration = Duration::from_millis(1);
 
 
 /// Accepts connections until `shutdown` completes; handshakes are capped per source and globally, authenticated connections are capped apart.
@@ -43,7 +47,7 @@ pub async fn serve(
         incoming: Box::pin(tokio_stream::empty()),
         header_limit: Duration::from_secs(PROXY_HEADER_SECONDS),
     };
-    serve_with_relay(incoming, relay, tls, router, state, revocations, shutdown).await;
+    serve_with_relay(incoming, relay, tls, router, state, revocations, (shutdown, None)).await;
 }
 
 
@@ -55,7 +59,7 @@ pub async fn serve_with_relay(
     router: Router,
     state: SharedState,
     revocations: RevocationWatch,
-    shutdown: ShutdownSignal,
+    (shutdown, tick): (ShutdownSignal, Option<ServerTick>),
 ) {
     let initial = settings_of(&state).max_total_connections;
     let serving = Serving {
@@ -70,23 +74,50 @@ pub async fn serve_with_relay(
         header_limit: relay.header_limit,
     };
     let mut capacity = initial;
-    let tagged = futures_util::stream::select(
-        incoming.map(|accepted| (ListenerKind::Direct, accepted)),
-        relay.incoming.map(|accepted| (ListenerKind::Relay, accepted)),
+    let (ticks, mut on_tick) = tick_parts(tick);
+    let accepted = futures_util::stream::select(
+        incoming.map(|accepted| LoopEvent::Accepted(ListenerKind::Direct, accepted)),
+        relay.incoming.map(|accepted| LoopEvent::Accepted(ListenerKind::Relay, accepted)),
     );
-    tagged
+    futures_util::stream::select(accepted, ticks.map(|()| LoopEvent::Tick))
         .take_until(shutdown)
-        .for_each(|(kind, accepted)| {
-            match accepted {
-                Ok(stream) => {
+        .for_each(|event| {
+            match event {
+                LoopEvent::Accepted(kind, Ok(stream)) => {
                     capacity = resize_total(&serving.connections, capacity, settings_of(&serving.state).max_total_connections);
                     admit(&serving, kind, stream, capacity);
                 }
-                Err(error) => tracing::warn!(%error, "accept failed"),
+                LoopEvent::Accepted(_, Err(error)) => tracing::warn!(%error, "accept failed"),
+                LoopEvent::Tick => run_tick(&mut on_tick),
             }
             std::future::ready(())
         })
         .await;
+}
+
+
+/// The tick stream and the callback of an optional `ServerTick`; without one the stream is empty.
+pub fn tick_parts(tick: Option<ServerTick>) -> (TickStream, Option<TickFn>) {
+    let period = tick.as_ref().map(|configured| configured.period);
+    let stream = period.map_or_else(|| Box::pin(tokio_stream::empty()) as TickStream, tick_stream);
+    (stream, tick.map(|configured| configured.on_tick))
+}
+
+
+/// One tick every `period` (at least `MIN_TICK_PERIOD`); a late tick delays the next ones instead of bursting.
+pub fn tick_stream(period: Duration) -> TickStream {
+    let mut interval = tokio::time::interval(period.max(MIN_TICK_PERIOD));
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    Box::pin(futures_util::stream::unfold(interval, |mut waiting| async move {
+        waiting.tick().await;
+        Some(((), waiting))
+    }))
+}
+
+
+/// Runs the callback, if there is one.
+pub fn run_tick(on_tick: &mut Option<TickFn>) {
+    on_tick.iter_mut().for_each(|callback| callback());
 }
 
 

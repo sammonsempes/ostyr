@@ -9,7 +9,7 @@ use siem_ingest::error::NatsError;
 use siem_ingest::nats::{
     bounded, mark_dropped, millis, read_bounded, read_secret_bounded, tls_config, with_inbox, JS_EVENTS_PREFIX, MAX_NATS_FILE_BYTES,
 };
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
@@ -160,6 +160,8 @@ pub fn new_gateway(settings: Arc<ReloadEngine<GatewaySettings>>) -> Gateway {
         link: Mutex::new(Link::default()),
         in_flight: Arc::new(AtomicUsize::new(0)),
         refusals: Arc::new(Refusals::default()),
+        window_attempted: AtomicU64::new(0),
+        window_confirmed: AtomicU64::new(0),
     }
 }
 

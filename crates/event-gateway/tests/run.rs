@@ -61,6 +61,7 @@ fn gateway_file(dir: &Path, settings: &str) -> Result<GatewayFile, Box<dyn Error
     Ok(GatewayFile {
         settings_file,
         audit_file: dir.join("gateway-audit.log"),
+        heartbeat_file: None,
     })
 }
 
@@ -154,5 +155,20 @@ fn the_gateway_file_loads_and_refuses_unknown_keys() -> TestResult {
     let bad = dir.path().join("bad.yaml");
     fs::write(&bad, "settings_file: /a\naudit_file: /b\nextra: 1\n")?;
     assert!(matches!(load_gateway_file(&bad), Err(GatewayError::Config(_))));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_gateway_with_a_heartbeat_file_serves_through_the_ticking_server() -> TestResult {
+    let dir = tempdir()?;
+    let server = server_file(dir.path())?;
+    let gateway = GatewayFile {
+        heartbeat_file: Some(dir.path().join("hb")),
+        ..gateway_file(dir.path(), "nats_url: \"nats://127.0.0.1:1\"\n")?
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    run_gateway(server, gateway, listener, None, Box::pin(async {}), None).await?;
+    assert!(dir.path().join("gateway-audit.log").exists());
     Ok(())
 }

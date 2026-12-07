@@ -1315,7 +1315,7 @@ async fn a_backlog_over_the_server_rate_limit_is_all_delivered_and_none_quaranti
         }),
         file_events(&server)?,
         Box::new(move || start + Duration::from_secs(read_clock.load(Ordering::SeqCst))),
-        None,
+        (None, None),
     ));
     let config = client_config(&ClientTlsPaths {
         certificate: agent.certificate.clone(),
