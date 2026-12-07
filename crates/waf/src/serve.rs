@@ -1,17 +1,20 @@
 use crate::admin::id_status;
-use crate::apply::{load_trusted_settings_file, open_apply_audited_guarded, production_program};
+use crate::apply::{directory_identity, load_trusted_settings_file, open_apply_audited_guarded, production_program};
 use crate::error::ServeError;
 use crate::limits::{AUDIT_DECLARED_KEYS, DEBOUNCE_MILLIS, FINAL_NAME, SERVICE_ACTOR, SERVICE_MODULE, SERVICE_REQUEST_ID, SIGNAL_QUEUE};
 use crate::model::{Applied, ApplySettings, SignalFeed};
 use crate::recheck::{run_rechecks, tick_source, wait_for_tick};
 use crate::runner::run_with_deadline;
-use crate::types::{AuditIdentity, AuditProbeFn, RunnerFn, SignalSourceFn, StatusFn, StopAction, TickWaitFn};
+use crate::types::{AuditIdentity, AuditProbeFn, PathIdentityFn, RunnerFn, SignalSourceFn, StatusFn, StopAction, TickWaitFn};
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
+use core_audit::trusted::open_trusted_parent;
 use core_config::reload::{begin_stop, current_config, reload, ReloadContext, ReloadEngine};
+use core_config::trusted_dir::open_trusted_dir;
 use core_config::types::SharedAuditFn;
 use core_config::watch::{parent_of, watch_directory, watch_files};
+use rustix::process::geteuid;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use std::error::Error;
@@ -139,6 +142,28 @@ pub fn check_audit_distinct(settings_file: &Path, settings: &ApplySettings, audi
 }
 
 
+/// Device and inode of the directory holding the audit file (`true`) or the routes file (`false`), opened from `/` without following a link.
+pub fn path_identity(path: &Path, audit_parent: bool) -> io::Result<(u64, u64)> {
+    let owner = geteuid().as_raw();
+    let directory = if audit_parent {
+        open_trusted_parent(path, owner).map_err(io::Error::other)?
+    } else {
+        open_trusted_dir(&parent_of(path), owner).map_err(io::Error::other)?
+    };
+    directory_identity(&directory)
+}
+
+
+/// The audit file's directory is not the routes file's directory by device and inode, so an alias of it is refused too; a failed read is refused.
+pub fn check_audit_directory(settings: &ApplySettings, audit: &str, identity: PathIdentityFn) -> Result<(), ServeError> {
+    let audit_directory = identity(Path::new(audit), true).map_err(|_| ServeError::AuditDirectoryUnreadable)?;
+    let routes_directory = identity(Path::new(&settings.routes_file), false).map_err(|_| ServeError::AuditDirectoryUnreadable)?;
+    (audit_directory != routes_directory)
+        .then_some(())
+        .ok_or(ServeError::AuditInRoutesDirectory)
+}
+
+
 /// One reload on SIGHUP unless a stop was already raised: the stop wins and no new delivery starts; the engine audits a reload.
 pub fn reload_on_hangup(engine: &ReloadEngine<Applied>, stopping: &AtomicBool) {
     if stopping.load(Ordering::SeqCst) {
@@ -158,7 +183,7 @@ pub fn signal_batches(events: &Receiver<c_int>) -> impl Iterator<Item = Vec<c_in
 
 /// Applies the routes, then reloads on a file change or SIGHUP until a stop signal arrives; every signal sent from the first call on is queued, and a raised stop flag starts no new delivery.
 pub fn serve_with_program(settings_file: &Path, program: &Path, runner: RunnerFn, source: &SignalSourceFn) -> Result<(), ServeError> {
-    serve_with_recheck(settings_file, (program, runner), source, (id_status, wait_for_tick))
+    serve_with_recheck(settings_file, (program, runner), source, (id_status, wait_for_tick), path_identity)
 }
 
 
@@ -168,11 +193,13 @@ pub fn serve_with_recheck(
     (program, runner): (&Path, RunnerFn),
     source: &SignalSourceFn,
     (status, wait): (StatusFn, TickWaitFn),
+    identity: PathIdentityFn,
 ) -> Result<(), ServeError> {
     let feed = source()?;
     let first = load_trusted_settings_file(settings_file)?;
     let audit_path = first.audit_file.clone().ok_or(ServeError::NoAuditFile)?;
     check_audit_distinct(settings_file, &first, &audit_path)?;
+    check_audit_directory(&first, &audit_path, identity)?;
     let (sink, probe) = match open_sink(&audit_path) {
         Ok((opened_sink, opened_probe)) => (Ok(opened_sink), Some(opened_probe)),
         Err(failure) => (Err(failure), None),
@@ -182,6 +209,7 @@ pub fn serve_with_recheck(
     let running = current_config(&engine);
     check_audit_path(&running, &audit_path)?;
     check_audit_distinct(settings_file, &running.settings, &audit_path)?;
+    check_audit_directory(&running.settings, &audit_path, identity)?;
     let watched = [PathBuf::from(&running.settings.routes_file), settings_file.to_path_buf()];
     let watcher = watch_files(Arc::clone(&engine), &watched, Duration::from_millis(DEBOUNCE_MILLIS))?;
     let directory_watcher = watch_directory(

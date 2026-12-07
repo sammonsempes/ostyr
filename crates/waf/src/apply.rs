@@ -13,7 +13,7 @@ use crate::limits::{
 use crate::model::{Applied, ApplySettings, Budget, CommandStatus, Delivery, Rendered};
 use crate::render::{admin_section, render_text_in};
 use crate::tls::system_now;
-use crate::types::{AuditProbeFn, RunnerFn};
+use crate::types::{AuditProbeFn, DirectoryIdentityFn, RunnerFn};
 use core_audit::error::AuditError;
 use core_audit::model::Outcome;
 use core_config::error::ConfigError;
@@ -23,15 +23,16 @@ use core_config::trusted_dir::open_trusted_dir;
 use core_config::trusted_file::{read_trusted_in, utf8_text, TrustedFileError, NO_FILE_NAME};
 use core_config::trusted_program::open_trusted_program;
 use core_config::types::{ConfigState, SharedAuditFn};
+use core_config::watch::parent_of;
 use data_encoding::HEXLOWER;
-use rustix::fs::{fsync, openat, renameat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags};
+use rustix::fs::{fstat, fsync, openat, renameat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{geteuid, getpid};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -469,11 +470,40 @@ pub fn staged_json(applied: &Applied) -> Result<SecretString, DeliverError> {
 
 /// Stages, validates and loads one rendered file, then makes it the final file; on any failure the staged file goes and the old one stays.
 pub fn deliver(applied: &Applied, runner: RunnerFn, probe: Option<&AuditProbeFn>) -> Result<Delivery, DeliverError> {
+    deliver_with(applied, runner, probe, directory_identity)
+}
+
+
+/// Device and inode of an open directory, read on the handle.
+pub fn directory_identity(directory: &OwnedFd) -> io::Result<(u64, u64)> {
+    fstat(directory).map(|stat| (stat.st_dev, stat.st_ino)).map_err(io::Error::from)
+}
+
+
+/// `out_dir` is never the routes file's directory, which the service watches: a failed delivery would stage and discard a file there forever.
+pub fn check_out_dir_apart(directory: &OwnedFd, settings: &ApplySettings, identity: DirectoryIdentityFn) -> Result<(), DeliverError> {
+    let routes_parent = parent_of(Path::new(&settings.routes_file));
+    let routes_directory =
+        open_trusted_dir(&routes_parent, geteuid().as_raw()).map_err(|inner| DeliverError::RoutesDirectory(io::Error::other(inner)))?;
+    let own = identity(directory).map_err(DeliverError::RoutesDirectory)?;
+    let routes = identity(&routes_directory).map_err(DeliverError::RoutesDirectory)?;
+    (own != routes).then_some(()).ok_or(DeliverError::OutDirIsRoutesDirectory)
+}
+
+
+/// `deliver` with the directory identity reader injected.
+pub fn deliver_with(
+    applied: &Applied,
+    runner: RunnerFn,
+    probe: Option<&AuditProbeFn>,
+    identity: DirectoryIdentityFn,
+) -> Result<Delivery, DeliverError> {
     let settings = &applied.settings;
     let admin = open_admin_directory(&settings.admin_socket)?;
     let handle = open_trusted_program(&applied.program, geteuid().as_raw()).map_err(DeliverError::Program)?;
     let out_dir = Path::new(&settings.out_dir);
     let directory = open_trusted_dir(out_dir, geteuid().as_raw())?;
+    check_out_dir_apart(&directory, settings, identity)?;
     check_target(&directory)?;
     let stale = stale_stage_names(&directory).map_err(DeliverError::Stale)?;
     let name = format!("{STAGE_PREFIX}{}{STAGE_SUFFIX}", getpid().as_raw_nonzero());

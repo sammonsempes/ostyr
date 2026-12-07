@@ -26,10 +26,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use waf::admin::open_admin_directory;
 use waf::apply::{
-    applied_state, check_settings, check_sink_apart, check_start_only, config_error, config_id, deliver, discard, judge_program, late_audit,
-    load_trusted_routes, load_trusted_settings, load_trusted_settings_file, open_apply, open_apply_audited, open_apply_audited_with_program,
-    open_apply_with_program, path_text_ok, production_program, read_trusted_text, read_trusted_text_as, refused_text, render_applied,
-    render_applied_capped, stage_file, stage_file_after, start_refusal,
+    applied_state, check_settings, check_sink_apart, check_start_only, config_error, config_id, deliver, deliver_with, directory_identity, discard,
+    judge_program, late_audit, load_trusted_routes, load_trusted_settings, load_trusted_settings_file, open_apply, open_apply_audited,
+    open_apply_audited_with_program, open_apply_with_program, path_text_ok, production_program, read_trusted_text, read_trusted_text_as,
+    refused_text, render_applied, render_applied_capped, stage_file, stage_file_after, start_refusal,
 };
 use waf::error::{DeliverError, OpenError, WafError};
 use waf::limits::CADDY_PROGRAM;
@@ -124,6 +124,9 @@ const ID_HEX_CHARS: usize = 32;
 
 
 const STDERR_MARKER: &str = "CADDY-STDERR-MARKER";
+
+
+const EIO: i32 = 5;
 
 
 const CHILD_TEST: &str = "child_runs_the_fake_caddy";
@@ -1865,4 +1868,121 @@ fn a_caddy_command_is_given_no_key_variable_the_key_is_a_file_caddy_reads() -> R
     let seen = fs::read_to_string(&out)?;
     assert_eq!(seen, "");
     Ok(())
+}
+
+
+fn same_identity(_directory: &OwnedFd) -> io::Result<(u64, u64)> {
+    Ok((1, 1))
+}
+
+
+fn failing_identity(_directory: &OwnedFd) -> io::Result<(u64, u64)> {
+    Err(io::Error::from_raw_os_error(EIO))
+}
+
+
+fn names_in(directory: &Path) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut names = fs::read_dir(directory)?
+        .map(|entry| entry.map(|found| found.file_name().to_string_lossy().into_owned()))
+        .collect::<Result<Vec<String>, io::Error>>()?;
+    names.sort();
+    Ok(names)
+}
+
+
+#[test]
+fn an_out_dir_that_is_the_routes_directory_is_refused_before_anything_is_written() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture(ONE_ROUTE)?;
+    let mut settings = settings_of(&fixture);
+    settings.out_dir = fixture.dir.path().to_string_lossy().into_owned();
+    let mut applied = render_applied(&settings, prog(&fixture), 0)?;
+    applied.ca_root = Some(CaRoot {
+        name: CA_ROOT_NAME.to_owned(),
+        pem: "pem".to_owned(),
+    });
+    let before = names_in(fixture.dir.path())?;
+    let failure = deliver(&applied, fake, None).err().ok_or("delivered")?;
+    assert!(matches!(failure, DeliverError::OutDirIsRoutesDirectory), "{failure:?}");
+    assert!(!format!("{failure} {failure:?}").contains(&settings.out_dir));
+    assert_eq!(names_in(fixture.dir.path())?, before);
+    assert!(calls(&fixture).is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_sibling_out_dir_is_delivered_and_one_identity_for_two_texts_is_refused() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture(ONE_ROUTE)?;
+    let applied = render_applied(&settings_of(&fixture), prog(&fixture), 0)?;
+    deliver(&applied, fake, None)?;
+    assert!(fixture.out.join("caddy.json").exists());
+    let before = names_in(&fixture.out)?;
+    let failure = deliver_with(&applied, fake, None, same_identity).err().ok_or("delivered")?;
+    assert!(matches!(failure, DeliverError::OutDirIsRoutesDirectory), "{failure:?}");
+    assert_eq!(names_in(&fixture.out)?, before);
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_identity_read_or_a_missing_routes_directory_is_refused_never_accepted() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture(ONE_ROUTE)?;
+    let applied = render_applied(&settings_of(&fixture), prog(&fixture), 0)?;
+    let failure = deliver_with(&applied, fake, None, failing_identity).err().ok_or("delivered")?;
+    assert!(matches!(failure, DeliverError::RoutesDirectory(_)), "{failure:?}");
+    let mut missing = render_applied(&settings_of(&fixture), prog(&fixture), 0)?;
+    missing.settings.routes_file = "/nonexistent-f052/routes.yaml".to_owned();
+    let missing_failure = deliver(&missing, fake, None).err().ok_or("delivered")?;
+    assert!(matches!(missing_failure, DeliverError::RoutesDirectory(_)), "{missing_failure:?}");
+    assert!(names_in(&fixture.out)?.is_empty());
+    let own = directory_identity(&open_admin_directory_handle(&fixture)?)?;
+    assert_ne!(own, (0, 0));
+    Ok(())
+}
+
+
+fn open_admin_directory_handle(fixture: &Fixture) -> Result<OwnedFd, Box<dyn Error>> {
+    Ok(OwnedFd::from(fs::File::open(&fixture.admin)?))
+}
+
+
+fn names_directory(directory: &OwnedFd) -> io::Result<String> {
+    fs::read_link(format!("/proc/self/fd/{}", directory.as_raw_fd())).map(|path| path.to_string_lossy().into_owned())
+}
+
+
+fn failing_on_out_dir(directory: &OwnedFd) -> io::Result<(u64, u64)> {
+    names_directory(directory).and_then(|name| {
+        if name.ends_with("/out") {
+            Err(io::Error::from_raw_os_error(EIO))
+        } else {
+            directory_identity(directory)
+        }
+    })
+}
+
+
+fn failing_on_routes_directory(directory: &OwnedFd) -> io::Result<(u64, u64)> {
+    names_directory(directory).and_then(|name| {
+        if name.ends_with("/out") {
+            directory_identity(directory)
+        } else {
+            Err(io::Error::from_raw_os_error(EIO))
+        }
+    })
+}
+
+
+#[test]
+fn each_failed_identity_read_alone_is_refused() -> Result<(), Box<dyn Error>> {
+    let fixture = fixture(ONE_ROUTE)?;
+    let applied = render_applied(&settings_of(&fixture), prog(&fixture), 0)?;
+    [failing_on_out_dir, failing_on_routes_directory]
+        .iter()
+        .try_for_each(|reader| -> Result<(), Box<dyn Error>> {
+            let failure = deliver_with(&applied, fake, None, *reader).err().ok_or("delivered")?;
+            assert!(matches!(failure, DeliverError::RoutesDirectory(_)), "{failure:?}");
+            assert!(names_in(&fixture.out)?.is_empty());
+            Ok(())
+        })
 }

@@ -34,6 +34,11 @@ pub enum DeliverError {
     #[error(transparent)]
     OutDir(#[from] core_config::trusted_dir::TrustedDirError),
     #[cfg(target_os = "linux")]
+    #[error("out_dir is the routes file's directory, which is watched")]
+    OutDirIsRoutesDirectory,
+    #[error("cannot compare out_dir with the routes file's directory")]
+    RoutesDirectory(#[source] std::io::Error),
+    #[cfg(target_os = "linux")]
     #[error("the Caddy program /usr/bin/caddy is untrusted")]
     Program(#[source] core_config::trusted_program::TrustedProgramError),
     #[error("caddy {step} not started: the program changed or is untrusted")]
@@ -118,6 +123,8 @@ pub enum ServeError {
     AuditPathClash,
     #[error("audit_file sits in the routes file's directory, which is watched")]
     AuditInRoutesDirectory,
+    #[error("cannot compare the audit file's directory with the routes file's directory")]
+    AuditDirectoryUnreadable,
     #[error("the start was refused")]
     Open(#[from] OpenError),
     #[error("cannot watch the settings and routes files")]
