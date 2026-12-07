@@ -524,6 +524,7 @@ fn valid_settings(dir: &Path) -> ServiceSettings {
         lease_file: dir.join("leases.csv"),
         known_file: dir.join("known.txt"),
         audit_file: dir.join("audit.log"),
+        heartbeat_file: None,
         interval_seconds: MIN_INTERVAL,
         statement_deadline_seconds: DEADLINE,
     }

@@ -4,6 +4,10 @@ use crate::alerting::{advance_cursor, lookup_batch, micros_of, path_digest, plan
 use crate::cursor::{MIGRATIONS as CURSOR_MIGRATIONS, MIGRATION_NAMESPACE as CURSOR_NAMESPACE};
 use crate::error::{KeaError, RoundError, ServeError};
 use crate::follow::{malformed_summary, poll, Counts, FollowState, Limits};
+use crate::heartbeat::{
+    conclude_round, initial_beat, next_pause, next_source, note_connect, pause_beating, prepare_heartbeat, recording, reset_round, source_class,
+    SourceHealth,
+};
 use crate::history::{store_history, HistoryCounts, HistorySettings};
 use crate::row::{normalise_mac, Converted};
 use crate::signals::{signal_stoppers, stop_sources, watch_stopper, EarlyReloads, Reloaders};
@@ -14,6 +18,7 @@ use core_audit::error::AuditError;
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
+use core_config::heartbeat::{round_start, RoundRecord};
 use core_config::load::load_file;
 use core_config::parse::read_bytes_capped;
 use core_config::reload::{check_watched_files, current_config, open_engine, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
@@ -33,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::oneshot;
@@ -97,6 +102,8 @@ pub struct ServiceSettings {
     pub lease_file: PathBuf,
     pub known_file: PathBuf,
     pub audit_file: PathBuf,
+    #[serde(default)]
+    pub heartbeat_file: Option<PathBuf>,
     pub interval_seconds: u64,
     pub statement_deadline_seconds: u64,
 }
@@ -117,6 +124,7 @@ pub struct Follower {
     pub pending: Vec<Converted>,
     pub waiting: Vec<Converted>,
     pub key: RoundKey,
+    pub source: SourceHealth,
 }
 
 
@@ -180,6 +188,13 @@ pub fn settings_state(settings: &ServiceSettings) -> ConfigState {
         ("lease_file", settings.lease_file.display().to_string()),
         ("known_file", settings.known_file.display().to_string()),
         ("audit_file", settings.audit_file.display().to_string()),
+        (
+            "heartbeat_file",
+            settings
+                .heartbeat_file
+                .as_ref()
+                .map_or_else(String::new, |path| path.display().to_string()),
+        ),
         ("interval_seconds", settings.interval_seconds.to_string()),
         ("statement_deadline_seconds", settings.statement_deadline_seconds.to_string()),
     ]
@@ -308,7 +323,9 @@ pub fn reload_audit(log: &Arc<AuditLog<File>>, stopping: &Arc<AtomicBool>) -> Bo
 /// Reads the lease file once; whatever it read is kept pending even when the read then fails, because its offset has moved.
 pub fn collect(path: &Path, follower: &mut Follower, limits: &Limits) -> Result<(), RoundError> {
     let mut out = Vec::new();
+    let absent_before = follower.counts.absent;
     let polled = poll(path, &mut follower.state, limits, &mut follower.counts, &mut out);
+    follower.source = next_source(follower.source, source_class(&polled, follower.counts.absent > absent_before));
     follower.pending.extend(out);
     match polled {
         Err(KeaError::NotRegular) => {
@@ -573,8 +590,9 @@ pub async fn migrate_or_stop(
 
 
 /// The start work after the reload sources run.
-pub async fn prepare(start: &ServiceSettings, interrupt: &mut InterruptWait) -> Result<Start, Box<dyn Error>> {
+pub async fn prepare(settings_file: &Path, start: &ServiceSettings, interrupt: &mut InterruptWait) -> Result<Start, Box<dyn Error>> {
     let pg = load_pg_settings(&start.pg_settings)?;
+    prepare_heartbeat(settings_file, start, &pg)?;
     let deadline = Duration::from_secs(start.statement_deadline_seconds);
     match migrate_or_stop(&pg, deadline, interrupt).await? {
         None => Ok(Start::Ready {
@@ -633,7 +651,7 @@ async fn serving(
     let start = current_config(&settings_engine);
     let known_engine = Arc::new(open_known(&start.known_file, reload_audit(&log, &sources.stopping))?);
     open_sources(&mut sources, early, (&settings_engine, &known_engine), (settings_file, &start.known_file))?;
-    let stopped = match prepare(&start, &mut interrupt).await {
+    let stopped = match prepare(settings_file, &start, &mut interrupt).await {
         Ok(Start::Ready { pg, scope }) => {
             let limits = Limits {
                 started: OffsetDateTime::now_utc().unix_timestamp(),
@@ -721,6 +739,8 @@ pub async fn serve(
         key: round_key(&current_config(settings_engine).lease_file),
         ..Follower::default()
     };
+    let record = Mutex::new(round_start());
+    let mut heartbeat = initial_beat(current_config(settings_engine).heartbeat_file.clone());
     let mut stopped = stop_asked(&mut interrupt).await;
     if stopped.is_some() {
         info!("stop asked before the first round, no round runs");
@@ -730,8 +750,9 @@ pub async fn serve(
         let settings = current_config(settings_engine);
         let known = current_config(known_engine);
         let before = follower.counts.clone();
+        reset_round(&record);
         let (outcome, interrupted) = {
-            let round = one_round(pg, scope, &settings, &known, &mut follower, limits);
+            let round = one_round(pg, scope, (&settings, &known), (&mut follower, &record), limits);
             tokio::pin!(round);
             tokio::select! {
                 biased;
@@ -746,9 +767,13 @@ pub async fn serve(
         };
         log_round(&outcome);
         log_counts(&counts_delta(&before, &follower.counts));
+        conclude_round(&mut heartbeat, &record, follower.source);
         stopped = match interrupted {
             Some(signalled) => Some(signalled),
-            None => pause_or_stop(&mut interrupt, wait, Duration::from_secs(settings.interval_seconds)).await,
+            None => {
+                let planned = next_pause(&heartbeat, Duration::from_secs(settings.interval_seconds));
+                pause_beating(wait, planned, &mut interrupt, &mut heartbeat).await
+            }
         };
         done += 1;
     }
@@ -770,16 +795,18 @@ pub fn log_waiting_at_stop(follower: &Follower) {
 }
 
 
-async fn one_round(
+pub async fn one_round(
     pg: &PgSettings,
     scope: &TenantScope,
-    settings: &ServiceSettings,
-    known: &KnownDevices,
-    follower: &mut Follower,
+    (settings, known): (&ServiceSettings, &KnownDevices),
+    (follower, record): (&mut Follower, &Mutex<RoundRecord>),
     limits: &Limits,
 ) -> Result<RoundReport, RoundError> {
-    let client = connect(pg).await?;
+    let connected = connect(pg).await;
+    note_connect(record, connected.is_err());
+    let client = connected?;
     let exec = pg_executor(&client, Duration::from_secs(settings.statement_deadline_seconds));
+    let recorded = recording(&exec, record);
     let now = OffsetDateTime::now_utc().unix_timestamp();
-    run_round(&exec, scope, known, follower, (&settings.lease_file, limits, now)).await
+    run_round(&recorded, scope, known, follower, (&settings.lease_file, limits, now)).await
 }

@@ -9,6 +9,7 @@ pub mod cursor;
 pub mod error;
 pub mod follow;
 pub mod header;
+pub mod heartbeat;
 pub mod history;
 pub mod row;
 pub mod serve;
