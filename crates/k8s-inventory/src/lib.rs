@@ -5,6 +5,7 @@ pub mod cmdb_sync;
 pub mod diff;
 pub mod error;
 pub mod fetch;
+pub mod heartbeat;
 pub mod inventory;
 pub mod limits;
 pub mod model;
