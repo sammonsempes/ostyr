@@ -4,13 +4,18 @@
 use crate::bundle::{open_playbooks, PlaybookSettings};
 use crate::error::RoundError;
 use crate::runs::{MIGRATIONS as RUNS_MIGRATIONS, MIGRATION_NAMESPACE as RUNS_NAMESPACE};
-use crate::service::{load_settings, open_service_settings_from, run_round, serve, Db, Live, Outcome, Replays, ROUND_KEYS};
-use crate::types::{ControlFuture, InterruptWait, MigrateFn, MigrationRun, WaitFn};
+use crate::service::{
+    load_settings, note, note_refused, open_service_settings_from, protected_paths, run_round, serve, touch_heartbeat, Db, Heartbeat, Live, Outcome,
+    Replays, ROUND_KEYS,
+};
+use crate::types::{ControlFuture, InterruptWait, MigrateFn, MigrationRun, Rounded, WaitFn};
 use alerts::backend::LOG_IGNORED_CRATE;
 use alerts::error::StoreError;
 use alerts::pg::pg_executor;
 use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
+use alerts::types::RowFuture;
 use core_audit::log::{append_declared, open_file_log, AuditLog};
+use core_config::heartbeat::{remove_stale, round_start};
 use core_config::reload::{current_config, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::SharedAuditFn;
 use core_config::watch::watch_files;
@@ -26,7 +31,7 @@ use std::future::Future;
 use std::io::{stderr, stdout};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
@@ -94,6 +99,10 @@ pub fn boxed_reload_audit(log: &Arc<AuditLog<File>>) -> Box<SharedAuditFn> {
 
 pub async fn start(settings_file: &Path, rounds: usize, interrupt: InterruptWait) -> Result<(), Box<dyn Error>> {
     let baseline = load_settings(settings_file)?;
+    baseline
+        .heartbeat_file
+        .iter()
+        .try_for_each(|path| remove_stale(path, &[&[settings_file], protected_paths(&baseline).as_slice()].concat()))?;
     let settings_engine_audit_log = Arc::new(open_file_log(&baseline.audit_file)?);
     let settings_engine = Arc::new(open_service_settings_from(
         settings_file,
@@ -119,6 +128,11 @@ pub async fn start(settings_file: &Path, rounds: usize, interrupt: InterruptWait
     migrate_retrying(alerts_migration, &pg_settings, pause).await?;
     migrate_retrying(runs_migration, &pg_settings, pause).await?;
     let tenant = Arc::new(tenant_scope(&start.tenant)?);
+    let mut heartbeat = Heartbeat {
+        path: start.heartbeat_file.clone(),
+        ..Heartbeat::default()
+    };
+    touch_heartbeat(&mut heartbeat);
     let live = || Live {
         bundle: current_config(&bundle_engine),
         settings: current_config(&settings_engine),
@@ -137,7 +151,7 @@ pub async fn start(settings_file: &Path, rounds: usize, interrupt: InterruptWait
     tokio::select! {
         biased;
         waited = interrupt => Ok(waited?),
-        () = serve(rounds, &live, &mut next_round, pause) => Ok(()),
+        () = serve(rounds, &live, &mut next_round, pause, &mut heartbeat) => Ok(()),
     }
 }
 
@@ -178,22 +192,46 @@ fn statement_deadline(settings: &PgSettings) -> Duration {
 }
 
 
-async fn one_round(
+pub async fn one_round(
     pg: Arc<PgSettings>,
     scope: Arc<TenantScope>,
     log: Arc<AuditLog<File>>,
     replays: Arc<Mutex<Replays>>,
     snapshot: Live,
+) -> Rounded {
+    let record = StdMutex::new(round_start());
+    let result = attempt_round(&pg, &scope, &log, &replays, &snapshot, &record).await;
+    (result, record.into_inner().unwrap_or_else(PoisonError::into_inner))
+}
+
+
+pub async fn attempt_round(
+    pg: &PgSettings,
+    scope: &TenantScope,
+    log: &AuditLog<File>,
+    replays: &Mutex<Replays>,
+    snapshot: &Live,
+    record: &StdMutex<core_config::heartbeat::RoundRecord>,
 ) -> Result<Outcome, RoundError> {
-    let client = connect(&pg).await.map_err(StoreError::Pg)?;
-    let deadline = statement_deadline(&pg);
-    let exec = pg_executor(&client, deadline);
+    let connected = connect(pg).await;
+    note_refused(record, &connected);
+    let client = connected.map_err(StoreError::Pg)?;
+    let deadline = statement_deadline(pg);
+    let raw = pg_executor(&client, deadline);
+    let exec = |tenant, sql, params| -> RowFuture<'_> {
+        let call = raw(tenant, sql, params);
+        Box::pin(async {
+            let result = call.await;
+            note(record, &result);
+            result
+        })
+    };
     let control = |boundary| -> ControlFuture<'_> { Box::pin(cross(&client, boundary, deadline)) };
     let db = Db {
         exec: &exec,
         control: &control,
     };
-    let audit = |entry| append_declared(&log, entry, &ROUND_KEYS).map(|_record| ());
+    let audit = |entry| append_declared(log, entry, &ROUND_KEYS).map(|_record| ());
     let mut state = replays.lock().await;
-    run_round(&db, &scope, &snapshot, &audit, OffsetDateTime::now_utc, &mut stdout(), &mut state).await
+    run_round(&db, scope, snapshot, &audit, OffsetDateTime::now_utc, &mut stdout(), &mut state).await
 }
