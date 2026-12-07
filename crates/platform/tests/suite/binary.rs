@@ -18,6 +18,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::{spawn, JoinHandle};
@@ -787,21 +788,52 @@ async fn the_binary_serves_events_and_exits_cleanly_on_the_interrupt() -> TestRe
 }
 
 
-const RELOAD_POLLS: usize = 200;
+const AUDIT_HANG_GUARD: Duration = Duration::from_secs(120);
 
 
-const RELOAD_POLL: Duration = Duration::from_millis(50);
+const MAX_AUDIT_EVENTS: usize = 100_000;
 
 
-fn audit_holding(audit_log: &Path, marker: &str) -> Result<String, TestError> {
-    let found = (0..RELOAD_POLLS).find_map(|_| match fs::read_to_string(audit_log) {
-        Ok(text) if text.contains(marker) => Some(text),
-        _ => {
-            std::thread::sleep(RELOAD_POLL);
-            None
+fn audit_has(audit_log: &Path, marker: &str) -> Option<String> {
+    fs::read_to_string(audit_log).ok().filter(|text| text.contains(marker))
+}
+
+
+fn audit_after(audit_log: &Path, marker: &str, guard: Duration, max_events: usize, act: &dyn Fn() -> TestResult) -> Result<String, TestError> {
+    audit_after_hooked(audit_log, marker, guard, max_events, act, &|| (), &audit_has)
+}
+
+
+fn audit_after_hooked(
+    audit_log: &Path,
+    marker: &str,
+    guard: Duration,
+    max_events: usize,
+    act: &dyn Fn() -> TestResult,
+    after_first_read: &dyn Fn(),
+    read: &dyn Fn(&Path, &str) -> Option<String>,
+) -> Result<String, TestError> {
+    let (sender, events) = channel();
+    let mut watcher = notify::recommended_watcher(move |event| {
+        if let Err(error) = sender.send(event) {
+            tracing::debug!(%error, "the audit watch receiver had already ended");
         }
+    })?;
+    notify::Watcher::watch(&mut watcher, audit_log.parent().ok_or("no parent")?, notify::RecursiveMode::NonRecursive)?;
+    act()?;
+    let found = read(audit_log, marker).map(Ok).or_else(|| {
+        after_first_read();
+        (0..max_events).find_map(|_| match events.recv_timeout(guard) {
+            Ok(Ok(event)) if event.kind.is_access() => None,
+            Ok(_) => read(audit_log, marker).map(Ok),
+            Err(error) => Some(Err(error.to_string())),
+        })
     });
-    Ok(found.ok_or_else(|| format!("the audit log never held {marker}"))?)
+    match found {
+        Some(Ok(text)) => Ok(text),
+        Some(Err(error)) => Err(format!("the audit log never held {marker} ({error})").into()),
+        None => Err(format!("more than {max_events} events and the audit log never held {marker}").into()),
+    }
 }
 
 
@@ -809,11 +841,15 @@ fn edit_then_reload(module_file: &Path, edit: &dyn Fn() -> TestResult, marker: &
     let mut running = guarded_start(module_file)?;
     let mut reader = BufReader::new(running.child.stdout.take().ok_or("no stdout")?);
     address_of(&mut reader)?;
-    edit()?;
-    let status = Command::new("kill").arg("-HUP").arg(running.child.id().to_string()).status()?;
-    assert!(status.success());
     let audit_log = module_file.parent().ok_or("no parent")?.join("audit.log");
-    audit_holding(&audit_log, marker)
+    let pid = running.child.id().to_string();
+    let act = || {
+        edit()?;
+        let status = Command::new("kill").arg("-HUP").arg(&pid).status()?;
+        assert!(status.success());
+        Ok(())
+    };
+    audit_after(&audit_log, marker, AUDIT_HANG_GUARD, MAX_AUDIT_EVENTS, &act)
 }
 
 
@@ -834,9 +870,8 @@ fn edit_then_watch(module_file: &Path, edit: &dyn Fn() -> TestResult, marker: &s
     let mut running = guarded_start(module_file)?;
     let mut reader = BufReader::new(running.child.stdout.take().ok_or("no stdout")?);
     address_of(&mut reader)?;
-    edit()?;
     let audit_log = module_file.parent().ok_or("no parent")?.join("audit.log");
-    audit_holding(&audit_log, marker)
+    audit_after(&audit_log, marker, AUDIT_HANG_GUARD, MAX_AUDIT_EVENTS, edit)
 }
 
 
@@ -1228,5 +1263,100 @@ async fn a_live_tenant_change_is_refused_when_intel_is_served() -> TestResult {
         audit.contains("config.reload") && audit.contains("denied") && audit.contains("tenant"),
         "{audit}"
     );
+    Ok(())
+}
+
+
+const SHORT_GUARD: Duration = Duration::from_millis(300);
+
+
+const TEST_GUARD: Duration = Duration::from_secs(30);
+
+
+#[test]
+fn the_audit_wait_returns_when_the_act_appends_the_record() -> TestResult {
+    let dir = tempdir()?;
+    let audit_log = dir.path().join("audit.log");
+    let act = || Ok(fs::write(&audit_log, "x 16000 y\n")?);
+    assert!(audit_after(&audit_log, "16000", SHORT_GUARD, MAX_AUDIT_EVENTS, &act)?.contains("16000"));
+    Ok(())
+}
+
+
+#[test]
+fn the_audit_wait_returns_on_an_event_after_the_act_ended() -> TestResult {
+    let dir = tempdir()?;
+    let audit_log = dir.path().join("audit.log");
+    let (release, released) = channel::<()>();
+    let writer_log = audit_log.clone();
+    let writer = spawn(move || released.recv_timeout(START_HANG_GUARD).map(|()| fs::write(writer_log, "late 17000\n")));
+    let act = || Ok(());
+    let hook_calls = AtomicUsize::new(0);
+    let reads = AtomicUsize::new(0);
+    let counted_read = |path: &Path, text: &str| {
+        reads.fetch_add(1, Ordering::SeqCst);
+        audit_has(path, text)
+    };
+    let after_first_read = || {
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        hook_calls.fetch_add(1, Ordering::SeqCst);
+        if let Err(error) = release.send(()) {
+            tracing::debug!(%error, "the writer had already ended");
+        }
+    };
+    let held = audit_after_hooked(&audit_log, "17000", TEST_GUARD, MAX_AUDIT_EVENTS, &act, &after_first_read, &counted_read)?;
+    writer.join().map_err(|_| "writer panicked")???;
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+    assert!(held.contains("17000"));
+    Ok(())
+}
+
+
+#[test]
+fn the_audit_wait_fails_with_the_named_error_when_the_marker_never_comes() -> TestResult {
+    let dir = tempdir()?;
+    let audit_log = dir.path().join("audit.log");
+    let act = || Ok(fs::write(&audit_log, "other 15000\n")?);
+    let error = audit_after(&audit_log, "16000", SHORT_GUARD, MAX_AUDIT_EVENTS, &act)
+        .err()
+        .ok_or("expected a failure")?;
+    assert!(error.to_string().starts_with("the audit log never held 16000"), "{error}");
+    Ok(())
+}
+
+
+#[test]
+fn the_audit_wait_ignores_a_lookalike_marker() -> TestResult {
+    let dir = tempdir()?;
+    let audit_log = dir.path().join("audit.log");
+    let act = || Ok(fs::write(&audit_log, "160\n")?);
+    assert!(audit_after(&audit_log, "16000", SHORT_GUARD, MAX_AUDIT_EVENTS, &act).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn the_audit_wait_propagates_a_failing_act() -> TestResult {
+    let dir = tempdir()?;
+    let audit_log = dir.path().join("audit.log");
+    let act = || Err("act failed".into());
+    assert_eq!(
+        audit_after(&audit_log, "x", SHORT_GUARD, MAX_AUDIT_EVENTS, &act)
+            .err()
+            .ok_or("failure")?
+            .to_string(),
+        "act failed"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_audit_wait_names_an_exhausted_event_budget() -> TestResult {
+    let dir = tempdir()?;
+    let audit_log = dir.path().join("audit.log");
+    let act = || Ok(());
+    let error = audit_after(&audit_log, "16000", SHORT_GUARD, 0, &act).err().ok_or("expected a failure")?;
+    assert_eq!(error.to_string(), "more than 0 events and the audit log never held 16000");
     Ok(())
 }
