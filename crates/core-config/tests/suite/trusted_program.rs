@@ -1,15 +1,13 @@
 #![cfg(target_os = "linux")]
-#[path = "common/types.rs"]
-mod types;
 
 
+use crate::common::types::TestResult;
 use core_config::trusted_program::{open_trusted_program, same_program, TrustedProgramError};
 use std::error::Error;
 use std::fs;
 use std::os::unix::fs::{chown, symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use types::TestResult;
 
 
 const EXECUTABLE: u32 = 0o755;

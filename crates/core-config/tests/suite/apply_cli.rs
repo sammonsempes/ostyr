@@ -1,14 +1,10 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::types::TestResult;
 use core_config::apply_cli::{apply_to_dir, read_state, run, write_plan, ApplyCliError};
 use core_config::plan::{change_of, ChangeKind};
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::Command;
-use types::TestResult;
 
 
 const INVALID_UTF8: &[u8] = &[u8::MAX, u8::MAX - 1];

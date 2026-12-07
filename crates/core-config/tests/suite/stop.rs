@@ -1,17 +1,10 @@
 #[cfg(target_os = "linux")]
-#[path = "common/gate.rs"]
-mod gate;
-#[path = "common/reload.rs"]
-mod support;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::gate::{gated_audit, HANG_GUARD};
+use crate::common::reload::{engine_for, entries, module_text, recording_audit, replace_file, retention};
+use crate::common::types::TestResult;
 use core_audit::model::Outcome;
 use core_config::reload::{begin_stop, reload, ReloadOutcome};
 use core_config::watch::handle_events;
-#[cfg(target_os = "linux")]
-use gate::{gated_audit, HANG_GUARD};
 use notify::event::{ModifyKind, RenameMode};
 use notify::{Event, EventKind};
 use notify_debouncer_full::DebouncedEvent;
@@ -28,9 +21,7 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::thread;
 use std::time::Instant;
-use support::{engine_for, entries, module_text, recording_audit, replace_file, retention};
 use tempfile::tempdir;
-use types::TestResult;
 
 
 #[test]

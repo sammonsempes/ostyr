@@ -1,13 +1,9 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::types::TestResult;
 use core_config::strict::{
     allowed_byte, feature_reason, refuse_features, refuse_forbidden_bytes, Rules, ANCHORS_REFUSED, BLOCKS_REFUSED, ESCAPES_REFUSED, FLOW_REFUSED,
     TAGS_REFUSED,
 };
 use serde_saphyr::granit_parser::{Event, Parser, Span};
-use types::TestResult;
 
 
 const FILE: &str = "list.yaml";

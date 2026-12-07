@@ -1,8 +1,7 @@
 #![cfg(unix)]
-#[path = "common/types.rs"]
-mod types;
 
 
+use crate::common::types::TestResult;
 use core_config::trusted_dir::{open_readable_dir, open_trusted_dir, TrustedDirError};
 use core_config::trusted_file::{
     judge_trusted_file, open_failure, read_capped, read_trusted_file, read_trusted_in, read_trusted_utf8, utf8_text, TrustedFileError,
@@ -15,7 +14,6 @@ use std::io::{self, Read};
 use std::os::unix::fs::{chown, symlink, PermissionsExt};
 use std::path::Path;
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const REGULAR: u32 = 0o100_644;

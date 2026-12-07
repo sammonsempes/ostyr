@@ -1,13 +1,9 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::types::TestResult;
 use core_config::error::ConfigError;
 use core_config::model::{ModuleConfig, PlatformConfig};
 use core_config::schema::{schema_text, write_schemas, MODULE_SCHEMA_FILE, PLATFORM_SCHEMA_FILE};
 use std::fs;
 use std::path::PathBuf;
-use types::TestResult;
 
 
 const EXPECTED_SCHEMA_FILES: usize = 2;

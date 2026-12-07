@@ -1,11 +1,6 @@
-#[path = "common/reload.rs"]
-mod support;
-#[path = "common/types.rs"]
-mod types;
-#[path = "common/wait.rs"]
-mod wait;
-
-
+use crate::common::reload::{engine_for, entries, module_text, recording_audit, replace_file, retention};
+use crate::common::types::TestResult;
+use crate::common::wait::wait_until;
 use core_config::error::WatchError;
 use core_config::watch::{check_windows_path, handle_directory_events, stop_watcher, watch_directory, watch_directory_checked};
 use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
@@ -15,10 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use support::{engine_for, entries, module_text, recording_audit, replace_file, retention};
 use tempfile::tempdir;
-use types::TestResult;
-use wait::wait_until;
 
 
 const DEBOUNCE: Duration = Duration::from_millis(200);

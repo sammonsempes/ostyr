@@ -1,10 +1,6 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::types::TestResult;
 use core_config::plan::{action_name, drift, plan, rollback, ChangeKind};
 use core_config::types::ConfigState;
-use types::TestResult;
 
 
 const UPDATE_INDEX: usize = 2;

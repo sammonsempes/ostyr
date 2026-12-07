@@ -1,10 +1,7 @@
 #![cfg(unix)]
 
 
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::types::TestResult;
 use core_config::heartbeat::{
     beat_if_reached, next_verdict, next_wait, record_call, record_result, round_start, round_verdict, store_label, unreached_only, verdict_flags,
     verdict_of_flags, HeartbeatState, StoreName, Verdict, VerdictState, STORE_COUNT, UNREACHED_RETRY_SECONDS,
@@ -13,7 +10,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, SystemTime};
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const LIVE_DAY_SECONDS: u64 = 86_400;

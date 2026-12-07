@@ -1,15 +1,9 @@
-#[path = "common/reload.rs"]
-mod support;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::reload::{engine_for, entries, module_text, recording_audit, replace_file, retention};
+use crate::common::types::TestResult;
 use core_config::reload::{reload, ReloadOutcome};
 use core_config::reload_cli::{run_command, run_session, write_outcome};
 use std::io::{self, BufReader, Cursor, Read};
-use support::{engine_for, entries, module_text, recording_audit, replace_file, retention};
 use tempfile::tempdir;
-use types::TestResult;
 
 
 struct BrokenInput;

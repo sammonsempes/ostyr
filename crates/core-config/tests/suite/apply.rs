@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::types::TestResult;
 use core_audit::error::AuditError;
 use core_audit::log::{append, append_declared, genesis_log};
 use core_audit::model::{Actor, ActorKind, Outcome};
@@ -17,7 +14,6 @@ use core_config::types::{BoxError, ConfigState};
 use std::cell::RefCell;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
-use types::TestResult;
 
 
 #[derive(Clone)]

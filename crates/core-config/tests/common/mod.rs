@@ -1,4 +1,8 @@
+#[cfg(target_os = "linux")]
+pub mod gate;
+pub mod reload;
 pub mod types;
+pub mod wait;
 
 
 use std::path::PathBuf;
