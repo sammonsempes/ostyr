@@ -268,6 +268,15 @@ fn a_child_that_cannot_be_waited_on_is_unwaitable_and_not_signalled() -> TestRes
 
 
 #[test]
+fn an_open_silent_pipe_times_out_at_the_deadline() -> TestResult {
+    let (mut reader, writer) = std::io::pipe()?;
+    assert_eq!(read_output(&mut reader, HUGE_CAP, Instant::now() + IMPATIENT), Err(RunFailure::TimedOut));
+    drop(writer);
+    Ok(())
+}
+
+
+#[test]
 fn an_expired_deadline_stops_the_read_even_with_data_in_the_pipe() -> TestResult {
     let (mut reader, mut writer) = std::io::pipe()?;
     writer.write_all(b"data that is already there")?;

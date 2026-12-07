@@ -84,7 +84,20 @@ fn spawn(program: &Path, arguments: &[&str], environment: &[(&str, &str)], stdin
 }
 
 
-fn read_ready(reader: &mut PipeReader, buffer: &mut Vec<u8>, limit: usize, until: Instant) -> Result<Option<Output>, RunFailure> {
+fn read_chunk(reader: &mut PipeReader, buffer: &mut Vec<u8>, limit: usize) -> Result<Option<Output>, RunFailure> {
+    let mut chunk = [u8::MIN; READ_CHUNK_BYTES];
+    let count = reader.read(&mut chunk)?;
+    let room = limit.saturating_sub(buffer.len());
+    buffer.extend(chunk.iter().take(count.min(room)));
+    Ok(match (buffer.len() >= limit, count) {
+        (true, _) => Some(Output::Over),
+        (false, 0) => Some(Output::Complete(std::mem::take(buffer))),
+        (false, _) => None,
+    })
+}
+
+
+fn read_step(reader: &mut PipeReader, buffer: &mut Vec<u8>, limit: usize, until: Instant) -> Result<Option<Output>, RunFailure> {
     let remaining = until.saturating_duration_since(Instant::now());
     let timeout = Timespec {
         tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
@@ -92,24 +105,10 @@ fn read_ready(reader: &mut PipeReader, buffer: &mut Vec<u8>, limit: usize, until
     };
     let mut fds = [PollFd::new(&*reader, PollFlags::IN)];
     let ready = poll(&mut fds, Some(&timeout)).map_err(io::Error::from)?;
-    let mut chunk = [u8::MIN; READ_CHUNK_BYTES];
-    let count = if ready == 0 { 0 } else { reader.read(&mut chunk)? };
-    let room = limit.saturating_sub(buffer.len());
-    buffer.extend(chunk.iter().take(count.min(room)));
-    Ok(match (ready, buffer.len() >= limit, count) {
-        (0, _, _) => Some(Output::TimedOut),
-        (_, true, _) => Some(Output::Over),
-        (_, false, 0) => Some(Output::Complete(std::mem::take(buffer))),
-        (_, false, _) => None,
-    })
-}
-
-
-fn read_step(reader: &mut PipeReader, buffer: &mut Vec<u8>, limit: usize, until: Instant) -> Result<Option<Output>, RunFailure> {
-    if Instant::now() >= until {
-        Ok(Some(Output::TimedOut))
-    } else {
-        read_ready(reader, buffer, limit, until)
+    let expired = Instant::now() >= until;
+    match (ready, expired) {
+        (0, _) | (_, true) => Ok(Some(Output::TimedOut)),
+        _ => read_chunk(reader, buffer, limit),
     }
 }
 
