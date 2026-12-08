@@ -95,6 +95,7 @@ async fn start_listening(listen: &str, bind: BindFn) -> Result<Live, Box<dyn std
     let paths = Paths {
         settings: dir.path().join("gate.yaml"),
         audit: dir.path().join("audit.log"),
+        heartbeat: None,
     };
     fs::write(&paths.settings, settings)?;
     let (runtime, _settings) = open_runtime(&paths, Limits::default(), bind)?;

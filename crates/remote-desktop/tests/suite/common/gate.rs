@@ -7,7 +7,7 @@ use prost::Message;
 use remote_desktop::admission::new_pool;
 use remote_desktop::frame::minimal_header_length;
 use remote_desktop::gate::{handle_connection, new_table, settings_state};
-use remote_desktop::gate_model::{Gate, GateSettings, Halves, Limits, RefusalBook};
+use remote_desktop::gate_model::{Gate, GateSettings, Halves, Limits, RefusalBook, UpstreamWindow};
 use remote_desktop::model::{RelayClaims, RendezvousMessage, RendezvousUnion, RequestRelay, Role, NONCE_LENGTH};
 use remote_desktop::sign::os_random;
 use remote_desktop::types::{ConnectFn, FillFn, KeepaliveFn};
@@ -247,6 +247,8 @@ pub fn rig_all(
         now: fixed_now,
         fill,
         keepalive,
+        window: UpstreamWindow::default(),
+        heartbeat: None,
     };
     Ok(Rig {
         gate: Arc::new(gate),
