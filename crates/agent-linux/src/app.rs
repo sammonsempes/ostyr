@@ -1,3 +1,4 @@
+use crate::blocking::{on_thread, STATE_SITE, STATE_THREAD};
 use crate::capabilities::{announce, read_bounded, SYSTEM_ROOT};
 use crate::cursor::open_state_dir;
 use crate::dispatch::{admin_execute_fn, admin_queue, run_admin_worker, run_with_admin, until_end, AdminEnv};
@@ -23,11 +24,12 @@ use crate::types::{ProbeFn, RunFn, SpoolLock};
 use crate::updates::{run_updates, APT_LISTS_DIR, COUNTER_SUFFIX, MAX_UPDATE_EVENTS_PER_RUN};
 use agent_channel::agent_app::{load_agent_file, now_seconds, run_agent, AgentFile};
 use agent_channel::app::{debounce, keep_signals, reload_context, shared_log_audit};
+use agent_channel::blocking::spawn_named;
 use agent_channel::model::Executors;
 use agent_channel::relay::{endpoint_addresses, HoldDown};
 use agent_channel::spool::{line_limit, suffixed, SENDING_SUFFIX};
 use agent_channel::spool_dirs::{open_parent, open_spool_dirs, SpoolDirs};
-use agent_channel::types::PauseFn;
+use agent_channel::types::{PauseFn, SpawnFn};
 use agent_command::model::ResetMemory;
 use agent_shell::compose::production_shared;
 use agent_shell::hooks::production_hooks;
@@ -91,13 +93,14 @@ where
 }
 
 
-pub fn source_paths(file: &LinuxFile, agent: &AgentFile) -> Paths {
+pub fn source_paths(file: &LinuxFile, agent: &AgentFile, spawn: SpawnFn) -> Paths {
     Paths {
         export: file.export_path.clone(),
         cursor_file: file.cursor_file.clone(),
         spool: agent.spool_file.clone(),
         sending: suffixed(&agent.spool_file, SENDING_SUFFIX),
         lock: SpoolLock::default(),
+        spawn,
     }
 }
 
@@ -121,9 +124,17 @@ pub fn end_totals(authorised: bool, ended: Result<Totals, SourceError>) -> Resul
 /// The Linux agent with the production probe, ended cleanly by SIGTERM (the systemd stop): the handler is installed before anything starts.
 pub async fn run_linux(path: &Path, max_polls: u64, pause: &PauseFn, run: RunFn) -> Result<Totals, SourceError> {
     let mut terminated = signal(SignalKind::terminate())?;
-    run_linux_with(path, max_polls, pause, run, PRODUCTION_PROBE, async move {
-        terminated.recv().await;
-    })
+    run_linux_with(
+        path,
+        max_polls,
+        pause,
+        run,
+        PRODUCTION_PROBE,
+        async move {
+            terminated.recv().await;
+        },
+        spawn_named,
+    )
     .await
 }
 
@@ -136,6 +147,7 @@ pub async fn run_linux_with(
     run: RunFn,
     probe: ProbeFn,
     terminate: impl Future<Output = ()>,
+    spawn: SpawnFn,
 ) -> Result<Totals, SourceError> {
     let file = load_file::<LinuxFile>(path)?;
     let agent = load_agent_file(&file.agent_file)?;
@@ -148,7 +160,7 @@ pub async fn run_linux_with(
     let reloadable = Arc::new(engine);
     let _watch = watch_files(Arc::clone(&reloadable), std::slice::from_ref(&path.to_path_buf()), debounce())?;
     let _signals = keep_signals(Arc::clone(&reloadable))?;
-    let paths = source_paths(&file, &agent);
+    let paths = source_paths(&file, &agent, spawn);
     let stop_env = production_stop_env(paths.spool.clone(), Arc::clone(&paths.lock), now_text);
     announce(Path::new(SYSTEM_ROOT), &paths.spool, &paths.lock, read_bounded, now_seconds())?;
     let source = async {
@@ -203,6 +215,7 @@ pub async fn run_linux_with(
         tenant: agent.tenant.clone(),
         credentials_file: file.credentials_path.clone(),
         run,
+        spawn,
     };
     let sensor_audit = shared_log_audit(&log);
     let sensor = async {
@@ -219,7 +232,7 @@ pub async fn run_linux_with(
         .map(|_| ())
     };
     let cursor_file = file.cursor_file.clone();
-    let state = tokio::task::spawn_blocking(move || open_state_dir(&cursor_file)).await??;
+    let state = on_thread(spawn, STATE_SITE, STATE_THREAD, move || open_state_dir(&cursor_file)).await??;
     consume_marker(&stop_env, &state, rustix::process::geteuid().as_raw())?;
     let canary = CanaryEnv {
         target: open_canary(&state, &file.cursor_file),
@@ -271,6 +284,7 @@ pub async fn run_linux_with(
         limits: default_limits(),
         run: run_update_command,
         stamp: now_text,
+        spawn,
     };
     let updates = async {
         run_updates(&update_settings, &shared, &update_env, max_polls, pause, &monotonic_seconds, &now_seconds)
@@ -289,6 +303,7 @@ pub async fn run_linux_with(
         max_events: MAX_PACKAGE_EVENTS_PER_RUN,
         run: run_package_command,
         stamp: now_text,
+        spawn,
     };
     let packages = async {
         run_packages(
@@ -311,6 +326,7 @@ pub async fn run_linux_with(
         line_limit: line_limit(&agent),
         read: read_bounded,
         stat: statvfs_path,
+        spawn,
     };
     let metrics = async {
         run_metrics(&metrics_settings, &shared, &metrics_env, max_polls, pause, &monotonic_seconds)

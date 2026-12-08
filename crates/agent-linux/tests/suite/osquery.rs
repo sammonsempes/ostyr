@@ -1,4 +1,7 @@
 use crate::types::TestResult;
+use agent_channel::blocking::spawn_named;
+use agent_channel::error::BlockingError;
+use agent_linux::error::SourceError;
 use agent_linux::error::{OsqueryError, SensorError};
 use agent_linux::model::{
     OsqueryEnv, OsquerySettings, DEFAULT_OSQUERY_DEADLINE_SECONDS, DEFAULT_OSQUERY_MEMORY_BYTES, DEFAULT_OSQUERY_TEMP_BYTES,
@@ -325,6 +328,7 @@ fn fixture() -> Result<Fixture, Box<dyn Error>> {
 
 fn env_of(fixture: &Fixture, run: agent_linux::types::UpdateRunFn) -> OsqueryEnv {
     OsqueryEnv {
+        spawn: agent_channel::blocking::spawn_named,
         state_dir: fixture.state.clone(),
         trusted_uid: trusted_uid(),
         run,
@@ -626,6 +630,7 @@ async fn a_logger_path_that_is_not_utf8_is_refused() -> TestResult {
     let odd = fixture.state.join(OsStr::from_bytes(&[b'd', INVALID_BYTE]));
     make_dir(&odd, OWNER_ONLY_DIR)?;
     let env = OsqueryEnv {
+        spawn: agent_channel::blocking::spawn_named,
         state_dir: odd,
         trusted_uid: trusted_uid(),
         run: echo,
@@ -645,6 +650,7 @@ async fn an_untrusted_tool_stops_the_run_before_any_directory_or_start() -> Test
         let mut tools = fixture.tools.clone();
         tools.splice(index..=index, [PathBuf::from("relative")]);
         let env = OsqueryEnv {
+            spawn: agent_channel::blocking::spawn_named,
             tools,
             ..env_of(&fixture, recording)
         };
@@ -796,6 +802,7 @@ fn the_guard_runs_the_release_step_on_drop_and_a_failure_is_counted() -> TestRes
 async fn a_failed_release_is_logged_not_fatal_and_a_full_tmpfs_is_a_resource_limit() -> TestResult {
     let fixture = fixture()?;
     let env = OsqueryEnv {
+        spawn: agent_channel::blocking::spawn_named,
         release: release_fails,
         ..env_of(&fixture, recording)
     };
@@ -1038,6 +1045,7 @@ async fn observe_first_run(state: &Path) -> io::Result<Vec<String>> {
 async fn a_second_query_sets_up_nothing_until_the_first_has_released_its_mounts() -> TestResult {
     let fixture = fixture()?;
     let env = OsqueryEnv {
+        spawn: agent_channel::blocking::spawn_named,
         release: release_probing_the_lock,
         ..env_of(&fixture, gated)
     };
@@ -1294,6 +1302,7 @@ async fn wait_for_verdicts(log: &Path, count: usize) -> io::Result<()> {
 async fn a_cancelled_query_keeps_the_lock_until_its_release_has_finished() -> TestResult {
     let fixture = fixture()?;
     let env = OsqueryEnv {
+        spawn: agent_channel::blocking::spawn_named,
         release: release_held_until_go,
         ..env_of(&fixture, holding)
     };
@@ -1319,6 +1328,9 @@ async fn a_cancelled_query_keeps_the_lock_until_its_release_has_finished() -> Te
     assert!(run_query(&env, &fixture.settings, "SELECT 2").await?.rows.is_empty());
     Ok(())
 }
+
+
+const RELEASE_ROUNDS: usize = 2;
 
 
 const SWAP_COUNT: usize = 3;
@@ -1387,20 +1399,29 @@ async fn the_release_runs_off_the_async_worker() -> TestResult {
         fs::write(&marker, b"x")
     };
     let (failed, written) = tokio::join!(
-        agent_linux::osquery::release_off_runtime(release_waits_for_marker, vec![marker.clone()], lock_handle(&fixture)?),
+        agent_linux::osquery::release_off_runtime(
+            spawn_named,
+            "release-test",
+            release_waits_for_marker,
+            vec![marker.clone()],
+            lock_handle(&fixture)?
+        ),
         writer
     );
     written?;
-    assert_eq!(failed, 0);
+    assert_eq!(failed?, 0);
     let targets = vec![fixture.state.clone(), fixture.state.join("other")];
     assert_eq!(
-        agent_linux::osquery::release_off_runtime(release_fails, targets.clone(), lock_handle(&fixture)?).await,
+        agent_linux::osquery::release_off_runtime(spawn_named, "release-test", release_fails, targets.clone(), lock_handle(&fixture)?).await?,
         TARGET_COUNT
     );
-    assert_eq!(
-        agent_linux::osquery::release_off_runtime(release_panics, targets, lock_handle(&fixture)?).await,
-        TARGET_COUNT
-    );
+    assert!(matches!(
+        agent_linux::osquery::release_off_runtime(spawn_named, "release-test", release_panics, targets, lock_handle(&fixture)?).await,
+        Err(SourceError::Blocking {
+            source: BlockingError::Lost,
+            ..
+        })
+    ));
     Ok(())
 }
 
@@ -1423,5 +1444,38 @@ fn the_release_step_has_the_cleared_environment_and_a_deadline() -> TestResult {
     let slow = agent_linux::osquery::bounded_status(Path::new("/usr/bin/sleep"), Path::new("600"), TWO_POLLS, MANY_POLLS, interval);
     assert!(slow.is_err_and(|error| error.to_string().contains("timed out")));
     assert!(agent_linux::osquery::bounded_status(Path::new("/nonexistent/umount"), Path::new("/"), MANY_POLLS, MANY_POLLS, interval).is_err());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_release_that_cannot_start_before_the_query_refuses_it_before_anything_is_mounted() -> TestResult {
+    let fixture = fixture()?;
+    let env = OsqueryEnv {
+        spawn: crate::spawn::refuse,
+        ..env_of(&fixture, recording)
+    };
+    let result = run_query(&env, &fixture.settings, "SELECT 1").await;
+    assert_eq!(result, Err(OsqueryError::WorkerUnavailable));
+    let calls = real_calls(&fixture.state.join(TEMP_DIR_NAME).join(CALL_LOG))?;
+    assert!(calls.iter().all(|line| line.starts_with("umount")), "{calls:?}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_release_that_cannot_start_after_the_query_is_done_by_the_guard_inline() -> TestResult {
+    let fixture = fixture()?;
+    let env = OsqueryEnv {
+        spawn: crate::spawn::refuse_the_post_release,
+        ..env_of(&fixture, recording)
+    };
+    let result = run_query(&env, &fixture.settings, "SELECT 1").await?;
+    assert!(result.rows.is_empty());
+    let calls = real_calls(&fixture.state.join(TEMP_DIR_NAME).join(CALL_LOG))?;
+    assert_eq!(
+        calls.iter().filter(|line| line.starts_with("umount")).count(),
+        MOUNTS_OF_ONE_RUN * RELEASE_ROUNDS
+    );
     Ok(())
 }

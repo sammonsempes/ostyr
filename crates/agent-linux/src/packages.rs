@@ -1,3 +1,4 @@
+use crate::blocking::{on_thread, PACKAGES_SITE, PACKAGES_THREAD};
 use crate::error::SensorError;
 use crate::error::SourceError;
 use crate::hostmetrics::read_identity;
@@ -426,7 +427,12 @@ pub async fn run_once(env: &PackageEnv, settings: &PackagesSettings, source: &So
         tracing::warn!(outcome = outcome_name(*failure), "package inventory run failed");
     }
     let (owned, snapshot) = (env.clone(), source.clone());
-    tokio::task::spawn_blocking(move || publish(&owned, &snapshot, &collected, now)).await?
+    on_thread(env.spawn, PACKAGES_SITE, PACKAGES_THREAD, move || {
+        publish(&owned, &snapshot, &collected, now)
+    })
+    .await
+    .inspect_err(|error| tracing::warn!(%error, "package run could not be published, the next round retries"))
+    .unwrap_or(Ok(false))
 }
 
 

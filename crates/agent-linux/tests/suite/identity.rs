@@ -58,6 +58,7 @@ fn identity_of(hostname: &[u8], os_release: &[u8]) -> Result<HostIdentity, Box<d
 
 fn env_of(root: &Path, spool: &Path) -> MetricsEnv {
     MetricsEnv {
+        spawn: agent_channel::blocking::spawn_named,
         root: root.to_path_buf(),
         spool: spool.to_path_buf(),
         sending: root.join("sending"),

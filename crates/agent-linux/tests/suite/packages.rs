@@ -169,6 +169,7 @@ fn fixture(run: PackageRunFn) -> Result<Fixture, Box<dyn std::error::Error>> {
     fs::write(root.join("etc/os-release"), "ID=ubuntu\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\n")?;
     let cursor = dir.path().join("cursor");
     let env = PackageEnv {
+        spawn: agent_channel::blocking::spawn_named,
         root,
         read: read_bounded,
         spool: dir.path().join("spool"),
@@ -784,5 +785,22 @@ fn builders_write_the_documented_shape() -> TestResult {
     let summary: Value = serde_json::from_str(&summary_line(&facts, &BTreeMap::new(), &identity, STAMP))?;
     assert_eq!(detail(&summary, "count"), Some(&Value::from(COUNT)));
     assert!(at(&summary, "/host/os/platform").is_none());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refused_or_lost_publish_spends_no_run_id_and_appends_nothing() -> TestResult {
+    for spawn in [crate::spawn::refuse as agent_channel::types::SpawnFn, crate::spawn::drop_job] {
+        let fixture = fixture(timed_out)?;
+        let env = PackageEnv {
+            spawn,
+            ..fixture.env.clone()
+        };
+        let published = run_packages(&packages_of(true), &source_of(u64::MAX), &env, 1, &quiet, &|| 0, &|| NOW).await?;
+        assert_eq!(published, 0);
+        assert!(!env.spool.exists());
+        assert!(!env.counter_file.exists());
+    }
     Ok(())
 }

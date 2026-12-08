@@ -31,6 +31,7 @@ mod run;
 mod sensor;
 mod settings;
 mod shell;
+mod spawn;
 mod spool;
 mod stop;
 mod support;

@@ -130,6 +130,7 @@ fn fixture(run: fn(CommandSpec, Duration) -> UpdateFuture) -> Result<Fixture, Bo
     fs::write(lists.join("archive_noble_InRelease"), "x")?;
     let cursor = dir.path().join("cursor");
     let env = UpdateEnv {
+        spawn: agent_channel::blocking::spawn_named,
         lists_dir: lists,
         spool: dir.path().join("spool"),
         sending: dir.path().join("spool.sending"),
@@ -494,6 +495,7 @@ async fn run_ids_persist_and_increase_across_restarts() -> TestResult {
     run_rounds(&first, &updates_of(Manager::Apt), &source_of(u64::MAX), TWO).await?;
     let restarted = Fixture {
         env: UpdateEnv {
+            spawn: agent_channel::blocking::spawn_named,
             state: Arc::new(open_state_dir(&first.dir.path().join("cursor"))?),
             ..first.env.clone()
         },
@@ -865,5 +867,18 @@ async fn a_grandchild_holding_the_pipe_is_killed_with_the_group() -> TestResult 
         max_output: SMALL_CAP,
     };
     assert!(matches!(run_spec_deadline(spec, SHORT_DEADLINE).await, Err(SensorError::Timeout)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refused_or_lost_publish_appends_nothing() -> TestResult {
+    for spawn in [crate::spawn::refuse as agent_channel::types::SpawnFn, crate::spawn::drop_job] {
+        let mut fixture = fixture(apt_ok)?;
+        fixture.env.spawn = spawn;
+        let published = run_rounds(&fixture, &updates_of(Manager::Apt), &source_of(u64::MAX), 1).await?;
+        assert_eq!(published, 0);
+        assert!(!fixture.env.spool.exists());
+    }
     Ok(())
 }

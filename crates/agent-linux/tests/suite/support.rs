@@ -33,6 +33,7 @@ pub struct Setup {
 pub fn setup() -> Result<Setup, Box<dyn Error>> {
     let dir = tempdir()?;
     let paths = Paths {
+        spawn: agent_channel::blocking::spawn_named,
         export: dir.path().join("export.json"),
         cursor_file: dir.path().join("cursor"),
         spool: dir.path().join("spool"),
