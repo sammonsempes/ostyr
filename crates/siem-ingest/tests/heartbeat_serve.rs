@@ -1,9 +1,12 @@
 #![cfg(unix)]
+#[path = "common/guard.rs"]
+mod guard;
 mod nats_stub;
 #[path = "common/private.rs"]
 mod private;
 
 
+use guard::{exit_status, stderr_text, Spawned};
 use nats_stub::{kill_connections, lock, start_stub, wait_until, Queued, Stub};
 use private::write_private;
 use siem_ingest::error::ServeError;
@@ -340,14 +343,15 @@ fn a_heartbeat_inside_the_directory_of_the_service_files_is_refused_before_any_a
 }
 
 
-fn spawn_service(settings: &Path) -> Result<Child, Box<dyn Error + Send + Sync>> {
-    Ok(Command::new(PROGRAM)
+fn spawn_service(settings: &Path) -> Result<Spawned, Box<dyn Error + Send + Sync>> {
+    let child = Command::new(PROGRAM)
         .arg(settings)
         .env("RUST_LOG", "info")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?)
+        .spawn()?;
+    Ok(Spawned { child })
 }
 
 
@@ -366,13 +370,13 @@ fn the_binary_touches_the_file_refuses_a_reloaded_heartbeat_path_and_stops_on_si
     let text = fs::read_to_string(&lab.settings)?;
     let moved = lab.beats.path().join("other");
     fs::write(&lab.settings, text.replace(&lab.beat.display().to_string(), &moved.display().to_string()))?;
-    signal(&child, "HUP")?;
+    signal(&child.child, "HUP")?;
     eventually(|| fs::read_to_string(&lab.audit).is_ok_and(|audit| audit.contains("denied")))?;
     kill_connections(&lab.stub);
-    signal(&child, "TERM")?;
-    let mut errors = String::new();
-    child.stderr.take().ok_or("no stderr")?.read_to_string(&mut errors)?;
-    assert_eq!(child.wait()?.code(), Some(0), "{errors}");
+    signal(&child.child, "TERM")?;
+    let status = exit_status(&mut child)?;
+    let errors = stderr_text(&mut child)?;
+    assert_eq!(status.code(), Some(0), "{errors}");
     assert!(!moved.exists());
     assert!(lab.beat.exists());
     Ok(())
