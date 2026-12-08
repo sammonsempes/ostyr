@@ -106,6 +106,16 @@ pub enum ServeError {
 }
 
 
+/// A refused reload thread at start: `engine` is the fixed word `settings` or `known`, and the source holds the error kind only.
+#[derive(Debug, Error)]
+#[error("the {engine} reload thread could not be started")]
+pub struct ReloadStartError {
+    pub engine: &'static str,
+    #[source]
+    pub source: io::Error,
+}
+
+
 pub const NOT_STORED: &str = "not stored";
 
 
