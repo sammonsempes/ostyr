@@ -86,6 +86,15 @@ pub type EarlyReload = core_config::signal::EarlySignals;
 pub type EarlyReload = crate::serve::NoSignals;
 
 
+/// The spawn of the reload thread, injected so that a refusal can be tested.
+#[cfg(unix)]
+pub type ReloadSpawn = core_config::types::SpawnFn;
+
+
+#[cfg(not(unix))]
+pub type ReloadSpawn = ();
+
+
 /// The reload thread guard.
 #[cfg(unix)]
 pub type ReloadGuard = core_config::signal::SignalGuard;

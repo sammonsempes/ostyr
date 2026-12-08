@@ -9,6 +9,7 @@ use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
 use core_config::reload::{current_config, ReloadEngine};
 use core_config::signal::SignalGuard;
+use core_config::types::ReloadBody;
 use core_config::types::SharedAuditFn;
 use signal_hook::iterator::Signals;
 use signal_hook::low_level::raise;
@@ -20,7 +21,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-use synthetic_checks::serve::{early_reload, keep_signals, load_service, open_live, stop_reloads, LiveConfig};
+use synthetic_checks::serve::{early_reload, keep_signals, load_service, open_live, stop_reloads, LiveConfig, PRODUCTION_SPAWN};
 use tempfile::tempdir;
 use types::TestResult;
 
@@ -127,7 +128,7 @@ fn a_hangup_queued_before_the_engine_exists_is_handled_after_it_and_the_stop_wai
     assert_eq!(current_config(&engine).checks.checks.len(), 1);
     fs::write(dir.path().join("checks.yaml"), NEW_CHECKS)?;
     raise(signal_hook::consts::SIGHUP)?;
-    let guard = keep_signals(early, &engine);
+    let guard = keep_signals(early, &engine, PRODUCTION_SPAWN)?;
     entered.recv_timeout(HANG_GUARD)?;
     let watch_stopped = Arc::new(AtomicBool::new(false));
     let watch_flag = Arc::clone(&watch_stopped);
@@ -167,5 +168,37 @@ fn a_reload_thread_that_panicked_is_reported_by_the_stop() -> TestResult {
         drop_join_polls: 0,
     };
     assert!(!stop_reloads(Box::new(|| ()), guard, &engine));
+    Ok(())
+}
+
+
+fn refuse_spawn(_body: ReloadBody) -> io::Result<thread::JoinHandle<()>> {
+    Err(io::Error::from_raw_os_error(OS_REFUSAL))
+}
+
+
+const OS_REFUSAL: i32 = 11;
+
+
+#[test]
+fn a_refused_reload_thread_is_an_error_and_leaves_no_handler() -> TestResult {
+    let dir = tempdir()?;
+    let Gate { audit, .. } = gated_audit();
+    let early = early_reload()?;
+    let engine = Arc::new(engine_with(dir.path(), audit)?);
+    let refused = keep_signals(early, &engine, refuse_spawn).err().ok_or("the refusal was swallowed")?;
+    assert_eq!(Arc::strong_count(&engine), 1);
+    let rendered = format!("{refused} {refused:?}");
+    assert!(!rendered.contains("os error"));
+    assert!(!rendered.contains("temporarily"));
+    assert_eq!(refused.kind(), io::ErrorKind::WouldBlock);
+    Ok(())
+}
+
+
+#[test]
+fn the_source_text_no_longer_names_the_panicking_spawn() -> TestResult {
+    let source = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/serve.rs"))?;
+    assert!(!source.contains(concat!("reload_on", "_stream")));
     Ok(())
 }
