@@ -1,8 +1,4 @@
-#![cfg(unix)]
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use agent_channel::error::{AppError, SpoolDirReason};
 use agent_channel::spool::{append_back, effective_uid};
 use site_collector::agent_dir::{open_agent_spool, open_agent_spool_as, through_handle, user_fault, AgentSpool};
@@ -11,7 +7,6 @@ use std::fs;
 use std::os::unix::fs::{chown, symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use types::TestResult;
 
 
 const PRIVATE_MODE: u32 = 0o700;

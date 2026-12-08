@@ -1,9 +1,4 @@
-#![cfg(unix)]
-
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use serde_json::Value;
 use site_collector::dirfs::open_directory;
 use site_collector::epoch::{load_epoch, new_epoch, valid_epoch};
@@ -20,7 +15,6 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const NOW_SECONDS: i64 = 1_800_000_000;

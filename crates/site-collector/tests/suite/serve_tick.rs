@@ -1,11 +1,5 @@
-#![cfg(unix)]
-
-#[path = "support/logging.rs"]
-mod logging;
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::logging;
+use crate::types::TestResult;
 use arc_swap::ArcSwap;
 use site_collector::error::DropsUnavailable;
 use site_collector::flow_model::FlowLimits;
@@ -36,7 +30,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
-use types::TestResult;
 
 
 const SEGMENTS_IN_TOTAL: u64 = 3;

@@ -1,12 +1,5 @@
-#![cfg(unix)]
-
-#[path = "support/logging.rs"]
-mod logging;
-#[path = "support/types.rs"]
-mod types;
-
-
-use logging::captured;
+use crate::logging::captured;
+use crate::types::TestResult;
 use serde_json::{json, Value};
 use site_collector::error::{ForwardError, TrapFrameError};
 use site_collector::forward::{event_line, forward_error_kind, forward_once, is_unknown_version, write_cursor};
@@ -24,28 +17,27 @@ use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
-const V1_COLDSTART: &[u8] = include_bytes!("fixtures/snmp/v1_coldstart.bin");
+const V1_COLDSTART: &[u8] = include_bytes!("../fixtures/snmp/v1_coldstart.bin");
 
 
-const V1_ENTERPRISE: &[u8] = include_bytes!("fixtures/snmp/v1_enterprise.bin");
+const V1_ENTERPRISE: &[u8] = include_bytes!("../fixtures/snmp/v1_enterprise.bin");
 
 
-const V2C_TRAP: &[u8] = include_bytes!("fixtures/snmp/v2c_trap.bin");
+const V2C_TRAP: &[u8] = include_bytes!("../fixtures/snmp/v2c_trap.bin");
 
 
-const V2C_INFORM: &[u8] = include_bytes!("fixtures/snmp/v2c_inform.bin");
+const V2C_INFORM: &[u8] = include_bytes!("../fixtures/snmp/v2c_inform.bin");
 
 
-const V2C_COMMUNITY: &[u8] = include_bytes!("fixtures/snmp/v2c_community.bin");
+const V2C_COMMUNITY: &[u8] = include_bytes!("../fixtures/snmp/v2c_community.bin");
 
 
-const V2C_BIG: &[u8] = include_bytes!("fixtures/snmp/v2c_big_frame.bin");
+const V2C_BIG: &[u8] = include_bytes!("../fixtures/snmp/v2c_big_frame.bin");
 
 
-const V2C_GET: &[u8] = include_bytes!("fixtures/snmp/v2c_get.bin");
+const V2C_GET: &[u8] = include_bytes!("../fixtures/snmp/v2c_get.bin");
 
 
 const COMMUNITY_TEXT: &str = "Netw0rk-Site7";

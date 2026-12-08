@@ -1,7 +1,4 @@
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use site_collector::error::ConfigError;
@@ -16,7 +13,6 @@ use site_collector::template::{
 use site_collector::template_model::{Template, TemplateCache, TemplateKey};
 use site_collector::template_parse::{address, parse_ipfix, parse_netflow_v9, unsigned};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use types::TestResult;
 
 
 const SECS: u32 = 1_700_000_000;
@@ -1210,10 +1206,10 @@ fn limits_validation_and_drop_reasons() -> TestResult {
 }
 
 
-const V9_FIXTURE: &[u8] = include_bytes!("fixtures/netflow/v9-softflowd.bin");
+const V9_FIXTURE: &[u8] = include_bytes!("../fixtures/netflow/v9-softflowd.bin");
 
 
-const IPFIX_FIXTURE: &[u8] = include_bytes!("fixtures/netflow/ipfix-softflowd.bin");
+const IPFIX_FIXTURE: &[u8] = include_bytes!("../fixtures/netflow/ipfix-softflowd.bin");
 
 
 const FIXTURE_RECORDS: usize = 8;

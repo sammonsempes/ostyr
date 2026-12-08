@@ -1,12 +1,8 @@
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use proptest::prelude::*;
 use site_collector::error::ParseError;
 use site_collector::model::{SdElement, MAX_APP_BYTES, MAX_HOST_BYTES, MAX_SD_ELEMENTS, MAX_SD_PARAMS, MAX_SD_STRING_BYTES};
 use site_collector::parse::parse_syslog;
-use types::TestResult;
 
 
 const YEAR: i32 = 2003;

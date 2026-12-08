@@ -1,11 +1,5 @@
-#![cfg(unix)]
-
-#[path = "support/logging.rs"]
-mod logging;
-#[path = "serve_support/types.rs"]
-mod types;
-
-
+use crate::logging;
+use crate::serve_types::{Locked, TestResult};
 use core_audit::log::{append, open_file_log};
 use core_config::heartbeat::{HeartbeatError, MAX_HEARTBEAT_PATH_BYTES};
 use core_config::types::SharedAuditFn;
@@ -38,7 +32,6 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 use tempfile::{tempdir, TempDir};
 use tracing::Dispatch;
-use types::{Locked, TestResult};
 
 
 const LINE: &str = "<34>1 2003-10-11T22:14:15.003Z mymachine.example.com su - ID47 - hello";
