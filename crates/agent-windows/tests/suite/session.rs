@@ -7,12 +7,14 @@ use crate::session_support;
 use crate::types;
 use agent::install_agent_file;
 use agent_channel::agent_app::AgentFile;
+use agent_channel::blocking::spawn_named;
+use agent_channel::error::BlockingError;
 use agent_channel::model::{ExecuteRefusal, Executors};
 use agent_channel::spool_dirs::{accept_any_entries, SpoolDirs};
-use agent_channel::types::{ExecuteFn, PauseFuture};
+use agent_channel::types::{ExecuteFn, PauseFuture, SpawnFn};
 use agent_windows::error::RunError;
 use agent_windows::model::{RunEnd, RunRequest};
-use agent_windows::serve::{start, start_site, start_with_isolation, ServeError, Stop, NO_HOOKS};
+use agent_windows::serve::{exit_number, start, start_site, start_with_isolation, ServeError, Stop, NO_HOOKS};
 use agent_windows::session::{
     boxed_cycles, cycle_runs, note_failure, race, run_cycles, settle_run, sleep_pause, then_stop, Ended, SessionConfig, FAILURE_CUT_MARKER,
     MAX_FAILURE_CHARS,
@@ -390,7 +392,7 @@ fn isolate_then_wait_for_restart<'a>(
 }
 
 
-fn run_isolation(made: &Site, config: SessionConfig, calls: (IsolateWithFn, ListingFn, RangeReadFn)) -> TestResult {
+fn run_isolation(made: &Site, config: SessionConfig, calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn)) -> TestResult {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     fs::write(made.state.join("command.state"), "")?;
     let agent_path = made.state.join("agent.yaml");
@@ -419,8 +421,115 @@ fn run_isolation(made: &Site, config: SessionConfig, calls: (IsolateWithFn, List
 fn start_with_wires_the_given_isolate_calls_and_the_restart_notify_to_the_session() -> TestResult {
     let root = tempdir()?;
     let made = site(root.path())?;
-    run_isolation(&made, config_with(isolate_then_wait_for_restart), (applied_fake, active_fake, range_fake))
+    run_isolation(
+        &made,
+        config_with(isolate_then_wait_for_restart),
+        (applied_fake, active_fake, range_fake, spawn_named),
+    )
 }
+
+
+fn refusing_spawn(_name: &'static str, _job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+}
+
+
+fn dropping_spawn(_name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
+    drop(job);
+    Ok(())
+}
+
+
+fn start_with_spawn(spawn: SpawnFn) -> Result<Result<(), ServeError>, Box<dyn std::error::Error>> {
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
+    let guarded = async {
+        tokio::time::timeout(
+            Duration::from_secs(HANG_GUARD_SECONDS),
+            start_with_isolation(
+                &made.state,
+                &made.spool,
+                MANY_ROUNDS,
+                (empty_output, parked, accept_any_entries),
+                (Box::pin(pending()), &NO_HOOKS, None, config_with(ending_session)),
+                (applied_fake, active_fake, range_fake, spawn),
+            ),
+        )
+        .await
+    };
+    Ok(runtime.block_on(guarded).map_err(|_| "hang guard: the start never ended")?)
+}
+
+
+#[test]
+fn a_rounds_thread_that_cannot_start_ends_the_service_with_a_named_error_never_a_panic() -> TestResult {
+    let refused = start_with_spawn(refusing_spawn)?;
+    assert!(
+        matches!(
+            &refused,
+            Err(ServeError::Blocking {
+                site: "serve_rounds",
+                source: BlockingError::Unavailable { .. }
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(exit_number(&refused), 1);
+    assert_eq!(
+        refused.map_err(|error| error.to_string()),
+        Err("the blocking site serve_rounds did not run".to_owned())
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_rounds_thread_that_is_lost_ends_the_service_with_a_named_error() -> TestResult {
+    let lost = start_with_spawn(dropping_spawn)?;
+    assert!(
+        matches!(
+            &lost,
+            Err(ServeError::Blocking {
+                site: "serve_rounds",
+                source: BlockingError::Lost
+            })
+        ),
+        "{lost:?}"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn no_blocking_pool_call_is_left_in_the_crate_sources() -> TestResult {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let files: Vec<PathBuf> = [source.clone(), source.join("bin")]
+        .iter()
+        .map(fs::read_dir)
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.map(|found| found.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let rust_files: Vec<&PathBuf> = files
+        .iter()
+        .filter(|path| path.extension().is_some_and(|extension| extension == "rs"))
+        .collect();
+    assert!(rust_files.len() > MIN_SOURCE_FILES, "{rust_files:?}");
+    let offenders: Vec<&PathBuf> = rust_files
+        .into_iter()
+        .filter(|path| fs::read_to_string(path).is_ok_and(|text| text.contains(BLOCKING_POOL_CALL)))
+        .collect();
+    assert!(offenders.is_empty(), "{offenders:?}");
+    Ok(())
+}
+
+
+const MIN_SOURCE_FILES: usize = 10;
+
+
+const BLOCKING_POOL_CALL: &str = concat!("spawn", "_blocking");
 
 
 #[tokio::test]

@@ -3,6 +3,7 @@
 use crate::serve::Stop;
 use crate::types::{CyclesFn, SessionPause};
 use agent_channel::agent_app::{run_agent, AgentFile, ResetMemory};
+use agent_channel::error::BlockingError;
 use agent_channel::model::Executors;
 use agent_channel::relay::HoldDown;
 use agent_channel::spool_dirs::SpoolDirs;
@@ -12,7 +13,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::task::JoinError;
 use tracing::warn;
 
 
@@ -58,7 +58,7 @@ pub fn boxed_cycles<'a>(
 #[derive(Debug)]
 pub enum Ended {
     Interrupted(std::io::Result<()>),
-    Rounds(Result<Stop, JoinError>),
+    Rounds(Result<Stop, BlockingError>),
     SessionEnded(u64),
 }
 
@@ -153,7 +153,7 @@ pub async fn then_stop<Output>(future: impl Future<Output = Output>, stopping: &
 /// The first of: the interrupt, the rounds worker ending, the session ending (its future is dropped here, whatever the order).
 pub async fn race(
     interrupt: impl Future<Output = std::io::Result<()>>,
-    rounds: impl Future<Output = Result<Stop, JoinError>>,
+    rounds: impl Future<Output = Result<Stop, BlockingError>>,
     session: impl Future<Output = u64>,
 ) -> Ended {
     tokio::select! {

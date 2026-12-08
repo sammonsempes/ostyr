@@ -2,9 +2,12 @@
 
 use crate::types::{IsolateWithFn, ListingFn, RangeReadFn, ReleaseFn, Settled};
 use agent_channel::agent_app::AgentFile;
+use agent_channel::blocking::start_on_thread;
+use agent_channel::error::BlockingError;
 use agent_channel::relay::endpoint_addresses;
 use agent_channel::spool_dirs::spool_entry_paths;
-use agent_channel::types::EntriesJudge;
+use agent_channel::types::{EntriesJudge, SpawnFn};
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use sys_windows::isolation_plan::render_plan;
@@ -30,6 +33,24 @@ pub const REASON_FAILED: &str = "failed";
 
 
 pub const REASON_RANGE_UNAVAILABLE: &str = "range_unavailable";
+
+
+pub const REASON_WORKER_UNAVAILABLE: &str = "worker_unavailable";
+
+
+pub const REASON_WORKER_LOST: &str = "worker_lost";
+
+
+/// The `last_isolate` reason of an order that never ran because its `.started` record could not be written.
+pub const REASON_AUDIT_UNAVAILABLE: &str = "audit_unavailable";
+
+
+/// The thread name of the filters' apply.
+pub const APPLY_THREAD: &str = "isolate-apply";
+
+
+/// The thread name of one CollectStatus isolation read.
+pub const READ_THREAD: &str = "isolation-read";
 
 
 /// Abandoned dynamic range reads allowed at once for the Isolate order.
@@ -110,6 +131,7 @@ pub struct IsolationEnv {
     pub workers: RangeWorkers,
     pub reads: RangeWorkers,
     pub read_timeout: Duration,
+    pub spawn: SpawnFn,
 }
 
 
@@ -346,20 +368,41 @@ pub fn settle_applied(done: Applied) -> Settled {
 }
 
 
-/// Runs one `Isolate` order: the checks, then the WFP calls on the blocking pool.
+/// The settled outcome of a thread that never started (no filter was touched, an earlier isolation may stand) or was lost (the filters are unknown).
+pub fn blocked_settled(failure: &BlockingError) -> Settled {
+    match failure {
+        BlockingError::Unavailable { .. } => (Err(REASON_WORKER_UNAVAILABLE), None),
+        BlockingError::Lost => (Err(REASON_WORKER_LOST), Some(FILTERS_UNKNOWN)),
+    }
+}
+
+
+/// Waits for a thread that was started, or passes on the refusal to start it.
+pub async fn joined<Output>(started: Result<impl Future<Output = Result<Output, BlockingError>>, BlockingError>) -> Result<Output, BlockingError> {
+    match started {
+        Ok(future) => future.await,
+        Err(failure) => Err(failure),
+    }
+}
+
+
+/// Applies the plan on a named thread; a thread that cannot start or is lost is a fixed reason, never a panic.
+pub async fn apply_order(env: &IsolationEnv, plan: IsolationPlan) -> Settled {
+    let calls = (env.isolate, env.listing, env.range);
+    let workers = env.workers.clone();
+    let started = start_on_thread(env.spawn, APPLY_THREAD, move || settle_applied(apply(calls, &workers, &plan)));
+    joined(started).await.unwrap_or_else(|failure| {
+        error!(%failure, "the isolation did not finish");
+        blocked_settled(&failure)
+    })
+}
+
+
+/// Runs one `Isolate` order: the checks, then the WFP calls on their own thread.
 pub async fn isolate_order(env: &IsolationEnv) -> Settled {
     match prepare(env) {
         Err(reason) => (Err(reason), None),
-        Ok(plan) => {
-            let calls = (env.isolate, env.listing, env.range);
-            let workers = env.workers.clone();
-            tokio::task::spawn_blocking(move || settle_applied(apply(calls, &workers, &plan)))
-                .await
-                .unwrap_or_else(|failure| {
-                    error!(%failure, "the isolation did not finish");
-                    (Err(REASON_FAILED), Some(FILTERS_UNKNOWN))
-                })
-        }
+        Ok(plan) => apply_order(env, plan).await,
     }
 }
 
@@ -418,14 +461,14 @@ pub async fn isolation_read(env: &IsolationEnv) -> Result<ListedStatus, &'static
         None => Err(READ_BUSY),
         Some(claim) => {
             let (agent, workers, calls) = (env.agent.clone(), env.workers.clone(), (env.listing, env.range));
-            let task = tokio::task::spawn_blocking(move || {
+            let started = start_on_thread(env.spawn, READ_THREAD, move || {
                 let answer = read_listing(&agent, calls, &workers);
                 drop(claim);
                 let word = answer.as_ref().err().copied().unwrap_or("ok");
                 debug!(read = word, "isolation status read finished");
                 answer
             });
-            match tokio::time::timeout(env.read_timeout, task).await {
+            match tokio::time::timeout(env.read_timeout, joined(started)).await {
                 Ok(Ok(done)) => done,
                 Ok(Err(failure)) => {
                     error!(%failure, "the isolation status read did not finish");
