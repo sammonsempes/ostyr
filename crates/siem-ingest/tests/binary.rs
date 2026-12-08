@@ -176,11 +176,15 @@ fn lab(events: &[&str]) -> Result<Lab, Box<dyn Error + Send + Sync>> {
 
 fn run_to_end(arguments: &[&Path], rust_log: Option<&str>) -> Result<Output, Box<dyn Error + Send + Sync>> {
     let mut command = Command::new(PROGRAM);
-    command.args(arguments).stdin(Stdio::null());
+    command.args(arguments).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     rust_log.iter().for_each(|directives| {
         command.env("RUST_LOG", directives);
     });
-    Ok(command.output()?)
+    let mut spawned = Spawned { child: command.spawn()? };
+    let status = exit_status(&mut spawned)?;
+    let stdout = stdout_text(&mut spawned)?.into_bytes();
+    let stderr = stderr_text(&mut spawned)?.into_bytes();
+    Ok(Output { status, stdout, stderr })
 }
 
 

@@ -82,6 +82,7 @@ fn tenant_column_comes_from_the_subject_and_tier_never_from_the_body() -> Result
         ignored,
         ClaimCounts {
             tenant: TWO_ROWS,
+            own_tenant: 0,
             tenant_tier: TWO_ROWS,
             agent_id: 0,
             case_variants: 0
