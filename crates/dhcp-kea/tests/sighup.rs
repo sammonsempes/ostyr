@@ -8,7 +8,7 @@ mod types;
 use core_audit::log::{append_declared, open_file_log};
 use core_config::reload::{current_config, RELOAD_DECLARED_KEYS};
 use dhcp_kea::serve::{load_settings, open_known, open_service_settings_from, reload_audit, start};
-use dhcp_kea::signals::{early_reloads, signal_stoppers, stop_all};
+use dhcp_kea::signals::{early_reloads, production_spawn, signal_stoppers, stop_all};
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
 use pg_fake::types::Handler;
@@ -157,7 +157,7 @@ async fn stop_waits_for_the_running_reload() -> TestResult {
         reload_audit(&log, &Arc::new(AtomicBool::new(false))),
     )?);
     let early = early_reloads()?;
-    let stoppers = signal_stoppers(early, Arc::clone(&settings_engine), known_engine);
+    let stoppers = signal_stoppers(early, Arc::clone(&settings_engine), known_engine, production_spawn())?;
     replace_whole(&settings_file, &settings_text(dir.path(), CHANGED_INTERVAL))?;
     hangup_own_process()?;
     tokio::task::block_in_place(|| entered_receiver.recv_timeout(HANG_GUARD))?;

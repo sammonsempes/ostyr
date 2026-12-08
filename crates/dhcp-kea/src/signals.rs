@@ -1,18 +1,29 @@
 //! The reload sources of `ostyr-dhcp`: SIGHUP streams registered before any read, a file watch per engine, all stopped and joined together.
 
+use crate::error::ReloadStartError;
 use crate::serve::{KnownDevices, ServiceSettings};
-use crate::types::Stopper;
+use crate::types::{ReloadSpawn, Stopper};
 use core_config::error::WatchError;
 use core_config::reload::ReloadEngine;
 #[cfg(unix)]
-use core_config::signal::{early_signals, reload_on_stream, stop_signals, EarlySignals};
+use core_config::signal::{early_signals, spawn_named, start_reload_thread, stop_signals, EarlySignals, RELOAD_THREAD_NAME};
 use core_config::watch::{stop_watcher, watch_files};
 use std::mem::take;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(unix)]
+use tracing::error;
 use tracing::warn;
+
+
+/// The fixed word of the settings engine in a start error.
+pub const SETTINGS_WORD: &str = "settings";
+
+
+/// The fixed word of the known-devices engine in a start error.
+pub const KNOWN_WORD: &str = "known";
 
 
 pub const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -91,19 +102,62 @@ pub fn watch_stopper<Config: Send + Sync + 'static>(engine: Arc<ReloadEngine<Con
 }
 
 
-/// One reload per SIGHUP of each stream, queued ones included; a stopper closes its stream and joins the thread and any reload it runs.
+/// The thread spawn the service uses: named, and refused with an error when the OS has no thread left.
 #[cfg(unix)]
-pub fn signal_stoppers(early: EarlyReloads, settings: Arc<ReloadEngine<ServiceSettings>>, known: Arc<ReloadEngine<KnownDevices>>) -> Vec<Stopper> {
-    let settings_guard = reload_on_stream(early.settings.reload, settings);
-    let known_guard = reload_on_stream(early.known.reload, known);
-    vec![
-        Box::new(move || stop_signals(settings_guard)),
-        Box::new(move || stop_signals(known_guard)),
-    ]
+pub fn production_spawn() -> ReloadSpawn {
+    spawn_named
 }
 
 
 #[cfg(not(unix))]
-pub fn signal_stoppers(_early: EarlyReloads, _settings: Arc<ReloadEngine<ServiceSettings>>, _known: Arc<ReloadEngine<KnownDevices>>) -> Vec<Stopper> {
-    Vec::new()
+pub fn production_spawn() -> ReloadSpawn {}
+
+
+/// One reload thread of one engine; a refusal is logged by its fixed word and keeps only the error kind.
+#[cfg(unix)]
+pub fn signal_stopper<Config: Send + Sync + 'static>(
+    early: EarlySignals,
+    engine: Arc<ReloadEngine<Config>>,
+    (engine_word, spawn): (&'static str, ReloadSpawn),
+) -> Result<Stopper, ReloadStartError> {
+    start_reload_thread(early.reload, engine, spawn)
+        .map(|guard| -> Stopper { Box::new(move || stop_signals(guard)) })
+        .map_err(|refused| {
+            let thread = RELOAD_THREAD_NAME;
+            error!(thread, engine_word, "the reload thread was refused");
+            ReloadStartError {
+                engine: engine_word,
+                source: refused,
+            }
+        })
+}
+
+
+/// One reload per SIGHUP of each stream, queued ones included; a refusal stops the first thread before the error returns.
+#[cfg(unix)]
+pub fn signal_stoppers(
+    early: EarlyReloads,
+    settings: Arc<ReloadEngine<ServiceSettings>>,
+    known: Arc<ReloadEngine<KnownDevices>>,
+    spawn: ReloadSpawn,
+) -> Result<Vec<Stopper>, ReloadStartError> {
+    let first = signal_stopper(early.settings, settings, (SETTINGS_WORD, spawn))?;
+    match signal_stopper(early.known, known, (KNOWN_WORD, spawn)) {
+        Ok(second) => Ok(vec![first, second]),
+        Err(refused) => {
+            stop_all(vec![first]);
+            Err(refused)
+        }
+    }
+}
+
+
+#[cfg(not(unix))]
+pub fn signal_stoppers(
+    _early: EarlyReloads,
+    _settings: Arc<ReloadEngine<ServiceSettings>>,
+    _known: Arc<ReloadEngine<KnownDevices>>,
+    _spawn: ReloadSpawn,
+) -> Result<Vec<Stopper>, ReloadStartError> {
+    Ok(Vec::new())
 }

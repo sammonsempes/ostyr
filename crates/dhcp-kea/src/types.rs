@@ -47,3 +47,12 @@ pub type LeaseRef<'a> = (&'a str, &'a Converted);
 
 /// Stops one reload source (a file watch or a signal thread) and answers whether it ended cleanly.
 pub type Stopper = Box<dyn FnOnce() -> bool + Send>;
+
+
+/// The spawn of a reload thread, injected so that a refusal can be tested.
+#[cfg(unix)]
+pub type ReloadSpawn = core_config::types::SpawnFn;
+
+
+#[cfg(not(unix))]
+pub type ReloadSpawn = ();
