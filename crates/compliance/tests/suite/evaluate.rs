@@ -1,12 +1,8 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use compliance::evaluate::{evaluate, MAX_OFFENDING_ROWS};
 use compliance::model::{Control, Exception, Expectation, Scope, Severity, Target, Verdict};
 use compliance::types::Row;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const EXPIRY: i64 = 1_800_000_000;

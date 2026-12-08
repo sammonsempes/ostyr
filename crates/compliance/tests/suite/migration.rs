@@ -1,12 +1,8 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use compliance::alerting::{is_grammar, is_id, ASSET_PUNCTUATION, ID_PUNCTUATION, MAX_ASSET_CHARS, MAX_ID_CHARS};
 use compliance::store::MIGRATIONS;
 use core_pg::migrate::digest_of;
 use regex::Regex;
-use types::TestResult;
 
 
 const THIRD_MIGRATION: usize = 2;

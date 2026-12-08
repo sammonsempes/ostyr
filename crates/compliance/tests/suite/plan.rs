@@ -1,13 +1,9 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use compliance::error::ComplianceError;
 use compliance::load::{load_policy, parse_baseline, parse_policy, MAX_ACTIONS, MAX_CAP, MAX_ID_LEN};
 use compliance::model::{Baseline, DeferReason, DeviceVerdicts, Exception, Plan, Policy, Scope, Target, Verdict};
 use compliance::plan::plan_corrections;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const NOW: i64 = 1_800_000_000;

@@ -1,9 +1,5 @@
-#[path = "common/state_fake.rs"]
-mod state_fake;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::state_fake::{capture_dispatch, captured, executor, put, recorded, Capture, Fake, FOURTH};
+use crate::types::TestResult;
 use compliance::alerting::{MAX_ASSET_CHARS, MAX_ID_CHARS};
 use compliance::error::ReadError;
 use compliance::read::{
@@ -13,8 +9,6 @@ use compliance::read::{
 use compliance::read_model::StateFilter;
 use compliance::types::StateKey;
 use core_pg::scope::tenant_scope;
-use state_fake::{capture_dispatch, captured, executor, put, recorded, Capture, Fake, FOURTH};
-use types::TestResult;
 
 
 const TENANT: &str = "acme";

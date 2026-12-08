@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use compliance::alerting::is_id;
 use compliance::evaluate::evaluate;
 use compliance::load::load_baseline;
@@ -11,7 +8,6 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const ANSSI_FILE: &str = "baselines/anssi-linux.yaml";

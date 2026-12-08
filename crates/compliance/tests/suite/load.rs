@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use compliance::error::ComplianceError;
 use compliance::load::{
     load_baseline, load_exceptions, parse_baseline, parse_exceptions, MAX_CONTROLS, MAX_EXCEPTIONS, MAX_FILE_BYTES, MAX_FRAMEWORKS, MAX_ID_LEN,
@@ -10,7 +7,6 @@ use compliance::load::{
 use compliance::model::{Baseline, Exception, Expectation, Framework, Scope, Severity};
 use core_config::error::ConfigError;
 use std::io::Read;
-use types::TestResult;
 
 
 const VALID: &str = "version: 1
