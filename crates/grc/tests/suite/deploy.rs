@@ -1,3 +1,4 @@
+use crate::types::TestResult;
 use core_pg::migrate::{MIGRATION_CLIENT_MARGIN, MIGRATION_DEADLINE};
 use core_pg::query::CLIENT_DEADLINE_MARGIN;
 use core_pg::settings::{default_connect_timeout, default_statement_timeout};
@@ -5,14 +6,7 @@ use grc::produce::PRODUCERS;
 use grc::service::MAX_FRAMEWORKS;
 
 
-#[path = "common/types.rs"]
-mod types;
-
-
-use types::TestResult;
-
-
-const DEPLOY: &str = include_str!("../DEPLOY.md");
+const DEPLOY: &str = include_str!("../../DEPLOY.md");
 
 
 const STATEMENTS_PER_FRAMEWORK: u64 = 3;

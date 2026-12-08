@@ -1,12 +1,8 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_config::error::ConfigError;
 use grc::error::GrcError;
 use grc::inputs::{load_indicators, load_manual, parse_indicators, parse_manual, MAX_INDICATORS, MAX_INPUT_BYTES, MAX_MANUAL};
 use std::io::Read;
-use types::TestResult;
 
 
 const INDICATOR_COUNT: usize = 2;

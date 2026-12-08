@@ -1,13 +1,9 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use grc::error::GrcError;
 use grc::evaluate::{evaluate, evaluate_framework};
 use grc::evidence::verify_evidence;
 use grc::model::{Control, ControlKind, ControlStatus, Framework, IndicatorValue, ManualEvidence, Threshold};
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const NOW: i64 = 1_800_000_000;

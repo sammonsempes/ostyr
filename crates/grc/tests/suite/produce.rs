@@ -1,12 +1,5 @@
-#![cfg(unix)]
-
-
-#[path = "common/site.rs"]
-mod site;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::site::{write_site, Site};
+use crate::types::TestResult;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_scope, TenantScope};
 use grc::model::{IndicatorValue, Producer};
@@ -15,7 +8,6 @@ use grc::round::{gather_indicators, run_round_with, Gathered};
 use grc::service::{load_declarations, Declarations};
 use grc::store::{GET_SQL, LIST_FRAMEWORK_SQL, STORE_SQL};
 use grc::types::RowFuture;
-use site::{write_site, Site};
 use std::fs;
 use std::future::ready;
 use std::io::Write;
@@ -24,7 +16,6 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use tempfile::tempdir;
 use time::{Duration, OffsetDateTime};
 use tracing::Dispatch;
-use types::TestResult;
 use vuln_match::indicator::{INDICATOR_SQL, KEV_INDICATOR};
 
 

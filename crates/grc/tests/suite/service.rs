@@ -1,14 +1,6 @@
-#![cfg(unix)]
-
-
-#[path = "common/site.rs"]
-mod site;
-#[path = "common/trail.rs"]
-mod trail;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::site::{settings_text, write_site, Site, INTERVAL, MANUAL_ACME, TENANT};
+use crate::trail::recording_audit;
+use crate::types::TestResult;
 use core_config::reload::{reload, ReloadOutcome};
 use grc::builtin::BUILTIN;
 use grc::model::Producer;
@@ -16,14 +8,11 @@ use grc::service::{
     declarations_state, load_declarations, open_declarations, start_only_changed, watched_files, Declarations, Signals, MAX_FRAMEWORKS,
 };
 use grc::types::DeclarationsReader;
-use site::{settings_text, write_site, Site, INTERVAL, MANUAL_ACME, TENANT};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tempfile::{tempdir, TempDir};
-use trail::recording_audit;
-use types::TestResult;
 
 
 const NIS2_CONTROLS: usize = 10;

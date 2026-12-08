@@ -1,13 +1,9 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use grc::error::GrcError;
 use grc::load::{is_owner, parse_framework, MAX_OWNER_BYTES};
 use grc::model::Framework;
 use grc::risk::{load_risks, parse_risks, ActionStatus, Treatment, MAX_ACTIONS, MAX_RISKS, MAX_RISK_CONTROLS};
 use std::io::Write;
-use types::TestResult;
 
 
 const ACTION_COUNT: usize = 2;

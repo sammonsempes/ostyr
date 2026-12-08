@@ -1,11 +1,7 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use grc::error::GrcError;
 use grc::evidence::{canonical_text, canonical_value, digest_of, make_evidence, verify_evidence};
 use grc::inputs::parse_indicators;
-use types::TestResult;
 
 
 const VALUE: f64 = 87.5;

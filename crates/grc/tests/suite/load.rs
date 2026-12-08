@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_config::error::ConfigError;
 use grc::error::GrcError;
 use grc::load::{
@@ -10,7 +7,6 @@ use grc::load::{
 };
 use grc::model::{Control, ControlKind, Framework, Threshold};
 use std::io::Read;
-use types::TestResult;
 
 
 const NAN_THRESHOLD: f64 = f64::NAN;

@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use grc::error::GrcError;
 use grc::export::{escape_markdown, to_csv, to_json, to_markdown};
 use grc::model::{Control, ControlKind, ControlResult, ControlStatus, Evidence, Framework, Report};
@@ -10,7 +7,6 @@ use grc::risk::{Action, ActionStatus, Register, Risk, Treatment};
 use std::io::Write;
 use time::format_description::well_known::Iso8601;
 use time::Date;
-use types::TestResult;
 
 
 const DIGEST: &str = "abcdef0123";
