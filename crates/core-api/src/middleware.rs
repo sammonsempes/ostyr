@@ -77,6 +77,9 @@ pub const SENDER_TOKEN_LENGTH: usize = 64;
 pub const SENDER_CONTENT_TYPE: &[u8] = b"application/x-protobuf";
 
 
+pub const MAIL_CONTENT_TYPE: &[u8] = b"message/rfc822";
+
+
 pub const SENDER_ENCODING_IDENTITY: &[u8] = b"identity";
 
 
@@ -581,11 +584,11 @@ pub fn sender_digest(headers: &HeaderMap) -> Option<String> {
 }
 
 
-/// `Content-Type` exactly `application/x-protobuf` and `Content-Encoding` absent or `identity`, each at most once.
-pub fn sender_media_ok(headers: &HeaderMap) -> bool {
+/// `Content-Type` exactly `media` (a constant of the route's variant) and `Content-Encoding` absent or `identity`, each at most once.
+pub fn sender_media_ok(headers: &HeaderMap, media: &[u8]) -> bool {
     let mut types = headers.get_all(CONTENT_TYPE).iter();
     let mut encodings = headers.get_all(CONTENT_ENCODING).iter();
-    let type_ok = matches!((types.next(), types.next()), (Some(value), None) if value.as_bytes() == SENDER_CONTENT_TYPE);
+    let type_ok = matches!((types.next(), types.next()), (Some(value), None) if value.as_bytes() == media);
     let encoding_ok = match (encodings.next(), encodings.next()) {
         (None, None) => true,
         (Some(value), None) => value.as_bytes() == SENDER_ENCODING_IDENTITY,
@@ -634,14 +637,14 @@ pub fn note_sender_refused(app: &ApiState) -> u64 {
 
 
 /// Admission of an ingest sender on headers only, before any body byte: token (401), media type (415), slots (429).
-pub fn sender_decision(app: &ApiState, headers: &HeaderMap) -> (Decision, Option<AdmittedSender>) {
+pub fn sender_decision(app: &ApiState, headers: &HeaderMap, media: &[u8]) -> (Decision, Option<AdmittedSender>) {
     let admitted = sender_digest(headers).and_then(|digest| app.senders.load().get(&digest).cloned().map(|name| (digest, name)));
     let actor = admitted
         .as_ref()
         .map_or_else(|| ANONYMOUS_ACTOR.to_owned(), |(_, found)| format!("{SENDER_ACTOR_PREFIX}{found}"));
     let outcome = match admitted {
         None => Err(ApiError::Unauthorized),
-        Some(_) if !sender_media_ok(headers) => Err(ApiError::UnsupportedMediaType),
+        Some(_) if !sender_media_ok(headers, media) => Err(ApiError::UnsupportedMediaType),
         Some((digest, found)) => admit_sender(app, &found)
             .map(|permit| AdmittedSender {
                 name: found,
@@ -783,7 +786,8 @@ pub async fn guard(
     let state_changing = !request.method().is_safe();
     let privileged = rule.is_some_and(|found| found.sensitive || (state_changing && matches!(found.requirement, Requirement::Permission(_))));
     let (decision, sender) = match rule.map(|found| &found.requirement) {
-        Some(Requirement::Sender(_)) => sender_decision(&app, request.headers()),
+        Some(Requirement::Sender(_)) => sender_decision(&app, request.headers(), SENDER_CONTENT_TYPE),
+        Some(Requirement::MailSender(_)) => sender_decision(&app, request.headers(), MAIL_CONTENT_TYPE),
         requirement => {
             let decided = decide(&app, requirement, bearer_token(request.headers()), (app.clock)());
             let forwarded = request.extensions().get::<ForwardedBy>().map(|found| found.0.to_string());
@@ -862,10 +866,10 @@ pub async fn buffer_body(app: &ApiState, request: Request, limit: usize) -> Resu
 }
 
 
-/// The body limit of the matched route: its `Sender` ceiling, else `BODY_LIMIT_BYTES`.
+/// The body limit of the matched route: its `Sender` or `MailSender` ceiling, else `BODY_LIMIT_BYTES`.
 pub fn body_limit(app: &ApiState, request: &Request) -> usize {
     match app.access.get(&route_of(request)).map(|found| &found.requirement) {
-        Some(Requirement::Sender(ceiling)) => *ceiling,
+        Some(Requirement::Sender(ceiling) | Requirement::MailSender(ceiling)) => *ceiling,
         _ => BODY_LIMIT_BYTES,
     }
 }

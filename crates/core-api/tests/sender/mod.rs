@@ -8,7 +8,9 @@ use axum::http::{Request, Response, StatusCode};
 use axum::routing::post;
 use axum::{Extension, Router};
 use core_api::example::example_document;
-use core_api::middleware::{admitted_digest, detaches, note_sender_refused, sender_decision, sender_digest, sender_media_ok};
+use core_api::middleware::{
+    admitted_digest, detaches, note_sender_refused, sender_decision, sender_digest, sender_media_ok, MAIL_CONTENT_TYPE, SENDER_CONTENT_TYPE,
+};
 use core_api::model::{AdmittedSender, ApiIdentity, ApiState, Requirement, Rule};
 use core_api::routes::{build_router, BODY_LIMIT_BYTES};
 use core_api::state::{build_state_from_files, detached_pool, replace_senders, MAX_TRACE_DECODES, MAX_TRACE_DECODES_PER_SENDER};
@@ -28,10 +30,16 @@ use tower::ServiceExt;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 
+mod mail;
+
+
 const BLOCKING_GUARD: Duration = Duration::from_secs(20);
 
 
 const ROUTE_INGEST: &str = "/ingest/v1";
+
+
+const ROUTE_MAIL: &str = "/mail/v1";
 
 
 const SENDER_BODY_CEILING: usize = 32_768;
@@ -154,14 +162,24 @@ fn access() -> AccessTable {
 
 fn extra(probe: &Probe) -> Router<SharedState> {
     let held = probe.clone();
-    Router::new().route(
-        ROUTE_INGEST,
-        post(
-            move |Extension(sender): Extension<AdmittedSender>, Extension(identity): Extension<Arc<ApiIdentity>>, body: Bytes| {
-                ingest(held.clone(), sender, identity, body)
-            },
-        ),
-    )
+    let mailed = probe.clone();
+    Router::new()
+        .route(
+            ROUTE_INGEST,
+            post(
+                move |Extension(sender): Extension<AdmittedSender>, Extension(identity): Extension<Arc<ApiIdentity>>, body: Bytes| {
+                    ingest(held.clone(), sender, identity, body)
+                },
+            ),
+        )
+        .route(
+            ROUTE_MAIL,
+            post(
+                move |Extension(sender): Extension<AdmittedSender>, Extension(identity): Extension<Arc<ApiIdentity>>, body: Bytes| {
+                    ingest(mailed.clone(), sender, identity, body)
+                },
+            ),
+        )
 }
 
 
@@ -640,9 +658,10 @@ fn the_digest_and_media_helpers_follow_the_grammar() -> TestResult {
     assert_eq!(sender_digest(&headers), None);
     headers.insert("authorization", format!("Bearer {}", token_alpha()).parse()?);
     assert_eq!(sender_digest(&headers), Some(digest_of(&token_alpha())));
-    assert!(!sender_media_ok(&headers));
+    assert!(!sender_media_ok(&headers, SENDER_CONTENT_TYPE));
     headers.insert("content-type", PROTOBUF.parse()?);
-    assert!(sender_media_ok(&headers));
+    assert!(sender_media_ok(&headers, SENDER_CONTENT_TYPE));
+    assert!(!sender_media_ok(&headers, MAIL_CONTENT_TYPE));
     Ok(())
 }
 
@@ -668,7 +687,7 @@ fn the_admitted_digest_is_the_one_the_token_was_admitted_under() -> TestResult {
     let mut headers = axum::http::HeaderMap::new();
     headers.insert("authorization", format!("Bearer {}", token_beta()).parse()?);
     headers.insert("content-type", PROTOBUF.parse()?);
-    let (_, admitted) = sender_decision(&fx.state, &headers);
+    let (_, admitted) = sender_decision(&fx.state, &headers, SENDER_CONTENT_TYPE);
     let sender = admitted.ok_or("the sender was not admitted")?;
     assert_eq!(admitted_digest(&sender), digest_of(&token_beta()));
     assert_ne!(admitted_digest(&sender), digest_of(&token_alpha()));
