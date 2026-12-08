@@ -1,27 +1,16 @@
-#[path = "common/clock.rs"]
-mod clock;
-#[path = "common/engine.rs"]
-mod engine;
-#[path = "common/logging.rs"]
-mod logging;
-#[path = "common/sample.rs"]
-mod sample;
-#[path = "common/types.rs"]
-mod types;
-
-
-use clock::now;
+use crate::clock::now;
+use crate::engine::{audit, context, engine_for, policy_text, replace_file};
+use crate::logging::init_logging;
+use crate::sample::sample_policy;
+use crate::types::TestResult;
 use dns_rpz::cli::{run_command, Session};
 use dns_rpz::limits::SOURCE_FAILED;
 use dns_rpz::model::{CommandStatus, Reloader};
 use dns_rpz::run::generate;
 use dns_rpz::source::{clickhouse_open, open_source};
 use dns_rpz::types::Opened;
-use engine::{audit, context, engine_for, policy_text, replace_file};
 use intel_feeds::limits::MAX_READ_BYTES;
 use intel_feeds::model::{Ioc, IocType, Source, Tags, Tlp};
-use logging::init_logging;
-use sample::sample_policy;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -34,7 +23,6 @@ use tempfile::{tempdir, TempDir};
 use time::macros::datetime;
 use time::OffsetDateTime;
 use tracing::subscriber::with_default;
-use types::TestResult;
 
 
 const PASSWORD: &str = "RPZPW-5c0b81f4";

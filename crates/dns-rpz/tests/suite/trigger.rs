@@ -1,10 +1,6 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use dns_rpz::trigger::{longest_zero_run, net_trigger, parse_net, reversed_fields, Run};
 use std::net::{AddrParseError, Ipv6Addr};
-use types::TestResult;
 
 
 const SEGMENT_COUNT: usize = 8;

@@ -1,22 +1,10 @@
-#[path = "common/clock.rs"]
-mod clock;
-#[path = "common/engine.rs"]
-mod engine;
-#[path = "common/logging.rs"]
-mod logging;
-#[path = "common/memory.rs"]
-mod memory;
-#[path = "common/readback.rs"]
-mod readback;
-#[path = "common/runner.rs"]
-mod runner;
-#[path = "common/sample.rs"]
-mod sample;
-#[path = "common/types.rs"]
-mod types;
-
-
-use clock::now;
+use crate::clock::now;
+use crate::engine::{audit, context, engine_for, policy_text, replace_file};
+use crate::memory::LimitedWriter;
+use crate::readback::{stale_readback, zone_listing};
+use crate::runner::{failing_runner, succeeding_runner};
+use crate::sample::sample_policy;
+use crate::types::TestResult;
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
 use core_audit::model::Outcome;
@@ -33,11 +21,6 @@ use dns_rpz::service::{
 };
 use dns_rpz::source::open_source;
 use dns_rpz::types::{RunnerFn, WaitFn};
-use engine::{audit, context, engine_for, policy_text, replace_file};
-use memory::LimitedWriter;
-use readback::{stale_readback, zone_listing};
-use runner::{failing_runner, succeeding_runner};
-use sample::sample_policy;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -46,7 +29,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const INTERVAL: u64 = 60;
@@ -150,7 +132,7 @@ fn drive(
     max_rounds: u64,
     report: &mut dyn Write,
 ) -> Result<LoopEnd, ServiceError> {
-    logging::init_logging();
+    crate::logging::init_logging();
     let policy = engine_for(&dir.join("policy.yaml"))?;
     let rejected = AtomicU64::new(0);
     let spec = dir.join("iocs.jsonl").display().to_string();
@@ -433,7 +415,7 @@ fn a_report_that_cannot_be_written_ends_the_loop_with_an_error() -> TestResult {
 
 #[test]
 fn run_round_names_which_step_failed() -> TestResult {
-    logging::init_logging();
+    crate::logging::init_logging();
     let dir = tempdir()?;
     write_files(dir.path(), "first.example.com", INTERVAL)?;
     let policy = engine_for(&dir.path().join("policy.yaml"))?;
@@ -735,7 +717,7 @@ fn the_exit_codes_tell_the_endings_apart() -> TestResult {
 
 
 fn round_outcome(dir: &Path, policy_override: Option<&Policy>) -> Result<RoundOutcome, Box<dyn std::error::Error>> {
-    logging::init_logging();
+    crate::logging::init_logging();
     let policy = engine_for(&dir.join("policy.yaml"))?;
     let rejected = AtomicU64::new(0);
     let zone_context = context();
@@ -827,7 +809,7 @@ fn the_service_reads_back_only_through_its_own_control_program() -> TestResult {
 
 #[test]
 fn a_round_takes_one_snapshot_for_the_zone_check_and_the_generation() -> TestResult {
-    logging::init_logging();
+    crate::logging::init_logging();
     let dir = tempdir()?;
     write_files(dir.path(), "first.example.com", INTERVAL)?;
     let zone = dir.path().join("zone.db");

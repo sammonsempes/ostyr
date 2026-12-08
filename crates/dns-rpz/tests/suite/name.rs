@@ -1,10 +1,6 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use dns_rpz::limits::{MAX_NAME_BYTES, WILDCARD_PREFIX};
 use dns_rpz::name::{check_length, is_under, normalise_name, NameError};
-use types::TestResult;
 
 
 const ZONE: &str = "rpz.example.org";

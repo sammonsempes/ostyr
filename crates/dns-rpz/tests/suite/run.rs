@@ -1,21 +1,10 @@
-#[path = "common/broken.rs"]
-mod broken;
-#[path = "common/clock.rs"]
-mod clock;
-#[path = "common/fixtures.rs"]
-mod fixtures;
-#[path = "common/ioc.rs"]
-mod ioc;
-#[path = "common/logging.rs"]
-mod logging;
-#[path = "common/sample.rs"]
-mod sample;
-#[path = "common/types.rs"]
-mod types;
-
-
-use broken::BrokenReader;
-use clock::now;
+use crate::broken::BrokenReader;
+use crate::clock::now;
+use crate::fixtures::fixture;
+use crate::ioc::ioc;
+use crate::logging::init_logging;
+use crate::sample::sample_policy;
+use crate::types::TestResult;
 use core_config::load::load_file;
 use dns_rpz::error::RpzError;
 use dns_rpz::limits::MAX_IOC_LINES;
@@ -24,12 +13,8 @@ use dns_rpz::limits::MAX_IOC_SOURCE_BYTES;
 use dns_rpz::model::RunSummary;
 use dns_rpz::policy::{validate_policy, Policy};
 use dns_rpz::run::{count, generate, generate_sized, open_file, open_file_sized};
-use fixtures::fixture;
 use intel_feeds::limits::MAX_LINE_BYTES;
 use intel_feeds::model::{Ioc, IocType, Tlp};
-use ioc::ioc;
-use logging::init_logging;
-use sample::sample_policy;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufReader, Cursor};
@@ -39,7 +24,6 @@ use std::path::Path;
 #[cfg(unix)]
 use std::process::Command;
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const HIGH: u8 = 90;

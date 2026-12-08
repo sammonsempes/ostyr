@@ -1,16 +1,8 @@
-#[path = "common/memory.rs"]
-mod memory;
-#[path = "common/sample.rs"]
-mod sample;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::memory::LimitedWriter;
+use crate::sample::sample_policy;
+use crate::types::TestResult;
 use dns_rpz::model::Entry;
 use dns_rpz::zone::{apply_cap, record_count, render_zone};
-use memory::LimitedWriter;
-use sample::sample_policy;
-use types::TestResult;
 
 
 const HIGH: u8 = 90;

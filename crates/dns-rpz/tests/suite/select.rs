@@ -1,26 +1,14 @@
-#[path = "common/clock.rs"]
-mod clock;
-#[path = "common/ioc.rs"]
-mod ioc;
-#[path = "common/logging.rs"]
-mod logging;
-#[path = "common/sample.rs"]
-mod sample;
-#[path = "common/types.rs"]
-mod types;
-
-
-use clock::now;
+use crate::clock::now;
+use crate::ioc::ioc;
+use crate::logging::init_logging;
+use crate::sample::sample_policy;
+use crate::types::TestResult;
 use dns_rpz::model::{Entry, SkipReason};
 use dns_rpz::policy::{Action, Allowlist, Policy};
 use dns_rpz::select::{action_name, compile_allow, decide, rdata, reason_key, rule_for, Allow};
 use intel_feeds::limits::MAX_CONFIDENCE;
 use intel_feeds::model::{Ioc, IocType, Tlp};
-use ioc::ioc;
-use logging::init_logging;
-use sample::sample_policy;
 use time::Duration;
-use types::TestResult;
 
 
 const HIGH: u8 = 90;

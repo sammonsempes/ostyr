@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use dns_rpz::error::SerialError;
 use dns_rpz::limits::MAX_COUNTER_BYTES;
 use dns_rpz::serial::{advance, day_base, next_serial, read_counter};
@@ -15,7 +12,6 @@ use std::process::Command;
 use tempfile::tempdir;
 use time::macros::datetime;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const FIRST_DIGITS: usize = 10;

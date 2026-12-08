@@ -1,25 +1,12 @@
-#[path = "common/clock.rs"]
-mod clock;
-#[path = "common/engine.rs"]
-mod engine;
-#[path = "common/memory.rs"]
-mod memory;
-#[path = "common/readback.rs"]
-mod readback;
-#[path = "common/runner.rs"]
-mod runner;
-#[path = "common/types.rs"]
-mod types;
-
-
-use clock::now;
+use crate::clock::now;
+use crate::engine::{audit, context, engine_for, policy_text, replace_file};
+use crate::memory::LimitedWriter;
+use crate::readback::{stale_readback, zone_listing};
+use crate::runner::{failing_runner, succeeding_runner};
+use crate::types::TestResult;
 use dns_rpz::cli::{run_command, run_session, Session};
 use dns_rpz::model::Reloader;
 use dns_rpz::types::Opened;
-use engine::{audit, context, engine_for, policy_text, replace_file};
-use memory::LimitedWriter;
-use readback::{stale_readback, zone_listing};
-use runner::{failing_runner, succeeding_runner};
 use std::fs;
 use std::io::{self, Cursor};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -27,7 +14,6 @@ use std::sync::Mutex;
 use std::time::Duration;
 use tempfile::tempdir;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const TWICE: usize = 2;
