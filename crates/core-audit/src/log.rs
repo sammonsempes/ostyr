@@ -112,6 +112,23 @@ pub fn owner_only(options: &mut OpenOptions) -> &mut OpenOptions {
 }
 
 
+pub const FILE_SHARE_READ: u32 = 1;
+
+
+pub const FILE_SHARE_WRITE: u32 = 2;
+
+
+/// Windows: share read and write but not delete, so the held file can be neither removed nor renamed.
+#[cfg(windows)]
+pub fn restrict_sharing(options: &mut OpenOptions) {
+    std::os::windows::fs::OpenOptionsExt::share_mode(options, FILE_SHARE_READ | FILE_SHARE_WRITE);
+}
+
+
+#[cfg(not(windows))]
+pub fn restrict_sharing(_options: &mut OpenOptions) {}
+
+
 #[cfg(unix)]
 pub fn check_private(file: &File) -> Result<(), AuditError> {
     file.metadata()
@@ -400,7 +417,10 @@ pub fn open_checked(path: &Path, opener: &Opener) -> Result<File, AuditError> {
 
 #[cfg(not(unix))]
 pub fn open_checked(path: &Path) -> Result<File, AuditError> {
-    Ok(owner_only(OpenOptions::new().read(true).append(true).create(true)).open(path)?)
+    let mut options = OpenOptions::new();
+    owner_only(options.read(true).append(true).create(true));
+    restrict_sharing(&mut options);
+    Ok(options.open(path)?)
 }
 
 
