@@ -298,16 +298,115 @@ fn a_refused_poll_is_logged_on_entry_and_exit_only() -> TestResult {
 }
 
 
+const TREE_DEPTH: usize = 4;
+
+
+pub fn source_files(root: &std::path::Path) -> io::Result<Vec<std::path::PathBuf>> {
+    let (_, files) = (0..TREE_DEPTH).try_fold((vec![root.to_path_buf()], Vec::new()), |(directories, mut files), _| {
+        let mut deeper = Vec::new();
+        for directory in directories {
+            for entry in std::fs::read_dir(directory)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    deeper.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        io::Result::Ok((deeper, files))
+    })?;
+    Ok(files)
+}
+
+
+pub fn pool_call_offenders(root: &std::path::Path) -> io::Result<Vec<std::path::PathBuf>> {
+    let pool_call = ["spawn", "blocking"].join("_");
+    Ok(source_files(root)?
+        .into_iter()
+        .filter(|path| std::fs::read_to_string(path).is_ok_and(|text| text.contains(&pool_call)))
+        .collect())
+}
+
+
 #[test]
 fn no_blocking_pool_call_is_left_in_the_agent_source() -> TestResult {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let pool_call = ["spawn", "blocking"].join("_");
-    let offenders = std::fs::read_dir(&root)?
-        .map(|entry| entry.map(|found| found.path()))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|path| std::fs::read_to_string(path).is_ok_and(|text| text.contains(&pool_call)))
-        .collect::<Vec<_>>();
+    let offenders = pool_call_offenders(&root)?;
     assert!(offenders.is_empty(), "{offenders:?}");
+    assert!(source_files(&root)?.iter().any(|path| path.ends_with("src/bin/ostyr-agent-linux.rs")));
+    Ok(())
+}
+
+
+#[test]
+fn a_pool_call_in_a_nested_file_is_found() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let nested = dir.path().join("a").join("b");
+    std::fs::create_dir_all(&nested)?;
+    std::fs::write(
+        nested.join("deep.rs"),
+        format!("fn x() {{ tokio::task::{}(|| 1); }}", ["spawn", "blocking"].join("_")),
+    )?;
+    std::fs::write(dir.path().join("clean.rs"), "fn y() {}")?;
+    let offenders = pool_call_offenders(dir.path())?;
+    assert_eq!(offenders, vec![nested.join("deep.rs")]);
+    Ok(())
+}
+
+
+pub fn refuse_while_flagged(name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+    if name == POLL_THREAD && flag_path().exists() {
+        refuse(name, job)
+    } else {
+        spawn_named(name, job)
+    }
+}
+
+
+pub fn flag_path() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("f021b-refuse-poll-{}", std::process::id()))
+}
+
+
+pub fn toggle_refusal(flag: &std::path::Path, export: &std::path::Path, line: &str) -> io::Result<()> {
+    if flag.exists() {
+        std::fs::remove_file(flag)?;
+        io::Write::write_all(&mut std::fs::OpenOptions::new().append(true).open(export)?, line.as_bytes())
+    } else {
+        std::fs::write(flag, b"x")
+    }
+}
+
+
+#[tokio::test]
+async fn a_poll_accepted_then_refused_then_accepted_through_run_source_reads_each_line_once() -> TestResult {
+    let _log = scoped_logging();
+    let setup = setup()?;
+    let paths = Paths {
+        spawn: refuse_while_flagged,
+        ..setup.paths.clone()
+    };
+    let first = format!("{EXEC}\n");
+    let second = format!("{}\n", EXEC.replace("\"pid\":42", "\"pid\":43"));
+    append(&paths.export, &first)?;
+    let flag = flag_path();
+    let export = paths.export.clone();
+    let second_line = second.clone();
+    let pause = move |_: Duration| -> PauseFuture {
+        if let Err(error) = toggle_refusal(&flag, &export, &second_line) {
+            tracing::error!(%error, "test pause failed");
+        }
+        Box::pin(async {})
+    };
+    let shared = Arc::new(ArcSwap::from_pointee(SourceSettings::default()));
+    let totals = run_source(&shared, &paths, LINE_LIMIT, THREE, &pause).await?;
+    assert_eq!((totals.polls, totals.failures, totals.spooled), (THREE, 1, TWO));
+    let spooled = lines(&paths.spool)?;
+    assert_eq!(spooled.len(), LEN_TWO);
+    assert!(spooled.first().is_some_and(|line| line.contains("\"pid\":42")));
+    assert!(spooled.get(1).is_some_and(|line| line.contains("\"pid\":43")));
+    assert_eq!(read_cursor(&setup.state, &paths.cursor_file)?.offset, (first.len() + second.len()) as u64);
+    std::fs::remove_file(flag_path())?;
     Ok(())
 }
