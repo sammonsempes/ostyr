@@ -85,6 +85,18 @@ pub enum DetectionError {
     RetroUnsupported,
     #[error("the retro thread could not start")]
     RetroThread(#[source] std::io::Error),
+    #[error(transparent)]
+    ReloadStart(#[from] ReloadStartError),
+}
+
+
+/// A reload thread was refused at the start: `stream` is one of `ingest`, `rules`, `pg`, `retro`; the source keeps the kind and a fixed text.
+#[derive(Debug, Error)]
+#[error("the {stream} reload thread could not be started")]
+pub struct ReloadStartError {
+    pub stream: &'static str,
+    #[source]
+    pub source: std::io::Error,
 }
 
 

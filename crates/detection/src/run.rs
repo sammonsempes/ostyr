@@ -6,14 +6,16 @@ use crate::model::{
     MAX_STORED_ALERTS, MAX_TENANTS, MODULE, PG_REQUEST_ID, RETRO_REQUEST_ID, RULES_REQUEST_ID,
 };
 use crate::pg::{open_pg_store, system_micros};
-use crate::reload_signals::{early_reloads, spawn_reload, stop_reloads};
+use crate::reload_signals::{
+    early_reloads, reload_slot, start_reloads, stop_reloads, RELOAD_SPAWN, STREAM_INGEST, STREAM_PG, STREAM_RETRO, STREAM_RULES,
+};
 use crate::retro_start::{finish_retro, real_adapters, start_retro};
 use crate::settings::{
     check_heartbeat_setting, fixed_paths, heartbeat_others, load_detection_file, open_ingest, open_pg_engine, open_retro_engine, open_rules_engine,
 };
 use crate::state_dir::open_state_dir;
 use crate::store::open_alert_store;
-use crate::types::{AlertSinkFn, ClockFn, ReloadGuard, SharedStopFn, SleepFn};
+use crate::types::{AlertSinkFn, ClockFn, SharedStopFn, SleepFn, SpawnFn};
 use agent_channel::app::{alerting_audit, debounce, reload_context, shared_log_audit};
 use core_audit::log::open_file_log;
 use core_audit::tenant::AUDIT_TENANT;
@@ -76,6 +78,12 @@ pub fn run_detection_beating(
 
 /// The whole service: SIGHUP first, engines, wiring, the loop; then the retro thread, each watcher and each reload thread are stopped explicitly.
 pub fn run_service(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkFn) -> Result<LoopReport, DetectionError> {
+    run_service_with(path, stop, commit, RELOAD_SPAWN)
+}
+
+
+/// `run_service` over an injected reload spawn: a refusal is a named start error and nothing stays registered.
+pub fn run_service_with(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkFn, spawn: SpawnFn) -> Result<LoopReport, DetectionError> {
     let early = early_reloads()?;
     let file = load_detection_file(path)?;
     check_heartbeat_setting(&file, path)?;
@@ -159,14 +167,19 @@ pub fn run_service(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkFn) ->
         .map(|engine| watch_files(Arc::clone(engine), &retro_watched, debounce()))
         .transpose();
     let retro_watch_kept = retro_watch?;
-    let reload_guards: Vec<ReloadGuard> = [Some(spawn_reload(early.ingest, &ingest)), Some(spawn_reload(early.rules, &rules))]
-        .into_iter()
-        .chain([
-            pg_engine.as_ref().map(|engine| spawn_reload(early.pg, engine)),
-            retro_engine.as_ref().map(|engine| spawn_reload(early.retro, engine)),
-        ])
-        .flatten()
-        .collect();
+    let reload_start = start_reloads(
+        [
+            (STREAM_INGEST, reload_slot(early.ingest, Some(&ingest))),
+            (STREAM_RULES, reload_slot(early.rules, Some(&rules))),
+            (STREAM_PG, reload_slot(early.pg, pg_engine.as_ref())),
+            (STREAM_RETRO, reload_slot(early.retro, retro_engine.as_ref())),
+        ],
+        spawn,
+    );
+    let (reload_guards, refusal) = match reload_start {
+        Ok(guards) => (guards, None),
+        Err(refused) => (Vec::new(), Some(refused)),
+    };
     let retro_parts = file
         .retro
         .as_ref()
@@ -179,7 +192,10 @@ pub fn run_service(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkFn) ->
             tenants: section.tenants.clone(),
             state_dir,
         });
-    let started = start_retro(retro_parts, Arc::clone(&shared_stop), real_adapters());
+    let started = match refusal {
+        Some(refused) => Err(DetectionError::from(refused)),
+        None => start_retro(retro_parts, Arc::clone(&shared_stop), real_adapters()),
+    };
     let outcome = started.and_then(|retro_handle| {
         let mut pipeline = detection_pipeline(ingest, Arc::clone(&detector), wiring, (system_clock, real_sleep));
         let beating = Beating {

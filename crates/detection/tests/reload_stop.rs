@@ -11,7 +11,7 @@ use core_audit::tenant::AUDIT_TENANT;
 use core_config::reload::current_config;
 use core_config::signal::SignalGuard;
 use detection::model::MODULE;
-use detection::reload_signals::{early_reloads, spawn_reload, stop_reloads};
+use detection::reload_signals::{early_reloads, spawn_reload, stop_reloads, RELOAD_SPAWN};
 use detection::settings::{fixed_paths, load_detection_file, open_rules_engine};
 use gate::{gated_audit, Gate, HANG_GUARD};
 use signal_hook::consts::{SIGHUP, SIGUSR1};
@@ -71,7 +71,7 @@ fn a_sighup_queued_before_the_engine_exists_reloads_and_a_reload_in_flight_finis
     )?);
     assert_eq!(current_config(&engine).bases.len(), 1);
     fs::write(dir.path().join("rules.yaml"), TWO_RULES)?;
-    let mut guard = spawn_reload(early.rules, &engine);
+    let mut guard = spawn_reload(early.rules, &engine, RELOAD_SPAWN)?;
     guard.drop_join_polls = 1;
     entered.recv_timeout(HANG_GUARD)?;
     assert!(!audited.load(Ordering::SeqCst));
