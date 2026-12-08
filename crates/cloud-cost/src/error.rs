@@ -31,3 +31,11 @@ pub enum CostError {
     #[error("the month must be written YYYY-MM")]
     BadMonth,
 }
+
+
+#[derive(Debug, Error)]
+#[error("the reload thread was refused")]
+pub struct ReloadThreadError {
+    #[source]
+    pub source: std::io::Error,
+}
