@@ -667,3 +667,22 @@ fn a_heartbeat_symlink_to_a_protected_file_is_accepted_and_only_the_link_is_remo
     assert_eq!(fs::read_to_string(&sources)?, "kept");
     Ok(())
 }
+
+
+const DIRECTORY_REFUSAL: &str = "must not be inside the directory of a secret, a CA file, the audit file or secrets_dir";
+
+
+#[test]
+fn a_credentials_directory_behind_a_symlinked_tenant_directory_refuses_with_the_fixed_text() -> TestResult {
+    let dir = tempdir()?;
+    let mut base = real_layout(dir.path())?;
+    fs::create_dir_all(dir.path().join("realacme"))?;
+    fs::create_dir_all(dir.path().join("links"))?;
+    symlink(dir.path().join("realacme"), dir.path().join("links/acme"))?;
+    base.live.fetch.secrets_dir = dir.path().join("links");
+    assert_eq!(refusal_of(&base, &dir.path().join("realacme/hb"), true), Some(DIRECTORY_REFUSAL));
+    assert_eq!(refusal_of(&base, &dir.path().join("links/acme/hb"), true), Some(DIRECTORY_REFUSAL));
+    assert_eq!(refusal_of(&base, &dir.path().join("links/./acme/hb"), true), Some(DIRECTORY_REFUSAL));
+    assert_eq!(refusal_of(&base, &dir.path().join("elsewhere/hb"), true), None);
+    Ok(())
+}
