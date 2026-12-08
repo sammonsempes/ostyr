@@ -112,7 +112,9 @@ async fn exchange(address: SocketAddr, prefix: &[u8], text: &str) -> Result<Stri
     let mut stream = TcpStream::connect(address).await?;
     stream.write_all(prefix).await?;
     stream.write_all(text.as_bytes()).await?;
-    stream.shutdown().await?;
+    if text.is_empty() {
+        stream.shutdown().await?;
+    }
     let mut bytes = Vec::new();
     stream
         .read_to_end(&mut bytes)
