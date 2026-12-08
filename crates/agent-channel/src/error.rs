@@ -11,6 +11,16 @@ use tonic::Status;
 use x509_parser::error::X509Error;
 
 
+/// Why work could not run on its own thread: fixed words and the raw OS number only, never OS text.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
+pub enum BlockingError {
+    #[error("the thread could not start: {kind:?}, os error {code:?}")]
+    Unavailable { kind: io::ErrorKind, code: Option<i32> },
+    #[error("the thread ended without a result")]
+    Lost,
+}
+
+
 /// What a peer's TLS failure is called: never the rustls text, which can list the peer certificate's names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Error)]
 pub enum TlsClass {
@@ -306,6 +316,12 @@ pub enum AppError {
     TooManyRelays { count: usize, max: usize },
     #[error("input or output failed: {0}")]
     Io(#[from] io::Error),
+    #[error("blocking work of {site} failed")]
+    Blocking {
+        site: &'static str,
+        #[source]
+        source: BlockingError,
+    },
     #[error("a task failed: {0}")]
     Join(#[from] tokio::task::JoinError),
     #[error("sequence file {} would overflow", .0.display())]
