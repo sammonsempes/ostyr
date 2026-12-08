@@ -1,11 +1,7 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use oncall::error::HolderError;
 use oncall::holder::{process_holder, validate_holder};
 use oncall::limits::MAX_HOLDER_CHARS;
-use types::TestResult;
 
 
 const PID: u32 = 4242;

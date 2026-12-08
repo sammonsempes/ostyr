@@ -1,10 +1,4 @@
-#![cfg(unix)]
-
-
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_config::secret_file::SecretFileError;
 use core_pg::password::{read_secret, MAX_PASSWORD_BYTES, PASSWORD_CAPACITY};
 use oncall::error::KeyError;
@@ -14,7 +8,6 @@ use std::error::Error;
 use std::fs::{self, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use types::TestResult;
 use zeroize::Zeroizing;
 
 

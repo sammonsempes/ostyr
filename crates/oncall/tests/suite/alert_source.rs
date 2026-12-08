@@ -1,14 +1,9 @@
-#[path = "common/capture.rs"]
-mod capture;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::capture::{Capture, ANCHOR};
+use crate::types::TestResult;
 use alerts::id::alert_id;
 use alerts::model::{Alert as SourceAlert, Severity, Summary};
 use alerts::store::GET_SQL;
 use alerts::types::RowFuture;
-use capture::{Capture, ANCHOR};
 use chrono::{DateTime, Utc};
 use core_config::heartbeat::{record_result, round_start, unreached_only, StoreName, Verdict, VerdictState, UNREACHED_RETRY_SECONDS};
 use core_pg::error::PgError;
@@ -39,7 +34,6 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 use tracing::instrument::WithSubscriber;
 use tracing::Dispatch;
-use types::TestResult;
 
 
 const P_SOURCE_ID: usize = 6;

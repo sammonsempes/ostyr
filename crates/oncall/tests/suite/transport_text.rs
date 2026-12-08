@@ -1,20 +1,14 @@
-#[path = "san/mod.rs"]
-mod san;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::san::{chain, held_server, hostile_server, is_clean, plain_server, starttls_server, MARKER, PLAIN_MARKER};
+use crate::types::TestResult;
 use oncall::error::{transport_kind, TransportError, TransportKind};
 use oncall::model::{Channel, ChannelKind, Message};
 use oncall::settings::{SmtpSettings, SmtpTls, TransportSettings};
 use oncall::smtp::send_mail;
 use oncall::transport::{build_agent, send_one};
-use san::{chain, held_server, hostile_server, is_clean, plain_server, starttls_server, MARKER, PLAIN_MARKER};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io::ErrorKind;
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const LONG_MILLIS: u64 = 20_000;

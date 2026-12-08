@@ -1,10 +1,5 @@
-#[path = "common/capture.rs"]
-mod capture;
-#[path = "common/types.rs"]
-mod types;
-
-
-use capture::{Capture, ANCHOR};
+use crate::capture::{Capture, ANCHOR};
+use crate::types::TestResult;
 use chrono::{TimeZone, Utc};
 use core_pg::scope::{tenant_scope, TenantScope};
 use oncall::alert::{Cell, FailureReason, Outcome, Param, Statement};
@@ -23,10 +18,9 @@ use std::collections::BTreeMap;
 use std::future::ready;
 use std::sync::{Arc, LazyLock};
 use tracing::Dispatch;
-use types::TestResult;
 
 
-const CHANNEL_YAML: &str = include_str!("fixtures/channel.yaml");
+const CHANNEL_YAML: &str = include_str!("../fixtures/channel.yaml");
 
 
 const SECRET_QUERY: &str = "token=hunter2";
