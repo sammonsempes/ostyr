@@ -1,16 +1,10 @@
 #![cfg(unix)]
 
 
-#[path = "common/agent.rs"]
-mod agent;
-#[path = "common/isolation.rs"]
-mod isolation;
-#[path = "session_support/types.rs"]
-mod session_support;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::agent;
+use crate::isolation_common as isolation;
+use crate::session_support;
+use crate::types;
 use agent::install_agent_file;
 use agent_channel::agent_app::AgentFile;
 use agent_channel::error::AppError;

@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types;
 use agent_windows::created::{created_args, parse_created};
 use agent_windows::cursor::{is_time_text, parse_cursor, parse_record_id, read_cursor, write_cursor};
 use agent_windows::cut::{cut_data_values, cut_value};

@@ -1,14 +1,9 @@
 #![cfg(unix)]
 
 
-#[path = "common/agent.rs"]
-mod agent;
-#[path = "common/session.rs"]
-mod session;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::agent;
+use crate::session_common as session;
+use crate::types;
 use agent::install_agent_file;
 use agent_channel::spool_dirs::accept_any_entries;
 use agent_windows::error::RunError;

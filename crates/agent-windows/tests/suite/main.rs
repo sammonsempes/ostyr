@@ -1,0 +1,34 @@
+#[cfg(unix)]
+#[path = "../common/agent.rs"]
+mod agent;
+#[cfg(unix)]
+mod agent_file;
+mod agent_log;
+mod audit_file;
+#[path = "../common/engine.rs"]
+mod engine;
+#[cfg(unix)]
+mod entries;
+mod install;
+mod isolation_endpoints;
+#[cfg(unix)]
+mod lock;
+mod room;
+#[cfg(unix)]
+mod serve;
+#[cfg(unix)]
+mod session;
+#[cfg(unix)]
+#[path = "../common/session.rs"]
+mod session_common;
+#[cfg(unix)]
+#[path = "../session_support/types.rs"]
+mod session_support;
+mod settings;
+#[path = "../common/types.rs"]
+mod types;
+mod units;
+mod winget;
+mod winget_find;
+#[cfg(unix)]
+mod winget_list;

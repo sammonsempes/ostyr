@@ -1,9 +1,5 @@
-#[path = "common/engine.rs"]
-mod engine;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::engine;
+use crate::types;
 use agent_windows::settings::{
     accept_entries, audit_file_of, observed_load, open_settings_from, validate_audit_file, validate_settings, Settings, SettingsError,
     MAX_AUDIT_FILE_BYTES,

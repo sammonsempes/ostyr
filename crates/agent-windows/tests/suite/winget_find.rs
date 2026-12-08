@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types;
 use agent_windows::winget_find::{finding_name, highest, locate_in, locate_with, parse_version, Entry, FindError, MAX_WINDOWSAPPS_ENTRIES};
 use std::io;
 use std::path::Path;

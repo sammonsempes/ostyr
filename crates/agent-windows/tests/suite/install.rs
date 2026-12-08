@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types;
 use agent_windows::install::{
     hex_text, install_with, read_program_capped, service_spec, InstallOps, DATA_DIRECTORIES, PROGRAM_DIRECTORY, PROGRAM_PATH, SPOOL_FILE,
     STATE_DIRECTORY,
@@ -197,7 +194,7 @@ fn the_installer_paths_are_consts_and_the_environment_is_never_read() -> TestRes
     assert_eq!(PROGRAM_PATH, "C:\\Program Files\\Ostyr\\ostyr-agent-windows.exe");
     assert_eq!(STATE_DIRECTORY, "C:\\ProgramData\\Ostyr\\state");
     assert_eq!(SPOOL_FILE, "C:\\ProgramData\\Ostyr\\spool\\spool");
-    let source = include_str!("../src/install.rs");
+    let source = include_str!("../../src/install.rs");
     assert!(!source.contains("env::var"));
     assert!(!source.contains("SHGetKnownFolderPath"));
     Ok(())

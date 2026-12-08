@@ -1,10 +1,7 @@
 #![cfg(unix)]
 
 
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types;
 use agent_windows::lock::{lock_path, open_lock_file, take_lock, take_lock_with, try_lock_exclusive, LockError, LOCK_FILE_NAME};
 use std::fs::{File, TryLockError};
 use std::io::ErrorKind;

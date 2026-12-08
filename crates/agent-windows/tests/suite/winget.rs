@@ -1,9 +1,8 @@
-#[path = "winget_support/types.rs"]
+#[path = "../winget_support/types.rs"]
 mod support;
-#[path = "common/types.rs"]
-mod types;
 
 
+use crate::types;
 use agent_windows::error::{PollError, RunError};
 use agent_windows::model::{PollEnv, RunEnd, RunRequest, MAX_EVENTS_PER_POLL, WEVTUTIL_PATH};
 use agent_windows::round::{run_winget_step, DefenderStep, RoundState, WingetHooks};
@@ -28,19 +27,19 @@ use support::{Answer, Runs};
 use types::TestResult;
 
 
-const ONE: &[u8] = include_bytes!("../../patch-inventory/tests/fixtures/winget-cli-en-one.txt");
+const ONE: &[u8] = include_bytes!("../../../patch-inventory/tests/fixtures/winget-cli-en-one.txt");
 
 
-const TWO: &[u8] = include_bytes!("../../patch-inventory/tests/fixtures/winget-cli-en-two.txt");
+const TWO: &[u8] = include_bytes!("../../../patch-inventory/tests/fixtures/winget-cli-en-two.txt");
 
 
-const NONE: &[u8] = include_bytes!("../../patch-inventory/tests/fixtures/winget-cli-en-none.txt");
+const NONE: &[u8] = include_bytes!("../../../patch-inventory/tests/fixtures/winget-cli-en-none.txt");
 
 
-const MSSTORE: &[u8] = include_bytes!("../../patch-inventory/tests/fixtures/winget-cli-en-msstore.txt");
+const MSSTORE: &[u8] = include_bytes!("../../../patch-inventory/tests/fixtures/winget-cli-en-msstore.txt");
 
 
-const PINNED: &[u8] = include_bytes!("../../patch-inventory/tests/fixtures/winget-cli-en-pinned.txt");
+const PINNED: &[u8] = include_bytes!("../../../patch-inventory/tests/fixtures/winget-cli-en-pinned.txt");
 
 
 const WINGET_PATH: &str = r"C:\Program Files\WindowsApps\Microsoft.DesktopAppInstaller_1.6.10121.0_x64__8wekyb3d8bbwe\winget.exe";

@@ -1,9 +1,6 @@
 #![cfg(unix)]
 
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types;
 use agent_windows::serve::production_winget;
 use agent_windows::winget_find::{finding_name, list_directory, locate_winget, MAX_WINDOWSAPPS_ENTRIES};
 use std::fs;
