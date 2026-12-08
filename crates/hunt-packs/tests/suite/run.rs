@@ -1,25 +1,19 @@
-mod common;
-#[path = "common/sample.rs"]
-mod sample;
-#[path = "common/stub.rs"]
-mod stub;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
+use crate::sample::params::sent_params;
+use crate::sample::{pack, param, settings, NOW, PASSWORD};
+use crate::stub;
+use crate::stub::{accept_guarded, reply, serve, serve_check, CLEAN_NAMES};
 use hunt_packs::model::Source;
 use hunt_packs::run::{
     count_statement, execute_pack_timed, failure_line, left_of, mentions_settings, pack_limits, pack_refusal, parse_count, read_count, refusal_text,
     run_pack, shown_tenant, window_text, HuntOutcome, PackRefusal, RunError, MAX_COUNT_BYTES,
 };
 use metric_alerts::fetch::agent_for;
-use sample::params::sent_params;
-use sample::{pack, param, settings, NOW, PASSWORD};
 use siem_ingest::error::InsertClass;
 use socket2::{Domain, Socket, Type};
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::time::Duration;
-use stub::{accept_guarded, reply, serve, serve_check, CLEAN_NAMES};
 
 
 const COUNT: u64 = 42;

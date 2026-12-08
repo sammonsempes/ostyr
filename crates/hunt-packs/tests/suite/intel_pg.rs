@@ -1,10 +1,4 @@
-#![cfg(unix)]
-
-
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use core_config::load::load_file;
 use core_pg::connect::connect;
 use core_pg::scope::tenant_scope;

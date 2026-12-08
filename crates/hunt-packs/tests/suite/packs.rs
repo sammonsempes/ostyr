@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use hunt_packs::error::{shown_id, PackError};
 use hunt_packs::model::{Baseline, Cost, HuntPack, PackTest, Source};
 use hunt_packs::packs::{

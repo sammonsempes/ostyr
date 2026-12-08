@@ -1,15 +1,10 @@
-mod common;
-#[path = "common/stub.rs"]
-mod stub;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
+use crate::stub::reply;
 use hunt_packs::cli::{run_cli, run_files, RunCliError, USAGE};
 use hunt_packs::run::RunError;
 use std::fs;
 use std::io::{self, Write};
 use std::net::TcpListener;
-use stub::reply;
 use tempfile::{tempdir, TempDir};
 
 

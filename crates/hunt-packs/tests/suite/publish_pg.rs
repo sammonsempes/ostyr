@@ -1,14 +1,7 @@
-#![cfg(unix)]
-
-
-#[path = "common/cases.rs"]
-mod case_replies;
-mod common;
-
-
+use crate::case_replies;
+use crate::common::types::TestResult;
 use alerts::store::{INSERT_SQL, MIGRATIONS as ALERTS_MIGRATIONS};
 use cases::store::MIGRATIONS as CASES_MIGRATIONS;
-use common::types::TestResult;
 use core_config::load::load_file;
 use core_pg::connect::connect;
 use core_pg::migrate::digest_of;

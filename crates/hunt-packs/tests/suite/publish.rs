@@ -1,11 +1,8 @@
-mod common;
-
-
+use crate::common::types::TestResult;
 use alerts::error::StoreError;
 use alerts::model::Alert;
 use cases::error::CaseStoreError;
 use cases::model::Case;
-use common::types::TestResult;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, TenantScope};
 use core_pg::transaction::{BEGIN_SQL, COMMIT_SQL, ROLLBACK_SQL};

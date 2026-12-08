@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use hunt_packs::model::Source;
 use hunt_packs::packs::load_packs;
 use siem_ingest::settings::DEFAULT_CLICKHOUSE_TABLE;
