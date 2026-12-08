@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types;
 use agent_channel::relay::parse_endpoint;
 use std::net::SocketAddr;
 use sys_windows::isolation_plan::validate_plan;

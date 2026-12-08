@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types;
 use agent_windows::room::{file_len, pending_bytes, NOT_REGULAR_FILE};
 use types::TestResult;
 

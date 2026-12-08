@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types;
 use agent_windows::agent_log::{
     agent_log_path, capped_writer, failing_writer, file_length, file_writer, log_lost_line, log_lost_note, log_paths, log_writer, open_rotated,
     previous_log_path, unreported, CountedFile, LogGauge, LogOps, AGENT_LOG, CAP_MARKER, PRODUCTION_OPS,

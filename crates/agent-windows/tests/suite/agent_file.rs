@@ -1,12 +1,8 @@
 #![cfg(unix)]
 
 
-#[path = "common/agent.rs"]
-mod agent;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::agent;
+use crate::types;
 use agent::{agent_text, install_agent_file};
 use agent_channel::spool_dirs::{accept_any_entries, held_directories};
 use agent_windows::agent_file::{

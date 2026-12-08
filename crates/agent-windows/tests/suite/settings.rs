@@ -1,9 +1,5 @@
-#[path = "common/engine.rs"]
-mod engine;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::engine;
+use crate::types;
 use agent_windows::defender::{DEFAULT_DEFENDER_INTERVAL_SECONDS, MIN_DEFENDER_INTERVAL_SECONDS};
 use agent_windows::model::{MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, POLL_INTERVAL_SECONDS, QUERY_DEADLINE_SECONDS, SECURITY, SYSMON};
 use agent_windows::settings::{

@@ -1,12 +1,8 @@
 #![cfg(unix)]
 
 
-#[path = "common/isolation.rs"]
-mod isolation;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::isolation_common as isolation;
+use crate::types;
 use agent_channel::model::ExecuteRefusal;
 use agent_channel::types::ExecuteFn;
 use agent_windows::dispatch::{
