@@ -1,9 +1,6 @@
 #![cfg(unix)]
 
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use std::fs;
 use std::process::Command;
 use tempfile::tempdir;

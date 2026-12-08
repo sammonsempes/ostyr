@@ -1,11 +1,7 @@
 #![cfg(unix)]
 
-mod common;
-#[path = "common/stub.rs"]
-mod stub;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
+use crate::stub::serve;
 use metrics_ingest::send::SendError;
 use metrics_ingest::settings::{LoadError, SettingsError};
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
@@ -19,7 +15,6 @@ use std::io;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::time::Duration;
-use stub::serve;
 use tempfile::{tempdir, TempDir};
 use traces_ingest::budget::{Context, SpanBudget};
 use traces_ingest::model::Limits;

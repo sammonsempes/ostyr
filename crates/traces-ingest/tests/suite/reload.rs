@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use core_config::error::ConfigError;
 use metrics_ingest::settings::{LoadError, SettingsError};
 use std::fs;
