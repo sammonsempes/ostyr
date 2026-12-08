@@ -9,11 +9,12 @@ mod stub;
 use common::types::TestResult;
 use core_config::error::ConfigError;
 use core_config::heartbeat::{record_call, round_start, unreached_only, verdict_of_flags, StoreName};
-use metric_alerts::serve::{one_pass, pause, run, serving_with, start, system_now, ServeError};
+use core_config::types::ReloadBody;
+use metric_alerts::serve::{one_pass, pause, run, serving_with, serving_with_spawn, start, system_now, ServeError};
 use metric_alerts::service::{load_settings, ServiceSettings};
 use metric_alerts::service::{pass_verdict, Live, PassReport};
 use metric_alerts::signals::quiet_reload_streams;
-use metric_alerts::types::InterruptWait;
+use metric_alerts::types::{InterruptWait, ReloadStart};
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
 use pg_fake::types::Handler;
@@ -28,6 +29,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{Child, ChildStderr, Command, Output, Stdio};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::Duration;
 use stub::reply;
 use tempfile::tempdir;
@@ -491,5 +493,40 @@ async fn the_start_reads_the_settings_once_so_a_swap_during_start_is_refused() -
     assert!(error.to_string().contains("start-only"), "{error}");
     assert!(dir.path().join("audit.log").exists());
     assert!(!dir.path().join("second-audit.log").exists());
+    Ok(())
+}
+
+
+const EAGAIN: i32 = 11;
+
+
+fn refuse_spawn(_body: ReloadBody) -> io::Result<JoinHandle<()>> {
+    Err(io::Error::from_raw_os_error(EAGAIN))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_reload_thread_stops_the_start_with_the_named_error() -> TestResult {
+    let dir = tempdir()?;
+    let (_closed, port) = closed_socket()?;
+    let site = write_site(dir.path(), port, "", port, "[a]")?;
+    let error = serving_with_spawn(
+        load_settings,
+        &site.settings_file,
+        ONE_ROUND,
+        &system_now,
+        &at_once,
+        never(),
+        ReloadStart {
+            streams: quiet_reload_streams()?,
+            spawn: refuse_spawn,
+        },
+    )
+    .await
+    .err()
+    .ok_or("the refused reload thread did not stop the start")?;
+    let shown = error.to_string();
+    assert!(shown.contains("reload thread was refused"), "{shown}");
+    assert!(!format!("{error:?} {shown}").contains("os error"));
     Ok(())
 }

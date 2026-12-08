@@ -81,5 +81,21 @@ pub struct ReloadStreams {
 pub struct ReloadStreams;
 
 
+/// The thread spawn of the reload threads, injected so a test refuses it.
+#[cfg(unix)]
+pub type ReloadSpawn = core_config::types::SpawnFn;
+
+
+#[cfg(not(unix))]
+pub type ReloadSpawn = ();
+
+
+/// What the reload threads start from: the SIGHUP streams and the spawn that runs their threads.
+pub struct ReloadStart {
+    pub streams: ReloadStreams,
+    pub spawn: ReloadSpawn,
+}
+
+
 /// The pauses a wait double was asked for, shared with the test that reads them.
 pub type Waits = Arc<Mutex<Vec<Duration>>>;
