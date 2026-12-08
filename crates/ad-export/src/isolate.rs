@@ -291,14 +291,20 @@ pub fn parse_reply(bytes: &[u8]) -> Result<Reply, ChildError> {
 }
 
 
-/// The verdict on a reaped child: a clean exit with a parsable reply, else `Failed` (signal, non-zero exit, no status, garbage).
-pub fn decide(exit: io::Result<ExitStatus>, bytes: &[u8]) -> Result<Reply, ChildError> {
+/// A clean exit; a signal, a non-zero exit or a missing status is `Failed`.
+pub fn exit_clean(exit: io::Result<ExitStatus>) -> Result<(), ChildError> {
     let status = exit.map_err(|error| {
         let kind = format!("{:?}", error.kind());
         warn!(kind, "the child could not be reaped");
         ChildError::Failed
     })?;
-    status.success().then_some(()).ok_or(ChildError::Failed)?;
+    status.success().then_some(()).ok_or(ChildError::Failed)
+}
+
+
+/// The verdict on a reaped child: a clean exit with a parsable reply, else `Failed` (signal, non-zero exit, no status, garbage).
+pub fn decide(exit: io::Result<ExitStatus>, bytes: &[u8]) -> Result<Reply, ChildError> {
+    exit_clean(exit)?;
     parse_reply(bytes)
 }
 
@@ -334,6 +340,17 @@ pub fn run_frame(isolation: &Isolation, limits: &Limits, frame: &[u8]) -> Result
 
 /// `run_frame` with the status file that tells whether SIGCHLD is ignored injected.
 pub fn run_frame_with(status: &Path, isolation: &Isolation, limits: &Limits, frame: &[u8]) -> Result<Reply, ChildError> {
+    run_bytes_with(status, isolation, limits, frame).and_then(|bytes| parse_reply(&bytes))
+}
+
+
+/// Runs one frame in a child and returns everything it wrote (at most `limits.reply_bytes`) after a clean exit.
+pub fn run_frame_bytes(isolation: &Isolation, limits: &Limits, frame: &[u8]) -> Result<Vec<u8>, ChildError> {
+    run_bytes_with(Path::new(PROC_STATUS), isolation, limits, frame)
+}
+
+
+pub fn run_bytes_with(status: &Path, isolation: &Isolation, limits: &Limits, frame: &[u8]) -> Result<Vec<u8>, ChildError> {
     require_waitable(status)?;
     let deadline = Instant::now() + limits.deadline;
     let (mut guard, stdout) = spawn_child(isolation, frame)?;
@@ -344,7 +361,7 @@ pub fn run_frame_with(status: &Path, isolation: &Isolation, limits: &Limits, fra
         .unwrap_or(Err(ChildError::Failed))
         .and_then(|bytes| await_exit(&guard, deadline).map(|()| bytes));
     let exit = reap(&mut guard);
-    outcome.and_then(|bytes| decide(exit, &bytes))
+    outcome.and_then(|bytes| exit_clean(exit).map(|()| bytes))
 }
 
 

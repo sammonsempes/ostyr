@@ -25,3 +25,7 @@ pub type Slots<'a> = BTreeMap<&'static str, Slot<'a>>;
 
 
 pub type Convert = for<'a> fn(&'a [u8]) -> Option<Value<'a>>;
+
+
+/// One attribute of a wire entry, owned: the name and its values.
+pub type OwnedAttribute = (Vec<u8>, Vec<Vec<u8>>);
