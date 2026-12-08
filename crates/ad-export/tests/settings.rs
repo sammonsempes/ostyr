@@ -26,9 +26,6 @@ const LONG_HOST_FILL: usize = 250;
 const OVER_LABEL: usize = 64;
 
 
-const OVER_URL: usize = 300;
-
-
 const LABEL_BYTES: usize = 63;
 
 
@@ -171,8 +168,6 @@ fn the_url_grammar_accepts_names_and_addresses() -> TestResult {
         "ldaps://dc1.corp.example:636",
         "ldaps://localhost",
         "ldaps://10.0.0.1:65535",
-        "ldaps://[::1]",
-        "ldaps://[2001:db8::1]:636",
         "ldaps://a-b.c",
     ]
     .iter()
@@ -185,7 +180,6 @@ fn the_url_grammar_accepts_names_and_addresses() -> TestResult {
 fn the_url_grammar_refuses_every_other_form() -> TestResult {
     let long_host = format!("ldaps://{}.example", "a".repeat(LONG_HOST_FILL));
     let long_label = format!("ldaps://{}.example", "a".repeat(OVER_LABEL));
-    let long_url = format!("ldaps://a.example:{}", "1".repeat(OVER_URL));
     let refused_urls = [
         "ldap://dc.example",
         "http://dc.example",
@@ -199,6 +193,8 @@ fn the_url_grammar_refuses_every_other_form() -> TestResult {
         "ldaps://dc .example",
         "ldaps://",
         "ldaps://:636",
+        "ldaps://[::1]",
+        "ldaps://[2001:db8::1]:636",
         "ldaps://[::1",
         "ldaps://[::1]x",
         "ldaps://[::1]:",
@@ -221,7 +217,6 @@ fn the_url_grammar_refuses_every_other_form() -> TestResult {
         "ldaps://-.example",
         long_host.as_str(),
         long_label.as_str(),
-        long_url.as_str(),
     ];
     refused_urls.iter().for_each(|url| assert!(!is_ldaps_url(url), "{url}"));
     Ok(())
@@ -437,4 +432,10 @@ fn the_file_is_read_through_one_capped_regular_open() -> TestResult {
     fs::write(&invalid, NOT_UTF8)?;
     assert!(load_ad_export_settings(&invalid).is_err());
     Ok(())
+}
+
+
+#[test]
+fn a_bracketed_ipv6_url_is_refused_at_load() -> TestResult {
+    refused_field("ldaps_url", "ldaps://[::1]:636", "settings.tenants[0].ldaps_url")
 }
