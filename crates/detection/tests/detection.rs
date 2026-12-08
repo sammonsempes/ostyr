@@ -772,6 +772,29 @@ fn first_settings_must_be_valid_and_known() -> TestResult {
 }
 
 
+#[test]
+fn an_ingest_heartbeat_file_is_refused_at_load_and_on_reload_and_the_top_level_one_is_kept() -> TestResult {
+    let (dir, path) = write_bench(&[WHOAMI, SEEN_ONCE], 1, "")?;
+    let audit = Shared::default();
+    let engine = open_ingest(path.clone(), fixed_of(&path)?, audit_fn(&audit), context(&path))?;
+    let hidden = "  heartbeat_file: /secret-path-marker/hb\n";
+    fs::write(&path, detection_yaml(dir.path(), 1, hidden))?;
+    let outcome = reload(&engine);
+    assert!(
+        matches!(&outcome, ReloadOutcome::Refused { reason } if reason.contains("ingest.heartbeat_file") && !reason.contains("secret-path-marker")),
+        "{outcome:?}"
+    );
+    assert!(current_config(&engine).heartbeat_file.is_none());
+    assert!(text_of(&audit)?.contains("denied"));
+    let opened = open_ingest(path.clone(), fixed_of(&path)?, audit_fn(&audit), context(&path));
+    assert!(matches!(opened, Err(DetectionError::Ingest(_))));
+    let top = detection_yaml(dir.path(), 1, "").replace("ingest:", &format!("heartbeat_file: {}/hb\ningest:", dir.path().display()));
+    fs::write(&path, top)?;
+    assert!(open_ingest(path.clone(), fixed_of(&path)?, audit_fn(&audit), context(&path)).is_ok());
+    Ok(())
+}
+
+
 fn record(id: &str, tenant: &str) -> AlertRecord {
     AlertRecord {
         id: id.to_owned(),

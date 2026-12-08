@@ -213,8 +213,22 @@ pub fn check_backoff(settings: &IngestSettings) -> Result<(), SettingsError> {
 }
 
 
+/// The service's heartbeat file is the top-level `heartbeat_file`; the one siem-ingest reads under `ingest` would be accepted and ignored.
+pub fn check_ingest_heartbeat(settings: &IngestSettings) -> Result<(), SettingsError> {
+    if settings.heartbeat_file.is_some() {
+        Err(SettingsError::Invalid {
+            field: "ingest.heartbeat_file",
+            reason: "is not read by this service, set the top-level heartbeat_file",
+        })
+    } else {
+        Ok(())
+    }
+}
+
+
 pub fn validate_ingest(settings: &IngestSettings) -> Result<(), SettingsError> {
     validate_settings(settings)
+        .and_then(|()| check_ingest_heartbeat(settings))
         .and_then(|()| check_consumer(settings))
         .and_then(|()| check_backoff(settings))
 }

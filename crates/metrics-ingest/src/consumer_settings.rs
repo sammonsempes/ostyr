@@ -100,7 +100,12 @@ pub fn metrics_view(ingest: &IngestSettings, limits: &Limits) -> MetricsSettings
 /// siem-ingest's rules, then the consumer's own: its durable is not another service's, its fetch is below its message ceiling, its sender settings are valid.
 pub fn validate_consumer(ingest: &IngestSettings) -> Result<(), ConsumerSettingsError> {
     validate_settings(ingest)?;
-    if OTHER_DURABLES.contains(&ingest.nats_consumer.as_str()) {
+    if ingest.heartbeat_file.is_some() {
+        Err(ConsumerSettingsError::Refused {
+            field: "ingest.heartbeat_file",
+            reason: "is not read by this service, set the top-level heartbeat_file",
+        })
+    } else if OTHER_DURABLES.contains(&ingest.nats_consumer.as_str()) {
         Err(ConsumerSettingsError::Refused {
             field: "nats_consumer",
             reason: "must not be the durable of siem-ingest or detection",
