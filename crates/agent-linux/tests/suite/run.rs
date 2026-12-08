@@ -3,6 +3,7 @@ use crate::types::TestResult;
 use agent_channel::blocking::spawn_named;
 use agent_channel::types::{PauseFn, PauseFuture};
 use agent_linux::app::{end_totals, run_linux, run_linux_with, source_paths};
+use agent_linux::blocking::CURSOR_THREAD;
 use agent_linux::cursor::write_cursor;
 use agent_linux::error::{SensorError, SourceError};
 use agent_linux::exec_probe::{EXEC_PROBE_JOIN_POLL_MILLIS, THREAD_NAME};
@@ -15,7 +16,7 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use tempfile::tempdir;
 
@@ -360,6 +361,28 @@ async fn wait_for_text(path: PathBuf, needle: &str) -> TestResult {
 }
 
 
+thread_local! {
+    static AUDIT_HELD: OnceLock<PathBuf> = const { OnceLock::new() };
+}
+
+
+fn hold_cursor_load(name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
+    let audit = AUDIT_HELD.with(|held| held.get().cloned()).filter(|_| name == CURSOR_THREAD);
+    match audit {
+        Some(path) => spawn_named(
+            name,
+            Box::new(move || {
+                (0..HANG_GUARD_STEPS)
+                    .take_while(|_| !fs::read_to_string(&path).is_ok_and(|text| text.contains("exec_probe.load")))
+                    .for_each(|_| std::thread::sleep(STEP));
+                job();
+            }),
+        ),
+        None => spawn_named(name, job),
+    }
+}
+
+
 #[test]
 fn a_producer_failing_after_the_probe_started_still_unloads_it_before_the_agent_ends() -> TestResult {
     let _log = scoped_logging();
@@ -368,30 +391,19 @@ fn a_producer_failing_after_the_probe_started_still_unloads_it_before_the_agent_
     enable_exec_probe(&config)?;
     fs::write(dir.path().join("cursor"), "garbage")?;
     let audit_path = dir.path().join("linux-audit");
-    let (release, held) = std::sync::mpsc::channel::<()>();
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .max_blocking_threads(1)
-        .enable_all()
-        .build()?;
-    let run = run_linux_with(
+    AUDIT_HELD
+        .with(|held| held.set(audit_path.clone()))
+        .map_err(|path| format!("audit path already set: {}", path.display()))?;
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let ended = runtime.block_on(run_linux_with(
         &config,
         u64::MAX,
         &joining_pause,
         no_systemctl,
         probe_until_stopped,
         std::future::pending(),
-        spawn_named,
-    );
-    let holder = async {
-        let blocker = tokio::task::spawn_blocking(move || held.recv());
-        let waited = wait_for_text(audit_path.clone(), "exec_probe.load").await;
-        release.send(())?;
-        waited?;
-        blocker.await??;
-        Ok::<(), Box<dyn std::error::Error>>(())
-    };
-    let (ended, held_result) = runtime.block_on(async { tokio::join!(run, holder) });
-    held_result?;
+        hold_cursor_load,
+    ));
     assert!(matches!(ended, Err(SourceError::Cursor(_))));
     let audit = fs::read_to_string(&audit_path)?;
     assert_eq!(audit.matches("exec_probe.unload").count(), 1, "{audit}");
