@@ -241,7 +241,7 @@ fn the_state_lists_every_field() -> TestResult {
     assert_eq!(state.get("round_seconds").map(String::as_str), Some("60"));
     assert_eq!(state.get("max_gap_seconds").map(String::as_str), Some("120"));
     assert_eq!(state.get("max_reports").map(String::as_str), Some("50"));
-    assert_eq!(state.get("pg_settings").map(String::as_str), Some("/etc/sla/pg.yaml"));
+    assert_eq!(state.get("pg_settings"), Some(&rooted("/etc/sla/pg.yaml").display().to_string()));
     Ok(())
 }
 
