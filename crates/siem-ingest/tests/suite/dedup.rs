@@ -1,3 +1,4 @@
+use crate::dedup_types as types;
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
 use core_audit::model::NewEntry;
@@ -15,10 +16,6 @@ use std::sync::Arc;
 use tempfile::tempdir;
 use time::OffsetDateTime;
 use types::Calls;
-
-
-#[path = "dedup_support/types.rs"]
-mod types;
 
 
 const STORED: u64 = 1_800_000_000_000_000_000;

@@ -1,6 +1,4 @@
-mod common;
-
-
+use crate::common;
 use common::types::{Batches, Entries, TestResult};
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};

@@ -137,7 +137,7 @@ pub struct State {
 
 
 pub struct Rig {
-    pub dir: TempDir,
+    pub _dir: TempDir,
     pub path: PathBuf,
     pub engine: Arc<ReloadEngine<IngestSettings>>,
     pub pipeline: Pipeline,
@@ -272,7 +272,7 @@ where
         pulls: Default::default(),
     };
     Ok(Rig {
-        dir,
+        _dir: dir,
         path,
         engine,
         pipeline: new_pipeline(batcher, wiring),

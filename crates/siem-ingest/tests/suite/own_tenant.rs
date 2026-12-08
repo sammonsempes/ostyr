@@ -1,7 +1,4 @@
-#[path = "common/private.rs"]
-mod private;
-
-
+use crate::private;
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
 use core_audit::model::NewEntry;
