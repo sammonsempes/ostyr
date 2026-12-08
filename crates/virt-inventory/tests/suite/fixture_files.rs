@@ -1,8 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
-use types::TestResult;
+use crate::types::TestResult;
 use virt_inventory::diff::diff;
 use virt_inventory::error::ReadOnlyError;
 use virt_inventory::inventory::{build_inventory, inventory_items, inventory_skipped, Inventory};
@@ -12,22 +8,22 @@ use virt_inventory::proxmox::{parse_permissions, parse_resources};
 use virt_inventory::readonly::check_read_only;
 
 
-const BEFORE: &[u8] = include_bytes!("fixtures/resources-before.json");
+const BEFORE: &[u8] = include_bytes!("../fixtures/resources-before.json");
 
 
-const AFTER: &[u8] = include_bytes!("fixtures/resources-after.json");
+const AFTER: &[u8] = include_bytes!("../fixtures/resources-after.json");
 
 
-const ADMIN: &[u8] = include_bytes!("fixtures/resources-admin.json");
+const ADMIN: &[u8] = include_bytes!("../fixtures/resources-admin.json");
 
 
-const AUDITOR_PERMISSIONS: &[u8] = include_bytes!("fixtures/permissions-auditor.json");
+const AUDITOR_PERMISSIONS: &[u8] = include_bytes!("../fixtures/permissions-auditor.json");
 
 
-const ADMIN_PERMISSIONS: &[u8] = include_bytes!("fixtures/permissions-admin.json");
+const ADMIN_PERMISSIONS: &[u8] = include_bytes!("../fixtures/permissions-admin.json");
 
 
-const FLAG_ZERO_PERMISSIONS: &[u8] = include_bytes!("fixtures/permissions-flag0.json");
+const FLAG_ZERO_PERMISSIONS: &[u8] = include_bytes!("../fixtures/permissions-flag0.json");
 
 
 const BEFORE_COUNT: usize = 5;

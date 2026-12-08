@@ -1,20 +1,14 @@
 #![cfg(unix)]
 
 
-#[path = "common/stand_in.rs"]
-mod stand_in;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::stand_in::{reply, spawn_stand_in, Reply, SERVER_NAME};
+use crate::types::TestResult;
 use data_encoding::BASE64;
 use limits_alias::Limits;
 use log::LevelFilter;
-use stand_in::{reply, spawn_stand_in, Reply, SERVER_NAME};
 use std::fs;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
-use types::TestResult;
 use virt_inventory::limits as limits_alias;
 use virt_inventory::vsphere_check::vi_privilege_check;
 use virt_inventory::vsphere_fetch::{run_with_check, VsphereSettings};
@@ -26,7 +20,7 @@ const SESSION_ID: &str = "0a1b2c3d.4e5f_6a7b-8c9d";
 const VI_ID: &str = "vi-0f1e2d3c.4b5a_6978-8796";
 
 
-const SERVICE_CONTENT: &[u8] = include_bytes!("fixtures/vi-service-content.json");
+const SERVICE_CONTENT: &[u8] = include_bytes!("../fixtures/vi-service-content.json");
 
 
 const PASSWORD: &str = "p@ss w0rd/+=";

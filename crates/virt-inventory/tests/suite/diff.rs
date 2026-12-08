@@ -1,16 +1,8 @@
-#[path = "common/fixtures.rs"]
-mod fixtures;
-#[path = "common/inventory.rs"]
-mod inventory;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::fixtures::{data, guest, node, set, storage, value};
+use crate::inventory::inventory_of;
+use crate::types::TestResult;
 use core_pg::scope::tenant_of;
-use fixtures::{data, guest, node, set, storage, value};
-use inventory::inventory_of;
 use serde_json::Value;
-use types::TestResult;
 use virt_inventory::diff::diff;
 use virt_inventory::error::InventoryError;
 use virt_inventory::inventory::{build_inventory, inventory_cluster, inventory_items, inventory_skipped, inventory_tenant};

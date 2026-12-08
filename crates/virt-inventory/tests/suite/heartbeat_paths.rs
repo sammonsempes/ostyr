@@ -1,10 +1,7 @@
 #![cfg(unix)]
 
 
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_audit::log::{append_declared, open_file_log};
 use core_config::heartbeat::HeartbeatError;
 use core_config::reload::{current_config, reload, ReloadOutcome, RELOAD_DECLARED_KEYS};
@@ -13,7 +10,6 @@ use std::os::unix::fs::{symlink, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::{tempdir, TempDir};
-use types::TestResult;
 use virt_inventory::heartbeat::{check_path, remove_stale_heartbeat};
 use virt_inventory::limits::Limits;
 use virt_inventory::model::Live;

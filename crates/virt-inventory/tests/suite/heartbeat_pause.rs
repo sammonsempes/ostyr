@@ -1,10 +1,7 @@
 #![cfg(unix)]
 
 
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use std::fs;
 use std::future::{pending, ready};
 use std::os::unix::fs::OpenOptionsExt;
@@ -12,7 +9,6 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 use tempfile::tempdir;
-use types::TestResult;
 use virt_inventory::cmdb_sync::SyncReport;
 use virt_inventory::heartbeat::{conclude_round, initial_heartbeat, pause_beating, Heartbeat, MAX_WAIT_STEPS};
 use virt_inventory::model::{RoundReport, Skipped};

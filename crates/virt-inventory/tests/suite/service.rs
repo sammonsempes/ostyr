@@ -1,32 +1,22 @@
 #![cfg(unix)]
 
 
-#[path = "common/payloads.rs"]
-mod payloads;
-#[path = "common/site.rs"]
-mod site;
-#[path = "common/stand_in.rs"]
-mod stand_in;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::payloads::{ADMIN, AUDITOR, RESOURCES};
+use crate::site::{applying, pg_with, write_site, Site};
+use crate::stand_in::{reply, spawn_stand_in};
+use crate::types::TestResult;
 use cmdb::model::{DEFAULT_MAX_ASSETS, DEFAULT_MAX_CHILD_ROWS};
 use core_config::error::ConfigError;
 use core_pg::error::PgError;
 use core_pg::settings::load_settings as load_pg_settings;
-use payloads::{ADMIN, AUDITOR, RESOURCES};
 use pg_fake::fake::Reply;
 use serde_json::error::Category;
 use siem_ingest::error::{InsertClass, InsertError};
-use site::{applying, pg_with, write_site, Site};
-use stand_in::{reply, spawn_stand_in};
 use std::error::Error;
 use std::io;
 use std::process::ExitCode;
 use std::sync::Arc;
 use tempfile::tempdir;
-use types::TestResult;
 use virt_inventory::cmdb_sync::SyncReport;
 use virt_inventory::error::{FetchError, InventoryError, ParseError, ReadOnlyError, RoundError, ServiceError, SyncError};
 use virt_inventory::model::{Context, RoundReport, Skipped};

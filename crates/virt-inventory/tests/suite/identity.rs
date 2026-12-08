@@ -1,12 +1,6 @@
-#[path = "common/fixtures.rs"]
-mod fixtures;
-#[path = "common/types.rs"]
-mod types;
-
-
-use fixtures::{data, guest, node, set, storage, value};
+use crate::fixtures::{data, guest, node, set, storage, value};
+use crate::types::TestResult;
 use serde_json::Value;
-use types::TestResult;
 use virt_inventory::diff::diff;
 use virt_inventory::error::ParseError;
 use virt_inventory::inventory::build_inventory;
@@ -296,7 +290,7 @@ const TWO: usize = 2;
 const THREE: usize = 3;
 
 
-const PRELAUNCH: &[u8] = include_bytes!("fixtures/resources-prelaunch.json");
+const PRELAUNCH: &[u8] = include_bytes!("../fixtures/resources-prelaunch.json");
 
 
 #[test]
@@ -313,7 +307,7 @@ fn a_live_prelaunch_guest_is_an_item() -> TestResult {
 }
 
 
-const UNKNOWN: &[u8] = include_bytes!("fixtures/resources-unknown.json");
+const UNKNOWN: &[u8] = include_bytes!("../fixtures/resources-unknown.json");
 
 
 const UNKNOWN_GUESTS: usize = 4;

@@ -1,24 +1,16 @@
-#[path = "common/fixtures.rs"]
-mod fixtures;
-#[path = "common/memory.rs"]
-mod memory;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::fixtures::{data, guest, node, set, storage};
+use crate::memory::{handle, lock, Db, Forced};
+use crate::types::TestResult;
 use cmdb::model::{AssetKind, IdentityKey, Limits};
 use cmdb::store::{ASSETS_TABLE, ATTEMPT_CEILING, ATTRIBUTES_TABLE, KEYS_TABLE};
 use cmdb::types::{RowFuture, TruthMap};
 use core_pg::scope::TenantScope;
-use fixtures::{data, guest, node, set, storage};
-use memory::{handle, lock, Db, Forced};
 use serde_json::Value;
 use std::future::ready;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use tracing::Dispatch;
-use types::TestResult;
 use virt_inventory::cmdb_sync::{
     asset_kind, blocked_cap, cap_label, cloud_id, kind_text, observation_of, observations, refused_page, source_of, sync, Room, MAX_ID_PART_BYTES,
     PAGE_OBSERVATIONS,

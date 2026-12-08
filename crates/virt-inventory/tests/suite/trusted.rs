@@ -1,17 +1,13 @@
 #![cfg(unix)]
 
 
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use rustix::fs::{FileType, Mode};
 use std::error::Error;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use tempfile::tempdir;
-use types::TestResult;
 use virt_inventory::trusted::{read_trusted_text, FOREIGN_OWNER, OPEN_TO_WRITES};
 
 

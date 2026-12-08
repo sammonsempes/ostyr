@@ -1,10 +1,6 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use std::fs;
 use tempfile::tempdir;
-use types::TestResult;
 use virt_inventory::error::FetchError;
 use virt_inventory::settings::{check_url, load_settings, validate_settings, FetchSettings, MAX_BYTES_CAP, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS};
 

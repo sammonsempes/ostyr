@@ -1,10 +1,7 @@
 #![cfg(unix)]
 
 
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_audit::error::AuditError;
 use core_config::reload::{open_engine, ReloadContext};
 use core_config::types::ConfigState;
@@ -16,7 +13,6 @@ use std::sync::{Arc, Mutex};
 use std::thread::{spawn, yield_now};
 use std::time::Duration;
 use tempfile::tempdir;
-use types::TestResult;
 use virt_inventory::serve::Watch;
 
 

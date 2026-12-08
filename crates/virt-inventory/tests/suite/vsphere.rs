@@ -1,11 +1,5 @@
-#[path = "common/reader.rs"]
-mod reader;
-#[path = "common/types.rs"]
-mod types;
-
-
-use reader::FailingReader;
-use types::TestResult;
+use crate::reader::FailingReader;
+use crate::types::TestResult;
 use virt_inventory::cmdb_sync::{asset_kind, cloud_id, kind_text, observation_of, observations, source_for, source_of};
 use virt_inventory::error::ParseError;
 use virt_inventory::limits::Limits;

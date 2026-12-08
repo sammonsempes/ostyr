@@ -1,14 +1,9 @@
 #![cfg(unix)]
 
 
-#[path = "common/stand_in.rs"]
-mod stand_in;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::stand_in::{reply, spawn_stand_in, Reply, Seen, StandIn, SERVER_NAME};
+use crate::types::TestResult;
 use serde_json::{json, Value};
-use stand_in::{reply, spawn_stand_in, Reply, Seen, StandIn, SERVER_NAME};
 use std::error::Error;
 use std::fs;
 use std::io::Write;
@@ -17,7 +12,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use tracing::dispatcher::Dispatch;
-use types::TestResult;
 use virt_inventory::error::{FetchError, VsphereReadOnlyError};
 use virt_inventory::fetch::build_agent_for;
 use virt_inventory::inventory::Inventory;
@@ -91,7 +85,7 @@ const WAIT_SECONDS: u64 = 3;
 const MARKER: &str = "MARKER-7f3a91";
 
 
-const SERVICE_CONTENT: &[u8] = include_bytes!("fixtures/vi-service-content.json");
+const SERVICE_CONTENT: &[u8] = include_bytes!("../fixtures/vi-service-content.json");
 
 
 const MEMBERS: &[(&str, &str)] = &[
