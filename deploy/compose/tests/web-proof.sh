@@ -6,7 +6,7 @@ set -euo pipefail
 umask 077
 
 readonly CA_FILE="${1:?usage: web-proof.sh <ca-file>}"
-readonly BASE=https://localhost:9443
+readonly BASE="${PROOF_BASE:-https://localhost:19443}"
 readonly USER_NAME=lab-web
 readonly PLAIN_TIMEOUT_SECONDS=5
 scratch="$(mktemp -d)"
@@ -40,7 +40,8 @@ printf 'login_page %s\n' "$(curl --silent --fail --cacert "$CA_FILE" "$BASE/logi
 jar="$scratch/jar"
 printf 'login_status %s\n' "$(sign_in_status "$jar")"
 printf 'alerts_status %s\n' "$(curl --silent --output /dev/null --write-out '%{http_code}' --cacert "$CA_FILE" --cookie "$jar" "$BASE/alerts")"
+printf 'events_status %s\n' "$(curl --silent --output /dev/null --write-out '%{http_code}' --cacert "$CA_FILE" --cookie "$jar" "$BASE/events")"
 printf 'wrong_key_status %s\n' "$(sign_in_status "$scratch/wrong_jar" wrong)"
 printf 'password_post_status %s\n' "$(curl --silent --output /dev/null --write-out '%{http_code}' --cacert "$CA_FILE" --cookie-jar "$scratch/form_jar" \
     --data-urlencode "csrf=x" --data-urlencode "username=$USER_NAME" --data-urlencode "password=Aa1!not-a-password" "$BASE/login")"
-printf 'plain_http_status %s\n' "$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time "$PLAIN_TIMEOUT_SECONDS" http://localhost:9443/login || true)"
+printf 'plain_http_status %s\n' "$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time "$PLAIN_TIMEOUT_SECONDS" "http://${BASE#https://}/login" || true)"

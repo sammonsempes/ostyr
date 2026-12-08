@@ -55,6 +55,49 @@
       },
       "name": "ostyr_relay_net"
     },
+    "waf_api": {
+      "internal": true,
+      "ipam": {
+        "config": [
+          {
+            "subnet": "172.29.71.0/24"
+          }
+        ]
+      },
+      "name": "ostyr_waf_api"
+    },
+    "waf_ctl": {
+      "internal": true,
+      "ipam": {
+        "config": [
+          {
+            "subnet": "172.29.74.0/24"
+          }
+        ]
+      },
+      "name": "ostyr_waf_ctl"
+    },
+    "waf_edge": {
+      "ipam": {
+        "config": [
+          {
+            "subnet": "172.29.70.0/24"
+          }
+        ]
+      },
+      "name": "ostyr_waf_edge"
+    },
+    "waf_web": {
+      "internal": true,
+      "ipam": {
+        "config": [
+          {
+            "subnet": "172.29.72.0/24"
+          }
+        ]
+      },
+      "name": "ostyr_waf_web"
+    },
     "zitadel_net": {
       "internal": true,
       "ipam": {
@@ -1171,14 +1214,17 @@
       "image": "ostyr-platform:local",
       "networks": {
         "default": {},
+        "waf_api": {
+          "ipv4_address": "172.29.71.11"
+        },
         "zitadel_net": {}
       },
       "ports": [
         {
-          "host_ip": "0.0.0.0",
+          "host_ip": "127.0.0.1",
           "mode": "ingress",
           "protocol": "tcp",
-          "published": "8443",
+          "published": "18443",
           "target": 8443
         }
       ],
@@ -1536,6 +1582,123 @@
         }
       ]
     },
+    "waf": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/usr/bin/caddy",
+        "run",
+        "--config",
+        "/etc/ostyr-waf/bootstrap.json"
+      ],
+      "entrypoint": null,
+      "environment": {
+        "XDG_CONFIG_HOME": "/run/ostyr-waf-xdg/config",
+        "XDG_DATA_HOME": "/run/ostyr-waf-xdg/data"
+      },
+      "image": "ostyr-waf:local",
+      "networks": {
+        "waf_api": {
+          "ipv4_address": "172.29.71.10"
+        },
+        "waf_edge": {},
+        "waf_web": {
+          "ipv4_address": "172.29.72.10"
+        }
+      },
+      "ports": [
+        {
+          "host_ip": "0.0.0.0",
+          "mode": "ingress",
+          "protocol": "tcp",
+          "published": "8443",
+          "target": 8443
+        },
+        {
+          "host_ip": "0.0.0.0",
+          "mode": "ingress",
+          "protocol": "tcp",
+          "published": "9443",
+          "target": 9443
+        }
+      ],
+      "pull_policy": "never",
+      "read_only": true,
+      "restart": "unless-stopped",
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "sysctls": {
+        "net.ipv4.ip_forward": "0"
+      },
+      "tmpfs": [
+        "/run/ostyr-waf-xdg:uid=61183,mode=0700"
+      ],
+      "user": "61183:61183",
+      "volumes": [
+        {
+          "source": "wafadmin",
+          "target": "/var/lib/ostyr-waf-admin",
+          "type": "volume",
+          "volume": {}
+        }
+      ]
+    },
+    "wafapply": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/usr/local/bin/ostyr-waf",
+        "/etc/ostyr-waf/routes/settings.yaml"
+      ],
+      "depends_on": {
+        "waf": {
+          "condition": "service_started",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "image": "ostyr-waf:local",
+      "networks": {
+        "waf_ctl": {}
+      },
+      "pull_policy": "never",
+      "read_only": true,
+      "restart": "unless-stopped",
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "stop_grace_period": "2m30s",
+      "sysctls": {
+        "net.ipv4.ip_forward": "0"
+      },
+      "user": "61183:61183",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "secrets/waf",
+          "target": "/etc/ostyr-waf/routes",
+          "type": "bind"
+        },
+        {
+          "source": "wafadmin",
+          "target": "/var/lib/ostyr-waf-admin",
+          "type": "volume",
+          "volume": {}
+        },
+        {
+          "source": "wafstate",
+          "target": "/var/lib/ostyr-waf",
+          "type": "volume",
+          "volume": {}
+        }
+      ]
+    },
     "web": {
       "cap_drop": [
         "ALL"
@@ -1555,14 +1718,17 @@
       "networks": {
         "default": {
           "ipv4_address": "172.29.63.10"
+        },
+        "waf_web": {
+          "ipv4_address": "172.29.72.11"
         }
       },
       "ports": [
         {
-          "host_ip": "0.0.0.0",
+          "host_ip": "127.0.0.1",
           "mode": "ingress",
           "protocol": "tcp",
-          "published": "9443",
+          "published": "19443",
           "target": 9443
         }
       ],
@@ -1586,6 +1752,9 @@
       "security_opt": [
         "no-new-privileges:true"
       ],
+      "sysctls": {
+        "net.ipv4.ip_forward": "0"
+      },
       "volumes": [
         {
           "bind": {
@@ -2035,6 +2204,12 @@
     },
     "state": {
       "name": "ostyr_state"
+    },
+    "wafadmin": {
+      "name": "ostyr_wafadmin"
+    },
+    "wafstate": {
+      "name": "ostyr_wafstate"
     },
     "webstate": {
       "name": "ostyr_webstate"

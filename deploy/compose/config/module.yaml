@@ -12,7 +12,7 @@ settings:
   tls_key: /run/secrets/api_tls_key
   accounts_store: /var/lib/ostyr/accounts.json
   audit_log: /var/lib/ostyr/audit.log
-  trusted_forwarders: 172.29.63.10
+  trusted_forwarders: 172.29.63.10, 172.29.71.10
   oidc: /etc/ostyr-zitadel/oidc.yaml
   oidc_secret_file: /etc/ostyr-zitadel/oidc-client-secret
   zitadel_login: /etc/ostyr-zitadel/zitadel-platform.yaml

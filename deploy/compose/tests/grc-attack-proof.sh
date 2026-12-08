@@ -8,7 +8,7 @@ umask 077
 readonly CA="${1:?usage: grc-attack-proof.sh <ca-file> <grc-container> <attackpaths-container>}"
 readonly GRC_CONTAINER="${2:?usage: grc-attack-proof.sh <ca-file> <grc-container> <attackpaths-container>}"
 readonly ATTACK_CONTAINER="${3:?usage: grc-attack-proof.sh <ca-file> <grc-container> <attackpaths-container>}"
-readonly BASE=https://localhost:8443
+readonly BASE=https://localhost:18443
 readonly PAGE_LIMIT=100
 readonly ROUND_ATTEMPTS=60
 readonly ROUND_PAUSE=2

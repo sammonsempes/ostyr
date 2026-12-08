@@ -7,7 +7,7 @@ umask 077
 
 readonly CA="${1:?usage: certs-proof.sh <ca-file> <container>}"
 readonly CONTAINER="${2:?usage: certs-proof.sh <ca-file> <container>}"
-readonly BASE=https://localhost:8443
+readonly BASE=https://localhost:18443
 readonly PAGE_LIMIT=100
 readonly CERT_FILES=(api_tls.crt gateway_tls.crt nats_server.crt clickhouse_server.crt pg_server.crt zitadel_server.crt ca.crt agent_ca.crt)
 WORK_DIR="$(mktemp -d)"
