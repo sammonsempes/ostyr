@@ -10,7 +10,11 @@ readonly TESTS_DIR REPO_DIR
 readonly PUBLIC_HOST=lab.example
 readonly API_PORT=8443
 readonly WEB_PORT=9443
+readonly PASSKEY_PORT=9445
+readonly PASSKEY_BACKEND=172.29.73.11:8443
+readonly BAD_CODE=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
 readonly WAF_API_ADDRESS=172.29.71.10
+readonly WAF_PASSKEY_ADDRESS=172.29.73.10
 readonly LOGIN_ATTEMPTS=20
 readonly REAPPLY_ATTEMPTS=40
 readonly REAPPLY_PAUSE_SECONDS=2
@@ -63,7 +67,7 @@ in_namespace() {
 }
 
 client_curl() {
-    on_client "curl --silent --noproxy '*' --cacert /tmp/lab-ca.crt --resolve $PUBLIC_HOST:$API_PORT:$server_address --resolve $PUBLIC_HOST:$WEB_PORT:$server_address $*"
+    on_client "curl --silent --noproxy '*' --cacert /tmp/lab-ca.crt --resolve $PUBLIC_HOST:$API_PORT:$server_address --resolve $PUBLIC_HOST:$WEB_PORT:$server_address --resolve $PUBLIC_HOST:$PASSKEY_PORT:$server_address $*"
 }
 
 file_tail() {
@@ -94,7 +98,7 @@ ssh "${ssh_options[@]}" "ubuntu@$server_address" "sudo cat $COMPOSE_PATH/secrets
 
 listeners="$(in_namespace waf "ss -ltnH" | awk '$4 !~ /^127.0.0.11:/ {print $4}' | sed 's/.*://' | sort -un | xargs)"
 printf 'info waf listeners: %s\n' "$listeners"
-expect "the waf namespace listens on exactly 80, 443, 8443 and 9443, never 2019" test "$listeners" = "80 443 8443 9443"
+expect "the waf namespace listens on exactly 80, 443, 8443, 9443 and 9445, never 2019" test "$listeners" = "80 443 8443 9443 9445"
 expect "the waf namespace has no UDP listener (Docker's own DNS at 127.0.0.11 aside)" test -z "$(in_namespace waf 'ss -lunH' | grep -v '127.0.0.11:' || true)"
 
 api_headers="$(client_curl "-D - -o /dev/null https://$PUBLIC_HOST:$API_PORT/health" | tr -d '\r')"
@@ -106,7 +110,7 @@ expect "the WAF sends no alt-svc header" absent grep -qi '^alt-svc' <<<"$api_hea
 
 expect "docker compose port prints 127.0.0.1:18443 for the platform" test "$(compose 'port platform 8443')" = "127.0.0.1:18443"
 expect "docker compose port prints 127.0.0.1:19443 for the web UI" test "$(compose 'port web 9443')" = "127.0.0.1:19443"
-expect "docker compose port prints 0.0.0.0:8443 and 0.0.0.0:9443 for the waf" test "$(compose 'port waf 8443')/$(compose 'port waf 9443')" = "0.0.0.0:8443/0.0.0.0:9443"
+expect "docker compose port prints 0.0.0.0:8443, 0.0.0.0:9443 and 0.0.0.0:9445 for the waf and no host port (:0) for passkeyenrol" test "$(compose 'port waf 8443')/$(compose 'port waf 9443')/$(compose 'port waf 9445')/$(compose 'port passkeyenrol 8443')" = "0.0.0.0:8443/0.0.0.0:9443/0.0.0.0:9445/:0"
 expect "the host listens on 127.0.0.1 only for 18443 and 19443" test "$(on_server "sudo ss -ltnH | awk '{print \$4}' | grep -E ':(18443|19443)\$' | sort | xargs")" = "127.0.0.1:18443 127.0.0.1:19443"
 expect "the platform answers on its loopback port from the server" on_server "sudo curl --silent --noproxy '*' --fail --cacert $COMPOSE_PATH/secrets/ca.crt https://localhost:18443/health >/dev/null"
 expect "the web UI answers on its loopback port from the server" on_server "sudo curl --silent --noproxy '*' --fail --cacert $COMPOSE_PATH/secrets/ca.crt https://localhost:19443/login >/dev/null"
@@ -115,7 +119,7 @@ expect "the loopback break-glass ports are not reachable from the client" absent
 rendered="$(on_server "sudo docker cp $(container_of wafapply):/var/lib/ostyr-waf/out/caddy.json - | tr -d '\0'")"
 expect "no Caddy listener and no rendered route names 7443" absent grep -q 7443 <<<"$listeners$rendered"
 
-for service in waf wafapply platform web postgres; do
+for service in waf wafapply platform web postgres passkeyenrol; do
     expect "ip_forward is 0 in the $service namespace" test "$(in_namespace "$service" 'cat /proc/sys/net/ipv4/ip_forward')" = 0
 done
 for target in "postgres 5432" "clickhouse 8443" "nats 4222"; do
@@ -129,6 +133,26 @@ expect "a forged Forwarded and X-Forwarded-For through the WAF on the API path g
 api_audit="$(file_tail platform /var/lib/ostyr/audit.log 6)"
 printf 'info API path audit tail (forwarded_by is the waf address):\n%s\n' "$(tail -n 2 <<<"$api_audit" | cut -c1-400)"
 expect "the API audit names the client address and the waf address as forwarder, never the forged addresses" audit_names_client_and_waf "$api_audit"
+
+passkey_status() {
+    client_curl "-o /dev/null -w '%{http_code}' -H 'Content-Type: application/json' -H 'Forwarded: for=203.0.113.9' -H 'X-Forwarded-For: 203.0.113.9' --data '{\"tenant\":\"default\",\"code\":\"$BAD_CODE\"}' https://$PUBLIC_HOST:$PASSKEY_PORT/enrol/start"
+}
+
+audit_names_client_only() {
+    grep -q "$client_address" <<<"$1" && grep -q "$WAF_PASSKEY_ADDRESS" <<<"$1" && ! grep -q '203\.113\.9' <<<"$1"
+}
+
+passkey_headers="$(client_curl "-D - -o /dev/null https://$PUBLIC_HOST:$PASSKEY_PORT/enrol" | tr -d '\r')"
+expect "the enrolment page answers 200 through the WAF on 9445 with a Via marker" has_via "$passkey_headers"
+expect "a wrong code through the WAF on 9445 is 400 with forged Forwarded and X-Forwarded-For headers" test "$(passkey_status)" = 400
+passkey_audit="$(file_tail passkeyenrol /var/lib/ostyr-passkey-enrol/audit.log 6)"
+printf 'info passkey audit tail:\n%s\n' "$(tail -n 2 <<<"$passkey_audit" | cut -c1-400)"
+expect "the enrolment audit names the client address and the waf address as forwarder, never the forged address" audit_names_client_only "$passkey_audit"
+expect "the host's route_localnet is 0 so 127.0.0.1 is no path to a container" test "$(on_server 'sysctl -n net.ipv4.conf.all.route_localnet')" = 0
+for target in "172.29.71.11 8443" "172.29.72.11 9443" "172.29.71.10 8443" "172.29.72.10 9443"; do
+    read -r address port <<<"$target"
+    expect "the passkeyenrol namespace cannot connect to $address:$port on the other WAF networks" absent in_namespace passkeyenrol "timeout 4 bash -c 'exec 3<>/dev/tcp/$address/$port'"
+done
 
 start_attempt() {
     local jar="$1" csrf
@@ -151,11 +175,11 @@ printf "info server own status: %s\n" "$own"
 expect "the server's own address still gets 200 on a login start while the client is limited" test "$own" = 200
 printf 'info web audit tail (UI path):\n%s\n' "$(file_tail web /var/lib/ostyr/web-audit.log 2 | cut -c1-400)"
 
-on_client "sudo ip route replace 172.29.63.0/24 via $server_address; sudo ip route replace 172.29.71.0/24 via $server_address"
-for backend in 172.29.63.10:9443 172.29.71.11:8443; do
+on_client "sudo ip route replace 172.29.63.0/24 via $server_address; sudo ip route replace 172.29.71.0/24 via $server_address; sudo ip route replace 172.29.73.0/24 via $server_address"
+for backend in 172.29.63.10:9443 172.29.71.11:8443 $PASSKEY_BACKEND; do
     expect "the client routed through the server cannot reach the backend $backend" absent on_client "curl --silent --noproxy '*' --max-time 6 -k -o /dev/null https://$backend/health"
 done
-on_client "sudo ip route del 172.29.63.0/24; sudo ip route del 172.29.71.0/24"
+on_client "sudo ip route del 172.29.63.0/24; sudo ip route del 172.29.71.0/24; sudo ip route del 172.29.73.0/24"
 
 routes="$COMPOSE_PATH/secrets/waf/routes.yaml"
 started_before="$(on_server "sudo docker inspect -f '{{.State.StartedAt}}' $(container_of waf) $(container_of wafapply)" | tr '\n' ' ')"

@@ -408,10 +408,13 @@ MUTANTS = {
     "passkeyenrol_secret_extra": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "api_tls_cert, enrol_store_key]", "api_tls_cert, enrol_store_key, pg_password]"),
     "passkeyenrol_secret_login_token": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "api_tls_cert, enrol_store_key]", "api_tls_cert, enrol_store_key, zitadel_login_token]"),
     "passkeyenrol_root": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "    user: 65532:65532\n", "    user: 0:0\n"),
-    "passkeyenrol_publish_other": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "0.0.0.0:9445:8443", "0.0.0.0:9446:8443"),
-    "passkeyenrol_publish_extra": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", '      - "0.0.0.0:9445:8443"', '      - "0.0.0.0:9445:8443"\n      - "0.0.0.0:5002:5002"'),
-    "passkeyenrol_publish_unbound": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "0.0.0.0:9445:8443", "9445:8443"),
-    "passkeyenrol_state_shared": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n", "      - state:/var/lib/ostyr-passkey-enrol\n"),
+    "passkeyenrol_publish_other": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n    ports:\n      - \"0.0.0.0:9446:8443\""),
+    "passkeyenrol_publish_extra": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n    ports:\n      - \"0.0.0.0:9445:8443\"\n      - \"0.0.0.0:5002:5002\""),
+    "passkeyenrol_publish_unbound": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n    ports:\n      - \"9445:8443\""),
+    "passkey_published_directly": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n    ports:\n      - \"0.0.0.0:9445:8443\""),
+    "passkey_on_edge": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "      passkey_pg: {}\n", "      passkey_pg: {}\n      passkey_edge: {}\n"),
+    "waf_passkey_not_internal": lambda text: replace_once(text, "  waf_passkey:\n    internal: true\n", "  waf_passkey:\n"),
+    "passkeyenrol_state_shared": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol", "      - state:/var/lib/ostyr-passkey-enrol"),
     "passkeyenrol_forwarding_on": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "net.ipv4.ip_forward=0", "net.ipv4.ip_forward=1"),
     "passkeyenrol_on_default": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "      zitadel_net: {}\n", "      zitadel_net: {}\n      default: {}\n"),
     "passkeyenrol_profile_dropped": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "    profiles: [passkey]\n", ""),
@@ -420,11 +423,11 @@ MUTANTS = {
     ),
     "passkeyenrol_writable_root": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "    read_only: true\n", ""),
     "passkeyenrol_token_bind": lambda text: replace_in_whole_service(
-        text, "\n  passkeyenrol:\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n      - ./secrets/zitadel-passkey/enrol-client.pat:/run/secrets/enrol:ro\n"
+        text, "\n  passkeyenrol:\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n      - ./secrets/zitadel-passkey/enrol-client.pat:/run/secrets/enrol:ro\n"
     ),
     "passkeyenrol_passkey_dir_writable": lambda text: replace_in_whole_service(text, "\n  passkeyenrol:\n", "/run/ostyr-passkey:ro", "/run/ostyr-passkey"),
     "passkeyenrol_key_dir": lambda text: replace_in_whole_service(
-        text, "\n  passkeyenrol:\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n      - ./secrets/zitadel-out:/run/zitadel-out:ro\n"
+        text, "\n  passkeyenrol:\n", "      - passkeystate:/var/lib/ostyr-passkey-enrol", "      - passkeystate:/var/lib/ostyr-passkey-enrol\n      - ./secrets/zitadel-out:/run/zitadel-out:ro\n"
     ),
     "platform_passkey_dir": lambda text: replace_in_whole_service(text, "\n  platform:\n", "      - state:/var/lib/ostyr\n", "      - state:/var/lib/ostyr\n      - ./secrets/zitadel-passkey:/run/zitadel-passkey:ro\n"),
     "zitadelsetup_passkey_dir": lambda text: replace_in_whole_service(

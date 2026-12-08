@@ -812,7 +812,7 @@ make_waf_text_file() {
 waf_routes_text() {
     local host="${host_name,,}" port upstream
     printf 'tls:\n  issuer: file\n  certificate_file: %s/front.crt\n  key_file: %s/front.key\nroutes:\n' "$WAF_ROUTES_DIR" "$WAF_ROUTES_DIR"
-    for upstream in 8443:platform:8443 9443:web:9443; do
+    for upstream in 8443:platform:8443 9443:web:9443 9445:passkeyenrol:8443; do
         port="${upstream%%:*}"
         printf '  - hosts: [%s]\n    listen_port: %s\n    backends: ["%s"]\n' "$host" "$port" "${upstream#*:}"
         printf '    upstream_tls:\n      ca_file: %s/upstream-ca.crt\n      server_name: platform\n' "$WAF_ROUTES_DIR"

@@ -21,3 +21,12 @@ routes:
     health:
       path: /health
       interval_seconds: 10
+  - hosts: [lab.example]
+    listen_port: 9445
+    backends: ["passkeyenrol:8443"]
+    upstream_tls:
+      ca_file: /etc/ostyr-waf/routes/upstream-ca.crt
+      server_name: platform
+    health:
+      path: /health
+      interval_seconds: 10

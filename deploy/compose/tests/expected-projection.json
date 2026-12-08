@@ -12,16 +12,6 @@
       },
       "name": "ostyr_default"
     },
-    "passkey_edge": {
-      "ipam": {
-        "config": [
-          {
-            "subnet": "172.29.68.0/24"
-          }
-        ]
-      },
-      "name": "ostyr_passkey_edge"
-    },
     "passkey_pg": {
       "internal": true,
       "ipam": {
@@ -86,6 +76,17 @@
         ]
       },
       "name": "ostyr_waf_edge"
+    },
+    "waf_passkey": {
+      "internal": true,
+      "ipam": {
+        "config": [
+          {
+            "subnet": "172.29.73.0/24"
+          }
+        ]
+      },
+      "name": "ostyr_waf_passkey"
     },
     "waf_web": {
       "internal": true,
@@ -1117,19 +1118,12 @@
       "entrypoint": null,
       "image": "ostyr-platform:local",
       "networks": {
-        "passkey_edge": {},
         "passkey_pg": {},
+        "waf_passkey": {
+          "ipv4_address": "172.29.73.11"
+        },
         "zitadel_net": {}
       },
-      "ports": [
-        {
-          "host_ip": "0.0.0.0",
-          "mode": "ingress",
-          "protocol": "tcp",
-          "published": "9445",
-          "target": 8443
-        }
-      ],
       "profiles": [
         "passkey"
       ],
@@ -1603,6 +1597,9 @@
           "ipv4_address": "172.29.71.10"
         },
         "waf_edge": {},
+        "waf_passkey": {
+          "ipv4_address": "172.29.73.10"
+        },
         "waf_web": {
           "ipv4_address": "172.29.72.10"
         }
@@ -1621,6 +1618,13 @@
           "protocol": "tcp",
           "published": "9443",
           "target": 9443
+        },
+        {
+          "host_ip": "0.0.0.0",
+          "mode": "ingress",
+          "protocol": "tcp",
+          "published": "9445",
+          "target": 9445
         }
       ],
       "pull_policy": "never",
