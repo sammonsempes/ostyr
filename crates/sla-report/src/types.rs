@@ -55,3 +55,12 @@ pub type StoreFn<'a> = dyn Fn(&NewReport) -> Result<StoreOutcome, StoreError> + 
 /// Renders the CSV answer of a decoded report while the read permit is held.
 pub type CsvRender =
     fn(&crate::api_model::SlaState, &crate::api_model::StoredBody, usize) -> Result<axum::response::Response, core_api::model::ApiError>;
+
+
+/// The spawn of a reload thread, injected so that a refusal can be tested.
+#[cfg(unix)]
+pub type ReloadSpawn = core_config::types::SpawnFn;
+
+
+#[cfg(not(unix))]
+pub type ReloadSpawn = bool;

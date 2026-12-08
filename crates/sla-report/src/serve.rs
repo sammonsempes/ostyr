@@ -1,6 +1,6 @@
 //! The `ostyr-sla-report` service: rounds of `run_due` over the report definitions until a stop signal; logs on stderr.
 
-use crate::error::{StateError, StoreError};
+use crate::error::{ReloadThreadError, StateError, StoreError};
 use crate::figures::period_figure;
 use crate::heartbeat::{adopt_class, classify, pause_beating, prepare_heartbeat, touch_if_healthy, wait_for, Health};
 use crate::model::{Period, ReportDefinition, RunSummary};
@@ -10,7 +10,7 @@ use crate::schedule::id_ok;
 use crate::session::{migrate_store, open_session, session_store, StoreLink};
 use crate::settings::{load_settings, open_reports, open_service_settings_from, Live, ServiceSettings};
 use crate::state::{read_state, write_state};
-use crate::types::{EarlyStream, FiguresError, LiveFn, NowFn, PassFn, StateMap, StoreFn, WaitFn};
+use crate::types::{EarlyStream, FiguresError, LiveFn, NowFn, PassFn, ReloadSpawn, StateMap, StoreFn, WaitFn};
 use core_audit::log::open_file_log;
 use core_config::reload::{current_config, ReloadEngine};
 use core_config::watch::watch_files;
@@ -274,15 +274,62 @@ pub fn early_reload() -> std::io::Result<EarlyReload> {
 }
 
 
+/// The spawn of each of the two reload threads, injected so that a refusal can be tested.
+pub struct ReloadSpawns {
+    pub settings: ReloadSpawn,
+    pub reports: ReloadSpawn,
+}
+
+
 #[cfg(unix)]
-pub fn keep_signals<Config: Send + Sync + 'static>(early: EarlyStream, engine: &Arc<ReloadEngine<Config>>) -> impl Sized {
-    core_config::signal::reload_on_stream(early.reload, Arc::clone(engine))
+pub const PRODUCTION_SPAWNS: ReloadSpawns = ReloadSpawns {
+    settings: core_config::signal::spawn_named,
+    reports: core_config::signal::spawn_named,
+};
+
+
+#[cfg(not(unix))]
+pub const PRODUCTION_SPAWNS: ReloadSpawns = ReloadSpawns {
+    settings: false,
+    reports: false,
+};
+
+
+/// The fixed name of the reload thread, for the one log line of a refusal.
+#[cfg(unix)]
+pub const RELOAD_THREAD: &str = core_config::signal::RELOAD_THREAD_NAME;
+
+
+#[cfg(not(unix))]
+pub const RELOAD_THREAD: &str = "core-config-reload";
+
+
+pub const SETTINGS_STREAM: &str = "settings";
+
+
+pub const REPORTS_STREAM: &str = "reports";
+
+
+#[cfg(unix)]
+pub fn keep_signals<Config: Send + Sync + 'static>(
+    early: EarlyStream,
+    engine: &Arc<ReloadEngine<Config>>,
+    spawn: ReloadSpawn,
+) -> std::io::Result<impl Sized> {
+    core_config::signal::start_reload_thread(early.reload, Arc::clone(engine), spawn)
 }
 
 
 #[cfg(not(unix))]
-pub fn keep_signals<Config>(_early: EarlyStream, _engine: &Arc<ReloadEngine<Config>>) -> NoSignals {
-    NoSignals
+pub fn keep_signals<Config>(_early: EarlyStream, _engine: &Arc<ReloadEngine<Config>>, _spawn: ReloadSpawn) -> std::io::Result<NoSignals> {
+    Ok(NoSignals)
+}
+
+
+/// Names a refused reload thread: one `error` line with the fixed thread name and the stream word, never the OS text.
+pub fn refused_reload(stream: &'static str, refused: std::io::Error) -> ReloadThreadError {
+    error!(thread = RELOAD_THREAD, stream, "reload thread refused, start stopped");
+    ReloadThreadError { stream, source: refused }
 }
 
 
@@ -304,6 +351,19 @@ pub fn serving(
     now: &NowFn<'_>,
     wait: &WaitFn<'_>,
 ) -> Result<(ServeEnd, bool), Box<dyn Error>> {
+    serving_spawning(settings_file, max_rounds, early, &PRODUCTION_SPAWNS, now, wait)
+}
+
+
+/// `serving` with the two reload thread spawns injected: a refusal is the named `ReloadThreadError`, the first thread is stopped first.
+pub fn serving_spawning(
+    settings_file: &Path,
+    max_rounds: u64,
+    early: EarlyReload,
+    spawns: &ReloadSpawns,
+    now: &NowFn<'_>,
+    wait: &WaitFn<'_>,
+) -> Result<(ServeEnd, bool), Box<dyn Error>> {
     let start_settings: ServiceSettings = load_settings(settings_file)?;
     let scope = tenant_scope(&start_settings.tenant)?;
     let log = Arc::new(open_file_log(&start_settings.audit_file)?);
@@ -312,8 +372,9 @@ pub fn serving(
     let reports_engine = Arc::new(open_reports(&first.reports_file, boxed_reload_audit(&log))?);
     let _settings_watch = watch_files(Arc::clone(&settings_engine), &[settings_file.to_path_buf()], DEBOUNCE)?;
     let _reports_watch = watch_files(Arc::clone(&reports_engine), std::slice::from_ref(&first.reports_file), DEBOUNCE)?;
-    let _settings_signals = keep_signals(early.settings, &settings_engine);
-    let _reports_signals = keep_signals(early.reports, &reports_engine);
+    let _settings_signals =
+        keep_signals(early.settings, &settings_engine, spawns.settings).map_err(|refused| refused_reload(SETTINGS_STREAM, refused))?;
+    let _reports_signals = keep_signals(early.reports, &reports_engine, spawns.reports).map_err(|refused| refused_reload(REPORTS_STREAM, refused))?;
     let link = StoreLink {
         runtime: tokio::runtime::Builder::new_current_thread().enable_all().build()?,
         settings: load_pg_settings(&first.pg_settings)?,

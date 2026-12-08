@@ -7,6 +7,8 @@ mod figures;
 #[cfg(unix)]
 mod heartbeat;
 mod log_category;
+#[cfg(unix)]
+mod reload_spawn;
 mod report;
 mod run;
 mod run_store;

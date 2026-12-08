@@ -140,3 +140,12 @@ impl From<Rfc3339Error> for ScheduleError {
         }
     }
 }
+
+
+#[derive(Debug, Error)]
+#[error("the {stream} reload thread was refused")]
+pub struct ReloadThreadError {
+    pub stream: &'static str,
+    #[source]
+    pub source: std::io::Error,
+}
