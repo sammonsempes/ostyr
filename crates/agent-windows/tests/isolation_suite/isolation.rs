@@ -9,16 +9,18 @@ use agent_channel::spool_dirs::accept_any_entries;
 use agent_windows::dispatch::{run_admin_worker, run_settled, AdminEnv, AdminKind, AdminOrder, COMMAND_DECLARED_KEYS, MAX_ORDER_POLLS};
 use agent_windows::isolation::{
     apply, channel_listed, counts_text, engine_missing_isolate, engine_missing_listing, engine_missing_range, filters_word, head_text, isolate_order,
-    isolation_head, prepare, range_word, read_listing, read_word, reason_of, settle_applied, state_check, state_word, Applied, IsolationEnv,
-    FILTERS_ABSENT, FILTERS_APPLIED, FILTERS_UNKNOWN, ISOLATE_FN, ISOLATION_READ_SECONDS, LISTING_FN, MAX_RANGE_WORKERS, MAX_STATUS_READS, RANGE_FN,
-    READ_BUSY, READ_FAILED, READ_PLAN_REFUSED, READ_TIMEOUT, READ_WFP_UNAVAILABLE, REASON_ENDPOINT_NOT_LISTED, REASON_FAILED, REASON_MISMATCH,
-    REASON_PLAN_REFUSED, REASON_RANGE_UNAVAILABLE, REASON_STATE_ABSENT, REASON_STATE_REFUSED, REASON_WFP_UNAVAILABLE, STATE_ABSENT, STATE_ACTIVE,
-    STATE_ACTIVE_OVERRIDABLE, STATE_MISMATCH, STATE_UNKNOWN,
+    isolation_head, isolation_read, prepare, range_word, read_listing, read_word, reason_of, settle_applied, state_check, state_word, Applied,
+    IsolationEnv, FILTERS_ABSENT, FILTERS_APPLIED, FILTERS_UNKNOWN, ISOLATE_FN, ISOLATION_READ_SECONDS, LISTING_FN, MAX_RANGE_WORKERS,
+    MAX_STATUS_READS, RANGE_FN, READ_BUSY, READ_FAILED, READ_PLAN_REFUSED, READ_TIMEOUT, READ_WFP_UNAVAILABLE, REASON_ENDPOINT_NOT_LISTED,
+    REASON_FAILED, REASON_MISMATCH, REASON_PLAN_REFUSED, REASON_RANGE_UNAVAILABLE, REASON_STATE_ABSENT, REASON_STATE_REFUSED, REASON_WFP_UNAVAILABLE,
+    REASON_WORKER_LOST, REASON_WORKER_UNAVAILABLE, STATE_ABSENT, STATE_ACTIVE, STATE_ACTIVE_OVERRIDABLE, STATE_MISMATCH, STATE_UNKNOWN,
 };
 use agent_windows::serve::{admin_env, start_site, Started};
 use core_audit::log::genesis_log;
 use core_config::reload::{ReloadContext, RELOAD_DECLARED_KEYS};
-use isolation::{agent_with, applied, isolated, isolation_env, listed_isolated, machine_ranges, ranged, LISTED_SERVER, WORKER_CAP};
+use isolation::{
+    agent_with, applied, dropping_spawn, isolated, isolation_env, listed_isolated, machine_ranges, ranged, refusing_spawn, LISTED_SERVER, WORKER_CAP,
+};
 use std::fs::{self, OpenOptions};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
@@ -459,7 +461,49 @@ async fn the_order_applies_on_the_blocking_pool_and_reports_what_the_read_back_f
         isolate: panicking,
         ..with_state(root.path())?
     };
-    assert_eq!(isolate_order(&crashed).await, (Err(REASON_FAILED), Some(FILTERS_UNKNOWN)));
+    assert_eq!(isolate_order(&crashed).await, (Err(REASON_WORKER_LOST), Some(FILTERS_UNKNOWN)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_thread_that_cannot_start_or_is_lost_is_a_fixed_reason_and_a_refused_start_touches_no_filter() -> TestResult {
+    let root = tempdir()?;
+    let refused = IsolationEnv {
+        spawn: refusing_spawn,
+        ..with_state(root.path())?
+    };
+    assert_eq!(isolate_order(&refused).await, (Err(REASON_WORKER_UNAVAILABLE), None));
+    let lost = IsolationEnv {
+        spawn: dropping_spawn,
+        ..with_state(root.path())?
+    };
+    assert_eq!(isolate_order(&lost).await, (Err(REASON_WORKER_LOST), Some(FILTERS_UNKNOWN)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_read_whose_thread_cannot_start_or_is_lost_fails_and_gives_its_claim_back() -> TestResult {
+    let root = tempdir()?;
+    let one_slot = range_workers(1);
+    let refused = IsolationEnv {
+        spawn: refusing_spawn,
+        reads: one_slot.clone(),
+        ..with_state(root.path())?
+    };
+    assert_eq!(isolation_read(&refused).await.map(|listed| listed.range), Err(READ_FAILED));
+    let lost = IsolationEnv {
+        spawn: dropping_spawn,
+        reads: one_slot.clone(),
+        ..with_state(root.path())?
+    };
+    assert_eq!(isolation_read(&lost).await.map(|listed| listed.range), Err(READ_FAILED));
+    let next = IsolationEnv {
+        reads: one_slot,
+        ..with_state(root.path())?
+    };
+    assert_eq!(isolation_read(&next).await.map(|listed| listed.range), Ok(RangeCheck::Checked));
     Ok(())
 }
 

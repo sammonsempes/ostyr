@@ -19,12 +19,13 @@ use crate::types::{InterruptWait, IsolateWithFn, ListingFn, OpenAuditFn, OpenLoc
 use crate::winget_find::locate_winget;
 use crate::winget_round::current_run_id;
 use agent_channel::agent_app::AgentFile;
-use agent_channel::error::AppError;
+use agent_channel::blocking::{spawn_named, start_on_thread};
+use agent_channel::error::{AppError, BlockingError};
 use agent_channel::model::{Executors, DEFAULT_MAX_MESSAGE_BYTES};
 use agent_channel::relay::endpoint_addresses;
 use agent_channel::spool::{append_locked, pause_between_lock_attempts, suffixed, ASIDE_SUFFIX, SENDING_SUFFIX, TEMPORARY_SUFFIX};
 use agent_channel::spool_dirs::{open_parent, open_spool_dirs_judged, platform_acl_judge, platform_entries_judge, SpoolDirs};
-use agent_channel::types::EntriesJudge;
+use agent_channel::types::{EntriesJudge, SpawnFn};
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_config::error::ConfigError;
@@ -34,6 +35,7 @@ use core_export::ecs::to_json;
 use ecs_normalise::types::SeenIds;
 use std::error::Error;
 use std::fs::File;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,7 +46,6 @@ use sys_windows::range_workers::range_workers;
 use sys_windows::types::{DirAclError, ServiceError};
 use thiserror::Error;
 use tokio::sync::{Mutex, Notify};
-use tokio::task::{JoinError, JoinHandle};
 use tracing::{info, warn};
 
 
@@ -172,8 +173,12 @@ pub enum ServeError {
     Runtime(#[source] std::io::Error),
     #[error("cannot wait for the stop signal")]
     Interrupt(#[source] std::io::Error),
-    #[error("the round worker failed")]
-    Worker(#[source] JoinError),
+    #[error("the blocking site {site} did not run")]
+    Blocking {
+        site: &'static str,
+        #[source]
+        source: BlockingError,
+    },
 }
 
 
@@ -594,10 +599,24 @@ pub fn begin_stop(stopping: &AtomicBool, round_sender: std::sync::mpsc::Sender<(
 }
 
 
+/// The name of the site that runs the rounds, in `ServeError::Blocking`.
+pub const ROUNDS_SITE: &str = "serve_rounds";
+
+
+/// The thread name of the rounds.
+pub const ROUNDS_THREAD: &str = "serve-rounds";
+
+
+/// The rounds thread that could not start or was lost, as a named error.
+pub fn rounds_failed(source: BlockingError) -> ServeError {
+    ServeError::Blocking { site: ROUNDS_SITE, source }
+}
+
+
 /// The result of the body once the race is over and the session is gone: the rounds worker is joined here, never left running.
 pub async fn conclude(
     ended: Ended,
-    worker: JoinHandle<Stop>,
+    worker: impl Future<Output = Result<Stop, BlockingError>> + Unpin,
     stopping: &AtomicBool,
     round_sender: std::sync::mpsc::Sender<()>,
     hooks: &Hooks<'_>,
@@ -606,13 +625,13 @@ pub async fn conclude(
         Ended::Interrupted(waited) => {
             begin_stop(stopping, round_sender, hooks);
             waited.map_err(ServeError::Interrupt)?;
-            worker.await.map_err(ServeError::Worker)?
+            worker.await.map_err(rounds_failed)?
         }
-        Ended::Rounds(done) => done.map_err(ServeError::Worker)?,
+        Ended::Rounds(done) => done.map_err(rounds_failed)?,
         Ended::SessionEnded(cycles) => {
             warn!(cycles, "the channel session reached its cycle cap");
             drop(round_sender);
-            worker.await.map_err(ServeError::Worker)?;
+            worker.await.map_err(rounds_failed)?;
             Stop::RoundCap
         }
     };
@@ -653,6 +672,7 @@ pub fn admin_env(started: &Started, state_dir: &Path, judge: EntriesJudge, resta
             workers: range_workers(MAX_RANGE_WORKERS),
             reads: range_workers(MAX_STATUS_READS),
             read_timeout: Duration::from_secs(ISOLATION_READ_SECONDS),
+            spawn: spawn_named,
         },
         restart,
         last_isolate: Mutex::new(None),
@@ -668,7 +688,15 @@ pub async fn start_with(
     parts: (RunFn, Pace, EntriesJudge),
     wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig),
 ) -> Result<(), ServeError> {
-    start_with_isolation(state_dir, spool, max_rounds, parts, wiring, (ISOLATE_FN, LISTING_FN, RANGE_FN)).await
+    start_with_isolation(
+        state_dir,
+        spool,
+        max_rounds,
+        parts,
+        wiring,
+        (ISOLATE_FN, LISTING_FN, RANGE_FN, spawn_named),
+    )
+    .await
 }
 
 
@@ -679,7 +707,7 @@ pub async fn start_with_isolation(
     max_rounds: u64,
     parts: (RunFn, Pace, EntriesJudge),
     wiring: (InterruptWait, &Hooks<'_>, Option<SharedGauge>, SessionConfig),
-    calls: (IsolateWithFn, ListingFn, RangeReadFn),
+    calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn),
 ) -> Result<(), ServeError> {
     let (run_fn, pace, judge) = parts;
     let (interrupt, hooks, lost, session) = wiring;
@@ -689,6 +717,7 @@ pub async fn start_with_isolation(
     env.isolation.isolate = calls.0;
     env.isolation.listing = calls.1;
     env.isolation.range = calls.2;
+    env.isolation.spawn = calls.3;
     state_at_start(&env.isolation, &started.audit).await;
     (hooks.running)()?;
     let stopping = Arc::new(AtomicBool::new(false));
@@ -696,7 +725,7 @@ pub async fn start_with_isolation(
     let (stop_sender, stop_receiver) = std::sync::mpsc::channel::<()>();
     let (state_owned, spool_owned) = (state_dir.to_path_buf(), spool.to_path_buf());
     let worker_started = Arc::clone(&started);
-    let mut worker = tokio::task::spawn_blocking(move || {
+    let mut worker = start_on_thread(calls.3, ROUNDS_THREAD, move || {
         serve_rounds(
             &worker_started,
             (&state_owned, &spool_owned),
@@ -704,7 +733,8 @@ pub async fn start_with_isolation(
             (&stop_receiver, &worker_flag),
             lost.as_ref(),
         )
-    });
+    })
+    .map_err(rounds_failed)?;
     let (queue, orders) = admin_queue();
     let admin = run_admin_worker(orders, &env, &stopping, MAX_ORDER_POLLS);
     let sessions = async {

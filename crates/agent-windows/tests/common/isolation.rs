@@ -1,4 +1,5 @@
 use agent_channel::agent_app::AgentFile;
+use agent_channel::blocking::spawn_named;
 use agent_channel::relay::endpoint_addresses;
 use agent_channel::spool_dirs::accept_any_entries;
 use agent_windows::isolation::IsolationEnv;
@@ -112,5 +113,28 @@ pub fn isolation_env(state: &Path) -> Result<IsolationEnv, Box<dyn std::error::E
         workers: range_workers(WORKER_CAP),
         reads: range_workers(WORKER_CAP),
         read_timeout: Duration::from_secs(READ_SECONDS),
+        spawn: spawn_named,
     })
+}
+
+
+pub const ZERO_BYTE: u8 = 0;
+
+
+/// A thread start the operating system refuses: the job is dropped unrun.
+pub fn refusing_spawn(_name: &'static str, _job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+}
+
+
+/// A thread that starts and never runs its job: the box is dropped, so the result is lost.
+pub fn dropping_spawn(_name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
+    drop(job);
+    Ok(())
+}
+
+
+/// A start no code path may reach: it unwinds, so the test that reaches it fails.
+pub fn forbidden_spawn(_name: &'static str, _job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
+    std::panic::resume_unwind(Box::new(ZERO_BYTE))
 }

@@ -7,6 +7,7 @@ use crate::session_support;
 use crate::types;
 use agent::install_agent_file;
 use agent_channel::agent_app::AgentFile;
+use agent_channel::blocking::spawn_named;
 use agent_channel::error::AppError;
 use agent_channel::model::Executors;
 use agent_channel::spool_dirs::{accept_any_entries, SpoolDirs};
@@ -553,7 +554,7 @@ fn the_start_audits_the_found_state_before_it_reports_running() -> TestResult {
                 MANY_ROUNDS,
                 (empty_output, parked, accept_any_entries),
                 (Box::pin(std::future::pending()), &hooks, None, config),
-                (applied_fake, listed_isolated, ranged),
+                (applied_fake, listed_isolated, ranged, spawn_named),
             ),
         )
         .await

@@ -3,23 +3,25 @@
 
 use crate::isolation_common as isolation;
 use crate::types;
+use agent_channel::blocking::spawn_named;
 use agent_channel::model::ExecuteRefusal;
-use agent_channel::types::ExecuteFn;
+use agent_channel::types::{ExecuteFn, SpawnFn};
 use agent_windows::dispatch::{
-    admin_execute_fn, admin_queue, collect_status, command_entry, judged_status, run_admin_worker, run_order, settle_order, AdminEnv, AdminKind,
-    AdminOrder, ADMIN_QUEUE, AGENT_WINDOWS_VERSION, COMMAND_MODULE, MAX_ORDER_POLLS, PING_STATUS, REASON_SETTINGS_INVALID, REASON_SETTINGS_REFUSED,
-    REASON_SETTINGS_UNREADABLE, STATUS_FN,
+    admin_execute_fn, admin_queue, collect_status, command_entry, judged_status, last_isolate_text, run_admin_worker, run_order, settle_order,
+    AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE, AGENT_WINDOWS_VERSION, COMMAND_MODULE, MAX_ORDER_POLLS, PING_STATUS, REASON_SETTINGS_INVALID,
+    REASON_SETTINGS_REFUSED, REASON_SETTINGS_UNREADABLE, STATUS_FN,
 };
 use agent_windows::install::hex_text;
 use core_audit::log::genesis_log;
 use core_audit::model::Outcome;
 use core_config::reload::ReloadContext;
-use isolation::isolation_env;
+use isolation::{dropping_spawn, forbidden_spawn, isolation_env, refusing_spawn};
 use serde_json::json;
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Duration;
 use sys_windows::service_plan::executable_digest;
 use sys_windows::types::DirAclError;
 use tempfile::tempdir;
@@ -440,5 +442,146 @@ async fn the_worker_stops_at_its_poll_cap_and_a_failed_order_is_audited_failed()
     let text = fs::read_to_string(&made.log_path)?;
     assert_eq!(text.lines().count(), 1, "{text}");
     assert!(text.contains("settings_refused") && text.contains("sequence 7"), "{text}");
+    Ok(())
+}
+
+
+const RECORDS_OF_AN_ISOLATE: usize = 2;
+
+
+const ISOLATE_ORDER: AdminOrder = AdminOrder {
+    kind: AdminKind::Isolate,
+    sequence: FIRST_SEQUENCE,
+};
+
+
+fn isolated_site(spawn: SpawnFn) -> Result<Logged, Box<dyn std::error::Error>> {
+    let mut made = logged(Some(GOOD))?;
+    fs::write(made.env.state_dir.join("command.state"), "")?;
+    made.env.isolation.spawn = spawn;
+    Ok(made)
+}
+
+
+async fn redial_was_asked(env: &AdminEnv) -> bool {
+    tokio::time::timeout(Duration::ZERO, env.restart.notified()).await.is_ok()
+}
+
+
+#[tokio::test]
+async fn an_isolate_order_writes_its_started_record_before_the_filters_and_its_outcome_after() -> TestResult {
+    let made = isolated_site(spawn_named)?;
+    settle_order(&made.env, ISOLATE_ORDER).await;
+    let text = fs::read_to_string(&made.log_path)?;
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), RECORDS_OF_AN_ISOLATE, "{text}");
+    let started = lines.first().ok_or("no started line")?;
+    let outcome = lines.get(1).ok_or("no outcome line")?;
+    assert!(
+        started.contains("command.isolate.started") && started.contains("sequence 7") && started.contains("command-isolate-7"),
+        "{started}"
+    );
+    assert!(started.contains("started") && !started.contains("filters"), "{started}");
+    assert!(
+        outcome.contains("\"command.isolate\"") && outcome.contains("command-isolate-7") && outcome.contains("filters_applied"),
+        "{outcome}"
+    );
+    assert!(redial_was_asked(&made.env).await);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refused_isolate_order_writes_no_started_record() -> TestResult {
+    let made = isolated_site(forbidden_spawn)?;
+    fs::remove_file(made.env.state_dir.join("command.state"))?;
+    settle_order(&made.env, ISOLATE_ORDER).await;
+    let text = fs::read_to_string(&made.log_path)?;
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(
+        text.contains("verifier_state_absent") && !text.contains("started") && !text.contains("filters"),
+        "{text}"
+    );
+    assert_eq!(
+        last_isolate_text(&*made.env.last_isolate.lock().await),
+        "last_isolate=failed:verifier_state_absent last_isolate_sequence=7"
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_isolate_order_whose_started_record_cannot_be_written_runs_nothing_and_says_so() -> TestResult {
+    let mut made = isolated_site(forbidden_spawn)?;
+    made.env.audit = Arc::new(genesis_log(File::open("/dev/null")?));
+    settle_order(&made.env, ISOLATE_ORDER).await;
+    assert_eq!(fs::read_to_string(&made.log_path)?, "");
+    assert_eq!(
+        last_isolate_text(&*made.env.last_isolate.lock().await),
+        "last_isolate=failed:audit_unavailable last_isolate_sequence=7"
+    );
+    assert!(!redial_was_asked(&made.env).await);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_apply_thread_that_cannot_start_is_audited_failed_with_no_filters_word() -> TestResult {
+    let made = isolated_site(refusing_spawn)?;
+    settle_order(&made.env, ISOLATE_ORDER).await;
+    let text = fs::read_to_string(&made.log_path)?;
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), RECORDS_OF_AN_ISOLATE, "{text}");
+    assert!(lines.first().ok_or("no started line")?.contains("command.isolate.started"), "{text}");
+    let outcome = lines.get(1).ok_or("no outcome line")?;
+    assert!(
+        outcome.contains("worker_unavailable") && outcome.contains("failed") && !outcome.contains("filters"),
+        "{outcome}"
+    );
+    assert!(!redial_was_asked(&made.env).await);
+    assert_eq!(
+        last_isolate_text(&*made.env.last_isolate.lock().await),
+        "last_isolate=failed:worker_unavailable last_isolate_sequence=7"
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_apply_thread_that_is_lost_is_audited_failed_with_unknown_filters() -> TestResult {
+    let made = isolated_site(dropping_spawn)?;
+    settle_order(&made.env, ISOLATE_ORDER).await;
+    let text = fs::read_to_string(&made.log_path)?;
+    let outcome = text.lines().nth(1).ok_or("no outcome line")?;
+    assert!(
+        outcome.contains("worker_lost") && outcome.contains("failed") && outcome.contains("filters_unknown"),
+        "{outcome}"
+    );
+    assert!(!redial_was_asked(&made.env).await);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_status_read_thread_that_cannot_start_or_is_lost_is_settings_unreadable() -> TestResult {
+    let mut made = logged(Some(GOOD))?;
+    made.env.isolation.spawn = refusing_spawn;
+    let status = AdminOrder {
+        kind: AdminKind::CollectStatus,
+        sequence: FIRST_SEQUENCE,
+    };
+    assert_eq!(run_order(&made.env, status).await, Err(REASON_SETTINGS_UNREADABLE));
+    made.env.isolation.spawn = dropping_spawn;
+    assert_eq!(run_order(&made.env, status).await, Err(REASON_SETTINGS_UNREADABLE));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_bare_isolate_run_has_no_records_of_its_own() -> TestResult {
+    let made = isolated_site(spawn_named)?;
+    let status = run_order(&made.env, ISOLATE_ORDER).await?;
+    assert!(status.starts_with("isolated isolation=active"), "{status}");
+    assert_eq!(fs::read_to_string(&made.log_path)?, "");
     Ok(())
 }
