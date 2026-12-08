@@ -21,7 +21,7 @@ pub const MIGRATIONS: [Migration; 1] = [Migration {
 
 
 pub const INSERT_SQL: &str = "INSERT INTO phishing_reports (tenant, id, received_micros, reporter_key, record) \
-VALUES ($1::text, $2, $3::bigint, $4, $5::jsonb) ON CONFLICT (tenant, id) DO NOTHING RETURNING id";
+VALUES ($1::text, $2, $3::text::bigint, $4, $5::text::jsonb) ON CONFLICT (tenant, id) DO NOTHING RETURNING id";
 
 
 pub const MAX_RECORD_BYTES: usize = 4 * 1024 * 1024;

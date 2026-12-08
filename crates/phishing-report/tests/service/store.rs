@@ -11,8 +11,8 @@ use phishing_report::limits::{MAX_ATTACHMENTS, MAX_NAME_CHARS, MAX_URLS, MAX_URL
 use phishing_report::model::{AttachmentInfo, LevelInfo, Triage, UrlHit};
 use phishing_report::report_error::ReportError;
 use phishing_report::store::{
-    insert_report, refusal_of, report_id, reporter_key, NewReport, Stored, MAX_RECORD_BYTES, MAX_REPORTS_PER_REPORTER, MAX_REPORTS_PER_TENANT,
-    MIGRATIONS,
+    insert_report, refusal_of, report_id, reporter_key, NewReport, Stored, INSERT_SQL, MAX_RECORD_BYTES, MAX_REPORTS_PER_REPORTER,
+    MAX_REPORTS_PER_TENANT, MIGRATIONS,
 };
 use std::future::ready;
 
@@ -287,5 +287,15 @@ async fn the_largest_record_at_the_crate_limits_is_stored_and_a_nul_is_refused_a
     let refused = store_one(&db, &scope, &new_report("nul", serde_json::to_string(&hostile)?)).await;
     assert!(matches!(refused, Err(ReportError::Unstorable)));
     assert_eq!(store_one(&db, &scope, &new_report("next", "{}".to_owned())).await?, Stored::Created);
+    Ok(())
+}
+
+
+#[test]
+fn the_insert_statement_casts_every_text_parameter_through_text() -> TestResult {
+    assert!(INSERT_SQL.contains("$3::text::bigint"));
+    assert!(INSERT_SQL.contains("$5::text::jsonb"));
+    assert!(!INSERT_SQL.contains("$3::bigint"));
+    assert!(!INSERT_SQL.contains("$5::jsonb"));
     Ok(())
 }

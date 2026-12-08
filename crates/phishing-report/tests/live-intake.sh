@@ -32,14 +32,19 @@ EOT
 export PGPASSWORD="$POSTGRES_PASSWORD" PGSSLMODE=verify-full PGSSLROOTCERT=$DATASTORE_CA
 P() { psql -X -q -tA -v ON_ERROR_STOP=1 -h "$DATASTORE_DOMAIN" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$POSTGRES_DATABASE" "$@"; }
 PE() { psql -X -q -tA -v ON_ERROR_STOP=0 -h "$DATASTORE_DOMAIN" -p "$POSTGRES_PORT" -U "$POSTGRES_USER" -d "$POSTGRES_DATABASE" "$@" 2>&1; }
-P -c "DROP TABLE IF EXISTS phishing_reports CASCADE; DROP FUNCTION IF EXISTS phishing_cap_enforce(); DELETE FROM schema_migrations WHERE namespace = 'phishing'" >/dev/null
+P -c "DROP TABLE IF EXISTS phishing_reports CASCADE; DROP FUNCTION IF EXISTS phishing_cap_enforce()" >/dev/null
+P -c "DELETE FROM schema_migrations WHERE namespace = 'phishing'" >/dev/null 2>&1 || true
 TOKEN=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
 BADTOKEN=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
 DIGEST=$(printf '%s' "$TOKEN" | sha256sum | cut -d' ' -f1)
+OTHERTOKEN=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')
+OTHERDIGEST=$(printf '%s' "$OTHERTOKEN" | sha256sum | cut -d' ' -f1)
 cat >"$WORK/senders.yaml" <<EOT
 senders:
   - name: mailbox
     token_sha256: $DIGEST
+  - name: stranger
+    token_sha256: $OTHERDIGEST
 EOT
 cat >"$WORK/phishing.yaml" <<EOT
 collectors:
@@ -95,7 +100,7 @@ absent no-body-in-record "see http://evil.test/1" "$RECORD"
 absent no-raw-subject-header "Subject: report" "$RECORD"
 check retry-200 200 "$(post 7481 "$WORK/mail-1.eml")"
 check still-one-row 1 "$(P -c "SELECT count(*) FROM phishing_reports")"
-check non-collector-403 403 "$(post 7481 "$WORK/mail-1.eml" "$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')")"
+check non-collector-403 403 "$(post 7481 "$WORK/mail-1.eml" "$OTHERTOKEN")"
 echo "--- 25 MiB body"
 head -c 26214400 /dev/zero | tr '\0' 'a' >"$WORK/big.eml"
 check body-25mib "$(post 7481 "$WORK/big.eml")" "$(post 7481 "$WORK/big.eml")"
@@ -160,14 +165,20 @@ check retry-at-cap-200 200 "$(post 7481 "$WORK/mail-14.eml")"
 check rows-at-cap 8 "$(P -c "SELECT count(*) FROM phishing_reports WHERE tenant = 'acme'")"
 serve globex 7482
 check second-tenant-201 201 "$(post 7482 "$WORK/mail-20.eml")"
-check same-bytes-other-id 2 "$(P -c "SELECT count(DISTINCT id) FROM phishing_reports WHERE record::text LIKE '%fwd 20%'")"
+post 7481 "$WORK/mail-14.eml" >/dev/null
+IDA=$(sed 's/.*"id":"\([0-9a-f]*\)".*/\1/' "$WORK/reply")
+check same-bytes-globex-201 201 "$(post 7482 "$WORK/mail-14.eml")"
+IDB=$(sed 's/.*"id":"\([0-9a-f]*\)".*/\1/' "$WORK/reply")
+check same-bytes-other-id different "$([[ -n "$IDA" && -n "$IDB" && "$IDA" != "$IDB" ]] && echo different || echo "$IDA $IDB")"
+check both-tenants-rows 2 "$(P -c "SELECT count(*) FROM phishing_reports WHERE id IN ('$IDA', '$IDB')")"
 echo "--- race: 12 concurrent inserts for a tenant at cap minus one"
 P -c "DELETE FROM phishing_reports WHERE tenant = 'racer'" >/dev/null
 for number in $(seq 1 7); do P -c "INSERT INTO phishing_reports VALUES ('racer', '$(printf '%064d' "$number")', 1, 'k$number', '{}')" >/dev/null; done
 for number in $(seq 1 12); do
     (PE -c "INSERT INTO phishing_reports VALUES ('racer', '$(printf '%063dr' "$number" | tr r 1)', 1, 'q$number', '{}')" >/dev/null) &
+    RACERS="${RACERS:-} $!"
 done
-wait
+wait $RACERS
 check race-exactly-cap 8 "$(P -c "SELECT count(*) FROM phishing_reports WHERE tenant = 'racer'")"
 echo "--- SQLSTATE of the refusals and of jsonb"
 contains sqlstate-tenant-full PH001 "$(PE -c "\\set VERBOSITY verbose" -c "INSERT INTO phishing_reports VALUES ('racer', '$(printf '%064d' 99)', 1, 'z', '{}')")"
@@ -180,5 +191,7 @@ echo "--- logs and audit hold no message text"
 absent no-body-in-log "evil.test/1" "$(cat "$WORK"/api-*.log)"
 absent no-token-in-log "$TOKEN" "$(cat "$WORK"/api-*.log "$WORK"/audit-*.log)"
 absent no-digest-in-log "$DIGEST" "$(cat "$WORK"/api-*.log "$WORK"/audit-*.log)"
+echo "--- service logs"
+tail -n 20 "$WORK"/api-*.log | cut -c1-300
 echo "failures=$failures"
 exit "$failures"
