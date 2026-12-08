@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cloud_posture::error::StoreError;
 use cloud_posture::model::{Admitted, Finding, Findings, Severity, Skipped, Status};
 use cloud_posture::prowler::identity_of;
@@ -22,7 +19,6 @@ use regex::Regex;
 use serde_json::Value;
 use std::future::ready;
 use std::sync::Mutex;
-use types::TestResult;
 
 
 #[derive(Clone)]

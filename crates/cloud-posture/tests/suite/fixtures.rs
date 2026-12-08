@@ -1,13 +1,9 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cloud_posture::limits::Limits;
 use cloud_posture::model::{Severity, Skipped, Status};
 use cloud_posture::prowler::parse_prowler_ocsf;
 use std::collections::BTreeMap;
 use std::fs::File;
-use types::TestResult;
 
 
 const FIXTURE: &str = "tests/fixtures/prowler-k3s-ocsf.json";

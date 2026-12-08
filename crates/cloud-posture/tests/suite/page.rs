@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cloud_posture::error::StoreError;
 use cloud_posture::model::{Finding, PageCursor, RunHeader, Severity, Status};
 use cloud_posture::page::{
@@ -20,7 +17,6 @@ use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
 use std::future::ready;
 use std::sync::Mutex;
-use types::TestResult;
 
 
 #[derive(Clone)]

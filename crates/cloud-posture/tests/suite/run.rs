@@ -1,10 +1,5 @@
-#![cfg(unix)]
-#[path = "common/fake.rs"]
-mod fake;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::fake::{install_script, scratch};
+use crate::types::TestResult;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use cloud_posture::access::CheckLimits;
@@ -17,14 +12,12 @@ use cloud_posture::run::{
     cluster_scan_with, fault_of_errno, kubeconfig_fault, log_removal, open_output, remove_directory, scan_error_of, STDOUT_CAP_BYTES,
 };
 use core_config::secret_file::SecretFileError;
-use fake::{install_script, scratch};
 use net_topology::model::RunFailure;
 use std::error::Error;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-use types::TestResult;
 
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/prowler-k3s-ocsf.json");
@@ -33,7 +26,7 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/prowl
 const TENANT: &str = "lab";
 
 
-const CA_PEM: &str = include_str!("fixtures/posture-ca.pem");
+const CA_PEM: &str = include_str!("../fixtures/posture-ca.pem");
 
 
 const PATIENT: Duration = Duration::from_secs(120);

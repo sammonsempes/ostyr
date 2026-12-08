@@ -1,11 +1,7 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cloud_posture::text::{
     cut_text, escaped, escaped_whole, finding_uid, shown, valid_provider, valid_reference, valid_spaced_reference, MAX_FINDING_UID_BYTES,
 };
-use types::TestResult;
 
 
 const CAP: usize = 16;
