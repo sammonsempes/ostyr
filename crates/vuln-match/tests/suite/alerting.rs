@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types;
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use alerts::model::Severity;

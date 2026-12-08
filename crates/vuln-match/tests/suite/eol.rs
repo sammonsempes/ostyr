@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types;
 use std::io::Write;
 use time::macros::date;
 use time::Date;

@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types;
 use std::collections::BTreeSet;
 use types::TestResult;
 use vuln_match::model::{Criticality, Finding, ScoredFinding};

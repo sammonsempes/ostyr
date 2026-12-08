@@ -1,14 +1,7 @@
 #![cfg(unix)]
-
-
-#[path = "common/pg.rs"]
-mod pg;
-#[path = "common/site.rs"]
-mod site;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::pg;
+use crate::site;
+use crate::types;
 use core_config::heartbeat::{HeartbeatError, HEARTBEAT_PERIOD_SECONDS, UNREACHED_RETRY_SECONDS};
 use core_pg::settings::load_settings as load_pg_settings;
 use pg::{fake_with, scanning};

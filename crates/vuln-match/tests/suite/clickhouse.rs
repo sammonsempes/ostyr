@@ -1,12 +1,6 @@
 #![cfg(unix)]
-
-
-#[path = "common/closed.rs"]
-mod closed;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::closed;
+use crate::types;
 use closed::closed_socket;
 use core_clickhouse::error::InsertClass;
 use std::fs;
