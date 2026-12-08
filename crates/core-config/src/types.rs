@@ -73,3 +73,13 @@ pub type InspectFn = fn(&std::fs::File) -> std::io::Result<std::fs::Metadata>;
 /// The unlink of a stale heartbeat below its held parent, injected so that a failing unlink can be tested.
 #[cfg(unix)]
 pub type UnlinkFn = fn(&std::os::fd::OwnedFd, &std::ffi::OsStr) -> rustix::io::Result<()>;
+
+
+/// The body of the reload thread.
+#[cfg(unix)]
+pub type ReloadBody = Box<dyn FnOnce() + Send + 'static>;
+
+
+/// The spawn of the reload thread, injected so that a refused spawn can be tested.
+#[cfg(unix)]
+pub type SpawnFn = fn(ReloadBody) -> std::io::Result<std::thread::JoinHandle<()>>;
