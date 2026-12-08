@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use core_config::rfc3339::Rfc3339Error;
 use sla_report::error::ScheduleError;
 use sla_report::model::{default_grace_seconds, Cadence, ReportDefinition, ReportFormat, ReportLimits, Span, DEFAULT_GRACE_SECONDS};

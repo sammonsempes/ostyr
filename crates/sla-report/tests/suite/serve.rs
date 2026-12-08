@@ -1,17 +1,10 @@
-#![cfg(unix)]
-
-
-mod common;
-#[path = "support/site.rs"]
-mod site;
-
-
-use common::types::TestResult;
+use crate::anchor::ANCHOR;
+use crate::common::types::TestResult;
+use crate::site::{start_clickhouse, write_site, write_site_with, Site, Stub, STORE_MARKER};
 use core_pg::scope::tenant_scope;
 use core_pg::settings::load_settings as load_pg_settings;
 use pg_fake::fake::Reply;
 use pg_fake::types::Handler;
-use site::{start_clickhouse, write_site, write_site_with, Site, Stub, STORE_MARKER};
 use sla_report::model::{NewReport, StoreOutcome};
 use sla_report::schedule::load_report_file;
 use sla_report::serve::{
@@ -520,9 +513,6 @@ impl Write for Capture {
         Ok(())
     }
 }
-
-
-static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish()));
 
 
 #[test]

@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use core_config::error::ConfigError;
 use sla_report::error::StateError;
 use sla_report::state::{read_state, write_state};
