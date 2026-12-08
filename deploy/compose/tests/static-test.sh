@@ -20,7 +20,7 @@ readonly RBAC_SOURCE="${STATIC_TEST_RBAC_SOURCE:-$COMPOSE_DIR/../../crates/core-
 readonly MAPPING_SOURCE="${STATIC_TEST_MAPPING_SOURCE:-$COMPOSE_DIR/../../crates/sigma-sql/mappings/ecs.yaml}"
 readonly CONFIG_DIR="${STATIC_TEST_CONFIG_DIR:-$COMPOSE_DIR/config}"
 readonly PROJECT_DIR="${STATIC_TEST_PROJECT_DIR:-$COMPOSE_DIR}"
-readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password stop_grace_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target ${STATIC_TEST_EXTRA_KEYS:-}"
+readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password stop_grace_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply wafadmin wafstate waf_edge waf_api waf_web waf_ctl XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
 readonly FLOW_KEYS="cap_drop cap_add security_opt secrets command test profiles"
 readonly BLOCK_KEYS="ports volumes services networks sysctls"
 failures=0
@@ -78,6 +78,74 @@ count_lines() {
     grep -c -- "$1" "$COMPOSE_FILE" || true
 }
 
+service_address() {
+    service_networks "$1" | awk -v network="      $2:" '$0 == network {found = 1; next} found {sub(/^        ipv4_address: /, ""); print; found = 0}'
+}
+
+waf_has() {
+    named_service waf | grep -q -- "$1"
+}
+
+wafapply_has() {
+    named_service wafapply | grep -q -- "$1"
+}
+
+waf_is_hardened() {
+    waf_has '^    image: ostyr-waf:local$' && waf_has '^    restart: unless-stopped$' && waf_has '^    read_only: true$' && waf_has '^    user: 61183:61183$' \
+        && waf_has '^    cap_drop: \[ALL\]$' && waf_has '^    security_opt: \["no-new-privileges:true"\]$' \
+        && waf_has '^    command: \["/usr/bin/caddy", "run", "--config", "/etc/ostyr-waf/bootstrap.json"\]$' \
+        && [[ "$(service_items waf sysctls)" == '      - net.ipv4.ip_forward=0' && "$(service_items waf volumes)" == '      - wafadmin:/var/lib/ostyr-waf-admin' \
+            && "$(service_items waf tmpfs)" == '      - /run/ostyr-waf-xdg:uid=61183,mode=0700' ]] \
+        && waf_has '^      XDG_DATA_HOME: /run/ostyr-waf-xdg/data$' && waf_has '^      XDG_CONFIG_HOME: /run/ostyr-waf-xdg/config$' \
+        && ! waf_has 'cap_add' && ! waf_has '^    secrets:' && ! waf_has 'network_mode' && ! waf_has 'extra_hosts' && ! waf_has 'privileged' && ! waf_has 'wafstate' && ! waf_has 'secrets/waf'
+}
+
+wafapply_is_hardened() {
+    wafapply_has '^    image: ostyr-waf:local$' && wafapply_has '^    restart: unless-stopped$' && wafapply_has '^    stop_grace_period: 150s$' && wafapply_has '^    read_only: true$' \
+        && wafapply_has '^    user: 61183:61183$' && wafapply_has '^    cap_drop: \[ALL\]$' && wafapply_has '^    security_opt: \["no-new-privileges:true"\]$' \
+        && wafapply_has '^    command: \["/usr/local/bin/ostyr-waf", "/etc/ostyr-waf/routes/settings.yaml"\]$' \
+        && [[ "$(service_items wafapply sysctls)" == '      - net.ipv4.ip_forward=0' && "$(service_items wafapply depends_on)" == '      - waf' ]] \
+        && [[ "$(service_items wafapply volumes)" == $'      - ./secrets/waf:/etc/ostyr-waf/routes:ro\n      - wafadmin:/var/lib/ostyr-waf-admin\n      - wafstate:/var/lib/ostyr-waf' ]] \
+        && ! wafapply_has 'cap_add' && ! wafapply_has '^    secrets:' && ! wafapply_has '^    ports:' && ! wafapply_has 'network_mode' && ! wafapply_has 'extra_hosts' && ! wafapply_has 'privileged' \
+        && ! wafapply_has 'tmpfs'
+}
+
+waf_networks_are_isolated() {
+    local name members
+    [[ "$(service_networks waf)" == $'      waf_edge: {}\n      waf_api:\n        ipv4_address: 172.29.71.10\n      waf_web:\n        ipv4_address: 172.29.72.10' ]] \
+        && [[ "$(service_networks wafapply)" == '      waf_ctl: {}' ]] && [[ "$(service_networks web)" == $'      default:\n        ipv4_address: 172.29.63.10\n      waf_web:\n        ipv4_address: 172.29.72.11' ]] \
+        || return 1
+    for network in waf_edge waf_api waf_web waf_ctl; do
+        members=""
+        for name in $(compose_service_names); do
+            if service_networks "$name" | grep -qx "      $network:.*"; then
+                members+="$name "
+            fi
+        done
+        case "$network" in
+        waf_edge) [[ "$members" == 'waf ' ]] || return 1 ;;
+        waf_api) [[ "$members" == 'platform waf ' ]] || return 1 ;;
+        waf_web) [[ "$members" == 'waf web ' ]] || return 1 ;;
+        *) [[ "$members" == 'wafapply ' ]] || return 1 ;;
+        esac
+    done
+    [[ "$(sed -n '/^  waf_edge:$/,/^volumes:$/{/^volumes:$/!p}' "$COMPOSE_FILE")" == "$(printf '%s\n' '  waf_edge:' '    ipam:' '      config:' '        - subnet: 172.29.70.0/24' \
+        '  waf_api:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.71.0/24' '  waf_web:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.72.0/24' \
+        '  waf_ctl:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.74.0/24')" ]] \
+        && [[ "$(grep -c 'net.ipv4.ip_forward=0' <<<"$(named_service waf)$(named_service wafapply)$(named_service web)$(named_service platform)")" -eq 4 ]] \
+        && ! named_service waf | grep -q '^      default:'
+}
+
+forwarders_agree_with_addresses() {
+    local web_default waf_api waf_web
+    web_default="$(service_address web default)"
+    waf_api="$(service_address waf waf_api)"
+    waf_web="$(service_address waf waf_web)"
+    [[ "$web_default" =~ ^172\.29\.63\.[0-9]+$ && "$waf_api" =~ ^172\.29\.71\.[0-9]+$ && "$waf_web" =~ ^172\.29\.72\.[0-9]+$ ]] \
+        && [[ "$(grep -c '^  trusted_forwarders:' "$CONFIG_DIR/module.yaml")" -eq 1 && "$(grep -c '^trusted_forwarders:' "$CONFIG_DIR/web-ui.yaml")" -eq 1 ]] \
+        && grep -qx "  trusted_forwarders: $web_default, $waf_api" "$CONFIG_DIR/module.yaml" && grep -qx "trusted_forwarders: $waf_web" "$CONFIG_DIR/web-ui.yaml"
+}
+
 all_services_hardened() {
     local services
     services="$(grep -c '^    image:' "$COMPOSE_FILE")"
@@ -86,7 +154,7 @@ all_services_hardened() {
 }
 
 images_are_pinned() {
-    ! grep '^    image:' "$COMPOSE_FILE" | grep -v -e '@sha256:[0-9a-f]\{64\}$' -e 'image: ostyr-platform:local$' -e 'image: ostyr-zitadel-init:local$'
+    ! grep '^    image:' "$COMPOSE_FILE" | grep -v -e '@sha256:[0-9a-f]\{64\}$' -e 'image: ostyr-platform:local$' -e 'image: ostyr-zitadel-init:local$' -e 'image: ostyr-waf:local$'
 }
 
 web_service() {
@@ -608,11 +676,13 @@ zitadel_networks_are_isolated() {
         fi
     done
     [[ "$members" == 'postgres zitadel zitadelschema zitadelsetup ' ]] \
-        && [[ "$(service_networks platform)" == $'      default: {}\n      zitadel_net: {}' ]] && [[ "$(service_networks postgres)" == $'      default: {}\n      zitadel_pg: {}\n      passkey_pg: {}' ]] \
+        && [[ "$(service_networks platform)" == $'      default: {}\n      zitadel_net: {}\n      waf_api:\n        ipv4_address: 172.29.71.11' ]] && [[ "$(service_networks postgres)" == $'      default: {}\n      zitadel_pg: {}\n      passkey_pg: {}' ]] \
         && [[ "$(sed -n '/^  zitadel_net:$/,/^volumes:$/{/^volumes:$/!p}' "$COMPOSE_FILE")" == "$(printf '%s\n' '  zitadel_net:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.66.0/24' \
             '  zitadel_pg:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.67.0/24' \
-            '  passkey_edge:' '    ipam:' '      config:' '        - subnet: 172.29.68.0/24' '  passkey_pg:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.69.0/24')" ]] \
-        && [[ "$(grep -c 'net.ipv4.ip_forward=0' "$COMPOSE_FILE")" -eq 10 ]] && [[ "$(named_service postgres | grep -c 'net.ipv4.ip_forward=0')" -eq 1 ]] \
+            '  passkey_edge:' '    ipam:' '      config:' '        - subnet: 172.29.68.0/24' '  passkey_pg:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.69.0/24' \
+        '  waf_edge:' '    ipam:' '      config:' '        - subnet: 172.29.70.0/24' '  waf_api:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.71.0/24' \
+        '  waf_web:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.72.0/24' '  waf_ctl:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.74.0/24')" ]] \
+        && [[ "$(grep -c 'net.ipv4.ip_forward=0' "$COMPOSE_FILE")" -eq 13 ]] && [[ "$(named_service postgres | grep -c 'net.ipv4.ip_forward=0')" -eq 1 ]] \
         && [[ "$(named_service platform | grep -c 'net.ipv4.ip_forward=0')" -eq 1 ]]
 }
 
@@ -1317,13 +1387,21 @@ init_makes_the_natsinit_secret() {
         && grep -qx 'make_copy_file nats_init_password nats_admin_password' "$CH_INIT_FILE"
 }
 
+dockerfile_of() {
+    if [[ "$1" == ostyr-waf ]]; then
+        printf '%s' "$WAF_DOCKERFILE"
+    else
+        printf '%s' "$DOCKERFILE"
+    fi
+}
+
 every_command_binary_is_in_the_image() {
     local binary binaries
     binaries="$(grep -o '/usr/local/bin/ostyr-[a-z-]*' "$COMPOSE_FILE" | sort -u | sed 's|.*/||')"
     [[ -n "$binaries" ]] || return 1
     for binary in $binaries; do
-        grep '^COPY ' "$DOCKERFILE" | grep -qE "(^| )$binary( |\$)" && grep -qE -- "--bin $binary( |\$)" "$BUILD_FILE" \
-            && grep -E '^cp ' "$BUILD_FILE" | grep -qE "target/release/$binary( |\")" || return 1
+        grep '^COPY ' "$(dockerfile_of "$binary")" | grep -qE "(^| )$binary( |\$)" && grep -qE -- "--bin $binary( |\$)" "$BUILD_FILE" \
+            && grep -E '^ *cp ' "$BUILD_FILE" | grep -qE "target/release/$binary( |\")" || return 1
     done
 }
 
@@ -1650,7 +1728,9 @@ relay_networks_are_isolated() {
         '  relay_edge:' '    ipam:' '      config:' '        - subnet: 172.29.65.0/24' '  relay_net:' '    internal: true' '    ipam:' '      config:' \
         '        - subnet: 172.29.64.0/24' '          ip_range: 172.29.64.128/25' '  zitadel_net:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.66.0/24' \
         '  zitadel_pg:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.67.0/24' \
-        '  passkey_edge:' '    ipam:' '      config:' '        - subnet: 172.29.68.0/24' '  passkey_pg:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.69.0/24')"
+        '  passkey_edge:' '    ipam:' '      config:' '        - subnet: 172.29.68.0/24' '  passkey_pg:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.69.0/24' \
+        '  waf_edge:' '    ipam:' '      config:' '        - subnet: 172.29.70.0/24' '  waf_api:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.71.0/24' \
+        '  waf_web:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.72.0/24' '  waf_ctl:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.74.0/24')"
     [[ "$(sed -n '/^networks:$/,/^volumes:$/{/^volumes:$/!p}' "$COMPOSE_FILE")" == "$expected" ]] \
         && [[ "$(service_networks relay)" == $'      relay_edge: {}\n      relay_net:\n        ipv4_address: 172.29.64.12' ]] \
         && [[ "$(service_networks gateway)" == $'      default:\n        ipv4_address: 172.29.63.11\n      relay_net:\n        ipv4_address: 172.29.64.11' ]] \
@@ -1805,8 +1885,9 @@ published_port_items() {
         inside && /^ *- / {sub(/^ */, ""); print}' "$COMPOSE_FILE"
 }
 
-only_the_three_ports_are_published() {
-    [[ "$(published_port_items)" == '- "0.0.0.0:8443:8443"'$'\n''- "0.0.0.0:9443:9443"'$'\n''- "0.0.0.0:7443:7443"'$'\n''- "0.0.0.0:9445:8443"' ]] && ! grep -q '^ *ports:.' "$COMPOSE_FILE"
+entry_ports_are_pinned() {
+    [[ "$(published_port_items)" == '- "127.0.0.1:18443:8443"'$'\n''- "127.0.0.1:19443:9443"'$'\n''- "0.0.0.0:8443:8443"'$'\n''- "0.0.0.0:9443:9443"'$'\n''- "0.0.0.0:7443:7443"'$'\n''- "0.0.0.0:9445:8443"' ]] \
+        && ! grep -q '^ *ports:.' "$COMPOSE_FILE"
 }
 
 service_items() {
@@ -1819,7 +1900,8 @@ service_has_key() {
 }
 
 each_service_publishes_only_its_port() {
-    [[ "$(service_items platform ports)" == '      - "0.0.0.0:8443:8443"' && "$(service_items web ports)" == '      - "0.0.0.0:9443:9443"' ]] \
+    [[ "$(service_items platform ports)" == '      - "127.0.0.1:18443:8443"' && "$(service_items web ports)" == '      - "127.0.0.1:19443:9443"' \
+        && "$(service_items waf ports)" == '      - "0.0.0.0:8443:8443"'$'\n''      - "0.0.0.0:9443:9443"' ]] && ! service_has_key wafapply ports \
         && ! service_has_key postgres ports && ! service_has_key playbooks ports
 }
 
@@ -1857,7 +1939,7 @@ only_postgres_adds_capabilities_listed() {
 
 definitions_are_pinned() {
     local expected
-    expected="$(printf '%s\n' 'volumes:' '  pgdata: {}' '  state: {}' '  webstate: {}' '  playbooksstate: {}' '  natsdata: {}' '  gatewaystate: {}' '  relaystate: {}' '  chdata: {}' '  siemstate: {}' '  metricsstate: {}' '  alertsstate: {}' '  detectionstate: {}' '  certsstate: {}' '  grcstate: {}' '  attackpathsstate: {}' '  huntstate: {}' '  oncallstate: {}' '  passkeystate: {}' 'secrets:' \
+    expected="$(printf '%s\n' 'volumes:' '  pgdata: {}' '  state: {}' '  webstate: {}' '  playbooksstate: {}' '  natsdata: {}' '  gatewaystate: {}' '  relaystate: {}' '  chdata: {}' '  siemstate: {}' '  metricsstate: {}' '  alertsstate: {}' '  detectionstate: {}' '  certsstate: {}' '  grcstate: {}' '  attackpathsstate: {}' '  huntstate: {}' '  oncallstate: {}' '  passkeystate: {}' '  wafadmin: {}' '  wafstate: {}' 'secrets:' \
         '  pg_password:' '    file: ./secrets/pg_password' '  pg_service_password:' '    file: ./secrets/pg_service_password' \
         '  pg_server_key:' '    file: ./secrets/pg_server.key' '  pg_server_cert:' '    file: ./secrets/pg_server.crt' \
         '  pg_ca:' '    file: ./secrets/ca.crt' '  playbooks_pg_password:' '    file: ./secrets/playbooks_pg_password' '  api_tls_key:' '    file: ./secrets/api_tls.key' '  api_tls_cert:' '    file: ./secrets/api_tls.crt' \
@@ -1948,7 +2030,7 @@ web_has() {
 
 web_is_hardened() {
     web_has '^    read_only: true$' && web_has '^    cap_drop: \[ALL\]$' && web_has 'no-new-privileges:true' \
-        && web_has '^    secrets: \[pg_ca, api_tls_key, api_tls_cert\]$' && web_has '^      - "0.0.0.0:9443:9443"$'
+        && web_has '^    secrets: \[pg_ca, api_tls_key, api_tls_cert\]$' && web_has '^      - "127.0.0.1:19443:9443"$' && web_has '^      - net.ipv4.ip_forward=0$'
 }
 
 web_lacks() {
@@ -2018,19 +2100,19 @@ else
 fi
 
 expect "no PostgreSQL port is published" absent grep -e '5432' "$COMPOSE_FILE"
-expect "only the API, web, relay and passkey enrolment ports are published, in any syntax" only_the_three_ports_are_published
+expect "only the WAF entry ports, the relay and passkey enrolment ports are published on every interface, the platform and web on 127.0.0.1 only" entry_ports_are_pinned
 expect "the web service mounts exactly its settings directory and its state volume" web_mounts_only_settings_and_state
-expect "the platform publishes 8443, web 9443 and postgres nothing" each_service_publishes_only_its_port
+expect "the platform publishes 127.0.0.1:18443, web 127.0.0.1:19443, the waf 8443 and 9443, postgres, playbooks and wafapply nothing" each_service_publishes_only_its_port
 expect "only the relay publishes 7443; nats and the gateway publish nothing" only_the_relay_publishes_the_agent_port
 expect "every service mounts only its own volumes and binds" every_service_mounts_only_its_volumes
 expect "only postgres adds capabilities" only_postgres_adds_capabilities
 expect "the volume and secret definitions are exactly the expected ones" definitions_are_pinned
-expect "the web service is hardened, publishes 9443 and holds three secrets" web_is_hardened
+expect "the web service is hardened, publishes 127.0.0.1:19443 only and holds three secrets" web_is_hardened
 for refused_secret in pg_password pg_service_password pg_server store_key; do
     expect "the web service holds no $refused_secret secret" web_lacks "$refused_secret"
 done
 expect "the web service runs ostyr-web-ui on its own settings file" web_has 'command: \["/usr/local/bin/ostyr-web-ui", "/etc/ostyr/web-ui.yaml"\]'
-expect "the platform trusts the web address only as forwarder" grep -qx '  trusted_forwarders: 172.29.63.10' "$COMPOSE_DIR/config/module.yaml"
+expect "the platform trusts the web and WAF addresses only as forwarders and the web UI the WAF address only" forwarders_agree_with_addresses
 expect "the module file selects the seventeen modules the compose stack serves" grep -qx '  modules: alerts, cases, cmdb, risk, hunts, certificates, oncall, dhcp, compliance, vulnerabilities, remote_shell, posture, status, grc, attack_paths, playbooks, events' "$COMPOSE_DIR/config/module.yaml"
 expect "the module file names the events settings file" grep -qx '  events.settings_file: /etc/ostyr/events-fetch.yaml' "$COMPOSE_DIR/config/module.yaml"
 expect "the events settings are the events user over the compose CA and database ostyr" events_settings_are_exact
@@ -2053,7 +2135,7 @@ expect "the NATS user gateway publishes events.* only and subscribes to its own 
     grep -qF 'permissions: { publish: { allow: ["events.*"] }, subscribe: { allow: ["_INBOX_gateway.>"] } }' "$COMPOSE_DIR/init.sh"
 expect "the gateway certificate names DNS:gateway only" grep -qF 'make_leaf gateway_tls ostyr-gateway DNS:gateway "$scratch"' "$CH_INIT_FILE"
 expect "init.sh refuses every compose service name as the public host name" \
-    grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol)' "$CH_INIT_FILE"
+    grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply)' "$CH_INIT_FILE"
 expect "init.sh lists exactly the services of compose.yaml" init_lists_compose_services
 expect "init.sh warns by name about a gateway certificate with more names, and changes no file" init_warnings_behave
 expect "init.sh warns by name about a gateway certificate with more names" init_warns_on_old_files
@@ -2147,6 +2229,9 @@ expect "pg_hba accepts hostssl only" absent grep -E '^host ' "$COMPOSE_DIR/confi
 expect "the only local pg_hba line is the in-container socket" test "$(grep -c '^local ' "$COMPOSE_DIR/config/pg_hba.conf")" -eq 1
 expect "the zitadel schema, setup and server services are pinned, hardened and hold only their own secrets and mounts" zitadel_services_are_pinned
 expect "the zitadelinit service is hardened, on zitadel_net only, and mounts only its script, provisioning file and two directories" zitadelinit_is_pinned
+expect "the waf service is hardened: uid 61183, read-only, no capability, one volume, the XDG directories on a private tmpfs, no secret, the two entry ports" waf_is_hardened
+expect "the wafapply service is hardened: uid 61183, 150 second grace, the routes read-only, no port, no secret" wafapply_is_hardened
+expect "the waf joins waf_edge and the internal waf_api and waf_web only, wafapply the internal waf_ctl alone, nothing else joins them, ip_forward is 0 in all four" waf_networks_are_isolated
 expect "zitadel_net holds only platform, zitadel and zitadelinit, zitadel_pg only postgres and the zitadel services, both internal" zitadel_networks_are_isolated
 expect "only zitadelsetup and zitadelinit mount the instance key directory, and only platform mounts the login token" zitadel_key_directory_is_mounted_only_by_setup_and_init
 expect "the zitadel authorisation override is the shipped list with only IAM_LOGIN_CLIENT cut to four session permissions" zitadel_authz_override_is_the_shipped_list_but_one_role

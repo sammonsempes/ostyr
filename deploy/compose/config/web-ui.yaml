@@ -8,3 +8,4 @@ api:
   timeout_seconds: 10
 audit_file: /var/lib/ostyr/web-audit.log
 login: passkey
+trusted_forwarders: 172.29.72.10

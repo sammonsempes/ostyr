@@ -6,7 +6,7 @@ import os
 import re
 import sys
 
-PLATFORM_PORT = '    ports:\n      - "0.0.0.0:8443:8443"\n'
+PLATFORM_PORT = '    ports:\n      - "127.0.0.1:18443:8443"\n'
 WEB_SECRETS = "    secrets: [pg_ca, api_tls_key, api_tls_cert]\n"
 WEB_VOLUMES = "      - webstate:/var/lib/ostyr\n"
 PG_HBA_VOLUME = "      - ./config/pg_hba.conf:/etc/postgresql/pg_hba.conf:ro\n"
@@ -100,11 +100,11 @@ def replace_once(text, old, new):
 
 MUTANTS = {
     "dash_newline": with_platform_ports(PLATFORM_PORT + '      -\n        "5000:5000"\n'),
-    "ports_space": with_platform_ports('    ports :\n      - "0.0.0.0:8443:8443"\n      - "5000:5000"\n'),
-    "ports_dquote": with_platform_ports('    "ports":\n      - "0.0.0.0:8443:8443"\n      - "5000:5000"\n'),
-    "ports_squote": with_platform_ports("    'ports':\n      - \"0.0.0.0:8443:8443\"\n      - \"5000:5000\"\n"),
-    "ports_explicit": with_platform_ports('    ? ports\n    : ["0.0.0.0:8443:8443", "5000:5000"]\n'),
-    "ports_flow": with_platform_ports('    ports: ["0.0.0.0:8443:8443", "5000:5000"]\n'),
+    "ports_space": with_platform_ports('    ports :\n      - "127.0.0.1:18443:8443"\n      - "5000:5000"\n'),
+    "ports_dquote": with_platform_ports('    "ports":\n      - "127.0.0.1:18443:8443"\n      - "5000:5000"\n'),
+    "ports_squote": with_platform_ports("    'ports':\n      - \"127.0.0.1:18443:8443\"\n      - \"5000:5000\"\n"),
+    "ports_explicit": with_platform_ports('    ? ports\n    : ["127.0.0.1:18443:8443", "5000:5000"]\n'),
+    "ports_flow": with_platform_ports('    ports: ["127.0.0.1:18443:8443", "5000:5000"]\n'),
     "port_unquoted": with_platform_ports(PLATFORM_PORT + "      - 5000:5000\n"),
     "port_long": with_platform_ports(PLATFORM_PORT + "      - target: 5000\n        published: 5000\n"),
     "pg_port": lambda text: replace_once(text, POSTGRES_RESTART, '  postgres:\n    ports:\n      - "5432:5432"\n    image:'),
@@ -323,6 +323,18 @@ MUTANTS = {
     "oncall_bind_secrets": lambda text: replace_once(text, ONCALL_VOLUME, ONCALL_VOLUME + "      - ./secrets:/srv/secrets:ro\n"),
     "oncall_state_shared": lambda text: replace_once(text, ONCALL_VOLUME, "      - state:/var/lib/ostyr-oncall\n"),
     "oncall_uid_reuses_65521": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 65521:65521\n"),
+    "waf_on_default": lambda text: replace_in_whole_service(text, "\n  waf:\n", "      waf_edge: {}\n", "      waf_edge: {}\n      default: {}\n"),
+    "waf_extra_network": lambda text: replace_in_whole_service(text, "\n  waf:\n", "      waf_edge: {}\n", "      waf_edge: {}\n      zitadel_net: {}\n"),
+    "waf_api_not_internal": lambda text: replace_once(text, "  waf_api:\n    internal: true\n", "  waf_api:\n"),
+    "wafapply_published_port": lambda text: replace_in_whole_service(
+        text, "\n  wafapply:\n", "      waf_ctl: {}\n", '      waf_ctl: {}\n    ports:\n      - "0.0.0.0:8444:8444"\n'
+    ),
+    "platform_published_0000": lambda text: replace_once(text, PLATFORM_PORT, '    ports:\n      - "0.0.0.0:18443:8443"\n'),
+    "web_ip_forward_dropped": lambda text: replace_in_whole_service(text, "\n  web:\n", "    sysctls:\n      - net.ipv4.ip_forward=0\n", ""),
+    "waf_root_user": lambda text: replace_in_whole_service(text, "\n  waf:\n", "    user: 61183:61183\n", "    user: 0:0\n"),
+    "wafapply_routes_rw": lambda text: replace_once(text, "      - ./secrets/waf:/etc/ostyr-waf/routes:ro\n", "      - ./secrets/waf:/etc/ostyr-waf/routes\n"),
+    "waf_cap_added": lambda text: replace_in_whole_service(text, "\n  waf:\n", "    cap_drop: [ALL]\n", "    cap_drop: [ALL]\n    cap_add: [NET_ADMIN]\n"),
+    "waf_writable_rootfs": lambda text: replace_in_whole_service(text, "\n  waf:\n", "    read_only: true\n", "    read_only: false\n"),
     "waf_uid_on_other_service": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 61183:61183\n"),
     "waf_uid_below_waf_floor": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 60705:60705\n"),
     "waf_uid_in_range_not_top": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 61000:61000\n"),
