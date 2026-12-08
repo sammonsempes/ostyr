@@ -51,7 +51,7 @@ pub const INVALID_ID_TEXT: &str = "invalid";
 pub const UNRECORDED_SQL: &str = "SELECT a.id, a.rule_id, a.rule_title, a.severity, a.event_time, a.created::text, COALESCE(a.host_name, ''), \
     COALESCE(a.user_name, ''), a.event_ids::text, a.summary, a.summary_truncated::text, a.summary_original_bytes::text \
     FROM alert_outbox o CROSS JOIN LATERAL (SELECT * FROM alerts al WHERE al.tenant = o.tenant AND al.id = o.id LIMIT 1) a \
-    WHERE o.tenant = $1 AND o.queued_at >= LEAST($3::text::timestamptz, now()) ORDER BY o.seq LIMIT $2::text::bigint";
+    WHERE o.tenant = $1 AND o.queued_at + interval '0 seconds' >= LEAST($3::text::timestamptz, now()) ORDER BY o.seq LIMIT $2::text::bigint";
 
 
 /// One transaction: opens the alert unless its source alert is recorded or a live one has the key, stores details, consumes the outbox row; answers (opened, already).
@@ -62,12 +62,12 @@ pub const RECORD_SQL: &str = "WITH already AS (SELECT 1 FROM oncall_alert_detail
     detail AS (INSERT INTO oncall_alert_details (tenant, alert, source_alert, severity, title, host, username) \
     SELECT $1::text, id, $8::text, $4::text, $5::text, $6::text, $7::text FROM new_alert \
     ON CONFLICT (tenant, source_alert) DO NOTHING RETURNING alert), \
-    consumed AS (DELETE FROM alert_outbox WHERE (tenant, id) >= ($1, $8::text) AND (tenant, id) <= ($1, $8::text)) \
+    consumed AS (DELETE FROM alert_outbox WHERE tenant = $1 AND id = $8::text) \
     SELECT (SELECT count(*) FROM detail), (SELECT count(*) FROM already)";
 
 
 /// Params: `$2` the raw text of the first column of a row the poll refused. Consumes that one outbox row of the tenant; the `alerts` row stays.
-pub const CONSUME_SQL: &str = "DELETE FROM alert_outbox WHERE (tenant, id) >= ($1, $2::text) AND (tenant, id) <= ($1, $2::text)";
+pub const CONSUME_SQL: &str = "DELETE FROM alert_outbox WHERE tenant = $1 AND id = $2::text";
 
 
 /// Params: `$2` JSON array of the polled tenants, `$3` limit, `$4` poller id, `$5` margin in milliseconds; `$1` must be a polled tenant. Drops at most `$3` rows of unpolled tenants and only while `$4` holds a lease with more than `$5` ms left (checked inside this statement, the lease row share-locked until the purge ends); answers (tenant, count) rows, or one row with an empty tenant when it does not hold it.
