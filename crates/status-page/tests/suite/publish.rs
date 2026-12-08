@@ -17,6 +17,7 @@ use status_page::settings::{shared_settings, validate_settings};
 use status_page::store_model::PublishedRead;
 use status_page::types::IncidentReadFn;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -661,15 +662,19 @@ async fn the_server_serves_the_store_page_once_the_first_read_lands_and_stops_th
 }
 
 
+#[cfg(unix)]
 const PRIVATE_DIRECTORY: u32 = 0o700;
 
 
+#[cfg(unix)]
 const PRIVATE_FILE: u32 = 0o600;
 
 
+#[cfg(unix)]
 const BEAT_WAIT_SECONDS: u64 = 600;
 
 
+#[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn the_server_hands_the_checked_heartbeat_path_to_the_publisher() -> TestResult {
     let root = tempdir()?;
