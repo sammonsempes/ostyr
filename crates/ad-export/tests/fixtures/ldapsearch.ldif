@@ -1,0 +1,428 @@
+dn: CN=Backup Operators,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAAJwIAAA==
+sAMAccountName: Backup Operators
+distinguishedName: CN=Backup Operators,CN=Builtin,DC=lab,DC=test
+
+dn: CN=DnsAdmins,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUTQQAAA==
+sAMAccountName: DnsAdmins
+distinguishedName: CN=DnsAdmins,CN=Users,DC=lab,DC=test
+
+dn: CN=Allowed RODC Password Replication Group,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUOwIAAA==
+sAMAccountName: Allowed RODC Password Replication Group
+distinguishedName: CN=Allowed RODC Password Replication Group,CN=Users,DC=lab,DC=test
+
+dn: CN=krbtgt,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: user
+userAccountControl: 514
+pwdLastSet: 134411820900877850
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGU9gEAAA==
+sAMAccountName: krbtgt
+servicePrincipalName: kadmin/changepw
+memberOf: CN=Denied RODC Password Replication Group,CN=Users,DC=lab,DC=test
+distinguishedName: CN=krbtgt,CN=Users,DC=lab,DC=test
+
+dn: CN=eve,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: user
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUVAQAAA==
+sAMAccountName: eve
+pwdLastSet: 134411820969294360
+userAccountControl: 512
+distinguishedName: CN=eve,CN=Users,DC=lab,DC=test
+
+dn: CN=Protected Users,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUDQIAAA==
+sAMAccountName: Protected Users
+distinguishedName: CN=Protected Users,CN=Users,DC=lab,DC=test
+
+dn: CN=Certificate Service DCOM Access,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAAPgIAAA==
+sAMAccountName: Certificate Service DCOM Access
+distinguishedName: CN=Certificate Service DCOM Access,CN=Builtin,DC=lab,DC=test
+
+dn: CN=Cert Publishers,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUBQIAAA==
+sAMAccountName: Cert Publishers
+memberOf: CN=Denied RODC Password Replication Group,CN=Users,DC=lab,DC=test
+distinguishedName: CN=Cert Publishers,CN=Users,DC=lab,DC=test
+
+dn: DC=lab,DC=test
+objectClass: top
+objectClass: domain
+objectClass: domainDNS
+objectSid:: AQQAAAAAAAUVAAAAkn/JDnYS8DErRjGU
+distinguishedName: DC=lab,DC=test
+
+dn: CN=clean,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: user
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUUgQAAA==
+sAMAccountName: clean
+pwdLastSet: 134411820960379910
+userAccountControl: 512
+distinguishedName: CN=clean,CN=Users,DC=lab,DC=test
+
+dn: CN=Guest,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: user
+userAccountControl: 66082
+pwdLastSet: 0
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGU9QEAAA==
+sAMAccountName: Guest
+memberOf: CN=Guests,CN=Builtin,DC=lab,DC=test
+distinguishedName: CN=Guest,CN=Users,DC=lab,DC=test
+
+dn: CN=Print Operators,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAAJgIAAA==
+sAMAccountName: Print Operators
+distinguishedName: CN=Print Operators,CN=Builtin,DC=lab,DC=test
+
+dn: CN=Domain Controllers,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUBAIAAA==
+sAMAccountName: Domain Controllers
+memberOf: CN=Denied RODC Password Replication Group,CN=Users,DC=lab,DC=test
+distinguishedName: CN=Domain Controllers,CN=Users,DC=lab,DC=test
+
+dn: CN=svc-roast,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: user
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUTwQAAA==
+sAMAccountName: svc-roast
+pwdLastSet: 134411820943124490
+userAccountControl: 512
+servicePrincipalName: http/web.lab.test
+distinguishedName: CN=svc-roast,CN=Users,DC=lab,DC=test
+
+dn: CN=Group Policy Creator Owners,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUCAIAAA==
+sAMAccountName: Group Policy Creator Owners
+memberOf: CN=Denied RODC Password Replication Group,CN=Users,DC=lab,DC=test
+distinguishedName: CN=Group Policy Creator Owners,CN=Users,DC=lab,DC=test
+
+dn: CN=nopre,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: user
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUUAQAAA==
+sAMAccountName: nopre
+pwdLastSet: 134411820949166980
+userAccountControl: 4194816
+distinguishedName: CN=nopre,CN=Users,DC=lab,DC=test
+
+dn: CN=Denied RODC Password Replication Group,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUPAIAAA==
+sAMAccountName: Denied RODC Password Replication Group
+distinguishedName: CN=Denied RODC Password Replication Group,CN=Users,DC=lab,DC=test
+
+dn: CN=Enterprise Admins,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUBwIAAA==
+sAMAccountName: Enterprise Admins
+memberOf: CN=Denied RODC Password Replication Group,CN=Users,DC=lab,DC=test
+memberOf: CN=Administrators,CN=Builtin,DC=lab,DC=test
+distinguishedName: CN=Enterprise Admins,CN=Users,DC=lab,DC=test
+
+dn: CN=Pre-Windows 2000 Compatible Access,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAAKgIAAA==
+sAMAccountName: Pre-Windows 2000 Compatible Access
+distinguishedName: CN=Pre-Windows 2000 Compatible Access,CN=Builtin,DC=lab,DC=test
+
+dn: CN=IIS_IUSRS,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAAOAIAAA==
+sAMAccountName: IIS_IUSRS
+distinguishedName: CN=IIS_IUSRS,CN=Builtin,DC=lab,DC=test
+
+dn: CN=Event Log Readers,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAAPQIAAA==
+sAMAccountName: Event Log Readers
+distinguishedName: CN=Event Log Readers,CN=Builtin,DC=lab,DC=test
+
+dn: CN=Network Configuration Operators,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAALAIAAA==
+sAMAccountName: Network Configuration Operators
+distinguishedName: CN=Network Configuration Operators,CN=Builtin,DC=lab,DC=test
+
+dn: CN=Performance Log Users,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAALwIAAA==
+sAMAccountName: Performance Log Users
+distinguishedName: CN=Performance Log Users,CN=Builtin,DC=lab,DC=test
+
+dn: CN=Domain Admins,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUAAIAAA==
+sAMAccountName: Domain Admins
+memberOf: CN=Denied RODC Password Replication Group,CN=Users,DC=lab,DC=test
+memberOf: CN=Administrators,CN=Builtin,DC=lab,DC=test
+distinguishedName: CN=Domain Admins,CN=Users,DC=lab,DC=test
+
+dn: CN=Domain Computers,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUAwIAAA==
+sAMAccountName: Domain Computers
+distinguishedName: CN=Domain Computers,CN=Users,DC=lab,DC=test
+
+dn: CN=ostyr-ro,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: user
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUUwQAAA==
+sAMAccountName: ostyr-ro
+pwdLastSet: 134411820963682550
+userAccountControl: 512
+lastLogonTimestamp: 134411822020884760
+distinguishedName: CN=ostyr-ro,CN=Users,DC=lab,DC=test
+
+dn: CN=Read-only Domain Controllers,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUCQIAAA==
+sAMAccountName: Read-only Domain Controllers
+memberOf: CN=Denied RODC Password Replication Group,CN=Users,DC=lab,DC=test
+distinguishedName: CN=Read-only Domain Controllers,CN=Users,DC=lab,DC=test
+
+dn: CN=Server Operators,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAAJQIAAA==
+sAMAccountName: Server Operators
+distinguishedName: CN=Server Operators,CN=Builtin,DC=lab,DC=test
+
+dn: CN=Account Operators,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAAJAIAAA==
+sAMAccountName: Account Operators
+distinguishedName: CN=Account Operators,CN=Builtin,DC=lab,DC=test
+
+dn: CN=Domain Guests,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUAgIAAA==
+sAMAccountName: Domain Guests
+memberOf: CN=Guests,CN=Builtin,DC=lab,DC=test
+distinguishedName: CN=Domain Guests,CN=Users,DC=lab,DC=test
+
+dn: CN=Administrator,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: user
+userAccountControl: 512
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGU9AEAAA==
+sAMAccountName: Administrator
+memberOf: CN=Domain Admins,CN=Users,DC=lab,DC=test
+memberOf: CN=Schema Admins,CN=Users,DC=lab,DC=test
+memberOf: CN=Enterprise Admins,CN=Users,DC=lab,DC=test
+memberOf: CN=Group Policy Creator Owners,CN=Users,DC=lab,DC=test
+memberOf: CN=Administrators,CN=Builtin,DC=lab,DC=test
+pwdLastSet: 134411820938163470
+distinguishedName: CN=Administrator,CN=Users,DC=lab,DC=test
+
+dn: CN=DnsUpdateProxy,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUTgQAAA==
+sAMAccountName: DnsUpdateProxy
+distinguishedName: CN=DnsUpdateProxy,CN=Users,DC=lab,DC=test
+
+dn: CN=RAS and IAS Servers,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUKQIAAA==
+sAMAccountName: RAS and IAS Servers
+distinguishedName: CN=RAS and IAS Servers,CN=Users,DC=lab,DC=test
+
+dn: CN=Windows Authorization Access Group,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAAMAIAAA==
+sAMAccountName: Windows Authorization Access Group
+distinguishedName: CN=Windows Authorization Access Group,CN=Builtin,DC=lab,DC=test
+
+dn: CN=Incoming Forest Trust Builders,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAALQIAAA==
+sAMAccountName: Incoming Forest Trust Builders
+distinguishedName: CN=Incoming Forest Trust Builders,CN=Builtin,DC=lab,DC=test
+
+dn: CN=Replicator,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAAKAIAAA==
+sAMAccountName: Replicator
+distinguishedName: CN=Replicator,CN=Builtin,DC=lab,DC=test
+
+dn: CN=DC,OU=Domain Controllers,DC=lab,DC=test
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: user
+objectClass: computer
+userAccountControl: 532480
+pwdLastSet: 134411820901901120
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGU6AMAAA==
+sAMAccountName: DC$
+servicePrincipalName: HOST/dc.lab.test
+servicePrincipalName: HOST/DC
+servicePrincipalName: HOST/dc.lab.test/dc.lab.test
+servicePrincipalName: HOST/dc.lab.test/LAB
+servicePrincipalName: ldap/dc.lab.test/LAB
+servicePrincipalName: GC/dc.lab.test/lab.test
+servicePrincipalName: ldap/dc.lab.test
+servicePrincipalName: HOST/dc.lab.test/lab.test
+servicePrincipalName: ldap/dc.lab.test/lab.test
+servicePrincipalName: E3514235-4B06-11D1-AB04-00C04FC2DCD2/1187cbc9-bf60-4ab9-81e0-2a66b36946ae/lab.test
+servicePrincipalName: ldap/1187cbc9-bf60-4ab9-81e0-2a66b36946ae._msdcs.lab.test
+servicePrincipalName: ldap/DC
+servicePrincipalName: RestrictedKrbHost/DC
+servicePrincipalName: RestrictedKrbHost/dc.lab.test
+servicePrincipalName: ldap/dc.lab.test/DomainDnsZones.lab.test
+servicePrincipalName: ldap/dc.lab.test/ForestDnsZones.lab.test
+distinguishedName: CN=DC,OU=Domain Controllers,DC=lab,DC=test
+
+dn: CN=Remote Desktop Users,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAAKwIAAA==
+sAMAccountName: Remote Desktop Users
+distinguishedName: CN=Remote Desktop Users,CN=Builtin,DC=lab,DC=test
+
+dn: CN=Guests,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAAIgIAAA==
+sAMAccountName: Guests
+distinguishedName: CN=Guests,CN=Builtin,DC=lab,DC=test
+
+dn: CN=Schema Admins,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUBgIAAA==
+sAMAccountName: Schema Admins
+memberOf: CN=Denied RODC Password Replication Group,CN=Users,DC=lab,DC=test
+distinguishedName: CN=Schema Admins,CN=Users,DC=lab,DC=test
+
+dn: CN=srvdeleg,CN=Computers,DC=lab,DC=test
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: user
+objectClass: computer
+pwdLastSet: 0
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUUQQAAA==
+sAMAccountName: srvdeleg$
+userAccountControl: 528384
+distinguishedName: CN=srvdeleg,CN=Computers,DC=lab,DC=test
+
+dn: CN=Administrators,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAAIAIAAA==
+sAMAccountName: Administrators
+distinguishedName: CN=Administrators,CN=Builtin,DC=lab,DC=test
+
+dn: CN=Cryptographic Operators,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAAOQIAAA==
+sAMAccountName: Cryptographic Operators
+distinguishedName: CN=Cryptographic Operators,CN=Builtin,DC=lab,DC=test
+
+dn: CN=Terminal Server License Servers,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAAMQIAAA==
+sAMAccountName: Terminal Server License Servers
+distinguishedName: CN=Terminal Server License Servers,CN=Builtin,DC=lab,DC=test
+
+dn: CN=Enterprise Read-only Domain Controllers,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGU8gEAAA==
+sAMAccountName: Enterprise Read-only Domain Controllers
+distinguishedName: CN=Enterprise Read-only Domain Controllers,CN=Users,DC=lab,DC=test
+
+dn: CN=Performance Monitor Users,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAALgIAAA==
+sAMAccountName: Performance Monitor Users
+distinguishedName: CN=Performance Monitor Users,CN=Builtin,DC=lab,DC=test
+
+dn: CN=Domain Users,CN=Users,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQUAAAAAAAUVAAAAkn/JDnYS8DErRjGUAQIAAA==
+sAMAccountName: Domain Users
+memberOf: CN=Users,CN=Builtin,DC=lab,DC=test
+distinguishedName: CN=Domain Users,CN=Users,DC=lab,DC=test
+
+dn: CN=Distributed COM Users,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAAMgIAAA==
+sAMAccountName: Distributed COM Users
+distinguishedName: CN=Distributed COM Users,CN=Builtin,DC=lab,DC=test
+
+dn: CN=Users,CN=Builtin,DC=lab,DC=test
+objectClass: top
+objectClass: group
+objectSid:: AQIAAAAAAAUgAAAAIQIAAA==
+sAMAccountName: Users
+distinguishedName: CN=Users,CN=Builtin,DC=lab,DC=test
+
+# refldaps://lab.test/CN=Configuration,DC=lab,DC=test
+
+# refldaps://lab.test/DC=DomainDnsZones,DC=lab,DC=test
+
+# refldaps://lab.test/DC=ForestDnsZones,DC=lab,DC=test
+
