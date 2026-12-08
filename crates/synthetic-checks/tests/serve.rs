@@ -43,9 +43,9 @@ use synthetic_checks::round::{new_runner, reload_checks, RoundReport};
 use synthetic_checks::samples::{SampleTotals, SendFailure};
 use synthetic_checks::serve::{
     apply_live, boxed_reload_audit, explicit_port, failure_label, finish_code, last_refused, literal_target, live_state, load_service, log_round,
-    open_live, pause, probe_check, run_probe, run_service, seconds_since_epoch, serve_rounds, skip_refused_literals, start_with, stop_on_signals,
-    store_alerts, store_inventory, system_resolve, validate_service, Applied, Finish, LiveConfig, ProbeTools, Refusals, RunControl, ServiceSettings,
-    FAILURE_EXIT_CODE, IDLE_SUMMARY_ROUNDS, PAUSE_SLICE, ROUND_CAP_EXIT_CODE,
+    open_live, pause, probe_check, run_probe, run_service, seconds_since_epoch, serve_rounds, skip_refused_literals, start_spawning, start_with,
+    stop_on_signals, store_alerts, store_inventory, system_resolve, validate_service, Applied, Finish, LiveConfig, ProbeTools, Refusals, RunControl,
+    ServiceSettings, FAILURE_EXIT_CODE, IDLE_SUMMARY_ROUNDS, PAUSE_SLICE, ROUND_CAP_EXIT_CODE,
 };
 use synthetic_checks::target::METADATA_V4;
 use synthetic_checks::types::{Clock, Leaves, SendBatches, WallNanos};
@@ -1831,5 +1831,46 @@ async fn the_binary_writes_one_sample_per_probe_and_never_the_target_or_the_secr
     assert!(!request.contains("SECRETQ") && !rest.contains("SECRETQ") && !body.contains(SAMPLE_PASSWORD));
     assert!(!rest.contains(SAMPLE_PASSWORD));
     drop(site.fake);
+    Ok(())
+}
+
+
+fn refuse_reload_spawn(_body: core_config::types::ReloadBody) -> std::io::Result<std::thread::JoinHandle<()>> {
+    Err(std::io::Error::from_raw_os_error(OS_REFUSAL))
+}
+
+
+const OS_REFUSAL: i32 = 11;
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_reload_thread_refuses_the_start_with_a_named_error() -> TestResult {
+    let dir = tempdir()?;
+    let site = site(dir.path(), &failing_tcp_checks(), 0).await?;
+    let file = site.settings_file.clone();
+    let failure = tokio::task::spawn_blocking(move || {
+        let stop = AtomicBool::new(false);
+        let sleep = |_slice: Duration| ();
+        let fake = net(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        let clock = AtomicU64::new(TEN_SECONDS);
+        with_tools(&fake, &clock, |tools| {
+            let control = RunControl {
+                rounds: TWO_ROUNDS,
+                stop: &stop,
+                sleep: &sleep,
+            };
+            start_spawning(load_service, &file, &control, tools, refuse_reload_spawn).map_err(|failure| {
+                let source = failure.as_ref().source().map(|inner| inner.to_string());
+                (failure.to_string(), format!("{failure:?}"), source)
+            })
+        })
+    })
+    .await?
+    .err()
+    .ok_or("the refusal was swallowed")?;
+    assert_eq!(failure.0, "the reload thread was refused");
+    assert_eq!(failure.2.as_deref(), Some("the reload thread was refused"));
+    assert!(!failure.1.contains("os error"));
+    assert!(!failure.1.contains("Resource temporarily"));
     Ok(())
 }
