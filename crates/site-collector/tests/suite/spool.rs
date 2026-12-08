@@ -1,10 +1,5 @@
-#[path = "support/logging.rs"]
-mod logging;
-#[path = "support/types.rs"]
-mod types;
-
-
-use logging::captured;
+use crate::logging::captured;
+use crate::types::TestResult;
 use site_collector::dirfs::{directory_facts, open_directory, regular_file_names};
 use site_collector::error::SpoolError;
 use site_collector::frame::encode_frame;
@@ -22,7 +17,6 @@ use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use types::TestResult;
 
 
 const SEGMENT: u64 = MAX_FRAME_BYTES;

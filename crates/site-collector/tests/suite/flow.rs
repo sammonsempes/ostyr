@@ -1,7 +1,4 @@
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use site_collector::error::ConfigError;
@@ -11,7 +8,6 @@ use site_collector::listen::count_reason;
 use site_collector::listen_model::ListenerStats;
 use site_collector::model::DropReason;
 use std::net::{IpAddr, Ipv4Addr};
-use types::TestResult;
 
 
 const SECS: u32 = 1_700_000_000;
@@ -137,7 +133,7 @@ const VERSION_BYTES: usize = 2;
 const COUNT_END: usize = 4;
 
 
-const FIXTURE: &[u8] = include_bytes!("fixtures/netflow/v5-softflowd.bin");
+const FIXTURE: &[u8] = include_bytes!("../fixtures/netflow/v5-softflowd.bin");
 
 
 const FIXTURE_SEQUENCE: u32 = 96;

@@ -1,12 +1,5 @@
-#![cfg(unix)]
-
-#[path = "support/logging.rs"]
-mod logging;
-#[path = "support/types.rs"]
-mod types;
-
-
-use logging::captured;
+use crate::logging::captured;
+use crate::types::TestResult;
 use serde_json::{json, Value};
 use site_collector::dirfs::open_directory;
 use site_collector::error::{FlowFrameError, ForwardError};
@@ -25,16 +18,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
-const V5: &[u8] = include_bytes!("fixtures/netflow/v5-softflowd.bin");
+const V5: &[u8] = include_bytes!("../fixtures/netflow/v5-softflowd.bin");
 
 
-const V9: &[u8] = include_bytes!("fixtures/netflow/v9-softflowd.bin");
+const V9: &[u8] = include_bytes!("../fixtures/netflow/v9-softflowd.bin");
 
 
-const IPFIX: &[u8] = include_bytes!("fixtures/netflow/ipfix-softflowd.bin");
+const IPFIX: &[u8] = include_bytes!("../fixtures/netflow/ipfix-softflowd.bin");
 
 
 const NOW_SECONDS: i64 = 1_800_000_000;

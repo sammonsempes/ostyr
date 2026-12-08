@@ -1,10 +1,5 @@
-#[path = "support/ber.rs"]
-mod ber;
-#[path = "support/types.rs"]
-mod types;
-
-
-use ber::*;
+use crate::ber::*;
+use crate::types::TestResult;
 use sha2::{Digest, Sha256};
 use site_collector::error::ConfigError;
 use site_collector::listen::count_reason;
@@ -18,7 +13,6 @@ use snmp_parser::asn1_rs::{Err as BerErr, Needed};
 use snmp_parser::error::SnmpError;
 use snmp_parser::TrapType;
 use std::net::Ipv4Addr;
-use types::TestResult;
 
 
 const COMMUNITY: &[u8] = b"public";

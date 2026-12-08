@@ -1,12 +1,8 @@
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use site_collector::error::SpoolError;
 use site_collector::frame::{encode_frame, frame_crc, frame_len, priority_byte, priority_from_byte, read_frame};
 use site_collector::spool_model::{FrameRead, Priority, Record, FRAME_HEADER_BYTES, MAX_PAYLOAD_BYTES};
 use std::io::{self, Cursor, Read};
-use types::TestResult;
 
 
 const BIG: u64 = 1_000_000;

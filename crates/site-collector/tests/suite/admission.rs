@@ -1,7 +1,4 @@
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use site_collector::admission::{
     admit, collector_config, is_tracked, new_collector, prune_idle, reconfigure, share_limits, source_counters, take_token, tracked_sources,
     untracked_dropped, validate_config,
@@ -12,7 +9,6 @@ use site_collector::model::{
 };
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
-use types::TestResult;
 
 
 const GLOBAL_RATE: u64 = 10;

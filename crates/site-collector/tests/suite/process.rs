@@ -1,14 +1,10 @@
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use site_collector::admission::{new_collector, source_counters};
 use site_collector::error::ParseError;
 use site_collector::model::{BucketLimits, CollectorConfig, DropReason, Outcome, MAX_MESSAGE_BYTES};
 use site_collector::process::process_datagram;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
-use types::TestResult;
 
 
 const YEAR: i32 = 2003;

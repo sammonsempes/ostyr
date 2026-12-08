@@ -1,9 +1,5 @@
-#[path = "support/logging.rs"]
-mod logging;
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::logging;
+use crate::types::TestResult;
 use core_audit::log::{append, open_file_log};
 use core_audit::tenant::{AUDIT_TENANT, MAX_TENANT_BYTES, PLATFORM_TENANT};
 use core_config::reload::{open_engine, reload, ReloadContext, ReloadEngine, ReloadOutcome};
@@ -31,7 +27,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tempfile::TempDir;
-use types::TestResult;
 
 
 const YEAR: i32 = 2003;

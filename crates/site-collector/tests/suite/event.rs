@@ -1,7 +1,4 @@
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_export::ecs::{to_json, EcsEvent};
 use serde_json::Value;
 use site_collector::event::{clamp_flow_ms, flow_events, flow_time, kind_name, transport_name, trap_event, version_name};
@@ -12,7 +9,6 @@ use site_collector::model::{TrapKind, TrapLimits, TrapRecord, TrapVarbind, TrapV
 use site_collector::snmp::parse_trap;
 use std::net::{IpAddr, Ipv4Addr};
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const NOW_SECONDS: i64 = 1_794_429_120;

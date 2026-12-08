@@ -1,10 +1,5 @@
-#[path = "support/logging.rs"]
-mod logging;
-#[path = "support/types.rs"]
-mod types;
-
-
-use logging::captured;
+use crate::logging::captured;
+use crate::types::TestResult;
 use serde_json::Value;
 use site_collector::dirfs::open_directory;
 use site_collector::error::ForwardError;
@@ -25,7 +20,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const BATCH_RECORDS: usize = 1000;

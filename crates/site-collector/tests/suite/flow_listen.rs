@@ -1,12 +1,7 @@
-#[path = "support/logging.rs"]
-mod logging;
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::logging::captured;
+use crate::types::TestResult;
 use core_audit::log::{append, open_file_log};
 use core_config::reload::{reload, ReloadContext, ReloadOutcome};
-use logging::captured;
 use site_collector::admission::admit_extra_record;
 use site_collector::error::{ConfigError, ListenError};
 use site_collector::flow::validate_flow_limits;
@@ -27,16 +22,15 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
-use types::TestResult;
 
 
-const V5: &[u8] = include_bytes!("fixtures/netflow/v5-softflowd.bin");
+const V5: &[u8] = include_bytes!("../fixtures/netflow/v5-softflowd.bin");
 
 
-const V9: &[u8] = include_bytes!("fixtures/netflow/v9-softflowd.bin");
+const V9: &[u8] = include_bytes!("../fixtures/netflow/v9-softflowd.bin");
 
 
-const IPFIX: &[u8] = include_bytes!("fixtures/netflow/ipfix-softflowd.bin");
+const IPFIX: &[u8] = include_bytes!("../fixtures/netflow/ipfix-softflowd.bin");
 
 
 const NOW: u64 = 1_000_000;
