@@ -1,7 +1,4 @@
-#[path = "common/private.rs"]
-mod private;
-
-
+use crate::private;
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
 use core_audit::model::NewEntry;
@@ -66,7 +63,7 @@ pub struct Rig {
     pub sink: Box<SinkFn>,
     pub port: u16,
     pub listener: Option<TcpListener>,
-    pub closed: Option<Socket>,
+    pub _closed: Option<Socket>,
 }
 
 
@@ -150,7 +147,7 @@ fn rig(timeout_ms: u64, bind: bool) -> Result<Rig, Box<dyn Error>> {
         sink: clickhouse_sink(Arc::new(engine)),
         port,
         listener,
-        closed,
+        _closed: closed,
     })
 }
 
