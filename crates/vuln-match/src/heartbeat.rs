@@ -119,12 +119,15 @@ pub fn touch_after_asset(cell: &Mutex<Heartbeat>, now_micros: u64) {
 }
 
 
-/// Adopts the health of the finished round and touches the file when it is healthy.
+/// Adopts the health of the finished round and touches the file when it is healthy; a round cut by a stop proved nothing and changes neither.
 pub fn conclude_round(cell: &Mutex<Heartbeat>, report: &RoundReport, now_micros: u64) {
+    let cut = report.stopped && report.skipped;
     let mut heartbeat = lock_heartbeat(cell);
-    heartbeat.health = adopt_health(heartbeat.health, health_of(report));
-    if heartbeat.health == Health::Healthy {
-        touch_now(&mut heartbeat, now_micros);
+    if !cut {
+        heartbeat.health = adopt_health(heartbeat.health, health_of(report));
+        if heartbeat.health == Health::Healthy {
+            touch_now(&mut heartbeat, now_micros);
+        }
     }
 }
 

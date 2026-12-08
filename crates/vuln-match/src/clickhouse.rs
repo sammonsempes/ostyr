@@ -2,12 +2,13 @@
 
 use crate::error::SourceError;
 use crate::source::{read_inventory, Call, ReadLimits, Scan};
+use crate::types::StopProbe;
 use core_clickhouse::client::{post_statement, Statement};
 use core_clickhouse::error::InsertClass;
 use core_clickhouse::reader_profile::{changed_statement, url_settings, violations};
 use metric_alerts::fetch::{agent_for, escape_param, load_fetch_settings, read_key, FetchSettings};
 use std::io::Read;
-use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 use tracing::warn;
 use ureq::Agent;
@@ -97,8 +98,8 @@ pub fn post(
 
 
 /// The reader settings and the password file are read once, here; a failure of either is `Setup`, never its text.
-pub fn read_over_http(file: &Path, tenant: &str, now_secs: i64, max_age_secs: i64) -> Result<Scan, SourceError> {
-    let settings = load_fetch_settings(file).map_err(|_source| {
+pub fn read_over_http(file: PathBuf, tenant: String, now_secs: i64, max_age_secs: i64, stop: StopProbe) -> Result<Scan, SourceError> {
+    let settings = load_fetch_settings(&file).map_err(|_source| {
         warn!("the reader settings file cannot be used");
         SourceError::Setup
     })?;
@@ -128,5 +129,5 @@ pub fn read_over_http(file: &Path, tenant: &str, now_secs: i64, max_age_secs: i6
             call.max_body_bytes.min(MAX_BODY_BYTES),
         )
     };
-    read_inventory(&profile, &send, tenant, now_secs, max_age_secs, &ReadLimits::default())
+    read_inventory(&profile, &send, &tenant, now_secs, max_age_secs, &ReadLimits::default(), &stop)
 }

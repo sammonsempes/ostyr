@@ -216,7 +216,13 @@ fn reader_in(dir: &Path, ca_line: &str) -> Result<Reader, Box<dyn std::error::Er
 
 
 fn read(reader: &Reader) -> Result<vuln_match::source::Scan, SourceError> {
-    read_over_http(&reader.file, TENANT, NOW, DEFAULT_MAX_AGE_SECONDS)
+    read_over_http(
+        reader.file.clone(),
+        TENANT.to_owned(),
+        NOW,
+        DEFAULT_MAX_AGE_SECONDS,
+        tokio::sync::watch::channel(false).1,
+    )
 }
 
 
@@ -331,7 +337,13 @@ fn a_dead_port_and_a_cut_reply_are_unavailable() -> TestResult {
 #[test]
 fn unusable_reader_settings_are_setup_and_never_name_the_password() -> TestResult {
     let dir = tempdir()?;
-    let missing = read_over_http(&dir.path().join("none.yaml"), TENANT, NOW, DEFAULT_MAX_AGE_SECONDS);
+    let missing = read_over_http(
+        dir.path().join("none.yaml"),
+        TENANT.to_owned(),
+        NOW,
+        DEFAULT_MAX_AGE_SECONDS,
+        tokio::sync::watch::channel(false).1,
+    );
     assert_eq!(missing.err(), Some(SourceError::Setup));
     let reader = reader_in(dir.path(), "")?;
     fs::remove_file(dir.path().join("reader.pass"))?;

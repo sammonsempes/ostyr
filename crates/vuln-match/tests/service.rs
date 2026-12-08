@@ -90,7 +90,7 @@ fn loaded_of(settings: &ServiceSettings) -> Result<Loaded, Box<dyn std::error::E
 }
 
 
-fn no_reader(_file: &std::path::Path, _tenant: &str, _now: i64, _max_age: i64) -> Result<Scan, SourceError> {
+fn no_reader(_file: std::path::PathBuf, _tenant: String, _now: i64, _max_age: i64, _stop: vuln_match::types::StopProbe) -> Result<Scan, SourceError> {
     Err(SourceError::Setup)
 }
 
@@ -99,7 +99,7 @@ fn inputs_of<'a>(settings: &'a ServiceSettings, loaded: &'a Loaded) -> Inputs<'a
     Inputs {
         settings,
         loaded,
-        read_source: &no_reader,
+        read_source: no_reader,
         pulse: &|| (),
     }
 }

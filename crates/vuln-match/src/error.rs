@@ -151,6 +151,8 @@ pub enum SourceError {
     Refused,
     #[error("the reader settings could not be used")]
     Setup,
+    #[error("the read stopped before it finished")]
+    Stopped,
 }
 
 
