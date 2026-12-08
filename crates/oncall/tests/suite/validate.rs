@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use oncall::error::OncallError;
 use oncall::limits::{
     MAX_DELAY_SECONDS, MAX_HOLIDAYS, MAX_LAYERS, MAX_LEVELS, MAX_NAME_LEN, MAX_OVERRIDES, MAX_PARTICIPANTS, MAX_PERIOD_DAYS, MAX_TARGETS,
@@ -9,13 +6,12 @@ use oncall::limits::{
 use oncall::load::{parse_policy, parse_schedule};
 use oncall::model::{Holiday, HolidayRule, Policy, Schedule, Target};
 use oncall::validate::{validate_policy, validate_schedule};
-use types::TestResult;
 
 
-const SCHEDULE_YAML: &str = include_str!("fixtures/schedule.yaml");
+const SCHEDULE_YAML: &str = include_str!("../fixtures/schedule.yaml");
 
 
-const POLICY_YAML: &str = include_str!("fixtures/policy.yaml");
+const POLICY_YAML: &str = include_str!("../fixtures/policy.yaml");
 
 
 fn schedule() -> Result<Schedule, Box<dyn std::error::Error>> {

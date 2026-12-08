@@ -1,15 +1,11 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use chrono::{DateTime, Utc};
 use oncall::escalation::escalation_due;
 use oncall::load::parse_policy;
 use oncall::model::EscalationState;
-use types::TestResult;
 
 
-const YAML: &str = include_str!("fixtures/policy.yaml");
+const YAML: &str = include_str!("../fixtures/policy.yaml");
 
 
 const LAST_LEVEL: usize = 2;

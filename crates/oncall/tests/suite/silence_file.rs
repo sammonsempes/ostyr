@@ -1,13 +1,5 @@
-#![cfg(target_os = "linux")]
-
-
-#[path = "common/capture.rs"]
-mod capture;
-#[path = "common/types.rs"]
-mod types;
-
-
-use capture::{Capture, ANCHOR};
+use crate::capture::{Capture, ANCHOR};
+use crate::types::TestResult;
 use chrono::{DateTime, Duration, Utc};
 use core_audit::log::{append, genesis_log};
 use core_config::error::ConfigError;
@@ -33,7 +25,6 @@ use std::sync::mpsc::channel;
 use std::sync::{Arc, LazyLock};
 use tempfile::tempdir;
 use tracing::Dispatch;
-use types::TestResult;
 
 
 const BAD_BYTES: [u8; 2] = [0xff, 0xfe];

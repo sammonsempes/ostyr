@@ -1,19 +1,15 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use oncall::error::OncallError;
 use oncall::limits::MAX_FILE_BYTES;
 use oncall::load::{load_policy, load_schedule, parse_policy, parse_schedule, read_limited};
 use oncall::model::{HolidayRule, Target};
 use std::io::{self, Read};
-use types::TestResult;
 
 
-const SCHEDULE_YAML: &str = include_str!("fixtures/schedule.yaml");
+const SCHEDULE_YAML: &str = include_str!("../fixtures/schedule.yaml");
 
 
-const POLICY_YAML: &str = include_str!("fixtures/policy.yaml");
+const POLICY_YAML: &str = include_str!("../fixtures/policy.yaml");
 
 
 const LAYER_COUNT: usize = 2;

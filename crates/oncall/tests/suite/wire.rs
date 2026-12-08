@@ -1,14 +1,10 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use oncall::error::TransportError;
 use oncall::limits::{MAX_REPLY_BYTES, MAX_REPLY_LINE_BYTES};
 use oncall::wire::{connect_first, io_error, parse_line, parse_reply, read_reply, remaining};
 use std::io::{Error, ErrorKind};
 use std::net::{SocketAddr, TcpListener};
 use std::time::{Duration, Instant};
-use types::TestResult;
 
 
 const GENEROUS: Duration = Duration::from_secs(60);

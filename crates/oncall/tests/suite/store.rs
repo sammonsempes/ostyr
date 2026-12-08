@@ -489,7 +489,7 @@ fn the_migration_is_valid_tenant_first_and_the_log_is_append_only() -> Result<()
     check_embedded(&MIGRATIONS)?;
     let sql = MIGRATIONS.first().ok_or("no migration")?.sql;
     assert!(sql.contains("PRIMARY KEY (tenant, id)") && sql.contains("PRIMARY KEY (tenant, seq)"));
-    let source = include_str!("../src/store.rs");
+    let source = include_str!("../../src/store.rs");
     assert!(!source.contains("UPDATE oncall_notifications") && !source.contains("DELETE FROM"));
     Ok(())
 }

@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use chrono::{DateTime, Duration, Utc};
 use core_config::parse::parse_document;
 use oncall::error::OncallError;
@@ -12,13 +9,12 @@ use oncall::model::{Alert, MatchKind, Matcher, Silence, SilenceFile, Window};
 use oncall::silence::{in_maintenance, is_silenced};
 use oncall::validate::validate_silences;
 use std::collections::BTreeMap;
-use types::TestResult;
 
 
-const SILENCES_YAML: &str = include_str!("fixtures/silences.yaml");
+const SILENCES_YAML: &str = include_str!("../fixtures/silences.yaml");
 
 
-const WINDOWS_YAML: &str = include_str!("fixtures/windows.yaml");
+const WINDOWS_YAML: &str = include_str!("../fixtures/windows.yaml");
 
 
 const DB_ALERTS: usize = 2;

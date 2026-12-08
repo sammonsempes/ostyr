@@ -1,12 +1,8 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use oncall::limits::{MAX_RENDER_ENTRIES, SMS_BODY_LEN};
 use oncall::model::{AlertNotice, Channel, ChannelKind};
 use oncall::render::{render, section};
 use std::collections::BTreeMap;
-use types::TestResult;
 
 
 const EXTRA: usize = 8;

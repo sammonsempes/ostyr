@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, TimeZone, Utc};
@@ -24,7 +21,6 @@ use std::error::Error;
 use std::future::{ready, Ready};
 use std::io;
 use std::rc::Rc;
-use types::TestResult;
 
 
 const STAMP: i64 = 1_700_000_000;

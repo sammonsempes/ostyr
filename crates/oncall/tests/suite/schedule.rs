@@ -1,15 +1,11 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use chrono::{DateTime, Utc};
 use oncall::load::parse_schedule;
 use oncall::model::{Override, Schedule};
 use oncall::schedule::on_call_at;
-use types::TestResult;
 
 
-const YAML: &str = include_str!("fixtures/schedule.yaml");
+const YAML: &str = include_str!("../fixtures/schedule.yaml");
 
 
 fn schedule() -> Result<Schedule, Box<dyn std::error::Error>> {
