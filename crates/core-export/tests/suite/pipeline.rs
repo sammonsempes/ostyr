@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_export::buffer::list_batches;
 use core_export::cli::sample_events;
 use core_export::config::WebhookConfig;
@@ -16,7 +13,6 @@ use std::num::ParseIntError;
 use std::path::Path;
 use tempfile::tempdir;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const FIXED_UNIX: i64 = 1_700_000_000;

@@ -1,12 +1,8 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_export::config::{load_export, parse_export, SyslogTransport, DEFAULT_APP_NAME, DEFAULT_BATCH_SIZE, DEFAULT_BUFFER_MAX_BYTES};
 use core_export::error::ExportError;
 use std::fs;
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const FULL: &str = "syslog:

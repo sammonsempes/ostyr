@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_export::ecs::{
     blank_event, to_json, DnsFields, DnsQuestion, EndpointFields, EventFields, FileFields, HashFields, HostFields, HttpBodyFields, HttpFields,
     HttpRequestFields, HttpResponseFields, JaHash, NetworkFields, OsFields, ParentFields, PeFields, ProcessFields, RegistryFields, RuleFields,
@@ -9,7 +6,6 @@ use core_export::ecs::{
 };
 use core_export::error::ExportError;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const FIXED_UNIX: i64 = 1_700_000_000;

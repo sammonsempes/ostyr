@@ -1,13 +1,9 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_export::error::ExportError;
 use core_export::types::BoxError;
 use core_export::webhook::{backoff_delay, batch_body, batches, deliver, RetryPolicy, BACKOFF_BASE, BACKOFF_CAP, MAX_ATTEMPTS};
 use std::error::Error;
 use std::time::Duration;
-use types::TestResult;
 
 
 const POLICY_ATTEMPTS: u32 = 4;

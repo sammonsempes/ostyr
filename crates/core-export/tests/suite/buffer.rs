@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_export::buffer::{
     batches_size, buffered_bytes, create_file, drain, enqueue, list_batches, next_counter, sync_path, write_batch, Enqueued, NAME_WIDTH,
 };
@@ -10,7 +7,6 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const MAX_BYTES: u64 = 1024;

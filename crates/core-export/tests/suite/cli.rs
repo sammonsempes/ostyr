@@ -1,15 +1,5 @@
-#[path = "common/http_sink.rs"]
-mod http_sink;
-#[path = "common/pki.rs"]
-mod pki;
-#[path = "common/private.rs"]
-mod private;
-#[path = "common/tls_sink.rs"]
-mod tls_sink;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::private::write_private;
+use crate::types::TestResult;
 use core_audit::log::{append, genesis_log};
 use core_config::reload::{ReloadContext, ReloadEngine};
 use core_config::secret::SecretRef;
@@ -19,7 +9,6 @@ use core_export::error::ExportError;
 use core_export::reload::open_export_engine;
 use core_export::types::BoxError;
 use core_export::webhook::RetryPolicy;
-use private::write_private;
 use std::fs;
 use std::io;
 use std::net::{TcpListener, UdpSocket};
@@ -27,7 +16,6 @@ use std::path::Path;
 use std::time::Duration;
 use tempfile::tempdir;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const FIXED_UNIX: i64 = 1_700_000_000;
@@ -122,7 +110,7 @@ fn run_rejects_bad_arguments() -> TestResult {
 #[test]
 fn run_sends_to_the_webhook_with_the_resolved_token() -> TestResult {
     let dir = tempdir()?;
-    let http_sink::HttpSink { port, bodies } = http_sink::spawn_http_sink(None, vec![STATUS_OK])?;
+    let crate::http_sink::HttpSink { port, bodies } = crate::http_sink::spawn_http_sink(None, vec![STATUS_OK])?;
     let config = dir.path().join("export.yaml");
     fs::write(
         &config,
@@ -172,8 +160,8 @@ fn engine_for(path: &Path) -> Result<ReloadEngine<ExportConfig>, Box<dyn std::er
 #[test]
 fn run_sends_otlp_with_the_token_from_a_file_and_audits_to_a_file() -> TestResult {
     let dir = tempdir()?;
-    let authority = pki::test_pki()?;
-    let http_sink::HttpSink { port, bodies } = http_sink::spawn_http_sink(Some(authority.server_config.clone()), vec![STATUS_OK])?;
+    let authority = crate::pki::test_pki()?;
+    let crate::http_sink::HttpSink { port, bodies } = crate::http_sink::spawn_http_sink(Some(authority.server_config.clone()), vec![STATUS_OK])?;
     let token = dir.path().join("token");
     write_private(&token, "tok\n")?;
     let ca = dir.path().join("ca.pem");
@@ -385,10 +373,10 @@ fn syslog_over_udp_sends_one_datagram_per_event() -> TestResult {
 #[test]
 fn syslog_over_tls_delivers_framed_messages() -> TestResult {
     let dir = tempdir()?;
-    let authority = pki::test_pki()?;
+    let authority = crate::pki::test_pki()?;
     let ca_file = dir.path().join("ca.pem");
     fs::write(&ca_file, &authority.ca_pem)?;
-    let tls_sink::TlsSink { address, received } = tls_sink::spawn_tls_sink(authority.server_config.clone())?;
+    let crate::tls_sink::TlsSink { address, received } = crate::tls_sink::spawn_tls_sink(authority.server_config.clone())?;
     let config = parse_export(
         &format!("syslog:\n  address: {address}\n  hostname: srv1\n  ca_file: {}\n", ca_file.display()),
         "export.yaml",

@@ -1,14 +1,10 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_audit::log::open_file_log;
 use core_audit::model::Outcome;
 use core_config::reload::{reload_entry, ReloadContext, MAX_DIFF_CHARS};
 use core_export::cli::audit_into;
 use std::fs;
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const SECRET: &str = "s3cret-value";
