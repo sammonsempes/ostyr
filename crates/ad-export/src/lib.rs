@@ -5,8 +5,10 @@
 pub mod child;
 pub mod cli;
 pub mod credential;
+pub mod entry;
 pub mod error;
 pub mod isolate;
 pub mod request;
 pub mod settings;
+pub mod sid;
 pub mod types;
