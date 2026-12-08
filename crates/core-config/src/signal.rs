@@ -168,7 +168,7 @@ pub fn spawn_named(body: ReloadBody) -> io::Result<JoinHandle<()>> {
 }
 
 
-/// Starts the reload thread through `spawn`; a refusal closes the stream and keeps only the error kind, with the OS number logged.
+/// Starts the reload thread through `spawn`; a refusal drops the body, and with it the stream (unregistered), and keeps only the error kind, with the OS number logged.
 pub fn start_reload_thread<Config: Send + Sync + 'static>(
     stream: Signals,
     engine: Arc<ReloadEngine<Config>>,
@@ -179,13 +179,12 @@ pub fn start_reload_thread<Config: Send + Sync + 'static>(
     let body = reload_body(stream, engine, Arc::clone(&in_flight));
     spawn(body)
         .map(|thread| SignalGuard {
-            handle: handle.clone(),
+            handle,
             thread: Some(thread),
             in_flight,
             drop_join_polls: DROP_JOIN_POLLS,
         })
         .map_err(|refused| {
-            handle.close();
             let os_error = refused.raw_os_error();
             warn!(?os_error, "the reload thread was refused");
             io::Error::new(refused.kind(), SPAWN_REFUSED_TEXT)

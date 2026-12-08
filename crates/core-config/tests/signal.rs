@@ -111,6 +111,7 @@ fn a_refused_thread_is_a_named_error_and_no_hangup_reaches_the_engine() -> TestR
     thread::sleep(SETTLE);
     assert_eq!(retention(&engine).as_deref(), Some("30d"));
     assert!(entries(&recorded)?.is_empty());
+    assert_eq!(Arc::strong_count(&engine), 1);
     Ok(())
 }
 
