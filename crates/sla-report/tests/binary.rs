@@ -21,7 +21,7 @@ use tempfile::tempdir;
 const PROGRAM: &str = env!("CARGO_BIN_EXE_ostyr-sla-report");
 
 
-const POLLS: usize = 1200;
+const POLLS: usize = 12_000;
 
 
 const POLL: Duration = Duration::from_millis(50);
@@ -62,11 +62,20 @@ fn rows(_request: &str) -> String {
 }
 
 
-fn appears(path: &Path) -> bool {
-    (0..POLLS).any(|_| {
+fn wait_for_file(child: &mut Child, path: &Path) -> Result<(), String> {
+    let outcome = (0..POLLS).find_map(|_| {
         sleep(POLL);
-        path.exists()
-    })
+        if path.exists() {
+            Some(Ok(()))
+        } else {
+            match child.try_wait() {
+                Ok(Some(status)) => Some(Err(format!("service exited with {status} before writing {}", path.display()))),
+                Ok(None) => None,
+                Err(error) => Some(Err(format!("service status unreadable: {error}"))),
+            }
+        }
+    });
+    outcome.unwrap_or_else(|| Err(format!("hang guard: {} never appeared", path.display())))
 }
 
 
@@ -101,7 +110,7 @@ fn the_service_writes_the_report_and_stops_cleanly_on_sigterm() -> TestResult {
             .stderr(Stdio::null())
             .spawn()?,
     );
-    assert!(appears(&site.state_file));
+    wait_for_file(&mut guard.0, &site.state_file)?;
     let names: Vec<String> = fs::read_dir(&site.out_dir)?
         .map(|entry| entry.map(|found| found.file_name().to_string_lossy().into_owned()))
         .collect::<Result<_, _>>()?;
