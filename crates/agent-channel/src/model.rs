@@ -19,6 +19,27 @@ use tokio_rustls::TlsAcceptor;
 use tonic::Status;
 
 
+/// One word per `agent_command::model::Action` variant (F083A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandKind {
+    Ping,
+    CollectStatus,
+    Isolate,
+    Kill,
+    RunScript,
+    Update,
+    Uninstall,
+    ChangePolicy,
+    InstallUpdates,
+    Reboot,
+    OpenShell,
+    Stop,
+    Quarantine,
+    RestoreQuarantine,
+    Scan,
+}
+
+
 pub const SETTINGS_SECTION: &str = "channel_settings";
 
 

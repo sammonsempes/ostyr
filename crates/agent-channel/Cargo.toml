@@ -25,6 +25,7 @@ rustls-pki-types = { version = "1", features = ["std"] }
 same-file = "1.0.6"
 secrecy = "0.10.3"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 socket2 = "0.6"
 sys-windows = { path = "../sys-windows" }
 tempfile = "3"
@@ -56,7 +57,6 @@ ed25519-dalek = "3"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "test-util", "signal"] }
-serde_json = "1"
 tracing-subscriber = "0.3"
 
 [lints]

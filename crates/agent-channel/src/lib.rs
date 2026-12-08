@@ -10,6 +10,7 @@ pub mod error;
 pub mod identity;
 pub mod limits;
 pub mod model;
+pub mod outcome;
 pub mod presence;
 pub mod proto;
 pub mod proxy;
