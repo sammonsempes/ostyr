@@ -72,7 +72,7 @@ pub fn parse_arguments(arguments: &[String]) -> Result<(Request, Limits), CliErr
 }
 
 
-/// Runs the hook and writes one outcome line: `ok <text>`, `child_failed`, `timeout` or `program_refused`; the exit code tells them apart.
+/// Runs the hook and writes one outcome line: `ok <text>`, `child_failed`, `child_unwaitable`, `timeout` or `program_refused`; the exit code tells them apart.
 pub fn run_cli(arguments: &[String], out: &mut dyn Write, isolation: &Isolation) -> io::Result<u8> {
     match parse_arguments(arguments) {
         Err(usage) => writeln!(out, "{usage}").map(|()| EXIT_USAGE),
@@ -80,6 +80,7 @@ pub fn run_cli(arguments: &[String], out: &mut dyn Write, isolation: &Isolation)
             Ok(reply) => writeln!(out, "ok {}", reply.text).map(|()| 0),
             Err(ChildError::Failed) => writeln!(out, "child_failed").map(|()| EXIT_OUTCOME_FAILED),
             Err(ChildError::Timeout) => writeln!(out, "timeout").map(|()| EXIT_OUTCOME_FAILED),
+            Err(ChildError::Unwaitable) => writeln!(out, "child_unwaitable").map(|()| EXIT_OUTCOME_FAILED),
             Err(ChildError::Program) => writeln!(out, "program_refused").map(|()| EXIT_OUTCOME_FAILED),
         },
     }

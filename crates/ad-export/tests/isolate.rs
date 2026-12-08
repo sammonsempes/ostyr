@@ -4,7 +4,10 @@ mod types;
 
 
 use ad_export::error::ChildError;
-use ad_export::isolate::{run_frame, run_isolated, spawn_child, Isolation, Limits, PRLIMIT_PROGRAM, REPLY_MAX_BYTES};
+use ad_export::isolate::{
+    require_waitable, run_frame, run_frame_with, run_isolated, sigchld_ignored, spawn_child, Isolation, Limits, PRLIMIT_PROGRAM, PROC_STATUS,
+    REPLY_MAX_BYTES,
+};
 use ad_export::request::{encode_frame, Reply, Request};
 use std::fs;
 use std::io;
@@ -48,7 +51,7 @@ const POLLS: u64 = 1_000;
 const POLL_MILLIS: u64 = 10;
 
 
-const BIG_TEXT: usize = 5_000;
+const BIG_TEXT: usize = 140_000;
 
 
 const HANG_GUARD_SECONDS: u64 = 120;
@@ -370,8 +373,21 @@ fn a_non_zero_exit_is_a_failure_even_with_a_good_reply() -> TestResult {
 }
 
 
+fn guarded_unit(job: fn() -> TestResult) -> TestResult {
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || sender.send(job().map_err(|error| error.to_string())));
+    receiver.recv_timeout(Duration::from_secs(HANG_GUARD_SECONDS))??;
+    Ok(())
+}
+
+
 #[test]
 fn the_request_is_in_no_command_line_or_environment_and_a_dropped_guard_leaves_no_process() -> TestResult {
+    guarded_unit(request_stays_private)
+}
+
+
+fn request_stays_private() -> TestResult {
     let dir = work_dir()?;
     let isolation = fake(dir.path(), "echo $$ > \"$0.pid\"\nsleep 3600")?;
     let marker = format!("REQUESTMARKER{}", std::process::id());
@@ -386,5 +402,67 @@ fn the_request_is_in_no_command_line_or_environment_and_a_dropped_guard_leaves_n
     drop(stdout);
     drop(guard);
     assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    Ok(())
+}
+
+
+const PIPE_BUFFER_BYTES: usize = 65_536;
+
+
+const BIG_FRAME_BYTES: usize = 100_000;
+
+
+#[test]
+fn a_child_that_never_reads_its_stdin_ends_at_the_deadline_not_in_a_blocked_write() -> TestResult {
+    let dir = work_dir()?;
+    let isolation = fake(dir.path(), "exec sleep 3600")?;
+    let frame = frame_of(&echo(&"x".repeat(BIG_FRAME_BYTES)))?;
+    assert!(frame.len() > PIPE_BUFFER_BYTES);
+    let reply = guarded_frame(&isolation, &short(), &frame)?;
+    assert_eq!(reply, Err(ChildError::Timeout));
+    Ok(())
+}
+
+
+#[test]
+fn sigchld_ignored_is_refused_and_a_normal_status_file_is_not() -> TestResult {
+    let dir = work_dir()?;
+    let set = dir.path().join("set");
+    let clear = dir.path().join("clear");
+    let none = dir.path().join("none");
+    let bad = dir.path().join("bad");
+    fs::write(&set, "Name:\tx\nSigIgn:\t0000000000010000\n")?;
+    fs::write(&clear, "SigIgn:\t0000000000000001\n")?;
+    fs::write(&none, "Name:\tx\n")?;
+    fs::write(&bad, "SigIgn:\tzz\n")?;
+    assert_eq!(sigchld_ignored(&set), Ok(true));
+    assert_eq!(sigchld_ignored(&clear), Ok(false));
+    assert_eq!(sigchld_ignored(&none), Err(ChildError::Unwaitable));
+    assert_eq!(sigchld_ignored(&bad), Err(ChildError::Unwaitable));
+    assert_eq!(sigchld_ignored(&dir.path().join("absent")), Err(ChildError::Unwaitable));
+    assert_eq!(sigchld_ignored(Path::new(PROC_STATUS)), Ok(false));
+    assert_eq!(require_waitable(&clear), Ok(()));
+    assert_eq!(require_waitable(&set), Err(ChildError::Unwaitable));
+    let marker = dir.path().join("spawned");
+    let isolation = fake(dir.path(), &format!("echo x > {}", marker.display()))?;
+    let refused = run_frame_with(&set, &isolation, &generous(), &frame_of(&echo("x"))?);
+    assert_eq!(refused, Err(ChildError::Unwaitable));
+    assert!(!marker.exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_binary_run_with_sigchld_ignored_reports_child_unwaitable() -> TestResult {
+    let output = Command::new("/usr/bin/env")
+        .arg("--ignore-signal=CHLD")
+        .arg(env!("CARGO_BIN_EXE_ad_export"))
+        .arg("echo")
+        .arg("hello")
+        .output()?;
+    assert_eq!(String::from_utf8(output.stdout)?.trim(), "child_unwaitable");
+    assert!(!output.status.success());
+    let normal = Command::new(env!("CARGO_BIN_EXE_ad_export")).arg("echo").arg("hello").output()?;
+    assert_eq!(String::from_utf8(normal.stdout)?.trim(), "ok hello");
     Ok(())
 }
