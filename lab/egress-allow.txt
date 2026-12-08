@@ -36,3 +36,8 @@ go.dev
 proxy.golang.org
 sum.golang.org
 storage.googleapis.com
+packagecloud.io
+d3fo0g5hm7lbuv.cloudfront.net
+cdn-hub.crowdsec.net
+hub-data.crowdsec.net
+version.crowdsec.net

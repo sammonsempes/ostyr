@@ -213,9 +213,11 @@ readonly UID_CEILING=65534
 readonly WAF_UID_FLOOR=60706
 readonly WAF_UID_CEILING=61183
 readonly GROUP_WAF="waf wafapply"
+readonly GROUP_CROWDSEC="crowdsec crowdsecinit"
+readonly CROWDSEC_UID=61182
 
 uid_lines_are_valid() {
-    awk -v group=" $GROUP_65532 " -v wafgroup=" $GROUP_WAF " -v floor="$UID_FLOOR" -v ceiling="$UID_CEILING" -v wafFloor="$WAF_UID_FLOOR" -v wafCeiling="$WAF_UID_CEILING" '
+    awk -v group=" $GROUP_65532 " -v wafgroup=" $GROUP_WAF " -v csgroup=" $GROUP_CROWDSEC " -v csUid="$CROWDSEC_UID" -v floor="$UID_FLOOR" -v ceiling="$UID_CEILING" -v wafFloor="$WAF_UID_FLOOR" -v wafCeiling="$WAF_UID_CEILING" '
         {
             if ($3 == "-") {
                 if ($2 == "ostyr-platform:local" && $1 != "platform" && $1 != "web") bad = 1
@@ -225,7 +227,7 @@ uid_lines_are_valid() {
             uid = parts[1] + 0
             if (parts[1] !~ /^[0-9]+$/ || parts[1] != parts[2]) bad = 1
             if (uid >= wafFloor && uid <= wafCeiling) {
-                if (uid != wafCeiling || index(wafgroup, " " $1 " ") == 0) bad = 1
+                if (!((uid == wafCeiling && index(wafgroup, " " $1 " ") > 0) || (uid == csUid && index(csgroup, " " $1 " ") > 0))) bad = 1
             } else if (uid == 65532) {
                 if (index(group, " " $1 " ") == 0) bad = 1
             } else {
@@ -247,6 +249,57 @@ uid_pin_handles_the_waf_range() {
     uid_lines_are_valid <<<"$good" && uid_lines_are_valid <<<$'waf x 61183:61183' \
         && ! uid_lines_are_valid <<<$'other x 61183:61183' && ! uid_lines_are_valid <<<$'waf x 60706:60706' && ! uid_lines_are_valid <<<$'waf x 61000:61000' \
         && ! uid_lines_are_valid <<<$'waf x 61184:61184' && ! uid_lines_are_valid <<<$'waf x 61183:61182'
+}
+
+readonly CROWDSEC_DOCKERFILE="${STATIC_TEST_CROWDSEC_DOCKERFILE:-$COMPOSE_DIR/image/crowdsec.Dockerfile}"
+readonly CROWDSEC_CONFIG_DIR="$CONFIG_DIR/crowdsec"
+readonly CROWDSEC_BASELINE_FILE="${STATIC_TEST_CROWDSEC_BASELINE_FILE:-$COMPOSE_DIR/../../lab/images/crowdsec-hub-baseline.raw}"
+readonly LAB_DATA_MANIFEST="$COMPOSE_DIR/../../lab/images/waf-crowdsec/data-files.sha256"
+readonly CROWDSEC_DEB_DIGEST=d534ad21e6eed3d82a8fd748fa19f34970e95bfccd99735c0ebebcbad1e6366e
+readonly CROWDSEC_HUB_INDEX_DIGEST=f56e45c64a3fcaabf8e8487cfe1360f1d70f67a77c8e8ebf7d9cb5e9ac5f4472
+readonly CROWDSEC_DOCKERFILE_DIGEST=c45726dcb5e38fe68baaf27e705c64656af7472984987ec46298e1c885f1e813
+readonly CROWDSEC_CONFIG_DIGEST=56f04a35a6e05c4659831457132833803a91dc0e76cfb2ce2474618ff8619f66
+readonly CROWDSEC_PROFILES_DIGEST=90c74b8445487a51c5fedb5a79394a5db8385441182d1e3f7f90e6a5718a5cfc
+readonly CROWDSEC_CONSOLE_DIGEST=579db4ec8d0ef669bb11c6f88a198952cf8c356a09aab799c271c22f39dfadae
+readonly CROWDSEC_APPSEC_DIGEST=1b8a8bc5138cc5faca2a84d419c48ff1c79d725870b3f4a7e31c89f41566769c
+
+crowdsec_uid_pinned() {
+    local ids
+    ids="$(grep -oE '\b6[0-9]{4}\b' "$CROWDSEC_DOCKERFILE" | sort -u | tr '\n' ' ')"
+    [[ "$ids" == "$CROWDSEC_UID " ]] \
+        && uid_lines_are_valid <<<$'crowdsec ostyr-crowdsec:local 61182:61182\ncrowdsecinit ostyr-crowdsec:local 61182:61182\nwaf x 61183:61183' \
+        && ! uid_lines_are_valid <<<$'waf x 61182:61182' && ! uid_lines_are_valid <<<$'crowdsec x 61183:61183' && ! uid_lines_are_valid <<<$'other x 61182:61182' \
+        && ! uid_lines_are_valid <<<$'crowdsec x 61181:61181' && ! uid_lines_are_valid <<<$'crowdsec x 61182:61183'
+}
+
+crowdsec_image_is_pinned() {
+    local fetch
+    fetch="$(sed -n '/^fetch_crowdsec_deb() {/,/^}/p' "$BUILD_FILE")"
+    [[ "$(sha256sum <"$CROWDSEC_DOCKERFILE" | cut -d' ' -f1)" == "$CROWDSEC_DOCKERFILE_DIGEST" ]] \
+        && [[ "$(awk -F'\t' '$1 == "waf-crowdsec-deb" {print $2}' "$PINS_FILE")" == "$CROWDSEC_DEB_DIGEST" ]] \
+        && [[ "$(awk -F'\t' '$1 == "waf-hub-index" {print $2}' "$PINS_FILE")" == "$CROWDSEC_HUB_INDEX_DIGEST" ]] \
+        && [[ "$(awk -F'\t' '$1 == "ubuntu-index" {print $2}' "$PINS_FILE")" == "$UBUNTU_INDEX_DIGEST" ]] \
+        && grep -qxF "FROM ubuntu:24.04@sha256:$UBUNTU_INDEX_DIGEST" "$CROWDSEC_DOCKERFILE" \
+        && grep -qF "echo \"$CROWDSEC_DEB_DIGEST  /tmp/crowdsec.deb\" | sha256sum --check -" "$CROWDSEC_DOCKERFILE" \
+        && grep -qF "echo \"$CROWDSEC_HUB_INDEX_DIGEST  /etc/crowdsec/hub/.index.json\" | sha256sum --check -" "$CROWDSEC_DOCKERFILE" \
+        && grep -qxF 'RUN cscli hub list -o raw | diff -u /tmp/hub-baseline.raw - && rm /tmp/hub-baseline.raw' "$CROWDSEC_DOCKERFILE" \
+        && [[ -z "$(grep -iE 'packagecloud|apt-get|apt |sources.list|gpg|curl|wget|VOLUME|console enroll|capi register|hub upgrade' "$CROWDSEC_DOCKERFILE" || true)" ]] \
+        && [[ "$(grep -c '^CMD ' "$CROWDSEC_DOCKERFILE")" -eq 1 ]] && grep -qxF 'CMD ["/usr/bin/crowdsec", "-c", "/etc/crowdsec/config.yaml"]' "$CROWDSEC_DOCKERFILE" \
+        && grep -qxF '    sha256="$(pin_field "$CROWDSEC_DEB_PIN_ROW" 2)"' <<<"$fetch" && grep -qxF '    if [[ "$(digest_of "$private")" != "$sha256" ]]; then' <<<"$fetch" \
+        && grep -qxF '    docker build -t ostyr-crowdsec:local "$OUT_DIR/crowdsec"' "$BUILD_FILE" && grep -qxF 'readonly CROWDSEC_DEB_PIN_ROW=waf-crowdsec-deb' "$BUILD_FILE" \
+        && [[ "$(diff <(grep -v GeoLite2 "$LAB_DATA_MANIFEST") "$CROWDSEC_CONFIG_DIR/data-files.sha256" | wc -l)" -eq 0 ]] \
+        && [[ "$(wc -l <"$CROWDSEC_BASELINE_FILE")" -gt 1 && "$(head -n 1 "$CROWDSEC_BASELINE_FILE")" == 'name,status,version,description,type' ]]
+}
+
+crowdsec_offline() {
+    local dir="$CROWDSEC_CONFIG_DIR"
+    [[ "$(sha256sum <"$dir/config.yaml" | cut -d' ' -f1)" == "$CROWDSEC_CONFIG_DIGEST" && "$(sha256sum <"$dir/profiles.yaml" | cut -d' ' -f1)" == "$CROWDSEC_PROFILES_DIGEST" \
+        && "$(sha256sum <"$dir/console.yaml" | cut -d' ' -f1)" == "$CROWDSEC_CONSOLE_DIGEST" && "$(sha256sum <"$dir/appsec.yaml" | cut -d' ' -f1)" == "$CROWDSEC_APPSEC_DIGEST" ]] \
+        && [[ -z "$(find "$dir" -mindepth 1 ! -name config.yaml ! -name profiles.yaml ! -name console.yaml ! -name appsec.yaml ! -name data-files.sha256 -print)" ]] \
+        && [[ -z "$(grep -rE 'online_client|enroll|capi|forwarded_for_headers: true|0\.0\.0\.0|(^| )decisions:|duration:|enabled: true|share_[a-z_]*: true|log_media: file' "$dir" || true)" ]] \
+        && grep -qxF '  log_media: stdout' "$dir/config.yaml" && grep -qxF '    use_forwarded_for_headers: false' "$dir/config.yaml" && grep -qxF '    listen_uri: 172.29.75.11:8081' "$dir/config.yaml" \
+        && grep -qxF 'listen_addr: 172.29.75.11:7422' "$dir/appsec.yaml" && grep -qxF '  enabled: false' "$dir/config.yaml" && grep -qxF '    max_items: 5000' "$dir/config.yaml" \
+        && grep -qxF '    max_age: 7d' "$dir/config.yaml" && grep -qxF '  db_path: /var/lib/crowdsec/db/crowdsec.db' "$dir/config.yaml"
 }
 
 grc_files_are_pinned() {
@@ -2125,6 +2178,9 @@ expect "build.sh refuses a Go toolchain whose SHA-256 differs from the pins.tsv 
 expect "build.sh makes the WAF state directories 0700 even under umask 022 (the real staging function run in scratch)" waf_state_dirs_are_private
 expect "the real init.sh writes secrets/waf with the golden routes and settings, a P-256 front certificate for the host alone, exact owners, modes and links, and refuses each deviation" waf_files_match_golden
 expect "the uid pin admits the waf group at 61183 and nothing else in 60706 to 61183" uid_pin_handles_the_waf_range
+expect "the CrowdSec image is pinned: Ubuntu digest, package and hub index digests, no package source, no console, hub baseline and data manifest checked at build" crowdsec_image_is_pinned
+expect "the CrowdSec configuration is offline: no online client, no console, no hub update at start, Prometheus off, stdout, LAPI and AppSec on 172.29.75.11, no decisions" crowdsec_offline
+expect "the CrowdSec uid 61182 joins the 60706 to 61183 range for crowdsec and crowdsecinit only and is the only uid of the image" crowdsec_uid_pinned
 expect "init.sh makes the zitadel certificate, masterkey, database password, database file and placeholders" zitadel_init_secrets_are_made
 expect "the zitadel PostgreSQL role has no privilege, a connection limit, its own database and one hba line on its own network" zitadel_postgres_role_is_least_privilege
 expect "pg_hba admits one role on one database" test "$(grep -c '^hostssl ostyr ostyr_service all scram-sha-256$' "$COMPOSE_DIR/config/pg_hba.conf")" -eq 1
