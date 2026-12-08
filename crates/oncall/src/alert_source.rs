@@ -50,8 +50,8 @@ pub const INVALID_ID_TEXT: &str = "invalid";
 /// Params: `$2` limit, `$3` the tenant's `added_at` (epoch if none): rows queued since, in arrival order, joined to alerts (`GET_SQL` columns).
 pub const UNRECORDED_SQL: &str = "SELECT a.id, a.rule_id, a.rule_title, a.severity, a.event_time, a.created::text, COALESCE(a.host_name, ''), \
     COALESCE(a.user_name, ''), a.event_ids::text, a.summary, a.summary_truncated::text, a.summary_original_bytes::text \
-    FROM alert_outbox o JOIN alerts a ON a.tenant = o.tenant AND a.id = o.id \
-    WHERE o.tenant = $1 AND o.queued_at >= LEAST($3::text::timestamptz, now()) ORDER BY o.seq LIMIT $2::text::bigint";
+    FROM alert_outbox o CROSS JOIN LATERAL (SELECT * FROM alerts al WHERE al.tenant = o.tenant AND al.id = o.id LIMIT 1) a \
+    WHERE o.tenant = $1 AND o.queued_at + interval '0 seconds' >= LEAST($3::text::timestamptz, now()) ORDER BY o.seq LIMIT $2::text::bigint";
 
 
 /// One transaction: opens the alert unless its source alert is recorded or a live one has the key, stores details, consumes the outbox row; answers (opened, already).
@@ -83,8 +83,8 @@ pub const PURGE_SQL: &str = "WITH RECURSIVE held AS (SELECT 1 FROM oncall_poller
 
 
 /// Params: `$2` the tenant's `added_at`, `$3` limit. Consumes the tenant's outbox rows queued before `added_at` (never later than now); answers the number consumed.
-pub const SKIP_SQL: &str = "WITH gone AS (DELETE FROM alert_outbox WHERE tenant = $1 AND id IN (SELECT id FROM alert_outbox \
-    WHERE tenant = $1 AND queued_at < LEAST($2::text::timestamptz, now()) ORDER BY queued_at LIMIT $3::text::bigint) RETURNING 1) \
+pub const SKIP_SQL: &str = "WITH gone AS (DELETE FROM alert_outbox WHERE ctid = ANY(ARRAY(SELECT ctid FROM alert_outbox \
+    WHERE tenant = $1 AND queued_at < LEAST($2::text::timestamptz, now()) ORDER BY queued_at LIMIT $3::text::bigint)) RETURNING 1) \
     SELECT count(*)::text FROM gone";
 
 
