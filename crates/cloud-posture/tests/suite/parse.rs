@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cloud_posture::error::ParseError;
 use cloud_posture::limits::{Limits, CEILING_MAX_BYTES};
 use cloud_posture::model::{Findings, Severity, Skipped, Status};
@@ -11,7 +8,6 @@ use core_pg::scope::tenant_of;
 use serde_json::{json, Value};
 use std::error::Error;
 use std::io::Read;
-use types::TestResult;
 
 
 const TENANT: &str = "lab";

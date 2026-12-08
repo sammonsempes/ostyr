@@ -1,14 +1,10 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cloud_posture::declarations::{
     load_declarations, parse_declarations, valid_kubeconfig_path, MAX_CLUSTERS, MAX_DECLARATION_BYTES, MAX_KUBECONFIG_PATH_BYTES,
 };
 use cloud_posture::error::DeclarationError;
 use core_pg::scope::tenant_of;
 use std::path::Path;
-use types::TestResult;
 
 
 fn parse_declarations_in(text: &str) -> Result<cloud_posture::model::Declarations, DeclarationError> {

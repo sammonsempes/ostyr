@@ -1,15 +1,10 @@
-#![cfg(unix)]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cloud_posture::kubeconfig::{
     add_seals, check_content, create_memfd, read_checked, seal_bytes, seal_with, write_bytes, MAX_ENTRIES, MAX_KUBECONFIG_BYTES,
 };
 use cloud_posture::model::KubeconfigFault;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use types::TestResult;
 
 
 const GOOD: &str = "apiVersion: v1\nkind: Config\npreferences: {}\nclusters:\n- name: a\n  cluster:\n    server: https://127.0.0.1:6443\n    certificate-authority-data: AAAA\n\

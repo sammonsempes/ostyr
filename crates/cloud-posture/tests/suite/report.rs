@@ -1,10 +1,6 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cloud_posture::model::{Finding, Severity, Status};
 use cloud_posture::report::fail_line;
-use types::TestResult;
 
 
 const CUT: usize = 7;
