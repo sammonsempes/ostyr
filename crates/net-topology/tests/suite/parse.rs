@@ -1,15 +1,9 @@
-#[path = "common/reader.rs"]
-mod reader;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::reader::FailingReader;
+use crate::types::TestResult;
 use net_topology::error::ParseError;
 use net_topology::limits::Limits;
 use net_topology::lldp::{normal_mac, parse_buffer, parse_lldpd};
 use net_topology::model::{IdSubtype, NeighbourId, Parsed};
-use reader::FailingReader;
-use types::TestResult;
 
 
 const NOW: i64 = 1_700_000_000;
@@ -231,7 +225,7 @@ fn deep_nesting_yields_no_neighbour_and_no_overflow() -> TestResult {
 
 #[test]
 fn the_single_object_json_form_is_refused_as_malformed() -> TestResult {
-    let plain = include_bytes!("fixtures/lldpd-json.json");
+    let plain = include_bytes!("../fixtures/lldpd-json.json");
     let error = parse_lldpd(plain.as_slice(), HOST, NOW, &Limits::default()).err().ok_or("accepted")?;
     assert!(matches!(error, ParseError::Malformed { .. }));
     Ok(())
@@ -240,7 +234,7 @@ fn the_single_object_json_form_is_refused_as_malformed() -> TestResult {
 
 #[test]
 fn the_live_json0_fixture_is_one_link_to_the_client() -> TestResult {
-    let live = include_bytes!("fixtures/lldpd-json0.json");
+    let live = include_bytes!("../fixtures/lldpd-json0.json");
     let parsed = parse_lldpd(live.as_slice(), HOST, NOW, &Limits::default())?;
     let observation = parsed.observations.first().ok_or("no observation")?;
     assert_eq!(skip_counts(&parsed), (1, 0, 0));

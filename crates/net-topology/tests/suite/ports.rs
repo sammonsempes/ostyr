@@ -1,15 +1,9 @@
-#[path = "common/reader.rs"]
-mod reader;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::reader::FailingReader;
+use crate::types::TestResult;
 use net_topology::error::ParseError;
 use net_topology::limits::Limits;
 use net_topology::lldp::parse_lldpd_port;
 use net_topology::ports::{parse_ports, valid_port};
-use reader::FailingReader;
-use types::TestResult;
 
 
 const NOW: i64 = 1_700_000_000;
@@ -49,7 +43,7 @@ fn parse(text: &str) -> Result<net_topology::ports::PortList, ParseError> {
 
 #[test]
 fn the_live_interfaces_report_parses() -> TestResult {
-    let live = include_bytes!("fixtures/lldpd-json0-interfaces.json");
+    let live = include_bytes!("../fixtures/lldpd-json0-interfaces.json");
     let list = parse_ports(live.as_slice(), &Limits::default())?;
     assert!(list.ports.iter().any(|port| port == "vx0"));
     assert_eq!(list.invalid_ports + list.unreadable_ports, 0);

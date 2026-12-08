@@ -1,13 +1,9 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use net_topology::collect::{charge_of, collect_host, failure_of, run_failure_category, PortFailure};
 use net_topology::error::ParseError;
 use net_topology::limits::{Limits, MAX_HOST_READ_BYTES_CEILING};
 use net_topology::model::RunFailure;
 use std::time::{Duration, Instant};
-use types::TestResult;
 
 
 const NOW: i64 = 1_700_000_000;
@@ -256,7 +252,7 @@ fn five_hundred_full_ports_stop_at_the_budget_under_an_address_space_limit() -> 
         .arg(MEMORY_LIMIT_ARGUMENT)
         .arg("--")
         .arg(std::env::current_exe()?)
-        .args(["--exact", "memory_limited_child_stops_at_the_host_budget", "--test-threads=1"])
+        .args(["--exact", "collect::memory_limited_child_stops_at_the_host_budget", "--test-threads=1"])
         .env(MEMORY_LIMIT_ENV, "1")
         .output()?;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
