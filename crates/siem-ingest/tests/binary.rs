@@ -1,3 +1,5 @@
+#[path = "common/guard.rs"]
+mod guard;
 mod nats_stub;
 #[path = "common/private.rs"]
 mod private;
@@ -8,6 +10,7 @@ use core_audit::log::{append, genesis_log};
 use core_audit::model::NewEntry;
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::reload::{reload, ReloadOutcome};
+use guard::{exit_status, stderr_text, Spawned};
 use nats_stub::{kill_connections, start_stub, wait_until, Queued, Stub};
 use private::write_private;
 use siem_ingest::error::ServeError;
@@ -190,6 +193,13 @@ fn refused_with(output: &Output, marker: &str) -> Result<(), Box<dyn Error + Sen
 }
 
 
+pub fn stdout_text(spawned: &mut Spawned) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let mut text = String::new();
+    spawned.child.stdout.take().ok_or("no stdout")?.read_to_string(&mut text)?;
+    Ok(text)
+}
+
+
 fn signal(child: &Child, name: &str) -> Result<(), Box<dyn Error + Send + Sync>> {
     let status = Command::new("kill").arg(format!("-{name}")).arg(child.id().to_string()).status()?;
     assert!(status.success());
@@ -211,14 +221,15 @@ fn eventually(check: impl Fn() -> bool) -> Result<(), Box<dyn Error + Send + Syn
 }
 
 
-fn spawn_service(settings: &Path) -> Result<Child, Box<dyn Error + Send + Sync>> {
-    Ok(Command::new(PROGRAM)
+fn spawn_service(settings: &Path) -> Result<Spawned, Box<dyn Error + Send + Sync>> {
+    let child = Command::new(PROGRAM)
         .arg(settings)
         .env("RUST_LOG", "info")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()?)
+        .spawn()?;
+    Ok(Spawned { child })
 }
 
 
@@ -304,16 +315,14 @@ fn the_service_stores_two_tenants_reloads_on_sighup_and_exits_zero_on_sigterm() 
         settings_text(lab.stub.port, clickhouse_port, lab.dir.path(), RELOADED_AGE, Some(&lab.audit)),
     )?;
     fs::rename(&staging, &lab.settings)?;
-    signal(&child, "HUP")?;
+    signal(&child.child, "HUP")?;
     eventually(|| fs::read_to_string(&lab.audit).is_ok_and(|text| text.contains("max_batch_age_seconds")))?;
     let audit = fs::read_to_string(&lab.audit)?;
     assert!(audit.contains(&format!(r#""tenant":"{AUDIT_TENANT}""#)), "{audit}");
-    signal(&child, "TERM")?;
-    let mut out = String::new();
-    child.stdout.take().ok_or("no stdout")?.read_to_string(&mut out)?;
-    let mut errors = String::new();
-    child.stderr.take().ok_or("no stderr")?.read_to_string(&mut errors)?;
-    let exit = child.wait()?;
+    signal(&child.child, "TERM")?;
+    let exit = exit_status(&mut child)?;
+    let out = stdout_text(&mut child)?;
+    let errors = stderr_text(&mut child)?;
     assert_eq!(exit.code(), Some(0), "{errors}");
     assert!(out.contains("LoopReport"), "{out}");
     assert!(errors.contains("ostyr-siem-ingest serving"), "{errors}");
@@ -327,8 +336,8 @@ fn an_interrupt_stops_it_too() -> Result<(), Box<dyn Error + Send + Sync>> {
     let lab = lab(&["events.tenant-a"])?;
     let mut child = spawn_service(&lab.settings)?;
     wait_until(&lab.stub, |state| !state.acks.is_empty())?;
-    signal(&child, "INT")?;
-    let exit = child.wait()?;
+    signal(&child.child, "INT")?;
+    let exit = exit_status(&mut child)?;
     assert_eq!(exit.code(), Some(0));
     Ok(())
 }
@@ -396,8 +405,8 @@ fn a_stop_with_the_bus_connections_dropped_is_still_a_clean_exit() -> Result<(),
     let mut child = spawn_service(&lab.settings)?;
     wait_until(&lab.stub, |state| !state.acks.is_empty())?;
     kill_connections(&lab.stub);
-    signal(&child, "TERM")?;
-    assert_eq!(child.wait()?.code(), Some(0));
+    signal(&child.child, "TERM")?;
+    assert_eq!(exit_status(&mut child)?.code(), Some(0));
     Ok(())
 }
 
