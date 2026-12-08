@@ -217,6 +217,16 @@ fn a_route_repeating_a_host_in_any_case_is_refused_alone() -> Result<(), Box<dyn
 
 
 #[test]
+fn a_route_has_an_active_health_check_and_no_passive_one() -> Result<(), Box<dyn Error>> {
+    let rendered = render_text(&fs::read_to_string(GOLDEN_YAML)?)?;
+    let text = serde_json::to_string(&rendered.config)?;
+    assert!(text.contains("\"active\""));
+    assert!(!text.contains("passive"));
+    Ok(())
+}
+
+
+#[test]
 fn the_golden_output_never_repeats_a_host() -> Result<(), Box<dyn Error>> {
     let rendered = render_text(&fs::read_to_string(GOLDEN_YAML)?)?;
     assert_no_repeated_host(&rendered)?;

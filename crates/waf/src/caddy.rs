@@ -242,7 +242,6 @@ pub struct Upstream {
 #[derive(Debug, Serialize)]
 pub struct HealthChecks {
     pub active: Active,
-    pub passive: Passive,
 }
 
 
@@ -251,11 +250,4 @@ pub struct Active {
     pub uri: String,
     pub interval: String,
     pub headers: BTreeMap<String, Vec<String>>,
-}
-
-
-#[derive(Debug, Serialize)]
-pub struct Passive {
-    pub fail_duration: String,
-    pub max_fails: u32,
 }

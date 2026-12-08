@@ -60,10 +60,6 @@
                           "for=0.0.0.0"
                         ]
                       }
-                    },
-                    "passive": {
-                      "fail_duration": "30s",
-                      "max_fails": 3
                     }
                   },
                   "headers": {
@@ -113,10 +109,6 @@
                           "for=0.0.0.0"
                         ]
                       }
-                    },
-                    "passive": {
-                      "fail_duration": "30s",
-                      "max_fails": 3
                     }
                   },
                   "headers": {

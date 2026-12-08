@@ -55,12 +55,6 @@ pub const DEFAULT_HEALTH_PATH: &str = "/";
 pub const SERVER_NAME: &str = "main";
 
 
-pub const PASSIVE_FAIL_SECONDS: u64 = 30;
-
-
-pub const PASSIVE_MAX_FAILS: u32 = 3;
-
-
 pub const FILE_LABEL: &str = "routes";
 
 
