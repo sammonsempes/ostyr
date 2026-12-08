@@ -3,6 +3,7 @@
 pub mod atomic;
 pub mod cli;
 pub mod error;
+pub mod heartbeat;
 pub mod limits;
 pub mod model;
 pub mod name;

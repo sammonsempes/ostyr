@@ -8,6 +8,8 @@ mod clock;
 mod engine;
 #[path = "../common/fixtures.rs"]
 mod fixtures;
+#[cfg(unix)]
+mod heartbeat;
 #[path = "../common/ioc.rs"]
 mod ioc;
 #[path = "../common/logging.rs"]

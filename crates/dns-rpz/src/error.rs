@@ -133,6 +133,8 @@ pub enum ServiceError {
     Audit(#[from] core_audit::error::AuditError),
     #[error("service file: {0} is read at start only, restart the service to change it")]
     Pinned(&'static str),
+    #[error("heartbeat file: {0}")]
+    Heartbeat(#[from] core_config::heartbeat::HeartbeatError),
     #[error("watch: {0}")]
     Watch(#[from] core_config::error::WatchError),
     #[error(transparent)]

@@ -1,11 +1,12 @@
 use crate::cli::{run_round_with, Session};
 use crate::error::{ReloadError, ServiceError};
+use crate::heartbeat::{conclude_round, wait_beating};
 use crate::limits::{
     AUDIT_DECLARED_KEYS, CLICKHOUSE_PREFIX, DEFAULT_UNBOUND_COMMAND, MAX_INTERVAL_SECONDS, MAX_SERVICE_SETTINGS_BYTES, MIN_INTERVAL_SECONDS,
     ROUND_CAP_EXIT_CODE, ROUND_FAILED_AUDIT_ACTION, SERVICE_ACTOR, SERVICE_ALLOWED_PUNCTUATION, SERVICE_FILE_CLASS, SERVICE_MODULE, SERVICE_SECTION,
     SERVICE_UNBOUND_COMMAND, STAGE_GENERATION, STAGE_ZONE_FILE,
 };
-use crate::model::{CommandStatus, LoopEnd, RoundLoop, RoundOutcome, ServiceSettings};
+use crate::model::{CommandStatus, Heartbeat, LoopEnd, RoundLoop, RoundOutcome, ServiceSettings};
 use crate::policy::Policy;
 use crate::types::{SnapshotFn, WaitFn};
 use crate::unbound::{run_readback, run_with_deadline};
@@ -69,6 +70,10 @@ pub fn invalid_settings(settings: &ServiceSettings) -> Vec<&'static str> {
         ("counter_file", !is_absolute_file(&settings.counter_file)),
         ("zone_file", !is_absolute_file(&settings.zone_file)),
         (
+            "heartbeat_file",
+            settings.heartbeat_file.as_deref().is_some_and(|path| !is_absolute_file(path)),
+        ),
+        (
             "interval_seconds",
             !(MIN_INTERVAL_SECONDS..=MAX_INTERVAL_SECONDS).contains(&settings.interval_seconds),
         ),
@@ -97,6 +102,7 @@ pub fn changed_pinned(started: &ServiceSettings, candidate: &ServiceSettings) ->
         ("ioc_source", started.ioc_source != candidate.ioc_source),
         ("counter_file", started.counter_file != candidate.counter_file),
         ("zone_file", started.zone_file != candidate.zone_file),
+        ("heartbeat_file", started.heartbeat_file != candidate.heartbeat_file),
     ]
     .into_iter()
     .find_map(|(name, changed)| changed.then_some(name))
@@ -224,8 +230,15 @@ pub fn shared_audit(log: &Arc<AuditLog<File>>) -> Box<SharedAuditFn> {
 }
 
 
-/// One round, its failure audit, then the wait; `true` when the wait reported a stop.
-pub fn one_round(session: &mut Session, round_loop: &RoundLoop, wait: &WaitFn, round: u64, snapshot: &SnapshotFn) -> Result<bool, ServiceError> {
+/// One round, its failure audit, the heartbeat verdict, then the wait in heartbeat steps; `true` when the wait reported a stop.
+pub fn one_round(
+    session: &mut Session,
+    round_loop: &RoundLoop,
+    heartbeat: &mut Heartbeat,
+    wait: &WaitFn,
+    round: u64,
+    snapshot: &SnapshotFn,
+) -> Result<bool, ServiceError> {
     let policy = snapshot(session.engine);
     let outcome = if zone_file_matches(&policy, session.output) {
         run_round_with(session, &policy)?
@@ -235,19 +248,28 @@ pub fn one_round(session: &mut Session, round_loop: &RoundLoop, wait: &WaitFn, r
         RoundOutcome::ZoneFileMismatch
     };
     audit_failed_round(round_loop, session.output, outcome);
+    conclude_round(heartbeat, outcome);
     let interval = current_config(round_loop.settings).interval_seconds;
     info!(round, interval, "round finished");
-    Ok(wait(Duration::from_secs(interval)))
+    Ok(wait_beating(wait, heartbeat, interval))
 }
 
 
 /// Rounds until `wait` reports a stop or `max_rounds` is reached; a failed round never ends the loop.
-pub fn serve_rounds(session: &mut Session, round_loop: &RoundLoop, wait: &WaitFn, max_rounds: u64) -> Result<LoopEnd, ServiceError> {
-    let flow = (1..=max_rounds).try_for_each(|round| match one_round(session, round_loop, wait, round, &current_config::<Policy>) {
-        Ok(false) => ControlFlow::Continue(()),
-        Ok(true) => ControlFlow::Break(Ok(LoopEnd::Stopped)),
-        Err(failure) => ControlFlow::Break(Err(failure)),
-    });
+pub fn serve_rounds(
+    session: &mut Session,
+    round_loop: &RoundLoop,
+    heartbeat: &mut Heartbeat,
+    wait: &WaitFn,
+    max_rounds: u64,
+) -> Result<LoopEnd, ServiceError> {
+    let flow = (1..=max_rounds).try_for_each(
+        |round| match one_round(session, round_loop, heartbeat, wait, round, &current_config::<Policy>) {
+            Ok(false) => ControlFlow::Continue(()),
+            Ok(true) => ControlFlow::Break(Ok(LoopEnd::Stopped)),
+            Err(failure) => ControlFlow::Break(Err(failure)),
+        },
+    );
     match flow {
         ControlFlow::Continue(()) => Ok(LoopEnd::RoundCap),
         ControlFlow::Break(ended) => ended,

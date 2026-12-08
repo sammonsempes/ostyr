@@ -42,3 +42,11 @@ pub type ReadbackFn<'a> = dyn Fn(&str, &[String], Duration) -> io::Result<String
 
 /// Reads the engine's policy once per round; production passes `current_config`.
 pub type SnapshotFn<'a> = dyn Fn(&ReloadEngine<Policy>) -> Arc<Policy> + 'a;
+
+
+/// The production command runner, a function pointer so tests and production pass different ones.
+pub type RunnerPtr = fn(&str, &[String], Duration) -> io::Result<CommandStatus>;
+
+
+/// The production read-back of the served serial.
+pub type ReadbackPtr = fn(&str, &[String], Duration) -> io::Result<String>;

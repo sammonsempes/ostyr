@@ -7,14 +7,16 @@ mod types;
 
 
 use dns_rpz::error::ServiceError;
-use dns_rpz::model::LoopEnd;
-use dns_rpz::process::{parse_args, run_service, signal_waiter};
+use dns_rpz::model::{CommandStatus, LoopEnd};
+use dns_rpz::process::{parse_args, run_service, run_service_with, signal_waiter};
 use signal_hook::consts::{SIGINT, SIGTERM, SIGUSR2};
 use signal_hook::low_level::raise;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read};
-use std::path::Path;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
 use tempfile::tempdir;
 use types::TestResult;
@@ -212,5 +214,96 @@ fn the_binary_refuses_a_missing_argument_and_a_bad_file() -> TestResult {
         .output()?;
     assert_eq!(bad.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&bad.stderr).contains("service file"));
+    Ok(())
+}
+
+
+static ZONE: OnceLock<PathBuf> = OnceLock::new();
+
+
+const SOA_SERIAL_INDEX: usize = 5;
+
+
+fn applied_runner(_program: &str, _arguments: &[String], _deadline: Duration) -> io::Result<CommandStatus> {
+    Ok(CommandStatus::Success)
+}
+
+
+fn failed_runner(_program: &str, _arguments: &[String], _deadline: Duration) -> io::Result<CommandStatus> {
+    Ok(CommandStatus::Failed(Some(1)))
+}
+
+
+fn served_readback(_program: &str, _arguments: &[String], _deadline: Duration) -> io::Result<String> {
+    let zone = ZONE.get().ok_or_else(|| io::Error::other("no zone path"))?;
+    let text = fs::read_to_string(zone)?;
+    let serial = text
+        .lines()
+        .find(|line| line.contains(" SOA "))
+        .and_then(|line| line.split_whitespace().nth(SOA_SERIAL_INDEX))
+        .ok_or_else(|| io::Error::other("no SOA"))?;
+    Ok(format!("rpz.example.org.\tserial {serial}\n"))
+}
+
+
+fn stale_readback(_program: &str, _arguments: &[String], _deadline: Duration) -> io::Result<String> {
+    Ok("rpz.example.org.\tserial 1\n".to_owned())
+}
+
+
+fn write_heartbeat_files(dir: &Path, beat: &Path) -> TestResult {
+    let base = dir.display();
+    replace_file(&dir.join("policy.yaml"), &policy_text(&format!("unbound:\n  zonefile: {base}/zone.db\n")))?;
+    replace_file(&dir.join("iocs.jsonl"), IOC)?;
+    replace_file(
+        &dir.join("service.yaml"),
+        &format!(
+            "policy_file: {base}/policy.yaml\naudit_file: {base}/audit.log\nioc_source: {base}/iocs.jsonl\ncounter_file: {base}/counter\n\
+zone_file: {base}/zone.db\ninterval_seconds: {INTERVAL}\nheartbeat_file: {}\n",
+            beat.display()
+        ),
+    )?;
+    Ok(())
+}
+
+
+#[test]
+fn the_production_entry_removes_the_stale_file_and_touches_after_a_published_round() -> TestResult {
+    logging::init_logging();
+    let dir = tempdir()?;
+    let beat_dir = tempdir()?;
+    let path = beat_dir.path().join("heartbeat");
+    write_heartbeat_files(dir.path(), &path)?;
+    symlink(dir.path().join("zone.db"), &path)?;
+    assert!(ZONE.set(dir.path().join("zone.db")).is_ok());
+    let end = run_service_with(
+        &service_arguments(dir.path()),
+        &|_interval| true,
+        MAX_ROUNDS,
+        &mut Vec::new(),
+        applied_runner,
+        served_readback,
+    )?;
+    assert_eq!(end, LoopEnd::Stopped);
+    assert!(fs::symlink_metadata(&path)?.is_file());
+    Ok(())
+}
+
+
+#[test]
+fn the_production_entry_leaves_no_file_after_an_unpublished_round_and_refuses_a_shared_path() -> TestResult {
+    logging::init_logging();
+    let dir = tempdir()?;
+    let beat_dir = tempdir()?;
+    let path = beat_dir.path().join("heartbeat");
+    write_heartbeat_files(dir.path(), &path)?;
+    symlink(dir.path().join("zone.db"), &path)?;
+    let arguments = service_arguments(dir.path());
+    let end = run_service_with(&arguments, &|_interval| true, MAX_ROUNDS, &mut Vec::new(), failed_runner, stale_readback)?;
+    assert_eq!(end, LoopEnd::Stopped);
+    assert!(fs::symlink_metadata(&path).is_err());
+    write_heartbeat_files(dir.path(), &dir.path().join("zone.db"))?;
+    let shared = run_service_with(&arguments, &|_interval| true, MAX_ROUNDS, &mut Vec::new(), failed_runner, stale_readback);
+    assert!(matches!(shared, Err(ServiceError::Invalid(_))));
     Ok(())
 }
