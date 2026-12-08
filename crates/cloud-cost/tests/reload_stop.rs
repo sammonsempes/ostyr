@@ -9,7 +9,7 @@ mod rig_support;
 mod types;
 
 
-use cloud_cost::serve::{early_reload, keep_signals, stop_reloads};
+use cloud_cost::serve::{early_reload, keep_reloads, stop_reloads, Reloads, PRODUCTION_SPAWN};
 use cloud_cost::service::{load_service, open_live, LiveConfig};
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
@@ -127,15 +127,20 @@ fn a_hangup_queued_before_the_engine_exists_is_handled_after_it_and_the_stop_wai
     assert_eq!(monthly_of(&engine).as_deref(), Some("100"));
     put(&site, "budgets.yaml", NEW_BUDGET)?;
     raise(signal_hook::consts::SIGHUP)?;
-    let guard = keep_signals(early, &engine);
-    entered.recv_timeout(HANG_GUARD)?;
     let watch_stopped = Arc::new(AtomicBool::new(false));
     let watch_flag = Arc::clone(&watch_stopped);
+    let reloads = keep_reloads(
+        early,
+        &engine,
+        PRODUCTION_SPAWN,
+        Box::new(move || watch_flag.store(true, Ordering::SeqCst)),
+    )?;
+    entered.recv_timeout(HANG_GUARD)?;
     let stopped = Arc::new(AtomicBool::new(false));
     let stopped_flag = Arc::clone(&stopped);
     let engine_in_stop = Arc::clone(&engine);
     let stopper = thread::spawn(move || {
-        let joined = stop_reloads(Box::new(move || watch_flag.store(true, Ordering::SeqCst)), guard, &engine_in_stop);
+        let joined = stop_reloads(reloads, &engine_in_stop);
         stopped_flag.store(true, Ordering::SeqCst);
         joined
     });
@@ -167,7 +172,11 @@ fn a_reload_thread_that_panicked_is_reported_by_the_stop() -> TestResult {
         in_flight: Arc::default(),
         drop_join_polls: 0,
     };
-    let (joined, text) = captured(|| stop_reloads(Box::new(|| ()), guard, &engine));
+    let reloads = Reloads {
+        guard,
+        stop_watch: Box::new(|| ()),
+    };
+    let (joined, text) = captured(|| stop_reloads(reloads, &engine));
     assert!(!joined);
     assert!(text.contains("reload sources stopped"));
     Ok(())
