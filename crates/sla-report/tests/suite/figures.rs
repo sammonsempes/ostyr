@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use core_pg::scope::tenant_scope;
 use metric_alerts::fetch::{FetchError, NonFiniteBucket, NonFiniteKind, SeriesData};
 use metric_alerts::query::MetricQuery;

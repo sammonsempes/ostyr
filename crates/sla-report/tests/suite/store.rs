@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use core_pg::error::PgError;
 use core_pg::migrate::check_embedded;
 use core_pg::scope::tenant_scope;

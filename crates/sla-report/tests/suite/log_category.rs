@@ -1,7 +1,5 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::anchor::ANCHOR;
+use crate::common::types::TestResult;
 use core_config::error::ConfigError;
 use metric_alerts::fetch::{FetchError, LineFaults};
 use siem_schema::error::SchemaError;
@@ -42,9 +40,6 @@ impl Write for Capture {
         Ok(())
     }
 }
-
-
-static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish()));
 
 
 fn definition() -> ReportDefinition {

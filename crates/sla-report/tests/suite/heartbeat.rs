@@ -1,15 +1,8 @@
-#![cfg(unix)]
-
-
-mod common;
-#[path = "support/site.rs"]
-mod site;
-
-
-use common::types::TestResult;
+use crate::anchor::ANCHOR;
+use crate::common::types::TestResult;
+use crate::site::{start_clickhouse, write_site, Site, Stub};
 use core_config::heartbeat::HeartbeatState;
 use metric_alerts::fetch::FetchError;
-use site::{start_clickhouse, write_site, Site, Stub};
 use sla_report::error::{FigureError, RunError, SlaError, StoreError};
 use sla_report::heartbeat::{
     absolute_of, adopt_class, check_against, check_heartbeat, class_label, classify, guards_of, is_healthy, lexical, parent_of, pause_beating,
@@ -694,9 +687,6 @@ impl Write for Capture {
         Ok(())
     }
 }
-
-
-static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish()));
 
 
 #[test]

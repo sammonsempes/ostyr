@@ -1,7 +1,5 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::anchor::ANCHOR;
+use crate::common::types::TestResult;
 use sla_report::error::StoreError;
 use sla_report::model::{Cadence, ErrorBudget, NewReport, Period, ReportDefinition, ReportFormat, SlaFigure, StoreOutcome};
 use sla_report::report::default_report_limits;
@@ -49,9 +47,6 @@ impl Write for Capture {
         Ok(())
     }
 }
-
-
-static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish()));
 
 
 fn captured<Output>(work: impl FnOnce() -> Output) -> Result<(Output, String), Box<dyn std::error::Error>> {

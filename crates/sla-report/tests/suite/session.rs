@@ -1,10 +1,5 @@
-#![cfg(unix)]
-
-
-mod common;
-
-
-use common::types::TestResult;
+use crate::anchor::ANCHOR;
+use crate::common::types::TestResult;
 use core_pg::scope::tenant_scope;
 use core_pg::settings::load_settings;
 use pg_fake::certs::{loopback, make_pki};
@@ -322,9 +317,6 @@ impl Write for Capture {
         Ok(())
     }
 }
-
-
-static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish()));
 
 
 fn logged(work: impl FnOnce() -> TestResult) -> Result<String, Box<dyn std::error::Error>> {

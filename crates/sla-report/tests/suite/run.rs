@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use sla_report::error::RunError;
 use sla_report::model::{Cadence, ErrorBudget, Period, Report, ReportDefinition, ReportFormat, ReportLimits, ReportTotals, SlaFigure, WriteOutcome};
 use sla_report::report::default_report_limits;
