@@ -1,10 +1,14 @@
 //! The child entry point: reads one request frame, does the work, writes one reply; the hooks exist so the tests can make it fail.
 
-use crate::request::{Reply, Request, FRAME_PREFIX_BYTES, REQUEST_MAX_BYTES};
+use crate::directory::bind_text;
+use crate::request::{BindRequest, Reply, Request, FRAME_PREFIX_BYTES, PASSWORD_MAX_BYTES, REQUEST_MAX_BYTES};
+use secrecy::SecretString;
 use std::hint::black_box;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::thread;
 use std::time::Duration;
+use tokio::runtime::{Builder, Runtime};
+use zeroize::Zeroizing;
 
 
 pub const EXIT_OK: u8 = 0;
@@ -79,13 +83,45 @@ pub fn act(request: Request, output: &mut dyn Write) -> Result<Reply, u8> {
         Request::Garbage => output.write_all(GARBAGE).map_err(|_| EXIT_FAILED).and(Err(EXIT_OK)),
         Request::Exit { code } => Err(code),
         Request::Panic => std::panic::resume_unwind(Box::new(DONE)),
+        Request::Bind(_) => Err(EXIT_FAILED),
     }
+}
+
+
+/// A single-threaded runtime with the timer and the sockets.
+pub fn current_thread_runtime() -> io::Result<Runtime> {
+    Builder::new_current_thread().enable_all().build()
+}
+
+
+/// The password frame: 4 bytes big endian length (1 to `PASSWORD_MAX_BYTES`), then the UTF-8 bytes; the buffer is zeroized on drop.
+pub fn read_password(input: &mut dyn Read) -> Result<SecretString, u8> {
+    let mut prefix = [0u8; FRAME_PREFIX_BYTES];
+    input.read_exact(&mut prefix).map_err(|_| EXIT_FAILED)?;
+    let length = u32::from_be_bytes(prefix) as usize;
+    (1..=PASSWORD_MAX_BYTES).contains(&length).then_some(()).ok_or(EXIT_FAILED)?;
+    let mut body = Zeroizing::new(vec![0u8; length]);
+    input.read_exact(&mut body).map_err(|_| EXIT_FAILED)?;
+    let text = std::str::from_utf8(&body).map_err(|_| EXIT_FAILED)?;
+    Ok(SecretString::from(text))
+}
+
+
+/// Runs the connect and bind on a runtime from `build` (injected so a refusal is testable); the reply text is `ok` or an outcome label.
+pub fn bind_reply(build: fn() -> io::Result<Runtime>, request: &BindRequest, password: SecretString) -> Result<Reply, u8> {
+    let runtime = build().map_err(|_| EXIT_FAILED)?;
+    Ok(Reply {
+        text: runtime.block_on(bind_text(request, password)),
+    })
 }
 
 
 fn serve_request(input: &mut dyn Read, output: &mut dyn Write) -> Result<(), u8> {
     let request = read_request(input)?;
-    let reply = act(request, output)?;
+    let reply = match request {
+        Request::Bind(bind) => bind_reply(current_thread_runtime, &bind, read_password(input)?)?,
+        other => act(other, output)?,
+    };
     serde_json::to_writer(&mut *output, &reply).map_err(|_| EXIT_FAILED)?;
     output.flush().map_err(|_| EXIT_FAILED)
 }

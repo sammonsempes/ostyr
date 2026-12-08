@@ -3,14 +3,18 @@
 mod types;
 
 
-use ad_export::child::{act, child_main, DONE, EXIT_FAILED, EXIT_OK, FLOOD_BYTE, GARBAGE, OVERFLOW_STACK_BYTES};
+use ad_export::child::{
+    act, bind_reply, child_main, current_thread_runtime, read_password, DONE, EXIT_FAILED, EXIT_OK, FLOOD_BYTE, GARBAGE, OVERFLOW_STACK_BYTES,
+};
 use ad_export::cli::{entry, exit_code, number, parse_arguments, parse_request, run_cli, EXIT_OUTCOME_FAILED, EXIT_USAGE};
+use ad_export::directory::Deadlines;
 use ad_export::error::{ChildError, CliError, EntryError};
 use ad_export::isolate::{
     child_command, decide, default_isolation, default_isolation_from, parse_reply, Isolation, Limits, CHILD_ARGUMENT, DEADLINE_MILLIS,
     PRLIMIT_PROGRAM, REPLY_MAX_BYTES,
 };
-use ad_export::request::{encode_frame, Reply, Request, FRAME_PREFIX_BYTES, REQUEST_MAX_BYTES};
+use ad_export::request::{encode_bind_frame, encode_frame, BindRequest, Reply, Request, FRAME_PREFIX_BYTES, PASSWORD_MAX_BYTES, REQUEST_MAX_BYTES};
+use secrecy::{ExposeSecret, SecretString};
 use std::io::{self, Cursor, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -27,7 +31,7 @@ const SMALL: u64 = 8;
 const SEVEN: u8 = 7;
 
 
-const BIG_TEXT: usize = 5_000;
+const BIG_TEXT: usize = 140_000;
 
 
 const OVERSIZE_PREFIX: u32 = 4_097;
@@ -359,5 +363,109 @@ fn a_reply_that_is_not_one_reply_is_a_failure_with_fixed_text() -> TestResult {
     );
     assert_eq!(decide(Err(io::Error::other("wait refused")), br#"{"text":"a"}"#), Err(ChildError::Failed));
     assert_eq!(ChildError::Failed.to_string(), "the child failed");
+    Ok(())
+}
+
+
+const INVALID_UTF8: [u8; 2] = [0xff, 0xfe];
+
+
+const SECRET: &str = "child-test-password";
+
+
+fn refused_url_request() -> BindRequest {
+    BindRequest {
+        url: "ldap://127.0.0.1".to_owned(),
+        dn: "CN=x".to_owned(),
+        ca: Vec::new(),
+        deadlines: Deadlines::default(),
+    }
+}
+
+
+fn password_frame(bytes: &[u8]) -> Vec<u8> {
+    let mut frame = (bytes.len() as u32).to_be_bytes().to_vec();
+    frame.extend_from_slice(bytes);
+    frame
+}
+
+
+fn bind_input(password_part: &[u8]) -> Result<Vec<u8>, ChildError> {
+    let mut input = frame(&Request::Bind(refused_url_request()))?;
+    input.extend_from_slice(password_part);
+    Ok(input)
+}
+
+
+#[test]
+fn a_bind_request_runs_on_a_runtime_and_replies_with_the_outcome_label() -> TestResult {
+    let (code, output) = run_main(bind_input(&password_frame(SECRET.as_bytes()))?);
+    assert_eq!(code, EXIT_OK);
+    assert_eq!(serde_json::from_slice::<Reply>(&output)?, Reply { text: "bad_url".to_owned() });
+    assert!(!String::from_utf8(output)?.contains(SECRET));
+    Ok(())
+}
+
+
+#[test]
+fn a_bind_request_with_a_bad_password_frame_is_refused_before_any_work() -> TestResult {
+    let long = vec![b'a'; PASSWORD_MAX_BYTES + 1];
+    let mut truncated = (SECRET.len() as u32).to_be_bytes().to_vec();
+    truncated.extend_from_slice(b"ab");
+    [
+        Vec::new(),
+        vec![0, 0],
+        password_frame(b""),
+        password_frame(&long),
+        truncated,
+        password_frame(&INVALID_UTF8),
+    ]
+    .into_iter()
+    .try_for_each(|part| -> TestResult {
+        let (code, output) = run_main(bind_input(&part)?);
+        assert_eq!(code, EXIT_FAILED);
+        assert!(output.is_empty());
+        Ok(())
+    })
+}
+
+
+fn failing_runtime() -> io::Result<tokio::runtime::Runtime> {
+    Err(io::Error::other("no runtime"))
+}
+
+
+#[test]
+fn a_refused_runtime_and_the_bind_hook_in_act_are_failures() -> TestResult {
+    let refused = bind_reply(failing_runtime, &refused_url_request(), SecretString::from(SECRET));
+    assert_eq!(refused, Err(EXIT_FAILED));
+    let worked = bind_reply(current_thread_runtime, &refused_url_request(), SecretString::from(SECRET));
+    assert_eq!(worked, Ok(Reply { text: "bad_url".to_owned() }));
+    assert_eq!(act(Request::Bind(refused_url_request()), &mut Vec::new()), Err(EXIT_FAILED));
+    let password = read_password(&mut Cursor::new(password_frame(SECRET.as_bytes()))).map_err(|code| format!("exit {code}"))?;
+    assert_eq!(password.expose_secret(), SECRET);
+    Ok(())
+}
+
+
+#[test]
+fn the_bind_frame_carries_the_password_second_and_refuses_an_unusable_one() -> TestResult {
+    let request = refused_url_request();
+    let bytes = encode_bind_frame(&request, SECRET, serde_json::to_vec)?;
+    let body = serde_json::to_vec(&Request::Bind(request.clone()))?;
+    let tail = bytes.get(FRAME_PREFIX_BYTES + body.len()..).ok_or("short frame")?;
+    assert_eq!(tail, password_frame(SECRET.as_bytes()).as_slice());
+    assert_eq!(encode_bind_frame(&request, "", serde_json::to_vec).err(), Some(ChildError::Failed));
+    let long = "a".repeat(PASSWORD_MAX_BYTES + 1);
+    assert_eq!(encode_bind_frame(&request, &long, serde_json::to_vec).err(), Some(ChildError::Failed));
+    assert_eq!(encode_bind_frame(&request, SECRET, failing_serializer).err(), Some(ChildError::Failed));
+    Ok(())
+}
+
+
+#[test]
+fn the_request_debug_text_never_holds_the_password() -> TestResult {
+    let text = format!("{:?}", Request::Bind(refused_url_request()));
+    assert!(!text.contains(SECRET));
     Ok(())
 }
