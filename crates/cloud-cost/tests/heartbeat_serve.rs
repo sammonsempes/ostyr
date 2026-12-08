@@ -394,3 +394,55 @@ fn a_ca_file_below_a_symlinked_directory_protects_the_real_directory_and_is_kept
     assert!(fs::symlink_metadata(&ca_real)?.file_type().is_symlink());
     Ok(())
 }
+
+
+#[test]
+fn a_heartbeat_beside_a_credentials_file_behind_a_symlinked_tenant_directory_is_refused_at_start() -> TestResult {
+    logging::anchor();
+    let run = run_site(SHORT_INTERVAL, "")?;
+    let secrets = run.site.rig.dir.path().join("secrets");
+    let real = run.dir.path().join("real-acme");
+    fs::rename(secrets.join("acme"), &real)?;
+    std::os::unix::fs::symlink(&real, secrets.join("acme"))?;
+    refuses_start(&run, &real.join("hb"))?;
+    refuses_start(&run, &secrets.join("acme/hb"))?;
+    assert!(fs::symlink_metadata(real.join("hb")).is_err());
+    let accepted = run.dir.path().join("elsewhere");
+    fs::create_dir(&accepted)?;
+    let settings = ServiceSettings {
+        heartbeat_file: Some(accepted.join("hb")),
+        ..settings_of(&run.site.rig, SHORT_INTERVAL)
+    };
+    put(&run.site.rig, "service.yaml", &service_text(&settings))?;
+    let stop = AtomicBool::new(false);
+    assert!(serve_hooked(&run, 1, &stop, &|_count| ()).is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn a_reload_that_symlinks_a_tenant_directory_to_the_heartbeat_directory_is_refused_and_audited() -> TestResult {
+    logging::anchor();
+    let run = run_site(SHORT_INTERVAL, "")?;
+    let rig = &run.site.rig;
+    let settings = load_service(&at(rig, "service.yaml"))?;
+    let log = Arc::new(open_file_log(&settings.audit_file)?);
+    let engine = open_live(&at(rig, "service.yaml"), settings, boxed_reload_audit(&log))?;
+    let moved = at(rig, "secrets2");
+    fs::create_dir(&moved)?;
+    std::os::unix::fs::symlink(run.dir.path(), moved.join("acme"))?;
+    put(
+        rig,
+        "sources.yaml",
+        &sources_text(rig, &[source_text(ENDPOINT, SOURCE_ID, TENANT)], "secrets2"),
+    )?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Refused { reason } if reason.contains("heartbeat_file")));
+    put(
+        rig,
+        "sources.yaml",
+        &sources_text(rig, &[source_text(ENDPOINT, SOURCE_ID, TENANT)], "secrets"),
+    )?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Unchanged));
+    assert!(fs::read_to_string(at(rig, "audit.log"))?.contains("denied"));
+    Ok(())
+}

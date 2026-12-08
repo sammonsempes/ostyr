@@ -200,7 +200,6 @@ pub fn protected_of(service_file: &Path, settings: &ServiceSettings, live: &Live
         .map(absolute_clean)
         .collect::<Result<_, _>>()?;
     let audit = absolute_clean(&settings.audit_file)?;
-    let service = absolute_clean(service_file)?;
     let files = clean_all(&[
         service_file,
         &settings.pg_settings,
@@ -213,11 +212,11 @@ pub fn protected_of(service_file: &Path, settings: &ServiceSettings, live: &Live
     let directories: Vec<PathBuf> = parents_of(&secret_paths)
         .into_iter()
         .chain(parents_of(std::slice::from_ref(&audit)))
+        .chain(parents_of(&credentials))
         .chain(std::iter::once(secrets_dir.clone()))
         .collect();
     let identities = files
         .iter()
-        .chain(std::iter::once(&service))
         .chain(&secret_paths)
         .chain(&credentials)
         .chain(std::iter::once(&audit))

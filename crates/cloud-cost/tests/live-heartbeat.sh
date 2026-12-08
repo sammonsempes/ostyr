@@ -34,7 +34,7 @@ client "pkill -x ostyr-cost || true"
 STAGES=setup bash "$here/live-service.sh" "$task_id" "$bin_dir"
 timeout "$REMOTE_STEP_TIMEOUT_SECONDS" scp "${ssh_options[@]}" "$bin_dir/ostyr-cost" "$bin_dir/ostyr-healthcheck" "$here/live-heartbeat.remote.sh" \
     "$client_user@$client_address:/tmp/t989b/"
-for stage in prep good badkey inside symca flink svclink leaflink pg-start; do
+for stage in prep good badkey inside symca flink svclink leaflink credlink credreload pg-start; do
     printf '=== stage %s\n' "$stage"
     client "bash /tmp/t989b/live-heartbeat.remote.sh $stage"
 done

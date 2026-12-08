@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs on the client VM of a datastore-pair lab after live-service.sh setup: live-heartbeat.remote.sh <prep|good|badkey|inside|symca|flink|svclink|leaflink|pg-start|pg-wait-stale|pg-wait-fresh|leak> (driven by live-heartbeat.sh).
+# Runs on the client VM of a datastore-pair lab after live-service.sh setup: live-heartbeat.remote.sh <prep|good|badkey|inside|symca|flink|svclink|leaflink|credlink|credreload|pg-start|pg-wait-stale|pg-wait-fresh|leak> (driven by live-heartbeat.sh).
 set -euo pipefail
 
 readonly DIR=/tmp/t989b
@@ -178,10 +178,54 @@ case "$stage" in
         ln -s "$src_file" /tmp/t989b-run/hb
         sed "s|^heartbeat_file:.*|heartbeat_file: /tmp/t989b-run/hb|" service.yaml >leaflink.yaml
         before="$(sha256sum "$src_file")"
-        (timeout 20 ./ostyr-cost leaflink.yaml >leaflink.out 2>&1 </dev/null || true)
+        set +e
+        timeout 20 ./ostyr-cost leaflink.yaml >leaflink.out 2>&1 </dev/null
+        exit_code=$?
+        set -e
+        expect "exit code of a start with a heartbeat link to a protected file (the timeout ends a running service)" "$exit_code" 124
         expect "the sources file is intact after a start with a heartbeat link to it" "$(sha256sum "$src_file")" "$before"
         [[ ! -L /tmp/t989b-run/hb ]] || fail "the heartbeat link was not removed"
         ok "only the link was removed"
+        ;;
+    credlink)
+        rm -rf /tmp/t989b-cred /tmp/t989b-real-acme
+        secrets_dir="$(sed -n 's|^secrets_dir: *||p' "$(sed -n 's|^sources_file: *||p' service.yaml)")"
+        [[ -n "$secrets_dir" ]] || fail "no secrets_dir in the sources file"
+        mkdir -p /tmp/t989b-cred /tmp/t989b-real-acme
+        ln -s /tmp/t989b-real-acme /tmp/t989b-cred/acme
+        sed "s|^secrets_dir:.*|secrets_dir: /tmp/t989b-cred|" "$(sed -n 's|^sources_file: *||p' service.yaml)" >/tmp/t989b-cred/sources.yaml
+        chmod 600 /tmp/t989b-cred/sources.yaml
+        sed "s|^sources_file:.*|sources_file: /tmp/t989b-cred/sources.yaml|; s|^heartbeat_file:.*|heartbeat_file: /tmp/t989b-real-acme/beat|" service.yaml >credlink.yaml
+        set +e
+        timeout 30 ./ostyr-cost credlink.yaml >credlink.out 2>&1 </dev/null
+        exit_code=$?
+        set -e
+        expect "exit code with a heartbeat beside a credentials file behind a symlinked tenant directory" "$exit_code" 1
+        grep -q 'heartbeat_file' credlink.out || fail "the refusal does not name heartbeat_file"
+        [[ ! -e /tmp/t989b-real-acme/beat ]] || fail "a heartbeat was written"
+        cat credlink.out
+        ;;
+    credreload)
+        start_service
+        wait_rounds 1
+        wait_health ok
+        before="$(stat -c %Y "$heartbeat")"
+        mv secrets/acme secrets/acme.orig
+        ln -s /tmp/t989b-hb secrets/acme
+        sed -i 's|monthly: 1000000|monthly: 1000001|' budgets.yaml
+        kill -HUP "$(cat service.pid)"
+        sleep "$STILL_SECONDS"
+        grep 'denied' audit.log | tail -n 2
+        grep -q 'denied' audit.log || fail "the reload through the symlinked tenant directory was not refused and audited"
+        kill -0 "$(cat service.pid)" || fail "the service died"
+        wait_rounds 2
+        after="$(stat -c %Y "$heartbeat")"
+        printf 'heartbeat mtime before %s after %s\n' "$before" "$after"
+        [[ "$after" -ge "$before" ]] || fail "the heartbeat went backwards"
+        stop_service
+        rm -f secrets/acme
+        mv secrets/acme.orig secrets/acme
+        sed -i 's|monthly: 1000001|monthly: 1000000|' budgets.yaml
         ;;
     pg-start)
         start_service
