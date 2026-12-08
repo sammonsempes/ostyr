@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cmdb::model::{DEFAULT_MAX_ASSETS, DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_CHILD_ROWS, DEFAULT_PAGE_SIZE};
 use cmdb::store::MIGRATIONS;
 use core_pg::migrate::{migration_deadline, MIGRATION_CLIENT_MARGIN, MIGRATION_DEADLINE};
@@ -12,7 +9,6 @@ use k8s_inventory::limits::{CEILING_TOTAL_ITEMS, DEFAULT_MAX_TOTAL_ITEMS};
 use k8s_inventory::settings::{DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
 use std::fs;
 use std::time::Duration;
-use types::TestResult;
 
 
 const LISTS: u64 = 2;

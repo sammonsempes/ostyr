@@ -1,21 +1,17 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use k8s_inventory::diff::diff;
 use k8s_inventory::inventory::{build_inventory, inventory_nodes, inventory_pods, inventory_skipped_pods, Inventory};
 use k8s_inventory::limits::Limits;
 use k8s_inventory::parse::{parse_nodes, parse_pods};
-use types::TestResult;
 
 
-const NODES: &[u8] = include_bytes!("fixtures/nodes.json");
+const NODES: &[u8] = include_bytes!("../fixtures/nodes.json");
 
 
-const PODS_BEFORE: &[u8] = include_bytes!("fixtures/pods-before.json");
+const PODS_BEFORE: &[u8] = include_bytes!("../fixtures/pods-before.json");
 
 
-const PODS_AFTER: &[u8] = include_bytes!("fixtures/pods-after.json");
+const PODS_AFTER: &[u8] = include_bytes!("../fixtures/pods-after.json");
 
 
 const PODS_AFTER_COUNT: usize = 11;

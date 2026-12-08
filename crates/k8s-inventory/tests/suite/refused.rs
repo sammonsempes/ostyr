@@ -1,17 +1,11 @@
-#[path = "common/fixtures.rs"]
-mod fixtures;
-#[path = "common/types.rs"]
-mod types;
-
-
-use fixtures::{list, node, pod, set, uid};
+use crate::fixtures::{list, node, pod, set, uid};
+use crate::types::TestResult;
 use k8s_inventory::diff::diff;
 use k8s_inventory::inventory::{build_inventory, Inventory};
 use k8s_inventory::limits::Limits;
 use k8s_inventory::model::{ItemKind, UnreadableRef};
 use k8s_inventory::parse::{parse_nodes, parse_pods};
 use serde_json::{json, Map, Value};
-use types::TestResult;
 
 
 const LABELS_OVER_CAP: usize = 1_100;

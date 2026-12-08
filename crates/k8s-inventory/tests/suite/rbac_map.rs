@@ -1,12 +1,8 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use k8s_inventory::access::{fetch_error_of, read_permissions, review_body};
 use k8s_rbac::error::RbacError;
 use k8s_rbac::review::access_review_body;
 use serde_json::error::Category;
-use types::TestResult;
 
 
 const MAX: usize = 7;

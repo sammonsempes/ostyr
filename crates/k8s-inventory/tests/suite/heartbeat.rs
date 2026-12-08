@@ -1,9 +1,4 @@
-#![cfg(unix)]
-
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_audit::log::open_file_log;
 use core_config::reload::{reload, ReloadEngine, ReloadOutcome};
 use core_pg::error::PgError;
@@ -30,7 +25,6 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use tracing::Dispatch;
-use types::TestResult;
 
 
 const OWNER_ONLY: u32 = 0o600;

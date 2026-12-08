@@ -1,20 +1,12 @@
-#[path = "common/fixtures.rs"]
-mod fixtures;
-#[path = "common/inventory.rs"]
-mod inventory;
-#[path = "common/types.rs"]
-mod types;
-
-
-use fixtures::{node, pod, set, uid};
-use inventory::inventory_of;
+use crate::fixtures::{node, pod, set, uid};
+use crate::inventory::inventory_of;
+use crate::types::TestResult;
 use k8s_inventory::diff::diff;
 use k8s_inventory::error::InventoryError;
 use k8s_inventory::inventory::{build_inventory, inventory_cluster, inventory_skipped_nodes, inventory_skipped_pods, inventory_tenant};
 use k8s_inventory::limits::Limits;
 use k8s_inventory::model::{ItemKind, Parsed, Skipped};
 use serde_json::json;
-use types::TestResult;
 
 
 fn empty<Item>() -> Parsed<Item> {
