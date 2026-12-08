@@ -9,7 +9,7 @@ use crate::heartbeat::{note_clickhouse, note_pg, remove_stale_heartbeat, touch_h
 use crate::model::HuntPack;
 use crate::publish::{check_alerts_current, publish_pg};
 use crate::reconnect::{live_client, Link};
-use crate::reload_signal::{early_reload, spawn_reload, stop_reload, stop_reload_thread};
+use crate::reload_signal::{early_reload, spawn_reload, stop_reload, stop_reload_thread, RELOAD_SPAWN};
 use crate::run::{run_pack, HuntOutcome, RunError};
 use crate::schedule::due_runs;
 use crate::service::{run_service, Liveness, ServiceReport, SettingsSource};
@@ -18,7 +18,7 @@ use crate::stat_model::{stat_pack, StatHunt};
 use crate::stat_run::run_stat;
 use crate::store::{Param, MIGRATIONS, MIGRATION_DEADLINE, MIGRATION_NAMESPACE, STATEMENT_DEADLINE};
 use crate::tick::Hooks;
-use crate::types::{EarlyReload, InterruptWait, PublishFuture, ReaderRunFn, SleepFuture, StopFn};
+use crate::types::{EarlyReload, InterruptWait, PublishFuture, ReaderRunFn, ReloadHooks, SleepFuture};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::heartbeat::{round_start, HeartbeatState, VerdictState};
@@ -237,7 +237,18 @@ pub async fn start_from(
     interrupt: InterruptWait,
     reload: EarlyReload,
 ) -> Result<ServiceReport, Box<dyn Error>> {
-    start_with(hunt_file, first, rounds, interrupt, reload, stop_reload_thread).await
+    start_with(
+        hunt_file,
+        first,
+        rounds,
+        interrupt,
+        reload,
+        ReloadHooks {
+            spawn: RELOAD_SPAWN,
+            stop: stop_reload_thread,
+        },
+    )
+    .await
 }
 
 
@@ -248,11 +259,11 @@ pub async fn start_with(
     rounds: u64,
     interrupt: InterruptWait,
     reload: EarlyReload,
-    stop: StopFn,
+    hooks: ReloadHooks,
 ) -> Result<ServiceReport, Box<dyn Error>> {
     first.audit_file.is_absolute().then_some(()).ok_or(HuntSettingsError::AuditFile)?;
     let audit_log = open_file_log(&first.audit_file)?;
-    start_audited(hunt_file, first, rounds, interrupt, reload, stop, boxed_reload_audit(audit_log)).await
+    start_audited(hunt_file, first, rounds, interrupt, reload, hooks, boxed_reload_audit(audit_log)).await
 }
 
 
@@ -263,16 +274,16 @@ pub async fn start_audited(
     rounds: u64,
     interrupt: InterruptWait,
     reload: EarlyReload,
-    stop: StopFn,
+    hooks: ReloadHooks,
     audit: Box<SharedAuditFn>,
 ) -> Result<ServiceReport, Box<dyn Error>> {
     let context = reload_context(hunt_file);
     let engine = Arc::new(open_hunt_from(hunt_file.to_path_buf(), first, audit, context)?);
     let opened = current_config(&engine);
     remove_stale_heartbeat(opened.heartbeat_file.as_deref(), hunt_file, &opened.pg_settings, &opened.audit_file)?;
-    let guard = spawn_reload(reload, &engine);
+    let guard = spawn_reload(reload, &engine, hooks.spawn)?;
     let served = serve_engine(hunt_file, &engine, rounds, interrupt).await;
-    stop_reload(guard, stop).await;
+    stop_reload(guard, hooks.stop).await;
     served
 }
 

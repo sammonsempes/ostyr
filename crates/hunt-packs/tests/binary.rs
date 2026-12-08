@@ -22,7 +22,7 @@ use core_pg::query::{CLIENT_DEADLINE_MARGIN, QUERY_WINDOWS};
 use core_pg::transaction::{BEGIN_SQL, COMMIT_SQL};
 use hunt_packs::model::HuntPack;
 use hunt_packs::packs::load_file;
-use hunt_packs::reload_signal::{early_reload, stop_reload, stop_reload_thread};
+use hunt_packs::reload_signal::{early_reload, stop_reload, stop_reload_thread, ReloadStartError, RELOAD_SPAWN};
 use hunt_packs::run::RunError;
 use hunt_packs::serve::{
     boxed_reload_audit, forward_interrupt, read_clock, reload_context, rollback_bound, run_either, run_one, setup_failed, start, start_audited,
@@ -31,7 +31,7 @@ use hunt_packs::serve::{
 use hunt_packs::settings::HuntSettings;
 use hunt_packs::stat_model::{stat_pack, StatHunt, Statistic};
 use hunt_packs::store::{FINDING_INSERTED, FINDING_SQL, GET_SQL, MIGRATIONS, MIGRATION_DEADLINE, SET_SQL};
-use hunt_packs::types::{InterruptWait, ReloadGuard};
+use hunt_packs::types::{InterruptWait, ReloadGuard, ReloadHooks};
 use metric_alerts::fetch::FetchError;
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, int8_cell, Fake, Mode, Reply, INT8_OID, TEXT_OID};
@@ -872,7 +872,18 @@ async fn a_reload_in_flight_across_the_stop_lands_its_audit_before_start_returns
     let early = EarlySignals {
         reload: Signals::new([SIGUSR1])?,
     };
-    let service = start_audited(&settings_file, first, u64::MAX, interrupt, early, release_then_stop, gate.audit);
+    let service = start_audited(
+        &settings_file,
+        first,
+        u64::MAX,
+        interrupt,
+        early,
+        ReloadHooks {
+            spawn: RELOAD_SPAWN,
+            stop: release_then_stop,
+        },
+        gate.audit,
+    );
     let text = fs::read_to_string(&settings_file)?;
     fs::write(&settings_file, text.replace("tick_seconds: 10", "tick_seconds: 5"))?;
     let driver = async {
@@ -890,6 +901,65 @@ async fn a_reload_in_flight_across_the_stop_lands_its_audit_before_start_returns
         gate.audited.load(Ordering::SeqCst),
         "start returned before the reload in flight landed its audit"
     );
+    Ok(())
+}
+
+
+const OS_TEXT_MARKER: &str = "os-text-marker-9d2";
+
+
+pub fn refuse_spawn(body: Box<dyn FnOnce() + Send + 'static>) -> io::Result<std::thread::JoinHandle<()>> {
+    drop(body);
+    Err(io::Error::new(io::ErrorKind::WouldBlock, OS_TEXT_MARKER))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_reload_thread_is_a_named_start_error_with_no_os_text() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let first = load_settings_file::<HuntSettings>(&settings_file)?;
+    let interrupt: InterruptWait = Box::pin(std::future::pending::<io::Result<()>>());
+    let early = EarlySignals {
+        reload: Signals::new([SIGUSR1])?,
+    };
+    let started = start_audited(
+        &settings_file,
+        first,
+        u64::MAX,
+        interrupt,
+        early,
+        ReloadHooks {
+            spawn: refuse_spawn,
+            stop: stop_reload_thread,
+        },
+        gate::gated_audit().audit,
+    );
+    let outcome = tokio::time::timeout(WATCHDOG, started)
+        .await
+        .map_err(|_| "hang guard: a refused spawn must end the start")?;
+    let failure = outcome.err().ok_or("a refused reload thread must end the start")?;
+    let named = failure
+        .downcast_ref::<ReloadStartError>()
+        .ok_or("the error is not the named reload start error")?;
+    let source = std::error::Error::source(named).ok_or("the source is lost")?;
+    let kept = source.downcast_ref::<io::Error>().ok_or("the source is not an io error")?;
+    assert_eq!(kept.kind(), io::ErrorKind::WouldBlock);
+    let shown = format!("{failure} {failure:?} {source} {source:?}");
+    assert!(!shown.contains(OS_TEXT_MARKER), "OS text reached the error: {shown}");
+    Ok(())
+}
+
+
+#[test]
+fn reload_on_stream_is_gone_from_the_reload_sources() -> TestResult {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let texts = [src.join("reload_signal.rs"), src.join("serve.rs")]
+        .iter()
+        .map(fs::read_to_string)
+        .collect::<Result<Vec<String>, io::Error>>()?;
+    assert!(texts.iter().all(|text| !text.contains("reload_on_stream")));
     Ok(())
 }
 
