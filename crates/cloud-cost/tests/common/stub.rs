@@ -40,9 +40,11 @@ fn read_request(stream: &mut TcpStream) -> io::Result<String> {
     let mut chunk = [ZERO; CHUNK];
     let mut expected = usize::MAX;
     let mut reads = 0;
-    while received.len() < expected && reads < MAX_READS {
+    let mut ended = false;
+    while received.len() < expected && !ended && reads < MAX_READS {
         reads += 1;
         let count = stream.read(&mut chunk)?;
+        ended = count == 0;
         received.extend_from_slice(chunk.get(..count).unwrap_or(&[]));
         let text = String::from_utf8_lossy(&received).to_lowercase();
         expected = text.find(HEADER_END).map_or(usize::MAX, |end| {
@@ -53,11 +55,11 @@ fn read_request(stream: &mut TcpStream) -> io::Result<String> {
                 .unwrap_or(0);
             end + HEADER_END.len() + length
         });
-        if count == 0 {
-            expected = 0;
-        }
     }
-    Ok(String::from_utf8_lossy(&received).into_owned())
+    let whole = received.is_empty() || received.len() >= expected;
+    whole
+        .then(|| String::from_utf8_lossy(&received).into_owned())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::UnexpectedEof))
 }
 
 
@@ -92,7 +94,9 @@ fn answer(stream: &mut TcpStream, entry: &str) -> io::Result<String> {
     };
     let (shown, declared) = if body == CUT_MARK { (CUT_BODY, CHUNK) } else { (body, body.len()) };
     let response = format!("HTTP/1.1 {status}\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n{shown}");
-    stream.write_all(response.as_bytes())?;
+    if !request.is_empty() {
+        stream.write_all(response.as_bytes())?;
+    }
     Ok(request)
 }
 
@@ -103,7 +107,10 @@ fn poll_once(listener: &TcpListener, statuses: &[&'static str], seen: &mut Vec<S
             stream.set_nonblocking(false)?;
             stream.set_read_timeout(Some(READ_LIMIT))?;
             let status = statuses.get(seen.len()).copied().unwrap_or(DEFAULT_STATUS);
-            seen.push(answer(&mut stream, status)?);
+            let request = answer(&mut stream, status)?;
+            if !request.is_empty() {
+                seen.push(request);
+            }
             Ok(())
         }
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
