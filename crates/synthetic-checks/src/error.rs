@@ -74,3 +74,8 @@ pub enum ProbeError {
 #[derive(Debug, Error)]
 #[error("an unprivileged ICMP socket cannot be created: check net.ipv4.ping_group_range")]
 pub struct PingSocketError(#[source] pub std::io::Error);
+
+
+#[derive(Debug, Error)]
+#[error("the reload thread was refused")]
+pub struct ReloadThreadError(#[source] pub std::io::Error);
