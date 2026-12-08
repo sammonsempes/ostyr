@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use grc::builtin::{builtin_framework, resolve_framework, BUILTIN, BUILTIN_COUNT, BUILTIN_PREFIX, KNOWN_INDICATORS};
 use grc::error::GrcError;
 use grc::evaluate::evaluate_framework;
@@ -10,7 +7,6 @@ use grc::model::{ControlKind, ControlStatus, IndicatorValue};
 use std::collections::BTreeSet;
 use std::io::Write;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const NOW: i64 = 1_800_000_000;

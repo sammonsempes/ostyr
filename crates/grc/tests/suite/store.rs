@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_pg::error::PgError;
 use core_pg::migrate::plan_migrations;
 use core_pg::scope::{tenant_of, TenantScope};
@@ -16,7 +13,6 @@ use grc::store::{
 use grc::types::{Row, RowFuture};
 use std::future::ready;
 use std::sync::{Mutex, PoisonError};
-use types::TestResult;
 
 
 const BIG_TITLE_BYTES: usize = 10_000_000;

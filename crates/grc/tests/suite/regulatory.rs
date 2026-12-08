@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use grc::error::GrcError;
 use grc::regulatory::{
     add_month, aware_field, build_regulatory, deadlines, format_utc, load_incident, parse_incident, render_drafts, status_at, status_label, to_json,
@@ -10,7 +7,6 @@ use grc::regulatory::{
 use std::io::Write;
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
-use types::TestResult;
 
 
 const OUTSIDE_HOURS: i64 = 7;

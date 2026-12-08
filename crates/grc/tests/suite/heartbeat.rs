@@ -1,14 +1,6 @@
-#![cfg(unix)]
-
-
-#[path = "common/site.rs"]
-mod site;
-#[path = "common/trail.rs"]
-mod trail;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::site::{write_site, Site, INTERVAL};
+use crate::trail::recording_audit;
+use crate::types::TestResult;
 use core_config::heartbeat::{
     round_start, unreached_only, HeartbeatState, RoundRecord, StoreName, VerdictState, HEARTBEAT_PERIOD_SECONDS, UNREACHED_RETRY_SECONDS,
 };
@@ -21,7 +13,6 @@ use grc::types::{ClockFn, DeclarationsReader, PauseFuture};
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
 use rcgen::SanType;
-use site::{write_site, Site, INTERVAL};
 use std::fs;
 use std::future::pending;
 use std::io::Write;
@@ -33,8 +24,6 @@ use std::time::{Duration, SystemTime};
 use tempfile::{tempdir, TempDir};
 use tracing::dispatcher::Dispatch;
 use tracing::instrument::WithSubscriber;
-use trail::recording_audit;
-use types::TestResult;
 
 
 const FRESH_AFTER: Duration = Duration::from_secs(86_400);

@@ -1,12 +1,5 @@
-#![cfg(unix)]
-
-
-#[path = "common/site.rs"]
-mod site;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::site::{write_site, Site};
+use crate::types::TestResult;
 use core_pg::error::PgError;
 use core_pg::scope::TenantScope;
 use grc::error::StoreError;
@@ -18,7 +11,6 @@ use grc::round::{
 use grc::service::{load_declarations, Declarations};
 use grc::store::{digest_hex, GET_SQL, LIST_FRAMEWORK_SQL, STORE_SQL};
 use grc::types::{ClockFn, RowFuture};
-use site::{write_site, Site};
 use std::fs;
 use std::future::ready;
 use std::io::Write;
@@ -27,7 +19,6 @@ use tempfile::{tempdir, TempDir};
 use time::Duration;
 use time::OffsetDateTime;
 use tracing::Dispatch;
-use types::TestResult;
 
 
 const UNREADABLE_ENTRIES: usize = 2;
@@ -398,7 +389,7 @@ async fn an_unreachable_database_makes_the_round_unavailable_not_failed() -> Tes
     let listener = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
     listener.bind(&std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)).into())?;
     let port = listener.local_addr()?.as_socket().ok_or("no port")?.port();
-    fs::write(&site.pg_file, site::pg_text(&site.dir, port, "127.0.0.1"))?;
+    fs::write(&site.pg_file, crate::site::pg_text(&site.dir, port, "127.0.0.1"))?;
     let loaded = declarations(&site)?;
     let clock_fn: &ClockFn = &clock;
     let summary = run_round(&loaded, clock_fn).await;

@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use grc::error::GrcError;
 use grc::model::{ControlResult, ControlStatus, Report};
 use grc::render::{action_status_name, level_name, write_risks};
@@ -10,7 +7,6 @@ use grc::risk_eval::{evaluate_risks, risk_level, RiskLevel};
 use std::io::Write;
 use time::format_description::well_known::Iso8601;
 use time::Date;
-use types::TestResult;
 
 
 const LOW_EDGE: u8 = 4;

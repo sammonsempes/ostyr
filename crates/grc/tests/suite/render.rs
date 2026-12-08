@@ -1,12 +1,8 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use grc::evidence::make_evidence;
 use grc::model::{ControlResult, ControlStatus, Report};
 use grc::render::{status_name, write_report};
 use std::io::Write;
-use types::TestResult;
 
 
 const OBSERVED: i64 = 1_800_000_000;
