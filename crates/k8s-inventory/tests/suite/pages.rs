@@ -1,10 +1,5 @@
-#[path = "common/fixtures.rs"]
-mod fixtures;
-#[path = "common/types.rs"]
-mod types;
-
-
-use fixtures::{list, node, pod, set, uid};
+use crate::fixtures::{list, node, pod, set, uid};
+use crate::types::TestResult;
 use k8s_inventory::diff::diff;
 use k8s_inventory::error::ParseError;
 use k8s_inventory::inventory::build_inventory;
@@ -14,13 +9,12 @@ use k8s_inventory::pages::{merge_node_pages, merge_pages, merge_pod_pages, page_
 use k8s_inventory::parse::{parse_nodes, parse_nodes_page, parse_pods, parse_pods_page, pod_uid};
 use k8s_inventory::text::valid_continue;
 use serde_json::{json, Value};
-use types::TestResult;
 
 
-const PODS_BEFORE: &[u8] = include_bytes!("fixtures/pods-before.json");
+const PODS_BEFORE: &[u8] = include_bytes!("../fixtures/pods-before.json");
 
 
-const NODES: &[u8] = include_bytes!("fixtures/nodes.json");
+const NODES: &[u8] = include_bytes!("../fixtures/nodes.json");
 
 
 const K3S_TOKEN: &str = "eyJ2IjoibWV0YS5rOHMuaW8vdjEiLCJydiI6ODAwLCJzdGFydCI6Ii9kZWZhdWx0L3dlYi03OTlmNjg5Y2Q4LWNkYmR0XHUwMDAwIn0";

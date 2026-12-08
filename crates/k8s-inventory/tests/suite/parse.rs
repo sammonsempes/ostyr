@@ -1,20 +1,12 @@
-#[path = "common/fixtures.rs"]
-mod fixtures;
-#[path = "common/reader.rs"]
-mod reader;
-#[path = "common/types.rs"]
-mod types;
-
-
-use fixtures::{list, node, pod, set, uid};
+use crate::fixtures::{list, node, pod, set, uid};
+use crate::reader::FailingReader;
+use crate::types::TestResult;
 use k8s_inventory::error::ParseError;
 use k8s_inventory::limits::{Limits, DEFAULT_MAX_BYTES, DEFAULT_MAX_CONTAINERS, DEFAULT_MAX_ITEMS};
 use k8s_inventory::model::{NodeItem, PodItem, Skipped};
 use k8s_inventory::parse::{parse_nodes, parse_pods};
-use reader::FailingReader;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use types::TestResult;
 
 
 const UID: &str = "00000000-0000-4000-8000-000000000001";

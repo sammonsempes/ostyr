@@ -1,18 +1,9 @@
-#[path = "common/api.rs"]
-mod api;
-#[path = "common/api/types.rs"]
-mod apitypes;
-#[path = "common/fixtures.rs"]
-mod fixtures;
-#[path = "common/types.rs"]
-mod types;
-
-
-use api::{
+use crate::api::{
     answer, review_answer, review_of, rig, seen_of, settings_for, start, write_file, Answer, Rig, Seen, BAD_REQUEST, CREATED, NOT_FOUND, OK, TOKEN,
 };
-use apitypes::Handler;
-use fixtures::{list, node, pod, set};
+use crate::apitypes::Handler;
+use crate::fixtures::{list, node, pod, set};
+use crate::types::TestResult;
 use k8s_inventory::access::{
     check_read_only, read_permissions, review_body, rules_body, shown, MAX_ENTRIES, MAX_RULES, MAX_SHOWN, NAMESPACES_PATH, NAMESPACE_BYTES_EACH,
     REVIEW_MAX_BYTES, REVIEW_PATH, RULES_PATH,
@@ -34,7 +25,6 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use types::TestResult;
 
 
 const OVER: usize = 1;
@@ -93,7 +83,7 @@ const CHILD_ENV: &str = "K8S_FETCH_MEMORY_CHILD";
 
 
 #[cfg(unix)]
-const CHILD_TEST: &str = "memory_child_refuses_hostile_pages";
+const CHILD_TEST: &str = "fetch::memory_child_refuses_hostile_pages";
 
 
 const RUN_BYTES_HOSTILE: u64 = 2_621_440;

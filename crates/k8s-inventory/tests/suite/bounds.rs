@@ -1,14 +1,8 @@
-#[path = "common/fixtures.rs"]
-mod fixtures;
-#[path = "common/types.rs"]
-mod types;
-
-
-use fixtures::{list, node, pod, set};
+use crate::fixtures::{list, node, pod, set};
+use crate::types::TestResult;
 use k8s_inventory::limits::{Limits, COLLECTION_SLACK};
 use k8s_inventory::parse::{parse_nodes, parse_pods, OWNERS_SCANNED};
 use serde_json::{json, Map, Value};
-use types::TestResult;
 
 
 const OVER_SLACK: usize = 9;

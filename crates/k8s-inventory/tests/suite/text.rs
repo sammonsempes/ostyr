@@ -1,12 +1,8 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use k8s_inventory::text::{
     alphanumeric_edges, is_hidden, valid_dns_label, valid_label_key, valid_label_value, valid_prefix, valid_segment, valid_subdomain, valid_text,
     valid_uid,
 };
-use types::TestResult;
 use unicode_general_category::{get_general_category, GeneralCategory};
 use visible_text::is_invisible;
 

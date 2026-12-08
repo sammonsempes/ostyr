@@ -1,18 +1,12 @@
-#[path = "common/fixtures.rs"]
-mod fixtures;
-#[path = "common/memory.rs"]
-mod memory;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::fixtures::{list, node, pod, set, uid};
+use crate::memory::{handle, lock, Db, Forced};
+use crate::types::TestResult;
 use cmdb::error::StoreError;
 use cmdb::model::{AssetKind, IdentityKey, Limits};
 use cmdb::store::{ASSETS_TABLE, ATTEMPT_CEILING, ATTRIBUTES_TABLE, KEYS_TABLE};
 use cmdb::types::{RowFuture, TruthMap};
 use core_pg::error::PgError;
 use core_pg::scope::TenantScope;
-use fixtures::{list, node, pod, set, uid};
 use k8s_inventory::cmdb_sync::{
     blocked_cap, cap_label, cloud_id, failed_page, node_observation, observations, pod_observation, refused_page, source_of, sync, unknown_cause,
     Room, SyncReport, PAGE_OBSERVATIONS,
@@ -23,14 +17,12 @@ use k8s_inventory::limits::Limits as ParseLimits;
 use k8s_inventory::model::{NodeItem, PodItem};
 use k8s_inventory::parse::{parse_nodes, parse_pods};
 use k8s_inventory::settings::FetchSettings;
-use memory::{handle, lock, Db, Forced};
 use serde_json::Value;
 use std::future::ready;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use tracing::Dispatch;
-use types::TestResult;
 
 
 const TWO: usize = 2;

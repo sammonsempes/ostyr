@@ -1,16 +1,10 @@
-#[path = "san/mod.rs"]
-mod san;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::san::{chain, held_server, hostile_server, is_clean, plain_server, MARKER, PLAIN_MARKER};
+use crate::types::TestResult;
 use k8s_inventory::error::{transport_kind, FetchError, TransportKind};
 use k8s_inventory::fetch::{bearer_of, get_reply, new_agent, post_reply, Session};
-use san::{chain, held_server, hostile_server, is_clean, plain_server, MARKER, PLAIN_MARKER};
 use std::error::Error;
 use std::io::ErrorKind;
 use std::time::{Duration, Instant};
-use types::TestResult;
 
 
 const LEFT_SECONDS: u64 = 20;

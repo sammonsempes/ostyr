@@ -1,14 +1,10 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cmdb::error::StoreError;
 use k8s_inventory::error::SyncError;
 use k8s_inventory::round::{fault_class, log_round, RoundFault, PARTIAL_CLASS, UNKNOWN_CLASS};
 use std::io::Write;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use tracing::Dispatch;
-use types::TestResult;
 
 
 const PAGES: usize = 2;
