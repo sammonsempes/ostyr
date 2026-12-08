@@ -1,13 +1,9 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cmdb::model::{Limits, DEFAULT_MAX_ASSETS, DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_CHILD_ROWS, DEFAULT_PAGE_SIZE};
 use cmdb::store::ATTEMPT_CEILING;
 use core_pg::query::{CLIENT_DEADLINE_MARGIN, QUERY_WINDOWS};
 use core_pg::settings::{PgSettings, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STATEMENT_TIMEOUT_SECS};
 use std::path::PathBuf;
-use types::TestResult;
 use virt_inventory::cmdb_sync::PAGE_OBSERVATIONS;
 use virt_inventory::limits::{Limits as FetchLimits, DEFAULT_MAX_ITEMS};
 use virt_inventory::settings::FetchSettings;
@@ -16,7 +12,7 @@ use virt_inventory::stop_bound::{
 };
 
 
-const README: &str = include_str!("../README.md");
+const README: &str = include_str!("../../README.md");
 
 
 const FETCH_TIMEOUT_MS: u64 = 30_000;

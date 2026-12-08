@@ -1,15 +1,7 @@
-#[path = "common/fixtures.rs"]
-mod fixtures;
-#[path = "common/inventory.rs"]
-mod inventory;
-#[path = "common/types.rs"]
-mod types;
-
-
-use fixtures::{guest, node, set, storage};
-use inventory::inventory_of;
+use crate::fixtures::{guest, node, set, storage};
+use crate::inventory::inventory_of;
+use crate::types::TestResult;
 use serde_json::Value;
-use types::TestResult;
 use virt_inventory::diff::diff;
 use virt_inventory::inventory::inventory_degraded_nodes;
 use virt_inventory::model::{ItemKey, ResourceKind};

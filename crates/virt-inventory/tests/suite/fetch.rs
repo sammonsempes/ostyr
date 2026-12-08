@@ -1,15 +1,8 @@
-#[path = "common/reader.rs"]
-mod reader;
-#[path = "common/stand_in.rs"]
-mod stand_in;
-#[path = "common/types.rs"]
-mod types;
-
-
-use reader::FailingReader;
+use crate::reader::FailingReader;
+use crate::stand_in::{reply, spawn_stand_in, Reply, Seen, StandIn, SERVER_NAME};
+use crate::types::TestResult;
 use siem_ingest::error::InsertClass;
 use socket2::{Domain, Socket, Type};
-use stand_in::{reply, spawn_stand_in, Reply, Seen, StandIn, SERVER_NAME};
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -17,7 +10,6 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
-use types::TestResult;
 use virt_inventory::error::FetchError;
 use virt_inventory::fetch::{
     body_error, build_agent, endpoint, fetch_inventory, get_body, is_handshake_failure, read_body, read_secret_body, remaining, token_header,
@@ -34,16 +26,16 @@ const MARKER: &str = "MARKER-7f3a91";
 const TOKEN: &str = "auditor@pve!lab=0a1b2c3d-1111-2222-3333-444455556666";
 
 
-const AUDITOR: &[u8] = include_bytes!("fixtures/permissions-auditor.json");
+const AUDITOR: &[u8] = include_bytes!("../fixtures/permissions-auditor.json");
 
 
-const ADMIN: &[u8] = include_bytes!("fixtures/permissions-admin.json");
+const ADMIN: &[u8] = include_bytes!("../fixtures/permissions-admin.json");
 
 
-const RESOURCES: &[u8] = include_bytes!("fixtures/resources-before.json");
+const RESOURCES: &[u8] = include_bytes!("../fixtures/resources-before.json");
 
 
-const UNKNOWN: &[u8] = include_bytes!("fixtures/resources-unknown.json");
+const UNKNOWN: &[u8] = include_bytes!("../fixtures/resources-unknown.json");
 
 
 const OK: u16 = 200;

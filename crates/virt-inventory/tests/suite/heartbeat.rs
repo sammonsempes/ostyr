@@ -1,10 +1,7 @@
 #![cfg(unix)]
 
 
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_pg::error::PgError;
 use std::fs;
 use std::future::{pending, ready};
@@ -16,7 +13,6 @@ use std::time::{Duration, SystemTime};
 use tempfile::tempdir;
 use tracing::dispatcher::with_default;
 use tracing::Dispatch;
-use types::TestResult;
 use virt_inventory::cmdb_sync::SyncReport;
 use virt_inventory::error::{FetchError, ParseError, ReadOnlyError, RoundError, SyncError};
 use virt_inventory::heartbeat::{

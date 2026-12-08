@@ -1,13 +1,8 @@
-#[path = "common/stand_in.rs"]
-mod stand_in;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::stand_in::{reply, spawn_stand_in, Hold, Reply, Seen, StandIn, SERVER_NAME};
+use crate::types::TestResult;
 use core_pg::scope::tenant_of;
 use data_encoding::BASE64;
 use siem_ingest::error::InsertClass;
-use stand_in::{reply, spawn_stand_in, Hold, Reply, Seen, StandIn, SERVER_NAME};
 use std::error::Error;
 use std::fs;
 use std::io::Write;
@@ -17,7 +12,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::{tempdir, TempDir};
 use tracing::dispatcher::Dispatch;
-use types::TestResult;
 use ureq::Agent;
 use virt_inventory::error::{FetchError, ParseError, ReadOnlyError, VsphereReadOnlyError};
 use virt_inventory::fetch::{build_agent_for, send, Call};
@@ -101,7 +95,7 @@ const VMS: &[u8] = br#"[{"vm":"vm-1","name":"web","power_state":"POWERED_ON","cp
 const HOSTS: &[u8] = br#"[{"host":"host-9","name":"esx1","connection_state":"CONNECTED","power_state":"POWERED_ON","tenant":"other"}]"#;
 
 
-const SERVICE_CONTENT: &[u8] = include_bytes!("fixtures/vi-service-content.json");
+const SERVICE_CONTENT: &[u8] = include_bytes!("../fixtures/vi-service-content.json");
 
 
 const VI_ID: &str = "vi-0f1e2d3c.4b5a_6978-8796";

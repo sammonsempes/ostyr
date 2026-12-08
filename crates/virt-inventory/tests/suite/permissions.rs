@@ -1,12 +1,6 @@
-#[path = "common/perms.rs"]
-mod perms;
-#[path = "common/types.rs"]
-mod types;
-
-
-use perms::permissions;
+use crate::perms::permissions;
+use crate::types::TestResult;
 use std::collections::BTreeMap;
-use types::TestResult;
 use virt_inventory::error::{ParseError, ReadOnlyError};
 use virt_inventory::limits::Limits;
 use virt_inventory::model::{PathPrivileges, Permissions};

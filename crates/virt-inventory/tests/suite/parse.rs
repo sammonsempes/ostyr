@@ -1,15 +1,7 @@
-#[path = "common/fixtures.rs"]
-mod fixtures;
-#[path = "common/reader.rs"]
-mod reader;
-#[path = "common/types.rs"]
-mod types;
-
-
-use fixtures::{data, guest, node, set, storage, value};
-use reader::FailingReader;
+use crate::fixtures::{data, guest, node, set, storage, value};
+use crate::reader::FailingReader;
+use crate::types::TestResult;
 use serde_json::Value;
-use types::TestResult;
 use virt_inventory::error::ParseError;
 use virt_inventory::limits::Limits;
 use virt_inventory::model::{ItemKey, Resource, ResourceKind, Skipped};
