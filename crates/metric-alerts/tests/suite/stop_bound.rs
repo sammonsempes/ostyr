@@ -1,8 +1,5 @@
-mod common;
-
-
+use crate::common::types::TestResult;
 use alerts::store::{MAX_ALERTS_PER_INSERT, MIGRATIONS};
-use common::types::TestResult;
 use core_pg::migrate::{migration_deadline, MIGRATION_CLIENT_MARGIN, MIGRATION_DEADLINE};
 use core_pg::query::{CLIENT_DEADLINE_MARGIN, QUERY_WINDOWS};
 use core_pg::settings::{DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STATEMENT_TIMEOUT_SECS, MAX_DEADLINE_SECS};

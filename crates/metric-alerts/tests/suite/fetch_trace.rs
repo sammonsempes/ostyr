@@ -1,17 +1,15 @@
-mod common;
-#[path = "common/stub.rs"]
-mod stub;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
+use crate::stub::reply;
 use metric_alerts::fetch::{agent_for, fetch_points, FetchSettings, DEFAULT_TIMEOUT_MS};
 use metric_alerts::query::MetricQuery;
 use siem_schema::metrics::MetricsTable;
 use std::io::{self, Write};
 use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
-use stub::reply;
+
+
+static ANCHOR: LazyLock<tracing::Dispatch> = LazyLock::new(|| tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish()));
 
 
 const PASSWORD: &str = "TRACEPW-77aa31";
@@ -38,6 +36,7 @@ impl Write for Capture {
 
 #[test]
 fn a_trace_subscriber_never_sees_the_key_the_values_or_the_server_text() -> TestResult {
+    LazyLock::force(&ANCHOR);
     let capture = Capture::default();
     let writer = capture.clone();
     let subscriber = tracing_subscriber::fmt()

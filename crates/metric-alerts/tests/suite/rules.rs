@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use core_config::error::ConfigError;
 use metric_alerts::error::RuleError;
 use metric_alerts::model::{Condition, Direction, Severity};

@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use metric_alerts::fingerprint::fingerprint;
 
 

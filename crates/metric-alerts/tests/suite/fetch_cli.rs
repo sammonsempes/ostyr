@@ -1,9 +1,5 @@
-mod common;
-#[path = "common/stub.rs"]
-mod stub;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
+use crate::stub::{read_request, reply, serve_check};
 use metric_alerts::fetch_cli::{run_cli, run_files, FetchCliError, USAGE};
 use socket2::{Domain, Socket, Type};
 use std::fs;
@@ -11,7 +7,6 @@ use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::Path;
 use std::thread::{spawn, JoinHandle};
-use stub::{read_request, reply, serve_check};
 use tempfile::{tempdir, TempDir};
 
 

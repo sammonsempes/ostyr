@@ -1,13 +1,10 @@
-mod common;
-
-
+use crate::common::types::TestResult;
 use alerts::entity::{entity_text, EntityText};
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use alerts::model::Severity;
 use alerts::store::{MAX_ALERTS_PER_INSERT, MAX_CREATED_MICROS, MAX_EVENT_ID_CHARS, MAX_RULE_ID_CHARS, MAX_TITLE_CHARS};
 use alerts::types::RowFuture;
-use common::types::TestResult;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
 use metric_alerts::alerting::{
