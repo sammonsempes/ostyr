@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use dhcp_kea::error::{HeaderError, KeaError};
 use dhcp_kea::follow::{malformed_summary, poll, remember, remember_key, Counts, FollowState, Limits, Remembered, MAX_OPEN_HANDLES};
 use dhcp_kea::row::Converted;
@@ -11,7 +8,6 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const HEADER: &str = "address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_rev,hostname,state,user_context";

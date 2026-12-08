@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use alerts::model::{Alert, Severity};
@@ -24,7 +21,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::ready;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, LazyLock, Mutex};
-use types::TestResult;
 
 
 const HEADER: &str = "address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_rev,hostname,state,user_context";

@@ -1,13 +1,9 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_export::ecs::to_json;
 use dhcp_kea::error::{HeaderError, RowError};
 use dhcp_kea::header::{parse_header, Family, MAX_COLUMNS};
 use dhcp_kea::row::{convert_row, hostname_fields, normalise_mac, valid_hostname, HOSTNAME_RAW_LABEL, MAX_HOSTNAME_CHARS, MAX_LABEL_CHARS};
 use serde_json::Value;
-use types::TestResult;
 
 
 const V4_24: &str = "address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_rev,hostname,state,user_context";

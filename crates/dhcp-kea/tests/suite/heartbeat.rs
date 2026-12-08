@@ -1,10 +1,4 @@
-#![cfg(unix)]
-
-
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use alerts::types::RowFuture;
 use core_audit::log::open_file_log;
 use core_config::heartbeat::{round_start, unreached_only, StoreName, Verdict};
@@ -42,7 +36,6 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 use tempfile::tempdir;
 use tracing::Dispatch;
-use types::TestResult;
 
 
 const HEADER: &str = "address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_rev,hostname,state,user_context";
