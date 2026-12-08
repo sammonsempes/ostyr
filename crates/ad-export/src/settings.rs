@@ -9,7 +9,7 @@ use core_config::strict::{refuse, refuse_features, refuse_forbidden_bytes, Rules
 use core_pg::scope::tenant_scope;
 use serde::Deserialize;
 use std::collections::BTreeSet;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::Ipv4Addr;
 use std::path::Path;
 
 
@@ -26,9 +26,6 @@ pub const MAX_INTERVAL_SECONDS: u64 = 86_400;
 
 
 pub const MAX_DEADLINE_SECONDS: u64 = 600;
-
-
-pub const MAX_URL_BYTES: usize = 300;
 
 
 pub const MAX_HOST_BYTES: usize = 253;
@@ -149,28 +146,15 @@ pub fn is_port(text: &str) -> bool {
 }
 
 
-pub fn is_bracketed_tail(after: &str) -> bool {
-    after.is_empty() || after.strip_prefix(':').is_some_and(is_port)
-}
-
-
 pub fn is_plain_authority(text: &str) -> bool {
     let (host, port) = text.split_once(':').map_or((text, None), |(host, port)| (host, Some(port)));
     (is_dns_name(host) || host.parse::<Ipv4Addr>().is_ok()) && port.is_none_or(is_port)
 }
 
 
-/// Exactly `ldaps://<host>[:<port>]`: a name, an IPv4 address or a bracketed IPv6 address; nothing after the authority.
+/// Exactly `ldaps://<host>[:<port>]`: a name or an IPv4 address; nothing after the authority, no bracketed IPv6 host (it can never connect).
 pub fn is_ldaps_url(text: &str) -> bool {
-    text.len() <= MAX_URL_BYTES
-        && text
-            .strip_prefix(LDAPS_PREFIX)
-            .is_some_and(|authority| match authority.strip_prefix('[') {
-                Some(inner) => inner
-                    .split_once(']')
-                    .is_some_and(|(address, after)| address.parse::<Ipv6Addr>().is_ok() && is_bracketed_tail(after)),
-                None => is_plain_authority(authority),
-            })
+    text.strip_prefix(LDAPS_PREFIX).is_some_and(is_plain_authority)
 }
 
 
