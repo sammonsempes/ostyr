@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use hunt_packs::check::{run_check, CheckError};
 use hunt_packs::error::PackError;
 use hunt_packs::packs::{load_file, load_packs, yaml_files, yaml_path, MAX_ENTRIES};

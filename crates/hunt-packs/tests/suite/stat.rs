@@ -1,12 +1,8 @@
-mod common;
-#[path = "common/sample.rs"]
-mod sample;
-#[path = "common/stub.rs"]
-mod stub;
-
-
+use crate::common::types::TestResult;
+use crate::sample;
+use crate::sample::{pack, param, settings, NOW, PASSWORD};
+use crate::stub::{accept_guarded, reply, serve, CLEAN_NAMES};
 use alerts::entity::MAX_ENTITY_SOURCE_CHARS;
-use common::types::TestResult;
 use hunt_packs::model::EntityKind;
 use hunt_packs::run::{Entities, HuntOutcome, PackRefusal, RunError, WideText};
 use hunt_packs::stat_model::{
@@ -19,12 +15,10 @@ use hunt_packs::stat_run::{
 };
 use hunt_packs::types::StatRow;
 use metric_alerts::fetch::{agent_for, escape_param};
-use sample::{pack, param, settings, NOW, PASSWORD};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::net::TcpListener;
 use std::time::Duration;
-use stub::{accept_guarded, reply, serve, CLEAN_NAMES};
 
 
 const MAX_ROWS: u32 = 10;

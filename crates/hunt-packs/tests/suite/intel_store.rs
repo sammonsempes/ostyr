@@ -1,9 +1,5 @@
-mod common;
-#[path = "common/intel_world.rs"]
-mod intel_world;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
+use crate::intel_world::{control_of, live, run_of, world, World, ANCHOR};
 use hunt_packs::intel_store::{
     arrays, counted, settle_round, single, values_at, Round, SettleError, SettleStage, Settled, BUDGET_PRUNE_SQL, BUDGET_RESERVE_SQL,
     BUDGET_USED_SQL, COUNT_SQL, DAILY_CAP, DELETE_SQL, INSERT_SQL, LOCK_SQL, MAX_HUNTED_PER_TENANT, MAX_INTEL_HUNT_ALERTS_PER_DAY, NEW_SQL,
@@ -11,7 +7,6 @@ use hunt_packs::intel_store::{
 };
 use hunt_packs::store::Param;
 use intel_feeds::limits::MAX_READ_ROWS;
-use intel_world::{control_of, live, run_of, world, World, ANCHOR};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::Write;

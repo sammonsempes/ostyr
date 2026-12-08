@@ -1,6 +1,4 @@
-mod common;
-
-
+use crate::common::types::TestResult;
 use alerts::entity::{entity_text, EntityText, ENTITY_CUT_OPEN, ENTITY_DIGEST_HEX, MAX_ENTITY_SOURCE_CHARS};
 use alerts::id::alert_id;
 use alerts::model::Severity;
@@ -8,7 +6,6 @@ use alerts::store::check_alert;
 use alerts::store::MAX_ENTITY_CHARS;
 use cases::model::{CaseStatus, Severity as CaseSeverity};
 use cases::store::MAX_KEY_BYTES;
-use common::types::TestResult;
 use core_pg::scope::tenant_scope;
 use hunt_packs::finding_alerts::{
     alert_of, build_alerts, case_id_of, case_of, day_of, entity_key, event_id_of, grant_for, kind_word, overflow_key, pack_key, rfc3339_of, Draft,

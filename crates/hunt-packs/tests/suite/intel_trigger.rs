@@ -1,7 +1,5 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
+use crate::intel_world::ANCHOR;
 use core_audit::log::{append, genesis_log};
 use core_config::reload::{current_config, reload, ReloadContext, ReloadOutcome};
 use hunt_packs::intel_trigger::{
@@ -486,9 +484,6 @@ fn the_service_settings_read_the_loader_user_only_when_the_trigger_is_on() -> Te
     assert!(hunt_state(&settings(&file, None)).contains_key("intel_trigger"));
     Ok(())
 }
-
-
-static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
 
 
 fn gapped_read(_: &ClickhouseConfig, _: OffsetDateTime, _: ReadCaps, _: &ElapsedFn) -> Result<Collected, ReadError> {

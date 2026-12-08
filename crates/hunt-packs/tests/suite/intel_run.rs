@@ -1,11 +1,7 @@
-mod common;
-#[path = "common/intel_world.rs"]
-mod intel_world;
-
-
+use crate::common::types::TestResult;
+use crate::intel_world::{control_of, live, run_of, world, World, ANCHOR};
 use alerts::error::StoreError;
 use alerts::model::Alert;
-use common::types::TestResult;
 use core_pg::scope::TenantScope;
 use hunt_packs::finding_alerts::day_of;
 use hunt_packs::intel_run::{
@@ -21,7 +17,6 @@ use intel_feeds::load::LoadError;
 use intel_feeds::retro::{hex_of, RetroError, RetroReply, RetroRequest, RetroSettings};
 use intel_feeds::store::StoreError as FeedStoreError;
 use intel_feeds::types::ElapsedFn;
-use intel_world::{control_of, live, run_of, world, World, ANCHOR};
 use serde_json::json;
 use siem_ingest::error::InsertClass;
 use std::cell::{Cell, RefCell};

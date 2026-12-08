@@ -1,11 +1,6 @@
-mod common;
-#[path = "common/params.rs"]
-mod params;
-#[path = "common/stub.rs"]
-mod stub;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
+use crate::sample::params::{param, sent_params};
+use crate::stub::{accept_guarded, read_request, reply, serve, serve_check, CLEAN_NAMES};
 use hunt_packs::events::{
     canonical, failure_of, fetch_events, first_cursor, in_order, load_events_settings, next_page, parse_body, parse_cursor, parse_query, read_body,
     read_events, render_cursor, statement, validate_events_settings, Cursor, EventView, EventsError, EventsRequest, EventsSettingsError, LimitKind,
@@ -14,7 +9,6 @@ use hunt_packs::events::{
 use hunt_packs::run::RunError;
 use metric_alerts::fetch::agent_for;
 use metric_alerts::fetch::FetchSettings;
-use params::{param, sent_params};
 use serde_json::{json, Value};
 use siem_ingest::error::InsertClass;
 use siem_ingest::reader_profile::pin_clause;
@@ -24,7 +18,6 @@ use std::io::{self, Cursor as IoCursor, Read};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::thread::{spawn, JoinHandle};
 use std::time::Duration;
-use stub::{accept_guarded, read_request, reply, serve, serve_check, CLEAN_NAMES};
 
 
 const TENANT: &str = "acme";

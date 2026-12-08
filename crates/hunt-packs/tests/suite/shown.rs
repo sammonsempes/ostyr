@@ -1,10 +1,4 @@
-#![cfg(unix)]
-
-
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use hunt_packs::error::{shown_path, shown_text, PackError, CUT_MARK, MAX_SHOWN_TEXT_CHARS};
 use hunt_packs::packs::{load_file, load_packs, load_packs_partial, yaml_files};
 use std::fs;

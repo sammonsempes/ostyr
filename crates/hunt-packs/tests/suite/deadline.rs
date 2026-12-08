@@ -1,12 +1,7 @@
-#![cfg(unix)]
-mod common;
-#[path = "common/sample.rs"]
-mod sample;
-#[path = "common/stub.rs"]
-mod stub;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
+use crate::sample;
+use crate::sample::{pack, param, settings, NOW, PASSWORD};
+use crate::stub::reply;
 use hunt_packs::events::{MILLIS_PER_SECOND, TIMEOUT_MARGIN_MS};
 use hunt_packs::model::{EntityKind, HuntPack};
 use hunt_packs::run::{check_deadline, failure_line, run_pack, RunError};
@@ -14,14 +9,12 @@ use hunt_packs::serve::{run_one, run_with_reader};
 use hunt_packs::stat_model::{StatHunt, Statistic};
 use hunt_packs::stat_run::run_stat;
 use metric_alerts::fetch::{agent_for, FetchSettings};
-use sample::{pack, param, settings, NOW, PASSWORD};
 use std::fs;
 use std::io;
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use stub::reply;
 use tempfile::tempdir;
 
 

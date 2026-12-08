@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use hunt_packs::due::{due_files, run_due, DueError, USAGE};
 use hunt_packs::model::{Baseline, Cost, HuntPack, Source};
 use hunt_packs::schedule::{checked_time, due_runs, window_for, RunWindow, ScheduleError, MAX_DUE_RUNS};
