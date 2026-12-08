@@ -1,4 +1,5 @@
 use crate::types::{PackageRunFn, ReadFn, ReleaseFn, SpoolLock, StampFn, StatFn, UpdateRunFn};
+use agent_channel::types::SpawnFn;
 use linux_fim::model::WatchSets;
 use patch_inventory::model::Limits;
 use serde::Deserialize;
@@ -366,6 +367,7 @@ pub struct PackageEnv {
     pub max_events: usize,
     pub run: PackageRunFn,
     pub stamp: StampFn,
+    pub spawn: SpawnFn,
 }
 
 
@@ -443,6 +445,7 @@ pub struct MetricsEnv {
     pub line_limit: usize,
     pub read: ReadFn,
     pub stat: StatFn,
+    pub spawn: SpawnFn,
 }
 
 
@@ -477,6 +480,7 @@ pub struct OsqueryEnv {
     pub run: UpdateRunFn,
     pub release: ReleaseFn,
     pub tools: Vec<PathBuf>,
+    pub spawn: SpawnFn,
 }
 
 
@@ -539,6 +543,7 @@ pub struct UpdateEnv {
     pub limits: Limits,
     pub run: UpdateRunFn,
     pub stamp: StampFn,
+    pub spawn: SpawnFn,
 }
 
 
@@ -654,6 +659,7 @@ pub struct Paths {
     pub spool: PathBuf,
     pub sending: PathBuf,
     pub lock: SpoolLock,
+    pub spawn: SpawnFn,
 }
 
 
@@ -695,6 +701,7 @@ pub struct Totals {
     pub failures: u64,
     pub agent_runs: u64,
     pub waiting: bool,
+    pub refused: bool,
     pub authorised_end: bool,
 }
 

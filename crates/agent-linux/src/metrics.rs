@@ -1,3 +1,4 @@
+use crate::blocking::{on_thread, METRICS_SITE, METRICS_THREAD};
 use crate::error::SourceError;
 use crate::hostmetrics::{cpu_busy_ratio, read_identity, read_sample, stat_mounts};
 use crate::model::{HostIdentity, HostSample, MetricsEnv, MetricsMemory, MetricsSettings, MetricsTotals, MountStat, SourceSettings};
@@ -13,6 +14,10 @@ pub const DATASET_HOST_METRICS: &str = "ostyr.host_metrics";
 
 
 pub const IDENTITY_REFRESH_SECONDS: u64 = 3_600;
+
+
+/// The outcome of a round whose thread could not run: nothing spooled, counted nowhere, the next round retries.
+pub const OUTCOME_WORKER_UNAVAILABLE: &str = "worker_unavailable";
 
 
 /// The CPU busy ratio, only between two samples of the same known boot; `None` on the first round, after a boot change and when the boot id is unknown.
@@ -144,10 +149,16 @@ pub async fn run_metrics(
         let started = monotonic();
         let (owned, previous) = (env.clone(), memory.clone());
         let (snapshot, bound) = (settings.clone(), source_settings.clone());
-        let (outcome, next) = tokio::task::spawn_blocking(move || metrics_round(&owned, &snapshot, &bound, &previous, started))
-            .await?
-            .inspect_err(|error| tracing::error!(%error, "host metrics not spooled, the agent stops"))?;
-        if outcome != OUTCOME_OK {
+        let round = on_thread(env.spawn, METRICS_SITE, METRICS_THREAD, move || {
+            metrics_round(&owned, &snapshot, &bound, &previous, started)
+        })
+        .await
+        .inspect_err(|error| tracing::warn!(%error, "host metrics round could not run, nothing spooled"));
+        let (outcome, next) = match round {
+            Ok(done) => done.inspect_err(|error| tracing::error!(%error, "host metrics not spooled, the agent stops"))?,
+            Err(_) => (OUTCOME_WORKER_UNAVAILABLE, memory),
+        };
+        if outcome != OUTCOME_OK && outcome != OUTCOME_WORKER_UNAVAILABLE {
             tracing::warn!(outcome, "host metrics line not spooled");
         }
         memory = next;

@@ -1,5 +1,7 @@
 //! Usage: `osquery_query <settings.yaml> <query>`. Runs one bounded osquery query and prints the rows as JSON lines. Unix only.
 #[cfg(unix)]
+use agent_channel::blocking::spawn_named;
+#[cfg(unix)]
 use agent_linux::model::{LinuxFile, OsqueryEnv};
 #[cfg(unix)]
 use agent_linux::osquery::{run_query, tool_paths, umount_path};
@@ -33,6 +35,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         run: run_update_command,
         release: umount_path,
         tools: tool_paths(),
+        spawn: spawn_named,
     };
     let result = run_query(&env, &file.osquery, &query).await?;
     let mut out = stdout();

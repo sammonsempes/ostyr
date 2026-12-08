@@ -1,3 +1,4 @@
+use crate::blocking::{on_thread, CREDENTIALS_SITE, CREDENTIALS_THREAD, SENSOR_EVENT_SITE, SENSOR_EVENT_THREAD};
 use crate::error::{SensorError, SourceError};
 use crate::exec_events::now_text;
 use crate::model::{CommandSpec, PackageList, SensorSettings};
@@ -5,7 +6,7 @@ use crate::packages::read_package_lines;
 use crate::spool::append_locked;
 use crate::types::{KillFn, PackageFuture, RunFn, RunFuture, SharedSensor, SpoolLock, UpdateFuture};
 use crate::updates::child_environment;
-use agent_channel::types::{ClockFn, PauseFn};
+use agent_channel::types::{ClockFn, PauseFn, SpawnFn};
 use core_audit::ecs::ECS_VERSION;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::types::SharedAuditFn;
@@ -39,6 +40,10 @@ pub const CREDENTIALS_TRUE: [&str; 6] = ["1", "t", "T", "TRUE", "true", "True"];
 
 
 pub const CREDENTIALS_OFF: &str = "credentials_off";
+
+
+/// The reason of the credentials event when the check itself could not run.
+pub const FAULT_WORKER_UNAVAILABLE: &str = "worker_unavailable";
 
 
 pub const AUDIT_MODULE: &str = "agent_linux_sensor";
@@ -168,6 +173,7 @@ pub struct SensorEnv {
     pub tenant: String,
     pub credentials_file: PathBuf,
     pub run: RunFn,
+    pub spawn: SpawnFn,
 }
 
 
@@ -580,12 +586,19 @@ pub fn credentials_event_line(reason: &str, timestamp: &str) -> String {
 /// At start: spools one `credentials_off` sensor event when Tetragon is not set to export process credentials (the agent never writes Tetragon's configuration).
 pub async fn check_credentials(env: &SensorEnv) -> Result<(), SourceError> {
     let path = env.credentials_file.clone();
-    let fault = tokio::task::spawn_blocking(move || credentials_fault(&path)).await?;
+    let fault = on_thread(env.spawn, CREDENTIALS_SITE, CREDENTIALS_THREAD, move || credentials_fault(&path))
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "credentials check could not run, reported as unavailable");
+            Some(FAULT_WORKER_UNAVAILABLE)
+        });
     match fault {
         Some(reason) => {
             tracing::warn!(reason, "tetragon does not export process credentials, the honeytoken rule is blind");
-            let (lock, spool, line) = (env.lock.clone(), env.spool.clone(), credentials_event_line(reason, &now_text()));
-            tokio::task::spawn_blocking(move || append_locked(&lock, once(Ok(line)), &spool)).await??;
+            let line = credentials_event_line(reason, &now_text());
+            append_line(env, line)
+                .await
+                .inspect_err(|error| tracing::error!(%error, "credentials event not spooled, the agent stops"))?;
             Ok(())
         }
         None => Ok(()),
@@ -654,12 +667,20 @@ pub async fn restart(env: &SensorEnv, audit: &SharedAuditFn, reason: SensorState
 }
 
 
-/// The event line appended on a blocking thread: the lock and the fsync stay off the async worker.
-pub async fn append_event(env: &SensorEnv, event: &SensorEvent) -> io::Result<bool> {
-    let (lock, spool, line) = (env.lock.clone(), env.spool.clone(), sensor_event_line(event, &now_text()));
-    tokio::task::spawn_blocking(move || append_locked(&lock, once(Ok(line)), &spool))
-        .await
-        .map_err(io::Error::other)?
+/// The line appended on its own thread (the lock and the fsync stay off the async worker); `false` when the thread could not run and the line is lost, logged.
+pub async fn append_line(env: &SensorEnv, line: String) -> io::Result<bool> {
+    let (lock, spool) = (env.lock.clone(), env.spool.clone());
+    let appended = on_thread(env.spawn, SENSOR_EVENT_SITE, SENSOR_EVENT_THREAD, move || {
+        append_locked(&lock, once(Ok(line)), &spool)
+    })
+    .await;
+    match appended {
+        Ok(written) => written.map(|_| true),
+        Err(error) => {
+            tracing::warn!(%error, "sensor line not spooled, the thread could not run");
+            Ok(false)
+        }
+    }
 }
 
 
@@ -674,22 +695,25 @@ pub async fn tick(
 ) -> Result<Supervisor, SourceError> {
     let observation = observe(env).await;
     let (next, action) = step(&supervisor, &observation, now, wall, settings);
-    if next.state != supervisor.state {
-        let (state, previous) = (state_name(next.state), state_name(supervisor.state));
-        tracing::info!(state, previous, "sensor state changed");
-    }
-    if let Some(event) = &action.event {
-        append_event(env, event)
+    let spooled = match &action.event {
+        Some(event) => append_line(env, sensor_event_line(event, &now_text()))
             .await
-            .inspect_err(|error| tracing::error!(%error, "sensor event not spooled, the agent stops"))?;
+            .inspect_err(|error| tracing::error!(%error, "sensor event not spooled, the agent stops"))?,
+        None => true,
+    };
+    if spooled {
+        if next.state != supervisor.state {
+            let (state, previous) = (state_name(next.state), state_name(supervisor.state));
+            tracing::info!(state, previous, "sensor state changed");
+        }
+        if action.suppressed {
+            tracing::warn!(cap = MAX_EVENTS_PER_HOUR, "sensor event cut by the hourly cap and counted");
+        }
+        if action.restart {
+            restart(env, audit, next.known).await;
+        }
     }
-    if action.suppressed {
-        tracing::warn!(cap = MAX_EVENTS_PER_HOUR, "sensor event cut by the hourly cap and counted");
-    }
-    if action.restart {
-        restart(env, audit, next.known).await;
-    }
-    Ok(next)
+    Ok(if spooled { next } else { supervisor })
 }
 
 

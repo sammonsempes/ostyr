@@ -171,6 +171,7 @@ fn fixture() -> Result<Fixture, Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     write_proc(dir.path(), STAT_FIRST, BOOT_A)?;
     let env = MetricsEnv {
+        spawn: agent_channel::blocking::spawn_named,
         root: dir.path().to_path_buf(),
         spool: dir.path().join("spool"),
         sending: dir.path().join("spool.sending"),
@@ -332,6 +333,7 @@ async fn a_missing_vmstat_drops_only_the_oom_counter() -> TestResult {
 async fn a_failing_mount_is_counted_and_leaves_no_filesystem_key() -> TestResult {
     let fixture = fixture()?;
     let env = MetricsEnv {
+        spawn: agent_channel::blocking::spawn_named,
         stat: stat_failing,
         ..fixture.env.clone()
     };
@@ -453,6 +455,7 @@ async fn a_full_spool_is_counted_and_the_loop_still_pauses() -> TestResult {
 async fn a_line_over_the_limit_is_counted_not_spooled() -> TestResult {
     let fixture = fixture()?;
     let env = MetricsEnv {
+        spawn: agent_channel::blocking::spawn_named,
         line_limit: TINY_LINE_LIMIT,
         ..fixture.env.clone()
     };
@@ -474,6 +477,7 @@ async fn a_line_over_the_limit_is_counted_not_spooled() -> TestResult {
 async fn a_failing_spool_write_ends_the_loop() -> TestResult {
     let fixture = fixture()?;
     let env = MetricsEnv {
+        spawn: agent_channel::blocking::spawn_named,
         spool: fixture.dir.path().join("absent/spool"),
         ..fixture.env.clone()
     };
@@ -503,5 +507,36 @@ fn the_metric_settings_have_a_floor_a_ceiling_and_absolute_mounts() -> TestResul
         ..MetricsSettings::default()
     };
     assert_eq!(invalid_metrics_settings(&many), vec!["metrics.mounts"]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refused_round_spools_nothing_and_the_next_round_retries() -> TestResult {
+    let fixture = fixture()?;
+    let env = MetricsEnv {
+        spawn: crate::spawn::refuse,
+        ..fixture.env.clone()
+    };
+    let totals = run_metrics(&metrics_of(INTERVAL), &source_of(BIG_SPOOL), &env, 1, &quiet, &|| 0).await?;
+    assert_eq!((totals.published, totals.spool_full, totals.too_long), (0, 0, 0));
+    assert!(!env.spool.exists());
+    let retried = run_metrics(&metrics_of(INTERVAL), &source_of(BIG_SPOOL), &fixture.env, 1, &quiet, &|| 0).await?;
+    assert_eq!(retried.published, 1);
+    assert_eq!(spooled(&fixture)?.len(), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_lost_round_spools_nothing() -> TestResult {
+    let fixture = fixture()?;
+    let env = MetricsEnv {
+        spawn: crate::spawn::drop_job,
+        ..fixture.env.clone()
+    };
+    let totals = run_metrics(&metrics_of(INTERVAL), &source_of(BIG_SPOOL), &env, 1, &quiet, &|| 0).await?;
+    assert_eq!(totals.published, 0);
+    assert!(!env.spool.exists());
     Ok(())
 }

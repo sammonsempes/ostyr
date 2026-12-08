@@ -64,8 +64,12 @@ pub enum SourceError {
     Undrained(#[source] Box<SourceError>),
     #[error("state directory of {} is refused: {}", .0.display(), .1)]
     StateDir(PathBuf, StateDirReason),
-    #[error("the background poll failed: {0}")]
-    Join(#[from] tokio::task::JoinError),
+    #[error("the {site} work could not run on its own thread: {source}")]
+    Blocking {
+        site: &'static str,
+        #[source]
+        source: agent_channel::error::BlockingError,
+    },
     #[error("settings out of range: {0}")]
     Settings(String),
     #[error("{} is not a regular file", .0.display())]
@@ -138,6 +142,8 @@ pub enum OsqueryError {
     Exit(i32),
     #[error("osquery output is not a JSON array at line {line} column {column}")]
     NotJson { line: usize, column: usize },
+    #[error("the mount release could not run on its own thread")]
+    WorkerUnavailable,
 }
 
 

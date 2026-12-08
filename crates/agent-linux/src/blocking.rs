@@ -1,0 +1,79 @@
+use crate::error::SourceError;
+use agent_channel::blocking::start_on_thread;
+use agent_channel::error::BlockingError;
+use agent_channel::types::SpawnFn;
+
+
+pub const STATE_SITE: &str = "open_state_dir";
+
+
+pub const STATE_THREAD: &str = "open-state";
+
+
+pub const CURSOR_SITE: &str = "load_cursor";
+
+
+pub const CURSOR_THREAD: &str = "load-cursor";
+
+
+pub const POLL_SITE: &str = "poll";
+
+
+pub const POLL_THREAD: &str = "export-poll";
+
+
+pub const METRICS_SITE: &str = "metrics_round";
+
+
+pub const METRICS_THREAD: &str = "metrics-round";
+
+
+pub const PACKAGES_SITE: &str = "packages_publish";
+
+
+pub const PACKAGES_THREAD: &str = "packages-pub";
+
+
+pub const UPDATES_SITE: &str = "updates_publish";
+
+
+pub const UPDATES_THREAD: &str = "updates-pub";
+
+
+pub const CREDENTIALS_SITE: &str = "credentials_fault";
+
+
+pub const CREDENTIALS_THREAD: &str = "credentials";
+
+
+pub const SENSOR_EVENT_SITE: &str = "sensor_event";
+
+
+pub const SENSOR_EVENT_THREAD: &str = "sensor-event";
+
+
+pub const RELEASE_SITE: &str = "osquery_release";
+
+
+pub const PRE_RELEASE_THREAD: &str = "osquery-prerel";
+
+
+pub const POST_RELEASE_THREAD: &str = "osquery-postrel";
+
+
+/// The failure of one site as the crate's error, with the site name.
+pub fn blocking_error(site: &'static str, source: BlockingError) -> SourceError {
+    SourceError::Blocking { site, source }
+}
+
+
+/// Runs `work` on its own named thread, started at once; a refused start or a lost result is the named error of `site`.
+pub async fn on_thread<Output: Send + 'static>(
+    spawn: SpawnFn,
+    site: &'static str,
+    name: &'static str,
+    work: impl FnOnce() -> Output + Send + 'static,
+) -> Result<Output, SourceError> {
+    let started = start_on_thread(spawn, name, work).map_err(|source| blocking_error(site, source))?;
+    started.await.map_err(|source| blocking_error(site, source))
+}

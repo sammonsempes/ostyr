@@ -1,9 +1,11 @@
-use crate::error::{OsqueryError, SensorError};
+use crate::blocking::{on_thread, POST_RELEASE_THREAD, PRE_RELEASE_THREAD, RELEASE_SITE};
+use crate::error::{OsqueryError, SensorError, SourceError};
 use crate::model::{
     CommandSpec, OsqueryEnv, OsquerySettings, QueryRows, MOUNT_PATH, NSENTER_PATH, OSQUERYI_PATH, PRLIMIT_PATH, UMOUNT_PATH, UNSHARE_PATH,
 };
 use crate::types::{ChildKillFn, NameSwapFn, ReleaseFn, RowBuilderFn};
 use crate::updates::child_environment;
+use agent_channel::types::SpawnFn;
 use core_config::trusted_dir::{open_trusted_dir, TrustedDirError};
 use rustix::fs::{flock, fstat, mkdirat, open, openat, FileType, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
@@ -550,20 +552,20 @@ pub fn warn_left_behind(failed: usize) {
 }
 
 
-/// Runs the release off the async workers (`umount` is waited for synchronously) and returns how many mounts stayed; a lost task counts them all. The blocking task owns a clone of the lock and drops it after the last `umount`, so a cancelled caller cannot free the lock under a release still running.
-pub async fn release_off_runtime(release: ReleaseFn, targets: Vec<PathBuf>, lock: Arc<OwnedFd>) -> usize {
-    let total = targets.len();
-    tokio::task::spawn_blocking(move || {
+/// Runs the release on its own thread (`umount` is waited for synchronously) and returns how many mounts stayed; a thread that could not start or ended without a result is the named error, and the caller keeps its targets. The thread owns a clone of the lock and drops it after the last `umount`, so a cancelled caller cannot free the lock under a release still running.
+pub async fn release_off_runtime(
+    spawn: SpawnFn,
+    thread: &'static str,
+    release: ReleaseFn,
+    targets: Vec<PathBuf>,
+    lock: Arc<OwnedFd>,
+) -> Result<usize, SourceError> {
+    on_thread(spawn, RELEASE_SITE, thread, move || {
         let failed = release_mounts(&targets, release);
         drop(lock);
         failed
     })
     .await
-    .unwrap_or_else(|error| {
-        let reason = error.to_string();
-        tracing::warn!(reason, "osquery release task lost");
-        total
-    })
 }
 
 
@@ -701,8 +703,21 @@ pub async fn run_query(env: &OsqueryEnv, settings: &OsquerySettings, query: &str
         release: env.release,
         targets: vec![ns_file.clone(), temp_dir.clone()],
     };
-    release_off_runtime(guard.release, guard.targets.clone(), Arc::clone(&lock)).await;
+    release_off_runtime(env.spawn, PRE_RELEASE_THREAD, guard.release, guard.targets.clone(), Arc::clone(&lock))
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "osquery mount release could not run, the query is refused");
+            OsqueryError::WorkerUnavailable
+        })?;
     let outcome = run_in_namespace(env, settings, temp_text, ns_text, logger_text, query).await;
-    warn_left_behind(release_off_runtime(guard.release, std::mem::take(&mut guard.targets), Arc::clone(&lock)).await);
+    let targets = std::mem::take(&mut guard.targets);
+    let released = release_off_runtime(env.spawn, POST_RELEASE_THREAD, guard.release, targets.clone(), Arc::clone(&lock)).await;
+    match released {
+        Ok(failed) => warn_left_behind(failed),
+        Err(error) => {
+            tracing::warn!(%error, "osquery mount release could not run, the guard releases them inline");
+            guard.targets = targets;
+        }
+    }
     outcome
 }

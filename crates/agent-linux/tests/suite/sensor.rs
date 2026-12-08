@@ -122,6 +122,7 @@ pub fn fake_run(program: PathBuf, arguments: Vec<String>) -> RunFuture {
 
 pub fn environment(dir: &Path) -> SensorEnv {
     SensorEnv {
+        spawn: agent_channel::blocking::spawn_named,
         systemctl: dir.join("show"),
         export: dir.join("export.json"),
         spool: dir.join("spool"),
@@ -484,6 +485,7 @@ async fn a_spool_that_cannot_be_written_stops_the_tick_with_an_error() -> TestRe
     let _log = scoped_logging();
     let dir = tempdir()?;
     let env = SensorEnv {
+        spawn: agent_channel::blocking::spawn_named,
         spool: dir.path().to_path_buf(),
         ..environment(dir.path())
     };
@@ -674,6 +676,7 @@ async fn a_restart_past_its_deadline_is_audited_as_timed_out() -> TestResult {
     let _log = scoped_logging();
     let dir = tempdir()?;
     let env = SensorEnv {
+        spawn: agent_channel::blocking::spawn_named,
         run: timeout_run,
         ..environment(dir.path())
     };
@@ -830,10 +833,67 @@ async fn credentials_off_is_spooled_once_at_start_only_when_the_setting_is_not_t
     assert!(siem_ingest::parse::check_message(credentials.as_bytes(), ENVELOPE_LIMIT).is_ok());
     assert!(siem_ingest::parse::check_message(credentials_event_line("disabled", "").as_bytes(), ENVELOPE_LIMIT).is_err());
     let blocked = SensorEnv {
+        spawn: agent_channel::blocking::spawn_named,
         spool: dir.path().to_path_buf(),
         credentials_file: dir.path().join("absent"),
         ..env
     };
     assert!(matches!(check_credentials(&blocked).await, Err(SourceError::Io(_))));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refused_or_lost_sensor_event_is_decided_again_on_the_next_tick_with_its_restart() -> TestResult {
+    let _log = scoped_logging();
+    for spawn in [
+        crate::spawn::refuse_sensor_event as agent_channel::types::SpawnFn,
+        crate::spawn::lose_sensor_event,
+    ] {
+        let dir = tempdir()?;
+        let env = SensorEnv {
+            spawn,
+            ..environment(dir.path())
+        };
+        fs::write(&env.systemctl, show_text("inactive", 0))?;
+        let audit_log = Arc::new(open_file_log(&dir.path().join("audit"))?);
+        let audit = shared_log_audit(&audit_log);
+        let refused = tick(&env, audit.as_ref(), &settings(CAP), Supervisor::default(), 0, 0).await?;
+        assert_eq!(refused, Supervisor::default());
+        assert_eq!(start_count(dir.path()), 0);
+        assert!(!env.spool.exists());
+        let accepted_env = SensorEnv {
+            spawn: agent_channel::blocking::spawn_named,
+            ..env
+        };
+        let next = tick(&accepted_env, audit.as_ref(), &settings(CAP), refused, 0, 0).await?;
+        assert_ne!(next, Supervisor::default());
+        assert_eq!(lines(&accepted_env.spool)?.len(), 1);
+        assert_eq!(start_count(dir.path()), 1);
+    }
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_credentials_check_that_cannot_run_is_reported_as_unavailable_and_a_refused_append_is_logged() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let env = SensorEnv {
+        spawn: crate::spawn::refuse_credentials_check,
+        ..environment(dir.path())
+    };
+    fs::write(&env.credentials_file, "true")?;
+    check_credentials(&env).await?;
+    let spooled = lines(&env.spool)?;
+    assert_eq!(spooled.len(), 1);
+    assert!(spooled.first().is_some_and(|line| line.contains("worker_unavailable")));
+    let refused_dir = tempdir()?;
+    let refused = SensorEnv {
+        spawn: crate::spawn::refuse_sensor_event,
+        ..environment(refused_dir.path())
+    };
+    check_credentials(&refused).await?;
+    assert!(!refused.spool.exists());
     Ok(())
 }

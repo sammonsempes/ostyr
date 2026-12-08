@@ -1,5 +1,6 @@
 use crate::support::{append, lines, scoped_logging, setup, EXEC, LEN_TWO, LINE_LIMIT, RELOADED_MILLIS, THREE, TWO};
 use crate::types::TestResult;
+use agent_channel::blocking::spawn_named;
 use agent_channel::types::{PauseFn, PauseFuture};
 use agent_linux::app::{end_totals, run_linux, run_linux_with, source_paths};
 use agent_linux::cursor::write_cursor;
@@ -204,7 +205,7 @@ fn the_source_paths_come_from_the_agent_spool() -> TestResult {
     let config = write_files(dir.path())?;
     let file = core_config::load::load_file::<LinuxFile>(&config)?;
     let agent = agent_channel::agent_app::load_agent_file(&file.agent_file)?;
-    let paths = source_paths(&file, &agent);
+    let paths = source_paths(&file, &agent, spawn_named);
     assert_eq!(paths.spool, agent.spool_file);
     assert!(paths.sending.to_string_lossy().ends_with("spool.sending"));
     Ok(())
@@ -379,6 +380,7 @@ fn a_producer_failing_after_the_probe_started_still_unloads_it_before_the_agent_
         no_systemctl,
         probe_until_stopped,
         std::future::pending(),
+        spawn_named,
     );
     let holder = async {
         let blocker = tokio::task::spawn_blocking(move || held.recv());
@@ -413,7 +415,16 @@ async fn a_terminate_request_joins_the_probe_and_ends_the_agent_cleanly() -> Tes
             *record.lock().unwrap_or_else(PoisonError::into_inner) = Some(refusal.to_string());
         }
     };
-    let ended = run_linux_with(&config, u64::MAX, &joining_pause, no_systemctl, probe_until_stopped, terminate).await?;
+    let ended = run_linux_with(
+        &config,
+        u64::MAX,
+        &joining_pause,
+        no_systemctl,
+        probe_until_stopped,
+        terminate,
+        spawn_named,
+    )
+    .await?;
     assert_eq!(*waited.lock().unwrap_or_else(PoisonError::into_inner), None);
     assert_eq!(ended.agent_runs, 0);
     let audit = fs::read_to_string(&audit_path)?;
@@ -501,5 +512,31 @@ async fn an_invalid_stop_marker_is_set_aside_at_start_and_spooled_marker_invalid
         .filter(|entry| entry.file_name().to_string_lossy().starts_with("stop-authorised.corrupt-"))
         .count();
     assert_eq!(aside, 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_state_directory_thread_that_cannot_start_ends_the_agent_with_a_named_error() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let ended = run_linux_with(
+        &config,
+        1,
+        &|_| Box::pin(async {}),
+        no_systemctl,
+        probe_until_stopped,
+        std::future::pending(),
+        crate::spawn::refuse_the_state_open,
+    )
+    .await;
+    assert!(matches!(
+        ended,
+        Err(SourceError::Blocking {
+            site: agent_linux::blocking::STATE_SITE,
+            ..
+        })
+    ));
     Ok(())
 }

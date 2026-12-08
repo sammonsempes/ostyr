@@ -2,8 +2,8 @@ use crate::error::CapabilityError;
 use crate::error::IsolationError;
 use crate::error::SensorError;
 use crate::model::{
-    CommandSpec, ExecProbeSettings, Failure, LinuxFile, MetricsSettings, OsquerySettings, Package, PackageList, PackageSkip, PackagesSettings, Paths,
-    SensorSettings, SourceSettings, UpdateSettings,
+    CommandSpec, ExecProbeSettings, Failure, Follower, LinuxFile, MetricsSettings, OsquerySettings, Package, PackageList, PackageSkip,
+    PackagesSettings, Paths, SensorSettings, SourceSettings, UpdateSettings,
 };
 use arc_swap::ArcSwap;
 use core_config::reload::ReloadEngine;
@@ -22,6 +22,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+
+/// The follower of the export file, locked by the poll thread so a refused start leaves it where it was.
+pub type SharedFollower = Arc<std::sync::Mutex<Follower>>;
 
 
 pub type SharedSource = Arc<ArcSwap<SourceSettings>>;

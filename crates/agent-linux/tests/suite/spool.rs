@@ -72,6 +72,7 @@ async fn the_source_and_the_sensor_share_one_spool_and_every_line_parses() -> Te
     let mut source = setup()?;
     let sensor_dir = tempdir()?;
     let env = SensorEnv {
+        spawn: agent_channel::blocking::spawn_named,
         spool: source.paths.spool.clone(),
         lock: Arc::clone(&source.paths.lock),
         ..environment(sensor_dir.path())

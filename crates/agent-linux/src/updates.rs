@@ -1,3 +1,4 @@
+use crate::blocking::{on_thread, UPDATES_SITE, UPDATES_THREAD};
 use crate::cursor::{read_counter, set_aside, write_state_text};
 use crate::error::{SensorError, SourceError};
 use crate::model::{CommandSpec, Failure, Manager, SourceSettings, StateDir, SummaryFacts, UpdateEnv, UpdateSettings};
@@ -335,7 +336,12 @@ pub async fn run_once(env: &UpdateEnv, settings: &UpdateSettings, source: &Sourc
                 tracing::warn!(outcome = outcome_name(*failure), "update inventory run failed");
             }
             let (owned, snapshot, manager) = (env.clone(), source.clone(), settings.manager);
-            tokio::task::spawn_blocking(move || publish(&owned, manager, &snapshot, &found, now)).await?
+            on_thread(env.spawn, UPDATES_SITE, UPDATES_THREAD, move || {
+                publish(&owned, manager, &snapshot, &found, now)
+            })
+            .await
+            .inspect_err(|error| tracing::warn!(%error, "update run could not be published, the next round retries"))
+            .unwrap_or(Ok(false))
         }
         None => Ok(false),
     }
