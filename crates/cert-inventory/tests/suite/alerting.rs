@@ -1,9 +1,5 @@
-#[path = "common/record.rs"]
-mod record;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::record::record_with;
+use crate::types::TestResult;
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use alerts::model::Severity;
@@ -17,12 +13,10 @@ use cert_inventory::expiry::SECONDS_PER_DAY;
 use cert_inventory::model::CertRecord;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
-use record::record_with;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::future::ready;
 use std::sync::Mutex;
-use types::TestResult;
 
 
 const NOW: i64 = 1_700_000_000;

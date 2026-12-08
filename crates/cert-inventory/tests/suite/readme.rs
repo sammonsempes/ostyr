@@ -1,12 +1,8 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cert_inventory::scan::DEFAULT_MAX_FILES;
 use cert_inventory::serve::MAX_DEADLINE_SECONDS;
 use core_pg::query::{CLIENT_DEADLINE_MARGIN, QUERY_WINDOWS};
 use std::fs;
-use types::TestResult;
 
 
 const THOUSAND: u64 = 1_000;

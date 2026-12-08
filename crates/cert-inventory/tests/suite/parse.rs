@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cert_inventory::error::CertError;
 use cert_inventory::model::KeyType;
 use cert_inventory::parse::{parse_input, MAX_CERTIFICATES, MAX_DNS_NAMES, MAX_INPUT_BYTES, MAX_PEM_BLOCKS};
@@ -10,10 +7,9 @@ use rcgen::{CertificateParams, CustomExtension, DistinguishedName, DnType, Issue
 use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::net::{IpAddr, Ipv4Addr};
-use types::TestResult;
 
 
-const RSA_PEM: &[u8] = include_bytes!("fixtures/rsa.pem");
+const RSA_PEM: &[u8] = include_bytes!("../fixtures/rsa.pem");
 
 
 struct Generated {

@@ -1,12 +1,6 @@
-#[path = "common/record.rs"]
-mod record;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::record::record_with;
+use crate::types::TestResult;
 use cert_inventory::domain::{covers_zone, matches_domain, name_matches};
-use record::record_with;
-use types::TestResult;
 
 
 fn owned(names: &[&str]) -> Vec<String> {
