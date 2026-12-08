@@ -194,3 +194,7 @@ pub type ShellReader = Pin<Box<dyn Stream<Item = io::Result<Vec<u8>>> + Send>>;
 
 /// Where the terminal input of the server is written.
 pub type ShellWriter = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
+
+
+/// Starts a named thread running the job; production is `blocking::spawn_named`, tests inject a refusal or a thread that drops the job.
+pub type SpawnFn = fn(&'static str, Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>;

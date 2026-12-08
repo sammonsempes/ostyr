@@ -465,6 +465,7 @@ pub struct FileReaders {
     pub key: crate::types::KeyReader,
     pub certificates: crate::types::CertificatesReader,
     pub keys_loader: crate::types::KeysLoaderFn,
+    pub spawn: crate::types::SpawnFn,
 }
 
 

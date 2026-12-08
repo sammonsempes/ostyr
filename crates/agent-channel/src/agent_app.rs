@@ -1,4 +1,5 @@
 use crate::app::{debounce, keep_signals, reload_context, shared_log_audit};
+use crate::blocking::{await_started, start_on_thread, CLAIM_SITE, CLAIM_THREAD, SETTLE_SITE, SETTLE_THREAD};
 use crate::client::{backoff_delay, connect_channel, deliver_events, heartbeat, random_jitter, run_commands_until};
 use crate::error::{AppError, ChannelError};
 use crate::model::{ClientTlsPaths, CommandRun, Delivered, ExecuteRefusal, Executors, FileReaders};
@@ -10,7 +11,7 @@ use crate::relay::{
 use crate::spool::{claim_spool, finish_spool, quarantine, suffixed, Spool, MAX_REJECTED_BYTES, REJECTED_SUFFIX};
 use crate::spool_dirs::SpoolDirs;
 use crate::tls::{client_config_with, platform_readers};
-use crate::types::{AgentLoader, DialFn, ExecuteFn, PauseFn, SharedClientConfig, StopFuture};
+use crate::types::{AgentLoader, DialFn, ExecuteFn, PauseFn, SharedClientConfig, SpawnFn, StopFuture};
 use agent_command::cli::seconds_since_epoch;
 use agent_command::keys::keys_state;
 pub use agent_command::model::ResetMemory;
@@ -405,14 +406,13 @@ pub async fn settle_and_join(
     spool: &Spool,
     delivery: Result<Delivered, ChannelError>,
     handle: JoinHandle<u64>,
+    spawn: SpawnFn,
 ) -> Result<(EventsOutcome, u64), AppError> {
-    let settled = tokio::task::spawn_blocking({
-        let owned_file = file.clone();
-        let owned_spool = spool.clone();
-        move || settle_events(&owned_file, &owned_spool, delivery)
-    })
-    .await;
+    let owned_file = file.clone();
+    let owned_spool = spool.clone();
+    let started = start_on_thread(spawn, SETTLE_THREAD, move || settle_events(&owned_file, &owned_spool, delivery));
     let joined = handle.await;
+    let settled = await_started(SETTLE_SITE, started).await;
     let events = settled??;
     let executed = joined?;
     Ok((events, executed))
@@ -463,11 +463,9 @@ pub async fn run_agent_with(
     let (trip_sender, trip_receiver) = watch::channel(false);
     let trip = Arc::new(trip_sender);
     let dial = pinned_dialer(selected.address, config, file.server_name.clone(), Arc::clone(&trip));
-    let spool = tokio::task::spawn_blocking({
-        let owned = file.clone();
-        move || claim_spool(&owned)
-    })
-    .await??;
+    let owned = file.clone();
+    let claim = start_on_thread(readers.spawn, CLAIM_THREAD, move || claim_spool(&owned));
+    let spool = await_started(CLAIM_SITE, claim).await??;
     let _watch = watch_files(Arc::clone(&keys), std::slice::from_ref(&file.keys_file), debounce())?;
     let _signals = keep_signals(Arc::clone(&keys))?;
     let verifier = open_verifier(&file.agent_id, &file.tenant, keys, &file.state_file, memory, now_seconds())?;
@@ -490,7 +488,7 @@ pub async fn run_agent_with(
     };
     drop(sender);
     note_run(hold, &selected, &run);
-    let (events, executed) = settle_and_join(file, &spool, delivery, worker.handle).await?;
+    let (events, executed) = settle_and_join(file, &spool, delivery, worker.handle, readers.spawn).await?;
     Ok(AgentOutcome {
         acknowledged: events.acknowledged,
         event_failures: events.failures,

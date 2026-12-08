@@ -352,7 +352,7 @@ fn entry() -> NewEntry {
 }
 
 
-fn command(sequence: u64) -> Command {
+pub fn command(sequence: u64) -> Command {
     Command {
         key_id: KEY_ID.to_owned(),
         key_class: KeyClass::Routine,
@@ -367,7 +367,7 @@ fn command(sequence: u64) -> Command {
 }
 
 
-fn accept_any_acl(_directory: &std::fs::File, _shown: &Path) -> Result<(), sys_windows::types::DirAclError> {
+pub fn accept_any_acl(_directory: &std::fs::File, _shown: &Path) -> Result<(), sys_windows::types::DirAclError> {
     Ok(())
 }
 
@@ -1438,7 +1438,7 @@ async fn a_failed_settle_still_waits_for_the_worker_so_no_command_is_lost() -> T
             ..EventBatch::default()
         }],
     };
-    let settled = settle_and_join(&agent, &spool, Ok(delivered), worker.handle).await;
+    let settled = settle_and_join(&agent, &spool, Ok(delivered), worker.handle, agent_channel::blocking::spawn_named).await;
     assert!(settled.is_err());
     assert_eq!(fs::read_to_string(&agent.executed_file)?.lines().count(), COMMANDS_QUEUED);
     Ok(())

@@ -1,3 +1,4 @@
+use crate::blocking::spawn_named;
 use crate::error::{ChannelError, IdentityError};
 use crate::model::{ClientTlsPaths, FileReaders, Identity, PrivateKeyPem, ServerTls, ServerTlsPaths, ALPN_H2, DEVICE_AGENT_PREFIX};
 use crate::types::{AgentOnlyVerifier, SharedClientConfig};
@@ -145,6 +146,7 @@ pub fn plain_readers() -> FileReaders {
         key: read_private_key,
         certificates: read_certificates,
         keys_loader: agent_command::keys::keys_loader,
+        spawn: spawn_named,
     }
 }
 
@@ -205,6 +207,7 @@ pub fn platform_readers() -> FileReaders {
         key: read_private_key_judged,
         certificates: read_certificates_judged,
         keys_loader: agent_command::keys::keys_loader_judged,
+        spawn: spawn_named,
     }
 }
 
