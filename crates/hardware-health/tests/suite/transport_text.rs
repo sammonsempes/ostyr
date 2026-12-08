@@ -1,18 +1,12 @@
-#[path = "san/mod.rs"]
-mod san;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::TestResult;
+use crate::san::{chain, held_server, hostile_server, is_clean, plain_server, MARKER, PLAIN_MARKER};
 use hardware_health::error::{transport_kind, GetError, TransportKind};
 use hardware_health::model::{FetchSession, RedfishDevice};
 use hardware_health::redfish_fetch::{basic_header, build_agent, get_body};
-use san::{chain, held_server, hostile_server, is_clean, plain_server, MARKER, PLAIN_MARKER};
 use std::error::Error;
 use std::io::ErrorKind;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const LEFT_SECONDS: u64 = 20;

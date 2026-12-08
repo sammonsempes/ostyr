@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::{fixture, report_from, set, TestResult};
+use crate::common::{fixture, report_from, set, TestResult};
 use hardware_health::assess::assess;
 use hardware_health::error::SmartError;
 use hardware_health::grammar::is_clean_ident;
@@ -12,16 +9,16 @@ use serde_json::json;
 use std::io::Read;
 
 
-const ATA_HEALTHY: &str = include_str!("fixtures/ata-healthy.json");
+const ATA_HEALTHY: &str = include_str!("../fixtures/ata-healthy.json");
 
 
-const NVME_HEALTHY: &str = include_str!("fixtures/nvme-healthy.json");
+const NVME_HEALTHY: &str = include_str!("../fixtures/nvme-healthy.json");
 
 
-const WRONG_TYPES: &str = include_str!("fixtures/wrong-types.json");
+const WRONG_TYPES: &str = include_str!("../fixtures/wrong-types.json");
 
 
-const VDA: &str = include_str!("fixtures/vda.json");
+const VDA: &str = include_str!("../fixtures/vda.json");
 
 
 const HOSTILE_FIELDS: usize = 2;

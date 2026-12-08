@@ -1,18 +1,15 @@
-mod common;
-
-
-use common::{fixture, report_from, set, TestResult};
+use crate::common::{fixture, report_from, set, TestResult};
 use hardware_health::measures::measures;
 use serde_json::{json, Value};
 
 
-const ATA_HEALTHY: &str = include_str!("fixtures/ata-healthy.json");
+const ATA_HEALTHY: &str = include_str!("../fixtures/ata-healthy.json");
 
 
-const ATA_FAILED: &str = include_str!("fixtures/ata-failed.json");
+const ATA_FAILED: &str = include_str!("../fixtures/ata-failed.json");
 
 
-const NVME_HEALTHY: &str = include_str!("fixtures/nvme-healthy.json");
+const NVME_HEALTHY: &str = include_str!("../fixtures/nvme-healthy.json");
 
 
 const ATA_TEMPERATURE: i64 = 34;

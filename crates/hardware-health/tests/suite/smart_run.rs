@@ -1,8 +1,4 @@
-#![cfg(unix)]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::TestResult;
 use hardware_health::model::{FailureClass, RunOutput, SmartSettings};
 use hardware_health::smart_run::{
     classify_exit, failure_of, is_device_name, is_device_type, run_smartctl, run_with_hook, scan_and_report, scan_and_report_with, system_clock,
@@ -16,13 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use types::TestResult;
 
 
-const HEALTHY: &str = include_str!("fixtures/ata-healthy.json");
+const HEALTHY: &str = include_str!("../fixtures/ata-healthy.json");
 
 
-const OPEN_FAILED: &str = include_str!("fixtures/open-failed.json");
+const OPEN_FAILED: &str = include_str!("../fixtures/open-failed.json");
 
 
 const SHORT_DEADLINE: u64 = 5;

@@ -1,15 +1,10 @@
-#![cfg(unix)]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::TestResult;
 use hardware_health::model::FailureClass;
 use hardware_health::smart_exec::{check_program, check_program_as, check_unchanged};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use types::TestResult;
 
 
 const EXECUTABLE: u32 = 0o755;

@@ -1,8 +1,4 @@
-#![cfg(unix)]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::TestResult;
 use hardware_health::model::{BlindReason, FailureClass, Health, RunOutput, UpsFailure, UpsSettings};
 use hardware_health::smart_run::run_smartctl;
 use hardware_health::ups_run::{run_ups, run_ups_with, ups_failure_health, ups_failure_of, UPSC_PROGRAM};
@@ -12,10 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use types::TestResult;
 
 
-const OL: &str = include_str!("fixtures/lab-ups-OL.txt");
+const OL: &str = include_str!("../fixtures/lab-ups-OL.txt");
 
 
 const SHORT: u64 = 5;

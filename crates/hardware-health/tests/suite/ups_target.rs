@@ -1,13 +1,9 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::TestResult;
 use hardware_health::error::SmartError;
 use hardware_health::model::{UpsReport, UpsTarget};
 use hardware_health::ups_assess::ups_target_measures;
 use hardware_health::ups_settings::parse_ups_settings;
 use hardware_health::ups_target::{is_dns_name, is_ipv4, is_port, is_ups_name, parse_target, target_key};
-use types::TestResult;
 
 
 const OVER_SETTINGS: usize = 40_000;

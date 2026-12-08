@@ -1,47 +1,43 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::TestResult;
 use hardware_health::error::SmartError;
 use hardware_health::limits::{DEFAULT_MAX_BYTES, DEFAULT_MAX_UPS_LINES};
 use hardware_health::model::{BlindReason, Health, UpsFlag, UpsReport, UpsThresholds};
 use hardware_health::ups::{flag_of, is_key, parse_thresholds, parse_upsc};
 use hardware_health::ups_assess::{assess_ups, ups_measures};
 use std::io::Read;
-use types::TestResult;
 
 
-const OL: &str = include_str!("fixtures/lab-ups-OL.txt");
+const OL: &str = include_str!("../fixtures/lab-ups-OL.txt");
 
 
-const OB: &str = include_str!("fixtures/lab-ups-OB.txt");
+const OB: &str = include_str!("../fixtures/lab-ups-OB.txt");
 
 
-const OBLB: &str = include_str!("fixtures/lab-ups-OBLB.txt");
+const OBLB: &str = include_str!("../fixtures/lab-ups-OBLB.txt");
 
 
-const OLRB: &str = include_str!("fixtures/lab-ups-OLRB.txt");
+const OLRB: &str = include_str!("../fixtures/lab-ups-OLRB.txt");
 
 
-const OLFROB: &str = include_str!("fixtures/lab-ups-OLFROB.txt");
+const OLFROB: &str = include_str!("../fixtures/lab-ups-OLFROB.txt");
 
 
-const CHRG: &str = include_str!("fixtures/lab-ups-CHRG.txt");
+const CHRG: &str = include_str!("../fixtures/lab-ups-CHRG.txt");
 
 
-const BYPASS: &str = include_str!("fixtures/lab-ups-BYPASS.txt");
+const BYPASS: &str = include_str!("../fixtures/lab-ups-BYPASS.txt");
 
 
-const NOCHARGE: &str = include_str!("fixtures/lab-ups-nocharge.txt");
+const NOCHARGE: &str = include_str!("../fixtures/lab-ups-nocharge.txt");
 
 
-const STALE: &str = include_str!("fixtures/lab-ups-stale.txt");
+const STALE: &str = include_str!("../fixtures/lab-ups-stale.txt");
 
 
-const UNKNOWN: &str = include_str!("fixtures/lab-ups-unknown.txt");
+const UNKNOWN: &str = include_str!("../fixtures/lab-ups-unknown.txt");
 
 
-const THRESHOLD_FILE: &str = include_str!("fixtures/ups-thresholds.yaml");
+const THRESHOLD_FILE: &str = include_str!("../fixtures/ups-thresholds.yaml");
 
 
 const SMALL_BYTES: u64 = 64;
