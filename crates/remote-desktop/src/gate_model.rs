@@ -1,14 +1,18 @@
 use crate::model::{RelayClaims, Role, Verifier};
 use crate::types::{BoxRead, BoxWrite, ConnectFn, Delivery, FillFn, KeepaliveFn, NowFn, PendingKey, PendingTable, SessionId};
+use core_config::heartbeat::{HeartbeatState, HEARTBEAT_PERIOD_SECONDS};
 use core_config::reload::ReloadEngine;
 use core_config::types::SharedAuditFn;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use std::collections::{BTreeMap, HashMap};
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::net::TcpStream;
 use tokio::sync::{oneshot, watch, Notify};
 
 
@@ -80,6 +84,10 @@ pub const DEBOUNCE_MILLIS: u64 = 300;
 
 /// Why a relay key change is refused: hbbr reads its key only at start.
 pub const RELAY_KEY_REFUSAL: &str = "the relay public key changed or moved: hbbs, hbbr and the gate restart together to rotate it";
+
+
+/// Why a reload that points a key file at the heartbeat file is refused.
+pub const HEARTBEAT_KEY_REFUSAL: &str = "a key file must differ from the heartbeat file";
 
 
 pub const MODULE: &str = "remote_desktop.relay";
@@ -207,6 +215,7 @@ pub struct Limits {
     pub lifetime: Duration,
     pub summary: Duration,
     pub accept_pause: Duration,
+    pub heartbeat_period: Duration,
     pub max_handshakes: usize,
     pub max_handshakes_per_source: usize,
     pub max_pending: usize,
@@ -230,6 +239,7 @@ impl Default for Limits {
             lifetime: Duration::from_secs(MAX_SESSION_SECONDS),
             summary: Duration::from_secs(SUMMARY_SECONDS),
             accept_pause: Duration::from_millis(ACCEPT_ERROR_PAUSE_MILLIS),
+            heartbeat_period: Duration::from_secs(HEARTBEAT_PERIOD_SECONDS),
             max_handshakes: MAX_HANDSHAKES,
             max_handshakes_per_source: MAX_HANDSHAKES_PER_SOURCE,
             max_pending: MAX_PENDING_HALVES,
@@ -398,6 +408,8 @@ pub struct Gate {
     pub now: NowFn,
     pub fill: FillFn,
     pub keepalive: KeepaliveFn,
+    pub window: UpstreamWindow,
+    pub heartbeat: Option<PathBuf>,
 }
 
 
@@ -431,4 +443,39 @@ pub fn deserialize_address<'de, Source: Deserializer<'de>>(deserializer: Source)
 pub struct ListenSwitch {
     pub staged: Mutex<Option<std::net::TcpListener>>,
     pub notify: Notify,
+}
+
+
+/// The upstream outcomes of the current heartbeat window: pairs whose legs were established and pairs that failed to reach hbbr.
+#[derive(Debug, Default)]
+pub struct UpstreamWindow {
+    pub ok: AtomicU64,
+    pub failed: AtomicU64,
+}
+
+
+/// One event of the merged accept and heartbeat stream.
+pub enum Event {
+    Accept(Option<io::Result<(TcpStream, SocketAddr)>>),
+    Tick,
+}
+
+
+/// The last verdicts of the heartbeat (the upstream window and the gate's own readiness, both start true) and the touch state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Beating {
+    pub reached: bool,
+    pub ready: bool,
+    pub state: HeartbeatState,
+}
+
+
+impl Default for Beating {
+    fn default() -> Self {
+        Self {
+            reached: true,
+            ready: true,
+            state: HeartbeatState::default(),
+        }
+    }
 }

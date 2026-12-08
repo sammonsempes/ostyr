@@ -4,13 +4,14 @@ use crate::copy::run_copy;
 use crate::error::{FrameError, TokenError};
 use crate::frame::{encode_gate_request, read_request_relay_async};
 use crate::gate_model::{
-    Admission, Arrival, End, Ended, Gate, GateSettings, Halves, ListenSwitch, LiveSession, Pair, Paired, PendingHalf, Permit, PoolRefusal, Refusal,
-    Snapshot, Table, DEFAULT_CONN, HALVES_PER_SESSION, MAX_UPSTREAM_ATTEMPTS, MODULE, REASON_ACCEPT, REASON_BAD_PEER, REASON_CANCELLED,
-    REASON_CONN_TYPE, REASON_DEAD_FULL, REASON_ENCODE, REASON_FIRST_FRAME_TIMEOUT, REASON_FRAME_BODY, REASON_FRAME_HEADER, REASON_FRAME_READ,
-    REASON_HANDSHAKE_SOURCE, REASON_HANDSHAKE_TOTAL, REASON_KEEPALIVE, REASON_KEY_CHANGED, REASON_PAIR_MISMATCH, REASON_PAIR_TIMEOUT,
-    REASON_PENDING_SOURCE, REASON_PENDING_TOTAL, REASON_RANDOM, REASON_SECOND_HALF, REASON_SESSIONS_SOURCE, REASON_SESSIONS_TOTAL,
-    REASON_SESSION_USED, REASON_TENANT_CHANGED, REASON_UPSTREAM, REASON_UPSTREAM_LOST, UPSTREAM_UUID_BYTES,
+    Admission, Arrival, Beating, End, Ended, Event, Gate, GateSettings, Halves, ListenSwitch, LiveSession, Pair, Paired, PendingHalf, Permit,
+    PoolRefusal, Refusal, Snapshot, Table, DEFAULT_CONN, HALVES_PER_SESSION, MAX_UPSTREAM_ATTEMPTS, MODULE, REASON_ACCEPT, REASON_BAD_PEER,
+    REASON_CANCELLED, REASON_CONN_TYPE, REASON_DEAD_FULL, REASON_ENCODE, REASON_FIRST_FRAME_TIMEOUT, REASON_FRAME_BODY, REASON_FRAME_HEADER,
+    REASON_FRAME_READ, REASON_HANDSHAKE_SOURCE, REASON_HANDSHAKE_TOTAL, REASON_KEEPALIVE, REASON_KEY_CHANGED, REASON_PAIR_MISMATCH,
+    REASON_PAIR_TIMEOUT, REASON_PENDING_SOURCE, REASON_PENDING_TOTAL, REASON_RANDOM, REASON_SECOND_HALF, REASON_SESSIONS_SOURCE,
+    REASON_SESSIONS_TOTAL, REASON_SESSION_USED, REASON_TENANT_CHANGED, REASON_UPSTREAM, REASON_UPSTREAM_LOST, UPSTREAM_UUID_BYTES,
 };
+use crate::heartbeat::{heartbeat_tick, note_upstream};
 use crate::model::{RelayClaims, RelayKeys, RequestRelay, Role, CLOCK_SKEW_SECONDS};
 use crate::token::{check_key, check_token, signed_claims};
 use crate::types::{BoxRead, ConnectFn, Delivery, ListenerFn, Nonce, PendingKey, PendingTable, SessionId, SharedStop};
@@ -32,7 +33,7 @@ use time::OffsetDateTime;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch};
-use tokio::time::{interval_at, sleep, timeout, Instant};
+use tokio::time::{interval, interval_at, sleep, timeout, Instant, MissedTickBehavior};
 use tracing::{debug, info, warn};
 
 
@@ -625,6 +626,33 @@ pub async fn open_registered(
 }
 
 
+/// Up to `MAX_UPSTREAM_ATTEMPTS` attempts, each with a fresh gate uuid; `None` when hbbr kept losing the registration.
+pub async fn open_legs(
+    gate: &Gate,
+    snapshot: &Snapshot,
+    claims: &RelayClaims,
+    cancel: &watch::Receiver<bool>,
+) -> Result<Option<(Halves, Halves)>, Refusal> {
+    let mut legs = None;
+    let mut attempts = 0;
+    while legs.is_none() && attempts < MAX_UPSTREAM_ATTEMPTS {
+        legs = open_registered(gate, snapshot, claims, cancel).await?;
+        attempts += 1;
+    }
+    Ok(legs)
+}
+
+
+/// What the heartbeat window learns from the upstream legs: established, lost registration or a connect or write failure, else nothing.
+pub fn upstream_outcome(opened: &Result<Option<(Halves, Halves)>, Refusal>) -> Option<bool> {
+    match opened {
+        Ok(legs) => Some(legs.is_some()),
+        Err(refusal) if refusal.reason == REASON_UPSTREAM => Some(false),
+        Err(_) => None,
+    }
+}
+
+
 /// Runs only after both halves are verified and paired: two upstream connections (retried with a fresh uuid when hbbr lost the registration), then the copy.
 pub async fn relay_pair(gate: &Gate, pair: Pair, cancel: watch::Receiver<bool>) -> Result<(), Refusal> {
     let Pair {
@@ -636,13 +664,9 @@ pub async fn relay_pair(gate: &Gate, pair: Pair, cancel: watch::Receiver<bool>) 
         snapshot,
         permits,
     } = pair;
-    let mut legs = None;
-    let mut attempts = 0;
-    while legs.is_none() && attempts < MAX_UPSTREAM_ATTEMPTS {
-        legs = open_registered(gate, &snapshot, &claims, &cancel).await?;
-        attempts += 1;
-    }
-    let (upstream_viewer, upstream_device) = legs.ok_or_else(|| refuse_signed(REASON_UPSTREAM_LOST, &claims))?;
+    let opened = open_legs(gate, &snapshot, &claims, &cancel).await;
+    note_upstream(&gate.window, upstream_outcome(&opened));
+    let (upstream_viewer, upstream_device) = opened?.ok_or_else(|| refuse_signed(REASON_UPSTREAM_LOST, &claims))?;
     let target = session_hex(claims.session_id);
     let started = Instant::now();
     let identity = [
@@ -799,19 +823,37 @@ pub async fn accept_or_switch(
 }
 
 
+/// Accepts until `stop` completes, with a persistent heartbeat tick merged into the same stream (an accept flood cannot starve it).
 pub async fn accept_loop(gate: Arc<Gate>, listener: TcpListener, switch: Arc<ListenSwitch>, convert: ListenerFn, stop: SharedStop) {
     let (looking, staging) = (Arc::clone(&gate), Arc::clone(&switch));
-    stream::unfold(listener, |current| {
+    let accepts = stream::unfold(listener, |current| {
         let (watching, waiting) = (Arc::clone(&looking), Arc::clone(&staging));
-        async move { Some(accept_or_switch(&watching, &waiting, convert, current).await) }
-    })
-    .take_until(stop)
-    .for_each(|item| async {
-        if let Some(result) = item {
-            handle_accepted(&gate, result).await;
+        async move {
+            let (item, next) = accept_or_switch(&watching, &waiting, convert, current).await;
+            Some((Event::Accept(item), next))
         }
-    })
-    .await;
+    });
+    let mut ticker = interval(gate.limits.heartbeat_period);
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let ticks = stream::unfold(ticker, |mut waiting| async move {
+        waiting.tick().await;
+        Some((Event::Tick, waiting))
+    });
+    let served = &gate;
+    stream::select(accepts, ticks)
+        .take_until(stop)
+        .fold(Beating::default(), |beating, event| async move {
+            match event {
+                Event::Accept(item) => {
+                    if let Some(result) = item {
+                        handle_accepted(served, result).await;
+                    }
+                    beating
+                }
+                Event::Tick => heartbeat_tick(served, beating, SystemTime::now()),
+            }
+        })
+        .await;
 }
 
 
