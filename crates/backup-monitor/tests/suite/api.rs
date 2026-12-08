@@ -1,9 +1,5 @@
-#[path = "common/memory_db.rs"]
-mod memory_db;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::memory_db::{executor, lock, malformed, put, row, Db};
+use crate::types::{TestError, TestResult};
 use axum::body::{to_bytes, Body};
 use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{Request, StatusCode};
@@ -27,7 +23,6 @@ use core_auth::rbac::{builtin_catalog, is_allowed, PERMISSION_BACKUP_READ};
 use core_auth::store::update_store_file;
 use core_auth::types::RoleSet;
 use core_pg::scope::tenant_of;
-use memory_db::{executor, lock, malformed, put, row, Db};
 use serde_json::{json, Value};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -37,7 +32,6 @@ use tempfile::{tempdir, TempDir};
 use time::OffsetDateTime;
 use tokio::sync::{Notify, Semaphore};
 use tower::ServiceExt;
-use types::{TestError, TestResult};
 
 
 const PASSWORD: &str = "correct horse battery staple";

@@ -1,4 +1,4 @@
-#![cfg(unix)]
+use crate::grandchild::{gone_within_guard, grandchild_for};
 use backup_monitor::declarations::load_declarations;
 use backup_monitor::error::BackupError;
 use backup_monitor::model::{Limits, ResticSource, RestoreTest, SkipReason};
@@ -8,7 +8,6 @@ use backup_monitor::restore::{
     restore_test, skip_label, valid_canary_path, valid_test, RestoreOutcome, RestoreTarget, CANARY_FILE_NAME, ID_LINE_BYTES, MAX_CANARY_BYTES,
 };
 use backup_monitor::secrets::{open_secrets_dir, SecretsDir};
-use grandchild::{gone_within_guard, grandchild_for};
 use net_topology::model::RunFailure;
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -20,10 +19,6 @@ use std::time::Duration;
 use tempfile::TempDir;
 use time::macros::datetime;
 use time::OffsetDateTime;
-
-
-#[path = "common/grandchild.rs"]
-mod grandchild;
 
 
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-restic-dump.sh");

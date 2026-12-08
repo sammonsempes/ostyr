@@ -1,4 +1,3 @@
-#![cfg(unix)]
 use backup_monitor::borg::BorgError;
 use backup_monitor::secrets::{
     open_secret_in, open_secret_in_with, open_secrets_dir, secret_path, secret_refusal, valid_secret_name, SecretsDir, MAX_SECRET_NAME_BYTES,

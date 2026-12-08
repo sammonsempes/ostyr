@@ -1,9 +1,5 @@
-#[path = "common/memory_db.rs"]
-mod memory_db;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::memory_db::{executor, lock, malformed, put, row, Db, ENDED_MICROS};
+use crate::types::{TestError, TestResult};
 use backup_monitor::error::ReadError;
 use backup_monitor::read::{
     decode_row, known_word, list_restore_tests, optional_time, optional_word, rfc3339_of, CATEGORIES, LIST_SQL, MAX_LIST_LIMIT, MIGRATIONS,
@@ -11,9 +7,7 @@ use backup_monitor::read::{
 };
 use backup_monitor::types::{Row, RowFuture};
 use core_pg::scope::{tenant_scope, TenantScope};
-use memory_db::{executor, lock, malformed, put, row, Db, ENDED_MICROS};
 use std::future::ready;
-use types::{TestError, TestResult};
 
 
 const ENDED: &str = "2026-12-01T00:00:00Z";

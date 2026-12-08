@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::{TestError, TestResult};
 use alerts::backend::MAX_CONNECTIONS;
 use alerts::error::StoreError as LeaseError;
 use backup_monitor::api_model::BackupBackend;
@@ -21,7 +18,6 @@ use std::sync::Arc;
 use tempfile::{tempdir, TempDir};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::sync::Semaphore;
-use types::{TestError, TestResult};
 
 
 const DRAIN_LIMIT: usize = 100;

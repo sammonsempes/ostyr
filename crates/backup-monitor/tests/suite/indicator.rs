@@ -1,8 +1,4 @@
-#![cfg(unix)]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use backup_monitor::declarations::load_declarations;
 use backup_monitor::error::RestoreStoreError;
 use backup_monitor::indicator::{
@@ -20,7 +16,6 @@ use std::future::ready;
 use std::sync::Mutex;
 use time::macros::datetime;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const NOW: OffsetDateTime = datetime!(2026-11-22 12:00:00 UTC);
