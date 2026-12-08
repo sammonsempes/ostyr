@@ -1,26 +1,22 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::TestResult;
 use hardware_health::error::SmartError;
 use hardware_health::limits::default_redfish_limits;
 use hardware_health::model::{BlindReason, ComponentKind, Health, Reading, RedfishHealth, RedfishLimits, RedfishReport, RedfishState};
 use hardware_health::redfish::{nesting_depth, parse_redfish};
 use hardware_health::redfish_assess::{assess_redfish, redfish_measures, state_name};
 use serde_json::Value;
-use types::TestResult;
 
 
-const CHASSIS: &str = include_str!("fixtures/lab-redfish-chassis.json");
+const CHASSIS: &str = include_str!("../fixtures/lab-redfish-chassis.json");
 
 
-const THERMAL: &str = include_str!("fixtures/lab-redfish-thermal.json");
+const THERMAL: &str = include_str!("../fixtures/lab-redfish-thermal.json");
 
 
-const POWER: &str = include_str!("fixtures/lab-redfish-power.json");
+const POWER: &str = include_str!("../fixtures/lab-redfish-power.json");
 
 
-const SYSTEM: &str = include_str!("fixtures/lab-redfish-system.json");
+const SYSTEM: &str = include_str!("../fixtures/lab-redfish-system.json");
 
 
 const DOC_COUNT: usize = 4;

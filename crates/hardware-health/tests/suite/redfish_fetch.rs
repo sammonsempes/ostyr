@@ -1,9 +1,5 @@
-#[path = "standin/mod.rs"]
-mod standin;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::TestResult;
+use crate::standin::{reply, requests, start, Reply, Standin};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use core_pg::scope::tenant_scope;
@@ -14,7 +10,6 @@ use hardware_health::redfish::parse_redfish;
 use hardware_health::redfish_assess::assess_redfish;
 use hardware_health::redfish_fetch::{basic_header, build_agent, fetch_document, get_body, is_member_path, member_paths, poll_device, role_in};
 use socket2::{Domain, Socket, Type};
-use standin::{reply, requests, start, Reply, Standin};
 use std::error::Error;
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -22,19 +17,18 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tracing::Dispatch;
-use types::TestResult;
 
 
-const CHASSIS: &str = include_str!("fixtures/lab-redfish-chassis.json");
+const CHASSIS: &str = include_str!("../fixtures/lab-redfish-chassis.json");
 
 
-const THERMAL: &str = include_str!("fixtures/lab-redfish-thermal.json");
+const THERMAL: &str = include_str!("../fixtures/lab-redfish-thermal.json");
 
 
-const POWER: &str = include_str!("fixtures/lab-redfish-power.json");
+const POWER: &str = include_str!("../fixtures/lab-redfish-power.json");
 
 
-const SYSTEM: &str = include_str!("fixtures/lab-redfish-system.json");
+const SYSTEM: &str = include_str!("../fixtures/lab-redfish-system.json");
 
 
 const STATUS_OK: u16 = 200;
@@ -621,7 +615,7 @@ fn a_hostile_collection_is_refused_under_a_memory_limit() -> TestResult {
         .arg(MEMORY_LIMIT)
         .arg("--")
         .arg(std::env::current_exe()?)
-        .args(["--exact", "memory_limited_child", "--test-threads=1"])
+        .args(["--exact", "redfish_fetch::memory_limited_child", "--test-threads=1"])
         .env(MEMORY_ENV, "1")
         .output()?;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));

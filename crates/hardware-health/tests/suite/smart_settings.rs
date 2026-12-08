@@ -1,11 +1,7 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::TestResult;
 use hardware_health::error::SmartError;
 use hardware_health::smart_settings::parse_settings;
 use std::error::Error;
-use types::TestResult;
 
 
 const DEFAULT_DEADLINE: u64 = 30;

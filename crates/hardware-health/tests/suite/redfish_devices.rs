@@ -1,10 +1,6 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::common::TestResult;
 use hardware_health::error::FetchError;
 use hardware_health::redfish_devices::{base_of, is_base_url, is_username, parse_devices};
-use types::TestResult;
 
 
 const VALID: &str = "devices:\n  - name: bmc1\n    base_url: \"https://10.0.0.5:443/\"\n    ca_file: /etc/ca.pem\n    username: monitor\n    password_file: /etc/pw\n    timeout_ms: 5000\n";

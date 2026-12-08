@@ -1,26 +1,23 @@
-mod common;
-
-
-use common::{fixture, report_from, set, TestResult};
+use crate::common::{fixture, report_from, set, TestResult};
 use hardware_health::assess::assess;
 use hardware_health::model::{BlindReason, Health, Limits};
 use hardware_health::parse::parse_smartctl;
 use serde_json::{json, Value};
 
 
-const ATA_HEALTHY: &str = include_str!("fixtures/ata-healthy.json");
+const ATA_HEALTHY: &str = include_str!("../fixtures/ata-healthy.json");
 
 
-const ATA_PREFAIL: &str = include_str!("fixtures/ata-prefail.json");
+const ATA_PREFAIL: &str = include_str!("../fixtures/ata-prefail.json");
 
 
-const ATA_FAILED: &str = include_str!("fixtures/ata-failed.json");
+const ATA_FAILED: &str = include_str!("../fixtures/ata-failed.json");
 
 
-const NVME_HEALTHY: &str = include_str!("fixtures/nvme-healthy.json");
+const NVME_HEALTHY: &str = include_str!("../fixtures/nvme-healthy.json");
 
 
-const OPEN_FAILED: &str = include_str!("fixtures/open-failed.json");
+const OPEN_FAILED: &str = include_str!("../fixtures/open-failed.json");
 
 
 const EXIT: &str = "/smartctl/exit_status";
