@@ -12,16 +12,13 @@ use tempfile::tempdir;
 mod spawns;
 
 
-use spawns::{refuse, refuse_seeing_first, spawn_first, spawn_second, threads_named, EAGAIN, FIRST_NAME};
+use spawns::{first_gone, refuse, refuse_seeing_first, spawn_first, spawn_second, EAGAIN};
 
 
 const NOW: u64 = 1_792_976_400;
 
 
 const ONE_ROUND: u64 = 1;
-
-
-const NO_THREAD: usize = 0;
 
 
 fn no_rows(_request: &str) -> String {
@@ -64,7 +61,7 @@ fn a_refused_second_thread_is_named_reports_and_the_first_is_gone() -> TestResul
     assert_eq!(refused.stream, "reports");
     assert_eq!(refused.to_string(), "the reports reload thread was refused");
     assert_eq!(refused.source.kind(), ErrorKind::OutOfMemory);
-    assert_eq!(threads_named(FIRST_NAME)?, NO_THREAD);
+    first_gone()?;
     Ok(())
 }
 

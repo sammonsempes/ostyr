@@ -14,6 +14,9 @@ pub const SECOND_NAME: &str = "slab7-second";
 pub const EAGAIN: i32 = 11;
 
 
+pub const ESRCH: i32 = 3;
+
+
 pub fn threads_named(name: &str) -> io::Result<usize> {
     let names = fs::read_dir("/proc/self/task")?
         .map(|task| task.map(|entry| fs::read_to_string(entry.path().join("comm"))))
@@ -24,7 +27,7 @@ pub fn threads_named(name: &str) -> io::Result<usize> {
 
 
 fn vanished_thread(error: io::Error) -> io::Result<String> {
-    if error.kind() == io::ErrorKind::NotFound {
+    if error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(ESRCH) {
         Ok(String::new())
     } else {
         Err(error)
@@ -53,24 +56,32 @@ const NAME_POLLS: usize = 200_000;
 const NAME_POLL_PAUSE: Duration = Duration::from_millis(1);
 
 
-fn first_named() -> io::Result<bool> {
-    (0..NAME_POLLS).try_fold(false, |seen, _| {
+fn poll_until(wanted: usize, what: &str) -> io::Result<()> {
+    let reached = (0..NAME_POLLS).try_fold(false, |seen, _| {
         if seen {
             Ok(seen)
         } else {
             sleep(NAME_POLL_PAUSE);
-            threads_named(FIRST_NAME).map(|count| count == 1)
+            threads_named(FIRST_NAME).map(|count| count == wanted)
         }
-    })
+    })?;
+    if reached {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("the {what} thread count never reached {wanted}"),
+        ))
+    }
+}
+
+
+pub fn first_gone() -> io::Result<()> {
+    poll_until(0, "first reload")
 }
 
 
 pub fn refuse_seeing_first(_body: ReloadBody) -> io::Result<JoinHandle<()>> {
-    let seen_one = first_named()?;
-    let kind = if seen_one {
-        io::ErrorKind::OutOfMemory
-    } else {
-        io::ErrorKind::Interrupted
-    };
-    Err(io::Error::from(kind))
+    poll_until(1, "first reload")?;
+    Err(io::Error::from(io::ErrorKind::OutOfMemory))
 }
