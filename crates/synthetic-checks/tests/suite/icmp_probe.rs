@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::net::IpAddr;
@@ -9,7 +6,6 @@ use std::time::Duration;
 use synthetic_checks::error::{GuardError, ProbeError};
 use synthetic_checks::probe::{icmp_probe, probe_limits};
 use synthetic_checks::target::guard_address;
-use types::TestResult;
 
 
 const TIMEOUT_SECONDS: u64 = 10;

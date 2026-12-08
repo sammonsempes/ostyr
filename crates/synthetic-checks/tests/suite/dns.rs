@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use hickory_resolver::net::NetError;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::thread::{spawn, JoinHandle};
@@ -9,7 +6,6 @@ use std::time::Duration;
 use synthetic_checks::dns::{distinct_capped, dns_resolve, fixed_error};
 use synthetic_checks::error::ProbeError;
 use synthetic_checks::probe::{dns_probe, guarded_addresses, probe_limits};
-use types::TestResult;
 use url::Host;
 
 

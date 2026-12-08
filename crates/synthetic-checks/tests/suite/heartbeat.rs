@@ -1,14 +1,6 @@
-#![cfg(unix)]
-
-
-#[path = "common/chain.rs"]
-mod chain;
-#[path = "common/private.rs"]
-mod private;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::anchor::force_anchor;
+use crate::private::write_private;
+use crate::types::TestResult;
 use core_config::heartbeat::{
     round_start, unreached_only, HeartbeatState, StoreName, Verdict, VerdictState, HEARTBEAT_PERIOD_SECONDS, UNREACHED_RETRY_SECONDS,
 };
@@ -20,7 +12,6 @@ use metrics_ingest::settings::MetricsSettings;
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Mode, Reply};
 use pg_fake::types::Handler;
-use private::write_private;
 use rcgen::SanType;
 use std::fs;
 use std::io;
@@ -28,7 +19,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use synthetic_checks::heartbeat::{
     begin_round, check_heartbeat, clickhouse_call, conclude_round, note_clickhouse, note_connect, note_pg, pause_for, prepare_heartbeat,
@@ -47,7 +38,6 @@ use synthetic_checks::types::{Clock, SendBatches};
 use tempfile::tempdir;
 use tracing::dispatcher::with_default;
 use tracing::Dispatch;
-use types::TestResult;
 
 
 const PG_PASSWORD: &str = "p";
@@ -97,9 +87,6 @@ const ONE_TLS: &str =
     "scope: [127.0.0.0/8]\nchecks:\n  - name: web\n    kind: tls\n    target: 127.0.0.1\n    interval_seconds: 10\n    locations: [paris]\n";
 
 
-static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish()));
-
-
 struct Capture(Arc<Mutex<Vec<u8>>>);
 
 
@@ -116,7 +103,7 @@ impl io::Write for Capture {
 
 
 fn captured() -> (Dispatch, Arc<Mutex<Vec<u8>>>) {
-    LazyLock::force(&ANCHOR);
+    force_anchor();
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&buffer);
     (
@@ -1204,7 +1191,7 @@ async fn tls_site(checks: &str, failing: bool, rounds_count: usize) -> Result<Se
     let found = layout(dir.path(), fake.port, checks)?;
     fs::write(&found.pg_ca, &pki.ca_pem)?;
     write_service(&found, false, true)?;
-    let leaf = chain::chain_of("web.example", &[])?;
+    let leaf = crate::chain::chain_of("web.example", &[])?;
     let served = tokio::task::spawn_blocking(move || serve_site(&found, rounds_count, leaf, false).map_err(|failure| failure.to_string())).await??;
     Ok(served)
 }

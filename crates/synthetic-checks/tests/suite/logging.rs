@@ -1,11 +1,9 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::anchor::force_anchor;
+use crate::types::TestResult;
 use std::io::{self, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::ops::ControlFlow;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::spawn;
 use std::time::Duration;
 use synthetic_checks::dns::dns_resolve;
@@ -13,7 +11,6 @@ use synthetic_checks::serve::{log_dispatch, SILENCED_TARGETS};
 use tracing::dispatcher::with_default;
 use tracing::Dispatch;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
-use types::TestResult;
 
 
 const SECRET_NAME: &str = "secret-host.internal";
@@ -58,9 +55,6 @@ const COUNTS_ONE_QUESTION_ONE_ANSWER: [u8; 8] = [0, 1, 0, 1, 0, 0, 0, 0];
 const FOREIGN_CLASS_ANSWER: [u8; 16] = [0xc0, 0x0c, 0, 1, 0, 3, 0, 0, 0, 0, 0, 4, 127, 0, 0, 1];
 
 
-static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish()));
-
-
 struct Capture(Arc<Mutex<Vec<u8>>>);
 
 
@@ -77,7 +71,7 @@ impl Write for Capture {
 
 
 fn captured_dispatch() -> (Dispatch, Arc<Mutex<Vec<u8>>>) {
-    LazyLock::force(&ANCHOR);
+    force_anchor();
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&buffer);
     (log_dispatch(BoxMakeWriter::new(move || Capture(Arc::clone(&sink)))), buffer)

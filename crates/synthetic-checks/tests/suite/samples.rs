@@ -1,25 +1,16 @@
-#![cfg(unix)]
-
-
-#[path = "common/ch_stub.rs"]
-mod ch_stub;
-#[path = "common/private.rs"]
-mod private;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::anchor::force_anchor;
+use crate::private::write_private;
+use crate::types::TestResult;
 use core_pg::scope::tenant_scope;
 use metrics_ingest::insert::{Batch, RefusedRow};
 use metrics_ingest::settings::{load_settings, MetricsSettings};
-use private::write_private;
 use serde_json::Value;
 use std::fs;
 use std::io::{self, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use synthetic_checks::model::CheckKind;
 use synthetic_checks::samples::{
@@ -31,7 +22,6 @@ use tempfile::tempdir;
 use tracing::dispatcher::with_default;
 use tracing::Dispatch;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
-use types::TestResult;
 
 
 const WALL_NOW: u64 = 1_700_000_000_000_000_000;
@@ -388,7 +378,7 @@ fn the_real_send_posts_every_batch_and_keeps_no_target_or_password_in_the_body()
         LONG_TIMEOUT_MS,
         "limits: {max_batch_rows: 1}\n",
     )?;
-    let (stub, requests) = ch_stub::serve(listener, vec![OK, OK, OK])?;
+    let (stub, requests) = crate::ch_stub::serve(listener, vec![OK, OK, OK])?;
     let scope = tenant_scope("acme")?;
     let rows = sample_rows(&scope, "paris", &three_probes(&wall));
     let report = send_round(&file, &rows, 0, &wall, &zero, &post_batches);
@@ -399,7 +389,7 @@ fn the_real_send_posts_every_batch_and_keeps_no_target_or_password_in_the_body()
             ..SampleReport::default()
         }
     );
-    assert_eq!(ch_stub::finish(stub)?, THREE);
+    assert_eq!(crate::ch_stub::finish(stub)?, THREE);
     let seen: Vec<String> = (0..THREE)
         .map(|_request| requests.recv_timeout(MESSAGE_GUARD))
         .collect::<Result<_, _>>()?;
@@ -422,7 +412,7 @@ fn a_server_error_on_the_second_batch_counts_the_unsent_rows_and_a_bad_password_
         LONG_TIMEOUT_MS,
         "limits: {max_batch_rows: 1}\n",
     )?;
-    let (stub, requests) = ch_stub::serve(listener, vec![OK, SERVER_ERROR, OK])?;
+    let (stub, requests) = crate::ch_stub::serve(listener, vec![OK, SERVER_ERROR, OK])?;
     let scope = tenant_scope("acme")?;
     let rows = sample_rows(&scope, "paris", &three_probes(&wall));
     let report = send_round(&file, &rows, 0, &wall, &zero, &post_batches);
@@ -435,7 +425,7 @@ fn a_server_error_on_the_second_batch_counts_the_unsent_rows_and_a_bad_password_
             category: Some(CATEGORY_SEND)
         }
     );
-    assert_eq!(ch_stub::finish(stub)?, REAL_REQUESTS);
+    assert_eq!(crate::ch_stub::finish(stub)?, REAL_REQUESTS);
     let seen: Vec<String> = requests.try_iter().collect();
     assert_eq!(seen.len(), REAL_REQUESTS);
     fs::remove_file(dir.path().join("ch.pass"))?;
@@ -457,7 +447,7 @@ fn a_send_deadline_is_capped_at_the_constant_whatever_the_settings_allow() -> Te
     let dir = tempdir()?;
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let file = write_settings(dir.path(), listener.local_addr()?.port(), LONG_TIMEOUT_MS, "")?;
-    let (stub, requests) = ch_stub::serve(listener, vec![OK])?;
+    let (stub, requests) = crate::ch_stub::serve(listener, vec![OK])?;
     let scope = tenant_scope("acme")?;
     let rows = sample_rows(&scope, "paris", &three_probes(&wall));
     let spent = send_round(&file, &rows, 0, &wall, &|| ELAPSED_AT_CAP, &post_batches);
@@ -465,7 +455,7 @@ fn a_send_deadline_is_capped_at_the_constant_whatever_the_settings_allow() -> Te
     assert!(requests.try_recv().is_err());
     let left = send_round(&file, &rows, 0, &wall, &|| ELAPSED_BEFORE_CAP, &post_batches);
     assert_eq!(left.sent, THREE as u64);
-    assert_eq!(ch_stub::finish(stub)?, 1);
+    assert_eq!(crate::ch_stub::finish(stub)?, 1);
     assert!(requests.recv_timeout(MESSAGE_GUARD).is_ok());
     Ok(())
 }
@@ -499,9 +489,6 @@ fn lost_two() -> SampleReport {
 }
 
 
-static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(io::sink).finish()));
-
-
 struct Capture(Arc<Mutex<Vec<u8>>>);
 
 
@@ -518,7 +505,7 @@ impl Write for Capture {
 
 
 fn captured(action: impl FnOnce()) -> String {
-    LazyLock::force(&ANCHOR);
+    force_anchor();
     let buffer = Arc::new(Mutex::new(Vec::new()));
     let sink = Arc::clone(&buffer);
     let dispatch = Dispatch::new(

@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_config::parse::parse_document;
 use ipnet::{IpNet, Ipv6Net};
 use std::net::{IpAddr, Ipv4Addr};
@@ -11,7 +8,6 @@ use synthetic_checks::error::{AddressClass, GuardError, ProbeError};
 use synthetic_checks::model::CheckFile;
 use synthetic_checks::probe::{guarded_addresses, http_probe, probe_limits, with_nat64_prefix, HttpTransports};
 use synthetic_checks::target::{embedded_v4, guard_address, guard_address_nat64, rfc6052_v4, V4_OCTETS};
-use types::TestResult;
 use url::Host;
 
 
