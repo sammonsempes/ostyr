@@ -21,30 +21,37 @@ use pg_fake::types::Handler;
 use site::{write_site, Site, TENANT, VULNERABLE};
 use std::fs;
 use std::future::{pending, ready};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
 use tempfile::tempdir;
 use tokio::sync::watch::channel;
 use tracing::Level;
 use types::TestResult;
 use vuln_match::clickhouse::read_over_http;
+use vuln_match::error::SourceError;
 use vuln_match::heartbeat::Heartbeat;
 use vuln_match::serve::{
-    exit_with, interrupted_now, micros_since_epoch, one_round, pause, plain_hooks, run, serve_rounds, serving_with, spawn_signal_worker, start,
-    system_now_micros, Environment, Hooks, ServeError, Stop, DEBOUNCE, EXIT_ROUND_CAP, LOG_OFF_TARGETS,
+    exit_with, interrupted_now, micros_since_epoch, nothing, one_round, pause, plain_hooks, run, same_audit, serve_rounds, serving_with,
+    spawn_signal_worker, start, system_now_micros, Environment, Hooks, ServeError, Stop, DEBOUNCE, EXIT_ROUND_CAP, LOG_OFF_TARGETS,
 };
 use vuln_match::service::Inputs;
 use vuln_match::service::{load_settings, refresh, Loaded, ServiceSettings};
-use vuln_match::types::InterruptWait;
+use vuln_match::source::{ensure_running, Scan};
+use vuln_match::types::{InterruptWait, StopProbe};
 
 
 const NOW: u64 = 1_700_000_000_000_000;
 
 
 const HANG_GUARD: Duration = Duration::from_secs(120);
+
+
+const OWNER_ONLY: u32 = 0o600;
 
 
 const ONE_ROUND: u64 = 1;
@@ -76,7 +83,7 @@ fn inputs_of<'a>(settings: &'a ServiceSettings, loaded: &'a Loaded) -> Inputs<'a
     Inputs {
         settings,
         loaded,
-        read_source: &read_over_http,
+        read_source: read_over_http,
         pulse: &|| (),
     }
 }
@@ -86,7 +93,7 @@ fn environment(heartbeat: &Mutex<Heartbeat>) -> Environment<'_> {
     Environment {
         now: &fixed_now,
         wait: &never_wakes,
-        read_source: &read_over_http,
+        read_source: read_over_http,
         heartbeat,
     }
 }
@@ -296,7 +303,7 @@ async fn a_start_hook_sees_the_audit_wrapper_and_the_ready_point() -> TestResult
         wrap_audit: &wrap,
         ready: &ready_hook,
         before_drain: &nothing,
-        read_source: &read_over_http,
+        read_source: read_over_http,
     };
     serving_with(load_settings, &site.settings, ONE_ROUND, &fixed_now, &at_once, never(), &hooks).await?;
     assert_eq!(
@@ -436,6 +443,136 @@ async fn a_stop_never_cuts_a_scan_in_flight_and_ends_the_round_before_the_next_a
     let statements = drained(&mut fake);
     assert_eq!(statements.iter().filter(|sql| sql.contains("SELECT n_inserted")).count(), 1);
     assert!(statements.iter().any(|sql| sql.contains("jsonb_to_recordset($2")));
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_stopped_between_assets_still_makes_the_service_healthy() -> TestResult {
+    let dir = tempdir()?;
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (fake, ca_pem) = fake_with(blocking_scan(entered_tx, release_rx)).await?;
+    let site = write_site(dir.path(), fake.port, &ca_pem)?;
+    fs::write(site.inventory.join("web-1.json"), VULNERABLE)?;
+    fs::write(site.inventory.join("web-2.json"), VULNERABLE)?;
+    let first = load_settings(&site.settings)?;
+    let engine =
+        vuln_match::service::open_service_settings_from(&site.settings, first, Box::new(|_entry| Err(core_audit::error::AuditError::LogPoisoned)))?;
+    let pg = load_pg_settings(&site.pg)?;
+    let scope = tenant_scope(TENANT)?;
+    let (sender, mut stop) = channel(false);
+    let beat = dir.path().join("beat");
+    let cell = Mutex::new(Heartbeat {
+        path: Some(beat.clone()),
+        ..Heartbeat::default()
+    });
+    let env = environment(&cell);
+    let rounds = serve_rounds(&engine, &pg, &scope, u64::MAX, &env, &mut stop);
+    let driver = async {
+        let reached = tokio::task::spawn_blocking(move || entered_rx.recv_timeout(HANG_GUARD).is_ok()).await;
+        assert!(reached.is_ok_and(|inside| inside), "no scan reached the store");
+        sender.send_replace(true);
+        assert!(release_tx.send(()).is_ok());
+    };
+    let (ended, ()) = tokio::join!(rounds, driver);
+    assert_eq!(ended, Stop::Interrupted);
+    assert_eq!(
+        cell.lock().map_err(|_poisoned| "poisoned")?.health,
+        vuln_match::heartbeat::Health::Healthy
+    );
+    assert!(beat.exists());
+    Ok(())
+}
+
+
+static HELD_ENTERED: OnceLock<std::sync::mpsc::Sender<StopProbe>> = OnceLock::new();
+
+
+static HELD_GATE: OnceLock<tokio::sync::watch::Sender<bool>> = OnceLock::new();
+
+
+static HELD_DONE: OnceLock<std::sync::mpsc::Sender<bool>> = OnceLock::new();
+
+
+fn held_reader(_file: PathBuf, _tenant: String, _now: i64, _max_age: i64, stop: StopProbe) -> Result<Scan, SourceError> {
+    HELD_ENTERED
+        .get()
+        .ok_or(SourceError::Setup)?
+        .send(stop.clone())
+        .map_err(|_closed| SourceError::Setup)?;
+    let mut released = HELD_GATE.get().ok_or(SourceError::Setup)?.subscribe();
+    let wait = async { released.wait_for(|open| *open).await.map(|_open| ()) };
+    let waited = tokio::runtime::Handle::current().block_on(tokio::time::timeout(HANG_GUARD, wait));
+    HELD_DONE
+        .get()
+        .ok_or(SourceError::Setup)?
+        .send(waited.is_ok_and(|inner| inner.is_ok()))
+        .map_err(|_closed| SourceError::Setup)?;
+    ensure_running(&stop)?;
+    Err(SourceError::Unavailable)
+}
+
+
+#[tokio::test]
+async fn the_interrupt_runs_while_a_read_is_in_flight() -> TestResult {
+    let dir = tempdir()?;
+    let (site, _fake) = site_with_pg(dir.path()).await?;
+    let reader_dir = tempdir()?;
+    let beat_dir = tempdir()?;
+    let reader_pass = reader_dir.path().join("reader.pass");
+    fs::write(&reader_pass, b"p")?;
+    fs::set_permissions(&reader_pass, fs::Permissions::from_mode(OWNER_ONLY))?;
+    let reader = reader_dir.path().join("reader.yaml");
+    fs::write(
+        &reader,
+        format!("url: https://127.0.0.1:8443\nuser: inv\npassword_file: {}\n", reader_pass.display()),
+    )?;
+    let beat = beat_dir.path().join("beat");
+    let base = fs::read_to_string(&site.settings)?;
+    fs::write(
+        &site.settings,
+        format!(
+            "{base}inventory_source: \"clickhouse:{}\"\nheartbeat_file: {}\n",
+            reader.display(),
+            beat.display()
+        ),
+    )?;
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<StopProbe>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+    let (release_tx, _release_rx) = tokio::sync::watch::channel(false);
+    assert!(HELD_ENTERED.set(entered_tx).is_ok() && HELD_GATE.set(release_tx).is_ok() && HELD_DONE.set(done_tx).is_ok());
+    let (interrupt_tx, interrupt_rx) = tokio::sync::oneshot::channel::<()>();
+    let interrupt: InterruptWait = Box::pin(async move {
+        match interrupt_rx.await {
+            Ok(()) | Err(_) => (),
+        }
+    });
+    let hooks = Hooks {
+        wrap_audit: &same_audit,
+        ready: &nothing,
+        before_drain: &nothing,
+        read_source: held_reader,
+    };
+    let service = serving_with(load_settings, &site.settings, u64::MAX, &fixed_now, &never_wakes, interrupt, &hooks);
+    let driver = async {
+        let reached = tokio::task::spawn_blocking(move || entered_rx.recv_timeout(HANG_GUARD)).await;
+        let mut probe = reached.map_err(|_joined| "join")?.map_err(|_timeout| "the read never started")?;
+        assert!(interrupt_tx.send(()).is_ok());
+        let flagged = tokio::time::timeout(HANG_GUARD, probe.changed()).await;
+        assert!(
+            flagged.is_ok_and(|changed| changed.is_ok()),
+            "the interrupt did not run while the read was held"
+        );
+        assert!(*probe.borrow());
+        assert!(HELD_GATE.get().is_some_and(|gate| gate.send(true).is_ok()));
+        Ok::<(), Box<dyn std::error::Error>>(())
+    };
+    let (ended, driven) = tokio::join!(service, driver);
+    driven?;
+    assert_eq!(ended?, Stop::Interrupted);
+    assert_eq!(done_rx.try_recv(), Ok(true), "the read was never released while held");
+    assert!(!beat.exists());
     Ok(())
 }
 

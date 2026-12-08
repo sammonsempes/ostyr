@@ -2,7 +2,7 @@
 
 use crate::alerting::{kev_alerts, store_kev_alerts};
 use crate::epss::{parse_epss, EpssLimits, EpssScores};
-use crate::error::{EpssError, FeedError, KevError, SourceSettingError, StoreError};
+use crate::error::{EpssError, FeedError, KevError, SourceError, SourceSettingError, StoreError};
 use crate::feed::{default_limits, load_feed_reader};
 use crate::heartbeat::{validate_heartbeat, FEEDS_OR_CLOCK, INVENTORY_UNREADABLE};
 use crate::inventory::{list_inventory, read_inventory};
@@ -179,7 +179,7 @@ pub struct Feeds<'a> {
 pub struct Inputs<'a> {
     pub settings: &'a ServiceSettings,
     pub loaded: &'a Loaded,
-    pub read_source: &'a InventoryRead<'a>,
+    pub read_source: InventoryRead,
     pub pulse: &'a Pulse<'a>,
 }
 
@@ -635,6 +635,16 @@ pub async fn scan_packages(
 }
 
 
+/// An operator stop that cut the read: nothing was scanned and the source is not unhealthy.
+pub fn cut_report() -> RoundReport {
+    RoundReport {
+        skipped: true,
+        stopped: true,
+        ..RoundReport::default()
+    }
+}
+
+
 pub fn skipped_report(class: &'static str) -> RoundReport {
     RoundReport {
         skipped: true,
@@ -724,10 +734,24 @@ pub async fn scan_round<'a, 'b>(
                 InventorySource::Dir(dir) => scan_directory(&store, &dir, &feeds, now_micros, stop).await,
                 InventorySource::ClickHouse(file) => {
                     let now_secs = (now_micros / MICROS_PER_SECOND) as i64;
-                    match (inputs.read_source)(&file, tenant_of(scope), now_secs, settings.inventory_max_age_seconds) {
-                        Ok(scan) => scan_devices(&store, &scan, &feeds, now_micros, stop).await,
-                        Err(error) => {
+                    let (read, tenant, max_age, probe) = (
+                        inputs.read_source,
+                        tenant_of(scope).to_owned(),
+                        settings.inventory_max_age_seconds,
+                        stop.clone(),
+                    );
+                    match tokio::task::spawn_blocking(move || read(file, tenant, now_secs, max_age, probe)).await {
+                        Ok(Ok(scan)) => scan_devices(&store, &scan, &feeds, now_micros, stop).await,
+                        Ok(Err(SourceError::Stopped)) => {
+                            warn!("a stop cut the inventory read, nothing is scanned");
+                            cut_report()
+                        }
+                        Ok(Err(error)) => {
                             warn!(%error, "the inventory cannot be read from ClickHouse, nothing is scanned");
+                            skipped_report(INVENTORY_UNREADABLE)
+                        }
+                        Err(_joined) => {
+                            warn!("the inventory read task failed, nothing is scanned");
                             skipped_report(INVENTORY_UNREADABLE)
                         }
                     }
