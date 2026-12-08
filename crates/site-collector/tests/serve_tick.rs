@@ -23,7 +23,8 @@ use site_collector::serve::{
     absolute_target, admission_drops, drain_at_stop, drops_of, forward_tick, log_admission_drops, log_exit, log_losses, log_spool_drops,
 };
 use site_collector::serve_model::{
-    AdmissionDrops, KernelMark, SocketDrops, SpoolDrops, TickMarks, ADMISSION_LOSSES, MAX_DRAIN_READS, NON_LOSS_FIELDS, OWN_LOG_LOSS_FIELDS,
+    AdmissionDrops, KernelMark, SocketDrops, SpoolDrops, TickMarks, ADMISSION_LOSSES, MAX_DRAIN_READS, MAX_TABLE_READS, NON_LOSS_FIELDS,
+    OWN_LOG_LOSS_FIELDS,
 };
 use site_collector::spool::{append, open_spool};
 use site_collector::spool_model::{Priority, SpoolConfig, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES};
@@ -148,7 +149,7 @@ fn rebound(_socket: &UdpSocket) -> Result<SocketDrops, DropsUnavailable> {
 
 
 fn absent(_socket: &UdpSocket) -> Result<SocketDrops, DropsUnavailable> {
-    Err(DropsUnavailable::NotListed)
+    Err(DropsUnavailable::NotListed { reads: MAX_TABLE_READS })
 }
 
 
@@ -567,7 +568,7 @@ fn queued_bytes(_socket: &UdpSocket) -> Result<u64, DropsUnavailable> {
 
 
 fn unreadable_queue(_socket: &UdpSocket) -> Result<u64, DropsUnavailable> {
-    Err(DropsUnavailable::NotListed)
+    Err(DropsUnavailable::NotListed { reads: MAX_TABLE_READS })
 }
 
 

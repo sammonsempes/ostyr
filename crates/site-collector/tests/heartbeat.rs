@@ -22,7 +22,7 @@ use site_collector::listen_model::{
 use site_collector::listen_settings::{service_paths, start_only_change};
 use site_collector::model::DEFAULT_UNKNOWN_SHARE_PERCENT;
 use site_collector::serve::{forward_tick, forward_tick_with, run_service};
-use site_collector::serve_model::{Health, HeartbeatTrack, Hooks, ServiceEvent, SocketDrops, TickMarks};
+use site_collector::serve_model::{Health, HeartbeatTrack, Hooks, ServiceEvent, SocketDrops, TickMarks, MAX_TABLE_READS};
 use site_collector::spool::{append as spool_append, open_spool, sync_range};
 use site_collector::spool_model::{Priority, Spool, SpoolConfig, MAX_FRAME_BYTES};
 use site_collector::types::DirHandle;
@@ -112,7 +112,7 @@ fn runtime_in(dir: &Path) -> Result<Runtime, Box<dyn std::error::Error>> {
 
 
 fn absent(_socket: &UdpSocket) -> Result<SocketDrops, DropsUnavailable> {
-    Err(DropsUnavailable::NotListed)
+    Err(DropsUnavailable::NotListed { reads: MAX_TABLE_READS })
 }
 
 

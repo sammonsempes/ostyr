@@ -4,8 +4,10 @@
 use crate::error::DropsUnavailable;
 use crate::listen_model::{Bound, SharedSocket};
 use crate::serve::error_chain;
-use crate::serve_model::{KernelMark, SocketDrops, DROPS_COLUMN, HEX_RADIX, INODE_COLUMN, MAX_TABLE_BYTES, QUEUE_COLUMN, UDP6_TABLE, UDP_TABLE};
-use crate::types::{DropsFn, InodeFn, ParseFn, PendingFn};
+use crate::serve_model::{
+    KernelMark, SocketDrops, DROPS_COLUMN, HEX_RADIX, INODE_COLUMN, MAX_TABLE_BYTES, MAX_TABLE_READS, QUEUE_COLUMN, UDP6_TABLE, UDP_TABLE,
+};
+use crate::types::{DropsFn, InodeFn, ParseFn, PendingFn, TableReadFn};
 use std::fs::File;
 use std::io::{self, Read};
 use std::net::UdpSocket;
@@ -48,33 +50,45 @@ pub fn parse_rx_queue(text: &str, inode: u64) -> Result<Option<u64>, DropsUnavai
 }
 
 
-pub fn read_table_with(path: &Path, inode: u64, parse: ParseFn) -> Result<Option<u64>, DropsUnavailable> {
+pub fn read_table_text(path: &Path) -> io::Result<String> {
     let mut text = String::new();
-    File::open(path)
-        .and_then(|file| file.take(MAX_TABLE_BYTES).read_to_string(&mut text))
-        .map_err(DropsUnavailable::Table)?;
+    File::open(path).and_then(|file| file.take(MAX_TABLE_BYTES).read_to_string(&mut text))?;
+    Ok(text)
+}
+
+
+pub fn read_table_with(path: &Path, inode: u64, parse: ParseFn, read_text: TableReadFn) -> Result<Option<u64>, DropsUnavailable> {
+    let text = read_text(path).map_err(DropsUnavailable::Table)?;
     parse(&text, inode)
 }
 
 
 pub fn read_table(path: &Path, inode: u64) -> Result<Option<u64>, DropsUnavailable> {
-    read_table_with(path, inode, parse_drops)
+    read_table_with(path, inode, parse_drops, read_table_text)
 }
 
 
-/// The value of the socket with this inode in the first table that lists it; a table that cannot be read explains a socket not found.
-pub fn value_in_tables(inode: u64, tables: &[&Path], parse: ParseFn) -> Result<u64, DropsUnavailable> {
-    let reads = tables.iter().map(|table| read_table_with(table, inode, parse)).collect::<Vec<_>>();
+/// One round over every table: a row found, else the first read error, else `None` when every table was read and none lists the inode.
+pub fn settle_round(inode: u64, tables: &[&Path], parse: ParseFn, read_text: TableReadFn) -> Option<Result<u64, DropsUnavailable>> {
+    let reads = tables
+        .iter()
+        .map(|table| read_table_with(table, inode, parse, read_text))
+        .collect::<Vec<_>>();
     let found = reads.iter().find_map(|read| read.as_ref().ok().copied().flatten());
-    match found {
-        Some(value) => Ok(value),
-        None => Err(reads.into_iter().find_map(Result::err).unwrap_or(DropsUnavailable::NotListed)),
-    }
+    found.map(Ok).or_else(|| reads.into_iter().find_map(Result::err).map(Err))
+}
+
+
+/// The socket's value, tables read again for at most `MAX_TABLE_READS` rounds while none lists it and none failed; a read error ends it at once.
+pub fn value_in_tables(inode: u64, tables: &[&Path], parse: ParseFn, read_text: TableReadFn) -> Result<u64, DropsUnavailable> {
+    (0..MAX_TABLE_READS)
+        .find_map(|_round| settle_round(inode, tables, parse, read_text))
+        .unwrap_or(Err(DropsUnavailable::NotListed { reads: MAX_TABLE_READS }))
 }
 
 
 pub fn drops_in_tables(inode: u64, tables: &[&Path]) -> Result<SocketDrops, DropsUnavailable> {
-    value_in_tables(inode, tables, parse_drops).map(|drops| SocketDrops { inode, drops })
+    value_in_tables(inode, tables, parse_drops, read_table_text).map(|drops| SocketDrops { inode, drops })
 }
 
 
@@ -87,7 +101,7 @@ pub fn read_socket_drops(socket: &UdpSocket, inode_of: InodeFn, tables: &[&Path]
 /// Bytes still queued on the socket for reading, from the same table row as its drops.
 pub fn read_socket_pending(socket: &UdpSocket, inode_of: InodeFn, tables: &[&Path]) -> Result<u64, DropsUnavailable> {
     let inode = inode_of(socket).map_err(DropsUnavailable::Inode)?;
-    value_in_tables(inode, tables, parse_rx_queue)
+    value_in_tables(inode, tables, parse_rx_queue, read_table_text)
 }
 
 
@@ -121,10 +135,7 @@ pub fn start_mark(listen: &str, socket: &UdpSocket, read: DropsFn) -> KernelMark
 pub fn kernel_lost(previous: KernelMark, bound: &Bound, current: &Result<SocketDrops, DropsUnavailable>) -> u64 {
     match (previous, current) {
         (KernelMark::Counted(_), Ok(now)) => now.drops.saturating_sub(bound.named.fetch_max(now.drops, Ordering::SeqCst)),
-        (KernelMark::Unavailable, Ok(now)) => {
-            bound.named.fetch_max(now.drops, Ordering::SeqCst);
-            0
-        }
+        (KernelMark::Unavailable, Ok(now)) => now.drops.saturating_sub(bound.named.fetch_max(now.drops, Ordering::SeqCst)),
         _ => 0,
     }
 }
@@ -142,6 +153,9 @@ pub fn log_kernel_drops(bound: &Bound, previous: KernelMark, current: &Result<So
             KernelMark::Counted(*now)
         }
         (KernelMark::Unavailable, Ok(now)) => {
+            if lost > 0 {
+                warn!(listen, lost, "the kernel dropped datagrams of this listener");
+            }
             info!(listen, "per-socket kernel drop reporting is available again");
             KernelMark::Counted(*now)
         }

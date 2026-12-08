@@ -95,6 +95,9 @@ pub type DropsFn = fn(&UdpSocket) -> Result<SocketDrops, DropsUnavailable>;
 pub type SwapFn<'a> = dyn Fn(&SharedSocket, &Bound) + 'a;
 
 
+pub type TableReadFn = fn(&Path) -> io::Result<String>;
+
+
 pub type ParseFn = fn(&str, u64) -> Result<Option<u64>, DropsUnavailable>;
 
 
