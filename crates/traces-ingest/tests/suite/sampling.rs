@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use traces_ingest::sampling::{keep_span, parse_sampling, ratio_for, Sampling, SamplingError, MAX_SAMPLING_SERVICES};
 
 

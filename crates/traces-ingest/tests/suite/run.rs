@@ -1,9 +1,5 @@
-mod common;
-#[path = "common/stub.rs"]
-mod stub;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
+use crate::stub::serve;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::{any_value::Value as AnyKind, AnyValue, KeyValue};
 use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span};
@@ -15,7 +11,6 @@ use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use stub::serve;
 use tempfile::{tempdir, TempDir};
 use traces_ingest::budget::{admit, Context, SpanBudget};
 use traces_ingest::insert::RefusedSpan;
@@ -518,7 +513,7 @@ fn a_reset_after_the_whole_body_was_read_stays_charged() -> TestResult {
     let listener = rig.listener.try_clone()?;
     let server = std::thread::spawn(move || -> io::Result<String> {
         let (mut stream, _) = listener.accept()?;
-        stub::read_request(&mut stream)
+        crate::stub::read_request(&mut stream)
     });
     let report = shared(&rig.settings, &budget, &good())?;
     let received = server.join().map_err(|_| "server thread panicked")??;

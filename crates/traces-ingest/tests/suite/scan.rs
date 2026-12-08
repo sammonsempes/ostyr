@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use metrics_ingest::scan::{entry_weight, list_weight};
 use traces_ingest::decode::decode_traces;
 use traces_ingest::model::{Limits, Refusal, Totals};
