@@ -256,6 +256,38 @@ async fn a_forged_header_from_an_untrusted_peer_is_just_garbage() -> TestResult 
 }
 
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_request_whose_client_half_closed_is_still_answered() -> TestResult {
+    const GET_JSON: &str = "GET /status.json HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    async fn half_closed(address: SocketAddr, prefix: &[u8], text: &str) -> Result<String, Box<dyn std::error::Error>> {
+        let mut stream = TcpStream::connect(address).await?;
+        stream.write_all(prefix).await?;
+        stream.write_all(text.as_bytes()).await?;
+        stream.shutdown().await?;
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+    let (address, _state, _stop) = start(trusting(PageSettings::default())?).await?;
+    let (direct, _direct_state, _direct_stop) = start(PageSettings::default()).await?;
+    for request in [GET, GET_JSON] {
+        let reply = half_closed(direct, b"", request).await?;
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    }
+    let local = Builder::new(LOCAL_COMMAND, UNSPECIFIED_FAMILY).build()?;
+    let proxied = proxy_header("198.51.100.9")?;
+    for prefix in [&local[..], &proxied[..]] {
+        for request in [GET, GET_JSON] {
+            let reply = half_closed(address, prefix, request).await?;
+            assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+            assert!(reply.to_ascii_lowercase().contains("content-length"), "{reply}");
+        }
+    }
+    Ok(())
+}
+
+
 #[tokio::test]
 async fn a_trusted_proxy_health_check_is_served_under_the_proxy_address() -> TestResult {
     let (address, _state, _stop) = start(trusting(PageSettings::default())?).await?;
