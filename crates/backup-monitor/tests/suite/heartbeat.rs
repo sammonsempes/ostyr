@@ -1,12 +1,5 @@
-#![cfg(unix)]
-
-
-#[path = "common/site.rs"]
-mod site;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::site::{declarations_text, site, Site, PG_PASSWORD};
+use crate::types::TestResult;
 use backup_monitor::borg::BorgError;
 use backup_monitor::check::{CheckError, RepositoryCheck, RoundOutcome};
 use backup_monitor::heartbeat::{
@@ -26,7 +19,6 @@ use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
 use pg_fake::types::Handler;
 use rcgen::SanType;
-use site::{declarations_text, site, Site, PG_PASSWORD};
 use std::error::Error;
 use std::fs;
 use std::future::{pending, ready};
@@ -42,7 +34,6 @@ use time::macros::datetime;
 use time::OffsetDateTime;
 use tokio::sync::oneshot;
 use tracing::Dispatch;
-use types::TestResult;
 
 
 const PATIENT: Duration = Duration::from_secs(120);
@@ -945,7 +936,7 @@ async fn a_refused_restore_round_keeps_the_service_unhealthy() -> TestResult {
             attempts += 1;
         }
         fs::rename(&built.state, built.dir.path().join("state.moved"))?;
-        site::private_dir(&built.state)?;
+        crate::site::private_dir(&built.state)?;
         fs::write(built.bin.join("release"), "")?;
         Ok::<(), Box<dyn Error>>(())
     };

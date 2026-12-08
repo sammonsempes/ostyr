@@ -1,4 +1,4 @@
-#![cfg(unix)]
+use crate::grandchild::{gone_within_guard, grandchild_for};
 use backup_monitor::declarations::load_declarations;
 use backup_monitor::error::BackupError;
 use backup_monitor::model::{FindingKind, Limits, ResticSource};
@@ -7,7 +7,6 @@ use backup_monitor::restic::{
     ResticError, MAX_LOCATION_BYTES,
 };
 use backup_monitor::secrets::{open_secrets_dir, SecretsDir, MAX_SECRET_NAME_BYTES};
-use grandchild::{gone_within_guard, grandchild_for};
 use net_topology::model::RunFailure;
 use std::error::Error;
 use std::fs::{create_dir, set_permissions, File, Permissions};
@@ -18,23 +17,19 @@ use std::time::Duration;
 use tempfile::TempDir;
 
 
-#[path = "common/grandchild.rs"]
-mod grandchild;
-
-
 const CONFIG_ID: &str = "8ff9e8256a6089f1357840c0fc88b498c541e8948af3317219d4117ce4243ab5";
 
 
 const OTHER_ID: &str = "66ebcb4aeb0ca5efc7d8211023adf4e91c6d815eed0da5d39a1385a9f725805a";
 
 
-const CURRENT: &str = include_str!("fixtures/restic-current.json");
+const CURRENT: &str = include_str!("../fixtures/restic-current.json");
 
 
-const PREVIOUS: &str = include_str!("fixtures/restic-previous.json");
+const PREVIOUS: &str = include_str!("../fixtures/restic-previous.json");
 
 
-const PRUNED: &str = include_str!("fixtures/restic-pruned.json");
+const PRUNED: &str = include_str!("../fixtures/restic-pruned.json");
 
 
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-restic.sh");

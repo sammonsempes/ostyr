@@ -20,10 +20,10 @@ const LAB_DECLARATIONS: &str =
     "tenant: lab\ncritical:\n  - host: vm/9001\n    max_age_hours: 24\n  - host: ct/9003\n    max_age_hours: 24\n  - host: host/pve\n    max_age_hours: 24\n";
 
 
-const LAB_UNVERIFIED: &str = include_str!("fixtures/pbs-lab-unverified.json");
+const LAB_UNVERIFIED: &str = include_str!("../fixtures/pbs-lab-unverified.json");
 
 
-const LAB_FAILED: &str = include_str!("fixtures/pbs-lab-failed.json");
+const LAB_FAILED: &str = include_str!("../fixtures/pbs-lab-failed.json");
 
 
 const LAB_NOW: OffsetDateTime = datetime!(2026-11-14 12:00 UTC);
@@ -506,10 +506,10 @@ const INCOMPLETE_DECLARATIONS: &str =
     "tenant: lab\ncritical:\n  - host: host/big\n    max_age_hours: 24\n  - host: host/crash2\n    max_age_hours: 24\n  - host: host/pve\n    max_age_hours: 24\n";
 
 
-const LAB_IN_PROGRESS: &str = include_str!("fixtures/pbs-lab-in-progress.json");
+const LAB_IN_PROGRESS: &str = include_str!("../fixtures/pbs-lab-in-progress.json");
 
 
-const LAB_CRASHED: &str = include_str!("fixtures/pbs-lab-crashed.json");
+const LAB_CRASHED: &str = include_str!("../fixtures/pbs-lab-crashed.json");
 
 
 const INCOMPLETE_NOW: OffsetDateTime = datetime!(2026-11-14 15:00 UTC);

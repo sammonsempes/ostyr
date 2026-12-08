@@ -8,22 +8,22 @@ use time::macros::datetime;
 use time::OffsetDateTime;
 
 
-const DECLARATIONS: &str = include_str!("fixtures/declarations.yaml");
+const DECLARATIONS: &str = include_str!("../fixtures/declarations.yaml");
 
 
-const RESTIC_PREVIOUS: &str = include_str!("fixtures/restic-previous.json");
+const RESTIC_PREVIOUS: &str = include_str!("../fixtures/restic-previous.json");
 
 
-const RESTIC_CURRENT: &str = include_str!("fixtures/restic-current.json");
+const RESTIC_CURRENT: &str = include_str!("../fixtures/restic-current.json");
 
 
-const RESTIC_PRUNED: &str = include_str!("fixtures/restic-pruned.json");
+const RESTIC_PRUNED: &str = include_str!("../fixtures/restic-pruned.json");
 
 
-const BORG_PREVIOUS: &str = include_str!("fixtures/borg-previous.json");
+const BORG_PREVIOUS: &str = include_str!("../fixtures/borg-previous.json");
 
 
-const BORG_CURRENT: &str = include_str!("fixtures/borg-current.json");
+const BORG_CURRENT: &str = include_str!("../fixtures/borg-current.json");
 
 
 const BEFORE_COUNT: usize = 4;

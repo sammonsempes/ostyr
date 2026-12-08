@@ -1,8 +1,4 @@
-#![cfg(unix)]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use backup_monitor::error::{BackupError, RestoreStoreError};
 use backup_monitor::model::RestoreTest;
 use backup_monitor::restic::ResticError;
@@ -24,7 +20,6 @@ use std::future::ready;
 use std::sync::Mutex;
 use time::macros::datetime;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const ANSWER_CELLS: usize = 6;

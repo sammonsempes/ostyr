@@ -1,4 +1,4 @@
-#![cfg(unix)]
+use crate::grandchild::{gone_within_guard, grandchild_for};
 use backup_monitor::borg::{
     base_directory, base_directory_with, environment, fill, io_failure, local_location, parse_run, plan, private_directory, read_capped, run_raw,
     snapshot_listing, valid_location, valid_source, verify_identity, write_identity, BorgError, BorgTarget, IDENTITY_FILE, MAX_PASSPHRASE_BYTES,
@@ -10,7 +10,6 @@ use backup_monitor::model::{BorgSource, Limits};
 use backup_monitor::restic::{plan as restic_plan, valid_authority, valid_port, MAX_LOCATION_BYTES};
 use backup_monitor::secrets::{open_secrets_dir, SecretsDir, MAX_SECRET_NAME_BYTES};
 use core_pg::scope::{tenant_scope, TenantScope};
-use grandchild::{gone_within_guard, grandchild_for};
 use net_topology::model::RunFailure;
 use std::error::Error;
 use std::ffi::OsStr;
@@ -23,10 +22,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use tempfile::TempDir;
-
-
-#[path = "common/grandchild.rs"]
-mod grandchild;
 
 
 const REPOSITORY_NAME: &str = "main";

@@ -1,4 +1,3 @@
-#![cfg(unix)]
 use backup_monitor::borg::{BorgError, MODE_MASK};
 use backup_monitor::report::{read_report, read_up_to, report_directory, report_directory_with, write_all_to, write_report, ReportError};
 use core_pg::scope::{tenant_scope, TenantScope};

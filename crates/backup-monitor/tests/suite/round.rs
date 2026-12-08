@@ -1,4 +1,3 @@
-#![cfg(unix)]
 use backup_monitor::check::{previous_borg, previous_restic, run_round, CheckError, RepositoryCheck, RoundContext, RoundOutcome};
 use backup_monitor::declarations::load_declarations;
 use backup_monitor::model::{CoverageStatus, Declarations, FindingKind, Limits};
@@ -26,7 +25,7 @@ const RESTIC_SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures
 const BORG_SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-borg.sh");
 
 
-const CURRENT: &str = include_str!("fixtures/restic-current.json");
+const CURRENT: &str = include_str!("../fixtures/restic-current.json");
 
 
 const CONFIG_ID: &str = "8ff9e8256a6089f1357840c0fc88b498c541e8948af3317219d4117ce4243ab5";
