@@ -1,12 +1,6 @@
-mod common;
-#[path = "common/hold.rs"]
-mod hold;
-#[path = "common/stub.rs"]
-mod stub;
-
-
-use common::types::TestResult;
-use hold::{endless, half_reply, join_guarded, stall};
+use crate::common::types::TestResult;
+use crate::hold::{endless, half_reply, join_guarded, stall};
+use crate::stub::reply;
 use metric_alerts::fetch::{
     agent_for, class_text, default_timeout_ms, escape_param, fetch_points, left_of, load_fetch_settings, parse_line, parse_points, read_key,
     read_points, request_points_timed, validate_fetch_settings, FetchError, FetchSettings, LineFault, LineFaults, NonFiniteBucket, NonFiniteKind,
@@ -25,7 +19,6 @@ use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::sync::mpsc::channel;
 use std::time::Duration;
-use stub::reply;
 use tempfile::tempdir;
 
 
@@ -707,7 +700,7 @@ fn write_secret(path: impl AsRef<std::path::Path>, content: impl AsRef<[u8]>) ->
 fn check_only(listener: TcpListener, head: String, body: String) -> std::thread::JoinHandle<io::Result<String>> {
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept()?;
-        let seen = stub::read_request(&mut stream)?;
+        let seen = crate::stub::read_request(&mut stream)?;
         io::Write::write_all(&mut stream, head.as_bytes())?;
         io::Write::write_all(&mut stream, body.as_bytes())?;
         Ok(seen)
@@ -723,10 +716,10 @@ fn untouched(listener: &TcpListener) -> Result<bool, Box<dyn Error>> {
 
 #[test]
 fn a_profile_that_changed_a_setting_or_hides_one_refuses_before_the_query() -> TestResult {
-    let clean = stub::CLEAN_NAMES.join("\n");
-    let hidden = stub::CLEAN_NAMES
+    let clean = crate::stub::CLEAN_NAMES.join("\n");
+    let hidden = crate::stub::CLEAN_NAMES
         .iter()
-        .take(stub::CLEAN_NAMES.len() - 1)
+        .take(crate::stub::CLEAN_NAMES.len() - 1)
         .copied()
         .collect::<Vec<_>>()
         .join("\n");
@@ -804,7 +797,7 @@ fn one_deadline_covers_the_check_and_the_query() -> TestResult {
     let server = check_only(
         bound.try_clone()?,
         "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_owned(),
-        format!("{}\n", stub::CLEAN_NAMES.join("\n")),
+        format!("{}\n", crate::stub::CLEAN_NAMES.join("\n")),
     );
     let outcome = request_points_timed(&agent, &config, PASSWORD, &query()?, LONG, &after_check);
     server.join().map_err(|_| "server panicked")??;
@@ -845,7 +838,7 @@ fn the_configured_database_goes_in_the_url_of_both_statements_and_a_profile_one_
     let seen = server.join().map_err(|_| "server panicked")??;
     assert_eq!(outcome?, vec![(1, POINT_VALUE)].into());
     assert!(seen.lines().next().is_some_and(|line| line.contains("database=events")), "{seen}");
-    let body = format!("{}\ndatabase\n", stub::CLEAN_NAMES.join("\n"));
+    let body = format!("{}\ndatabase\n", crate::stub::CLEAN_NAMES.join("\n"));
     let (unnamed, other_port) = listener()?;
     let other_server = check_only(unnamed, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_owned(), body);
     let refused = fetch(other_port, LONG)?;

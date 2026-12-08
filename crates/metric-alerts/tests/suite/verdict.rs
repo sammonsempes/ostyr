@@ -1,10 +1,4 @@
-#![cfg(unix)]
-
-
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use core_config::heartbeat::{
     record_call, round_start, unreached_only, HeartbeatState, RoundRecord, StoreName, Verdict, VerdictState, UNREACHED_RETRY_SECONDS,
 };

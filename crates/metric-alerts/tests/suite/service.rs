@@ -1,8 +1,5 @@
-mod common;
-
-
+use crate::common::types::TestResult;
 use alerts::types::RowFuture;
-use common::types::TestResult;
 use core_audit::log::open_file_log;
 use core_config::heartbeat::{HeartbeatState, VerdictState};
 use core_config::reload::{current_config, reload, ReloadOutcome};

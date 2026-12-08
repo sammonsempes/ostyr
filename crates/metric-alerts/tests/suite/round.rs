@@ -1,8 +1,5 @@
-mod common;
-
-
+use crate::common::types::TestResult;
 use alerts::types::RowFuture;
-use common::types::TestResult;
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, tenant_scope, TenantScope};
 use metric_alerts::error::RuleError;

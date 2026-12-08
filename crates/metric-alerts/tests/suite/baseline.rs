@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use core_audit::log::open_file_log;
 use core_config::error::ConfigError;
 use core_config::parse::parse_document;

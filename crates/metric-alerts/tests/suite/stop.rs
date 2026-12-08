@@ -1,7 +1,4 @@
-mod common;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
 use core_config::heartbeat::{HeartbeatState, VerdictState};
 use metric_alerts::model::RuleFile;
 use metric_alerts::service::{serve, Heartbeat, Live, PassReport, ServeEnd, ServiceSettings};

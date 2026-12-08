@@ -1,9 +1,5 @@
-mod common;
-#[path = "common/stub.rs"]
-mod stub;
-
-
-use common::types::TestResult;
+use crate::common::types::TestResult;
+use crate::stub::{read_request, reply, CLEAN_NAMES};
 use metric_alerts::fetch::{agent_for, FetchError, FetchSettings, DEFAULT_TIMEOUT_MS};
 use metric_alerts::query::{parse_tenant_id, MetricQuery};
 use metric_alerts::series::{
@@ -18,7 +14,6 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::TcpListener;
 use std::time::Duration;
-use stub::{read_request, reply, CLEAN_NAMES};
 use tempfile::tempdir;
 
 
