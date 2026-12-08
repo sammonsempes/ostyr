@@ -1052,7 +1052,11 @@ async fn a_finding_goes_through_the_service_publish_transaction_and_its_alert_is
         }
         stop_tx.send(()).is_ok().then_some(collected)
     };
-    let (served, watched) = tokio::join!(start(&settings_file, u64::MAX, waiter, reload), watching);
+    let (served, watched) = tokio::time::timeout(WATCHDOG, async {
+        tokio::join!(start(&settings_file, u64::MAX, waiter, reload), watching)
+    })
+    .await
+    .map_err(|_| "hang guard: the service did not stop after the publish")?;
     let seen = watched.ok_or("the stop was not sent")?;
     let report = served.map_err(|error| error.to_string())?;
     server.join().map_err(|_| "the stub panicked")??;
@@ -1200,7 +1204,11 @@ async fn heartbeat_after_one_round(answer_get: fn() -> Reply) -> Result<bool, Bo
         let seen = wait_for_round(&mut fake).await;
         stop_tx.send(()).is_ok().then_some(seen)
     };
-    let (served, stopped_at) = tokio::join!(start(&settings_file, u64::MAX, waiter, reload), watching);
+    let (served, stopped_at) = tokio::time::timeout(WATCHDOG, async {
+        tokio::join!(start(&settings_file, u64::MAX, waiter, reload), watching)
+    })
+    .await
+    .map_err(|_| "hang guard: the service did not stop after the round")?;
     stopped_at.ok_or("the stop was not sent")??;
     let report = served.map_err(|error| error.to_string())?;
     assert_eq!(report.rounds, 1);
