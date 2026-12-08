@@ -1,7 +1,8 @@
 use core_config::types::ReloadBody;
 use std::fs;
 use std::io;
-use std::thread::{Builder, JoinHandle};
+use std::thread::{sleep, Builder, JoinHandle};
+use std::time::Duration;
 
 
 pub const FIRST_NAME: &str = "slab7-first";
@@ -46,8 +47,26 @@ pub fn spawn_second(body: ReloadBody) -> io::Result<JoinHandle<()>> {
 }
 
 
+const NAME_POLLS: usize = 200_000;
+
+
+const NAME_POLL_PAUSE: Duration = Duration::from_millis(1);
+
+
+fn first_named() -> io::Result<bool> {
+    (0..NAME_POLLS).try_fold(false, |seen, _| {
+        if seen {
+            Ok(seen)
+        } else {
+            sleep(NAME_POLL_PAUSE);
+            threads_named(FIRST_NAME).map(|count| count == 1)
+        }
+    })
+}
+
+
 pub fn refuse_seeing_first(_body: ReloadBody) -> io::Result<JoinHandle<()>> {
-    let seen_one = threads_named(FIRST_NAME)? == 1;
+    let seen_one = first_named()?;
     let kind = if seen_one {
         io::ErrorKind::OutOfMemory
     } else {

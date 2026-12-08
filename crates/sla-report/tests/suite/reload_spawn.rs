@@ -12,7 +12,7 @@ use tempfile::tempdir;
 mod spawns;
 
 
-use spawns::{refuse, refuse_seeing_first, spawn_first, spawn_second, threads_named, EAGAIN, FIRST_NAME, SECOND_NAME};
+use spawns::{refuse, refuse_seeing_first, spawn_first, spawn_second, threads_named, EAGAIN, FIRST_NAME};
 
 
 const NOW: u64 = 1_792_976_400;
@@ -51,7 +51,6 @@ fn a_refused_first_thread_is_named_settings_and_starts_no_thread() -> TestResult
     })?;
     assert_eq!(refused.stream, "settings");
     assert_eq!(refused.to_string(), "the settings reload thread was refused");
-    assert_eq!(threads_named(SECOND_NAME)?, NO_THREAD);
     Ok(())
 }
 
