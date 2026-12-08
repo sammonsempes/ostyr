@@ -1,7 +1,5 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::anchor::force_anchor;
+use crate::types::TestResult;
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use alerts::model::Severity;
@@ -18,7 +16,6 @@ use synthetic_checks::alerting::{
     alert_of, identity_of, kind_name, outage_alerts, since_micros, store_outage_alerts, title_of, Outage, MICROS_PER_SECOND,
 };
 use synthetic_checks::model::{CheckKind, MAX_LOCATIONS};
-use types::TestResult;
 
 
 const NOW: u64 = 1_700_000_000;
@@ -287,6 +284,7 @@ fn a_huge_since_is_dropped_never_clamped() -> TestResult {
     let last = MAX_CREATED_MICROS / MICROS_PER_SECOND;
     assert!(alert_of(&scope, &outage("acme", "web", &[], u64::MAX), NOW).is_none());
     assert!(alert_of(&scope, &outage("acme", "web", &[], last + 1), NOW).is_none());
+    force_anchor();
     let capture = Arc::new(tempfile::tempfile()?);
     let writer = Arc::clone(&capture);
     let dispatch = tracing::Dispatch::new(

@@ -1,11 +1,7 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_pg::settings::PgSettings;
 use std::time::Duration;
 use synthetic_checks::bounds::{query_bound, round_bound, start_bound, stop_bound, store_bound};
-use types::TestResult;
 
 
 const PG_PORT: u16 = 5432;

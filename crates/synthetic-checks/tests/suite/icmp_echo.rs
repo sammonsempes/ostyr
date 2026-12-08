@@ -1,17 +1,10 @@
-#![cfg(unix)]
-
-
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use std::error::Error;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::fs::MetadataExt;
 use std::time::Duration;
 use synthetic_checks::transport::icmp_echo;
-use types::TestResult;
 
 
 const LEFT: Duration = Duration::from_secs(5);

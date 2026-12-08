@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_config::parse::parse_document;
 use core_config::strict::{feature_reason, ANCHORS_REFUSED};
 use serde_saphyr::granit_parser::{Event, Span};
@@ -12,7 +9,6 @@ use synthetic_checks::model::{
     DEFAULT_INTERVAL_SECONDS, DEFAULT_MIN_FAILING_LOCATIONS, DEFAULT_TIMEOUT_SECONDS, MAX_CHECKS, MAX_LOCATION_LEN, MAX_NAME_LEN, MAX_SCOPE_ENTRIES,
 };
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const FILE_NAME: &str = "checks.yaml";

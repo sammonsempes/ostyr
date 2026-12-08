@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use alerts::error::StoreError;
 use alerts::model::Alert;
 use alerts::types::RowFuture;
@@ -21,7 +18,6 @@ use synthetic_checks::round::{
     new_runner, placement_of, reload_checks, run_round, store_failure_category, store_outcome_wording, Placement, RoundContext, RoundReport, Runner,
     MAX_PENDING_OUTAGES, MAX_PROBES_PER_ROUND,
 };
-use types::TestResult;
 
 
 const WALL_START: u64 = 1_700_000_000;

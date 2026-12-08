@@ -1,26 +1,15 @@
-#![cfg(unix)]
-
-
-#[path = "common/chain.rs"]
-mod chain;
-#[path = "inventory_support/types.rs"]
-mod inventory_types;
-#[path = "../../cert-inventory/tests/common/store_fake.rs"]
-mod store_fake;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::chain::{chain_of, chain_valid};
+use crate::inventory_types::{Between, Calls};
+use crate::store_fake::{capture_dispatch, executor, fixed, Capture, Fake};
+use crate::types::TestResult;
 use alerts::error::StoreError;
 use cert_inventory::error::InventoryStoreError;
 use cert_inventory::model::{SourceKind, StoreCounts, StoreLimits};
 use cert_inventory::store::{source_ok, DEFAULT_LIMITS};
-use chain::{chain_of, chain_valid};
 use core_audit::log::open_file_log;
 use core_config::reload::{reload, ReloadEngine};
 use core_pg::error::PgError;
 use core_pg::scope::tenant_scope;
-use inventory_types::{Between, Calls};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -31,7 +20,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use store_fake::{capture_dispatch, executor, fixed, Capture, Fake};
 use synthetic_checks::inventory::{
     inventory_category, log_inventory, note_leaf, part_of, pending_of, reference_of, round_records, store_pending, store_round, InventoryTotals,
     Pending, Refusal, CATEGORY_FAILED, CATEGORY_UNKNOWN,
@@ -43,7 +31,6 @@ use synthetic_checks::samples::{SampleTotals, SendFailure};
 use synthetic_checks::serve::{boxed_reload_audit, load_service, open_live, serve_rounds, Finish, LiveConfig, ProbeTools, RunControl};
 use synthetic_checks::types::{Clock, InventoryStore, Leaves, Remembered};
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const TEN_SECONDS: u64 = 10;

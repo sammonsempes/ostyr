@@ -1,10 +1,6 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use synthetic_checks::decision::{certificate_threshold, check_result, excerpt, location_failing, should_alert};
 use synthetic_checks::model::{CertificateDay, Check, CheckKind, FailureRun, LocationHistory, DEFAULT_CERT_DAYS, MAX_BODY_EXCERPT_BYTES};
-use types::TestResult;
 
 
 const THREE: u64 = 3;

@@ -1,12 +1,8 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use ipnet::IpNet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use synthetic_checks::error::AddressClass;
 use synthetic_checks::target::{checked_ip, embedded_v4, guard_address, probe_socket};
-use types::TestResult;
 
 
 const PORT: u16 = 443;

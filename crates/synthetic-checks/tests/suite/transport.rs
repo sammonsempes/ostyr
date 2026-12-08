@@ -1,10 +1,5 @@
-#[path = "common/refuse.rs"]
-mod refuse;
-#[path = "common/types.rs"]
-mod types;
-
-
-use refuse::refusing;
+use crate::refuse::refusing;
+use crate::types::TestResult;
 use std::cell::Cell;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
@@ -13,7 +8,6 @@ use synthetic_checks::transport::{
     await_reply, echo_request, receive, refused_socket, reply_matches, tcp_connect, timeout_kind, ECHO_REPLY_V4, ECHO_REPLY_V6, ECHO_REQUEST_V4,
     ECHO_REQUEST_V6, FOREIGN_FLOOD, MAX_FOREIGN_REPLIES,
 };
-use types::TestResult;
 
 
 const LEFT: Duration = Duration::from_secs(5);
