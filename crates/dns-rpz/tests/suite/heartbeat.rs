@@ -549,3 +549,67 @@ fn a_reload_that_changes_the_path_is_refused_and_audited() -> TestResult {
     assert_eq!(current_config(&engine).heartbeat_file, None);
     Ok(())
 }
+
+
+fn feeds_text(password: &Path, ca: &Path) -> String {
+    format!(
+        "feeds: []\nclickhouse:\n  url: https://127.0.0.1:1\n  user: ostyr\n  password_file: {}\n  ca_file: {}\n  database: ostyr\n  table: iocs\n  dictionary: ioc_trie\n  tenant: tenant-a\n",
+        password.display(),
+        ca.display()
+    )
+}
+
+
+fn private_empty(path: &Path) -> TestResult {
+    fs::write(path, "")?;
+    fs::set_permissions(path, fs::Permissions::from_mode(PRIVATE))?;
+    Ok(())
+}
+
+
+#[test]
+fn a_symlinked_secret_is_protected_at_its_real_path_and_kept() -> TestResult {
+    let root = tempdir()?;
+    let (place, _unused) = layout(root.path(), None, None)?;
+    let real_dir = root.path().join("real");
+    fs::create_dir_all(&real_dir)?;
+    let other_dir = root.path().join("elsewhere");
+    fs::create_dir_all(&other_dir)?;
+    let other = other_dir.join("other");
+    private_empty(&other)?;
+    for secret in ["pw", "ca"] {
+        let real = real_dir.join(secret);
+        private_empty(&real)?;
+        let link = place.secrets.join(secret);
+        symlink(&real, &link)?;
+        let (password, ca) = if secret == "pw" { (&link, &other) } else { (&other, &link) };
+        let feeds = place.secrets.join("feeds.yaml");
+        fs::write(&feeds, feeds_text(password, ca))?;
+        let spec = format!("clickhouse:{}", feeds.display());
+        let settings = settings_for(root.path(), Some(&real), Some(&spec))?;
+        let text = refused_text(prepare_heartbeat(&settings, &place.settings_file));
+        assert!(text.contains("resolve to a file"), "{secret}: {text}");
+        assert!(real.exists(), "{secret}");
+        fs::remove_file(&link)?;
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_hard_link_of_a_protected_file_is_refused_as_shared_and_kept() -> TestResult {
+    let root = tempdir()?;
+    let (place, _unused) = layout(root.path(), None, None)?;
+    let policy = place.dir.join("policy.yaml");
+    private_empty(&policy)?;
+    let alias = place.beat_dir.join("alias");
+    fs::hard_link(&policy, &alias)?;
+    let settings = settings_for(root.path(), Some(&alias), None)?;
+    assert!(matches!(
+        prepare_heartbeat(&settings, &place.settings_file),
+        Err(ServiceError::Heartbeat(core_config::heartbeat::HeartbeatError::Shared))
+    ));
+    assert!(alias.exists());
+    assert!(policy.exists());
+    Ok(())
+}
