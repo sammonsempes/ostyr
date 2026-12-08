@@ -1,11 +1,6 @@
-#[path = "common/record.rs"]
-mod record;
-#[path = "common/store_fake.rs"]
-mod store_fake;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::record::record_with;
+use crate::store_fake::{capture_dispatch, executor, fixed, Capture, Fake};
+use crate::types::TestResult;
 use cert_inventory::alerting::MAX_DNS_NAME_BYTES;
 use cert_inventory::error::InventoryStoreError;
 use cert_inventory::model::{CertFilter, CertRecord, KeyType, Source, SourceKind, StoreLimits};
@@ -18,10 +13,7 @@ use cert_inventory::store::{
 };
 use core_pg::migrate::{check_embedded, check_namespace};
 use core_pg::scope::tenant_scope;
-use record::record_with;
-use store_fake::{capture_dispatch, executor, fixed, Capture, Fake};
 use tokio::sync::Barrier;
-use types::TestResult;
 
 
 const MIN_TIME: i64 = -62_167_219_200;

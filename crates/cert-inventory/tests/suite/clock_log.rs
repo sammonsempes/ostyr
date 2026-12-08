@@ -1,17 +1,11 @@
-#[path = "common/record.rs"]
-mod record;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::record::record_with;
+use crate::types::TestResult;
 use cert_inventory::alerting::{expiry_alerts, micros_of, MAX_CREATED_MICROS, MICROS_PER_SECOND};
 use cert_inventory::model::CertRecord;
 use core_pg::scope::tenant_scope;
-use record::record_with;
 use std::io::Write;
 use std::sync::{Arc, LazyLock, Mutex};
 use tracing::Dispatch;
-use types::TestResult;
 
 
 static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));

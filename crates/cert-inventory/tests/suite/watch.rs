@@ -1,14 +1,10 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cert_inventory::error::{WatchError, ZoneReason};
 use cert_inventory::watch::{
     load_watch_list, normalise_zone, parse_watch_list, MAX_HOSTNAME_BYTES, MAX_LABEL_BYTES, MAX_WATCH_FILE_BYTES, MAX_ZONES,
 };
 use core_pg::scope::tenant_of;
 use std::error::Error;
-use types::TestResult;
 
 
 const FILE: &str = "watch.yaml";

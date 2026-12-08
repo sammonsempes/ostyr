@@ -1,13 +1,7 @@
-#[path = "common/record.rs"]
-mod record;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::record::record_with;
+use crate::types::TestResult;
 use cert_inventory::expiry::{expiry_state, SECONDS_PER_DAY};
 use cert_inventory::model::ExpiryState;
-use record::record_with;
-use types::TestResult;
 
 
 const NOW: i64 = 1_000_000;

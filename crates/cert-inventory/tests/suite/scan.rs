@@ -1,10 +1,4 @@
-#![cfg(unix)]
-
-
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cert_inventory::error::ScanError;
 use cert_inventory::scan::{
     check_settings, cut_path, read_bounded, scan, Loaded, ScanSettings, CUT_MARKER, MAX_DEPTH_CEILING, MAX_ERRORS, MAX_EXTENSIONS,
@@ -22,7 +16,6 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
-use types::TestResult;
 
 
 const EXTRA_COPIES: usize = 3;

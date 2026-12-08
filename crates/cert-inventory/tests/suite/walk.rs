@@ -1,10 +1,4 @@
-#![cfg(unix)]
-
-
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cert_inventory::error::CertError;
 use cert_inventory::scan::{absorb, no_hook, read_bounded, reason_of, scan, scan_with, Loaded, ScanSettings, ScanState, MAX_DEPTH_CEILING};
 use cert_inventory::walk::{adopt, handle_next, is_swap, level_of, open_root, plan, resolve_type, scan_root, step, Level, Listed, Step};
@@ -21,7 +15,6 @@ use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use tempfile::TempDir;
-use types::TestResult;
 
 
 const DEEP_LEVELS: usize = 20;

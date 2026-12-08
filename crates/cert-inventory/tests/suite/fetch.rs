@@ -1,9 +1,5 @@
-#[path = "standin/mod.rs"]
-mod standin;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::standin::{reply, requests, start, Reply, Standin};
+use crate::types::TestResult;
 use cert_inventory::ct::{names_to_show, unexpected_for_domains, DEFAULT_LIMITS};
 use cert_inventory::error::{CtError, FetchError, TransportKind};
 use cert_inventory::fetch::{body_error, get_range, get_sth, open_log, status_error, CtLog, RangeRequest, Sth, MAX_RANGE, MAX_STH_BYTES};
@@ -12,12 +8,10 @@ use data_encoding::BASE64;
 use rcgen::{CertificateParams, KeyPair};
 use serde_json::json;
 use socket2::{Domain, Socket, Type};
-use standin::{reply, requests, start, Reply, Standin};
 use std::error::Error;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::time::Duration;
-use types::TestResult;
 
 
 const STATUS_OK: u16 = 200;

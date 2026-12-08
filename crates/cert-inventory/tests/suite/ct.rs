@@ -1,18 +1,12 @@
-#[path = "common/record.rs"]
-mod record;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::record::record_with;
+use crate::types::TestResult;
 use cert_inventory::ct::{parse_entries, unexpected_for_domains, DEFAULT_LIMITS};
 use cert_inventory::error::CtError;
 use cert_inventory::model::{CtEntry, CtLimits, KnownSerial};
 use data_encoding::{BASE64, HEXLOWER};
 use rcgen::string::{BmpString, Ia5String, PrintableString, UniversalString};
 use rcgen::{CertificateParams, CustomExtension, DnType, DnValue, IsCa, Issuer, KeyPair};
-use record::record_with;
 use sha2::{Digest, Sha256};
-use types::TestResult;
 use x509_parser::parse_x509_certificate;
 
 
