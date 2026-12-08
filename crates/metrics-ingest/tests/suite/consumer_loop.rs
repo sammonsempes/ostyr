@@ -339,6 +339,27 @@ fn a_reload_that_names_another_audit_file_is_refused_whole_and_a_plain_edit_is_a
 }
 
 
+#[test]
+fn an_ingest_heartbeat_file_is_refused_at_open_and_on_reload_and_the_top_level_one_is_kept() -> TestResult {
+    let dir = tempdir()?;
+    let (engines, path) = engines_for(&dir, BASE)?;
+    let hidden = text_with("  heartbeat_file: /secret-path-marker/hb\n");
+    fs::write(&path, &hidden)?;
+    let outcome = reload(&engines.ingest);
+    assert!(
+        matches!(&outcome, ReloadOutcome::Refused { reason } if reason.contains("ingest.heartbeat_file") && !reason.contains("secret-path-marker")),
+        "{outcome:?}"
+    );
+    assert!(current_config(&engines.ingest).heartbeat_file.is_none());
+    let refused = engines_for(&dir, &hidden).err().ok_or("accepted")?;
+    assert!(refused.to_string().contains("ingest.heartbeat_file"), "{refused}");
+    assert!(!refused.to_string().contains("secret-path-marker"), "{refused}");
+    let top = format!("heartbeat_file: {}/hb\n{BASE}", dir.path().display());
+    assert!(engines_for(&dir, &top).is_ok());
+    Ok(())
+}
+
+
 fn no_beat() -> Beating<'static> {
     Beating {
         path: None,
