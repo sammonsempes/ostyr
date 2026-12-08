@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types;
 use types::TestResult;
 use vuln_match::error::OsvError;
 use vuln_match::limits::{

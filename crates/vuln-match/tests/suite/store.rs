@@ -1,9 +1,5 @@
-#[path = "common/store/types.rs"]
-mod store_types;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::store_types;
+use crate::types;
 use alerts::types::RowFuture;
 use core_pg::error::PgError;
 use core_pg::migrate::{check_embedded, check_namespace};

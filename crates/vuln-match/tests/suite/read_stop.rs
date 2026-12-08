@@ -1,14 +1,7 @@
 #![cfg(unix)]
-
-
-#[path = "common/fake_store.rs"]
-mod fake_store;
-#[path = "common/site.rs"]
-mod site;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::fake_store;
+use crate::site;
+use crate::types;
 use core_pg::scope::tenant_scope;
 use fake_store::{executor, FakeStore};
 use site::{write_site, TENANT, VULNERABLE};

@@ -1,10 +1,5 @@
 #![cfg(unix)]
-
-
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;

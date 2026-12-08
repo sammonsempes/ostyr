@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types;
 use std::io::{Error, Read};
 use types::TestResult;
 use vuln_match::error::KevError;
@@ -9,7 +6,7 @@ use vuln_match::kev::{parse_kev, KevLimits};
 use vuln_match::text::{bounded_text, is_cve_id};
 
 
-const SAMPLE: &[u8] = include_bytes!("fixtures/kev_sample.json");
+const SAMPLE: &[u8] = include_bytes!("../fixtures/kev_sample.json");
 
 
 const SAMPLE_ENTRIES: usize = 50;

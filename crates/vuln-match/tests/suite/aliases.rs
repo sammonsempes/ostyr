@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types;
 use types::TestResult;
 use vuln_match::kev::KevCatalogue;
 use vuln_match::model::{Criticality, Finding, ScoredFinding};

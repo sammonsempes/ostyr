@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types;
 use std::io::{BufReader, Error, Read};
 use types::TestResult;
 use vuln_match::epss::{parse_epss, EpssLimits};
@@ -11,7 +8,7 @@ use vuln_match::model::{Criticality, Finding, ScoredFinding};
 use vuln_match::scoring::score_findings;
 
 
-const SAMPLE: &[u8] = include_bytes!("fixtures/epss_sample.csv");
+const SAMPLE: &[u8] = include_bytes!("../fixtures/epss_sample.csv");
 
 
 const SAMPLE_ROWS: usize = 200;
