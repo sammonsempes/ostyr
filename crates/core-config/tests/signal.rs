@@ -125,8 +125,9 @@ fn the_reload_thread_carries_its_fixed_name() -> TestResult {
     let engine = Arc::new(engine_for(&path, audit, Vec::new())?);
     let keep_alive = Signals::new([SIGHUP])?;
     let guard = reload_on_signals(engine, &[SIGHUP])?;
-    let names = comm_of_every_thread()?;
-    assert!(names.iter().any(|name| name.trim_end() == THREAD_COMM));
+    assert!(wait_until(
+        || comm_of_every_thread().is_ok_and(|names| names.iter().any(|name| name.trim_end() == THREAD_COMM))
+    ));
     drop(guard);
     drop(keep_alive);
     Ok(())
