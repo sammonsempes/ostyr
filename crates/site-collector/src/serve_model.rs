@@ -68,6 +68,9 @@ pub const UDP6_TABLE: &str = "/proc/net/udp6";
 pub const MAX_TABLE_BYTES: u64 = 1 << 24;
 
 
+pub const MAX_TABLE_READS: usize = 3;
+
+
 pub const INODE_COLUMN: usize = 9;
 
 

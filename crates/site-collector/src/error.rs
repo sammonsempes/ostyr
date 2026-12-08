@@ -198,6 +198,6 @@ pub enum DropsUnavailable {
     Table(#[source] io::Error),
     #[error("a row of the kernel UDP socket table holds a bad drops count")]
     Malformed(#[source] ParseIntError),
-    #[error("the listener socket is not in the kernel UDP socket tables")]
-    NotListed,
+    #[error("the listener socket is not in the kernel UDP socket tables after {reads} reads")]
+    NotListed { reads: usize },
 }

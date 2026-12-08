@@ -11,7 +11,7 @@ use site_collector::error::{DropsUnavailable, ListenError};
 use site_collector::flow_model::FlowLimits;
 use site_collector::kernel_drops::{
     drops_in_tables, kernel_lost, log_kernel_drops, parse_drops, parse_rx_queue, read_socket_drops, read_socket_pending, read_table, socket_drops,
-    socket_inode, socket_pending, start_mark,
+    socket_inode, socket_pending, start_mark, value_in_tables,
 };
 use site_collector::listen_model::{
     Bound, ListenerKind, ListenerSettings, SharedSocket, DEFAULT_BURST, DEFAULT_FORWARD_BATCH_RECORDS, DEFAULT_MAX_SOURCES, DEFAULT_RATE_PER_SECOND,
@@ -19,11 +19,12 @@ use site_collector::listen_model::{
 };
 use site_collector::listen_settings::{check_bindable, rebind, rebind_with};
 use site_collector::model::DEFAULT_UNKNOWN_SHARE_PERCENT;
-use site_collector::serve_model::{KernelMark, SocketDrops};
+use site_collector::serve_model::{KernelMark, SocketDrops, MAX_TABLE_READS};
 use std::error::Error;
 use std::fs;
 use std::io;
 use std::net::UdpSocket;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
@@ -148,8 +149,14 @@ fn the_tables_are_searched_in_turn_and_a_failed_one_explains_a_missing_socket() 
     fs::write(&second, TABLE)?;
     assert_eq!(drops_in_tables(INODE, &[&first, &second])?, counted(DROPS));
     assert_eq!(drops_in_tables(INODE, &[&missing, &second])?, counted(DROPS));
-    assert!(matches!(drops_in_tables(INODE, &[&first]), Err(DropsUnavailable::NotListed)));
-    assert!(matches!(drops_in_tables(INODE, &[]), Err(DropsUnavailable::NotListed)));
+    assert!(matches!(
+        drops_in_tables(INODE, &[&first]),
+        Err(DropsUnavailable::NotListed { reads: MAX_TABLE_READS })
+    ));
+    assert!(matches!(
+        drops_in_tables(INODE, &[]),
+        Err(DropsUnavailable::NotListed { reads: MAX_TABLE_READS })
+    ));
     assert!(matches!(drops_in_tables(INODE, &[&first, &missing]), Err(DropsUnavailable::Table(_))));
     assert!(matches!(drops_in_tables(INODE, &[&missing, &missing]), Err(DropsUnavailable::Table(_))));
     Ok(())
@@ -172,7 +179,7 @@ fn an_unreadable_inode_is_named() -> TestResult {
 fn listed(socket: &UdpSocket) -> Result<SocketDrops, DropsUnavailable> {
     let first = socket_drops(socket);
     (1..LISTING_ATTEMPTS).fold(first, |last, _attempt| match last {
-        Err(DropsUnavailable::NotListed) => {
+        Err(DropsUnavailable::NotListed { reads: MAX_TABLE_READS }) => {
             thread::yield_now();
             socket_drops(socket)
         }
@@ -184,7 +191,7 @@ fn listed(socket: &UdpSocket) -> Result<SocketDrops, DropsUnavailable> {
 fn pending_listed(socket: &UdpSocket) -> Result<u64, DropsUnavailable> {
     let first = socket_pending(socket);
     (1..LISTING_ATTEMPTS).fold(first, |last, _attempt| match last {
-        Err(DropsUnavailable::NotListed) => {
+        Err(DropsUnavailable::NotListed { reads: MAX_TABLE_READS }) => {
             thread::yield_now();
             socket_pending(socket)
         }
@@ -283,7 +290,7 @@ fn eight(_socket: &UdpSocket) -> Result<SocketDrops, DropsUnavailable> {
 
 
 fn unreadable(_socket: &UdpSocket) -> Result<SocketDrops, DropsUnavailable> {
-    Err(DropsUnavailable::NotListed)
+    Err(DropsUnavailable::NotListed { reads: MAX_TABLE_READS })
 }
 
 
@@ -328,10 +335,27 @@ fn the_lost_count_is_what_nothing_named_yet_and_a_read_is_never_counted_twice() 
     assert_eq!(kernel_lost(KernelMark::Counted(counted(0)), &bound, &Ok(counted(DROPS))), DROPS);
     assert_eq!(kernel_lost(KernelMark::Counted(counted(0)), &bound, &Ok(counted(DROPS))), 0);
     assert_eq!(kernel_lost(KernelMark::Counted(counted(DROPS)), &bound, &Ok(counted(1))), 0);
-    assert_eq!(kernel_lost(KernelMark::Unavailable, &bound, &Ok(counted(OTHER_DROPS))), 0);
+    assert_eq!(
+        kernel_lost(KernelMark::Unavailable, &bound, &Ok(counted(OTHER_DROPS))),
+        OTHER_DROPS - DROPS
+    );
     assert_eq!(bound.named.load(Ordering::SeqCst), OTHER_DROPS);
-    assert_eq!(kernel_lost(KernelMark::Counted(counted(1)), &bound, &Err(DropsUnavailable::NotListed)), 0);
-    assert_eq!(kernel_lost(KernelMark::Unavailable, &bound, &Err(DropsUnavailable::NotListed)), 0);
+    assert_eq!(
+        kernel_lost(
+            KernelMark::Counted(counted(1)),
+            &bound,
+            &Err(DropsUnavailable::NotListed { reads: MAX_TABLE_READS })
+        ),
+        0
+    );
+    assert_eq!(
+        kernel_lost(
+            KernelMark::Unavailable,
+            &bound,
+            &Err(DropsUnavailable::NotListed { reads: MAX_TABLE_READS })
+        ),
+        0
+    );
     Ok(())
 }
 
@@ -455,7 +479,7 @@ fn queued(_socket: &UdpSocket) -> Result<u64, DropsUnavailable> {
 
 
 fn pending_unreadable(_socket: &UdpSocket) -> Result<u64, DropsUnavailable> {
-    Err(DropsUnavailable::NotListed)
+    Err(DropsUnavailable::NotListed { reads: MAX_TABLE_READS })
 }
 
 
@@ -510,5 +534,125 @@ fn moving_back_while_the_worker_still_holds_the_old_socket_is_refused_and_a_late
     assert_eq!(shared.rebind_failures.load(Ordering::SeqCst), 1);
     assert!(!retried.bind_failed.load(Ordering::SeqCst));
     assert_eq!(shared.bound.load().listen, first_listen);
+    Ok(())
+}
+
+
+const FIVE: u64 = 5;
+
+
+const NAMED_BEFORE: u64 = 2;
+
+
+const TWO_ROUNDS: usize = 2;
+
+
+const FOURTH_ROUND: usize = 4;
+
+
+fn reads_of(table: &Path) -> String {
+    format!("{}.reads", table.display())
+}
+
+
+fn counted_reader(path: &Path) -> io::Result<String> {
+    let log = reads_of(path);
+    let mut line = if fs::exists(&log)? { fs::read_to_string(&log)? } else { String::new() };
+    line.push_str("r\n");
+    fs::write(&log, &line)?;
+    let call = line.lines().count();
+    let fails = fs::exists(format!("{}.fail", path.display()))?;
+    let after = fs::read_to_string(format!("{}.after", path.display()))?
+        .trim()
+        .parse::<usize>()
+        .map_err(io::Error::other)?;
+    if fails {
+        Err(io::Error::other("table unreadable"))
+    } else if call >= after {
+        fs::read_to_string(path)
+    } else {
+        Ok("h\n".to_string())
+    }
+}
+
+
+fn staged_table(row_from_round: usize) -> Result<(TempDir, std::path::PathBuf), Box<dyn Error>> {
+    let dir = TempDir::new()?;
+    let table = dir.path().join("udp");
+    fs::write(&table, TABLE)?;
+    fs::write(format!("{}.after", table.display()), row_from_round.to_string())?;
+    Ok((dir, table))
+}
+
+
+fn rounds_made(table: &Path) -> Result<usize, Box<dyn Error>> {
+    Ok(fs::read_to_string(reads_of(table))?.lines().count())
+}
+
+
+#[test]
+fn a_skipped_row_is_read_again_and_the_rounds_are_bounded() -> TestResult {
+    let (_dir, listed_second) = staged_table(TWO_ROUNDS)?;
+    assert_eq!(value_in_tables(INODE, &[listed_second.as_path()], parse_drops, counted_reader)?, DROPS);
+    assert_eq!(rounds_made(&listed_second)?, TWO_ROUNDS);
+    let (_dir_never, never) = staged_table(usize::MAX)?;
+    let failure = value_in_tables(INODE, &[never.as_path()], parse_drops, counted_reader)
+        .err()
+        .ok_or("listed")?;
+    assert!(matches!(failure, DropsUnavailable::NotListed { reads: MAX_TABLE_READS }), "{failure}");
+    assert!(failure.to_string().contains("after 3 reads"), "{failure}");
+    assert_eq!(rounds_made(&never)?, MAX_TABLE_READS);
+    let (_dir_late, late) = staged_table(FOURTH_ROUND)?;
+    assert!(matches!(
+        value_in_tables(INODE, &[late.as_path()], parse_drops, counted_reader),
+        Err(DropsUnavailable::NotListed { reads: MAX_TABLE_READS })
+    ));
+    assert_eq!(rounds_made(&late)?, MAX_TABLE_READS);
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_table_read_is_returned_at_once_and_never_read_again() -> TestResult {
+    let (_dir, table) = staged_table(1)?;
+    fs::write(format!("{}.fail", table.display()), "x")?;
+    assert!(matches!(
+        value_in_tables(INODE, &[table.as_path()], parse_drops, counted_reader),
+        Err(DropsUnavailable::Table(_))
+    ));
+    assert_eq!(rounds_made(&table)?, 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_malformed_row_is_returned_at_once_and_never_read_again() -> TestResult {
+    let (_dir, table) = staged_table(1)?;
+    fs::write(&table, TABLE.replace(" 17\n", " seventeen\n"))?;
+    assert!(matches!(
+        value_in_tables(INODE, &[table.as_path()], parse_drops, counted_reader),
+        Err(DropsUnavailable::Malformed(_))
+    ));
+    assert_eq!(rounds_made(&table)?, 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_return_from_unavailable_names_the_drops_since_the_last_named_count() -> TestResult {
+    let bound = bound_on("127.0.0.1:0")?;
+    bound.named.store(NAMED_BEFORE, Ordering::SeqCst);
+    let (named, warned) = logging::captured(|| log_kernel_drops(&bound, KernelMark::Unavailable, &Ok(counted(FIVE))));
+    assert_eq!(named, (KernelMark::Counted(counted(FIVE)), FIVE - NAMED_BEFORE));
+    assert!(
+        warned.contains("lost=3") && warned.contains("kernel dropped datagrams of this listener"),
+        "{warned}"
+    );
+    assert!(warned.contains("available again"), "{warned}");
+    let fresh = bound_on("127.0.0.1:0")?;
+    assert_eq!(kernel_lost(KernelMark::Unavailable, &fresh, &Ok(counted(FIVE))), FIVE);
+    let (quiet_mark, quiet) = logging::captured(|| log_kernel_drops(&fresh, KernelMark::Unavailable, &Ok(counted(FIVE))));
+    assert_eq!(quiet_mark, (KernelMark::Counted(counted(FIVE)), 0));
+    assert!(!quiet.contains("kernel dropped"), "{quiet}");
     Ok(())
 }
