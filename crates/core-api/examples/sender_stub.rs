@@ -26,6 +26,9 @@ use tokio_stream::StreamExt;
 const SENDER_BODY_CEILING: usize = 4_194_304;
 
 
+const MAIL_BODY_CEILING: usize = 2_097_152;
+
+
 const BODY_TIMEOUT_SECONDS: u64 = 10;
 
 
@@ -104,13 +107,22 @@ fn config_in(directory: &Path, address: &str) -> Result<ApiConfig, Box<dyn std::
 
 
 fn access() -> AccessTable {
-    [(
-        "POST /ingest".to_owned(),
-        Rule {
-            requirement: Requirement::Sender(SENDER_BODY_CEILING),
-            sensitive: false,
-        },
-    )]
+    [
+        (
+            "POST /ingest".to_owned(),
+            Rule {
+                requirement: Requirement::Sender(SENDER_BODY_CEILING),
+                sensitive: false,
+            },
+        ),
+        (
+            "POST /mail".to_owned(),
+            Rule {
+                requirement: Requirement::MailSender(MAIL_BODY_CEILING),
+                sensitive: false,
+            },
+        ),
+    ]
     .into_iter()
     .collect()
 }
@@ -123,7 +135,9 @@ async fn serve_stub(directory: &str, address: &str, senders: &str) -> Result<(),
     replace_senders(&built, sender_table(Path::new(senders))?);
     let state: SharedState = Arc::new(built);
     let handled = Arc::new(AtomicU64::new(0));
-    let extra = Router::new().route("/ingest", post(ingest).with_state(handled));
+    let extra = Router::new()
+        .route("/ingest", post(ingest).with_state(handled.clone()))
+        .route("/mail", post(ingest).with_state(handled));
     let router = build_router(state, extra).layer(from_fn(count_body));
     serve(&config, router, ServerHandle::new()).await?;
     Ok(())

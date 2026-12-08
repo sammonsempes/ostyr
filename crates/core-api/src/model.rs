@@ -326,6 +326,8 @@ pub enum Requirement {
     Permission(String),
     /// A non-session ingest sender: a bearer token digest from the sender table, a protobuf body of at most this many bytes.
     Sender(usize),
+    /// A non-session mail sender: the sender table's bearer token, a raw `message/rfc822` body of at most this many bytes.
+    MailSender(usize),
 }
 
 
