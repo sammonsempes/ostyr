@@ -1,5 +1,7 @@
+use core_config::heartbeat::HeartbeatState;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use thiserror::Error;
 
 
@@ -136,6 +138,8 @@ pub struct ServiceSettings {
     pub counter_file: String,
     pub zone_file: String,
     pub interval_seconds: u64,
+    #[serde(default)]
+    pub heartbeat_file: Option<String>,
 }
 
 
@@ -162,4 +166,21 @@ pub struct RoundLoop<'a> {
     pub settings: &'a core_config::reload::ReloadEngine<ServiceSettings>,
     pub audit: &'a core_config::types::SharedAuditFn,
     pub context: &'a core_config::reload::ReloadContext,
+}
+
+
+/// The liveness file and the state of its touches; no path means no heartbeat, and `healthy` is the last round's verdict.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Heartbeat {
+    pub path: Option<PathBuf>,
+    pub state: HeartbeatState,
+    pub healthy: bool,
+}
+
+
+/// The files the service reads or writes, and the directories of its secrets and audit log that a heartbeat file must stay out of.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Protected {
+    pub files: Vec<PathBuf>,
+    pub dirs: Vec<PathBuf>,
 }

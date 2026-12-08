@@ -1,5 +1,6 @@
 use crate::cli::Session;
 use crate::error::ServiceError;
+use crate::heartbeat::prepare_heartbeat;
 use crate::limits::{DEBOUNCE_MILLIS, MAX_ROUNDS};
 use crate::model::{LoopEnd, Reloader, RoundLoop};
 use crate::policy::open_policy;
@@ -8,7 +9,7 @@ use crate::service::{
     validate_settings,
 };
 use crate::source::open_source;
-use crate::types::WaitFn;
+use crate::types::{ReadbackPtr, RunnerPtr, WaitFn};
 use core_audit::log::open_file_log;
 use core_config::signal::{reload_on_signals, stream_only_guard, SignalGuard};
 use core_config::watch::watch_files;
@@ -54,12 +55,26 @@ pub fn signal_waiter(signals: &[c_int]) -> io::Result<(Box<WaitFn<'static>>, Sig
 }
 
 
-/// Starts the service from its one argument and runs the rounds until `wait` reports a stop or `max_rounds` is reached.
+/// The service with the production control program.
 pub fn run_service(args: &[String], wait: &WaitFn, max_rounds: u64, report: &mut dyn Write) -> Result<LoopEnd, ServiceError> {
+    run_service_with(args, wait, max_rounds, report, service_runner, service_readback)
+}
+
+
+/// Starts the service from its one argument and runs the rounds until `wait` reports a stop or `max_rounds` is reached.
+pub fn run_service_with(
+    args: &[String],
+    wait: &WaitFn,
+    max_rounds: u64,
+    report: &mut dyn Write,
+    runner: RunnerPtr,
+    readback: ReadbackPtr,
+) -> Result<LoopEnd, ServiceError> {
     let settings_path = parse_args(args)?;
     let first = read_service_settings(&settings_path)?;
     validate_settings(&first)?;
     let log = Arc::new(open_file_log(Path::new(&first.audit_file))?);
+    let mut heartbeat = prepare_heartbeat(&first, &settings_path)?;
     let settings_engine = Arc::new(open_settings_engine(
         settings_path.clone(),
         &first,
@@ -82,8 +97,8 @@ pub fn run_service(args: &[String], wait: &WaitFn, max_rounds: u64, report: &mut
     let reload_context = service_context(&first.zone_file, "dns-rpz-zone-reload");
     let audit = shared_audit(&log);
     let reloader = Reloader {
-        runner: &service_runner,
-        readback: &service_readback,
+        runner: &runner,
+        readback: &readback,
         audit: &*audit,
         context: &reload_context,
     };
@@ -104,13 +119,13 @@ pub fn run_service(args: &[String], wait: &WaitFn, max_rounds: u64, report: &mut
         audit: &*audit,
         context: &failure_context,
     };
-    serve_rounds(&mut session, &round_loop, wait, max_rounds)
+    serve_rounds(&mut session, &round_loop, &mut heartbeat, wait, max_rounds)
 }
 
 
 pub fn run_main(args: &[String]) -> Result<LoopEnd, ServiceError> {
     let (wait, _guard) = signal_waiter(&STOP_SIGNALS)?;
-    run_service(args, &*wait, MAX_ROUNDS, &mut io::stderr())
+    run_service_with(args, &*wait, MAX_ROUNDS, &mut io::stderr(), service_runner, service_readback)
 }
 
 
