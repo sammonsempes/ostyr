@@ -110,7 +110,7 @@ expect "the WAF sends no alt-svc header" absent grep -qi '^alt-svc' <<<"$api_hea
 
 expect "docker compose port prints 127.0.0.1:18443 for the platform" test "$(compose 'port platform 8443')" = "127.0.0.1:18443"
 expect "docker compose port prints 127.0.0.1:19443 for the web UI" test "$(compose 'port web 9443')" = "127.0.0.1:19443"
-expect "docker compose port prints 0.0.0.0:8443, 0.0.0.0:9443 and 0.0.0.0:9445 for the waf and nothing for passkeyenrol" test "$(compose 'port waf 8443')/$(compose 'port waf 9443')/$(compose 'port waf 9445')/$(compose 'port passkeyenrol 8443')" = "0.0.0.0:8443/0.0.0.0:9443/0.0.0.0:9445/"
+expect "docker compose port prints 0.0.0.0:8443, 0.0.0.0:9443 and 0.0.0.0:9445 for the waf and no host port (:0) for passkeyenrol" test "$(compose 'port waf 8443')/$(compose 'port waf 9443')/$(compose 'port waf 9445')/$(compose 'port passkeyenrol 8443')" = "0.0.0.0:8443/0.0.0.0:9443/0.0.0.0:9445/:0"
 expect "the host listens on 127.0.0.1 only for 18443 and 19443" test "$(on_server "sudo ss -ltnH | awk '{print \$4}' | grep -E ':(18443|19443)\$' | sort | xargs")" = "127.0.0.1:18443 127.0.0.1:19443"
 expect "the platform answers on its loopback port from the server" on_server "sudo curl --silent --noproxy '*' --fail --cacert $COMPOSE_PATH/secrets/ca.crt https://localhost:18443/health >/dev/null"
 expect "the web UI answers on its loopback port from the server" on_server "sudo curl --silent --noproxy '*' --fail --cacert $COMPOSE_PATH/secrets/ca.crt https://localhost:19443/login >/dev/null"
