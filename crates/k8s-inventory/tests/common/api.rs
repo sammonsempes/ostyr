@@ -21,7 +21,7 @@ pub const TOKEN: &str = "tok-SECRET.4711.abcdef";
 pub const MAX_CONNECTIONS: usize = 400;
 
 
-pub const SERVER_NAME: &str = "localhost";
+pub const SERVER_NAME: &str = "127.0.0.1";
 
 
 pub const OK: u16 = 200;
@@ -136,7 +136,7 @@ pub fn serve_one<Stream: Read + Write>(stream: Stream, handler: &Handler, log: &
 
 
 pub fn server_config() -> Result<(String, Arc<ServerConfig>), Box<dyn Error>> {
-    let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec![SERVER_NAME.to_string()])?;
+    let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec![SERVER_NAME.to_string(), "localhost".to_string()])?;
     let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
     let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
         .with_safe_default_protocol_versions()?

@@ -565,18 +565,18 @@ async fn each_failing_store_is_its_own_named_round_fault() -> TestResult {
         fetch: load_settings(&site.dir.join("fetch.yaml"))?,
     };
     let refused = one_round(&pg, &live).await.err().ok_or("the sync was accepted")?;
-    assert_eq!(fault_class(&refused), "cmdb_sync");
+    assert_eq!(fault_class(&refused), "cmdb_sync", "{refused}");
     let (_closed, port) = closed_socket()?;
     let site_down = write_site(&rig, port, "")?;
     let pg_down = core_pg::settings::load_settings(&site_down.dir.join("pg.yaml"))?;
     let unreachable = one_round(&pg_down, &live).await.err().ok_or("the connection was accepted")?;
-    assert_eq!(fault_class(&unreachable), "cmdb_store");
+    assert_eq!(fault_class(&unreachable), "cmdb_store", "{unreachable}");
     state.writable.store(true, Ordering::SeqCst);
     let writable = one_round(&pg_down, &live).await.err().ok_or("the token was accepted")?;
-    assert_eq!(fault_class(&writable), "not_read_only");
+    assert_eq!(fault_class(&writable), "not_read_only", "{writable}");
     fs::remove_file(&live.fetch.token_file)?;
     let missing = one_round(&pg_down, &live).await.err().ok_or("the token was found")?;
-    assert_eq!(fault_class(&missing), "fetch");
+    assert_eq!(fault_class(&missing), "fetch", "{missing}");
     Ok(())
 }
 
@@ -612,10 +612,11 @@ fn every_refusal_that_says_the_credential_is_not_read_only_has_that_class() -> T
         reason: "incomplete",
     };
     let missing = FetchError::MissingRead { resource: "nodes" };
-    [writable, unverifiable, missing]
-        .into_iter()
-        .for_each(|error| assert_eq!(fault_class(&RoundFault::Fetch(error)), "not_read_only"));
-    assert_eq!(fault_class(&RoundFault::Fetch(FetchError::Deadline)), "fetch");
+    [writable, unverifiable, missing].into_iter().for_each(|error| {
+        let fault = RoundFault::Fetch(error);
+        assert_eq!(fault_class(&fault), "not_read_only", "{fault}");
+    });
+    assert_eq!(fault_class(&RoundFault::Fetch(FetchError::Deadline)), "fetch", "deadline");
     Ok(())
 }
 
