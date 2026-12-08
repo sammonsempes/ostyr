@@ -14,7 +14,7 @@ use std::cell::Cell;
 use std::error::Error;
 use std::fs;
 use std::io;
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
@@ -818,6 +818,16 @@ fn heads_of(seen: &[String]) -> Vec<&str> {
 }
 
 
+fn state_write<'a>(seen: &'a [String], state: &str) -> Result<&'a str, Box<dyn Error>> {
+    let mark = format!("\"state\":\"{state}\"");
+    let found = seen.iter().find(|request| {
+        let head = request.lines().next().unwrap_or("");
+        head.contains("load_state") && head.contains("async_insert") && request.contains(&mark)
+    });
+    Ok(body_of(found.ok_or("no such state write")?))
+}
+
+
 fn state_body(digest: &str, generation: u64, state: &str) -> String {
     format!("{{\"generation\":{generation},\"source\":\"{digest}\",\"state\":\"{state}\",\"tenant\":\"acme\"}}")
 }
@@ -865,21 +875,26 @@ fn the_generation_never_goes_backwards() -> TestResult {
     load_table(&rig.config, &export, VERSION, &idle)?;
     let seen = finished(ahead)?;
     let expected = VERSION + PREVIOUS_STEP;
-    assert_eq!(
-        body_of(seen.get(SCHEMA_REQUESTS + 1).ok_or("no in_progress")?),
-        state_body(&export.source, expected, "in_progress")
-    );
-    assert_eq!(
-        body_of(seen.get(LOAD_REQUESTS - 1).ok_or("no done")?),
-        state_body(&export.source, expected, "done")
-    );
+    assert_eq!(state_write(&seen, "in_progress")?, state_body(&export.source, expected, "in_progress"));
+    assert_eq!(state_write(&seen, "done")?, state_body(&export.source, expected, "done"));
     let behind = serve(rig.listener.try_clone()?, vec![OK, OK, OK, "200 OK|5\n", OK, OK, OK, OK]);
     load_table(&rig.config, &export, VERSION, &idle)?;
     let later = finished(behind)?;
-    assert_eq!(
-        body_of(later.get(SCHEMA_REQUESTS + 1).ok_or("no in_progress")?),
-        state_body(&export.source, VERSION, "in_progress")
-    );
+    assert_eq!(state_write(&later, "in_progress")?, state_body(&export.source, VERSION, "in_progress"));
+    Ok(())
+}
+
+
+#[test]
+fn an_empty_connection_is_not_a_request() -> TestResult {
+    let rig = rig(LONG_TIMEOUT_MS)?;
+    let export = january()?;
+    let server = serve(rig.listener.try_clone()?, vec![OK; LOAD_REQUESTS]);
+    drop(TcpStream::connect(rig.listener.local_addr()?)?);
+    load_table(&rig.config, &export, VERSION, &idle)?;
+    let seen = finished(server)?;
+    assert_eq!(seen.len(), LOAD_REQUESTS);
+    assert!(seen.iter().all(|request| !request.is_empty()));
     Ok(())
 }
 
