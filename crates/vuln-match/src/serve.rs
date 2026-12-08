@@ -71,7 +71,7 @@ pub struct Hooks<'a> {
     pub wrap_audit: &'a dyn Fn(Box<SharedAuditFn>) -> Box<SharedAuditFn>,
     pub ready: &'a dyn Fn(),
     pub before_drain: &'a dyn Fn(),
-    pub read_source: &'a InventoryRead<'a>,
+    pub read_source: InventoryRead,
 }
 
 
@@ -79,7 +79,7 @@ pub struct Hooks<'a> {
 pub struct Environment<'a> {
     pub now: &'a NowFn<'a>,
     pub wait: &'a WaitFn<'a>,
-    pub read_source: &'a InventoryRead<'a>,
+    pub read_source: InventoryRead,
     pub heartbeat: &'a Mutex<Heartbeat>,
 }
 
@@ -97,7 +97,7 @@ pub fn plain_hooks() -> Hooks<'static> {
         wrap_audit: &same_audit,
         ready: &nothing,
         before_drain: &nothing,
-        read_source: &read_over_http,
+        read_source: read_over_http,
     }
 }
 

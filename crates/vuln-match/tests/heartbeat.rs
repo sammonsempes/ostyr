@@ -260,6 +260,40 @@ fn nothing_is_touched_before_a_healthy_round_and_a_failing_round_touches_nothing
 
 
 #[test]
+fn a_round_stopped_after_a_full_read_still_adopts_health_and_touches() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("beat");
+    let cell = cell_of(beating(&path));
+    let stopped_round = RoundReport {
+        stopped: true,
+        skipped: false,
+        ..healthy_round()
+    };
+    conclude_round(&cell, &stopped_round, NOW);
+    assert_eq!(read_cell(&cell)?.health, Health::Healthy);
+    assert!(path.exists());
+    Ok(())
+}
+
+
+#[test]
+fn a_round_cut_by_a_stop_changes_neither_health_nor_the_file() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("beat");
+    let cell = cell_of(beating(&path));
+    let cut_round = RoundReport {
+        stopped: true,
+        skipped: true,
+        ..healthy_round()
+    };
+    conclude_round(&cell, &cut_round, NOW);
+    assert_eq!(read_cell(&cell)?.health, Health::NotRead);
+    assert!(!path.exists());
+    Ok(())
+}
+
+
+#[test]
 fn a_service_without_a_heartbeat_file_touches_nothing() -> TestResult {
     let cell = cell_of(Heartbeat::default());
     conclude_round(&cell, &healthy_round(), NOW);

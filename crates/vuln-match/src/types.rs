@@ -60,8 +60,12 @@ pub type SignalHandler = Box<dyn Fn(std::os::raw::c_int) + Send>;
 pub type GapCounts = BTreeMap<String, (usize, String)>;
 
 
-/// One round's read of the ClickHouse inventory: the reader settings file, the tenant, the clock in seconds and the window of the summaries in seconds.
-pub type InventoryRead<'a> = dyn Fn(&std::path::Path, &str, i64, i64) -> Result<crate::source::Scan, crate::error::SourceError> + 'a;
+/// The stop flag of the service, read by a blocking read between two calls.
+pub type StopProbe = tokio::sync::watch::Receiver<bool>;
+
+
+/// One round's read of the ClickHouse inventory, run on a blocking task: the reader settings file, the tenant, the clock in seconds, the window of the summaries in seconds and the stop probe.
+pub type InventoryRead = fn(std::path::PathBuf, String, i64, i64, StopProbe) -> Result<crate::source::Scan, crate::error::SourceError>;
 
 
 /// Called after each asset the store accepted: touches the heartbeat when one is due.

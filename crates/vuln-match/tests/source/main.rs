@@ -7,6 +7,7 @@ use common::TestResult;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::Mutex;
+use tokio::sync::watch::channel;
 use types::{Fields, Reply, RunFn, Seen};
 use vuln_match::error::SourceError;
 use vuln_match::inventory::{MAX_INVENTORY_BYTES, MAX_INVENTORY_FILES, MAX_INVENTORY_PACKAGES};
@@ -16,6 +17,7 @@ use vuln_match::source::{
     send_capped, summary_pins, summary_statement, window_ms, Call, DeviceScan, Gap, ReadLimits, Refusal, RunRow, Scan, CLOCK_SKEW_SECONDS,
     DEFAULT_MAX_AGE_SECONDS, MAX_MAX_AGE_SECONDS, MIN_MAX_AGE_SECONDS, SUMMARY_BODY_BYTES,
 };
+use vuln_match::types::StopProbe;
 
 
 const NOW: i64 = 1_800_000_000;
@@ -144,7 +146,7 @@ fn read_with(summary: Reply, run: &RunFn<'_>, limits: &ReadLimits) -> Result<See
             summary.clone()
         }
     };
-    let outcome = read_inventory(&profile, &send, TENANT, NOW, DEFAULT_MAX_AGE_SECONDS, limits);
+    let outcome = read_inventory(&profile, &send, TENANT, NOW, DEFAULT_MAX_AGE_SECONDS, limits, &idle());
     let seen = calls.lock().map_err(|_poisoned| SourceError::Setup)?.clone();
     Ok((outcome, seen))
 }
@@ -264,7 +266,7 @@ fn a_tenant_the_scope_refuses_reads_nothing() -> TestResult {
     assert_eq!(calls.len(), 1);
     let profile = |_limits: &[(&'static str, String)]| Ok(());
     let send = |_call: &Call| Err(SourceError::Setup);
-    let refused = read_inventory(&profile, &send, "-x", NOW, DEFAULT_MAX_AGE_SECONDS, &ReadLimits::default());
+    let refused = read_inventory(&profile, &send, "-x", NOW, DEFAULT_MAX_AGE_SECONDS, &ReadLimits::default(), &idle());
     assert_eq!(refused, Err(SourceError::Tenant));
     Ok(())
 }
@@ -291,7 +293,7 @@ fn the_window_is_bounded_and_checked() -> TestResult {
     let profile = |_limits: &[(&'static str, String)]| Ok(());
     let send = |_call: &Call| Err(SourceError::Setup);
     assert_eq!(
-        read_inventory(&profile, &send, TENANT, NOW, 1, &ReadLimits::default()),
+        read_inventory(&profile, &send, TENANT, NOW, 1, &ReadLimits::default(), &idle()),
         refusal.map(|_pair| empty_scan())
     );
     Ok(())
@@ -338,7 +340,7 @@ fn empty_scan() -> Scan {
 fn a_changed_profile_stops_the_round_before_any_send() -> TestResult {
     let profile = |_limits: &[(&'static str, String)]| Err(SourceError::ProfileChanged(TWO_SETTINGS));
     let send = |_call: &Call| Err(SourceError::Setup);
-    let outcome = read_inventory(&profile, &send, TENANT, NOW, DEFAULT_MAX_AGE_SECONDS, &ReadLimits::default());
+    let outcome = read_inventory(&profile, &send, TENANT, NOW, DEFAULT_MAX_AGE_SECONDS, &ReadLimits::default(), &idle());
     assert_eq!(outcome, Err(SourceError::ProfileChanged(TWO_SETTINGS)));
     Ok(())
 }
@@ -418,6 +420,90 @@ fn a_device_whose_newest_run_is_not_complete_falls_back_and_names_the_reason() -
         assert_eq!(device.newest_gap, Some(gap), "{overrides:?}");
         assert!(device.inventory.is_ok(), "{overrides:?}");
     }
+    Ok(())
+}
+
+
+fn idle() -> StopProbe {
+    channel(false).1
+}
+
+
+#[test]
+fn a_stop_before_pass_a_makes_no_call() -> TestResult {
+    let (sender, probe) = channel(false);
+    sender.send_replace(true);
+    let calls = Mutex::new(Vec::<()>::new());
+    let profile = |_limits: &[(&'static str, String)]| {
+        calls.lock().map_err(|_poisoned| SourceError::Setup)?.push(());
+        Ok(())
+    };
+    let send = |_call: &Call| {
+        calls.lock().map_err(|_poisoned| SourceError::Setup)?.push(());
+        Ok(summary_line("dev1", &[]).map_err(|_error| SourceError::Setup)?.into_bytes())
+    };
+    let outcome = read_inventory(&profile, &send, TENANT, NOW, DEFAULT_MAX_AGE_SECONDS, &ReadLimits::default(), &probe);
+    assert_eq!(outcome, Err(SourceError::Stopped));
+    assert_eq!(calls.lock().map_err(|_poisoned| "poisoned")?.len(), 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_stop_after_the_first_device_makes_no_further_pass_b_call_and_returns_no_partial_scan() -> TestResult {
+    let body = format!(
+        "{}{}{}",
+        summary_line("dev1", &[])?,
+        summary_line("dev2", &[])?,
+        summary_line("dev3", &[])?
+    );
+    let (sender, probe) = channel(false);
+    let runs = Mutex::new(Vec::<()>::new());
+    let profile = |_limits: &[(&'static str, String)]| Ok(());
+    let send = |call: &Call| {
+        if is_run(call) {
+            runs.lock().map_err(|_poisoned| SourceError::Setup)?.push(());
+            sender.send_replace(true);
+            two_packages()
+        } else {
+            Ok(body.clone().into_bytes())
+        }
+    };
+    let outcome = read_inventory(&profile, &send, TENANT, NOW, DEFAULT_MAX_AGE_SECONDS, &ReadLimits::default(), &probe);
+    assert_eq!(outcome, Err(SourceError::Stopped));
+    assert_eq!(runs.lock().map_err(|_poisoned| "poisoned")?.len(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_stop_that_arrives_during_the_last_device_still_returns_the_whole_scan() -> TestResult {
+    let (sender, probe) = channel(false);
+    let profile = |_limits: &[(&'static str, String)]| Ok(());
+    let send = |call: &Call| {
+        if is_run(call) {
+            sender.send_replace(true);
+            two_packages()
+        } else {
+            Ok(summary_line("dev1", &[]).map_err(|_error| SourceError::Setup)?.into_bytes())
+        }
+    };
+    let scan = read_inventory(&profile, &send, TENANT, NOW, DEFAULT_MAX_AGE_SECONDS, &ReadLimits::default(), &probe)?;
+    assert_eq!(scan.devices.len(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_stop_with_no_named_device_after_pass_a_is_an_empty_scan() -> TestResult {
+    let (sender, probe) = channel(false);
+    let profile = |_limits: &[(&'static str, String)]| Ok(());
+    let send = |_call: &Call| {
+        sender.send_replace(true);
+        Ok(Vec::new())
+    };
+    let scan = read_inventory(&profile, &send, TENANT, NOW, DEFAULT_MAX_AGE_SECONDS, &ReadLimits::default(), &probe)?;
+    assert!(scan.devices.is_empty());
     Ok(())
 }
 

@@ -78,7 +78,8 @@ fn run(args: &[String]) -> Result<(), Box<dyn Error>> {
             call.max_body_bytes.min(MAX_BODY_BYTES),
         )
     };
-    let scan = read_inventory(&profile, &send, tenant, now, max_age, &limits)?;
+    let (_stopper, probe) = tokio::sync::watch::channel(false);
+    let scan = read_inventory(&profile, &send, tenant, now, max_age, &limits, &probe)?;
     let mut out = stdout();
     writeln!(
         out,

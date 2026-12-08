@@ -12,8 +12,8 @@ mod types;
 use core_pg::scope::tenant_scope;
 use fake_store::{executor, FakeStore};
 use site::{settings_text, write_site, Site, TENANT, VULNERABLE};
-use std::fs;
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use tempfile::tempdir;
@@ -27,13 +27,13 @@ use vuln_match::service::{
     InventorySource, Loaded, RoundReport, ServiceSettings, MICROS_PER_SECOND,
 };
 use vuln_match::source::{DeviceScan, Gap, Scan, DEFAULT_MAX_AGE_SECONDS, MAX_MAX_AGE_SECONDS, MIN_MAX_AGE_SECONDS};
-use vuln_match::types::GapCounts;
+use vuln_match::types::{GapCounts, StopProbe};
 
 
 const NOW: u64 = 1_700_000_000_000_000;
 
 
-const READER_FILE: &str = "/etc/ostyr/reader.yaml";
+const READER_NAME: &str = "reader.yaml";
 
 
 const LEFT_OUT: u64 = 2;
@@ -85,7 +85,7 @@ fn device(agent: &str, newest_gap: Option<Gap>, inventory: Result<Vec<Package>, 
 fn clickhouse_settings(dir: &Path) -> Result<(Site, ServiceSettings), Box<dyn std::error::Error>> {
     let site = write_site(dir, 1, "ca")?;
     let settings = ServiceSettings {
-        inventory_source: Some(InventorySource::ClickHouse(PathBuf::from(READER_FILE))),
+        inventory_source: Some(InventorySource::ClickHouse(dir.join(READER_NAME))),
         inventory_max_age_seconds: MIN_MAX_AGE_SECONDS,
         ..load_settings(&site.settings)?
     };
@@ -100,8 +100,70 @@ fn loaded_of(settings: &ServiceSettings) -> Result<Loaded, Box<dyn std::error::E
 }
 
 
+#[derive(Debug, Clone, PartialEq)]
+struct Called {
+    file: PathBuf,
+    tenant: String,
+    now_secs: i64,
+    max_age: i64,
+}
+
+
 struct Seen {
-    calls: Mutex<Vec<(PathBuf, String, i64, i64)>>,
+    calls: Mutex<Vec<Called>>,
+}
+
+
+fn reader(file: PathBuf, tenant: String, now_secs: i64, max_age: i64, _stop: StopProbe) -> Result<Scan, SourceError> {
+    let mut calls = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file.with_extension("calls"))
+        .map_err(|_error| SourceError::Setup)?;
+    writeln!(calls, "{tenant} {now_secs} {max_age}").map_err(|_error| SourceError::Setup)?;
+    let outcome = fs::read_to_string(file.with_extension("outcome")).map_err(|_error| SourceError::Setup)?;
+    match outcome.as_str() {
+        "mixed" => Ok(mixed_scan()),
+        "limit" => Err(SourceError::SummaryScanLimit),
+        _ => Err(SourceError::Setup),
+    }
+}
+
+
+fn key_of(settings: &ServiceSettings) -> PathBuf {
+    match &settings.inventory_source {
+        Some(InventorySource::ClickHouse(file)) => file.clone(),
+        _ => settings.audit_file.with_file_name("unused-reader.yaml"),
+    }
+}
+
+
+fn calls_of(key: &Path, text: &str) -> Result<Vec<Called>, Box<dyn std::error::Error>> {
+    text.lines()
+        .map(|line| {
+            let mut fields = line.split(' ');
+            let tenant = fields.next().ok_or("no tenant")?.to_owned();
+            let now_secs = fields.next().ok_or("no clock")?.parse()?;
+            let max_age = fields.next().ok_or("no age")?.parse()?;
+            Ok(Called {
+                file: key.to_path_buf(),
+                tenant,
+                now_secs,
+                max_age,
+            })
+        })
+        .collect()
+}
+
+
+fn text_or_empty(path: &Path) -> Result<String, std::io::Error> {
+    fs::read_to_string(path).or_else(|error| {
+        if error.kind() == ErrorKind::NotFound {
+            Ok(String::new())
+        } else {
+            Err(error)
+        }
+    })
 }
 
 
@@ -113,24 +175,28 @@ async fn round_with(
     now: u64,
     stopped_first: bool,
 ) -> Result<RoundReport, Box<dyn std::error::Error>> {
-    let reader = |file: &Path, tenant: &str, now_secs: i64, max_age: i64| {
-        seen.calls
-            .lock()
-            .map_err(|_poisoned| SourceError::Setup)?
-            .push((file.to_path_buf(), tenant.to_owned(), now_secs, max_age));
-        outcome.clone()
+    let key = key_of(settings);
+    let name = match outcome {
+        Ok(_scan) => "mixed",
+        Err(SourceError::SummaryScanLimit) => "limit",
+        Err(_other) => "setup",
     };
+    fs::write(key.with_extension("outcome"), name)?;
+    fs::write(key.with_extension("calls"), "")?;
     let loaded = loaded_of(settings)?;
     let inputs = Inputs {
         settings,
         loaded: &loaded,
-        read_source: &reader,
+        read_source: reader,
         pulse: &|| (),
     };
     let (sender, stop) = channel(false);
     sender.send_replace(stopped_first);
     let exec = executor(store);
-    Ok(scan_round(&exec, &exec, &tenant_scope(TENANT)?, &inputs, now, &stop).await)
+    let report = scan_round(&exec, &exec, &tenant_scope(TENANT)?, &inputs, now, &stop).await;
+    let text = text_or_empty(&key.with_extension("calls"))?;
+    seen.calls.lock().map_err(|_poisoned| "poisoned")?.extend(calls_of(&key, &text)?);
+    Ok(report)
 }
 
 
@@ -160,12 +226,12 @@ async fn a_clickhouse_round_scans_its_devices_and_names_every_gap() -> TestResul
     let report = round_with(&store, &settings, Ok(mixed_scan()), &seen, NOW, false).await?;
     assert_eq!(
         seen.calls.lock().map_err(|_poisoned| "poisoned")?.clone(),
-        vec![(
-            PathBuf::from(READER_FILE),
-            TENANT.to_owned(),
-            (NOW / MICROS_PER_SECOND) as i64,
-            MIN_MAX_AGE_SECONDS
-        )]
+        vec![Called {
+            file: dir.path().join(READER_NAME),
+            tenant: TENANT.to_owned(),
+            now_secs: (NOW / MICROS_PER_SECOND) as i64,
+            max_age: MIN_MAX_AGE_SECONDS
+        }]
     );
     assert_eq!((report.scanned, report.findings, report.alerts), (TWO, 1, 1));
     assert_eq!(

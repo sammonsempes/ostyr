@@ -6,7 +6,7 @@ use crate::limits::{MAX_FIELD_BYTES, MAX_LOGGED_NAME_CHARS};
 use crate::model::Package;
 use crate::store::is_field;
 use crate::text::bounded_text;
-use crate::types::{ProfileFn, SendFn};
+use crate::types::{ProfileFn, SendFn, StopProbe};
 use core_clickhouse::reader_profile::pin_clause;
 use core_pg::scope::{tenant_of, tenant_scope};
 use serde::de::DeserializeOwned;
@@ -582,7 +582,22 @@ pub fn scan_device(send: &SendFn<'_>, tenant: &str, limits: &ReadLimits, summary
 }
 
 
-/// One round's read of the tenant's package inventory: the settings check, pass A, then pass B per device kept.
+pub fn flagged(stop: &StopProbe) -> bool {
+    *stop.borrow()
+}
+
+
+/// `Stopped` once the flag is set: checked before pass A and before each pass B device, so a stop costs at most the call in flight.
+pub fn ensure_running(stop: &StopProbe) -> Result<(), SourceError> {
+    if flagged(stop) {
+        Err(SourceError::Stopped)
+    } else {
+        Ok(())
+    }
+}
+
+
+/// One round's read of the tenant's package inventory: the settings check, pass A, then pass B per device kept; a set stop flag ends it with `Stopped`, never a partial scan.
 pub fn read_inventory(
     profile: &ProfileFn<'_>,
     send: &SendFn<'_>,
@@ -590,7 +605,9 @@ pub fn read_inventory(
     now_secs: i64,
     max_age_secs: i64,
     limits: &ReadLimits,
+    stop: &StopProbe,
 ) -> Result<Scan, SourceError> {
+    ensure_running(stop)?;
     let scope = tenant_scope(tenant).map_err(|_source| SourceError::Tenant)?;
     let (from_ms, to_ms) = window_ms(now_secs, max_age_secs)?;
     profile(&summary_pins(limits))?;
@@ -614,11 +631,14 @@ pub fn read_inventory(
     let anonymous = anonymous_rows.iter().map(|summary| summary.summaries).sum();
     let total = summaries.iter().map(|summary| summary.devices).max().unwrap_or(0);
     let valid_total = total.saturating_sub(anonymous_rows.len() as u64);
+    let wanted = named.len().min(limits.max_devices);
     let devices = named
         .iter()
         .take(limits.max_devices)
+        .take_while(|_| !flagged(stop))
         .map(|summary| scan_device(send, tenant, limits, summary))
         .collect::<Result<Vec<DeviceScan>, SourceError>>()?;
+    (devices.len() >= wanted).then_some(()).ok_or(SourceError::Stopped)?;
     let kept = devices.len() as u64;
     Ok(Scan {
         devices,
