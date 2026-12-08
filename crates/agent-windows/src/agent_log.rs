@@ -5,6 +5,7 @@ use crate::settings::{check_entries, EntryCheck};
 use crate::types::{LogCloneFn, LogLengthFn, SharedGauge};
 use agent_channel::spool::suffixed;
 use agent_channel::types::EntriesJudge;
+use core_audit::log::restrict_sharing;
 use std::fs::{rename, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -96,8 +97,12 @@ pub fn log_paths(state_dir: &Path) -> [PathBuf; LOG_FILE_COUNT] {
 }
 
 
+/// The held log open: no delete sharing on Windows, so the live log can be neither removed nor renamed.
 pub fn open_append(path: &Path) -> std::io::Result<File> {
-    OpenOptions::new().create(true).append(true).open(path)
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    restrict_sharing(&mut options);
+    options.open(path)
 }
 
 

@@ -1,6 +1,7 @@
 //! The one lock file of the state directory: the service holds it from its start to its exit, `isolation release` takes it too, so two writers never fork the audit chain.
 
 use crate::types::{LockFn, OpenLockFn};
+use core_audit::log::restrict_sharing;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -24,23 +25,6 @@ pub enum LockError {
 pub fn lock_path(state_dir: &Path) -> PathBuf {
     state_dir.join(LOCK_FILE_NAME)
 }
-
-
-pub const FILE_SHARE_READ: u32 = 1;
-
-
-pub const FILE_SHARE_WRITE: u32 = 2;
-
-
-/// Windows: share read and write but not delete, so the held lock file can be neither removed nor renamed.
-#[cfg(windows)]
-pub fn restrict_sharing(options: &mut OpenOptions) {
-    std::os::windows::fs::OpenOptionsExt::share_mode(options, FILE_SHARE_READ | FILE_SHARE_WRITE);
-}
-
-
-#[cfg(not(windows))]
-pub fn restrict_sharing(_options: &mut OpenOptions) {}
 
 
 /// The production open: read and write, created when absent, never truncated, no delete sharing on Windows.
