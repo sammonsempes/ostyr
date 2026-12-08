@@ -488,7 +488,9 @@ fn slow_fake(handle: &OwnedFd, path: &Path, arguments: &[String], deadline: Dura
     let hold = format!("{}.hold", path.display());
     if fs::remove_file(&hold).is_ok() {
         let registered = Path::new(&format!("{}.registered", path.display())).exists();
-        fs::write(format!("{}.entered", path.display()), if registered { "registered" } else { "late" })?;
+        let staging = format!("{}.entered.tmp", path.display());
+        fs::write(&staging, if registered { "registered" } else { "late" })?;
+        fs::rename(&staging, format!("{}.entered", path.display()))?;
         wait_until("the release file", &|| Path::new(&format!("{}.release", path.display())).exists())?;
     }
     fake(handle, path, arguments, deadline)
