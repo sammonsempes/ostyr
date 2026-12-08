@@ -69,12 +69,14 @@ services:
     networks:
       default: {}
       zitadel_net: {}
+      waf_api:
+        ipv4_address: 172.29.71.11
     volumes:
       - ./config:/etc/ostyr:ro
       - ./secrets/zitadel-settings:/etc/ostyr-zitadel:ro
       - state:/var/lib/ostyr
     ports:
-      - "0.0.0.0:8443:8443"
+      - "127.0.0.1:18443:8443"
   web:
     image: ostyr-platform:local
     pull_policy: never
@@ -86,14 +88,65 @@ services:
     depends_on:
       - platform
     secrets: [pg_ca, api_tls_key, api_tls_cert]
+    sysctls:
+      - net.ipv4.ip_forward=0
     volumes:
       - ./config:/etc/ostyr:ro
       - webstate:/var/lib/ostyr
     networks:
       default:
         ipv4_address: 172.29.63.10
+      waf_web:
+        ipv4_address: 172.29.72.11
     ports:
+      - "127.0.0.1:19443:9443"
+  waf:
+    image: ostyr-waf:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 61183:61183
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["/usr/bin/caddy", "run", "--config", "/etc/ostyr-waf/bootstrap.json"]
+    environment:
+      XDG_DATA_HOME: /run/ostyr-waf-xdg/data
+      XDG_CONFIG_HOME: /run/ostyr-waf-xdg/config
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      waf_edge: {}
+      waf_api:
+        ipv4_address: 172.29.71.10
+      waf_web:
+        ipv4_address: 172.29.72.10
+    volumes:
+      - wafadmin:/var/lib/ostyr-waf-admin
+    tmpfs:
+      - /run/ostyr-waf-xdg:uid=61183,mode=0700
+    ports:
+      - "0.0.0.0:8443:8443"
       - "0.0.0.0:9443:9443"
+  wafapply:
+    image: ostyr-waf:local
+    pull_policy: never
+    restart: unless-stopped
+    stop_grace_period: 150s
+    read_only: true
+    user: 61183:61183
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["/usr/local/bin/ostyr-waf", "/etc/ostyr-waf/routes/settings.yaml"]
+    depends_on:
+      - waf
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      waf_ctl: {}
+    volumes:
+      - ./secrets/waf:/etc/ostyr-waf/routes:ro
+      - wafadmin:/var/lib/ostyr-waf-admin
+      - wafstate:/var/lib/ostyr-waf
   playbooks:
     image: ostyr-platform:local
     pull_policy: never
@@ -569,6 +622,25 @@ networks:
     ipam:
       config:
         - subnet: 172.29.69.0/24
+  waf_edge:
+    ipam:
+      config:
+        - subnet: 172.29.70.0/24
+  waf_api:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.71.0/24
+  waf_web:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.72.0/24
+  waf_ctl:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.74.0/24
 volumes:
   pgdata: {}
   state: {}
@@ -588,6 +660,8 @@ volumes:
   huntstate: {}
   oncallstate: {}
   passkeystate: {}
+  wafadmin: {}
+  wafstate: {}
 secrets:
   pg_password:
     file: ./secrets/pg_password

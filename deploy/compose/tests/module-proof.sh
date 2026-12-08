@@ -8,7 +8,7 @@ set -uo pipefail
 umask 077
 
 readonly CA="${1:?usage: module-proof.sh <ca-file>}"
-readonly BASE=https://localhost:8443
+readonly BASE=https://localhost:18443
 readonly SAMPLE_START=1700000000
 readonly RATE_BUDGET=24
 readonly RATE_PAUSE_SECONDS=61

@@ -7,7 +7,7 @@ umask 077
 
 readonly CA_FILE="${1:?usage: login-proof.sh <ca-file> <user>}"
 readonly USER_NAME="${2:?usage: login-proof.sh <ca-file> <user>}"
-readonly BASE=https://localhost:8443
+readonly BASE=https://localhost:18443
 scratch="$(mktemp -d)"
 trap 'rm -rf "$scratch"' EXIT
 # shellcheck source=lab-login.sh

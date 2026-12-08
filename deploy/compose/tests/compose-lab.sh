@@ -12,6 +12,7 @@ readonly TESTS_DIR COMPOSE_DIR REPO_DIR
 readonly IMAGE_DIR="$REPO_DIR/target/deploy-compose/image"
 readonly READY_ATTEMPTS=90
 readonly API_PORT=8443
+readonly BREAK_GLASS_API_PORT=18443
 readonly RELAY_PORT=7443
 readonly NATS_PORT=4222
 readonly NATS_BOX_IMAGE="natsio/nats-box:0.19.7@sha256:ffce8bd103383f179f8c7f11cf645726acf5d17280706c530c3b342dbe16334c"
@@ -30,7 +31,7 @@ readonly RATE_PAUSE_SECONDS=61
 
 task_id="${1:?usage: compose-lab.sh <task-id>}"
 lab_state="$REPO_DIR/lab/state/$task_id"
-read -r _ vm_user vm_address <"$lab_state/vms.txt"
+read -r _ vm_user vm_address < <(grep -m 1 -- "^${COMPOSE_LAB_VM:-}" "$lab_state/vms.txt")
 failures=0
 
 ssh_options=(-i "$lab_state/id_ed25519" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
@@ -66,8 +67,12 @@ compose() {
     remote "cd compose && sudo docker compose --profile passkey $*"
 }
 
+wait_ready_through_waf() {
+    remote "for attempt in \$(seq 1 $READY_ATTEMPTS); do sudo curl --silent --fail --noproxy '*' --cacert compose/secrets/ca.crt --resolve $PUBLIC_HOST:$API_PORT:127.0.0.1 https://$PUBLIC_HOST:$API_PORT/health && exit 0; sleep 2; done; exit 1"
+}
+
 wait_ready() {
-    remote "for attempt in \$(seq 1 $READY_ATTEMPTS); do sudo curl --silent --fail --cacert compose/secrets/ca.crt https://localhost:$API_PORT/health && exit 0; sleep 2; done; exit 1"
+    remote "for attempt in \$(seq 1 $READY_ATTEMPTS); do sudo curl --silent --fail --cacert compose/secrets/ca.crt https://localhost:$BREAK_GLASS_API_PORT/health && exit 0; sleep 2; done; exit 1"
 }
 
 copy_into_vm() {
@@ -84,6 +89,7 @@ remote "command -v docker >/dev/null && command -v openssl >/dev/null && docker 
 remote "sudo systemctl daemon-reload && sudo systemctl restart docker" >/dev/null
 remote "cd image && sudo docker build -t ostyr-platform:local ."
 remote "cd image && sudo docker build --build-arg http_proxy=\$http_proxy --build-arg https_proxy=\$https_proxy -t ostyr-zitadel-init:local zitadel-init"
+remote "cd image && sudo docker build --build-arg http_proxy=\$http_proxy --build-arg https_proxy=\$https_proxy -t ostyr-waf:local waf"
 
 expect "init.sh refuses a name starting with a dash before writing" absent remote "cd compose && sudo ./init.sh -x"
 expect "init.sh refuses a name with a space before writing" absent remote "cd compose && sudo ./init.sh 'a b'"
@@ -160,7 +166,8 @@ remote "cd compose && sudo cp /tmp/build.sh.keep build.sh"
 printf '%s\n' "$install_output" | sed 's|^admin_enrolment_link: .*|admin_enrolment_link: <not shown>|'
 expect "install.sh brought the stack up, created the administrator and printed one enrolment link on 9445 (the image build step was a stub: the lab built the images)" \
     test "$(grep -c -x -e 'install: done' <<<"$install_output")/$(grep -c -E "^admin_enrolment_link: https://$PUBLIC_HOST:9445/enrol#default\.[A-Za-z0-9_-]{43}\$" <<<"$install_output")" = "1/1"
-expect "the API answers /health over TLS" wait_ready
+expect "the API answers /health over TLS on the loopback break-glass port" wait_ready
+expect "the API answers /health over TLS through the WAF under the public name" wait_ready_through_waf
 compose "ps"
 
 remote "cd compose && sudo install -d -m 0700 -o 65532 -g 65532 secrets/admin-work"
@@ -204,7 +211,7 @@ expect "the platform root filesystem is read-only" test "$(remote "sudo docker i
 expect "the platform drops every capability" test "$(remote "sudo docker inspect --format '{{.HostConfig.CapDrop}}' $platform_container")" = "[ALL]"
 expect "the platform has no-new-privileges" test "$(remote "sudo docker inspect --format '{{.HostConfig.SecurityOpt}}' $platform_container")" = "[no-new-privileges:true]"
 expect "no secret value is in the platform environment" absent remote "sudo docker inspect --format '{{.Config.Env}}' $platform_container | grep -i -e password -e BEGIN"
-expect "only the API, web, relay and passkey enrolment ports are published on the host" test "$(remote "sudo ss -ltnp | grep docker-proxy | awk '{print \$4}' | sed 's/.*://' | sort -un | xargs")" = "7443 8443 9443 9445"
+expect "only the WAF 8443 and 9443, the relay, passkey enrolment and the loopback break-glass 18443 and 19443 are published on the host" test "$(remote "sudo ss -ltnp | grep docker-proxy | awk '{print \$4}' | sed 's/.*://' | sort -un | xargs")" = "7443 8443 9443 9445 18443 19443"
 project_listing="$(remote "find compose -mindepth 1 -maxdepth 1 ! -name secrets -printf '%f\\n' | sort | xargs")"
 host_listing="$(find "$COMPOSE_DIR" -mindepth 1 -maxdepth 1 ! -name secrets -printf '%f\n' | sort | xargs)"
 expect "the lab project directory holds only the committed files plus the generated secrets" test "$project_listing" = "$host_listing"
@@ -235,7 +242,7 @@ expect "a passkey assertion signed by a key that is not the user's is refused th
 expect "the passkey sign-in through the web service succeeds (200) and a password form is a 404" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^login_status //p')/$(printf '%s\n' "$web_proofs" | sed -n 's/^password_post_status //p')" = "200/404"
 expect "the alert list renders through the web service (200)" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^alerts_status //p')" = 200
 expect "plain HTTP on the web port is not served" test "$(printf '%s\n' "$web_proofs" | sed -n 's/^plain_http_status //p')" != 200
-forged_body="$(remote "sudo curl --silent --cacert compose/secrets/ca.crt -H 'Forwarded: for=1.2.3.4' https://localhost:$API_PORT/health")"
+forged_body="$(remote "sudo curl --silent --cacert compose/secrets/ca.crt -H 'Forwarded: for=1.2.3.4' https://localhost:$BREAK_GLASS_API_PORT/health")"
 printf 'info health with a forged Forwarded header from the host: %s\n' "$forged_body"
 web_container="$(remote "cd compose && sudo docker compose --profile passkey ps -q web")"
 expect "the web image runs as user 65532" test "$(remote "sudo docker inspect --format '{{.Config.User}}' $web_container")" = 65532:65532
