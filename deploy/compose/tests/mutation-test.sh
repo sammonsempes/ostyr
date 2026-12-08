@@ -210,7 +210,7 @@ declare -A STATIC_REFUSAL=(
     [grc_writable]="$HARDENED" [grc_cap_add]="$CAPS" [grc_bind_secrets]="$BINDS" [grc_state_shared]="$BINDS"
     [attackpaths_key_secret]="$ATTACK_HARD" [attackpaths_secret_other]="$ATTACK_HARD" [attackpaths_root]="$ATTACK_HARD" [attackpaths_publish]="$ATTACK_HARD" [attackpaths_user_dropped]="$UIDS"
     [attackpaths_writable]="$HARDENED" [attackpaths_cap_add]="$CAPS" [attackpaths_bind_secrets]="$BINDS" [attackpaths_state_shared]="$BINDS"
-    [grc_uid_shared]="$UIDS" [attackpaths_uid_shared]="$UIDS" [attackpaths_uid_outside_floor]="$UIDS" [attackpaths_gid_differs]="$UIDS" [new_service_reuses_65532]="$UIDS"
+    [grc_uid_shared]="$UIDS" [attackpaths_uid_shared]="$UIDS" [attackpaths_uid_outside_floor]="$UIDS" [new_block_unlisted_name_top]="$UIDS" [new_block_unlisted_name_floor]="$UIDS" [new_block_below_floor]="$UIDS" [crowdsec_uid_on_other_service]="$UIDS" [attackpaths_gid_differs]="$UIDS" [new_service_reuses_65532]="$UIDS"
     [grc_stop_grace_dropped]="$GRC_GRACE" [grc_stop_grace_shortened]="$GRC_GRACE" [attackpaths_stop_grace_dropped]="$ATTACK_GRACE" [grc_postgres_wait_dropped]="$GRC_HARD"
     [hunt_key_secret]="$HUNT_HARD" [hunt_secret_reader]="$HUNT_HARD" [hunt_secret_other]="$HUNT_HARD" [hunt_root]="$HUNT_HARD" [hunt_publish]="$HUNT_HARD"
     [hunt_user_dropped]="$UIDS" [hunt_writable]="$HARDENED" [hunt_cap_add]="$CAPS" [hunt_bind_secrets]="$BINDS" [hunt_state_shared]="$BINDS" [hunt_uid_shared]="$UIDS"

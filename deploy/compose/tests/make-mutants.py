@@ -337,6 +337,10 @@ MUTANTS = {
     "waf_writable_rootfs": lambda text: replace_in_whole_service(text, "\n  waf:\n", "    read_only: true\n", "    read_only: false\n"),
     "waf_uid_on_other_service": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 61183:61183\n"),
     "waf_uid_below_waf_floor": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 60705:60705\n"),
+    "new_block_unlisted_name_top": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 61181:61181\n"),
+    "new_block_unlisted_name_floor": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 61150:61150\n"),
+    "new_block_below_floor": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 61149:61149\n"),
+    "crowdsec_uid_on_other_service": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 61182:61182\n"),
     "waf_uid_in_range_not_top": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 61000:61000\n"),
     "oncall_stop_grace_dropped": lambda text: replace_once(text, "    stop_grace_period: 40s\n", ""),
     "oncall_postgres_wait_dropped": lambda text: replace_in_whole_service(
