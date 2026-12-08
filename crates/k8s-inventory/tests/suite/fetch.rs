@@ -1113,7 +1113,7 @@ fn a_settings_file_is_strict_and_a_run_from_it_prints_the_inventory() -> TestRes
     let in_url = write_file(
         dir,
         "url-path.yaml",
-        &text.replacen("api_url: https://localhost", "api_url: https://localhost/v1#", 1),
+        &text.replacen("api_url: https://127.0.0.1", "api_url: https://127.0.0.1/v1#", 1),
     )?;
     assert!(matches!(load_settings(in_url.as_ref()), Err(FetchError::ApiUrl)));
     Ok(())
