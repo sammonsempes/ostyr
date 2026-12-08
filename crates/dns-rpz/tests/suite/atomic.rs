@@ -1,12 +1,8 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use dns_rpz::atomic::write_atomic;
 use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
-use types::TestResult;
 
 
 #[test]

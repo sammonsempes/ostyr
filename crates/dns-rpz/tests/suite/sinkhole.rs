@@ -1,18 +1,10 @@
-#[path = "common/logging.rs"]
-mod logging;
-#[path = "common/sample.rs"]
-mod sample;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::logging::init_logging;
+use crate::sample::sample_policy;
+use crate::types::TestResult;
 use dns_rpz::error::PolicyError;
 use dns_rpz::limits::{MAX_HOST_HEADER_BYTES, MAX_NAME_BYTES, MAX_PAGE_BYTES, MAX_PAGE_TEXT_CHARS, PAGE_FIXED_BYTES};
 use dns_rpz::policy::{validate_policy, SinkholePage};
 use dns_rpz::sinkhole::render_page;
-use logging::init_logging;
-use sample::sample_policy;
-use types::TestResult;
 
 
 const UNKNOWN: &str = "unknown domain";

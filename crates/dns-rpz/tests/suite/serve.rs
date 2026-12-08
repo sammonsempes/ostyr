@@ -1,23 +1,14 @@
-#[path = "common/engine.rs"]
-mod engine;
-#[path = "common/logging.rs"]
-mod logging;
-#[path = "common/sample.rs"]
-mod sample;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::engine::{audit, context, policy_text, replace_file};
+use crate::logging::init_logging;
+use crate::sample::sample_policy;
+use crate::types::TestResult;
 use core_config::reload::{current_config, reload, ReloadEngine, ReloadOutcome};
 use dns_rpz::limits::{REPORT_INTERVAL_SECONDS, UNKNOWN_DOMAIN_EN};
 use dns_rpz::model::{ConnectionClass, ServeState};
 use dns_rpz::policy::{load_fixed_listen, open_serving_policy, open_with_listen, validate_policy, Policy, SinkholeServer};
 use dns_rpz::serve::{accept_connection, accept_one, admit, connection_class, count_class, host_of, report_due, serve, source_key};
-use engine::{audit, context, policy_text, replace_file};
 use hyper::header::{HeaderValue, HOST};
 use hyper::{HeaderMap, Method};
-use logging::init_logging;
-use sample::sample_policy;
 use std::future::pending;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -31,7 +22,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot::{channel, Sender};
 use tokio::task::JoinHandle;
 use tokio::time::{advance, timeout};
-use types::TestResult;
 
 
 const LISTEN: &str = "127.0.0.1:9";
@@ -366,7 +356,7 @@ fn the_first_load_must_match_the_baseline_and_be_valid() -> TestResult {
     let path = write_policy(directory.path(), SERVER_BLOCK)?;
     assert!(load_fixed_listen(&path, Some(SocketAddr::from((Ipv4Addr::LOCALHOST, NOMINAL_PORT)))).is_ok());
     assert!(load_fixed_listen(&path, None).is_err());
-    assert!(engine::engine_for(&path).is_ok());
+    assert!(crate::engine::engine_for(&path).is_ok());
     assert!(open_with_listen(path.clone(), None, audit(), context()).is_err());
     let invalid = write_policy(directory.path(), &SERVER_BLOCK.replace("max_connections: 100", "max_connections: 0"))?;
     assert!(open_serving_policy(invalid, audit(), context()).is_err());

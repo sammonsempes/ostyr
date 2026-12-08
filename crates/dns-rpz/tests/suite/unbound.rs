@@ -1,15 +1,8 @@
-#[path = "common/fixtures.rs"]
-mod fixtures;
-#[path = "common/logging.rs"]
-mod logging;
-#[path = "common/runner.rs"]
-mod runner;
-#[path = "common/sample.rs"]
-mod sample;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::fixtures::fixture;
+use crate::logging::init_logging;
+use crate::runner::{failing_runner, succeeding_runner};
+use crate::sample::sample_policy;
+use crate::types::TestResult;
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
 use core_config::reload::ReloadContext;
@@ -23,18 +16,13 @@ use dns_rpz::unbound::{
 };
 #[cfg(unix)]
 use dns_rpz::unbound::{group_kill_result, run_capture_with};
-use fixtures::fixture;
-use logging::init_logging;
-use runner::{failing_runner, succeeding_runner};
 #[cfg(unix)]
 use rustix::io::Errno;
-use sample::sample_policy;
 use std::fs;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const SHORT_DEADLINE: Duration = Duration::from_millis(50);

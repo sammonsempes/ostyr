@@ -1,25 +1,15 @@
-#[path = "common/engine.rs"]
-mod engine;
-#[path = "common/fixtures.rs"]
-mod fixtures;
-#[path = "common/sample.rs"]
-mod sample;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::engine::{engine_for, policy_text, replace_file};
+use crate::fixtures::fixture;
+use crate::sample::sample_policy;
+use crate::types::TestResult;
 use core_config::load::load_file;
 use core_config::reload::{current_config, reload, ReloadOutcome};
 use dns_rpz::error::PolicyError;
 use dns_rpz::limits::{DEFAULT_MAX_RECORDS, DEFAULT_MIN_CONFIDENCE, DEFAULT_TTL_SECONDS, MAX_RECORDS_LIMIT};
 use dns_rpz::policy::{policy_state, validate_policy, Action, OpenError, Policy, Rule};
-use engine::{engine_for, policy_text, replace_file};
-use fixtures::fixture;
 use intel_feeds::limits::MAX_CONFIDENCE;
 use intel_feeds::model::Tlp;
-use sample::sample_policy;
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const FIXTURE_MIN_CONFIDENCE: u8 = 60;
