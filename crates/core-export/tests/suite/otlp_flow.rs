@@ -1,11 +1,5 @@
-#[path = "common/http_sink.rs"]
-mod http_sink;
-#[path = "common/private.rs"]
-mod private;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::private::write_private;
+use crate::types::TestResult;
 use core_audit::log::{append, genesis_log, open_file_log};
 use core_config::reload::{current_config, reload, ReloadContext, ReloadEngine, ReloadOutcome};
 use core_config::types::SharedAuditFn;
@@ -17,13 +11,11 @@ use core_export::pipeline::export_otlp;
 use core_export::reload::{export_state, open_export_engine, validate_otlp, validate_webhook};
 use core_export::types::BoxError;
 use core_export::webhook::RetryPolicy;
-use private::write_private;
 use std::fs;
 use std::io;
 use std::path::Path;
 use tempfile::tempdir;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const FIXED_UNIX: i64 = 1_700_000_000;
@@ -161,8 +153,8 @@ fn a_down_collector_buffers_and_the_buffer_drains_once_it_is_back() -> TestResul
 #[test]
 fn settings_swap_live_and_an_invalid_candidate_keeps_the_old_ones() -> TestResult {
     let dir = tempdir()?;
-    let first = http_sink::spawn_http_sink(None, vec![STATUS_OK])?;
-    let second = http_sink::spawn_http_sink(None, vec![STATUS_OK])?;
+    let first = crate::http_sink::spawn_http_sink(None, vec![STATUS_OK])?;
+    let second = crate::http_sink::spawn_http_sink(None, vec![STATUS_OK])?;
     let buffer = dir.path().join("buf");
     let path = dir.path().join("export.yaml");
     fs::write(&path, otlp_yaml(&format!("http://127.0.0.1:{}/v1/logs", first.port), &buffer, ""))?;

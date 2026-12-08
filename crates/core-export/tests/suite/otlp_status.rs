@@ -1,9 +1,4 @@
-#[path = "common/http_sink.rs"]
-mod http_sink;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_export::buffer::list_batches;
 use core_export::cli::{run_otlp, sample_events};
 use core_export::config::{parse_export, OtlpConfig};
@@ -15,7 +10,6 @@ use core_export::webhook::{deliver, RetryPolicy};
 use std::path::Path;
 use tempfile::tempdir;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const FIXED_UNIX: i64 = 1_700_000_000;
@@ -70,7 +64,7 @@ fn config(port: u16, buffer: &Path) -> Result<OtlpConfig, Box<dyn std::error::Er
 fn run_against(status: u16, requests: usize) -> Result<(ExportReport, usize, usize), Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     let buffer = dir.path().join("buf");
-    let sink = http_sink::spawn_http_sink(None, vec![status; requests])?;
+    let sink = crate::http_sink::spawn_http_sink(None, vec![status; requests])?;
     let report = run_otlp(
         &config(sink.port, &buffer)?,
         &sample_events(1, 0, now()?),
@@ -140,7 +134,7 @@ fn a_3xx_is_retried_then_buffered() -> TestResult {
 fn a_buffered_batch_rejected_on_drain_is_deleted_and_counted() -> TestResult {
     let dir = tempdir()?;
     let buffer = dir.path().join("buf");
-    let sink = http_sink::spawn_http_sink(None, vec![STATUS_BAD_REQUEST])?;
+    let sink = crate::http_sink::spawn_http_sink(None, vec![STATUS_BAD_REQUEST])?;
     let settings = config(sink.port, &buffer)?;
     let mut down = |_body: &str| -> Result<(), BoxError> { Err("down".into()) };
     export_otlp(

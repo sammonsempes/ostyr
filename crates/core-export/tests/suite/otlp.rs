@@ -1,20 +1,14 @@
-#[path = "common/private.rs"]
-mod private;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::private::write_private;
+use crate::types::TestResult;
 use core_export::config::OtlpConfig;
 use core_export::ecs::{blank_event, to_json, EcsEvent};
 use core_export::error::ExportError;
 use core_export::otlp::{
     check_endpoint, describe_response_error, log_record, otlp_batches, prepare_otlp, read_token, rejected_records, MAX_TOKEN_BYTES,
 };
-use private::write_private;
 use serde_json::{json, Value};
 use tempfile::tempdir;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const FIXED_UNIX: i64 = 1_700_000_000;

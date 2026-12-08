@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_export::ecs::{blank_event, to_json};
 use core_export::error::ExportError;
 use core_export::syslog::{
@@ -11,7 +8,6 @@ use core_export::syslog::{
 use std::net::UdpSocket;
 use std::time::Duration;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const FIXED_UNIX: i64 = 1_700_000_000;

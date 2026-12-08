@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_export::error::{peer_failure, transport_kind, without_peer_text, ExportError, TransportKind};
 use core_export::http::{build_agent, post_json};
 use core_export::syslog::write_frames;
@@ -18,7 +15,6 @@ use std::io::{ErrorKind, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread::spawn;
-use types::TestResult;
 
 
 const MARKER: &str = "peer-san-marker";

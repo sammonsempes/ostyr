@@ -1,18 +1,8 @@
-#[path = "common/pki.rs"]
-mod pki;
-#[path = "common/slow_tls_sink.rs"]
-mod slow_tls_sink;
-#[path = "common/tls_sink.rs"]
-mod tls_sink;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_export::error::ExportError;
 use core_export::syslog::write_frames;
 use core_export::tls::{client_config, close, close_within, open_stream, root_store};
 use std::time::Duration;
-use types::TestResult;
 
 
 const EVENT_COUNT: u32 = 10000;
@@ -33,7 +23,7 @@ fn without_a_ca_bundle_the_public_roots_are_trusted() -> TestResult {
 
 #[test]
 fn a_ca_bundle_replaces_the_public_roots() -> TestResult {
-    let authority = pki::test_pki()?;
+    let authority = crate::pki::test_pki()?;
     assert_eq!(root_store(Some(authority.ca_pem.as_bytes()))?.len(), 1);
     Ok(())
 }
@@ -66,8 +56,8 @@ fn a_closed_port_is_an_io_error() -> TestResult {
 
 #[test]
 fn frames_reach_a_tls_receiver_that_trusts_the_ca() -> TestResult {
-    let authority = pki::test_pki()?;
-    let tls_sink::TlsSink { address, received } = tls_sink::spawn_tls_sink(authority.server_config.clone())?;
+    let authority = crate::pki::test_pki()?;
+    let crate::tls_sink::TlsSink { address, received } = crate::tls_sink::spawn_tls_sink(authority.server_config.clone())?;
     let mut stream = open_stream(&address, client_config(Some(authority.ca_pem.as_bytes()))?)?;
     write_frames(&mut stream, &["ab".to_string(), "c".to_string()])?;
     close(&mut stream)?;
@@ -79,8 +69,8 @@ fn frames_reach_a_tls_receiver_that_trusts_the_ca() -> TestResult {
 
 #[test]
 fn a_receiver_with_an_unknown_certificate_is_refused() -> TestResult {
-    let authority = pki::test_pki()?;
-    let tls_sink::TlsSink { address, received } = tls_sink::spawn_tls_sink(authority.server_config.clone())?;
+    let authority = crate::pki::test_pki()?;
+    let crate::tls_sink::TlsSink { address, received } = crate::tls_sink::spawn_tls_sink(authority.server_config.clone())?;
     let mut stream = open_stream(&address, client_config(None)?)?;
     assert!(matches!(write_frames(&mut stream, &["x".to_string()]), Err(ExportError::Io { .. })));
     assert!(received.join().map_err(|_panic| "sink thread panicked")?.is_err());
@@ -90,8 +80,8 @@ fn a_receiver_with_an_unknown_certificate_is_refused() -> TestResult {
 
 #[test]
 fn closing_a_silent_peer_gives_up_after_the_timeout() -> TestResult {
-    let authority = pki::test_pki()?;
-    let tls_sink::TlsSink { address, received } = tls_sink::spawn_tls_sink(authority.server_config.clone())?;
+    let authority = crate::pki::test_pki()?;
+    let crate::tls_sink::TlsSink { address, received } = crate::tls_sink::spawn_tls_sink(authority.server_config.clone())?;
     let mut stream = open_stream(&address, client_config(Some(authority.ca_pem.as_bytes()))?)?;
     write_frames(&mut stream, &["a".to_string()])?;
     close_within(&mut stream, Duration::from_millis(CLOSE_TEST_TIMEOUT_MS))?;
@@ -102,8 +92,8 @@ fn closing_a_silent_peer_gives_up_after_the_timeout() -> TestResult {
 
 #[test]
 fn an_invalid_timeout_is_logged_not_returned() -> TestResult {
-    let authority = pki::test_pki()?;
-    let tls_sink::TlsSink { address, received } = tls_sink::spawn_tls_sink(authority.server_config.clone())?;
+    let authority = crate::pki::test_pki()?;
+    let crate::tls_sink::TlsSink { address, received } = crate::tls_sink::spawn_tls_sink(authority.server_config.clone())?;
     let mut stream = open_stream(&address, client_config(Some(authority.ca_pem.as_bytes()))?)?;
     write_frames(&mut stream, &["a".to_string()])?;
     close_within(&mut stream, Duration::ZERO)?;
@@ -114,8 +104,8 @@ fn an_invalid_timeout_is_logged_not_returned() -> TestResult {
 
 #[test]
 fn ten_thousand_frames_survive_a_slow_tls_13_receiver_with_tickets() -> TestResult {
-    let authority = pki::test_pki()?;
-    let tls_sink::TlsSink { address, received } = slow_tls_sink::spawn_slow_tls_sink(authority.server_config.clone())?;
+    let authority = crate::pki::test_pki()?;
+    let crate::tls_sink::TlsSink { address, received } = crate::slow_tls_sink::spawn_slow_tls_sink(authority.server_config.clone())?;
     let messages = (0..EVENT_COUNT).map(|sequence| format!("seq={sequence}")).collect::<Vec<_>>();
     let mut stream = open_stream(&address, client_config(Some(authority.ca_pem.as_bytes()))?)?;
     write_frames(&mut stream, &messages)?;
