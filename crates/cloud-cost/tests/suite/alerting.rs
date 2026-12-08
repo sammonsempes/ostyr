@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use alerts::model::Severity;
@@ -18,7 +15,6 @@ use rust_decimal::Decimal;
 use std::error::Error;
 use std::sync::Mutex;
 use time::{Date, Month};
-use types::TestResult;
 
 
 const TENANT: &str = "acme";

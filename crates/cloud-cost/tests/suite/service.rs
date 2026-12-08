@@ -1,14 +1,6 @@
-#![cfg(unix)]
-
-
-#[path = "common/logging.rs"]
-mod logging;
-#[path = "common/rig.rs"]
-mod rig_support;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::logging::captured;
+use crate::rig_support::{at, clickhouse_text, put, rig, service_text, settings_of, source_text, sources_text, Rig, BUDGET, SOURCE_ID, TENANT};
+use crate::types::TestResult;
 use cloud_cost::serve::boxed_reload_audit;
 use cloud_cost::service::{
     digest_of, live_state, load_service, open_live, read_live, setting_error, start_only_changed, validate_service, ServiceSettings,
@@ -16,12 +8,9 @@ use cloud_cost::service::{
 };
 use core_audit::log::open_file_log;
 use core_config::reload::{current_config, reload, ReloadOutcome};
-use logging::captured;
-use rig_support::{at, clickhouse_text, put, rig, service_text, settings_of, source_text, sources_text, Rig, BUDGET, SOURCE_ID, TENANT};
 use std::error::Error;
 use std::fs;
 use std::sync::Arc;
-use types::TestResult;
 
 
 pub const OTHER_BUDGET: &str =
@@ -52,7 +41,7 @@ fn refusal_text(result: Result<impl std::fmt::Debug, core_config::error::ConfigE
 
 #[test]
 fn a_service_file_parses_and_its_bounds_are_checked() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let rig = fresh()?;
     let loaded = load_service(&at(&rig, "service.yaml"))?;
     assert_eq!(loaded, settings_of(&rig, MIN_INTERVAL_SECONDS));
@@ -142,7 +131,7 @@ fn a_service_file_parses_and_its_bounds_are_checked() -> TestResult {
 
 #[test]
 fn only_the_interval_is_live() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let rig = fresh()?;
     let baseline = settings_of(&rig, MIN_INTERVAL_SECONDS);
     assert!(!start_only_changed(
@@ -185,7 +174,7 @@ fn only_the_interval_is_live() -> TestResult {
 
 #[test]
 fn a_snapshot_holds_the_three_files_and_sets_foreign_sources_aside() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let rig = fresh()?;
     let settings = settings_of(&rig, MIN_INTERVAL_SECONDS);
     let live = read_live(&settings)?;
@@ -205,7 +194,7 @@ fn a_snapshot_holds_the_three_files_and_sets_foreign_sources_aside() -> TestResu
 
 #[test]
 fn every_invalid_file_refuses_the_snapshot_by_its_own_name() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let rig = fresh()?;
     let settings = settings_of(&rig, MIN_INTERVAL_SECONDS);
     put(&rig, "sources.yaml", "secrets_dir: relative\nsources: []\n")?;
@@ -234,7 +223,7 @@ fn every_invalid_file_refuses_the_snapshot_by_its_own_name() -> TestResult {
 
 #[test]
 fn the_state_changes_with_every_live_content_and_names_no_path() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let rig = fresh()?;
     let settings = settings_of(&rig, MIN_INTERVAL_SECONDS);
     let base = live_state(&read_live(&settings)?);
@@ -269,7 +258,7 @@ fn the_state_changes_with_every_live_content_and_names_no_path() -> TestResult {
 
 #[test]
 fn the_engine_applies_live_edits_and_refuses_start_only_ones_with_an_audit() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let rig = fresh()?;
     let settings = settings_of(&rig, MIN_INTERVAL_SECONDS);
     let service = at(&rig, "service.yaml");
@@ -340,7 +329,7 @@ fn the_engine_applies_live_edits_and_refuses_start_only_ones_with_an_audit() -> 
 
 #[test]
 fn a_first_load_that_differs_from_the_start_read_is_refused() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let rig = fresh()?;
     let settings = settings_of(&rig, MIN_INTERVAL_SECONDS);
     let log = Arc::new(open_file_log(&settings.audit_file)?);

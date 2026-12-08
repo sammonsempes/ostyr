@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cloud_cost::error::CostError;
 use cloud_cost::model::{CostTable, Limits, OtherBucket};
 use cloud_cost::settings::CostLoadConfig;
@@ -16,7 +13,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::PathBuf;
 use time::{Date, Month};
-use types::TestResult;
 
 
 const HEADER: &str = "BilledCost,BillingCurrency,BillingAccountId,ChargePeriodStart,ServiceName,Tags";

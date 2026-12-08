@@ -1,8 +1,4 @@
-#[path = "common/accept.rs"]
-mod accept;
-
-
-use accept::accept_bounded;
+use crate::accept::accept_bounded;
 use cloud_cost::fetch_error::{HttpClass, HttpFailure};
 use cloud_cost::fetch_model::HttpRequest;
 use cloud_cost::transport::{agent_for_request, ca_failure, classify, read_class, send};

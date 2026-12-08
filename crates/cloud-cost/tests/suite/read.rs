@@ -1,11 +1,5 @@
-#[path = "common/accept.rs"]
-mod accept;
-#[path = "common/reply.rs"]
-mod reply;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::reply::{cut, failing, ok, serve_replies, Canned};
+use crate::types::TestResult;
 use cloud_cost::load::{plain, request_url_len, Statement, MAX_URL_BYTES};
 use cloud_cost::read::{
     check_account, check_profile, check_span, collect_rows, dimension_name, escape_param, parse_day_text, parse_dimension, parse_generation,
@@ -13,7 +7,6 @@ use cloud_cost::read::{
     DailyQuery, Dimension, ReadCaps, ReadError, Session, MAX_READ_DAYS, MAX_STATE_BYTES, STATE_MAX_ROWS,
 };
 use cloud_cost::settings::CostLoadConfig;
-use reply::{cut, failing, ok, serve_replies, Canned};
 use rust_decimal::Decimal;
 use siem_ingest::clickhouse::new_agent;
 use siem_ingest::error::InsertClass;
@@ -28,7 +21,6 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use time::{Date, Month};
-use types::TestResult;
 
 
 const PASSWORD: &str = "READPW-71c9a2e4";
@@ -686,7 +678,7 @@ fn a_deadline_spent_after_the_check_sends_no_read() -> TestResult {
 #[test]
 fn a_server_that_hangs_up_is_a_class() -> TestResult {
     let Rig { config, listener, dir: _dir } = rig()?;
-    let hangup = std::thread::spawn(move || accept::accept_bounded(&listener).map(drop));
+    let hangup = std::thread::spawn(move || crate::accept::accept_bounded(&listener).map(drop));
     assert!(matches!(
         read_daily_capped(&config, TENANT, &query()?, big_caps()),
         Err(ReadError::Refused(InsertClass::Unavailable))

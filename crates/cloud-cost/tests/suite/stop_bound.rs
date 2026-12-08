@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use alerts::store::MIGRATIONS;
 use cloud_cost::budget::{MAX_BUDGETS, MAX_THRESHOLDS};
 use cloud_cost::fetch_model::DEFAULT_FETCH_TIMEOUT_MS;
@@ -17,7 +14,6 @@ use core_pg::migrate::{migration_deadline, MIGRATION_CLIENT_MARGIN};
 use core_pg::query::{CLIENT_DEADLINE_MARGIN, QUERY_WINDOWS};
 use core_pg::settings::{DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STATEMENT_TIMEOUT_SECS, MAX_DEADLINE_SECS};
 use std::time::Duration;
-use types::TestResult;
 
 
 const MIGRATION_COUNT: usize = 8;

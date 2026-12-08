@@ -1,11 +1,5 @@
-#[path = "common/accept.rs"]
-mod accept;
-#[path = "common/stub.rs"]
-mod stub;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::stub::{finish, serve, stall, Server};
+use crate::types::TestResult;
 use cloud_cost::load::{
     account_batches, agent_for, item_cost, load_table, post, previous_generation, replace_statements, request_url_len, BatchFailure, LoadError,
     LoadOutcome, Statement, MAX_REPLACE_ACCOUNTS, MAX_TOTAL_ACCOUNTS, MAX_URL_BYTES,
@@ -24,9 +18,7 @@ use std::net::TcpListener;
 use std::process::Command;
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
-use stub::{finish, serve, stall, Server};
 use tempfile::{tempdir, TempDir};
-use types::TestResult;
 
 
 const HEADER: &str = "BilledCost,BillingCurrency,BillingAccountId,ChargePeriodStart,ServiceName,Tags";

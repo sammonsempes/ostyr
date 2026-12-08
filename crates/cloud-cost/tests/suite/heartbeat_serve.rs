@@ -1,18 +1,8 @@
-#![cfg(unix)]
-
-
-#[path = "common/logging.rs"]
-mod logging;
-#[path = "common/rig.rs"]
-mod rig_support;
-#[path = "common/s3.rs"]
-mod s3;
-#[path = "common/site.rs"]
-mod site_support;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::logging::captured;
+use crate::rig_support::{at, clickhouse_text, put, service_text, settings_of, source_text, sources_text, SOURCE_ID, TENANT};
+use crate::s3::http;
+use crate::site_support::{count, site, statements, Site};
+use crate::types::TestResult;
 use cloud_cost::load::LoadOutcome;
 use cloud_cost::read::DailyQuery;
 use cloud_cost::serve::{boxed_reload_audit, start_with, Finish, RunControl, Tools, PAUSE_SLICE};
@@ -20,10 +10,6 @@ use cloud_cost::service::{load_service, open_live, ServiceSettings};
 use core_audit::log::open_file_log;
 use core_config::heartbeat::UNREACHED_RETRY_SECONDS;
 use core_config::reload::{reload, ReloadOutcome};
-use logging::captured;
-use rig_support::{at, clickhouse_text, put, service_text, settings_of, source_text, sources_text, SOURCE_ID, TENANT};
-use s3::http;
-use site_support::{count, site, statements, Site};
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::fs;
@@ -33,7 +19,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::{tempdir, TempDir};
-use types::TestResult;
 
 
 const NOW_MS: u64 = 1_768_867_200_000;
@@ -158,7 +143,7 @@ fn count_slices(run: &Run, rounds: usize) -> Result<(Finish, usize), Box<dyn Err
 
 #[test]
 fn a_healthy_service_creates_and_keeps_the_heartbeat_through_the_production_entry_point() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let mut run = run_site(SHORT_INTERVAL, "")?;
     let heartbeat = heartbeat_of(&run);
     let first_slice = RefCell::new(None);
@@ -178,7 +163,7 @@ fn a_healthy_service_creates_and_keeps_the_heartbeat_through_the_production_entr
 
 #[test]
 fn a_failing_source_never_creates_the_heartbeat_and_removes_a_stale_one_at_start() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let run = run_site(SHORT_INTERVAL, REFUSING)?;
     let heartbeat = heartbeat_of(&run);
     fs::write(&heartbeat, "")?;
@@ -198,7 +183,7 @@ fn a_failing_source_never_creates_the_heartbeat_and_removes_a_stale_one_at_start
 
 #[test]
 fn the_wait_after_a_failed_round_is_capped_and_after_a_healthy_one_is_the_interval() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let failing = run_site(LONG_INTERVAL, REFUSING)?;
     assert_eq!(count_slices(&failing, TWO_ROUNDS)?, (Finish::RoundCap, TWO_ROUNDS * CAPPED_SLICES));
     let healthy = run_site(BEAT_INTERVAL, "")?;
@@ -209,7 +194,7 @@ fn the_wait_after_a_failed_round_is_capped_and_after_a_healthy_one_is_the_interv
 
 #[test]
 fn a_healthy_pause_touches_once_per_period_and_not_before() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let run = run_site(BEAT_INTERVAL, "")?;
     let heartbeat = heartbeat_of(&run);
     let observed = RefCell::new(Vec::new());
@@ -238,7 +223,7 @@ fn a_healthy_pause_touches_once_per_period_and_not_before() -> TestResult {
 
 #[test]
 fn a_stop_during_the_slice_that_ends_a_period_does_not_touch() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let run = run_site(BEAT_INTERVAL, "")?;
     let heartbeat = heartbeat_of(&run);
     let stop = AtomicBool::new(false);
@@ -258,7 +243,7 @@ fn a_stop_during_the_slice_that_ends_a_period_does_not_touch() -> TestResult {
 
 #[test]
 fn health_changes_are_logged_once_each_over_many_rounds() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let healthy = run_site(SHORT_INTERVAL, "")?;
     let (finish, text) = captured(|| count_slices(&healthy, THREE_ROUNDS));
     assert_eq!(finish?.0, Finish::RoundCap);
@@ -291,7 +276,7 @@ fn refuses_start(run: &Run, heartbeat: &Path) -> TestResult {
 
 #[test]
 fn a_start_with_a_heartbeat_inside_a_protected_place_is_refused_before_any_round() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let run = run_site(SHORT_INTERVAL, "")?;
     let rig_dir = run.site.rig.dir.path().to_path_buf();
     refuses_start(&run, &rig_dir.join("audit.log"))?;
@@ -305,7 +290,7 @@ fn a_start_with_a_heartbeat_inside_a_protected_place_is_refused_before_any_round
 
 #[test]
 fn a_heartbeat_path_through_a_symlinked_directory_into_the_secrets_is_refused_and_nothing_is_written() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let run = run_site(SHORT_INTERVAL, "")?;
     let secrets = run.site.rig.dir.path().join("secrets/acme");
     let link = run.dir.path().join("link");
@@ -321,7 +306,7 @@ const ENDPOINT: &str = "http://127.0.0.1:9";
 
 #[test]
 fn a_reload_that_moves_a_secret_or_a_ca_file_to_the_heartbeat_directory_is_refused() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let run = run_site(SHORT_INTERVAL, "")?;
     let rig = &run.site.rig;
     let settings = load_service(&at(rig, "service.yaml"))?;
@@ -363,7 +348,7 @@ fn assert_slices(durations: &[Duration], planned: Duration) {
 
 #[test]
 fn every_sleep_is_one_slice_and_they_add_up_to_the_planned_wait() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let stop = AtomicBool::new(false);
     let healthy = run_site(BEAT_INTERVAL, "")?;
     let (_finish, durations) = serve_recorded(&healthy, 1, &stop, &|_count| ())?;
@@ -377,7 +362,7 @@ fn every_sleep_is_one_slice_and_they_add_up_to_the_planned_wait() -> TestResult 
 
 #[test]
 fn a_ca_file_below_a_symlinked_directory_protects_the_real_directory_and_is_kept() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let run = run_site(SHORT_INTERVAL, "")?;
     let real = run.dir.path().join("real");
     fs::create_dir(&real)?;
@@ -398,7 +383,7 @@ fn a_ca_file_below_a_symlinked_directory_protects_the_real_directory_and_is_kept
 
 #[test]
 fn a_heartbeat_beside_a_credentials_file_behind_a_symlinked_tenant_directory_is_refused_at_start() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let run = run_site(SHORT_INTERVAL, "")?;
     let secrets = run.site.rig.dir.path().join("secrets");
     let real = run.dir.path().join("real-acme");
@@ -422,7 +407,7 @@ fn a_heartbeat_beside_a_credentials_file_behind_a_symlinked_tenant_directory_is_
 
 #[test]
 fn a_reload_that_symlinks_a_tenant_directory_to_the_heartbeat_directory_is_refused_and_audited() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let run = run_site(SHORT_INTERVAL, "")?;
     let rig = &run.site.rig;
     let settings = load_service(&at(rig, "service.yaml"))?;

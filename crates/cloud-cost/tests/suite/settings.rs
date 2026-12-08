@@ -1,13 +1,9 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cloud_cost::settings::{validate_config, CostLoadConfig, CostSettingsError, DEFAULT_TIMEOUT_MS, DEFAULT_TTL_DAYS, MAX_TIMEOUT_MS, MAX_TTL_DAYS};
 use core_config::load::load_file;
 use std::fs;
 use std::path::PathBuf;
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const MINIMAL: &str =

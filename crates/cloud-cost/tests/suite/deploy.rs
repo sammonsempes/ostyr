@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cloud_cost::fetch_model::DEFAULT_FETCH_TIMEOUT_MS;
 use cloud_cost::fetch_settings::MAX_FETCH_TIMEOUT_MS;
 use cloud_cost::month::MAX_MONTHS_PER_ROUND;
@@ -10,13 +7,12 @@ use cloud_cost::settings::{DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS};
 use cloud_cost::stop_bound::{stop_bound, StopBoundInputs, MAX_ALERTS_PER_ROUND};
 use core_config::parse::parse_document;
 use core_pg::settings::{DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_STATEMENT_TIMEOUT_SECS, MAX_DEADLINE_SECS};
-use types::TestResult;
 
 
-const DEPLOY: &str = include_str!("../DEPLOY.md");
+const DEPLOY: &str = include_str!("../../DEPLOY.md");
 
 
-const REMOTE_SCRIPT: &str = include_str!("live-service.remote.sh");
+const REMOTE_SCRIPT: &str = include_str!("../live-service.remote.sh");
 
 
 const GROUP: usize = 3;
