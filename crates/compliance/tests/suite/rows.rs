@@ -1,10 +1,6 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use compliance::error::ComplianceError;
 use compliance::rows::{rows_from_json, MAX_RESULT_BYTES, MAX_RESULT_ROWS};
-use types::TestResult;
 
 
 const EXTRA: usize = 1;

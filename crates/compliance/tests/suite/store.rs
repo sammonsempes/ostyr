@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use alerts::types::{Row, RowFuture};
 use compliance::error::StateError;
 use compliance::indicator::MAX_CLOCK_SKEW_SECONDS;
@@ -27,7 +24,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use tokio_postgres::Client;
-use types::TestResult;
 
 
 const NOW: u64 = 1_700_000_000_000_000;

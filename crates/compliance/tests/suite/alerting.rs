@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use alerts::error::StoreError;
 use alerts::id::alert_id;
 use alerts::model::Severity;
@@ -21,7 +18,6 @@ use std::collections::BTreeSet;
 use std::future::ready;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Mutex};
-use types::TestResult;
 
 
 const NOW: u64 = 1_700_000_000_000_000;
@@ -406,7 +402,7 @@ fn colliding_baseline_control_pairs_give_different_rule_ids() -> TestResult {
 
 #[test]
 fn the_warning_holds_both_counts_and_no_tenant_name() -> TestResult {
-    let anchor = tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish());
+    std::sync::LazyLock::force(&crate::state_fake::ANCHOR);
     let capture = Arc::new(tempfile::tempfile()?);
     let writer = Arc::clone(&capture);
     let dispatch = tracing::Dispatch::new(
@@ -421,7 +417,6 @@ fn the_warning_holds_both_counts_and_no_tenant_name() -> TestResult {
     let bad_text = finding("-x", "ssh-02", "web-2");
     let findings = [foreign, bad_text];
     let alerts = tracing::dispatcher::with_default(&dispatch, || drift_alerts(&acme, &findings, NOW));
-    drop(anchor);
     assert!(alerts.is_empty());
     let mut text = String::new();
     let mut file: &std::fs::File = &capture;
