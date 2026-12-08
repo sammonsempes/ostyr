@@ -1,9 +1,5 @@
-#[path = "common/history/types.rs"]
-mod history_types;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::history_types::Row;
+use crate::types::TestResult;
 use alerts::error::StoreError;
 use alerts::store::INSERT_SQL;
 use alerts::types::{Executor, RowFuture};
@@ -18,13 +14,11 @@ use dhcp_kea::history::{
     MAX_HISTORY_BATCH, MAX_LOOKUP_ROWS, MAX_RETENTION_DAYS, PRESSURE_RULE_ID, STORE_SQL,
 };
 use dhcp_kea::row::{convert_row, Converted};
-use history_types::Row;
 use serde_json::Value;
 use std::future::ready;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, LazyLock, Mutex};
-use types::TestResult;
 
 
 const HEADER: &str = "address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_rev,hostname,state,user_context";

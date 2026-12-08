@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use alerts::store::MAX_ALERTS_PER_INSERT;
 use core_pg::query::{CLIENT_DEADLINE_MARGIN, QUERY_WINDOWS};
 use core_pg::settings::DEFAULT_CONNECT_TIMEOUT_SECS;
@@ -10,7 +7,6 @@ use dhcp_kea::follow::MAX_LINES_PER_POLL;
 use dhcp_kea::history::MAX_HISTORY_BATCH;
 use dhcp_kea::serve::{MAX_DEADLINE_SECONDS, MAX_ROUNDS, MIN_INTERVAL_SECONDS};
 use std::fs;
-use types::TestResult;
 
 
 const SECONDS_PER_YEAR: u64 = 31_536_000;

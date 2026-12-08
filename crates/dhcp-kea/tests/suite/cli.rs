@@ -1,14 +1,10 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use dhcp_kea::cli::{counts_line, follow_file, follow_file_since, no_pause, one_shot, parse_args, report, run, COUNTS_EVERY_POLLS, POLL_INTERVAL};
 use dhcp_kea::error::KeaError;
 use dhcp_kea::follow::Counts;
 use std::fs::{create_dir, write};
 use std::process::ExitCode;
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const CSV: &str = "address,hwaddr,client_id,valid_lifetime,expire,subnet_id,fqdn_fwd,fqdn_rev,hostname,state,user_context\n\

@@ -1,10 +1,4 @@
-#![cfg(unix)]
-
-
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use dhcp_kea::follow::Counts;
 use dhcp_kea::header::parse_header;
 use dhcp_kea::row::convert_row;
@@ -12,7 +6,6 @@ use dhcp_kea::serve::{counts_delta, log_counts, log_unstored_loss, log_waiting_a
 use std::io::Write;
 use std::sync::{Arc, LazyLock, Mutex};
 use tracing::Dispatch;
-use types::TestResult;
 
 
 static ANCHOR: LazyLock<Dispatch> = LazyLock::new(|| Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
