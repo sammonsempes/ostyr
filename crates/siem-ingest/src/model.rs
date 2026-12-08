@@ -268,6 +268,7 @@ pub struct Flattening {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct ClaimCounts {
     pub tenant: usize,
+    pub own_tenant: usize,
     pub tenant_tier: usize,
     pub agent_id: usize,
     pub case_variants: usize,

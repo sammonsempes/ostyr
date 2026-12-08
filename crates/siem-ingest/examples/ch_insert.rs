@@ -47,6 +47,11 @@ pub fn deliveries(events: &str, tenant: &str) -> Vec<Delivery> {
 
 
 fn main() -> Result<(), Box<dyn Error>> {
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(io::stderr)
+        .init();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let settings_path = arguments.first().ok_or(USAGE)?;
     let events_path = arguments.get(1).ok_or(USAGE)?;

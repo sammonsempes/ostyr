@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
-use tracing::warn;
+use tracing::{debug, warn};
 use ureq::Agent;
 
 
@@ -141,13 +141,23 @@ pub fn claim_of(key: &str) -> KeyClaim {
 }
 
 
-/// Removes every key that claims an authoritative column or is a case variant of a schema column, and counts them.
-pub fn strip_claims(row: &mut Map<String, Value>) -> ClaimCounts {
+/// True for the gateway's own key: exactly `tenant`, no case folding, holding a string equal to the subject tenant.
+pub fn is_own_tenant(key: &str, value: &Value, tenant: &str) -> bool {
+    key == TENANT_COLUMN && value.as_str() == Some(tenant)
+}
+
+
+/// Removes every key that claims an authoritative column or is a case variant of a schema column, and counts them; the gateway's own key is counted apart.
+pub fn strip_claims(row: &mut Map<String, Value>, tenant: &str) -> ClaimCounts {
     let mut counts = ClaimCounts::default();
-    row.retain(|key, _| match claim_of(key) {
+    row.retain(|key, value| match claim_of(key) {
         KeyClaim::Free => true,
         KeyClaim::Tenant => {
-            counts.tenant += 1;
+            if is_own_tenant(key, value, tenant) {
+                counts.own_tenant += 1;
+            } else {
+                counts.tenant += 1;
+            }
             false
         }
         KeyClaim::TenantTier => {
@@ -171,6 +181,7 @@ pub fn strip_claims(row: &mut Map<String, Value>) -> ClaimCounts {
 pub fn add_counts(left: ClaimCounts, right: ClaimCounts) -> ClaimCounts {
     ClaimCounts {
         tenant: left.tenant + right.tenant,
+        own_tenant: left.own_tenant + right.own_tenant,
         tenant_tier: left.tenant_tier + right.tenant_tier,
         agent_id: left.agent_id + right.agent_id,
         case_variants: left.case_variants + right.case_variants,
@@ -184,7 +195,7 @@ pub fn render_rows(tenant: &str, documents: &[Document]) -> Result<(Vec<u8>, Cla
         .iter()
         .try_fold((Vec::new(), ClaimCounts::default()), |(mut body, total), document| {
             let mut row = flatten_event(&document.payload)?;
-            let claimed = strip_claims(&mut row);
+            let claimed = strip_claims(&mut row, tenant);
             row.insert(TENANT_COLUMN.to_owned(), Value::String(tenant.to_owned()));
             row.insert(
                 AGENT_ID_COLUMN.to_owned(),
@@ -238,9 +249,15 @@ pub fn insert_rows(agent: &Agent, settings: &IngestSettings, password: &str, bod
 }
 
 
-/// One warn per insert, counts only, never a key or a value.
+/// One warn per insert when a payload forged a claim, one debug when only the gateway's own key was dropped; counts only.
 pub fn log_claims(counts: ClaimCounts) {
-    warn!(?counts, "payload claims on authoritative or case-variant columns dropped");
+    let forged = ClaimCounts { own_tenant: 0, ..counts };
+    let own_tenant = counts.own_tenant;
+    if forged == ClaimCounts::default() {
+        debug!(own_tenant, "gateway tenant keys dropped");
+    } else {
+        warn!(?counts, "payload claims on authoritative or case-variant columns dropped");
+    }
 }
 
 
