@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use cloud_cost::budget::load_budgets;
 use cloud_cost::evaluate::evaluate_budgets;
 use cloud_cost::load::LoadError;
@@ -21,7 +18,6 @@ use std::collections::BTreeSet;
 use std::error::Error;
 use std::io::ErrorKind;
 use time::{Date, Month};
-use types::TestResult;
 
 
 const TENANT: &str = "acme";

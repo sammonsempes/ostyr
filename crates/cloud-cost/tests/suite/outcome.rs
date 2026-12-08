@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use alerts::error::StoreError;
 use cloud_cost::fetch::{key_digest, refusal_line};
 use cloud_cost::fetch_error::{HttpClass, Refusal};
@@ -13,7 +10,6 @@ use cloud_cost::outcome::{
 };
 use core_pg::error::PgError;
 use siem_ingest::error::{InsertClass, InsertError};
-use types::TestResult;
 
 
 const SECONDS: u64 = 1;

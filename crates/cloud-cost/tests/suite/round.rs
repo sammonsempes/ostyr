@@ -1,14 +1,6 @@
-#![cfg(unix)]
-
-
-#[path = "common/logging.rs"]
-mod logging;
-#[path = "common/s3.rs"]
-mod s3;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::logging::captured;
+use crate::s3::http;
+use crate::types::TestResult;
 use alerts::error::StoreError;
 use cloud_cost::alerting::StoredAlerts;
 use cloud_cost::budget::load_budgets;
@@ -29,9 +21,7 @@ use cloud_cost::source::Export;
 use cloud_cost::types::HttpFn;
 use core_pg::error::PgError;
 use core_pg::scope::tenant_scope;
-use logging::captured;
 use rust_decimal::Decimal;
-use s3::http;
 use siem_ingest::error::InsertClass;
 use std::cell::{Cell, RefCell};
 use std::error::Error;
@@ -40,7 +30,6 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use tempfile::{tempdir, TempDir};
 use time::{Date, Month};
-use types::TestResult;
 
 
 const TENANT: &str = "acme";
@@ -340,7 +329,7 @@ fn refused_store() -> StoreError {
 
 #[test]
 fn the_clock_gives_a_day_or_refuses_the_round() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     assert_eq!(date_of_ms(NOW_MS), Some(calendar_day(YEAR, Month::January, TODAY)?));
     assert_eq!(date_of_ms(0), None);
     assert_eq!(date_of_ms(HUGE_MS), None);
@@ -358,7 +347,7 @@ fn the_clock_gives_a_day_or_refuses_the_round() -> TestResult {
 
 #[test]
 fn a_loaded_export_evaluates_its_month_and_stores_one_alert() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let dir = tempdir()?;
     let configured = live_config(&dir, vec![bucket_source()], BUDGET)?;
     let doubles = new_doubles();
@@ -386,7 +375,7 @@ fn a_loaded_export_evaluates_its_month_and_stores_one_alert() -> TestResult {
 
 #[test]
 fn a_month_of_a_loaded_day_is_evaluated_with_the_current_one() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let dir = tempdir()?;
     let configured = live_config(&dir, vec![bucket_source()], BUDGET)?;
     let doubles = new_doubles();
@@ -401,7 +390,7 @@ fn a_month_of_a_loaded_day_is_evaluated_with_the_current_one() -> TestResult {
 
 #[test]
 fn a_failed_read_is_named_never_no_alert_and_the_month_is_retried() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let dir = tempdir()?;
     let configured = live_config(&dir, vec![bucket_source()], BUDGET)?;
     let doubles = new_doubles();
@@ -421,7 +410,7 @@ fn a_failed_read_is_named_never_no_alert_and_the_month_is_retried() -> TestResul
 
 #[test]
 fn the_months_beyond_the_cap_are_named_in_a_line() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let dir = tempdir()?;
     let configured = live_config(&dir, vec![bucket_source()], BUDGET)?;
     let doubles = new_doubles();
@@ -444,7 +433,7 @@ fn the_months_beyond_the_cap_are_named_in_a_line() -> TestResult {
 
 #[test]
 fn a_failed_or_unknown_store_has_its_own_wording_and_is_retried() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let dir = tempdir()?;
     let configured = live_config(&dir, vec![bucket_source()], BUDGET)?;
     let doubles = new_doubles();
@@ -467,7 +456,7 @@ fn a_failed_or_unknown_store_has_its_own_wording_and_is_retried() -> TestResult 
 
 #[test]
 fn a_month_with_nothing_to_alert_stores_nothing() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let dir = tempdir()?;
     let configured = live_config(&dir, vec![bucket_source()], BUDGET)?;
     let doubles = new_doubles();
@@ -481,7 +470,7 @@ fn a_month_with_nothing_to_alert_stores_nothing() -> TestResult {
 
 #[test]
 fn a_currency_mismatch_leaves_the_month_unevaluated() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let dir = tempdir()?;
     let configured = live_config(&dir, vec![bucket_source()], &BUDGET.replace("USD", "EUR"))?;
     let doubles = new_doubles();
@@ -495,7 +484,7 @@ fn a_currency_mismatch_leaves_the_month_unevaluated() -> TestResult {
 
 #[test]
 fn no_budget_means_no_read() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let dir = tempdir()?;
     let configured = live_config(&dir, vec![bucket_source()], "budgets: []\n")?;
     let doubles = new_doubles();
@@ -509,7 +498,7 @@ fn no_budget_means_no_read() -> TestResult {
 
 #[test]
 fn a_failed_load_is_not_a_loaded_day_and_a_stop_reaches_no_object() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let dir = tempdir()?;
     let configured = live_config(&dir, vec![bucket_source()], BUDGET)?;
     let doubles = new_doubles();
@@ -534,7 +523,7 @@ fn a_failed_load_is_not_a_loaded_day_and_a_stop_reaches_no_object() -> TestResul
 
 #[test]
 fn a_ledger_write_that_fails_after_the_load_is_worded_unknown() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let dir = tempdir()?;
     let configured = live_config(&dir, vec![bucket_source()], BUDGET)?;
     let doubles = new_doubles();
@@ -549,7 +538,7 @@ fn a_ledger_write_that_fails_after_the_load_is_worded_unknown() -> TestResult {
 
 #[test]
 fn a_load_that_stored_only_some_batches_is_not_a_loaded_day() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let dir = tempdir()?;
     let configured = live_config(&dir, vec![bucket_source()], BUDGET)?;
     let scope = tenant_scope(TENANT)?;
@@ -590,7 +579,7 @@ fn a_load_that_stored_only_some_batches_is_not_a_loaded_day() -> TestResult {
 
 #[test]
 fn the_months_of_a_range_are_newest_first_and_bounded() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let same = range_days((
         calendar_day(YEAR, Month::January, LOADED_DAY)?,
         calendar_day(YEAR, Month::January, LAST_RANGE_DAY)?,
@@ -620,7 +609,7 @@ fn the_months_of_a_range_are_newest_first_and_bounded() -> TestResult {
 
 #[test]
 fn a_month_outside_the_calendar_cannot_be_retried() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let (none, text) = captured(|| {
         month_first_day(&MonthKey {
             year: i32::MAX,
@@ -656,7 +645,7 @@ fn a_month_outside_the_calendar_cannot_be_retried() -> TestResult {
 
 #[test]
 fn every_fetch_count_is_on_the_round_line_and_every_gap_is_named() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let clean = FetchReport::default();
     let line = round_line(&clean);
     [
@@ -760,13 +749,13 @@ fn tag_object_body(extra_valid: usize) -> String {
     let valid: Vec<String> = (0..cap + extra_valid).map(|number| format!("\"t{number:03}\":\"v\"")).collect();
     let refused = "\"bad\":\"v\\u200b\",\"k\\u0007\":\"v\"";
     let tags = format!("{{{},{refused}}}", valid.join(",")).replace('"', "\"\"");
-    format!("{}\n60,USD,acct,2026-01-05T10:00:00Z,compute,\"{tags}\"\n", s3::HEADER)
+    format!("{}\n60,USD,acct,2026-01-05T10:00:00Z,compute,\"{tags}\"\n", crate::s3::HEADER)
 }
 
 
 #[test]
 fn the_round_report_names_refused_and_over_cap_tags_per_export() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let dir = tempdir()?;
     let configured = live_config(&dir, vec![bucket_source()], BUDGET)?;
     let doubles = new_doubles();
@@ -774,7 +763,7 @@ fn the_round_report_names_refused_and_over_cap_tags_per_export() -> TestResult {
     let serve = |request: &HttpRequest| {
         if request.url.contains("jan.csv") {
             Ok(HttpResponse {
-                status: s3::STATUS_OK,
+                status: crate::s3::STATUS_OK,
                 body: body.clone().into_bytes(),
             })
         } else {
@@ -800,7 +789,7 @@ fn oversized_body() -> String {
     let long_account = "a".repeat(SKIP_ROW_ACCOUNT_BYTES);
     format!(
         "{}\n500,USD,acct,2026-01-05T10:00:00Z,compute,\"{long_tags}\"\n5,USD,{long_account},2026-01-05T10:00:00Z,compute,\n",
-        s3::HEADER
+        crate::s3::HEADER
     )
 }
 
@@ -812,7 +801,7 @@ fn round_text(body: String) -> Result<String, Box<dyn Error>> {
     let serve = |request: &HttpRequest| {
         if request.url.contains("jan.csv") {
             Ok(HttpResponse {
-                status: s3::STATUS_OK,
+                status: crate::s3::STATUS_OK,
                 body: body.clone().into_bytes(),
             })
         } else {
@@ -827,7 +816,7 @@ fn round_text(body: String) -> Result<String, Box<dyn Error>> {
 
 #[test]
 fn an_oversized_tags_field_and_a_skipped_row_are_named_at_warn() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let text = round_text(oversized_body())?;
     let tags_line = text.lines().find(|line| line.contains("export_tags:")).ok_or("no export_tags line")?;
     assert!(tags_line.contains("WARN") && tags_line.contains("tags_oversized 1"));
@@ -841,7 +830,7 @@ fn an_oversized_tags_field_and_a_skipped_row_are_named_at_warn() -> TestResult {
 fn one_tag_body(tags: &str) -> String {
     format!(
         "{}\n60,USD,acct,2026-01-05T10:00:00Z,compute,\"{}\"\n",
-        s3::HEADER,
+        crate::s3::HEADER,
         tags.replace('"', "\"\"")
     )
 }
@@ -856,7 +845,7 @@ fn tags_line_of(body: String) -> Result<String, Box<dyn Error>> {
 
 #[test]
 fn refused_tags_alone_log_the_tag_line_at_warn() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let line = tags_line_of(one_tag_body("{\"bad\":\"v\\u200b\"}"))?;
     assert!(line.contains("WARN") && line.contains("tags_refused 1 tags_over_cap 0 tags_oversized 0"));
     Ok(())
@@ -865,7 +854,7 @@ fn refused_tags_alone_log_the_tag_line_at_warn() -> TestResult {
 
 #[test]
 fn tags_past_the_cap_alone_log_the_tag_line_at_warn() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let cap = Limits::default().max_tags_per_row;
     let valid: Vec<String> = (0..cap + 1).map(|number| format!("\"t{number:03}\":\"v\"")).collect();
     let line = tags_line_of(one_tag_body(&format!("{{{}}}", valid.join(","))))?;
@@ -876,8 +865,8 @@ fn tags_past_the_cap_alone_log_the_tag_line_at_warn() -> TestResult {
 
 #[test]
 fn a_clean_export_logs_its_tag_line_at_info_and_no_skip_line() -> TestResult {
-    logging::anchor();
-    let text = round_text(format!("{}\n60,USD,acct,2026-01-05T10:00:00Z,compute,\n", s3::HEADER))?;
+    crate::logging::anchor();
+    let text = round_text(format!("{}\n60,USD,acct,2026-01-05T10:00:00Z,compute,\n", crate::s3::HEADER))?;
     let tags_line = text.lines().find(|line| line.contains("export_tags:")).ok_or("no export_tags line")?;
     assert!(tags_line.contains("INFO") && tags_line.contains("tags_oversized 0"));
     assert!(!text.contains("export_skips:"));

@@ -1,12 +1,5 @@
-#![cfg(unix)]
-
-
-#[path = "common/logging.rs"]
-mod logging;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::logging::captured;
+use crate::types::TestResult;
 use cloud_cost::fetch_error::{FetchError, HttpClass, Refusal};
 use cloud_cost::fetch_model::{FetchReport, FetchSettings, FetchSource};
 use cloud_cost::heartbeat::{
@@ -21,7 +14,6 @@ use cloud_cost::settings::CostLoadConfig;
 use core_config::heartbeat::HeartbeatError;
 use core_pg::error::{PgError, TlsClass};
 use core_pg::settings::PgSettings;
-use logging::captured;
 use siem_ingest::error::InsertClass;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -29,7 +21,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const ROOT: &str = "/fx";
@@ -414,7 +405,7 @@ fn the_wait_after_a_round_that_was_not_healthy_is_capped() -> TestResult {
 
 #[test]
 fn nothing_is_touched_before_the_first_healthy_round_or_after_an_unhealthy_one() -> TestResult {
-    logging::anchor();
+    crate::logging::anchor();
     let dir = tempdir()?;
     let path = dir.path().join("hb");
     let mut heartbeat = Heartbeat {

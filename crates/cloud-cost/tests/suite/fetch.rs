@@ -1,10 +1,5 @@
-#[path = "common/accept.rs"]
-mod accept;
-#[path = "common/fetch/types.rs"]
-mod types;
-
-
-use accept::accept_bounded;
+use crate::accept::accept_bounded;
+use crate::fetch_types::{Reply, TestResult};
 use cloud_cost::fetch::{
     fetch_new, fetch_source, gunzip_capped, key_digest, load_class, load_refusal, merge_reports, order_by_seen, parse_credentials, read_credentials,
     remembered, DIGEST_CHARS, MAX_CREDENTIAL_BYTES, TRANSIENT_BUDGET,
@@ -39,8 +34,6 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::thread::spawn;
 use tempfile::{tempdir, TempDir};
-use types::Reply;
-use types::TestResult;
 use url::Url;
 
 

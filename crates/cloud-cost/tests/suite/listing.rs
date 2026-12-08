@@ -1,9 +1,5 @@
-#[path = "common/fetch/types.rs"]
-mod types;
-#[path = "common/walk/types.rs"]
-mod walk_types;
-
-
+use crate::fetch_types::{Reply, TestResult};
+use crate::walk_types::Walked;
 use cloud_cost::fetch_error::{FetchError, HttpClass, HttpFailure};
 use cloud_cost::fetch_model::{FetchEnv, FetchSource, HttpResponse, ListedObject, Pending, DEFAULT_FETCH_TIMEOUT_MS, DEFAULT_MAX_OBJECTS};
 use cloud_cost::listing::{
@@ -15,9 +11,7 @@ use cloud_cost::model::Limits;
 use rusty_s3::Credentials;
 use std::cell::{Cell, RefCell};
 use std::error::Error;
-use types::{Reply, TestResult};
 use url::Url;
-use walk_types::Walked;
 
 
 const PREFIX: &str = "p/";
