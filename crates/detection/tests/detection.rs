@@ -45,6 +45,8 @@ use detection::retro_start::real_adapters;
 use detection::retro_thread::guarded_insert;
 #[cfg(unix)]
 use detection::run::run_detection_beating;
+#[cfg(unix)]
+use detection::run::run_service_with;
 use detection::run::{detection_pipeline, run_detection, run_service};
 #[cfg(unix)]
 use detection::settings::open_retro_engine;
@@ -1163,6 +1165,42 @@ fn the_service_runs_over_the_bus_and_survives_a_restart_without_a_duplicate_aler
     let restart_stop = Box::new(move || lock(&second).acks.len() >= TWO * TWO);
     run_service(&path, restart_stop, file_commit)?;
     assert_eq!(parse_records(&fs::read_to_string(&alerts_file)?)?.len(), 1);
+    Ok(())
+}
+
+
+#[cfg(unix)]
+fn refusing_spawn(_body: core_config::types::ReloadBody) -> io::Result<std::thread::JoinHandle<()>> {
+    Err(io::Error::other("OS-TEXT-MARKER-77"))
+}
+
+
+#[cfg(unix)]
+#[test]
+fn a_refused_reload_thread_ends_the_service_start_with_the_named_error() -> TestResult {
+    let (dir, _stub, path) = service_files("")?;
+    let refused = run_service_with(&path, Box::new(|| true), file_commit, refusing_spawn)
+        .err()
+        .ok_or("the start went on")?;
+    assert!(
+        matches!(&refused, DetectionError::ReloadStart(named) if named.stream == "ingest"),
+        "{refused:?}"
+    );
+    let shown = format!("{refused} {refused:?}");
+    assert!(!shown.contains("OS-TEXT-MARKER-77"), "{shown}");
+    assert!(!dir.path().join("alerts.jsonl").exists() || fs::read_to_string(dir.path().join("alerts.jsonl"))?.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn reload_on_stream_is_gone_from_the_reload_sources() -> TestResult {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let texts = [src.join("reload_signals.rs"), src.join("run.rs")]
+        .iter()
+        .map(fs::read_to_string)
+        .collect::<Result<Vec<String>, io::Error>>()?;
+    assert!(texts.iter().all(|text| !text.contains("reload_on_stream")));
     Ok(())
 }
 

@@ -122,6 +122,19 @@ pub type EarlyReload = core_config::signal::EarlySignals;
 pub type ReloadGuard = core_config::signal::SignalGuard;
 
 
+/// The spawn of a reload thread, injected so that a refused spawn can be tested.
+#[cfg(unix)]
+pub type SpawnFn = core_config::types::SpawnFn;
+
+
+#[cfg(not(unix))]
+pub type SpawnFn = fn();
+
+
+/// The start of one engine's reload thread, run once its predecessors started.
+pub type StartReloadFn = Box<dyn FnOnce(SpawnFn) -> std::io::Result<ReloadGuard>>;
+
+
 /// Stands in for the signal types on a host without signals.
 #[cfg(not(unix))]
 pub struct NoReload;
