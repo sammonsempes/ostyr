@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_audit::log::{append, genesis_log};
 use core_config::reload::{current_config, reload, ReloadContext, ReloadEngine, ReloadOutcome};
 use net_topology::limits::{Limits, MAX_HOST_READ_BYTES_CEILING, MAX_HOST_SECONDS_CEILING, MAX_PORT_TIMEOUT_SECONDS};
@@ -13,7 +10,6 @@ use net_topology::settings::{
 use std::fs;
 use std::io;
 use std::path::Path;
-use types::TestResult;
 
 
 struct Case {

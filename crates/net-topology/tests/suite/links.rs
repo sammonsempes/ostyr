@@ -1,12 +1,8 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use net_topology::error::LinkError;
 use net_topology::limits::DEFAULT_MAX_LINKS_PER_HOST;
 use net_topology::links::{build_links, is_stale, link_key, merge_observations, MAX_STALE_AFTER_SECONDS};
 use net_topology::model::{IdSubtype, Link, NeighbourId, Observation};
-use types::TestResult;
 
 
 const T0: i64 = 1_700_000_000;

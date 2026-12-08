@@ -1,10 +1,6 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use net_topology::limits::Limits;
 use net_topology::ports::parse_ports;
-use types::TestResult;
 
 
 const TWO_UNREADABLE: usize = 2;

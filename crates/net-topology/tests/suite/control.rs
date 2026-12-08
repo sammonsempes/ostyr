@@ -1,12 +1,8 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use net_topology::error::ParseError;
 use net_topology::limits::Limits;
 use net_topology::lldp::{parse_lldpd, replace_control_bytes};
 use net_topology::model::Parsed;
-use types::TestResult;
 
 
 const NOW: i64 = 1_700_000_000;

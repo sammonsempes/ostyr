@@ -1,13 +1,9 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use net_topology::error::{ListError, ParseError};
 use net_topology::limits::Limits;
 use net_topology::lldp::{bounded_list, parse_lldpd, parse_lldpd_port};
 use net_topology::model::Parsed;
 use serde_json::value::RawValue;
-use types::TestResult;
 
 
 const NOW: i64 = 1_700_000_000;
@@ -51,7 +47,7 @@ fn parse_port(text: &str, port: &str, limits: &Limits) -> Result<Parsed, ParseEr
 
 #[test]
 fn the_live_fixture_of_one_port_parses_for_that_port_only() -> TestResult {
-    let live = include_bytes!("fixtures/lldpd-json0.json");
+    let live = include_bytes!("../fixtures/lldpd-json0.json");
     let parsed = parse_lldpd_port(live.as_slice(), HOST, "vx0", NOW, &Limits::default())?;
     assert_eq!(parsed.observations.len(), 1);
     let other = parse_lldpd_port(live.as_slice(), HOST, "eth0", NOW, &Limits::default());
