@@ -3,7 +3,7 @@
 use crate::collect::Collected;
 use crate::document::build_with;
 use crate::error::WriteError;
-use crate::target::{target_id, Target};
+use crate::target::{check_rivals, id_at, target_id, temp_guard, FileId, Target};
 use ad_posture::limits::Limits;
 use rustix::fs::{fchmod, fchown, fstat, fsync, openat, renameat, unlinkat, AtFlags, Gid, Mode, OFlags};
 use rustix::io::Errno;
@@ -142,12 +142,26 @@ pub fn remove_after_failure(target: &Target, temp: &str, steps: &Steps) {
 }
 
 
+/// Just before the rename: the name still holds the file we wrote (device and inode of the fd against the directory entry), and no rival tenant's leaf resolves to it.
+pub fn confirm(target: &Target, file: &File, temp: &str) -> Result<(), WriteError> {
+    let facts = fstat(file).map_err(mode_errno)?;
+    let own = FileId {
+        device: facts.st_dev,
+        inode: facts.st_ino,
+    };
+    (id_at(&target.dir.fd, temp)? == Some(own)).then_some(()).ok_or(WriteError::TempSwapped)?;
+    check_rivals(target, own)
+}
+
+
 /// create, mode, write, sync, rename, directory sync. Before and at the rename a failure removes the temporary and leaves the old file.
 pub fn publish(target: &Target, bytes: &[u8], steps: &Steps) -> Result<(), WriteError> {
     let temp = temp_name(&target.leaf);
+    temp_guard(&target.dir.fd, &target.leaf, &target.protected)?;
     clear_temp(target, &temp, steps)?;
     let mut file = (steps.create)(&target.dir.fd, &temp).map_err(|error| WriteError::TempRefused(error.kind()))?;
     let placed = fill(target, &mut file, bytes, steps)
+        .and_then(|()| confirm(target, &file, &temp))
         .and_then(|()| (steps.rename)(&target.dir.fd, &temp, &target.leaf).map_err(|error| WriteError::RenameFailed(error.kind())));
     placed.inspect_err(|_| remove_after_failure(target, &temp, steps))?;
     (steps.sync_dir)(&target.dir.fd).map_err(|error| {

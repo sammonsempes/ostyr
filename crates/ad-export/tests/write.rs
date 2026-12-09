@@ -6,13 +6,17 @@ mod types;
 use ad_export::collect::{Collected, SearchCounts};
 use ad_export::error::WriteError;
 use ad_export::settings::{AdExportSettings, TenantEntry};
-use ad_export::target::{dir_errno, leaf_of, open_target, plan_targets, protected_id, target_id, Dir, Target};
-use ad_export::write::{clear_temp, fix_mode, group_fix, mode_errno, temp_name, write_snapshot, write_with, Steps, REAL_STEPS, SNAPSHOT_MODE};
+use ad_export::target::{
+    check_rivals, dir_errno, id_at, leaf_of, open_target, plan_targets, protected_id, rival_clash, target_id, temp_guard, Dir, FileId, Target,
+};
+use ad_export::write::{
+    clear_temp, fix_mode, group_fix, mode_errno, temp_name, write_snapshot, write_with, Steps, CREATE_MODE, REAL_STEPS, SNAPSHOT_MODE,
+};
 use ad_posture::limits::Limits;
 use ad_posture::snapshot::{seal_digest, split_seal};
 use attack_paths::snapshot::{check_bytes, SnapshotPolicy};
 use core_config::secret::SecretRef;
-use rustix::fs::{mknodat, openat, statat, AtFlags, FileType, Mode, OFlags, CWD};
+use rustix::fs::{linkat, mknodat, openat, statat, symlinkat, unlinkat, AtFlags, FileType, Mode, OFlags, CWD};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
@@ -72,6 +76,9 @@ const TRIPLE: usize = 3;
 
 
 const FIVE: usize = 5;
+
+
+const TEN: usize = 10;
 
 
 const ROTATION: usize = 7;
@@ -461,6 +468,9 @@ fn the_group_is_fixed_only_when_it_differs() -> TestResult {
         leaf: real.leaf,
         dir_id: real.dir_id,
         existing: real.existing,
+        index: 0,
+        rivals: Vec::new(),
+        protected: Vec::new(),
     };
     let wants = Steps {
         chmod: chmod_wants_group,
@@ -480,6 +490,9 @@ fn the_group_is_fixed_only_when_it_differs() -> TestResult {
         leaf: other.leaf,
         dir_id: other.dir_id,
         existing: other.existing,
+        index: 0,
+        rivals: Vec::new(),
+        protected: Vec::new(),
     };
     write_with(&collected_of(1), now()?, &same, &refuses, Limits::default().max_bytes)?;
     Ok(())
@@ -743,6 +756,8 @@ fn every_error_has_fixed_text_without_a_path() -> TestResult {
         WriteError::DirFailed(kind),
         WriteError::Collision(PAIR),
         WriteError::TempRefused(kind),
+        WriteError::TempSwapped,
+        WriteError::TempProtected,
         WriteError::ModeFailed(kind),
         WriteError::WriteFailed(kind),
         WriteError::SyncFailed(kind),
@@ -752,6 +767,182 @@ fn every_error_has_fixed_text_without_a_path() -> TestResult {
     let texts: Vec<String> = all.iter().map(ToString::to_string).collect();
     assert!(texts.iter().all(|text| !text.contains('/')));
     assert_eq!(texts.len(), all.len());
+    Ok(())
+}
+
+
+pub fn create_then_swap_for_symlink(dir: &OwnedFd, name: &str) -> io::Result<File> {
+    let file = (REAL_STEPS.create)(dir, name)?;
+    unlinkat(dir, name, AtFlags::empty())?;
+    symlinkat("victim", dir, name)?;
+    Ok(file)
+}
+
+
+pub fn create_then_swap_for_file(dir: &OwnedFd, name: &str) -> io::Result<File> {
+    let file = (REAL_STEPS.create)(dir, name)?;
+    unlinkat(dir, name, AtFlags::empty())?;
+    drop(File::from(openat(
+        dir,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+        Mode::from_raw_mode(CREATE_MODE),
+    )?));
+    Ok(file)
+}
+
+
+pub fn create_then_link_rival_temp(dir: &OwnedFd, name: &str) -> io::Result<File> {
+    let file = (REAL_STEPS.create)(dir, name)?;
+    linkat(dir, name, dir, ".A.json.ostyr-tmp", AtFlags::empty())?;
+    Ok(file)
+}
+
+
+pub fn create_then_link_rival_final(dir: &OwnedFd, name: &str) -> io::Result<File> {
+    let file = (REAL_STEPS.create)(dir, name)?;
+    linkat(dir, name, dir, "A.json", AtFlags::empty())?;
+    Ok(file)
+}
+
+
+pub fn pair_plan(root: &Path) -> Result<Vec<Result<Target, WriteError>>, Box<dyn std::error::Error>> {
+    let ca = root.join("ca.pem");
+    fs::write(&ca, b"ca")?;
+    let tenants = vec![tenant(&root.join("a.json"), &ca), tenant(&root.join("A.json"), &ca)];
+    Ok(plan_targets(
+        &settings_of(tenants, &root.join("audit"), &root.join("age")),
+        &root.join("settings.yaml"),
+        euid(),
+    ))
+}
+
+
+pub fn first_of(plan: &[Result<Target, WriteError>]) -> Result<&Target, Box<dyn std::error::Error>> {
+    Ok(plan.first().ok_or("no target")?.as_ref().map_err(|error| *error)?)
+}
+
+
+#[test]
+fn a_temporary_replaced_before_the_rename_is_refused_and_the_final_name_stays() -> TestResult {
+    let doubles: [fn(&OwnedFd, &str) -> io::Result<File>; PAIR] = [create_then_swap_for_symlink, create_then_swap_for_file];
+    doubles.iter().try_for_each(|create| {
+        let dir = tempfile::tempdir()?;
+        let path = old_file(dir.path())?;
+        fs::write(dir.path().join("victim"), OLD)?;
+        let target = target_in(dir.path(), "snap.json")?;
+        let steps = Steps {
+            create: *create,
+            ..REAL_STEPS
+        };
+        let result = write_with(&collected_of(PAIR), now()?, &target, &steps, Limits::default().max_bytes);
+        assert_eq!(result, Err(WriteError::TempSwapped));
+        assert_eq!(fs::read(&path)?, OLD);
+        assert!(!fs::symlink_metadata(&path)?.file_type().is_symlink());
+        assert_eq!(fs::read(dir.path().join("victim"))?, OLD);
+        assert_eq!(names(dir.path())?, vec!["snap.json".to_owned(), "victim".to_owned()]);
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })
+}
+
+
+#[test]
+fn a_protected_file_at_the_temporary_name_is_refused_at_plan_and_at_write() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let audit = root.join("audit");
+    fs::write(&audit, b"audit log")?;
+    let ca = root.join("ca.pem");
+    fs::write(&ca, b"ca")?;
+    let settings = settings_of(vec![tenant(&root.join("snap.json"), &ca)], &audit, &root.join("age"));
+    let plan = plan_targets(&settings, &root.join("settings.yaml"), euid());
+    let target = first_of(&plan)?;
+    fs::hard_link(&audit, root.join(temp_name("snap.json")))?;
+    assert_eq!(write_snapshot(&collected_of(1), now()?, target), Err(WriteError::TempProtected));
+    assert_eq!(fs::read(&audit)?, b"audit log");
+    assert!(root.join(temp_name("snap.json")).exists());
+    let refused = plan_targets(&settings, &root.join("settings.yaml"), euid());
+    assert!(matches!(refused.first(), Some(Err(WriteError::TempProtected))));
+    assert_eq!(fs::read(&audit)?, b"audit log");
+    Ok(())
+}
+
+
+#[test]
+fn leaves_of_two_tenants_that_resolve_to_one_file_are_refused_before_the_rename() -> TestResult {
+    let doubles: [fn(&OwnedFd, &str) -> io::Result<File>; PAIR] = [create_then_link_rival_temp, create_then_link_rival_final];
+    doubles.iter().try_for_each(|create| {
+        let dir = tempfile::tempdir()?;
+        let plan = pair_plan(dir.path())?;
+        assert!(plan.iter().all(Result::is_ok));
+        let steps = Steps {
+            create: *create,
+            ..REAL_STEPS
+        };
+        let result = write_with(&collected_of(1), now()?, first_of(&plan)?, &steps, Limits::default().max_bytes);
+        assert_eq!(result, Err(WriteError::Collision(0)));
+        assert!(!dir.path().join("a.json").exists());
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })
+}
+
+
+#[test]
+fn a_rival_leaf_that_became_the_same_existing_file_is_refused_at_write() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    fs::write(dir.path().join("a.json"), OLD)?;
+    let plan = pair_plan(dir.path())?;
+    fs::hard_link(dir.path().join("a.json"), dir.path().join("A.json"))?;
+    assert_eq!(write_snapshot(&collected_of(1), now()?, first_of(&plan)?), Err(WriteError::Collision(0)));
+    assert_eq!(fs::read(dir.path().join("a.json"))?, OLD);
+    Ok(())
+}
+
+
+#[test]
+fn two_distinct_leaves_in_one_directory_both_write() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let plan = pair_plan(dir.path())?;
+    let moment = now()?;
+    plan.iter().try_for_each(|result| {
+        write_snapshot(&collected_of(1), moment, result.as_ref().map_err(|error| *error)?)?;
+        Ok::<(), Box<dyn std::error::Error>>(())
+    })?;
+    assert_eq!(names(dir.path())?, vec!["A.json".to_owned(), "a.json".to_owned(), "ca.pem".to_owned()]);
+    Ok(())
+}
+
+
+#[test]
+fn a_name_the_filesystem_refuses_is_a_named_dir_failure_not_absent() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let target = target_in(dir.path(), "snap.json")?;
+    let long = "x".repeat(LEAF_LONG);
+    assert!(matches!(id_at(&target.dir.fd, &long), Err(WriteError::DirFailed(_))));
+    assert_eq!(id_at(&target.dir.fd, "absent")?, None);
+    Ok(())
+}
+
+
+#[test]
+fn a_failing_lookup_in_a_guard_or_a_rival_check_is_a_named_dir_failure() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let mut target = target_in(dir.path(), "snap.json")?;
+    let own = FileId { device: 0, inode: 0 };
+    let long = "x".repeat(LEAF_LONG);
+    let fits_alone = "y".repeat(LEAF_FIT + FIVE * TEN);
+    assert!(matches!(temp_guard(&target.dir.fd, &fits_alone, &[]), Err(WriteError::DirFailed(_))));
+    assert!(matches!(rival_clash(&target.dir.fd, &long, own, "other"), Err(WriteError::DirFailed(_))));
+    assert!(matches!(
+        rival_clash(&target.dir.fd, "snap.json", own, &long),
+        Err(WriteError::DirFailed(_))
+    ));
+    assert!(matches!(
+        rival_clash(&target.dir.fd, "snap.json", own, &fits_alone),
+        Err(WriteError::DirFailed(_))
+    ));
+    target.rivals = vec![long];
+    assert!(matches!(check_rivals(&target, own), Err(WriteError::DirFailed(_))));
     Ok(())
 }
 
