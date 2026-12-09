@@ -1,14 +1,17 @@
 #![cfg(unix)]
 
 
-use crate::stand_in::{reply, spawn_stand_in, Reply, Seen, SERVER_NAME};
+use crate::stand_in::{reply, spawn_stand_in, Hold, Reply, Seen, SERVER_NAME};
 use crate::types::TestResult;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::io::Write;
+use std::sync::mpsc::channel;
 use std::sync::{Arc, LazyLock, Mutex};
+use std::thread::{sleep, spawn};
+use std::time::Duration;
 use tempfile::tempdir;
 use tracing::dispatcher::Dispatch;
 use virt_inventory::error::{FetchError, VsphereReadOnlyError};
@@ -18,7 +21,7 @@ use virt_inventory::limits::{
 };
 use virt_inventory::readonly::MAX_REPORTED;
 use virt_inventory::vsphere_entities::{absorb_object, absorb_page, Entities};
-use virt_inventory::vsphere_fetch::{fetch_vsphere_inventory, VsphereSettings};
+use virt_inventory::vsphere_fetch::{fetch_vsphere_inventory, DropDeadlines, VsphereSettings};
 use virt_inventory::vsphere_roles::{judge, parse_roles, Role};
 
 
@@ -50,6 +53,15 @@ const STATUS_NOT_FOUND: u16 = 404;
 
 
 const TIMEOUT_MS: u64 = 60_000;
+
+
+const DROP_HANG_GUARD: Duration = Duration::from_secs(60);
+
+
+const PRODUCTION_DROP_SECONDS: u64 = 5;
+
+
+const OVER_PRODUCTION_DROP: Duration = Duration::from_secs(6);
 
 
 const SECRET_MODE: u32 = 0o600;
@@ -192,6 +204,10 @@ fn run_with(replies: Vec<Reply>, limits: Limits) -> Result<Shipped, Box<dyn Erro
         cluster: "vc-1".to_owned(),
         timeout_ms: TIMEOUT_MS,
         limits,
+        drop_deadlines: DropDeadlines {
+            destroy_view: DROP_HANG_GUARD,
+            logout: DROP_HANG_GUARD,
+        },
     };
     let outcome = fetch_vsphere_inventory(&settings);
     let seen = stand_in.seen.join().map_err(|_| "stand-in panicked")??;
@@ -830,5 +846,66 @@ fn a_failed_destroy_is_logged_with_fixed_text_and_changes_nothing() -> TestResul
         "{logged}"
     );
     assert!(!logged.contains(MARKER) && !logged.contains(VI_ID) && !logged.contains("p@ss"));
+    Ok(())
+}
+
+
+#[test]
+fn production_builds_five_seconds_for_each_drop_request() -> TestResult {
+    let production = DropDeadlines::default();
+    assert_eq!(production.destroy_view, Duration::from_secs(PRODUCTION_DROP_SECONDS));
+    assert_eq!(production.logout, Duration::from_secs(PRODUCTION_DROP_SECONDS));
+    Ok(())
+}
+
+
+#[test]
+fn slow_drop_replies_succeed_under_the_injected_deadlines() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let writer = buffer.clone();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || Capture(writer.clone()))
+            .finish(),
+    );
+    let (destroy_arrived, destroy_arrival) = channel();
+    let (destroy_release, destroy_held) = channel();
+    let (logout_arrived, logout_arrival) = channel();
+    let (logout_release, logout_held) = channel();
+    let mut replies = flow(vec![reply(OK, b"{}")]);
+    let logout = replies.pop().ok_or("no logout reply")?;
+    let destroy = replies.pop().ok_or("no destroy reply")?;
+    replies.push(Reply {
+        hold: Some(Hold {
+            arrived: destroy_arrived,
+            release: destroy_held,
+        }),
+        ..destroy
+    });
+    replies.push(Reply {
+        hold: Some(Hold {
+            arrived: logout_arrived,
+            release: logout_held,
+        }),
+        ..logout
+    });
+    let releaser = spawn(move || -> Result<(), Box<dyn Error + Send + Sync>> {
+        destroy_arrival.recv()?;
+        sleep(OVER_PRODUCTION_DROP);
+        destroy_release.send(())?;
+        logout_arrival.recv()?;
+        sleep(OVER_PRODUCTION_DROP);
+        logout_release.send(())?;
+        Ok(())
+    });
+    let Shipped { seen, .. } = run_with(replies, Limits::default())?;
+    drop(guard);
+    let logged = String::from_utf8(buffer.lock().map_err(|_| "poisoned")?.clone())?;
+    assert!(!logged.contains("failed"), "{logged}");
+    releaser.join().map_err(|_| "releaser panicked")?.map_err(|error| error.to_string())?;
+    assert!(lines(&seen).contains(&DESTROY_LINE));
+    assert!(lines(&seen).contains(&LOGOUT_LINE));
     Ok(())
 }
