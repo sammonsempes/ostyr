@@ -103,7 +103,7 @@ pub const SYSTEMCTL_PATH: &str = "/usr/bin/systemctl";
 
 
 /// The unit the packages install; the resume of a Stop starts it.
-pub const AGENT_UNIT_NAME: &str = "ostyr-agent.service";
+pub const AGENT_UNIT_NAME: &str = "ostyr-agent-linux.service";
 
 
 pub const AGENT_PACKAGE_NAME: &str = "ostyr-agent";
