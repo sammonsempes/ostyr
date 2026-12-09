@@ -747,3 +747,15 @@ async fn an_authorised_stop_spools_one_success_line_and_a_failed_one_its_word() 
     assert!(!broken.authorised_end.load(Ordering::SeqCst));
     Ok(())
 }
+
+
+#[test]
+fn resume_unit_matches_installer_unit() -> TestResult {
+    let installer = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/agent-linux/install.sh"))?;
+    let declared = installer
+        .lines()
+        .find_map(|line| line.strip_prefix("readonly UNIT_NAME="))
+        .ok_or("UNIT_NAME not found")?;
+    assert_eq!(declared, AGENT_UNIT_NAME);
+    Ok(())
+}
