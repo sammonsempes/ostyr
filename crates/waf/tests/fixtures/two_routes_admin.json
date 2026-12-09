@@ -1,7 +1,7 @@
 {
   "admin": {
     "listen": "unix//run/ostyr-waf/caddy-admin.sock",
-    "@id": "ostyr-e64c5a302c46d1fab1eec3d4c4eaa682",
+    "@id": "ostyr-3074ef8e6dabb5735eb0d4cb856f45b0",
     "config": {
       "persist": false
     }
@@ -67,10 +67,6 @@
                           "for=0.0.0.0"
                         ]
                       }
-                    },
-                    "passive": {
-                      "fail_duration": "30s",
-                      "max_fails": 3
                     }
                   },
                   "headers": {
@@ -120,10 +116,6 @@
                           "for=0.0.0.0"
                         ]
                       }
-                    },
-                    "passive": {
-                      "fail_duration": "30s",
-                      "max_fails": 3
                     }
                   },
                   "headers": {

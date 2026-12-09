@@ -1158,7 +1158,7 @@ caddy_modules_listed() {
 }
 
 waf_state_dirs_are_private() {
-    local work outcome=0 stage directory
+    local work outcome=0 stage directory mask
     mkdir -p "$COMPOSE_DIR/../../target"
     work="$(mktemp -d "$COMPOSE_DIR/../../target/waf-build.XXXXXX")"
     stage="$work/out"
@@ -1168,9 +1168,13 @@ waf_state_dirs_are_private() {
         sed -n '/^build_waf_context() {$/,/^}$/p' "$BUILD_FILE"
         printf 'mkdir -p "%s/target/release"\ntouch "%s/target/release/ostyr-waf"\ncd "%s"\nbuild_waf_context\n' "$work" "$work" "$work"
     } >"$work/functions/run.sh"
-    (umask 022 && bash "$work/functions/run.sh") >"$work/run.log" 2>&1 || outcome=1
-    for directory in waf/admin-state waf/admin-state/admin waf/waf-state waf/waf-state/out waf/waf-state/audit; do
-        [[ "$(stat -c %a "$stage/$directory")" == 700 ]] || outcome=1
+    for mask in 022 077; do
+        rm -rf "$stage" && mkdir -p "$stage/waf"
+        (umask "$mask" && bash "$work/functions/run.sh") >"$work/run-$mask.log" 2>&1 || outcome=1
+        [[ "$(stat -c %a "$stage/waf/bootstrap.json")" == 644 ]] || outcome=1
+        for directory in waf/admin-state waf/admin-state/admin waf/waf-state waf/waf-state/out waf/waf-state/audit; do
+            [[ "$(stat -c %a "$stage/$directory")" == 700 ]] || outcome=1
+        done
     done
     rm -rf "$work"
     [[ "$outcome" -eq 0 ]]
@@ -2260,7 +2264,7 @@ expect "the WAF image builds the pinned Caddy from source, holds ostyr-waf, the 
 expect "the shared Caddy build source pins its environment, versions, go.sum and Go toolchain row, and holds no other file" caddy_build_is_pinned
 expect "the committed caddy list-modules output is the pinned one and holds the CrowdSec bouncer and AppSec modules (layer4 is a named residual)" caddy_modules_listed
 expect "build.sh refuses a Go toolchain whose SHA-256 differs from the pins.tsv row, names and deletes the file" fetch_go_enforces_the_pinned_digest
-expect "build.sh makes the WAF state directories 0700 even under umask 022 (the real staging function run in scratch)" waf_state_dirs_are_private
+expect "build.sh makes the WAF state directories 0700 and bootstrap.json 0644 under umask 022 and 077 (the real staging function run in scratch)" waf_state_dirs_are_private
 expect "the real init.sh writes secrets/waf with the golden routes and settings, a P-256 front certificate for the host alone, exact owners, modes and links, and refuses each deviation" waf_files_match_golden
 expect "the uid pin admits the waf group at 61183 and nothing else in 60706 to 61183" uid_pin_handles_the_waf_range
 expect "the CrowdSec image is pinned: Ubuntu digest, package and hub index digests, no package source, no console, hub baseline and data manifest checked at build" crowdsec_image_is_pinned

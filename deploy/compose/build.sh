@@ -80,6 +80,7 @@ build_waf_context() {
     chmod 0755 "$OUT_DIR/waf/ostyr-waf"
     cp "$COMPOSE_DIR/image/waf.Dockerfile" "$OUT_DIR/waf/Dockerfile"
     cp "$COMPOSE_DIR/image/waf-bootstrap.json" "$OUT_DIR/waf/bootstrap.json"
+    chmod 0644 "$OUT_DIR/waf/bootstrap.json"
 }
 
 if [[ "${1:-}" == crowdsec ]]; then

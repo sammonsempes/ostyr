@@ -1,14 +1,14 @@
 use crate::caddy::{
     Active, Admin, AdminConfig, Apps, Authorities, AutomaticHttps, Automation, CaddyConfig, CaddyRoute, Certificates, ConnectionPolicy, CrowdsecApp,
-    GuardHandler, Handle, Handler, Headers, HealthChecks, Http, IssuerConfig, LoadPem, LocalAuthority, Matcher, Passive, PkiApp, Policy,
-    RequestHeaders, Server, StaticResponse, TlsApp, Transport, TransportTls, Upstream,
+    GuardHandler, Handle, Handler, Headers, HealthChecks, Http, IssuerConfig, LoadPem, LocalAuthority, Matcher, PkiApp, Policy, RequestHeaders,
+    Server, StaticResponse, TlsApp, Transport, TransportTls, Upstream,
 };
 use crate::error::WafError;
 use crate::limits::{
     ACME_MODULE, API_KEY_PLACEHOLDER, APPSEC_HANDLER, APPSEC_MAX_BODY_BYTES, APPSEC_TIMEOUT, APPSEC_URL, CROWDSEC_HANDLER, FILE_LABEL,
     FORWARDED_CLIENT, FORWARDED_FOR_LEGACY, FORWARDED_HEADER, FORWARDED_HEALTH, FRONT_KEY_PLACEHOLDER, HSTS_HEADER, INTERNAL_MODULE, LAPI_URL,
-    LOOP_DETECTED, MAX_FILE_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND, PASSIVE_FAIL_SECONDS, PASSIVE_MAX_FAILS,
-    PORT_SERVER_PREFIX, PROTOCOL_MIN, PROXIED_HEADER, PROXIED_VALUE, SERVER_NAME, SERVER_PROTOCOLS, STATIC_RESPONSE, TRANSPORT_PROTOCOL,
+    LOOP_DETECTED, MAX_FILE_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND, PORT_SERVER_PREFIX, PROTOCOL_MIN,
+    PROXIED_HEADER, PROXIED_VALUE, SERVER_NAME, SERVER_PROTOCOLS, STATIC_RESPONSE, TRANSPORT_PROTOCOL,
 };
 use crate::model::{Budget, Issuer, RawFile, Refusal, Rendered, Route, RouteCount, Tls};
 use crate::order::{cap_listen_ports, cap_rendered, place, route_keys};
@@ -45,10 +45,6 @@ pub fn caddy_route(route: &Route, key: &str, hsts: Option<&str>, crowdsec: bool)
                         uri: route.health_path.clone(),
                         interval: format!("{}s", route.interval_seconds),
                         headers: BTreeMap::from([(FORWARDED_HEADER.to_string(), vec![FORWARDED_HEALTH.to_string()])]),
-                    },
-                    passive: Passive {
-                        fail_duration: format!("{PASSIVE_FAIL_SECONDS}s"),
-                        max_fails: PASSIVE_MAX_FAILS,
                     },
                 },
                 headers: Headers {
