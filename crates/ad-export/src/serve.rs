@@ -1,5 +1,6 @@
 //! The service: signals armed before the first read, the start checks, then one round every interval until a stop.
 
+use crate::audit::{Audit, DECLARED_KEYS};
 use crate::child::child_main;
 use crate::credential::settings_sops;
 use crate::error::ServiceError;
@@ -7,13 +8,14 @@ use crate::isolate::{check_programs, default_isolation_from, CHILD_ARGUMENT};
 use crate::round::{run_round, Context, Round, REAL_ROUND_STEPS};
 use crate::settings::{load_ad_export_settings, AdExportSettings};
 use crate::types::{Classes, ClockFn, WaitFn};
+use core_audit::log::{append_declared, open_file_log};
 use core_config::sops_run::SopsRun;
 use rustix::process::geteuid;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::{Handle, Signals};
 use std::io::{self, stderr, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -149,12 +151,19 @@ pub fn serve_file(path: &Path, environment: Environment) -> Result<(), ServiceEr
     let isolation = default_isolation_from(environment.current).or(Err(ServiceError::ProgramRefused))?;
     check_programs(&isolation).or(Err(ServiceError::ProgramRefused))?;
     let settings = load_ad_export_settings(path)?;
+    let log = open_file_log(Path::new(&settings.audit_file)).map_err(ServiceError::Audit)?;
     let sops = settings_sops(&settings, Arc::new(AtomicUsize::new(0)));
     let started = Instant::now();
     let context = Context {
         isolation,
         sops,
         run: environment.sops,
+    };
+    let append = |entry| append_declared(&log, entry, &DECLARED_KEYS);
+    let failures = AtomicU64::new(0);
+    let audit = Audit {
+        append: &append,
+        failures: &failures,
     };
     let stop = || stopped(&listener);
     let wait = |limit| wait_for_stop(&listener, limit);
@@ -166,6 +175,7 @@ pub fn serve_file(path: &Path, environment: Environment) -> Result<(), ServiceEr
         steps: &REAL_ROUND_STEPS,
         context: &context,
         stop: &stop,
+        audit: &audit,
     };
     let count = settings.tenants.len();
     info!(count, "serving");

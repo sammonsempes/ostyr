@@ -92,4 +92,6 @@ pub enum ServiceError {
     Settings(#[from] core_config::error::ConfigError),
     #[error("logging could not start")]
     Logging,
+    #[error("audit_file_refused: the audit file cannot be opened: {0}")]
+    Audit(#[source] core_audit::error::AuditError),
 }

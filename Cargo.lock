@@ -9,6 +9,7 @@ dependencies = [
  "ad-posture",
  "attack-paths",
  "base64 0.22.1",
+ "core-audit",
  "core-config",
  "core-pg",
  "ldap3",

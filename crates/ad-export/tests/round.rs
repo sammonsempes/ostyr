@@ -1,8 +1,11 @@
 #![cfg(target_os = "linux")]
+#[path = "common/audit.rs"]
+mod audit;
 #[path = "common/types.rs"]
 mod types;
 
 
+use ad_export::audit::Audit;
 use ad_export::collect::{Collected, SearchCounts};
 use ad_export::credential::settings_sops;
 use ad_export::directory::Deadlines;
@@ -17,6 +20,7 @@ use ad_export::settings::{parse_ad_export_settings, AdExportSettings, TenantEntr
 use ad_export::types::Classes;
 use ad_export::write::write_snapshot;
 use ad_posture::limits::Limits;
+use audit::audited;
 use core_config::sops::{placeholder_error, SopsFailure};
 use core_config::sops_run::SopsRun;
 use rustix::process::geteuid;
@@ -197,6 +201,11 @@ fn calls() -> Calls {
 
 
 fn run_with(lab: &Lab, steps: &RoundSteps, stop: &dyn Fn() -> bool, classes: &mut Classes) -> Summary {
+    audited(io::sink(), |audit| run_audited(lab, steps, stop, classes, audit)).0
+}
+
+
+fn run_audited(lab: &Lab, steps: &RoundSteps, stop: &dyn Fn() -> bool, classes: &mut Classes, audit: &Audit) -> Summary {
     let round = Round {
         settings: &lab.settings,
         settings_file: Path::new(&lab.file),
@@ -204,6 +213,7 @@ fn run_with(lab: &Lab, steps: &RoundSteps, stop: &dyn Fn() -> bool, classes: &mu
         steps,
         context: &context_of(lab),
         stop,
+        audit,
     };
     run_round(&round, classes)
 }
@@ -455,10 +465,12 @@ fn a_changed_class_logs_again_and_the_write_kind_is_on_the_line_only() -> TestRe
     let mut classes = Classes::new();
     let first = write_failure(WriteError::RenameFailed(io::ErrorKind::PermissionDenied));
     let second = write_failure(WriteError::SyncFailed(io::ErrorKind::PermissionDenied));
-    let ((), log) = captured(|| {
-        note_failure("t0", 0, first, &mut classes);
-        note_failure("t0", 0, first, &mut classes);
-        note_failure("t0", 0, second, &mut classes);
+    let (((), log), _) = audited(io::sink(), |audit| {
+        captured(|| {
+            note_failure("t0", 0, first, &mut classes, audit);
+            note_failure("t0", 0, first, &mut classes, audit);
+            note_failure("t0", 0, second, &mut classes, audit);
+        })
     });
     assert_eq!(log.matches("the tenant snapshot was not written").count(), TWO);
     assert!(log.contains("PermissionDenied"));
@@ -478,7 +490,9 @@ fn the_info_line_carries_the_counts_and_never_a_secret() -> TestResult {
         null_values: NULLS,
         ..SearchCounts::default()
     };
-    let ((), log) = captured(|| note_success("t0", 0, counts, Duration::from_millis(ELAPSED_MILLIS), &mut classes));
+    let (((), log), _) = audited(io::sink(), |audit| {
+        captured(|| note_success("t0", 0, counts, Duration::from_millis(ELAPSED_MILLIS), &mut classes, audit))
+    });
     [
         format!("entries={ENTRIES}"),
         format!("pages={PAGES}"),
@@ -570,9 +584,10 @@ fn every_failure_has_its_own_class_and_the_kind_stays_out_of_it() -> TestResult 
     assert_eq!(
         Failure {
             class: CLASS_CREDENTIAL,
-            kind: None
+            kind: None,
+            cause: Some("grammar")
         },
-        credential_failure(())
+        credential_failure(sops_error())
     );
     Ok(())
 }

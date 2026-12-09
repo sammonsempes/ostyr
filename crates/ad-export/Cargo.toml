@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 ad-posture = { path = "../ad-posture" }
 base64 = "0.22"
+core-audit = { path = "../core-audit" }
 core-config = { path = "../core-config" }
 core-pg = { path = "../core-pg" }
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }

@@ -1,5 +1,6 @@
 //! One round over the tenants: plan the targets once, then per tenant resolve the secret, search, write, and log one line.
 
+use crate::audit::{record, Audit};
 use crate::collect::{search_domain_with, Collected, SearchCounts};
 use crate::credential::bind_secret;
 use crate::directory::{Deadlines, BIND_SECONDS, CONNECT_SECONDS, TLS_SECONDS};
@@ -12,7 +13,7 @@ use crate::target::{plan_targets, Target};
 use crate::types::{Classes, SearchFn, SecretFn, StopFn, WriteFn};
 use crate::write::{write_snapshot, Written};
 use ad_posture::limits::Limits;
-use core_config::sops::SopsSettings;
+use core_config::sops::{SopsFailure, SopsSettings};
 use core_config::sops_run::SopsRun;
 use secrecy::SecretString;
 use std::io;
@@ -49,6 +50,7 @@ pub struct Round<'a> {
     pub steps: &'a RoundSteps<'a>,
     pub context: &'a Context,
     pub stop: &'a StopFn<'a>,
+    pub audit: &'a Audit<'a>,
 }
 
 
@@ -60,11 +62,12 @@ pub struct Summary {
 }
 
 
-/// The fixed class of a failure and, for a write step, the `io::ErrorKind` that goes on the WARN line only.
+/// The fixed class of a failure and, on the WARN line only, the `io::ErrorKind` of a write step or the fixed label of a credential cause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Failure {
     pub class: &'static str,
     pub kind: Option<io::ErrorKind>,
+    pub cause: Option<&'static str>,
 }
 
 
@@ -128,15 +131,41 @@ pub fn search_failure(outcome: SearchOutcome) -> Failure {
     Failure {
         class: search_class(outcome),
         kind: None,
+        cause: None,
     }
 }
 
 
-/// The secret's error text is never read: the class is all that is logged.
-pub fn credential_failure<Cause>(_cause: Cause) -> Failure {
+/// The fixed label of a SOPS refusal: never the reference, a path or tool output.
+pub fn sops_label(failure: &SopsFailure) -> &'static str {
+    match failure {
+        SopsFailure::Grammar => "grammar",
+        SopsFailure::VaultUnsupported => "vault_unsupported",
+        SopsFailure::File(_) => "file_refused",
+        SopsFailure::Io { step: "sops home", .. } => "home_unreadable",
+        SopsFailure::Io { .. } => "io",
+        SopsFailure::Key(_) => "key_refused",
+        SopsFailure::KeySourceRefused(_) => "key_source_refused",
+        SopsFailure::Target(_) => "target_refused",
+        SopsFailure::ToolRefused(_) => "tool_refused",
+        SopsFailure::Spawn(_) => "spawn",
+        SopsFailure::Timeout => "timeout",
+        SopsFailure::Decrypt { .. } => "decrypt",
+        SopsFailure::TooLarge => "too_large",
+        SopsFailure::Empty => "empty",
+        SopsFailure::NotUtf8 => "not_utf8",
+        SopsFailure::Busy => "busy",
+    }
+}
+
+
+/// The class is always `credential`; the cause is the fixed label of the SOPS refusal.
+pub fn credential_failure(error: CredentialError) -> Failure {
+    let CredentialError::Sops(inner) = error;
     Failure {
         class: CLASS_CREDENTIAL,
         kind: None,
+        cause: Some(sops_label(&inner.kind)),
     }
 }
 
@@ -160,7 +189,7 @@ pub fn write_failure(error: WriteError) -> Failure {
         WriteError::RenameFailed(kind) => ("rename_failed", Some(kind)),
         WriteError::DirSyncFailed(kind) => ("dir_sync_failed", Some(kind)),
     };
-    Failure { class, kind }
+    Failure { class, kind, cause: None }
 }
 
 
@@ -178,21 +207,24 @@ pub fn tenant_result(round: &Round, entry: &TenantEntry, planned: Result<Target,
 }
 
 
-/// A WARN line once per change of class, kept by tenant index.
-pub fn note_failure(tenant: &str, index: usize, failure: Failure, classes: &mut Classes) {
+/// A WARN line and one `failed` audit record once per change of class, kept by tenant index.
+pub fn note_failure(tenant: &str, index: usize, failure: Failure, classes: &mut Classes, audit: &Audit) {
     let changed = classes.insert(index, failure.class) != Some(failure.class);
     let class = failure.class;
-    let kind = failure.kind.map_or_else(String::new, |found| format!("{found:?}"));
+    let cause = failure.cause.map_or_else(String::new, str::to_owned);
+    let kind = failure.kind.map_or(cause, |found| format!("{found:?}"));
     if changed {
         warn!(tenant, class, kind, "the tenant snapshot was not written");
+        record(audit, tenant, Some(class));
     }
 }
 
 
-/// The per-tenant INFO line, and one line when the tenant returns to ok.
-pub fn note_success(tenant: &str, index: usize, counts: SearchCounts, elapsed: Duration, classes: &mut Classes) {
+/// The per-tenant INFO line, and one line and one `ok` audit record when the tenant returns to ok.
+pub fn note_success(tenant: &str, index: usize, counts: SearchCounts, elapsed: Duration, classes: &mut Classes, audit: &Audit) {
     if classes.remove(&index).is_some() {
         info!(tenant, "the tenant snapshot is written again");
+        record(audit, tenant, None);
     }
     let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
     let (entries, pages, references, null_values) = (counts.entries, counts.pages, counts.references, counts.null_values);
@@ -204,11 +236,11 @@ pub fn run_tenant(round: &Round, index: usize, entry: &TenantEntry, planned: Res
     let started = Instant::now();
     match tenant_result(round, entry, planned) {
         Ok(counts) => {
-            note_success(&entry.name, index, counts, started.elapsed(), classes);
+            note_success(&entry.name, index, counts, started.elapsed(), classes, round.audit);
             true
         }
         Err(failure) => {
-            note_failure(&entry.name, index, failure, classes);
+            note_failure(&entry.name, index, failure, classes, round.audit);
             false
         }
     }
