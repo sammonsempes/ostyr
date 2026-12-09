@@ -31,6 +31,7 @@ pub mod sops_file;
 #[cfg(target_os = "linux")]
 pub mod sops_run;
 pub mod strict;
+pub mod thread;
 #[cfg(unix)]
 pub mod trusted_dir;
 #[cfg(unix)]

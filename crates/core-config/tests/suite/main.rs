@@ -19,6 +19,7 @@ mod stop;
 mod strict;
 mod strict_sops;
 mod tenant;
+mod thread_stop;
 mod trusted_dir;
 mod trusted_file;
 mod trusted_program;

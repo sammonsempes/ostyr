@@ -7,8 +7,11 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsStr;
 use std::future::Future;
+use std::io;
 use std::path::Path;
 use std::pin::Pin;
+use std::thread::JoinHandle;
+use tokio::sync::oneshot::Receiver;
 
 
 pub type SecretMap = BTreeMap<String, SecretRef>;
@@ -83,3 +86,18 @@ pub type ReloadBody = Box<dyn FnOnce() + Send + 'static>;
 /// The spawn of the reload thread, injected so that a refused spawn can be tested.
 #[cfg(unix)]
 pub type SpawnFn = fn(ReloadBody) -> std::io::Result<std::thread::JoinHandle<()>>;
+
+
+/// The spawn of a named job thread, injected so that a refused spawn can be tested.
+pub type JobSpawnFn = fn(&'static str, Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>>;
+
+
+/// A stop that reports whether everything it stopped was joined.
+pub type StopBody = Box<dyn FnOnce() -> bool + Send>;
+
+
+/// Where the stop result comes from: already computed inline, or sent by the stop thread.
+pub enum Handover {
+    Inline(bool),
+    Pending(Receiver<bool>),
+}
