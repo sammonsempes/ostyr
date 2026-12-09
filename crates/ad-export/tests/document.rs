@@ -126,6 +126,28 @@ fn a_time_whose_utc_form_leaves_the_range_is_bad_clock() -> TestResult {
 }
 
 
+pub fn utc_year_at(year: i32, month: Month, day: u8, hour: u8, offset_hours: i8) -> Result<OffsetDateTime, Box<dyn std::error::Error>> {
+    Ok(Date::from_calendar_date(year, month, day)?
+        .with_hms(hour, 0, 0)?
+        .assume_offset(UtcOffset::from_hms(offset_hours, 0, 0)?))
+}
+
+
+#[test]
+fn the_utc_year_is_refused_outside_zero_to_9999_at_both_ends() -> TestResult {
+    let below = utc_year_at(0, Month::January, 1, 0, 1)?;
+    let first = utc_year_at(0, Month::January, 1, 0, 0)?;
+    let last = utc_year_at(LAST_YEAR, Month::December, LAST_DAY, HOUR_BEFORE_MIDNIGHT, 0)?;
+    let above = utc_year_at(LAST_YEAR, Month::December, LAST_DAY, HOUR_BEFORE_MIDNIGHT, NEGATIVE_TWO_HOURS)?;
+    assert_eq!(captured_text(below), Err(WriteError::BadClock));
+    assert_eq!(captured_text(first)?, "0000-01-01T00:00:00Z");
+    assert_eq!(captured_text(last)?, "9999-12-31T23:00:00Z");
+    assert_eq!(captured_text(above), Err(WriteError::BadClock));
+    assert_eq!(build_document(&collected_of(vec![b"{}".to_vec()]), below), Err(WriteError::BadClock));
+    Ok(())
+}
+
+
 #[test]
 fn an_entry_that_is_not_one_object_is_refused_and_nothing_is_built() -> TestResult {
     let now = sample_now()?;

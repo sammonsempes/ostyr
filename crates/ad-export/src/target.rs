@@ -2,6 +2,7 @@
 
 use crate::error::WriteError;
 use crate::settings::AdExportSettings;
+use crate::write::temp_name;
 use core_config::trusted_dir::{open_trusted_dir, TrustedDirError};
 use rustix::fs::{fstat, stat, statat, AtFlags, FileType};
 use rustix::io::Errno;
@@ -36,6 +37,9 @@ pub struct Target {
     pub leaf: String,
     pub dir_id: FileId,
     pub existing: Option<FileId>,
+    pub index: usize,
+    pub rivals: Vec<String>,
+    pub protected: Vec<FileId>,
 }
 
 
@@ -91,6 +95,9 @@ pub fn open_target(path: &Path, euid: u32) -> Result<Target, WriteError> {
             inode: facts.st_ino,
         },
         existing,
+        index: 0,
+        rivals: Vec::new(),
+        protected: Vec::new(),
     })
 }
 
@@ -130,7 +137,81 @@ pub fn protected_ids(settings: &AdExportSettings, settings_file: &Path) -> Vec<F
 }
 
 
-/// One result per tenant, in order: each directory opened again now, then the identities compared across the whole round.
+/// The identity of the entry at `name` without following a link; absent is `None`, any other failure is `dir_failed`.
+pub fn id_at(dir: &OwnedFd, name: &str) -> Result<Option<FileId>, WriteError> {
+    match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(found) => Ok(Some(FileId {
+            device: found.st_dev,
+            inode: found.st_ino,
+        })),
+        Err(errno) if errno == Errno::NOENT => Ok(None),
+        Err(errno) => Err(dir_errno(errno)),
+    }
+}
+
+
+/// Whatever sits at the temporary name must not be a protected file: it would be unlinked.
+pub fn temp_guard(dir: &OwnedFd, leaf: &str, protected: &[FileId]) -> Result<(), WriteError> {
+    match id_at(dir, &temp_name(leaf))? {
+        Some(id) if protected.contains(&id) => Err(WriteError::TempProtected),
+        _ => Ok(()),
+    }
+}
+
+
+/// Another tenant's leaf in this directory resolves to the file about to be renamed in, or to our final file (case-folding directory).
+pub fn rival_clash(dir: &OwnedFd, leaf: &str, temp_id: FileId, rival: &str) -> Result<bool, WriteError> {
+    let own_final = id_at(dir, leaf)?;
+    let rival_final = id_at(dir, rival)?;
+    let rival_temp = id_at(dir, &temp_name(rival))?;
+    Ok(rival_temp == Some(temp_id) || rival_final == Some(temp_id) || (rival_final.is_some() && rival_final == own_final))
+}
+
+
+/// Just before the rename: no other tenant's planned leaf in this directory resolves to this write's file.
+pub fn check_rivals(target: &Target, temp_id: FileId) -> Result<(), WriteError> {
+    let clashes = target
+        .rivals
+        .iter()
+        .map(|rival| rival_clash(&target.dir.fd, &target.leaf, temp_id, rival))
+        .collect::<Result<Vec<bool>, WriteError>>()?;
+    (!clashes.iter().any(|clash| *clash))
+        .then_some(())
+        .ok_or(WriteError::Collision(target.index))
+}
+
+
+/// The leaves of the other tenants planned in the same directory.
+pub fn rivals_of(index: usize, dir_id: FileId, leaves: &[Option<(FileId, String)>]) -> Vec<String> {
+    leaves
+        .iter()
+        .enumerate()
+        .filter(|(other, _)| *other != index)
+        .filter_map(|(_, found)| found.as_ref())
+        .filter(|(rival_dir, _)| *rival_dir == dir_id)
+        .map(|(_, leaf)| leaf.clone())
+        .collect()
+}
+
+
+/// A target that passed the round's identity checks, now carrying what the write re-checks before its rename.
+pub fn settle(
+    mut target: Target,
+    index: usize,
+    collided: bool,
+    leaves: &[Option<(FileId, String)>],
+    protected: &[FileId],
+) -> Result<Target, WriteError> {
+    (!collided).then_some(()).ok_or(WriteError::Collision(index))?;
+    target.index = index;
+    target.rivals = rivals_of(index, target.dir_id, leaves);
+    target.protected = protected.to_vec();
+    temp_guard(&target.dir.fd, &target.leaf, &target.protected)?;
+    Ok(target)
+}
+
+
+/// One result per tenant, in order: each directory opened again now, the identities compared across the whole round, the rivals and protected files carried for the write.
 pub fn plan_targets(settings: &AdExportSettings, settings_file: &Path, euid: u32) -> Vec<Result<Target, WriteError>> {
     let opened: Vec<Result<Target, WriteError>> = settings
         .tenants
@@ -151,10 +232,14 @@ pub fn plan_targets(settings: &AdExportSettings, settings_file: &Path, euid: u32
             })
         })
         .collect();
+    let leaves: Vec<Option<(FileId, String)>> = opened
+        .iter()
+        .map(|result| result.as_ref().ok().map(|target| (target.dir_id, target.leaf.clone())))
+        .collect();
     opened
         .into_iter()
         .zip(collides)
         .enumerate()
-        .map(|(index, (result, collided))| result.and_then(|target| (!collided).then_some(target).ok_or(WriteError::Collision(index))))
+        .map(|(index, (result, collided))| result.and_then(|target| settle(target, index, collided, &leaves, &protected)))
         .collect()
 }

@@ -50,6 +50,10 @@ pub enum WriteError {
     Collision(usize),
     #[error("temp_refused: {0}")]
     TempRefused(std::io::ErrorKind),
+    #[error("temp_swapped: the temporary file was replaced before the rename")]
+    TempSwapped,
+    #[error("temp_protected: the temporary file name is a protected file")]
+    TempProtected,
     #[error("mode_failed: {0}")]
     ModeFailed(std::io::ErrorKind),
     #[error("write_failed: {0}")]

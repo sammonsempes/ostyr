@@ -20,12 +20,16 @@ pub const ENTRIES_FIELD: &[u8] = b",\"entries\":[";
 pub const ENTRIES_CLOSE: &[u8] = b"]";
 
 
+pub const LAST_YEAR: i32 = 9999;
+
+
 pub const ENTRY_SEPARATOR: [u8; 1] = *b",";
 
 
-/// `now` in UTC, whole seconds, RFC 3339; a time whose UTC form leaves the supported range is `bad_clock`.
+/// `now` in UTC, whole seconds, RFC 3339; a UTC year outside 0 to 9999 (RFC 3339 cannot write it back) is `bad_clock`.
 pub fn captured_text(now: OffsetDateTime) -> Result<String, WriteError> {
     let utc = now.checked_to_offset(UtcOffset::UTC).ok_or(WriteError::BadClock)?;
+    (0..=LAST_YEAR).contains(&utc.year()).then_some(()).ok_or(WriteError::BadClock)?;
     Ok(format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
         utc.year(),
