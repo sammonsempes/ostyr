@@ -287,9 +287,13 @@ readonly WAF_UID_CEILING=61183
 readonly GROUP_WAF="waf wafapply"
 readonly GROUP_CROWDSEC="crowdsec crowdsecinit"
 readonly CROWDSEC_UID=61182
+readonly NEW_BLOCK_FLOOR=61150
+readonly NEW_BLOCK_CEILING=61181
+readonly NEW_BLOCK_UIDS=""
 
 uid_lines_are_valid() {
-    awk -v group=" $GROUP_65532 " -v wafgroup=" $GROUP_WAF " -v csgroup=" $GROUP_CROWDSEC " -v csUid="$CROWDSEC_UID" -v floor="$UID_FLOOR" -v ceiling="$UID_CEILING" -v wafFloor="$WAF_UID_FLOOR" -v wafCeiling="$WAF_UID_CEILING" '
+    local table="${1-$NEW_BLOCK_UIDS}"
+    awk -v table=" $table " -v blockFloor="$NEW_BLOCK_FLOOR" -v blockCeiling="$NEW_BLOCK_CEILING" -v group=" $GROUP_65532 " -v wafgroup=" $GROUP_WAF " -v csgroup=" $GROUP_CROWDSEC " -v csUid="$CROWDSEC_UID" -v floor="$UID_FLOOR" -v ceiling="$UID_CEILING" -v wafFloor="$WAF_UID_FLOOR" -v wafCeiling="$WAF_UID_CEILING" '
         {
             if ($3 == "-") {
                 if ($2 == "ostyr-platform:local" && $1 != "platform" && $1 != "web") bad = 1
@@ -298,7 +302,11 @@ uid_lines_are_valid() {
             split($3, parts, ":")
             uid = parts[1] + 0
             if (parts[1] !~ /^[0-9]+$/ || parts[1] != parts[2]) bad = 1
-            if (uid >= wafFloor && uid <= wafCeiling) {
+            if (uid >= blockFloor && uid <= blockCeiling) {
+                if (index(table, " " $1 "=" uid " ") == 0) bad = 1
+                if (uid in seen) bad = 1
+                seen[uid] = 1
+            } else if (uid >= wafFloor && uid <= wafCeiling) {
                 if (!((uid == wafCeiling && index(wafgroup, " " $1 " ") > 0) || (uid == csUid && index(csgroup, " " $1 " ") > 0))) bad = 1
             } else if (uid == 65532) {
                 if (index(group, " " $1 " ") == 0) bad = 1
@@ -321,6 +329,18 @@ uid_pin_handles_the_waf_range() {
     uid_lines_are_valid <<<"$good" && uid_lines_are_valid <<<$'waf x 61183:61183' \
         && ! uid_lines_are_valid <<<$'other x 61183:61183' && ! uid_lines_are_valid <<<$'waf x 60706:60706' && ! uid_lines_are_valid <<<$'waf x 61000:61000' \
         && ! uid_lines_are_valid <<<$'waf x 61184:61184' && ! uid_lines_are_valid <<<$'waf x 61183:61182'
+}
+
+uid_pin_handles_the_new_block() {
+    local table="alpha=61181 beta=61180"
+    uid_lines_are_valid "$table" <<<$'alpha x 61181:61181\nbeta x 61180:61180\nweb x 65532:65532' \
+        && ! uid_lines_are_valid "" <<<$'alpha x 61181:61181' && ! uid_lines_are_valid "$table" <<<$'gamma x 61181:61181' \
+        && ! uid_lines_are_valid "$table" <<<$'alpha x 61180:61180' && ! uid_lines_are_valid "$table" <<<$'alpha x 61181:61181\nbeta x 61181:61181' \
+        && ! uid_lines_are_valid "$table" <<<$'alpha x 61181:61181\nbeta x 61181:61181\nweb x 65532:65532' \
+        && ! uid_lines_are_valid "$table" <<<$'alpha x 61180:61180\nbeta x 61181:61181' && ! uid_lines_are_valid "$table" <<<$'alpha x 61181:61181\nalpha2 x 61181:61181' \
+        && ! uid_lines_are_valid "$table" <<<$'alpha x 61149:61149' && ! uid_lines_are_valid "$table" <<<$'alpha x 61182:61182' \
+        && ! uid_lines_are_valid "$table" <<<$'hunt x 61181:61181' && ! uid_lines_are_valid "$table" <<<$'alpha x 61181:61180' \
+        && ! uid_lines_are_valid "$table" <<<$'alpha x 61500:61500' && ! uid_lines_are_valid "$table" <<<$'alpha x 60705:60705'
 }
 
 readonly CROWDSEC_DOCKERFILE="${STATIC_TEST_CROWDSEC_DOCKERFILE:-$COMPOSE_DIR/image/crowdsec.Dockerfile}"
@@ -2265,6 +2285,7 @@ expect "the real init.sh writes secrets/waf with the golden routes and settings,
 expect "the uid pin admits the waf group at 61183 and nothing else in 60706 to 61183" uid_pin_handles_the_waf_range
 expect "the CrowdSec image is pinned: Ubuntu digest, package and hub index digests, no package source, no console, hub baseline and data manifest checked at build" crowdsec_image_is_pinned
 expect "the CrowdSec configuration is offline: no online client, no console, no hub update at start, Prometheus off, stdout, LAPI and AppSec on 172.29.75.11, no decisions" crowdsec_offline
+expect "the uid pin admits 61150 to 61181 for the listed names at their own uid only, each uid once, and refuses 61149, 61182 and every other uid" uid_pin_handles_the_new_block
 expect "the CrowdSec uid 61182 joins the 60706 to 61183 range for crowdsec and crowdsecinit only and is the only uid of the image" crowdsec_uid_pinned
 expect "init.sh makes the zitadel certificate, masterkey, database password, database file and placeholders" zitadel_init_secrets_are_made
 expect "the zitadel PostgreSQL role has no privilege, a connection limit, its own database and one hba line on its own network" zitadel_postgres_role_is_least_privilege
