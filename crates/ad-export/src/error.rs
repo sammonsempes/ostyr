@@ -31,6 +31,38 @@ pub enum CliError {
 }
 
 
+/// Why one snapshot was not written: fixed text and an `io::ErrorKind` at most, never a path or entry bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum WriteError {
+    #[error("bad_entry: an entry is not one JSON object")]
+    BadEntry,
+    #[error("over_cap: the document is above the reader's byte cap")]
+    OverCap,
+    #[error("bad_clock: the capture time has no UTC form")]
+    BadClock,
+    #[error("bad_target: the snapshot file name is not a plain regular file name")]
+    BadTarget,
+    #[error("dir_refused: {0}")]
+    DirRefused(&'static str),
+    #[error("dir_failed: {0}")]
+    DirFailed(std::io::ErrorKind),
+    #[error("collision: settings.tenants[{0}].snapshot_file is another tenant's file or a protected file")]
+    Collision(usize),
+    #[error("temp_refused: {0}")]
+    TempRefused(std::io::ErrorKind),
+    #[error("mode_failed: {0}")]
+    ModeFailed(std::io::ErrorKind),
+    #[error("write_failed: {0}")]
+    WriteFailed(std::io::ErrorKind),
+    #[error("sync_failed: {0}")]
+    SyncFailed(std::io::ErrorKind),
+    #[error("rename_failed: {0}")]
+    RenameFailed(std::io::ErrorKind),
+    #[error("dir_sync_failed: {0} (the new file is in place)")]
+    DirSyncFailed(std::io::ErrorKind),
+}
+
+
 /// Why the binary could not finish: the isolation program, or a refused write of the outcome line.
 #[derive(Debug, Error)]
 pub enum EntryError {

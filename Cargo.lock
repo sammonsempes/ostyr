@@ -7,6 +7,7 @@ name = "ad-export"
 version = "0.0.0"
 dependencies = [
  "ad-posture",
+ "attack-paths",
  "base64 0.22.1",
  "core-config",
  "core-pg",
@@ -21,6 +22,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tokio-rustls",
  "tracing",
