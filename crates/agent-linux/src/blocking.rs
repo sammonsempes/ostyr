@@ -61,6 +61,12 @@ pub const PRE_RELEASE_THREAD: &str = "osquery-prerel";
 pub const POST_RELEASE_THREAD: &str = "osquery-postrel";
 
 
+pub const OUTCOME_SITE: &str = "outcome_append";
+
+
+pub const OUTCOME_THREAD: &str = "outcome-line";
+
+
 /// The failure of one site as the crate's error, with the site name.
 pub fn blocking_error(site: &'static str, source: BlockingError) -> SourceError {
     SourceError::Blocking { site, source }

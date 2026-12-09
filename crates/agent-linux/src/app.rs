@@ -1,7 +1,7 @@
 use crate::blocking::{on_thread, STATE_SITE, STATE_THREAD};
 use crate::capabilities::{announce, read_bounded, SYSTEM_ROOT};
 use crate::cursor::open_state_dir;
-use crate::dispatch::{admin_execute_fn, admin_queue, run_admin_worker, run_with_admin, until_end, AdminEnv};
+use crate::dispatch::{admin_execute_fn, admin_queue, outcome_sink, run_admin_worker, run_with_admin, until_end, AdminEnv};
 use crate::error::SourceError;
 use crate::exec_events::{now_text, system_offset, ExecSink};
 use crate::exec_probe::{end_on_spool_error, run_exec_controller, spawn_thread, stop_exec_controller, Controller, ProbeEnv, PRODUCTION_PROBE};
@@ -254,6 +254,7 @@ pub async fn run_linux_with(
         quarantine_audit,
     );
     let admin_audit = shared_log_audit(&log);
+    let outcomes = outcome_sink(&paths, &shared);
     let admin_env = AdminEnv {
         run: run_nft,
         nft: Path::new(NFT_PATH),
@@ -267,6 +268,7 @@ pub async fn run_linux_with(
         reboot: &reboot_env,
         stop: &stop_env,
         quarantine: &quarantine_env,
+        outcomes: &outcomes,
     };
     let stopping = AtomicBool::new(false);
     let admin = run_admin_worker(admin_orders, &admin_env, &stopping);

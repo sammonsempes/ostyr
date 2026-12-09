@@ -1,4 +1,4 @@
-use crate::types::{PackageRunFn, ReadFn, ReleaseFn, SpoolLock, StampFn, StatFn, UpdateRunFn};
+use crate::types::{PackageRunFn, ReadFn, ReleaseFn, SharedSource, SpoolLock, StampFn, StatFn, UpdateRunFn};
 use agent_channel::types::SpawnFn;
 use linux_fim::model::WatchSets;
 use patch_inventory::model::Limits;
@@ -8,7 +8,9 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use time::OffsetDateTime;
 
 
 pub const SETTINGS_SECTION: &str = "agent_linux";
@@ -829,4 +831,16 @@ pub struct ItemJson {
 #[derive(Debug, Deserialize)]
 pub struct ListingJson {
     pub nftables: Vec<Box<serde_json::value::RawValue>>,
+}
+
+
+/// Where the admin worker appends its command outcome lines: the live cap, the shared spool lock and paths, the clock and the failure counter.
+pub struct OutcomeSink {
+    pub settings: SharedSource,
+    pub lock: SpoolLock,
+    pub spool: PathBuf,
+    pub sending: PathBuf,
+    pub now: fn() -> OffsetDateTime,
+    pub failed: AtomicU64,
+    pub spawn: SpawnFn,
 }
