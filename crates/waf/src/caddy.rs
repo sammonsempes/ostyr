@@ -258,6 +258,8 @@ pub struct GuardHandler {
 pub struct StaticResponse {
     pub handler: &'static str,
     pub status_code: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub headers: Option<BTreeMap<String, Vec<String>>>,
 }
 
 

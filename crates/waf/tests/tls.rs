@@ -129,7 +129,7 @@ fn the_server_listens_on_443_with_a_tls_12_floor_and_redirects() -> Result<(), B
     );
     assert_eq!(
         value.pointer("/apps/http/servers/main/automatic_https"),
-        Some(&json!({"disable_redirects": false}))
+        Some(&json!({"disable_redirects": true}))
     );
     Ok(())
 }

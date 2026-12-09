@@ -178,6 +178,18 @@ pub const DOUBLE_SLASH: &str = "//";
 pub const NOT_FOUND: u16 = 404;
 
 
+pub const REDIRECT_STATUS: u16 = 308;
+
+
+pub const REDIRECT_SERVER_NAME: &str = "redirect80";
+
+
+pub const LOCATION_HEADER: &str = "Location";
+
+
+pub const REDIRECT_LOCATION: &str = "https://{http.request.host}{http.request.uri}";
+
+
 pub const STATIC_RESPONSE: &str = "static_response";
 
 

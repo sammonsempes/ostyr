@@ -341,7 +341,7 @@ fn a_matching_chain_renders_a_placeholder_and_keeps_the_key_apart() -> Result<()
     assert_eq!(json.matches(FRONT_KEY_PLACEHOLDER).count(), 1);
     assert!(json.contains("\"load_pem\""));
     assert!(json.contains("\"disable_certificates\": true"));
-    assert!(json.contains("\"disable_redirects\": false"));
+    assert!(json.contains("\"disable_redirects\": true"));
     assert!(!json.contains("\"automation\""));
     assert!(!json.contains("\"policies\""));
     assert!(!json.contains("acme"));
