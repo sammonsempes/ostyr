@@ -3,9 +3,10 @@ use crate::console::{
     account_environment, begin_close, check_input_len, check_session_label, close_on_drop, command_line, console_size, coordinates, directory_text,
     session_environment, shell_start_error, wide_null, DIRECTORY_UNITS, OUTPUT_CHUNK_BYTES, PIPE_BUFFER_BYTES, SHELL_PROGRAM_NAME,
 };
-use crate::shell_token::{process_token_facts, shell_token_facts, ShellToken};
+use crate::shell_token::{open_shell_token, process_token_facts, shell_token_facts, ShellToken};
 use crate::shell_token_judge::check_child_token;
-use crate::types::{AssignHook, CloseState, ConsoleError, ConsoleSize};
+use crate::shell_token_types::TokenFacts;
+use crate::types::{AssignHook, CloseState, ConsoleError, ConsoleSize, TokenSource};
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -74,9 +75,6 @@ const RESUME_FAILED: u32 = u32::MAX;
 
 
 const NO_DESKTOP: &str = "";
-
-
-const LOW_WORD_MASK: u32 = 0xFFFF;
 
 
 const ONE_PRIVILEGE: u32 = 1;
@@ -327,7 +325,7 @@ fn create_shell(launch: &mut Launch, attributes: &mut AttributeList, token: Opti
                     &mut information,
                 )
             }
-            .map_err(|error| shell_start_error("CreateProcessAsUserW", error.code().0.cast_unsigned() & LOW_WORD_MASK))?;
+            .map_err(|error| shell_start_error("CreateProcessAsUserW", error.code().0.cast_unsigned()))?;
         }
         None => {
             // SAFETY: the buffers are NUL terminated and outlive the call, the startup structure is the extended form `cb` announces.
@@ -404,21 +402,21 @@ pub fn spawn_session_with(columns: u32, rows: u32, label: &str, hook: AssignHook
 
 
 /// Starts `cmd.exe /D` with the judged primary token of the shell account (`CreateProcessAsUserW`) in the pseudo-console and job of `spawn_session`.
-pub fn spawn_shell_session(columns: u32, rows: u32, label: &str, token: ShellToken, temp_directory: &str) -> Result<Session, ConsoleError> {
-    spawn_shell_session_with(columns, rows, label, token, temp_directory, no_assignment_fault)
+pub fn spawn_shell_session(columns: u32, rows: u32, label: &str, temp_directory: &str) -> Result<Session, ConsoleError> {
+    spawn_shell_session_with(columns, rows, label, open_shell_token, temp_directory, no_assignment_fault)
 }
 
 
-/// `spawn_shell_session` with the assignment hook of `spawn_session_with`; the token and its logon session end with the session.
+/// `spawn_shell_session` with a token source and the assignment hook of `spawn_session_with`; the token and its logon session end with the session.
 pub fn spawn_shell_session_with(
     columns: u32,
     rows: u32,
     label: &str,
-    token: ShellToken,
+    source: TokenSource,
     temp_directory: &str,
     hook: AssignHook,
 ) -> Result<Session, ConsoleError> {
-    spawn_with(columns, rows, label, hook, Some((token, temp_directory)))
+    spawn_with(columns, rows, label, hook, Some((source, temp_directory)))
 }
 
 
@@ -463,13 +461,16 @@ fn enable_spawn_privileges() -> Result<(), ConsoleError> {
 
 
 fn verify_child(token: &ShellToken, started: &Started) -> Result<(), ConsoleError> {
-    let judged = shell_token_facts(token)?;
+    let judged = TokenFacts {
+        user: token.user.clone(),
+        ..shell_token_facts(token)?
+    };
     let child = process_token_facts(&started.process)?;
     Ok(check_child_token(&judged, &child)?)
 }
 
 
-fn spawn_with(columns: u32, rows: u32, label: &str, hook: AssignHook, account: Option<(ShellToken, &str)>) -> Result<Session, ConsoleError> {
+fn spawn_with(columns: u32, rows: u32, label: &str, hook: AssignHook, account: Option<(TokenSource, &str)>) -> Result<Session, ConsoleError> {
     let size = console_size(columns, rows)?;
     check_session_label(label)?;
     let system = system_directory()?;
@@ -486,10 +487,10 @@ fn spawn_with(columns: u32, rows: u32, label: &str, hook: AssignHook, account: O
         environment,
     };
     account.iter().try_for_each(|_| enable_spawn_privileges())?;
+    let token = account.map(|(source, _)| source()).transpose()?;
     let ends = open_console(size)?;
     let mut attributes = attribute_list(*ends.console)?;
     let job = create_job()?;
-    let token = account.map(|(shell_token, _)| shell_token);
     let started = create_shell(&mut launch, &mut attributes, token.as_ref().map(|shell_token| &shell_token.handle))?;
     let joined = token
         .iter()

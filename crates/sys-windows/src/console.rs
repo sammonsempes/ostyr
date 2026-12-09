@@ -262,21 +262,37 @@ pub fn coordinates(size: ConsoleSize) -> (i16, i16) {
 pub const ERROR_DLL_INIT_FAILED: u32 = 1114;
 
 
-/// The status a process exits with when its window station or desktop cannot be initialised (`STATUS_DLL_INIT_FAILED`).
-pub const STATUS_DLL_INIT_FAILED: u32 = 0xC000_0142;
-
-
 /// The Win32 code of a missing privilege (`ERROR_PRIVILEGE_NOT_HELD`).
 pub const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
 
 
-/// Names a failed start of the shell as the shell account: a desktop heap failure and a missing privilege get their own variant.
-pub fn shell_start_error(operation: &'static str, code: u32) -> ConsoleError {
-    match code {
-        ERROR_DLL_INIT_FAILED | STATUS_DLL_INIT_FAILED => ConsoleError::DesktopUnavailable { code },
+/// The high word of an `HRESULT_FROM_WIN32` value (`FACILITY_WIN32` with the error severity bit set).
+pub const WIN32_HRESULT_HIGH_WORD: u32 = 0x8007;
+
+
+const HIGH_WORD_SHIFT: u32 = 16;
+
+
+const LOW_WORD_MASK: u32 = 0xFFFF;
+
+
+/// The Win32 code of an error value: an `HRESULT_FROM_WIN32` form gives its low word, any other value stays as it is.
+pub fn win32_code(value: u32) -> u32 {
+    if value >> HIGH_WORD_SHIFT == WIN32_HRESULT_HIGH_WORD {
+        value & LOW_WORD_MASK
+    } else {
+        value
+    }
+}
+
+
+/// Names a failed start of the shell as the shell account: a desktop heap failure and a missing privilege get their own variant, any other value keeps its number.
+pub fn shell_start_error(operation: &'static str, value: u32) -> ConsoleError {
+    match win32_code(value) {
+        ERROR_DLL_INIT_FAILED => ConsoleError::DesktopUnavailable { code: value },
         ERROR_PRIVILEGE_NOT_HELD => ConsoleError::MissingPrivilege {
             name: "SeAssignPrimaryTokenPrivilege or SeIncreaseQuotaPrivilege",
         },
-        other => ConsoleError::Windows { operation, code: other },
+        _ => ConsoleError::Windows { operation, code: value },
     }
 }

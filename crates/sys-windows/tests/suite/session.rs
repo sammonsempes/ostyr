@@ -8,10 +8,13 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 use sys_windows::console::{session_environment, INPUT_CHUNK_BYTES};
+use sys_windows::process_native::process_list;
 use sys_windows::session::{
-    close_console, job_limits, process_id, read_output, resize_console, shell_in_job, spawn_session, spawn_session_with, write_input, Session,
-    ACTIVE_PROCESS_LIMIT, INHERIT_HANDLES,
+    close_console, job_limits, no_assignment_fault, process_id, read_output, resize_console, shell_in_job, spawn_session, spawn_session_with,
+    spawn_shell_session_with, write_input, Session, ACTIVE_PROCESS_LIMIT, INHERIT_HANDLES,
 };
+use sys_windows::shell_token::{caller_token_claiming, ShellToken};
+use sys_windows::shell_token_types::ShellTokenError;
 use sys_windows::types::ConsoleError;
 
 
@@ -92,6 +95,15 @@ const INHERIT_MARKER: &str = "inherit-probe=";
 
 
 const SPAWNER_MARKER: &str = "spawner-saw=";
+
+
+const WRONG_USER_MARKER: &str = "wrong-user-saw=";
+
+
+const CLAIMED_USER: &str = "S-1-5-21-1-2-3-1001";
+
+
+const TEMP_DIRECTORY: &str = "C:\\Windows\\Temp";
 
 
 fn fault_with_the_process_id(process_id_value: u32) -> Result<(), u32> {
@@ -484,6 +496,50 @@ fn inheritance_probe() -> TestResult {
         .ok_or("no handle value")?;
     let verdict = if holds_inheritable_pipe(value) { "open" } else { "closed" };
     writeln!(std::io::stdout(), "{INHERIT_MARKER}{verdict}")?;
+    Ok(())
+}
+
+
+fn caller_token_of_another_user() -> Result<ShellToken, ShellTokenError> {
+    caller_token_claiming(CLAIMED_USER)
+}
+
+
+fn shell_children() -> Result<usize, Box<dyn std::error::Error>> {
+    let own = std::process::id();
+    let list = process_list()?;
+    Ok(list
+        .entries
+        .iter()
+        .filter(|entry| entry.parent_pid == own && entry.name.eq_ignore_ascii_case("cmd.exe"))
+        .count())
+}
+
+
+#[test]
+#[ignore = "helper started by the_entry_point_refuses_a_shell_of_another_user"]
+fn wrong_user_probe() -> TestResult {
+    let verdict = match spawn_shell_session_with(COLUMNS, ROWS, LABEL, caller_token_of_another_user, TEMP_DIRECTORY, no_assignment_fault) {
+        Err(ConsoleError::Token(ShellTokenError::ChildToken { what })) => format!("refused-{what}"),
+        Err(other) => format!("other-{other}"),
+        Ok(_) => "started".to_string(),
+    };
+    let left = (0..POLL_ATTEMPTS)
+        .find_map(|_| {
+            std::thread::sleep(Duration::from_millis(POLL_MILLIS));
+            shell_children().ok().filter(|count| *count == 0)
+        })
+        .map_or_else(|| "some".to_string(), |count| count.to_string());
+    writeln!(std::io::stdout(), "{WRONG_USER_MARKER}{verdict}/{left}")?;
+    Ok(())
+}
+
+
+#[test]
+fn the_entry_point_refuses_a_shell_of_another_user() -> TestResult {
+    let text = run_guarded(&["--ignored", "--exact", "session::wrong_user_probe", "--nocapture"])?;
+    let verdict = marker_value(&text, WRONG_USER_MARKER).ok_or_else(|| format!("no verdict in {text:?}"))?;
+    assert_eq!(verdict, "refused-user/0", "{text}");
     Ok(())
 }
 

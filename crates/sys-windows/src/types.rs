@@ -176,6 +176,11 @@ pub struct JobLaunch {
 pub type AssignHook = fn(u32) -> Result<(), u32>;
 
 
+/// Where a shell session gets its token: production passes `open_shell_token`, a test passes a source of its own.
+#[cfg(windows)]
+pub type TokenSource = fn() -> Result<crate::shell_token::ShellToken, crate::shell_token_types::ShellTokenError>;
+
+
 /// The injected steps of a job spawn: the assignment hook, an action right after `CreateProcessW` and one right after the inherit flags are cleared (tests start a sibling process in them).
 #[derive(Clone, Copy)]
 pub struct SpawnHooks {

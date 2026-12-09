@@ -3,8 +3,6 @@
 use std::io::Write;
 #[cfg(windows)]
 use sys_windows::session::{close_console, job_limits, process_id, read_output, shell_in_job, spawn_shell_session, write_input};
-#[cfg(windows)]
-use sys_windows::shell_token::open_shell_token;
 
 
 #[cfg(windows)]
@@ -38,9 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let temp = arguments.next().ok_or("usage: shell_session <temp-directory> <command>...")?;
     let commands_file = arguments.next().ok_or("usage: shell_session <temp-directory> <commands-file>")?;
     let commands: Vec<String> = std::fs::read_to_string(commands_file)?.lines().map(str::to_string).collect();
-    let token = open_shell_token()?;
-    writeln!(out, "token user={}", token.user)?;
-    let session = spawn_shell_session(COLUMNS, ROWS, LABEL, token, &temp)?;
+    let session = spawn_shell_session(COLUMNS, ROWS, LABEL, &temp)?;
     writeln!(
         out,
         "shell pid={} in_job={:?} limits={:?}",

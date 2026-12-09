@@ -3,9 +3,26 @@ use sys_windows::console::{
     account_environment, begin_close, check_input_len, check_session_label, close_on_drop, command_line, console_size, coordinates, directory_text,
     environment_block, session_environment, shell_start_error, wide_null, CUT_MARKER, DIRECTORY_UNITS, ERROR_DLL_INIT_FAILED,
     ERROR_PRIVILEGE_NOT_HELD, INPUT_CHUNK_BYTES, MAX_CONSOLE_COLUMNS, MAX_CONSOLE_ROWS, MAX_DIRECTORY_CHARS, MAX_ERROR_DIRECTORY_CHARS,
-    MAX_SESSION_LABEL_BYTES, STATUS_DLL_INIT_FAILED,
+    MAX_SESSION_LABEL_BYTES, WIN32_HRESULT_HIGH_WORD,
 };
 use sys_windows::types::{CloseState, ConsoleError, ConsoleSize};
+
+
+const EXIT_STATUS_DLL_INIT: u32 = 0xC000_0142;
+
+
+const OTHER_FACILITY_HRESULT: u32 = 0x8008_045A;
+
+
+const NOT_AN_HRESULT_HIGH_WORD: u32 = 0x0007_045A;
+
+
+const HIGH_WORD_BITS: u32 = 16;
+
+
+fn hresult_of(code: u32) -> u32 {
+    (WIN32_HRESULT_HIGH_WORD << HIGH_WORD_BITS) | code
+}
 
 
 const SYSTEM_DIRECTORY: &str = "C:\\Windows\\System32";
@@ -452,13 +469,15 @@ fn the_account_environment_refuses_a_bad_temp_directory() -> TestResult {
 
 #[test]
 fn a_failed_shell_start_is_named_by_its_cause() -> TestResult {
-    for code in [ERROR_DLL_INIT_FAILED, STATUS_DLL_INIT_FAILED] {
+    for code in [ERROR_DLL_INIT_FAILED, hresult_of(ERROR_DLL_INIT_FAILED)] {
         assert!(matches!(shell_start_error("op", code), ConsoleError::DesktopUnavailable { code: found } if found == code));
     }
-    assert!(matches!(
-        shell_start_error("op", ERROR_PRIVILEGE_NOT_HELD),
-        ConsoleError::MissingPrivilege { .. }
-    ));
+    for code in [ERROR_PRIVILEGE_NOT_HELD, hresult_of(ERROR_PRIVILEGE_NOT_HELD)] {
+        assert!(matches!(shell_start_error("op", code), ConsoleError::MissingPrivilege { .. }));
+    }
+    for code in [EXIT_STATUS_DLL_INIT, OTHER_FACILITY_HRESULT, NOT_AN_HRESULT_HIGH_WORD] {
+        assert!(matches!(shell_start_error("op", code), ConsoleError::Windows { operation: "op", code: found } if found == code));
+    }
     assert!(matches!(
         shell_start_error("op", ACCESS_DENIED),
         ConsoleError::Windows {
