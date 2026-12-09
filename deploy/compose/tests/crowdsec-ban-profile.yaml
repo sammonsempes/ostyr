@@ -1,0 +1,7 @@
+name: lab_ban
+filters:
+ - Alert.Remediation == true && Alert.GetScope() == "Ip"
+decisions:
+ - type: ban
+   duration: 4m
+on_success: break

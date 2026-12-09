@@ -344,20 +344,43 @@ MUTANTS = {
         text, "      - ./config/waf-key-stand-in:/etc/ostyr-waf/crowdsec/bouncer.key:ro\n", "      - crowdsecstate:/etc/ostyr-waf/crowdsec:ro\n"
     ),
     "bouncer_mount_writable": lambda text: replace_once(text, "        read_only: true\n        volume:\n          subpath: bouncer\n", "        volume:\n          subpath: bouncer\n"),
-    "crowdsecinit_has_network": lambda text: replace_once(text, "    network_mode: none\n", ""),
-    "crowdsecinit_restart": lambda text: replace_once(text, "    network_mode: none\n", "    network_mode: none\n    restart: unless-stopped\n"),
-    "crowdsec_writable_rootfs": lambda text: replace_in_whole_service(text, "\n  crowdsec:\n", "    read_only: true\n", "    read_only: false\n"),
+    "crowdsecinit_has_network": lambda text: replace_in_whole_service(text, "\n  crowdsecinit:\n", "    network_mode: none\n", ""),
+    "crowdsecinit_restart": lambda text: replace_in_whole_service(text, "\n  crowdsecinit:\n", "    network_mode: none\n", "    network_mode: none\n    restart: unless-stopped\n"),
+    "crowdsec_writable_rootfs": lambda text: replace_in_whole_service(text, "\n  crowdsec:\n", "\n    read_only: true\n", "\n    read_only: false\n"),
     "crowdsec_cap_added": lambda text: replace_in_whole_service(text, "\n  crowdsec:\n", "    cap_drop: [ALL]\n", "    cap_drop: [ALL]\n    cap_add: [NET_ADMIN]\n"),
     "crowdsec_root_user": lambda text: replace_in_whole_service(text, "\n  crowdsec:\n", "    user: 61182:61182\n", "    user: 0:0\n"),
     "wafapply_depends_on_crowdsec_healthy": lambda text: replace_in_whole_service(
         text, "\n  wafapply:\n", "    depends_on:\n      - waf\n", "    depends_on:\n      waf:\n        condition: service_started\n      crowdsec:\n        condition: service_healthy\n"
     ),
     "waf_health_needs_crowdsec": lambda text: replace_in_whole_service(
-        text, "\n  waf:\n", "        condition: service_completed_successfully\n", "        condition: service_completed_successfully\n      crowdsec:\n        condition: service_healthy\n"
+        text, "\n  waf:\n", "      waflogkeep:\n        condition: service_healthy\n", "      waflogkeep:\n        condition: service_healthy\n      crowdsec:\n        condition: service_healthy\n"
     ),
     "waf_init_wait_dropped": lambda text: replace_in_whole_service(
         text, "\n  waf:\n", "    depends_on:\n      crowdsecinit:\n        condition: service_completed_successfully\n", ""
     ),
+    "waflog_rw_in_crowdsec": lambda text: replace_in_whole_service(text, "\n  crowdsec:\n", "        target: /var/log/caddy\n        read_only: true\n", "        target: /var/log/caddy\n"),
+    "waflog_not_tmpfs": lambda text: replace_once(text, "      type: tmpfs\n", "      type: none\n"),
+    "waflog_size_removed": lambda text: replace_once(text, "      o: size=40m,uid=61183,gid=61183,mode=0750\n", "      o: uid=61183,gid=61183,mode=0750\n"),
+    "waflog_copy_up": lambda text: replace_in_whole_service(text, "\n  waf:\n", "        target: /var/log/caddy\n        volume:\n          nocopy: true\n", "        target: /var/log/caddy\n"),
+    "waflog_in_wafapply": lambda text: replace_in_whole_service(
+        text, "\n  wafapply:\n", "      - wafstate:/var/lib/ostyr-waf\n    tmpfs:\n      - /var/log/caddy:uid=61183,mode=0700,size=1m", "      - wafstate:/var/lib/ostyr-waf\n      - waflog:/var/log/caddy"
+    ),
+    "wafapply_stand_in_dropped": lambda text: replace_in_whole_service(text, "\n  wafapply:\n", "\n    tmpfs:\n      - /var/log/caddy:uid=61183,mode=0700,size=1m", ""),
+    "waflog_in_other_service": lambda text: replace_once(text, "      - playbooksstate:/var/lib/ostyr-playbooks\n", "      - playbooksstate:/var/lib/ostyr-playbooks\n      - waflog:/var/log/playbooks:ro\n"),
+    "crowdsec_group_add_extra": lambda text: replace_once(text, '    group_add: ["61183"]\n', '    group_add: ["61183", "0"]\n'),
+    "crowdsec_group_add_dropped": lambda text: replace_once(text, '    group_add: ["61183"]\n', ""),
+    "waf_log_cap_dropped": lambda text: replace_in_whole_service(text, "\n  waf:\n", "        max-size: 10m\n", ""),
+    "waf_log_cap_raised": lambda text: replace_in_whole_service(text, "\n  waf:\n", "        max-size: 10m\n", "        max-size: 10g\n"),
+    "crowdsec_start_unordered": lambda text: replace_in_whole_service(
+        text, "\n  crowdsec:\n", "      waflogkeep:\n        condition: service_healthy\n", ""
+    ),
+    "waf_start_unordered": lambda text: replace_in_whole_service(text, "\n  waf:\n", "      waflogkeep:\n        condition: service_healthy\n", ""),
+    "waflogkeep_root": lambda text: replace_in_whole_service(text, "\n  waflogkeep:\n", "    user: 61183:61183\n", "    user: 0:0\n"),
+    "waflogkeep_crowdsec_uid": lambda text: replace_in_whole_service(text, "\n  waflogkeep:\n", "    user: 61183:61183\n", "    user: 61182:61182\n"),
+    "waflogkeep_has_network": lambda text: replace_in_whole_service(text, "\n  waflogkeep:\n", "    network_mode: none\n", ""),
+    "waflogkeep_restart_dropped": lambda text: replace_in_whole_service(text, "\n  waflogkeep:\n", "    restart: unless-stopped\n", ""),
+    "waflogkeep_unhealthy_check_dropped": lambda text: replace_in_whole_service(text, "\n  waflogkeep:\n", '      test: ["CMD", "/usr/bin/test", "-f", "/var/log/caddy/access.log"]\n', '      test: ["CMD", "/usr/bin/true"]\n'),
+    "waflogkeep_writable_rootfs": lambda text: replace_in_whole_service(text, "\n  waflogkeep:\n", "\n    read_only: true\n", "\n    read_only: false\n"),
     "crowdsec_mode_mount_dropped": lambda text: replace_once(text, "      - ./config/crowdsec-mode.yaml:/etc/crowdsec/appsec-configs/ostyr-mode.yaml:ro\n", ""),
     "crowdsec_mode_mount_rw": lambda text: replace_once(text, "/etc/crowdsec/appsec-configs/ostyr-mode.yaml:ro\n", "/etc/crowdsec/appsec-configs/ostyr-mode.yaml\n"),
     "crowdsec_health_tuned": lambda text: replace_in_whole_service(text, "\n  crowdsec:\n", "      retries: 30\n", "      retries: 1\n"),

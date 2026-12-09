@@ -1,8 +1,6 @@
 a6c9702f39f996945cb28713ed1e20d8cef69c6a9c5d7a07e4605c9e67dde44d  /var/lib/crowdsec/data/admin_interfaces.txt
 79a4d8f88d7de2edd446bbc7acea2a853ab6fbfcb868e2bce3b1e39739fde1e2  /var/lib/crowdsec/data/backdoors.txt
 1dc7a9906cce3b3bbe45bd834b6859335770a60513009a6c2dd17e135359c3e6  /var/lib/crowdsec/data/bad_user_agents.regex.txt
-9e9d39e3e83bad00c4decafd53c63fa62029f3d95db68de937d2be28234ca0a9  /var/lib/crowdsec/data/cloudflare_ip6s.txt
-f02c6d83bc01ab0ae8577160e036d700c7455359bce054df884e5d7d9e4e9e7b  /var/lib/crowdsec/data/cloudflare_ips.txt
 4a27b595f5c6760fbbbaaa83fbac5453c440ebbca4a4a80e655aa625b93f40b8  /var/lib/crowdsec/data/crs/4.0.0-rc1/REQUEST-901-INITIALIZATION.conf
 1847b6cd6cd1e37e5c2650fdda76aeab177d56239a8c30cfb921b8c28ec24820  /var/lib/crowdsec/data/crs/4.0.0-rc1/REQUEST-905-COMMON-EXCEPTIONS.conf
 74c13eedd4c169114e60677e4bebfdca1c466a91a1a3567eec767a7ae443ee4f  /var/lib/crowdsec/data/crs/4.0.0-rc1/REQUEST-911-METHOD-ENFORCEMENT.conf
@@ -52,14 +50,9 @@ bacb633d5ed724fd3552a11af66a6fe8e73e16309dd2ea59f059161e4a31dce3  /var/lib/crowd
 8cd30bf37db66725ea5401cdf08c1f9a8e7e0eec48706b1117b1de90187e94af  /var/lib/crowdsec/data/crs/4.0.0-rc1/unix-shell.data
 a6066bb0e0f37abd4c32e0fc75b116e120860fb9531839e70960880b5c93381f  /var/lib/crowdsec/data/crs/4.0.0-rc1/web-shells-php.data
 5055ffeb4ce22869dee0f611045991e64365e980bba68649f4468aea86476d93  /var/lib/crowdsec/data/crs/4.0.0-rc1/windows-powershell-commands.data
-ec5857d4cbc4dbf2f80ef742633dc436d58a15e837049ce7783412eabfd6e17b  /var/lib/crowdsec/data/google_special_crawlers_ipv4.txt
-f9bf91554c88896293cd11acc4409dd16a52dbc62528b2f249e6431915263618  /var/lib/crowdsec/data/google_special_crawlers_ipv6.txt
 361ab570962fa2bf129957fb3c9d931ab17b6d11670852b8075930813b8ea499  /var/lib/crowdsec/data/http_path_traversal.txt
-d0f69f71e833c1082b5d7d3a0ff3ff4b65c24b80602768a1331f19cb7669c8a5  /var/lib/crowdsec/data/ip_seo_bots.txt
 e72fe2cbfbcda9cc27e6be508054db45aa0bb8349c670ea1256c5f987f8af4ed  /var/lib/crowdsec/data/jira_cve_2021-26086.txt
 2c01a9fb9f8f27f3901eb0e194457af0684accaaa291db3bf9db1408e96ad4a3  /var/lib/crowdsec/data/log4j2_cve_2021_44228.txt
-fde81a2eaf8482e6df87f3f9e49db63cd562ac7dca079bf1167b3a1c49ed0b44  /var/lib/crowdsec/data/rdns_seo_bots.regex
-eaedc270b572ec4f99df5c78e233a6a1a645cc46689e2f01d82f8b967f1e35c9  /var/lib/crowdsec/data/rdns_seo_bots.txt
 36d4d9fa2b79fea08ae3b2e1206aac90dd3c7bb709a7de24b833759126804037  /var/lib/crowdsec/data/sensitive_data.txt
 ec59ad6e6c523c98a7c3859d25ed22c4a798346efbd43d95c85ed3215b2be923  /var/lib/crowdsec/data/sqli_probe_patterns.txt
 cd236e2a6ee3535ecf3f8ed6979f5b87a8e22a229b00984dd0f4d4ddefa92368  /var/lib/crowdsec/data/technology_probing.json
