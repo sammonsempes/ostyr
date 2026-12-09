@@ -222,6 +222,7 @@ fn both_accepted_threads_run_and_stop_together() -> TestResult {
 
 
 fn open_sources_maps_the_refusal_and_dropping_the_sources_stops_the_watchers() -> TestResult {
+    let baseline = fd_count()?;
     let dir = tempdir()?;
     let built = engines(dir.path())?;
     let mut sources = Reloaders::default();
@@ -238,6 +239,9 @@ fn open_sources_maps_the_refusal_and_dropping_the_sources_stops_the_watchers() -
     assert_eq!(named.engine, SETTINGS_WORD);
     assert_eq!(sources.stoppers.len(), TWO);
     drop(sources);
+    drop(refused);
+    drop(built);
+    assert_eq!(fd_count_settled_at(baseline)?, baseline);
     Ok(())
 }
 
@@ -283,7 +287,27 @@ fn captured<Output>(work: impl FnOnce() -> Output) -> Result<(Output, String), B
 
 
 fn fd_count() -> io::Result<usize> {
-    Ok(fs::read_dir("/proc/self/fd")?.count())
+    let open = fs::read_dir("/proc/self/fd")?
+        .map(|entry| entry.and_then(|found| fs::read_link(found.path())))
+        .filter_map(|link| match link {
+            Ok(_) => Some(Ok(())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => Some(Err(error)),
+        })
+        .collect::<io::Result<Vec<()>>>()?;
+    Ok(open.len())
+}
+
+
+fn fd_count_settled_at(wanted: usize) -> io::Result<usize> {
+    (0..NAME_POLLS).try_fold(fd_count()?, |count, _| {
+        if count == wanted {
+            Ok(count)
+        } else {
+            sleep(NAME_POLL_PAUSE);
+            fd_count()
+        }
+    })
 }
 
 
@@ -299,7 +323,7 @@ fn fds_around_a_refusal(spawn: ReloadSpawn) -> Result<(usize, usize), Box<dyn Er
     ))?;
     drop(refused);
     poll_until(0)?;
-    Ok((before, fd_count()?))
+    Ok((before, fd_count_settled_at(before)?))
 }
 
 
