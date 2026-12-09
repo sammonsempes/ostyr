@@ -8,11 +8,11 @@ use crate::error::WafError;
 use crate::limits::{
     ACCESS_LOGGER, ACCESS_LOGGER_FULL, ACCESS_LOG_FILE, ACCESS_LOG_LEVEL, ACCESS_LOG_MODE, ACCESS_LOG_OUTPUT, ACME_MODULE, API_KEY_PLACEHOLDER,
     APPSEC_HANDLER, APPSEC_MAX_BODY_BYTES, APPSEC_TIMEOUT, APPSEC_URL, CROWDSEC_HANDLER, FILE_LABEL, FILTER_DELETE, FILTER_REGEXP, FORWARDED_CLIENT,
-    FORWARDED_FOR_LEGACY, FORWARDED_HEADER, FORWARDED_HEALTH, FRONT_KEY_PLACEHOLDER, HSTS_HEADER, IDLE_TIMEOUT, INTERNAL_MODULE, LAPI_URL,
-    LOG_ENCODER_FORMAT, LOG_WRAPPED_FORMAT, LOOP_DETECTED, MAX_FILE_BYTES, MAX_HEADER_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES,
-    NOT_FOUND, PORT_SERVER_PREFIX, PROTOCOL_MIN, PROXIED_HEADER, PROXIED_VALUE, QUERY_PATTERN, READ_HEADER_TIMEOUT, READ_TIMEOUT,
-    REQUEST_HEADERS_FIELD, REQUEST_URI_FIELD, RESPONSE_HEADERS_FIELD, ROLL_KEEP, ROLL_KEEP_DAYS, ROLL_SIZE_MB, SERVER_NAME, SERVER_PROTOCOLS,
-    STATIC_RESPONSE, TRANSPORT_PROTOCOL,
+    FORWARDED_FOR_LEGACY, FORWARDED_HEADER, FORWARDED_HEALTH, FRONT_KEY_PLACEHOLDER, HSTS_HEADER, HTTP_PORT, IDLE_TIMEOUT, INTERNAL_MODULE, LAPI_URL,
+    LOCATION_HEADER, LOG_ENCODER_FORMAT, LOG_WRAPPED_FORMAT, LOOP_DETECTED, MAX_FILE_BYTES, MAX_HEADER_BYTES, MAX_RENDERED_BYTES,
+    MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND, PORT_SERVER_PREFIX, PROTOCOL_MIN, PROXIED_HEADER, PROXIED_VALUE, QUERY_PATTERN,
+    READ_HEADER_TIMEOUT, READ_TIMEOUT, REDIRECT_LOCATION, REDIRECT_SERVER_NAME, REDIRECT_STATUS, REQUEST_HEADERS_FIELD, REQUEST_URI_FIELD,
+    RESPONSE_HEADERS_FIELD, ROLL_KEEP, ROLL_KEEP_DAYS, ROLL_SIZE_MB, SERVER_NAME, SERVER_PROTOCOLS, STATIC_RESPONSE, TRANSPORT_PROTOCOL,
 };
 use crate::model::{Budget, Issuer, RawFile, Refusal, Rendered, Route, RouteCount, Tls};
 use crate::order::{cap_listen_ports, cap_rendered, place, route_keys};
@@ -171,6 +171,7 @@ pub fn loop_route() -> CaddyRoute {
         handle: vec![Handle::Answer(StaticResponse {
             handler: STATIC_RESPONSE,
             status_code: LOOP_DETECTED,
+            headers: None,
         })],
     }
 }
@@ -183,6 +184,7 @@ pub fn not_found_route() -> CaddyRoute {
         handle: vec![Handle::Answer(StaticResponse {
             handler: STATIC_RESPONSE,
             status_code: NOT_FOUND,
+            headers: None,
         })],
     }
 }
@@ -274,7 +276,7 @@ pub fn server_for(port: Option<u16>, routes: &[&Route], tls: Option<&Tls>, crowd
         automatic_https: AutomaticHttps {
             disable: (!secured).then_some(true),
             disable_certificates: loaded.then_some(true),
-            disable_redirects: secured.then_some(false),
+            disable_redirects: secured.then_some(true),
         },
         tls_connection_policies: if secured {
             vec![ConnectionPolicy { protocol_min: PROTOCOL_MIN }]
@@ -282,6 +284,22 @@ pub fn server_for(port: Option<u16>, routes: &[&Route], tls: Option<&Tls>, crowd
             Vec::new()
         },
         routes: ordered,
+    }
+}
+
+
+/// The plain HTTP server of a `tls:` file: one route, a 308 to the same host and URI over https, bounded like every other server.
+pub fn redirect_server(crowdsec: bool) -> Server {
+    Server {
+        routes: vec![CaddyRoute {
+            matchers: Vec::new(),
+            handle: vec![Handle::Answer(StaticResponse {
+                handler: STATIC_RESPONSE,
+                status_code: REDIRECT_STATUS,
+                headers: Some(BTreeMap::from([(LOCATION_HEADER.to_string(), vec![REDIRECT_LOCATION.to_string()])])),
+            })],
+        }],
+        ..server_for(Some(HTTP_PORT), &[], None, crowdsec)
     }
 }
 
@@ -297,6 +315,7 @@ pub fn config_from_groups(groups: &BTreeMap<Option<u16>, Vec<&Route>>, routes: &
     let servers = groups
         .iter()
         .map(|(port, members)| (server_name(*port), server_for(*port, members, tls, crowdsec)))
+        .chain(tls.map(|_| (REDIRECT_SERVER_NAME.to_string(), redirect_server(crowdsec))))
         .collect();
     CaddyConfig {
         admin: None,

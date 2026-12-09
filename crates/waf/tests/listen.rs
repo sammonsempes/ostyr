@@ -285,7 +285,7 @@ fn ports_80_and_443_are_refused_with_tls_and_served_without() -> Result<(), Box<
         plain("c.test"),
     ])?)?;
     assert_eq!(reasons(&refused), [(FIRST, BAD_LISTEN_PORT), (SECOND, BAD_LISTEN_PORT)]);
-    assert_eq!(server_names(&refused), ["main"]);
+    assert_eq!(server_names(&refused), ["main", "redirect80"]);
     let served = render_text(&plain_text(&[on_port("a.test", json!(HTTP_PORT)), on_port("b.test", json!(TLS_PORT))]))?;
     assert!(served.refused.is_empty());
     assert_eq!(server_names(&served), ["main", "port443", "port80"]);
@@ -468,6 +468,6 @@ fn the_default_listener_counts_for_the_loop_check_when_every_route_names_a_port(
         on_port("b.test", json!(PORT_B)),
     ])?)?;
     assert_eq!(reasons(&rendered), [(FIRST, BAD_BACKEND)]);
-    assert_eq!(server_names(&rendered), ["main", "port9002"]);
+    assert_eq!(server_names(&rendered), ["main", "port9002", "redirect80"]);
     Ok(())
 }
