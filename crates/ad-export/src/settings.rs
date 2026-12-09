@@ -1,10 +1,12 @@
 //! The exporter's settings file: a strict ASCII reader, then typed checks that fail with fixed text naming the field, never its value.
 
+use crate::directory::PARENT_GRACE_SECONDS;
 use crate::types::CheckResult;
 use core_config::error::ConfigError;
 use core_config::parse::{open_regular, parse_document, read_text_capped};
 use core_config::secret::SecretRef;
 use core_config::sops::parse_reference;
+use core_config::sops_run::SOPS_DEADLINE;
 use core_config::strict::{refuse, refuse_features, refuse_forbidden_bytes, Rules};
 use core_pg::scope::tenant_scope;
 use serde::Deserialize;
@@ -158,6 +160,32 @@ pub fn is_ldaps_url(text: &str) -> bool {
 }
 
 
+/// The longest one tenant can take: the SOPS run, the child's total deadline and the parent's grace.
+pub fn tenant_seconds(deadline_seconds: u64) -> u64 {
+    SOPS_DEADLINE.as_secs() + deadline_seconds + PARENT_GRACE_SECONDS
+}
+
+
+/// Every tenant at its longest, one after the other.
+pub fn round_seconds(tenants: usize, deadline_seconds: u64) -> u64 {
+    (tenants as u64).saturating_mul(tenant_seconds(deadline_seconds))
+}
+
+
+pub fn check_round_bound(settings: &AdExportSettings, file: &str) -> CheckResult {
+    let bound = round_seconds(settings.tenants.len(), settings.deadline_seconds);
+    (bound <= settings.interval_seconds).then_some(()).ok_or_else(|| {
+        let tenants = settings.tenants.len();
+        refused(
+            file,
+            &format!(
+                "settings.deadline_seconds is too large for {tenants} tenants within settings.interval_seconds (a round can last {bound} seconds)"
+            ),
+        )
+    })
+}
+
+
 pub fn check_top(settings: &AdExportSettings, file: &str) -> CheckResult {
     if !is_clean_path(&settings.audit_file) {
         Err(refused(file, "settings.audit_file must be a clean absolute path"))
@@ -172,7 +200,7 @@ pub fn check_top(settings: &AdExportSettings, file: &str) -> CheckResult {
     } else if settings.tenants.is_empty() || settings.tenants.len() > MAX_TENANTS {
         Err(refused(file, "settings.tenants must hold 1 to 64 entries"))
     } else {
-        Ok(())
+        check_round_bound(settings, file)
     }
 }
 

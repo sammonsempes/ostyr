@@ -1,7 +1,18 @@
+use crate::collect::Collected;
+use crate::directory::Deadlines;
 use crate::entry::{Slot, Value};
+use crate::error::{CredentialError, WriteError};
+use crate::outcome::SearchOutcome;
 use crate::request::Request;
+use crate::round::Context;
+use crate::settings::TenantEntry;
+use crate::target::Target;
+use crate::write::Written;
+use ad_posture::limits::Limits;
 use core_config::error::ConfigError;
+use secrecy::SecretString;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 
 pub type CheckResult = Result<(), ConfigError>;
@@ -29,3 +40,27 @@ pub type Convert = for<'a> fn(&'a [u8]) -> Option<Value<'a>>;
 
 /// One attribute of a wire entry, owned: the name and its values.
 pub type OwnedAttribute = (Vec<u8>, Vec<Vec<u8>>);
+
+
+/// The failure class each tenant (by index) had in the last round that ran it.
+pub type Classes = BTreeMap<usize, &'static str>;
+
+
+pub type SecretFn<'a> = dyn Fn(&Context, &TenantEntry) -> Result<SecretString, CredentialError> + 'a;
+
+
+pub type SearchFn<'a> = dyn Fn(&Context, &TenantEntry, &SecretString, &Deadlines, &Limits, Duration) -> Result<Collected, SearchOutcome> + 'a;
+
+
+pub type WriteFn<'a> = dyn Fn(&Context, &Collected, &Target) -> Result<Written, WriteError> + 'a;
+
+
+pub type StopFn<'a> = dyn Fn() -> bool + 'a;
+
+
+/// Waits at most the duration; true when a stop arrived.
+pub type WaitFn<'a> = dyn Fn(Duration) -> bool + 'a;
+
+
+/// Monotonic time since the service started.
+pub type ClockFn<'a> = dyn Fn() -> Duration + 'a;

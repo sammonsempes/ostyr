@@ -124,7 +124,7 @@ pub fn default_isolation_from(current: io::Result<PathBuf>) -> Result<Isolation,
 }
 
 
-fn check_programs(isolation: &Isolation) -> Result<(), ChildError> {
+pub fn check_programs(isolation: &Isolation) -> Result<(), ChildError> {
     let uid = geteuid().as_raw();
     let prlimit = open_trusted_program(&isolation.prlimit, uid).map(|_handle| ());
     let program = open_trusted_program(&isolation.program, uid).map(|_handle| ());
