@@ -187,9 +187,17 @@ fn config_with(cycles: agent_windows::types::CyclesFn) -> SessionConfig {
 }
 
 
-fn yielding_interrupt() -> InterruptWait {
-    Box::pin(async {
-        tokio::task::yield_now().await;
+const MAX_AUDIT_POLLS: u32 = 100_000;
+
+
+/// Resolves once the second order is audited (before its outcome line is awaited), so the third is queued and not started.
+fn after_second_audit(audit: PathBuf) -> InterruptWait {
+    Box::pin(async move {
+        let mut polls = 0;
+        while polls < MAX_AUDIT_POLLS && !fs::read_to_string(&audit).is_ok_and(|text| text.contains("sequence 2")) {
+            polls += 1;
+            tokio::task::yield_now().await;
+        }
         Ok(())
     })
 }
@@ -292,7 +300,13 @@ async fn the_race_names_the_first_that_resolves_in_a_fixed_order() -> TestResult
 fn a_stop_with_orders_in_flight_settles_them_audits_them_and_logs_the_rest_lost() -> TestResult {
     let root = tempdir()?;
     let made = site(root.path())?;
-    let result = run_body(&made, MANY_ROUNDS, config_with(queueing_session), parked, yielding_interrupt())?;
+    let result = run_body(
+        &made,
+        MANY_ROUNDS,
+        config_with(queueing_session),
+        parked,
+        after_second_audit(made.state.join("audit-log")),
+    )?;
     assert!(result.is_ok(), "{result:?}");
     let audit = fs::read_to_string(made.state.join("audit-log"))?;
     assert!(audit.contains("command.ping") && audit.contains("sequence 1"), "{audit}");
@@ -425,7 +439,15 @@ fn start_with_wires_the_given_isolate_calls_and_the_restart_notify_to_the_sessio
         &made,
         config_with(isolate_then_wait_for_restart),
         (applied_fake, active_fake, range_fake, spawn_named),
-    )
+    )?;
+    let spooled = fs::read_to_string(&made.spool)?;
+    let commands: Vec<&str> = spooled.lines().filter(|text| text.contains("ostyr.agent.command")).collect();
+    assert_eq!(commands.len(), 1, "{spooled}");
+    let line: serde_json::Value = serde_json::from_str(commands.first().ok_or("no command line")?)?;
+    assert_eq!(line.pointer("/agent/command/kind"), Some(&json!("isolate")), "{spooled}");
+    assert_eq!(line.pointer("/event/outcome"), Some(&json!("success")), "{spooled}");
+    assert_eq!(line.pointer("/agent/command/sequence"), Some(&json!(1)), "{spooled}");
+    Ok(())
 }
 
 

@@ -10,6 +10,7 @@ use crate::lock::{lock_path, open_lock_file, take_lock_with, try_lock_exclusive,
 use crate::model::{
     PollEnv, RunEnd, RunRequest, KNOWN_CHANNELS, LOCK_ATTEMPTS, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, QUERY_DEADLINE_SECONDS, WEVTUTIL_PATH,
 };
+use crate::outcome::OutcomeSink;
 use crate::release::{parse_action, state_at_start, IsolationAction};
 use crate::round::{reload_once_per_refusal, run_round, RoundState, WingetHooks};
 use crate::session::{boxed_cycles, race, sleep_pause, then_stop, Ended, SessionConfig};
@@ -38,13 +39,14 @@ use std::fs::File;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Duration;
 use sys_windows::range_workers::range_workers;
 use sys_windows::types::{DirAclError, ServiceError};
 use thiserror::Error;
+use time::OffsetDateTime;
 use tokio::sync::{Mutex, Notify};
 use tracing::{info, warn};
 
@@ -645,8 +647,22 @@ pub async fn conclude(
 }
 
 
+/// The outcome sink of production: the spool the rounds append to, the cap read from the live settings at each append.
+pub fn outcome_sink(started: &Arc<Started>, spool: &Path) -> OutcomeSink {
+    let live = Arc::clone(started);
+    OutcomeSink {
+        spool: spool.to_path_buf(),
+        limit: Arc::new(move || current_config(&live.engine).max_spool_bytes),
+        lock_attempts: LOCK_ATTEMPTS,
+        pause: Arc::new(pause_between_lock_attempts),
+        now: OffsetDateTime::now_utc,
+        failed: AtomicU64::new(0),
+    }
+}
+
+
 /// The admin worker's environment: the audit opened at start, the agent file's tenant.
-pub fn admin_env(started: &Started, state_dir: &Path, judge: EntriesJudge, restart: Arc<Notify>) -> AdminEnv {
+pub fn admin_env(started: &Arc<Started>, state_dir: &Path, spool: &Path, judge: EntriesJudge, restart: Arc<Notify>) -> AdminEnv {
     let channel = endpoint_addresses(&started.agent).unwrap_or_else(|failure| {
         warn!(%failure, "the channel endpoints are unreadable, an isolation will be refused");
         Vec::new()
@@ -676,6 +692,7 @@ pub fn admin_env(started: &Started, state_dir: &Path, judge: EntriesJudge, resta
         },
         restart,
         last_isolate: Mutex::new(None),
+        outcomes: Arc::new(outcome_sink(started, spool)),
     }
 }
 
@@ -713,7 +730,7 @@ pub async fn start_with_isolation(
     let (interrupt, hooks, lost, session) = wiring;
     let started = Arc::new(start_site(state_dir, spool, judge)?);
     let restart = Arc::new(Notify::new());
-    let mut env = admin_env(&started, state_dir, judge, Arc::clone(&restart));
+    let mut env = admin_env(&started, state_dir, spool, judge, Arc::clone(&restart));
     env.isolation.isolate = calls.0;
     env.isolation.listing = calls.1;
     env.isolation.range = calls.2;
