@@ -19,7 +19,7 @@ use std::fs;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use tokio::time::timeout;
@@ -128,6 +128,7 @@ async fn a_ping_is_signed_staged_published_and_committed_in_order() -> Result<()
     let issued = issue_command(&issuer_of(&rig), &ping(AGENT)).await?;
     assert_eq!(issued.sequence, 1);
     assert_eq!(issued.expires_at, START + LIFETIME_SECONDS);
+    assert_eq!(issued.issued_at, START);
     let name = envelope_name(issued.sequence, issued.expires_at);
     let path = agent_path(&rig, AGENT).join(&name);
     let (bytes, envelope, command) = envelope_in(&path)?;
@@ -508,6 +509,23 @@ async fn a_failing_rollback_is_logged() -> Result<(), Box<dyn Error>> {
     assert!(matches!(refused, IssueError::Pg(_)), "{refused}");
     assert!(logged(&buffer).contains("command issue rollback failed"));
     assert!(only_files(&agent_path(&rig, AGENT))?.is_empty());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_issued_at_is_the_signed_value_even_when_the_clock_moves_between_reads() -> Result<(), Box<dyn Error>> {
+    let rig = rig().await?;
+    let moving = AtomicU64::new(START);
+    let clock = move || moving.fetch_add(1, Ordering::SeqCst);
+    let issuer = command_issue::issue::Issuer {
+        clock: &clock,
+        ..issuer_of(&rig)
+    };
+    let issued = issue_command(&issuer, &ping(AGENT)).await?;
+    let (_bytes, _envelope, command) = envelope_in(&agent_path(&rig, AGENT).join(envelope_name(issued.sequence, issued.expires_at)))?;
+    assert_eq!(issued.issued_at, command.issued_at);
+    assert_eq!(issued.expires_at, command.issued_at + LIFETIME_SECONDS);
     Ok(())
 }
 

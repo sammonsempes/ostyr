@@ -65,7 +65,7 @@ const BIG_BODY: usize = 2_048;
 const POOL: usize = 4;
 
 
-const VIEW_FIELDS: usize = 3;
+const VIEW_FIELDS: usize = 4;
 
 
 const LONG_AGENT: usize = 200;
@@ -266,6 +266,11 @@ async fn two_issues_are_201_with_distinct_sequences_files_and_audit_records() ->
     assert_eq!(first.get("sequence"), Some(&json!(1)));
     assert_eq!(second.get("sequence"), Some(&json!(SECOND_SEQUENCE)));
     assert_eq!(first.as_object().map(|object| object.len()), Some(VIEW_FIELDS));
+    let issued_at = first.get("issued_at").and_then(Value::as_u64).ok_or("no issued_at")?;
+    assert_eq!(
+        first.get("expires_at").and_then(Value::as_u64),
+        Some(issued_at + command_issue::limits::LIFETIME_SECONDS)
+    );
     assert_eq!(agent_names(&site, "agent1")?.len(), TWO_RECORDS);
     let audit = audit_text(&site)?;
     assert_eq!(audit.matches("\"command.issue\"").count(), TWO_RECORDS, "{audit}");
