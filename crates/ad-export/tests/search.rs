@@ -1,4 +1,8 @@
 #![cfg(target_os = "linux")]
+#[path = "common/hostile.rs"]
+mod hostile;
+#[path = "common/peak.rs"]
+mod peak;
 #[path = "common/search_server.rs"]
 mod search_server;
 #[path = "common/search/types.rs"]
@@ -1126,6 +1130,7 @@ fn the_end_frame_has_a_fixed_width_and_decodes_what_was_encoded() -> TestResult 
             duplicate_attributes: RANGE_SMALL_VALUES,
             dropped_attributes: RANGE_STEP,
         },
+        result_code: u64::from(SIZE_LIMIT_CODE),
         domain_object: true,
     };
     let payload = end_payload(0, &tally);

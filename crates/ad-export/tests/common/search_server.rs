@@ -1,6 +1,7 @@
 use crate::search_types::Handler;
 use ldap3::asn1::{parse_tag, parse_uint, StructureTag};
 use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType};
+use rustix::net::sockopt::set_socket_linger;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::ServerConfig;
 use std::error::Error;
@@ -239,7 +240,12 @@ pub enum Step {
     Send(Vec<u8>),
     Sleep(Duration),
     Close,
+    Stream(usize),
+    Reset,
 }
+
+
+pub const STREAM_CHUNK_BYTES: usize = 65_536;
 
 
 pub fn constructed(tag: StructureTag) -> Result<Vec<StructureTag>, Box<dyn Error>> {
@@ -351,6 +357,15 @@ pub async fn read_message(stream: &mut (impl AsyncReadExt + Unpin)) -> io::Resul
 }
 
 
+pub async fn stream_bytes(stream: &mut (impl AsyncWriteExt + Unpin), total: usize) -> io::Result<()> {
+    let chunk = vec![0u8; STREAM_CHUNK_BYTES];
+    for _ in 0..total.div_ceil(STREAM_CHUNK_BYTES) {
+        stream.write_all(&chunk).await?;
+    }
+    Ok(())
+}
+
+
 pub async fn play(stream: &mut (impl AsyncWriteExt + Unpin), steps: Vec<Step>) -> io::Result<bool> {
     let mut open = true;
     for step in steps {
@@ -358,7 +373,8 @@ pub async fn play(stream: &mut (impl AsyncWriteExt + Unpin), steps: Vec<Step>) -
             match step {
                 Step::Send(bytes) => stream.write_all(&bytes).await?,
                 Step::Sleep(pause) => sleep(pause).await,
-                Step::Close => open = false,
+                Step::Stream(total) => stream_bytes(stream, total).await?,
+                Step::Close | Step::Reset => open = false,
             }
         }
     }
@@ -380,7 +396,11 @@ pub async fn converse(stream: TcpStream, tls: Arc<ServerConfig>, handler: Handle
                 (_, Some(search)) => handler(&search),
                 _ => Vec::new(),
             };
+            let reset = steps.iter().any(|step| matches!(step, Step::Reset));
             open = play(&mut secured, steps).await?;
+            if reset {
+                set_socket_linger(secured.get_ref().0, Some(Duration::ZERO)).map_err(io::Error::from)?;
+            }
         }
     }
     Ok(())
