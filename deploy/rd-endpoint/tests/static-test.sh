@@ -215,6 +215,26 @@ patch_uses_epoch() {
         ! grep -q '^+.*Local::now' "$ENDPOINT_DIR/patches/0001-build-date-from-source-date-epoch.patch"
 }
 report patch_uses_epoch
+connect_patch_ok() {
+    grep -qE '^\+.*get_ref\(\)\.connect\((\*peer|addr)\)\.await\?;' "$1" && grep -q '^+.*FramedSocket::Direct(framed)' "$1" && ! grep -q '^-.*connect(' "$1"
+}
+connect_patches_connect() {
+    connect_patch_ok "$ENDPOINT_DIR/patches/0006-connect-registration-socket.patch" && connect_patch_ok "$ENDPOINT_DIR/patches/0007-connect-rebound-socket.patch" &&
+        grep -q 'new_udp_for' "$ENDPOINT_DIR/patches/0006-connect-registration-socket.patch" && grep -q 'rebind_udp_for' "$ENDPOINT_DIR/patches/0007-connect-rebound-socket.patch"
+}
+report connect_patches_connect
+connect_patch_without_connect_mutant() {
+    grep -v 'connect(' "$ENDPOINT_DIR/patches/0006-connect-registration-socket.patch" >"$scratch/no-connect.patch"
+    ! connect_patch_ok "$scratch/no-connect.patch"
+}
+report connect_patch_without_connect_mutant
+fake_hbbs_compiles() { python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$TESTS_DIR/fake-hbbs.py"; }
+report fake_hbbs_compiles
+fake_hbbs_mutant_refused() {
+    printf 'def broken(:\n' >"$scratch/broken.py"
+    ! python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$scratch/broken.py" 2>/dev/null
+}
+report fake_hbbs_mutant_refused
 no_binary() { [[ -z "$(git -C "$REPO_DIR" ls-files deploy/rd-endpoint | grep -E '(^|/)rustdesk$|\.so$|source\.tar')" ]]; }
 report no_binary
 yuv_pc_ok() {

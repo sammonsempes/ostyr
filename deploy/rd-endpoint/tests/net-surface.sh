@@ -3,7 +3,7 @@
 # Runs the given RustDesk binary on the device VM, configured through its own service (rendezvous and relay server pointed at the relay VM, key, approve-mode
 # password, direct-server Y, enable-lan-discovery Y, api-server unset), inside a harness-created systemd slice, and prints for each phase (at rest, in one password
 # session opened by the stock viewer, after it) the socket listing (ss -H -tulpn) and the packets the slice sent, by destination, counted by an nftables output table
-# loaded before the first start. `stock` expects the stock surface (the premise baseline), `patched` expects exactly one UDP socket and the allowed counters only;
+# loaded before the first start. `stock` expects the stock surface (the premise baseline), `patched` expects no socket of the binary in the listening set (its one UDP socket is connected to hbbs, which `ss -l` omits) and the allowed counters only;
 # every FAIL line makes the exit status non-zero. The device log is never printed, only counted. Every wait is a capped poll.
 set -euo pipefail
 
@@ -25,7 +25,6 @@ readonly SETTLE_SECONDS=8
 readonly RELAY_PORT=21117
 readonly DIRECT_PORT=21118
 readonly DISCOVERY_PORT=21119
-readonly PRIVILEGED_PORT_LIMIT=1024
 readonly SESSION_HOLD_SECONDS=20
 readonly RUNTIME_PACKAGES="libvpx9 libopus0 libaom3 libyuv0 libxdo3 libpulse0"
 readonly STARTUP_LOG_MARKER="Testing nat"
@@ -160,14 +159,18 @@ wait_for_registration() {
 relay_pairings() { vm relay "grep -c 'Both are raw' /tmp/m/hbbr-open.log || true"; }
 
 socket_set_ok() {
-    awk -v mode="$2" -v privileged="$PRIVILEGED_PORT_LIMIT" '
-        { count = split($3, parts, ":"); port = parts[count] + 0
-          if ($4 == "sshd" || $4 == "systemd-network" || $4 == "systemd-resolve") next
+    awk -v mode="$2" '
+        { if ($4 == "sshd" || $4 == "systemd-network" || $4 == "systemd-resolve") next
           if ($4 != "rustdesk") next
           rustdesk++
-          if (mode == "patched") { if ($1 ~ /^tcp/ || port < privileged) bad = 1; else udp++ }
         }
-        END { if (mode == "patched") exit !(!bad && udp == 1); exit 0 }' "$1"
+        END { if (mode == "patched") exit !(rustdesk == 0); exit 0 }' "$1"
+}
+
+registration_socket_connected() {
+    local listing
+    listing="$(vm device "sudo ss -H -uapn" | awk '$NF ~ /"rustdesk"/ {print $1, $5}')"
+    [[ "$listing" == "ESTAB $relay_address:21116" ]]
 }
 
 stock_listeners_present() {
@@ -203,7 +206,8 @@ phase_report() {
     if [[ "$expect" == stock ]]; then
         check "stock $phase: tcp $DIRECT_PORT and udp $DISCOVERY_PORT listen" stock_listeners_present "$file"
     else
-        check "$phase: exactly one udp socket and no tcp listener of the binary" socket_set_ok "$file" patched
+        check "$phase: no socket of the binary in the ss -l set (tcp or udp)" socket_set_ok "$file" patched
+        check "$phase: the only udp socket of the binary is connected to hbbs $relay_address:21116" registration_socket_connected
     fi
     check_counters "$phase" "$before" "$after"
 }
