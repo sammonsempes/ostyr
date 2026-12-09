@@ -519,7 +519,8 @@ async fn the_access_table_and_the_document_list_both_routes() -> TestResult {
     assert!(access.contains_key("GET /auth/oidc/start"));
     assert!(access.contains_key("GET /auth/oidc/callback"));
     let (fx, _) = oidc_fixture()?;
-    let document = body_json(call(&fx.router, "GET", "/openapi.json", None).await?).await?;
+    let token = login_token(&fx.router).await?;
+    let document = body_json(call(&fx.router, "GET", "/openapi.json", Some(&token)).await?).await?;
     assert!(document.pointer("/paths/~1auth~1oidc~1start/get").is_some());
     assert!(document.pointer("/paths/~1auth~1oidc~1callback/get").is_some());
     Ok(())

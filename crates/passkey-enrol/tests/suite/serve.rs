@@ -310,6 +310,24 @@ async fn the_four_routes_answer_with_the_page_policy_and_the_forced_headers() ->
 
 
 #[tokio::test(flavor = "multi_thread")]
+async fn the_enrol_listener_refuses_the_route_list_without_a_session_and_keeps_health_public() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    let environment = env(dir.path()).await?;
+    let running = start(environment.arguments.clone()).await?;
+    let document = send(running.address, "GET", "/openapi.json", "").await?;
+    let me = send(running.address, "GET", "/auth/me", "").await?;
+    assert_eq!(document.status, STATUS_UNAUTHORIZED);
+    assert_eq!(document.body, me.body);
+    assert!(!document.body.contains("paths"), "{}", document.body);
+    let health = send(running.address, "GET", "/health", "").await?;
+    assert_eq!(health.status, STATUS_OK);
+    let page = send(running.address, "GET", PAGE_PATH, "").await?;
+    assert_eq!(page.status, STATUS_OK);
+    stop(running).await
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_shipped_module_settings_refuse_every_login_route_without_a_session() -> Result<(), Box<dyn Error>> {
     let dir = tempdir()?;
     let environment = env(dir.path()).await?;

@@ -107,7 +107,13 @@ pub fn route_key(method: &str, path: &str) -> String {
 pub fn core_access() -> AccessTable {
     [
         (route_key("GET", "/health"), PUBLIC_RULE),
-        (route_key("GET", "/openapi.json"), PUBLIC_RULE),
+        (
+            route_key("GET", "/openapi.json"),
+            Rule {
+                requirement: Requirement::Session,
+                sensitive: false,
+            },
+        ),
         (route_key("POST", "/auth/login"), PUBLIC_RULE),
         (
             route_key("GET", "/auth/oidc/start"),
