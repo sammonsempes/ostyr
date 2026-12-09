@@ -149,8 +149,8 @@ async fn plain_http_serves_on_loopback() -> TestResult {
     let (handle, running) = start(&fx.config, fx.router.clone());
     let address = listening(&handle).await?;
     let reply = read_response(TcpStream::connect(address).await?).await?;
-    assert!(reply.starts_with("HTTP/1.1 200 OK"));
-    assert!(reply.contains("\"openapi\""));
+    assert!(reply.starts_with("HTTP/1.1 401"));
+    assert!(reply.contains("\"error\""));
     assert!(fx.state.auth.lock().map_err(|_| "poisoned")?.sessions.is_empty());
     handle.shutdown();
     assert!(running.await?.is_ok());
@@ -175,10 +175,10 @@ async fn tls_serves_versions_one_two_and_one_three() -> TestResult {
         let stream = connector.connect(name.clone(), TcpStream::connect(address).await?).await?;
         assert_eq!(stream.get_ref().1.protocol_version(), Some(expected));
         assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"http/1.1".as_slice()));
-        assert!(read_response(stream).await?.starts_with("HTTP/1.1 200 OK"));
+        assert!(read_response(stream).await?.starts_with("HTTP/1.1 401"));
     }
     let refused = TcpStream::connect(address).await?;
-    assert!(read_response(refused).await.map_or(true, |reply| !reply.starts_with("HTTP/1.1 200")));
+    assert!(read_response(refused).await.map_or(true, |reply| !reply.starts_with("HTTP/1.1 401")));
     handle.shutdown();
     assert!(running.await?.is_ok());
     Ok(())
@@ -264,7 +264,7 @@ async fn a_module_runs_from_its_configuration_file() -> TestResult {
     let running = listener.clone();
     let task = tokio::spawn(async move { run_module(&[path], extra_router(), extra_access(), vec![], &[], running, None).await });
     let address = listening_address(&listener).await.ok_or("server did not start")?;
-    assert!(read_response(TcpStream::connect(address).await?).await?.starts_with("HTTP/1.1 200 OK"));
+    assert!(read_response(TcpStream::connect(address).await?).await?.starts_with("HTTP/1.1 401"));
     stop_listener(&listener, None);
     assert!(task.await?.is_ok());
     Ok(())
@@ -328,7 +328,7 @@ async fn a_client_sending_headers_slowly_is_disconnected() -> TestResult {
     let mut slow = TcpStream::connect(address).await?;
     slow.write_all(PARTIAL_HEADERS.as_bytes()).await?;
     let reply = read_until_closed(&mut slow).await?;
-    assert!(!reply.starts_with("HTTP/1.1 200"));
+    assert!(!reply.starts_with("HTTP/1.1 401"));
     handle.shutdown();
     assert!(running.await?.is_ok());
     Ok(())
@@ -356,7 +356,7 @@ async fn connections_per_source_are_limited_and_released() -> TestResult {
     assert!(reply.is_empty());
     held.clear();
     tokio::time::sleep(SETTLE_PAUSE).await;
-    assert!(read_response(TcpStream::connect(address).await?).await?.starts_with("HTTP/1.1 200 OK"));
+    assert!(read_response(TcpStream::connect(address).await?).await?.starts_with("HTTP/1.1 401"));
     handle.shutdown();
     assert!(running.await?.is_ok());
     Ok(())
@@ -398,7 +398,7 @@ async fn a_dual_stack_listener_keys_an_ipv4_client_by_its_ipv4_address() -> Test
             TcpStream::connect(("127.0.0.1", address.port())).await?,
         )
         .await?;
-    assert!(read_response(stream).await?.starts_with("HTTP/1.1 200 OK"));
+    assert!(read_response(stream).await?.starts_with("HTTP/1.1 401"));
     let keys: Vec<String> = fx.state.limiter.lock().map_err(|_| "poisoned")?.keys().map(ToString::to_string).collect();
     assert_eq!(keys, ["127.0.0.1".to_owned()]);
     handle.shutdown();

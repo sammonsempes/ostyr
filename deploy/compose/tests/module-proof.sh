@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: module-proof.sh <ca-file>   (as root in the compose directory inside the lab VM, after lab-enrol.sh enrolled the test users)
 # Signs in through core-api /auth/passkey/start and /finish (a passkey enrolled by lab-enrol.sh) as lab-analyst, lab-auditor, lab-responder and lab-reader; the session
-# tokens stay in 0600 header files, never in an argument.
+# tokens stay in 0600 header files, never in an argument. /openapi.json needs a session (F050): it is fetched with the analyst token after the sign-ins.
 # The API admits 30 requests per source per minute, so the script pauses a window before it starts and after every 24 requests.
 # One line per mounted module: "<module> <OpenAPI template listed 1|0> <no token> <token of the role that owns the route> <reader token>" (HTTP codes).
 set -uo pipefail
@@ -49,13 +49,13 @@ listed() {
 }
 
 sleep "$RATE_PAUSE_SECONDS"
-curl --silent --fail --cacert "$CA" "$BASE/openapi.json" >"$OPENAPI_FILE"
-requests=1
 for role in analyst auditor responder reader; do
     pace 2
     lab_login_header "lab-$role" "$CA" "$BASE" "$HEADER_DIR/$role"
     printf 'login_%s %s\n' "$role" "$(grep -c 'Bearer .' "$HEADER_DIR/$role")"
 done
+pace 1
+curl --silent --fail --cacert "$CA" -H "@$ANALYST" "$BASE/openapi.json" >"$OPENAPI_FILE"
 
 proof() {
     local module="$1" method="$2" template="$3" path="$4" owner="$5"

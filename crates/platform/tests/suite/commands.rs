@@ -533,7 +533,8 @@ async fn a_database_that_fails_the_first_statement_is_503() -> TestResult {
 #[tokio::test]
 async fn the_openapi_document_lists_both_routes() -> TestResult {
     let site = site().await?;
-    let response = call(&site.router, "GET", "/openapi.json", None, Body::empty()).await?;
+    let site_document_token = login(&site.router, ANALYST).await?;
+    let response = call(&site.router, "GET", "/openapi.json", Some(&site_document_token), Body::empty()).await?;
     let json = body_json(response).await?;
     assert!(
         json.pointer("/paths/~1commands~1ping/post").is_some() && json.pointer("/paths/~1commands~1collect_status/post").is_some(),

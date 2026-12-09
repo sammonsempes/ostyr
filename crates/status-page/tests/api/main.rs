@@ -495,7 +495,8 @@ async fn the_helpers_decide_ids_times_services_and_failures() -> TestResult {
 #[tokio::test]
 async fn the_openapi_document_lists_the_three_routes() -> TestResult {
     let fx = fixture()?;
-    let document = body_json(http::get(&fx.router, "/openapi.json", None).await?).await?;
+    let openapi_token = http::login(&fx.router, ANALYST).await?;
+    let document = body_json(http::get(&fx.router, "/openapi.json", Some(&openapi_token)).await?).await?;
     let paths = document.get("paths").ok_or("no paths")?;
     [CREATE, UPDATES.replace('7', "{id}").as_str(), RESOLVE.replace('7', "{id}").as_str()]
         .iter()

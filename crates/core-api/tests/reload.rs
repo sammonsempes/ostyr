@@ -1187,7 +1187,7 @@ async fn editing_the_module_file_changes_the_running_server() -> TestResult {
     let path = write_module(dir.path(), &format!("  rate_max_requests: {HIGH_LIMIT}\n"))?;
     let (listener, task) = start_module(&path);
     let address = listening(&listener).await?;
-    assert!(status_of(address).await?.contains("200"));
+    assert!(status_of(address).await?.contains("401"));
     let taken = std::net::TcpListener::bind(LOOPBACK)?;
     fs::write(
         &path,
@@ -1201,9 +1201,9 @@ async fn editing_the_module_file_changes_the_running_server() -> TestResult {
     let directory = dir.path();
     let refused = eventually(|| async move { Ok(reload_records(directory)?.iter().any(|line| line.contains("refused"))) }).await?;
     assert!(refused);
-    assert!(status_of(address).await?.contains("200"));
-    assert!(status_of(address).await?.contains("200"));
-    assert!(status_of(address).await?.contains("200"));
+    assert!(status_of(address).await?.contains("401"));
+    assert!(status_of(address).await?.contains("401"));
+    assert!(status_of(address).await?.contains("401"));
     fs::write(
         &path,
         module_text(dir.path(), "example", LOOPBACK, &format!("  rate_max_requests: {LOW_LIMIT}\n"))?,
@@ -1236,7 +1236,7 @@ async fn sighup_reloads_the_module_file() -> TestResult {
     let path = write_module(dir.path(), &format!("  rate_max_requests: {HIGH_LIMIT}\n"))?;
     let (listener, task) = start_module(&path);
     let address = listening(&listener).await?;
-    assert!(status_of(address).await?.contains("200"));
+    assert!(status_of(address).await?.contains("401"));
     fs::write(
         &path,
         module_text(dir.path(), "example", LOOPBACK, &format!("  rate_max_requests: {LOW_LIMIT}\n"))?,
@@ -1289,7 +1289,7 @@ async fn a_replaced_certificate_serves_new_handshakes_and_spares_open_connection
     open.write_all(HEALTH_REQUEST.as_bytes()).await?;
     let mut bytes = Vec::new();
     guarded("open read", open.read_to_end(&mut bytes)).await??;
-    assert!(String::from_utf8_lossy(&bytes).starts_with("HTTP/1.1 200 OK"));
+    assert!(String::from_utf8_lossy(&bytes).starts_with("HTTP/1.1 401"));
     let directory = dir.path();
     let before = reload_records(directory)?.iter().filter(|line| line.contains("refused")).count();
     fs::write(directory.join("server.key"), first.key.as_bytes())?;
@@ -1405,9 +1405,9 @@ async fn a_moved_listen_serves_on_the_new_port_and_frees_the_old_one() -> TestRe
     fs::write(&path, module_text(dir.path(), "example", LOOPBACK, "")?)?;
     let (listener, task) = start_module(&path);
     let old = listening(&listener).await?;
-    assert!(status_of(old).await?.contains("200"));
+    assert!(status_of(old).await?.contains("401"));
     let new = move_listen(&listener, dir.path(), &path, "", old).await?;
-    assert!(status_of(new).await?.contains("200"));
+    assert!(status_of(new).await?.contains("401"));
     assert!(TcpStream::connect(old).await.is_err());
     assert_eq!(generation_of(&listener)?, Some(1));
     stop_listener(&listener, None);
@@ -1430,7 +1430,7 @@ async fn a_request_in_flight_finishes_on_the_old_listener() -> TestResult {
     let accepted = eventually(|| async move { Ok(held_ref.connection_count() == 1) }).await?;
     assert!(accepted);
     let new = move_listen(&listener, dir.path(), &path, PATIENT, old).await?;
-    assert!(status_of(new).await?.contains("200"));
+    assert!(status_of(new).await?.contains("401"));
     assert!(TcpStream::connect(old).await.is_err());
     open.write_all(b"{}").await?;
     let mut bytes = Vec::new();
@@ -1460,7 +1460,7 @@ async fn a_changed_header_timeout_applies_to_new_connections_on_the_same_address
     at_generation(&listener, 1).await?;
     let closed = eventually(|| async move { closes_a_partial_request(address).await }).await?;
     assert!(closed);
-    assert!(status_of(address).await?.contains("200"));
+    assert!(status_of(address).await?.contains("401"));
     stop_listener(&listener, None);
     assert!(guarded("server task", task).await??.is_ok());
     Ok(())
@@ -1475,7 +1475,7 @@ async fn tls_turned_on_then_off_changes_what_new_connections_get() -> TestResult
     let path = write_module(dir.path(), "")?;
     let (listener, task) = start_module(&path);
     let address = listening(&listener).await?;
-    assert!(status_of(address).await?.contains("200"));
+    assert!(status_of(address).await?.contains("401"));
     fs::write(&path, module_text(dir.path(), "example", LOOPBACK, &tls_extra(dir.path()))?)?;
     let pair_ref = &pair;
     let secured = eventually(|| async move {
@@ -1486,7 +1486,7 @@ async fn tls_turned_on_then_off_changes_what_new_connections_get() -> TestResult
     .await?;
     assert!(secured);
     fs::write(&path, module_text(dir.path(), "example", LOOPBACK, "")?)?;
-    let plain = eventually(|| async move { Ok(status_of(address).await.is_ok_and(|line| line.contains("200"))) }).await?;
+    let plain = eventually(|| async move { Ok(status_of(address).await.is_ok_and(|line| line.contains("401"))) }).await?;
     assert!(plain);
     assert_eq!(generation_of(&listener)?, Some(PLAIN_AGAIN));
     stop_listener(&listener, None);
@@ -2087,7 +2087,7 @@ fn a_changed_name_is_carried_by_the_records_the_document_and_ends_the_sessions()
     fs::write(&running.module_file, module_text(directory, NEW_NAME, LOOPBACK, "")?)?;
     assert!(matches!(reload(&running.engine), ReloadOutcome::Applied { .. }));
     assert_eq!(running._runtime.block_on(token_status(&running, &old_token))?, StatusCode::UNAUTHORIZED);
-    let (status, _) = running._runtime.block_on(login(&running, fixture::READER, None))?;
+    let (status, fresh) = running._runtime.block_on(login(&running, fixture::READER, None))?;
     assert_eq!(status, StatusCode::OK);
     let records = audit_records(directory)?;
     let revoked = identity_records(directory)?;
@@ -2096,9 +2096,10 @@ fn a_changed_name_is_carried_by_the_records_the_document_and_ends_the_sessions()
     assert!(records
         .iter()
         .any(|record| field(record, "action") == "api.request" && field(record, "module") == NEW_NAME));
+    let session = token_of(&fresh)?;
     let document = running
         ._runtime
-        .block_on(async { body_json(get(&running.setup.router, "/openapi.json", None).await?).await })?;
+        .block_on(async { body_json(get(&running.setup.router, "/openapi.json", Some(&session)).await?).await })?;
     assert_eq!(document.pointer("/info/title").and_then(serde_json::Value::as_str), Some("renamed API"));
     Ok(())
 }

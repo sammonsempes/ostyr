@@ -392,13 +392,13 @@ async fn rate_limit_is_per_source() -> TestResult {
     for _ in 0..total {
         statuses.push(call(&fx.router, "GET", "/openapi.json", None).await?.status());
     }
-    assert_eq!(statuses.first(), Some(&StatusCode::OK));
+    assert_eq!(statuses.first(), Some(&StatusCode::UNAUTHORIZED));
     assert_eq!(statuses.last(), Some(&StatusCode::TOO_MANY_REQUESTS));
     let limited = call(&fx.router, "GET", "/openapi.json", None).await?;
     assert!(limited.headers().contains_key("x-content-type-options"));
     assert_eq!(body_json(limited).await?.pointer("/error/code"), Some(&json!("too_many_requests")));
     let other = send_from(&fx.router, client(OTHER_SOURCE), request("GET", "/openapi.json", None, Body::empty())?).await?;
-    assert_eq!(other.status(), StatusCode::OK);
+    assert_eq!(other.status(), StatusCode::UNAUTHORIZED);
     let health = call(&fx.router, "GET", "/health", None).await?;
     assert_eq!(health.status(), StatusCode::OK);
     Ok(())
@@ -463,7 +463,8 @@ async fn health_post_is_405_and_writes_no_audit() -> TestResult {
 #[tokio::test]
 async fn openapi_documents_every_route() -> TestResult {
     let fx = fixture()?;
-    let response = call(&fx.router, "GET", "/openapi.json", None).await?;
+    let token = login_token(&fx.router).await?;
+    let response = call(&fx.router, "GET", "/openapi.json", Some(&token)).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let document = body_json(response).await?;
     assert!(document
@@ -486,6 +487,74 @@ async fn openapi_documents_every_route() -> TestResult {
         .collect();
     let routed: BTreeSet<String> = core_access().into_keys().chain(["GET /example/ping".to_owned()]).collect();
     assert_eq!(documented, routed);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_openapi_document_refuses_a_request_without_a_session() -> TestResult {
+    let fx = fixture()?;
+    let refused = call(&fx.router, "GET", "/openapi.json", None).await?;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+    let refused_text = body_json(refused).await?;
+    let me = body_json(call(&fx.router, "GET", "/auth/me", None).await?).await?;
+    assert_eq!(refused_text, me);
+    assert!(refused_text.get("openapi").is_none());
+    assert!(refused_text.get("paths").is_none());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_openapi_document_answers_a_session() -> TestResult {
+    let fx = fixture()?;
+    let token = login_token(&fx.router).await?;
+    let response = call(&fx.router, "GET", "/openapi.json", Some(&token)).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(body_json(response).await?.get("openapi").is_some());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn health_stays_public() -> TestResult {
+    let fx = fixture()?;
+    assert_eq!(call(&fx.router, "GET", "/health", None).await?.status(), StatusCode::OK);
+    assert!(matches!(
+        core_access().get("GET /health").map(|rule| &rule.requirement),
+        Some(Requirement::Public)
+    ));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_access_table_lists_the_openapi_document_as_a_session_route() -> TestResult {
+    let access = core_access();
+    assert!(matches!(
+        access.get("GET /openapi.json").map(|rule| &rule.requirement),
+        Some(Requirement::Session)
+    ));
+    assert!(!access.contains_key("HEAD /openapi.json"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn head_and_variants_of_the_openapi_path_never_answer_the_document() -> TestResult {
+    let fx = fixture()?;
+    let token = login_token(&fx.router).await?;
+    for (method, path, session) in [
+        ("HEAD", "/openapi.json", None),
+        ("OPTIONS", "/openapi.json", None),
+        ("GET", "/OPENAPI.JSON", None),
+        ("GET", "/openapi.json/", None),
+        ("GET", "/OPENAPI.JSON", Some(token.as_str())),
+        ("GET", "/openapi.json/", Some(token.as_str())),
+    ] {
+        let response = call(&fx.router, method, path, session).await?;
+        assert_ne!(response.status(), StatusCode::OK, "{method} {path}");
+    }
     Ok(())
 }
 
