@@ -56,8 +56,8 @@ readonly NEW_LINK_FLAG=--new-admin-link
 readonly READY_ATTEMPTS=150
 readonly READY_PAUSE_SECONDS=2
 readonly STABLE_PAUSE_SECONDS=5
-readonly COMPLETED_SERVICES=(natsinit chschema)
-readonly RUNNING_SERVICES=(postgres platform web waf wafapply playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs grc attackpaths hunt oncall)
+readonly COMPLETED_SERVICES=(natsinit chschema crowdsecinit)
+readonly RUNNING_SERVICES=(postgres platform web waf wafapply crowdsec playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs grc attackpaths hunt oncall)
 readonly SHOW_FLAG=--show-credentials
 readonly WORK_FINISHED_RE=$'^state: finished\nuser: admin\nuser_id: [0-9]{1,32}$'
 

@@ -94,6 +94,7 @@ remote "sudo systemctl daemon-reload && sudo systemctl restart docker" >/dev/nul
 remote "cd image && sudo docker build -t ostyr-platform:local ."
 remote "cd image && sudo docker build --build-arg http_proxy=\$http_proxy --build-arg https_proxy=\$https_proxy -t ostyr-zitadel-init:local zitadel-init"
 remote "cd image && sudo docker build --build-arg http_proxy=\$http_proxy --build-arg https_proxy=\$https_proxy -t ostyr-waf:local waf"
+remote "cd image && sudo docker build --build-arg http_proxy=\$http_proxy --build-arg https_proxy=\$https_proxy -t ostyr-crowdsec:local crowdsec"
 
 expect "init.sh refuses a name starting with a dash before writing" absent remote "cd compose && sudo ./init.sh -x"
 expect "init.sh refuses a name with a space before writing" absent remote "cd compose && sudo ./init.sh 'a b'"
@@ -402,7 +403,7 @@ natsinit_rerun="$(remote "cd compose && sudo docker compose --profile passkey ru
 printf '%s\n' "$natsinit_rerun"
 expect "a rerun of natsinit exits 0 and creates nothing" test "$(grep -c -e 'created' <<<"$natsinit_rerun")" = 0 -a "$(grep -c 'exit=0' <<<"$natsinit_rerun")" = 1
 expect "a rerun of natsinit leaves both streams and a durable unchanged" test "$(natsinit_state)" = "$natsinit_before"
-container_fingerprint="sudo docker compose --profile passkey ps -a -q | xargs sudo docker inspect --format '{{.Name}} {{.Id}} {{if or (eq .Name \"/ostyr-natsinit-1\") (eq .Name \"/ostyr-chschema-1\") (eq .Name \"/ostyr-zitadelschema-1\") (eq .Name \"/ostyr-zitadelsetup-1\") (eq .Name \"/ostyr-zitadelinit-1\")}}-{{else}}{{.State.StartedAt}}{{end}}' | sort | sha256sum"
+container_fingerprint="sudo docker compose --profile passkey ps -a -q | xargs sudo docker inspect --format '{{.Name}} {{.Id}} {{if or (eq .Name \"/ostyr-natsinit-1\") (eq .Name \"/ostyr-chschema-1\") (eq .Name \"/ostyr-zitadelschema-1\") (eq .Name \"/ostyr-zitadelsetup-1\") (eq .Name \"/ostyr-zitadelinit-1\") (eq .Name \"/ostyr-crowdsecinit-1\")}}-{{else}}{{.State.StartedAt}}{{end}}' | sort | sha256sum"
 expect "a second docker compose --profile passkey up -d recreates and restarts no container (the one-shots only run again)" test "$(remote "cd compose && $container_fingerprint")" \
     = "$(remote "cd compose && sudo docker compose --profile passkey up -d >/dev/null 2>&1; $container_fingerprint")"
 nats_box admin nats_admin_password stream edit events --max-bytes=2000000 --force >/dev/null

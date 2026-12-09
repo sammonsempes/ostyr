@@ -62,7 +62,7 @@ readonly NATS_JS_PREFIX=JS.EVENTS.API
 readonly NATS_DEAD_SUBJECT='dead.events.*'
 readonly NATS_PULL_THRESHOLD=60s
 readonly NATS_CONSUMERS=(SIEM:siem_ingest:siem-ingest METRICS:metrics_ingest:metrics-ingest DETECTION:detection:detection)
-readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply)
+readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply crowdsecinit crowdsec)
 readonly CLICKHOUSE_USERS=(schema ingest reader metrics events)
 readonly CLICKHOUSE_SUBNET=172.29.63.0/24
 readonly CLICKHOUSE_DATABASE=ostyr
@@ -811,7 +811,7 @@ make_waf_text_file() {
 
 waf_routes_text() {
     local host="${host_name,,}" port upstream
-    printf 'tls:\n  issuer: file\n  certificate_file: %s/front.crt\n  key_file: %s/front.key\nroutes:\n' "$WAF_ROUTES_DIR" "$WAF_ROUTES_DIR"
+    printf 'tls:\n  issuer: file\n  certificate_file: %s/front.crt\n  key_file: %s/front.key\ncrowdsec:\n  enabled: true\nroutes:\n' "$WAF_ROUTES_DIR" "$WAF_ROUTES_DIR"
     for upstream in 8443:platform:8443 9443:web:9443 9445:passkeyenrol:8443; do
         port="${upstream%%:*}"
         printf '  - hosts: [%s]\n    listen_port: %s\n    backends: ["%s"]\n' "$host" "$port" "${upstream#*:}"

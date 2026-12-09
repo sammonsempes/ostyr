@@ -20,7 +20,7 @@ readonly RBAC_SOURCE="${STATIC_TEST_RBAC_SOURCE:-$COMPOSE_DIR/../../crates/core-
 readonly MAPPING_SOURCE="${STATIC_TEST_MAPPING_SOURCE:-$COMPOSE_DIR/../../crates/sigma-sql/mappings/ecs.yaml}"
 readonly CONFIG_DIR="${STATIC_TEST_CONFIG_DIR:-$COMPOSE_DIR/config}"
 readonly PROJECT_DIR="${STATIC_TEST_PROJECT_DIR:-$COMPOSE_DIR}"
-readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password stop_grace_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply wafadmin wafstate waf_edge waf_api waf_web waf_passkey waf_ctl XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
+readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password stop_grace_period start_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply wafadmin wafstate waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
 readonly FLOW_KEYS="cap_drop cap_add security_opt secrets command test profiles"
 readonly BLOCK_KEYS="ports volumes services networks sysctls"
 failures=0
@@ -94,7 +94,7 @@ waf_is_hardened() {
     waf_has '^    image: ostyr-waf:local$' && waf_has '^    restart: unless-stopped$' && waf_has '^    read_only: true$' && waf_has '^    user: 61183:61183$' \
         && waf_has '^    cap_drop: \[ALL\]$' && waf_has '^    security_opt: \["no-new-privileges:true"\]$' \
         && waf_has '^    command: \["/usr/bin/caddy", "run", "--config", "/etc/ostyr-waf/bootstrap.json"\]$' \
-        && [[ "$(service_items waf sysctls)" == '      - net.ipv4.ip_forward=0' && "$(service_items waf volumes)" == '      - wafadmin:/var/lib/ostyr-waf-admin' \
+        && [[ "$(service_items waf sysctls)" == '      - net.ipv4.ip_forward=0' && "$(service_items waf volumes)" == $'      - wafadmin:/var/lib/ostyr-waf-admin\n      - type: volume' \
             && "$(service_items waf tmpfs)" == '      - /run/ostyr-waf-xdg:uid=61183,mode=0700' ]] \
         && waf_has '^      XDG_DATA_HOME: /run/ostyr-waf-xdg/data$' && waf_has '^      XDG_CONFIG_HOME: /run/ostyr-waf-xdg/config$' \
         && ! waf_has 'cap_add' && ! waf_has '^    secrets:' && ! waf_has 'network_mode' && ! waf_has 'extra_hosts' && ! waf_has 'privileged' && ! waf_has 'wafstate' && ! waf_has 'secrets/waf'
@@ -105,18 +105,18 @@ wafapply_is_hardened() {
         && wafapply_has '^    user: 61183:61183$' && wafapply_has '^    cap_drop: \[ALL\]$' && wafapply_has '^    security_opt: \["no-new-privileges:true"\]$' \
         && wafapply_has '^    command: \["/usr/local/bin/ostyr-waf", "/etc/ostyr-waf/routes/settings.yaml"\]$' \
         && [[ "$(service_items wafapply sysctls)" == '      - net.ipv4.ip_forward=0' && "$(service_items wafapply depends_on)" == '      - waf' ]] \
-        && [[ "$(service_items wafapply volumes)" == $'      - ./secrets/waf:/etc/ostyr-waf/routes:ro\n      - wafadmin:/var/lib/ostyr-waf-admin\n      - wafstate:/var/lib/ostyr-waf' ]] \
+        && [[ "$(service_items wafapply volumes)" == $'      - ./secrets/waf:/etc/ostyr-waf/routes:ro\n      - ./config/waf-key-stand-in:/etc/ostyr-waf/crowdsec/bouncer.key:ro\n      - wafadmin:/var/lib/ostyr-waf-admin\n      - wafstate:/var/lib/ostyr-waf' ]] \
         && ! wafapply_has 'cap_add' && ! wafapply_has '^    secrets:' && ! wafapply_has '^    ports:' && ! wafapply_has 'network_mode' && ! wafapply_has 'extra_hosts' && ! wafapply_has 'privileged' \
         && ! wafapply_has 'tmpfs'
 }
 
 waf_networks_are_isolated() {
     local name members
-    [[ "$(service_networks waf)" == $'      waf_edge: {}\n      waf_api:\n        ipv4_address: 172.29.71.10\n      waf_web:\n        ipv4_address: 172.29.72.10\n      waf_passkey:\n        ipv4_address: 172.29.73.10' ]] \
+    [[ "$(service_networks waf)" == $'      waf_edge: {}\n      waf_api:\n        ipv4_address: 172.29.71.10\n      waf_web:\n        ipv4_address: 172.29.72.10\n      waf_passkey:\n        ipv4_address: 172.29.73.10\n      waf_cs:\n        ipv4_address: 172.29.75.10' ]] \
         && [[ "$(service_networks wafapply)" == '      waf_ctl: {}' ]] && [[ "$(service_networks passkeyenrol)" == $'      passkey_pg: {}\n      zitadel_net: {}\n      waf_passkey:\n        ipv4_address: 172.29.73.11' ]] \
         && [[ "$(service_networks web)" == $'      default:\n        ipv4_address: 172.29.63.10\n      waf_web:\n        ipv4_address: 172.29.72.11' ]] \
         || return 1
-    for network in waf_edge waf_api waf_web waf_passkey waf_ctl; do
+    for network in waf_edge waf_api waf_web waf_passkey waf_ctl waf_cs; do
         members=""
         for name in $(compose_service_names); do
             if service_networks "$name" | grep -qx "      $network:.*"; then
@@ -128,12 +128,13 @@ waf_networks_are_isolated() {
         waf_api) [[ "$members" == 'platform waf ' ]] || return 1 ;;
         waf_web) [[ "$members" == 'waf web ' ]] || return 1 ;;
         waf_passkey) [[ "$members" == 'passkeyenrol waf ' ]] || return 1 ;;
+        waf_cs) [[ "$members" == 'crowdsec waf ' ]] || return 1 ;;
         *) [[ "$members" == 'wafapply ' ]] || return 1 ;;
         esac
     done
     [[ "$(sed -n '/^  waf_edge:$/,/^volumes:$/{/^volumes:$/!p}' "$COMPOSE_FILE")" == "$(printf '%s\n' '  waf_edge:' '    ipam:' '      config:' '        - subnet: 172.29.70.0/24' \
         '  waf_api:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.71.0/24' '  waf_web:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.72.0/24' \
-        '  waf_passkey:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.73.0/24' '  waf_ctl:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.74.0/24')" ]] \
+        '  waf_passkey:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.73.0/24' '  waf_ctl:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.74.0/24' '  waf_cs:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.75.0/24')" ]] \
         && [[ "$(grep -c 'net.ipv4.ip_forward=0' <<<"$(named_service waf)$(named_service wafapply)$(named_service web)$(named_service platform)")" -eq 4 ]] \
         && ! named_service waf | grep -q '^      default:'
 }
@@ -158,7 +159,7 @@ all_services_hardened() {
 }
 
 images_are_pinned() {
-    ! grep '^    image:' "$COMPOSE_FILE" | grep -v -e '@sha256:[0-9a-f]\{64\}$' -e 'image: ostyr-platform:local$' -e 'image: ostyr-zitadel-init:local$' -e 'image: ostyr-waf:local$'
+    ! grep '^    image:' "$COMPOSE_FILE" | grep -v -e '@sha256:[0-9a-f]\{64\}$' -e 'image: ostyr-platform:local$' -e 'image: ostyr-zitadel-init:local$' -e 'image: ostyr-waf:local$' -e 'image: ostyr-crowdsec:local$'
 }
 
 web_service() {
@@ -287,6 +288,7 @@ readonly WAF_UID_CEILING=61183
 readonly GROUP_WAF="waf wafapply"
 readonly GROUP_CROWDSEC="crowdsec crowdsecinit"
 readonly CROWDSEC_UID=61182
+readonly WAF_UID=61183
 readonly NEW_BLOCK_FLOOR=61150
 readonly NEW_BLOCK_CEILING=61181
 readonly NEW_BLOCK_UIDS=""
@@ -349,16 +351,16 @@ readonly CROWDSEC_BASELINE_FILE="${STATIC_TEST_CROWDSEC_BASELINE_FILE:-$COMPOSE_
 readonly LAB_DATA_MANIFEST="$COMPOSE_DIR/../../lab/images/waf-crowdsec/data-files.sha256"
 readonly CROWDSEC_DEB_DIGEST=d534ad21e6eed3d82a8fd748fa19f34970e95bfccd99735c0ebebcbad1e6366e
 readonly CROWDSEC_HUB_INDEX_DIGEST=f56e45c64a3fcaabf8e8487cfe1360f1d70f67a77c8e8ebf7d9cb5e9ac5f4472
-readonly CROWDSEC_DOCKERFILE_DIGEST=c45726dcb5e38fe68baaf27e705c64656af7472984987ec46298e1c885f1e813
-readonly CROWDSEC_CONFIG_DIGEST=56f04a35a6e05c4659831457132833803a91dc0e76cfb2ce2474618ff8619f66
+readonly CROWDSEC_DOCKERFILE_DIGEST=83860452f7fa6b4be9b2c32a7d602686746318e36e134d438befaaeb6df3a34e
+readonly CROWDSEC_CONFIG_DIGEST=090e082956cda7334c2e3885b6052672a1c126fdb2de509a33a8019ab2bc00b2
 readonly CROWDSEC_PROFILES_DIGEST=90c74b8445487a51c5fedb5a79394a5db8385441182d1e3f7f90e6a5718a5cfc
 readonly CROWDSEC_CONSOLE_DIGEST=579db4ec8d0ef669bb11c6f88a198952cf8c356a09aab799c271c22f39dfadae
-readonly CROWDSEC_APPSEC_DIGEST=1b8a8bc5138cc5faca2a84d419c48ff1c79d725870b3f4a7e31c89f41566769c
+readonly CROWDSEC_APPSEC_DIGEST=4667fc3d17515976473b439cc7af2dd6cbc7db217a40748a099a1b16abd1d10b
 
 crowdsec_uid_pinned() {
     local ids
     ids="$(grep -oE '\b6[0-9]{4}\b' "$CROWDSEC_DOCKERFILE" | sort -u | tr '\n' ' ')"
-    [[ "$ids" == "$CROWDSEC_UID " ]] \
+    [[ "$ids" == "$CROWDSEC_UID $WAF_UID " ]] && grep -qxF "USER $CROWDSEC_UID:$CROWDSEC_UID" "$CROWDSEC_DOCKERFILE" && grep -qF -- "--uid $CROWDSEC_UID --gid $CROWDSEC_UID" "$CROWDSEC_DOCKERFILE" \
         && uid_lines_are_valid <<<$'crowdsec ostyr-crowdsec:local 61182:61182\ncrowdsecinit ostyr-crowdsec:local 61182:61182\nwaf x 61183:61183' \
         && ! uid_lines_are_valid <<<$'waf x 61182:61182' && ! uid_lines_are_valid <<<$'crowdsec x 61183:61183' && ! uid_lines_are_valid <<<$'other x 61182:61182' \
         && ! uid_lines_are_valid <<<$'crowdsec x 61181:61181' && ! uid_lines_are_valid <<<$'crowdsec x 61182:61183'
@@ -375,6 +377,7 @@ crowdsec_image_is_pinned() {
         && grep -qF "echo \"$CROWDSEC_DEB_DIGEST  /tmp/crowdsec.deb\" | sha256sum --check -" "$CROWDSEC_DOCKERFILE" \
         && grep -qF "echo \"$CROWDSEC_HUB_INDEX_DIGEST  /etc/crowdsec/hub/.index.json\" | sha256sum --check -" "$CROWDSEC_DOCKERFILE" \
         && grep -qxF 'RUN cscli hub list -o raw | diff -u /tmp/hub-baseline.raw - && rm /tmp/hub-baseline.raw' "$CROWDSEC_DOCKERFILE" \
+        && [[ "$(grep -c 'dpkg-deb -x /tmp/crowdsec.deb /tmp/deb &&' "$CROWDSEC_DOCKERFILE")" -eq 1 && -z "$(grep -E 'dpkg-deb -x [^ ]+ /( |$)|cp -a /tmp/deb/ /|cp -a /tmp/deb/lib' "$CROWDSEC_DOCKERFILE" || true)" ]] \
         && [[ -z "$(grep -iE 'packagecloud|apt-get|apt |sources.list|gpg|curl|wget|VOLUME|console enroll|capi register|hub upgrade' "$CROWDSEC_DOCKERFILE" || true)" ]] \
         && [[ "$(grep -c '^CMD ' "$CROWDSEC_DOCKERFILE")" -eq 1 ]] && grep -qxF 'CMD ["/usr/bin/crowdsec", "-c", "/etc/crowdsec/config.yaml"]' "$CROWDSEC_DOCKERFILE" \
         && grep -qxF '    sha256="$(pin_field "$CROWDSEC_DEB_PIN_ROW" 2)"' <<<"$fetch" && grep -qxF '    if [[ "$(digest_of "$private")" != "$sha256" ]]; then' <<<"$fetch" \
@@ -391,7 +394,80 @@ crowdsec_offline() {
         && [[ -z "$(grep -rE 'online_client|enroll|capi|forwarded_for_headers: true|0\.0\.0\.0|(^| )decisions:|duration:|enabled: true|share_[a-z_]*: true|log_media: file' "$dir" || true)" ]] \
         && grep -qxF '  log_media: stdout' "$dir/config.yaml" && grep -qxF '    use_forwarded_for_headers: false' "$dir/config.yaml" && grep -qxF '    listen_uri: 172.29.75.11:8081' "$dir/config.yaml" \
         && grep -qxF 'listen_addr: 172.29.75.11:7422' "$dir/appsec.yaml" && grep -qxF '  enabled: false' "$dir/config.yaml" && grep -qxF '    max_items: 5000' "$dir/config.yaml" \
-        && grep -qxF '    max_age: 7d' "$dir/config.yaml" && grep -qxF '  db_path: /var/lib/crowdsec/db/crowdsec.db' "$dir/config.yaml"
+        && grep -qxF '    max_age: 7d' "$dir/config.yaml" && grep -qxF '  db_path: /var/lib/ostyr-crowdsec-state/db/crowdsec.db' "$dir/config.yaml"
+}
+
+readonly CROWDSEC_INIT_FILE="${STATIC_TEST_CROWDSEC_INIT_FILE:-$CONFIG_DIR/crowdsec-init.sh}"
+readonly CROWDSEC_HEALTH_FILE="${STATIC_TEST_CROWDSEC_HEALTH_FILE:-$CONFIG_DIR/crowdsec-health.sh}"
+readonly KEY_STAND_IN_FILE="${STATIC_TEST_KEY_STAND_IN_FILE:-$CONFIG_DIR/waf-key-stand-in}"
+readonly KEY_STAND_IN_TEXT=ostyr-waf-validate-only
+readonly CROWDSEC_MODE_FILE="${STATIC_TEST_CROWDSEC_MODE_FILE:-$CONFIG_DIR/crowdsec-mode.yaml}"
+readonly CROWDSEC_MODE_BLOCK_FILE="${STATIC_TEST_CROWDSEC_MODE_BLOCK_FILE:-$CONFIG_DIR/crowdsec-mode-block.yaml}"
+readonly CROWDSEC_INIT_SUM=240477446a952b0688c55d3f377e10310b973a7ffb022214a09290ea5938ddc9
+readonly CROWDSEC_HEALTH_SUM=0d6163bf2e6ad1e0869c757e0da989ddfb65745e54c4373516d9536d07e6c406
+
+crowdsec_has() {
+    named_service crowdsec | grep -q -- "$1"
+}
+
+crowdsecinit_has() {
+    named_service crowdsecinit | grep -q -- "$1"
+}
+
+crowdsec_is_hardened() {
+    crowdsec_has '^    image: ostyr-crowdsec:local$' && crowdsec_has '^    pull_policy: never$' && crowdsec_has '^    restart: unless-stopped$' && crowdsec_has '^    read_only: true$' \
+        && crowdsec_has '^    user: 61182:61182$' && crowdsec_has '^    cap_drop: \[ALL\]$' && crowdsec_has '^    security_opt: \["no-new-privileges:true"\]$' \
+        && [[ "$(named_service crowdsec | sed -n '/^    depends_on:$/,/^    sysctls:$/p')" == $'    depends_on:\n      crowdsecinit:\n        condition: service_completed_successfully\n    sysctls:' ]] \
+        && [[ "$(service_items crowdsec sysctls)" == '      - net.ipv4.ip_forward=0' && "$(service_items crowdsec tmpfs)" == '      - /tmp' ]] \
+        && [[ "$(named_service crowdsec | sed -n '/^    volumes:$/,/^    tmpfs:$/p')" == $'    volumes:\n      - ./config/crowdsec-health.sh:/etc/ostyr-crowdsec/health.sh:ro\n      - ./config/crowdsec-mode.yaml:/etc/crowdsec/appsec-configs/ostyr-mode.yaml:ro\n      - type: volume\n        source: crowdsecstate\n        target: /var/lib/ostyr-crowdsec-state/db\n        volume:\n          subpath: db\n    tmpfs:' ]] \
+        && [[ "$(named_service crowdsec | sed -n '/^    healthcheck:$/,$p')" == $'    healthcheck:\n      test: ["CMD", "/bin/bash", "/etc/ostyr-crowdsec/health.sh"]\n      interval: 10s\n      timeout: 10s\n      retries: 30\n      start_period: 60s' ]] \
+        && ! crowdsec_has 'cap_add' && ! crowdsec_has '^    secrets:' && ! crowdsec_has '^    ports:' && ! crowdsec_has 'network_mode' && ! crowdsec_has 'extra_hosts' && ! crowdsec_has 'privileged' \
+        && ! crowdsec_has 'environment' && ! crowdsec_has 'profiles' && ! crowdsec_has 'command' && ! crowdsec_has '^      default:'
+}
+
+crowdsecinit_is_hardened() {
+    crowdsecinit_has '^    image: ostyr-crowdsec:local$' && crowdsecinit_has '^    pull_policy: never$' && crowdsecinit_has '^    read_only: true$' && crowdsecinit_has '^    user: 61182:61182$' \
+        && crowdsecinit_has '^    cap_drop: \[ALL\]$' && crowdsecinit_has '^    security_opt: \["no-new-privileges:true"\]$' && crowdsecinit_has '^    network_mode: none$' \
+        && crowdsecinit_has '^    command: \["/bin/sh", "/etc/ostyr-crowdsec/init.sh"\]$' \
+        && [[ "$(service_items crowdsecinit volumes)" == $'      - ./config/crowdsec-init.sh:/etc/ostyr-crowdsec/init.sh:ro\n      - crowdsecstate:/var/lib/ostyr-crowdsec-state' && "$(service_items crowdsecinit tmpfs)" == '      - /tmp' ]] \
+        && [[ "$(grep -c 'network_mode' "$COMPOSE_FILE")" -eq 1 ]] && [[ -z "$(service_networks crowdsecinit)" ]] \
+        && ! crowdsecinit_has 'restart' && ! crowdsecinit_has 'cap_add' && ! crowdsecinit_has '^    secrets:' && ! crowdsecinit_has '^    ports:' && ! crowdsecinit_has '^    networks:' \
+        && ! crowdsecinit_has 'environment' && ! crowdsecinit_has 'extra_hosts' && ! crowdsecinit_has 'privileged' && ! crowdsecinit_has 'depends_on' && ! crowdsecinit_has 'profiles'
+}
+
+crowdsec_network_is_isolated() {
+    [[ "$(service_networks crowdsec)" == $'      waf_cs:\n        ipv4_address: 172.29.75.11' ]] && [[ -z "$(service_networks crowdsecinit)" ]] \
+        && [[ "$(sed -n '/^  waf_cs:$/,/^volumes:$/{/^volumes:$/!p}' "$COMPOSE_FILE")" == $'  waf_cs:\n    internal: true\n    ipam:\n      config:\n        - subnet: 172.29.75.0/24' ]] \
+        && [[ "$(grep -c 'waf_cs' "$COMPOSE_FILE")" -eq 3 ]] && ! service_has_key crowdsec ports && ! service_has_key crowdsecinit ports \
+        && [[ "$(grep -c '172\.29\.75\.' "$COMPOSE_FILE")" -eq 3 ]]
+}
+
+bouncer_key_mounts() {
+    local waf_mount=$'    volumes:\n      - wafadmin:/var/lib/ostyr-waf-admin\n      - type: volume\n        source: crowdsecstate\n        target: /etc/ostyr-waf/crowdsec\n        read_only: true\n        volume:\n          subpath: bouncer\n    tmpfs:'
+    [[ "$(named_service waf | sed -n '/^    volumes:$/,/^    tmpfs:$/p')" == "$waf_mount" ]] \
+        && [[ "$(grep -c 'crowdsecstate' "$COMPOSE_FILE")" -eq 4 && "$(grep -c 'subpath: bouncer' "$COMPOSE_FILE")" -eq 1 && "$(grep -c 'bouncer' "$COMPOSE_FILE")" -eq 2 ]] \
+        && ! named_service wafapply | grep -q 'crowdsecstate' && grep -qxF '      - ./config/waf-key-stand-in:/etc/ostyr-waf/crowdsec/bouncer.key:ro' <<<"$(named_service wafapply)" \
+        && [[ "$(cat "$KEY_STAND_IN_FILE")" == "$KEY_STAND_IN_TEXT" && "$(stat -c %s "$KEY_STAND_IN_FILE")" -eq "${#KEY_STAND_IN_TEXT}" ]] \
+        && ! grep -qi -e 'api_key' -e 'CROWDSEC_' "$COMPOSE_FILE" && ! grep -q 'bouncer.key' <<<"$(named_service waf)$(named_service crowdsec)" \
+        && [[ "$(named_service waf | sed -n '/^    depends_on:$/,/^    environment:$/p')" == $'    depends_on:\n      crowdsecinit:\n        condition: service_completed_successfully\n    environment:' ]]
+}
+
+crowdsec_mode_files_are_pinned() {
+    [[ "$(cat "$CROWDSEC_MODE_FILE")" == $'name: ostyr/mode\ndefault_remediation: allow' && "$(cat "$CROWDSEC_MODE_BLOCK_FILE")" == $'name: ostyr/mode\ndefault_remediation: ban' ]] \
+        && grep -qxF '  - ostyr/mode' "$CROWDSEC_CONFIG_DIR/appsec.yaml" && [[ "$(tail -n 3 "$CROWDSEC_CONFIG_DIR/appsec.yaml" | head -n 1)" == '  - ostyr/mode' ]] \
+        && [[ "$(grep -c 'crowdsec-mode' "$COMPOSE_FILE")" -eq 1 ]]
+}
+
+crowdsec_scripts_are_pinned() {
+    local init health
+    init="$(cat "$CROWDSEC_INIT_FILE")"
+    health="$(cat "$CROWDSEC_HEALTH_FILE")"
+    [[ "$(sha256sum <"$CROWDSEC_INIT_FILE" | cut -d' ' -f1)" == "$CROWDSEC_INIT_SUM" && "$(sha256sum <"$CROWDSEC_HEALTH_FILE" | cut -d' ' -f1)" == "$CROWDSEC_HEALTH_SUM" ]] \
+        && grep -qxF 'umask 0277' <<<"$init" && grep -qxF '    cscli bouncers add "$BOUNCER" -o raw >"$KEY_NEW"' <<<"$init" && grep -qxF '    chmod 0440 "$KEY_NEW"' <<<"$init" \
+        && [[ "$(grep -c 'cscli bouncers add' <<<"$init")" -eq 1 && "$(grep -c 'machines add --auto 2>&1 >/dev/null' <<<"$init")" -eq 1 ]] \
+        && grep -qF 'refusing to register it again' <<<"$init" && ! grep -q -e 'echo.*KEY' -e 'cat "\$KEY' -e '--key' -e 'printf' -e 'set -x' <<<"$init" \
+        && [[ "$(sed -n '2p' "$CROWDSEC_HEALTH_FILE")" == 'exec >/dev/null 2>&1' ]] && ! grep -q -e 'bouncer.key' -e 'bouncers add' -e 'cat ' -e 'set -x' <<<"$health" \
+        && grep -qxF '[ "$age" -le "$MAX_PULL_AGE_SECONDS" ]' <<<"$health" && grep -qxF 'readonly MAX_PULL_AGE_SECONDS=30' <<<"$health"
 }
 
 grc_files_are_pinned() {
@@ -706,8 +782,9 @@ zitadel_networks_are_isolated() {
             '  passkey_pg:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.69.0/24' \
         '  waf_edge:' '    ipam:' '      config:' '        - subnet: 172.29.70.0/24' '  waf_api:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.71.0/24' \
         '  waf_web:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.72.0/24' \
-        '  waf_passkey:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.73.0/24' '  waf_ctl:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.74.0/24')" ]] \
-        && [[ "$(grep -c 'net.ipv4.ip_forward=0' "$COMPOSE_FILE")" -eq 13 ]] && [[ "$(named_service postgres | grep -c 'net.ipv4.ip_forward=0')" -eq 1 ]] \
+        '  waf_passkey:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.73.0/24' '  waf_ctl:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.74.0/24' \
+        '  waf_cs:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.75.0/24')" ]] \
+        && [[ "$(grep -c 'net.ipv4.ip_forward=0' "$COMPOSE_FILE")" -eq 14 ]] && [[ "$(named_service postgres | grep -c 'net.ipv4.ip_forward=0')" -eq 1 ]] \
         && [[ "$(named_service platform | grep -c 'net.ipv4.ip_forward=0')" -eq 1 ]]
 }
 
@@ -1770,12 +1847,13 @@ relay_networks_are_isolated() {
         '  passkey_pg:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.69.0/24' \
         '  waf_edge:' '    ipam:' '      config:' '        - subnet: 172.29.70.0/24' '  waf_api:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.71.0/24' \
         '  waf_web:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.72.0/24' \
-        '  waf_passkey:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.73.0/24' '  waf_ctl:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.74.0/24')"
+        '  waf_passkey:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.73.0/24' '  waf_ctl:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.74.0/24' \
+        '  waf_cs:' '    internal: true' '    ipam:' '      config:' '        - subnet: 172.29.75.0/24')"
     [[ "$(sed -n '/^networks:$/,/^volumes:$/{/^volumes:$/!p}' "$COMPOSE_FILE")" == "$expected" ]] \
         && [[ "$(service_networks relay)" == $'      relay_edge: {}\n      relay_net:\n        ipv4_address: 172.29.64.12' ]] \
         && [[ "$(service_networks gateway)" == $'      default:\n        ipv4_address: 172.29.63.11\n      relay_net:\n        ipv4_address: 172.29.64.11' ]] \
         && [[ "$(grep -c 'relay_edge' "$COMPOSE_FILE")" -eq 2 && "$(grep -c 'relay_net' "$COMPOSE_FILE")" -eq 3 ]] \
-        && ! grep -q -e 'network_mode' -e 'extra_hosts' "$COMPOSE_FILE"
+        && ! grep -q -e 'extra_hosts' "$COMPOSE_FILE"
 }
 
 gateway_files_use_only_its_secrets_and_state() {
@@ -1979,7 +2057,7 @@ only_postgres_adds_capabilities_listed() {
 
 definitions_are_pinned() {
     local expected
-    expected="$(printf '%s\n' 'volumes:' '  pgdata: {}' '  state: {}' '  webstate: {}' '  playbooksstate: {}' '  natsdata: {}' '  gatewaystate: {}' '  relaystate: {}' '  chdata: {}' '  siemstate: {}' '  metricsstate: {}' '  alertsstate: {}' '  detectionstate: {}' '  certsstate: {}' '  grcstate: {}' '  attackpathsstate: {}' '  huntstate: {}' '  oncallstate: {}' '  passkeystate: {}' '  wafadmin: {}' '  wafstate: {}' 'secrets:' \
+    expected="$(printf '%s\n' 'volumes:' '  pgdata: {}' '  state: {}' '  webstate: {}' '  playbooksstate: {}' '  natsdata: {}' '  gatewaystate: {}' '  relaystate: {}' '  chdata: {}' '  siemstate: {}' '  metricsstate: {}' '  alertsstate: {}' '  detectionstate: {}' '  certsstate: {}' '  grcstate: {}' '  attackpathsstate: {}' '  huntstate: {}' '  oncallstate: {}' '  passkeystate: {}' '  wafadmin: {}' '  wafstate: {}' '  crowdsecstate: {}' 'secrets:' \
         '  pg_password:' '    file: ./secrets/pg_password' '  pg_service_password:' '    file: ./secrets/pg_service_password' \
         '  pg_server_key:' '    file: ./secrets/pg_server.key' '  pg_server_cert:' '    file: ./secrets/pg_server.crt' \
         '  pg_ca:' '    file: ./secrets/ca.crt' '  playbooks_pg_password:' '    file: ./secrets/playbooks_pg_password' '  api_tls_key:' '    file: ./secrets/api_tls.key' '  api_tls_cert:' '    file: ./secrets/api_tls.crt' \
@@ -2134,7 +2212,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -2175,7 +2253,7 @@ expect "the NATS user gateway publishes events.* only and subscribes to its own 
     grep -qF 'permissions: { publish: { allow: ["events.*"] }, subscribe: { allow: ["_INBOX_gateway.>"] } }' "$COMPOSE_DIR/init.sh"
 expect "the gateway certificate names DNS:gateway only" grep -qF 'make_leaf gateway_tls ostyr-gateway DNS:gateway "$scratch"' "$CH_INIT_FILE"
 expect "init.sh refuses every compose service name as the public host name" \
-    grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply)' "$CH_INIT_FILE"
+    grep -qF 'readonly SERVICE_NAMES=(postgres platform web playbooks nats gateway relay clickhouse chschema siem metrics metricalerts detection natsinit certs grc attackpaths hunt oncall zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin passkeyenrol waf wafapply crowdsecinit crowdsec)' "$CH_INIT_FILE"
 expect "init.sh lists exactly the services of compose.yaml" init_lists_compose_services
 expect "init.sh warns by name about a gateway certificate with more names, and changes no file" init_warnings_behave
 expect "init.sh warns by name about a gateway certificate with more names" init_warns_on_old_files
@@ -2309,6 +2387,12 @@ expect "the uid pin admits the waf group at 61183 and nothing else in 60706 to 6
 expect "the CrowdSec image is pinned: Ubuntu digest, package and hub index digests, no package source, no console, hub baseline and data manifest checked at build" crowdsec_image_is_pinned
 expect "the CrowdSec configuration is offline: no online client, no console, no hub update at start, Prometheus off, stdout, LAPI and AppSec on 172.29.75.11, no decisions" crowdsec_offline
 expect "the uid pin admits 61150 to 61181 for the listed names at their own uid only, each uid once, and refuses 61149, 61182 and every other uid" uid_pin_handles_the_new_block
+expect "the crowdsec service is hardened: uid 61182, read-only, no capability, one subpath volume, the healthcheck pinned, no port, no secret, no environment" crowdsec_is_hardened
+expect "the crowdsecinit one-shot is hardened: uid 61182, no network, its script and the whole state volume only, no restart" crowdsecinit_is_hardened
+expect "the crowdsec service joins waf_cs alone, waf_cs is internal and holds only the waf and crowdsec, nothing is published" crowdsec_network_is_isolated
+expect "the bouncer key reaches the waf through one read-only subpath mount, wafapply holds a stand-in file, no variable names a key" bouncer_key_mounts
+expect "the AppSec mode is a bind-mounted file: detection (allow) ships, the blocking file differs by the remediation only, ostyr/mode is the last AppSec config" crowdsec_mode_files_are_pinned
+expect "the crowdsec init and health scripts are pinned: key under umask 0277 into a file, nothing printed, a missing bouncer is refused" crowdsec_scripts_are_pinned
 expect "the CrowdSec uid 61182 joins the 60706 to 61183 range for crowdsec and crowdsecinit only and is the only uid of the image" crowdsec_uid_pinned
 expect "init.sh makes the zitadel certificate, masterkey, database password, database file and placeholders" zitadel_init_secrets_are_made
 expect "the zitadel PostgreSQL role has no privilege, a connection limit, its own database and one hba line on its own network" zitadel_postgres_role_is_least_privilege
