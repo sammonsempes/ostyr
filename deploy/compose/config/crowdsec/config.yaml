@@ -19,14 +19,14 @@ cscli:
 db_config:
   log_level: info
   type: sqlite
-  db_path: /var/lib/crowdsec/db/crowdsec.db
+  db_path: /var/lib/ostyr-crowdsec-state/db/crowdsec.db
   flush:
     max_items: 5000
     max_age: 7d
 api:
   client:
     insecure_skip_verify: false
-    credentials_path: /var/lib/crowdsec/db/local_api_credentials.yaml
+    credentials_path: /var/lib/ostyr-crowdsec-state/db/local_api_credentials.yaml
   server:
     log_level: info
     listen_uri: 172.29.75.11:8081

@@ -109,6 +109,9 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     command: ["/usr/bin/caddy", "run", "--config", "/etc/ostyr-waf/bootstrap.json"]
+    depends_on:
+      crowdsecinit:
+        condition: service_completed_successfully
     environment:
       XDG_DATA_HOME: /run/ostyr-waf-xdg/data
       XDG_CONFIG_HOME: /run/ostyr-waf-xdg/config
@@ -122,8 +125,16 @@ services:
         ipv4_address: 172.29.72.10
       waf_passkey:
         ipv4_address: 172.29.73.10
+      waf_cs:
+        ipv4_address: 172.29.75.10
     volumes:
       - wafadmin:/var/lib/ostyr-waf-admin
+      - type: volume
+        source: crowdsecstate
+        target: /etc/ostyr-waf/crowdsec
+        read_only: true
+        volume:
+          subpath: bouncer
     tmpfs:
       - /run/ostyr-waf-xdg:uid=61183,mode=0700
     ports:
@@ -148,8 +159,55 @@ services:
       waf_ctl: {}
     volumes:
       - ./secrets/waf:/etc/ostyr-waf/routes:ro
+      - ./config/waf-key-stand-in:/etc/ostyr-waf/crowdsec/bouncer.key:ro
       - wafadmin:/var/lib/ostyr-waf-admin
       - wafstate:/var/lib/ostyr-waf
+  crowdsecinit:
+    image: ostyr-crowdsec:local
+    pull_policy: never
+    read_only: true
+    user: 61182:61182
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    network_mode: none
+    command: ["/bin/sh", "/etc/ostyr-crowdsec/init.sh"]
+    volumes:
+      - ./config/crowdsec-init.sh:/etc/ostyr-crowdsec/init.sh:ro
+      - crowdsecstate:/var/lib/ostyr-crowdsec-state
+    tmpfs:
+      - /tmp
+  crowdsec:
+    image: ostyr-crowdsec:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 61182:61182
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    depends_on:
+      crowdsecinit:
+        condition: service_completed_successfully
+    sysctls:
+      - net.ipv4.ip_forward=0
+    networks:
+      waf_cs:
+        ipv4_address: 172.29.75.11
+    volumes:
+      - ./config/crowdsec-health.sh:/etc/ostyr-crowdsec/health.sh:ro
+      - ./config/crowdsec-mode.yaml:/etc/crowdsec/appsec-configs/ostyr-mode.yaml:ro
+      - type: volume
+        source: crowdsecstate
+        target: /var/lib/ostyr-crowdsec-state/db
+        volume:
+          subpath: db
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test: ["CMD", "/bin/bash", "/etc/ostyr-crowdsec/health.sh"]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+      start_period: 60s
   playbooks:
     image: ostyr-platform:local
     pull_policy: never
@@ -644,6 +702,11 @@ networks:
     ipam:
       config:
         - subnet: 172.29.74.0/24
+  waf_cs:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.75.0/24
 volumes:
   pgdata: {}
   state: {}
@@ -665,6 +728,7 @@ volumes:
   passkeystate: {}
   wafadmin: {}
   wafstate: {}
+  crowdsecstate: {}
 secrets:
   pg_password:
     file: ./secrets/pg_password
