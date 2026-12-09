@@ -2,9 +2,10 @@
 
 use crate::agent_file::platform_openers;
 use crate::install::hex_text;
-use crate::isolation::{isolate_order, isolation_head, IsolationEnv};
+use crate::isolation::{apply_order, isolate_order, isolation_head, joined, prepare, IsolationEnv, REASON_AUDIT_UNAVAILABLE};
 use crate::settings::{alphabet_text, parse_settings, settings_path, validate_settings, MAX_SETTINGS_BYTES};
 use crate::types::{LastIsolate, OpenFn, Settled, StatusFn};
+use agent_channel::blocking::start_on_thread;
 use agent_channel::model::ExecuteRefusal;
 use agent_channel::types::ExecuteFn;
 use core_audit::log::{append_declared, AuditLog};
@@ -48,6 +49,16 @@ pub const COMMAND_DECLARED_KEYS: [&str; 7] = ["result", "diff", "reason", "chang
 
 
 pub const PING_STATUS: &str = "pong";
+
+
+/// The thread name of the CollectStatus settings read.
+pub const STATUS_THREAD: &str = "status-read";
+
+
+pub const STARTED_ACTION: &str = "command.isolate.started";
+
+
+pub const STARTED_RESULT: &str = "started";
 
 
 /// The two actions this agent runs itself.
@@ -164,17 +175,24 @@ pub fn judged_status(state_dir: &Path) -> Result<String, &'static str> {
 pub const STATUS_FN: StatusFn = judged_status;
 
 
-/// Runs one order; the success text is the status line of the audit, and the filters word is set only after an `Isolate` looked at them.
+/// The settings read of a `CollectStatus` on its own named thread; a thread that cannot start or is lost is `settings_unreadable`.
+pub async fn read_settings(env: &AdminEnv) -> Result<String, &'static str> {
+    let state_dir = env.state_dir.clone();
+    let status = env.status;
+    let started = start_on_thread(env.isolation.spawn, STATUS_THREAD, move || status(&state_dir));
+    joined(started).await.unwrap_or_else(|failure| {
+        error!(%failure, "the status read did not finish");
+        Err(REASON_SETTINGS_UNREADABLE)
+    })
+}
+
+
+/// Runs one order without its audit records: an `Isolate` here has no write-ahead, `settle_order` is the audited path.
 pub async fn run_settled(env: &AdminEnv, order: AdminOrder) -> Settled {
     match order.kind {
         AdminKind::Ping => (Ok(PING_STATUS.to_owned()), None),
         AdminKind::CollectStatus => {
-            let state_dir = env.state_dir.clone();
-            let status = env.status;
-            let read = tokio::task::spawn_blocking(move || status(&state_dir)).await.unwrap_or_else(|failure| {
-                error!(%failure, "the status read did not finish");
-                Err(REASON_SETTINGS_UNREADABLE)
-            });
+            let read = read_settings(env).await;
             match read {
                 Ok(tail) => {
                     let head = isolation_head(&env.isolation).await;
@@ -222,9 +240,27 @@ pub fn command_entry(context: &ReloadContext, order: AdminOrder, outcome: &Resul
 }
 
 
-/// Runs the order and audits kind, sequence and result once, through the audit opened at start; a successful isolation asks the channel to redial.
-pub async fn settle_order(env: &AdminEnv, order: AdminOrder) {
-    let (outcome, filters) = run_settled(env, order).await;
+/// The write-ahead record of an `Isolate` order whose checks passed: it says only that the order is about to touch the filters.
+pub fn started_entry(context: &ReloadContext, order: AdminOrder) -> NewEntry {
+    let kind = kind_name(order.kind);
+    let base = reload_entry(
+        context,
+        Outcome::Success,
+        [("result", STARTED_RESULT.to_owned()), ("reason", String::new())],
+    );
+    NewEntry {
+        action: STARTED_ACTION.to_owned(),
+        target: format!("sequence {}", order.sequence),
+        request_id: format!("command-{kind}-{}", order.sequence),
+        parameters: std::iter::once(("result".to_owned(), STARTED_RESULT.to_owned())).collect(),
+        ..base
+    }
+}
+
+
+/// Audits a settled order once and runs what follows it: the isolation word of the status line, and the redial after a successful isolation.
+pub async fn finish_order(env: &AdminEnv, order: AdminOrder, settled: Settled) {
+    let (outcome, filters) = settled;
     let kind = kind_name(order.kind);
     let sequence = order.sequence;
     let result = if outcome.is_ok() { "ok" } else { "failed" };
@@ -237,6 +273,31 @@ pub async fn settle_order(env: &AdminEnv, order: AdminOrder) {
     }
     if order.kind == AdminKind::Isolate && outcome.is_ok() {
         env.restart.notify_one();
+    }
+}
+
+
+/// An `Isolate` order: the checks, then the write-ahead record, then the filters; a record that cannot be written means no filter is touched and no other record is made.
+pub async fn settle_isolate(env: &AdminEnv, order: AdminOrder) {
+    match prepare(&env.isolation) {
+        Err(reason) => finish_order(env, order, (Err(reason), None)).await,
+        Ok(plan) => match append_declared(&env.audit, started_entry(&env.context, order), &COMMAND_DECLARED_KEYS) {
+            Ok(_) => finish_order(env, order, apply_order(&env.isolation, plan).await).await,
+            Err(failure) => {
+                let sequence = order.sequence;
+                error!(%failure, sequence, "isolate not started, its audit record could not be written");
+                *env.last_isolate.lock().await = Some((sequence, Err(REASON_AUDIT_UNAVAILABLE)));
+            }
+        },
+    }
+}
+
+
+/// Runs the order and audits kind, sequence and result once, through the audit opened at start; an `Isolate` writes its `.started` record first.
+pub async fn settle_order(env: &AdminEnv, order: AdminOrder) {
+    match order.kind {
+        AdminKind::Isolate => settle_isolate(env, order).await,
+        AdminKind::Ping | AdminKind::CollectStatus => finish_order(env, order, run_settled(env, order).await).await,
     }
 }
 

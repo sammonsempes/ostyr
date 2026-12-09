@@ -6,14 +6,16 @@ use core_config::trusted_program::open_trusted_program;
 use rustix::event::{poll, PollFd, PollFlags, Timespec};
 use rustix::process::{geteuid, kill_process_group, waitid, Pid, Signal, WaitId, WaitIdOptions};
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::ops::ControlFlow;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
+use zeroize::Zeroizing;
 
 
 pub const CHILD_ARGUMENT: &str = "--ostyr-ad-export-child";
@@ -38,6 +40,21 @@ pub const READ_CHUNK_BYTES: usize = 8_192;
 
 
 pub const EXIT_POLL_MILLIS: u64 = 10;
+
+
+pub const PROC_STATUS: &str = "/proc/self/status";
+
+
+pub const MAX_STATUS_BYTES: u64 = 1_048_576;
+
+
+pub const SIGCHLD_NUMBER: u32 = 17;
+
+
+pub const HEX_RADIX: u32 = 16;
+
+
+const SIGIGN_PREFIX: &str = "SigIgn:";
 
 
 const NEW_PROCESS_GROUP: i32 = 0;
@@ -76,6 +93,7 @@ pub struct Isolation {
 pub struct ChildGuard {
     pub child: Child,
     pub reaped: bool,
+    pub writer: Option<JoinHandle<()>>,
 }
 
 
@@ -142,6 +160,10 @@ pub fn reap(guard: &mut ChildGuard) -> io::Result<ExitStatus> {
     debug!(kill_outcome, "the child was killed");
     let waited = guard.child.wait();
     guard.reaped = true;
+    guard.writer.take().into_iter().for_each(|writer| {
+        let panicked = writer.join().is_err();
+        debug!(panicked, "the request writer ended");
+    });
     waited
 }
 
@@ -153,7 +175,7 @@ fn write_frame(pipe: &mut dyn Write, frame: &[u8]) {
 }
 
 
-/// Starts the child with the frame on its stdin only (empty environment but the coverage profile path, stderr sunk, own process group).
+/// Starts the child with the frame on its stdin only, written by a thread so a child that never reads cannot block the caller (the kill ends the write).
 pub fn spawn_child(isolation: &Isolation, frame: &[u8]) -> Result<(ChildGuard, Option<ChildStdout>), ChildError> {
     check_programs(isolation)?;
     let profile: Option<(OsString, OsString)> = std::env::var_os(PROFILE_VARIABLE).map(|value| (OsString::from(PROFILE_VARIABLE), value));
@@ -172,8 +194,13 @@ pub fn spawn_child(isolation: &Isolation, frame: &[u8]) -> Result<(ChildGuard, O
     })?;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take();
-    let guard = ChildGuard { child, reaped: false };
-    stdin.into_iter().for_each(|mut pipe| write_frame(&mut pipe, frame));
+    let owned = Zeroizing::new(frame.to_vec());
+    let writer = stdin.map(|mut pipe| thread::spawn(move || write_frame(&mut pipe, &owned)));
+    let guard = ChildGuard {
+        child,
+        reaped: false,
+        writer,
+    };
     Ok((guard, stdout))
 }
 
@@ -276,8 +303,38 @@ pub fn decide(exit: io::Result<ExitStatus>, bytes: &[u8]) -> Result<Reply, Child
 }
 
 
+/// True when the `SigIgn` mask of the status file at `status` has SIGCHLD set; a file or mask that cannot be read is `Unwaitable`.
+pub fn sigchld_ignored(status: &Path) -> Result<bool, ChildError> {
+    let mut text = String::new();
+    File::open(status)
+        .and_then(|file| file.take(MAX_STATUS_BYTES).read_to_string(&mut text))
+        .or(Err(ChildError::Unwaitable))?;
+    let mask = text
+        .lines()
+        .find_map(|line| line.strip_prefix(SIGIGN_PREFIX))
+        .ok_or(ChildError::Unwaitable)?;
+    let bits = u64::from_str_radix(mask.trim(), HEX_RADIX).or(Err(ChildError::Unwaitable))?;
+    Ok(bits & (1 << (SIGCHLD_NUMBER - 1)) != 0)
+}
+
+
+/// Refuses to run when SIGCHLD is ignored: the kernel would reap the leader and `reap` would signal a group that may be reused.
+pub fn require_waitable(status: &Path) -> Result<(), ChildError> {
+    let ignored = sigchld_ignored(status)?;
+    debug!(ignored, "the SIGCHLD disposition was read");
+    (!ignored).then_some(()).ok_or(ChildError::Unwaitable)
+}
+
+
 /// Runs one frame in a child: the outcome is a reply, `Failed`, `Timeout` or `Program`; the child is always killed and reaped before returning.
 pub fn run_frame(isolation: &Isolation, limits: &Limits, frame: &[u8]) -> Result<Reply, ChildError> {
+    run_frame_with(Path::new(PROC_STATUS), isolation, limits, frame)
+}
+
+
+/// `run_frame` with the status file that tells whether SIGCHLD is ignored injected.
+pub fn run_frame_with(status: &Path, isolation: &Isolation, limits: &Limits, frame: &[u8]) -> Result<Reply, ChildError> {
+    require_waitable(status)?;
     let deadline = Instant::now() + limits.deadline;
     let (mut guard, stdout) = spawn_child(isolation, frame)?;
     let outcome = stdout

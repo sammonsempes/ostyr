@@ -10,7 +10,7 @@ use common::types::TestResult;
 use core_config::reload::current_config;
 use gate::{gated_audit, Gate, HANG_GUARD};
 use metric_alerts::service::open_rules;
-use metric_alerts::signals::{drain_reloads, early_reload_streams, signal_stoppers, stop_reloaders, watch_stopper, Reloaders};
+use metric_alerts::signals::{drain_reloads, early_reload_streams, production_spawn, signal_stoppers, stop_reloaders, watch_stopper, Reloaders};
 use signal_hook::consts::SIGHUP;
 use signal_hook::low_level::raise;
 use std::fs;
@@ -49,7 +49,7 @@ async fn a_sighup_queued_before_the_engines_exist_reloads_and_a_reload_in_flight
     let engine = Arc::new(open_rules(&rules_file, audit)?);
     fs::write(&rules_file, TWO_RULES)?;
     let mut reloaders = Reloaders {
-        stoppers: signal_stoppers(streams, Arc::clone(&engine), Arc::clone(&engine)),
+        stoppers: signal_stoppers(streams, Arc::clone(&engine), Arc::clone(&engine), production_spawn())?,
     };
     reloaders.stoppers.push(watch_stopper(Arc::clone(&engine), &[rules_file], DEBOUNCE)?);
     entered.recv_timeout(HANG_GUARD)?;

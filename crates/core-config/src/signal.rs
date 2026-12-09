@@ -1,4 +1,5 @@
 use crate::reload::{reload, ReloadEngine};
+use crate::types::{ReloadBody, SpawnFn};
 use signal_hook::consts::SIGHUP;
 use signal_hook::iterator::{Handle, Signals};
 use std::io;
@@ -110,19 +111,10 @@ pub fn early_signals() -> io::Result<EarlySignals> {
 
 
 /// Handles the signals queued since `early_signals` and the later ones: at most one reload per pending signal (signal-hook collapses repeats).
-pub fn reload_on_stream<Config: Send + Sync + 'static>(mut stream: Signals, engine: Arc<ReloadEngine<Config>>) -> SignalGuard {
+pub fn reload_on_stream<Config: Send + Sync + 'static>(stream: Signals, engine: Arc<ReloadEngine<Config>>) -> SignalGuard {
     let handle = stream.handle();
     let in_flight = Arc::new(AtomicBool::new(false));
-    let in_flight_in_thread = Arc::clone(&in_flight);
-    let thread = thread::spawn(move || {
-        stream.forever().for_each(|signal| {
-            in_flight_in_thread.store(true, Ordering::SeqCst);
-            let clear = ClearOnDrop(Arc::clone(&in_flight_in_thread));
-            let outcome = reload(&engine);
-            drop(clear);
-            debug!(signal, ?outcome, "reload after signal");
-        });
-    });
+    let thread = thread::spawn(reload_body(stream, engine, Arc::clone(&in_flight)));
     SignalGuard {
         handle,
         thread: Some(thread),
@@ -132,7 +124,69 @@ pub fn reload_on_stream<Config: Send + Sync + 'static>(mut stream: Signals, engi
 }
 
 
-/// Reloads once per received signal (`SIGHUP` in practice).
+/// Reloads once per received signal (`SIGHUP` in practice); a refused thread is an error and leaves no handler registered.
 pub fn reload_on_signals<Config: Send + Sync + 'static>(engine: Arc<ReloadEngine<Config>>, signals: &[c_int]) -> io::Result<SignalGuard> {
-    Signals::new(signals).map(|stream| reload_on_stream(stream, engine))
+    reload_on_signals_with(engine, signals, spawn_named)
+}
+
+
+/// `reload_on_signals` with the thread spawn injected, so a test refuses it.
+pub fn reload_on_signals_with<Config: Send + Sync + 'static>(
+    engine: Arc<ReloadEngine<Config>>,
+    signals: &[c_int],
+    spawn: SpawnFn,
+) -> io::Result<SignalGuard> {
+    Signals::new(signals).and_then(|stream| start_reload_thread(stream, engine, spawn))
+}
+
+
+/// The fixed name of the reload thread.
+pub const RELOAD_THREAD_NAME: &str = "core-config-reload";
+
+
+/// The fixed text of the error for a refused reload thread: it never holds OS text.
+pub const SPAWN_REFUSED_TEXT: &str = "the reload thread was refused";
+
+
+/// The loop the reload thread runs: one reload per received signal.
+pub fn reload_body<Config: Send + Sync + 'static>(mut stream: Signals, engine: Arc<ReloadEngine<Config>>, in_flight: Arc<AtomicBool>) -> ReloadBody {
+    Box::new(move || {
+        stream.forever().for_each(|signal| {
+            in_flight.store(true, Ordering::SeqCst);
+            let clear = ClearOnDrop(Arc::clone(&in_flight));
+            let outcome = reload(&engine);
+            drop(clear);
+            debug!(signal, ?outcome, "reload after signal");
+        });
+    })
+}
+
+
+/// Spawns the reload thread under its fixed name.
+pub fn spawn_named(body: ReloadBody) -> io::Result<JoinHandle<()>> {
+    thread::Builder::new().name(RELOAD_THREAD_NAME.to_string()).spawn(body)
+}
+
+
+/// Starts the reload thread through `spawn`; a refusal drops the body, and with it the stream (unregistered), and keeps only the error kind, with the OS number logged.
+pub fn start_reload_thread<Config: Send + Sync + 'static>(
+    stream: Signals,
+    engine: Arc<ReloadEngine<Config>>,
+    spawn: SpawnFn,
+) -> io::Result<SignalGuard> {
+    let handle = stream.handle();
+    let in_flight = Arc::new(AtomicBool::new(false));
+    let body = reload_body(stream, engine, Arc::clone(&in_flight));
+    spawn(body)
+        .map(|thread| SignalGuard {
+            handle,
+            thread: Some(thread),
+            in_flight,
+            drop_join_polls: DROP_JOIN_POLLS,
+        })
+        .map_err(|refused| {
+            let os_error = refused.raw_os_error();
+            warn!(?os_error, "the reload thread was refused");
+            io::Error::new(refused.kind(), SPAWN_REFUSED_TEXT)
+        })
 }

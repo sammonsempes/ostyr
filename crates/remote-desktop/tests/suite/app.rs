@@ -89,6 +89,7 @@ fn env_with(settings: &str) -> Result<Env, Box<dyn std::error::Error>> {
     let paths = Paths {
         settings: settings_path,
         audit: dir.path().join("audit.log"),
+        heartbeat: None,
     };
     Ok(Env { dir, paths })
 }
@@ -363,6 +364,7 @@ async fn run_from_args_refuses_root_usage_and_a_busy_port_then_runs_until_stoppe
                 drop(stopped.await);
             }),
             bind_running_held,
+            Limits::default(),
         )
         .await
     });

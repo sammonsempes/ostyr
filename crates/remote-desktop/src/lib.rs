@@ -11,6 +11,7 @@ pub mod error;
 pub mod frame;
 pub mod gate;
 pub mod gate_model;
+pub mod heartbeat;
 pub mod keys;
 pub mod model;
 pub mod pair;

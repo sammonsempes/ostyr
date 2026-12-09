@@ -195,7 +195,7 @@ pub enum FrameError {
 #[cfg(unix)]
 #[derive(Debug, Error)]
 pub enum AppError {
-    #[error("usage: ostyr-rd-gate <settings-file> <audit-log>")]
+    #[error("usage: ostyr-rd-gate <settings-file> <audit-log> [<heartbeat-file>]")]
     Usage,
     #[error("the gate holds no secret and needs no capability: refusing to run as root")]
     Root,
@@ -213,6 +213,10 @@ pub enum AppError {
     Verifier(#[from] VerifierError),
     #[error("watching the keys file: {0}")]
     Watch(#[from] core_config::error::WatchError),
+    #[error("heartbeat file {0}")]
+    HeartbeatPath(&'static str),
+    #[error("heartbeat: {0}")]
+    Heartbeat(#[from] core_config::heartbeat::HeartbeatError),
     #[error("i/o: {0}")]
     Io(#[from] io::Error),
 }

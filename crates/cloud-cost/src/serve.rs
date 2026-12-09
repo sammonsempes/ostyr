@@ -1,6 +1,7 @@
 //! The `ostyr-cost` service: rounds of one tenant until the stop flag is set; logs on stderr, reloads audited in a core-audit file.
 
 use crate::alerting::store_budget_alerts;
+use crate::error::ReloadThreadError;
 use crate::fetch_error::LedgerFailure;
 use crate::heartbeat::{conclude_round, next_wait, prepare_heartbeat, touch_if_healthy, Heartbeat, SLICES_PER_BEAT};
 use crate::ledger::LEDGER_DDL;
@@ -9,7 +10,7 @@ use crate::read::read_daily;
 use crate::round::{log_round, run_round, RoundReport, World};
 use crate::service::{load_service, open_live, LiveConfig};
 use crate::transport::send;
-use crate::types::{EarlyReload, HttpFn, LoadTableFn, NowMsFn, ReadConfigFn, ReloadGuard, Sleep, StartRead, StopSource};
+use crate::types::{EarlyReload, HttpFn, LoadTableFn, NowMsFn, ReadConfigFn, ReloadGuard, ReloadSpawn, Sleep, StartRead, StopSource};
 use alerts::model::Alert;
 use alerts::pg::pg_executor;
 use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
@@ -35,7 +36,7 @@ use time::Date;
 use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinHandle;
 use tokio_postgres::Client;
-use tracing::{info, warn, Dispatch};
+use tracing::{error, info, warn, Dispatch};
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 use tracing_subscriber::prelude::*;
@@ -122,14 +123,56 @@ pub fn early_reload() -> std::io::Result<EarlyReload> {
 
 
 #[cfg(unix)]
-pub fn keep_signals(early: EarlyReload, engine: &Arc<ReloadEngine<LiveConfig>>) -> ReloadGuard {
-    core_config::signal::reload_on_stream(early.reload, Arc::clone(engine))
+pub fn keep_signals(early: EarlyReload, engine: &Arc<ReloadEngine<LiveConfig>>, spawn: ReloadSpawn) -> std::io::Result<ReloadGuard> {
+    core_config::signal::start_reload_thread(early.reload, Arc::clone(engine), spawn)
 }
 
 
 #[cfg(not(unix))]
-pub fn keep_signals(_early: EarlyReload, _engine: &Arc<ReloadEngine<LiveConfig>>) -> ReloadGuard {
-    NoSignals
+pub fn keep_signals(_early: EarlyReload, _engine: &Arc<ReloadEngine<LiveConfig>>, _spawn: ReloadSpawn) -> std::io::Result<ReloadGuard> {
+    Ok(NoSignals)
+}
+
+
+#[cfg(unix)]
+pub const PRODUCTION_SPAWN: ReloadSpawn = core_config::signal::spawn_named;
+
+
+#[cfg(not(unix))]
+pub const PRODUCTION_SPAWN: ReloadSpawn = false;
+
+
+/// The fixed name of the reload thread, for the one log line of a refusal.
+#[cfg(unix)]
+pub const RELOAD_THREAD: &str = core_config::signal::RELOAD_THREAD_NAME;
+
+
+#[cfg(not(unix))]
+pub const RELOAD_THREAD: &str = "core-config-reload";
+
+
+/// The running reload sources: the SIGHUP thread guard and the function that stops the file watcher.
+pub struct Reloads<'a> {
+    pub guard: ReloadGuard,
+    pub stop_watch: Box<dyn FnOnce() + Send + 'a>,
+}
+
+
+/// Starts the SIGHUP thread; a refusal stops the file watcher first and is the named `ReloadThreadError`, never a run without SIGHUP.
+pub fn keep_reloads<'a>(
+    early: EarlyReload,
+    engine: &Arc<ReloadEngine<LiveConfig>>,
+    spawn: ReloadSpawn,
+    stop_watch: Box<dyn FnOnce() + Send + 'a>,
+) -> Result<Reloads<'a>, ReloadThreadError> {
+    match keep_signals(early, engine, spawn) {
+        Ok(guard) => Ok(Reloads { guard, stop_watch }),
+        Err(refused) => {
+            stop_watch();
+            error!(thread = RELOAD_THREAD, "reload thread refused, start stopped");
+            Err(ReloadThreadError { source: refused })
+        }
+    }
 }
 
 
@@ -147,9 +190,9 @@ pub fn stop_guard(_guard: ReloadGuard) -> bool {
 
 
 /// Stops the reload sources in the fixed order: the watcher, then the SIGHUP worker, then the gate (a reload in flight is over once it is taken).
-pub fn stop_reloads(stop_watch: Box<dyn FnOnce() + '_>, guard: ReloadGuard, engine: &ReloadEngine<LiveConfig>) -> bool {
-    stop_watch();
-    let joined = stop_guard(guard);
+pub fn stop_reloads(reloads: Reloads<'_>, engine: &ReloadEngine<LiveConfig>) -> bool {
+    (reloads.stop_watch)();
+    let joined = stop_guard(reloads.guard);
     drop(engine.gate.lock().unwrap_or_else(PoisonError::into_inner));
     info!(joined, "reload sources stopped");
     joined
@@ -363,6 +406,18 @@ pub fn start(settings_file: &Path, rounds: usize, stop: &AtomicBool) -> Result<F
 
 /// `first_read` is the one start read; the audit path and the start-only baseline both come from it, and a test swaps the file inside it.
 pub fn start_with(first_read: StartRead, settings_file: &Path, control: &RunControl, tools: &Tools<'_>) -> Result<Finish, Box<dyn Error>> {
+    start_spawning(first_read, settings_file, control, tools, PRODUCTION_SPAWN)
+}
+
+
+/// `start_with` with the reload thread spawn injected, so a test refuses it.
+pub fn start_spawning(
+    first_read: StartRead,
+    settings_file: &Path,
+    control: &RunControl,
+    tools: &Tools<'_>,
+    spawn: ReloadSpawn,
+) -> Result<Finish, Box<dyn Error>> {
     let early = early_reload()?;
     let baseline = first_read(settings_file)?;
     let scope = tenant_scope(&baseline.tenant)?;
@@ -378,9 +433,9 @@ pub fn start_with(first_read: StartRead, settings_file: &Path, control: &RunCont
         baseline.clickhouse_settings.clone(),
     ];
     let watch = watch_files(Arc::clone(&engine), &watched, DEBOUNCE)?;
-    let guard = keep_signals(early, &engine);
+    let reloads = keep_reloads(early, &engine, spawn, Box::new(move || stop_watcher(watch)))?;
     let outcome = serve_store(&pg, tools, &engine, &scope, control);
-    stop_reloads(Box::new(move || stop_watcher(watch)), guard, &engine);
+    stop_reloads(reloads, &engine);
     outcome
 }
 

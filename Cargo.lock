@@ -10,15 +10,22 @@ dependencies = [
  "base64 0.22.1",
  "core-config",
  "core-pg",
+ "ldap3",
  "proptest",
+ "rcgen",
  "rustix 1.1.6",
+ "rustls",
+ "rustls-pki-types",
  "secrecy",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -4001,6 +4008,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "lber"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cbcf559624bfd9fe8d488329a8959766335a43a9b8b2cdd6a2c379fca02909a5"
+dependencies = [
+ "bytes",
+ "nom 7.1.3",
+]
+
+[[package]]
+name = "ldap3"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01fe89f5e7cfb7e4701e3a38ff9f00358e026a9aee940355d88ee9d81e5c7503"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "futures-util",
+ "lber",
+ "log",
+ "nom 7.1.3",
+ "percent-encoding",
+ "rustls",
+ "rustls-native-certs",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tokio-util",
+ "url",
+ "x509-parser",
+]
+
+[[package]]
 name = "lettre"
 version = "0.11.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5162,23 +5204,40 @@ dependencies = [
 name = "phishing-report"
 version = "0.0.0"
 dependencies = [
+ "alerts",
+ "axum",
  "cases",
+ "core-api",
+ "core-audit",
+ "core-auth",
  "core-config",
+ "core-pg",
  "data-encoding",
  "dhat",
  "encoding_rs",
  "htmlize",
  "mail-parser",
+ "rcgen",
  "regex",
  "rustix 1.1.6",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "signal-hook",
  "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-postgres",
+ "tokio-rustls",
+ "tokio-stream",
+ "tower",
+ "traces-ingest",
  "tracing",
+ "tracing-log",
  "tracing-subscriber",
  "url",
+ "utoipa",
 ]
 
 [[package]]

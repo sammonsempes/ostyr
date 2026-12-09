@@ -6,9 +6,10 @@ use crate::gate::{
 };
 pub use crate::gate_model::GateSettings;
 use crate::gate_model::{
-    Gate, Limits, ListenSwitch, RefusalBook, ALLOWED_PUNCTUATION, DEBOUNCE_MILLIS, MAX_RELAY_KEY_BYTES, MAX_SETTINGS_BYTES, MODULE,
-    RELAY_KEY_REFUSAL, SETTINGS_FILE_CLASS,
+    Gate, Limits, ListenSwitch, RefusalBook, UpstreamWindow, ALLOWED_PUNCTUATION, DEBOUNCE_MILLIS, HEARTBEAT_KEY_REFUSAL, MAX_RELAY_KEY_BYTES,
+    MAX_SETTINGS_BYTES, MODULE, RELAY_KEY_REFUSAL, SETTINGS_FILE_CLASS,
 };
+pub use crate::heartbeat::is_local_address;
 use crate::keys::{load_keys, open_shared_keys_engine};
 use crate::model::{KeyPaths, RelayKeys, Verifier, DEFAULT_LIVE_TOKENS};
 use crate::sign::os_random;
@@ -17,6 +18,7 @@ use crate::types::{BindFn, BoxError, GateCell, ShutdownSignal, WatchHolder};
 use core_audit::log::{append_declared, continue_log, open_checked, AuditLog, SYSTEM_OPENER};
 use core_audit::tenant::PLATFORM_TENANT;
 use core_config::error::{ConfigError, WatchError};
+use core_config::heartbeat::{check_heartbeat_path, remove_stale};
 use core_config::parse::{parse_document, read_bytes_capped};
 use core_config::reload::{current_config, open_engine, reload, ReloadContext, ReloadEngine, Subscriber};
 use core_config::signal::reload_on_signals;
@@ -27,7 +29,7 @@ use futures_util::FutureExt;
 use rustix::fs::{flock, FlockOperation};
 use std::fs::File;
 use std::io;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -41,6 +43,7 @@ use tracing::{error, info, warn};
 pub struct Paths {
     pub settings: PathBuf,
     pub audit: PathBuf,
+    pub heartbeat: Option<PathBuf>,
 }
 
 
@@ -80,6 +83,12 @@ pub fn parse_args(args: &[String]) -> Result<Paths, AppError> {
         [settings, audit] => Ok(Paths {
             settings: PathBuf::from(settings),
             audit: PathBuf::from(audit),
+            heartbeat: None,
+        }),
+        [settings, audit, heartbeat] => Ok(Paths {
+            settings: PathBuf::from(settings),
+            audit: PathBuf::from(audit),
+            heartbeat: Some(PathBuf::from(heartbeat)),
         }),
         _ => Err(AppError::Usage),
     }
@@ -93,12 +102,6 @@ pub fn refuse_root(euid: u32) -> Result<(), AppError> {
     } else {
         Ok(())
     }
-}
-
-
-/// An address this host owns: not unspecified, loopback or multicast, and a UDP socket can bind it (the kernel refuses an address no interface holds).
-pub fn is_local_address(address: IpAddr) -> bool {
-    !address.is_unspecified() && !address.to_canonical().is_loopback() && !address.is_multicast() && UdpSocket::bind((address, 0)).is_ok()
 }
 
 
@@ -210,7 +213,14 @@ pub fn settings_context(target: &Path) -> ReloadContext {
 }
 
 
-pub fn new_gate(live: Arc<ReloadEngine<GateSettings>>, relay_key: String, verifier: Verifier, audit: Box<SharedAuditFn>, limits: Limits) -> Gate {
+pub fn new_gate(
+    live: Arc<ReloadEngine<GateSettings>>,
+    relay_key: String,
+    verifier: Verifier,
+    audit: Box<SharedAuditFn>,
+    limits: Limits,
+    heartbeat: Option<PathBuf>,
+) -> Gate {
     let tenant = current_config(&live).tenant.clone();
     Gate {
         live,
@@ -227,12 +237,27 @@ pub fn new_gate(live: Arc<ReloadEngine<GateSettings>>, relay_key: String, verifi
         now: unix_now,
         fill: os_random,
         keepalive: enable_keepalive,
+        window: UpstreamWindow::default(),
+        heartbeat,
     }
 }
 
 
+/// The three key files of a settings snapshot, which the heartbeat file must never be.
+pub fn key_paths_of(settings: &GateSettings) -> Vec<&Path> {
+    [
+        Some(settings.keys_file.as_path()),
+        settings.agent_keys_file.as_deref(),
+        Some(settings.relay_public_key_file.as_path()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+
 /// A reload is refused when the settings are invalid, when the relay public key moved or changed (hbbr reads it at start only) or when the key files do not load.
-pub fn check_reloadable(path: &Path, settings: &GateSettings, relay: &RelayKeyInForce) -> Result<(), ConfigError> {
+pub fn check_reloadable(path: &Path, settings: &GateSettings, relay: &RelayKeyInForce, heartbeat: Option<&Path>) -> Result<(), ConfigError> {
     let refused = |reason: String| ConfigError::WatchedFile {
         file: path.display().to_string(),
         reason,
@@ -240,6 +265,8 @@ pub fn check_reloadable(path: &Path, settings: &GateSettings, relay: &RelayKeyIn
     let invalid = invalid_settings(settings);
     if !invalid.is_empty() {
         Err(refused(format!("invalid settings: {}", invalid.join(", "))))
+    } else if heartbeat.is_some_and(|file| key_paths_of(settings).contains(&file)) {
+        Err(refused(HEARTBEAT_KEY_REFUSAL.to_owned()))
     } else if settings.relay_public_key_file != relay.path || !read_relay_key(&relay.path).is_ok_and(|text| text == relay.text) {
         Err(refused(RELAY_KEY_REFUSAL.to_owned()))
     } else {
@@ -249,12 +276,12 @@ pub fn check_reloadable(path: &Path, settings: &GateSettings, relay: &RelayKeyIn
 
 
 /// The first call hands back the settings already read and judged at start (one read), later calls read the file again through the allowlist.
-pub fn settings_loader(path: PathBuf, first: GateSettings, relay: RelayKeyInForce) -> Box<LoaderFn<GateSettings>> {
+pub fn settings_loader(path: PathBuf, first: GateSettings, relay: RelayKeyInForce, heartbeat: Option<PathBuf>) -> Box<LoaderFn<GateSettings>> {
     let preloaded = Mutex::new(Some(first));
     Box::new(move || {
         let taken = preloaded.lock().unwrap_or_else(PoisonError::into_inner).take();
         let settings = taken.map_or_else(|| read_settings(&path), Ok)?;
-        check_reloadable(&path, &settings, &relay)?;
+        check_reloadable(&path, &settings, &relay, heartbeat.as_deref())?;
         Ok(settings)
     })
 }
@@ -371,12 +398,27 @@ pub fn settings_subscriber(context: &Arc<LiveContext>) -> Subscriber<GateSetting
 }
 
 
+/// The heartbeat path rules against every file the gate reads or appends to, then the removal of a stale file, before any listener binds.
+pub fn prepare_heartbeat(paths: &Paths, settings: &GateSettings) -> Result<(), AppError> {
+    match &paths.heartbeat {
+        None => Ok(()),
+        Some(heartbeat) => {
+            let others: Vec<&Path> = std::iter::once(paths.audit.as_path()).chain(key_paths_of(settings)).collect();
+            check_heartbeat_path(heartbeat, &paths.settings, &others).map_err(AppError::HeartbeatPath)?;
+            let identities: Vec<&Path> = std::iter::once(paths.settings.as_path()).chain(others).collect();
+            Ok(remove_stale(heartbeat, &identities)?)
+        }
+    }
+}
+
+
 /// Opens the audit log under its lock, the settings, the relay key and the live engines; the first load must be valid.
 pub fn open_runtime(paths: &Paths, limits: Limits, bind: BindFn) -> Result<(Runtime, GateSettings), AppError> {
     let (opened_log, audit_lock) = open_locked_log(&paths.audit)?;
     let log = Arc::new(opened_log);
     let settings = read_settings(&paths.settings)?;
     validate_settings(&settings)?;
+    prepare_heartbeat(paths, &settings)?;
     let relay = RelayKeyInForce {
         text: read_relay_key(&settings.relay_public_key_file)?,
         path: settings.relay_public_key_file.clone(),
@@ -403,13 +445,20 @@ pub fn open_runtime(paths: &Paths, limits: Limits, bind: BindFn) -> Result<(Runt
         bind,
     });
     let settings_engine = Arc::new(open_engine(
-        settings_loader(paths.settings.clone(), settings.clone(), relay.clone()),
+        settings_loader(paths.settings.clone(), settings.clone(), relay.clone(), paths.heartbeat.clone()),
         settings_state,
         vec![settings_subscriber(&context)],
         shared_audit(&log),
         settings_context(&paths.settings),
     )?);
-    let gate = Arc::new(new_gate(Arc::clone(&settings_engine), relay.text, verifier, shared_audit(&log), limits));
+    let gate = Arc::new(new_gate(
+        Arc::clone(&settings_engine),
+        relay.text,
+        verifier,
+        shared_audit(&log),
+        limits,
+        paths.heartbeat.clone(),
+    ));
     drop(cell.set(Arc::downgrade(&gate)));
     let runtime = Runtime {
         gate,
@@ -447,15 +496,15 @@ pub async fn run_runtime(runtime: Runtime, listener: TcpListener, stop: Shutdown
 
 
 pub async fn run_from_args(args: &[String], euid: u32, stop: ShutdownSignal) -> Result<(), AppError> {
-    run_from_args_with(args, euid, stop, bind_nonblocking).await
+    run_from_args_with(args, euid, stop, bind_nonblocking, Limits::default()).await
 }
 
 
-/// `run_from_args` with the listener binder injected: production passes `bind_nonblocking`, which binds exactly the configured address.
-pub async fn run_from_args_with(args: &[String], euid: u32, stop: ShutdownSignal, bind: BindFn) -> Result<(), AppError> {
+/// `run_from_args` with the listener binder and the limits injected: production passes `bind_nonblocking`, which binds exactly the configured address, and `Limits::default()`.
+pub async fn run_from_args_with(args: &[String], euid: u32, stop: ShutdownSignal, bind: BindFn, limits: Limits) -> Result<(), AppError> {
     refuse_root(euid)?;
     let paths = parse_args(args)?;
-    let (runtime, settings) = open_runtime(&paths, Limits::default(), bind)?;
+    let (runtime, settings) = open_runtime(&paths, limits, bind)?;
     let listener = TcpListener::from_std((runtime.context.bind)(settings.listen)?)?;
     run_runtime(runtime, listener, stop).await
 }

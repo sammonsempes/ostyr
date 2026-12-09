@@ -6,8 +6,8 @@ use crate::service::{
     load_settings, note_call, note_connect_if_quiet, note_fetch, open_rules, open_service_settings_from, recording_executor, run_pass, serve,
     touch_heartbeat, Heartbeat, Live, PassReport, ServeEnd, ServiceSettings, MAX_ROUNDS,
 };
-use crate::signals::{drain_reloads, signal_stoppers, stop_reloaders, watch_stopper, Reloaders};
-use crate::types::{InterruptWait, NowFn, PassFuture, ReloadStreams, StartRead, TenantStates, Timestamp, WaitFn};
+use crate::signals::{drain_reloads, production_spawn, signal_stoppers, stop_reloaders, watch_stopper, Reloaders};
+use crate::types::{InterruptWait, NowFn, PassFuture, ReloadStart, ReloadStreams, StartRead, TenantStates, Timestamp, WaitFn};
 use alerts::pg::pg_executor;
 use alerts::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
@@ -253,7 +253,7 @@ pub async fn serve_started(
 }
 
 
-/// `first_read` is the one start read; a test swaps the file inside it to show where the audit path and the baseline come from. The reload sources stop, in order, after the work: watches, signal threads, then both gates.
+/// `serving_with_spawn` with the production thread spawn.
 pub async fn serving_with(
     first_read: StartRead,
     settings_file: &Path,
@@ -262,6 +262,32 @@ pub async fn serving_with(
     wait: &WaitFn<'_>,
     interrupt: InterruptWait,
     streams: ReloadStreams,
+) -> Result<Stop, Box<dyn Error>> {
+    serving_with_spawn(
+        first_read,
+        settings_file,
+        max_rounds,
+        now,
+        wait,
+        interrupt,
+        ReloadStart {
+            streams,
+            spawn: production_spawn(),
+        },
+    )
+    .await
+}
+
+
+/// `first_read` is the one start read; a test swaps the file inside it to show where the audit path and the baseline come from. The reload sources stop, in order, after the work: watches, signal threads, then both gates.
+pub async fn serving_with_spawn(
+    first_read: StartRead,
+    settings_file: &Path,
+    max_rounds: u64,
+    now: &NowFn<'_>,
+    wait: &WaitFn<'_>,
+    interrupt: InterruptWait,
+    reload: ReloadStart,
 ) -> Result<Stop, Box<dyn Error>> {
     let start_settings = first_read(settings_file)?;
     start_settings
@@ -273,7 +299,7 @@ pub async fn serving_with(
     let first = current_config(&settings_engine);
     let rules_engine = Arc::new(open_rules(&first.rules_file, boxed_reload_audit(&log))?);
     let mut reloaders = Reloaders {
-        stoppers: signal_stoppers(streams, Arc::clone(&settings_engine), Arc::clone(&rules_engine)),
+        stoppers: signal_stoppers(reload.streams, Arc::clone(&settings_engine), Arc::clone(&rules_engine), reload.spawn)?,
     };
     reloaders
         .stoppers

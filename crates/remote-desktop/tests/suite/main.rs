@@ -9,6 +9,8 @@ mod copy;
 mod frame;
 mod gate;
 mod gate_io;
+#[cfg(unix)]
+mod heartbeat;
 mod keys;
 #[cfg(unix)]
 mod live;

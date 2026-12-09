@@ -116,9 +116,14 @@ async fn the_named_error_carries_its_site_and_no_os_text() -> TestResult {
         .err()
         .ok_or("no refusal")?;
     assert!(matches!(&refusal, AppError::Blocking { site, source } if *site == CLAIM_SITE && *source == refused_error()));
-    let text = format!("{refusal} {refusal:?}");
-    assert!(text.contains("WouldBlock") && text.contains("11"));
-    assert!(!text.contains("temporarily"));
+    let source_text = std::error::Error::source(&refusal).ok_or("no source")?.to_string();
+    let text = format!("{refusal} {refusal:?} {source_text}");
+    let refused = io::Error::from_raw_os_error(REFUSED_OS_ERROR);
+    let kind_text = format!("{:?}", refused.kind());
+    let full_message = refused.to_string();
+    let os_message = full_message.split(" (os error").next().ok_or("no message")?;
+    assert!(text.contains(&kind_text) && text.contains(&REFUSED_OS_ERROR.to_string()));
+    assert!(!text.contains(os_message));
     Ok(())
 }
 

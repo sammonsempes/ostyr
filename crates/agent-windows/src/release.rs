@@ -15,7 +15,7 @@ use agent_channel::relay::endpoint_addresses;
 use agent_channel::spool_dirs::platform_entries_judge;
 use agent_channel::types::EntriesJudge;
 use core_audit::error::AuditError;
-use core_audit::log::{append_declared, continue_log, AuditLog};
+use core_audit::log::{append_declared, continue_log, restrict_sharing, AuditLog};
 use core_audit::model::{NewEntry, Outcome};
 use core_config::reload::{reload_entry, ReloadContext};
 use std::fs::{File, OpenOptions};
@@ -182,7 +182,10 @@ pub fn release_audited(started: &Started, ops: &IsolationOps) -> Result<&'static
 
 /// The release open of the audit file: read and append, never created, continued on that same handle.
 pub fn open_existing_audit_file(path: &Path) -> Result<AuditLog<File>, AuditError> {
-    continue_log(OpenOptions::new().read(true).append(true).create(false).open(path)?)
+    let mut options = OpenOptions::new();
+    options.read(true).append(true).create(false);
+    restrict_sharing(&mut options);
+    continue_log(options.open(path)?)
 }
 
 

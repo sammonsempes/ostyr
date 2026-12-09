@@ -13,7 +13,7 @@ use core_config::reload::{current_config, reload, ReloadEngine, ReloadOutcome};
 use core_config::types::SharedAuditFn;
 use dns_rpz::cli::{run_round, run_round_with, Session};
 use dns_rpz::error::ServiceError;
-use dns_rpz::model::{CommandStatus, LoopEnd, Reloader, RoundLoop, RoundOutcome, ServiceSettings};
+use dns_rpz::model::{CommandStatus, Heartbeat, LoopEnd, Reloader, RoundLoop, RoundOutcome, ServiceSettings};
 use dns_rpz::policy::Policy;
 use dns_rpz::service::{
     changed_pinned, check_allowlist, exit_code, failed_stage, invalid_settings, one_round, open_settings_engine, read_service_settings,
@@ -61,7 +61,7 @@ const BIG_FILE: usize = 5_000;
 const ROUND_CAP_CODE: u8 = 3;
 
 
-fn ioc_line(value: &str) -> String {
+pub fn ioc_line(value: &str) -> String {
     format!(
         "{{\"ioc_type\":\"domain\",\"value\":\"{value}\",\"sources\":[],\"first_seen\":\"2026-11-01T00:00:00Z\",\
 \"last_seen\":\"2026-11-03T00:00:00Z\",\"confidence\":90,\"tlp\":\"amber\",\"expires_at\":null,\"tags\":{{\"malware\":[],\"actor\":[],\"campaign\":[]}}}}\n"
@@ -69,7 +69,7 @@ fn ioc_line(value: &str) -> String {
 }
 
 
-fn service_text(dir: &Path, interval: u64) -> String {
+pub fn service_text(dir: &Path, interval: u64) -> String {
     let base = dir.display();
     format!(
         "policy_file: {base}/policy.yaml\naudit_file: {base}/audit.log\nioc_source: {base}/iocs.jsonl\ncounter_file: {base}/counter\n\
@@ -78,7 +78,7 @@ zone_file: {base}/zone.db\ninterval_seconds: {interval}\n"
 }
 
 
-fn write_files(dir: &Path, domain: &str, interval: u64) -> TestResult {
+pub fn write_files(dir: &Path, domain: &str, interval: u64) -> TestResult {
     replace_file(
         &dir.join("policy.yaml"),
         &policy_text(&format!("unbound:\n  zonefile: {}/zone.db\n", dir.display())),
@@ -89,7 +89,7 @@ fn write_files(dir: &Path, domain: &str, interval: u64) -> TestResult {
 }
 
 
-fn recording_audit(actions: &Arc<Mutex<Vec<String>>>) -> Box<SharedAuditFn> {
+pub fn recording_audit(actions: &Arc<Mutex<Vec<String>>>) -> Box<SharedAuditFn> {
     let log = genesis_log(std::io::sink());
     let seen = Arc::clone(actions);
     Box::new(move |entry| {
@@ -107,7 +107,7 @@ fn count_of(actions: &Arc<Mutex<Vec<String>>>, name: &str) -> Result<usize, Serv
 }
 
 
-fn settings_engine(dir: &Path) -> Result<ReloadEngine<ServiceSettings>, ServiceError> {
+pub fn settings_engine(dir: &Path) -> Result<ReloadEngine<ServiceSettings>, ServiceError> {
     let service_file = dir.join("service.yaml");
     let first = read_service_settings(&service_file)?;
     open_settings_engine(service_file, &first, audit(), context())
@@ -123,6 +123,15 @@ pub fn simulated_readback(runner: &RunnerFn, zone: &Path, program: &str, argumen
 }
 
 
+pub struct Rig<'a> {
+    pub dir: &'a Path,
+    pub spec: &'a str,
+    pub settings: &'a ReloadEngine<ServiceSettings>,
+    pub runner: &'a RunnerFn<'a>,
+    pub audit_sink: &'a SharedAuditFn,
+}
+
+
 fn drive(
     dir: &Path,
     settings: &ReloadEngine<ServiceSettings>,
@@ -132,11 +141,30 @@ fn drive(
     max_rounds: u64,
     report: &mut dyn Write,
 ) -> Result<LoopEnd, ServiceError> {
+    let spec = dir.join("iocs.jsonl").display().to_string();
+    let rig = Rig {
+        dir,
+        spec: &spec,
+        settings,
+        runner,
+        audit_sink,
+    };
+    drive_beating(&rig, &mut Heartbeat::default(), wait, max_rounds, report)
+}
+
+
+pub fn drive_beating(rig: &Rig, heartbeat: &mut Heartbeat, wait: &WaitFn, max_rounds: u64, report: &mut dyn Write) -> Result<LoopEnd, ServiceError> {
+    let Rig {
+        dir,
+        spec,
+        settings,
+        runner,
+        audit_sink,
+    } = *rig;
     crate::logging::init_logging();
     let policy = engine_for(&dir.join("policy.yaml"))?;
     let rejected = AtomicU64::new(0);
-    let spec = dir.join("iocs.jsonl").display().to_string();
-    let open = open_source(&spec, &rejected);
+    let open = open_source(spec, &rejected);
     let zone_context = context();
     let zone = dir.join("zone.db");
     let reloader = Reloader {
@@ -162,7 +190,7 @@ fn drive(
         audit: audit_sink,
         context: &failure_context,
     };
-    serve_rounds(&mut session, &round_loop, wait, max_rounds)
+    serve_rounds(&mut session, &round_loop, heartbeat, wait, max_rounds)
 }
 
 
@@ -363,7 +391,7 @@ fn the_interval_is_read_live_from_the_service_file() -> TestResult {
         &mut report,
     )?;
     let seen = durations.lock().map_err(|_| ServiceError::Changed)?.clone();
-    assert_eq!(seen, vec![Duration::from_secs(INTERVAL), Duration::from_secs(LONGER_INTERVAL)]);
+    assert_eq!(seen, vec![Duration::from_secs(INTERVAL); TWICE]);
     assert_eq!(current_config(&settings).interval_seconds, LONGER_INTERVAL);
     Ok(())
 }
@@ -853,7 +881,14 @@ fn a_round_takes_one_snapshot_for_the_zone_check_and_the_generation() -> TestRes
         audit: &*sink,
         context: &failure_context,
     };
-    assert!(one_round(&mut session, &round_loop, &|_interval: Duration| true, 1, &reader)?);
+    assert!(one_round(
+        &mut session,
+        &round_loop,
+        &mut Heartbeat::default(),
+        &|_interval: Duration| true,
+        1,
+        &reader
+    )?);
     assert_eq!(reads.load(Ordering::SeqCst), 1);
     assert!(fs::read_to_string(&zone)?.contains("$ORIGIN snapshot.example.net."));
     Ok(())

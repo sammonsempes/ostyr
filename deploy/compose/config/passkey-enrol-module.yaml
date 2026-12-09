@@ -8,3 +8,4 @@ settings:
   audit_log: /var/lib/ostyr-passkey-enrol/audit.log
   key_file: /run/secrets/enrol_store_key
   compromised_list: /etc/ostyr/compromised.txt
+  trusted_forwarders: 172.29.73.10

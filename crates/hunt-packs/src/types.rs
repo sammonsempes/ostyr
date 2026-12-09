@@ -104,8 +104,24 @@ pub type ReloadGuard = core_config::signal::SignalGuard;
 pub type ReloadGuard = NoReload;
 
 
+/// The spawn of the reload thread, injected so that a refused spawn can be tested.
+#[cfg(unix)]
+pub type SpawnFn = core_config::types::SpawnFn;
+
+
+#[cfg(not(unix))]
+pub type SpawnFn = fn();
+
+
 /// The blocking stop of the reload thread: true when it ended cleanly.
 pub type StopFn = fn(ReloadGuard) -> bool;
+
+
+/// The injected start and stop of the reload thread.
+pub struct ReloadHooks {
+    pub spawn: SpawnFn,
+    pub stop: StopFn,
+}
 
 
 pub type ExecFuture<'exec> = Pin<Box<dyn Future<Output = Result<Vec<i64>, PgError>> + 'exec>>;

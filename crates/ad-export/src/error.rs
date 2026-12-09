@@ -19,6 +19,8 @@ pub enum ChildError {
     Timeout,
     #[error("the child program is not trusted")]
     Program,
+    #[error("the child cannot be waited on")]
+    Unwaitable,
 }
 
 
