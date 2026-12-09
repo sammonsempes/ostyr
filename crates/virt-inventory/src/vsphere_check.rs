@@ -2,7 +2,7 @@ use crate::error::{FetchError, VsphereReadOnlyError};
 use crate::fetch::{read_body, read_secret_body, remaining, send, Call, STATUS_OK};
 use crate::limits::{MAX_LOGIN_BODY_BYTES, MAX_MOID_BYTES, MAX_SERVICE_CONTENT_BYTES};
 use crate::vsphere_entities::Query;
-use crate::vsphere_fetch::{check_printable, check_session_id, VsphereSettings, LOGOUT_DEADLINE, SESSION_HEADER, STATUS_NO_CONTENT};
+use crate::vsphere_fetch::{check_printable, check_session_id, DropDeadlines, VsphereSettings, SESSION_HEADER, STATUS_NO_CONTENT};
 use crate::vsphere_roles::judge_account;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -79,6 +79,7 @@ pub struct ViSession {
     pub agent: Agent,
     pub logout_url: String,
     pub id: Zeroizing<String>,
+    pub deadlines: DropDeadlines,
 }
 
 
@@ -222,6 +223,7 @@ pub fn vi_login(
         agent: agent.clone(),
         logout_url: vi_url(&settings.api_url, "SessionManager", &refs.session_manager, "Logout"),
         id: session_id_header(&response)?,
+        deadlines: settings.drop_deadlines,
     };
     read_secret_body(&mut response.into_body().into_reader(), MAX_LOGIN_BODY_BYTES)?;
     Ok(session)
@@ -237,7 +239,7 @@ pub fn vi_logout(session: &ViSession) -> Result<(), FetchError> {
         body: &[],
         accepted: &[STATUS_OK, STATUS_NO_CONTENT],
     };
-    send(&session.agent, &call, LOGOUT_DEADLINE).map(|_| ())
+    send(&session.agent, &call, session.deadlines.logout).map(|_| ())
 }
 
 

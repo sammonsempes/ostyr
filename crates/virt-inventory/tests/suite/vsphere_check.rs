@@ -19,7 +19,7 @@ use virt_inventory::limits::{Limits, MAX_LOGIN_BODY_BYTES, MAX_MOID_BYTES, MAX_S
 use virt_inventory::vsphere_check::{
     check_moid, fetch_service_refs, login_body, login_body_capacity, path_segment, vi_login, vi_url, write_login_body, ServiceRefs, VI_JSON_RELEASE,
 };
-use virt_inventory::vsphere_fetch::{fetch_vsphere_inventory, VsphereSettings};
+use virt_inventory::vsphere_fetch::{fetch_vsphere_inventory, DropDeadlines, VsphereSettings};
 
 
 const USER: &str = "svc-ostyr@vsphere.local";
@@ -149,6 +149,7 @@ fn settings_for(directory: &Path, stand_in: &StandIn, password: &str) -> Result<
         cluster: "vc-1".to_owned(),
         timeout_ms: TIMEOUT_MS,
         limits: Limits::default(),
+        drop_deadlines: DropDeadlines::default(),
     })
 }
 
