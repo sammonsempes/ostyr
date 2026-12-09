@@ -3,7 +3,9 @@
 use crate::directory::Deadlines;
 use crate::error::ChildError;
 use crate::types::SerializeFn;
+use ad_posture::limits::Limits;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 
@@ -29,6 +31,7 @@ pub enum Request {
     Exit { code: u8 },
     Panic,
     Bind(BindRequest),
+    Search(SearchRequest),
 }
 
 
@@ -40,6 +43,39 @@ pub struct BindRequest {
     pub dn: String,
     pub ca: Vec<String>,
     pub deadlines: Deadlines,
+}
+
+
+/// The `ad-posture` limits as the child receives them (already lowered by the tenant).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireLimits {
+    pub max_bytes: u64,
+    pub max_entries: u64,
+    pub max_values: u64,
+    pub max_total_values: u64,
+    pub max_text_bytes: u64,
+}
+
+
+/// How many pages and how many messages of one page the child reads; production sends `Caps::default()`, tests inject small ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Caps {
+    pub pages: u64,
+    pub messages: u64,
+}
+
+
+/// The bind, the base of the one subtree search, the wait for each reply message and the bounds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchRequest {
+    pub bind: BindRequest,
+    pub base_dn: String,
+    pub page_deadline: Duration,
+    pub limits: WireLimits,
+    pub caps: Caps,
 }
 
 
@@ -69,4 +105,40 @@ pub fn encode_bind_frame(request: &BindRequest, password: &str, serialize: Seria
     frame.extend_from_slice(&(password.len() as u32).to_be_bytes());
     frame.extend_from_slice(password.as_bytes());
     Ok(frame)
+}
+
+
+/// The search request frame then the password frame; zeroized on drop.
+pub fn encode_search_frame(request: &SearchRequest, password: &str, serialize: SerializeFn) -> Result<Zeroizing<Vec<u8>>, ChildError> {
+    (!password.is_empty() && password.len() <= PASSWORD_MAX_BYTES)
+        .then_some(())
+        .ok_or(ChildError::Failed)?;
+    let mut frame = Zeroizing::new(encode_frame(&Request::Search(request.clone()), serialize)?);
+    frame.extend_from_slice(&(password.len() as u32).to_be_bytes());
+    frame.extend_from_slice(password.as_bytes());
+    Ok(frame)
+}
+
+
+pub fn wire_limits(limits: &Limits) -> WireLimits {
+    WireLimits {
+        max_bytes: limits.max_bytes,
+        max_entries: limits.max_entries as u64,
+        max_values: limits.max_values as u64,
+        max_total_values: limits.max_total_values as u64,
+        max_text_bytes: limits.max_text_bytes as u64,
+    }
+}
+
+
+/// The limits a request carries; a count that does not fit this platform saturates (a larger bound is never reached).
+pub fn limits_of(wire: &WireLimits) -> Limits {
+    let count = |value: u64| usize::try_from(value).unwrap_or(usize::MAX);
+    Limits {
+        max_bytes: wire.max_bytes,
+        max_entries: count(wire.max_entries),
+        max_values: count(wire.max_values),
+        max_total_values: count(wire.max_total_values),
+        max_text_bytes: count(wire.max_text_bytes),
+    }
 }

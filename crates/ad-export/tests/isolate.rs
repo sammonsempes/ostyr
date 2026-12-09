@@ -54,6 +54,9 @@ const POLL_MILLIS: u64 = 10;
 const BIG_TEXT: usize = 140_000;
 
 
+const CHILD_SCRIPT: &[u8] = b"child.sh";
+
+
 const HANG_GUARD_SECONDS: u64 = 120;
 
 
@@ -164,6 +167,28 @@ fn assert_gone(pid: &str) {
         done
     });
     assert!(gone, "process {pid} is still running");
+}
+
+
+pub struct KillMarked {
+    pub marker: PathBuf,
+}
+
+
+impl Drop for KillMarked {
+    fn drop(&mut self) {
+        if let Ok(text) = fs::read_to_string(&self.marker) {
+            let pid = text.trim().to_owned();
+            let ours =
+                fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|command| command.windows(CHILD_SCRIPT.len()).any(|part| part == CHILD_SCRIPT));
+            let killed = if ours {
+                Command::new("kill").arg("-KILL").arg(&pid).status().map(|status| status.code())
+            } else {
+                Ok(None)
+            };
+            tracing::debug!(pid, ?killed, "a marked test child was killed on drop");
+        }
+    }
 }
 
 
@@ -323,7 +348,10 @@ fn a_program_that_cannot_be_executed_is_a_failure() -> TestResult {
 #[test]
 fn a_child_that_ignores_sigterm_is_killed_and_reaped_at_the_deadline() -> TestResult {
     let dir = work_dir()?;
-    let isolation = fake(dir.path(), "trap '' TERM\necho $$ > \"$0.pid\"\nwhile :; do sleep 1; done")?;
+    let isolation = fake(dir.path(), "trap '' TERM\necho $$ > \"$0.pid\"\nfor i in $(seq 1 150); do sleep 1; done")?;
+    let _kill_on_drop = KillMarked {
+        marker: marker_of(&isolation, "pid"),
+    };
     assert_eq!(guarded_frame(&isolation, &short(), &frame_of(&echo("a"))?)?, Err(ChildError::Timeout));
     assert_gone(&read_marker(&marker_of(&isolation, "pid"))?);
     Ok(())

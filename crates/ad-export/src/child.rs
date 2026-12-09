@@ -1,7 +1,8 @@
 //! The child entry point: reads one request frame, does the work, writes one reply; the hooks exist so the tests can make it fail.
 
 use crate::directory::bind_text;
-use crate::request::{BindRequest, Reply, Request, FRAME_PREFIX_BYTES, PASSWORD_MAX_BYTES, REQUEST_MAX_BYTES};
+use crate::request::{BindRequest, Reply, Request, SearchRequest, FRAME_PREFIX_BYTES, PASSWORD_MAX_BYTES, REQUEST_MAX_BYTES};
+use crate::search::search_in_child;
 use secrecy::SecretString;
 use std::hint::black_box;
 use std::io::{self, Read, Write};
@@ -83,7 +84,7 @@ pub fn act(request: Request, output: &mut dyn Write) -> Result<Reply, u8> {
         Request::Garbage => output.write_all(GARBAGE).map_err(|_| EXIT_FAILED).and(Err(EXIT_OK)),
         Request::Exit { code } => Err(code),
         Request::Panic => std::panic::resume_unwind(Box::new(DONE)),
-        Request::Bind(_) => Err(EXIT_FAILED),
+        Request::Bind(_) | Request::Search(_) => Err(EXIT_FAILED),
     }
 }
 
@@ -116,14 +117,25 @@ pub fn bind_reply(build: fn() -> io::Result<Runtime>, request: &BindRequest, pas
 }
 
 
-fn serve_request(input: &mut dyn Read, output: &mut dyn Write) -> Result<(), u8> {
-    let request = read_request(input)?;
-    let reply = match request {
-        Request::Bind(bind) => bind_reply(current_thread_runtime, &bind, read_password(input)?)?,
-        other => act(other, output)?,
-    };
-    serde_json::to_writer(&mut *output, &reply).map_err(|_| EXIT_FAILED)?;
+/// Runs the search on a runtime from `build`; the output is the entry frames then one end frame, never a JSON reply.
+pub fn search_reply(build: fn() -> io::Result<Runtime>, request: &SearchRequest, password: SecretString, output: &mut dyn Write) -> Result<(), u8> {
+    let runtime = build().map_err(|_| EXIT_FAILED)?;
+    runtime.block_on(search_in_child(request, password, output)).map_err(|_| EXIT_FAILED)
+}
+
+
+fn write_reply(reply: &Reply, output: &mut dyn Write) -> Result<(), u8> {
+    serde_json::to_writer(&mut *output, reply).map_err(|_| EXIT_FAILED)?;
     output.flush().map_err(|_| EXIT_FAILED)
+}
+
+
+fn serve_request(input: &mut dyn Read, output: &mut dyn Write) -> Result<(), u8> {
+    match read_request(input)? {
+        Request::Bind(bind) => bind_reply(current_thread_runtime, &bind, read_password(input)?).and_then(|reply| write_reply(&reply, output)),
+        Request::Search(search) => search_reply(current_thread_runtime, &search, read_password(input)?, output),
+        other => act(other, output).and_then(|reply| write_reply(&reply, output)),
+    }
 }
 
 
