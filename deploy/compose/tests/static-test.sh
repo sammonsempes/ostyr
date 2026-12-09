@@ -1117,7 +1117,7 @@ bootstrap_is_pinned() {
 
 waf_image_is_pinned() {
     local expected platform_from
-    platform_from="$(head -n 1 "$DOCKERFILE")"
+    platform_from="$(grep -m 1 '^FROM gcr.io/distroless/' "$DOCKERFILE")"
     expected="$(printf '%s\n' "$platform_from AS ca-bundle" \
         "FROM ubuntu:24.04@sha256:$UBUNTU_INDEX_DIGEST AS caddy-build" \
         'COPY --from=ca-bundle /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt' \
@@ -1426,6 +1426,22 @@ every_command_binary_is_in_the_image() {
         grep '^COPY ' "$(dockerfile_of "$binary")" | grep -qE "(^| )$binary( |\$)" && grep -qE -- "--bin $binary( |\$)" "$BUILD_FILE" \
             && grep -E '^ *cp ' "$BUILD_FILE" | grep -qE "target/release/$binary( |\")" || return 1
     done
+}
+
+platform_image_debian_stage_is_pinned() {
+    [[ "$(grep -c '^FROM ' "$DOCKERFILE")" -eq 2 ]] && [[ "$(grep -cE '^FROM debian:trixie-slim@sha256:[0-9a-f]{64} AS prlimit-source$' "$DOCKERFILE")" -eq 1 ]] \
+        && [[ "$(grep '^FROM ' "$DOCKERFILE" | head -n 1)" == FROM\ debian:trixie-slim@sha256:* ]] \
+        && [[ -z "$(grep -E '^(RUN|ADD) |apt|dpkg' "$DOCKERFILE" || true)" ]]
+}
+
+platform_image_ships_prlimit() {
+    grep -qxF 'COPY --from=prlimit-source /usr/bin/prlimit /usr/bin/prlimit' "$DOCKERFILE" \
+        && grep -qxF 'COPY --from=prlimit-source /usr/lib/x86_64-linux-gnu/libsmartcols.so.1 /usr/lib/x86_64-linux-gnu/libsmartcols.so.1' "$DOCKERFILE" \
+        && [[ "$(grep -c 'prlimit-source' "$DOCKERFILE")" -eq 3 ]]
+}
+
+platform_image_prlimit_copies_keep_root_ownership() {
+    [[ "$(grep -c '^COPY --from=prlimit-source ' "$DOCKERFILE")" -eq 2 ]] && [[ -z "$(grep '^COPY --from=prlimit-source ' "$DOCKERFILE" | grep -e '--chown' -e '--chmod' || true)" ]]
 }
 
 build_makes_the_binaries_executable() {
@@ -2186,6 +2202,9 @@ expect "the hunt packs directory holds byte copies of the two shipped ClickHouse
 expect "the hunt and oncall files hold no byte outside printable ASCII and no YAML tag, anchor, alias or block scalar character" hunt_and_oncall_files_are_plain_ascii
 expect "init.sh hands the hunt and oncall password copies to 65521 and 65520 mode 0400" init_makes_the_hunt_and_oncall_secrets
 expect "build.sh and the Dockerfile make the hunt and oncall state directories private and owned by their uids" build_makes_the_hunt_and_oncall_state_private
+expect "the platform image takes prlimit from a first Debian stage pinned by digest, with no RUN, ADD or package manager" platform_image_debian_stage_is_pinned
+expect "the platform image copies /usr/bin/prlimit and libsmartcols.so.1 from that stage and nothing else" platform_image_ships_prlimit
+expect "the prlimit copies carry no --chown or --chmod, so root owns them and the service uids cannot write them" platform_image_prlimit_copies_keep_root_ownership
 expect "the siem service is hardened, runs as 65529 and holds only the CA and its two passwords" siem_is_hardened
 expect "the metrics service is hardened, runs as 65528 and holds only the CA, its two passwords and its database password copy" metrics_is_hardened
 expect "metrics reads the CMDB with a database password copy it owns and never waits for postgres" metrics_cmdb_is_wired

@@ -1,4 +1,7 @@
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS prlimit-source
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2
+COPY --from=prlimit-source /usr/bin/prlimit /usr/bin/prlimit
+COPY --from=prlimit-source /usr/lib/x86_64-linux-gnu/libsmartcols.so.1 /usr/lib/x86_64-linux-gnu/libsmartcols.so.1
 COPY --chown=65532:65532 ostyr-platform ostyr-web-ui ostyr-playbooks ostyr-event-gateway ostyr-relay ostyr-siem-ingest ostyr-metrics-ingest ostyr-metric-alerts ostyr-detect ostyr-certs ostyr-grc ostyr-attack-paths ostyr-hunt ostyr-oncall ostyr-passkey-enrol /usr/local/bin/
 COPY --chown=65532:65532 state/ /var/lib/ostyr/
 COPY --chown=65533:65533 playbooks-state/ /var/lib/ostyr-playbooks/
