@@ -94,6 +94,7 @@ remote "sudo systemctl daemon-reload && sudo systemctl restart docker" >/dev/nul
 remote "cd image && sudo docker build -t ostyr-platform:local ."
 remote "cd image && sudo docker build --build-arg http_proxy=\$http_proxy --build-arg https_proxy=\$https_proxy -t ostyr-zitadel-init:local zitadel-init"
 remote "cd image && sudo docker build --build-arg http_proxy=\$http_proxy --build-arg https_proxy=\$https_proxy -t ostyr-waf:local waf"
+remote "sudo chmod -R go-rwx image/crowdsec"
 remote "cd image && sudo docker build --build-arg http_proxy=\$http_proxy --build-arg https_proxy=\$https_proxy -t ostyr-crowdsec:local crowdsec"
 
 expect "init.sh refuses a name starting with a dash before writing" absent remote "cd compose && sudo ./init.sh -x"
