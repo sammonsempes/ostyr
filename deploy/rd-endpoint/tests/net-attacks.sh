@@ -3,6 +3,9 @@
 # Attack 2: settings that turn stock flows back on (direct-server Y with a port, enable-lan-discovery Y, api-server pointed at the viewer) set through the service:
 # no listener on the device and no packet from the device to the viewer. Attack 3: from the viewer, TCP connects to 21114, 21115, 21118, 21119 and a UDP datagram
 # to 21119 get no answer. Attack 4: the service restarts --server for a new login session (a new ssh login): the same socket set and the same counters.
+# Attack 5: from the viewer's own address, a RegisterPkResponse UUID_MISMATCH and a PunchHole sent to the registration socket (tests/fake-hbbs.py): the id is unchanged and
+# no packet leaves for hbbs TCP, the relay or the viewer. Attack 6: hbbs silent (a drop rule on the relay, so no ICMP): the socket is rebound and connected again; hbbs stopped,
+# then started: the named error, the same id, the registration counter rising.
 # Prints counts and socket lines only; every FAIL makes the exit status non-zero. Every wait is a capped poll.
 set -euo pipefail
 
@@ -18,7 +21,9 @@ readonly STOCK_PORTS="21114 21115 21118 21119"
 readonly RESTART_ATTEMPTS=30
 readonly RESTART_DELAY_SECONDS=2
 readonly OBSERVE_SECONDS=20
-readonly PRIVILEGED_PORT_LIMIT=1024
+readonly POLL_ATTEMPTS=60
+readonly POLL_DELAY_SECONDS=3
+readonly RELAY_UDP_PORT=21116
 
 task_id="${1:?$USAGE}"
 lab_state="$(state_dir "$task_id")"
@@ -65,10 +70,33 @@ rustdesk_sockets() {
 }
 
 socket_set_ok() {
-    local listing="$1"
-    [[ "$(grep -c '^tcp' <<<"$listing")" -eq 0 && "$(grep -c '^udp' <<<"$listing")" -eq 1 ]] &&
-        awk -v privileged="$PRIVILEGED_PORT_LIMIT" '{ n = split($2, p, ":"); exit !(p[n] + 0 >= privileged && p[n] + 0 != 21119) }' <<<"$listing"
+    [[ -z "$1" ]]
 }
+
+device_log_count() {
+    vm device "sudo grep -r -c -F '$1' /root/.local/share/logs /home/ubuntu/.local/share/logs 2>/dev/null | awk -F: '{n += \$NF} END {print n + 0}'"
+}
+
+registration_port() {
+    vm device "sudo ss -H -uapn" | awk '$NF ~ /"rustdesk"/ {n = split($4, parts, ":"); print parts[n]}'
+}
+
+registration_state() {
+    vm device "sudo ss -H -uapn" | awk '$NF ~ /"rustdesk"/ {print $1, $5}'
+}
+
+poll() {
+    local attempt
+    for ((attempt = 0; attempt < POLL_ATTEMPTS; attempt++)); do
+        if "$@"; then return 0; fi
+        sleep "$POLL_DELAY_SECONDS"
+    done
+    return 1
+}
+
+registered_again() { test "$(counter hbbs_udp_21116)" -gt "$1"; }
+socket_rebound() { test -n "$(registration_port)" && test "$(registration_port)" != "$1"; }
+error_logged() { test "$(device_log_count 'rendezvous mediator error: Connection refused')" -gt "$1"; }
 
 wait_for_new_server() {
     local old="$1" attempt current
@@ -116,6 +144,42 @@ listing="$(rustdesk_sockets)"
 say "$listing" | sed 's/^/  /'
 check "attack 4: the same socket set after the restart" socket_set_ok "$listing"
 check "attack 4: no packet outside the relay ($rustdesk_before then $(counter other))" test "$(counter other)" = "$rustdesk_before"
+
+say "== attack 5: datagrams from the viewer to the registration socket"
+device_port="$(registration_port)"
+check "attack 5: the registration port was read" test -n "$device_port"
+timeout "$SSH_TIMEOUT" scp -q "${ssh_options[@]}" "$(dirname "${BASH_SOURCE[0]}")/fake-hbbs.py" "${user[viewer]}@${address[viewer]}:/tmp/"
+id_before="$(vm device "timeout 30 rustdesk --get-id")"
+mismatch_before="$(device_log_count 'UUID_MISMATCH received')"
+tcp_before="$(counter hbbs_tcp_21116)"
+relay_before="$(counter hbbr_tcp_21117)"
+other_before="$(counter other)"
+for spoof in uuid-mismatch punch-hole; do
+    say "  $(vm viewer "python3 -I /tmp/fake-hbbs.py spoof ${address[device]} $device_port $spoof ${address[viewer]}")"
+done
+sleep "$OBSERVE_SECONDS"
+check "attack 5: the id is unchanged by the spoofed UUID_MISMATCH" test "$(vm device "timeout 30 rustdesk --get-id")" = "$id_before"
+check "attack 5: no UUID_MISMATCH line in the device logs (count $mismatch_before then $(device_log_count 'UUID_MISMATCH received'))" \
+    test "$(device_log_count 'UUID_MISMATCH received')" = "$mismatch_before"
+check "attack 5: no TCP to hbbs after the spoofed PunchHole ($tcp_before then $(counter hbbs_tcp_21116))" test "$(counter hbbs_tcp_21116)" = "$tcp_before"
+check "attack 5: no TCP to the relay port ($relay_before then $(counter hbbr_tcp_21117))" test "$(counter hbbr_tcp_21117)" = "$relay_before"
+check "attack 5: no packet to the viewer ($other_before then $(counter other))" test "$(counter other)" = "$other_before"
+
+say "== attack 6: hbbs silent, then stopped and started"
+port_before="$(registration_port)"
+vm relay "sudo iptables -I INPUT -p udp --dport $RELAY_UDP_PORT -j DROP"
+check "attack 6: after enough failed registrations the socket is rebound (port $port_before)" poll socket_rebound "$port_before"
+check "attack 6: the rebound socket is connected to hbbs ($(registration_state))" test "$(registration_state)" = "ESTAB ${address[relay]}:$RELAY_UDP_PORT"
+vm relay "sudo iptables -D INPUT -p udp --dport $RELAY_UDP_PORT -j DROP"
+check "attack 6: registration resumes after the drop rule is removed" poll registered_again "$(counter hbbs_udp_21116)"
+check "attack 6: the id is unchanged" test "$(vm device "timeout 30 rustdesk --get-id")" = "$id_before"
+refused_before="$(device_log_count 'rendezvous mediator error: Connection refused')"
+vm relay "sudo systemctl stop rustdesk-hbbs"
+check "attack 6: the device logs the named error while hbbs is stopped" poll error_logged "$refused_before"
+vm relay "sudo systemctl start rustdesk-hbbs"
+check "attack 6: the device registers again after hbbs started" poll registered_again "$(counter hbbs_udp_21116)"
+check "attack 6: the id is unchanged after the restart" test "$(vm device "timeout 30 rustdesk --get-id")" = "$id_before"
+check "attack 6: the socket is connected again ($(registration_state))" test "$(registration_state)" = "ESTAB ${address[relay]}:$RELAY_UDP_PORT"
 
 ((failures == 0)) || die "$failures check(s) failed"
 say "net-attacks: all checks passed"

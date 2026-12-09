@@ -3,3 +3,5 @@
 0003-no-direct-server.patch .
 0004-no-nat-test.patch .
 0005-no-api-server.patch .
+0006-connect-registration-socket.patch libs/hbb_common
+0007-connect-rebound-socket.patch libs/hbb_common
