@@ -13,7 +13,9 @@ mod wait;
 
 use core_config::model::ModuleConfig;
 use core_config::reload::Subscriber;
-use core_config::signal::{early_signals, reload_in_flight, reload_on_signals, reload_on_stream, stop_signals, stream_only_guard, DROP_JOIN_POLLS};
+use core_config::signal::{
+    early_signals, reload_in_flight, reload_on_signals, spawn_named, start_reload_thread, stop_signals, stream_only_guard, DROP_JOIN_POLLS,
+};
 use gate::{gated_audit, Gate, HANG_GUARD};
 use signal_hook::consts::{SIGURG, SIGUSR1, SIGUSR2, SIGVTALRM, SIGWINCH};
 use signal_hook::iterator::Signals;
@@ -132,7 +134,7 @@ fn every_constructor_keeps_the_production_drop_bound() -> TestResult {
     let from_signals = reload_on_signals(Arc::clone(&engine), &[SIGURG])?;
     assert_eq!(from_signals.drop_join_polls, DROP_JOIN_POLLS);
     let early = early_signals()?;
-    let from_stream = reload_on_stream(early.reload, engine);
+    let from_stream = start_reload_thread(early.reload, engine, spawn_named)?;
     assert_eq!(from_stream.drop_join_polls, DROP_JOIN_POLLS);
     let stream_only = stream_only_guard(Signals::new([SIGVTALRM])?.handle());
     assert_eq!(stream_only.drop_join_polls, DROP_JOIN_POLLS);

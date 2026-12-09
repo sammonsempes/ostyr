@@ -110,20 +110,6 @@ pub fn early_signals() -> io::Result<EarlySignals> {
 }
 
 
-/// Handles the signals queued since `early_signals` and the later ones: at most one reload per pending signal (signal-hook collapses repeats).
-pub fn reload_on_stream<Config: Send + Sync + 'static>(stream: Signals, engine: Arc<ReloadEngine<Config>>) -> SignalGuard {
-    let handle = stream.handle();
-    let in_flight = Arc::new(AtomicBool::new(false));
-    let thread = thread::spawn(reload_body(stream, engine, Arc::clone(&in_flight)));
-    SignalGuard {
-        handle,
-        thread: Some(thread),
-        in_flight,
-        drop_join_polls: DROP_JOIN_POLLS,
-    }
-}
-
-
 /// Reloads once per received signal (`SIGHUP` in practice); a refused thread is an error and leaves no handler registered.
 pub fn reload_on_signals<Config: Send + Sync + 'static>(engine: Arc<ReloadEngine<Config>>, signals: &[c_int]) -> io::Result<SignalGuard> {
     reload_on_signals_with(engine, signals, spawn_named)

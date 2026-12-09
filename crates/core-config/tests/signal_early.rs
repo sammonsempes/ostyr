@@ -9,7 +9,7 @@ mod types;
 mod wait;
 
 
-use core_config::signal::{early_signals, reload_on_stream, stop_signals};
+use core_config::signal::{early_signals, spawn_named, start_reload_thread, stop_signals};
 use rustix::process::{kill_process, Pid, Signal};
 use signal_hook::consts::{SIGHUP, SIGTERM};
 use signal_hook::low_level::raise;
@@ -33,10 +33,18 @@ fn a_sighup_queued_before_the_engine_exists_is_handled_after_it() -> TestResult 
     let (audit, recorded) = recording_audit();
     let engine = Arc::new(engine_for(&path, audit, Vec::new())?);
     replace_file(&path, &module_text("120d"))?;
-    let guard = reload_on_stream(early.reload, Arc::clone(&engine));
+    let guard = start_reload_thread(early.reload, Arc::clone(&engine), spawn_named)?;
     assert!(wait_until(|| retention(&engine).as_deref() == Some("120d")));
     assert!(stop_signals(guard));
     assert_eq!(entries(&recorded)?.len(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn the_signal_source_holds_no_panicking_spawn() -> TestResult {
+    let source = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/signal.rs"))?;
+    assert!(!source.contains("thread::spawn("));
     Ok(())
 }
 
