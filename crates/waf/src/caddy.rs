@@ -6,7 +6,82 @@ use std::collections::BTreeMap;
 pub struct CaddyConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admin: Option<Admin>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logging: Option<Logging>,
     pub apps: Apps,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct Logging {
+    pub logs: Logs,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct Logs {
+    pub default: DefaultLog,
+    pub ostyr_access: AccessLog,
+}
+
+
+/// The default logger, told to leave the access lines to the access logger.
+#[derive(Debug, Serialize)]
+pub struct DefaultLog {
+    pub exclude: Vec<&'static str>,
+}
+
+
+/// The access logger: one rolled file, a filtered JSON encoder, only the access logger's own lines.
+#[derive(Debug, Serialize)]
+pub struct AccessLog {
+    pub writer: LogWriter,
+    pub encoder: LogEncoder,
+    pub level: &'static str,
+    pub include: Vec<&'static str>,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct LogWriter {
+    pub output: &'static str,
+    pub filename: &'static str,
+    pub roll_size_mb: u32,
+    pub roll_keep: u32,
+    pub roll_keep_days: u32,
+    pub roll_gzip: bool,
+    pub mode: &'static str,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct LogEncoder {
+    pub format: &'static str,
+    pub wrap: WrappedEncoder,
+    pub fields: BTreeMap<&'static str, FieldFilter>,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct WrappedEncoder {
+    pub format: &'static str,
+}
+
+
+#[derive(Debug, Serialize)]
+pub struct FieldFilter {
+    pub filter: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub regexp: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<&'static str>,
+}
+
+
+/// The per-server logging: every request, whatever its host, goes to the named logger.
+#[derive(Debug, Serialize)]
+pub struct ServerLogs {
+    pub default_logger_name: &'static str,
 }
 
 
@@ -130,6 +205,8 @@ pub struct Server {
     pub read_timeout: &'static str,
     pub idle_timeout: &'static str,
     pub max_header_bytes: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logs: Option<ServerLogs>,
     pub automatic_https: AutomaticHttps,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tls_connection_policies: Vec<ConnectionPolicy>,

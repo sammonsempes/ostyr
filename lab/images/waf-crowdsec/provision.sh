@@ -97,7 +97,6 @@ install -m 644 "$SRC/dummy0.netdev" /etc/systemd/network/10-dummy0.netdev
 install -m 644 "$SRC/dummy0.network" /etc/systemd/network/10-dummy0.network
 install -d -m 750 -o caddy -g caddy /var/log/caddy
 install -m 640 -o caddy -g caddy /dev/null /var/log/caddy/access.log
-install -m 644 "$SRC/caddy.logrotate" /etc/logrotate.d/caddy
 install -m 644 "$SRC/caddy.service" /etc/systemd/system/caddy.service
 install -m 644 "$SRC/ostyr-waf.nft" /etc/nftables.conf
 nft --check --file /etc/nftables.conf
