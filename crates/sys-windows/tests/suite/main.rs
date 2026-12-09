@@ -33,6 +33,9 @@ mod service_native;
 mod service_plan;
 #[cfg(windows)]
 mod session;
+mod shell_token;
+#[cfg(windows)]
+mod shell_token_native;
 #[cfg(windows)]
 mod signature;
 mod signer;
