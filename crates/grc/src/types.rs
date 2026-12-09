@@ -51,5 +51,5 @@ pub type PauseFn = dyn Fn(Duration) -> PauseFuture + Sync;
 pub type ClockFn = dyn Fn() -> OffsetDateTime + Sync;
 
 
-/// The file watch: `Debouncer::stop` joins its thread, a drop only flags it.
-pub type WatchGuard = notify_debouncer_full::Debouncer<notify::RecommendedWatcher, notify_debouncer_full::RecommendedCache>;
+/// The file watch: `stop_watcher` joins its thread, a drop only flags it.
+pub type WatchGuard = core_config::types::WatchGuard;

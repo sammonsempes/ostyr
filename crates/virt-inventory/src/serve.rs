@@ -12,7 +12,7 @@ use cmdb::store::{MIGRATIONS, MIGRATION_NAMESPACE};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_config::reload::{current_config, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::SharedAuditFn;
-use core_config::watch::watch_files;
+use core_config::watch::{stop_watcher, watch_files};
 use core_pg::connect::connect;
 use core_pg::error::PgError;
 use core_pg::migrate::migrate;
@@ -120,7 +120,7 @@ pub struct Watch(pub Option<FileWatcher>);
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.0.take().into_iter().for_each(FileWatcher::stop);
+        self.0.take().into_iter().for_each(stop_watcher);
     }
 }
 
