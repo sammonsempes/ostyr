@@ -491,7 +491,8 @@ async fn a_wrong_content_type_is_a_400_and_the_openapi_lists_both_writes() -> Te
     request.extensions_mut().insert(axum::extract::ConnectInfo(crate::http::source()));
     let response = tower::ServiceExt::oneshot(fx.router.clone(), request).await?;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let document = body_json(get(&fx.router, "/openapi.json", None).await?).await?;
+    let openapi_token = login(&fx.router, ANALYST).await?;
+    let document = body_json(get(&fx.router, "/openapi.json", Some(&openapi_token)).await?).await?;
     let paths = document.get("paths").ok_or("no paths")?;
     for path in ["/cases/{id}/actions", "/cases/{id}/comments"] {
         let responses = paths.pointer(&format!("/{}/post/responses", path.replace('/', "~1"))).ok_or("no post")?;

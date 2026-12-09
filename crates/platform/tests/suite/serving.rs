@@ -192,7 +192,8 @@ async fn the_vulnerabilities_routes_share_the_semaphore_and_answer_429_when_it_i
 async fn the_longest_module_list_is_served_and_the_document_lists_every_path() -> TestResult {
     assert!(ALL_MODULES.len() <= MAX_MODULES_CHARS);
     let fx = fixture(ALL_MODULES)?;
-    let document = body_json(call(&fx.router, "GET", "/openapi.json", None, Body::empty()).await?).await?;
+    let fx_document_token = login(&fx.router, ANALYST).await?;
+    let document = body_json(call(&fx.router, "GET", "/openapi.json", Some(&fx_document_token), Body::empty()).await?).await?;
     let paths = document.get("paths").ok_or("no paths")?;
     for (path, _module) in ROUTES {
         assert!(paths.get(path).is_some(), "{path}");
@@ -281,7 +282,8 @@ async fn other_methods_are_denied_on_every_module_route() -> TestResult {
 #[tokio::test]
 async fn the_document_lists_the_selected_modules_only() -> TestResult {
     let fx = fixture("alerts,cases")?;
-    let document = body_json(call(&fx.router, "GET", "/openapi.json", None, Body::empty()).await?).await?;
+    let fx_document_token = login(&fx.router, ANALYST).await?;
+    let document = body_json(call(&fx.router, "GET", "/openapi.json", Some(&fx_document_token), Body::empty()).await?).await?;
     let paths = document.get("paths").ok_or("no paths")?;
     assert!(paths.get("/alerts").is_some() && paths.get("/cases").is_some());
     assert!(paths.get("/assets").is_none());
@@ -309,7 +311,8 @@ async fn risk_alone_is_mounted_and_an_unknown_risk_path_is_404() -> TestResult {
 #[tokio::test]
 async fn the_document_lists_the_risk_paths_when_selected() -> TestResult {
     let fx = fixture("alerts,risk")?;
-    let document = body_json(call(&fx.router, "GET", "/openapi.json", None, Body::empty()).await?).await?;
+    let fx_document_token = login(&fx.router, ANALYST).await?;
+    let document = body_json(call(&fx.router, "GET", "/openapi.json", Some(&fx_document_token), Body::empty()).await?).await?;
     let paths = document.get("paths").ok_or("no paths")?;
     assert!(paths.get("/risk/entities").is_some() && paths.get("/alerts").is_some());
     Ok(())
@@ -465,7 +468,8 @@ async fn the_alert_groups_route_follows_the_alerts_module() -> TestResult {
     let token = login(&selected.router, ANALYST).await?;
     let code = status(&selected.router, "GET", "/alert-groups", Some(&token)).await?;
     assert!(!denied(code) && code != StatusCode::NOT_FOUND, "{code}");
-    let document = body_json(call(&selected.router, "GET", "/openapi.json", None, Body::empty()).await?).await?;
+    let selected_document_token = login(&selected.router, ANALYST).await?;
+    let document = body_json(call(&selected.router, "GET", "/openapi.json", Some(&selected_document_token), Body::empty()).await?).await?;
     assert!(document.get("paths").and_then(|paths| paths.get("/alert-groups")).is_some());
     let without = fixture("cases")?;
     let other = login(&without.router, ANALYST).await?;
@@ -474,7 +478,8 @@ async fn the_alert_groups_route_follows_the_alerts_module() -> TestResult {
         StatusCode::FORBIDDEN
     );
     assert_eq!(status(&without.router, "GET", "/alert-groups", None).await?, StatusCode::UNAUTHORIZED);
-    let absent = body_json(call(&without.router, "GET", "/openapi.json", None, Body::empty()).await?).await?;
+    let without_document_token = login(&without.router, ANALYST).await?;
+    let absent = body_json(call(&without.router, "GET", "/openapi.json", Some(&without_document_token), Body::empty()).await?).await?;
     assert!(absent.get("paths").and_then(|paths| paths.get("/alert-groups")).is_none());
     Ok(())
 }
@@ -522,10 +527,12 @@ async fn the_playbook_run_routes_follow_the_playbooks_module() -> TestResult {
         assert_eq!(status(&without.router, "GET", path, Some(&token)).await?, StatusCode::FORBIDDEN, "{path}");
         assert_eq!(status(&without.router, "GET", path, None).await?, StatusCode::UNAUTHORIZED, "{path}");
     }
-    let absent = body_json(call(&without.router, "GET", "/openapi.json", None, Body::empty()).await?).await?;
+    let without_document_token = login(&without.router, ANALYST).await?;
+    let absent = body_json(call(&without.router, "GET", "/openapi.json", Some(&without_document_token), Body::empty()).await?).await?;
     assert!(absent.get("paths").and_then(|paths| paths.get("/playbooks/runs")).is_none());
     let selected = fixture("playbooks")?;
-    let document = body_json(call(&selected.router, "GET", "/openapi.json", None, Body::empty()).await?).await?;
+    let selected_document_token = login(&selected.router, ANALYST).await?;
+    let document = body_json(call(&selected.router, "GET", "/openapi.json", Some(&selected_document_token), Body::empty()).await?).await?;
     assert!(document.get("paths").and_then(|paths| paths.get("/playbooks/runs")).is_some());
     Ok(())
 }

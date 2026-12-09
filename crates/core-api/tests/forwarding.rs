@@ -99,7 +99,7 @@ fn record_of(fx: &Fixture) -> Result<serde_json::Value, TestError> {
 async fn a_forwarding_header_from_an_untrusted_peer_is_ignored_and_counted() -> TestResult {
     let fx = fixture()?;
     let plain = send_from(&fx.router, client(FORWARDER_OFFSET), with_headers("/openapi.json", &["for=203.0.113.9"])?).await?;
-    assert_eq!(plain.status(), StatusCode::OK);
+    assert_eq!(plain.status(), StatusCode::UNAUTHORIZED);
     let mut spoofed = request("GET", "/openapi.json", None, Body::empty())?;
     spoofed.headers_mut().insert("x-forwarded-for", HeaderValue::from_static("203.0.113.10"));
     send_from(&fx.router, client(FORWARDER_OFFSET), spoofed).await?;

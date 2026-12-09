@@ -195,7 +195,8 @@ async fn a_deployment_without_status_denies_the_write_routes_by_default() -> Tes
             "{path}"
         );
     }
-    let document = body_json(call(&fx.router, "GET", "/openapi.json", None, Body::empty()).await?).await?;
+    let fx_document_token = login(&fx.router, ANALYST).await?;
+    let document = body_json(call(&fx.router, "GET", "/openapi.json", Some(&fx_document_token), Body::empty()).await?).await?;
     assert!(document.get("paths").and_then(|paths| paths.get(CREATE)).is_none());
     Ok(())
 }
@@ -204,7 +205,8 @@ async fn a_deployment_without_status_denies_the_write_routes_by_default() -> Tes
 #[tokio::test]
 async fn the_document_lists_the_write_paths_when_status_is_selected() -> TestResult {
     let fx = fixture(MODULES)?;
-    let document = body_json(call(&fx.router, "GET", "/openapi.json", None, Body::empty()).await?).await?;
+    let fx_document_token = login(&fx.router, ANALYST).await?;
+    let document = body_json(call(&fx.router, "GET", "/openapi.json", Some(&fx_document_token), Body::empty()).await?).await?;
     let paths = document.get("paths").ok_or("no paths")?;
     assert!(paths.get(CREATE).is_some());
     assert!(paths.get("/status/incidents/{id}/updates").is_some());

@@ -113,7 +113,7 @@ pub async fn script_endpoint() -> Response {
 }
 
 
-/// The four routes and no other; core-api's own routes stay mounted and refuse without a session.
+/// The four routes and no other; core-api's own routes stay mounted; `/health` is public, every other core route needs a session.
 pub fn enrol_router() -> Router<SharedState> {
     Router::new()
         .route(PAGE_PATH, get(page_endpoint))

@@ -474,7 +474,8 @@ async fn an_unusable_module_tenant_is_a_500_and_the_store_is_never_asked() -> Te
 #[tokio::test]
 async fn the_openapi_document_lists_both_routes() -> TestResult {
     let fx = fixture()?;
-    let document = body_json(get(&fx.router, "/openapi.json", None).await?).await?;
+    let openapi_token = login(&fx.router, ANALYST).await?;
+    let document = body_json(get(&fx.router, "/openapi.json", Some(&openapi_token)).await?).await?;
     let paths = document.get("paths").ok_or("no paths")?;
     assert!(paths.get("/assets").and_then(|path| path.get("get")).is_some());
     assert!(paths.get("/assets/{id}").and_then(|path| path.get("get")).is_some());
