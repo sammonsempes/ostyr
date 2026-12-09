@@ -1,5 +1,6 @@
 //! Alerts, cases and the CMDB served by one core-api process (spec section 2).
 
+pub mod command_outcomes;
 pub mod commands;
 #[cfg(windows)]
 pub mod commands_unsupported;

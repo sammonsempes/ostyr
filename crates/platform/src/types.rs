@@ -57,3 +57,11 @@ pub type LoadFn<Document> = fn(&Path) -> Result<Document, core_config::error::Co
 
 /// The wall clock in seconds.
 pub type NowSecondsFn = fn() -> u64;
+
+
+/// The one ClickHouse read of a command outcome route: one settings snapshot, the tenant and the key; production passes `fetch_command_outcome`.
+pub type OutcomeReadFn = fn(
+    &hunt_packs::events::FetchSettings,
+    &core_pg::scope::TenantScope,
+    &hunt_packs::command_outcome::OutcomeKey,
+) -> Result<hunt_packs::command_outcome::OutcomeRows, hunt_packs::command_outcome::OutcomeReadError>;

@@ -65,6 +65,21 @@ pub fn commands_mounted(_runtime: &CommandsRuntime, _engine: &Arc<ReloadEngine<P
 }
 
 
+pub fn command_outcomes_mounted(_runtime: &crate::events::EventsRuntime, _permits: &Arc<Semaphore>) -> Router<SharedState> {
+    Router::new()
+}
+
+
+pub fn command_outcomes_access() -> AccessTable {
+    AccessTable::new()
+}
+
+
+pub fn command_outcomes_document() -> OpenApiDocument {
+    OpenApiDocument::new(utoipa::openapi::Info::new("command_outcomes", "0"), utoipa::openapi::Paths::new())
+}
+
+
 pub fn commands_access() -> AccessTable {
     AccessTable::new()
 }
