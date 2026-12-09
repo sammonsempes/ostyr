@@ -11,7 +11,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use virt_inventory::limits as limits_alias;
 use virt_inventory::vsphere_check::vi_privilege_check;
-use virt_inventory::vsphere_fetch::{run_with_check, VsphereSettings};
+use virt_inventory::vsphere_fetch::{run_with_check, DropDeadlines, VsphereSettings};
 
 
 const SESSION_ID: &str = "0a1b2c3d.4e5f_6a7b-8c9d";
@@ -124,6 +124,7 @@ fn a_trace_logger_sees_neither_the_basic_value_nor_the_session_id() -> TestResul
         cluster: "vc-1".to_owned(),
         timeout_ms: TIMEOUT_MS,
         limits: Limits::default(),
+        drop_deadlines: DropDeadlines::default(),
     };
     run_with_check(&settings, vi_privilege_check)?;
     let seen = stand_in.seen.join().map_err(|_| "stand-in panicked")??;

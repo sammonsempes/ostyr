@@ -160,7 +160,7 @@ pub fn destroy_view(guard: &ViewGuard) -> Result<(), FetchError> {
         body: &[],
         accepted: &[STATUS_OK, STATUS_NO_CONTENT],
     };
-    send(&guard.session.agent, &call, DESTROY_VIEW_DEADLINE).map(|_| ())
+    send(&guard.session.agent, &call, guard.session.deadlines.destroy_view).map(|_| ())
 }
 
 

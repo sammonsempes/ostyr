@@ -22,7 +22,7 @@ use virt_inventory::service::fetch_reason;
 use virt_inventory::types::CheckFn;
 use virt_inventory::vsphere_fetch::{
     basic_header, check_username, fetch_vsphere_inventory, fetch_with_check, load_vsphere_settings, login, logout, merge_parsed, parse_session_id,
-    read_inventory, run_vsphere_fetch, run_with_check, validate_vsphere_settings, VsphereSettings, MAX_SESSION_BODY_BYTES,
+    read_inventory, run_vsphere_fetch, run_with_check, validate_vsphere_settings, DropDeadlines, VsphereSettings, MAX_SESSION_BODY_BYTES,
 };
 
 
@@ -174,6 +174,7 @@ fn settings_for(directory: &Path, port: u16, ca_pem: &str) -> Result<VsphereSett
         cluster: "vc-1".to_owned(),
         timeout_ms: TIMEOUT_MS,
         limits: Limits::default(),
+        drop_deadlines: DropDeadlines::default(),
     })
 }
 
@@ -429,7 +430,13 @@ fn a_stalled_login_ends_at_the_deadline() -> TestResult {
     let stand_in = spawn_stand_in(vec![stalled])?;
     let rigged = rig(&stand_in)?;
     let agent = build_agent_for(&rigged.settings.ca_file)?;
-    let outcome = login(&agent, &rigged.settings.api_url, "Basic x", Duration::from_millis(SHORT_WAIT_MS));
+    let outcome = login(
+        &agent,
+        &rigged.settings.api_url,
+        "Basic x",
+        Duration::from_millis(SHORT_WAIT_MS),
+        DropDeadlines::default().logout,
+    );
     assert!(matches!(refusal(outcome)?, FetchError::Transport(InsertClass::Timeout)));
     arrival.recv()?;
     drop(release);
@@ -514,7 +521,13 @@ fn a_spent_deadline_sends_no_list_request_but_the_logout_goes() -> TestResult {
     let stand_in = spawn_stand_in(vec![login_reply(SESSION_ID), reply(NO_CONTENT, b"")])?;
     let rigged = rig(&stand_in)?;
     let agent = build_agent_for(&rigged.settings.ca_file)?;
-    let session = login(&agent, &rigged.settings.api_url, "Basic x", Duration::from_secs(1 + 1 + 1))?;
+    let session = login(
+        &agent,
+        &rigged.settings.api_url,
+        "Basic x",
+        Duration::from_secs(1 + 1 + 1),
+        DropDeadlines::default().logout,
+    )?;
     let outcome = read_inventory(&session, &rigged.settings, Instant::now());
     assert!(matches!(refusal(outcome)?, FetchError::Transport(InsertClass::Timeout)));
     drop(session);
@@ -529,7 +542,13 @@ fn the_logout_reports_its_own_status() -> TestResult {
     let stand_in = spawn_stand_in(vec![login_reply(SESSION_ID), reply(STATUS_ERROR, b""), reply(OK, b"")])?;
     let rigged = rig(&stand_in)?;
     let agent = build_agent_for(&rigged.settings.ca_file)?;
-    let session = login(&agent, &rigged.settings.api_url, "Basic x", Duration::from_secs(1 + 1 + 1))?;
+    let session = login(
+        &agent,
+        &rigged.settings.api_url,
+        "Basic x",
+        Duration::from_secs(1 + 1 + 1),
+        DropDeadlines::default().logout,
+    )?;
     assert!(matches!(refusal(logout(&session))?, FetchError::Status(STATUS_ERROR)));
     logout(&session)?;
     drop(stand_in);

@@ -7,6 +7,7 @@ use crate::settings::validate_common;
 use crate::types::CheckFn;
 use crate::vsphere::{parse_hosts, parse_vms};
 use crate::vsphere_check::vi_privilege_check;
+use crate::vsphere_entities::DESTROY_VIEW_DEADLINE;
 use core_config::load::load_file;
 use core_pg::password::read_password;
 use data_encoding::BASE64;
@@ -80,6 +81,26 @@ pub struct VsphereSettings {
     pub timeout_ms: u64,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(skip)]
+    pub drop_deadlines: DropDeadlines,
+}
+
+
+/// The deadlines of the requests sent from a `Drop`; not a file setting, production keeps the consts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DropDeadlines {
+    pub destroy_view: Duration,
+    pub logout: Duration,
+}
+
+
+impl Default for DropDeadlines {
+    fn default() -> Self {
+        Self {
+            destroy_view: DESTROY_VIEW_DEADLINE,
+            logout: LOGOUT_DEADLINE,
+        }
+    }
 }
 
 
@@ -89,6 +110,7 @@ pub struct Session {
     pub base: String,
     pub url: String,
     pub id: Zeroizing<String>,
+    pub logout_deadline: Duration,
 }
 
 
@@ -179,7 +201,7 @@ pub fn parse_session_id(body: &[u8]) -> Result<Zeroizing<String>, FetchError> {
 
 
 /// `POST /api/session` with the Basic value; 200 and 201 are the success statuses, a 401, 403 or 3xx is `Status` and no body is read.
-pub fn login(agent: &Agent, api_url: &str, header: &str, remaining_time: Duration) -> Result<Session, FetchError> {
+pub fn login(agent: &Agent, api_url: &str, header: &str, remaining_time: Duration, logout_deadline: Duration) -> Result<Session, FetchError> {
     let url = endpoint_of(api_url, SESSION_PATH);
     let call = Call {
         method: Method::POST,
@@ -195,6 +217,7 @@ pub fn login(agent: &Agent, api_url: &str, header: &str, remaining_time: Duratio
         base: api_url.to_owned(),
         url,
         id,
+        logout_deadline,
     })
 }
 
@@ -208,7 +231,7 @@ pub fn logout(session: &Session) -> Result<(), FetchError> {
         body: &[],
         accepted: &[STATUS_OK, STATUS_NO_CONTENT],
     };
-    send(&session.agent, &call, LOGOUT_DEADLINE).map(|_| ())
+    send(&session.agent, &call, session.logout_deadline).map(|_| ())
 }
 
 
@@ -276,7 +299,7 @@ pub fn run_with_check(settings: &VsphereSettings, check: CheckFn) -> Result<Inve
     let header = basic_header(&settings.username, &password)?;
     let deadline = Instant::now() + Duration::from_millis(settings.timeout_ms);
     check(&agent, settings, &password, deadline)?;
-    let session = login(&agent, &settings.api_url, &header, remaining(deadline))?;
+    let session = login(&agent, &settings.api_url, &header, remaining(deadline), settings.drop_deadlines.logout)?;
     read_inventory(&session, settings, deadline)
 }
 
