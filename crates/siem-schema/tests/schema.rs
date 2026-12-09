@@ -10,6 +10,9 @@ use siem_schema::ttl::{render_ttl, TierRetention, TtlSettings, MAX_RETENTION_DAY
 const HOSTILE_BYTES: usize = 10_000;
 
 
+const COMMAND_COLUMN_COUNT: usize = 5;
+
+
 const MAX_ERROR_BYTES: usize = 200;
 
 
@@ -25,7 +28,7 @@ const PRE_PROBE_COLUMN_COUNT: usize = 43;
 const CODE_ADDS: &str = "ADD COLUMN `event.code` LowCardinality(String), ADD COLUMN `event.provider` LowCardinality(String)";
 
 
-const AGENT_FIELDS: [(&str, &str); 74] = [
+const AGENT_FIELDS: [(&str, &str); 79] = [
     ("agent.fim.type", "LowCardinality(String)"),
     ("agent.fim.path", "String"),
     ("agent.fim.process", "String"),
@@ -100,6 +103,11 @@ const AGENT_FIELDS: [(&str, &str); 74] = [
     ("agent.id", "LowCardinality(String)"),
     ("ostyr.package.skipped.bad_source", "UInt64"),
     ("ostyr.package.skipped.multi_line", "UInt64"),
+    ("agent.command.kind", "LowCardinality(String)"),
+    ("agent.command.key_class", "LowCardinality(String)"),
+    ("agent.command.sequence", "UInt64"),
+    ("agent.command.issued_at", "UInt64"),
+    ("agent.command.reason", "LowCardinality(String)"),
 ];
 
 
@@ -581,5 +589,28 @@ fn migration_from_the_50_column_list_adds_the_agent_fields() -> Result<(), Schem
         render_migration("events", &old, &newer)?,
         format!("ALTER TABLE `events` {}\n", field_adds())
     );
+    Ok(())
+}
+
+
+#[test]
+fn migration_from_the_74_field_list_adds_the_command_outcome_columns() -> Result<(), SchemaError> {
+    let newer = default_columns();
+    let old: Vec<Column> = newer.iter().take(newer.len() - COMMAND_COLUMN_COUNT).cloned().collect();
+    assert_eq!(
+        render_migration("events", &old, &newer)?,
+        "ALTER TABLE `events` ADD COLUMN `agent.command.kind` LowCardinality(String), ADD COLUMN `agent.command.key_class` LowCardinality(String), \
+         ADD COLUMN `agent.command.sequence` UInt64, ADD COLUMN `agent.command.issued_at` UInt64, \
+         ADD COLUMN `agent.command.reason` LowCardinality(String)\n"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_duplicate_command_column_is_refused() -> Result<(), SchemaError> {
+    let mut columns = default_columns();
+    columns.push(column("agent.command.kind", ColumnType::LowCardinalityText));
+    assert!(render_create_table("events", &columns, &plain_ttl()).is_err());
     Ok(())
 }

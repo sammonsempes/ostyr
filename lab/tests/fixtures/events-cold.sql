@@ -123,7 +123,12 @@ CREATE TABLE `events_cold`
     `host.os.version` LowCardinality(String),
     `agent.id` LowCardinality(String),
     `ostyr.package.skipped.bad_source` UInt64,
-    `ostyr.package.skipped.multi_line` UInt64
+    `ostyr.package.skipped.multi_line` UInt64,
+    `agent.command.kind` LowCardinality(String),
+    `agent.command.key_class` LowCardinality(String),
+    `agent.command.sequence` UInt64,
+    `agent.command.issued_at` UInt64,
+    `agent.command.reason` LowCardinality(String)
 )
 ENGINE = MergeTree
 PARTITION BY toDate(`@timestamp`)
