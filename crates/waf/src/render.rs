@@ -1,15 +1,18 @@
 use crate::caddy::{
-    Active, Admin, AdminConfig, Apps, Authorities, AutomaticHttps, Automation, CaddyConfig, CaddyRoute, Certificates, ConnectionPolicy, CrowdsecApp,
-    GuardHandler, Handle, Handler, Headers, HealthChecks, Http, IssuerConfig, LoadPem, LocalAuthority, Matcher, PkiApp, Policy, RequestHeaders,
-    Server, StaticResponse, TlsApp, Transport, TransportTls, Upstream,
+    AccessLog, Active, Admin, AdminConfig, Apps, Authorities, AutomaticHttps, Automation, CaddyConfig, CaddyRoute, Certificates, ConnectionPolicy,
+    CrowdsecApp, DefaultLog, FieldFilter, GuardHandler, Handle, Handler, Headers, HealthChecks, Http, IssuerConfig, LoadPem, LocalAuthority,
+    LogEncoder, LogWriter, Logging, Logs, Matcher, PkiApp, Policy, RequestHeaders, Server, ServerLogs, StaticResponse, TlsApp, Transport,
+    TransportTls, Upstream, WrappedEncoder,
 };
 use crate::error::WafError;
 use crate::limits::{
-    ACME_MODULE, API_KEY_PLACEHOLDER, APPSEC_HANDLER, APPSEC_MAX_BODY_BYTES, APPSEC_TIMEOUT, APPSEC_URL, CROWDSEC_HANDLER, FILE_LABEL,
-    FORWARDED_CLIENT, FORWARDED_FOR_LEGACY, FORWARDED_HEADER, FORWARDED_HEALTH, FRONT_KEY_PLACEHOLDER, HSTS_HEADER, IDLE_TIMEOUT, INTERNAL_MODULE,
-    LAPI_URL, LOOP_DETECTED, MAX_FILE_BYTES, MAX_HEADER_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND, PORT_SERVER_PREFIX,
-    PROTOCOL_MIN, PROXIED_HEADER, PROXIED_VALUE, READ_HEADER_TIMEOUT, READ_TIMEOUT, SERVER_NAME, SERVER_PROTOCOLS, STATIC_RESPONSE,
-    TRANSPORT_PROTOCOL,
+    ACCESS_LOGGER, ACCESS_LOGGER_FULL, ACCESS_LOG_FILE, ACCESS_LOG_LEVEL, ACCESS_LOG_MODE, ACCESS_LOG_OUTPUT, ACME_MODULE, API_KEY_PLACEHOLDER,
+    APPSEC_HANDLER, APPSEC_MAX_BODY_BYTES, APPSEC_TIMEOUT, APPSEC_URL, CROWDSEC_HANDLER, FILE_LABEL, FILTER_DELETE, FILTER_REGEXP, FORWARDED_CLIENT,
+    FORWARDED_FOR_LEGACY, FORWARDED_HEADER, FORWARDED_HEALTH, FRONT_KEY_PLACEHOLDER, HSTS_HEADER, IDLE_TIMEOUT, INTERNAL_MODULE, LAPI_URL,
+    LOG_ENCODER_FORMAT, LOG_WRAPPED_FORMAT, LOOP_DETECTED, MAX_FILE_BYTES, MAX_HEADER_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES,
+    NOT_FOUND, PORT_SERVER_PREFIX, PROTOCOL_MIN, PROXIED_HEADER, PROXIED_VALUE, QUERY_PATTERN, READ_HEADER_TIMEOUT, READ_TIMEOUT,
+    REQUEST_HEADERS_FIELD, REQUEST_URI_FIELD, RESPONSE_HEADERS_FIELD, ROLL_KEEP, ROLL_KEEP_DAYS, ROLL_SIZE_MB, SERVER_NAME, SERVER_PROTOCOLS,
+    STATIC_RESPONSE, TRANSPORT_PROTOCOL,
 };
 use crate::model::{Budget, Issuer, RawFile, Refusal, Rendered, Route, RouteCount, Tls};
 use crate::order::{cap_listen_ports, cap_rendered, place, route_keys};
@@ -97,6 +100,52 @@ pub fn crowdsec_app() -> CrowdsecApp {
         appsec_fail_open: true,
         appsec_max_body_bytes: APPSEC_MAX_BODY_BYTES,
         appsec_timeout: APPSEC_TIMEOUT,
+    }
+}
+
+
+/// The access log of CrowdSec's `crowdsecurity/caddy` acquisition: whole header maps and the query string are cut, one rolled file, off the default logger.
+pub fn access_logging() -> Logging {
+    let deleted = || FieldFilter {
+        filter: FILTER_DELETE,
+        regexp: None,
+        value: None,
+    };
+    Logging {
+        logs: Logs {
+            default: DefaultLog {
+                exclude: vec![ACCESS_LOGGER_FULL],
+            },
+            ostyr_access: AccessLog {
+                writer: LogWriter {
+                    output: ACCESS_LOG_OUTPUT,
+                    filename: ACCESS_LOG_FILE,
+                    roll_size_mb: ROLL_SIZE_MB,
+                    roll_keep: ROLL_KEEP,
+                    roll_keep_days: ROLL_KEEP_DAYS,
+                    roll_gzip: false,
+                    mode: ACCESS_LOG_MODE,
+                },
+                encoder: LogEncoder {
+                    format: LOG_ENCODER_FORMAT,
+                    wrap: WrappedEncoder { format: LOG_WRAPPED_FORMAT },
+                    fields: BTreeMap::from([
+                        (REQUEST_HEADERS_FIELD, deleted()),
+                        (RESPONSE_HEADERS_FIELD, deleted()),
+                        (
+                            REQUEST_URI_FIELD,
+                            FieldFilter {
+                                filter: FILTER_REGEXP,
+                                regexp: Some(QUERY_PATTERN),
+                                value: Some(""),
+                            },
+                        ),
+                    ]),
+                },
+                level: ACCESS_LOG_LEVEL,
+                include: vec![ACCESS_LOGGER_FULL],
+            },
+        },
     }
 }
 
@@ -219,6 +268,9 @@ pub fn server_for(port: Option<u16>, routes: &[&Route], tls: Option<&Tls>, crowd
         read_timeout: READ_TIMEOUT,
         idle_timeout: IDLE_TIMEOUT,
         max_header_bytes: MAX_HEADER_BYTES,
+        logs: crowdsec.then_some(ServerLogs {
+            default_logger_name: ACCESS_LOGGER,
+        }),
         automatic_https: AutomaticHttps {
             disable: (!secured).then_some(true),
             disable_certificates: loaded.then_some(true),
@@ -248,6 +300,7 @@ pub fn config_from_groups(groups: &BTreeMap<Option<u16>, Vec<&Route>>, routes: &
         .collect();
     CaddyConfig {
         admin: None,
+        logging: crowdsec.then(access_logging),
         apps: Apps {
             crowdsec: crowdsec.then(crowdsec_app),
             http: Http { servers },

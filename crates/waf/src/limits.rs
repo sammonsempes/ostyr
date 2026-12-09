@@ -486,3 +486,68 @@ pub const CERTIFICATE_OUTSIDE: &str = "certificate_file must sit directly in the
 
 
 pub const KEY_OUTSIDE: &str = "key_file must sit directly in the routes file's directory";
+
+
+/// The one access log file Caddy writes and CrowdSec reads: a const, never a setting.
+pub const ACCESS_LOG_FILE: &str = "/var/log/caddy/access.log";
+
+
+/// The logger name every server logs its requests under (`default_logger_name`): all hosts, the 404 catch-all and an unknown SNI included.
+pub const ACCESS_LOGGER: &str = "ostyr";
+
+
+/// The full logger name Caddy builds from `ACCESS_LOGGER`; the access logger includes it and the default logger excludes it.
+pub const ACCESS_LOGGER_FULL: &str = "http.log.access.ostyr";
+
+
+pub const ACCESS_LOG_LEVEL: &str = "INFO";
+
+
+/// Caddy's log writer module that writes a rolled file.
+pub const ACCESS_LOG_OUTPUT: &str = "file";
+
+
+/// Size of one log file before it rolls: with `ROLL_KEEP` and one live file the worst case on disk is 24 MiB, under the 40 MiB volume.
+pub const ROLL_SIZE_MB: u32 = 8;
+
+
+/// Rolled files kept beside the live one.
+pub const ROLL_KEEP: u32 = 1;
+
+
+/// Days a rolled file is kept.
+pub const ROLL_KEEP_DAYS: u32 = 1;
+
+
+/// Mode of the log file: the owner writes, the group (CrowdSec's reader) reads, others nothing.
+pub const ACCESS_LOG_MODE: &str = "0640";
+
+
+pub const LOG_ENCODER_FORMAT: &str = "filter";
+
+
+pub const LOG_WRAPPED_FORMAT: &str = "json";
+
+
+/// The encoder filter that removes a whole field.
+pub const FILTER_DELETE: &str = "delete";
+
+
+/// The encoder filter that rewrites a field with a regular expression.
+pub const FILTER_REGEXP: &str = "regexp";
+
+
+/// Request header map of an access line (it holds Cookie, Authorization, X-Api-Key, X-CSRF-Token): deleted whole, fail closed.
+pub const REQUEST_HEADERS_FIELD: &str = "request>headers";
+
+
+/// Response header map of an access line: deleted whole.
+pub const RESPONSE_HEADERS_FIELD: &str = "resp_headers";
+
+
+/// The request URI of an access line: the query string is cut.
+pub const REQUEST_URI_FIELD: &str = "request>uri";
+
+
+/// Matches the query string, from the first `?` to the end.
+pub const QUERY_PATTERN: &str = "\\?.*";

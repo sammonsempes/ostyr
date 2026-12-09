@@ -1,8 +1,0 @@
-/var/log/caddy/*.log {
-    daily
-    rotate 7
-    missingok
-    notifempty
-    copytruncate
-    create 0640 caddy caddy
-}
