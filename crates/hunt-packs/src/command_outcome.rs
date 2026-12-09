@@ -24,6 +24,12 @@ pub const MAX_OUTCOME_ROWS: u64 = 2;
 pub const REASON_CUT: usize = 64;
 
 
+pub const MAX_AGENT_BYTES: usize = 64;
+
+
+pub const MAX_KIND_BYTES: usize = 14;
+
+
 pub const MAX_OUTCOME_LINE_BYTES: u64 = 1_024;
 
 
@@ -193,6 +199,14 @@ pub fn parse_outcome_body(bytes: &[u8]) -> Result<OutcomeRows, OutcomeReadError>
 }
 
 
+/// An agent id of 1 to `MAX_AGENT_BYTES` bytes (the agent identity cap) and a kind of 1 to `MAX_KIND_BYTES` (the longest command word).
+pub fn check_key(key: &OutcomeKey) -> Result<(), OutcomeReadError> {
+    ((1..=MAX_AGENT_BYTES).contains(&key.agent.len()) && (1..=MAX_KIND_BYTES).contains(&key.kind.len()))
+        .then_some(())
+        .ok_or(OutcomeReadError::BadKey)
+}
+
+
 /// The settings check first, then the read, under one deadline (`budget` is the time left). The tenant is only the argument, sent as `param_tenant`.
 pub fn read_command_outcome(
     agent: &Agent,
@@ -202,9 +216,7 @@ pub fn read_command_outcome(
     key: &OutcomeKey,
     budget: &dyn Fn() -> Duration,
 ) -> Result<OutcomeRows, OutcomeReadError> {
-    (!key.agent.is_empty() && !key.kind.is_empty())
-        .then_some(())
-        .ok_or(OutcomeReadError::BadKey)?;
+    check_key(key)?;
     let (from_ms, to_ms) = window_of(key)?;
     let checking = left_of(budget).map_err(EventsError::from)?;
     check_profile(agent, settings, password, &limits(), checking).map_err(EventsError::from)?;

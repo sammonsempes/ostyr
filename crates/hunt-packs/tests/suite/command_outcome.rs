@@ -3,8 +3,9 @@ use crate::sample::params::{param, sent_params};
 use crate::stub::{accept_guarded, read_request, reply, serve_check};
 use core_pg::scope::{tenant_scope, TenantScope};
 use hunt_packs::command_outcome::{
-    bounded, fetch_command_outcome, millis_of, outcome_statement, parse_outcome_body, read_command_outcome, read_outcome_body, window_of, OutcomeKey,
-    OutcomePair, OutcomeReadError, CLOCK_SKEW_SECONDS, MAX_OUTCOME_BODY_BYTES, MAX_OUTCOME_ROWS, OUTCOME_SETTLE_SECONDS, REASON_CUT,
+    bounded, check_key, fetch_command_outcome, millis_of, outcome_statement, parse_outcome_body, read_command_outcome, read_outcome_body, window_of,
+    OutcomeKey, OutcomePair, OutcomeReadError, CLOCK_SKEW_SECONDS, MAX_AGENT_BYTES, MAX_KIND_BYTES, MAX_OUTCOME_BODY_BYTES, MAX_OUTCOME_ROWS,
+    OUTCOME_SETTLE_SECONDS, REASON_CUT,
 };
 use hunt_packs::events::{limits, EventsError, FetchSettings, LimitKind, EVENTS_DATABASE, MIN_TIMEOUT_MS};
 use metric_alerts::fetch::agent_for;
@@ -102,6 +103,9 @@ AND `@timestamp` >= fromUnixTimestamp64Milli({from_ms:Int64}, 'UTC')
 AND `@timestamp` <= fromUnixTimestamp64Milli({to_ms:Int64}, 'UTC')
 ORDER BY out_outcome, out_reason
 LIMIT 2";
+
+
+const HUGE_AGENT_BYTES: usize = 70_000;
 
 
 fn settings(port: u16) -> FetchSettings {
@@ -248,6 +252,51 @@ fn the_window_is_the_skew_around_the_command() -> TestResult {
     assert_eq!(window_of(&wide), Err(OutcomeReadError::Window));
     assert_eq!(millis_of(u64::MAX), Err(OutcomeReadError::Window));
     assert_eq!(millis_of(1)?, "1000");
+    Ok(())
+}
+
+
+#[test]
+fn an_over_length_agent_or_kind_is_refused_before_any_io() -> TestResult {
+    let (listener, port) = bound()?;
+    assert_eq!(
+        check_key(&OutcomeKey {
+            agent: "a".repeat(MAX_AGENT_BYTES),
+            ..key()
+        }),
+        Ok(())
+    );
+    assert_eq!(
+        check_key(&OutcomeKey {
+            kind: "k".repeat(MAX_KIND_BYTES),
+            ..key()
+        }),
+        Ok(())
+    );
+    assert_eq!(
+        check_key(&OutcomeKey {
+            kind: "collect_status".to_owned(),
+            ..key()
+        }),
+        Ok(())
+    );
+    for bad in [
+        OutcomeKey {
+            agent: "a".repeat(MAX_AGENT_BYTES + 1),
+            ..key()
+        },
+        OutcomeKey {
+            agent: "a".repeat(HUGE_AGENT_BYTES),
+            ..key()
+        },
+        OutcomeKey {
+            kind: "k".repeat(MAX_KIND_BYTES + 1),
+            ..key()
+        },
+    ] {
+        assert_eq!(attempt_at(port, &bad, LONG)?, Err(OutcomeReadError::BadKey));
+    }
+    assert!(untouched(&listener)?);
     Ok(())
 }
 
