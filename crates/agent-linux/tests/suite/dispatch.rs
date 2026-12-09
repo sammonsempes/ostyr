@@ -425,6 +425,35 @@ fn every_failure_has_its_own_fixed_reason() -> TestResult {
 }
 
 
+const SIGNED_ISSUED_AT: u64 = 1_700_000_123;
+
+
+#[tokio::test]
+async fn a_sensitive_command_reaches_its_outcome_line_with_its_key_class_and_issued_at() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let signed = Command {
+        key_class: KeyClass::Sensitive,
+        issued_at: SIGNED_ISSUED_AT,
+        ..command(Action::Ping, FIRST)
+    };
+    let (sender, receiver) = admin_queue();
+    sender.try_send(order_of(&signed).ok_or("order")?)?;
+    drop(sender);
+    assert_eq!(
+        run_admin_worker(receiver, &env(&rig, fake_nft, &channel), &AtomicBool::new(false)).await,
+        FIRST
+    );
+    let mut expected = expected_line("ping", FIRST, "success", "ok");
+    let command_fields = expected.pointer_mut("/agent/command").and_then(Value::as_object_mut).ok_or("command")?;
+    command_fields.insert("key_class".to_owned(), serde_json::json!("sensitive"));
+    command_fields.insert("issued_at".to_owned(), serde_json::json!(SIGNED_ISSUED_AT));
+    assert_eq!(event_lines(&rig)?, vec![expected]);
+    Ok(())
+}
+
+
 #[tokio::test]
 async fn an_isolate_that_keeps_the_channel_applies_audits_and_asks_for_a_redial() -> TestResult {
     let _logging = scoped_logging();
