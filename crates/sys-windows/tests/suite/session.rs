@@ -1,4 +1,4 @@
-use crate::probes::{holds_inheritable_pipe, process_is_running};
+use crate::probes::{first_missing_spawn_privilege, holds_inheritable_pipe, process_is_running};
 use crate::types::TestResult;
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -535,11 +535,36 @@ fn wrong_user_probe() -> TestResult {
 }
 
 
+fn named_privilege_verdict(name: &'static str) -> String {
+    format!("other-{}/0", ConsoleError::MissingPrivilege { name })
+}
+
+
 #[test]
 fn the_entry_point_refuses_a_shell_of_another_user() -> TestResult {
     let text = run_guarded(&["--ignored", "--exact", "session::wrong_user_probe", "--nocapture"])?;
     let verdict = marker_value(&text, WRONG_USER_MARKER).ok_or_else(|| format!("no verdict in {text:?}"))?;
-    assert_eq!(verdict, "refused-user/0", "{text}");
+    let expected = first_missing_spawn_privilege()?.map_or_else(|| "refused-user/0".to_string(), named_privilege_verdict);
+    assert_eq!(verdict, expected, "{text}");
+    Ok(())
+}
+
+
+fn marker_source() -> Result<ShellToken, ShellTokenError> {
+    Err(ShellTokenError::Identification)
+}
+
+
+#[test]
+fn the_token_source_is_reached_only_when_the_spawn_privileges_are_held() -> TestResult {
+    let missing = first_missing_spawn_privilege()?;
+    let answer = spawn_shell_session_with(COLUMNS, ROWS, LABEL, marker_source, TEMP_DIRECTORY, no_assignment_fault);
+    let seen = answer.err().map(|error| error.to_string());
+    let expected = missing.map_or_else(
+        || ConsoleError::Token(ShellTokenError::Identification),
+        |name| ConsoleError::MissingPrivilege { name },
+    );
+    assert_eq!(seen, Some(expected.to_string()));
     Ok(())
 }
 
