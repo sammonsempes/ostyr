@@ -10,8 +10,8 @@ use crate::heartbeat::{
 };
 use crate::history::{store_history, HistoryCounts, HistorySettings};
 use crate::row::{normalise_mac, Converted};
-use crate::signals::{signal_stoppers, stop_sources, watch_stopper, EarlyReloads, Reloaders};
-use crate::types::{InterruptWait, WaitFn};
+use crate::signals::{production_spawn, signal_stoppers, stop_sources, watch_stopper, EarlyReloads, Reloaders};
+use crate::types::{InterruptWait, ReloadSpawn, WaitFn};
 use alerts::pg::pg_executor;
 use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
 use core_audit::error::AuditError;
@@ -540,13 +540,14 @@ pub fn open_sources(
     early: EarlyReloads,
     engines: (&Arc<ReloadEngine<ServiceSettings>>, &Arc<ReloadEngine<KnownDevices>>),
     files: (&Path, &Path),
+    spawn: ReloadSpawn,
 ) -> Result<(), Box<dyn Error>> {
     let (settings_engine, known_engine) = engines;
     sources.stoppers.push(watch_stopper(Arc::clone(settings_engine), files.0)?);
     sources.stoppers.push(watch_stopper(Arc::clone(known_engine), files.1)?);
     sources
         .stoppers
-        .extend(signal_stoppers(early, Arc::clone(settings_engine), Arc::clone(known_engine)));
+        .extend(signal_stoppers(early, Arc::clone(settings_engine), Arc::clone(known_engine), spawn)?);
     Ok(())
 }
 
@@ -621,7 +622,18 @@ pub async fn stop_and_drain(sources: &mut Reloaders, engines: (&ReloadEngine<Ser
 
 /// `wait` is called between two rounds with the interval in force. `rounds` is the cap: reaching it is the named error `RoundCap`.
 pub async fn start_with(settings_file: &Path, rounds: usize, interrupt: InterruptWait, wait: WaitFn, early: EarlyReloads) -> Result<(), ServeError> {
-    let stop = serving(settings_file, rounds, (interrupt, wait), early)
+    start_with_spawn(settings_file, rounds, (interrupt, wait), (early, production_spawn())).await
+}
+
+
+/// `start_with` with the reload thread spawn given: production passes `production_spawn`, a test passes a refusing one.
+pub async fn start_with_spawn(
+    settings_file: &Path,
+    rounds: usize,
+    (interrupt, wait): (InterruptWait, WaitFn),
+    reloads: (EarlyReloads, ReloadSpawn),
+) -> Result<(), ServeError> {
+    let stop = serving(settings_file, rounds, (interrupt, wait), reloads)
         .await
         .map_err(ServeError::Failed)?;
     match stop {
@@ -638,7 +650,7 @@ async fn serving(
     settings_file: &Path,
     rounds: usize,
     (mut interrupt, wait): (InterruptWait, WaitFn),
-    early: EarlyReloads,
+    (early, spawn): (EarlyReloads, ReloadSpawn),
 ) -> Result<Stop, Box<dyn Error>> {
     let baseline = load_settings(settings_file)?;
     let log = Arc::new(open_file_log(&baseline.audit_file)?);
@@ -650,7 +662,13 @@ async fn serving(
     )?);
     let start = current_config(&settings_engine);
     let known_engine = Arc::new(open_known(&start.known_file, reload_audit(&log, &sources.stopping))?);
-    open_sources(&mut sources, early, (&settings_engine, &known_engine), (settings_file, &start.known_file))?;
+    open_sources(
+        &mut sources,
+        early,
+        (&settings_engine, &known_engine),
+        (settings_file, &start.known_file),
+        spawn,
+    )?;
     let stopped = match prepare(settings_file, &start, &mut interrupt).await {
         Ok(Start::Ready { pg, scope }) => {
             let limits = Limits {

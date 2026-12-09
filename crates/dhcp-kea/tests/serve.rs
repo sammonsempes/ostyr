@@ -25,7 +25,7 @@ use dhcp_kea::serve::{
     start_only_changed, start_with, stop_asked, termination, validate_settings, Follower, KnownDevices, RoundReport, ServiceSettings, Stop,
     MAX_KNOWN_BYTES, MAX_KNOWN_MACS, MAX_ROUNDS,
 };
-use dhcp_kea::signals::{early_reloads, stop_all, stop_sources, watch_stopper, Reloaders};
+use dhcp_kea::signals::{early_reloads, production_spawn, stop_all, stop_sources, watch_stopper, Reloaders};
 use dhcp_kea::types::{InterruptWait, Stopper};
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
@@ -1586,6 +1586,7 @@ async fn the_interrupt_stops_the_reload_sources_while_the_round_is_still_in_flig
         early_reloads()?,
         (&settings_engine, &known_engine),
         (&settings_file, &start.known_file),
+        production_spawn(),
     )?;
     let (stopped_sender, stopped_receiver) = channel();
     let marker: Stopper = Box::new(move || stopped_sender.send(()).is_ok());
@@ -1663,6 +1664,7 @@ async fn a_second_watch_that_cannot_start_stops_the_first_one() -> TestResult {
         early_reloads()?,
         (&settings_engine, &known_engine),
         (&settings_file, &missing),
+        production_spawn(),
     )
     .err()
     .ok_or("the missing directory was watched")?;
