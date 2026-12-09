@@ -178,6 +178,8 @@ render_unit() {
 Description=Ostyr Linux agent
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
+RefuseManualStop=yes
 
 [Service]
 User=root
@@ -187,6 +189,8 @@ ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/ostyr-agent/source/shell
 ExecStart=/usr/local/bin/ostyr-agent-linux /etc/ostyr/linux.yaml
 Restart=always
 RestartSec=2
+RestartPreventExitStatus=78
+SuccessExitStatus=78
 StateDirectory=ostyr-agent
 StateDirectoryMode=0700
 
@@ -335,7 +339,7 @@ if [ -n "$BUNDLE_ARG" ]; then
     render_linux_yaml >"$BUNDLE_COPY/render/linux.yaml"
     render_unit >"$BUNDLE_COPY/render/$UNIT_NAME"
     if [ -z "$DEST" ] && "$SYSTEMCTL" is-active --quiet "$UNIT_NAME"; then
-        "$SYSTEMCTL" stop "$UNIT_NAME"
+        "$SYSTEMCTL" stop "$UNIT_NAME" || echo "ostyr-agent-linux refuses a manual stop (RefuseManualStop): the running agent keeps its old binary" >&2
     fi
 fi
 
