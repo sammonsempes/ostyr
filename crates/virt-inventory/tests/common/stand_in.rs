@@ -4,10 +4,10 @@ use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::error::Error;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc::{Receiver, Sender};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::thread::{sleep, spawn, JoinHandle};
+use std::thread::{spawn, JoinHandle};
 use std::time::Duration;
 
 
@@ -20,10 +20,7 @@ const BLOCK: usize = 65_536;
 const MAX_BLOCKS: usize = 4096;
 
 
-const MAX_POLLS: usize = 6000;
-
-
-const POLL: Duration = Duration::from_millis(10);
+const ACCEPT_GUARD: Duration = Duration::from_secs(60);
 
 
 const FILLER: u8 = b'7';
@@ -124,17 +121,16 @@ fn body_of<Stream: Read + Write>(reader: &mut BufReader<Stream>, headers: &[Stri
 }
 
 
-fn accept_guarded(listener: &TcpListener) -> io::Result<TcpStream> {
-    (0..MAX_POLLS)
-        .find_map(|_| match listener.accept() {
-            Ok((tcp, _peer)) => Some(tcp.set_nonblocking(false).map(|()| tcp)),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                sleep(POLL);
-                None
-            }
-            Err(error) => Some(Err(error)),
-        })
-        .unwrap_or_else(|| Err(io::Error::other("no connection arrived: hang guard")))
+fn accept_blocking(listener: &TcpListener) -> io::Result<TcpStream> {
+    listener.accept().map(|(tcp, _peer)| tcp)
+}
+
+
+fn guard_accept(port: u16, finished: Receiver<()>) -> io::Result<()> {
+    match finished.recv_timeout(ACCEPT_GUARD) {
+        Err(RecvTimeoutError::Timeout) => TcpStream::connect((Ipv4Addr::LOCALHOST, port)).map(|_| ()),
+        _ => Ok(()),
+    }
 }
 
 
@@ -184,13 +180,15 @@ pub fn spawn_stand_in(replies: Vec<Reply>) -> Result<StandIn, Box<dyn Error>> {
             .with_single_cert(vec![cert.der().clone()], key)?,
     );
     let listener = TcpListener::bind("127.0.0.1:0")?;
-    listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
+    let (finished, guard_receiver) = channel::<()>();
+    spawn(move || guard_accept(port, guard_receiver));
     let seen = spawn(move || {
+        let _held = finished;
         replies
             .iter()
             .map(|reply| {
-                let tcp = accept_guarded(&listener)?;
+                let tcp = accept_blocking(&listener)?;
                 serve_one(
                     StreamOwned::new(ServerConnection::new(tls.clone()).map_err(io::Error::other)?, tcp),
                     reply,
