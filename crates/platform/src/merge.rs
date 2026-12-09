@@ -1,12 +1,14 @@
 #[cfg(unix)]
+use crate::command_outcomes::{command_outcomes_access, command_outcomes_document, command_outcomes_mounted};
+#[cfg(unix)]
 use crate::commands::{
     commands_access, commands_document, commands_mounted, CommandsRuntime, MIGRATIONS as COMMANDS_MIGRATIONS,
     MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_COMMANDS_DIR, SETTING_KEYS_FILE,
 };
 #[cfg(windows)]
 use crate::commands_unsupported::{
-    commands_access, commands_document, commands_mounted, CommandsRuntime, MIGRATIONS as COMMANDS_MIGRATIONS,
-    MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_COMMANDS_DIR, SETTING_KEYS_FILE,
+    command_outcomes_access, command_outcomes_document, command_outcomes_mounted, commands_access, commands_document, commands_mounted,
+    CommandsRuntime, MIGRATIONS as COMMANDS_MIGRATIONS, MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_COMMANDS_DIR, SETTING_KEYS_FILE,
 };
 use crate::cost::{cost_mounted, CostRuntime, SETTING_COST_LOADER_FILE, SETTING_COST_READER_FILE};
 use crate::error::PlatformError;
@@ -463,7 +465,7 @@ pub fn module_router(
         Module::Cost => cost.ok_or(PlatformError::MissingCostRuntime).map(|held| cost_mounted(held, permits)),
         Module::Events => events
             .ok_or(PlatformError::MissingEventsRuntime)
-            .map(|held| events_mounted(held, permits)),
+            .map(|held| events_mounted(held, permits).merge(command_outcomes_mounted(held, permits))),
         Module::Commands => commands
             .ok_or(PlatformError::MissingCommandsRuntime)
             .map(|held| commands_mounted(held, engine, permits)),
@@ -509,7 +511,10 @@ pub fn module_access(module: Module) -> AccessTable {
         Module::Playbooks => response_playbooks::api::playbooks_access(),
         Module::Traces => traces_access(),
         Module::Commands => commands_access(),
-        Module::Events => hunt_packs::events_api::events_access(),
+        Module::Events => hunt_packs::events_api::events_access()
+            .into_iter()
+            .chain(command_outcomes_access())
+            .collect(),
         Module::MetricsOtlp => metrics_otlp_access(),
         Module::Metrics => metrics_access(),
         Module::Software => software_catalog::api::software_access(),
@@ -545,7 +550,11 @@ pub fn module_document(module: Module) -> OpenApiDocument {
         Module::Playbooks => response_playbooks::api::playbooks_document(),
         Module::Traces => traces_document(),
         Module::Commands => commands_document(),
-        Module::Events => hunt_packs::events_api::events_document(),
+        Module::Events => {
+            let mut document = hunt_packs::events_api::events_document();
+            document.merge(command_outcomes_document());
+            document
+        }
         Module::MetricsOtlp => metrics_otlp_document(),
         Module::Metrics => metrics_document(),
         Module::Software => software_catalog::api::software_document(),

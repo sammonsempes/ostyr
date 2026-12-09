@@ -1,0 +1,328 @@
+//! `GET /commands/{kind}/{agent}/{sequence}/{issued_at}`: the outcome an agent reported for one command, read from the events store under the events permit.
+#![cfg(unix)]
+
+
+use crate::events::EventsRuntime;
+use crate::types::OutcomeReadFn;
+use axum::extract::rejection::PathRejection;
+use axum::extract::{Path, RawQuery};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Extension, Json, Router};
+use command_issue::issue::check_agent_id;
+use command_issue::limits::LIFETIME_SECONDS;
+use core_api::failure::error_response;
+use core_api::model::{ApiError, ApiIdentity, Requirement, Rule};
+use core_api::routes::route_key;
+use core_api::types::{AccessTable, SharedState};
+use core_auth::rbac::PERMISSION_EVENTS_READ;
+use core_config::reload::current_config;
+use core_pg::scope::tenant_scope;
+use hunt_packs::command_outcome::{fetch_command_outcome, OutcomeKey, OutcomePair, OutcomeReadError, OutcomeRows, REASON_CUT};
+use hunt_packs::events::FetchSettings;
+use hunt_packs::events_api::fixed;
+use hunt_packs::types::SettingsFn;
+use serde::Serialize;
+use std::sync::Arc;
+use tokio::sync::Semaphore;
+use tokio::task::JoinError;
+use utoipa::openapi::OpenApi as OpenApiDocument;
+use utoipa::{OpenApi, ToSchema};
+
+
+pub const OUTCOME_PATH: &str = "/commands/{kind}/{agent}/{sequence}/{issued_at}";
+
+
+pub const KINDS: [&str; 2] = ["ping", "collect_status"];
+
+
+pub const MAX_DECIMAL_DIGITS: usize = 20;
+
+
+pub const OK_REASON: &str = "ok";
+
+
+pub const OUTCOME_SUCCESS: &str = "success";
+
+
+pub const OUTCOME_FAILURE: &str = "failure";
+
+
+pub const STATE_UNKNOWN: &str = "outcome_unknown";
+
+
+pub const STATE_CONFLICT: &str = "outcome_conflict";
+
+
+pub const STATE_OUTCOME_INVALID: &str = "outcome_invalid";
+
+
+pub const STATE_REASON_INVALID: &str = "reason_invalid";
+
+
+pub const SOURCE_AGENT: &str = "agent_reported";
+
+
+pub const UNAVAILABLE_CODE: &str = "outcome_store_unavailable";
+
+
+pub const BUSY_CODE: &str = "too_many_requests";
+
+
+/// Everything one read needs: the settings snapshot source, the events module permits and the injectable read.
+#[derive(Clone)]
+pub struct OutcomeState {
+    pub settings: SettingsFn,
+    pub permits: Arc<Semaphore>,
+    pub read: OutcomeReadFn,
+}
+
+
+/// The answer: a state word, who says so, and the reason word only when it passed the grammar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct OutcomeView {
+    pub state: &'static str,
+    pub source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+
+#[derive(OpenApi)]
+#[openapi(paths(outcome_endpoint), components(schemas(OutcomeView)))]
+pub struct OutcomesDoc;
+
+
+/// Decimal digits only, no leading zero, at most 20 of them, and a value that fits `u64`.
+pub fn decimal(text: &str) -> Option<u64> {
+    let digits = text.bytes().all(|byte| byte.is_ascii_digit());
+    (digits && text.len() <= MAX_DECIMAL_DIGITS && !text.starts_with('0'))
+        .then(|| text.parse::<u64>().ok())
+        .flatten()
+}
+
+
+/// The key of one command from the four path parts; `expires_at` is the issue time plus the platform's own lifetime, never a parameter.
+pub fn key_of(kind: &str, agent: &str, sequence: &str, issued_at: &str) -> Option<OutcomeKey> {
+    let issued = decimal(issued_at)?;
+    let expires_at = issued.checked_add(LIFETIME_SECONDS)?;
+    KINDS.contains(&kind).then_some(())?;
+    check_agent_id(agent).ok()?;
+    Some(OutcomeKey {
+        kind: kind.to_owned(),
+        agent: agent.to_owned(),
+        sequence: decimal(sequence)?,
+        issued_at: issued,
+        expires_at,
+    })
+}
+
+
+/// A reason word of the agent line grammar: 1 to 64 bytes of `a-z`, `0-9` and `_`.
+pub fn valid_reason(reason: &str) -> bool {
+    (1..=REASON_CUT).contains(&reason.len())
+        && reason
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+}
+
+
+pub fn state_only(state: &'static str) -> OutcomeView {
+    OutcomeView {
+        state,
+        source: SOURCE_AGENT,
+        reason: None,
+    }
+}
+
+
+pub fn judged(state: &'static str, reason: &str, fits: bool) -> OutcomeView {
+    if valid_reason(reason) && fits {
+        OutcomeView {
+            state,
+            source: SOURCE_AGENT,
+            reason: Some(reason.to_owned()),
+        }
+    } else {
+        state_only(STATE_REASON_INVALID)
+    }
+}
+
+
+/// One stored pair: a success carries `ok`, a failure any other word; anything else is named and never echoed.
+pub fn pair_view(pair: &OutcomePair) -> OutcomeView {
+    match pair.outcome.as_str() {
+        OUTCOME_SUCCESS => judged(OUTCOME_SUCCESS, &pair.reason, pair.reason == OK_REASON),
+        OUTCOME_FAILURE => judged(OUTCOME_FAILURE, &pair.reason, pair.reason != OK_REASON),
+        _ => state_only(STATE_OUTCOME_INVALID),
+    }
+}
+
+
+pub fn view_of(rows: &OutcomeRows) -> OutcomeView {
+    match rows.pairs.as_slice() {
+        [] => state_only(STATE_UNKNOWN),
+        [pair] => pair_view(pair),
+        _ => state_only(STATE_CONFLICT),
+    }
+}
+
+
+/// The fixed class that is logged, never the error.
+pub fn error_category(error: &OutcomeReadError) -> &'static str {
+    match error {
+        OutcomeReadError::BadKey => "key",
+        OutcomeReadError::Window => "window",
+        OutcomeReadError::ReadLimit(_) => "read_limit",
+        OutcomeReadError::BodyOverCap => "body_over_cap",
+        OutcomeReadError::MalformedReply => "malformed_reply",
+        OutcomeReadError::ProfileChanged(_) => "reader_profile_changed",
+        OutcomeReadError::Unavailable => "unavailable",
+        OutcomeReadError::Refused => "refused",
+        OutcomeReadError::Setup => "setup",
+    }
+}
+
+
+/// A bad key is the caller's 400; every other failure is the one named 503, never an unknown outcome.
+pub fn failure_response(error: &OutcomeReadError) -> Response {
+    let category = error_category(error);
+    tracing::warn!(category, "command outcome read failed");
+    match error {
+        OutcomeReadError::BadKey => error_response(&ApiError::BadRequest),
+        _ => fixed(
+            StatusCode::SERVICE_UNAVAILABLE,
+            UNAVAILABLE_CODE,
+            "the command outcome cannot be read now",
+            None,
+            true,
+        ),
+    }
+}
+
+
+pub fn busy_response() -> Response {
+    tracing::warn!("command outcome reads refused as busy");
+    fixed(StatusCode::TOO_MANY_REQUESTS, BUSY_CODE, "too many requests, retry later", None, true)
+}
+
+
+/// A task that panicked or was cancelled is a fixed 500, logged without detail.
+pub fn answer(joined: Result<Result<OutcomeRows, OutcomeReadError>, JoinError>) -> Response {
+    match joined {
+        Ok(Ok(rows)) => Json(view_of(&rows)).into_response(),
+        Ok(Err(error)) => failure_response(&error),
+        Err(_error) => {
+            tracing::error!("command outcome task failed");
+            error_response(&ApiError::Internal)
+        }
+    }
+}
+
+
+/// The permit is taken before the read and moves into the blocking task that owns it until the ClickHouse call ends.
+pub async fn read_outcome(identity: &ApiIdentity, state: &OutcomeState, key: OutcomeKey) -> Response {
+    match tenant_scope(&identity.tenant) {
+        Err(_source) => {
+            tracing::error!("command outcome tenant refused");
+            error_response(&ApiError::Internal)
+        }
+        Ok(scope) => match Arc::clone(&state.permits).try_acquire_owned() {
+            Err(_full) => busy_response(),
+            Ok(admitted) => {
+                let settings: FetchSettings = (state.settings)();
+                let read = state.read;
+                answer(
+                    tokio::task::spawn_blocking(move || {
+                        let _held = admitted;
+                        read(&settings, &scope, &key)
+                    })
+                    .await,
+                )
+            }
+        },
+    }
+}
+
+
+/// A query string, a path that does not decode or a part that fails its check is a fixed 400 before any I/O.
+pub async fn outcome_flow(
+    identity: &ApiIdentity,
+    state: &OutcomeState,
+    query: Option<String>,
+    path: Result<Path<(String, String, String, String)>, PathRejection>,
+) -> Response {
+    let key = path
+        .ok()
+        .and_then(|Path((kind, agent, sequence, issued_at))| key_of(&kind, &agent, &sequence, &issued_at));
+    match (query, key) {
+        (None, Some(found)) => read_outcome(identity, state, found).await,
+        _ => error_response(&ApiError::BadRequest),
+    }
+}
+
+
+#[utoipa::path(
+    get,
+    path = "/commands/{kind}/{agent}/{sequence}/{issued_at}",
+    params(
+        ("kind" = String, Path, description = "ping or collect_status"),
+        ("agent" = String, Path, description = "The agent id"),
+        ("sequence" = u64, Path, description = "The sequence returned when the command was issued"),
+        ("issued_at" = u64, Path, description = "The issued_at returned when the command was issued")
+    ),
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "The reported outcome, or a named state", body = OutcomeView),
+        (status = 400, description = "A path part or a query string is refused"),
+        (status = 401, description = "No valid session"),
+        (status = 403, description = "Permission denied"),
+        (status = 429, description = "Too many reads at once"),
+        (status = 503, description = "The event store cannot be read now")
+    )
+)]
+pub async fn outcome_endpoint(
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(state): Extension<OutcomeState>,
+    RawQuery(query): RawQuery,
+    path: Result<Path<(String, String, String, String)>, PathRejection>,
+) -> Response {
+    outcome_flow(&identity, &state, query, path).await
+}
+
+
+pub fn command_outcomes_router(state: OutcomeState) -> Router<SharedState> {
+    Router::new().route(OUTCOME_PATH, get(outcome_endpoint)).layer(Extension(state))
+}
+
+
+/// The events module's settings engine and permits, with the production read.
+pub fn command_outcomes_mounted(runtime: &EventsRuntime, permits: &Arc<Semaphore>) -> Router<SharedState> {
+    let engine = Arc::clone(&runtime.settings);
+    let settings: SettingsFn = Arc::new(move || FetchSettings::clone(&current_config(&engine)));
+    command_outcomes_router(OutcomeState {
+        settings,
+        permits: Arc::clone(permits),
+        read: fetch_command_outcome,
+    })
+}
+
+
+/// `events.read`, sensitive: every call, allowed or denied, is one `api.request` record that names the route pattern only.
+pub fn command_outcomes_access() -> AccessTable {
+    [(
+        route_key("GET", OUTCOME_PATH),
+        Rule {
+            requirement: Requirement::Permission(PERMISSION_EVENTS_READ.to_owned()),
+            sensitive: true,
+        },
+    )]
+    .into_iter()
+    .collect()
+}
+
+
+pub fn command_outcomes_document() -> OpenApiDocument {
+    OutcomesDoc::openapi()
+}

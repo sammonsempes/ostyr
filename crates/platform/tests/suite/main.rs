@@ -1,6 +1,8 @@
 #[cfg(unix)]
 mod binary;
 #[cfg(unix)]
+mod command_outcomes;
+#[cfg(unix)]
 mod commands;
 #[cfg(unix)]
 mod commands_site;

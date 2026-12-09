@@ -32,7 +32,7 @@ use tempfile::{tempdir, TempDir};
 use tokio::sync::Semaphore;
 
 
-const FIXED_NOW: i64 = 1_800_000_000_000;
+pub const FIXED_NOW: i64 = 1_800_000_000_000;
 
 
 const ROW_TIME: i64 = 1_799_999_999_000;
@@ -65,16 +65,16 @@ const ACCEPT_POLL: Duration = Duration::from_millis(20);
 const MAX_ACCEPT_POLLS: usize = 1_000;
 
 
-const GATE_WAIT: Duration = Duration::from_secs(20);
+pub const GATE_WAIT: Duration = Duration::from_secs(20);
 
 
-const PASSWORD: &str = "EVENTSPW-platform-marker";
+pub const PASSWORD: &str = "EVENTSPW-platform-marker";
 
 
 const OWNER_ONLY: u32 = 0o600;
 
 
-const CLEAN_NAMES: [&str; 19] = [
+pub const CLEAN_NAMES: [&str; 19] = [
     "readonly",
     "max_result_rows",
     "timeout_overflow_mode",
@@ -97,7 +97,7 @@ const CLEAN_NAMES: [&str; 19] = [
 ];
 
 
-fn accept_guarded(listener: &TcpListener) -> io::Result<TcpStream> {
+pub fn accept_guarded(listener: &TcpListener) -> io::Result<TcpStream> {
     listener.set_nonblocking(true)?;
     let accepted = (0..MAX_ACCEPT_POLLS).find_map(|_| match listener.accept() {
         Ok((stream, _)) => Some(Ok(stream)),
@@ -113,7 +113,7 @@ fn accept_guarded(listener: &TcpListener) -> io::Result<TcpStream> {
 }
 
 
-fn read_request(stream: &mut TcpStream) -> io::Result<String> {
+pub fn read_request(stream: &mut TcpStream) -> io::Result<String> {
     let mut received = Vec::new();
     let mut chunk = [ZERO_BYTE; CHUNK];
     let mut expected = usize::MAX;
@@ -139,7 +139,7 @@ fn read_request(stream: &mut TcpStream) -> io::Result<String> {
 }
 
 
-fn respond(stream: &mut TcpStream, body: &[u8]) -> io::Result<()> {
+pub fn respond(stream: &mut TcpStream, body: &[u8]) -> io::Result<()> {
     let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
@@ -200,7 +200,7 @@ fn settings_text(dir: &Path, port: u16) -> String {
 }
 
 
-fn write_settings(dir: &Path, port: u16) -> Result<PathBuf, TestError> {
+pub fn write_settings(dir: &Path, port: u16) -> Result<PathBuf, TestError> {
     private_file(&dir.join("events.pass"), PASSWORD)?;
     let file = dir.join("events-fetch.yaml");
     fs::write(&file, settings_text(dir, port))?;
@@ -208,16 +208,16 @@ fn write_settings(dir: &Path, port: u16) -> Result<PathBuf, TestError> {
 }
 
 
-struct Site {
-    dir: TempDir,
-    router: Router,
-    runtime: EventsRuntime,
-    file: PathBuf,
-    permits: Arc<Semaphore>,
+pub struct Site {
+    pub dir: TempDir,
+    pub router: Router,
+    pub runtime: EventsRuntime,
+    pub file: PathBuf,
+    pub permits: Arc<Semaphore>,
 }
 
 
-fn site(modules: &str, port: u16) -> Result<Site, TestError> {
+pub fn site(modules: &str, port: u16) -> Result<Site, TestError> {
     let dir = tempdir()?;
     let config = config_in(&dir)?;
     seed_accounts(&config)?;
@@ -269,14 +269,14 @@ fn site(modules: &str, port: u16) -> Result<Site, TestError> {
 }
 
 
-fn bound_port() -> Result<(TcpListener, u16), TestError> {
+pub fn bound_port() -> Result<(TcpListener, u16), TestError> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let port = listener.local_addr()?.port();
     Ok((listener, port))
 }
 
 
-async fn status_of(router: &Router, method: &str, path: &str, token: Option<&str>) -> Result<StatusCode, TestError> {
+pub async fn status_of(router: &Router, method: &str, path: &str, token: Option<&str>) -> Result<StatusCode, TestError> {
     Ok(call(router, method, path, token, Body::empty()).await?.status())
 }
 
