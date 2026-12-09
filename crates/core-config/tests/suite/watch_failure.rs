@@ -6,9 +6,6 @@ use std::error::Error as StdError;
 use std::io;
 
 
-const WOULD_BLOCK_OS_CODE: i32 = 11;
-
-
 const MARKER: &str = "planted-third-party-marker";
 
 
@@ -22,7 +19,7 @@ fn every_text(error: &WatchError) -> String {
 
 #[test]
 fn an_io_refusal_keeps_only_its_kind() -> TestResult {
-    let failure = watch_failure(Error::io(io::Error::from_raw_os_error(WOULD_BLOCK_OS_CODE)));
+    let failure = watch_failure(Error::io(io::Error::from(io::ErrorKind::WouldBlock)));
     assert!(matches!(
         failure,
         WatchError::Unavailable {
