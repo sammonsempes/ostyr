@@ -334,7 +334,33 @@ MUTANTS = {
     "waf_root_user": lambda text: replace_in_whole_service(text, "\n  waf:\n", "    user: 61183:61183\n", "    user: 0:0\n"),
     "wafapply_routes_rw": lambda text: replace_once(text, "      - ./secrets/waf:/etc/ostyr-waf/routes:ro\n", "      - ./secrets/waf:/etc/ostyr-waf/routes\n"),
     "waf_cap_added": lambda text: replace_in_whole_service(text, "\n  waf:\n", "    cap_drop: [ALL]\n", "    cap_drop: [ALL]\n    cap_add: [NET_ADMIN]\n"),
-    "waf_writable_rootfs": lambda text: replace_in_whole_service(text, "\n  waf:\n", "    read_only: true\n", "    read_only: false\n"),
+    "waf_writable_rootfs": lambda text: replace_in_whole_service(text, "\n  waf:\n", "\n    read_only: true\n", "\n    read_only: false\n"),
+    "crowdsec_on_default": lambda text: replace_in_whole_service(text, "\n  crowdsec:\n", "      waf_cs:\n", "      default: {}\n      waf_cs:\n"),
+    "crowdsec_extra_network": lambda text: replace_in_whole_service(text, "\n  crowdsec:\n", "      waf_cs:\n", "      zitadel_net: {}\n      waf_cs:\n"),
+    "waf_cs_not_internal": lambda text: replace_once(text, "  waf_cs:\n    internal: true\n", "  waf_cs:\n"),
+    "crowdsec_published_port": lambda text: replace_in_whole_service(text, "\n  crowdsec:\n", "    tmpfs:\n", '    ports:\n      - "0.0.0.0:8081:8081"\n    tmpfs:\n'),
+    "key_in_environment": lambda text: replace_in_whole_service(text, "\n  waf:\n", "      XDG_CONFIG_HOME: /run/ostyr-waf-xdg/config\n", "      XDG_CONFIG_HOME: api_key\n"),
+    "key_mounted_in_wafapply": lambda text: replace_once(
+        text, "      - ./config/waf-key-stand-in:/etc/ostyr-waf/crowdsec/bouncer.key:ro\n", "      - crowdsecstate:/etc/ostyr-waf/crowdsec:ro\n"
+    ),
+    "bouncer_mount_writable": lambda text: replace_once(text, "        read_only: true\n        volume:\n          subpath: bouncer\n", "        volume:\n          subpath: bouncer\n"),
+    "crowdsecinit_has_network": lambda text: replace_once(text, "    network_mode: none\n", ""),
+    "crowdsecinit_restart": lambda text: replace_once(text, "    network_mode: none\n", "    network_mode: none\n    restart: unless-stopped\n"),
+    "crowdsec_writable_rootfs": lambda text: replace_in_whole_service(text, "\n  crowdsec:\n", "    read_only: true\n", "    read_only: false\n"),
+    "crowdsec_cap_added": lambda text: replace_in_whole_service(text, "\n  crowdsec:\n", "    cap_drop: [ALL]\n", "    cap_drop: [ALL]\n    cap_add: [NET_ADMIN]\n"),
+    "crowdsec_root_user": lambda text: replace_in_whole_service(text, "\n  crowdsec:\n", "    user: 61182:61182\n", "    user: 0:0\n"),
+    "wafapply_depends_on_crowdsec_healthy": lambda text: replace_in_whole_service(
+        text, "\n  wafapply:\n", "    depends_on:\n      - waf\n", "    depends_on:\n      waf:\n        condition: service_started\n      crowdsec:\n        condition: service_healthy\n"
+    ),
+    "waf_health_needs_crowdsec": lambda text: replace_in_whole_service(
+        text, "\n  waf:\n", "        condition: service_completed_successfully\n", "        condition: service_completed_successfully\n      crowdsec:\n        condition: service_healthy\n"
+    ),
+    "waf_init_wait_dropped": lambda text: replace_in_whole_service(
+        text, "\n  waf:\n", "    depends_on:\n      crowdsecinit:\n        condition: service_completed_successfully\n", ""
+    ),
+    "crowdsec_mode_mount_dropped": lambda text: replace_once(text, "      - ./config/crowdsec-mode.yaml:/etc/crowdsec/appsec-configs/ostyr-mode.yaml:ro\n", ""),
+    "crowdsec_mode_mount_rw": lambda text: replace_once(text, "/etc/crowdsec/appsec-configs/ostyr-mode.yaml:ro\n", "/etc/crowdsec/appsec-configs/ostyr-mode.yaml\n"),
+    "crowdsec_health_tuned": lambda text: replace_in_whole_service(text, "\n  crowdsec:\n", "      retries: 30\n", "      retries: 1\n"),
     "waf_uid_on_other_service": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 61183:61183\n"),
     "waf_uid_below_waf_floor": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 60705:60705\n"),
     "new_block_unlisted_name_top": lambda text: replace_once(text, "    user: 65520:65520\n", "    user: 61181:61181\n"),

@@ -56,6 +56,17 @@
       },
       "name": "ostyr_waf_api"
     },
+    "waf_cs": {
+      "internal": true,
+      "ipam": {
+        "config": [
+          {
+            "subnet": "172.29.75.0/24"
+          }
+        ]
+      },
+      "name": "ostyr_waf_cs"
+    },
     "waf_ctl": {
       "internal": true,
       "ipam": {
@@ -558,6 +569,115 @@
           "source": "config/clickhouse-config.xml",
           "target": "/etc/clickhouse-server/ostyr-config.xml",
           "type": "bind"
+        }
+      ]
+    },
+    "crowdsec": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": null,
+      "depends_on": {
+        "crowdsecinit": {
+          "condition": "service_completed_successfully",
+          "required": true
+        }
+      },
+      "entrypoint": null,
+      "healthcheck": {
+        "interval": "10s",
+        "retries": 30,
+        "start_period": "1m0s",
+        "test": [
+          "CMD",
+          "/bin/bash",
+          "/etc/ostyr-crowdsec/health.sh"
+        ],
+        "timeout": "10s"
+      },
+      "image": "ostyr-crowdsec:local",
+      "networks": {
+        "waf_cs": {
+          "ipv4_address": "172.29.75.11"
+        }
+      },
+      "pull_policy": "never",
+      "read_only": true,
+      "restart": "unless-stopped",
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "sysctls": {
+        "net.ipv4.ip_forward": "0"
+      },
+      "tmpfs": [
+        "/tmp"
+      ],
+      "user": "61182:61182",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config/crowdsec-health.sh",
+          "target": "/etc/ostyr-crowdsec/health.sh",
+          "type": "bind"
+        },
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config/crowdsec-mode.yaml",
+          "target": "/etc/crowdsec/appsec-configs/ostyr-mode.yaml",
+          "type": "bind"
+        },
+        {
+          "source": "crowdsecstate",
+          "target": "/var/lib/ostyr-crowdsec-state/db",
+          "type": "volume",
+          "volume": {
+            "subpath": "db"
+          }
+        }
+      ]
+    },
+    "crowdsecinit": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/bin/sh",
+        "/etc/ostyr-crowdsec/init.sh"
+      ],
+      "entrypoint": null,
+      "image": "ostyr-crowdsec:local",
+      "network_mode": "none",
+      "pull_policy": "never",
+      "read_only": true,
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "tmpfs": [
+        "/tmp"
+      ],
+      "user": "61182:61182",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config/crowdsec-init.sh",
+          "target": "/etc/ostyr-crowdsec/init.sh",
+          "type": "bind"
+        },
+        {
+          "source": "crowdsecstate",
+          "target": "/var/lib/ostyr-crowdsec-state",
+          "type": "volume",
+          "volume": {}
         }
       ]
     },
@@ -1586,6 +1706,12 @@
         "--config",
         "/etc/ostyr-waf/bootstrap.json"
       ],
+      "depends_on": {
+        "crowdsecinit": {
+          "condition": "service_completed_successfully",
+          "required": true
+        }
+      },
       "entrypoint": null,
       "environment": {
         "XDG_CONFIG_HOME": "/run/ostyr-waf-xdg/config",
@@ -1595,6 +1721,9 @@
       "networks": {
         "waf_api": {
           "ipv4_address": "172.29.71.10"
+        },
+        "waf_cs": {
+          "ipv4_address": "172.29.75.10"
         },
         "waf_edge": {},
         "waf_passkey": {
@@ -1646,6 +1775,15 @@
           "target": "/var/lib/ostyr-waf-admin",
           "type": "volume",
           "volume": {}
+        },
+        {
+          "read_only": true,
+          "source": "crowdsecstate",
+          "target": "/etc/ostyr-waf/crowdsec",
+          "type": "volume",
+          "volume": {
+            "subpath": "bouncer"
+          }
         }
       ]
     },
@@ -1687,6 +1825,15 @@
           "read_only": true,
           "source": "secrets/waf",
           "target": "/etc/ostyr-waf/routes",
+          "type": "bind"
+        },
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config/waf-key-stand-in",
+          "target": "/etc/ostyr-waf/crowdsec/bouncer.key",
           "type": "bind"
         },
         {
@@ -2169,6 +2316,9 @@
     },
     "chdata": {
       "name": "ostyr_chdata"
+    },
+    "crowdsecstate": {
+      "name": "ostyr_crowdsecstate"
     },
     "detectionstate": {
       "name": "ostyr_detectionstate"

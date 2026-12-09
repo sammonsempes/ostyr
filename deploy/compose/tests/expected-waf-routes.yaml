@@ -2,6 +2,8 @@ tls:
   issuer: file
   certificate_file: /etc/ostyr-waf/routes/front.crt
   key_file: /etc/ostyr-waf/routes/front.key
+crowdsec:
+  enabled: true
 routes:
   - hosts: [lab.example]
     listen_port: 8443

@@ -3,5 +3,6 @@ listen_addr: 172.29.75.11:7422
 appsec_configs:
   - crowdsecurity/appsec-default
   - crowdsecurity/crs-inband
+  - ostyr/mode
 labels:
   type: appsec
