@@ -193,7 +193,7 @@ pub fn refresh_watch(engine: &Arc<ReloadEngine<Declarations>>, settings_file: &P
     if files != watching.files {
         match watch_files(Arc::clone(engine), &files, DEBOUNCE) {
             Ok(guard) => {
-                watching.guard.take().into_iter().for_each(WatchGuard::stop);
+                watching.guard.take().into_iter().for_each(drop);
                 watching.guard = Some(guard);
                 watching.files = files;
             }
@@ -205,7 +205,7 @@ pub fn refresh_watch(engine: &Arc<ReloadEngine<Declarations>>, settings_file: &P
 
 /// Stops the watch and joins its thread, so no event handler runs after the call.
 pub fn stop_watch(watching: Watching) {
-    watching.guard.into_iter().for_each(WatchGuard::stop);
+    watching.guard.into_iter().for_each(drop);
 }
 
 

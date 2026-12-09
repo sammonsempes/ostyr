@@ -408,7 +408,7 @@ pub async fn start(settings_file: &Path, rounds: u64, interrupt: InterruptFn, wa
     )?);
     let settings_watch = watch_files(Arc::clone(&engine), &[settings_file.to_path_buf(), pg_file], DEBOUNCE)?;
     let _settings_signals = keep_signals(reload_signals, &engine);
-    let stop_watch: StopWatchFn = Box::new(move || settings_watch.stop());
+    let stop_watch: StopWatchFn = Box::new(move || drop(settings_watch));
     serve_then_quiesce(stop_watch, rounds, &engine, &pg, wait, interrupt, &mut interrupted).await
 }
 

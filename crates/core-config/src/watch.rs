@@ -1,12 +1,14 @@
 use crate::error::WatchError;
 use crate::reload::{reload, ReloadEngine};
-use crate::types::{NameEqFn, PathCheckFn};
-use notify::{RecommendedWatcher, RecursiveMode};
+use crate::types::{NameEqFn, PathCheckFn, WatchGuard};
+use notify::RecommendedWatcher;
+use notify::RecursiveMode;
 use notify_debouncer_full::{new_debouncer, DebounceEventResult, DebouncedEvent, Debouncer, RecommendedCache};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, ThreadId};
 use std::time::Duration;
 use tracing::{debug, error};
 
@@ -172,12 +174,12 @@ pub fn parent_of(file: &Path) -> PathBuf {
 }
 
 
-/// Watches the directories of `files` (atomic replace is seen), reloads only on events about these names; drop the result to stop.
+/// Watches the directories of `files` (atomic replace is seen), reloads only on events about these names; drop the guard to stop it and join its thread.
 pub fn watch_files<Config: Send + Sync + 'static>(
     engine: Arc<ReloadEngine<Config>>,
     files: &[PathBuf],
     debounce: Duration,
-) -> Result<Debouncer<RecommendedWatcher, RecommendedCache>, WatchError> {
+) -> Result<WatchGuard, WatchError> {
     watch_files_counted(engine, files, debounce, Arc::new(AtomicUsize::new(0)))
 }
 
@@ -188,7 +190,7 @@ pub fn watch_files_counted<Config: Send + Sync + 'static>(
     files: &[PathBuf],
     debounce: Duration,
     ignored: Arc<AtomicUsize>,
-) -> Result<Debouncer<RecommendedWatcher, RecommendedCache>, WatchError> {
+) -> Result<WatchGuard, WatchError> {
     watch_checked(engine, files, debounce, ignored, PATH_CHECK)
 }
 
@@ -200,14 +202,23 @@ pub fn watch_checked<Config: Send + Sync + 'static>(
     debounce: Duration,
     ignored: Arc<AtomicUsize>,
     check: PathCheckFn,
-) -> Result<Debouncer<RecommendedWatcher, RecommendedCache>, WatchError> {
+) -> Result<WatchGuard, WatchError> {
     files.iter().try_for_each(|file| check(file))?;
     let names: Vec<OsString> = files.iter().filter_map(|file| file.file_name().map(OsString::from)).collect();
-    let mut debouncer = new_debouncer(debounce, None, move |result| handle_events(&engine, &names, &ignored, result))?;
+    let event_thread = Arc::new(OnceLock::new());
+    let recorder = Arc::clone(&event_thread);
+    let handler = move |result| {
+        record_event_thread(&recorder);
+        handle_events(&engine, &names, &ignored, result);
+    };
+    let mut debouncer = new_debouncer(debounce, None, handler)?;
     files
         .iter()
         .try_for_each(|file| debouncer.watch(parent_of(file), RecursiveMode::NonRecursive))?;
-    Ok(debouncer)
+    Ok(WatchGuard {
+        debouncer: Some(debouncer),
+        event_thread,
+    })
 }
 
 
@@ -217,7 +228,7 @@ pub fn watch_directory<Config: Send + Sync + 'static>(
     dir: &Path,
     debounce: Duration,
     ignored: Arc<AtomicUsize>,
-) -> Result<Debouncer<RecommendedWatcher, RecommendedCache>, WatchError> {
+) -> Result<WatchGuard, WatchError> {
     watch_directory_checked(engine, dir, debounce, ignored, PATH_CHECK)
 }
 
@@ -229,15 +240,41 @@ pub fn watch_directory_checked<Config: Send + Sync + 'static>(
     debounce: Duration,
     ignored: Arc<AtomicUsize>,
     check: PathCheckFn,
-) -> Result<Debouncer<RecommendedWatcher, RecommendedCache>, WatchError> {
+) -> Result<WatchGuard, WatchError> {
     check(dir)?;
-    let mut debouncer = new_debouncer(debounce, None, move |result| handle_directory_events(&engine, &ignored, result))?;
+    let event_thread = Arc::new(OnceLock::new());
+    let recorder = Arc::clone(&event_thread);
+    let handler = move |result| {
+        record_event_thread(&recorder);
+        handle_directory_events(&engine, &ignored, result);
+    };
+    let mut debouncer = new_debouncer(debounce, None, handler)?;
     debouncer.watch(dir, RecursiveMode::NonRecursive)?;
-    Ok(debouncer)
+    Ok(WatchGuard {
+        debouncer: Some(debouncer),
+        event_thread,
+    })
 }
 
 
-/// Stops the watcher and waits for its event thread, so no reload starts after it returns (dropping it only sets a flag).
-pub fn stop_watcher(debouncer: Debouncer<RecommendedWatcher, RecommendedCache>) {
-    debouncer.stop();
+/// Stops the watcher and waits for its event thread, so no reload starts after it returns; dropping the guard does the same.
+pub fn stop_watcher(guard: WatchGuard) {
+    drop(guard);
+}
+
+
+/// Remembers the thread that runs the event handler, on its first run.
+pub fn record_event_thread(slot: &OnceLock<ThreadId>) {
+    slot.get_or_init(|| thread::current().id());
+}
+
+
+/// Stops the debouncer and joins its event thread; on that thread itself (a reload replacing its own watch) it only sets the stop flag.
+pub fn stop_debouncer(debouncer: Debouncer<RecommendedWatcher, RecommendedCache>, on_event_thread: bool) {
+    if on_event_thread {
+        debug!("a watch dropped on its own event thread is stopped without a join");
+        drop(debouncer);
+    } else {
+        debouncer.stop();
+    }
 }

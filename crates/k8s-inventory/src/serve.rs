@@ -272,7 +272,7 @@ pub async fn serving_through(
     audit_start(&engine)?;
     let watch = watch_files(Arc::clone(&engine), &[service_file, fetch_file], DEBOUNCE)?;
     let reloaders = Reloaders {
-        stoppers: vec![reload_on_signals(reload_signals, Arc::clone(&engine)), Box::new(move || watch.stop())],
+        stoppers: vec![reload_on_signals(reload_signals, Arc::clone(&engine)), Box::new(move || drop(watch))],
     };
     match prepare_store(&engine).await {
         Ok(pg) => {

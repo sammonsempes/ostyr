@@ -331,7 +331,7 @@ pub async fn serving_with(
     };
     let ended = serve_rounds(&engine, &pg, &scope, max_rounds, &environment, &mut stop).await;
     (hooks.before_drain)();
-    watch.stop();
+    drop(watch);
     drop(signals);
     let _gate = drain(&engine);
     Ok(ended)

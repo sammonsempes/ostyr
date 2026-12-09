@@ -96,8 +96,7 @@ pub fn stop_off_runtime(spawn: JobSpawnFn, thread: &'static str, stop: StopBody)
     let handover = match spawn(thread, job) {
         Ok(_detached) => hand_over(thread, stop_sender, stop, result_receiver),
         Err(error) => {
-            let refused = thread_refused(thread, error);
-            tracing::warn!(thread, kind = ?refused.kind, "the stop thread was refused");
+            thread_refused(thread, error);
             Handover::Inline(run_inline(thread, stop))
         }
     };

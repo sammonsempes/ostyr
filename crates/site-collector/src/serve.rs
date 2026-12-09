@@ -357,7 +357,7 @@ pub fn run_service(args: &[String], events: &EventFn, hooks: &Hooks) -> Result<L
         wait_for_stop(&engine, &until_dead);
         shutdown.store(true, Ordering::Relaxed);
         (hooks.draining)();
-        watch.stop();
+        drop(watch);
         let _gate = engine.gate.lock().unwrap_or_else(PoisonError::into_inner);
         (hooks.drained)(&engine.gate);
         worker.join().map_err(|_| ServeError::WorkerPanicked)

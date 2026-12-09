@@ -1,8 +1,11 @@
 use crate::error::ConfigError;
 use crate::plan::Change;
 use crate::secret::SecretRef;
+use crate::watch::stop_debouncer;
 use core_audit::error::AuditError;
 use core_audit::model::{NewEntry, Record};
+use notify::RecommendedWatcher;
+use notify_debouncer_full::{Debouncer, RecommendedCache};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsStr;
@@ -10,7 +13,8 @@ use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::pin::Pin;
-use std::thread::JoinHandle;
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle, ThreadId};
 use tokio::sync::oneshot::Receiver;
 
 
@@ -100,4 +104,22 @@ pub type StopBody = Box<dyn FnOnce() -> bool + Send>;
 pub enum Handover {
     Inline(bool),
     Pending(Receiver<bool>),
+}
+
+
+/// A running file watch; dropping it stops the watcher and joins its event thread, unless it is dropped on that thread (then it only sets the stop flag).
+pub struct WatchGuard {
+    pub debouncer: Option<Debouncer<RecommendedWatcher, RecommendedCache>>,
+    pub event_thread: Arc<OnceLock<ThreadId>>,
+}
+
+
+impl Drop for WatchGuard {
+    fn drop(&mut self) {
+        let on_event_thread = self.event_thread.get() == Some(&thread::current().id());
+        self.debouncer
+            .take()
+            .into_iter()
+            .for_each(|debouncer| stop_debouncer(debouncer, on_event_thread));
+    }
 }

@@ -120,7 +120,7 @@ pub struct Watch(pub Option<FileWatcher>);
 
 impl Drop for Watch {
     fn drop(&mut self) {
-        self.0.take().into_iter().for_each(FileWatcher::stop);
+        self.0.take().into_iter().for_each(drop);
     }
 }
 

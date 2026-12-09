@@ -1,8 +1,6 @@
 use crate::error::{FetchError, RoundError};
 use crate::model::{Context, RoundReport};
 use crate::vsphere_fetch::VsphereSettings;
-use notify::RecommendedWatcher;
-use notify_debouncer_full::{Debouncer, RecommendedCache};
 use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
@@ -30,4 +28,4 @@ pub type WaitFn = fn(Duration) -> WaitFuture;
 pub type CheckFn = fn(&Agent, &VsphereSettings, &[u8], Instant) -> Result<(), FetchError>;
 
 
-pub type FileWatcher = Debouncer<RecommendedWatcher, RecommendedCache>;
+pub type FileWatcher = core_config::types::WatchGuard;
