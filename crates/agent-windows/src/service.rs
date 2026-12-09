@@ -44,6 +44,10 @@ pub const KILL_AND_REAP_SECONDS: u64 = 20;
 pub const STOP_APPENDS: u32 = 3;
 
 
+/// The outcome line the admin order in flight appends once settled, with the whole lock budget and one write.
+pub const OUTCOME_APPENDS: u32 = 1;
+
+
 /// One spool write with its fsync, or one cursor save.
 pub const FILE_WRITE_SECONDS: u64 = 5;
 
@@ -61,7 +65,7 @@ pub const RANGE_READ_SECONDS: u64 = 10;
 
 
 /// How long a stop may stay pending, the figure `run_service` and the runtime shutdown use; `computed_stop_budget` recomputes it.
-pub const MAX_STOP_PENDING_MILLIS: u64 = 345_000;
+pub const MAX_STOP_PENDING_MILLIS: u64 = 440_000;
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,7 +143,7 @@ pub fn stop_budget() -> Duration {
 pub fn computed_stop_budget() -> Duration {
     let lock_budget = SPOOL_LOCK_PAUSE * (SPOOL_REOPEN_ROUNDS * LOCK_ATTEMPTS);
     Duration::from_secs(KILL_AND_REAP_SECONDS)
-        + (lock_budget + Duration::from_secs(FILE_WRITE_SECONDS)) * STOP_APPENDS
+        + (lock_budget + Duration::from_secs(FILE_WRITE_SECONDS)) * (STOP_APPENDS + OUTCOME_APPENDS)
         + Duration::from_secs(ADMIN_ORDER_SECONDS)
         + Duration::from_secs(ISOLATE_WFP_SECONDS)
         + Duration::from_secs(RANGE_READ_SECONDS)

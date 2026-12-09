@@ -100,10 +100,11 @@ fn installer_site() -> Result<Site, Box<dyn std::error::Error>> {
 #[test]
 fn the_production_admin_env_judges_the_settings_read() -> TestResult {
     let site = installer_site()?;
-    let started = start_site(&site.state, &site.spool, platform_entries_judge)?;
+    let started = std::sync::Arc::new(start_site(&site.state, &site.spool, platform_entries_judge)?);
     let env = admin_env(
         &started,
         &site.state,
+        &site.spool,
         platform_entries_judge,
         std::sync::Arc::new(tokio::sync::Notify::new()),
     );

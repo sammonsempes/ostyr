@@ -6,6 +6,7 @@ use crate::isolation_common as isolation;
 use crate::types;
 use agent::install_agent_file;
 use agent_channel::spool_dirs::accept_any_entries;
+use agent_command::model::KeyClass;
 use agent_windows::dispatch::{run_admin_worker, run_settled, AdminEnv, AdminKind, AdminOrder, COMMAND_DECLARED_KEYS, MAX_ORDER_POLLS};
 use agent_windows::isolation::{
     apply, channel_listed, counts_text, engine_missing_isolate, engine_missing_listing, engine_missing_range, filters_word, head_text, isolate_order,
@@ -552,6 +553,7 @@ fn logged(isolate: agent_windows::types::IsolateWithFn, listing: agent_windows::
             isolation,
             restart: Arc::new(tokio::sync::Notify::new()),
             last_isolate: tokio::sync::Mutex::new(None),
+            outcomes: isolation::sink_at(&root.path().join("spool")),
         },
         log_path,
         _root: root,
@@ -563,7 +565,9 @@ async fn audited(made: &Logged) -> Result<String, Box<dyn std::error::Error>> {
     let (queue, orders) = agent_windows::dispatch::admin_queue();
     queue.try_send(AdminOrder {
         kind: AdminKind::Isolate,
+        key_class: KeyClass::Routine,
         sequence: SEQUENCE,
+        issued_at: 1,
     })?;
     drop(queue);
     run_admin_worker(orders, &made.env, &AtomicBool::new(false), MAX_ORDER_POLLS).await;
@@ -594,7 +598,9 @@ async fn run_settled_gives_no_filters_word_to_the_other_orders() -> TestResult {
         &made.env,
         AdminOrder {
             kind: AdminKind::Ping,
+            key_class: KeyClass::Routine,
             sequence: 1,
+            issued_at: 1,
         },
     )
     .await;
@@ -603,7 +609,9 @@ async fn run_settled_gives_no_filters_word_to_the_other_orders() -> TestResult {
         &made.env,
         AdminOrder {
             kind: AdminKind::CollectStatus,
+            key_class: KeyClass::Routine,
             sequence: SECOND,
+            issued_at: 1,
         },
     )
     .await;
@@ -653,19 +661,21 @@ fn site(root: &Path) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
 fn the_production_admin_env_uses_the_session_endpoints_and_an_unreadable_one_lists_nothing() -> TestResult {
     let root = tempdir()?;
     let (state, spool) = site(root.path())?;
-    let started = start_site(&state, &spool, accept_any_entries)?;
-    let env = admin_env(&started, &state, accept_any_entries, Arc::new(tokio::sync::Notify::new()));
+    let started = Arc::new(start_site(&state, &spool, accept_any_entries)?);
+    let env = admin_env(&started, &state, &spool, accept_any_entries, Arc::new(tokio::sync::Notify::new()));
     assert_eq!(env.isolation.read_timeout, std::time::Duration::from_secs(ISOLATION_READ_SECONDS));
     assert_eq!(claim_pair(&env.isolation.workers), EXPECTED_CAP);
     assert_eq!(claim_pair(&env.isolation.reads), EXPECTED_CAP);
     assert_eq!((MAX_RANGE_WORKERS, MAX_STATUS_READS), (EXPECTED_CAP, EXPECTED_CAP));
     assert_eq!(env.isolation.channel, vec![address("127.0.0.1:8443")?]);
     assert_eq!(env.isolation.agent.tenant, "lab");
-    let broken = Started {
+    drop(env);
+    let owned = Arc::try_unwrap(started).map_err(|_| "the started site is still shared")?;
+    let broken = Arc::new(Started {
         agent: agent_with(&state, "not-an-endpoint")?,
-        ..started
-    };
-    let none = admin_env(&broken, &state, accept_any_entries, Arc::new(tokio::sync::Notify::new()));
+        ..owned
+    });
+    let none = admin_env(&broken, &state, &spool, accept_any_entries, Arc::new(tokio::sync::Notify::new()));
     assert!(none.isolation.channel.is_empty());
     Ok(())
 }
@@ -673,7 +683,12 @@ fn the_production_admin_env_uses_the_session_endpoints_and_an_unreadable_one_lis
 
 async fn redial_asked(made: &Logged, kind: AdminKind) -> bool {
     let (queue, orders) = agent_windows::dispatch::admin_queue();
-    let sent = queue.try_send(AdminOrder { kind, sequence: SEQUENCE });
+    let sent = queue.try_send(AdminOrder {
+        kind,
+        key_class: KeyClass::Routine,
+        sequence: SEQUENCE,
+        issued_at: 1,
+    });
     drop(queue);
     run_admin_worker(orders, &made.env, &AtomicBool::new(false), MAX_ORDER_POLLS).await;
     sent.is_ok() && tokio::time::timeout(std::time::Duration::ZERO, made.env.restart.notified()).await.is_ok()
@@ -919,7 +934,12 @@ fn a_read_that_does_not_answer_is_cut_abandoned_and_keeps_its_slot_until_it_ends
 
 #[tokio::test]
 async fn the_last_isolate_is_kept_for_every_outcome_and_only_by_an_isolate() -> TestResult {
-    let ask = |kind: AdminKind, sequence: u64| AdminOrder { kind, sequence };
+    let ask = |kind: AdminKind, sequence: u64| AdminOrder {
+        kind,
+        key_class: KeyClass::Routine,
+        sequence,
+        issued_at: 1,
+    };
     let made = logged(applied, listed_isolated)?;
     assert!(made.env.last_isolate.lock().await.is_none());
     let (queue, orders) = agent_windows::dispatch::admin_queue();
@@ -956,7 +976,9 @@ async fn a_refusal_before_any_wfp_call_and_a_missing_range_are_also_the_last_iso
     let (queue, orders) = agent_windows::dispatch::admin_queue();
     queue.try_send(AdminOrder {
         kind: AdminKind::Isolate,
+        key_class: KeyClass::Routine,
         sequence: SEQUENCE,
+        issued_at: 1,
     })?;
     drop(queue);
     run_admin_worker(orders, &made.env, &AtomicBool::new(false), MAX_ORDER_POLLS).await;
@@ -967,7 +989,9 @@ async fn a_refusal_before_any_wfp_call_and_a_missing_range_are_also_the_last_iso
     let (range_queue, range_orders) = agent_windows::dispatch::admin_queue();
     range_queue.try_send(AdminOrder {
         kind: AdminKind::Isolate,
+        key_class: KeyClass::Routine,
         sequence: SECOND,
+        issued_at: 1,
     })?;
     drop(range_queue);
     run_admin_worker(range_orders, &env, &AtomicBool::new(false), MAX_ORDER_POLLS).await;
