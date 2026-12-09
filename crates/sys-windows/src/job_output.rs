@@ -101,8 +101,9 @@ fn watch_read(file: &File, finished: &Receiver<()>, expired: &AtomicBool, deadli
 }
 
 
-/// Reads up to `buffer.len()` bytes, one reader at a time (a second concurrent call is `ReaderBusy`); a read blocked at `deadline` is cancelled with `CancelIoEx` and gives `DeadlinePassed`.
+/// Reads up to `buffer.len()` bytes, one reader at a time (a second concurrent call is `ReaderBusy`); an empty buffer is `EmptyBuffer` (it would read as the end of output); a read blocked at `deadline` is cancelled with `CancelIoEx` and gives `DeadlinePassed`.
 pub fn read_output(output: &ChildOutput, buffer: &mut [u8], deadline: Instant) -> Result<OutputRead, ConsoleError> {
+    (!buffer.is_empty()).then_some(()).ok_or(ConsoleError::EmptyBuffer)?;
     claim_reader(output)?;
     let result = read_claimed(output, buffer, deadline);
     output.readers.fetch_sub(1, Ordering::SeqCst);

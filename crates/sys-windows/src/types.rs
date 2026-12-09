@@ -149,6 +149,8 @@ pub enum ConsoleError {
     TooMany { what: &'static str, max: usize },
     #[error("another read of the child output is already running")]
     ReaderBusy,
+    #[error("a read of the child output needs a buffer of at least one byte")]
+    EmptyBuffer,
     #[error("{what} is longer than {max_units} UTF-16 units")]
     TooLarge { what: &'static str, max_units: usize },
 }

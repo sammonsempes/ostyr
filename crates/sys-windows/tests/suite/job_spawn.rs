@@ -353,6 +353,19 @@ fn a_drain_against_a_flooding_writer_ends_at_its_deadline() -> TestResult {
 
 
 #[test]
+fn an_empty_buffer_is_refused_by_name_and_never_reads_as_the_end() -> TestResult {
+    let JobOutput { child, output } = start(&["/D", "/C", "ping -t 127.0.0.1 >NUL"], &[])?;
+    let refused = read_output(&output, &mut [], Instant::now() + Duration::from_millis(SHORT_DEADLINE_MILLIS))
+        .err()
+        .ok_or("accepted")?;
+    assert!(matches!(refused, ConsoleError::EmptyBuffer));
+    assert_eq!(reader_count(&output), 0);
+    terminate(&child)?;
+    Ok(())
+}
+
+
+#[test]
 fn a_second_concurrent_reader_is_refused_by_name() -> TestResult {
     let JobOutput { child, output } = start(&["/D", "/C", "ping -t 127.0.0.1 >NUL"], &[])?;
     let shared = Arc::new(output);
