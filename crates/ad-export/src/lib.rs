@@ -14,6 +14,7 @@ pub mod error;
 pub mod frames;
 pub mod isolate;
 pub mod outcome;
+pub mod reload;
 pub mod request;
 pub mod round;
 pub mod search;

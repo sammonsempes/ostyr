@@ -3,6 +3,7 @@ use crate::directory::Deadlines;
 use crate::entry::{Slot, Value};
 use crate::error::{CredentialError, WriteError};
 use crate::outcome::SearchOutcome;
+use crate::reload::Served;
 use crate::request::Request;
 use crate::round::Context;
 use crate::settings::TenantEntry;
@@ -12,9 +13,14 @@ use ad_posture::limits::Limits;
 use core_audit::error::AuditError;
 use core_audit::model::{NewEntry, Record};
 use core_config::error::ConfigError;
+use core_config::reload::ReloadEngine;
 use secrecy::SecretString;
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+
+pub const SALT_BYTES: usize = 32;
 
 
 pub type CheckResult = Result<(), ConfigError>;
@@ -70,3 +76,15 @@ pub type ClockFn<'a> = dyn Fn() -> Duration + 'a;
 
 /// Appends one audit record.
 pub type AuditFn<'a> = dyn Fn(NewEntry) -> Result<Record, AuditError> + 'a;
+
+
+/// The settings of the round that starts now: the engine's current configuration.
+pub type LiveFn<'a> = dyn Fn() -> Arc<Served> + 'a;
+
+
+/// The random bytes that salt the audited digests of the bind account.
+pub type Salt = [u8; SALT_BYTES];
+
+
+/// The reload engine the first interrupt tells to stop reloading, once it exists.
+pub type EngineCell = Arc<OnceLock<Arc<ReloadEngine<Served>>>>;

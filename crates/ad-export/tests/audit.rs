@@ -25,7 +25,7 @@ use audit_log::audited;
 use capture::captured;
 use core_audit::model::Outcome;
 use core_config::sops::{placeholder_error, SopsFailure};
-use core_config::sops_run::SopsRun;
+use core_config::sops_run::{check_home, SopsRun};
 use lab::{collected_for, context_of, lab, password_of, snapshot_path, Lab};
 use rustix::process::geteuid;
 use secrecy::SecretString;
@@ -34,7 +34,9 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 use std::time::Duration;
 use time::OffsetDateTime;
 use types::TestResult;
@@ -59,6 +61,9 @@ const MAX_TENANTS: usize = 64;
 
 
 const NO_ROOT: u32 = 1_000;
+
+
+const HANG_GUARD: Duration = Duration::from_secs(120);
 
 
 const BINARY: &str = env!("CARGO_BIN_EXE_ostyr-ad-export");
@@ -408,10 +413,32 @@ fn an_audit_file_that_cannot_be_opened_exits_with_a_named_error() -> TestResult 
                 deadline: Duration::from_secs(1),
             },
         };
-        let result = run_service(&[file.display().to_string()], (&mut io::empty(), &mut io::sink()), environment);
+        let (finished, outcome) = channel();
+        let arguments = [file.display().to_string()];
+        thread::spawn(move || {
+            let result = run_service(&arguments, (&mut io::empty(), &mut io::sink()), environment);
+            if finished.send(result).is_err() {
+                tracing::error!("the test stopped listening");
+            }
+        });
+        let result = outcome
+            .recv_timeout(HANG_GUARD)
+            .map_err(|_| "run_service kept serving: the audit file was not opened")?;
         let error = result.err().ok_or("the service started")?;
         assert!(matches!(error, ServiceError::Audit(_)), "{error}");
         assert!(error.to_string().contains("audit_file_refused"));
         Ok(())
     })
+}
+
+
+#[test]
+fn the_sops_home_label_follows_the_step_text_core_config_really_uses() -> TestResult {
+    let failure = check_home(Path::new("/nonexistent/sops-home"), 0).err().ok_or("a missing home passed")?;
+    assert_eq!(
+        sops_label(&failure),
+        "home_unreadable",
+        "core-config changed the step text of the home check"
+    );
+    Ok(())
 }
