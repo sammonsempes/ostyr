@@ -145,6 +145,9 @@ const POLLS: usize = 100;
 const POLL_PAUSE: Duration = Duration::from_millis(100);
 
 
+const QUIET_POLLS: usize = 8;
+
+
 const MOVE_ATTEMPTS: usize = 5;
 
 
@@ -1515,7 +1518,9 @@ async fn a_moved_watched_file_is_watched_from_the_next_reload_on() -> TestResult
         attempt += 1;
         let (file, entry) = (moved_list.clone(), format!("another-password-entry-{attempt}\n"));
         async move {
-            fs::write(&file, entry)?;
+            if attempt % QUIET_POLLS == 1 {
+                fs::write(&file, entry)?;
+            }
             Ok(reload_records(directory)?.iter().filter(|line| line.contains("applied")).count() > 1)
         }
     })

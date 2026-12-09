@@ -75,8 +75,18 @@ pub enum ReloadRefusal {
 
 #[derive(Debug, Error)]
 pub enum WatchError {
-    #[error("cannot watch: {0}")]
-    Notify(#[from] notify::Error),
+    #[error("cannot watch: the system refused a watcher resource ({kind:?})")]
+    Unavailable { kind: io::ErrorKind },
+    #[error("cannot watch: the watched path does not exist")]
+    PathNotFound,
+    #[error("cannot watch: the watch to remove does not exist")]
+    WatchNotFound,
+    #[error("cannot watch: the system watch limit is reached")]
+    TooManyWatches,
+    #[error("cannot watch: the watcher configuration is invalid")]
+    InvalidConfig,
+    #[error("cannot watch: the watcher failed")]
+    Failed,
     #[error("cannot watch {0}: a drive without a root is relative to the drive's current directory, give a full path")]
     DriveRelative(PathBuf),
     #[error("cannot watch {0}: a root without a drive depends on the current drive, give a full path")]

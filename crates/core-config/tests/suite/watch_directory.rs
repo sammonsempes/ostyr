@@ -68,7 +68,7 @@ fn a_missing_directory_and_a_refused_path_are_errors() -> TestResult {
     let (audit, _recorded) = recording_audit();
     let engine = Arc::new(engine_for(&path, audit, Vec::new())?);
     let missing = watch_directory(Arc::clone(&engine), &dir.path().join("absent"), DEBOUNCE, Arc::new(AtomicUsize::new(0)));
-    assert!(matches!(missing, Err(WatchError::Notify(_))));
+    assert!(matches!(missing, Err(WatchError::PathNotFound)));
     let refused = watch_directory_checked(
         engine,
         std::path::Path::new("C:pack"),
