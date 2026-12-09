@@ -112,6 +112,8 @@ services:
     depends_on:
       crowdsecinit:
         condition: service_completed_successfully
+      waflogkeep:
+        condition: service_healthy
     environment:
       XDG_DATA_HOME: /run/ostyr-waf-xdg/data
       XDG_CONFIG_HOME: /run/ostyr-waf-xdg/config
@@ -135,8 +137,18 @@ services:
         read_only: true
         volume:
           subpath: bouncer
+      - type: volume
+        source: waflog
+        target: /var/log/caddy
+        volume:
+          nocopy: true
     tmpfs:
       - /run/ostyr-waf-xdg:uid=61183,mode=0700
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
     ports:
       - "0.0.0.0:8443:8443"
       - "0.0.0.0:9443:9443"
@@ -162,6 +174,30 @@ services:
       - ./config/waf-key-stand-in:/etc/ostyr-waf/crowdsec/bouncer.key:ro
       - wafadmin:/var/lib/ostyr-waf-admin
       - wafstate:/var/lib/ostyr-waf
+    tmpfs:
+      - /var/log/caddy:uid=61183,mode=0700,size=1m
+  waflogkeep:
+    image: ostyr-crowdsec:local
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    user: 61183:61183
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    network_mode: none
+    command: ["/bin/sh", "/etc/ostyr-waf/log-keep.sh"]
+    volumes:
+      - ./config/waflog-keep.sh:/etc/ostyr-waf/log-keep.sh:ro
+      - type: volume
+        source: waflog
+        target: /var/log/caddy
+        volume:
+          nocopy: true
+    healthcheck:
+      test: ["CMD", "/usr/bin/test", "-f", "/var/log/caddy/access.log"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
   crowdsecinit:
     image: ostyr-crowdsec:local
     pull_policy: never
@@ -187,6 +223,9 @@ services:
     depends_on:
       crowdsecinit:
         condition: service_completed_successfully
+      waflogkeep:
+        condition: service_healthy
+    group_add: ["61183"]
     sysctls:
       - net.ipv4.ip_forward=0
     networks:
@@ -200,6 +239,12 @@ services:
         target: /var/lib/ostyr-crowdsec-state/db
         volume:
           subpath: db
+      - type: volume
+        source: waflog
+        target: /var/log/caddy
+        read_only: true
+        volume:
+          nocopy: true
     tmpfs:
       - /tmp
     healthcheck:
@@ -729,6 +774,12 @@ volumes:
   wafadmin: {}
   wafstate: {}
   crowdsecstate: {}
+  waflog:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=40m,uid=61183,gid=61183,mode=0750
 secrets:
   pg_password:
     file: ./secrets/pg_password

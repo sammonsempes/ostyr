@@ -581,9 +581,16 @@
         "crowdsecinit": {
           "condition": "service_completed_successfully",
           "required": true
+        },
+        "waflogkeep": {
+          "condition": "service_healthy",
+          "required": true
         }
       },
       "entrypoint": null,
+      "group_add": [
+        "61183"
+      ],
       "healthcheck": {
         "interval": "10s",
         "retries": 30,
@@ -639,6 +646,15 @@
           "type": "volume",
           "volume": {
             "subpath": "db"
+          }
+        },
+        {
+          "read_only": true,
+          "source": "waflog",
+          "target": "/var/log/caddy",
+          "type": "volume",
+          "volume": {
+            "nocopy": true
           }
         }
       ]
@@ -1710,6 +1726,10 @@
         "crowdsecinit": {
           "condition": "service_completed_successfully",
           "required": true
+        },
+        "waflogkeep": {
+          "condition": "service_healthy",
+          "required": true
         }
       },
       "entrypoint": null,
@@ -1718,6 +1738,13 @@
         "XDG_DATA_HOME": "/run/ostyr-waf-xdg/data"
       },
       "image": "ostyr-waf:local",
+      "logging": {
+        "driver": "json-file",
+        "options": {
+          "max-file": "3",
+          "max-size": "10m"
+        }
+      },
       "networks": {
         "waf_api": {
           "ipv4_address": "172.29.71.10"
@@ -1784,6 +1811,14 @@
           "volume": {
             "subpath": "bouncer"
           }
+        },
+        {
+          "source": "waflog",
+          "target": "/var/log/caddy",
+          "type": "volume",
+          "volume": {
+            "nocopy": true
+          }
         }
       ]
     },
@@ -1816,6 +1851,9 @@
       "sysctls": {
         "net.ipv4.ip_forward": "0"
       },
+      "tmpfs": [
+        "/var/log/caddy:uid=61183,mode=0700,size=1m"
+      ],
       "user": "61183:61183",
       "volumes": [
         {
@@ -1847,6 +1885,55 @@
           "target": "/var/lib/ostyr-waf",
           "type": "volume",
           "volume": {}
+        }
+      ]
+    },
+    "waflogkeep": {
+      "cap_drop": [
+        "ALL"
+      ],
+      "command": [
+        "/bin/sh",
+        "/etc/ostyr-waf/log-keep.sh"
+      ],
+      "entrypoint": null,
+      "healthcheck": {
+        "interval": "5s",
+        "retries": 6,
+        "test": [
+          "CMD",
+          "/usr/bin/test",
+          "-f",
+          "/var/log/caddy/access.log"
+        ],
+        "timeout": "3s"
+      },
+      "image": "ostyr-crowdsec:local",
+      "network_mode": "none",
+      "pull_policy": "never",
+      "read_only": true,
+      "restart": "unless-stopped",
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "user": "61183:61183",
+      "volumes": [
+        {
+          "bind": {
+            "create_host_path": true
+          },
+          "read_only": true,
+          "source": "config/waflog-keep.sh",
+          "target": "/etc/ostyr-waf/log-keep.sh",
+          "type": "bind"
+        },
+        {
+          "source": "waflog",
+          "target": "/var/log/caddy",
+          "type": "volume",
+          "volume": {
+            "nocopy": true
+          }
         }
       ]
     },
@@ -2361,6 +2448,15 @@
     },
     "wafadmin": {
       "name": "ostyr_wafadmin"
+    },
+    "waflog": {
+      "driver": "local",
+      "driver_opts": {
+        "device": "tmpfs",
+        "o": "size=40m,uid=61183,gid=61183,mode=0750",
+        "type": "tmpfs"
+      },
+      "name": "ostyr_waflog"
     },
     "wafstate": {
       "name": "ostyr_wafstate"

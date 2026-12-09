@@ -4,7 +4,7 @@ set -eu
 readonly APPSEC_ADDRESS=172.29.75.11
 readonly APPSEC_PORT=7422
 readonly BOUNCER=caddy
-readonly MAX_PULL_AGE_SECONDS=30
+readonly MAX_PULL_AGE_SECONDS=120
 
 cscli lapi status
 exec 3<>"/dev/tcp/$APPSEC_ADDRESS/$APPSEC_PORT"

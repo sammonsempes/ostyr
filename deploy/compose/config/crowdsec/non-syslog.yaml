@@ -1,0 +1,9 @@
+filter: "evt.Line.Labels.type == 'caddy'"
+onsuccess: next_stage
+name: ostyr/non-syslog
+description: "Set the program of a Caddy access line from the acquisition label"
+statics:
+  - parsed: message
+    expression: evt.Line.Raw
+  - parsed: program
+    expression: evt.Line.Labels.type
