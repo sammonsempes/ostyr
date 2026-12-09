@@ -58,6 +58,7 @@ pub struct Issued {
     pub action: IssueAction,
     pub command_id: String,
     pub sequence: u64,
+    pub issued_at: u64,
     pub expires_at: u64,
 }
 
@@ -166,6 +167,7 @@ pub async fn locked_issue(issuer: &Issuer<'_>, scope: &TenantScope, request: &Is
         action: request.action,
         command_id: HEXLOWER.encode(&Sha256::digest(&envelope)),
         sequence,
+        issued_at: now,
         expires_at,
     };
     let name = envelope_name(sequence, expires_at);

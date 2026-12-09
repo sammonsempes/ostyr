@@ -142,6 +142,7 @@ pub struct IssueBody {
 pub struct IssuedView {
     pub command_id: String,
     pub sequence: u64,
+    pub issued_at: u64,
     pub expires_at: u64,
 }
 
@@ -546,6 +547,7 @@ pub fn view_of(issued: &Issued) -> IssuedView {
     IssuedView {
         command_id: issued.command_id.clone(),
         sequence: issued.sequence,
+        issued_at: issued.issued_at,
         expires_at: issued.expires_at,
     }
 }

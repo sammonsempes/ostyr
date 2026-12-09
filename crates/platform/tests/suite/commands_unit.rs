@@ -34,6 +34,9 @@ const ROUTES: usize = 2;
 const FAR_NOW: u64 = 1_000;
 
 
+const ISSUED_AT: u64 = 4;
+
+
 const OPEN_MODE: u32 = 0o777;
 
 
@@ -69,6 +72,7 @@ fn issued() -> Issued {
         action: IssueAction::CollectStatus,
         command_id: "ab".to_owned(),
         sequence: THIRD_SEQUENCE,
+        issued_at: ISSUED_AT,
         expires_at: FUTURE_EXPIRY,
     }
 }
@@ -232,9 +236,10 @@ async fn a_cancelled_task_is_a_fixed_500_and_the_recorded_issue_is_taken_once() 
     assert!(parameters.contains(&("action", "collect_status".to_owned())) && parameters.contains(&("sequence", "3".to_owned())));
     let view = view_of(&issued());
     assert_eq!(
-        (view.sequence, view.expires_at, view.command_id.as_str()),
-        (THIRD_SEQUENCE, FUTURE_EXPIRY, "ab")
+        (view.sequence, view.issued_at, view.expires_at, view.command_id.as_str()),
+        (THIRD_SEQUENCE, ISSUED_AT, FUTURE_EXPIRY, "ab")
     );
+    assert!(serde_json::to_string(&view)?.contains(&format!("\"issued_at\":{}", ISSUED_AT)));
     Ok(())
 }
 
