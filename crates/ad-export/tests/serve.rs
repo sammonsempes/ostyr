@@ -1,4 +1,6 @@
 #![cfg(target_os = "linux")]
+#[path = "common/audit.rs"]
+mod audit;
 #[path = "common/lab.rs"]
 mod lab;
 #[path = "common/types.rs"]
@@ -18,6 +20,7 @@ use ad_export::settings::TenantEntry;
 use ad_export::target::Target;
 use ad_export::write::write_snapshot;
 use ad_posture::limits::Limits;
+use audit::audited;
 use core_config::sops_run::SopsRun;
 use lab::{collected_for, context_of, lab, password_of, snapshot_path};
 use rustix::process::geteuid;
@@ -154,15 +157,18 @@ fn drive(wait_until: usize, rounds: u64, step: u64, stopping: &dyn Fn() -> bool)
     };
     let clock = || Duration::from_secs(seen.clock.fetch_add(step, Ordering::SeqCst));
     let context = context_of(&lab);
-    let round = Round {
-        settings: &lab.settings,
-        settings_file: Path::new(&lab.file),
-        euid: geteuid().as_raw(),
-        steps: &steps,
-        context: &context,
-        stop: stopping,
-    };
-    let done = serve(&round, &Control { wait: &wait, clock: &clock }, rounds);
+    let (done, _) = audited(io::sink(), |audit| {
+        let round = Round {
+            settings: &lab.settings,
+            settings_file: Path::new(&lab.file),
+            euid: geteuid().as_raw(),
+            steps: &steps,
+            context: &context,
+            stop: stopping,
+            audit,
+        };
+        serve(&round, &Control { wait: &wait, clock: &clock }, rounds)
+    });
     Ok((done, seen, lab))
 }
 

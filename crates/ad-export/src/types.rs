@@ -9,6 +9,8 @@ use crate::settings::TenantEntry;
 use crate::target::Target;
 use crate::write::Written;
 use ad_posture::limits::Limits;
+use core_audit::error::AuditError;
+use core_audit::model::{NewEntry, Record};
 use core_config::error::ConfigError;
 use secrecy::SecretString;
 use std::collections::BTreeMap;
@@ -64,3 +66,7 @@ pub type WaitFn<'a> = dyn Fn(Duration) -> bool + 'a;
 
 /// Monotonic time since the service started.
 pub type ClockFn<'a> = dyn Fn() -> Duration + 'a;
+
+
+/// Appends one audit record.
+pub type AuditFn<'a> = dyn Fn(NewEntry) -> Result<Record, AuditError> + 'a;

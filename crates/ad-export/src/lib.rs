@@ -2,6 +2,7 @@
 #![cfg(target_os = "linux")]
 
 pub mod admit;
+pub mod audit;
 pub mod child;
 pub mod cli;
 pub mod collect;

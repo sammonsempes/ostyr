@@ -14,6 +14,7 @@ This slice runs the rounds and the stop. The settings are read once at start: th
 ## Failure behaviour
 
 - A tenant that fails is logged by name with a fixed class (`credential`, `refused`, `timeout`, `bind_denied`, `over_cap_entries`, `dir_failed`, and so on) once per change of class. The other tenants of the round still run, and the failed tenant's existing snapshot file is not touched (a `dir_sync_failed` leaves the new complete file in place).
+- Audit: `audit_file` is opened at start (a failure exits with `audit_file_refused`). One `ad_export.snapshot.failed` record (tenant `all`, parameters `tenant` and `class` only) is appended when a tenant's class changes, and one `ad_export.snapshot.ok` when it returns to ok, at most one per tenant per round. A failed append is logged at ERROR and counted, and the round goes on. A `credential` failure's WARN line carries a fixed `kind` label of the SOPS refusal (`busy`, `timeout`, `tool_refused`, `decrypt`, `home_unreadable`, and so on), never in the audit.
 - Each written snapshot logs one INFO line with `entries`, `pages`, `references`, `null_values` and `elapsed_ms`.
 - The settings file is refused at start when `tenants x (30 + deadline_seconds + 5)` exceeds `interval_seconds` (30 is the SOPS deadline, 5 the parent's grace over the child's total deadline).
 
