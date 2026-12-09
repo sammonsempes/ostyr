@@ -1,8 +1,8 @@
 use crate::error::WatchError;
 use crate::reload::{reload, ReloadEngine};
 use crate::types::{NameEqFn, PathCheckFn, WatchGuard};
-use notify::RecommendedWatcher;
 use notify::RecursiveMode;
+use notify::{ErrorKind, RecommendedWatcher};
 use notify_debouncer_full::{new_debouncer, DebounceEventResult, DebouncedEvent, Debouncer, RecommendedCache};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -211,10 +211,11 @@ pub fn watch_checked<Config: Send + Sync + 'static>(
         record_event_thread(&recorder);
         handle_events(&engine, &names, &ignored, result);
     };
-    let mut debouncer = new_debouncer(debounce, None, handler)?;
+    let mut debouncer = new_debouncer(debounce, None, handler).map_err(watch_failure)?;
     files
         .iter()
-        .try_for_each(|file| debouncer.watch(parent_of(file), RecursiveMode::NonRecursive))?;
+        .try_for_each(|file| debouncer.watch(parent_of(file), RecursiveMode::NonRecursive))
+        .map_err(watch_failure)?;
     Ok(WatchGuard {
         debouncer: Some(debouncer),
         event_thread,
@@ -248,12 +249,30 @@ pub fn watch_directory_checked<Config: Send + Sync + 'static>(
         record_event_thread(&recorder);
         handle_directory_events(&engine, &ignored, result);
     };
-    let mut debouncer = new_debouncer(debounce, None, handler)?;
-    debouncer.watch(dir, RecursiveMode::NonRecursive)?;
+    let mut debouncer = new_debouncer(debounce, None, handler).map_err(watch_failure)?;
+    debouncer.watch(dir, RecursiveMode::NonRecursive).map_err(watch_failure)?;
     Ok(WatchGuard {
         debouncer: Some(debouncer),
         event_thread,
     })
+}
+
+
+/// Maps a notify error to a fixed variant with no source: notify's texts are third-party text; an io error's OS number is logged here once.
+pub fn watch_failure(failure: notify::Error) -> WatchError {
+    match failure.kind {
+        ErrorKind::Io(io_error) => {
+            let code = io_error.raw_os_error();
+            let kind = io_error.kind();
+            error!(?code, ?kind, "the system refused a watcher resource");
+            WatchError::Unavailable { kind }
+        }
+        ErrorKind::PathNotFound => WatchError::PathNotFound,
+        ErrorKind::WatchNotFound => WatchError::WatchNotFound,
+        ErrorKind::MaxFilesWatch => WatchError::TooManyWatches,
+        ErrorKind::InvalidConfig(_) => WatchError::InvalidConfig,
+        _ => WatchError::Failed,
+    }
 }
 
 

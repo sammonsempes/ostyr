@@ -24,4 +24,5 @@ mod trusted_dir;
 mod trusted_file;
 mod trusted_program;
 mod watch_directory;
+mod watch_failure;
 mod watch_names;

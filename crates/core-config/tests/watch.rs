@@ -111,7 +111,7 @@ fn watching_a_missing_path_is_an_error() -> TestResult {
     let (audit, _recorded) = recording_audit();
     let engine = Arc::new(engine_for(&path, audit, Vec::new())?);
     let result = watch_files(engine, &[dir.path().join("absent").join("module.yaml")], DEBOUNCE);
-    assert!(matches!(result, Err(WatchError::Notify(_))));
+    assert!(matches!(result, Err(WatchError::PathNotFound)));
     Ok(())
 }
 
