@@ -1,6 +1,7 @@
-use crate::support::scoped_logging;
+use crate::support::{dead_sink, dead_ticket, scoped_logging};
 use crate::types::TestResult;
 use agent_channel::app::shared_log_audit;
+use agent_channel::model::CommandKind;
 use agent_linux::cursor::open_state_dir;
 use agent_linux::model::StateDir;
 use agent_linux::quarantine::{
@@ -714,9 +715,27 @@ async fn the_blocking_side_restores_and_the_audit_names_the_outcome() -> TestRes
     let log_path = rig.dir.path().join("audit");
     let log = Arc::new(open_file_log(&log_path)?);
     let audit = shared_log_audit(&log);
-    settle_restore(&rig.env, &rig.state, "t1", &*audit, SEQUENCE, order(entry, CONTENT)).await;
+    settle_restore(
+        &rig.env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        order(entry, CONTENT),
+        &dead_ticket(&dead_sink(), CommandKind::RestoreQuarantine),
+    )
+    .await;
     assert!(path.exists());
-    settle_restore(&rig.env, &rig.state, "t1", &*audit, SEQUENCE, order(entry, CONTENT)).await;
+    settle_restore(
+        &rig.env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        order(entry, CONTENT),
+        &dead_ticket(&dead_sink(), CommandKind::RestoreQuarantine),
+    )
+    .await;
     let text = fs::read_to_string(&log_path)?;
     assert!(text.contains("command.restore_quarantine") && text.contains("restored") && text.contains("no_such_entry"));
     Ok(())
@@ -1094,7 +1113,16 @@ async fn the_restore_intent_precedes_the_outcome_with_the_same_sequence() -> Tes
     let rig = rig()?;
     let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
     let (audit, log_path) = logged_audit(&rig)?;
-    guard(settle_restore(&rig.env, &rig.state, "t1", &*audit, SEQUENCE, order(entry, CONTENT))).await?;
+    guard(settle_restore(
+        &rig.env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        order(entry, CONTENT),
+        &dead_ticket(&dead_sink(), CommandKind::RestoreQuarantine),
+    ))
+    .await?;
     assert!(path.exists());
     let text = fs::read_to_string(&log_path)?;
     let started = text.find("command.restore_quarantine.started");
@@ -1112,7 +1140,16 @@ async fn a_restore_intent_that_cannot_be_written_leaves_the_vault_alone() -> Tes
     let rig = rig()?;
     let (path, entry) = stored(&rig, "leaf", PLAIN_FILE)?;
     let failing: Box<SharedAuditFn> = Box::new(|_| Err(core_audit::error::AuditError::LogPoisoned));
-    guard(settle_restore(&rig.env, &rig.state, "t1", &*failing, SEQUENCE, order(entry, CONTENT))).await?;
+    guard(settle_restore(
+        &rig.env,
+        &rig.state,
+        "t1",
+        &*failing,
+        SEQUENCE,
+        order(entry, CONTENT),
+        &dead_ticket(&dead_sink(), CommandKind::RestoreQuarantine),
+    ))
+    .await?;
     assert!(!path.exists());
     assert!(vault(&rig).join(format!("{entry}.meta")).exists());
     Ok(())
@@ -1127,7 +1164,16 @@ async fn a_restore_thread_that_cannot_start_audits_worker_unavailable_and_keeps_
     let (audit, log_path) = logged_audit(&rig)?;
     let mut env = rig.env.clone();
     env.order_spawn = refusing_order;
-    guard(settle_restore(&env, &rig.state, "t1", &*audit, SEQUENCE, order(entry, CONTENT))).await?;
+    guard(settle_restore(
+        &env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        order(entry, CONTENT),
+        &dead_ticket(&dead_sink(), CommandKind::RestoreQuarantine),
+    ))
+    .await?;
     assert!(!path.exists());
     assert!(vault(&rig).join(format!("{entry}.meta")).exists());
     let text = fs::read_to_string(&log_path)?;
@@ -1144,7 +1190,16 @@ async fn a_restore_closure_dropped_unrun_is_worker_lost() -> TestResult {
     let (audit, log_path) = logged_audit(&rig)?;
     let mut env = rig.env.clone();
     env.order_spawn = dropping_order;
-    guard(settle_restore(&env, &rig.state, "t1", &*audit, SEQUENCE, order(entry, CONTENT))).await?;
+    guard(settle_restore(
+        &env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        order(entry, CONTENT),
+        &dead_ticket(&dead_sink(), CommandKind::RestoreQuarantine),
+    ))
+    .await?;
     assert!(fs::read_to_string(&log_path)?.contains(WORD_WORKER_LOST));
     Ok(())
 }
@@ -1158,7 +1213,16 @@ async fn a_restore_that_unwinds_is_worker_lost() -> TestResult {
     let (audit, log_path) = logged_audit(&rig)?;
     let mut env = rig.env.clone();
     env.step = unwinding_step;
-    guard(settle_restore(&env, &rig.state, "t1", &*audit, SEQUENCE, order(entry, CONTENT))).await?;
+    guard(settle_restore(
+        &env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        order(entry, CONTENT),
+        &dead_ticket(&dead_sink(), CommandKind::RestoreQuarantine),
+    ))
+    .await?;
     let text = fs::read_to_string(&log_path)?;
     assert!(text.contains("command.restore_quarantine.started") && text.contains(WORD_WORKER_LOST) && !text.contains("restored"));
     Ok(())
@@ -1179,7 +1243,16 @@ async fn a_restore_outcome_that_cannot_be_audited_after_the_intent_is_logged_not
             Err(core_audit::error::AuditError::LogPoisoned)
         }
     });
-    guard(settle_restore(&rig.env, &rig.state, "t1", &*intent_only, SEQUENCE, order(entry, CONTENT))).await?;
+    guard(settle_restore(
+        &rig.env,
+        &rig.state,
+        "t1",
+        &*intent_only,
+        SEQUENCE,
+        order(entry, CONTENT),
+        &dead_ticket(&dead_sink(), CommandKind::RestoreQuarantine),
+    ))
+    .await?;
     assert!(path.exists());
     let text = fs::read_to_string(&log_path)?;
     assert!(text.contains("command.restore_quarantine.started") && !text.contains("restored"));

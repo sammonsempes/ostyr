@@ -1,15 +1,15 @@
 use crate::blocking::{on_thread, OUTCOME_SITE, OUTCOME_THREAD};
 use crate::error::IsolationError;
 use crate::isolation::{is_absent, isolate, list_arguments, status_audited, IsolationEnv};
-use crate::kill::{attempt, kill_entry, KillEnv, KillNotes, KillTarget, INVALID_PID};
-use crate::model::{Endpoint, IsolationSettings, LinuxFile, OutcomeSink, Paths, StateDir};
+use crate::kill::{attempt, kill_entry, KillEnv, KillNotes, KillTarget, Refusal, INVALID_PID, WORD_KILLED};
+use crate::model::{Endpoint, IsolationSettings, LinuxFile, OutcomeSink, OutcomeTicket, Paths, SourceSettings, StateDir};
 use crate::quarantine::{settle_quarantine, QuarantineEnv, QuarantineTarget};
 use crate::reboot::{reboot_entry, schedule, RebootEnv, RebootTarget};
 use crate::restore::{settle_restore, RestoreTarget};
 use crate::settings::invalid_isolation_settings;
 use crate::spool::append_within;
 use crate::stop::{settle_stop, StopEnv};
-use crate::types::{NftFn, SharedSource};
+use crate::types::{NftFn, SharedSource, SpoolLock};
 use agent_channel::model::{CommandKind, ExecuteRefusal};
 use agent_channel::outcome::outcome_line;
 use agent_channel::types::ExecuteFn;
@@ -345,17 +345,34 @@ pub fn note_lost_outcome(sink: &OutcomeSink, kind: &'static str, sequence: u64, 
 }
 
 
+/// The ticket of an order: the sink and the order's own identity.
+pub fn ticket_of<'a>(sink: &'a OutcomeSink, order: &AdminOrder) -> OutcomeTicket<'a> {
+    OutcomeTicket {
+        sink,
+        command: command_kind(&order.kind),
+        kind: kind_name(&order.kind),
+        key_class: order.key_class,
+        sequence: order.sequence,
+        issued_at: order.issued_at,
+    }
+}
+
+
+/// The outcome of a kill, by the classification the audit uses: only `killed` is a success.
+pub fn kill_result(result: &Result<&'static str, Refusal>) -> Result<(), &'static str> {
+    match result {
+        Ok(WORD_KILLED) => Ok(()),
+        Ok(other) => Err(other),
+        Err(refused) => Err(refused.word),
+    }
+}
+
+
 /// Appends the outcome line on its own thread (the lock wait can last about 90 s); a full spool, a failed append or a lost thread is counted and logged, never retried.
-pub async fn publish_outcome(sink: &OutcomeSink, order: &AdminOrder, result: Result<(), &'static str>) {
-    let kind = kind_name(&order.kind);
-    let line = outcome_line(
-        command_kind(&order.kind),
-        order.key_class,
-        order.sequence,
-        order.issued_at,
-        result,
-        (sink.now)(),
-    );
+pub async fn publish_outcome(ticket: &OutcomeTicket<'_>, result: Result<(), &'static str>) {
+    let sink = ticket.sink;
+    let kind = ticket.kind;
+    let line = outcome_line(ticket.command, ticket.key_class, ticket.sequence, ticket.issued_at, result, (sink.now)());
     let max_bytes = sink.settings.load().max_spool_bytes;
     let (lock, spool, sending) = (Arc::clone(&sink.lock), sink.spool.clone(), sink.sending.clone());
     let written = on_thread(sink.spawn, OUTCOME_SITE, OUTCOME_THREAD, move || {
@@ -368,7 +385,7 @@ pub async fn publish_outcome(sink: &OutcomeSink, order: &AdminOrder, result: Res
         Ok(Err(_)) => Some("append_failed"),
         Err(_) => Some("worker_unavailable"),
     };
-    lost.iter().for_each(|why| note_lost_outcome(sink, kind, order.sequence, why));
+    lost.iter().for_each(|why| note_lost_outcome(sink, kind, ticket.sequence, why));
 }
 
 
@@ -426,7 +443,7 @@ pub fn command_entry(tenant: &str, order: &AdminOrder, outcome: &Result<String, 
 
 
 /// Runs a kill and audits it: the target, the fixed word of the outcome, never peer text.
-pub async fn settle_kill(env: &AdminEnv<'_>, sequence: u64, target: KillTarget) {
+pub async fn settle_kill(env: &AdminEnv<'_>, sequence: u64, target: KillTarget, ticket: &OutcomeTicket<'_>) {
     let mut notes = KillNotes::default();
     let result = attempt(env.kill, &target, &mut notes).await;
     let word = result.map_or_else(|refused| refused.word, |done| done);
@@ -434,45 +451,46 @@ pub async fn settle_kill(env: &AdminEnv<'_>, sequence: u64, target: KillTarget) 
     (env.audit)(kill_entry(env.tenant, sequence, &target, &result, &notes))
         .inspect_err(|error| tracing::error!(%error, "command audit failed"))
         .ok();
+    publish_outcome(ticket, kill_result(&result)).await;
 }
 
 
 /// Schedules a reboot and audits it: fixed words and the minutes only.
-pub async fn settle_reboot(env: &AdminEnv<'_>, sequence: u64, target: RebootTarget) {
+pub async fn settle_reboot(env: &AdminEnv<'_>, sequence: u64, target: RebootTarget, ticket: &OutcomeTicket<'_>) {
     let result = schedule(env.reboot, &target).await;
     let word = result.map_or_else(|refused| refused, |_minutes| "scheduled");
     tracing::info!(sequence, word, "reboot settled");
     (env.audit)(reboot_entry(env.tenant, sequence, &result))
         .inspect_err(|error| tracing::error!(%error, "command audit failed"))
         .ok();
+    publish_outcome(ticket, result.map(|_minutes| ())).await;
 }
 
 
 /// Runs the order: a kill through `settle_kill`, any other one through `settle_admin`.
 pub async fn settle_order(env: &AdminEnv<'_>, order: AdminOrder) {
+    let ticket = ticket_of(env.outcomes, &order);
     match order.kind.clone() {
-        AdminKind::Kill { pid, start_ticks, boot_id } => settle_kill(env, order.sequence, KillTarget { pid, start_ticks, boot_id }).await,
+        AdminKind::Kill { pid, start_ticks, boot_id } => settle_kill(env, order.sequence, KillTarget { pid, start_ticks, boot_id }, &ticket).await,
         AdminKind::Reboot {
             prompt_user,
             deadline,
             issued_at,
         } => {
-            settle_reboot(
-                env,
-                order.sequence,
-                RebootTarget {
-                    prompt_user,
-                    deadline,
-                    issued_at,
-                },
-            )
-            .await
+            let target = RebootTarget {
+                prompt_user,
+                deadline,
+                issued_at,
+            };
+            settle_reboot(env, order.sequence, target, &ticket).await
         }
         AdminKind::Stop { resume_after_seconds } => {
-            settle_stop(env.stop, env.state, env.tenant, env.audit, order.sequence, resume_after_seconds).await
+            settle_stop(env.stop, env.state, env.tenant, env.audit, order.sequence, resume_after_seconds, &ticket).await
         }
-        AdminKind::Quarantine(target) => settle_quarantine(env.quarantine, env.state, env.tenant, env.audit, order.sequence, target).await,
-        AdminKind::RestoreQuarantine(target) => settle_restore(env.quarantine, env.state, env.tenant, env.audit, order.sequence, target).await,
+        AdminKind::Quarantine(target) => settle_quarantine(env.quarantine, env.state, env.tenant, env.audit, order.sequence, target, &ticket).await,
+        AdminKind::RestoreQuarantine(target) => {
+            settle_restore(env.quarantine, env.state, env.tenant, env.audit, order.sequence, target, &ticket).await
+        }
         AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate => settle_admin(env, &order).await,
     }
 }
@@ -496,7 +514,7 @@ pub async fn settle_admin(env: &AdminEnv<'_>, order: &AdminOrder) {
     if order.kind == AdminKind::Isolate && outcome.is_ok() {
         env.restart.notify_one();
     }
-    publish_outcome(env.outcomes, order, outcome_result(&outcome)).await;
+    publish_outcome(&ticket_of(env.outcomes, order), outcome_result(&outcome)).await;
 }
 
 
@@ -535,6 +553,20 @@ pub async fn run_with_admin<Done, Failure>(
         ended
     };
     tokio::join!(guarded, admin).0
+}
+
+
+/// A sink for a local run (the examples): the spool and sending files in `directory`, the default settings, the system clock.
+pub fn spool_sink(directory: &Path) -> OutcomeSink {
+    OutcomeSink {
+        settings: Arc::new(arc_swap::ArcSwap::from_pointee(SourceSettings::default())),
+        lock: SpoolLock::default(),
+        spool: directory.join("events"),
+        sending: directory.join("events.sending"),
+        now: OffsetDateTime::now_utc,
+        failed: AtomicU64::new(0),
+        spawn: agent_channel::blocking::spawn_named,
+    }
 }
 
 

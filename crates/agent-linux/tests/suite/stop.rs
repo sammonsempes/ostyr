@@ -1,5 +1,6 @@
-use crate::support::scoped_logging;
+use crate::support::{dead_sink, dead_ticket, scoped_logging};
 use crate::types::{AuditRow, Seen, TamperRow, TestResult};
+use agent_channel::model::CommandKind;
 use agent_linux::cursor::open_state_dir;
 use agent_linux::error::SensorError;
 use agent_linux::model::{CommandSpec, StateDir, AGENT_UNIT_NAME, SYSTEMCTL_PATH};
@@ -271,7 +272,16 @@ async fn the_stop_arms_reads_back_writes_the_marker_audits_spools_and_only_then_
     let _logging = scoped_logging();
     let (rig, env) = new_rig(good())?;
     let audit = audit_into(rig.dir.path())?;
-    settle_stop(&env, &rig.state, "t1", &*audit, SEQUENCE, RESUME).await;
+    settle_stop(
+        &env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        RESUME,
+        &dead_ticket(&dead_sink(), CommandKind::Stop),
+    )
+    .await;
     assert_eq!(fs::read_to_string(marker_path(&rig))?, "42 1000600\n");
     assert_eq!(fs::metadata(marker_path(&rig))?.permissions().mode() & PERMISSION_BITS, PRIVATE);
     assert_eq!(tamper_states(&rig)?, vec![("stop_authorised".to_owned(), Some(SEQUENCE), None)]);
@@ -308,7 +318,16 @@ async fn a_stop_where_a_step_fails_never_ends_the_agent_and_says_why() -> TestRe
         let (rig, env) = new_rig(answers)?;
         env.latch.store(true, Ordering::SeqCst);
         let audit = audit_into(rig.dir.path())?;
-        settle_stop(&env, &rig.state, "t1", &*audit, SEQUENCE, RESUME).await;
+        settle_stop(
+            &env,
+            &rig.state,
+            "t1",
+            &*audit,
+            SEQUENCE,
+            RESUME,
+            &dead_ticket(&dead_sink(), CommandKind::Stop),
+        )
+        .await;
         assert!(!env.authorised_end.load(Ordering::SeqCst), "{name}");
         assert!(!env.latch.load(Ordering::SeqCst), "{name}");
         assert!(!marker_path(&rig).exists(), "{name}");
@@ -388,7 +407,16 @@ async fn a_failing_audit_or_spool_after_the_marker_refuses_the_stop_and_removes_
     let _logging = scoped_logging();
     let (rig, env) = new_rig(good())?;
     let failing = failing_audit();
-    settle_stop(&env, &rig.state, "t1", &*failing, SEQUENCE, RESUME).await;
+    settle_stop(
+        &env,
+        &rig.state,
+        "t1",
+        &*failing,
+        SEQUENCE,
+        RESUME,
+        &dead_ticket(&dead_sink(), CommandKind::Stop),
+    )
+    .await;
     assert!(!env.authorised_end.load(Ordering::SeqCst));
     assert!(!marker_path(&rig).exists());
     assert_eq!(
@@ -402,7 +430,16 @@ async fn a_failing_audit_or_spool_after_the_marker_refuses_the_stop_and_removes_
         authorise_stop(&broken, &second.state, "t1", &*audit, SEQUENCE, RESUME).await,
         Err(WORD_SPOOL_FAILED)
     );
-    settle_stop(&broken, &second.state, "t1", &*audit, SEQUENCE, RESUME).await;
+    settle_stop(
+        &broken,
+        &second.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        RESUME,
+        &dead_ticket(&dead_sink(), CommandKind::Stop),
+    )
+    .await;
     assert!(!broken.authorised_end.load(Ordering::SeqCst));
     assert!(!marker_path(&second).exists());
     Ok(())
@@ -634,7 +671,16 @@ async fn a_refusal_that_can_be_neither_audited_nor_spooled_is_logged_and_still_r
     fs::create_dir(rig.dir.path().join("spool"))?;
     env.latch.store(true, Ordering::SeqCst);
     let failing = failing_audit();
-    settle_stop(&env, &rig.state, "t1", &*failing, SEQUENCE, RESUME).await;
+    settle_stop(
+        &env,
+        &rig.state,
+        "t1",
+        &*failing,
+        SEQUENCE,
+        RESUME,
+        &dead_ticket(&dead_sink(), CommandKind::Stop),
+    )
+    .await;
     assert!(!env.latch.load(Ordering::SeqCst));
     assert!(!env.authorised_end.load(Ordering::SeqCst));
     Ok(())
@@ -649,5 +695,55 @@ fn a_marker_that_cannot_be_removed_is_logged_and_never_stops_the_agent() -> Test
     fs::write(marker_path(&rig).join("occupied"), "x")?;
     remove_marker(&rig.state);
     assert!(marker_path(&rig).exists());
+    Ok(())
+}
+
+
+fn outcome_lines(dir: &Path) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+    fs::read_to_string(dir.join("events"))?
+        .lines()
+        .map(|line| Ok(serde_json::from_str(line)?))
+        .collect()
+}
+
+
+fn outcome_of(line: &serde_json::Value) -> (Option<&str>, Option<&str>) {
+    let command = line.get("agent").and_then(|agent| agent.get("command"));
+    (
+        line.get("event")
+            .and_then(|event| event.get("outcome"))
+            .and_then(serde_json::Value::as_str),
+        command.and_then(|body| body.get("reason")).and_then(serde_json::Value::as_str),
+    )
+}
+
+
+#[tokio::test]
+async fn an_authorised_stop_spools_one_success_line_and_a_failed_one_its_word() -> TestResult {
+    let _logging = scoped_logging();
+    let (rig, env) = new_rig(good())?;
+    let audit = audit_into(rig.dir.path())?;
+    let outcomes = rig.dir.path().join("outcomes");
+    fs::create_dir(&outcomes)?;
+    let sink = agent_linux::dispatch::spool_sink(&outcomes);
+    settle_stop(&env, &rig.state, "t1", &*audit, SEQUENCE, RESUME, &dead_ticket(&sink, CommandKind::Stop)).await;
+    let (second, broken) = new_rig(vec![Answer::Output(b""), Answer::Output(b"ActiveState=inactive\n")])?;
+    settle_stop(
+        &broken,
+        &second.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        RESUME,
+        &dead_ticket(&sink, CommandKind::Stop),
+    )
+    .await;
+    let lines = outcome_lines(&outcomes)?;
+    assert_eq!(
+        lines.iter().map(outcome_of).collect::<Vec<_>>(),
+        vec![(Some("success"), Some("ok")), (Some("failure"), Some("resume_unverified"))]
+    );
+    assert!(env.authorised_end.load(Ordering::SeqCst));
+    assert!(!broken.authorised_end.load(Ordering::SeqCst));
     Ok(())
 }

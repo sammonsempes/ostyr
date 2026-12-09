@@ -2,7 +2,11 @@
 #[cfg(target_os = "linux")]
 use agent_channel::app::shared_log_audit;
 #[cfg(target_os = "linux")]
+use agent_command::model::KeyClass;
+#[cfg(target_os = "linux")]
 use agent_linux::cursor::open_state_dir;
+#[cfg(target_os = "linux")]
+use agent_linux::dispatch::{spool_sink, ticket_of, AdminKind, AdminOrder};
 #[cfg(target_os = "linux")]
 use agent_linux::quarantine::{
     production_quarantine_env, settle_quarantine, QuarantineTarget, INIT_EXE_PATH, PROGRAM_PATHS, SELF_EXE_PATH, SYSTEM_FILES,
@@ -56,7 +60,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         .map(PathBuf::from)
         .chain(arguments.iter().skip(ARGUMENTS).map(PathBuf::from))
         .collect();
-    let state = open_state_dir(&PathBuf::from(state_dir).join("cursor"))?;
+    let state = open_state_dir(&PathBuf::from(&state_dir).join("cursor"))?;
     let log = Arc::new(open_file_log(&PathBuf::from(&audit_file))?);
     let audit = shared_log_audit(&log);
     let target = QuarantineTarget {
@@ -65,6 +69,13 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         size: size.parse()?,
     };
     let running_audit: Arc<core_config::types::SharedAuditFn> = Arc::from(shared_log_audit(&log));
+    let sink = spool_sink(&PathBuf::from(&state_dir));
+    let order = AdminOrder {
+        kind: AdminKind::Quarantine(target.clone()),
+        sequence: 1,
+        key_class: KeyClass::Sensitive,
+        issued_at: 0,
+    };
     settle_quarantine(
         &production_quarantine_env(protected, None, running_audit),
         &state,
@@ -72,6 +83,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         &*audit,
         1,
         target,
+        &ticket_of(&sink, &order),
     )
     .await;
     let text = (0..WAIT_POLLS).find_map(|_| {

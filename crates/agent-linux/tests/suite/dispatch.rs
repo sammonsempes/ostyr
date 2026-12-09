@@ -1,14 +1,14 @@
 use crate::isolation::{exit, fake_absent, fake_denied, fake_nft, v4_settings};
 use crate::support::scoped_logging;
-use crate::types::TestResult;
+use crate::types::{AuditSeen, TestResult};
 use agent_channel::app::shared_log_audit;
 use agent_channel::model::ExecuteRefusal;
 use agent_command::model::{Action, Command, KeyClass, BOOT_ID_LENGTH, NONCE_LENGTH};
 use agent_linux::cursor::open_state_dir;
 use agent_linux::dispatch::{
     admin_execute_fn, admin_queue, channel_listed, command_entry, command_kind, endpoint_socket, kind_name, note_lost_outcome, order_of,
-    outcome_result, outcome_sink, publish_outcome, queue_order, read_settings, reason_of, run_admin_worker, run_order, run_with_admin, until_end,
-    AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE,
+    outcome_result, outcome_sink, publish_outcome, queue_order, read_settings, reason_of, run_admin_worker, run_order, run_with_admin, ticket_of,
+    until_end, AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE,
 };
 use agent_linux::error::IsolationError;
 use agent_linux::kill::{production_kill_env, read_self_cgroup_file, KillEnv, INVALID_PID};
@@ -1435,12 +1435,12 @@ async fn the_production_sink_follows_a_reload_that_shrinks_the_cap() -> TestResu
     let shared = Arc::new(ArcSwap::from_pointee(SourceSettings::default()));
     let sink = outcome_sink(&setup.paths, &shared);
     let queued = order(AdminKind::Ping, FIRST);
-    publish_outcome(&sink, &queued, Ok(())).await;
+    publish_outcome(&ticket_of(&sink, &queued), Ok(())).await;
     shared.store(Arc::new(SourceSettings {
         max_spool_bytes: 1,
         ..SourceSettings::default()
     }));
-    publish_outcome(&sink, &queued, Ok(())).await;
+    publish_outcome(&ticket_of(&sink, &queued), Ok(())).await;
     assert_eq!(crate::support::lines(&setup.paths.spool)?.len(), 1);
     assert_eq!(sink.failed.load(Ordering::SeqCst), 1);
     Ok(())
@@ -1530,5 +1530,303 @@ fn every_order_kind_has_the_outcome_kind_with_its_own_name() -> TestResult {
     for kind in &kinds {
         assert_eq!(agent_channel::outcome::kind_word(command_kind(kind)), kind_name(kind));
     }
+    Ok(())
+}
+
+
+async fn run_orders(rig: &Rig, orders: Vec<AdminOrder>) -> TestResult {
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let env = env(rig, never_called, &channel);
+    let (sender, receiver) = admin_queue();
+    for queued in orders {
+        sender.try_send(queued)?;
+    }
+    drop(sender);
+    run_admin_worker(receiver, &env, &AtomicBool::new(false)).await;
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refused_kill_a_refused_reboot_and_a_refused_stop_each_spool_one_failure_line() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    run_orders(
+        &rig,
+        vec![
+            order_of(&kill_command(1, FIRST)).ok_or("order")?,
+            order_of(&reboot_command(SECOND)).ok_or("order")?,
+            order_of(&stop_command(THIRD)).ok_or("order")?,
+        ],
+    )
+    .await?;
+    assert_eq!(
+        event_lines(&rig)?,
+        vec![
+            expected_line("kill", FIRST, "failure", "protected_pid"),
+            expected_line("reboot", SECOND, "failure", "clock_invalid"),
+            expected_line("stop", THIRD, "failure", "clock_invalid"),
+        ]
+    );
+    assert_eq!(commands_of(&records(&rig)?).len(), THIRD as usize);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_quarantine_and_a_restore_spool_their_line_after_the_final_record_and_never_after_the_intent() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let work = tempfile::Builder::new().prefix("w-").tempdir()?;
+    let file = work.path().join("victim");
+    fs::write(&file, QUARANTINED)?;
+    run_orders(
+        &rig,
+        vec![
+            order_of(&quarantine_command(&file, FIRST)).ok_or("order")?,
+            order_of(&quarantine_command(&file, SECOND)).ok_or("order")?,
+            order_of(&restore_command(FIRST, THIRD)).ok_or("order")?,
+            order_of(&restore_command(FIRST, FOURTH)).ok_or("order")?,
+        ],
+    )
+    .await?;
+    assert_eq!(
+        event_lines(&rig)?,
+        vec![
+            expected_line("quarantine", FIRST, "success", "ok"),
+            expected_line("quarantine", SECOND, "failure", "no_such_file"),
+            expected_line("restore_quarantine", THIRD, "success", "ok"),
+            expected_line("restore_quarantine", FOURTH, "failure", "no_such_entry"),
+        ]
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_intent_that_cannot_be_recorded_runs_nothing_and_spools_no_line() -> TestResult {
+    let _logging = scoped_logging();
+    let mut rig = rig(GOOD)?;
+    let work = tempfile::Builder::new().prefix("w-").tempdir()?;
+    let file = work.path().join("victim");
+    fs::write(&file, QUARANTINED)?;
+    rig.audit = Box::new(|_| Err(core_audit::error::AuditError::LogPoisoned));
+    run_orders(
+        &rig,
+        vec![
+            order_of(&quarantine_command(&file, FIRST)).ok_or("order")?,
+            order_of(&restore_command(FIRST, SECOND)).ok_or("order")?,
+        ],
+    )
+    .await?;
+    assert!(file.exists());
+    assert!(event_lines(&rig)?.is_empty());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_full_or_failing_spool_changes_neither_the_audit_nor_the_next_order() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    fs::create_dir(&rig.outcomes.spool)?;
+    run_orders(
+        &rig,
+        vec![
+            order_of(&kill_command(1, FIRST)).ok_or("order")?,
+            order_of(&reboot_command(SECOND)).ok_or("order")?,
+            order_of(&stop_command(THIRD)).ok_or("order")?,
+        ],
+    )
+    .await?;
+    assert_eq!(commands_of(&records(&rig)?).len(), THIRD as usize);
+    assert_eq!(rig.outcomes.failed.load(Ordering::SeqCst), THIRD);
+    assert!(!rig.stop.authorised_end.load(Ordering::SeqCst));
+    Ok(())
+}
+
+
+const INVALID_WORD: &str = "invalid_pid";
+
+
+#[test]
+fn only_a_killed_process_is_a_successful_kill_line() -> TestResult {
+    use agent_linux::dispatch::kill_result;
+    use agent_linux::kill::{Refusal, WORD_KILLED, WORD_NOT_EXITED};
+    assert_eq!(kill_result(&Ok(WORD_KILLED)), Ok(()));
+    assert_eq!(kill_result(&Ok(WORD_NOT_EXITED)), Err(WORD_NOT_EXITED));
+    assert_eq!(
+        kill_result(&Err(Refusal {
+            word: INVALID_WORD,
+            errno: Some(1)
+        })),
+        Err(INVALID_WORD)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn every_result_word_of_the_five_kinds_is_a_valid_outcome_reason() -> TestResult {
+    use agent_linux::{kill, quarantine, reboot, restore, stop};
+    let words = [
+        kill::WORD_KILLED,
+        kill::WORD_NOT_EXITED,
+        kill::WORD_INVALID_PID,
+        kill::WORD_PROTECTED_PID,
+        kill::WORD_BOOT_UNKNOWN,
+        kill::WORD_BOOT_CHANGED,
+        kill::WORD_NAMESPACE,
+        kill::WORD_NO_PROCESS,
+        kill::WORD_NOT_A_PROCESS,
+        kill::WORD_PIDFD_UNSUPPORTED,
+        kill::WORD_PIDFD_FAILED,
+        kill::WORD_STAT_UNREADABLE,
+        kill::WORD_GONE,
+        kill::WORD_CGROUP_UNKNOWN,
+        kill::WORD_WAIT_FAILED,
+        kill::WORD_KERNEL_THREAD,
+        kill::WORD_AGENT_PROCESS,
+        kill::WORD_CHANGED,
+        kill::WORD_SIGNAL_FAILED,
+        reboot::WORD_SCHEDULED,
+        reboot::WORD_FAILED,
+        reboot::WORD_CLOCK_INVALID,
+        reboot::WORD_BEFORE_ISSUE,
+        reboot::WORD_TOO_FAR,
+        reboot::WORD_NOT_SYSTEMD,
+        reboot::WORD_SHUTDOWN_FAILED,
+        reboot::WORD_NOT_SCHEDULED,
+        stop::WORD_AUTHORISED,
+        stop::WORD_FAILED,
+        stop::WORD_NOT_SYSTEMD,
+        stop::WORD_CLOCK_INVALID,
+        stop::WORD_RESUME_NOT_SCHEDULED,
+        stop::WORD_RESUME_UNVERIFIED,
+        stop::WORD_MARKER_NOT_WRITTEN,
+        stop::WORD_AUDIT_FAILED,
+        stop::WORD_SPOOL_FAILED,
+        quarantine::WORD_QUARANTINED,
+        quarantine::WORD_INVALID,
+        quarantine::WORD_IO,
+        quarantine::WORD_NO_SUCH_FILE,
+        quarantine::WORD_SYMLINK,
+        quarantine::WORD_NOT_DIRECTORY,
+        quarantine::WORD_NOT_REGULAR,
+        quarantine::WORD_HARD_LINKED,
+        quarantine::WORD_SIZE_CHANGED,
+        quarantine::WORD_DIGEST,
+        quarantine::WORD_MOUNT_POINT,
+        quarantine::WORD_PROTECTED,
+        quarantine::WORD_PROTECTED_UNKNOWN,
+        quarantine::WORD_UNSUPPORTED_FS,
+        quarantine::WORD_MOUNT_TABLE,
+        quarantine::WORD_ENTRY_EXISTS,
+        quarantine::WORD_STORE_FULL,
+        quarantine::WORD_DISK_LOW,
+        quarantine::WORD_VAULT_UNTRUSTED,
+        quarantine::WORD_STORE_WRITE,
+        quarantine::WORD_STAGING_TAKEN,
+        quarantine::WORD_COPIED_NOT_REMOVED,
+        quarantine::WORD_CHANGED,
+        quarantine::WORD_OPENAT2_UNSUPPORTED,
+        quarantine::WORD_CHANGED_NOT_RESTORED,
+        quarantine::WORD_OTHER_LINK,
+        quarantine::WORD_WORKER_UNAVAILABLE,
+        quarantine::WORD_WORKER_LOST,
+        restore::WORD_RESTORED,
+        restore::WORD_NO_SUCH_ENTRY,
+        restore::WORD_ENTRY_CORRUPT,
+        restore::WORD_TARGET_EXISTS,
+        restore::WORD_PARENT_CHANGED,
+        restore::WORD_RESTORE_WRITE,
+        restore::WORD_MODE_NOT_KEPT,
+        restore::WORD_SETID_UNSUPPORTED,
+        restore::WORD_ENTRY_KEPT,
+    ];
+    for word in words {
+        assert!(agent_channel::outcome::valid_reason(word), "{word}");
+    }
+    Ok(())
+}
+
+
+const SCHEDULE_NOW: u64 = 10_000;
+
+
+const MICROS_PER_SECOND: u64 = 1_000_000;
+
+
+#[tokio::test]
+async fn a_scheduled_reboot_spools_a_success_line() -> TestResult {
+    let _logging = scoped_logging();
+    let mut rig = rig(GOOD)?;
+    let system = rig.dir.path().join("system");
+    fs::create_dir(&system)?;
+    let scheduled = rig.dir.path().join("scheduled");
+    let written = scheduled.clone();
+    rig.reboot = RebootEnv {
+        now: Box::new(|| Some(SCHEDULE_NOW)),
+        run: Box::new(move |_spec| {
+            let text = format!("USEC={}\nMODE=reboot\n", (SCHEDULE_NOW + REBOOT_DEADLINE) * MICROS_PER_SECOND);
+            fs::write(&written, text).inspect_err(|error| tracing::error!(%error, "test write")).ok();
+            Box::pin(async { Ok(Vec::new()) })
+        }),
+        read: agent_linux::kill::read_capped,
+        shutdown: PathBuf::from("/usr/sbin/shutdown"),
+        systemd_dir: system,
+        scheduled,
+    };
+    run_orders(&rig, vec![order_of(&reboot_command(FIRST)).ok_or("order")?]).await?;
+    assert_eq!(event_lines(&rig)?, vec![expected_line("reboot", FIRST, "success", "ok")]);
+    Ok(())
+}
+
+
+fn watching_audit(inner: Box<SharedAuditFn>, spool: PathBuf, seen: AuditSeen) -> Box<SharedAuditFn> {
+    Box::new(move |entry| {
+        let lines = fs::read_to_string(&spool).map_or(0, |text| text.lines().count());
+        seen.lock().push((entry.action.clone(), lines));
+        inner(entry)
+    })
+}
+
+
+#[tokio::test]
+async fn the_line_is_spooled_after_every_audit_record_of_the_order_never_before() -> TestResult {
+    let _logging = scoped_logging();
+    let mut rig = rig(GOOD)?;
+    let seen: AuditSeen = Arc::default();
+    let inner = std::mem::replace(&mut rig.audit, Box::new(|_| Err(core_audit::error::AuditError::LogPoisoned)));
+    rig.audit = watching_audit(inner, rig.outcomes.spool.clone(), Arc::clone(&seen));
+    let work = tempfile::Builder::new().prefix("w-").tempdir()?;
+    let file = work.path().join("victim");
+    fs::write(&file, QUARANTINED)?;
+    run_orders(
+        &rig,
+        vec![
+            order_of(&kill_command(1, FIRST)).ok_or("order")?,
+            order_of(&reboot_command(SECOND)).ok_or("order")?,
+            order_of(&stop_command(THIRD)).ok_or("order")?,
+            order_of(&quarantine_command(&file, FOURTH)).ok_or("order")?,
+            order_of(&restore_command(FIRST, FIFTH)).ok_or("order")?,
+        ],
+    )
+    .await?;
+    let counts: Vec<(String, usize)> = seen.lock().clone();
+    let expected = [
+        ("command.kill", 0),
+        ("command.reboot", 1),
+        ("command.stop", SECOND as usize),
+        ("command.quarantine.started", THIRD as usize),
+        ("command.quarantine", THIRD as usize),
+        ("command.restore_quarantine.started", FOURTH as usize),
+        ("command.restore_quarantine", FOURTH as usize),
+    ];
+    assert_eq!(
+        counts,
+        expected.iter().map(|(action, lines)| ((*action).to_owned(), *lines)).collect::<Vec<_>>()
+    );
+    assert_eq!(event_lines(&rig)?.len(), FIFTH as usize);
     Ok(())
 }
