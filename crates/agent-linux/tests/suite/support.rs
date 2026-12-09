@@ -1,11 +1,15 @@
+use agent_channel::model::CommandKind;
+use agent_command::model::KeyClass;
 use agent_linux::cursor::open_state_dir;
 use agent_linux::follow::poll;
-use agent_linux::model::{Follower, Paths, Report, SourceSettings, StateDir};
+use agent_linux::model::{Follower, OutcomeSink, OutcomeTicket, Paths, Report, SourceSettings, StateDir};
 use agent_linux::types::SpoolLock;
 use std::error::Error;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 use tempfile::{tempdir, TempDir};
 
 
@@ -158,3 +162,34 @@ pub const SENSOR_SETTING_COUNT: usize = 20;
 
 
 pub const RELOADED_MILLIS: u64 = 7;
+
+
+pub fn epoch_now() -> time::OffsetDateTime {
+    time::OffsetDateTime::UNIX_EPOCH
+}
+
+
+/// A sink whose spool directory does not exist: every append fails, is counted and logged.
+pub fn dead_sink() -> OutcomeSink {
+    OutcomeSink {
+        settings: Arc::new(arc_swap::ArcSwap::from_pointee(SourceSettings::default())),
+        lock: SpoolLock::default(),
+        spool: Path::new("/nonexistent-f083e/events").to_path_buf(),
+        sending: Path::new("/nonexistent-f083e/events.sending").to_path_buf(),
+        now: epoch_now,
+        failed: AtomicU64::new(0),
+        spawn: agent_channel::blocking::spawn_named,
+    }
+}
+
+
+pub fn dead_ticket(sink: &OutcomeSink, command: CommandKind) -> OutcomeTicket<'_> {
+    OutcomeTicket {
+        sink,
+        command,
+        kind: "test",
+        key_class: KeyClass::Sensitive,
+        sequence: 1,
+        issued_at: 1,
+    }
+}

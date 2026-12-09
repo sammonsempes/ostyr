@@ -1,4 +1,7 @@
-use crate::model::{LinuxFile, StateDir, MOUNT_PATH, NFT_PATH, NSENTER_PATH, OSQUERYI_PATH, PRLIMIT_PATH, SYSTEMCTL_PATH, UMOUNT_PATH, UNSHARE_PATH};
+use crate::dispatch::publish_outcome;
+use crate::model::{
+    LinuxFile, OutcomeTicket, StateDir, MOUNT_PATH, NFT_PATH, NSENTER_PATH, OSQUERYI_PATH, PRLIMIT_PATH, SYSTEMCTL_PATH, UMOUNT_PATH, UNSHARE_PATH,
+};
 use crate::reboot::SHUTDOWN_PATH;
 use crate::types::{
     CountFn, CountSpawnFn, FileId, FillFn, LeafOpenFn, MountTypeFn, OrderSpawnFn, QuarantineStepFn, QuarantineWriteFn, SyncDirFn, UnnamedFn,
@@ -1380,12 +1383,13 @@ pub async fn settle_quarantine(
     audit: &core_config::types::SharedAuditFn,
     sequence: u64,
     target: QuarantineTarget,
+    ticket: &OutcomeTicket<'_>,
 ) {
     let intent = audit(quarantine_started_record(tenant, sequence, &target.path));
     if let Err(error) = intent {
         tracing::error!(sequence, %error, "quarantine intent not recorded, order not run");
     } else {
-        run_settled_quarantine(env, state, tenant, audit, sequence, target).await;
+        run_settled_quarantine(env, state, tenant, audit, sequence, target, ticket).await;
     }
 }
 
@@ -1398,6 +1402,7 @@ pub async fn run_settled_quarantine(
     audit: &core_config::types::SharedAuditFn,
     sequence: u64,
     target: QuarantineTarget,
+    ticket: &OutcomeTicket<'_>,
 ) {
     let result = run_quarantine(env, state, &target).await;
     let word = result.as_ref().map_or_else(|failed| failed.word, |_done| WORD_QUARANTINED);
@@ -1407,6 +1412,7 @@ pub async fn run_settled_quarantine(
     audit(quarantine_record(tenant, sequence, &target.path, &result, count))
         .inspect_err(|error| tracing::error!(%error, "command audit failed"))
         .ok();
+    publish_outcome(ticket, result.as_ref().map(|_done| ()).map_err(|failed| failed.word)).await;
     if let (Some(held), Ok(done)) = (slot, &result) {
         let owned_env = env.clone();
         let owned_tenant = tenant.to_owned();

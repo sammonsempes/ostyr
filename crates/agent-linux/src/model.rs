@@ -1,5 +1,7 @@
 use crate::types::{PackageRunFn, ReadFn, ReleaseFn, SharedSource, SpoolLock, StampFn, StatFn, UpdateRunFn};
+use agent_channel::model::CommandKind;
 use agent_channel::types::SpawnFn;
+use agent_command::model::KeyClass;
 use linux_fim::model::WatchSets;
 use patch_inventory::model::Limits;
 use serde::Deserialize;
@@ -843,4 +845,15 @@ pub struct OutcomeSink {
     pub now: fn() -> OffsetDateTime,
     pub failed: AtomicU64,
     pub spawn: SpawnFn,
+}
+
+
+/// What one order's outcome line needs: the sink and the order's own identity (kind, key class, sequence, signed `issued_at`).
+pub struct OutcomeTicket<'a> {
+    pub sink: &'a OutcomeSink,
+    pub command: CommandKind,
+    pub kind: &'static str,
+    pub key_class: KeyClass,
+    pub sequence: u64,
+    pub issued_at: u64,
 }

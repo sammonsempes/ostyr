@@ -1,6 +1,7 @@
-use crate::support::scoped_logging;
+use crate::support::{dead_sink, dead_ticket, scoped_logging};
 use crate::types::{LoggedAudit, TestResult};
 use agent_channel::app::shared_log_audit;
+use agent_channel::model::CommandKind;
 use agent_linux::cursor::open_state_dir;
 use agent_linux::model::StateDir;
 use agent_linux::quarantine::{
@@ -1130,7 +1131,16 @@ async fn a_count_thread_that_cannot_start_frees_the_slot_and_audits_unavailable(
     env.spawn = refusing_spawn;
     env.running_audit = running;
     let (path, target) = put(&rig, "leaf", CONTENT)?;
-    settle_quarantine(&env, &rig.state, "t1", &*audit, SEQUENCE, target).await;
+    settle_quarantine(
+        &env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        target,
+        &dead_ticket(&dead_sink(), CommandKind::Quarantine),
+    )
+    .await;
     assert!(!path.exists());
     let text = fs::read_to_string(&log_path)?;
     assert!(text.contains("quarantined") && text.contains("started"));
@@ -1151,7 +1161,16 @@ async fn a_failing_audit_of_the_unavailable_record_is_logged_not_fatal() -> Test
     env.spawn = refusing_spawn;
     env.running_audit = Arc::new(Box::new(|_| Err(core_audit::error::AuditError::LogPoisoned)));
     let (_path, target) = put(&rig, "leaf", CONTENT)?;
-    settle_quarantine(&env, &rig.state, "t1", &*audit, SEQUENCE, target).await;
+    settle_quarantine(
+        &env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        target,
+        &dead_ticket(&dead_sink(), CommandKind::Quarantine),
+    )
+    .await;
     assert!(claim_slot(&env.count_slot).is_some());
     Ok(())
 }
@@ -1352,15 +1371,42 @@ async fn the_worker_side_runs_on_the_blocking_pool_and_audits_the_outcome() -> T
     let rig = rig()?;
     let (path, target) = put(&rig, "leaf", CONTENT)?;
     let (audit, log_path) = audit_of(&rig)?;
-    settle_quarantine(&rig.env, &rig.state, "t1", &*audit, SEQUENCE, target.clone()).await;
+    settle_quarantine(
+        &rig.env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        target.clone(),
+        &dead_ticket(&dead_sink(), CommandKind::Quarantine),
+    )
+    .await;
     assert!(!path.exists());
     let text = fs::read_to_string(&log_path)?;
     assert!(text.contains("command.quarantine") && text.contains("quarantined"));
-    settle_quarantine(&rig.env, &rig.state, "t1", &*audit, SEQUENCE, target).await;
+    settle_quarantine(
+        &rig.env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        target,
+        &dead_ticket(&dead_sink(), CommandKind::Quarantine),
+    )
+    .await;
     assert!(fs::read_to_string(&log_path)?.contains("no_such_file"));
     let failing: Box<SharedAuditFn> = Box::new(|_| Err(core_audit::error::AuditError::LogPoisoned));
     let (other, other_target) = put(&rig, "again", CONTENT)?;
-    settle_quarantine(&rig.env, &rig.state, "t1", &*failing, SEQUENCE, other_target.clone()).await;
+    settle_quarantine(
+        &rig.env,
+        &rig.state,
+        "t1",
+        &*failing,
+        SEQUENCE,
+        other_target.clone(),
+        &dead_ticket(&dead_sink(), CommandKind::Quarantine),
+    )
+    .await;
     assert!(other.exists());
     assert!(run_quarantine(&rig.env, &rig.state, &other_target).await.is_ok());
     Ok(())
@@ -1659,13 +1705,31 @@ async fn the_count_runs_off_the_worker_and_a_second_order_never_waits_for_it() -
     env.count = held_count;
     env.running_audit = running;
     let (first, first_target) = put(&rig, "first", CONTENT)?;
-    settle_quarantine(&env, &rig.state, "t1", &*audit, SEQUENCE, first_target).await;
+    settle_quarantine(
+        &env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        first_target,
+        &dead_ticket(&dead_sink(), CommandKind::Quarantine),
+    )
+    .await;
     let after_first = fs::read_to_string(&log_path)?;
     assert!(after_first.contains("quarantined") && after_first.contains("started"));
     assert!(!env.proc_root.join("finished").exists());
     assert!(!first.exists());
     let (second, second_target) = put(&rig, "second", CONTENT)?;
-    settle_quarantine(&env, &rig.state, "t1", &*audit, SEQUENCE + 1, second_target).await;
+    settle_quarantine(
+        &env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE + 1,
+        second_target,
+        &dead_ticket(&dead_sink(), CommandKind::Quarantine),
+    )
+    .await;
     assert!(!second.exists());
     assert!(!env.proc_root.join("finished").exists());
     let after_second = fs::read_to_string(&log_path)?;
@@ -1682,7 +1746,16 @@ async fn the_count_runs_off_the_worker_and_a_second_order_never_waits_for_it() -
     });
     assert!(slot_free);
     let (third, third_target) = put(&rig, "third", CONTENT)?;
-    settle_quarantine(&env, &rig.state, "t1", &*audit, SEQUENCE + TWO as u64, third_target).await;
+    settle_quarantine(
+        &env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE + TWO as u64,
+        third_target,
+        &dead_ticket(&dead_sink(), CommandKind::Quarantine),
+    )
+    .await;
     assert!(!third.exists());
     let last = wait_for_text(&log_path, "command.quarantine.running", TWO)?;
     assert!(last.matches("started").count() >= TWO);
@@ -1699,10 +1772,28 @@ async fn a_failed_count_is_its_own_record_and_a_failed_order_starts_none() -> Te
     env.count = failing_count;
     env.running_audit = running;
     let (_path, target) = put(&rig, "leaf", CONTENT)?;
-    settle_quarantine(&env, &rig.state, "t1", &*audit, SEQUENCE, target.clone()).await;
+    settle_quarantine(
+        &env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        target.clone(),
+        &dead_ticket(&dead_sink(), CommandKind::Quarantine),
+    )
+    .await;
     let text = wait_for_text(&log_path, "command.quarantine.running", 1)?;
     assert!(text.contains("io_failed"));
-    settle_quarantine(&env, &rig.state, "t1", &*audit, SEQUENCE + 1, target).await;
+    settle_quarantine(
+        &env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE + 1,
+        target,
+        &dead_ticket(&dead_sink(), CommandKind::Quarantine),
+    )
+    .await;
     assert!(fs::read_to_string(&log_path)?.contains("no_such_file"));
     assert_eq!(fs::read_to_string(&log_path)?.matches("command.quarantine.running").count(), 1);
     let record = running_record("t1", SEQUENCE, FIVE, &Ok(TWO));
@@ -1971,7 +2062,16 @@ async fn the_intent_record_precedes_the_outcome_with_the_same_sequence() -> Test
     let rig = rig()?;
     let (path, target) = put(&rig, "leaf", CONTENT)?;
     let (audit, log_path) = audit_of(&rig)?;
-    guard(settle_quarantine(&rig.env, &rig.state, "t1", &*audit, SEQUENCE, target)).await?;
+    guard(settle_quarantine(
+        &rig.env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        target,
+        &dead_ticket(&dead_sink(), CommandKind::Quarantine),
+    ))
+    .await?;
     assert!(!path.exists());
     let text = fs::read_to_string(&log_path)?;
     let started = text.find("command.quarantine.started");
@@ -1994,7 +2094,16 @@ async fn an_intent_that_cannot_be_written_leaves_the_file_and_writes_no_outcome(
     let mut env = rig.env.clone();
     env.running_audit = running;
     let failing: Box<SharedAuditFn> = Box::new(|_| Err(core_audit::error::AuditError::LogPoisoned));
-    guard(settle_quarantine(&env, &rig.state, "t1", &*failing, SEQUENCE, target)).await?;
+    guard(settle_quarantine(
+        &env,
+        &rig.state,
+        "t1",
+        &*failing,
+        SEQUENCE,
+        target,
+        &dead_ticket(&dead_sink(), CommandKind::Quarantine),
+    ))
+    .await?;
     assert!(path.exists());
     assert!(!vault_of(&rig).exists());
     assert!(fs::read_to_string(&log_path)?.is_empty());
@@ -2011,7 +2120,16 @@ async fn an_order_thread_that_cannot_start_audits_worker_unavailable_and_keeps_t
     let (audit, log_path) = audit_of(&rig)?;
     let mut env = rig.env.clone();
     env.order_spawn = refusing_spawn;
-    guard(settle_quarantine(&env, &rig.state, "t1", &*audit, SEQUENCE, target)).await?;
+    guard(settle_quarantine(
+        &env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        target,
+        &dead_ticket(&dead_sink(), CommandKind::Quarantine),
+    ))
+    .await?;
     assert!(path.exists());
     assert!(!vault_of(&rig).exists());
     let text = fs::read_to_string(&log_path)?;
@@ -2032,7 +2150,16 @@ async fn an_order_closure_dropped_unrun_is_worker_lost() -> TestResult {
     let (audit, log_path) = audit_of(&rig)?;
     let mut env = rig.env.clone();
     env.order_spawn = dropping_spawn;
-    guard(settle_quarantine(&env, &rig.state, "t1", &*audit, SEQUENCE, target)).await?;
+    guard(settle_quarantine(
+        &env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        target,
+        &dead_ticket(&dead_sink(), CommandKind::Quarantine),
+    ))
+    .await?;
     assert!(path.exists());
     let text = fs::read_to_string(&log_path)?;
     assert!(text.contains(WORD_WORKER_LOST) && !text.contains("quarantined"));
@@ -2048,7 +2175,16 @@ async fn an_order_that_unwinds_is_worker_lost_with_no_entry() -> TestResult {
     let (audit, log_path) = audit_of(&rig)?;
     let mut env = rig.env.clone();
     env.step = unwinding_step;
-    guard(settle_quarantine(&env, &rig.state, "t1", &*audit, SEQUENCE, target)).await?;
+    guard(settle_quarantine(
+        &env,
+        &rig.state,
+        "t1",
+        &*audit,
+        SEQUENCE,
+        target,
+        &dead_ticket(&dead_sink(), CommandKind::Quarantine),
+    ))
+    .await?;
     let text = fs::read_to_string(&log_path)?;
     assert!(text.contains("command.quarantine.started") && text.contains(WORD_WORKER_LOST));
     assert!(!text.contains("quarantined") && !text.contains("\"entry\""));
@@ -2095,7 +2231,16 @@ async fn an_outcome_that_cannot_be_audited_after_the_intent_is_logged_not_fatal(
             Err(core_audit::error::AuditError::LogPoisoned)
         }
     });
-    guard(settle_quarantine(&rig.env, &rig.state, "t1", &*intent_only, SEQUENCE, target)).await?;
+    guard(settle_quarantine(
+        &rig.env,
+        &rig.state,
+        "t1",
+        &*intent_only,
+        SEQUENCE,
+        target,
+        &dead_ticket(&dead_sink(), CommandKind::Quarantine),
+    ))
+    .await?;
     assert!(!path.exists());
     let text = fs::read_to_string(&log_path)?;
     assert!(text.contains("command.quarantine.started") && !text.contains("quarantined"));

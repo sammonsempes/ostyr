@@ -1,4 +1,5 @@
-use crate::model::StateDir;
+use crate::dispatch::publish_outcome;
+use crate::model::{OutcomeTicket, StateDir};
 use crate::quarantine::{
     command_entry, discard, discard_leaf, fault, identity_of, open_vault, pin, protected_directories, run_on_order_thread, split_path, walk, Fault,
     QuarantineEnv, Step, WORD_DIGEST, WORD_INVALID, WORD_NO_SUCH_FILE,
@@ -462,12 +463,13 @@ pub async fn settle_restore(
     audit: &core_config::types::SharedAuditFn,
     sequence: u64,
     target: RestoreTarget,
+    ticket: &OutcomeTicket<'_>,
 ) {
     let intent = audit(restore_started_record(tenant, sequence, target.entry));
     if let Err(error) = intent {
         tracing::error!(sequence, %error, "restore intent not recorded, order not run");
     } else {
-        run_settled_restore(env, state, tenant, audit, sequence, target).await;
+        run_settled_restore(env, state, tenant, audit, sequence, target, ticket).await;
     }
 }
 
@@ -480,6 +482,7 @@ pub async fn run_settled_restore(
     audit: &core_config::types::SharedAuditFn,
     sequence: u64,
     target: RestoreTarget,
+    ticket: &OutcomeTicket<'_>,
 ) {
     let result = run_restore(env, state, &target).await;
     let word = result.as_ref().map_or_else(|failed| failed.word, |_done| WORD_RESTORED);
@@ -487,4 +490,5 @@ pub async fn run_settled_restore(
     audit(restore_record(tenant, sequence, target.entry, &result))
         .inspect_err(|error| tracing::error!(%error, "command audit failed"))
         .ok();
+    publish_outcome(ticket, result.as_ref().map(|_done| ()).map_err(|failed| failed.word)).await;
 }

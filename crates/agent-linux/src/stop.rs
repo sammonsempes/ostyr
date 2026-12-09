@@ -1,6 +1,7 @@
 use crate::cursor::{open_state_file, read_state_text, remove_stale, set_aside, write_state_text};
+use crate::dispatch::publish_outcome;
 use crate::error::SourceError;
-use crate::model::{CommandSpec, StateDir, AGENT_UNIT_NAME, SYSTEMCTL_PATH};
+use crate::model::{CommandSpec, OutcomeTicket, StateDir, AGENT_UNIT_NAME, SYSTEMCTL_PATH};
 use crate::reboot::{is_systemd, wall_seconds, MAX_SHUTDOWN_OUTPUT_BYTES};
 use crate::sensor::run_spec_deadline;
 use crate::spool::append_locked;
@@ -362,11 +363,20 @@ pub async fn authorise_stop(
 
 
 /// Settles a Stop on the admin worker: on success the agent ends (flag first, then the notification); on any failure the marker is removed, the refusal audited and spooled, and the latch released so later orders run.
-pub async fn settle_stop(env: &StopEnv, state: &StateDir, tenant: &str, audit: &SharedAuditFn, sequence: u64, resume_after_seconds: u32) {
+pub async fn settle_stop(
+    env: &StopEnv,
+    state: &StateDir,
+    tenant: &str,
+    audit: &SharedAuditFn,
+    sequence: u64,
+    resume_after_seconds: u32,
+    ticket: &OutcomeTicket<'_>,
+) {
     let result = authorise_stop(env, state, tenant, audit, sequence, resume_after_seconds).await;
     tracing::info!(sequence, authorised = result.is_ok(), "stop settled");
     match result {
         Ok(()) => {
+            publish_outcome(ticket, Ok(())).await;
             env.authorised_end.store(true, Ordering::SeqCst);
             env.end_requested.notify_one();
         }
@@ -375,6 +385,7 @@ pub async fn settle_stop(env: &StopEnv, state: &StateDir, tenant: &str, audit: &
             audit(stop_entry(tenant, sequence, &Err(word)))
                 .inspect_err(|error| tracing::error!(%error, "stop audit failed"))
                 .ok();
+            publish_outcome(ticket, Err(word)).await;
             spool_tamper(env, TAMPER_STOP_REFUSED, Some(sequence), Some(word))
                 .inspect_err(|error| tracing::error!(%error, "stop refusal not spooled"))
                 .ok();

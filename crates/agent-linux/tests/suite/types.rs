@@ -24,3 +24,6 @@ pub type LoggedAudit = (
     std::sync::Arc<core_config::types::SharedAuditFn>,
     std::path::PathBuf,
 );
+
+
+pub type AuditSeen = std::sync::Arc<parking_lot::Mutex<Vec<(String, usize)>>>;
