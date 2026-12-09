@@ -1,17 +1,20 @@
+use crate::blocking::{on_thread, OUTCOME_SITE, OUTCOME_THREAD};
 use crate::error::IsolationError;
 use crate::isolation::{is_absent, isolate, list_arguments, status_audited, IsolationEnv};
 use crate::kill::{attempt, kill_entry, KillEnv, KillNotes, KillTarget, INVALID_PID};
-use crate::model::{Endpoint, IsolationSettings, LinuxFile, StateDir};
+use crate::model::{Endpoint, IsolationSettings, LinuxFile, OutcomeSink, Paths, StateDir};
 use crate::quarantine::{settle_quarantine, QuarantineEnv, QuarantineTarget};
 use crate::reboot::{reboot_entry, schedule, RebootEnv, RebootTarget};
 use crate::restore::{settle_restore, RestoreTarget};
 use crate::settings::invalid_isolation_settings;
+use crate::spool::append_within;
 use crate::stop::{settle_stop, StopEnv};
-use crate::types::NftFn;
-use agent_channel::model::ExecuteRefusal;
+use crate::types::{NftFn, SharedSource};
+use agent_channel::model::{CommandKind, ExecuteRefusal};
+use agent_channel::outcome::outcome_line;
 use agent_channel::types::ExecuteFn;
 use agent_command::action::valid_boot_id;
-use agent_command::model::{Action, Command, BOOT_ID_LENGTH};
+use agent_command::model::{Action, Command, KeyClass, BOOT_ID_LENGTH};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::parse::{parse_document, read_file};
 use core_config::types::SharedAuditFn;
@@ -20,7 +23,7 @@ use sha2::{Digest, Sha256};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use time::OffsetDateTime;
 use tokio::sync::mpsc::error::TrySendError;
@@ -86,6 +89,8 @@ pub enum AdminKind {
 pub struct AdminOrder {
     pub kind: AdminKind,
     pub sequence: u64,
+    pub key_class: KeyClass,
+    pub issued_at: u64,
 }
 
 
@@ -103,6 +108,7 @@ pub struct AdminEnv<'a> {
     pub reboot: &'a RebootEnv,
     pub stop: &'a StopEnv,
     pub quarantine: &'a QuarantineEnv,
+    pub outcomes: &'a OutcomeSink,
 }
 
 
@@ -165,6 +171,8 @@ pub fn order_of(command: &Command) -> Option<AdminOrder> {
     kind.map(|accepted| AdminOrder {
         kind: accepted,
         sequence: command.sequence,
+        key_class: command.key_class,
+        issued_at: command.issued_at,
     })
 }
 
@@ -270,16 +278,97 @@ pub async fn run_order(env: &AdminEnv<'_>, order: &AdminOrder) -> Result<String,
 }
 
 
-/// The fixed reason of a failure, never the error text.
+/// The fixed reason of a failure, never the error text; one arm per variant, so a new variant must be given its word.
 pub fn reason_of(error: &IsolationError) -> &'static str {
     match error {
         IsolationError::Config(_) => REASON_SETTINGS_UNREADABLE,
-        IsolationError::Settings(_) | IsolationError::NoEndpoints => REASON_SETTINGS_INVALID,
+        IsolationError::Settings(_) => REASON_SETTINGS_INVALID,
+        IsolationError::NoEndpoints => REASON_SETTINGS_INVALID,
         IsolationError::ChannelNotListed => REASON_ENDPOINT_NOT_LISTED,
         IsolationError::Mismatch(_) => REASON_MISMATCH,
         IsolationError::Timeout => REASON_TIMEOUT,
-        _ => REASON_FAILED,
+        IsolationError::Io(_) => REASON_FAILED,
+        IsolationError::TooLarge(_) => REASON_FAILED,
+        IsolationError::Exit { .. } => REASON_FAILED,
+        IsolationError::Utf8(_) => REASON_FAILED,
+        IsolationError::Json(_) => REASON_FAILED,
+        IsolationError::State(_) => REASON_FAILED,
+        IsolationError::Audit(_) => REASON_FAILED,
+        IsolationError::App(_) => REASON_FAILED,
+        IsolationError::Usage => REASON_FAILED,
     }
+}
+
+
+/// The kind of an admin order for the outcome line; total.
+pub fn command_kind(kind: &AdminKind) -> CommandKind {
+    match kind {
+        AdminKind::Ping => CommandKind::Ping,
+        AdminKind::CollectStatus => CommandKind::CollectStatus,
+        AdminKind::Isolate => CommandKind::Isolate,
+        AdminKind::Kill { .. } => CommandKind::Kill,
+        AdminKind::Reboot { .. } => CommandKind::Reboot,
+        AdminKind::Stop { .. } => CommandKind::Stop,
+        AdminKind::Quarantine(_) => CommandKind::Quarantine,
+        AdminKind::RestoreQuarantine(_) => CommandKind::RestoreQuarantine,
+    }
+}
+
+
+/// The result an outcome line reports: success, or the same fixed word the audit carries; the status text never travels.
+pub fn outcome_result(outcome: &Result<String, IsolationError>) -> Result<(), &'static str> {
+    outcome.as_ref().map(|_text| ()).map_err(reason_of)
+}
+
+
+/// The sink of the admin worker: the same lock, paths and live settings as the other event sources, never a second spool.
+pub fn outcome_sink(paths: &Paths, settings: &SharedSource) -> OutcomeSink {
+    OutcomeSink {
+        settings: Arc::clone(settings),
+        lock: Arc::clone(&paths.lock),
+        spool: paths.spool.clone(),
+        sending: paths.sending.clone(),
+        now: OffsetDateTime::now_utc,
+        failed: AtomicU64::new(0),
+        spawn: paths.spawn,
+    }
+}
+
+
+/// Counts a lost outcome line and names it: one warning for the order, one more when the total reaches a power of two.
+pub fn note_lost_outcome(sink: &OutcomeSink, kind: &'static str, sequence: u64, why: &'static str) {
+    let total = sink.failed.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+    tracing::warn!(kind, sequence, why, "command outcome line not written");
+    if total.is_power_of_two() {
+        tracing::warn!(total, "command outcome lines lost so far");
+    }
+}
+
+
+/// Appends the outcome line on its own thread (the lock wait can last about 90 s); a full spool, a failed append or a lost thread is counted and logged, never retried.
+pub async fn publish_outcome(sink: &OutcomeSink, order: &AdminOrder, result: Result<(), &'static str>) {
+    let kind = kind_name(&order.kind);
+    let line = outcome_line(
+        command_kind(&order.kind),
+        order.key_class,
+        order.sequence,
+        order.issued_at,
+        result,
+        (sink.now)(),
+    );
+    let max_bytes = sink.settings.load().max_spool_bytes;
+    let (lock, spool, sending) = (Arc::clone(&sink.lock), sink.spool.clone(), sink.sending.clone());
+    let written = on_thread(sink.spawn, OUTCOME_SITE, OUTCOME_THREAD, move || {
+        append_within(&lock, &spool, &sending, max_bytes, &[line])
+    })
+    .await;
+    let lost = match written {
+        Ok(Ok(true)) => None,
+        Ok(Ok(false)) => Some("spool_full"),
+        Ok(Err(_)) => Some("append_failed"),
+        Err(_) => Some("worker_unavailable"),
+    };
+    lost.iter().for_each(|why| note_lost_outcome(sink, kind, order.sequence, why));
 }
 
 
@@ -407,6 +496,7 @@ pub async fn settle_admin(env: &AdminEnv<'_>, order: &AdminOrder) {
     if order.kind == AdminKind::Isolate && outcome.is_ok() {
         env.restart.notify_one();
     }
+    publish_outcome(env.outcomes, order, outcome_result(&outcome)).await;
 }
 
 

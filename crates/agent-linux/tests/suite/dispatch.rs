@@ -6,17 +6,20 @@ use agent_channel::model::ExecuteRefusal;
 use agent_command::model::{Action, Command, KeyClass, BOOT_ID_LENGTH, NONCE_LENGTH};
 use agent_linux::cursor::open_state_dir;
 use agent_linux::dispatch::{
-    admin_execute_fn, admin_queue, channel_listed, command_entry, endpoint_socket, kind_name, order_of, queue_order, read_settings, reason_of,
-    run_admin_worker, run_order, run_with_admin, until_end, AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE,
+    admin_execute_fn, admin_queue, channel_listed, command_entry, command_kind, endpoint_socket, kind_name, note_lost_outcome, order_of,
+    outcome_result, outcome_sink, publish_outcome, queue_order, read_settings, reason_of, run_admin_worker, run_order, run_with_admin, until_end,
+    AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE,
 };
 use agent_linux::error::IsolationError;
 use agent_linux::kill::{production_kill_env, read_self_cgroup_file, KillEnv, INVALID_PID};
-use agent_linux::model::{Endpoint, IsolationSettings, StateDir};
+use agent_linux::model::{Endpoint, IsolationSettings, OutcomeSink, SourceSettings, StateDir};
 use agent_linux::nft::run_nft_deadline;
-use agent_linux::quarantine::{production_quarantine_env, QuarantineEnv};
+use agent_linux::quarantine::{production_quarantine_env, QuarantineEnv, QuarantineTarget};
 use agent_linux::reboot::{production_reboot_env, RebootEnv};
+use agent_linux::restore::RestoreTarget;
 use agent_linux::stop::{production_stop_env, StopEnv};
 use agent_linux::types::{NftFn, NftFuture, SpoolLock};
+use arc_swap::ArcSwap;
 use core_audit::log::open_file_log;
 use core_config::types::SharedAuditFn;
 use serde_json::Value;
@@ -24,11 +27,36 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
+use time::OffsetDateTime;
 use tokio::sync::Notify;
+
+
+const FIXED_UNIX: i64 = 1_700_000_000;
+
+
+const FIXED_TEXT: &str = "2023-11-14T22:13:20Z";
+
+
+const HANG_GUARD_OUTCOME_SECONDS: u64 = 120;
+
+
+const VARIANT_COUNT: usize = 15;
+
+
+const KIND_COUNT: usize = 8;
+
+
+const INVALID_UTF8_BYTE: u8 = 0xff;
+
+
+const FOURTH: u64 = 4;
+
+
+const FIFTH: u64 = 5;
 
 
 const NFT: &str = "/usr/sbin/nft";
@@ -83,6 +111,7 @@ struct Rig {
     reboot: RebootEnv,
     stop: StopEnv,
     quarantine: QuarantineEnv,
+    outcomes: OutcomeSink,
 }
 
 
@@ -90,6 +119,15 @@ fn rig(settings_text: &str) -> Result<Rig, Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     let state = open_state_dir(&dir.path().join("cursor"))?;
     let dir_spool = dir.path().join("spool");
+    let outcomes = OutcomeSink {
+        settings: Arc::new(ArcSwap::from_pointee(SourceSettings::default())),
+        lock: SpoolLock::default(),
+        spool: dir.path().join("events"),
+        sending: dir.path().join("events.sending"),
+        now: fixed_now,
+        failed: AtomicU64::new(0),
+        spawn: agent_channel::blocking::spawn_named,
+    };
     let log = Arc::new(open_file_log(&dir.path().join("audit"))?);
     fs::write(
         dir.path().join("linux.yaml"),
@@ -104,6 +142,7 @@ fn rig(settings_text: &str) -> Result<Rig, Box<dyn std::error::Error>> {
         state,
         audit: shared_log_audit(&log),
         restart: Notify::new(),
+        outcomes,
         kill: production_kill_env(read_self_cgroup_file),
         reboot: RebootEnv {
             now: Box::new(|| None),
@@ -114,6 +153,30 @@ fn rig(settings_text: &str) -> Result<Rig, Box<dyn std::error::Error>> {
             now: Box::new(|| None),
             ..production_stop_env(dir_spool, SpoolLock::default(), || "2026-12-02T00:00:00Z".to_owned())
         },
+    })
+}
+
+
+fn fixed_now() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(FIXED_UNIX).unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+
+fn event_lines(rig: &Rig) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
+    match fs::read_to_string(&rig.outcomes.spool) {
+        Ok(text) => text.lines().map(|line| Ok(serde_json::from_str(line)?)).collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+
+fn expected_line(kind: &str, sequence: u64, outcome: &str, reason: &str) -> Value {
+    serde_json::json!({
+        "@timestamp": FIXED_TEXT,
+        "ecs": { "version": core_audit::ecs::ECS_VERSION },
+        "event": { "kind": "event", "category": ["host"], "type": ["info"], "dataset": "ostyr.agent.command", "outcome": outcome },
+        "agent": { "command": { "kind": kind, "key_class": "routine", "sequence": sequence, "issued_at": 0, "reason": reason } },
     })
 }
 
@@ -132,6 +195,7 @@ fn env<'a>(rig: &'a Rig, run: NftFn, channel: &'a [SocketAddr]) -> AdminEnv<'a> 
         reboot: &rig.reboot,
         stop: &rig.stop,
         quarantine: &rig.quarantine,
+        outcomes: &rig.outcomes,
     }
 }
 
@@ -142,7 +206,12 @@ fn addresses(texts: &[&str]) -> Result<Vec<SocketAddr>, std::net::AddrParseError
 
 
 fn order(kind: AdminKind, sequence: u64) -> AdminOrder {
-    AdminOrder { kind, sequence }
+    AdminOrder {
+        kind,
+        sequence,
+        key_class: KeyClass::Routine,
+        issued_at: 0,
+    }
 }
 
 
@@ -1174,5 +1243,292 @@ async fn an_authorised_stop_ends_the_producers_once_it_is_settled_and_audited() 
             "-".to_owned()
         )]
     );
+    Ok(())
+}
+
+
+async fn settle_one(rig: &Rig, run: NftFn, channel: &[SocketAddr], kind: AdminKind, sequence: u64) {
+    let env = env(rig, run, channel);
+    agent_linux::dispatch::settle_admin(&env, &order(kind, sequence)).await;
+}
+
+
+#[tokio::test]
+async fn each_admin_kind_and_result_spools_one_line_with_its_fixed_reason() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let unlisted = addresses(&[RELAY_CHANNEL])?;
+    settle_one(&rig, fake_nft, &channel, AdminKind::Ping, FIRST).await;
+    settle_one(&rig, fake_nft, &channel, AdminKind::CollectStatus, SECOND).await;
+    settle_one(&rig, fake_nft, &channel, AdminKind::Isolate, THIRD).await;
+    settle_one(&rig, fake_nft, &unlisted, AdminKind::Isolate, FOURTH).await;
+    fs::remove_file(&rig.settings)?;
+    settle_one(&rig, fake_nft, &channel, AdminKind::CollectStatus, FIFTH).await;
+    assert_eq!(
+        event_lines(&rig)?,
+        vec![
+            expected_line("ping", FIRST, "success", "ok"),
+            expected_line("collect_status", SECOND, "success", "ok"),
+            expected_line("isolate", THIRD, "success", "ok"),
+            expected_line("isolate", FOURTH, "failure", "channel_endpoint_not_listed"),
+            expected_line("collect_status", FIFTH, "failure", "settings_unreadable"),
+        ]
+    );
+    assert_eq!(rig.outcomes.failed.load(Ordering::SeqCst), 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_line_never_carries_the_status_text_or_the_settings_digest() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    settle_one(&rig, fake_nft, &channel, AdminKind::Isolate, FIRST).await;
+    let digest = format!("{:x}", Sha256::digest(fs::read_to_string(&rig.settings)?.as_bytes()));
+    let spooled = fs::read_to_string(&rig.outcomes.spool)?;
+    assert!(!spooled.contains(&digest));
+    assert!(!spooled.contains("settings_sha256"));
+    assert!(!spooled.contains("isolated"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_line_follows_the_audit_record_and_a_failing_audit_still_writes_it() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let spool = rig.outcomes.spool.clone();
+    let seen_before_audit = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let witness = Arc::clone(&seen_before_audit);
+    let recording: Box<SharedAuditFn> = Box::new(move |_entry| {
+        witness.lock().push(spool.exists());
+        Err(core_audit::error::AuditError::LogPoisoned)
+    });
+    let broken = AdminEnv {
+        audit: &*recording,
+        ..env(&rig, fake_nft, &channel)
+    };
+    agent_linux::dispatch::settle_admin(&broken, &order(AdminKind::Ping, FIRST)).await;
+    assert_eq!(*seen_before_audit.lock(), vec![false]);
+    assert_eq!(event_lines(&rig)?, vec![expected_line("ping", FIRST, "success", "ok")]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_restart_is_notified_before_the_line_can_delay_it() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let lock = Arc::clone(&rig.outcomes.lock);
+    let (held_sender, held) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _held = lock.lock();
+        held_sender.send(()).map_err(|error| error.to_string())?;
+        released.recv().map_err(|error| error.to_string())?;
+        Ok::<(), String>(())
+    });
+    held.recv_timeout(Duration::from_secs(HANG_GUARD_OUTCOME_SECONDS))?;
+    let settle = settle_one(&rig, fake_nft, &channel, AdminKind::Isolate, FIRST);
+    let probe = async {
+        let notified = restart_pending(&rig.restart).await;
+        release.send(())?;
+        Ok::<bool, std::sync::mpsc::SendError<()>>(notified)
+    };
+    let (_, probed) = tokio::time::timeout(Duration::from_secs(HANG_GUARD_OUTCOME_SECONDS), async { tokio::join!(settle, probe) }).await?;
+    let notified = probed?;
+    holder.join().map_err(|_panic| "holder panicked")??;
+    assert!(notified);
+    assert_eq!(event_lines(&rig)?.len(), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_full_spool_loses_the_line_only_and_the_cap_is_read_live() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    rig.outcomes.settings.store(Arc::new(SourceSettings {
+        max_spool_bytes: 1,
+        ..SourceSettings::default()
+    }));
+    settle_one(&rig, fake_nft, &channel, AdminKind::Isolate, FIRST).await;
+    assert!(event_lines(&rig)?.is_empty());
+    assert_eq!(rig.outcomes.failed.load(Ordering::SeqCst), 1);
+    assert!(restart_pending(&rig.restart).await);
+    assert_eq!(commands_of(&records(&rig)?).len(), 1);
+    rig.outcomes.settings.store(Arc::new(SourceSettings::default()));
+    settle_one(&rig, fake_nft, &channel, AdminKind::Ping, SECOND).await;
+    assert_eq!(event_lines(&rig)?.len(), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_unwritable_spool_loses_the_line_only() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    fs::create_dir(&rig.outcomes.spool)?;
+    settle_one(&rig, fake_nft, &channel, AdminKind::Isolate, FIRST).await;
+    assert_eq!(rig.outcomes.failed.load(Ordering::SeqCst), 1);
+    assert!(restart_pending(&rig.restart).await);
+    assert_eq!(commands_of(&records(&rig)?).len(), 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refused_or_lost_thread_loses_the_line_only() -> TestResult {
+    let _logging = scoped_logging();
+    let mut rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    rig.outcomes.spawn = crate::spawn::refuse;
+    settle_one(&rig, fake_nft, &channel, AdminKind::Ping, FIRST).await;
+    rig.outcomes.spawn = crate::spawn::drop_job;
+    settle_one(&rig, fake_nft, &channel, AdminKind::Ping, SECOND).await;
+    assert_eq!(rig.outcomes.failed.load(Ordering::SeqCst), SECOND);
+    assert!(event_lines(&rig)?.is_empty());
+    assert_eq!(commands_of(&records(&rig)?).len(), SECOND as usize);
+    Ok(())
+}
+
+
+#[test]
+fn the_loss_counter_is_logged_once_per_power_of_two() -> TestResult {
+    let rig = rig(GOOD)?;
+    let logs = crate::support::captured_logs(|| {
+        (0..THIRD).for_each(|sequence| note_lost_outcome(&rig.outcomes, "ping", sequence, "spool_full"));
+    })?;
+    assert_eq!(logs.matches("command outcome line not written").count(), THIRD as usize);
+    assert_eq!(logs.matches("lost so far").count(), SECOND as usize);
+    assert!(logs.contains("spool_full"));
+    Ok(())
+}
+
+
+#[test]
+fn the_builder_shares_the_lock_the_paths_and_the_live_settings_of_the_other_sources() -> TestResult {
+    let setup = crate::support::setup()?;
+    let shared = Arc::new(ArcSwap::from_pointee(SourceSettings::default()));
+    let sink = outcome_sink(&setup.paths, &shared);
+    assert!(Arc::ptr_eq(&sink.lock, &setup.paths.lock));
+    assert!(Arc::ptr_eq(&sink.settings, &shared));
+    assert_eq!(
+        (sink.spool.clone(), sink.sending.clone()),
+        (setup.paths.spool.clone(), setup.paths.sending.clone())
+    );
+    assert!((sink.now)() > fixed_now());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_production_sink_follows_a_reload_that_shrinks_the_cap() -> TestResult {
+    let _logging = scoped_logging();
+    let setup = crate::support::setup()?;
+    let shared = Arc::new(ArcSwap::from_pointee(SourceSettings::default()));
+    let sink = outcome_sink(&setup.paths, &shared);
+    let queued = order(AdminKind::Ping, FIRST);
+    publish_outcome(&sink, &queued, Ok(())).await;
+    shared.store(Arc::new(SourceSettings {
+        max_spool_bytes: 1,
+        ..SourceSettings::default()
+    }));
+    publish_outcome(&sink, &queued, Ok(())).await;
+    assert_eq!(crate::support::lines(&setup.paths.spool)?.len(), 1);
+    assert_eq!(sink.failed.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+
+fn every_variant() -> Result<Vec<(IsolationError, &'static str)>, Box<dyn std::error::Error>> {
+    let invalid = vec![INVALID_UTF8_BYTE];
+    let bad_utf8 = std::str::from_utf8(&invalid).err().ok_or("utf8")?;
+    let bad_json = serde_json::from_str::<Value>("x").err().ok_or("json")?;
+    Ok(vec![
+        (IsolationError::Io(std::io::Error::from(std::io::ErrorKind::NotFound)), "failed"),
+        (IsolationError::Timeout, "nft_timeout"),
+        (IsolationError::TooLarge(1), "failed"),
+        (exit("x"), "failed"),
+        (IsolationError::Utf8(bad_utf8), "failed"),
+        (IsolationError::Json(bad_json), "failed"),
+        (IsolationError::NoEndpoints, "settings_invalid"),
+        (IsolationError::ChannelNotListed, "channel_endpoint_not_listed"),
+        (IsolationError::Mismatch("x".to_owned()), "table_mismatch"),
+        (
+            IsolationError::State(agent_linux::error::SourceError::NotRegular(PathBuf::from("/x"))),
+            "failed",
+        ),
+        (
+            IsolationError::Config(core_config::error::ConfigError::TooLarge {
+                file: "x".to_owned(),
+                max: 1,
+            }),
+            "settings_unreadable",
+        ),
+        (IsolationError::Audit(core_audit::error::AuditError::LogPoisoned), "failed"),
+        (
+            IsolationError::App(agent_channel::error::AppError::Audit(core_audit::error::AuditError::LogPoisoned)),
+            "failed",
+        ),
+        (IsolationError::Settings("x".to_owned()), "settings_invalid"),
+        (IsolationError::Usage, "failed"),
+    ])
+}
+
+
+#[test]
+fn every_isolation_error_has_one_word_shared_by_the_audit_and_the_line() -> TestResult {
+    let queued = order(AdminKind::Isolate, FIRST);
+    let variants = every_variant()?;
+    assert_eq!(variants.len(), VARIANT_COUNT);
+    for (error, word) in variants {
+        let outcome: Result<String, IsolationError> = Err(error);
+        assert_eq!(outcome_result(&outcome), Err(word));
+        let entry = command_entry("t1", &queued, &outcome, None);
+        assert_eq!(entry.parameters.get("reason").map(String::as_str), Some(word));
+    }
+    assert_eq!(outcome_result(&Ok("text".to_owned())), Ok(()));
+    Ok(())
+}
+
+
+#[test]
+fn every_order_kind_has_the_outcome_kind_with_its_own_name() -> TestResult {
+    let kinds = vec![
+        AdminKind::Ping,
+        AdminKind::CollectStatus,
+        AdminKind::Isolate,
+        AdminKind::Kill {
+            pid: 1,
+            start_ticks: 1,
+            boot_id: [0; BOOT_ID_LENGTH],
+        },
+        AdminKind::Reboot {
+            prompt_user: false,
+            deadline: 0,
+            issued_at: 0,
+        },
+        AdminKind::Stop { resume_after_seconds: 1 },
+        AdminKind::Quarantine(QuarantineTarget {
+            path: "/p".to_owned(),
+            sha256: String::new(),
+            size: 1,
+        }),
+        AdminKind::RestoreQuarantine(RestoreTarget {
+            entry: 1,
+            sha256: String::new(),
+        }),
+    ];
+    assert_eq!(kinds.len(), KIND_COUNT);
+    for kind in &kinds {
+        assert_eq!(agent_channel::outcome::kind_word(command_kind(kind)), kind_name(kind));
+    }
     Ok(())
 }
