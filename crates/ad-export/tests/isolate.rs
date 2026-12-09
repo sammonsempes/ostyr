@@ -5,8 +5,8 @@ mod types;
 
 use ad_export::error::ChildError;
 use ad_export::isolate::{
-    require_waitable, run_frame, run_frame_with, run_isolated, sigchld_ignored, spawn_child, Isolation, Limits, PRLIMIT_PROGRAM, PROC_STATUS,
-    REPLY_MAX_BYTES,
+    check_programs, require_waitable, run_frame, run_frame_with, run_isolated, sigchld_ignored, spawn_child, Isolation, Limits, PRLIMIT_PROGRAM,
+    PROC_STATUS, REPLY_MAX_BYTES,
 };
 use ad_export::request::{encode_frame, Reply, Request};
 use std::fs;
@@ -492,5 +492,26 @@ fn a_binary_run_with_sigchld_ignored_reports_child_unwaitable() -> TestResult {
     assert!(!output.status.success());
     let normal = Command::new(env!("CARGO_BIN_EXE_ad_export")).arg("echo").arg("hello").output()?;
     assert_eq!(String::from_utf8(normal.stdout)?.trim(), "ok hello");
+    Ok(())
+}
+
+
+#[test]
+fn the_start_check_accepts_the_real_programs_and_refuses_a_missing_one() -> TestResult {
+    let good = Isolation {
+        prlimit: PathBuf::from(PRLIMIT_PROGRAM),
+        program: PathBuf::from(env!("CARGO_BIN_EXE_ad_export")),
+    };
+    assert_eq!(check_programs(&good), Ok(()));
+    let no_prlimit = Isolation {
+        prlimit: PathBuf::from("/nonexistent/prlimit"),
+        ..good.clone()
+    };
+    assert_eq!(check_programs(&no_prlimit), Err(ChildError::Program));
+    let no_program = Isolation {
+        program: PathBuf::from("/nonexistent/program"),
+        ..good
+    };
+    assert_eq!(check_programs(&no_program), Err(ChildError::Program));
     Ok(())
 }

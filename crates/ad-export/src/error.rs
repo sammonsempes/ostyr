@@ -75,3 +75,21 @@ pub enum EntryError {
     #[error("the outcome could not be written: {0}")]
     Write(#[from] std::io::Error),
 }
+
+
+/// Why the service did not run: each text is fixed or names a settings field, never a value.
+#[derive(Debug, Error)]
+pub enum ServiceError {
+    #[error("usage: ostyr-ad-export <settings.yaml>")]
+    Usage,
+    #[error("refused: the exporter must not run as root")]
+    Root,
+    #[error("program_refused: an isolation program is not trusted")]
+    ProgramRefused,
+    #[error("the signals could not be armed: {0}")]
+    Signals(#[source] std::io::Error),
+    #[error("{0}")]
+    Settings(#[from] core_config::error::ConfigError),
+    #[error("logging could not start")]
+    Logging,
+}

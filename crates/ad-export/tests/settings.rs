@@ -17,7 +17,7 @@ use types::TestResult;
 const TWO_TENANTS: usize = 2;
 
 
-const INTERVAL: u64 = 3600;
+const INTERVAL: u64 = 86_400;
 
 
 const LONG_HOST_FILL: usize = 250;
@@ -69,7 +69,7 @@ const TOP: [(&str, &str); 5] = [
     ("audit_file", "/var/log/ad-export/audit.log"),
     ("secrets_dir", "/etc/ostyr/secrets"),
     ("age_key_file", "/etc/ostyr/age.key"),
-    ("interval_seconds", "3600"),
+    ("interval_seconds", "86400"),
     ("deadline_seconds", "600"),
 ];
 
@@ -438,4 +438,33 @@ fn the_file_is_read_through_one_capped_regular_open() -> TestResult {
 #[test]
 fn a_bracketed_ipv6_url_is_refused_at_load() -> TestResult {
     refused_field("ldaps_url", "ldaps://[::1]:636", "settings.tenants[0].ldaps_url")
+}
+
+
+const SIX_TENANTS: usize = 6;
+
+
+const EXACT_DEADLINE: &str = "565";
+
+
+const OVER_DEADLINE: &str = "566";
+
+
+fn six_tenants_at(deadline: &str) -> String {
+    let tenants: String = (0..SIX_TENANTS).map(|i| good_tenant(&format!("t{i}"))).collect();
+    top_document("deadline_seconds", deadline, &tenants).replace("86400", "3600")
+}
+
+
+#[test]
+fn the_round_bound_is_tenants_times_sops_deadline_plus_deadline_plus_grace() -> TestResult {
+    assert_eq!(
+        parse_ad_export_settings(&six_tenants_at(EXACT_DEADLINE), FILE)?.tenants.len(),
+        SIX_TENANTS
+    );
+    let text = refusal(&six_tenants_at(OVER_DEADLINE))?;
+    assert!(text.contains("settings.deadline_seconds"));
+    assert!(text.contains("6 tenants"));
+    assert!(text.contains("settings.interval_seconds"));
+    Ok(())
 }
