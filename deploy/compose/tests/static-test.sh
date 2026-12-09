@@ -352,7 +352,7 @@ readonly LAB_DATA_MANIFEST="$COMPOSE_DIR/../../lab/images/waf-crowdsec/data-file
 readonly WHITELIST_DATA_FILES='cloudflare_ip6s\.txt|cloudflare_ips\.txt|google_special_crawlers_ipv4\.txt|google_special_crawlers_ipv6\.txt|ip_seo_bots\.txt|rdns_seo_bots\.regex|rdns_seo_bots\.txt'
 readonly CROWDSEC_DEB_DIGEST=d534ad21e6eed3d82a8fd748fa19f34970e95bfccd99735c0ebebcbad1e6366e
 readonly CROWDSEC_HUB_INDEX_DIGEST=f56e45c64a3fcaabf8e8487cfe1360f1d70f67a77c8e8ebf7d9cb5e9ac5f4472
-readonly CROWDSEC_DOCKERFILE_DIGEST=148ef08e0ab41c8c64ea9dfb6b4ade8e672483403e91c1c33508ee4b6dbc2c82
+readonly CROWDSEC_DOCKERFILE_DIGEST=82b80d44cfeded5c95d9fb7814dee6b69cbfb48ed86a4f3b66e0ffc6798bb914
 readonly CROWDSEC_CONFIG_DIGEST=090e082956cda7334c2e3885b6052672a1c126fdb2de509a33a8019ab2bc00b2
 readonly CROWDSEC_PROFILES_DIGEST=90c74b8445487a51c5fedb5a79394a5db8385441182d1e3f7f90e6a5718a5cfc
 readonly CROWDSEC_CONSOLE_DIGEST=579db4ec8d0ef669bb11c6f88a198952cf8c356a09aab799c271c22f39dfadae
@@ -385,6 +385,17 @@ crowdsec_image_is_pinned() {
         && grep -qxF '    docker build -t ostyr-crowdsec:local "$OUT_DIR/crowdsec"' "$BUILD_FILE" && grep -qxF 'readonly CROWDSEC_DEB_PIN_ROW=waf-crowdsec-deb' "$BUILD_FILE" \
         && [[ "$(diff <(grep -v -e GeoLite2 -E -e "/($WHITELIST_DATA_FILES)\$" "$LAB_DATA_MANIFEST") "$CROWDSEC_CONFIG_DIR/data-files.sha256" | wc -l)" -eq 0 ]] \
         && [[ "$(wc -l <"$CROWDSEC_BASELINE_FILE")" -gt 1 && "$(head -n 1 "$CROWDSEC_BASELINE_FILE")" == 'name,status,version,description,type' ]]
+}
+
+crowdsec_copies_have_a_mode() {
+    local chmod_line last_copy chmod_at name
+    chmod_line="$(grep -E '^RUN chmod 0644 ' "$CROWDSEC_DOCKERFILE")"
+    last_copy="$(grep -n '^COPY .*/etc/crowdsec/' "$CROWDSEC_DOCKERFILE" | tail -n 1 | cut -d: -f1)"
+    chmod_at="$(grep -n '^RUN chmod 0644 ' "$CROWDSEC_DOCKERFILE" | cut -d: -f1)"
+    [[ "$(grep -c '^RUN chmod 0644 ' "$CROWDSEC_DOCKERFILE")" -eq 1 && "$(grep -c '^COPY .*/etc/crowdsec/' "$CROWDSEC_DOCKERFILE")" -eq 3 && "$chmod_at" -gt "$last_copy" ]] \
+        && for name in /etc/crowdsec/config.yaml /etc/crowdsec/profiles.yaml /etc/crowdsec/console.yaml /etc/crowdsec/acquis.d/appsec.yaml /etc/crowdsec/acquis.d/caddy.yaml /etc/crowdsec/parsers/s00-raw/non-syslog.yaml; do
+            [[ " $chmod_line " == *" $name "* ]] || return 1
+        done
 }
 
 crowdsec_offline() {
@@ -2432,6 +2443,7 @@ expect "build.sh refuses a Go toolchain whose SHA-256 differs from the pins.tsv 
 expect "build.sh makes the WAF state directories 0700 and bootstrap.json 0644 under umask 022 and 077 (the real staging function run in scratch)" waf_state_dirs_are_private
 expect "the real init.sh writes secrets/waf with the golden routes and settings, a P-256 front certificate for the host alone, exact owners, modes and links, and refuses each deviation" waf_files_match_golden
 expect "the uid pin admits the waf group at 61183 and nothing else in 60706 to 61183" uid_pin_handles_the_waf_range
+expect "every file the CrowdSec image copies into /etc/crowdsec gets an explicit chmod 0644 after the last COPY (the legacy builder has no --chmod), so a build under umask 077 keeps the configs readable" crowdsec_copies_have_a_mode
 expect "the CrowdSec image is pinned: Ubuntu digest, package and hub index digests, no package source, no console, hub baseline and data manifest checked at build" crowdsec_image_is_pinned
 expect "the CrowdSec configuration is offline: no online client, no console, no hub update at start, Prometheus off, stdout, LAPI and AppSec on 172.29.75.11, no decisions" crowdsec_offline
 expect "the uid pin admits 61150 to 61181 for the listed names at their own uid only, each uid once, and refuses 61149, 61182 and every other uid" uid_pin_handles_the_new_block

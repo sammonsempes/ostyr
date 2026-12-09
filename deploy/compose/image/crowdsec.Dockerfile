@@ -11,6 +11,7 @@ RUN cscli hub list -o raw | diff -u /tmp/hub-baseline.raw - && rm /tmp/hub-basel
 RUN { find /var/lib/crowdsec/data -type f -print0; find /etc/crowdsec/hub -type f ! -name .index.json ! -name '*.yaml' ! -name '*.yml' -print0; } | sort -z | xargs -0 sha256sum | diff -u /tmp/data-files.sha256 - && rm /tmp/data-files.sha256 && chmod -R u=rwX,go=rX /etc/crowdsec/hub /var/lib/crowdsec/data
 COPY --chown=0:0 config/appsec.yaml config/caddy.yaml /etc/crowdsec/acquis.d/
 COPY --chown=0:0 config/non-syslog.yaml /etc/crowdsec/parsers/s00-raw/non-syslog.yaml
+RUN chmod 0644 /etc/crowdsec/config.yaml /etc/crowdsec/profiles.yaml /etc/crowdsec/console.yaml /etc/crowdsec/acquis.d/appsec.yaml /etc/crowdsec/acquis.d/caddy.yaml /etc/crowdsec/parsers/s00-raw/non-syslog.yaml
 RUN groupadd --gid 61182 crowdsec && useradd --system --uid 61182 --gid 61182 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin crowdsec && install -d -m 0700 -o 61182 -g 61182 /var/lib/ostyr-crowdsec-state/db && install -d -m 0750 -o 61182 -g 61183 /var/lib/ostyr-crowdsec-state/bouncer && chmod 2750 /var/lib/ostyr-crowdsec-state/bouncer
 USER 61182:61182
 CMD ["/usr/bin/crowdsec", "-c", "/etc/crowdsec/config.yaml"]
