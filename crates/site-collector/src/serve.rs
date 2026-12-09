@@ -20,7 +20,7 @@ use core_config::load::load_file;
 use core_config::reload::{current_config, reload, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::signal::{SignalGuard, DROP_JOIN_POLLS};
 use core_config::types::SharedAuditFn;
-use core_config::watch::watch_files;
+use core_config::watch::{stop_watcher, watch_files};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use std::error::Error;
@@ -357,7 +357,7 @@ pub fn run_service(args: &[String], events: &EventFn, hooks: &Hooks) -> Result<L
         wait_for_stop(&engine, &until_dead);
         shutdown.store(true, Ordering::Relaxed);
         (hooks.draining)();
-        watch.stop();
+        stop_watcher(watch);
         let _gate = engine.gate.lock().unwrap_or_else(PoisonError::into_inner);
         (hooks.drained)(&engine.gate);
         worker.join().map_err(|_| ServeError::WorkerPanicked)

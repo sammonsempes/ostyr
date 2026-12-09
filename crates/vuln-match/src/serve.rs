@@ -13,7 +13,7 @@ use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_config::main_helpers::{exit_code as shared_exit_code, install_logging};
 use core_config::reload::{current_config, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::SharedAuditFn;
-use core_config::watch::watch_files;
+use core_config::watch::{stop_watcher, watch_files};
 use core_pg::connect::connect;
 use core_pg::migrate::migrate;
 use core_pg::scope::{tenant_scope, TenantScope};
@@ -331,7 +331,7 @@ pub async fn serving_with(
     };
     let ended = serve_rounds(&engine, &pg, &scope, max_rounds, &environment, &mut stop).await;
     (hooks.before_drain)();
-    watch.stop();
+    stop_watcher(watch);
     drop(signals);
     let _gate = drain(&engine);
     Ok(ended)

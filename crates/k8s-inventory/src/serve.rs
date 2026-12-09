@@ -14,7 +14,7 @@ use core_audit::model::Outcome;
 use core_config::heartbeat::HeartbeatState;
 use core_config::reload::{current_config, reload_entry, ReloadEngine, RELOAD_DECLARED_KEYS};
 use core_config::types::SharedAuditFn;
-use core_config::watch::watch_files;
+use core_config::watch::{stop_watcher, watch_files};
 use core_pg::connect::connect;
 use core_pg::migrate::migrate;
 use core_pg::scope::tenant_scope;
@@ -272,7 +272,10 @@ pub async fn serving_through(
     audit_start(&engine)?;
     let watch = watch_files(Arc::clone(&engine), &[service_file, fetch_file], DEBOUNCE)?;
     let reloaders = Reloaders {
-        stoppers: vec![reload_on_signals(reload_signals, Arc::clone(&engine)), Box::new(move || watch.stop())],
+        stoppers: vec![
+            reload_on_signals(reload_signals, Arc::clone(&engine)),
+            Box::new(move || stop_watcher(watch)),
+        ],
     };
     match prepare_store(&engine).await {
         Ok(pg) => {
