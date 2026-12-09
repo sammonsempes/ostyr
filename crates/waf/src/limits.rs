@@ -128,6 +128,22 @@ pub const MAX_LISTEN_PORTS: usize = 8;
 pub const SERVER_PROTOCOLS: [&str; 2] = ["h1", "h2"];
 
 
+/// Caddy `read_header_timeout` on every server: the request line and headers of one request (equal to core-api `HEADER_READ_TIMEOUT_SECONDS`).
+pub const READ_HEADER_TIMEOUT: &str = "10s";
+
+
+/// Caddy `read_timeout` on every server: the whole request read, above the backends' 10 s body cut plus the AppSec buffering. A 0 would fall back to Caddy's default.
+pub const READ_TIMEOUT: &str = "30s";
+
+
+/// Caddy `idle_timeout` on every server: a keep-alive connection between two requests.
+pub const IDLE_TIMEOUT: &str = "30s";
+
+
+/// Caddy `max_header_bytes` on every server (Go's default is 1 MiB).
+pub const MAX_HEADER_BYTES: u32 = 65_536;
+
+
 pub const PORT_SERVER_PREFIX: &str = "port";
 
 

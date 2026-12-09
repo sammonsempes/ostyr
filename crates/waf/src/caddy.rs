@@ -126,6 +126,10 @@ pub struct Http {
 pub struct Server {
     pub listen: Vec<String>,
     pub protocols: Vec<&'static str>,
+    pub read_header_timeout: &'static str,
+    pub read_timeout: &'static str,
+    pub idle_timeout: &'static str,
+    pub max_header_bytes: u32,
     pub automatic_https: AutomaticHttps,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tls_connection_policies: Vec<ConnectionPolicy>,

@@ -6,9 +6,10 @@ use crate::caddy::{
 use crate::error::WafError;
 use crate::limits::{
     ACME_MODULE, API_KEY_PLACEHOLDER, APPSEC_HANDLER, APPSEC_MAX_BODY_BYTES, APPSEC_TIMEOUT, APPSEC_URL, CROWDSEC_HANDLER, FILE_LABEL,
-    FORWARDED_CLIENT, FORWARDED_FOR_LEGACY, FORWARDED_HEADER, FORWARDED_HEALTH, FRONT_KEY_PLACEHOLDER, HSTS_HEADER, INTERNAL_MODULE, LAPI_URL,
-    LOOP_DETECTED, MAX_FILE_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND, PORT_SERVER_PREFIX, PROTOCOL_MIN,
-    PROXIED_HEADER, PROXIED_VALUE, SERVER_NAME, SERVER_PROTOCOLS, STATIC_RESPONSE, TRANSPORT_PROTOCOL,
+    FORWARDED_CLIENT, FORWARDED_FOR_LEGACY, FORWARDED_HEADER, FORWARDED_HEALTH, FRONT_KEY_PLACEHOLDER, HSTS_HEADER, IDLE_TIMEOUT, INTERNAL_MODULE,
+    LAPI_URL, LOOP_DETECTED, MAX_FILE_BYTES, MAX_HEADER_BYTES, MAX_RENDERED_BYTES, MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND, PORT_SERVER_PREFIX,
+    PROTOCOL_MIN, PROXIED_HEADER, PROXIED_VALUE, READ_HEADER_TIMEOUT, READ_TIMEOUT, SERVER_NAME, SERVER_PROTOCOLS, STATIC_RESPONSE,
+    TRANSPORT_PROTOCOL,
 };
 use crate::model::{Budget, Issuer, RawFile, Refusal, Rendered, Route, RouteCount, Tls};
 use crate::order::{cap_listen_ports, cap_rendered, place, route_keys};
@@ -214,6 +215,10 @@ pub fn server_for(port: Option<u16>, routes: &[&Route], tls: Option<&Tls>, crowd
     Server {
         listen: vec![format!(":{}", effective_port(port, secured))],
         protocols: SERVER_PROTOCOLS.to_vec(),
+        read_header_timeout: READ_HEADER_TIMEOUT,
+        read_timeout: READ_TIMEOUT,
+        idle_timeout: IDLE_TIMEOUT,
+        max_header_bytes: MAX_HEADER_BYTES,
         automatic_https: AutomaticHttps {
             disable: (!secured).then_some(true),
             disable_certificates: loaded.then_some(true),

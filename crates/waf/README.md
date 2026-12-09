@@ -32,3 +32,7 @@ Before each delivery (the first at start included), staged files `.apply-<pid>.j
 ## Client address and health checks
 
 Every proxied request carries `Forwarded: for=<TCP peer>` set by Caddy (IPv4 only: an IPv6 client gets a value a core-api backend refuses with 400) and no `X-Forwarded-For`. Active health checks send `Forwarded: for=0.0.0.0`. Health requests per backend per minute are the route's path keys x 60 / `interval_seconds`; keep that under the backend's `rate_max_requests` (core-api: 30 per 60 s), or the backend answers 429 and is marked down (503).
+
+## Client read bounds
+
+Every Caddy server the WAF renders sets `read_header_timeout` 10s, `read_timeout` 30s, `idle_timeout` 30s and `max_header_bytes` 65536 (consts in `limits.rs`, not settings). A client that hits a bound has its connection closed by Caddy (431 for oversized headers); requests are not audited. `write_timeout` is not set. A request that needs more than 30 s to be read, such as an upload after raising core-api `body_read_timeout_seconds` above about 20 s, is cut.
