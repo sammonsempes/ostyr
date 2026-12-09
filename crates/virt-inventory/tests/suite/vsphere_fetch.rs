@@ -7,8 +7,9 @@ use std::error::Error;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, LazyLock, Mutex};
+use std::thread::{sleep, spawn, JoinHandle};
 use std::time::{Duration, Instant};
 use tempfile::{tempdir, TempDir};
 use tracing::dispatcher::Dispatch;
@@ -22,7 +23,7 @@ use virt_inventory::service::fetch_reason;
 use virt_inventory::types::CheckFn;
 use virt_inventory::vsphere_fetch::{
     basic_header, check_username, fetch_vsphere_inventory, fetch_with_check, load_vsphere_settings, login, logout, merge_parsed, parse_session_id,
-    read_inventory, run_vsphere_fetch, run_with_check, validate_vsphere_settings, VsphereSettings, MAX_SESSION_BODY_BYTES,
+    read_inventory, run_vsphere_fetch, run_with_check, validate_vsphere_settings, DropDeadlines, VsphereSettings, MAX_SESSION_BODY_BYTES,
 };
 
 
@@ -72,6 +73,18 @@ const OVER_VM_CAP: usize = 4_001;
 
 
 const THREE: usize = 3;
+
+
+const DROP_HANG_GUARD: Duration = Duration::from_secs(60);
+
+
+const OVER_PRODUCTION_DROP: Duration = Duration::from_secs(6);
+
+
+const RELEASE_HANG_GUARD: Duration = Duration::from_secs(30);
+
+
+const INJECTED_LOGOUT_MS: u64 = 300;
 
 
 const FOUR: usize = 4;
@@ -174,6 +187,10 @@ fn settings_for(directory: &Path, port: u16, ca_pem: &str) -> Result<VsphereSett
         cluster: "vc-1".to_owned(),
         timeout_ms: TIMEOUT_MS,
         limits: Limits::default(),
+        drop_deadlines: DropDeadlines {
+            destroy_view: DROP_HANG_GUARD,
+            logout: DROP_HANG_GUARD,
+        },
     })
 }
 
@@ -429,7 +446,13 @@ fn a_stalled_login_ends_at_the_deadline() -> TestResult {
     let stand_in = spawn_stand_in(vec![stalled])?;
     let rigged = rig(&stand_in)?;
     let agent = build_agent_for(&rigged.settings.ca_file)?;
-    let outcome = login(&agent, &rigged.settings.api_url, "Basic x", Duration::from_millis(SHORT_WAIT_MS));
+    let outcome = login(
+        &agent,
+        &rigged.settings.api_url,
+        "Basic x",
+        Duration::from_millis(SHORT_WAIT_MS),
+        DropDeadlines::default().logout,
+    );
     assert!(matches!(refusal(outcome)?, FetchError::Transport(InsertClass::Timeout)));
     arrival.recv()?;
     drop(release);
@@ -514,7 +537,13 @@ fn a_spent_deadline_sends_no_list_request_but_the_logout_goes() -> TestResult {
     let stand_in = spawn_stand_in(vec![login_reply(SESSION_ID), reply(NO_CONTENT, b"")])?;
     let rigged = rig(&stand_in)?;
     let agent = build_agent_for(&rigged.settings.ca_file)?;
-    let session = login(&agent, &rigged.settings.api_url, "Basic x", Duration::from_secs(1 + 1 + 1))?;
+    let session = login(
+        &agent,
+        &rigged.settings.api_url,
+        "Basic x",
+        Duration::from_secs(1 + 1 + 1),
+        DropDeadlines::default().logout,
+    )?;
     let outcome = read_inventory(&session, &rigged.settings, Instant::now());
     assert!(matches!(refusal(outcome)?, FetchError::Transport(InsertClass::Timeout)));
     drop(session);
@@ -529,7 +558,13 @@ fn the_logout_reports_its_own_status() -> TestResult {
     let stand_in = spawn_stand_in(vec![login_reply(SESSION_ID), reply(STATUS_ERROR, b""), reply(OK, b"")])?;
     let rigged = rig(&stand_in)?;
     let agent = build_agent_for(&rigged.settings.ca_file)?;
-    let session = login(&agent, &rigged.settings.api_url, "Basic x", Duration::from_secs(1 + 1 + 1))?;
+    let session = login(
+        &agent,
+        &rigged.settings.api_url,
+        "Basic x",
+        Duration::from_secs(1 + 1 + 1),
+        DropDeadlines::default().logout,
+    )?;
     assert!(matches!(refusal(logout(&session))?, FetchError::Status(STATUS_ERROR)));
     logout(&session)?;
     drop(stand_in);
@@ -757,5 +792,103 @@ fn every_new_refusal_has_a_fixed_audit_category() -> TestResult {
         (FetchError::Username, "fetch_settings"),
     ];
     cases.iter().for_each(|(error, category)| assert_eq!(fetch_reason(error), *category));
+    Ok(())
+}
+
+
+struct Held {
+    stalled: Vec<Reply>,
+    releaser: JoinHandle<Result<(), Box<dyn Error + Send + Sync>>>,
+    done: Sender<()>,
+}
+
+
+fn held_logout(replies: Vec<Reply>, pause: Option<Duration>) -> Result<Held, Box<dyn Error>> {
+    let (arrived, arrival) = channel();
+    let (release, held) = channel();
+    let (done, finished) = channel::<()>();
+    let mut stalled = replies;
+    let logout = stalled.pop().ok_or("no logout reply")?;
+    stalled.push(Reply {
+        hold: Some(Hold { arrived, release: held }),
+        ..logout
+    });
+    let releaser = spawn(move || -> Result<(), Box<dyn Error + Send + Sync>> {
+        if arrival.recv().is_err() {
+            tracing::warn!("the held logout never arrived");
+        }
+        pause.iter().for_each(|delay| sleep(*delay));
+        let early = pause.map(|_| release.send(())).transpose()?;
+        if finished.recv_timeout(RELEASE_HANG_GUARD).is_err() {
+            tracing::warn!("release guard elapsed");
+        }
+        if early.map_or_else(|| release.send(()), Ok).is_err() {
+            tracing::warn!("the held logout was already gone");
+        }
+        Ok(())
+    });
+    Ok(Held { stalled, releaser, done })
+}
+
+
+fn logged_run(replies: Vec<Reply>, deadlines: DropDeadlines, pause: Option<Duration>, strict: bool) -> Result<String, Box<dyn Error>> {
+    LazyLock::force(&ANCHOR);
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let writer = buffer.clone();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || Capture(writer.clone()))
+            .finish(),
+    );
+    let Held { stalled, releaser, done } = held_logout(replies, pause)?;
+    let stand_in = spawn_stand_in(stalled)?;
+    let mut rigged = rig(&stand_in)?;
+    rigged.settings.drop_deadlines = deadlines;
+    let outcome = fetch_with_check(&rigged.settings, accept_all);
+    done.send(())?;
+    drop(guard);
+    outcome?;
+    let served = stand_in.seen.join().map_err(|_| "stand-in panicked")?;
+    if !strict {
+        tracing::warn!("held logout ended the stand-in: {}", served.is_ok());
+    }
+    if strict {
+        served?;
+    }
+    releaser.join().map_err(|_| "releaser panicked")?.map_err(|error| error.to_string())?;
+    let bytes = buffer.lock().map_err(|_| "poisoned")?.clone();
+    Ok(String::from_utf8(bytes)?)
+}
+
+
+#[test]
+fn a_slow_automation_logout_reply_succeeds_under_the_injected_deadline() -> TestResult {
+    let logged = logged_run(
+        vec![login_reply(SESSION_ID), reply(OK, b"[]"), reply(OK, b"[]"), reply(NO_CONTENT, b"")],
+        DropDeadlines {
+            destroy_view: DROP_HANG_GUARD,
+            logout: DROP_HANG_GUARD,
+        },
+        Some(OVER_PRODUCTION_DROP),
+        true,
+    )?;
+    assert!(!logged.contains("failed"), "{logged}");
+    Ok(())
+}
+
+
+#[test]
+fn an_automation_logout_held_past_the_injected_deadline_is_logged_as_failed() -> TestResult {
+    let logged = logged_run(
+        vec![login_reply(SESSION_ID), reply(OK, b"[]"), reply(OK, b"[]"), reply(NO_CONTENT, b"")],
+        DropDeadlines {
+            destroy_view: DROP_HANG_GUARD,
+            logout: Duration::from_millis(INJECTED_LOGOUT_MS),
+        },
+        None,
+        false,
+    )?;
+    assert!(logged.contains("vsphere logout failed"), "{logged}");
     Ok(())
 }
