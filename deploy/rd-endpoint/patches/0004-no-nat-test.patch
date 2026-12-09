@@ -1,0 +1,12 @@
+diff --git a/src/common.rs b/src/common.rs
+index 4bc5bc2..715a1a0 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -693,6 +693,7 @@ impl Drop for CheckTestNatType {
+ }
+ 
+ pub fn test_nat_type() {
++    return;
+     test_ipv6_sync();
+     use std::sync::atomic::{AtomicBool, Ordering};
+     std::thread::spawn(move || {

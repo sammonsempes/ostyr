@@ -19,8 +19,16 @@ readonly REQUIRED=(
     '"$cargo_home/git=/build/git"'
     'readonly BUILD_DIR_NAME="b"'
     'readonly BUILD_RUNS=(1 2)'
-    'check_patch'
-    'git -C "$dir/$HBB_COMMON_PATH" apply --check "$PATCH_FILE"'
+    'check_series'
+    'git -C "$dir/$patch_dir" apply --check "$patch_copy"'
+    'git -C "$dir/$patch_dir" apply "$patch_copy"'
+    'readonly SERIES_LINE_PATTERN='
+    '== "${BASH_REMATCH[3]}" ]]'
+    'series_args+=('
+    '"${series_args[@]}"'
+    'is not listed in the series'
+    'check_source_listing'
+    'cp "$stage/patches/"* "$dir/rd-endpoint/patches/"'
     '[[ "$actual" == "$pinned" ]]'
     'CARGO_TARGET_DIR="$dir/target"'
     'dir="$HOME/$BUILD_DIR_NAME"'
@@ -41,7 +49,7 @@ readonly REQUIRED=(
     'trap on_exit EXIT'
     'deliver_binary'
     'delivered="$(sha256sum "$out_dir/rustdesk"'
-    '"$SCRIPT_DIR/build.sh" "$UNIT_SCRIPT" "$PKGCONFIG_DIR/libyuv.pc"'
+    '"$SCRIPT_DIR/build.sh" "$SCRIPT_DIR/build-lib.sh" "$UNIT_SCRIPT" "$PKGCONFIG_DIR/libyuv.pc"'
     'systemd-run --wait --pipe --collect'
     'KillMode=control-group'
     'RuntimeMaxSec='
@@ -82,23 +90,126 @@ scratch="$(mktemp -d "$REPO_DIR/target/rd-endpoint-static.XXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 
 SCRIPT="$scratch/all-scripts.sh"
-cat "$BUILD_ONLY" "$ENDPOINT_DIR/unit-build.sh" >"$SCRIPT"
+cat "$BUILD_ONLY" "$ENDPOINT_DIR/build-lib.sh" "$ENDPOINT_DIR/unit-build.sh" >"$SCRIPT"
 report check_all "$SCRIPT"
-report shellcheck -x -S warning "$BUILD_ONLY" "$ENDPOINT_DIR/unit-build.sh" "$TESTS_DIR/live.sh" "$TESTS_DIR/static-test.sh"
+report shellcheck -x -S warning "$BUILD_ONLY" "$ENDPOINT_DIR/build-lib.sh" "$ENDPOINT_DIR/unit-build.sh" "$TESTS_DIR/live.sh" "$TESTS_DIR/static-test.sh" \
+    "$TESTS_DIR/mutant-build.sh" "$TESTS_DIR/net-surface.sh" "$TESTS_DIR/net-attacks.sh"
 digest_ok() { grep -qE '^[0-9a-f]{64}  rustdesk$' "$ENDPOINT_DIR/SHA256SUMS"; }
 report digest_ok
-patch_pinned() {
-    local pinned
-    pinned="$(awk '$2 == "patches/0001-build-date-from-source-date-epoch.patch" {print $1}' "$ENDPOINT_DIR/SHA256SUMS")"
-    [[ "$pinned" == "$(sha256sum "$ENDPOINT_DIR/patches/0001-build-date-from-source-date-epoch.patch" | cut -d' ' -f1)" ]]
+every_file_pinned() {
+    local file
+    for file in patches/series $(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | sed 's|^|patches/|'); do
+        [[ "$(awk -v name="$file" '$2 == name {print $1}' "$ENDPOINT_DIR/SHA256SUMS")" == "$(sha256sum "$ENDPOINT_DIR/$file" | cut -d' ' -f1)" ]] || return 1
+    done
 }
-report patch_pinned
-patch_pin_mutant() {
-    sed 's/^\(.\{10\}\)./\1x/' "$ENDPOINT_DIR/SHA256SUMS" | grep -v rustdesk >"$scratch/sums"
-    ! awk '$2 == "patches/0001-build-date-from-source-date-epoch.patch" {print $1}' "$scratch/sums" |
-        grep -qx "$(sha256sum "$ENDPOINT_DIR/patches/0001-build-date-from-source-date-epoch.patch" | cut -d' ' -f1)"
+report every_file_pinned
+every_patch_listed() {
+    local file
+    for file in "$ENDPOINT_DIR"/patches/*.patch; do
+        cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | grep -qxF "$(basename "$file")" || return 1
+    done
 }
-report patch_pin_mutant
+report every_patch_listed
+SWITCH_WORDS='SKIP|NO_?PIN|UNPINNED|MUTANT'
+no_pin_switch() { ! grep -nE "$SWITCH_WORDS" "$ENDPOINT_DIR/build.sh" "$ENDPOINT_DIR/build-lib.sh" "$ENDPOINT_DIR/unit-build.sh"; }
+report no_pin_switch
+no_pin_switch_mutant() {
+    { cat "$ENDPOINT_DIR/build-lib.sh"; echo 'if [[ -n "${RD_SKIP_SERIES_PIN:-}" ]]; then return; fi'; } >"$scratch/lib-switch.sh"
+    grep -qE "$SWITCH_WORDS" "$scratch/lib-switch.sh"
+}
+report no_pin_switch_mutant
+
+SERIES_HARNESS="$scratch/series-harness.sh"
+series_case() {
+    local expect="$2" case_dir="$scratch/series-$1" message
+    shift 2
+    rm -rf "$case_dir"
+    mkdir -p "$case_dir/script/patches" "$case_dir/stage"
+    cp "$ENDPOINT_DIR"/patches/* "$case_dir/script/patches/"
+    cp "$ENDPOINT_DIR/SHA256SUMS" "$case_dir/sums"
+    "$@" "$case_dir"
+    {
+        echo "SCRIPT_DIR=$case_dir/script; sums=$case_dir/sums; stage=$case_dir/stage; source_tree=/; out_dir=/; epoch=0"
+        echo "source $ENDPOINT_DIR/build-lib.sh"
+        echo 'check_series; printf "%s\n" "${series_args[@]}"'
+    } >"$SERIES_HARNESS"
+    if message="$(bash "$SERIES_HARNESS" 2>&1)"; then
+        [[ "$expect" == pass ]]
+    else
+        [[ "$expect" != pass ]] && grep -qF -- "$expect" <<<"$message"
+    fi
+}
+mut_none() { :; }
+mut_patch_byte() { printf ' ' >>"$1/script/patches/0001-build-date-from-source-date-epoch.patch"; }
+mut_series_line_removed() { sed -i '$d' "$1/script/patches/series"; }
+mut_series_reordered() { tac "$1/script/patches/series" >"$1/tmp" && cp "$1/tmp" "$1/script/patches/series"; }
+mut_unlisted() { cp "$1/script/patches/0001-build-date-from-source-date-epoch.patch" "$1/script/patches/0009-extra.patch"; }
+mut_series_unpinned() { grep -v 'patches/series' "$1/sums" >"$1/tmp" && cp "$1/tmp" "$1/sums"; }
+mut_patch_unpinned() { grep -v 'patches/0001' "$1/sums" >"$1/tmp" && cp "$1/tmp" "$1/sums"; }
+mut_patch_symlink() {
+    rm "$1/script/patches/0001-build-date-from-source-date-epoch.patch"
+    ln -s /etc/hostname "$1/script/patches/0001-build-date-from-source-date-epoch.patch"
+}
+mut_subdirectory() { mkdir "$1/script/patches/sub"; }
+repin_series() {
+    local sum
+    sum="$(sha256sum "$1/script/patches/series" | cut -d' ' -f1)"
+    sed -i "s|^[0-9a-f]\{64\}  patches/series\$|$sum  patches/series|" "$1/sums"
+}
+mut_series_cr() { sed -i '1s/$/\r/' "$1/script/patches/series"; repin_series "$1"; }
+mut_series_blank() { printf '\n' >>"$1/script/patches/series"; repin_series "$1"; }
+mut_series_comment() { printf '# note\n' >>"$1/script/patches/series"; repin_series "$1"; }
+mut_series_duplicate() { head -n 1 "$1/script/patches/series" >>"$1/script/patches/series"; repin_series "$1"; }
+mut_series_no_lf() { printf '%s' "$(cat "$1/script/patches/series")" >"$1/tmp" && cp "$1/tmp" "$1/script/patches/series"; repin_series "$1"; }
+mut_series_other_dir() { sed -i '1s/ .*/ src/' "$1/script/patches/series"; repin_series "$1"; }
+mut_series_missing_file() { printf '0007-missing.patch .\n' >>"$1/script/patches/series"; repin_series "$1"; }
+report series_case good pass mut_none
+report series_case patch-tampered 'patches/0001-build-date-from-source-date-epoch.patch is ' mut_patch_byte
+report series_case series-tampered 'patches/series is' mut_series_line_removed
+report series_case series-reordered 'patches/series is' mut_series_reordered
+report series_case unlisted-patch 'is not listed in the series' mut_unlisted
+report series_case series-unpinned 'holds no valid SHA-256 for patches/series' mut_series_unpinned
+report series_case patch-unpinned 'holds no valid SHA-256 for patches/0001' mut_patch_unpinned
+report series_case patch-symlink 'not a regular file directly in patches/' mut_patch_symlink
+report series_case patches-subdirectory 'is not listed in the series' mut_subdirectory
+report series_case series-cr 'line refused' mut_series_cr
+report series_case series-blank 'line refused' mut_series_blank
+report series_case series-comment 'line refused' mut_series_comment
+report series_case series-duplicate 'names a patch twice' mut_series_duplicate
+report series_case series-no-lf 'does not end with a line feed' mut_series_no_lf
+report series_case series-other-dir 'line refused' mut_series_other_dir
+report series_case series-missing-file 'not a regular file directly in patches/' mut_series_missing_file
+
+source_listing_case() {
+    local expect="$2" case_dir="$scratch/source-$1" entry message
+    shift 2
+    rm -rf "$case_dir"
+    mkdir -p "$case_dir/tree/rd-endpoint/patches"
+    for entry in build.sh build-lib.sh unit-build.sh libyuv.pc patches/series patches/0001-a.patch patches/0002-b.patch; do
+        : >"$case_dir/tree/rd-endpoint/$entry"
+    done
+    "$@" "$case_dir/tree"
+    tar -C "$case_dir/tree" -cf "$case_dir/source.tar" rd-endpoint
+    {
+        echo 'die() { echo "$*" >&2; exit 1; }'
+        echo "out_dir=$case_dir; series_args=(0001-a.patch:.:x 0002-b.patch:.:y)"
+        sed -n '/^check_source_listing() {/,/^}/p' "$SCRIPT"
+        echo 'check_source_listing'
+    } >"$case_dir/harness.sh"
+    if message="$(bash "$case_dir/harness.sh" 2>&1)"; then
+        [[ "$expect" == pass ]]
+    else
+        [[ "$expect" != pass ]] && grep -qF -- "$expect" <<<"$message"
+    fi
+}
+src_none() { :; }
+src_no_series() { rm "$1/rd-endpoint/patches/series"; }
+src_no_patch() { rm "$1/rd-endpoint/patches/0002-b.patch"; }
+src_no_lib() { rm "$1/rd-endpoint/build-lib.sh"; }
+report source_listing_case good pass src_none
+report source_listing_case no-series 'lacks rd-endpoint/patches/series' src_no_series
+report source_listing_case no-patch 'lacks the patch 0002-b.patch' src_no_patch
+report source_listing_case no-lib 'lacks rd-endpoint/build-lib.sh' src_no_lib
 patch_uses_epoch() {
     grep -q 'SOURCE_DATE_EPOCH' "$ENDPOINT_DIR/patches/0001-build-date-from-source-date-epoch.patch" &&
         ! grep -q '^+.*Local::now' "$ENDPOINT_DIR/patches/0001-build-date-from-source-date-epoch.patch"
@@ -145,7 +256,7 @@ sciter_old_form_survives() {
 }
 report sciter_old_form_survives
 residuals_cycle2() {
-    grep -q 'passwordless sudo' "$ENDPOINT_DIR/README.md" && grep -q 'applied by path in each run' "$ENDPOINT_DIR/README.md" &&
+    grep -q 'passwordless sudo' "$ENDPOINT_DIR/README.md" && grep -q 'hashed again before it is applied' "$ENDPOINT_DIR/README.md" &&
         grep -q 'case-sensitive' "$ENDPOINT_DIR/README.md" && grep -q 'SHA-1 gitlink' "$ENDPOINT_DIR/README.md"
 }
 report residuals_cycle2
