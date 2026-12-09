@@ -76,3 +76,23 @@ fn a_refused_write_of_the_outcome_stops_the_binary() -> TestResult {
     assert_eq!(status.code(), Some(1));
     Ok(())
 }
+
+
+#[test]
+fn the_service_binary_is_a_child_with_the_child_argument_and_refuses_a_bad_command_line() -> TestResult {
+    let child = Command::new(env!("CARGO_BIN_EXE_ostyr-ad-export"))
+        .arg(CHILD_ARGUMENT)
+        .stdin(Stdio::null())
+        .output()?;
+    assert_eq!(child.status.code(), Some(EXIT_CHILD_FAILED));
+    let usage = Command::new(env!("CARGO_BIN_EXE_ostyr-ad-export")).stdin(Stdio::null()).output()?;
+    assert_eq!(usage.status.code(), Some(EXIT_USAGE));
+    assert!(String::from_utf8(usage.stderr)?.contains("usage: ostyr-ad-export"));
+    let missing = Command::new(env!("CARGO_BIN_EXE_ostyr-ad-export"))
+        .arg("/nonexistent/settings.yaml")
+        .stdin(Stdio::null())
+        .output()?;
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(String::from_utf8(missing.stderr)?.contains("the exporter stopped"));
+    Ok(())
+}
