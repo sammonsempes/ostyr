@@ -66,8 +66,8 @@ build_crowdsec_context() {
     mkdir -p "$OUT_DIR/crowdsec/config"
     fetch_crowdsec_deb
     cp "$COMPOSE_DIR/config/crowdsec/data-files.sha256" "$OUT_DIR/crowdsec/data-files.sha256"
-    cp "$REPO_DIR/lab/images/crowdsec-hub-baseline.raw" "$OUT_DIR/crowdsec/hub-baseline.raw"
-    cp "$COMPOSE_DIR/config/crowdsec/config.yaml" "$COMPOSE_DIR/config/crowdsec/profiles.yaml" "$COMPOSE_DIR/config/crowdsec/console.yaml" "$COMPOSE_DIR/config/crowdsec/appsec.yaml" "$OUT_DIR/crowdsec/config/"
+    cp "$COMPOSE_DIR/config/crowdsec/hub-baseline.raw" "$OUT_DIR/crowdsec/hub-baseline.raw"
+    cp "$COMPOSE_DIR"/config/crowdsec/*.yaml "$OUT_DIR/crowdsec/config/"
     cp "$COMPOSE_DIR/image/crowdsec.Dockerfile" "$OUT_DIR/crowdsec/Dockerfile"
 }
 

@@ -1,0 +1,4 @@
+services:
+  crowdsec:
+    volumes:
+      - ./tests/crowdsec-ban-profile.yaml:/etc/crowdsec/profiles.yaml:ro

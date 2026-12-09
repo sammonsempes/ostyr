@@ -46,12 +46,14 @@ case "$subcommand" in
         [ "$fail" != up ] || exit 1
         ;;
     ps)
-        for service in postgres platform web waf wafapply crowdsec playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs grc attackpaths hunt oncall; do
+        for service in postgres platform web waf wafapply waflogkeep crowdsec playbooks nats gateway relay clickhouse siem metrics metricalerts detection certs grc attackpaths hunt oncall; do
             state=running
             [ "$fail:$service" != wait:siem ] || state=restarting
             health=""
             [ "$service" != postgres ] || health=healthy
             [ "$service" != crowdsec ] || health=healthy
+            [ "$service" != waflogkeep ] || health=healthy
+            [ "$fail:$service" != waflogkeepunhealthy:waflogkeep ] || health=unhealthy
             [ "$fail:$service" != crowdsecunhealthy:crowdsec ] || health=unhealthy
             echo "$service $state 0 $health"
         done
@@ -281,7 +283,7 @@ init_and_ipv4_patterns_agree() {
 
 crowdsec_is_waited_for() {
     local ok=0 log name
-    for name in crowdsecunhealthy crowdsecinitfail; do
+    for name in crowdsecunhealthy crowdsecinitfail waflogkeepunhealthy; do
         rm -rf "$work/compose/secrets" "$work/calls.log" "$work/curl-calls.log" "$work/fail"
         printf '%s' "$name" >"$work/fail"
         log="$(run_install "$GOOD_HOST")" && ok=1
@@ -686,7 +688,7 @@ run_checks() {
     rm -rf "$work"
     setup
     expect "the passkey profile, the passkeyenrol wait and the 9445 probe are always on" passkey_profile_is_always_on
-    expect "an unhealthy crowdsec and a failed crowdsecinit fail the wait-healthy step" crowdsec_is_waited_for
+    expect "an unhealthy crowdsec or waflogkeep and a failed crowdsecinit fail the wait-healthy step" crowdsec_is_waited_for
     rm -rf "$work"
     setup
     expect "a missing or linked relying party file fails step init by name" refuses_a_missing_relying_party_file
@@ -742,8 +744,9 @@ run_mutants() {
         'admin_user_reread@@the admin-user file is written from the text that was checked@@user_id="${content##*user_id: }"@@user_id="$(sed -n '"'"'s/^user_id: //p'"'"' "$ADMIN_WORK_FILE")"'
         'staged_copy_kept@@the happy path@@mv -f "$STAGED_ADMIN_USER" "$ADMIN_USER_FILE" || return 1@@cp "$STAGED_ADMIN_USER" "$ADMIN_USER_FILE" || return 1'
         'passkey_profile_dropped@@the passkey profile, the passkeyenrol wait@@profile_arguments=(--profile "$PASSKEY_PROFILE")@@profile_arguments=()'
-        'crowdsec_wait_dropped@@an unhealthy crowdsec and a failed crowdsecinit@@RUNNING_SERVICES=(postgres platform web waf wafapply crowdsec @@RUNNING_SERVICES=(postgres platform web waf wafapply '
-        'crowdsecinit_wait_dropped@@an unhealthy crowdsec and a failed crowdsecinit@@COMPLETED_SERVICES=(natsinit chschema crowdsecinit)@@COMPLETED_SERVICES=(natsinit chschema)'
+        'crowdsec_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep crowdsec @@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep '
+        'crowdsecinit_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@COMPLETED_SERVICES=(natsinit chschema crowdsecinit)@@COMPLETED_SERVICES=(natsinit chschema)'
+        'waflogkeep_wait_dropped@@an unhealthy crowdsec or waflogkeep and a failed crowdsecinit@@RUNNING_SERVICES=(postgres platform web waf wafapply waflogkeep crowdsec @@RUNNING_SERVICES=(postgres platform web waf wafapply crowdsec '
         'passkey_wait_dropped@@the passkey profile, the passkeyenrol wait@@extra_services=("$PASSKEY_SERVICE")@@extra_services=()'
         'passkey_probe_dropped@@the passkey profile, the passkeyenrol wait@@clean "$CURL" -q --noproxy '"'*'"' --silent --fail --max-time 5 --cacert "$SECRETS_DIR/ca.crt" --resolve "$PUBLIC_HOST:$PASSKEY_PORT:127.0.0.1" "https://$PUBLIC_HOST:$PASSKEY_PORT/enrol" >/dev/null@@true'
         'rp_file_check_removed@@a missing or linked relying party file@@if [ ! -f "$PASSKEY_RP_FILE" ] || [ -L "$PASSKEY_RP_FILE" ]; then@@if false; then'
