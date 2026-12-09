@@ -3,13 +3,18 @@ use agent_channel::blocking::spawn_named;
 use agent_channel::relay::endpoint_addresses;
 use agent_channel::spool_dirs::accept_any_entries;
 use agent_windows::isolation::IsolationEnv;
+use agent_windows::isolation::APPLY_THREAD;
+use agent_windows::outcome::{OutcomeSink, OUTCOME_THREAD};
 use core_config::parse::parse_document;
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Duration;
 use sys_windows::isolation_types::{IsolationError, IsolationPlan, IsolationStatus, ListedStatus, PortRange, PortRanges, RangeCheck, Verdict};
 use sys_windows::range_workers::range_workers;
 use sys_windows::types::RangeWorkers;
+use time::OffsetDateTime;
 
 
 static LOGGING: LazyLock<bool> = LazyLock::new(|| {
@@ -135,6 +140,57 @@ pub fn dropping_spawn(_name: &'static str, job: Box<dyn FnOnce() + Send + 'stati
 
 
 /// A start no code path may reach: it unwinds, so the test that reaches it fails.
-pub fn forbidden_spawn(_name: &'static str, _job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
-    std::panic::resume_unwind(Box::new(ZERO_BYTE))
+pub fn forbidden_spawn(name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
+    if name == OUTCOME_THREAD {
+        spawn_named(name, job)
+    } else {
+        std::panic::resume_unwind(Box::new(ZERO_BYTE))
+    }
+}
+
+
+/// Refuses only the isolation apply thread; the outcome append thread starts.
+pub fn apply_refusing_spawn(name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
+    if name == APPLY_THREAD {
+        refusing_spawn(name, job)
+    } else {
+        spawn_named(name, job)
+    }
+}
+
+
+/// Loses only the isolation apply thread; the outcome append thread starts.
+pub fn apply_dropping_spawn(name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
+    if name == APPLY_THREAD {
+        dropping_spawn(name, job)
+    } else {
+        spawn_named(name, job)
+    }
+}
+
+
+pub const SINK_LIMIT: u64 = 1_048_576;
+
+
+pub const SINK_ATTEMPTS: u32 = 3;
+
+
+pub fn fixed_now() -> OffsetDateTime {
+    OffsetDateTime::UNIX_EPOCH
+}
+
+
+pub fn no_pause() {}
+
+
+/// A sink on `spool` with a roomy cap, three lock attempts, no pause and a frozen clock.
+pub fn sink_at(spool: &Path) -> Arc<OutcomeSink> {
+    Arc::new(OutcomeSink {
+        spool: spool.to_path_buf(),
+        limit: Arc::new(|| SINK_LIMIT),
+        lock_attempts: SINK_ATTEMPTS,
+        pause: Arc::new(no_pause),
+        now: fixed_now,
+        failed: AtomicU64::new(0),
+    })
 }

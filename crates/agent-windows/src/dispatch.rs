@@ -3,11 +3,13 @@
 use crate::agent_file::platform_openers;
 use crate::install::hex_text;
 use crate::isolation::{apply_order, isolate_order, isolation_head, joined, prepare, IsolationEnv, REASON_AUDIT_UNAVAILABLE};
+use crate::outcome::{result_of, write_outcome, OutcomeSink};
 use crate::settings::{alphabet_text, parse_settings, settings_path, validate_settings, MAX_SETTINGS_BYTES};
 use crate::types::{LastIsolate, OpenFn, Settled, StatusFn};
 use agent_channel::blocking::start_on_thread;
-use agent_channel::model::ExecuteRefusal;
+use agent_channel::model::{CommandKind, ExecuteRefusal};
 use agent_channel::types::ExecuteFn;
+use agent_command::model::KeyClass;
 use core_audit::log::{append_declared, AuditLog};
 use core_audit::model::{NewEntry, Outcome};
 use core_config::reload::{reload_entry, ReloadContext};
@@ -74,7 +76,9 @@ pub enum AdminKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AdminOrder {
     pub kind: AdminKind,
+    pub key_class: KeyClass,
     pub sequence: u64,
+    pub issued_at: u64,
 }
 
 
@@ -87,6 +91,7 @@ pub struct AdminEnv {
     pub isolation: IsolationEnv,
     pub restart: Arc<Notify>,
     pub last_isolate: Mutex<LastIsolate>,
+    pub outcomes: Arc<OutcomeSink>,
 }
 
 
@@ -95,6 +100,16 @@ pub fn kind_name(kind: AdminKind) -> &'static str {
         AdminKind::Ping => "ping",
         AdminKind::CollectStatus => "collect_status",
         AdminKind::Isolate => "isolate",
+    }
+}
+
+
+/// The outcome word of an admin kind; total.
+pub fn command_kind(kind: AdminKind) -> CommandKind {
+    match kind {
+        AdminKind::Ping => CommandKind::Ping,
+        AdminKind::CollectStatus => CommandKind::CollectStatus,
+        AdminKind::Isolate => CommandKind::Isolate,
     }
 }
 
@@ -123,7 +138,9 @@ pub fn admin_execute_fn(queue: Sender<AdminOrder>, kind: AdminKind) -> Box<Execu
             &queue,
             AdminOrder {
                 kind,
+                key_class: command.key_class,
                 sequence: command.sequence,
+                issued_at: command.issued_at,
             },
         )
     })
@@ -260,6 +277,7 @@ pub fn started_entry(context: &ReloadContext, order: AdminOrder) -> NewEntry {
 
 /// Audits a settled order once and runs what follows it: the isolation word of the status line, and the redial after a successful isolation.
 pub async fn finish_order(env: &AdminEnv, order: AdminOrder, settled: Settled) {
+    let line_result = result_of(&settled);
     let (outcome, filters) = settled;
     let kind = kind_name(order.kind);
     let sequence = order.sequence;
@@ -269,11 +287,12 @@ pub async fn finish_order(env: &AdminEnv, order: AdminOrder, settled: Settled) {
         .inspect_err(|failure| error!(%failure, "command audit failed"))
         .ok();
     if order.kind == AdminKind::Isolate {
-        *env.last_isolate.lock().await = Some((sequence, outcome.as_ref().map(|_status| ()).map_err(|reason| *reason)));
+        *env.last_isolate.lock().await = Some((sequence, line_result));
     }
     if order.kind == AdminKind::Isolate && outcome.is_ok() {
         env.restart.notify_one();
     }
+    write_outcome(&env.outcomes, env.isolation.spawn, order, line_result).await;
 }
 
 
@@ -287,6 +306,7 @@ pub async fn settle_isolate(env: &AdminEnv, order: AdminOrder) {
                 let sequence = order.sequence;
                 error!(%failure, sequence, "isolate not started, its audit record could not be written");
                 *env.last_isolate.lock().await = Some((sequence, Err(REASON_AUDIT_UNAVAILABLE)));
+                write_outcome(&env.outcomes, env.isolation.spawn, order, Err(REASON_AUDIT_UNAVAILABLE)).await;
             }
         },
     }
