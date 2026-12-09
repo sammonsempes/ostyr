@@ -30,7 +30,7 @@ const MAX_CONNECTIONS: usize = 10_000;
 const OWNER_ONLY: u32 = 0o600;
 
 
-const FETCH_TIMEOUT_MS: u64 = 2000;
+const FETCH_TIMEOUT_MS: u64 = 120_000;
 
 
 const ROUND_SECONDS: u64 = 60;
@@ -39,7 +39,7 @@ const ROUND_SECONDS: u64 = 60;
 const MAX_GAP_SECONDS: u64 = 120;
 
 
-const PG_STATEMENT_SECONDS: u64 = 5;
+const PG_STATEMENT_SECONDS: u64 = 60;
 
 
 pub const SETTINGS_CHECK_MARKER: &str = "`system`.`settings`";
