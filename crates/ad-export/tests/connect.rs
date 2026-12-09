@@ -185,7 +185,8 @@ pub async fn dial_case(case: Case) -> Result<(Result<(), ConnectOutcome>, Server
     let tls: Option<Arc<ServerConfig>> = Some(case.server_pki.server.clone());
     let server = start(tls, case.behaviour).await?;
     let request = request_for(case.host, server.port, &case.trusted, case.deadlines);
-    let outcome = open_session(&request, password()).await.map(|_session| ());
+    let guarded = tokio::time::timeout(Duration::from_secs(HANG_GUARD_SECONDS), open_session(&request, password())).await?;
+    let outcome = guarded.map(|_session| ());
     Ok((outcome, server))
 }
 
