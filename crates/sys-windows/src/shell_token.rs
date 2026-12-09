@@ -23,6 +23,7 @@ use windows::Win32::Security::{
 use windows::Win32::System::SystemInformation::{
     ComputerNameNetBIOS, GetComputerNameExW, VerSetConditionMask, VerifyVersionInfoW, OSVERSIONINFOEXW, VER_PRODUCT_TYPE,
 };
+use windows::Win32::System::Threading::OpenProcessToken;
 
 
 const LOGON_PROCESS_NAME: &[u8] = b"OstyrShell";
@@ -519,6 +520,17 @@ pub fn open_named_shell_token(account_name: &str) -> Result<ShellToken, ShellTok
 pub fn inspect_shell_token() -> Result<TokenInspection, ShellTokenError> {
     let (account, raw, restricted, _handle) = establish(SHELL_ACCOUNT, false)?;
     Ok(TokenInspection { raw, restricted, account })
+}
+
+
+/// Opens the token of a process (`TOKEN_QUERY`) and reads its facts: the check of the shell the spawn started.
+pub(crate) fn process_token_facts(process: &OwnedHandle) -> Result<TokenFacts, ShellTokenError> {
+    let mut opened = HANDLE::default();
+    // SAFETY: the process handle is open for the call and `opened` is a valid out pointer.
+    unsafe { OpenProcessToken(handle_of(process), TOKEN_QUERY, &mut opened) }.map_err(|error| windows_failure("OpenProcessToken", &error))?;
+    // SAFETY: the token handle was just returned and nothing else owns it.
+    let token = unsafe { OwnedHandle::from_raw_handle(opened.0) };
+    read_facts(handle_of(&token))
 }
 
 

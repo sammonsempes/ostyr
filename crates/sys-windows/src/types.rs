@@ -153,6 +153,12 @@ pub enum ConsoleError {
     EmptyBuffer,
     #[error("{what} is longer than {max_units} UTF-16 units")]
     TooLarge { what: &'static str, max_units: usize },
+    #[error("the agent token does not hold {name}")]
+    MissingPrivilege { name: &'static str },
+    #[error("the shell account's window station or desktop could not be initialised (code {code:#010x}, desktop heap)")]
+    DesktopUnavailable { code: u32 },
+    #[error("the shell token check failed: {0}")]
+    Token(#[from] crate::shell_token_types::ShellTokenError),
 }
 
 

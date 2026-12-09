@@ -1,8 +1,9 @@
 use crate::types::TestResult;
 use sys_windows::console::{
-    begin_close, check_input_len, check_session_label, close_on_drop, command_line, console_size, coordinates, directory_text, environment_block,
-    session_environment, wide_null, CUT_MARKER, DIRECTORY_UNITS, INPUT_CHUNK_BYTES, MAX_CONSOLE_COLUMNS, MAX_CONSOLE_ROWS, MAX_DIRECTORY_CHARS,
-    MAX_ERROR_DIRECTORY_CHARS, MAX_SESSION_LABEL_BYTES,
+    account_environment, begin_close, check_input_len, check_session_label, close_on_drop, command_line, console_size, coordinates, directory_text,
+    environment_block, session_environment, shell_start_error, wide_null, CUT_MARKER, DIRECTORY_UNITS, ERROR_DLL_INIT_FAILED,
+    ERROR_PRIVILEGE_NOT_HELD, INPUT_CHUNK_BYTES, MAX_CONSOLE_COLUMNS, MAX_CONSOLE_ROWS, MAX_DIRECTORY_CHARS, MAX_ERROR_DIRECTORY_CHARS,
+    MAX_SESSION_LABEL_BYTES, STATUS_DLL_INIT_FAILED,
 };
 use sys_windows::types::{CloseState, ConsoleError, ConsoleSize};
 
@@ -194,10 +195,14 @@ fn a_name_defined_twice_in_any_case_is_refused() -> TestResult {
 fn the_session_environment_is_the_exact_fixed_list() -> TestResult {
     let block = session_environment(SYSTEM_DIRECTORY, WINDOWS_DIRECTORY, "s1")?;
     let expected = vec![
+        "ALLUSERSPROFILE=C:\\ProgramData",
         "ComSpec=C:\\Windows\\System32\\cmd.exe",
+        "OS=Windows_NT",
         "OSTYR_SESSION=s1",
         "PATH=C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\Wbem",
         "PATHEXT=.COM;.EXE;.BAT;.CMD",
+        "ProgramData=C:\\ProgramData",
+        "ProgramFiles=C:\\Program Files",
         "SystemDrive=C:",
         "SystemRoot=C:\\Windows",
         "TEMP=C:\\Windows\\Temp",
@@ -398,5 +403,72 @@ fn the_new_errors_describe_themselves() -> TestResult {
     ];
     assert!(texts.iter().all(|text| !text.is_empty()));
     assert!(texts.iter().any(|text| text.contains("0x00000005")));
+    Ok(())
+}
+
+
+const ACCOUNT_TEMP: &str = "C:\\ProgramData\\Ostyr\\shell-temp";
+
+
+#[test]
+fn the_account_environment_is_the_session_list_with_the_private_temp() -> TestResult {
+    let block = account_environment(SYSTEM_DIRECTORY, WINDOWS_DIRECTORY, "s1", ACCOUNT_TEMP)?;
+    let expected = vec![
+        "ALLUSERSPROFILE=C:\\ProgramData",
+        "ComSpec=C:\\Windows\\System32\\cmd.exe",
+        "OS=Windows_NT",
+        "OSTYR_SESSION=s1",
+        "PATH=C:\\Windows\\System32;C:\\Windows;C:\\Windows\\System32\\Wbem",
+        "PATHEXT=.COM;.EXE;.BAT;.CMD",
+        "ProgramData=C:\\ProgramData",
+        "ProgramFiles=C:\\Program Files",
+        "SystemDrive=C:",
+        "SystemRoot=C:\\Windows",
+        "TEMP=C:\\ProgramData\\Ostyr\\shell-temp",
+        "TMP=C:\\ProgramData\\Ostyr\\shell-temp",
+        "windir=C:\\Windows",
+        "",
+        "",
+    ];
+    assert_eq!(decode(&block), expected);
+    Ok(())
+}
+
+
+#[test]
+fn the_account_environment_refuses_a_bad_temp_directory() -> TestResult {
+    for bad in ["", "temp", "C:\\a;b", "C:\\a\"b", "C:/a", "C:\\a\0"] {
+        assert!(
+            matches!(
+                account_environment(SYSTEM_DIRECTORY, WINDOWS_DIRECTORY, "s", bad),
+                Err(ConsoleError::BadDirectory(_))
+            ),
+            "{bad}"
+        );
+    }
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_shell_start_is_named_by_its_cause() -> TestResult {
+    for code in [ERROR_DLL_INIT_FAILED, STATUS_DLL_INIT_FAILED] {
+        assert!(matches!(shell_start_error("op", code), ConsoleError::DesktopUnavailable { code: found } if found == code));
+    }
+    assert!(matches!(
+        shell_start_error("op", ERROR_PRIVILEGE_NOT_HELD),
+        ConsoleError::MissingPrivilege { .. }
+    ));
+    assert!(matches!(
+        shell_start_error("op", ACCESS_DENIED),
+        ConsoleError::Windows {
+            operation: "op",
+            code: ACCESS_DENIED
+        }
+    ));
+    assert!(shell_start_error("op", ERROR_DLL_INIT_FAILED).to_string().contains("desktop heap"));
+    assert!(shell_start_error("op", ERROR_PRIVILEGE_NOT_HELD)
+        .to_string()
+        .contains("SeAssignPrimaryTokenPrivilege"));
     Ok(())
 }

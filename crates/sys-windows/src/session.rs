@@ -1,8 +1,10 @@
 #![cfg(windows)]
 use crate::console::{
-    begin_close, check_input_len, check_session_label, close_on_drop, command_line, console_size, coordinates, directory_text, session_environment,
-    wide_null, DIRECTORY_UNITS, OUTPUT_CHUNK_BYTES, PIPE_BUFFER_BYTES, SHELL_PROGRAM_NAME,
+    account_environment, begin_close, check_input_len, check_session_label, close_on_drop, command_line, console_size, coordinates, directory_text,
+    session_environment, shell_start_error, wide_null, DIRECTORY_UNITS, OUTPUT_CHUNK_BYTES, PIPE_BUFFER_BYTES, SHELL_PROGRAM_NAME,
 };
+use crate::shell_token::{process_token_facts, shell_token_facts, ShellToken};
+use crate::shell_token_judge::check_child_token;
 use crate::types::{AssignHook, CloseState, ConsoleError, ConsoleSize};
 use std::ffi::c_void;
 use std::fs::File;
@@ -14,7 +16,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::BOOL;
 use windows::core::{Owned, HRESULT, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{
+    GetLastError, SetLastError, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ALL_ASSIGNED, HANDLE, LUID, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
+};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_ASSIGNPRIMARYTOKEN_NAME, SE_INCREASE_QUOTA_NAME, SE_PRIVILEGE_ENABLED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
 use windows::Win32::System::Console::{CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicUIRestrictions, JobObjectExtendedLimitInformation,
@@ -27,9 +35,10 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemWindowsDirectoryW};
 use windows::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList, ResumeThread, TerminateProcess, UpdateProcThreadAttribute,
-    WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, InitializeProcThreadAttributeList, OpenProcessToken,
+    ResumeThread, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, STARTUPINFOW,
 };
 use windows::Win32::System::IO::CancelIoEx;
 
@@ -67,6 +76,12 @@ const RESUME_FAILED: u32 = u32::MAX;
 const NO_DESKTOP: &str = "";
 
 
+const LOW_WORD_MASK: u32 = 0xFFFF;
+
+
+const ONE_PRIVILEGE: u32 = 1;
+
+
 const UI_RESTRICTIONS: u32 = JOB_OBJECT_UILIMIT_HANDLES.0
     | JOB_OBJECT_UILIMIT_READCLIPBOARD.0
     | JOB_OBJECT_UILIMIT_WRITECLIPBOARD.0
@@ -88,6 +103,7 @@ pub struct Session {
     process: OwnedHandle,
     job: OwnedHandle,
     process_id: u32,
+    _token: Option<ShellToken>,
 }
 
 
@@ -281,7 +297,7 @@ pub(crate) fn create_job() -> Result<OwnedHandle, ConsoleError> {
 }
 
 
-fn create_shell(launch: &mut Launch, attributes: &mut AttributeList) -> Result<Started, ConsoleError> {
+fn create_shell(launch: &mut Launch, attributes: &mut AttributeList, token: Option<&OwnedHandle>) -> Result<Started, ConsoleError> {
     let startup = STARTUPINFOEXW {
         StartupInfo: STARTUPINFOW {
             cb: STARTUP_INFO_BYTES,
@@ -293,22 +309,45 @@ fn create_shell(launch: &mut Launch, attributes: &mut AttributeList) -> Result<S
     };
     let flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED;
     let mut information = PROCESS_INFORMATION::default();
-    // SAFETY: the buffers are NUL terminated and outlive the call, the startup structure is the extended form `cb` announces.
-    let created = unsafe {
-        CreateProcessW(
-            PCWSTR(launch.program.as_ptr()),
-            Some(PWSTR(launch.command.as_mut_ptr())),
-            None,
-            None,
-            INHERIT_HANDLES,
-            flags,
-            Some(launch.environment.as_ptr().cast::<c_void>()),
-            PCWSTR(launch.directory.as_ptr()),
-            std::ptr::from_ref(&startup).cast::<STARTUPINFOW>(),
-            &mut information,
-        )
-    };
-    created.map_err(|error| windows_error("CreateProcessW", &error))?;
+    match token {
+        Some(shell_token) => {
+            // SAFETY: the buffers are NUL terminated and outlive the call, the token is an open primary token, no process attributes are passed.
+            unsafe {
+                CreateProcessAsUserW(
+                    Some(raw(shell_token)),
+                    PCWSTR(launch.program.as_ptr()),
+                    Some(PWSTR(launch.command.as_mut_ptr())),
+                    None,
+                    None,
+                    INHERIT_HANDLES,
+                    flags,
+                    Some(launch.environment.as_ptr().cast::<c_void>()),
+                    PCWSTR(launch.directory.as_ptr()),
+                    std::ptr::from_ref(&startup).cast::<STARTUPINFOW>(),
+                    &mut information,
+                )
+            }
+            .map_err(|error| shell_start_error("CreateProcessAsUserW", error.code().0.cast_unsigned() & LOW_WORD_MASK))?;
+        }
+        None => {
+            // SAFETY: the buffers are NUL terminated and outlive the call, the startup structure is the extended form `cb` announces.
+            unsafe {
+                CreateProcessW(
+                    PCWSTR(launch.program.as_ptr()),
+                    Some(PWSTR(launch.command.as_mut_ptr())),
+                    None,
+                    None,
+                    INHERIT_HANDLES,
+                    flags,
+                    Some(launch.environment.as_ptr().cast::<c_void>()),
+                    PCWSTR(launch.directory.as_ptr()),
+                    std::ptr::from_ref(&startup).cast::<STARTUPINFOW>(),
+                    &mut information,
+                )
+            }
+            .map_err(|error| windows_error("CreateProcessW", &error))?;
+        }
+    }
     // SAFETY: the process handle was just returned and nothing else owns it.
     let process = unsafe { OwnedHandle::from_raw_handle(information.hProcess.0) };
     // SAFETY: the thread handle was just returned and nothing else owns it.
@@ -360,22 +399,103 @@ pub fn spawn_session(columns: u32, rows: u32, label: &str) -> Result<Session, Co
 
 /// `spawn_session` with a hook run on the child's process id right before it joins the job; a hook error refuses the session and kills the child.
 pub fn spawn_session_with(columns: u32, rows: u32, label: &str, hook: AssignHook) -> Result<Session, ConsoleError> {
+    spawn_with(columns, rows, label, hook, None)
+}
+
+
+/// Starts `cmd.exe /D` with the judged primary token of the shell account (`CreateProcessAsUserW`) in the pseudo-console and job of `spawn_session`.
+pub fn spawn_shell_session(columns: u32, rows: u32, label: &str, token: ShellToken, temp_directory: &str) -> Result<Session, ConsoleError> {
+    spawn_shell_session_with(columns, rows, label, token, temp_directory, no_assignment_fault)
+}
+
+
+/// `spawn_shell_session` with the assignment hook of `spawn_session_with`; the token and its logon session end with the session.
+pub fn spawn_shell_session_with(
+    columns: u32,
+    rows: u32,
+    label: &str,
+    token: ShellToken,
+    temp_directory: &str,
+    hook: AssignHook,
+) -> Result<Session, ConsoleError> {
+    spawn_with(columns, rows, label, hook, Some((token, temp_directory)))
+}
+
+
+fn enable_privilege(token: &OwnedHandle, name: PCWSTR, label: &'static str) -> Result<(), ConsoleError> {
+    let mut luid = LUID::default();
+    // SAFETY: the name is a static NUL-terminated string and `luid` is a valid out pointer.
+    unsafe { LookupPrivilegeValueW(PCWSTR::null(), name, &mut luid) }.map_err(|error| windows_error("LookupPrivilegeValueW", &error))?;
+    let privileges = TOKEN_PRIVILEGES {
+        PrivilegeCount: ONE_PRIVILEGE,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    // SAFETY: clears the thread's last error so the check after the call reads this call's answer only.
+    unsafe { SetLastError(WIN32_ERROR(0)) };
+    // SAFETY: the token is open with `TOKEN_ADJUST_PRIVILEGES` and `privileges` is a valid one-entry structure.
+    unsafe { AdjustTokenPrivileges(raw(token), false, Some(&privileges), 0, None, None) }
+        .map_err(|error| windows_error("AdjustTokenPrivileges", &error))?;
+    // SAFETY: reads the thread's last error, set by the call above.
+    let answer = unsafe { GetLastError() };
+    if answer == ERROR_NOT_ALL_ASSIGNED {
+        Err(ConsoleError::MissingPrivilege { name: label })
+    } else {
+        Ok(())
+    }
+}
+
+
+fn enable_spawn_privileges() -> Result<(), ConsoleError> {
+    let mut opened = HANDLE::default();
+    // SAFETY: the call returns the pseudo-handle of the current process, which needs no closing.
+    let current = unsafe { GetCurrentProcess() };
+    // SAFETY: the pseudo-handle is valid and `opened` is a valid out pointer.
+    unsafe { OpenProcessToken(current, TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut opened) }
+        .map_err(|error| windows_error("OpenProcessToken", &error))?;
+    // SAFETY: the token handle was just returned and nothing else owns it.
+    let agent = unsafe { OwnedHandle::from_raw_handle(opened.0) };
+    enable_privilege(&agent, SE_ASSIGNPRIMARYTOKEN_NAME, "SeAssignPrimaryTokenPrivilege")?;
+    enable_privilege(&agent, SE_INCREASE_QUOTA_NAME, "SeIncreaseQuotaPrivilege")
+}
+
+
+fn verify_child(token: &ShellToken, started: &Started) -> Result<(), ConsoleError> {
+    let judged = shell_token_facts(token)?;
+    let child = process_token_facts(&started.process)?;
+    Ok(check_child_token(&judged, &child)?)
+}
+
+
+fn spawn_with(columns: u32, rows: u32, label: &str, hook: AssignHook, account: Option<(ShellToken, &str)>) -> Result<Session, ConsoleError> {
     let size = console_size(columns, rows)?;
     check_session_label(label)?;
     let system = system_directory()?;
     let windows = windows_directory()?;
+    let environment = match &account {
+        Some((_, temp_directory)) => account_environment(&system, &windows, label, temp_directory)?,
+        None => session_environment(&system, &windows, label)?,
+    };
     let mut launch = Launch {
         program: wide_null(&format!("{system}\\{SHELL_PROGRAM_NAME}")),
         command: wide_null(&command_line(&system)?),
         directory: wide_null(&system),
         desktop: wide_null(NO_DESKTOP),
-        environment: session_environment(&system, &windows, label)?,
+        environment,
     };
+    account.iter().try_for_each(|_| enable_spawn_privileges())?;
     let ends = open_console(size)?;
     let mut attributes = attribute_list(*ends.console)?;
     let job = create_job()?;
-    let started = create_shell(&mut launch, &mut attributes)?;
-    join_job(&job, &started, hook).inspect_err(|_| kill_process(&started.process))?;
+    let token = account.map(|(shell_token, _)| shell_token);
+    let started = create_shell(&mut launch, &mut attributes, token.as_ref().map(|shell_token| &shell_token.handle))?;
+    let joined = token
+        .iter()
+        .try_for_each(|shell_token| verify_child(shell_token, &started))
+        .and_then(|()| join_job(&job, &started, hook));
+    joined.inspect_err(|_| kill_process(&started.process))?;
     Ok(Session {
         state: Mutex::new(CloseState::Open),
         closing: AtomicBool::new(false),
@@ -386,6 +506,7 @@ pub fn spawn_session_with(columns: u32, rows: u32, label: &str, hook: AssignHook
         process: started.process,
         job,
         process_id: started.process_id,
+        _token: token,
     })
 }
 
