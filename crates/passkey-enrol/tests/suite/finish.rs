@@ -1,4 +1,4 @@
-use crate::serve::{applied_records, env_with, send, start_with, stop, HANG_GUARD};
+use crate::serve::{applied_marked, env_with, send, start_with, stop, HANG_GUARD};
 use crate::start::{kit_with, runtime_on, stand_in};
 use crate::support::{answer, count_of, drain, new_script, pg_file, Script, GENERATION};
 use crate::zitadel::locked;
@@ -135,6 +135,21 @@ const STRANGER: Ipv4Addr = Ipv4Addr::new(127, 0, 1, 1);
 
 
 const CHANGED_ORGANISATION: &str = "280000000000000077";
+
+
+const RELOAD_FROM: &str = "rp_name: Ostyr";
+
+
+const RELOAD_MARKER: &str = "Marked";
+
+
+const RELOAD_TO: &str = "rp_name: Marked";
+
+
+const RELOAD_SETTLED: &str = "rp_name: Settled";
+
+
+const SETTLED_MARKER: &str = "Settled";
 
 
 const ACME_ENTRY: &str = "  - tenant: acme\n    organisation_id: \"280000000000000001\"\n";
@@ -503,12 +518,10 @@ async fn a_zitadel_refusal_after_the_spend_burns_the_code_and_a_failure_is_unkno
 async fn a_reload_after_the_start_leaves_the_checks_on_the_ceremony_snapshot() -> Result<(), Box<dyn Error>> {
     let served = serve().await?;
     let started = begin(&served, USER_OK).await?;
-    let enrol = served.dir.path().join("enrol.yaml");
-    let text = fs::read_to_string(&enrol)?.replace("ostyr.example.test", "other.example.test");
-    fs::write(&enrol, text)?;
+    reload_enrol(&served, |text| text.replace("ostyr.example.test", "other.example.test")).await?;
     let audit = served.dir.path().join("audit.log");
-    let applied = crate::serve::applied_records(&audit, "enrol.yaml", 1).await?;
-    assert!(applied.iter().any(|line| line.contains("other.example.test")), "{applied:?}");
+    let applied = applied_marked(&audit, "enrol.yaml", "other.example.test").await?;
+    assert!(!applied.is_empty(), "the reload never named the new origin");
     assert_eq!(
         finish(&served, &finish_body(&started, &sound())?).await?,
         (STATUS_OK, ENROLLED_BODY.to_owned())
@@ -644,10 +657,18 @@ async fn two_finishes_in_flight_from_one_source_refuse_the_third_before_its_cere
 
 async fn reload_enrol(served: &Served, change: impl Fn(String) -> String) -> Result<(), Box<dyn Error>> {
     let enrol = served.dir.path().join("enrol.yaml");
-    fs::write(&enrol, change(fs::read_to_string(&enrol)?))?;
+    let next = served.dir.path().join("enrol.next");
+    let text = change(fs::read_to_string(&enrol)?);
+    assert!(text.contains(RELOAD_FROM), "{RELOAD_FROM}");
+    fs::write(&next, text.replace(RELOAD_FROM, RELOAD_TO))?;
+    fs::rename(&next, &enrol)?;
     let audit = served.dir.path().join("audit.log");
-    let applied = applied_records(&audit, "enrol.yaml", 1).await?;
+    let applied = applied_marked(&audit, "enrol.yaml", RELOAD_MARKER).await?;
     assert!(!applied.is_empty(), "the reload was never applied");
+    fs::write(&next, text.replace(RELOAD_FROM, RELOAD_SETTLED))?;
+    fs::rename(&next, &enrol)?;
+    let settled = applied_marked(&audit, "enrol.yaml", SETTLED_MARKER).await?;
+    assert!(!settled.is_empty(), "the second reload was never applied");
     Ok(())
 }
 

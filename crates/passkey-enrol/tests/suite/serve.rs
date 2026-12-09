@@ -48,7 +48,7 @@ const RELOAD_POLLS: u32 = 6000;
 const RELOAD_POLL: Duration = Duration::from_millis(10);
 
 
-const APPLIED: &str = "applied";
+pub const APPLIED: &str = "applied";
 
 
 const KEY_FILL: u8 = 5;
@@ -493,6 +493,26 @@ pub async fn applied_records(audit: &Path, file_name: &str, wanted: usize) -> Re
     while lines.len() < wanted && attempts < RELOAD_POLLS {
         tokio::time::sleep(RELOAD_POLL).await;
         lines = reload_lines(audit, file_name);
+        attempts += 1;
+    }
+    Ok(lines)
+}
+
+
+pub fn applied_with(audit: &Path, file_name: &str, marker: &str) -> Vec<String> {
+    reload_lines(audit, file_name)
+        .into_iter()
+        .filter(|line| line.contains(APPLIED) && line.contains(marker))
+        .collect()
+}
+
+
+pub async fn applied_marked(audit: &Path, file_name: &str, marker: &str) -> Result<Vec<String>, Box<dyn Error>> {
+    let mut lines = applied_with(audit, file_name, marker);
+    let mut attempts = 0;
+    while lines.is_empty() && attempts < RELOAD_POLLS {
+        tokio::time::sleep(RELOAD_POLL).await;
+        lines = applied_with(audit, file_name, marker);
         attempts += 1;
     }
     Ok(lines)
