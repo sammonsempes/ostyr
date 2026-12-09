@@ -1830,3 +1830,83 @@ async fn the_line_is_spooled_after_every_audit_record_of_the_order_never_before(
     assert_eq!(event_lines(&rig)?.len(), FIFTH as usize);
     Ok(())
 }
+
+
+const STAT_MIDDLE_FIELDS: usize = 12;
+
+
+const KILL_TICKS: u64 = 1;
+
+
+const EXITS_ON_SECOND_POLL: usize = 2;
+
+
+const OWN_GROUP: &str = "/system.slice/ostyr-agent.service";
+
+
+fn injected_boot(_cap: usize) -> std::io::Result<Vec<u8>> {
+    Ok(format!("{KILL_BOOT}\n").into_bytes())
+}
+
+
+fn injected_namespace() -> std::io::Result<u64> {
+    Ok(agent_linux::kill::INIT_PID_NAMESPACE_INODE)
+}
+
+
+fn injected_open(_pid: rustix::process::Pid) -> Result<std::os::fd::OwnedFd, rustix::io::Errno> {
+    Ok(std::os::fd::OwnedFd::from(
+        fs::File::open("/dev/null").map_err(|_error| rustix::io::Errno::IO)?,
+    ))
+}
+
+
+fn injected_proc(_pid: rustix::process::Pid, name: &str, _cap: usize) -> std::io::Result<Vec<u8>> {
+    if name == "stat" {
+        let tokens: Vec<String> = ["S", "1", "1", "1", "0", "-1", "0"]
+            .iter()
+            .map(|token| (*token).to_owned())
+            .chain((0..STAT_MIDDLE_FIELDS).map(|_field| "0".to_owned()))
+            .chain([KILL_TICKS.to_string(), "0".to_owned()])
+            .collect();
+        Ok(format!("42 (worker) {}", tokens.join(" ")).into_bytes())
+    } else {
+        Ok(b"0::/other.slice\n".to_vec())
+    }
+}
+
+
+fn injected_kill(exits_on_poll: usize) -> KillEnv {
+    let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    KillEnv {
+        read_boot_id: injected_boot,
+        namespace: injected_namespace,
+        open: injected_open,
+        read_proc: injected_proc,
+        readable: Box::new(move |_fd| Ok(polls.fetch_add(1, Ordering::SeqCst) + 1 >= exits_on_poll)),
+        send: |_fd| Ok(()),
+        own_cgroup: Some(OWN_GROUP.to_owned()),
+    }
+}
+
+
+#[tokio::test]
+async fn a_kill_line_is_a_success_only_when_the_process_was_seen_to_exit() -> TestResult {
+    let _logging = scoped_logging();
+    let killed = Rig {
+        kill: injected_kill(EXITS_ON_SECOND_POLL),
+        ..rig(GOOD)?
+    };
+    let not_exited = Rig {
+        kill: injected_kill(usize::MAX),
+        ..rig(GOOD)?
+    };
+    run_orders(&killed, vec![order_of(&kill_command(PID, FIRST)).ok_or("order")?]).await?;
+    run_orders(&not_exited, vec![order_of(&kill_command(PID, SECOND)).ok_or("order")?]).await?;
+    assert_eq!(event_lines(&killed)?, vec![expected_line("kill", FIRST, "success", "ok")]);
+    assert_eq!(
+        event_lines(&not_exited)?,
+        vec![expected_line("kill", SECOND, "failure", "signalled_not_exited")]
+    );
+    Ok(())
+}
