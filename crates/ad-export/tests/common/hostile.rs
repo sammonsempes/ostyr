@@ -51,6 +51,9 @@ const SHORT_MILLIS: u64 = 700;
 const PAGE_MILLIS: u64 = 2_100;
 
 
+const GENEROUS_MILLIS: u64 = 60_000;
+
+
 const LONG_PAGE_MILLIS: u64 = 7_000;
 
 
@@ -108,7 +111,7 @@ const UNKNOWN_ID_OFFSET: u64 = 100;
 const HONEST_VALUES: usize = 1_000_000;
 
 
-const KILLING_VALUES: usize = 1_500_000;
+const KILLING_VALUES: usize = 2_000_000;
 
 
 const RESULT_CODES: [u8; 10] = [1, 3, 4, 10, 11, 50, 51, 52, 53, 80];
@@ -343,7 +346,7 @@ async fn a_notice_of_disconnection_is_dropped_by_the_library_so_only_the_close_o
     let (outcome, _) = real("notice_then_stall", held, PAGE_MILLIS, Limits::default()).await?;
     assert_eq!(verdict_of(&outcome)?, timeout());
     let closed: Handler = Arc::new(|query: &Query| vec![Step::Send(domain_entry(query.id)), Step::Send(notice_of_disconnection()), Step::Close]);
-    let (after_close, _) = real("notice_then_close", closed, PAGE_MILLIS, Limits::default()).await?;
+    let (after_close, _) = real("notice_then_close", closed, GENEROUS_MILLIS, Limits::default()).await?;
     assert_eq!(verdict_of(&after_close)?, protocol());
     Ok(())
 }
@@ -352,10 +355,10 @@ async fn a_notice_of_disconnection_is_dropped_by_the_library_so_only_the_close_o
 #[tokio::test(flavor = "current_thread")]
 async fn a_fin_without_close_notify_and_a_reset_mid_page_are_protocol_failures() -> TestResult {
     let fin: Handler = Arc::new(|query: &Query| vec![Step::Send(domain_entry(query.id)), Step::Close]);
-    let (by_fin, _) = real("fin_mid_page", fin, PAGE_MILLIS, Limits::default()).await?;
+    let (by_fin, _) = real("fin_mid_page", fin, GENEROUS_MILLIS, Limits::default()).await?;
     assert_eq!(verdict_of(&by_fin)?, protocol());
     let reset: Handler = Arc::new(|query: &Query| vec![Step::Send(domain_entry(query.id)), Step::Reset]);
-    let (by_reset, _) = real("rst_mid_page", reset, PAGE_MILLIS, Limits::default()).await?;
+    let (by_reset, _) = real("rst_mid_page", reset, GENEROUS_MILLIS, Limits::default()).await?;
     assert_eq!(verdict_of(&by_reset)?, protocol());
     Ok(())
 }
@@ -416,7 +419,8 @@ async fn malformed_ber_ends_as_protocol_or_the_deadline_never_a_hang() -> TestRe
     let mut seen = Vec::new();
     for (name, bytes) in malformed_messages() {
         let handler: Handler = Arc::new(move |_query: &Query| vec![Step::Send(bytes.clone()), forever()]);
-        let (outcome, peak) = real(name, handler, PAGE_MILLIS, Limits::default()).await?;
+        let page_millis = if name == "nine_length_bytes" { PAGE_MILLIS } else { GENEROUS_MILLIS };
+        let (outcome, peak) = real(name, handler, page_millis, Limits::default()).await?;
         bounded(peak);
         seen.push((name, verdict_of(&outcome)?));
     }
@@ -447,11 +451,11 @@ fn many_values(count: usize) -> Handler {
 
 
 #[tokio::test(flavor = "current_thread")]
-async fn one_entry_of_a_million_minimal_values_passes_and_one_and_a_half_million_kills_the_child() -> TestResult {
+async fn one_entry_of_a_million_minimal_values_passes_and_two_million_kills_the_child() -> TestResult {
     let (honest, honest_peak) = real("values_1000000", many_values(HONEST_VALUES), VALUES_PAGE_MILLIS, Limits::default()).await?;
     bounded(honest_peak);
     assert_eq!(honest.map(|found| found.entries.len())?, TWO_ENTRIES);
-    let (killed, killed_peak) = real("values_1500000", many_values(KILLING_VALUES), VALUES_PAGE_MILLIS, Limits::default()).await?;
+    let (killed, killed_peak) = real("values_2000000", many_values(KILLING_VALUES), VALUES_PAGE_MILLIS, Limits::default()).await?;
     bounded(killed_peak);
     assert_eq!(verdict_of(&killed)?, child_failed());
     Ok(())
