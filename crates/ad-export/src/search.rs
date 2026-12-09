@@ -206,6 +206,12 @@ pub fn cookie_of(controls: &[Control]) -> Result<Vec<u8>, SearchOutcome> {
 }
 
 
+/// Puts a page's result code in the tally, the integer the end frame carries: a non-zero code ends the search, so it is the first and the last.
+pub fn note_result_code(tally: &mut Tally, rc: u32) {
+    tally.result_code = u64::from(rc);
+}
+
+
 /// The cookie to send next and whether this was the last page: a non-zero result code fails on every page.
 pub fn judge_page(result: &LdapResult) -> Result<(Vec<u8>, bool), SearchOutcome> {
     (result.rc == 0).then_some(()).ok_or(SearchOutcome::ResultFailed)?;
@@ -399,7 +405,9 @@ pub async fn read_page(ldap: &mut Ldap, run: &mut Run<'_>, progress: &mut Progre
         }
     }
     (!open).then_some(()).ok_or(protocol())?;
-    judge_page(&stream.finish().await)
+    let result = stream.finish().await;
+    note_result_code(&mut progress.tally, result.rc);
+    judge_page(&result)
 }
 
 

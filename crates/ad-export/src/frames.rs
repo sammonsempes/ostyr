@@ -7,6 +7,7 @@ use ad_posture::limits::Limits;
 use serde_json::value::RawValue;
 use std::io::{self, Write};
 use std::ops::ControlFlow;
+use tracing::warn;
 
 
 pub const KIND_ENTRY: u8 = 1;
@@ -24,7 +25,7 @@ pub const FRAME_OVERHEAD: usize = 5;
 pub const COUNT_BYTES: usize = 8;
 
 
-pub const COUNT_FIELDS: usize = 7;
+pub const COUNT_FIELDS: usize = 8;
 
 
 pub const END_PAYLOAD_BYTES: usize = 1 + COUNT_BYTES * COUNT_FIELDS + 1;
@@ -39,12 +40,13 @@ pub const STEP_MARGIN: usize = 2;
 pub const OBJECT_START: u8 = b'{';
 
 
-/// What the child counted: pages, continuation references, what the mapping refused or dropped, and whether a `domainDNS` object came.
+/// What the child counted: pages, continuation references, what the mapping refused or dropped, the first non-zero result code of a page, and whether a `domainDNS` object came.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Tally {
     pub pages: u64,
     pub references: u64,
     pub counts: Counts,
+    pub result_code: u64,
     pub domain_object: bool,
 }
 
@@ -73,7 +75,7 @@ pub fn write_frame(out: &mut dyn Write, kind: u8, payload: &[u8]) -> io::Result<
 }
 
 
-/// The end payload: the code (0 for a complete search), seven counts of 8 bytes, the domain flag.
+/// The end payload: the code (0 for a complete search), eight counts of 8 bytes, the domain flag.
 pub fn end_payload(code: u8, tally: &Tally) -> Vec<u8> {
     let counts = &tally.counts;
     let fields = [
@@ -84,6 +86,7 @@ pub fn end_payload(code: u8, tally: &Tally) -> Vec<u8> {
         counts.option_attributes as u64,
         counts.duplicate_attributes as u64,
         counts.dropped_attributes as u64,
+        tally.result_code,
     ];
     let mut payload = vec![code];
     fields.iter().for_each(|field| payload.extend_from_slice(&field.to_be_bytes()));
@@ -111,7 +114,7 @@ pub fn decode_end(payload: &[u8]) -> Option<(u8, Tally)> {
     (payload.len() == END_PAYLOAD_BYTES).then_some(())?;
     let flag = payload.get(END_PAYLOAD_BYTES - 1).copied()?;
     let fields = (0..COUNT_FIELDS).map(|index| count_at(payload, index)).collect::<Option<Vec<u64>>>()?;
-    let [pages, references, nulls, extras, options, duplicates, dropped]: [u64; COUNT_FIELDS] = fields.try_into().ok()?;
+    let [pages, references, nulls, extras, options, duplicates, dropped, result_code]: [u64; COUNT_FIELDS] = fields.try_into().ok()?;
     let count = |value: u64| usize::try_from(value).ok();
     let tally = Tally {
         pages,
@@ -123,6 +126,7 @@ pub fn decode_end(payload: &[u8]) -> Option<(u8, Tally)> {
             duplicate_attributes: count(duplicates)?,
             dropped_attributes: count(dropped)?,
         },
+        result_code,
         domain_object: flag == 1,
     };
     Some((payload.first().copied()?, tally))
@@ -189,10 +193,23 @@ fn step<'a>(mut cursor: Cursor<'a>, limits: &Limits) -> ControlFlow<Result<Parse
 }
 
 
+/// Logs the directory's result code, an integer the child read from the result and never any text of it, when a page was refused.
+pub fn log_result_code(outcome: SearchOutcome, tally: &Tally) {
+    let result_code = tally.result_code;
+    if outcome == SearchOutcome::ResultFailed {
+        warn!(result_code, "the directory refused a page");
+    }
+}
+
+
 fn finish(code: u8, tally: Tally, entries: Vec<Vec<u8>>, limits: &Limits) -> Result<Parsed, SearchOutcome> {
     match code {
         0 => Ok(Parsed { entries, tally }),
-        failure => Err(failure_of_code(failure).map_or_else(child_failed, |outcome| with_observed(outcome, limits))),
+        failure => {
+            let outcome = failure_of_code(failure).map_or_else(child_failed, |named| with_observed(named, limits));
+            log_result_code(outcome, &tally);
+            Err(outcome)
+        }
     }
 }
 
