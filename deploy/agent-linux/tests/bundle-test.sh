@@ -272,11 +272,22 @@ linux_yaml_holds() {
 
 unit_holds() {
     local file="$ROOT/etc/systemd/system/ostyr-agent-linux.service" setting
-    for setting in User=root Delegate=yes KillMode=control-group Restart=always RestartSec=2 StateDirectory=ostyr-agent StateDirectoryMode=0700 \
+    for setting in User=root Delegate=yes KillMode=control-group Restart=always RestartSec=2 RestartPreventExitStatus=78 SuccessExitStatus=78 StartLimitIntervalSec=0 RefuseManualStop=yes StateDirectory=ostyr-agent StateDirectoryMode=0700 \
         'ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/ostyr-agent/source/shell' 'ExecStart=/usr/local/bin/ostyr-agent-linux /etc/ostyr/linux.yaml'; do
         grep -Fxq "$setting" "$file" || return 1
     done
     ! grep -Eq '^(ProtectSystem|ProtectHome|PrivateTmp|ProtectControlGroups|ProtectProc|PrivatePIDs|SystemCallFilter|RestrictNamespaces|NoNewPrivileges)=' "$file"
+}
+
+unit_without_line_fails() {
+    local saved="$ROOT" scratch="$HARNESS/unit-mutant" status
+    mkdir -p "$scratch/etc/systemd/system"
+    grep -Fxv "$1" "$saved/etc/systemd/system/ostyr-agent-linux.service" >"$scratch/etc/systemd/system/ostyr-agent-linux.service"
+    ROOT="$scratch"
+    unit_holds && status=1 || status=0
+    ROOT="$saved"
+    rm -rf "$scratch"
+    [ "$status" = 0 ]
 }
 
 unit_template_has_no_variable() {
@@ -496,6 +507,10 @@ expect "the state directories are root 0700 and no Tetragon path is created" sta
 expect "agent.yaml holds the bundle values double-quoted and the state paths" agent_yaml_holds
 expect "linux.yaml has the probe on, no Tetragon export and no restarts" linux_yaml_holds
 expect "the unit holds the prescribed settings and none of the refused ones" unit_holds
+expect "the unit without RestartPreventExitStatus=78 is caught" unit_without_line_fails RestartPreventExitStatus=78
+expect "the unit without SuccessExitStatus=78 is caught" unit_without_line_fails SuccessExitStatus=78
+expect "the unit without RefuseManualStop=yes is caught" unit_without_line_fails RefuseManualStop=yes
+expect "the unit without StartLimitIntervalSec=0 is caught" unit_without_line_fails StartLimitIntervalSec=0
 expect "the unit template holds no dollar sign" unit_template_has_no_variable
 expect "the stage binary is installed too" stage_installed
 expect "the key text is never printed" key_never_printed
