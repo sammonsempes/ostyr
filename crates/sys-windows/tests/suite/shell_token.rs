@@ -1,4 +1,4 @@
-use sys_windows::shell_token_judge::{judge_account, judge_token, none_group_sid, privilege_name};
+use sys_windows::shell_token_judge::{check_child_token, judge_account, judge_token, none_group_sid, privilege_name};
 use sys_windows::shell_token_layout::{
     parse_group_list, parse_list_count, parse_privileges, parse_single_sid, parse_u32, s4u_submission, MAX_TOKEN_ENTRIES,
 };
@@ -764,5 +764,67 @@ fn errors_name_their_cause() -> Result<(), Box<dyn std::error::Error>> {
     assert!(ShellTokenError::Windows { operation: "x", code: VALUE }
         .to_string()
         .contains("0x00000007"));
+    Ok(())
+}
+
+
+#[test]
+fn a_child_token_with_the_judged_user_and_logon_id_is_accepted() -> Result<(), ShellTokenError> {
+    check_child_token(&final_facts(), &final_facts())
+}
+
+
+#[test]
+fn a_child_token_of_another_user_is_refused_by_name() -> Result<(), Box<dyn std::error::Error>> {
+    let mut child = final_facts();
+    child.user = SYSTEM_SID.to_string();
+    let verdict = check_child_token(&final_facts(), &child);
+    assert!(matches!(verdict, Err(ShellTokenError::ChildToken { what: "user" })), "{verdict:?}");
+    Ok(())
+}
+
+
+#[test]
+fn a_child_token_of_another_logon_session_is_refused_by_name() -> Result<(), Box<dyn std::error::Error>> {
+    let mut child = final_facts();
+    child.groups = final_facts()
+        .groups
+        .into_iter()
+        .map(|entry| {
+            if entry.sid == LOGON_ID {
+                group(SECOND_LOGON_ID, LOGON_ID_ATTRIBUTES)
+            } else {
+                entry
+            }
+        })
+        .collect();
+    let verdict = check_child_token(&final_facts(), &child);
+    assert!(matches!(verdict, Err(ShellTokenError::ChildToken { what: "logon id" })), "{verdict:?}");
+    Ok(())
+}
+
+
+#[test]
+fn a_token_without_exactly_one_logon_id_is_refused_on_either_side() -> Result<(), Box<dyn std::error::Error>> {
+    let mut none = final_facts();
+    none.groups.retain(|entry| entry.sid != LOGON_ID);
+    let mut two = final_facts();
+    two.groups.push(group(SECOND_LOGON_ID, LOGON_ID_ATTRIBUTES));
+    for (judged, child) in [
+        (final_facts(), none.clone()),
+        (none, final_facts()),
+        (final_facts(), two.clone()),
+        (two, final_facts()),
+    ] {
+        let verdict = check_child_token(&judged, &child);
+        assert!(matches!(verdict, Err(ShellTokenError::LogonIdGroups { .. })), "{verdict:?}");
+    }
+    Ok(())
+}
+
+
+#[test]
+fn the_child_token_refusal_describes_itself() -> Result<(), Box<dyn std::error::Error>> {
+    assert!(ShellTokenError::ChildToken { what: "user" }.to_string().contains("user"));
     Ok(())
 }

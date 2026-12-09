@@ -63,6 +63,7 @@ readonly SKIPS=(
     "sys-windows|a_duplicated_pipe_end_cannot_hang_the_close|Wine's pseudo-console delivers no output"
     "sys-windows|a_breakaway_from_inside_the_session_is_refused|Wine's pseudo-console delivers no output"
     "sys-windows|the_shell_does_not_inherit_a_handle_of_its_parent|Wine's pseudo-console delivers no output"
+    "sys-windows|the_entry_point_refuses_a_shell_of_another_user|needs SYSTEM with SeAssignPrimaryTokenPrivilege and a real pseudo-console (the lab proves it)"
     "sys-windows|a_resize_flood_against_a_stalled_console_cannot_hang_the_close|Wine lacks ResizePseudoConsole (E_NOTIMPL)"
     "sys-windows|the_filter_manager_lists_loaded_minifilters_with_altitudes_and_their_instances|Wine aborts on the unimplemented fltlib.dll FilterInstanceFindFirst"
     "sys-windows|a_filter_that_is_not_loaded_is_named_and_a_bad_name_is_refused|Wine aborts on the unimplemented fltlib.dll FilterInstanceFindFirst"

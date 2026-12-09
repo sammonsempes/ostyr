@@ -17,6 +17,10 @@ pub const SHELL_ARGUMENTS: [&str; 1] = ["/D"];
 pub const SHELL_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
 
+/// The `OS` variable every Windows logon carries.
+pub const SHELL_OS: &str = "Windows_NT";
+
+
 const PAIR: usize = 2;
 
 
@@ -110,13 +114,27 @@ pub fn console_size(columns: u32, rows: u32) -> Result<ConsoleSize, ConsoleError
 
 /// The fixed environment of the shell from the system and windows directories and the session label.
 pub fn session_environment(system_directory: &str, windows_directory: &str, session: &str) -> Result<Vec<u16>, ConsoleError> {
+    let temp = format!("{windows_directory}\\Temp");
+    account_environment(system_directory, windows_directory, session, &temp)
+}
+
+
+/// The fixed environment of the shell run as the shell account: `session_environment` with `TEMP` and `TMP` pointing at the given directory.
+pub fn account_environment(system_directory: &str, windows_directory: &str, session: &str, temp_directory: &str) -> Result<Vec<u16>, ConsoleError> {
     let system_drive_text = drive_of(windows_directory)?;
     drive_of(system_directory)?;
+    drive_of(temp_directory)?;
     check_session_label(session)?;
-    let temp = format!("{windows_directory}\\Temp");
+    let temp = temp_directory.to_string();
     let program = format!("{system_directory}\\{SHELL_PROGRAM_NAME}");
     let path = format!("{system_directory};{windows_directory};{system_directory}\\Wbem");
+    let program_data = format!("{system_drive_text}\\ProgramData");
+    let program_files = format!("{system_drive_text}\\Program Files");
     let entries = [
+        ("ALLUSERSPROFILE", program_data.as_str()),
+        ("OS", SHELL_OS),
+        ("ProgramData", program_data.as_str()),
+        ("ProgramFiles", program_files.as_str()),
         ("SystemRoot", windows_directory),
         ("windir", windows_directory),
         ("SystemDrive", system_drive_text.as_str()),
@@ -237,4 +255,44 @@ pub fn coordinates(size: ConsoleSize) -> (i16, i16) {
         i16::try_from(size.columns).unwrap_or(i16::MAX),
         i16::try_from(size.rows).unwrap_or(i16::MAX),
     )
+}
+
+
+/// The Win32 code `CreateProcessAsUserW` answers when the process cannot initialise (`ERROR_DLL_INIT_FAILED`).
+pub const ERROR_DLL_INIT_FAILED: u32 = 1114;
+
+
+/// The Win32 code of a missing privilege (`ERROR_PRIVILEGE_NOT_HELD`).
+pub const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+
+
+/// The high word of an `HRESULT_FROM_WIN32` value (`FACILITY_WIN32` with the error severity bit set).
+pub const WIN32_HRESULT_HIGH_WORD: u32 = 0x8007;
+
+
+const HIGH_WORD_SHIFT: u32 = 16;
+
+
+const LOW_WORD_MASK: u32 = 0xFFFF;
+
+
+/// The Win32 code of an error value: an `HRESULT_FROM_WIN32` form gives its low word, any other value stays as it is.
+pub fn win32_code(value: u32) -> u32 {
+    if value >> HIGH_WORD_SHIFT == WIN32_HRESULT_HIGH_WORD {
+        value & LOW_WORD_MASK
+    } else {
+        value
+    }
+}
+
+
+/// Names a failed start of the shell as the shell account: a desktop heap failure and a missing privilege get their own variant, any other value keeps its number.
+pub fn shell_start_error(operation: &'static str, value: u32) -> ConsoleError {
+    match win32_code(value) {
+        ERROR_DLL_INIT_FAILED => ConsoleError::DesktopUnavailable { code: value },
+        ERROR_PRIVILEGE_NOT_HELD => ConsoleError::MissingPrivilege {
+            name: "SeAssignPrimaryTokenPrivilege or SeIncreaseQuotaPrivilege",
+        },
+        _ => ConsoleError::Windows { operation, code: value },
+    }
 }

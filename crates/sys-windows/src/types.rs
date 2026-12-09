@@ -153,6 +153,12 @@ pub enum ConsoleError {
     EmptyBuffer,
     #[error("{what} is longer than {max_units} UTF-16 units")]
     TooLarge { what: &'static str, max_units: usize },
+    #[error("the agent token does not hold {name}")]
+    MissingPrivilege { name: &'static str },
+    #[error("the shell account's window station or desktop could not be initialised (code {code:#010x}, desktop heap)")]
+    DesktopUnavailable { code: u32 },
+    #[error("the shell token check failed: {0}")]
+    Token(#[from] crate::shell_token_types::ShellTokenError),
 }
 
 
@@ -168,6 +174,11 @@ pub struct JobLaunch {
 
 /// A step run right before the child joins its job: it gets the child's process id and returns a Windows error code to refuse the session.
 pub type AssignHook = fn(u32) -> Result<(), u32>;
+
+
+/// Where a shell session gets its token: production passes `open_shell_token`, a test passes a source of its own.
+#[cfg(windows)]
+pub type TokenSource = fn() -> Result<crate::shell_token::ShellToken, crate::shell_token_types::ShellTokenError>;
 
 
 /// The injected steps of a job spawn: the assignment hook, an action right after `CreateProcessW` and one right after the inherit flags are cleared (tests start a sibling process in them).

@@ -23,6 +23,7 @@ use windows::Win32::Security::{
 use windows::Win32::System::SystemInformation::{
     ComputerNameNetBIOS, GetComputerNameExW, VerSetConditionMask, VerifyVersionInfoW, OSVERSIONINFOEXW, VER_PRODUCT_TYPE,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 
 const LOGON_PROCESS_NAME: &[u8] = b"OstyrShell";
@@ -522,7 +523,49 @@ pub fn inspect_shell_token() -> Result<TokenInspection, ShellTokenError> {
 }
 
 
+/// Opens the token of a process (`TOKEN_QUERY`) and reads its facts: the check of the shell the spawn started.
+pub(crate) fn process_token_facts(process: &OwnedHandle) -> Result<TokenFacts, ShellTokenError> {
+    let mut opened = HANDLE::default();
+    // SAFETY: the process handle is open for the call and `opened` is a valid out pointer.
+    unsafe { OpenProcessToken(handle_of(process), TOKEN_QUERY, &mut opened) }.map_err(|error| windows_failure("OpenProcessToken", &error))?;
+    // SAFETY: the token handle was just returned and nothing else owns it.
+    let token = unsafe { OwnedHandle::from_raw_handle(opened.0) };
+    read_facts(handle_of(&token))
+}
+
+
 /// Reads the facts of a returned token again from its own handle.
 pub fn shell_token_facts(token: &ShellToken) -> Result<TokenFacts, ShellTokenError> {
     read_facts(handle_of(&token.handle))
+}
+
+
+/// A primary duplicate of the calling process's own token that only claims to belong to `claimed_user`: for tests that start a child of the wrong user.
+pub fn caller_token_claiming(claimed_user: &str) -> Result<ShellToken, ShellTokenError> {
+    let mut opened = HANDLE::default();
+    // SAFETY: the call returns the pseudo-handle of the current process, which needs no closing.
+    let current = unsafe { GetCurrentProcess() };
+    // SAFETY: the pseudo-handle is valid and `opened` is a valid out pointer.
+    unsafe { OpenProcessToken(current, TOKEN_DUPLICATE | TOKEN_QUERY, &mut opened) }.map_err(|error| windows_failure("OpenProcessToken", &error))?;
+    // SAFETY: the token handle was just returned and nothing else owns it.
+    let own = unsafe { OwnedHandle::from_raw_handle(opened.0) };
+    let mut primary = HANDLE::default();
+    // SAFETY: the token is open and `primary` is a valid out pointer.
+    unsafe {
+        DuplicateTokenEx(
+            handle_of(&own),
+            TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut primary,
+        )
+    }
+    .map_err(|error| windows_failure("DuplicateTokenEx", &error))?;
+    // SAFETY: the duplicate is new and nothing else owns it.
+    let handle = unsafe { OwnedHandle::from_raw_handle(primary.0) };
+    Ok(ShellToken {
+        user: claimed_user.to_string(),
+        handle,
+    })
 }

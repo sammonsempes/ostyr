@@ -309,3 +309,27 @@ pub fn judge_account(facts: &AccountFacts) -> Result<(), ShellTokenError> {
         .ok_or_else(|| refused("the SID is not directly under the machine's account domain"))?;
     (!REFUSED_RIDS.contains(&rid)).then_some(()).ok_or_else(|| refused("a built-in account"))
 }
+
+
+fn logon_id_of(facts: &TokenFacts) -> Result<&str, ShellTokenError> {
+    let ids = facts
+        .groups
+        .iter()
+        .filter(|entry| entry.attributes & SE_GROUP_LOGON_ID == SE_GROUP_LOGON_ID)
+        .collect::<Vec<_>>();
+    match ids.as_slice() {
+        [only] => Ok(only.sid.as_str()),
+        other => Err(ShellTokenError::LogonIdGroups { count: other.len() }),
+    }
+}
+
+
+/// Compares the token of the started shell process with the judged token: same user SID and same logon id SID, else a named refusal.
+pub fn check_child_token(judged: &TokenFacts, child: &TokenFacts) -> Result<(), ShellTokenError> {
+    (child.user == judged.user)
+        .then_some(())
+        .ok_or(ShellTokenError::ChildToken { what: "user" })?;
+    (logon_id_of(child)? == logon_id_of(judged)?)
+        .then_some(())
+        .ok_or(ShellTokenError::ChildToken { what: "logon id" })
+}

@@ -102,6 +102,8 @@ pub enum ShellTokenError {
     ForbiddenPrivilege { name: String },
     #[error("the final token lost SeChangeNotify")]
     MissingChangeNotify,
+    #[error("the shell process token differs from the judged token: {what}")]
+    ChildToken { what: &'static str },
     #[error("the computer name does not fit the account lookup")]
     NameTooLong,
     #[error("token data is malformed: {0}")]
