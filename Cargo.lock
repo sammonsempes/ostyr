@@ -291,6 +291,7 @@ name = "agent-windows"
 version = "0.0.0"
 dependencies = [
  "agent-channel",
+ "agent-command",
  "core-audit",
  "core-config",
  "core-export",
@@ -302,6 +303,7 @@ dependencies = [
  "sys-windows",
  "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tokio",
  "tracing",
  "tracing-subscriber",

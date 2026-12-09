@@ -6,6 +6,7 @@ mod dispatch;
 mod isolation;
 #[path = "../common/isolation.rs"]
 mod isolation_common;
+mod outcome;
 mod release;
 #[path = "../session_support/types.rs"]
 mod session_support;

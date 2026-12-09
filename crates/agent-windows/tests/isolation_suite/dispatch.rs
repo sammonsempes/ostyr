@@ -6,6 +6,7 @@ use crate::types;
 use agent_channel::blocking::spawn_named;
 use agent_channel::model::ExecuteRefusal;
 use agent_channel::types::{ExecuteFn, SpawnFn};
+use agent_command::model::KeyClass;
 use agent_windows::dispatch::{
     admin_execute_fn, admin_queue, collect_status, command_entry, judged_status, last_isolate_text, run_admin_worker, run_order, settle_order,
     AdminEnv, AdminKind, AdminOrder, ADMIN_QUEUE, AGENT_WINDOWS_VERSION, COMMAND_MODULE, MAX_ORDER_POLLS, PING_STATUS, REASON_SETTINGS_INVALID,
@@ -37,6 +38,9 @@ const FIRST_SEQUENCE: u64 = 7;
 const SECOND_SEQUENCE: u64 = 8;
 
 
+const THIRD_SEQUENCE: u64 = 9;
+
+
 const CAP_PLUS_ONE: usize = 4_097;
 
 
@@ -47,6 +51,9 @@ const NONCE_BYTES: usize = 16;
 
 
 const ISSUED_AT: u64 = 1;
+
+
+const SENSITIVE_ISSUED_AT: u64 = 1_765_000_123;
 
 
 const EXPIRES_AT: u64 = 2;
@@ -153,6 +160,7 @@ fn logged(settings: Option<&str>) -> Result<Logged, Box<dyn std::error::Error>> 
             isolation: isolation_env(root.path())?,
             restart: Arc::new(tokio::sync::Notify::new()),
             last_isolate: tokio::sync::Mutex::new(None),
+            outcomes: isolation::sink_at(&root.path().join("spool")),
         },
         log_path,
         _root: root,
@@ -171,14 +179,40 @@ fn each_executor_queues_its_own_kind_with_the_command_sequence_and_returns_at_on
         orders.try_recv()?,
         AdminOrder {
             kind: AdminKind::Ping,
-            sequence: FIRST_SEQUENCE
+            key_class: KeyClass::Routine,
+            sequence: FIRST_SEQUENCE,
+            issued_at: 1,
         }
     );
     assert_eq!(
         orders.try_recv()?,
         AdminOrder {
             kind: AdminKind::CollectStatus,
-            sequence: SECOND_SEQUENCE
+            key_class: KeyClass::Routine,
+            sequence: SECOND_SEQUENCE,
+            issued_at: 1,
+        }
+    );
+    Ok(())
+}
+
+
+#[test]
+fn a_sensitive_envelope_reaches_the_queued_order_with_its_class_and_issued_at() -> TestResult {
+    let (queue, mut orders) = admin_queue();
+    let ping = admin_execute_fn(queue, AdminKind::Ping);
+    let command = json!({
+        "key_id": "k", "key_class": "sensitive", "agent_id": "pc01", "tenant": "lab",
+        "issued_at": SENSITIVE_ISSUED_AT, "expires_at": EXPIRES_AT, "sequence": THIRD_SEQUENCE, "nonce": vec![ZERO_BYTE; NONCE_BYTES], "action": "Ping",
+    });
+    ping(serde_json::from_value(command)?).map_err(|refused| refused.to_string())?;
+    assert_eq!(
+        orders.try_recv()?,
+        AdminOrder {
+            kind: AdminKind::Ping,
+            key_class: KeyClass::Sensitive,
+            sequence: THIRD_SEQUENCE,
+            issued_at: SENSITIVE_ISSUED_AT,
         }
     );
     Ok(())
@@ -280,7 +314,9 @@ async fn a_ping_is_pong_and_a_status_order_reads_the_settings_on_the_blocking_po
         &made.env,
         AdminOrder {
             kind: AdminKind::Ping,
+            key_class: KeyClass::Routine,
             sequence: 1,
+            issued_at: 1,
         },
     )
     .await;
@@ -289,7 +325,9 @@ async fn a_ping_is_pong_and_a_status_order_reads_the_settings_on_the_blocking_po
         &made.env,
         AdminOrder {
             kind: AdminKind::CollectStatus,
+            key_class: KeyClass::Routine,
             sequence: SECOND_ORDER,
+            issued_at: 1,
         },
     )
     .await?;
@@ -317,7 +355,9 @@ async fn a_status_read_that_does_not_finish_is_a_named_failure() -> TestResult {
         &env,
         AdminOrder {
             kind: AdminKind::CollectStatus,
+            key_class: KeyClass::Routine,
             sequence: 1,
+            issued_at: 1,
         },
     )
     .await;
@@ -338,7 +378,9 @@ fn the_production_status_read_is_the_judged_one() -> TestResult {
 fn the_audit_record_holds_fixed_words_the_tenant_and_the_status_line_only() -> TestResult {
     let order = AdminOrder {
         kind: AdminKind::CollectStatus,
+        key_class: KeyClass::Routine,
         sequence: FIRST_SEQUENCE,
+        issued_at: 1,
     };
     let done = command_entry(&context(), order, &Ok("isolation=unsupported".to_owned()), None);
     assert_eq!(done.action, "command.collect_status");
@@ -366,7 +408,9 @@ async fn a_settled_order_is_audited_once_and_a_failing_audit_is_logged_not_fatal
         &made.env,
         AdminOrder {
             kind: AdminKind::Ping,
+            key_class: KeyClass::Routine,
             sequence: FIRST_SEQUENCE,
+            issued_at: 1,
         },
     )
     .await;
@@ -384,12 +428,15 @@ async fn a_settled_order_is_audited_once_and_a_failing_audit_is_logged_not_fatal
         isolation: isolation_env(&made.env.state_dir)?,
         restart: Arc::new(tokio::sync::Notify::new()),
         last_isolate: tokio::sync::Mutex::new(None),
+        outcomes: isolation::sink_at(&made.env.state_dir.join("spool")),
     };
     settle_order(
         &broken,
         AdminOrder {
             kind: AdminKind::Ping,
+            key_class: KeyClass::Routine,
             sequence: SECOND_SEQUENCE,
+            issued_at: 1,
         },
     )
     .await;
@@ -451,7 +498,9 @@ const RECORDS_OF_AN_ISOLATE: usize = 2;
 
 const ISOLATE_ORDER: AdminOrder = AdminOrder {
     kind: AdminKind::Isolate,
+    key_class: KeyClass::Routine,
     sequence: FIRST_SEQUENCE,
+    issued_at: 1,
 };
 
 
@@ -568,7 +617,9 @@ async fn a_status_read_thread_that_cannot_start_or_is_lost_is_settings_unreadabl
     made.env.isolation.spawn = refusing_spawn;
     let status = AdminOrder {
         kind: AdminKind::CollectStatus,
+        key_class: KeyClass::Routine,
         sequence: FIRST_SEQUENCE,
+        issued_at: 1,
     };
     assert_eq!(run_order(&made.env, status).await, Err(REASON_SETTINGS_UNREADABLE));
     made.env.isolation.spawn = dropping_spawn;

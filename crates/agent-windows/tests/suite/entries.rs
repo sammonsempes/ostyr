@@ -5,12 +5,17 @@ use crate::agent;
 use crate::types;
 use agent::install_agent_file;
 use agent_channel::error::AppError;
+use agent_channel::spool::SPOOL_LOCK_PAUSE;
 use agent_channel::spool_dirs::accept_any_entries;
-use agent_windows::serve::{entry_paths, error_line, judged_directory, start_site, StartError};
+use agent_windows::model::LOCK_ATTEMPTS;
+use agent_windows::serve::{entry_paths, error_line, judged_directory, outcome_sink, start_site, StartError};
+use agent_windows::settings::DEFAULT_MAX_SPOOL_BYTES;
 use core_config::reload::{current_config, reload, ReloadOutcome};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
 use sys_windows::types::DirAclError;
 use tempfile::tempdir;
 use types::TestResult;
@@ -19,7 +24,16 @@ use types::TestResult;
 const OWNER_ONLY: u32 = 0o700;
 
 
+const NOT_EPOCH_AFTER: i64 = 1_700_000_000;
+
+
 const GOOD: &str = "audit_file: audit-log\n";
+
+
+const SMALLER_CAP: &str = "audit_file: audit-log\nmax_spool_bytes: 1048576\n";
+
+
+const SMALLER_CAP_BYTES: u64 = 1_048_576;
 
 
 const SEVEN_SECONDS: &str = "audit_file: audit-log\npoll_interval_seconds: 7\n";
@@ -234,5 +248,35 @@ fn a_cause_the_message_already_holds_is_not_repeated() -> TestResult {
     let line = error_line(&refused);
     assert_eq!(line.matches("NULL DACL").count(), 1, "{line}");
     assert!(line.starts_with("state directory: spool directory ACL refused: "), "{line}");
+    Ok(())
+}
+
+
+#[test]
+fn the_production_outcome_sink_reads_the_live_cap_at_each_call() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    let started = Arc::new(start_site(&made.state, &made.spool, accept_any_entries)?);
+    let sink = outcome_sink(&started, &made.spool);
+    assert_eq!((sink.limit)(), DEFAULT_MAX_SPOOL_BYTES);
+    assert_eq!(sink.spool, made.spool);
+    fs::write(made.state.join("settings.yaml"), SMALLER_CAP)?;
+    assert!(matches!(reload(&started.engine), ReloadOutcome::Applied { .. }));
+    assert_eq!((sink.limit)(), SMALLER_CAP_BYTES);
+    Ok(())
+}
+
+
+#[test]
+fn the_production_outcome_sink_carries_the_lock_budget_the_real_pause_and_the_real_clock() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    let started = Arc::new(start_site(&made.state, &made.spool, accept_any_entries)?);
+    let sink = outcome_sink(&started, &made.spool);
+    assert_eq!(sink.lock_attempts, LOCK_ATTEMPTS);
+    assert!((sink.now)().unix_timestamp() > NOT_EPOCH_AFTER);
+    let before = Instant::now();
+    (sink.pause)();
+    assert!(before.elapsed() >= SPOOL_LOCK_PAUSE);
     Ok(())
 }
