@@ -1,0 +1,5 @@
+0001-build-date-from-source-date-epoch.patch libs/hbb_common
+0002-no-lan-listener.patch .
+0003-no-direct-server.patch .
+0004-no-nat-test.patch .
+0005-no-api-server.patch .

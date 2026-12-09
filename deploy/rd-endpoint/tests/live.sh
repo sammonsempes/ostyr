@@ -3,12 +3,14 @@
 # Copies build.sh, unit-build.sh, the pins and SHA256SUMS into ~/rd-endpoint of the VM and runs one case there as the lab user; the VM output goes to stdout
 # and the exit status is the VM's. Every case ends with `ls -la ~/out`. Each mutant case leaves the VM as it found it.
 # Cases: good | lock-dirty | lock-locked | download | pin | sciter | root | user | nopatch | patch-tampered | dep | toctou | outlive | leftover |
-# leftover-outside | leftover-post | egress-fail | linger | no-user | sudo-user | group | writable | non-elf
+# leftover-outside | leftover-post | egress-fail | linger | no-user | sudo-user | group | writable | non-elf |
+# series-tampered | unlisted-patch | series-unpinned | mutant <NNNN|none-but-0001>
 set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/../../../lab/lib.sh"
 
-readonly CASES="good|lock-dirty|lock-locked|download|pin|sciter|root|user|nopatch|patch-tampered|dep|toctou|outlive|leftover|leftover-outside|leftover-post|egress-fail|linger|no-user|sudo-user|group|writable|non-elf"
+readonly MUTANT_ARGUMENT="${3:-}"
+readonly CASES="good|lock-dirty|lock-locked|download|pin|sciter|root|user|nopatch|patch-tampered|dep|toctou|outlive|leftover|leftover-outside|leftover-post|egress-fail|linger|no-user|sudo-user|group|writable|non-elf|series-tampered|unlisted-patch|series-unpinned|mutant"
 readonly USAGE="usage: live.sh <task-id> <$CASES>"
 readonly RUN_TIMEOUT_SECONDS=14400
 readonly REMOTE='$HOME/rd-endpoint'
@@ -28,17 +30,20 @@ remote() {
 
 scratch="$(mktemp -d "$REPO_DIR/target/rd-endpoint-live.XXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
-cp "$here/build.sh" "$here/unit-build.sh" "$here/SHA256SUMS" "$scratch/"
+cp "$here/build.sh" "$here/build-lib.sh" "$here/unit-build.sh" "$here/SHA256SUMS" "$here/tests/mutant-build.sh" "$scratch/"
 cp -r "$here/pkgconfig" "$here/patches" "$scratch/"
 cp "$LAB_DIR/rd-build-pins.env" "$scratch/rd-build-pins.env"
 
 case "$case_name" in
-nopatch) sed -i '/apply "\$PATCH_FILE"/d' "$scratch/unit-build.sh" ;;
+nopatch) sed -i '/apply "\$patch_copy"/d' "$scratch/unit-build.sh" ;;
+series-tampered) sed -i '$d' "$scratch/patches/series" ;;
+unlisted-patch) cp "$scratch/patches/0002-no-lan-listener.patch" "$scratch/patches/0009-extra.patch" ;;
+series-unpinned) sed -i '/  patches\/series$/d' "$scratch/SHA256SUMS" ;;
 patch-tampered) printf ' ' >>"$scratch/patches/0001-build-date-from-source-date-epoch.patch" ;;
 lock-locked) sed -i '/^check_clean_tree$/d' "$scratch/build.sh" ;;
 egress-fail) sed -i 's/^drop_egress$/drop_egress; die "forced failure after drop_egress"/' "$scratch/build.sh" ;;
-no-user) sed -i 's/^readonly BUILD_USER="rdbuild"$/readonly BUILD_USER="rdbuild-absent"/' "$scratch/build.sh" ;;
-leftover-post) sed -i 's/^    run_unit "\$run"$/&; sudo -n -u "$BUILD_USER" setsid -f timeout 600 sleep 600 <\/dev\/null >\/dev\/null 2>\&1/' "$scratch/build.sh" ;;
+no-user) sed -i 's/^readonly BUILD_USER="rdbuild"$/readonly BUILD_USER="rdbuild-absent"/' "$scratch/build-lib.sh" ;;
+leftover-post) sed -i 's/^    run_unit "\$run"$/&; sudo -n -u "$BUILD_USER" setsid -f timeout 600 sleep 600 <\/dev\/null >\/dev\/null 2>\&1/' "$scratch/build-lib.sh" ;;
 *) ;;
 esac
 if [[ "$case_name" == pin ]]; then
@@ -74,7 +79,7 @@ fn main() {
 RS
 
 remote "rm -rf $REMOTE && mkdir -p $REMOTE"
-timeout 300 scp -r "${ssh_options[@]}" -q "$scratch/build.sh" "$scratch/unit-build.sh" "$scratch/pkgconfig" "$scratch/patches" "$scratch/SHA256SUMS" \
+timeout 300 scp -r "${ssh_options[@]}" -q "$scratch/build.sh" "$scratch/build-lib.sh" "$scratch/mutant-build.sh" "$scratch/unit-build.sh" "$scratch/pkgconfig" "$scratch/patches" "$scratch/SHA256SUMS" \
     "$scratch/rd-build-pins.env" "$scratch/outlive.rs" "$scratch/toctou.rs" "$scratch/leftover.rs" "$scratch/download.rs" "$user@$address:rd-endpoint/"
 
 build_command="cd $REMOTE && bash build.sh \$HOME/rustdesk \$HOME/out $REMOTE/rd-build-pins.env $REMOTE/SHA256SUMS; status=\$?"
@@ -88,10 +93,13 @@ restore() {
 
 case "$case_name" in
 good)
-    remote "rm -rf ~/out; set +e; $build_command; sha256sum ~/out/rustdesk; tar -tf ~/out/source.tar | grep -E 'rd-endpoint/(build.sh|unit-build.sh|libyuv.pc|0001-.*patch)\$'; $finish"
+    remote "rm -rf ~/out; set +e; $build_command; sha256sum ~/out/rustdesk; tar -tf ~/out/source.tar | grep -E 'rd-endpoint/(build.sh|build-lib.sh|unit-build.sh|libyuv.pc|patches/series|patches/000[1-9]-.*patch)\$'; $finish"
     ;;
-nopatch | patch-tampered | pin | no-user | egress-fail)
+nopatch | patch-tampered | pin | no-user | egress-fail | series-tampered | unlisted-patch | series-unpinned)
     remote "rm -rf ~/out; set +e; $build_command; $finish"
+    ;;
+mutant)
+    remote "cd $REMOTE && bash mutant-build.sh ${MUTANT_ARGUMENT:?mutant needs NNNN or none-but-0001}"
     ;;
 toctou | outlive | leftover)
     remote "rm -rf ~/out; $(inject "$case_name") set +e; $build_command; $(restore) sha256sum ~/out/rustdesk; sleep 3; $finish"
