@@ -2,18 +2,22 @@
 use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
+use sys_windows::shell_token_layout::parse_privileges;
 use thiserror::Error;
 use windows::core::{Owned, PCWSTR, PWSTR};
 use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows::Wdk::System::Registry::{NtCreateKey, NtDeleteKey, NtSetValueKey};
 use windows::Win32::Foundation::{GetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, WAIT_TIMEOUT};
-use windows::Win32::Foundation::{ERROR_SUCCESS, OBJ_CASE_INSENSITIVE, UNICODE_STRING};
+use windows::Win32::Foundation::{ERROR_SUCCESS, LUID, OBJ_CASE_INSENSITIVE, UNICODE_STRING};
+use windows::Win32::Security::{
+    GetTokenInformation, LookupPrivilegeValueW, TokenPrivileges, SE_ASSIGNPRIMARYTOKEN_NAME, SE_INCREASE_QUOTA_NAME, TOKEN_QUERY,
+};
 use windows::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
 use windows::Win32::System::Registry::{
     RegCreateKeyExW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_ALL_ACCESS, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_BINARY,
     REG_CREATED_NEW_KEY, REG_CREATE_KEY_DISPOSITION, REG_OPTION_VOLATILE,
 };
-use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 
 
 /// Whether a process with this id exists and has not ended (`OpenProcess` plus a zero wait); a process that cannot be opened counts as gone.
@@ -262,4 +266,63 @@ fn a_probe_key_is_gone_after_its_drop() -> Result<(), Box<dyn std::error::Error>
     drop(create_probe_key(&name)?);
     drop(create_probe_key(&name)?);
     Ok(())
+}
+
+
+const TOKEN_BUFFER_WORDS: usize = 1024;
+
+
+const WORD_BYTES: u32 = 4;
+
+
+/// The luid of a privilege name as one 64-bit value, or `None` when the lookup fails.
+fn privilege_luid(name: PCWSTR) -> Option<u64> {
+    let mut luid = LUID::default();
+    // SAFETY: the name is a NUL-terminated string owned by the caller and `luid` is a valid out pointer.
+    let found = unsafe { LookupPrivilegeValueW(PCWSTR::null(), name, &mut luid) };
+    found
+        .ok()
+        .map(|()| (u64::from(luid.HighPart.cast_unsigned()) << u32::BITS) | u64::from(luid.LowPart))
+}
+
+
+/// The luids the process token holds (enabled or not), read through `GetTokenInformation(TokenPrivileges)`; `None` when the read fails.
+fn held_luids() -> Option<Vec<u64>> {
+    let mut opened = HANDLE::default();
+    // SAFETY: the call returns the pseudo-handle of the current process, which needs no closing.
+    let current = unsafe { GetCurrentProcess() };
+    // SAFETY: the pseudo-handle is valid and `opened` is a valid out pointer.
+    unsafe { OpenProcessToken(current, TOKEN_QUERY, &mut opened) }.ok()?;
+    // SAFETY: the token handle was just returned and nothing else owns it.
+    let token = unsafe { OwnedHandle::from_raw_handle(opened.0) };
+    let mut buffer = vec![u32::default(); TOKEN_BUFFER_WORDS];
+    let mut returned = u32::default();
+    // SAFETY: the buffer is writable for the length given and `returned` is a valid out pointer.
+    unsafe {
+        GetTokenInformation(
+            HANDLE(token.as_raw_handle()),
+            TokenPrivileges,
+            Some(buffer.as_mut_ptr().cast::<c_void>()),
+            u32::try_from(buffer.len()).ok()?.checked_mul(WORD_BYTES)?,
+            &mut returned,
+        )
+    }
+    .ok()?;
+    let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
+    parse_privileges(&bytes).ok()
+}
+
+
+/// The first of the two privileges the shell spawn needs that the process token does not hold, in the order the spawn enables them.
+pub fn first_missing_spawn_privilege() -> Result<Option<&'static str>, Box<dyn std::error::Error>> {
+    let held = held_luids().ok_or("the process token privileges could not be read")?;
+    let needed = [
+        (SE_ASSIGNPRIMARYTOKEN_NAME, "SeAssignPrimaryTokenPrivilege"),
+        (SE_INCREASE_QUOTA_NAME, "SeIncreaseQuotaPrivilege"),
+    ];
+    let missing = needed
+        .iter()
+        .find(|(name, _)| privilege_luid(*name).is_none_or(|luid| !held.contains(&luid)))
+        .map(|(_, label)| *label);
+    Ok(missing)
 }
