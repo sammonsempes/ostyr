@@ -26,7 +26,7 @@ use std::fs;
 use std::io::{self, ErrorKind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use types::TestResult;
 
@@ -41,6 +41,12 @@ const ONE_ROUND: usize = 1;
 
 
 const NOW_MS: u64 = 1_768_867_200_000;
+
+
+const MAX_POLLS: usize = 2_000;
+
+
+const POLL_PAUSE: Duration = Duration::from_millis(5);
 
 
 const COMM_PREFIX: &str = "core-config-rel";
@@ -60,7 +66,6 @@ fn reload_threads() -> io::Result<usize> {
 }
 
 
-#[test]
 fn a_refused_reload_thread_stops_the_watcher_and_is_a_named_error() -> TestResult {
     logging::anchor();
     let site = rig("http://127.0.0.1:9", "http://127.0.0.1:9", INTERVAL)?;
@@ -79,7 +84,7 @@ fn a_refused_reload_thread_stops_the_watcher_and_is_a_named_error() -> TestResul
     assert!(watch_stopped.load(Ordering::SeqCst));
     assert_eq!(refused.source.kind(), ErrorKind::WouldBlock);
     assert_eq!(Arc::strong_count(&engine), 1);
-    assert_eq!(reload_threads()?, 0);
+    assert_eq!(settled_reload_threads()?, 0);
     assert!(text.contains("reload thread refused") && text.contains("core-config-reload"));
     let shown = format!("{refused} {refused:?} {}", refused.source);
     assert!(!shown.contains(&EAGAIN.to_string()) && !shown.contains("temporarily") && !shown.contains("os error"));
@@ -88,7 +93,6 @@ fn a_refused_reload_thread_stops_the_watcher_and_is_a_named_error() -> TestResul
 }
 
 
-#[test]
 fn an_accepted_reload_thread_keeps_the_watcher_until_the_stop() -> TestResult {
     logging::anchor();
     let site = rig("http://127.0.0.1:9", "http://127.0.0.1:9", INTERVAL)?;
@@ -114,7 +118,6 @@ fn an_accepted_reload_thread_keeps_the_watcher_until_the_stop() -> TestResult {
 }
 
 
-#[test]
 fn the_production_start_maps_a_refusal_before_any_store_work() -> TestResult {
     logging::anchor();
     let mut fake_site = site("")?;
@@ -147,6 +150,14 @@ fn the_production_start_maps_a_refusal_before_any_store_work() -> TestResult {
 
 
 #[test]
+fn the_reload_thread_scenarios_run_in_turn_so_the_process_wide_count_is_ours() -> TestResult {
+    a_refused_reload_thread_stops_the_watcher_and_is_a_named_error()?;
+    an_accepted_reload_thread_keeps_the_watcher_until_the_stop()?;
+    the_production_start_maps_a_refusal_before_any_store_work()
+}
+
+
+#[test]
 fn reload_on_stream_is_gone_from_the_crate_source() -> TestResult {
     let sources = fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))?
         .map(|entry| entry.map(|file| file.path()))
@@ -159,6 +170,19 @@ fn reload_on_stream_is_gone_from_the_crate_source() -> TestResult {
     assert!(!texts.is_empty());
     assert!(texts.iter().all(|text| !text.contains("reload_on_stream")));
     Ok(())
+}
+
+
+fn settled_reload_threads() -> io::Result<usize> {
+    let gone = (0..MAX_POLLS).find_map(|_| match reload_threads() {
+        Ok(0) => Some(Ok(0)),
+        Ok(_) => {
+            thread::sleep(POLL_PAUSE);
+            None
+        }
+        Err(error) => Some(Err(error)),
+    });
+    gone.unwrap_or_else(reload_threads)
 }
 
 
