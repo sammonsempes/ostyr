@@ -1,6 +1,7 @@
 #[cfg(unix)]
 #[path = "../common/cases.rs"]
 mod case_replies;
+mod command_outcome;
 #[path = "../common/mod.rs"]
 mod common;
 #[cfg(unix)]
