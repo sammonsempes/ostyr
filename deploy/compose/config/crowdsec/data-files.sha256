@@ -1,6 +1,6 @@
 a6c9702f39f996945cb28713ed1e20d8cef69c6a9c5d7a07e4605c9e67dde44d  /var/lib/crowdsec/data/admin_interfaces.txt
 79a4d8f88d7de2edd446bbc7acea2a853ab6fbfcb868e2bce3b1e39739fde1e2  /var/lib/crowdsec/data/backdoors.txt
-1dc7a9906cce3b3bbe45bd834b6859335770a60513009a6c2dd17e135359c3e6  /var/lib/crowdsec/data/bad_user_agents.regex.txt
+94d7cfa33f4ed0bd120dcf1af990bc519cbd7b0bfa17570918c4afff90fd8e2b  /var/lib/crowdsec/data/bad_user_agents.regex.txt
 4a27b595f5c6760fbbbaaa83fbac5453c440ebbca4a4a80e655aa625b93f40b8  /var/lib/crowdsec/data/crs/4.0.0-rc1/REQUEST-901-INITIALIZATION.conf
 1847b6cd6cd1e37e5c2650fdda76aeab177d56239a8c30cfb921b8c28ec24820  /var/lib/crowdsec/data/crs/4.0.0-rc1/REQUEST-905-COMMON-EXCEPTIONS.conf
 74c13eedd4c169114e60677e4bebfdca1c466a91a1a3567eec767a7ae443ee4f  /var/lib/crowdsec/data/crs/4.0.0-rc1/REQUEST-911-METHOD-ENFORCEMENT.conf
@@ -53,7 +53,7 @@ a6066bb0e0f37abd4c32e0fc75b116e120860fb9531839e70960880b5c93381f  /var/lib/crowd
 361ab570962fa2bf129957fb3c9d931ab17b6d11670852b8075930813b8ea499  /var/lib/crowdsec/data/http_path_traversal.txt
 e72fe2cbfbcda9cc27e6be508054db45aa0bb8349c670ea1256c5f987f8af4ed  /var/lib/crowdsec/data/jira_cve_2021-26086.txt
 2c01a9fb9f8f27f3901eb0e194457af0684accaaa291db3bf9db1408e96ad4a3  /var/lib/crowdsec/data/log4j2_cve_2021_44228.txt
-36d4d9fa2b79fea08ae3b2e1206aac90dd3c7bb709a7de24b833759126804037  /var/lib/crowdsec/data/sensitive_data.txt
+22b84067e67b58a830813eafad2c0aecbb7884141a25bee3f88e787c3431e250  /var/lib/crowdsec/data/sensitive_data.txt
 ec59ad6e6c523c98a7c3859d25ed22c4a798346efbd43d95c85ed3215b2be923  /var/lib/crowdsec/data/sqli_probe_patterns.txt
 cd236e2a6ee3535ecf3f8ed6979f5b87a8e22a229b00984dd0f4d4ddefa92368  /var/lib/crowdsec/data/technology_probing.json
 cf1c75ce2e89d5a982ff37ee8da477cfcef9744492be31ab9464c36a0cd489c5  /var/lib/crowdsec/data/thinkphp_cve_2018-20062.txt
