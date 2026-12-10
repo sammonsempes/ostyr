@@ -1,0 +1,9 @@
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -1107,5 +1107,3 @@
+         // A proxy still rules it out — ICE would bypass it and leak the real IP.
+-        let webrtc_viable = !ph.webrtc_sdp_offer.is_empty()
+-            && !Config::is_proxy()
+-            && (!webrtc_relay_only || WebRTCStream::has_turn_server());
++        let webrtc_viable = false;
+         let webrtc_sdp_answer = if webrtc_viable {

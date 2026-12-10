@@ -6,6 +6,7 @@
 # Attack 5: from the viewer's own address, a RegisterPkResponse UUID_MISMATCH and a PunchHole sent to the registration socket (tests/fake-hbbs.py): the id is unchanged and
 # no packet leaves for hbbs TCP, the relay or the viewer. Attack 6: hbbs silent (a drop rule on the relay, so no ICMP): the socket is rebound and connected again; hbbs stopped,
 # then started: the named error, the same id, the registration counter rising.
+# Attack 7: 1000 crafted datagrams from the viewer (tests/fake-hbbs.py flood): the same fd count, the same connected socket, an empty listening set and no packet outside hbbs and the relay.
 # Prints counts and socket lines only; every FAIL makes the exit status non-zero. Every wait is a capped poll.
 set -euo pipefail
 
@@ -24,6 +25,7 @@ readonly OBSERVE_SECONDS=20
 readonly POLL_ATTEMPTS=60
 readonly POLL_DELAY_SECONDS=3
 readonly RELAY_UDP_PORT=21116
+readonly FLOOD_COUNT=1000
 
 task_id="${1:?$USAGE}"
 lab_state="$(state_dir "$task_id")"
@@ -85,6 +87,8 @@ registration_state() {
     vm device "sudo ss -H -uapn" | awk '$NF ~ /"rustdesk"/ {print $1, $5}'
 }
 
+registration_connected() { test "$(registration_state)" = "ESTAB ${address[relay]}:$RELAY_UDP_PORT"; }
+
 poll() {
     local attempt
     for ((attempt = 0; attempt < POLL_ATTEMPTS; attempt++)); do
@@ -120,7 +124,8 @@ before_other="$(counter other)"
 sleep "$OBSERVE_SECONDS"
 listing="$(rustdesk_sockets)"
 say "$listing" | sed 's/^/  /'
-check "attack 2: one udp socket and no tcp listener with the stock settings turned on" socket_set_ok "$listing"
+check "attack 2: no socket in the listening set with the stock settings turned on" socket_set_ok "$listing"
+check "attack 2: the --server process runs and its registration socket is connected to hbbs ($(registration_state))" registration_connected
 check "attack 2: no packet to a destination outside the relay (other counter $before_other then $(counter other))" test "$(counter other)" = "$before_other"
 vm viewer "sudo pkill -x tcpdump || true; sleep 1"
 check "attack 2: no packet between the device and the viewer ($(vm viewer "sudo tcpdump -nr /tmp/api.pcap 2>/dev/null | wc -l") seen)" test "$(vm viewer "sudo tcpdump -nr /tmp/api.pcap 2>/dev/null | wc -l")" = 0
@@ -143,6 +148,7 @@ sleep "$OBSERVE_SECONDS"
 listing="$(rustdesk_sockets)"
 say "$listing" | sed 's/^/  /'
 check "attack 4: the same socket set after the restart" socket_set_ok "$listing"
+check "attack 4: the restarted --server runs and its registration socket is connected to hbbs ($(registration_state))" registration_connected
 check "attack 4: no packet outside the relay ($rustdesk_before then $(counter other))" test "$(counter other)" = "$rustdesk_before"
 
 say "== attack 5: datagrams from the viewer to the registration socket"
@@ -180,6 +186,20 @@ vm relay "sudo systemctl start rustdesk-hbbs"
 check "attack 6: the device registers again after hbbs started" poll registered_again "$(counter hbbs_udp_21116)"
 check "attack 6: the id is unchanged after the restart" test "$(vm device "timeout 30 rustdesk --get-id")" = "$id_before"
 check "attack 6: the socket is connected again ($(registration_state))" test "$(registration_state)" = "ESTAB ${address[relay]}:$RELAY_UDP_PORT"
+
+say "== attack 7: $FLOOD_COUNT crafted datagrams from the viewer to the registration socket"
+flood_port="$(registration_port)"
+flood_pid="$(server_pid)"
+fds_before="$(vm device "sudo ls /proc/$flood_pid/fd | wc -l")"
+state_before="$(registration_state)"
+other_before="$(counter other)"
+say "  $(vm viewer "python3 -I /tmp/fake-hbbs.py flood ${address[device]} $flood_port $FLOOD_COUNT ${address[viewer]}")"
+sleep "$RESTART_DELAY_SECONDS"
+check "attack 7: no new socket and no growth (fds $fds_before then $(vm device "sudo ls /proc/$flood_pid/fd | wc -l"))" \
+    test "$(vm device "sudo ls /proc/$flood_pid/fd | wc -l")" = "$fds_before"
+check "attack 7: the registration socket is the same ($state_before then $(registration_state))" test "$(registration_state)" = "$state_before"
+check "attack 7: the listening set is still empty" socket_set_ok "$(rustdesk_sockets)"
+check "attack 7: no packet to a destination outside hbbs and the relay ($other_before then $(counter other))" test "$(counter other)" = "$other_before"
 
 ((failures == 0)) || die "$failures check(s) failed"
 say "net-attacks: all checks passed"

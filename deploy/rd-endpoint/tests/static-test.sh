@@ -93,7 +93,7 @@ SCRIPT="$scratch/all-scripts.sh"
 cat "$BUILD_ONLY" "$ENDPOINT_DIR/build-lib.sh" "$ENDPOINT_DIR/unit-build.sh" >"$SCRIPT"
 report check_all "$SCRIPT"
 report shellcheck -x -S warning "$BUILD_ONLY" "$ENDPOINT_DIR/build-lib.sh" "$ENDPOINT_DIR/unit-build.sh" "$TESTS_DIR/live.sh" "$TESTS_DIR/static-test.sh" \
-    "$TESTS_DIR/mutant-build.sh" "$TESTS_DIR/net-surface.sh" "$TESTS_DIR/net-attacks.sh"
+    "$TESTS_DIR/mutant-build.sh" "$TESTS_DIR/net-surface.sh" "$TESTS_DIR/net-attacks.sh" "$TESTS_DIR/net-relay-only.sh"
 digest_ok() { grep -qE '^[0-9a-f]{64}  rustdesk$' "$ENDPOINT_DIR/SHA256SUMS"; }
 report digest_ok
 every_file_pinned() {
@@ -228,6 +228,87 @@ connect_patch_without_connect_mutant() {
     ! connect_patch_ok "$scratch/no-connect.patch"
 }
 report connect_patch_without_connect_mutant
+relay_hunk_ok() {
+    [[ "$(grep -c '^@@ ' "$1")" -eq 1 ]] && grep -qF -- "+$2" "$1"
+}
+relay_patch_table() {
+    printf '%s\n' \
+        '0008-no-webrtc-answer.patch|        let webrtc_viable = false;' \
+        '0009-no-v6-punch.patch|        let punch_v6 = false;' \
+        '0010-punch-always-relays.patch|        let relay_v4 = true;' \
+        '0011-intranet-always-relays.patch|        let relay = true;' \
+        '0012-pin-relay-server.patch|        if pinned_relay.is_empty() || check_port(&relay_server, config::RELAY_PORT) != check_port(&pinned_relay, config::RELAY_PORT) {' \
+        '0012-pin-relay-server.patch|        let relay_server = pinned_relay;'
+}
+relay_patches_ok() {
+    local row
+    local -a rows
+    mapfile -t rows < <(relay_patch_table)
+    for row in "${rows[@]}"; do
+        relay_hunk_ok "$ENDPOINT_DIR/patches/${row%%|*}" "${row#*|}" || return 1
+    done
+}
+report relay_patches_ok
+relay_patch_mutants() {
+    local row
+    local -a rows
+    mapfile -t rows < <(relay_patch_table)
+    for row in "${rows[@]}"; do
+        grep -vF -- "+${row#*|}" "$ENDPOINT_DIR/patches/${row%%|*}" >"$scratch/relay-mutant.patch"
+        ! relay_hunk_ok "$scratch/relay-mutant.patch" "${row#*|}" || return 1
+    done
+}
+report relay_patch_mutants
+relay_pin_refuses_before_io() {
+    local file="$ENDPOINT_DIR/patches/0012-pin-relay-server.patch"
+    grep -qF 'refused a relay: not the pinned relay-server (offered length {})' "$file" && ! grep -q '^-' <(tail -n +3 "$file")
+}
+report relay_pin_refuses_before_io
+relay_pin_without_log_mutant() {
+    grep -vF 'throttled_log!' "$ENDPOINT_DIR/patches/0012-pin-relay-server.patch" >"$scratch/pin-nolog.patch"
+    ! grep -qF 'refused a relay: not the pinned relay-server' "$scratch/pin-nolog.patch"
+}
+report relay_pin_without_log_mutant
+relay_series_order() {
+    [[ "$(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | tail -n 5 | tr '\n' ' ')" == "0008-no-webrtc-answer.patch 0009-no-v6-punch.patch 0010-punch-always-relays.patch 0011-intranet-always-relays.patch 0012-pin-relay-server.patch " ]]
+}
+report relay_series_order
+attacks_check_registration_ok() { [[ "$(grep -c '^check "attack [24]: .*registration_connected$' "$1")" -eq 2 ]]; }
+attacks_check_registration() { attacks_check_registration_ok "$TESTS_DIR/net-attacks.sh"; }
+report attacks_check_registration
+attacks_check_registration_mutant() {
+    grep -v 'registration_connected$' "$TESTS_DIR/net-attacks.sh" >"$scratch/attacks-mutant.sh"
+    ! attacks_check_registration_ok "$scratch/attacks-mutant.sh"
+}
+report attacks_check_registration_mutant
+relay_only_cases_present() {
+    local case_name
+    for case_name in a b c d e f g h i; do
+        grep -qF "run_case $case_name" "$TESTS_DIR/net-relay-only.sh" || return 1
+    done
+}
+report relay_only_cases_present
+relay_only_case_dropped_mutant() {
+    grep -vF 'run_case g' "$TESTS_DIR/net-relay-only.sh" >"$scratch/relay-only-mutant.sh"
+    ! relay_only_cases_present_in "$scratch/relay-only-mutant.sh"
+}
+relay_only_cases_present_in() {
+    local case_name
+    for case_name in a b c d e f g h i; do
+        grep -qF "run_case $case_name" "$1" || return 1
+    done
+}
+report relay_only_case_dropped_mutant
+attack7_ok() { [[ "$(grep -c '^check "attack 7: ' "$1")" -ge 4 ]] && grep -q 'fake-hbbs.py flood' "$1"; }
+attack7_present() { attack7_ok "$TESTS_DIR/net-attacks.sh"; }
+report attack7_present
+attack7_mutant() {
+    grep -v 'fake-hbbs.py flood' "$TESTS_DIR/net-attacks.sh" >"$scratch/attack7-mutant.sh"
+    ! attack7_ok "$scratch/attack7-mutant.sh"
+}
+report attack7_mutant
+fake_hbbs_flood_present() { grep -q '^def flood(argv):' "$TESTS_DIR/fake-hbbs.py" && grep -q 'argv\[1\] == "flood"' "$TESTS_DIR/fake-hbbs.py"; }
+report fake_hbbs_flood_present
 fake_hbbs_compiles() { python3 -I -c "import ast,sys; ast.parse(open(sys.argv[1]).read())" "$TESTS_DIR/fake-hbbs.py"; }
 report fake_hbbs_compiles
 fake_hbbs_mutant_refused() {
