@@ -2,7 +2,7 @@
 
 `ostyr-ad-export <settings.yaml>` reads each tenant's Active Directory over LDAPS every `settings.interval_seconds` and writes one sealed snapshot file per tenant for `ostyr-attack-paths`. It listens on no port. Per tenant and round it opens one outbound TCP connection (and does the DNS lookup of the host in `ldaps_url`).
 
-This slice runs the rounds and the stop. The settings are read once at start: there is no reload yet, and SIGHUP is logged and ignored.
+The service runs the rounds, the stop and a live reload of the settings (SIGHUP).
 
 ## What the service needs
 
@@ -17,6 +17,16 @@ This slice runs the rounds and the stop. The settings are read once at start: th
 - Audit: `audit_file` is opened at start (a failure exits with `audit_file_refused`). One `ad_export.snapshot.failed` record (tenant `all`, parameters `tenant` and `class` only) is appended when a tenant's class changes, and one `ad_export.snapshot.ok` when it returns to ok, at most one per tenant per round. A failed append is logged at ERROR and counted, and the round goes on. A `credential` failure's WARN line carries a fixed `kind` label of the SOPS refusal (`busy`, `timeout`, `tool_refused`, `decrypt`, `home_unreadable`, and so on), never in the audit.
 - Each written snapshot logs one INFO line with `entries`, `pages`, `references`, `null_values` and `elapsed_ms`.
 - The settings file is refused at start when `tenants x (30 + deadline_seconds + 5)` exceeds `interval_seconds` (30 is the SOPS deadline, 5 the parent's grace over the child's total deadline).
+
+## Reload (SIGHUP)
+
+SIGHUP re-reads the settings file through the core-config reload engine. The first interrupt stops reloads, and the reload thread is joined at stop.
+
+- Live (applied at the next round start; a round in flight keeps the settings it started with): `interval_seconds`, `deadline_seconds`, and per tenant `ldaps_url`, `bind_dn`, `base_dn`, `ca_file`, `bind_password`. The wait for the next round is fixed when a round starts, so a reloaded interval applies after the current wait.
+- Start-only, refused and audited `denied` with the field named: `audit_file`, `secrets_dir`, `age_key_file`, and the ordered `(name, snapshot_file)` pairs (adding, removing, reordering or re-pointing a tenant needs a restart).
+- An invalid file keeps the old settings and is audited `denied` with fixed text naming the field, never a value.
+- Audit: one `config.reload` record per reload (tenant `all`, module `ad-export`), `changed_settings` listing the keys `tenants[<i>].<field>`. The values of `bind_dn` and `bind_password` are a SHA-256 salted with 32 random bytes read at start from `/dev/urandom` (a failure stops the start), so a change shows without the account being written.
+- Accepted by design: a reload may point `ldaps_url`, `base_dn` and `bind_dn` of a tenant at another directory (tenant A's directory then lands in A's own file); whoever writes the settings file is trusted, and the audit names every field that changed.
 
 ## Stop
 

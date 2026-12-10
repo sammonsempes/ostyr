@@ -42,7 +42,11 @@ fn the_readme_tells_the_deployer_the_supervisor_settings_and_the_prerequisites()
         "one outbound TCP connection",
         "the settings file is refused at start",
         "a terminal ctrl-c",
-        "SIGHUP is logged and ignored",
+        "SIGHUP",
+        "Start-only, refused and audited `denied`",
+        "applies after the current wait",
+        "Accepted by design",
+        "/dev/urandom",
     ]
     .iter()
     .try_for_each(|phrase| -> TestResult {
