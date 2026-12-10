@@ -89,7 +89,7 @@ pub fn run<Output: Write>(args: &[&str], out: &mut Output) -> Result<(), ApplyCl
                 },
                 tenant: "example".to_owned(),
                 module: "core-config".to_owned(),
-                request_id: "config-apply".to_owned(),
+                origin: "config-apply".to_owned(),
                 justification: (*justification).to_owned(),
             };
             let state_dir = Path::new(state);

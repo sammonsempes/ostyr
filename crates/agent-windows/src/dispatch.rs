@@ -47,7 +47,16 @@ pub const REASON_SETTINGS_INVALID: &str = "settings_invalid";
 
 
 /// The declared audit keys of every command record: the reload keys plus `filters`, else `filters` is stored redacted.
-pub const COMMAND_DECLARED_KEYS: [&str; 7] = ["result", "diff", "reason", "changed_settings", "changed_files", "diff_sha256", "filters"];
+pub const COMMAND_DECLARED_KEYS: [&str; 8] = [
+    "result",
+    "diff",
+    "reason",
+    "changed_settings",
+    "changed_files",
+    "diff_sha256",
+    "origin",
+    "filters",
+];
 
 
 pub const PING_STATUS: &str = "pong";

@@ -437,7 +437,16 @@ pub const SERVICE_MODULE: &str = "waf";
 pub const SERVICE_REQUEST_ID: &str = "waf-reload";
 
 
-pub const AUDIT_DECLARED_KEYS: [&str; 7] = ["result", "diff", "reason", "changed_settings", "changed_files", "diff_sha256", "late"];
+pub const AUDIT_DECLARED_KEYS: [&str; 8] = [
+    "result",
+    "diff",
+    "reason",
+    "changed_settings",
+    "changed_files",
+    "diff_sha256",
+    "origin",
+    "late",
+];
 
 
 /// Signals queued between the signal thread and the service loop; more arrive coalesced by the kernel and signal-hook.

@@ -2413,6 +2413,14 @@ fn a_start_only_swap_is_denied_and_audited_under_all_by_each_of_the_three_engine
     assert!(found.iter().all(|id| id.len() == UUID_TEXT_LENGTH), "{records:?}");
     found.dedup();
     assert_eq!(found.len(), ENGINE_COUNT, "{records:?}");
+    let mut origins: Vec<String> = records
+        .iter()
+        .map(|record| record.pointer("/parameters/origin").and_then(Value::as_str).unwrap_or("").to_owned())
+        .collect();
+    origins.sort();
+    origins.dedup();
+    assert_eq!(origins.len(), ENGINE_COUNT, "{records:?}");
+    assert!(origins.iter().all(|origin| !origin.is_empty()), "{records:?}");
     assert!(records.iter().all(|record| text_of(record, "tenant") == "all"), "{records:?}");
     assert!(records.iter().all(|record| text_of(record, "outcome") == "denied"), "{records:?}");
     Ok(())

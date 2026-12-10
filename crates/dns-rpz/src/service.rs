@@ -16,7 +16,7 @@ use core_audit::model::{Actor, ActorKind, NewEntry, Outcome, Record};
 use core_audit::tenant::PLATFORM_TENANT;
 use core_config::error::ConfigError;
 use core_config::parse::{parse_document, read_bytes_capped};
-use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, Subscriber};
+use core_config::reload::{current_config, fresh_request_id, open_engine, ReloadContext, ReloadEngine, Subscriber, ORIGIN_KEY};
 use core_config::types::{BoxError, ConfigState, LoaderFn, SharedAuditFn};
 use std::fs::File;
 use std::io;
@@ -186,9 +186,11 @@ pub fn round_failed_entry(context: &ReloadContext, zone_file: &Path, stage: &str
         action: ROUND_FAILED_AUDIT_ACTION.to_owned(),
         target: zone_file.display().to_string(),
         outcome: Outcome::Failure,
-        request_id: context.origin.clone(),
+        request_id: fresh_request_id(),
         justification: None,
-        parameters: [("stage".to_owned(), stage.to_owned())].into_iter().collect(),
+        parameters: [("stage".to_owned(), stage.to_owned()), (ORIGIN_KEY.to_owned(), context.origin.clone())]
+            .into_iter()
+            .collect(),
     }
 }
 

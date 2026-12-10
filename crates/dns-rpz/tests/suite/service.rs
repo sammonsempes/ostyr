@@ -21,6 +21,7 @@ use dns_rpz::service::{
 };
 use dns_rpz::source::open_source;
 use dns_rpz::types::{RunnerFn, WaitFn};
+use dns_rpz::unbound::reload_entry;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -32,6 +33,9 @@ use tempfile::tempdir;
 
 
 const INTERVAL: u64 = 60;
+
+
+const UUID_TEXT_LENGTH: usize = 36;
 
 
 const LONGER_INTERVAL: u64 = 120;
@@ -727,6 +731,21 @@ fn a_failed_round_entry_names_the_stage_and_the_zone() -> TestResult {
     assert_eq!(entry.target, "/var/zone.db");
     assert_eq!(entry.outcome, Outcome::Failure);
     assert_eq!(entry.parameters.get("stage").map(String::as_str), Some("generation"));
+    assert_eq!(entry.parameters.get("origin").map(String::as_str), Some("round"));
+    assert_ne!(entry.request_id, "round");
+    assert_eq!(entry.request_id.len(), UUID_TEXT_LENGTH);
+    Ok(())
+}
+
+
+#[test]
+fn a_reload_record_keeps_the_origin_as_a_parameter_and_gets_its_own_id() -> TestResult {
+    let context = service_context("zone", "round");
+    let first = reload_entry(&context, "zone", Outcome::Success, "ok".to_owned());
+    let second = reload_entry(&context, "zone", Outcome::Success, "ok".to_owned());
+    assert_ne!(first.request_id, second.request_id);
+    assert_eq!(first.request_id.len(), UUID_TEXT_LENGTH);
+    assert_eq!(first.parameters.get("origin").map(String::as_str), Some("round"));
     Ok(())
 }
 

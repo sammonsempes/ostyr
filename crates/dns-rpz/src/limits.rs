@@ -199,7 +199,16 @@ pub const ROUND_CAP_EXIT_CODE: u8 = 3;
 pub const DEBOUNCE_MILLIS: u64 = 300;
 
 
-pub const AUDIT_DECLARED_KEYS: [&str; 7] = ["result", "diff", "reason", "changed_settings", "changed_files", "diff_sha256", "stage"];
+pub const AUDIT_DECLARED_KEYS: [&str; 8] = [
+    "result",
+    "diff",
+    "reason",
+    "changed_settings",
+    "changed_files",
+    "diff_sha256",
+    "stage",
+    "origin",
+];
 
 
 pub const MAX_COUNTER_BYTES: u64 = 32;

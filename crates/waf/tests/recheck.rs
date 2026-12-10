@@ -82,7 +82,7 @@ const TWO_DELIVERIES: usize = 4;
 const THREE_DELIVERIES: usize = 6;
 
 
-const PARAMETER_COUNT: usize = 2;
+const PARAMETER_COUNT: usize = 3;
 
 
 const LOGGED_COUNTS: [u64; 3] = [1, 2, 4];

@@ -1,12 +1,12 @@
 use crate::error::ApplyError;
 use crate::plan::{action_name, plan, Change};
-use crate::reload::{bounded_diff, diff_digest};
+use crate::reload::{bounded_diff, diff_digest, fresh_request_id, ORIGIN_KEY};
 use crate::types::{ApplierFn, AuditFn, ConfigState, Plan, ReaderFn};
 use core_audit::model::{Actor, NewEntry, Outcome};
 use time::OffsetDateTime;
 
 
-pub const APPLY_DECLARED_KEYS: [&str; 2] = ["diff", "diff_sha256"];
+pub const APPLY_DECLARED_KEYS: [&str; 3] = ["diff", "diff_sha256", "origin"];
 
 
 #[derive(Debug, Clone)]
@@ -14,7 +14,7 @@ pub struct ApplyContext {
     pub actor: Actor,
     pub tenant: String,
     pub module: String,
-    pub request_id: String,
+    pub origin: String,
     pub justification: String,
 }
 
@@ -34,11 +34,12 @@ pub fn audit_entry(context: &ApplyContext, change: &Change) -> NewEntry {
         action: action_name(change.kind).to_owned(),
         target: change.key.clone(),
         outcome: Outcome::Success,
-        request_id: context.request_id.clone(),
+        request_id: fresh_request_id(),
         justification: Some(context.justification.clone()),
         parameters: [
             ("diff".to_owned(), bounded_diff(&change.diff)),
             ("diff_sha256".to_owned(), diff_digest(&change.diff)),
+            (ORIGIN_KEY.to_owned(), context.origin.clone()),
         ]
         .into(),
     }
