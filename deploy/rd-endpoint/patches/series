@@ -13,3 +13,4 @@
 0013-no-uuid-in-relay-log.patch .
 0014-no-uuid-in-relay-error-log.patch .
 0015-no-latency-connect.patch libs/hbb_common
+0016-relay-setup-pool.patch .
