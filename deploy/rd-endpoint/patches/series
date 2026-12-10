@@ -5,3 +5,8 @@
 0005-no-api-server.patch .
 0006-connect-registration-socket.patch libs/hbb_common
 0007-connect-rebound-socket.patch libs/hbb_common
+0008-no-webrtc-answer.patch .
+0009-no-v6-punch.patch .
+0010-punch-always-relays.patch .
+0011-intranet-always-relays.patch .
+0012-pin-relay-server.patch .

@@ -93,7 +93,7 @@ restore() {
 
 case "$case_name" in
 good)
-    remote "rm -rf ~/out; set +e; $build_command; sha256sum ~/out/rustdesk; tar -tf ~/out/source.tar | grep -E 'rd-endpoint/(build.sh|build-lib.sh|unit-build.sh|libyuv.pc|patches/series|patches/000[1-9]-.*patch)\$'; $finish"
+    remote "rm -rf ~/out; set +e; $build_command; sha256sum ~/out/rustdesk; tar -tf ~/out/source.tar | grep -E 'rd-endpoint/(build.sh|build-lib.sh|unit-build.sh|libyuv.pc|patches/series|patches/00[0-9][0-9]-.*patch)\$'; $finish"
     ;;
 nopatch | patch-tampered | pin | no-user | egress-fail | series-tampered | unlisted-patch | series-unpinned)
     remote "rm -rf ~/out; set +e; $build_command; $finish"

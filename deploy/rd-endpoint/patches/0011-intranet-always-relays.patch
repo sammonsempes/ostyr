@@ -1,0 +1,7 @@
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -803,3 +803,3 @@
+         remember_reported_relay(&relay_server, Instant::now());
+-        let relay = use_ws() || Config::is_proxy();
++        let relay = true;
+         let mut socket_addr_v6 = Default::default();
