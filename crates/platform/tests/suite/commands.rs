@@ -50,6 +50,9 @@ const BAD_REQUEST_CASES: usize = 8;
 const REPEATED_RELOADS: usize = 3;
 
 
+const UUID_TEXT_LENGTH: usize = 36;
+
+
 const SMALL_QUEUE: usize = 2;
 
 
@@ -484,9 +487,23 @@ async fn a_valid_reload_swaps_the_pair_and_a_bad_one_keeps_the_old_pair_audited(
     assert_eq!(current_config(&site.runtime.pair).key_id, "routine-2");
     let audit = audit_text(&site)?;
     assert!(audit.contains("config.reload") && audit.contains("\"denied\""), "{audit}");
-    assert!(!audit.contains("\"startup\""), "{audit}");
-    let reload_ids: std::collections::BTreeSet<&str> = audit.split("\"reload-").skip(1).filter_map(|rest| rest.split('"').next()).collect();
+    let reloads: Vec<serde_json::Value> = audit
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|record| record.get("action").and_then(serde_json::Value::as_str) == Some("config.reload"))
+        .collect();
+    let reload_ids: std::collections::BTreeSet<&str> = reloads
+        .iter()
+        .filter_map(|record| record.get("request_id").and_then(serde_json::Value::as_str))
+        .collect();
     assert!(reload_ids.len() >= REPEATED_RELOADS, "{reload_ids:?}");
+    assert!(
+        reload_ids.iter().all(|id| id.len() == UUID_TEXT_LENGTH && !id.starts_with("reload-")),
+        "{reload_ids:?}"
+    );
+    assert!(reloads.iter().all(|record| record.pointer("/parameters/origin").is_some()), "{reloads:?}");
     assert!(!audit.contains(&seed_hex(OTHER_SEED_BYTE)) && !audit.contains(&seed_hex(ROUTINE_SEED_BYTE)));
     assert!(site.listener.state.get().is_some());
     Ok(())

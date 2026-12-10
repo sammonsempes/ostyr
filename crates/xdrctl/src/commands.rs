@@ -270,7 +270,7 @@ pub fn confirmed(changes: &Plan, input: &mut dyn BufRead, prompt: &mut dyn Write
 }
 
 
-pub const XDRCTL_DECLARED_KEYS: [&str; 2] = APPLY_DECLARED_KEYS;
+pub const XDRCTL_DECLARED_KEYS: [&str; 3] = APPLY_DECLARED_KEYS;
 
 
 pub const ALREADY_BOUNDED_KEY: &str = "diff";
@@ -323,7 +323,7 @@ pub fn apply_command(ctx: &Context, args: &ApplyArgs, input: &mut dyn BufRead, p
             },
             tenant: PLATFORM_TENANT.to_owned(),
             module: APPLY_MODULE.to_owned(),
-            request_id: APPLY_REQUEST_ID.to_owned(),
+            origin: APPLY_REQUEST_ID.to_owned(),
             justification: args.justification.clone(),
         };
         let report = apply(

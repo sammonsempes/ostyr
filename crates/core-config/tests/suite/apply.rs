@@ -54,6 +54,9 @@ const THREE_CHANGES: usize = 3;
 const CHANGED_KEYS: usize = 300;
 
 
+const UUID_TEXT_LENGTH: usize = 36;
+
+
 fn state(items: &[(&str, &str)]) -> ConfigState {
     items.iter().map(|(key, text)| ((*key).to_owned(), (*text).to_owned())).collect()
 }
@@ -67,7 +70,7 @@ fn context() -> ApplyContext {
         },
         tenant: "t".to_owned(),
         module: "core-config".to_owned(),
-        request_id: "r1".to_owned(),
+        origin: "r1".to_owned(),
         justification: "ticket 42".to_owned(),
     }
 }
@@ -114,6 +117,18 @@ fn apply_writes_audit_records_and_verifies_read_back() -> TestResult {
     assert_eq!(verify(bytes.as_slice(), None)?.records, THREE_CHANGES);
     assert!(text.contains("config.create") && text.contains("config.update") && text.contains("config.delete"));
     assert!(text.contains("alice") && text.contains("ticket 42") && text.contains("--- a/b"));
+    Ok(())
+}
+
+
+#[test]
+fn each_apply_record_has_its_own_uuid_and_keeps_the_origin_as_a_parameter() -> TestResult {
+    let change = plan(&state(&[("a", "1\n")]), &state(&[])).into_iter().next().ok_or("no change")?;
+    let first = audit_entry(&context(), &change);
+    let second = audit_entry(&context(), &change);
+    assert_ne!(first.request_id, second.request_id);
+    assert_eq!(first.request_id.len(), UUID_TEXT_LENGTH);
+    assert_eq!(first.parameters.get("origin").map(String::as_str), Some("r1"));
     Ok(())
 }
 

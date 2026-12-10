@@ -122,13 +122,14 @@ pub const SETTINGS_FILE_CLASS: &str = "settings file";
 pub const ALLOWED_PUNCTUATION: &[u8] = b" \n._:[]-\"'";
 
 
-pub const DECLARED_KEYS: [&str; 10] = [
+pub const DECLARED_KEYS: [&str; 11] = [
     "result",
     "diff",
     "reason",
     "changed_settings",
     "changed_files",
     "diff_sha256",
+    "origin",
     "listen",
     "upstream",
     "cut",
