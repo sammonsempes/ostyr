@@ -11,13 +11,15 @@ use ad_export::collect::Collected;
 use ad_export::directory::Deadlines;
 use ad_export::error::ServiceError;
 use ad_export::isolate::CHILD_ARGUMENT;
+use ad_export::reload::Served;
 use ad_export::round::{Round, RoundSteps};
 use ad_export::serve::{
-    install_signals, main_code, on_signal, remaining_wait, run_service, serve, settings_argument, stopped, wait_for_stop, Control, Environment,
+    install_signals, main_code, on_stop_signal, remaining_wait, run_service, serve, settings_argument, stopped, wait_for_stop, Control, Environment,
     Listener, EXIT_FAILED, EXIT_USAGE,
 };
 use ad_export::settings::TenantEntry;
 use ad_export::target::Target;
+use ad_export::types::{EngineCell, SALT_BYTES};
 use ad_export::write::write_snapshot;
 use ad_posture::limits::Limits;
 use audit::audited;
@@ -25,7 +27,7 @@ use core_config::sops_run::SopsRun;
 use lab::{collected_for, context_of, lab, password_of, snapshot_path};
 use rustix::process::geteuid;
 use secrecy::{ExposeSecret, SecretString};
-use signal_hook::consts::{SIGHUP, SIGTERM, SIGUSR1};
+use signal_hook::consts::SIGUSR1;
 use signal_hook::iterator::Signals;
 use std::fs;
 use std::io;
@@ -157,6 +159,12 @@ fn drive(wait_until: usize, rounds: u64, step: u64, stopping: &dyn Fn() -> bool)
     };
     let clock = || Duration::from_secs(seen.clock.fetch_add(step, Ordering::SeqCst));
     let context = context_of(&lab);
+    let live = || {
+        Arc::new(Served {
+            settings: lab.settings.clone(),
+            salt: [0; SALT_BYTES],
+        })
+    };
     let (done, _) = audited(io::sink(), |audit| {
         let round = Round {
             settings: &lab.settings,
@@ -167,7 +175,7 @@ fn drive(wait_until: usize, rounds: u64, step: u64, stopping: &dyn Fn() -> bool)
             stop: stopping,
             audit,
         };
-        serve(&round, &Control { wait: &wait, clock: &clock }, rounds)
+        serve(&round, &Control { wait: &wait, clock: &clock }, &live, rounds)
     });
     Ok((done, seen, lab))
 }
@@ -195,6 +203,79 @@ fn the_secret_is_resolved_again_every_round_and_the_new_value_is_used() -> TestR
     assert_eq!(seen.secrets.load(Ordering::SeqCst), THREE as usize);
     let passwords = seen.passwords.lock().map_err(|_| "poisoned")?.clone();
     assert_eq!(passwords, vec!["pw-t0-0".to_owned(), "pw-t0-1".to_owned(), "pw-t0-2".to_owned()]);
+    Ok(())
+}
+
+
+#[test]
+fn a_round_keeps_the_settings_it_started_with_and_the_next_round_takes_the_reloaded_ones() -> TestResult {
+    let lab = lab(TWO_ROUNDS as usize)?;
+    let reads = AtomicUsize::new(0);
+    let urls = Mutex::new(Vec::new());
+    let waits = Mutex::new(Vec::new());
+    let live = || {
+        let call = reads.fetch_add(1, Ordering::SeqCst);
+        let mut settings = lab.settings.clone();
+        settings.interval_seconds = INTERVAL_SECONDS * (call as u64 + 1);
+        settings
+            .tenants
+            .iter_mut()
+            .for_each(|entry| entry.ldaps_url = format!("ldaps://call{call}.example"));
+        Arc::new(Served {
+            settings,
+            salt: [0; SALT_BYTES],
+        })
+    };
+    let secret = |_: &ad_export::round::Context, entry: &TenantEntry| Ok(password_of(entry, 0));
+    let search = |_: &ad_export::round::Context, entry: &TenantEntry, _: &SecretString, _: &Deadlines, _: &Limits, _: Duration| {
+        urls.lock().unwrap_or_else(PoisonError::into_inner).push(entry.ldaps_url.clone());
+        Ok(collected_for(entry))
+    };
+    let write = |_: &ad_export::round::Context, collected: &Collected, target: &Target| write_snapshot(collected, OffsetDateTime::now_utc(), target);
+    let steps = RoundSteps {
+        secret: &secret,
+        search: &search,
+        write: &write,
+    };
+    let wait = |limit: Duration| {
+        waits.lock().unwrap_or_else(PoisonError::into_inner).push(limit);
+        false
+    };
+    let clock = || Duration::ZERO;
+    let context = context_of(&lab);
+    let (done, _) = audited(io::sink(), |audit| {
+        let round = Round {
+            settings: &lab.settings,
+            settings_file: Path::new(&lab.file),
+            euid: geteuid().as_raw(),
+            steps: &steps,
+            context: &context,
+            stop: &never,
+            audit,
+        };
+        serve(&round, &Control { wait: &wait, clock: &clock }, &live, TWO_ROUNDS)
+    });
+    assert_eq!(done, TWO_ROUNDS);
+    assert_eq!(
+        reads.load(Ordering::SeqCst),
+        TWO_ROUNDS as usize,
+        "one read of the live settings per round"
+    );
+    let seen = urls.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(
+        seen,
+        vec![
+            "ldaps://call0.example",
+            "ldaps://call0.example",
+            "ldaps://call1.example",
+            "ldaps://call1.example"
+        ]
+    );
+    let waited = waits.lock().map_err(|_| "poisoned")?.clone();
+    assert_eq!(
+        waited,
+        vec![Duration::from_secs(INTERVAL_SECONDS), Duration::from_secs(INTERVAL_SECONDS * TWO_ROUNDS)]
+    );
     Ok(())
 }
 
@@ -353,21 +434,23 @@ fn the_exit_codes_tell_the_failures_apart() -> TestResult {
 
 
 #[test]
-fn a_hangup_is_ignored_and_a_second_interrupt_is_ignored() -> TestResult {
+fn the_first_interrupt_begins_the_stop_once_and_a_second_is_ignored() -> TestResult {
     let stop = AtomicBool::new(false);
+    let begun = AtomicUsize::new(0);
+    let begin = || {
+        begun.fetch_add(1, Ordering::SeqCst);
+    };
     let (sender, receiver) = channel();
-    on_signal(SIGHUP, &stop, &sender);
-    assert!(!stop.load(Ordering::SeqCst));
-    assert!(receiver.try_recv().is_err());
-    on_signal(SIGTERM, &stop, &sender);
-    on_signal(SIGTERM, &stop, &sender);
+    on_stop_signal(&stop, &sender, &begin);
+    on_stop_signal(&stop, &sender, &begin);
     assert!(stop.load(Ordering::SeqCst));
+    assert_eq!(begun.load(Ordering::SeqCst), 1);
     assert!(receiver.try_recv().is_ok());
     assert!(receiver.try_recv().is_err());
     let (lonely, gone) = channel();
     drop(gone);
     let fresh = AtomicBool::new(false);
-    on_signal(SIGTERM, &fresh, &lonely);
+    on_stop_signal(&fresh, &lonely, &begin);
     assert!(fresh.load(Ordering::SeqCst));
     Ok(())
 }
@@ -390,6 +473,7 @@ fn a_panicked_signal_thread_is_logged_when_the_listener_is_dropped() -> TestResu
     let mut signals = Signals::new([SIGUSR1])?;
     let (_sender, arrivals) = channel();
     let listener = Listener {
+        engine: EngineCell::default(),
         stop: Arc::new(AtomicBool::new(false)),
         arrivals,
         handle: signals.handle(),

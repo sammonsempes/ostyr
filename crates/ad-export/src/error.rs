@@ -94,4 +94,20 @@ pub enum ServiceError {
     Logging,
     #[error("audit_file_refused: the audit file cannot be opened: {0}")]
     Audit(#[source] core_audit::error::AuditError),
+    #[error("salt_unreadable: the random salt could not be read: {0}")]
+    Salt(#[source] std::io::Error),
+    #[error("the reload thread ended badly")]
+    ReloadThread,
+}
+
+
+/// A reload that changes a start-only setting: the text names the field, never a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum StartOnlyError {
+    #[error("settings.{0} is start-only: restart the service to change it")]
+    Field(&'static str),
+    #[error("settings.tenants[{index}].{field} is start-only: restart the service to change it")]
+    TenantField { index: usize, field: &'static str },
+    #[error("settings.tenants is start-only: restart the service to add or remove a tenant")]
+    TenantCount,
 }

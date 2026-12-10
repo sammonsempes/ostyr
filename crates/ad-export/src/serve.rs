@@ -5,14 +5,18 @@ use crate::child::child_main;
 use crate::credential::settings_sops;
 use crate::error::ServiceError;
 use crate::isolate::{check_programs, default_isolation_from, CHILD_ARGUMENT};
+use crate::reload::{first_then_file, fresh_salt, load_served, reload_context, served_state, start_only_of, subscriber, Served};
 use crate::round::{run_round, Context, Round, REAL_ROUND_STEPS};
-use crate::settings::{load_ad_export_settings, AdExportSettings};
-use crate::types::{Classes, ClockFn, WaitFn};
-use core_audit::log::{append_declared, open_file_log};
+use crate::settings::AdExportSettings;
+use crate::types::{Classes, ClockFn, EngineCell, LiveFn, WaitFn};
+use core_audit::log::{append_declared, open_file_log, AuditLog};
+use core_config::reload::{begin_stop, current_config, open_engine, ReloadEngine, RELOAD_DECLARED_KEYS};
+use core_config::signal::{early_signals, spawn_named, start_reload_thread, stop_signals};
 use core_config::sops_run::SopsRun;
 use rustix::process::geteuid;
-use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::{Handle, Signals};
+use std::fs::File;
 use std::io::{self, stderr, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -37,6 +41,7 @@ pub const EXIT_USAGE: u8 = 2;
 
 /// The stop flag and the channel that wakes the interval wait; dropping it closes the signal stream and joins its thread.
 pub struct Listener {
+    pub engine: EngineCell,
     pub stop: Arc<AtomicBool>,
     pub arrivals: Receiver<()>,
     pub handle: Handle,
@@ -71,14 +76,13 @@ pub struct Control<'a> {
 }
 
 
-/// SIGHUP is logged and ignored; the first SIGTERM or SIGINT stops the service, a later one is logged and ignored.
-pub fn on_signal(signal: i32, stop: &AtomicBool, notify: &Sender<()>) {
-    if signal == SIGHUP {
-        info!("SIGHUP ignored: the settings are read at start");
-    } else if stop.swap(true, Ordering::SeqCst) {
+/// The first SIGTERM or SIGINT stops the service and calls `begin`, a later one is logged and ignored.
+pub fn on_stop_signal(stop: &AtomicBool, notify: &Sender<()>, begin: &dyn Fn()) {
+    if stop.swap(true, Ordering::SeqCst) {
         warn!("stop already in progress, the round in flight runs to its end");
     } else {
         info!("stop requested, the tenant in flight finishes");
+        begin();
         if notify.send(()).is_err() {
             warn!("the stop wait is gone");
         }
@@ -86,20 +90,35 @@ pub fn on_signal(signal: i32, stop: &AtomicBool, notify: &Sender<()>) {
 }
 
 
-/// Registers SIGTERM, SIGINT and SIGHUP now; the thread that reads them ends when the `Listener` is dropped.
+/// Registers SIGTERM and SIGINT now; the thread that reads them ends when the `Listener` is dropped.
 pub fn install_signals() -> io::Result<Listener> {
-    let mut signals = Signals::new([SIGTERM, SIGINT, SIGHUP])?;
+    let mut signals = Signals::new([SIGTERM, SIGINT])?;
     let handle = signals.handle();
     let stop = Arc::new(AtomicBool::new(false));
+    let engine = EngineCell::default();
     let (sender, arrivals) = channel();
     let flag = Arc::clone(&stop);
-    let worker = thread::spawn(move || signals.forever().for_each(|signal| on_signal(signal, &flag, &sender)));
+    let cell = Arc::clone(&engine);
+    let begin = move || cell.get().iter().for_each(|started| begin_stop(started));
+    let worker = thread::spawn(move || signals.forever().for_each(|_signal| on_stop_signal(&flag, &sender, &begin)));
     Ok(Listener {
+        engine,
         stop,
         arrivals,
         handle,
         worker: Some(worker),
     })
+}
+
+
+/// Hands the engine to the signal thread; a stop that came first is passed on here, so no order loses it.
+pub fn attach_engine(listener: &Listener, engine: &Arc<ReloadEngine<Served>>) {
+    if listener.engine.set(Arc::clone(engine)).is_err() {
+        warn!("the reload engine was attached twice");
+    }
+    if stopped(listener) {
+        begin_stop(engine);
+    }
 }
 
 
@@ -120,17 +139,24 @@ pub fn remaining_wait(settings: &AdExportSettings, spent: Duration) -> Duration 
 }
 
 
-/// At most `rounds` rounds: each round, then the wait for the rest of the interval; the answer is the number of rounds run.
-pub fn serve(round: &Round, control: &Control, rounds: u64) -> u64 {
+/// At most `rounds` rounds, each on the settings `live` gives when it starts and keeps to its end: each round, then the wait for the rest of the interval; the answer is the number of rounds run.
+pub fn serve(round: &Round, control: &Control, live: &LiveFn, rounds: u64) -> u64 {
     let mut classes = Classes::new();
     let mut done = 0;
     let mut finished = (round.stop)();
     while !finished && done < rounds.min(MAX_ROUNDS) {
         let started = (control.clock)();
-        run_round(round, &mut classes);
+        let served = live();
+        run_round(
+            &Round {
+                settings: &served.settings,
+                ..*round
+            },
+            &mut classes,
+        );
         done += 1;
         let spent = (control.clock)().saturating_sub(started);
-        finished = (control.wait)(remaining_wait(round.settings, spent));
+        finished = (control.wait)(remaining_wait(&served.settings, spent));
     }
     done
 }
@@ -144,15 +170,35 @@ pub fn settings_argument(arguments: &[String]) -> Result<&String, ServiceError> 
 }
 
 
-/// The checks before the first round, then the rounds with the real secret, search and write.
+/// The engine over the settings read at start; the audit of a reload goes to the same log.
+pub fn start_engine(first: Served, path: &Path, log: &Arc<AuditLog<File>>) -> Result<Arc<ReloadEngine<Served>>, ServiceError> {
+    let start = start_only_of(&first.settings);
+    let owned = Arc::clone(log);
+    open_engine(
+        first_then_file(first, path.to_path_buf()),
+        served_state,
+        vec![subscriber(start)],
+        Box::new(move |entry| append_declared(&owned, entry, &RELOAD_DECLARED_KEYS)),
+        reload_context(),
+    )
+    .map(Arc::new)
+    .map_err(ServiceError::Settings)
+}
+
+
+/// The checks before the first round, then the rounds with the real secret, search and write; SIGHUP reloads the settings.
 pub fn serve_file(path: &Path, environment: Environment) -> Result<(), ServiceError> {
     ((environment.euid)() != 0).then_some(()).ok_or(ServiceError::Root)?;
     let listener = install_signals().map_err(ServiceError::Signals)?;
+    let early = early_signals().map_err(ServiceError::Signals)?;
     let isolation = default_isolation_from(environment.current).or(Err(ServiceError::ProgramRefused))?;
     check_programs(&isolation).or(Err(ServiceError::ProgramRefused))?;
-    let settings = load_ad_export_settings(path)?;
-    let log = open_file_log(Path::new(&settings.audit_file)).map_err(ServiceError::Audit)?;
-    let sops = settings_sops(&settings, Arc::new(AtomicUsize::new(0)));
+    let first = load_served(path, fresh_salt()?)?;
+    let log = Arc::new(open_file_log(Path::new(&first.settings.audit_file)).map_err(ServiceError::Audit)?);
+    let sops = settings_sops(&first.settings, Arc::new(AtomicUsize::new(0)));
+    let engine = start_engine(first, path, &log)?;
+    attach_engine(&listener, &engine);
+    let reloader = start_reload_thread(early.reload, Arc::clone(&engine), spawn_named).map_err(ServiceError::Signals)?;
     let started = Instant::now();
     let context = Context {
         isolation,
@@ -168,8 +214,10 @@ pub fn serve_file(path: &Path, environment: Environment) -> Result<(), ServiceEr
     let stop = || stopped(&listener);
     let wait = |limit| wait_for_stop(&listener, limit);
     let clock = || started.elapsed();
+    let live = || current_config(&engine);
+    let template = live();
     let round = Round {
-        settings: &settings,
+        settings: &template.settings,
         settings_file: path,
         euid: geteuid().as_raw(),
         steps: &REAL_ROUND_STEPS,
@@ -177,10 +225,10 @@ pub fn serve_file(path: &Path, environment: Environment) -> Result<(), ServiceEr
         stop: &stop,
         audit: &audit,
     };
-    let count = settings.tenants.len();
+    let count = template.settings.tenants.len();
     info!(count, "serving");
-    serve(&round, &Control { wait: &wait, clock: &clock }, MAX_ROUNDS);
-    Ok(())
+    serve(&round, &Control { wait: &wait, clock: &clock }, &live, MAX_ROUNDS);
+    stop_signals(reloader).then_some(()).ok_or(ServiceError::ReloadThread)
 }
 
 
