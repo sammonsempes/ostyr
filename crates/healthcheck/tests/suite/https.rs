@@ -1,14 +1,14 @@
 use super::tls::{pki, reply_with, serve, serve_raw, Pki, Running, HANG_GUARD};
 use healthcheck::https::{
-    arm, check_https, classify_line, drain, drive, finish, io_outcome, line_end, load_roots, new_connection, probe_https, reader_result, remaining,
-    request_text, status_code, time_left,
+    arm, check_https, classify_line, drain, drive, finish, io_outcome, line_end, load_roots, new_connection, probe_https, read_step, reader_result,
+    remaining, request_text, status_code, time_left, write_step,
 };
 use healthcheck::model::{HttpsRequest, Outcome};
 use healthcheck::parse::parse_server_name;
 use rustls::{ClientConnection, ServerConnection, StreamOwned};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::error::Error;
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -392,5 +392,126 @@ fn a_fifo_as_ca_file_is_refused_without_blocking() -> Result<(), Box<dyn Error>>
     let fifo = directory.path().join("fifo");
     assert!(Command::new("mkfifo").arg(&fifo).status()?.success());
     assert_eq!(load_roots(&fifo).map(|_| ()), Err(Outcome::Ca));
+    Ok(())
+}
+
+
+struct Flaky {
+    inner: TcpStream,
+    interrupt_next: bool,
+}
+
+
+fn interrupt_every_other_call(flaky: &mut Flaky) -> io::Result<()> {
+    flaky.interrupt_next = !flaky.interrupt_next;
+    if flaky.interrupt_next {
+        Err(io::Error::from(ErrorKind::Interrupted))
+    } else {
+        Ok(())
+    }
+}
+
+
+impl Read for Flaky {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        interrupt_every_other_call(self)?;
+        self.inner.read(buffer)
+    }
+}
+
+
+impl Write for Flaky {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        interrupt_every_other_call(self)?;
+        self.inner.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+
+struct Failing(ErrorKind);
+
+
+impl Read for Failing {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::from(self.0))
+    }
+}
+
+
+impl Write for Failing {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::Error::from(self.0))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+
+#[test]
+fn an_interrupted_call_is_retried_and_the_429_still_arrives() -> Result<(), Box<dyn Error>> {
+    let served = pki(&[NAME], Vec::new())?;
+    let running = serve(served.config.clone(), reply_with(b"HTTP/1.1 429 Too Many\r\n\r\n".to_vec()))?;
+    let inner = TcpStream::connect(running.address)?;
+    arm(&inner, Instant::now() + LONG_DEADLINE).map_err(|outcome| io::Error::other(outcome.to_string()))?;
+    let mut flaky = Flaky {
+        inner,
+        interrupt_next: false,
+    };
+    let mut connection = client_for(&served.ca_pem)?;
+    connection.writer().write_all(request_text("/health", NAME).as_bytes())?;
+    let mut line = Vec::new();
+    let mut steps = 0;
+    while line_end(&line).is_none() && steps < DRIVE_STEPS {
+        let stepped = if connection.wants_write() {
+            write_step(&mut connection, &mut flaky)
+        } else {
+            read_step(&mut connection, &mut flaky)
+        };
+        assert_eq!(stepped, Ok(()));
+        assert_eq!(drain(&mut connection, &mut line), Ok(()));
+        steps += 1;
+    }
+    assert_eq!(finish(&line), Outcome::Status(TOO_MANY_REQUESTS));
+    Ok(())
+}
+
+
+#[test]
+fn an_always_interrupted_socket_makes_no_progress_and_the_step_cap_ends_it() -> Result<(), Box<dyn Error>> {
+    let served = pki(&[NAME], Vec::new())?;
+    let mut connection = client_for(&served.ca_pem)?;
+    let mut line = Vec::new();
+    let results = (0..DRIVE_STEPS)
+        .map(|_| {
+            read_step(&mut connection, &mut Failing(ErrorKind::Interrupted))
+                .and_then(|()| write_step(&mut connection, &mut Failing(ErrorKind::Interrupted)))
+                .and_then(|()| drain(&mut connection, &mut line))
+        })
+        .collect::<Vec<_>>();
+    assert!(results.iter().all(|result| *result == Ok(())));
+    assert!(connection.wants_write());
+    assert_eq!(finish(&line), Outcome::Timeout);
+    Ok(())
+}
+
+
+#[test]
+fn another_error_kind_still_fails_with_its_kind() -> Result<(), Box<dyn Error>> {
+    let served = pki(&[NAME], Vec::new())?;
+    let mut connection = client_for(&served.ca_pem)?;
+    assert_eq!(
+        read_step(&mut connection, &mut Failing(ErrorKind::InvalidData)),
+        Err(Outcome::Failed(ErrorKind::InvalidData))
+    );
+    assert_eq!(
+        write_step(&mut connection, &mut Failing(ErrorKind::InvalidData)),
+        Err(Outcome::Failed(ErrorKind::InvalidData))
+    );
     Ok(())
 }
