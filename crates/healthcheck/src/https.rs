@@ -129,19 +129,38 @@ pub fn drive(connection: &mut ClientConnection, tcp: &mut TcpStream, deadline: I
 pub fn step(connection: &mut ClientConnection, tcp: &mut TcpStream, deadline: Instant) -> Probe<()> {
     arm(tcp, deadline)?;
     if connection.wants_write() {
-        connection.write_tls(tcp).map(drop).map_err(io_outcome)
+        write_step(connection, tcp)
     } else {
         read_step(connection, tcp)
     }
 }
 
 
-/// End of stream is `tls` while handshaking and `bad reply` after.
-pub fn read_step(connection: &mut ClientConnection, tcp: &mut TcpStream) -> Probe<()> {
+/// Pending TLS bytes out; a plain `Interrupted` is no progress, the driver retries inside its step cap.
+pub fn write_step(connection: &mut ClientConnection, writer: &mut dyn Write) -> Probe<()> {
+    match connection.write_tls(writer) {
+        Ok(_) => Ok(()),
+        Err(error) => interrupted_or_failed(error),
+    }
+}
+
+
+/// End of stream is `tls` while handshaking and `bad reply` after; a plain `Interrupted` is no progress.
+pub fn read_step(connection: &mut ClientConnection, reader: &mut dyn Read) -> Probe<()> {
     let end_of_stream = if connection.is_handshaking() { Outcome::Tls } else { Outcome::BadReply };
-    match connection.read_tls(tcp).map_err(io_outcome)? {
-        0 => Err(end_of_stream),
-        _ => connection.process_new_packets().map(drop).map_err(tls_error),
+    match connection.read_tls(reader) {
+        Ok(0) => Err(end_of_stream),
+        Ok(_) => connection.process_new_packets().map(drop).map_err(tls_error),
+        Err(error) => interrupted_or_failed(error),
+    }
+}
+
+
+/// `Interrupted` is retried; every other kind is its `Outcome`.
+pub fn interrupted_or_failed(error: io::Error) -> Probe<()> {
+    match error.kind() {
+        ErrorKind::Interrupted => Ok(()),
+        _ => Err(io_outcome(error)),
     }
 }
 
