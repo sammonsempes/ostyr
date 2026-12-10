@@ -270,7 +270,7 @@ relay_pin_without_log_mutant() {
 }
 report relay_pin_without_log_mutant
 relay_series_order() {
-    [[ "$(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | tail -n 8 | tr '\n' ' ')" == "0008-no-webrtc-answer.patch 0009-no-v6-punch.patch 0010-punch-always-relays.patch 0011-intranet-always-relays.patch 0012-pin-relay-server.patch 0013-no-uuid-in-relay-log.patch 0014-no-uuid-in-relay-error-log.patch 0015-no-latency-connect.patch " ]]
+    [[ "$(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | tail -n 9 | tr '\n' ' ')" == "0008-no-webrtc-answer.patch 0009-no-v6-punch.patch 0010-punch-always-relays.patch 0011-intranet-always-relays.patch 0012-pin-relay-server.patch 0013-no-uuid-in-relay-log.patch 0014-no-uuid-in-relay-error-log.patch 0015-no-latency-connect.patch 0016-relay-setup-pool.patch " ]]
 }
 report relay_series_order
 uuid_patch_ok() {
@@ -300,6 +300,40 @@ latency_patch_mutant() {
     ! latency_patch_ok "$scratch/latency-keep.patch"
 }
 report latency_patch_mutant
+pool_patch_table() {
+    printf '%s\n' \
+        '1|+static RELAY_SETUPS: PunchPool = PunchPool::new(32);' \
+        '1|+        let Some(slot) = RELAY_SETUPS.take() else {' \
+        '1|+            hbb_common::throttled_log!(PUNCH_LOG_INTERVAL, warn, "declined a relay: {} relay setups already in flight", RELAY_SETUPS.max);' \
+        '1|+            return Ok(());' \
+        '1|+            slot,' \
+        '1|+        slot,' \
+        '2|+    slot: crate::rendezvous_mediator::PunchSlot,' \
+        '1|+    drop(slot);'
+}
+pool_patch_ok() {
+    local row count
+    local -a rows
+    mapfile -t rows < <(pool_patch_table)
+    [[ "$(grep -c '^@@ ' "$1")" -eq 7 ]] || return 1
+    for row in "${rows[@]}"; do
+        count="$(grep -cxF -- "${row#*|}" "$1" || true)"
+        [[ "$count" -eq "${row%%|*}" ]] || return 1
+    done
+    ! grep -q '^-[^-]' "$1"
+}
+report pool_patch_ok "$ENDPOINT_DIR/patches/0016-relay-setup-pool.patch"
+pool_patch_mutants() {
+    local row line
+    local -a rows
+    mapfile -t rows < <(pool_patch_table)
+    for row in "${rows[@]}"; do
+        line="${row#*|}"
+        grep -vxF -- "$line" "$ENDPOINT_DIR/patches/0016-relay-setup-pool.patch" >"$scratch/pool-mutant.patch"
+        ! pool_patch_ok "$scratch/pool-mutant.patch" || return 1
+    done
+}
+report pool_patch_mutants
 attacks_check_registration_ok() { [[ "$(grep -c '^check "attack [24]: .*registration_connected$' "$1")" -eq 2 ]]; }
 attacks_check_registration() { attacks_check_registration_ok "$TESTS_DIR/net-attacks.sh"; }
 report attacks_check_registration

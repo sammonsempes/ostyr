@@ -1,0 +1,36 @@
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -148,2 +148,4 @@
+ static TCP_PUNCHES: PunchPool = PunchPool::new(32);
++/// Relay setups in flight: each holds a connection to hbbs and one to the relay until the session starts.
++static RELAY_SETUPS: PunchPool = PunchPool::new(32);
+ 
+@@ -753,2 +755,6 @@
+ 
++        let Some(slot) = RELAY_SETUPS.take() else {
++            hbb_common::throttled_log!(PUNCH_LOG_INTERVAL, warn, "declined a relay: {} relay setups already in flight", RELAY_SETUPS.max);
++            return Ok(());
++        };
+         let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+@@ -792,2 +798,3 @@
+             meta,
++            slot,
+         )
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -376,2 +376,3 @@
+     meta: ConnectionMeta,
++    slot: crate::rendezvous_mediator::PunchSlot,
+ ) {
+@@ -385,2 +386,3 @@
+         meta,
++        slot,
+     )
+@@ -404,2 +406,3 @@
+     meta: ConnectionMeta,
++    slot: crate::rendezvous_mediator::PunchSlot,
+ ) -> ResultType<()> {
+@@ -421,2 +424,3 @@
+     stream.send(&msg_out).await?;
++    drop(slot);
+     create_tcp_connection(server, stream, peer_addr, secure, meta).await?;

@@ -7,6 +7,8 @@
 # no packet leaves for hbbs TCP, the relay or the viewer. Attack 6: hbbs silent (a drop rule on the relay, so no ICMP): the socket is rebound and connected again; hbbs stopped,
 # then started: the named error, the same id, the registration counter rising.
 # Attack 7: 1000 crafted datagrams from the viewer (tests/fake-hbbs.py flood): the same fd count, the same connected socket, an empty listening set and no packet outside hbbs and the relay.
+# Attack 8: 1000 PunchHoleRequests through the real hbbs (tests/fake-hbbs.py punch-flood) while the relay drops every SYN: at most 32 relay setups in flight (SYN-SENT
+# sockets to the relay, the fds of --server), the named declined line, then the places come back and a new setup is accepted (a SYN-SENT socket again).
 # Prints counts and socket lines only; every FAIL makes the exit status non-zero. Every wait is a capped poll.
 set -euo pipefail
 
@@ -26,6 +28,13 @@ readonly POLL_ATTEMPTS=60
 readonly POLL_DELAY_SECONDS=3
 readonly RELAY_UDP_PORT=21116
 readonly FLOOD_COUNT=1000
+readonly PUNCH_FLOOD_COUNT=1000
+readonly RELAY_SETUP_LIMIT=32
+readonly RELAY_SETUP_FDS=2
+readonly FD_SLACK=16
+readonly RELAY_TCP_PORT=21117
+readonly WATCH_SAMPLES=20
+readonly DECLINED_LOG="declined a relay: "
 
 task_id="${1:?$USAGE}"
 lab_state="$(state_dir "$task_id")"
@@ -200,6 +209,58 @@ check "attack 7: no new socket and no growth (fds $fds_before then $(vm device "
 check "attack 7: the registration socket is the same ($state_before then $(registration_state))" test "$(registration_state)" = "$state_before"
 check "attack 7: the listening set is still empty" socket_set_ok "$(rustdesk_sockets)"
 check "attack 7: no packet to a destination outside hbbs and the relay ($other_before then $(counter other))" test "$(counter other)" = "$other_before"
+
+syn_sent_to_relay() {
+    vm device "sudo ss -H -tn state syn-sent" | awk -v port=":$RELAY_TCP_PORT" '$NF ~ port "$" {n++} END {print n + 0}'
+}
+
+server_fds() {
+    vm device "sudo ls /proc/$1/fd | wc -l"
+}
+
+setups_released() { test "$(syn_sent_to_relay)" -eq 0 && test "$(server_fds "$1")" -le "$2"; }
+setup_in_flight() { test "$(syn_sent_to_relay)" -ge 1; }
+
+punch_once() {
+    vm viewer "python3 -I /tmp/fake-hbbs.py punch-flood ${address[relay]} $pool_id '$pool_key' 1" >/dev/null
+    sleep "$POLL_DELAY_SECONDS"
+    setup_in_flight
+}
+
+say "== attack 8: $PUNCH_FLOOD_COUNT PunchHoleRequests through the real hbbs, the relay silent"
+pool_pid="$(server_pid)"
+pool_id="$(vm device "timeout 30 rustdesk --get-id")"
+pool_key="$(vm relay "sudo cat /var/lib/rustdesk/id_ed25519.pub")"
+pool_fds_before="$(server_fds "$pool_pid")"
+vm relay "sudo iptables -I INPUT -p tcp --dport $RELAY_TCP_PORT -j DROP"
+check "attack 8: hbbs lists the device online (one PunchHoleRequest opens one setup)" poll punch_once
+check "attack 8: that setup ends (no SYN-SENT left)" poll setups_released "$pool_pid" $((pool_fds_before + FD_SLACK))
+pool_fds_before="$(server_fds "$pool_pid")"
+declined_before="$(device_log_count "$DECLINED_LOG")"
+vm viewer "python3 -I /tmp/fake-hbbs.py punch-flood ${address[relay]} $pool_id '$pool_key' $PUNCH_FLOOD_COUNT" | sed 's/^/  /'
+max_syn=0
+max_fds=0
+for ((sample = 0; sample < WATCH_SAMPLES; sample++)); do
+    current_syn="$(syn_sent_to_relay)"
+    current_fds="$(server_fds "$pool_pid")"
+    ((current_syn <= max_syn)) || max_syn="$current_syn"
+    ((current_fds <= max_fds)) || max_fds="$current_fds"
+    sleep 1
+done
+say "  most SYN-SENT sockets to the relay: $max_syn, most fds of --server: $max_fds (before: $pool_fds_before)"
+check "attack 8: relay setups were in flight (most SYN-SENT to the relay $max_syn)" test "$max_syn" -ge 1
+check "attack 8: at most $RELAY_SETUP_LIMIT relay setups in flight (most SYN-SENT to the relay $max_syn)" test "$max_syn" -le "$RELAY_SETUP_LIMIT"
+check "attack 8: the fds of --server stay bounded (most $max_fds, before $pool_fds_before, budget $((RELAY_SETUP_LIMIT * RELAY_SETUP_FDS + FD_SLACK)))" \
+    test "$max_fds" -le $((pool_fds_before + RELAY_SETUP_LIMIT * RELAY_SETUP_FDS + FD_SLACK))
+check "attack 8: the device named the declined setups (count $declined_before then $(device_log_count "$DECLINED_LOG"))" \
+    test "$(device_log_count "$DECLINED_LOG")" -gt "$declined_before"
+vm relay "sudo iptables -D INPUT -p tcp --dport $RELAY_TCP_PORT -j DROP"
+check "attack 8: the places come back (no SYN-SENT left, fds back near $pool_fds_before)" poll setups_released "$pool_pid" $((pool_fds_before + FD_SLACK))
+vm relay "sudo iptables -I INPUT -p tcp --dport $RELAY_TCP_PORT -j DROP"
+vm viewer "python3 -I /tmp/fake-hbbs.py punch-flood ${address[relay]} $pool_id '$pool_key' 1" | sed 's/^/  /'
+check "attack 8: a new setup is accepted once the places are back (a SYN-SENT socket to the relay again)" poll setup_in_flight
+vm relay "sudo iptables -D INPUT -p tcp --dport $RELAY_TCP_PORT -j DROP"
+check "attack 8: the listening set is still empty" socket_set_ok "$(rustdesk_sockets)"
 
 ((failures == 0)) || die "$failures check(s) failed"
 say "net-attacks: all checks passed"
