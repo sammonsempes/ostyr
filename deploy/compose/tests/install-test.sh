@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: deploy/compose/tests/install-test.sh            (as root: runs install.sh in a scratch directory under target/ against stub docker, curl, init.sh and build.sh)
-#        deploy/compose/tests/install-test.sh mutants    (each mutated copy of install.sh must fail the check named for it)
+#        deploy/compose/tests/install-test.sh mutants    (each mutated copy of install.sh must fail the check named for it; INSTALL_TEST_ONLY=<regex on the mutant name> runs some)
 # Checks the host grammar, the step order and names, the admin bootstrap (secret never on the terminal, never in an argument), the rerun and a failure in each step.
 set -euo pipefail
 
@@ -128,9 +128,15 @@ STUB
 #!/bin/bash
 here="$(dirname "$0")"
 echo "nft $*" >>"$here/nft-calls.log"
+echo "nft $*" >>"$here/order.log"
 fail="$(cat "$here/fail" 2>/dev/null || true)"
 case "$1" in
-    -c) [ "$fail" != nftcheck ] || exit 1 ;;
+    -c)
+        [ "$fail" != nftcheck ] || exit 1
+        cp "$3" "$here/nft-checked.nft"
+        [ "$fail" != racecopy ] || mkdir "$here/etc-ostyr/waf-conncap.nft"
+        [ "$fail" != racedropin ] || mkdir "$here/dropin-dir/ostyr-waf-conncap.conf"
+        ;;
     -f)
         [ "$fail" != nftload ] || exit 1
         cp "$2" "$here/nft-loaded.nft"
@@ -144,7 +150,31 @@ case "$1" in
         ;;
 esac
 STUB
+    cat >"$work/systemctl-stub" <<'STUB'
+#!/bin/bash
+here="$(dirname "$0")"
+echo "systemctl $*" >>"$here/order.log"
+fail="$(cat "$here/fail" 2>/dev/null || true)"
+case "$1" in
+    cat) [ "$fail" != nodocker ] || exit 1 ;;
+    daemon-reload) [ "$fail" != reload ] || exit 1 ;;
+    show)
+        [ "$fail" != showfails ] || exit 1
+        [ "$fail" != showempty ] || exit 0
+        grep '^ExecStartPre=' "$here/dropin-dir/ostyr-waf-conncap.conf" | while IFS= read -r line; do
+            command="${line#ExecStartPre=}"
+            ignore=no
+            case "$command" in -*) ignore=yes; command="${command#-}" ;; esac
+            [ "$fail" != showignored ] || ignore=yes
+            entry="ExecStartPre={ path=${command%% *} ; argv[]=$command ; ignore_errors=$ignore ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }"
+            echo "$entry"
+            [ "$fail" != showtwice ] || echo "$entry"
+        done
+        ;;
+esac
+STUB
     cp "$COMPOSE_DIR/config/waf-conncap.nft" "$work/compose/config/waf-conncap.nft"
+    mkdir "$work/run-systemd"
     cat >"$work/compose/init.sh" <<'STUB'
 #!/bin/bash
 here="$(dirname "$0")/.."
@@ -167,8 +197,12 @@ here="$(dirname "$0")/.."
 echo "build.sh COMPOSE_FILE=${COMPOSE_FILE:-unset}" >>"$here/calls.log"
 [ "$(cat "$here/fail" 2>/dev/null || true)" != build ] || exit 1
 STUB
-    chmod 0755 "$work/docker-stub" "$work/curl-stub" "$work/nft-stub" "$work/compose/init.sh" "$work/compose/build.sh"
+    chmod 0755 "$work/docker-stub" "$work/curl-stub" "$work/nft-stub" "$work/systemctl-stub" "$work/compose/init.sh" "$work/compose/build.sh"
     sed -e "s|^readonly DOCKER=/usr/bin/docker\$|readonly DOCKER=$work/docker-stub|" -e "s|^readonly CURL=/usr/bin/curl\$|readonly CURL=$work/curl-stub|" -e "s|^readonly NFT=/usr/sbin/nft\$|readonly NFT=$work/nft-stub|" \
+        -e "s|^readonly CONNCAP_DIR=/etc/ostyr\$|readonly CONNCAP_DIR=$work/etc-ostyr|" -e "s|^readonly CONNCAP_INSTALLED=/etc/ostyr/waf-conncap.nft\$|readonly CONNCAP_INSTALLED=$work/etc-ostyr/waf-conncap.nft|" \
+        -e "s|^readonly SYSTEMCTL=/usr/bin/systemctl\$|readonly SYSTEMCTL=$work/systemctl-stub|" -e "s|^readonly SYSTEMD_RUN_DIR=/run/systemd/system\$|readonly SYSTEMD_RUN_DIR=$work/run-systemd|" \
+        -e "s|^readonly DROPIN_DIR=/etc/systemd/system/docker.service.d\$|readonly DROPIN_DIR=$work/dropin-dir|" \
+        -e "s|^readonly DROPIN_FILE=/etc/systemd/system/docker.service.d/ostyr-waf-conncap.conf\$|readonly DROPIN_FILE=$work/dropin-dir/ostyr-waf-conncap.conf|" \
         -e 's|^readonly READY_ATTEMPTS=150$|readonly READY_ATTEMPTS=3|' -e 's|^readonly READY_PAUSE_SECONDS=2$|readonly READY_PAUSE_SECONDS=0|' \
         -e 's|^readonly STABLE_PAUSE_SECONDS=5$|readonly STABLE_PAUSE_SECONDS=0|' -e 's|^readonly DECOY_TIMEOUT_SECONDS=120$|readonly DECOY_TIMEOUT_SECONDS=2|' "$SCRIPT_UNDER_TEST" >"$work/compose/install.sh"
     chmod 0755 "$work/compose/install.sh"
@@ -619,17 +653,37 @@ decoy_failure_stops_before_any_link() {
     [[ "$ok" -eq 0 ]]
 }
 
+conncap_files_are_installed() {
+    local ok=0 etc="$work/etc-ostyr" drop="$work/dropin-dir"
+    cmp -s "$COMPOSE_DIR/config/waf-conncap.nft" "$etc/waf-conncap.nft" || ok=1
+    [[ "$(stat -c %u:%g:%a:%h "$etc/waf-conncap.nft")" == 0:0:644:1 ]] || ok=1
+    [[ "$(stat -c %u:%g:%a "$etc")" == 0:0:755 && "$(stat -c %u:%g:%a "$drop")" == 0:0:755 ]] || ok=1
+    [[ "$(cat "$drop/ostyr-waf-conncap.conf")" == $'[Service]\nExecStartPre=/usr/sbin/nft -f /etc/ostyr/waf-conncap.nft' ]] || ok=1
+    [[ "$(stat -c %u:%g:%a:%h "$drop/ostyr-waf-conncap.conf")" == 0:0:644:1 ]] || ok=1
+    [[ "$(ls -A "$etc")" == waf-conncap.nft && "$(ls -A "$drop")" == ostyr-waf-conncap.conf ]] || ok=1
+    cmp -s "$etc/waf-conncap.nft" "$work/nft-loaded.nft" || ok=1
+    cmp -s "$COMPOSE_DIR/config/waf-conncap.nft" "$work/nft-checked.nft" || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
 conncap_is_loaded_first() {
-    local ok=0 log expected
+    local ok=0 log expected calls
     log="$(run_install "$GOOD_HOST")" || ok=1
-    expected="nft -c -f $work/compose/config/waf-conncap.nft
-nft -f $work/compose/config/waf-conncap.nft
-nft list table inet ostyr_waf_conncap"
-    [[ "$(cat "$work/nft-calls.log")" == "$expected" ]] || ok=1
+    expected="systemctl cat docker.service
+nft -c -f STAGED
+nft -f $work/etc-ostyr/waf-conncap.nft
+nft list table inet ostyr_waf_conncap
+systemctl daemon-reload
+systemctl show -p ExecStartPre docker.service"
+    calls="$(sed "s|^nft -c -f $work/etc-ostyr/\.ostyr-stage\.[A-Za-z0-9]*\$|nft -c -f STAGED|" "$work/order.log")"
+    [[ "$calls" == "$expected" ]] || ok=1
+    conncap_files_are_installed || ok=1
     [[ "$(grep -n '^install: conncap loaded' <<<"$log" | head -n 1 | cut -d: -f1)" -lt "$(grep -n '^install: step init' <<<"$log" | head -n 1 | cut -d: -f1)" ]] || ok=1
-    rm -f "$work/nft-calls.log"
+    rm -f "$work/order.log"
     log="$(run_install "$GOOD_HOST")" || ok=1
-    [[ "$(cat "$work/nft-calls.log")" == "$expected" ]] || ok=1
+    calls="$(sed "s|^nft -c -f $work/etc-ostyr/\.ostyr-stage\.[A-Za-z0-9]*\$|nft -c -f STAGED|" "$work/order.log")"
+    [[ "$calls" == "$expected" ]] || ok=1
+    conncap_files_are_installed || ok=1
     grep -qxF "install: already installed for $GOOD_HOST, decoy passkey present or registered" <<<"$log" || ok=1
     [[ "$ok" -eq 0 ]]
 }
@@ -640,15 +694,17 @@ no_step_ran() {
 
 conncap_failure_changes_nothing() {
     local ok=0 mode log
-    for mode in nftcheck nftload nftreadback nftreadhook; do
-        rm -rf "$work/compose/secrets" "$work/calls.log" "$work/nft-calls.log" "$work/nft-loaded.nft"
+    for mode in nftcheck nftload nftreadback nftreadhook reload showfails showempty showtwice showignored; do
+        rm -rf "$work/compose/secrets" "$work/calls.log" "$work/nft-calls.log" "$work/nft-loaded.nft" "$work/etc-ostyr" "$work/dropin-dir" "$work/order.log"
         printf '%s' "$mode" >"$work/fail"
         log="$(run_install "$GOOD_HOST")" && ok=1
         grep -qF 'install: conncap failed' <<<"$log" || ok=1
         no_step_ran || ok=1
         ! grep -qF 'admin_enrolment_link:' <<<"$log" || ok=1
+        [[ "$mode" != nftcheck ]] || [[ ! -e "$work/etc-ostyr/waf-conncap.nft" && ! -e "$work/dropin-dir/ostyr-waf-conncap.conf" && -z "$(ls -A "$work/etc-ostyr")" ]] || ok=1
     done
     rm -f "$work/fail"
+    rm -rf "$work/etc-ostyr" "$work/dropin-dir"
     rm -f "$work/compose/config/waf-conncap.nft"
     log="$(run_install "$GOOD_HOST")" && ok=1
     grep -qF 'install: conncap failed' <<<"$log" || ok=1
@@ -659,6 +715,105 @@ conncap_failure_changes_nothing() {
     no_step_ran || ok=1
     rm -f "$work/compose/config/waf-conncap.nft"
     cp "$COMPOSE_DIR/config/waf-conncap.nft" "$work/compose/config/waf-conncap.nft"
+    [[ "$ok" -eq 0 ]]
+}
+
+conncap_tree_snapshot() {
+    find "$work/etc-ostyr" "$work/dropin-dir" -printf '%p %y %m %u %s %T@ %l\n' 2>&1 | sort
+}
+
+break_conncap_host() {
+    local etc="$work/etc-ostyr" drop="$work/dropin-dir" file=waf-conncap.nft conf=ostyr-waf-conncap.conf
+    rm -rf "$etc" "$drop" "$work/fail" "$work/hard" "$work/run-systemd" "$work/order.log" "$work/nft-calls.log"
+    mkdir -m 0755 "$etc" "$drop" "$work/run-systemd"
+    case "$1" in
+    nosystemd) rmdir "$work/run-systemd" ;;
+    nodocker) printf nodocker >"$work/fail" ;;
+    etclink) rmdir "$etc" && ln -s "$work" "$etc" ;;
+    etcfile) rmdir "$etc" && : >"$etc" ;;
+    etcgroup) chmod 0775 "$etc" ;;
+    etcother) chmod 0757 "$etc" ;;
+    etcowner) chown 65534:65534 "$etc" ;;
+    droplink) rmdir "$drop" && ln -s "$work" "$drop" ;;
+    dropgroup) chmod 0775 "$drop" ;;
+    dropother) chmod 0757 "$drop" ;;
+    dropowner) chown 65534:65534 "$drop" ;;
+    copylink) ln -s /etc/hostname "$etc/$file" ;;
+    copyfifo) mkfifo "$etc/$file" ;;
+    copydir) mkdir "$etc/$file" ;;
+    copygroup) printf old >"$etc/$file" && chmod 0664 "$etc/$file" ;;
+    copyother) printf old >"$etc/$file" && chmod 0646 "$etc/$file" ;;
+    copyowner) printf old >"$etc/$file" && chown 65534:65534 "$etc/$file" ;;
+    copyhard) printf old >"$etc/$file" && ln "$etc/$file" "$work/hard" ;;
+    dropinlink) ln -s /etc/hostname "$drop/$conf" ;;
+    dropinfifo) mkfifo "$drop/$conf" ;;
+    dropindir) mkdir "$drop/$conf" ;;
+    dropingroup) printf old >"$drop/$conf" && chmod 0664 "$drop/$conf" ;;
+    dropinother) printf old >"$drop/$conf" && chmod 0646 "$drop/$conf" ;;
+    dropinowner) printf old >"$drop/$conf" && chown 65534:65534 "$drop/$conf" ;;
+    dropinhard) printf old >"$drop/$conf" && ln "$drop/$conf" "$work/hard" ;;
+    esac
+}
+
+conncap_refuses_by_name() {
+    local ok=0 entry case_name fragment log before
+    local -a cases=(
+        'nosystemd@@does not run systemd'
+        'nodocker@@is not known to systemd'
+        'etclink@@not a real directory' 'etcfile@@not a real directory' 'etcgroup@@no group or other write' 'etcother@@no group or other write'
+        'etcowner@@must be owned by root'
+        'droplink@@not a real directory' 'dropgroup@@no group or other write' 'dropother@@no group or other write' 'dropowner@@must be owned by root'
+        'copylink@@not a regular file' 'copyfifo@@not a regular file' 'copydir@@not a regular file' 'copygroup@@no group or other write'
+        'copyother@@no group or other write' 'copyowner@@must be a file owned by root' 'copyhard@@one link'
+        'dropinlink@@not a regular file' 'dropinfifo@@not a regular file' 'dropindir@@not a regular file' 'dropingroup@@no group or other write'
+        'dropinother@@no group or other write' 'dropinowner@@must be a file owned by root' 'dropinhard@@one link'
+    )
+    for entry in "${cases[@]}"; do
+        case_name="${entry%%@@*}"
+        fragment="${entry#*@@}"
+        break_conncap_host "$case_name"
+        before="$(conncap_tree_snapshot)"
+        log="$(run_install "$GOOD_HOST")" && ok=1
+        grep -qF "$fragment" <<<"$log" || { printf 'no "%s" for %s\n' "$fragment" "$case_name" >&2; ok=1; }
+        grep -qF 'install: conncap failed' <<<"$log" || ok=1
+        [[ "$(conncap_tree_snapshot)" == "$before" ]] || { printf 'the tree changed for %s\n' "$case_name" >&2; ok=1; }
+        [[ ! -e "$work/nft-calls.log" ]] || ok=1
+        no_step_ran || ok=1
+    done
+    rm -rf "$work/etc-ostyr" "$work/dropin-dir" "$work/fail" "$work/hard"
+    mkdir -p "$work/run-systemd"
+    [[ "$ok" -eq 0 ]]
+}
+
+conncap_destination_race_is_refused() {
+    local ok=0 mode log target
+    for mode in racecopy racedropin; do
+        rm -rf "$work/etc-ostyr" "$work/dropin-dir" "$work/order.log"
+        mkdir -m 0755 "$work/etc-ostyr" "$work/dropin-dir"
+        printf '%s' "$mode" >"$work/fail"
+        log="$(run_install "$GOOD_HOST")" && ok=1
+        grep -qF 'install: conncap failed' <<<"$log" || ok=1
+        no_step_ran || ok=1
+        target="$work/etc-ostyr/waf-conncap.nft"
+        [[ "$mode" != racedropin ]] || target="$work/dropin-dir/ostyr-waf-conncap.conf"
+        [[ -d "$target" && -z "$(ls -A "$target")" ]] || ok=1
+        [[ -z "$(find "$work/etc-ostyr" "$work/dropin-dir" -name '.ostyr-stage.*')" ]] || ok=1
+    done
+    rm -rf "$work/etc-ostyr" "$work/dropin-dir" "$work/fail"
+    [[ "$ok" -eq 0 ]]
+}
+
+conncap_rerun_replaces_in_place() {
+    local ok=0 before
+    run_install "$GOOD_HOST" >/dev/null || return 1
+    before="$(stat -c %i "$work/etc-ostyr/waf-conncap.nft")"
+    printf '\n' >>"$work/compose/config/waf-conncap.nft"
+    run_install "$GOOD_HOST" >/dev/null || ok=1
+    cmp -s "$work/compose/config/waf-conncap.nft" "$work/etc-ostyr/waf-conncap.nft" || ok=1
+    cmp -s "$work/compose/config/waf-conncap.nft" "$work/nft-loaded.nft" || ok=1
+    [[ "$(ls -A "$work/etc-ostyr")" == waf-conncap.nft && "$(ls -A "$work/dropin-dir")" == ostyr-waf-conncap.conf ]] || ok=1
+    [[ "$(grep -c '^ExecStartPre=' "$work/dropin-dir/ostyr-waf-conncap.conf")" -eq 1 ]] || ok=1
+    [[ "$(stat -c %i "$work/etc-ostyr/waf-conncap.nft")" != "$before" ]] || ok=1
     [[ "$ok" -eq 0 ]]
 }
 
@@ -755,10 +910,19 @@ run_checks() {
     expect "an unhealthy crowdsec or waflogkeep and a failed crowdsecinit fail the wait-healthy step" crowdsec_is_waited_for
     rm -rf "$work"
     setup
-    expect "the per-source cap table is checked, loaded and read back before any step, on a rerun too" conncap_is_loaded_first
+    expect "the per-source cap table is checked, installed as a copy, loaded from it and read back before any step, then bound to Docker's start, on a rerun too" conncap_is_loaded_first
     rm -rf "$work"
     setup
-    expect "a failed check, load or read back of the cap table, a missing or linked file changes nothing else" conncap_failure_changes_nothing
+    expect "a failed check, load or read back of the cap table or of the Docker drop-in, a missing or linked file changes nothing else" conncap_failure_changes_nothing
+    rm -rf "$work"
+    setup
+    expect "a host without systemd or docker.service, a linked, FIFO, directory, group-writable, hard-linked or foreign directory or destination is refused by name before any write" conncap_refuses_by_name
+    rm -rf "$work"
+    setup
+    expect "a destination that becomes a directory between the check and the move is never written into" conncap_destination_race_is_refused
+    rm -rf "$work"
+    setup
+    expect "a rerun with a changed cap file replaces the copy and the table in place and never stacks a second file" conncap_rerun_replaces_in_place
     rm -rf "$work"
     setup
     expect "a missing or linked relying party file fails step init by name" refuses_a_missing_relying_party_file
@@ -838,8 +1002,40 @@ run_mutants() {
 if [ "$installed" -eq 1 ]; then@@true
 
 if [ "$installed" -eq 1 ]; then'
-        'conncap_not_loaded@@the per-source cap table is checked@@"$NFT" -c -f "$CONNCAP_FILE" && "$NFT" -f "$CONNCAP_FILE" || return 1@@"$NFT" -c -f "$CONNCAP_FILE" || return 1'
-        'conncap_unchecked@@a failed check, load or read back of the cap table@@"$NFT" -c -f "$CONNCAP_FILE" && "$NFT" -f "$CONNCAP_FILE" || return 1@@"$NFT" -f "$CONNCAP_FILE" || return 1'
+        'conncap_not_loaded@@the per-source cap table is checked@@"$NFT" -f "$CONNCAP_INSTALLED" && read_back_table || return 1@@read_back_table || return 1'
+        'conncap_load_from_repo_file@@the per-source cap table is checked@@"$NFT" -f "$CONNCAP_INSTALLED" && read_back_table@@"$NFT" -f "$CONNCAP_FILE" && read_back_table'
+        'conncap_check_on_repo_file@@the per-source cap table is checked@@"$NFT" -c -f "$staged_conncap" || {@@"$NFT" -c -f "$CONNCAP_FILE" || {'
+        'conncap_unchecked@@a failed check, load or read back of the cap table@@"$NFT" -c -f "$staged_conncap" || {@@true || {'
+        'conncap_daemon_reload_dropped@@the per-source cap table is checked@@clean "$SYSTEMCTL" daemon-reload && read_back_dropin || return 1@@read_back_dropin || return 1'
+        'conncap_readback_removed@@a failed check, load or read back of the cap table@@clean "$SYSTEMCTL" daemon-reload && read_back_dropin || return 1@@clean "$SYSTEMCTL" daemon-reload || return 1'
+        'conncap_readback_count_loose@@a failed check, load or read back of the cap table@@[ "$occurrences" -ne 1 ] ||@@[ "$occurrences" -lt 1 ] ||'
+        'conncap_readback_ignore_unchecked@@a failed check, load or read back of the cap table@@ || [[ $line != *"$DROPIN_FAILURE_TEXT"* ]]@@'
+        'conncap_dropin_dash_prefix@@the per-source cap table is checked@@ExecStartPre=/usr/sbin/nft -f@@ExecStartPre=-/usr/sbin/nft -f'
+        'conncap_dropin_path_changed@@the per-source cap table is checked@@ExecStartPre=/usr/sbin/nft -f@@ExecStartPre=/usr/bin/nft -f'
+        'conncap_dropin_wants@@the per-source cap table is checked@@[Service]
+ExecStartPre=/usr/sbin/nft@@[Unit]
+Wants=nft.service
+[Service]
+ExecStartPre=/usr/sbin/nft'
+        'conncap_copy_mode_0666@@the per-source cap table is checked@@install -o root -g root -m 0644 "$CONNCAP_FILE" "$staged_path" && chmod 0644 "$staged_path"@@install -o root -g root -m 0666 "$CONNCAP_FILE" "$staged_path" && chmod 0666 "$staged_path"'
+        'conncap_dropin_mode_0666@@the per-source cap table is checked@@chown root:root "$staged_path" && chmod 0644 "$staged_path"@@chown root:root "$staged_path" && chmod 0666 "$staged_path"'
+        'conncap_dir_mode_0777@@the per-source cap table is checked@@install -d -o root -g root -m 0755 "$path" && chmod 0755 "$path"@@install -d -o root -g root -m 0777 "$path" && chmod 0777 "$path"'
+        'conncap_copy_mv_without_T@@is never written into@@mv -T "$staged_conncap" "$CONNCAP_INSTALLED"@@mv "$staged_conncap" "$CONNCAP_INSTALLED"'
+        'conncap_dropin_mv_without_T@@is never written into@@mv -T "$staged_dropin" "$DROPIN_FILE"@@mv "$staged_dropin" "$DROPIN_FILE"'
+        'conncap_copy_not_moved_atomically@@the per-source cap table is checked@@mv -T "$staged_conncap" "$CONNCAP_INSTALLED"@@cp "$staged_conncap" "$CONNCAP_INSTALLED"'
+        'conncap_no_systemd_allowed@@is refused by name before any write@@if [ ! -d "$SYSTEMD_RUN_DIR" ] || [ -L "$SYSTEMD_RUN_DIR" ]; then@@if false; then'
+        'conncap_docker_unit_unchecked@@is refused by name before any write@@clean "$SYSTEMCTL" cat "$DOCKER_UNIT" >/dev/null ||@@true ||'
+        'conncap_dir_check_removed@@is refused by name before any write@@refuse_unsafe_directory "$CONNCAP_DIR" && refuse_unsafe_directory "$DROPIN_DIR" \@@true \'
+        'conncap_dropin_dir_check_removed@@is refused by name before any write@@&& refuse_unsafe_directory "$DROPIN_DIR"@@'
+        'conncap_destination_check_removed@@is refused by name before any write@@&& refuse_unsafe_destination "$CONNCAP_INSTALLED"@@'
+        'conncap_dropin_destination_check_removed@@is refused by name before any write@@&& refuse_unsafe_destination "$DROPIN_FILE"@@'
+        'conncap_other_write_unchecked@@is refused by name before any write@@GROUP_OTHER_WRITE=$((8#022))@@GROUP_OTHER_WRITE=$((8#020))'
+        'conncap_group_write_unchecked@@is refused by name before any write@@GROUP_OTHER_WRITE=$((8#022))@@GROUP_OTHER_WRITE=$((8#002))'
+        'conncap_directory_owner_unchecked@@is refused by name before any write@@if [ "${owner_mode%%:*}" != 0 ] ||@@if false ||'
+        'conncap_file_owner_unchecked@@is refused by name before any write@@if [ "$file_owner" != 0 ] ||@@if false ||'
+        'conncap_file_links_unchecked@@is refused by name before any write@@ || [ "$file_links" != 1 ]@@'
+        'conncap_directory_link_followed@@is refused by name before any write@@if [ -L "$path" ] || [ ! -d "$path" ]; then@@if [ ! -d "$path" ]; then'
+        'conncap_destination_link_followed@@is refused by name before any write@@if [ -L "$path" ] || [ ! -f "$path" ]; then@@if [ ! -f "$path" ]; then'
         'conncap_failure_ignored@@a failed check, load or read back of the cap table@@load_conncap || fail "conncap failed@@load_conncap || echo "conncap failed'
         'conncap_readback_cap_unchecked@@a failed check, load or read back of the cap table@@[[ $listing == *"$CONNCAP_CAP_TEXT"* && $listing == *"hook forward"* ]]@@[[ $listing == *"hook forward"* ]]'
         'conncap_readback_hook_unchecked@@a failed check, load or read back of the cap table@@[[ $listing == *"$CONNCAP_CAP_TEXT"* && $listing == *"hook forward"* ]]@@[[ $listing == *"$CONNCAP_CAP_TEXT"* ]]'
@@ -872,6 +1068,7 @@ step decoy run_decoy'
         entry="${entry#*@@}"
         old="${entry%%@@*}"
         new="${entry#*@@}"
+        [[ -z "${INSTALL_TEST_ONLY:-}" || "$name" =~ $INSTALL_TEST_ONLY ]] || continue
         mkdir -p "$COMPOSE_DIR/../../target"
         mutated="$(mktemp "$COMPOSE_DIR/../../target/install-mutant.XXXXXX")"
         if ! python3 -I "$TESTS_DIR/replace-once.py" "$SCRIPT_UNDER_TEST" "$mutated" "$old" "$new"; then

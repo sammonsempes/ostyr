@@ -3,7 +3,8 @@
 # One first run: init.sh, build.sh, docker compose up -d, wait until every service is running (healthy where it has a check) or completed, create the first
 # administrator in Zitadel through the instance machine key (a one-shot container, no password and no TOTP) and print one single-use passkey enrolment link
 # (issued by ostyr-passkey-enrol) with the web URL and the CA file to trust. The link reaches the terminal only, never a file.
-# Every run first loads the nftables table inet ostyr_waf_conncap (a per-source connection cap in front of the WAF, config/waf-conncap.nft; a rerun replaces it).
+# Every run first installs config/waf-conncap.nft as /etc/ostyr/waf-conncap.nft, binds it to Docker's start (a docker.service drop-in whose ExecStartPre loads it, so a failed load
+# stops Docker) and loads the nftables table inet ostyr_waf_conncap (a per-source connection cap in front of the WAF) from that copy; a rerun replaces both files and the table.
 # A rerun on an installed stack runs the decoy passkey step (present or registered) and changes nothing else; --new-admin-link issues a fresh link. The public host must be a DNS name (a passkey needs a domain).
 set -euo pipefail
 PATH=/usr/bin:/bin
@@ -31,6 +32,17 @@ readonly NFT=/usr/sbin/nft
 readonly CONNCAP_FILE="$COMPOSE_DIR/config/waf-conncap.nft"
 readonly CONNCAP_TABLE=ostyr_waf_conncap
 readonly CONNCAP_CAP_TEXT="ct count over 256 }"
+readonly CONNCAP_DIR=/etc/ostyr
+readonly CONNCAP_INSTALLED=/etc/ostyr/waf-conncap.nft
+readonly SYSTEMCTL=/usr/bin/systemctl
+readonly SYSTEMD_RUN_DIR=/run/systemd/system
+readonly DOCKER_UNIT=docker.service
+readonly DROPIN_DIR=/etc/systemd/system/docker.service.d
+readonly DROPIN_FILE=/etc/systemd/system/docker.service.d/ostyr-waf-conncap.conf
+readonly DROPIN_EXEC_TEXT="argv[]=/usr/sbin/nft -f /etc/ostyr/waf-conncap.nft ;"
+readonly DROPIN_FAILURE_TEXT="ignore_errors=no"
+readonly STAGE_TEMPLATE=.ostyr-stage.XXXXXX
+readonly GROUP_OTHER_WRITE=$((8#022))
 readonly ENV_BIN=/usr/bin/env
 readonly TIMEOUT_BIN=/usr/bin/timeout
 readonly DECOY_TIMEOUT_SECONDS=120
@@ -226,23 +238,127 @@ readonly ROOT_HOME
 [ -n "$ROOT_HOME" ] && [ -d "$ROOT_HOME" ] || fail "root has no home directory"
 clean "$DOCKER" compose version >/dev/null 2>&1 || fail "the docker compose plugin is missing (apt install docker-compose-v2)"
 
-load_conncap() {
-    local listing
-    [ -f "$CONNCAP_FILE" ] && [ ! -L "$CONNCAP_FILE" ] || {
-        echo "install: $CONNCAP_FILE is not a regular file" >&2
+refuse_unsafe_directory() {
+    local path="$1" owner_mode
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+        return 0
+    fi
+    if [ -L "$path" ] || [ ! -d "$path" ]; then
+        echo "install: $path exists and is not a real directory" >&2
+        return 1
+    fi
+    owner_mode="$(stat -c %u:%a "$path")" || return 1
+    if [ "${owner_mode%%:*}" != 0 ] || (( (8#${owner_mode#*:} & GROUP_OTHER_WRITE) != 0 )); then
+        echo "install: $path must be owned by root with no group or other write (it is $owner_mode)" >&2
+        return 1
+    fi
+}
+
+refuse_unsafe_destination() {
+    local path="$1" owner_mode file_owner file_mode file_links
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+        return 0
+    fi
+    if [ -L "$path" ] || [ ! -f "$path" ]; then
+        echo "install: $path exists and is not a regular file" >&2
+        return 1
+    fi
+    owner_mode="$(stat -c %u:%a:%h "$path")" || return 1
+    IFS=: read -r file_owner file_mode file_links <<<"$owner_mode"
+    if [ "$file_owner" != 0 ] || [ "$file_links" != 1 ] || (( (8#$file_mode & GROUP_OTHER_WRITE) != 0 )); then
+        echo "install: $path must be a file owned by root with one link and no group or other write (it is $owner_mode)" >&2
+        return 1
+    fi
+}
+
+check_conncap_host() {
+    if [ ! -d "$SYSTEMD_RUN_DIR" ] || [ -L "$SYSTEMD_RUN_DIR" ]; then
+        echo "install: $SYSTEMD_RUN_DIR is not a directory: this host does not run systemd, the cap could not be kept across a reboot" >&2
+        return 1
+    fi
+    clean "$SYSTEMCTL" cat "$DOCKER_UNIT" >/dev/null || {
+        echo "install: $DOCKER_UNIT is not known to systemd: the cap could not be bound to Docker's start" >&2
         return 1
     }
-    "$NFT" -c -f "$CONNCAP_FILE" && "$NFT" -f "$CONNCAP_FILE" || return 1
+    refuse_unsafe_directory "$CONNCAP_DIR" && refuse_unsafe_directory "$DROPIN_DIR" \
+        && refuse_unsafe_destination "$CONNCAP_INSTALLED" && refuse_unsafe_destination "$DROPIN_FILE"
+}
+
+make_root_directory() {
+    local path="$1"
+    if [ -d "$path" ]; then
+        return 0
+    fi
+    install -d -o root -g root -m 0755 "$path" && chmod 0755 "$path"
+}
+
+stage_conncap_file() {
+    staged_path="$(mktemp "$CONNCAP_DIR/$STAGE_TEMPLATE")" || return 1
+    install -o root -g root -m 0644 "$CONNCAP_FILE" "$staged_path" && chmod 0644 "$staged_path"
+}
+
+stage_dropin_file() {
+    staged_path="$(mktemp "$DROPIN_DIR/$STAGE_TEMPLATE")" || return 1
+    cat >"$staged_path" <<'DROPIN' && chown root:root "$staged_path" && chmod 0644 "$staged_path"
+[Service]
+ExecStartPre=/usr/sbin/nft -f /etc/ostyr/waf-conncap.nft
+DROPIN
+}
+
+read_back_dropin() {
+    local shown line without occurrences
+    shown="$(clean "$SYSTEMCTL" show -p ExecStartPre "$DOCKER_UNIT")" || return 1
+    without="${shown//"$DROPIN_EXEC_TEXT"/}"
+    occurrences=$(((${#shown} - ${#without}) / ${#DROPIN_EXEC_TEXT}))
+    line="$(grep -F -- "$DROPIN_EXEC_TEXT" <<<"$shown" | head -n 1)" || true
+    if [ "$occurrences" -ne 1 ] || [[ $line != *"$DROPIN_FAILURE_TEXT"* ]]; then
+        echo "install: $DOCKER_UNIT does not run the conncap load exactly once before it starts (another drop-in may reset ExecStartPre)" >&2
+        return 1
+    fi
+}
+
+read_back_table() {
+    local listing
     listing="$("$NFT" list table inet "$CONNCAP_TABLE")" || return 1
     [[ $listing == *"$CONNCAP_CAP_TEXT"* && $listing == *"hook forward"* ]] || {
         echo "install: the table $CONNCAP_TABLE read back without its cap or its forward hook" >&2
         return 1
     }
-    echo "install: conncap loaded (table inet $CONNCAP_TABLE, 256 connections per source to the WAF ports; not kept across a reboot, see the README)"
+}
+
+install_conncap_files() {
+    local staged_conncap staged_dropin
+    make_root_directory "$CONNCAP_DIR" && make_root_directory "$DROPIN_DIR" || return 1
+    stage_conncap_file || return 1
+    staged_conncap="$staged_path"
+    "$NFT" -c -f "$staged_conncap" || {
+        rm -f "$staged_conncap"
+        return 1
+    }
+    stage_dropin_file || {
+        rm -f "$staged_conncap" "$staged_path"
+        return 1
+    }
+    staged_dropin="$staged_path"
+    mv -T "$staged_conncap" "$CONNCAP_INSTALLED" && mv -T "$staged_dropin" "$DROPIN_FILE" || {
+        rm -f "$staged_conncap" "$staged_dropin"
+        return 1
+    }
+}
+
+load_conncap() {
+    [ -f "$CONNCAP_FILE" ] && [ ! -L "$CONNCAP_FILE" ] || {
+        echo "install: $CONNCAP_FILE is not a regular file" >&2
+        return 1
+    }
+    check_conncap_host && install_conncap_files || return 1
+    "$NFT" -f "$CONNCAP_INSTALLED" && read_back_table || return 1
+    clean "$SYSTEMCTL" daemon-reload && read_back_dropin || return 1
+    echo "install: conncap loaded (table inet $CONNCAP_TABLE, 256 connections per source to the WAF ports; $DROPIN_FILE reloads it before every Docker start)"
 }
 
 run_conncap() {
-    load_conncap || fail "conncap failed: the per-source connection cap in front of the WAF is not loaded (nothing else was changed)"
+    load_conncap || fail "conncap failed: the per-source connection cap in front of the WAF is not loaded and bound to Docker's start (nothing else was changed)"
 }
 
 run_admin_link() {

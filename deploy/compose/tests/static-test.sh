@@ -421,8 +421,24 @@ waf_conncap_is_pinned() {
         && grep -qxF '        limit rate 1/second burst 1 packets log prefix "ostyr-waf-conncap " level warn' "$file" \
         && grep -qxF '        reject with tcp reset' "$file" \
         && before_installed_branch="$(sed -n '1,/^if \[ "\$installed" -eq 1 \]; then$/p' "$INSTALL_FILE")" \
-        && [[ "$before_installed_branch" == *$'\nrun_conncap\n'* ]] && grep -qxF '    "$NFT" -c -f "$CONNCAP_FILE" && "$NFT" -f "$CONNCAP_FILE" || return 1' "$INSTALL_FILE" \
-        && grep -qxF 'readonly CONNCAP_CAP_TEXT="ct count over 256 }"' "$INSTALL_FILE"
+        && [[ "$before_installed_branch" == *$'\nrun_conncap\n'* ]] && grep -qxF '    "$NFT" -c -f "$staged_conncap" || {' "$INSTALL_FILE" \
+        && grep -qxF 'readonly CONNCAP_CAP_TEXT="ct count over 256 }"' "$INSTALL_FILE" && waf_conncap_is_bound_to_docker
+}
+
+waf_conncap_is_bound_to_docker() {
+    local dropin
+    dropin="$(sed -n "/<<'DROPIN'/,/^DROPIN\$/p" "$INSTALL_FILE")"
+    [[ "$dropin" == *$'\n[Service]\nExecStartPre=/usr/sbin/nft -f /etc/ostyr/waf-conncap.nft\nDROPIN' && "$(grep -c "<<'DROPIN'" "$INSTALL_FILE")" -eq 1 ]] \
+        && grep -qxF 'readonly DROPIN_EXEC_TEXT="argv[]=/usr/sbin/nft -f /etc/ostyr/waf-conncap.nft ;"' "$INSTALL_FILE" \
+        && grep -qxF 'readonly DROPIN_FAILURE_TEXT="ignore_errors=no"' "$INSTALL_FILE" \
+        && grep -qxF 'readonly CONNCAP_INSTALLED=/etc/ostyr/waf-conncap.nft' "$INSTALL_FILE" \
+        && grep -qxF 'readonly DROPIN_FILE=/etc/systemd/system/docker.service.d/ostyr-waf-conncap.conf' "$INSTALL_FILE" \
+        && grep -qxF 'readonly SYSTEMCTL=/usr/bin/systemctl' "$INSTALL_FILE" \
+        && grep -qxF '    "$NFT" -f "$CONNCAP_INSTALLED" && read_back_table || return 1' "$INSTALL_FILE" \
+        && grep -qxF '    clean "$SYSTEMCTL" daemon-reload && read_back_dropin || return 1' "$INSTALL_FILE" \
+        && grep -qxF '    mv -T "$staged_conncap" "$CONNCAP_INSTALLED" && mv -T "$staged_dropin" "$DROPIN_FILE" || {' "$INSTALL_FILE" \
+        && grep -qxF '    install -o root -g root -m 0644 "$CONNCAP_FILE" "$staged_path" && chmod 0644 "$staged_path"' "$INSTALL_FILE" \
+        && ! grep -qE 'ExecStartPre=-|Wants=|Requires=' "$INSTALL_FILE"
 }
 
 crowdsec_offline() {
@@ -2472,7 +2488,7 @@ expect "the real init.sh writes secrets/waf with the golden routes and settings,
 expect "the uid pin admits the waf group at 61183 and nothing else in 60706 to 61183" uid_pin_handles_the_waf_range
 expect "every file the CrowdSec image copies into /etc/crowdsec gets an explicit chmod 0644 after the last COPY (the legacy builder has no --chmod), so a build under umask 077 keeps the configs readable" crowdsec_copies_have_a_mode
 expect "the CrowdSec image is pinned: Ubuntu digest, package and hub index digests, no package source, no console, hub baseline and data manifest checked at build" crowdsec_image_is_pinned
-expect "the per-source connection cap is one forward-hook table at priority -10 for exactly the published WAF ports and the waf_edge subnet, 256 per IPv4 source and per IPv6 /64, a rate-limited log and an RST, loaded by install.sh before any other step" waf_conncap_is_pinned
+expect "the per-source connection cap is one forward-hook table at priority -10 for exactly the published WAF ports and the waf_edge subnet, 256 per IPv4 source and per IPv6 /64, a rate-limited log and an RST, installed as a copy and bound to the Docker start by a drop-in whose ExecStartPre loads it, by install.sh before any other step" waf_conncap_is_pinned
 expect "the CrowdSec configuration is offline: no online client, no console, no hub update at start, Prometheus off, stdout, LAPI and AppSec on 172.29.75.11, no decisions" crowdsec_offline
 expect "the uid pin admits 61150 to 61181 for the listed names at their own uid only, each uid once, and refuses 61149, 61182 and every other uid" uid_pin_handles_the_new_block
 expect "the crowdsec service is hardened: uid 61182, read-only, no capability, one subpath volume, the healthcheck pinned, no port, no secret, no environment" crowdsec_is_hardened
