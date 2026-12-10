@@ -223,7 +223,7 @@ pub fn weights_engine(dir: &TempDir) -> Result<(Arc<ReloadEngine<Weights>>, Path
         tenant: TENANT.to_owned(),
         module: "risk".to_owned(),
         target: weights_file.display().to_string(),
-        request_id: "test".to_owned(),
+        origin: "test".to_owned(),
     };
     let engine = open_engine(
         weights_loader(weights_file.clone()),

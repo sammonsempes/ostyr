@@ -227,7 +227,7 @@ pub fn context() -> ReloadContext {
         tenant: "example".to_owned(),
         module: "stream-correlation".to_owned(),
         target: "rules.yml".to_owned(),
-        request_id: "test-reload".to_owned(),
+        origin: "test-reload".to_owned(),
     }
 }
 

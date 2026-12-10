@@ -813,7 +813,7 @@ fn context() -> ReloadContext {
         tenant: PLATFORM_TENANT.to_owned(),
         module: "waf".to_owned(),
         target: "routes".to_owned(),
-        request_id: "r".to_owned(),
+        origin: "r".to_owned(),
     }
 }
 

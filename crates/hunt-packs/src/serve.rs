@@ -175,7 +175,7 @@ pub fn reload_context(hunt_file: &Path) -> ReloadContext {
         tenant: AUDIT_TENANT.to_owned(),
         module: "hunt-packs".to_owned(),
         target: hunt_file.display().to_string(),
-        request_id: "hunt-reload".to_owned(),
+        origin: "hunt-reload".to_owned(),
     }
 }
 

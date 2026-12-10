@@ -39,6 +39,9 @@ const HANG_GUARD: Duration = Duration::from_secs(60);
 const RELOAD_ENGINES: usize = 2;
 
 
+const UUID_TEXT_LENGTH: usize = 36;
+
+
 const EXIT_CYCLE_CAP: u8 = 75;
 
 
@@ -282,9 +285,19 @@ fn the_binary_stores_one_alert_under_the_subject_tenant_reloads_on_sighup_and_ex
     kill_connections(&stub);
     let audit = json_lines(&dir.path().join("audit.log"))?;
     let reloads: Vec<&Value> = audit.iter().filter(|record| field(record, "action") == "config.reload").collect();
-    let mut reloaded: Vec<&str> = reloads.iter().map(|record| field(record, "request_id")).collect();
+    let mut reloaded: Vec<&str> = reloads
+        .iter()
+        .map(|record| {
+            record
+                .pointer("/parameters/changed_settings")
+                .and_then(Value::as_str)
+                .unwrap_or("missing")
+        })
+        .collect();
     reloaded.sort_unstable();
-    assert_eq!(reloaded, ["detection-ingest-reload", "detection-rules-reload"], "{audit:?}");
+    assert_eq!(reloaded, ["[\"correlation.whoami-seen\"]", "[\"nats_fetch_deadline_ms\"]"], "{audit:?}");
+    let ids: Vec<&str> = reloads.iter().map(|record| field(record, "request_id")).collect();
+    assert!(ids.iter().all(|id| id.len() == UUID_TEXT_LENGTH), "{audit:?}");
     assert!(audit.iter().all(|record| field(record, "tenant") == "all"), "{audit:?}");
     Ok(())
 }

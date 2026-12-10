@@ -129,7 +129,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 tenant: loaded.tenant.clone().unwrap_or_else(|| DEFAULT_TENANT.to_owned()),
                 module: loaded.name.clone(),
                 target: file.display().to_string(),
-                request_id: STARTUP_REQUEST.to_owned(),
+                origin: STARTUP_REQUEST.to_owned(),
             };
             Some(Arc::new(open_engine(
                 weights_loader(file.clone()),
@@ -158,7 +158,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
                 tenant: tenant.clone(),
                 module: loaded.name.clone(),
                 target: file.display().to_string(),
-                request_id: STARTUP_REQUEST.to_owned(),
+                origin: STARTUP_REQUEST.to_owned(),
             };
             let (first_silences, watched) = open_live_silences(&file, &tenant, module_audit(listener.clone()), context)?;
             let opened_silences = Arc::new(first_silences);

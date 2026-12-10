@@ -53,6 +53,6 @@ pub fn reload_context(target: &Path) -> ReloadContext {
         tenant: PLATFORM_TENANT.to_owned(),
         module: MODULE.to_owned(),
         target: target.display().to_string(),
-        request_id: "settings-reload".to_owned(),
+        origin: "settings-reload".to_owned(),
     }
 }

@@ -721,7 +721,7 @@ fn context() -> ReloadContext {
         tenant: "acme".to_owned(),
         module: "site-collector".to_owned(),
         target: "settings".to_owned(),
-        request_id: "test".to_owned(),
+        origin: "test".to_owned(),
     }
 }
 

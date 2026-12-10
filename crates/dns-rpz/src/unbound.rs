@@ -172,7 +172,7 @@ pub fn reload_entry(context: &ReloadContext, zone: &str, outcome: Outcome, resul
         action: RELOAD_AUDIT_ACTION.to_owned(),
         target: zone.to_owned(),
         outcome,
-        request_id: context.request_id.clone(),
+        request_id: context.origin.clone(),
         justification: None,
         parameters: [("result".to_owned(), result)].into_iter().collect(),
     }

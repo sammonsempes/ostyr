@@ -32,7 +32,7 @@ fn verify(keys_file: &str, state_file: &str, audit_file: &str, agent_id: &str, t
         tenant: tenant.to_owned(),
         module: "agent-command".to_owned(),
         target: keys_file.to_owned(),
-        request_id: "keys-reload".to_owned(),
+        origin: "keys-reload".to_owned(),
     };
     let engine = Arc::new(open_keys_engine(
         PathBuf::from(keys_file),

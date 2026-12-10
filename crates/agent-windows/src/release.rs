@@ -102,7 +102,7 @@ pub fn local_context(agent: &AgentFile) -> ReloadContext {
         tenant: agent.tenant.clone(),
         module: COMMAND_MODULE.to_owned(),
         target: AUDIT_TARGET_LOCAL.to_owned(),
-        request_id: AUDIT_TARGET_LOCAL.to_owned(),
+        origin: AUDIT_TARGET_LOCAL.to_owned(),
     }
 }
 

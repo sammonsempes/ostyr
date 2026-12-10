@@ -89,7 +89,7 @@ pub fn service_context(settings_file: &Path) -> ReloadContext {
         tenant: AUDIT_TENANT.to_owned(),
         module: SERVICE_MODULE.to_owned(),
         target: settings_file.display().to_string(),
-        request_id: SERVICE_REQUEST_ID.to_owned(),
+        origin: SERVICE_REQUEST_ID.to_owned(),
     }
 }
 

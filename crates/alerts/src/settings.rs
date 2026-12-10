@@ -98,7 +98,7 @@ pub fn open_pg_engine_from(
         tenant: module.tenant.clone().unwrap_or_else(|| DEFAULT_TENANT.to_owned()),
         module: module.name.clone(),
         target: pg_file.display().to_string(),
-        request_id: STARTUP_REQUEST.to_owned(),
+        origin: STARTUP_REQUEST.to_owned(),
     };
     let engine = open_engine(
         pg_loader(module_file.to_path_buf(), pg_file.clone()),

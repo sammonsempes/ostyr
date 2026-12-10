@@ -466,7 +466,7 @@ pub fn agent_verifier(dir: &std::path::Path) -> Result<agent_command::model::Ver
         tenant: "acme".to_owned(),
         module: "agent-channel".to_owned(),
         target: "keys.yaml".to_owned(),
-        request_id: "keys".to_owned(),
+        origin: "keys".to_owned(),
     };
     let engine = Arc::new(open_keys_engine(file, Box::new(move |entry| append(&log, entry)), context)?);
     Ok(open_verifier_with(

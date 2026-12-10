@@ -198,7 +198,7 @@ pub fn context_named(target: &Path, request_id: &str) -> ReloadContext {
         tenant: PLATFORM_TENANT.to_owned(),
         module: MODULE.to_owned(),
         target: target.display().to_string(),
-        request_id: request_id.to_owned(),
+        origin: request_id.to_owned(),
     }
 }
 

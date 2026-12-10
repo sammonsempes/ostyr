@@ -286,7 +286,7 @@ pub fn startup_context(config: &ApiConfig) -> ReloadContext {
         tenant: config.tenant.clone(),
         module: config.module.clone(),
         target: config.key_file.clone(),
-        request_id: STARTUP_REQUEST_ID.to_owned(),
+        origin: STARTUP_REQUEST_ID.to_owned(),
     }
 }
 

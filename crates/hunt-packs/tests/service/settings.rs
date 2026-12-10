@@ -62,7 +62,7 @@ fn open_text(text: &str) -> Result<(), OpenError> {
         tenant: "t".to_owned(),
         module: "t".to_owned(),
         target: "t".to_owned(),
-        request_id: "t".to_owned(),
+        origin: "t".to_owned(),
     };
     open_hunt(file, Box::new(move |entry| append(&log, entry)), context).map(drop)
 }
@@ -145,7 +145,7 @@ fn the_engine_baseline_is_the_value_the_caller_read_not_a_second_read() -> TestR
         tenant: core_audit::tenant::AUDIT_TENANT.to_owned(),
         module: "t".to_owned(),
         target: "t".to_owned(),
-        request_id: "t".to_owned(),
+        origin: "t".to_owned(),
     };
     let engine = open_hunt_from(file, settings(), Box::new(move |entry| append(&log, entry)), context)?;
     assert_eq!(current_config(&engine).audit_file, settings().audit_file);
@@ -222,7 +222,7 @@ fn reload_context() -> ReloadContext {
         tenant: core_audit::tenant::AUDIT_TENANT.to_owned(),
         module: "t".to_owned(),
         target: "t".to_owned(),
-        request_id: "t".to_owned(),
+        origin: "t".to_owned(),
     }
 }
 

@@ -133,7 +133,7 @@ fn engine_of(settings: &Arc<Mutex<Option<PgSettings>>>) -> Result<Arc<CmdbEngine
         tenant: "all".to_owned(),
         module: "m".to_owned(),
         target: "t".to_owned(),
-        request_id: "r".to_owned(),
+        origin: "r".to_owned(),
     };
     let engine = open_engine(Box::new(move || Ok(held(&source).clone())), cmdb_state, Vec::new(), audit, context)?;
     Ok(Arc::new(engine))

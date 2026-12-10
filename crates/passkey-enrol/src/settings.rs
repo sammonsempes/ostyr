@@ -237,7 +237,7 @@ pub fn open_enrol_engine(path: PathBuf, baseline: EnrolSettings, audit: Box<Shar
         tenant: AUDIT_TENANT.to_owned(),
         module: ACTOR.to_owned(),
         target: path.display().to_string(),
-        request_id: RELOAD_REQUEST.to_owned(),
+        origin: RELOAD_REQUEST.to_owned(),
     };
     open_engine(enrol_loader(path, baseline), enrol_state, Vec::new(), audit, context)
 }

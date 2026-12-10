@@ -684,7 +684,7 @@ async fn a_router_without_its_runtime_and_a_missing_core_state_are_named() -> Te
     push_senders(&site.listener, &SenderTable::new());
     assert!(site.state.senders.load().is_empty());
     let context = context_of("acme", "platform", &site.files.senders);
-    assert_eq!((context.actor_id.as_str(), context.request_id.as_str()), (ACTOR, "startup"));
+    assert_eq!((context.actor_id.as_str(), context.origin.as_str()), (ACTOR, "startup"));
     Ok(())
 }
 

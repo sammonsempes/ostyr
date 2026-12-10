@@ -63,7 +63,7 @@ async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         tenant: loaded.tenant.clone().unwrap_or_else(|| alerts::settings::DEFAULT_TENANT.to_owned()),
         module: loaded.name.clone(),
         target: weights_file.display().to_string(),
-        request_id: STARTUP_REQUEST.to_owned(),
+        origin: STARTUP_REQUEST.to_owned(),
     };
     let weights = Arc::new(open_engine(
         weights_loader(weights_file.clone()),

@@ -197,7 +197,7 @@ fn prepared(modules: &str, permits: &Permits) -> Result<(TempDir, ApiConfig, Par
                 tenant: "acme".to_owned(),
                 module: "platform".to_owned(),
                 target: file.display().to_string(),
-                request_id: "test".to_owned(),
+                origin: "test".to_owned(),
             };
             Some(Arc::new(open_engine(
                 weights_loader(file),

@@ -32,7 +32,7 @@ fn start(mapping_file: &str, checkpoint: &str, audit_file: &str, rule_files: &[S
         tenant: "example".to_owned(),
         module: "stream-correlation".to_owned(),
         target: mapping_file.to_owned(),
-        request_id: "correlate-reload".to_owned(),
+        origin: "correlate-reload".to_owned(),
     };
     let rule_paths: Vec<PathBuf> = rule_files.iter().map(PathBuf::from).collect();
     let engine = start_engine(
@@ -57,7 +57,7 @@ fn start_pack(pack_dir: &str, checkpoint: &str, audit_file: &str) -> Result<(), 
         tenant: "example".to_owned(),
         module: "stream-correlation".to_owned(),
         target: pack_dir.to_owned(),
-        request_id: "correlate-reload".to_owned(),
+        origin: "correlate-reload".to_owned(),
     };
     let engine = start_pack_engine(
         PathBuf::from(pack_dir),

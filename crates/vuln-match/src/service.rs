@@ -352,7 +352,7 @@ pub fn reload_context(file: &Path) -> ReloadContext {
         tenant: AUDIT_TENANT.to_owned(),
         module: MODULE.to_owned(),
         target: file.display().to_string(),
-        request_id: SETTINGS_REQUEST.to_owned(),
+        origin: SETTINGS_REQUEST.to_owned(),
     }
 }
 

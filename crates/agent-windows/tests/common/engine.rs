@@ -29,7 +29,7 @@ pub fn context() -> ReloadContext {
         tenant: "example".to_owned(),
         module: "agent-windows".to_owned(),
         target: "settings.yaml".to_owned(),
-        request_id: "reload".to_owned(),
+        origin: "reload".to_owned(),
     }
 }
 

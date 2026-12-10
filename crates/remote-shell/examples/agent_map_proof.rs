@@ -65,7 +65,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         tenant: "tenant-a".to_owned(),
         module: "remote-shell".to_owned(),
         target: "remote-shell-agents.yaml".to_owned(),
-        request_id: "agent-map-proof".to_owned(),
+        origin: "agent-map-proof".to_owned(),
     };
     let engine = open_agent_engine(path.clone(), Box::new(audit), context)?;
     let mut out = stdout();

@@ -138,7 +138,7 @@ pub fn context() -> ReloadContext {
         tenant: TENANT.to_owned(),
         module: "remote-desktop".to_owned(),
         target: "keys.yaml".to_owned(),
-        request_id: "keys-reload".to_owned(),
+        origin: "keys-reload".to_owned(),
     }
 }
 

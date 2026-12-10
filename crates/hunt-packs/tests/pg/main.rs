@@ -152,7 +152,7 @@ pub async fn served_on(handler: Handler, dead_port: bool) -> Result<Served, Box<
         tenant: "acme".to_owned(),
         module: "hunts".to_owned(),
         target: settings_file.display().to_string(),
-        request_id: "test".to_owned(),
+        origin: "test".to_owned(),
     };
     let engine = Arc::new(open_settings(settings_file, Box::new(move |entry| append(&log, entry)), context)?);
     Ok(Served {

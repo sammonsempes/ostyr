@@ -484,7 +484,7 @@ fn each_agent_keeps_its_own_sequence_and_every_envelope_verifies() -> TestResult
             tenant: "acme".to_owned(),
             module: "patch-rollout".to_owned(),
             target: "keys.yaml".to_owned(),
-            request_id: "keys".to_owned(),
+            origin: "keys".to_owned(),
         },
     )?);
     let count = usize::try_from(MAX_SEQUENCE_ADVANCE)? + SECOND_CALL;

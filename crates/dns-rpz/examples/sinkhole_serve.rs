@@ -46,7 +46,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         tenant: "example".to_owned(),
         module: "dns-rpz".to_owned(),
         target: policy_file.clone(),
-        request_id: "dns-rpz-sinkhole-reload".to_owned(),
+        origin: "dns-rpz-sinkhole-reload".to_owned(),
     };
     let engine = Arc::new(open_serving_policy(
         PathBuf::from(&policy_file),

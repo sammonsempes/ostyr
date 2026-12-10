@@ -81,7 +81,7 @@ pub fn reload_context(target: &Path, module: &str, tenant: &str, request_id: &st
         tenant: tenant.to_owned(),
         module: module.to_owned(),
         target: target.display().to_string(),
-        request_id: request_id.to_owned(),
+        origin: request_id.to_owned(),
     }
 }
 

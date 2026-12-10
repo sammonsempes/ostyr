@@ -1603,7 +1603,7 @@ fn a_switch_without_a_matching_prepared_log_changes_nothing_and_a_failing_new_lo
         tenant: "default".to_owned(),
         module: "example".to_owned(),
         target: "module.yaml".to_owned(),
-        request_id: "test".to_owned(),
+        origin: "test".to_owned(),
     };
     let current = Mutex::new(directory.join("audit.log"));
     switch_audit(&running.state, &context, &current, &Mutex::new(None), &settings);
@@ -1632,7 +1632,7 @@ fn a_writer_panic_then_a_reload_swap_leaves_a_log_that_appends() -> TestResult {
         tenant: "default".to_owned(),
         module: "example".to_owned(),
         target: "module.yaml".to_owned(),
-        request_id: "test".to_owned(),
+        origin: "test".to_owned(),
     };
     std::thread::scope(|scope| {
         let _panicked = scope
@@ -1762,7 +1762,7 @@ fn a_moved_accounts_store_revokes_the_sessions_and_audits_it_once() -> TestResul
         tenant: "default".to_owned(),
         module: "example".to_owned(),
         target: "module.yaml".to_owned(),
-        request_id: "test".to_owned(),
+        origin: "test".to_owned(),
     };
     running
         .state
@@ -2017,7 +2017,7 @@ fn test_context() -> ReloadContext {
         tenant: "default".to_owned(),
         module: "example".to_owned(),
         target: "module.yaml".to_owned(),
-        request_id: "test".to_owned(),
+        origin: "test".to_owned(),
     }
 }
 
@@ -3013,7 +3013,7 @@ fn undeclared_reload_parameters_are_redacted_and_declared_ones_kept() -> TestRes
         tenant: "t".to_owned(),
         module: "m".to_owned(),
         target: "x".to_owned(),
-        request_id: "r".to_owned(),
+        origin: "r".to_owned(),
     };
     let mut entry = reload_entry(&context, Outcome::Success, [("result", "applied".to_owned()), ("diff", "d".to_owned())]);
     entry.parameters.insert("token".to_owned(), "hunter2".to_owned());

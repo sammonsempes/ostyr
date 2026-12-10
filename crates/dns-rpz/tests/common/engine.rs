@@ -13,7 +13,7 @@ pub fn context() -> ReloadContext {
         tenant: "example".to_owned(),
         module: "dns-rpz".to_owned(),
         target: "policy.yaml".to_owned(),
-        request_id: "dns-rpz-reload".to_owned(),
+        origin: "dns-rpz-reload".to_owned(),
     }
 }
 

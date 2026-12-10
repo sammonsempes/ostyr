@@ -186,7 +186,7 @@ pub fn round_failed_entry(context: &ReloadContext, zone_file: &Path, stage: &str
         action: ROUND_FAILED_AUDIT_ACTION.to_owned(),
         target: zone_file.display().to_string(),
         outcome: Outcome::Failure,
-        request_id: context.request_id.clone(),
+        request_id: context.origin.clone(),
         justification: None,
         parameters: [("stage".to_owned(), stage.to_owned())].into_iter().collect(),
     }
@@ -283,7 +283,7 @@ pub fn service_context(target: &str, request_id: &str) -> ReloadContext {
         tenant: PLATFORM_TENANT.to_owned(),
         module: SERVICE_MODULE.to_owned(),
         target: target.to_owned(),
-        request_id: request_id.to_owned(),
+        origin: request_id.to_owned(),
     }
 }
 

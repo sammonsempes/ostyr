@@ -170,7 +170,7 @@ pub fn run<Output: Write>(args: &[&str], out: &mut Output, resolve: &ResolveFn) 
                 tenant: SAMPLE_HOST.to_string(),
                 module: AUDIT_MODULE.to_string(),
                 target: config_path.to_string(),
-                request_id: AUDIT_REQUEST_ID.to_string(),
+                origin: AUDIT_REQUEST_ID.to_string(),
             };
             let engine = open_export_engine(path, audit_into(log), context)?;
             otlp_command(out, &engine, &events, &RetryPolicy::default(), &mut sleep, now)

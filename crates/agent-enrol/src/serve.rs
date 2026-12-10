@@ -109,7 +109,7 @@ pub fn pg_context(file: &Path) -> ReloadContext {
         tenant: AUDIT_TENANT.to_owned(),
         module: ACTOR.to_owned(),
         target: file.display().to_string(),
-        request_id: PG_REQUEST.to_owned(),
+        origin: PG_REQUEST.to_owned(),
     }
 }
 

@@ -333,7 +333,7 @@ fn a_reload_naming_the_heartbeat_file_as_a_nats_file_is_refused_and_audited() ->
             tenant: core_audit::tenant::PLATFORM_TENANT.to_owned(),
             module: "event-gateway".to_owned(),
             target: path.display().to_string(),
-            request_id: "test".to_owned(),
+            origin: "test".to_owned(),
         },
         Some(heartbeat.clone()),
     )?;
@@ -439,7 +439,7 @@ fn rig(url_port: u16, extra: &str) -> Result<Rig, Box<dyn Error + Send + Sync>> 
             tenant: core_audit::tenant::PLATFORM_TENANT.to_owned(),
             module: "event-gateway".to_owned(),
             target: path.display().to_string(),
-            request_id: "test".to_owned(),
+            origin: "test".to_owned(),
         },
         None,
     )?);

@@ -40,7 +40,7 @@ pub fn open_breakers(settings: BreakerSettings) -> Result<Breakers, BreakerError
         tenant: AUDIT_TENANT.to_owned(),
         module: MODULE.to_owned(),
         target: settings.config_path.display().to_string(),
-        request_id: RELOAD_REQUEST_ID.to_owned(),
+        origin: RELOAD_REQUEST_ID.to_owned(),
     };
     let reload_audit = Arc::clone(&settings.audit);
     let engine = open_engine(

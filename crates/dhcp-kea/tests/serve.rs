@@ -459,10 +459,10 @@ async fn a_known_file_edit_and_a_settings_edit_are_applied_and_audited_under_all
     tokio::task::block_in_place(|| wait_for_line(&service, SERVING_MARKER))?;
     let audit = dir.path().join("audit.log");
     fs::write(dir.path().join("known.txt"), "aa:bb:cc:dd:ee:01\naa:bb:cc:dd:ee:02\n")?;
-    tokio::task::block_in_place(|| wait_for_audit(&audit, "known-devices"))?;
+    tokio::task::block_in_place(|| wait_for_audit(&audit, "known.txt"))?;
     fs::write(&settings_file, settings_text(dir.path(), LIVE_INTERVAL))?;
     signal_child(&service, "-HUP")?;
-    tokio::task::block_in_place(|| wait_for_audit(&audit, "\"request_id\":\"settings\""))?;
+    tokio::task::block_in_place(|| wait_for_audit(&audit, "interval_seconds"))?;
     let text = fs::read_to_string(&audit)?;
     assert!(text.lines().all(|line| line.contains("\"tenant\":\"all\"")), "{text}");
     assert!(!text.contains("\"tenant\":\"acme\""));

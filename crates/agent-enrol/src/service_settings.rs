@@ -125,7 +125,7 @@ pub fn open_service_engine(
         tenant: AUDIT_TENANT.to_owned(),
         module: ACTOR.to_owned(),
         target: path.display().to_string(),
-        request_id: RELOAD_REQUEST.to_owned(),
+        origin: RELOAD_REQUEST.to_owned(),
     };
     open_engine(service_loader(path, baseline), service_state, Vec::new(), audit, context)
 }

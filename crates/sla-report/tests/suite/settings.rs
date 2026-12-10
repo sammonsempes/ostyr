@@ -250,7 +250,7 @@ fn the_reload_context_names_the_module_and_the_audit_tenant() -> TestResult {
     assert_eq!(context.actor_id, MODULE);
     assert_eq!(context.tenant, core_audit::tenant::AUDIT_TENANT);
     assert_eq!(context.target, rooted("/etc/sla/service.yaml").display().to_string());
-    assert_eq!(context.request_id, "settings");
+    assert_eq!(context.origin, "settings");
     Ok(())
 }
 

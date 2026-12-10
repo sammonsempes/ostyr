@@ -81,7 +81,7 @@ fn context() -> ReloadContext {
         tenant: "example".to_owned(),
         module: "dns-rpz".to_owned(),
         target: "rpz.example.org".to_owned(),
-        request_id: "dns-rpz-zone-reload".to_owned(),
+        origin: "dns-rpz-zone-reload".to_owned(),
     }
 }
 

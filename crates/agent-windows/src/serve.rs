@@ -307,7 +307,7 @@ pub fn reload_context() -> ReloadContext {
         tenant: AUDIT_TENANT.to_owned(),
         module: ACTOR.to_owned(),
         target: AUDIT_TARGET.to_owned(),
-        request_id: AUDIT_REQUEST.to_owned(),
+        origin: AUDIT_REQUEST.to_owned(),
     }
 }
 
@@ -676,7 +676,7 @@ pub fn admin_env(started: &Arc<Started>, state_dir: &Path, spool: &Path, judge: 
             tenant: started.agent.tenant.clone(),
             module: COMMAND_MODULE.to_owned(),
             target: AUDIT_TARGET.to_owned(),
-            request_id: AUDIT_REQUEST.to_owned(),
+            origin: AUDIT_REQUEST.to_owned(),
         },
         isolation: IsolationEnv {
             agent: started.agent.clone(),

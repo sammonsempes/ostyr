@@ -197,7 +197,7 @@ fn the_start_step_stops_the_start_when_the_copy_cannot_run() -> TestResult {
         tenant: "example".to_owned(),
         module: "intel-feeds".to_owned(),
         target: "feeds.yaml".to_owned(),
-        request_id: "intel-feeds-reload".to_owned(),
+        origin: "intel-feeds-reload".to_owned(),
     };
     let log = genesis_log(io::sink());
     let engine = open_feeds(bare.dir.path().join("feeds.yaml"), Box::new(move |entry| append(&log, entry)), context)?;

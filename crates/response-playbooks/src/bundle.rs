@@ -222,7 +222,7 @@ pub fn open_playbooks(settings: PlaybookSettings) -> Result<ReloadEngine<Bundle>
         tenant: AUDIT_TENANT.to_owned(),
         module: MODULE.to_owned(),
         target: settings.catalogue_path.display().to_string(),
-        request_id: RELOAD_REQUEST_ID.to_owned(),
+        origin: RELOAD_REQUEST_ID.to_owned(),
     };
     let validation = Subscriber {
         section: VALIDATION_SECTION.to_owned(),

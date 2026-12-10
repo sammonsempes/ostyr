@@ -40,7 +40,7 @@ fn verify(keys_file: &str, role: &str, peer: &str, tenant: &str, agent_keys: Opt
         tenant: tenant.to_owned(),
         module: "remote-desktop".to_owned(),
         target: keys_file.to_owned(),
-        request_id: "keys-reload".to_owned(),
+        origin: "keys-reload".to_owned(),
     };
     let engine = Arc::new(open_keys_engine(
         PathBuf::from(keys_file),

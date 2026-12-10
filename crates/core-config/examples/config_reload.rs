@@ -31,7 +31,7 @@ fn start(module_file: &str, audit_file: &str) -> Result<(), Box<dyn Error>> {
         tenant: "example".to_owned(),
         module: "example".to_owned(),
         target: module_file.to_owned(),
-        request_id: "config-reload".to_owned(),
+        origin: "config-reload".to_owned(),
     };
     let engine = Arc::new(open_engine(
         module_loader(PathBuf::from(module_file)),

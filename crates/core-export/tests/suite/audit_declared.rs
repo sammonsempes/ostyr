@@ -22,7 +22,7 @@ fn audit_into_keeps_declared_keys_redacts_the_rest_and_marks_cuts() -> TestResul
         tenant: "acme".to_string(),
         module: "core-export".to_string(),
         target: "t".to_string(),
-        request_id: "r".to_string(),
+        origin: "r".to_string(),
     };
     let long = "x".repeat(MAX_DIFF_CHARS + EXTRA_CHARS);
     let mut entry = reload_entry(&context, Outcome::Success, [("result", "ok".to_string()), ("diff", long)]);

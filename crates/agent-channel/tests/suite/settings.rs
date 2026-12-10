@@ -42,7 +42,7 @@ fn context() -> ReloadContext {
         tenant: "acme".to_owned(),
         module: "agent-channel".to_owned(),
         target: SETTINGS_FILE.to_owned(),
-        request_id: "settings-reload".to_owned(),
+        origin: "settings-reload".to_owned(),
     }
 }
 

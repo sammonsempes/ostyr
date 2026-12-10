@@ -339,7 +339,7 @@ pub fn site(options: Options) -> Result<Site, TestError> {
         tenant: options.tenant.to_owned(),
         module: "phishing".to_owned(),
         target: settings_file.display().to_string(),
-        request_id: "test".to_owned(),
+        origin: "test".to_owned(),
     };
     let engine = Arc::new(open_phishing(&settings_file, context, Box::new(move |entry| append(&log, entry)))?);
     let program = options.program.unwrap_or_else(|| PathBuf::from(CHILD_BINARY));

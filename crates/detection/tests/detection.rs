@@ -304,7 +304,7 @@ fn context(path: &Path) -> ReloadContext {
         tenant: core_audit::tenant::AUDIT_TENANT.to_owned(),
         module: "detection".to_owned(),
         target: path.display().to_string(),
-        request_id: "test-reload".to_owned(),
+        origin: "test-reload".to_owned(),
     }
 }
 
@@ -2371,7 +2371,10 @@ const MODE_OWNER_ONLY: u32 = 0o700;
 const SWAP_HANG_GUARD: Duration = Duration::from_secs(180);
 
 
-const ENGINE_REQUEST_IDS: [&str; 3] = ["detection-ingest-reload", "detection-postgres-reload", "detection-rules-reload"];
+const ENGINE_COUNT: usize = 3;
+
+
+const UUID_TEXT_LENGTH: usize = 36;
 
 
 #[test]
@@ -2406,7 +2409,10 @@ fn a_start_only_swap_is_denied_and_audited_under_all_by_each_of_the_three_engine
     let text_of = |record: &Value, name: &str| record.get(name).and_then(Value::as_str).unwrap_or("").to_owned();
     let mut found: Vec<String> = records.iter().map(|record| text_of(record, "request_id")).collect();
     found.sort();
-    assert_eq!(found, ENGINE_REQUEST_IDS.to_vec(), "{records:?}");
+    assert_eq!(found.len(), ENGINE_COUNT, "{records:?}");
+    assert!(found.iter().all(|id| id.len() == UUID_TEXT_LENGTH), "{records:?}");
+    found.dedup();
+    assert_eq!(found.len(), ENGINE_COUNT, "{records:?}");
     assert!(records.iter().all(|record| text_of(record, "tenant") == "all"), "{records:?}");
     assert!(records.iter().all(|record| text_of(record, "outcome") == "denied"), "{records:?}");
     Ok(())

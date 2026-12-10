@@ -50,7 +50,7 @@ pub fn open_revocation(dir: &Path, serials: &[&str]) -> Result<Revocation, Box<d
         tenant: "acme".to_owned(),
         module: "agent-channel".to_owned(),
         target: REVOCATION_FILE.to_owned(),
-        request_id: "revocation-reload".to_owned(),
+        origin: "revocation-reload".to_owned(),
     };
     let (engine, watcher) = open_revocation_engine(file.clone(), Box::new(audit), context)?;
     Ok(Revocation {

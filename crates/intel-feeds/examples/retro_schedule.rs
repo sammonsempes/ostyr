@@ -69,7 +69,7 @@ fn start(feeds_file: &str, audit_file: &str, state_file: &str, max_passes: u64) 
         tenant: "example".to_owned(),
         module: "intel-feeds".to_owned(),
         target: feeds_file.to_owned(),
-        request_id: "intel-feeds-reload".to_owned(),
+        origin: "intel-feeds-reload".to_owned(),
     };
     let engine = Arc::new(open_feeds(
         PathBuf::from(feeds_file),

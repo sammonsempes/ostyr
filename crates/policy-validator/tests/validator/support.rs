@@ -185,7 +185,7 @@ pub fn context() -> ReloadContext {
         tenant: "example".to_owned(),
         module: "policy-validator".to_owned(),
         target: "policy.yaml".to_owned(),
-        request_id: "test-reload".to_owned(),
+        origin: "test-reload".to_owned(),
     }
 }
 
