@@ -140,10 +140,9 @@ pub fn read_request(stream: &mut TcpStream) -> io::Result<String> {
 
 
 pub fn respond(stream: &mut TcpStream, body: &[u8]) -> io::Result<()> {
-    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    Ok(())
+    let mut reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+    reply.extend_from_slice(body);
+    stream.write_all(&reply)
 }
 
 
