@@ -80,6 +80,8 @@ pub enum ConnectorError {
     RequestTooLarge { max: usize },
     #[error("`{action}` is not an action of the manifest")]
     UnknownAction { action: String },
+    #[error("the entry could not be written: {reason}")]
+    EntryWrite { reason: &'static str },
     #[error("the run could not start: {0}")]
     Launch(#[source] io::Error),
     #[error("a pipe or a cgroup file of the run failed: {0}")]

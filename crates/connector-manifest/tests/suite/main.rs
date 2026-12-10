@@ -21,3 +21,5 @@ mod skeleton;
 mod support;
 #[cfg(target_os = "linux")]
 mod verify;
+#[cfg(target_os = "linux")]
+mod writer;

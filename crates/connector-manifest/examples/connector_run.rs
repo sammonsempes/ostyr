@@ -5,6 +5,7 @@ mod linux {
     use connector_manifest::kill::system_kill_host;
     use connector_manifest::run::{run_connector, spawn_piped, LaunchPlan, Programs, RunHost, RunSpec, PRLIMIT_PATH, PYTHON_PATH, SHELL_PATH};
     use connector_manifest::verify::verify_package;
+    use connector_manifest::writer::system_writer;
     use script_library::cgroup::SYSTEM_CGROUP;
     use script_library::fsdir::random_name;
     use script_library::model::{Limits, RunAs};
@@ -62,6 +63,7 @@ mod linux {
                 prlimit: PathBuf::from(PRLIMIT_PATH),
                 python: PathBuf::from(PYTHON_PATH),
             },
+            writer: system_writer(),
             runner_uid: rustix::process::geteuid().as_raw(),
         };
         let spec = RunSpec {

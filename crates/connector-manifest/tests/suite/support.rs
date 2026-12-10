@@ -7,6 +7,7 @@ use connector_manifest::model::{Verified, MANIFEST_NAME};
 use connector_manifest::package::read_package;
 use connector_manifest::run::{check_program, spawn_piped, LaunchPlan, Programs, RunHost, RunSpec, PRLIMIT_PATH, PYTHON_PATH, SHELL_PATH};
 use connector_manifest::verify::{sign_package, verify_package, write_signature};
+use connector_manifest::writer::system_writer;
 use script_library::cgroup::SYSTEM_CGROUP;
 use script_library::model::{Limits, RunAs};
 use serde_json::value::RawValue;
@@ -197,6 +198,7 @@ pub fn host() -> RunHost {
         cgroup: SYSTEM_CGROUP,
         namer: generated_name,
         programs: system_programs(),
+        writer: system_writer(),
         runner_uid: runner_uid(),
     }
 }
