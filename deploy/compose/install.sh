@@ -3,6 +3,7 @@
 # One first run: init.sh, build.sh, docker compose up -d, wait until every service is running (healthy where it has a check) or completed, create the first
 # administrator in Zitadel through the instance machine key (a one-shot container, no password and no TOTP) and print one single-use passkey enrolment link
 # (issued by ostyr-passkey-enrol) with the web URL and the CA file to trust. The link reaches the terminal only, never a file.
+# Every run first loads the nftables table inet ostyr_waf_conncap (a per-source connection cap in front of the WAF, config/waf-conncap.nft; a rerun replaces it).
 # A rerun on an installed stack runs the decoy passkey step (present or registered) and changes nothing else; --new-admin-link issues a fresh link. The public host must be a DNS name (a passkey needs a domain).
 set -euo pipefail
 PATH=/usr/bin:/bin
@@ -26,6 +27,10 @@ readonly DONE_FILE="$SECRETS_DIR/install-done"
 readonly BASH_BIN=/bin/bash
 readonly DOCKER=/usr/bin/docker
 readonly CURL=/usr/bin/curl
+readonly NFT=/usr/sbin/nft
+readonly CONNCAP_FILE="$COMPOSE_DIR/config/waf-conncap.nft"
+readonly CONNCAP_TABLE=ostyr_waf_conncap
+readonly CONNCAP_CAP_TEXT="ct count over 256 }"
 readonly ENV_BIN=/usr/bin/env
 readonly TIMEOUT_BIN=/usr/bin/timeout
 readonly DECOY_TIMEOUT_SECONDS=120
@@ -221,10 +226,32 @@ readonly ROOT_HOME
 [ -n "$ROOT_HOME" ] && [ -d "$ROOT_HOME" ] || fail "root has no home directory"
 clean "$DOCKER" compose version >/dev/null 2>&1 || fail "the docker compose plugin is missing (apt install docker-compose-v2)"
 
+load_conncap() {
+    local listing
+    [ -f "$CONNCAP_FILE" ] && [ ! -L "$CONNCAP_FILE" ] || {
+        echo "install: $CONNCAP_FILE is not a regular file" >&2
+        return 1
+    }
+    "$NFT" -c -f "$CONNCAP_FILE" && "$NFT" -f "$CONNCAP_FILE" || return 1
+    listing="$("$NFT" list table inet "$CONNCAP_TABLE")" || return 1
+    [[ $listing == *"$CONNCAP_CAP_TEXT"* && $listing == *"hook forward"* ]] || {
+        echo "install: the table $CONNCAP_TABLE read back without its cap or its forward hook" >&2
+        return 1
+    }
+    echo "install: conncap loaded (table inet $CONNCAP_TABLE, 256 connections per source to the WAF ports; not kept across a reboot, see the README)"
+}
+
+run_conncap() {
+    load_conncap || fail "conncap failed: the per-source connection cap in front of the WAF is not loaded (nothing else was changed)"
+}
+
 run_admin_link() {
     echo "install: step admin-link"
     issue_admin_link || fail "step admin-link failed: run install.sh $PUBLIC_HOST $NEW_LINK_FLAG"
 }
+
+[ -x "$NFT" ] || fail "nft is missing (apt install nftables)"
+run_conncap
 
 if [ "$installed" -eq 1 ]; then
     passkey_service_is_running || fail "the service $PASSKEY_SERVICE is not running: start it (docker compose --profile $PASSKEY_PROFILE up -d), nothing was printed"

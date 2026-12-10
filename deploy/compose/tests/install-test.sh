@@ -124,6 +124,27 @@ here="$(dirname "$0")"
 } >"$here/curl.log"
 printf 'call:%s\n' "$*" >>"$here/curl-calls.log"
 STUB
+    cat >"$work/nft-stub" <<'STUB'
+#!/bin/bash
+here="$(dirname "$0")"
+echo "nft $*" >>"$here/nft-calls.log"
+fail="$(cat "$here/fail" 2>/dev/null || true)"
+case "$1" in
+    -c) [ "$fail" != nftcheck ] || exit 1 ;;
+    -f)
+        [ "$fail" != nftload ] || exit 1
+        cp "$2" "$here/nft-loaded.nft"
+        ;;
+    list)
+        case "$fail" in
+            nftreadback) sed 's/ct count over 256/ct count over 2560/' "$here/nft-loaded.nft" ;;
+            nftreadhook) sed 's/hook forward/hook input/' "$here/nft-loaded.nft" ;;
+            *) cat "$here/nft-loaded.nft" ;;
+        esac
+        ;;
+esac
+STUB
+    cp "$COMPOSE_DIR/config/waf-conncap.nft" "$work/compose/config/waf-conncap.nft"
     cat >"$work/compose/init.sh" <<'STUB'
 #!/bin/bash
 here="$(dirname "$0")/.."
@@ -146,8 +167,8 @@ here="$(dirname "$0")/.."
 echo "build.sh COMPOSE_FILE=${COMPOSE_FILE:-unset}" >>"$here/calls.log"
 [ "$(cat "$here/fail" 2>/dev/null || true)" != build ] || exit 1
 STUB
-    chmod 0755 "$work/docker-stub" "$work/curl-stub" "$work/compose/init.sh" "$work/compose/build.sh"
-    sed -e "s|^readonly DOCKER=/usr/bin/docker\$|readonly DOCKER=$work/docker-stub|" -e "s|^readonly CURL=/usr/bin/curl\$|readonly CURL=$work/curl-stub|" \
+    chmod 0755 "$work/docker-stub" "$work/curl-stub" "$work/nft-stub" "$work/compose/init.sh" "$work/compose/build.sh"
+    sed -e "s|^readonly DOCKER=/usr/bin/docker\$|readonly DOCKER=$work/docker-stub|" -e "s|^readonly CURL=/usr/bin/curl\$|readonly CURL=$work/curl-stub|" -e "s|^readonly NFT=/usr/sbin/nft\$|readonly NFT=$work/nft-stub|" \
         -e 's|^readonly READY_ATTEMPTS=150$|readonly READY_ATTEMPTS=3|' -e 's|^readonly READY_PAUSE_SECONDS=2$|readonly READY_PAUSE_SECONDS=0|' \
         -e 's|^readonly STABLE_PAUSE_SECONDS=5$|readonly STABLE_PAUSE_SECONDS=0|' -e 's|^readonly DECOY_TIMEOUT_SECONDS=120$|readonly DECOY_TIMEOUT_SECONDS=2|' "$SCRIPT_UNDER_TEST" >"$work/compose/install.sh"
     chmod 0755 "$work/compose/install.sh"
@@ -598,6 +619,49 @@ decoy_failure_stops_before_any_link() {
     [[ "$ok" -eq 0 ]]
 }
 
+conncap_is_loaded_first() {
+    local ok=0 log expected
+    log="$(run_install "$GOOD_HOST")" || ok=1
+    expected="nft -c -f $work/compose/config/waf-conncap.nft
+nft -f $work/compose/config/waf-conncap.nft
+nft list table inet ostyr_waf_conncap"
+    [[ "$(cat "$work/nft-calls.log")" == "$expected" ]] || ok=1
+    [[ "$(grep -n '^install: conncap loaded' <<<"$log" | head -n 1 | cut -d: -f1)" -lt "$(grep -n '^install: step init' <<<"$log" | head -n 1 | cut -d: -f1)" ]] || ok=1
+    rm -f "$work/nft-calls.log"
+    log="$(run_install "$GOOD_HOST")" || ok=1
+    [[ "$(cat "$work/nft-calls.log")" == "$expected" ]] || ok=1
+    grep -qxF "install: already installed for $GOOD_HOST, decoy passkey present or registered" <<<"$log" || ok=1
+    [[ "$ok" -eq 0 ]]
+}
+
+no_step_ran() {
+    [[ ! -e "$secrets" ]] && ! grep -qE '^(init.sh|build.sh|docker compose.* up)' "$work/calls.log"
+}
+
+conncap_failure_changes_nothing() {
+    local ok=0 mode log
+    for mode in nftcheck nftload nftreadback nftreadhook; do
+        rm -rf "$work/compose/secrets" "$work/calls.log" "$work/nft-calls.log" "$work/nft-loaded.nft"
+        printf '%s' "$mode" >"$work/fail"
+        log="$(run_install "$GOOD_HOST")" && ok=1
+        grep -qF 'install: conncap failed' <<<"$log" || ok=1
+        no_step_ran || ok=1
+        ! grep -qF 'admin_enrolment_link:' <<<"$log" || ok=1
+    done
+    rm -f "$work/fail"
+    rm -f "$work/compose/config/waf-conncap.nft"
+    log="$(run_install "$GOOD_HOST")" && ok=1
+    grep -qF 'install: conncap failed' <<<"$log" || ok=1
+    no_step_ran || ok=1
+    ln -s "$COMPOSE_DIR/config/waf-conncap.nft" "$work/compose/config/waf-conncap.nft"
+    log="$(run_install "$GOOD_HOST")" && ok=1
+    grep -qF 'install: conncap failed' <<<"$log" || ok=1
+    no_step_ran || ok=1
+    rm -f "$work/compose/config/waf-conncap.nft"
+    cp "$COMPOSE_DIR/config/waf-conncap.nft" "$work/compose/config/waf-conncap.nft"
+    [[ "$ok" -eq 0 ]]
+}
+
 decoy_step_ends_under_a_terminal() {
     local ok=0 log mode
     for mode in decoystdin decoyterm; do
@@ -691,6 +755,12 @@ run_checks() {
     expect "an unhealthy crowdsec or waflogkeep and a failed crowdsecinit fail the wait-healthy step" crowdsec_is_waited_for
     rm -rf "$work"
     setup
+    expect "the per-source cap table is checked, loaded and read back before any step, on a rerun too" conncap_is_loaded_first
+    rm -rf "$work"
+    setup
+    expect "a failed check, load or read back of the cap table, a missing or linked file changes nothing else" conncap_failure_changes_nothing
+    rm -rf "$work"
+    setup
     expect "a missing or linked relying party file fails step init by name" refuses_a_missing_relying_party_file
     rm -rf "$work"
     setup
@@ -763,6 +833,22 @@ run_mutants() {
         'revoke_not_run@@a failed or malformed link revokes@@"$ENROL_BIN" revoke "$ENROL_MODULE_FILE"@@"$ENROL_BIN" status "$ENROL_MODULE_FILE"'
         'revoke_failure_hidden@@a failed or malformed link revokes@@|| echo "install: the revoke failed too: a code may be live, see the README (administrator recovery)" >&2@@|| true'
         'link_failure_unnamed@@a failed or malformed link revokes@@issue_admin_link || fail "step admin-link failed: run install.sh $PUBLIC_HOST $NEW_LINK_FLAG"@@issue_admin_link || fail "step admin-link failed"'
+        'conncap_skipped@@the per-source cap table is checked@@run_conncap
+
+if [ "$installed" -eq 1 ]; then@@true
+
+if [ "$installed" -eq 1 ]; then'
+        'conncap_not_loaded@@the per-source cap table is checked@@"$NFT" -c -f "$CONNCAP_FILE" && "$NFT" -f "$CONNCAP_FILE" || return 1@@"$NFT" -c -f "$CONNCAP_FILE" || return 1'
+        'conncap_unchecked@@a failed check, load or read back of the cap table@@"$NFT" -c -f "$CONNCAP_FILE" && "$NFT" -f "$CONNCAP_FILE" || return 1@@"$NFT" -f "$CONNCAP_FILE" || return 1'
+        'conncap_failure_ignored@@a failed check, load or read back of the cap table@@load_conncap || fail "conncap failed@@load_conncap || echo "conncap failed'
+        'conncap_readback_cap_unchecked@@a failed check, load or read back of the cap table@@[[ $listing == *"$CONNCAP_CAP_TEXT"* && $listing == *"hook forward"* ]]@@[[ $listing == *"hook forward"* ]]'
+        'conncap_readback_hook_unchecked@@a failed check, load or read back of the cap table@@[[ $listing == *"$CONNCAP_CAP_TEXT"* && $listing == *"hook forward"* ]]@@[[ $listing == *"$CONNCAP_CAP_TEXT"* ]]'
+        'conncap_link_followed@@a failed check, load or read back of the cap table@@[ -f "$CONNCAP_FILE" ] && [ ! -L "$CONNCAP_FILE" ]@@[ -f "$CONNCAP_FILE" ]'
+        'conncap_only_on_first_run@@the per-source cap table is checked@@run_conncap
+
+if [ "$installed" -eq 1 ]; then@@if [ "$installed" -eq 0 ]; then run_conncap; fi
+
+if [ "$installed" -eq 1 ]; then'
         'decoy_step_skipped@@the happy path@@step wait-healthy wait_ready
 step decoy run_decoy@@step wait-healthy wait_ready
 step decoy true'

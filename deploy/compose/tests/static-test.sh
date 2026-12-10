@@ -19,6 +19,7 @@ readonly BUILD_FILE="${STATIC_TEST_BUILD_FILE:-$COMPOSE_DIR/build.sh}"
 readonly RBAC_SOURCE="${STATIC_TEST_RBAC_SOURCE:-$COMPOSE_DIR/../../crates/core-auth/src/rbac.rs}"
 readonly MAPPING_SOURCE="${STATIC_TEST_MAPPING_SOURCE:-$COMPOSE_DIR/../../crates/sigma-sql/mappings/ecs.yaml}"
 readonly CONFIG_DIR="${STATIC_TEST_CONFIG_DIR:-$COMPOSE_DIR/config}"
+readonly INSTALL_FILE="${STATIC_TEST_INSTALL_FILE:-$COMPOSE_DIR/install.sh}"
 readonly PROJECT_DIR="${STATIC_TEST_PROJECT_DIR:-$COMPOSE_DIR}"
 readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password stop_grace_period start_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply waflogkeep wafadmin wafstate waflog group_add logging options driver driver_opts device o max-size max-file nocopy waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
 readonly FLOW_KEYS="cap_drop cap_add security_opt secrets command test profiles group_add"
@@ -396,6 +397,25 @@ crowdsec_copies_have_a_mode() {
         && for name in /etc/crowdsec/config.yaml /etc/crowdsec/profiles.yaml /etc/crowdsec/console.yaml /etc/crowdsec/acquis.d/appsec.yaml /etc/crowdsec/acquis.d/caddy.yaml /etc/crowdsec/parsers/s00-raw/non-syslog.yaml; do
             [[ " $chmod_line " == *" $name "* ]] || return 1
         done
+}
+
+waf_conncap_is_pinned() {
+    local file="$CONFIG_DIR/waf-conncap.nft" published edge before_installed_branch
+    published="$(sed -n '/^  waf:$/,/^  wafapply:$/p' "$COMPOSE_FILE" | grep -oE '^      - "0\.0\.0\.0:[0-9]+:[0-9]+"$' | grep -oE '0\.0\.0\.0:[0-9]+' | cut -d: -f2 | sort -n | paste -sd, -)"
+    edge="$(sed -n '/^  waf_edge:$/,/^  waf_api:$/ s/^ *- subnet: //p' "$COMPOSE_FILE")"
+    [[ "$published" == "8443,9443,9445" && "$edge" == "172.29.70.0/24" ]] \
+        && [[ "$(grep -c '^table inet ostyr_waf_conncap {$' "$file")" -eq 1 && "$(grep -c '^delete table inet ostyr_waf_conncap$' "$file")" -eq 1 ]] \
+        && [[ "$(grep -c 'hook ' "$file")" -eq 1 ]] && grep -qxF '        type filter hook forward priority -10; policy accept;' "$file" \
+        && grep -qxF 'define WAF_EDGE_SUBNET = 172.29.70.0/24' "$file" \
+        && [[ "$(grep -c 'ct count over' "$file")" -eq 2 && "$(grep -c 'ct count over 256 }' "$file")" -eq 2 ]] \
+        && [[ "$(grep -c 'tcp dport { 8443, 9443, 9445 } ct state new add @source_v' "$file")" -eq 2 ]] \
+        && grep -qxF '        ip daddr $WAF_EDGE_SUBNET tcp dport { 8443, 9443, 9445 } ct state new add @source_v4 { ip saddr ct count over 256 } jump refuse' "$file" \
+        && grep -qF 'add @source_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: ct count over 256 } jump refuse' "$file" \
+        && grep -qxF '        limit rate 1/second burst 1 packets log prefix "ostyr-waf-conncap " level warn' "$file" \
+        && grep -qxF '        reject with tcp reset' "$file" \
+        && before_installed_branch="$(sed -n '1,/^if \[ "\$installed" -eq 1 \]; then$/p' "$INSTALL_FILE")" \
+        && [[ "$before_installed_branch" == *$'\nrun_conncap\n'* ]] && grep -qxF '    "$NFT" -c -f "$CONNCAP_FILE" && "$NFT" -f "$CONNCAP_FILE" || return 1' "$INSTALL_FILE" \
+        && grep -qxF 'readonly CONNCAP_CAP_TEXT="ct count over 256 }"' "$INSTALL_FILE"
 }
 
 crowdsec_offline() {
@@ -2445,6 +2465,7 @@ expect "the real init.sh writes secrets/waf with the golden routes and settings,
 expect "the uid pin admits the waf group at 61183 and nothing else in 60706 to 61183" uid_pin_handles_the_waf_range
 expect "every file the CrowdSec image copies into /etc/crowdsec gets an explicit chmod 0644 after the last COPY (the legacy builder has no --chmod), so a build under umask 077 keeps the configs readable" crowdsec_copies_have_a_mode
 expect "the CrowdSec image is pinned: Ubuntu digest, package and hub index digests, no package source, no console, hub baseline and data manifest checked at build" crowdsec_image_is_pinned
+expect "the per-source connection cap is one forward-hook table at priority -10 for exactly the published WAF ports and the waf_edge subnet, 256 per IPv4 source and per IPv6 /64, a rate-limited log and an RST, loaded by install.sh before any other step" waf_conncap_is_pinned
 expect "the CrowdSec configuration is offline: no online client, no console, no hub update at start, Prometheus off, stdout, LAPI and AppSec on 172.29.75.11, no decisions" crowdsec_offline
 expect "the uid pin admits 61150 to 61181 for the listed names at their own uid only, each uid once, and refuses 61149, 61182 and every other uid" uid_pin_handles_the_new_block
 expect "the crowdsec service is hardened: uid 61182, read-only, no capability, one subpath volume, the healthcheck pinned, no port, no secret, no environment" crowdsec_is_hardened
