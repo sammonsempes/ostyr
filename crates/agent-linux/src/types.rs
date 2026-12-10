@@ -292,3 +292,38 @@ pub type PackageRunFn = fn(CommandSpec, Duration, usize) -> PackageFuture;
 
 /// The fold of the listing: the list so far and the record waiting for its continuation lines.
 pub type FoldState = (PackageList, Option<Result<Package, PackageSkip>>);
+
+
+/// The `fstatat` of one name below a directory handle, never following a link or an automount (production: `scan_walk::stat_below`).
+#[cfg(target_os = "linux")]
+pub type StatBelowFn = fn(std::os::fd::BorrowedFd<'_>, &std::ffi::CStr) -> Result<rustix::fs::Stat, rustix::io::Errno>;
+
+
+/// Opens a directory below a handle as a directory stream, never following a link (production: `scan_walk::open_directory`).
+#[cfg(target_os = "linux")]
+pub type OpenDirectoryFn = fn(std::os::fd::BorrowedFd<'_>, &std::ffi::CStr) -> Result<rustix::fs::Dir, rustix::io::Errno>;
+
+
+/// Opens a regular file below a handle, with `O_NOATIME` when the flag is true (production: `scan_walk::open_regular`).
+#[cfg(target_os = "linux")]
+pub type OpenRegularFn = fn(std::os::fd::BorrowedFd<'_>, &std::ffi::CStr, bool) -> Result<std::os::fd::OwnedFd, rustix::io::Errno>;
+
+
+/// The `fstat` of an open handle (production: `scan_walk::stat_handle`).
+#[cfg(target_os = "linux")]
+pub type StatHandleFn = fn(std::os::fd::BorrowedFd<'_>) -> Result<rustix::fs::Stat, rustix::io::Errno>;
+
+
+/// The `fstatfs` magic of an open handle (production: `scan_walk::filesystem_magic`).
+#[cfg(target_os = "linux")]
+pub type MagicFn = fn(std::os::fd::BorrowedFd<'_>) -> Result<u64, rustix::io::Errno>;
+
+
+/// The next name of a directory stream (production: `scan_walk::next_name`).
+#[cfg(target_os = "linux")]
+pub type NextNameFn = fn(&mut rustix::fs::Dir) -> Option<Result<std::ffi::CString, rustix::io::Errno>>;
+
+
+/// Receives each file the walk offers.
+#[cfg(target_os = "linux")]
+pub type VisitFn<'visit> = dyn FnMut(crate::scan_walk::ScanFile) + 'visit;

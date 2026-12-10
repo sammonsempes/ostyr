@@ -28,6 +28,8 @@ mod reboot;
 #[cfg(target_os = "linux")]
 mod restore;
 mod run;
+#[cfg(target_os = "linux")]
+mod scan_walk;
 mod sensor;
 mod settings;
 mod shell;

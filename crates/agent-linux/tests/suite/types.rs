@@ -27,3 +27,6 @@ pub type LoggedAudit = (
 
 
 pub type AuditSeen = std::sync::Arc<parking_lot::Mutex<Vec<(String, usize)>>>;
+
+
+pub type WalkSeen = Vec<(Vec<u8>, u64, bool)>;
