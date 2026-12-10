@@ -1,11 +1,11 @@
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2 AS ca-bundle
 FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 COPY --from=ca-bundle /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
-COPY crowdsec.deb data-files.sha256 hub-baseline.raw /tmp/
+COPY crowdsec.deb data-files.sha256 hub-baseline.raw hub-tree.tar /tmp/
 RUN echo "d534ad21e6eed3d82a8fd748fa19f34970e95bfccd99735c0ebebcbad1e6366e  /tmp/crowdsec.deb" | sha256sum --check - && mkdir /tmp/deb && dpkg-deb -x /tmp/crowdsec.deb /tmp/deb && cp -a /tmp/deb/usr/bin/. /usr/bin/ && mkdir -p /usr/lib/crowdsec /etc/crowdsec && cp -a /tmp/deb/usr/lib/crowdsec/. /usr/lib/crowdsec/ && cp -a /tmp/deb/etc/crowdsec/. /etc/crowdsec/ && rm -rf /tmp/deb /tmp/crowdsec.deb
 COPY --chown=0:0 config/config.yaml config/profiles.yaml config/console.yaml /etc/crowdsec/
 RUN rm -f /etc/crowdsec/online_api_credentials.yaml /etc/crowdsec/acquis.yaml && mkdir -p /var/lib/crowdsec/data
-RUN cscli hub update && echo "f56e45c64a3fcaabf8e8487cfe1360f1d70f67a77c8e8ebf7d9cb5e9ac5f4472  /etc/crowdsec/hub/.index.json" | sha256sum --check -
+RUN echo "5c1160c656454c03a1c61152de5e8313af76bacb009c37d8e72203c1da6b660a  /tmp/hub-tree.tar" | sha256sum --check - && tar -x -C / -f /tmp/hub-tree.tar && rm /tmp/hub-tree.tar && echo "abc4bde160ca96f202587b80c4d85ca915804660aa0717013379bbcfca68e5ce  /etc/crowdsec/hub/.index.json" | sha256sum --check -
 RUN cscli collections install crowdsecurity/appsec-generic-rules crowdsecurity/appsec-crs-inband crowdsecurity/appsec-virtual-patching crowdsecurity/base-http-scenarios crowdsecurity/http-cve crowdsecurity/http-dos crowdsecurity/http-extended-context crowdsecurity/caddy
 RUN cscli hub list -o raw | diff -u /tmp/hub-baseline.raw - && rm /tmp/hub-baseline.raw
 RUN { find /var/lib/crowdsec/data -type f -print0; find /etc/crowdsec/hub -type f ! -name .index.json ! -name '*.yaml' ! -name '*.yml' -print0; } | sort -z | xargs -0 sha256sum | diff -u /tmp/data-files.sha256 - && rm /tmp/data-files.sha256 && chmod -R u=rwX,go=rX /etc/crowdsec/hub /var/lib/crowdsec/data

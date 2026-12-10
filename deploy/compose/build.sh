@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: deploy/compose/build.sh [crowdsec]
-# `crowdsec` builds only the image ostyr-crowdsec:local (the CrowdSec package is downloaded and checked against lab/images/pins.tsv; the build fetches the hub).
+# `crowdsec` builds only the image ostyr-crowdsec:local (the CrowdSec package is downloaded and checked against lab/images/pins.tsv; the hub index, items and data files come from the committed config/crowdsec/hub-tree.tar, checked by digest).
 # Builds ostyr-platform, ostyr-web-ui, ostyr-playbooks, ostyr-event-gateway, ostyr-relay, ostyr-siem-ingest, ostyr-metrics-ingest, ostyr-metric-alerts, ostyr-detect, ostyr-certs, ostyr-grc, ostyr-attack-paths, ostyr-hunt, ostyr-oncall and ostyr-passkey-enrol and the container build context under target/deploy-compose/image; then, when Docker is here, the image
 # ostyr-platform:local. Without Docker the context is left for a host that has it (the lab copies it).
 set -euo pipefail
@@ -13,6 +13,7 @@ readonly COMPOSE_DIR REPO_DIR OUT_DIR DOWNLOAD_DIR
 readonly PINS_FILE="$REPO_DIR/lab/images/pins.tsv"
 readonly GO_PIN_ROW=waf-go
 readonly CROWDSEC_DEB_PIN_ROW=waf-crowdsec-deb
+readonly CROWDSEC_HUB_TREE_SHA256=5c1160c656454c03a1c61152de5e8313af76bacb009c37d8e72203c1da6b660a
 export PATH="$HOME/.cargo/bin:$PATH"
 cd "$REPO_DIR"
 
@@ -61,12 +62,21 @@ fetch_crowdsec_deb() {
     fi
 }
 
+check_crowdsec_hub_tree() {
+    if [[ "$(digest_of "$COMPOSE_DIR/config/crowdsec/hub-tree.tar")" != "$CROWDSEC_HUB_TREE_SHA256" ]]; then
+        printf 'error: config/crowdsec/hub-tree.tar is not the pinned CrowdSec hub tree (SHA-256 mismatch)\n' >&2
+        exit 1
+    fi
+}
+
 build_crowdsec_context() {
+    check_crowdsec_hub_tree
     rm -rf "$OUT_DIR/crowdsec"
     mkdir -p "$OUT_DIR/crowdsec/config"
     fetch_crowdsec_deb
     cp "$COMPOSE_DIR/config/crowdsec/data-files.sha256" "$OUT_DIR/crowdsec/data-files.sha256"
     cp "$COMPOSE_DIR/config/crowdsec/hub-baseline.raw" "$OUT_DIR/crowdsec/hub-baseline.raw"
+    cp "$COMPOSE_DIR/config/crowdsec/hub-tree.tar" "$OUT_DIR/crowdsec/hub-tree.tar"
     cp "$COMPOSE_DIR"/config/crowdsec/*.yaml "$OUT_DIR/crowdsec/config/"
     cp "$COMPOSE_DIR/image/crowdsec.Dockerfile" "$OUT_DIR/crowdsec/Dockerfile"
 }

@@ -351,9 +351,12 @@ readonly CROWDSEC_CONFIG_DIR="$CONFIG_DIR/crowdsec"
 readonly CROWDSEC_BASELINE_FILE="${STATIC_TEST_CROWDSEC_BASELINE_FILE:-$CROWDSEC_CONFIG_DIR/hub-baseline.raw}"
 readonly LAB_DATA_MANIFEST="$COMPOSE_DIR/../../lab/images/waf-crowdsec/data-files.sha256"
 readonly WHITELIST_DATA_FILES='cloudflare_ip6s\.txt|cloudflare_ips\.txt|google_special_crawlers_ipv4\.txt|google_special_crawlers_ipv6\.txt|ip_seo_bots\.txt|rdns_seo_bots\.regex|rdns_seo_bots\.txt'
+readonly STRIPPED_DATA_FILE=sensitive_data.txt
 readonly CROWDSEC_DEB_DIGEST=d534ad21e6eed3d82a8fd748fa19f34970e95bfccd99735c0ebebcbad1e6366e
-readonly CROWDSEC_HUB_INDEX_DIGEST=f56e45c64a3fcaabf8e8487cfe1360f1d70f67a77c8e8ebf7d9cb5e9ac5f4472
-readonly CROWDSEC_DOCKERFILE_DIGEST=82b80d44cfeded5c95d9fb7814dee6b69cbfb48ed86a4f3b66e0ffc6798bb914
+readonly CROWDSEC_HUB_INDEX_DIGEST=abc4bde160ca96f202587b80c4d85ca915804660aa0717013379bbcfca68e5ce
+readonly CROWDSEC_HUB_TREE_DIGEST=5c1160c656454c03a1c61152de5e8313af76bacb009c37d8e72203c1da6b660a
+readonly CROWDSEC_HUB_TREE_FILE="${STATIC_TEST_CROWDSEC_HUB_TREE:-$CROWDSEC_CONFIG_DIR/hub-tree.tar}"
+readonly CROWDSEC_DOCKERFILE_DIGEST=d80d42b54c2723e0cb1a044a97c7a538ddf12ae419193b49af8dc2bd1ebb68b5
 readonly CROWDSEC_CONFIG_DIGEST=090e082956cda7334c2e3885b6052672a1c126fdb2de509a33a8019ab2bc00b2
 readonly CROWDSEC_PROFILES_DIGEST=90c74b8445487a51c5fedb5a79394a5db8385441182d1e3f7f90e6a5718a5cfc
 readonly CROWDSEC_CONSOLE_DIGEST=579db4ec8d0ef669bb11c6f88a198952cf8c356a09aab799c271c22f39dfadae
@@ -373,20 +376,24 @@ crowdsec_image_is_pinned() {
     fetch="$(sed -n '/^fetch_crowdsec_deb() {/,/^}/p' "$BUILD_FILE")"
     [[ "$(sha256sum <"$CROWDSEC_DOCKERFILE" | cut -d' ' -f1)" == "$CROWDSEC_DOCKERFILE_DIGEST" ]] \
         && [[ "$(awk -F'\t' '$1 == "waf-crowdsec-deb" {print $2}' "$PINS_FILE")" == "$CROWDSEC_DEB_DIGEST" ]] \
-        && [[ "$(awk -F'\t' '$1 == "waf-hub-index" {print $2}' "$PINS_FILE")" == "$CROWDSEC_HUB_INDEX_DIGEST" ]] \
+        && [[ "$(sha256sum <"$CROWDSEC_HUB_TREE_FILE" | cut -d" " -f1)" == "$CROWDSEC_HUB_TREE_DIGEST" ]] \
+        && grep -qF "echo \"$CROWDSEC_HUB_TREE_DIGEST  /tmp/hub-tree.tar\" | sha256sum --check -" "$CROWDSEC_DOCKERFILE" \
+        && grep -qxF 'readonly CROWDSEC_HUB_TREE_SHA256='"$CROWDSEC_HUB_TREE_DIGEST" "$BUILD_FILE" \
         && [[ "$(awk -F'\t' '$1 == "ubuntu-index" {print $2}' "$PINS_FILE")" == "$UBUNTU_INDEX_DIGEST" ]] \
         && grep -qxF "FROM ubuntu:24.04@sha256:$UBUNTU_INDEX_DIGEST" "$CROWDSEC_DOCKERFILE" \
         && grep -qF "echo \"$CROWDSEC_DEB_DIGEST  /tmp/crowdsec.deb\" | sha256sum --check -" "$CROWDSEC_DOCKERFILE" \
         && grep -qF "echo \"$CROWDSEC_HUB_INDEX_DIGEST  /etc/crowdsec/hub/.index.json\" | sha256sum --check -" "$CROWDSEC_DOCKERFILE" \
         && grep -qxF 'RUN cscli hub list -o raw | diff -u /tmp/hub-baseline.raw - && rm /tmp/hub-baseline.raw' "$CROWDSEC_DOCKERFILE" \
         && [[ "$(grep -c 'dpkg-deb -x /tmp/crowdsec.deb /tmp/deb &&' "$CROWDSEC_DOCKERFILE")" -eq 1 && -z "$(grep -E 'dpkg-deb -x [^ ]+ /( |$)|cp -a /tmp/deb/ /|cp -a /tmp/deb/lib' "$CROWDSEC_DOCKERFILE" || true)" ]] \
-        && [[ -z "$(grep -iE 'packagecloud|apt-get|apt |sources.list|gpg|curl|wget|VOLUME|console enroll|capi register|hub upgrade' "$CROWDSEC_DOCKERFILE" || true)" ]] \
+        && [[ -z "$(grep -iE 'packagecloud|apt-get|apt |sources.list|gpg|curl|wget|VOLUME|console enroll|capi register|hub upgrade|hub update' "$CROWDSEC_DOCKERFILE" || true)" ]] \
         && [[ "$(grep -c '^CMD ' "$CROWDSEC_DOCKERFILE")" -eq 1 ]] && grep -qxF 'CMD ["/usr/bin/crowdsec", "-c", "/etc/crowdsec/config.yaml"]' "$CROWDSEC_DOCKERFILE" \
         && grep -qxF '    sha256="$(pin_field "$CROWDSEC_DEB_PIN_ROW" 2)"' <<<"$fetch" && grep -qxF '    if [[ "$(digest_of "$private")" != "$sha256" ]]; then' <<<"$fetch" \
         && grep -qxF '    docker build -t ostyr-crowdsec:local "$OUT_DIR/crowdsec"' "$BUILD_FILE" && grep -qxF 'readonly CROWDSEC_DEB_PIN_ROW=waf-crowdsec-deb' "$BUILD_FILE" \
-        && [[ "$(diff <(grep -v -e GeoLite2 -E -e "/($WHITELIST_DATA_FILES)\$" "$LAB_DATA_MANIFEST") "$CROWDSEC_CONFIG_DIR/data-files.sha256" | wc -l)" -eq 0 ]] \
+        && [[ "$(diff <(grep -v -e GeoLite2 -e "/$STRIPPED_DATA_FILE\$" -E -e "/($WHITELIST_DATA_FILES)\$" "$LAB_DATA_MANIFEST") <(grep -v -e "/$STRIPPED_DATA_FILE\$" "$CROWDSEC_CONFIG_DIR/data-files.sha256") | wc -l)" -eq 0 ]] \
         && [[ "$(wc -l <"$CROWDSEC_BASELINE_FILE")" -gt 1 && "$(head -n 1 "$CROWDSEC_BASELINE_FILE")" == 'name,status,version,description,type' ]]
 }
+
+
 
 crowdsec_copies_have_a_mode() {
     local chmod_line last_copy chmod_at name
@@ -422,8 +429,8 @@ crowdsec_offline() {
     local dir="$CROWDSEC_CONFIG_DIR"
     [[ "$(sha256sum <"$dir/config.yaml" | cut -d' ' -f1)" == "$CROWDSEC_CONFIG_DIGEST" && "$(sha256sum <"$dir/profiles.yaml" | cut -d' ' -f1)" == "$CROWDSEC_PROFILES_DIGEST" \
         && "$(sha256sum <"$dir/console.yaml" | cut -d' ' -f1)" == "$CROWDSEC_CONSOLE_DIGEST" && "$(sha256sum <"$dir/appsec.yaml" | cut -d' ' -f1)" == "$CROWDSEC_APPSEC_DIGEST" ]] \
-        && [[ -z "$(find "$dir" -mindepth 1 ! -name config.yaml ! -name profiles.yaml ! -name console.yaml ! -name appsec.yaml ! -name caddy.yaml ! -name non-syslog.yaml ! -name hub-baseline.raw ! -name data-files.sha256 -print)" ]] \
-        && [[ -z "$(grep -rE 'online_client|enroll|capi|forwarded_for_headers: true|0\.0\.0\.0|(^| )decisions:|duration:|enabled: true|share_[a-z_]*: true|log_media: file' "$dir" || true)" ]] \
+        && [[ -z "$(find "$dir" -mindepth 1 ! -name config.yaml ! -name profiles.yaml ! -name console.yaml ! -name appsec.yaml ! -name caddy.yaml ! -name non-syslog.yaml ! -name hub-baseline.raw ! -name data-files.sha256 ! -name hub-tree.tar ! -path "$dir/LICENSES" ! -path "$dir/LICENSES/CrowdSec-hub-MIT.txt" ! -path "$dir/LICENSES/OWASP-CRS-Apache-2.0.txt" -print)" ]] \
+        && [[ -z "$(grep -rE --exclude-dir=LICENSES 'online_client|enroll|capi|forwarded_for_headers: true|0\.0\.0\.0|(^| )decisions:|duration:|enabled: true|share_[a-z_]*: true|log_media: file' "$dir" || true)" ]] \
         && grep -qxF '  log_media: stdout' "$dir/config.yaml" && grep -qxF '    use_forwarded_for_headers: false' "$dir/config.yaml" && grep -qxF '    listen_uri: 172.29.75.11:8081' "$dir/config.yaml" \
         && grep -qxF 'listen_addr: 172.29.75.11:7422' "$dir/appsec.yaml" && grep -qxF '  enabled: false' "$dir/config.yaml" && grep -qxF '    max_items: 5000' "$dir/config.yaml" \
         && grep -qxF '    max_age: 7d' "$dir/config.yaml" && grep -qxF '  db_path: /var/lib/ostyr-crowdsec-state/db/crowdsec.db' "$dir/config.yaml"
