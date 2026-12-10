@@ -1,5 +1,5 @@
 #!/bin/bash -p
-# Usage: deploy/agent-linux/install.sh <stage dir> [<bundle dir> <bundle sha256>]      (as root, on the endpoint; the stage is the output of build.sh)
+# Usage: deploy/agent-linux/install.sh [--restart-running] <stage dir> [<bundle dir> <bundle sha256>]      (as root, on the endpoint; the stage is the output of build.sh)
 # SHA256SUMS must name exactly the three installed files, one line each (checked on the copy before sha256sum -c, which ignores lines it cannot read).
 # The stage must be owned by root and writable by root only at every level, itself and every ancestor included; it is refused by name otherwise.
 # It is first copied into a fresh root-owned 0700 directory; the copy is checked (entry types, owners, modes, links, sizes, SHA256SUMS) and the
@@ -8,7 +8,7 @@
 # With a bundle (T1054, backlog/V0.md) the bundle is checked like the stage and copied to its own root 0700 directory: exactly agent.crt agent.key
 # platform-ca.pem enrol.yaml, the manifest digest recomputed on the copy, enrol.yaml by regexes, certificate and key cross-checked with openssl. Only when
 # stage and bundle are valid is anything written: the settings, the credentials, /var/lib/ostyr-agent and the ostyr-agent-linux.service unit, and the
-# service is stopped, replaced and started. Without a bundle only the binary and the kernel object are installed (the lab profile does that).
+# service is started; a running refuse-stop agent keeps its old binary unless --restart-running (first argument) kills it for systemd to restart. Without a bundle only the binary and the kernel object are installed (the lab profile does that).
 set -euo pipefail
 PATH=/usr/bin:/bin
 export LC_ALL=C
@@ -19,7 +19,15 @@ fail() {
     exit 1
 }
 
-[ $# -eq 1 ] || [ $# -eq 3 ] || fail "usage: install.sh <stage dir> [<bundle dir> <bundle sha256>]"
+readonly USAGE="usage: install.sh [--restart-running] <stage dir> [<bundle dir> <bundle sha256>] (the flag needs a bundle and comes first)"
+RESTART_RUNNING=0
+if [ "${1:-}" = --restart-running ]; then
+    RESTART_RUNNING=1
+    shift
+    [ $# -eq 3 ] || fail "$USAGE"
+fi
+readonly RESTART_RUNNING
+[ $# -eq 1 ] || [ $# -eq 3 ] || fail "$USAGE"
 readonly STAGE_ARG="$1"
 readonly BUNDLE_ARG="${2:-}"
 readonly DIGEST_ARG="${3:-}"
@@ -28,7 +36,8 @@ readonly WORK_PARENT=/run
 readonly MAX_ENTRY_BYTES=134217728
 readonly OBJECT_DIR=/usr/lib/ostyr/ebpf
 readonly BINARY=/usr/local/bin/ostyr-agent-linux
-readonly SYSTEMCTL=/usr/bin/systemctl
+readonly SYSTEMCTL="$DEST/usr/bin/systemctl"
+readonly PROC_DIR="$DEST/proc"
 readonly OPENSSL=/usr/bin/openssl
 readonly UNIT_NAME=ostyr-agent-linux.service
 readonly LAB_UNIT_NAME=ostyr-linux-agent.service
@@ -43,6 +52,9 @@ readonly MAX_DNS_BYTES=253
 readonly MAX_OCTET=255
 readonly MAX_PORT=65535
 readonly START_WAIT_SECONDS=3
+readonly RESTART_WAIT_ATTEMPTS=20
+readonly RESTART_POLL_SECONDS=1
+readonly OLD_BINARY_LINE="ostyr-agent-linux is running with its old binary: rerun with --restart-running, or issue a signed stop"
 readonly BUNDLE_EXPECTED='agent.crt agent.key platform-ca.pem enrol.yaml'
 readonly SUMS_LINE='[0-9a-f]{64}  usr/[A-Za-z0-9._/-]+'
 readonly EXPECTED_SUMS='usr/lib/ostyr/ebpf/LICENSE-exec.o
@@ -259,6 +271,14 @@ ensure_config_dir() {
     [ -d "$path" ] || install -d -o root -g root -m 0755 "$path"
 }
 
+check_keys_file() {
+    local path="$1"
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        { [ ! -L "$path" ] && [ -f "$path" ] && [ "$(stat -c '%u %h' "$path")" = "0 1" ] && [ $((8#$(stat -c %a "$path") & 8#022)) -eq 0 ]; } ||
+            fail "$(quoted "$path") is not a regular root-owned file with one link, closed to group and other writes"
+    fi
+}
+
 check_destinations() {
     local directory unit_directory
     for directory in "$DEST/etc" "$DEST/var/lib"; do
@@ -271,14 +291,63 @@ check_destinations() {
     if [ -e "$DEST$CONFIG_DIR/shell.yaml" ] || [ -L "$DEST$CONFIG_DIR/shell.yaml" ]; then
         fail "a shell.yaml from an earlier install is present: remove it or keep it deliberately"
     fi
+    check_keys_file "$DEST$CONFIG_DIR/command-keys.yaml"
     for unit_directory in "${OTHER_UNIT_DIRS[@]}"; do
         if [ -e "$DEST$unit_directory/$LAB_UNIT_NAME" ] || [ -L "$DEST$unit_directory/$LAB_UNIT_NAME" ]; then
             fail "another agent unit is installed"
         fi
     done
-    if [ -z "$DEST" ]; then
+    if service_managed; then
         [ "$("$SYSTEMCTL" show -p LoadState --value "$LAB_UNIT_NAME")" = not-found ] || fail "another agent unit is installed"
     fi
+}
+
+service_managed() {
+    [ -z "$DEST" ] || [ -x "$SYSTEMCTL" ]
+}
+
+unit_property() {
+    "$SYSTEMCTL" show -p "$1" --value "$UNIT_NAME"
+}
+
+stop_if_allowed() {
+    local refuse_manual_stop
+    refuse_manual_stop="$(unit_property RefuseManualStop)" || fail "RefuseManualStop unknown"
+    case "$refuse_manual_stop" in
+        yes) RUNNING_OLD=1 ;;
+        no) "$SYSTEMCTL" stop "$UNIT_NAME" || fail "systemctl stop $UNIT_NAME failed" ;;
+        *) fail "RefuseManualStop unknown" ;;
+    esac
+}
+
+agent_is_replaced() {
+    local old_pid="$1" old_restarts="$2"
+    local state restarts pid
+    state="$(unit_property ActiveState)" || state=""
+    restarts="$(unit_property NRestarts)" || restarts=0
+    pid="$(unit_property MainPID)" || pid=0
+    [ "$state" = active ] && [[ $restarts =~ ^[0-9]+$ ]] && [[ $pid =~ ^[1-9][0-9]*$ ]] && [ "$restarts" -gt "$old_restarts" ] && [ "$pid" -ne "$old_pid" ] &&
+        [ "$(readlink "$PROC_DIR/$pid/exe" || true)" = "$BINARY" ]
+}
+
+restart_running_agent() {
+    local restart drop_ins old_pid old_restarts
+    local attempt=0 replaced=0
+    restart="$(unit_property Restart)" || fail "Restart of $UNIT_NAME unknown"
+    [ "$restart" = always ] || fail "$UNIT_NAME has Restart=$restart, not always: it would not come back, nothing was killed"
+    drop_ins="$(unit_property DropInPaths)" || fail "DropInPaths of $UNIT_NAME unknown"
+    [ -z "$drop_ins" ] || fail "$UNIT_NAME has drop-in files, nothing was killed"
+    old_pid="$(unit_property MainPID)" || fail "MainPID of $UNIT_NAME unknown"
+    old_restarts="$(unit_property NRestarts)" || fail "NRestarts of $UNIT_NAME unknown"
+    [[ $old_pid =~ ^[1-9][0-9]*$ ]] && [[ $old_restarts =~ ^[0-9]+$ ]] || fail "MainPID or NRestarts of $UNIT_NAME unknown"
+    "$SYSTEMCTL" kill --kill-whom=main --signal=SIGTERM "$UNIT_NAME" || fail "systemctl kill $UNIT_NAME failed"
+    while [ "$replaced" -eq 0 ] && [ "$attempt" -lt "$RESTART_WAIT_ATTEMPTS" ]; do
+        sleep "$RESTART_POLL_SECONDS"
+        attempt=$((attempt + 1))
+        if agent_is_replaced "$old_pid" "$old_restarts"; then replaced=1; fi
+    done
+    [ "$replaced" -eq 1 ] || fail "$UNIT_NAME did not come back with the new binary, see journalctl -u ostyr-agent-linux"
+    echo "ostyr-agent-linux restarted with the new binary (no agent.tamper and no audit line records the kill until T947D)"
 }
 
 place_file() {
@@ -306,6 +375,7 @@ refuse_unsafe_entries "$SOURCE"
 COPY="$(mktemp -d "$WORK_PARENT/ostyr-agent-install.XXXXXX")"
 readonly COPY
 BUNDLE_COPY=""
+RUNNING_OLD=0
 trap 'rm -rf "$COPY" ${BUNDLE_COPY:+"$BUNDLE_COPY"}' EXIT
 chmod 0700 "$COPY"
 cp -a "$SOURCE/." "$COPY/"
@@ -338,8 +408,8 @@ if [ -n "$BUNDLE_ARG" ]; then
     printf 'keys: []\n' >"$BUNDLE_COPY/render/command-keys.yaml"
     render_linux_yaml >"$BUNDLE_COPY/render/linux.yaml"
     render_unit >"$BUNDLE_COPY/render/$UNIT_NAME"
-    if [ -z "$DEST" ] && "$SYSTEMCTL" is-active --quiet "$UNIT_NAME"; then
-        "$SYSTEMCTL" stop "$UNIT_NAME" || echo "ostyr-agent-linux refuses a manual stop (RefuseManualStop): the running agent keeps its old binary" >&2
+    if service_managed && "$SYSTEMCTL" is-active --quiet "$UNIT_NAME"; then
+        stop_if_allowed
     fi
 fi
 
@@ -369,16 +439,23 @@ if [ -n "$BUNDLE_ARG" ]; then
     place_file "$BUNDLE_COPY/agent.crt" "$DEST$CONFIG_DIR/agent.crt" 644
     place_file "$BUNDLE_COPY/platform-ca.pem" "$DEST$CONFIG_DIR/platform-ca.pem" 644
     place_file "$BUNDLE_COPY/render/agent.yaml" "$DEST$CONFIG_DIR/agent.yaml" 644
-    place_file "$BUNDLE_COPY/render/command-keys.yaml" "$DEST$CONFIG_DIR/command-keys.yaml" 644
+    if [ ! -e "$DEST$CONFIG_DIR/command-keys.yaml" ] && [ ! -L "$DEST$CONFIG_DIR/command-keys.yaml" ]; then
+        place_file "$BUNDLE_COPY/render/command-keys.yaml" "$DEST$CONFIG_DIR/command-keys.yaml" 644
+    fi
     place_file "$BUNDLE_COPY/render/linux.yaml" "$DEST$CONFIG_DIR/linux.yaml" 644
     place_file "$BUNDLE_COPY/render/$UNIT_NAME" "$DEST$UNIT_DIR/$UNIT_NAME" 644
     stat -c '%n %U:%G %a' "$DEST$CONFIG_DIR" "$DEST$CONFIG_DIR/agent.key" "$DEST$CONFIG_DIR/agent.crt" "$DEST$CONFIG_DIR/agent.yaml" \
-        "$DEST$CONFIG_DIR/linux.yaml" "$DEST$UNIT_DIR/$UNIT_NAME" "$DEST$STATE_DIR"
-    if [ -z "$DEST" ]; then
+        "$DEST$CONFIG_DIR/command-keys.yaml" "$DEST$CONFIG_DIR/linux.yaml" "$DEST$UNIT_DIR/$UNIT_NAME" "$DEST$STATE_DIR"
+    if service_managed; then
         "$SYSTEMCTL" daemon-reload
         "$SYSTEMCTL" enable "$UNIT_NAME"
         "$SYSTEMCTL" start "$UNIT_NAME"
         sleep "$START_WAIT_SECONDS"
         "$SYSTEMCTL" is-active --quiet "$UNIT_NAME" || fail "ostyr-agent-linux did not start, see journalctl -u ostyr-agent-linux"
+        if [ "$RUNNING_OLD" -eq 1 ] && [ "$RESTART_RUNNING" -eq 1 ]; then
+            restart_running_agent
+        elif [ "$RUNNING_OLD" -eq 1 ]; then
+            echo "$OLD_BINARY_LINE"
+        fi
     fi
 fi
