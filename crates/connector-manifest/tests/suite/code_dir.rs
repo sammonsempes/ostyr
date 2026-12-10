@@ -4,6 +4,7 @@ use crate::support::{elf_with_types, fixture, gate_name, generated_name, leftove
 use connector_manifest::code_dir::{copy_package, create_code_dir, write_code_file, ENTRY_MODE, FILE_MODE, GATE_SCRIPT};
 use connector_manifest::error::ConnectorError;
 use connector_manifest::model::MANIFEST_NAME;
+use connector_manifest::writer::system_writer;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -42,6 +43,7 @@ fn every_signed_file_is_copied_with_its_mode_and_the_gate_and_all_of_it_vanishes
         fixture.code_root.path(),
         runner_uid(),
         generated_name,
+        &system_writer(),
     )?;
     assert_eq!(fs::read(code.path.join("main.py"))?, b"print(1)");
     assert_eq!(
@@ -70,6 +72,7 @@ fn a_file_rewritten_in_place_after_verification_is_refused_and_nothing_is_left()
         fixture.code_root.path(),
         runner_uid(),
         generated_name,
+        &system_writer(),
     );
     assert!(matches!(verdict, Err(ConnectorError::FileChanged { path }) if path == "main.py"));
     assert_eq!(leftovers(fixture.code_root.path())?, 0);
@@ -80,6 +83,7 @@ fn a_file_rewritten_in_place_after_verification_is_refused_and_nothing_is_left()
         fixture.code_root.path(),
         runner_uid(),
         generated_name,
+        &system_writer(),
     );
     assert!(matches!(longer, Err(ConnectorError::FileChanged { .. })));
     Ok(())
@@ -97,6 +101,7 @@ fn a_symlink_a_missing_file_and_a_missing_package_are_refused() -> TestResult {
         fixture.code_root.path(),
         runner_uid(),
         generated_name,
+        &system_writer(),
     );
     assert!(matches!(linked, Err(ConnectorError::Symlink { .. })));
     fs::remove_file(fixture.package.path().join("main.py"))?;
@@ -106,10 +111,18 @@ fn a_symlink_a_missing_file_and_a_missing_package_are_refused() -> TestResult {
         fixture.code_root.path(),
         runner_uid(),
         generated_name,
+        &system_writer(),
     );
     assert!(matches!(gone, Err(ConnectorError::Io { .. })));
     let absent = fixture.package.path().join("absent");
-    let missing = copy_package(&fixture.verified, &absent, fixture.code_root.path(), runner_uid(), generated_name);
+    let missing = copy_package(
+        &fixture.verified,
+        &absent,
+        fixture.code_root.path(),
+        runner_uid(),
+        generated_name,
+        &system_writer(),
+    );
     assert!(matches!(missing, Err(ConnectorError::Io { .. })));
     assert_eq!(leftovers(fixture.code_root.path())?, 0);
     Ok(())
@@ -121,7 +134,14 @@ fn an_entry_that_is_not_in_the_signed_list_is_refused() -> TestResult {
     let fixture = python_fixture("print(1)")?;
     let mut verified = fixture.verified.clone();
     verified.files.remove("main.py");
-    let verdict = copy_package(&verified, fixture.package.path(), fixture.code_root.path(), runner_uid(), generated_name);
+    let verdict = copy_package(
+        &verified,
+        fixture.package.path(),
+        fixture.code_root.path(),
+        runner_uid(),
+        generated_name,
+        &system_writer(),
+    );
     assert!(matches!(verdict, Err(ConnectorError::MissingEntry)));
     Ok(())
 }
@@ -136,6 +156,7 @@ fn a_native_entry_must_be_a_static_elf_judged_on_the_copied_bytes() -> TestResul
         script.code_root.path(),
         runner_uid(),
         generated_name,
+        &system_writer(),
     );
     assert!(matches!(refused, Err(ConnectorError::UnsupportedEntry { .. })));
     assert_eq!(leftovers(script.code_root.path())?, 0);
@@ -146,10 +167,18 @@ fn a_native_entry_must_be_a_static_elf_judged_on_the_copied_bytes() -> TestResul
         dynamic.code_root.path(),
         runner_uid(),
         generated_name,
+        &system_writer(),
     );
     assert!(matches!(loader, Err(ConnectorError::UnsupportedEntry { .. })));
     let fine = fixture("connector", "native", &tiny_elf(b"{}"))?;
-    let code = copy_package(&fine.verified, fine.package.path(), fine.code_root.path(), runner_uid(), generated_name)?;
+    let code = copy_package(
+        &fine.verified,
+        fine.package.path(),
+        fine.code_root.path(),
+        runner_uid(),
+        generated_name,
+        &system_writer(),
+    )?;
     assert_eq!(mode_of(&code.path.join("connector"))?, ENTRY_MODE);
     Ok(())
 }
@@ -164,6 +193,7 @@ fn a_python_entry_is_not_judged_as_an_elf() -> TestResult {
         fixture.code_root.path(),
         runner_uid(),
         generated_name,
+        &system_writer(),
     )?;
     Ok(())
 }
