@@ -33,6 +33,8 @@ readonly APT_LOCK_SECONDS=1200
 readonly UI_SETTLE_SECONDS=12
 readonly SERVER_ATTEMPTS=30
 readonly SERVER_DELAY_SECONDS=2
+readonly UUID_REGEX='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}'
+readonly UUID_SAMPLE="6f1d2c3a-5b4e-4f60-8a7b-9c0d1e2f3a4b"
 
 task_id="${1:?$USAGE}"
 binary="${2:?$USAGE}"
@@ -154,6 +156,11 @@ wait_for_registration() {
         sleep "$REGISTRATION_DELAY_SECONDS"
     done
     [[ "$value" -ge "$1" ]]
+}
+
+uuid_log_count() {
+    vm device "{ sudo grep -r -h -o -E '$UUID_REGEX' /root/.local/share/logs/RustDesk /home/*/.local/share/logs/RustDesk 2>/dev/null; \
+        sudo journalctl -u rustdesk --no-pager --since '$uuid_since' 2>/dev/null | grep -o -E '$UUID_REGEX'; } | wc -l"
 }
 
 relay_pairings() { vm relay "grep -c 'Both are raw' /tmp/m/hbbr-open.log || true"; }
@@ -304,6 +311,7 @@ restart_device_service() {
 
 run_phases() {
     local before after pairings_before attempt pairings
+    uuid_since="$(vm device "date '+%F %T'")"
     before="$(counters)"
     check "the slice inode is the one the counters were loaded for" test "$(slice_inode)" = "$slice_at_load"
     restart_device_service
@@ -340,6 +348,13 @@ run_phases() {
         check "the device logs hold no $STARTUP_LOG_MARKER line" test "$nat_lines" -eq 0
     else
         check "stock: the device logs hold $STARTUP_LOG_MARKER lines" test "$nat_lines" -gt 0
+    fi
+    uuid_lines="$(uuid_log_count)"
+    check "the uuid regex matches a v4 uuid and nothing else (control)" test "$(grep -c -E "$UUID_REGEX" <<<"$UUID_SAMPLE")" -eq 1
+    if [[ "$expect" == patched ]]; then
+        check "no uuid-v4 shaped text in any device log directory or the journal after a real session (count $uuid_lines)" test "$uuid_lines" -eq 0
+    else
+        check "stock: the device logs hold uuid-v4 shaped text (count $uuid_lines)" test "$uuid_lines" -gt 0
     fi
     say "global IPv6 addresses (device, viewer): $(vm device "ip -6 addr show scope global | grep -c inet6 || true") $(vm viewer "ip -6 addr show scope global | grep -c inet6 || true")"
     say "hosts line: $(vm device "grep '^hosts:' /etc/nsswitch.conf")"

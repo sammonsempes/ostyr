@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Usage: python3 -I fake-hbbs.py spoof <device-ip> <device-port> <uuid-mismatch|punch-hole> [<viewer-ip>]
        python3 -I fake-hbbs.py flood <device-ip> <device-port> <count> <viewer-ip>
-       python3 -I fake-hbbs.py serve <a|b|c|d|e|f|g|h|i> <viewer-ip> <relay-ip> <device-ip> <seconds>
+       python3 -I fake-hbbs.py serve <a|b|c|d|e|f|g|h|i|j> <viewer-ip> <relay-ip> <device-ip> <seconds>
 
 spoof: sends ONE crafted RendezvousMessage datagram from this host (the viewer VM, never hbbs) to the device's registration socket.
 flood: sends <count> datagrams (junk, a UUID_MISMATCH and a PunchHole in turn, each from this host) to the device's registration socket.
 serve: stands in for hbbs on UDP and TCP 21116 of the relay VM (the real hbbs stopped) for at most <seconds>: acknowledges RegisterPeer (request_pk) and
 RegisterPk (OK), then sends ONE crafted message to the device (the source address <device-ip> only: the viewer VM registers too) after its first RegisterPk, and prints the top-level field numbers of every message the device
 sends back, never a value. Cases: a PunchHole (asymmetric, no udp port, no offer), b PunchHole with a v6 address, c PunchHole with an offer that does not
-parse, d FetchLocalAddr, e PunchHole offering the viewer as relay, f RequestRelay naming the viewer as relay, g RequestRelay naming the relay VM, h and i FetchLocalAddr offering the viewer as relay.
+parse, d FetchLocalAddr, e PunchHole offering the viewer as relay, f RequestRelay naming the viewer as relay, g RequestRelay naming the relay VM, h and i FetchLocalAddr offering the viewer as relay, j the same PunchHole as a (the harness stops hbbr first, so the relay connection fails).
 The field numbers come from rendezvous.proto of the hbb_common gitlink: RendezvousMessage register_peer = 6, register_peer_response = 7, punch_hole = 9,
 fetch_local_addr = 12, local_addr = 13, register_pk = 15, register_pk_response = 16, request_relay = 18, relay_response = 19; PunchHole socket_addr = 1,
 relay_server = 2, nat_type = 3 (ASYMMETRIC = 1), udp_port = 4, force_relay = 5, socket_addr_v6 = 7, webrtc_sdp_offer = 10; FetchLocalAddr socket_addr = 1,
@@ -117,7 +117,7 @@ def served_punch(viewer, relay, extra, relay_host):
 
 
 def served_message(case, viewer, relay):
-    if case == "a":
+    if case in ("a", "j"):
         return served_punch(viewer, relay, b"", relay)
     if case == "b":
         return served_punch(viewer, relay, field_bytes(7, mangle_v6(V6_VIEWER, PEER_PORT)), relay)
@@ -239,7 +239,7 @@ def main(argv):
         return spoof(argv)
     if len(argv) == 6 and argv[1] == "flood":
         return flood(argv)
-    if len(argv) == 7 and argv[1] == "serve" and argv[2] in "abcdefghi" and len(argv[2]) == 1 and 0 < int(argv[6]) <= MAX_SECONDS:
+    if len(argv) == 7 and argv[1] == "serve" and argv[2] in "abcdefghij" and len(argv[2]) == 1 and 0 < int(argv[6]) <= MAX_SECONDS:
         return serve(argv[2], argv[3], argv[4], argv[5], int(argv[6]))
     sys.stderr.write(USAGE + "\n")
     return 2
