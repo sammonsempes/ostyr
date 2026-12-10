@@ -270,13 +270,51 @@ linux_yaml_holds() {
     grep -Fxq 'export_path: /var/lib/ostyr-agent/tetragon-absent/tetragon.log' "$file" && grep -Fxq '  enabled: true' "$file" && grep -Fxq '  max_restarts_per_hour: 0' "$file"
 }
 
+expected_unit() {
+    cat <<'UNIT'
+[Unit]
+Description=Ostyr Linux agent
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+RefuseManualStop=yes
+
+[Service]
+User=root
+Delegate=yes
+KillMode=control-group
+ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/ostyr-agent/source/shell
+ExecStart=/usr/local/bin/ostyr-agent-linux /etc/ostyr/linux.yaml
+Restart=always
+RestartSec=2
+RestartPreventExitStatus=78
+SuccessExitStatus=78
+StateDirectory=ostyr-agent
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+}
+
 unit_holds() {
-    local file="$ROOT/etc/systemd/system/ostyr-agent-linux.service" setting
-    for setting in User=root Delegate=yes KillMode=control-group Restart=always RestartSec=2 RestartPreventExitStatus=78 SuccessExitStatus=78 StartLimitIntervalSec=0 RefuseManualStop=yes StateDirectory=ostyr-agent StateDirectoryMode=0700 \
-        'ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/ostyr-agent/source/shell' 'ExecStart=/usr/local/bin/ostyr-agent-linux /etc/ostyr/linux.yaml'; do
-        grep -Fxq "$setting" "$file" || return 1
-    done
-    ! grep -Eq '^(ProtectSystem|ProtectHome|PrivateTmp|ProtectControlGroups|ProtectProc|PrivatePIDs|SystemCallFilter|RestrictNamespaces|NoNewPrivileges)=' "$file"
+    local file="$ROOT/etc/systemd/system/ostyr-agent-linux.service"
+    cmp -s <(expected_unit) "$file" && ! grep -Eq '^(ProtectSystem|ProtectHome|PrivateTmp|ProtectControlGroups|ProtectProc|PrivatePIDs|SystemCallFilter|RestrictNamespaces|NoNewPrivileges)=' "$file"
+}
+
+unit_mutant_fails() {
+    local saved="$ROOT" scratch="$HARNESS/unit-mutant" status
+    mkdir -p "$scratch/etc/systemd/system"
+    sed -E "$1" "$saved/etc/systemd/system/ostyr-agent-linux.service" >"$scratch/etc/systemd/system/ostyr-agent-linux.service"
+    if cmp -s "$saved/etc/systemd/system/ostyr-agent-linux.service" "$scratch/etc/systemd/system/ostyr-agent-linux.service"; then
+        rm -rf "$scratch"
+        return 1
+    fi
+    ROOT="$scratch"
+    unit_holds && status=1 || status=0
+    ROOT="$saved"
+    rm -rf "$scratch"
+    [ "$status" = 0 ]
 }
 
 unit_without_line_fails() {
@@ -359,7 +397,7 @@ refusal_leaves_binary_untouched() {
 
 stop_after_every_check() {
     local stop_line last_check
-    stop_line="$(grep -n '"\$SYSTEMCTL" stop' "$FILE_INSTALL" | head -n 1 | cut -d: -f1)"
+    stop_line="$(grep -n '^        stop_if_allowed$' "$FILE_INSTALL" | head -n 1 | cut -d: -f1)"
     last_check="$(grep -n '^    check_destinations$' "$FILE_INSTALL" | head -n 1 | cut -d: -f1)"
     [ -n "$stop_line" ] && [ -n "$last_check" ] && [ "$last_check" -lt "$stop_line" ]
 }
@@ -492,6 +530,180 @@ no_systemctl_with_install_root() {
     ! grep -n 'systemctl' "$HARNESS/last.out"
 }
 
+readonly HANG_GUARD_SECONDS=90
+readonly GOOD_EXE=/usr/local/bin/ostyr-agent-linux
+readonly STUB_KILL_LINE='kill --kill-whom=main --signal=SIGTERM ostyr-agent-linux.service'
+
+write_stub() {
+    mkdir -p "$ROOT/usr/bin" "$ROOT/proc/222"
+    cat >"$ROOT/usr/bin/systemctl" <<'STUB'
+#!/bin/bash
+state="$STUB_STATE"
+echo "$*" >>"$state/calls"
+case "$1" in
+    is-active) [ -e "$state/active" ] ;;
+    show)
+        case "$3" in
+            LoadState) echo not-found ;;
+            RefuseManualStop) cat "$state/refuse" ;;
+            Restart) cat "$state/restart" ;;
+            DropInPaths) cat "$state/dropin" ;;
+            ActiveState) if [ -e "$state/killed" ] && [ -e "$state/notactive" ]; then echo activating; else echo active; fi ;;
+            MainPID) if [ -e "$state/killed" ] && [ ! -e "$state/samepid" ]; then echo 222; else echo 111; fi ;;
+            NRestarts) if [ -e "$state/killed" ] && [ ! -e "$state/samerestarts" ]; then echo 1; else echo 0; fi ;;
+        esac
+        ;;
+    stop) [ ! -e "$state/stopfail" ] ;;
+    kill)
+        if [ -e "$state/killfail" ]; then exit 1; fi
+        if [ ! -e "$state/nokill" ]; then touch "$state/killed"; fi
+        ;;
+esac
+STUB
+    chmod 0755 "$ROOT/usr/bin/systemctl"
+}
+
+prepare_stub() {
+    local refuse="$1" restart="$2" dropin="$3" exe="$4"
+    fresh_root
+    STUB_DIR="$HARNESS/stub-$case_number"
+    rm -rf "$STUB_DIR"
+    mkdir -p "$STUB_DIR"
+    write_stub
+    touch "$STUB_DIR/active"
+    printf '%b' "$refuse" >"$STUB_DIR/refuse"
+    printf '%s\n' "$restart" >"$STUB_DIR/restart"
+    printf '%s' "$dropin" >"$STUB_DIR/dropin"
+    ln -s "$exe" "$ROOT/proc/222/exe"
+}
+
+run_stub() {
+    STUB_STATE="$STUB_DIR" AGENT_INSTALL_ROOT="$ROOT" timeout "$HANG_GUARD_SECONDS" "$FILE_INSTALL" "$@" >"$HARNESS/last.out" 2>&1
+}
+
+called() {
+    grep -Fxq -- "$1" "$STUB_DIR/calls"
+}
+
+never_called() {
+    ! grep -Fq -- "$1" "$STUB_DIR/calls"
+}
+
+nothing_written() {
+    [ ! -e "$ROOT/etc/ostyr" ] && [ ! -e "$ROOT/usr/local/bin/ostyr-agent-linux" ] && [ ! -e "$ROOT/var/lib/ostyr-agent" ]
+}
+
+running_yes_no_flag() {
+    prepare_stub 'yes\n' always '' "$GOOD_EXE"
+    run_stub "$STAGE" "$GOOD" "$(digest_of "$GOOD")" && never_called 'stop ' && never_called kill &&
+        grep -Fxq 'ostyr-agent-linux is running with its old binary: rerun with --restart-running, or issue a signed stop' "$HARNESS/last.out" &&
+        stage_installed && agent_yaml_holds
+}
+
+running_no_stops() {
+    prepare_stub 'no\n' always '' "$GOOD_EXE"
+    run_stub "$STAGE" "$GOOD" "$(digest_of "$GOOD")" && called 'stop ostyr-agent-linux.service' && never_called kill && ! grep -Fq 'old binary' "$HARNESS/last.out"
+}
+
+running_no_stop_fails() {
+    prepare_stub 'no\n' always '' "$GOOD_EXE"
+    touch "$STUB_DIR/stopfail"
+    ! run_stub "$STAGE" "$GOOD" "$(digest_of "$GOOD")" && grep -Fq 'systemctl stop ostyr-agent-linux.service failed' "$HARNESS/last.out" &&
+        [ ! -e "$ROOT/usr/local/bin/ostyr-agent-linux" ]
+}
+
+property_unknown_refused() {
+    prepare_stub "$1" always '' "$GOOD_EXE"
+    ! run_stub "$STAGE" "$GOOD" "$(digest_of "$GOOD")" && grep -Fq 'RefuseManualStop unknown' "$HARNESS/last.out" && nothing_written && never_called 'stop ' && never_called kill
+}
+
+running_yes_with_flag() {
+    prepare_stub 'yes\n' always '' "$GOOD_EXE"
+    run_stub --restart-running "$STAGE" "$GOOD" "$(digest_of "$GOOD")" && called "$STUB_KILL_LINE" && never_called 'stop ' && stage_installed &&
+        grep -Fq 'restarted with the new binary' "$HARNESS/last.out"
+}
+
+flag_refused_with() {
+    local needle="$1" restart="$2" dropin="$3" exe="$4"
+    prepare_stub 'yes\n' "$restart" "$dropin" "$exe"
+    ! run_stub --restart-running "$STAGE" "$GOOD" "$(digest_of "$GOOD")" && grep -Fq -- "$needle" "$HARNESS/last.out"
+}
+
+flag_restart_not_always() {
+    flag_refused_with 'has Restart=on-failure, not always' on-failure '' "$GOOD_EXE" && never_called kill
+}
+
+flag_dropin_refused() {
+    flag_refused_with 'has drop-in files' always '/etc/systemd/system/ostyr-agent-linux.service.d/x.conf' "$GOOD_EXE" && never_called kill
+}
+
+flag_exe_deleted() {
+    flag_refused_with 'did not come back with the new binary' always '' "$GOOD_EXE (deleted)" && called "$STUB_KILL_LINE"
+}
+
+flag_never_comes_back() {
+    prepare_stub 'yes\n' always '' "$GOOD_EXE"
+    touch "$STUB_DIR/nokill"
+    ! run_stub --restart-running "$STAGE" "$GOOD" "$(digest_of "$GOOD")" && grep -Fq 'did not come back with the new binary, see journalctl' "$HARNESS/last.out" &&
+        called "$STUB_KILL_LINE"
+}
+
+flag_one_condition_fails() {
+    prepare_stub 'yes\n' always '' "$GOOD_EXE"
+    touch "$STUB_DIR/$1"
+    mkdir -p "$ROOT/proc/111"
+    ln -s "$GOOD_EXE" "$ROOT/proc/111/exe"
+    ! run_stub --restart-running "$STAGE" "$GOOD" "$(digest_of "$GOOD")" && grep -Fq 'did not come back with the new binary, see journalctl' "$HARNESS/last.out" &&
+        called "$STUB_KILL_LINE"
+}
+
+keys_planted_refused() {
+    local plant="$1" stage2="$HARNESS/stage-keys-$case_number" binary_before yaml_before
+    prepare_stub 'no\n' always '' "$GOOD_EXE"
+    run_stub "$STAGE" "$GOOD" "$(digest_of "$GOOD")" || return 1
+    rm -rf "$stage2"
+    cp -a "$STAGE" "$stage2"
+    printf '#!/bin/sh\n#second\n' >"$stage2/usr/local/bin/ostyr-agent-linux"
+    (cd "$stage2" && sha256sum usr/lib/ostyr/ebpf/LICENSE-exec.o usr/lib/ostyr/ebpf/exec.o usr/local/bin/ostyr-agent-linux >SHA256SUMS)
+    "$plant" "$ROOT/etc/ostyr"
+    touch "$STUB_DIR/active"
+    : >"$STUB_DIR/calls"
+    binary_before="$(sha256sum <"$ROOT/usr/local/bin/ostyr-agent-linux")"
+    yaml_before="$(sha256sum <"$ROOT/etc/ostyr/agent.yaml")"
+    ! STUB_STATE="$STUB_DIR" AGENT_INSTALL_ROOT="$ROOT" "$FILE_INSTALL" "$stage2" "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 &&
+        grep -Fq 'command-keys.yaml' "$HARNESS/last.out" && grep -Fq 'is not a regular root-owned file with one link' "$HARNESS/last.out" &&
+        [ "$(sha256sum <"$ROOT/usr/local/bin/ostyr-agent-linux")" = "$binary_before" ] && [ "$(sha256sum <"$ROOT/etc/ostyr/agent.yaml")" = "$yaml_before" ] &&
+        never_called 'stop ' && never_called kill && never_called daemon-reload
+}
+
+plant_keys_symlink() { rm "$1/command-keys.yaml"; printf 'keys: []\n' >"$HARNESS/keys-target"; ln -s "$HARNESS/keys-target" "$1/command-keys.yaml"; }
+plant_keys_foreign() { chown 1000:1000 "$1/command-keys.yaml"; }
+plant_keys_group_write() { chmod 0664 "$1/command-keys.yaml"; }
+plant_keys_other_write() { chmod 0646 "$1/command-keys.yaml"; }
+plant_keys_two_links() { ln "$1/command-keys.yaml" "$HARNESS/keys-second-link"; }
+plant_keys_directory() { rm "$1/command-keys.yaml"; mkdir "$1/command-keys.yaml"; }
+
+flag_kill_fails() {
+    prepare_stub 'yes\n' always '' "$GOOD_EXE"
+    touch "$STUB_DIR/killfail"
+    ! run_stub --restart-running "$STAGE" "$GOOD" "$(digest_of "$GOOD")" && grep -Fq 'systemctl kill ostyr-agent-linux.service failed' "$HARNESS/last.out"
+}
+
+flag_usage_refused() {
+    prepare_stub 'yes\n' always '' "$GOOD_EXE"
+    ! run_stub "$@" && grep -Fq 'usage: install.sh' "$HARNESS/last.out" && nothing_written && [ ! -e "$STUB_DIR/calls" ]
+}
+
+provisioned_keys_survive() {
+    install_good
+    printf 'keys: [provisioned]\n' >"$ROOT/etc/ostyr/command-keys.yaml"
+    run_install "$GOOD" "$(digest_of "$GOOD")" >"$HARNESS/last.out" 2>&1 && [ "$(cat "$ROOT/etc/ostyr/command-keys.yaml")" = 'keys: [provisioned]' ]
+}
+
+tolerance_line_absent() {
+    ! grep -Fq '|| echo' "$FILE_INSTALL"
+}
+
 make_pki
 make_certificates
 make_second_pki
@@ -510,6 +722,13 @@ expect "the unit holds the prescribed settings and none of the refused ones" uni
 expect "the unit without RestartPreventExitStatus=78 is caught" unit_without_line_fails RestartPreventExitStatus=78
 expect "the unit without SuccessExitStatus=78 is caught" unit_without_line_fails SuccessExitStatus=78
 expect "the unit without RefuseManualStop=yes is caught" unit_without_line_fails RefuseManualStop=yes
+expect "RefuseManualStop=yes moved under [Service] is caught" unit_mutant_fails '/^RefuseManualStop=yes$/d; /^\[Service\]$/a RefuseManualStop=yes'
+expect "StartLimitIntervalSec=0 moved under [Service] is caught" unit_mutant_fails '/^StartLimitIntervalSec=0$/d; /^\[Service\]$/a StartLimitIntervalSec=0'
+expect "Restart=always moved under [Unit] is caught" unit_mutant_fails '/^Restart=always$/d; /^\[Unit\]$/a Restart=always'
+expect "a duplicated line is caught" unit_mutant_fails '/^RestartSec=2$/p'
+expect "a removed [Service] header is caught" unit_mutant_fails '/^\[Service\]$/d'
+expect "an added # comment is caught" unit_mutant_fails '$a # note'
+expect "a backslash continuation is caught" unit_mutant_fails 's/^RestartSec=2$/&\\/'
 expect "the unit without StartLimitIntervalSec=0 is caught" unit_without_line_fails StartLimitIntervalSec=0
 expect "the unit template holds no dollar sign" unit_template_has_no_variable
 expect "the stage binary is installed too" stage_installed
@@ -609,6 +828,35 @@ expect "a junk agent.key is refused by name" mutant junk_key 'agent.key does not
 expect "an expired certificate is refused by name" mutant expired 'agent.crt has expired' plant_expired
 expect "a platform-ca.pem that is not a CA is refused by name" mutant not_ca 'platform-ca.pem is not a CA certificate' plant_not_ca
 expect "a platform-ca.pem with two certificates is refused by name" mutant two_cas 'platform-ca.pem is not a CA certificate' plant_two_cas
+expect "the stop tolerance line is gone" tolerance_line_absent
+expect "provisioned command keys survive a rerun" provisioned_keys_survive
+expect "RefuseManualStop yes and no flag: no stop, the fixed line, exit 0, files staged" running_yes_no_flag
+expect "RefuseManualStop no: stop is called, no kill" running_no_stops
+expect "RefuseManualStop no and a failing stop is fatal, nothing replaced" running_no_stop_fails
+expect "an empty RefuseManualStop is fatal before any write" property_unknown_refused ''
+expect "a two-line RefuseManualStop is fatal before any write" property_unknown_refused 'yes\nyes\n'
+expect "a garbage RefuseManualStop is fatal before any write" property_unknown_refused 'maybe\n'
+expect "YES in capitals is fatal before any write" property_unknown_refused 'YES\n'
+expect "RefuseManualStop yes with the flag: kill the main process, wait, running again" running_yes_with_flag
+expect "the flag with Restart not always is fatal and kills nothing" flag_restart_not_always
+expect "the flag with a drop-in is fatal and kills nothing" flag_dropin_refused
+expect "the flag with the exe still deleted is fatal" flag_exe_deleted
+expect "the flag when the agent never comes back is a named failure" flag_never_comes_back
+expect "the flag when systemctl kill fails is fatal" flag_kill_fails
+expect "the flag with the same MainPID after the kill is a named failure" flag_one_condition_fails samepid
+expect "the flag with NRestarts not raised is a named failure" flag_one_condition_fails samerestarts
+expect "the flag with the unit not active is a named failure" flag_one_condition_fails notactive
+expect "a symlinked command-keys.yaml is refused by name" keys_planted_refused plant_keys_symlink
+expect "a foreign-owned command-keys.yaml is refused by name" keys_planted_refused plant_keys_foreign
+expect "a group-writable command-keys.yaml is refused by name" keys_planted_refused plant_keys_group_write
+expect "an other-writable command-keys.yaml is refused by name" keys_planted_refused plant_keys_other_write
+expect "a command-keys.yaml with two links is refused by name" keys_planted_refused plant_keys_two_links
+expect "a command-keys.yaml that is a directory is refused by name" keys_planted_refused plant_keys_directory
+expect "--restart-running=x is a usage refusal before anything" flag_usage_refused --restart-running=x "$STAGE" "$GOOD" "$(digest_of "$GOOD")"
+expect "a repeated flag is a usage refusal" flag_usage_refused --restart-running --restart-running "$STAGE" "$GOOD" "$(digest_of "$GOOD")"
+expect "the flag after the positional arguments is a usage refusal" flag_usage_refused "$STAGE" "$GOOD" "$(digest_of "$GOOD")" --restart-running
+expect "the flag without a bundle is a usage refusal" flag_usage_refused --restart-running "$STAGE"
+expect "the flag after the stage is a usage refusal" flag_usage_refused "$STAGE" --restart-running
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures check(s) failed" >&2
