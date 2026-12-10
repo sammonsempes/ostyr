@@ -37,13 +37,14 @@ use tokio::time::{interval, interval_at, sleep, timeout, Instant, MissedTickBeha
 use tracing::{debug, info, warn};
 
 
-pub const DECLARED_KEYS: [&str; 13] = [
+pub const DECLARED_KEYS: [&str; 14] = [
     "result",
     "diff",
     "reason",
     "changed_settings",
     "changed_files",
     "diff_sha256",
+    "origin",
     "viewer_source",
     "device_source",
     "viewer_subject",

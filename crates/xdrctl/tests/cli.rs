@@ -737,7 +737,7 @@ fn audit_declared_keys_kept_undeclared_redacted_and_long_values_cut() -> TestRes
         },
         tenant: core_audit::tenant::PLATFORM_TENANT.to_owned(),
         module: "xdrctl".to_owned(),
-        request_id: "r".to_owned(),
+        origin: "r".to_owned(),
         justification: "j".to_owned(),
     };
     let change = core_config::plan::Change {
@@ -777,7 +777,7 @@ fn audit_diff_cut_once_and_target_and_justification_bounded() -> TestResult {
         },
         tenant: core_audit::tenant::PLATFORM_TENANT.to_owned(),
         module: "xdrctl".to_owned(),
-        request_id: "r".to_owned(),
+        origin: "r".to_owned(),
         justification: "j".repeat(core_config::reload::MAX_VALUE_CHARS + EXTRA_CHARS),
     };
     let change = core_config::plan::Change {

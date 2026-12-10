@@ -93,7 +93,16 @@ pub fn diff_digest(diff: &str) -> String {
 }
 
 
-pub const RELOAD_DECLARED_KEYS: [&str; 6] = ["result", "diff", "reason", "changed_settings", "changed_files", "diff_sha256"];
+/// A fresh UUID v4 for one audit record.
+pub fn fresh_request_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+
+pub const ORIGIN_KEY: &str = "origin";
+
+
+pub const RELOAD_DECLARED_KEYS: [&str; 7] = ["result", "diff", "reason", "changed_settings", "changed_files", "diff_sha256", "origin"];
 
 
 /// A module's hook per configuration section: `validate` may refuse, `apply` runs after the swap.
@@ -197,7 +206,7 @@ pub fn module_state(config: &ModuleConfig) -> ConfigState {
 
 
 pub fn reload_entry(context: &ReloadContext, outcome: Outcome, parameters: [(&str, String); PARAMETER_COUNT]) -> NewEntry {
-    let request_id = Uuid::new_v4().to_string();
+    let request_id = fresh_request_id();
     let origin = context.origin.as_str();
     info!(request_id = request_id.as_str(), origin, "reload record issued");
     NewEntry {
@@ -215,6 +224,7 @@ pub fn reload_entry(context: &ReloadContext, outcome: Outcome, parameters: [(&st
         justification: None,
         parameters: parameters
             .into_iter()
+            .chain([(ORIGIN_KEY, origin.to_owned())])
             .map(|(key, value)| (key.to_owned(), bounded_parameter(key, &value)))
             .collect(),
     }

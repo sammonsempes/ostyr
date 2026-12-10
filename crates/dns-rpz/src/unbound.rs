@@ -6,7 +6,7 @@ use crate::model::{Capture, CommandStatus, ReloadVerdict, Reloader};
 use crate::policy::{Action, Policy};
 use crate::types::{GroupKillFn, RunnerFn};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
-use core_config::reload::ReloadContext;
+use core_config::reload::{fresh_request_id, ReloadContext, ORIGIN_KEY};
 use std::io::{self, Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -172,9 +172,11 @@ pub fn reload_entry(context: &ReloadContext, zone: &str, outcome: Outcome, resul
         action: RELOAD_AUDIT_ACTION.to_owned(),
         target: zone.to_owned(),
         outcome,
-        request_id: context.origin.clone(),
+        request_id: fresh_request_id(),
         justification: None,
-        parameters: [("result".to_owned(), result)].into_iter().collect(),
+        parameters: [("result".to_owned(), result), (ORIGIN_KEY.to_owned(), context.origin.clone())]
+            .into_iter()
+            .collect(),
     }
 }
 

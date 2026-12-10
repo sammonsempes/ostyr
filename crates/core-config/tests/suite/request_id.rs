@@ -25,5 +25,7 @@ fn two_records_of_one_context_get_distinct_uuid_request_ids() -> TestResult {
     assert_eq!(second.request_id.len(), UUID_TEXT_LENGTH);
     assert_ne!(first.request_id, reload_context.origin);
     assert_eq!(reload_context.origin, "config-reload");
+    assert_eq!(first.parameters.get("origin").map(String::as_str), Some("config-reload"));
+    assert_eq!(second.parameters.get("origin").map(String::as_str), Some("config-reload"));
     Ok(())
 }

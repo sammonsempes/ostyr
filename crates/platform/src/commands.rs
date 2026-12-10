@@ -36,13 +36,13 @@ use core_auth::rbac::{PERMISSION_COMMAND_COLLECT_STATUS, PERMISSION_COMMAND_PING
 use core_config::error::ConfigError;
 use core_config::load::load_module;
 use core_config::reload::{current_config, open_engine, ReloadEngine};
-use core_config::types::{ConfigState, LoaderFn, SettingsMap, SharedAuditFn};
+use core_config::types::{ConfigState, LoaderFn, SettingsMap};
 use core_pg::settings::PgSettings;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
@@ -76,9 +76,6 @@ pub const MAX_TENANT_COUNTERS: usize = 1_024;
 
 
 pub const ACTION_ISSUE: &str = "command.issue";
-
-
-pub const RELOAD_ID_PREFIX: &str = "reload-";
 
 
 pub const INVALID_TARGET: &str = "<invalid>";
@@ -284,15 +281,6 @@ pub fn commands_state(pair: &Pair) -> ConfigState {
 }
 
 
-/// Gives each audited reload its own request id (`reload-1`, `reload-2`, ...): the engine context holds one fixed id.
-pub fn numbered(audit: Box<SharedAuditFn>, reloads: Arc<AtomicU64>) -> Box<SharedAuditFn> {
-    Box::new(move |mut entry| {
-        entry.request_id = format!("{RELOAD_ID_PREFIX}{}", reloads.fetch_add(1, Ordering::Relaxed).saturating_add(1));
-        audit(entry)
-    })
-}
-
-
 /// Opens the directories, the keys engine and the pair engine; a refusal of any of them refuses the start.
 pub fn open_commands(
     files: &CommandsFiles,
@@ -301,18 +289,17 @@ pub fn open_commands(
     module: &str,
     listener: &SharedListener,
 ) -> Result<CommandsRuntime, Box<dyn Error>> {
-    let reloads = Arc::new(AtomicU64::new(0));
     let dirs = open_command_dirs(&files.dir, rustix::process::getuid().as_raw())?;
     let keys = open_keys_engine(
         files.keys.clone(),
-        numbered(module_audit(listener.clone()), Arc::clone(&reloads)),
+        module_audit(listener.clone()),
         context_of(tenant, module, &files.keys),
     )?;
     let pair = open_engine(
         pair_loader(module_file.to_path_buf(), files.keys.clone(), now_seconds),
         commands_state,
         Vec::new(),
-        numbered(module_audit(listener.clone()), reloads),
+        module_audit(listener.clone()),
         context_of(tenant, module, module_file),
     )?;
     Ok(CommandsRuntime {
