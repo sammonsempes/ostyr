@@ -22,3 +22,5 @@ pub mod scan;
 pub mod skeleton;
 pub mod types;
 pub mod verify;
+#[cfg(target_os = "linux")]
+pub mod writer;

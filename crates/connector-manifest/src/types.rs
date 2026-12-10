@@ -48,3 +48,7 @@ pub type Started = (
     std::process::ChildStdout,
     std::process::ChildStderr,
 );
+
+
+#[cfg(target_os = "linux")]
+pub type WriterFn = fn(&std::path::Path, &std::path::Path, &str) -> std::process::Command;

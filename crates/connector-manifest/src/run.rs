@@ -6,6 +6,7 @@ use crate::package::io_at;
 use crate::reply::{parse_reply, Reply, MAX_REPLY_BYTES};
 use crate::scan::errno_error;
 use crate::types::{LaunchFn, NamerFn, SpawnFn, Started};
+use crate::writer::WriterHost;
 use core_config::trusted_dir::open_trusted_dir;
 use rustix::fs::{statat, AtFlags, FileType};
 use rustix::process::{getegid, geteuid, getgroups};
@@ -89,6 +90,7 @@ pub struct RunHost {
     pub cgroup: CgroupOps,
     pub namer: NamerFn,
     pub programs: Programs,
+    pub writer: WriterHost,
     pub runner_uid: u32,
 }
 
@@ -173,7 +175,7 @@ pub fn check_program(path: &Path, trusted_uid: u32) -> Result<(), ConnectorError
 
 pub fn check_programs(spec: &RunSpec<'_>, host: &RunHost) -> Result<(), ConnectorError> {
     let runtime = match spec.verified.manifest.runtime {
-        Runtime::Native => None,
+        Runtime::Native => Some(&host.writer.program),
         Runtime::Python3 => Some(&host.programs.python),
     };
     [&host.programs.shell, &host.programs.prlimit]
@@ -424,7 +426,7 @@ pub fn run_connector(spec: &RunSpec<'_>, host: &RunHost) -> Result<RunOutcome, C
     let request = build_request(spec)?;
     check_run_user(spec.run_as)?;
     check_programs(spec, host)?;
-    let code = copy_package(spec.verified, spec.package, spec.code_root, host.runner_uid, host.namer)?;
+    let code = copy_package(spec.verified, spec.package, spec.code_root, host.runner_uid, host.namer, &host.writer)?;
     let guard = create_cgroup(spec.cgroup_root, &code.name, host.cgroup.check)?;
     (host.cgroup.limit)(guard.leaf.as_fd(), &spec.limits).map_err(ConnectorError::Pipe)?;
     let reaper = Reaper {
