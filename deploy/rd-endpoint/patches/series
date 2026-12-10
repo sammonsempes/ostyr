@@ -10,3 +10,6 @@
 0010-punch-always-relays.patch .
 0011-intranet-always-relays.patch .
 0012-pin-relay-server.patch .
+0013-no-uuid-in-relay-log.patch .
+0014-no-uuid-in-relay-error-log.patch .
+0015-no-latency-connect.patch libs/hbb_common

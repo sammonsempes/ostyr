@@ -270,9 +270,36 @@ relay_pin_without_log_mutant() {
 }
 report relay_pin_without_log_mutant
 relay_series_order() {
-    [[ "$(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | tail -n 5 | tr '\n' ' ')" == "0008-no-webrtc-answer.patch 0009-no-v6-punch.patch 0010-punch-always-relays.patch 0011-intranet-always-relays.patch 0012-pin-relay-server.patch " ]]
+    [[ "$(cut -d' ' -f1 "$ENDPOINT_DIR/patches/series" | tail -n 8 | tr '\n' ' ')" == "0008-no-webrtc-answer.patch 0009-no-v6-punch.patch 0010-punch-always-relays.patch 0011-intranet-always-relays.patch 0012-pin-relay-server.patch 0013-no-uuid-in-relay-log.patch 0014-no-uuid-in-relay-error-log.patch 0015-no-latency-connect.patch " ]]
 }
 report relay_series_order
+uuid_patch_ok() {
+    [[ "$(grep -c '^@@ ' "$1")" -eq 1 ]] && grep -q '^-.*uuid' "$1" && ! grep -q '^+.*uuid' "$1"
+}
+uuid_log_patches_ok() {
+    uuid_patch_ok "$ENDPOINT_DIR/patches/0013-no-uuid-in-relay-log.patch" && uuid_patch_ok "$ENDPOINT_DIR/patches/0014-no-uuid-in-relay-error-log.patch"
+}
+report uuid_log_patches_ok
+uuid_log_patch_mutants() {
+    local name
+    for name in 0013-no-uuid-in-relay-log 0014-no-uuid-in-relay-error-log; do
+        sed 's/^-\(.*\)uuid/ \1uuid/' "$ENDPOINT_DIR/patches/$name.patch" >"$scratch/uuid-keep.patch"
+        ! uuid_patch_ok "$scratch/uuid-keep.patch" || return 1
+        sed 's/^ \(.*secure,\)$/+            uuid,\n \1/' "$ENDPOINT_DIR/patches/$name.patch" >"$scratch/uuid-add.patch"
+        printf '+            uuid,\n' >>"$scratch/uuid-add.patch"
+        ! uuid_patch_ok "$scratch/uuid-add.patch" || return 1
+    done
+}
+report uuid_log_patch_mutants
+latency_patch_ok() {
+    [[ "$(grep -c '^@@ ' "$1")" -eq 1 ]] && grep -q '^-.*TcpStream::connect(target)' "$1" && ! grep -q '^+.*TcpStream' "$1" && grep -q '^ *async fn test_target\|test_target' "$1"
+}
+report latency_patch_ok "$ENDPOINT_DIR/patches/0015-no-latency-connect.patch"
+latency_patch_mutant() {
+    grep -v '^-.*TcpStream::connect(target)' "$ENDPOINT_DIR/patches/0015-no-latency-connect.patch" >"$scratch/latency-keep.patch"
+    ! latency_patch_ok "$scratch/latency-keep.patch"
+}
+report latency_patch_mutant
 attacks_check_registration_ok() { [[ "$(grep -c '^check "attack [24]: .*registration_connected$' "$1")" -eq 2 ]]; }
 attacks_check_registration() { attacks_check_registration_ok "$TESTS_DIR/net-attacks.sh"; }
 report attacks_check_registration
@@ -283,7 +310,7 @@ attacks_check_registration_mutant() {
 report attacks_check_registration_mutant
 relay_only_cases_present() {
     local case_name
-    for case_name in a b c d e f g h i; do
+    for case_name in a b c d e f g h i j; do
         grep -qF "run_case $case_name" "$TESTS_DIR/net-relay-only.sh" || return 1
     done
 }
@@ -294,7 +321,7 @@ relay_only_case_dropped_mutant() {
 }
 relay_only_cases_present_in() {
     local case_name
-    for case_name in a b c d e f g h i; do
+    for case_name in a b c d e f g h i j; do
         grep -qF "run_case $case_name" "$1" || return 1
     done
 }

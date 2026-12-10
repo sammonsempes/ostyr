@@ -3,10 +3,10 @@
 # RD3B-S2b2b: every punch path takes the relay branch and only the pinned relay is used. The real hbbs on the relay VM is stopped and tests/fake-hbbs.py serves
 # 21116 (UDP and TCP) for one case at a time: a PunchHole (a), a PunchHole with a v6 address (b), one with an offer that does not parse (c), a FetchLocalAddr (d),
 # a PunchHole offering the viewer as relay with relay-server unset (e), a RequestRelay naming the viewer with relay-server set (f), a RequestRelay naming the relay
-# VM with relay-server unset (g), a FetchLocalAddr offering the viewer as relay with relay-server unset (h), the same message with relay-server set, which stock get_relay_server swaps for the pinned relay (i). Each case reads the nftables counters of the endpoint slice, the device logs (counts only) and a capped watch of the device sockets
+# VM with relay-server unset (g), a FetchLocalAddr offering the viewer as relay with relay-server unset (h), the same message with relay-server set, which stock get_relay_server swaps for the pinned relay (i), a PunchHole with hbbr stopped (j: no uuid in any device log, RD3B-S2b2c). Each case reads the nftables counters of the endpoint slice, the device logs (counts only) and a capped watch of the device sockets
 # (a TCP listener or a v6 UDP socket of the binary at any second of the window fails). Then the real hbbs runs without ALWAYS_USE_RELAY, without and with --mask over
 # the lab subnet, and the stock viewer opens one session through it. The device VM gets a 2001:db8::/64 address and a v6 default route (this VM only) so that a v6
-# punch would leave a packet and a socket. <cases> is a subset of "abcdefghir" (default all; r is the real hbbs part), used to run one mutant against its own case. Prints counts and socket lines only; every FAIL makes the exit status non-zero. Every wait is a capped poll.
+# punch would leave a packet and a socket. <cases> is a subset of "abcdefghijr" (default all; j is a PunchHole with hbbr stopped, whose error line must hold no uuid; r is the real hbbs part), used to run one mutant against its own case. Prints counts and socket lines only; every FAIL makes the exit status non-zero. Every wait is a capped poll.
 set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/../../../lab/lib.sh"
@@ -30,11 +30,14 @@ readonly WEBRTC_LOG="failed to create WebRTC answer"
 readonly REFUSAL_LOG="refused a relay: not the pinned relay-server"
 readonly RELAY_DIR="/opt/ostyr/rustdesk"
 readonly HBBS_RUN_SECONDS=900
+readonly RELAY_PORT=21117
 readonly HBBS_UNIT="ostyr-hbbs-test"
+readonly RELAY_ERROR_LOG="Failed to create relay connection for"
+readonly UUID_REGEX='[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}'
 
 task_id="${1:?$USAGE}"
-wanted="${2:-abcdefghir}"
-[[ "$wanted" =~ ^[a-ir]+$ ]] || die "$USAGE"
+wanted="${2:-abcdefghijr}"
+[[ "$wanted" =~ ^[a-jr]+$ ]] || die "$USAGE"
 lab_state="$(state_dir "$task_id")"
 ssh_options=(-i "$lab_state/id_ed25519" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
 failures=0
@@ -88,6 +91,15 @@ delta() {
 
 device_log_count() {
     vm device "sudo grep -r -c -F '$1' /root/.local/share/logs /home/ubuntu/.local/share/logs 2>/dev/null | awk -F: '{n += \$NF} END {print n + 0}'"
+}
+
+uuid_log_count() {
+    vm device "{ sudo grep -r -h -o -E '$UUID_REGEX' /root/.local/share/logs/RustDesk /home/*/.local/share/logs/RustDesk 2>/dev/null; \
+        sudo journalctl -u rustdesk --no-pager --since '$uuid_since' 2>/dev/null | grep -o -E '$UUID_REGEX'; } | wc -l"
+}
+
+expect_no_uuid() {
+    check "$1: no uuid-v4 shaped text in any device log directory or the journal (count $(uuid_log_count))" test "$(uuid_log_count)" -eq 0
 }
 
 tcp_listeners() {
@@ -170,6 +182,7 @@ expect_no_relay_flow() {
     check "case $1: no tcp to port 21117 (delta $(delta hbbr_tcp_21117 "$case_before" "$case_after"))" test "$(delta hbbr_tcp_21117 "$case_before" "$case_after")" -eq 0
 }
 
+uuid_since="$(vm device "date '+%F %T'")"
 say "== setup: v6 address on the device VM, the real hbbs stopped, the fake hbbs copied"
 device_nic="$(vm device "ip -4 -o addr show scope global | awk '{print \$2; exit}'")"
 vm device "sudo ip -6 addr replace $VIEWER_V6_NET dev $device_nic; sudo ip -6 route replace default via $VIEWER_V6_GATEWAY dev $device_nic onlink"
@@ -186,6 +199,7 @@ if wants a; then
     check "case a: the device connected to the pinned relay (21117 delta $(delta hbbr_tcp_21117 "$case_before" "$case_after"))" test "$(delta hbbr_tcp_21117 "$case_before" "$case_after")" -ge 1
     expect_quiet a
     expect_no_listener_no_v6 a
+    expect_no_uuid "case a"
 fi
 
 if wants b; then
@@ -256,6 +270,20 @@ if wants e || wants g || wants f || wants h || wants i; then
     fi
 fi
 
+if wants j; then
+    say "== case j: the pinned relay refuses the connection: the error line names no uuid"
+    vm device "sudo rustdesk --option relay-server ${address[relay]}"
+    vm relay "sudo pkill -x hbbr || true; sleep 2; true"
+    check "case j: hbbr is stopped (no listener on $RELAY_PORT)" test "$(vm relay "sudo ss -H -tlpn 'sport = :$RELAY_PORT' | grep -c hbbr || true")" = 0
+    relay_error_before="$(device_log_count "$RELAY_ERROR_LOG")"
+    run_case j
+    check "case j: the device answered with a RelayResponse (field 19)" test "$(fake_field_lines j 'tcp recv fields [19]')" -ge 1
+    check "case j: the relay connection failed and the device logged it (count $relay_error_before then $(device_log_count "$RELAY_ERROR_LOG"))" \
+        test "$(device_log_count "$RELAY_ERROR_LOG")" -gt "$relay_error_before"
+    expect_no_uuid "case j"
+    vm relay "cd /tmp/m && sudo -b timeout 3600 /opt/ostyr/rustdesk/hbbr -p $RELAY_PORT >>/tmp/m/hbbr-open.log 2>&1 </dev/null; sleep 1"
+fi
+
 start_hbbs() {
     local mask="$1" attempt
     vm relay "sudo systemctl stop $HBBS_UNIT 2>/dev/null || true; sleep 1; sudo systemd-run --unit=$HBBS_UNIT --uid=rustdesk --working-directory=/var/lib/rustdesk \
@@ -293,6 +321,7 @@ open_session() {
     case_after="$(snapshot)"
     expect_no_listener_no_v6 "$label"
     expect_quiet "$label"
+    expect_no_uuid "$label"
     vm viewer "sudo pkill -x rustdesk || true; sleep $SETTLE_SECONDS; true"
 }
 
