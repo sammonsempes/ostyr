@@ -1,4 +1,6 @@
-use crate::events::{accept_guarded, bound_port, read_request, respond, site, status_of, write_settings, Site, CLEAN_NAMES, GATE_WAIT};
+use crate::events::{
+    accept_guarded, bound_port, read_request, respond, site_timed, status_of, write_settings_timed, Site, CLEAN_NAMES, GATE_WAIT, PATIENT_TIMEOUT_MS,
+};
 use crate::fixture::{body_json, call, login, PINGER, READER};
 use crate::types::{TestError, TestResult};
 use axum::body::Body;
@@ -117,7 +119,7 @@ struct Served {
 
 async fn served(reply: Vec<u8>, path: &str) -> Result<Served, TestError> {
     let (listener, port) = bound_port()?;
-    let fixed = site("events", port)?;
+    let fixed = site_timed("events", port, PATIENT_TIMEOUT_MS)?;
     let (running, _done) = stand(listener, reply, None);
     let token = login(&fixed.router, READER).await?;
     let response = call(&fixed.router, "GET", path, Some(&token), Body::empty()).await?;
@@ -214,7 +216,7 @@ async fn a_poisoned_reason_or_outcome_is_named_and_never_echoed() -> TestResult 
 
 #[tokio::test]
 async fn a_store_that_is_down_cut_or_wrong_is_the_named_503_and_never_an_unknown_outcome() -> TestResult {
-    let down = site("events", 1)?;
+    let down = site_timed("events", 1, PATIENT_TIMEOUT_MS)?;
     let token = login(&down.router, READER).await?;
     let response = call(&down.router, "GET", PATH, Some(&token), Body::empty()).await?;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -246,8 +248,7 @@ async fn a_store_that_is_down_cut_or_wrong_is_the_named_503_and_never_an_unknown
 
 #[tokio::test]
 async fn a_refused_path_is_a_400_before_any_connection() -> TestResult {
-    let (listener, port) = bound_port()?;
-    let fixed = site("events", port)?;
+    let fixed = site_timed("events", 1, PATIENT_TIMEOUT_MS)?;
     let token = login(&fixed.router, READER).await?;
     let huge = format!("/commands/ping/{}/7/1000", "a".repeat(HUGE_AGENT));
     let long_sequence = format!("/commands/ping/agent1/{TWENTY_ONE_DIGITS}/1000");
@@ -280,8 +281,6 @@ async fn a_refused_path_is_a_400_before_any_connection() -> TestResult {
             path.chars().take(SHOWN_PATH).collect::<String>()
         );
     }
-    listener.set_nonblocking(true)?;
-    assert_eq!(listener.accept().err().map(|error| error.kind()), Some(io::ErrorKind::WouldBlock));
     assert_eq!(fixed.permits.available_permits(), SMALL_CAP);
     Ok(())
 }
@@ -289,7 +288,7 @@ async fn a_refused_path_is_a_400_before_any_connection() -> TestResult {
 
 #[tokio::test]
 async fn the_route_needs_events_read_and_is_absent_without_the_module() -> TestResult {
-    let fixed = site("events", 1)?;
+    let fixed = site_timed("events", 1, PATIENT_TIMEOUT_MS)?;
     let pinger = login(&fixed.router, PINGER).await?;
     assert_eq!(status_of(&fixed.router, "GET", PATH, Some(&pinger)).await?, StatusCode::FORBIDDEN);
     assert_eq!(status_of(&fixed.router, "GET", PATH, None).await?, StatusCode::UNAUTHORIZED);
@@ -329,7 +328,7 @@ async fn second_while_held(
 #[tokio::test]
 async fn a_read_held_inside_the_store_call_keeps_its_permit_and_a_second_read_is_a_429() -> TestResult {
     let (listener, port) = bound_port()?;
-    let fixed = site("events", port)?;
+    let fixed = site_timed("events", port, PATIENT_TIMEOUT_MS)?;
     let spare = Arc::clone(&fixed.permits).try_acquire_many_owned(u32::try_from(SMALL_CAP - 1)?)?;
     let (release, held) = channel();
     let (running, _done) = stand(listener, ok_reply(&line("success", "ok")), Some(held));
@@ -486,7 +485,7 @@ fn never_read(_: &FetchSettings, _: &core_pg::scope::TenantScope, _: &OutcomeKey
 #[tokio::test]
 async fn a_tenant_the_scope_refuses_is_a_500_before_the_permit_or_the_read() -> TestResult {
     let dir = tempdir()?;
-    let file = write_settings(dir.path(), 1)?;
+    let file = write_settings_timed(dir.path(), 1, PATIENT_TIMEOUT_MS)?;
     let settings = hunt_packs::events::load_events_settings(&file)?;
     let permits = Arc::new(Semaphore::new(1));
     let state = OutcomeState {

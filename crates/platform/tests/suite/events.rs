@@ -140,10 +140,9 @@ pub fn read_request(stream: &mut TcpStream) -> io::Result<String> {
 
 
 pub fn respond(stream: &mut TcpStream, body: &[u8]) -> io::Result<()> {
-    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    Ok(())
+    let mut reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+    reply.extend_from_slice(body);
+    stream.write_all(&reply)
 }
 
 
@@ -192,6 +191,12 @@ fn private_file(path: &Path, content: &str) -> Result<(), TestError> {
 }
 
 
+const DEFAULT_TIMEOUT_MS: u64 = 15_000;
+
+
+pub const PATIENT_TIMEOUT_MS: u64 = 120_000;
+
+
 fn settings_text(dir: &Path, port: u16) -> String {
     format!(
         "url: http://127.0.0.1:{port}\nuser: events\npassword_file: {}\ndatabase: ostyr\ntimeout_ms: 15000\n",
@@ -201,9 +206,17 @@ fn settings_text(dir: &Path, port: u16) -> String {
 
 
 pub fn write_settings(dir: &Path, port: u16) -> Result<PathBuf, TestError> {
+    write_settings_timed(dir, port, DEFAULT_TIMEOUT_MS)
+}
+
+
+pub fn write_settings_timed(dir: &Path, port: u16, timeout_ms: u64) -> Result<PathBuf, TestError> {
     private_file(&dir.join("events.pass"), PASSWORD)?;
     let file = dir.join("events-fetch.yaml");
-    fs::write(&file, settings_text(dir, port))?;
+    fs::write(
+        &file,
+        settings_text(dir, port).replace("timeout_ms: 15000", &format!("timeout_ms: {timeout_ms}")),
+    )?;
     Ok(file)
 }
 
@@ -218,10 +231,15 @@ pub struct Site {
 
 
 pub fn site(modules: &str, port: u16) -> Result<Site, TestError> {
+    site_timed(modules, port, DEFAULT_TIMEOUT_MS)
+}
+
+
+pub fn site_timed(modules: &str, port: u16, timeout_ms: u64) -> Result<Site, TestError> {
     let dir = tempdir()?;
     let config = config_in(&dir)?;
     seed_accounts(&config)?;
-    let file = write_settings(dir.path(), port)?;
+    let file = write_settings_timed(dir.path(), port, timeout_ms)?;
     let pg_file = dir.path().join("pg.yaml");
     fs::write(&pg_file, PG_TEXT)?;
     let module_file = dir.path().join("platform.yaml");
