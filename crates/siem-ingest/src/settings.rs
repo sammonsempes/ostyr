@@ -439,7 +439,7 @@ pub fn open_settings_from(path: PathBuf, baseline: IngestSettings, audit: Box<Sh
         tenant: AUDIT_TENANT.to_owned(),
         module: MODULE.to_owned(),
         target: path.display().to_string(),
-        request_id: RELOAD_REQUEST_ID.to_owned(),
+        origin: RELOAD_REQUEST_ID.to_owned(),
     };
     let engine = open_engine(
         settings_loader(path, baseline),

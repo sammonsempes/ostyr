@@ -903,7 +903,7 @@ pub fn open_reload(
         tenant: state.identity.load().tenant.clone(),
         module: state.identity.load().module.clone(),
         target: module_file.display().to_string(),
-        request_id: RELOAD_REQUEST_ID.to_owned(),
+        origin: RELOAD_REQUEST_ID.to_owned(),
     };
     let startup = settings.config.clone();
     let rewatch_slot = Arc::clone(&setup.rewatch);

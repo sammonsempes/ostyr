@@ -255,7 +255,7 @@ fn undeclared_apply_and_reload_parameters_are_redacted_and_declared_ones_kept() 
         tenant: "t".to_owned(),
         module: "m".to_owned(),
         target: "x".to_owned(),
-        request_id: "r".to_owned(),
+        origin: "r".to_owned(),
     };
     let mut reload = reload_entry(
         &reload_context,
@@ -286,7 +286,7 @@ fn reload_context() -> ReloadContext {
         tenant: "t".to_owned(),
         module: "m".to_owned(),
         target: "x".to_owned(),
-        request_id: "r".to_owned(),
+        origin: "r".to_owned(),
     }
 }
 

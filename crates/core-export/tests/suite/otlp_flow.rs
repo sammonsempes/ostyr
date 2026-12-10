@@ -63,7 +63,7 @@ fn engine_for(path: &Path) -> Result<ReloadEngine<ExportConfig>, Box<dyn std::er
         tenant: "acme".to_string(),
         module: "core-export".to_string(),
         target: path.display().to_string(),
-        request_id: "r".to_string(),
+        origin: "r".to_string(),
     };
     Ok(open_export_engine(path, Box::new(move |entry| append(&log, entry)), context)?)
 }
@@ -88,7 +88,7 @@ fn reloads_are_appended_to_the_audit_file() -> TestResult {
         tenant: "acme".to_string(),
         module: "core-export".to_string(),
         target: path.display().to_string(),
-        request_id: "r".to_string(),
+        origin: "r".to_string(),
     };
     let engine = open_export_engine(&path, audit_into(open_file_log(&audit)?), context)?;
     fs::write(&path, otlp_yaml("http://127.0.0.1:2/v1/logs", dir.path(), ""))?;
@@ -252,7 +252,7 @@ fn the_first_load_is_validated_like_a_reload() -> TestResult {
         tenant: "acme".to_string(),
         module: "core-export".to_string(),
         target: path.display().to_string(),
-        request_id: "r".to_string(),
+        origin: "r".to_string(),
     };
     let audit = || -> Box<SharedAuditFn> {
         let log = genesis_log(io::sink());

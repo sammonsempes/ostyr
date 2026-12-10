@@ -60,7 +60,7 @@ async fn the_merged_route_serves_the_live_reloaded_silences_of_the_caller_tenant
         tenant: "acme".to_owned(),
         module: "platform".to_owned(),
         target: index.display().to_string(),
-        request_id: "test".to_owned(),
+        origin: "test".to_owned(),
     };
     let listener = new_listener();
     let live = Arc::new(open_silence_engine(&index, "acme", fixed_clock, alerts::settings::module_audit(listener.clone()), context)?.0);

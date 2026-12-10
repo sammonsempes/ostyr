@@ -21,7 +21,7 @@ fn run(settings: &Path, channel_file: &Path) -> Result<usize, Box<dyn std::error
         tenant: "acme".to_string(),
         module: "oncall".to_string(),
         target: settings.display().to_string(),
-        request_id: "example".to_string(),
+        origin: "example".to_string(),
     };
     let engine = open_settings_engine(settings, Box::new(move |entry| append(&log, entry)), context)?;
     let channel = load_channel(channel_file)?;

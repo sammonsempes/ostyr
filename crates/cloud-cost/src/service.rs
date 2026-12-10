@@ -206,7 +206,7 @@ pub fn open_live(file: &Path, baseline: ServiceSettings, audit: Box<SharedAuditF
         tenant: AUDIT_TENANT.to_owned(),
         module: MODULE.to_owned(),
         target: file.display().to_string(),
-        request_id: SETTINGS_REQUEST.to_owned(),
+        origin: SETTINGS_REQUEST.to_owned(),
     };
     open_engine(live_loader(file.to_path_buf(), baseline), live_state, Vec::new(), audit, context)
 }

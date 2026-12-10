@@ -293,7 +293,7 @@ pub fn open_service_settings_from(
         tenant: baseline.tenant.clone(),
         module: MODULE.to_owned(),
         target: file.display().to_string(),
-        request_id: SETTINGS_REQUEST.to_owned(),
+        origin: SETTINGS_REQUEST.to_owned(),
     };
     open_engine(settings_loader(file.to_path_buf(), baseline), settings_state, Vec::new(), audit, context)
 }

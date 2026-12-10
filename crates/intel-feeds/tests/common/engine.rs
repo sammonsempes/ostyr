@@ -13,7 +13,7 @@ pub fn context() -> ReloadContext {
         tenant: "example".to_owned(),
         module: "intel-feeds".to_owned(),
         target: "feeds.yaml".to_owned(),
-        request_id: "intel-feeds-reload".to_owned(),
+        origin: "intel-feeds-reload".to_owned(),
     }
 }
 

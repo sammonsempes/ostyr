@@ -155,7 +155,7 @@ fn context() -> ReloadContext {
         tenant: "example".to_owned(),
         module: "pg".to_owned(),
         target: "pg.yaml".to_owned(),
-        request_id: "reload".to_owned(),
+        origin: "reload".to_owned(),
     }
 }
 

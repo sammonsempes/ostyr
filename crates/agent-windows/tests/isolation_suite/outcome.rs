@@ -65,7 +65,7 @@ fn context() -> ReloadContext {
         tenant: "lab".to_owned(),
         module: COMMAND_MODULE.to_owned(),
         target: "settings.yaml".to_owned(),
-        request_id: "reload".to_owned(),
+        origin: "reload".to_owned(),
     }
 }
 

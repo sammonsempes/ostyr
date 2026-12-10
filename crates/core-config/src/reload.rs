@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use time::OffsetDateTime;
 use tracing::{error, info};
+use uuid::Uuid;
 
 
 pub const RELOAD_ACTION: &str = "config.reload";
@@ -109,7 +110,7 @@ pub struct ReloadContext {
     pub tenant: String,
     pub module: String,
     pub target: String,
-    pub request_id: String,
+    pub origin: String,
 }
 
 
@@ -196,6 +197,9 @@ pub fn module_state(config: &ModuleConfig) -> ConfigState {
 
 
 pub fn reload_entry(context: &ReloadContext, outcome: Outcome, parameters: [(&str, String); PARAMETER_COUNT]) -> NewEntry {
+    let request_id = Uuid::new_v4().to_string();
+    let origin = context.origin.as_str();
+    info!(request_id = request_id.as_str(), origin, "reload record issued");
     NewEntry {
         timestamp: OffsetDateTime::now_utc(),
         actor: Actor {
@@ -207,7 +211,7 @@ pub fn reload_entry(context: &ReloadContext, outcome: Outcome, parameters: [(&st
         action: RELOAD_ACTION.to_owned(),
         target: context.target.clone(),
         outcome,
-        request_id: context.request_id.clone(),
+        request_id,
         justification: None,
         parameters: parameters
             .into_iter()

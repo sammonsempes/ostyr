@@ -155,7 +155,7 @@ fn rig() -> Result<Rig, Box<dyn Error>> {
         tenant: "example".to_owned(),
         module: "hunt-packs".to_owned(),
         target: "hunt.yaml".to_owned(),
-        request_id: "hunt-reload".to_owned(),
+        origin: "hunt-reload".to_owned(),
     };
     let engine = open_hunt(
         file,
@@ -521,7 +521,7 @@ fn a_file_changed_during_the_reload_is_not_remembered_as_refused() -> TestResult
         tenant: "example".to_owned(),
         module: "hunt-packs".to_owned(),
         target: "hunt.yaml".to_owned(),
-        request_id: "hunt-reload".to_owned(),
+        origin: "hunt-reload".to_owned(),
     };
     let log = genesis_log(io::sink());
     let engine = open_hunt(

@@ -193,7 +193,7 @@ fn context() -> ReloadContext {
         tenant: TENANT.to_owned(),
         module: "net-topology".to_owned(),
         target: "net-topology.yaml".to_owned(),
-        request_id: "reload".to_owned(),
+        origin: "reload".to_owned(),
     }
 }
 

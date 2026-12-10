@@ -151,7 +151,7 @@ fn engine_for(path: &Path) -> Result<ReloadEngine<ExportConfig>, Box<dyn std::er
         tenant: "acme".to_string(),
         module: "core-export".to_string(),
         target: path.display().to_string(),
-        request_id: "r".to_string(),
+        origin: "r".to_string(),
     };
     Ok(open_export_engine(path, Box::new(move |entry| append(&log, entry)), context)?)
 }

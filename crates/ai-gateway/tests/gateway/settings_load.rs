@@ -166,7 +166,7 @@ fn context() -> ReloadContext {
         tenant: "example".to_owned(),
         module: "ai-gateway".to_owned(),
         target: "ai.yaml".to_owned(),
-        request_id: "ai-reload".to_owned(),
+        origin: "ai-reload".to_owned(),
     }
 }
 

@@ -1018,7 +1018,7 @@ fn reload_context(fx: &Fixture) -> ReloadContext {
         tenant: "acme".to_owned(),
         module: "example".to_owned(),
         target: fx.config.audit_log.display().to_string(),
-        request_id: "reload".to_owned(),
+        origin: "reload".to_owned(),
     }
 }
 

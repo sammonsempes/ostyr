@@ -128,7 +128,7 @@ pub fn reload_context(settings_file: &Path) -> ReloadContext {
         tenant: PLATFORM_TENANT.to_owned(),
         module: RELOAD_ACTOR.to_owned(),
         target: settings_file.display().to_string(),
-        request_id: RELOAD_REQUEST_ID.to_owned(),
+        origin: RELOAD_REQUEST_ID.to_owned(),
     }
 }
 

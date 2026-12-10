@@ -548,7 +548,7 @@ fn logged(isolate: agent_windows::types::IsolateWithFn, listing: agent_windows::
                 tenant: "lab".to_owned(),
                 module: "agent_windows_command".to_owned(),
                 target: "settings.yaml".to_owned(),
-                request_id: "reload".to_owned(),
+                origin: "reload".to_owned(),
             },
             isolation,
             restart: Arc::new(tokio::sync::Notify::new()),

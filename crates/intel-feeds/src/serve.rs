@@ -196,7 +196,7 @@ pub fn reload_context(target: &str) -> ReloadContext {
         tenant: AUDIT_TENANT.to_owned(),
         module: MODULE.to_owned(),
         target: target.to_owned(),
-        request_id: REQUEST_ID.to_owned(),
+        origin: REQUEST_ID.to_owned(),
     }
 }
 

@@ -38,7 +38,7 @@ fn start(policy_file: &str, audit_file: &str) -> Result<(), Box<dyn Error>> {
         tenant: "example".to_owned(),
         module: "policy-validator".to_owned(),
         target: policy_file.to_owned(),
-        request_id: "validator-demo-reload".to_owned(),
+        origin: "validator-demo-reload".to_owned(),
     };
     let engine = Arc::new(open_validator(
         PathBuf::from(policy_file),

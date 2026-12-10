@@ -17,7 +17,7 @@ pub fn context() -> ReloadContext {
         tenant: "example".to_owned(),
         module: "siem".to_owned(),
         target: "module.yaml".to_owned(),
-        request_id: "config-reload".to_owned(),
+        origin: "config-reload".to_owned(),
     }
 }
 

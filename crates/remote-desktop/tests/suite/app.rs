@@ -246,7 +246,7 @@ fn the_audit_log_has_one_writer_and_shared_audit_appends_declared_keys() -> Test
         action: "remote_desktop.relay.test".to_owned(),
         target: context.target.clone(),
         outcome: core_audit::model::Outcome::Success,
-        request_id: context.request_id.clone(),
+        request_id: context.origin.clone(),
         justification: None,
         parameters: [("count".to_owned(), "1".to_owned()), ("secret".to_owned(), "hidden-value".to_owned())]
             .into_iter()

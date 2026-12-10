@@ -133,7 +133,7 @@ fn context() -> ReloadContext {
         tenant: TENANT.to_owned(),
         module: "status_page".to_owned(),
         target: "settings.yaml".to_owned(),
-        request_id: "test".to_owned(),
+        origin: "test".to_owned(),
     }
 }
 

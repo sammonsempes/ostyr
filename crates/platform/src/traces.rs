@@ -126,7 +126,7 @@ pub fn context_of(tenant: &str, module: &str, file: &Path) -> ReloadContext {
         tenant: tenant.to_owned(),
         module: module.to_owned(),
         target: file.display().to_string(),
-        request_id: STARTUP_REQUEST.to_owned(),
+        origin: STARTUP_REQUEST.to_owned(),
     }
 }
 

@@ -73,7 +73,7 @@ fn context() -> ReloadContext {
         tenant: TENANT.to_owned(),
         module: "remote-shell".to_owned(),
         target: FILE.to_owned(),
-        request_id: "agent-map-reload".to_owned(),
+        origin: "agent-map-reload".to_owned(),
     }
 }
 

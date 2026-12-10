@@ -142,7 +142,7 @@ pub fn context_for(path: &Path, section: &str) -> ReloadContext {
         tenant: AUDIT_TENANT.to_owned(),
         module: MODULE.to_owned(),
         target: format!("{} {section}", path.display()),
-        request_id: RELOAD_REQUEST_ID.to_owned(),
+        origin: RELOAD_REQUEST_ID.to_owned(),
     }
 }
 

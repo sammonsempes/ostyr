@@ -193,7 +193,7 @@ fn rig(text: &str) -> Result<Rig, Box<dyn Error + Send + Sync>> {
             tenant: core_audit::tenant::PLATFORM_TENANT.to_owned(),
             module: "event-gateway".to_owned(),
             target: path.display().to_string(),
-            request_id: "test".to_owned(),
+            origin: "test".to_owned(),
         },
     )?);
     let gateway = Arc::new(new_gateway(Arc::clone(&engine)));
@@ -980,7 +980,7 @@ fn a_first_settings_file_that_does_not_parse_is_refused() -> TestResult {
         tenant: core_audit::tenant::PLATFORM_TENANT.to_owned(),
         module: "event-gateway".to_owned(),
         target: path.display().to_string(),
-        request_id: "test".to_owned(),
+        origin: "test".to_owned(),
     };
     let log = genesis_log(io::sink());
     let outcome = open_settings(

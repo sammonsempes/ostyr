@@ -39,7 +39,7 @@ fn context() -> ReloadContext {
         tenant: "example".to_owned(),
         module: "sbom".to_owned(),
         target: "syft.yaml".to_owned(),
-        request_id: "sbom-reload".to_owned(),
+        origin: "sbom-reload".to_owned(),
     }
 }
 

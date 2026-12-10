@@ -10,6 +10,7 @@ mod module_tenant;
 mod plan;
 mod reload;
 mod reload_cli;
+mod request_id;
 mod rfc3339;
 mod rfc3339_count;
 mod schema;

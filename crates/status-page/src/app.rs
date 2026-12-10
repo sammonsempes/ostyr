@@ -74,7 +74,7 @@ pub fn reload_context(file: &AppFile, tenant: &str) -> ReloadContext {
         tenant: tenant.to_owned(),
         module: APP_MODULE.to_owned(),
         target: file.settings_file.display().to_string(),
-        request_id: "settings-reload".to_owned(),
+        origin: "settings-reload".to_owned(),
     }
 }
 

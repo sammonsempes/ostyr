@@ -285,7 +285,7 @@ pub fn service_context(settings_file: &Path) -> ReloadContext {
         tenant: AUDIT_TENANT.to_owned(),
         module: MODULE_NAME.to_owned(),
         target: absolute_target(settings_file).display().to_string(),
-        request_id: format!("{ACTOR_ID}-reload"),
+        origin: format!("{ACTOR_ID}-reload"),
     }
 }
 

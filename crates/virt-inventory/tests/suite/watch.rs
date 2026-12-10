@@ -39,7 +39,7 @@ fn context() -> ReloadContext {
         tenant: "all".to_owned(),
         module: "virt-inventory".to_owned(),
         target: "watch".to_owned(),
-        request_id: "watch".to_owned(),
+        origin: "watch".to_owned(),
     }
 }
 

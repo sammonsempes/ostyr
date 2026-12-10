@@ -190,7 +190,7 @@ pub async fn engine_for(port: u16, ca_pem: &str, extra: &str) -> Result<(Arc<Rel
         tenant: "acme".to_owned(),
         module: "cmdb".to_owned(),
         target: settings_file.display().to_string(),
-        request_id: "test".to_owned(),
+        origin: "test".to_owned(),
     };
     let engine = Arc::new(open_settings(settings_file, Box::new(move |entry| append(&log, entry)), context)?);
     Ok((engine, dir))

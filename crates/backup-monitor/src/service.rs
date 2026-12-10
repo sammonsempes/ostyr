@@ -297,7 +297,7 @@ pub fn open_service_settings_from(
         tenant: AUDIT_TENANT.to_owned(),
         module: MODULE.to_owned(),
         target: file.display().to_string(),
-        request_id: SETTINGS_REQUEST.to_owned(),
+        origin: SETTINGS_REQUEST.to_owned(),
     };
     open_engine(
         settings_loader(file.to_path_buf(), baseline, read),
@@ -364,7 +364,7 @@ pub fn open_declarations_engine(file: &Path, pinned: &str, audit: Box<SharedAudi
         tenant: AUDIT_TENANT.to_owned(),
         module: MODULE.to_owned(),
         target: file.display().to_string(),
-        request_id: DECLARATIONS_REQUEST.to_owned(),
+        origin: DECLARATIONS_REQUEST.to_owned(),
     };
     open_engine(
         declarations_loader(file.to_path_buf(), pinned.to_owned()),
