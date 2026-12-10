@@ -26,6 +26,11 @@ readonly BUILD_TIMEOUT=5400
 readonly POLL_ATTEMPTS=90
 readonly POLL_PAUSE_SECONDS=10
 readonly HOST_STAGE=/srv/t1059-stage
+readonly LAB_NO_PROXY=172.29.0.0/16
+readonly PINS_FILE="$REPO_DIR/lab/images/pins.tsv"
+readonly DOWNLOAD_ROWS=(waf-go waf-crowdsec-deb)
+readonly HOST_DOWNLOADS="$REPO_DIR/target/v0-flow-downloads"
+readonly SERVER_DOWNLOADS=/srv/ostyr/target/deploy-compose/downloads
 readonly CLIENT_DIR=/home/ubuntu/v0
 readonly COMPOSE_DIR=/srv/ostyr/deploy/compose
 readonly REFUSED_LINE='revoked agent certificate refused serial='
@@ -153,7 +158,7 @@ prep_docker_proxy() {
     local proxy services
     proxy="$(server 'sed -n "s/^http_proxy=//p" /etc/environment')"
     services="$(sed -n 's/^  \([a-z0-9]*\):$/\1/p' "$REPO_DIR/deploy/compose/compose.yaml" | grep -vx default | paste -sd, -)"
-    server "sudo install -d -m 0700 /root/.docker && printf '{\"proxies\":{\"default\":{\"httpProxy\":\"%s\",\"httpsProxy\":\"%s\",\"noProxy\":\"localhost,127.0.0.1,%s\"}}}\n' '$proxy' '$proxy' '$services' | sudo tee /root/.docker/config.json >/dev/null"
+    server "sudo install -d -m 0700 /root/.docker && printf '{\"proxies\":{\"default\":{\"httpProxy\":\"%s\",\"httpsProxy\":\"%s\",\"noProxy\":\"localhost,127.0.0.1,%s,%s\"}}}\n' '$proxy' '$proxy' '$LAB_NO_PROXY' '$services' | sudo tee /root/.docker/config.json >/dev/null"
     server 'sudo test -s /root/.docker/config.json'
 }
 
@@ -164,6 +169,35 @@ prep_tree() {
     tar -C "$REPO_DIR" --null -T "$list" -cf - | server_stdin 'sudo install -d -m 0755 /srv/ostyr && sudo tar -C /srv/ostyr -xpf - --no-same-owner'
     rm -f "$list"
     server 'sudo chown -R root:root /srv/ostyr && sudo chmod -R go-w /srv/ostyr'
+}
+
+pin_field() {
+    awk -F'\t' -v row="$1" -v field="$2" '$1 == row {print $field}' "$PINS_FILE"
+}
+
+seed_download() {
+    local row="$1" sha256 name url file
+    sha256="$(pin_field "$row" 2)"
+    name="$(pin_field "$row" 3)"
+    url="$(pin_field "$row" 5)"
+    [[ -n "$sha256" && -n "$name" && -n "$url" ]] || fail "lab/images/pins.tsv has no complete row $row"
+    file="$HOST_DOWNLOADS/$name"
+    install -d -m 0700 "$HOST_DOWNLOADS"
+    [[ -f "$file" ]] || { timeout "$COPY_TIMEOUT" curl --fail --silent --show-error --location --output "$file.part" "$url" && mv "$file.part" "$file"; }
+    if [[ "$(sha256sum "$file" | cut -d' ' -f1)" != "$sha256" ]]; then
+        rm -f "$file"
+        fail "$name does not match the SHA-256 pinned for $row in lab/images/pins.tsv, deleted"
+    fi
+    server_stdin "sudo install -d -m 0755 $SERVER_DOWNLOADS && sudo tee $SERVER_DOWNLOADS/$name >/dev/null" <"$file"
+    server "test \"\$(sha256sum $SERVER_DOWNLOADS/$name | cut -d' ' -f1)\" = $sha256"
+    printf 'ok   %s seeded and checked against %s\n' "$name" "$row"
+}
+
+prep_downloads() {
+    local row
+    for row in "${DOWNLOAD_ROWS[@]}"; do
+        seed_download "$row"
+    done
 }
 
 prep_endpoint_alias() {
@@ -323,6 +357,7 @@ step prep_requirements prep_requirements
 step prep_rust prep_rust
 step prep_docker_proxy prep_docker_proxy
 step prep_tree prep_tree
+step prep_downloads prep_downloads
 step prep_endpoint_alias prep_endpoint_alias
 step "1 install the server" install_server
 step "2 issue the enrolment bundle" issue_bundle
