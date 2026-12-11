@@ -23,6 +23,10 @@ pub type FillFn = fn(&mut [u8]) -> Result<(), getrandom::Error>;
 pub type Nonce = [u8; NONCE_LENGTH];
 
 
+/// A signing key's `(not_before, not_after)` window in seconds.
+pub type KeyWindow = (u64, u64);
+
+
 pub type BoxRead = Box<dyn AsyncRead + Send + Unpin>;
 
 

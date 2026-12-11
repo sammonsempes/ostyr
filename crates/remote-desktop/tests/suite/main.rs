@@ -6,6 +6,7 @@ mod claims;
 mod cli;
 mod common;
 mod copy;
+mod device;
 mod frame;
 mod gate;
 mod gate_io;
