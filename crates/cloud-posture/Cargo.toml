@@ -10,6 +10,7 @@ alerts = { version = "0.0.0", path = "../alerts" }
 axum = "0.8"
 base64 = "0.22"
 core-api = { version = "0.0.0", path = "../core-api" }
+core-audit = { version = "0.0.0", path = "../core-audit" }
 core-auth = { version = "0.0.0", path = "../core-auth" }
 core-config = { version = "0.0.0", path = "../core-config" }
 core-pg = { version = "0.0.0", path = "../core-pg" }
@@ -38,7 +39,6 @@ rustix = { version = "1.1", features = ["process", "fs"] }
 workspace = true
 
 [dev-dependencies]
-core-audit = { version = "0.0.0", path = "../core-audit" }
 pg-fake = { version = "0.0.0", path = "../pg-fake" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 regex = "1"
