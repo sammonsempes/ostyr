@@ -13,14 +13,19 @@ use crate::store::{store_report, StoreOutcome, MIGRATIONS, MIGRATION_NAMESPACE};
 use crate::tags::load_tags_with;
 use crate::types::{Executor, HangupFn, Hangups, InterruptFn, InterruptWait, MidRead, RoundResult, ServiceFuture, StopWatchFn, WaitFn};
 use alerts::pg::pg_executor;
+use alerts::types::RowFuture;
 use core_audit::log::open_file_log;
-use core_config::heartbeat::{beat, remove_stale, HeartbeatState, HEARTBEAT_PERIOD_SECONDS};
+use core_config::heartbeat::{
+    beat_if_reached, next_verdict, next_wait, record_result, remove_stale, round_start, round_verdict, HeartbeatState, RoundRecord, StoreName,
+    VerdictState, HEARTBEAT_PERIOD_SECONDS,
+};
 use core_config::parse::read_file;
 use core_config::reload::{current_config, ReloadEngine};
 use core_config::watch::{stop_watcher, watch_files};
 use core_pg::connect::connect;
 use core_pg::error::PgError;
 use core_pg::migrate::migrate;
+use core_pg::scope::TenantScope;
 use core_pg::settings::{parse_settings as parse_pg_settings, PgSettings};
 use std::error::Error;
 use std::fmt::Display;
@@ -28,7 +33,7 @@ use std::future::pending;
 use std::io::{self, stderr, stdout};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use time::OffsetDateTime;
 use tokio::task::spawn_blocking;
@@ -301,6 +306,7 @@ pub async fn serve(
         let mut heartbeat = Heartbeat {
             path: current_config(engine).heartbeat_file.clone(),
             state: HeartbeatState::default(),
+            verdict: VerdictState::default(),
         };
         touch_heartbeat(&mut heartbeat);
         run_rounds(rounds, engine, pg, wait, interrupt, interrupted, &mut heartbeat).await
@@ -377,13 +383,14 @@ pub async fn run_until_interrupt(
 pub struct Heartbeat {
     pub path: Option<PathBuf>,
     pub state: HeartbeatState,
+    pub verdict: VerdictState,
 }
 
 
-/// One touch of the heartbeat file, if one is configured; a failure is logged on change and never stops the service.
+/// One touch of the heartbeat file, if one is configured and the last round reached PostgreSQL; a failure is logged on change and never stops the service.
 pub fn touch_heartbeat(heartbeat: &mut Heartbeat) {
     if let Some(path) = &heartbeat.path {
-        heartbeat.state = beat(path, SystemTime::now(), heartbeat.state);
+        heartbeat.state = beat_if_reached(path, SystemTime::now(), heartbeat.state, heartbeat.verdict.verdict);
     }
 }
 
@@ -411,7 +418,7 @@ pub async fn wait_beating(wait: WaitFn, interval: Duration, interrupted: &mut In
 }
 
 
-/// A failed round is logged and the next one waits for the interval, so a broken database never makes a hot loop; each finished round touches the heartbeat.
+/// A failed round is logged and the next one waits for the interval, so a broken database never makes a hot loop; a round that reached PostgreSQL touches the heartbeat, one that did not pauses it and retries within `UNREACHED_RETRY_SECONDS`.
 pub async fn run_rounds(
     rounds: u64,
     engine: &ReloadEngine<AttackSettings>,
@@ -425,16 +432,20 @@ pub async fn run_rounds(
     let mut done = 0;
     while !stopped && done < rounds.min(ROUNDS) {
         let live = current_config(engine);
+        let record = Mutex::new(round_start());
         let round: ServiceFuture<'_> = Box::pin(async {
-            report(&one_round(pg, &live).await);
+            report(&one_round_recorded(pg, &live, &record).await);
             Ok(())
         });
         stopped = run_until_interrupt("round", round, interrupt, interrupted).await?;
         done += 1;
         if !stopped {
+            let finished = *record.lock().unwrap_or_else(PoisonError::into_inner);
+            heartbeat.verdict = next_verdict(heartbeat.verdict, round_verdict(&finished, heartbeat.verdict.verdict));
             touch_heartbeat(heartbeat);
             let next = current_config(engine);
-            stopped = wait_beating(wait, Duration::from_secs(next.interval_seconds), interrupted, heartbeat).await?;
+            let interval = next_wait(heartbeat.verdict.verdict, Duration::from_secs(next.interval_seconds));
+            stopped = wait_beating(wait, interval, interrupted, heartbeat).await?;
         }
     }
     Ok(())
@@ -509,8 +520,36 @@ pub async fn tenant_round(exec: Executor<'_, '_>, entry: &TenantEntry, limits: L
 
 /// One connection, then every tenant in turn; a tenant that fails is recorded and the others still run.
 pub async fn one_round(pg: &PgSettings, live: &AttackSettings) -> RoundResult {
-    let client = connect(pg).await?;
-    let exec = pg_executor(&client, Duration::from_secs(live.deadline_seconds));
+    one_round_recorded(pg, live, &Mutex::new(round_start())).await
+}
+
+
+/// Notes the result of one PostgreSQL statement in the round record.
+pub fn note_statement<Value, Failure>(record: &Mutex<RoundRecord>, result: &Result<Value, Failure>) {
+    record_result(&mut record.lock().unwrap_or_else(PoisonError::into_inner), StoreName::Pg, result);
+}
+
+
+/// The executor that notes every statement result in the round record, whatever the answer.
+pub fn recording_executor<'a>(
+    inner: impl Fn(TenantScope, &'static str, Vec<String>) -> RowFuture<'a> + 'a,
+    record: &'a Mutex<RoundRecord>,
+) -> impl Fn(TenantScope, &'static str, Vec<String>) -> RowFuture<'a> + 'a {
+    move |scope, sql, params| -> RowFuture<'a> {
+        let pending = inner(scope, sql, params);
+        Box::pin(async move {
+            let result = pending.await;
+            note_statement(record, &result);
+            result
+        })
+    }
+}
+
+
+/// `one_round` that records a refused connect and every statement result; a tenant refused before any store call records nothing.
+pub async fn one_round_recorded(pg: &PgSettings, live: &AttackSettings, record: &Mutex<RoundRecord>) -> RoundResult {
+    let client = connect(pg).await.inspect_err(|_| note_statement::<(), ()>(record, &Err(())))?;
+    let exec = recording_executor(pg_executor(&client, Duration::from_secs(live.deadline_seconds)), record);
     let limits = Limits {
         max_depth: live.max_depth,
         max_paths: live.max_paths,
