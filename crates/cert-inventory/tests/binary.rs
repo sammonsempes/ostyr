@@ -10,9 +10,9 @@ use cert_inventory::error::{InventoryStoreError, RoundError};
 use cert_inventory::model::{CertRecord, FoundCert, KeyType, ScanOutcome, SkipCounts, StoreCounts};
 use cert_inventory::serve::{
     block_on_with_grace, boxed_reload_audit, by_path, encoded, failure_class, gap_text, gaps_of, is_host, listen_for_signals, load_settings,
-    one_round, one_round_recorded, open_cert_settings_from, pause, pg_called, pg_digest, progress_of, report, serve_then_quiesce, settings_state,
-    start, start_only_changed, start_only_field, sum_counts, wait_beating, Heartbeat, ReloadThread, RoundGaps, RoundReport, MAX_DEADLINE_SECONDS,
-    MAX_HOST_BYTES, MAX_INTERVAL_SECONDS, MIN_INTERVAL_SECONDS, UNKNOWN_CLASS,
+    note_scan_delivery, one_round, one_round_recorded, one_round_spawned, open_cert_settings_from, pause, pg_called, pg_digest, progress_of, report,
+    scan_job_on_thread, serve_then_quiesce, settings_state, start, start_only_changed, start_only_field, sum_counts, wait_beating, Heartbeat, Hooks,
+    ReloadThread, RoundGaps, RoundReport, MAX_DEADLINE_SECONDS, MAX_HOST_BYTES, MAX_INTERVAL_SECONDS, MIN_INTERVAL_SECONDS, UNKNOWN_CLASS,
 };
 use cert_inventory::store::PROBE_SQL;
 use cert_inventory::types::{InterruptFn, InterruptWait, StopWatchFn, WaitFn};
@@ -21,6 +21,8 @@ use core_config::heartbeat::{
     record_call, round_start, round_verdict, unreached_only, HeartbeatState, RoundRecord, StoreName, Verdict, VerdictState,
 };
 use core_config::reload::{reload, ReloadOutcome};
+use core_config::thread::{spawn_job_named, ThreadRefused};
+use core_config::types::JobSpawnFn;
 use core_pg::error::PgError;
 use core_pg::scope::tenant_scope;
 use core_pg::settings::load_settings as load_pg_settings;
@@ -1424,8 +1426,11 @@ async fn the_service_waits_for_a_reload_in_flight_before_it_returns() -> TestRes
                     1,
                     &service_engine,
                     &pg,
-                    instant,
-                    at_once,
+                    Hooks {
+                        wait: instant,
+                        interrupt: at_once,
+                        spawn: spawn_job_named,
+                    },
                     &mut interrupted,
                 )),
                 Duration::ZERO,
@@ -1488,9 +1493,11 @@ fn store_failure(path_index: usize, source: PgError) -> RoundError {
 
 #[tokio::test]
 async fn every_failure_has_a_fixed_class_and_its_progress() -> TestResult {
-    let task = tokio::spawn(pending::<()>());
-    task.abort();
-    let join = RoundError::Scan(task.await.err().ok_or("expected a join error")?);
+    let join = RoundError::ScanRefused(ThreadRefused {
+        thread: "cert-scan",
+        kind: io::ErrorKind::WouldBlock,
+    });
+    let lost = RoundError::ScanLost;
     let connect = RoundError::Pg(PgError::InvalidTenant);
     let unknown = store_failure(1, PgError::ClientDeadline { seconds: 1 });
     let refused = store_failure(1, PgError::InvalidTenant);
@@ -1500,7 +1507,9 @@ async fn every_failure_has_a_fixed_class_and_its_progress() -> TestResult {
         source: Box::new(InventoryStoreError::BadRow { column: 0 }),
     };
     assert_eq!(failure_class(&bad_answer), UNKNOWN_CLASS);
-    assert_eq!(failure_class(&join), "scan_task");
+    assert_eq!(failure_class(&join), "scan_refused");
+    assert_eq!(failure_class(&lost), "scan_lost");
+    assert_eq!(progress_of(&lost), (Some(0), StoreCounts::default()));
     assert_eq!(failure_class(&connect), "connect");
     assert_eq!(failure_class(&unknown), UNKNOWN_CLASS);
     assert_eq!(failure_class(&refused), "store");
@@ -2375,5 +2384,179 @@ fn pg_called_reads_the_called_flag_of_the_postgres_slot_only() -> TestResult {
     let ok_call = Mutex::new(round_start());
     record_call(&mut *ok_call.lock().map_err(|_| "poisoned")?, StoreName::Pg, true);
     assert!(pg_called(&ok_call));
+    Ok(())
+}
+
+
+const OS_MARKER: &str = "OS-TEXT-MARKER";
+
+
+const PANIC_MARKER: &str = "PANIC-PAYLOAD-MARKER";
+
+
+const THREE_ROUNDS: u64 = 3;
+
+
+const SPAWN_ATTEMPTS: usize = 2;
+
+
+static SPAWN_CALLS: Semaphore = Semaphore::const_new(0);
+
+
+static REFUSALS_LEFT: Semaphore = Semaphore::const_new(1);
+
+
+static DROP_CALLS: Semaphore = Semaphore::const_new(0);
+
+
+static LOST_SIGNAL: LazyLock<Notify> = LazyLock::new(Notify::new);
+
+
+fn finished_thread() -> io::Result<std::thread::JoinHandle<()>> {
+    Ok(std::thread::spawn(|| ()))
+}
+
+
+fn refuse_first(name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<std::thread::JoinHandle<()>> {
+    SPAWN_CALLS.add_permits(1);
+    if REFUSALS_LEFT.try_acquire().map(|permit| permit.forget()).is_ok() {
+        Err(io::Error::new(io::ErrorKind::WouldBlock, OS_MARKER))
+    } else {
+        spawn_job_named(name, job)
+    }
+}
+
+
+fn refuse_always(_name: &'static str, _job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<std::thread::JoinHandle<()>> {
+    Err(io::Error::new(io::ErrorKind::WouldBlock, OS_MARKER))
+}
+
+
+fn drop_job(_name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<std::thread::JoinHandle<()>> {
+    DROP_CALLS.add_permits(1);
+    drop(job);
+    LOST_SIGNAL.notify_one();
+    finished_thread()
+}
+
+
+fn panic_inline(_name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<std::thread::JoinHandle<()>> {
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+    assert!(caught.is_err());
+    finished_thread()
+}
+
+
+fn panicking_scan(_settings: &cert_inventory::scan::ScanSettings) -> ScanOutcome {
+    std::panic::resume_unwind(Box::new(PANIC_MARKER))
+}
+
+
+fn lost_signal() -> io::Result<InterruptWait> {
+    Ok(Box::pin(async {
+        LOST_SIGNAL.notified().await;
+        Ok(())
+    }))
+}
+
+
+async fn serve_with_spawn(
+    spawn: JobSpawnFn,
+    rounds: u64,
+    interrupt: InterruptFn,
+) -> Result<(Result<(), String>, String), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(storing()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let baseline = load_settings(&settings_file)?;
+    let pg_text = fs::read_to_string(&baseline.pg_settings)?;
+    let pg = load_pg_settings(&baseline.pg_settings)?;
+    let audit = boxed_reload_audit(open_file_log(&baseline.audit_file)?);
+    let engine = open_cert_settings_from(&settings_file, baseline, pg_digest(&pg_text), audit)?;
+    let (sender, receiver) = std::sync::mpsc::channel::<()>();
+    let mut interrupted = interrupt()?;
+    let hooks = Hooks {
+        wait: instant,
+        interrupt,
+        spawn,
+    };
+    let (ended, log) = captured_async(serve_then_quiesce(stop_signal(sender), rounds, &engine, &pg, hooks, &mut interrupted)).await?;
+    receiver.recv_timeout(HANG_GUARD)?;
+    drop(fake);
+    Ok((ended.map_err(|error| error.to_string()), log))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_scan_thread_fails_that_round_only_and_the_next_round_runs() -> TestResult {
+    let (ended, log) = serve_with_spawn(refuse_first, SPAWN_ATTEMPTS as u64, never).await?;
+    assert_eq!(ended, Ok(()), "{log}");
+    assert_eq!(SPAWN_CALLS.available_permits(), SPAWN_ATTEMPTS, "{log}");
+    assert_eq!(log.matches("scan round failed").count(), 1, "{log}");
+    assert!(log.contains("scan_refused"), "{log}");
+    assert_eq!(log.matches("scan round stored").count(), 1, "{log}");
+    assert!(!log.contains(OS_MARKER), "{log}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_scan_job_is_a_named_failure_and_the_interrupt_after_it_ends_the_service() -> TestResult {
+    let (ended, log) = serve_with_spawn(drop_job, THREE_ROUNDS, lost_signal).await?;
+    assert_eq!(ended, Ok(()), "{log}");
+    assert_eq!(DROP_CALLS.available_permits(), 1, "{log}");
+    assert_eq!(log.matches("scan round failed").count(), 1, "{log}");
+    assert!(log.contains("scan_lost"), "{log}");
+    assert!(log.contains("the scan thread ended without a result"), "{log}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panic_payload_of_a_lost_scan_job_never_reaches_the_error_or_the_log() -> TestResult {
+    let dir = tempdir()?;
+    let settings_file = write_site(dir.path(), CLOSED_PORT, "")?;
+    let live = load_settings(&settings_file)?;
+    let settings = cert_inventory::scan::ScanSettings {
+        roots: live.roots.clone(),
+        ..cert_inventory::scan::ScanSettings::default()
+    };
+    let (lost, log) = captured_async(scan_job_on_thread(panic_inline, panicking_scan, settings)).await?;
+    let failure = lost.err().ok_or("expected a lost scan")?;
+    assert!(matches!(failure, RoundError::ScanLost));
+    let shown = format!("{failure} {failure:?} {:?}", std::error::Error::source(&failure));
+    assert!(!shown.contains(PANIC_MARKER) && !log.contains(PANIC_MARKER), "{shown} {log}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_scan_spawn_leaves_the_round_unreached_and_keeps_only_the_kind() -> TestResult {
+    let dir = tempdir()?;
+    let settings_file = write_site(dir.path(), CLOSED_PORT, "")?;
+    let live = load_settings(&settings_file)?;
+    let pg = load_pg_settings(&dir.path().join("pg.yaml"))?;
+    let record = Mutex::new(round_start());
+    let failure = one_round_spawned(refuse_always, &pg, &tenant_scope("acme")?, &live, &record)
+        .await
+        .err()
+        .ok_or("expected a refusal")?;
+    let shown = format!("{failure} {failure:?} {:?}", std::error::Error::source(&failure));
+    assert!(
+        matches!(&failure, RoundError::ScanRefused(refused) if refused.kind == io::ErrorKind::WouldBlock),
+        "{shown}"
+    );
+    assert!(!shown.contains(OS_MARKER), "{shown}");
+    let finished = *record.lock().map_err(|_poisoned| "poisoned")?;
+    assert_eq!(round_verdict(&finished, Verdict::Reached), Verdict::Reached);
+    Ok(())
+}
+
+
+#[test]
+fn a_scan_result_nobody_reads_is_logged() -> TestResult {
+    let log = captured(|| note_scan_delivery(false))?;
+    assert!(log.contains("a scan result was dropped"), "{log}");
+    assert!(captured(|| note_scan_delivery(true))?.is_empty());
     Ok(())
 }
