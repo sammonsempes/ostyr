@@ -6,6 +6,7 @@ mod config;
 mod ecs;
 #[path = "../common/http_sink.rs"]
 mod http_sink;
+mod kea_lease;
 mod otlp;
 mod otlp_flow;
 mod otlp_status;

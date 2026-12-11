@@ -57,6 +57,15 @@ pub const NETFLOW_CATEGORY: &str = "network";
 pub const NETFLOW_TYPE: &str = "connection";
 
 
+pub const KEA_DATASET: &str = "kea.lease";
+
+
+pub const KEA_MODULE: &str = "kea";
+
+
+pub const KEA_TYPE: &str = "info";
+
+
 const QUOTE: char = '"';
 
 
@@ -83,6 +92,7 @@ pub enum CollectorKind {
     Syslog,
     Netflow,
     SnmpTrap,
+    KeaLease,
 }
 
 
@@ -144,6 +154,8 @@ pub struct CollectorEventFields {
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub category: Vec<String>,
     #[serde(default, rename = "type", skip_serializing_if = "Vec::is_empty")]
@@ -176,6 +188,8 @@ pub struct CollectorEventFields {
 pub struct CollectorHost {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
 }
 
 
@@ -190,6 +204,8 @@ pub struct CollectorEndpoint {
     pub bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packets: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
 }
 
 
@@ -375,6 +391,7 @@ pub fn dataset_allowed(kind: CollectorKind, dataset: &str) -> bool {
             .is_some_and(|facility| FACILITY_NAMES.contains(&facility)),
         CollectorKind::Netflow => dataset == NETFLOW_DATASET,
         CollectorKind::SnmpTrap => dataset == SNMP_TRAP_DATASET,
+        CollectorKind::KeaLease => dataset == KEA_DATASET,
     }
 }
 
@@ -385,6 +402,31 @@ pub fn only_ip(endpoint: &CollectorEndpoint) -> CollectorEndpoint {
         port: None,
         bytes: None,
         packets: None,
+        mac: None,
+    }
+}
+
+
+pub fn without_hostname(host: &CollectorHost) -> CollectorHost {
+    CollectorHost {
+        name: host.name.clone(),
+        hostname: None,
+    }
+}
+
+
+pub fn without_mac(endpoint: &CollectorEndpoint) -> CollectorEndpoint {
+    CollectorEndpoint {
+        mac: None,
+        ..endpoint.clone()
+    }
+}
+
+
+pub fn kea_source(endpoint: &CollectorEndpoint) -> CollectorEndpoint {
+    CollectorEndpoint {
+        mac: endpoint.mac.clone(),
+        ..only_ip(endpoint)
     }
 }
 
@@ -415,7 +457,7 @@ pub fn kind_skeleton(kind: CollectorKind, event: &CollectorEvent) -> CollectorEv
                 ..base.event.clone()
             },
             message: event.message.clone(),
-            host: event.host.clone(),
+            host: event.host.as_ref().map(without_hostname),
             ..base
         },
         CollectorKind::Netflow => CollectorEvent {
@@ -427,10 +469,11 @@ pub fn kind_skeleton(kind: CollectorKind, event: &CollectorEvent) -> CollectorEv
                 end: fields.end,
                 ..base.event.clone()
             },
-            source: event.source.clone(),
+            source: event.source.as_ref().map(without_mac),
             destination: event.destination.as_ref().map(|endpoint| CollectorEndpoint {
                 bytes: None,
                 packets: None,
+                mac: None,
                 ..endpoint.clone()
             }),
             network: event.network.clone(),
@@ -443,6 +486,23 @@ pub fn kind_skeleton(kind: CollectorKind, event: &CollectorEvent) -> CollectorEv
                 ..base.event.clone()
             },
             source: event.source.as_ref().map(only_ip),
+            ..base
+        },
+        CollectorKind::KeaLease => CollectorEvent {
+            event: CollectorEventFields {
+                module: Some(KEA_MODULE.to_owned()),
+                action: fields.action.clone(),
+                category: vec![NETFLOW_CATEGORY.to_owned()],
+                types: vec![KEA_TYPE.to_owned()],
+                start: fields.start,
+                end: fields.end,
+                ..base.event.clone()
+            },
+            host: event.host.as_ref().map(|host| CollectorHost {
+                name: None,
+                hostname: host.hostname.clone(),
+            }),
+            source: event.source.as_ref().map(kea_source),
             ..base
         },
     }
