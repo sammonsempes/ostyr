@@ -11,15 +11,16 @@ use crate::secrets::open_secrets_dir;
 use crate::service::{
     check_outcome, check_parameters, check_round, load_settings, log_check, log_restore, next_due, open_declarations_engine,
     open_service_settings_from, production_programs, production_timing, restore_outcome, restore_parameters, restore_round, round_entry,
-    state_identity, store_restore, Programs, RestoreRun, RoundError, ServiceSettings, Shared, StoreFailure, Timing, CHECK_ACTION, RESTORE_ACTION,
-    ROUND_KEYS,
+    state_identity, store_restore, JobError, Programs, RestoreRun, RoundError, ServiceSettings, Shared, StoreFailure, Timing, CHECK_ACTION,
+    RESTORE_ACTION, ROUND_KEYS,
 };
 use crate::store::{WriteCounts, MIGRATIONS, MIGRATION_NAMESPACE};
 use crate::types::{Clock, DueFuture, DueWait, ElapsedClock, InterruptWait, SettingsReader};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_config::heartbeat::HEARTBEAT_PERIOD_SECONDS;
 use core_config::reload::{current_config, ReloadEngine, RELOAD_DECLARED_KEYS};
-use core_config::types::SharedAuditFn;
+use core_config::thread::{spawn_job_named, thread_refused};
+use core_config::types::{JobSpawnFn, SharedAuditFn};
 use core_config::watch::watch_files;
 use core_pg::connect::connect;
 use core_pg::migrate::migrate;
@@ -34,7 +35,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::task::{spawn_blocking, JoinHandle};
+use tokio::sync::oneshot::{channel, Receiver};
 use tokio::time::{sleep, sleep_until, Instant};
 use tracing::{error, info, warn};
 
@@ -60,6 +61,7 @@ pub struct StartOptions {
     pub euid: u32,
     pub clock: Clock,
     pub schedule: Schedule,
+    pub spawn: JobSpawnFn,
 }
 
 
@@ -91,6 +93,7 @@ pub struct Service {
     pub declarations: Arc<ReloadEngine<Declarations>>,
     pub stop: Arc<AtomicBool>,
     pub schedule: Schedule,
+    pub spawn: JobSpawnFn,
 }
 
 
@@ -135,6 +138,7 @@ pub fn production_options(euid: u32) -> StartOptions {
         euid,
         clock: OffsetDateTime::now_utc,
         schedule: production_schedule(),
+        spawn: spawn_job_named,
     }
 }
 
@@ -230,6 +234,7 @@ pub async fn start(settings_file: &Path, options: StartOptions, mut interrupt: I
         declarations,
         stop: Arc::new(AtomicBool::new(false)),
         schedule: options.schedule,
+        spawn: options.spawn,
     };
     let tenant = baseline.tenant;
     info!(tenant, "serving");
@@ -237,18 +242,35 @@ pub async fn start(settings_file: &Path, options: StartOptions, mut interrupt: I
 }
 
 
-/// Runs `work` on a blocking thread; an interrupt sets the stop flag (no new command starts) and the job is awaited to the end before returning.
+const JOB_THREAD: &str = "backup-monitor-job";
+
+
+/// Runs `work` on a named thread with the production spawn.
 pub async fn run_job<Output: Send + 'static>(
     work: impl FnOnce() -> Output + Send + 'static,
     stop: &AtomicBool,
     interrupt: &mut InterruptWait,
     heartbeat: &mut Heartbeat,
 ) -> Result<(Output, bool), Box<dyn Error>> {
-    let mut handle = spawn_blocking(work);
+    Ok(run_job_with(spawn_job_named, work, stop, interrupt, heartbeat).await?)
+}
+
+
+/// Runs `work` on a thread from `spawn`; an interrupt sets the stop flag (no new command starts) and the job is awaited to the end.
+pub async fn run_job_with<Output: Send + 'static>(
+    spawn: JobSpawnFn,
+    work: impl FnOnce() -> Output + Send + 'static,
+    stop: &AtomicBool,
+    interrupt: &mut InterruptWait,
+    heartbeat: &mut Heartbeat,
+) -> Result<(Output, bool), JobError> {
+    let (sender, mut receiver) = channel::<Output>();
+    let job = Box::new(move || note_delivery(sender.send(work()).is_ok()));
+    spawn(JOB_THREAD, job).map_err(|error| JobError::Refused(thread_refused(JOB_THREAD, error)))?;
     let mut ticks = 0;
     let mut early = None;
     while early.is_none() && ticks < MAX_JOB_TICKS {
-        early = tick_wait(&mut handle, stop, interrupt).await?;
+        early = tick_wait(&mut receiver, stop, interrupt).await?;
         if early.is_none() {
             touch_heartbeat(heartbeat);
             ticks += 1;
@@ -256,33 +278,64 @@ pub async fn run_job<Output: Send + 'static>(
     }
     match early {
         Some(done) => Ok(done),
-        None => finish_job(&mut handle, stop, interrupt).await,
+        None => finish_job(&mut receiver, stop, interrupt).await,
+    }
+}
+
+
+/// A result nobody reads (the waiting future was dropped) is logged, never discarded silently.
+pub fn note_delivery(delivered: bool) {
+    if !delivered {
+        warn!("a round result was dropped, nobody waits for it");
+    }
+}
+
+
+/// The job thread ended without sending: it panicked; nothing of the panic reaches the log.
+pub fn job_lost<Cause>(_closed: Cause) -> JobError {
+    warn!("the round thread ended without a result");
+    JobError::Lost
+}
+
+
+/// A round on the injected spawn: a refused or lost thread is that round's named failure, any other error ends the service.
+pub async fn round_job<Done: Send + 'static>(
+    service: &Service,
+    work: impl FnOnce() -> Result<Done, RoundError> + Send + 'static,
+    interrupt: &mut InterruptWait,
+    heartbeat: &mut Heartbeat,
+) -> Result<(Result<Done, RoundError>, bool), Box<dyn Error>> {
+    match run_job_with(service.spawn, work, &service.stop, interrupt, heartbeat).await {
+        Ok(done) => Ok(done),
+        Err(JobError::Refused(refused)) => Ok((Err(RoundError::JobRefused(refused)), false)),
+        Err(JobError::Lost) => Ok((Err(RoundError::JobLost), false)),
+        Err(other) => Err(other.into()),
     }
 }
 
 
 /// The interrupt came: no new command starts, and the job is awaited to the end.
 pub async fn interrupted_job<Output>(
-    handle: &mut JoinHandle<Output>,
+    receiver: &mut Receiver<Output>,
     stop: &AtomicBool,
     waited: std::io::Result<()>,
-) -> Result<(Output, bool), Box<dyn Error>> {
+) -> Result<(Output, bool), JobError> {
     stop.store(true, Ordering::SeqCst);
     waited?;
-    Ok((handle.await?, true))
+    Ok((receiver.await.map_err(job_lost)?, true))
 }
 
 
 /// Waits for the job or the interrupt; `None` when one heartbeat period passed first.
 pub async fn tick_wait<Output>(
-    handle: &mut JoinHandle<Output>,
+    receiver: &mut Receiver<Output>,
     stop: &AtomicBool,
     interrupt: &mut InterruptWait,
-) -> Result<Option<(Output, bool)>, Box<dyn Error>> {
+) -> Result<Option<(Output, bool)>, JobError> {
     tokio::select! {
         biased;
-        waited = &mut *interrupt => interrupted_job(handle, stop, waited).await.map(Some),
-        joined = &mut *handle => Ok(Some((joined?, false))),
+        waited = &mut *interrupt => interrupted_job(receiver, stop, waited).await.map(Some),
+        joined = &mut *receiver => Ok(Some((joined.map_err(job_lost)?, false))),
         () = sleep(Duration::from_secs(HEARTBEAT_PERIOD_SECONDS)) => Ok(None),
     }
 }
@@ -290,14 +343,14 @@ pub async fn tick_wait<Output>(
 
 /// Waits for the job or the interrupt with no more ticks.
 pub async fn finish_job<Output>(
-    handle: &mut JoinHandle<Output>,
+    receiver: &mut Receiver<Output>,
     stop: &AtomicBool,
     interrupt: &mut InterruptWait,
-) -> Result<(Output, bool), Box<dyn Error>> {
+) -> Result<(Output, bool), JobError> {
     tokio::select! {
         biased;
-        waited = &mut *interrupt => interrupted_job(handle, stop, waited).await,
-        joined = &mut *handle => Ok((joined?, false)),
+        waited = &mut *interrupt => interrupted_job(receiver, stop, waited).await,
+        joined = &mut *receiver => Ok((joined.map_err(job_lost)?, false)),
     }
 }
 
@@ -333,7 +386,7 @@ async fn check_turn(
     let flag = Arc::clone(&service.stop);
     let start = cursor.check_start;
     let work = move || check_round(&shared, &declarations, start, &flag);
-    let (done, interrupted) = run_job(work, &service.stop, interrupt, heartbeat).await?;
+    let (done, interrupted) = round_job(service, work, interrupt, heartbeat).await?;
     let now = (service.schedule.elapsed)(started);
     let (next, missed) = next_due(cursor.check_due, live.interval_seconds, now);
     let class = check_class(&done);
@@ -375,7 +428,7 @@ async fn restore_turn(
     let work = move || restore_round(&shared, &declarations, start, &flag);
     let (done, interrupted) = match held.take() {
         Some(run) => (Ok(run), false),
-        None => run_job(work, &service.stop, interrupt, heartbeat).await?,
+        None => round_job(service, work, interrupt, heartbeat).await?,
     };
     let now = (service.schedule.elapsed)(started);
     let (next, missed) = next_due(cursor.restore_due, live.restore_interval_seconds, now);
