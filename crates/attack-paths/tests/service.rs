@@ -10,10 +10,10 @@ use attack_paths::ad::node_id;
 use attack_paths::error::{StoreError, TagsError, TenantError};
 use attack_paths::model::{Limits, MAX_NODES};
 use attack_paths::serve::{
-    block_on_with_grace, compute, compute_with, failure_class, finish, listen_for_hangups, listen_for_signals, one_round, pause, report, report_gaps,
-    report_tenant, run, run_rounds, run_until_interrupt, safe_text, serve_then_quiesce, start, store_cause, tenant_round, wait_beating, GraphGaps,
-    Heartbeat, ReloadThread, TenantReport, CLASS_FAILED, CLASS_INPUT_CHANGED, CLASS_INPUT_INCOMPLETE, CLASS_OUTCOME_UNKNOWN, CUT_MARKER,
-    MAX_LOG_CHARS,
+    block_on_with_grace, compute, compute_with, failure_class, finish, listen_for_hangups, listen_for_signals, one_round, one_round_recorded, pause,
+    report, report_gaps, report_tenant, run, run_rounds, run_until_interrupt, safe_text, serve_then_quiesce, start, store_cause, tenant_round,
+    wait_beating, GraphGaps, Heartbeat, ReloadThread, TenantReport, CLASS_FAILED, CLASS_INPUT_CHANGED, CLASS_INPUT_INCOMPLETE, CLASS_OUTCOME_UNKNOWN,
+    CUT_MARKER, MAX_LOG_CHARS,
 };
 use attack_paths::settings::{
     boxed_reload_audit, load_settings, open_attack_settings, pg_digest, reload_context, settings_state, start_only_field, AttackSettings,
@@ -25,7 +25,7 @@ use attack_paths::tags::sealed_text;
 use attack_paths::types::{Hangups, InterruptWait, ServiceFuture, StopWatchFn};
 use core_audit::log::open_file_log;
 use core_config::error::ConfigError;
-use core_config::heartbeat::HeartbeatState;
+use core_config::heartbeat::{round_start, round_verdict, unreached_only, HeartbeatState, StoreName, Verdict, VerdictState};
 use core_config::parse::MAX_FILE_BYTES;
 use core_config::reload::{open_engine, reload, ReloadOutcome};
 use core_pg::error::PgError;
@@ -1639,6 +1639,7 @@ fn no_beat() -> Heartbeat {
     Heartbeat {
         path: None,
         state: HeartbeatState::default(),
+        verdict: VerdictState::default(),
     }
 }
 
@@ -1681,6 +1682,7 @@ fn beating(path: &Path) -> Heartbeat {
     Heartbeat {
         path: Some(path.to_path_buf()),
         state: HeartbeatState::default(),
+        verdict: VerdictState::default(),
     }
 }
 
@@ -2039,5 +2041,182 @@ fn a_snapshot_accepted_without_its_seal_or_capture_time_is_logged_each_round() -
     assert!(text.contains("tenant=\"acme\" seal=\"absent\" captured=\"ok\""), "{text}");
     assert!(text.contains("tenant=\"beta\" seal=\"ok\" captured=\"absent\""), "{text}");
     assert!(!captured(|| report_gaps("acme", &clean()))?.contains("seal"));
+    Ok(())
+}
+
+
+const CAPPED_STEPS: usize = 5;
+
+
+const STORE_REFUSED: &str = "XX000";
+
+
+static CAPPED_WAITS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(0));
+
+
+fn counted_wait(_duration: Duration) -> Pin<Box<dyn Future<Output = ()>>> {
+    CAPPED_WAITS.add_permits(1);
+    Box::pin(ready(()))
+}
+
+
+fn unreached_pg() -> VerdictState {
+    VerdictState {
+        verdict: unreached_only(StoreName::Pg),
+        changes: 1,
+    }
+}
+
+
+fn aging_store(beat: PathBuf, failures: usize) -> Handler {
+    let seen = Arc::new(AtomicUsize::new(0));
+    Arc::new(move |sql| {
+        if sql.contains(STORE_MARKER) {
+            let attempt = seen.fetch_add(1, Ordering::SeqCst);
+            let ok = attempt >= failures;
+            age(&beat).map_or(Reply::Drop, |()| {
+                if ok {
+                    Reply::Rows(vec![["stored", "1"].map(str::to_owned).to_vec()])
+                } else {
+                    Reply::Error(STORE_REFUSED)
+                }
+            })
+        } else {
+            Reply::Done
+        }
+    })
+}
+
+
+struct Beaten {
+    heartbeat: Heartbeat,
+    beat: PathBuf,
+    log: String,
+    _dir: tempfile::TempDir,
+}
+
+
+async fn one_beaten_round(
+    failures: usize,
+    before: VerdictState,
+    drop_acme: bool,
+    wait: fn(Duration) -> Pin<Box<dyn Future<Output = ()>>>,
+) -> Result<Beaten, Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    age(&beat)?;
+    let (fake, ca_pem) = fake_with(aging_store(beat.clone(), failures)).await?;
+    let (engine, pg) = engine_for(dir.path(), fake.port, &ca_pem).await?;
+    if drop_acme {
+        fs::remove_file(dir.path().join("acme.json"))?;
+    }
+    let mut heartbeat = beating(&beat);
+    heartbeat.verdict = before;
+    let mut interrupted = never()?;
+    let (ended, log) = captured_async(run_rounds(ONE_ROUND, &engine, &pg, wait, never, &mut interrupted, &mut heartbeat)).await?;
+    ended?;
+    drop(fake);
+    Ok(Beaten {
+        heartbeat,
+        beat,
+        log,
+        _dir: dir,
+    })
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_whose_statements_all_fail_pauses_the_heartbeat_and_caps_the_wait() -> TestResult {
+    let done = one_beaten_round(usize::MAX, VerdictState::default(), false, counted_wait).await?;
+    assert!(!fresh(&done.beat), "{}", done.log);
+    assert_eq!(done.heartbeat.verdict.verdict, unreached_pg().verdict);
+    assert_eq!(CAPPED_WAITS.available_permits(), CAPPED_STEPS, "{}", done.log);
+    assert_eq!(done.log.matches("store unreached, heartbeat paused").count(), 1, "{}", done.log);
+    let line = done.log.lines().find(|text| text.contains("heartbeat paused")).ok_or("no verdict line")?;
+    assert!(line.contains("pg") && !line.contains(STORE_REFUSED), "{line}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_failing_tenant_while_another_answers_is_reached() -> TestResult {
+    let done = one_beaten_round(1, VerdictState::default(), false, instant).await?;
+    assert!(fresh(&done.beat), "{}", done.log);
+    assert_eq!(done.heartbeat.verdict.verdict, Verdict::Reached);
+    assert!(!done.log.contains("heartbeat paused"), "{}", done.log);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tenant_refused_before_any_store_call_never_flips_the_verdict() -> TestResult {
+    let done = one_beaten_round(0, VerdictState::default(), true, instant).await?;
+    assert!(fresh(&done.beat), "{}", done.log);
+    assert_eq!(done.heartbeat.verdict.verdict, Verdict::Reached);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_with_no_store_call_keeps_the_previous_verdict() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    age(&beat)?;
+    let (fake, ca_pem) = fake_with(aging_store(beat.clone(), 0)).await?;
+    let (engine, pg) = engine_for(dir.path(), fake.port, &ca_pem).await?;
+    fs::remove_file(dir.path().join("acme.json"))?;
+    fs::remove_file(dir.path().join("beta.json"))?;
+    let mut heartbeat = beating(&beat);
+    heartbeat.verdict = unreached_pg();
+    let mut interrupted = never()?;
+    run_rounds(ONE_ROUND, &engine, &pg, instant, never, &mut interrupted, &mut heartbeat).await?;
+    assert!(!fresh(&beat));
+    assert_eq!(heartbeat.verdict, unreached_pg());
+    drop(fake);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_tenant_refused_before_any_store_call_keeps_a_reached_verdict_and_touches() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    age(&beat)?;
+    let (fake, ca_pem) = fake_with(aging_store(beat.clone(), 0)).await?;
+    let (engine, pg) = engine_for(dir.path(), fake.port, &ca_pem).await?;
+    fs::remove_file(dir.path().join("acme.json"))?;
+    fs::remove_file(dir.path().join("beta.json"))?;
+    let mut heartbeat = beating(&beat);
+    let mut interrupted = never()?;
+    let (ended, log) = captured_async(run_rounds(ONE_ROUND, &engine, &pg, instant, never, &mut interrupted, &mut heartbeat)).await?;
+    ended?;
+    assert_eq!(heartbeat.verdict.verdict, Verdict::Reached, "{log}");
+    assert!(fresh(&beat), "{log}");
+    assert!(!log.contains("heartbeat paused"), "{log}");
+    drop(fake);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_connect_is_unreached_and_one_ok_round_recovers() -> TestResult {
+    let dir = tempdir()?;
+    let beat = dir.path().join("beat");
+    age(&beat)?;
+    let (engine, pg) = engine_for(dir.path(), CLOSED_PORT, "").await?;
+    let mut heartbeat = beating(&beat);
+    let mut interrupted = never()?;
+    run_rounds(ONE_ROUND, &engine, &pg, instant, never, &mut interrupted, &mut heartbeat).await?;
+    assert!(!fresh(&beat));
+    assert_eq!(heartbeat.verdict.verdict, unreached_pg().verdict);
+    let live = load_settings(&dir.path().join("attack.yaml"))?;
+    let record = Mutex::new(round_start());
+    assert!(one_round_recorded(&pg, &live, &record).await.is_err());
+    let finished = *record.lock().map_err(|_poisoned| "poisoned")?;
+    assert_eq!(round_verdict(&finished, Verdict::Reached), unreached_pg().verdict);
+    let recovered = one_beaten_round(0, unreached_pg(), false, instant).await?;
+    assert!(fresh(&recovered.beat), "{}", recovered.log);
+    assert_eq!(recovered.heartbeat.verdict.verdict, Verdict::Reached);
+    assert_eq!(recovered.log.matches("stores reached, heartbeat resumed").count(), 1, "{}", recovered.log);
     Ok(())
 }
