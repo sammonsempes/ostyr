@@ -130,3 +130,17 @@ pub enum StoreError {
     #[error("connection lease: {0}")]
     Lease(#[from] alerts::error::StoreError),
 }
+
+
+/// Why the service refuses to start; fixed text, never a path.
+#[derive(Debug, Error)]
+pub enum PrivilegeError {
+    #[error("the service refuses to run with a real, effective, saved or file system user id 0")]
+    Root,
+    #[error("the service refuses to run with a non-empty {set} capability set")]
+    Capabilities { set: &'static str },
+    #[error("the process status cannot be read: {0}")]
+    Unreadable(#[source] std::io::Error),
+    #[error("the process status has no usable {field} line")]
+    Malformed { field: &'static str },
+}
