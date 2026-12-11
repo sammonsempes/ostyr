@@ -20,6 +20,7 @@ use core_config::error::ConfigError;
 use core_config::load::load_file;
 use core_config::parse::read_file;
 use core_config::reload::{open_engine, ReloadContext, ReloadEngine};
+use core_config::thread::ThreadRefused;
 use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
 use core_pg::connect::connect;
 use core_pg::error::PgError;
@@ -163,6 +164,22 @@ pub enum RoundError {
     StateChanged,
     #[error("the state directory cannot be inspected")]
     StateIdentity(#[source] rustix::io::Errno),
+    #[error("the round thread was refused")]
+    JobRefused(#[source] ThreadRefused),
+    #[error("the round thread ended without a result")]
+    JobLost,
+}
+
+
+/// Why a job did not return its value: the thread was refused, it was lost, or the interrupt wait failed.
+#[derive(Debug, Error)]
+pub enum JobError {
+    #[error("the round thread was refused")]
+    Refused(#[source] ThreadRefused),
+    #[error("the round thread ended without a result")]
+    Lost,
+    #[error(transparent)]
+    Interrupt(#[from] std::io::Error),
 }
 
 

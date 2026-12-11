@@ -16,14 +16,14 @@ use backup_monitor::model::{Limits, Listing, SkipReason};
 use backup_monitor::report::report_directory;
 use backup_monitor::secrets::open_secrets_dir;
 use backup_monitor::serve::{
-    exit_code, interrupt_wait, production_options, production_schedule, refuse_root, reload_audit, run_job, run_main, run_with_euid, start, Cursor,
-    Schedule, StartOptions,
+    exit_code, interrupt_wait, note_delivery, production_options, production_schedule, refuse_root, reload_audit, run_job, run_job_with, run_main,
+    run_with_euid, start, Cursor, Schedule, StartOptions,
 };
 use backup_monitor::service::{
     check_outcome, check_parameters, check_round, declarations_loader, declarations_refusal, declarations_state, failure_category, load_settings,
     may_start_after, next_due, open_declarations_engine, open_service_settings_from, production_programs, production_timing, restore_outcome,
-    restore_round, settings_state, start_only_changed, state_identity, validate_settings, Programs, ServiceSettings, Shared, StoreFailure, Timing,
-    LISTING_SKIP_KEYS, MAX_INTERVAL_SECONDS, MAX_ROUND_SECONDS, MIN_INTERVAL_SECONDS, ROUND_KEYS, TENANT_SWAP_REASON,
+    restore_round, settings_state, start_only_changed, state_identity, validate_settings, JobError, Programs, ServiceSettings, Shared, StoreFailure,
+    Timing, LISTING_SKIP_KEYS, MAX_INTERVAL_SECONDS, MAX_ROUND_SECONDS, MIN_INTERVAL_SECONDS, ROUND_KEYS, TENANT_SWAP_REASON,
 };
 use backup_monitor::store::{category_label, run_error_category};
 use backup_monitor::types::{InterruptWait, SettingsReader};
@@ -32,6 +32,8 @@ use core_audit::model::Outcome;
 use core_audit::model::Record;
 use core_config::error::ConfigError;
 use core_config::reload::{reload, ReloadOutcome};
+use core_config::thread::spawn_job_named;
+use core_config::types::JobSpawnFn;
 use core_pg::error::PgError;
 use core_pg::scope::tenant_scope;
 use pg_fake::certs::{loopback, make_pki};
@@ -48,6 +50,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
 use time::macros::datetime;
 use time::OffsetDateTime;
@@ -169,6 +172,7 @@ fn options(site: &Site, rounds: usize, max_round: Duration) -> StartOptions {
         euid: euid(),
         clock,
         schedule: production_schedule(),
+        spawn: spawn_job_named,
     }
 }
 
@@ -1337,3 +1341,226 @@ async fn the_production_options_carry_the_real_schedule_clock() -> TestResult {
     assert_eq!(started.elapsed(), Duration::from_secs(DUE_SECONDS));
     Ok(())
 }
+
+
+const OS_TEXT: &str = "os-text-marker-9f3a";
+
+
+const PANIC_TEXT: &str = "divide by zero";
+
+
+fn refusing(_name: &'static str, _job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>> {
+    Err(io::Error::new(io::ErrorKind::WouldBlock, OS_TEXT))
+}
+
+
+fn dropping(_name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>> {
+    drop(job);
+    Ok(std::thread::spawn(|| ()))
+}
+
+
+fn inline_catching(_name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>> {
+    drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)));
+    Ok(std::thread::spawn(|| ()))
+}
+
+
+async fn job_result(spawn: JobSpawnFn) -> Result<(u32, bool), JobError> {
+    let stop = AtomicBool::new(false);
+    run_job_with(spawn, || THREE as u32, &stop, &mut never(), &mut new_heartbeat(None)).await
+}
+
+
+#[tokio::test]
+async fn a_refused_job_thread_is_a_named_error_without_the_os_text() -> TestResult {
+    let refused = job_result(refusing).await.err().ok_or("expected a refusal")?;
+    assert!(matches!(refused, JobError::Refused(_)));
+    let shown = format!("{refused} {refused:?}");
+    assert!(!shown.contains(OS_TEXT));
+    assert!(refused.source().is_some_and(|cause| !format!("{cause} {cause:?}").contains(OS_TEXT)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_job_thread_that_drops_the_job_is_lost_not_a_panic() -> TestResult {
+    let lost = job_result(dropping).await.err().ok_or("expected a lost job")?;
+    assert!(matches!(lost, JobError::Lost));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_job_that_panics_is_lost_and_its_text_never_reaches_the_error() -> TestResult {
+    let stop = AtomicBool::new(false);
+    let lost = run_job_with(
+        spawn_job_named,
+        || THREE as u32 / std::hint::black_box(0),
+        &stop,
+        &mut never(),
+        &mut new_heartbeat(None),
+    )
+    .await
+    .err()
+    .ok_or("expected a lost job")?;
+    assert!(matches!(lost, JobError::Lost));
+    assert!(!format!("{lost} {lost:?}").contains(PANIC_TEXT));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_interrupt_during_a_job_sets_stop_and_awaits_it() -> TestResult {
+    let stop = AtomicBool::new(false);
+    let mut interrupt: InterruptWait = Box::pin(ready(Ok(())));
+    let (value, interrupted) = run_job_with(spawn_job_named, || THREE, &stop, &mut interrupt, &mut new_heartbeat(None)).await?;
+    assert_eq!((value, interrupted), (THREE, true));
+    assert!(stop.load(Ordering::SeqCst));
+    Ok(())
+}
+
+
+#[test]
+fn a_dropped_result_is_noted_and_a_delivered_one_is_not() -> TestResult {
+    note_delivery(false);
+    note_delivery(true);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refused_round_thread_fails_each_round_loudly_and_the_service_keeps_running() -> TestResult {
+    let (_fake, site) = running_site(recording(), &declarations_text("acme", &["alpha"], 1)).await?;
+    let quick: SettingsReader = Arc::new(|file: &Path| {
+        let mut settings = load_settings(file)?;
+        settings.interval_seconds = SHORT_INTERVAL;
+        settings.restore_interval_seconds = SHORT_INTERVAL;
+        Ok(settings)
+    });
+    let mut built = options(&site, TWO_ROUNDS, Duration::from_secs(MAX_ROUND_SECONDS));
+    built.read = quick;
+    built.schedule = virtual_schedule();
+    built.spawn = refusing;
+    start(&site.settings, built, never()).await?;
+    let written = records(&site)?;
+    assert_eq!(written.len(), FOUR);
+    assert!(written.iter().all(|record| record.outcome == Outcome::Failure));
+    assert!(written.iter().all(|record| record
+        .parameters
+        .get("round_error")
+        .is_some_and(|text| text == "the round thread was refused")));
+    assert!(!fs::read_to_string(&site.audit)?.contains(OS_TEXT));
+    assert_eq!(args_lines(&site), 0);
+    Ok(())
+}
+
+
+fn quick_reader() -> SettingsReader {
+    Arc::new(|file: &Path| {
+        let mut settings = load_settings(file)?;
+        settings.interval_seconds = SHORT_INTERVAL;
+        settings.restore_interval_seconds = SHORT_INTERVAL;
+        Ok(settings)
+    })
+}
+
+
+struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+
+impl io::Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().map_err(|_poisoned| io::Error::other("poisoned"))?.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+
+const LOST_TEXT: &str = "the round thread ended without a result";
+
+
+#[tokio::test]
+async fn a_lost_round_thread_is_a_failed_round_not_a_stop() -> TestResult {
+    let (_fake, site) = running_site(recording(), &declarations_text("acme", &["alpha"], 1)).await?;
+    let mut built = options(&site, TWO_ROUNDS, Duration::from_secs(MAX_ROUND_SECONDS));
+    built.read = quick_reader();
+    built.schedule = virtual_schedule();
+    built.spawn = dropping;
+    start(&site.settings, built, never()).await?;
+    let written = records(&site)?;
+    assert_eq!(written.len(), FOUR);
+    assert!(written
+        .iter()
+        .all(|record| record.parameters.get("round_error").is_some_and(|text| text == LOST_TEXT)));
+    assert_eq!(args_lines(&site), 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_job_lost_after_the_interrupt_ends_the_service_cleanly() -> TestResult {
+    let (_fake, site) = running_site(recording(), &declarations_text("acme", &["alpha"], 1)).await?;
+    let mut built = options(&site, TWO_ROUNDS, Duration::from_secs(MAX_ROUND_SECONDS));
+    built.read = quick_reader();
+    built.schedule = virtual_schedule();
+    built.spawn = dropping;
+    let interrupt: InterruptWait = Box::pin(async { Ok(()) });
+    start(&site.settings, built, interrupt).await?;
+    let written = records(&site)?;
+    assert_eq!(written.len(), ONE_ROUND);
+    assert_eq!(args_lines(&site), 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn after_a_refused_round_the_next_round_runs_with_a_working_spawn() -> TestResult {
+    let (_fake, site) = running_site(recording(), &declarations_text("acme", &["alpha"], 1)).await?;
+    let mut refused = options(&site, ONE_ROUND, Duration::from_secs(MAX_ROUND_SECONDS));
+    refused.spawn = refusing;
+    start(&site.settings, refused, never()).await?;
+    assert!(records(&site)?.iter().all(|record| record.outcome == Outcome::Failure));
+    assert_eq!(args_lines(&site), 0);
+    let mut working = options(&site, ONE_ROUND, Duration::from_secs(MAX_ROUND_SECONDS));
+    working.spawn = spawn_job_named;
+    start(&site.settings, working, never()).await?;
+    assert!(records(&site)?.iter().any(|record| record.outcome == Outcome::Success));
+    assert!(args_lines(&site) > 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_panic_text_of_a_lost_job_never_reaches_the_log() -> TestResult {
+    LazyLock::force(&LOGGING);
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let writer = Arc::clone(&captured);
+    let subscriber = tracing_subscriber::fmt().with_writer(move || Capture(Arc::clone(&writer))).finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    let stop = AtomicBool::new(false);
+    let marker = "panic-marker-77c1";
+    let lost = run_job_with(
+        inline_catching,
+        move || -> u32 { std::panic::resume_unwind(Box::new(marker)) },
+        &stop,
+        &mut never(),
+        &mut new_heartbeat(None),
+    )
+    .await
+    .err()
+    .ok_or("expected a lost job")?;
+    drop(guard);
+    assert!(matches!(lost, JobError::Lost));
+    let text = String::from_utf8(captured.lock().map_err(|_poisoned| "poisoned")?.clone())?;
+    assert!(text.contains(LOST_TEXT_LOG));
+    assert!(!text.contains(marker));
+    Ok(())
+}
+
+
+const LOST_TEXT_LOG: &str = LOST_TEXT;
