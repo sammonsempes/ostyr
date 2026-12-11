@@ -12,8 +12,11 @@ use std::future::Future;
 use std::io;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, OnceLock};
 use std::thread::{JoinHandle, ThreadId};
+use std::time::Duration;
+use tokio::runtime::Runtime;
 use tokio::sync::oneshot::Receiver;
 
 
@@ -93,6 +96,22 @@ pub type SpawnFn = fn(ReloadBody) -> std::io::Result<std::thread::JoinHandle<()>
 
 /// The spawn of a named job thread, injected so that a refused spawn can be tested.
 pub type JobSpawnFn = fn(&'static str, Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>>;
+
+
+/// Reads the available parallelism, injected so that a failing read can be tested.
+pub type ParallelismFn = fn() -> io::Result<std::num::NonZeroUsize>;
+
+
+/// What the build thread sends: the runtime or the build error.
+pub type BuildOutcome = io::Result<Runtime>;
+
+
+/// Builds the multi-thread runtime with this many workers, injected so that a failing or panicking build can be tested.
+pub type RuntimeBuildFn = fn(usize) -> BuildOutcome;
+
+
+/// Waits for the build thread's answer for at most the deadline, injected so that a timeout can be tested.
+pub type RuntimeWaitFn = fn(&std::sync::mpsc::Receiver<BuildOutcome>, Duration) -> Result<BuildOutcome, RecvTimeoutError>;
 
 
 /// A stop that reports whether everything it stopped was joined.
