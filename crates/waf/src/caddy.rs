@@ -21,14 +21,17 @@ pub struct Logging {
 #[derive(Debug, Serialize)]
 pub struct Logs {
     pub default: DefaultLog,
-    pub ostyr_access: AccessLog,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ostyr_access: Option<AccessLog>,
 }
 
 
-/// The default logger, told to leave the access lines to the access logger.
+/// The default logger (stderr), told to leave the access lines to the access logger, with the access logger's filter encoder.
 #[derive(Debug, Serialize)]
 pub struct DefaultLog {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<&'static str>,
+    pub encoder: LogEncoder,
 }
 
 
