@@ -84,3 +84,15 @@ pub type TenantRun = (String, Result<TenantReport, TenantError>);
 
 
 pub type RoundResult = Result<Vec<TenantRun>, PgError>;
+
+
+/// The spawn of the named compute thread, injected so that a refusal can be tested.
+pub type ComputeSpawn<'a> = &'a dyn Fn(&'static str, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<std::thread::JoinHandle<()>>;
+
+
+/// The injected spawn, wait and interrupt of a service run.
+pub struct RoundHooks<'a> {
+    pub spawn: ComputeSpawn<'a>,
+    pub wait: WaitFn,
+    pub interrupt: InterruptFn,
+}

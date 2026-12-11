@@ -10,10 +10,10 @@ use attack_paths::ad::node_id;
 use attack_paths::error::{StoreError, TagsError, TenantError};
 use attack_paths::model::{Limits, MAX_NODES};
 use attack_paths::serve::{
-    block_on_with_grace, compute, compute_with, failure_class, finish, listen_for_hangups, listen_for_signals, one_round, one_round_recorded, pause,
-    report, report_gaps, report_tenant, run, run_rounds, run_until_interrupt, safe_text, serve_then_quiesce, start, store_cause, tenant_round,
-    wait_beating, GraphGaps, Heartbeat, ReloadThread, TenantReport, CLASS_FAILED, CLASS_INPUT_CHANGED, CLASS_INPUT_INCOMPLETE, CLASS_OUTCOME_UNKNOWN,
-    CUT_MARKER, MAX_LOG_CHARS,
+    block_on_with_grace, compute, compute_with, failure_class, finish, listen_for_hangups, listen_for_signals, one_round, one_round_recorded,
+    one_round_recorded_with, pause, report, report_gaps, report_tenant, run, run_rounds, run_rounds_with, run_until_interrupt, safe_text,
+    serve_then_quiesce, start, store_cause, tenant_round, wait_beating, GraphGaps, Heartbeat, ReloadThread, TenantReport, CLASS_COMPUTE_LOST,
+    CLASS_COMPUTE_REFUSED, CLASS_FAILED, CLASS_INPUT_CHANGED, CLASS_INPUT_INCOMPLETE, CLASS_OUTCOME_UNKNOWN, CUT_MARKER, MAX_LOG_CHARS,
 };
 use attack_paths::settings::{
     boxed_reload_audit, load_settings, open_attack_settings, pg_digest, reload_context, settings_state, start_only_field, AttackSettings,
@@ -22,7 +22,7 @@ use attack_paths::settings::{
 use attack_paths::snapshot::{DEFAULT_MAX_SNAPSHOT_AGE_SECONDS, MAX_SNAPSHOT_AGE_SECONDS, MIN_SNAPSHOT_AGE_SECONDS};
 use attack_paths::store::StoreOutcome;
 use attack_paths::tags::sealed_text;
-use attack_paths::types::{Hangups, InterruptWait, ServiceFuture, StopWatchFn};
+use attack_paths::types::{Hangups, InterruptWait, RoundHooks, ServiceFuture, StopWatchFn};
 use core_audit::log::open_file_log;
 use core_config::error::ConfigError;
 use core_config::heartbeat::{round_start, round_verdict, unreached_only, HeartbeatState, StoreName, Verdict, VerdictState};
@@ -2218,5 +2218,204 @@ async fn a_refused_connect_is_unreached_and_one_ok_round_recovers() -> TestResul
     assert!(fresh(&recovered.beat), "{}", recovered.log);
     assert_eq!(recovered.heartbeat.verdict.verdict, Verdict::Reached);
     assert_eq!(recovered.log.matches("stores reached, heartbeat resumed").count(), 1, "{}", recovered.log);
+    Ok(())
+}
+
+
+const COMPUTE_OS_TEXT: &str = "Resource temporarily unavailable (os error 11) /secret/snapshot-path";
+
+
+const PANIC_MARKER: &str = "compute-panic-marker-7f3a";
+
+
+fn refusal() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, COMPUTE_OS_TEXT)
+}
+
+
+fn real_spawn(name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<std::thread::JoinHandle<()>> {
+    core_config::thread::spawn_job_named(name, job)
+}
+
+
+fn dropping_spawn(_name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<std::thread::JoinHandle<()>> {
+    drop(job);
+    Ok(std::thread::spawn(|| ()))
+}
+
+
+fn panicking_spawn(_name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<std::thread::JoinHandle<()>> {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _held = job;
+        std::panic::resume_unwind(Box::new(PANIC_MARKER))
+    }));
+    assert!(outcome.is_err());
+    Ok(std::thread::spawn(|| ()))
+}
+
+
+fn inline_catching(_name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<std::thread::JoinHandle<()>> {
+    drop(std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)));
+    Ok(std::thread::spawn(|| ()))
+}
+
+
+struct Site {
+    live: AttackSettings,
+    pg: core_pg::settings::PgSettings,
+    _dir: tempfile::TempDir,
+    _fake: Fake,
+}
+
+
+async fn site() -> Result<Site, Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(storing()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let live = load_settings(&settings_file)?;
+    let pg = load_pg_settings(&dir.path().join("pg.yaml"))?;
+    Ok(Site {
+        live,
+        pg,
+        _dir: dir,
+        _fake: fake,
+    })
+}
+
+
+fn outcomes_of(runs: &[(String, Result<TenantReport, TenantError>)]) -> Vec<(&str, bool)> {
+    runs.iter().map(|(tenant, run)| (tenant.as_str(), run.is_ok())).collect()
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_compute_thread_fails_only_that_tenant_and_the_next_round_retries() -> TestResult {
+    let site = site().await?;
+    let calls = AtomicUsize::new(0);
+    let first_refused = |name: &'static str, job: Box<dyn FnOnce() + Send + 'static>| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Err(refusal())
+        } else {
+            real_spawn(name, job)
+        }
+    };
+    let record = Mutex::new(round_start());
+    let (round, log) = captured_async(one_round_recorded_with(&first_refused, &site.pg, &site.live, &record)).await?;
+    let runs = round?;
+    assert_eq!(outcomes_of(&runs), vec![("acme", false), ("beta", true)]);
+    let refused = runs.first().and_then(|(_, run)| run.as_ref().err()).ok_or("no refusal")?;
+    assert_eq!(failure_class(refused), CLASS_COMPUTE_REFUSED);
+    assert!(matches!(
+        refused,
+        TenantError::ComputeRefused {
+            kind: io::ErrorKind::WouldBlock,
+            ..
+        }
+    ));
+    let shown = format!("{refused} {refused:?} {}", safe_text(refused));
+    assert!(!shown.contains("os error") && !shown.contains("secret"), "{shown}");
+    assert_eq!(log.matches("the system refused a thread").count(), 1, "{log}");
+    assert!(!log.contains("secret"), "{log}");
+    let report_log = captured(|| report(&Ok(runs)))?;
+    assert!(
+        report_log.contains("compute_refused") && report_log.contains("stored id="),
+        "{report_log}"
+    );
+    let next = one_round_recorded_with(&real_spawn, &site.pg, &site.live, &Mutex::new(round_start())).await?;
+    assert_eq!(outcomes_of(&next), vec![("acme", true), ("beta", true)]);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_of_refused_threads_makes_no_store_call_so_the_postgresql_verdict_is_unchanged() -> TestResult {
+    let site = site().await?;
+    let refuse = |_name: &'static str, _job: Box<dyn FnOnce() + Send + 'static>| Err(refusal());
+    let record = Mutex::new(round_start());
+    let runs = one_round_recorded_with(&refuse, &site.pg, &site.live, &record).await?;
+    assert_eq!(outcomes_of(&runs), vec![("acme", false), ("beta", false)]);
+    let finished = *record.lock().map_err(|_poisoned| "poisoned")?;
+    assert_eq!(
+        round_verdict(&finished, Verdict::Reached),
+        round_verdict(&round_start(), Verdict::Reached)
+    );
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_compute_job_is_a_named_failure_and_a_sigterm_after_it_ends_cleanly() -> TestResult {
+    let site = site().await?;
+    let runs = one_round_recorded_with(&dropping_spawn, &site.pg, &site.live, &Mutex::new(round_start())).await?;
+    assert_eq!(outcomes_of(&runs), vec![("acme", false), ("beta", false)]);
+    let lost = runs.first().and_then(|(_, run)| run.as_ref().err()).ok_or("no loss")?;
+    assert_eq!(failure_class(lost), CLASS_COMPUTE_LOST);
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(storing()).await?;
+    let (engine, pg) = engine_for(dir.path(), fake.port, &ca_pem).await?;
+    let calls = AtomicUsize::new(0);
+    let counting = |name: &'static str, job: Box<dyn FnOnce() + Send + 'static>| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        dropping_spawn(name, job)
+    };
+    let hooks = RoundHooks {
+        spawn: &counting,
+        wait: forever,
+        interrupt: never,
+    };
+    let mut interrupted = at_once()?;
+    let ended = tokio::time::timeout(
+        HANG_GUARD,
+        run_rounds_with(&hooks, u64::MAX, &engine, &pg, &mut interrupted, &mut no_beat()),
+    )
+    .await?;
+    ended?;
+    assert_eq!(calls.load(Ordering::SeqCst), TENANT_COUNT);
+    drop(fake);
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panic_of_the_compute_job_never_reaches_the_errors_or_the_log() -> TestResult {
+    let site = site().await?;
+    let (round, log) = captured_async(one_round_recorded_with(
+        &panicking_spawn,
+        &site.pg,
+        &site.live,
+        &Mutex::new(round_start()),
+    ))
+    .await?;
+    let runs = round?;
+    let lost = runs.first().and_then(|(_, run)| run.as_ref().err()).ok_or("no loss")?;
+    assert!(matches!(lost, TenantError::ComputeLost));
+    let shown = format!("{lost} {lost:?} {}", safe_text(lost));
+    assert!(!shown.contains(PANIC_MARKER) && !log.contains(PANIC_MARKER), "{shown} {log}");
+    assert!(log.contains("the compute thread ended without a result"), "{log}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_job_run_on_the_calling_thread_logs_no_panic_marker() -> TestResult {
+    let site = site().await?;
+    let (round, log) = captured_async(one_round_recorded_with(
+        &inline_catching,
+        &site.pg,
+        &site.live,
+        &Mutex::new(round_start()),
+    ))
+    .await?;
+    assert_eq!(outcomes_of(&round?), vec![("acme", true), ("beta", true)]);
+    assert!(!log.contains(PANIC_MARKER), "{log}");
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_nobody_waits_for_is_logged() -> TestResult {
+    let text = captured(|| attack_paths::serve::note_delivery(false))?;
+    assert!(text.contains("compute result was dropped"), "{text}");
+    assert!(captured(|| attack_paths::serve::note_delivery(true))?.is_empty());
     Ok(())
 }
