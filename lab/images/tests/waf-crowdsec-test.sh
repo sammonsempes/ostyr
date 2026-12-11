@@ -27,8 +27,7 @@ readonly ALLOWED_LOOPBACK_PORTS="$APPSEC_PORT $LAPI_PORT"
 readonly DNS_PROBE_NAME=hub-data.crowdsec.net
 readonly VISIBILITY_NAME=ostyr-visibility-probe.invalid
 readonly EXPECTED_COLLECTIONS='crowdsecurity/appsec-crs-inband crowdsecurity/appsec-generic-rules crowdsecurity/appsec-virtual-patching
-crowdsecurity/base-http-scenarios crowdsecurity/caddy crowdsecurity/http-cve crowdsecurity/http-dos crowdsecurity/http-extended-context
-crowdsecurity/whitelist-good-actors'
+crowdsecurity/base-http-scenarios crowdsecurity/caddy crowdsecurity/http-cve crowdsecurity/http-dos crowdsecurity/http-extended-context'
 readonly XSS_QUERY='q=%3Cscript%3Ealert(1)%3C/script%3E'
 CADDY_CONFIG="$(dirname "${BASH_SOURCE[0]}")/waf-crowdsec-caddy.json"
 readonly CADDY_CONFIG

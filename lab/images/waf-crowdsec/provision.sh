@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs as root inside the Packer build VM (the build VM has Internet, labs do not). Every download is checked against a SHA-256 pin passed in the
-# environment by waf-crowdsec.pkr.hcl (values from lab/images/pins.tsv): GO_URL GO_SHA256 KEY_URL KEY_SHA256 DEB_SHA256 HUB_INDEX_SHA256, plus
+# environment by waf-crowdsec.pkr.hcl (values from lab/images/pins.tsv): GO_URL GO_SHA256 KEY_URL KEY_SHA256 DEB_SHA256 HUB_TREE_SHA256, plus
 # KEY_FINGERPRINT and CROWDSEC_VERSION from the template.
 set -euo pipefail
 
@@ -18,7 +18,6 @@ readonly COLLECTIONS=(
     crowdsecurity/http-dos
     crowdsecurity/http-extended-context
     crowdsecurity/caddy
-    crowdsecurity/whitelist-good-actors
 )
 
 check_sha256() {
@@ -72,11 +71,17 @@ systemctl stop crowdsec
 install -m 644 "$SRC/crowdsec/config.yaml" /etc/crowdsec/config.yaml
 install -m 644 "$SRC/crowdsec/profiles.yaml" /etc/crowdsec/profiles.yaml
 rm -f /etc/crowdsec/online_api_credentials.yaml /etc/crowdsec/acquis.d/*.yaml
-cscli hub update
-sha256sum /etc/crowdsec/hub/.index.json
-check_sha256 "$HUB_INDEX_SHA256" /etc/crowdsec/hub/.index.json
-cscli collections remove --force crowdsecurity/linux crowdsecurity/sshd crowdsecurity/whitelist-good-actors
-cscli collections install "${COLLECTIONS[@]}"
+check_sha256 "$HUB_TREE_SHA256" /tmp/hub-tree.tar
+find /etc/crowdsec/hub /var/lib/crowdsec/data -mindepth 1 ! -name 'crowdsec.db*' -delete
+find /etc/crowdsec -xtype l -delete
+tar -x -C / -f /tmp/hub-tree.tar
+rm -f /tmp/hub-tree.tar
+cscli collections install "${COLLECTIONS[@]}" 2>&1 | tee /tmp/collections-install.log
+if grep -qi downloading /tmp/collections-install.log; then
+    echo "cscli collections install downloaded from the hub, the vendored tree is incomplete" >&2
+    exit 1
+fi
+rm -f /tmp/collections-install.log
 check_data_manifest
 rm -f /etc/crowdsec/acquis.yaml /etc/crowdsec/acquis.d/*.yaml
 install -d -m 755 /etc/crowdsec/acquis.d

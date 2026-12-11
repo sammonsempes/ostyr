@@ -37,7 +37,7 @@ inputs_fingerprint() {
     case "$image" in
         win11|ws2022-dc) files+=(windows) ;;
         rocky-*) files+=("keys/$image.asc") ;;
-        waf-crowdsec) files+=(../../deploy/compose/image/caddy) ;;
+        waf-crowdsec) files+=(../../deploy/compose/image/caddy ../../deploy/compose/config/crowdsec/hub-tree.tar) ;;
     esac
     [[ ! -d "$LAB_DIR/images/$image" ]] || files+=("$image")
     {
@@ -225,12 +225,12 @@ prepare_rustdesk() {
 
 prepare_waf_crowdsec() {
     local row
-    for row in waf-go waf-crowdsec-key waf-crowdsec-deb waf-hub-index; do
+    for row in waf-go waf-crowdsec-key waf-crowdsec-deb waf-hub-tree; do
         [[ "$(pin_field "$row" 2)" =~ ^[0-9a-f]{64}$ ]] || die "no valid $row pin in $PINS_FILE"
     done
     extra_vars=(-var "go_url=$(pin_field waf-go 5)" -var "go_sha256=$(pin_field waf-go 2)"
         -var "key_url=$(pin_field waf-crowdsec-key 5)" -var "key_sha256=$(pin_field waf-crowdsec-key 2)"
-        -var "crowdsec_deb_sha256=$(pin_field waf-crowdsec-deb 2)" -var "hub_index_sha256=$(pin_field waf-hub-index 2)")
+        -var "crowdsec_deb_sha256=$(pin_field waf-crowdsec-deb 2)" -var "hub_tree_sha256=$(pin_field waf-hub-tree 2)")
 }
 
 extra_vars=()
@@ -254,7 +254,7 @@ esac
 
 accel="$(lab_accel)"
 factor="$(accel_timeout_factor)"
-packer init "$template"
+packer init "$template" || die "packer init of image $image failed"
 packer build -color=false \
     -var "image_checksum=$image_sum" \
     -var "accelerator=$accel" \
@@ -263,7 +263,7 @@ packer build -color=false \
     -var "ssh_private_key_file=$work_dir/id_ed25519" \
     -var "ssh_public_key=$(cat "$work_dir/id_ed25519.pub")" \
     "${extra_vars[@]}" \
-    "$template"
+    "$template" || die "packer build of image $image failed"
 built="$work_dir/output/$image.qcow2"
 [[ -f "$built" ]] || die "packer produced no $built"
 qemu-img check "$built" >/dev/null

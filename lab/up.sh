@@ -63,7 +63,7 @@ ensure_base_images() {
         if ! "$LAB_DIR/images/build.sh" --check "${image%.qcow2}" 9>&- 8>&-; then
             exec 8>>"$LAB_LOCK_DIR/build-${image%.qcow2}.lock"
             acquire_lock 8 "$LAB_LOCK_DIR/build-${image%.qcow2}.lock"
-            "$LAB_DIR/images/build.sh" "${image%.qcow2}" 9>&- 8>&-
+            "$LAB_DIR/images/build.sh" "${image%.qcow2}" 9>&- 8>&- || die "build of base image ${image%.qcow2} failed, no lab was created"
             exec 8>&-
         fi
         resolved="$(newest_base "${image%.qcow2}")"

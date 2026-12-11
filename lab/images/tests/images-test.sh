@@ -46,7 +46,7 @@ for template in "$IMAGES_DIR"/*.pkr.hcl; do
     fi
     if [[ "$(basename "$template")" == waf-crowdsec.pkr.hcl ]]; then
         extra_vars=(-var "go_url=placeholder" -var "go_sha256=placeholder" -var "key_url=placeholder" -var "key_sha256=placeholder"
-            -var "crowdsec_deb_sha256=placeholder" -var "hub_index_sha256=placeholder")
+            -var "crowdsec_deb_sha256=placeholder" -var "hub_tree_sha256=placeholder")
     fi
     check "packer validate $(basename "$template")" packer validate \
         -var "ssh_private_key_file=$work_dir/key" -var "ssh_public_key=$(cat "$work_dir/key.pub")" "${extra_vars[@]}" "$template"
