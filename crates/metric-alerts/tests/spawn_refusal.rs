@@ -13,10 +13,10 @@ use metric_alerts::signals::{early_reload_streams, production_spawn, signal_stop
 use std::error::Error;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::tempdir;
 
 
@@ -58,8 +58,31 @@ fn settled_thread_count(expected: usize) -> io::Result<usize> {
 }
 
 
+static RUN_NONCE: LazyLock<u128> = LazyLock::new(|| SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_nanos()));
+
+
 fn marker_path() -> PathBuf {
-    std::env::temp_dir().join(format!("f074b1-first-spawn-{}", std::process::id()))
+    PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("f074b1-first-spawn-{}-{}", std::process::id(), *RUN_NONCE))
+}
+
+
+struct MarkerGuard;
+
+
+impl Drop for MarkerGuard {
+    fn drop(&mut self) {
+        remove_logged(&marker_path());
+    }
+}
+
+
+fn remove_logged(path: &Path) {
+    if let Err(error) = fs::remove_file(path) {
+        let kind = error.kind();
+        if kind != io::ErrorKind::NotFound {
+            tracing::warn!(?kind, "marker removal failed");
+        }
+    }
 }
 
 
@@ -93,6 +116,7 @@ fn assert_fixed_text(error: &ReloadStartError) {
 
 #[test]
 fn a_refused_reload_thread_is_a_named_error_and_leaves_no_thread_nor_handler() -> TestResult {
+    let _marker_guard = MarkerGuard;
     let dir = tempdir()?;
     let rules_file = dir.path().join("rules.yaml");
     fs::write(&rules_file, RULES)?;
@@ -121,6 +145,8 @@ fn a_refused_reload_thread_is_a_named_error_and_leaves_no_thread_nor_handler() -
     assert_eq!(accepted.len(), RELOAD_THREADS);
     accepted.into_iter().for_each(|stop| stop());
     assert_eq!(settled_thread_count(threads)?, threads);
+    remove_logged(dir.path());
+    assert!(dir.path().is_dir());
     sources_hold_no_bare_spawn()
 }
 
