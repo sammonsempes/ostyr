@@ -8,7 +8,14 @@ use waf::render::{render_text, render_text_capped};
 
 const EXPECTED_LOGGING: &str = r#"{
   "logs": {
-    "default": {"exclude": ["http.log.access.ostyr"]},
+    "default": {
+      "exclude": ["http.log.access.ostyr"],
+      "encoder": {"format": "filter", "wrap": {"format": "json"}, "fields": {
+        "request>headers": {"filter": "delete"},
+        "resp_headers": {"filter": "delete"},
+        "request>uri": {"filter": "regexp", "regexp": "\\?.*", "value": ""}
+      }}
+    },
     "ostyr_access": {
       "writer": {"output": "file", "filename": "/var/log/caddy/access.log", "roll_size_mb": 8, "roll_keep": 1, "roll_keep_days": 1,
                  "roll_gzip": false, "mode": "0640"},
@@ -168,5 +175,24 @@ fn the_log_block_and_the_server_entries_are_counted_exactly_in_the_byte_budget()
     let short = render_text_capped(&text(Some(true)), &budget(total - 1))?;
     let refusals: Vec<&str> = short.refused.iter().map(|refusal| refusal.reason).collect();
     assert_eq!(refusals, vec![TOO_MANY_BYTES]);
+    Ok(())
+}
+
+
+#[test]
+fn the_default_logger_carries_the_same_field_map_as_the_access_logger() -> Result<(), Box<dyn Error>> {
+    let value = rendered(Some(true))?;
+    let default = value.pointer("/logging/logs/default/encoder").ok_or("no default encoder")?;
+    assert_eq!(Some(default), value.pointer("/logging/logs/ostyr_access/encoder"));
+    assert_eq!(default.pointer("/fields/request>headers"), Some(&json!({"filter": "delete"})));
+    assert_eq!(default.pointer("/fields/resp_headers"), Some(&json!({"filter": "delete"})));
+    assert_eq!(
+        default.pointer("/fields/request>uri"),
+        Some(&json!({"filter": "regexp", "regexp": "\\?.*", "value": ""}))
+    );
+    assert_eq!(
+        default.pointer("/fields").and_then(Value::as_object).map(serde_json::Map::len),
+        Some(FILTERED_FIELDS)
+    );
     Ok(())
 }

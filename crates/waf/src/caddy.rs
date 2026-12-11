@@ -25,10 +25,11 @@ pub struct Logs {
 }
 
 
-/// The default logger, told to leave the access lines to the access logger.
+/// The default logger (stderr), told to leave the access lines to the access logger, with the access logger's filter encoder.
 #[derive(Debug, Serialize)]
 pub struct DefaultLog {
     pub exclude: Vec<&'static str>,
+    pub encoder: LogEncoder,
 }
 
 

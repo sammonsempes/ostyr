@@ -104,17 +104,39 @@ pub fn crowdsec_app() -> CrowdsecApp {
 }
 
 
-/// The access log of CrowdSec's `crowdsecurity/caddy` acquisition: whole header maps and the query string are cut, one rolled file, off the default logger.
-pub fn access_logging() -> Logging {
+/// The filter encoder of both loggers: whole header maps and the query string are cut, so the two can never diverge.
+pub fn filter_encoder() -> LogEncoder {
     let deleted = || FieldFilter {
         filter: FILTER_DELETE,
         regexp: None,
         value: None,
     };
+    LogEncoder {
+        format: LOG_ENCODER_FORMAT,
+        wrap: WrappedEncoder { format: LOG_WRAPPED_FORMAT },
+        fields: BTreeMap::from([
+            (REQUEST_HEADERS_FIELD, deleted()),
+            (RESPONSE_HEADERS_FIELD, deleted()),
+            (
+                REQUEST_URI_FIELD,
+                FieldFilter {
+                    filter: FILTER_REGEXP,
+                    regexp: Some(QUERY_PATTERN),
+                    value: Some(""),
+                },
+            ),
+        ]),
+    }
+}
+
+
+/// The access log of CrowdSec's `crowdsecurity/caddy` acquisition, one rolled file; the default logger (stderr) gets the same filter.
+pub fn access_logging() -> Logging {
     Logging {
         logs: Logs {
             default: DefaultLog {
                 exclude: vec![ACCESS_LOGGER_FULL],
+                encoder: filter_encoder(),
             },
             ostyr_access: AccessLog {
                 writer: LogWriter {
@@ -126,22 +148,7 @@ pub fn access_logging() -> Logging {
                     roll_gzip: false,
                     mode: ACCESS_LOG_MODE,
                 },
-                encoder: LogEncoder {
-                    format: LOG_ENCODER_FORMAT,
-                    wrap: WrappedEncoder { format: LOG_WRAPPED_FORMAT },
-                    fields: BTreeMap::from([
-                        (REQUEST_HEADERS_FIELD, deleted()),
-                        (RESPONSE_HEADERS_FIELD, deleted()),
-                        (
-                            REQUEST_URI_FIELD,
-                            FieldFilter {
-                                filter: FILTER_REGEXP,
-                                regexp: Some(QUERY_PATTERN),
-                                value: Some(""),
-                            },
-                        ),
-                    ]),
-                },
+                encoder: filter_encoder(),
                 level: ACCESS_LOG_LEVEL,
                 include: vec![ACCESS_LOGGER_FULL],
             },
