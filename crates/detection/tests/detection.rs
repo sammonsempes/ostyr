@@ -18,6 +18,7 @@ use common::types::{MigrateRefusal, Script, Tables, TestResult};
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log};
 use core_audit::model::NewEntry;
+use core_config::heartbeat::{round_start, round_verdict, unreached_only, StoreName, Verdict};
 use core_config::reload::{current_config, reload, ReloadContext, ReloadEngine, ReloadOutcome};
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_of, TenantScope};
@@ -57,13 +58,14 @@ use detection::store::{
     bound_record, commit_alerts, cut_text, file_commit, line_id, load_seen, move_file, new_store, open_alert_store, rotate_to_new, rotated_name,
     sync_directory, temp_name, OMITTED_KEY,
 };
-use detection::types::{AlertSyncFn, AlertWriter, RotateFn};
+use detection::types::{AlertSinkFn, AlertSyncFn, AlertWriter, RotateFn};
 use fake::{Fake, Mode, Reply};
 use nats_stub::{kill_connections, lock, start_stub, wait_until, Queued, Stub};
 use rcgen::SanType;
 use serde_json::Value;
 use siem_ingest::model::{Document, Pipeline, Wiring};
 use siem_ingest::pipeline::run_cycle;
+use siem_ingest::types::SharedRecord;
 #[cfg(unix)]
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -420,6 +422,7 @@ fn gear(bench: &Bench, limits: (usize, usize)) -> Gear {
         stop: Arc::new(move || stop_flag.load(Ordering::SeqCst)),
         sleep: no_sleep,
         max_attempts: RETRIES as u32,
+        record: None,
     };
     let detector = new_detector(
         Arc::clone(&bench.rules),
@@ -2252,6 +2255,7 @@ fn a_failed_store_leaves_the_batch_unacknowledged_and_the_redelivery_stores_the_
         stop: Arc::new(move || stop_flag.load(Ordering::SeqCst)),
         sleep: no_sleep,
         max_attempts: RETRIES as u32,
+        record: None,
     };
     let detector = new_detector(
         Arc::clone(&bench.rules),
@@ -2608,6 +2612,7 @@ fn an_event_in_year_10000_or_before_year_0_never_stalls_detection_and_is_stored_
         stop: Arc::new(move || stop_flag.load(Ordering::SeqCst)),
         sleep: no_sleep,
         max_attempts: RETRIES as u32,
+        record: None,
     };
     let detector = new_detector(
         Arc::clone(&bench.rules),
@@ -2648,6 +2653,7 @@ fn a_too_long_entity_is_counted_per_field_and_its_flag_survives_a_full_group() -
         stop: Arc::new(move || stop_flag.load(Ordering::SeqCst)),
         sleep: no_sleep,
         max_attempts: RETRIES as u32,
+        record: None,
     };
     let detector = new_detector(
         Arc::clone(&bench.rules),
@@ -2697,6 +2703,7 @@ fn six_hundred_matching_events_in_one_batch_are_all_stored() -> TestResult {
         stop: Arc::new(move || stop_flag.load(Ordering::SeqCst)),
         sleep: no_sleep,
         max_attempts: RETRIES as u32,
+        record: None,
     };
     let detector = new_detector(
         Arc::clone(&bench.rules),
@@ -2753,6 +2760,7 @@ fn pg_detector(bench: &Bench) -> Result<Detector, Box<dyn Error + Send + Sync>> 
         stop: Arc::new(move || stopping.load(Ordering::SeqCst)),
         sleep: no_sleep,
         max_attempts: RETRIES as u32,
+        record: None,
     };
     Ok(new_detector(
         Arc::clone(&bench.rules),
@@ -3061,6 +3069,7 @@ fn beating_at(path: Option<PathBuf>, clock: &Arc<AtomicU64>, ended: Option<Arc<A
             (millis, std::time::UNIX_EPOCH + Duration::from_millis(millis))
         }),
         touch: core_config::heartbeat::beat,
+        record: Arc::new(Mutex::new(core_config::heartbeat::round_start())),
         retro_ended: ended,
     }
 }
@@ -3146,5 +3155,207 @@ fn an_ended_retro_thread_stops_the_touches_and_no_file_means_none() -> TestResul
     assert!(stopped.at_boundary.iter().chain(&stopped.in_cycle).all(Option::is_none));
     let silent = drive_beating(None, None, &script)?;
     assert!(silent.at_boundary.iter().chain(&silent.in_cycle).all(Option::is_none));
+    Ok(())
+}
+
+
+fn pg_detector_recording(bench: &Bench, record: &SharedRecord, commit: AlertSinkFn) -> Result<Detector, Box<dyn Error + Send + Sync>> {
+    let policy = CommitPolicy {
+        ingest: Arc::clone(&bench.ingest),
+        progress: Arc::new(|| Ok(())),
+        stop: Arc::new(|| true),
+        sleep: no_sleep,
+        max_attempts: RETRIES as u32,
+        record: Some(Arc::clone(record)),
+    };
+    Ok(new_detector(
+        Arc::clone(&bench.rules),
+        Arc::new(AlertStore::Postgres(pg_store_over(bench)?)),
+        commit,
+        (MAX_ALERTS_PER_BATCH, THREE),
+        bench.dir.path().join("checkpoints"),
+        policy,
+    ))
+}
+
+
+fn pg_verdict(record: &SharedRecord, previous: Verdict) -> Result<Verdict, Box<dyn Error + Send + Sync>> {
+    let mut guard = record.lock().map_err(|_| "poisoned")?;
+    let round = std::mem::replace(&mut *guard, round_start());
+    Ok(round_verdict(&round, previous))
+}
+
+
+fn fresh_record() -> SharedRecord {
+    Arc::new(Mutex::new(round_start()))
+}
+
+
+#[test]
+fn a_postgres_commit_that_exhausts_is_unreached_and_a_later_commit_that_answers_is_reached() -> TestResult {
+    let (database, bench) = pg_bench()?;
+    let record = fresh_record();
+    let detector = pg_detector_recording(&bench, &record, commit_alerts)?;
+    database.failing.store(true, Ordering::SeqCst);
+    assert!(detect_batch(&detector, "a", &documents(&[whoami("e1", 0)])).is_err());
+    let flagged = pg_verdict(&record, Verdict::Reached)?;
+    assert_eq!(flagged, unreached_only(StoreName::Pg));
+    database.failing.store(false, Ordering::SeqCst);
+    detect_batch(&detector, "a", &documents(&[whoami("e2", 0)]))?;
+    assert_eq!(pg_verdict(&record, flagged)?, Verdict::Reached);
+    Ok(())
+}
+
+
+#[test]
+fn an_empty_batch_leaves_a_flagged_pg_flagged() -> TestResult {
+    let (_database, bench) = pg_bench()?;
+    let record = fresh_record();
+    let detector = pg_detector_recording(&bench, &record, commit_alerts)?;
+    assert_eq!(commit_in_place(&detector, "a", &[])?, 0);
+    let flagged = unreached_only(StoreName::Pg);
+    assert_eq!(pg_verdict(&record, flagged)?, flagged);
+    Ok(())
+}
+
+
+#[test]
+fn one_tenant_transient_and_another_ok_in_one_cycle_is_reached() -> TestResult {
+    let (database, bench) = pg_bench()?;
+    let record = fresh_record();
+    let detector = pg_detector_recording(&bench, &record, commit_alerts)?;
+    database.failing.store(true, Ordering::SeqCst);
+    assert!(detect_batch(&detector, "a", &documents(&[whoami("e1", 0)])).is_err());
+    database.failing.store(false, Ordering::SeqCst);
+    detect_batch(&detector, "b", &documents(&[whoami("e1", 0)]))?;
+    assert_eq!(pg_verdict(&record, Verdict::Reached)?, Verdict::Reached);
+    Ok(())
+}
+
+
+#[test]
+fn records_the_database_refuses_for_good_are_an_answer_and_stay_reached() -> TestResult {
+    let (_database, bench) = pg_bench()?;
+    let record = fresh_record();
+    let detector = pg_detector_recording(&bench, &record, database_refuses_bad)?;
+    detect_batch(&detector, "a", &documents(&[whoami("bad", 0)]))?;
+    assert_eq!(detector.permanent.lock().map_err(|_| "poisoned")?.values().copied().sum::<u64>(), 1);
+    assert_eq!(pg_verdict(&record, unreached_only(StoreName::Pg))?, Verdict::Reached);
+    Ok(())
+}
+
+
+#[test]
+fn the_file_sink_records_nothing() -> TestResult {
+    let bench = bench(&[WHOAMI, SEEN_ONCE])?;
+    let mut gear = default_gear(&bench);
+    let record = fresh_record();
+    gear.detector.retry.record = Some(Arc::clone(&record));
+    detect_batch(&gear.detector, "a", &documents(&[whoami("e1", 0)]))?;
+    assert_eq!(records_of(&gear.output)?.len(), 1);
+    let flagged = unreached_only(StoreName::Pg);
+    assert_eq!(pg_verdict(&record, flagged)?, flagged);
+    Ok(())
+}
+
+
+#[test]
+fn a_postgres_commit_without_a_record_still_commits() -> TestResult {
+    let (_database, bench) = pg_bench()?;
+    let record = fresh_record();
+    let mut detector = pg_detector_recording(&bench, &record, commit_alerts)?;
+    detector.retry.record = None;
+    detect_batch(&detector, "a", &documents(&[whoami("e1", 0)]))?;
+    let flagged = unreached_only(StoreName::Pg);
+    assert_eq!(pg_verdict(&record, flagged)?, flagged);
+    Ok(())
+}
+
+
+#[cfg(unix)]
+fn heartbeat_service(port: u16) -> Result<(TempDir, PathBuf, PathBuf), Box<dyn Error + Send + Sync>> {
+    let probe = tempdir()?;
+    let beat = probe.path().join("hb");
+    let extra = format!("heartbeat_file: {}\n", beat.display());
+    let (files, path) = write_bench(&[WHOAMI, SEEN_ONCE], port, &extra)?;
+    let beat_in_files = files.path().join("hb");
+    fs::write(
+        &path,
+        fs::read_to_string(&path)?.replace(&beat.display().to_string(), &beat_in_files.display().to_string()),
+    )?;
+    Ok((files, path, beat_in_files))
+}
+
+
+#[cfg(unix)]
+fn run_cycles(path: &Path, cycles: usize) -> TestResult {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let stop = Box::new(move || counter.fetch_add(1, Ordering::SeqCst) >= cycles);
+    run_service(path, stop, file_commit)?;
+    Ok(())
+}
+
+
+#[cfg(unix)]
+#[test]
+fn through_run_service_an_answering_bus_touches_and_a_refused_bus_never_does() -> TestResult {
+    let stub = start_stub(None, |_| ())?;
+    let (_files, path, beat) = heartbeat_service(stub.port)?;
+    run_cycles(&path, THREE)?;
+    assert!(beat.exists());
+    let (_down_files, down_path, down_beat) = heartbeat_service(1)?;
+    run_cycles(&down_path, THREE)?;
+    assert!(!down_beat.exists());
+    Ok(())
+}
+
+
+#[cfg(unix)]
+fn pg_heartbeat_service(database: &Database) -> Result<(TempDir, Stub, PathBuf, PathBuf), Box<dyn Error + Send + Sync>> {
+    let probe = tempdir()?;
+    let placeholder = probe.path().join("hb");
+    let extra = format!("heartbeat_file: {}\nsink: postgres\n{}", placeholder.display(), database.section);
+    let stub = start_stub(None, |_| ())?;
+    let (dir, path) = write_bench(&[WHOAMI, SEEN_ONCE], stub.port, &extra)?;
+    let beat = dir.path().join("hb");
+    fs::write(
+        &path,
+        fs::read_to_string(&path)?.replace(&placeholder.display().to_string(), &beat.display().to_string()),
+    )?;
+    lock(&stub.hub).queue.push_back(queued("events.a", &whoami("e1", 0)));
+    Ok((dir, stub, path, beat))
+}
+
+
+#[cfg(unix)]
+#[test]
+fn through_run_service_an_exhausted_postgres_commit_leaves_the_heartbeat_untouched() -> TestResult {
+    let database = database()?;
+    database.failing.store(true, Ordering::SeqCst);
+    let (_dir, _stub, path, beat) = pg_heartbeat_service(&database)?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let stop = Box::new(move || calls.fetch_add(1, Ordering::SeqCst) >= 1);
+    run_service(&path, stop, commit_alerts)?;
+    assert!(!beat.exists());
+    Ok(())
+}
+
+
+#[cfg(unix)]
+#[test]
+fn through_run_service_a_postgres_commit_that_answers_touches_the_heartbeat() -> TestResult {
+    let database = database()?;
+    database.failing.store(true, Ordering::SeqCst);
+    let (_dir, stub, path, beat) = pg_heartbeat_service(&database)?;
+    let failing = Arc::clone(&database.failing);
+    let hub = Arc::clone(&stub.hub);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let stop = Box::new(move || {
+        let seen = calls.fetch_add(1, Ordering::SeqCst);
+        failing.store(seen < 1, Ordering::SeqCst);
+        seen > 1 && !lock(&hub).acks.is_empty()
+    });
+    run_service(&path, stop, commit_alerts)?;
+    assert!(beat.exists());
     Ok(())
 }
