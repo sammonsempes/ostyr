@@ -37,6 +37,7 @@ pub enum CommandKind {
     Quarantine,
     RestoreQuarantine,
     Scan,
+    OpenDesktop,
 }
 
 

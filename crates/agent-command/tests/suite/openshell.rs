@@ -284,7 +284,7 @@ fn open_shell_is_sensitive_exclusive_and_named() -> TestResult {
     assert!(action_is_sensitive(&action));
     assert_eq!(action_name(&action), "open_shell");
     assert!(ACTION_NAMES.contains(&"open_shell") && SENSITIVE_ACTION_NAMES.contains(&"open_shell"));
-    assert_eq!(EXCLUSIVE_ACTIONS, ["open_shell"]);
+    assert_eq!(EXCLUSIVE_ACTIONS, ["open_shell", "open_desktop"]);
     Ok(())
 }
 
@@ -359,6 +359,11 @@ fn every_action_name_maps_to_exactly_one_variant() -> TestResult {
             sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
         },
         Action::Scan { path: "/tmp".to_owned() },
+        Action::OpenDesktop {
+            session_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            requester: "alice".to_owned(),
+            max_seconds: 1,
+        },
     ];
     assert_eq!(actions.len(), ACTION_NAMES.len());
     ACTION_NAMES.iter().for_each(|name| {

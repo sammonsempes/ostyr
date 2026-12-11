@@ -44,6 +44,7 @@ pub fn kind_of(action: &Action) -> CommandKind {
         Action::Quarantine { .. } => CommandKind::Quarantine,
         Action::RestoreQuarantine { .. } => CommandKind::RestoreQuarantine,
         Action::Scan { .. } => CommandKind::Scan,
+        Action::OpenDesktop { .. } => CommandKind::OpenDesktop,
     }
 }
 
@@ -66,6 +67,7 @@ pub fn kind_word(kind: CommandKind) -> &'static str {
         CommandKind::Quarantine => "quarantine",
         CommandKind::RestoreQuarantine => "restore_quarantine",
         CommandKind::Scan => "scan",
+        CommandKind::OpenDesktop => "open_desktop",
     }
 }
 

@@ -66,6 +66,7 @@ pub fn parse_action(name: &str, parameter: Option<&str>) -> Result<Action, CliEr
         "quarantine" => parse_quarantine(&text),
         "restore_quarantine" => parse_restore_quarantine(&text),
         "scan" => Ok(Action::Scan { path: text }),
+        "open_desktop" => parse_open_desktop(&text),
         other => Err(CliError::UnknownAction(other.to_owned())),
     }
 }
@@ -163,6 +164,19 @@ pub fn parse_open_shell(text: &str) -> Result<Action, CliError> {
         _ => Err(CliError::Parameter(
             "open_shell takes <session>,<asset>,<ticket>,<requester>,<max>,<idle>[,<approver>...]",
         )),
+    }
+}
+
+
+/// `<session>,<requester>,<max-seconds>`.
+pub fn parse_open_desktop(text: &str) -> Result<Action, CliError> {
+    match text.split(',').collect::<Vec<&str>>().as_slice() {
+        [session_id, requester, max_seconds] => Ok(Action::OpenDesktop {
+            session_id: (*session_id).to_owned(),
+            requester: (*requester).to_owned(),
+            max_seconds: u32::try_from(parse_digits(max_seconds)?).map_err(|_| CliError::Number)?,
+        }),
+        _ => Err(CliError::Parameter("open_desktop takes <session>,<requester>,<max-seconds>")),
     }
 }
 

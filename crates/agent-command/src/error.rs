@@ -51,6 +51,12 @@ pub enum ActionError {
     ShellMaxSeconds,
     #[error("the shell idle timeout is invalid")]
     ShellIdleSeconds,
+    #[error("the desktop session id is invalid")]
+    DesktopSessionId,
+    #[error("the desktop requester is invalid")]
+    DesktopRequester,
+    #[error("the desktop maximum duration is invalid")]
+    DesktopMaxSeconds,
     #[error("the kill boot id is invalid")]
     KillBootId,
     #[error("the stop resume delay is invalid")]

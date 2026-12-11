@@ -204,6 +204,7 @@ pub fn action_kind(action: &Action) -> &'static str {
         Action::Quarantine { .. } => "quarantine",
         Action::RestoreQuarantine { .. } => "restore_quarantine",
         Action::Scan { .. } => "scan",
+        Action::OpenDesktop { .. } => "open_desktop",
     }
 }
 
@@ -258,7 +259,8 @@ pub fn dispatch_command(sender: &mpsc::Sender<Command>, executors: &Executors<'_
         | Action::Uninstall
         | Action::ChangePolicy { .. }
         | Action::InstallUpdates { .. }
-        | Action::Scan { .. } => refuse_unsupported(&command),
+        | Action::Scan { .. }
+        | Action::OpenDesktop { .. } => refuse_unsupported(&command),
     }
 }
 
