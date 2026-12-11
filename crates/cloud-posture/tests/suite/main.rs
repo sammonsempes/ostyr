@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod cycle;
 mod declarations;
 #[cfg(unix)]
 mod declared;

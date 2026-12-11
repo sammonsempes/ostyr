@@ -25,6 +25,22 @@ pub type PageFuture = Pin<Box<dyn Future<Output = Result<FindingsPage, StoreErro
 pub type ReadFn = Arc<dyn Fn(TenantScope, String, Option<PageCursor>, usize) -> PageFuture + Send + Sync>;
 
 
+/// One cluster scan, injected so a test can stand in for Prowler.
+pub type ScanFn<'a> = dyn Fn(&crate::model::Cluster) -> Result<crate::model::Findings, crate::error::ScanError> + Sync + 'a;
+
+
+/// The declarations snapshot in force now.
+pub type SnapshotFn<'a> = dyn Fn() -> Arc<crate::model::Declarations> + Sync + 'a;
+
+
+/// Microseconds since the Unix epoch, injected so a test freezes the clock.
+pub type MicrosFn<'a> = dyn Fn() -> u64 + Sync + 'a;
+
+
+/// Time elapsed since the cycle began, injected so a test freezes the clock.
+pub type ElapsedFn<'a> = dyn Fn() -> std::time::Duration + Sync + 'a;
+
+
 /// The read-only check of a credential, injected so a test can stand in for the cluster API.
 #[cfg(unix)]
 pub type AccessCheck = fn(&crate::credential::Credential, &crate::access::CheckLimits) -> Result<(), crate::error::AccessFault>;

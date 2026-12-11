@@ -2,13 +2,14 @@ use crate::fake::scratch;
 use crate::types::TestResult;
 use cloud_posture::settings::{
     absolute, budget_fits, clusters_that_fit, load_settings, open_secrets_directory, open_settings_engine, settings_state, start_only_changed,
-    validate_settings, within, PostureSettings, MAX_DEADLINE_SECONDS, MAX_INTERVAL_SECONDS, MAX_STATEMENT_DEADLINE_SECONDS, MIN_INTERVAL_SECONDS,
+    validate_settings, within, PostureSettings, MAX_DEADLINE_SECONDS, MAX_INTERVAL_SECONDS, MAX_SETTINGS_BYTES, MAX_STATEMENT_DEADLINE_SECONDS,
+    MIN_INTERVAL_SECONDS,
 };
 use core_audit::log::{append_declared, open_file_log};
-use core_config::reload::{reload, ReloadOutcome, RELOAD_DECLARED_KEYS};
+use core_config::reload::{current_config, reload, ReloadOutcome, RELOAD_DECLARED_KEYS};
 use core_config::types::SharedAuditFn;
 use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{chown, symlink, PermissionsExt};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -41,6 +42,9 @@ const TWO_FIELD: u64 = 2;
 
 
 const OWNER_ONLY: u32 = 0o700;
+
+
+const FILE_MODE: u32 = 0o644;
 
 
 const SIX: usize = 6;
@@ -81,6 +85,13 @@ fn text_of(settings: &PostureSettings) -> String {
 }
 
 
+fn put_settings(file: &Path, text: impl AsRef<[u8]>) -> TestResult {
+    std::fs::write(file, text)?;
+    std::fs::set_permissions(file, Permissions::from_mode(FILE_MODE))?;
+    Ok(())
+}
+
+
 fn audit_into(path: &Path) -> Result<Box<SharedAuditFn>, Box<dyn std::error::Error>> {
     let log = Arc::new(open_file_log(path)?);
     Ok(Box::new(move |entry| append_declared(&log, entry, &RELOAD_DECLARED_KEYS)))
@@ -91,7 +102,7 @@ fn audit_into(path: &Path) -> Result<Box<SharedAuditFn>, Box<dyn std::error::Err
 fn a_good_file_loads_and_every_bound_is_named() -> TestResult {
     let directory = scratch()?;
     let file = directory.path().join("posture.yaml");
-    std::fs::write(&file, text_of(&good()))?;
+    put_settings(&file, text_of(&good()))?;
     assert_eq!(load_settings(&file)?, good());
     let refused = [
         PostureSettings {
@@ -138,6 +149,11 @@ fn a_good_file_loads_and_every_bound_is_named() -> TestResult {
             ..good()
         },
         PostureSettings {
+            deadline_seconds: MIN_INTERVAL_SECONDS,
+            interval_seconds: MIN_INTERVAL_SECONDS,
+            ..good()
+        },
+        PostureSettings {
             statement_deadline_seconds: STATEMENT - 1,
             ..good()
         },
@@ -148,7 +164,7 @@ fn a_good_file_loads_and_every_bound_is_named() -> TestResult {
     ];
     refused.iter().try_for_each(|settings| {
         assert!(validate_settings(settings).is_err(), "{settings:?}");
-        std::fs::write(&file, text_of(settings))?;
+        put_settings(&file, text_of(settings))?;
         assert!(load_settings(&file).is_err(), "{settings:?}");
         Ok::<(), Box<dyn std::error::Error>>(())
     })?;
@@ -160,9 +176,9 @@ fn a_good_file_loads_and_every_bound_is_named() -> TestResult {
 fn an_unknown_or_missing_field_refuses_the_file() -> TestResult {
     let directory = scratch()?;
     let file = directory.path().join("posture.yaml");
-    std::fs::write(&file, format!("{}prowler_program: /tmp/evil\n", text_of(&good())))?;
+    put_settings(&file, format!("{}prowler_program: /tmp/evil\n", text_of(&good())))?;
     assert!(load_settings(&file).is_err());
-    std::fs::write(&file, "tenant: lab\n")?;
+    put_settings(&file, "tenant: lab\n")?;
     assert!(load_settings(&file).is_err());
     Ok(())
 }
@@ -236,7 +252,7 @@ fn the_engine_applies_live_values_and_audits_a_start_only_change_denied_under_al
     let directory = scratch()?;
     let file = directory.path().join("posture.yaml");
     let audit_file = directory.path().join("audit.log");
-    std::fs::write(&file, text_of(&good()))?;
+    put_settings(&file, text_of(&good()))?;
     let engine = open_settings_engine(&file, load_settings(&file)?, audit_into(&audit_file)?)?;
     std::fs::write(
         &file,
@@ -284,5 +300,184 @@ fn the_secrets_directory_is_opened_through_the_trusted_check() -> TestResult {
     assert!(open_secrets_directory(&settings, uid).is_ok());
     std::fs::set_permissions(&secrets, Permissions::from_mode(GROUP_WRITABLE))?;
     assert!(open_secrets_directory(&settings, uid).is_err());
+    Ok(())
+}
+
+
+const NOBODY: u32 = 65_534;
+
+
+const NOT_UTF8: [u8; 2] = [0xff, 0xfe];
+
+
+fn make_symlink(file: &Path) -> TestResult {
+    let target = file.with_extension("real");
+    std::fs::rename(file, &target)?;
+    symlink(&target, file)?;
+    Ok(())
+}
+
+
+fn make_group_writable(file: &Path) -> TestResult {
+    std::fs::set_permissions(file, Permissions::from_mode(GROUP_WRITABLE))?;
+    Ok(())
+}
+
+
+fn make_hard_link(file: &Path) -> TestResult {
+    std::fs::hard_link(file, file.with_extension("hard"))?;
+    Ok(())
+}
+
+
+fn make_too_large(file: &Path) -> TestResult {
+    let mut big = text_of(&good()).into_bytes();
+    big.resize(usize::try_from(MAX_SETTINGS_BYTES)? + 1, b'#');
+    put_settings(file, big)
+}
+
+
+fn make_not_utf8(file: &Path) -> TestResult {
+    let mut bytes = text_of(&good()).into_bytes();
+    bytes.extend_from_slice(b"# ");
+    bytes.extend_from_slice(&NOT_UTF8);
+    put_settings(file, bytes)
+}
+
+
+fn make_foreign_owner(file: &Path) -> TestResult {
+    chown(file, Some(NOBODY), None)?;
+    Ok(())
+}
+
+
+fn make_missing(file: &Path) -> TestResult {
+    std::fs::remove_file(file)?;
+    Ok(())
+}
+
+
+struct Refusal {
+    name: &'static str,
+    category: &'static str,
+    make: fn(&Path) -> TestResult,
+}
+
+
+fn refusals() -> Vec<Refusal> {
+    let owner = rustix::process::geteuid().is_root().then_some(Refusal {
+        name: "owner",
+        category: "owner",
+        make: make_foreign_owner,
+    });
+    [
+        Refusal {
+            name: "symlink",
+            category: "symlink",
+            make: make_symlink,
+        },
+        Refusal {
+            name: "mode",
+            category: "mode",
+            make: make_group_writable,
+        },
+        Refusal {
+            name: "links",
+            category: "links",
+            make: make_hard_link,
+        },
+        Refusal {
+            name: "too_large",
+            category: "too_large",
+            make: make_too_large,
+        },
+        Refusal {
+            name: "not_utf8",
+            category: "not_utf8",
+            make: make_not_utf8,
+        },
+        Refusal {
+            name: "missing",
+            category: "io: No such file",
+            make: make_missing,
+        },
+    ]
+    .into_iter()
+    .chain(owner)
+    .collect()
+}
+
+
+#[test]
+fn the_settings_file_is_refused_at_open_for_each_untrusted_form() -> TestResult {
+    refusals().into_iter().try_for_each(
+        |Refusal {
+             name,
+             category,
+             make: refuse,
+         }| {
+            let directory = scratch()?;
+            let file = directory.path().join("posture.yaml");
+            put_settings(&file, text_of(&good()))?;
+            refuse(&file)?;
+            let refusal = load_settings(&file).err().ok_or("the file was accepted")?.to_string();
+            assert!(refusal.contains(category), "{name}: {refusal}");
+            Ok::<(), Box<dyn std::error::Error>>(())
+        },
+    )
+}
+
+
+#[test]
+fn the_settings_file_is_refused_at_reload_for_each_untrusted_form_keeping_the_old_snapshot() -> TestResult {
+    refusals().into_iter().try_for_each(
+        |Refusal {
+             name,
+             category,
+             make: refuse,
+         }| {
+            let directory = scratch()?;
+            let file = directory.path().join("posture.yaml");
+            let audit_file = directory.path().join("audit.log");
+            put_settings(&file, text_of(&good()))?;
+            let engine = open_settings_engine(&file, load_settings(&file)?, audit_into(&audit_file)?)?;
+            refuse(&file)?;
+            assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }), "{name}");
+            assert_eq!(current_config(&engine).interval_seconds, INTERVAL, "{name}");
+            let log = std::fs::read_to_string(&audit_file)?;
+            assert!(log.contains("denied"), "{name}: {log}");
+            assert!(log.contains(category), "{name}: {log}");
+            Ok::<(), Box<dyn std::error::Error>>(())
+        },
+    )
+}
+
+
+#[test]
+fn a_deadline_must_be_below_the_interval_at_open_and_at_reload_keeping_the_old_snapshot() -> TestResult {
+    let below = PostureSettings {
+        interval_seconds: MIN_INTERVAL_SECONDS,
+        deadline_seconds: MIN_INTERVAL_SECONDS - 1,
+        ..good()
+    };
+    let equal = PostureSettings {
+        deadline_seconds: MIN_INTERVAL_SECONDS,
+        ..below.clone()
+    };
+    assert!(validate_settings(&below).is_ok());
+    let directory = scratch()?;
+    let file = directory.path().join("posture.yaml");
+    let audit_file = directory.path().join("audit.log");
+    put_settings(&file, text_of(&equal))?;
+    let refusal = load_settings(&file).err().ok_or("equal was accepted")?.to_string();
+    assert!(refusal.contains("must be below interval_seconds"), "{refusal}");
+    put_settings(&file, text_of(&good()))?;
+    let engine = open_settings_engine(&file, load_settings(&file)?, audit_into(&audit_file)?)?;
+    put_settings(&file, text_of(&equal))?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }));
+    assert_eq!(current_config(&engine).interval_seconds, INTERVAL);
+    put_settings(&file, text_of(&below))?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(current_config(&engine).deadline_seconds, MIN_INTERVAL_SECONDS - 1);
     Ok(())
 }
