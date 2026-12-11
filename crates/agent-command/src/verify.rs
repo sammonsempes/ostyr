@@ -138,7 +138,8 @@ pub fn action_is_sensitive(action: &Action) -> bool {
         | Action::Stop { .. }
         | Action::Quarantine { .. }
         | Action::RestoreQuarantine { .. }
-        | Action::Scan { .. } => true,
+        | Action::Scan { .. }
+        | Action::OpenDesktop { .. } => true,
     }
 }
 
@@ -160,6 +161,7 @@ pub fn action_name(action: &Action) -> &'static str {
         Action::Quarantine { .. } => "quarantine",
         Action::RestoreQuarantine { .. } => "restore_quarantine",
         Action::Scan { .. } => "scan",
+        Action::OpenDesktop { .. } => "open_desktop",
     }
 }
 

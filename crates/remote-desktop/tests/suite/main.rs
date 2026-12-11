@@ -1,4 +1,5 @@
 mod admission;
+mod agent_command_pin;
 #[cfg(unix)]
 mod app;
 mod attacks;

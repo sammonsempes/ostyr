@@ -55,7 +55,7 @@ const HOSTILE_REASONS: [&str; 9] = [
 ];
 
 
-const ALL_KINDS: [CommandKind; 15] = [
+const ALL_KINDS: [CommandKind; 16] = [
     CommandKind::Ping,
     CommandKind::CollectStatus,
     CommandKind::Isolate,
@@ -71,6 +71,7 @@ const ALL_KINDS: [CommandKind; 15] = [
     CommandKind::Quarantine,
     CommandKind::RestoreQuarantine,
     CommandKind::Scan,
+    CommandKind::OpenDesktop,
 ];
 
 
@@ -137,6 +138,11 @@ fn actions() -> Vec<Action> {
             sha256: String::new(),
         },
         Action::Scan { path: String::new() },
+        Action::OpenDesktop {
+            session_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            requester: "alice".to_owned(),
+            max_seconds: 1,
+        },
     ]
 }
 
