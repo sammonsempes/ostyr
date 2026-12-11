@@ -1,15 +1,11 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use sbom::error::SbomError;
 use sbom::model::{Limits, Sbom};
 use sbom::parse::parse_cyclonedx;
 use std::io::{Cursor, Read};
-use types::TestResult;
 
 
-const FIXTURE: &str = include_str!("fixtures/syft-debian.cdx.json");
+const FIXTURE: &str = include_str!("../fixtures/syft-debian.cdx.json");
 
 
 const TENANT: &str = "tenant-a";

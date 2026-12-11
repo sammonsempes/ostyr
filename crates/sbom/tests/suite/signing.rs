@@ -1,16 +1,12 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use ed25519_dalek::SigningKey;
 use sbom::error::SigningError;
 use sbom::model::{DocumentMeta, DocumentSignature, Limits, SignedDocument, TrustedKey};
 use sbom::signing::{check_owner, check_version, diff_signed, memory_signer, parse_seed, sign_document, signing_message, verify_document};
 use sbom::types::{SignerFn, TrustedKeys};
-use types::TestResult;
 
 
-const FIXTURE: &str = include_str!("fixtures/syft-debian.cdx.json");
+const FIXTURE: &str = include_str!("../fixtures/syft-debian.cdx.json");
 
 
 const SECOND: &str = r#"{"bomFormat":"CycloneDX","components":[{"type":"library","name":"a","version":"1","purl":"pkg:cargo/a@1"}]}"#;

@@ -1,10 +1,5 @@
-#![cfg(unix)]
-#[path = "common/tls_sink.rs"]
-mod tls_sink;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::tls_sink::{spawn_sink, test_pki, SERVER_NAME};
+use crate::types::TestResult;
 use sbom::error::StoreError;
 use sbom::model::{HttpRequest, StoreMethod};
 use sbom::store_settings::StoreSettings;
@@ -13,8 +8,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tempfile::tempdir;
-use tls_sink::{spawn_sink, test_pki, SERVER_NAME};
-use types::TestResult;
 
 
 const STATUS_OK: u16 = 200;
