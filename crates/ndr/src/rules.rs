@@ -106,12 +106,13 @@ pub fn copy_rule(path: &Path, workspace: &Path, index: usize, max_bytes: u64) ->
 }
 
 
-/// The `yr compile` arguments: the output first, then `--` so no file name can read as an option.
+/// The `yr compile` arguments: the output, `--disable-warnings` (a valid set is never refused for warning text), then `--` so no file name reads as an option.
 pub fn compile_args(compiled: &Path, sources: &[PathBuf]) -> Vec<OsString> {
     let head = [
         OsString::from("compile"),
         OsString::from("--output"),
         compiled.as_os_str().to_os_string(),
+        OsString::from("--disable-warnings"),
         OsString::from("--"),
     ];
     head.into_iter()
