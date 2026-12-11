@@ -3,6 +3,7 @@ mod admission;
 mod agent_dir;
 #[path = "../support/ber.rs"]
 mod ber;
+mod collector_contract;
 #[cfg(unix)]
 mod epoch;
 mod event;
