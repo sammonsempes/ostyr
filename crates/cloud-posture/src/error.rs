@@ -137,6 +137,8 @@ pub enum StoreError {
 pub enum PrivilegeError {
     #[error("the service refuses to run with a real, effective, saved or file system user id 0")]
     Root,
+    #[error("the service refuses to run with the {position} group id 0")]
+    RootGroup { position: &'static str },
     #[error("the service refuses to run with a non-empty {set} capability set")]
     Capabilities { set: &'static str },
     #[error("the process status cannot be read: {0}")]
