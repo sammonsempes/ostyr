@@ -14,6 +14,7 @@ use backup_monitor::service::{
     load_settings, Programs, RoundError, ServiceSettings, Timing, COMMAND_DEADLINE_SECONDS, MAX_INTERVAL_SECONDS, MAX_ROUND_SECONDS,
 };
 use backup_monitor::types::{InterruptWait, SettingsReader};
+use core_config::thread::spawn_job_named;
 use core_pg::settings::PgSettings;
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
@@ -167,6 +168,7 @@ fn options(site: &Site, rounds: usize, schedule: Schedule) -> StartOptions {
         euid: euid(),
         clock,
         schedule,
+        spawn: spawn_job_named,
     }
 }
 
@@ -628,6 +630,16 @@ async fn advance_and_see_a_touch(count: u64, file: PathBuf) -> Result<(), String
 }
 
 
+async fn with_time_held<Done>(body: impl std::future::Future<Output = Done>) -> Result<Done, Box<dyn Error>> {
+    let (release, held) = channel::<()>();
+    let hold = tokio::task::spawn_blocking(move || held.recv_timeout(GUARD));
+    let done = body.await;
+    release.send(())?;
+    hold.await??;
+    Ok(done)
+}
+
+
 async fn held_job(
     touched: u64,
     silent: u64,
@@ -643,7 +655,7 @@ async fn held_job(
         advance_periods(silent).await;
         sender.send(()).map_err(|_failed| "the job ended early".to_owned())
     });
-    let done = job.await;
+    let done = with_time_held(job).await?;
     driver.await??;
     done
 }
@@ -710,7 +722,7 @@ async fn job_with_interrupt_after(
         advance_and_see_a_touch(periods, file).await?;
         sender.send(()).map_err(|()| "the job ended before the interrupt".to_owned())
     });
-    let done = job.await;
+    let done = with_time_held(job).await?;
     driver.await??;
     done
 }
@@ -1202,7 +1214,7 @@ async fn a_job_tick_waits_exactly_one_heartbeat_period() -> TestResult {
     let mut wait = never();
     let job = run_job(move || receiver.recv_timeout(GUARD).is_ok(), &stop, &mut wait, &mut heartbeat);
     let driver = tokio::spawn(drive_one_tick(file, sender));
-    let done = job.await?;
+    let done = with_time_held(job).await??;
     driver.await??;
     assert_eq!(done, (true, false));
     Ok(())
