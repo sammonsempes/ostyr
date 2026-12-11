@@ -1,15 +1,30 @@
 //! Helpers shared by the `main` of every service binary: the stop signals, the exit code and the stderr logging.
 
-use crate::types::InterruptWait;
+use crate::thread::{spawn_job_named, thread_refused};
+use crate::types::{BuildOutcome, InterruptWait, JobSpawnFn, ParallelismFn, RuntimeBuildFn, RuntimeWaitFn};
 use std::fmt::Display;
-use std::io::{stderr, Write};
+use std::io::{self, stderr, Write};
 use std::process::ExitCode;
-#[cfg(not(unix))]
-use tracing::error;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::thread::available_parallelism;
+use std::time::Duration;
+use tokio::runtime::{Builder, Runtime};
 use tracing::subscriber::{set_global_default, SetGlobalDefaultError};
+use tracing::{error, warn};
 use tracing_subscriber::filter::{LevelFilter, Targets};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::{fmt, registry};
+
+
+/// The most worker threads a service may ask for.
+pub const MAX_RUNTIME_WORKERS: usize = 64;
+
+
+/// How long the caller waits for the runtime to be built before it names the failure.
+pub const RUNTIME_BUILD_DEADLINE: Duration = Duration::from_secs(30);
+
+
+const RUNTIME_THREAD: &str = "runtime-build";
 
 
 /// Completes on `SIGTERM` or `SIGINT`; both handlers are installed when this returns.
@@ -62,4 +77,94 @@ pub fn install_logging(off_targets: &[&str]) -> Result<(), SetGlobalDefaultError
             .with(fmt::layer().with_writer(stderr).with_ansi(false))
             .with(log_filter(off_targets)),
     )
+}
+
+
+/// The production build: a multi-thread runtime with all drivers.
+pub fn build_multi_thread(workers: usize) -> BuildOutcome {
+    Builder::new_multi_thread().worker_threads(workers).enable_all().build()
+}
+
+
+/// The worker count of a service: the available parallelism clamped to `1..=MAX_RUNTIME_WORKERS`; an unreadable count is logged and gives 1.
+pub fn runtime_workers() -> usize {
+    runtime_workers_from(available_parallelism)
+}
+
+
+/// `runtime_workers` over an injected parallelism read, so that its failure can be tested.
+pub fn runtime_workers_from(read: ParallelismFn) -> usize {
+    read().map_or_else(
+        |error| {
+            warn!(%error, "cannot read the available parallelism, using one worker");
+            1
+        },
+        |count| count.get().clamp(1, MAX_RUNTIME_WORKERS),
+    )
+}
+
+
+/// The multi-thread runtime of a service; a refused worker is an error the caller returns to `main`, never a hang.
+pub fn checked_multi_thread_runtime(workers: usize) -> io::Result<Runtime> {
+    checked_multi_thread_runtime_with(
+        workers,
+        spawn_job_named,
+        build_multi_thread,
+        Receiver::recv_timeout,
+        RUNTIME_BUILD_DEADLINE,
+    )
+}
+
+
+/// Builds on a named thread and waits at most `deadline`: tokio panics on a refused worker and the unwinding build then hangs, so it is never joined.
+pub fn checked_multi_thread_runtime_with(
+    workers: usize,
+    spawn: JobSpawnFn,
+    build: RuntimeBuildFn,
+    wait: RuntimeWaitFn,
+    deadline: Duration,
+) -> io::Result<Runtime> {
+    if (1..=MAX_RUNTIME_WORKERS).contains(&workers) {
+        build_off_thread(workers, spawn, build, wait, deadline)
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "the runtime worker count is out of range"))
+    }
+}
+
+
+/// Starts the build thread (its handle is detached, never joined) and turns the wait into the runtime or a named error.
+pub fn build_off_thread(workers: usize, spawn: JobSpawnFn, build: RuntimeBuildFn, wait: RuntimeWaitFn, deadline: Duration) -> io::Result<Runtime> {
+    let (sender, receiver) = channel::<BuildOutcome>();
+    let job = Box::new(move || note_sent(sender.send(build(workers)).is_ok()));
+    spawn(RUNTIME_THREAD, job).map_err(|refused| {
+        let kind = refused.kind();
+        io::Error::new(kind, thread_refused(RUNTIME_THREAD, refused))
+    })?;
+    wait(&receiver, deadline).map_err(wait_failure)?.map_err(build_failure)
+}
+
+
+/// A runtime built after the caller gave up is dropped by the build thread; that is logged.
+pub fn note_sent(delivered: bool) {
+    if !delivered {
+        warn!("the runtime was built after the caller stopped waiting");
+    }
+}
+
+
+/// The error of a wait that gave no answer: the build panicked, or did not finish in time.
+pub fn wait_failure(failure: RecvTimeoutError) -> io::Error {
+    match failure {
+        RecvTimeoutError::Disconnected => io::Error::other("runtime build failed"),
+        RecvTimeoutError::Timeout => io::Error::new(io::ErrorKind::TimedOut, "runtime build did not finish"),
+    }
+}
+
+
+/// The error of a build that failed: its kind is kept, its text is fixed, the OS number is logged once.
+pub fn build_failure(failure: io::Error) -> io::Error {
+    let kind = failure.kind();
+    let code = failure.raw_os_error();
+    error!(?kind, ?code, "the runtime could not be built");
+    io::Error::new(kind, "the runtime could not be built")
 }

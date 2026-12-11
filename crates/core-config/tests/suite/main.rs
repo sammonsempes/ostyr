@@ -13,6 +13,7 @@ mod reload_cli;
 mod request_id;
 mod rfc3339;
 mod rfc3339_count;
+mod runtime;
 mod schema;
 mod secret;
 mod secret_file;
