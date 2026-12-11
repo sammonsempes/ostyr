@@ -48,6 +48,7 @@ pub const ACTION_NAMES: &[&str] = &[
     "quarantine",
     "restore_quarantine",
     "scan",
+    "open_desktop",
 ];
 
 
@@ -65,11 +66,18 @@ pub const SENSITIVE_ACTION_NAMES: &[&str] = &[
     "quarantine",
     "restore_quarantine",
     "scan",
+    "open_desktop",
 ];
 
 
 /// Kinds that only a key scoped to exactly that one kind may sign.
-pub const EXCLUSIVE_ACTIONS: &[&str] = &["open_shell"];
+pub const EXCLUSIVE_ACTIONS: &[&str] = &["open_shell", "open_desktop"];
+
+
+pub const DESKTOP_SESSION_ID_HEX: usize = 32;
+
+
+pub const MAX_DESKTOP_SECONDS: u32 = 28_800;
 
 
 pub const MAX_AGENT_PATH_BYTES: usize = 4_096;
@@ -182,6 +190,11 @@ pub enum Action {
     },
     Scan {
         path: String,
+    },
+    OpenDesktop {
+        session_id: String,
+        requester: String,
+        max_seconds: u32,
     },
 }
 

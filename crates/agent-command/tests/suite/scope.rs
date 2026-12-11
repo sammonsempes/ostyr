@@ -182,6 +182,11 @@ fn all_actions() -> Vec<Action> {
             sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
         },
         Action::Scan { path: "/tmp".to_owned() },
+        Action::OpenDesktop {
+            session_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            requester: "alice".to_owned(),
+            max_seconds: 1,
+        },
     ]
 }
 

@@ -1545,6 +1545,45 @@ fn open_shell_command(sequence: u64) -> Command {
 }
 
 
+fn desktop_action() -> Action {
+    Action::OpenDesktop {
+        session_id: "0123456789abcdef0123456789abcdef".to_owned(),
+        requester: "alice".to_owned(),
+        max_seconds: 1,
+    }
+}
+
+
+#[test]
+fn an_open_desktop_is_refused_unsupported_even_with_every_executor_and_never_recorded() -> TestResult {
+    let _logging = scoped_logging();
+    let (sender, mut receiver) = mpsc::channel(WORKER_ROOM);
+    let calls = AtomicU32::new(0);
+    let admit: &ExecuteFn<'_> = &|_command| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let executors = Executors {
+        shell: Some(admit),
+        ping: Some(admit),
+        collect_status: Some(admit),
+        isolate: Some(admit),
+        kill: Some(admit),
+        reboot: Some(admit),
+        stop: Some(admit),
+        quarantine: Some(admit),
+        restart: None,
+    };
+    assert_eq!(
+        dispatch_command(&sender, &executors, action_command(FIRST, desktop_action())),
+        Err(ExecuteRefusal::Unsupported)
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(receiver.try_recv().is_err());
+    Ok(())
+}
+
+
 fn shell_only<'a>(shell: &'a ExecuteFn<'a>) -> Executors<'a> {
     Executors {
         shell: Some(shell),
@@ -1682,6 +1721,11 @@ fn a_supported_action_without_its_executor_and_every_other_action_is_refused_and
             sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
         },
         Action::Scan { path: "/tmp".to_owned() },
+        Action::OpenDesktop {
+            session_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            requester: "alice".to_owned(),
+            max_seconds: 1,
+        },
     ];
     unsupported.into_iter().for_each(|action| {
         assert_eq!(
@@ -1812,6 +1856,7 @@ fn the_kind_names_are_fixed_and_hold_no_field() -> TestResult {
         "restore_quarantine"
     );
     assert_eq!(agent_channel::agent_app::action_kind(&open_shell_command(FIRST).action), "open_shell");
+    assert_eq!(agent_channel::agent_app::action_kind(&desktop_action()), "open_desktop");
     Ok(())
 }
 

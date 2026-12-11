@@ -1,9 +1,10 @@
 use crate::error::ActionError;
 use crate::lookalike::{has_mark_after_space, is_dot_like_component, is_separator_lookalike};
 use crate::model::{
-    Action, PackageSelection, BOOT_ID_DASHES, BOOT_ID_LENGTH, MAX_AGENT_PATH_BYTES, MAX_PACKAGES, MAX_PACKAGE_NAME_LENGTH, MAX_QUARANTINE_BYTES,
-    MAX_REFERENCE_BYTES, MAX_SESSION_ID_BYTES, MAX_SHELL_APPROVERS, MAX_SHELL_IDLE_SECONDS, MAX_SHELL_SECONDS, MAX_STOP_SECONDS, MAX_SUBJECT_BYTES,
-    MIN_STOP_SECONDS, PACKAGE_NAME_PUNCTUATION, REFERENCE_PUNCTUATION, SESSION_ID_PUNCTUATION, SHA256_HEX_LENGTH, SUBJECT_PUNCTUATION,
+    Action, PackageSelection, BOOT_ID_DASHES, BOOT_ID_LENGTH, DESKTOP_SESSION_ID_HEX, MAX_AGENT_PATH_BYTES, MAX_DESKTOP_SECONDS, MAX_PACKAGES,
+    MAX_PACKAGE_NAME_LENGTH, MAX_QUARANTINE_BYTES, MAX_REFERENCE_BYTES, MAX_SESSION_ID_BYTES, MAX_SHELL_APPROVERS, MAX_SHELL_IDLE_SECONDS,
+    MAX_SHELL_SECONDS, MAX_STOP_SECONDS, MAX_SUBJECT_BYTES, MIN_STOP_SECONDS, PACKAGE_NAME_PUNCTUATION, REFERENCE_PUNCTUATION,
+    SESSION_ID_PUNCTUATION, SHA256_HEX_LENGTH, SUBJECT_PUNCTUATION,
 };
 use unicode_normalization::char::canonical_combining_class;
 use visible_text::{is_invisible, is_mark, is_wide_space};
@@ -58,6 +59,11 @@ pub fn validate_action(action: &Action) -> Result<(), ActionError> {
         Action::Stop { resume_after_seconds } => validate_stop(*resume_after_seconds),
         Action::Quarantine { path, sha256, size } => validate_quarantine(path, sha256, *size),
         Action::RestoreQuarantine { entry, sha256 } => validate_restore(*entry, sha256),
+        Action::OpenDesktop {
+            session_id,
+            requester,
+            max_seconds,
+        } => validate_open_desktop(session_id, requester, *max_seconds),
         Action::Scan { path } if !valid_agent_path(path) => Err(ActionError::ScanPath),
         Action::Ping
         | Action::CollectStatus
@@ -70,6 +76,29 @@ pub fn validate_action(action: &Action) -> Result<(), ActionError> {
         | Action::Reboot { .. }
         | Action::Scan { .. } => Ok(()),
     }
+}
+
+
+/// `session_id` is 32 lowercase hex, `max_seconds` 1 to `MAX_DESKTOP_SECONDS`; a refusal names the field only.
+pub fn validate_open_desktop(session_id: &str, requester: &str, max_seconds: u32) -> Result<(), ActionError> {
+    if !valid_desktop_session_id(session_id) {
+        Err(ActionError::DesktopSessionId)
+    } else if !valid_shell_subject(requester) {
+        Err(ActionError::DesktopRequester)
+    } else if !(1..=MAX_DESKTOP_SECONDS).contains(&max_seconds) {
+        Err(ActionError::DesktopMaxSeconds)
+    } else {
+        Ok(())
+    }
+}
+
+
+/// Exactly `DESKTOP_SESSION_ID_HEX` lowercase hexadecimal characters.
+pub fn valid_desktop_session_id(text: &str) -> bool {
+    text.len() == DESKTOP_SESSION_ID_HEX
+        && text
+            .chars()
+            .all(|character| character.is_ascii_digit() || ('a'..='f').contains(&character))
 }
 
 
