@@ -66,7 +66,7 @@ const ALLOWED_SECONDS: i64 = 604;
 const STATEMENTS_PER_REQUEST: usize = 3;
 
 
-const BUDGET_WITH_SLA: usize = 90;
+const BUDGET_WITH_PHISHING: usize = 94;
 
 
 const ROUTES: usize = 3;
@@ -347,7 +347,7 @@ fn a_full_pool_and_a_connection_failure_map_to_fixed_pg_errors() -> TestResult {
 
 #[test]
 fn the_budget_counts_the_sla_cap_and_the_tables_name_the_module() -> TestResult {
-    assert_eq!(PLATFORM_PG_BUDGET, BUDGET_WITH_SLA);
+    assert_eq!(PLATFORM_PG_BUDGET, BUDGET_WITH_PHISHING);
     assert_eq!(module_access(Module::Sla).len(), ROUTES);
     assert!(module_document(Module::Sla).paths.paths.contains_key(LIST_PATH));
     Ok(())

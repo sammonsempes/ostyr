@@ -13,6 +13,10 @@ pub mod metrics;
 pub mod metrics_otlp;
 pub mod model;
 pub mod permits;
+#[cfg(unix)]
+pub mod phishing;
+#[cfg(windows)]
+pub mod phishing_unsupported;
 pub mod serve;
 pub mod sla;
 pub mod software;

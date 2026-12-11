@@ -16,6 +16,10 @@ use crate::metrics::{metrics_file_of, open_metrics};
 use crate::metrics_otlp::{append_record, metrics_otlp_files_of, open_metrics_otlp};
 use crate::model::Module;
 use crate::permits::{module_semaphores, start_permits};
+#[cfg(unix)]
+use crate::phishing::{open_phishing_module, phishing_files_of, phishing_isolation};
+#[cfg(windows)]
+use crate::phishing_unsupported::phishing_files_of;
 use crate::software::{open_software, software_files_of};
 use crate::traces::{open_traces, require_tls, senders_startup, traces_files_of};
 use crate::types::InterruptWait;
@@ -101,6 +105,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let weights_file = weights_file_of(&loaded.settings, &modules)?;
     let traces_files = traces_files_of(&loaded.settings, &modules)?;
     let metrics_otlp_files = metrics_otlp_files_of(&loaded.settings, &modules)?;
+    let phishing_files = phishing_files_of(&loaded.settings, &modules)?;
     require_tls(&loaded.settings, &modules)?;
     let commands_files = commands_files_of(&loaded.settings, &modules)?;
     let events_file = events_file_of(&loaded.settings, &modules)?;
@@ -227,6 +232,21 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         )),
         _ => None,
     };
+    #[cfg(unix)]
+    let phishing = match &phishing_files {
+        Some(files) => Some(open_phishing_module(files, &tenant, &loaded.name, &listener, phishing_isolation()?)?),
+        None => None,
+    };
+    #[cfg(unix)]
+    let _phishing_live = match (&phishing, &phishing_files) {
+        (Some(runtime), Some(files)) => Some((
+            keep_live(&runtime.settings, &files.settings)?,
+            keep_live(&runtime.senders, &files.senders)?,
+        )),
+        _ => None,
+    };
+    #[cfg(windows)]
+    let phishing = phishing_files.as_ref().map(|_files| crate::phishing_unsupported::PhishingRuntime);
     let held = lease(&engine, &start_permits()).await?;
     for (namespace, migrations) in migration_plan(&modules) {
         let applied = migrate(&held.client, namespace, migrations, held.deadline).await?;
@@ -251,6 +271,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             software: software.as_ref(),
             intel: intel.as_ref(),
             cost: cost.as_ref(),
+            phishing: phishing.as_ref(),
             silences: silence_engine.as_ref(),
             clock: None,
         },
@@ -271,13 +292,17 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     if let Some(runtime) = &metrics_otlp {
         startup_reloads.push(senders_startup(listener.clone(), Arc::clone(&runtime.senders)));
     }
+    #[cfg(unix)]
+    if let Some(runtime) = &phishing {
+        startup_reloads.push(senders_startup(listener.clone(), Arc::clone(&runtime.senders)));
+    }
     run_loaded(
         Path::new(module_file),
         loaded,
         (router, access, documents),
         &start_only_keys(Selected {
             page_selected: page.is_some(),
-            traces_selected: traces.is_some() || metrics_otlp.is_some(),
+            traces_selected: traces.is_some() || metrics_otlp.is_some() || phishing.is_some(),
             commands_selected: commands.is_some(),
             silences_selected: silence_engine.is_some(),
             events_selected: events.is_some(),
