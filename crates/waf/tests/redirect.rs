@@ -38,7 +38,7 @@ fn a_tls_file_renders_one_bounded_redirect_server_on_port_80() -> Result<(), Box
     assert_eq!(server.pointer("/read_timeout"), Some(&json!("30s")));
     assert_eq!(server.pointer("/idle_timeout"), Some(&json!("30s")));
     assert_eq!(server.pointer("/max_header_bytes"), Some(&json!(MAIN_HEADER_CAP)));
-    assert_eq!(server.pointer("/protocols"), Some(&json!(["h1", "h2"])));
+    assert_eq!(server.pointer("/protocols"), Some(&json!(["h1"])));
     assert_eq!(server.pointer("/automatic_https"), Some(&json!({"disable": true})));
     assert!(server.pointer("/tls_connection_policies").is_none());
     assert!(server.pointer("/logs").is_none());

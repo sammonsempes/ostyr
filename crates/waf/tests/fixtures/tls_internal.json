@@ -32,8 +32,7 @@
             ":443"
           ],
           "protocols": [
-            "h1",
-            "h2"
+            "h1"
           ],
           "read_header_timeout": "10s",
           "read_timeout": "30s",
@@ -125,8 +124,7 @@
             ":80"
           ],
           "protocols": [
-            "h1",
-            "h2"
+            "h1"
           ],
           "read_header_timeout": "10s",
           "read_timeout": "30s",
