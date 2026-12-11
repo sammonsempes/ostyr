@@ -2,7 +2,7 @@ use crate::support::{append, lines, scoped_logging, setup, EXEC, LEN_TWO, LINE_L
 use crate::types::TestResult;
 use agent_channel::blocking::spawn_named;
 use agent_channel::types::{PauseFn, PauseFuture};
-use agent_linux::app::{end_totals, run_linux, run_linux_with, source_paths};
+use agent_linux::app::{end_totals, run_linux, run_linux_with, source_paths, Injected};
 use agent_linux::blocking::CURSOR_THREAD;
 use agent_linux::cursor::write_cursor;
 use agent_linux::error::{SensorError, SourceError};
@@ -400,9 +400,12 @@ fn a_producer_failing_after_the_probe_started_still_unloads_it_before_the_agent_
         u64::MAX,
         &joining_pause,
         no_systemctl,
-        probe_until_stopped,
         std::future::pending(),
-        hold_cursor_load,
+        Injected {
+            probe: probe_until_stopped,
+            spawn: hold_cursor_load,
+            site: agent_linux::site_drain::production_site_config(),
+        },
     ));
     assert!(matches!(ended, Err(SourceError::Cursor(_))));
     let audit = fs::read_to_string(&audit_path)?;
@@ -432,9 +435,12 @@ async fn a_terminate_request_joins_the_probe_and_ends_the_agent_cleanly() -> Tes
         u64::MAX,
         &joining_pause,
         no_systemctl,
-        probe_until_stopped,
         terminate,
-        spawn_named,
+        Injected {
+            probe: probe_until_stopped,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+        },
     )
     .await?;
     assert_eq!(*waited.lock().unwrap_or_else(PoisonError::into_inner), None);
@@ -538,9 +544,12 @@ async fn a_state_directory_thread_that_cannot_start_ends_the_agent_with_a_named_
         1,
         &|_| Box::pin(async {}),
         no_systemctl,
-        probe_until_stopped,
         std::future::pending(),
-        crate::spawn::refuse_the_state_open,
+        Injected {
+            probe: probe_until_stopped,
+            spawn: crate::spawn::refuse_the_state_open,
+            site: agent_linux::site_drain::production_site_config(),
+        },
     )
     .await;
     assert!(matches!(
@@ -550,5 +559,39 @@ async fn a_state_directory_thread_that_cannot_start_ends_the_agent_with_a_named_
             ..
         })
     ));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_entry_point_drains_a_site_outbox_into_the_agent_spool() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let site = crate::site_drain::rig()?;
+    crate::site_drain::put(&site, "syslog", &crate::site_drain::good("through the entry point"))?;
+    let site_config = site.env.config.clone();
+    run_linux_with(
+        &config,
+        1,
+        &|_| Box::pin(async {}),
+        no_systemctl,
+        std::future::pending(),
+        Injected {
+            probe: probe_until_stopped,
+            spawn: spawn_named,
+            site: site_config,
+        },
+    )
+    .await?;
+    let spooled = lines(&dir.path().join("spool"))?;
+    assert_eq!(
+        spooled
+            .iter()
+            .filter(|line| line.contains("through the entry point") && line.contains("site-collector/syslog"))
+            .count(),
+        1
+    );
+    assert_eq!(crate::site_drain::events_len(&site, "syslog")?, 0);
     Ok(())
 }

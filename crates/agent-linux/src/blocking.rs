@@ -61,6 +61,12 @@ pub const PRE_RELEASE_THREAD: &str = "osquery-prerel";
 pub const POST_RELEASE_THREAD: &str = "osquery-postrel";
 
 
+pub const SITE_SITE: &str = "site_drain";
+
+
+pub const SITE_THREAD: &str = "site-drain";
+
+
 pub const OUTCOME_SITE: &str = "outcome_append";
 
 
