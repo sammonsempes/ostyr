@@ -1,18 +1,12 @@
-#[path = "support/sample.rs"]
-mod sample;
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::sample::entry;
+use crate::types::TestResult;
 use core_audit::ecs::export;
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, genesis_log, MAX_KEY_BYTES, MAX_PARAMETERS};
 use core_audit::model::NewEntry;
 use core_audit::verify::verify;
 use core_redact::value::REDACTED;
-use sample::entry;
 use std::io::Cursor;
-use types::TestResult;
 
 
 const SECRETS: [(&str, &str); 4] = [

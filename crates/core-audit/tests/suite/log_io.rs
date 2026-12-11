@@ -1,20 +1,11 @@
-#[path = "support/failing_writer.rs"]
-mod failing_writer;
-#[path = "support/partial_writer.rs"]
-mod partial_writer;
-#[path = "support/sample.rs"]
-mod sample;
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::failing_writer::FailingWriter;
+use crate::partial_writer::PartialWriter;
+use crate::sample::entry;
+use crate::types::TestResult;
 use core_audit::error::AuditError;
 use core_audit::log::{append, genesis_log, head, new_log, no_sync, open_file_log};
 use core_audit::model::GENESIS_HASH;
 use core_audit::verify::verify;
-use failing_writer::FailingWriter;
-use partial_writer::PartialWriter;
-use sample::entry;
 use std::fs;
 use std::io::{self, BufReader};
 #[cfg(unix)]
@@ -23,7 +14,6 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use types::TestResult;
 
 
 const HANG_GUARD_SECONDS: u64 = 600;

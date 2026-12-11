@@ -1,9 +1,5 @@
-#[path = "support/sample.rs"]
-mod sample;
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::sample::entry;
+use crate::types::TestResult;
 use core_audit::error::AuditError;
 use core_audit::log::{
     append, await_answer, head, lead, leave_outcome, new_log, publish, take_group, take_outcome, AuditLog, LogState, Pending, SlotCell,
@@ -12,7 +8,6 @@ use core_audit::log::{
 use core_audit::model::GENESIS_HASH;
 use core_audit::types::Slot;
 use core_audit::verify::{verify, MAX_RECORD_BYTES};
-use sample::entry;
 use std::error::Error;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,7 +15,6 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
-use types::TestResult;
 
 
 const HANG_GUARD_SECONDS: u64 = 600;
