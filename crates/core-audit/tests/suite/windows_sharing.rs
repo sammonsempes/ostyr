@@ -1,12 +1,6 @@
-#![cfg(windows)]
-
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_audit::log::open_file_log;
 use tempfile::tempdir;
-use types::TestResult;
 
 
 #[test]

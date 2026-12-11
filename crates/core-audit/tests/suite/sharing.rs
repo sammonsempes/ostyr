@@ -1,13 +1,7 @@
-#![cfg(not(windows))]
-
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_audit::log::restrict_sharing;
 use std::fs::{self, OpenOptions};
 use tempfile::tempdir;
-use types::TestResult;
 
 
 #[test]

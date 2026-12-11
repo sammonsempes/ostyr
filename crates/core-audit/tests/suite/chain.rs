@@ -1,25 +1,15 @@
-#[path = "support/failing_reader.rs"]
-mod failing_reader;
-#[path = "support/log_builder.rs"]
-mod log_builder;
-#[path = "support/sample.rs"]
-mod sample;
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::failing_reader::flaky_reader;
+use crate::log_builder::build_log;
+use crate::sample::entry;
+use crate::types::TestResult;
 use core_audit::canonical::{compute_hash, seal};
 use core_audit::error::{AuditError, BrokenReason};
 use core_audit::log::{append, genesis_log, head};
 use core_audit::model::{ActorKind, Outcome, GENESIS_HASH};
 use core_audit::verify::{verify, VerifyReport};
-use failing_reader::flaky_reader;
-use log_builder::build_log;
 use proptest::prelude::*;
-use sample::entry;
 use std::io::BufReader;
 use time::{Date, Month, UtcOffset};
-use types::TestResult;
 
 
 const RECORD_COUNT: usize = 4;

@@ -1,17 +1,9 @@
-#[path = "support/log_builder.rs"]
-mod log_builder;
-#[path = "support/sample.rs"]
-mod sample;
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::log_builder::build_log;
+use crate::types::TestResult;
 use core_audit::error::{AuditError, BrokenReason};
 use core_audit::log::open_file_log;
-use log_builder::build_log;
 use std::fs;
 use std::path::Path;
-use types::TestResult;
 
 
 const COMPLETE_RECORDS: usize = 3;

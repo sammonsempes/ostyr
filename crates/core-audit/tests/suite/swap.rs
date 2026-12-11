@@ -1,10 +1,4 @@
-#![cfg(unix)]
-
-
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_audit::cli::{export_file, verify_file};
 use core_audit::error::AuditError;
 use core_audit::log::{open_file_log, open_file_log_with, open_read_checked, open_read_with, Opener, SYSTEM_OPENER};
@@ -14,7 +8,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const MOVED_NAME: &str = "moved";

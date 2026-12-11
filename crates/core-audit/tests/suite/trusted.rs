@@ -1,10 +1,4 @@
-#![cfg(unix)]
-
-
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_audit::error::AuditError;
 use core_audit::log::open_file_log;
 use core_audit::trusted::{judge_directory, open_trusted_parent, NOT_OWNED, WRITABLE};
@@ -12,7 +6,6 @@ use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::Path;
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const OWN_UID: u32 = 1000;
