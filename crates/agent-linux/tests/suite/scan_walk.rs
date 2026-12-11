@@ -22,6 +22,9 @@ use std::sync::{Arc, LazyLock};
 use tempfile::{tempdir, TempDir};
 
 
+const DOTS_HANG_GUARD_SECONDS: u64 = 120;
+
+
 const HELLO: &[u8] = b"hello";
 
 
@@ -681,15 +684,23 @@ fn the_total_time_bound_runs_on_the_injected_clock() -> TestResult {
 fn a_stream_of_dots_cannot_outrun_the_step_cap() -> TestResult {
     let directory = tempdir()?;
     let root = root_of(&directory)?;
-    let ops = WalkOps {
-        next_name: endless_dots,
-        ..production_ops()
-    };
-    let limits = WalkLimits {
-        max_entries: STEP_BOUND_ENTRIES,
-        ..default_limits()
-    };
-    let (report, seen) = scan_with(&ops, &limits, &root, &[], &zero_clock)?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ops = WalkOps {
+            next_name: endless_dots,
+            ..production_ops()
+        };
+        let limits = WalkLimits {
+            max_entries: STEP_BOUND_ENTRIES,
+            ..default_limits()
+        };
+        let walked = scan_with(&ops, &limits, &root, &[], &zero_clock).map_err(|error| error.to_string());
+        sender.send(walked).is_err()
+    });
+    let walked = receiver
+        .recv_timeout(std::time::Duration::from_secs(DOTS_HANG_GUARD_SECONDS))
+        .map_err(|_| "hang guard: the walk of a stream of dots never ended")?;
+    let (report, seen) = walked?;
     assert!(seen.is_empty());
     assert_eq!(report.entries, 0);
     assert_eq!(report.truncated, Some(Bound::Entries));

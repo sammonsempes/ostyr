@@ -49,6 +49,8 @@ pub mod restore;
 #[cfg(unix)]
 pub mod run;
 #[cfg(target_os = "linux")]
+pub mod scan_rules;
+#[cfg(target_os = "linux")]
 pub mod scan_walk;
 #[cfg(unix)]
 pub mod sensor;
