@@ -27,3 +27,9 @@ pub type LoggedAudit = (
 
 
 pub type AuditSeen = std::sync::Arc<parking_lot::Mutex<Vec<(String, usize)>>>;
+
+
+pub type WalkSeen = Vec<(Vec<u8>, u64, bool)>;
+
+
+pub type Walked = Result<(agent_linux::scan_walk::WalkReport, WalkSeen), agent_linux::scan_walk::WalkError>;
