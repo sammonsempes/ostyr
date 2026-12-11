@@ -1,7 +1,7 @@
 use crate::stub::{answer_check, read_request, serve_check};
 use std::io::{self, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::thread::{sleep, spawn, JoinHandle};
 use std::time::Duration;
 
@@ -84,6 +84,15 @@ pub fn join_guarded(server: JoinHandle<io::Result<()>>) -> Result<(), String> {
         .map_err(|_| String::from("joiner panicked"))?
         .map_err(|error| error.to_string())?;
     outcome
+}
+
+
+/// Releases a held server and joins it; a server that already ended (its peer hung up first) is a clean end, logged.
+pub fn release_and_join(release: &Sender<()>, server: JoinHandle<io::Result<()>>) -> Result<(), String> {
+    release
+        .send(())
+        .unwrap_or_else(|_| tracing::debug!("the held server ended before its release"));
+    join_guarded(server)
 }
 
 
