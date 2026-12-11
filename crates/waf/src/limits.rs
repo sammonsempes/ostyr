@@ -125,7 +125,7 @@ pub const HTTP_PORT: u16 = 80;
 pub const MAX_LISTEN_PORTS: usize = 8;
 
 
-pub const SERVER_PROTOCOLS: [&str; 2] = ["h1", "h2"];
+pub const SERVER_PROTOCOLS: [&str; 1] = ["h1"];
 
 
 /// Caddy `read_header_timeout` on every server: the request line and headers of one request (equal to core-api `HEADER_READ_TIMEOUT_SECONDS`).

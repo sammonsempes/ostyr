@@ -218,9 +218,9 @@ fn a_route_with_a_port_gets_its_own_server_between_the_fixed_routes() -> Result<
 
 
 #[test]
-fn every_server_serves_http_one_and_two_only() -> Result<(), Box<dyn Error>> {
+fn every_server_serves_http_one_only() -> Result<(), Box<dyn Error>> {
     let expected = json!(SERVER_PROTOCOLS);
-    assert_eq!(expected, json!(["h1", "h2"]));
+    assert_eq!(expected, json!(["h1"]));
     let rendered = render_text(&plain_text(&[plain("a.test"), on_port("b.test", json!(PORT_TLS))]))?;
     let secured = render_text(&tls_text(&[plain("a.test"), on_port("b.test", json!(PORT_TLS))])?)?;
     [&rendered, &secured].iter().try_for_each(|document| -> Result<(), Box<dyn Error>> {
@@ -231,6 +231,26 @@ fn every_server_serves_http_one_and_two_only() -> Result<(), Box<dyn Error>> {
             Ok(())
         })
     })
+}
+
+
+#[test]
+fn every_server_protocols_are_exactly_h1_with_and_without_tls_and_crowdsec() -> Result<(), Box<dyn Error>> {
+    let routes = [plain("a.test"), on_port("b.test", json!(PORT_TLS))];
+    let crowdsec_plain = json!({"routes": routes, "crowdsec": {"enabled": true}}).to_string();
+    let tls = tls_text(&routes)?;
+    let crowdsec_tls = format!("crowdsec:\n  enabled: true\n{tls}");
+    [plain_text(&routes), crowdsec_plain, tls, crowdsec_tls]
+        .iter()
+        .try_for_each(|text| -> Result<(), Box<dyn Error>> {
+            let document = serde_json::to_value(&render_text(text)?.config)?;
+            let servers = document.pointer("/apps/http/servers").and_then(Value::as_object).ok_or("no servers")?;
+            assert!(servers.len() > 1);
+            servers.values().try_for_each(|server| -> Result<(), Box<dyn Error>> {
+                assert_eq!(server.pointer("/protocols"), Some(&json!(["h1"])));
+                Ok(())
+            })
+        })
 }
 
 
