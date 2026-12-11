@@ -1,9 +1,34 @@
 {
   "admin": {
     "listen": "unix//run/ostyr-waf/caddy-admin.sock",
-    "@id": "ostyr-2e6991573124f9b30ff1bbfcf902134d",
+    "@id": "ostyr-8fe96ac2dbc6dd1617d31338afc2767c",
     "config": {
       "persist": false
+    }
+  },
+  "logging": {
+    "logs": {
+      "default": {
+        "encoder": {
+          "format": "filter",
+          "wrap": {
+            "format": "json"
+          },
+          "fields": {
+            "request>headers": {
+              "filter": "delete"
+            },
+            "request>uri": {
+              "filter": "regexp",
+              "regexp": "\\?.*",
+              "value": ""
+            },
+            "resp_headers": {
+              "filter": "delete"
+            }
+          }
+        }
+      }
     }
   },
   "apps": {

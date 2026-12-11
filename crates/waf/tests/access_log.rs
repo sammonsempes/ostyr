@@ -8,7 +8,14 @@ use waf::render::{render_text, render_text_capped};
 
 const EXPECTED_LOGGING: &str = r#"{
   "logs": {
-    "default": {"exclude": ["http.log.access.ostyr"]},
+    "default": {
+      "exclude": ["http.log.access.ostyr"],
+      "encoder": {"format": "filter", "wrap": {"format": "json"}, "fields": {
+        "request>headers": {"filter": "delete"},
+        "resp_headers": {"filter": "delete"},
+        "request>uri": {"filter": "regexp", "regexp": "\\?.*", "value": ""}
+      }}
+    },
     "ostyr_access": {
       "writer": {"output": "file", "filename": "/var/log/caddy/access.log", "roll_size_mb": 8, "roll_keep": 1, "roll_keep_days": 1,
                  "roll_gzip": false, "mode": "0640"},
@@ -19,6 +26,19 @@ const EXPECTED_LOGGING: &str = r#"{
       }},
       "level": "INFO",
       "include": ["http.log.access.ostyr"]
+    }
+  }
+}"#;
+
+
+const EXPECTED_LOGGING_OFF: &str = r#"{
+  "logs": {
+    "default": {
+      "encoder": {"format": "filter", "wrap": {"format": "json"}, "fields": {
+        "request>headers": {"filter": "delete"},
+        "resp_headers": {"filter": "delete"},
+        "request>uri": {"filter": "regexp", "regexp": "\\?.*", "value": ""}
+      }}
     }
   }
 }"#;
@@ -141,12 +161,14 @@ fn the_client_address_is_the_tcp_peer_never_a_header() -> Result<(), Box<dyn Err
 
 
 #[test]
-fn absent_or_disabled_renders_no_logging_and_no_server_logs() -> Result<(), Box<dyn Error>> {
+fn absent_or_disabled_renders_only_the_filtered_default_logger_and_no_server_logs() -> Result<(), Box<dyn Error>> {
     let absent = rendered(None)?;
     let disabled = rendered(Some(false))?;
     assert_eq!(absent, disabled);
+    let expected: Value = serde_json::from_str(EXPECTED_LOGGING_OFF)?;
+    assert_eq!(absent.get("logging"), Some(&expected));
     let text = serde_json::to_string(&absent)?;
-    assert!(!text.contains("logging") && !text.contains("default_logger_name") && !text.contains("access.log"));
+    assert!(!text.contains("default_logger_name") && !text.contains("access.log") && !text.contains("ostyr_access"));
     assert!(servers(&absent)?.values().all(|server| server.get("logs").is_none()));
     Ok(())
 }
@@ -168,5 +190,37 @@ fn the_log_block_and_the_server_entries_are_counted_exactly_in_the_byte_budget()
     let short = render_text_capped(&text(Some(true)), &budget(total - 1))?;
     let refusals: Vec<&str> = short.refused.iter().map(|refusal| refusal.reason).collect();
     assert_eq!(refusals, vec![TOO_MANY_BYTES]);
+    Ok(())
+}
+
+
+#[test]
+fn the_default_logger_carries_the_same_field_map_as_the_access_logger() -> Result<(), Box<dyn Error>> {
+    let value = rendered(Some(true))?;
+    let default = value.pointer("/logging/logs/default/encoder").ok_or("no default encoder")?;
+    assert_eq!(Some(default), value.pointer("/logging/logs/ostyr_access/encoder"));
+    assert_eq!(rendered(Some(false))?.pointer("/logging/logs/default/encoder"), Some(default));
+    assert_eq!(rendered(None)?.pointer("/logging/logs/default/encoder"), Some(default));
+    assert_eq!(default.pointer("/fields/request>headers"), Some(&json!({"filter": "delete"})));
+    assert_eq!(default.pointer("/fields/resp_headers"), Some(&json!({"filter": "delete"})));
+    assert_eq!(
+        default.pointer("/fields/request>uri"),
+        Some(&json!({"filter": "regexp", "regexp": "\\?.*", "value": ""}))
+    );
+    assert_eq!(
+        default.pointer("/fields").and_then(Value::as_object).map(serde_json::Map::len),
+        Some(FILTERED_FIELDS)
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_default_logger_block_is_counted_in_the_byte_budget_with_crowdsec_off() -> Result<(), Box<dyn Error>> {
+    let everything = render_text_capped(&text(None), &budget(usize::MAX))?;
+    let total = serde_json::to_vec_pretty(&everything.config)?.len() + 1;
+    assert!(render_text_capped(&text(None), &budget(total))?.refused.is_empty());
+    let short = render_text_capped(&text(None), &budget(total - 1))?;
+    assert_eq!(short.refused.len(), 1);
     Ok(())
 }
