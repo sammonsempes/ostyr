@@ -3,7 +3,7 @@
 use crate::diff::diff;
 use crate::error::SigningError;
 use crate::limits::{KEY_FILE_BUFFER_CAPACITY, KEY_FILE_HEX_LENGTH, KEY_FILE_READ_LIMIT, SBOM_SIGNING_CONTEXT};
-use crate::model::{DocumentMeta, DocumentSignature, Limits, Sbom, SbomDiff, SignedDocument, TrustedKey};
+use crate::model::{DiffReport, DocumentMeta, DocumentSignature, Limits, Sbom, SbomDiff, SideCounts, SignedDocument, TrustedKey};
 use crate::parse::parse_document;
 use crate::types::{SignerFn, TrustedKeys};
 use core_audit::log::check_private;
@@ -130,6 +130,36 @@ pub fn parse_verified(document: &SignedDocument, trusted_keys: &TrustedKeys, now
 }
 
 
+pub fn side_counts(sbom: &Sbom) -> SideCounts {
+    SideCounts {
+        components: sbom.components.len(),
+        skipped: sbom.skipped,
+        bad_purls: sbom.bad_purls,
+        unmapped: sbom.unmapped,
+        extra_purls: sbom.extra_purls,
+    }
+}
+
+
+/// Both documents are verified before anything is compared; the counts say what each parse skipped.
+pub fn diff_signed_counted(
+    old: &SignedDocument,
+    new: &SignedDocument,
+    trusted_keys: &TrustedKeys,
+    now: u64,
+    limits: &Limits,
+) -> Result<DiffReport, SigningError> {
+    let old_sbom = parse_verified(old, trusted_keys, now, limits)?;
+    let new_sbom = parse_verified(new, trusted_keys, now, limits)?;
+    check_version(old.meta.version, new.meta.version)?;
+    Ok(DiffReport {
+        diff: diff(&old_sbom, &new_sbom)?,
+        old: side_counts(&old_sbom),
+        new: side_counts(&new_sbom),
+    })
+}
+
+
 /// Both documents are verified before anything is compared.
 pub fn diff_signed(
     old: &SignedDocument,
@@ -138,10 +168,7 @@ pub fn diff_signed(
     now: u64,
     limits: &Limits,
 ) -> Result<SbomDiff, SigningError> {
-    let old_sbom = parse_verified(old, trusted_keys, now, limits)?;
-    let new_sbom = parse_verified(new, trusted_keys, now, limits)?;
-    check_version(old.meta.version, new.meta.version)?;
-    Ok(diff(&old_sbom, &new_sbom)?)
+    Ok(diff_signed_counted(old, new, trusted_keys, now, limits)?.diff)
 }
 
 

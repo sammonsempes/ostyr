@@ -2,9 +2,9 @@
 
 use crate::error::StoreError;
 use crate::limits::{HTTP_OK_FIRST, HTTP_OK_LAST, MAX_NAME_BYTES, MAX_SIGNATURE_OBJECT_BYTES, STORE_DOCUMENT_SUFFIX, STORE_SIGNATURE_SUFFIX};
-use crate::model::{DocumentMeta, DocumentSignature, HttpRequest, Limits, ObjectKeys, SbomDiff, SignedDocument, Store, StoreMethod};
+use crate::model::{DiffReport, DocumentMeta, DocumentSignature, HttpRequest, Limits, ObjectKeys, SbomDiff, SignedDocument, Store, StoreMethod};
 use crate::settings::ensure;
-use crate::signing::{check_size, check_version, diff_signed, verify_document};
+use crate::signing::{check_size, check_version, diff_signed_counted, verify_document};
 use crate::types::TrustedKeys;
 use core_pg::scope::{tenant_of, TenantScope};
 use data_encoding::HEXLOWER;
@@ -134,6 +134,23 @@ pub fn read_version(
 
 
 /// Both versions are read, verified and parsed before any comparison; the newer one must have the higher version.
+pub fn diff_report(
+    store: &Store,
+    scope: &TenantScope,
+    old: &DocumentMeta,
+    new: &DocumentMeta,
+    trusted_keys: &TrustedKeys,
+    now: u64,
+    limits: &Limits,
+) -> Result<DiffReport, StoreError> {
+    check_version(old.version, new.version)?;
+    let old_document = fetch_signed(store, scope, old, limits)?;
+    let new_document = fetch_signed(store, scope, new, limits)?;
+    Ok(diff_signed_counted(&old_document, &new_document, trusted_keys, now, limits)?)
+}
+
+
+/// The diff alone, without the counts.
 pub fn diff_versions(
     store: &Store,
     scope: &TenantScope,
@@ -143,8 +160,5 @@ pub fn diff_versions(
     now: u64,
     limits: &Limits,
 ) -> Result<SbomDiff, StoreError> {
-    check_version(old.version, new.version)?;
-    let old_document = fetch_signed(store, scope, old, limits)?;
-    let new_document = fetch_signed(store, scope, new, limits)?;
-    Ok(diff_signed(&old_document, &new_document, trusted_keys, now, limits)?)
+    Ok(diff_report(store, scope, old, new, trusted_keys, now, limits)?.diff)
 }
