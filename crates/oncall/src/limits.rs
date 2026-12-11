@@ -49,6 +49,14 @@ pub const MAX_ASSETS: u64 = 256;
 pub const MAX_VALUE_LEN: u64 = 256;
 
 
+/// Longest asset id of a maintenance window, as cmdb's `MAX_ID_BYTES` (not imported, to keep the dependency graph).
+pub const MAX_ASSET_BYTES: u64 = 512;
+
+
+/// Assets shown per window in the maintenance list; the rest is counted in `assets_omitted`.
+pub const MAX_LISTED_ASSETS: usize = 32;
+
+
 pub const MAX_REGEX_LEN: u64 = 256;
 
 

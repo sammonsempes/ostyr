@@ -4,11 +4,12 @@ use crate::limits::{
     MAX_FILE_BYTES, MAX_NAME_LEN, MAX_PATH_LEN, MAX_SILENCE_SECONDS, MAX_SILENCE_START_SECONDS, MAX_SILENCE_TENANTS, MAX_TEXT_LEN, MAX_VALUE_LEN,
     SILENCE_ANCHOR_LABELS, TENANT_WIDE_LABELS,
 };
-use crate::model::{MatchKind, Matcher, Silence, SilenceFile, SilenceIndex, SilenceSnapshot, SilenceStart, TenantSilences};
+use crate::model::{MatchKind, Matcher, ParsedFile, Silence, SilenceFile, SilenceIndex, SilenceSnapshot, SilenceStart, TenantSilences};
 use crate::silence_open::{identity_of_path, open_silence_file};
 use crate::store::valid_text;
 use crate::types::{FileIdentity, NowFn};
 use crate::validate::{check_between, validate_silences};
+use crate::window_file::{count_window_entries, split_windows};
 use chrono::{DateTime, Datelike, Duration, Utc};
 use core_config::error::ConfigError;
 use core_config::parse::{parse_document, read_bytes_capped};
@@ -162,10 +163,15 @@ pub fn position_of_error(error: &ConfigError) -> (u64, u64) {
 }
 
 
-/// The strict reader and a typed parse whose every refusal is fixed text: the category, the line and the column, never document text.
-pub fn parse_strict<Document: DeserializeOwned>(text: &str, label: &str, rules: Rules<'_>) -> Result<Document, ConfigError> {
+/// The strict reader: forbidden bytes, then tags, anchors, aliases, merge keys, escapes and block scalars.
+pub fn strict_scan(text: &str, label: &str, rules: Rules<'_>) -> Result<(), ConfigError> {
     refuse_forbidden_bytes(text, label)?;
-    refuse_features(text, label, rules)?;
+    refuse_features(text, label, rules)
+}
+
+
+/// A typed parse whose every refusal is fixed text: the category, the line and the column, never document text.
+pub fn parse_typed<Document: DeserializeOwned>(text: &str, label: &str) -> Result<Document, ConfigError> {
     parse_document(text, label).map_err(|error| {
         let (line, column) = position_of_error(&error);
         refuse(label, format!("the document is invalid at line {line}, column {column}"))
@@ -173,16 +179,35 @@ pub fn parse_strict<Document: DeserializeOwned>(text: &str, label: &str, rules: 
 }
 
 
-/// The silences of one file: strict reader, typed parse, structural and listed rules.
-pub fn parse_silences(text: &str, label: &str, now: DateTime<Utc>) -> Result<Vec<Silence>, ConfigError> {
-    let parsed: SilenceFile = parse_strict(text, label, SILENCE_RULES)?;
+pub fn parse_strict<Document: DeserializeOwned>(text: &str, label: &str, rules: Rules<'_>) -> Result<Document, ConfigError> {
+    strict_scan(text, label, rules)?;
+    parse_typed(text, label)
+}
+
+
+/// One tenant file: strict reader, the window count pass, typed parse, then the silence rules (whole file) and the window rules (each window alone).
+pub fn parse_file(text: &str, label: &str, now: DateTime<Utc>) -> Result<ParsedFile, ConfigError> {
+    strict_scan(text, label, SILENCE_RULES)?;
+    count_window_entries(text, label)?;
+    let parsed: SilenceFile = parse_typed(text, label)?;
     validate_silences(&parsed).map_err(|error| config_error(label, error))?;
     parsed
         .silences
         .iter()
         .try_for_each(|silence| validate_listed(silence, now))
         .map_err(|error| config_error(label, error))?;
-    Ok(parsed.silences)
+    let (windows, refused_windows) = split_windows(parsed.windows, now);
+    Ok(ParsedFile {
+        silences: parsed.silences,
+        windows,
+        refused_windows,
+    })
+}
+
+
+/// The silences of one file.
+pub fn parse_silences(text: &str, label: &str, now: DateTime<Utc>) -> Result<Vec<Silence>, ConfigError> {
+    parse_file(text, label, now).map(|parsed| parsed.silences)
 }
 
 
@@ -292,8 +317,13 @@ pub fn load_tenant(path: &str, others: &[&str], now: DateTime<Utc>) -> Result<Te
         .then_some(())
         .ok_or_else(|| refuse(SILENCE_SECTION, SHARED_FILE.to_owned()))?;
     let (text, version) = decode(read_handle(&mut handle, SILENCE_SECTION)?, SILENCE_SECTION)?;
-    let silences = parse_silences(&text, SILENCE_SECTION, now)?;
-    Ok(TenantSilences { version, silences })
+    let parsed = parse_file(&text, SILENCE_SECTION, now)?;
+    Ok(TenantSilences {
+        version,
+        silences: parsed.silences,
+        windows: parsed.windows,
+        refused_windows: parsed.refused_windows,
+    })
 }
 
 
@@ -322,13 +352,35 @@ pub fn load_snapshot(index_path: &Path, tenant: &str, start_path: Option<&String
 }
 
 
-/// The audit state of the reload: the count and the version of this tenant's file only.
+/// The audit state of the reload: the counts and the version of this tenant's file only, and the index and fixed reason of each window skipped.
 pub fn silence_state(snapshot: &SilenceSnapshot) -> ConfigState {
     let text = snapshot.silences.as_ref().map_or_else(
         || "no silence file".to_owned(),
-        |loaded| format!("{} silences, version {}", loaded.silences.len(), loaded.version),
+        |loaded| {
+            format!(
+                "{} silences, {} windows, {} windows refused, version {}",
+                loaded.silences.len(),
+                loaded.windows.len(),
+                loaded.refused_windows.len(),
+                loaded.version
+            )
+        },
     );
-    ConfigState::from([("silences".to_owned(), text)])
+    let refused: Vec<String> = snapshot
+        .silences
+        .iter()
+        .flat_map(|loaded| loaded.refused_windows.iter())
+        .map(|window| format!("{}: {}", window.index, window.reason))
+        .collect();
+    let state = ConfigState::from([("silences".to_owned(), text)]);
+    if refused.is_empty() {
+        state
+    } else {
+        state
+            .into_iter()
+            .chain([("windows refused".to_owned(), format!("[{}]", refused.join(", ")))])
+            .collect()
+    }
 }
 
 

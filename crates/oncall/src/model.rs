@@ -121,6 +121,8 @@ pub struct Silence {
 #[serde(deny_unknown_fields)]
 pub struct SilenceFile {
     pub silences: Vec<Silence>,
+    #[serde(default)]
+    pub windows: Vec<Window>,
 }
 
 
@@ -137,6 +139,25 @@ pub struct SilenceIndex {
 pub struct TenantSilences {
     pub version: String,
     pub silences: Vec<Silence>,
+    pub windows: Vec<Window>,
+    pub refused_windows: Vec<RefusedWindow>,
+}
+
+
+/// A window of the file that failed a semantic rule and was skipped alone: its index and the fixed reason, never its text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedWindow {
+    pub index: usize,
+    pub reason: String,
+}
+
+
+/// The content of one tenant file: the silences, the windows that passed and those skipped alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedFile {
+    pub silences: Vec<Silence>,
+    pub windows: Vec<Window>,
+    pub refused_windows: Vec<RefusedWindow>,
 }
 
 
@@ -165,13 +186,6 @@ pub struct Window {
     pub reason: String,
     pub starts_at: DateTime<Utc>,
     pub ends_at: DateTime<Utc>,
-}
-
-
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WindowFile {
-    pub windows: Vec<Window>,
 }
 
 

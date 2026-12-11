@@ -31,4 +31,5 @@ pub mod store;
 pub mod transport;
 pub mod types;
 pub mod validate;
+pub mod window_file;
 pub mod wire;

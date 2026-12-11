@@ -3,10 +3,10 @@ use chrono::{DateTime, Duration, Utc};
 use core_config::parse::parse_document;
 use oncall::error::OncallError;
 use oncall::grouping::group_alerts;
-use oncall::limits::{MAX_ALERTS, MAX_ASSETS, MAX_GROUP_LABELS, MAX_MATCHERS, MAX_REGEX_LEN, MAX_SILENCES, MAX_TEXT_LEN, MAX_VALUE_LEN, MAX_WINDOWS};
-use oncall::load::{load_windows, parse_windows};
+use oncall::limits::{MAX_ALERTS, MAX_GROUP_LABELS, MAX_MATCHERS, MAX_REGEX_LEN, MAX_SILENCES, MAX_TEXT_LEN, MAX_VALUE_LEN};
 use oncall::model::{Alert, MatchKind, Matcher, Silence, SilenceFile, Window};
 use oncall::silence::{in_maintenance, is_silenced};
+use oncall::silence_file::parse_file;
 use oncall::validate::validate_silences;
 use std::collections::BTreeMap;
 
@@ -46,7 +46,8 @@ fn silences() -> Result<Vec<Silence>, Box<dyn std::error::Error>> {
 
 
 fn windows() -> Result<Vec<Window>, Box<dyn std::error::Error>> {
-    Ok(parse_windows(WINDOWS_YAML, "windows.yaml")?)
+    let text = format!("silences: []\n{WINDOWS_YAML}");
+    Ok(parse_file(&text, "windows.yaml", instant("2026-01-01T00:00:00Z")?)?.windows)
 }
 
 
@@ -72,11 +73,6 @@ fn regex_line(pattern: &str) -> String {
 
 fn silence_error(text: &str) -> Result<OncallError, Box<dyn std::error::Error>> {
     parse_silences(text, "edited.yaml").err().ok_or_else(|| "expected an error".into())
-}
-
-
-fn window_error(text: &str) -> Result<OncallError, Box<dyn std::error::Error>> {
-    parse_windows(text, "edited.yaml").err().ok_or_else(|| "expected an error".into())
 }
 
 
@@ -154,8 +150,6 @@ fn a_silence_without_expiry_is_refused() -> TestResult {
 fn a_reversed_range_is_refused() -> TestResult {
     let silence = SILENCES_YAML.replace("2026-01-01T12:00:00Z", "2026-01-01T10:00:00Z");
     assert!(matches!(silence_error(&silence)?, OncallError::ExpiryRange { .. }));
-    let window = WINDOWS_YAML.replace("2026-01-02T02:00:00Z", "2026-01-01T22:00:00Z");
-    assert!(matches!(window_error(&window)?, OncallError::ExpiryRange { .. }));
     Ok(())
 }
 
@@ -224,32 +218,6 @@ fn file_and_window_bounds_are_enforced() -> TestResult {
     let silence_item = silence_yaml(MATCHER_LINE, "r").replace("silences:\n", "");
     let many = format!("silences:\n{}", silence_item.repeat(MAX_SILENCES as usize + 1));
     assert!(is_out_of_bounds(&silence_error(&many)?, "silences"));
-    let window_item = WINDOWS_YAML.replace("windows:\n", "");
-    let many_windows = format!("windows:\n{}", window_item.repeat(MAX_WINDOWS as usize + 1));
-    assert!(is_out_of_bounds(&window_error(&many_windows)?, "windows"));
-    let assets = (0..=MAX_ASSETS).map(|i| format!("a{i}")).collect::<Vec<_>>().join(", ");
-    let text = WINDOWS_YAML.replace("srv-1, srv-2", &assets);
-    assert!(is_out_of_bounds(&window_error(&text)?, "assets"));
-    let blank = WINDOWS_YAML.replace("[srv-1, srv-2]", "[\"\"]");
-    assert!(is_out_of_bounds(&window_error(&blank)?, "asset"));
-    let cases = [
-        ("name: patch-night", "name: \"\"", "window name"),
-        ("author: bob", "author: \"\"", "window author"),
-        ("reason: monthly patching", "reason: \"\"", "window reason"),
-    ];
-    cases.iter().try_for_each(|(from, to, what)| -> TestResult {
-        assert!(is_out_of_bounds(&window_error(&WINDOWS_YAML.replace(from, to))?, what));
-        Ok(())
-    })
-}
-
-
-#[test]
-fn files_are_loaded_from_disk() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let window_path = directory.path().join("windows.yaml");
-    std::fs::write(&window_path, WINDOWS_YAML)?;
-    assert_eq!(load_windows(&window_path)?.len(), 1);
     Ok(())
 }
 

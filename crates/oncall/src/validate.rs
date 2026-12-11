@@ -1,11 +1,9 @@
 use crate::error::OncallError;
 use crate::limits::{
-    MAX_ASSETS, MAX_DELAY_SECONDS, MAX_HOLIDAYS, MAX_LAYERS, MAX_LEVELS, MAX_MATCHERS, MAX_NAME_LEN, MAX_OVERRIDES, MAX_PARTICIPANTS,
-    MAX_PERIOD_DAYS, MAX_REGEX_LEN, MAX_SILENCES, MAX_TARGETS, MAX_TEXT_LEN, MAX_VALUE_LEN, MAX_WINDOWS,
+    MAX_DELAY_SECONDS, MAX_HOLIDAYS, MAX_LAYERS, MAX_LEVELS, MAX_MATCHERS, MAX_NAME_LEN, MAX_OVERRIDES, MAX_PARTICIPANTS, MAX_PERIOD_DAYS,
+    MAX_REGEX_LEN, MAX_SILENCES, MAX_TARGETS, MAX_TEXT_LEN, MAX_VALUE_LEN,
 };
-use crate::model::{
-    Holiday, HolidayRule, Layer, Level, MatchKind, Matcher, Override, Policy, Schedule, Silence, SilenceFile, Target, Window, WindowFile,
-};
+use crate::model::{Holiday, HolidayRule, Layer, Level, MatchKind, Matcher, Override, Policy, Schedule, Silence, SilenceFile, Target};
 use crate::silence::compile_regex;
 use chrono::{DateTime, Utc};
 
@@ -131,20 +129,4 @@ pub fn validate_silence(silence: &Silence) -> Result<(), OncallError> {
 pub fn validate_silences(file: &SilenceFile) -> Result<(), OncallError> {
     check_between("silences", file.silences.len() as u64, 0, MAX_SILENCES)?;
     file.silences.iter().try_for_each(validate_silence)
-}
-
-
-pub fn validate_window(window: &Window) -> Result<(), OncallError> {
-    check_name("window name", &window.name)?;
-    check_name("window author", &window.author)?;
-    check_text("window reason", &window.reason)?;
-    check_between("assets", window.assets.len() as u64, 1, MAX_ASSETS)?;
-    window.assets.iter().try_for_each(|asset| check_name("asset", asset))?;
-    check_range(&window.name, window.starts_at, window.ends_at)
-}
-
-
-pub fn validate_windows(file: &WindowFile) -> Result<(), OncallError> {
-    check_between("windows", file.windows.len() as u64, 0, MAX_WINDOWS)?;
-    file.windows.iter().try_for_each(validate_window)
 }

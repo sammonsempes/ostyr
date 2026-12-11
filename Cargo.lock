@@ -4796,6 +4796,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "serde",
+ "serde-untagged",
  "serde_json",
  "sha2 0.10.9",
  "signal-hook",

@@ -3,6 +3,7 @@ mod capture;
 mod fixture;
 #[path = "../../../alerts/tests/api/http.rs"]
 mod http;
+mod maintenance;
 mod silences;
 mod types;
 
@@ -376,8 +377,8 @@ fn an_identity_with_an_invalid_tenant_has_no_scope() -> TestResult {
 #[test]
 fn the_access_table_requires_the_permission_on_both_routes() -> TestResult {
     let table = oncall_access();
-    assert_eq!(table.len(), COUNT_FIVE);
-    for path in [LIST_PATH, GET_PATH, oncall::api::SILENCES_PATH] {
+    assert_eq!(table.len(), COUNT_FIVE + 1);
+    for path in [LIST_PATH, GET_PATH, oncall::api::SILENCES_PATH, oncall::api::MAINTENANCE_PATH] {
         let rule = table.get(&route_key("GET", path)).ok_or("missing")?;
         assert_eq!(rule.requirement, Requirement::Permission(PERMISSION_ONCALL_READ.to_owned()));
     }

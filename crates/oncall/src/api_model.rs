@@ -77,3 +77,25 @@ pub struct SilenceListView {
     pub skipped: usize,
     pub version: Option<String>,
 }
+
+
+/// A maintenance window as the list shows it: at most `MAX_LISTED_ASSETS` assets in file order, the rest counted in `assets_omitted`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct MaintenanceView {
+    pub name: String,
+    pub assets: Vec<String>,
+    pub assets_omitted: usize,
+    pub author: String,
+    pub reason: String,
+    pub starts_at: String,
+    pub ends_at: String,
+}
+
+
+/// `version` is the digest of the tenant's file in force; `skipped` counts the unshowable live windows among the rows examined before the limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct MaintenanceListView {
+    pub items: Vec<MaintenanceView>,
+    pub skipped: usize,
+    pub version: Option<String>,
+}

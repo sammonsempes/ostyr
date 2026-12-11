@@ -127,6 +127,79 @@ async fn the_merged_route_serves_the_live_reloaded_silences_of_the_caller_tenant
 }
 
 
+const LIVE_WINDOW_TEXT: &str = "silences: []\nwindows:\n  - name: patch\n    assets: [srv-1, srv-2]\n    author: bob\n    reason: monthly\n    \
+     starts_at: 1969-12-31T23:00:00Z\n    ends_at: 1970-01-01T01:00:00Z\n";
+
+
+#[tokio::test]
+async fn the_merged_route_serves_the_live_reloaded_windows_of_the_caller_tenant_only() -> TestResult {
+    let dir = tempdir()?;
+    let config = config_in(&dir)?;
+    seed_accounts(&config)?;
+    let pg_file = dir.path().join("pg.yaml");
+    fs::write(&pg_file, PG_TEXT)?;
+    let module_file = dir.path().join("platform.yaml");
+    fs::write(&module_file, module_text("oncall", &pg_file))?;
+    let acme = dir.path().join("acme-windows.yaml");
+    fs::write(&acme, LIVE_WINDOW_TEXT)?;
+    let index = dir.path().join("silences.yaml");
+    fs::write(&index, format!("tenants:\n  acme: {}\n", acme.display()))?;
+    let context = ReloadContext {
+        actor_id: ACTOR.to_owned(),
+        tenant: "acme".to_owned(),
+        module: "platform".to_owned(),
+        target: index.display().to_string(),
+        origin: "test".to_owned(),
+    };
+    let listener = new_listener();
+    let live = Arc::new(open_silence_engine(&index, "acme", fixed_clock, alerts::settings::module_audit(listener.clone()), context)?.0);
+    let (opened, _pg) = alerts::settings::open_pg_engine_as(&module_file, new_listener(), ACTOR)?;
+    let (router, access, documents) = module_parts(
+        &[Module::Oncall],
+        &Arc::new(opened),
+        &semaphores_of("oncall")?,
+        Runtimes {
+            silences: Some(&live),
+            clock: Some(fixed_clock),
+            ..Runtimes::default()
+        },
+    )?;
+    let state: SharedState = Arc::new(build_state_from_files(&config, access, documents)?);
+    listener.state.get_or_init(|| state.clone());
+    let app = build_router(state, router);
+    let token = login(&app, ANALYST).await?;
+    let first = body_json(call(&app, "GET", "/oncall/maintenance", Some(&token), Body::empty()).await?).await?;
+    assert_eq!(first.pointer("/items/0/name"), Some(&json!("patch")));
+    assert_eq!(first.pointer("/items/0/assets"), Some(&json!(["srv-1", "srv-2"])));
+    assert_eq!(first.get("skipped"), Some(&json!(0)));
+    fs::write(&acme, LIVE_WINDOW_TEXT.replace("[srv-1, srv-2]", "!!seq [srv-1]"))?;
+    assert!(matches!(reload(&live), ReloadOutcome::Refused { .. }));
+    let kept = body_json(call(&app, "GET", "/oncall/maintenance", Some(&token), Body::empty()).await?).await?;
+    assert_eq!(kept, first);
+    fs::write(&acme, LIVE_WINDOW_TEXT.replace("name: patch", "name: renamed"))?;
+    assert!(matches!(reload(&live), ReloadOutcome::Applied { .. }));
+    let second = body_json(call(&app, "GET", "/oncall/maintenance", Some(&token), Body::empty()).await?).await?;
+    assert_eq!(second.pointer("/items/0/name"), Some(&json!("renamed")));
+    assert_ne!(second.get("version"), first.get("version"));
+    let reader = login(&app, READER).await?;
+    assert_eq!(
+        call(&app, "GET", "/oncall/maintenance", Some(&reader), Body::empty()).await?.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&app, "GET", "/oncall/maintenance", None, Body::empty()).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(&app, "GET", "/oncall/maintenance?tenant=globex", Some(&token), Body::empty())
+            .await?
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    Ok(())
+}
+
+
 #[test]
 fn the_tenant_is_start_only_while_the_silence_files_are_served() -> TestResult {
     assert!(start_only_keys(Selected {
