@@ -1,10 +1,13 @@
 use crate::error::ChannelError;
-use crate::model::{ChannelSettings, ExecuteRefusal, Identity, PendingHandshake, Revocations, ServerState, ShellInput, ShellSinkEvent, ShellState};
+use crate::model::{
+    ChannelSettings, DesktopIssueError, DesktopSecrets, DesktopState, ExecuteRefusal, Identity, PendingDesktop, PendingHandshake, Revocations,
+    ServerState, ShellInput, ShellSinkEvent, ShellState,
+};
 use crate::proto::{CommandEnvelope, EventAck, EventBatch, ShellFrame};
 use agent_command::model::Command;
 use arc_swap::ArcSwap;
 use core_config::types::SharedAuditFn;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::fs::File;
 use std::future::Future;
@@ -116,6 +119,16 @@ pub type ShellStream = Pin<Box<dyn Stream<Item = Result<ShellFrame, Status>> + S
 
 
 pub type SharedShell = Arc<ShellState>;
+
+
+pub type DesktopTable = HashMap<(Identity, String), PendingDesktop>;
+
+
+/// Issues the device token and the password of one session of one identity; called only for an entry the gate released.
+pub type DesktopIssuer = Box<dyn Fn(&Identity, &str) -> Result<DesktopSecrets, DesktopIssueError> + Send + Sync>;
+
+
+pub type SharedDesktop = Arc<DesktopState>;
 
 
 pub type SharedState = Arc<ServerState>;
