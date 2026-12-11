@@ -1,9 +1,10 @@
-use crate::types::Nonce;
+use crate::types::{Nonce, SessionId};
 use core_config::reload::ReloadEngine;
 use ed25519_dalek::VerifyingKey;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use zeroize::Zeroizing;
 
 
 pub const CLOCK_SKEW_SECONDS: u64 = 5;
@@ -274,6 +275,23 @@ pub struct IssuedPair {
     pub session_id: [u8; SESSION_ID_LENGTH],
     pub viewer_token: String,
     pub device_token: String,
+    pub expires_at: u64,
+}
+
+
+/// The tenant, the already signed session and the device peer a device token is issued for.
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceTarget<'a> {
+    pub scope: &'a str,
+    pub session_id: SessionId,
+    pub peer: &'a str,
+}
+
+
+#[doc = "A device token and its session password; no `Debug`, `Display` or `Clone`.\n\n```compile_fail\nfn show(issued: &remote_desktop::model::IssuedDevice) -> String {\n    format!(\"{issued:?}\")\n}\n```\n\n```compile_fail\nfn show(issued: &remote_desktop::model::IssuedDevice) -> String {\n    issued.to_string()\n}\n```\n\n```compile_fail\nfn copy(issued: &remote_desktop::model::IssuedDevice) -> remote_desktop::model::IssuedDevice {\n    issued.clone()\n}\n```\n"]
+pub struct IssuedDevice {
+    pub device_token: String,
+    pub password: Zeroizing<Vec<u8>>,
     pub expires_at: u64,
 }
 
