@@ -1,8 +1,8 @@
 use crate::error::ChannelError;
 use crate::proto::{EventBatch, ShellCloseReason, ShellFrame};
 use crate::types::{
-    AgentOnlyVerifier, AuditSink, ClockFn, CommandSource, EventSink, ExecuteFn, IncomingConnections, NowFn, PendingRegistry, RevocationWatch,
-    SharedServerConfig, SharedSettings, SharedState, ShellSink, ShellSource,
+    AgentOnlyVerifier, AuditSink, ClockFn, CommandSource, DesktopIssuer, DesktopTable, EventSink, ExecuteFn, IncomingConnections, NowFn,
+    PendingRegistry, RevocationWatch, SharedServerConfig, SharedSettings, SharedState, ShellSink, ShellSource,
 };
 use agent_command::model::Command;
 use axum::Router;
@@ -597,6 +597,13 @@ pub struct Counters {
     pub shell_sink_failed: AtomicU64,
     pub shell_send_timeouts: AtomicU64,
     pub shell_lifetime: AtomicU64,
+    pub desktop_unexpected: AtomicU64,
+    pub desktop_malformed: AtomicU64,
+    pub desktop_gate_refused: AtomicU64,
+    pub desktop_consent_refused: AtomicU64,
+    pub desktop_issue_failed: AtomicU64,
+    pub desktop_audit_failed: AtomicU64,
+    pub desktop_issued: AtomicU64,
 }
 
 
@@ -989,4 +996,146 @@ pub enum ServerFrame {
     Data(Vec<u8>),
     Resize { cols: u32, rows: u32 },
     Close,
+}
+
+
+pub const DESKTOP_PATH: &str = "/ostyr.agent.v1.Desktop/Claim";
+
+
+/// Decoding bound of the claim route: the encoded size of the largest valid claim, 32 hex characters plus a consent (pinned by a test).
+pub const MAX_DESKTOP_CLAIM_BYTES: usize = 36;
+
+
+/// Encoded size of the largest valid grant, a 512 byte token and a 32 character password; the client side reads under it (pinned by a test).
+pub const MAX_DESKTOP_GRANT_BYTES: usize = 549;
+
+
+/// Seconds the agent waits for the whole claim call (ready plus reply) before it fails.
+pub const DESKTOP_REPLY_SECONDS: u64 = 10;
+
+
+/// Longest device token the client accepts, equal to remote-desktop `MAX_TOKEN_BYTES` (pinned by a test).
+pub const MAX_DESKTOP_TOKEN_BYTES: usize = 512;
+
+
+/// Length of the per-session password: 32 lowercase hexadecimal characters.
+pub const DESKTOP_PASSWORD_LENGTH: usize = 32;
+
+
+/// The only text a refused claim carries on the agent side: the server's message never reaches an error.
+pub const DESKTOP_CLIENT_REFUSED_TEXT: &str = "desktop claim refused";
+
+
+/// The credentials of one claimed session; `Debug` is redacted by `SecretString`.
+#[derive(Debug)]
+pub struct DesktopGranted {
+    pub device_token: SecretString,
+    pub password: SecretString,
+}
+
+
+/// Pending desktop sessions of the whole server.
+pub const MAX_DESKTOP_SESSIONS: usize = 64;
+
+
+/// Pending desktop sessions of one tenant.
+pub const MAX_DESKTOP_SESSIONS_PER_TENANT: usize = 16;
+
+
+/// Time the user has to consent after the envelope expired.
+pub const DESKTOP_CONSENT_SECONDS: u64 = 120;
+
+
+pub const DESKTOP_CLAIM_ACTION: &str = "remote_desktop.claim";
+
+
+pub const DESKTOP_DECLARED_KEYS: [&str; 4] = ["session_id", "consent", "result", "expires_at"];
+
+
+/// Whether the user must consent before the agent may claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsentRule {
+    Required,
+    NotRequired,
+}
+
+
+/// An approved desktop session waiting for its claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PendingDesktop {
+    pub claim_deadline: u64,
+    pub consent_rule: ConsentRule,
+}
+
+
+/// The sessions the platform ordered; entries are added before the envelope is offered and taken once by the agent.
+pub struct DesktopGate {
+    pub table: Mutex<DesktopTable>,
+    pub clock: Box<ClockFn>,
+}
+
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum DesktopError {
+    #[error("desktop gate is full")]
+    Full,
+    #[error("desktop session id is not valid")]
+    InvalidSessionId,
+    #[error("desktop session is already pending")]
+    Duplicate,
+    #[error("the tenant holds too many desktop sessions")]
+    TenantFull,
+}
+
+
+/// The injected issuer failed; no cause is kept.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("desktop credentials could not be issued")]
+pub struct DesktopIssueError;
+
+
+/// A device token and its password, redacted in `Debug`.
+#[derive(Debug)]
+pub struct DesktopSecrets {
+    pub device_token: SecretString,
+    pub password: SecretString,
+    pub expires_at: u64,
+}
+
+
+/// The gate and the injected issuer of the claim route.
+pub struct DesktopState {
+    pub gate: DesktopGate,
+    pub issuer: DesktopIssuer,
+}
+
+
+/// What the consent of a claim decided against the rule of its entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsentVerdict {
+    Accepted,
+    Refused,
+    Missing,
+}
+
+
+/// The result word of the claim audit record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaimResult {
+    Issued,
+    ConsentRefused,
+    ConsentMissing,
+    IssueFailed,
+    AuditFailed,
+}
+
+
+/// What the claim audit record holds; never a secret.
+#[derive(Clone, Copy, Debug)]
+pub struct ClaimRecord<'a> {
+    pub identity: &'a Identity,
+    pub session_id: &'a str,
+    pub consent: i32,
+    pub result: ClaimResult,
+    pub expires_at: Option<u64>,
 }

@@ -7,6 +7,7 @@ pub mod claims;
 pub mod cli;
 pub mod codec;
 pub mod copy;
+pub mod device;
 pub mod error;
 pub mod frame;
 pub mod gate;
