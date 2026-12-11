@@ -1,3 +1,4 @@
+use crate::model::DESKTOP_DECLARED_KEYS;
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, AuditLog};
 use core_audit::model::{NewEntry, Record};
@@ -47,6 +48,7 @@ pub static AGENT_CHANNEL_DECLARED_KEYS: LazyLock<Vec<&'static str>> = LazyLock::
         .chain(KILL_DECLARED_KEYS)
         .chain(QUARANTINE_DECLARED_KEYS)
         .chain([FS_MAGIC_DECLARED_KEY])
+        .chain(DESKTOP_DECLARED_KEYS)
         .collect()
 });
 

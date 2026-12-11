@@ -96,3 +96,25 @@ message ShellFrame {
     ShellClose close = 5;
   }
 }
+
+enum DesktopConsent {
+  DESKTOP_CONSENT_UNSPECIFIED = 0;
+  DESKTOP_CONSENT_GRANTED = 1;
+  DESKTOP_CONSENT_REFUSED = 2;
+  DESKTOP_CONSENT_TIMED_OUT = 3;
+  DESKTOP_CONSENT_NOT_REQUIRED = 4;
+}
+
+message DesktopClaim {
+  string session_id = 1;
+  DesktopConsent consent = 2;
+}
+
+message DesktopGrant {
+  string device_token = 1;
+  string password = 2;
+}
+
+service Desktop {
+  rpc Claim(DesktopClaim) returns (DesktopGrant);
+}
