@@ -18,6 +18,16 @@ use crate::metrics::{metrics_access, metrics_document, metrics_mounted, MetricsR
 use crate::metrics_otlp::{metrics_otlp_access, metrics_otlp_document, metrics_otlp_router, MetricsOtlpRuntime, SETTING_METRICS_OTLP_SETTINGS};
 use crate::model::Module;
 use crate::permits::{counted, permits_of};
+#[cfg(unix)]
+use crate::phishing::{
+    phishing_access, phishing_document, phishing_mounted, PhishingRuntime, MIGRATIONS as PHISHING_MIGRATIONS,
+    MIGRATION_NAMESPACE as PHISHING_NAMESPACE, SETTING_PHISHING_SETTINGS,
+};
+#[cfg(windows)]
+use crate::phishing_unsupported::{
+    phishing_access, phishing_document, phishing_mounted, PhishingRuntime, MIGRATIONS as PHISHING_MIGRATIONS,
+    MIGRATION_NAMESPACE as PHISHING_NAMESPACE, SETTING_PHISHING_SETTINGS,
+};
 use crate::sla::sla_mounted;
 use crate::software::{read_default, software_mounted, SoftwareRuntime, SETTING_ASSIGNMENT_FILE, SETTING_CATALOGUE_FILE, SETTING_INVENTORY_DIR};
 use crate::traces::{
@@ -83,7 +93,7 @@ pub const SETTING_PAGE_FILE: &str = "status.page_file";
 pub const SETTING_SILENCES_FILE: &str = "oncall.silences_file";
 
 
-pub const BASE_START_ONLY: [&str; 20] = [
+pub const BASE_START_ONLY: [&str; 21] = [
     SETTING_PG,
     SETTING_MODULES,
     SETTING_WEIGHTS_FILE,
@@ -104,6 +114,7 @@ pub const BASE_START_ONLY: [&str; 20] = [
     SETTING_INTEL_LOADER_FEEDS_FILE,
     SETTING_COST_READER_FILE,
     SETTING_COST_LOADER_FILE,
+    SETTING_PHISHING_SETTINGS,
 ];
 
 
@@ -205,6 +216,9 @@ const BACKUP_PLAN: &[Migration] = &BACKUP_MIGRATIONS;
 const COMMANDS_PLAN: &[Migration] = &COMMANDS_MIGRATIONS;
 
 
+const PHISHING_PLAN: &[Migration] = &PHISHING_MIGRATIONS;
+
+
 pub fn module_of(name: &str) -> Option<Module> {
     match name {
         "alerts" => Some(Module::Alerts),
@@ -233,6 +247,7 @@ pub fn module_of(name: &str) -> Option<Module> {
         "sla" => Some(Module::Sla),
         "intel" => Some(Module::Intel),
         "cost" => Some(Module::Cost),
+        "phishing" => Some(Module::Phishing),
         _ => None,
     }
 }
@@ -364,6 +379,7 @@ pub struct Runtimes<'a> {
     pub software: Option<&'a SoftwareRuntime>,
     pub intel: Option<&'a IntelRuntime>,
     pub cost: Option<&'a CostRuntime>,
+    pub phishing: Option<&'a PhishingRuntime>,
     pub clock: Option<NowFn>,
 }
 
@@ -386,6 +402,7 @@ pub fn module_router(
         software,
         intel,
         cost,
+        phishing,
         clock,
     } = runtimes;
     match module {
@@ -463,6 +480,9 @@ pub fn module_router(
         Module::Sla => Ok(sla_mounted(engine, permits)),
         Module::Intel => intel.ok_or(PlatformError::MissingIntelRuntime).map(|held| intel_mounted(held, permits)),
         Module::Cost => cost.ok_or(PlatformError::MissingCostRuntime).map(|held| cost_mounted(held, permits)),
+        Module::Phishing => phishing
+            .ok_or(PlatformError::MissingPhishingRuntime)
+            .map(|held| phishing_mounted(held, engine, permits)),
         Module::Events => events
             .ok_or(PlatformError::MissingEventsRuntime)
             .map(|held| events_mounted(held, permits).merge(command_outcomes_mounted(held, permits))),
@@ -521,6 +541,7 @@ pub fn module_access(module: Module) -> AccessTable {
         Module::Sla => sla_report::api::sla_access(),
         Module::Intel => intel_feeds::api::intel_access(),
         Module::Cost => cloud_cost::api::cost_access(),
+        Module::Phishing => phishing_access(),
     }
 }
 
@@ -561,6 +582,7 @@ pub fn module_document(module: Module) -> OpenApiDocument {
         Module::Sla => sla_report::api::sla_document(),
         Module::Intel => intel_feeds::api::intel_document(),
         Module::Cost => cloud_cost::api::cost_document(),
+        Module::Phishing => phishing_document(),
     }
 }
 
@@ -602,6 +624,7 @@ pub fn migration_plan(modules: &[Module]) -> MigrationPlan {
         (wants(&[Module::Playbooks]), PLAYBOOK_NAMESPACE, PLAYBOOK_PLAN),
         (wants(&[Module::Backups]), BACKUP_NAMESPACE, BACKUP_PLAN),
         (wants(&[Module::Commands]), COMMANDS_NAMESPACE, COMMANDS_PLAN),
+        (wants(&[Module::Phishing]), PHISHING_NAMESPACE, PHISHING_PLAN),
     ]
     .into_iter()
     .filter(|(selected, _namespace, _migrations)| *selected)

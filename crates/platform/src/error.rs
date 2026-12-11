@@ -85,6 +85,14 @@ pub enum PlatformError {
     CostReaderTenantMismatch,
     #[error("the cost module has no runtime")]
     MissingCostRuntime,
+    #[error("settings.phishing.settings_file is required by the phishing module")]
+    MissingPhishingSettings,
+    #[error("the phishing module has no runtime")]
+    MissingPhishingRuntime,
+    #[error("the phishing module is not available on this platform")]
+    PhishingUnsupported,
+    #[error("the phishing module cannot name its isolation program: {0}")]
+    PhishingIsolation(#[source] phishing_report::error::TriageError),
     #[error("a selected module has no connection semaphore")]
     MissingPermits,
 }

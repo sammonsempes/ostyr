@@ -26,7 +26,7 @@ use std::time::Duration;
 use tempfile::tempdir;
 
 
-const PROGRAM: &str = env!("CARGO_BIN_EXE_ostyr-platform");
+pub const PROGRAM: &str = env!("CARGO_BIN_EXE_ostyr-platform");
 
 
 const OWNER_ONLY: u32 = 0o600;
@@ -38,7 +38,7 @@ const KEY_BYTES: usize = 32;
 const KEY_FILL: u8 = 5;
 
 
-const CLOSED_PORT: u16 = 1;
+pub const CLOSED_PORT: u16 = 1;
 
 
 const PG_PASSWORD: &str = "p";
@@ -63,7 +63,7 @@ fn private_file(path: &Path, bytes: &[u8]) -> Result<(), TestError> {
 }
 
 
-fn write_site(dir: &Path, port: u16, ca_pem: &str, modules: &str, extra: &str) -> Result<PathBuf, TestError> {
+pub fn write_site(dir: &Path, port: u16, ca_pem: &str, modules: &str, extra: &str) -> Result<PathBuf, TestError> {
     private_file(&dir.join("store.key"), &[KEY_FILL; KEY_BYTES])?;
     private_file(&dir.join("pg.pass"), PG_PASSWORD.as_bytes())?;
     fs::write(dir.join("compromised.txt"), "passwordpassword\n")?;
@@ -171,7 +171,7 @@ fn handshake(address: SocketAddr, certificate: &Path) -> Result<String, TestErro
 }
 
 
-fn serve_tls_then_interrupt(module_file: &Path) -> TestResult {
+pub fn serve_tls_then_interrupt(module_file: &Path) -> TestResult {
     let mut child = Command::new(PROGRAM)
         .arg(module_file)
         .stdin(Stdio::null())
@@ -192,12 +192,12 @@ fn serve_tls_then_interrupt(module_file: &Path) -> TestResult {
 }
 
 
-fn run_to_end(arguments: &[&Path]) -> Result<Output, TestError> {
+pub fn run_to_end(arguments: &[&Path]) -> Result<Output, TestError> {
     Ok(Command::new(PROGRAM).args(arguments).stdin(Stdio::null()).output()?)
 }
 
 
-fn refused_with(output: &Output, marker: &str) -> Result<(), TestError> {
+pub fn refused_with(output: &Output, marker: &str) -> Result<(), TestError> {
     let text = String::from_utf8(output.stderr.clone())?;
     assert!(!output.status.success(), "{text}");
     assert!(text.contains(marker), "{text}");
@@ -261,14 +261,14 @@ fn serve_then_interrupt(module_file: &Path) -> TestResult {
 }
 
 
-async fn fake_with(handler: Handler) -> Result<(Fake, String), TestError> {
+pub async fn fake_with(handler: Handler) -> Result<(Fake, String), TestError> {
     let pki = make_pki(SanType::IpAddress(loopback()))?;
     let fake = fake::start(Mode::Tls(pki.server), PG_PASSWORD, handler).await?;
     Ok((fake, pki.ca_pem))
 }
 
 
-fn accepting() -> Handler {
+pub fn accepting() -> Handler {
     Arc::new(|_| Reply::Done)
 }
 
@@ -499,7 +499,7 @@ async fn the_binary_serves_traces_over_tls_and_exits_cleanly_on_the_interrupt() 
 }
 
 
-fn metrics_otlp_lines(dir: &Path, with_tls: bool, with_settings: bool) -> Result<String, TestError> {
+pub fn metrics_otlp_lines(dir: &Path, with_tls: bool, with_settings: bool) -> Result<String, TestError> {
     fs::write(
         dir.join("metrics.yaml"),
         format!(
