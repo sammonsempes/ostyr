@@ -2,6 +2,7 @@
 
 pub mod buffer;
 pub mod cli;
+pub mod collector_line;
 pub mod config;
 pub mod ecs;
 pub mod error;

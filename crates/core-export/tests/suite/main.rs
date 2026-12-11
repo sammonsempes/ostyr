@@ -1,6 +1,7 @@
 mod audit_declared;
 mod buffer;
 mod cli;
+mod collector_line;
 mod config;
 mod ecs;
 #[path = "../common/http_sink.rs"]

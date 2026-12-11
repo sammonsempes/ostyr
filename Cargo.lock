@@ -239,6 +239,7 @@ dependencies = [
  "futures-util",
  "libc",
  "linux-fim",
+ "ndr",
  "parking_lot",
  "patch-inventory",
  "patch-rollout",

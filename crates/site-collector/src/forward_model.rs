@@ -34,10 +34,7 @@ pub const UNKNOWN_FACILITY: &str = "unknown";
 pub const MODULE: &str = "syslog";
 
 
-pub const FACILITY_NAMES: &[&str] = &[
-    "kern", "user", "mail", "daemon", "auth", "syslog", "lpr", "news", "uucp", "cron", "authpriv", "ftp", "ntp", "audit", "alert", "clock", "local0",
-    "local1", "local2", "local3", "local4", "local5", "local6", "local7",
-];
+pub const FACILITY_NAMES: &[&str] = core_export::collector_line::FACILITY_NAMES;
 
 
 #[derive(Debug, Clone, PartialEq, Eq)]

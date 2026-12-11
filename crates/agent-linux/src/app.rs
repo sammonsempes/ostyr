@@ -19,6 +19,7 @@ use crate::run::run_source;
 use crate::sensor::{monotonic_seconds, run_package_command, run_sensor, run_update_command, SensorEnv};
 use crate::settings::open_settings_engine;
 use crate::shell::{shell_dial, store_path, switch_fn, switch_path};
+use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
 use crate::stop::{consume_marker, production_stop_env};
 use crate::types::{ProbeFn, RunFn, SpoolLock};
 use crate::updates::{run_updates, APT_LISTS_DIR, COUNTER_SUFFIX, MAX_UPDATE_EVENTS_PER_RUN};
@@ -121,6 +122,14 @@ pub fn end_totals(authorised: bool, ended: Result<Totals, SourceError>) -> Resul
 }
 
 
+/// What a test replaces in `run_linux_with`: the probe, the thread spawner and the site collector drain's root and steps.
+pub struct Injected {
+    pub probe: ProbeFn,
+    pub spawn: SpawnFn,
+    pub site: SiteConfig,
+}
+
+
 /// The Linux agent with the production probe, ended cleanly by SIGTERM (the systemd stop): the handler is installed before anything starts.
 pub async fn run_linux(path: &Path, max_polls: u64, pause: &PauseFn, run: RunFn) -> Result<Totals, SourceError> {
     let mut terminated = signal(SignalKind::terminate())?;
@@ -129,11 +138,14 @@ pub async fn run_linux(path: &Path, max_polls: u64, pause: &PauseFn, run: RunFn)
         max_polls,
         pause,
         run,
-        PRODUCTION_PROBE,
         async move {
             terminated.recv().await;
         },
-        spawn_named,
+        Injected {
+            probe: PRODUCTION_PROBE,
+            spawn: spawn_named,
+            site: production_site_config(),
+        },
     )
     .await
 }
@@ -145,10 +157,10 @@ pub async fn run_linux_with(
     max_polls: u64,
     pause: &PauseFn,
     run: RunFn,
-    probe: ProbeFn,
     terminate: impl Future<Output = ()>,
-    spawn: SpawnFn,
+    injected: Injected,
 ) -> Result<Totals, SourceError> {
+    let Injected { probe, spawn, site } = injected;
     let file = load_file::<LinuxFile>(path)?;
     let agent = load_agent_file(&file.agent_file)?;
     let dirs = open_spool_dirs(&agent)?;
@@ -244,6 +256,9 @@ pub async fn run_linux_with(
     let package_state = StateDir {
         handle: state.handle.try_clone()?,
     };
+    let site_state = StateDir {
+        handle: state.handle.try_clone()?,
+    };
     let channel_addresses = endpoint_addresses(&agent)?;
     let kill_env = production_kill_env(read_self_cgroup_file);
     let reboot_env = production_reboot_env();
@@ -335,6 +350,17 @@ pub async fn run_linux_with(
             .await
             .map(|_| ())
     };
+    let site_env = Arc::new(SiteEnv {
+        config: site,
+        spool: paths.spool.clone(),
+        sending: paths.sending.clone(),
+        lock: Arc::clone(&paths.lock),
+        state: Arc::new(site_state),
+        settings: Arc::clone(&shared),
+        line_limit: line_limit(&agent),
+        spawn,
+    });
+    let site_drain = run_site_drain(site_env, max_polls, pause);
     let exec_env = ProbeEnv {
         tenant: agent.tenant.clone(),
         probe,
@@ -367,12 +393,12 @@ pub async fn run_linux_with(
         end_on_spool_error(ended)?;
         Ok::<(), SourceError>(())
     };
-    let producers = async { tokio::try_join!(source, cycles, sensor, updates, packages, metrics, shell, exec_probe) };
+    let producers = async { tokio::try_join!(source, cycles, sensor, updates, packages, metrics, shell, exec_probe, site_drain) };
     let outcome = run_with_admin(producers, admin, until_end(terminate, &stop_env.end_requested), &stopping).await;
     let stopped = stop_exec_controller(controller, &exec_env, exec_audit.as_ref(), pause).await;
     let stop_result = end_on_spool_error(stopped);
     let finished = match outcome {
-        Some(joined) => joined.map(|(totals, runs, (), (), (), (), _handled, ())| Totals { agent_runs: runs, ..totals }),
+        Some(joined) => joined.map(|(totals, runs, (), (), (), (), _handled, (), ())| Totals { agent_runs: runs, ..totals }),
         None => {
             tracing::info!("terminated, the agent stops");
             Ok(Totals::default())
