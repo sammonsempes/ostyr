@@ -81,9 +81,9 @@ variable "crowdsec_deb_sha256" {
   description = "SHA-256 of the crowdsec deb, from pins.tsv"
 }
 
-variable "hub_index_sha256" {
+variable "hub_tree_sha256" {
   type        = string
-  description = "SHA-256 of the hub .index.json after cscli hub update, from pins.tsv"
+  description = "SHA-256 of the vendored deploy/compose/config/crowdsec/hub-tree.tar, from pins.tsv"
 }
 
 source "qemu" "waf-crowdsec" {
@@ -125,6 +125,11 @@ build {
     destination = "/tmp"
   }
 
+  provisioner "file" {
+    source      = "${path.root}/../../deploy/compose/config/crowdsec/hub-tree.tar"
+    destination = "/tmp/hub-tree.tar"
+  }
+
   provisioner "shell" {
     environment_vars = [
       "GO_URL=${var.go_url}",
@@ -134,7 +139,7 @@ build {
       "KEY_FINGERPRINT=${var.key_fingerprint}",
       "CROWDSEC_VERSION=${var.crowdsec_version}",
       "DEB_SHA256=${var.crowdsec_deb_sha256}",
-      "HUB_INDEX_SHA256=${var.hub_index_sha256}",
+      "HUB_TREE_SHA256=${var.hub_tree_sha256}",
     ]
     execute_command = "cloud-init status --wait && sudo {{ .Vars }} bash '{{ .Path }}'"
     inline          = ["bash /tmp/waf-crowdsec/provision.sh"]
