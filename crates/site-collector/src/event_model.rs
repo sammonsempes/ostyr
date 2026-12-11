@@ -1,10 +1,10 @@
 pub const COLLECTOR_MODULE: &str = "collector";
 
 
-pub const SNMP_TRAP_DATASET: &str = "collector.snmp_trap";
+pub const SNMP_TRAP_DATASET: &str = core_export::collector_line::SNMP_TRAP_DATASET;
 
 
-pub const NETFLOW_DATASET: &str = "collector.netflow";
+pub const NETFLOW_DATASET: &str = core_export::collector_line::NETFLOW_DATASET;
 
 
 pub const MAX_VARBIND_LABEL_BYTES: usize = 2048;
