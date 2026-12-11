@@ -1,6 +1,6 @@
 use crate::fixture::{body_json, call, config_in, login, seed_accounts, ANALYST, AUDITOR, PG_TEXT, PINGER, READER};
 use crate::markers::leaks_in_chain;
-use crate::types::{TestError, TestResult};
+use crate::types::{StandHandle, TestError, TestResult};
 use axum::body::Body;
 use axum::http::StatusCode;
 use axum::Router;
@@ -26,9 +26,9 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::Arc;
-use std::thread::{sleep, spawn, JoinHandle};
+use std::thread::{sleep, spawn};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use tokio::sync::Semaphore;
@@ -241,7 +241,7 @@ fn respond(stream: &mut TcpStream, body: &[u8]) -> io::Result<()> {
 
 
 struct Stand {
-    handle: JoinHandle<io::Result<Vec<String>>>,
+    handle: StandHandle,
     read_seen: Receiver<()>,
 }
 
@@ -262,6 +262,25 @@ fn stand_in(listener: TcpListener, gate: Option<Receiver<()>>) -> Stand {
         Ok(vec![check, seen])
     });
     Stand { handle, read_seen }
+}
+
+
+fn seen_blocking(read_seen: &Receiver<()>, handle: StandHandle) -> Result<StandHandle, String> {
+    match read_seen.recv_timeout(GATE_WAIT) {
+        Ok(()) => Ok(handle),
+        Err(RecvTimeoutError::Timeout) => Err("the stand-in never saw the second request".to_owned()),
+        Err(RecvTimeoutError::Disconnected) => Err(match handle.join() {
+            Ok(Ok(_)) => "the stand-in ended without announcing the second request".to_owned(),
+            Ok(Err(error)) => format!("the stand-in failed: {} ({:?})", error, error.kind()),
+            Err(_) => "stand-in panicked".to_owned(),
+        }),
+    }
+}
+
+
+async fn stand_in_seen(read_seen: Receiver<()>, handle: StandHandle) -> Result<StandHandle, TestError> {
+    let outcome = tokio::task::spawn_blocking(move || seen_blocking(&read_seen, handle)).await?;
+    Ok(outcome?)
 }
 
 
@@ -599,14 +618,14 @@ async fn the_real_read_sends_the_tenant_and_holds_both_permits_until_it_ends() -
             .map(|response| response.status())
             .map_err(|error| error.to_string())
     });
-    tokio::task::spawn_blocking(move || read_seen.recv_timeout(GATE_WAIT)).await??;
+    let running = stand_in_seen(read_seen, handle).await?;
     assert_eq!(fixed.module.available_permits(), SMALL_CAP - 1);
     assert_eq!(fixed.runtime.reads.available_permits(), METRICS_READS - 1);
     release.send(())?;
     assert_eq!(first.await??, StatusCode::OK);
     assert_eq!(fixed.module.available_permits(), SMALL_CAP);
     assert_eq!(fixed.runtime.reads.available_permits(), METRICS_READS);
-    let seen = handle.join().map_err(|_| "stand-in panicked")??;
+    let seen = running.join().map_err(|_| "stand-in panicked")??;
     let read = seen.get(1).ok_or("no read")?;
     assert!(read.contains("param_tenant=acme"), "{read}");
     assert!(read.contains("param_label_value_0=web-01"), "{read}");
@@ -757,13 +776,13 @@ async fn a_rotated_password_applies_without_a_reload_and_a_swap_mid_read_finishe
             .map(|response| response.status())
             .map_err(|error| error.to_string())
     });
-    tokio::task::spawn_blocking(move || read_seen.recv_timeout(GATE_WAIT)).await??;
+    let running = stand_in_seen(read_seen, handle).await?;
     let file = fixed.dir.path().join("metrics-fetch.yaml");
     fs::write(&file, settings_text(fixed.dir.path(), 1))?;
     assert!(matches!(reload(&fixed.runtime.settings), ReloadOutcome::Applied { .. }));
     release.send(())?;
     assert_eq!(first.await??, StatusCode::OK);
-    let seen = handle.join().map_err(|_| "stand-in panicked")??;
+    let seen = running.join().map_err(|_| "stand-in panicked")??;
     let read = seen.get(1).ok_or("no read")?;
     assert!(read.to_lowercase().contains("x-clickhouse-key: rotated-marker"), "{read}");
     assert!(!read.contains(PASSWORD));
@@ -953,5 +972,47 @@ async fn the_non_finite_kinds_are_pinned_in_the_document_from_the_one_enum() -> 
         .map(|kind| serde_json::to_value(non_finite_kind(kind)))
         .collect::<Result<_, _>>()?;
     assert_eq!(wire, kinds.clone());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_stand_in_that_failed_before_announcing_is_named_not_disconnected() -> TestResult {
+    let (announce, read_seen) = channel::<()>();
+    let handle = spawn(move || {
+        drop(announce);
+        Err(io::Error::new(io::ErrorKind::TimedOut, "the client never connected"))
+    });
+    let named = stand_in_seen(read_seen, handle).await.err().ok_or("no error")?.to_string();
+    assert!(
+        named.contains("the stand-in failed") && named.contains("the client never connected") && named.contains("TimedOut"),
+        "{named}"
+    );
+    assert!(!named.contains("Disconnected"), "{named}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_stand_in_that_panicked_or_ended_silently_is_named() -> TestResult {
+    let (announce, read_seen) = channel::<()>();
+    let panicking: StandHandle = spawn(move || {
+        drop(announce);
+        std::panic::resume_unwind(Box::new("boom"))
+    });
+    let named = stand_in_seen(read_seen, panicking).await.err().ok_or("no error")?.to_string();
+    assert_eq!(named, "stand-in panicked");
+    let (quiet, quiet_seen) = channel::<()>();
+    let ended: StandHandle = spawn(move || {
+        drop(quiet);
+        Ok(Vec::new())
+    });
+    let named_end = stand_in_seen(quiet_seen, ended).await.err().ok_or("no error")?.to_string();
+    assert!(named_end.contains("ended without announcing"), "{named_end}");
+    let (announced, announced_seen) = channel::<()>();
+    announced.send(())?;
+    let kept: StandHandle = spawn(|| Ok(vec!["kept".to_owned()]));
+    let returned = stand_in_seen(announced_seen, kept).await?;
+    assert_eq!(returned.join().map_err(|_| "panicked")??, vec!["kept".to_owned()]);
     Ok(())
 }

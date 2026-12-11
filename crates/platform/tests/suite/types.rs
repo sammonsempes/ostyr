@@ -4,6 +4,10 @@ pub type TestError = Box<dyn std::error::Error>;
 pub type TestResult = Result<(), TestError>;
 
 
+#[cfg(unix)]
+pub type StandHandle = std::thread::JoinHandle<std::io::Result<Vec<String>>>;
+
+
 pub type Captured = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
 
 
