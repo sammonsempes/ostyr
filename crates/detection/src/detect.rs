@@ -5,12 +5,14 @@ use crate::pg::{entity_refused, screen_records};
 use crate::types::{AlertSinkFn, EngineMap, KindCounts};
 use alerts::error::StoreError;
 use alerts::id::alert_id;
+use core_config::heartbeat::StoreName;
 use core_config::reload::{current_config, ReloadEngine};
 use core_config::types::BoxError;
 use core_pg::error::PgError;
 use core_pg::scope::tenant_scope;
 use serde_json::Value;
 use siem_ingest::batcher::backoff_delay;
+use siem_ingest::heartbeat::note;
 use siem_ingest::model::Document;
 use siem_ingest::types::SinkFn;
 use std::error::Error;
@@ -251,9 +253,19 @@ pub fn screen_batch(detector: &Detector, tenant: &str, records: &[AlertRecord]) 
 /// Commits the batch, retrying a transient failure in place; a record the store refuses is counted and dropped, the others are stored.
 pub fn commit_in_place(detector: &Detector, tenant: &str, records: &[AlertRecord]) -> Result<usize, SinkError> {
     let valid = screen_batch(detector, tenant, records)?;
-    match retry_in_place(detector, tenant, &valid) {
+    let outcome = match retry_in_place(detector, tenant, &valid) {
         Err(error) if is_permanent(&error) => commit_each(detector, tenant, &valid),
         other => other,
+    };
+    note_pg(detector, &valid, &outcome);
+    outcome
+}
+
+
+/// Records the batch's outcome for the heartbeat: only a non-empty batch to PostgreSQL calls the store, and an answer (stored or refused for good) is reached.
+pub fn note_pg(detector: &Detector, valid: &[AlertRecord], outcome: &Result<usize, SinkError>) {
+    if matches!(detector.store.as_ref(), AlertStore::Postgres(_)) && !valid.is_empty() {
+        detector.retry.record.iter().for_each(|record| note(record, StoreName::Pg, outcome));
     }
 }
 

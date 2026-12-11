@@ -1,6 +1,6 @@
 use crate::detect::{checkpoint_if_dirty, detection_sink, new_detector, save_all};
 use crate::error::DetectionError;
-use crate::heartbeat::{pulse_once, real_now, Beating, Pulse};
+use crate::heartbeat::{boundary, real_now, Beating, Pulse};
 use crate::model::{
     AlertStore, CommitPolicy, Detector, RetroParts, SinkKind, INGEST_REQUEST_ID, MAX_ALERTS_PER_BATCH, MAX_COMMIT_ATTEMPTS, MAX_ROTATED_FILES,
     MAX_STORED_ALERTS, MAX_TENANTS, MODULE, PG_REQUEST_ID, RETRO_REQUEST_ID, RULES_REQUEST_ID,
@@ -19,18 +19,19 @@ use crate::types::{AlertSinkFn, ClockFn, SharedStopFn, SleepFn, SpawnFn};
 use agent_channel::app::{alerting_audit, debounce, reload_context, shared_log_audit};
 use core_audit::log::open_file_log;
 use core_audit::tenant::AUDIT_TENANT;
-use core_config::heartbeat::{beat, remove_stale};
+use core_config::heartbeat::{beat, remove_stale, round_start, VerdictState};
 use core_config::reload::ReloadEngine;
 use core_config::watch::{stop_watcher, watch_files};
 use siem_ingest::batcher::{new_batcher, real_sleep, system_clock};
+use siem_ingest::heartbeat::recording_fetch;
 use siem_ingest::model::{LoopReport, Pipeline, Wiring};
 use siem_ingest::nats::nats_wiring;
 use siem_ingest::pipeline::{new_pipeline, run_loop};
 use siem_ingest::settings::IngestSettings;
-use siem_ingest::types::StopFn;
+use siem_ingest::types::{SharedRecord, StopFn};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 
 /// The batcher over the detection sink; the clock and the sleep are function pointers so tests can stand in for them.
@@ -50,6 +51,7 @@ pub fn run_detection(pipeline: &mut Pipeline, detector: Arc<Detector>, stop: Box
         path: None,
         now: Box::new(real_now),
         touch: beat,
+        record: Arc::new(Mutex::new(round_start())),
         retro_ended: None,
     };
     run_detection_beating(pipeline, detector, stop, beating)
@@ -64,10 +66,11 @@ pub fn run_detection_beating(
     beating: Beating,
 ) -> Result<LoopReport, DetectionError> {
     let saver = Arc::clone(&detector);
-    let pulse = Cell::new(Pulse::default());
+    let beats = Cell::new((Pulse::default(), VerdictState::default()));
     let checkpointing = move || {
         checkpoint_if_dirty(&saver);
-        pulse.set(pulse_once(pulse.get(), &beating));
+        let (pulse, verdicts) = beats.get();
+        beats.set(boundary(pulse, verdicts, &beating));
         stop()
     };
     let summary = run_loop(pipeline, &checkpointing);
@@ -131,7 +134,12 @@ pub fn run_service_with(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkF
         None => open_alert_store(&file.alerts_file, MAX_STORED_ALERTS, MAX_ROTATED_FILES)?,
         Some(engine) => AlertStore::Postgres(open_pg_store(Arc::clone(engine), system_micros)?),
     });
-    let wiring = nats_wiring(Arc::clone(&ingest))?;
+    let record: SharedRecord = Arc::new(Mutex::new(round_start()));
+    let nats = nats_wiring(Arc::clone(&ingest))?;
+    let wiring = Wiring {
+        fetch: recording_fetch(nats.fetch, Arc::clone(&record)),
+        ..nats
+    };
     let shared_stop: Arc<SharedStopFn> = Arc::from(stop);
     let policy = CommitPolicy {
         ingest: Arc::clone(&ingest),
@@ -139,6 +147,7 @@ pub fn run_service_with(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkF
         stop: Arc::clone(&shared_stop),
         sleep: real_sleep,
         max_attempts: MAX_COMMIT_ATTEMPTS,
+        record: Some(Arc::clone(&record)),
     };
     let detector = Arc::new(new_detector(
         Arc::clone(&rules),
@@ -202,6 +211,7 @@ pub fn run_service_with(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkF
             path: file.heartbeat_file.clone(),
             now: Box::new(real_now),
             touch: beat,
+            record: Arc::clone(&record),
             retro_ended: retro_handle.as_ref().map(|handle| Arc::clone(&handle.ended)),
         };
         let loop_outcome = run_detection_beating(&mut pipeline, detector, Box::new(move || (*shared_stop)()), beating);

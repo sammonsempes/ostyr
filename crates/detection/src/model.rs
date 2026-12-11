@@ -6,7 +6,7 @@ use core_config::reload::ReloadEngine;
 use core_pg::settings::PgSettings;
 use serde::{Deserialize, Serialize};
 use siem_ingest::settings::IngestSettings;
-use siem_ingest::types::ProgressFn;
+use siem_ingest::types::{ProgressFn, SharedRecord};
 use sigma_sql::mapping::FieldMapping;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
@@ -182,6 +182,7 @@ pub struct CommitPolicy {
     pub stop: Arc<SharedStopFn>,
     pub sleep: SleepFn,
     pub max_attempts: u32,
+    pub record: Option<SharedRecord>,
 }
 
 
