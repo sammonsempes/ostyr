@@ -107,6 +107,8 @@ pub enum PairError {
     SameNonce,
     #[error("the pair cannot be issued: {0}")]
     Issue(#[from] IssueError),
+    #[error("the signing key does not cover the token lifetime")]
+    KeyNotCovering,
 }
 
 

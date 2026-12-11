@@ -188,6 +188,10 @@ pub enum ChannelError {
     AttemptTimedOut { seconds: u64 },
     #[error("unary call not answered after {seconds} seconds")]
     CallTimedOut { seconds: u64 },
+    #[error("the desktop session id is not valid")]
+    DesktopSessionId,
+    #[error("the desktop grant from the server is malformed")]
+    DesktopGrant,
     #[error("the selected endpoint failed, the run ends and the next one selects again")]
     EndpointLost,
     #[error("the server closed the event stream with {unacknowledged} batches unacknowledged")]
