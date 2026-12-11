@@ -11,7 +11,9 @@ use crate::settings::{boxed_reload_audit, load_settings, open_attack_settings, p
 use crate::snapshot::{read_snapshot_stable, SnapshotPolicy, SnapshotRead};
 use crate::store::{store_report, StoreOutcome, MIGRATIONS, MIGRATION_NAMESPACE};
 use crate::tags::load_tags_with;
-use crate::types::{Executor, HangupFn, Hangups, InterruptFn, InterruptWait, MidRead, RoundResult, ServiceFuture, StopWatchFn, WaitFn};
+use crate::types::{
+    ComputeSpawn, Executor, HangupFn, Hangups, InterruptFn, InterruptWait, MidRead, RoundHooks, RoundResult, ServiceFuture, StopWatchFn, WaitFn,
+};
 use alerts::pg::pg_executor;
 use alerts::types::RowFuture;
 use core_audit::log::open_file_log;
@@ -21,6 +23,7 @@ use core_config::heartbeat::{
 };
 use core_config::parse::read_file;
 use core_config::reload::{current_config, ReloadEngine};
+use core_config::thread::{spawn_job_named, thread_refused};
 use core_config::watch::{stop_watcher, watch_files};
 use core_pg::connect::connect;
 use core_pg::error::PgError;
@@ -36,7 +39,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use time::OffsetDateTime;
-use tokio::task::spawn_blocking;
+use tokio::sync::oneshot::{self, error::RecvError};
 use tracing::{error, info, warn};
 
 
@@ -69,6 +72,15 @@ pub const CLASS_OUTCOME_UNKNOWN: &str = "store_outcome_unknown";
 
 
 pub const CLASS_FAILED: &str = "tenant_failed";
+
+
+pub const CLASS_COMPUTE_REFUSED: &str = "compute_refused";
+
+
+pub const CLASS_COMPUTE_LOST: &str = "compute_lost";
+
+
+pub const COMPUTE_THREAD: &str = "attack-compute";
 
 
 pub const CLASS_INPUT_CHANGED: &str = "input_changed";
@@ -428,16 +440,41 @@ pub async fn run_rounds(
     interrupted: &mut InterruptWait,
     heartbeat: &mut Heartbeat,
 ) -> Result<(), Box<dyn Error>> {
+    run_rounds_with(
+        &RoundHooks {
+            spawn: &spawn_job_named,
+            wait,
+            interrupt,
+        },
+        rounds,
+        engine,
+        pg,
+        interrupted,
+        heartbeat,
+    )
+    .await
+}
+
+
+/// `run_rounds` with the compute thread spawn injected.
+pub async fn run_rounds_with(
+    hooks: &RoundHooks<'_>,
+    rounds: u64,
+    engine: &ReloadEngine<AttackSettings>,
+    pg: &PgSettings,
+    interrupted: &mut InterruptWait,
+    heartbeat: &mut Heartbeat,
+) -> Result<(), Box<dyn Error>> {
     let mut stopped = false;
     let mut done = 0;
     while !stopped && done < rounds.min(ROUNDS) {
         let live = current_config(engine);
         let record = Mutex::new(round_start());
         let round: ServiceFuture<'_> = Box::pin(async {
-            report(&one_round_recorded(pg, &live, &record).await);
+            report(&one_round_recorded_with(hooks.spawn, pg, &live, &record).await);
             Ok(())
         });
-        stopped = run_until_interrupt("round", round, interrupt, interrupted).await?;
+        stopped = run_until_interrupt("round", round, hooks.interrupt, interrupted).await?;
         done += 1;
         if !stopped {
             let finished = *record.lock().unwrap_or_else(PoisonError::into_inner);
@@ -445,7 +482,7 @@ pub async fn run_rounds(
             touch_heartbeat(heartbeat);
             let next = current_config(engine);
             let interval = next_wait(heartbeat.verdict.verdict, Duration::from_secs(next.interval_seconds));
-            stopped = wait_beating(wait, interval, interrupted, heartbeat).await?;
+            stopped = wait_beating(hooks.wait, interval, interrupted, heartbeat).await?;
         }
     }
     Ok(())
@@ -504,17 +541,52 @@ pub fn compute_with(entry: &TenantEntry, limits: Limits, mid_read: MidRead, now:
 }
 
 
-/// One tenant: the blocking read and search on the blocking pool, then one stored report.
+/// One tenant: the read and search on a named compute thread, then one stored report.
 pub async fn tenant_round(exec: Executor<'_, '_>, entry: &TenantEntry, limits: Limits) -> Result<TenantReport, TenantError> {
+    tenant_round_with(&spawn_job_named, exec, entry, limits).await
+}
+
+
+/// `tenant_round` with the compute thread spawn injected; a refused or lost thread is this tenant's named failure.
+pub async fn tenant_round_with(
+    spawn: ComputeSpawn<'_>,
+    exec: Executor<'_, '_>,
+    entry: &TenantEntry,
+    limits: Limits,
+) -> Result<TenantReport, TenantError> {
     let owned = entry.clone();
     let now = OffsetDateTime::now_utc();
-    let computed = spawn_blocking(move || compute(&owned, limits, now)).await??;
+    let (sender, receiver) = oneshot::channel::<Result<Computed, TenantError>>();
+    let job = Box::new(move || note_delivery(sender.send(compute(&owned, limits, now)).is_ok()));
+    spawn(COMPUTE_THREAD, job).map_err(|error| {
+        let refused = thread_refused(COMPUTE_THREAD, error);
+        TenantError::ComputeRefused {
+            thread: refused.thread,
+            kind: refused.kind,
+        }
+    })?;
+    let computed = receiver.await.map_err(compute_lost)??;
     let outcome = store_report(exec, &entry.tenant, &computed.graph, &computed.found, now).await?;
     Ok(TenantReport {
         outcome,
         paths: computed.found.paths.len(),
         gaps: computed.gaps,
     })
+}
+
+
+/// A result nobody reads (the waiting future was dropped) is logged, never discarded silently.
+pub fn note_delivery(delivered: bool) {
+    if !delivered {
+        warn!("a compute result was dropped, nobody waits for it");
+    }
+}
+
+
+/// The compute thread ended without sending: it panicked; no panic text reaches `tracing`, the default panic hook still prints it to stderr.
+pub fn compute_lost(_closed: RecvError) -> TenantError {
+    warn!("the compute thread ended without a result");
+    TenantError::ComputeLost
 }
 
 
@@ -548,6 +620,12 @@ pub fn recording_executor<'a>(
 
 /// `one_round` that records a refused connect and every statement result; a tenant refused before any store call records nothing.
 pub async fn one_round_recorded(pg: &PgSettings, live: &AttackSettings, record: &Mutex<RoundRecord>) -> RoundResult {
+    one_round_recorded_with(&spawn_job_named, pg, live, record).await
+}
+
+
+/// `one_round_recorded` with the compute thread spawn injected.
+pub async fn one_round_recorded_with(spawn: ComputeSpawn<'_>, pg: &PgSettings, live: &AttackSettings, record: &Mutex<RoundRecord>) -> RoundResult {
     let client = connect(pg).await.inspect_err(|_| note_statement::<(), ()>(record, &Err(())))?;
     let exec = recording_executor(pg_executor(&client, Duration::from_secs(live.deadline_seconds)), record);
     let limits = Limits {
@@ -556,7 +634,7 @@ pub async fn one_round_recorded(pg: &PgSettings, live: &AttackSettings, record: 
     };
     let mut runs = Vec::new();
     for entry in &live.tenants {
-        runs.push((entry.tenant.clone(), tenant_round(&exec, entry, limits).await));
+        runs.push((entry.tenant.clone(), tenant_round_with(spawn, &exec, entry, limits).await));
     }
     Ok(runs)
 }
@@ -573,6 +651,8 @@ pub fn failure_class(failure: &TenantError) -> &'static str {
         TenantError::InputBadCaptured => CLASS_INPUT_BAD_CAPTURED,
         TenantError::InputStale => CLASS_INPUT_STALE,
         TenantError::InputFromFuture => CLASS_INPUT_FROM_FUTURE,
+        TenantError::ComputeRefused { .. } => CLASS_COMPUTE_REFUSED,
+        TenantError::ComputeLost => CLASS_COMPUTE_LOST,
         TenantError::Store(StoreError::Store(PgError::Server { .. } | PgError::StatementTimeout { .. } | PgError::ConnectTimeout { .. })) => {
             CLASS_FAILED
         }
