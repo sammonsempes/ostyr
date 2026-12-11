@@ -421,8 +421,24 @@ waf_conncap_is_pinned() {
         && grep -qxF '        limit rate 1/second burst 1 packets log prefix "ostyr-waf-conncap " level warn' "$file" \
         && grep -qxF '        reject with tcp reset' "$file" \
         && before_installed_branch="$(sed -n '1,/^if \[ "\$installed" -eq 1 \]; then$/p' "$INSTALL_FILE")" \
-        && [[ "$before_installed_branch" == *$'\nrun_conncap\n'* ]] && grep -qxF '    "$NFT" -c -f "$CONNCAP_FILE" && "$NFT" -f "$CONNCAP_FILE" || return 1' "$INSTALL_FILE" \
-        && grep -qxF 'readonly CONNCAP_CAP_TEXT="ct count over 256 }"' "$INSTALL_FILE"
+        && [[ "$before_installed_branch" == *$'\nrun_conncap\n'* ]] && grep -qxF '    "$NFT" -c -f "$staged_conncap" || {' "$INSTALL_FILE" \
+        && grep -qxF 'readonly CONNCAP_CAP_TEXT="ct count over 256 }"' "$INSTALL_FILE" && waf_conncap_is_bound_to_docker
+}
+
+waf_conncap_is_bound_to_docker() {
+    local dropin
+    dropin="$(sed -n "/<<'DROPIN'/,/^DROPIN\$/p" "$INSTALL_FILE")"
+    [[ "$dropin" == *$'\n[Service]\nExecStartPre=/usr/sbin/nft -f /etc/ostyr/waf-conncap.nft\nDROPIN' && "$(grep -c "<<'DROPIN'" "$INSTALL_FILE")" -eq 1 ]] \
+        && grep -qxF 'readonly DROPIN_EXEC_TEXT="argv[]=/usr/sbin/nft -f /etc/ostyr/waf-conncap.nft ;"' "$INSTALL_FILE" \
+        && grep -qxF 'readonly DROPIN_FAILURE_TEXT="ignore_errors=no"' "$INSTALL_FILE" \
+        && grep -qxF 'readonly CONNCAP_INSTALLED=/etc/ostyr/waf-conncap.nft' "$INSTALL_FILE" \
+        && grep -qxF 'readonly DROPIN_FILE=/etc/systemd/system/docker.service.d/ostyr-waf-conncap.conf' "$INSTALL_FILE" \
+        && grep -qxF 'readonly SYSTEMCTL=/usr/bin/systemctl' "$INSTALL_FILE" \
+        && grep -qxF '    "$NFT" -f "$CONNCAP_INSTALLED" && read_back_table || return 1' "$INSTALL_FILE" \
+        && grep -qxF '    clean "$SYSTEMCTL" daemon-reload && read_back_dropin || return 1' "$INSTALL_FILE" \
+        && grep -qxF '    mv -T "$staged_conncap" "$CONNCAP_INSTALLED" && mv -T "$staged_dropin" "$DROPIN_FILE" || {' "$INSTALL_FILE" \
+        && grep -qxF '    install -o root -g root -m 0644 "$CONNCAP_FILE" "$staged_path" && chmod 0644 "$staged_path"' "$INSTALL_FILE" \
+        && ! grep -qE 'ExecStartPre=-|Wants=|Requires=' "$INSTALL_FILE"
 }
 
 crowdsec_offline() {
@@ -448,7 +464,7 @@ readonly WAFLOG_KEEP_SUM=f7847c0ad799e4ed18bb781123bc908eb9410f7ce99c97025211c69
 readonly CROWDSEC_CADDY_DIGEST=c301ed1b22e6e9cfca451b331bc6de29a82142cc0b483a061f066ab21021ae43
 readonly CROWDSEC_NON_SYSLOG_DIGEST=c6bedb0ece5b5ff6db07a4babee4d5e936e161898432bfaf754743bb936845bf
 readonly CROWDSEC_INIT_SUM=240477446a952b0688c55d3f377e10310b973a7ffb022214a09290ea5938ddc9
-readonly CROWDSEC_HEALTH_SUM=874bffefd818f421d20b61dc4cca04ea0bc342d881e4f13e19e17d617196fc7f
+readonly CROWDSEC_HEALTH_SUM=1319d4d1679ade4c02d4dd7eb89307933e1651b7503f402c5327fb13579538b1
 
 crowdsec_has() {
     named_service crowdsec | grep -q -- "$1"
@@ -461,10 +477,10 @@ crowdsecinit_has() {
 crowdsec_is_hardened() {
     crowdsec_has '^    image: ostyr-crowdsec:local$' && crowdsec_has '^    pull_policy: never$' && crowdsec_has '^    restart: unless-stopped$' && crowdsec_has '^    read_only: true$' \
         && crowdsec_has '^    user: 61182:61182$' && crowdsec_has '^    cap_drop: \[ALL\]$' && crowdsec_has '^    security_opt: \["no-new-privileges:true"\]$' \
-        && [[ "$(named_service crowdsec | sed -n '/^    depends_on:$/,/^    sysctls:$/p')" == $'    depends_on:\n      crowdsecinit:\n        condition: service_completed_successfully\n      waflogkeep:\n        condition: service_healthy\n    group_add: ["61183"]\n    sysctls:' ]] \
+        && [[ "$(named_service crowdsec | sed -n '/^    depends_on:$/,/^    sysctls:$/p')" == $'    depends_on:\n      crowdsecinit:\n        condition: service_completed_successfully\n      waflogkeep:\n        condition: service_healthy\n    group_add: ["61183"]\n    logging:\n      driver: json-file\n      options:\n        max-size: 10m\n        max-file: 3\n    sysctls:' ]] \
         && [[ "$(service_items crowdsec sysctls)" == '      - net.ipv4.ip_forward=0' && "$(service_items crowdsec tmpfs)" == '      - /tmp' ]] \
         && [[ "$(named_service crowdsec | sed -n '/^    volumes:$/,/^    tmpfs:$/p')" == $'    volumes:\n      - ./config/crowdsec-health.sh:/etc/ostyr-crowdsec/health.sh:ro\n      - ./config/crowdsec-mode.yaml:/etc/crowdsec/appsec-configs/ostyr-mode.yaml:ro\n      - type: volume\n        source: crowdsecstate\n        target: /var/lib/ostyr-crowdsec-state/db\n        volume:\n          subpath: db\n      - type: volume\n        source: waflog\n        target: /var/log/caddy\n        read_only: true\n        volume:\n          nocopy: true\n    tmpfs:' ]] \
-        && [[ "$(named_service crowdsec | sed -n '/^    healthcheck:$/,$p')" == $'    healthcheck:\n      test: ["CMD", "/bin/bash", "/etc/ostyr-crowdsec/health.sh"]\n      interval: 10s\n      timeout: 10s\n      retries: 30\n      start_period: 60s' ]] \
+        && [[ "$(named_service crowdsec | sed -n '/^    healthcheck:$/,$p')" == $'    healthcheck:\n      test: ["CMD", "/usr/bin/timeout", "-k", "1", "7", "/bin/bash", "/etc/ostyr-crowdsec/health.sh"]\n      interval: 10s\n      timeout: 10s\n      retries: 30\n      start_period: 60s' ]] \
         && ! crowdsec_has 'cap_add' && ! crowdsec_has '^    secrets:' && ! crowdsec_has '^    ports:' && ! crowdsec_has 'network_mode' && ! crowdsec_has 'extra_hosts' && ! crowdsec_has 'privileged' \
         && ! crowdsec_has 'environment' && ! crowdsec_has 'profiles' && ! crowdsec_has 'command' && ! crowdsec_has '^      default:'
 }
@@ -502,6 +518,19 @@ crowdsec_mode_files_are_pinned() {
         && [[ "$(grep -c 'crowdsec-mode' "$COMPOSE_FILE")" -eq 1 ]]
 }
 
+crowdsec_probe_is_pinned() {
+    local health="$1" timeout_seconds
+    timeout_seconds="$(named_service crowdsec | sed -n 's/^      timeout: \([0-9]*\)s$/\1/p')"
+    grep -qxF 'readonly APPSEC_ADDRESS=172.29.75.11' <<<"$health" && grep -qxF 'readonly APPSEC_PORT=7422' <<<"$health" \
+        && grep -qxF 'readonly PROBE_SECONDS=4' <<<"$health" && grep -qxF 'readonly PROBE_MAX_BYTES=64' <<<"$health" \
+        && grep -qxF "readonly PROBE_REQUEST=\$'GET / HTTP/1.1\\r\\nHost: 172.29.75.11\\r\\nConnection: close\\r\\n\\r\\n'" <<<"$health" \
+        && grep -qxF "readonly PROBE_ANSWER=\$'HTTP/1.1 401 Unauthorized\\r'" <<<"$health" \
+        && grep -qxF 'exec 3<>"/dev/tcp/$APPSEC_ADDRESS/$APPSEC_PORT"' <<<"$health" && grep -qxF 'echo -n "$PROBE_REQUEST" >&3' <<<"$health" \
+        && grep -qxF 'IFS= read -r -t "$PROBE_SECONDS" -n "$PROBE_MAX_BYTES" answer <&3' <<<"$health" && grep -qxF '[ "$answer" = "$PROBE_ANSWER" ]' <<<"$health" \
+        && [[ "$(grep -c '/dev/tcp' <<<"$health")" -eq 1 && "$(grep -c 'read ' <<<"$health")" -eq 1 && "$(grep -c 'API-Key\|X-Crowdsec' <<<"$health")" -eq 0 ]] \
+        && [[ "$timeout_seconds" -gt 8 ]]
+}
+
 crowdsec_scripts_are_pinned() {
     local init health
     init="$(cat "$CROWDSEC_INIT_FILE")"
@@ -511,7 +540,8 @@ crowdsec_scripts_are_pinned() {
         && [[ "$(grep -c 'cscli bouncers add' <<<"$init")" -eq 1 && "$(grep -c 'machines add --auto 2>&1 >/dev/null' <<<"$init")" -eq 1 ]] \
         && grep -qF 'refusing to register it again' <<<"$init" && ! grep -q -e 'echo.*KEY' -e 'cat "\$KEY' -e '--key' -e 'printf' -e 'set -x' <<<"$init" \
         && [[ "$(sed -n '2p' "$CROWDSEC_HEALTH_FILE")" == 'exec >/dev/null 2>&1' ]] && ! grep -q -e 'bouncer.key' -e 'bouncers add' -e 'cat ' -e 'set -x' <<<"$health" \
-        && grep -qxF '[ "$age" -le "$MAX_PULL_AGE_SECONDS" ]' <<<"$health" && grep -qxF 'readonly MAX_PULL_AGE_SECONDS=120' <<<"$health"
+        && grep -qxF '[ "$age" -le "$MAX_PULL_AGE_SECONDS" ]' <<<"$health" && grep -qxF 'readonly MAX_PULL_AGE_SECONDS=120' <<<"$health" \
+        && crowdsec_probe_is_pinned "$health"
 }
 
 waflogkeep_has() {
@@ -537,7 +567,8 @@ waflog_is_pinned() {
         fi
     done
     [[ "$members" == 'crowdsec waf waflogkeep ' && "$(grep -c '^        source: waflog$' "$COMPOSE_FILE")" -eq 3 && "$(grep -c '^  waflog:$' "$COMPOSE_FILE")" -eq 1 ]] \
-        && [[ "$(grep -c 'logging:' "$COMPOSE_FILE")" -eq 1 && "$(named_service waf | sed -n '/^    logging:$/,/^    ports:$/p')" == "$logging" ]] \
+        && [[ "$(grep -c 'logging:' "$COMPOSE_FILE")" -eq 2 && "$(named_service waf | sed -n '/^    logging:$/,/^    ports:$/p')" == "$logging" ]] \
+        && [[ "$(named_service crowdsec | sed -n '/^    logging:$/,/^    sysctls:$/p')" == $'    logging:\n      driver: json-file\n      options:\n        max-size: 10m\n        max-file: 3\n    sysctls:' ]] \
         && [[ "$(grep -c 'group_add' "$COMPOSE_FILE")" -eq 1 && "$(grep -c '^    group_add: \["61183"\]$' "$COMPOSE_FILE")" -eq 1 ]] \
         && [[ "$(grep -c 'waflog-keep' "$COMPOSE_FILE")" -eq 1 && "$(grep -c '/var/log/caddy' "$COMPOSE_FILE")" -eq 5 ]]
 }
@@ -2472,7 +2503,7 @@ expect "the real init.sh writes secrets/waf with the golden routes and settings,
 expect "the uid pin admits the waf group at 61183 and nothing else in 60706 to 61183" uid_pin_handles_the_waf_range
 expect "every file the CrowdSec image copies into /etc/crowdsec gets an explicit chmod 0644 after the last COPY (the legacy builder has no --chmod), so a build under umask 077 keeps the configs readable" crowdsec_copies_have_a_mode
 expect "the CrowdSec image is pinned: Ubuntu digest, package and hub index digests, no package source, no console, hub baseline and data manifest checked at build" crowdsec_image_is_pinned
-expect "the per-source connection cap is one forward-hook table at priority -10 for exactly the published WAF ports and the waf_edge subnet, 256 per IPv4 source and per IPv6 /64, a rate-limited log and an RST, loaded by install.sh before any other step" waf_conncap_is_pinned
+expect "the per-source connection cap is one forward-hook table at priority -10 for exactly the published WAF ports and the waf_edge subnet, 256 per IPv4 source and per IPv6 /64, a rate-limited log and an RST, installed as a copy and bound to the Docker start by a drop-in whose ExecStartPre loads it, by install.sh before any other step" waf_conncap_is_pinned
 expect "the CrowdSec configuration is offline: no online client, no console, no hub update at start, Prometheus off, stdout, LAPI and AppSec on 172.29.75.11, no decisions" crowdsec_offline
 expect "the uid pin admits 61150 to 61181 for the listed names at their own uid only, each uid once, and refuses 61149, 61182 and every other uid" uid_pin_handles_the_new_block
 expect "the crowdsec service is hardened: uid 61182, read-only, no capability, one subpath volume, the healthcheck pinned, no port, no secret, no environment" crowdsec_is_hardened
