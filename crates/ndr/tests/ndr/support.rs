@@ -94,20 +94,24 @@ pub const EXIT_ONE_SCAN: &str = "exit_one_scan";
 pub const STAT_YR: &str = "stat_yr";
 
 
+/// A fake `yr` that prints warning text and writes no file unless `--disable-warnings` is passed.
+pub const WARN_YR: &str = "warn_yr";
+
+
 pub const GROUP_UMASK: u32 = 0o002;
 
 
 const COMPILE_OK: &str = "compile) : > \"$3\"; exit 0;;";
 
 
-const FAKE_SCRIPT_COUNT: usize = 14;
+const FAKE_SCRIPT_COUNT: usize = 15;
 
 
 const FAKE_BODY: &str = r#"#!/bin/sh
 case "$1" in
 compile)
     out="$3"
-    shift 4
+    shift 5
     for source in "$@"; do
         if /bin/grep -q undefined_identifier "$source"; then
             echo "error: unknown identifier" >&2
@@ -134,7 +138,7 @@ case "$1" in
 compile)
     out="$3"
     ws="${out%/*}"
-    shift 4
+    shift 5
     /usr/bin/stat -c '%a %u' "$ws" "$@" > "${ws%/*}/report-compile"
     : > "$out"
     exit 0
@@ -143,6 +147,21 @@ scan)
     shift 11
     ws="${1%/*}"
     /usr/bin/stat -c '%a %u' "$ws" "$1" > "${ws%/*}/report-scan"
+    exit 0
+    ;;
+esac
+exit 2
+"#;
+
+
+const WARN_BODY: &str = r#"#!/bin/sh
+case "$1" in
+compile)
+    if [ "$4" != "--disable-warnings" ]; then
+        echo "warning[slow_pattern]: this pattern may slow down the scan"
+        exit 0
+    fi
+    : > "$3"
     exit 0
     ;;
 esac
@@ -172,6 +191,7 @@ const FAKE_SCRIPTS: [(&str, &str); FAKE_SCRIPT_COUNT] = [
     ),
     (EXIT_ONE_SCAN, "#!/bin/sh\ncase \"$1\" in\nCOMPILE_OK\nscan) exit 1;;\nesac\n"),
     (STAT_YR, STAT_BODY),
+    (WARN_YR, WARN_BODY),
 ];
 
 

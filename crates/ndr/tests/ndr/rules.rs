@@ -1,6 +1,6 @@
 use crate::support::{
     fixture, logging_on, quick_limits, write_rule, TestResult, BAD_RULE, EICAR_RULE, EXIT_OK, FAKE_YR, GROUP_UMASK, SECOND_RULE, SLEEP, STAT_YR,
-    THREE, TWO,
+    THREE, TWO, WARN_YR,
 };
 use core_config::trusted_dir::TrustedDirError;
 use ndr::error::NdrError;
@@ -51,7 +51,18 @@ fn a_directory_of_rules_compiles_into_the_private_directory() -> TestResult {
 fn the_compile_arguments_put_the_output_first_and_a_double_dash_before_the_files() -> TestResult {
     let args = compile_args(Path::new("/w/rules.yarc"), &[PathBuf::from("/w/a.yar"), PathBuf::from("/w/-b.yar")]);
     let text: Vec<String> = args.iter().map(|arg| arg.to_string_lossy().to_string()).collect();
-    assert_eq!(text, vec!["compile", "--output", "/w/rules.yarc", "--", "/w/a.yar", "/w/-b.yar"]);
+    assert_eq!(
+        text,
+        vec![
+            "compile",
+            "--output",
+            "/w/rules.yarc",
+            "--disable-warnings",
+            "--",
+            "/w/a.yar",
+            "/w/-b.yar"
+        ]
+    );
     Ok(())
 }
 
@@ -292,5 +303,20 @@ fn a_non_utf8_rule_file_never_puts_its_bytes_in_an_error() -> TestResult {
     assert!(describe(&error).contains("not valid UTF-8"));
     let kept = swap_rules(&fake.yr, current, dir.path(), &Limits::default());
     assert_eq!(kept.compiled, current_file);
+    Ok(())
+}
+
+
+#[test]
+fn compile_warnings_are_disabled_so_a_valid_set_is_not_cut_or_refused() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    write_rule(dir.path(), "a.yar", EICAR_RULE)?;
+    let fake = fixture(WARN_YR)?;
+    let limits = Limits {
+        max_output_bytes: TWO,
+        ..Limits::default()
+    };
+    let rules = load_rules(&fake.yr, dir.path(), &limits)?;
+    assert!(rules.compiled.is_file());
     Ok(())
 }
