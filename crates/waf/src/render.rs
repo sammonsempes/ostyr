@@ -90,14 +90,14 @@ pub fn guard_handlers(crowdsec: bool) -> Vec<Handle> {
 }
 
 
-/// The bouncer app: loopback URLs from consts, the key left to Caddy's replacer, and fail open on a failure of the local API or AppSec.
+/// The bouncer app: loopback URLs from consts, the key left to Caddy's replacer, and fail closed (500) on a failure of the local API or AppSec.
 pub fn crowdsec_app() -> CrowdsecApp {
     CrowdsecApp {
         api_url: LAPI_URL,
         api_key: API_KEY_PLACEHOLDER,
         appsec_url: APPSEC_URL,
         enable_hard_fails: false,
-        appsec_fail_open: true,
+        appsec_fail_open: false,
         appsec_max_body_bytes: APPSEC_MAX_BODY_BYTES,
         appsec_timeout: APPSEC_TIMEOUT,
     }

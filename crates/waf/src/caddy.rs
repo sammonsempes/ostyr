@@ -103,7 +103,7 @@ pub struct AdminConfig {
 }
 
 
-/// The bouncer's app: fail open and loud when the local API or AppSec is down (`enable_hard_fails` and `appsec_fail_open`).
+/// The bouncer's app: fail closed when the local API or AppSec is down (`appsec_fail_open` false), no hard fail at load (`enable_hard_fails` false).
 #[derive(Debug, Serialize)]
 pub struct CrowdsecApp {
     pub api_url: &'static str,

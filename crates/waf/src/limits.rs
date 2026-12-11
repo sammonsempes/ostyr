@@ -104,7 +104,7 @@ pub const APPSEC_HANDLER: &str = "appsec";
 
 
 /// Request body bytes the bouncer forwards to AppSec at most.
-pub const APPSEC_MAX_BODY_BYTES: u64 = 1_048_576;
+pub const APPSEC_MAX_BODY_BYTES: u64 = 16_384;
 
 
 pub const APPSEC_TIMEOUT: &str = "2s";

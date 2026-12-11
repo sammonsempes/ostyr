@@ -1,7 +1,9 @@
 use serde_json::{json, Value};
 use std::error::Error;
 use waf::error::WafError;
-use waf::limits::{API_KEY_PLACEHOLDER, APPSEC_PORT, APPSEC_URL, CROWDSEC_ADDRESS, KEY_FILE, KEY_STAND_IN, LAPI_PORT, LAPI_URL};
+use waf::limits::{
+    API_KEY_PLACEHOLDER, APPSEC_MAX_BODY_BYTES, APPSEC_PORT, APPSEC_URL, CROWDSEC_ADDRESS, KEY_FILE, KEY_STAND_IN, LAPI_PORT, LAPI_URL,
+};
 use waf::model::Budget;
 use waf::order::TOO_MANY_BYTES;
 use waf::render::{render_text, render_text_capped};
@@ -20,7 +22,10 @@ const ANSWER_ROUTES: usize = 2;
 const THIRD_ROUTE: usize = 2;
 
 
-const BODY_CAP: u64 = 1_048_576;
+const BODY_CAP: u64 = 16_384;
+
+
+const CORE_API_BODY_LIMIT_BYTES: u64 = 16_384;
 
 
 fn routes() -> Value {
@@ -77,7 +82,7 @@ fn the_consts_name_the_crowdsec_address_and_the_ports_they_are_refused_for() -> 
 
 
 #[test]
-fn enabled_renders_the_bouncer_app_with_the_crowdsec_urls_fail_open_and_the_key_placeholder_only() -> Result<(), Box<dyn Error>> {
+fn enabled_renders_the_bouncer_app_with_the_crowdsec_urls_fail_closed_and_the_key_placeholder_only() -> Result<(), Box<dyn Error>> {
     let value = rendered_value(&text_with(Some(json!({"enabled": true}))))?;
     let app = value.pointer("/apps/crowdsec").ok_or("no crowdsec app")?;
     assert_eq!(app.get("api_url").and_then(Value::as_str), Some(LAPI_URL));
@@ -87,7 +92,7 @@ fn enabled_renders_the_bouncer_app_with_the_crowdsec_urls_fail_open_and_the_key_
     let text = serde_json::to_string(&value)?;
     assert!(!text.contains("CROWDSEC_API_KEY") && !text.contains(KEY_STAND_IN) && !text.contains("127.0.0.1:8081"));
     assert_eq!(app.get("enable_hard_fails"), Some(&json!(false)));
-    assert_eq!(app.get("appsec_fail_open"), Some(&json!(true)));
+    assert_eq!(app.get("appsec_fail_open"), Some(&json!(false)));
     assert_eq!(app.get("appsec_max_body_bytes"), Some(&json!(BODY_CAP)));
     assert_eq!(app.get("appsec_timeout"), Some(&json!("2s")));
     Ok(())
@@ -194,5 +199,12 @@ fn the_byte_budget_is_exact_with_the_guard_handlers() -> Result<(), Box<dyn Erro
     let short = render_text_capped(&text, &budget(total - 1))?;
     let refusals: Vec<(usize, &str)> = short.refused.iter().map(|refusal| (refusal.index, refusal.reason)).collect();
     assert_eq!(refusals, vec![(THIRD_ROUTE, TOO_MANY_BYTES)]);
+    Ok(())
+}
+
+
+#[test]
+fn the_appsec_body_cap_equals_the_core_api_body_limit_literal_pin() -> Result<(), Box<dyn Error>> {
+    assert_eq!(APPSEC_MAX_BODY_BYTES, CORE_API_BODY_LIMIT_BYTES);
     Ok(())
 }
