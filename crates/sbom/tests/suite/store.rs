@@ -1,13 +1,8 @@
-#[path = "common/fake_store.rs"]
-mod fake_store;
-#[path = "common/types.rs"]
-mod types;
-
-
-use fake_store::{
+use crate::fake_store::{
     answering, failing, fixture, meta, scope, signed, store_with, trusted, FIRST, KEY_ID, NOW, SECOND, SECRET_KEY, SEED, SEED_LENGTH,
     STATUS_NOT_FOUND, STATUS_OK,
 };
+use crate::types::TestResult;
 use sbom::error::{SigningError, StoreError};
 use sbom::model::{DocumentSignature, HttpResponse, Limits, StoreMethod};
 use sbom::store::{
@@ -17,7 +12,6 @@ use sbom::store::{
 use sbom::types::{HttpFn, TrustedKeys};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use types::TestResult;
 
 
 const REDIRECT: u16 = 301;

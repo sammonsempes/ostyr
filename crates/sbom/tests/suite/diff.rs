@@ -1,19 +1,15 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use sbom::convert::to_packages;
 use sbom::diff::diff;
 use sbom::error::DiffError;
 use sbom::model::{Limits, Sbom};
 use sbom::parse::parse_cyclonedx;
 use std::io::Cursor;
-use types::TestResult;
 use vuln_match::matcher::match_inventory;
 use vuln_match::osv::parse_record;
 
 
-const FIXTURE: &str = include_str!("fixtures/syft-debian.cdx.json");
+const FIXTURE: &str = include_str!("../fixtures/syft-debian.cdx.json");
 
 
 const PACKAGES_FROM_FIXTURE: usize = 5;

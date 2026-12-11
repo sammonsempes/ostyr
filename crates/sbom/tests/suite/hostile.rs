@@ -1,16 +1,12 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use sbom::error::SbomError;
 use sbom::model::{Limits, Sbom};
 use sbom::parse::parse_cyclonedx;
 use std::error::Error;
 use std::io::Cursor;
-use types::TestResult;
 
 
-const FIXTURE: &str = include_str!("fixtures/syft-debian.cdx.json");
+const FIXTURE: &str = include_str!("../fixtures/syft-debian.cdx.json");
 
 
 const HUGE: usize = 1_000_000;

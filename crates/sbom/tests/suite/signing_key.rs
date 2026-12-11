@@ -1,8 +1,4 @@
-#![cfg(unix)]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_config::secret_file::SecretFileError;
 use sbom::error::SigningError;
 use sbom::signing::{load_signing_key, open_regular};
@@ -10,7 +6,6 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const SEED_LENGTH: usize = 32;

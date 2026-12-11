@@ -1,8 +1,4 @@
-#![cfg(unix)]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_config::load::load_file;
 use core_config::secret_file::SecretFileError;
 use sbom::error::{SigningError, StoreError};
@@ -12,7 +8,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use tempfile::tempdir;
-use types::TestResult;
 
 
 const PRIVATE_MODE: u32 = 0o600;

@@ -1,9 +1,5 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use sbom::purl::text_is_hostile;
-use types::TestResult;
 use unicode_general_category::{get_general_category, GeneralCategory};
 
 

@@ -1,10 +1,6 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use sbom::model::Outcome;
 use sbom::purl::classify;
-use types::TestResult;
 
 
 fn package_of(purl: &str, version: Option<&str>) -> Option<(String, String, String)> {

@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use sbom::diff::diff;
 use sbom::error::SbomError;
 use sbom::limits::MAX_EXTERNAL_REFS;
@@ -9,13 +6,12 @@ use sbom::model::{Limits, Sbom};
 use sbom::parse::{parse_cyclonedx, parse_document};
 use sbom::spdx::parse_spdx;
 use std::io::Cursor;
-use types::TestResult;
 
 
-const SPDX_FIXTURE: &str = include_str!("fixtures/syft-debian.spdx.json");
+const SPDX_FIXTURE: &str = include_str!("../fixtures/syft-debian.spdx.json");
 
 
-const CDX_FIXTURE: &str = include_str!("fixtures/syft-debian.cdx.json");
+const CDX_FIXTURE: &str = include_str!("../fixtures/syft-debian.cdx.json");
 
 
 const TENANT: &str = "tenant-a";

@@ -1,7 +1,4 @@
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use core_audit::log::{append, genesis_log};
 use core_config::reload::{current_config, reload, ReloadContext, ReloadOutcome};
 use core_config::types::SharedAuditFn;
@@ -11,7 +8,6 @@ use std::fs;
 use std::io;
 use std::path::PathBuf;
 use tempfile::TempDir;
-use types::TestResult;
 
 
 const MIN_HELPERS: usize = sbom::limits::HELPERS_PER_RUN;
