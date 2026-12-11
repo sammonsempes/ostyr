@@ -1,9 +1,10 @@
 use crate::store::STORE_DEADLINE;
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::error::ConfigError;
-use core_config::load::load_file;
+use core_config::parse::parse_document;
 use core_config::reload::{open_engine, ReloadContext, ReloadEngine};
 use core_config::trusted_dir::{open_trusted_dir, TrustedDirError};
+use core_config::trusted_file::read_trusted_utf8;
 use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
 use core_pg::scope::tenant_scope;
 use serde::Deserialize;
@@ -96,8 +97,8 @@ pub fn validate_settings(settings: &PostureSettings) -> Result<(), ConfigError> 
         STORE_DEADLINE.as_secs(),
         MAX_STATEMENT_DEADLINE_SECONDS,
     )?;
-    if settings.deadline_seconds > settings.interval_seconds {
-        Err(setting_error("deadline_seconds", "must not exceed interval_seconds"))
+    if settings.deadline_seconds >= settings.interval_seconds {
+        Err(setting_error("deadline_seconds", "must be below interval_seconds"))
     } else {
         Ok(())
     }
@@ -116,8 +117,16 @@ pub fn start_only_changed(baseline: &PostureSettings, current: &PostureSettings)
 }
 
 
+pub const MAX_SETTINGS_BYTES: u64 = 65_536;
+
+
+/// One read through the trusted-file check (owner, mode, link count, symlink, size), as the declarations file.
 pub fn load_settings(file: &Path) -> Result<PostureSettings, ConfigError> {
-    let settings: PostureSettings = load_file(file)?;
+    let text = read_trusted_utf8(file, MAX_SETTINGS_BYTES).map_err(|refusal| ConfigError::WatchedFile {
+        file: file.display().to_string(),
+        reason: refusal.to_string(),
+    })?;
+    let settings: PostureSettings = parse_document(&text, &file.display().to_string())?;
     validate_settings(&settings)?;
     Ok(settings)
 }

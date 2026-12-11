@@ -12,16 +12,21 @@ const SERVICE_UID: u32 = 65_534;
 const UID_COUNT: usize = 4;
 
 
+const SERVICE_GROUP: u32 = 100;
+
+
 const NOT_UTF8: [u8; 2] = [0xff, 0xfe];
 
 
-const STATUS: &str = "Name:\tposture\nUid:\t65534\t65534\t65534\t65534\nGid:\t65534\t65534\t65534\t65534\n\
+const STATUS: &str = "Name:\tposture\nUid:\t65534\t65534\t65534\t65534\nGid:\t65534\t65534\t65534\t65534\nGroups:\t65534 100\n\
 CapInh:\t0000000000000000\nCapPrm:\t0000000000000000\nCapEff:\t0000000000000000\nCapBnd:\t000001ffffffffff\nCapAmb:\t0000000000000000\n";
 
 
 fn plain() -> Privilege {
     Privilege {
         uids: [SERVICE_UID; UID_COUNT],
+        gids: [SERVICE_UID; UID_COUNT],
+        groups: vec![SERVICE_UID, SERVICE_GROUP],
         effective: 0,
         permitted: 0,
         ambient: 0,
@@ -51,6 +56,48 @@ fn a_zero_id_in_any_of_the_four_positions_is_refused_as_root() -> TestResult {
 }
 
 
+const GID_POSITIONS: [&str; UID_COUNT] = ["real", "effective", "saved", "filesystem"];
+
+
+#[test]
+fn a_zero_group_in_any_of_the_four_positions_is_refused_by_position() -> TestResult {
+    (0..UID_COUNT).for_each(|position| {
+        let mut gids = [SERVICE_UID; UID_COUNT];
+        gids.iter_mut().skip(position).take(1).for_each(|gid| *gid = 0);
+        let expected = GID_POSITIONS.get(position).copied();
+        assert!(matches!(
+            check_privilege(&Privilege { gids, ..plain() }),
+            Err(PrivilegeError::RootGroup { position: found }) if Some(found) == expected
+        ));
+    });
+    Ok(())
+}
+
+
+#[test]
+fn a_zero_supplementary_group_is_refused_wherever_it_sits() -> TestResult {
+    [vec![0], vec![SERVICE_GROUP, 0], vec![0, SERVICE_GROUP]].into_iter().for_each(|groups| {
+        assert!(matches!(
+            check_privilege(&Privilege { groups, ..plain() }),
+            Err(PrivilegeError::RootGroup { position: "supplementary" })
+        ));
+    });
+    assert!(check_privilege(&Privilege {
+        groups: Vec::new(),
+        ..plain()
+    })
+    .is_ok());
+    let parsed = parse_status(&STATUS.replace("Groups:\t65534 100", "Groups:\t"))?;
+    assert!(parsed.groups.is_empty());
+    let zero = parse_status(&STATUS.replace("Groups:\t65534 100", "Groups:\t100 0"))?;
+    assert!(matches!(
+        check_privilege(&zero),
+        Err(PrivilegeError::RootGroup { position: "supplementary" })
+    ));
+    Ok(())
+}
+
+
 #[test]
 fn a_capability_set_that_is_not_empty_is_refused_by_name() -> TestResult {
     assert!(matches!(
@@ -76,6 +123,10 @@ fn a_status_with_a_missing_or_garbled_line_is_refused() -> TestResult {
         STATUS.replace("Uid:\t65534\t65534\t65534\t65534", "Uid:\t65534\t65534\t65534"),
         STATUS.replace("Uid:\t65534\t65534\t65534\t65534", "Uid:\t65534\t65534\t65534\tx"),
         STATUS.replace("CapEff:\t0000000000000000", "CapEff:\tzz"),
+        STATUS.replace("Gid:\t65534\t65534\t65534\t65534\n", ""),
+        STATUS.replace("Gid:\t65534\t65534\t65534\t65534", "Gid:\t65534\t65534\tx\t65534"),
+        STATUS.replace("Groups:\t65534 100\n", ""),
+        STATUS.replace("Groups:\t65534 100", "Groups:\t65534 x"),
         STATUS.replace("CapPrm:\t0000000000000000\n", ""),
         STATUS.replace("CapAmb:\t0000000000000000\n", ""),
     ];

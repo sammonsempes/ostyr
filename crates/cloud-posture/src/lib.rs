@@ -8,6 +8,8 @@ pub mod backend;
 pub mod bounds;
 #[cfg(unix)]
 pub mod credential;
+#[cfg(unix)]
+pub mod cycle;
 pub mod declarations;
 #[cfg(unix)]
 pub mod declared;
