@@ -29,6 +29,7 @@ intel-feeds = { version = "0.0.0", path = "../intel-feeds" }
 metric-alerts = { version = "0.0.0", path = "../metric-alerts" }
 metrics-ingest = { version = "0.0.0", path = "../metrics-ingest" }
 oncall = { version = "0.0.0", path = "../oncall" }
+phishing-report = { version = "0.0.0", path = "../phishing-report" }
 remote-shell = { version = "0.0.0", path = "../remote-shell" }
 response-playbooks = { version = "0.0.0", path = "../response-playbooks" }
 risk-score = { version = "0.0.0", path = "../risk-score" }

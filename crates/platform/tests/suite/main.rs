@@ -28,6 +28,10 @@ mod metrics_otlp;
 mod otlp_secrets;
 mod parse;
 mod permits;
+#[cfg(unix)]
+mod phishing;
+#[cfg(unix)]
+mod phishing_binary;
 mod serving;
 mod silences;
 mod single_read;

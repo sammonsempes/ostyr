@@ -5371,6 +5371,7 @@ dependencies = [
  "oncall",
  "opentelemetry-proto",
  "pg-fake",
+ "phishing-report",
  "prost",
  "rcgen",
  "remote-shell",

@@ -26,4 +26,5 @@ pub enum Module {
     Sla,
     Intel,
     Cost,
+    Phishing,
 }
