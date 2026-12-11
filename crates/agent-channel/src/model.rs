@@ -1010,6 +1010,30 @@ pub const MAX_DESKTOP_CLAIM_BYTES: usize = 36;
 pub const MAX_DESKTOP_GRANT_BYTES: usize = 549;
 
 
+/// Seconds the agent waits for the whole claim call (ready plus reply) before it fails.
+pub const DESKTOP_REPLY_SECONDS: u64 = 10;
+
+
+/// Longest device token the client accepts, equal to remote-desktop `MAX_TOKEN_BYTES` (pinned by a test).
+pub const MAX_DESKTOP_TOKEN_BYTES: usize = 512;
+
+
+/// Length of the per-session password: 32 lowercase hexadecimal characters.
+pub const DESKTOP_PASSWORD_LENGTH: usize = 32;
+
+
+/// The only text a refused claim carries on the agent side: the server's message never reaches an error.
+pub const DESKTOP_CLIENT_REFUSED_TEXT: &str = "desktop claim refused";
+
+
+/// The credentials of one claimed session; `Debug` is redacted by `SecretString`.
+#[derive(Debug)]
+pub struct DesktopGranted {
+    pub device_token: SecretString,
+    pub password: SecretString,
+}
+
+
 /// Pending desktop sessions of the whole server.
 pub const MAX_DESKTOP_SESSIONS: usize = 64;
 

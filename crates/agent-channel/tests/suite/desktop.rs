@@ -596,7 +596,7 @@ async fn a_malformed_claim_is_refused_before_the_gate_and_keeps_the_entry() -> T
 
 
 #[tokio::test]
-async fn unknown_foreign_expired_used_and_concurrent_claims_share_one_refusal() -> TestResult {
+async fn unknown_foreign_expired_and_used_claims_share_one_refusal() -> TestResult {
     init_logging()?;
     let rig = rig();
     order(&rig, &agent(), SESSION, ConsentRule::Required)?;

@@ -7,6 +7,7 @@ pub mod blocking;
 pub mod client;
 pub mod commands;
 pub mod desktop;
+pub mod desktop_client;
 pub mod error;
 pub mod identity;
 pub mod limits;
