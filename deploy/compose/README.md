@@ -41,6 +41,8 @@ crowdsec:
 
 The shipped profile only detects: it records alerts and takes no decision, so a CRS match is logged and not blocked (blocking mode and the ban profile are a separate decision). A ban made by hand (`docker compose exec crowdsec cscli decisions add --ip <address>`) is enforced at the WAF within the bouncer's ticker (10 seconds).
 
+The `crowdsec` health check also sends one unauthenticated `GET /` to AppSec and requires its `401 Unauthorized`, so an AppSec that accepts connections and never answers turns the container `unhealthy` within 30 failed probes (about 5 minutes). It proves that AppSec serves HTTP, not that it inspects requests (a saturated AppSec still answers 401 while bouncer requests wait 2 s and pass). The container health reaches no alert: it shows in `docker ps` and `docker compose ps` only. Each probe adds one `missing API key` line from 172.29.75.11 to the crowdsec log (capped at 3 files of 10 MB).
+
 Licence note for the build: the hub collections are fetched at build time from the CrowdSec hub on the customer's host. The MaxMind GeoLite2 databases (end user licence, not AGPL-compatible) are never shipped by Ostyr and are not pulled by the nine shipped collections; an operator who adds a collection that needs them downloads them on the host under MaxMind's licence.
 
 ### Per-source connection cap in front of the WAF

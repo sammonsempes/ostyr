@@ -464,7 +464,7 @@ readonly WAFLOG_KEEP_SUM=f7847c0ad799e4ed18bb781123bc908eb9410f7ce99c97025211c69
 readonly CROWDSEC_CADDY_DIGEST=c301ed1b22e6e9cfca451b331bc6de29a82142cc0b483a061f066ab21021ae43
 readonly CROWDSEC_NON_SYSLOG_DIGEST=c6bedb0ece5b5ff6db07a4babee4d5e936e161898432bfaf754743bb936845bf
 readonly CROWDSEC_INIT_SUM=240477446a952b0688c55d3f377e10310b973a7ffb022214a09290ea5938ddc9
-readonly CROWDSEC_HEALTH_SUM=874bffefd818f421d20b61dc4cca04ea0bc342d881e4f13e19e17d617196fc7f
+readonly CROWDSEC_HEALTH_SUM=1319d4d1679ade4c02d4dd7eb89307933e1651b7503f402c5327fb13579538b1
 
 crowdsec_has() {
     named_service crowdsec | grep -q -- "$1"
@@ -477,10 +477,10 @@ crowdsecinit_has() {
 crowdsec_is_hardened() {
     crowdsec_has '^    image: ostyr-crowdsec:local$' && crowdsec_has '^    pull_policy: never$' && crowdsec_has '^    restart: unless-stopped$' && crowdsec_has '^    read_only: true$' \
         && crowdsec_has '^    user: 61182:61182$' && crowdsec_has '^    cap_drop: \[ALL\]$' && crowdsec_has '^    security_opt: \["no-new-privileges:true"\]$' \
-        && [[ "$(named_service crowdsec | sed -n '/^    depends_on:$/,/^    sysctls:$/p')" == $'    depends_on:\n      crowdsecinit:\n        condition: service_completed_successfully\n      waflogkeep:\n        condition: service_healthy\n    group_add: ["61183"]\n    sysctls:' ]] \
+        && [[ "$(named_service crowdsec | sed -n '/^    depends_on:$/,/^    sysctls:$/p')" == $'    depends_on:\n      crowdsecinit:\n        condition: service_completed_successfully\n      waflogkeep:\n        condition: service_healthy\n    group_add: ["61183"]\n    logging:\n      driver: json-file\n      options:\n        max-size: 10m\n        max-file: 3\n    sysctls:' ]] \
         && [[ "$(service_items crowdsec sysctls)" == '      - net.ipv4.ip_forward=0' && "$(service_items crowdsec tmpfs)" == '      - /tmp' ]] \
         && [[ "$(named_service crowdsec | sed -n '/^    volumes:$/,/^    tmpfs:$/p')" == $'    volumes:\n      - ./config/crowdsec-health.sh:/etc/ostyr-crowdsec/health.sh:ro\n      - ./config/crowdsec-mode.yaml:/etc/crowdsec/appsec-configs/ostyr-mode.yaml:ro\n      - type: volume\n        source: crowdsecstate\n        target: /var/lib/ostyr-crowdsec-state/db\n        volume:\n          subpath: db\n      - type: volume\n        source: waflog\n        target: /var/log/caddy\n        read_only: true\n        volume:\n          nocopy: true\n    tmpfs:' ]] \
-        && [[ "$(named_service crowdsec | sed -n '/^    healthcheck:$/,$p')" == $'    healthcheck:\n      test: ["CMD", "/bin/bash", "/etc/ostyr-crowdsec/health.sh"]\n      interval: 10s\n      timeout: 10s\n      retries: 30\n      start_period: 60s' ]] \
+        && [[ "$(named_service crowdsec | sed -n '/^    healthcheck:$/,$p')" == $'    healthcheck:\n      test: ["CMD", "/usr/bin/timeout", "-k", "1", "7", "/bin/bash", "/etc/ostyr-crowdsec/health.sh"]\n      interval: 10s\n      timeout: 10s\n      retries: 30\n      start_period: 60s' ]] \
         && ! crowdsec_has 'cap_add' && ! crowdsec_has '^    secrets:' && ! crowdsec_has '^    ports:' && ! crowdsec_has 'network_mode' && ! crowdsec_has 'extra_hosts' && ! crowdsec_has 'privileged' \
         && ! crowdsec_has 'environment' && ! crowdsec_has 'profiles' && ! crowdsec_has 'command' && ! crowdsec_has '^      default:'
 }
@@ -518,6 +518,19 @@ crowdsec_mode_files_are_pinned() {
         && [[ "$(grep -c 'crowdsec-mode' "$COMPOSE_FILE")" -eq 1 ]]
 }
 
+crowdsec_probe_is_pinned() {
+    local health="$1" timeout_seconds
+    timeout_seconds="$(named_service crowdsec | sed -n 's/^      timeout: \([0-9]*\)s$/\1/p')"
+    grep -qxF 'readonly APPSEC_ADDRESS=172.29.75.11' <<<"$health" && grep -qxF 'readonly APPSEC_PORT=7422' <<<"$health" \
+        && grep -qxF 'readonly PROBE_SECONDS=4' <<<"$health" && grep -qxF 'readonly PROBE_MAX_BYTES=64' <<<"$health" \
+        && grep -qxF "readonly PROBE_REQUEST=\$'GET / HTTP/1.1\\r\\nHost: 172.29.75.11\\r\\nConnection: close\\r\\n\\r\\n'" <<<"$health" \
+        && grep -qxF "readonly PROBE_ANSWER=\$'HTTP/1.1 401 Unauthorized\\r'" <<<"$health" \
+        && grep -qxF 'exec 3<>"/dev/tcp/$APPSEC_ADDRESS/$APPSEC_PORT"' <<<"$health" && grep -qxF 'echo -n "$PROBE_REQUEST" >&3' <<<"$health" \
+        && grep -qxF 'IFS= read -r -t "$PROBE_SECONDS" -n "$PROBE_MAX_BYTES" answer <&3' <<<"$health" && grep -qxF '[ "$answer" = "$PROBE_ANSWER" ]' <<<"$health" \
+        && [[ "$(grep -c '/dev/tcp' <<<"$health")" -eq 1 && "$(grep -c 'read ' <<<"$health")" -eq 1 && "$(grep -c 'API-Key\|X-Crowdsec' <<<"$health")" -eq 0 ]] \
+        && [[ "$timeout_seconds" -gt 8 ]]
+}
+
 crowdsec_scripts_are_pinned() {
     local init health
     init="$(cat "$CROWDSEC_INIT_FILE")"
@@ -527,7 +540,8 @@ crowdsec_scripts_are_pinned() {
         && [[ "$(grep -c 'cscli bouncers add' <<<"$init")" -eq 1 && "$(grep -c 'machines add --auto 2>&1 >/dev/null' <<<"$init")" -eq 1 ]] \
         && grep -qF 'refusing to register it again' <<<"$init" && ! grep -q -e 'echo.*KEY' -e 'cat "\$KEY' -e '--key' -e 'printf' -e 'set -x' <<<"$init" \
         && [[ "$(sed -n '2p' "$CROWDSEC_HEALTH_FILE")" == 'exec >/dev/null 2>&1' ]] && ! grep -q -e 'bouncer.key' -e 'bouncers add' -e 'cat ' -e 'set -x' <<<"$health" \
-        && grep -qxF '[ "$age" -le "$MAX_PULL_AGE_SECONDS" ]' <<<"$health" && grep -qxF 'readonly MAX_PULL_AGE_SECONDS=120' <<<"$health"
+        && grep -qxF '[ "$age" -le "$MAX_PULL_AGE_SECONDS" ]' <<<"$health" && grep -qxF 'readonly MAX_PULL_AGE_SECONDS=120' <<<"$health" \
+        && crowdsec_probe_is_pinned "$health"
 }
 
 waflogkeep_has() {
@@ -553,7 +567,8 @@ waflog_is_pinned() {
         fi
     done
     [[ "$members" == 'crowdsec waf waflogkeep ' && "$(grep -c '^        source: waflog$' "$COMPOSE_FILE")" -eq 3 && "$(grep -c '^  waflog:$' "$COMPOSE_FILE")" -eq 1 ]] \
-        && [[ "$(grep -c 'logging:' "$COMPOSE_FILE")" -eq 1 && "$(named_service waf | sed -n '/^    logging:$/,/^    ports:$/p')" == "$logging" ]] \
+        && [[ "$(grep -c 'logging:' "$COMPOSE_FILE")" -eq 2 && "$(named_service waf | sed -n '/^    logging:$/,/^    ports:$/p')" == "$logging" ]] \
+        && [[ "$(named_service crowdsec | sed -n '/^    logging:$/,/^    sysctls:$/p')" == $'    logging:\n      driver: json-file\n      options:\n        max-size: 10m\n        max-file: 3\n    sysctls:' ]] \
         && [[ "$(grep -c 'group_add' "$COMPOSE_FILE")" -eq 1 && "$(grep -c '^    group_add: \["61183"\]$' "$COMPOSE_FILE")" -eq 1 ]] \
         && [[ "$(grep -c 'waflog-keep' "$COMPOSE_FILE")" -eq 1 && "$(grep -c '/var/log/caddy' "$COMPOSE_FILE")" -eq 5 ]]
 }
