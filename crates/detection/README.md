@@ -19,7 +19,7 @@ retro:
     max_rows_to_read: 10000000000
 ```
 
-`retro.tenants` and the presence of the section are read at start only (a change is refused and audited); `reader` is read again on every reload. `retro` needs `sink: postgres`. `heartbeat_file` (optional, absolute, start-only) is touched at a bus-loop cycle boundary once a minute while the loop completes cycles and the retro thread runs, for `ostyr-healthcheck file-age`; put it on a tmpfs owned by the service user. The state directory `checkpoint_dir` is created `0700` and must belong to the service user: the service refuses a directory open to group or others, or one reached through a link.
+`retro.tenants` and the presence of the section are read at start only (a change is refused and audited); `reader` is read again on every reload. `retro` needs `sink: postgres`. `heartbeat_file` (optional, absolute, start-only) is touched at a bus-loop cycle boundary once a minute while the loop completes cycles whose bus fetch (and, with the PostgreSQL sink, alert commit) was answered and the retro thread runs, for `ostyr-healthcheck file-age`; put it on a tmpfs owned by the service user. The state directory `checkpoint_dir` is created `0700` and must belong to the service user: the service refuses a directory open to group or others, or one reached through a link.
 
 ## Stop bound
 

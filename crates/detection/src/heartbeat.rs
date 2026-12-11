@@ -1,11 +1,11 @@
 //! The liveness file of the service: touched from the bus loop's own cycle boundary, never from a timer thread.
 
 use crate::types::{NowFn, TouchFn};
-use core_config::heartbeat::{HeartbeatState, HEARTBEAT_PERIOD_SECONDS};
+use core_config::heartbeat::{next_verdict, round_start, round_verdict, HeartbeatState, Verdict, VerdictState, HEARTBEAT_PERIOD_SECONDS};
+use siem_ingest::types::SharedRecord;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, PoisonError};
 use std::time::{Instant, SystemTime};
 
 
@@ -25,11 +25,12 @@ pub struct Pulse {
 }
 
 
-/// What one cycle boundary needs: the file (none means no heartbeat), the clock, the touch and whether the other essential loop still runs.
+/// What one cycle boundary needs: the file (none means no heartbeat), the clock, the touch, the round's record and whether the other essential loop still runs.
 pub struct Beating {
     pub path: Option<PathBuf>,
     pub now: Box<NowFn>,
     pub touch: TouchFn,
+    pub record: SharedRecord,
     pub retro_ended: Option<Arc<AtomicBool>>,
 }
 
@@ -59,19 +60,27 @@ pub fn pulse_due(pulse: Pulse, now_ms: u64) -> bool {
 }
 
 
-/// One cycle boundary: touches when due and the retro thread has not ended; a failed touch is logged on change and counted, never returned.
-pub fn pulse_once(pulse: Pulse, beating: &Beating) -> Pulse {
+/// One cycle boundary: touches when the verdict is `Reached`, a touch is due and the retro thread has not ended; a failed touch is counted, never returned.
+pub fn pulse_once(pulse: Pulse, beating: &Beating, verdict: Verdict) -> Pulse {
     let counted = Pulse {
         calls: pulse.calls.saturating_add(1),
         ..pulse
     };
     let (now_ms, wall) = (beating.now)();
     match &beating.path {
-        Some(path) if pulse_due(counted, now_ms) && retro_alive(beating) => Pulse {
+        Some(path) if verdict == Verdict::Reached && pulse_due(counted, now_ms) && retro_alive(beating) => Pulse {
             state: (beating.touch)(path, wall, counted.state),
             last_ms: Some(now_ms),
             ..counted
         },
         _ => counted,
     }
+}
+
+
+/// The boundary of the loop: the finished round's record (reset for the next) gives the verdict, then the pulse.
+pub fn boundary(pulse: Pulse, verdicts: VerdictState, beating: &Beating) -> (Pulse, VerdictState) {
+    let round = std::mem::replace(&mut *beating.record.lock().unwrap_or_else(PoisonError::into_inner), round_start());
+    let adopted = next_verdict(verdicts, round_verdict(&round, verdicts.verdict));
+    (pulse_once(pulse, beating, adopted.verdict), adopted)
 }

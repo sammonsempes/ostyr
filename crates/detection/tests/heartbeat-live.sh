@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Usage: crates/detection/tests/heartbeat-live.sh <lab-state-dir> <setup|health|restart|attacks|stuck>
+# Usage: crates/detection/tests/heartbeat-live.sh <lab-state-dir> <setup|health|restart|attacks|stuck|verdict>
 # Live proof of the T1170 heartbeat on an ubuntu-docker lab (LAB_PROFILE=ubuntu-docker lab/up.sh <task>): the musl ostyr-detect and ostyr-healthcheck run in
 # alpine containers beside a NATS JetStream container; a bind-mounted or tmpfs heartbeat directory is read back through ostyr-healthcheck file-age.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-lab_state="${1:?usage: heartbeat-live.sh <lab-state-dir> <setup|health|restart|attacks|stuck>}"
+lab_state="${1:?usage: heartbeat-live.sh <lab-state-dir> <setup|health|restart|attacks|stuck|verdict>}"
 phase="${2:?phase}"
 read -r _ vm_user vm_address < <(awk '$1 == "ubuntu"' "$lab_state/vms.txt")
 [[ -n "$vm_address" ]] || { echo "an ubuntu-docker lab is required in $lab_state/vms.txt" >&2; exit 2; }
@@ -213,6 +213,93 @@ stuck)
     check "full: commit stuck, file stale" stale "$(probe full)"
     check "full: still running" running "$(state_of full)"
     echo "  retry lines: $(docker logs det-full 2>&1 | grep -ci 'retry\|failed' || true)"
+    ;;
+verdict)
+    echo "--- F046G: the touch follows the NATS and PostgreSQL verdict (service in the NATS container's network namespace: DROP on its loopback port, DROP of the PostgreSQL address on its output)"
+    address() { docker inspect --format '{{.NetworkSettings.Networks.hbnet.IPAddress}}' "$1"; }
+    nats_pid() { docker inspect --format '{{.State.Pid}}' nats; }
+    nats_drop_on() { nsenter -t "$(nats_pid)" -n iptables -I INPUT -i lo -p tcp --dport 4222 -j DROP; }
+    nats_drop_off() { nsenter -t "$(nats_pid)" -n iptables -D INPUT -i lo -p tcp --dport 4222 -j DROP; }
+    drop_on() { nsenter -t "$(nats_pid)" -n iptables -I OUTPUT -d "$(address "$1")" -j DROP; }
+    drop_off() { nsenter -t "$(nats_pid)" -n iptables -D OUTPUT -d "$(address "$1")" -j DROP; }
+    launch_net() {
+        local name=$1
+        docker rm -f "det-$name" >/dev/null 2>&1 || true
+        docker run -d --name "det-$name" --network container:nats --user 10001:10001 -v /usr/local/bin/ostyr-detect:/ostyr-detect:ro \
+            -v /usr/local/bin/ostyr-healthcheck:/ostyr-healthcheck:ro -v "$work/$name/conf:/conf" -v "$work/$name/state:/state" -v "$work/$name/hb:/hb" \
+            alpine:3 /ostyr-detect /conf/detection.yaml >/dev/null
+    }
+    publish_ids() { nats_box pub "events.a" "{\"@timestamp\":\"2026-11-10T10:00:00Z\",\"ecs\":{\"version\":\"8.11\"},\"event\":{\"id\":\"$1-{{Count}}\",\"kind\":\"event\",\"category\":[\"process\"]},\"process\":{\"executable\":\"/usr/bin/whoami\"},\"host\":{\"name\":\"h1\"}}" --count "$2" >/dev/null; }
+    alert_count() { docker exec hbpg psql -U ostyr -d ostyr -tAc 'select count(*) from alerts' 2>&1 | tr -d ' \n' || true; }
+    echo "--- nats: DROP while serving, then restored"
+    prepare vnats /hb/beat
+    launch_net vnats
+    wait_for "vnats first touch" ok "probe vnats" 30
+    sleep 100
+    check "vnats idle stays healthy through 100 s" ok "$(probe vnats)"
+    nats_drop_on
+    wait_for "vnats NATS dropped: stale within max age plus backoff" stale "probe vnats" 120
+    echo "  log: $(docker logs det-vnats 2>&1 | grep -c 'bus fetch failed') bus fetch failed lines"
+    nats_drop_off
+    wait_for "vnats NATS back: healthy after one ok fetch" ok "probe vnats" 120
+    echo "--- postgres: idle healthy, alert commit, DROP with an alerting event, recovery"
+    nats_box stream add dead --subjects 'dead.events.*' --storage memory --retention limits --discard old --defaults >/dev/null 2>&1 || true
+    rm -rf /srv/hb-pg
+    mkdir -p /srv/hb-pg/certs
+    cd /srv/hb-pg
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout ca.key -out ca.pem -subj /CN=lab-ca -days 2 -addext basicConstraints=critical,CA:TRUE 2>/dev/null
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout certs/server.key -out server.csr -subj /CN=hbpg 2>/dev/null
+    printf 'subjectAltName=DNS:hbpg,DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n' >server.ext
+    openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out certs/server.crt -days 2 -extfile server.ext 2>/dev/null
+    chmod 755 certs
+    chown 999:999 certs/server.key
+    chmod 600 certs/server.key
+    chmod 644 certs/server.crt
+    cd /
+    docker rm -f hbpg >/dev/null 2>&1 || true
+    docker run -d --name hbpg --network hbnet -e POSTGRES_USER=ostyr -e POSTGRES_PASSWORD=labpassword -e POSTGRES_DB=ostyr -v /srv/hb-pg/certs:/certs:ro \
+        postgres:16 -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key >/dev/null
+    wait_for "hbpg ready" accepting "docker exec hbpg pg_isready -U ostyr -d ostyr -h 127.0.0.1 | grep -o accepting || true" 40
+    prepare vpg /hb/beat
+    cp /srv/hb-pg/ca.pem "$work/vpg/conf/ca.pem"
+    printf 'labpassword' >"$work/vpg/conf/pg.pass"
+    chown 10001:10001 "$work/vpg/conf/pg.pass"
+    chmod 600 "$work/vpg/conf/pg.pass"
+    printf 'sink: postgres\npostgres:\n  host: hbpg\n  port: 5432\n  database: ostyr\n  user: ostyr\n  password_file: /conf/pg.pass\n  ca_file: /conf/ca.pem\n  connect_timeout_secs: 2\n' >>"$work/vpg/conf/detection.yaml"
+    launch_net vpg
+    wait_for "vpg first touch" ok "probe vpg" 30
+    sleep 100
+    check "vpg idle stays healthy through 100 s with no alert yet" ok "$(probe vpg)"
+    publish_ids first 2
+    wait_for "vpg alert committed" yes "[[ \"\$(alert_count)\" =~ ^[1-9][0-9]*\$ ]] && echo yes || echo no" 30
+    sleep 70
+    check "vpg healthy after a committed alert" ok "$(probe vpg)"
+    stored_before="$(alert_count)"
+    drop_on hbpg
+    publish_ids second 2
+    wait_for "vpg PostgreSQL dropped with an alerting event: stale" stale "probe vpg" 120
+    drop_off hbpg
+    wait_for "vpg PostgreSQL back: healthy after the commit answers" ok "probe vpg" 150
+    check "vpg alerts of the DROP window stored after recovery" yes "$([[ "$(alert_count)" -gt "$stored_before" ]] && echo yes || echo "no $stored_before $(alert_count)")"
+    echo "--- dead-letter flood stays healthy while the stores answer"
+    nats_box pub events.a 'not json' --count 200 >/dev/null
+    sleep 90
+    check "vpg healthy through a dead-letter flood" ok "$(probe vpg)"
+    echo "  dead letters: $(nats_box stream info dead --json 2>&1 | grep -o '"messages": *[0-9]*' | head -1)"
+    echo "--- the ClickHouse reader of the retro thread refused (no ClickHouse in this lab: a closed port stands for revoked credentials): stays healthy"
+    prepare vretro /hb/beat
+    cp /srv/hb-pg/ca.pem "$work/vretro/conf/ca.pem"
+    printf 'labpassword' >"$work/vretro/conf/pg.pass"
+    printf 'reader' >"$work/vretro/conf/ch.pass"
+    chown 10001:10001 "$work/vretro/conf/pg.pass" "$work/vretro/conf/ch.pass"
+    chmod 600 "$work/vretro/conf/pg.pass" "$work/vretro/conf/ch.pass"
+    printf 'sink: postgres\npostgres:\n  host: hbpg\n  port: 5432\n  database: ostyr\n  user: ostyr\n  password_file: /conf/pg.pass\n  ca_file: /conf/ca.pem\n  connect_timeout_secs: 2\n' >>"$work/vretro/conf/detection.yaml"
+    printf 'retro:\n  tenants: [a]\n  reader:\n    url: "http://127.0.0.1:1"\n    user: reader\n    password_file: /conf/ch.pass\n    database: ostyr\n    timeout_ms: 5000\n    max_rows: 100\n    max_execution_seconds: 30\n    max_rows_to_read: 1000000\n' >>"$work/vretro/conf/detection.yaml"
+    launch_net vretro
+    wait_for "vretro first touch" ok "probe vretro" 30
+    sleep 120
+    check "vretro healthy while every ClickHouse read fails" ok "$(probe vretro)"
+    check "vretro running" running "$(state_of vretro)"
     ;;
 esac
 echo "failures: $failures"
