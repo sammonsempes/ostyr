@@ -327,3 +327,11 @@ pub type RootName = (String, std::ffi::CString);
 /// Receives each file the walk offers.
 #[cfg(target_os = "linux")]
 pub type VisitFn<'visit> = dyn FnMut(crate::scan_walk::ScanFile) + 'visit;
+
+
+/// Compiles the rules of a directory; production is `ndr::rules::load_rules`, a test double injects each failure.
+pub type LoadRulesFn = fn(&ndr::model::Yr, &Path, &ndr::model::Limits) -> Result<ndr::rules::Rules, ndr::error::NdrError>;
+
+
+/// Runs between the listing of a rule file and its open; a test double swaps the name there.
+pub type BetweenFn = fn(&OwnedFd, &std::ffi::CStr);
