@@ -1,5 +1,5 @@
 use crate::common::types::TestResult;
-use crate::hold::{endless, half_reply, join_guarded, stall};
+use crate::hold::{endless, half_reply, release_and_join, stall};
 use crate::stub::reply;
 use metric_alerts::fetch::{
     agent_for, class_text, default_timeout_ms, escape_param, fetch_points, left_of, load_fetch_settings, parse_line, parse_points, read_key,
@@ -371,8 +371,7 @@ fn a_reply_that_never_comes_hits_the_deadline() -> TestResult {
     let (release, held) = channel();
     let server = stall(bound, held);
     let outcome = fetch(port, DEADLINE)?;
-    release.send(())?;
-    join_guarded(server)?;
+    release_and_join(&release, server)?;
     assert!(matches!(outcome, Err(FetchError::Failed(InsertClass::Timeout))));
     Ok(())
 }
@@ -384,10 +383,20 @@ fn a_body_that_never_ends_hits_the_deadline() -> TestResult {
     let (release, held) = channel();
     let server = half_reply(bound, held);
     let outcome = fetch(port, DEADLINE)?;
-    release.send(())?;
-    join_guarded(server)?;
+    release_and_join(&release, server)?;
     let ended = matches!(outcome, Err(FetchError::Body(_)) | Err(FetchError::Failed(InsertClass::Timeout)));
     assert!(ended, "{outcome:?}");
+    Ok(())
+}
+
+
+#[test]
+fn a_release_after_the_server_ended_is_a_clean_end() -> TestResult {
+    let (release, held) = channel::<()>();
+    drop(held);
+    let server = std::thread::spawn(|| Ok(()));
+    assert!(release.send(()).is_err());
+    release_and_join(&release, server)?;
     Ok(())
 }
 
