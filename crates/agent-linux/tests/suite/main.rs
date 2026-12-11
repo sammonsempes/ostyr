@@ -35,6 +35,8 @@ mod scan_walk;
 mod sensor;
 mod settings;
 mod shell;
+#[cfg(target_os = "linux")]
+mod site_drain;
 mod spawn;
 mod spool;
 mod stop;

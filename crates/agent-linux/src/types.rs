@@ -1,9 +1,10 @@
 use crate::error::CapabilityError;
 use crate::error::IsolationError;
 use crate::error::SensorError;
+use crate::error::SourceError;
 use crate::model::{
-    CommandSpec, ExecProbeSettings, Failure, Follower, LinuxFile, MetricsSettings, OsquerySettings, Package, PackageList, PackageSkip,
-    PackagesSettings, Paths, SensorSettings, SourceSettings, UpdateSettings,
+    CommandSpec, Cursor, ExecProbeSettings, Failure, Follower, LinuxFile, MetricsSettings, OsquerySettings, Package, PackageList, PackageSkip,
+    PackagesSettings, Paths, SensorSettings, SourceSettings, StateDir, UpdateSettings,
 };
 use arc_swap::ArcSwap;
 use core_config::reload::ReloadEngine;
@@ -335,3 +336,27 @@ pub type LoadRulesFn = fn(&ndr::model::Yr, &Path, &ndr::model::Limits) -> Result
 
 /// Runs between the listing of a rule file and its open; a test double swaps the name there.
 pub type BetweenFn = fn(&OwnedFd, &std::ffi::CStr);
+
+
+/// A step run after a site outbox handle is opened and before it is judged; a test double swaps a name there.
+#[cfg(target_os = "linux")]
+pub type SiteHookFn = fn(&Path, crate::site_drain::Stage);
+
+
+/// Writes one cursor file through the state directory; a test double fails.
+#[cfg(target_os = "linux")]
+pub type CursorWriteFn = fn(&StateDir, &Path, Cursor) -> Result<(), SourceError>;
+
+
+/// The pause between two attempts to take an outbox lock; a test double does not sleep.
+#[cfg(target_os = "linux")]
+pub type LockPauseFn = fn();
+
+
+/// A refusal word: fixed text, never a path or a byte of the collector's files.
+#[cfg(target_os = "linux")]
+pub type Fault = &'static str;
+
+
+#[cfg(target_os = "linux")]
+pub type Resolved = (&'static crate::site_drain::SiteKind, Result<Option<u32>, Fault>);
