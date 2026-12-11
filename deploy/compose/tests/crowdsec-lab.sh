@@ -28,6 +28,10 @@ readonly BIG_BODY_BYTES=2097152
 readonly MID_BODY_BYTES=900000
 readonly HEALTH_AGE_ATTEMPTS=40
 readonly CAPTURE_SECONDS=25
+readonly UNHEALTHY_ATTEMPTS=60
+readonly UNHEALTHY_PAUSE_SECONDS=10
+readonly SILENT_PORT=9999
+readonly APPSEC_PORT=7422
 
 task_id="${1:?usage: crowdsec-lab.sh <task-id>}"
 lab_state="$REPO_DIR/lab/state/$task_id"
@@ -129,7 +133,7 @@ time_of() {
 }
 
 health_script_status() {
-    on_server "sudo docker exec $(container_of crowdsec) bash /etc/ostyr-crowdsec/health.sh >/dev/null 2>&1; echo \$?"
+    on_server "sudo docker exec $(container_of crowdsec) /usr/bin/timeout -k 1 7 bash /etc/ostyr-crowdsec/health.sh >/dev/null 2>&1; echo \$?"
 }
 
 wait_health_script() {
@@ -397,6 +401,72 @@ for marker in $markers; do
     in_waf="$(waf_log 400 | grep -c "$marker" || true)"
     printf 'attack 6 %s: crowdsec log %s, alerts json %s, crowdsec.db %s, waf log %s\n' "$marker" "$in_logs" "$in_alerts" "$in_db" "$in_waf"
 done
+
+docker_health() {
+    on_server "sudo docker inspect -f '{{.State.Health.Status}}' $(container_of crowdsec)"
+}
+
+wait_docker_health() {
+    local wanted="$1" _attempt
+    for _attempt in $(seq "$UNHEALTHY_ATTEMPTS"); do
+        if [[ "$(docker_health)" == "$wanted" ]]; then
+            return 0
+        fi
+        sleep "$UNHEALTHY_PAUSE_SECONDS"
+    done
+    return 1
+}
+
+netns_run() {
+    on_server "sudo nsenter -t $(pid_of crowdsec) -n $*"
+}
+
+lapi_status() {
+    cscli "lapi status" >/dev/null 2>&1
+    printf '%s' "$?"
+}
+
+printf 'info (F098) AppSec probe: a silent AppSec turns the container unhealthy\n'
+expect "F098 nominal: the healthcheck test is the timeout wrapper" test "$(on_server "sudo docker inspect -f '{{json .Config.Healthcheck.Test}}' $(container_of crowdsec)")" = '["CMD","/usr/bin/timeout","-k","1","7","/bin/bash","/etc/ostyr-crowdsec/health.sh"]'
+to_server "cat >/tmp/probe-answer.sh" <<'PROBE'
+exec 3<>/dev/tcp/172.29.75.11/7422
+echo -n $'GET / HTTP/1.1\r\nHost: 172.29.75.11\r\nConnection: close\r\n\r\n' >&3
+IFS= read -r -t 4 -n 64 answer <&3
+echo "answer=[$answer]"
+PROBE
+printf 'info (F098) nominal probe answer: %s\n' "$(on_server "sudo docker exec -i $(container_of crowdsec) /bin/bash </tmp/probe-answer.sh" | od -c | head -4)"
+to_server "cat >/tmp/silent.py" <<'SILENT'
+import socket
+import sys
+import time
+listener = socket.socket()
+listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+listener.bind(("0.0.0.0", int(sys.argv[1])))
+listener.listen(64)
+time.sleep(3000)
+SILENT
+expect "F098 nominal: health.sh exits 0 and Docker says healthy" test "$(health_script_status)" = 0 -a "$(docker_health)" = healthy
+expect "F098 the probe's own line is in the crowdsec log" test "$(crowdsec_log 400 | grep -c 'missing API key')" -gt 0
+expect "F098 no key text in docker inspect" test "$(on_server "sudo docker inspect $(container_of crowdsec)" | grep -ci 'api.key')" -eq 0
+
+netns_run "iptables -I INPUT -p tcp --dport $APPSEC_PORT -j DROP"
+expect "F098 DROP on 7422: health.sh fails within its bound" test "$(health_script_status)" != 0
+expect "F098 DROP on 7422: Docker turns unhealthy within the retry window" wait_docker_health unhealthy
+netns_run "iptables -D INPUT -p tcp --dport $APPSEC_PORT -j DROP"
+expect "F098 DROP removed: healthy again" wait_docker_health healthy
+
+on_server "sudo nsenter -t $(pid_of crowdsec) -n timeout 3000 python3 /tmp/silent.py $SILENT_PORT >/dev/null 2>&1 &"
+netns_run "iptables -t nat -I OUTPUT -p tcp -d $CS_ADDRESS --dport $APPSEC_PORT -j REDIRECT --to-ports $SILENT_PORT"
+expect "F098 accept-and-silent: health.sh fails while LAPI still answers" test "$(health_script_status)" != 0 -a "$(lapi_status)" = 0
+expect "F098 accept-and-silent: Docker turns unhealthy within the retry window" wait_docker_health unhealthy
+netns_run "iptables -t nat -D OUTPUT -p tcp -d $CS_ADDRESS --dport $APPSEC_PORT -j REDIRECT --to-ports $SILENT_PORT"
+expect "F098 accept-and-silent removed: healthy again" wait_docker_health healthy
+
+on_server "sudo docker kill -s STOP $(container_of crowdsec) >/dev/null"
+expect "F098 SIGSTOP of crowdsec: health.sh fails" test "$(health_script_status)" != 0
+expect "F098 SIGSTOP of crowdsec: Docker turns unhealthy within the retry window" wait_docker_health unhealthy
+on_server "sudo docker kill -s CONT $(container_of crowdsec) >/dev/null"
+expect "F098 SIGCONT: healthy again" wait_docker_health healthy
 
 printf '%s check(s) failed\n' "$failures"
 exit "$((failures != 0))"

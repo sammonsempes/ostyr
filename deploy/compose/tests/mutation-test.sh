@@ -268,7 +268,7 @@ declare -A STATIC_REFUSAL=(
     [crowdsec_group_add_extra]="$CROWDSEC_HARD" [crowdsec_group_add_dropped]="$CROWDSEC_HARD" [waf_log_cap_dropped]="$WAFLOG_PINNED" [waf_log_cap_raised]="$WAFLOG_PINNED"
     [crowdsec_start_unordered]="$CROWDSEC_HARD" [waf_start_unordered]="$BOUNCER_MOUNTS" [waflogkeep_root]="$WAFLOGKEEP_HARD" [waflogkeep_crowdsec_uid]="$WAFLOGKEEP_HARD"
     [waflogkeep_has_network]="$WAFLOGKEEP_HARD" [waflogkeep_restart_dropped]="$WAFLOGKEEP_HARD" [waflogkeep_unhealthy_check_dropped]="$WAFLOGKEEP_HARD" [waflogkeep_writable_rootfs]="$WAFLOGKEEP_HARD"
-    [crowdsec_mode_mount_dropped]="$CROWDSEC_HARD" [crowdsec_mode_mount_rw]="$CROWDSEC_HARD" [crowdsec_root_user]="$CROWDSEC_HARD" [crowdsec_health_tuned]="$CROWDSEC_HARD" [wafapply_depends_on_crowdsec_healthy]="$WAFAPPLY_HARD" [waf_health_needs_crowdsec]="$BOUNCER_MOUNTS"
+    [crowdsec_mode_mount_dropped]="$CROWDSEC_HARD" [crowdsec_mode_mount_rw]="$CROWDSEC_HARD" [crowdsec_root_user]="$CROWDSEC_HARD" [crowdsec_health_tuned]="$CROWDSEC_HARD" [crowdsec_probe_timeout_wrapper_dropped]="$CROWDSEC_HARD" [crowdsec_probe_compose_timeout_short]="$CROWDSEC_HARD" [crowdsec_logging_dropped]="$CROWDSEC_HARD" [wafapply_depends_on_crowdsec_healthy]="$WAFAPPLY_HARD" [waf_health_needs_crowdsec]="$BOUNCER_MOUNTS"
     [chschema_image_other]="$CH_ONE_IMAGE" [chschema_anonymous_volume]="the chschema service keeps its data and log directories on tmpfs"
 )
 declare -A STRAY_REFUSAL=([override_file]="$STRAY" [dotenv_compose_file]="$STRAY")
@@ -810,7 +810,9 @@ file_static_runs() {
     launch file_static_run console_enrolled STATIC_TEST_CROWDSEC_DOCKERFILE "$crowdsec_dockerfile" 's#^USER #RUN cscli console enroll example\nUSER #' "$CROWDSEC_IMAGE_DESC"
     launch config_static_run profiles_with_decisions crowdsec/profiles.yaml 's#^on_success: break$#decisions:\n - type: ban\n   duration: 4h\non_success: break#' "$CROWDSEC_OFFLINE_DESC"
     launch config_static_run lapi_listen_any crowdsec/config.yaml 's#listen_uri: 172.29.75.11:8081#listen_uri: 0.0.0.0:8081#' "$CROWDSEC_OFFLINE_DESC"
-    launch config_static_run appsec_listen_any crowdsec/appsec.yaml 's#listen_addr: 172.29.75.11:7422#listen_addr: 0.0.0.0:7422#' "$CROWDSEC_OFFLINE_DESC"
+    launch config_static_run appsec_routines_one crowdsec/appsec.yaml 's#routines: 2#routines: 1#' "$CROWDSEC_OFFLINE_DESC"
+    launch config_static_run appsec_routines_eight crowdsec/appsec.yaml 's#routines: 2#routines: 8#' "$CROWDSEC_OFFLINE_DESC"
+    launch config_static_run appsec_listen_anycrowdsec/appsec.yaml 's#listen_addr: 172.29.75.11:7422#listen_addr: 0.0.0.0:7422#' "$CROWDSEC_OFFLINE_DESC"
     launch config_static_run forwarded_headers_trusted crowdsec/config.yaml 's#use_forwarded_for_headers: false#use_forwarded_for_headers: true#' "$CROWDSEC_OFFLINE_DESC"
     launch config_static_run crowdsec_logs_to_file crowdsec/config.yaml 's#log_media: stdout#log_media: file#' "$CROWDSEC_OFFLINE_DESC"
     launch config_static_run crowdsec_manifest_byte_changed crowdsec/data-files.sha256 '1s#^.#0#' "$CROWDSEC_IMAGE_DESC"
@@ -868,6 +870,13 @@ file_static_runs() {
     launch config_static_run bouncer_reregistered crowdsec-init.sh 's#refusing to register it again#registering it again#' "$CROWDSEC_SCRIPTS"
     launch config_static_run key_in_argv crowdsec-init.sh 's#cscli bouncers add "$BOUNCER" -o raw#cscli bouncers add "$BOUNCER" --key fixed -o raw#' "$CROWDSEC_SCRIPTS"
     launch config_static_run healthcheck_prints_key crowdsec-health.sh 's#^exec >/dev/null 2>&1$#cat /var/lib/ostyr-crowdsec-state/bouncer/bouncer.key#' "$CROWDSEC_SCRIPTS"
+    launch config_static_run healthcheck_probe_removed crowdsec-health.sh '/^echo -n /d' "$CROWDSEC_SCRIPTS"
+    launch config_static_run healthcheck_probe_host_removed crowdsec-health.sh 's#Host: 172.29.75.11\\r\\n##' "$CROWDSEC_SCRIPTS"
+    launch config_static_run healthcheck_status_widened crowdsec-health.sh 's#^\[ "$answer" = "$PROBE_ANSWER" \]$#[ -n "$answer" ]#' "$CROWDSEC_SCRIPTS"
+    launch config_static_run healthcheck_read_unbounded crowdsec-health.sh 's# -n "$PROBE_MAX_BYTES"##' "$CROWDSEC_SCRIPTS"
+    launch config_static_run healthcheck_read_no_deadline crowdsec-health.sh 's# -t "$PROBE_SECONDS"##' "$CROWDSEC_SCRIPTS"
+    launch config_static_run healthcheck_prints_output crowdsec-health.sh 's#^exec >/dev/null 2>&1$#true#' "$CROWDSEC_SCRIPTS"
+    launch config_static_run healthcheck_address_moved crowdsec-health.sh 's#^readonly APPSEC_ADDRESS=172.29.75.11$#readonly APPSEC_ADDRESS=172.29.75.10#' "$CROWDSEC_SCRIPTS"
     launch config_static_run healthcheck_age_widened crowdsec-health.sh 's#^readonly MAX_PULL_AGE_SECONDS=120$#readonly MAX_PULL_AGE_SECONDS=3000#' "$CROWDSEC_SCRIPTS"
     launch config_static_run stand_in_is_the_real_key waf-key-stand-in 's#validate-only#validate-onlx#' "$BOUNCER_MOUNTS"
 }

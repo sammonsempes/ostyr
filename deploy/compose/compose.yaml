@@ -226,6 +226,11 @@ services:
       waflogkeep:
         condition: service_healthy
     group_add: ["61183"]
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: 3
     sysctls:
       - net.ipv4.ip_forward=0
     networks:
@@ -248,7 +253,7 @@ services:
     tmpfs:
       - /tmp
     healthcheck:
-      test: ["CMD", "/bin/bash", "/etc/ostyr-crowdsec/health.sh"]
+      test: ["CMD", "/usr/bin/timeout", "-k", "1", "7", "/bin/bash", "/etc/ostyr-crowdsec/health.sh"]
       interval: 10s
       timeout: 10s
       retries: 30
