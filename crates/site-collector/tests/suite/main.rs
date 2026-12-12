@@ -24,6 +24,7 @@ mod listen;
 mod logging;
 mod parse;
 mod process;
+mod redfish_events;
 #[cfg(unix)]
 mod serve_kea;
 #[cfg(unix)]

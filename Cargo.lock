@@ -7166,9 +7166,11 @@ dependencies = [
  "core-audit",
  "core-config",
  "core-export",
+ "core-pg",
  "crc32fast",
  "dhcp-kea",
  "ecs-normalise",
+ "hardware-health",
  "proptest",
  "rand 0.8.8",
  "rustix 1.1.6",
@@ -7183,6 +7185,7 @@ dependencies = [
  "time",
  "tracing",
  "tracing-subscriber",
+ "ureq 3.5.1",
 ]
 
 [[package]]
