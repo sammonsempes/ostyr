@@ -231,6 +231,7 @@ pub fn settings_state(file: &LinuxFile) -> ConfigState {
     ])
     .map(|(name, value)| (format!("{SETTINGS_SECTION}.{name}"), value.to_string()))
     .chain([(format!("{SETTINGS_SECTION}.updates_manager"), format!("{:?}", file.updates.manager))])
+    .chain([(format!("{SETTINGS_SECTION}.dedup"), settings.dedup.to_string())])
     .chain([(format!("{SETTINGS_SECTION}.packages_enabled"), file.packages.enabled.to_string())])
     .chain([(format!("{SETTINGS_SECTION}.exec_probe_enabled"), file.exec_probe.enabled.to_string())])
     .chain([(format!("{SETTINGS_SECTION}.metrics_mounts"), format!("{:?}", file.metrics.mounts))])

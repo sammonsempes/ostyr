@@ -525,3 +525,23 @@ fn an_input_another_user_can_write_stops_the_start_and_refuses_a_reload_keeping_
     assert!(started.err().ok_or("started")?.to_string().contains(&files.planted.display().to_string()));
     Ok(())
 }
+
+
+const REPEATS: usize = 10;
+
+
+#[test]
+fn a_repeated_fim_record_is_never_collapsed() -> TestResult {
+    let _log = scoped_logging();
+    let mut fixture = setup()?;
+    let repeated = format!("{WRITE_PASSWD}\n").repeat(REPEATS);
+    append(&fixture.paths.export, &repeated)?;
+    let settings = SourceSettings {
+        dedup: true,
+        ..settings_with(plan()?)
+    };
+    let report = poll_with(&mut fixture, &settings, LINE_LIMIT)?;
+    assert_eq!((report.fim, report.spooled, report.collapsed), (REPEATS as u64, REPEATS as u64, 0));
+    assert_eq!(lines(&fixture.paths.spool)?.len(), REPEATS);
+    Ok(())
+}

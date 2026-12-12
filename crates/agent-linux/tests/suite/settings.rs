@@ -55,6 +55,7 @@ fn every_zero_bound_is_named() -> TestResult {
         max_line_bytes: 0,
         max_spool_bytes: 0,
         max_lines_per_poll: 0,
+        dedup: false,
         fim: None,
     };
     assert_eq!(invalid_settings(&zero).len(), SETTING_COUNT);
@@ -122,6 +123,7 @@ fn every_bound_is_accepted_at_its_ceiling_and_refused_one_over() -> TestResult {
         max_line_bytes: MAX_LINE_BYTES_CEILING,
         max_spool_bytes: MAX_SPOOL_BYTES_CEILING,
         max_lines_per_poll: MAX_LINES_PER_POLL_CEILING,
+        dedup: false,
         fim: None,
     };
     assert!(validate_settings(&ceilings).is_ok());
@@ -443,5 +445,19 @@ fn package_settings_are_validated_and_live_reloaded() -> TestResult {
         };
         assert_eq!(invalid_packages_settings(&settings).len(), bad);
     }
+    Ok(())
+}
+
+
+#[test]
+fn the_dedup_setting_is_part_of_the_state_so_a_toggle_is_a_change() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("agent-linux.yaml");
+    write_settings(&path, "")?;
+    let off = settings_state(&settings_loader(path.clone())()?);
+    write_settings(&path, "settings:\n  dedup: true\n")?;
+    let on = settings_state(&settings_loader(path)()?);
+    assert_eq!(off.get("agent_linux.dedup"), Some(&"false".to_owned()));
+    assert_eq!(on.get("agent_linux.dedup"), Some(&"true".to_owned()));
     Ok(())
 }

@@ -1,16 +1,20 @@
 use crate::cursor::write_cursor;
+use crate::dedup::{apply, event_key, is_candidate, observe, register, DedupTable, Verdict, DEDUP_SUFFIX_MAX_BYTES};
 use crate::error::SourceError;
 use crate::fim::fim_line;
 use crate::model::{Cursor, Follower, Notes, Paths, Report, SourceSettings, StateDir, Stop};
 use crate::spool::append_within;
 use crate::types::StepFn;
-use core_export::ecs::to_json;
+use core_export::ecs::{to_json, EcsEvent};
 use ecs_normalise::convert::Outcome;
 use ecs_normalise::stream::{decode, read_raw_line, RawLine};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
+
+
+const FIRST_REPEAT: u32 = 2;
 
 
 const NEWLINE: u8 = b'\n';
@@ -25,6 +29,7 @@ pub struct Pass {
     pub line_number: u64,
     pub skipping: bool,
     pub report: Report,
+    pub dedup: DedupTable,
 }
 
 
@@ -182,10 +187,62 @@ pub fn process_line(pass: Pass, bytes: Vec<u8>, offset: u64, context: &PassConte
 }
 
 
+/// Keeps one ECS event: a file or network event identical to an earlier one of the pass folds into it when `dedup` is set.
+pub fn keep_event(counted: Pass, event: &EcsEvent, offset: u64, context: &PassContext) -> Result<Pass, SourceError> {
+    let json = to_json(event)?;
+    if context.settings.dedup && is_candidate(event, json.len(), context.line_limit) {
+        dedup_event(counted, event, json, offset, context)
+    } else {
+        Ok(fit(counted, json, offset, context, false))
+    }
+}
+
+
+/// The dedup path of one candidate: a repeat only moves the offset and the group; the first of its kind is kept in place and registered.
+pub fn dedup_event(mut counted: Pass, event: &EcsEvent, json: String, offset: u64, context: &PassContext) -> Result<Pass, SourceError> {
+    let key = event_key(event)?;
+    match observe(&mut counted.dedup, &key, event.timestamp) {
+        Verdict::Collapsed(count) => {
+            let reserved = if count == FIRST_REPEAT { DEDUP_SUFFIX_MAX_BYTES as u64 } else { 0 };
+            Ok(Pass {
+                offset,
+                pending: counted.pending + reserved,
+                report: Report {
+                    collapsed: counted.report.collapsed + 1,
+                    ..counted.report
+                },
+                ..counted
+            })
+        }
+        Verdict::New => {
+            let index = counted.lines.len();
+            let mut kept = fit(counted, json, offset, context, false);
+            register(&mut kept.dedup, key, index, event.timestamp);
+            Ok(kept)
+        }
+        Verdict::Full => Ok(fit(counted, json, offset, context, false)),
+    }
+}
+
+
+/// Rewrites the first line of each collapsed group and reports the candidates the full table left alone.
+pub fn finish_dedup(pass: Pass) -> Result<Pass, SourceError> {
+    let lines = apply(pass.lines, &pass.dedup)?;
+    Ok(Pass {
+        lines,
+        report: Report {
+            dedup_table_full: pass.dedup.full,
+            ..pass.report
+        },
+        ..pass
+    })
+}
+
+
 /// The ECS path of one line.
 pub fn ecs_line(counted: Pass, bytes: Vec<u8>, offset: u64, context: &PassContext) -> Result<Pass, SourceError> {
     match decode(counted.line_number, RawLine::Text(bytes), context.settings.max_line_bytes) {
-        Ok(Outcome::Event(event)) => Ok(fit(counted, to_json(&event)?, offset, context, false)),
+        Ok(Outcome::Event(event)) => keep_event(counted, &event, offset, context),
         Ok(Outcome::Unknown(_)) => Ok(Pass {
             offset,
             report: Report {
@@ -288,8 +345,11 @@ pub fn read_pass(file: &File, cursor: &Cursor, pending: u64, context: &PassConte
             stop: if skipping { Stop::Eof } else { Stop::Running },
             ..Report::default()
         },
+        dedup: DedupTable::default(),
     };
-    (0..context.settings.max_lines_per_poll).try_fold(initial, |acc, _| read_step(&mut reader, file, acc, context))
+    (0..context.settings.max_lines_per_poll)
+        .try_fold(initial, |acc, _| read_step(&mut reader, file, acc, context))
+        .and_then(finish_dedup)
 }
 
 
@@ -348,6 +408,22 @@ fn log_report(report: &Report) {
     }
     if report.truncated {
         tracing::warn!("export file truncated or rewritten, read again from the start");
+    }
+    if report.collapsed > 0 {
+        let (collapsed, spooled) = (report.collapsed, report.spooled);
+        tracing::info!(collapsed, spooled, "identical events collapsed");
+    }
+}
+
+
+/// Logs the entry into and the exit from the dedup table-full state, with the number of polls it lasted.
+pub fn log_dedup_full(notes: &mut Notes, full: bool, candidates: u64) {
+    let (entered, left) = track(&mut notes.dedup_full_polls, full);
+    if entered {
+        tracing::warn!(candidates, "dedup table full, further distinct events are spooled uncollapsed");
+    }
+    if let Some(polls) = left {
+        tracing::warn!(polls, "dedup table has room again");
     }
 }
 
@@ -471,5 +547,6 @@ pub fn poll_stepped(
         file_len(&paths.spool)?,
         settings.max_spool_bytes,
     );
+    log_dedup_full(notes, report.dedup_table_full > 0, report.dedup_table_full);
     Ok(report)
 }

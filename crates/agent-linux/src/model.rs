@@ -209,6 +209,7 @@ pub struct SourceSettings {
     pub max_line_bytes: u64,
     pub max_spool_bytes: u64,
     pub max_lines_per_poll: u64,
+    pub dedup: bool,
     #[serde(skip)]
     pub fim: Option<Arc<FimPlan>>,
 }
@@ -242,6 +243,7 @@ impl Default for SourceSettings {
             max_line_bytes: DEFAULT_MAX_LINE_BYTES,
             max_spool_bytes: DEFAULT_MAX_SPOOL_BYTES,
             max_lines_per_poll: DEFAULT_MAX_LINES_PER_POLL,
+            dedup: false,
             fim: None,
         }
     }
@@ -653,6 +655,7 @@ pub struct StateDir {
 pub struct Notes {
     pub full_polls: u64,
     pub unusable_polls: u64,
+    pub dedup_full_polls: u64,
 }
 
 
@@ -686,6 +689,8 @@ pub struct Report {
     pub unknown: u64,
     pub oversized: u64,
     pub fim: u64,
+    pub collapsed: u64,
+    pub dedup_table_full: u64,
     pub rotated: bool,
     pub truncated: bool,
     pub missing: bool,
@@ -701,6 +706,8 @@ pub struct Totals {
     pub unknown: u64,
     pub oversized: u64,
     pub fim: u64,
+    pub collapsed: u64,
+    pub dedup_table_full: u64,
     pub rotations: u64,
     pub failures: u64,
     pub agent_runs: u64,
