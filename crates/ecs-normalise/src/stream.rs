@@ -1,3 +1,4 @@
+use crate::caddy::parse_caddy;
 use crate::convert::{convert, Outcome};
 use crate::error::{LineError, NormaliseError, WinSecError};
 use crate::suricata::{clean, cut_text, parse_eve};
@@ -40,6 +41,7 @@ pub enum Format {
     Sysmon,
     Suricata,
     WinSecurity,
+    Caddy,
 }
 
 
@@ -52,6 +54,7 @@ impl FromStr for Format {
             "sysmon" => Ok(Format::Sysmon),
             "suricata" => Ok(Format::Suricata),
             "winsec" => Ok(Format::WinSecurity),
+            "caddy" => Ok(Format::Caddy),
             other => Err(NormaliseError::UnknownFormat(other.to_string())),
         }
     }
@@ -132,6 +135,17 @@ pub fn decode(line: LineNumber, raw: RawLine, max_line: u64) -> Result<Outcome, 
 /// Turns one raw Suricata EVE line into an outcome, attaching the line number to every error.
 pub fn decode_suricata(line: LineNumber, raw: RawLine, max_line: u64) -> Result<Outcome, LineError> {
     line_text(line, raw, max_line).and_then(|text| parse_eve(&text).map_err(|error| LineError { line, error }))
+}
+
+
+/// Turns one raw Caddy access log line into an outcome, attaching the line number to every error.
+pub fn decode_caddy(line: LineNumber, raw: RawLine, max_line: u64) -> Result<Outcome, LineError> {
+    line_text(line, raw, max_line).and_then(|text| {
+        parse_caddy(&text).map_err(|error| LineError {
+            line,
+            error: NormaliseError::Caddy(error),
+        })
+    })
 }
 
 
@@ -270,6 +284,7 @@ pub fn normalise_dyn(mut input: &mut dyn BufRead, mut output: &mut dyn Write, ma
                 Format::Tetragon => tally(counts, line, decode(line, raw, max_line), &mut output),
                 Format::Suricata => tally(counts, line, decode_suricata(line, raw, max_line), &mut output),
                 Format::WinSecurity => tally(counts, line, decode_winsec(line, raw, max_line), &mut output),
+                Format::Caddy => tally(counts, line, decode_caddy(line, raw, max_line), &mut output),
                 Format::Sysmon => tally_sysmon(counts, line, decode_sysmon(line, raw, max_line, &mut seen), &mut output),
             }
         })
