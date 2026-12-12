@@ -39,6 +39,8 @@ pub enum RelayError {
     HeartbeatPath(&'static str),
     #[error("heartbeat: {0}")]
     Heartbeat(#[from] core_config::heartbeat::HeartbeatError),
+    #[error("the runtime could not start its workers: {0}")]
+    Runtime(#[source] io::Error),
     #[error("io: {0}")]
     Io(#[from] io::Error),
 }

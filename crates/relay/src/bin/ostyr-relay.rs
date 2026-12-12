@@ -1,7 +1,10 @@
 #[cfg(unix)]
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
-    relay::app::main_exit(std::env::args().skip(1).collect()).await
+fn main() -> std::process::ExitCode {
+    relay::app::run_process(
+        std::env::args().skip(1).collect(),
+        core_config::main_helpers::runtime_workers(),
+        core_config::main_helpers::checked_multi_thread_runtime,
+    )
 }
 
 
