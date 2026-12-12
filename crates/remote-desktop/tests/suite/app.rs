@@ -3,8 +3,8 @@ use crate::common::types::TestResult;
 use crate::common::{bind_held, claims, held_listener, host_ip, host_socket, relay_keys_text, signing_key, PEER, RELAY_SEED, TENANT};
 use remote_desktop::app::{
     bind_nonblocking, check_allowlist, exit_code, invalid_settings, is_local_address, lock_audit, open_locked_log, open_runtime, parse_args,
-    read_relay_key, read_settings, refuse_root, reload_context, run_from_args, run_from_args_with, run_runtime, shared_audit, stop_signals,
-    validate_settings, GateSettings, Paths,
+    read_relay_key, read_settings, refuse_root, reload_context, run_from_args, run_from_args_with, run_runtime, serve_with, shared_audit,
+    stop_signals, validate_settings, GateSettings, Paths,
 };
 use remote_desktop::error::AppError;
 use remote_desktop::frame::{decode_request_relay, read_frame_async};
@@ -434,5 +434,64 @@ fn bind_nonblocking_binds_exactly_the_address_and_refuses_a_held_one() -> TestRe
         bind_nonblocking(held).err().map(|error| error.kind()),
         Some(std::io::ErrorKind::AddrInUse)
     );
+    Ok(())
+}
+
+
+static ANCHOR: LazyLock<tracing::Dispatch> = LazyLock::new(|| tracing::Dispatch::new(tracing_subscriber::fmt().with_writer(std::io::sink).finish()));
+
+
+const REFUSAL: &str = "worker thread refused";
+
+
+fn refusing(workers: usize) -> std::io::Result<tokio::runtime::Runtime> {
+    Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, format!("{REFUSAL} {workers}")))
+}
+
+
+struct FailingWriter;
+
+
+impl std::io::Write for FailingWriter {
+    fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("stderr closed"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+
+#[test]
+fn a_refused_worker_is_a_named_line_and_a_failure_exit() -> TestResult {
+    let mut out = Vec::new();
+    let code = serve_with(Vec::new(), refusing, &mut out);
+    assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
+    let text = String::from_utf8(out)?;
+    assert!(text.contains("the runtime could not start its workers"));
+    assert!(text.contains(REFUSAL));
+    let error = AppError::Runtime(std::io::Error::other("cause"));
+    assert_eq!(std::error::Error::source(&error).map(ToString::to_string).as_deref(), Some("cause"));
+    Ok(())
+}
+
+
+#[test]
+fn an_unwritable_report_still_exits_with_failure() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let listening = tracing_subscriber::fmt().with_writer(std::io::sink).finish();
+    let code = tracing::subscriber::with_default(listening, || serve_with(Vec::new(), refusing, &mut FailingWriter));
+    assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
+    Ok(())
+}
+
+
+#[test]
+fn a_built_runtime_runs_the_gate_and_writes_nothing() -> TestResult {
+    let mut out = Vec::new();
+    let code = serve_with(Vec::new(), core_config::main_helpers::checked_multi_thread_runtime, &mut out);
+    assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
+    assert!(out.is_empty());
     Ok(())
 }

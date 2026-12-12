@@ -221,4 +221,6 @@ pub enum AppError {
     Heartbeat(#[from] core_config::heartbeat::HeartbeatError),
     #[error("i/o: {0}")]
     Io(#[from] io::Error),
+    #[error("the runtime could not start its workers: {0}")]
+    Runtime(#[source] io::Error),
 }
