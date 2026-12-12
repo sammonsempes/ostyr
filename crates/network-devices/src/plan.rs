@@ -21,6 +21,8 @@ pub fn entry_of(device: &Device) -> Option<PlanEntry> {
             name: device.name.clone(),
             addresses: device.addresses.clone(),
             version: snmp.version,
+            auth_protocol: snmp.auth_protocol,
+            priv_protocol: snmp.priv_protocol,
             credentials: snmp.credentials.clone(),
         })
 }
