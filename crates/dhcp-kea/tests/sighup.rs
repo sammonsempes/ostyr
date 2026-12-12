@@ -99,7 +99,10 @@ async fn fake_with(handler: Handler) -> Result<(Fake, String), Box<dyn std::erro
 fn answering() -> Handler {
     Arc::new(|sql| {
         if sql.contains("dhcp_history_store") {
-            Reply::Rows(vec![["0", "2", "0", "0", "0", "0", "0"].iter().map(|cell| (*cell).to_owned()).collect()])
+            Reply::Rows(vec![["0", "2", "0", "0", "0", "0", "0", "0", "0", "0", "0"]
+                .iter()
+                .map(|cell| (*cell).to_owned())
+                .collect()])
         } else if sql.contains("dhcp_lookup_cursor") {
             Reply::Rows(vec![vec!["0".to_owned()]])
         } else if sql.contains("rule_id = 'dhcp.unknown_device'") {

@@ -6,8 +6,8 @@ use crate::serve::{setting_error, ServiceSettings, MAX_INTERVAL_SECONDS};
 use crate::types::{InterruptWait, WaitFn};
 use alerts::types::{Executor, RowFuture};
 use core_config::heartbeat::{
-    beat, check_heartbeat_path, next_verdict, next_wait, record_call, record_result, remove_stale, round_start, round_verdict, HeartbeatState,
-    RoundRecord, StoreName, Verdict, VerdictState, HEARTBEAT_PERIOD_SECONDS, UNREACHED_RETRY_SECONDS,
+    beat, check_heartbeat_path, next_verdict, next_wait, record_call, record_result, remove_stale, round_start, round_verdict, unreached_only,
+    HeartbeatState, RoundRecord, StoreName, Verdict, VerdictState, HEARTBEAT_PERIOD_SECONDS, UNREACHED_RETRY_SECONDS,
 };
 use core_pg::error::PgError;
 use core_pg::scope::TenantScope;
@@ -179,10 +179,14 @@ where
 }
 
 
-/// Adopts the verdict of the finished round and the state of the lease file, logs the changes once, then touches when due.
-pub fn conclude_round(heartbeat: &mut Beat, record: &Mutex<RoundRecord>, source: SourceHealth) {
+/// Adopts the verdict of the finished round (PostgreSQL unreached when its history failed, whatever else answered) and the state of the lease file, logs the changes once, then touches when due.
+pub fn conclude_round(heartbeat: &mut Beat, record: &Mutex<RoundRecord>, source: SourceHealth, history_failed: bool) {
     let snapshot = *record.lock().unwrap_or_else(PoisonError::into_inner);
-    let verdict = round_verdict(&snapshot, heartbeat.verdict.verdict);
+    let verdict = if history_failed {
+        unreached_only(StoreName::Pg)
+    } else {
+        round_verdict(&snapshot, heartbeat.verdict.verdict)
+    };
     heartbeat.verdict = next_verdict(heartbeat.verdict, verdict);
     heartbeat.logged = log_source(heartbeat.logged, &source);
     heartbeat.source = source;
