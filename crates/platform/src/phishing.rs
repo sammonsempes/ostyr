@@ -3,17 +3,19 @@
 
 use crate::error::PlatformError;
 use crate::model::Module;
-use crate::traces::{context_of, push_senders, SENDERS_SECTION, SETTING_SENDERS_FILE};
+use crate::traces::{context_of, hand_over_under_gate, push_senders, SENDERS_SECTION, SETTING_SENDERS_FILE};
 use alerts::settings::module_audit;
 use axum::Router;
-use core_api::types::{SharedListener, SharedState};
+use core_api::routes::route_key;
+use core_api::state::replace_mail_senders;
+use core_api::types::{SharedListener, SharedState, StartupReloadFn};
 use core_config::error::ConfigError;
-use core_config::reload::{open_engine, ReloadEngine, Subscriber};
+use core_config::reload::{open_engine, ReloadEngine, ReloadOutcome, Subscriber};
 use core_config::strict::refuse;
 use core_config::types::{LoaderFn, SettingsMap};
 use core_pg::settings::PgSettings;
-use phishing_report::api::phishing_router;
 pub use phishing_report::api::{phishing_access, phishing_document};
+use phishing_report::api::{phishing_router, REPORTS_PATH};
 use phishing_report::backend::pg_backend;
 use phishing_report::error::TriageError;
 use phishing_report::isolate::{default_isolation, parse_child_main, Isolation, CHILD_ARGUMENT};
@@ -29,6 +31,9 @@ use traces_ingest::types::SenderTable;
 
 
 pub const SETTING_PHISHING_SETTINGS: &str = "phishing.settings_file";
+
+
+pub const COLLECTORS_SECTION: &str = "collectors";
 
 
 /// The two files of the module: the collector policy, and the senders file shared with every OTLP route.
@@ -96,6 +101,35 @@ pub fn phishing_isolation() -> Result<Isolation, PlatformError> {
 }
 
 
+/// Hands the collectors to core-api, which refuses any other sender of the shared table on the route before the body; replaced whole.
+pub fn push_collectors(listener: &SharedListener, settings: &PhishingSettings) {
+    match listener.state.get() {
+        Some(state) => replace_mail_senders(state, &route_key("POST", REPORTS_PATH), settings.collectors.iter().cloned().collect()),
+        None => tracing::error!("core-api has no state yet: the collectors were not handed over"),
+    }
+}
+
+
+pub fn collectors_subscriber(listener: &SharedListener) -> Subscriber<PhishingSettings> {
+    let hand_over = listener.clone();
+    Subscriber {
+        section: COLLECTORS_SECTION.to_owned(),
+        validate: Box::new(|_| Ok(())),
+        apply: Box::new(move |settings: &PhishingSettings| push_collectors(&hand_over, settings)),
+    }
+}
+
+
+/// Runs once at start, after core-api built its state and before it listens: hands over the first senders table and the first collectors.
+pub fn phishing_startup(listener: SharedListener, runtime: PhishingRuntime) -> StartupReloadFn {
+    Box::new(move || {
+        hand_over_under_gate(&runtime.senders, &|table: &SenderTable| push_senders(&listener, table));
+        hand_over_under_gate(&runtime.settings, &|settings: &PhishingSettings| push_collectors(&listener, settings));
+        ReloadOutcome::Unchanged
+    })
+}
+
+
 /// Reads both files once (a bad first file is an error: the route never starts open); later reloads are audited in the module audit log.
 pub fn open_phishing_module(
     files: &PhishingFiles,
@@ -114,7 +148,7 @@ pub fn open_phishing_module(
         settings: Arc::new(open_engine(
             collector_loader(files.settings.clone()),
             settings_state,
-            Vec::new(),
+            vec![collectors_subscriber(listener)],
             module_audit(listener.clone()),
             context_of(tenant, module, &files.settings),
         )?),

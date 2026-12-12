@@ -4,30 +4,35 @@ use axum::body::{to_bytes, Body};
 use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use axum::Router;
-use core_api::routes::build_router;
+use core_api::routes::{build_router, route_key};
 use core_api::server::new_listener;
 use core_api::state::build_state_from_files;
 use core_api::types::SharedState;
+use core_api::types::{SharedListener, StartupReloadFn};
 use core_config::load::load_module;
+use core_config::reload::ReloadEngine;
 use core_config::reload::{current_config, reload, ReloadOutcome};
 use phishing_report::error::TriageError;
 use phishing_report::isolate::{Isolation, PRLIMIT_PROGRAM};
+use phishing_report::settings::PhishingSettings;
 use platform::error::PlatformError;
 use platform::merge::{module_access, module_document, module_parts, modules_of, start_only_keys, Runtimes, Selected, ACTOR};
 use platform::model::Module;
 use platform::permits::{module_cap, module_name, module_semaphores, SMALL_CAP};
 use platform::phishing::{
-    child_requested, collector_loader, isolation_of, open_phishing_module, phishing_files_of, phishing_isolation, require_collector, PhishingFiles,
-    PhishingRuntime, SETTING_PHISHING_SETTINGS,
+    child_requested, collector_loader, isolation_of, open_phishing_module, phishing_files_of, phishing_isolation, phishing_startup,
+    require_collector, PhishingFiles, PhishingRuntime, SETTING_PHISHING_SETTINGS,
 };
-use platform::traces::{push_senders, require_tls, SETTING_SENDERS_FILE};
+use platform::traces::{hand_over_under_gate, require_tls, senders_startup, SETTING_SENDERS_FILE};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use tower::ServiceExt;
+use traces_ingest::types::SenderTable;
 
 
 const CHILD_PROGRAM: &str = env!("CARGO_BIN_EXE_ostyr-platform");
@@ -40,6 +45,9 @@ const TRACE_SENDER: &str = "tracer";
 
 
 const COLLECTOR_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+
+const ROTATED_TOKEN: &str = "2222222222222222222222222222222222222222222222222222222222222222";
 
 
 const TRACE_TOKEN: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
@@ -63,6 +71,7 @@ const MAIL: &str = "From: alice@corp.test\nTo: soc@corp.test\nSubject: report\n\
 struct Site {
     _dir: TempDir,
     router: Router,
+    state: SharedState,
     runtime: PhishingRuntime,
     files: PhishingFiles,
 }
@@ -132,9 +141,10 @@ fn site(modules: &str, selected: &[Module]) -> Result<Site, TestError> {
     )?;
     let state: SharedState = Arc::new(build_state_from_files(&config, access, documents)?);
     listener.state.get_or_init(|| state.clone());
-    push_senders(&listener, &current_config(&runtime.senders));
+    assert!(matches!(phishing_startup(listener.clone(), runtime.clone())(), ReloadOutcome::Unchanged));
     Ok(Site {
         _dir: dir,
+        state: state.clone(),
         router: build_router(state, extra),
         runtime,
         files,
@@ -191,6 +201,145 @@ async fn a_trace_sender_of_the_shared_table_is_refused_by_the_collector_list() -
     let (status, body) = post(&site.router, TRACE_TOKEN, MAIL).await?;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(body.contains("sender_not_allowed"), "{body}");
+    Ok(())
+}
+
+
+const BOTH_COLLECTORS_TEXT: &str =
+    "collectors:\n  - mailbox\n  - tracer\ninternal_domains:\n  - corp.test\ntrusted_authserv_ids:\n  - mx.corp.test\n";
+
+
+#[tokio::test]
+async fn the_startup_push_and_each_reload_decide_which_sender_reaches_the_route() -> TestResult {
+    let site = site("phishing", &[Module::Phishing])?;
+    let (refused, body) = post(&site.router, TRACE_TOKEN, MAIL).await?;
+    assert_eq!((refused, body.contains("sender_not_allowed")), (StatusCode::FORBIDDEN, true), "{body}");
+    assert_eq!(site.state.sender_pool.permits.available_permits(), site.state.sender_pool.size as usize);
+    assert!(site.state.sender_slots.lock().map_err(|_| "poisoned")?.values().all(|held| *held == 0));
+    let (listed, _) = post(&site.router, COLLECTOR_TOKEN, MAIL).await?;
+    assert_eq!(listed, StatusCode::INTERNAL_SERVER_ERROR);
+    fs::write(&site.files.settings, BOTH_COLLECTORS_TEXT)?;
+    assert!(matches!(reload(&site.runtime.settings), ReloadOutcome::Applied { .. }));
+    let (added, _) = post(&site.router, TRACE_TOKEN, MAIL).await?;
+    assert_eq!(added, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(admitted_names(&site)?, [COLLECTOR, TRACE_SENDER]);
+    fs::write(&site.files.settings, SETTINGS_TEXT)?;
+    assert!(matches!(reload(&site.runtime.settings), ReloadOutcome::Applied { .. }));
+    assert_eq!(admitted_names(&site)?, [COLLECTOR]);
+    let (removed, _) = post(&site.router, TRACE_TOKEN, MAIL).await?;
+    assert_eq!(removed, StatusCode::FORBIDDEN);
+    assert_eq!(site.state.sender_pool.permits.available_permits(), site.state.sender_pool.size as usize);
+    fs::write(&site.files.settings, NO_COLLECTOR_TEXT)?;
+    assert!(matches!(reload(&site.runtime.settings), ReloadOutcome::Refused { .. }));
+    assert_eq!(admitted_names(&site)?, [COLLECTOR]);
+    let (kept, _) = post(&site.router, COLLECTOR_TOKEN, MAIL).await?;
+    assert_eq!(kept, StatusCode::INTERNAL_SERVER_ERROR);
+    let (still, _) = post(&site.router, TRACE_TOKEN, MAIL).await?;
+    assert_eq!(still, StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+
+fn admitted_names(site: &Site) -> Result<Vec<String>, TestError> {
+    let table = site.state.mail_senders.load_full();
+    let names = table.get(&route_key("POST", REPORTS_PATH)).ok_or("no list for the route")?;
+    Ok(names.iter().cloned().collect())
+}
+
+
+#[test]
+fn the_startup_hands_over_while_holding_the_reload_gate() -> TestResult {
+    let dir = tempdir()?;
+    let files = files_in(dir.path(), SETTINGS_TEXT)?;
+    let runtime = open_phishing_module(&files, "acme", "platform", &new_listener(), child_isolation())?;
+    let gate_was_free = std::sync::atomic::AtomicBool::new(true);
+    hand_over_under_gate(&runtime.settings, &|_: &PhishingSettings| {
+        gate_was_free.store(runtime.settings.gate.try_lock().is_ok(), std::sync::atomic::Ordering::SeqCst);
+    });
+    assert!(!gate_was_free.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(runtime.settings.gate.try_lock().is_ok());
+    Ok(())
+}
+
+
+const WAIT_POLLS: u32 = 100;
+
+
+const WAIT_STEP: Duration = Duration::from_millis(10);
+
+
+/// Holds the engine gate, runs the startup closure beside it, then swaps the configuration in as a reload would: a startup that ignores the gate has already pushed the old one.
+fn startup_waits_for_the_gate<Config: Send + Sync>(engine: &ReloadEngine<Config>, newer: Config, startup: &StartupReloadFn) -> TestResult {
+    let serial = engine.gate.lock().map_err(|_| "gate poisoned")?;
+    let outcome = std::thread::scope(|scope| {
+        let handle = scope.spawn(startup);
+        (0..WAIT_POLLS).find(|_| {
+            std::thread::sleep(WAIT_STEP);
+            handle.is_finished()
+        });
+        engine.current.store(Arc::new(newer));
+        drop(serial);
+        handle.join()
+    });
+    assert!(matches!(outcome.map_err(|_| "startup thread panicked")?, ReloadOutcome::Unchanged));
+    Ok(())
+}
+
+
+fn newer_collectors(site: &Site) -> PhishingSettings {
+    PhishingSettings {
+        collectors: vec![COLLECTOR.to_owned(), TRACE_SENDER.to_owned()],
+        ..(*current_config(&site.runtime.settings)).clone()
+    }
+}
+
+
+fn listener_of(site: &Site) -> SharedListener {
+    let listener = new_listener();
+    listener.state.get_or_init(|| site.state.clone());
+    listener
+}
+
+
+#[tokio::test]
+async fn the_phishing_startup_closure_hands_the_collectors_over_under_the_gate() -> TestResult {
+    let site = site("phishing", &[Module::Phishing])?;
+    let startup = phishing_startup(listener_of(&site), site.runtime.clone());
+    startup_waits_for_the_gate(&site.runtime.settings, newer_collectors(&site), &startup)?;
+    assert_eq!(admitted_names(&site)?, [COLLECTOR, TRACE_SENDER]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_phishing_startup_closure_hands_the_senders_over_under_the_gate() -> TestResult {
+    let site = site("phishing", &[Module::Phishing])?;
+    let startup = phishing_startup(listener_of(&site), site.runtime.clone());
+    let newer: SenderTable = [(digest_of(ROTATED_TOKEN), COLLECTOR.to_owned())].into_iter().collect();
+    startup_waits_for_the_gate(&site.runtime.senders, newer.clone(), &startup)?;
+    assert_eq!(*site.state.senders.load_full(), newer);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_senders_startup_closure_hands_the_table_over_under_the_gate() -> TestResult {
+    let site = site("phishing", &[Module::Phishing])?;
+    let startup = senders_startup(listener_of(&site), Arc::clone(&site.runtime.senders));
+    let newer: SenderTable = [(digest_of(ROTATED_TOKEN), COLLECTOR.to_owned())].into_iter().collect();
+    startup_waits_for_the_gate(&site.runtime.senders, newer.clone(), &startup)?;
+    assert_eq!(*site.state.senders.load_full(), newer);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_push_before_core_api_has_a_state_is_logged_and_hands_nothing_over() -> TestResult {
+    let listener = new_listener();
+    let dir = tempdir()?;
+    let files = files_in(dir.path(), SETTINGS_TEXT)?;
+    let runtime = open_phishing_module(&files, "acme", "platform", &listener, child_isolation())?;
+    assert!(matches!(phishing_startup(listener, runtime)(), ReloadOutcome::Unchanged));
     Ok(())
 }
 

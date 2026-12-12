@@ -192,6 +192,31 @@ pub fn serve_tls_then_interrupt(module_file: &Path) -> TestResult {
 }
 
 
+pub fn serve_then(module_file: &Path, act: &dyn Fn(SocketAddr) -> TestResult) -> TestResult {
+    let mut running = guarded_start(module_file)?;
+    let mut reader = BufReader::new(running.child.stdout.take().ok_or("no stdout")?);
+    let address = address_of(&mut reader)?;
+    act(address)
+}
+
+
+pub fn post_status(address: SocketAddr, certificate: &Path, path: &str, token: &str, body: &Path) -> Result<String, TestError> {
+    let host = format!("localhost:{}:{}", address.port(), address.ip());
+    let url = format!("https://localhost:{}{path}", address.port());
+    let output = Command::new("curl")
+        .args(["--silent", "--max-time", CURL_SECONDS, "--cacert"])
+        .arg(certificate)
+        .args(["--resolve", &host, "--output", "/dev/null", "--write-out", "%{http_code}"])
+        .args(["--header", "content-type: message/rfc822", "--header"])
+        .arg(format!("authorization: Bearer {token}"))
+        .arg("--data-binary")
+        .arg(format!("@{}", body.display()))
+        .arg(&url)
+        .output()?;
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+
 pub fn run_to_end(arguments: &[&Path]) -> Result<Output, TestError> {
     Ok(Command::new(PROGRAM).args(arguments).stdin(Stdio::null()).output()?)
 }

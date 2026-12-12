@@ -1,6 +1,6 @@
 use super::{
     assert_untouched, bad_authorizations, counted_body, finish, fixture_with, open_and_wait, pool_free, probe, send_ingest, slots_held, start, text,
-    token_alpha, token_beta, Probe, BODY_LIMIT_BYTES, CHUNKS, CHUNK_BYTES, PROTOBUF, ROUTE_INGEST, ROUTE_MAIL, SENDER_ALPHA,
+    token_alpha, token_beta, Probe, BODY_LIMIT_BYTES, CHUNKS, CHUNK_BYTES, PROTOBUF, ROUTE_INGEST, ROUTE_MAIL, SENDER_ALPHA, SENDER_BETA, SMALL_POOL,
 };
 use crate::fixture::Fixture;
 use crate::http::{audit_lines, guarded, login_body};
@@ -10,8 +10,9 @@ use axum::body::{Body, Bytes};
 use axum::http::{Request, StatusCode};
 use core_api::middleware::detaches;
 use core_api::model::{ApiState, Requirement, Rule};
-use core_api::state::MAX_TRACE_DECODES_PER_SENDER;
+use core_api::state::{detached_pool, replace_mail_senders, MAX_TRACE_DECODES_PER_SENDER};
 use core_api::types::AccessTable;
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::fs::{self, File};
 use std::sync::atomic::Ordering;
@@ -28,6 +29,9 @@ const MAIL_CEILING: usize = 4096;
 
 
 const PROTOBUF_CEILING: usize = 8192;
+
+
+const ROUTES_PUSHED: usize = 3;
 
 
 const MARKER: &str = "mail-body-marker-7f3a91c2";
@@ -55,8 +59,25 @@ fn mail_access() -> AccessTable {
 }
 
 
+fn mail_key() -> String {
+    format!("POST {ROUTE_MAIL}")
+}
+
+
+fn names(admitted: &[&str]) -> BTreeSet<String> {
+    admitted.iter().map(|name| (*name).to_owned()).collect()
+}
+
+
 fn mail_fixture(probe: &Probe) -> Result<Fixture, TestError> {
-    fixture_with(probe, mail_access(), |state| state)
+    mail_fixture_for(probe, &[SENDER_ALPHA, SENDER_BETA], |state| state)
+}
+
+
+fn mail_fixture_for(probe: &Probe, admitted: &[&str], adjust: impl FnOnce(ApiState) -> ApiState) -> Result<Fixture, TestError> {
+    let fx = fixture_with(probe, mail_access(), adjust)?;
+    replace_mail_senders(&fx.state, &mail_key(), names(admitted));
+    Ok(fx)
 }
 
 
@@ -255,7 +276,7 @@ async fn refusals_audit_the_actor_and_the_body_marker_reaches_neither_log_nor_au
     let log_path = log_dir.path().join("platform.log");
     let dispatch = capture_dispatch(BoxMakeWriter::new(Mutex::new(File::create(&log_path)?)));
     let probe = probe();
-    let fx = fixture_with(&probe, mail_access(), |state| ApiState { dispatch, ..state })?;
+    let fx = mail_fixture_for(&probe, &[SENDER_ALPHA], |state| ApiState { dispatch, ..state })?;
     let body = || Body::from(format!("Subject: {MARKER}\r\n\r\n{MARKER}"));
     let unknown = "9".repeat(super::TOKEN_LENGTH);
     assert_eq!(
@@ -293,5 +314,119 @@ fn a_mail_route_is_never_detached() -> TestResult {
         sensitive: false,
     };
     assert!(!detaches(Some(&rule)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_sender_off_the_allowlist_is_403_before_any_body_byte_slot_or_handler() -> TestResult {
+    let probe = probe();
+    let fx = mail_fixture_for(&probe, &[SENDER_ALPHA], |state| state)?;
+    let response = fx_send(&fx, mail_request(Some(&token_beta()), counted_body(&probe.reads))?).await?;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let body = text(response).await?;
+    assert!(body.contains("sender_not_allowed"));
+    assert!(!body.contains(SENDER_BETA));
+    assert_untouched(&fx, &probe);
+    assert_eq!(fx.state.sender_refused.load(Ordering::SeqCst), 1);
+    let actors: Vec<String> = audit_lines(&fx)?
+        .iter()
+        .filter_map(|line| line.get("actor_id").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .collect();
+    assert_eq!(actors, vec![format!("sender:{SENDER_BETA}")]);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_mail_route_with_no_pushed_set_or_an_empty_one_refuses_everyone() -> TestResult {
+    let probe = probe();
+    let fx = fixture_with(&probe, mail_access(), |state| state)?;
+    let absent = fx_send(&fx, mail_request(Some(&token_alpha()), counted_body(&probe.reads))?).await?;
+    assert_eq!(absent.status(), StatusCode::FORBIDDEN);
+    replace_mail_senders(&fx.state, &mail_key(), names(&[]));
+    let empty = fx_send(&fx, mail_request(Some(&token_alpha()), counted_body(&probe.reads))?).await?;
+    assert_eq!(empty.status(), StatusCode::FORBIDDEN);
+    replace_mail_senders(&fx.state, "POST /elsewhere", names(&[SENDER_ALPHA]));
+    let other_route = fx_send(&fx, mail_request(Some(&token_alpha()), counted_body(&probe.reads))?).await?;
+    assert_eq!(other_route.status(), StatusCode::FORBIDDEN);
+    assert_untouched(&fx, &probe);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_full_global_pool_still_answers_403_to_a_sender_off_the_allowlist() -> TestResult {
+    let probe = probe();
+    let fx = mail_fixture_for(&probe, &[SENDER_ALPHA], |mut state| {
+        state.sender_pool = detached_pool(SMALL_POOL);
+        state
+    })?;
+    let mut running = Vec::new();
+    for _ in 0..SMALL_POOL {
+        running.push(start(&fx, 1, mail_request(Some(&token_alpha()), Body::empty())?));
+    }
+    guarded(probe.started.acquire_many(u32::from(SMALL_POOL))).await??.forget();
+    assert_eq!(fx.state.sender_pool.permits.available_permits(), 0);
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let refused = fx_send(&fx, mail_request(Some(&token_beta()), counted_body(&reads))?).await?;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let busy = fx_send(&fx, mail_request(Some(&token_alpha()), counted_body(&reads))?).await?;
+    assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    open_and_wait(&probe, &fx, running).await?;
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_request_in_flight_keeps_its_snapshot_of_the_allowlist_and_the_next_one_sees_the_new_one() -> TestResult {
+    let probe = probe();
+    let fx = mail_fixture_for(&probe, &[SENDER_ALPHA], |state| state)?;
+    let held = start(&fx, 1, mail_request(Some(&token_alpha()), Body::empty())?);
+    guarded(probe.started.acquire_many(1)).await??.forget();
+    replace_mail_senders(&fx.state, &mail_key(), names(&[SENDER_BETA]));
+    let next = fx_send(&fx, mail_request(Some(&token_alpha()), counted_body(&probe.reads))?).await?;
+    assert_eq!(next.status(), StatusCode::FORBIDDEN);
+    assert_eq!(probe.reads.load(Ordering::SeqCst), 0);
+    probe.gate.add_permits(1);
+    assert_eq!(finish(held).await?.status(), StatusCode::OK);
+    pool_free(&fx).await?;
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_allowlist_is_checked_only_on_mail_routes() -> TestResult {
+    let probe = probe();
+    let fx = mail_fixture_for(&probe, &[SENDER_BETA], |state| state)?;
+    probe.gate.add_permits(1);
+    let request = Request::builder()
+        .method("POST")
+        .uri(ROUTE_INGEST)
+        .header("authorization", format!("Bearer {}", token_alpha()))
+        .header("content-type", PROTOBUF)
+        .body(Body::empty())?;
+    assert_eq!(fx_send(&fx, request).await?.status(), StatusCode::OK);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn pushing_one_route_keeps_the_names_of_the_others() -> TestResult {
+    let probe = probe();
+    let fx = mail_fixture(&probe)?;
+    replace_mail_senders(&fx.state, "POST /other", names(&[SENDER_BETA]));
+    replace_mail_senders(&fx.state, "POST /third", names(&[SENDER_ALPHA]));
+    let table = fx.state.mail_senders.load();
+    assert_eq!(
+        table.get(&mail_key()).map(|found| found.as_ref().clone()),
+        Some(names(&[SENDER_ALPHA, SENDER_BETA]))
+    );
+    assert_eq!(table.get("POST /other").map(|found| found.as_ref().clone()), Some(names(&[SENDER_BETA])));
+    assert_eq!(table.get("POST /third").map(|found| found.as_ref().clone()), Some(names(&[SENDER_ALPHA])));
+    replace_mail_senders(&fx.state, "POST /other", names(&[]));
+    assert_eq!(fx.state.mail_senders.load().get("POST /other").map(|found| found.len()), Some(0));
+    assert_eq!(fx.state.mail_senders.load().len(), ROUTES_PUSHED);
     Ok(())
 }
