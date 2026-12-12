@@ -38,9 +38,13 @@ pub type Refused = Box<axum::response::Response>;
 pub type SharedWeb = Arc<WebState>;
 
 
-/// Resolves when the process is asked to stop; production passes `tokio::signal::ctrl_c()`, a test passes a ready value.
+/// Resolves when the process is asked to stop; production waits for SIGINT or SIGTERM, a test passes a ready value.
 pub type InterruptWait = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 
 /// Builds the service runtime with the given number of workers.
 pub type RuntimeFn = fn(usize) -> io::Result<tokio::runtime::Runtime>;
+
+
+/// Registers the stop signals inside the runtime and returns the wait; a refused registration is a start error.
+pub type SignalsFn = fn() -> io::Result<InterruptWait>;
