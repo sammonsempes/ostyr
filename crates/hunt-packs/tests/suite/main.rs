@@ -34,3 +34,5 @@ mod shown;
 mod stat;
 #[path = "../common/stub.rs"]
 mod stub;
+#[path = "../common/untouched.rs"]
+mod untouched;

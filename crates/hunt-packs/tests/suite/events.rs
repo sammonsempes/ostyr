@@ -1,6 +1,7 @@
 use crate::common::types::TestResult;
 use crate::sample::params::{param, sent_params};
 use crate::stub::{accept_guarded, read_request, reply, serve, serve_check, CLEAN_NAMES};
+use crate::untouched::untouched;
 use hunt_packs::events::{
     canonical, failure_of, fetch_events, first_cursor, in_order, load_events_settings, next_page, parse_body, parse_cursor, parse_query, read_body,
     read_events, render_cursor, statement, validate_events_settings, Cursor, EventView, EventsError, EventsRequest, EventsSettingsError, LimitKind,
@@ -14,8 +15,8 @@ use siem_ingest::error::InsertClass;
 use siem_ingest::reader_profile::pin_clause;
 use socket2::{Domain, Socket, Type};
 use std::cell::Cell;
-use std::io::{self, Cursor as IoCursor, Read};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::io::{self, Cursor as IoCursor, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::thread::{spawn, JoinHandle};
 use std::time::Duration;
 
@@ -310,12 +311,6 @@ fn read_served(status: &'static str, extra: &'static str, body: Vec<u8>) -> Resu
     let outcome = read_at(port, &request(None, 0), TENANT, LONG);
     finished(handle)?;
     Ok(outcome)
-}
-
-
-fn untouched(listener: &TcpListener) -> Result<bool, io::Error> {
-    listener.set_nonblocking(true)?;
-    Ok(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock))
 }
 
 
@@ -866,6 +861,22 @@ fn a_held_peer_ends_by_the_injected_deadline() -> TestResult {
     });
     assert_eq!(read_at(port, &request(None, 0), TENANT, SHORT), Err(EventsError::Unavailable));
     handle.join().map_err(|_panic| "the stand-in panicked")??;
+    Ok(())
+}
+
+
+#[test]
+fn a_foreign_connection_leaves_the_listener_untouched_and_the_clients_request_does_not() -> TestResult {
+    let (listener, port) = bound()?;
+    let foreign = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+    let mut silent = TcpStream::connect((Ipv4Addr::LOCALHOST, port))?;
+    silent.write_all(b"GET / HTTP/1.1\r\nHost: other\r\n\r\n")?;
+    assert!(untouched(&listener)?);
+    drop((foreign, silent));
+    let (own_listener, own_port) = bound()?;
+    let mut own = TcpStream::connect((Ipv4Addr::LOCALHOST, own_port))?;
+    own.write_all(b"POST / HTTP/1.1\r\nX-ClickHouse-User: ostyr\r\n\r\n")?;
+    assert!(!untouched(&own_listener)?);
     Ok(())
 }
 

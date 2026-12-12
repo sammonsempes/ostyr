@@ -3,6 +3,7 @@ use crate::sample::params::sent_params;
 use crate::sample::{pack, param, settings, NOW, PASSWORD};
 use crate::stub;
 use crate::stub::{accept_guarded, reply, serve, serve_check, CLEAN_NAMES};
+use crate::untouched::untouched;
 use hunt_packs::model::Source;
 use hunt_packs::run::{
     count_statement, execute_pack_timed, failure_line, left_of, mentions_settings, pack_limits, pack_refusal, parse_count, read_count, refusal_text,
@@ -217,12 +218,6 @@ fn check_only(listener: TcpListener, status: &'static str, extra: &'static str, 
         let (stream, _) = listener.accept()?;
         serve(stream, status, extra, &body)
     })
-}
-
-
-fn untouched(listener: &TcpListener) -> Result<bool, Box<dyn std::error::Error>> {
-    listener.set_nonblocking(true)?;
-    Ok(listener.accept().err().map(|error| error.kind()) == Some(io::ErrorKind::WouldBlock))
 }
 
 
