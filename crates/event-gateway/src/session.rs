@@ -159,6 +159,7 @@ pub fn new_gateway(settings: Arc<ReloadEngine<GatewaySettings>>) -> Gateway {
         settings,
         link: Mutex::new(Link::default()),
         in_flight: Arc::new(AtomicUsize::new(0)),
+        orders_in_flight: Arc::new(AtomicUsize::new(0)),
         refusals: Arc::new(Refusals::default()),
         window_attempted: AtomicU64::new(0),
         window_confirmed: AtomicU64::new(0),

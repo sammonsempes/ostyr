@@ -38,6 +38,9 @@ pub const DEFAULT_MAX_IN_FLIGHT_BATCHES: usize = 64;
 pub const DEFAULT_MAX_EVENTS_PER_BATCH: usize = 1000;
 
 
+pub const DEFAULT_MAX_ORDERS_FETCHES: usize = 16;
+
+
 pub const DEFAULT_BACKOFF_INITIAL_MS: u64 = 500;
 
 
@@ -69,6 +72,7 @@ pub struct GatewaySettings {
     pub ping_interval_ms: u64,
     pub max_in_flight_batches: usize,
     pub max_events_per_batch: usize,
+    pub max_orders_fetches: usize,
     pub backoff_initial_ms: u64,
     pub backoff_max_ms: u64,
 }
@@ -88,6 +92,7 @@ impl Default for GatewaySettings {
             ping_interval_ms: DEFAULT_PING_INTERVAL_MS,
             max_in_flight_batches: DEFAULT_MAX_IN_FLIGHT_BATCHES,
             max_events_per_batch: DEFAULT_MAX_EVENTS_PER_BATCH,
+            max_orders_fetches: DEFAULT_MAX_ORDERS_FETCHES,
             backoff_initial_ms: DEFAULT_BACKOFF_INITIAL_MS,
             backoff_max_ms: DEFAULT_BACKOFF_MAX_MS,
         }
@@ -117,6 +122,7 @@ pub struct Gateway {
     pub settings: Arc<ReloadEngine<GatewaySettings>>,
     pub link: Mutex<Link>,
     pub in_flight: Arc<AtomicUsize>,
+    pub orders_in_flight: Arc<AtomicUsize>,
     pub refusals: Arc<Refusals>,
     pub window_attempted: AtomicU64,
     pub window_confirmed: AtomicU64,
@@ -134,6 +140,11 @@ pub struct Refusals {
     pub backing_off: AtomicU64,
     pub events_not_an_object: AtomicU64,
     pub events_too_large: AtomicU64,
+    pub orders_delivered: AtomicU64,
+    pub orders_oversized: AtomicU64,
+    pub orders_busy: AtomicU64,
+    pub orders_backing_off: AtomicU64,
+    pub orders_failed: AtomicU64,
 }
 
 
@@ -148,6 +159,11 @@ pub struct RefusalCounts {
     pub backing_off: u64,
     pub events_not_an_object: u64,
     pub events_too_large: u64,
+    pub orders_delivered: u64,
+    pub orders_oversized: u64,
+    pub orders_busy: u64,
+    pub orders_backing_off: u64,
+    pub orders_failed: u64,
 }
 
 
@@ -158,6 +174,15 @@ pub struct Planned {
     pub not_an_object: u64,
     pub too_large: u64,
     pub first_refusal: Option<crate::error::GatewayError>,
+}
+
+
+/// Where one agent's walk of its orders subject stands: the next stream sequence to ask for and the gets left.
+pub struct OrderCursor {
+    pub gateway: Arc<Gateway>,
+    pub subject: String,
+    pub next: u64,
+    pub gets_left: usize,
 }
 
 

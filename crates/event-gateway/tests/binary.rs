@@ -7,12 +7,13 @@ mod binary_types;
 mod nats_stub;
 
 
-use agent_channel::client::{connect_channel, push_events};
+use agent_channel::client::{connect_channel, push_events, subscribe};
 use agent_channel::model::ClientTlsPaths;
 use agent_channel::proto::EventBatch;
 use agent_channel::tls::client_config;
 use binary_types::{Failure, TestResult};
-use nats_stub::{kill_connections, lock, start_stub, wait_until};
+use futures_util::StreamExt;
+use nats_stub::{kill_connections, lock, start_stub, wait_until, StoredOrder};
 use rcgen::string::Ia5String;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType};
 use std::fs;
@@ -56,6 +57,12 @@ fn write_leaf(dir: &Path, name: &str, issuer: &Issuer<'static, KeyPair>, params:
     fs::set_permissions(&leaf.key, fs::Permissions::from_mode(PRIVATE_MODE))?;
     Ok(leaf)
 }
+
+
+const SECOND_ORDER: u64 = 2;
+
+
+const THIRD_ORDER: u64 = 3;
 
 
 const SERVING_MARKER: &str = "serving";
@@ -257,6 +264,36 @@ async fn a_batch_is_published_and_sigint_stops_the_gateway_cleanly() -> TestResu
     assert!(String::from_utf8(payload)?.contains("\"tenant\":\"acme\""));
     kill_connections(&stub);
     assert!(dir.path().join("gateway-audit.log").exists());
+    stop_with(running, "-INT")
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscribed_agent_receives_only_its_own_orders_through_the_binary() -> TestResult {
+    let dir = tempdir()?;
+    let stub = start_stub(None, |state| {
+        [
+            ("orders.acme.agent-1", 1, "first"),
+            ("orders.acme.agent-2", SECOND_ORDER, "other"),
+            ("orders.acme.agent-1", THIRD_ORDER, "second"),
+        ]
+        .into_iter()
+        .for_each(|(subject, sequence, payload)| {
+            state.orders.push(StoredOrder {
+                subject: subject.to_owned(),
+                sequence,
+                payload: payload.as_bytes().to_vec(),
+            });
+        });
+    })?;
+    let site = write_site(dir.path(), stub.port)?;
+    let running = start(&site)?;
+    let channel = connect_channel(running.address, client_config(&site.client)?, SERVER_NAME).await?;
+    let stream = subscribe(channel).await?;
+    let received = tokio::time::timeout(HANG_GUARD, stream.map(|item| item.map(|envelope| envelope.envelope)).collect::<Vec<_>>()).await?;
+    let orders = received.into_iter().collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(orders, vec![b"first".to_vec(), b"second".to_vec()]);
+    kill_connections(&stub);
     stop_with(running, "-INT")
 }
 
