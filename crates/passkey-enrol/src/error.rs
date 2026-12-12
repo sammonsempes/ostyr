@@ -76,6 +76,12 @@ pub enum ServeError {
 }
 
 
+/// The runtime of the binary could not start its workers: the OS refused a thread.
+#[derive(Debug, Error)]
+#[error("the runtime could not start its workers: {0}")]
+pub struct RuntimeError(#[source] pub std::io::Error);
+
+
 /// Why the recorded ids file gave no ids: fixed texts and the file error, never a byte of the file.
 #[derive(Debug, Error)]
 pub enum RecordedError {

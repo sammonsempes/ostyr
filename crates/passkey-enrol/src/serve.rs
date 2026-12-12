@@ -379,7 +379,7 @@ pub fn interrupt_wait() -> InterruptWait {
 
 
 /// The exit code: 0 for a clean stop, 1 with one line on `out` for an error.
-pub fn finish_code<Output: std::io::Write>(result: Result<(), ServeError>, out: &mut Output) -> std::io::Result<u8> {
+pub fn finish_code<Output: std::io::Write + ?Sized>(result: Result<(), ServeError>, out: &mut Output) -> std::io::Result<u8> {
     match result {
         Ok(()) => Ok(0),
         Err(failure) => writeln!(out, "{failure}").map(|()| 1),

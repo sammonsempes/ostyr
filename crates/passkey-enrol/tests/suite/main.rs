@@ -8,6 +8,7 @@ mod code;
 mod decoy;
 #[cfg(unix)]
 mod drift;
+mod entry;
 #[cfg(unix)]
 mod finish;
 #[cfg(unix)]
