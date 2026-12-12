@@ -122,19 +122,23 @@ fn poll_once(listener: &TcpListener, statuses: &[&'static str], seen: &mut Vec<S
 }
 
 
-/// Answers each connection with the next scripted status line (then `200 OK`) until stopped; it never waits for an expected request count.
+/// Answers each connection with the next scripted status line (then `200 OK`) until stopped; a failed connection is kept for `finish` and never ends the server.
 pub fn serve(listener: TcpListener, statuses: Vec<&'static str>) -> Server {
     let stop = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&stop);
     let handle = spawn(move || {
         listener.set_nonblocking(true)?;
         let mut seen = Vec::new();
+        let mut failure = None;
         let mut polls = 0;
         while !flag.load(Ordering::SeqCst) && polls < MAX_POLLS {
             polls += 1;
-            poll_once(&listener, &statuses, &mut seen)?;
+            if let Err(error) = poll_once(&listener, &statuses, &mut seen) {
+                failure.get_or_insert(error);
+                sleep(POLL_INTERVAL);
+            }
         }
-        Ok(seen)
+        failure.map_or(Ok(seen), Err)
     });
     Server { handle, stop }
 }
