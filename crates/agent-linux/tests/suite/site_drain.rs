@@ -46,6 +46,9 @@ const OTHER: u32 = 1;
 const THREE_KINDS: usize = 3;
 
 
+const FOUR_KINDS: usize = 4;
+
+
 const LINKS: u64 = 2;
 
 
@@ -939,6 +942,7 @@ fn the_kind_order_turns_by_one_each_round_so_a_kind_that_lost_the_room_comes_fir
     assert_eq!(first_name(kind_order(accounts(), 1))?, "netflow");
     assert_eq!(first_name(kind_order(accounts(), TWO_LINES))?, "snmp-trap");
     assert_eq!(first_name(kind_order(accounts(), THREE_KINDS))?, "kea");
+    assert_eq!(first_name(kind_order(accounts(), FOUR_KINDS))?, "redfish");
     assert_eq!(first_name(kind_order(accounts(), KINDS.len()))?, "syslog");
     Ok(())
 }
@@ -1353,6 +1357,74 @@ fn a_kea_outbox_that_is_a_symlink_a_fifo_or_a_hard_link_is_refused() -> TestResu
     fs::remove_file(&events)?;
     mknodat(CWD, &events, FileType::Fifo, Mode::from_raw_mode(OWNER_ONLY), 0)?;
     pass_once(&rig)?;
+    assert!(spooled(&rig)?.is_empty());
+    Ok(())
+}
+
+
+pub fn redfish_line(extra: &str) -> String {
+    format!(
+        "{{\"@timestamp\":\"2026-12-12T10:00:00Z\",\"ecs\":{{\"version\":\"8.11\"}},\"event\":{{\"kind\":\"event\",\"dataset\":\"collector.redfish_health\",\"module\":\"collector\"}},\"labels\":{{\"redfish_health\":\"degraded\",\"redfish_device\":\"chassis_1\"}}{extra}}}\n"
+    )
+}
+
+
+pub fn redfish_rig() -> Result<Rig, Box<dyn std::error::Error>> {
+    let rig = rig()?;
+    fs::write(&rig.env.config.passwd, passwd_text(&[("redfish", rig.owner)]))?;
+    Ok(rig)
+}
+
+
+#[test]
+fn a_redfish_line_is_accepted_and_stamped_with_the_redfish_producer() -> TestResult {
+    let rig = redfish_rig()?;
+    put(&rig, "redfish", &redfish_line(""))?;
+    pass_once(&rig)?;
+    let spool = spooled(&rig)?;
+    assert_eq!(spool.len(), 1);
+    assert!(spool
+        .iter()
+        .all(|line| line.contains("\"ostyr_producer\":\"site-collector/redfish\"") && line.contains("collector.redfish_health")));
+    assert_eq!(events_len(&rig, "redfish")?, 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_redfish_line_with_a_host_an_alert_kind_a_forged_producer_or_a_syslog_shape_is_refused() -> TestResult {
+    let rig = redfish_rig()?;
+    let alert = redfish_line("").replace("\"kind\":\"event\"", "\"kind\":\"alert\"");
+    let forged = redfish_line("").replace("\"redfish_device\"", "\"ostyr_producer\":\"forged-marker\",\"redfish_device\"");
+    let refused = [
+        redfish_line(",\"host\":{\"name\":\"h\"}"),
+        alert,
+        redfish_line(",\"source\":{\"ip\":\"10.0.0.1\"}"),
+        forged,
+        good("syslog shaped"),
+    ];
+    put(&rig, "redfish", &format!("{}{}", refused.join(""), redfish_line("")))?;
+    let logs = pass_once(&rig)?;
+    let spool = spooled(&rig)?;
+    assert_eq!(spool.len(), 1);
+    assert!(spool
+        .iter()
+        .all(|line| !line.contains("forged-marker") && !line.contains("\"alert\"") && !line.contains("\"host\"")));
+    assert!(
+        logs.contains("field_not_allowed") && logs.contains("reserved_label") && logs.contains("dataset_not_allowed"),
+        "{logs}"
+    );
+    Ok(())
+}
+
+
+#[test]
+fn redfish_sharing_a_uid_with_kea_refuses_both() -> TestResult {
+    let rig = rig()?;
+    fs::write(&rig.env.config.passwd, passwd_text(&[("kea", rig.owner), ("redfish", rig.owner)]))?;
+    put(&rig, "redfish", &redfish_line(""))?;
+    let logs = pass_once(&rig)?;
+    assert_eq!(logs.matches("uid_shared").count(), TWO_LINES, "{logs}");
     assert!(spooled(&rig)?.is_empty());
     Ok(())
 }
