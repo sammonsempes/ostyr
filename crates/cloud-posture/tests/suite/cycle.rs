@@ -16,7 +16,7 @@ use core_pg::scope::{tenant_of, tenant_scope};
 use std::collections::BTreeSet;
 use std::future::ready;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -95,6 +95,7 @@ struct World {
     fail_replace: bool,
     snapshot: RwLock<Arc<Declarations>>,
     elapsed: AtomicU64,
+    stop: AtomicBool,
     scanned: Mutex<Vec<String>>,
     audit: Box<SharedAuditFn>,
     log_file: PathBuf,
@@ -140,6 +141,7 @@ fn world(names: &[&str]) -> Result<World, Box<dyn std::error::Error>> {
         fail_replace: false,
         snapshot: RwLock::new(declarations(names)?),
         elapsed: AtomicU64::new(0),
+        stop: AtomicBool::new(false),
         scanned: Mutex::new(Vec::new()),
         audit: audit_into(&log_file)?,
         log_file,
@@ -237,6 +239,7 @@ async fn cycle_with(world: &World, scan: &ScanFn<'_>, state: &mut CycleState, no
     let snapshot = || snapshot_of(world);
     let now_micros = move || now;
     let elapsed = || Duration::from_secs(world.elapsed.load(Ordering::SeqCst));
+    let stopped = || world.stop.load(Ordering::SeqCst);
     let input = CycleInput {
         scope: &scope,
         exec: &exec,
@@ -245,6 +248,7 @@ async fn cycle_with(world: &World, scan: &ScanFn<'_>, state: &mut CycleState, no
         audit: &*world.audit,
         now_micros: &now_micros,
         elapsed: &elapsed,
+        stopped: &stopped,
         budget: Duration::from_secs(BUDGET_SECONDS),
         deadline: Duration::from_secs(DEADLINE_SECONDS),
     };
@@ -640,6 +644,7 @@ async fn the_listing_is_cut_and_a_row_of_another_shape_is_skipped() -> TestResul
     let snapshot = || snapshot_of(&world);
     let now = || NOW;
     let elapsed = || Duration::ZERO;
+    let stopped = || false;
     let input = CycleInput {
         scope: &scope,
         exec: &exec,
@@ -648,6 +653,7 @@ async fn the_listing_is_cut_and_a_row_of_another_shape_is_skipped() -> TestResul
         audit: &*world.audit,
         now_micros: &now,
         elapsed: &elapsed,
+        stopped: &stopped,
         budget: Duration::from_secs(BUDGET_SECONDS),
         deadline: Duration::from_secs(DEADLINE_SECONDS),
     };
@@ -788,5 +794,23 @@ async fn a_failed_seeding_read_is_named_and_the_scans_still_run() -> TestResult 
     assert_eq!(report.stored, 1);
     let log = log_of(&world)?;
     assert!(log.contains("\"result\":\"seed_failed\""), "{log}");
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_stop_requested_during_a_scan_starts_no_further_cluster() -> TestResult {
+    let world = world(&["a", "b", "c"])?;
+    let scan = |cluster: &Cluster| {
+        note_scan(&world, cluster);
+        world.stop.store(true, Ordering::SeqCst);
+        findings_for(cluster).map_err(|_refused| ScanError::Spawn)
+    };
+    let mut state = CycleState::default();
+    let report = cycle_with(&world, &scan, &mut state, NOW).await?;
+    assert_eq!((report.stored, report.failed, report.discarded), (1, 0, 0));
+    assert!(report.not_run.is_empty());
+    assert_eq!(scanned_of(&world)?, vec!["a".to_owned()]);
+    assert_eq!(replaces_of(&world)?.len(), 1);
     Ok(())
 }

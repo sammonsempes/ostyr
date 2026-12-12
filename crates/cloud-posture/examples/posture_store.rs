@@ -1,4 +1,4 @@
-//! Live proof: `posture_store <pg.yaml> migrate | store | bulk | twin | read | page-sql`, see `USAGE`.
+//! Lab fixture builder, not a service entry point: `posture_store <pg.yaml> migrate | store | bulk | twin | read | page-sql`, see `USAGE`.
 
 use alerts::pg::pg_executor;
 use cloud_posture::error::StoreError;
@@ -6,10 +6,9 @@ use cloud_posture::limits::Limits;
 use cloud_posture::model::{Finding, Findings, FindingsPage, Severity, Skipped, Status};
 use cloud_posture::page::{read_findings, refusal_pending, PAGE_SQL};
 use cloud_posture::prowler::parse_prowler_ocsf;
-use cloud_posture::store::{replace_run, MIGRATIONS, MIGRATION_NAMESPACE, STORE_DEADLINE};
+use cloud_posture::store::{migrate_store, replace_run, STORE_DEADLINE};
 use cloud_posture::text::{escaped_whole, shown};
 use core_pg::connect::connect;
-use core_pg::migrate::migrate;
 use core_pg::scope::tenant_scope;
 use core_pg::settings::parse_settings;
 use std::error::Error;
@@ -123,7 +122,7 @@ async fn scenario(settings_file: &Path, words: &[String]) -> Result<(), Box<dyn 
     let exec = pg_executor(&client, STORE_DEADLINE);
     let prepared = match words {
         [word] if word == "migrate" => {
-            migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS, STORE_DEADLINE).await?;
+            migrate_store(&settings).await?;
             None
         }
         [word] if word == "page-sql" => {
