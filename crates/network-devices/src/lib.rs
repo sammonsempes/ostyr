@@ -7,3 +7,8 @@ pub mod error;
 pub mod load;
 pub mod model;
 pub mod plan;
+pub mod snmp_ber;
+pub mod snmp_codec;
+pub mod snmp_error;
+pub mod snmp_usm;
+pub mod types;
