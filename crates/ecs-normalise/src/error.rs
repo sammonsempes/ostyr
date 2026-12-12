@@ -28,9 +28,11 @@ pub enum NormaliseError {
     WinSecurity(#[source] WinSecError),
     #[error("invalid Caddy line: {0}")]
     Caddy(#[source] CaddyError),
-    #[error("usage: normalise [--format tetragon|sysmon|suricata|winsec|caddy]")]
+    #[error("invalid journald entry: {0}")]
+    Journal(#[source] JournalFault),
+    #[error("usage: normalise [--format tetragon|sysmon|suricata|winsec|caddy|journald]")]
     Usage,
-    #[error("unknown format `{0}` (expected tetragon, sysmon, suricata, winsec or caddy)")]
+    #[error("unknown format `{0}` (expected tetragon, sysmon, suricata, winsec, caddy or journald)")]
     UnknownFormat(String),
 }
 
@@ -122,4 +124,17 @@ pub enum CaddyError {
     MissingField(&'static str),
     #[error("the `ts` field is not a time that can be stored")]
     Time,
+}
+
+
+#[derive(Debug, Error)]
+pub enum JournalFault {
+    #[error("the entry is not a JSON object")]
+    NotAnObject,
+    #[error("the entry is not valid JSON ({category:?}, line {line}, column {column})")]
+    NotJson { category: Category, line: usize, column: usize },
+    #[error("a mapped key is repeated in the entry")]
+    Duplicate,
+    #[error("the entry has no `__REALTIME_TIMESTAMP` that can be stored")]
+    Timestamp,
 }
