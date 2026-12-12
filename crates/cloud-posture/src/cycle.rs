@@ -2,7 +2,7 @@ use crate::error::StoreError;
 use crate::model::{Cluster, Declarations, Findings};
 use crate::settings::MODULE;
 use crate::store::{replace_run_limited, MAX_RUN_DOC_BYTES};
-use crate::types::{ElapsedFn, Executor, MicrosFn, ScanFn, SnapshotFn};
+use crate::types::{ElapsedFn, Executor, MicrosFn, ScanFn, SnapshotFn, StopFn};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::reload::{bounded_parameter, fresh_request_id, RELOAD_DECLARED_KEYS};
@@ -54,6 +54,7 @@ pub struct CycleInput<'a, 'b> {
     pub audit: &'a SharedAuditFn,
     pub now_micros: &'a MicrosFn<'a>,
     pub elapsed: &'a ElapsedFn<'a>,
+    pub stopped: &'a StopFn<'a>,
     pub budget: Duration,
     pub deadline: Duration,
 }
@@ -361,7 +362,7 @@ pub async fn check_stored(input: &CycleInput<'_, '_>, state: &mut CycleState, de
 }
 
 
-/// One cycle over the clusters declared now, from the rotating start, each started only while its deadline fits the budget.
+/// One cycle over the clusters declared now, from the rotating start, each started only while its deadline fits the budget and no stop was requested.
 pub async fn run_cycle(input: &CycleInput<'_, '_>, state: &mut CycleState) -> CycleReport {
     let declarations = (input.snapshot)();
     let declared = declarations
@@ -377,7 +378,14 @@ pub async fn run_cycle(input: &CycleInput<'_, '_>, state: &mut CycleState) -> Cy
         ..CycleReport::default()
     };
     let mut attempted = 0;
-    for cluster in declarations.clusters.iter().cycle().skip(offset).take(count) {
+    for cluster in declarations
+        .clusters
+        .iter()
+        .cycle()
+        .skip(offset)
+        .take(count)
+        .take_while(|_| !(input.stopped)())
+    {
         if fits_budget((input.elapsed)(), input.deadline, input.budget) {
             attempted += 1;
             match run_cluster(input, state, cluster).await {
