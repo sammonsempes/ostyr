@@ -43,6 +43,9 @@ const ACCOUNT: u32 = 2;
 const OTHER: u32 = 1;
 
 
+const THREE_KINDS: usize = 3;
+
+
 const LINKS: u64 = 2;
 
 
@@ -935,6 +938,7 @@ fn the_kind_order_turns_by_one_each_round_so_a_kind_that_lost_the_room_comes_fir
     assert_eq!(first_name(kind_order(accounts(), 0))?, "syslog");
     assert_eq!(first_name(kind_order(accounts(), 1))?, "netflow");
     assert_eq!(first_name(kind_order(accounts(), TWO_LINES))?, "snmp-trap");
+    assert_eq!(first_name(kind_order(accounts(), THREE_KINDS))?, "kea");
     assert_eq!(first_name(kind_order(accounts(), KINDS.len()))?, "syslog");
     Ok(())
 }
@@ -1256,5 +1260,99 @@ fn the_drain_task_runs_each_round_on_its_own_thread_and_keeps_its_memory() -> Te
     let pause = pause_fn();
     runtime.block_on(run_site_drain(Arc::new(rig.env), FEW_POLLS, pause.as_ref()))?;
     assert_eq!(fs::read_to_string(rig.dir.path().join("spool"))?.lines().count(), 1);
+    Ok(())
+}
+
+
+pub fn kea_line(extra: &str) -> String {
+    format!(
+        "{{\"@timestamp\":\"2026-12-11T10:00:00Z\",\"ecs\":{{\"version\":\"8.11\"}},\"event\":{{\"kind\":\"event\",\"category\":[\"network\"],\"type\":[\"info\"],\"action\":\"lease-assigned\",\"dataset\":\"kea.lease\",\"module\":\"kea\"}},\"host\":{{\"hostname\":\"pc01\"}},\"source\":{{\"ip\":\"10.0.0.7\",\"mac\":\"aa:bb:cc:dd:ee:ff\"}}{extra}}}\n"
+    )
+}
+
+
+pub fn kea_rig() -> Result<Rig, Box<dyn std::error::Error>> {
+    let rig = rig()?;
+    fs::write(&rig.env.config.passwd, passwd_text(&[("kea", rig.owner)]))?;
+    Ok(rig)
+}
+
+
+#[test]
+fn a_kea_lease_line_is_accepted_and_stamped_with_the_kea_producer() -> TestResult {
+    let rig = kea_rig()?;
+    put(&rig, "kea", &kea_line(""))?;
+    pass_once(&rig)?;
+    let spool = spooled(&rig)?;
+    assert_eq!(spool.len(), 1);
+    assert!(spool
+        .iter()
+        .all(|line| line.contains("\"ostyr_producer\":\"site-collector/kea\"") && line.contains("lease-assigned")));
+    assert_eq!(events_len(&rig, "kea")?, 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_kea_line_with_a_destination_a_forged_producer_or_a_syslog_dataset_is_refused() -> TestResult {
+    let rig = kea_rig()?;
+    let refused = [
+        kea_line(",\"destination\":{\"ip\":\"10.0.0.1\"}"),
+        kea_line(",\"labels\":{\"ostyr_producer\":\"forged-marker\"}"),
+        kea_line(",\"labels\":{\"Bad-Key\":\"x\"}"),
+        good("syslog shaped"),
+    ];
+    put(&rig, "kea", &format!("{}{}", refused.join(""), kea_line("")))?;
+    let logs = pass_once(&rig)?;
+    let spool = spooled(&rig)?;
+    assert_eq!(spool.len(), 1);
+    assert!(spool.iter().all(|line| !line.contains("forged-marker") && !line.contains("destination")));
+    assert!(logs.contains("kind=\"kea\"") || logs.contains("kind=kea"), "{logs}");
+    assert!(logs.contains("field_not_allowed") && logs.contains("reserved_label"), "{logs}");
+    Ok(())
+}
+
+
+#[test]
+fn a_syslog_line_carrying_a_source_mac_is_still_refused() -> TestResult {
+    let rig = rig()?;
+    let mac = good("x").replace("\"message\"", "\"source\":{\"mac\":\"aa:bb:cc:dd:ee:ff\"},\"message\"");
+    put(&rig, "syslog", &mac)?;
+    let logs = pass_once(&rig)?;
+    assert!(spooled(&rig)?.is_empty());
+    assert!(logs.contains("field_not_allowed"), "{logs}");
+    Ok(())
+}
+
+
+#[test]
+fn kea_sharing_a_uid_with_syslog_refuses_both() -> TestResult {
+    let rig = rig()?;
+    fs::write(&rig.env.config.passwd, passwd_text(&[("syslog", rig.owner), ("kea", rig.owner)]))?;
+    put(&rig, "kea", &kea_line(""))?;
+    let logs = pass_once(&rig)?;
+    assert_eq!(logs.matches("uid_shared").count(), TWO_LINES, "{logs}");
+    assert!(spooled(&rig)?.is_empty());
+    Ok(())
+}
+
+
+#[test]
+fn a_kea_outbox_that_is_a_symlink_a_fifo_or_a_hard_link_is_refused() -> TestResult {
+    let rig = kea_rig()?;
+    let events = events_of(rig.dir.path(), "kea");
+    let target = rig.dir.path().join("target");
+    fs::write(&target, kea_line(""))?;
+    symlink(&target, &events)?;
+    pass_once(&rig)?;
+    assert!(spooled(&rig)?.is_empty());
+    fs::remove_file(&events)?;
+    fs::hard_link(&target, &events)?;
+    pass_once(&rig)?;
+    assert!(spooled(&rig)?.is_empty());
+    fs::remove_file(&events)?;
+    mknodat(CWD, &events, FileType::Fifo, Mode::from_raw_mode(OWNER_ONLY), 0)?;
+    pass_once(&rig)?;
+    assert!(spooled(&rig)?.is_empty());
     Ok(())
 }
