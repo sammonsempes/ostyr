@@ -66,6 +66,9 @@ pub const KEA_MODULE: &str = "kea";
 pub const KEA_TYPE: &str = "info";
 
 
+pub const REDFISH_HEALTH_DATASET: &str = "collector.redfish_health";
+
+
 const QUOTE: char = '"';
 
 
@@ -93,6 +96,7 @@ pub enum CollectorKind {
     Netflow,
     SnmpTrap,
     KeaLease,
+    RedfishHealth,
 }
 
 
@@ -392,6 +396,7 @@ pub fn dataset_allowed(kind: CollectorKind, dataset: &str) -> bool {
         CollectorKind::Netflow => dataset == NETFLOW_DATASET,
         CollectorKind::SnmpTrap => dataset == SNMP_TRAP_DATASET,
         CollectorKind::KeaLease => dataset == KEA_DATASET,
+        CollectorKind::RedfishHealth => dataset == REDFISH_HEALTH_DATASET,
     }
 }
 
@@ -503,6 +508,13 @@ pub fn kind_skeleton(kind: CollectorKind, event: &CollectorEvent) -> CollectorEv
                 hostname: host.hostname.clone(),
             }),
             source: event.source.as_ref().map(kea_source),
+            ..base
+        },
+        CollectorKind::RedfishHealth => CollectorEvent {
+            event: CollectorEventFields {
+                module: Some(COLLECTOR_MODULE.to_owned()),
+                ..base.event.clone()
+            },
             ..base
         },
     }

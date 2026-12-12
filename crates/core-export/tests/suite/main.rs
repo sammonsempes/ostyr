@@ -16,6 +16,7 @@ mod pipeline;
 mod pki;
 #[path = "../common/private.rs"]
 mod private;
+mod redfish_health;
 #[path = "../common/slow_tls_sink.rs"]
 mod slow_tls_sink;
 mod syslog;
