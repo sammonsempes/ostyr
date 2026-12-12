@@ -12,10 +12,10 @@ use agent_channel::app::{alerting_audit, append_bounded, read_bounded_line, relo
 use agent_channel::client::deliver_events;
 use agent_channel::commands::{agent_directory, command_source, paths_of, read_envelope, read_envelopes, MAX_COMMAND_FILES, MAX_ENVELOPE_FILE_BYTES};
 use agent_channel::error::{AppError, ChannelError, SinkError};
-use agent_channel::model::{ClientTlsPaths, Delivered, ExecuteRefusal, Executors, Identity, DEFAULT_MAX_MESSAGE_BYTES};
+use agent_channel::model::{ClientTlsPaths, Delivered, ExecuteRefusal, Executors, Identity, Sources, DEFAULT_MAX_MESSAGE_BYTES};
 use agent_channel::proto::EventBatch;
 use agent_channel::relay::HoldDown;
-use agent_channel::server_app::{bind_server, file_events, load_server_file, run_server, run_server_with_clock, ServerFile};
+use agent_channel::server_app::{bind_server, file_events, file_sources, load_server_file, run_server, run_server_with_clock, ServerFile};
 use agent_channel::sink::{file_sink, load_seen, open_event_store, parse_line, store_batch, EventStore};
 use agent_channel::spool::{
     append_back, append_chunks, claim_spool, count_lines, finish_spool, line_limit, load_claimed, quarantine, read_sequence, rewrite_lines,
@@ -431,7 +431,7 @@ async fn a_batch_lands_once_a_resent_batch_is_deduplicated_and_a_command_reaches
                 tracing::warn!(%error, "stop sender dropped");
             }
         }),
-        file_events(&server)?,
+        file_sources(&server)?,
         None,
     ));
     let first = run_once(&agent).await?;
@@ -470,7 +470,7 @@ async fn an_agent_started_without_its_state_file_refuses_a_command_issued_before
                 tracing::warn!(%error, "stop sender dropped");
             }
         }),
-        file_events(&server)?,
+        file_sources(&server)?,
         None,
     ));
     let first = run_once(&agent).await?;
@@ -499,7 +499,7 @@ async fn two_cycles_share_one_memory_and_the_second_refuses_the_resent_command_a
                 tracing::warn!(%error, "stop sender dropped");
             }
         }),
-        file_events(&server)?,
+        file_sources(&server)?,
         None,
     ));
     let memory = std::sync::Arc::new(agent_channel::agent_app::ResetMemory::default());
@@ -542,7 +542,7 @@ async fn a_restart_request_ends_the_run_without_failure_and_keeps_the_spool() ->
                 tracing::warn!(%error, "stop sender dropped");
             }
         }),
-        file_events(&server)?,
+        file_sources(&server)?,
         None,
     ));
     let restart = tokio::sync::Notify::new();
@@ -597,7 +597,7 @@ async fn a_restarted_server_still_deduplicates() -> TestResult {
                     tracing::warn!(%error, "stop sender dropped");
                 }
             }),
-            file_events(&server)?,
+            file_sources(&server)?,
             None,
         ));
         run_once(&agent).await?;
@@ -1267,7 +1267,7 @@ async fn a_batch_the_server_refuses_as_too_large_is_quarantined_and_delivery_goe
                 tracing::warn!(%error, "stop sender dropped");
             }
         }),
-        file_events(&server)?,
+        file_sources(&server)?,
         None,
     ));
     let big = "b".repeat(BIG_LINE);
@@ -1313,7 +1313,7 @@ async fn a_backlog_over_the_server_rate_limit_is_all_delivered_and_none_quaranti
                 tracing::warn!(%error, "stop sender dropped");
             }
         }),
-        file_events(&server)?,
+        file_sources(&server)?,
         Box::new(move || start + Duration::from_secs(read_clock.load(Ordering::SeqCst))),
         (None, None),
     ));
@@ -1376,7 +1376,7 @@ async fn a_failing_event_delivery_never_keeps_a_command_from_the_agent() -> Test
                 tracing::warn!(%error, "stop sender dropped");
             }
         }),
-        file_events(&server)?,
+        file_sources(&server)?,
         None,
     ));
     let spool = claim_spool(&agent)?;
@@ -1467,7 +1467,7 @@ async fn both_streams_stop_when_the_server_is_gone() -> TestResult {
                 tracing::warn!(%error, "stop sender dropped");
             }
         }),
-        file_events(&server)?,
+        file_sources(&server)?,
         None,
     ));
     stop.send(()).map_err(|()| "server already stopped")?;
@@ -1917,7 +1917,7 @@ async fn the_ready_signal_fires_once_the_server_is_open_and_a_dropped_receiver_i
         listener,
         None,
         stop_when(stopped),
-        file_events(&server)?,
+        file_sources(&server)?,
         Some(ready),
     ));
     bounded(started).await??;
@@ -1932,7 +1932,7 @@ async fn the_ready_signal_fires_once_the_server_is_open_and_a_dropped_receiver_i
         second,
         None,
         stop_when(stopped_again),
-        file_events(&server)?,
+        file_sources(&server)?,
         Some(gone),
     ));
     stop_again.send(()).map_err(|()| "server already stopped")?;
@@ -1958,7 +1958,7 @@ async fn a_refused_start_never_fires_the_ready_signal_and_names_the_audit_file()
         listener,
         None,
         Box::pin(std::future::pending()),
-        file_events(&server)?,
+        file_sources(&server)?,
         Some(ready),
     ))
     .await?;
@@ -1979,7 +1979,7 @@ async fn a_refused_start_never_fires_the_ready_signal_and_names_the_audit_file()
         second,
         None,
         Box::pin(std::future::pending()),
-        file_events(&server)?,
+        file_sources(&server)?,
         Some(ready_again),
     ))
     .await?;
@@ -2192,5 +2192,39 @@ fn the_quarantine_record_keys_survive_the_declared_key_filter() -> TestResult {
     ["path", "still_running", "entry", "fs_magic", "errno"]
         .iter()
         .for_each(|key| assert!(keys.contains(key), "{key}"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_server_serves_the_injected_source_and_never_reads_the_directory() -> TestResult {
+    let _logging = scoped_logging();
+    let dir = long_tempdir()?;
+    let Fixture { server, mut agent } = fixture(dir.path())?;
+    fs::remove_dir_all(&server.commands_dir)?;
+    let listener = bind_server(&server).await?;
+    agent.server = listener.local_addr()?.to_string();
+    let envelopes = vec![signed(1)?, b"junk".to_vec(), b"more".to_vec()];
+    let sources = Sources {
+        events: file_events(&server)?,
+        commands: Box::new(move |_identity| Box::pin(tokio_stream::iter(envelopes.clone()))),
+    };
+    let (stop, stopped) = oneshot::channel::<()>();
+    let handle = tokio::spawn(run_server(
+        server.clone(),
+        listener,
+        None,
+        Box::pin(async move {
+            if let Err(error) = stopped.await {
+                tracing::warn!(%error, "stop sender dropped");
+            }
+        }),
+        sources,
+        None,
+    ));
+    let outcome = run_once(&agent).await?;
+    assert_eq!((outcome.run.accepted, outcome.run.refused, outcome.executed), (1, TWICE_COUNT, 1));
+    stop.send(()).map_err(|()| "server already stopped")?;
+    bounded(handle).await???;
     Ok(())
 }

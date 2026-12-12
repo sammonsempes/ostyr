@@ -41,6 +41,7 @@ mod spool_refused;
 mod spool_sibling;
 mod state;
 mod status_wire;
+mod subscribe_source;
 mod tick;
 mod tls;
 mod types;

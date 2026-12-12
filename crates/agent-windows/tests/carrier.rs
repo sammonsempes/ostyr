@@ -8,7 +8,7 @@ mod types;
 use agent_channel::agent_app::{AgentFile, ResetMemory};
 use agent_channel::model::Executors;
 use agent_channel::relay::HoldDown;
-use agent_channel::server_app::{bind_server, file_events, run_server, ServerFile};
+use agent_channel::server_app::{bind_server, file_sources, run_server, ServerFile};
 use agent_channel::spool_dirs::{accept_any_entries, open_spool_dirs_judged};
 use agent_channel::types::PauseFuture;
 use agent_windows::session::{boxed_cycles, run_cycles, run_once, SessionConfig};
@@ -181,7 +181,7 @@ async fn the_production_run_opens_its_verifier_on_the_memory_it_is_given() -> Te
                 tracing::warn!(%error, "stop sender dropped");
             }
         }),
-        file_events(&server)?,
+        file_sources(&server)?,
         None,
     ));
     let memory = Arc::new(ResetMemory::default());
@@ -241,7 +241,7 @@ async fn two_production_cycles_log_the_absent_state_warning_once() -> TestResult
                 tracing::warn!(%error, "stop sender dropped");
             }
         }),
-        file_events(&server)?,
+        file_sources(&server)?,
         None,
     ));
     let buffer = Arc::new(Mutex::new(Vec::new()));

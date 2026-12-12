@@ -6,7 +6,7 @@ use agent_channel::blocking::{await_started, note_delivery, spawn_named, start_o
 use agent_channel::error::{AppError, BlockingError};
 use agent_channel::model::{Delivered, Executors, FileReaders};
 use agent_channel::relay::HoldDown;
-use agent_channel::server_app::{bind_server, file_events, run_server};
+use agent_channel::server_app::{bind_server, file_sources, run_server};
 use agent_channel::spool::{claim_spool, suffixed, SENDING_SUFFIX};
 use agent_channel::spool_dirs::open_spool_dirs_with;
 use agent_channel::tls::plain_readers;
@@ -184,7 +184,7 @@ async fn claim_with(spawn: agent_channel::types::SpawnFn) -> Result<AppError, Bo
                 tracing::warn!(%error, "stop sender dropped");
             }
         }),
-        file_events(&server)?,
+        file_sources(&server)?,
         None,
     ));
     let dirs = open_spool_dirs_with(&agent, accept_any_acl)?;

@@ -19,7 +19,7 @@ use agent_channel::relay::{
     check_scope, endpoint_addresses, error_text, hold_internal, is_held, is_rate_refusal, kind_of, pinned_dialer, select_endpoint, selection_order,
     stop_at, tripped, EndpointKind, HoldDown, Selected,
 };
-use agent_channel::server_app::{bind_server, file_events, run_server, ServerFile};
+use agent_channel::server_app::{bind_server, file_sources, run_server, ServerFile};
 use agent_channel::spool::{suffixed, SENDING_SUFFIX};
 use agent_channel::spool_dirs::open_spool_dirs_with;
 use agent_channel::tls::{client_config, plain_readers};
@@ -742,7 +742,7 @@ async fn start_farm(server: &ServerFile) -> Result<Farm, Box<dyn std::error::Err
                 tracing::warn!(%error, "stop sender dropped");
             }
         }),
-        file_events(server)?,
+        file_sources(server)?,
         None,
     ));
     Ok(Farm {
