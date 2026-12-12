@@ -1,0 +1,18 @@
+[Unit]
+Description=Ostyr site collector heartbeat check (%i)
+
+[Service]
+Type=oneshot
+User=ostyr-site-%i
+Group=ostyr-site-%i
+SupplementaryGroups=
+TimeoutStartSec=30
+ExecStart=/usr/local/bin/ostyr-healthcheck file-age /var/lib/ostyr-site/%i/state/heartbeat 180
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateNetwork=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=yes
+InaccessiblePaths=/etc/ostyr /var/lib/ostyr-agent
