@@ -360,7 +360,7 @@ readonly CROWDSEC_DOCKERFILE_DIGEST=d80d42b54c2723e0cb1a044a97c7a538ddf12ae41919
 readonly CROWDSEC_CONFIG_DIGEST=090e082956cda7334c2e3885b6052672a1c126fdb2de509a33a8019ab2bc00b2
 readonly CROWDSEC_PROFILES_DIGEST=90c74b8445487a51c5fedb5a79394a5db8385441182d1e3f7f90e6a5718a5cfc
 readonly CROWDSEC_CONSOLE_DIGEST=579db4ec8d0ef669bb11c6f88a198952cf8c356a09aab799c271c22f39dfadae
-readonly CROWDSEC_APPSEC_DIGEST=4667fc3d17515976473b439cc7af2dd6cbc7db217a40748a099a1b16abd1d10b
+readonly CROWDSEC_APPSEC_DIGEST=8b6faaab9fb56f2f3683318541262d4bca93b5db30bda084e8c376020bc68841
 
 crowdsec_uid_pinned() {
     local ids
@@ -448,7 +448,9 @@ crowdsec_offline() {
         && [[ -z "$(find "$dir" -mindepth 1 ! -name config.yaml ! -name profiles.yaml ! -name console.yaml ! -name appsec.yaml ! -name caddy.yaml ! -name non-syslog.yaml ! -name hub-baseline.raw ! -name data-files.sha256 ! -name hub-tree.tar ! -path "$dir/LICENSES" ! -path "$dir/LICENSES/CrowdSec-hub-MIT.txt" ! -path "$dir/LICENSES/OWASP-CRS-Apache-2.0.txt" -print)" ]] \
         && [[ -z "$(grep -rE --exclude-dir=LICENSES 'online_client|enroll|capi|forwarded_for_headers: true|0\.0\.0\.0|(^| )decisions:|duration:|enabled: true|share_[a-z_]*: true|log_media: file' "$dir" || true)" ]] \
         && grep -qxF '  log_media: stdout' "$dir/config.yaml" && grep -qxF '    use_forwarded_for_headers: false' "$dir/config.yaml" && grep -qxF '    listen_uri: 172.29.75.11:8081' "$dir/config.yaml" \
-        && grep -qxF 'listen_addr: 172.29.75.11:7422' "$dir/appsec.yaml" && grep -qxF '  enabled: false' "$dir/config.yaml" && grep -qxF '    max_items: 5000' "$dir/config.yaml" \
+        && grep -qxF 'listen_addr: 172.29.75.11:7422' "$dir/appsec.yaml" && grep -qxF 'routines: 2' "$dir/appsec.yaml" && [[ "$(grep -c '^routines:' "$dir/appsec.yaml")" -eq 1 ]] \
+        && grep -qF 'AppSec runs 2 routines and needs at least 2 vCPUs' "$COMPOSE_DIR/README.md" \
+        && grep -qxF '  enabled: false' "$dir/config.yaml" && grep -qxF '    max_items: 5000' "$dir/config.yaml" \
         && grep -qxF '    max_age: 7d' "$dir/config.yaml" && grep -qxF '  db_path: /var/lib/ostyr-crowdsec-state/db/crowdsec.db' "$dir/config.yaml"
 }
 
