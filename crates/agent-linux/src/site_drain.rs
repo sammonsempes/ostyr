@@ -210,7 +210,7 @@ pub struct SiteKind {
 }
 
 
-pub static KINDS: [SiteKind; 3] = [
+pub static KINDS: [SiteKind; 4] = [
     SiteKind {
         name: "syslog",
         kind: CollectorKind::Syslog,
@@ -222,6 +222,10 @@ pub static KINDS: [SiteKind; 3] = [
     SiteKind {
         name: "snmp-trap",
         kind: CollectorKind::SnmpTrap,
+    },
+    SiteKind {
+        name: "kea",
+        kind: CollectorKind::KeaLease,
     },
 ];
 
