@@ -370,7 +370,7 @@ pub fn warn_totals(total: &HistoryCounts, source: &str) {
     }
     let evicted = total.evicted;
     if evicted > 0 {
-        tracing::warn!(evicted, "dhcp history full, oldest rows evicted");
+        tracing::warn!(evicted, source, "dhcp history full, oldest rows evicted");
     }
 }
 

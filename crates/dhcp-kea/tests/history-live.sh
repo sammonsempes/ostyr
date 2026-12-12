@@ -20,9 +20,11 @@ ssh "${ssh_options[@]}" "$user@$address" 'bash -s' <<'REMOTE'
 set -euo pipefail
 database=history_live_$$
 rollback_database=history_roll_$$
+big_database=history_big_$$
 sudo -u postgres createdb "$database"
 sudo -u postgres createdb "$rollback_database"
-trap 'sudo -u postgres dropdb --if-exists "$database"; sudo -u postgres dropdb --if-exists "$rollback_database"' EXIT
+sudo -u postgres createdb "$big_database"
+trap 'sudo -u postgres dropdb --if-exists "$database"; sudo -u postgres dropdb --if-exists "$rollback_database"; sudo -u postgres dropdb --if-exists "$big_database"' EXIT
 run() { sudo -u postgres psql -X -q -tA -v ON_ERROR_STOP=1 -d "$database" "$@"; }
 failures=0
 check() {
@@ -31,6 +33,7 @@ check() {
 for version in 002_dhcp_lease_history 003_dhcp_history_eviction 004_dhcp_history_lock_64 005_dhcp_history_search_path_temp 006_dhcp_hostname_refused; do
     run -f "/tmp/$version.sql"
     sudo -u postgres psql -X -q -tA -v ON_ERROR_STOP=1 -d "$rollback_database" -f "/tmp/$version.sql"
+    sudo -u postgres psql -X -q -tA -v ON_ERROR_STOP=1 -d "$big_database" -f "/tmp/$version.sql"
 done
 
 NOW=1700000000
@@ -58,6 +61,7 @@ check "legacy counters equal the rows before 007" "5|1" "$(run -c "SELECT (SELEC
 run -f /tmp/007_dhcp_history_per_source.sql
 check "legacy rows keep the source .local" "4|1" "$(run -c "SELECT (SELECT count(*) FROM dhcp_lease_history WHERE tenant = 'legacy' AND source = '.local') || '|' || (SELECT count(*) FROM dhcp_lease_history WHERE tenant = 'legacy2' AND source = '.local')")"
 check "the far start row is deleted, the year 9999 and infinity ends are clamped" "t" "$(run -c "SELECT count(*) = 4 AND max(ends) <= now() + interval '$LEASE seconds' AND bool_and(starts <= ends) FROM dhcp_lease_history WHERE tenant = 'legacy'")"
+check "the migration leaves its counts readable: refused late, trimmed, kept" "1|0|5" "$(run -c "SELECT refused_late || '|' || trimmed || '|' || kept FROM dhcp_history_migration_007")"
 check "counters rebuilt per tenant and source" "4|1" "$(counter legacy)|$(counter legacy2)"
 check "the old counter table is gone" "f" "$(run -c "SELECT to_regclass('public.dhcp_history_rows') IS NOT NULL")"
 check "the old 5-argument function is gone" "f" "$(run -c "SELECT to_regprocedure('dhcp_history_store(text, jsonb, bigint, bigint, bigint)') IS NOT NULL")"
@@ -70,6 +74,25 @@ check "the function pins the search path with pg_temp" "t" "$(run -c "SELECT pro
 sudo -u postgres psql -X -q -tA -d "$rollback_database" -c "INSERT INTO dhcp_lease_history (tenant, lease_key, address, starts, ends, action, subnet_id) VALUES ('r', sha256('a'), '10.0.0.1', now(), now(), 'a', 1)" >/dev/null
 sudo -u postgres psql -X -q -tA -d "$rollback_database" --single-transaction -f /tmp/007_dhcp_history_per_source.sql -c "SELECT 1/0" >/dev/null 2>&1 || true
 check "a failure at the end of 007 rolls the whole migration back" "false|true|1" "$(sudo -u postgres psql -X -q -tA -d "$rollback_database" -c "SELECT (SELECT count(*) > 0 FROM information_schema.columns WHERE table_name = 'dhcp_lease_history' AND column_name = 'source') || '|' || (to_regclass('public.dhcp_history_rows') IS NOT NULL) || '|' || (SELECT count(*) FROM dhcp_lease_history)")"
+
+echo "--- migration 007 on 5 000 000 legacy rows of one tenant (trim to the per-source cap, then the first store under a 30 s statement timeout)"
+runbig() { sudo -u postgres psql -X -q -tA -v ON_ERROR_STOP=1 -d "$big_database" "$@"; }
+runbig -c "INSERT INTO dhcp_lease_history (tenant, lease_key, address, mac, starts, ends, action, subnet_id) SELECT 'legacy5m', sha256(convert_to('l5m' || g, 'UTF8')), ('10.' || (g % 250) || '.' || (g / 250 % 250) || '.1')::inet, 'AA-BB-CC-DD-' || to_hex(g % 256), to_timestamp($NOW + g), to_timestamp($NOW + g + 100), 'lease-assigned', 1 FROM generate_series(1, 5000000) g"
+runbig -c "INSERT INTO dhcp_history_rows VALUES ('legacy5m', 5000000)"
+runbig -c "ANALYZE dhcp_lease_history"
+check "5 000 000 legacy rows loaded" 5000000 "$(runbig -c "SELECT count(*) FROM dhcp_lease_history")"
+migration_start=$(date +%s)
+runbig -f /tmp/007_dhcp_history_per_source.sql 2>&1 | grep -i "notice" || true
+migration_seconds=$(( $(date +%s) - migration_start ))
+echo "MIGRATION 007 on 5 000 000 rows: ${migration_seconds} s (MIGRATION_DEADLINE 3600 s)"
+check "007 finished under MIGRATION_DEADLINE" t "$([[ "$migration_seconds" -lt 3600 ]] && echo t || echo f)"
+check "the migration counts: refused late, trimmed, kept" "0|4750000|250000" "$(runbig -c "SELECT refused_late || '|' || trimmed || '|' || kept FROM dhcp_history_migration_007")"
+check "the .local counter equals the kept rows, the rows are the newest by ends" "250000|250000|$((NOW + 4750001 + 100))" "$(runbig -c "SELECT (SELECT total FROM dhcp_history_source_rows WHERE tenant = 'legacy5m' AND source = '.local') || '|' || count(*) || '|' || extract(epoch FROM min(ends))::bigint FROM dhcp_lease_history WHERE tenant = 'legacy5m'")"
+store_start=$(date +%s)
+first_store="$(runbig -c "SET statement_timeout = '30s'" -c "SELECT n_inserted || '|' || n_evicted FROM dhcp_history_store('legacy5m', '.local', $(docs 1 $((NOW + 6000000))), 250000, $TENANT_CAP, 20, $LEASE, 400, $((NOW + 6000000)))" 2>&1 | tail -1)"
+echo "FIRST STORE after 007 on the trimmed tenant: $(( $(date +%s) - store_start )) s"
+check "the first store of one lease finishes under a 30 s statement timeout, evicting one row" "1|1" "$first_store"
+check "the counter still equals the rows" "250000|250000" "$(runbig -c "SELECT (SELECT total FROM dhcp_history_source_rows WHERE tenant = 'legacy5m') || '|' || count(*) FROM dhcp_lease_history WHERE tenant = 'legacy5m'")"
 
 echo "--- one source"
 check "fill to the cap: expired|inserted|duplicate|refused_full|stale|evicted|pressure" "0|100|0|0|0|0|0" "$(store acme 100 $NOW "$(docs 100 $NOW)")"
@@ -252,13 +275,26 @@ plan() {
         -c "SET auto_explain.log_analyze = on" -c "SET auto_explain.log_timing = off" -c "SET client_min_messages = log" -c "$1" 2>&1
 }
 big_b="$(plan "SELECT * FROM $(call big site-b "$(docs 1000 $((NOW + 5000000)))" 250000 $((NOW + 5000000)))")"
-echo "$big_b" | grep -E "Query Text|Seq Scan|Index|Execution|Rows Removed" | cut -c1-220 | head -60
+echo "$big_b" | grep -E "Query Text|Seq Scan|Index|Execution|Rows Removed" | cut -c1-220 | sed -n 1,60p
 check "a new source B beside a 1M-row source A: no sequential scan of the history table in any inner statement" "0" "$(echo "$big_b" | grep -c "Seq Scan on dhcp_lease_history" || true)"
 check "the expiry DELETE ranges on tenant, source and ends together" "1" "$(echo "$big_b" | grep -m1 -c "Index Cond: ((tenant = 'big'::text) AND (source = .*(ends < " || true)"
 check "the new source stored its rows beside the big one" "1000|1000000" "$(rows big site-b)|$(rows big site-a)"
 new_tenant="$(plan "SELECT * FROM $(call fresh-tenant site-b "$(docs 1000 $NOW)" 250000 $NOW)")"
-echo "$new_tenant" | grep -E "Query Text|Seq Scan|Index|Execution" | cut -c1-220 | head -40
+echo "$new_tenant" | grep -E "Query Text|Seq Scan|Index|Execution" | cut -c1-220 | sed -n 1,40p
 check "a brand new tenant before any ANALYZE: no sequential scan of the history table" "0" "$(echo "$new_tenant" | grep -c "Seq Scan on dhcp_lease_history" || true)"
+echo "--- expiry plan of a 4 000 000-row, 20-source tenant before any ANALYZE (one DELETE per known source)"
+WIDE_NOW=$((NOW + 1000 + 400 * DAY))
+run -c "INSERT INTO dhcp_lease_history (tenant, source, lease_key, address, mac, starts, ends, action, subnet_id) SELECT 'wide', 'w' || (g % 20), sha256(convert_to('wide' || g, 'UTF8')), ('10.' || (g % 250) || '.' || (g / 250 % 250) || '.1')::inet, 'AA-BB-CC-DD-' || to_hex(g % 256), to_timestamp($NOW + g), to_timestamp($NOW + g + 100), 'lease-assigned', 1 FROM generate_series(1, 4000000) g"
+run -c "INSERT INTO dhcp_history_source_rows SELECT 'wide', 'w' || s, 200000 FROM generate_series(0, 19) s"
+wide_expiry="$(plan "SELECT * FROM $(call wide w0 "$(docs 10 $WIDE_NOW)" 250000 $WIDE_NOW "" 5000000 20)")"
+echo "$wide_expiry" | grep -E "Query Text|Seq Scan|Index|Execution" | cut -c1-200 | sed -n 1,40p
+check "wide tenant: the expiry DELETE of each source ranges on tenant, source and ends together" "1" "$(echo "$wide_expiry" | grep -m1 -c "Index Cond: ((tenant = 'wide'::text) AND (source = .*(ends < " || true)"
+check "wide tenant: no sequential scan of the history table in any inner statement" "0" "$(echo "$wide_expiry" | grep -c "Seq Scan on dhcp_lease_history" || true)"
+wide_start=$(date +%s)
+wide_store="$(run -c "SET statement_timeout = '30s'" -c "SELECT n_expired FROM $(call wide w1 "'[]'::jsonb" 250000 $((WIDE_NOW + 10)) "" 5000000 20)" 2>&1 | tail -1)"
+echo "WIDE expiry store: $(( $(date +%s) - wide_start )) s"
+check "wide tenant: a second expiry call finishes under a 30 s statement timeout" "t" "$([[ "$wide_store" =~ ^[0-9]+$ ]] && echo t || echo "$wide_store")"
+run -c "DELETE FROM dhcp_lease_history WHERE tenant = 'wide'; DELETE FROM dhcp_history_source_rows WHERE tenant = 'wide'"
 for lookup in "WHERE tenant = 'big' AND address = '10.1.0.1'::inet AND starts <= to_timestamp($((NOW + 9000000))) ORDER BY starts DESC LIMIT 101" "WHERE tenant = 'big' AND mac = 'AA-BB-CC-DD-1' AND starts < to_timestamp($((NOW + 9000000))) ORDER BY starts DESC LIMIT 101"; do
     echo "EXPLAIN lookup: $(run -c "EXPLAIN SELECT host(address), coalesce(mac, ''), source FROM dhcp_lease_history $lookup" | head -3 | tr '\n' ' ')"
     check "lookup uses an index, not a sequential scan" "0" "$(run -c "EXPLAIN SELECT source FROM dhcp_lease_history $lookup" | grep -c "Seq Scan" || true)"

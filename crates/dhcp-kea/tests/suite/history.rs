@@ -511,6 +511,8 @@ async fn a_full_tenant_evicts_its_oldest_rows_and_keeps_the_newest() -> TestResu
     assert_eq!(counts.pressure, REFUSED_OF_BATCH);
     assert_eq!(quiet, HistoryCounts::default());
     assert_eq!(logged.matches("oldest rows evicted").count(), 1, "{logged}");
+    let evicted_line = logged.lines().find(|line| line.contains("oldest rows evicted")).ok_or("evicted line")?;
+    assert!(evicted_line.contains("source=\".local\""), "{evicted_line}");
     assert_eq!(newest_start, Some(NOW + DAY + i64::try_from(OVER_CAP_BATCH)? - 1));
     assert_eq!(row_count(&store)?, usize::try_from(SMALL_CAP)?);
     Ok(())
@@ -1552,6 +1554,13 @@ fn the_seventh_migration_carries_the_same_lease_bound_as_the_code() -> TestResul
     assert_eq!(seventh.version, "007_dhcp_history_per_source");
     assert!(seventh.sql.contains(&format!("interval '{MAX_LEASE_SECONDS} seconds'")));
     assert!(seventh.sql.contains("PRIMARY KEY (tenant, source, lease_key)"));
+    assert!(seventh.sql.contains(&format!("r.place > {MAX_ROWS_PER_SOURCE}")));
+    assert!(seventh.sql.contains(&format!("trimmed to {MAX_ROWS_PER_SOURCE} per tenant")));
+    assert!(seventh.sql.contains("INSERT INTO dhcp_history_migration_007"));
+    assert!(seventh
+        .sql
+        .contains("FOR known_source IN SELECT c.source FROM dhcp_history_source_rows c"));
+    assert!(seventh.sql.contains("tenant = tenant_name AND source = known_source AND ends < cutoff"));
     assert!(seventh
         .sql
         .contains("DROP FUNCTION dhcp_history_store(text, jsonb, bigint, bigint, bigint)"));

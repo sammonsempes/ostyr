@@ -1,7 +1,27 @@
 ALTER TABLE dhcp_lease_history ADD COLUMN source text NOT NULL DEFAULT '.local';
 ALTER TABLE dhcp_lease_history ALTER COLUMN source DROP DEFAULT;
-DELETE FROM dhcp_lease_history WHERE starts > now() + interval '315360000 seconds';
-UPDATE dhcp_lease_history SET ends = now() + interval '315360000 seconds' WHERE ends > now() + interval '315360000 seconds';
+CREATE TABLE dhcp_history_migration_007 (refused_late bigint NOT NULL, trimmed bigint NOT NULL, kept bigint NOT NULL);
+DO $migrate$
+DECLARE
+    horizon timestamptz := now() + interval '315360000 seconds';
+    n_late bigint;
+    n_trimmed bigint;
+    n_kept bigint;
+BEGIN
+    DELETE FROM dhcp_lease_history WHERE starts > horizon;
+    GET DIAGNOSTICS n_late = ROW_COUNT;
+    WITH ranked AS (
+        SELECT tenant, lease_key, row_number() OVER (PARTITION BY tenant ORDER BY least(ends, horizon) DESC, starts DESC, lease_key DESC) AS place
+        FROM dhcp_lease_history
+    )
+    DELETE FROM dhcp_lease_history h USING ranked r WHERE h.tenant = r.tenant AND h.lease_key = r.lease_key AND r.place > 250000;
+    GET DIAGNOSTICS n_trimmed = ROW_COUNT;
+    UPDATE dhcp_lease_history SET ends = horizon WHERE ends > horizon;
+    SELECT count(*) INTO n_kept FROM dhcp_lease_history;
+    INSERT INTO dhcp_history_migration_007 VALUES (n_late, n_trimmed, n_kept);
+    RAISE NOTICE 'dhcp_history 007: % rows refused for a late start, % rows trimmed to 250000 per tenant, % rows kept', n_late, n_trimmed, n_kept;
+END
+$migrate$;
 ALTER TABLE dhcp_lease_history DROP CONSTRAINT dhcp_lease_history_pkey;
 ALTER TABLE dhcp_lease_history ADD PRIMARY KEY (tenant, source, lease_key);
 CREATE INDEX dhcp_lease_history_source_ends ON dhcp_lease_history (tenant, source, ends, starts, lease_key);
@@ -30,6 +50,8 @@ DECLARE
     source_total bigint;
     tenant_total bigint;
     known_sources bigint;
+    known_source text;
+    n_gone bigint;
     n_fresh bigint;
     n_admitted bigint;
 BEGIN
@@ -37,15 +59,13 @@ BEGIN
         RAISE EXCEPTION 'dhcp_history_store: invalid source' USING ERRCODE = '22023';
     END IF;
     PERFORM pg_advisory_xact_lock(hashtextextended('dhcp_history_store/' || tenant_name, 0));
-    WITH gone AS (
-        DELETE FROM dhcp_lease_history WHERE tenant = tenant_name AND ends < cutoff
-            AND source IN (SELECT s.source FROM dhcp_history_source_rows s WHERE s.tenant = tenant_name) RETURNING source
-    ),
-    per_source AS (SELECT source, count(*) AS n FROM gone GROUP BY source),
-    moved AS (
-        UPDATE dhcp_history_source_rows c SET total = c.total - p.n FROM per_source p WHERE c.tenant = tenant_name AND c.source = p.source RETURNING 1
-    )
-    SELECT coalesce(sum(n), 0) INTO n_expired FROM per_source;
+    n_expired := 0;
+    FOR known_source IN SELECT c.source FROM dhcp_history_source_rows c WHERE c.tenant = tenant_name ORDER BY c.source LOOP
+        DELETE FROM dhcp_lease_history WHERE tenant = tenant_name AND source = known_source AND ends < cutoff;
+        GET DIAGNOSTICS n_gone = ROW_COUNT;
+        n_expired := n_expired + n_gone;
+        UPDATE dhcp_history_source_rows SET total = total - n_gone WHERE tenant = tenant_name AND source = known_source;
+    END LOOP;
     DELETE FROM dhcp_history_source_rows WHERE tenant = tenant_name AND total <= 0;
     n_inserted := 0;
     n_duplicate := 0;
