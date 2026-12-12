@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 core-config = { version = "0.0.0", path = "../core-config" }
+core-clickhouse = { version = "0.0.0", path = "../core-clickhouse" }
 core-pg = { version = "0.0.0", path = "../core-pg" }
 metrics-ingest = { version = "0.0.0", path = "../metrics-ingest" }
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace"] }
@@ -18,6 +19,7 @@ siem-ingest = { version = "0.0.0", path = "../siem-ingest" }
 siem-schema = { version = "0.0.0", path = "../siem-schema" }
 thiserror = "2"
 tracing = "0.1"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 socket2 = "0.6"
