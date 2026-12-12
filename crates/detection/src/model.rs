@@ -111,15 +111,19 @@ pub enum SinkKind {
 }
 
 
-/// The service file: the output paths and the sink are read at start, the `ingest` and `postgres` sections and the rule files on every reload.
+/// The service file: the output paths, the sink and the rule pack directory are read at start, the `ingest` and `postgres` sections and the rules on every reload.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DetectionFile {
     pub audit_file: PathBuf,
     pub checkpoint_dir: PathBuf,
     pub alerts_file: PathBuf,
-    pub mapping_file: PathBuf,
-    pub rule_files: Vec<PathBuf>,
+    #[serde(default)]
+    pub mapping_file: Option<PathBuf>,
+    #[serde(default)]
+    pub rule_files: Option<Vec<PathBuf>>,
+    #[serde(default)]
+    pub rule_pack: Option<PathBuf>,
     #[serde(default)]
     pub sink: SinkKind,
     #[serde(default)]
@@ -147,6 +151,7 @@ pub struct RetroSection {
 pub struct RetroConfig {
     pub reader: RetroSettings,
     pub mapping_file: PathBuf,
+    pub mapping_name: Option<String>,
     pub mapping: Arc<FieldMapping>,
     pub mapping_digest: String,
 }
@@ -195,6 +200,15 @@ pub struct FixedPaths {
     pub sink: SinkKind,
     pub retro_tenants: Option<Vec<String>>,
     pub heartbeat_file: Option<PathBuf>,
+    pub rule_pack: Option<PathBuf>,
+}
+
+
+/// Where the rules come from: the mapping file with the rule files, or one rule pack directory read through the corpus gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuleSource {
+    Files { mapping_file: PathBuf, rule_files: Vec<PathBuf> },
+    Pack(PathBuf),
 }
 
 

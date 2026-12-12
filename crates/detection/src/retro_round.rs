@@ -44,7 +44,7 @@ pub struct Refusal {
 }
 
 
-/// The cursors, where the next round starts in the pair list, when each pair last stored a loss alert, the losses dropped since, and the refused rules.
+/// The cursors, where the next round starts in the pair list, when each pair last stored a loss alert, the losses dropped since, the refused rules, and the rounds skipped in a row for an unaccepted mapping.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RetroState {
     pub cursors: RetroCursors,
@@ -52,6 +52,7 @@ pub struct RetroState {
     pub last_loss: BTreeMap<PairKey, i64>,
     pub suppressed: BTreeMap<PairKey, usize>,
     pub refused: BTreeMap<PairKey, Refusal>,
+    pub mapping_unaccepted: u64,
 }
 
 
