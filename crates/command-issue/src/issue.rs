@@ -107,15 +107,49 @@ pub fn sign_envelope(pair: &Pair, request: &IssueRequest<'_>, now: u64, sequence
 }
 
 
-/// A tenant refusal needs the tenant lock and a count before any directory or row exists.
-pub async fn guard_new_agent(issuer: &Issuer<'_>, scope: &TenantScope, row: Option<RowState>) -> Result<(), IssueError> {
+/// A tenant refusal needs the tenant lock and a count before any directory or row exists; shared by `issue_command` and `issue_order`.
+pub async fn guard_agent_cap(
+    client: &Client,
+    scope: &TenantScope,
+    row: Option<RowState>,
+    deadline: Duration,
+    max_agents: u64,
+    refusals: &AtomicU64,
+) -> Result<(), IssueError> {
     match row {
         Some(_) => Ok(()),
         None => {
-            lock_tenant(issuer.client, scope, issuer.deadline).await?;
-            let count = count_agents(issuer.client, scope, issuer.deadline).await?;
-            check_agent_cap(tenant_of(scope), count, issuer.limits.max_agents, issuer.agent_limit_refusals)
+            lock_tenant(client, scope, deadline).await?;
+            let count = count_agents(client, scope, deadline).await?;
+            check_agent_cap(tenant_of(scope), count, max_agents, refusals)
         }
+    }
+}
+
+
+pub async fn guard_new_agent(issuer: &Issuer<'_>, scope: &TenantScope, row: Option<RowState>) -> Result<(), IssueError> {
+    guard_agent_cap(
+        issuer.client,
+        scope,
+        row,
+        issuer.deadline,
+        issuer.limits.max_agents,
+        issuer.agent_limit_refusals,
+    )
+    .await
+}
+
+
+/// The record of one issue; `command_id` is the digest of the envelope bytes.
+pub fn issued_of(request: &IssueRequest<'_>, envelope: &[u8], sequence: u64, now: u64, expires_at: u64) -> Issued {
+    Issued {
+        tenant: request.tenant.to_owned(),
+        agent_id: request.agent_id.to_owned(),
+        action: request.action,
+        command_id: HEXLOWER.encode(&Sha256::digest(envelope)),
+        sequence,
+        issued_at: now,
+        expires_at,
     }
 }
 
@@ -161,15 +195,7 @@ pub async fn locked_issue(issuer: &Issuer<'_>, scope: &TenantScope, request: &Is
     let sequence = allocate(issuer.client, scope, request.agent_id, highest_queued, issuer.deadline).await?;
     let (envelope, expires_at) = sign_envelope(&pair, request, now, sequence)?;
     let staged = stage(issuer.dirs, &envelope)?;
-    let issued = Issued {
-        tenant: request.tenant.to_owned(),
-        agent_id: request.agent_id.to_owned(),
-        action: request.action,
-        command_id: HEXLOWER.encode(&Sha256::digest(&envelope)),
-        sequence,
-        issued_at: now,
-        expires_at,
-    };
+    let issued = issued_of(request, &envelope, sequence, now, expires_at);
     let name = envelope_name(sequence, expires_at);
     publish_staged(issuer, &directory, &staged, &issued, &name)?;
     Ok(Published {
@@ -181,10 +207,15 @@ pub async fn locked_issue(issuer: &Issuer<'_>, scope: &TenantScope, request: &Is
 }
 
 
-pub async fn rollback_logged(issuer: &Issuer<'_>) {
-    if let Err(error) = rollback(issuer.client, issuer.deadline).await {
+pub async fn rollback_client(client: &Client, deadline: Duration) {
+    if let Err(error) = rollback(client, deadline).await {
         warn!(%error, "command issue rollback failed");
     }
+}
+
+
+pub async fn rollback_logged(issuer: &Issuer<'_>) {
+    rollback_client(issuer.client, issuer.deadline).await;
 }
 
 

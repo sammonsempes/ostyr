@@ -5,6 +5,7 @@ pub mod error;
 pub mod issue;
 pub mod key;
 pub mod limits;
+pub mod order;
 pub mod queue;
 pub mod sequence;
 pub mod types;

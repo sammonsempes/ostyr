@@ -15,6 +15,7 @@ data-encoding = "2.11.1"
 ed25519-dalek = "3"
 getrandom = "0.4.3"
 sha2 = "0.10"
+siem-ingest = { path = "../siem-ingest" }
 thiserror = "2"
 tokio-postgres = "0.7"
 tracing = "0.1"
