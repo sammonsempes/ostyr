@@ -8,7 +8,7 @@ mod service {
     use core_api::config::{DEFAULT_LOG_LEVEL, DEFAULT_TENANT};
     use core_api::logging::reloadable_dispatch;
     use core_api::server::{new_listener, run_loaded, stop_listener};
-    use core_api::state::replace_senders;
+    use core_api::state::{replace_mail_senders, replace_senders};
     use core_api::types::{SenderTable, SharedListener};
     use core_config::load::load_module;
     use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, ReloadOutcome, Subscriber};
@@ -16,7 +16,7 @@ mod service {
     use core_config::signal::reload_on_signals;
     use core_config::watch::watch_files;
     use core_pg::migrate::migrate;
-    use phishing_report::api::phishing_parts;
+    use phishing_report::api::{phishing_parts, REPORTS_PATH};
     use phishing_report::backend::{pg_backend, ACTOR};
     use phishing_report::isolate::{default_isolation, parse_child_main, CHILD_ARGUMENT};
     use phishing_report::settings::open_phishing;
@@ -60,7 +60,10 @@ mod service {
 
     fn push_senders(listener: &SharedListener, table: &SenderTable) {
         match listener.state.get() {
-            Some(state) => replace_senders(state, table.clone()),
+            Some(state) => {
+                replace_mail_senders(state, &format!("POST {REPORTS_PATH}"), table.values().cloned().collect());
+                replace_senders(state, table.clone());
+            }
             None => tracing::error!("core-api has no state yet: the sender table was not handed over"),
         }
     }

@@ -6,7 +6,7 @@ use axum::http::{Request, StatusCode};
 use axum::Router;
 use core_api::routes::build_router;
 use core_api::server::new_listener;
-use core_api::state::build_state_from_files;
+use core_api::state::{build_state_from_files, replace_mail_senders};
 use core_api::types::SharedState;
 use core_config::load::load_module;
 use core_config::reload::{current_config, reload, ReloadOutcome};
@@ -133,6 +133,7 @@ fn site(modules: &str, selected: &[Module]) -> Result<Site, TestError> {
     let state: SharedState = Arc::new(build_state_from_files(&config, access, documents)?);
     listener.state.get_or_init(|| state.clone());
     push_senders(&listener, &current_config(&runtime.senders));
+    replace_mail_senders(&state, &format!("POST {REPORTS_PATH}"), [COLLECTOR.to_owned()].into_iter().collect());
     Ok(Site {
         _dir: dir,
         router: build_router(state, extra),

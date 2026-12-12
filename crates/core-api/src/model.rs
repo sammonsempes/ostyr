@@ -1,8 +1,8 @@
 use crate::error::StartupError;
 use crate::server::stop_listener;
 use crate::types::{
-    AccessTable, ConnectionTable, KeyedLimiter, SenderPermit, SenderSlots, SenderTable, ServerHandle, SharedHttpFn, SharedLimits, SharedListener,
-    SharedResolveFn, VerifyPasswordFn, WatchGuard,
+    AccessTable, ConnectionTable, KeyedLimiter, MailSenderTable, SenderPermit, SenderSlots, SenderTable, ServerHandle, SharedHttpFn, SharedLimits,
+    SharedListener, SharedResolveFn, VerifyPasswordFn, WatchGuard,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use axum::http::StatusCode;
@@ -75,6 +75,7 @@ pub struct ApiState {
     pub detached_read_sources: ConnectionTable,
     pub detached_reads_refused: AtomicU64,
     pub senders: ArcSwap<SenderTable>,
+    pub mail_senders: ArcSwap<MailSenderTable>,
     pub sender_slots: SenderSlots,
     pub sender_pool: DetachedPool,
     pub sender_refused: AtomicU64,
@@ -367,6 +368,7 @@ pub enum ApiError {
     PasskeysUnavailable,
     UnsupportedMediaType,
     SenderBusy,
+    SenderNotAllowed,
     Internal,
 }
 
