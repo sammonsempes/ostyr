@@ -186,6 +186,25 @@ pub struct NewObservable<'form> {
 }
 
 
+/// The five fields of a new status incident, each already checked; `internal_note` holds the LF form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewStatusIncident<'form> {
+    pub service: &'form str,
+    pub title: &'form str,
+    pub published: bool,
+    pub started_at: i64,
+    pub internal_note: String,
+}
+
+
+/// The API's reply to a created status incident.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct StatusIncidentView {
+    pub id: i64,
+    pub version: i64,
+}
+
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct CommentView {
     pub author: String,

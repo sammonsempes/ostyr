@@ -2,7 +2,7 @@ use crate::model::Language;
 use crate::types::TextTable;
 
 
-pub const TEXT_COUNT: usize = 514;
+pub const TEXT_COUNT: usize = 524;
 
 
 pub const MISSING_TEXT: &str = "???";
@@ -473,6 +473,19 @@ pub static ENGLISH: [(&str, &str); TEXT_COUNT] = [
     ("dhcp_action_declined", "Declined"),
     ("dhcp_action_reclaimed", "Expired and reclaimed"),
     ("dhcp_action_other", "Other"),
+    ("nav_status", "Status incident"),
+    ("title_status_incident", "Open a status incident"),
+    ("status_f_service", "Service"),
+    ("status_f_title", "Title"),
+    ("status_f_published", "Publish on the public status page"),
+    ("status_f_note", "Internal note"),
+    (
+        "status_public_warning",
+        "The title is shown on the public status page when published. The internal note is never shown there.",
+    ),
+    ("status_submit", "Open incident"),
+    ("status_opened_prefix", "Incident"),
+    ("status_opened_suffix", "opened, version"),
     ("nav_shell", "Remote shell"),
     ("title_shell", "Remote shell sessions"),
     ("title_shell_session", "Remote shell session"),
@@ -1021,6 +1034,19 @@ pub static FRENCH: [(&str, &str); TEXT_COUNT] = [
     ("dhcp_action_declined", "Refusé"),
     ("dhcp_action_reclaimed", "Expiré et récupéré"),
     ("dhcp_action_other", "Autre"),
+    ("nav_status", "Incident de statut"),
+    ("title_status_incident", "Ouvrir un incident de statut"),
+    ("status_f_service", "Service"),
+    ("status_f_title", "Titre"),
+    ("status_f_published", "Publier sur la page de statut publique"),
+    ("status_f_note", "Note interne"),
+    (
+        "status_public_warning",
+        "Le titre est affiché sur la page de statut publique s'il est publié. La note interne n'y est jamais affichée.",
+    ),
+    ("status_submit", "Ouvrir l'incident"),
+    ("status_opened_prefix", "Incident"),
+    ("status_opened_suffix", "ouvert, version"),
     ("nav_shell", "Shell distant"),
     ("title_shell", "Sessions de shell distant"),
     ("title_shell_session", "Session de shell distant"),

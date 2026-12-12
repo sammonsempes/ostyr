@@ -3,8 +3,9 @@ use crate::api::{
     valid_dhcp_hostname, valid_id, valid_oncall_text, valid_pack_id, valid_shell_hash, valid_shell_reference, valid_shell_subject,
     valid_sla_report_id, valid_state_asset, valid_state_id, valid_vuln_asset, valid_vuln_field, vuln_score, CERT_FILTERS, EVENTS_WINDOWS, ID_LENGTH,
     MAX_COMMENT_CHARS, MAX_EVENTS_HOST_BYTES, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_ONCALL_FINGERPRINT_BYTES, MAX_RISK_VALUE,
-    MAX_SHELL_REFERENCE_BYTES, MAX_SHELL_SUBJECT_BYTES, MAX_SOURCE_CHARS, MAX_STATE_ID_CHARS, MIN_SHELL_FRAMES, OBSERVABLE_IOCS, OBSERVABLE_KINDS,
-    OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS, RUN_CHANGED_KEY, SHELL_OPEN_ONLY, STATE_VERDICTS, VERDICT_ALL, VULN_CVSS_MAX, VULN_EPSS_MAX,
+    MAX_SHELL_REFERENCE_BYTES, MAX_SHELL_SUBJECT_BYTES, MAX_SOURCE_CHARS, MAX_STATE_ID_CHARS, MAX_STATUS_NOTE_CHARS, MAX_STATUS_SERVICE_CHARS,
+    MAX_STATUS_TITLE_CHARS, MIN_SHELL_FRAMES, OBSERVABLE_IOCS, OBSERVABLE_KINDS, OBSERVABLE_PAPS, OBSERVABLE_TLPS, RISK_KINDS, RUN_CHANGED_KEY,
+    SHELL_OPEN_ONLY, STATE_VERDICTS, VERDICT_ALL, VULN_CVSS_MAX, VULN_EPSS_MAX,
 };
 use crate::model::{
     Alert, AlertDetailView, AlertPage, AssetDetailView, AssetPageView, AssetSummaryView, AttackListView, AttackReportItem, AttackReportView,
@@ -13,7 +14,7 @@ use crate::model::{
     LinksPanel, LookupView, ObservableView, ObservablesPanel, OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem,
     PlaybookRunView, PlaybookTrace, PostureFindingView, PostureRunView, PostureView, RiskDetailView, RiskEntityView, RiskListView, RiskTruncatedView,
     ShellEnd, ShellFacts, ShellListView, ShellQuery, ShellSessionView, SlaLineView, SlaListView, SlaReportItem, SlaReportView, StateAssetView,
-    StateListView, StateView, TraceStepView, TriageView, VulnAssetView, VulnListView, VulnView,
+    StateListView, StateView, StatusIncidentView, TraceStepView, TriageView, VulnAssetView, VulnListView, VulnView,
 };
 use crate::strings::{
     action_key, allowed_actions, case_severity_class, case_severity_key, dhcp_action_key, language_tag, posture_severity_key, posture_status_key,
@@ -210,6 +211,7 @@ pub fn layout_with(language: Language, title_key: &str, csrf: Option<&str>, swit
                         (go("/backups", text(language, "nav_backups")))
                         (go("/attack-paths", text(language, "nav_attack_paths")))
                         (go("/remote-shell", text(language, "nav_shell")))
+                        (go("/status-incidents", text(language, "nav_status")))
                         form method="post" action="/logout" {
                             input type="hidden" name="csrf" value=(token);
                             button type="submit" { (text(language, "nav_logout")) }
@@ -2093,6 +2095,57 @@ pub fn oncall_head(language: Language) -> Markup {
             }
         }
     }
+}
+
+
+/// The create form: the tenant and the start time are never fields; the handler checks every value again.
+pub fn status_incident_page(language: Language, csrf: &str) -> Markup {
+    layout(
+        language,
+        "title_status_incident",
+        Some(csrf),
+        html! {
+            h1 { (text(language, "title_status_incident")) }
+            form method="post" action="/status-incidents" {
+                input type="hidden" name="csrf" value=(csrf);
+                label {
+                    (text(language, "status_f_service"))
+                    input type="text" name="service" required maxlength=(MAX_STATUS_SERVICE_CHARS);
+                }
+                label {
+                    (text(language, "status_f_title"))
+                    input type="text" name="title" required maxlength=(MAX_STATUS_TITLE_CHARS);
+                }
+                label {
+                    input type="checkbox" name="published";
+                    (text(language, "status_f_published"))
+                }
+                div class="notice" { (text(language, "status_public_warning")) }
+                label {
+                    (text(language, "status_f_note"))
+                    textarea name="internal_note" maxlength=(MAX_STATUS_NOTE_CHARS) {}
+                }
+                button type="submit" { (text(language, "status_submit")) }
+            }
+        },
+    )
+}
+
+
+/// The answer to a created incident: two checked numbers, no form (a second submit would open a second incident).
+pub fn status_incident_opened_page(language: Language, csrf: &str, incident: &StatusIncidentView) -> Markup {
+    layout(
+        language,
+        "title_status_incident",
+        Some(csrf),
+        html! {
+            h1 { (text(language, "title_status_incident")) }
+            div {
+                (text(language, "status_opened_prefix")) " " (incident.id) " " (text(language, "status_opened_suffix")) " " (incident.version)
+            }
+            (go("/status-incidents", text(language, "nav_status")))
+        },
+    )
 }
 
 
