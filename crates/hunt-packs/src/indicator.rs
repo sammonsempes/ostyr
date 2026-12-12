@@ -85,8 +85,8 @@ pub enum IndicatorError {
 
 
 /// Whole seconds of a microsecond clock reading.
-pub fn seconds_of(now_micros: u64) -> i64 {
-    i64::try_from(now_micros / MICROS_PER_SECOND).unwrap_or(i64::MAX)
+pub fn seconds_of(now_micros: u64) -> Result<i64, TryFromIntError> {
+    i64::try_from(now_micros / MICROS_PER_SECOND)
 }
 
 
@@ -98,25 +98,25 @@ pub fn cutoff(max_schedule: u64, now: i64) -> Option<i64> {
 }
 
 
-/// Hunted: not `NotHunted` and the last run ended after the cutoff of the slowest pack of the technique.
+/// Hunted: not `NotHunted` and the last run ended between the cutoff of the slowest runnable pack of the technique and now.
 pub fn is_hunted(entry: &TechniqueCoverage, schedules: &BTreeMap<&str, u64>, now: i64) -> bool {
     let slowest = entry.packs.iter().filter_map(|id| schedules.get(id.as_str()).copied()).max();
     let fresh = slowest
         .and_then(|schedule| cutoff(schedule, now))
         .zip(entry.last_hunted)
-        .is_some_and(|(oldest, end)| end >= oldest);
+        .is_some_and(|(oldest, end)| end >= oldest && end <= now);
     entry.state != TechniqueState::NotHunted && fresh
 }
 
 
 /// The first reason no figure can be given.
 pub fn refusal(report: &CoverageReport, set: &PackSet, techniques: usize) -> Option<Unavailable> {
-    if set.packs.is_empty() {
-        Some(Unavailable::NoPacks)
-    } else if set.refused > 0 {
+    if set.refused > 0 {
         Some(Unavailable::RefusedFiles)
     } else if report.skipped > 0 {
         Some(Unavailable::Skipped)
+    } else if set.packs.is_empty() {
+        Some(Unavailable::NoPacks)
     } else if techniques == 0 {
         Some(Unavailable::NoTechniques)
     } else if techniques < MIN_ASSESSABLE_TECHNIQUES {
@@ -143,10 +143,11 @@ pub fn source_text(report: &CoverageReport, set: &PackSet, techniques: usize, hu
 
 
 fn figure(report: &CoverageReport, set: &PackSet, tenant: &str, now_micros: u64, techniques: usize) -> Result<HuntIndicator, IndicatorError> {
-    let now = seconds_of(now_micros);
+    let now = seconds_of(now_micros)?;
     let schedules: BTreeMap<&str, u64> = set
         .packs
         .iter()
+        .filter(|loaded| loaded.pack.source != Source::Osquery)
         .map(|loaded| (loaded.pack.id.as_str(), loaded.pack.schedule_seconds))
         .collect();
     let hunted = report
@@ -198,7 +199,7 @@ where
     FindingsExec: FnMut(&TenantScope, &'static str, Vec<Param>) -> FindingsPending,
     FindingsPending: Future<Output = Result<Vec<FindingsRow>, PgError>>,
 {
-    let now = seconds_of(now_micros);
+    let now = seconds_of(now_micros)?;
     let start = now
         .checked_sub(COVERAGE_DAYS * SECONDS_PER_DAY)
         .filter(|seconds| *seconds >= 0)

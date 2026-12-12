@@ -273,10 +273,55 @@ fn the_slowest_pack_of_a_technique_sets_its_window() -> TestResult {
     packs.push(pack_with("slow", "T1000", DAY * TEN as u64, Source::Clickhouse));
     let runs: Vec<RunRow> = packs
         .iter()
+        .filter(|pack| pack.id != "slow")
         .map(|pack| run(&pack.id, if pack.id == "p0" { NOW - FIVE_DAYS } else { NOW - HOUR }))
         .collect();
     let result = outcome(&set_of(packs.clone(), 0), &report_of(&packs, &runs, &[])?)?;
     assert_eq!(value_of(&result)?, ALL);
+    Ok(())
+}
+
+
+#[test]
+fn an_osquery_pack_never_widens_the_window() -> TestResult {
+    let mut packs = numbered(TEN);
+    packs.push(pack_with("lazy", "T1000", DAY * TEN as u64, Source::Osquery));
+    let runs: Vec<RunRow> = packs
+        .iter()
+        .filter(|pack| pack.id != "lazy")
+        .map(|pack| run(&pack.id, if pack.id == "p0" { NOW - FIVE_DAYS } else { NOW - HOUR }))
+        .collect();
+    let result = outcome(&set_of(packs.clone(), 0), &report_of(&packs, &runs, &[])?)?;
+    assert_eq!(value_of(&result)?, NINE_TENTHS);
+    Ok(())
+}
+
+
+#[test]
+fn a_run_end_after_now_is_not_fresh() -> TestResult {
+    let packs = numbered(TEN);
+    let runs: Vec<RunRow> = packs.iter().map(|pack| run(&pack.id, NOW - HOUR)).collect();
+    let future: Vec<RunRow> = runs
+        .into_iter()
+        .map(|row| if row.pack_id == "p0" { run("p0", NOW + HOUR) } else { row })
+        .collect();
+    let findings = vec![found("p0", 1)];
+    let result = outcome(&set_of(packs.clone(), 0), &report_of(&packs, &future, &findings)?)?;
+    assert_eq!(value_of(&result)?, NINE_TENTHS);
+    Ok(())
+}
+
+
+#[test]
+fn the_loudest_refusal_comes_first() -> TestResult {
+    let packs = numbered(TEN);
+    let none = outcome(&set_of(Vec::new(), 1), &report_of(&[], &[], &[])?)?;
+    assert_eq!(none.unavailable, Some(Unavailable::RefusedFiles));
+    let hostile = vec![run("unloaded", NOW - HOUR)];
+    let both = outcome(&set_of(packs.clone(), 1), &report_of(&packs, &hostile, &[])?)?;
+    assert_eq!(both.unavailable, Some(Unavailable::RefusedFiles));
+    let skipped_empty = outcome(&set_of(Vec::new(), 0), &report_of(&[], &hostile, &[])?)?;
+    assert_eq!(skipped_empty.unavailable, Some(Unavailable::Skipped));
     Ok(())
 }
 
@@ -395,8 +440,8 @@ fn the_cutoff_is_checked_arithmetic() -> TestResult {
     assert_eq!(cutoff(i64::MAX as u64, NOW), None);
     let adds_over = u64::try_from((i64::MAX - MAX_GRACE_SECONDS) / FRESH_RUNS + 1)?;
     assert_eq!(cutoff(adds_over, NOW), None);
-    assert_eq!(seconds_of(NOW_MICROS), NOW);
-    assert_eq!(seconds_of(u64::MAX), i64::try_from(u64::MAX / MICROS_PER_SECOND)?);
+    assert_eq!(seconds_of(NOW_MICROS)?, NOW);
+    assert_eq!(seconds_of(u64::MAX)?, i64::try_from(u64::MAX / MICROS_PER_SECOND)?);
     Ok(())
 }
 
