@@ -118,6 +118,7 @@ pub struct StubState {
     pub observables: Mutex<Vec<Value>>,
     pub observables_reply: Mutex<Option<Value>>,
     pub observables_fault: Mutex<Option<StatusCode>>,
+    pub status_body: Mutex<Option<String>>,
 }
 
 
@@ -695,6 +696,22 @@ pub async fn observable_handler(State(state): State<Arc<StubState>>, headers: He
         })
     } else {
         error_reply(StatusCode::UNAUTHORIZED)
+    }
+}
+
+
+pub async fn status_incident_handler(State(state): State<Arc<StubState>>, headers: HeaderMap, body: Bytes) -> Response {
+    note_forwarded(&state, &headers);
+    note_write(&state, "/status/incidents".to_owned(), &body);
+    let custom = state.status_body.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if !authorised(&headers) {
+        error_reply(StatusCode::UNAUTHORIZED)
+    } else if let Some(failure) = write_failure(&state) {
+        failure
+    } else if let Some(text) = custom {
+        (StatusCode::CREATED, text).into_response()
+    } else {
+        (StatusCode::CREATED, Json(json!({"id": 1, "version": 0}))).into_response()
     }
 }
 
@@ -2148,6 +2165,7 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         observables: Mutex::new(Vec::new()),
         observables_reply: Mutex::new(None),
         observables_fault: Mutex::new(None),
+        status_body: Mutex::new(None),
     });
     let router = Router::new()
         .route("/auth/login", post(login_handler))
@@ -2188,6 +2206,7 @@ pub async fn start_stub(mode: Mode) -> Result<Stub, std::io::Error> {
         .route("/playbooks/runs/{id}", get(playbook_run_handler))
         .route("/attack-paths/reports", get(attack_list_handler))
         .route("/attack-paths/reports/{id}", get(attack_get_handler))
+        .route("/status/incidents", post(status_incident_handler))
         .route("/cases", get(cases_handler))
         .route("/cases/{id}", get(case_detail_handler))
         .route("/cases/{id}/actions", post(case_action_handler))

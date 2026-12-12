@@ -1,14 +1,14 @@
 use crate::api::{
-    cert_filter, checked_observable, events_window, get_alert, get_asset, get_attack, get_case, get_cert, get_dhcp, get_grc, get_grc_csv,
-    get_oncall_alert, get_playbook_run, get_posture, get_risk_entity, get_shell_session, get_sla, get_sla_csv, get_state_asset, get_vuln_asset,
-    list_alerts, list_assets, list_attack, list_backups, list_case_links, list_case_observables, list_cases, list_certs, list_events, list_findings,
-    list_grc, list_groups, list_oncall, list_playbook_runs, list_risk, list_shell_sessions, list_sla, list_states, list_vulns, login, logout,
-    parse_dhcp_address, parse_dhcp_mac, parse_dhcp_time, parse_dhcp_window, post_alert_triage, post_case_action, post_case_comment, post_case_link,
-    post_case_observable, post_oncall_change, probe_dhcp, probe_posture, risk_kind, shell_open_filter, valid_asset_cursor, valid_case_id,
-    valid_cert_cursor, valid_cursor, valid_events_cursor, valid_events_host, valid_hunt_cursor, valid_id, valid_shell_cursor,
-    valid_shell_filter_requester, valid_shell_reference, valid_state_cursor, valid_state_id, valid_vuln_cursor, verdict_filter,
-    DEFAULT_EVENTS_WINDOW, FORWARDED, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS, RUN_CHANGED_KEY, SECONDS_PER_DAY,
-    VERDICT_DEFAULT,
+    cert_filter, checked_observable, checked_status_incident, events_window, get_alert, get_asset, get_attack, get_case, get_cert, get_dhcp, get_grc,
+    get_grc_csv, get_oncall_alert, get_playbook_run, get_posture, get_risk_entity, get_shell_session, get_sla, get_sla_csv, get_state_asset,
+    get_vuln_asset, list_alerts, list_assets, list_attack, list_backups, list_case_links, list_case_observables, list_cases, list_certs, list_events,
+    list_findings, list_grc, list_groups, list_oncall, list_playbook_runs, list_risk, list_shell_sessions, list_sla, list_states, list_vulns, login,
+    logout, parse_dhcp_address, parse_dhcp_mac, parse_dhcp_time, parse_dhcp_window, post_alert_triage, post_case_action, post_case_comment,
+    post_case_link, post_case_observable, post_oncall_change, post_status_incident, probe_dhcp, probe_posture, risk_kind, shell_open_filter,
+    valid_asset_cursor, valid_case_id, valid_cert_cursor, valid_cursor, valid_events_cursor, valid_events_host, valid_hunt_cursor, valid_id,
+    valid_shell_cursor, valid_shell_filter_requester, valid_shell_reference, valid_state_cursor, valid_state_id, valid_vuln_cursor, verdict_filter,
+    DEFAULT_EVENTS_WINDOW, FORWARDED, MAX_COMMENT_CHARS, MAX_NOTE_CHARS, MAX_OBSERVABLE_CHARS, MAX_SOURCE_CHARS, MAX_STATUS_NOTE_CHARS,
+    MAX_STATUS_SERVICE_CHARS, MAX_STATUS_TITLE_CHARS, RUN_CHANGED_KEY, SECONDS_PER_DAY, VERDICT_DEFAULT,
 };
 use crate::error::{ApiFailure, FormRefusal, SessionError};
 use crate::model::{
@@ -20,7 +20,8 @@ use crate::pages::{
     case_page_with, cases_page, cert_page, certs_page, comment_unloaded_page, compliance_asset_page, compliance_page, dhcp_page, error_page,
     events_page, grc_page, grc_report_page, groups_page, groups_too_large_page, hunts_page, login_page, oncall_alert_page, oncall_page,
     passkey_login_page, playbook_page, playbook_run_page, posture_changed_page, posture_form_page, posture_page, posture_too_large_page,
-    risk_entity_page, risk_page, shell_detail_page, shell_page, sla_page, sla_report_page, vuln_asset_page, vulns_page, PASSKEY_SCRIPT, STYLESHEET,
+    risk_entity_page, risk_page, shell_detail_page, shell_page, sla_page, sla_report_page, status_incident_opened_page, status_incident_page,
+    vuln_asset_page, vulns_page, PASSKEY_SCRIPT, STYLESHEET,
 };
 use crate::passkey::{passkey_finish_submit, passkey_start_submit};
 use crate::session::{
@@ -1785,6 +1786,68 @@ pub async fn case_observable_submit(
 }
 
 
+/// The three texts and a note of the API's caps, four-byte characters percent-encoded, must fit the form.
+pub const STATUS_FORM_BYTES: usize =
+    (MAX_STATUS_SERVICE_CHARS + MAX_STATUS_TITLE_CHARS + MAX_STATUS_NOTE_CHARS) * FORM_BYTES_PER_CHAR + FORM_OVERHEAD_BYTES;
+
+
+pub fn status_limits(limits: &WebLimits) -> WebLimits {
+    WebLimits {
+        form_bytes: limits.form_bytes.max(STATUS_FORM_BYTES),
+        ..*limits
+    }
+}
+
+
+/// The form only: no API call, and no permission decided here (the API's 403 is the answer to a submit).
+pub async fn show_status_incident_page(state: &WebState, headers: &HeaderMap) -> Result<Response, Refused> {
+    let language = language_of(headers);
+    let principal = current_principal(state, headers)?;
+    Ok(html_response(StatusCode::OK, &status_incident_page(language, &principal.csrf), &[]))
+}
+
+
+pub async fn show_status_incident(State(state): State<SharedWeb>, headers: HeaderMap) -> Response {
+    merge(show_status_incident_page(&state, &headers).await)
+}
+
+
+/// Session, form and CSRF first; then the advisory checks; the start time is the injected wall clock, never a field.
+pub async fn submit_status_incident(state: &WebState, source: IpAddr, headers: &HeaderMap, body: Body) -> Result<Response, Refused> {
+    let language = language_of(headers);
+    let (principal, form) = write_request(state, headers, body, &status_limits(&state.limits)).await?;
+    let new = checked_status_incident(
+        (
+            field(&form, "service"),
+            field(&form, "title"),
+            field(&form, "published"),
+            field(&form, "internal_note"),
+        ),
+        (state.wall)(),
+    )
+    .ok_or_else(|| Box::new(refusal(language, Some(&principal.csrf), StatusCode::BAD_REQUEST, "error_bad_request")))?;
+    let client = state.api.load_full();
+    let opened = post_status_incident(&client, source, &principal.token, &new)
+        .await
+        .map_err(|failure| Box::new(api_failure(state, &principal, language, &failure)))?;
+    Ok(html_response(
+        StatusCode::OK,
+        &status_incident_opened_page(language, &principal.csrf, &opened),
+        &[],
+    ))
+}
+
+
+pub async fn status_incident_submit(
+    State(state): State<SharedWeb>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    merge(submit_status_incident(&state, peer.ip(), &headers, body).await)
+}
+
+
 pub fn build_router(state: SharedWeb) -> Router {
     Router::new()
         .route("/", get(index))
@@ -1837,6 +1900,7 @@ pub fn build_router(state: SharedWeb) -> Router {
         .route("/cases/{id}/comment", post(case_comment_submit))
         .route("/cases/{id}/alerts", post(case_link_submit))
         .route("/cases/{id}/observables", post(case_observable_submit))
+        .route("/status-incidents", get(show_status_incident).post(status_incident_submit))
         .route("/language/{code}", post(switch_language))
         .fallback(not_found)
         .layer(from_fn(harden))

@@ -2,10 +2,10 @@ use crate::error::{unavailable, ApiFailure};
 use crate::model::{
     Alert, AlertDetailView, AlertLinkPageView, AlertPage, ApiClient, AssetDetailView, AssetPageView, AttackBodyScan, AttackListView,
     AttackReportView, BackupListView, CaseDetailView, CasePageView, CertDetailView, CertListView, CommentView, DhcpQuery, EventsPageView,
-    EventsQuery, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView, LookupView, NewObservable, ObservableListView, OncallAction,
-    OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunScan, PlaybookRunView, PlaybookTrace, PostureView, RiskDetailView,
-    RiskListView, ShellListView, ShellQuery, ShellSessionView, SlaBodyScan, SlaListView, SlaReportView, StateAssetView, StateListView, TraceStepView,
-    VulnAssetView, VulnListView,
+    EventsQuery, FindingsView, GrcBodyScan, GrcListView, GrcReportView, GroupListView, LookupView, NewObservable, NewStatusIncident,
+    ObservableListView, OncallAction, OncallAlertView, OncallListView, PlaybookListView, PlaybookRunItem, PlaybookRunScan, PlaybookRunView,
+    PlaybookTrace, PostureView, RiskDetailView, RiskListView, ShellListView, ShellQuery, ShellSessionView, SlaBodyScan, SlaListView, SlaReportView,
+    StateAssetView, StateListView, StatusIncidentView, TraceStepView, VulnAssetView, VulnListView,
 };
 use crate::strings::checked_triage_status;
 use data_encoding::{BASE64URL_NOPAD, HEXLOWER};
@@ -654,6 +654,82 @@ pub async fn post_case_action(
         }
     } else {
         Err(ApiFailure::NotFound)
+    }
+}
+
+
+/// The status page's `MAX_SERVICE_CHARACTERS`: change both together.
+pub const MAX_STATUS_SERVICE_CHARS: usize = 128;
+
+
+/// The status page's `MAX_TITLE_CHARACTERS`: change both together.
+pub const MAX_STATUS_TITLE_CHARS: usize = 200;
+
+
+/// The status page's `MAX_NOTE_CHARACTERS`: change both together.
+pub const MAX_STATUS_NOTE_CHARS: usize = 2_000;
+
+
+/// The reply of a created incident is two integers.
+pub const STATUS_REPLY_BYTES: usize = 1_024;
+
+
+pub const STATUS_INCIDENTS_PATH: &str = "status/incidents";
+
+
+/// A form text for the status API: at most `max` characters and no character `is_unsafe` refuses, except a line break where `multiline`.
+pub fn status_text(text: &str, max: usize, multiline: bool) -> bool {
+    text.chars().take(max + 1).count() <= max && text.chars().all(|character| !is_unsafe(character) || (multiline && character == '\n'))
+}
+
+
+/// The advisory pre-check of the form: the API still decides blank, readability and the declared services.
+pub fn checked_status_incident<'form>(
+    (service, title, published, note): (&'form str, &'form str, &str, &str),
+    started_at: i64,
+) -> Option<NewStatusIncident<'form>> {
+    Some(NewStatusIncident {
+        service,
+        title,
+        published: published == "on",
+        started_at,
+        internal_note: note.replace("\r\n", "\n"),
+    })
+    .filter(|new| {
+        !new.service.is_empty()
+            && !new.title.is_empty()
+            && status_text(new.service, MAX_STATUS_SERVICE_CHARS, false)
+            && status_text(new.title, MAX_STATUS_TITLE_CHARS, false)
+            && status_text(&new.internal_note, MAX_STATUS_NOTE_CHARS, true)
+    })
+}
+
+
+/// `POST /status/incidents`: the body is built from the checked fields only, and the reply must hold a positive id and a non-negative version.
+pub async fn post_status_incident(
+    client: &ApiClient,
+    source: IpAddr,
+    token: &SecretString,
+    new: &NewStatusIncident<'_>,
+) -> Result<StatusIncidentView, ApiFailure> {
+    let body = json!({
+        "service": new.service,
+        "title": new.title,
+        "published": new.published,
+        "started_at": new.started_at,
+        "internal_note": new.internal_note,
+    })
+    .to_string();
+    let window = CallWindow {
+        until: Instant::now() + client.deadline,
+        limit: STATUS_REPLY_BYTES,
+    };
+    let bytes = call_window(client, &window, source, Method::POST, STATUS_INCIDENTS_PATH, Some(token), Some(body)).await?;
+    let view: StatusIncidentView = serde_json::from_slice(&bytes)?;
+    if view.id >= 1 && view.version >= 0 {
+        Ok(view)
+    } else {
+        Err(ApiFailure::Malformed("incident"))
     }
 }
 

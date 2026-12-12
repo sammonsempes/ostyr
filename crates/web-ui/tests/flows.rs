@@ -29,6 +29,8 @@ mod served;
 mod shell_flows;
 #[path = "support/sla_flows.rs"]
 mod sla_flows;
+#[path = "support/status_flows.rs"]
+mod status_flows;
 #[path = "support/stub.rs"]
 mod stub;
 #[path = "support/triage_flows.rs"]
