@@ -143,7 +143,7 @@ case "$1" in
         ;;
     list)
         case "$fail" in
-            nftreadback) sed 's/ct count over 256/ct count over 2560/' "$here/nft-loaded.nft" ;;
+            nftreadback) sed 's/ct count over 8/ct count over 80/' "$here/nft-loaded.nft" ;;
             nftreadhook) sed 's/hook forward/hook input/' "$here/nft-loaded.nft" ;;
             *) cat "$here/nft-loaded.nft" ;;
         esac

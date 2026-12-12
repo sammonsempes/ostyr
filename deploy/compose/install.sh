@@ -31,7 +31,7 @@ readonly CURL=/usr/bin/curl
 readonly NFT=/usr/sbin/nft
 readonly CONNCAP_FILE="$COMPOSE_DIR/config/waf-conncap.nft"
 readonly CONNCAP_TABLE=ostyr_waf_conncap
-readonly CONNCAP_CAP_TEXT="ct count over 256 }"
+readonly CONNCAP_CAP_TEXT="ct count over 8 }"
 readonly CONNCAP_DIR=/etc/ostyr
 readonly CONNCAP_INSTALLED=/etc/ostyr/waf-conncap.nft
 readonly SYSTEMCTL=/usr/bin/systemctl
@@ -354,7 +354,7 @@ load_conncap() {
     check_conncap_host && install_conncap_files || return 1
     "$NFT" -f "$CONNCAP_INSTALLED" && read_back_table || return 1
     clean "$SYSTEMCTL" daemon-reload && read_back_dropin || return 1
-    echo "install: conncap loaded (table inet $CONNCAP_TABLE, 256 connections per source to the WAF ports; $DROPIN_FILE reloads it before every Docker start)"
+    echo "install: conncap loaded (table inet $CONNCAP_TABLE, 8 connections per source to the WAF ports; $DROPIN_FILE reloads it before every Docker start)"
 }
 
 run_conncap() {

@@ -414,15 +414,15 @@ waf_conncap_is_pinned() {
         && [[ "$(grep -c '^table inet ostyr_waf_conncap {$' "$file")" -eq 1 && "$(grep -c '^delete table inet ostyr_waf_conncap$' "$file")" -eq 1 ]] \
         && [[ "$(grep -c 'hook ' "$file")" -eq 1 ]] && grep -qxF '        type filter hook forward priority -10; policy accept;' "$file" \
         && grep -qxF 'define WAF_EDGE_SUBNET = 172.29.70.0/24' "$file" \
-        && [[ "$(grep -c 'ct count over' "$file")" -eq 2 && "$(grep -c 'ct count over 256 }' "$file")" -eq 2 ]] \
+        && [[ "$(grep -c 'ct count over' "$file")" -eq 2 && "$(grep -c 'ct count over 8 }' "$file")" -eq 2 ]] \
         && [[ "$(grep -c 'tcp dport { 8443, 9443, 9445 } ct state new add @source_v' "$file")" -eq 2 ]] \
-        && grep -qxF '        ip daddr $WAF_EDGE_SUBNET tcp dport { 8443, 9443, 9445 } ct state new add @source_v4 { ip saddr ct count over 256 } jump refuse' "$file" \
-        && grep -qF 'add @source_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: ct count over 256 } jump refuse' "$file" \
+        && grep -qxF '        ip daddr $WAF_EDGE_SUBNET tcp dport { 8443, 9443, 9445 } ct state new add @source_v4 { ip saddr ct count over 8 } jump refuse' "$file" \
+        && grep -qF 'add @source_v6 { ip6 saddr & ffff:ffff:ffff:ffff:: ct count over 8 } jump refuse' "$file" \
         && grep -qxF '        limit rate 1/second burst 1 packets log prefix "ostyr-waf-conncap " level warn' "$file" \
         && grep -qxF '        reject with tcp reset' "$file" \
         && before_installed_branch="$(sed -n '1,/^if \[ "\$installed" -eq 1 \]; then$/p' "$INSTALL_FILE")" \
         && [[ "$before_installed_branch" == *$'\nrun_conncap\n'* ]] && grep -qxF '    "$NFT" -c -f "$staged_conncap" || {' "$INSTALL_FILE" \
-        && grep -qxF 'readonly CONNCAP_CAP_TEXT="ct count over 256 }"' "$INSTALL_FILE" && waf_conncap_is_bound_to_docker
+        && grep -qxF 'readonly CONNCAP_CAP_TEXT="ct count over 8 }"' "$INSTALL_FILE" && waf_conncap_is_bound_to_docker
 }
 
 waf_conncap_is_bound_to_docker() {
@@ -2505,7 +2505,7 @@ expect "the real init.sh writes secrets/waf with the golden routes and settings,
 expect "the uid pin admits the waf group at 61183 and nothing else in 60706 to 61183" uid_pin_handles_the_waf_range
 expect "every file the CrowdSec image copies into /etc/crowdsec gets an explicit chmod 0644 after the last COPY (the legacy builder has no --chmod), so a build under umask 077 keeps the configs readable" crowdsec_copies_have_a_mode
 expect "the CrowdSec image is pinned: Ubuntu digest, package and hub index digests, no package source, no console, hub baseline and data manifest checked at build" crowdsec_image_is_pinned
-expect "the per-source connection cap is one forward-hook table at priority -10 for exactly the published WAF ports and the waf_edge subnet, 256 per IPv4 source and per IPv6 /64, a rate-limited log and an RST, installed as a copy and bound to the Docker start by a drop-in whose ExecStartPre loads it, by install.sh before any other step" waf_conncap_is_pinned
+expect "the per-source connection cap is one forward-hook table at priority -10 for exactly the published WAF ports and the waf_edge subnet, 8 per IPv4 source and per IPv6 /64, a rate-limited log and an RST, installed as a copy and bound to the Docker start by a drop-in whose ExecStartPre loads it, by install.sh before any other step" waf_conncap_is_pinned
 expect "the CrowdSec configuration is offline: no online client, no console, no hub update at start, Prometheus off, stdout, LAPI and AppSec on 172.29.75.11, no decisions" crowdsec_offline
 expect "the uid pin admits 61150 to 61181 for the listed names at their own uid only, each uid once, and refuses 61149, 61182 and every other uid" uid_pin_handles_the_new_block
 expect "the crowdsec service is hardened: uid 61182, read-only, no capability, one subpath volume, the healthcheck pinned, no port, no secret, no environment" crowdsec_is_hardened
