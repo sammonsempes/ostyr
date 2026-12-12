@@ -170,6 +170,9 @@ pub const EXECUTOR_BUSY_REASON: &str = "executor busy, command not executed";
 pub const NO_SHELL_EXECUTOR_REASON: &str = "no shell executor, command not executed";
 
 
+pub const NO_DESKTOP_EXECUTOR_REASON: &str = "no desktop executor, command not executed";
+
+
 pub const SHELL_DISABLED_REASON: &str = "shell disabled, command not executed";
 
 
@@ -183,6 +186,7 @@ pub const INVALID_COMMAND_REASON: &str = "command invalid for its executor, comm
 #[derive(Clone, Copy, Default)]
 pub struct Executors<'a> {
     pub shell: Option<&'a ExecuteFn<'a>>,
+    pub desktop: Option<&'a ExecuteFn<'a>>,
     pub ping: Option<&'a ExecuteFn<'a>>,
     pub collect_status: Option<&'a ExecuteFn<'a>>,
     pub isolate: Option<&'a ExecuteFn<'a>>,
@@ -199,6 +203,7 @@ pub struct Executors<'a> {
 pub enum ExecuteRefusal {
     Busy,
     NoShellExecutor,
+    NoDesktopExecutor,
     ShellDisabled,
     Invalid,
     Unsupported,
@@ -210,6 +215,7 @@ impl std::fmt::Display for ExecuteRefusal {
         formatter.write_str(match self {
             Self::Busy => EXECUTOR_BUSY_REASON,
             Self::NoShellExecutor => NO_SHELL_EXECUTOR_REASON,
+            Self::NoDesktopExecutor => NO_DESKTOP_EXECUTOR_REASON,
             Self::ShellDisabled => SHELL_DISABLED_REASON,
             Self::Invalid => INVALID_COMMAND_REASON,
             Self::Unsupported => UNSUPPORTED_ACTION_REASON,

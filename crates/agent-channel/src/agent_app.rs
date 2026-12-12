@@ -247,6 +247,13 @@ pub fn dispatch_command(sender: &mpsc::Sender<Command>, executors: &Executors<'_
                 Err(ExecuteRefusal::NoShellExecutor)
             }
         },
+        Action::OpenDesktop { .. } => match executors.desktop {
+            Some(executor) => admit_and_record(sender, executor, command),
+            None => {
+                tracing::warn!("desktop command refused: no desktop executor");
+                Err(ExecuteRefusal::NoDesktopExecutor)
+            }
+        },
         Action::Ping => route_supported(sender, executors.ping, command),
         Action::CollectStatus => route_supported(sender, executors.collect_status, command),
         Action::Isolate => route_supported(sender, executors.isolate, command),
@@ -259,8 +266,7 @@ pub fn dispatch_command(sender: &mpsc::Sender<Command>, executors: &Executors<'_
         | Action::Uninstall
         | Action::ChangePolicy { .. }
         | Action::InstallUpdates { .. }
-        | Action::Scan { .. }
-        | Action::OpenDesktop { .. } => refuse_unsupported(&command),
+        | Action::Scan { .. } => refuse_unsupported(&command),
     }
 }
 

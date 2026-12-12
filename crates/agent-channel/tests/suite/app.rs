@@ -1555,7 +1555,59 @@ fn desktop_action() -> Action {
 
 
 #[test]
-fn an_open_desktop_is_refused_unsupported_even_with_every_executor_and_never_recorded() -> TestResult {
+fn an_open_desktop_goes_to_the_desktop_executor_alone_and_is_recorded_after_it_admits() -> TestResult {
+    let _logging = scoped_logging();
+    let (sender, mut receiver) = mpsc::channel(WORKER_ROOM);
+    let others = AtomicU32::new(0);
+    let other: &ExecuteFn<'_> = &|_command| {
+        others.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let desktop_calls = AtomicU32::new(0);
+    let desktop: &ExecuteFn<'_> = &|_command| {
+        desktop_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let executors = Executors {
+        shell: Some(other),
+        desktop: Some(desktop),
+        ping: Some(other),
+        collect_status: Some(other),
+        isolate: Some(other),
+        kill: Some(other),
+        reboot: Some(other),
+        stop: Some(other),
+        quarantine: Some(other),
+        restart: None,
+    };
+    assert_eq!(dispatch_command(&sender, &executors, action_command(FIRST, desktop_action())), Ok(()));
+    assert_eq!(dispatch_command(&sender, &executors, open_shell_command(SECOND)), Ok(()));
+    assert_eq!((desktop_calls.load(Ordering::SeqCst), others.load(Ordering::SeqCst)), (1, 1));
+    assert_eq!((receiver.try_recv()?.sequence, receiver.try_recv()?.sequence), (FIRST, SECOND));
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_open_desktop_is_never_recorded() -> TestResult {
+    let _logging = scoped_logging();
+    let (sender, mut receiver) = mpsc::channel(WORKER_ROOM);
+    let refuse: &ExecuteFn<'_> = &|_command| Err(ExecuteRefusal::Busy);
+    let executors = Executors {
+        desktop: Some(refuse),
+        ..Executors::default()
+    };
+    assert_eq!(
+        dispatch_command(&sender, &executors, action_command(FIRST, desktop_action())),
+        Err(ExecuteRefusal::Busy)
+    );
+    assert!(receiver.try_recv().is_err());
+    Ok(())
+}
+
+
+#[test]
+fn an_open_desktop_without_a_desktop_executor_is_refused_by_name_with_every_other_executor_and_never_recorded() -> TestResult {
     let _logging = scoped_logging();
     let (sender, mut receiver) = mpsc::channel(WORKER_ROOM);
     let calls = AtomicU32::new(0);
@@ -1565,6 +1617,7 @@ fn an_open_desktop_is_refused_unsupported_even_with_every_executor_and_never_rec
     };
     let executors = Executors {
         shell: Some(admit),
+        desktop: None,
         ping: Some(admit),
         collect_status: Some(admit),
         isolate: Some(admit),
@@ -1576,7 +1629,11 @@ fn an_open_desktop_is_refused_unsupported_even_with_every_executor_and_never_rec
     };
     assert_eq!(
         dispatch_command(&sender, &executors, action_command(FIRST, desktop_action())),
-        Err(ExecuteRefusal::Unsupported)
+        Err(ExecuteRefusal::NoDesktopExecutor)
+    );
+    assert_eq!(
+        ExecuteRefusal::NoDesktopExecutor.to_string(),
+        agent_channel::model::NO_DESKTOP_EXECUTOR_REASON
     );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(receiver.try_recv().is_err());
@@ -1665,6 +1722,7 @@ fn each_supported_action_goes_to_its_own_executor_and_is_recorded_after_admissio
     };
     let executors = Executors {
         shell: None,
+        desktop: None,
         ping: Some(ping),
         collect_status: Some(collect),
         isolate: Some(isolate),
@@ -1721,11 +1779,6 @@ fn a_supported_action_without_its_executor_and_every_other_action_is_refused_and
             sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_owned(),
         },
         Action::Scan { path: "/tmp".to_owned() },
-        Action::OpenDesktop {
-            session_id: "0123456789abcdef0123456789abcdef".to_owned(),
-            requester: "alice".to_owned(),
-            max_seconds: 1,
-        },
     ];
     unsupported.into_iter().for_each(|action| {
         assert_eq!(
@@ -1784,6 +1837,7 @@ fn only_the_restore_reaches_the_quarantine_executor_and_nothing_else_is_executed
     };
     let executors = Executors {
         shell: Some(shell_admit),
+        desktop: None,
         ping: Some(ping_admit),
         collect_status: Some(collect_status_admit),
         isolate: Some(isolate_admit),
@@ -2014,6 +2068,7 @@ fn a_kill_goes_to_the_kill_executor_alone_and_is_recorded_only_after_it_admits()
     };
     let executors = Executors {
         shell: Some(other),
+        desktop: None,
         ping: Some(other),
         collect_status: Some(other),
         isolate: Some(other),
