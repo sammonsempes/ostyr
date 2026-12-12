@@ -202,7 +202,8 @@ check "bouncer key file is 0440 root:caddy with no newline, local credentials ar
     "test \"\$(sudo stat -c '%a %U:%G' $KEY_FILE)\" = '440 root:caddy' && test \"\$(sudo stat -c '%a %U' /etc/crowdsec/local_api_credentials.yaml)\" = '600 root' && \
     test \"\$(sudo tail -c 1 $KEY_FILE | wc -l)\" = 0 && ! test -e /etc/caddy/crowdsec.env && ! sudo cat /proc/\$(systemctl show -p MainPID --value caddy)/environ | grep -q CROWDSEC_API_KEY"
 check "crowdsec listens on dummy0 $CROWDSEC_ADDRESS, never on loopback" waf "ip -4 addr show dummy0 | grep -q 'inet $CROWDSEC_ADDRESS/32' && ! curl --silent --max-time $CONNECT_TIMEOUT --output /dev/null http://127.0.0.1:$LAPI_PORT/"
-check "the key never reaches a caddy log" waf "! sudo grep -rqF \"\$(sudo cat $KEY_FILE)\" /var/log/caddy"
+check "the key never reaches a caddy log" waf \
+    "! sudo grep -rqF -f $KEY_FILE /var/log/caddy /var/log/auth.log && ! sudo journalctl --no-pager | sudo grep -qF -f $KEY_FILE"
 check "a benign request is served" test "$(client_status 'q=hello')" = 200
 check "a CRS test request gets 403 and an AppSec event is logged" blocked_and_logged
 check "admin API is a 0700 caddy-owned Unix socket: nobody gets no answer, 2019 is closed" admin_socket_closed_to_others
