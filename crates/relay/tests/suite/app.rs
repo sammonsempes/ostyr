@@ -1,7 +1,9 @@
 use crate::support::{rig, TestResult, BASE_YAML, HUGE_SOFT};
 use core_audit::log::open_file_log;
 use core_config::reload::current_config;
-use relay::app::{exit_code, main_exit, open_runtime, parse_args, refuse_root, run_from_args, run_main, run_runtime, stop_signals};
+use relay::app::{
+    exit_code, main_exit, open_runtime, parse_args, refuse_root, report_refusal, run_from_args, run_main, run_process, run_runtime, stop_signals,
+};
 use relay::audit::{append_entry, lifecycle_entry, START_ACTION};
 use relay::error::RelayError;
 use relay::header::proxy_header;
@@ -412,5 +414,62 @@ async fn a_client_sent_proxy_header_lands_after_the_relay_header_and_never_names
     assert_eq!(next, agent_channel::model::PROXY_SIGNATURE);
     stop.send(()).map_err(|()| "stop dropped")?;
     timeout(SIGNAL_WAIT, running).await???;
+    Ok(())
+}
+
+
+const REFUSAL_TEXT: &str = "worker thread refused";
+
+
+const WORKERS_ASKED: usize = 2;
+
+
+fn refusing(_workers: usize) -> io::Result<tokio::runtime::Runtime> {
+    Err(io::Error::new(io::ErrorKind::WouldBlock, REFUSAL_TEXT))
+}
+
+
+#[test]
+fn a_refused_worker_is_a_failure_exit_and_a_named_error_with_its_cause() -> TestResult {
+    let code = run_process(Vec::new(), WORKERS_ASKED, refusing);
+    assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
+    let error = RelayError::Runtime(io::Error::new(io::ErrorKind::WouldBlock, REFUSAL_TEXT));
+    assert!(error.to_string().contains("could not start its workers"));
+    assert!(std::error::Error::source(&error).ok_or("no source")?.to_string().contains(REFUSAL_TEXT));
+    Ok(())
+}
+
+
+#[test]
+fn a_built_runtime_runs_main_exit() -> TestResult {
+    let code = run_process(Vec::new(), WORKERS_ASKED, core_config::main_helpers::checked_multi_thread_runtime);
+    assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
+    Ok(())
+}
+
+
+struct FailingWriter;
+
+
+impl io::Write for FailingWriter {
+    fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+
+#[test]
+fn the_refusal_text_is_written_and_a_closed_stderr_still_fails() -> TestResult {
+    let error = RelayError::Runtime(io::Error::new(io::ErrorKind::WouldBlock, REFUSAL_TEXT));
+    let mut written = Vec::new();
+    let code = report_refusal(&mut written, &error);
+    assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
+    assert!(String::from_utf8(written)?.contains(REFUSAL_TEXT));
+    let closed = report_refusal(&mut FailingWriter, &error);
+    assert_eq!(format!("{closed:?}"), format!("{:?}", ExitCode::FAILURE));
     Ok(())
 }
