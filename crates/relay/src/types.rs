@@ -33,3 +33,6 @@ pub type SharedStop = Shared<ShutdownSignal>;
 
 
 pub type NodelayFn = fn(&TcpStream) -> io::Result<()>;
+
+
+pub type RuntimeBuildFn = fn(usize) -> io::Result<tokio::runtime::Runtime>;

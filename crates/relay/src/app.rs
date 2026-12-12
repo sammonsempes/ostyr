@@ -3,7 +3,7 @@ use crate::error::RelayError;
 use crate::model::{Options, Paths, Runtime, DEBOUNCE_MILLIS};
 use crate::server::{run_relay, tcp_accept, tcp_connect};
 use crate::settings::{nofile_soft_limit, open_settings_engine};
-use crate::types::ShutdownSignal;
+use crate::types::{RuntimeBuildFn, ShutdownSignal};
 use core_audit::log::{continue_log, open_checked, AuditLog, SYSTEM_OPENER};
 use core_config::heartbeat::{check_heartbeat_path, remove_stale};
 use core_config::reload::current_config;
@@ -12,7 +12,7 @@ use core_config::watch::watch_files;
 use rustix::fs::{flock, fstat, statat, AtFlags, FlockOperation, CWD};
 use rustix::io::Errno;
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -202,4 +202,25 @@ pub async fn main_exit(args: Vec<String>) -> ExitCode {
     tracing::debug!(installed, "log subscriber");
     let euid = rustix::process::geteuid().as_raw();
     exit_code(run_main(&args, euid).await)
+}
+
+
+/// The process body `main` calls: the real stderr is the refusal's destination.
+pub fn run_process(args: Vec<String>, workers: usize, build: RuntimeBuildFn) -> ExitCode {
+    run_process_to(args, workers, build, &mut io::stderr())
+}
+
+
+/// Builds the runtime through `build` (a refused worker is a named error written to `out` and a failure code), then runs `main_exit`.
+pub fn run_process_to(args: Vec<String>, workers: usize, build: RuntimeBuildFn, out: &mut impl Write) -> ExitCode {
+    match build(workers).map_err(RelayError::Runtime) {
+        Ok(runtime) => runtime.block_on(main_exit(args)),
+        Err(error) => report_refusal(out, &error),
+    }
+}
+
+
+pub fn report_refusal(out: &mut impl Write, error: &RelayError) -> ExitCode {
+    writeln!(out, "{error}").unwrap_or_else(|failure| tracing::error!(%failure, "cannot write the startup error"));
+    ExitCode::FAILURE
 }
