@@ -7,7 +7,7 @@ set -euo pipefail
 COMPOSE_DIR="${1:?usage: waf-files-proof.sh <compose-dir>}"
 readonly COMPOSE_DIR
 readonly IMAGE=ostyr-waf:local
-readonly PINNED_BINARY=8b918a3f946b31b7aa57dcf5fc6baa2ed762706b96aa6bbc614c72a5027dda98
+readonly PINNED_BINARY=29c2ac25630999dd7c802356eb0f2c071afe6e3c74ba5388ddd5bdd2b94bc4c9
 readonly NAME_PREFIX=waf-proof
 readonly APPLY_WAIT_ATTEMPTS=30
 scratch="$(mktemp -d)"

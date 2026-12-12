@@ -788,7 +788,7 @@ file_static_runs() {
     launch file_static_run audit_in_routes_dir STATIC_TEST_INIT_FILE "$init" 's#/var/lib/ostyr-waf/audit/waf-audit.log#/etc/ostyr-waf/routes/waf-audit.log#' "$WAF_FILES_DESC"
     launch file_static_run waf_state_dirs_not_private STATIC_TEST_BUILD_FILE "$build" '/^    chmod 0700 "$OUT_DIR\/waf\/admin-state"/d' "$WAF_BUILD_DESC"
     launch file_static_run waf_bootstrap_mode_not_set STATIC_TEST_BUILD_FILE "$build" '/^    chmod 0644 "$OUT_DIR\/waf\/bootstrap.json"/d' "$WAF_BUILD_DESC"
-    launch file_static_run caddy_binary_digest_changed STATIC_TEST_WAF_DOCKERFILE "$waf_dockerfile" 's#echo "8b91#echo "8b92#' "$WAF_IMAGE_DESC"
+    launch file_static_run caddy_binary_digest_changed STATIC_TEST_WAF_DOCKERFILE "$waf_dockerfile" 's#echo "29c2#echo "29c3#' "$WAF_IMAGE_DESC"
     launch file_static_run caddy_symlink STATIC_TEST_WAF_DOCKERFILE "$waf_dockerfile" 's#^COPY --from=caddy-build --chown=0:0 /out/caddy /usr/bin/caddy$#RUN ln -s /out/caddy /usr/bin/caddy#' "$WAF_IMAGE_DESC"
     launch file_static_run caddy_launchpad_download STATIC_TEST_BUILD_FILE "$build" 's#^    fetch_go$#    fetch_go\n    curl https://launchpad.net/caddy.deb#' "$WAF_IMAGE_DESC"
     launch file_static_run go_sum_byte_changed STATIC_TEST_GO_SUM_FILE "$caddy_dir/go.sum" '1s/^\(.\{10\}\)./\1#/' "$CADDY_BUILD_DESC"
