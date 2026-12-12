@@ -1,7 +1,7 @@
 //! The retro thread: its own PostgreSQL connection, rounds of a few steps, the interrupt read before each step, one step never cut.
 
 use crate::error::{CursorError, DetectionError, SinkError};
-use crate::model::{AlertRecord, EndGuard, RetroAdapters, RetroParts, RetroService};
+use crate::model::{AlertRecord, EndGuard, RetroAdapters, RetroConfig, RetroParts, RetroService};
 use crate::pg::{open_pg_store, system_micros};
 use crate::retro::{RetroQuery, RetroSettings};
 use crate::retro_cursor::{prune_tenants, RetroCursors};
@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+use stream_correlation::ruleset::RuleSet;
 use time::OffsetDateTime;
 use tracing::{info, warn};
 
@@ -55,6 +56,7 @@ pub struct Snapshot {
     pub rules: Vec<RetroRule>,
     pub reader: RetroSettings,
     pub mapping: Arc<FieldMapping>,
+    pub mapping_accepted: bool,
 }
 
 
@@ -109,13 +111,40 @@ pub fn initial_state(dir: &StateDir, tenants: &[String]) -> Result<RetroState, C
 }
 
 
+/// A pack deployment retros only with the mapping the corpus gate accepted: the rules' evidence of the pack's mapping file equals the digest of the text retro read.
+pub fn mapping_accepted(rules: &RuleSet, config: &RetroConfig) -> bool {
+    config
+        .mapping_name
+        .as_ref()
+        .is_none_or(|name| rules.evidence.get(&format!("pack.{name}")) == Some(&config.mapping_digest))
+}
+
+
 pub fn snapshot(service: &RetroService) -> Snapshot {
     let config = current_config(&service.config);
+    let rules = current_config(&service.rules);
     Snapshot {
-        rules: select_retro_rules(&current_config(&service.rules)).rules,
+        mapping_accepted: mapping_accepted(&rules, &config),
+        rules: select_retro_rules(&rules).rules,
         reader: config.reader.clone(),
         mapping: Arc::clone(&config.mapping),
     }
+}
+
+
+/// A round that runs no step: the count of rounds in a row is logged at the powers of two, and the report holds no window so the loop waits its full interval.
+pub fn skip_round(state: RetroState) -> (RetroState, RoundReport) {
+    let count = state.mapping_unaccepted + 1;
+    if count.is_power_of_two() {
+        warn!(count, "retro_mapping_unaccepted: mapping not accepted by the gate");
+    }
+    (
+        RetroState {
+            mapping_unaccepted: count,
+            ..state
+        },
+        RoundReport::default(),
+    )
 }
 
 
@@ -140,6 +169,21 @@ pub fn run_one_round(
     now: OffsetDateTime,
 ) -> (RetroState, RoundReport) {
     let taken = snapshot(service);
+    if taken.mapping_accepted {
+        run_accepted_round(service, adapters, (state, taken), stop, now)
+    } else {
+        skip_round(state)
+    }
+}
+
+
+pub fn run_accepted_round(
+    service: &RetroService,
+    adapters: &RetroAdapters,
+    (state, taken): (RetroState, Snapshot),
+    stop: &dyn Fn() -> bool,
+    now: OffsetDateTime,
+) -> (RetroState, RoundReport) {
     let read = |query: &RetroQuery| (adapters.read)(&taken.reader, &taken.mapping, query);
     let insert = |tenant: &str, records: &[AlertRecord]| guarded_insert(service, adapters, stop, tenant, records);
     let save = |cursors: &RetroCursors| save_cursors_at(&service.state_dir, CURSOR_FILE, cursors);
@@ -154,7 +198,14 @@ pub fn run_one_round(
         tenants: &service.tenants,
         now,
     };
-    retro_round(&input, &io, state)
+    retro_round(
+        &input,
+        &io,
+        RetroState {
+            mapping_unaccepted: u64::MIN,
+            ..state
+        },
+    )
 }
 
 

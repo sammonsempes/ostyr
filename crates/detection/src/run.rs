@@ -2,8 +2,8 @@ use crate::detect::{checkpoint_if_dirty, detection_sink, new_detector, save_all}
 use crate::error::DetectionError;
 use crate::heartbeat::{boundary, real_now, Beating, Pulse};
 use crate::model::{
-    AlertStore, CommitPolicy, Detector, RetroParts, SinkKind, INGEST_REQUEST_ID, MAX_ALERTS_PER_BATCH, MAX_COMMIT_ATTEMPTS, MAX_ROTATED_FILES,
-    MAX_STORED_ALERTS, MAX_TENANTS, MODULE, PG_REQUEST_ID, RETRO_REQUEST_ID, RULES_REQUEST_ID,
+    AlertStore, CommitPolicy, Detector, RetroParts, RuleSource, SinkKind, INGEST_REQUEST_ID, MAX_ALERTS_PER_BATCH, MAX_COMMIT_ATTEMPTS,
+    MAX_ROTATED_FILES, MAX_STORED_ALERTS, MAX_TENANTS, MODULE, PG_REQUEST_ID, RETRO_REQUEST_ID, RULES_REQUEST_ID,
 };
 use crate::pg::{open_pg_store, system_micros};
 use crate::reload_signals::{
@@ -11,7 +11,8 @@ use crate::reload_signals::{
 };
 use crate::retro_start::{finish_retro, real_adapters, start_retro};
 use crate::settings::{
-    check_heartbeat_setting, fixed_paths, heartbeat_others, load_detection_file, open_ingest, open_pg_engine, open_retro_engine, open_rules_engine,
+    check_heartbeat_setting, check_rule_pack, fixed_paths, heartbeat_others, load_detection_file, open_ingest, open_pg_engine, open_retro_engine,
+    open_rules_engine, rule_source,
 };
 use crate::state_dir::open_state_dir;
 use crate::store::open_alert_store;
@@ -21,7 +22,9 @@ use core_audit::log::open_file_log;
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::heartbeat::{beat, remove_stale, round_start, VerdictState};
 use core_config::reload::ReloadEngine;
-use core_config::watch::{stop_watcher, watch_files};
+use core_config::reload::ReloadEngine as Engine;
+use core_config::types::WatchGuard;
+use core_config::watch::{stop_watcher, watch_directory, watch_files};
 use siem_ingest::batcher::{new_batcher, real_sleep, system_clock};
 use siem_ingest::heartbeat::recording_fetch;
 use siem_ingest::model::{LoopReport, Pipeline, Wiring};
@@ -31,6 +34,7 @@ use siem_ingest::settings::IngestSettings;
 use siem_ingest::types::{SharedRecord, StopFn};
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 
@@ -79,6 +83,30 @@ pub fn run_detection_beating(
 }
 
 
+/// What an engine over the rule source watches: the service file, and for the rules engine the mapping and rule files; a pack is watched as a directory, so a new file name is seen.
+pub fn watch_source<Config: Send + Sync + 'static>(
+    engine: &Arc<Engine<Config>>,
+    (source, service): (&RuleSource, &Path),
+    with_rule_files: bool,
+) -> Result<Vec<WatchGuard>, DetectionError> {
+    match source {
+        RuleSource::Files { mapping_file, rule_files } => {
+            let watched: Vec<PathBuf> = rule_files
+                .iter()
+                .filter(|_| with_rule_files)
+                .cloned()
+                .chain([mapping_file.clone(), service.to_path_buf()])
+                .collect();
+            Ok(vec![watch_files(Arc::clone(engine), &watched, debounce())?])
+        }
+        RuleSource::Pack(dir) => Ok(vec![
+            watch_files(Arc::clone(engine), &[service.to_path_buf()], debounce())?,
+            watch_directory(Arc::clone(engine), dir, debounce(), Arc::new(AtomicUsize::new(0)))?,
+        ]),
+    }
+}
+
+
 /// The whole service: SIGHUP first, engines, wiring, the loop; then the retro thread, each watcher and each reload thread are stopped explicitly.
 pub fn run_service(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkFn) -> Result<LoopReport, DetectionError> {
     run_service_with(path, stop, commit, RELOAD_SPAWN)
@@ -89,6 +117,8 @@ pub fn run_service(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkFn) ->
 pub fn run_service_with(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkFn, spawn: SpawnFn) -> Result<LoopReport, DetectionError> {
     let early = early_reloads()?;
     let file = load_detection_file(path)?;
+    check_rule_pack(&file, path, cfg!(unix))?;
+    let source = rule_source(&file)?;
     check_heartbeat_setting(&file, path)?;
     file.heartbeat_file
         .iter()
@@ -157,15 +187,8 @@ pub fn run_service_with(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkF
         file.checkpoint_dir.clone(),
         policy,
     ));
-    let rule_watch: Vec<PathBuf> = file
-        .rule_files
-        .iter()
-        .cloned()
-        .chain([file.mapping_file.clone(), path.to_path_buf()])
-        .collect();
-    let retro_watched: Vec<PathBuf> = vec![path.to_path_buf(), file.mapping_file.clone()];
     let ingest_watch = watch_files(Arc::clone(&ingest), &[path.to_path_buf()], debounce())?;
-    let rules_watch = watch_files(Arc::clone(&rules), &rule_watch, debounce())?;
+    let rules_watch = watch_source(&rules, (&source, path), true)?;
     let pg_watch = pg_engine
         .as_ref()
         .map(|engine| watch_files(Arc::clone(engine), &[path.to_path_buf()], debounce()))
@@ -173,7 +196,7 @@ pub fn run_service_with(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkF
     let pg_watch_kept = pg_watch?;
     let retro_watch = retro_engine
         .as_ref()
-        .map(|engine| watch_files(Arc::clone(engine), &retro_watched, debounce()))
+        .map(|engine| watch_source(engine, (&source, path), false))
         .transpose();
     let retro_watch_kept = retro_watch?;
     let reload_start = start_reloads(
@@ -219,8 +242,11 @@ pub fn run_service_with(path: &Path, stop: Box<SharedStopFn>, commit: AlertSinkF
         loop_outcome
     });
     stop_watcher(ingest_watch);
-    stop_watcher(rules_watch);
-    pg_watch_kept.into_iter().chain(retro_watch_kept).for_each(stop_watcher);
+    rules_watch.into_iter().for_each(stop_watcher);
+    pg_watch_kept
+        .into_iter()
+        .chain(retro_watch_kept.into_iter().flatten())
+        .for_each(stop_watcher);
     stop_reloads(reload_guards);
     outcome
 }

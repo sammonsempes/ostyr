@@ -1,8 +1,9 @@
 use crate::error::DetectionError;
-use crate::model::{DetectionFile, FixedPaths, RetroConfig, SinkKind, MAX_TENANTS};
+use crate::model::{DetectionFile, FixedPaths, RetroConfig, RuleSource, SinkKind, MAX_TENANTS};
 use crate::retro::validate_retro;
 use crate::retro_round::MAX_RETRO_RULES;
 use crate::retro_rules::{select_retro_rules, LOSS_ID_PREFIX, RETRO_ID_PREFIX};
+use crate::types::PackLoaderFn;
 use core_config::error::ConfigError;
 use core_config::heartbeat::check_heartbeat_path;
 use core_config::load::load_file;
@@ -20,11 +21,22 @@ use sigma_sql::mapping::parse_mapping;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use stream_correlation::pack::{validate_manifest, PackError, MANIFEST_NAME, MAX_PACK_FILE_BYTES, MAX_PACK_YAML_BYTES};
+use stream_correlation::pack_files::{open_pack_dir, read_pack_file};
+use stream_correlation::pack_reload::{pack_loader, pack_refusal, parse_manifest};
 use stream_correlation::reload::{load_rules, rules_state};
 use stream_correlation::ruleset::RuleSet;
 
 
 const HALF: u64 = 2;
+
+
+/// The path of an unset `mapping_file` or `rule_pack`: never opened, since `rule_source` decides which of them is read.
+pub const NO_PATH: &str = "";
+
+
+/// The text of stream-correlation's `PackError::Platform`, which only exists off Unix.
+pub const PACK_PLATFORM_TEXT: &str = "rule packs need a Unix host";
 
 
 pub fn load_detection_file(path: &Path) -> Result<DetectionFile, DetectionError> {
@@ -40,7 +52,70 @@ pub fn fixed_paths(file: &DetectionFile) -> FixedPaths {
         sink: file.sink,
         retro_tenants: file.retro.as_ref().map(|section| section.tenants.clone()),
         heartbeat_file: file.heartbeat_file.clone(),
+        rule_pack: file.rule_pack.clone(),
     }
+}
+
+
+pub fn rule_source_refusal(reason: &str) -> ConfigError {
+    ConfigError::WatchedFile {
+        file: "rule_pack, mapping_file, rule_files".to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
+
+/// Exactly one source: `rule_pack`, or `mapping_file` with a non-empty `rule_files`; both, neither or half is refused, never a precedence rule.
+pub fn rule_source(file: &DetectionFile) -> Result<RuleSource, ConfigError> {
+    match (&file.rule_pack, &file.mapping_file, &file.rule_files) {
+        (Some(pack), None, None) => Ok(RuleSource::Pack(pack.clone())),
+        (None, Some(mapping_file), Some(rule_files)) if !rule_files.is_empty() => Ok(RuleSource::Files {
+            mapping_file: mapping_file.clone(),
+            rule_files: rule_files.clone(),
+        }),
+        (Some(_), _, _) => Err(rule_source_refusal("`rule_pack` excludes `mapping_file` and `rule_files`")),
+        (None, _, _) => Err(rule_source_refusal("set `rule_pack`, or `mapping_file` with a non-empty `rule_files`")),
+    }
+}
+
+
+/// The pack directory must be a Unix host's, and no file the service appends to may sit in it (each append would reload the pack) nor be its checkpoint directory.
+pub fn check_rule_pack(file: &DetectionFile, service: &Path, pack_supported: bool) -> Result<(), ConfigError> {
+    match rule_source(file)? {
+        RuleSource::Files { .. } => Ok(()),
+        RuleSource::Pack(_) if !pack_supported => Err(rule_source_refusal(PACK_PLATFORM_TEXT)),
+        RuleSource::Pack(dir) => {
+            let pack = absolute_of(&dir)?;
+            let checkpoint = absolute_of(&file.checkpoint_dir)?;
+            let parents = [file.audit_file.as_path(), file.alerts_file.as_path(), service]
+                .into_iter()
+                .chain(file.heartbeat_file.as_deref())
+                .map(parent_dir)
+                .collect::<Result<Vec<PathBuf>, ConfigError>>()?;
+            if pack == checkpoint || parents.contains(&pack) {
+                Err(rule_source_refusal(
+                    "`rule_pack` must not hold the audit, alerts, heartbeat or service file, nor be the checkpoint directory",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+
+/// The path made absolute against the working directory, `.` components removed; an empty path is refused.
+pub fn absolute_of(path: &Path) -> Result<PathBuf, ConfigError> {
+    std::path::absolute(path).map_err(|source| ConfigError::Io {
+        file: "rule_pack".to_owned(),
+        source,
+    })
+}
+
+
+/// The absolute directory of a file path (the root itself for the root).
+pub fn parent_dir(path: &Path) -> Result<PathBuf, ConfigError> {
+    absolute_of(path).map(|full| full.parent().map_or_else(|| full.clone(), Path::to_path_buf))
 }
 
 
@@ -50,7 +125,7 @@ pub fn check_fixed(baseline: &FixedPaths, file: DetectionFile) -> Result<Detecti
         Ok(file)
     } else {
         Err(ConfigError::WatchedFile {
-            file: "audit_file, checkpoint_dir, alerts_file, sink, retro.tenants, heartbeat_file".to_owned(),
+            file: "audit_file, checkpoint_dir, alerts_file, sink, retro.tenants, heartbeat_file, rule_pack".to_owned(),
             reason: "read at start only, restart the service to change it".to_owned(),
         })
     }
@@ -90,14 +165,15 @@ pub fn check_retro(file: &DetectionFile) -> Result<(), ConfigError> {
 
 
 /// The reader of the retro section and the mapping text read from its file, parsed here: a file without the section or a mapping that does not parse is refused.
-pub fn retro_config_of(file: DetectionFile, mapping_text: &str) -> Result<RetroConfig, ConfigError> {
-    let mapping_file = file.mapping_file;
+pub fn retro_config_of(file: DetectionFile, mapping_text: &str, mapping_name: Option<String>) -> Result<RetroConfig, ConfigError> {
+    let mapping_file = file.mapping_file.unwrap_or_else(|| PathBuf::from(NO_PATH));
     let mapping = parse_mapping(mapping_text).map_err(|error| retro_refusal(&format!("the mapping file is not usable: {error}")))?;
     let mapping_digest = format!("{:x}", Sha256::digest(mapping_text.as_bytes()));
     file.retro
         .map(|section| RetroConfig {
             reader: section.reader,
             mapping_file,
+            mapping_name,
             mapping: Arc::new(mapping),
             mapping_digest,
         })
@@ -110,9 +186,24 @@ pub fn retro_loader(path: PathBuf, baseline: FixedPaths) -> Box<LoaderFn<RetroCo
     Box::new(move || {
         let file = load_checked(&path, &baseline)?;
         check_retro(&file)?;
-        let mapping_text = read_file(&file.mapping_file)?;
-        retro_config_of(file, &mapping_text)
+        let (mapping_text, mapping_name) = match rule_source(&file)? {
+            RuleSource::Files { mapping_file, .. } => (read_file(&mapping_file)?, None),
+            RuleSource::Pack(dir) => read_pack_mapping(&dir).map(|(text, name)| (text, Some(name))).map_err(pack_refusal)?,
+        };
+        retro_config_of(file, &mapping_text, mapping_name)
     })
+}
+
+
+/// The mapping text and name the pack's manifest names, read through the pack's own bounded reader; the corpus gate stays the rules engine's.
+pub fn read_pack_mapping(dir: &Path) -> Result<(String, String), PackError> {
+    let handle = open_pack_dir(dir)?;
+    let manifest = parse_manifest(&read_pack_file(&handle, MANIFEST_NAME, MAX_PACK_YAML_BYTES)?)?;
+    validate_manifest(&manifest)?;
+    let bytes = read_pack_file(&handle, &manifest.mapping, MAX_PACK_FILE_BYTES)?;
+    String::from_utf8(bytes)
+        .map(|text| (text, manifest.mapping))
+        .map_err(|_| PackError::Config(retro_refusal("the pack mapping file is not UTF-8")))
 }
 
 
@@ -131,7 +222,13 @@ pub fn retro_state(config: &RetroConfig) -> ConfigState {
         ("max_rows", reader.max_rows.to_string()),
         ("max_execution_seconds", reader.max_execution_seconds.to_string()),
         ("max_rows_to_read", reader.max_rows_to_read.to_string()),
-        ("mapping_file", config.mapping_file.display().to_string()),
+        (
+            "mapping_file",
+            config
+                .mapping_name
+                .as_ref()
+                .map_or_else(|| config.mapping_file.display().to_string(), Clone::clone),
+        ),
         ("mapping_digest", config.mapping_digest.clone()),
     ]
     .into_iter()
@@ -153,9 +250,10 @@ pub fn open_retro_engine(
 
 /// The files the service reads or appends to, which a heartbeat file must never be.
 pub fn heartbeat_others(file: &DetectionFile) -> Vec<&Path> {
-    [file.audit_file.as_path(), file.alerts_file.as_path(), file.mapping_file.as_path()]
+    [file.audit_file.as_path(), file.alerts_file.as_path()]
         .into_iter()
-        .chain(file.rule_files.iter().map(PathBuf::as_path))
+        .chain(file.mapping_file.as_deref())
+        .chain(file.rule_files.iter().flatten().map(PathBuf::as_path))
         .collect()
 }
 
@@ -163,10 +261,15 @@ pub fn heartbeat_others(file: &DetectionFile) -> Vec<&Path> {
 /// The `heartbeat_file` rules of core-config: absolute, bounded, and none of the service's own files.
 pub fn check_heartbeat_setting(file: &DetectionFile, settings: &Path) -> Result<(), ConfigError> {
     file.heartbeat_file.iter().try_for_each(|path| {
-        check_heartbeat_path(path, settings, &heartbeat_others(file)).map_err(|reason| ConfigError::WatchedFile {
-            file: "heartbeat_file".to_owned(),
-            reason: reason.to_owned(),
-        })
+        check_heartbeat_path(path, settings, &heartbeat_others(file))
+            .and_then(|()| match &file.rule_pack {
+                Some(pack) if path.starts_with(pack) => Err("must not sit inside rule_pack"),
+                _ => Ok(()),
+            })
+            .map_err(|reason| ConfigError::WatchedFile {
+                file: "heartbeat_file".to_owned(),
+                reason: reason.to_owned(),
+            })
     })
 }
 
@@ -262,11 +365,21 @@ pub fn open_ingest(
 }
 
 
-/// Reads the service file, then the mapping and every rule file it names, on each reload: the list of rule files changes live too.
+/// Reads the service file, then the rules on each reload: the mapping and every rule file it names (the list changes live too), or the rule pack through the corpus gate.
 pub fn rules_loader(path: PathBuf, baseline: FixedPaths) -> Box<LoaderFn<RuleSet>> {
+    rules_loader_with(path, baseline, pack_loader)
+}
+
+
+/// Same over the pack loader's factory, called once here and not per reload, so the loader's memo of the last accepted pack survives the reloads.
+pub fn rules_loader_with(path: PathBuf, baseline: FixedPaths, make_pack: PackLoaderFn) -> Box<LoaderFn<RuleSet>> {
+    let pack = make_pack(baseline.rule_pack.clone().unwrap_or_else(|| PathBuf::from(NO_PATH)));
     Box::new(move || {
         let file = load_checked(&path, &baseline)?;
-        let rules = load_rules(&file.mapping_file, &file.rule_files)?;
+        let rules = match rule_source(&file)? {
+            RuleSource::Files { mapping_file, rule_files } => load_rules(&mapping_file, &rule_files)?,
+            RuleSource::Pack(_) => pack()?,
+        };
         check_rules(&rules).map(|()| rules)
     })
 }
