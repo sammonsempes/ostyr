@@ -143,6 +143,8 @@ pub enum TenantError {
     InputStale,
     #[error("the snapshot capture time is in the future")]
     InputFromFuture,
-    #[error("the blocking task failed")]
-    Join(#[from] tokio::task::JoinError),
+    #[error("the system refused the {thread} thread")]
+    ComputeRefused { thread: &'static str, kind: std::io::ErrorKind },
+    #[error("the compute thread ended without a result")]
+    ComputeLost,
 }
