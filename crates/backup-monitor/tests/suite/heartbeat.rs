@@ -15,6 +15,7 @@ use backup_monitor::service::{
 };
 use backup_monitor::types::{InterruptWait, SettingsReader};
 use core_config::thread::spawn_job_named;
+use core_config::types::JobSpawnFn;
 use core_pg::settings::PgSettings;
 use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, Fake, Mode, Reply};
@@ -1308,5 +1309,67 @@ fn a_parent_component_in_one_protected_entry_alone_refuses_the_heartbeat() -> Te
     let mut database = isolated_settings();
     database.pg_settings = PathBuf::from("/cfg/c/../c/pg.yaml");
     assert_eq!(parent_refusal_of(&database), Some(PARENT_REFUSAL));
+    Ok(())
+}
+
+
+fn refusing_spawn(_name: &'static str, _job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<std::thread::JoinHandle<()>> {
+    Err(io::Error::from(io::ErrorKind::WouldBlock))
+}
+
+
+fn dropping_spawn(_name: &'static str, job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<std::thread::JoinHandle<()>> {
+    drop(job);
+    Ok(std::thread::spawn(|| ()))
+}
+
+
+async fn classes_logged_after_rounds_on(spawn: JobSpawnFn) -> Result<String, Box<dyn Error>> {
+    LazyLock::force(&ANCHOR);
+    let (_fake, built) = running_site(recording(), &declarations_text("acme", &["alpha"], 1)).await?;
+    let (_dir, file) = heartbeat_dir()?;
+    with_heartbeat(&built, &file)?;
+    let waits = Waits::default();
+    let mut refused = options(&built, TWO_ROUNDS, recording_schedule(&waits, &file, false));
+    refused.read = quick_reader();
+    refused.spawn = spawn;
+    let sink = Arc::new(Mutex::new(Vec::new()));
+    let writer = Capture(Arc::clone(&sink));
+    let capture = Dispatch::new(tracing_subscriber::fmt().with_writer(move || writer.clone()).with_ansi(false).finish());
+    let guard = tracing::dispatcher::set_default(&capture);
+    let ended = tokio::time::timeout(GUARD, start(&built.settings, refused, never())).await;
+    drop(guard);
+    ended.map_err(|_elapsed| "the service hung")??;
+    assert!(!file.exists());
+    assert!(waits
+        .log
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .all(|(_due, present)| !present));
+    let bytes = sink.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    Ok(String::from_utf8(bytes)?)
+}
+
+
+fn only_refused_classes(text: &str) -> bool {
+    let unhealthy = |turn: &str| {
+        text.lines()
+            .any(|line| line.contains(turn) && line.contains("class_name=\"round_refused\"") && line.contains("WARN"))
+    };
+    unhealthy("turn_name=\"check\"") && unhealthy("turn_name=\"restore\"") && !text.contains("class_name=\"healthy\"")
+}
+
+
+#[tokio::test]
+async fn a_refused_job_thread_is_recorded_unhealthy_on_both_turns_and_never_touches() -> TestResult {
+    assert!(only_refused_classes(&classes_logged_after_rounds_on(refusing_spawn).await?));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_lost_job_thread_is_recorded_unhealthy_on_both_turns_and_never_touches() -> TestResult {
+    assert!(only_refused_classes(&classes_logged_after_rounds_on(dropping_spawn).await?));
     Ok(())
 }
