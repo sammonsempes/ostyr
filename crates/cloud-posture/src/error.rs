@@ -1,6 +1,8 @@
 use crate::model::{CredentialFault, KubeconfigFault, TransportKind};
 #[cfg(unix)]
 use core_config::trusted_dir::TrustedDirError;
+#[cfg(unix)]
+use core_config::trusted_program::TrustedProgramError;
 use core_pg::error::PgError;
 use k8s_rbac::error::RbacError;
 use thiserror::Error;
@@ -58,6 +60,12 @@ pub enum ScanError {
     #[cfg(unix)]
     #[error("the work directory is not trusted: {0}")]
     UntrustedWorkdir(#[source] TrustedDirError),
+    #[cfg(unix)]
+    #[error("the prowler program is not trusted: {0}")]
+    UntrustedProgram(#[source] TrustedProgramError),
+    #[cfg(unix)]
+    #[error("the prowler program was replaced since the start")]
+    ProgramReplaced,
     #[error("prowler could not be started")]
     Spawn,
     #[error("prowler ran past its deadline")]

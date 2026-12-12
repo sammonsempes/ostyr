@@ -41,6 +41,21 @@ pub type MicrosFn<'a> = dyn Fn() -> u64 + Sync + 'a;
 pub type ElapsedFn<'a> = dyn Fn() -> std::time::Duration + Sync + 'a;
 
 
+/// True once a stop was requested: the cycle starts no further cluster, the one in flight finishes.
+pub type StopFn<'a> = dyn Fn() -> bool + Sync + 'a;
+
+
 /// The read-only check of a credential, injected so a test can stand in for the cluster API.
 #[cfg(unix)]
 pub type AccessCheck = fn(&crate::credential::Credential, &crate::access::CheckLimits) -> Result<(), crate::error::AccessFault>;
+
+
+/// Sleeps for the given time, injected so a test never waits on the clock.
+pub type WaitFn<'a> = dyn Fn(std::time::Duration) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Sync + 'a;
+
+
+/// One cluster scan under the settings of the cycle, injected so a test stands in for Prowler.
+#[cfg(unix)]
+pub type ClusterScanFn<'a> = dyn Fn(&crate::serve::Program, &crate::settings::PostureSettings, &crate::model::Cluster) -> Result<crate::model::Findings, crate::error::ScanError>
+    + Sync
+    + 'a;

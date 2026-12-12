@@ -8,8 +8,11 @@ use crate::text::{
     MAX_FINDING_UID_BYTES, MAX_REGION_BYTES, MAX_RESOURCE_TYPE_BYTES, MAX_RESOURCE_UID_BYTES,
 };
 use crate::types::Executor;
-use core_pg::migrate::Migration;
+use core_pg::connect::connect;
+use core_pg::error::PgError;
+use core_pg::migrate::{migrate, Migration};
 use core_pg::scope::{tenant_of, TenantScope};
+use core_pg::settings::PgSettings;
 use serde_json::{json, Value};
 use std::collections::hash_map::Entry;
 use std::time::Duration;
@@ -253,6 +256,13 @@ pub fn parse_answer(rows: &[Vec<String>]) -> Result<(bool, usize, usize), StoreE
         }
         _other => Err(StoreError::BadAnswer),
     }
+}
+
+
+/// Connects and applies the posture migrations: the one path the service and the lab proof tool share.
+pub async fn migrate_store(pg: &PgSettings) -> Result<Vec<String>, PgError> {
+    let client = connect(pg).await?;
+    migrate(&client, MIGRATION_NAMESPACE, &MIGRATIONS, STORE_DEADLINE).await
 }
 
 
