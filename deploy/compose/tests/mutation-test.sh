@@ -810,6 +810,8 @@ file_static_runs() {
     launch file_static_run console_enrolled STATIC_TEST_CROWDSEC_DOCKERFILE "$crowdsec_dockerfile" 's#^USER #RUN cscli console enroll example\nUSER #' "$CROWDSEC_IMAGE_DESC"
     launch config_static_run profiles_with_decisions crowdsec/profiles.yaml 's#^on_success: break$#decisions:\n - type: ban\n   duration: 4h\non_success: break#' "$CROWDSEC_OFFLINE_DESC"
     launch config_static_run lapi_listen_any crowdsec/config.yaml 's#listen_uri: 172.29.75.11:8081#listen_uri: 0.0.0.0:8081#' "$CROWDSEC_OFFLINE_DESC"
+    launch config_static_run appsec_routines_one crowdsec/appsec.yaml 's#routines: 2#routines: 1#' "$CROWDSEC_OFFLINE_DESC"
+    launch config_static_run appsec_routines_eight crowdsec/appsec.yaml 's#routines: 2#routines: 8#' "$CROWDSEC_OFFLINE_DESC"
     launch config_static_run appsec_listen_any crowdsec/appsec.yaml 's#listen_addr: 172.29.75.11:7422#listen_addr: 0.0.0.0:7422#' "$CROWDSEC_OFFLINE_DESC"
     launch config_static_run forwarded_headers_trusted crowdsec/config.yaml 's#use_forwarded_for_headers: false#use_forwarded_for_headers: true#' "$CROWDSEC_OFFLINE_DESC"
     launch config_static_run crowdsec_logs_to_file crowdsec/config.yaml 's#log_media: stdout#log_media: file#' "$CROWDSEC_OFFLINE_DESC"
