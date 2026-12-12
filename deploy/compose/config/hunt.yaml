@@ -5,3 +5,4 @@ audit_file: /var/lib/ostyr-hunt/audit.log
 tenants: [default]
 tick_seconds: 60
 grace_seconds: 300
+heartbeat_file: /run/ostyr-heartbeat/hunt

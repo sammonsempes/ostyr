@@ -6,3 +6,4 @@ manual_file: /etc/ostyr/grc-manual.yaml
 frameworks: [builtin:nis2]
 interval_seconds: 3600
 max_reports: 1000
+heartbeat_file: /run/ostyr-heartbeat/grc

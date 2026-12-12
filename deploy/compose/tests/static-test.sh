@@ -21,6 +21,8 @@ readonly MAPPING_SOURCE="${STATIC_TEST_MAPPING_SOURCE:-$COMPOSE_DIR/../../crates
 readonly CONFIG_DIR="${STATIC_TEST_CONFIG_DIR:-$COMPOSE_DIR/config}"
 readonly INSTALL_FILE="${STATIC_TEST_INSTALL_FILE:-$COMPOSE_DIR/install.sh}"
 readonly PROJECT_DIR="${STATIC_TEST_PROJECT_DIR:-$COMPOSE_DIR}"
+readonly DOCKERIGNORE_FILE="${STATIC_TEST_DOCKERIGNORE_FILE:-$COMPOSE_DIR/image/.dockerignore}"
+readonly CRATES_DIR="${STATIC_TEST_CRATES_DIR:-$COMPOSE_DIR/../../crates}"
 readonly ALLOWED_KEYS="name services postgres platform web image restart read_only cap_drop cap_add security_opt environment POSTGRES_PASSWORD_FILE entrypoint command secrets volumes tmpfs healthcheck test interval timeout retries pull_policy depends_on condition networks default ipv4_address ports ipam config subnet ip_range sysctls internal relay_edge relay_net pgdata state webstate playbooks playbooksstate user file pg_password pg_service_password pg_server_key pg_server_cert pg_ca playbooks_pg_password api_tls_key api_tls_cert store_key nats gateway relay natsdata gatewaystate relaystate gateway_tls_key gateway_tls_cert nats_server_key nats_server_cert nats_conf agent_ca nats_gateway_password RUST_LOG clickhouse chschema chdata clickhouse_server_key clickhouse_server_cert clickhouse_users clickhouse_schema_password CLICKHOUSE_WATCHDOG_ENABLE siem metrics metricalerts siemstate metricsstate alertsstate clickhouse_ingest_password clickhouse_metrics_password clickhouse_events_password nats_siem_password nats_metrics_password metrics_pg_password metricalerts_pg_password metricalerts_clickhouse_password detection detectionstate detection_pg_password nats_detection_password natsinit nats_init_password zitadel zitadelschema zitadelsetup zitadelinit zitadeladmin profiles admin zitadel_net zitadel_pg zitadel_db_password zitadel_db zitadel_masterkey zitadel_tls_key zitadel_tls_cert zitadel_login_token certs certsstate certs_pg_password grc grcstate attackpaths attackpathsstate grc_pg_password attack_paths_pg_password hunt huntstate oncall oncallstate hunt_pg_password hunt_clickhouse_password oncall_pg_password stop_grace_period start_period passkeyenrol passkeystate passkey passkey_edge passkey_pg enrol_store_key source target waf wafapply waflogkeep wafadmin wafstate waflog group_add logging options driver driver_opts device o max-size max-file nocopy waf_edge waf_api waf_web waf_passkey waf_ctl crowdsec crowdsecinit crowdsecstate waf_cs network_mode type volume subpath XDG_DATA_HOME XDG_CONFIG_HOME ${STATIC_TEST_EXTRA_KEYS:-}"
 readonly FLOW_KEYS="cap_drop cap_add security_opt secrets command test profiles group_add"
 readonly BLOCK_KEYS="ports volumes services networks sysctls"
@@ -593,7 +595,7 @@ grc_files_are_pinned() {
     local module_tenant expected
     module_tenant="$(sed -n 's/^tenant: //p' "$CONFIG_DIR/module.yaml")"
     expected="$(printf '%s\n' "tenant: $module_tenant" 'pg_settings: /etc/ostyr/grc-pg.yaml' 'audit_file: /var/lib/ostyr-grc/audit.log' 'indicators_dir: /var/lib/ostyr-grc/indicators' \
-        'manual_file: /etc/ostyr/grc-manual.yaml' 'frameworks: [builtin:nis2]' 'interval_seconds: 3600' 'max_reports: 1000')"
+        'manual_file: /etc/ostyr/grc-manual.yaml' 'frameworks: [builtin:nis2]' 'interval_seconds: 3600' 'max_reports: 1000' 'heartbeat_file: /run/ostyr-heartbeat/grc')"
     [[ -n "$module_tenant" && "$(cat "$CONFIG_DIR/grc.yaml")" == "$expected" ]] \
         && [[ "$(cat "$CONFIG_DIR/grc-pg.yaml")" == "$(printf '%s\n' 'host: postgres' 'database: ostyr' 'user: ostyr_service' 'password_file: /run/secrets/grc_pg_password' \
             'ca_file: /run/secrets/pg_ca' 'connect_timeout_secs: 5' 'statement_timeout_secs: 10')" ]] \
@@ -605,7 +607,7 @@ attackpaths_files_are_pinned() {
     module_tenant="$(sed -n 's/^tenant: //p' "$CONFIG_DIR/module.yaml")"
     expected="$(printf '%s\n' 'pg_settings: /etc/ostyr/attack-paths-pg.yaml' 'audit_file: /var/lib/ostyr-attack-paths/audit.log' 'tenants:' "  - tenant: $module_tenant" \
         "    snapshot_file: /var/lib/ostyr-attack-paths/$module_tenant/snapshot.json" '    tags_file: /etc/ostyr/attack-paths-tags.yaml' 'interval_seconds: 3600' \
-        'deadline_seconds: 10' 'max_depth: 8' 'max_paths: 10000')"
+        'deadline_seconds: 10' 'max_depth: 8' 'max_paths: 10000' 'heartbeat_file: /run/ostyr-heartbeat/attackpaths')"
     [[ -n "$module_tenant" && "$(cat "$CONFIG_DIR/attack-paths.yaml")" == "$expected" ]] \
         && [[ "$(cat "$CONFIG_DIR/attack-paths-pg.yaml")" == "$(printf '%s\n' 'host: postgres' 'database: ostyr' 'user: ostyr_service' 'password_file: /run/secrets/attack_paths_pg_password' \
             'ca_file: /run/secrets/pg_ca' 'connect_timeout_secs: 5' 'statement_timeout_secs: 10')" ]]
@@ -690,7 +692,7 @@ hunt_files_are_pinned() {
     local module_tenant expected
     module_tenant="$(sed -n 's/^tenant: //p' "$CONFIG_DIR/module.yaml")"
     expected="$(printf '%s\n' 'pg_settings: /etc/ostyr/hunt-pg.yaml' 'clickhouse_settings: /etc/ostyr/hunt-ch.yaml' 'packs_dir: /etc/ostyr/hunt-packs' \
-        'audit_file: /var/lib/ostyr-hunt/audit.log' "tenants: [$module_tenant]" 'tick_seconds: 60' 'grace_seconds: 300')"
+        'audit_file: /var/lib/ostyr-hunt/audit.log' "tenants: [$module_tenant]" 'tick_seconds: 60' 'grace_seconds: 300' 'heartbeat_file: /run/ostyr-heartbeat/hunt')"
     [[ -n "$module_tenant" && "$module_tenant" == "$(sed -n 's/^readonly EVENTS_TENANT=//p' "$CH_INIT_FILE")" && "$(cat "$CONFIG_DIR/hunt.yaml")" == "$expected" ]] \
         && [[ "$(cat "$CONFIG_DIR/hunt-pg.yaml")" == "$(printf '%s\n' 'host: postgres' 'database: ostyr' 'user: ostyr_service' 'password_file: /run/secrets/hunt_pg_password' \
             'ca_file: /run/secrets/pg_ca' 'connect_timeout_secs: 5' 'statement_timeout_secs: 10')" ]] \
@@ -701,7 +703,7 @@ hunt_files_are_pinned() {
 oncall_files_are_pinned() {
     local module_tenant expected
     module_tenant="$(sed -n 's/^tenant: //p' "$CONFIG_DIR/module.yaml")"
-    expected="$(printf '%s\n' 'pg_settings: /etc/ostyr/oncall-pg.yaml' 'label: compose' 'audit_file: /var/lib/ostyr-oncall/audit.log' 'source:' "  tenants: [$module_tenant]" \
+    expected="$(printf '%s\n' 'pg_settings: /etc/ostyr/oncall-pg.yaml' 'label: compose' 'audit_file: /var/lib/ostyr-oncall/audit.log' 'heartbeat_file: /run/ostyr-heartbeat/oncall' 'source:' "  tenants: [$module_tenant]" \
         '  max_per_poll: 100' '  interval_seconds: 10' '  severity_map:' '    informational: info' '    low: info' '    medium: ticket' '    high: page' '    critical: page-now')"
     [[ -n "$module_tenant" && "$(cat "$CONFIG_DIR/oncall.yaml")" == "$expected" ]] \
         && [[ "$(cat "$CONFIG_DIR/oncall-pg.yaml")" == "$(printf '%s\n' 'host: postgres' 'database: ostyr' 'user: ostyr_service' 'password_file: /run/secrets/oncall_pg_password' \
@@ -1633,7 +1635,7 @@ platform_image_debian_stage_is_pinned() {
 platform_image_ships_prlimit() {
     grep -qxF 'COPY --from=prlimit-source /usr/bin/prlimit /usr/bin/prlimit' "$DOCKERFILE" \
         && grep -qxF 'COPY --from=prlimit-source /usr/lib/x86_64-linux-gnu/libsmartcols.so.1 /usr/lib/x86_64-linux-gnu/libsmartcols.so.1' "$DOCKERFILE" \
-        && [[ "$(grep -c 'prlimit-source' "$DOCKERFILE")" -eq 3 ]]
+        && [[ "$(grep -c 'prlimit-source' "$DOCKERFILE")" -eq 3 ]] && platform_image_takes_no_other_stage
 }
 
 platform_image_prlimit_copies_keep_root_ownership() {
@@ -1642,6 +1644,210 @@ platform_image_prlimit_copies_keep_root_ownership() {
 
 build_makes_the_binaries_executable() {
     grep -qxF 'chmod 0755 "$OUT_DIR"/ostyr-*' "$BUILD_FILE"
+}
+
+readonly HEARTBEAT_DIR=/run/ostyr-heartbeat
+readonly HEARTBEAT_SERVICES="playbooks certs grc attackpaths hunt oncall metricalerts"
+readonly HEARTBEAT_PERIOD_SECONDS=60
+readonly HEARTBEAT_MARGIN_SECONDS=60
+readonly HEARTBEAT_AGE_CEILING=86400
+readonly DEFAULT_CONNECT_SECONDS=5
+readonly DEFAULT_STATEMENT_SECONDS=30
+readonly MIGRATION_MARGIN_SECONDS=5
+readonly MIGRATION_READS=4
+readonly START_PREFIX_READS=5
+readonly GRC_START_WAITS=3
+readonly PLAYBOOKS_STATEMENTS_PER_ROUND=8
+readonly PLAYBOOKS_SEARCH_PATH_ATTEMPTS=10
+readonly PLAYBOOKS_SEARCH_PATH_PAUSE_SECONDS=2
+readonly CERTS_PROBE_STATEMENTS=1
+readonly ONCALL_PURGE_STATEMENTS=6
+readonly METRICALERTS_SLACK_STATEMENTS=2
+readonly HEARTBEAT_HEALTHCHECK_TAIL=$'      interval: 30s\n      timeout: 5s\n      retries: 3'
+
+crate_number() {
+    local value
+    value="$(sed -n "s/^\(pub \)\{0,1\}const $2: [a-z0-9]* = \([0-9_]*\);\$/\2/p" "$CRATES_DIR/$1" | tr -d _)"
+    [[ "$value" =~ ^[0-9]+$ ]] && printf '%s' "$value"
+}
+
+migration_count() {
+    local value
+    value="$(sed -n 's/^pub const MIGRATIONS: \[Migration; \([0-9]*\)\].*$/\1/p' "$CRATES_DIR/$1")"
+    [[ "$value" =~ ^[0-9]+$ ]] && printf '%s' "$value"
+}
+
+pg_number() {
+    if grep -q "^$2: " "$1"; then
+        setting_number "$1" "$2"
+    else
+        printf '%s' "$3"
+    fi
+}
+
+flow_list_count() {
+    local line
+    line="$(grep -m 1 -E "^ *$2: \[[^]]*\]\$" "$1")" || return 1
+    line="${line#*\[}"
+    awk -F',' '{print NF}' <<<"${line%\]*}"
+}
+
+heartbeat_pg_name() {
+    case "$1" in
+    attackpaths) printf '%s' attack-paths-pg ;;
+    metricalerts) printf '%s' metric-alerts-pg ;;
+    playbooks | certs | grc | hunt | oncall) printf '%s-pg' "$1" ;;
+    *) return 1 ;;
+    esac
+}
+
+heartbeat_settings_name() {
+    case "$1" in
+    attackpaths) printf '%s' attack-paths ;;
+    metricalerts) printf '%s' metric-alerts ;;
+    playbooks | certs | grc | hunt | oncall) printf '%s' "$1" ;;
+    *) return 1 ;;
+    esac
+}
+
+certs_statements_per_round() {
+    local files max_certs batch per_insert
+    files="$(grep -c '^        target: /srv/certs/' "$COMPOSE_FILE")"
+    max_certs="$(setting_number "$CONFIG_DIR/certs.yaml" max_certs)" && batch="$(crate_number cert-inventory/src/store.rs MAX_STORE_BATCH)" \
+        && per_insert="$(crate_number alerts/src/store.rs MAX_ALERTS_PER_INSERT)" || return 1
+    printf '%s' $((files + (max_certs + batch - 1) / batch + (max_certs + per_insert - 1) / per_insert + CERTS_PROBE_STATEMENTS))
+}
+
+hunt_round_bound() {
+    local connect="$1" statement="$2" timeout_ms tenants packs due runs per_tick
+    timeout_ms="$(setting_number "$CONFIG_DIR/hunt-ch.yaml" timeout_ms)" && tenants="$(flow_list_count "$CONFIG_DIR/hunt.yaml" tenants)" \
+        && due="$(crate_number hunt-packs/src/schedule.rs MAX_DUE_RUNS)" && per_tick="$(crate_number hunt-packs/src/tick.rs DEFAULT_MAX_RUNS_PER_TICK)" || return 1
+    ! grep -q '^max_runs_per_tick:' "$CONFIG_DIR/hunt.yaml" || return 1
+    packs="$(find "$CONFIG_DIR/hunt-packs" -maxdepth 1 -name '*.yaml' | wc -l)"
+    runs=$((tenants * packs * due))
+    [[ "$runs" -le "$per_tick" ]] || runs="$per_tick"
+    printf '%s' $((connect + runs * (timeout_ms / MILLIS_PER_SECOND + HUNT_STATEMENTS_PER_ROUND * statement + HUNT_CLIENT_MARGIN_SECONDS + HUNT_ROLLBACK_SECONDS + HUNT_CLIENT_MARGIN_SECONDS)))
+}
+
+heartbeat_round_bound() {
+    local service="$1" pg_file settings_file connect statement tenants rules per_statement statements deadline per_poll
+    pg_file="$CONFIG_DIR/$(heartbeat_pg_name "$service").yaml" && settings_file="$CONFIG_DIR/$(heartbeat_settings_name "$service").yaml" || return 1
+    connect="$(pg_number "$pg_file" connect_timeout_secs "$DEFAULT_CONNECT_SECONDS")" && statement="$(pg_number "$pg_file" statement_timeout_secs "$DEFAULT_STATEMENT_SECONDS")" || return 1
+    per_statement=$((2 * statement + STATEMENT_MARGIN_SECONDS))
+    case "$service" in
+    grc) printf "%s" $((connect + GRC_STATEMENTS_PER_ROUND * 2 * (statement + STATEMENT_MARGIN_SECONDS))) ;;
+    attackpaths)
+        tenants="$(grep -c '^  - tenant: ' "$settings_file")" && deadline="$(setting_number "$settings_file" deadline_seconds)" || return 1
+        printf '%s' $((tenants * (2 * deadline + STATEMENT_MARGIN_SECONDS) + connect))
+        ;;
+    hunt) hunt_round_bound "$connect" "$statement" ;;
+    playbooks) printf '%s' $((connect + PLAYBOOKS_STATEMENTS_PER_ROUND * per_statement)) ;;
+    certs)
+        statements="$(certs_statements_per_round)" && deadline="$(setting_number "$settings_file" deadline_seconds)" || return 1
+        [[ "$deadline" -ge "$statement" ]] || deadline="$statement"
+        printf '%s' $((connect + statements * (2 * deadline + STATEMENT_MARGIN_SECONDS)))
+        ;;
+    oncall)
+        tenants="$(flow_list_count "$settings_file" tenants)" && per_poll="$(sed -n 's/^  max_per_poll: \([0-9]*\)$/\1/p' "$settings_file")" && [[ "$per_poll" =~ ^[0-9]+$ ]] || return 1
+        statements=$((3 * tenants + 1 + tenants * per_poll + ONCALL_PURGE_STATEMENTS))
+        printf '%s' $((connect + statements * per_statement))
+        ;;
+    metricalerts)
+        tenants="$(flow_list_count "$settings_file" tenants)" && rules="$(grep -c '^  - id: ' "$CONFIG_DIR/metric-alerts-rules.yaml")" \
+            && deadline="$(setting_number "$CONFIG_DIR/metric-alerts-fetch.yaml" timeout_ms)" || return 1
+        printf '%s' $((connect + tenants * ((rules + 1 + METRICALERTS_SLACK_STATEMENTS) * per_statement + rules * (deadline / MILLIS_PER_SECOND))))
+        ;;
+    *) return 1 ;;
+    esac
+}
+
+heartbeat_start_bound() {
+    local service="$1" pg_file connect statement per_statement deadline one read_bound alerts own grc_round
+    pg_file="$CONFIG_DIR/$(heartbeat_pg_name "$service").yaml"
+    connect="$(pg_number "$pg_file" connect_timeout_secs "$DEFAULT_CONNECT_SECONDS")" && statement="$(pg_number "$pg_file" statement_timeout_secs "$DEFAULT_STATEMENT_SECONDS")" \
+        && deadline="$(crate_number core-pg/src/settings.rs MAX_DEADLINE_SECS)" && alerts="$(migration_count alerts/src/store.rs)" || return 1
+    per_statement=$((2 * statement + STATEMENT_MARGIN_SECONDS))
+    one=$((deadline + MIGRATION_MARGIN_SECONDS))
+    read_bound=$((2 * deadline + MIGRATION_MARGIN_SECONDS))
+    case "$service" in
+    grc)
+        grc_round="$(heartbeat_round_bound grc)" || return 1
+        printf '%s' $((connect + GRC_START_WAITS * one + START_PREFIX_READS * 2 * (statement + STATEMENT_MARGIN_SECONDS) + grc_round))
+        ;;
+    attackpaths) printf '%s' $((connect + START_PREFIX_READS * per_statement + GRC_START_WAITS * one)) ;;
+    hunt)
+        own="$(migration_count hunt-packs/src/store.rs)" || return 1
+        printf '%s' $((connect + MIGRATION_READS * read_bound + one + own * one + own * (read_bound + one)))
+        ;;
+    metricalerts)
+        [[ "$statement" -lt "$deadline" ]] || one=$((statement + MIGRATION_MARGIN_SECONDS))
+        printf '%s' $((connect + (alerts + MIGRATION_READS) * per_statement + one + alerts * (alerts + 1) * one))
+        ;;
+    certs) own="$(migration_count cert-inventory/src/store.rs)" && printf '%s' $((connect + START_PREFIX_READS * per_statement + (own + alerts) * one)) ;;
+    oncall) own="$(migration_count oncall/src/store.rs)" && printf '%s' $((connect + START_PREFIX_READS * per_statement + (own + alerts) * one)) ;;
+    playbooks)
+        own="$(migration_count response-playbooks/src/runs.rs)" || return 1
+        printf '%s' $((connect + START_PREFIX_READS * per_statement + (own + alerts) * one + 2 * PLAYBOOKS_SEARCH_PATH_ATTEMPTS * PLAYBOOKS_SEARCH_PATH_PAUSE_SECONDS))
+        ;;
+    *) return 1 ;;
+    esac
+}
+
+service_user_id() {
+    named_service "$1" | sed -n 's/^    user: \([0-9]*\):\1$/\1/p'
+}
+
+heartbeat_service_is_pinned() {
+    local service="$1" uid name floor_age floor_start block age start tail_lines round
+    name="$(heartbeat_settings_name "$service")" && uid="$(service_user_id "$service")" && [[ "$uid" =~ ^[0-9]+$ ]] || return 1
+    block="$(named_service "$service")"
+    [[ "$(service_items "$service" tmpfs)" == "      - $HEARTBEAT_DIR:uid=$uid,gid=$uid,mode=0700,size=64k" ]] || return 1
+    [[ "$(grep -c '^heartbeat_file: ' "$CONFIG_DIR/$name.yaml")" -eq 1 ]] && grep -qxF "heartbeat_file: $HEARTBEAT_DIR/$service" "$CONFIG_DIR/$name.yaml" || return 1
+    age="$(sed -n "s|^      test: \[\"CMD\", \"/usr/local/bin/ostyr-healthcheck\", \"file-age\", \"$HEARTBEAT_DIR/$service\", \"\([0-9]*\)\"\]\$|\1|p" <<<"$block")"
+    start="$(sed -n 's/^      start_period: \([0-9]*\)s$/\1/p' <<<"$block")"
+    [[ "$age" =~ ^[0-9]+$ && "$start" =~ ^[0-9]+$ ]] || return 1
+    tail_lines="$(sed -n '/^    healthcheck:$/,$p' <<<"$block")"
+    [[ "$(wc -l <<<"$tail_lines")" -eq 6 && "$(sed -n '/^      interval: /,/^      retries: /p' <<<"$tail_lines")" == "$HEARTBEAT_HEALTHCHECK_TAIL" ]] || return 1
+    round="$(heartbeat_round_bound "$service")" && floor_start="$(heartbeat_start_bound "$service")" || return 1
+    floor_age=$((HEARTBEAT_PERIOD_SECONDS + round + HEARTBEAT_MARGIN_SECONDS))
+    [[ "$age" -ge "$floor_age" && "$age" -le "$HEARTBEAT_AGE_CEILING" && "$start" -ge "$floor_start" ]] && ! grep -q 'CMD-SHELL' <<<"$block"
+}
+
+heartbeat_services_are_pinned() {
+    local service
+    for service in $HEARTBEAT_SERVICES; do
+        heartbeat_service_is_pinned "$service" || return 1
+    done
+}
+
+heartbeat_directory_is_named_only_there() {
+    local services
+    services="$(wc -w <<<"$HEARTBEAT_SERVICES")"
+    [[ "$(grep -c "$HEARTBEAT_DIR" "$COMPOSE_FILE")" -eq $((2 * services)) && "$(grep -c "^      - $HEARTBEAT_DIR:" "$COMPOSE_FILE")" -eq "$services" ]] \
+        && [[ "$(grep -c "^      test: \[\"CMD\", \"/usr/local/bin/ostyr-healthcheck\", \"file-age\", \"$HEARTBEAT_DIR/" "$COMPOSE_FILE")" -eq "$services" ]] \
+        && [[ "$(grep -c 'ostyr-healthcheck' "$COMPOSE_FILE")" -eq "$services" ]]
+}
+
+nobody_depends_on_a_heartbeat_service() {
+    local service
+    for service in $HEARTBEAT_SERVICES; do
+        ! awk -v target="$service" '/^  [^ ]/ || /^[^ ]/ {inside = 0} $0 == "    depends_on:" {inside = 1; next} inside && /^    [^ ]/ {inside = 0}
+            inside && ($0 == "      - " target || $0 == "      " target ":") {found = 1} END {exit !found}' "$COMPOSE_FILE" || return 1
+    done
+}
+
+heartbeat_wiring_is_pinned() {
+    heartbeat_services_are_pinned && heartbeat_directory_is_named_only_there && nobody_depends_on_a_heartbeat_service
+}
+
+platform_image_ships_the_healthcheck() {
+    [[ "$(grep -cxF 'COPY --chown=0:0 ostyr-healthcheck /usr/local/bin/' "$DOCKERFILE")" -eq 1 && "$(grep -c 'ostyr-healthcheck' "$DOCKERFILE")" -eq 1 ]] \
+        && [[ -z "$(grep -E '^RUN ' "$DOCKERFILE" || true)" ]] && grep -qxF '!ostyr-healthcheck' "$DOCKERIGNORE_FILE" \
+        && grep -qE -- '-p healthcheck --bin ostyr-healthcheck( |$)' "$BUILD_FILE"
+}
+
+platform_image_takes_no_other_stage() {
+    [[ "$(grep -c -e '--from' "$DOCKERFILE")" -eq 2 && "$(grep -c '^COPY --from=prlimit-source ' "$DOCKERFILE")" -eq 2 ]]
 }
 
 build_makes_the_detection_state_private() {
@@ -2331,7 +2537,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -2393,7 +2599,7 @@ expect "the hunt service is hardened, runs as 65521, waits for postgres, clickho
 expect "the oncall service is hardened, runs as 65520, waits for postgres and holds only the CA and its password copy" oncall_is_hardened
 expect "the hunt stop grace period is the stop bound of its shipped settings plus 30 seconds" hunt_stop_grace_is_the_stop_bound
 expect "the oncall stop grace period is the statement timeout plus 30 seconds" oncall_stop_grace_is_the_statement_bound
-expect "the hunt and oncall settings files are exactly the shipped ones: module tenant, events user, own password files, no stat hunt, intel trigger or heartbeat" hunt_and_oncall_settings_are_pinned
+expect "the hunt and oncall settings files are exactly the shipped ones: module tenant, events user, own password files, no stat hunt or intel trigger, the heartbeat file on its own tmpfs" hunt_and_oncall_settings_are_pinned
 expect "the hunt ClickHouse deadline covers the largest shipped pack cost.max_seconds plus 5 seconds" hunt_timeout_covers_the_largest_pack_cost
 expect "the hunt packs directory holds byte copies of the two shipped ClickHouse example packs and nothing else" hunt_packs_are_the_shipped_examples
 expect "the hunt and oncall files hold no byte outside printable ASCII and no YAML tag, anchor, alias or block scalar character" hunt_and_oncall_files_are_plain_ascii
@@ -2418,6 +2624,10 @@ expect "the detection mapping is a byte copy of the ECS mapping and the rules ho
 expect "the detection rules hold the V0 whoami base rule on process.name and its correlation without a group-by" detection_has_the_v0_rule
 expect "init.sh hands the detection secrets to 65526 and copies the service password" init_makes_the_detection_secrets
 expect "every binary a compose command starts is in the image COPY line and both build lists" every_command_binary_is_in_the_image
+expect "the platform image copies ostyr-healthcheck on its own root-owned COPY line, build.sh builds it and the build context admits it, and the image runs nothing" platform_image_ships_the_healthcheck
+expect "the seven round services carry the exact heartbeat tmpfs of their own uid, the exec-form file-age healthcheck with a max age and start period no lower than the shipped-settings bounds, and the heartbeat setting" heartbeat_services_are_pinned
+expect "the heartbeat directory is named by exactly one tmpfs and one healthcheck of each round service, in no secret, bind, volume or other tmpfs" heartbeat_directory_is_named_only_there
+expect "no service depends on a round service with a heartbeat healthcheck" nobody_depends_on_a_heartbeat_service
 expect "build.sh makes every staged binary 0755 whatever the umask and the mode cargo left" build_makes_the_binaries_executable
 expect "build.sh makes the detection state directories 0700 and their files 0600 whatever the umask" build_makes_the_detection_state_private
 expect "build.sh puts an empty account store, mode 0600, in the state image directory (the Zitadel login refuses a start without it)" build_makes_the_empty_account_store

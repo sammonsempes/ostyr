@@ -783,6 +783,30 @@ expect "one unknown-user login with no decoy passkey makes the warning count 1 (
 remote "cd compose && sudo ./install.sh $PUBLIC_HOST" >/dev/null 2>&1 || true
 remote_bare "sleep $RATE_PAUSE_SECONDS"
 expect "after install.sh rerun registered the decoy passkey the next unknown-user login leaves the warning count at 1" test "$(remote "cd compose && sudo bash tests/passkey-login-proof.sh secrets/ca.crt unknown </dev/null" | sed -n 's/^decoy_warnings //p')" = 1
+heartbeat_proofs="$(remote "cd compose && sudo bash tests/heartbeat-proof.sh /tmp/heartbeat-proof")"
+printf '%s\n' "$heartbeat_proofs"
+for pair in playbooks:65533 certs:65524 grc:65523 attackpaths:65522 hunt:65521 oncall:65520 metricalerts:65527; do
+    service="${pair%%:*}"
+    uid="${pair##*:}"
+    expect "$service is healthy from a cold install and its probe answers ok" test "$(grep -c -x -e "healthy_$service 1" -e "probe_$service ok" <<<"$heartbeat_proofs")" = 2
+    expect "$service heartbeat directory is a tmpfs nosuid nodev noexec of 64k, mode 700, owned by $uid" \
+        grep -qE "^tmpfs_$service .*nosuid,nodev,noexec.* tmpfs .*size=64k,mode=700,uid=$uid,gid=$uid(,[a-z0-9]+)* uid=$uid\$" <<<"$heartbeat_proofs"
+    expect "$service heartbeat file is a regular file owned by $uid" grep -qx "file_$service regular empty file 600 $uid:$uid" <<<"$heartbeat_proofs"
+    expect "a frozen $service turns unhealthy with the output stale and the container still exists" \
+        test "$(grep -c -x -e "frozen_unhealthy_$service 1" -e "frozen_output_$service stale" -e "frozen_running_$service true" <<<"$heartbeat_proofs")" = 3
+    expect "a thawed $service is healthy again" grep -qx "thawed_healthy_$service 1" <<<"$heartbeat_proofs"
+    for kind in fifo symlink; do
+        expect "a $kind planted at the $service heartbeat path is logged once, the service stays up and the probe says not a regular file" \
+            test "$(grep -c -x -e "${kind}_failing_logged_$service 1" -e "${kind}_stayed_running_$service 1" -e "${kind}_probe_$service not a regular file" <<<"$heartbeat_proofs")" = 3
+        expect "$service recovers after the $kind is removed" test "$(grep -c -x -e "${kind}_recovered_$service 1" -e "${kind}_ok_again_$service 1" <<<"$heartbeat_proofs")" = 2
+    done
+    expect "a restarted $service reads missing and is never healthy before its first touch, then healthy once PostgreSQL is back" \
+        test "$(grep -c -x -e "restart_missing_$service 1" -e "restart_health_$service starting" -e "restart_healthy_$service 1" <<<"$heartbeat_proofs")" = 3
+done
+expect "the migrations table was locked while the services restarted" grep -qx "migrations_table_locked 1" <<<"$heartbeat_proofs"
+expect "a symlink at the heartbeat path leaves its target untouched for every service" test "$(grep -c -x 'symlink_target_untouched_[a-z]* 1' <<<"$heartbeat_proofs")" = 7
+expect "a heartbeat path aimed at the settings, pg or audit file is refused naming heartbeat_file and changes nothing" \
+    test "$(grep -c -x 'refuse_[a-z]*_[a-z]* exit_nonzero=1 names_heartbeat=[1-9][0-9]* target_unchanged=1' <<<"$heartbeat_proofs")" = 6
 if [[ "$failures" -ne 0 ]]; then
     printf '%s check(s) failed\n' "$failures" >&2
     exit 1

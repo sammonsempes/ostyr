@@ -273,6 +273,14 @@ services:
     volumes:
       - ./config:/etc/ostyr:ro
       - playbooksstate:/var/lib/ostyr-playbooks
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65533,gid=65533,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/playbooks", "645"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 32815s
   nats:
     image: nats:2.15.2-scratch@sha256:965fc69c168a39f2bfd63a68361288beb0cc64ca60c8c308bf6c0eb74f463b1d
     restart: unless-stopped
@@ -441,6 +449,14 @@ services:
     volumes:
       - ./config:/etc/ostyr:ro
       - alertsstate:/var/lib/ostyr-metric-alerts
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65527,gid=65527,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/metricalerts", "395"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 263950s
   detection:
     image: ostyr-platform:local
     pull_policy: never
@@ -492,6 +508,14 @@ services:
     volumes:
       - ./config:/etc/ostyr:ro
       - certsstate:/var/lib/ostyr-certs
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65524,gid=65524,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/certs", "905"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 43590s
   grc:
     image: ostyr-platform:local
     pull_policy: never
@@ -509,6 +533,14 @@ services:
     volumes:
       - ./config:/etc/ostyr:ro
       - grcstate:/var/lib/ostyr-grc
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65523,gid=65523,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/grc", "845"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 11695s
   attackpaths:
     image: ostyr-platform:local
     pull_policy: never
@@ -526,6 +558,14 @@ services:
     volumes:
       - ./config:/etc/ostyr:ro
       - attackpathsstate:/var/lib/ostyr-attack-paths
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65522,gid=65522,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/attackpaths", "150"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10945s
   hunt:
     image: ostyr-platform:local
     pull_policy: never
@@ -547,6 +587,14 @@ services:
     volumes:
       - ./config:/etc/ostyr:ro
       - huntstate:/var/lib/ostyr-hunt
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65521,gid=65521,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/hunt", "5165"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 162165s
   oncall:
     image: ostyr-platform:local
     pull_policy: never
@@ -564,6 +612,14 @@ services:
     volumes:
       - ./config:/etc/ostyr:ro
       - oncallstate:/var/lib/ostyr-oncall
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65520,gid=65520,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/oncall", "2875"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 43390s
   passkeyenrol:
     image: ostyr-platform:local
     pull_policy: never

@@ -502,6 +502,72 @@ MUTANTS = {
 }
 
 
+HEARTBEAT_SERVICES = {
+    "playbooks": (65533, 645, 32815),
+    "certs": (65524, 905, 43590),
+    "grc": (65523, 845, 11695),
+    "attackpaths": (65522, 150, 10945),
+    "hunt": (65521, 5165, 162165),
+    "oncall": (65520, 2875, 43390),
+    "metricalerts": (65527, 395, 263950),
+}
+OTHER_UID = 65532
+
+
+def heartbeat_test_line(name, age):
+    return '      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/%s", "%d"]\n' % (name, age)
+
+
+def heartbeat_tmpfs(uid):
+    return "    tmpfs:\n      - /run/ostyr-heartbeat:uid=%d,gid=%d,mode=0700,size=64k\n" % (uid, uid)
+
+
+def heartbeat_mutants(name, uid, age, start):
+    marker = "\n  %s:\n" % name
+    return {
+        name + "_max_age_too_small": lambda text: replace_in_whole_service(text, marker, heartbeat_test_line(name, age), heartbeat_test_line(name, age - 1)),
+        name + "_max_age_over_ceiling": lambda text: replace_in_whole_service(text, marker, heartbeat_test_line(name, age), heartbeat_test_line(name, 86401)),
+        name + "_start_period_too_small": lambda text: replace_in_whole_service(text, marker, "      start_period: %ds" % start, "      start_period: %ds" % (start - 1)),
+        name + "_heartbeat_tmpfs_dropped": lambda text: replace_in_whole_service(text, marker, heartbeat_tmpfs(uid), ""),
+        name + "_heartbeat_tmpfs_other_uid": lambda text: replace_in_whole_service(text, marker, heartbeat_tmpfs(uid), heartbeat_tmpfs(OTHER_UID)),
+        name
+        + "_depended_on_healthy": lambda text: replace_in_whole_service(
+            text, "\n  detection:\n", "    depends_on:\n", "    depends_on:\n      %s:\n        condition: service_healthy\n" % name
+        ),
+        name
+        + "_depended_on_listed": lambda text: replace_in_whole_service(
+            text, "\n  wafapply:\n", "    depends_on:\n      - waf\n", "    depends_on:\n      - waf\n      - %s\n" % name
+        ),
+    }
+
+
+for heartbeat_name, (heartbeat_uid, heartbeat_age, heartbeat_start) in HEARTBEAT_SERVICES.items():
+    MUTANTS.update(heartbeat_mutants(heartbeat_name, heartbeat_uid, heartbeat_age, heartbeat_start))
+MUTANTS.update(
+    {
+        "healthcheck_shell_form": lambda text: replace_in_whole_service(
+            text,
+            "\n  hunt:\n",
+            heartbeat_test_line("hunt", 5165),
+            '      test: ["CMD-SHELL", "/usr/local/bin/ostyr-healthcheck file-age /run/ostyr-heartbeat/hunt 5165"]\n',
+        ),
+        "certs_secret_under_heartbeat": lambda text: replace_once(text, "        target: /srv/certs/agent_ca.crt\n", "        target: /run/ostyr-heartbeat/agent_ca.crt\n"),
+        "oncall_second_tmpfs_under_heartbeat": lambda text: replace_in_whole_service(
+            text, "\n  oncall:\n", heartbeat_tmpfs(65520), heartbeat_tmpfs(65520) + "      - /run/ostyr-heartbeat/extra:uid=65520,mode=0700\n"
+        ),
+        "grc_volume_under_heartbeat": lambda text: replace_in_whole_service(
+            text, "\n  grc:\n", "      - grcstate:/var/lib/ostyr-grc\n", "      - grcstate:/var/lib/ostyr-grc\n      - grcstate:/run/ostyr-heartbeat/state\n"
+        ),
+        "hunt_bind_under_heartbeat": lambda text: replace_in_whole_service(
+            text, "\n  hunt:\n", "      - huntstate:/var/lib/ostyr-hunt\n", "      - huntstate:/var/lib/ostyr-hunt\n      - ./config:/run/ostyr-heartbeat/config:ro\n"
+        ),
+        "oncall_depended_on_started": lambda text: replace_in_whole_service(
+            text, "\n  siem:\n", "    depends_on:\n", "    depends_on:\n      oncall:\n        condition: service_started\n"
+        ),
+    }
+)
+
+
 def main():
     source, output_dir = sys.argv[1], sys.argv[2]
     prefix = sys.argv[3] if len(sys.argv) > 3 else ""

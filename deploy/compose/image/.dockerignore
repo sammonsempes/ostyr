@@ -27,4 +27,5 @@
 !hunt-state
 !oncall-state
 !ostyr-passkey-enrol
+!ostyr-healthcheck
 !passkey-state
