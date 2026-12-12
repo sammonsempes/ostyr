@@ -270,3 +270,30 @@ Content-Type: application/pdf; name=\"{MARKER}.pdf\"\nContent-Disposition: attac
     assert!(replies.iter().all(|reply| !String::from_utf8_lossy(reply).contains(MARKER)));
     Ok(())
 }
+
+
+#[tokio::test]
+async fn a_sender_core_api_admits_but_the_collectors_omit_is_refused_by_the_module_itself() -> TestResult {
+    LazyLock::force(&ANCHOR);
+    let captured = Capture(Arc::new(Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let writer = captured.clone();
+            move || writer.clone()
+        })
+        .with_max_level(tracing::Level::TRACE)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut wide = options();
+    wide.mail_admitted = &[crate::support::COLLECTOR, crate::support::OTHER_SENDER];
+    let fixture = site(wide)?;
+    let response = send(&fixture.router, post(crate::support::OTHER_TOKEN, b"From: a@b.test\n\nx\n".to_vec())?).await?;
+    let status = response.status().as_u16();
+    let body = to_bytes(response.into_body(), REPLY_LIMIT).await?;
+    let log = String::from_utf8(captured.0.lock().unwrap_or_else(PoisonError::into_inner).clone())?;
+    assert_eq!(status, crate::support::FORBIDDEN);
+    assert!(String::from_utf8_lossy(&body).contains("sender_not_allowed"));
+    assert!(log.contains("phishing report handled") && log.contains("sender_not_allowed"), "{log}");
+    assert!(crate::support::rows_of(&fixture.db).is_empty());
+    Ok(())
+}

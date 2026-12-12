@@ -687,7 +687,7 @@ fn the_admitted_digest_is_the_one_the_token_was_admitted_under() -> TestResult {
     let mut headers = axum::http::HeaderMap::new();
     headers.insert("authorization", format!("Bearer {}", token_beta()).parse()?);
     headers.insert("content-type", PROTOBUF.parse()?);
-    let (_, admitted) = sender_decision(&fx.state, &headers, SENDER_CONTENT_TYPE);
+    let (_, admitted) = sender_decision(&fx.state, &headers, SENDER_CONTENT_TYPE, None);
     let sender = admitted.ok_or("the sender was not admitted")?;
     assert_eq!(admitted_digest(&sender), digest_of(&token_beta()));
     assert_ne!(admitted_digest(&sender), digest_of(&token_alpha()));
