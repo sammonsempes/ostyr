@@ -360,3 +360,7 @@ pub type Fault = &'static str;
 
 #[cfg(target_os = "linux")]
 pub type Resolved = (&'static crate::site_drain::SiteKind, Result<Option<u32>, Fault>);
+
+
+/// Builds the multi-thread runtime of the service for a worker count; production passes the core-config checked build.
+pub type RuntimeFn = fn(usize) -> std::io::Result<tokio::runtime::Runtime>;

@@ -1,7 +1,11 @@
 #[cfg(unix)]
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
-    agent_linux::serve::main_exit(std::env::args().skip(1).collect()).await
+fn main() -> std::process::ExitCode {
+    agent_linux::serve::run_service(
+        std::env::args().skip(1).collect(),
+        core_config::main_helpers::checked_multi_thread_runtime,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
 }
 
 
