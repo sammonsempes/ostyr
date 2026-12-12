@@ -1,4 +1,5 @@
 use crate::types::LineNumber;
+use serde_json::error::Category;
 use std::io;
 use std::num::ParseIntError;
 use std::str::Utf8Error;
@@ -25,9 +26,11 @@ pub enum NormaliseError {
     Sysmon(#[source] SysmonError),
     #[error("invalid Windows Security event: {0}")]
     WinSecurity(#[source] WinSecError),
-    #[error("usage: normalise [--format tetragon|sysmon|suricata|winsec]")]
+    #[error("invalid Caddy line: {0}")]
+    Caddy(#[source] CaddyError),
+    #[error("usage: normalise [--format tetragon|sysmon|suricata|winsec|caddy]")]
     Usage,
-    #[error("unknown format `{0}` (expected tetragon, sysmon, suricata or winsec)")]
+    #[error("unknown format `{0}` (expected tetragon, sysmon, suricata, winsec or caddy)")]
     UnknownFormat(String),
 }
 
@@ -104,4 +107,19 @@ pub enum WinSecError {
     Channel(String),
     #[error("Windows Security event id {0} is not mapped")]
     Unknown(u32),
+}
+
+
+#[derive(Debug, Error)]
+pub enum CaddyError {
+    #[error("the line is not a valid Caddy access record ({category:?}, line {line}, column {column})")]
+    Json { category: Category, line: usize, column: usize },
+    #[error("the line is not a JSON object")]
+    NotObject,
+    #[error("the field `{0}` has the wrong type")]
+    BadField(&'static str),
+    #[error("the line has no `{0}`")]
+    MissingField(&'static str),
+    #[error("the `ts` field is not a time that can be stored")]
+    Time,
 }

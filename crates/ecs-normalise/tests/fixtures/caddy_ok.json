@@ -1,0 +1,1 @@
+{"level":"info","ts":1797046360.8011067,"logger":"http.log.access.ostyr","msg":"handled request","request":{"remote_ip":"192.168.100.240","remote_port":"46520","client_ip":"192.168.100.240","proto":"HTTP/1.1","method":"GET","host":"192.168.100.24","uri":"/health"},"bytes_read":0,"user_id":"","duration":0.003404494,"size":2,"status":200}
