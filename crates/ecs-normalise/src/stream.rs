@@ -1,5 +1,6 @@
 use crate::caddy::parse_caddy;
 use crate::convert::{convert, Outcome};
+use crate::dns::parse_dns;
 use crate::error::{LineError, NormaliseError, WinSecError};
 use crate::journald::parse_journal;
 use crate::suricata::{clean, cut_text, parse_eve};
@@ -44,6 +45,7 @@ pub enum Format {
     WinSecurity,
     Caddy,
     Journald,
+    Dns,
 }
 
 
@@ -58,6 +60,7 @@ impl FromStr for Format {
             "winsec" => Ok(Format::WinSecurity),
             "caddy" => Ok(Format::Caddy),
             "journald" => Ok(Format::Journald),
+            "dns" => Ok(Format::Dns),
             other => Err(NormaliseError::UnknownFormat(other.to_string())),
         }
     }
@@ -158,6 +161,17 @@ pub fn decode_journald(line: LineNumber, raw: RawLine, max_line: u64) -> Result<
         parse_journal(&text).map_err(|error| LineError {
             line,
             error: NormaliseError::Journal(error),
+        })
+    })
+}
+
+
+/// Turns one raw Unbound query or reply log line into an outcome, attaching the line number to every error.
+pub fn decode_dns(line: LineNumber, raw: RawLine, max_line: u64) -> Result<Outcome, LineError> {
+    line_text(line, raw, max_line).and_then(|text| {
+        parse_dns(&text).map_err(|error| LineError {
+            line,
+            error: NormaliseError::Dns(error),
         })
     })
 }
@@ -300,6 +314,7 @@ pub fn normalise_dyn(mut input: &mut dyn BufRead, mut output: &mut dyn Write, ma
                 Format::WinSecurity => tally(counts, line, decode_winsec(line, raw, max_line), &mut output),
                 Format::Caddy => tally(counts, line, decode_caddy(line, raw, max_line), &mut output),
                 Format::Journald => tally(counts, line, decode_journald(line, raw, max_line), &mut output),
+                Format::Dns => tally(counts, line, decode_dns(line, raw, max_line), &mut output),
                 Format::Sysmon => tally_sysmon(counts, line, decode_sysmon(line, raw, max_line, &mut seen), &mut output),
             }
         })
