@@ -2335,10 +2335,8 @@ async fn a_round_of_refused_threads_makes_no_store_call_so_the_postgresql_verdic
     let runs = one_round_recorded_with(&refuse, &site.pg, &site.live, &record).await?;
     assert_eq!(outcomes_of(&runs), vec![("acme", false), ("beta", false)]);
     let finished = *record.lock().map_err(|_poisoned| "poisoned")?;
-    assert_eq!(
-        round_verdict(&finished, Verdict::Reached),
-        round_verdict(&round_start(), Verdict::Reached)
-    );
+    assert_eq!(round_verdict(&finished, unreached_pg().verdict), unreached_pg().verdict);
+    assert_eq!(round_verdict(&finished, Verdict::Reached), Verdict::Reached);
     Ok(())
 }
 
@@ -2346,10 +2344,13 @@ async fn a_round_of_refused_threads_makes_no_store_call_so_the_postgresql_verdic
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_compute_job_is_a_named_failure_and_a_sigterm_after_it_ends_cleanly() -> TestResult {
     let site = site().await?;
-    let runs = one_round_recorded_with(&dropping_spawn, &site.pg, &site.live, &Mutex::new(round_start())).await?;
+    let record = Mutex::new(round_start());
+    let runs = one_round_recorded_with(&dropping_spawn, &site.pg, &site.live, &record).await?;
     assert_eq!(outcomes_of(&runs), vec![("acme", false), ("beta", false)]);
     let lost = runs.first().and_then(|(_, run)| run.as_ref().err()).ok_or("no loss")?;
     assert_eq!(failure_class(lost), CLASS_COMPUTE_LOST);
+    let finished = *record.lock().map_err(|_poisoned| "poisoned")?;
+    assert_eq!(round_verdict(&finished, unreached_pg().verdict), unreached_pg().verdict);
     let dir = tempdir()?;
     let (fake, ca_pem) = fake_with(storing()).await?;
     let (engine, pg) = engine_for(dir.path(), fake.port, &ca_pem).await?;
