@@ -33,6 +33,7 @@ use std::sync::{mpsc, Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::Duration;
 use sys_windows::isolation_types::{IsolationError, IsolationPlan, IsolationStatus, ListedStatus, PortRange, PortRanges, RangeCheck, Verdict};
+use sys_windows::process_judge::NIL_BOOT_ID;
 use sys_windows::types::RangeWorkers;
 use tempfile::tempdir;
 use types::TestResult;
@@ -148,15 +149,15 @@ fn sent(execute: &ExecuteFn<'_>, sequence: u64) -> Result<(), Box<dyn std::error
 fn queue_orders(executors: &Executors<'_>) -> Result<(), Box<dyn std::error::Error>> {
     let others = [
         executors.shell.is_some(),
-        executors.kill.is_some(),
         executors.reboot.is_some(),
         executors.stop.is_some(),
         executors.quarantine.is_some(),
     ];
     if others.iter().any(|present| *present) {
-        Err("an executor other than ping, collect_status, isolate and restart is wired")?;
+        Err("an executor other than ping, collect_status, isolate, kill and restart is wired")?;
     }
     executors.isolate.ok_or("no isolate executor")?;
+    executors.kill.ok_or("no kill executor")?;
     executors.restart.ok_or("no restart notify")?;
     sent(executors.ping.ok_or("no ping executor")?, 1)?;
     sent(executors.collect_status.ok_or("no status executor")?, SECOND_ORDER)?;
@@ -429,6 +430,52 @@ fn isolate_then_wait_for_restart<'a>(
 }
 
 
+const KILL_LINE_POLLS: u32 = 2_000;
+
+
+const KILL_LINE_POLL: Duration = Duration::from_millis(5);
+
+
+const KILL_PROCESS_ID: u32 = 4_242;
+
+
+const KILL_START_MILLIS: u64 = 1_765_000_123_456;
+
+
+fn kill_envelope() -> serde_json::Value {
+    json!({
+        "key_id": "k", "key_class": "sensitive", "agent_id": "pc01", "tenant": "lab",
+        "issued_at": ISSUED_AT, "expires_at": EXPIRES_AT, "sequence": 1, "nonce": vec![ZERO_BYTE; NONCE_BYTES],
+        "action": { "Kill": { "process_id": KILL_PROCESS_ID, "start_ticks": KILL_START_MILLIS, "boot_id": NIL_BOOT_ID } },
+    })
+}
+
+
+fn queue_kill(executors: &Executors<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    let kill = executors.kill.ok_or("no kill executor")?;
+    kill(serde_json::from_value(kill_envelope())?).map_err(|refused: ExecuteRefusal| refused.to_string())?;
+    Ok(())
+}
+
+
+fn kill_line_written(spool: &Path) -> bool {
+    fs::read_to_string(spool).is_ok_and(|text| text.contains("\"kind\":\"kill\""))
+}
+
+
+fn kill_then_wait_for_line<'a>(agent: &'a AgentFile, _dirs: &'a SpoolDirs, executors: &'a Executors<'a>, _config: &'a SessionConfig) -> Boxed<'a> {
+    Box::pin(async move {
+        let queued = queue_kill(executors);
+        let mut polls = 0;
+        while queued.is_ok() && !kill_line_written(&agent.spool_file) && polls < KILL_LINE_POLLS {
+            tokio::time::sleep(KILL_LINE_POLL).await;
+            polls += 1;
+        }
+        SESSION_CYCLES
+    })
+}
+
+
 fn run_isolation(made: &Site, config: SessionConfig, calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn)) -> TestResult {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     fs::write(made.state.join("command.state"), "")?;
@@ -470,6 +517,26 @@ fn start_with_wires_the_given_isolate_calls_and_the_restart_notify_to_the_sessio
     assert_eq!(line.pointer("/agent/command/kind"), Some(&json!("isolate")), "{spooled}");
     assert_eq!(line.pointer("/event/outcome"), Some(&json!("success")), "{spooled}");
     assert_eq!(line.pointer("/agent/command/sequence"), Some(&json!(1)), "{spooled}");
+    Ok(())
+}
+
+
+#[test]
+fn start_with_gives_the_session_a_kill_executor_that_runs_the_production_terminate() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    run_isolation(
+        &made,
+        config_with(kill_then_wait_for_line),
+        (applied_fake, active_fake, range_fake, spawn_named),
+    )?;
+    let spooled = fs::read_to_string(&made.spool)?;
+    let commands: Vec<&str> = spooled.lines().filter(|text| text.contains("ostyr.agent.command")).collect();
+    assert_eq!(commands.len(), 1, "{spooled}");
+    let line: serde_json::Value = serde_json::from_str(commands.first().ok_or("no command line")?)?;
+    assert_eq!(line.pointer("/agent/command/kind"), Some(&json!("kill")), "{spooled}");
+    assert_eq!(line.pointer("/event/outcome"), Some(&json!("failure")), "{spooled}");
+    assert_eq!(line.pointer("/agent/command/reason"), Some(&json!("open_failed")), "{spooled}");
     Ok(())
 }
 
