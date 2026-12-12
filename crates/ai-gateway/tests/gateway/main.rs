@@ -4,6 +4,7 @@ mod budget_pg;
 #[cfg(unix)]
 mod chat_flow;
 mod common;
+mod evidence;
 #[cfg(unix)]
 mod logging;
 mod numbers;
