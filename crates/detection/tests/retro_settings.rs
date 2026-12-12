@@ -81,7 +81,7 @@ fn the_tenants_and_their_presence_are_start_only() -> TestResult {
 
 #[test]
 fn the_retro_reader_and_the_mapping_come_from_the_file_and_a_file_without_them_is_refused() -> TestResult {
-    let config = retro_config_of(file_of(POSTGRES, &retro_text("[t0]"))?, MAPPING)?;
+    let config = retro_config_of(file_of(POSTGRES, &retro_text("[t0]"))?, MAPPING, None)?;
     assert_eq!(config.mapping_file, Path::new("/a/mapping.yaml"));
     let state = retro_state(&config);
     assert_eq!(state.get("max_rows").map(String::as_str), Some("100"));
@@ -89,18 +89,18 @@ fn the_retro_reader_and_the_mapping_come_from_the_file_and_a_file_without_them_i
     assert_eq!(state.get("mapping_file").map(String::as_str), Some("/a/mapping.yaml"));
     let with_ca = retro_text("[t0]").replace("    user: reader", "    user: reader\n    ca_file: /a/ca.pem");
     assert_eq!(
-        retro_state(&retro_config_of(file_of(POSTGRES, &with_ca)?, MAPPING)?)
+        retro_state(&retro_config_of(file_of(POSTGRES, &with_ca)?, MAPPING, None)?)
             .get("ca_file")
             .map(String::as_str),
         Some("/a/ca.pem")
     );
-    assert!(retro_config_of(file_of(POSTGRES, "")?, MAPPING).is_err());
-    let refused = retro_config_of(file_of(POSTGRES, &retro_text("[t0]"))?, "not: [a mapping")
+    assert!(retro_config_of(file_of(POSTGRES, "")?, MAPPING, None).is_err());
+    let refused = retro_config_of(file_of(POSTGRES, &retro_text("[t0]"))?, "not: [a mapping", None)
         .err()
         .ok_or("accepted")?;
     assert!(refused.to_string().contains("mapping file is not usable"));
     let digest = |text: &str| -> Result<String, Box<dyn std::error::Error>> {
-        Ok(retro_config_of(file_of(POSTGRES, &retro_text("[t0]"))?, text)?.mapping_digest)
+        Ok(retro_config_of(file_of(POSTGRES, &retro_text("[t0]"))?, text, None)?.mapping_digest)
     };
     assert_ne!(digest(MAPPING)?, digest(&format!("{MAPPING}\n"))?);
     assert_eq!(state.get("mapping_digest"), Some(&digest(MAPPING)?));

@@ -3,20 +3,26 @@ use crate::model::{AlertRecord, AlertStore, PgStore};
 use crate::retro::{RetroOutcome, RetroQuery, RetroReply, RetroRequest, RetroSettings};
 use crate::retro_cursor::RetroCursors;
 use core_config::heartbeat::HeartbeatState;
+use core_config::types::LoaderFn;
 use siem_ingest::error::InsertClass;
 use sigma_sql::mapping::FieldMapping;
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use stream_correlation::engine::Engine;
+use stream_correlation::ruleset::RuleSet;
 use time::OffsetDateTime;
 
 
 /// Commits the alerts of one batch under the subject tenant and returns how many were new; the store is the commit target's context.
 pub type AlertSinkFn = fn(&AlertStore, &str, &[AlertRecord]) -> Result<usize, SinkError>;
+
+
+/// Builds the loader of a rule pack directory.
+pub type PackLoaderFn = fn(PathBuf) -> Box<LoaderFn<RuleSet>>;
 
 
 pub type AlertWriter = Box<dyn Write + Send>;
