@@ -2,15 +2,14 @@ use crate::error::{HeaderError, KeaError, RowError};
 use crate::header::{parse_header, Columns};
 use crate::row::{convert_row, Converted};
 use crate::types::{FileIdentity, LeaseKey, MalformedCounts, SeenLeases};
-use ecs_normalise::stream::{read_raw_line, RawLine};
+use ecs_normalise::stream::RawLine;
 use std::collections::VecDeque;
 #[cfg(not(unix))]
 use std::fs::symlink_metadata;
 use std::fs::{File, Metadata};
-use std::io::{self, BufReader, Seek, SeekFrom};
-use std::iter::from_fn;
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 
 const COLUMN_COUNT_KIND: &str = "column-count";
@@ -28,6 +27,12 @@ pub const MAX_LINES_PER_POLL: usize = 10_000;
 pub const MAX_OPEN_HANDLES: usize = 8;
 
 
+pub const MAX_BYTES_PER_POLL: u64 = 67_108_864;
+
+
+const LINE_END: u8 = b'\n';
+
+
 const COMPACTED_SUFFIX: &str = ".2";
 
 
@@ -37,6 +42,8 @@ pub struct Limits {
     pub max_line: u64,
     pub max_seen: usize,
     pub max_lines: usize,
+    /// Bytes one poll may read once it is skipping an over-long line, so such a line is skipped over several polls.
+    pub max_bytes: u64,
     /// Unix seconds when the follower started: a lease whose start is at or after it is new, an older one is history.
     pub started: i64,
 }
@@ -48,6 +55,7 @@ impl Default for Limits {
             max_line: MAX_LINE_BYTES,
             max_seen: MAX_SEEN_LEASES,
             max_lines: MAX_LINES_PER_POLL,
+            max_bytes: MAX_BYTES_PER_POLL,
             started: i64::MAX,
         }
     }
@@ -65,6 +73,12 @@ pub struct FollowState {
     pub queued: VecDeque<Queued>,
     pub compacted: Option<Compacted>,
     pub missing_counted: bool,
+    /// The rest of an over-long line is still being skipped from `offset`.
+    pub skipping: bool,
+    /// The last poll of the main file stopped on its byte budget.
+    pub stalled: bool,
+    /// `resume_follow` could not restore the cursor and read the file from its header.
+    pub cursor_reset: bool,
 }
 
 
@@ -77,6 +91,7 @@ pub struct Compacted {
     pub columns: Option<Columns>,
     pub row_failed: bool,
     pub beyond_warned: bool,
+    pub skipping: bool,
     pub done: bool,
 }
 
@@ -163,23 +178,147 @@ fn open_regular(path: &Path) -> Result<Option<(File, FileIdentity, u64)>, KeaErr
 }
 
 
-fn complete(raw: &RawLine, start: u64, end: u64) -> bool {
-    match raw {
-        RawLine::Text(bytes) => end - start > bytes.len() as u64,
-        RawLine::TooLong => true,
+enum Capped {
+    Open,
+    Complete(Vec<u8>),
+    Long(u64),
+}
+
+
+struct Cursor {
+    offset: u64,
+    skipping: bool,
+}
+
+
+struct Progress {
+    lines: usize,
+    stalled: bool,
+    done: bool,
+}
+
+
+fn read_capped<Input: BufRead>(input: &mut Input, max_line: u64) -> io::Result<Capped> {
+    let mut buffer = Vec::new();
+    let mut limited = input.by_ref().take(max_line + 1);
+    let read = limited.read_until(LINE_END, &mut buffer)?;
+    let exhausted = limited.limit() == 0;
+    if read > 0 && buffer.last() == Some(&LINE_END) {
+        buffer.pop();
+        Ok(Capped::Complete(buffer))
+    } else if read > 0 && exhausted {
+        Ok(Capped::Long(read as u64))
+    } else {
+        Ok(Capped::Open)
     }
 }
 
 
-fn next_line(reader: &mut BufReader<&File>, max_line: u64) -> io::Result<Option<(RawLine, u64)>> {
-    let start = reader.stream_position()?;
-    match read_raw_line(reader, max_line)? {
-        None => Ok(None),
-        Some(raw) => {
-            let end = reader.stream_position()?;
-            Ok(complete(&raw, start, end).then_some((raw, end)))
+fn skip_line<Input: BufRead + Seek>(input: &mut Input, budget: u64) -> io::Result<(u64, bool)> {
+    let bytes = input.by_ref().take(budget).skip_until(LINE_END)? as u64;
+    match bytes {
+        0 => Ok((0, false)),
+        _ => {
+            input.seek_relative(-1)?;
+            let mut last = [0u8; 1];
+            input.read_exact(&mut last)?;
+            Ok((bytes, last.first() == Some(&LINE_END)))
         }
     }
+}
+
+
+fn skip_step(reader: &mut BufReader<&File>, cursor: &mut Cursor, budget: u64, progress: Progress) -> io::Result<Progress> {
+    let (bytes, found) = skip_line(reader, budget)?;
+    cursor.offset += bytes;
+    cursor.skipping = !found;
+    Ok(Progress {
+        lines: progress.lines + 1,
+        stalled: !found && bytes >= budget,
+        done: !found,
+    })
+}
+
+
+fn read_step<Handle: FnMut(RawLine) -> Result<(), KeaError>>(
+    reader: &mut BufReader<&File>,
+    cursor: &mut Cursor,
+    limits: &Limits,
+    handle: &mut Handle,
+    progress: Progress,
+) -> Result<Progress, KeaError> {
+    match read_capped(reader, limits.max_line)? {
+        Capped::Open => Ok(Progress { done: true, ..progress }),
+        Capped::Complete(bytes) => {
+            let consumed = bytes.len() as u64 + 1;
+            handle(RawLine::Text(bytes))?;
+            cursor.offset += consumed;
+            Ok(Progress {
+                lines: progress.lines + 1,
+                ..progress
+            })
+        }
+        Capped::Long(consumed) => {
+            handle(RawLine::TooLong)?;
+            cursor.offset += consumed;
+            cursor.skipping = true;
+            Ok(Progress {
+                lines: progress.lines + 1,
+                ..progress
+            })
+        }
+    }
+}
+
+
+fn bounded_step<Handle: FnMut(RawLine) -> Result<(), KeaError>>(
+    reader: &mut BufReader<&File>,
+    cursor: &mut Cursor,
+    start: u64,
+    limits: &Limits,
+    handle: &mut Handle,
+    progress: Progress,
+) -> Result<Progress, KeaError> {
+    let budget = limits.max_bytes.saturating_sub(cursor.offset - start);
+    if progress.done {
+        Ok(progress)
+    } else if cursor.skipping {
+        Ok(skip_step(reader, cursor, budget, progress)?)
+    } else if budget == 0 {
+        Ok(Progress {
+            stalled: true,
+            done: true,
+            ..progress
+        })
+    } else {
+        read_step(reader, cursor, limits, handle, progress)
+    }
+}
+
+
+/// Reads complete lines from the cursor, at most `max_lines` lines and `max_bytes` bytes, and hands each to `handle`.
+fn read_bounded<Handle: FnMut(RawLine) -> Result<(), KeaError>>(
+    file: &File,
+    cursor: &mut Cursor,
+    limits: &Limits,
+    mut handle: Handle,
+) -> Result<Progress, KeaError> {
+    let mut reader = BufReader::new(file);
+    reader.seek(SeekFrom::Start(cursor.offset))?;
+    let start = cursor.offset;
+    (0..limits.max_lines).try_fold(
+        Progress {
+            lines: 0,
+            stalled: false,
+            done: false,
+        },
+        |progress, _| bounded_step(&mut reader, cursor, start, limits, &mut handle, progress),
+    )
+}
+
+
+fn drained(progress: &Progress, limits: &Limits) -> bool {
+    progress.lines < limits.max_lines && !progress.stalled
 }
 
 
@@ -265,17 +404,15 @@ fn handle_line(state: &mut FollowState, limits: &Limits, counts: &mut Counts, ou
 }
 
 
-fn read_lines(file: &File, state: &mut FollowState, limits: &Limits, counts: &mut Counts, out: &mut Vec<Converted>) -> Result<usize, KeaError> {
-    let mut reader = BufReader::new(file);
-    reader.seek(SeekFrom::Start(state.offset))?;
-    from_fn(|| next_line(&mut reader, limits.max_line).transpose())
-        .take(limits.max_lines)
-        .try_fold(0, |lines, item| {
-            let (raw, end) = item?;
-            handle_line(state, limits, counts, out, raw)?;
-            state.offset = end;
-            Ok::<usize, KeaError>(lines + 1)
-        })
+fn read_lines(file: &File, state: &mut FollowState, limits: &Limits, counts: &mut Counts, out: &mut Vec<Converted>) -> Result<Progress, KeaError> {
+    let mut cursor = Cursor {
+        offset: state.offset,
+        skipping: state.skipping,
+    };
+    let result = read_bounded(file, &mut cursor, limits, |raw| handle_line(state, limits, counts, out, raw));
+    state.offset = cursor.offset;
+    state.skipping = cursor.skipping;
+    result
 }
 
 
@@ -303,13 +440,19 @@ fn queue_new(opened: Opened, state: &mut FollowState) {
 }
 
 
+fn restart_at_header(state: &mut FollowState) {
+    state.offset = 0;
+    state.columns = None;
+    state.skipping = false;
+}
+
+
 fn register(opened: Opened, state: &mut FollowState, counts: &mut Counts) -> File {
     match (state.open.take(), newest_identity(state)) {
         (Some(current), Some(newest)) if newest == opened.identity => {
             if state.queued.is_empty() && opened.length < state.offset {
                 counts.restarts += 1;
-                state.offset = 0;
-                state.columns = None;
+                restart_at_header(state);
             }
             current
         }
@@ -319,8 +462,7 @@ fn register(opened: Opened, state: &mut FollowState, counts: &mut Counts) -> Fil
         }
         (_, _) => {
             state.identity = Some(opened.identity);
-            state.offset = 0;
-            state.columns = None;
+            restart_at_header(state);
             opened.file
         }
     }
@@ -336,12 +478,12 @@ fn read_chain_step(
     out: &mut Vec<Converted>,
 ) -> Result<bool, KeaError> {
     if active {
-        let drained = read_lines(current, state, limits, counts, out)? < limits.max_lines;
-        match drained.then(|| state.queued.pop_front()).flatten() {
+        let progress = read_lines(current, state, limits, counts, out)?;
+        state.stalled = progress.stalled;
+        match drained(&progress, limits).then(|| state.queued.pop_front()).flatten() {
             Some(next) => {
                 counts.restarts += 1;
-                state.offset = 0;
-                state.columns = None;
+                restart_at_header(state);
                 state.identity = Some(next.identity);
                 *current = next.file;
                 Ok(true)
@@ -359,6 +501,53 @@ fn read_new(opened: Opened, state: &mut FollowState, limits: &Limits, counts: &m
     let result = (0..=MAX_OPEN_HANDLES).try_fold(true, |active, _| read_chain_step(&mut current, active, state, limits, counts, out));
     state.open = Some(current);
     result.map(|_| ())
+}
+
+
+fn read_header(file: &File) -> Result<Option<(Columns, u64)>, KeaError> {
+    let mut reader = BufReader::new(file);
+    reader.seek(SeekFrom::Start(0))?;
+    match read_capped(&mut reader, MAX_LINE_BYTES)? {
+        Capped::Open => Ok(None),
+        Capped::Complete(bytes) => {
+            let end = bytes.len() as u64 + 1;
+            Ok(Some((header_text(RawLine::Text(bytes))?, end)))
+        }
+        Capped::Long(_) => Err(KeaError::Header(HeaderError::TooLong)),
+    }
+}
+
+
+fn ends_line(file: &File, offset: u64) -> io::Result<bool> {
+    let mut reader = file;
+    reader.seek(SeekFrom::Start(offset.saturating_sub(1)))?;
+    let mut last = [0u8; 1];
+    reader.read_exact(&mut last)?;
+    Ok(last.first() == Some(&LINE_END))
+}
+
+
+/// Restores a follow at a stored cursor through the production open: same file, an offset inside it, past the header and on a line start; else a fresh state from the header with `cursor_reset` set. `None` when the file is absent.
+pub fn resume_follow(path: &Path, identity: FileIdentity, offset: u64) -> Result<Option<FollowState>, KeaError> {
+    match open_regular(path)? {
+        None => Ok(None),
+        Some((file, found, length)) => {
+            let header = read_header(&file)?;
+            let header_end = header.as_ref().map_or(0, |(_, end)| *end);
+            let restorable = header.is_some() && found == identity && offset <= length && offset >= header_end && ends_line(&file, offset)?;
+            if !restorable {
+                info!("lease cursor not restored, the lease file is read from its header");
+            }
+            Ok(Some(FollowState {
+                identity: Some(found),
+                offset: if restorable { offset } else { header_end },
+                columns: header.map(|(columns, _)| columns),
+                open: Some(file),
+                cursor_reset: !restorable,
+                ..FollowState::default()
+            }))
+        }
+    }
 }
 
 
@@ -439,19 +628,25 @@ fn handle_compacted_line(
 }
 
 
-/// Reads up to `max_lines` lines of the held compacted file from its saved offset; returns the lines read.
-fn read_held(held: &mut Compacted, seen: &mut SeenLeases, limits: &Limits, counts: &mut Counts, out: &mut Vec<Converted>) -> Result<usize, KeaError> {
+/// Reads up to `max_lines` lines of the held compacted file from its saved offset.
+fn read_held(
+    held: &mut Compacted,
+    seen: &mut SeenLeases,
+    limits: &Limits,
+    counts: &mut Counts,
+    out: &mut Vec<Converted>,
+) -> Result<Progress, KeaError> {
     let file = held.file.try_clone()?;
-    let mut reader = BufReader::new(&file);
-    reader.seek(SeekFrom::Start(held.offset))?;
-    from_fn(|| next_line(&mut reader, limits.max_line).transpose())
-        .take(limits.max_lines)
-        .try_fold(0, |read, item| {
-            let (raw, end) = item?;
-            handle_compacted_line(held, seen, limits, counts, out, raw)?;
-            held.offset = end;
-            Ok::<usize, KeaError>(read + 1)
-        })
+    let mut cursor = Cursor {
+        offset: held.offset,
+        skipping: held.skipping,
+    };
+    let result = read_bounded(&file, &mut cursor, limits, |raw| {
+        handle_compacted_line(held, seen, limits, counts, out, raw)
+    });
+    held.offset = cursor.offset;
+    held.skipping = cursor.skipping;
+    result
 }
 
 
@@ -459,7 +654,7 @@ fn continue_compacted(state: &mut FollowState, limits: &Limits, counts: &mut Cou
     match state.compacted.take() {
         Some(mut held) if !held.done => {
             match read_held(&mut held, &mut state.seen, limits, counts, out) {
-                Ok(read) => held.done = read < limits.max_lines,
+                Ok(progress) => held.done = drained(&progress, limits),
                 Err(error) => {
                     counts.unrecovered += 1;
                     held.done = true;
@@ -494,6 +689,7 @@ fn replace_compacted(state: &mut FollowState, counts: &mut Counts, file: File, i
         columns: None,
         row_failed: false,
         beyond_warned: false,
+        skipping: false,
         done: false,
     });
 }
