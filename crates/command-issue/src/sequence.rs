@@ -18,11 +18,7 @@ pub const MIGRATIONS: [Migration; 1] = [Migration {
 }];
 
 
-/// Params: `$1` tenant, `$2` agent. The 64-bit key keeps two tenants from sharing a lock.
-pub const LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended('command-issue/' || $1::text || '@' || $2::text, 0::bigint))";
-
-
-/// Params: `$1` tenant, `$2` agent. The session form of `LOCK_SQL` (same 64-bit key), held across the publish by `issue_order`.
+/// Params: `$1` tenant, `$2` agent. The 64-bit key keeps two tenants from sharing a lock; held across the publish by `issue_order`.
 pub const SESSION_LOCK_SQL: &str = "SELECT pg_advisory_lock(hashtextextended('command-issue/' || $1::text || '@' || $2::text, 0::bigint))";
 
 
@@ -30,7 +26,7 @@ pub const SESSION_LOCK_SQL: &str = "SELECT pg_advisory_lock(hashtextextended('co
 pub const SESSION_UNLOCK_SQL: &str = "SELECT pg_advisory_unlock(hashtextextended('command-issue/' || $1::text || '@' || $2::text, 0::bigint))";
 
 
-/// Param: `$1` tenant. Taken after the agent lock, only when the agent has no row.
+/// Param: `$1` tenant. Taken after the session agent lock, only when the agent has no row.
 pub const TENANT_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended('command-issue-tenant/' || $1::text, 0::bigint))";
 
 
@@ -58,11 +54,6 @@ pub struct RowState {
 pub fn column_number(row: &Row, index: usize) -> Result<u64, IssueError> {
     let value = row.try_get::<usize, i64>(index).map_err(reduce)?;
     u64::try_from(value).map_err(|_negative| IssueError::Range)
-}
-
-
-pub async fn lock_agent(client: &Client, scope: &TenantScope, agent: &str, deadline: Duration) -> Result<(), PgError> {
-    scoped_query(client, scope, LOCK_SQL, &[&agent], deadline).await.map(|_rows| ())
 }
 
 

@@ -243,6 +243,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let _commands_live = match (&commands, &commands_files) {
         (Some(runtime), Some(files)) => Some((
             keep_live(&runtime.keys, &files.keys)?,
+            keep_live(&runtime.publisher.settings, &files.nats)?,
             keep_live_all(&runtime.pair, &[PathBuf::from(module_file), files.keys.clone(), files.seed.clone()])?,
         )),
         _ => None,

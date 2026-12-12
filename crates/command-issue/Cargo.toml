@@ -21,13 +21,9 @@ tokio-postgres = "0.7"
 tracing = "0.1"
 zeroize = "1"
 
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["fs"] }
-
 [dev-dependencies]
 pg-fake = { path = "../pg-fake" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
-rustix = { version = "1.1", features = ["fs", "process"] }
 tempfile = "3"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tracing-subscriber = "0.3"

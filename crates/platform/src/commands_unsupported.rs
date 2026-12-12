@@ -16,7 +16,7 @@ use tokio::sync::Semaphore;
 use utoipa::openapi::OpenApi as OpenApiDocument;
 
 
-pub const SETTING_COMMANDS_DIR: &str = "commands.dir";
+pub const SETTING_NATS_FILE: &str = "commands.nats_file";
 
 
 pub const SETTING_KEYS_FILE: &str = "commands.keys_file";
@@ -30,7 +30,7 @@ pub const MIGRATIONS: [Migration; 0] = [];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandsFiles {
-    pub dir: PathBuf,
+    pub nats: PathBuf,
     pub keys: PathBuf,
     pub seed: PathBuf,
 }

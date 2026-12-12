@@ -632,7 +632,7 @@ async fn the_binary_serves_oncall_with_its_silence_files() -> TestResult {
 fn commands_without_its_settings_names_the_key() -> TestResult {
     let dir = tempdir()?;
     let module_file = write_site(dir.path(), CLOSED_PORT, "", "commands", "")?;
-    refused_with(&run_to_end(&[&module_file])?, "commands.dir")
+    refused_with(&run_to_end(&[&module_file])?, "commands.nats_file")
 }
 
 

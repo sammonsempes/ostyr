@@ -2,12 +2,11 @@ use crate::types::Hook;
 use agent_command::model::{KeyClass, TrustedKey, TrustedKeys};
 use agent_command::types::BoxError;
 use arc_swap::ArcSwap;
-use command_issue::issue::{IssueAction, IssueRequest, Issued, Issuer};
+use command_issue::issue::{IssueAction, IssueRequest, Issued};
 use command_issue::key::Pair;
 use command_issue::limits::Limits;
 use command_issue::order::{OrderIssuer, MAX_ORDER_BYTES};
-use command_issue::queue::{open_command_dirs, sync_directory, unlink_name, CommandDirs};
-use command_issue::sequence::{ALLOCATE_SQL, COUNT_SQL, LOCK_SQL, ROW_SQL, SESSION_LOCK_SQL, SESSION_UNLOCK_SQL};
+use command_issue::sequence::{ALLOCATE_SQL, COUNT_SQL, ROW_SQL, SESSION_LOCK_SQL, SESSION_UNLOCK_SQL};
 use command_issue::types::{ClockFn, HookFn, PublishFn};
 use core_pg::connect::connect;
 use core_pg::settings::{parse_settings, PgSettings};
@@ -20,7 +19,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -59,16 +58,10 @@ pub const DRAIN_LIMIT: usize = 1_000;
 pub const SECRET_MODE: u32 = 0o600;
 
 
-pub const PERMISSIONS: u32 = 0o777;
-
-
 pub const SECOND: u64 = 2;
 
 
 pub const THIRD: u64 = 3;
-
-
-pub const FOURTH: u64 = 4;
 
 
 pub const SEED_LENGTH: usize = 32;
@@ -88,8 +81,6 @@ pub struct Script {
     pub failing: Mutex<Vec<(&'static str, &'static str)>>,
     pub silent: Mutex<Vec<&'static str>>,
     pub on_commit: Mutex<Option<Arc<Hook>>>,
-    pub held: Mutex<bool>,
-    pub free: Condvar,
     pub session_held: Mutex<bool>,
     pub session_free: Condvar,
     pub waiting: Notify,
@@ -109,31 +100,10 @@ pub fn new_script() -> Arc<Script> {
         failing: Mutex::new(Vec::new()),
         silent: Mutex::new(Vec::new()),
         on_commit: Mutex::new(None),
-        held: Mutex::new(false),
-        free: Condvar::new(),
         session_held: Mutex::new(false),
         session_free: Condvar::new(),
         waiting: Notify::new(),
     })
-}
-
-
-pub fn release(script: &Script) {
-    *locked(&script.held) = false;
-    script.free.notify_all();
-}
-
-
-pub fn acquire(script: &Script) {
-    let held = locked(&script.held);
-    if *held {
-        script.waiting.notify_one();
-    }
-    let (mut guard, _timeout) = script
-        .free
-        .wait_timeout_while(held, HANG_GUARD, |taken| *taken)
-        .unwrap_or_else(PoisonError::into_inner);
-    *guard = true;
 }
 
 
@@ -178,9 +148,6 @@ pub fn allocate_reply(script: &Script) -> Reply {
 
 
 pub fn answer(script: &Script, sql: &str) -> Reply {
-    if sql == "COMMIT" || sql == "ROLLBACK" {
-        release(script);
-    }
     let on_commit = locked(&script.on_commit).clone();
     if let (true, Some(action)) = (sql == "COMMIT", on_commit) {
         action();
@@ -199,9 +166,6 @@ pub fn answer(script: &Script, sql: &str) -> Reply {
         Reply::Done
     } else if sql.contains(SESSION_UNLOCK_SQL) {
         release_session(script);
-        Reply::Done
-    } else if sql.contains(LOCK_SQL) {
-        acquire(script);
         Reply::Done
     } else if sql.contains(ROW_SQL) {
         let row = *locked(&script.row);
@@ -275,21 +239,13 @@ pub struct Rig {
     pub script: Arc<Script>,
     pub settings: PgSettings,
     pub client: Client,
-    pub dirs: CommandDirs,
     pub keys: TrustedKeys,
     pub pairs: ArcSwap<Pair>,
     pub now: Arc<AtomicU64>,
     pub clock: Box<ClockFn>,
-    pub hook: Box<HookFn>,
     pub refusals: AtomicU64,
     pub limits: Limits,
-    pub root: PathBuf,
     pub _dir: TempDir,
-}
-
-
-pub fn own_uid() -> u32 {
-    rustix::process::geteuid().as_raw()
 }
 
 
@@ -301,9 +257,6 @@ pub async fn rig() -> Result<Rig, Box<dyn Error>> {
     let dir = tempdir()?;
     let settings = settings_for(dir.path(), fake.port, &pki.ca_pem)?;
     let client = connect(&settings).await?;
-    let root = dir.path().join("commands");
-    fs::create_dir(&root)?;
-    let dirs = open_command_dirs(&root, own_uid())?;
     let pair = pair_of(SEED_BYTE, KEY_ID);
     let now = Arc::new(AtomicU64::new(START));
     let clock_source = Arc::clone(&now);
@@ -312,34 +265,14 @@ pub async fn rig() -> Result<Rig, Box<dyn Error>> {
         script,
         settings,
         client,
-        dirs,
         keys: keys_for(&pair),
         pairs: ArcSwap::from_pointee(pair),
         now,
         clock: Box::new(move || clock_source.load(Ordering::SeqCst)),
-        hook: Box::new(|_issued: &Issued| Ok(())),
         refusals: AtomicU64::new(0),
         limits: Limits::default(),
-        root,
         _dir: dir,
     })
-}
-
-
-pub fn issuer_with<'a>(rig: &'a Rig, client: &'a Client, hook: &'a HookFn) -> Issuer<'a> {
-    Issuer {
-        client,
-        dirs: &rig.dirs,
-        keys: &rig.keys,
-        pairs: &rig.pairs,
-        limits: rig.limits,
-        deadline: DEADLINE,
-        clock: rig.clock.as_ref(),
-        before_publish: hook,
-        sync: sync_directory,
-        unlink: unlink_name,
-        agent_limit_refusals: &rig.refusals,
-    }
 }
 
 
@@ -359,11 +292,6 @@ pub fn order_issuer_with<'a>(rig: &'a Rig, client: &'a Client, hook: &'a HookFn,
 }
 
 
-pub fn issuer_of(rig: &Rig) -> Issuer<'_> {
-    issuer_with(rig, &rig.client, rig.hook.as_ref())
-}
-
-
 pub fn request<'a>(agent: &'a str, action: IssueAction) -> IssueRequest<'a> {
     IssueRequest {
         tenant: TENANT,
@@ -380,20 +308,6 @@ pub fn ping(agent: &str) -> IssueRequest<'_> {
 
 pub fn failing_hook(_issued: &Issued) -> Result<(), BoxError> {
     Err("hook refused".into())
-}
-
-
-pub fn names_in(directory: &Path) -> Result<Vec<String>, Box<dyn Error>> {
-    let mut names = fs::read_dir(directory)?
-        .map(|entry| entry.map(|found| found.file_name().to_string_lossy().into_owned()))
-        .collect::<Result<Vec<String>, io::Error>>()?;
-    names.sort();
-    Ok(names)
-}
-
-
-pub fn agent_path(rig: &Rig, agent: &str) -> PathBuf {
-    rig.root.join(format!("{TENANT}@{agent}"))
 }
 
 

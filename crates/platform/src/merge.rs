@@ -3,12 +3,12 @@ use crate::command_outcomes::{command_outcomes_access, command_outcomes_document
 #[cfg(unix)]
 use crate::commands::{
     commands_access, commands_document, commands_mounted, CommandsRuntime, MIGRATIONS as COMMANDS_MIGRATIONS,
-    MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_COMMANDS_DIR, SETTING_KEYS_FILE,
+    MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_KEYS_FILE, SETTING_NATS_FILE,
 };
 #[cfg(windows)]
 use crate::commands_unsupported::{
     command_outcomes_access, command_outcomes_document, command_outcomes_mounted, commands_access, commands_document, commands_mounted,
-    CommandsRuntime, MIGRATIONS as COMMANDS_MIGRATIONS, MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_COMMANDS_DIR, SETTING_KEYS_FILE,
+    CommandsRuntime, MIGRATIONS as COMMANDS_MIGRATIONS, MIGRATION_NAMESPACE as COMMANDS_NAMESPACE, SETTING_KEYS_FILE, SETTING_NATS_FILE,
 };
 use crate::cost::{cost_mounted, CostRuntime, SETTING_COST_LOADER_FILE, SETTING_COST_READER_FILE};
 use crate::error::PlatformError;
@@ -102,7 +102,7 @@ pub const BASE_START_ONLY: [&str; 21] = [
     SETTING_TRACES_SETTINGS,
     SETTING_TRACES_SAMPLING,
     SETTING_SENDERS_FILE,
-    SETTING_COMMANDS_DIR,
+    SETTING_NATS_FILE,
     SETTING_KEYS_FILE,
     SETTING_EVENTS_SETTINGS,
     SETTING_METRICS_OTLP_SETTINGS,
