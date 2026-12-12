@@ -35,3 +35,7 @@ pub type SenderTable = BTreeMap<String, String>;
 
 /// The monotonic clock of the span budget window: the time since a fixed origin, never wall time.
 pub type MonotonicFn<'a> = dyn Fn() -> Duration + 'a;
+
+
+/// The time spent since a read started, injected so a deadline test needs no wall clock.
+pub type ElapsedFn<'a> = dyn Fn() -> Duration + 'a;
