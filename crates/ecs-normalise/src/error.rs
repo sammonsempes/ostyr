@@ -30,9 +30,11 @@ pub enum NormaliseError {
     Caddy(#[source] CaddyError),
     #[error("invalid journald entry: {0}")]
     Journal(#[source] JournalFault),
-    #[error("usage: normalise [--format tetragon|sysmon|suricata|winsec|caddy|journald]")]
+    #[error("invalid Unbound log line: {0}")]
+    Dns(#[source] DnsError),
+    #[error("usage: normalise [--format tetragon|sysmon|suricata|winsec|caddy|journald|dns]")]
     Usage,
-    #[error("unknown format `{0}` (expected tetragon, sysmon, suricata, winsec, caddy or journald)")]
+    #[error("unknown format `{0}` (expected tetragon, sysmon, suricata, winsec, caddy, journald or dns)")]
     UnknownFormat(String),
 }
 
@@ -137,4 +139,15 @@ pub enum JournalFault {
     Duplicate,
     #[error("the entry has no `__REALTIME_TIMESTAMP` that can be stored")]
     Timestamp,
+}
+
+
+#[derive(Debug, Error)]
+pub enum DnsError {
+    #[error("the line does not start with `[epoch] unbound[pid:thread] kind: `")]
+    BadPrefix,
+    #[error("the epoch is not 1 to 12 digits within the supported range")]
+    BadTimestamp,
+    #[error("the line does not hold the exact field count of its kind")]
+    BadFieldCount,
 }
