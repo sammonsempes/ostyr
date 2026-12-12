@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Usage: deploy/compose/tests/conncap-proof.sh <task-id>     (host side; the lab is `LAB_PROFILE=v0-pair lab/up.sh <task-id>` with install.sh already run on `server`)
-# Holds 300 TCP connections from `client` to the WAF port 8443 on `server` and reads back: 256 open and 44 refused, a new request from the same source refused,
+# Holds 300 TCP connections from `client` to the WAF port 8443 on `server` and reads back: 8 open and 292 refused, a new request from the same source refused,
 # a request from a second address of `client` served, the source served again once its connections close, the kernel log at most once a second, one table.
 set -euo pipefail
 
@@ -11,8 +11,8 @@ readonly TESTS_DIR COMPOSE_DIR REPO_DIR
 readonly PORT=8443
 readonly HOLD_COUNT=300
 readonly HOLD_SECONDS=60
-readonly EXPECTED_OPEN=256
-readonly EXPECTED_REFUSED=44
+readonly EXPECTED_OPEN=8
+readonly EXPECTED_REFUSED=292
 readonly SECOND_ADDRESS_SUFFIX=46
 readonly SSH_TIMEOUT=120
 readonly SETTLE_ATTEMPTS=40
