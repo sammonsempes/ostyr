@@ -1180,6 +1180,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cfb-mode"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac64b0984be8510caae81455ea2c8c23e5af6be61c36129df62f3380d5d64e1f"
+dependencies = [
+ "cipher 0.5.2",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4497,22 +4506,31 @@ dependencies = [
 name = "network-devices"
 version = "0.0.0"
 dependencies = [
+ "aes",
  "alerts",
+ "cfb-mode",
  "cmdb",
  "core-api",
  "core-config",
  "core-pg",
+ "hex",
+ "hmac 0.12.1",
  "ipnet",
+ "md-5",
  "rustix 1.1.6",
  "serde",
  "serde-untagged",
  "serde_json",
+ "sha1 0.10.7",
+ "sha2 0.10.9",
  "site-collector",
+ "snmp-parser",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
