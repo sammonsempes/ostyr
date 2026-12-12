@@ -3,7 +3,7 @@
 
 use crate::backend::execute;
 use crate::clock::Reading;
-use crate::error::shown_text;
+use crate::error::{shown_text, RuntimeError};
 use crate::finding_alerts::Publication;
 use crate::heartbeat::{note_clickhouse, note_pg, remove_stale_heartbeat, touch_heartbeat, Heartbeat};
 use crate::model::HuntPack;
@@ -18,7 +18,7 @@ use crate::stat_model::{stat_pack, StatHunt};
 use crate::stat_run::run_stat;
 use crate::store::{Param, MIGRATIONS, MIGRATION_DEADLINE, MIGRATION_NAMESPACE, STATEMENT_DEADLINE};
 use crate::tick::Hooks;
-use crate::types::{EarlyReload, InterruptWait, PublishFuture, ReaderRunFn, ReloadHooks, SleepFuture};
+use crate::types::{EarlyReload, InterruptWait, PublishFuture, ReaderRunFn, ReloadHooks, RuntimeFn, SleepFuture};
 use core_audit::log::{append_declared, open_file_log, AuditLog};
 use core_audit::tenant::AUDIT_TENANT;
 use core_config::heartbeat::{round_start, HeartbeatState, VerdictState};
@@ -39,7 +39,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::Runtime;
 use tokio::sync::watch::{self, Receiver, Sender};
 use tokio::time::Instant as TokioInstant;
 use tokio_postgres::Client;
@@ -55,9 +55,15 @@ const WORKER_THREADS: usize = 2;
 const UNBOUNDED_ROUNDS: u64 = u64::MAX;
 
 
-/// Two workers: the blocking pack run holds one thread while the other still sees the signal.
-pub fn runtime() -> std::io::Result<Runtime> {
-    Builder::new_multi_thread().worker_threads(WORKER_THREADS).enable_all().build()
+/// Two workers: the blocking pack run holds one thread while the other still sees the signal; a refused worker is a named error.
+pub fn runtime_with(build: RuntimeFn) -> Result<Runtime, RuntimeError> {
+    build(WORKER_THREADS).map_err(RuntimeError::Refused)
+}
+
+
+/// The whole service on a runtime built by `build`.
+pub fn run_hunt(arguments: &[String], build: RuntimeFn) -> Result<(), Box<dyn Error>> {
+    runtime_with(build)?.block_on(serve_hunt(arguments))
 }
 
 
