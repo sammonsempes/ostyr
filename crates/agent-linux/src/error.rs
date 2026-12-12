@@ -175,4 +175,6 @@ pub enum ServeError {
     Usage,
     #[error(transparent)]
     Run(#[from] SourceError),
+    #[error("the runtime could not start its workers: {0}")]
+    Runtime(#[source] io::Error),
 }
