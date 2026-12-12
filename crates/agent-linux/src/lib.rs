@@ -30,6 +30,8 @@ pub mod follow;
 pub mod hostmetrics;
 #[cfg(unix)]
 pub mod isolation;
+#[cfg(unix)]
+pub mod journal;
 #[cfg(target_os = "linux")]
 pub mod kill;
 #[cfg(unix)]

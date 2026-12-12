@@ -1,0 +1,1031 @@
+use crate::support::{captured_logs, scoped_logging};
+use crate::types::TestResult;
+use agent_channel::app::{reload_context, shared_log_audit};
+use agent_channel::blocking::spawn_named;
+use agent_channel::types::PauseFuture;
+use agent_linux::cursor::open_state_dir;
+use agent_linux::error::SourceError;
+use agent_linux::journal::{
+    count_end, end_of, exit_code, feed, journal_arguments, journal_round, journal_spec, journal_spool_cap, load_cursor, note_faults, read_all,
+    read_step, round_pause, run_journal, run_journalctl, signal_group, wait_exited, watch_group, Reading, JOURNALCTL_PATH,
+    JOURNAL_DISABLED_RECHECK_SECONDS, JOURNAL_OUTPUT_FIELDS, JOURNAL_SPOOL_DIVISOR, MAX_JOURNAL_CHUNK_BYTES, TRAILER_PREFIX,
+};
+use agent_linux::model::{
+    JournalCounts, JournalEnd, JournalEnv, JournalMemory, JournalRound, JournalSettings, JournalSpec, SourceSettings,
+    DEFAULT_JOURNAL_DEADLINE_SECONDS, DEFAULT_JOURNAL_ENTRIES_PER_ROUND, DEFAULT_JOURNAL_INTERVAL_SECONDS, MAX_JOURNAL_DEADLINE_SECONDS,
+    MAX_JOURNAL_ENTRIES_PER_ROUND, MAX_JOURNAL_INTERVAL_SECONDS, MIN_JOURNAL_INTERVAL_SECONDS,
+};
+use agent_linux::settings::{add_journal_subscriber, invalid_journal_settings, open_settings_engine};
+use agent_linux::types::{JournalSink, SharedJournal, SharedSource};
+use arc_swap::ArcSwap;
+use core_audit::log::open_file_log;
+use core_config::reload::{reload, ReloadOutcome};
+use ecs_normalise::stream::RawLine;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, BufReader, Read};
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::{tempdir, TempDir};
+
+
+const CURSOR_HEAD: &str = "s=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;i=";
+
+
+const CURSOR_TAIL: &str = ";b=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;m=1;t=1;x=1";
+
+
+const LONG_TAIL: &str = ";b=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;m=ffffffffffffffff;t=ffffffffffffffff;x=ffffffffffffffff";
+
+
+const BIG_SPOOL: u64 = 100_000_000;
+
+
+const NOW: u64 = 4_000_000_000;
+
+
+const LINE_LIMIT: usize = 1_000_000;
+
+
+const SMALL_LINE_LIMIT: usize = 100;
+
+
+const TWO: u64 = 2;
+
+
+const LEN_TWO: usize = 2;
+
+
+const THREE: u64 = 3;
+
+
+const INVALID_FIRST: u8 = 0xff;
+
+
+const INVALID_SECOND: u8 = 0xfe;
+
+
+const FOUR: u64 = 4;
+
+
+const SIXTEEN: u64 = 16;
+
+
+const FIVE: u64 = 5;
+
+
+const SEVEN: u64 = 7;
+
+
+const WIDE_MESSAGE: usize = 4_000;
+
+
+const WIDE_ENTRIES: u64 = 1_200;
+
+
+const OLD_CURSOR_LENGTH_FLOOR: usize = 129;
+
+
+const ONE_SECOND: Duration = Duration::from_secs(1);
+
+
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+
+const TWO_MIB: usize = 2_097_152;
+
+
+const SMALL_CAP: u64 = 10;
+
+
+const ROUND_COUNT: u64 = 1;
+
+
+const ELAPSED: u64 = 20;
+
+
+const WRONG_SETTING_COUNT: usize = 3;
+
+
+const FAKE_CURSOR_DIGITS: u64 = 255;
+
+
+struct Rig {
+    dir: TempDir,
+    env: JournalEnv,
+}
+
+
+pub fn scripted(spec: &JournalSpec, sink: &mut JournalSink<'_>) -> Result<JournalEnd, SourceError> {
+    let text = fs::read_to_string(&spec.program)?;
+    let shown: Vec<String> = spec.arguments.iter().map(|argument| argument.to_string_lossy().into_owned()).collect();
+    fs::write(spec.program.with_extension("args"), shown.join("\n"))?;
+    let mut parts = text.lines();
+    let end = match parts.next().unwrap_or("") {
+        "exit0" => JournalEnd::Exited(Some(0)),
+        "exit1" => JournalEnd::Exited(Some(1)),
+        "signal" => JournalEnd::Exited(None),
+        "deadline" => JournalEnd::Deadline,
+        "capped" => JournalEnd::Capped,
+        "spawn" => JournalEnd::SpawnFailed,
+        _ => JournalEnd::ReadFailed,
+    };
+    let go_on = parts.filter(|line| !line.is_empty()).try_fold(true, |go, line| {
+        if !go {
+            Ok(false)
+        } else if line == "toolong" {
+            sink(RawLine::TooLong)
+        } else {
+            sink(RawLine::Text(line.as_bytes().to_vec()))
+        }
+    })?;
+    Ok(if go_on { end } else { JournalEnd::Stopped })
+}
+
+
+fn cursor_of(index: u64) -> String {
+    format!("{CURSOR_HEAD}{index:x}{CURSOR_TAIL}")
+}
+
+
+fn entry_with(index: u64, message: &str) -> String {
+    format!(
+        r#"{{"__CURSOR":"{}","__REALTIME_TIMESTAMP":"1797096084055697","_TRANSPORT":"syslog","MESSAGE":"{message}"}}"#,
+        cursor_of(index)
+    )
+}
+
+
+fn entry(index: u64) -> String {
+    entry_with(index, "hello")
+}
+
+
+fn trailer(index: u64) -> String {
+    format!("{TRAILER_PREFIX}{}", cursor_of(index))
+}
+
+
+fn rig() -> Result<Rig, Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let state = open_state_dir(&dir.path().join("cursor"))?;
+    let env = JournalEnv {
+        program: dir.path().join("script"),
+        spool: dir.path().join("spool"),
+        sending: dir.path().join("spool.sending"),
+        cursor_file: dir.path().join("cursor.journal-cursor"),
+        state: Arc::new(state),
+        lock: Default::default(),
+        line_limit: LINE_LIMIT,
+        run: scripted,
+        spawn: spawn_named,
+    };
+    Ok(Rig { dir, env })
+}
+
+
+fn script(rig: &Rig, end: &str, lines: &[String]) -> io::Result<()> {
+    fs::write(&rig.env.program, format!("{end}\n{}\n", lines.join("\n")))
+}
+
+
+fn enabled() -> JournalSettings {
+    JournalSettings {
+        enabled: true,
+        ..JournalSettings::default()
+    }
+}
+
+
+fn round(rig: &Rig, cap: u64) -> Result<JournalCounts, SourceError> {
+    journal_round(&rig.env, &enabled(), cap, NOW)
+}
+
+
+fn stored(rig: &Rig) -> io::Result<Option<String>> {
+    match fs::read_to_string(&rig.env.cursor_file) {
+        Ok(text) => Ok(Some(text.trim_end().to_owned())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+
+fn spooled(rig: &Rig) -> io::Result<Vec<String>> {
+    match fs::read_to_string(&rig.env.spool) {
+        Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
+}
+
+
+fn arguments_of(rig: &Rig) -> io::Result<Vec<String>> {
+    Ok(fs::read_to_string(rig.env.program.with_extension("args"))?
+        .lines()
+        .map(str::to_owned)
+        .collect())
+}
+
+
+fn plant_cursor(rig: &Rig, text: &str) -> io::Result<()> {
+    fs::write(&rig.env.cursor_file, text)
+}
+
+
+#[test]
+fn a_first_run_without_a_cursor_reads_the_tail_and_stores_the_trailer() -> TestResult {
+    let rig = rig()?;
+    script(&rig, "exit0", &[entry(1), entry(TWO), trailer(TWO)])?;
+    let counts = round(&rig, BIG_SPOOL)?;
+    assert_eq!((counts.spooled, counts.refused, counts.seek_failed), (TWO, 0, 0));
+    let spool = spooled(&rig)?;
+    assert_eq!(spool.len(), LEN_TWO);
+    assert!(spool.iter().all(|line| line.contains("\"dataset\":\"journald.syslog\"")));
+    assert_eq!(stored(&rig)?, Some(cursor_of(TWO)));
+    let arguments = arguments_of(&rig)?;
+    assert!(arguments.iter().all(|argument| !argument.starts_with("--after-cursor")));
+    assert!(arguments.contains(&format!("--lines={DEFAULT_JOURNAL_ENTRIES_PER_ROUND}")));
+    assert!(arguments.contains(&"--show-cursor".to_owned()));
+    assert!(arguments.contains(&JOURNAL_OUTPUT_FIELDS.to_owned()));
+    Ok(())
+}
+
+
+#[test]
+fn a_run_resumes_after_the_stored_cursor() -> TestResult {
+    let rig = rig()?;
+    plant_cursor(&rig, &format!("{}\n", cursor_of(1)))?;
+    script(&rig, "exit0", &[entry(TWO), trailer(TWO)])?;
+    let counts = round(&rig, BIG_SPOOL)?;
+    assert_eq!((counts.spooled, counts.cursor_invalid), (1, 0));
+    assert!(arguments_of(&rig)?.contains(&format!("--after-cursor={}", cursor_of(1))));
+    assert_eq!(stored(&rig)?, Some(cursor_of(TWO)));
+    Ok(())
+}
+
+
+#[test]
+fn a_cursor_of_the_longest_real_length_is_read_back() -> TestResult {
+    let rig = rig()?;
+    let long = format!("{CURSOR_HEAD}ffffffff{LONG_TAIL}");
+    assert!(long.len() >= OLD_CURSOR_LENGTH_FLOOR);
+    plant_cursor(&rig, &format!("{long}\n"))?;
+    assert_eq!(load_cursor(&rig.env, NOW), (Some(long), 0));
+    Ok(())
+}
+
+
+#[test]
+fn a_stored_text_that_is_not_a_cursor_is_set_aside_and_the_run_starts_fresh() -> TestResult {
+    let rig = rig()?;
+    plant_cursor(&rig, "--output=export\n")?;
+    script(&rig, "exit0", &[entry(1), trailer(1)])?;
+    let counts = round(&rig, BIG_SPOOL)?;
+    assert_eq!((counts.cursor_invalid, counts.spooled), (1, 1));
+    assert!(arguments_of(&rig)?.iter().all(|argument| !argument.starts_with("--after-cursor")));
+    assert!(rig.dir.path().join(format!("cursor.journal-cursor.corrupt-{NOW}")).exists());
+    assert_eq!(stored(&rig)?, Some(cursor_of(1)));
+    Ok(())
+}
+
+
+#[test]
+fn an_oversized_cursor_file_a_link_and_a_directory_are_each_set_aside() -> TestResult {
+    let rig = rig()?;
+    plant_cursor(&rig, &"a".repeat(WIDE_MESSAGE))?;
+    assert_eq!(load_cursor(&rig.env, NOW), (None, 1));
+    symlink(rig.dir.path().join("elsewhere"), &rig.env.cursor_file)?;
+    assert_eq!(load_cursor(&rig.env, NOW + 1), (None, 1));
+    fs::create_dir(&rig.env.cursor_file)?;
+    assert_eq!(load_cursor(&rig.env, NOW + TWO), (None, 1));
+    assert_eq!(load_cursor(&rig.env, NOW + THREE), (None, 0));
+    Ok(())
+}
+
+
+#[test]
+fn a_cursor_file_that_cannot_be_set_aside_is_logged_and_the_run_still_starts_fresh() -> TestResult {
+    let rig = rig()?;
+    plant_cursor(&rig, "garbage")?;
+    fs::create_dir(rig.dir.path().join(format!("cursor.journal-cursor.corrupt-{NOW}")))?;
+    fs::write(rig.dir.path().join(format!("cursor.journal-cursor.corrupt-{NOW}")).join("held"), "x")?;
+    let logs = captured_logs(|| {
+        assert_eq!(load_cursor(&rig.env, NOW), (None, 1));
+    })?;
+    assert!(logs.contains("not set aside"));
+    assert!(!logs.contains("garbage"));
+    Ok(())
+}
+
+
+#[test]
+fn a_seek_failure_keeps_the_old_cursor_and_is_counted() -> TestResult {
+    let rig = rig()?;
+    plant_cursor(&rig, &format!("{}\n", cursor_of(1)))?;
+    script(&rig, "exit1", &[])?;
+    let counts = round(&rig, BIG_SPOOL)?;
+    assert_eq!((counts.seek_failed, counts.exit_failed, counts.spooled), (1, 0, 0));
+    assert_eq!(stored(&rig)?, Some(cursor_of(1)));
+    Ok(())
+}
+
+
+#[test]
+fn an_exit_zero_with_no_output_is_no_news_never_a_seek_failure() -> TestResult {
+    let rig = rig()?;
+    plant_cursor(&rig, &format!("{}\n", cursor_of(1)))?;
+    script(&rig, "exit0", &[])?;
+    let counts = round(&rig, BIG_SPOOL)?;
+    assert_eq!(counts, JournalCounts::default());
+    assert_eq!(stored(&rig)?, Some(cursor_of(1)));
+    Ok(())
+}
+
+
+#[test]
+fn a_failed_exit_after_lines_is_not_a_seek_failure_and_keeps_what_was_appended() -> TestResult {
+    let rig = rig()?;
+    script(&rig, "exit1", &[entry(1), trailer(1)])?;
+    let counts = round(&rig, BIG_SPOOL)?;
+    assert_eq!((counts.exit_failed, counts.seek_failed, counts.spooled), (1, 0, 1));
+    assert_eq!(stored(&rig)?, Some(cursor_of(1)));
+    Ok(())
+}
+
+
+#[test]
+fn a_full_spool_keeps_the_cursor_and_writes_nothing() -> TestResult {
+    let rig = rig()?;
+    plant_cursor(&rig, &format!("{}\n", cursor_of(1)))?;
+    script(&rig, "exit0", &[entry(TWO), entry(THREE), trailer(THREE)])?;
+    let counts = round(&rig, SMALL_CAP)?;
+    assert_eq!((counts.spool_full, counts.spooled), (1, 0));
+    assert!(spooled(&rig)?.is_empty());
+    assert_eq!(stored(&rig)?, Some(cursor_of(1)));
+    Ok(())
+}
+
+
+#[test]
+fn a_spool_that_cannot_be_written_ends_the_round_with_an_error_and_keeps_the_cursor() -> TestResult {
+    let rig = rig()?;
+    plant_cursor(&rig, &format!("{}\n", cursor_of(1)))?;
+    fs::create_dir(&rig.env.spool)?;
+    script(&rig, "exit0", &[entry(TWO), trailer(TWO)])?;
+    assert!(round(&rig, BIG_SPOOL).is_err());
+    assert_eq!(stored(&rig)?, Some(cursor_of(1)));
+    Ok(())
+}
+
+
+#[test]
+fn a_cursor_that_cannot_be_written_ends_the_round_with_an_error() -> TestResult {
+    let rig = rig()?;
+    fs::create_dir(rig.dir.path().join("cursor.journal-cursor.tmp"))?;
+    script(&rig, "exit0", &[entry(1), trailer(1)])?;
+    assert!(round(&rig, BIG_SPOOL).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn the_cursor_moves_after_each_appended_chunk_and_stays_at_the_last_one_when_the_spool_fills() -> TestResult {
+    let rig = rig()?;
+    let message = "m".repeat(WIDE_MESSAGE);
+    let lines: Vec<String> = (1..=WIDE_ENTRIES)
+        .map(|index| entry_with(index, &message))
+        .chain([trailer(WIDE_ENTRIES)])
+        .collect();
+    script(&rig, "exit0", &lines)?;
+    let cap = MAX_JOURNAL_CHUNK_BYTES as u64 + MAX_JOURNAL_CHUNK_BYTES as u64 / SIXTEEN;
+    let counts = round(&rig, cap)?;
+    let kept = spooled(&rig)?.len() as u64;
+    assert!(kept > 0 && kept < WIDE_ENTRIES);
+    assert_eq!((counts.spooled, counts.spool_full), (kept, 1));
+    assert_eq!(stored(&rig)?, Some(cursor_of(kept)));
+    Ok(())
+}
+
+
+#[test]
+fn a_big_round_is_appended_in_chunks_and_every_entry_once() -> TestResult {
+    let rig = rig()?;
+    let message = "m".repeat(WIDE_MESSAGE);
+    let lines: Vec<String> = (1..=WIDE_ENTRIES)
+        .map(|index| entry_with(index, &message))
+        .chain([trailer(WIDE_ENTRIES)])
+        .collect();
+    script(&rig, "exit0", &lines)?;
+    let counts = round(&rig, BIG_SPOOL)?;
+    assert_eq!((counts.spooled, counts.spool_full), (WIDE_ENTRIES, 0));
+    assert_eq!(spooled(&rig)?.len() as u64, WIDE_ENTRIES);
+    assert_eq!(stored(&rig)?, Some(cursor_of(WIDE_ENTRIES)));
+    Ok(())
+}
+
+
+#[test]
+fn an_entry_the_mapper_refuses_is_skipped_counted_and_the_cursor_passes_it() -> TestResult {
+    let rig = rig()?;
+    let bad = format!(r#"{{"__CURSOR":"{}","__REALTIME_TIMESTAMP":"nope","MESSAGE":"x"}}"#, cursor_of(TWO));
+    script(&rig, "exit0", &[entry(1), bad, entry(THREE), trailer(THREE)])?;
+    let counts = round(&rig, BIG_SPOOL)?;
+    assert_eq!((counts.spooled, counts.refused), (TWO, 1));
+    assert_eq!(stored(&rig)?, Some(cursor_of(THREE)));
+    Ok(())
+}
+
+
+#[test]
+fn a_run_ending_on_a_refused_entry_still_moves_the_cursor_past_it() -> TestResult {
+    let rig = rig()?;
+    let bad = format!(r#"{{"__CURSOR":"{}","__REALTIME_TIMESTAMP":"nope"}}"#, cursor_of(1));
+    script(&rig, "deadline", &[bad])?;
+    let counts = round(&rig, BIG_SPOOL)?;
+    assert_eq!((counts.refused, counts.deadline, counts.spooled), (1, 1, 0));
+    assert_eq!(stored(&rig)?, Some(cursor_of(1)));
+    Ok(())
+}
+
+
+#[test]
+fn a_line_over_the_cap_and_a_line_with_no_cursor_are_skipped_each_alone() -> TestResult {
+    let rig = rig()?;
+    let no_cursor = r#"{"__REALTIME_TIMESTAMP":"1797096084055697","MESSAGE":"x"}"#.to_owned();
+    script(
+        &rig,
+        "exit0",
+        &[
+            "toolong".to_owned(),
+            entry(1),
+            no_cursor,
+            "not json at all".to_owned(),
+            entry(TWO),
+            trailer(TWO),
+        ],
+    )?;
+    let counts = round(&rig, BIG_SPOOL)?;
+    assert_eq!((counts.spooled, counts.oversized, counts.no_cursor, counts.refused), (TWO, 1, TWO, 0));
+    assert_eq!(stored(&rig)?, Some(cursor_of(TWO)));
+    Ok(())
+}
+
+
+#[test]
+fn an_unreadable_line_never_blinds_the_source_the_trailer_passes_it() -> TestResult {
+    let rig = rig()?;
+    script(&rig, "exit0", &["toolong".to_owned(), trailer(FIVE)])?;
+    let counts = round(&rig, BIG_SPOOL)?;
+    assert_eq!((counts.oversized, counts.spooled), (1, 0));
+    assert_eq!(stored(&rig)?, Some(cursor_of(FIVE)));
+    Ok(())
+}
+
+
+#[test]
+fn a_line_that_is_not_utf8_is_refused_alone() -> TestResult {
+    let mut round_state = JournalRound::default();
+    let rig = rig()?;
+    assert!(feed(
+        &mut round_state,
+        &rig.env,
+        BIG_SPOOL,
+        RawLine::Text(vec![INVALID_FIRST, INVALID_SECOND])
+    )?);
+    assert_eq!(round_state.counts.refused, 1);
+    Ok(())
+}
+
+
+#[test]
+fn an_event_over_the_batch_limit_is_counted_oversized_and_skipped() -> TestResult {
+    let mut rig = rig()?;
+    rig.env.line_limit = SMALL_LINE_LIMIT;
+    script(&rig, "exit0", &[entry(1), trailer(1)])?;
+    let counts = round(&rig, BIG_SPOOL)?;
+    assert_eq!((counts.oversized, counts.spooled), (1, 0));
+    assert_eq!(stored(&rig)?, Some(cursor_of(1)));
+    Ok(())
+}
+
+
+#[test]
+fn a_trailer_forged_inside_a_message_is_a_json_line_and_never_the_trailer() -> TestResult {
+    let rig = rig()?;
+    let forged = entry_with(1, &format!("{TRAILER_PREFIX}{}", cursor_of(FAKE_CURSOR_DIGITS)));
+    script(&rig, "exit0", &[forged])?;
+    let counts = round(&rig, BIG_SPOOL)?;
+    assert_eq!(counts.spooled, 1);
+    assert_eq!(stored(&rig)?, Some(cursor_of(1)));
+    Ok(())
+}
+
+
+#[test]
+fn a_trailer_is_accepted_only_as_the_last_line_of_a_clean_exit_and_only_when_it_is_a_cursor() -> TestResult {
+    let rig = rig()?;
+    script(&rig, "exit0", &[entry(1), trailer(FIVE), entry(TWO)])?;
+    round(&rig, BIG_SPOOL)?;
+    assert_eq!(stored(&rig)?, Some(cursor_of(TWO)));
+    script(&rig, "exit1", &[entry(THREE), trailer(SEVEN)])?;
+    round(&rig, BIG_SPOOL)?;
+    assert_eq!(stored(&rig)?, Some(cursor_of(THREE)));
+    script(&rig, "deadline", &[entry(FOUR), trailer(SEVEN)])?;
+    round(&rig, BIG_SPOOL)?;
+    assert_eq!(stored(&rig)?, Some(cursor_of(FOUR)));
+    script(&rig, "exit0", &[entry(FIVE), format!("{TRAILER_PREFIX}--output=export")])?;
+    round(&rig, BIG_SPOOL)?;
+    assert_eq!(stored(&rig)?, Some(cursor_of(FIVE)));
+    Ok(())
+}
+
+
+#[test]
+fn a_run_past_its_deadline_is_counted_and_keeps_the_cursor_of_what_was_appended() -> TestResult {
+    let rig = rig()?;
+    script(&rig, "deadline", &[entry(1), entry(TWO)])?;
+    let counts = round(&rig, BIG_SPOOL)?;
+    assert_eq!((counts.deadline, counts.spooled), (1, TWO));
+    assert_eq!(stored(&rig)?, Some(cursor_of(TWO)));
+    Ok(())
+}
+
+
+#[test]
+fn an_overrun_a_spawn_failure_and_a_read_failure_are_each_counted() -> TestResult {
+    let rig = rig()?;
+    script(&rig, "capped", &[entry(1)])?;
+    assert_eq!(round(&rig, BIG_SPOOL)?.overrun, 1);
+    script(&rig, "spawn", &[])?;
+    assert_eq!(round(&rig, BIG_SPOOL)?.spawn_failed, 1);
+    script(&rig, "read", &[])?;
+    assert_eq!(round(&rig, BIG_SPOOL)?.read_failed, 1);
+    script(&rig, "signal", &[])?;
+    assert_eq!(round(&rig, BIG_SPOOL)?.seek_failed, 1);
+    Ok(())
+}
+
+
+#[test]
+fn count_end_names_every_end() -> TestResult {
+    let none = JournalCounts::default();
+    assert_eq!(count_end(none, JournalEnd::Stopped, 0), none);
+    assert_eq!(count_end(none, JournalEnd::Exited(Some(0)), 1), none);
+    assert_eq!(count_end(none, JournalEnd::Exited(Some(1)), 0).seek_failed, 1);
+    assert_eq!(count_end(none, JournalEnd::Exited(None), 1).exit_failed, 1);
+    Ok(())
+}
+
+
+#[test]
+fn a_faulty_state_is_logged_on_entry_and_exit_only_with_fixed_text() -> TestResult {
+    let failing = JournalCounts {
+        seek_failed: 1,
+        spawn_failed: 1,
+        ..JournalCounts::default()
+    };
+    let logs = captured_logs(|| {
+        let first = note_faults(JournalMemory::default(), &failing);
+        let second = note_faults(first, &failing);
+        let third = note_faults(second, &JournalCounts::default());
+        assert_eq!(third, JournalMemory::default());
+    })?;
+    assert_eq!(logs.matches("journal seek failed").count(), 1);
+    assert_eq!(logs.matches("journalctl could not start").count(), 1);
+    assert_eq!(logs.matches("journal seek works again").count(), 1);
+    assert_eq!(logs.matches("journalctl starts again").count(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn the_arguments_are_fixed_words_and_a_cursor_that_is_not_one_is_never_passed() -> TestResult {
+    let words = |arguments: Vec<OsString>| -> Vec<String> { arguments.iter().map(|argument| argument.to_string_lossy().into_owned()).collect() };
+    let fresh = words(journal_arguments(FIVE, None));
+    assert_eq!(
+        fresh,
+        vec![
+            "--no-pager",
+            "--quiet",
+            "--output=json",
+            JOURNAL_OUTPUT_FIELDS,
+            "--show-cursor",
+            "--lines=5"
+        ]
+    );
+    let resumed = words(journal_arguments(FIVE, Some(&cursor_of(1))));
+    assert_eq!(resumed.len(), fresh.len() + 1);
+    assert!(resumed.contains(&format!("--after-cursor={}", cursor_of(1))));
+    let refused = words(journal_arguments(FIVE, Some("--file=/etc/shadow")));
+    assert_eq!(refused, fresh);
+    for forbidden in [
+        "--all",
+        "--merge",
+        "--directory",
+        "--file",
+        "--user",
+        "--machine",
+        "--root",
+        "--namespace",
+        "-x",
+        "--cursor-file",
+    ] {
+        assert!(resumed.iter().all(|argument| !argument.starts_with(forbidden)));
+    }
+    Ok(())
+}
+
+
+#[test]
+fn the_spec_reads_one_line_past_the_entries_for_the_trailer_and_names_the_constant_program() -> TestResult {
+    let settings = JournalSettings {
+        max_entries_per_round: FIVE,
+        deadline_seconds: THREE,
+        ..enabled()
+    };
+    let spec = journal_spec(Path::new(JOURNALCTL_PATH), &settings, None);
+    assert_eq!(
+        (spec.max_lines, spec.deadline, spec.program),
+        (FIVE as usize + 1, Duration::from_secs(THREE), PathBuf::from(JOURNALCTL_PATH))
+    );
+    assert_eq!(JOURNALCTL_PATH, "/usr/bin/journalctl");
+    Ok(())
+}
+
+
+#[test]
+fn the_settings_default_to_off_and_every_bound_is_named() -> TestResult {
+    let defaults = JournalSettings::default();
+    assert!(!defaults.enabled);
+    assert_eq!(
+        (defaults.interval_seconds, defaults.deadline_seconds, defaults.max_entries_per_round),
+        (
+            DEFAULT_JOURNAL_INTERVAL_SECONDS,
+            DEFAULT_JOURNAL_DEADLINE_SECONDS,
+            DEFAULT_JOURNAL_ENTRIES_PER_ROUND
+        )
+    );
+    assert!(invalid_journal_settings(&defaults).is_empty());
+    let low = JournalSettings {
+        enabled: true,
+        interval_seconds: MIN_JOURNAL_INTERVAL_SECONDS - 1,
+        deadline_seconds: 0,
+        max_entries_per_round: 0,
+    };
+    assert_eq!(invalid_journal_settings(&low).len(), WRONG_SETTING_COUNT);
+    let high = JournalSettings {
+        enabled: true,
+        interval_seconds: MAX_JOURNAL_INTERVAL_SECONDS + 1,
+        deadline_seconds: MAX_JOURNAL_DEADLINE_SECONDS + 1,
+        max_entries_per_round: MAX_JOURNAL_ENTRIES_PER_ROUND + 1,
+    };
+    assert_eq!(invalid_journal_settings(&high).len(), WRONG_SETTING_COUNT);
+    let ceilings = JournalSettings {
+        enabled: true,
+        interval_seconds: MAX_JOURNAL_INTERVAL_SECONDS,
+        deadline_seconds: MAX_JOURNAL_DEADLINE_SECONDS,
+        max_entries_per_round: MAX_JOURNAL_ENTRIES_PER_ROUND,
+    };
+    assert!(invalid_journal_settings(&ceilings).is_empty());
+    assert!(serde_json::from_str::<JournalSettings>(r#"{"program":"/bin/sh"}"#).is_err());
+    Ok(())
+}
+
+
+#[test]
+fn the_pause_and_the_spool_share_follow_the_settings() -> TestResult {
+    assert_eq!(round_pause(&enabled(), ELAPSED), DEFAULT_JOURNAL_INTERVAL_SECONDS - ELAPSED);
+    assert_eq!(round_pause(&enabled(), DEFAULT_JOURNAL_INTERVAL_SECONDS + 1), 0);
+    assert_eq!(round_pause(&JournalSettings::default(), 0), JOURNAL_DISABLED_RECHECK_SECONDS);
+    let source = SourceSettings::default();
+    assert_eq!(journal_spool_cap(&source), source.max_spool_bytes / JOURNAL_SPOOL_DIVISOR);
+    Ok(())
+}
+
+
+fn immediate(_delay: Duration) -> PauseFuture {
+    Box::pin(async {})
+}
+
+
+fn clock_zero() -> u64 {
+    0
+}
+
+
+fn clock_now() -> u64 {
+    NOW
+}
+
+
+fn shared(settings: JournalSettings) -> (SharedJournal, SharedSource) {
+    (
+        Arc::new(ArcSwap::from_pointee(settings)),
+        Arc::new(ArcSwap::from_pointee(SourceSettings::default())),
+    )
+}
+
+
+#[tokio::test]
+async fn a_disabled_source_reads_nothing_and_an_enabled_one_spools_each_round() -> TestResult {
+    let _log = scoped_logging();
+    let rig = rig()?;
+    script(&rig, "exit0", &[entry(1), trailer(1)])?;
+    let (journal, source) = shared(JournalSettings::default());
+    let spooled_count = run_journal(
+        &journal,
+        &source,
+        &rig.env,
+        ROUND_COUNT,
+        &|_| immediate(ONE_SECOND),
+        &clock_zero,
+        &clock_now,
+    )
+    .await?;
+    assert_eq!(spooled_count, 0);
+    assert!(!rig.env.program.with_extension("args").exists());
+    journal.store(Arc::new(enabled()));
+    let spooled_enabled = run_journal(
+        &journal,
+        &source,
+        &rig.env,
+        ROUND_COUNT,
+        &|_| immediate(ONE_SECOND),
+        &clock_zero,
+        &clock_now,
+    )
+    .await?;
+    assert_eq!(spooled_enabled, 1);
+    Ok(())
+}
+
+
+fn refuse_thread(_name: &'static str, _job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<()> {
+    Err(io::Error::other("no threads"))
+}
+
+
+#[tokio::test]
+async fn a_round_whose_thread_cannot_start_is_logged_and_the_next_round_runs() -> TestResult {
+    let _log = scoped_logging();
+    let mut rig = rig()?;
+    rig.env.spawn = refuse_thread;
+    script(&rig, "exit0", &[entry(1), trailer(1)])?;
+    let (journal, source) = shared(enabled());
+    let spooled_count = run_journal(&journal, &source, &rig.env, FOUR, &|_| immediate(ONE_SECOND), &clock_zero, &clock_now).await?;
+    assert_eq!(spooled_count, 0);
+    assert!(spooled(&rig)?.is_empty());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_failing_spool_write_ends_the_loop_with_the_error() -> TestResult {
+    let _log = scoped_logging();
+    let rig = rig()?;
+    fs::create_dir(&rig.env.spool)?;
+    script(&rig, "exit0", &[entry(1), trailer(1)])?;
+    let (journal, source) = shared(enabled());
+    let ended = run_journal(&journal, &source, &rig.env, FOUR, &|_| immediate(ONE_SECOND), &clock_zero, &clock_now).await;
+    assert!(ended.is_err());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_lossy_round_is_logged_with_numbers_only() -> TestResult {
+    let logs = captured_logs(|| {
+        agent_linux::journal::log_counts(&JournalCounts {
+            oversized: 1,
+            ..JournalCounts::default()
+        });
+        agent_linux::journal::log_counts(&JournalCounts::default());
+    })?;
+    assert_eq!(logs.matches("journal round lost entries").count(), 1);
+    assert!(!logs.contains("secret-marker"));
+    Ok(())
+}
+
+
+fn spec_for(program: &str, arguments: &[&str], max_lines: usize) -> JournalSpec {
+    JournalSpec {
+        program: PathBuf::from(program),
+        arguments: arguments.iter().map(OsString::from).collect(),
+        deadline: Duration::from_secs(HANG_GUARD.as_secs()),
+        max_lines,
+        max_line_bytes: ecs_normalise::stream::MAX_LINE_BYTES,
+    }
+}
+
+
+fn collect(spec: &JournalSpec) -> Result<(JournalEnd, Vec<String>), SourceError> {
+    let mut seen = Vec::new();
+    let ended = run_journalctl(spec, &mut |raw| {
+        seen.push(match raw {
+            RawLine::Text(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            RawLine::TooLong => "<too long>".to_owned(),
+        });
+        Ok(true)
+    })?;
+    Ok((ended, seen))
+}
+
+
+#[test]
+fn the_production_runner_delivers_lines_and_the_exit_code() -> TestResult {
+    let (ended, seen) = collect(&spec_for("/usr/bin/printf", &["a\\nb\\n"], FIVE as usize))?;
+    assert_eq!((ended, seen), (JournalEnd::Exited(Some(0)), vec!["a".to_owned(), "b".to_owned()]));
+    let (failed, none) = collect(&spec_for("/usr/bin/false", &[], FIVE as usize))?;
+    assert_eq!((failed, none.len()), (JournalEnd::Exited(Some(1)), 0));
+    let (missing, _) = collect(&spec_for("/usr/bin/absent-journalctl-program", &[], FIVE as usize))?;
+    assert_eq!(missing, JournalEnd::SpawnFailed);
+    Ok(())
+}
+
+
+#[test]
+fn a_child_that_never_ends_is_killed_at_its_deadline() -> TestResult {
+    let mut spec = spec_for("/usr/bin/sleep", &["600"], FIVE as usize);
+    spec.deadline = ONE_SECOND;
+    let (ended, seen) = collect(&spec)?;
+    assert_eq!((ended, seen.len()), (JournalEnd::Deadline, 0));
+    Ok(())
+}
+
+
+#[test]
+fn a_child_that_prints_forever_is_cut_after_the_cap_and_killed() -> TestResult {
+    let (ended, seen) = collect(&spec_for("/usr/bin/yes", &[], THREE as usize))?;
+    assert_eq!((ended, seen.len()), (JournalEnd::Capped, THREE as usize));
+    Ok(())
+}
+
+
+#[test]
+fn a_sink_that_stops_the_run_kills_the_child() -> TestResult {
+    let ended = run_journalctl(&spec_for("/usr/bin/yes", &[], FIVE as usize), &mut |_raw| Ok(false))?;
+    assert_eq!(ended, JournalEnd::Stopped);
+    Ok(())
+}
+
+
+#[test]
+fn a_sink_error_ends_the_run_and_is_returned() -> TestResult {
+    let ended = run_journalctl(&spec_for("/usr/bin/yes", &[], FIVE as usize), &mut |_raw| {
+        Err(SourceError::Settings("sink".to_owned()))
+    });
+    assert!(matches!(ended, Err(SourceError::Settings(_))));
+    Ok(())
+}
+
+
+#[test]
+fn a_two_mebibyte_line_is_one_oversized_line_and_the_next_line_is_read() -> TestResult {
+    let program = tempdir()?;
+    let big = program.path().join("big");
+    fs::write(&big, format!("{}\nnext\n", "x".repeat(TWO_MIB)))?;
+    let (ended, seen) = collect(&spec_for(
+        "/usr/bin/cat",
+        &[big.to_str().ok_or("temporary path is not UTF-8")?],
+        FIVE as usize,
+    ))?;
+    assert_eq!(
+        (ended, seen),
+        (JournalEnd::Exited(Some(0)), vec!["<too long>".to_owned(), "next".to_owned()])
+    );
+    Ok(())
+}
+
+
+#[test]
+fn the_child_environment_is_exactly_the_cleared_one_and_its_directory_is_the_root() -> TestResult {
+    let (_, environment) = collect(&spec_for("/usr/bin/env", &[], FIVE as usize))?;
+    let mut sorted = environment;
+    sorted.sort();
+    assert_eq!(sorted, vec!["LC_ALL=C".to_owned(), "PATH=/usr/sbin:/usr/bin:/sbin:/bin".to_owned()]);
+    let (_, directory) = collect(&spec_for("/usr/bin/pwd", &[], FIVE as usize))?;
+    assert_eq!(directory, vec!["/".to_owned()]);
+    Ok(())
+}
+
+
+#[test]
+fn the_error_output_of_the_child_is_discarded_and_never_logged() -> TestResult {
+    let marker = format!("stderr-marker-{}", std::process::id());
+    let missing = format!("/nonexistent/{marker}");
+    let logs = captured_logs(|| {
+        let ended = collect(&spec_for("/usr/bin/ls", &[&missing], FIVE as usize));
+        assert!(matches!(ended, Ok((JournalEnd::Exited(Some(code)), _)) if code != 0));
+    })?;
+    assert!(!logs.contains(&marker));
+    Ok(())
+}
+
+
+struct Failing;
+
+
+impl Read for Failing {
+    fn read(&mut self, _buffer: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("read failed"))
+    }
+}
+
+
+#[test]
+fn a_read_error_ends_the_run_as_a_read_failure() -> TestResult {
+    let spec = spec_for("/unused", &[], FIVE as usize);
+    let mut reader = BufReader::new(Failing);
+    let mut sink = |_raw: RawLine| Ok(true);
+    assert_eq!(read_step(&mut reader, &spec, &mut sink, 0).ok(), Some(Reading::Failed));
+    assert_eq!(read_all(&mut reader, &spec, &mut sink).ok(), Some(Reading::Failed));
+    Ok(())
+}
+
+
+#[test]
+fn a_reload_swaps_the_shared_journal_settings_and_an_invalid_one_keeps_the_old() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("agent-linux.yaml");
+    let base = "agent_file: /a\nexport_path: /e\ncursor_file: /c\naudit_file: /l\n";
+    fs::write(&path, base)?;
+    let log = Arc::new(open_file_log(&dir.path().join("audit.log"))?);
+    let context = reload_context(&path, "agent_linux", "tenant", "reload");
+    let (mut engine, _shared, _sensor, _updates, _osquery, _metrics, _exec, _packages) =
+        open_settings_engine(path.clone(), shared_log_audit(&log), context)?;
+    let journal = add_journal_subscriber(&mut engine);
+    assert!(!journal.load().enabled);
+    fs::write(&path, format!("{base}journal:\n  enabled: true\n  max_entries_per_round: 7\n"))?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    assert_eq!((journal.load().enabled, journal.load().max_entries_per_round), (true, SEVEN));
+    fs::write(&path, format!("{base}journal:\n  enabled: true\n  max_entries_per_round: 0\n"))?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Refused { reason } if reason.contains("journal.max_entries_per_round")));
+    assert_eq!(journal.load().max_entries_per_round, SEVEN);
+    fs::write(&path, format!("{base}journal:\n  enabled: true\n  program: /bin/sh\n"))?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }));
+    Ok(())
+}
+
+
+#[test]
+fn a_spool_too_small_for_one_chunk_stops_inside_the_run_and_the_settle_writes_nothing_more() -> TestResult {
+    let rig = rig()?;
+    let message = "m".repeat(WIDE_MESSAGE);
+    let lines: Vec<String> = (1..=WIDE_ENTRIES)
+        .map(|index| entry_with(index, &message))
+        .chain([trailer(WIDE_ENTRIES)])
+        .collect();
+    script(&rig, "exit0", &lines)?;
+    let counts = round(&rig, MAX_JOURNAL_CHUNK_BYTES as u64 / SIXTEEN)?;
+    assert_eq!((counts.spooled, counts.spool_full), (0, 1));
+    assert!(spooled(&rig)?.is_empty());
+    assert_eq!(stored(&rig)?, None);
+    Ok(())
+}
+
+
+#[test]
+fn every_end_of_a_run_has_its_word() -> TestResult {
+    assert_eq!(end_of(Reading::Eof, false, Some(0)), JournalEnd::Exited(Some(0)));
+    assert_eq!(end_of(Reading::More, false, Some(1)), JournalEnd::Exited(Some(1)));
+    assert_eq!(end_of(Reading::Capped, false, Some(0)), JournalEnd::Capped);
+    assert_eq!(end_of(Reading::Stopped, false, None), JournalEnd::Stopped);
+    assert_eq!(end_of(Reading::Failed, false, None), JournalEnd::ReadFailed);
+    assert_eq!(end_of(Reading::Eof, true, None), JournalEnd::Deadline);
+    Ok(())
+}
+
+
+#[test]
+fn no_group_means_nothing_is_signalled_or_waited_for() -> TestResult {
+    assert!(!signal_group(None));
+    assert!(!wait_exited(None));
+    Ok(())
+}
+
+
+#[test]
+fn a_wait_that_failed_is_logged_with_its_error_and_the_exit_code_is_unknown() -> TestResult {
+    let logs = captured_logs(|| {
+        assert_eq!(exit_code(Err(io::Error::other("wait failed"))), None);
+    })?;
+    assert!(logs.contains("journal child not reaped"));
+    assert_eq!(exit_code(Ok(std::process::ExitStatus::default())), Some(0));
+    Ok(())
+}
+
+
+#[test]
+fn the_watchdog_fires_only_when_the_deadline_comes_before_the_end_of_the_run() -> TestResult {
+    let (done, alarm) = std::sync::mpsc::channel::<()>();
+    let mut child = std::process::Command::new("/usr/bin/true").spawn()?;
+    let group = rustix::process::Pid::from_child(&child);
+    child.wait()?;
+    assert!(watch_group(&alarm, Duration::ZERO, group));
+    drop(done);
+    assert!(!watch_group(&alarm, HANG_GUARD, group));
+    Ok(())
+}
