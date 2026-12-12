@@ -37,6 +37,9 @@ pub const AUDIT_FILE_KEY: &str = "audit_file";
 pub const MAX_METRICS_BATCH_MESSAGES: usize = 1_000;
 
 
+pub const MAX_RELAY_NAME_BYTES: usize = 63;
+
+
 pub const OTHER_DURABLES: [&str; 2] = ["siem-ingest", "detection"];
 
 
@@ -49,6 +52,16 @@ pub struct ConsumerFile {
     pub cmdb_postgres: Option<PgSettings>,
     pub audit_file: PathBuf,
     pub heartbeat_file: Option<PathBuf>,
+    pub relay_spool: Option<SpoolSettings>,
+}
+
+
+/// The relay's window-sample spool: the read-only mounted directory and the relay name every row must carry (start only; the row tenant is always `default`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpoolSettings {
+    pub dir: PathBuf,
+    pub relay_name: String,
 }
 
 
@@ -75,6 +88,7 @@ pub enum OpenError {
 
 
 /// The two settings engines of one file, each reloaded on its own and each keeping its old value when the new file is refused.
+#[derive(Clone)]
 pub struct Engines {
     pub ingest: Arc<ReloadEngine<IngestSettings>>,
     pub limits: Arc<ReloadEngine<Limits>>,
@@ -120,6 +134,32 @@ pub fn validate_consumer(ingest: &IngestSettings) -> Result<(), ConsumerSettings
             .map(drop)
             .map_err(ConsumerSettingsError::from)
     }
+}
+
+
+/// An absolute directory and a relay name of `[a-z0-9-]`, 1 to 63 bytes, no leading `-` (the relay's own grammar).
+pub fn validate_spool(spool: &Option<SpoolSettings>) -> Result<(), ConsumerSettingsError> {
+    match spool {
+        None => Ok(()),
+        Some(settings) if !settings.dir.is_absolute() => Err(ConsumerSettingsError::Refused {
+            field: "relay_spool.dir",
+            reason: "must be an absolute path",
+        }),
+        Some(settings) if !valid_relay_name(&settings.relay_name) => Err(ConsumerSettingsError::Refused {
+            field: "relay_spool.relay_name",
+            reason: "must be 1 to 63 characters of a-z, 0-9 and -, not starting with -",
+        }),
+        Some(_valid) => Ok(()),
+    }
+}
+
+
+pub fn valid_relay_name(name: &str) -> bool {
+    (1..=MAX_RELAY_NAME_BYTES).contains(&name.len())
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 
@@ -223,6 +263,7 @@ pub fn open_consumer(path: PathBuf, audit: &Arc<SharedAuditFn>) -> Result<Engine
 pub fn open_engines(path: PathBuf, file: ConsumerFile, audit: &Arc<SharedAuditFn>) -> Result<Engines, OpenError> {
     validate_consumer(&file.ingest)?;
     let fixed = fixed_paths(&file);
+    validate_spool(&file.relay_spool)?;
     validate_limits(&file.limits)?;
     let ingest = open_engine(
         first_then_file(file.ingest, (path.clone(), fixed.clone()), |loaded| loaded.ingest),

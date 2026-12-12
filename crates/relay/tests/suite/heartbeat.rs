@@ -1,5 +1,6 @@
 use crate::support::{
-    accepted, black_hole_connect, failing_connect, link, recording_connect, rig, scripted_accept, settle, Rig, TestResult, BASE_YAML, HUGE_SOFT,
+    accepted, black_hole_connect, failing_connect, idle_sampling, link, recording_connect, rig, scripted_accept, settle, Rig, TestResult, BASE_YAML,
+    HUGE_SOFT,
 };
 use core_config::heartbeat::{HeartbeatError, HeartbeatState};
 use core_config::reload::current_config;
@@ -44,6 +45,7 @@ const PAUSE: Duration = Duration::from_millis(100);
 fn server_with(rig: &Rig, connect: ConnectFn, heartbeat: Option<PathBuf>) -> Arc<Server> {
     let (cut, _receiver) = watch::channel(false);
     Arc::new(Server {
+        sampling: idle_sampling(),
         engine: Arc::clone(&rig.engine),
         admission: new_admission(),
         counters: Counters::default(),

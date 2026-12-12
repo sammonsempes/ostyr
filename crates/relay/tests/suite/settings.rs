@@ -204,11 +204,14 @@ fn the_engine_refuses_an_invalid_first_file() -> TestResult {
 
 #[test]
 fn reload_validate_pins_listen() -> TestResult {
-    let started: SocketAddr = "0.0.0.0:443".parse()?;
+    let started = parse(BASE_YAML)?;
     let same = parse(BASE_YAML)?;
-    validate_reload(&same, started, HUGE_SOFT)?;
+    validate_reload(&same, &started, HUGE_SOFT)?;
     let moved = parse("listen: 0.0.0.0:444\nupstream: 10.0.0.1:8443\n")?;
-    assert!(matches!(validate_reload(&moved, started, HUGE_SOFT), Err(SettingsError::ListenChanged)));
+    assert!(matches!(
+        validate_reload(&moved, &started, HUGE_SOFT),
+        Err(SettingsError::StartOnlyChanged)
+    ));
     Ok(())
 }
 

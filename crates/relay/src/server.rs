@@ -1,7 +1,8 @@
 use crate::admission::{admit, gauges, new_admission};
 use crate::copy::relay_halves;
 use crate::header::proxy_header;
-use crate::model::{Accepted, Beating, Bounds, Counters, End, Event, Halves, Options, Permit, Refusal, RelaySettings, Server, Summary};
+use crate::model::{Accepted, Beating, Bounds, Counters, End, Event, Halves, Options, Permit, Refusal, RelaySettings, Sampling, Server, Summary};
+use crate::samples::{dispatch_window, target_of};
 use crate::types::{AcceptFn, ConnectFn, ConnectFuture, NodelayFn, SharedStop, ShutdownSignal};
 use core_config::heartbeat::beat;
 use core_config::reload::{current_config, ReloadEngine};
@@ -247,6 +248,7 @@ pub async fn summary_loop(server: Arc<Server>, every: Duration, stop: SharedStop
     .for_each(|()| async {
         let summary = take_summary(&server);
         tracing::info!(?summary, "relay summary per window");
+        dispatch_window(&server, &summary);
     })
     .await;
 }
@@ -277,9 +279,11 @@ pub async fn run_relay(
     stop: ShutdownSignal,
     options: Options,
     heartbeat: Option<PathBuf>,
+    sampling: Sampling,
 ) -> usize {
     let (cut, _first_receiver) = watch::channel(false);
     let server = Arc::new(Server {
+        sampling,
         engine,
         admission: new_admission(),
         counters: Counters::default(),
@@ -289,8 +293,15 @@ pub async fn run_relay(
     });
     let stopped = stop.shared();
     tokio::spawn(summary_loop(Arc::clone(&server), options.summary_every, stopped.clone()));
+    let enabled = target_of(&current_config(&server.engine)).is_some();
+    if !enabled {
+        tracing::info!("samples disabled: no spool_dir");
+    }
     accept_loop(Arc::clone(&server), accept, stopped, options.accept_pause, options.heartbeat_every).await;
-    drain(&server, options.shutdown_grace).await
+    let cut_count = drain(&server, options.shutdown_grace).await;
+    let last = take_summary(&server);
+    dispatch_window(&server, &last);
+    cut_count
 }
 
 
