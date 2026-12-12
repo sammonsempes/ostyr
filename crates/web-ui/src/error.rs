@@ -195,3 +195,10 @@ pub fn unavailable(error: reqwest::Error) -> ApiFailure {
         None => ApiFailure::Unavailable(error),
     }
 }
+
+
+#[derive(Debug, Error)]
+pub enum RuntimeError {
+    #[error("the runtime could not start its workers: {0}")]
+    Refused(#[source] std::io::Error),
+}
