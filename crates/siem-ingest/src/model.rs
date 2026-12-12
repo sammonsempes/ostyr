@@ -193,10 +193,19 @@ pub struct Session {
 }
 
 
+/// What a caller pins on the session: the consumer's filter subject and the NATS connection name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTarget {
+    pub filter_subject: String,
+    pub connection_name: String,
+}
+
+
 /// The runtime and the settings engine the three `Wiring` closures share; the session is replaced after any failure.
 pub struct Link {
     pub runtime: tokio::runtime::Runtime,
     pub settings: Arc<ReloadEngine<IngestSettings>>,
+    pub target: SessionTarget,
     pub session: Mutex<Option<Session>>,
     pub next_token: AtomicU64,
     pub refused_field: Mutex<Option<&'static str>>,

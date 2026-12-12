@@ -1,5 +1,5 @@
 use crate::error::{without_peer_text, NatsError};
-use crate::model::{AckAction, Collected, Delivery, Link, PullCounts, Pulled, Session, Wiring};
+use crate::model::{AckAction, Collected, Delivery, Link, PullCounts, Pulled, Session, SessionTarget, Wiring};
 use crate::parse::truncate_reason;
 use crate::settings::{IngestSettings, MODULE};
 use crate::tenant::{dead_letter_token, EVENTS_SUBJECT_PREFIX};
@@ -35,6 +35,9 @@ pub const MAX_NATS_FILE_BYTES: u64 = 65_536;
 
 
 pub const RUNTIME_WORKERS: usize = 1;
+
+
+pub const UNLIMITED: i64 = -1;
 
 
 pub const TENANT_HEADER: &str = "Ostyr-Tenant";
@@ -177,7 +180,7 @@ pub fn millis(value: u64) -> Duration {
 
 
 /// Connection options from one settings snapshot: files are read once, bounded, and the credentials never leave this function's callees.
-pub fn connect_options(settings: &IngestSettings, dropped: Arc<AtomicBool>) -> Result<ConnectOptions, NatsError> {
+pub fn connect_options(settings: &IngestSettings, name: &str, dropped: Arc<AtomicBool>) -> Result<ConnectOptions, NatsError> {
     let tls = settings
         .nats_ca_file
         .as_deref()
@@ -194,7 +197,7 @@ pub fn connect_options(settings: &IngestSettings, dropped: Arc<AtomicBool>) -> R
         .map(|path| read_secret_bounded(path, "password", MAX_NATS_FILE_BYTES))
         .transpose()?;
     let base = ConnectOptions::new()
-        .name(MODULE)
+        .name(name)
         .ping_interval(millis(settings.nats_ping_interval_ms))
         .connection_timeout(millis(settings.nats_request_timeout_ms))
         .request_timeout(Some(millis(settings.nats_request_timeout_ms)))
@@ -230,17 +233,29 @@ pub fn check_payload_limit(server: usize, cap: usize) -> Result<(), NatsError> {
 }
 
 
-/// What the durable pre-created by the operator must be: pull, explicit acknowledgement, the events subjects only, the configured ack wait.
-pub fn check_consumer_config(config: &consumer::Config, settings: &IngestSettings) -> Result<(), NatsError> {
-    let filter = format!("{EVENTS_SUBJECT_PREFIX}.>");
+/// What the durable pre-created by the operator must be: pull, explicit acknowledgement, the expected filter only, no redelivery cap, room for one fetch, the configured ack wait.
+pub fn check_consumer_config(config: &consumer::Config, settings: &IngestSettings, expected_filter: &str) -> Result<(), NatsError> {
     if config.ack_policy != AckPolicy::Explicit {
         Err(NatsError::ConsumerConfig { field: "ack_policy" })
-    } else if config.filter_subject != filter || !config.filter_subjects.is_empty() {
+    } else if config.filter_subject != expected_filter || !config.filter_subjects.is_empty() {
         Err(NatsError::ConsumerConfig { field: "filter_subject" })
     } else if config.ack_wait != millis(settings.nats_ack_wait_ms) {
         Err(NatsError::ConsumerConfig { field: "ack_wait" })
+    } else if config.max_deliver != UNLIMITED {
+        Err(NatsError::ConsumerConfig { field: "max_deliver" })
+    } else if config.max_ack_pending != UNLIMITED && config.max_ack_pending < settings.max_batch_messages as i64 {
+        Err(NatsError::ConsumerConfig { field: "max_ack_pending" })
     } else {
         Ok(())
+    }
+}
+
+
+/// The target of siem-ingest itself: every tenant's events, under its own connection name.
+pub fn siem_target() -> SessionTarget {
+    SessionTarget {
+        filter_subject: format!("{EVENTS_SUBJECT_PREFIX}.>"),
+        connection_name: MODULE.to_owned(),
     }
 }
 
@@ -253,15 +268,15 @@ pub fn mark_dropped(flag: &AtomicBool, event: &Event) {
 }
 
 
-pub async fn open_session(settings: &Arc<IngestSettings>) -> Result<Session, NatsError> {
+pub async fn open_session(settings: &Arc<IngestSettings>, target: &SessionTarget) -> Result<Session, NatsError> {
     let dropped = Arc::new(AtomicBool::new(false));
-    let options = connect_options(settings, Arc::clone(&dropped))?;
+    let options = connect_options(settings, &target.connection_name, Arc::clone(&dropped))?;
     let client = bounded(millis(settings.nats_request_timeout_ms), options.connect(settings.nats_url.as_str())).await?;
     check_payload_limit(client.max_payload(), settings.max_batch_bytes)?;
     let context = jetstream::with_prefix(client.clone(), JS_EVENTS_PREFIX);
     let lookup = context.get_consumer_from_stream::<pull::Config, _, _>(settings.nats_consumer.as_str(), settings.nats_stream.as_str());
     let consumer = bounded(millis(settings.nats_request_timeout_ms), lookup).await?;
-    check_consumer_config(&consumer.cached_info().config, settings)?;
+    check_consumer_config(&consumer.cached_info().config, settings, &target.filter_subject)?;
     Ok(Session {
         client,
         jetstream: context,
@@ -526,7 +541,7 @@ pub fn warn_refused(count: usize) {
 pub async fn fetch_in(
     slot: &mut Option<Session>,
     (counter, pulls): (&AtomicU64, &PullCounts),
-    settings: &Arc<IngestSettings>,
+    (settings, target): (&Arc<IngestSettings>, &SessionTarget),
     max: usize,
 ) -> Result<Vec<Delivery>, NatsError> {
     let (live, stale): (Vec<Session>, Vec<Session>) = slot.take().into_iter().partition(|session| is_fresh(session, settings));
@@ -535,7 +550,7 @@ pub async fn fetch_in(
     }
     let mut session = match live.into_iter().next() {
         Some(kept) => kept,
-        None => open_session(settings).await?,
+        None => open_session(settings, target).await?,
     };
     let outcome = pull_deliveries(&mut session, (counter, pulls), settings, max).await;
     if matches!(outcome, Ok(_) | Err(NatsError::HeadTooLarge)) {
@@ -579,7 +594,7 @@ pub fn fetch_batch(link: &Link, max: usize) -> Result<Vec<Delivery>, BoxError> {
     let settings = current_config(&link.settings);
     let outcome = link
         .runtime
-        .block_on(fetch_in(&mut slot, (&link.next_token, &link.pulls), &settings, max));
+        .block_on(fetch_in(&mut slot, (&link.next_token, &link.pulls), (&settings, &link.target), max));
     log_refusal(link, &outcome);
     outcome.map_err(BoxError::from)
 }
@@ -657,17 +672,18 @@ pub fn publish_dead_letter(link: &Link, tenant: &str, payload: &[u8], reason: &s
 
 /// The three closures of the pipeline over one lazily opened session; nothing connects until the first fetch, so a down server backs off in the loop.
 pub fn nats_wiring(settings: Arc<ReloadEngine<IngestSettings>>) -> Result<Wiring, NatsError> {
-    nats_wiring_with(settings, checked_multi_thread_runtime)
+    nats_wiring_with(settings, checked_multi_thread_runtime, siem_target())
 }
 
 
 /// `nats_wiring` over an injected runtime build, so that a refused worker can be tested.
-pub fn nats_wiring_with(settings: Arc<ReloadEngine<IngestSettings>>, build: RuntimeFn) -> Result<Wiring, NatsError> {
+pub fn nats_wiring_with(settings: Arc<ReloadEngine<IngestSettings>>, build: RuntimeFn, target: SessionTarget) -> Result<Wiring, NatsError> {
     let runtime = build(RUNTIME_WORKERS).map_err(NatsError::Runtime)?;
     let pulls = Arc::new(PullCounts::default());
     let link = Arc::new(Link {
         runtime,
         settings,
+        target,
         session: Mutex::new(None),
         next_token: AtomicU64::new(FIRST_TOKEN),
         refused_field: Mutex::new(None),
