@@ -4,7 +4,7 @@ COPY --from=ca-bundle /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certi
 COPY go.tar.gz /tmp/go.tar.gz
 COPY caddy-build/ /build/src/
 RUN mkdir /opt/go /out && tar -xzf /tmp/go.tar.gz -C /opt/go --strip-components=1 && bash /build/src/build-caddy.sh /opt/go /build/work /out/caddy
-RUN chmod 0755 /out/caddy && echo "8b918a3f946b31b7aa57dcf5fc6baa2ed762706b96aa6bbc614c72a5027dda98  /out/caddy" | sha256sum --check -
+RUN chmod 0755 /out/caddy && echo "29c2ac25630999dd7c802356eb0f2c071afe6e3c74ba5388ddd5bdd2b94bc4c9  /out/caddy" | sha256sum --check -
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384defa2f7b1f24af9605d3f618cf852495d8be2
 COPY --from=caddy-build --chown=0:0 /out/caddy /usr/bin/caddy
 COPY --chown=0:0 ostyr-waf /usr/local/bin/ostyr-waf
