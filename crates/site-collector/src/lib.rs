@@ -26,6 +26,8 @@ pub mod listen_settings;
 pub mod model;
 pub mod parse;
 pub mod process;
+pub mod redfish_events;
+pub mod redfish_events_model;
 #[cfg(unix)]
 pub mod serve;
 #[cfg(unix)]

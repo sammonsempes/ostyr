@@ -10,11 +10,13 @@ agent-channel = { path = "../agent-channel" }
 arc-swap = "1.9.3"
 core-audit = { path = "../core-audit" }
 core-config = { path = "../core-config" }
+core-pg = { path = "../core-pg" }
 core-export = { path = "../core-export" }
 ecs-normalise = { path = "../ecs-normalise" }
 chrono = { version = "0.4", default-features = false }
 crc32fast = "1"
 dhcp-kea = { path = "../dhcp-kea" }
+hardware-health = { path = "../hardware-health" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -30,9 +32,11 @@ signal-hook = "0.4.6"
 rustix = { version = "1.1", features = ["fs", "process", "rand"] }
 
 [dev-dependencies]
+core-pg = { path = "../core-pg" }
 proptest = "1"
 rand = "0.8"
 tempfile = "3"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [lints]
 workspace = true
