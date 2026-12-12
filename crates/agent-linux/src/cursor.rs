@@ -104,10 +104,16 @@ pub fn read_cursor(state: &StateDir, cursor_file: &Path) -> Result<Cursor, Sourc
 
 /// Reads at most `MAX_CURSOR_BYTES` from the opened handle, after checking it is a regular file; a longer file is refused with the caller's own error.
 pub fn read_state_text(file: File, path: &Path, too_large: fn(PathBuf) -> SourceError) -> Result<String, SourceError> {
+    read_state_text_capped(file, path, MAX_CURSOR_BYTES, too_large)
+}
+
+
+/// `read_state_text` with the caller's own cap, for a state file whose valid text can exceed `MAX_CURSOR_BYTES`.
+pub fn read_state_text_capped(file: File, path: &Path, cap: usize, too_large: fn(PathBuf) -> SourceError) -> Result<String, SourceError> {
     if file.metadata()?.is_file() {
         let mut text = String::new();
-        let read = file.take(MAX_CURSOR_BYTES as u64 + 1).read_to_string(&mut text)?;
-        (read <= MAX_CURSOR_BYTES).then_some(text).ok_or_else(|| too_large(path.to_path_buf()))
+        let read = file.take(cap as u64 + 1).read_to_string(&mut text)?;
+        (read <= cap).then_some(text).ok_or_else(|| too_large(path.to_path_buf()))
     } else {
         Err(SourceError::NotRegular(path.to_path_buf()))
     }

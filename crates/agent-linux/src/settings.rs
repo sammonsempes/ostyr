@@ -2,15 +2,19 @@ use crate::error::SourceError;
 use crate::fim::load_with_plan;
 use crate::hostmetrics::MAX_MOUNTS;
 use crate::model::{
-    LinuxFile, MetricsSettings, OsquerySettings, PackagesSettings, SensorSettings, SourceSettings, UpdateSettings, MAX_DNS_RESOLVERS, MAX_ENDPOINTS,
+    JournalSettings, LinuxFile, MetricsSettings, OsquerySettings, PackagesSettings, SensorSettings, SourceSettings, UpdateSettings,
+    MAX_DNS_RESOLVERS, MAX_ENDPOINTS, MAX_JOURNAL_DEADLINE_SECONDS, MAX_JOURNAL_ENTRIES_PER_ROUND, MAX_JOURNAL_INTERVAL_SECONDS,
     MAX_LINES_PER_POLL_CEILING, MAX_LINE_BYTES_CEILING, MAX_METRICS_INTERVAL_SECONDS, MAX_OSQUERY_DEADLINE_SECONDS, MAX_OSQUERY_MEMORY_BYTES,
     MAX_OSQUERY_TEMP_BYTES, MAX_OSQUERY_TEMP_TOTAL_BYTES, MAX_PACKAGES_DEADLINE_SECONDS, MAX_PACKAGES_INTERVAL_SECONDS, MAX_POLL_MILLIS,
     MAX_RESTARTS_PER_HOUR_CEILING, MAX_SENSOR_INTERVAL_SECONDS, MAX_SENSOR_WINDOW_SECONDS, MAX_SPOOL_BYTES_CEILING, MAX_UPDATE_DEADLINE_SECONDS,
-    MAX_UPDATE_INTERVAL_SECONDS, MIN_METRICS_INTERVAL_SECONDS, MIN_OSQUERY_MEMORY_BYTES, MIN_OSQUERY_TEMP_BYTES, MIN_OSQUERY_TEMP_TOTAL_BYTES,
-    MIN_PACKAGES_DEADLINE_SECONDS, MIN_PACKAGES_INTERVAL_SECONDS, MIN_UPDATE_INTERVAL_SECONDS, SETTINGS_SECTION, TEMP_TOTAL_MEMORY_DIVISOR,
+    MAX_UPDATE_INTERVAL_SECONDS, MIN_JOURNAL_DEADLINE_SECONDS, MIN_JOURNAL_ENTRIES_PER_ROUND, MIN_JOURNAL_INTERVAL_SECONDS,
+    MIN_METRICS_INTERVAL_SECONDS, MIN_OSQUERY_MEMORY_BYTES, MIN_OSQUERY_TEMP_BYTES, MIN_OSQUERY_TEMP_TOTAL_BYTES, MIN_PACKAGES_DEADLINE_SECONDS,
+    MIN_PACKAGES_INTERVAL_SECONDS, MIN_UPDATE_INTERVAL_SECONDS, SETTINGS_SECTION, TEMP_TOTAL_MEMORY_DIVISOR,
 };
 use crate::trusted::read_trusted_capped;
-use crate::types::{SettingsEngine, SharedExecProbe, SharedMetrics, SharedOsquery, SharedPackages, SharedSensor, SharedSource, SharedUpdates};
+use crate::types::{
+    SettingsEngine, SharedExecProbe, SharedJournal, SharedMetrics, SharedOsquery, SharedPackages, SharedSensor, SharedSource, SharedUpdates,
+};
 use agent_channel::relay::ipv4_embedding;
 use arc_swap::ArcSwap;
 use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, Subscriber};
@@ -90,6 +94,28 @@ pub fn invalid_packages_settings(settings: &PackagesSettings) -> Vec<&'static st
         (
             "packages.deadline_seconds",
             !(MIN_PACKAGES_DEADLINE_SECONDS..=MAX_PACKAGES_DEADLINE_SECONDS).contains(&settings.deadline_seconds),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(name, invalid)| invalid.then_some(name))
+    .collect()
+}
+
+
+/// Names of the journal settings out of range: an interval, a deadline or an entry count outside its range.
+pub fn invalid_journal_settings(settings: &JournalSettings) -> Vec<&'static str> {
+    [
+        (
+            "journal.interval_seconds",
+            !(MIN_JOURNAL_INTERVAL_SECONDS..=MAX_JOURNAL_INTERVAL_SECONDS).contains(&settings.interval_seconds),
+        ),
+        (
+            "journal.deadline_seconds",
+            !(MIN_JOURNAL_DEADLINE_SECONDS..=MAX_JOURNAL_DEADLINE_SECONDS).contains(&settings.deadline_seconds),
+        ),
+        (
+            "journal.max_entries_per_round",
+            !(MIN_JOURNAL_ENTRIES_PER_ROUND..=MAX_JOURNAL_ENTRIES_PER_ROUND).contains(&settings.max_entries_per_round),
         ),
     ]
     .into_iter()
@@ -194,6 +220,7 @@ pub fn validate_file(file: &LinuxFile) -> Result<(), SourceError> {
         .chain(invalid_isolation_settings(file))
         .chain(invalid_update_settings(&file.updates))
         .chain(invalid_packages_settings(&file.packages))
+        .chain(invalid_journal_settings(&file.journal))
         .chain(invalid_osquery_settings(&file.osquery))
         .chain(invalid_metrics_settings(&file.metrics))
         .collect();
@@ -223,6 +250,9 @@ pub fn settings_state(file: &LinuxFile) -> ConfigState {
         ("updates_deadline_seconds", file.updates.deadline_seconds),
         ("packages_interval_seconds", file.packages.interval_seconds),
         ("packages_deadline_seconds", file.packages.deadline_seconds),
+        ("journal_interval_seconds", file.journal.interval_seconds),
+        ("journal_deadline_seconds", file.journal.deadline_seconds),
+        ("journal_max_entries_per_round", file.journal.max_entries_per_round),
         ("metrics_interval_seconds", file.metrics.interval_seconds),
         ("osquery_deadline_seconds", file.osquery.deadline_seconds),
         ("osquery_max_memory_bytes", file.osquery.max_memory_bytes),
@@ -233,6 +263,7 @@ pub fn settings_state(file: &LinuxFile) -> ConfigState {
     .chain([(format!("{SETTINGS_SECTION}.updates_manager"), format!("{:?}", file.updates.manager))])
     .chain([(format!("{SETTINGS_SECTION}.dedup"), settings.dedup.to_string())])
     .chain([(format!("{SETTINGS_SECTION}.packages_enabled"), file.packages.enabled.to_string())])
+    .chain([(format!("{SETTINGS_SECTION}.journal_enabled"), file.journal.enabled.to_string())])
     .chain([(format!("{SETTINGS_SECTION}.exec_probe_enabled"), file.exec_probe.enabled.to_string())])
     .chain([(format!("{SETTINGS_SECTION}.metrics_mounts"), format!("{:?}", file.metrics.mounts))])
     .chain(fim_state(file))
@@ -312,4 +343,17 @@ pub fn open_settings_engine(path: PathBuf, audit: Box<SharedAuditFn>, context: R
         ..engine
     };
     Ok((subscribed, shared, sensor, updates, osquery, metrics, exec_probe, packages))
+}
+
+
+/// Keeps the shared journal settings current: the first value is the loaded file's, a valid reload swaps it, an invalid one was already refused by the main subscriber.
+pub fn add_journal_subscriber(engine: &mut ReloadEngine<LinuxFile>) -> SharedJournal {
+    let shared: SharedJournal = Arc::new(ArcSwap::from_pointee(current_config(engine).journal.clone()));
+    let applied = Arc::clone(&shared);
+    engine.subscribers.push(Subscriber {
+        section: SETTINGS_SECTION.to_owned(),
+        validate: Box::new(|_| Ok(())),
+        apply: Box::new(move |file| applied.store(Arc::new(file.journal.clone()))),
+    });
+    shared
 }
