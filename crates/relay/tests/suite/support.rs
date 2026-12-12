@@ -2,7 +2,8 @@ pub use crate::types::TestResult;
 use core_audit::log::open_file_log;
 use core_config::reload::ReloadEngine;
 use relay::audit::{reload_context, shared_audit};
-use relay::model::{Accepted, Halves, RelaySettings};
+use relay::model::{Accepted, Halves, RelaySettings, Sampling};
+use relay::samples::new_sampling;
 use relay::settings::open_settings_engine;
 use relay::types::{AcceptFn, ConnectFn};
 use std::collections::VecDeque;
@@ -20,6 +21,24 @@ pub const BASE_YAML: &str = "listen: 0.0.0.0:443\nupstream: 10.0.0.1:8443\n";
 
 
 pub const LOCAL_ADDRESS: &str = "198.51.100.7:443";
+
+
+pub const FIXED_NOW: u64 = 1_700_000_000_000_000_000;
+
+
+pub fn fixed_now() -> Option<u64> {
+    Some(FIXED_NOW)
+}
+
+
+pub fn discard_spool(_dir: &std::path::Path, _bytes: &[u8]) -> io::Result<()> {
+    Ok(())
+}
+
+
+pub fn idle_sampling() -> Sampling {
+    new_sampling(fixed_now, discard_spool)
+}
 
 
 pub const HUGE_SOFT: u64 = u64::MAX;

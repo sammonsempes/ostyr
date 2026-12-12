@@ -73,6 +73,10 @@ pub type StoreFn = dyn Fn(&MetricsSettings, &[Batch]) -> Result<usize, InsertErr
 pub type RecordedStoreFn<'a> = dyn Fn(&MetricsSettings, &[Batch]) -> Result<usize, InsertError> + 'a;
 
 
+/// The same sender as a function pointer, for a thread that owns it.
+pub type SendFn = fn(&MetricsSettings, &[Batch]) -> Result<usize, InsertError>;
+
+
 pub type NowFn = dyn Fn() -> u64;
 
 
@@ -82,6 +86,10 @@ pub type BeatNowFn<'a> = dyn Fn() -> (u64, SystemTime) + 'a;
 
 /// One touch of the heartbeat file, made only while the verdict is reached; a failure is folded into the returned state.
 pub type TouchFn = fn(&Path, SystemTime, HeartbeatState, Verdict) -> HeartbeatState;
+
+
+/// The last window accepted per series, by index into the spool's fixed series table.
+pub type Windows = BTreeMap<usize, u64>;
 
 
 /// Raised by SIGINT and SIGTERM, read by the loop between two cycles.

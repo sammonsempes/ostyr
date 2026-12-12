@@ -19,3 +19,6 @@ cmdb_postgres:
   password_file: /run/secrets/metrics_pg_password
   ca_file: /run/secrets/pg_ca
 audit_file: /var/lib/ostyr-metrics/audit.log
+relay_spool:
+  dir: /var/lib/ostyr-relay-spool
+  relay_name: edge

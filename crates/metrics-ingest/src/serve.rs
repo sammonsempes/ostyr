@@ -6,6 +6,7 @@ use crate::cardinality::CardinalityState;
 use crate::consume::{clickhouse_store, run_loop, Hooks, MAX_LOOP_CYCLES};
 use crate::consumer_settings::{open_engines, validate_audit_file, ConsumerFile, ConsumerSettingsError, OpenError};
 use crate::heartbeat::{check_heartbeat_setting, heartbeat_others, real_now, Beating};
+use crate::spool::{run_spool_loop, SpoolHooks, SpoolState, MAX_SPOOL_CYCLES};
 use crate::types::StopFlag;
 use core_audit::error::AuditError;
 use core_audit::log::{append_declared, open_file_log, AuditLog};
@@ -26,7 +27,7 @@ use std::io::{self, stderr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread::sleep;
+use std::thread::{scope, sleep};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tracing::{error, warn};
@@ -189,6 +190,7 @@ pub fn serve_file(path: &Path, stop: &StopFlag, max_cycles: u64) -> Result<Exit,
     file.heartbeat_file.iter().try_for_each(|heartbeat| remove_stale(heartbeat, &protected))?;
     let heartbeat_path = file.heartbeat_file.clone();
     let log = Arc::new(open_file_log(&file.audit_file)?);
+    let spool = file.relay_spool.clone();
     let engines = open_engines(path.to_path_buf(), file, &audit_to_file(&log))?;
     let debounce = Duration::from_millis(DEBOUNCE_MILLIS);
     let _watch_ingest = watch_files(Arc::clone(&engines.ingest), &[path.to_path_buf()], debounce)?;
@@ -218,9 +220,29 @@ pub fn serve_file(path: &Path, stop: &StopFlag, max_cycles: u64) -> Result<Exit,
         beating: &beating,
         max_cycles,
     };
+    let spool_stop = AtomicBool::new(false);
+    let spool_hooks = SpoolHooks {
+        now: now_nanos,
+        sleep,
+        send: clickhouse_store,
+        max_cycles: MAX_SPOOL_CYCLES,
+    };
     let watched = Arc::clone(stop);
     let is_stopped = move || watched.load(Ordering::SeqCst);
-    run_loop(&mut wiring, &engines, (&mut state, &mut front), (&hooks, &is_stopped));
+    scope(|spooling| {
+        spool.iter().for_each(|settings| {
+            spooling.spawn(|| {
+                run_spool_loop(
+                    settings,
+                    &engines,
+                    &mut SpoolState::default(),
+                    (&spool_hooks, &|| spool_stop.load(Ordering::SeqCst)),
+                )
+            });
+        });
+        run_loop(&mut wiring, &engines, (&mut state, &mut front), (&hooks, &is_stopped));
+        spool_stop.store(true, Ordering::SeqCst);
+    });
     drop(front);
     drop(writer);
     if stop.load(Ordering::SeqCst) {

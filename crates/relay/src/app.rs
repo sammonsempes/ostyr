@@ -1,6 +1,7 @@
 use crate::audit::{append_entry, lifecycle_entry, reload_context, shared_audit, START_ACTION, STOP_ACTION};
 use crate::error::RelayError;
 use crate::model::{Options, Paths, Runtime, DEBOUNCE_MILLIS};
+use crate::samples::real_sampling;
 use crate::server::{run_relay, tcp_accept, tcp_connect};
 use crate::settings::{nofile_soft_limit, open_settings_engine};
 use crate::types::{RuntimeBuildFn, ShutdownSignal};
@@ -147,6 +148,7 @@ pub async fn run_runtime(runtime: Runtime, listener: TcpListener, stop: Shutdown
         stop,
         options,
         runtime.heartbeat.clone(),
+        real_sampling(),
     )
     .await;
     append_entry(
