@@ -205,6 +205,7 @@ pub async fn run_linux_with(
     let cycles = async move {
         let executors = Executors {
             shell: Some(executor.as_ref()),
+            desktop: None,
             ping: Some(admin_executor.as_ref()),
             collect_status: Some(admin_executor.as_ref()),
             isolate: Some(admin_executor.as_ref()),
