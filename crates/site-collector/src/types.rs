@@ -123,3 +123,10 @@ pub type ClockFn = fn() -> i64;
 
 
 pub type ResumeFn = fn(&Path, (u64, u64), u64) -> Result<Option<dhcp_kea::follow::FollowState>, dhcp_kea::error::KeaError>;
+
+
+pub type PollFn = fn(
+    &hardware_health::model::RedfishDevice,
+    &core_pg::scope::TenantScope,
+    &hardware_health::model::RedfishLimits,
+) -> Result<hardware_health::model::DeviceReport, hardware_health::error::FetchError>;
