@@ -2,7 +2,8 @@ use crate::error::KeaLineError;
 use crate::forward::file_bytes;
 use crate::kea_cursor::{cursor_of, format_cursor, head_digest, read_cursor_file, same_place};
 use crate::kea_model::{
-    CursorRecord, Drain, KeaCounts, KeaIo, KeaLimits, KeaRuntime, LeaseFollower, MAX_PENDING_EVENTS, MAX_STEPS_PER_ROUND, SINCE_MARGIN_SECONDS,
+    CursorRecord, Drain, KeaCounts, KeaIo, KeaLimits, KeaRuntime, LeaseFollower, LOWEST_SINCE, MAX_PENDING_EVENTS, MAX_STEPS_PER_ROUND,
+    SINCE_HELD_WARN_POLLS, SINCE_MARGIN_SECONDS,
 };
 use crate::types::{DirHandle, ResumeFn};
 use agent_channel::spool::{append_back, suffixed, SENDING_SUFFIX};
@@ -87,7 +88,7 @@ fn restore_state(path: &Path, stored: &CursorRecord, resume: ResumeFn) -> (Follo
 }
 
 
-/// A follower at its stored cursor (or from the header), with `started` the cursor's `since` or `i64::MIN`.
+/// A follower at its stored cursor (or from the header), with `started` the restored cursor's `since` or `LOWEST_SINCE`.
 pub fn start_follower(path: PathBuf, names: (String, String), dir: &DirHandle, now: i64) -> LeaseFollower {
     start_follower_with(path, names, dir, now, resume_follow)
 }
@@ -101,7 +102,7 @@ pub fn start_follower_with(path: PathBuf, names: (String, String), dir: &DirHand
         .as_ref()
         .map_or((FollowState::default(), false), |record| restore_state(&path, record, resume));
     LeaseFollower {
-        started: stored.as_ref().map_or(i64::MIN, |record| record.since),
+        started: stored.as_ref().filter(|_| restored).map_or(LOWEST_SINCE, |record| record.since),
         written: stored.filter(|_| restored),
         path,
         cursor_name,
@@ -112,6 +113,8 @@ pub fn start_follower_with(path: PathBuf, names: (String, String), dir: &DirHand
         pending: Vec::new(),
         awaiting: None,
         paused: false,
+        held_polls: 0,
+        held_warned: false,
     }
 }
 
@@ -135,8 +138,33 @@ pub fn poll_follower(follower: &mut LeaseFollower, limits: &KeaLimits, now: i64)
             warn!(%error, "the lease file cannot be read");
         }
     }
+    let caught_up = follower.state.caught_up;
+    note_hold(follower, caught_up);
+    let since = if caught_up {
+        now.saturating_sub(SINCE_MARGIN_SECONDS).max(LOWEST_SINCE)
+    } else {
+        follower.started
+    };
     follower.pending = lines_of(&converted, &mut follower.extra);
-    follower.awaiting = cursor_of(&follower.state, now.saturating_sub(SINCE_MARGIN_SECONDS));
+    follower.awaiting = cursor_of(&follower.state, since);
+}
+
+
+fn note_hold(follower: &mut LeaseFollower, caught_up: bool) {
+    if caught_up {
+        if follower.held_warned {
+            info!("the lease reader caught up, the cursor since advances again");
+        }
+        follower.held_polls = 0;
+        follower.held_warned = false;
+    } else {
+        follower.extra.since_held += 1;
+        follower.held_polls += 1;
+        if follower.held_polls > SINCE_HELD_WARN_POLLS && !follower.held_warned {
+            follower.held_warned = true;
+            warn!("the lease reader has not caught up for many polls, a restart replays the unfinished pass");
+        }
+    }
 }
 
 
@@ -182,11 +210,23 @@ pub fn drain_pending(follower: &mut LeaseFollower, spool: &Path, io: &KeaIo, lim
 }
 
 
+fn since_is_fresh(written: &CursorRecord, record: &CursorRecord) -> bool {
+    record.since >= written.since && record.since - written.since < SINCE_MARGIN_SECONDS
+}
+
+
 /// Writes the awaiting cursor once `pending` is empty; true when nothing awaits any more.
 pub fn commit_cursor(follower: &mut LeaseFollower, dir: &DirHandle, io: &KeaIo) -> bool {
     match follower.awaiting.take() {
         None => true,
-        Some(record) if follower.written.as_ref().is_some_and(|written| same_place(written, &record)) => true,
+        Some(record)
+            if follower
+                .written
+                .as_ref()
+                .is_some_and(|written| same_place(written, &record) && since_is_fresh(written, &record)) =>
+        {
+            true
+        }
         Some(record) => match (io.write_cursor)(dir, &follower.cursor_temporary, &follower.cursor_name, &format_cursor(&record)) {
             Ok(()) => {
                 follower.written = Some(record);
@@ -259,7 +299,7 @@ pub fn counts_summary(follower: &LeaseFollower) -> String {
     let counts = &follower.counts;
     let extra = &follower.extra;
     format!(
-        "processed={} duplicate={} refused={} restarts={} recovered={} unrecovered={} beyond_seen={} appended={} refused_contract={} outbox_pauses={} cursor_failures={} append_failures={} read_failures={} malformed=[{}]",
+        "processed={} duplicate={} refused={} restarts={} recovered={} unrecovered={} beyond_seen={} appended={} refused_contract={} outbox_pauses={} cursor_failures={} append_failures={} read_failures={} since_held={} malformed=[{}]",
         counts.processed,
         counts.duplicate,
         counts.refused,
@@ -273,6 +313,7 @@ pub fn counts_summary(follower: &LeaseFollower) -> String {
         extra.cursor_failures,
         extra.append_failures,
         extra.read_failures,
+        extra.since_held,
         dhcp_kea::follow::malformed_summary(counts)
     )
 }

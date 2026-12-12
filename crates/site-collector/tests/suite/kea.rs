@@ -10,7 +10,10 @@ use site_collector::kea::{
     start_follower, start_follower_with,
 };
 use site_collector::kea_cursor::{cursor_of, format_cursor, head_digest, parse_cursor, read_cursor_file, same_place};
-use site_collector::kea_model::{CursorRecord, Drain, KeaCounts, KeaIo, KeaLimits, KeaRuntime, KeaSettings, MAX_OUTBOX_BYTES, SINCE_MARGIN_SECONDS};
+use site_collector::kea_model::{
+    CursorRecord, Drain, KeaCounts, KeaIo, KeaLimits, KeaRuntime, KeaSettings, LOWEST_SINCE, MAX_OUTBOX_BYTES, SINCE_HELD_WARN_POLLS,
+    SINCE_MARGIN_SECONDS,
+};
 use site_collector::serve_kea::{cursor_names, open_runtime, PRODUCTION_IO};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
@@ -61,9 +64,6 @@ const ROW_SHIFT: u8 = 3;
 const SECOND_ROW: u8 = 2;
 
 
-const THIRD_ROW: u8 = 3;
-
-
 const TWO: usize = 2;
 
 
@@ -86,9 +86,6 @@ const PADDING: usize = 100;
 
 
 const OVERSIZE: usize = 500;
-
-
-const LATER_SECONDS: i64 = 10;
 
 
 const DEVICE: u64 = 1;
@@ -432,32 +429,224 @@ fn the_default_limits_hold_the_documented_bounds() -> TestResult {
 
 
 #[test]
-fn a_first_start_sends_every_compacted_row_and_a_later_start_only_the_new_ones() -> TestResult {
+fn a_first_start_sends_every_compacted_row_and_a_rotation_since_the_cursor_replays_it_whole() -> TestResult {
     let lab = lab()?;
     let compacted = lab.root.path().join("kea-leases4.csv.2");
     write_leases(&lab.leases, &[])?;
     write_leases(&compacted, &[lease_row(1, OLD_CLTT, LIFETIME), lease_row(SECOND_ROW, NEW_CLTT, LIFETIME)])?;
     let mut first = runtime_for(&lab, NOW)?;
-    assert!(first.followers.iter().all(|follower| follower.started == i64::MIN));
+    assert!(first.followers.iter().all(|follower| follower.started == LOWEST_SINCE));
+    round(&mut first, NOW);
+    assert_eq!(outbox_lines(&lab)?.len(), TWO);
+    let stored = fs::read_to_string(cursor_path(&lab))?;
+    assert!(stored.contains(&format!(" {} ", NOW - SINCE_MARGIN_SECONDS)));
+    fs::remove_file(lab.root.path().join("outbox/events"))?;
+    fs::rename(&lab.leases, lab.root.path().join("kea-leases4.csv.1"))?;
+    write_leases(&lab.leases, &[])?;
+    write_leases(&compacted, &[lease_row(1, OLD_CLTT, LIFETIME), lease_row(SECOND_ROW, NEW_CLTT, LIFETIME)])?;
+    let mut later = runtime_for(&lab, LATER)?;
+    assert!(later.followers.iter().all(|follower| follower.started == LOWEST_SINCE));
+    round(&mut later, LATER);
+    assert_eq!(outbox_lines(&lab)?.len(), TWO);
+    Ok(())
+}
+
+
+#[test]
+fn a_restart_after_a_caught_up_poll_replays_no_compacted_row_older_than_since() -> TestResult {
+    let lab = lab()?;
+    let compacted = lab.root.path().join("kea-leases4.csv.2");
+    write_leases(&lab.leases, &[])?;
+    write_leases(&compacted, &[lease_row(1, OLD_CLTT, LIFETIME), lease_row(SECOND_ROW, NEW_CLTT, LIFETIME)])?;
+    let mut first = runtime_for(&lab, NOW)?;
     round(&mut first, NOW);
     assert_eq!(outbox_lines(&lab)?.len(), TWO);
     fs::remove_file(lab.root.path().join("outbox/events"))?;
-    fs::remove_file(&lab.leases)?;
-    write_leases(&lab.leases, &[])?;
-    write_leases(
-        &compacted,
-        &[
-            lease_row(1, OLD_CLTT, LIFETIME),
-            lease_row(SECOND_ROW, NEW_CLTT, LIFETIME),
-            lease_row(THIRD_ROW, NEW_CLTT + LATER_SECONDS, LIFETIME),
-        ],
-    )?;
     let mut later = runtime_for(&lab, LATER)?;
     assert!(later.followers.iter().all(|follower| follower.started == NOW - SINCE_MARGIN_SECONDS));
     round(&mut later, LATER);
     let lines = outbox_lines(&lab)?;
-    assert!(lines.iter().all(|line| !line.contains("10.0.2.1\"")));
-    assert!(lines.iter().any(|line| line.contains("10.0.2.3")));
+    assert_eq!(lines.len(), 1);
+    assert!(lines.iter().all(|line| line.contains("10.0.2.2")));
+    Ok(())
+}
+
+
+const SMALL_POLL: usize = 7;
+
+
+const COMPACTED_ROWS: u8 = 40;
+
+
+fn small_limits() -> KeaLimits {
+    KeaLimits {
+        lines_per_poll: SMALL_POLL,
+        ..KeaLimits::default()
+    }
+}
+
+
+fn distinct_addresses(lines: &[String]) -> usize {
+    lines
+        .iter()
+        .filter_map(|line| line.split("10.0.2.").nth(1))
+        .filter_map(|rest| rest.split('"').next())
+        .collect::<std::collections::BTreeSet<&str>>()
+        .len()
+}
+
+
+#[test]
+fn a_restart_during_a_long_compacted_pass_emits_every_row_at_least_once() -> TestResult {
+    let lab = lab()?;
+    let compacted = lab.root.path().join("kea-leases4.csv.2");
+    write_leases(&lab.leases, &[])?;
+    write_leases(&compacted, &rows(COMPACTED_ROWS, OLD_CLTT))?;
+    let mut first = runtime_for(&lab, NOW)?;
+    let io = PRODUCTION_IO;
+    let limits = small_limits();
+    first.followers.iter_mut().try_for_each(|follower| -> TestResult {
+        follow_step(follower, &first.state_dir, &first.agent.spool_path, &io, &limits, NOW);
+        Ok(())
+    })?;
+    let stored = fs::read_to_string(cursor_path(&lab))?;
+    assert!(stored.contains(" 0 "));
+    assert!(first.followers.iter().all(|follower| follower.extra.since_held > 0));
+    let mut second = runtime_for(&lab, NOW)?;
+    assert!(second.followers.iter().all(|follower| follower.started == LOWEST_SINCE));
+    round(&mut second, NOW);
+    assert_eq!(distinct_addresses(&outbox_lines(&lab)?), usize::from(COMPACTED_ROWS));
+    Ok(())
+}
+
+
+#[test]
+fn unread_old_rows_of_a_main_file_rotated_during_the_downtime_are_all_emitted() -> TestResult {
+    let lab = lab()?;
+    let compacted = lab.root.path().join("kea-leases4.csv.2");
+    write_leases(&lab.leases, &rows(1, NEW_CLTT))?;
+    let mut first = runtime_for(&lab, NOW)?;
+    round(&mut first, NOW);
+    assert_eq!(outbox_lines(&lab)?.len(), 1);
+    let unread = (SECOND_ROW..=FIVE_ROWS)
+        .map(|number| lease_row(number, OLD_CLTT, LIFETIME))
+        .collect::<Vec<String>>();
+    append_rows(&lab.leases, &unread)?;
+    fs::rename(&lab.leases, lab.root.path().join("kea-leases4.csv.1"))?;
+    write_leases(&lab.leases, &[])?;
+    write_leases(&compacted, &rows(FIVE_ROWS, OLD_CLTT))?;
+    let mut second = runtime_for(&lab, LATER)?;
+    round(&mut second, LATER);
+    assert_eq!(distinct_addresses(&outbox_lines(&lab)?), usize::from(FIVE_ROWS));
+    Ok(())
+}
+
+
+#[test]
+fn a_follower_that_is_not_caught_up_keeps_the_started_since_and_a_lower_since_is_rewritten() -> TestResult {
+    let lab = lab()?;
+    write_leases(&lab.leases, &rows(THREE_ROWS, NEW_CLTT))?;
+    let mut runtime = runtime_for(&lab, NOW)?;
+    round(&mut runtime, NOW);
+    let first = read_cursor_file(&runtime.state_dir, &cursor_names(0).0).ok_or("no cursor")?;
+    assert_eq!(first.since, NOW - SINCE_MARGIN_SECONDS);
+    let follower = runtime.followers.first_mut().ok_or("no follower")?;
+    follower.started = LOWEST_SINCE;
+    let place = follower.written.clone().ok_or("nothing written")?;
+    follower.awaiting = Some(CursorRecord {
+        since: LOWEST_SINCE,
+        ..place
+    });
+    assert!(commit_cursor(follower, &runtime.state_dir, &PRODUCTION_IO));
+    let lowered = read_cursor_file(&runtime.state_dir, &cursor_names(0).0).ok_or("no cursor")?;
+    assert_eq!(lowered.since, LOWEST_SINCE);
+    assert_eq!(lowered.offset, first.offset);
+    Ok(())
+}
+
+
+#[test]
+fn a_cursor_at_the_same_place_is_refreshed_only_once_since_moved_by_a_margin() -> TestResult {
+    let lab = lab()?;
+    write_leases(&lab.leases, &rows(THREE_ROWS, NEW_CLTT))?;
+    let mut runtime = runtime_for(&lab, NOW)?;
+    round(&mut runtime, NOW);
+    let follower = runtime.followers.first_mut().ok_or("no follower")?;
+    let place = follower.written.clone().ok_or("nothing written")?;
+    [
+        (SINCE_MARGIN_SECONDS - 1, place.since),
+        (SINCE_MARGIN_SECONDS, place.since + SINCE_MARGIN_SECONDS),
+    ]
+    .iter()
+    .try_for_each(|(step, expected)| -> TestResult {
+        follower.awaiting = Some(CursorRecord {
+            since: place.since + step,
+            ..place.clone()
+        });
+        assert!(commit_cursor(follower, &runtime.state_dir, &PRODUCTION_IO));
+        let stored = read_cursor_file(&runtime.state_dir, &cursor_names(0).0).ok_or("no cursor")?;
+        assert_eq!(stored.since, *expected);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+
+#[test]
+fn a_first_start_cursor_round_trips_without_a_malformed_warning() -> TestResult {
+    let lab = lab()?;
+    write_leases(&lab.leases, &[])?;
+    write_leases(&lab.root.path().join("kea-leases4.csv.2"), &rows(COMPACTED_ROWS, OLD_CLTT))?;
+    let mut first = runtime_for(&lab, NOW)?;
+    let io = PRODUCTION_IO;
+    let limits = small_limits();
+    first.followers.iter_mut().for_each(|follower| {
+        follow_step(follower, &first.state_dir, &first.agent.spool_path, &io, &limits, NOW);
+    });
+    let record = read_cursor_file(&first.state_dir, &cursor_names(0).0).ok_or("the first-start cursor is not read back")?;
+    assert_eq!(record.since, LOWEST_SINCE);
+    Ok(())
+}
+
+
+#[test]
+fn an_absent_file_or_a_failed_poll_after_a_caught_up_poll_does_not_advance_since() -> TestResult {
+    let lab = lab()?;
+    write_leases(&lab.leases, &rows(1, NEW_CLTT))?;
+    let mut runtime = runtime_for(&lab, NOW)?;
+    round(&mut runtime, NOW);
+    let follower = runtime.followers.first_mut().ok_or("no follower")?;
+    assert!(follower.state.caught_up);
+    follower.started = LOWEST_SINCE;
+    fs::remove_file(&lab.leases)?;
+    poll_follower(follower, &KeaLimits::default(), LATER);
+    assert!(!follower.state.caught_up);
+    assert_eq!(follower.awaiting.as_ref().map(|record| record.since), Some(LOWEST_SINCE));
+    symlink(lab.root.path().join("outbox"), &lab.leases)?;
+    poll_follower(follower, &KeaLimits::default(), LATER);
+    assert_eq!(follower.awaiting.as_ref().map(|record| record.since), Some(LOWEST_SINCE));
+    Ok(())
+}
+
+
+#[test]
+fn the_hold_is_counted_warned_once_and_released_when_the_follower_catches_up() -> TestResult {
+    let lab = lab()?;
+    write_leases(&lab.leases, &rows(1, NEW_CLTT))?;
+    let mut runtime = runtime_for(&lab, NOW)?;
+    let follower = runtime.followers.first_mut().ok_or("no follower")?;
+    follower.held_polls = SINCE_HELD_WARN_POLLS;
+    fs::remove_file(&lab.leases)?;
+    poll_follower(follower, &KeaLimits::default(), NOW);
+    assert!(follower.held_warned);
+    poll_follower(follower, &KeaLimits::default(), NOW);
+    assert_eq!(follower.extra.since_held, TWO as u64);
+    assert!(counts_summary(follower).contains("since_held=2"));
+    write_leases(&lab.leases, &rows(1, NEW_CLTT))?;
+    poll_follower(follower, &KeaLimits::default(), NOW);
+    poll_follower(follower, &KeaLimits::default(), NOW);
+    assert!(!follower.held_warned);
+    assert_eq!(follower.held_polls, 0);
     Ok(())
 }
 
@@ -471,7 +660,7 @@ fn a_cursor_since_in_the_future_starts_from_the_beginning_of_time() -> TestResul
     let stored = read_cursor_file(&runtime.state_dir, &cursor_names(0).0).ok_or("no cursor")?;
     assert_eq!(stored.since, NOW - SINCE_MARGIN_SECONDS);
     let earlier = start_follower(lab.leases.clone(), cursor_names(0), &runtime.state_dir, stored.since - 1);
-    assert_eq!(earlier.started, i64::MIN);
+    assert_eq!(earlier.started, LOWEST_SINCE);
     let valid = start_follower(lab.leases.clone(), cursor_names(0), &runtime.state_dir, NOW);
     assert_eq!(valid.started, stored.since);
     Ok(())
@@ -567,7 +756,7 @@ fn a_cursor_file_that_is_a_symlink_a_fifo_oversized_or_garbage_is_ignored() -> T
     fs::write(cursor_path(&lab), "garbage")?;
     assert!(read_cursor_file(&runtime.state_dir, &name).is_none());
     let started = start_follower(lab.leases.clone(), cursor_names(0), &runtime.state_dir, NOW);
-    assert_eq!(started.started, i64::MIN);
+    assert_eq!(started.started, LOWEST_SINCE);
     Ok(())
 }
 
