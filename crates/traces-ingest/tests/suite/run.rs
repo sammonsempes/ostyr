@@ -762,3 +762,67 @@ fn a_give_back_after_the_window_ended_is_dropped_and_reported() -> TestResult {
     assert_eq!(used(&budget)?, 0);
     Ok(())
 }
+
+
+const STRAY_BODY: &str = "abcdef";
+
+
+const STRAY_BODY_SPLIT: usize = 3;
+
+
+const STRAY_CAP: usize = 64;
+
+
+const STRAY_HANG_GUARD_SECONDS: u64 = 20;
+
+
+#[test]
+fn a_stray_connection_closed_early_does_not_use_up_the_scripted_answer() -> TestResult {
+    let rig = rig()?;
+    let stray = std::net::TcpStream::connect(rig.listener.local_addr()?)?;
+    drop(stray);
+    let server = serve(rig.listener.try_clone()?, vec![OK]);
+    let mut client = std::net::TcpStream::connect(rig.listener.local_addr()?)?;
+    let head = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", STRAY_BODY.len());
+    client.write_all(head.as_bytes())?;
+    client.write_all(STRAY_BODY.get(..STRAY_BODY_SPLIT).ok_or("split")?.as_bytes())?;
+    client.write_all(STRAY_BODY.get(STRAY_BODY_SPLIT..).ok_or("split")?.as_bytes())?;
+    client.set_read_timeout(Some(Duration::from_secs(STRAY_HANG_GUARD_SECONDS)))?;
+    let mut answer = String::new();
+    let outcome = std::io::Read::read_to_string(&mut client, &mut answer);
+    assert!(outcome.is_ok(), "the stub never answered: {outcome:?}");
+    let seen = joined(server)?;
+    assert!(answer.starts_with("HTTP/1.1 200"), "answer was {answer:?}");
+    assert_eq!(seen.len(), 1);
+    assert!(seen.iter().all(|request| request.ends_with(STRAY_BODY)));
+    Ok(())
+}
+
+
+#[test]
+fn a_request_cut_before_its_whole_body_is_reported_incomplete() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let mut client = std::net::TcpStream::connect(listener.local_addr()?)?;
+    let head = format!("POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n", STRAY_BODY.len());
+    client.write_all(head.as_bytes())?;
+    client.write_all(STRAY_BODY.get(..STRAY_BODY_SPLIT).ok_or("split")?.as_bytes())?;
+    drop(client);
+    let (mut stream, _) = listener.accept()?;
+    let (request, complete) = crate::stub::read_checked(&mut stream)?;
+    assert!(!complete);
+    assert!(request.ends_with("abc"));
+    Ok(())
+}
+
+
+#[test]
+fn only_strays_exhaust_the_accept_cap_with_an_error() -> TestResult {
+    let rig = rig()?;
+    let strays = (0..STRAY_CAP)
+        .map(|_| std::net::TcpStream::connect(rig.listener.local_addr()?))
+        .collect::<Result<Vec<_>, io::Error>>()?;
+    drop(strays);
+    let server = serve(rig.listener.try_clone()?, vec![OK]);
+    assert!(server.join().map_err(|_| "panicked")?.is_err());
+    Ok(())
+}
