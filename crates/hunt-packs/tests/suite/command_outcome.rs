@@ -1,6 +1,7 @@
 use crate::common::types::TestResult;
 use crate::sample::params::{param, sent_params};
 use crate::stub::{accept_guarded, read_request, reply, serve_check};
+use crate::untouched::untouched;
 use core_pg::scope::{tenant_scope, TenantScope};
 use hunt_packs::command_outcome::{
     bounded, check_key, fetch_command_outcome, millis_of, outcome_statement, parse_outcome_body, read_command_outcome, read_outcome_body, window_of,
@@ -170,12 +171,6 @@ fn read_served(
     let outcome = attempt_at(port, &key(), LONG)?;
     finished(handle)?;
     Ok(outcome)
-}
-
-
-fn untouched(listener: &TcpListener) -> Result<bool, io::Error> {
-    listener.set_nonblocking(true)?;
-    Ok(matches!(listener.accept(), Err(error) if error.kind() == io::ErrorKind::WouldBlock))
 }
 
 
