@@ -18,4 +18,6 @@ pub mod send;
 #[cfg(unix)]
 pub mod serve;
 pub mod settings;
+#[cfg(unix)]
+pub mod spool;
 pub mod types;

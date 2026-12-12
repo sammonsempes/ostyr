@@ -16,6 +16,8 @@ pub mod header;
 #[cfg(unix)]
 pub mod model;
 #[cfg(unix)]
+pub mod samples;
+#[cfg(unix)]
 pub mod server;
 #[cfg(unix)]
 pub mod settings;

@@ -8,8 +8,8 @@ use thiserror::Error;
 pub enum SettingsError {
     #[error("invalid settings: {0}")]
     Invalid(String),
-    #[error("`listen` is read at start only, restart the relay to change it")]
-    ListenChanged,
+    #[error("`listen`, `spool_dir` and `relay_name` are read at start only, restart the relay to change them")]
+    StartOnlyChanged,
     #[error("max_connections {max} needs {needed} file descriptors, the soft limit RLIMIT_NOFILE is {soft}")]
     Descriptors { max: usize, needed: u64, soft: u64 },
     #[error(transparent)]
