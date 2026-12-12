@@ -1,4 +1,4 @@
-use crate::types::{PackageRunFn, ReadFn, ReleaseFn, SharedSource, SpoolLock, StampFn, StatFn, UpdateRunFn};
+use crate::types::{JournalRunFn, PackageRunFn, ReadFn, ReleaseFn, SharedSource, SpoolLock, StampFn, StatFn, UpdateRunFn};
 use agent_channel::model::CommandKind;
 use agent_channel::types::SpawnFn;
 use agent_command::model::KeyClass;
@@ -12,6 +12,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use std::time::Duration;
 use time::OffsetDateTime;
 
 
@@ -159,6 +160,33 @@ pub const DEFAULT_PACKAGES_DEADLINE_SECONDS: u64 = 120;
 
 
 pub const MAX_PACKAGES_DEADLINE_SECONDS: u64 = 600;
+
+
+pub const MIN_JOURNAL_INTERVAL_SECONDS: u64 = 10;
+
+
+pub const DEFAULT_JOURNAL_INTERVAL_SECONDS: u64 = 60;
+
+
+pub const MAX_JOURNAL_INTERVAL_SECONDS: u64 = 3_600;
+
+
+pub const MIN_JOURNAL_DEADLINE_SECONDS: u64 = 30;
+
+
+pub const DEFAULT_JOURNAL_DEADLINE_SECONDS: u64 = 30;
+
+
+pub const MAX_JOURNAL_DEADLINE_SECONDS: u64 = 300;
+
+
+pub const MIN_JOURNAL_ENTRIES_PER_ROUND: u64 = 1;
+
+
+pub const DEFAULT_JOURNAL_ENTRIES_PER_ROUND: u64 = 1_000;
+
+
+pub const MAX_JOURNAL_ENTRIES_PER_ROUND: u64 = 10_000;
 
 
 pub const MIN_UPDATE_INTERVAL_SECONDS: u64 = 300;
@@ -321,6 +349,164 @@ impl Default for PackagesSettings {
             deadline_seconds: DEFAULT_PACKAGES_DEADLINE_SECONDS,
         }
     }
+}
+
+
+/// The live-reloaded journald source: off until an operator turns it on, seconds between rounds, the deadline of one `journalctl` run and the entries read per round.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct JournalSettings {
+    pub enabled: bool,
+    pub interval_seconds: u64,
+    pub deadline_seconds: u64,
+    pub max_entries_per_round: u64,
+}
+
+
+impl Default for JournalSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_seconds: DEFAULT_JOURNAL_INTERVAL_SECONDS,
+            deadline_seconds: DEFAULT_JOURNAL_DEADLINE_SECONDS,
+            max_entries_per_round: DEFAULT_JOURNAL_ENTRIES_PER_ROUND,
+        }
+    }
+}
+
+
+/// One `journalctl` run: the program, its arguments, the deadline, the lines it may deliver (the entries plus the cursor trailer) and the line cap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalSpec {
+    pub program: PathBuf,
+    pub arguments: Vec<OsString>,
+    pub deadline: Duration,
+    pub max_lines: usize,
+    pub max_line_bytes: u64,
+}
+
+
+/// How a `journalctl` run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalEnd {
+    Exited(Option<i32>),
+    Deadline,
+    Capped,
+    Stopped,
+    SpawnFailed,
+    ReadFailed,
+}
+
+
+/// What one round counted; nothing here holds journal text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JournalCounts {
+    pub spooled: u64,
+    pub refused: u64,
+    pub oversized: u64,
+    pub no_cursor: u64,
+    pub spool_full: u64,
+    pub deadline: u64,
+    pub seek_failed: u64,
+    pub spawn_failed: u64,
+    pub exit_failed: u64,
+    pub overrun: u64,
+    pub read_failed: u64,
+    pub cursor_invalid: u64,
+    pub no_progress: u64,
+}
+
+
+/// The faulty states already logged, so a state is logged on entry and exit only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JournalMemory {
+    pub seek_failed: bool,
+    pub spawn_failed: bool,
+    pub no_progress: bool,
+}
+
+
+/// Where the journald source reads and writes; `run` is injected, the program path is a constant of `journal.rs`.
+#[derive(Clone, Debug)]
+pub struct JournalEnv {
+    pub program: PathBuf,
+    pub spool: PathBuf,
+    pub sending: PathBuf,
+    pub cursor_file: PathBuf,
+    pub state: Arc<StateDir>,
+    pub lock: SpoolLock,
+    pub line_limit: usize,
+    pub run: JournalRunFn,
+    pub spawn: SpawnFn,
+}
+
+
+/// Where the scan of one line stands: before the object, at a top-level key, inside a string or after the closing brace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScanPhase {
+    #[default]
+    KeyWanted,
+    InKey,
+    AfterKey,
+    ValueWanted,
+    InCursorValue,
+    Other,
+}
+
+
+/// The byte-by-byte state of one journal line: depth, string and escape state, the top-level key and the kept `__CURSOR` value (at most 256 bytes).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CursorScan {
+    pub depth: u32,
+    pub opened: bool,
+    pub closed: bool,
+    pub malformed: bool,
+    pub in_string: bool,
+    pub escaped: bool,
+    pub phase: ScanPhase,
+    pub key: Vec<u8>,
+    pub key_bad: bool,
+    pub cursor_key: bool,
+    pub cursor_keys: u32,
+    pub cursor_invalid: bool,
+    pub value: Vec<u8>,
+    pub value_bad: bool,
+    pub value_done: bool,
+}
+
+
+/// One line of a run as the reader saw it: the kept prefix, whether the rest was skipped, whether the newline arrived and the scanned cursor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JournalEntry {
+    pub kept: Vec<u8>,
+    pub too_long: bool,
+    pub complete: bool,
+    pub cursor: Option<String>,
+}
+
+
+/// A line being read: what is kept so far, the scan, whether a byte or the newline came, and a read error that ended it.
+#[derive(Debug, Default)]
+pub struct EntryRead {
+    pub entry: JournalEntry,
+    pub scan: CursorScan,
+    pub seen: bool,
+    pub ended: bool,
+    pub error: Option<std::io::Error>,
+}
+
+
+/// One round in progress: the mapped lines waiting for their append, the cursor of the last line seen and the one on disk.
+#[derive(Debug, Default)]
+pub struct JournalRound {
+    pub chunk: Vec<String>,
+    pub chunk_bytes: usize,
+    pub pending_cursor: Option<String>,
+    pub saved_cursor: Option<String>,
+    pub trailer: Option<String>,
+    pub lines: usize,
+    pub full: bool,
+    pub counts: JournalCounts,
 }
 
 
@@ -601,6 +787,8 @@ pub struct LinuxFile {
     pub updates: UpdateSettings,
     #[serde(default)]
     pub packages: PackagesSettings,
+    #[serde(default)]
+    pub journal: JournalSettings,
     #[serde(default)]
     pub osquery: OsquerySettings,
     #[serde(default)]

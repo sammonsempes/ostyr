@@ -405,6 +405,7 @@ fn a_producer_failing_after_the_probe_started_still_unloads_it_before_the_agent_
             probe: probe_until_stopped,
             spawn: hold_cursor_load,
             site: agent_linux::site_drain::production_site_config(),
+            journal: agent_linux::journal::run_journalctl,
         },
     ));
     assert!(matches!(ended, Err(SourceError::Cursor(_))));
@@ -440,6 +441,7 @@ async fn a_terminate_request_joins_the_probe_and_ends_the_agent_cleanly() -> Tes
             probe: probe_until_stopped,
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
+            journal: agent_linux::journal::run_journalctl,
         },
     )
     .await?;
@@ -549,6 +551,7 @@ async fn a_state_directory_thread_that_cannot_start_ends_the_agent_with_a_named_
             probe: probe_until_stopped,
             spawn: crate::spawn::refuse_the_state_open,
             site: agent_linux::site_drain::production_site_config(),
+            journal: agent_linux::journal::run_journalctl,
         },
     )
     .await;
@@ -581,6 +584,7 @@ async fn the_entry_point_drains_a_site_outbox_into_the_agent_spool() -> TestResu
             probe: probe_until_stopped,
             spawn: spawn_named,
             site: site_config,
+            journal: agent_linux::journal::run_journalctl,
         },
     )
     .await?;
@@ -593,5 +597,66 @@ async fn the_entry_point_drains_a_site_outbox_into_the_agent_spool() -> TestResu
         1
     );
     assert_eq!(crate::site_drain::events_len(&site, "syslog")?, 0);
+    Ok(())
+}
+
+
+const WIRED_CURSOR: &str = "s=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;i=9;b=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb;m=1;t=1;x=1";
+
+
+fn canned_journal(
+    _spec: &agent_linux::model::JournalSpec,
+    sink: &mut agent_linux::types::JournalSink<'_>,
+) -> Result<agent_linux::model::JournalEnd, SourceError> {
+    let line = format!(
+        r#"{{"__CURSOR":"{WIRED_CURSOR}","__REALTIME_TIMESTAMP":"1797096084055697","_TRANSPORT":"journal","MESSAGE":"through the entry point"}}"#
+    );
+    sink(crate::support::line_entry(line.as_bytes())?)?;
+    sink(crate::support::line_entry(format!("-- cursor: {WIRED_CURSOR}").as_bytes())?)?;
+    Ok(agent_linux::model::JournalEnd::Exited(Some(0)))
+}
+
+
+#[tokio::test]
+async fn the_entry_point_spools_journal_events_and_keeps_the_cursor_of_what_was_spooled() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let mut text = fs::read_to_string(&config)?;
+    text.push_str(
+        "journal:
+  enabled: true
+",
+    );
+    fs::write(&config, text)?;
+    run_linux_with(
+        &config,
+        1,
+        &|_| Box::pin(async {}),
+        no_systemctl,
+        std::future::pending(),
+        Injected {
+            probe: probe_until_stopped,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+            journal: canned_journal,
+        },
+    )
+    .await?;
+    let spooled = lines(&dir.path().join("spool"))?;
+    assert_eq!(
+        spooled
+            .iter()
+            .filter(|line| line.contains("through the entry point") && line.contains("journald.journal"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("cursor.journal-cursor"))?,
+        format!(
+            "{WIRED_CURSOR}
+"
+        )
+    );
     Ok(())
 }

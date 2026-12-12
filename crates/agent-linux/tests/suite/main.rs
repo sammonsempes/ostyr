@@ -15,6 +15,8 @@ mod follow;
 mod hostmetrics;
 mod identity;
 mod isolation;
+mod journal;
+mod journal_scan;
 #[cfg(target_os = "linux")]
 mod kill;
 mod metrics;

@@ -3,8 +3,8 @@ use crate::error::IsolationError;
 use crate::error::SensorError;
 use crate::error::SourceError;
 use crate::model::{
-    CommandSpec, Cursor, ExecProbeSettings, Failure, Follower, LinuxFile, MetricsSettings, OsquerySettings, Package, PackageList, PackageSkip,
-    PackagesSettings, Paths, SensorSettings, SourceSettings, StateDir, UpdateSettings,
+    CommandSpec, Cursor, ExecProbeSettings, Failure, Follower, JournalEnd, JournalSettings, JournalSpec, LinuxFile, MetricsSettings, OsquerySettings,
+    Package, PackageList, PackageSkip, PackagesSettings, Paths, SensorSettings, SourceSettings, StateDir, UpdateSettings,
 };
 use arc_swap::ArcSwap;
 use core_config::reload::ReloadEngine;
@@ -80,6 +80,17 @@ pub type SharedUpdates = Arc<ArcSwap<UpdateSettings>>;
 
 
 pub type SharedPackages = Arc<ArcSwap<PackagesSettings>>;
+
+
+pub type SharedJournal = Arc<ArcSwap<JournalSettings>>;
+
+
+/// Receives each line of a `journalctl` run; `Ok(false)` stops the run, an error ends it and is returned.
+pub type JournalSink<'sink> = dyn FnMut(crate::model::JournalEntry) -> Result<bool, SourceError> + 'sink;
+
+
+/// Runs `journalctl` for one round and feeds its lines to the sink; a test double injects canned lines and ends.
+pub type JournalRunFn = fn(&JournalSpec, &mut JournalSink<'_>) -> Result<JournalEnd, SourceError>;
 
 
 pub type SharedOsquery = Arc<ArcSwap<OsquerySettings>>;

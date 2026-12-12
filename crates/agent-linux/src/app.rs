@@ -8,20 +8,21 @@ use crate::exec_probe::{end_on_spool_error, run_exec_controller, spawn_thread, s
 use crate::file_canary::{open_canary, spawn_touch, CanaryEnv};
 use crate::file_events::own_process;
 use crate::hostmetrics::statvfs_path;
+use crate::journal::{run_journal, run_journalctl, JOURNALCTL_PATH, JOURNAL_CURSOR_SUFFIX};
 use crate::kill::{pid_namespace_inode, production_kill_env, read_self_cgroup_file};
 use crate::metrics::run_metrics;
-use crate::model::{LinuxFile, MetricsEnv, PackageEnv, Paths, StateDir, Totals, UpdateEnv, LINUX_MODULE, NFT_PATH, SYSTEMCTL_PATH};
+use crate::model::{JournalEnv, LinuxFile, MetricsEnv, PackageEnv, Paths, StateDir, Totals, UpdateEnv, LINUX_MODULE, NFT_PATH, SYSTEMCTL_PATH};
 use crate::nft::run_nft;
 use crate::packages::{run_packages, MAX_PACKAGE_EVENTS_PER_RUN, PACKAGES_COUNTER_SUFFIX};
 use crate::quarantine::{production_quarantine_env, protected_files};
 use crate::reboot::production_reboot_env;
 use crate::run::run_source;
 use crate::sensor::{monotonic_seconds, run_package_command, run_sensor, run_update_command, SensorEnv};
-use crate::settings::open_settings_engine;
+use crate::settings::{add_journal_subscriber, open_settings_engine};
 use crate::shell::{shell_dial, store_path, switch_fn, switch_path};
 use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
 use crate::stop::{consume_marker, production_stop_env};
-use crate::types::{ProbeFn, RunFn, SpoolLock};
+use crate::types::{JournalRunFn, ProbeFn, RunFn, SpoolLock};
 use crate::updates::{run_updates, APT_LISTS_DIR, COUNTER_SUFFIX, MAX_UPDATE_EVENTS_PER_RUN};
 use agent_channel::agent_app::{load_agent_file, now_seconds, run_agent, AgentFile};
 use agent_channel::app::{debounce, keep_signals, reload_context, shared_log_audit};
@@ -127,6 +128,7 @@ pub struct Injected {
     pub probe: ProbeFn,
     pub spawn: SpawnFn,
     pub site: SiteConfig,
+    pub journal: JournalRunFn,
 }
 
 
@@ -145,6 +147,7 @@ pub async fn run_linux(path: &Path, max_polls: u64, pause: &PauseFn, run: RunFn)
             probe: PRODUCTION_PROBE,
             spawn: spawn_named,
             site: production_site_config(),
+            journal: run_journalctl,
         },
     )
     .await
@@ -160,15 +163,16 @@ pub async fn run_linux_with(
     terminate: impl Future<Output = ()>,
     injected: Injected,
 ) -> Result<Totals, SourceError> {
-    let Injected { probe, spawn, site } = injected;
+    let Injected { probe, spawn, site, journal } = injected;
     let file = load_file::<LinuxFile>(path)?;
     let agent = load_agent_file(&file.agent_file)?;
     let dirs = open_spool_dirs(&agent)?;
     let _audit_dir = open_parent(&file.audit_file)?;
     let log = Arc::new(open_file_log(&file.audit_file)?);
     let context = reload_context(path, LINUX_MODULE, &agent.tenant, "agent-linux-reload");
-    let (engine, shared, sensor_settings, update_settings, _osquery, metrics_settings, exec_probe_settings, package_settings) =
+    let (mut engine, shared, sensor_settings, update_settings, _osquery, metrics_settings, exec_probe_settings, package_settings) =
         open_settings_engine(path.to_path_buf(), shared_log_audit(&log), context)?;
+    let journal_settings = add_journal_subscriber(&mut engine);
     let reloadable = Arc::new(engine);
     let _watch = watch_files(Arc::clone(&reloadable), std::slice::from_ref(&path.to_path_buf()), debounce())?;
     let _signals = keep_signals(Arc::clone(&reloadable))?;
@@ -259,6 +263,9 @@ pub async fn run_linux_with(
     let site_state = StateDir {
         handle: state.handle.try_clone()?,
     };
+    let journal_state = StateDir {
+        handle: state.handle.try_clone()?,
+    };
     let channel_addresses = endpoint_addresses(&agent)?;
     let kill_env = production_kill_env(read_self_cgroup_file);
     let reboot_env = production_reboot_env();
@@ -335,6 +342,30 @@ pub async fn run_linux_with(
         .await
         .map(|_| ())
     };
+    let journal_env = JournalEnv {
+        program: PathBuf::from(JOURNALCTL_PATH),
+        spool: paths.spool.clone(),
+        sending: paths.sending.clone(),
+        cursor_file: suffixed(&file.cursor_file, JOURNAL_CURSOR_SUFFIX),
+        state: Arc::new(journal_state),
+        lock: Arc::clone(&paths.lock),
+        line_limit: line_limit(&agent),
+        run: journal,
+        spawn,
+    };
+    let journal_source = async {
+        run_journal(
+            &journal_settings,
+            &shared,
+            &journal_env,
+            max_polls,
+            pause,
+            &monotonic_seconds,
+            &now_seconds,
+        )
+        .await
+        .map(|_| ())
+    };
     let metrics_env = MetricsEnv {
         root: PathBuf::from(SYSTEM_ROOT),
         spool: paths.spool.clone(),
@@ -393,12 +424,25 @@ pub async fn run_linux_with(
         end_on_spool_error(ended)?;
         Ok::<(), SourceError>(())
     };
-    let producers = async { tokio::try_join!(source, cycles, sensor, updates, packages, metrics, shell, exec_probe, site_drain) };
+    let producers = async {
+        tokio::try_join!(
+            source,
+            cycles,
+            sensor,
+            updates,
+            packages,
+            journal_source,
+            metrics,
+            shell,
+            exec_probe,
+            site_drain
+        )
+    };
     let outcome = run_with_admin(producers, admin, until_end(terminate, &stop_env.end_requested), &stopping).await;
     let stopped = stop_exec_controller(controller, &exec_env, exec_audit.as_ref(), pause).await;
     let stop_result = end_on_spool_error(stopped);
     let finished = match outcome {
-        Some(joined) => joined.map(|(totals, runs, (), (), (), (), _handled, (), ())| Totals { agent_runs: runs, ..totals }),
+        Some(joined) => joined.map(|(totals, runs, (), (), (), (), (), _handled, (), ())| Totals { agent_runs: runs, ..totals }),
         None => {
             tracing::info!("terminated, the agent stops");
             Ok(Totals::default())
