@@ -176,3 +176,7 @@ pub type SettingsFn = Arc<dyn Fn() -> FetchSettings + Send + Sync>;
 
 /// The signature of `intel_feeds::read::collect_iocs_timed`, injected so a test needs no ClickHouse.
 pub type CollectFn = fn(&ClickhouseConfig, OffsetDateTime, ReadCaps, &ElapsedFn) -> Result<Collected, ReadError>;
+
+
+/// Builds the service runtime with the given number of workers.
+pub type RuntimeFn = fn(usize) -> io::Result<tokio::runtime::Runtime>;

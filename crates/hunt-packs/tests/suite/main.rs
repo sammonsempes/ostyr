@@ -24,6 +24,7 @@ mod publish_pg;
 mod reconnect;
 mod run;
 mod run_cli;
+mod runtime;
 #[path = "../common/sample.rs"]
 mod sample;
 mod schedule;
