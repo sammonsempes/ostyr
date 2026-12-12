@@ -39,3 +39,7 @@ pub type SnapshotFn = fn(&crate::serve::Runtime) -> Result<crate::serve::Snapsho
 
 /// Returns the 65-byte uncompressed public point of a fresh P-256 key whose private half is already dropped; a test injects a fixed one.
 pub type PublicKeyFn = fn() -> Result<[u8; crate::limits::POINT_BYTES], crate::error::CliError>;
+
+
+/// Builds the multi-thread runtime for a worker count; production passes the core-config checked builder, a test one that refuses.
+pub type RuntimeFn = fn(usize) -> std::io::Result<tokio::runtime::Runtime>;

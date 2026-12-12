@@ -5,6 +5,7 @@ pub mod cli;
 pub mod code;
 pub mod decoy;
 pub mod drift;
+pub mod entry;
 pub mod error;
 pub mod finish;
 pub mod limits;
