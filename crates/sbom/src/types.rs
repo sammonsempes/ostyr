@@ -33,3 +33,20 @@ pub type DeadlineFn = fn(&std::path::Path) -> bool;
 
 
 pub type HttpFn = dyn Fn(&crate::model::HttpRequest) -> Result<crate::model::HttpResponse, BoxError> + Send + Sync;
+
+
+pub type DiffFn = fn(
+    &crate::model::Store,
+    &core_pg::scope::TenantScope,
+    &crate::model::DocumentMeta,
+    &crate::model::DocumentMeta,
+    &TrustedKeys,
+    u64,
+    &crate::model::Limits,
+) -> Result<crate::model::DiffReport, crate::error::StoreError>;
+
+
+pub type NowFn = fn() -> u64;
+
+
+pub type TenantsInFlight = Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>;

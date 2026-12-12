@@ -181,3 +181,9 @@ pub const HTTP_OK_LAST: u16 = 299;
 
 
 pub const NO_REDIRECTS: u32 = 0;
+
+
+pub const HTTP_NOT_FOUND: u16 = 404;
+
+
+pub const KEY_ID_FIELD: &str = "key id";

@@ -1,5 +1,7 @@
 //! CycloneDX and SPDX SBOM components, conversion to vuln-match packages and diff.
 
+pub mod api;
+pub mod api_model;
 pub mod convert;
 pub mod diff;
 pub mod error;

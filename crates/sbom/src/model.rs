@@ -71,6 +71,25 @@ pub struct SbomDiff {
 }
 
 
+/// What one verified document held and what its parse skipped or could not map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SideCounts {
+    pub components: usize,
+    pub skipped: usize,
+    pub bad_purls: usize,
+    pub unmapped: usize,
+    pub extra_purls: usize,
+}
+
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffReport {
+    pub diff: SbomDiff,
+    pub old: SideCounts,
+    pub new: SideCounts,
+}
+
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameKind {
     Root,
