@@ -29,6 +29,8 @@ pub fn tally(totals: Totals, outcome: Result<Report, SourceError>) -> Totals {
                 unknown: totals.unknown + report.unknown,
                 oversized: totals.oversized + report.oversized,
                 fim: totals.fim + report.fim,
+                collapsed: totals.collapsed + report.collapsed,
+                dedup_table_full: totals.dedup_table_full + report.dedup_table_full,
                 rotations: totals.rotations + u64::from(report.rotated),
                 waiting: report.missing,
                 refused: false,
