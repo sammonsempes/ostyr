@@ -6,7 +6,7 @@ use crate::error::{InventoryStoreError, RoundError};
 use crate::model::{CertRecord, ScanOutcome, Source, SourceKind, StoreCounts, StoreLimits};
 use crate::scan::{scan, ScanSettings, MAX_DEPTH_CEILING, MAX_ROOTS};
 use crate::store::{probe_store, store_records, DEFAULT_LIMITS, MIGRATIONS, MIGRATION_NAMESPACE, SOURCE_EXTRA_BYTES};
-use crate::types::{InterruptFn, InterruptWait, ReloadSignals, ServiceFuture, StopWatchFn, WaitFn};
+use crate::types::{InterruptFn, InterruptWait, ReloadSignals, ScanFn, ServiceFuture, StopWatchFn, WaitFn};
 use alerts::error::StoreError;
 use alerts::pg::pg_executor;
 use alerts::store::{MIGRATIONS as ALERT_MIGRATIONS, MIGRATION_NAMESPACE as ALERT_NAMESPACE};
@@ -21,7 +21,8 @@ use core_config::heartbeat::{
 use core_config::load::load_file;
 use core_config::parse::read_file;
 use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
-use core_config::types::{ConfigState, LoaderFn, SharedAuditFn};
+use core_config::thread::{spawn_job_named, thread_refused};
+use core_config::types::{ConfigState, JobSpawnFn, LoaderFn, SharedAuditFn};
 use core_config::watch::{stop_watcher, watch_files};
 use core_pg::connect::connect;
 use core_pg::error::PgError;
@@ -40,11 +41,14 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use time::OffsetDateTime;
-use tokio::task::spawn_blocking;
+use tokio::sync::oneshot::channel;
 use tracing::{error, info, warn};
 
 
 const USAGE: &str = "usage: ostyr-certs <settings.yaml>";
+
+
+const SCAN_THREAD: &str = "cert-scan";
 
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -409,7 +413,19 @@ pub async fn start(settings_file: &Path, rounds: u64, interrupt: InterruptFn, wa
     let settings_watch = watch_files(Arc::clone(&engine), &[settings_file.to_path_buf(), pg_file], DEBOUNCE)?;
     let _settings_signals = keep_signals(reload_signals, &engine);
     let stop_watch: StopWatchFn = Box::new(move || stop_watcher(settings_watch));
-    serve_then_quiesce(stop_watch, rounds, &engine, &pg, wait, interrupt, &mut interrupted).await
+    serve_then_quiesce(
+        stop_watch,
+        rounds,
+        &engine,
+        &pg,
+        Hooks {
+            wait,
+            interrupt,
+            spawn: spawn_job_named,
+        },
+        &mut interrupted,
+    )
+    .await
 }
 
 
@@ -419,11 +435,10 @@ pub async fn serve_then_quiesce(
     rounds: u64,
     engine: &ReloadEngine<CertSettings>,
     pg: &PgSettings,
-    wait: WaitFn,
-    interrupt: InterruptFn,
+    hooks: Hooks,
     interrupted: &mut InterruptWait,
 ) -> Result<(), Box<dyn Error>> {
-    let served = serve(rounds, engine, pg, wait, interrupt, interrupted).await;
+    let served = serve(rounds, engine, pg, hooks, interrupted).await;
     stop_watch();
     drop(engine.gate.lock().unwrap_or_else(PoisonError::into_inner));
     served
@@ -434,8 +449,7 @@ pub async fn serve(
     rounds: u64,
     engine: &ReloadEngine<CertSettings>,
     pg: &PgSettings,
-    wait: WaitFn,
-    interrupt: InterruptFn,
+    hooks: Hooks,
     interrupted: &mut InterruptWait,
 ) -> Result<(), Box<dyn Error>> {
     let first = current_config(engine);
@@ -456,13 +470,13 @@ pub async fn serve(
                 verdict: VerdictState::default(),
             };
             touch_heartbeat(&mut heartbeat);
-            run_rounds(rounds, engine, pg, &scope, Hooks { wait, interrupt }, interrupted, &mut heartbeat).await
+            run_rounds(rounds, engine, pg, &scope, hooks, interrupted, &mut heartbeat).await
         }
     }
 }
 
 
-/// Runs the future on its own runtime, then gives a blocking scan stuck on a dead mount `grace` to finish before it is abandoned.
+/// Runs the future on its own runtime, then gives the runtime `grace` to wind down; the detached scan thread is never waited for.
 pub fn block_on_with_grace(future: ServiceFuture<'_>, grace: Duration) -> Result<(), Box<dyn Error>> {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let result = runtime.block_on(future);
@@ -508,6 +522,7 @@ pub async fn finish_round(round: &mut Pin<Box<impl Future<Output = Result<RoundR
 
 /// One round raced against the interrupt; the answer is whether the interrupt ended the service.
 pub async fn round_until_interrupt(
+    spawn: JobSpawnFn,
     pg: &PgSettings,
     scope: &TenantScope,
     live: &CertSettings,
@@ -515,7 +530,7 @@ pub async fn round_until_interrupt(
     interrupt: InterruptFn,
     interrupted: &mut InterruptWait,
 ) -> Result<bool, Box<dyn Error>> {
-    let mut round = Box::pin(one_round_recorded(pg, scope, live, record));
+    let mut round = Box::pin(one_round_spawned(spawn, pg, scope, live, record));
     let ended = tokio::select! {
         biased;
         result = &mut round => RoundEnd::Finished(Box::new(result)),
@@ -540,6 +555,7 @@ pub async fn round_until_interrupt(
 pub struct Hooks {
     pub wait: WaitFn,
     pub interrupt: InterruptFn,
+    pub spawn: JobSpawnFn,
 }
 
 
@@ -598,7 +614,7 @@ pub async fn run_rounds(
     while !stopped && done < rounds.min(ROUNDS) {
         let live = current_config(engine);
         let record = Mutex::new(round_start());
-        stopped = round_until_interrupt(pg, scope, &live, &record, hooks.interrupt, interrupted).await?;
+        stopped = round_until_interrupt(hooks.spawn, pg, scope, &live, &record, hooks.interrupt, interrupted).await?;
         done += 1;
         if !stopped {
             let finished = *record.lock().unwrap_or_else(PoisonError::into_inner);
@@ -687,7 +703,8 @@ pub fn outcome_unknown(error: &InventoryStoreError) -> bool {
 /// A fixed class of a failed round: a store that stopped waiting may have committed, so it is `UNKNOWN_CLASS`, never "failed".
 pub fn failure_class(failure: &RoundError) -> &'static str {
     match failure {
-        RoundError::Scan(_) => "scan_task",
+        RoundError::ScanRefused(_) => "scan_refused",
+        RoundError::ScanLost => "scan_lost",
         RoundError::Pg(_) => "connect",
         RoundError::Store { source, .. } if outcome_unknown(source) => UNKNOWN_CLASS,
         RoundError::Alerts { source, .. } if outcome_unknown(source) => UNKNOWN_CLASS,
@@ -702,7 +719,7 @@ pub fn progress_of(failure: &RoundError) -> (Option<usize>, StoreCounts) {
     match failure {
         RoundError::Store { path_index, counts, .. } => (Some(*path_index), *counts),
         RoundError::Alerts { counts, .. } => (None, *counts),
-        RoundError::Scan(_) | RoundError::Pg(_) => (Some(0), StoreCounts::default()),
+        RoundError::ScanRefused(_) | RoundError::ScanLost | RoundError::Pg(_) => (Some(0), StoreCounts::default()),
     }
 }
 
@@ -811,8 +828,50 @@ pub async fn one_round(pg: &PgSettings, scope: &TenantScope, live: &CertSettings
 }
 
 
-/// One scan of the roots on the blocking pool, then one sighting per (certificate, path) stored for the tenant; a refused connect and every statement are recorded.
+/// One round on the production thread spawn.
 pub async fn one_round_recorded(
+    pg: &PgSettings,
+    scope: &TenantScope,
+    live: &CertSettings,
+    record: &Mutex<RoundRecord>,
+) -> Result<RoundReport, RoundError> {
+    one_round_spawned(spawn_job_named, pg, scope, live, record).await
+}
+
+
+/// A scan result nobody reads (the round future was dropped) is logged, never discarded silently.
+pub fn note_scan_delivery(delivered: bool) {
+    if !delivered {
+        warn!("a scan result was dropped, nobody waits for it");
+    }
+}
+
+
+/// A scan thread that ended without sending panicked: no panic text reaches `tracing`, the default panic hook still prints it to stderr.
+pub fn scan_lost<Cause>(_closed: Cause) -> RoundError {
+    warn!("the scan thread ended without a result");
+    RoundError::ScanLost
+}
+
+
+/// Runs the scan on a named thread from `spawn`; a refused spawn or a lost job is a named error, never a panic.
+pub async fn scan_on_thread(spawn: JobSpawnFn, scan_settings: ScanSettings) -> Result<ScanOutcome, RoundError> {
+    scan_job_on_thread(spawn, scan, scan_settings).await
+}
+
+
+/// The same with the scan function injected, so a test can make the job panic.
+pub async fn scan_job_on_thread(spawn: JobSpawnFn, work: ScanFn, scan_settings: ScanSettings) -> Result<ScanOutcome, RoundError> {
+    let (sender, receiver) = channel::<ScanOutcome>();
+    let job = Box::new(move || note_scan_delivery(sender.send(work(&scan_settings)).is_ok()));
+    spawn(SCAN_THREAD, job).map_err(|error| RoundError::ScanRefused(thread_refused(SCAN_THREAD, error)))?;
+    receiver.await.map_err(scan_lost)
+}
+
+
+/// One scan of the roots on a named thread, then one sighting per (certificate, path) stored for the tenant; a refused connect and every statement are recorded.
+pub async fn one_round_spawned(
+    spawn: JobSpawnFn,
     pg: &PgSettings,
     scope: &TenantScope,
     live: &CertSettings,
@@ -824,7 +883,7 @@ pub async fn one_round_recorded(
         ..ScanSettings::default()
     };
     let max_files = scan_settings.max_files;
-    let outcome = spawn_blocking(move || scan(&scan_settings)).await?;
+    let outcome = scan_on_thread(spawn, scan_settings).await?;
     outcome.errors.iter().for_each(|text| warn!(text = text.as_str(), "scan error"));
     let client = connect(pg).await.inspect_err(|_| note_statement::<(), ()>(record, &Err(())))?;
     let exec = recording_executor(pg_executor(&client, Duration::from_secs(live.deadline_seconds)), record);

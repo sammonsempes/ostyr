@@ -15,6 +15,10 @@ pub type ListFn = Arc<dyn Fn(TenantScope, ListRequest) -> ApiFuture<CertPage> + 
 pub type GetFn = Arc<dyn Fn(TenantScope, String) -> ApiFuture<Option<CertDetail>> + Send + Sync>;
 
 
+/// The scan of one round.
+pub type ScanFn = fn(&crate::scan::ScanSettings) -> crate::model::ScanOutcome;
+
+
 pub type InterruptWait = Pin<Box<dyn Future<Output = std::io::Result<()>>>>;
 
 
