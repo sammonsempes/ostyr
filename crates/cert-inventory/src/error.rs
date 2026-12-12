@@ -126,8 +126,10 @@ pub enum FetchError {
 
 #[derive(Debug, Error)]
 pub enum RoundError {
-    #[error("the scan task failed: {0}")]
-    Scan(#[from] tokio::task::JoinError),
+    #[error("the scan thread was refused: {0}")]
+    ScanRefused(#[from] core_config::thread::ThreadRefused),
+    #[error("the scan thread ended without a result")]
+    ScanLost,
     #[error("database: {0}")]
     Pg(#[from] core_pg::error::PgError),
     #[error("store of path {path_index}: {source}")]
