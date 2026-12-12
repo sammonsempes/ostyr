@@ -33,6 +33,7 @@ pub fn validate_settings(settings: &GatewaySettings) -> Result<(), SettingsError
     check_range("ping_interval_ms", settings.ping_interval_ms, LIMIT_MS)?;
     check_range("max_in_flight_batches", settings.max_in_flight_batches as u64, LIMIT_COUNT as u64)?;
     check_range("max_events_per_batch", settings.max_events_per_batch as u64, LIMIT_COUNT as u64)?;
+    check_range("max_orders_fetches", settings.max_orders_fetches as u64, LIMIT_COUNT as u64)?;
     check_range("backoff_initial_ms", settings.backoff_initial_ms, LIMIT_MS)?;
     check_range("backoff_max_ms", settings.backoff_max_ms, LIMIT_MS)?;
     check_order(
@@ -65,6 +66,7 @@ pub fn settings_state(settings: &GatewaySettings) -> ConfigState {
         ("ping_interval_ms", settings.ping_interval_ms.to_string()),
         ("max_in_flight_batches", settings.max_in_flight_batches.to_string()),
         ("max_events_per_batch", settings.max_events_per_batch.to_string()),
+        ("max_orders_fetches", settings.max_orders_fetches.to_string()),
         ("backoff_initial_ms", settings.backoff_initial_ms.to_string()),
         ("backoff_max_ms", settings.backoff_max_ms.to_string()),
     ]

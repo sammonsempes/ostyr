@@ -1097,6 +1097,7 @@ async fn every_refusal_kind_increments_its_own_counter() -> TestResult {
             backing_off: 0,
             events_not_an_object: 1,
             events_too_large: 1,
+            ..RefusalCounts::default()
         }
     );
     Ok(())

@@ -32,6 +32,10 @@ pub enum GatewayError {
     NotAnObject { category: Category, line: usize, column: usize },
     #[error("an event could not be re-encoded with the identity tenant ({category:?} at line {line} column {column})")]
     Encode { category: Category, line: usize, column: usize },
+    #[error("the orders stream could not be read")]
+    OrdersFailed,
+    #[error("the orders stream answered with a message that does not match the request")]
+    OrdersReply,
     #[error("NATS refused or did not confirm an event: {0}")]
     Publish(PublishErrorKind),
     #[error(transparent)]
