@@ -26,6 +26,8 @@ pub mod report;
 #[cfg(unix)]
 pub mod run;
 #[cfg(unix)]
+pub mod serve;
+#[cfg(unix)]
 pub mod settings;
 pub mod store;
 pub mod text;
