@@ -313,6 +313,21 @@ fn a_run_end_after_now_is_not_fresh() -> TestResult {
 
 
 #[test]
+fn a_run_ending_exactly_now_is_fresh() -> TestResult {
+    let packs = numbered(TEN);
+    let runs: Vec<RunRow> = packs
+        .iter()
+        .map(|pack| run(&pack.id, if pack.id == "p0" { NOW } else { NOW - HOUR }))
+        .collect();
+    let findings = vec![found("p0", 1)];
+    let report = report_of(&packs, &runs, &findings)?;
+    let result = outcome(&set_of(packs.clone(), 0), &report)?;
+    assert_eq!(value_of(&result)?, ALL);
+    Ok(())
+}
+
+
+#[test]
 fn the_loudest_refusal_comes_first() -> TestResult {
     let packs = numbered(TEN);
     let none = outcome(&set_of(Vec::new(), 1), &report_of(&[], &[], &[])?)?;
