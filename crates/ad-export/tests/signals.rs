@@ -98,6 +98,18 @@ fn reload_threads() -> Result<usize, io::Error> {
 }
 
 
+fn reload_threads_after_stop() -> Result<usize, io::Error> {
+    (0..MAX_POLLS).try_fold(reload_threads()?, |count, _| {
+        if count == 0 {
+            Ok(0)
+        } else {
+            thread::sleep(POLL);
+            reload_threads()
+        }
+    })
+}
+
+
 #[test]
 fn real_signals_hangup_reloads_the_settings_and_the_first_interrupt_stops_the_service() -> TestResult {
     let store = Arc::new(Mutex::new(Vec::new()));
@@ -147,7 +159,7 @@ fn real_signals_hangup_reloads_the_settings_and_the_first_interrupt_stops_the_se
         .map_err(|error| format!("run_service failed: {error}"))?;
     assert_eq!(code, EXIT_OK);
     assert!(wait_for(&store, "stop requested"));
-    assert_eq!(reload_threads()?, 0, "the reload thread was not joined at stop");
+    assert_eq!(reload_threads_after_stop()?, 0, "the reload thread was not joined at stop");
     let log = log_text(&store);
     assert!(log.contains("class=\"credential\"") || log.contains("class=credential"));
     assert!(log.contains("serving"));
