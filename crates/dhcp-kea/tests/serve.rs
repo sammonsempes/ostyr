@@ -1923,3 +1923,157 @@ fn the_round_key_shows_the_absolute_lease_path_and_a_path_without_one_as_written
     assert!(captured_text(&capture)?.contains("no absolute form"));
     Ok(())
 }
+
+
+const HISTORY_DOWN_ROUNDS: usize = 3;
+
+
+const READABLE: usize = 9_000;
+
+
+fn flaky<'a>(
+    store: &'a Recorder,
+    alerted: &'a BTreeSet<String>,
+    history_down: &'a AtomicUsize,
+    insert_fails_at: Option<(&'a AtomicUsize, usize)>,
+) -> impl Fn(TenantScope, &'static str, Vec<String>) -> RowFuture<'a> + 'a {
+    let inner = alerted_executor(store, alerted);
+    move |scope, sql, params| -> RowFuture<'a> {
+        let history_refused = sql == STORE_SQL
+            && history_down
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+                .is_ok();
+        let insert_refused = sql == INSERT_SQL && insert_fails_at.is_some_and(|(seen, nth)| seen.fetch_add(1, Ordering::SeqCst) == nth);
+        if history_refused || insert_refused {
+            Box::pin(ready(Err(PgError::InvalidTenant)))
+        } else {
+            inner(scope, sql, params)
+        }
+    }
+}
+
+
+struct Drive {
+    errors: Vec<bool>,
+    waiting: Vec<usize>,
+    unstored: Vec<usize>,
+    statements: Vec<Statement>,
+}
+
+
+async fn drive(path: &Path, history_down: usize, rounds: usize) -> Result<Drive, Box<dyn std::error::Error>> {
+    let scope = tenant_scope("acme")?;
+    let store = recorder(false);
+    let alerted = BTreeSet::new();
+    let down = AtomicUsize::new(history_down);
+    let exec = flaky(&store, &alerted, &down, None);
+    let known = known_of(&[]);
+    let limits = Limits::default();
+    let mut follower = Follower::default();
+    let mut errors = Vec::new();
+    let mut waiting = Vec::new();
+    let mut unstored = Vec::new();
+    for _round in 0..rounds {
+        let outcome = run_round(&exec, &scope, &known, &mut follower, (path, &limits, NOW)).await;
+        errors.push(matches!(outcome, Err(RoundError::History(_))));
+        waiting.push(follower.waiting.len());
+        unstored.push(follower.unstored.len());
+    }
+    let statements = seen_sql(&store)?.into_iter().filter(|found| found.sql != STORE_SQL).collect();
+    Ok(Drive {
+        errors,
+        waiting,
+        unstored,
+        statements,
+    })
+}
+
+
+#[tokio::test]
+async fn a_history_that_fails_three_times_alerts_and_drops_exactly_as_a_healthy_one_does() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("leases.csv");
+    let mut text = lines(&[HEADER]);
+    text.push_str(&(0..READABLE).map(|index| format!("{}\n", row_at(index))).collect::<String>());
+    fs::write(&path, text)?;
+    let rounds = HISTORY_DOWN_ROUNDS + 1;
+    let healthy = drive(&path, 0, rounds).await?;
+    let failing = drive(&path, HISTORY_DOWN_ROUNDS, rounds).await?;
+    assert_eq!(failing.errors, vec![true, true, true, false]);
+    assert_eq!(failing.unstored, vec![READABLE, READABLE, READABLE, 0]);
+    assert_eq!(failing.waiting, healthy.waiting);
+    assert_eq!(failing.waiting.first(), Some(&(BURST / TWO)));
+    let comparable =
+        |run: &Drive| -> Vec<(String, Vec<String>)> { run.statements.iter().map(|found| (found.sql.clone(), found.params.clone())).collect() };
+    assert_eq!(comparable(&failing), comparable(&healthy));
+    let losses = failing
+        .statements
+        .iter()
+        .filter(|found| found.sql == INSERT_SQL)
+        .flat_map(|found| found.params.iter())
+        .filter(|param| param.contains(DROPPED_RULE_ID))
+        .count();
+    assert_eq!(losses, 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn while_leases_are_unstored_the_file_is_not_read_and_nothing_is_alerted_twice() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("leases.csv");
+    fs::write(&path, lines(&[HEADER, KNOWN_ROW, UNKNOWN_ROW]))?;
+    let scope = tenant_scope("acme")?;
+    let store = recorder(false);
+    let down = AtomicUsize::new(TWO);
+    let alerted = BTreeSet::new();
+    let exec = flaky(&store, &alerted, &down, None);
+    let known = known_of(&[KNOWN_MAC]);
+    let limits = Limits::default();
+    let mut follower = Follower::default();
+    let first = run_round(&exec, &scope, &known, &mut follower, (&path, &limits, NOW)).await;
+    assert!(matches!(first, Err(RoundError::History(_))));
+    assert_eq!((follower.pending.len(), follower.unstored.len()), (0, TWO));
+    let mut file = fs::OpenOptions::new().append(true).open(&path)?;
+    io::Write::write_all(&mut file, lines(&[THIRD_ROW]).as_bytes())?;
+    let second = run_round(&exec, &scope, &known, &mut follower, (&path, &limits, NOW)).await;
+    assert!(matches!(second, Err(RoundError::History(_))));
+    assert_eq!((follower.pending.len(), follower.unstored.len()), (0, TWO));
+    let third = run_round(&exec, &scope, &known, &mut follower, (&path, &limits, NOW)).await?;
+    assert_eq!((third.leases, follower.unstored.len()), (0, 0));
+    let fourth = run_round(&exec, &scope, &known, &mut follower, (&path, &limits, NOW)).await?;
+    assert_eq!(fourth.leases, 1);
+    let mac_alerts = seen_sql(&store)?
+        .into_iter()
+        .filter(|found| found.sql == INSERT_SQL)
+        .flat_map(|found| found.params)
+        .filter(|param| param.contains(UNKNOWN_MAC))
+        .count();
+    assert_eq!(mac_alerts, 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_alert_step_that_fails_midway_moves_nothing_even_when_the_history_failed_too() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("leases.csv");
+    let mut text = lines(&[HEADER]);
+    text.push_str(&(0..READABLE).map(|index| format!("{}\n", row_at(index))).collect::<String>());
+    fs::write(&path, text)?;
+    let scope = tenant_scope("acme")?;
+    let store = recorder(false);
+    let alerted = BTreeSet::new();
+    let down = AtomicUsize::new(1);
+    let inserts = AtomicUsize::new(0);
+    let exec = flaky(&store, &alerted, &down, Some((&inserts, 1)));
+    let mut follower = Follower::default();
+    let failed = run_round(&exec, &scope, &known_of(&[]), &mut follower, (&path, &Limits::default(), NOW)).await;
+    assert!(matches!(failed, Err(RoundError::History(_))), "{failed:?}");
+    assert_eq!(
+        (follower.pending.len(), follower.unstored.len(), follower.waiting.len()),
+        (READABLE, 0, 0)
+    );
+    assert_eq!(follower.key.round, 0);
+    Ok(())
+}
