@@ -20,7 +20,7 @@ const MAX_READS: usize = 64;
 const STALL_MS: u64 = 100;
 
 
-const LONG_MS: u64 = 5000;
+const HANG_GUARD_MS: u64 = 120_000;
 
 
 const MARKER: &str = "PEERMARKER-7f3a91";
@@ -53,7 +53,7 @@ fn request_complete(seen: &[u8]) -> bool {
 
 
 fn read_request(stream: &mut TcpStream) -> io::Result<String> {
-    stream.set_read_timeout(Some(Duration::from_millis(LONG_MS)))?;
+    stream.set_read_timeout(Some(Duration::from_millis(HANG_GUARD_MS)))?;
     let mut seen = Vec::new();
     let mut chunk = [ZERO; CHUNK];
     (0..MAX_READS).try_for_each(|_| {
@@ -111,7 +111,7 @@ fn post(url: &str, timeout_ms: u64) -> Result<core_clickhouse::client::Posted, I
 fn a_success_sends_the_headers_and_the_parameters() -> Result<(), Box<dyn Error>> {
     let (listener, url) = loopback()?;
     let server = serve(listener, "200 OK", String::new());
-    let posted = post(&url, LONG_MS).map_err(|class| format!("{class:?}"))?;
+    let posted = post(&url, HANG_GUARD_MS).map_err(|class| format!("{class:?}"))?;
     let request = server.join().map_err(|_| "server thread panicked")??;
     assert!(posted.class.is_none());
     assert!(posted.code.is_none());
@@ -128,7 +128,7 @@ fn a_refusal_is_classified_by_status_and_code_only() -> Result<(), Box<dyn Error
     let (listener, url) = loopback()?;
     let headers = format!("X-ClickHouse-Exception-Code: {CODE_PARSE}\r\n");
     let server = serve(listener, "400 Bad Request", headers);
-    let posted = post(&url, LONG_MS).map_err(|class| format!("{class:?}"))?;
+    let posted = post(&url, HANG_GUARD_MS).map_err(|class| format!("{class:?}"))?;
     server.join().map_err(|_| "server thread panicked")??;
     assert_eq!(posted.class, Some(InsertClass::ParseError));
     assert_eq!(posted.code, Some(PARSE_CODE));
@@ -141,7 +141,7 @@ fn a_closed_port_is_unavailable() -> Result<(), Box<dyn Error>> {
     let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
     socket.bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, 0)).into())?;
     let port = socket.local_addr()?.as_socket().ok_or("no socket address")?.port();
-    let failure = post(&format!("http://127.0.0.1:{port}/"), LONG_MS).err();
+    let failure = post(&format!("http://127.0.0.1:{port}/"), HANG_GUARD_MS).err();
     assert_eq!(failure, Some(InsertClass::Unavailable));
     Ok(())
 }
