@@ -364,3 +364,11 @@ pub type Resolved = (&'static crate::site_drain::SiteKind, Result<Option<u32>, F
 
 /// Builds the multi-thread runtime of the service for a worker count; production passes the core-config checked build.
 pub type RuntimeFn = fn(usize) -> std::io::Result<tokio::runtime::Runtime>;
+
+
+/// The SHA-256 of an event JSON with its time replaced by the epoch.
+pub const DEDUP_KEY_BYTES: usize = 32;
+
+
+/// The key of a dedup group.
+pub type DedupKey = [u8; DEDUP_KEY_BYTES];

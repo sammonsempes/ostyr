@@ -4,6 +4,7 @@ use crate::support::{
 };
 use crate::types::TestResult;
 use agent_linux::cursor::{read_cursor, write_cursor};
+use agent_linux::dedup::DedupTable;
 use agent_linux::error::SourceError;
 use agent_linux::follow::{file_len, log_states, open_export, poll_stepped, settle_pass, track, Pass, NOT_REGULAR_FILE};
 use agent_linux::model::{Cursor, Follower, Notes, Paths, Report, SourceSettings, Stop};
@@ -492,7 +493,8 @@ fn a_state_is_logged_on_entry_and_exit_with_its_poll_count() -> TestResult {
         notes,
         Notes {
             full_polls: TWO,
-            unusable_polls: TWO
+            unusable_polls: TWO,
+            dedup_full_polls: 0
         }
     );
     log_states(&mut notes, false, false, 0, 1);
@@ -520,6 +522,7 @@ fn a_spool_that_filled_since_the_read_is_not_written_and_the_cursor_stays() -> T
             spooled: 1,
             ..Report::default()
         },
+        dedup: DedupTable::default(),
     };
     let mut cursor = Cursor::default();
     let refused = settle_pass(&mut cursor, &setup.paths, &settings, pass(vec!["line".to_owned()]))?;

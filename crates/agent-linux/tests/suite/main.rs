@@ -3,6 +3,7 @@ mod capabilities;
 mod carrier;
 mod cursor;
 mod cycles;
+mod dedup;
 #[cfg(target_os = "linux")]
 mod dispatch;
 mod exec_events;
