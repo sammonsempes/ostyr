@@ -11,8 +11,8 @@ use dhcp_kea::error::{history_outcome, pg_outcome, store_outcome, HistoryError, 
 use dhcp_kea::header::parse_header;
 use dhcp_kea::history::{
     check_settings, lease_at, lease_doc, leases_of_mac, store_history, valid_source, HistoryCounts, HistorySettings, AT_SQL, LOCAL_SOURCE, MAC_SQL,
-    MAX_ACTION_CHARS, MAX_HISTORY_BATCH, MAX_HISTORY_ROWS_PER_TENANT, MAX_LEASE_SECONDS, MAX_LOOKUP_ROWS, MAX_RETENTION_DAYS, MAX_ROWS_PER_SOURCE,
-    MAX_SOURCES_PER_TENANT, MAX_SOURCE_CHARS, PRESSURE_RULE_ID, STORE_SQL,
+    MAX_ACTION_CHARS, MAX_EXPIRE_PER_SOURCE, MAX_HISTORY_BATCH, MAX_HISTORY_ROWS_PER_TENANT, MAX_LEASE_SECONDS, MAX_LOOKUP_ROWS, MAX_RETENTION_DAYS,
+    MAX_ROWS_PER_SOURCE, MAX_SOURCES_PER_TENANT, MAX_SOURCE_CHARS, PRESSURE_RULE_ID, STORE_SQL,
 };
 use dhcp_kea::row::{convert_row, Converted};
 use serde_json::Value;
@@ -46,7 +46,7 @@ const GUEST_SUBNET: i64 = 2;
 const PAIR: usize = 2;
 
 
-const COUNT_COLUMNS: usize = 10;
+const COUNT_COLUMNS: usize = 11;
 
 
 const CAP_PARAM: usize = 2;
@@ -124,6 +124,9 @@ const REFUSED_LEASES: u64 = 9;
 const LOOKUP_WIDTH: usize = 7;
 
 
+const MODEL_EXPIRE_CAP: usize = 3;
+
+
 const OTHER_SOURCE: &str = "site-1";
 
 
@@ -172,9 +175,41 @@ fn model_store(store: &Store, tenant: &str, params: &[String]) -> Result<Vec<Vec
     let cutoff = now - days * DAY;
     let horizon = now + max_lease;
     let mut rows = store.rows.lock().map_err(|_poisoned| "poisoned")?;
-    let before = rows.len();
-    rows.retain(|(row_tenant, doc)| row_tenant != tenant || number(doc, "ends").is_ok_and(|ends| ends >= cutoff));
-    let expired = before - rows.len();
+    let mut sources: Vec<String> = rows
+        .iter()
+        .filter(|(row_tenant, _doc)| row_tenant == tenant)
+        .filter_map(|(_tenant, doc)| text(doc, "source").ok())
+        .collect();
+    sources.sort();
+    sources.dedup();
+    let mut expired = 0;
+    let mut capped = 0;
+    for known_source in &sources {
+        let mut due: Vec<((i64, i64), usize)> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_index, (row_tenant, doc))| {
+                row_tenant == tenant
+                    && text(doc, "source").is_ok_and(|found| found == *known_source)
+                    && number(doc, "ends").is_ok_and(|ends| ends < cutoff)
+            })
+            .map(|(index, (_tenant, doc))| ((number(doc, "ends").unwrap_or(0), number(doc, "starts").unwrap_or(0)), index))
+            .collect();
+        due.sort();
+        let edge = due.get(MODEL_EXPIRE_CAP - 1).map(|(key, _index)| *key);
+        let doomed: Vec<usize> = due
+            .iter()
+            .filter(|(key, _index)| edge.is_none_or(|edge_key| *key <= edge_key))
+            .map(|(_key, index)| *index)
+            .collect();
+        let mut position = 0;
+        rows.retain(|_row| {
+            position += 1;
+            !doomed.contains(&(position - 1))
+        });
+        expired += doomed.len();
+        capped += usize::from(edge.is_some());
+    }
     let mut known: Vec<String> = rows
         .iter()
         .filter(|(row_tenant, _doc)| row_tenant == tenant)
@@ -278,6 +313,7 @@ fn model_store(store: &Store, tenant: &str, params: &[String]) -> Result<Vec<Vec
         clamped,
         if refused_whole { docs.len() } else { 0 },
         late,
+        capped,
     ]))
 }
 
@@ -871,7 +907,7 @@ fn the_statements_bind_the_tenant_and_the_migrations_are_valid() -> TestResult {
     let migration = MIGRATIONS.get(1).ok_or("second migration")?.sql;
     let eviction = MIGRATIONS.get(PAIR).ok_or("third migration")?.sql;
     let lock_64 = MIGRATIONS.get(PAIR + 1).ok_or("fourth migration")?;
-    assert_eq!(MIGRATIONS.len(), PAIR + PAIR + PAIR + 1);
+    assert_eq!(MIGRATIONS.len(), PAIR * PAIR * PAIR);
     assert_eq!(lock_64.version, "004_dhcp_history_lock_64");
     assert!(lock_64
         .sql
@@ -1297,7 +1333,7 @@ async fn partial_run(failure: fn() -> PgError) -> Result<(String, Result<History
     let calls = AtomicUsize::new(0);
     let exec = |_scope: TenantScope, _sql: &'static str, _params: Vec<String>| -> RowFuture<'_> {
         let answer = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            Ok(vec![["0", "1000", "0", "0", "0", "0", "0", "0", "0", "0"]
+            Ok(vec![["0", "1000", "0", "0", "0", "0", "0", "0", "0", "0", "0"]
                 .iter()
                 .map(|cell| (*cell).to_owned())
                 .collect()])
@@ -1586,5 +1622,88 @@ async fn the_pressure_alert_of_each_source_has_its_own_id_and_names_the_source()
     let summaries = alerts.iter().map(ToString::to_string).collect::<Vec<String>>().join("|");
     assert_eq!((alerts.len(), ids.len()), (PAIR, PAIR));
     assert!(summaries.contains(OTHER_SOURCE) && summaries.contains(LOCAL_SOURCE), "{summaries}");
+    Ok(())
+}
+
+
+const EXPIRED_PER_SOURCE: usize = 7;
+
+
+const EXPIRED_AGE_DAYS: i64 = 1000;
+
+
+fn expired_row(source: &str, index: usize) -> Result<(String, Value), Box<dyn std::error::Error>> {
+    let starts = NOW - EXPIRED_AGE_DAYS * DAY + i64::try_from(index)?;
+    let doc = serde_json::json!({
+        "identity": format!("{source}-{index}"), "source": source, "address": "10.0.0.5", "mac": MAC_A, "hostname": null, "hostname_refused": false,
+        "starts": starts, "ends": starts + DAY, "action": "lease-assigned", "subnet_id": 1,
+    });
+    Ok(("acme".to_owned(), doc))
+}
+
+
+#[tokio::test]
+async fn the_expiry_deletes_at_most_the_cap_per_source_and_counts_the_capped_sources() -> TestResult {
+    std::sync::LazyLock::force(&ANCHOR);
+    let store = Store::default();
+    let exec: Executor = &executor(&store);
+    let scope = tenant_scope("acme")?;
+    let sources = ["site-a", "site-b", "site-c"];
+    {
+        let mut rows = store.rows.lock().map_err(|_poisoned| "poisoned")?;
+        for source in sources {
+            for index in 0..EXPIRED_PER_SOURCE {
+                rows.push(expired_row(source, index)?);
+            }
+        }
+    }
+    let (capture, dispatch) = capture_dispatch()?;
+    let guard = tracing::dispatcher::set_default(&dispatch);
+    let first = store_history(exec, &scope, "site-a", &settings(SMALL_CAP), NOW, &[]).await?;
+    let after_first = row_count(&store)?;
+    let first_log = captured_text(&capture)?;
+    let second = store_history(exec, &scope, "site-a", &settings(SMALL_CAP), NOW, &[]).await?;
+    let after_second = row_count(&store)?;
+    let second_log = captured_text(&capture)?;
+    let third = store_history(exec, &scope, "site-a", &settings(SMALL_CAP), NOW, &[]).await?;
+    drop(guard);
+    let third_log = captured_text(&capture)?;
+    let sources_count = sources.len();
+    assert_eq!(
+        (first.expired, first.expire_capped),
+        (u64::try_from(sources_count * MODEL_EXPIRE_CAP)?, u64::try_from(sources_count)?)
+    );
+    assert_eq!(after_first, sources_count * (EXPIRED_PER_SOURCE - MODEL_EXPIRE_CAP));
+    assert_eq!(
+        (second.expired, second.expire_capped),
+        (u64::try_from(sources_count * MODEL_EXPIRE_CAP)?, u64::try_from(sources_count)?)
+    );
+    assert_eq!(after_second, sources_count);
+    assert_eq!((third.expired, third.expire_capped), (u64::try_from(sources_count)?, 0));
+    assert_eq!(row_count(&store)?, 0);
+    assert_eq!(first_log.matches("expiry cap reached, the rest next call").count(), 1, "{first_log}");
+    assert!(first_log.contains("expire_capped=3"), "{first_log}");
+    assert_eq!(second_log.matches("expiry cap reached").count(), PAIR, "{second_log}");
+    assert_eq!(third_log.matches("expiry cap reached").count(), PAIR, "{third_log}");
+    Ok(())
+}
+
+
+#[test]
+fn the_eighth_migration_pins_the_expiry_cap_and_the_capped_count() -> TestResult {
+    let eighth = MIGRATIONS.get(PAIR + PAIR + PAIR + 1).ok_or("eighth migration")?;
+    assert_eq!(eighth.version, "008_dhcp_history_expiry_cap");
+    assert!(eighth.sql.contains(&format!("max_expire constant bigint := {MAX_EXPIRE_PER_SOURCE};")));
+    assert!(eighth.sql.contains("ORDER BY ends, starts, lease_key OFFSET max_expire - 1 LIMIT 1) e;"));
+    assert!(eighth.sql.contains("(ends, starts, lease_key) <= (edge_ends, edge_starts, edge_key);"));
+    assert!(eighth.sql.contains("IF FOUND THEN\n            capped_source := true;"));
+    assert!(eighth.sql.contains("IF capped_source THEN"));
+    assert!(!eighth.sql.contains("ANY(ARRAY("));
+    assert!(eighth.sql.contains("OUT n_expire_capped bigint"));
+    assert!(eighth.sql.contains("SET search_path = pg_catalog, public, pg_temp"));
+    assert!(eighth.sql.contains("hashtextextended('dhcp_history_store/' || tenant_name, 0)"));
+    assert!(!eighth.sql.contains("ctid"));
+    assert!(STORE_SQL.contains("n_expire_capped::text"));
+    assert!(usize::try_from(MAX_EXPIRE_PER_SOURCE)? > MAX_HISTORY_BATCH);
     Ok(())
 }

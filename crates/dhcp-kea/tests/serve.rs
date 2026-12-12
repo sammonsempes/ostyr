@@ -214,7 +214,7 @@ async fn fake_with(handler: Handler) -> Result<(Fake, String), Box<dyn std::erro
 fn answering() -> Handler {
     Arc::new(|sql| {
         if sql.contains("dhcp_history_store") {
-            Reply::Rows(vec![["0", "2", "0", "0", "0", "0", "0", "0", "0", "0"]
+            Reply::Rows(vec![["0", "2", "0", "0", "0", "0", "0", "0", "0", "0", "0"]
                 .iter()
                 .map(|cell| (*cell).to_owned())
                 .collect()])
@@ -693,7 +693,7 @@ fn recorder(failing: bool) -> Recorder {
 
 fn rows_for(sql: &str) -> Vec<Vec<String>> {
     if sql == STORE_SQL {
-        vec![["0", "2", "0", "0", "0", "0", "0", "0", "0", "0"]
+        vec![["0", "2", "0", "0", "0", "0", "0", "0", "0", "0", "0"]
             .iter()
             .map(|cell| (*cell).to_owned())
             .collect()]

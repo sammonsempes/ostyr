@@ -40,10 +40,14 @@ pub const MAX_RETENTION_DAYS: u32 = 3_650;
 pub const MAX_HISTORY_BATCH: usize = 1_000;
 
 
+/// The rows one call expires per source (the literal `max_expire` of migration 008, test-pinned); above `MAX_HISTORY_BATCH` so expiry outpaces inserts.
+pub const MAX_EXPIRE_PER_SOURCE: u64 = 10_000;
+
+
 pub const MAX_LOOKUP_ROWS: usize = 100;
 
 
-pub const COUNT_COLUMNS: usize = 10;
+pub const COUNT_COLUMNS: usize = 11;
 
 
 pub const LOOKUP_COLUMNS: usize = 9;
@@ -56,7 +60,7 @@ pub const PRESSURE_RULE_ID: &str = "dhcp.history_pressure";
 
 
 pub const STORE_SQL: &str = "SELECT n_expired::text, n_inserted::text, n_duplicate::text, n_refused_full::text, n_stale::text, n_evicted::text, \
-                             n_pressure::text, n_clamped_end::text, n_refused_source::text, n_refused_late::text \
+                             n_pressure::text, n_clamped_end::text, n_refused_source::text, n_refused_late::text, n_expire_capped::text \
                              FROM dhcp_history_store($1, $2, $3::text::jsonb, $4::text::bigint, $5::text::bigint, $6::text::bigint, \
                              $7::text::bigint, $8::text::bigint, $9::text::bigint)";
 
@@ -113,6 +117,7 @@ pub struct HistoryCounts {
     pub pressure: u64,
     pub clamped_end: u64,
     pub refused_source: u64,
+    pub expire_capped: u64,
 }
 
 
@@ -222,7 +227,7 @@ fn parse_counts(rows: &[Vec<String>]) -> Result<[u64; COUNT_COLUMNS], HistoryErr
 
 fn add_counts(
     total: HistoryCounts,
-    [expired, inserted, duplicate, refused_full, stale, evicted, pressure, clamped_end, refused_source, refused_late]: [u64; COUNT_COLUMNS],
+    [expired, inserted, duplicate, refused_full, stale, evicted, pressure, clamped_end, refused_source, refused_late, expire_capped]: [u64; COUNT_COLUMNS],
 ) -> HistoryCounts {
     HistoryCounts {
         inserted: total.inserted + inserted,
@@ -236,6 +241,7 @@ fn add_counts(
         pressure: total.pressure + pressure,
         clamped_end: total.clamped_end + clamped_end,
         refused_source: total.refused_source + refused_source,
+        expire_capped: total.expire_capped + expire_capped,
     }
 }
 
@@ -371,6 +377,10 @@ pub fn warn_totals(total: &HistoryCounts, source: &str) {
     let evicted = total.evicted;
     if evicted > 0 {
         tracing::warn!(evicted, source, "dhcp history full, oldest rows evicted");
+    }
+    let expire_capped = total.expire_capped;
+    if expire_capped > 0 {
+        tracing::warn!(expire_capped, "dhcp history expiry cap reached, the rest next call");
     }
 }
 

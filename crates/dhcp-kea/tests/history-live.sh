@@ -3,12 +3,13 @@
 # Live check of the dhcp_history_store SQL on the PostgreSQL of a datastore-pair lab (lab/up.sh <task> with LAB_PROFILE=datastore-pair):
 # the migration over legacy rows, the per-source caps at commit, the eviction order, the counters, tenant and source isolation, the end clamp,
 # the source grammar, the source count cap, the tenant total cap and the advisory lock under parallel callers, and the plans under stale statistics.
-# MIGRATION_007_FILE replaces the 007 migration text (a mutant run).
+# MIGRATION_007_FILE and MIGRATION_008_FILE replace the 007 and 008 migration texts (a mutant run).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 lab_state="${1:?usage: history-live.sh <lab-state-dir>}"
 migration_007="${MIGRATION_007_FILE:-$here/migrations/007_dhcp_history_per_source.sql}"
+migration_008="${MIGRATION_008_FILE:-$here/migrations/008_dhcp_history_expiry_cap.sql}"
 read -r _ user address < <(awk '$1 == "datastore"' "$lab_state/vms.txt")
 [[ -n "$address" ]] || { echo "no datastore VM in $lab_state/vms.txt" >&2; exit 2; }
 ssh_options=(-i "$lab_state/id_ed25519" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
@@ -16,7 +17,9 @@ ssh_options=(-i "$lab_state/id_ed25519" -o BatchMode=yes -o StrictHostKeyCheckin
 scp "${ssh_options[@]}" "$here/migrations/002_dhcp_lease_history.sql" "$here/migrations/003_dhcp_history_eviction.sql" "$here/migrations/004_dhcp_history_lock_64.sql" \
     "$here/migrations/005_dhcp_history_search_path_temp.sql" "$here/migrations/006_dhcp_hostname_refused.sql" "$user@$address:/tmp/"
 scp "${ssh_options[@]}" "$migration_007" "$user@$address:/tmp/007_dhcp_history_per_source.sql"
-ssh "${ssh_options[@]}" "$user@$address" 'bash -s' <<'REMOTE'
+remote_008="/tmp/008_dhcp_history_expiry_cap_$$.sql"
+scp "${ssh_options[@]}" "$migration_008" "$user@$address:$remote_008"
+ssh "${ssh_options[@]}" "$user@$address" "REMOTE_008=$remote_008 bash -s" <<'REMOTE'
 set -euo pipefail
 database=history_live_$$
 rollback_database=history_roll_$$
@@ -59,6 +62,7 @@ run -c "INSERT INTO dhcp_lease_history (tenant, lease_key, address, starts, ends
 run -c "UPDATE dhcp_history_rows SET total = total + 3 WHERE tenant = 'legacy'"
 check "legacy counters equal the rows before 007" "5|1" "$(run -c "SELECT (SELECT total FROM dhcp_history_rows WHERE tenant = 'legacy') || '|' || (SELECT total FROM dhcp_history_rows WHERE tenant = 'legacy2')")"
 run -f /tmp/007_dhcp_history_per_source.sql
+run -f "$REMOTE_008"
 check "legacy rows keep the source .local" "4|1" "$(run -c "SELECT (SELECT count(*) FROM dhcp_lease_history WHERE tenant = 'legacy' AND source = '.local') || '|' || (SELECT count(*) FROM dhcp_lease_history WHERE tenant = 'legacy2' AND source = '.local')")"
 check "the far start row is deleted, the year 9999 and infinity ends are clamped" "t" "$(run -c "SELECT count(*) = 4 AND max(ends) <= now() + interval '$LEASE seconds' AND bool_and(starts <= ends) FROM dhcp_lease_history WHERE tenant = 'legacy'")"
 check "the migration leaves its counts readable: refused late, trimmed, kept" "1|0|5" "$(run -c "SELECT refused_late || '|' || trimmed || '|' || kept FROM dhcp_history_migration_007")"
@@ -86,6 +90,7 @@ runbig -f /tmp/007_dhcp_history_per_source.sql 2>&1 | grep -i "notice" || true
 migration_seconds=$(( $(date +%s) - migration_start ))
 echo "MIGRATION 007 on 5 000 000 rows: ${migration_seconds} s (MIGRATION_DEADLINE 3600 s)"
 check "007 finished under MIGRATION_DEADLINE" t "$([[ "$migration_seconds" -lt 3600 ]] && echo t || echo f)"
+runbig -f "$REMOTE_008"
 check "the migration counts: refused late, trimmed, kept" "0|4750000|250000" "$(runbig -c "SELECT refused_late || '|' || trimmed || '|' || kept FROM dhcp_history_migration_007")"
 check "the .local counter equals the kept rows, the rows are the newest by ends" "250000|250000|$((NOW + 4750001 + 100))" "$(runbig -c "SELECT (SELECT total FROM dhcp_history_source_rows WHERE tenant = 'legacy5m' AND source = '.local') || '|' || count(*) || '|' || extract(epoch FROM min(ends))::bigint FROM dhcp_lease_history WHERE tenant = 'legacy5m'")"
 store_start=$(date +%s)
@@ -299,6 +304,51 @@ for lookup in "WHERE tenant = 'big' AND address = '10.1.0.1'::inet AND starts <=
     echo "EXPLAIN lookup: $(run -c "EXPLAIN SELECT host(address), coalesce(mac, ''), source FROM dhcp_lease_history $lookup" | head -3 | tr '\n' ' ')"
     check "lookup uses an index, not a sequential scan" "0" "$(run -c "EXPLAIN SELECT source FROM dhcp_lease_history $lookup" | grep -c "Seq Scan" || true)"
 done
+
+echo "--- capped expiry of a 20-source tenant (20 x 250 000 expired rows) beside a 1 000 000-row tenant: plans under stale statistics, 8 calls in one session"
+CAP_NOW=$((NOW + 5000000 + 100 + 400 * DAY + 1))
+EXPIRE_CAP=$(grep -o 'max_expire constant bigint := [0-9]*' "$REMOTE_008" | grep -o '[0-9]*$')
+run -c "INSERT INTO dhcp_lease_history (tenant, source, lease_key, address, mac, starts, ends, action, subnet_id) SELECT 'cap20', 'c' || (g % 20), sha256(convert_to('cap20' || g, 'UTF8')), ('10.' || (g % 250) || '.' || (g / 250 % 250) || '.1')::inet, 'AA-BB-CC-DD-' || to_hex(g % 256), to_timestamp($NOW + g), to_timestamp($NOW + g + 100), 'lease-assigned', 1 FROM generate_series(1, 5000000) g"
+run -c "INSERT INTO dhcp_history_source_rows SELECT 'cap20', 'c' || s, 250000 FROM generate_series(0, 19) s"
+run -c "INSERT INTO dhcp_lease_history (tenant, source, lease_key, address, mac, starts, ends, action, subnet_id) SELECT 'other1m', 'o0', sha256(convert_to('other1m' || g, 'UTF8')), ('10.' || (g % 250) || '.' || (g / 250 % 250) || '.1')::inet, 'AA-BB-CC-DD-' || to_hex(g % 256), to_timestamp($NOW + g), to_timestamp($NOW + g + 100), 'lease-assigned', 1 FROM generate_series(1, 1000000) g"
+run -c "INSERT INTO dhcp_history_source_rows VALUES ('other1m', 'o0', 1000000)"
+check "the cap20 tenant holds 20 x 250 000 rows, none analysed" "5000000|20" "$(run -c "SELECT count(*) || '|' || count(DISTINCT source) FROM dhcp_lease_history WHERE tenant = 'cap20'")"
+cap_script=/tmp/cap-session-$database.sql
+{
+    echo "LOAD 'auto_explain';"
+    echo "SET auto_explain.log_min_duration = 0; SET auto_explain.log_nested_statements = on; SET auto_explain.log_analyze = on; SET auto_explain.log_timing = off;"
+    echo "SET client_min_messages = log; SET statement_timeout = '30s';"
+    for call_number in 1 2 3 4 5 6 7 8; do
+        echo "SELECT clock_timestamp() AS started \\gset"
+        echo "SELECT 'CALL $call_number ' || n_expired || ' ' || n_expire_capped FROM $(call cap20 c0 "'[]'::jsonb" 250000 $CAP_NOW "" 5000000 20);"
+        echo "SELECT 'SECONDS $call_number ' || round(extract(epoch FROM clock_timestamp() - :'started'::timestamptz)::numeric, 2);"
+        echo "SELECT 'MISMATCH $call_number ' || count(*) FROM (SELECT source, count(*) AS n FROM dhcp_lease_history WHERE tenant = 'cap20' GROUP BY source) c FULL JOIN (SELECT source, total FROM dhcp_history_source_rows WHERE tenant = 'cap20') r USING (source) WHERE coalesce(r.total, 0) <> coalesce(c.n, 0);"
+    done
+} > "$cap_script"
+sudo -u postgres psql -X -q -tA -v ON_ERROR_STOP=1 -d "$database" -f "$cap_script" > /tmp/cap-session-$database.out 2>&1
+grep -E "^(CALL|SECONDS|MISMATCH) " /tmp/cap-session-$database.out
+expiry_plans="$(awk '/Query Text: (SELECT e.ends|DELETE FROM dhcp_lease_history WHERE tenant = tenant_name AND source = known_source)/ {on = 1} /LOG:  duration|^(CALL|SECONDS|MISMATCH) / {on = 0} on' /tmp/cap-session-$database.out)"
+echo "$expiry_plans" | grep -E "Query Text|Delete|Index|Limit|Sort|Seq Scan|Hash|Nested|Rows Removed" | cut -c1-200 | sed -n 1,16p
+cap_total=$((EXPIRE_CAP * 20))
+check "every call deleted at most the cap per source and capped all 20 sources while rows remained" "$cap_total 20" "$(grep -E '^CALL 1 ' /tmp/cap-session-$database.out | awk '{print $3, $4}')"
+check "the last call still deleted the cap per source (250 000 rows hold more than 8 caps)" "$cap_total 20" "$(grep -E '^CALL 8 ' /tmp/cap-session-$database.out | awk '{print $3, $4}')"
+check "no call deleted more than the cap per source" 0 "$(grep -E '^CALL ' /tmp/cap-session-$database.out | awk -v max="$cap_total" '$3 > max' | wc -l)"
+check "each of the 8 calls ends under 10 s" 0 "$(grep -E '^SECONDS ' /tmp/cap-session-$database.out | awk '$3 > 10' | wc -l)"
+check "the counters equal count(*) per source after each of the 8 calls" 0 "$(grep -E '^MISMATCH ' /tmp/cap-session-$database.out | awk '$3 != 0' | wc -l)"
+check "the cap20 tenant lost exactly 8 calls of 20 caps" "$((5000000 - 8 * cap_total))" "$(tenant_rows cap20)"
+check "the edge query was planned and logged for every source of every call (8 x 20 plans)" 160 "$(echo "$expiry_plans" | grep -c "Query Text: SELECT e.ends")"
+check "the range DELETE was planned and logged for every source of every call (8 x 20 plans)" 160 "$(echo "$expiry_plans" | grep -c "Query Text: DELETE FROM dhcp_lease_history")"
+check "every edge query and every DELETE is an index scan on the source ends index" 320 "$(echo "$expiry_plans" | grep -c "Index \(Only \)\?Scan using dhcp_lease_history_source_ends")"
+check "the edge query runs under a Limit in every call" 160 "$(echo "$expiry_plans" | grep -c "^Limit")"
+check "the cutoff or the row comparison is an Index Cond in every expiry plan" 320 "$(echo "$expiry_plans" | grep -c "Index Cond: .*\(ends < \|ROW(ends, starts, lease_key) <= \)")"
+check "no Sort, Seq Scan, Hash or Nested Loop join on dhcp_lease_history in any expiry plan" 0 "$(echo "$expiry_plans" | grep -c "Sort\|Seq Scan\|Hash\|Nested Loop\|Join" || true)"
+check "a counter row never reaches zero while rows remain" 0 "$(run -c "SELECT count(*) FROM dhcp_history_source_rows WHERE total <= 0")"
+rm -f "$cap_script" /tmp/cap-session-$database.out
+run -c "DELETE FROM dhcp_lease_history WHERE tenant IN ('cap20', 'other1m'); DELETE FROM dhcp_history_source_rows WHERE tenant IN ('cap20', 'other1m')"
+run -c "INSERT INTO dhcp_lease_history (tenant, source, lease_key, address, mac, starts, ends, action, subnet_id) SELECT 'cap_small', 's' || (g % 3), sha256(convert_to('cap_small' || g, 'UTF8')), '10.0.0.5'::inet, 'AA-BB-CC-DD-EE-01', to_timestamp($NOW + g), to_timestamp($NOW + g + 100), 'lease-assigned', 1 FROM generate_series(1, 15) g"
+run -c "INSERT INTO dhcp_history_source_rows SELECT 'cap_small', 's' || s, 5 FROM generate_series(0, 2) s"
+check "three sources below the cap expire whole and none is counted capped" "15 0" "$(run -c "SELECT n_expired || ' ' || n_expire_capped FROM $(call cap_small s0 "'[]'::jsonb" 250000 $CAP_NOW "" 5000000 20)")"
+check "the small tenant is empty and its counters are gone" "0|0" "$(tenant_rows cap_small)|$(run -c "SELECT count(*) FROM dhcp_history_source_rows WHERE tenant = 'cap_small'")"
 
 mismatch="$(run -c "SELECT count(*) FROM (SELECT tenant, source, count(*) AS n FROM dhcp_lease_history GROUP BY tenant, source) c FULL JOIN dhcp_history_source_rows r USING (tenant, source) WHERE coalesce(r.total, 0) <> coalesce(c.n, 0)")"
 check "every counter equals its row count per tenant and source, and no counter is left at 0" 0 "$mismatch"
