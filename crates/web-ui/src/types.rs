@@ -40,3 +40,7 @@ pub type SharedWeb = Arc<WebState>;
 
 /// Resolves when the process is asked to stop; production passes `tokio::signal::ctrl_c()`, a test passes a ready value.
 pub type InterruptWait = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
+
+
+/// Builds the service runtime with the given number of workers.
+pub type RuntimeFn = fn(usize) -> io::Result<tokio::runtime::Runtime>;

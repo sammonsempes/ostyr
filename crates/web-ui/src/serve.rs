@@ -1,13 +1,16 @@
 //! The `ostyr-web-ui` service: logs as JSON on stdout, serves until the interrupt wait resolves.
 
 
+use crate::error::RuntimeError;
 use crate::server::serve_web;
-use crate::types::InterruptWait;
+use crate::types::{InterruptWait, RuntimeFn};
 use core_api::types::ServerHandle;
+use core_config::main_helpers::runtime_workers;
 use std::error::Error;
 use std::io::stdout;
 use std::path::Path;
 use std::time::Duration;
+use tokio::runtime::Runtime;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 
@@ -52,4 +55,16 @@ pub async fn run(arguments: &[String], wait: InterruptWait) -> Result<(), Box<dy
         }
         _ => Err(USAGE.into()),
     }
+}
+
+
+/// The service runtime, one worker per core as the default tokio builder; a refused worker is a named error.
+pub fn runtime_with(build: RuntimeFn) -> Result<Runtime, RuntimeError> {
+    build(runtime_workers()).map_err(RuntimeError::Refused)
+}
+
+
+/// The whole service on a runtime built by `build`.
+pub fn run_web_ui(arguments: &[String], wait: InterruptWait, build: RuntimeFn) -> Result<(), Box<dyn Error>> {
+    runtime_with(build)?.block_on(run(arguments, wait))
 }
