@@ -1,4 +1,4 @@
-use crate::stub::read_request;
+use crate::stub::read_checked;
 use std::io;
 use std::net::TcpListener;
 use std::sync::mpsc::Receiver;
@@ -9,7 +9,7 @@ use std::thread::{spawn, JoinHandle};
 pub fn stall(listener: TcpListener, release: Receiver<()>) -> JoinHandle<io::Result<()>> {
     spawn(move || {
         let (mut stream, _) = listener.accept()?;
-        read_request(&mut stream)?;
+        read_checked(&mut stream)?;
         release.recv().map_err(io::Error::other)
     })
 }
