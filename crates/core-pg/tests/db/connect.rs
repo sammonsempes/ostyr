@@ -4,19 +4,23 @@ use crate::settings_for;
 use core_audit::log::{append, genesis_log};
 use core_audit::model::NewEntry;
 use core_config::reload::{reload, ReloadContext, ReloadOutcome};
-use core_pg::connect::{connect, connect_current, connect_with_driver, pg_config};
+use core_pg::connect::{connect, connect_current, connect_via, connect_with_driver, name_join_error, pg_config, run_attempt};
 use core_pg::error::PgError;
 use core_pg::error::{class_of, handshake_class, rustls_in, TlsClass};
 use core_pg::query::execute_script;
 use core_pg::settings::open_settings;
 use core_pg::tls::client_config;
+use core_pg::types::{ConnectAttempt, Connected};
 use rcgen::SanType;
 use std::error::Error;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
+use tokio::sync::Notify;
+use tokio::time::{timeout, Instant};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 
@@ -24,6 +28,9 @@ const DEADLINE: Duration = Duration::from_secs(30);
 
 
 const SHORT_CONNECT_SECS: u64 = 5;
+
+
+const HANG_GUARD: Duration = Duration::from_secs(600);
 
 
 #[tokio::test]
@@ -111,11 +118,16 @@ async fn a_silent_server_hits_the_connect_deadline() -> Result<(), Box<dyn Error
     let fake = start(Mode::Silent, "p", always(Reply::Done)).await?;
     let dir = tempdir()?;
     let settings = settings_for(dir.path(), fake.port, &pki.ca_pem, "p", SHORT_CONNECT_SECS)?;
-    let error = connect(&settings).await.err().ok_or("connected")?;
+    let started = Instant::now();
+    let guarded = timeout(HANG_GUARD, connect(&settings))
+        .await
+        .map_err(|_elapsed| "connect outlived the hang guard")?;
+    let error = guarded.err().ok_or("connected")?;
     assert!(
         matches!(error, PgError::ConnectTimeout { seconds } if seconds == SHORT_CONNECT_SECS),
         "{error}"
     );
+    assert_eq!(started.elapsed(), Duration::from_secs(SHORT_CONNECT_SECS));
     Ok(())
 }
 
@@ -256,5 +268,80 @@ fn rustls_errors_are_classed_without_their_text() -> Result<(), Box<dyn Error>> 
     assert_eq!(handshake_class(&plain), None);
     assert_eq!(handshake_class(&io::Error::from(io::ErrorKind::BrokenPipe)), None);
     assert!(!TlsClass::Alert.to_string().is_empty() && !TlsClass::Protocol.to_string().is_empty());
+    Ok(())
+}
+
+
+const PANIC_MARKER: &str = "worker-panic-marker";
+
+
+fn diverge() -> Result<Connected, tokio_postgres::Error> {
+    std::panic::resume_unwind(Box::new(PANIC_MARKER))
+}
+
+
+fn panicking_attempt() -> ConnectAttempt {
+    Box::pin(async { diverge() })
+}
+
+
+#[tokio::test]
+async fn a_panicking_connect_is_a_named_error_not_a_panic_of_the_caller() -> Result<(), Box<dyn Error>> {
+    let error = run_attempt(panicking_attempt(), SHORT_CONNECT_SECS).await.err().ok_or("connected")?;
+    assert!(matches!(error, PgError::ConnectTask), "{error}");
+    assert!(!format!("{error} {error:?}").contains(PANIC_MARKER));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_cancelled_connect_task_is_the_same_named_error() -> Result<(), Box<dyn Error>> {
+    let task = tokio::spawn(std::future::pending::<()>());
+    task.abort();
+    let joined = task.await.err().ok_or("finished")?;
+    assert!(matches!(name_join_error(joined), PgError::ConnectTask));
+    Ok(())
+}
+
+
+fn panicking_maker(_config: tokio_postgres::Config, _tls: MakeRustlsConnect) -> ConnectAttempt {
+    panicking_attempt()
+}
+
+
+#[tokio::test]
+async fn connect_via_runs_the_attempt_through_the_spawn() -> Result<(), Box<dyn Error>> {
+    let pki = make_pki(SanType::IpAddress(loopback()))?;
+    let dir = tempdir()?;
+    let settings = settings_for(dir.path(), 1, &pki.ca_pem, "p", SHORT_CONNECT_SECS)?;
+    let error = connect_via(&settings, panicking_maker).await.err().ok_or("connected")?;
+    assert!(matches!(error, PgError::ConnectTask), "{error}");
+    Ok(())
+}
+
+
+struct DropSignal(Arc<Notify>);
+
+
+impl Drop for DropSignal {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn a_dropped_caller_aborts_the_connect_task() -> Result<(), Box<dyn Error>> {
+    let dropped = Arc::new(Notify::new());
+    let signal = DropSignal(Arc::clone(&dropped));
+    let attempt: ConnectAttempt = Box::pin(async move {
+        let _held = signal;
+        std::future::pending::<Result<Connected, tokio_postgres::Error>>().await
+    });
+    let started = Instant::now();
+    let caller = timeout(Duration::from_secs(1), run_attempt(attempt, SHORT_CONNECT_SECS)).await;
+    assert!(caller.is_err());
+    timeout(DEADLINE, dropped.notified()).await?;
+    assert!(started.elapsed() < Duration::from_secs(SHORT_CONNECT_SECS));
     Ok(())
 }
