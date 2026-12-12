@@ -1,8 +1,13 @@
 use crate::alert::{Alert, AlertPage, Event};
-use crate::api_model::{AlertListView, AlertView, ChangeRequest, ListQuery, OncallBackend, SilenceListView, SilenceView};
+use crate::api_model::{
+    AlertListView, AlertView, ChangeRequest, ListQuery, MaintenanceListView, MaintenanceView, OncallBackend, SilenceListView, SilenceView,
+};
 use crate::error::{ReadError, StoreError};
-use crate::limits::{DEFAULT_SILENCE_LIMIT, MAX_FINGERPRINT_BYTES, MAX_NAME_LEN, MAX_OPEN_ALERTS, MAX_SILENCES, MAX_TEXT_LEN};
-use crate::model::{Silence, TenantSilences};
+use crate::limits::{
+    DEFAULT_SILENCE_LIMIT, MAX_ASSET_BYTES, MAX_FINGERPRINT_BYTES, MAX_LISTED_ASSETS, MAX_NAME_LEN, MAX_OPEN_ALERTS, MAX_SILENCES, MAX_TEXT_LEN,
+    MAX_WINDOWS,
+};
+use crate::model::{Silence, SilenceSnapshot, TenantSilences, Window};
 use crate::rows::phase_name;
 use crate::store::valid_text;
 use crate::types::Refused;
@@ -38,6 +43,9 @@ pub const GET_PATH: &str = "/oncall/alerts/{id}";
 
 
 pub const SILENCES_PATH: &str = "/oncall/silences";
+
+
+pub const MAINTENANCE_PATH: &str = "/oncall/maintenance";
 
 
 pub const ACKNOWLEDGE_PATH: &str = "/oncall/alerts/{id}/acknowledge";
@@ -94,8 +102,23 @@ pub const LAST_YEAR: i32 = 9999;
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(list_endpoint, get_endpoint, acknowledge_endpoint, resolve_endpoint, silences_endpoint),
-    components(schemas(AlertView, AlertListView, ChangeRequest, SilenceView, SilenceListView))
+    paths(
+        list_endpoint,
+        get_endpoint,
+        acknowledge_endpoint,
+        resolve_endpoint,
+        silences_endpoint,
+        maintenance_endpoint
+    ),
+    components(schemas(
+        AlertView,
+        AlertListView,
+        ChangeRequest,
+        SilenceView,
+        SilenceListView,
+        MaintenanceView,
+        MaintenanceListView
+    ))
 )]
 pub struct OncallDoc;
 
@@ -122,13 +145,19 @@ pub fn parse_limit(text: Option<&str>) -> Result<u32, ApiError> {
 
 /// Digits only, 1 to `MAX_SILENCES`, default `DEFAULT_SILENCE_LIMIT`.
 pub fn parse_silence_limit(text: Option<&str>) -> Result<usize, ApiError> {
+    parse_file_limit(text, MAX_SILENCES)
+}
+
+
+/// The `limit` of a file-backed list: digits only, 1 to `max`, default `DEFAULT_SILENCE_LIMIT`.
+pub fn parse_file_limit(text: Option<&str>, max: u64) -> Result<usize, ApiError> {
     text.map_or(Ok(DEFAULT_SILENCE_LIMIT as usize), |digits| {
         digits
             .bytes()
             .all(|byte| byte.is_ascii_digit())
             .then(|| digits.parse::<u64>().ok())
             .flatten()
-            .filter(|size| (1..=MAX_SILENCES).contains(size))
+            .filter(|size| (1..=max).contains(size))
             .and_then(|size| usize::try_from(size).ok())
             .ok_or(ApiError::BadRequest)
     })
@@ -213,26 +242,91 @@ pub fn silence_list_view(found: Option<&TenantSilences>, now: DateTime<Utc>, lim
 }
 
 
-/// The list is served only for the tenant the instance loaded; any other tenant gets the fixed 503, never an empty list.
+/// The snapshot of the tenant this instance loaded, or the fixed 503; any other tenant gets the 503, never an empty list.
+pub fn served_snapshot(scope: &TenantScope, backend: &OncallBackend) -> Result<Arc<SilenceSnapshot>, Refused> {
+    let snapshot = (backend.silences)();
+    let owned = snapshot.tenant.as_deref().is_some_and(|owner| owner == tenant_of(scope)) && snapshot.silences.is_some();
+    if owned {
+        Ok(snapshot)
+    } else if snapshot.tenant.is_some() {
+        tracing::warn!("silence file unavailable for this tenant on this instance");
+        Err(Box::new(silences_unavailable()))
+    } else {
+        Err(Box::new(silences_not_configured()))
+    }
+}
+
+
+/// The list is served only for the tenant the instance loaded.
 pub fn silences_flow(identity: &ApiIdentity, backend: &OncallBackend, query: Result<ListQuery, ApiError>) -> Result<Response, ApiError> {
     let parsed = query?;
     let scope = scope_of(identity)?;
     let limit = parse_silence_limit(parsed.limit.as_deref())?;
-    let snapshot = (backend.silences)();
-    let served = snapshot
-        .tenant
-        .as_deref()
-        .zip(snapshot.silences.as_ref())
-        .filter(|(owner, _)| *owner == tenant_of(&scope))
-        .map(|(_, found)| found);
-    match (snapshot.tenant.is_some(), served) {
-        (_, Some(found)) => Ok(Json(silence_list_view(Some(found), (backend.clock)(), limit)).into_response()),
-        (true, None) => {
-            tracing::warn!("silence list unavailable for this tenant on this instance");
-            Ok(silences_unavailable())
+    let served = served_snapshot(&scope, backend);
+    Ok(served.map_or_else(
+        |refusal| *refusal,
+        |snapshot| Json(silence_list_view(snapshot.silences.as_ref(), (backend.clock)(), limit)).into_response(),
+    ))
+}
+
+
+/// A window whose text is not plain ASCII or whose times RFC 3339 cannot write is not shown; assets are cut by file order.
+pub fn maintenance_view(window: &Window) -> Result<MaintenanceView, ReadError> {
+    let shown = valid_text(&window.name, MAX_NAME_LEN as usize)
+        && valid_text(&window.author, MAX_NAME_LEN as usize)
+        && valid_text(&window.reason, MAX_TEXT_LEN as usize)
+        && window.assets.iter().all(|asset| valid_text(asset, MAX_ASSET_BYTES as usize));
+    shown.then_some(()).ok_or(ReadError::Unrepresentable)?;
+    Ok(MaintenanceView {
+        name: window.name.clone(),
+        assets: window.assets.iter().take(MAX_LISTED_ASSETS).cloned().collect(),
+        assets_omitted: window.assets.len().saturating_sub(MAX_LISTED_ASSETS),
+        author: window.author.clone(),
+        reason: window.reason.clone(),
+        starts_at: rfc3339(window.starts_at)?,
+        ends_at: rfc3339(window.ends_at)?,
+    })
+}
+
+
+/// The windows ending after `now` by `ends_at` then name, at most `limit`; one that cannot be shown is skipped and counted among the rows examined.
+pub fn maintenance_list_view(found: Option<&TenantSilences>, now: DateTime<Utc>, limit: usize) -> MaintenanceListView {
+    let mut live: Vec<&Window> = found.map_or_else(Vec::new, |tenant| tenant.windows.iter().filter(|window| window.ends_at > now).collect());
+    live.sort_by(|left, right| left.ends_at.cmp(&right.ends_at).then_with(|| left.name.cmp(&right.name)));
+    let (items, unwritable) = live.into_iter().fold((Vec::new(), 0), |(mut items, refused), window| {
+        if items.len() >= limit {
+            (items, refused)
+        } else {
+            match maintenance_view(window) {
+                Ok(view) => {
+                    items.push(view);
+                    (items, refused)
+                }
+                Err(_) => (items, refused + 1),
+            }
         }
-        (false, None) => Ok(silences_not_configured()),
+    });
+    if unwritable > 0 {
+        tracing::warn!(unwritable, "stored maintenance windows refused and skipped");
     }
+    MaintenanceListView {
+        items,
+        skipped: unwritable,
+        version: found.map(|tenant| tenant.version.clone()),
+    }
+}
+
+
+/// One snapshot per request: the items and the version come from the same file.
+pub fn maintenance_flow(identity: &ApiIdentity, backend: &OncallBackend, query: Result<ListQuery, ApiError>) -> Result<Response, ApiError> {
+    let parsed = query?;
+    let scope = scope_of(identity)?;
+    let limit = parse_file_limit(parsed.limit.as_deref(), MAX_WINDOWS)?;
+    let served = served_snapshot(&scope, backend);
+    Ok(served.map_or_else(
+        |refusal| *refusal,
+        |snapshot| Json(maintenance_list_view(snapshot.silences.as_ref(), (backend.clock)(), limit)).into_response(),
+    ))
 }
 
 
@@ -547,6 +641,33 @@ pub async fn silences_endpoint(
 
 #[utoipa::path(
     get,
+    path = "/oncall/maintenance",
+    params(ListQuery),
+    security(("bearer" = [])),
+    responses(
+        (status = 200, description = "The maintenance windows of the tenant not yet over, from the file in force", body = MaintenanceListView),
+        (status = 400, description = "Malformed limit or unknown parameter", body = ErrorBody),
+        (status = 401, description = "No valid session", body = ErrorBody),
+        (status = 403, description = "Permission denied", body = ErrorBody),
+        (status = 429, description = "Too many requests", body = ErrorBody),
+        (status = 503, description = "This instance has no file for the tenant, or no silence files configured", body = ErrorBody)
+    )
+)]
+pub async fn maintenance_endpoint(
+    Extension(identity): Extension<Arc<ApiIdentity>>,
+    Extension(backend): Extension<OncallBackend>,
+    query: Result<Query<ListQuery>, QueryRejection>,
+) -> Response {
+    reply(maintenance_flow(
+        &identity,
+        &backend,
+        query.map(|found| found.0).map_err(|_rejection| ApiError::BadRequest),
+    ))
+}
+
+
+#[utoipa::path(
+    get,
     path = "/oncall/alerts/{id}",
     params(("id" = String, Path, description = "Alert id, digits only")),
     security(("bearer" = [])),
@@ -674,14 +795,15 @@ pub fn oncall_router(backend: OncallBackend) -> Router<SharedState> {
         .route(LIST_PATH, get(list_endpoint))
         .route(GET_PATH, get(get_endpoint))
         .route(SILENCES_PATH, get(silences_endpoint))
+        .route(MAINTENANCE_PATH, get(maintenance_endpoint))
         .merge(writes)
         .layer(Extension(backend))
 }
 
 
-/// `oncall.read` for the three reads, `oncall.acknowledge` for the two writes, deny by default for the rest.
+/// `oncall.read` for the four reads, `oncall.acknowledge` for the two writes, deny by default for the rest.
 pub fn oncall_access() -> AccessTable {
-    let reads = [LIST_PATH, GET_PATH, SILENCES_PATH].map(|path| (route_key("GET", path), PERMISSION_ONCALL_READ));
+    let reads = [LIST_PATH, GET_PATH, SILENCES_PATH, MAINTENANCE_PATH].map(|path| (route_key("GET", path), PERMISSION_ONCALL_READ));
     let writes = [ACKNOWLEDGE_PATH, RESOLVE_PATH].map(|path| (route_key("POST", path), PERMISSION_ONCALL_ACKNOWLEDGE));
     reads
         .into_iter()

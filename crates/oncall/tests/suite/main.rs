@@ -23,4 +23,6 @@ mod transport_text;
 #[path = "../common/types.rs"]
 mod types;
 mod validate;
+#[cfg(target_os = "linux")]
+mod window_file;
 mod wire;

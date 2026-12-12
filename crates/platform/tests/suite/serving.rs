@@ -9,7 +9,7 @@ const ALL_MODULES: &str =
     "alerts,cases,cmdb,risk,hunts,certificates,oncall,dhcp,compliance,vulnerabilities,remote_shell,posture,status,grc,attack_paths,playbooks,backups";
 
 
-const ROUTES: [(&str, &str); 12] = [
+const ROUTES: [(&str, &str); 13] = [
     ("/alerts", "alerts"),
     ("/alert-groups", "alerts"),
     ("/cases", "cases"),
@@ -19,6 +19,7 @@ const ROUTES: [(&str, &str); 12] = [
     ("/certificates", "certificates"),
     ("/oncall/alerts", "oncall"),
     ("/oncall/silences", "oncall"),
+    ("/oncall/maintenance", "oncall"),
     ("/dhcp/leases/at", "dhcp"),
     ("/compliance/state", "compliance"),
     ("/vulnerabilities/findings", "vulnerabilities"),

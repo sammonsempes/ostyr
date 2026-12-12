@@ -64,6 +64,8 @@ fn publish(fx: &Fixture, tenant: &str, silences: Vec<Silence>) {
         silences: Some(TenantSilences {
             version: VERSION.to_owned(),
             silences,
+            windows: Vec::new(),
+            refused_windows: Vec::new(),
         }),
     };
 }
@@ -164,6 +166,8 @@ fn skipped_counts_only_the_rows_examined_before_the_limit() -> TestResult {
     let found = TenantSilences {
         version: VERSION.to_owned(),
         silences: vec![silence("first", 0, DAY)?, bad],
+        windows: Vec::new(),
+        refused_windows: Vec::new(),
     };
     let view = silence_list_view(Some(&found), at(0)?, 1);
     assert_eq!((view.items.len(), view.skipped), (1, 0));
