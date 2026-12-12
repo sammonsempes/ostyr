@@ -10,9 +10,10 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Output, Stdio};
+use std::time::Duration;
 use tempfile::tempdir;
 use types::{TestError, TestResult};
-use web_ui::serve::stop_on;
+use web_ui::serve::{run, stop_on};
 
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_ostyr-web-ui");
@@ -81,8 +82,8 @@ fn status_line(address: SocketAddr) -> Result<String, TestError> {
 }
 
 
-fn interrupt(child: &Child) -> TestResult {
-    let status = Command::new("kill").arg("-INT").arg(child.id().to_string()).status()?;
+fn send_signal(child: &Child, name: &str) -> TestResult {
+    let status = Command::new("kill").arg(name).arg(child.id().to_string()).status()?;
     assert!(status.success());
     Ok(())
 }
@@ -125,7 +126,7 @@ fn the_binary_serves_the_login_page_and_exits_cleanly_on_the_interrupt() -> Test
     let address = address_of(&mut reader)?;
     let status = status_line(address)?;
     assert!(status.contains("200"), "{status}");
-    interrupt(&child)?;
+    send_signal(&child, "-INT")?;
     let mut rest = String::new();
     reader.read_to_string(&mut rest)?;
     let exit = child.wait()?;
@@ -139,5 +140,120 @@ async fn a_failed_interrupt_wait_does_not_stop_the_server_and_a_signal_does() ->
     let handle = ServerHandle::new();
     stop_on(handle.clone(), Box::pin(ready(Err(io::Error::other("no signal"))))).await;
     stop_on(handle.clone(), Box::pin(ready(Ok(())))).await;
+    Ok(())
+}
+
+
+const HELD_REQUEST_HEAD: &str =
+    "POST /login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcde";
+
+
+const HELD_REQUEST_END: &str = "fghij";
+
+
+const HANG_READ_SECONDS: u64 = 60;
+
+
+const HANG_POLLS: u32 = 600;
+
+
+const HANG_POLL_MILLIS: u64 = 100;
+
+
+struct Served {
+    child: Child,
+    reader: BufReader<ChildStdout>,
+}
+
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        if let Err(error) = self.child.kill().and_then(|()| self.child.wait().map(drop)) {
+            tracing::warn!(%error, "the test child was already gone");
+        }
+    }
+}
+
+
+fn serving_child(file: &Path) -> Result<(Served, SocketAddr), TestError> {
+    let mut child = Command::new(PROGRAM)
+        .arg(file)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut reader = BufReader::new(child.stdout.take().ok_or("no stdout")?);
+    let address = address_of(&mut reader)?;
+    Ok((Served { child, reader }, address))
+}
+
+
+fn finished_with_log(mut served: Served, marker: &str) -> TestResult {
+    let exit = (0..HANG_POLLS)
+        .find_map(|_| {
+            std::thread::sleep(Duration::from_millis(HANG_POLL_MILLIS));
+            served.child.try_wait().transpose()
+        })
+        .ok_or("the child did not exit")??;
+    let mut rest = String::new();
+    served.reader.read_to_string(&mut rest)?;
+    assert!(exit.success(), "{rest}");
+    assert!(rest.contains(marker), "{rest}");
+    Ok(())
+}
+
+
+#[test]
+fn a_terminate_signal_answers_the_request_in_flight_then_exits_cleanly() -> TestResult {
+    let dir = tempdir()?;
+    let file = write_settings(dir.path(), "127.0.0.1:0")?;
+    let (served, address) = serving_child(&file)?;
+    let mut held = TcpStream::connect(address)?;
+    held.set_read_timeout(Some(Duration::from_secs(HANG_READ_SECONDS)))?;
+    held.write_all(HELD_REQUEST_HEAD.as_bytes())?;
+    send_signal(&served.child, "-TERM")?;
+    held.write_all(HELD_REQUEST_END.as_bytes())?;
+    let mut reply = String::new();
+    held.read_to_string(&mut reply)?;
+    assert!(reply.starts_with("HTTP/1.1 4"), "{reply}");
+    finished_with_log(served, "graceful shutdown")
+}
+
+
+#[test]
+fn two_signals_in_a_row_still_end_with_exit_zero() -> TestResult {
+    let dir = tempdir()?;
+    let file = write_settings(dir.path(), "127.0.0.1:0")?;
+    let (served, _address) = serving_child(&file)?;
+    send_signal(&served.child, "-TERM")?;
+    send_signal(&served.child, "-INT")?;
+    finished_with_log(served, "graceful shutdown")
+}
+
+
+#[test]
+fn a_client_holding_a_connection_past_the_grace_does_not_keep_the_process_alive() -> TestResult {
+    let dir = tempdir()?;
+    let file = write_settings(dir.path(), "127.0.0.1:0")?;
+    let (served, address) = serving_child(&file)?;
+    let mut held = TcpStream::connect(address)?;
+    held.write_all(HELD_REQUEST_HEAD.as_bytes())?;
+    send_signal(&served.child, "-TERM")?;
+    finished_with_log(served, "graceful shutdown")?;
+    drop(held);
+    Ok(())
+}
+
+
+fn refusing_signals() -> io::Result<web_ui::types::InterruptWait> {
+    Err(io::Error::other("signal registration refused"))
+}
+
+
+#[tokio::test]
+async fn a_refused_signal_registration_is_a_start_error() -> TestResult {
+    let failure = run(&[String::from("/nonexistent/web-ui.yaml")], refusing_signals).await;
+    let text = failure.err().ok_or("started without signals")?.to_string();
+    assert!(text.contains("signal registration refused"), "{text}");
     Ok(())
 }
