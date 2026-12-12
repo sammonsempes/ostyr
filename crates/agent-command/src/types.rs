@@ -1,4 +1,4 @@
-use crate::model::Sequences;
+use crate::model::{Sequences, SIGNATURE_HALF_BYTES};
 use std::error::Error;
 use std::io;
 
@@ -13,3 +13,6 @@ pub type SaveFn = dyn Fn(&Sequences) -> io::Result<()> + Send + Sync;
 
 
 pub type FillFn = fn(&mut [u8]) -> Result<(), getrandom::Error>;
+
+
+pub type SignatureHalves = ([u8; SIGNATURE_HALF_BYTES], [u8; SIGNATURE_HALF_BYTES]);

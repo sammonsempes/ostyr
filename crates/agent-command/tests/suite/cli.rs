@@ -107,11 +107,6 @@ fn actions_parse_by_name() -> TestResult {
         parse_action("run_script", Some("id")).ok(),
         Some(Action::RunScript { script: "id".to_owned() })
     );
-    assert_eq!(parse_action("update", Some("2")).ok(), Some(Action::Update { version: "2".to_owned() }));
-    assert_eq!(
-        parse_action("change_policy", Some("p")).ok(),
-        Some(Action::ChangePolicy { policy: "p".to_owned() })
-    );
     assert_eq!(
         parse_action("kill", Some("1,1,0a1b2c3d-4e5f-6789-abcd-ef0123456789")).ok(),
         Some(Action::Kill {

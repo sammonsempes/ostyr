@@ -3,7 +3,7 @@ use crate::common::{
     command, key_entry, replace_file, routine_envelope, sensitive_command, sensitive_envelope, setup, sign_with, signing_key, Setup, LIFETIME, NOW,
     ROUTINE_ID, ROUTINE_SEED, SENSITIVE_ID, SENSITIVE_SEED,
 };
-use crate::common::{SECOND, THIRD};
+use crate::common::{policy_action, update_action, SECOND, THIRD};
 use agent_command::codec::signing_message;
 use agent_command::error::CommandError;
 use agent_command::model::{Action, Command, Envelope, CLOCK_SKEW_SECONDS, MAX_LIFETIME_SECONDS};
@@ -73,9 +73,9 @@ fn every_sensitive_action_is_refused_with_a_routine_key() -> TestResult {
             boot_id: "0a1b2c3d-4e5f-6789-abcd-ef0123456789".to_owned(),
         },
         Action::RunScript { script: "id".to_owned() },
-        Action::Update { version: "1.0".to_owned() },
+        update_action(),
         Action::Uninstall,
-        Action::ChangePolicy { policy: "p".to_owned() },
+        policy_action(),
     ];
     actions.iter().zip(1..).try_for_each(|(action, sequence)| -> TestResult {
         let refusal = verify(&setup, &routine_envelope(&command(sequence, action.clone()))?);
@@ -106,9 +106,9 @@ fn routine_actions_are_not_sensitive() -> TestResult {
             "kill",
         ),
         (Action::RunScript { script: String::new() }, "run_script"),
-        (Action::Update { version: String::new() }, "update"),
+        (update_action(), "update"),
         (Action::Uninstall, "uninstall"),
-        (Action::ChangePolicy { policy: String::new() }, "change_policy"),
+        (policy_action(), "change_policy"),
     ];
     names.iter().for_each(|(action, name)| assert_eq!(action_name(action), *name));
     Ok(())

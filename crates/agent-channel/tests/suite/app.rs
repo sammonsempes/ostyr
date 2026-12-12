@@ -1705,9 +1705,17 @@ fn a_supported_action_without_its_executor_and_every_other_action_is_refused_and
             boot_id: "0a1b2c3d-4e5f-6789-abcd-ef0123456789".to_owned(),
         },
         Action::RunScript { script: "s".to_owned() },
-        Action::Update { version: "1".to_owned() },
+        Action::Update {
+            version: "1.0.0".to_owned(),
+            sha256: String::new(),
+            size: 1,
+            release_signature: [0; agent_command::model::RELEASE_SIGNATURE_BYTES],
+        },
         Action::Uninstall,
-        Action::ChangePolicy { policy: "p".to_owned() },
+        Action::ChangePolicy {
+            version: 1,
+            policy: "p".to_owned(),
+        },
         Action::InstallUpdates {
             packages: agent_command::model::PackageSelection::AllAllowed,
             reboot: agent_command::model::RebootPolicy::Never,
