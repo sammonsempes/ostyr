@@ -11,6 +11,7 @@ cfb-mode = "0.9"
 cmdb = { version = "0.0.0", path = "../cmdb" }
 core-config = { version = "0.0.0", path = "../core-config" }
 core-pg = { version = "0.0.0", path = "../core-pg" }
+getrandom = "0.4.3"
 hmac = "0.12"
 ipnet = "2"
 serde = { version = "1", features = ["derive"] }
@@ -20,6 +21,7 @@ site-collector = { version = "0.0.0", path = "../site-collector" }
 snmp-parser = "0.11.0"
 thiserror = "2"
 tracing = "0.1"
+visible-text = { version = "0.0.0", path = "../visible-text" }
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
