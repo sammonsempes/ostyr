@@ -51,6 +51,12 @@ pub const MAX_INTERVAL_SECONDS: u64 = 3_600;
 pub const MAX_ROUNDS: u64 = 100_000_000;
 
 
+pub const SINCE_HELD_WARN_POLLS: u64 = 600;
+
+
+pub const LOWEST_SINCE: i64 = 0;
+
+
 pub const STOP_POLL_MILLIS: u64 = 250;
 
 
@@ -106,6 +112,8 @@ pub struct KeaCounts {
     pub append_failures: u64,
     pub appended: u64,
     pub read_failures: u64,
+    /// Polls that ended with the follower not caught up, so the stored `since` was held at its start value.
+    pub since_held: u64,
 }
 
 
@@ -123,6 +131,9 @@ pub struct LeaseFollower {
     pub awaiting: Option<CursorRecord>,
     pub written: Option<CursorRecord>,
     pub paused: bool,
+    /// Consecutive polls that ended not caught up.
+    pub held_polls: u64,
+    pub held_warned: bool,
 }
 
 

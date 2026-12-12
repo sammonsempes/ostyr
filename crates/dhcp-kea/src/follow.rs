@@ -79,6 +79,8 @@ pub struct FollowState {
     pub stalled: bool,
     /// `resume_follow` could not restore the cursor and read the file from its header.
     pub cursor_reset: bool,
+    /// The last poll read the main file to the end of the length it opened, with no queued file, skip, stall or open compacted pass.
+    pub caught_up: bool,
 }
 
 
@@ -735,8 +737,26 @@ fn warn_column_count(before: u64, counts: &Counts) {
 }
 
 
+fn compacted_done(state: &FollowState) -> bool {
+    state.compacted.as_ref().is_none_or(|held| held.done)
+}
+
+
+/// True when the poll that opened `identity` with `length` left nothing unread: no error, no queued file, no skip, no stall, no open `.2` pass.
+pub fn is_caught_up(state: &FollowState, identity: FileIdentity, length: u64, read_ok: bool) -> bool {
+    read_ok
+        && state.queued.is_empty()
+        && state.identity == Some(identity)
+        && state.offset >= length
+        && !state.skipping
+        && !state.stalled
+        && compacted_done(state)
+}
+
+
 /// Reads the lines added since the last call into `out`; a replaced file is first read to its end through the old handle, then the new one is read from its header; a shorter file restarts at the header, a non-regular file is refused.
 pub fn poll(path: &Path, state: &mut FollowState, limits: &Limits, counts: &mut Counts, out: &mut Vec<Converted>) -> Result<(), KeaError> {
+    state.caught_up = false;
     match open_regular(path)? {
         None => {
             counts.absent += 1;
@@ -750,6 +770,7 @@ pub fn poll(path: &Path, state: &mut FollowState, limits: &Limits, counts: &mut 
             warn_beyond_seen(beyond, counts);
             recover_compacted(path, state, limits, counts, out, counts.restarts > restarts);
             warn_column_count(before, counts);
+            state.caught_up = is_caught_up(state, identity, length, result.is_ok());
             result
         }
     }

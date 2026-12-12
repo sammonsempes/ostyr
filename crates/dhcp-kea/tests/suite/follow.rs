@@ -1,9 +1,11 @@
 use crate::types::TestResult;
 use dhcp_kea::error::{HeaderError, KeaError};
-use dhcp_kea::follow::{malformed_summary, poll, remember, remember_key, Counts, FollowState, Limits, Remembered, MAX_OPEN_HANDLES};
+use dhcp_kea::follow::{
+    is_caught_up, malformed_summary, poll, remember, remember_key, Compacted, Counts, FollowState, Limits, Remembered, MAX_OPEN_HANDLES,
+};
 use dhcp_kea::row::Converted;
 use dhcp_kea::types::SeenLeases;
-use std::fs::{create_dir, metadata, remove_file, rename, write, OpenOptions};
+use std::fs::{create_dir, metadata, remove_file, rename, write, File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::process::Command;
@@ -976,5 +978,158 @@ fn a_full_seen_set_keeps_the_newest_created_leases_whatever_their_expiry_order()
     let survivors: Vec<&str> = run.state.seen.iter().map(|key| key.2.as_str()).collect();
     assert_eq!(survivors, ["10.0.2.2", "10.0.2.3"]);
     assert_eq!(run.counts.evicted, 1);
+    Ok(())
+}
+
+
+const END_IDENTITY: (u64, u64) = (7, 9);
+
+
+const TINY_LINE: u64 = 8;
+
+
+const TINY_BUDGET: u64 = 20;
+
+
+const FILE_LENGTH: u64 = 100;
+
+
+fn caught_state(directory: &Path) -> Result<FollowState, Box<dyn std::error::Error>> {
+    let handle = directory.join("held");
+    write(&handle, "x")?;
+    Ok(FollowState {
+        identity: Some(END_IDENTITY),
+        offset: FILE_LENGTH,
+        open: Some(File::open(&handle)?),
+        ..FollowState::default()
+    })
+}
+
+
+fn held_compacted(directory: &Path, done: bool) -> Result<Compacted, Box<dyn std::error::Error>> {
+    let handle = directory.join("compacted");
+    write(&handle, "x")?;
+    Ok(Compacted {
+        file: File::open(&handle)?,
+        identity: END_IDENTITY,
+        offset: 0,
+        columns: None,
+        row_failed: false,
+        beyond_warned: false,
+        skipping: false,
+        done,
+    })
+}
+
+
+#[test]
+fn caught_up_needs_every_condition_and_each_one_alone_clears_it() -> TestResult {
+    let directory = tempdir()?;
+    let base = caught_state(directory.path())?;
+    assert!(is_caught_up(&base, END_IDENTITY, FILE_LENGTH, true));
+    assert!(!is_caught_up(&base, END_IDENTITY, FILE_LENGTH, false));
+    assert!(!is_caught_up(&base, (1, 1), FILE_LENGTH, true));
+    assert!(!is_caught_up(&base, END_IDENTITY, FILE_LENGTH + 1, true));
+    let skipping = FollowState {
+        skipping: true,
+        ..caught_state(directory.path())?
+    };
+    assert!(!is_caught_up(&skipping, END_IDENTITY, FILE_LENGTH, true));
+    let stalled = FollowState {
+        stalled: true,
+        ..caught_state(directory.path())?
+    };
+    assert!(!is_caught_up(&stalled, END_IDENTITY, FILE_LENGTH, true));
+    let mut queued = caught_state(directory.path())?;
+    queued.queued.push_back(dhcp_kea::follow::Queued {
+        file: File::open(directory.path().join("held"))?,
+        identity: (1, 1),
+    });
+    assert!(!is_caught_up(&queued, END_IDENTITY, FILE_LENGTH, true));
+    let open_pass = FollowState {
+        compacted: Some(held_compacted(directory.path(), false)?),
+        ..caught_state(directory.path())?
+    };
+    assert!(!is_caught_up(&open_pass, END_IDENTITY, FILE_LENGTH, true));
+    let finished = FollowState {
+        compacted: Some(held_compacted(directory.path(), true)?),
+        ..caught_state(directory.path())?
+    };
+    assert!(is_caught_up(&finished, END_IDENTITY, FILE_LENGTH, true));
+    Ok(())
+}
+
+
+#[test]
+fn a_poll_sets_caught_up_only_at_the_end_and_resets_it_at_entry() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().join("kea-leases4.csv");
+    write(&path, lines(&[HEADER, ROW_1, ROW_2, ROW_3]))?;
+    let mut run = fresh();
+    let short = Limits {
+        max_lines: SMALL_LINES,
+        ..Limits::default()
+    };
+    step(&path, &mut run, &short)?;
+    assert!(!run.state.caught_up);
+    step(&path, &mut run, &short)?;
+    assert!(run.state.caught_up);
+    remove_file(&path)?;
+    step(&path, &mut run, &short)?;
+    assert!(!run.state.caught_up);
+    Ok(())
+}
+
+
+#[test]
+fn a_poll_that_errs_or_skips_a_long_line_or_stalls_or_holds_a_compacted_pass_is_not_caught_up() -> TestResult {
+    let directory = tempdir()?;
+    let path = directory.path().join("kea-leases4.csv");
+    write(&path, lines(&[HEADER, ROW_1]))?;
+    let mut run = fresh();
+    step(&path, &mut run, &Limits::default())?;
+    assert!(run.state.caught_up);
+    let tiny_lines = Limits {
+        max_line: TINY_LINE,
+        max_bytes: TINY_BUDGET,
+        ..Limits::default()
+    };
+    append(&path, &lines(&[ROW_2]))?;
+    step(&path, &mut run, &tiny_lines)?;
+    assert!(run.state.skipping);
+    assert!(!run.state.caught_up);
+    let stalled_path = directory.path().join("kea-leases6.csv");
+    write(&stalled_path, lines(&[HEADER, ROW_1]))?;
+    let mut stalled = fresh();
+    step(
+        &stalled_path,
+        &mut stalled,
+        &Limits {
+            max_bytes: 0,
+            ..Limits::default()
+        },
+    )?;
+    assert!(stalled.state.stalled);
+    assert!(!stalled.state.caught_up);
+    let bad = directory.path().join("kea-leases8.csv");
+    write(&bad, "not,a,header\n")?;
+    let mut failed = fresh();
+    assert!(step(&bad, &mut failed, &Limits::default()).is_err());
+    assert!(!failed.state.caught_up);
+    let pass = directory.path().join("kea-leases9.csv");
+    write(&pass, lines(&[HEADER]))?;
+    write(directory.path().join("kea-leases9.csv.2"), lines(&[HEADER, ROW_1, ROW_2, ROW_3]))?;
+    let mut open = fresh();
+    step(
+        &pass,
+        &mut open,
+        &Limits {
+            max_lines: SMALL_LINES,
+            ..Limits::default()
+        },
+    )?;
+    assert!(!open.state.caught_up);
+    step(&pass, &mut open, &Limits::default())?;
+    assert!(open.state.caught_up);
     Ok(())
 }
