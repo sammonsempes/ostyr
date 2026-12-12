@@ -3,6 +3,7 @@
 pub mod caddy;
 pub mod cli;
 pub mod convert;
+pub mod dns;
 pub mod error;
 pub mod journald;
 pub mod stream;
