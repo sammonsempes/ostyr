@@ -8,8 +8,9 @@ use crate::pg::execute;
 use crate::publish::{read_within, settings_cut};
 use crate::store::{read_published, MAX_PUBLISHED};
 use crate::store_model::{PublishedRead, Statement};
-use crate::types::{IncidentReadFn, InterruptWait, SignalsFn};
+use crate::types::{IncidentReadFn, InterruptWait, RuntimeFn, SignalsFn};
 use core_config::load::load_file;
+use core_config::main_helpers::runtime_workers;
 use core_pg::connect::connect;
 use core_pg::scope::TenantScope;
 use core_pg::settings::load_settings;
@@ -18,6 +19,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::runtime::Runtime;
 
 
 pub const USAGE: &str = "usage: ostyr-status-page <server.yaml>";
@@ -71,6 +73,18 @@ pub async fn stop_on(wait: InterruptWait) {
     if let Err(error) = wait.await {
         tracing::warn!(%error, "cannot wait for the stop signal");
     }
+}
+
+
+/// The runtime of the service: a refused worker is a named error, never a hang.
+pub fn runtime_with(build: RuntimeFn) -> Result<Runtime, StatusPageError> {
+    build(runtime_workers()).map_err(StatusPageError::Runtime)
+}
+
+
+/// The whole service on a runtime built by `build`, stopped by SIGINT or SIGTERM.
+pub fn run_service(arguments: &[String], build: RuntimeFn) -> Result<(), Box<dyn Error>> {
+    runtime_with(build)?.block_on(run(arguments, stop_signals))
 }
 
 

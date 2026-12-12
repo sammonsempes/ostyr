@@ -11,7 +11,8 @@ use pg_fake::certs::{loopback, make_pki};
 use pg_fake::fake::{self, int8_cell, Fake, Mode, Reply, INT8_OID, TEXT_OID};
 use pg_fake::types::Handler;
 use rcgen::SanType;
-use status_page::service::{pg_reader, run, start, stop_on, stop_signals, USAGE};
+use status_page::error::StatusPageError;
+use status_page::service::{pg_reader, run, run_service, runtime_with, start, stop_on, stop_signals, USAGE};
 use status_page::store::{COUNTS_SQL, PUBLISHED_SQL, UPDATES_SQL};
 use status_page::types::InterruptWait;
 use std::fs;
@@ -454,6 +455,40 @@ async fn run_refuses_a_bad_argument_list_and_a_failing_signal_registration() -> 
     assert_eq!(usage.to_string(), USAGE);
     let failing = run(&["x".to_owned()], failing_signals).await.err().ok_or("expected an error")?;
     assert!(failing.to_string().contains("no signals"));
+    Ok(())
+}
+
+
+fn refusing_runtime(workers: usize) -> io::Result<tokio::runtime::Runtime> {
+    Err(io::Error::new(io::ErrorKind::WouldBlock, format!("worker refused {workers}")))
+}
+
+
+#[test]
+fn a_refused_worker_is_a_named_error_with_its_cause() -> TestResult {
+    let refused = runtime_with(refusing_runtime).err().ok_or("a refusing build gave a runtime")?;
+    assert!(matches!(&refused, StatusPageError::Runtime(cause) if cause.kind() == io::ErrorKind::WouldBlock));
+    assert!(refused.to_string().contains("could not start its workers"));
+    let source = std::error::Error::source(&refused).ok_or("no source")?;
+    assert!(source.to_string().contains("worker refused"));
+    Ok(())
+}
+
+
+#[test]
+fn the_service_stops_on_a_refused_worker_before_any_other_work() -> TestResult {
+    let failure = run_service(&[], refusing_runtime).err().ok_or("the service ran on a refused runtime")?;
+    assert!(failure.to_string().contains("could not start its workers"));
+    Ok(())
+}
+
+
+#[test]
+fn a_built_runtime_runs_the_service() -> TestResult {
+    let failure = run_service(&[], core_config::main_helpers::checked_multi_thread_runtime)
+        .err()
+        .ok_or("the service ran without a settings file")?;
+    assert_eq!(failure.to_string(), USAGE);
     Ok(())
 }
 
