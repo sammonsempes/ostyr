@@ -6,6 +6,7 @@ use crate::commands::{commands_files_of, open_commands};
 #[cfg(windows)]
 use crate::commands_unsupported::{commands_files_of, open_commands};
 use crate::cost::{cost_files_of, open_cost};
+use crate::error::RuntimeError;
 use crate::events::{events_file_of, open_events};
 use crate::intel::{intel_files_of, open_intel};
 use crate::merge::{
@@ -22,7 +23,7 @@ use crate::phishing::{open_phishing_module, phishing_files_of, phishing_isolatio
 use crate::phishing_unsupported::phishing_files_of;
 use crate::software::{open_software, software_files_of};
 use crate::traces::{open_traces, require_tls, senders_startup, traces_files_of};
-use crate::types::InterruptWait;
+use crate::types::{InterruptWait, RuntimeFn};
 use alerts::backend::{lease, LOG_IGNORED_CRATE};
 use alerts::settings::{api_startup_reloads, module_audit, open_pg_engine_from, DEFAULT_TENANT};
 use cmdb::pg::report_legacy_macs;
@@ -31,6 +32,7 @@ use core_api::logging::reloadable_dispatch;
 use core_api::server::{listening_address, new_listener, run_loaded, stop_listener};
 use core_api::types::{SharedListener, StartupReloadFn};
 use core_config::load::{load_file, load_module};
+use core_config::main_helpers::runtime_workers;
 use core_config::reload::{open_engine, reload, ReloadContext, ReloadEngine};
 #[cfg(unix)]
 use core_config::signal::reload_on_signals;
@@ -44,6 +46,7 @@ use std::io::stdout;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::runtime::Runtime;
 use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
 
@@ -95,6 +98,18 @@ pub fn keep_live_all<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Co
 
 pub fn keep_live<Config: Send + Sync + 'static>(engine: &Arc<ReloadEngine<Config>>, file: &Path) -> Result<impl Sized, Box<dyn Error>> {
     keep_live_all(engine, &[file.to_path_buf()])
+}
+
+
+/// The runtime of the service, built by `build` with the available parallelism; a refused worker is a named error.
+pub fn runtime_with(build: RuntimeFn) -> Result<Runtime, RuntimeError> {
+    build(runtime_workers()).map_err(RuntimeError::Refused)
+}
+
+
+/// The whole service on a runtime built by `build`.
+pub fn serve_with(arguments: &[String], build: RuntimeFn) -> Result<(), Box<dyn Error>> {
+    runtime_with(build)?.block_on(run(arguments))
 }
 
 

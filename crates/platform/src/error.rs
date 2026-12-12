@@ -96,3 +96,10 @@ pub enum PlatformError {
     #[error("a selected module has no connection semaphore")]
     MissingPermits,
 }
+
+
+#[derive(Debug, Error)]
+pub enum RuntimeError {
+    #[error("the runtime could not start its workers: {0}")]
+    Refused(#[source] std::io::Error),
+}

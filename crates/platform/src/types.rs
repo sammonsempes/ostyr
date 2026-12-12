@@ -65,3 +65,7 @@ pub type OutcomeReadFn = fn(
     &core_pg::scope::TenantScope,
     &hunt_packs::command_outcome::OutcomeKey,
 ) -> Result<hunt_packs::command_outcome::OutcomeRows, hunt_packs::command_outcome::OutcomeReadError>;
+
+
+/// Builds the service runtime with the given number of workers.
+pub type RuntimeFn = fn(usize) -> std::io::Result<tokio::runtime::Runtime>;
