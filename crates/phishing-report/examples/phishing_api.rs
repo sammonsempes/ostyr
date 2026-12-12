@@ -8,7 +8,7 @@ mod service {
     use core_api::config::{DEFAULT_LOG_LEVEL, DEFAULT_TENANT};
     use core_api::logging::reloadable_dispatch;
     use core_api::server::{new_listener, run_loaded, stop_listener};
-    use core_api::state::replace_senders;
+    use core_api::state::{replace_mail_senders, replace_senders};
     use core_api::types::{SenderTable, SharedListener};
     use core_config::load::load_module;
     use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, ReloadOutcome, Subscriber};
@@ -16,10 +16,10 @@ mod service {
     use core_config::signal::reload_on_signals;
     use core_config::watch::watch_files;
     use core_pg::migrate::migrate;
-    use phishing_report::api::phishing_parts;
+    use phishing_report::api::{phishing_parts, REPORTS_PATH};
     use phishing_report::backend::{pg_backend, ACTOR};
     use phishing_report::isolate::{default_isolation, parse_child_main, CHILD_ARGUMENT};
-    use phishing_report::settings::open_phishing;
+    use phishing_report::settings::{settings_loader, settings_state, PhishingSettings};
     use phishing_report::store::{MIGRATIONS, MIGRATION_NAMESPACE};
     use std::error::Error;
     use std::io::{stderr, stdin, stdout, Write};
@@ -66,6 +66,14 @@ mod service {
     }
 
 
+    fn push_collectors(listener: &SharedListener, settings: &PhishingSettings) {
+        match listener.state.get() {
+            Some(state) => replace_mail_senders(state, &format!("POST {REPORTS_PATH}"), settings.collectors.iter().cloned().collect()),
+            None => tracing::error!("core-api has no state yet: the collectors were not handed over"),
+        }
+    }
+
+
     fn context_of(tenant: &str, module: &str, file: &Path) -> ReloadContext {
         ReloadContext {
             actor_id: ACTOR.to_owned(),
@@ -98,10 +106,17 @@ mod service {
         let senders_file = file_setting(&loaded, SETTING_SENDERS)?;
         let (opened, pg_file) = open_pg_engine_from(Path::new(module_file), &loaded, listener.clone(), ACTOR)?;
         let engine = Arc::new(opened);
-        let settings = Arc::new(open_phishing(
-            &phishing_file,
-            context_of(&tenant, &loaded.name, &phishing_file),
+        let collectors_hand_over = listener.clone();
+        let settings: Arc<ReloadEngine<PhishingSettings>> = Arc::new(open_engine(
+            settings_loader(phishing_file.clone()),
+            settings_state,
+            vec![Subscriber {
+                section: "collectors".to_owned(),
+                validate: Box::new(|_| Ok(())),
+                apply: Box::new(move |current: &PhishingSettings| push_collectors(&collectors_hand_over, current)),
+            }],
             module_audit(listener.clone()),
+            context_of(&tenant, &loaded.name, &phishing_file),
         )?);
         let hand_over = listener.clone();
         let senders: Arc<ReloadEngine<SenderTable>> = Arc::new(open_engine(
@@ -130,8 +145,11 @@ mod service {
         tokio::spawn(stop_on_interrupt(listener.clone()));
         let mut startup = api_startup_reloads(Arc::clone(&engine));
         let first_senders = listener.clone();
+        let first_collectors = listener.clone();
+        let first_settings = Arc::clone(&settings);
         startup.push(Box::new(move || {
             push_senders(&first_senders, &current_config(&senders));
+            push_collectors(&first_collectors, &current_config(&first_settings));
             ReloadOutcome::Unchanged
         }));
         let backend = pg_backend((engine, permits), settings, default_isolation()?);

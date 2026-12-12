@@ -636,8 +636,14 @@ pub fn note_sender_refused(app: &ApiState) -> u64 {
 }
 
 
-/// Admission of an ingest sender on headers only, before any body byte: token (401), media type (415), slots (429).
-pub fn sender_decision(app: &ApiState, headers: &HeaderMap, media: &[u8]) -> (Decision, Option<AdmittedSender>) {
+/// True when `name` is in the set pushed for `route_key`; no entry or an empty set admits nobody.
+pub fn mail_sender_allowed(app: &ApiState, route_key: &str, name: &str) -> bool {
+    app.mail_senders.load().get(route_key).is_some_and(|names| names.contains(name))
+}
+
+
+/// Admission on headers only: token (401), media (415), mail allowlist of `mail_route` (403), slots (429).
+pub fn sender_decision(app: &ApiState, headers: &HeaderMap, media: &[u8], mail_route: Option<&str>) -> (Decision, Option<AdmittedSender>) {
     let admitted = sender_digest(headers).and_then(|digest| app.senders.load().get(&digest).cloned().map(|name| (digest, name)));
     let actor = admitted
         .as_ref()
@@ -645,6 +651,7 @@ pub fn sender_decision(app: &ApiState, headers: &HeaderMap, media: &[u8]) -> (De
     let outcome = match admitted {
         None => Err(ApiError::Unauthorized),
         Some(_) if !sender_media_ok(headers, media) => Err(ApiError::UnsupportedMediaType),
+        Some((_, found)) if mail_route.is_some_and(|route| !mail_sender_allowed(app, route, &found)) => Err(ApiError::SenderNotAllowed),
         Some((digest, found)) => admit_sender(app, &found)
             .map(|permit| AdmittedSender {
                 name: found,
@@ -786,8 +793,8 @@ pub async fn guard(
     let state_changing = !request.method().is_safe();
     let privileged = rule.is_some_and(|found| found.sensitive || (state_changing && matches!(found.requirement, Requirement::Permission(_))));
     let (decision, sender) = match rule.map(|found| &found.requirement) {
-        Some(Requirement::Sender(_)) => sender_decision(&app, request.headers(), SENDER_CONTENT_TYPE),
-        Some(Requirement::MailSender(_)) => sender_decision(&app, request.headers(), MAIL_CONTENT_TYPE),
+        Some(Requirement::Sender(_)) => sender_decision(&app, request.headers(), SENDER_CONTENT_TYPE, None),
+        Some(Requirement::MailSender(_)) => sender_decision(&app, request.headers(), MAIL_CONTENT_TYPE, Some(&route)),
         requirement => {
             let decided = decide(&app, requirement, bearer_token(request.headers()), (app.clock)());
             let forwarded = request.extensions().get::<ForwardedBy>().map(|found| found.0.to_string());

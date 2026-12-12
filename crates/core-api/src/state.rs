@@ -6,7 +6,7 @@ use crate::previous::{read_previous_key, record_previous, remove_stale_previous,
 use crate::reload::{content_digest, reseal_accounts, RELOAD_ACTOR};
 use crate::routes::{core_access, openapi_document};
 use crate::server::{public_refusal, read_public};
-use crate::types::{AccessTable, ConnectionTable, SenderSlots, SenderTable};
+use crate::types::{AccessTable, ConnectionTable, MailSenderTable, SenderSlots, SenderTable};
 use crate::zitadel_passkey_flow::hold_to_floor;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use core_audit::log::{open_file_log, AuditLog};
@@ -212,6 +212,7 @@ pub fn build_state(
         detached_read_sources: ConnectionTable::default(),
         detached_reads_refused: AtomicU64::new(0),
         senders: ArcSwap::from_pointee(SenderTable::new()),
+        mail_senders: ArcSwap::from_pointee(MailSenderTable::new()),
         sender_slots: SenderSlots::default(),
         sender_pool: detached_pool(MAX_TRACE_DECODES),
         sender_refused: AtomicU64::new(0),
@@ -468,6 +469,17 @@ pub fn auth_context<'a>(app: &'a ApiState, request_id: &'a str, verify: VerifyFn
 /// Replaces the whole sender table: a request in flight keeps the snapshot it was admitted under.
 pub fn replace_senders(app: &ApiState, table: SenderTable) {
     app.senders.store(Arc::new(table));
+}
+
+
+/// Replaces the sender names a mail route admits, whole; the other routes keep theirs and a request in flight keeps its snapshot.
+pub fn replace_mail_senders(app: &ApiState, route_key: &str, names: BTreeSet<String>) {
+    let admitted = Arc::new(names);
+    app.mail_senders.rcu(|current| {
+        let mut next = MailSenderTable::clone(current);
+        next.insert(route_key.to_owned(), admitted.clone());
+        next
+    });
 }
 
 

@@ -21,7 +21,7 @@ use core_config::types::{LoaderFn, SettingsMap};
 use metrics_ingest::send::{statement_sender, SendError};
 use metrics_ingest::settings::MetricsSettings;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::task::JoinError;
 use traces_ingest::budget::{since, Context, SpanBudget};
@@ -88,9 +88,16 @@ pub fn push_senders(listener: &SharedListener, table: &SenderTable) {
 /// Runs once at start, after core-api built its state and before it listens: hands over the first table.
 pub fn senders_startup(listener: SharedListener, engine: Arc<ReloadEngine<SenderTable>>) -> StartupReloadFn {
     Box::new(move || {
-        push_senders(&listener, &current_config(&engine));
+        hand_over_under_gate(&engine, &|table: &SenderTable| push_senders(&listener, table));
         ReloadOutcome::Unchanged
     })
+}
+
+
+/// Reads the engine's configuration and hands it over while holding the reload gate, so a reload cannot land between the read and the push.
+pub fn hand_over_under_gate<Config>(engine: &ReloadEngine<Config>, hand_over: &dyn Fn(&Config)) {
+    let _serial = engine.gate.lock().unwrap_or_else(PoisonError::into_inner);
+    hand_over(&current_config(engine));
 }
 
 

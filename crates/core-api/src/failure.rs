@@ -37,6 +37,7 @@ pub fn error_parts(error: &ApiError) -> (StatusCode, &'static str, &'static str)
             "unsupported_media_type",
             "the content type or encoding is not supported",
         ),
+        ApiError::SenderNotAllowed => (StatusCode::FORBIDDEN, "sender_not_allowed", "this sender may not use this route"),
         ApiError::SenderBusy => (StatusCode::TOO_MANY_REQUESTS, "too_many_requests", "too many requests, retry later"),
         ApiError::ProviderUnavailable => (
             StatusCode::SERVICE_UNAVAILABLE,

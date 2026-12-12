@@ -1,11 +1,13 @@
 use crate::binary::{
-    accepting, edit_then_reload, fake_with, metrics_otlp_lines, refused_with, run_to_end, serve_tls_then_interrupt, write_site, CLOSED_PORT, PROGRAM,
+    accepting, edit_then_reload, fake_with, metrics_otlp_lines, post_status, refused_with, run_to_end, serve_then, serve_tls_then_interrupt,
+    write_site, CLOSED_PORT, PROGRAM,
 };
 use crate::types::{TestError, TestResult};
 use phishing_report::isolate::{ChildRequest, CHILD_ARGUMENT, EXIT_FAILED};
 use phishing_report::limits::Limits;
 use phishing_report::model::ReporterPolicy;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -220,4 +222,42 @@ async fn removing_the_tls_settings_is_refused_when_only_phishing_is_served() -> 
         "{audit}"
     );
     Ok(())
+}
+
+
+const LISTED_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+
+const OTLP_TOKEN: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+
+fn digest_of(token: &str) -> String {
+    format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_served_binary_refuses_a_sender_outside_the_collectors_from_the_first_request() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(accepting()).await?;
+    let extra = phishing_lines(dir.path(), true, Some(PHISHING_TEXT))?;
+    let module_file = write_site(dir.path(), fake.port, &ca_pem, "phishing", &extra)?;
+    fs::write(
+        dir.path().join("senders.yaml"),
+        format!(
+            "senders:\n  - name: collector\n    token_sha256: {}\n  - name: tracer\n    token_sha256: {}\n",
+            digest_of(LISTED_TOKEN),
+            digest_of(OTLP_TOKEN)
+        ),
+    )?;
+    let mail = dir.path().join("mail.eml");
+    fs::write(&mail, CHILD_MESSAGE)?;
+    let certificate = dir.path().join("server.pem");
+    let act = |address| {
+        assert_eq!(post_status(address, &certificate, "/phishing/reports", OTLP_TOKEN, &mail)?, "403");
+        let listed = post_status(address, &certificate, "/phishing/reports", LISTED_TOKEN, &mail)?;
+        assert!(listed != "403" && listed != "401" && listed != "000", "{listed}");
+        Ok(())
+    };
+    tokio::task::block_in_place(|| serve_then(&module_file, &act))
 }
