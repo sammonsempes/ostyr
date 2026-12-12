@@ -241,6 +241,11 @@ pub fn refusal_counts(refusals: &Refusals) -> RefusalCounts {
         backing_off: refusals.backing_off.load(Ordering::SeqCst),
         events_not_an_object: refusals.events_not_an_object.load(Ordering::SeqCst),
         events_too_large: refusals.events_too_large.load(Ordering::SeqCst),
+        orders_delivered: refusals.orders_delivered.load(Ordering::SeqCst),
+        orders_oversized: refusals.orders_oversized.load(Ordering::SeqCst),
+        orders_busy: refusals.orders_busy.load(Ordering::SeqCst),
+        orders_backing_off: refusals.orders_backing_off.load(Ordering::SeqCst),
+        orders_failed: refusals.orders_failed.load(Ordering::SeqCst),
     }
 }
 

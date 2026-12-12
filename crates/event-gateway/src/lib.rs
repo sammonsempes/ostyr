@@ -3,6 +3,7 @@
 pub mod error;
 pub mod heartbeat;
 pub mod model;
+pub mod orders;
 pub mod publish;
 pub mod run;
 pub mod serve;

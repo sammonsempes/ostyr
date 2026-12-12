@@ -75,6 +75,12 @@ pub const MAX_WAITING: u64 = 512;
 pub const MESSAGE_OVERHEAD: usize = 64;
 
 
+pub const DIRECT_GET_SUBJECT: &str = "JS.EVENTS.API.DIRECT.GET.orders";
+
+
+pub const STORED_TIME: &str = "2026-01-01T00:00:00Z";
+
+
 pub const STORED_NANOS: u64 = 1_790_230_470_084_404_000;
 
 
@@ -84,6 +90,13 @@ pub struct Queued {
     pub extra_headers: usize,
     pub repeated_values: usize,
     pub message_ids: Vec<String>,
+}
+
+
+pub struct StoredOrder {
+    pub subject: String,
+    pub sequence: u64,
+    pub payload: Vec<u8>,
 }
 
 
@@ -124,6 +137,12 @@ pub struct StubState {
     pub max_payload: usize,
     pub nonce: bool,
     pub delivered: u64,
+    pub orders: Vec<StoredOrder>,
+    pub requests: Vec<String>,
+    pub direct_status: Option<String>,
+    pub silent_direct: bool,
+    pub direct_subject_header: Option<String>,
+    pub direct_sequence_header: Option<u64>,
 }
 
 
@@ -420,8 +439,44 @@ pub fn status_message(inbox: &str, code: &str) -> Outgoing {
 }
 
 
+pub fn direct_get_reply(state: &StubState, reply: Option<&str>, payload: &[u8]) -> io::Result<Vec<Outgoing>> {
+    let request: Value = serde_json::from_slice(payload).map_err(io::Error::other)?;
+    let from = request.get("seq").and_then(Value::as_u64).unwrap_or(0);
+    let wanted = request.get("next_by_subj").and_then(Value::as_str).unwrap_or("");
+    let inbox = reply.unwrap_or("");
+    if state.silent_direct {
+        Ok(Vec::new())
+    } else if let Some(code) = state.direct_status.clone() {
+        Ok(vec![status_message(inbox, &code)])
+    } else {
+        let found = state
+            .orders
+            .iter()
+            .filter(|stored| stored.subject == wanted && stored.sequence >= from)
+            .min_by_key(|stored| stored.sequence);
+        Ok(vec![found.map_or_else(
+            || status_message(inbox, "404 Message Not Found"),
+            |stored| Outgoing {
+                target: inbox.to_owned(),
+                subject: None,
+                ack_reply: None,
+                headers: Some(format!(
+                    "NATS/1.0\r\nNats-Stream: orders\r\nNats-Sequence: {}\r\nNats-Time-Stamp: {STORED_TIME}\r\nNats-Subject: {}\r\n\r\n",
+                    state.direct_sequence_header.unwrap_or(stored.sequence),
+                    state.direct_subject_header.as_deref().unwrap_or(&stored.subject),
+                )),
+                payload: stored.payload.clone(),
+            },
+        )])
+    }
+}
+
+
 pub fn route(state: &mut StubState, subject: &str, reply: Option<&str>, headers: &str, payload: &[u8]) -> io::Result<Vec<Outgoing>> {
-    if subject.starts_with(API_PREFIX) && subject.contains(INFO_MARKER) {
+    state.requests.push(subject.to_owned());
+    if subject == DIRECT_GET_SUBJECT {
+        direct_get_reply(state, reply, payload)
+    } else if subject.starts_with(API_PREFIX) && subject.contains(INFO_MARKER) {
         Ok(info_reply(state, subject, reply))
     } else if subject.starts_with(PULL_PREFIX) {
         pull_reply(state, reply, payload)
