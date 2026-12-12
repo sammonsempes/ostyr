@@ -5,9 +5,10 @@ use arc_swap::ArcSwap;
 use command_issue::issue::{IssueAction, IssueRequest, Issued, Issuer};
 use command_issue::key::Pair;
 use command_issue::limits::Limits;
+use command_issue::order::{OrderIssuer, MAX_ORDER_BYTES};
 use command_issue::queue::{open_command_dirs, sync_directory, unlink_name, CommandDirs};
-use command_issue::sequence::{ALLOCATE_SQL, COUNT_SQL, LOCK_SQL, ROW_SQL};
-use command_issue::types::{ClockFn, HookFn};
+use command_issue::sequence::{ALLOCATE_SQL, COUNT_SQL, LOCK_SQL, ROW_SQL, SESSION_LOCK_SQL, SESSION_UNLOCK_SQL};
+use command_issue::types::{ClockFn, HookFn, PublishFn};
 use core_pg::connect::connect;
 use core_pg::settings::{parse_settings, PgSettings};
 use ed25519_dalek::SigningKey;
@@ -89,6 +90,8 @@ pub struct Script {
     pub on_commit: Mutex<Option<Arc<Hook>>>,
     pub held: Mutex<bool>,
     pub free: Condvar,
+    pub session_held: Mutex<bool>,
+    pub session_free: Condvar,
     pub waiting: Notify,
 }
 
@@ -108,6 +111,8 @@ pub fn new_script() -> Arc<Script> {
         on_commit: Mutex::new(None),
         held: Mutex::new(false),
         free: Condvar::new(),
+        session_held: Mutex::new(false),
+        session_free: Condvar::new(),
         waiting: Notify::new(),
     })
 }
@@ -126,6 +131,25 @@ pub fn acquire(script: &Script) {
     }
     let (mut guard, _timeout) = script
         .free
+        .wait_timeout_while(held, HANG_GUARD, |taken| *taken)
+        .unwrap_or_else(PoisonError::into_inner);
+    *guard = true;
+}
+
+
+pub fn release_session(script: &Script) {
+    *locked(&script.session_held) = false;
+    script.session_free.notify_all();
+}
+
+
+pub fn acquire_session(script: &Script) {
+    let held = locked(&script.session_held);
+    if *held {
+        script.waiting.notify_one();
+    }
+    let (mut guard, _timeout) = script
+        .session_free
         .wait_timeout_while(held, HANG_GUARD, |taken| *taken)
         .unwrap_or_else(PoisonError::into_inner);
     *guard = true;
@@ -170,6 +194,12 @@ pub fn answer(script: &Script, sql: &str) -> Reply {
         Reply::Error(code)
     } else if silenced {
         rows_of(1, vec![], vec![TEXT_OID, TEXT_OID, INT8_OID])
+    } else if sql.contains(SESSION_LOCK_SQL) {
+        acquire_session(script);
+        Reply::Done
+    } else if sql.contains(SESSION_UNLOCK_SQL) {
+        release_session(script);
+        Reply::Done
     } else if sql.contains(LOCK_SQL) {
         acquire(script);
         Reply::Done
@@ -308,6 +338,22 @@ pub fn issuer_with<'a>(rig: &'a Rig, client: &'a Client, hook: &'a HookFn) -> Is
         before_publish: hook,
         sync: sync_directory,
         unlink: unlink_name,
+        agent_limit_refusals: &rig.refusals,
+    }
+}
+
+
+pub fn order_issuer_with<'a>(rig: &'a Rig, client: &'a Client, hook: &'a HookFn, publish: &'a PublishFn) -> OrderIssuer<'a> {
+    OrderIssuer {
+        client,
+        keys: &rig.keys,
+        pairs: &rig.pairs,
+        limits: rig.limits,
+        max_order_bytes: MAX_ORDER_BYTES,
+        deadline: DEADLINE,
+        clock: rig.clock.as_ref(),
+        before_publish: hook,
+        publish,
         agent_limit_refusals: &rig.refusals,
     }
 }

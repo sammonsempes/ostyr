@@ -1,3 +1,5 @@
+use crate::issue::Issued;
+use crate::order::PublishRefusal;
 use agent_command::error::SignError;
 use agent_command::types::BoxError;
 use core_config::secret_file::SecretFileError;
@@ -47,6 +49,16 @@ pub enum PairError {
 pub enum IssueError {
     #[error("the agent id is refused")]
     InvalidAgent,
+    #[error("the tenant is refused as a subject token")]
+    InvalidTenant,
+    #[error("the signed order exceeds the size cap")]
+    OrderTooLarge,
+    #[error("the order was issued and committed but not confirmed delivered: {refusal}")]
+    Publish {
+        issued: Box<Issued>,
+        #[source]
+        refusal: PublishRefusal,
+    },
     #[error("the signing key is unusable")]
     KeyUnusable(#[source] KeyRefusal),
     #[error("the agent queue is full")]
