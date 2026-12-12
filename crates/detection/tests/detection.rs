@@ -37,8 +37,8 @@ use detection::model::{
     MAX_STORED_EVENT_IDS,
 };
 use detection::pg::{
-    alert_of, commit_pg, commit_pg_unless_stopped, commit_with, has_open_link, open_pg_store, pg_commit, screen_records, severity_of, stored_ids,
-    system_micros,
+    alert_of, commit_pg, commit_pg_unless_stopped, commit_with, has_open_link, open_pg_store, open_pg_store_with, pg_commit, screen_records,
+    severity_of, stored_ids, system_micros,
 };
 #[cfg(unix)]
 use detection::retro_start::real_adapters;
@@ -3357,5 +3357,23 @@ fn through_run_service_a_postgres_commit_that_answers_touches_the_heartbeat() ->
     });
     run_service(&path, stop, commit_alerts)?;
     assert!(beat.exists());
+    Ok(())
+}
+
+
+fn refusing_runtime(workers: usize) -> std::io::Result<tokio::runtime::Runtime> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        format!("worker refused for {workers}"),
+    ))
+}
+
+
+#[test]
+fn refused_worker_is_a_named_runtime_error() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let (_database, bench) = pg_bench()?;
+    let engine = open_pg_engine(bench.path.clone(), fixed_of(&bench.path)?, audit_fn(&bench.audit), context(&bench.path))?;
+    let refused = open_pg_store_with(Arc::new(engine), fixed_micros, refusing_runtime);
+    assert!(matches!(refused, Err(SinkError::Runtime(_))));
     Ok(())
 }

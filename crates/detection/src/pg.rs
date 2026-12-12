@@ -4,7 +4,7 @@ use crate::model::{
     AlertRecord, AlertStore, PgStore, HOST_FIELD, MAX_EVENT_MS, MICROS_PER_SECOND, MIN_EVENT_MS, NANOS_PER_MILLI, REPLACEMENT, USER_FIELD,
 };
 use crate::store::bound_record;
-use crate::types::MicrosFn;
+use crate::types::{MicrosFn, RuntimeBuildFn};
 use alerts::entity::{entity_text, EntityText, ENTITY_CUT_OPEN};
 use alerts::error::StoreError;
 use alerts::id::alert_id;
@@ -15,6 +15,7 @@ use alerts::store::{
     MIGRATION_NAMESPACE,
 };
 use alerts::types::Executor;
+use core_config::main_helpers::checked_multi_thread_runtime;
 use core_config::reload::{current_config, ReloadEngine};
 use core_pg::connect::connect;
 use core_pg::error::PgError;
@@ -27,7 +28,7 @@ use std::time::Duration;
 use stream_correlation::level::Level;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
-use tokio::runtime::{Builder, Runtime};
+use tokio::runtime::Runtime;
 use tokio_postgres::Client;
 use tracing::debug;
 
@@ -222,11 +223,13 @@ pub async fn open_client(settings: &PgSettings) -> Result<Client, SinkError> {
 
 
 pub fn open_pg_store(settings: Arc<ReloadEngine<PgSettings>>, clock: MicrosFn) -> Result<PgStore, SinkError> {
-    let runtime = Builder::new_multi_thread()
-        .worker_threads(DATABASE_WORKERS)
-        .enable_all()
-        .build()
-        .map_err(SinkError::Runtime)?;
+    open_pg_store_with(settings, clock, checked_multi_thread_runtime)
+}
+
+
+/// `open_pg_store` over an injected runtime builder, so that a refused worker can be tested.
+pub fn open_pg_store_with(settings: Arc<ReloadEngine<PgSettings>>, clock: MicrosFn, build: RuntimeBuildFn) -> Result<PgStore, SinkError> {
+    let runtime = build(DATABASE_WORKERS).map_err(SinkError::Runtime)?;
     Ok(PgStore {
         runtime,
         settings,
