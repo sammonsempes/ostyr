@@ -3,10 +3,11 @@
 
 use crate::error::RuntimeError;
 use crate::server::serve_web;
-use crate::types::{InterruptWait, RuntimeFn};
+use crate::types::{InterruptWait, RuntimeFn, SignalsFn};
 use core_api::types::ServerHandle;
 use core_config::main_helpers::runtime_workers;
 use std::error::Error;
+use std::io;
 use std::io::stdout;
 use std::path::Path;
 use std::time::Duration;
@@ -22,7 +23,10 @@ const USAGE: &str = "usage: ostyr-web-ui <web-ui.yaml>";
 
 pub async fn stop_on(handle: ServerHandle, wait: InterruptWait) {
     match wait.await {
-        Ok(()) => handle.graceful_shutdown(Some(Duration::from_secs(SHUTDOWN_GRACE_SECONDS))),
+        Ok(()) => {
+            tracing::info!("graceful shutdown");
+            handle.graceful_shutdown(Some(Duration::from_secs(SHUTDOWN_GRACE_SECONDS)));
+        }
         Err(error) => tracing::error!(%error, "cannot listen for the interrupt signal"),
     }
 }
@@ -38,9 +42,31 @@ pub async fn announce(handle: ServerHandle) {
 }
 
 
-pub async fn run(arguments: &[String], wait: InterruptWait) -> Result<(), Box<dyn Error>> {
+/// Registers SIGINT and SIGTERM at once, so a signal sent after the call is never lost; the wait resolves on the first.
+#[cfg(unix)]
+pub fn stop_signals() -> io::Result<InterruptWait> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(Box::pin(async move {
+        tokio::select! {
+            _ = interrupt.recv() => Ok(()),
+            _ = terminate.recv() => Ok(()),
+        }
+    }))
+}
+
+
+#[cfg(not(unix))]
+pub fn stop_signals() -> io::Result<InterruptWait> {
+    Ok(Box::pin(tokio::signal::ctrl_c()))
+}
+
+
+pub async fn run(arguments: &[String], signals: SignalsFn) -> Result<(), Box<dyn Error>> {
     match arguments {
         [path] => {
+            let wait = signals()?;
             let subscriber = tracing_subscriber::fmt()
                 .json()
                 .with_writer(BoxMakeWriter::new(stdout))
@@ -65,6 +91,6 @@ pub fn runtime_with(build: RuntimeFn) -> Result<Runtime, RuntimeError> {
 
 
 /// The whole service on a runtime built by `build`.
-pub fn run_web_ui(arguments: &[String], wait: InterruptWait, build: RuntimeFn) -> Result<(), Box<dyn Error>> {
-    runtime_with(build)?.block_on(run(arguments, wait))
+pub fn run_web_ui(arguments: &[String], signals: SignalsFn, build: RuntimeFn) -> Result<(), Box<dyn Error>> {
+    runtime_with(build)?.block_on(run(arguments, signals))
 }

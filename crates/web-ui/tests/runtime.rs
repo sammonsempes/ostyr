@@ -11,12 +11,18 @@ use tokio::runtime::Runtime;
 use types::TestResult;
 use web_ui::error::RuntimeError;
 use web_ui::serve::{run_web_ui, runtime_with};
+use web_ui::types::InterruptWait;
 
 
 const REFUSAL: &str = "worker thread refused";
 
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_ostyr-web-ui");
+
+
+fn ready_signals() -> io::Result<InterruptWait> {
+    Ok(Box::pin(ready(Ok(()))))
+}
 
 
 fn refusing(workers: usize) -> io::Result<Runtime> {
@@ -37,7 +43,7 @@ fn a_refused_worker_is_a_named_error_with_its_cause() -> TestResult {
 
 #[test]
 fn the_service_stops_on_a_refused_worker_before_any_other_work() -> TestResult {
-    let failure = run_web_ui(&[String::from("/nonexistent/web-ui.yaml")], Box::pin(ready(Ok(()))), refusing)
+    let failure = run_web_ui(&[String::from("/nonexistent/web-ui.yaml")], ready_signals, refusing)
         .err()
         .ok_or("the service ran on a refused runtime")?;
     assert!(failure.to_string().contains("could not start its workers"));
@@ -48,7 +54,7 @@ fn the_service_stops_on_a_refused_worker_before_any_other_work() -> TestResult {
 
 #[test]
 fn a_built_runtime_runs_the_service() -> TestResult {
-    let failure = run_web_ui(&[], Box::pin(ready(Ok(()))), real_build)
+    let failure = run_web_ui(&[], ready_signals, real_build)
         .err()
         .ok_or("the service ran without a settings file")?;
     assert!(failure.to_string().contains("usage"));
