@@ -9,7 +9,7 @@ use core_pg::scope::TenantScope;
 pub const MIGRATION_NAMESPACE: &str = "dhcp_kea";
 
 
-pub const MIGRATIONS: [Migration; 7] = [
+pub const MIGRATIONS: [Migration; 8] = [
     Migration {
         version: "001_dhcp_lookup_cursor",
         sql: include_str!("../migrations/001_dhcp_lookup_cursor.sql"),
@@ -37,6 +37,10 @@ pub const MIGRATIONS: [Migration; 7] = [
     Migration {
         version: "007_dhcp_history_per_source",
         sql: include_str!("../migrations/007_dhcp_history_per_source.sql"),
+    },
+    Migration {
+        version: "008_dhcp_history_expiry_cap",
+        sql: include_str!("../migrations/008_dhcp_history_expiry_cap.sql"),
     },
 ];
 
