@@ -1,0 +1,428 @@
+//! `journalctl --output=json` entries mapped to ECS host events. Any local user can write an entry: only the `_`-prefixed fields are identity.
+
+use crate::convert::Outcome;
+use crate::error::JournalFault;
+use crate::suricata::{clean, clean_identity, cut_text, is_unsafe, non_empty, with_labels, REPLACEMENT};
+use crate::types::{Cursor, Label};
+use core_export::ecs::{blank_event, EcsEvent, EventFields, HostFields, ProcessFields, UserFields};
+use serde::{Deserialize, Deserializer};
+use serde_json::from_str;
+use serde_json::value::RawValue;
+use time::{OffsetDateTime, UtcOffset};
+use tracing::warn;
+
+
+pub const MODULE: &str = "journald";
+
+
+pub const DATASET_PREFIX: &str = "journald.";
+
+
+pub const OTHER_TRANSPORT: &str = "other";
+
+
+pub const TRANSPORTS: [&str; 5] = ["syslog", "journal", "stdout", "kernel", "audit"];
+
+
+pub const BAD_LABEL_PREFIX: &str = "journal_bad_";
+
+
+pub const TEXT_SHAPE: &str = "text";
+
+
+pub const MAX_MESSAGE_CHARS: usize = 4_096;
+
+
+pub const MAX_COMMAND_LINE_CHARS: usize = 4_096;
+
+
+pub const MAX_DIGITS: usize = 20;
+
+
+pub const MAX_MICROS: u64 = 253_402_300_799_999_999;
+
+
+pub const NANOS_PER_MICRO: i128 = 1_000;
+
+
+pub const MACHINE_ID_CHARS: usize = 32;
+
+
+pub const MAX_CURSOR_BYTES: usize = 256;
+
+
+pub const PRIORITIES: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7"];
+
+
+pub const CURSOR_PARTS: [(&str, usize, usize); 6] = [("s=", 32, 32), ("i=", 1, 16), ("b=", 32, 32), ("m=", 1, 16), ("t=", 1, 16), ("x=", 1, 16)];
+
+
+/// The keys the mapping reads; every other key, at every depth, is skipped by serde without being built, and a repeated key is refused.
+#[derive(Debug, Deserialize)]
+pub struct JournalLine {
+    #[serde(rename = "__REALTIME_TIMESTAMP", default, deserialize_with = "present")]
+    pub realtime: Option<Box<RawValue>>,
+    #[serde(rename = "_SOURCE_REALTIME_TIMESTAMP", default, deserialize_with = "present")]
+    pub source_realtime: Option<Box<RawValue>>,
+    #[serde(rename = "__SEQNUM", default, deserialize_with = "present")]
+    pub sequence: Option<Box<RawValue>>,
+    #[serde(rename = "__CURSOR", default, deserialize_with = "present")]
+    pub cursor: Option<Box<RawValue>>,
+    #[serde(rename = "_MACHINE_ID", default, deserialize_with = "present")]
+    pub machine_id: Option<Box<RawValue>>,
+    #[serde(rename = "_BOOT_ID", default, deserialize_with = "present")]
+    pub boot_id: Option<Box<RawValue>>,
+    #[serde(rename = "_HOSTNAME", default, deserialize_with = "present")]
+    pub hostname: Option<Box<RawValue>>,
+    #[serde(rename = "_TRANSPORT", default, deserialize_with = "present")]
+    pub transport: Option<Box<RawValue>>,
+    #[serde(rename = "_PID", default, deserialize_with = "present")]
+    pub pid: Option<Box<RawValue>>,
+    #[serde(rename = "_UID", default, deserialize_with = "present")]
+    pub uid: Option<Box<RawValue>>,
+    #[serde(rename = "_EXE", default, deserialize_with = "present")]
+    pub exe: Option<Box<RawValue>>,
+    #[serde(rename = "_CMDLINE", default, deserialize_with = "present")]
+    pub cmdline: Option<Box<RawValue>>,
+    #[serde(rename = "_COMM", default, deserialize_with = "present")]
+    pub comm: Option<Box<RawValue>>,
+    #[serde(rename = "_SYSTEMD_UNIT", default, deserialize_with = "present")]
+    pub unit: Option<Box<RawValue>>,
+    #[serde(rename = "PRIORITY", default, deserialize_with = "present")]
+    pub priority: Option<Box<RawValue>>,
+    #[serde(rename = "SYSLOG_IDENTIFIER", default, deserialize_with = "present")]
+    pub syslog_identifier: Option<Box<RawValue>>,
+    #[serde(rename = "SYSLOG_PID", default, deserialize_with = "present")]
+    pub syslog_pid: Option<Box<RawValue>>,
+    #[serde(rename = "SYSLOG_FACILITY", default, deserialize_with = "present")]
+    pub facility: Option<Box<RawValue>>,
+    #[serde(rename = "MESSAGE", default, deserialize_with = "present")]
+    pub message: Option<Box<RawValue>>,
+}
+
+
+/// What one declared key held: nothing, a JSON string, or a value of another shape (named, never copied).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Field {
+    Absent,
+    Text(String),
+    Bad(&'static str),
+}
+
+
+/// Keeps a JSON `null` as a present value (an `Option<Box<RawValue>>` field alone would read it as absent).
+pub fn present<'de, Source: Deserializer<'de>>(source: Source) -> Result<Option<Box<RawValue>>, Source::Error> {
+    Box::<RawValue>::deserialize(source).map(Some)
+}
+
+
+/// The shape word of a raw JSON value, from its first byte only.
+pub fn shape(raw: &str) -> &'static str {
+    match raw.bytes().next() {
+        Some(b'[') => "array",
+        Some(b'{') => "object",
+        Some(b'n') => "null",
+        Some(b't' | b'f') => "bool",
+        Some(b'"') => TEXT_SHAPE,
+        _ => "number",
+    }
+}
+
+
+/// A raw value read as a JSON string; any other shape (or a string serde cannot decode) is named.
+pub fn field_of(raw: Option<&RawValue>) -> Field {
+    raw.map_or(Field::Absent, |found| match from_str::<String>(found.get()) {
+        Ok(text) => Field::Text(text),
+        Err(_) => Field::Bad(shape(found.get())),
+    })
+}
+
+
+/// A label for a mapped field that could not be used: its fixed name and the shape word, never its content.
+pub fn bad_label(name: &str, shown: &str) -> Label {
+    warn!(name, shown, "a journal field is unusable");
+    (format!("{BAD_LABEL_PREFIX}{name}"), shown.to_string())
+}
+
+
+/// The text of a mapped field; a wrong shape is the label `journal_bad_<name>`.
+pub fn text_of(name: &str, raw: Option<&RawValue>) -> (Option<String>, Option<Label>) {
+    match field_of(raw) {
+        Field::Absent => (None, None),
+        Field::Text(text) => (Some(text).filter(|found| !found.is_empty()), None),
+        Field::Bad(found) => (None, Some(bad_label(name, found))),
+    }
+}
+
+
+/// A text field passed through `cleaner`.
+pub fn cleaned(name: &str, raw: Option<&RawValue>, cleaner: fn(&str) -> String) -> (Option<String>, Option<Label>) {
+    let (found, bad) = text_of(name, raw);
+    (found.as_deref().map(cleaner), bad)
+}
+
+
+/// Characters made safe to store, then cut at `max` with the usual marker.
+pub fn clean_to(text: &str, max: usize) -> String {
+    let printable: String = text.chars().map(|found| if is_unsafe(found) { REPLACEMENT } else { found }).collect();
+    cut_text(&printable, max)
+}
+
+
+pub fn clean_message(text: &str) -> String {
+    clean_to(text, MAX_MESSAGE_CHARS)
+}
+
+
+pub fn clean_command_line(text: &str) -> String {
+    clean_to(text, MAX_COMMAND_LINE_CHARS)
+}
+
+
+/// 1 to 20 ASCII digits and nothing else (`u64::from_str` alone accepts a `+`), then the value.
+pub fn digits(text: &str) -> Option<u64> {
+    Some(text)
+        .filter(|found| (1..=MAX_DIGITS).contains(&found.len()) && found.bytes().all(|symbol| symbol.is_ascii_digit()))
+        .and_then(|found| found.parse().ok())
+}
+
+
+/// A number written as a JSON string of digits and at most `max`; anything else is the label `journal_bad_<name>` (shape `text`).
+pub fn number_of(name: &str, raw: Option<&RawValue>, max: u64) -> (Option<u64>, Option<Label>) {
+    match text_of(name, raw) {
+        (Some(found), _) => match digits(&found).filter(|value| *value <= max) {
+            Some(value) => (Some(value), None),
+            None => (None, Some(bad_label(name, TEXT_SHAPE))),
+        },
+        (None, bad) => (None, bad),
+    }
+}
+
+
+/// A number that must fit a `u32` (`_PID`, `_UID`).
+pub fn small_of(name: &str, raw: Option<&RawValue>) -> (Option<u32>, Option<Label>) {
+    let (found, bad) = number_of(name, raw, u64::from(u32::MAX));
+    (found.and_then(|value| u32::try_from(value).ok()), bad)
+}
+
+
+/// `PRIORITY`: exactly one digit from 0 to 7.
+pub fn priority_of(raw: Option<&RawValue>) -> (Option<u32>, Option<Label>) {
+    match text_of("priority", raw) {
+        (Some(found), _) => match PRIORITIES.iter().zip(u32::MIN..).find(|(word, _)| **word == found) {
+            Some((_, level)) => (Some(level), None),
+            None => (None, Some(bad_label("priority", TEXT_SHAPE))),
+        },
+        (None, bad) => (None, bad),
+    }
+}
+
+
+/// Lowercase hexadecimal of exactly `length` characters.
+pub fn is_hex(text: &str, length: usize) -> bool {
+    text.len() == length && text.bytes().all(|symbol| symbol.is_ascii_digit() || (b'a'..=b'f').contains(&symbol))
+}
+
+
+/// A 128-bit identifier (`_MACHINE_ID`, `_BOOT_ID`): 32 lowercase hex characters, else the label `journal_bad_<name>`.
+pub fn hex_id_of(name: &str, raw: Option<&RawValue>) -> (Option<String>, Option<Label>) {
+    match text_of(name, raw) {
+        (Some(found), _) if is_hex(&found, MACHINE_ID_CHARS) => (Some(found), None),
+        (Some(_), _) => (None, Some(bad_label(name, TEXT_SHAPE))),
+        (None, bad) => (None, bad),
+    }
+}
+
+
+/// Microseconds since the epoch up to 9999-12-31T23:59:59.999999 as a UTC time.
+pub fn time_from_micros(micros: u64) -> Result<OffsetDateTime, JournalFault> {
+    Some(micros)
+        .filter(|value| *value <= MAX_MICROS)
+        .and_then(|value| OffsetDateTime::from_unix_timestamp_nanos(i128::from(value) * NANOS_PER_MICRO).ok())
+        .and_then(|moment| moment.checked_to_offset(UtcOffset::UTC))
+        .ok_or(JournalFault::Timestamp)
+}
+
+
+/// The event time: `__REALTIME_TIMESTAMP` only, as a JSON string of digits.
+pub fn event_time(raw: Option<&RawValue>) -> Result<OffsetDateTime, JournalFault> {
+    match field_of(raw) {
+        Field::Text(found) => digits(&found).ok_or(JournalFault::Timestamp).and_then(time_from_micros),
+        Field::Absent | Field::Bad(_) => Err(JournalFault::Timestamp),
+    }
+}
+
+
+/// `_SOURCE_REALTIME_TIMESTAMP` (sender-influenced) kept as a label when it is a usable time, never as the event time.
+pub fn source_realtime(raw: Option<&RawValue>) -> (Option<String>, Option<Label>) {
+    match number_of("sourcerealtime", raw, MAX_MICROS) {
+        (Some(value), _) => (Some(value.to_string()), None),
+        (None, bad) => (None, bad),
+    }
+}
+
+
+/// The dataset word: `_TRANSPORT` when it is one of the five known words, else `other`.
+pub fn transport_of(raw: Option<&RawValue>) -> (&'static str, Option<Label>) {
+    let (found, bad) = text_of("transport", raw);
+    let word = TRANSPORTS
+        .iter()
+        .find(|known| Some(**known) == found.as_deref())
+        .copied()
+        .unwrap_or(OTHER_TRANSPORT);
+    (word, bad)
+}
+
+
+/// The last path component of `_EXE`, the only source of `process.name`.
+pub fn basename(path: &str) -> Option<&str> {
+    Some(path.rsplit_once('/').map_or(path, |(_, tail)| tail)).filter(|found| !found.is_empty())
+}
+
+
+fn label(key: &str, value: Option<String>) -> Option<Label> {
+    value.map(|found| (key.to_string(), found))
+}
+
+
+/// The ECS event of one entry.
+pub fn journal_event(line: &JournalLine) -> Result<EcsEvent, JournalFault> {
+    let moment = event_time(line.realtime.as_deref())?;
+    let (word, bad_transport) = transport_of(line.transport.as_deref());
+    let (severity, bad_priority) = priority_of(line.priority.as_deref());
+    let (sequence, bad_sequence) = number_of("seqnum", line.sequence.as_deref(), u64::MAX);
+    let (message, bad_message) = cleaned("message", line.message.as_deref(), clean_message);
+    let (hostname, bad_hostname) = cleaned("hostname", line.hostname.as_deref(), clean_identity);
+    let (machine_id, bad_machine_id) = hex_id_of("machineid", line.machine_id.as_deref());
+    let (boot_id, bad_boot_id) = hex_id_of("bootid", line.boot_id.as_deref());
+    let (pid, bad_pid) = small_of("pid", line.pid.as_deref());
+    let (uid, bad_uid) = small_of("uid", line.uid.as_deref());
+    let (exe_text, bad_exe) = text_of("exe", line.exe.as_deref());
+    let (command_line, bad_command_line) = cleaned("cmdline", line.cmdline.as_deref(), clean_command_line);
+    let (comm, bad_comm) = cleaned("comm", line.comm.as_deref(), clean);
+    let (unit, bad_unit) = cleaned("unit", line.unit.as_deref(), clean);
+    let (identifier, bad_identifier) = cleaned("syslogidentifier", line.syslog_identifier.as_deref(), clean);
+    let (syslog_pid, bad_syslog_pid) = number_of("syslogpid", line.syslog_pid.as_deref(), u64::from(u32::MAX));
+    let (facility, bad_facility) = number_of("facility", line.facility.as_deref(), u64::from(u32::MAX));
+    let (source_time, bad_source_time) = source_realtime(line.source_realtime.as_deref());
+    let event = EcsEvent {
+        event: EventFields {
+            kind: Some("event".to_string()),
+            category: vec!["host".to_string()],
+            types: vec!["info".to_string()],
+            dataset: Some(format!("{DATASET_PREFIX}{word}")),
+            module: Some(MODULE.to_string()),
+            severity,
+            sequence,
+            ..EventFields::default()
+        },
+        message,
+        host: non_empty(HostFields {
+            name: hostname,
+            id: machine_id,
+            ..HostFields::default()
+        }),
+        user: non_empty(UserFields {
+            id: uid.map(|value| value.to_string()),
+            ..UserFields::default()
+        }),
+        process: non_empty(ProcessFields {
+            pid,
+            name: exe_text.as_deref().and_then(basename).map(clean_identity),
+            executable: exe_text.as_deref().map(clean_identity),
+            command_line,
+            ..ProcessFields::default()
+        }),
+        ..blank_event(moment)
+    };
+    let labels = [
+        label("journal_comm", comm),
+        label("journal_syslog_identifier", identifier),
+        label("journal_syslog_pid", syslog_pid.map(|value| value.to_string())),
+        label("journal_facility", facility.map(|value| value.to_string())),
+        label("journal_source_realtime", source_time),
+        label("journal_unit", unit),
+        label("journal_boot_id", boot_id),
+    ];
+    let bad = [
+        bad_transport,
+        bad_priority,
+        bad_sequence,
+        bad_message,
+        bad_hostname,
+        bad_machine_id,
+        bad_boot_id,
+        bad_pid,
+        bad_uid,
+        bad_exe,
+        bad_command_line,
+        bad_comm,
+        bad_unit,
+        bad_identifier,
+        bad_syslog_pid,
+        bad_facility,
+        bad_source_time,
+    ];
+    Ok(with_labels(event, labels.into_iter().chain(bad)))
+}
+
+
+/// Category, line and column of a serde error; a repeated declared key is told apart by serde's own wording, never copied.
+pub fn json_fault(error: serde_json::Error) -> JournalFault {
+    if error.to_string().contains("duplicate field") {
+        JournalFault::Duplicate
+    } else {
+        JournalFault::NotJson {
+            category: error.classify(),
+            line: error.line(),
+            column: error.column(),
+        }
+    }
+}
+
+
+/// The declared keys of one line: a JSON object only (a positional array would also satisfy a derived struct).
+pub fn read_line(text: &str) -> Result<JournalLine, JournalFault> {
+    Some(text)
+        .filter(|found| found.trim_start().starts_with('{'))
+        .ok_or(JournalFault::NotAnObject)
+        .and_then(|found| from_str(found).map_err(json_fault))
+}
+
+
+/// Maps one entry: every parseable entry is an event, a valid `__REALTIME_TIMESTAMP` is the only requirement.
+pub fn parse_journal(text: &str) -> Result<Outcome, JournalFault> {
+    read_line(text)
+        .and_then(|line| journal_event(&line))
+        .map(|event| Outcome::Event(Box::new(event)))
+}
+
+
+/// True for `<prefix><hex of min to max characters>`.
+pub fn cursor_part(part: &str, expected: &(&str, usize, usize)) -> bool {
+    let (prefix, minimum, maximum) = *expected;
+    part.strip_prefix(prefix).is_some_and(|hex| {
+        (minimum..=maximum).contains(&hex.len()) && hex.bytes().all(|symbol| symbol.is_ascii_digit() || (b'a'..=b'f').contains(&symbol))
+    })
+}
+
+
+/// True for the journal cursor grammar `s=<32 hex>;i=<hex>;b=<32 hex>;m=<hex>;t=<hex>;x=<hex>` within `MAX_CURSOR_BYTES`.
+pub fn is_cursor(text: &str) -> bool {
+    let parts: Vec<&str> = text.split(';').collect();
+    text.len() <= MAX_CURSOR_BYTES
+        && parts.len() == CURSOR_PARTS.len()
+        && parts.iter().zip(CURSOR_PARTS.iter()).all(|(part, expected)| cursor_part(part, expected))
+}
+
+
+/// The `__CURSOR` of one line, read from the same typed parse, when it matches the grammar (never logged raw); a line refused as an event still has one.
+pub fn journal_cursor(text: &str) -> Option<Cursor> {
+    read_line(text)
+        .ok()
+        .and_then(|line| match field_of(line.cursor.as_deref()) {
+            Field::Text(found) => Some(found),
+            Field::Absent | Field::Bad(_) => None,
+        })
+        .filter(|found| is_cursor(found))
+}

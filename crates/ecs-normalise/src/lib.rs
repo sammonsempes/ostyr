@@ -4,6 +4,7 @@ pub mod caddy;
 pub mod cli;
 pub mod convert;
 pub mod error;
+pub mod journald;
 pub mod stream;
 pub mod suricata;
 pub mod suricata_extra;

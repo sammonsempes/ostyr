@@ -22,3 +22,6 @@ pub type Label = (String, String);
 
 
 pub type Objects = BTreeMap<String, Box<RawValue>>;
+
+
+pub type Cursor = String;
