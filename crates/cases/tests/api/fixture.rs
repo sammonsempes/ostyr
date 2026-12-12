@@ -20,7 +20,7 @@ use core_auth::store::update_store_file;
 use core_pg::scope::{tenant_scope, TenantScope};
 use std::fs;
 use std::future::ready;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 use time::OffsetDateTime;
@@ -217,11 +217,14 @@ pub fn config_in(dir: &TempDir, rate: u32) -> Result<ApiConfig, TestError> {
 }
 
 
+static PASSWORD_HASH: LazyLock<Result<String, String>> = LazyLock::new(|| hash_password(PASSWORD, os_random).map_err(|error| error.to_string()));
+
+
 pub fn seed_accounts(config: &ApiConfig) -> Result<(), TestError> {
     [READER, ANALYST, AUDITOR].into_iter().try_for_each(|name| -> Result<(), TestError> {
         let account = Account {
             username: name.to_owned(),
-            password_hash: hash_password(PASSWORD, os_random)?,
+            password_hash: PASSWORD_HASH.clone()?,
             roles: [name.to_owned()].into(),
             totp: None,
             sessions_valid_after: None,
