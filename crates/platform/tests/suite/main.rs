@@ -32,6 +32,7 @@ mod permits;
 mod phishing;
 #[cfg(unix)]
 mod phishing_binary;
+mod runtime;
 mod serving;
 mod silences;
 mod single_read;
