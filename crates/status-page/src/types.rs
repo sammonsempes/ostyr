@@ -43,6 +43,10 @@ pub type InterruptWait = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 pub type SignalsFn = fn() -> io::Result<InterruptWait>;
 
 
+/// Builds the multi-thread runtime of the service for a worker count; production passes the core-config checked helper.
+pub type RuntimeFn = fn(usize) -> io::Result<tokio::runtime::Runtime>;
+
+
 pub type ShutdownSignal = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 
