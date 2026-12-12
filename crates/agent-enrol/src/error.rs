@@ -121,3 +121,11 @@ pub enum ServeError {
     #[error("cannot install the log subscriber: {0}")]
     Subscriber(#[from] tracing::dispatcher::SetGlobalDefaultError),
 }
+
+
+/// The binary could not start its runtime (an OS refusal of a worker thread, for one).
+#[derive(Debug, Error)]
+pub enum StartError {
+    #[error("cannot start the runtime: {0}")]
+    Runtime(#[source] std::io::Error),
+}

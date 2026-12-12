@@ -13,5 +13,6 @@ mod lock;
 mod serve;
 mod service_settings;
 mod settings;
+mod start;
 mod store;
 mod support;
