@@ -16,6 +16,21 @@ use std::str::FromStr;
 pub const MAX_HISTORY_ROWS_PER_TENANT: u64 = 5_000_000;
 
 
+pub const MAX_SOURCES_PER_TENANT: u64 = 20;
+
+
+pub const MAX_ROWS_PER_SOURCE: u64 = 250_000;
+
+
+pub const MAX_LEASE_SECONDS: i64 = 315_360_000;
+
+
+pub const LOCAL_SOURCE: &str = ".local";
+
+
+pub const MAX_SOURCE_CHARS: usize = 64;
+
+
 pub const DEFAULT_RETENTION_DAYS: u32 = 400;
 
 
@@ -28,10 +43,10 @@ pub const MAX_HISTORY_BATCH: usize = 1_000;
 pub const MAX_LOOKUP_ROWS: usize = 100;
 
 
-pub const COUNT_COLUMNS: usize = 7;
+pub const COUNT_COLUMNS: usize = 10;
 
 
-pub const LOOKUP_COLUMNS: usize = 8;
+pub const LOOKUP_COLUMNS: usize = 9;
 
 
 pub const MAX_ACTION_CHARS: usize = 40;
@@ -40,15 +55,16 @@ pub const MAX_ACTION_CHARS: usize = 40;
 pub const PRESSURE_RULE_ID: &str = "dhcp.history_pressure";
 
 
-pub const STORE_SQL: &str =
-    "SELECT n_expired::text, n_inserted::text, n_duplicate::text, n_refused_full::text, n_stale::text, n_evicted::text, n_pressure::text \
-                             FROM dhcp_history_store($1, $2::text::jsonb, $3::text::bigint, $4::text::bigint, $5::text::bigint)";
+pub const STORE_SQL: &str = "SELECT n_expired::text, n_inserted::text, n_duplicate::text, n_refused_full::text, n_stale::text, n_evicted::text, \
+                             n_pressure::text, n_clamped_end::text, n_refused_source::text, n_refused_late::text \
+                             FROM dhcp_history_store($1, $2, $3::text::jsonb, $4::text::bigint, $5::text::bigint, $6::text::bigint, \
+                             $7::text::bigint, $8::text::bigint, $9::text::bigint)";
 
 
 pub const AT_SQL: &str = "SELECT host(address), coalesce(mac, ''), coalesce(hostname, ''), hostname_refused::text, \
                           CASE WHEN isfinite(starts) THEN extract(epoch FROM starts)::bigint::text ELSE '' END, \
                           CASE WHEN isfinite(ends) THEN extract(epoch FROM ends)::bigint::text ELSE '' END, \
-                          action, subnet_id::text FROM dhcp_lease_history \
+                          action, subnet_id::text, source FROM dhcp_lease_history \
                           WHERE tenant = $1 AND address = $2::text::inet AND starts <= to_timestamp($3::text::bigint) \
                           ORDER BY starts DESC LIMIT $4::text::bigint";
 
@@ -56,16 +72,18 @@ pub const AT_SQL: &str = "SELECT host(address), coalesce(mac, ''), coalesce(host
 pub const MAC_SQL: &str = "SELECT host(address), coalesce(mac, ''), coalesce(hostname, ''), hostname_refused::text, \
                            CASE WHEN isfinite(starts) THEN extract(epoch FROM starts)::bigint::text ELSE '' END, \
                            CASE WHEN isfinite(ends) THEN extract(epoch FROM ends)::bigint::text ELSE '' END, \
-                           action, subnet_id::text FROM dhcp_lease_history \
+                           action, subnet_id::text, source FROM dhcp_lease_history \
                            WHERE tenant = $1 AND mac = $2 AND starts < to_timestamp($3::text::bigint) \
                            ORDER BY starts DESC LIMIT $4::text::bigint";
 
 
-/// The per-tenant row cap and the retention in days.
+/// The retention in days, the per-source row cap, the tenant total cap and the source count cap: consts today, parameters so that tests inject small ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HistorySettings {
     pub retention_days: u32,
     pub max_rows: u64,
+    pub max_tenant_rows: u64,
+    pub max_sources: u64,
 }
 
 
@@ -73,7 +91,9 @@ impl Default for HistorySettings {
     fn default() -> Self {
         Self {
             retention_days: DEFAULT_RETENTION_DAYS,
-            max_rows: MAX_HISTORY_ROWS_PER_TENANT,
+            max_rows: MAX_ROWS_PER_SOURCE,
+            max_tenant_rows: MAX_HISTORY_ROWS_PER_TENANT,
+            max_sources: MAX_SOURCES_PER_TENANT,
         }
     }
 }
@@ -91,6 +111,8 @@ pub struct HistoryCounts {
     pub hostname_refused: u64,
     pub evicted: u64,
     pub pressure: u64,
+    pub clamped_end: u64,
+    pub refused_source: u64,
 }
 
 
@@ -105,6 +127,7 @@ pub struct LeaseInterval {
     pub ends: i64,
     pub action: String,
     pub subnet_id: i64,
+    pub source: String,
 }
 
 
@@ -118,8 +141,25 @@ pub struct LookupResult {
 
 
 pub fn check_settings(settings: &HistorySettings) -> Result<(), HistoryError> {
-    let valid = (1..=MAX_RETENTION_DAYS).contains(&settings.retention_days) && (1..=MAX_HISTORY_ROWS_PER_TENANT).contains(&settings.max_rows);
-    valid.then_some(()).ok_or(HistoryError::Settings)
+    let valid = (1..=MAX_RETENTION_DAYS).contains(&settings.retention_days)
+        && (1..=MAX_ROWS_PER_SOURCE).contains(&settings.max_rows)
+        && (1..=MAX_HISTORY_ROWS_PER_TENANT).contains(&settings.max_tenant_rows)
+        && (1..=MAX_SOURCES_PER_TENANT).contains(&settings.max_sources);
+    let fits = settings
+        .max_rows
+        .checked_mul(settings.max_sources)
+        .is_some_and(|product| product <= settings.max_tenant_rows);
+    (valid && fits).then_some(()).ok_or(HistoryError::Settings)
+}
+
+
+/// `.local` or an agent id as the event gateway's NATS subject token allows: ASCII letters, digits, `_` and `-`, no leading `-`, at most 64.
+pub fn valid_source(source: &str) -> bool {
+    let token = !source.is_empty()
+        && source.len() <= MAX_SOURCE_CHARS
+        && !source.starts_with('-')
+        && source.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-');
+    source == LOCAL_SOURCE || token
 }
 
 
@@ -180,25 +220,34 @@ fn parse_counts(rows: &[Vec<String>]) -> Result<[u64; COUNT_COLUMNS], HistoryErr
 }
 
 
-fn add_counts(total: HistoryCounts, [expired, inserted, duplicate, refused_full, stale, evicted, pressure]: [u64; COUNT_COLUMNS]) -> HistoryCounts {
+fn add_counts(
+    total: HistoryCounts,
+    [expired, inserted, duplicate, refused_full, stale, evicted, pressure, clamped_end, refused_source, refused_late]: [u64; COUNT_COLUMNS],
+) -> HistoryCounts {
     HistoryCounts {
         inserted: total.inserted + inserted,
         duplicate: total.duplicate + duplicate,
         expired: total.expired + expired,
         refused_full: total.refused_full + refused_full,
         stale: total.stale + stale,
-        refused: total.refused,
+        refused: total.refused + refused_late,
         hostname_refused: total.hostname_refused,
         evicted: total.evicted + evicted,
         pressure: total.pressure + pressure,
+        clamped_end: total.clamped_end + clamped_end,
+        refused_source: total.refused_source + refused_source,
     }
 }
 
 
 /// The pressure alert: one per tenant and UTC day, with the number of recent rows evicted by the run that first raised it.
-pub fn pressure_alert(scope: &TenantScope, pressure: u64, created_micros: u64) -> Alert {
+pub fn pressure_alert(scope: &TenantScope, source: &str, pressure: u64, created_micros: u64) -> Alert {
     let tenant = tenant_of(scope).to_owned();
-    let event_ids = vec!["history-pressure".to_owned(), format!("day:{}", day_of(created_micros))];
+    let event_ids = vec![
+        "history-pressure".to_owned(),
+        format!("source:{source}"),
+        format!("day:{}", day_of(created_micros)),
+    ];
     Alert {
         id: alert_id(&tenant, PRESSURE_RULE_ID, &event_ids),
         tenant,
@@ -210,7 +259,7 @@ pub fn pressure_alert(scope: &TenantScope, pressure: u64, created_micros: u64) -
         host_name: None,
         user_name: None,
         event_ids,
-        summary: summarise(&json!({ "evicted_recent": pressure })),
+        summary: summarise(&json!({ "evicted_recent": pressure, "source": source })),
     }
 }
 
@@ -219,11 +268,13 @@ pub fn pressure_alert(scope: &TenantScope, pressure: u64, created_micros: u64) -
 pub async fn store_history(
     exec: Executor<'_, '_>,
     scope: &TenantScope,
+    source: &str,
     settings: &HistorySettings,
     now: i64,
     batch: &[Converted],
 ) -> Result<HistoryCounts, HistoryError> {
     check_settings(settings)?;
+    valid_source(source).then_some(()).ok_or(HistoryError::Source)?;
     let docs: Vec<serde_json::Value> = batch.iter().filter_map(lease_doc).collect();
     let refused = u64::try_from(batch.len() - docs.len()).map_err(|_bad| HistoryError::Answer)?;
     let marked_docs = docs
@@ -246,7 +297,7 @@ pub async fn store_history(
     let mut committed = 0;
     for group in groups {
         if failure.is_none() {
-            match store_group(exec, scope, (settings, now), group).await {
+            match store_group(exec, scope, source, (settings, now), group).await {
                 Ok(counts) => {
                     total = add_counts(total, counts);
                     committed += group.len();
@@ -261,8 +312,8 @@ pub async fn store_history(
             Err(error)
         }
         None => {
-            warn_totals(&total);
-            raise_pressure(exec, scope, &total, now).await;
+            warn_totals(&total, source);
+            raise_pressure(exec, scope, source, &total, now).await;
             Ok(total)
         }
     }
@@ -280,12 +331,17 @@ pub fn log_partial(committed: &HistoryCounts, unknown: usize, outcome: &str) {
 async fn store_group(
     exec: Executor<'_, '_>,
     scope: &TenantScope,
+    source: &str,
     (settings, now): (&HistorySettings, i64),
     group: &[serde_json::Value],
 ) -> Result<[u64; COUNT_COLUMNS], HistoryError> {
     let params = vec![
+        source.to_owned(),
         serde_json::Value::Array(group.to_vec()).to_string(),
         settings.max_rows.to_string(),
+        settings.max_tenant_rows.to_string(),
+        settings.max_sources.to_string(),
+        MAX_LEASE_SECONDS.to_string(),
         settings.retention_days.to_string(),
         now.to_string(),
     ];
@@ -295,7 +351,7 @@ async fn store_group(
 
 
 /// One warning per cap or refusal the whole batch hit.
-pub fn warn_totals(total: &HistoryCounts) {
+pub fn warn_totals(total: &HistoryCounts, source: &str) {
     let refused_full = total.refused_full;
     if refused_full > 0 {
         tracing::warn!(refused_full, "dhcp history cap reached, rows refused");
@@ -304,6 +360,14 @@ pub fn warn_totals(total: &HistoryCounts) {
     if hostname_refused > 0 {
         tracing::warn!(hostname_refused, "dhcp client hostnames refused, marked");
     }
+    let refused_source = total.refused_source;
+    if refused_source > 0 {
+        tracing::warn!(refused_source, source, "dhcp history source refused, too many sources");
+    }
+    let clamped_end = total.clamped_end;
+    if clamped_end > 0 {
+        tracing::warn!(clamped_end, source, "dhcp lease ends clamped");
+    }
     let evicted = total.evicted;
     if evicted > 0 {
         tracing::warn!(evicted, "dhcp history full, oldest rows evicted");
@@ -311,9 +375,9 @@ pub fn warn_totals(total: &HistoryCounts) {
 }
 
 
-async fn raise_pressure(exec: Executor<'_, '_>, scope: &TenantScope, total: &HistoryCounts, now: i64) {
+async fn raise_pressure(exec: Executor<'_, '_>, scope: &TenantScope, source: &str, total: &HistoryCounts, now: i64) {
     if total.pressure > 0 {
-        let alert = pressure_alert(scope, total.pressure, micros_of(now));
+        let alert = pressure_alert(scope, source, total.pressure, micros_of(now));
         if let Err(error) = insert_alerts(exec, scope, &[alert]).await {
             let outcome = store_outcome(&error);
             tracing::warn!(%error, "dhcp history pressure alert {outcome}");
@@ -323,7 +387,7 @@ async fn raise_pressure(exec: Executor<'_, '_>, scope: &TenantScope, total: &His
 
 
 fn interval_of(row: &[String]) -> Option<LeaseInterval> {
-    let [address, mac, hostname, refused, starts, ends, action, subnet_id] = <&[String; LOOKUP_COLUMNS]>::try_from(row).ok()?;
+    let [address, mac, hostname, refused, starts, ends, action, subnet_id, source] = <&[String; LOOKUP_COLUMNS]>::try_from(row).ok()?;
     let optional = |text: &String| (!text.is_empty()).then(|| text.clone());
     Some(LeaseInterval {
         address: address.clone(),
@@ -334,6 +398,7 @@ fn interval_of(row: &[String]) -> Option<LeaseInterval> {
         ends: ends.parse().ok().filter(|found| in_range(*found))?,
         action: action.clone(),
         subnet_id: subnet_id.parse().ok()?,
+        source: source.clone(),
     })
 }
 

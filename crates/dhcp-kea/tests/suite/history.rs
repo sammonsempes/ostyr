@@ -10,8 +10,9 @@ use dhcp_kea::cursor::{MIGRATIONS, MIGRATION_NAMESPACE};
 use dhcp_kea::error::{history_outcome, pg_outcome, store_outcome, HistoryError, MAY_BE_STORED, NOT_STORED};
 use dhcp_kea::header::parse_header;
 use dhcp_kea::history::{
-    check_settings, lease_at, lease_doc, leases_of_mac, store_history, HistoryCounts, HistorySettings, AT_SQL, MAC_SQL, MAX_ACTION_CHARS,
-    MAX_HISTORY_BATCH, MAX_LOOKUP_ROWS, MAX_RETENTION_DAYS, PRESSURE_RULE_ID, STORE_SQL,
+    check_settings, lease_at, lease_doc, leases_of_mac, store_history, valid_source, HistoryCounts, HistorySettings, AT_SQL, LOCAL_SOURCE, MAC_SQL,
+    MAX_ACTION_CHARS, MAX_HISTORY_BATCH, MAX_HISTORY_ROWS_PER_TENANT, MAX_LEASE_SECONDS, MAX_LOOKUP_ROWS, MAX_RETENTION_DAYS, MAX_ROWS_PER_SOURCE,
+    MAX_SOURCES_PER_TENANT, MAX_SOURCE_CHARS, PRESSURE_RULE_ID, STORE_SQL,
 };
 use dhcp_kea::row::{convert_row, Converted};
 use serde_json::Value;
@@ -45,10 +46,28 @@ const GUEST_SUBNET: i64 = 2;
 const PAIR: usize = 2;
 
 
-const DAYS_PARAM: usize = 2;
+const COUNT_COLUMNS: usize = 10;
 
 
-const NOW_PARAM: usize = 3;
+const CAP_PARAM: usize = 2;
+
+
+const FLOOD_ROWS: u64 = 10;
+
+
+const TENANT_CAP_PARAM: usize = 3;
+
+
+const SOURCES_PARAM: usize = 4;
+
+
+const LEASE_PARAM: usize = 5;
+
+
+const DAYS_PARAM: usize = 6;
+
+
+const NOW_PARAM: usize = 7;
 
 
 const EXTRA_ROWS: usize = 5;
@@ -105,6 +124,9 @@ const REFUSED_LEASES: u64 = 9;
 const LOOKUP_WIDTH: usize = 7;
 
 
+const OTHER_SOURCE: &str = "site-1";
+
+
 const YEAR_10000: i64 = 253_402_300_800;
 
 
@@ -139,38 +161,68 @@ fn number(doc: &Value, name: &str) -> Result<i64, Box<dyn std::error::Error>> {
 
 
 fn model_store(store: &Store, tenant: &str, params: &[String]) -> Result<Vec<Vec<String>>, Box<dyn std::error::Error>> {
-    let docs: Vec<Value> = serde_json::from_str(params.first().ok_or("params")?)?;
-    let cap: usize = params.get(1).ok_or("params")?.parse()?;
+    let source = params.first().ok_or("params")?.clone();
+    let docs: Vec<Value> = serde_json::from_str(params.get(1).ok_or("params")?)?;
+    let cap: usize = params.get(CAP_PARAM).ok_or("params")?.parse()?;
+    let tenant_cap: usize = params.get(TENANT_CAP_PARAM).ok_or("params")?.parse()?;
+    let max_sources: usize = params.get(SOURCES_PARAM).ok_or("params")?.parse()?;
+    let max_lease: i64 = params.get(LEASE_PARAM).ok_or("params")?.parse()?;
     let days: i64 = params.get(DAYS_PARAM).ok_or("params")?.parse()?;
     let now: i64 = params.get(NOW_PARAM).ok_or("params")?.parse()?;
     let cutoff = now - days * DAY;
+    let horizon = now + max_lease;
     let mut rows = store.rows.lock().map_err(|_poisoned| "poisoned")?;
     let before = rows.len();
     rows.retain(|(row_tenant, doc)| row_tenant != tenant || number(doc, "ends").is_ok_and(|ends| ends >= cutoff));
     let expired = before - rows.len();
+    let mut known: Vec<String> = rows
+        .iter()
+        .filter(|(row_tenant, _doc)| row_tenant == tenant)
+        .filter_map(|(_tenant, doc)| text(doc, "source").ok())
+        .collect();
+    known.sort();
+    known.dedup();
+    let counts = |values: [usize; COUNT_COLUMNS]| -> Vec<Vec<String>> { vec![values.iter().map(ToString::to_string).collect()] };
+    let refused_whole = !known.contains(&source) && known.len() >= max_sources;
+    let batch: Vec<Value> = if refused_whole { Vec::new() } else { docs.clone() };
     let mut seen: Vec<String> = Vec::new();
     let mut stale = 0;
+    let mut late = 0;
+    let mut clamped = 0;
     let mut fresh: Vec<Value> = Vec::new();
-    for doc in &docs {
+    for doc in &batch {
         let identity = text(doc, "identity")?;
         if !seen.contains(&identity) {
             seen.push(identity.clone());
-            if number(doc, "ends")? < cutoff {
+            let mut stored = doc.clone();
+            let ends = number(doc, "ends")?;
+            let clamped_ends = ends.min(horizon);
+            if number(doc, "starts")? > horizon {
+                late += 1;
+            } else if clamped_ends < cutoff {
                 stale += 1;
-            } else if !rows
-                .iter()
-                .any(|(row_tenant, row)| row_tenant == tenant && text(row, "identity").is_ok_and(|found| found == identity))
-            {
-                fresh.push(doc.clone());
+            } else if !rows.iter().any(|(row_tenant, row)| {
+                row_tenant == tenant
+                    && text(row, "source").is_ok_and(|found| found == source)
+                    && text(row, "identity").is_ok_and(|found| found == identity)
+            }) {
+                clamped += usize::from(ends > horizon);
+                if let Some(map) = stored.as_object_mut() {
+                    map.insert("ends".to_owned(), Value::from(clamped_ends));
+                    map.insert("source".to_owned(), Value::from(source.clone()));
+                }
+                fresh.push(stored);
             }
         }
     }
     let key_of = |doc: &Value| (number(doc, "ends").unwrap_or(0), number(doc, "starts").unwrap_or(0));
-    let held = rows.iter().filter(|(row_tenant, _doc)| row_tenant == tenant).count();
+    let mine = |row_tenant: &String, doc: &Value| row_tenant == tenant && text(doc, "source").is_ok_and(|found| found == source);
+    let held = rows.iter().filter(|(row_tenant, doc)| mine(row_tenant, doc)).count();
+    let tenant_held = rows.iter().filter(|(row_tenant, _doc)| row_tenant == tenant).count();
     let need = (fresh.len() + held).saturating_sub(cap);
     let mut ranked: Vec<((i64, i64), bool, usize)> = rows
         .iter()
-        .filter(|(row_tenant, _doc)| row_tenant == tenant)
+        .filter(|(row_tenant, doc)| mine(row_tenant, doc))
         .map(|(_tenant, doc)| (key_of(doc), true, 0))
         .chain(fresh.iter().enumerate().map(|(index, doc)| (key_of(doc), false, index)))
         .collect();
@@ -181,7 +233,7 @@ fn model_store(store: &Store, tenant: &str, params: &[String]) -> Result<Vec<Vec
         .filter(|(_key, stored, _index)| *stored)
         .map(|(key, _stored, _index)| *key)
         .collect();
-    let refused: Vec<usize> = dropped
+    let mut refused: Vec<usize> = dropped
         .iter()
         .filter(|(_key, stored, _index)| !*stored)
         .map(|(_key, _stored, index)| *index)
@@ -191,12 +243,21 @@ fn model_store(store: &Store, tenant: &str, params: &[String]) -> Result<Vec<Vec
     let mut to_drop = gone.clone();
     rows.retain(|(row_tenant, doc)| {
         let position = to_drop.iter().position(|found| *found == key_of(doc));
-        let drop_it = row_tenant == tenant && position.is_some();
+        let drop_it = mine(row_tenant, doc) && position.is_some();
         if let Some(index) = position.filter(|_found| drop_it) {
             to_drop.remove(index);
         }
         !drop_it
     });
+    let allowed = (tenant_cap + gone.len()).saturating_sub(tenant_held);
+    let mut survivors: Vec<(usize, (i64, i64))> = fresh
+        .iter()
+        .enumerate()
+        .filter(|(index, _doc)| !refused.contains(index))
+        .map(|(index, doc)| (index, key_of(doc)))
+        .collect();
+    survivors.sort_by_key(|(_index, key)| std::cmp::Reverse(*key));
+    refused.extend(survivors.iter().skip(allowed).map(|(index, _key)| *index));
     let admitted = fresh.len() - refused.len();
     rows.extend(
         fresh
@@ -205,16 +266,19 @@ fn model_store(store: &Store, tenant: &str, params: &[String]) -> Result<Vec<Vec
             .filter(|(index, _doc)| !refused.contains(index))
             .map(|(_index, doc)| (tenant.to_string(), doc.clone())),
     );
-    let duplicate = docs.len() - stale - fresh.len();
-    Ok(vec![vec![
-        expired.to_string(),
-        admitted.to_string(),
-        duplicate.to_string(),
-        (fresh.len() - admitted).to_string(),
-        stale.to_string(),
-        gone.len().to_string(),
-        pressure.to_string(),
-    ]])
+    let duplicate = batch.len() - stale - fresh.len() - late;
+    Ok(counts([
+        expired,
+        admitted,
+        duplicate,
+        fresh.len() - admitted,
+        stale,
+        gone.len(),
+        pressure,
+        clamped,
+        if refused_whole { docs.len() } else { 0 },
+        late,
+    ]))
 }
 
 
@@ -241,6 +305,7 @@ fn lookup_row(doc: &Value, sql: &str) -> Result<Vec<String>, Box<dyn std::error:
         number(doc, "ends")?.to_string(),
         text(doc, "action")?,
         number(doc, "subnet_id")?.to_string(),
+        text(doc, "source")?,
     ])
 }
 
@@ -369,8 +434,8 @@ async fn two_tenants_with_one_address_and_mac_see_only_their_own_rows() -> TestR
     let other = tenant_scope("other")?;
     let first = lease("10.0.0.5", "aa:bb:cc:dd:ee:01", NOW, NOW + DAY, "alpha.lan")?;
     let second = lease("10.0.0.5", "aa:bb:cc:dd:ee:01", NOW, NOW + DAY, "beta.lan")?;
-    store_history(exec, &acme, &settings(SMALL_CAP), NOW, &[first]).await?;
-    store_history(exec, &other, &settings(SMALL_CAP), NOW, &[second]).await?;
+    store_history(exec, &acme, LOCAL_SOURCE, &settings(SMALL_CAP), NOW, &[first]).await?;
+    store_history(exec, &other, LOCAL_SOURCE, &settings(SMALL_CAP), NOW, &[second]).await?;
     let acme_at = lease_at(exec, &acme, "10.0.0.5", NOW + 1).await?;
     let other_at = lease_at(exec, &other, "10.0.0.5", NOW + 1).await?;
     let acme_mac = leases_of_mac(exec, &acme, "aa:bb:cc:dd:ee:01", NOW, NOW + DAY).await?;
@@ -393,8 +458,8 @@ async fn a_replayed_batch_is_all_duplicate_and_adds_no_row() -> TestResult {
     let exec: Executor = &executor(&store);
     let scope = tenant_scope("acme")?;
     let batch = distinct(MAX_HISTORY_BATCH + EXTRA_ROWS, NOW)?;
-    let first = store_history(exec, &scope, &settings(SMALL_CAP * CAP_MULTIPLE), NOW, &batch).await?;
-    let again = store_history(exec, &scope, &settings(SMALL_CAP * CAP_MULTIPLE), NOW, &batch).await?;
+    let first = store_history(exec, &scope, LOCAL_SOURCE, &settings(SMALL_CAP * CAP_MULTIPLE), NOW, &batch).await?;
+    let again = store_history(exec, &scope, LOCAL_SOURCE, &settings(SMALL_CAP * CAP_MULTIPLE), NOW, &batch).await?;
     assert_eq!(first.inserted, u64::try_from(batch.len())?);
     assert_eq!(
         again,
@@ -414,11 +479,27 @@ async fn a_full_tenant_evicts_its_oldest_rows_and_keeps_the_newest() -> TestResu
     let store = Store::default();
     let exec: Executor = &executor(&store);
     let scope = tenant_scope("acme")?;
-    store_history(exec, &scope, &settings(SMALL_CAP), NOW, &distinct(usize::try_from(SMALL_CAP - 1)?, NOW)?).await?;
+    store_history(
+        exec,
+        &scope,
+        LOCAL_SOURCE,
+        &settings(SMALL_CAP),
+        NOW,
+        &distinct(usize::try_from(SMALL_CAP - 1)?, NOW)?,
+    )
+    .await?;
     let (capture, dispatch) = capture_dispatch()?;
     let guard = tracing::dispatcher::set_default(&dispatch);
-    let counts = store_history(exec, &scope, &settings(SMALL_CAP), NOW, &distinct(OVER_CAP_BATCH, NOW + DAY)?).await?;
-    let quiet = store_history(exec, &scope, &settings(SMALL_CAP), NOW, &[]).await?;
+    let counts = store_history(
+        exec,
+        &scope,
+        LOCAL_SOURCE,
+        &settings(SMALL_CAP),
+        NOW,
+        &distinct(OVER_CAP_BATCH, NOW + DAY)?,
+    )
+    .await?;
+    let quiet = store_history(exec, &scope, LOCAL_SOURCE, &settings(SMALL_CAP), NOW, &[]).await?;
     drop(guard);
     let logged = captured_text(&capture)?;
     let newest = leases_of_mac(exec, &scope, MAC_A, NOW, NOW + DAY * PAIR_DAYS).await?;
@@ -446,16 +527,18 @@ async fn an_old_batch_in_a_full_tenant_is_refused_and_evicts_nothing() -> TestRe
     store_history(
         exec,
         &scope,
+        LOCAL_SOURCE,
         &settings(SMALL_CAP),
         NOW,
         &distinct(usize::try_from(SMALL_CAP)?, NOW + DAY)?,
     )
     .await?;
-    let old = store_history(exec, &scope, &settings(SMALL_CAP), NOW, &distinct(OVER_CAP_BATCH, NOW)?).await?;
-    let replay = store_history(exec, &scope, &settings(SMALL_CAP), NOW, &distinct(OVER_CAP_BATCH, NOW)?).await?;
+    let old = store_history(exec, &scope, LOCAL_SOURCE, &settings(SMALL_CAP), NOW, &distinct(OVER_CAP_BATCH, NOW)?).await?;
+    let replay = store_history(exec, &scope, LOCAL_SOURCE, &settings(SMALL_CAP), NOW, &distinct(OVER_CAP_BATCH, NOW)?).await?;
     let mixed = store_history(
         exec,
         &scope,
+        LOCAL_SOURCE,
         &settings(SMALL_CAP),
         NOW,
         &[distinct(OVER_CAP_BATCH, NOW)?, distinct(MIXED_NEW, NOW + DAY + recent)?].concat(),
@@ -489,7 +572,7 @@ async fn a_batch_over_the_whole_cap_keeps_its_newest_rows_and_says_so() -> TestR
     let scope = tenant_scope("acme")?;
     let (capture, dispatch) = capture_dispatch()?;
     let guard = tracing::dispatcher::set_default(&dispatch);
-    let counts = store_history(exec, &scope, &settings(TINY_CAP), NOW, &distinct(OVER_CAP_BATCH, NOW)?).await?;
+    let counts = store_history(exec, &scope, LOCAL_SOURCE, &settings(TINY_CAP), NOW, &distinct(OVER_CAP_BATCH, NOW)?).await?;
     drop(guard);
     let logged = captured_text(&capture)?;
     assert_eq!((counts.inserted, counts.refused_full, counts.evicted), (TINY_CAP, TINY_CAP, 0));
@@ -509,11 +592,12 @@ async fn old_evictions_raise_no_alert_and_recent_ones_raise_one_per_day() -> Tes
     let short = HistorySettings {
         retention_days: SHORT_RETENTION,
         max_rows: SMALL_CAP,
+        ..HistorySettings::default()
     };
-    store_history(exec, &scope, &short, NOW, &fill(NOW - DAY * OLD_PRESSURE_DAYS)?).await?;
-    let quiet = store_history(exec, &scope, &short, NOW, &fill(NOW)?).await?;
-    let loud = store_history(exec, &scope, &short, NOW, &fill(NOW + DAY)?).await?;
-    let same_day = store_history(exec, &scope, &short, NOW, &fill(NOW + DAY * PAIR_DAYS)?).await?;
+    store_history(exec, &scope, LOCAL_SOURCE, &short, NOW, &fill(NOW - DAY * OLD_PRESSURE_DAYS)?).await?;
+    let quiet = store_history(exec, &scope, LOCAL_SOURCE, &short, NOW, &fill(NOW)?).await?;
+    let loud = store_history(exec, &scope, LOCAL_SOURCE, &short, NOW, &fill(NOW + DAY)?).await?;
+    let same_day = store_history(exec, &scope, LOCAL_SOURCE, &short, NOW, &fill(NOW + DAY * PAIR_DAYS)?).await?;
     let alerts = store.alerts.lock().map_err(|_poisoned| "poisoned")?.clone();
     assert_eq!((quiet.evicted, quiet.pressure), (SMALL_CAP, 0));
     assert_eq!((loud.evicted, loud.pressure), (SMALL_CAP, SMALL_CAP));
@@ -534,10 +618,18 @@ async fn a_failed_pressure_alert_is_logged_and_the_counts_still_return() -> Test
     };
     let exec: Executor = &executor(&store);
     let scope = tenant_scope("acme")?;
-    store_history(exec, &scope, &settings(SMALL_CAP), NOW, &distinct(usize::try_from(SMALL_CAP)?, NOW)?).await?;
+    store_history(
+        exec,
+        &scope,
+        LOCAL_SOURCE,
+        &settings(SMALL_CAP),
+        NOW,
+        &distinct(usize::try_from(SMALL_CAP)?, NOW)?,
+    )
+    .await?;
     let (capture, dispatch) = capture_dispatch()?;
     let guard = tracing::dispatcher::set_default(&dispatch);
-    let counts = store_history(exec, &scope, &settings(SMALL_CAP), NOW, &distinct(1, NOW + DAY)?).await?;
+    let counts = store_history(exec, &scope, LOCAL_SOURCE, &settings(SMALL_CAP), NOW, &distinct(1, NOW + DAY)?).await?;
     drop(guard);
     let logged = captured_text(&capture)?;
     assert_eq!((counts.inserted, counts.pressure), (1, 1));
@@ -562,7 +654,7 @@ fn concurrent_batches_never_exceed_the_cap() -> TestResult {
                     let exec: Executor = &executor(&store);
                     barrier.wait();
                     runtime
-                        .block_on(store_history(exec, &scope, &settings(SMALL_CAP), NOW, batch))
+                        .block_on(store_history(exec, &scope, LOCAL_SOURCE, &settings(SMALL_CAP), NOW, batch))
                         .map_err(|error| error.to_string())
                 })
             })
@@ -596,10 +688,11 @@ async fn retention_deletes_old_rows_and_refuses_stale_ones() -> TestResult {
         NOW - OLD_END_DAYS * DAY,
         "pc",
     )?;
-    store_history(exec, &scope, &settings(SMALL_CAP), NOW, std::slice::from_ref(&old)).await?;
+    store_history(exec, &scope, LOCAL_SOURCE, &settings(SMALL_CAP), NOW, std::slice::from_ref(&old)).await?;
     let counts = store_history(
         exec,
         &scope,
+        LOCAL_SOURCE,
         &kept,
         NOW,
         &[old, lease("10.0.0.6", "aa:bb:cc:dd:ee:02", NOW, NOW + DAY, "pc")?],
@@ -616,7 +709,7 @@ async fn a_lookup_returns_at_most_the_bound_and_says_it_truncated() -> TestResul
     let store = Store::default();
     let exec: Executor = &executor(&store);
     let scope = tenant_scope("acme")?;
-    store_history(exec, &scope, &HistorySettings::default(), NOW, &distinct(MANY, NOW - DAY)?).await?;
+    store_history(exec, &scope, LOCAL_SOURCE, &HistorySettings::default(), NOW, &distinct(MANY, NOW - DAY)?).await?;
     let found = lease_at(exec, &scope, "10.0.0.5", NOW).await?;
     let by_mac = leases_of_mac(exec, &scope, MAC_A, NOW - DAY, NOW + DAY).await?;
     let newest = found.intervals.first().map(|interval| interval.starts);
@@ -673,7 +766,14 @@ fn a_bad_hostname_is_stored_as_null_and_unstorable_leases_are_refused() -> TestR
     let store = Store::default();
     let exec: Executor = &executor(&store);
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-    let counts = runtime.block_on(store_history(exec, &tenant_scope("acme")?, &HistorySettings::default(), NOW, &refused))?;
+    let counts = runtime.block_on(store_history(
+        exec,
+        &tenant_scope("acme")?,
+        LOCAL_SOURCE,
+        &HistorySettings::default(),
+        NOW,
+        &refused,
+    ))?;
     assert_eq!((counts.refused, counts.inserted), (REFUSED_LEASES, 0));
     Ok(())
 }
@@ -720,24 +820,24 @@ async fn bad_inputs_and_bad_answers_are_typed_errors() -> TestResult {
     };
     let zero_rows = settings(0);
     assert!(matches!(
-        store_history(exec, &scope, &zero_days, NOW, &batch).await,
+        store_history(exec, &scope, LOCAL_SOURCE, &zero_days, NOW, &batch).await,
         Err(HistoryError::Settings)
     ));
     assert!(matches!(
-        store_history(exec, &scope, &long_days, NOW, &batch).await,
+        store_history(exec, &scope, LOCAL_SOURCE, &long_days, NOW, &batch).await,
         Err(HistoryError::Settings)
     ));
     assert!(matches!(check_settings(&zero_rows), Err(HistoryError::Settings)));
     assert!(matches!(
-        store_history(failing_exec, &scope, &HistorySettings::default(), NOW, &batch).await,
+        store_history(failing_exec, &scope, LOCAL_SOURCE, &HistorySettings::default(), NOW, &batch).await,
         Err(HistoryError::Pg(_))
     ));
     assert!(matches!(
-        store_history(empty_exec, &scope, &HistorySettings::default(), NOW, &batch).await,
+        store_history(empty_exec, &scope, LOCAL_SOURCE, &HistorySettings::default(), NOW, &batch).await,
         Err(HistoryError::Answer)
     ));
     assert!(matches!(
-        store_history(short_exec, &scope, &HistorySettings::default(), NOW, &batch).await,
+        store_history(short_exec, &scope, LOCAL_SOURCE, &HistorySettings::default(), NOW, &batch).await,
         Err(HistoryError::Answer)
     ));
     let garbled_found = lease_at(garbled_exec, &scope, "10.0.0.5", NOW).await?;
@@ -769,7 +869,7 @@ fn the_statements_bind_the_tenant_and_the_migrations_are_valid() -> TestResult {
     let migration = MIGRATIONS.get(1).ok_or("second migration")?.sql;
     let eviction = MIGRATIONS.get(PAIR).ok_or("third migration")?.sql;
     let lock_64 = MIGRATIONS.get(PAIR + 1).ok_or("fourth migration")?;
-    assert_eq!(MIGRATIONS.len(), PAIR + PAIR + PAIR);
+    assert_eq!(MIGRATIONS.len(), PAIR + PAIR + PAIR + 1);
     assert_eq!(lock_64.version, "004_dhcp_history_lock_64");
     assert!(lock_64
         .sql
@@ -789,7 +889,7 @@ fn the_statements_bind_the_tenant_and_the_migrations_are_valid() -> TestResult {
 
 
 fn answer_row(starts: &str, ends: &str, subnet: &str) -> Vec<String> {
-    ["a", "", "", "false", starts, ends, "act", subnet]
+    ["a", "", "", "false", starts, ends, "act", subnet, ".local"]
         .iter()
         .map(ToString::to_string)
         .collect()
@@ -837,7 +937,7 @@ async fn nullable_columns_are_read_and_leases_without_mac_or_hostname_stay_visib
         lease("10.0.0.7", MAC_A, NOW, NOW + DAY, "")?,
         lease("10.0.0.7", MAC_A, NOW - DAY, NOW + DAY, "evil host")?,
     ];
-    store_history(exec, &scope, &HistorySettings::default(), NOW, &bare).await?;
+    store_history(exec, &scope, LOCAL_SOURCE, &HistorySettings::default(), NOW, &bare).await?;
     let found = lease_at(exec, &scope, "10.0.0.7", NOW + 1).await?;
     assert!(AT_SQL.contains("coalesce(mac, '')") && AT_SQL.contains("coalesce(hostname, '')"));
     assert!(MAC_SQL.contains("coalesce(mac, '')") && MAC_SQL.contains("coalesce(hostname, '')"));
@@ -888,7 +988,7 @@ async fn a_full_candidate_list_that_all_ended_before_the_time_is_truncated() -> 
     let store = Store::default();
     let exec: Executor = &executor(&store);
     let scope = tenant_scope("acme")?;
-    store_history(exec, &scope, &HistorySettings::default(), NOW, &short_leases(MANY, NOW)?).await?;
+    store_history(exec, &scope, LOCAL_SOURCE, &HistorySettings::default(), NOW, &short_leases(MANY, NOW)?).await?;
     let found = lease_at(exec, &scope, "10.0.0.5", NOW + MANY_SECONDS).await?;
     let by_mac = leases_of_mac(exec, &scope, MAC_A, NOW + MANY_SECONDS, NOW + DAY).await?;
     assert_eq!((found.intervals.len(), found.truncated), (0, true));
@@ -902,7 +1002,7 @@ async fn a_full_candidate_list_whose_oldest_still_covers_the_time_is_truncated()
     let store = Store::default();
     let exec: Executor = &executor(&store);
     let scope = tenant_scope("acme")?;
-    store_history(exec, &scope, &HistorySettings::default(), NOW, &open_leases(MANY, NOW)?).await?;
+    store_history(exec, &scope, LOCAL_SOURCE, &HistorySettings::default(), NOW, &open_leases(MANY, NOW)?).await?;
     let found = lease_at(exec, &scope, "10.0.0.5", NOW + MANY_SECONDS).await?;
     let by_mac = leases_of_mac(exec, &scope, MAC_A, NOW - 1, NOW + DAY).await?;
     assert_eq!((found.intervals.len(), found.truncated), (MAX_LOOKUP_ROWS, true));
@@ -920,7 +1020,7 @@ async fn a_lookup_in_a_gap_reads_at_most_one_more_candidate_than_the_bound_and_i
     let counted = counting(inner, &served);
     let exec: Executor = &counted;
     let scope = tenant_scope("acme")?;
-    store_history(inner, &scope, &HistorySettings::default(), NOW, &short_leases(MANY, NOW)?).await?;
+    store_history(inner, &scope, LOCAL_SOURCE, &HistorySettings::default(), NOW, &short_leases(MANY, NOW)?).await?;
     let gap_at = lease_at(exec, &scope, "10.0.0.5", NOW + DAY).await?;
     let gap_mac = leases_of_mac(exec, &scope, MAC_A, NOW + DAY, NOW + DAY * PAIR_DAYS).await?;
     let rows_read = served.lock().map_err(|_poisoned| "poisoned")?.clone();
@@ -947,7 +1047,7 @@ async fn one_subnet_with_many_renewals_is_truncated_with_the_covering_one_listed
     let store = Store::default();
     let exec: Executor = &executor(&store);
     let scope = tenant_scope("acme")?;
-    store_history(exec, &scope, &HistorySettings::default(), NOW, &short_leases(MANY, NOW)?).await?;
+    store_history(exec, &scope, LOCAL_SOURCE, &HistorySettings::default(), NOW, &short_leases(MANY, NOW)?).await?;
     let newest = NOW + MANY_SECONDS - 1;
     let found = lease_at(exec, &scope, "10.0.0.5", newest).await?;
     let by_mac = leases_of_mac(exec, &scope, MAC_A, newest, NOW + DAY).await?;
@@ -964,7 +1064,15 @@ async fn another_subnets_flood_at_the_address_cannot_hide_a_lease_silently() -> 
     let scope = tenant_scope("acme")?;
     let victim = lease_in_subnet("10.0.0.5", "aa:bb:cc:dd:ee:01", NOW - DAY, NOW + DAY, "victim", 1)?;
     let flood = flood_in_subnet(MAX_LOOKUP_ROWS + PAIR * PAIR, NOW - MANY_SECONDS, GUEST_SUBNET, "10.0.0.5")?;
-    store_history(exec, &scope, &HistorySettings::default(), NOW, &[vec![victim], flood].concat()).await?;
+    store_history(
+        exec,
+        &scope,
+        LOCAL_SOURCE,
+        &HistorySettings::default(),
+        NOW,
+        &[vec![victim], flood].concat(),
+    )
+    .await?;
     let found = lease_at(exec, &scope, "10.0.0.5", NOW).await?;
     assert_eq!((found.intervals.len(), found.truncated), (0, true));
     Ok(())
@@ -978,7 +1086,15 @@ async fn a_spoofed_mac_flood_on_another_subnet_cannot_hide_the_real_lease_silent
     let scope = tenant_scope("acme")?;
     let victim = lease_in_subnet("10.0.0.5", "aa:bb:cc:dd:ee:01", NOW - DAY, NOW + DAY, "victim", 1)?;
     let flood = flood_in_subnet(MAX_LOOKUP_ROWS + PAIR * PAIR, NOW - MANY_SECONDS, GUEST_SUBNET, "10.0.1.9")?;
-    store_history(exec, &scope, &HistorySettings::default(), NOW, &[vec![victim], flood].concat()).await?;
+    store_history(
+        exec,
+        &scope,
+        LOCAL_SOURCE,
+        &HistorySettings::default(),
+        NOW,
+        &[vec![victim], flood].concat(),
+    )
+    .await?;
     let found = leases_of_mac(exec, &scope, MAC_A, NOW - 1, NOW + DAY).await?;
     assert_eq!((found.intervals.len(), found.truncated), (0, true));
     Ok(())
@@ -992,7 +1108,15 @@ async fn a_match_with_other_subnet_candidates_behind_it_is_truncated() -> TestRe
     let scope = tenant_scope("acme")?;
     let covering = lease_in_subnet("10.0.0.5", "aa:bb:cc:dd:ee:01", NOW - 1, NOW + DAY, "covering", 1)?;
     let flood = flood_in_subnet(MAX_LOOKUP_ROWS + PAIR * PAIR, NOW - MANY_SECONDS, GUEST_SUBNET, "10.0.0.5")?;
-    store_history(exec, &scope, &HistorySettings::default(), NOW, &[vec![covering], flood].concat()).await?;
+    store_history(
+        exec,
+        &scope,
+        LOCAL_SOURCE,
+        &HistorySettings::default(),
+        NOW,
+        &[vec![covering], flood].concat(),
+    )
+    .await?;
     let found = lease_at(exec, &scope, "10.0.0.5", NOW).await?;
     assert_eq!((found.intervals.len(), found.truncated), (1, true));
     Ok(())
@@ -1037,7 +1161,7 @@ async fn an_old_long_lease_behind_many_newer_open_candidates_is_reported_truncat
     let scope = tenant_scope("acme")?;
     let long = lease("10.0.0.5", "aa:bb:cc:dd:ee:01", NOW - DAY, NOW + DAY, "victim")?;
     let batch = [vec![long], open_leases(MAX_LOOKUP_ROWS + 1, NOW)?].concat();
-    store_history(exec, &scope, &HistorySettings::default(), NOW, &batch).await?;
+    store_history(exec, &scope, LOCAL_SOURCE, &HistorySettings::default(), NOW, &batch).await?;
     let found = lease_at(exec, &scope, "10.0.0.5", NOW + DAY - 1).await?;
     let by_mac = leases_of_mac(exec, &scope, MAC_A, NOW - 1, NOW + DAY).await?;
     assert!(found.truncated && by_mac.truncated);
@@ -1094,7 +1218,7 @@ async fn a_refused_hostname_is_marked_counted_and_never_stored_as_text() -> Test
         .map(|found| lease_doc(found).and_then(|doc| doc.get("hostname_refused").and_then(Value::as_bool)))
         .collect();
     assert_eq!(flags, vec![Some(true), Some(true), Some(true), Some(false), Some(false)]);
-    let counts = store_history(exec, &scope, &HistorySettings::default(), NOW, &batch).await?;
+    let counts = store_history(exec, &scope, LOCAL_SOURCE, &HistorySettings::default(), NOW, &batch).await?;
     assert_eq!((counts.inserted, counts.hostname_refused), (BATCH_SIZE, REFUSED_COUNT));
     let refused = lease_at(exec, &scope, "10.0.0.1", NOW + 1).await?;
     let valid = lease_at(exec, &scope, "10.0.0.4", NOW + 1).await?;
@@ -1146,10 +1270,18 @@ async fn a_pressure_alert_the_client_gave_up_on_is_worded_may_be_stored() -> Tes
     };
     let exec: Executor = &executor(&store);
     let scope = tenant_scope("acme")?;
-    store_history(exec, &scope, &settings(SMALL_CAP), NOW, &distinct(usize::try_from(SMALL_CAP)?, NOW)?).await?;
+    store_history(
+        exec,
+        &scope,
+        LOCAL_SOURCE,
+        &settings(SMALL_CAP),
+        NOW,
+        &distinct(usize::try_from(SMALL_CAP)?, NOW)?,
+    )
+    .await?;
     let (capture, dispatch) = capture_dispatch()?;
     let guard = tracing::dispatcher::set_default(&dispatch);
-    store_history(exec, &scope, &settings(SMALL_CAP), NOW, &distinct(1, NOW + DAY)?).await?;
+    store_history(exec, &scope, LOCAL_SOURCE, &settings(SMALL_CAP), NOW, &distinct(1, NOW + DAY)?).await?;
     drop(guard);
     let logged = captured_text(&capture)?;
     assert_eq!(logged.matches("pressure alert may be stored").count(), 1, "{logged}");
@@ -1163,7 +1295,7 @@ async fn partial_run(failure: fn() -> PgError) -> Result<(String, Result<History
     let calls = AtomicUsize::new(0);
     let exec = |_scope: TenantScope, _sql: &'static str, _params: Vec<String>| -> RowFuture<'_> {
         let answer = if calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            Ok(vec![["0", "1000", "0", "0", "0", "0", "0"]
+            Ok(vec![["0", "1000", "0", "0", "0", "0", "0", "0", "0", "0"]
                 .iter()
                 .map(|cell| (*cell).to_owned())
                 .collect()])
@@ -1176,7 +1308,7 @@ async fn partial_run(failure: fn() -> PgError) -> Result<(String, Result<History
     let batch = distinct(COMMITTED_ROWS + FAILED_ROWS + UNSENT_ROWS, NOW)?;
     let (capture, dispatch) = capture_dispatch()?;
     let guard = tracing::dispatcher::set_default(&dispatch);
-    let outcome = store_history(&exec, &scope, &settings(SMALL_CAP), NOW, &batch).await;
+    let outcome = store_history(&exec, &scope, LOCAL_SOURCE, &settings(SMALL_CAP), NOW, &batch).await;
     drop(guard);
     Ok((captured_text(&capture)?, outcome))
 }
@@ -1213,7 +1345,7 @@ async fn a_first_group_failure_with_a_non_database_error_is_not_stored() -> Test
     let scope = tenant_scope("acme")?;
     let (capture, dispatch) = capture_dispatch()?;
     let guard = tracing::dispatcher::set_default(&dispatch);
-    let outcome = store_history(exec, &scope, &settings(SMALL_CAP), NOW, &distinct(1, NOW)?).await;
+    let outcome = store_history(exec, &scope, LOCAL_SOURCE, &settings(SMALL_CAP), NOW, &distinct(1, NOW)?).await;
     drop(guard);
     let logged = captured_text(&capture)?;
     assert!(matches!(outcome, Err(HistoryError::Answer)));
@@ -1235,5 +1367,215 @@ fn the_outcome_word_is_may_be_stored_only_for_a_client_deadline() -> TestResult 
     assert_eq!(store_outcome(&StoreError::Pg(client_deadline())), MAY_BE_STORED);
     assert_eq!(store_outcome(&StoreError::Pg(statement_timeout())), NOT_STORED);
     assert_eq!(store_outcome(&StoreError::TenantMismatch), NOT_STORED);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn two_sources_of_one_tenant_keep_their_own_caps_and_rows() -> TestResult {
+    let store = Store::default();
+    let exec: Executor = &executor(&store);
+    let scope = tenant_scope("acme")?;
+    let cap = usize::try_from(SMALL_CAP)?;
+    let first = store_history(exec, &scope, OTHER_SOURCE, &settings(SMALL_CAP), NOW, &distinct(cap, NOW)?).await?;
+    let second = store_history(exec, &scope, LOCAL_SOURCE, &settings(SMALL_CAP), NOW, &distinct(cap, NOW)?).await?;
+    let flood = store_history(
+        exec,
+        &scope,
+        LOCAL_SOURCE,
+        &settings(SMALL_CAP),
+        NOW,
+        &distinct(OVER_CAP_BATCH, NOW + DAY)?,
+    )
+    .await?;
+    let sources = |name: &str| -> Result<usize, Box<dyn std::error::Error>> {
+        Ok(store
+            .rows
+            .lock()
+            .map_err(|_poisoned| "poisoned")?
+            .iter()
+            .filter(|(_tenant, doc)| doc.get("source").and_then(Value::as_str) == Some(name))
+            .count())
+    };
+    let seen = leases_of_mac(exec, &scope, MAC_A, NOW, NOW + DAY * PAIR_DAYS).await?;
+    let from_other = seen.intervals.iter().filter(|interval| interval.source == OTHER_SOURCE).count();
+    assert_eq!(
+        (first.inserted, second.inserted, flood.inserted, flood.evicted),
+        (SMALL_CAP, SMALL_CAP, FLOOD_ROWS, FLOOD_ROWS)
+    );
+    assert_eq!((sources(OTHER_SOURCE)?, sources(LOCAL_SOURCE)?), (cap, cap));
+    assert_eq!((seen.truncated, from_other > 0), (true, true));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_forged_copy_under_another_source_is_its_own_row_and_leaves_the_first_alone() -> TestResult {
+    let store = Store::default();
+    let exec: Executor = &executor(&store);
+    let scope = tenant_scope("acme")?;
+    let genuine = lease("10.0.0.5", "aa:bb:cc:dd:ee:01", NOW, NOW + DAY, "pc")?;
+    let forged = lease("10.0.0.5", "aa:bb:cc:dd:ee:02", NOW, NOW + DAY, "pc")?;
+    store_history(exec, &scope, LOCAL_SOURCE, &settings(SMALL_CAP), NOW, std::slice::from_ref(&genuine)).await?;
+    let other = store_history(exec, &scope, OTHER_SOURCE, &settings(SMALL_CAP), NOW, &[forged]).await?;
+    let copy = store_history(exec, &scope, OTHER_SOURCE, &settings(SMALL_CAP), NOW, std::slice::from_ref(&genuine)).await?;
+    let replay = store_history(exec, &scope, LOCAL_SOURCE, &settings(SMALL_CAP), NOW, &[genuine]).await?;
+    let at = lease_at(exec, &scope, "10.0.0.5", NOW + 1).await?;
+    let mut pairs: Vec<(String, Option<String>)> = at.intervals.iter().map(|found| (found.source.clone(), found.mac.clone())).collect();
+    pairs.sort();
+    assert_eq!((other.inserted, copy.inserted, replay.duplicate), (1, 1, 1));
+    assert_eq!(pairs.first(), Some(&(LOCAL_SOURCE.to_owned(), Some(MAC_A.to_owned()))));
+    assert_eq!(pairs.len(), PAIR + 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_new_source_past_the_source_cap_is_refused_whole_with_one_warning_naming_it() -> TestResult {
+    std::sync::LazyLock::force(&ANCHOR);
+    let store = Store::default();
+    let exec: Executor = &executor(&store);
+    let scope = tenant_scope("acme")?;
+    let two = HistorySettings {
+        max_sources: u64::try_from(PAIR)?,
+        ..settings(SMALL_CAP)
+    };
+    store_history(exec, &scope, LOCAL_SOURCE, &two, NOW, &distinct(1, NOW)?).await?;
+    store_history(exec, &scope, OTHER_SOURCE, &two, NOW, &distinct(1, NOW)?).await?;
+    let (capture, dispatch) = capture_dispatch()?;
+    let guard = tracing::dispatcher::set_default(&dispatch);
+    let third = store_history(exec, &scope, "site-3", &two, NOW, &distinct(OVER_CAP_BATCH, NOW)?).await?;
+    let known = store_history(exec, &scope, OTHER_SOURCE, &two, NOW, &distinct(1, NOW + DAY)?).await?;
+    drop(guard);
+    let logged = captured_text(&capture)?;
+    assert_eq!((third.refused_source, third.inserted), (u64::try_from(OVER_CAP_BATCH)?, 0));
+    assert_eq!((known.refused_source, known.inserted), (0, 1));
+    assert_eq!(logged.matches("too many sources").count(), 1, "{logged}");
+    assert!(logged.contains("site-3"), "{logged}");
+    assert_eq!(row_count(&store)?, PAIR + 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_far_end_is_clamped_and_counted_and_a_far_start_is_refused() -> TestResult {
+    std::sync::LazyLock::force(&ANCHOR);
+    let store = Store::default();
+    let exec: Executor = &executor(&store);
+    let scope = tenant_scope("acme")?;
+    let mut forever = lease("10.0.0.5", "aa:bb:cc:dd:ee:01", NOW, NOW + DAY, "pc")?;
+    forever.key.1 = YEAR_10000 - 1;
+    let mut far_start = lease("10.0.0.6", "aa:bb:cc:dd:ee:01", NOW, NOW + DAY, "pc")?;
+    far_start.key.0 = YEAR_10000 - PAIR_DAYS * DAY;
+    far_start.key.1 = YEAR_10000 - 1;
+    let (capture, dispatch) = capture_dispatch()?;
+    let guard = tracing::dispatcher::set_default(&dispatch);
+    let counts = store_history(exec, &scope, LOCAL_SOURCE, &settings(SMALL_CAP), NOW, &[forever, far_start]).await?;
+    drop(guard);
+    let logged = captured_text(&capture)?;
+    let stored_end = store
+        .rows
+        .lock()
+        .map_err(|_poisoned| "poisoned")?
+        .first()
+        .and_then(|(_tenant, doc)| doc.get("ends").and_then(Value::as_i64));
+    assert_eq!((counts.inserted, counts.clamped_end, counts.refused), (1, 1, 1));
+    assert_eq!(stored_end, Some(NOW + MAX_LEASE_SECONDS));
+    assert_eq!(logged.matches("ends clamped").count(), 1, "{logged}");
+    Ok(())
+}
+
+
+#[test]
+fn the_source_grammar_is_local_or_a_gateway_agent_id() -> TestResult {
+    let accepted = [".local", "site-1", "A_b-9", "_x", "9"];
+    let refused = ["", ".", "a.b", "-x", ".localx", "a|b", "*", ">", "a b", "a\nb", "site\n", "\u{ff21}"];
+    assert!(accepted.iter().all(|text| valid_source(text)));
+    assert!(valid_source(&"x".repeat(MAX_SOURCE_CHARS)));
+    assert!(!valid_source(&"x".repeat(MAX_SOURCE_CHARS + 1)));
+    assert!(refused.iter().all(|text| !valid_source(text)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_source_outside_the_grammar_never_reaches_the_store() -> TestResult {
+    let store = Store::default();
+    let exec: Executor = &executor(&store);
+    let scope = tenant_scope("acme")?;
+    let refused = store_history(exec, &scope, "a.b", &settings(SMALL_CAP), NOW, &distinct(1, NOW)?).await;
+    assert!(matches!(refused, Err(HistoryError::Source)));
+    assert_eq!(row_count(&store)?, 0);
+    Ok(())
+}
+
+
+#[test]
+fn the_settings_keep_honest_sources_under_the_tenant_total() -> TestResult {
+    let defaults = HistorySettings::default();
+    let base = HistorySettings {
+        max_rows: 1,
+        max_tenant_rows: 1,
+        max_sources: 1,
+        ..defaults
+    };
+    assert!(check_settings(&defaults).is_ok() && check_settings(&base).is_ok());
+    assert!(defaults.max_rows * defaults.max_sources <= defaults.max_tenant_rows);
+    let too_many = HistorySettings {
+        max_tenant_rows: defaults.max_tenant_rows - 1,
+        ..defaults
+    };
+    let no_sources = HistorySettings { max_sources: 0, ..base };
+    let many_sources = HistorySettings {
+        max_sources: MAX_SOURCES_PER_TENANT + 1,
+        ..base
+    };
+    let big_source = HistorySettings {
+        max_rows: MAX_ROWS_PER_SOURCE + 1,
+        ..defaults
+    };
+    let no_tenant = HistorySettings { max_tenant_rows: 0, ..base };
+    let big_tenant = HistorySettings {
+        max_tenant_rows: MAX_HISTORY_ROWS_PER_TENANT + 1,
+        ..defaults
+    };
+    assert!([too_many, no_sources, many_sources, big_source, no_tenant, big_tenant]
+        .iter()
+        .all(|settings| matches!(check_settings(settings), Err(HistoryError::Settings))));
+    Ok(())
+}
+
+
+#[test]
+fn the_seventh_migration_carries_the_same_lease_bound_as_the_code() -> TestResult {
+    let seventh = MIGRATIONS.get(PAIR + PAIR + PAIR).ok_or("seventh migration")?;
+    assert_eq!(seventh.version, "007_dhcp_history_per_source");
+    assert!(seventh.sql.contains(&format!("interval '{MAX_LEASE_SECONDS} seconds'")));
+    assert!(seventh.sql.contains("PRIMARY KEY (tenant, source, lease_key)"));
+    assert!(seventh
+        .sql
+        .contains("DROP FUNCTION dhcp_history_store(text, jsonb, bigint, bigint, bigint)"));
+    assert!(seventh.sql.contains("SET search_path = pg_catalog, public, pg_temp"));
+    assert!(seventh.sql.contains("hashtextextended('dhcp_history_store/' || tenant_name, 0)"));
+    assert_eq!(MAX_SOURCES_PER_TENANT * MAX_ROWS_PER_SOURCE, MAX_HISTORY_ROWS_PER_TENANT);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn the_pressure_alert_of_each_source_has_its_own_id_and_names_the_source() -> TestResult {
+    let store = Store::default();
+    let exec: Executor = &executor(&store);
+    let scope = tenant_scope("acme")?;
+    let cap_rows = usize::try_from(SMALL_CAP)?;
+    for source in [LOCAL_SOURCE, OTHER_SOURCE] {
+        store_history(exec, &scope, source, &settings(SMALL_CAP), NOW, &distinct(cap_rows, NOW)?).await?;
+        store_history(exec, &scope, source, &settings(SMALL_CAP), NOW, &distinct(cap_rows, NOW + DAY)?).await?;
+    }
+    let alerts = store.alerts.lock().map_err(|_poisoned| "poisoned")?.clone();
+    let ids: std::collections::BTreeSet<&str> = alerts.iter().filter_map(|alert| alert.get("id").and_then(Value::as_str)).collect();
+    let summaries = alerts.iter().map(ToString::to_string).collect::<Vec<String>>().join("|");
+    assert_eq!((alerts.len(), ids.len()), (PAIR, PAIR));
+    assert!(summaries.contains(OTHER_SOURCE) && summaries.contains(LOCAL_SOURCE), "{summaries}");
     Ok(())
 }

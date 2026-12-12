@@ -88,7 +88,7 @@ pub fn store_failure(error: &HistoryError) -> ApiError {
     match error {
         HistoryError::Address | HistoryError::Mac | HistoryError::TimeRange | HistoryError::Window => ApiError::BadRequest,
         HistoryError::Busy => ApiError::TooManyRequests,
-        HistoryError::Pg(_) | HistoryError::Settings | HistoryError::Answer => {
+        HistoryError::Pg(_) | HistoryError::Settings | HistoryError::Answer | HistoryError::Source => {
             tracing::warn!("dhcp lease lookup failed");
             ApiError::Internal
         }
@@ -113,6 +113,7 @@ fn lease_view(interval: &LeaseInterval) -> Option<LeaseView> {
         ends: time_text(interval.ends)?,
         action: interval.action.clone(),
         subnet_id: interval.subnet_id,
+        source: interval.source.clone(),
     })
 }
 

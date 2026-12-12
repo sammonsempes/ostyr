@@ -77,6 +77,8 @@ pub enum HistoryError {
     Window,
     #[error("too many requests in flight")]
     Busy,
+    #[error("not a valid history source")]
+    Source,
 }
 
 
