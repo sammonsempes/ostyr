@@ -1,4 +1,9 @@
+use crate::snmp_error::SnmpError;
+use crate::snmp_usm::SALT_BYTES;
 use aes::{Aes128, Aes192, Aes256};
+use std::io;
+use std::net::SocketAddr;
+use std::time::Duration;
 
 
 /// Hashes the concatenation of the given parts; production passes only the SHA-2 functions of `snmp_usm`.
@@ -21,3 +26,21 @@ pub type Aes192Decryptor = cfb_mode::Decryptor<Aes192>;
 
 
 pub type Aes256Decryptor = cfb_mode::Decryptor<Aes256>;
+
+
+pub type FillFn = fn(&mut [u8]) -> Result<(), getrandom::Error>;
+
+
+pub type IdFn = fn() -> Result<u32, SnmpError>;
+
+
+pub type SaltFn = fn() -> Result<[u8; SALT_BYTES], SnmpError>;
+
+
+pub type SendFn<'a> = dyn FnMut(&[u8]) -> io::Result<()> + 'a;
+
+
+pub type ReceiveFn<'a> = dyn FnMut(&mut [u8], Duration) -> io::Result<Option<(usize, SocketAddr)>> + 'a;
+
+
+pub type ElapsedFn<'a> = dyn FnMut() -> Duration + 'a;

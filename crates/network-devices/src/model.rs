@@ -164,6 +164,8 @@ pub struct PlanEntry {
     pub name: String,
     pub addresses: Vec<IpAddr>,
     pub version: SnmpVersion,
+    pub auth_protocol: Option<AuthProtocol>,
+    pub priv_protocol: Option<PrivProtocol>,
     pub credentials: String,
 }
 

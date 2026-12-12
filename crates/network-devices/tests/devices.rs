@@ -8,7 +8,7 @@ use network_devices::devices::{
     MAX_NAME_BYTES, MAX_REFERENCE_BYTES, MAX_STALE_SECONDS, MAX_TRAPS_PER_MINUTE, REFUSED_V6_CLASSES,
 };
 use network_devices::error::DeviceError;
-use network_devices::model::{LoadResult, SnmpVersion, Volumes, Warning};
+use network_devices::model::{AuthProtocol, LoadResult, PrivProtocol, SnmpVersion, Volumes, Warning};
 use network_devices::plan::{declared_sources, polling_plan};
 use site_collector::listen_settings::source_key;
 use std::error::Error;
@@ -444,6 +444,17 @@ fn the_plan_lists_polled_devices_sorted_by_tenant_and_name() -> TestResult {
     assert_eq!(first.version, SnmpVersion::V3);
     assert_eq!(first.credentials, "acme/core-sw1.snmp");
     assert_eq!(first.addresses.len(), 1);
+    Ok(())
+}
+
+
+#[test]
+fn the_plan_copies_the_declared_auth_and_priv_protocols() -> TestResult {
+    let text = changed("auth_protocol: sha256", "auth_protocol: sha512").replacen("priv_protocol: aes128", "priv_protocol: aes256", 1);
+    let plan = polling_plan(&parse(&text)?.devices);
+    let entry = plan.first().ok_or("empty plan")?;
+    assert_eq!(entry.auth_protocol, Some(AuthProtocol::Sha512));
+    assert_eq!(entry.priv_protocol, Some(PrivProtocol::Aes256));
     Ok(())
 }
 
