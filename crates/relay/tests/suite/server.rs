@@ -1,11 +1,13 @@
+use crate::support::fixed_now;
 use crate::support::{
-    accepted, black_hole_connect, failing_connect, link, recording_connect, rig, scripted_accept, settle, Rig, TestResult, BASE_YAML,
+    accepted, black_hole_connect, failing_connect, idle_sampling, link, recording_connect, rig, scripted_accept, settle, Rig, TestResult, BASE_YAML,
 };
 use core_config::reload::{current_config, reload};
 use futures_util::FutureExt;
 use relay::admission::{admit, gauges, new_admission};
 use relay::header::proxy_header;
 use relay::model::{Accepted, Counters, End, Options, Server, Summary};
+use relay::samples::{new_sampling, write_spool};
 use relay::server::{
     accept_loop, bounds_of, bump, drain, enable_nodelay, handle_accepted, is_resource_error, record, run_relay, serve_connection, split_stream,
     summary_loop, take_summary, tcp_accept, tcp_connect,
@@ -50,6 +52,7 @@ const CAPPED: &str = "max_connections: 2\nmax_connections_per_source: 1\n";
 fn make_server(rig: &Rig, connect: ConnectFn) -> Arc<Server> {
     let (cut, _receiver) = watch::channel(false);
     Arc::new(Server {
+        sampling: idle_sampling(),
         engine: Arc::clone(&rig.engine),
         admission: new_admission(),
         counters: Counters::default(),
@@ -416,7 +419,15 @@ async fn run_relay_stops_with_nothing_cut_when_connections_finish() -> TestResul
     };
     let accept = scripted_accept(vec![Ok(item)], calls);
     let (stop, signal) = stopper();
-    let running = tokio::spawn(run_relay(accept, connect, Arc::clone(&rig.engine), signal, options(), None));
+    let running = tokio::spawn(run_relay(
+        accept,
+        connect,
+        Arc::clone(&rig.engine),
+        signal,
+        options(),
+        None,
+        idle_sampling(),
+    ));
     settle().await;
     stop.send(()).map_err(|()| "stop dropped")?;
     settle().await;
@@ -426,6 +437,24 @@ async fn run_relay_stops_with_nothing_cut_when_connections_finish() -> TestResul
     let mut rest = Vec::new();
     client_end.read_to_end(&mut rest).await?;
     assert_eq!(running.await?, 0);
+    Ok(())
+}
+
+
+#[tokio::test(start_paused = true)]
+async fn run_relay_spools_the_final_window_when_a_spool_is_set() -> TestResult {
+    let spool = tempfile::tempdir()?;
+    let rig = rig(&format!("{BASE_YAML}spool_dir: {}\nrelay_name: edge-1\n", spool.path().display()))?;
+    let (connect, _upstreams) = recording_connect();
+    let accept = scripted_accept(Vec::new(), Arc::new(AtomicUsize::new(0)));
+    let (stop, signal) = stopper();
+    let sampling = new_sampling(fixed_now, write_spool);
+    let running = tokio::spawn(run_relay(accept, connect, Arc::clone(&rig.engine), signal, options(), None, sampling));
+    settle().await;
+    stop.send(()).map_err(|()| "stop dropped")?;
+    assert_eq!(running.await?, 0);
+    let text = std::fs::read_to_string(spool.path().join(relay::model::SPOOL_FILE))?;
+    assert!(text.lines().count() >= relay::samples::MAX_ROWS_PER_WINDOW);
     Ok(())
 }
 
@@ -442,7 +471,15 @@ async fn run_relay_cuts_what_is_left_after_the_grace() -> TestResult {
     };
     let accept = scripted_accept(vec![Ok(item)], Arc::new(AtomicUsize::new(0)));
     let (stop, signal) = stopper();
-    let running = tokio::spawn(run_relay(accept, connect, Arc::clone(&rig.engine), signal, options(), None));
+    let running = tokio::spawn(run_relay(
+        accept,
+        connect,
+        Arc::clone(&rig.engine),
+        signal,
+        options(),
+        None,
+        idle_sampling(),
+    ));
     settle().await;
     stop.send(()).map_err(|()| "stop dropped")?;
     assert_eq!(running.await?, 1);

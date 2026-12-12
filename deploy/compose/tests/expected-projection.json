@@ -1095,6 +1095,13 @@
           "target": "/var/lib/ostyr-metrics",
           "type": "volume",
           "volume": {}
+        },
+        {
+          "read_only": true,
+          "source": "relayspool",
+          "target": "/var/lib/ostyr-relay-spool",
+          "type": "volume",
+          "volume": {}
         }
       ]
     },
@@ -1652,6 +1659,12 @@
         {
           "source": "relaystate",
           "target": "/var/lib/ostyr-relay",
+          "type": "volume",
+          "volume": {}
+        },
+        {
+          "source": "relayspool",
+          "target": "/var/lib/ostyr-relay-spool",
           "type": "volume",
           "volume": {}
         }
@@ -2447,6 +2460,15 @@
     },
     "playbooksstate": {
       "name": "ostyr_playbooksstate"
+    },
+    "relayspool": {
+      "driver": "local",
+      "driver_opts": {
+        "device": "tmpfs",
+        "o": "size=1m,uid=65531,mode=0755,nosuid,nodev,noexec",
+        "type": "tmpfs"
+      },
+      "name": "ostyr_relayspool"
     },
     "relaystate": {
       "name": "ostyr_relaystate"

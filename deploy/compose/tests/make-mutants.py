@@ -58,6 +58,9 @@ ONCALL_SECRETS = "    secrets: [pg_ca, oncall_pg_password]\n"
 ONCALL_VOLUME = "      - oncallstate:/var/lib/ostyr-oncall\n"
 RELAY_NETWORKS = "      relay_edge: {}\n      relay_net:\n        ipv4_address: 172.29.64.12\n"
 RELAY_MOUNT = "      - ./config/relay:/etc/ostyr/relay:ro\n"
+SPOOL_RELAY_VOLUME = "      - relayspool:/var/lib/ostyr-relay-spool\n"
+SPOOL_METRICS_VOLUME = "      - relayspool:/var/lib/ostyr-relay-spool:ro\n"
+SPOOL_OPTIONS = "o: size=1m,uid=65531,mode=0755,nosuid,nodev,noexec\n"
 RELAY_PORT = '    ports:\n      - "0.0.0.0:7443:7443"\n'
 
 
@@ -359,7 +362,7 @@ MUTANTS = {
         text, "\n  waf:\n", "    depends_on:\n      crowdsecinit:\n        condition: service_completed_successfully\n", ""
     ),
     "waflog_rw_in_crowdsec": lambda text: replace_in_whole_service(text, "\n  crowdsec:\n", "        target: /var/log/caddy\n        read_only: true\n", "        target: /var/log/caddy\n"),
-    "waflog_not_tmpfs": lambda text: replace_once(text, "      type: tmpfs\n", "      type: none\n"),
+    "waflog_not_tmpfs": lambda text: replace_once(text, "      type: tmpfs\n      device: tmpfs\n      o: size=40m", "      type: none\n      device: tmpfs\n      o: size=40m"),
     "waflog_size_removed": lambda text: replace_once(text, "      o: size=40m,uid=61183,gid=61183,mode=0750\n", "      o: uid=61183,gid=61183,mode=0750\n"),
     "waflog_copy_up": lambda text: replace_in_whole_service(text, "\n  waf:\n", "        target: /var/log/caddy\n        volume:\n          nocopy: true\n", "        target: /var/log/caddy\n"),
     "waflog_in_wafapply": lambda text: replace_in_whole_service(
@@ -499,6 +502,12 @@ MUTANTS = {
     "web_gets_enrol_store_key": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, enrol_store_key]\n"),
     "web_gets_login_token": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, zitadel_login_token]\n"),
     "web_secret_extra": lambda text: replace_once(text, WEB_SECRETS, "    secrets: [pg_ca, api_tls_key, api_tls_cert, zitadel_db_password]\n"),
+    "spool_metrics_writable": lambda text: replace_once(text, SPOOL_METRICS_VOLUME, SPOOL_RELAY_VOLUME),
+    "spool_on_siem": lambda text: replace_once(text, SIEM_VOLUME, SIEM_VOLUME + SPOOL_METRICS_VOLUME),
+    "spool_relay_unmounted": lambda text: replace_once(text, SPOOL_RELAY_VOLUME, ""),
+    "spool_uncapped": lambda text: replace_once(text, SPOOL_OPTIONS, "o: uid=65531,mode=0755,nosuid,nodev,noexec\n"),
+    "spool_exec_allowed": lambda text: replace_once(text, SPOOL_OPTIONS, "o: size=1m,uid=65531,mode=0755,nosuid,nodev\n"),
+    "spool_mode_open": lambda text: replace_once(text, SPOOL_OPTIONS, "o: size=1m,uid=65531,mode=1777,nosuid,nodev,noexec\n"),
 }
 
 

@@ -149,6 +149,20 @@ fn a_loop_that_reaches_its_cycle_cap_is_reported_as_such() -> TestResult {
 
 
 #[test]
+fn a_configured_spool_is_polled_beside_the_loop_and_stops_with_it() -> TestResult {
+    assert!(*SUBSCRIBER);
+    let dir = tempdir()?;
+    let audit = dir.path().join("audit.log");
+    let held = TcpListener::bind("127.0.0.1:0")?;
+    let extra = format!("relay_spool:\n  dir: {}\n  relay_name: edge-1\n", dir.path().display());
+    let path = write_settings(dir.path(), &settings_text(held.local_addr()?.port(), &audit, &extra))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    assert_eq!(run(&arguments(&path), &stop, 1)?, Exit::CycleCap);
+    Ok(())
+}
+
+
+#[test]
 fn one_served_round_stores_nothing_old_dead_letters_a_bad_identity_then_the_stop_ends_the_loop() -> TestResult {
     let dir = tempdir()?;
     let audit = dir.path().join("audit.log");
