@@ -158,7 +158,7 @@ pub const TINY_LINE_LIMIT: usize = 10;
 pub const SETTING_COUNT: usize = 4;
 
 
-pub const SENSOR_SETTING_COUNT: usize = 21;
+pub const SENSOR_SETTING_COUNT: usize = 25;
 
 
 pub const RELOADED_MILLIS: u64 = 7;
@@ -192,4 +192,16 @@ pub fn dead_ticket(sink: &OutcomeSink, command: CommandKind) -> OutcomeTicket<'_
         sequence: 1,
         issued_at: 1,
     }
+}
+
+
+pub const JOURNAL_TEST_LINE_CAP: usize = 1_048_576;
+
+
+/// The entry the journal reader makes of these bytes followed by a newline.
+pub fn line_entry(text: &[u8]) -> std::io::Result<agent_linux::model::JournalEntry> {
+    let mut input = text.to_vec();
+    input.push(b'\n');
+    agent_linux::journal_scan::read_entry(&mut std::io::Cursor::new(input), JOURNAL_TEST_LINE_CAP)
+        .and_then(|found| found.ok_or_else(|| std::io::Error::other("no line")))
 }

@@ -34,6 +34,12 @@ pub const PACKAGES_SITE: &str = "packages_publish";
 pub const PACKAGES_THREAD: &str = "packages-pub";
 
 
+pub const JOURNAL_SITE: &str = "journal_round";
+
+
+pub const JOURNAL_THREAD: &str = "journal-round";
+
+
 pub const UPDATES_SITE: &str = "updates_publish";
 
 
