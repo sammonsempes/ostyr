@@ -11,6 +11,9 @@ use time::OffsetDateTime;
 pub type AckToken = u64;
 
 
+pub type RuntimeFn = fn(usize) -> std::io::Result<tokio::runtime::Runtime>;
+
+
 pub type ClockFn = dyn Fn() -> OffsetDateTime + Send + Sync;
 
 

@@ -3,13 +3,14 @@ use crate::model::{AckAction, Collected, Delivery, Link, PullCounts, Pulled, Ses
 use crate::parse::truncate_reason;
 use crate::settings::{IngestSettings, MODULE};
 use crate::tenant::{dead_letter_token, EVENTS_SUBJECT_PREFIX};
-use crate::types::{AckToken, ConnectionFields};
+use crate::types::{AckToken, ConnectionFields, RuntimeFn};
 use async_nats::jetstream::consumer::pull::Batch;
 use async_nats::jetstream::consumer::{self, pull, AckPolicy};
 use async_nats::jetstream::{self, AckKind};
 use async_nats::Event;
 use async_nats::{ConnectOptions, HeaderMap};
 use bytes::Bytes;
+use core_config::main_helpers::checked_multi_thread_runtime;
 use core_config::reload::{current_config, ReloadEngine};
 use core_config::secret_file::{open_secret, SecretFileError};
 use core_config::types::BoxError;
@@ -27,7 +28,6 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
-use tokio::runtime::Builder;
 use tracing::warn;
 
 
@@ -657,11 +657,13 @@ pub fn publish_dead_letter(link: &Link, tenant: &str, payload: &[u8], reason: &s
 
 /// The three closures of the pipeline over one lazily opened session; nothing connects until the first fetch, so a down server backs off in the loop.
 pub fn nats_wiring(settings: Arc<ReloadEngine<IngestSettings>>) -> Result<Wiring, NatsError> {
-    let runtime = Builder::new_multi_thread()
-        .worker_threads(RUNTIME_WORKERS)
-        .enable_all()
-        .build()
-        .map_err(NatsError::Runtime)?;
+    nats_wiring_with(settings, checked_multi_thread_runtime)
+}
+
+
+/// `nats_wiring` over an injected runtime build, so that a refused worker can be tested.
+pub fn nats_wiring_with(settings: Arc<ReloadEngine<IngestSettings>>, build: RuntimeFn) -> Result<Wiring, NatsError> {
+    let runtime = build(RUNTIME_WORKERS).map_err(NatsError::Runtime)?;
     let pulls = Arc::new(PullCounts::default());
     let link = Arc::new(Link {
         runtime,

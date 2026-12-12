@@ -20,11 +20,11 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::json;
 use siem_ingest::error::{class_of, handshake_class, rustls_in, without_peer_text, NatsError, PeerFailure, TlsClass};
 use siem_ingest::model::{AckAction, Link, Wiring};
-use siem_ingest::nats::release_held;
 use siem_ingest::nats::{
     acknowledge, check_payload_limit, connect_options, fetch_batch, is_byte_cap_end, nats_wiring, progress_in, publish_dead_letter, read_bounded,
     report_progress, settle_token, terminate, tls_config, MAX_DEAD_LETTER_BODY_BYTES, MAX_NATS_FILE_BYTES, PULL_OVERHEAD_BYTES,
 };
+use siem_ingest::nats::{nats_wiring_with, release_held};
 use siem_ingest::settings::{open_settings, IngestSettings};
 use socket2::{Domain, Socket, Type};
 use std::error::Error;
@@ -1398,5 +1398,22 @@ fn only_the_409_byte_cap_status_is_a_normal_end() -> Result<(), Box<dyn Error + 
         "{prefix}: 503, Some(\"Message Size Exceeds MaxBytes\")"
     ))));
     assert!(!is_byte_cap_end(&BoxError::from("409, Message Size Exceeds MaxBytes")));
+    Ok(())
+}
+
+
+fn refusing_runtime(workers: usize) -> io::Result<tokio::runtime::Runtime> {
+    Err(io::Error::new(io::ErrorKind::WouldBlock, format!("worker refused for {workers}")))
+}
+
+
+#[test]
+fn a_refused_runtime_worker_is_a_named_error() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let rig = rig(NORMAL_MS, "", |_| {})?;
+    let refusal = nats_wiring_with(Arc::clone(&rig.engine), refusing_runtime)
+        .err()
+        .ok_or("a refused runtime was accepted")?;
+    assert!(matches!(&refusal, NatsError::Runtime(cause) if cause.kind() == io::ErrorKind::WouldBlock));
+    assert_eq!(refusal.to_string(), "the NATS runtime could not start");
     Ok(())
 }
