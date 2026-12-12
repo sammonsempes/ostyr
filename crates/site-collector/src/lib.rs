@@ -15,6 +15,9 @@ pub mod forward;
 pub mod forward_model;
 pub mod frame;
 pub mod heartbeat;
+pub mod kea;
+pub mod kea_cursor;
+pub mod kea_model;
 #[cfg(unix)]
 pub mod kernel_drops;
 pub mod listen;
@@ -25,6 +28,8 @@ pub mod parse;
 pub mod process;
 #[cfg(unix)]
 pub mod serve;
+#[cfg(unix)]
+pub mod serve_kea;
 pub mod serve_model;
 pub mod snmp;
 pub mod spool;

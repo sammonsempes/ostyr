@@ -16,12 +16,16 @@ mod frame;
 #[cfg(unix)]
 mod heartbeat;
 #[cfg(unix)]
+mod kea;
+#[cfg(unix)]
 mod kernel_drops;
 mod listen;
 #[path = "../support/logging.rs"]
 mod logging;
 mod parse;
 mod process;
+#[cfg(unix)]
+mod serve_kea;
 #[cfg(unix)]
 mod serve_tick;
 #[cfg(unix)]

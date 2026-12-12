@@ -111,3 +111,15 @@ pub type LossFn = fn(&ListenerStats) -> u64;
 
 
 pub type NonblockingFn = fn(&UdpSocket, bool) -> io::Result<()>;
+
+
+pub type AppendFn = fn(&[String], &Path) -> io::Result<bool>;
+
+
+pub type CursorWriteFn = fn(&DirHandle, &str, &str, &str) -> io::Result<()>;
+
+
+pub type ClockFn = fn() -> i64;
+
+
+pub type ResumeFn = fn(&Path, (u64, u64), u64) -> Result<Option<dhcp_kea::follow::FollowState>, dhcp_kea::error::KeaError>;

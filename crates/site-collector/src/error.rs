@@ -201,3 +201,35 @@ pub enum DropsUnavailable {
     #[error("the listener socket is not in the kernel UDP socket tables after {reads} reads")]
     NotListed { reads: usize },
 }
+
+
+#[derive(Debug, Error)]
+pub enum KeaLineError {
+    #[error("the event cannot be encoded")]
+    Encode(#[from] core_export::error::ExportError),
+    #[error("the event is refused by the collector line contract")]
+    Contract(#[from] core_export::collector_line::CollectorLineError),
+}
+
+
+#[derive(Debug, Error)]
+pub enum KeaServeError {
+    #[error("usage: ostyr-site-kea <settings-file>")]
+    Usage,
+    #[error("the settings file cannot be loaded")]
+    Settings(#[from] core_config::error::ConfigError),
+    #[error("the settings are refused: {0}")]
+    Invalid(&'static str),
+    #[error("the outbox directory is refused")]
+    AgentSpool(#[from] agent_channel::error::AppError),
+    #[error("the audit file cannot be opened")]
+    Audit(#[from] core_audit::error::AuditError),
+    #[error("the state directory is refused")]
+    State(#[from] SpoolError),
+    #[error("the state directory cannot be read")]
+    StateIo(#[source] io::Error),
+    #[error("the signals cannot be registered")]
+    Signals(#[from] io::Error),
+    #[error("the round cap was reached")]
+    RoundCap,
+}
