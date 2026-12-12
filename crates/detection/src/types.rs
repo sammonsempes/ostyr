@@ -158,3 +158,7 @@ pub type NowFn = dyn Fn() -> (u64, SystemTime);
 
 /// One touch of the heartbeat file; a failure is folded into the returned state.
 pub type TouchFn = fn(&Path, SystemTime, HeartbeatState) -> HeartbeatState;
+
+
+/// Builds the multi-thread runtime for a worker count.
+pub type RuntimeBuildFn = fn(usize) -> io::Result<tokio::runtime::Runtime>;
