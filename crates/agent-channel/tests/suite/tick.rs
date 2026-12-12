@@ -5,7 +5,7 @@ use crate::state::{discarding_audit, envelope_source, make_audited_state, new_st
 use crate::types::TestResult;
 use agent_channel::model::{RelayListener, ServerTick};
 use agent_channel::server::{run_tick, serve_with_relay, tick_parts, tick_stream};
-use agent_channel::server_app::{bind_server, file_events, run_server_ticking};
+use agent_channel::server_app::{bind_server, file_sources, run_server_ticking};
 use agent_channel::services::channel_router;
 use agent_channel::tls::server_config;
 use futures_util::{FutureExt, StreamExt};
@@ -168,7 +168,7 @@ async fn run_server_ticking_runs_the_callback_from_its_accept_loop() -> TestResu
                 tracing::warn!(%error, "shutdown sender dropped");
             }
         }),
-        file_events(&server)?,
+        file_sources(&server)?,
         (
             Some(ready),
             ServerTick {

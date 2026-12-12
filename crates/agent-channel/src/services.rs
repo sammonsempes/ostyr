@@ -1,18 +1,21 @@
+use crate::commands::MAX_ENVELOPE_FILE_BYTES;
 use crate::limits::{admit_request, bounded_text, bump, check_claim, count_oversized, digest_text, open_slot, open_stream};
-use crate::model::{Identity, PushSession, SlotKind, EVENTS_PATH, HEARTBEAT_PATH, REPORT_PATH, SUBSCRIBE_PATH};
+use crate::model::{
+    Identity, PushSession, SlotKind, EVENTS_PATH, HEARTBEAT_PATH, MAX_SUBSCRIBE_ENVELOPES, REPORT_PATH, SUBSCRIBE_PATH, SUBSCRIBE_STREAM_SECONDS,
+};
 use crate::presence::record_beat;
 use crate::proto::{BeatReply, BeatRequest, CommandEnvelope, CommandReport, EventAck, EventBatch, ReportReply, SubscribeRequest};
 use crate::settings::settings_of;
 use crate::types::{AckStream, BoxError, EnvelopeStream, GrpcResponse, SharedState};
 use axum::body::Body;
 use axum::Router;
-use futures_util::{Stream, StreamExt};
+use futures_util::{future, Stream, StreamExt};
 use http::Request;
 use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tonic::server::Grpc;
 use tonic::{Status, Streaming};
 use tonic_prost::ProstCodec;
@@ -203,16 +206,33 @@ pub fn sink_failure(error: BoxError) -> Status {
 }
 
 
-/// Streams the envelope bytes of the injected source; the server never reads them, the agent verifies each one.
+/// True when the envelope fits `MAX_ENVELOPE_FILE_BYTES`; a larger one is counted and logged by size only.
+pub fn within_size(state: &SharedState, envelope: &[u8]) -> bool {
+    let size = envelope.len();
+    let fits = u64::try_from(size).is_ok_and(|bytes| bytes <= MAX_ENVELOPE_FILE_BYTES);
+    if !fits {
+        bump(&state.counters.envelopes_oversized);
+        tracing::warn!(size, "command envelope too large, dropped");
+    }
+    fits
+}
+
+
+/// Streams the envelope bytes of the injected source, at most `MAX_SUBSCRIBE_ENVELOPES` of at most `MAX_ENVELOPE_FILE_BYTES` and for at most `SUBSCRIBE_STREAM_SECONDS`; the agent verifies each one.
 pub async fn subscribe(state: SharedState, request: tonic::Request<SubscribeRequest>) -> Result<tonic::Response<EnvelopeStream>, Status> {
     let identity = identity_of(&request)?;
     admit_request(&state, &identity)?;
     check_claim(&state, &identity, &request.get_ref().tenant, &request.get_ref().agent_id)?;
     let permit = open_stream(&state, &identity)?;
-    let envelopes = (state.commands)(identity).map(move |envelope| {
-        tracing::info!(agent = %permit.identity.agent_id, "command envelope delivered");
-        Ok(CommandEnvelope { envelope })
-    });
+    let counted = Arc::clone(&state);
+    let envelopes = (state.commands)(identity)
+        .take(MAX_SUBSCRIBE_ENVELOPES)
+        .filter(move |envelope| future::ready(within_size(&counted, envelope)))
+        .take_until(sleep(Duration::from_secs(SUBSCRIBE_STREAM_SECONDS)))
+        .map(move |envelope| {
+            tracing::info!(agent = %permit.identity.agent_id, "command envelope delivered");
+            Ok(CommandEnvelope { envelope })
+        });
     Ok(tonic::Response::new(Box::pin(envelopes)))
 }
 

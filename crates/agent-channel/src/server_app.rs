@@ -3,7 +3,7 @@ use crate::app::{alerting_audit, debounce, keep_signals, reload_context, shared_
 use crate::commands::command_source;
 use crate::error::AppError;
 use crate::limits::system_now;
-use crate::model::{Counters, RelayListener, ServerState, ServerTick, ServerTlsPaths, PROXY_HEADER_SECONDS};
+use crate::model::{Counters, RelayListener, ServerState, ServerTick, ServerTlsPaths, Sources, PROXY_HEADER_SECONDS};
 use crate::presence::watch_silence;
 use crate::revocation::open_revocation_engine;
 use crate::server::serve_with_relay;
@@ -96,10 +96,10 @@ pub async fn run_server(
     listener: TcpListener,
     relay: Option<TcpListener>,
     shutdown: ShutdownSignal,
-    events: EventSink,
+    sources: Sources,
     ready: Option<ReadySender>,
 ) -> Result<(), AppError> {
-    run_server_with_clock(file, (listener, relay), shutdown, events, Box::new(system_now), (ready, None)).await
+    run_server_with_clock(file, (listener, relay), shutdown, sources, Box::new(system_now), (ready, None)).await
 }
 
 
@@ -108,10 +108,10 @@ pub async fn run_server_ticking(
     file: ServerFile,
     listeners: (TcpListener, Option<TcpListener>),
     shutdown: ShutdownSignal,
-    events: EventSink,
+    sources: Sources,
     (ready, tick): (Option<ReadySender>, ServerTick),
 ) -> Result<(), AppError> {
-    run_server_with_clock(file, listeners, shutdown, events, Box::new(system_now), (ready, Some(tick))).await
+    run_server_with_clock(file, listeners, shutdown, sources, Box::new(system_now), (ready, Some(tick))).await
 }
 
 
@@ -135,6 +135,15 @@ pub fn file_events(file: &ServerFile) -> Result<EventSink, AppError> {
 }
 
 
+/// The example sources: the events file sink and the command directory of `file`.
+pub fn file_sources(file: &ServerFile) -> Result<Sources, AppError> {
+    Ok(Sources {
+        events: file_events(file)?,
+        commands: command_source(file.commands_dir.clone()),
+    })
+}
+
+
 /// Tells the waiting caller, if any, that the server is about to accept; it takes the two signal guards, so it cannot run before them.
 pub fn announce_ready<Settings, Revocations>(ready: Option<ReadySender>, _settings_signals: &Settings, _revocation_signals: &Revocations) {
     if ready.map(|sender| sender.send(())).is_some_and(|sent| sent.is_err()) {
@@ -148,7 +157,7 @@ pub async fn run_server_with_clock(
     file: ServerFile,
     listeners: (TcpListener, Option<TcpListener>),
     shutdown: ShutdownSignal,
-    events: EventSink,
+    sources: Sources,
     now: Box<NowFn>,
     (ready, tick): (Option<ReadySender>, Option<ServerTick>),
 ) -> Result<(), AppError> {
@@ -177,8 +186,8 @@ pub async fn run_server_with_clock(
         settings,
         counters: Counters::default(),
         load: Mutex::default(),
-        events,
-        commands: command_source(file.commands_dir.clone()),
+        events: sources.events,
+        commands: sources.commands,
         presence: Mutex::default(),
         audit: shared_log_audit(&log),
         now,

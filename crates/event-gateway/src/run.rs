@@ -5,6 +5,8 @@ use crate::publish::{gateway_sink, spawn_summary};
 use crate::session::new_gateway;
 use crate::settings::open_settings_guarding;
 use agent_channel::app::{alerting_audit, debounce, keep_signals, reload_context, shared_log_audit};
+use agent_channel::commands::command_source;
+use agent_channel::model::Sources;
 use agent_channel::server_app::{run_server, run_server_ticking, ServerFile};
 use agent_channel::types::{ReadySender, ShutdownSignal};
 use core_audit::log::open_file_log;
@@ -46,9 +48,12 @@ pub async fn run_gateway(
     let shared = Arc::new(new_gateway(engine));
     let _summary = spawn_summary(Arc::clone(&shared.refusals), millis(SUMMARY_INTERVAL_MS));
     let ticking = gateway.heartbeat_file.map(|path| gateway_tick(Arc::clone(&shared), path));
-    let sink = gateway_sink(shared);
+    let sources = Sources {
+        commands: command_source(server.commands_dir.clone()),
+        events: gateway_sink(shared),
+    };
     match ticking {
-        Some(tick) => Ok(run_server_ticking(server, (listener, relay), shutdown, sink, (ready, tick)).await?),
-        None => Ok(run_server(server, listener, relay, shutdown, sink, ready).await?),
+        Some(tick) => Ok(run_server_ticking(server, (listener, relay), shutdown, sources, (ready, tick)).await?),
+        None => Ok(run_server(server, listener, relay, shutdown, sources, ready).await?),
     }
 }

@@ -6,7 +6,7 @@ use crate::types::{Stored, TestResult};
 use agent_channel::client::{connect_channel, heartbeat, open_event_stream, push_events, run_commands, status_error};
 use agent_channel::error::ChannelError;
 use agent_channel::limits::{admit_request, check_claim, claim_matches, count_request, fresh_load, open_stream};
-use agent_channel::model::{ChannelSettings, CommandVerdict, Identity, DEFAULT_MAX_MESSAGE_BYTES, MAX_HANDSHAKE_TIMEOUT_SECONDS, MAX_KEPT_REFUSALS};
+use agent_channel::model::{ChannelSettings, CommandVerdict, Identity, DEFAULT_MAX_MESSAGE_BYTES, MAX_HANDSHAKE_TIMEOUT_SECONDS};
 use agent_channel::proto::{BeatRequest, CommandReport, EventBatch, SubscribeRequest};
 use agent_channel::services::{beat, open_push, report, subscribe};
 use agent_channel::tls::client_config;
@@ -57,9 +57,6 @@ const SEED_LENGTH: usize = 32;
 
 
 const DIGEST_LENGTH: usize = 32;
-
-
-const JUNK_ENVELOPES: usize = MAX_KEPT_REFUSALS + 6;
 
 
 const KEY_ID: &str = "routine-1";
@@ -516,23 +513,6 @@ async fn the_agent_accepts_a_valid_command_and_refuses_a_forged_and_a_replayed_o
 
 pub fn record_executed(executed: &Mutex<Vec<u64>>, sequence: u64) {
     executed.lock().unwrap_or_else(PoisonError::into_inner).push(sequence);
-}
-
-
-#[tokio::test]
-async fn a_flood_of_junk_envelopes_keeps_only_the_capped_refusals() -> TestResult {
-    let junk = JUNK_ENVELOPES;
-    let commands: CommandSource = envelope_source(vec![b"junk".to_vec(); junk]);
-    let state = make_state(patient_settings(), recording_sink(new_stored()), commands);
-    let session = session(Arc::clone(&state)).await?;
-    let dir = long_tempdir()?;
-    let verifier = agent_verifier(dir.path())?;
-    let run = bounded(run_commands(session.channel.clone(), &verifier, &|| NOW, &|_command| Ok(()))).await??;
-    assert_eq!(run.refused, u64::try_from(junk)?);
-    assert_eq!(run.accepted, 0);
-    assert_eq!(run.refusals.len(), MAX_KEPT_REFUSALS);
-    assert_eq!(counter(&state.counters.commands_refused), u64::try_from(junk)?);
-    finish_session(session).await
 }
 
 

@@ -562,6 +562,7 @@ impl Default for ChannelSettings {
 #[derive(Debug, Default)]
 pub struct Counters {
     pub oversized: AtomicU64,
+    pub envelopes_oversized: AtomicU64,
     pub rate_limited: AtomicU64,
     pub stream_limited: AtomicU64,
     pub connection_limited: AtomicU64,
@@ -625,6 +626,21 @@ pub struct Presence {
     pub last_beat: Instant,
     pub silent: bool,
 }
+
+
+/// The two injected ends of the server: where batches go and where each agent's orders come from.
+pub struct Sources {
+    pub events: EventSink,
+    pub commands: CommandSource,
+}
+
+
+/// At most this many envelopes of one source are read per subscription.
+pub const MAX_SUBSCRIBE_ENVELOPES: usize = 64;
+
+
+/// A subscription stream ends cleanly after this long, whatever its source does.
+pub const SUBSCRIBE_STREAM_SECONDS: u64 = 60;
 
 
 /// Shared by every connection: bounds, counters, per-agent load, heartbeats and the injected ends (event sink, command source, audit).
