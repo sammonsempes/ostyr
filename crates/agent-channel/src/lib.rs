@@ -18,6 +18,7 @@ pub mod proto;
 pub mod proxy;
 pub mod relay;
 pub mod revocation;
+pub mod seal;
 pub mod server;
 pub mod server_app;
 pub mod services;

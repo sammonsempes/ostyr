@@ -19,6 +19,9 @@ mod relay;
 mod resilience;
 mod revocation;
 mod revocation_support;
+mod seal;
+#[cfg(unix)]
+mod seal_key;
 mod server;
 mod services;
 mod settings;

@@ -211,3 +211,15 @@ pub type ShellWriter = Box<dyn tokio::io::AsyncWrite + Send + Unpin>;
 
 /// Starts a named thread running the job; production is `blocking::spawn_named`, tests inject a refusal or a thread that drops the job.
 pub type SpawnFn = fn(&'static str, Box<dyn FnOnce() + Send + 'static>) -> io::Result<()>;
+
+
+/// Fills the buffer with random bytes; production passes `seal::system_random`, a test a fixed or a failing one.
+pub type RandomFn = fn(&mut [u8]) -> Result<(), crate::seal::SealError>;
+
+
+/// Decodes the base64 text of a sealed line; production passes `seal::decode_body`.
+pub type BodyDecoder = fn(&str) -> Result<Vec<u8>, data_encoding::DecodeError>;
+
+
+/// Removes a file; injected so a failing removal can be tested.
+pub type RemoveFn = fn(&std::path::Path) -> io::Result<()>;
