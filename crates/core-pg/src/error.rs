@@ -40,6 +40,8 @@ pub enum PgError {
     Tls(#[from] rustls::Error),
     #[error("connect deadline of {seconds} s exceeded")]
     ConnectTimeout { seconds: u64 },
+    #[error("the connect task panicked or was cancelled")]
+    ConnectTask,
     #[error("statement deadline of {seconds} s exceeded")]
     StatementTimeout { seconds: u64 },
     #[error(

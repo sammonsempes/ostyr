@@ -11,3 +11,19 @@ pub type TlsConnection = Connection<Socket, TlsStream>;
 
 
 pub type SqlParameter<'a> = &'a (dyn ToSql + Sync);
+
+
+pub type Connected = (tokio_postgres::Client, TlsConnection);
+
+
+pub type ConnectAttempt = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Connected, tokio_postgres::Error>> + Send>>;
+
+
+pub type AttemptMaker = fn(tokio_postgres::Config, MakeRustlsConnect) -> ConnectAttempt;
+
+
+pub type ConnectOutcome = Result<Result<Connected, tokio_postgres::Error>, tokio::time::error::Elapsed>;
+
+
+/// Owns the spawned connect task and aborts it when dropped.
+pub struct AbortOnDrop(pub tokio::task::JoinHandle<ConnectOutcome>);
