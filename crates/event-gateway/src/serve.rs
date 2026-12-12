@@ -1,10 +1,13 @@
 //! The `ostyr-event-gateway` service: the agent channel with the JetStream sink until SIGINT or SIGTERM; logs on stderr.
 
 
+use crate::error::GatewayError;
 use crate::heartbeat::prepare_heartbeat;
 use crate::run::{load_gateway_file, run_gateway};
+use crate::types::RuntimeFn;
 use agent_channel::server_app::{bind_relay, bind_server, load_server_file};
 use agent_channel::types::ShutdownSignal;
+use core_config::main_helpers::runtime_workers;
 use siem_ingest::logging::build_subscriber;
 use std::error::Error;
 use std::io::stderr;
@@ -72,4 +75,11 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error + Send + Sync
     let outcome = run_gateway(server, gateway, listener, relay, stop, Some(ready)).await;
     announce.await?;
     Ok(outcome?)
+}
+
+
+/// The whole service on a runtime built by `build` with the available parallelism; a refused worker is `GatewayError::Runtime`, never a hang.
+pub fn run_service(arguments: &[String], build: RuntimeFn) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let runtime = build(runtime_workers()).map_err(GatewayError::Runtime)?;
+    runtime.block_on(run(arguments))
 }

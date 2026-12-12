@@ -52,6 +52,8 @@ pub enum GatewayError {
     HeartbeatSetting(&'static str),
     #[error(transparent)]
     Heartbeat(#[from] HeartbeatError),
+    #[error("the runtime could not start its workers: {0}")]
+    Runtime(#[source] std::io::Error),
     #[error("input or output failed: {0}")]
     Io(#[from] std::io::Error),
 }
