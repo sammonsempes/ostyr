@@ -11,3 +11,9 @@ pub type TlsConnection = Connection<Socket, TlsStream>;
 
 
 pub type SqlParameter<'a> = &'a (dyn ToSql + Sync);
+
+
+pub type Connected = (tokio_postgres::Client, TlsConnection);
+
+
+pub type ConnectAttempt = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Connected, tokio_postgres::Error>> + Send>>;

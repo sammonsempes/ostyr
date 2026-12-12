@@ -4,12 +4,13 @@ use crate::settings_for;
 use core_audit::log::{append, genesis_log};
 use core_audit::model::NewEntry;
 use core_config::reload::{reload, ReloadContext, ReloadOutcome};
-use core_pg::connect::{connect, connect_current, connect_with_driver, pg_config};
+use core_pg::connect::{connect, connect_current, connect_with_driver, name_join_error, pg_config, run_attempt};
 use core_pg::error::PgError;
 use core_pg::error::{class_of, handshake_class, rustls_in, TlsClass};
 use core_pg::query::execute_script;
 use core_pg::settings::open_settings;
 use core_pg::tls::client_config;
+use core_pg::types::{ConnectAttempt, Connected};
 use rcgen::SanType;
 use std::error::Error;
 use std::fs;
@@ -256,5 +257,37 @@ fn rustls_errors_are_classed_without_their_text() -> Result<(), Box<dyn Error>> 
     assert_eq!(handshake_class(&plain), None);
     assert_eq!(handshake_class(&io::Error::from(io::ErrorKind::BrokenPipe)), None);
     assert!(!TlsClass::Alert.to_string().is_empty() && !TlsClass::Protocol.to_string().is_empty());
+    Ok(())
+}
+
+
+const PANIC_MARKER: &str = "worker-panic-marker";
+
+
+fn diverge() -> Result<Connected, tokio_postgres::Error> {
+    std::panic::resume_unwind(Box::new(PANIC_MARKER))
+}
+
+
+fn panicking_attempt() -> ConnectAttempt {
+    Box::pin(async { diverge() })
+}
+
+
+#[tokio::test]
+async fn a_panicking_connect_is_a_named_error_not_a_panic_of_the_caller() -> Result<(), Box<dyn Error>> {
+    let error = run_attempt(panicking_attempt(), SHORT_CONNECT_SECS).await.err().ok_or("connected")?;
+    assert!(matches!(error, PgError::ConnectTask), "{error}");
+    assert!(!format!("{error} {error:?}").contains(PANIC_MARKER));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_cancelled_connect_task_is_the_same_named_error() -> Result<(), Box<dyn Error>> {
+    let task = tokio::spawn(std::future::pending::<()>());
+    task.abort();
+    let joined = task.await.err().ok_or("finished")?;
+    assert!(matches!(name_join_error(joined), PgError::ConnectTask));
     Ok(())
 }
