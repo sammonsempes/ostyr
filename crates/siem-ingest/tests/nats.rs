@@ -19,12 +19,12 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::json;
 use siem_ingest::error::{class_of, handshake_class, rustls_in, without_peer_text, NatsError, PeerFailure, TlsClass};
-use siem_ingest::model::{AckAction, Link, Wiring};
+use siem_ingest::model::{AckAction, Link, SessionTarget, Wiring};
 use siem_ingest::nats::{
     acknowledge, check_payload_limit, connect_options, fetch_batch, is_byte_cap_end, nats_wiring, progress_in, publish_dead_letter, read_bounded,
     report_progress, settle_token, terminate, tls_config, MAX_DEAD_LETTER_BODY_BYTES, MAX_NATS_FILE_BYTES, PULL_OVERHEAD_BYTES,
 };
-use siem_ingest::nats::{nats_wiring_with, release_held};
+use siem_ingest::nats::{check_consumer_config, nats_wiring_with, release_held, siem_target};
 use siem_ingest::settings::{open_settings, IngestSettings};
 use socket2::{Domain, Socket, Type};
 use std::error::Error;
@@ -66,6 +66,12 @@ const PING_MS: u64 = 1000;
 
 
 const FETCH_MAX: usize = 10;
+
+
+const CAPPED_DELIVERIES: u32 = 5;
+
+
+const SMALL_ACK_PENDING: u32 = 10;
 
 
 const TOKEN_ONE: u64 = 1;
@@ -128,7 +134,13 @@ fn engine_for(dir: &TempDir, text: &str) -> Result<Arc<ReloadEngine<IngestSettin
 
 
 fn link_for(engine: &Arc<ReloadEngine<IngestSettings>>) -> Result<Arc<Link>, Box<dyn Error + Send + Sync>> {
+    link_with_target(engine, siem_target())
+}
+
+
+fn link_with_target(engine: &Arc<ReloadEngine<IngestSettings>>, target: SessionTarget) -> Result<Arc<Link>, Box<dyn Error + Send + Sync>> {
     Ok(Arc::new(Link {
+        target,
         runtime: Builder::new_multi_thread().worker_threads(1).enable_all().build()?,
         settings: Arc::clone(engine),
         session: Mutex::new(None),
@@ -339,6 +351,8 @@ fn a_durable_that_is_not_the_pre_created_one_is_refused_by_field() -> Result<(),
         ("filter_subject", json!({"filter_subject": "events.a"})),
         ("filter_subject", json!({"filter_subject": "events.>", "filter_subjects": ["events.b"]})),
         ("ack_wait", json!({"ack_wait": WRONG_ACK_WAIT_NANOS})),
+        ("max_deliver", json!({"max_deliver": CAPPED_DELIVERIES})),
+        ("max_ack_pending", json!({"max_ack_pending": SMALL_ACK_PENDING})),
     ];
     wrong
         .into_iter()
@@ -538,12 +552,15 @@ fn connect_options_refuse_bad_ca_and_credentials_files() -> Result<(), Box<dyn E
         nats_ca_file: Some(junk.clone()),
         ..IngestSettings::default()
     };
-    assert!(matches!(connect_options(&with_ca, Arc::clone(&dropped_flag)), Err(NatsError::CaEmpty)));
+    assert!(matches!(
+        connect_options(&with_ca, "t", Arc::clone(&dropped_flag)),
+        Err(NatsError::CaEmpty)
+    ));
     let with_credentials = IngestSettings {
         nats_credentials_file: Some(junk),
         ..IngestSettings::default()
     };
-    let failure = connect_options(&with_credentials, Arc::clone(&dropped_flag))
+    let failure = connect_options(&with_credentials, "t", Arc::clone(&dropped_flag))
         .err()
         .ok_or("junk credentials were accepted")?;
     assert!(matches!(failure, NatsError::Credentials(_)));
@@ -554,7 +571,7 @@ fn connect_options_refuse_bad_ca_and_credentials_files() -> Result<(), Box<dyn E
         ..IngestSettings::default()
     };
     assert!(matches!(
-        connect_options(&no_password, Arc::clone(&dropped_flag)),
+        connect_options(&no_password, "t", Arc::clone(&dropped_flag)),
         Err(NatsError::File { what: "password", .. })
     ));
     let missing = IngestSettings {
@@ -562,7 +579,7 @@ fn connect_options_refuse_bad_ca_and_credentials_files() -> Result<(), Box<dyn E
         ..IngestSettings::default()
     };
     assert!(matches!(
-        connect_options(&missing, dropped_flag),
+        connect_options(&missing, "t", dropped_flag),
         Err(NatsError::File { what: "credentials", .. })
     ));
     Ok(())
@@ -842,7 +859,9 @@ fn lax_symlinked_or_fifo_nats_secret_files_are_refused_before_any_connect() -> R
             nats_password_file: Some(path.clone()),
             ..IngestSettings::default()
         };
-        let refused = connect_options(&password, Arc::clone(&dropped_flag)).err().ok_or("password accepted")?;
+        let refused = connect_options(&password, "t", Arc::clone(&dropped_flag))
+            .err()
+            .ok_or("password accepted")?;
         assert!(matches!(refused, NatsError::SecretFile { what: "password", .. }));
         let shown = format!("{refused} {:?}", Error::source(&refused));
         assert!(shown.contains(&path.display().to_string()));
@@ -851,7 +870,7 @@ fn lax_symlinked_or_fifo_nats_secret_files_are_refused_before_any_connect() -> R
             nats_credentials_file: Some(path.clone()),
             ..IngestSettings::default()
         };
-        let refused_credentials = connect_options(&credentials, Arc::clone(&dropped_flag))
+        let refused_credentials = connect_options(&credentials, "t", Arc::clone(&dropped_flag))
             .err()
             .ok_or("credentials accepted")?;
         assert!(matches!(refused_credentials, NatsError::SecretFile { what: "credentials", .. }));
@@ -1410,10 +1429,63 @@ fn refusing_runtime(workers: usize) -> io::Result<tokio::runtime::Runtime> {
 #[test]
 fn a_refused_runtime_worker_is_a_named_error() -> Result<(), Box<dyn Error + Send + Sync>> {
     let rig = rig(NORMAL_MS, "", |_| {})?;
-    let refusal = nats_wiring_with(Arc::clone(&rig.engine), refusing_runtime)
+    let refusal = nats_wiring_with(Arc::clone(&rig.engine), refusing_runtime, siem_target())
         .err()
         .ok_or("a refused runtime was accepted")?;
     assert!(matches!(&refusal, NatsError::Runtime(cause) if cause.kind() == io::ErrorKind::WouldBlock));
     assert_eq!(refusal.to_string(), "the NATS runtime could not start");
+    Ok(())
+}
+
+
+#[test]
+fn the_connection_name_and_the_filter_come_from_the_caller() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let first = rig(NORMAL_MS, "", |_| {})?;
+    assert_eq!(fetch_batch(&first.link, FETCH_MAX)?.len(), 0);
+    {
+        let state = lock(&first.stub.hub);
+        let connect = state.connects.first().ok_or("no CONNECT")?;
+        assert_eq!(connect.get("name").and_then(|value| value.as_str()), Some("siem-ingest"));
+    }
+    let second = rig(NORMAL_MS, "", |_| {})?;
+    let target = SessionTarget {
+        filter_subject: "events.acme".to_owned(),
+        connection_name: "dhcp-kea".to_owned(),
+    };
+    let link = link_with_target(&second.engine, target)?;
+    let refused = fetch_batch(&link, FETCH_MAX)
+        .err()
+        .ok_or("a filter other than the expected one was accepted")?;
+    assert!(refused.to_string().contains("`filter_subject` differs"), "{refused}");
+    let state = lock(&second.stub.hub);
+    let connect = state.connects.first().ok_or("no CONNECT")?;
+    assert_eq!(connect.get("name").and_then(|value| value.as_str()), Some("dhcp-kea"));
+    Ok(())
+}
+
+
+#[test]
+fn the_consumer_check_compares_the_filter_and_the_redelivery_limits() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let settings = IngestSettings::default();
+    let good = async_nats::jetstream::consumer::Config {
+        ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
+        filter_subject: "events.acme".to_owned(),
+        ack_wait: std::time::Duration::from_millis(settings.nats_ack_wait_ms),
+        max_deliver: -1,
+        max_ack_pending: -1,
+        ..Default::default()
+    };
+    assert!(check_consumer_config(&good, &settings, "events.acme").is_ok());
+    assert!(check_consumer_config(&good, &settings, "events.>").is_err());
+    let capped = async_nats::jetstream::consumer::Config {
+        max_ack_pending: settings.max_batch_messages as i64,
+        ..good.clone()
+    };
+    assert!(check_consumer_config(&capped, &settings, "events.acme").is_ok());
+    let too_small = async_nats::jetstream::consumer::Config {
+        max_ack_pending: settings.max_batch_messages as i64 - 1,
+        ..good
+    };
+    assert!(check_consumer_config(&too_small, &settings, "events.acme").is_err());
     Ok(())
 }
