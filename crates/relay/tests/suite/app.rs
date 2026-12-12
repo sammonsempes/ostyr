@@ -1,7 +1,9 @@
 use crate::support::{rig, TestResult, BASE_YAML, HUGE_SOFT};
 use core_audit::log::open_file_log;
 use core_config::reload::current_config;
-use relay::app::{exit_code, main_exit, open_runtime, parse_args, refuse_root, run_from_args, run_main, run_runtime, stop_signals};
+use relay::app::{
+    exit_code, main_exit, open_runtime, parse_args, refuse_root, report_refusal, run_from_args, run_main, run_process_to, run_runtime, stop_signals,
+};
 use relay::audit::{append_entry, lifecycle_entry, START_ACTION};
 use relay::error::RelayError;
 use relay::header::proxy_header;
@@ -27,6 +29,18 @@ const NON_ROOT: u32 = 1000;
 
 
 const LOWERED: usize = 7;
+
+
+const UNUSED_UID_BASE: u32 = 4_000_000;
+
+
+const NPROC_BUILD_THREAD_ONLY: &str = "--nproc=2";
+
+
+const CHILD_HANG_GUARD_SECONDS: &str = "60";
+
+
+const REFUSAL_LINE: &str = "the runtime could not start its workers: runtime build failed";
 
 
 const POLL_ATTEMPTS: usize = 400;
@@ -299,7 +313,45 @@ async fn main_exit_fails_without_valid_arguments() -> TestResult {
 fn the_binary_exits_with_failure_and_no_arguments() -> TestResult {
     let output = Command::new(env!("CARGO_BIN_EXE_ostyr-relay")).output()?;
     assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("relay stopped"), "main_exit did not run: {stderr}");
+    assert!(!stderr.contains("could not start its workers"));
     Ok(())
+}
+
+
+fn assert_refusal_on_real_stderr() -> TestResult {
+    let uid = (UNUSED_UID_BASE + std::process::id()).to_string();
+    let output = Command::new("timeout")
+        .args([
+            CHILD_HANG_GUARD_SECONDS,
+            "setpriv",
+            "--reuid",
+            &uid,
+            "--regid",
+            &uid,
+            "--clear-groups",
+            "prlimit",
+            NPROC_BUILD_THREAD_ONLY,
+        ])
+        .arg(env!("CARGO_BIN_EXE_ostyr-relay"))
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.lines().any(|line| line == REFUSAL_LINE), "refusal not on stderr: {stderr}");
+    assert!(!stderr.contains("relay stopped"), "main_exit ran: {stderr}");
+    Ok(())
+}
+
+
+#[test]
+fn the_binary_prints_the_refusal_on_its_real_stderr_when_the_os_refuses_a_worker() -> TestResult {
+    if rustix::process::geteuid().is_root() {
+        assert_refusal_on_real_stderr()
+    } else {
+        tracing::warn!("skipped: dropping to an unused uid needs root");
+        Ok(())
+    }
 }
 
 
@@ -412,5 +464,73 @@ async fn a_client_sent_proxy_header_lands_after_the_relay_header_and_never_names
     assert_eq!(next, agent_channel::model::PROXY_SIGNATURE);
     stop.send(()).map_err(|()| "stop dropped")?;
     timeout(SIGNAL_WAIT, running).await???;
+    Ok(())
+}
+
+
+const REFUSAL_TEXT: &str = "worker thread refused";
+
+
+const WORKERS_ASKED: usize = 2;
+
+
+fn refusing(_workers: usize) -> io::Result<tokio::runtime::Runtime> {
+    Err(io::Error::new(io::ErrorKind::WouldBlock, REFUSAL_TEXT))
+}
+
+
+#[test]
+fn a_refused_worker_writes_the_named_error_with_its_cause_and_never_runs_main_exit() -> TestResult {
+    let mut written = Vec::new();
+    let code = run_process_to(Vec::new(), WORKERS_ASKED, refusing, &mut written);
+    assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
+    assert_eq!(
+        String::from_utf8(written)?,
+        format!("the runtime could not start its workers: {REFUSAL_TEXT}\n")
+    );
+    let error = RelayError::Runtime(io::Error::new(io::ErrorKind::WouldBlock, REFUSAL_TEXT));
+    assert!(std::error::Error::source(&error).ok_or("no source")?.to_string().contains(REFUSAL_TEXT));
+    Ok(())
+}
+
+
+#[test]
+fn a_built_runtime_runs_and_writes_no_refusal() -> TestResult {
+    let mut written = Vec::new();
+    let code = run_process_to(
+        Vec::new(),
+        WORKERS_ASKED,
+        core_config::main_helpers::checked_multi_thread_runtime,
+        &mut written,
+    );
+    assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
+    assert!(written.is_empty());
+    Ok(())
+}
+
+
+struct FailingWriter;
+
+
+impl io::Write for FailingWriter {
+    fn write(&mut self, _bytes: &[u8]) -> io::Result<usize> {
+        Err(io::Error::new(io::ErrorKind::BrokenPipe, "closed"))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+
+#[test]
+fn the_refusal_text_is_written_and_a_closed_stderr_still_fails() -> TestResult {
+    let error = RelayError::Runtime(io::Error::new(io::ErrorKind::WouldBlock, REFUSAL_TEXT));
+    let mut written = Vec::new();
+    let code = report_refusal(&mut written, &error);
+    assert_eq!(format!("{code:?}"), format!("{:?}", ExitCode::FAILURE));
+    assert!(String::from_utf8(written)?.contains(REFUSAL_TEXT));
+    let closed = report_refusal(&mut FailingWriter, &error);
+    assert_eq!(format!("{closed:?}"), format!("{:?}", ExitCode::FAILURE));
     Ok(())
 }
