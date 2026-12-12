@@ -77,3 +77,8 @@ pub type WatchHolder = Mutex<Option<Box<dyn Send>>>;
 
 
 pub type ListenerFn = fn(std::net::TcpListener) -> io::Result<TcpListener>;
+
+
+/// Builds the gate runtime with the given number of workers.
+#[cfg(unix)]
+pub type RuntimeFn = fn(usize) -> io::Result<tokio::runtime::Runtime>;

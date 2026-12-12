@@ -1,7 +1,10 @@
 #[cfg(unix)]
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
-    remote_desktop::app::main_exit(std::env::args().skip(1).collect()).await
+fn main() -> std::process::ExitCode {
+    remote_desktop::app::serve_with(
+        std::env::args().skip(1).collect(),
+        core_config::main_helpers::checked_multi_thread_runtime,
+        &mut std::io::stderr(),
+    )
 }
 
 

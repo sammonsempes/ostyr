@@ -14,11 +14,12 @@ use crate::keys::{load_keys, open_shared_keys_engine};
 use crate::model::{KeyPaths, RelayKeys, Verifier, DEFAULT_LIVE_TOKENS};
 use crate::sign::os_random;
 use crate::token::open_verifier;
-use crate::types::{BindFn, BoxError, GateCell, ShutdownSignal, WatchHolder};
+use crate::types::{BindFn, BoxError, GateCell, RuntimeFn, ShutdownSignal, WatchHolder};
 use core_audit::log::{append_declared, continue_log, open_checked, AuditLog, SYSTEM_OPENER};
 use core_audit::tenant::PLATFORM_TENANT;
 use core_config::error::{ConfigError, WatchError};
 use core_config::heartbeat::{check_heartbeat_path, remove_stale};
+use core_config::main_helpers::runtime_workers;
 use core_config::parse::{parse_document, read_bytes_capped};
 use core_config::reload::{current_config, open_engine, reload, ReloadContext, ReloadEngine, Subscriber};
 use core_config::signal::reload_on_signals;
@@ -28,7 +29,7 @@ use core_pg::scope::tenant_scope;
 use futures_util::FutureExt;
 use rustix::fs::{flock, FlockOperation};
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -546,4 +547,19 @@ pub async fn main_exit(args: Vec<String>) -> ExitCode {
     tracing::debug!(installed, "log subscriber");
     let euid = rustix::process::geteuid().as_raw();
     exit_code(run_main(&args, euid).await)
+}
+
+
+/// Builds the runtime with `build`; a refused worker is one line on `out` and a failure exit, never a hang.
+pub fn serve_with(args: Vec<String>, build: RuntimeFn, out: &mut dyn Write) -> ExitCode {
+    match build(runtime_workers()).map_err(AppError::Runtime) {
+        Ok(runtime) => runtime.block_on(main_exit(args)),
+        Err(error) => {
+            if let Err(failure) = writeln!(out, "{error}") {
+                let reason = failure.to_string();
+                warn!(reason, "cannot report the refused runtime");
+            }
+            ExitCode::FAILURE
+        }
+    }
 }
