@@ -29,7 +29,8 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{mpsc, Arc, LazyLock, Mutex};
+use std::thread;
 use std::time::Duration;
 use sys_windows::isolation_types::{IsolationError, IsolationPlan, IsolationStatus, ListedStatus, PortRange, PortRanges, RangeCheck, Verdict};
 use sys_windows::types::RangeWorkers;
@@ -190,16 +191,36 @@ fn config_with(cycles: agent_windows::types::CyclesFn) -> SessionConfig {
 const MAX_AUDIT_POLLS: u32 = 100_000;
 
 
-/// Resolves once the second order is audited (before its outcome line is awaited), so the third is queued and not started.
-fn after_second_audit(audit: PathBuf) -> InterruptWait {
+/// Resolves once the first order is audited (its outcome line is blocked by the held spool lock), so the others are queued and not started.
+fn after_first_audit(audit: PathBuf, release: mpsc::Sender<()>) -> InterruptWait {
     Box::pin(async move {
         let mut polls = 0;
-        while polls < MAX_AUDIT_POLLS && !fs::read_to_string(&audit).is_ok_and(|text| text.contains("sequence 2")) {
+        while polls < MAX_AUDIT_POLLS && !fs::read_to_string(&audit).is_ok_and(|text| text.contains("sequence 1")) {
             polls += 1;
             tokio::task::yield_now().await;
         }
-        Ok(())
+        release.send(()).map_err(std::io::Error::other)
     })
+}
+
+
+struct SpoolHold {
+    release: mpsc::Sender<()>,
+    holder: thread::JoinHandle<Result<(), mpsc::RecvTimeoutError>>,
+}
+
+
+/// Holds the spool lock until told to release it (or the hang guard ends the wait), so no outcome line completes before the stop is raised.
+fn hold_spool(spool: &Path) -> Result<SpoolHold, Box<dyn std::error::Error>> {
+    let held = fs::OpenOptions::new().create(true).append(true).open(spool)?;
+    held.lock()?;
+    let (release, released) = mpsc::channel();
+    let holder = thread::spawn(move || {
+        let waited = released.recv_timeout(Duration::from_secs(HANG_GUARD_SECONDS));
+        drop(held);
+        waited
+    });
+    Ok(SpoolHold { release, holder })
 }
 
 
@@ -300,17 +321,19 @@ async fn the_race_names_the_first_that_resolves_in_a_fixed_order() -> TestResult
 fn a_stop_with_orders_in_flight_settles_them_audits_them_and_logs_the_rest_lost() -> TestResult {
     let root = tempdir()?;
     let made = site(root.path())?;
+    let SpoolHold { release, holder } = hold_spool(&made.spool)?;
     let result = run_body(
         &made,
         MANY_ROUNDS,
         config_with(queueing_session),
         parked,
-        after_second_audit(made.state.join("audit-log")),
+        after_first_audit(made.state.join("audit-log"), release),
     )?;
+    holder.join().map_err(|_| "the spool holder thread panicked")??;
     assert!(result.is_ok(), "{result:?}");
     let audit = fs::read_to_string(made.state.join("audit-log"))?;
     assert!(audit.contains("command.ping") && audit.contains("sequence 1"), "{audit}");
-    assert!(audit.contains("command.collect_status") && audit.contains("sequence 2"), "{audit}");
+    assert!(!audit.contains("command.collect_status") && !audit.contains("sequence 2"), "{audit}");
     assert!(!audit.contains("sequence 3"), "{audit}");
     assert!(audit.contains("\"tenant\":\"lab\""), "{audit}");
     assert!(audit.contains("agent_windows_command"), "{audit}");
