@@ -48,6 +48,7 @@ pub fn row(address: &str, mac: &str, hostname: &str, starts: i64, ends: i64) -> 
         &ends.to_string(),
         "lease-assigned",
         "7",
+        ".local",
     ]
     .iter()
     .map(ToString::to_string)

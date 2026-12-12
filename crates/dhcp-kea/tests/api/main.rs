@@ -464,6 +464,7 @@ fn failures_map_to_stable_errors_and_an_unwritable_time_is_skipped() -> TestResu
         ends: NOW,
         action: "lease-assigned".to_owned(),
         subnet_id: 1,
+        source: ".local".to_owned(),
     };
     let view = lookup_view(&LookupResult {
         intervals: vec![interval(NOW - 1), interval(i64::MAX), interval(i64::MIN)],

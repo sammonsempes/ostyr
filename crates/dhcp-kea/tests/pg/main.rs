@@ -79,6 +79,7 @@ pub fn lease_row(mac: &str, hostname: &str) -> Vec<String> {
         &(NOW + DAY).to_string(),
         "lease-assigned",
         SUBNET_TEXT,
+        ".local",
     ]
     .map(str::to_owned)
     .to_vec()

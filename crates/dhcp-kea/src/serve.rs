@@ -8,7 +8,7 @@ use crate::heartbeat::{
     conclude_round, initial_beat, next_pause, next_source, note_connect, pause_beating, prepare_heartbeat, recording, reset_round, source_class,
     SourceHealth,
 };
-use crate::history::{store_history, HistoryCounts, HistorySettings};
+use crate::history::{store_history, HistoryCounts, HistorySettings, LOCAL_SOURCE};
 use crate::row::{normalise_mac, Converted};
 use crate::signals::{production_spawn, signal_stoppers, stop_sources, watch_stopper, EarlyReloads, Reloaders};
 use crate::types::{InterruptWait, ReloadSpawn, WaitFn};
@@ -352,7 +352,7 @@ pub async fn run_round(
     if follower.pending.is_empty() && follower.waiting.is_empty() {
         Ok(RoundReport::default())
     } else {
-        let history = store_history(exec, scope, &HistorySettings::default(), now, &follower.pending).await?;
+        let history = store_history(exec, scope, LOCAL_SOURCE, &HistorySettings::default(), now, &follower.pending).await?;
         let batch: Vec<Converted> = follower.waiting.iter().chain(follower.pending.iter()).cloned().collect();
         let lookup = lookup_batch(exec, scope, &batch, &known.macs, !follower.waiting.is_empty()).await;
         if lookup.failed {

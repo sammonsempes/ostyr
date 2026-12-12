@@ -48,6 +48,8 @@ pub struct LeaseView {
     pub ends: String,
     pub action: String,
     pub subnet_id: i64,
+    /// `.local` for the lease file of the host, else the agent id of the site that sent the lease.
+    pub source: String,
 }
 
 

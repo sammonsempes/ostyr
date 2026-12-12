@@ -214,7 +214,10 @@ async fn fake_with(handler: Handler) -> Result<(Fake, String), Box<dyn std::erro
 fn answering() -> Handler {
     Arc::new(|sql| {
         if sql.contains("dhcp_history_store") {
-            Reply::Rows(vec![["0", "2", "0", "0", "0", "0", "0"].iter().map(|cell| (*cell).to_owned()).collect()])
+            Reply::Rows(vec![["0", "2", "0", "0", "0", "0", "0", "0", "0", "0"]
+                .iter()
+                .map(|cell| (*cell).to_owned())
+                .collect()])
         } else if sql.contains("dhcp_lookup_cursor") {
             Reply::Rows(vec![vec!["0".to_owned()]])
         } else if sql.contains("rule_id = 'dhcp.unknown_device'") {
@@ -690,7 +693,10 @@ fn recorder(failing: bool) -> Recorder {
 
 fn rows_for(sql: &str) -> Vec<Vec<String>> {
     if sql == STORE_SQL {
-        vec![["0", "2", "0", "0", "0", "0", "0"].iter().map(|cell| (*cell).to_owned()).collect()]
+        vec![["0", "2", "0", "0", "0", "0", "0", "0", "0", "0"]
+            .iter()
+            .map(|cell| (*cell).to_owned())
+            .collect()]
     } else if sql == CURSOR_READ_SQL || sql == CURSOR_WRITE_SQL || sql == INSERT_SQL {
         vec![vec!["1".to_owned()]]
     } else {
