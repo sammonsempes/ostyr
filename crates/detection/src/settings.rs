@@ -7,7 +7,7 @@ use crate::types::PackLoaderFn;
 use core_config::error::ConfigError;
 use core_config::heartbeat::check_heartbeat_path;
 use core_config::load::load_file;
-use core_config::parse::read_file;
+use core_config::parse::{position_of, read_file};
 use core_config::reload::Subscriber;
 use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine};
 use core_config::types::{BoxError, ConfigState, LoaderFn, SharedAuditFn};
@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use siem_ingest::error::{IngestError, SettingsError};
 use siem_ingest::nats_settings::DEFAULT_NATS_CONSUMER;
 use siem_ingest::settings::{settings_state, validate_settings, IngestSettings, SECTION};
+use sigma_sql::error::SigmaError;
 use sigma_sql::mapping::parse_mapping;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -164,10 +165,22 @@ pub fn check_retro(file: &DetectionFile) -> Result<(), ConfigError> {
 }
 
 
+/// Fixed text for a mapping that does not parse: the kind, the line and the column, never a key, a value or the parser's own message.
+pub fn mapping_refusal(error: &SigmaError) -> String {
+    match error {
+        SigmaError::Yaml(yaml) => {
+            let (line, column) = position_of(yaml.location());
+            format!("the mapping file is not usable: invalid YAML or schema at line {line}, column {column}")
+        }
+        _ => "the mapping file is not usable: a column name is not a plain identifier".to_string(),
+    }
+}
+
+
 /// The reader of the retro section and the mapping text read from its file, parsed here: a file without the section or a mapping that does not parse is refused.
 pub fn retro_config_of(file: DetectionFile, mapping_text: &str, mapping_name: Option<String>) -> Result<RetroConfig, ConfigError> {
     let mapping_file = file.mapping_file.unwrap_or_else(|| PathBuf::from(NO_PATH));
-    let mapping = parse_mapping(mapping_text).map_err(|error| retro_refusal(&format!("the mapping file is not usable: {error}")))?;
+    let mapping = parse_mapping(mapping_text).map_err(|error| retro_refusal(&mapping_refusal(&error)))?;
     let mapping_digest = format!("{:x}", Sha256::digest(mapping_text.as_bytes()));
     file.retro
         .map(|section| RetroConfig {
