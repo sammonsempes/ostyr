@@ -41,6 +41,10 @@ pub type SenderPermit = (SenderSlot, OwnedSemaphorePermit);
 pub type SenderTable = BTreeMap<String, String>;
 
 
+/// The route key of a mail-sender route to the sender names it admits, replaced one route at a time.
+pub type MailSenderTable = std::collections::HashMap<String, Arc<std::collections::BTreeSet<String>>>;
+
+
 /// Live decode slots per sender name.
 pub type SenderSlots = Arc<Mutex<BTreeMap<String, usize>>>;
 

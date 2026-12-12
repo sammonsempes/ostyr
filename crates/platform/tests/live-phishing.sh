@@ -80,6 +80,7 @@ C() { curl -s --cacert "$WORK/server.pem" --resolve "localhost:$PORT:127.0.0.1" 
 for _ in $(seq 1 80); do C -o /dev/null "$URL/health" && break; sleep 0.5; done
 post() { C -o "$WORK/reply" -w '%{http_code}' -X POST -H 'Content-Type: message/rfc822' -H "Authorization: Bearer $1" --data-binary @"$2" "$URL${3:-/phishing/reports}"; }
 printf 'From: alice@corp.test\nTo: soc@corp.test\nSubject: report 1\n\nsee http://evil.test/1\n' >"$WORK/mail-1.eml"
+printf 'From: alice@corp.test\nTo: soc@corp.test\nSubject: report 2\n\nsee http://evil.test/2\n' >"$WORK/mail-2.eml"
 echo "--- migration and a real report"
 check table-exists phishing_reports "$(P -c "SELECT to_regclass('public.phishing_reports')")"
 check migrations-recorded 1 "$(P -c "SELECT count(*) FROM schema_migrations WHERE namespace = 'phishing'")"
@@ -95,6 +96,28 @@ check no-token-401 401 "$(C -o /dev/null -w '%{http_code}' -X POST -H 'Content-T
 check bad-token-401 401 "$(post "$BAD_TOKEN" "$WORK/mail-1.eml")"
 check collector-on-unmounted-trace-route-refused 401 "$(post "$COLLECTOR_TOKEN" "$WORK/mail-1.eml" /v1/traces)"
 check still-one-row 1 "$(P -c "SELECT count(*) FROM phishing_reports")"
+echo "--- F120B: an unlisted sender is refused before its body is read, both ways of a reload"
+head -c 25000000 /dev/zero >"$WORK/big25.bin"
+SERVER_PID=$(pgrep -x ostyr-platform | head -n 1)
+read_bytes() { awk '/^rchar:/ {print $2}' "/proc/$SERVER_PID/io"; }
+BEFORE=$(read_bytes)
+check tracer-25mib-403 403 "$(post "$TRACER_TOKEN" "$WORK/big25.bin")"
+AFTER=$(read_bytes)
+echo "server read $((AFTER - BEFORE)) bytes for a 25 MB (25000000) POST refused with 403"
+check refused-upload-read-under-1mib 1 "$(( AFTER - BEFORE < 1048576 ? 1 : 0 ))"
+BEFORE=$(read_bytes)
+check collector-25mib-reaches-handler-not-403 1 "$(code=$(post "$COLLECTOR_TOKEN" "$WORK/big25.bin"); [[ "$code" != 403 && "$code" != 401 ]] && echo 1 || echo "$code")"
+AFTER=$(read_bytes)
+echo "server read $((AFTER - BEFORE)) bytes for the same 25 MiB POST of the listed collector"
+check listed-upload-read-over-20mib 1 "$(( AFTER - BEFORE > 20000000 ? 1 : 0 ))"
+sed 's/  - mailbox/  - mailbox\n  - tracer/' "$WORK/phishing.good" >"$WORK/phishing.yaml"
+kill -HUP "$PIDS"
+sleep 3
+check tracer-added-to-collectors-201 201 "$(post "$TRACER_TOKEN" "$WORK/mail-2.eml")"
+cp "$WORK/phishing.good" "$WORK/phishing.yaml"
+kill -HUP "$PIDS"
+sleep 3
+check tracer-removed-again-403 403 "$(post "$TRACER_TOKEN" "$WORK/mail-1.eml")"
 echo "--- 1 MiB and 20 MiB messages through the production child limit"
 head -c 1000000 /dev/zero | tr '\0' 'a' | sed 's/\(.\{70\}\)/\1\n/g' >"$WORK/body.txt"
 { printf 'From: alice@corp.test\nTo: soc@corp.test\nSubject: big\n\n'; cat "$WORK/body.txt"; printf 'http://evil.test/big\n'; } >"$WORK/big1.eml"

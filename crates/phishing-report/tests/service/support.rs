@@ -7,7 +7,10 @@ use axum::Router;
 use core_api::config::DEFAULT_LOG_LEVEL;
 use core_api::model::{ApiConfig, Limits as ApiLimits};
 use core_api::routes::build_router;
-use core_api::state::{build_state_from_files, replace_senders, MAX_TRACKED_ATTEMPTS, MAX_TRACKED_SOURCES, RATE_WINDOW_SECONDS};
+use core_api::routes::route_key;
+use core_api::state::{
+    build_state_from_files, replace_mail_senders, replace_senders, MAX_TRACKED_ATTEMPTS, MAX_TRACKED_SOURCES, RATE_WINDOW_SECONDS,
+};
 use core_api::types::SenderTable;
 use core_audit::log::{append, genesis_log};
 use core_auth::random::os_random;
@@ -16,7 +19,7 @@ use core_config::reload::{ReloadContext, ReloadEngine};
 use core_pg::error::PgError;
 use core_pg::scope::{tenant_scope, TenantScope};
 use data_encoding::HEXLOWER;
-use phishing_report::api::{phishing_access_with, phishing_document, phishing_parts, phishing_router};
+use phishing_report::api::{phishing_access_with, phishing_document, phishing_parts, phishing_router, REPORTS_PATH};
 use phishing_report::backend::PhishingBackend;
 use phishing_report::isolate::{Isolation, PRLIMIT_PROGRAM};
 use phishing_report::limits::Limits;
@@ -282,6 +285,7 @@ pub struct Options {
     pub db: Arc<Db>,
     pub settings: &'static str,
     pub production: bool,
+    pub mail_admitted: &'static [&'static str],
 }
 
 
@@ -295,6 +299,7 @@ pub fn options() -> Options {
         db: Arc::new(Db::default()),
         settings: SETTINGS_TEXT,
         production: false,
+        mail_admitted: &[COLLECTOR],
     }
 }
 
@@ -370,6 +375,11 @@ pub fn site(options: Options) -> Result<Site, TestError> {
     .into_iter()
     .collect();
     replace_senders(&built, table);
+    replace_mail_senders(
+        &built,
+        &route_key("POST", REPORTS_PATH),
+        options.mail_admitted.iter().map(|name| (*name).to_owned()).collect(),
+    );
     let router = build_router(Arc::new(built), routes);
     Ok(Site {
         _dir: dir,

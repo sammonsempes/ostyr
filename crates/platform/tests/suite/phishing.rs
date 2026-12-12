@@ -17,10 +17,10 @@ use platform::merge::{module_access, module_document, module_parts, modules_of, 
 use platform::model::Module;
 use platform::permits::{module_cap, module_name, module_semaphores, SMALL_CAP};
 use platform::phishing::{
-    child_requested, collector_loader, isolation_of, open_phishing_module, phishing_files_of, phishing_isolation, require_collector, PhishingFiles,
-    PhishingRuntime, SETTING_PHISHING_SETTINGS,
+    child_requested, collector_loader, isolation_of, open_phishing_module, phishing_files_of, phishing_isolation, phishing_startup,
+    require_collector, PhishingFiles, PhishingRuntime, SETTING_PHISHING_SETTINGS,
 };
-use platform::traces::{push_senders, require_tls, SETTING_SENDERS_FILE};
+use platform::traces::{require_tls, SETTING_SENDERS_FILE};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::net::SocketAddr;
@@ -63,6 +63,7 @@ const MAIL: &str = "From: alice@corp.test\nTo: soc@corp.test\nSubject: report\n\
 struct Site {
     _dir: TempDir,
     router: Router,
+    state: SharedState,
     runtime: PhishingRuntime,
     files: PhishingFiles,
 }
@@ -132,9 +133,10 @@ fn site(modules: &str, selected: &[Module]) -> Result<Site, TestError> {
     )?;
     let state: SharedState = Arc::new(build_state_from_files(&config, access, documents)?);
     listener.state.get_or_init(|| state.clone());
-    push_senders(&listener, &current_config(&runtime.senders));
+    assert!(matches!(phishing_startup(listener.clone(), runtime.clone())(), ReloadOutcome::Unchanged));
     Ok(Site {
         _dir: dir,
+        state: state.clone(),
         router: build_router(state, extra),
         runtime,
         files,
@@ -191,6 +193,48 @@ async fn a_trace_sender_of_the_shared_table_is_refused_by_the_collector_list() -
     let (status, body) = post(&site.router, TRACE_TOKEN, MAIL).await?;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert!(body.contains("sender_not_allowed"), "{body}");
+    Ok(())
+}
+
+
+const BOTH_COLLECTORS_TEXT: &str =
+    "collectors:\n  - mailbox\n  - tracer\ninternal_domains:\n  - corp.test\ntrusted_authserv_ids:\n  - mx.corp.test\n";
+
+
+#[tokio::test]
+async fn the_startup_push_and_each_reload_decide_which_sender_reaches_the_route() -> TestResult {
+    let site = site("phishing", &[Module::Phishing])?;
+    let (refused, body) = post(&site.router, TRACE_TOKEN, MAIL).await?;
+    assert_eq!((refused, body.contains("sender_not_allowed")), (StatusCode::FORBIDDEN, true), "{body}");
+    assert_eq!(site.state.sender_pool.permits.available_permits(), site.state.sender_pool.size as usize);
+    assert!(site.state.sender_slots.lock().map_err(|_| "poisoned")?.values().all(|held| *held == 0));
+    let (listed, _) = post(&site.router, COLLECTOR_TOKEN, MAIL).await?;
+    assert_eq!(listed, StatusCode::INTERNAL_SERVER_ERROR);
+    fs::write(&site.files.settings, BOTH_COLLECTORS_TEXT)?;
+    assert!(matches!(reload(&site.runtime.settings), ReloadOutcome::Applied { .. }));
+    let (added, _) = post(&site.router, TRACE_TOKEN, MAIL).await?;
+    assert_eq!(added, StatusCode::INTERNAL_SERVER_ERROR);
+    fs::write(&site.files.settings, SETTINGS_TEXT)?;
+    assert!(matches!(reload(&site.runtime.settings), ReloadOutcome::Applied { .. }));
+    let (removed, _) = post(&site.router, TRACE_TOKEN, MAIL).await?;
+    assert_eq!(removed, StatusCode::FORBIDDEN);
+    fs::write(&site.files.settings, NO_COLLECTOR_TEXT)?;
+    assert!(matches!(reload(&site.runtime.settings), ReloadOutcome::Refused { .. }));
+    let (kept, _) = post(&site.router, COLLECTOR_TOKEN, MAIL).await?;
+    assert_eq!(kept, StatusCode::INTERNAL_SERVER_ERROR);
+    let (still, _) = post(&site.router, TRACE_TOKEN, MAIL).await?;
+    assert_eq!(still, StatusCode::FORBIDDEN);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_push_before_core_api_has_a_state_is_logged_and_hands_nothing_over() -> TestResult {
+    let listener = new_listener();
+    let dir = tempdir()?;
+    let files = files_in(dir.path(), SETTINGS_TEXT)?;
+    let runtime = open_phishing_module(&files, "acme", "platform", &listener, child_isolation())?;
+    assert!(matches!(phishing_startup(listener, runtime)(), ReloadOutcome::Unchanged));
     Ok(())
 }
 

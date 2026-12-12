@@ -18,7 +18,7 @@ use crate::metrics_otlp::{append_record, metrics_otlp_files_of, open_metrics_otl
 use crate::model::Module;
 use crate::permits::{module_semaphores, start_permits};
 #[cfg(unix)]
-use crate::phishing::{open_phishing_module, phishing_files_of, phishing_isolation};
+use crate::phishing::{open_phishing_module, phishing_files_of, phishing_isolation, phishing_startup};
 #[cfg(windows)]
 use crate::phishing_unsupported::phishing_files_of;
 use crate::software::{open_software, software_files_of};
@@ -309,7 +309,7 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     }
     #[cfg(unix)]
     if let Some(runtime) = &phishing {
-        startup_reloads.push(senders_startup(listener.clone(), Arc::clone(&runtime.senders)));
+        startup_reloads.push(phishing_startup(listener.clone(), runtime.clone()));
     }
     run_loaded(
         Path::new(module_file),

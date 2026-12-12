@@ -9,7 +9,9 @@ use core_api::logging::json_dispatch;
 use core_api::model::{ApiConfig, Limits, Requirement, Rule};
 use core_api::routes::build_router;
 use core_api::server::serve;
-use core_api::state::{build_state_from_files, replace_senders, MAX_TRACKED_ATTEMPTS, MAX_TRACKED_SOURCES, RATE_WINDOW_SECONDS};
+use core_api::state::{
+    build_state_from_files, replace_mail_senders, replace_senders, MAX_TRACKED_ATTEMPTS, MAX_TRACKED_SOURCES, RATE_WINDOW_SECONDS,
+};
 use core_api::types::{AccessTable, ServerHandle, SharedState};
 use core_auth::random::os_random;
 use core_auth::store::update_store_file;
@@ -128,11 +130,14 @@ fn access() -> AccessTable {
 }
 
 
-async fn serve_stub(directory: &str, address: &str, senders: &str) -> Result<(), Box<dyn std::error::Error>> {
+async fn serve_stub(directory: &str, address: &str, senders: &str, mail_names: Option<&String>) -> Result<(), Box<dyn std::error::Error>> {
     let config = config_in(Path::new(directory), address)?;
     update_store_file(&config.accounts_store, os_random, |_, _| Ok(()))?.saved?;
     let built = build_state_from_files(&config, access(), Vec::new())?;
-    replace_senders(&built, sender_table(Path::new(senders))?);
+    let table = sender_table(Path::new(senders))?;
+    let admitted = mail_names.map_or_else(|| table.values().cloned().collect(), |list| list.split(',').map(str::to_owned).collect());
+    replace_mail_senders(&built, "POST /mail", admitted);
+    replace_senders(&built, table);
     let state: SharedState = Arc::new(built);
     let handled = Arc::new(AtomicU64::new(0));
     let extra = Router::new()
@@ -146,8 +151,9 @@ async fn serve_stub(directory: &str, address: &str, senders: &str) -> Result<(),
 
 async fn run(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     match arguments {
-        [directory, address, senders] => serve_stub(directory, address, senders).await,
-        _ => Err("usage: sender_stub <directory> <listen address> <senders file>".into()),
+        [directory, address, senders] => serve_stub(directory, address, senders, None).await,
+        [directory, address, senders, mail_names] => serve_stub(directory, address, senders, Some(mail_names)).await,
+        _ => Err("usage: sender_stub <directory> <listen address> <senders file> [comma separated mail sender names]".into()),
     }
 }
 
