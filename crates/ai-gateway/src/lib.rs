@@ -3,6 +3,7 @@
 pub mod budget;
 pub mod chat;
 pub mod error;
+pub mod evidence;
 pub mod limits;
 pub mod model;
 pub mod pg;

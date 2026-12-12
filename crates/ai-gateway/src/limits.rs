@@ -105,3 +105,36 @@ pub const MAX_WAITING_RESERVATIONS: usize = 64;
 
 
 pub const HELD_EXPIRY_SECONDS: i64 = 900;
+
+
+pub const MAX_FIELD_BYTES: usize = 512;
+
+
+pub const MAX_RELATED_FIELD_BYTES: usize = 256;
+
+
+pub const MAX_EVENT_ID_BYTES: usize = 128;
+
+
+pub const MAX_RELATED: usize = 20;
+
+
+pub const MAX_EVENT_IDS: usize = 50;
+
+
+pub const EVIDENCE_MAX_BYTES: usize = 64 * 1_024;
+
+
+pub const MAX_RULE_ID_BYTES: usize = 128;
+
+
+pub const NANOS_PER_MICRO: i128 = 1_000;
+
+
+pub const MAX_YEAR: i32 = 9_999;
+
+
+pub const REPLACEMENT: char = '\u{FFFD}';
+
+
+pub const ESCAPED_WIDTH: usize = 2;

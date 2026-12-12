@@ -15,11 +15,12 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 thiserror = "2"
-time = "0.3"
+time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio-postgres = "0.7"
 tracing = { version = "0.1", features = ["max_level_debug", "release_max_level_debug"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 url = "2"
+visible-text = { version = "0.0.0", path = "../visible-text" }
 zeroize = "1"
 
 [dev-dependencies]
