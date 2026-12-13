@@ -53,8 +53,8 @@ fn the_grammar_refuses_a_leading_zero_and_a_ten_digit_part() -> Result<(), Box<d
 fn the_session_executors_carry_the_compiled_version_and_every_route() -> Result<(), Box<dyn std::error::Error>> {
     let route = |_command: agent_command::model::Command| Ok(());
     let restart = tokio::sync::Notify::new();
-    let executors = agent_windows::serve::session_executors([&route, &route, &route, &route], &restart);
+    let executors = agent_windows::serve::session_executors([&route, &route, &route, &route, &route], &restart);
     assert_eq!(executors.version, AGENT_WINDOWS_VERSION);
-    assert!(executors.kill.is_some() && executors.isolate.is_some() && executors.restart.is_some());
+    assert!(executors.kill.is_some() && executors.isolate.is_some() && executors.change_policy.is_some() && executors.restart.is_some());
     Ok(())
 }

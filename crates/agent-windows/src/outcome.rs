@@ -97,7 +97,12 @@ pub fn note_loss(sink: &OutcomeSink, order: AdminOrder, loss: &OutcomeLoss) {
 
 /// Appends the line of a settled order on its own named thread; no result is fatal and none changes anything else.
 pub async fn write_outcome(sink: &Arc<OutcomeSink>, spawn: SpawnFn, order: AdminOrder, result: Result<(), &'static str>) {
-    let line = line_of(sink, order, result);
+    write_line(sink, spawn, order, line_of(sink, order, result)).await;
+}
+
+
+/// Appends one line about an order on its own named thread; a line that cannot be written is counted and logged, never fatal.
+pub async fn write_line(sink: &Arc<OutcomeSink>, spawn: SpawnFn, order: AdminOrder, line: String) {
     let worker = Arc::clone(sink);
     let started = start_on_thread(spawn, OUTCOME_THREAD, move || append_line(&worker, line));
     let finished = joined(started).await;

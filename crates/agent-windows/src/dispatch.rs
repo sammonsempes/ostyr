@@ -6,9 +6,10 @@ use crate::isolation::{
     apply_order, isolate_order, isolation_head, joined, prepare, IsolationEnv, REASON_AUDIT_UNAVAILABLE, REASON_WORKER_LOST,
     REASON_WORKER_UNAVAILABLE,
 };
-use crate::outcome::{result_of, write_outcome, OutcomeSink};
+use crate::outcome::{result_of, write_line, write_outcome, OutcomeSink};
+use crate::policy_change::{applied_text, begin_policy, policy_line, PolicyEnv};
 use crate::settings::{alphabet_text, parse_settings, settings_path, validate_settings, MAX_SETTINGS_BYTES};
-use crate::types::{LastIsolate, OpenFn, Settled, StatusFn, TerminateFn};
+use crate::types::{LastIsolate, OpenFn, PolicyDone, PolicyRun, Settled, StatusFn, TerminateFn};
 use agent_channel::blocking::start_on_thread;
 use agent_channel::error::BlockingError;
 use agent_channel::model::{CommandKind, ExecuteRefusal};
@@ -97,6 +98,7 @@ pub enum AdminKind {
     CollectStatus,
     Isolate,
     Kill(KillTarget),
+    ChangePolicy,
 }
 
 
@@ -121,6 +123,7 @@ pub struct AdminEnv {
     pub last_isolate: Mutex<LastIsolate>,
     pub outcomes: Arc<OutcomeSink>,
     pub terminate: TerminateFn,
+    pub policy: Arc<PolicyEnv>,
 }
 
 
@@ -145,6 +148,7 @@ pub fn kind_name(kind: AdminKind) -> &'static str {
         AdminKind::CollectStatus => "collect_status",
         AdminKind::Isolate => "isolate",
         AdminKind::Kill(_) => "kill",
+        AdminKind::ChangePolicy => "change_policy",
     }
 }
 
@@ -156,6 +160,7 @@ pub fn command_kind(kind: AdminKind) -> CommandKind {
         AdminKind::CollectStatus => CommandKind::CollectStatus,
         AdminKind::Isolate => CommandKind::Isolate,
         AdminKind::Kill(_) => CommandKind::Kill,
+        AdminKind::ChangePolicy => CommandKind::ChangePolicy,
     }
 }
 
@@ -346,6 +351,7 @@ pub async fn run_settled(env: &AdminEnv, order: AdminOrder) -> Settled {
         }
         AdminKind::Isolate => isolate_order(&env.isolation).await,
         AdminKind::Kill(target) => kill_order(env, target).await,
+        AdminKind::ChangePolicy => policy_settled(begin_policy(env, order).await),
     }
 }
 
@@ -365,7 +371,7 @@ pub fn command_entry(context: &ReloadContext, order: AdminOrder, outcome: &Resul
     };
     let justification = match order.kind {
         AdminKind::Kill(target) => Some(target.process_id.to_string()),
-        AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate => status,
+        AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate | AdminKind::ChangePolicy => status,
     };
     let base = reload_entry(
         context,
@@ -447,30 +453,76 @@ pub async fn settle_isolate(env: &AdminEnv, order: AdminOrder) {
 pub async fn settle_order(env: &AdminEnv, order: AdminOrder) {
     match order.kind {
         AdminKind::Isolate => settle_isolate(env, order).await,
-        AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Kill(_) => finish_order(env, order, run_settled(env, order).await).await,
+        AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Kill(_) | AdminKind::ChangePolicy => {
+            finish_order(env, order, run_settled(env, order).await).await
+        }
     }
 }
 
 
-/// One worker, orders one at a time; once `stopping` is set queued orders are logged lost, the one in flight is settled. Returns the settled count.
+/// The settled result of a finished policy change: the status text or the closed word.
+pub fn policy_settled(done: PolicyDone) -> Settled {
+    let (_, _, result) = done;
+    (result.as_ref().map(applied_text).map_err(|word| *word), None)
+}
+
+
+/// Audits a finished policy change like any order, then spools its `policy_applied` or `policy_refused` line.
+pub async fn finish_policy(env: &AdminEnv, done: PolicyDone) {
+    let order = done.0;
+    let line = policy_line(&done);
+    finish_order(env, order, policy_settled(done)).await;
+    write_line(&env.outcomes, env.isolation.spawn, order, line).await;
+}
+
+
+/// What the worker waits on beside its queue when no policy change runs: nothing.
+pub fn idle_policy() -> PolicyRun {
+    Box::pin(std::future::pending())
+}
+
+
+/// One worker. A policy change waits on its own thread, so the worker keeps taking orders meanwhile (a second policy order is `busy`); once `stopping` is set queued orders are logged lost, the ones in flight are settled. Returns the settled count.
 pub async fn run_admin_worker(mut orders: Receiver<AdminOrder>, env: &AdminEnv, stopping: &AtomicBool, max_polls: u64) -> u64 {
     let mut settled = 0;
     let mut polls = 0;
     let mut open = true;
+    let mut running = false;
+    let mut flight = idle_policy();
     while open && polls < max_polls.min(MAX_ORDER_POLLS) {
         polls += 1;
-        match orders.recv().await {
-            Some(order) if stopping.load(Ordering::SeqCst) => {
-                let kind = kind_name(order.kind);
-                let sequence = order.sequence;
-                warn!(kind, sequence, "admin command not started at stop, command lost");
-            }
-            Some(order) => {
-                settle_order(env, order).await;
+        tokio::select! {
+            done = &mut flight, if running => {
+                finish_policy(env, done).await;
+                flight = idle_policy();
+                running = false;
                 settled += 1;
             }
-            None => open = false,
+            received = orders.recv() => match received {
+                Some(order) if stopping.load(Ordering::SeqCst) => {
+                    let kind = kind_name(order.kind);
+                    let sequence = order.sequence;
+                    warn!(kind, sequence, "admin command not started at stop, command lost");
+                }
+                Some(order) if order.kind == AdminKind::ChangePolicy && running => {
+                    finish_policy(env, begin_policy(env, order).await).await;
+                    settled += 1;
+                }
+                Some(order) if order.kind == AdminKind::ChangePolicy => {
+                    flight = begin_policy(env, order);
+                    running = true;
+                }
+                Some(order) => {
+                    settle_order(env, order).await;
+                    settled += 1;
+                }
+                None => open = false,
+            },
         }
+    }
+    if running {
+        finish_policy(env, flight.await).await;
+        settled += 1;
     }
     settled
 }

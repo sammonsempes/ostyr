@@ -21,6 +21,7 @@ pub mod model;
 pub mod newest;
 pub mod outcome;
 pub mod policy;
+pub mod policy_change;
 pub mod poll;
 pub mod recreated;
 pub mod release;

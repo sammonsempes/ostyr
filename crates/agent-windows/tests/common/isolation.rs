@@ -5,6 +5,7 @@ use agent_channel::spool_dirs::accept_any_entries;
 use agent_windows::isolation::IsolationEnv;
 use agent_windows::isolation::APPLY_THREAD;
 use agent_windows::outcome::{OutcomeSink, OUTCOME_THREAD};
+use agent_windows::policy_change::{PolicyEnv, REPLACE_FN};
 use core_config::parse::parse_document;
 use std::path::Path;
 use std::sync::atomic::AtomicU64;
@@ -103,9 +104,15 @@ pub fn agent_with(state: &Path, server: &str) -> Result<AgentFile, Box<dyn std::
 }
 
 
+/// Installs the global subscriber before any tracing macro runs, so the argument lines are covered whatever the order.
+pub fn force_logging() -> Result<(), Box<dyn std::error::Error>> {
+    LOGGING.then_some(()).ok_or_else(|| "the global subscriber was taken".into())
+}
+
+
 /// An isolation environment on a listed server, both WFP calls succeeding and every entry judged good.
 pub fn isolation_env(state: &Path) -> Result<IsolationEnv, Box<dyn std::error::Error>> {
-    LOGGING.then_some(()).ok_or("the global subscriber was taken")?;
+    force_logging()?;
     let agent = agent_with(state, LISTED_SERVER)?;
     let channel = endpoint_addresses(&agent)?;
     Ok(IsolationEnv {
@@ -192,5 +199,27 @@ pub fn sink_at(spool: &Path) -> Arc<OutcomeSink> {
         pause: Arc::new(no_pause),
         now: fixed_now,
         failed: AtomicU64::new(0),
+    })
+}
+
+
+/// An inert policy environment: no engine behind it, so a change never confirms.
+pub fn policy_env(state: &Path) -> Arc<PolicyEnv> {
+    Arc::new(PolicyEnv {
+        state_dir: state.to_path_buf(),
+        open: |path| {
+            std::fs::File::open(path).map_err(|source| sys_windows::types::DirAclError::Open {
+                path: path.to_path_buf(),
+                kind: source.kind(),
+            })
+        },
+        replace: REPLACE_FN,
+        reload: Arc::new(|| ()),
+        in_force: Arc::new(|| None),
+        clock: Arc::new(|| 0),
+        pause: Arc::new(|| ()),
+        stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        busy: std::sync::atomic::AtomicBool::new(false),
+        pending: std::sync::Mutex::new(std::collections::VecDeque::new()),
     })
 }
