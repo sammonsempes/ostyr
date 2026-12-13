@@ -11,8 +11,9 @@ use cert_inventory::model::{CertRecord, FoundCert, KeyType, ScanOutcome, SkipCou
 use cert_inventory::serve::{
     block_on_with_grace, boxed_reload_audit, by_path, encoded, failure_class, gap_text, gaps_of, is_host, listen_for_signals, load_settings,
     note_scan_delivery, one_round, one_round_recorded, one_round_spawned, open_cert_settings_from, pause, pg_called, pg_digest, progress_of, report,
-    scan_job_on_thread, serve_then_quiesce, settings_state, start, start_only_changed, start_only_field, sum_counts, wait_beating, Heartbeat, Hooks,
-    ReloadThread, RoundGaps, RoundReport, MAX_DEADLINE_SECONDS, MAX_HOST_BYTES, MAX_INTERVAL_SECONDS, MIN_INTERVAL_SECONDS, UNKNOWN_CLASS,
+    scan_job_on_thread, serve_then_quiesce, settings_state, start, start_only_changed, start_only_field, start_with_reload_spawn, sum_counts,
+    wait_beating, Heartbeat, Hooks, ReloadThread, RoundGaps, RoundReport, MAX_DEADLINE_SECONDS, MAX_HOST_BYTES, MAX_INTERVAL_SECONDS,
+    MIN_INTERVAL_SECONDS, UNKNOWN_CLASS,
 };
 use cert_inventory::store::PROBE_SQL;
 use cert_inventory::types::{InterruptFn, InterruptWait, StopWatchFn, WaitFn};
@@ -2584,5 +2585,24 @@ fn a_scan_result_nobody_reads_is_logged() -> TestResult {
     let log = captured(|| note_scan_delivery(false))?;
     assert!(log.contains("a scan result was dropped"), "{log}");
     assert!(captured(|| note_scan_delivery(true))?.is_empty());
+    Ok(())
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_reload_thread_is_a_named_start_error_without_os_text() -> TestResult {
+    let dir = tempdir()?;
+    let (fake, ca_pem) = fake_with(storing()).await?;
+    let settings_file = write_site(dir.path(), fake.port, &ca_pem)?;
+    let error = start_with_reload_spawn(&settings_file, ONE_ROUND, never, instant, refuse_always)
+        .await
+        .err()
+        .ok_or("expected an error")?;
+    let refused = error.downcast_ref::<ThreadRefused>().ok_or("expected a ThreadRefused")?;
+    assert_eq!(refused.thread, "cert-reload");
+    assert_eq!(refused.kind, io::ErrorKind::WouldBlock);
+    let shown = format!("{error} {error:?} {:?}", error.source());
+    assert!(!shown.contains(OS_MARKER), "{shown}");
+    assert_eq!(statements_after(fake).await, 0);
     Ok(())
 }
