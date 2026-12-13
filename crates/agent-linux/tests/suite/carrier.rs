@@ -6,6 +6,7 @@ use agent_channel::server_app::{bind_server, file_sources, run_server, ServerFil
 use agent_channel::spool_dirs::open_spool_dirs;
 use agent_channel::types::PauseFuture;
 use agent_linux::app::{run_agent_cycles, run_once};
+use agent_linux::dispatch::AGENT_LINUX_VERSION;
 use rcgen::string::Ia5String;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType};
 use std::fs;
@@ -140,7 +141,7 @@ async fn production_run(agent: &AgentFile, memory: &Arc<ResetMemory>) -> Result<
     let hold = HoldDown::default();
     Ok(timeout(
         Duration::from_secs(HANG_GUARD_SECONDS),
-        run_once(agent, &dirs, &instant_pause, &Executors::default(), &hold, Arc::clone(memory)),
+        run_once(agent, &dirs, &instant_pause, &versioned(), &hold, Arc::clone(memory)),
     )
     .await?)
 }
@@ -218,7 +219,7 @@ async fn two_production_cycles_log_the_absent_state_warning_once() -> TestResult
         let _capture = tracing::subscriber::set_default(subscriber);
         timeout(
             Duration::from_secs(HANG_GUARD_SECONDS),
-            run_agent_cycles(&agent, &dirs, CYCLE_RUNS, &instant_pause, &Executors::default()),
+            run_agent_cycles(&agent, &dirs, CYCLE_RUNS, &instant_pause, &versioned()),
         )
         .await?
     };
@@ -229,4 +230,12 @@ async fn two_production_cycles_log_the_absent_state_warning_once() -> TestResult
     let text = String::from_utf8(buffer.lock().map_err(|_| "poisoned")?.clone())?;
     assert_eq!(text.matches("verifier state absent").count(), 1);
     Ok(())
+}
+
+
+fn versioned() -> Executors<'static> {
+    Executors {
+        version: AGENT_LINUX_VERSION,
+        ..Executors::default()
+    }
 }

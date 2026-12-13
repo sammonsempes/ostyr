@@ -33,7 +33,10 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             &file,
             &dirs,
             &|delay: Duration| Box::pin(tokio::time::sleep(delay)),
-            &Executors::default(),
+            &Executors {
+                version: env!("CARGO_PKG_VERSION"),
+                ..Executors::default()
+            },
             &hold,
             &memory,
         )

@@ -4,7 +4,8 @@ use crate::agent_file::{agent_file_path, judge_files, note_absent_state, platfor
 use crate::agent_log::{log_lost_line, log_paths, unreported};
 use crate::cursor::{cursor_path, cursor_temporary_path};
 use crate::dispatch::{
-    admin_execute_fn, admin_queue, kill_execute_fn, run_admin_worker, AdminEnv, AdminKind, COMMAND_MODULE, MAX_ORDER_POLLS, STATUS_FN, TERMINATE_FN,
+    admin_execute_fn, admin_queue, kill_execute_fn, run_admin_worker, AdminEnv, AdminKind, AGENT_WINDOWS_VERSION, COMMAND_MODULE, MAX_ORDER_POLLS,
+    STATUS_FN, TERMINATE_FN,
 };
 use crate::error::RunError;
 use crate::isolation::{IsolationEnv, ISOLATE_FN, ISOLATION_READ_SECONDS, LISTING_FN, MAX_RANGE_WORKERS, MAX_STATUS_READS, RANGE_FN};
@@ -743,6 +744,7 @@ pub async fn start_with_isolation(
     env.isolation.range = calls.2;
     env.isolation.spawn = calls.3;
     state_at_start(&env.isolation, &started.audit).await;
+    info!(version = AGENT_WINDOWS_VERSION, "agent started");
     (hooks.running)()?;
     let stopping = Arc::new(AtomicBool::new(false));
     let worker_flag = Arc::clone(&stopping);
@@ -772,6 +774,7 @@ pub async fn start_with_isolation(
             isolate: Some(isolate.as_ref()),
             kill: Some(kill.as_ref()),
             restart: Some(restart.as_ref()),
+            version: AGENT_WINDOWS_VERSION,
             ..Executors::default()
         };
         (session.cycles)(&started.agent, &started.spool_dirs, &executors, &session).await
