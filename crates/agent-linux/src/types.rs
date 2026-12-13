@@ -416,3 +416,23 @@ pub type StateWriteFn = fn(&StateDir, &Path, &str) -> Result<(), SourceError>;
 
 /// Takes the non-blocking exclusive lock of an open file; tests inject a refusal.
 pub type LockFn = fn(&OwnedFd) -> Result<(), rustix::io::Errno>;
+
+
+/// Opens the running executable under the injected root; production opens `/proc/self/exe` and ignores the root.
+pub type OpenExeFn = fn(&Path) -> std::io::Result<std::fs::File>;
+
+
+/// The bytes available to a writer on the filesystem of an open directory.
+pub type SpaceFn = fn(&StateDir) -> std::io::Result<u64>;
+
+
+/// Writes one chunk of a copy; a test double injects a full disk or swaps a path.
+pub type ChunkFn = fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>;
+
+
+/// Renames a name of one open directory to a name of another; a test double injects a failure.
+pub type RenameFn = fn(&StateDir, &str, &StateDir, &str) -> std::io::Result<()>;
+
+
+/// Flushes an open directory.
+pub type FlushDirFn = fn(&StateDir) -> std::io::Result<()>;

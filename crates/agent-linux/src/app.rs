@@ -28,7 +28,7 @@ use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, Site
 use crate::stop::{consume_marker, end_reason_of, production_stop_env};
 use crate::types::{JournalRunFn, ProbeFn, RunFn, SpoolLock};
 use crate::update_install::{reap_install_temps, PRODUCTION_INSTALL_ROOT};
-use crate::update_stage::{production_stage_env, reap_stage};
+use crate::update_stage::{production_stage_env, reap_stage, StageEnv};
 use crate::updates::{run_updates, APT_LISTS_DIR, COUNTER_SUFFIX, MAX_UPDATE_EVENTS_PER_RUN};
 use agent_channel::agent_app::{load_agent_file, now_seconds, run_agent, AgentFile};
 use agent_channel::app::{debounce, keep_signals, reload_context, shared_log_audit};
@@ -324,18 +324,21 @@ pub async fn run_linux_with(
     reap_install_temps(&update_state, &install_root)
         .inspect_err(|word| tracing::warn!(word, "install temporary files not reaped at start"))
         .ok();
-    let stage_env = Arc::new(production_stage_env(
-        update_state_path,
-        Arc::new(update_state),
-        agent.tenant.clone(),
-        Arc::from(shared_log_audit(&log)),
-        Arc::new(outcome_sink(&paths, &shared)),
-        Arc::from(shell_dial(&agent)),
-        EndHandles {
-            reason: Arc::clone(&stop_env.end_reason),
-            requested: Arc::clone(&stop_env.end_requested),
-        },
-    ));
+    let stage_env = Arc::new(StageEnv {
+        install_root: install_root.clone(),
+        ..production_stage_env(
+            update_state_path,
+            Arc::new(update_state),
+            agent.tenant.clone(),
+            Arc::from(shared_log_audit(&log)),
+            Arc::new(outcome_sink(&paths, &shared)),
+            Arc::from(shell_dial(&agent)),
+            EndHandles {
+                reason: Arc::clone(&stop_env.end_reason),
+                requested: Arc::clone(&stop_env.end_requested),
+            },
+        )
+    });
     let outcomes = outcome_sink(&paths, &shared);
     let admin_env = AdminEnv {
         run: run_nft,
