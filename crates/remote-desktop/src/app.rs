@@ -1,8 +1,8 @@
 use crate::admission::new_pool;
 use crate::error::AppError;
 use crate::gate::{
-    audit_purge, enable_keepalive, new_table, purge_keys, serve, settings_state, switch_tenant, tcp_connect, unix_now, DECLARED_KEYS,
-    KEYS_PURGED_ACTION, TENANT_PURGED_ACTION,
+    audit_purge, current_settings, enable_keepalive, new_table, purge_keys, refuse_tokenless, serve, settings_state, switch_tenant, tcp_connect,
+    unix_now, DECLARED_KEYS, KEYS_PURGED_ACTION, TENANT_PURGED_ACTION, TOKENLESS_PURGED_ACTION,
 };
 pub use crate::gate_model::GateSettings;
 use crate::gate_model::{
@@ -231,6 +231,7 @@ pub fn new_gate(
         handshakes: new_pool(limits.max_handshakes, limits.max_handshakes_per_source),
         pending_pool: new_pool(limits.max_pending, limits.max_pending_per_source),
         sessions: new_pool(limits.max_sessions, limits.max_sessions_per_source),
+        tokenless_pool: new_pool(limits.max_tokenless, limits.max_tokenless_per_source),
         pending: Mutex::new(new_table(&tenant)),
         book: Mutex::new(RefusalBook::default()),
         audit,
@@ -378,6 +379,13 @@ pub fn apply_settings(context: &LiveContext, new: &GateSettings) {
                 audit_purge(&gate, &old_tenant, TENANT_PURGED_ACTION, (refused, cancelled));
             }
             None => warn!("tenant changed before the gate exists"),
+        }
+    }
+    if !new.allow_tokenless_viewer {
+        if let Some(gate) = live_gate(&context.gate) {
+            let refused = refuse_tokenless(&gate);
+            let tenant = current_settings(&gate).tenant.clone();
+            audit_purge(&gate, &tenant, TOKENLESS_PURGED_ACTION, (refused, 0));
         }
     }
     if old.listen != new.listen {

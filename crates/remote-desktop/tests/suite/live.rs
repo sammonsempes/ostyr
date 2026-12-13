@@ -79,6 +79,11 @@ fn keys_path(dir: &TempDir) -> PathBuf {
 
 
 async fn start_listening(listen: &str, bind: BindFn) -> Result<Live, Box<dyn std::error::Error>> {
+    start_with(listen, bind, "").await
+}
+
+
+async fn start_with(listen: &str, bind: BindFn, extra: &str) -> Result<Live, Box<dyn std::error::Error>> {
     let hbbr = TcpListener::bind((host_ip()?, 0)).await?;
     let dir = tempfile::tempdir()?;
     let now = unix_now();
@@ -90,7 +95,7 @@ async fn start_listening(listen: &str, bind: BindFn) -> Result<Live, Box<dyn std
         &hbbr.local_addr()?.to_string(),
         TENANT,
         &keys_path(&dir).display().to_string(),
-        "",
+        extra,
     );
     let paths = Paths {
         settings: dir.path().join("gate.yaml"),
@@ -141,9 +146,14 @@ fn token(role: Role, session: u8, nonce: u8, tenant: &str) -> Result<String, Box
 
 
 fn frame(role: Role, session: u8, nonce: u8, tenant: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    frame_with_uuid(role, session, nonce, UUID, tenant)
+}
+
+
+fn frame_with_uuid(role: Role, session: u8, nonce: u8, uuid: &str, tenant: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     Ok(frame_of(RequestRelay {
         id: PEER.to_owned(),
-        uuid: UUID.to_owned(),
+        uuid: uuid.to_owned(),
         token: token(role, session, nonce, tenant)?,
         licence_key: "client-key".to_owned(),
         ..RequestRelay::default()
@@ -225,6 +235,50 @@ async fn a_tenant_change_refuses_every_pending_half_under_the_old_tenant_and_ins
     assert_eq!(refusals(&live, TENANT, "wrong_tenant"), 1);
     assert_eq!(pending_count(&live), 0);
     assert!(audit_text(&live)?.contains("remote_desktop.relay.tenant_purged"));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_reload_that_turns_tokenless_off_refuses_the_waiting_viewer_and_keeps_the_device() -> TestResult {
+    let live = start().await?;
+    assert!(!current_config(&live.runtime.settings_engine).allow_tokenless_viewer);
+    rewrite_settings(
+        &live,
+        UNUSED_PORT_TEXT,
+        &hbbr_text(&live)?,
+        TENANT,
+        &keys_path(&live.dir),
+        "allow_tokenless_viewer: true\n",
+    )?;
+    assert!(matches!(reload(&live.runtime.settings_engine), ReloadOutcome::Applied { .. }));
+    assert!(current_config(&live.runtime.settings_engine).allow_tokenless_viewer);
+    let uuid = "0123abcd-4567-89ab-cdef-0123456789ab";
+    let (device_task, _device) = half(&live, &frame_with_uuid(Role::Device, 1, SECOND_NONCE, uuid, TENANT)?, DEVICE_IP).await?;
+    wait_until(|| pending_count(&live) == 1).await;
+    let waiting = frame_of(RequestRelay {
+        id: PEER.to_owned(),
+        uuid: "fedc0123-4567-89ab-cdef-0123456789ab".to_owned(),
+        ..RequestRelay::default()
+    });
+    let (viewer_task, _viewer) = half(&live, &waiting, VIEWER_IP).await?;
+    wait_until(|| live.runtime.gate.pending.lock().unwrap_or_else(PoisonError::into_inner).tokenless.len() == 1).await;
+    rewrite_settings(
+        &live,
+        UNUSED_PORT_TEXT,
+        &hbbr_text(&live)?,
+        TENANT,
+        &keys_path(&live.dir),
+        "allow_tokenless_viewer: false\n",
+    )?;
+    assert!(matches!(reload(&live.runtime.settings_engine), ReloadOutcome::Applied { .. }));
+    guarded(viewer_task).await??;
+    assert_eq!(refusals(&live, TENANT, "tokenless_disabled"), 1);
+    assert_eq!(pending_count(&live), 1);
+    assert!(!current_config(&live.runtime.settings_engine).allow_tokenless_viewer);
+    assert!(audit_text(&live)?.contains("allow_tokenless_viewer"));
+    assert!(audit_text(&live)?.contains("remote_desktop.relay.tokenless_purged"));
+    device_task.abort();
     Ok(())
 }
 

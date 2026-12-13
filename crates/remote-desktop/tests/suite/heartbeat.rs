@@ -453,6 +453,7 @@ fn with_heartbeat(rig: Rig, path: PathBuf) -> Result<Rig, Box<dyn std::error::Er
         keys_path,
         connects,
         upstreams,
+        settings,
         _dir,
     } = rig;
     let mut owned = Arc::try_unwrap(gate).map_err(|_shared| "the gate is shared")?;
@@ -463,6 +464,7 @@ fn with_heartbeat(rig: Rig, path: PathBuf) -> Result<Rig, Box<dyn std::error::Er
         keys_path,
         connects,
         upstreams,
+        settings,
         _dir,
     })
 }
@@ -502,6 +504,7 @@ fn pair_of(rig: &Rig) -> Result<Pair, Box<dyn std::error::Error>> {
     let (viewer, _viewer_far) = client();
     let (device, _device_far) = client();
     Ok(Pair {
+        tokenless: false,
         viewer,
         device,
         viewer_source: VIEWER_IP,

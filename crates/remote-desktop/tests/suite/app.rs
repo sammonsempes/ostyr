@@ -8,6 +8,7 @@ use remote_desktop::app::{
 };
 use remote_desktop::error::AppError;
 use remote_desktop::frame::{decode_request_relay, read_frame_async};
+use remote_desktop::gate::settings_state;
 use remote_desktop::gate::unix_now;
 use remote_desktop::gate_model::Limits;
 use remote_desktop::model::{RelayClaims, RequestRelay, Role};
@@ -161,6 +162,23 @@ fn settings_are_read_once_through_the_ascii_allowlist_and_validated() -> TestRes
     assert!(check_allowlist(b"listen: x\n", "f").is_ok());
     assert!(check_allowlist(b"a\tb", "f").is_err());
     assert!(check_allowlist(b"&anchor", "f").is_err());
+    Ok(())
+}
+
+
+#[test]
+fn the_tokenless_setting_is_a_strict_boolean_that_defaults_to_off() -> TestResult {
+    let upstream = host_socket(UPSTREAM_PORT)?;
+    let absent = env()?;
+    assert!(!read_settings(&absent.paths.settings)?.allow_tokenless_viewer);
+    let allowed = env_with(&settings_text(&upstream, TENANT, "allow_tokenless_viewer: true\n"))?;
+    let settings = read_settings(&allowed.paths.settings)?;
+    assert!(settings.allow_tokenless_viewer);
+    assert_eq!(settings_state(&settings).get("allow_tokenless_viewer").map(String::as_str), Some("true"));
+    let refused = env_with(&settings_text(&upstream, TENANT, "allow_tokenless_viewer: yes please\n"))?;
+    assert!(read_settings(&refused.paths.settings).is_err());
+    let numeric = env_with(&settings_text(&upstream, TENANT, "allow_tokenless_viewer: 1\n"))?;
+    assert!(read_settings(&numeric.paths.settings).is_err());
     Ok(())
 }
 

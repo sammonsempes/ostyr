@@ -412,6 +412,7 @@ async fn the_expiry_removes_only_the_entry_of_its_key_role_and_nonce() -> TestRe
 
 fn pair_for(rig: &Rig, relay_claims: &RelayClaims) -> Result<Pair, Box<dyn std::error::Error>> {
     Ok(Pair {
+        tokenless: false,
         viewer: dead_half(),
         device: dead_half(),
         viewer_source: VIEWER_IP,
