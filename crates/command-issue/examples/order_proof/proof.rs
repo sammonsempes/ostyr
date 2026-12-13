@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 
-const USAGE: &str = "usage: order_proof <pg-settings.yaml> init | concurrent <connections> <total> <agent> | crash <agent> | next <agent>";
+const USAGE: &str = "usage: order_proof <pg-settings.yaml> init | concurrent <connections> <total> <agent> | crash <agent> | next <agent> | sensitive <agent> <out-dir>";
 
 
 const TENANT: &str = "lab";
@@ -95,6 +95,8 @@ async fn issue_many(settings: PathBuf, agent: String, count: u64, sent: Sent) ->
         client: &client,
         keys: &keys,
         pairs: &pairs,
+        release: None,
+        policy: None,
         limits: Limits::default(),
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: DEADLINE,
@@ -158,6 +160,8 @@ async fn crash(settings: &Path, agent: &str) -> Result<(), Box<dyn Error>> {
         client: &client,
         keys: &keys,
         pairs: &pairs,
+        release: None,
+        policy: None,
         limits: Limits::default(),
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: DEADLINE,
@@ -190,6 +194,7 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     match words.as_slice() {
         [settings, "init"] => init(Path::new(settings)).await,
         [settings, "concurrent", connections, total, agent] => concurrent(Path::new(settings), connections.parse()?, total.parse()?, agent).await,
+        [settings, "sensitive", agent, out_dir] => crate::sensitive::issue_sensitive(Path::new(settings), agent, Path::new(out_dir)).await,
         [settings, "crash", agent] => crash(Path::new(settings), agent).await,
         [settings, "next", agent] => {
             let numbers = issue_many(PathBuf::from(settings), (*agent).to_owned(), 1, Arc::new(Mutex::new(Vec::new())))

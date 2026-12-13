@@ -40,6 +40,18 @@ pub const AGENT: &str = "agent1";
 pub const KEY_ID: &str = "routine-1";
 
 
+pub const RELEASE_KEY_ID: &str = "release-1";
+
+
+pub const POLICY_KEY_ID: &str = "policy-1";
+
+
+pub const RELEASE_SEED_BYTE: u8 = 11;
+
+
+pub const POLICY_SEED_BYTE: u8 = 13;
+
+
 pub const START: u64 = 1_000_000;
 
 
@@ -217,6 +229,18 @@ pub fn routine_key(public_key: ed25519_dalek::VerifyingKey) -> TrustedKey {
 }
 
 
+pub fn sensitive_key(public_key: ed25519_dalek::VerifyingKey, action: &str) -> TrustedKey {
+    TrustedKey {
+        class: KeyClass::Sensitive,
+        public_key,
+        not_before: 0,
+        not_after: START * VALID_UNTIL_FACTOR,
+        revoked: false,
+        actions: Some(BTreeSet::from([action.to_owned()])),
+    }
+}
+
+
 pub fn pair_of(byte: u8, key_id: &str) -> Pair {
     let signing_key = SigningKey::from_bytes(&[byte; SEED_LENGTH]);
     Pair {
@@ -234,6 +258,17 @@ pub fn keys_for(pair: &Pair) -> TrustedKeys {
 }
 
 
+pub fn keys_of_all(routine: &Pair, release: &Pair, policy: &Pair) -> TrustedKeys {
+    TrustedKeys {
+        keys: BTreeMap::from([
+            (routine.key_id.clone(), routine_key(routine.public_key)),
+            (release.key_id.clone(), sensitive_key(release.public_key, "update")),
+            (policy.key_id.clone(), sensitive_key(policy.public_key, "change_policy")),
+        ]),
+    }
+}
+
+
 pub struct Rig {
     pub fake: Fake,
     pub script: Arc<Script>,
@@ -241,6 +276,8 @@ pub struct Rig {
     pub client: Client,
     pub keys: TrustedKeys,
     pub pairs: ArcSwap<Pair>,
+    pub release: Option<ArcSwap<Pair>>,
+    pub policy: Option<ArcSwap<Pair>>,
     pub now: Arc<AtomicU64>,
     pub clock: Box<ClockFn>,
     pub refusals: AtomicU64,
@@ -258,6 +295,8 @@ pub async fn rig() -> Result<Rig, Box<dyn Error>> {
     let settings = settings_for(dir.path(), fake.port, &pki.ca_pem)?;
     let client = connect(&settings).await?;
     let pair = pair_of(SEED_BYTE, KEY_ID);
+    let release = pair_of(RELEASE_SEED_BYTE, RELEASE_KEY_ID);
+    let policy = pair_of(POLICY_SEED_BYTE, POLICY_KEY_ID);
     let now = Arc::new(AtomicU64::new(START));
     let clock_source = Arc::clone(&now);
     Ok(Rig {
@@ -265,8 +304,10 @@ pub async fn rig() -> Result<Rig, Box<dyn Error>> {
         script,
         settings,
         client,
-        keys: keys_for(&pair),
+        keys: keys_of_all(&pair, &release, &policy),
         pairs: ArcSwap::from_pointee(pair),
+        release: Some(ArcSwap::from_pointee(release)),
+        policy: Some(ArcSwap::from_pointee(policy)),
         now,
         clock: Box::new(move || clock_source.load(Ordering::SeqCst)),
         refusals: AtomicU64::new(0),
@@ -281,6 +322,8 @@ pub fn order_issuer_with<'a>(rig: &'a Rig, client: &'a Client, hook: &'a HookFn,
         client,
         keys: &rig.keys,
         pairs: &rig.pairs,
+        release: rig.release.as_ref(),
+        policy: rig.policy.as_ref(),
         limits: rig.limits,
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: DEADLINE,

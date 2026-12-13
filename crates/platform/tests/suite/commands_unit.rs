@@ -28,6 +28,12 @@ use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
 
 
+const DIGEST_HEX_LENGTH: usize = 64;
+
+
+const SIGNATURE_LENGTH: usize = 64;
+
+
 const ROUTES: usize = 2;
 
 
@@ -213,8 +219,22 @@ fn each_library_refusal_has_its_fixed_status_and_code() -> TestResult {
 fn the_body_is_counted_before_it_is_parsed_and_only_two_actions_exist() -> TestResult {
     let good = parse_body(br#"{"agent_id":"a1"}"#).map_err(|refusal| refusal.code)?;
     assert_eq!(good.agent_id.as_str(), "a1");
-    assert_eq!(action_text(IssueAction::CollectStatus), "collect_status");
-    assert_eq!(action_text(IssueAction::Ping), "ping");
+    assert_eq!(action_text(&IssueAction::CollectStatus), "collect_status");
+    assert_eq!(action_text(&IssueAction::Ping), "ping");
+    let update = IssueAction::Update {
+        version: "1.2.3".to_owned(),
+        sha256: "0".repeat(DIGEST_HEX_LENGTH),
+        size: 1,
+        release_signature: [0; SIGNATURE_LENGTH],
+    };
+    assert_eq!(action_text(&update), "update");
+    assert_eq!(
+        action_text(&IssueAction::ChangePolicy {
+            version: 1,
+            policy: "a".to_owned()
+        }),
+        "change_policy"
+    );
     assert_eq!(parse_body(&vec![b' '; BODY_LIMIT + 1]).err(), Some(TOO_LARGE));
     let (guard, buffer) = capture();
     assert_eq!(parse_body(&vec![b' '; BODY_LIMIT]).err(), Some(BAD_REQUEST));

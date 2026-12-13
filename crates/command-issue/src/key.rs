@@ -1,5 +1,8 @@
 use crate::error::{KeyRefusal, PairError};
-use crate::limits::{LIFETIME_SECONDS, ROUTINE_ACTIONS, SEED_BYTES, SEED_HEX_BYTES, SEED_READ_CAPACITY, SEED_READ_LIMIT};
+use crate::limits::{
+    ISSUE_LIFETIME_SECONDS, LIFETIME_SECONDS, POLICY_ACTIONS, RELEASE_ACTIONS, ROUTINE_ACTIONS, SEED_BYTES, SEED_HEX_BYTES, SEED_READ_CAPACITY,
+    SEED_READ_LIMIT,
+};
 use agent_command::model::{KeyClass, TrustedKeys};
 use arc_swap::ArcSwap;
 use core_config::secret_file::open_secret;
@@ -12,7 +15,7 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 
-/// The routine signing pair; `SigningKey` prints only its public key in `Debug` and wipes itself on drop.
+/// A signing pair (one per role); `SigningKey` prints only its public key in `Debug` and wipes itself on drop.
 #[derive(Debug, Clone)]
 pub struct Pair {
     pub key_id: String,
@@ -21,13 +24,48 @@ pub struct Pair {
 }
 
 
-/// The key must be the seed's public key, routine, scoped to exactly ping and collect_status, live, and valid for a whole envelope lifetime.
-pub fn check_key(keys: &TrustedKeys, pair: &Pair, now: u64) -> Result<(), KeyRefusal> {
+/// The slot a pair fills: the routine pair signs ping and collect_status, the release pair update, the policy pair change_policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Routine,
+    Release,
+    Policy,
+}
+
+
+pub fn class_of(role: Role) -> KeyClass {
+    match role {
+        Role::Routine => KeyClass::Routine,
+        Role::Release | Role::Policy => KeyClass::Sensitive,
+    }
+}
+
+
+pub fn lifetime_of(role: Role) -> u64 {
+    match role {
+        Role::Routine => LIFETIME_SECONDS,
+        Role::Release | Role::Policy => ISSUE_LIFETIME_SECONDS,
+    }
+}
+
+
+pub fn scope_of(role: Role) -> BTreeSet<String> {
+    let names: &[&str] = match role {
+        Role::Routine => &ROUTINE_ACTIONS,
+        Role::Release => &RELEASE_ACTIONS,
+        Role::Policy => &POLICY_ACTIONS,
+    };
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+
+/// The key must be the seed's public key, of the role's class, scoped to exactly the role's actions, live, and valid for a whole envelope lifetime.
+pub fn check_key(keys: &TrustedKeys, pair: &Pair, now: u64, role: Role) -> Result<(), KeyRefusal> {
     let key = keys.keys.get(&pair.key_id).ok_or(KeyRefusal::UnknownKey)?;
-    let scope: BTreeSet<String> = ROUTINE_ACTIONS.iter().map(|name| (*name).to_owned()).collect();
+    let scope = scope_of(role);
     if key.public_key != pair.public_key {
         Err(KeyRefusal::PublicKeyMismatch)
-    } else if key.class != KeyClass::Routine {
+    } else if key.class != class_of(role) {
         Err(KeyRefusal::WrongClass)
     } else if key.actions.as_ref() != Some(&scope) {
         Err(KeyRefusal::WrongScope)
@@ -35,7 +73,7 @@ pub fn check_key(keys: &TrustedKeys, pair: &Pair, now: u64) -> Result<(), KeyRef
         Err(KeyRefusal::Revoked)
     } else if key.not_before > now {
         Err(KeyRefusal::NotYetValid)
-    } else if now.checked_add(LIFETIME_SECONDS).is_none_or(|end| end > key.not_after) {
+    } else if now.checked_add(lifetime_of(role)).is_none_or(|end| end > key.not_after) {
         Err(KeyRefusal::ExpiresTooSoon)
     } else {
         Ok(())
@@ -67,7 +105,7 @@ pub fn read_seed(path: &Path) -> Result<Zeroizing<[u8; SEED_BYTES]>, PairError> 
 }
 
 
-pub fn load_pair(seed_file: &Path, key_id: &str, keys: &TrustedKeys, now: u64) -> Result<Pair, PairError> {
+pub fn load_pair(seed_file: &Path, key_id: &str, keys: &TrustedKeys, now: u64, role: Role) -> Result<Pair, PairError> {
     let seed = read_seed(seed_file)?;
     let signing_key = SigningKey::from_bytes(&seed);
     let pair = Pair {
@@ -75,14 +113,14 @@ pub fn load_pair(seed_file: &Path, key_id: &str, keys: &TrustedKeys, now: u64) -
         public_key: signing_key.verifying_key(),
         signing_key,
     };
-    check_key(keys, &pair, now).map_err(PairError::Key)?;
+    check_key(keys, &pair, now, role).map_err(PairError::Key)?;
     Ok(pair)
 }
 
 
 /// Reads the seed again and swaps the pair only when every key check passes; on a refusal the old pair stays.
-pub fn swap_pair(holder: &ArcSwap<Pair>, seed_file: &Path, key_id: &str, keys: &TrustedKeys, now: u64) -> Result<(), PairError> {
-    let pair = load_pair(seed_file, key_id, keys, now)?;
+pub fn swap_pair(holder: &ArcSwap<Pair>, seed_file: &Path, key_id: &str, keys: &TrustedKeys, now: u64, role: Role) -> Result<(), PairError> {
+    let pair = load_pair(seed_file, key_id, keys, now, role)?;
     holder.store(Arc::new(pair));
     Ok(())
 }

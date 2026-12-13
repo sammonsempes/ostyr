@@ -2,7 +2,7 @@ use crate::support::{keys_for, pair_of, routine_key, write_secret, KEY_ID, SEED_
 use crate::types::KeyChange;
 use agent_command::model::{KeyClass, TrustedKeys};
 use command_issue::error::{KeyRefusal, PairError};
-use command_issue::key::{check_key, decode_seed, load_pair, pair_state, read_seed, swap_pair, Pair};
+use command_issue::key::{check_key, decode_seed, load_pair, pair_state, read_seed, swap_pair, Pair, Role};
 use command_issue::limits::LIFETIME_SECONDS;
 use data_encoding::{BASE64 as BASE64_STANDARD, HEXLOWER};
 use std::collections::{BTreeMap, BTreeSet};
@@ -82,7 +82,7 @@ fn keys_with(change: impl Fn(&mut agent_command::model::TrustedKey)) -> (Pair, T
 #[test]
 fn the_scoped_routine_key_is_accepted() -> Result<(), Box<dyn Error>> {
     let pair = pair_of(SEED_BYTE, KEY_ID);
-    check_key(&keys_for(&pair), &pair, START)?;
+    check_key(&keys_for(&pair), &pair, START, Role::Routine)?;
     Ok(())
 }
 
@@ -109,19 +109,22 @@ fn every_key_refusal_is_named() -> Result<(), Box<dyn Error>> {
     ];
     cases.iter().try_for_each(|(expected, change)| {
         let (pair, keys) = keys_with(change);
-        let refusal = check_key(&keys, &pair, START).err().ok_or("accepted")?;
+        let refusal = check_key(&keys, &pair, START, Role::Routine).err().ok_or("accepted")?;
         assert_eq!(&refusal, expected);
         assert!(!refusal.to_string().is_empty());
         Ok::<(), Box<dyn Error>>(())
     })?;
     let pair = pair_of(SEED_BYTE, "unknown");
     assert_eq!(
-        check_key(&keys_for(&pair_of(SEED_BYTE, KEY_ID)), &pair, START),
+        check_key(&keys_for(&pair_of(SEED_BYTE, KEY_ID)), &pair, START, Role::Routine),
         Err(KeyRefusal::UnknownKey)
     );
     let (pair_last, keys_last) = keys_with(|key| key.not_after = START + LIFETIME_SECONDS);
-    check_key(&keys_last, &pair_last, START)?;
-    assert_eq!(check_key(&keys_last, &pair_last, u64::MAX), Err(KeyRefusal::ExpiresTooSoon));
+    check_key(&keys_last, &pair_last, START, Role::Routine)?;
+    assert_eq!(
+        check_key(&keys_last, &pair_last, u64::MAX, Role::Routine),
+        Err(KeyRefusal::ExpiresTooSoon)
+    );
     Ok(())
 }
 
@@ -194,7 +197,7 @@ fn the_pair_loads_only_when_the_key_checks_pass_and_never_prints_the_seed() -> R
     let dir = tempdir()?;
     let path = seed_file(dir.path(), "ok.seed", &format!("{}\n", seed_hex(SEED_BYTE)))?;
     let pair = pair_of(SEED_BYTE, KEY_ID);
-    let loaded = load_pair(&path, KEY_ID, &keys_for(&pair), START)?;
+    let loaded = load_pair(&path, KEY_ID, &keys_for(&pair), START, Role::Routine)?;
     assert_eq!(loaded.public_key, pair.public_key);
     let shown = format!("{loaded:?} {:?}", pair_state(&loaded));
     assert!(!shown.contains(&seed_hex(SEED_BYTE)), "{shown}");
@@ -208,12 +211,12 @@ fn the_pair_loads_only_when_the_key_checks_pass_and_never_prints_the_seed() -> R
         let text = format!("{error} {error:?}");
         assert!(!text.contains(&decimal) && !text.contains(&base64) && !text.contains(&seed_hex(SEED_BYTE)));
     });
-    let missing = load_pair(&dir.path().join("absent.seed"), KEY_ID, &keys_for(&pair), START)
+    let missing = load_pair(&dir.path().join("absent.seed"), KEY_ID, &keys_for(&pair), START, Role::Routine)
         .err()
         .ok_or("loaded")?;
     assert!(matches!(missing, PairError::Open(_)), "{missing}");
     let (_, revoked) = keys_with(|key| key.revoked = true);
-    let error = load_pair(&path, KEY_ID, &revoked, START).err().ok_or("accepted")?;
+    let error = load_pair(&path, KEY_ID, &revoked, START, Role::Routine).err().ok_or("accepted")?;
     assert!(matches!(error, PairError::Key(KeyRefusal::Revoked)), "{error}");
     assert!(chain(&error).contains("commands.key_id"));
     Ok(())
@@ -249,10 +252,12 @@ fn a_valid_swap_signs_with_the_new_key_and_a_refused_swap_keeps_the_old_one() ->
     };
     let new_seed = seed_file(dir.path(), "new.seed", &seed_hex(OTHER_SEED_BYTE))?;
     let wrong_seed = seed_file(dir.path(), "wrong.seed", &seed_hex(SEED_BYTE + SLACK_BYTE))?;
-    let refused = swap_pair(&holder, &wrong_seed, "routine-2", &both, START).err().ok_or("swapped")?;
+    let refused = swap_pair(&holder, &wrong_seed, "routine-2", &both, START, Role::Routine)
+        .err()
+        .ok_or("swapped")?;
     assert!(matches!(refused, PairError::Key(KeyRefusal::PublicKeyMismatch)), "{refused}");
     assert_eq!(holder.load().public_key, old.public_key);
-    swap_pair(&holder, &new_seed, "routine-2", &both, START)?;
+    swap_pair(&holder, &new_seed, "routine-2", &both, START, Role::Routine)?;
     let current: Arc<Pair> = holder.load_full();
     assert_eq!(current.public_key, new.public_key);
     assert_eq!(current.key_id, "routine-2");
