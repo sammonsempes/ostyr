@@ -1,7 +1,9 @@
 use crate::common::types::Failure;
 use crate::support::{kill_host, limits, runner_uid, Fixture};
+use connector_manifest::egress_run::PooledEgress;
 use connector_manifest::pool::{open_pool, Pool, PoolConfig, IPC_TABLES, MAX_PROC_ENTRIES};
 use connector_manifest::pooled::{system_pooled_host, PooledHost, PooledSpec};
+use connector_manifest::proxy::{default_limits, system_egress_host};
 use serde_json::value::RawValue;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -52,10 +54,14 @@ pub const POLL_ATTEMPTS: usize = 600;
 pub const POLL_STEP_MILLISECONDS: u64 = 20;
 
 
+pub const TRAVERSABLE: u32 = 0o711;
+
+
 /// A private pool environment: a lease directory, a tmpfs work root, injected account and kernel tables.
 pub struct Env {
     pub dir: TempDir,
     pub work: TempDir,
+    pub egress: TempDir,
     pub config: PoolConfig,
 }
 
@@ -92,6 +98,8 @@ pub fn env(base: u32, size: u32) -> Result<Env, Failure> {
     fs::write(dir.path().join("key-users"), KEY_USERS)?;
     let work = tempfile::tempdir_in(SHM_DIRECTORY)?;
     set_mode(work.path(), PRIVATE)?;
+    let egress = tempfile::tempdir_in(SHM_DIRECTORY)?;
+    set_mode(egress.path(), TRAVERSABLE)?;
     let config = PoolConfig {
         base,
         size,
@@ -107,7 +115,7 @@ pub fn env(base: u32, size: u32) -> Result<Env, Failure> {
         sysvipc_dir: ipc,
         key_users: dir.path().join("key-users"),
     };
-    Ok(Env { dir, work, config })
+    Ok(Env { dir, work, egress, config })
 }
 
 
@@ -121,13 +129,21 @@ pub fn pool_of(env: &Env) -> Result<Pool, Failure> {
 }
 
 
-pub fn pooled_host() -> PooledHost {
-    let mut host = system_pooled_host(runner_uid());
+pub fn pooled_host(environment: &Env) -> Result<PooledHost, Failure> {
+    let mut host = system_pooled_host(runner_uid())?;
+    host.run.netns = None;
+    host.egress = PooledEgress {
+        root: environment.egress.path().to_path_buf(),
+        networks: environment.dir.path().join("private-networks.txt"),
+        host: system_egress_host(),
+        limits: default_limits(),
+        own: Vec::new(),
+    };
     host.run.kill = connector_manifest::kill::KillHost {
         signal: host.run.kill.signal,
         ..kill_host()
     };
-    host
+    Ok(host)
 }
 
 

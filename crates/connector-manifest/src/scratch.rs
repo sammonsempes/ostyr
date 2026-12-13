@@ -143,6 +143,7 @@ pub fn cleanup_plan(find: &Path, setpriv: &Path, lease: &Lease, scratch: &Scratc
         },
         directory: scratch.path.clone(),
         setpriv: setpriv.to_path_buf(),
+        unshare: None,
     }
 }
 

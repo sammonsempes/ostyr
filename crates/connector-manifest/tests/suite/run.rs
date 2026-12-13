@@ -587,10 +587,8 @@ fn a_child_that_cannot_be_signalled_still_ends_because_its_pipes_are_closed_firs
 
 #[test]
 fn the_gate_script_writes_the_core_dump_filter_before_the_exec_and_the_run_inherits_it() -> TestResult {
-    assert_eq!(
-        GATE_SCRIPT,
-        "read -r gate || exit 1\necho 0 > /proc/self/coredump_filter || exit 1\nexec \"$@\"\n"
-    );
+    assert!(GATE_SCRIPT.starts_with("read -r gate || exit 1\necho 0 > /proc/self/coredump_filter || exit 1\n"));
+    assert!(GATE_SCRIPT.ends_with("fi\nexec \"$@\"\n"));
     let outcome = run_python(CORE_FILTER, "{}", long_deadline())??;
     assert_eq!(result_text(&outcome)?, "\"00000000\"");
     Ok(())

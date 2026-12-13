@@ -195,10 +195,11 @@ pub fn rig(base: u32, size: u32) -> Result<Rig, Failure> {
 
 pub fn rig_in(environment: Env) -> Result<Rig, Failure> {
     let pool = pool_of(&environment)?;
+    let host = pooled_host(&environment)?;
     Ok(Rig {
         environment,
         pool,
-        host: pooled_host(),
+        host,
         parent: own_cgroup_root()?,
     })
 }
@@ -551,6 +552,7 @@ fn the_setpriv_launcher_builds_the_pinned_argument_vector_with_numeric_ids() -> 
         },
         directory: "/work".into(),
         setpriv: "/x/setpriv".into(),
+        unshare: None,
     };
     let command = connector_manifest::pooled::setpriv_launch(&plan);
     assert_eq!(command.get_program(), "/x/setpriv");
@@ -575,7 +577,7 @@ fn the_setpriv_launcher_builds_the_pinned_argument_vector_with_numeric_ids() -> 
 
 #[test]
 fn the_production_host_is_the_setpriv_chain_with_the_pinned_paths() -> TestResult {
-    let host = connector_manifest::pooled::system_pooled_host(FAKE_RUNNER_UID);
+    let host = connector_manifest::pooled::system_pooled_host(FAKE_RUNNER_UID)?;
     assert_eq!(host.run.runner_uid, FAKE_RUNNER_UID);
     assert_eq!(host.run.programs.setpriv, Path::new("/usr/bin/setpriv"));
     assert_eq!(host.run.kill.killer, Path::new("/usr/bin/kill"));
@@ -611,7 +613,7 @@ impl Drop for ReapOnDrop {
 
 #[test]
 fn the_production_signaller_kills_a_process_of_the_run_uid_without_cap_kill() -> TestResult {
-    let host = connector_manifest::pooled::system_pooled_host(FAKE_RUNNER_UID);
+    let host = connector_manifest::pooled::system_pooled_host(FAKE_RUNNER_UID)?;
     let leaf = tempfile::tempdir()?;
     let directory = fs::File::open(leaf.path())?;
     let mut command = std::process::Command::new("/bin/sleep");

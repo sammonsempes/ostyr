@@ -96,6 +96,7 @@ version: 0.1.0
 publisher: 'acme'
 entry: 'connector'
 runtime: native
+egress: []
 rights: []
 actions:
   - name: 'listpets'

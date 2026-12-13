@@ -175,6 +175,8 @@ pub struct Manifest {
     pub actions: Vec<ActionSpec>,
     #[serde(deserialize_with = "crate::bounded::config")]
     pub config: Vec<ConfigField>,
+    #[serde(default, deserialize_with = "crate::bounded::egress")]
+    pub egress: Vec<String>,
 }
 
 
