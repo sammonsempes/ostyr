@@ -178,9 +178,15 @@ pub fn check_key(key: &TrustedKey, now: u64) -> Result<(), CommandError> {
 
 
 pub fn check_signature(key: &TrustedKey, envelope: &Envelope) -> Result<(), CommandError> {
-    let bytes = <[u8; SIGNATURE_LENGTH]>::try_from(envelope.signature.as_slice()).map_err(|_| CommandError::BadSignature)?;
+    check_detached(key, &signing_message(&envelope.command), &envelope.signature)
+}
+
+
+/// `verify_strict` of `signature` over exactly `message`; the command context is the caller's business.
+pub fn check_detached(key: &TrustedKey, message: &[u8], signature: &[u8]) -> Result<(), CommandError> {
+    let bytes = <[u8; SIGNATURE_LENGTH]>::try_from(signature).map_err(|_| CommandError::BadSignature)?;
     key.public_key
-        .verify_strict(&signing_message(&envelope.command), &Signature::from_bytes(&bytes))
+        .verify_strict(message, &Signature::from_bytes(&bytes))
         .map_err(|_| CommandError::BadSignature)
 }
 
