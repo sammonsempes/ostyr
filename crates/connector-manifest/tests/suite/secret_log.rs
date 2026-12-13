@@ -1,7 +1,7 @@
 use crate::common::types::{Failure, TestResult};
 use crate::pool_support::{set_mode, OPEN};
 use crate::pooled::rig;
-use crate::support::{long_deadline, params, python_fixture, token_secret};
+use crate::support::{long_deadline, params, python_fixture, run_base, token_secret};
 use connector_manifest::error::ConnectorError;
 use connector_manifest::pooled::run_pooled;
 use std::fs;
@@ -9,7 +9,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
 
-const BASE: u32 = 60_600;
+const BASE_OFFSET: u32 = 600;
+
+
+fn base_uid() -> u32 {
+    run_base(BASE_OFFSET)
+}
 
 
 const FOUR_UIDS: u32 = 4;
@@ -68,7 +73,7 @@ pub fn ensure_capture() -> Result<&'static PathBuf, Failure> {
 #[test]
 fn a_secret_reaches_no_log_line_and_no_error_on_any_path() -> TestResult {
     let path = ensure_capture()?;
-    let mut rig = rig(BASE, FOUR_UIDS)?;
+    let mut rig = rig(base_uid(), FOUR_UIDS)?;
     let package = python_fixture(STDERR_AND_FAIL)?;
     let value = params("{}")?;
     let secrets = vec![token_secret(MARKER)];

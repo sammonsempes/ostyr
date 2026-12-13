@@ -2,7 +2,7 @@ use crate::common::types::{Failure, TestResult};
 use crate::pool_support::{env, pool_of, Env};
 use crate::pooled::{rig, Rig};
 use crate::proxy_support::{echo_server, PUBLIC};
-use crate::support::{egress_fixture, generated_name, kill_host, long_deadline, params, runner_uid, short_deadline};
+use crate::support::{egress_fixture, generated_name, kill_host, long_deadline, params, run_base, runner_uid, short_deadline};
 use connector_manifest::code_dir::copy_package;
 use connector_manifest::egress_run::{
     bind_socket, check_netns_support, create_egress_dir, create_egress_dir_with, finish_egress, policy_of, probe_chain, report_line, socket_path,
@@ -25,7 +25,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 
-const BASE: u32 = 60_700;
+const BASE_OFFSET: u32 = 700;
+
+
+fn base_uid() -> u32 {
+    run_base(BASE_OFFSET)
+}
 
 
 const FOUR_UIDS: u32 = 4;
@@ -110,7 +115,12 @@ const PIN_UID: u32 = 59001;
 const PIN_GID: u32 = 59002;
 
 
-const STUB_UID: u32 = BASE + 50;
+const STUB_OFFSET: u32 = 50;
+
+
+fn stub_uid() -> u32 {
+    base_uid() + STUB_OFFSET
+}
 
 
 const SIGNED_PORT: u16 = 8443;
@@ -185,7 +195,7 @@ fn entries(path: &Path) -> Result<usize, Failure> {
 
 #[test]
 fn a_declared_host_is_proxied_end_to_end_and_an_undeclared_one_is_refused_with_the_socket_unreachable_for_removal() -> TestResult {
-    let mut rig = rig(BASE, FOUR_UIDS)?;
+    let mut rig = rig(base_uid(), FOUR_UIDS)?;
     let _echo = injected(&mut rig, PUBLIC)?;
     let package = egress_fixture(CONNECTOR, "['api.example.com']")?;
     let value_params = params("{\"egress\": [\"other.example.com\"]}")?;
@@ -202,7 +212,11 @@ fn a_declared_host_is_proxied_end_to_end_and_an_undeclared_one_is_refused_with_t
     assert_eq!(at(&seen, "unlink"), "PermissionError", "the run cannot remove its own socket");
     assert_eq!(
         at(&seen, "proxy"),
-        format!("unix:{}/egress-{BASE}/proxy.sock", rig.environment.egress.path().display())
+        format!(
+            "unix:{}/egress-{base}/proxy.sock",
+            rig.environment.egress.path().display(),
+            base = base_uid()
+        )
     );
     assert_eq!(outcome.egress.not_declared, 1);
     assert_eq!(outcome.egress.relayed_bytes, SHAPED_BYTES);
@@ -214,7 +228,7 @@ fn a_declared_host_is_proxied_end_to_end_and_an_undeclared_one_is_refused_with_t
 
 #[test]
 fn an_empty_list_gives_no_network_at_all() -> TestResult {
-    let mut rig = rig(BASE + FOUR_UIDS, FOUR_UIDS)?;
+    let mut rig = rig(base_uid() + FOUR_UIDS, FOUR_UIDS)?;
     let _echo = injected(&mut rig, PUBLIC)?;
     let package = egress_fixture(CONNECTOR, "[]")?;
     let value_params = params("{}")?;
@@ -229,7 +243,7 @@ fn an_empty_list_gives_no_network_at_all() -> TestResult {
 
 #[test]
 fn a_denied_address_never_reaches_the_connector_of_the_proxy() -> TestResult {
-    let mut rig = rig(BASE + FOUR_UIDS * SLOT_2, FOUR_UIDS)?;
+    let mut rig = rig(base_uid() + FOUR_UIDS * SLOT_2, FOUR_UIDS)?;
     let _echo = injected(&mut rig, "169.254.169.254")?;
     let package = egress_fixture(CONNECTOR, "['api.example.com']")?;
     let value_params = params("{}")?;
@@ -243,7 +257,7 @@ fn a_denied_address_never_reaches_the_connector_of_the_proxy() -> TestResult {
 
 #[test]
 fn a_bad_operator_file_refuses_the_run_before_any_lease() -> TestResult {
-    let rig = rig(BASE + FOUR_UIDS * SLOT_3, FOUR_UIDS)?;
+    let rig = rig(base_uid() + FOUR_UIDS * SLOT_3, FOUR_UIDS)?;
     fs::write(&rig.host.egress.networks, "# nope\n")?;
     let package = egress_fixture(CONNECTOR, "[]")?;
     let value_params = params("{}")?;
@@ -251,14 +265,14 @@ fn a_bad_operator_file_refuses_the_run_before_any_lease() -> TestResult {
     let refused = run_pooled(&spec, &rig.host, &rig.pool).err().ok_or("the run was served")?;
     assert!(matches!(refused, ConnectorError::PrivateNetworksInvalid { .. }), "{refused:?}");
     assert_eq!(crate::pool_support::work_entries(&rig.environment)?, 0);
-    assert!(!crate::pool_support::marker_exists(&rig.environment, BASE + FOUR_UIDS * SLOT_3));
+    assert!(!crate::pool_support::marker_exists(&rig.environment, base_uid() + FOUR_UIDS * SLOT_3));
     Ok(())
 }
 
 
 #[test]
 fn an_operator_file_that_lifts_the_private_range_lets_that_range_through() -> TestResult {
-    let mut rig = rig(BASE + FOUR_UIDS * SLOT_4, FOUR_UIDS)?;
+    let mut rig = rig(base_uid() + FOUR_UIDS * SLOT_4, FOUR_UIDS)?;
     let _echo = injected(&mut rig, "10.9.8.7")?;
     let package = egress_fixture(CONNECTOR, "['api.example.com']")?;
     let value_params = params("{}")?;
@@ -282,7 +296,7 @@ fn lease_of(environment: &Env) -> Result<(Pool, connector_manifest::pool::Lease)
 
 #[test]
 fn the_socket_directory_is_private_to_the_runner_and_the_run_group() -> TestResult {
-    let environment = env(BASE + FOUR_UIDS * SLOT_5, FOUR_UIDS)?;
+    let environment = env(base_uid() + FOUR_UIDS * SLOT_5, FOUR_UIDS)?;
     let (_pool, lease) = lease_of(&environment)?;
     let dir = create_egress_dir(environment.egress.path(), runner_uid(), &lease)?;
     let listener = bind_socket(&dir, &lease)?;
@@ -343,7 +357,7 @@ const FALSE: &str = "/bin/false";
 
 #[test]
 fn the_chain_is_pinned_in_the_argument_vector_and_in_the_setpriv_launcher() -> TestResult {
-    let mut rig = rig(BASE + FOUR_UIDS * SLOT_6, FOUR_UIDS)?;
+    let mut rig = rig(base_uid() + FOUR_UIDS * SLOT_6, FOUR_UIDS)?;
     let netns = system_netns_host();
     rig.host.run.netns = Some(netns.clone());
     let package = egress_fixture(CONNECTOR, "[]")?;
@@ -428,7 +442,7 @@ fn the_chain_is_pinned_in_the_argument_vector_and_in_the_setpriv_launcher() -> T
 
 #[test]
 fn the_request_names_the_proxy_the_connector_must_use() -> TestResult {
-    let mut rig = rig(BASE + FOUR_UIDS * SLOT_7, FOUR_UIDS)?;
+    let mut rig = rig(base_uid() + FOUR_UIDS * SLOT_7, FOUR_UIDS)?;
     assert_eq!(proxy_text(&rig.host, Path::new("/x/proxy.sock")), "unix:/x/proxy.sock");
     rig.host.run.netns = Some(system_netns_host());
     assert_eq!(proxy_text(&rig.host, Path::new("/x/proxy.sock")), "http://127.0.0.1:3128");
@@ -450,7 +464,7 @@ fn marker_run(rig: &Rig, marker: &Path) -> Result<Result<connector_manifest::poo
 
 #[test]
 fn a_chain_that_does_not_start_is_netns_unavailable_and_the_connector_never_runs() -> TestResult {
-    let mut rig = rig(BASE + FOUR_UIDS * SLOT_8, FOUR_UIDS)?;
+    let mut rig = rig(base_uid() + FOUR_UIDS * SLOT_8, FOUR_UIDS)?;
     let marker = rig.environment.egress.path().join("ran");
     chain_host(&mut rig, FALSE, IP);
     let refused = marker_run(&rig, &marker)?.err().ok_or("the run succeeded")?;
@@ -476,7 +490,7 @@ fn install_script(path: &Path, text: &str) -> TestResult {
 
 #[test]
 fn a_connector_that_fails_on_a_chain_that_starts_stays_a_connector_failure() -> TestResult {
-    let mut rig = rig(BASE + FOUR_UIDS * SLOT_9, FOUR_UIDS)?;
+    let mut rig = rig(base_uid() + FOUR_UIDS * SLOT_9, FOUR_UIDS)?;
     let scripts = tempfile::tempdir()?;
     let skipping = scripts.path().join("skip-unshare");
     install_script(&skipping, "#!/bin/sh\nwhile [ \"$1\" != \"--\" ]; do shift; done\nshift\nexec \"$@\"\n")?;
@@ -509,8 +523,8 @@ fn probe_via(launch: connector_manifest::types::LaunchFn, unshare: &str, deadlin
         Path::new("/usr/bin/setpriv"),
         &kill_host(),
         RunAs {
-            uid: STUB_UID,
-            gid: STUB_UID,
+            uid: stub_uid(),
+            gid: stub_uid(),
         },
         deadline,
     )
@@ -537,8 +551,8 @@ fn probe_with(unshare: &str, ip: &str, deadline: Duration) -> Result<(), Connect
         Path::new("/usr/bin/setpriv"),
         &kill_host(),
         RunAs {
-            uid: STUB_UID,
-            gid: STUB_UID,
+            uid: stub_uid(),
+            gid: stub_uid(),
         },
         deadline,
     )
@@ -547,7 +561,7 @@ fn probe_with(unshare: &str, ip: &str, deadline: Duration) -> Result<(), Connect
 
 #[test]
 fn the_start_check_runs_the_chain_once_and_refuses_a_host_where_it_fails() -> TestResult {
-    let environment = env(BASE + FOUR_UIDS * SLOT_10, FOUR_UIDS)?;
+    let environment = env(base_uid() + FOUR_UIDS * SLOT_10, FOUR_UIDS)?;
     let pool = pool_of(&environment)?;
     let working = NetnsHost {
         unshare: PathBuf::from(TRUE),
@@ -622,7 +636,7 @@ fn failing_preparation(
 
 #[test]
 fn a_directory_that_cannot_be_prepared_is_removed_again_and_a_stuck_removal_is_logged() -> TestResult {
-    let environment = env(BASE + FOUR_UIDS * SLOT_12, FOUR_UIDS)?;
+    let environment = env(base_uid() + FOUR_UIDS * SLOT_12, FOUR_UIDS)?;
     let (_pool, lease) = lease_of(&environment)?;
     let refused = create_egress_dir_with(environment.egress.path(), runner_uid(), &lease, failing_preparation);
     assert!(matches!(refused, Err(ConnectorError::Invalid { .. })));
@@ -678,7 +692,7 @@ fn the_policy_and_the_report_carry_the_signed_list_and_counts_only() -> TestResu
 
 #[test]
 fn a_started_proxy_serves_its_socket_and_finishing_removes_everything() -> TestResult {
-    let mut rig = rig(BASE + FOUR_UIDS * SLOT_11, FOUR_UIDS)?;
+    let mut rig = rig(base_uid() + FOUR_UIDS * SLOT_11, FOUR_UIDS)?;
     let _echo = injected(&mut rig, PUBLIC)?;
     let lease = allocate(&rig.pool)?;
     let policy = policy_of(&egress_fixture(CONNECTOR, "['api.example.com']")?.verified, Vec::new(), &[]);
@@ -708,7 +722,7 @@ fn a_started_proxy_serves_its_socket_and_finishing_removes_everything() -> TestR
 
 #[test]
 fn a_run_whose_socket_directory_cannot_be_made_is_refused_and_cleaned() -> TestResult {
-    let mut rig = rig(BASE + FOUR_UIDS * SLOT_13, FOUR_UIDS)?;
+    let mut rig = rig(base_uid() + FOUR_UIDS * SLOT_13, FOUR_UIDS)?;
     rig.host.egress.root = PathBuf::from("/nonexistent/egress");
     let marker = rig.environment.egress.path().join("ran");
     let refused = marker_run(&rig, &marker)?.err().ok_or("the run was served")?;

@@ -3,7 +3,7 @@ use crate::pool_support::{
     env, marker_exists, pool_of, pooled_host, pooled_spec, set_mode, work_entries, Env, OPEN, POLL_ATTEMPTS, POLL_STEP_MILLISECONDS, PRIVATE, SHARED,
     SHM_HEADER,
 };
-use crate::support::{long_deadline, own_cgroup_root, params, processes_with, python_fixture, short_deadline, token_secret, ParentCgroup};
+use crate::support::{long_deadline, own_cgroup_root, params, processes_with, python_fixture, run_base, short_deadline, token_secret, ParentCgroup};
 use connector_manifest::error::ConnectorError;
 use connector_manifest::pool::Pool;
 use connector_manifest::pooled::{run_pooled, PooledHost, PooledOutcome};
@@ -19,7 +19,12 @@ use std::thread;
 use std::time::Duration;
 
 
-const BASE: u32 = 60_200;
+const BASE_OFFSET: u32 = 200;
+
+
+fn base_uid() -> u32 {
+    run_base(BASE_OFFSET)
+}
 
 
 const ARGUMENTS_LINE: usize = 2;
@@ -55,52 +60,132 @@ const PLAN_GID: u32 = 59_002;
 const FAKE_RUNNER_UID: u32 = 7;
 
 
-const SYSV_THIRD_UID: u32 = 60_282;
+const SYSV_THIRD_UID_OFFSET: u32 = 282;
 
 
-const BARRIER_BASE: u32 = 60210;
+fn sysv_third_uid() -> u32 {
+    run_base(SYSV_THIRD_UID_OFFSET)
+}
 
 
-const NEVER_ENDS_BASE: u32 = 60220;
+const BARRIER_BASE_OFFSET: u32 = 210;
 
 
-const FAILED_RUN_BASE: u32 = 60230;
+fn barrier_base() -> u32 {
+    run_base(BARRIER_BASE_OFFSET)
+}
 
 
-const HOSTILE_BASE: u32 = 60240;
+const NEVER_ENDS_BASE_OFFSET: u32 = 220;
 
 
-const SLOW_FIND_BASE: u32 = 60250;
+fn never_ends_base() -> u32 {
+    run_base(NEVER_ENDS_BASE_OFFSET)
+}
 
 
-const FAILING_FIND_BASE: u32 = 60260;
+const FAILED_RUN_BASE_OFFSET: u32 = 230;
 
 
-const UNTRUSTED_FIND_BASE: u32 = 60263;
+fn failed_run_base() -> u32 {
+    run_base(FAILED_RUN_BASE_OFFSET)
+}
 
 
-const UNLAUNCHABLE_BASE: u32 = 60266;
+const HOSTILE_BASE_OFFSET: u32 = 240;
 
 
-const LEFTOVER_BASE: u32 = 60270;
+fn hostile_base() -> u32 {
+    run_base(HOSTILE_BASE_OFFSET)
+}
 
 
-const SYSV_BASE: u32 = 60280;
+const SLOW_FIND_BASE_OFFSET: u32 = 250;
 
 
-const KILL_FAILS_BASE: u32 = 60290;
+fn slow_find_base() -> u32 {
+    run_base(SLOW_FIND_BASE_OFFSET)
+}
 
 
-const SECRET_REFUSED_BASE: u32 = 60300;
+const FAILING_FIND_BASE_OFFSET: u32 = 260;
 
 
-const LIMITS_BASE: u32 = 60310;
+fn failing_find_base() -> u32 {
+    run_base(FAILING_FIND_BASE_OFFSET)
+}
 
 
-const RECORDING_BASE: u32 = 60320;
+const UNTRUSTED_FIND_BASE_OFFSET: u32 = 263;
 
 
-const MARKER_FAILS_BASE: u32 = 60330;
+fn untrusted_find_base() -> u32 {
+    run_base(UNTRUSTED_FIND_BASE_OFFSET)
+}
+
+
+const UNLAUNCHABLE_BASE_OFFSET: u32 = 266;
+
+
+fn unlaunchable_base() -> u32 {
+    run_base(UNLAUNCHABLE_BASE_OFFSET)
+}
+
+
+const LEFTOVER_BASE_OFFSET: u32 = 270;
+
+
+fn leftover_base() -> u32 {
+    run_base(LEFTOVER_BASE_OFFSET)
+}
+
+
+const SYSV_BASE_OFFSET: u32 = 280;
+
+
+fn sysv_base() -> u32 {
+    run_base(SYSV_BASE_OFFSET)
+}
+
+
+const KILL_FAILS_BASE_OFFSET: u32 = 290;
+
+
+fn kill_fails_base() -> u32 {
+    run_base(KILL_FAILS_BASE_OFFSET)
+}
+
+
+const SECRET_REFUSED_BASE_OFFSET: u32 = 300;
+
+
+fn secret_refused_base() -> u32 {
+    run_base(SECRET_REFUSED_BASE_OFFSET)
+}
+
+
+const LIMITS_BASE_OFFSET: u32 = 310;
+
+
+fn limits_base() -> u32 {
+    run_base(LIMITS_BASE_OFFSET)
+}
+
+
+const RECORDING_BASE_OFFSET: u32 = 320;
+
+
+fn recording_base() -> u32 {
+    run_base(RECORDING_BASE_OFFSET)
+}
+
+
+const MARKER_FAILS_BASE_OFFSET: u32 = 330;
+
+
+fn marker_fails_base() -> u32 {
+    run_base(MARKER_FAILS_BASE_OFFSET)
+}
 
 
 const MARKER: &str = "pooled-secret-marker-5521";
@@ -216,7 +301,7 @@ fn run_code(rig: &Rig, code: &str, params_text: &str, deadline: Duration) -> Res
 
 #[test]
 fn a_pooled_run_drops_every_privilege_and_works_in_its_own_scratch_directory() -> TestResult {
-    let rig = rig(BASE, FOUR_UIDS)?;
+    let rig = rig(base_uid(), FOUR_UIDS)?;
     let package = python_fixture(INSPECT)?;
     let secrets = vec![token_secret(MARKER)];
     let value = params("{}")?;
@@ -225,13 +310,13 @@ fn a_pooled_run_drops_every_privilege_and_works_in_its_own_scratch_directory() -
     let outcome = run_pooled(&spec, &rig.host, &rig.pool)?;
     assert!(!outcome.cleanup_failed);
     let seen = value_of(&outcome)?;
-    assert_eq!(at(&seen, "/uid"), BASE);
-    assert_eq!(at(&seen, "/gid"), BASE);
-    assert_eq!(at(&seen, "/euid"), BASE);
+    assert_eq!(at(&seen, "/uid"), base_uid());
+    assert_eq!(at(&seen, "/gid"), base_uid());
+    assert_eq!(at(&seen, "/euid"), base_uid());
     assert_eq!(at(&seen, "/groups"), serde_json::json!([]));
     let zero = serde_json::json!(["0000000000000000"]);
-    assert_eq!(at(&seen, "/status/Uid"), serde_json::json!(vec![BASE.to_string(); ID_FIELDS]));
-    assert_eq!(at(&seen, "/status/Gid"), serde_json::json!(vec![BASE.to_string(); ID_FIELDS]));
+    assert_eq!(at(&seen, "/status/Uid"), serde_json::json!(vec![base_uid().to_string(); ID_FIELDS]));
+    assert_eq!(at(&seen, "/status/Gid"), serde_json::json!(vec![base_uid().to_string(); ID_FIELDS]));
     assert_eq!(at(&seen, "/status/NoNewPrivs"), serde_json::json!(["1"]));
     ["CapInh", "CapPrm", "CapEff", "CapAmb"]
         .iter()
@@ -243,7 +328,12 @@ fn a_pooled_run_drops_every_privilege_and_works_in_its_own_scratch_directory() -
     );
     assert_eq!(
         at(&seen, "/cwd"),
-        rig.environment.work.path().join(format!("scratch-{BASE}")).display().to_string()
+        rig.environment
+            .work
+            .path()
+            .join(format!("scratch-{base}", base = base_uid()))
+            .display()
+            .to_string()
     );
     assert_eq!(at(&seen, "/listing"), serde_json::json!([]));
     assert_eq!(
@@ -254,14 +344,14 @@ fn a_pooled_run_drops_every_privilege_and_works_in_its_own_scratch_directory() -
     assert_eq!(at(&seen, "/secrets/token-file"), MARKER);
     assert!(!at(&seen, "/cmdline").to_string().contains(MARKER) && !at(&seen, "/environ").to_string().contains(MARKER));
     assert_eq!(work_entries(&rig.environment)?, 0, "the scratch directory is gone");
-    assert!(!marker_exists(&rig.environment, BASE));
+    assert!(!marker_exists(&rig.environment, base_uid()));
     Ok(())
 }
 
 
 #[test]
 fn two_concurrent_runs_get_two_uids_and_a_third_is_refused_without_waiting() -> TestResult {
-    let rig = rig(BARRIER_BASE, TWO_UIDS)?;
+    let rig = rig(barrier_base(), TWO_UIDS)?;
     let sync = tempfile::tempdir()?;
     set_mode(sync.path(), SHARED)?;
     let text = format!("{{\"sync\": {:?}}}", sync.path().display().to_string());
@@ -290,42 +380,42 @@ fn two_concurrent_runs_get_two_uids_and_a_third_is_refused_without_waiting() -> 
     })?;
     let mut uids = [at(&value_of(&first?)?, "/uid").as_u64(), at(&value_of(&second?)?, "/uid").as_u64()];
     uids.sort_unstable();
-    assert_eq!(uids, [Some(u64::from(BARRIER_BASE)), Some(u64::from(BARRIER_BASE) + 1)]);
+    assert_eq!(uids, [Some(u64::from(barrier_base())), Some(u64::from(barrier_base()) + 1)]);
     Ok(())
 }
 
 
 #[test]
 fn a_run_that_never_ends_holds_its_uid_until_the_deadline_kill_and_then_frees_it() -> TestResult {
-    let rig = rig(NEVER_ENDS_BASE, TWO_UIDS)?;
+    let rig = rig(never_ends_base(), TWO_UIDS)?;
     assert!(matches!(
         run_code(&rig, SLEEPER, "{}", short_deadline())?,
         Err(ConnectorError::RunTimeout)
     ));
-    assert!(!marker_exists(&rig.environment, NEVER_ENDS_BASE), "a killed run leaves a clean uid");
+    assert!(!marker_exists(&rig.environment, never_ends_base()), "a killed run leaves a clean uid");
     assert_eq!(work_entries(&rig.environment)?, 0);
     let again = run_code(&rig, INSPECT, "{}", long_deadline())??;
-    assert_eq!(at(&value_of(&again)?, "/uid"), NEVER_ENDS_BASE, "the freed uid is handed out again");
+    assert_eq!(at(&value_of(&again)?, "/uid"), never_ends_base(), "the freed uid is handed out again");
     Ok(())
 }
 
 
 #[test]
 fn a_failed_run_still_cleans_and_releases_its_uid() -> TestResult {
-    let rig = rig(FAILED_RUN_BASE, TWO_UIDS)?;
+    let rig = rig(failed_run_base(), TWO_UIDS)?;
     assert!(matches!(
         run_code(&rig, FAILS, "{}", long_deadline())?,
         Err(ConnectorError::RunFailed { code: Some(EXIT_THREE_CODE) })
     ));
     assert_eq!(work_entries(&rig.environment)?, 0);
-    assert!(!marker_exists(&rig.environment, FAILED_RUN_BASE));
+    assert!(!marker_exists(&rig.environment, failed_run_base()));
     Ok(())
 }
 
 
 #[test]
 fn a_hostile_scratch_tree_is_removed_whole_and_nothing_outside_it_is_touched() -> TestResult {
-    let rig = rig(HOSTILE_BASE, TWO_UIDS)?;
+    let rig = rig(hostile_base(), TWO_UIDS)?;
     let outside = tempfile::tempdir_in(crate::pool_support::SHM_DIRECTORY)?;
     set_mode(outside.path(), OPEN)?;
     let canary_dir = outside.path().join("canary-dir");
@@ -335,7 +425,7 @@ fn a_hostile_scratch_tree_is_removed_whole_and_nothing_outside_it_is_touched() -
     fs::write(&canary_file, "keep")?;
     let owned = outside.path().join("owned");
     fs::write(&owned, "keep")?;
-    chown(&owned, Some(HOSTILE_BASE), Some(HOSTILE_BASE))?;
+    chown(&owned, Some(hostile_base()), Some(hostile_base()))?;
     let text = serde_json::json!({
         "canary_dir": canary_dir, "canary_file": canary_file, "owned_canary": owned
     })
@@ -348,7 +438,7 @@ fn a_hostile_scratch_tree_is_removed_whole_and_nothing_outside_it_is_touched() -
     assert_eq!(fs::read_to_string(&owned)?, "keep");
     assert_eq!(fs::metadata(&owned)?.nlink(), 1, "the hard link was removed, the file stays");
     assert_eq!(fs::metadata(&canary_dir)?.mode() & MODE_BITS, WORLD_READABLE);
-    assert!(!marker_exists(&rig.environment, HOSTILE_BASE));
+    assert!(!marker_exists(&rig.environment, hostile_base()));
     Ok(())
 }
 
@@ -402,7 +492,7 @@ fn failing_signal(_host: &connector_manifest::kill::KillHost, _leaf: std::os::fd
 
 #[test]
 fn a_cleanup_that_times_out_is_killed_and_reaped_quarantines_the_uid_and_keeps_the_reply() -> TestResult {
-    let mut rig = rig(SLOW_FIND_BASE, THREE_UIDS)?;
+    let mut rig = rig(slow_find_base(), THREE_UIDS)?;
     let scripts = trusted_scripts()?;
     let seconds = format!("3600.{}", std::process::id());
     rig.host.find = find_script(scripts.path(), &SLOW_FIND.replace("SECONDS", &seconds))?;
@@ -411,11 +501,11 @@ fn a_cleanup_that_times_out_is_killed_and_reaped_quarantines_the_uid_and_keeps_t
     assert!(outcome.cleanup_failed, "the reply is kept and the failure reported");
     assert_eq!(value_of(&outcome)?, 1);
     assert_eq!(processes_with(&seconds)?, 0, "the stuck find was killed and reaped");
-    assert!(marker_exists(&rig.environment, SLOW_FIND_BASE));
+    assert!(marker_exists(&rig.environment, slow_find_base()));
     let next = run_code(&rig, INSPECT, "{}", long_deadline())??;
     assert_eq!(
         at(&value_of(&next)?, "/uid"),
-        SLOW_FIND_BASE + 1,
+        slow_find_base() + 1,
         "a quarantined uid is never handed out again"
     );
     Ok(())
@@ -424,25 +514,25 @@ fn a_cleanup_that_times_out_is_killed_and_reaped_quarantines_the_uid_and_keeps_t
 
 #[test]
 fn a_cleanup_that_fails_or_cannot_start_quarantines_the_uid_and_keeps_the_reply() -> TestResult {
-    let mut failing = rig(FAILING_FIND_BASE, THREE_UIDS)?;
+    let mut failing = rig(failing_find_base(), THREE_UIDS)?;
     let scripts = trusted_scripts()?;
     failing.host.find = find_script(scripts.path(), FAILING_FIND)?;
     let outcome = run_code(&failing, OK_REPLY, "{}", long_deadline())??;
     assert!(outcome.cleanup_failed);
-    assert!(marker_exists(&failing.environment, FAILING_FIND_BASE));
-    let mut untrusted = rig(UNTRUSTED_FIND_BASE, THREE_UIDS)?;
+    assert!(marker_exists(&failing.environment, failing_find_base()));
+    let mut untrusted = rig(untrusted_find_base(), THREE_UIDS)?;
     untrusted.host.find = scripts.path().join("absent");
     let untrusted_outcome = run_code(&untrusted, OK_REPLY, "{}", long_deadline())??;
     assert!(untrusted_outcome.cleanup_failed, "a find the runner does not trust is a failed cleanup");
-    assert!(marker_exists(&untrusted.environment, UNTRUSTED_FIND_BASE));
-    let mut unlaunchable = rig(UNLAUNCHABLE_BASE, THREE_UIDS)?;
+    assert!(marker_exists(&untrusted.environment, untrusted_find_base()));
+    let mut unlaunchable = rig(unlaunchable_base(), THREE_UIDS)?;
     unlaunchable.host.run.launch = broken_launcher;
     assert!(matches!(
         run_code(&unlaunchable, OK_REPLY, "{}", long_deadline())?,
         Err(ConnectorError::Launch(_))
     ));
     assert!(
-        marker_exists(&unlaunchable.environment, UNLAUNCHABLE_BASE),
+        marker_exists(&unlaunchable.environment, unlaunchable_base()),
         "the cleanup that could not start marks the uid"
     );
     Ok(())
@@ -451,18 +541,18 @@ fn a_cleanup_that_fails_or_cannot_start_quarantines_the_uid_and_keeps_the_reply(
 
 #[test]
 fn a_leftover_scratch_directory_quarantines_its_uid_and_the_next_run_gets_another() -> TestResult {
-    let rig = rig(LEFTOVER_BASE, THREE_UIDS)?;
-    let leftover = rig.environment.work.path().join(format!("scratch-{}", LEFTOVER_BASE));
+    let rig = rig(leftover_base(), THREE_UIDS)?;
+    let leftover = rig.environment.work.path().join(format!("scratch-{}", leftover_base()));
     fs::create_dir(&leftover)?;
     assert!(matches!(
         run_code(&rig, OK_REPLY, "{}", long_deadline())?,
-        Err(ConnectorError::ScratchLeftover { uid }) if uid == LEFTOVER_BASE
+        Err(ConnectorError::ScratchLeftover { uid }) if uid == leftover_base()
     ));
-    assert!(marker_exists(&rig.environment, LEFTOVER_BASE));
+    assert!(marker_exists(&rig.environment, leftover_base()));
     assert!(leftover.exists(), "the leftover is not touched");
     assert_eq!(
         at(&value_of(&run_code(&rig, INSPECT, "{}", long_deadline())??)?, "/uid"),
-        LEFTOVER_BASE + 1
+        leftover_base() + 1
     );
     Ok(())
 }
@@ -470,36 +560,36 @@ fn a_leftover_scratch_directory_quarantines_its_uid_and_the_next_run_gets_anothe
 
 #[test]
 fn a_sysv_object_or_a_kernel_key_of_the_uid_quarantines_it_after_the_run() -> TestResult {
-    let rig = rig(SYSV_BASE, FOUR_UIDS)?;
+    let rig = rig(sysv_base(), FOUR_UIDS)?;
     fs::write(
         rig.environment.config.sysvipc_dir.join("shm"),
-        format!("{SHM_HEADER}{SYSV_ROW} {} {} 0 0 0 0 0 0 0\n", SYSV_BASE, SYSV_BASE),
+        format!("{SHM_HEADER}{SYSV_ROW} {} {} 0 0 0 0 0 0 0\n", sysv_base(), sysv_base()),
     )?;
     let outcome = run_code(&rig, OK_REPLY, "{}", long_deadline())??;
     assert!(!outcome.cleanup_failed);
-    assert!(marker_exists(&rig.environment, SYSV_BASE), "the object makes the uid dirty");
-    fs::write(&rig.environment.config.key_users, format!("{}: 1 1/1 1/200 9/20000\n", SYSV_BASE + 1))?;
+    assert!(marker_exists(&rig.environment, sysv_base()), "the object makes the uid dirty");
+    fs::write(&rig.environment.config.key_users, format!("{}: 1 1/1 1/200 9/20000\n", sysv_base() + 1))?;
     run_code(&rig, OK_REPLY, "{}", long_deadline())??;
-    assert!(marker_exists(&rig.environment, SYSV_BASE + 1), "the kernel key makes the uid dirty");
-    assert!(!marker_exists(&rig.environment, SYSV_THIRD_UID));
+    assert!(marker_exists(&rig.environment, sysv_base() + 1), "the kernel key makes the uid dirty");
+    assert!(!marker_exists(&rig.environment, sysv_third_uid()));
     Ok(())
 }
 
 
 #[test]
 fn a_kill_that_fails_quarantines_the_uid_even_when_the_reply_never_came() -> TestResult {
-    let mut rig = rig(KILL_FAILS_BASE, THREE_UIDS)?;
+    let mut rig = rig(kill_fails_base(), THREE_UIDS)?;
     rig.host.run.kill.signal = failing_signal;
     let verdict = run_code(&rig, OK_REPLY, "{}", long_deadline())?;
     assert!(matches!(verdict, Err(ConnectorError::Pipe(_))), "{verdict:?}");
-    assert!(marker_exists(&rig.environment, KILL_FAILS_BASE));
+    assert!(marker_exists(&rig.environment, kill_fails_base()));
     Ok(())
 }
 
 
 #[test]
 fn a_refused_secret_stops_the_run_cleans_and_frees_the_uid() -> TestResult {
-    let rig = rig(SECRET_REFUSED_BASE, TWO_UIDS)?;
+    let rig = rig(secret_refused_base(), TWO_UIDS)?;
     let package = python_fixture(OK_REPLY)?;
     let value = params("{}")?;
     let stray = [token_secret("x"), token_secret("x")];
@@ -510,10 +600,10 @@ fn a_refused_secret_stops_the_run_cleans_and_frees_the_uid() -> TestResult {
         Err(ConnectorError::SecretBound { bound: "duplicate" })
     ));
     assert_eq!(work_entries(&rig.environment)?, 0);
-    assert!(!marker_exists(&rig.environment, SECRET_REFUSED_BASE));
+    assert!(!marker_exists(&rig.environment, secret_refused_base()));
     assert_eq!(
         at(&value_of(&run_code(&rig, INSPECT, "{}", long_deadline())??)?, "/uid"),
-        SECRET_REFUSED_BASE
+        secret_refused_base()
     );
     Ok(())
 }
@@ -521,7 +611,7 @@ fn a_refused_secret_stops_the_run_cleans_and_frees_the_uid() -> TestResult {
 
 #[test]
 fn the_limits_of_the_run_are_the_pinned_prlimit_list() -> TestResult {
-    let rig = rig(LIMITS_BASE, TWO_UIDS)?;
+    let rig = rig(limits_base(), TWO_UIDS)?;
     let seen = value_of(&run_code(&rig, LIMITS_REPORT, "{}", long_deadline())??)?;
     let pairs = [
         ("Max address space", "8589934592"),
@@ -587,7 +677,12 @@ fn the_production_host_is_the_setpriv_chain_with_the_pinned_paths() -> TestResul
 }
 
 
-const UNUSED_SIGNAL_UID: u32 = 60_450;
+const UNUSED_SIGNAL_UID_OFFSET: u32 = 450;
+
+
+fn unused_signal_uid() -> u32 {
+    run_base(UNUSED_SIGNAL_UID_OFFSET)
+}
 
 
 const SIGNAL_POLLS: u32 = 400;
@@ -618,9 +713,9 @@ fn the_production_signaller_kills_a_process_of_the_run_uid_without_cap_kill() ->
     let directory = fs::File::open(leaf.path())?;
     let mut command = std::process::Command::new("/bin/sleep");
     command.arg(format!("3600.{}", std::process::id()));
-    std::os::unix::process::CommandExt::uid(&mut command, UNUSED_SIGNAL_UID);
+    std::os::unix::process::CommandExt::uid(&mut command, unused_signal_uid());
     let mut sleeper = ReapOnDrop(command.spawn()?);
-    (host.run.kill.signal)(&host.run.kill, std::os::fd::AsFd::as_fd(&directory), UNUSED_SIGNAL_UID)?;
+    (host.run.kill.signal)(&host.run.kill, std::os::fd::AsFd::as_fd(&directory), unused_signal_uid())?;
     let gone = (0..SIGNAL_POLLS).find_map(|_| {
         std::thread::sleep(SIGNAL_POLL_PAUSE);
         sleeper.0.try_wait().ok().flatten()
@@ -635,7 +730,7 @@ const RECORDING_FIND: &str = "#!/bin/sh\nid -u > REPORT\npwd >> REPORT\nprintf '
 
 #[test]
 fn the_cleanup_runs_as_the_run_uid_in_the_scratch_directory_with_the_pinned_arguments() -> TestResult {
-    let mut rig = rig(RECORDING_BASE, TWO_UIDS)?;
+    let mut rig = rig(recording_base(), TWO_UIDS)?;
     let scripts = trusted_scripts()?;
     let reports = tempfile::tempdir()?;
     set_mode(reports.path(), SHARED)?;
@@ -646,7 +741,7 @@ fn the_cleanup_runs_as_the_run_uid_in_the_scratch_directory_with_the_pinned_argu
     let lines: Vec<String> = fs::read_to_string(&report)?.lines().map(str::to_owned).collect();
     assert_eq!(
         lines.first().map(String::as_str),
-        Some((RECORDING_BASE).to_string().as_str()),
+        Some((recording_base()).to_string().as_str()),
         "find ran as the run uid"
     );
     assert_eq!(
@@ -655,7 +750,7 @@ fn the_cleanup_runs_as_the_run_uid_in_the_scratch_directory_with_the_pinned_argu
             &rig.environment
                 .work
                 .path()
-                .join(format!("scratch-{}", RECORDING_BASE))
+                .join(format!("scratch-{}", recording_base()))
                 .display()
                 .to_string()
         )
@@ -676,7 +771,7 @@ fn plant_marker_directory(root: BorrowedFd<'_>, name: &str) {
 
 #[test]
 fn a_marker_that_cannot_be_written_is_the_error_and_never_a_silent_release() -> TestResult {
-    let mut environment = env(MARKER_FAILS_BASE, TWO_UIDS)?;
+    let mut environment = env(marker_fails_base(), TWO_UIDS)?;
     let leases = environment.work.path().join("leases");
     fs::create_dir(&leases)?;
     set_mode(&leases, PRIVATE)?;

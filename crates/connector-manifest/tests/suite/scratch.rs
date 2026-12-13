@@ -1,5 +1,6 @@
 use crate::common::types::{Failure, TestResult};
 use crate::pool_support::{env, pool_of, set_mode, OPEN};
+use crate::support::run_base;
 use connector_manifest::error::ConnectorError;
 use connector_manifest::pool::Lease;
 use connector_manifest::scratch::{create_scratch, mkdir_error, no_hook, remove_empty, scratch_is_sound, SCRATCH_MODE, TMPFS_MAGIC};
@@ -11,7 +12,12 @@ use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::fs::MetadataExt;
 
 
-const BASE: u32 = 60_300;
+const BASE_OFFSET: u32 = 300;
+
+
+fn base_uid() -> u32 {
+    run_base(BASE_OFFSET)
+}
 
 
 const CANARY: &str = "canary";
@@ -54,12 +60,12 @@ fn remove_it(root: BorrowedFd<'_>, name: &str) {
 
 #[test]
 fn a_scratch_directory_is_made_through_its_handle_owned_by_the_run_uid_with_the_pinned_mode() -> TestResult {
-    let environment = env(BASE, TWO_UIDS)?;
+    let environment = env(base_uid(), TWO_UIDS)?;
     let pool = pool_of(&environment)?;
-    let scratch = create_scratch(&pool, &lease(BASE)?, no_hook)?;
-    assert_eq!(scratch.path, environment.work.path().join(format!("scratch-{BASE}")));
+    let scratch = create_scratch(&pool, &lease(base_uid())?, no_hook)?;
+    assert_eq!(scratch.path, environment.work.path().join(format!("scratch-{base}", base = base_uid())));
     let stat = fs::metadata(&scratch.path)?;
-    assert_eq!((stat.uid(), stat.gid(), stat.mode() & MODE_BITS), (BASE, BASE, SCRATCH_MODE));
+    assert_eq!((stat.uid(), stat.gid(), stat.mode() & MODE_BITS), (base_uid(), base_uid(), SCRATCH_MODE));
     assert_eq!(SCRATCH_MODE, PINNED_SCRATCH_MODE);
     assert_eq!(TMPFS_MAGIC, PINNED_TMPFS_MAGIC);
     Ok(())
@@ -68,12 +74,12 @@ fn a_scratch_directory_is_made_through_its_handle_owned_by_the_run_uid_with_the_
 
 #[test]
 fn an_existing_scratch_name_is_a_leftover_that_is_never_reused() -> TestResult {
-    let environment = env(BASE, TWO_UIDS)?;
+    let environment = env(base_uid(), TWO_UIDS)?;
     let pool = pool_of(&environment)?;
-    let leftover = environment.work.path().join(format!("scratch-{BASE}"));
+    let leftover = environment.work.path().join(format!("scratch-{base}", base = base_uid()));
     fs::create_dir(&leftover)?;
     fs::write(leftover.join("old"), "old")?;
-    assert!(matches!(create_scratch(&pool, &lease(BASE)?, no_hook), Err(ConnectorError::ScratchLeftover { uid }) if uid == BASE));
+    assert!(matches!(create_scratch(&pool, &lease(base_uid())?, no_hook), Err(ConnectorError::ScratchLeftover { uid }) if uid == base_uid()));
     assert_eq!(fs::read_to_string(leftover.join("old"))?, "old", "the leftover is untouched");
     Ok(())
 }
@@ -81,23 +87,23 @@ fn an_existing_scratch_name_is_a_leftover_that_is_never_reused() -> TestResult {
 
 #[test]
 fn a_full_work_root_and_other_failures_are_told_apart() -> TestResult {
-    assert!(matches!(mkdir_error(BASE, "x")(Errno::EXIST), ConnectorError::ScratchLeftover { uid } if uid == BASE));
-    assert!(matches!(mkdir_error(BASE, "x")(Errno::NOSPC), ConnectorError::ScratchFull));
-    assert!(matches!(mkdir_error(BASE, "x")(Errno::DQUOT), ConnectorError::ScratchFull));
-    assert!(matches!(mkdir_error(BASE, "x")(Errno::ACCESS), ConnectorError::Io { .. }));
+    assert!(matches!(mkdir_error(base_uid(), "x")(Errno::EXIST), ConnectorError::ScratchLeftover { uid } if uid == base_uid()));
+    assert!(matches!(mkdir_error(base_uid(), "x")(Errno::NOSPC), ConnectorError::ScratchFull));
+    assert!(matches!(mkdir_error(base_uid(), "x")(Errno::DQUOT), ConnectorError::ScratchFull));
+    assert!(matches!(mkdir_error(base_uid(), "x")(Errno::ACCESS), ConnectorError::Io { .. }));
     Ok(())
 }
 
 
 #[test]
 fn a_name_swapped_for_a_symlink_after_the_mkdir_is_never_chowned_through() -> TestResult {
-    let environment = env(BASE, TWO_UIDS)?;
+    let environment = env(base_uid(), TWO_UIDS)?;
     let pool = pool_of(&environment)?;
     let canary = environment.work.path().join(CANARY);
     fs::create_dir(&canary)?;
     set_mode(&canary, OPEN)?;
     let before = fs::metadata(&canary)?;
-    let verdict = create_scratch(&pool, &lease(BASE)?, swap_for_symlink);
+    let verdict = create_scratch(&pool, &lease(base_uid())?, swap_for_symlink);
     assert!(matches!(verdict, Err(ConnectorError::Io { .. })), "{verdict:?}");
     let after = fs::metadata(&canary)?;
     assert_eq!(
@@ -105,23 +111,26 @@ fn a_name_swapped_for_a_symlink_after_the_mkdir_is_never_chowned_through() -> Te
         (before.uid(), before.gid(), before.mode()),
         "the target was not touched"
     );
-    assert!(fs::symlink_metadata(environment.work.path().join(format!("scratch-{BASE}")))?.is_symlink());
+    assert!(fs::symlink_metadata(environment.work.path().join(format!("scratch-{base}", base = base_uid())))?.is_symlink());
     Ok(())
 }
 
 
 #[test]
 fn a_scratch_that_vanishes_after_the_mkdir_is_refused_and_the_failed_removal_is_logged() -> TestResult {
-    let environment = env(BASE, TWO_UIDS)?;
+    let environment = env(base_uid(), TWO_UIDS)?;
     let pool = pool_of(&environment)?;
-    assert!(matches!(create_scratch(&pool, &lease(BASE)?, remove_it), Err(ConnectorError::Io { .. })));
+    assert!(matches!(
+        create_scratch(&pool, &lease(base_uid())?, remove_it),
+        Err(ConnectorError::Io { .. })
+    ));
     Ok(())
 }
 
 
 #[test]
 fn an_empty_directory_of_the_run_is_removed_and_a_missing_one_is_only_logged() -> TestResult {
-    let environment = env(BASE, TWO_UIDS)?;
+    let environment = env(base_uid(), TWO_UIDS)?;
     let pool = pool_of(&environment)?;
     fs::create_dir(environment.work.path().join("gone"))?;
     remove_empty(&pool, "gone");
@@ -141,13 +150,13 @@ fn a_wait_that_failed_is_logged_by_kind_and_keeps_its_error() -> TestResult {
 
 #[test]
 fn a_scratch_is_sound_only_as_a_directory_of_the_run_uid_and_gid_with_the_pinned_mode() -> TestResult {
-    let environment = env(BASE, TWO_UIDS)?;
+    let environment = env(base_uid(), TWO_UIDS)?;
     let pool = pool_of(&environment)?;
-    let scratch = create_scratch(&pool, &lease(BASE)?, no_hook)?;
+    let scratch = create_scratch(&pool, &lease(base_uid())?, no_hook)?;
     let own = rustix::fs::fstat(&scratch.handle)?;
-    assert!(scratch_is_sound(&own, BASE, BASE));
-    assert!(!scratch_is_sound(&own, BASE + 1, BASE), "another uid");
-    assert!(!scratch_is_sound(&own, BASE, BASE + 1), "another gid");
+    assert!(scratch_is_sound(&own, base_uid(), base_uid()));
+    assert!(!scratch_is_sound(&own, base_uid() + 1, base_uid()), "another uid");
+    assert!(!scratch_is_sound(&own, base_uid(), base_uid() + 1), "another gid");
     let device = rustix::fs::stat("/dev/null")?;
     assert!(!scratch_is_sound(&device, device.st_uid, device.st_gid), "not a directory");
     let wide = rustix::fs::stat(environment.work.path())?;
