@@ -281,8 +281,12 @@ async fn two_issues_are_201_with_distinct_sequences_files_and_audit_records() ->
     let sent = published(&site);
     assert_eq!(sent.len(), TWO_RECORDS);
     assert!(sent.iter().all(|(subject, _, _)| subject == "orders.acme.agent1"));
-    assert!(sent.first().is_some_and(|(_, headers, _)| headers.contains("Nats-Msg-Id: acme:agent1:1")));
-    assert!(sent.get(1).is_some_and(|(_, headers, _)| headers.contains("Nats-Msg-Id: acme:agent1:2")));
+    assert!(sent
+        .first()
+        .is_some_and(|(_, headers, _)| headers.contains("Nats-Msg-Id: acme:agent1:routine:1")));
+    assert!(sent
+        .get(1)
+        .is_some_and(|(_, headers, _)| headers.contains("Nats-Msg-Id: acme:agent1:routine:2")));
     let audit = audit_text(&site)?;
     assert_eq!(audit.matches("\"command.issue\"").count(), TWO_RECORDS, "{audit}");
     assert!(!audit.contains("command.publish_failed") && !audit.contains("command.publish_unconfirmed"));

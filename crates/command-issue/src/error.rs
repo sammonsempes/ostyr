@@ -1,4 +1,5 @@
 use crate::issue::Issued;
+use crate::key::Role;
 use crate::order::PublishRefusal;
 use agent_command::error::{ActionError, SignError};
 use agent_command::types::BoxError;
@@ -35,8 +36,8 @@ pub enum PairError {
     Open(#[source] SecretFileError),
     #[error("commands.routine_seed_file cannot be read")]
     Read(#[source] io::Error),
-    #[error("commands.routine_seed_file is not 64 lowercase hex characters and an optional newline")]
-    Format,
+    #[error("{0} is not 64 lowercase hex characters and an optional newline")]
+    Format(Role),
     #[error("commands.key_id does not name a usable key for its role")]
     Key(#[source] KeyRefusal),
 }

@@ -174,7 +174,14 @@ pub async fn issue_sensitive(settings: &Path, agent: &str, out_dir: &Path) -> Re
         .iter()
         .map(|order| HEXLOWER.encode(&order.payload))
         .collect();
+    let identifiers: Vec<String> = sent
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .map(|order| format!("{} {}", order.subject, order.message_id))
+        .collect();
     fs::write(out_dir.join("orders.hex"), lines.join("\n") + "\n")?;
+    fs::write(out_dir.join("message_ids.txt"), identifiers.join("\n") + "\n")?;
     fs::write(out_dir.join("keys.yaml"), keys_text(&keys)?)?;
     Ok(())
 }

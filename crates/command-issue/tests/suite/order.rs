@@ -98,7 +98,7 @@ async fn the_order_is_key_hook_commit_then_publish_and_carries_a_routine_envelop
     let subjects: Vec<&str> = sent.iter().map(|order| order.subject.as_str()).collect();
     let identifiers: Vec<&str> = sent.iter().map(|order| order.message_id.as_str()).collect();
     assert_eq!(subjects, ["orders.acme.agent1", "orders.acme.agent1"]);
-    assert_eq!(identifiers, ["acme:agent1:1", "acme:agent1:2"]);
+    assert_eq!(identifiers, ["acme:agent1:routine:1", "acme:agent1:routine:2"]);
     let actions: Vec<Action> = sent
         .iter()
         .map(|order| {
@@ -221,7 +221,10 @@ async fn a_target_that_would_build_another_subject_is_refused_before_any_stateme
     assert!(locked(&orders).is_empty());
     assert!(drain(&mut rig.fake.statements).is_empty());
     assert_eq!(order_subject("acme", "agent1"), "orders.acme.agent1");
-    assert_eq!(order_message_id("acme", "agent1", SAMPLE_SEQUENCE), "acme:agent1:7");
+    assert_eq!(
+        order_message_id("acme", "agent1", KeyClass::Routine, SAMPLE_SEQUENCE),
+        "acme:agent1:routine:7"
+    );
     Ok(())
 }
 
@@ -418,7 +421,19 @@ async fn the_agent_lock_spans_the_publish_so_the_stream_order_is_the_sequence_or
     let issued_second = timeout(HANG_GUARD, second).await???;
     assert_eq!((issued_first.sequence, issued_second.sequence), (1, SECOND));
     let identifiers: Vec<String> = locked(&sent).iter().map(|order| order.message_id.clone()).collect();
-    assert_eq!(identifiers, ["acme:agent1:1", "acme:agent1:2"]);
+    assert_eq!(identifiers, ["acme:agent1:routine:1", "acme:agent1:routine:2"]);
     assert_eq!(START, rig.now.load(Ordering::SeqCst));
+    Ok(())
+}
+
+
+#[test]
+fn a_routine_and_a_sensitive_order_with_one_sequence_have_distinct_message_ids() -> Result<(), Box<dyn Error>> {
+    let routine = order_message_id("acme", "agent1", KeyClass::Routine, SAMPLE_SEQUENCE);
+    let sensitive = order_message_id("acme", "agent1", KeyClass::Sensitive, SAMPLE_SEQUENCE);
+    assert_ne!(routine, sensitive);
+    assert_eq!(sensitive, "acme:agent1:sensitive:7");
+    assert_eq!(routine, order_message_id("acme", "agent1", KeyClass::Routine, SAMPLE_SEQUENCE));
+    assert_ne!(routine, order_message_id("acme", "agent1", KeyClass::Routine, SAMPLE_SEQUENCE + 1));
     Ok(())
 }

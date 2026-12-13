@@ -568,3 +568,23 @@ fn the_request_carries_the_action_by_value() -> Result<(), Box<dyn Error>> {
     assert_ne!(request.action, policy_action());
     Ok(())
 }
+
+
+#[tokio::test]
+async fn issue_order_names_the_class_and_the_per_class_sequence_in_each_message_id() -> Result<(), Box<dyn Error>> {
+    let rig = rig().await?;
+    let (events, orders) = new_log();
+    issue_logged(&rig, IssueAction::Ping, &events, &orders).await?;
+    issue_logged(&rig, update_action(), &events, &orders).await?;
+    issue_logged(&rig, policy_action(), &events, &orders).await?;
+    let identifiers: Vec<String> = locked(&orders).iter().map(|order| order.message_id.clone()).collect();
+    assert_eq!(
+        identifiers,
+        [
+            format!("{TENANT}:{AGENT}:routine:1"),
+            format!("{TENANT}:{AGENT}:sensitive:2"),
+            format!("{TENANT}:{AGENT}:sensitive:3")
+        ]
+    );
+    Ok(())
+}

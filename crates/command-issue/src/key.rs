@@ -9,6 +9,7 @@ use core_config::secret_file::open_secret;
 use data_encoding::HEXLOWER;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use std::collections::BTreeSet;
+use std::fmt;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
@@ -30,6 +31,18 @@ pub enum Role {
     Routine,
     Release,
     Policy,
+}
+
+
+/// The setting that names the seed file of the slot.
+impl fmt::Display for Role {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Role::Routine => "commands.routine_seed_file",
+            Role::Release => "commands.release_seed_file",
+            Role::Policy => "commands.policy_seed_file",
+        })
+    }
 }
 
 
@@ -82,7 +95,7 @@ pub fn check_key(keys: &TrustedKeys, pair: &Pair, now: u64, role: Role) -> Resul
 
 
 /// At most `SEED_READ_LIMIT` bytes, exactly 64 lowercase hex characters and an optional newline.
-pub fn decode_seed(source: &mut dyn Read) -> Result<Zeroizing<[u8; SEED_BYTES]>, PairError> {
+pub fn decode_seed(source: &mut dyn Read, role: Role) -> Result<Zeroizing<[u8; SEED_BYTES]>, PairError> {
     let mut text = Zeroizing::new(Vec::with_capacity(SEED_READ_CAPACITY));
     Read::take(&mut *source, SEED_READ_LIMIT)
         .read_to_end(&mut text)
@@ -90,23 +103,23 @@ pub fn decode_seed(source: &mut dyn Read) -> Result<Zeroizing<[u8; SEED_BYTES]>,
     let hex = text.strip_suffix(b"\n").unwrap_or(text.as_slice());
     let mut seed = Zeroizing::new([0; SEED_BYTES]);
     if hex.len() == SEED_HEX_BYTES {
-        HEXLOWER.decode_mut(hex, &mut *seed).map_err(|_partial| PairError::Format)?;
+        HEXLOWER.decode_mut(hex, &mut *seed).map_err(|_partial| PairError::Format(role))?;
         Ok(seed)
     } else {
-        Err(PairError::Format)
+        Err(PairError::Format(role))
     }
 }
 
 
 /// The seed file is opened through `open_secret` (regular, owned by the service or root, no group or other bit) and read from that handle.
-pub fn read_seed(path: &Path) -> Result<Zeroizing<[u8; SEED_BYTES]>, PairError> {
+pub fn read_seed(path: &Path, role: Role) -> Result<Zeroizing<[u8; SEED_BYTES]>, PairError> {
     let mut file = open_secret(path).map_err(PairError::Open)?;
-    decode_seed(&mut file)
+    decode_seed(&mut file, role)
 }
 
 
 pub fn load_pair(seed_file: &Path, key_id: &str, keys: &TrustedKeys, now: u64, role: Role) -> Result<Pair, PairError> {
-    let seed = read_seed(seed_file)?;
+    let seed = read_seed(seed_file, role)?;
     let signing_key = SigningKey::from_bytes(&seed);
     let pair = Pair {
         key_id: key_id.to_owned(),
