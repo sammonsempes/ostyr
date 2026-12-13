@@ -30,7 +30,18 @@ pub const CREATE_MODE: RawMode = 0o600;
 pub const GATE_NAME: &str = ".gate.sh";
 
 
-pub const GATE_SCRIPT: &str = "read -r gate || exit 1\necho 0 > /proc/self/coredump_filter || exit 1\nexec \"$@\"\n";
+pub const GATE_SCRIPT: &str = concat!(
+    "read -r gate || exit 1\n",
+    "echo 0 > /proc/self/coredump_filter || exit 1\n",
+    "if [ \"$1\" = \"--netns\" ]; then\n",
+    "ip=$2; setpriv=$3; relay=$4; socket=$5; listen=$6; launcher=$7; shift 7\n",
+    "\"$ip\" link set lo up || exit 1\n",
+    "\"$setpriv\" --no-new-privs --inh-caps=-all --ambient-caps=-all --bounding-set=-all -- \"$1\" --as=2147483648 --nofile=128 --nproc=256 --core=0 -- ",
+    "\"$relay\" start \"$listen\" \"$socket\" < /dev/null > /dev/null 2>&1 || exit 1\n",
+    "exec \"$setpriv\" --no-new-privs --inh-caps=-all --ambient-caps=-all --bounding-set=-all -- \"$launcher\" -- \"$@\"\n",
+    "fi\n",
+    "exec \"$@\"\n",
+);
 
 
 /// A fresh directory under the trusted runner root holding the private copy of one run; removed through its handle on drop.

@@ -1,8 +1,17 @@
 #[cfg(target_os = "linux")]
+mod binaries;
+#[cfg(target_os = "linux")]
 mod code_dir;
 mod common;
 #[cfg(target_os = "linux")]
+mod deny;
+mod egress;
+#[cfg(target_os = "linux")]
+mod egress_run;
+#[cfg(target_os = "linux")]
 mod elf;
+#[cfg(target_os = "linux")]
+mod gate;
 mod keys;
 #[cfg(target_os = "linux")]
 mod kill;
@@ -15,6 +24,10 @@ mod pool;
 mod pool_support;
 #[cfg(target_os = "linux")]
 mod pooled;
+#[cfg(target_os = "linux")]
+mod proxy;
+#[cfg(target_os = "linux")]
+mod proxy_support;
 #[cfg(target_os = "linux")]
 mod pumps;
 #[cfg(target_os = "linux")]

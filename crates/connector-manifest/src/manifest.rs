@@ -1,3 +1,4 @@
+use crate::egress::valid_egress;
 use crate::error::ConnectorError;
 use crate::model::{
     ConfigField, ConfigKind, Manifest, MANIFEST_NAME, MAX_ALIASES, MAX_DEFAULT_BYTES, MAX_FILE_NAME_BYTES, MAX_MANIFEST_BYTES, MAX_NAME_BYTES,
@@ -102,7 +103,8 @@ pub fn validate_manifest(manifest: &Manifest) -> Result<(), ConnectorError> {
     )?;
     check(field_names.iter().all(|name| valid_name(name)), "config.name")?;
     check(all_distinct(&field_names), "config.name")?;
-    check(manifest.config.iter().all(default_allowed), "config.default")
+    check(manifest.config.iter().all(default_allowed), "config.default")?;
+    check(valid_egress(&manifest.egress), "egress")
 }
 
 

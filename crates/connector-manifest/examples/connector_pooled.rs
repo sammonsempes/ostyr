@@ -1,6 +1,7 @@
 #[cfg(target_os = "linux")]
 mod linux {
     use connector_manifest::cli::epoch_seconds;
+    use connector_manifest::egress_run::check_netns_support;
     use connector_manifest::keys::load_trusted_keys;
     use connector_manifest::pool::{open_pool, system_pool_config};
     use connector_manifest::pooled::{run_pooled, system_pooled_host, PooledSpec};
@@ -74,7 +75,11 @@ mod linux {
             params: &value,
             secrets: &secrets,
         };
-        Ok(format!("{:?}", run_pooled(&spec, &system_pooled_host(runner_uid), &pool)?))
+        let host = system_pooled_host(runner_uid)?;
+        if let Some(netns) = &host.run.netns {
+            check_netns_support(host.run.launch, netns, &host.run.programs.setpriv, &host.run.kill, &pool)?;
+        }
+        Ok(format!("{:?}", run_pooled(&spec, &host, &pool)?))
     }
 
 

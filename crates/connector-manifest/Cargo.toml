@@ -25,7 +25,9 @@ zeroize = "1"
 rustix = { version = "1.1", features = ["fs", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 script-library = { version = "0.0.0", path = "../script-library" }
+seccompiler = { version = "0.5", default-features = false }
 
 [dev-dependencies]
 tracing = "0.1"

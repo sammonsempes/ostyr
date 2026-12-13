@@ -139,8 +139,14 @@ pub fn manifest_text(entry: &str, runtime: &str) -> String {
 
 /// A signed and verified package whose entry file holds `code`; the code root is an open directory of the runner.
 pub fn fixture(entry: &str, runtime: &str, code: &[u8]) -> Result<Fixture, Failure> {
+    fixture_with(entry, runtime, code, "")
+}
+
+
+/// The same package with extra manifest lines (an `egress:` list, for instance) appended.
+pub fn fixture_with(entry: &str, runtime: &str, code: &[u8], extra: &str) -> Result<Fixture, Failure> {
     let package = tempfile::tempdir()?;
-    fs::write(package.path().join(MANIFEST_NAME), manifest_text(entry, runtime))?;
+    fs::write(package.path().join(MANIFEST_NAME), format!("{}{extra}", manifest_text(entry, runtime)))?;
     fs::write(package.path().join(entry), code)?;
     let text = sign_package(&read_package(package.path())?, KEY_ID, &signing_key())?;
     write_signature(package.path(), &text)?;
@@ -154,6 +160,11 @@ pub fn fixture(entry: &str, runtime: &str, code: &[u8]) -> Result<Fixture, Failu
         verified,
         secrets: vec![token_secret(TOKEN_VALUE)],
     })
+}
+
+
+pub fn egress_fixture(code: &str, hosts: &str) -> Result<Fixture, Failure> {
+    fixture_with("main.py", "python3", code.as_bytes(), &format!("egress: {hosts}\n"))
 }
 
 
@@ -223,6 +234,7 @@ pub fn host() -> RunHost {
         writer: system_writer(),
         terminate: terminate_child,
         runner_uid: runner_uid(),
+        netns: None,
     }
 }
 
@@ -254,6 +266,7 @@ pub fn spec<'a>(fixture: &'a Fixture, cgroup_root: &'a Path, deadline: Duration,
         params,
         secrets: &fixture.secrets,
         scratch: None,
+        egress: None,
     }
 }
 

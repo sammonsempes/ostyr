@@ -123,6 +123,12 @@ pub enum ConnectorError {
     SecretNotText,
     #[error("/proc is mounted with hidepid, the busy check cannot see every process")]
     ProcHidden,
+    #[error("the private networks file is refused: {reason}")]
+    PrivateNetworksInvalid { reason: &'static str },
+    #[error("unprivileged network namespaces are unavailable, the run is refused")]
+    NetnsUnavailable,
+    #[error("the egress socket directory could not be prepared: {0}")]
+    EgressSocket(#[source] io::Error),
     #[error("usage: {0}")]
     Usage(&'static str),
 }

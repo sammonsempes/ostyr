@@ -78,6 +78,48 @@ pub const PRLIMIT_ARGUMENTS: [&str; 11] = [
 pub const PYTHON_ARGUMENTS: [&str; 2] = ["-I", "-B"];
 
 
+pub const UNSHARE_PATH: &str = "/usr/bin/unshare";
+
+
+pub const IP_PATH: &str = "/usr/bin/ip";
+
+
+pub const RELAY_PATH: &str = "/usr/lib/ostyr-connector/ostyr-egress-relay";
+
+
+pub const LAUNCHER_PATH: &str = "/usr/lib/ostyr-connector/ostyr-seccomp-launch";
+
+
+pub const PROXY_URL: &str = "http://127.0.0.1:3128";
+
+
+pub const NETNS_FLAG: &str = "--netns";
+
+
+/// The private network namespace of a run: the programs of its chain and the address of the relay inside it.
+#[derive(Debug, Clone)]
+pub struct NetnsHost {
+    pub unshare: PathBuf,
+    pub ip: PathBuf,
+    pub relay: PathBuf,
+    pub launcher: PathBuf,
+    pub listen: String,
+    pub proxy_url: String,
+}
+
+
+pub fn system_netns_host() -> NetnsHost {
+    NetnsHost {
+        unshare: PathBuf::from(UNSHARE_PATH),
+        ip: PathBuf::from(IP_PATH),
+        relay: PathBuf::from(RELAY_PATH),
+        launcher: PathBuf::from(LAUNCHER_PATH),
+        listen: crate::relay::RELAY_LISTEN.to_owned(),
+        proxy_url: PROXY_URL.to_owned(),
+    }
+}
+
+
 /// The program chain of a run: the privilege-dropping `setpriv`, the gate shell, `prlimit` and the connector's runtime.
 #[derive(Debug, Clone)]
 pub struct Programs {
@@ -95,6 +137,7 @@ pub struct LaunchPlan {
     pub run_as: RunAs,
     pub directory: PathBuf,
     pub setpriv: PathBuf,
+    pub unshare: Option<PathBuf>,
 }
 
 
@@ -110,6 +153,7 @@ pub struct RunHost {
     pub writer: WriterHost,
     pub terminate: TerminateFn,
     pub runner_uid: u32,
+    pub netns: Option<NetnsHost>,
 }
 
 
@@ -126,6 +170,15 @@ pub struct RunSpec<'a> {
     pub params: &'a RawValue,
     pub secrets: &'a [RunSecret],
     pub scratch: Option<&'a Path>,
+    pub egress: Option<RunEgress<'a>>,
+}
+
+
+/// The proxy address the request tells the connector and the socket the run's relay forwards to.
+#[derive(Debug, Clone, Copy)]
+pub struct RunEgress<'a> {
+    pub proxy: &'a str,
+    pub socket: &'a Path,
 }
 
 
@@ -198,8 +251,13 @@ pub fn check_programs(spec: &RunSpec<'_>, host: &RunHost) -> Result<(), Connecto
         Runtime::Native => Some(&host.writer.program),
         Runtime::Python3 => Some(&host.programs.python),
     };
+    let chain = host
+        .netns
+        .iter()
+        .flat_map(|netns| [&netns.unshare, &netns.ip, &netns.relay, &netns.launcher]);
     [&host.programs.setpriv, &host.programs.shell, &host.programs.prlimit, &host.kill.killer]
         .into_iter()
+        .chain(chain)
         .chain(runtime)
         .try_for_each(|program| check_program(program, ROOT_UID))
 }
@@ -229,7 +287,7 @@ pub fn build_request(spec: &RunSpec<'_>) -> Result<Zeroizing<Vec<u8>>, Connector
             action: spec.action.chars().take(crate::scan::MAX_SHOWN_NAME_CHARS).collect(),
         })?;
     check_secrets(&spec.verified.manifest, spec.secrets)?;
-    encode_request(spec.action, spec.params.get(), spec.secrets)
+    encode_request(spec.action, spec.params.get(), spec.secrets, spec.egress.map(|egress| egress.proxy))
 }
 
 
@@ -243,8 +301,15 @@ pub fn launch_plan(spec: &RunSpec<'_>, host: &RunHost, code: &CodeDir) -> Launch
             .chain(std::iter::once(entry.into_os_string()))
             .collect(),
     };
+    let netns: Vec<OsString> = host
+        .netns
+        .iter()
+        .zip(spec.egress)
+        .flat_map(|(netns, egress)| netns_arguments(host, netns, egress))
+        .collect();
     let argv = [host.programs.shell.clone().into_os_string(), code.path.join(GATE_NAME).into_os_string()]
         .into_iter()
+        .chain(netns)
         .chain(std::iter::once(host.programs.prlimit.clone().into_os_string()))
         .chain(PRLIMIT_ARGUMENTS.iter().map(OsString::from))
         .chain(runtime)
@@ -254,7 +319,22 @@ pub fn launch_plan(spec: &RunSpec<'_>, host: &RunHost, code: &CodeDir) -> Launch
         run_as: spec.run_as,
         directory: spec.scratch.map_or_else(|| code.path.clone(), Path::to_path_buf),
         setpriv: host.programs.setpriv.clone(),
+        unshare: host.netns.as_ref().map(|namespace| namespace.unshare.clone()),
     }
+}
+
+
+/// The gate script's `--netns` words: the programs of the namespace setup, the proxy socket and the relay address.
+pub fn netns_arguments(host: &RunHost, netns: &NetnsHost, egress: RunEgress<'_>) -> Vec<OsString> {
+    vec![
+        OsString::from(NETNS_FLAG),
+        netns.ip.clone().into_os_string(),
+        host.programs.setpriv.clone().into_os_string(),
+        netns.relay.clone().into_os_string(),
+        egress.socket.as_os_str().to_owned(),
+        OsString::from(&netns.listen),
+        netns.launcher.clone().into_os_string(),
+    ]
 }
 
 

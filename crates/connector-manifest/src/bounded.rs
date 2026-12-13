@@ -1,3 +1,4 @@
+use crate::egress::MAX_EGRESS_ENTRIES;
 use crate::model::{
     ActionSpec, ConfigField, RawKey, Right, MAX_ACTIONS, MAX_CONFIG_FIELDS, MAX_OPENAPI_PARAMETERS, MAX_OPENAPI_PATHS, MAX_OPENAPI_SCHEMES,
     MAX_OPENAPI_SERVERS, MAX_RIGHTS, MAX_TARGETS, MAX_TRUSTED_KEYS, MAX_VERSION_BYTES,
@@ -130,6 +131,11 @@ pub fn config<'de, Source: Deserializer<'de>>(deserializer: Source) -> Result<Ve
 
 pub fn targets<'de, Source: Deserializer<'de>>(deserializer: Source) -> Result<Vec<String>, Source::Error> {
     bounded_seq(deserializer, MAX_TARGETS)
+}
+
+
+pub fn egress<'de, Source: Deserializer<'de>>(deserializer: Source) -> Result<Vec<String>, Source::Error> {
+    bounded_seq(deserializer, MAX_EGRESS_ENTRIES)
 }
 
 
