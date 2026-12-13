@@ -77,6 +77,12 @@ services:
       - state:/var/lib/ostyr
     ports:
       - "127.0.0.1:18443:8443"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "https", "127.0.0.1:8443", "platform", "/run/secrets/pg_ca", "/health", "3000"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
   web:
     image: ostyr-platform:local
     pull_policy: never
@@ -100,6 +106,12 @@ services:
         ipv4_address: 172.29.72.11
     ports:
       - "127.0.0.1:19443:9443"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "https", "127.0.0.1:9443", "platform", "/run/secrets/pg_ca", "/health", "3000"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
   waf:
     image: ostyr-waf:local
     pull_policy: never
@@ -153,6 +165,12 @@ services:
       - "0.0.0.0:8443:8443"
       - "0.0.0.0:9443:9443"
       - "0.0.0.0:9445:9445"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "tcp", "127.0.0.1:8443", "3000"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
   wafapply:
     image: ostyr-waf:local
     pull_policy: never
@@ -689,6 +707,12 @@ services:
       - ./config:/etc/ostyr:ro
       - ./secrets/zitadel-passkey:/run/ostyr-passkey:ro
       - passkeystate:/var/lib/ostyr-passkey-enrol
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "https", "127.0.0.1:8443", "platform", "/run/secrets/pg_ca", "/health", "3000"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 120s
   zitadelschema:
     image: ghcr.io/zitadel/zitadel:v4.20.6@sha256:169179455987c52d89c6c719bcd2871d6797e8a8df7c44396cd96d34eec56363
     read_only: true

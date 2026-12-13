@@ -1330,6 +1330,7 @@ waf_image_is_pinned() {
         "$platform_from" \
         'COPY --from=caddy-build --chown=0:0 /out/caddy /usr/bin/caddy' \
         'COPY --chown=0:0 ostyr-waf /usr/local/bin/ostyr-waf' \
+        'COPY --chown=0:0 ostyr-healthcheck /usr/local/bin/ostyr-healthcheck' \
         'COPY --chown=0:0 bootstrap.json /etc/ostyr-waf/bootstrap.json' \
         'COPY --chown=61183:61183 admin-state/ /var/lib/ostyr-waf-admin/' \
         'COPY --chown=61183:61183 waf-state/ /var/lib/ostyr-waf/' \
@@ -1388,12 +1389,12 @@ waf_state_dirs_are_private() {
     {
         printf 'COMPOSE_DIR=%s\nOUT_DIR=%s\nfetch_go() { :; }\n' "$COMPOSE_DIR" "$stage"
         sed -n '/^build_waf_context() {$/,/^}$/p' "$BUILD_FILE"
-        printf 'mkdir -p "%s/target/release"\ntouch "%s/target/release/ostyr-waf"\ncd "%s"\nbuild_waf_context\n' "$work" "$work" "$work"
+        printf 'mkdir -p "%s/target/release"\ntouch "%s/target/release/ostyr-waf" "%s/target/release/ostyr-healthcheck"\ncd "%s"\nbuild_waf_context\n' "$work" "$work" "$work" "$work"
     } >"$work/functions/run.sh"
     for mask in 022 077; do
         rm -rf "$stage" && mkdir -p "$stage/waf"
         (umask "$mask" && bash "$work/functions/run.sh") >"$work/run-$mask.log" 2>&1 || outcome=1
-        [[ "$(stat -c %a "$stage/waf/bootstrap.json")" == 644 ]] || outcome=1
+        [[ "$(stat -c %a "$stage/waf/bootstrap.json")" == 644 && "$(stat -c %a "$stage/waf/ostyr-healthcheck")" == 755 ]] || outcome=1
         for directory in waf/admin-state waf/admin-state/admin waf/waf-state waf/waf-state/out waf/waf-state/audit; do
             [[ "$(stat -c %a "$stage/$directory")" == 700 ]] || outcome=1
         done
@@ -1829,7 +1830,7 @@ heartbeat_directory_is_named_only_there() {
     services="$(wc -w <<<"$HEARTBEAT_SERVICES $BUS_HEARTBEAT_SERVICES")"
     [[ "$(grep -c "$HEARTBEAT_DIR" "$COMPOSE_FILE")" -eq $((2 * services + 1)) && "$(grep -c "^      - $HEARTBEAT_DIR:" "$COMPOSE_FILE")" -eq "$services" ]] \
         && [[ "$(grep -c "^      test: \[\"CMD\", \"/usr/local/bin/ostyr-healthcheck\", \"file-age\", \"$HEARTBEAT_DIR/" "$COMPOSE_FILE")" -eq "$services" ]] \
-        && [[ "$(grep -c 'ostyr-healthcheck' "$COMPOSE_FILE")" -eq "$services" ]]
+        && [[ "$(grep -c 'ostyr-healthcheck' "$COMPOSE_FILE")" -eq $((services + $(wc -w <<<"$HTTPS_SERVICES waf"))) ]]
 }
 
 nobody_depends_on_a_heartbeat_service() {
@@ -1970,6 +1971,84 @@ nobody_depends_on_a_bus_service_healthy() {
         ! awk -v target="$service" '/^  [^ ]/ || /^[^ ]/ {inside = 0} $0 == "    depends_on:" {inside = 1; next} inside && /^    [^ ]/ {inside = 0}
             inside && $0 == "      " target ":" {armed = 1; next} armed && $0 == "        condition: service_healthy" {found = 1} {armed = 0} END {exit !found}' "$COMPOSE_FILE" || return 1
     done
+}
+
+readonly HTTPS_CA_ARGUMENT=/run/secrets/pg_ca
+readonly HTTPS_SERVER_NAME=platform
+readonly HTTPS_DEADLINE_MS=3000
+readonly HTTPS_MIN_START_SECONDS=120
+readonly HTTPS_SERVICES="platform web passkeyenrol"
+readonly WAF_PROBE_PORT=8443
+
+https_expected_secrets() {
+    case "$1" in
+    platform) printf '%s' '    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, clickhouse_events_password, zitadel_login_token]' ;;
+    web) printf '%s' '    secrets: [pg_ca, api_tls_key, api_tls_cert]' ;;
+    passkeyenrol) printf '%s' '    secrets: [pg_service_password, pg_ca, api_tls_key, api_tls_cert, enrol_store_key]' ;;
+    *) return 1 ;;
+    esac
+}
+
+https_expected_volumes() {
+    case "$1" in
+    platform) printf '%s' $'      - ./config:/etc/ostyr:ro\n      - ./secrets/zitadel-settings:/etc/ostyr-zitadel:ro\n      - state:/var/lib/ostyr' ;;
+    web) printf '%s' $'      - ./config:/etc/ostyr:ro\n      - webstate:/var/lib/ostyr' ;;
+    passkeyenrol) printf '%s' $'      - ./config:/etc/ostyr:ro\n      - ./secrets/zitadel-passkey:/run/ostyr-passkey:ro\n      - passkeystate:/var/lib/ostyr-passkey-enrol' ;;
+    *) return 1 ;;
+    esac
+}
+
+https_expected_port() {
+    case "$1" in
+    web) printf '9443' ;;
+    *) printf '8443' ;;
+    esac
+}
+
+healthcheck_tail_is_exact() {
+    local block="$1" tail_lines start
+    tail_lines="$(sed -n '/^    healthcheck:$/,$p' <<<"$block")"
+    start="$(sed -n 's/^      start_period: \([0-9]*\)s$/\1/p' <<<"$tail_lines")"
+    [[ "$start" =~ ^[0-9]+$ && "$start" -ge "$HTTPS_MIN_START_SECONDS" && "$start" -le "$HEARTBEAT_AGE_CEILING" ]] \
+        && [[ "$(wc -l <<<"$tail_lines")" -eq 6 && "$(sed -n '/^      interval: /,/^      retries: /p' <<<"$tail_lines")" == "$HEARTBEAT_HEALTHCHECK_TAIL" ]]
+}
+
+https_service_is_pinned() {
+    local service="$1" block port
+    block="$(named_service "$service")" && port="$(https_expected_port "$service")" || return 1
+    grep -qxF "      test: [\"CMD\", \"/usr/local/bin/ostyr-healthcheck\", \"https\", \"127.0.0.1:$port\", \"$HTTPS_SERVER_NAME\", \"$HTTPS_CA_ARGUMENT\", \"/health\", \"$HTTPS_DEADLINE_MS\"]" <<<"$block" \
+        && [[ "$(grep -c 'ostyr-healthcheck' <<<"$block")" -eq 1 && "$(grep -c '^      test: ' <<<"$block")" -eq 1 ]] \
+        && healthcheck_tail_is_exact "$block" && ! grep -q 'CMD-SHELL' <<<"$block" \
+        && [[ "$(grep '^    secrets:' <<<"$block")" == "$(https_expected_secrets "$service")" && "$(service_items "$service" volumes)" == "$(https_expected_volumes "$service")" ]] \
+        && ! service_has_key "$service" tmpfs
+}
+
+https_services_are_pinned() {
+    local service
+    for service in $HTTPS_SERVICES; do
+        https_service_is_pinned "$service" || return 1
+    done
+    [[ "$(grep -c '^  pg_ca:$' "$COMPOSE_FILE")" -eq 1 && "$(sed -n '/^  pg_ca:$/{n;p}' "$COMPOSE_FILE")" == '    file: ./secrets/ca.crt' ]]
+}
+
+waf_probe_is_pinned() {
+    local block
+    block="$(named_service waf)"
+    grep -qxF "      test: [\"CMD\", \"/usr/local/bin/ostyr-healthcheck\", \"tcp\", \"127.0.0.1:$WAF_PROBE_PORT\", \"$HTTPS_DEADLINE_MS\"]" <<<"$block" \
+        && [[ "$(grep -c 'ostyr-healthcheck' <<<"$block")" -eq 1 && "$(grep -c '^      test: ' <<<"$block")" -eq 1 ]] && healthcheck_tail_is_exact "$block" && ! grep -q 'CMD-SHELL' <<<"$block"
+}
+
+nobody_depends_on_an_https_service_healthy() {
+    local service
+    for service in $HTTPS_SERVICES waf; do
+        ! awk -v target="$service" '/^  [^ ]/ || /^[^ ]/ {inside = 0} $0 == "    depends_on:" {inside = 1; next} inside && /^    [^ ]/ {inside = 0}
+            inside && $0 == "      " target ":" {armed = 1; next} armed && $0 == "        condition: service_healthy" {found = 1} {armed = 0} END {exit !found}' "$COMPOSE_FILE" || return 1
+    done
+}
+
+waf_image_ships_the_probe() {
+    [[ "$(grep -cxF 'COPY --chown=0:0 ostyr-healthcheck /usr/local/bin/ostyr-healthcheck' "$WAF_DOCKERFILE")" -eq 1 && "$(grep -c 'ostyr-healthcheck' "$WAF_DOCKERFILE")" -eq 1 ]] \
+        && grep -qxF '    cp target/release/ostyr-healthcheck "$OUT_DIR/waf/ostyr-healthcheck"' "$BUILD_FILE" && grep -qxF '    chmod 0755 "$OUT_DIR/waf/ostyr-healthcheck"' "$BUILD_FILE"
 }
 
 platform_image_ships_the_healthcheck() {
@@ -2777,6 +2856,10 @@ expect "the heartbeat directory is named by exactly one tmpfs and one healthchec
 expect "no service depends on a round service with a heartbeat healthcheck" nobody_depends_on_a_heartbeat_service
 expect "the five bus and gateway services carry the exact heartbeat tmpfs of their own uid, the exec-form file-age healthcheck with a max age and start period no lower than the shipped-settings bounds, and the heartbeat setting in the right file or argument" bus_services_are_pinned
 expect "no service depends on a bus or gateway service with a service_healthy condition" nobody_depends_on_a_bus_service_healthy
+expect "platform, web and passkeyenrol run the https probe on their own loopback port with server name platform, the public CA secret as the only trust input, the exact mount lists, the exact deadline and healthcheck tail" https_services_are_pinned
+expect "the waf runs a tcp probe on its own loopback port with the exact deadline and healthcheck tail" waf_probe_is_pinned
+expect "no service depends on an https service or the waf with a service_healthy condition" nobody_depends_on_an_https_service_healthy
+expect "the waf image copies ostyr-healthcheck on its own root-owned COPY line and build.sh stages it 0755" waf_image_ships_the_probe
 expect "build.sh makes every staged binary 0755 whatever the umask and the mode cargo left" build_makes_the_binaries_executable
 expect "build.sh makes the detection state directories 0700 and their files 0600 whatever the umask" build_makes_the_detection_state_private
 expect "build.sh puts an empty account store, mode 0600, in the state image directory (the Zitadel login refuses a start without it)" build_makes_the_empty_account_store

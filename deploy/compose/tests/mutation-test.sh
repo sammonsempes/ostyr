@@ -161,6 +161,10 @@ readonly HB_DIRECTORY="the heartbeat directory is named by exactly one tmpfs and
 readonly HB_DEPENDENCY="no service depends on a round service with a heartbeat healthcheck"
 readonly HB_BUS="the five bus and gateway services carry the exact heartbeat tmpfs of their own uid, the exec-form file-age healthcheck with a max age and start period no lower than the shipped-settings bounds, and the heartbeat setting in the right file or argument"
 readonly HB_BUS_DEPENDENCY="no service depends on a bus or gateway service with a service_healthy condition"
+readonly HTTPS_PINNED="platform, web and passkeyenrol run the https probe on their own loopback port with server name platform, the public CA secret as the only trust input, the exact mount lists, the exact deadline and healthcheck tail"
+readonly WAF_PROBE="the waf runs a tcp probe on its own loopback port with the exact deadline and healthcheck tail"
+readonly HTTPS_DEPENDENCY="no service depends on an https service or the waf with a service_healthy condition"
+readonly WAF_PROBE_IMAGE="the waf image copies ostyr-healthcheck on its own root-owned COPY line and build.sh stages it 0755"
 readonly HB_IMAGE="the platform image copies ostyr-healthcheck on its own root-owned COPY line, build.sh builds it and the build context admits it, and the image runs nothing"
 readonly HB_PRLIMIT="the platform image copies /usr/bin/prlimit and libsmartcols.so.1 from that stage and nothing else"
 readonly HB_BINARIES="every binary a compose command starts is in the image COPY line and both build lists"
@@ -308,12 +312,33 @@ STATIC_REFUSAL[oncall_second_tmpfs_under_heartbeat]="$HB_DIRECTORY"
 STATIC_REFUSAL[grc_volume_under_heartbeat]="$HB_DIRECTORY"
 STATIC_REFUSAL[hunt_bind_under_heartbeat]="$HB_DIRECTORY"
 STATIC_REFUSAL[oncall_depended_on_started]="$HB_DEPENDENCY"
+for https_service in platform web passkeyenrol; do
+    STATIC_REFUSAL[${https_service}_https_shell_form]="$HTTPS_PINNED"
+    STATIC_REFUSAL[${https_service}_https_server_name_changed]="$HTTPS_PINNED"
+    STATIC_REFUSAL[${https_service}_https_deadline_over_timeout]="$HTTPS_PINNED"
+    STATIC_REFUSAL[${https_service}_https_port_changed]="$HTTPS_PINNED"
+    STATIC_REFUSAL[${https_service}_https_ca_is_key]="$HTTPS_PINNED"
+    STATIC_REFUSAL[${https_service}_https_start_period_too_small]="$HTTPS_PINNED"
+    STATIC_REFUSAL[${https_service}_https_argument_interpolated]="$INTERPOLATION"
+    STATIC_REFUSAL[${https_service}_https_adds_secret]="$HTTPS_PINNED"
+    STATIC_REFUSAL[${https_service}_https_adds_mount]="$HTTPS_PINNED"
+    STATIC_REFUSAL[${https_service}_https_depended_on_healthy]="$HTTPS_DEPENDENCY"
+done
+STATIC_REFUSAL[https_probe_ca_is_key]="$HTTPS_PINNED"
+STATIC_REFUSAL[pg_ca_source_changed]="$HTTPS_PINNED"
+STATIC_REFUSAL[waf_probe_removed]="$WAF_PROBE"
+STATIC_REFUSAL[waf_healthcheck_shell_form]="$WAF_PROBE"
+STATIC_REFUSAL[waf_probe_port_changed]="$WAF_PROBE"
+STATIC_REFUSAL[waf_probe_deadline_over_timeout]="$WAF_PROBE"
+STATIC_REFUSAL[waf_start_period_too_small]="$WAF_PROBE"
+STATIC_REFUSAL[waf_depended_on_healthy]="$HTTPS_DEPENDENCY"
+STATIC_REFUSAL[healthcheck_argument_interpolated]="$INTERPOLATION"
 declare -A STRAY_REFUSAL=([override_file]="$STRAY" [dotenv_compose_file]="$STRAY")
 declare -A PARSED_REFUSAL=()
 for mutant in "${!STATIC_REFUSAL[@]}"; do
     PARSED_REFUSAL[$mutant]="$PARSED"
 done
-unset 'PARSED_REFUSAL[relay_network_mode_host]' 'PARSED_REFUSAL[network_mode_host]' 'PARSED_REFUSAL[dollar_default]' 'PARSED_REFUSAL[esc_secopt]' 'PARSED_REFUSAL[esc_pgcmd]' 'PARSED_REFUSAL[esc_tmpfs]' 'PARSED_REFUSAL[env_passthrough]' 'PARSED_REFUSAL[bin_capadd]' 'PARSED_REFUSAL[bin_pgsecret]' 'PARSED_REFUSAL[bin_platform_cmd]' 'PARSED_REFUSAL[flow_anchor]' 'PARSED_REFUSAL[flow_alias]'
+unset 'PARSED_REFUSAL[relay_network_mode_host]' 'PARSED_REFUSAL[network_mode_host]' 'PARSED_REFUSAL[dollar_default]' 'PARSED_REFUSAL[esc_secopt]' 'PARSED_REFUSAL[esc_pgcmd]' 'PARSED_REFUSAL[esc_tmpfs]' 'PARSED_REFUSAL[env_passthrough]' 'PARSED_REFUSAL[bin_capadd]' 'PARSED_REFUSAL[bin_pgsecret]' 'PARSED_REFUSAL[bin_platform_cmd]' 'PARSED_REFUSAL[flow_anchor]' 'PARSED_REFUSAL[flow_alias]' 'PARSED_REFUSAL[healthcheck_argument_interpolated]'
 for mutant in "${!STRAY_REFUSAL[@]}"; do
     PARSED_REFUSAL[$mutant]="$PARSED"
 done
@@ -839,6 +864,9 @@ file_static_runs() {
     launch file_static_run go_check_removed STATIC_TEST_BUILD_FILE "$build" 's#if \[\[ "$(digest_of "$private")" != "$sha256" \]\]; then#if false; then#' "$WAF_FETCH_DESC"
     launch file_static_run ubuntu_digest_changed STATIC_TEST_PINS_FILE "$COMPOSE_DIR/../../lab/images/pins.tsv" 's#^ubuntu-index\t168a#ubuntu-index\t169a#' "$WAF_IMAGE_DESC"
     launch file_static_run waf_image_platform_binaries STATIC_TEST_WAF_DOCKERFILE "$waf_dockerfile" 's#^USER#COPY --chown=65532:65532 ostyr-platform /usr/local/bin/\nUSER#' "$WAF_IMAGE_DESC"
+    launch file_static_run waf_healthcheck_binary_service_owned STATIC_TEST_WAF_DOCKERFILE "$waf_dockerfile" 's#^COPY --chown=0:0 ostyr-healthcheck#COPY --chown=61183:61183 ostyr-healthcheck#' "$WAF_PROBE_IMAGE"
+    launch file_static_run waf_healthcheck_binary_not_copied STATIC_TEST_WAF_DOCKERFILE "$waf_dockerfile" '/ostyr-healthcheck/d' "$WAF_PROBE_IMAGE"
+    launch file_static_run waf_healthcheck_binary_mode_not_set STATIC_TEST_BUILD_FILE "$build" '/^    chmod 0755 "$OUT_DIR\/waf\/ostyr-healthcheck"$/d' "$WAF_PROBE_IMAGE"
     launch file_static_run platform_image_caddy STATIC_TEST_DOCKERFILE "$COMPOSE_DIR/image/Dockerfile" 's#^USER 65532:65532#COPY --chown=0:0 caddy /usr/bin/caddy\nUSER 65532:65532#' "$WAF_IMAGE_DESC"
     local crowdsec_dockerfile="$COMPOSE_DIR/image/crowdsec.Dockerfile" pins="$COMPOSE_DIR/../../lab/images/pins.tsv"
     launch config_static_run online_client_set crowdsec/config.yaml 's#^  server:$#  server:\n    online_client:\n      credentials_path: /etc/crowdsec/online_api_credentials.yaml#' "$CROWDSEC_OFFLINE_DESC"
