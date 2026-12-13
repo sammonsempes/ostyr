@@ -51,6 +51,8 @@ pub async fn run_gateway(
     let sources = Sources {
         commands: orders_source(Arc::clone(&shared)),
         events: gateway_sink(shared),
+        packages: None,
+        desktop: None,
     };
     match ticking {
         Some(tick) => Ok(run_server_ticking(server, (listener, relay), shutdown, sources, (ready, tick)).await?),

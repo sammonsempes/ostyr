@@ -206,7 +206,7 @@ async fn the_real_executor_fetches_over_mutual_tls_and_stages_the_exact_file() -
     let _logging = scoped_logging();
     let dir = tempfile::tempdir()?;
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(DIR_MODE))?;
-    let running = gateway(dir.path(), package).await?;
+    let running = gateway(dir.path(), Box::new(package)).await?;
     let env = Arc::new(stage_env_for(dir.path(), &running)?);
     let order = stage_order(NEWER, STAGE_SEED, FIRST)?;
     let runtime = tokio::runtime::Handle::current();
@@ -246,7 +246,7 @@ async fn a_package_the_gateway_does_not_hold_is_a_fetch_failed_outcome_and_no_fi
     let _logging = scoped_logging();
     let dir = tempfile::tempdir()?;
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(DIR_MODE))?;
-    let running = gateway(dir.path(), |_sha256| Err(PackageRefusal::NotFound)).await?;
+    let running = gateway(dir.path(), Box::new(|_sha256| Err(PackageRefusal::NotFound))).await?;
     let env = Arc::new(stage_env_for(dir.path(), &running)?);
     let order = stage_order(NEWER, STAGE_SEED, FIRST)?;
     let runtime = tokio::runtime::Handle::current();

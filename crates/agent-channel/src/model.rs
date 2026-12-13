@@ -1,7 +1,7 @@
 use crate::error::ChannelError;
 use crate::proto::{EventBatch, ShellCloseReason, ShellFrame};
 use crate::types::{
-    AgentOnlyVerifier, AuditSink, ClockFn, CommandSource, EventSink, ExecuteFn, IncomingConnections, NowFn, PackageSource, PackageStream,
+    AgentOnlyVerifier, AuditSink, ClockFn, CommandSource, EventSink, ExecuteFn, FetchCapFn, IncomingConnections, NowFn, PackageSource, PackageStream,
     PendingRegistry, RelayFn, RevocationWatch, SharedDesktop, SharedPackages, SharedServerConfig, SharedSettings, SharedState, ShellSink,
     ShellSource,
 };
@@ -659,6 +659,8 @@ pub struct Presence {
 pub struct Sources {
     pub events: EventSink,
     pub commands: CommandSource,
+    pub packages: Option<SharedPackages>,
+    pub desktop: Option<SharedDesktop>,
 }
 
 
@@ -1152,7 +1154,7 @@ pub enum FetchRefusal {
 pub struct PackagesState {
     pub source: PackageSource,
     pub running: Mutex<HashSet<Identity>>,
-    pub max_concurrent: usize,
+    pub max_concurrent: FetchCapFn,
 }
 
 

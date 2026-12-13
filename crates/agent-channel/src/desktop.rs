@@ -32,10 +32,15 @@ pub const DESKTOP_UNAVAILABLE_TEXT: &str = "desktop claim unavailable";
 
 /// The channel router plus the claim route; `channel_router` alone does not serve it.
 pub fn desktop_router(state: SharedState, desktop: SharedDesktop) -> Router {
-    let route_state = Arc::clone(&state);
-    channel_router(state).route_service(
+    add_desktop_route(channel_router(Arc::clone(&state)), state, desktop)
+}
+
+
+/// Adds the claim route to an existing router, so it shares every route, layer and limit of that router.
+pub fn add_desktop_route(router: Router, state: SharedState, desktop: SharedDesktop) -> Router {
+    router.route_service(
         DESKTOP_PATH,
-        service_fn(move |request| desktop_route(Arc::clone(&route_state), Arc::clone(&desktop), request)),
+        service_fn(move |request| desktop_route(Arc::clone(&state), Arc::clone(&desktop), request)),
     )
 }
 

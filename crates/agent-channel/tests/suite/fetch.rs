@@ -189,7 +189,7 @@ async fn rig(custom: bool) -> Result<Rig, Box<dyn Error>> {
     let router = if custom {
         custom_router(Arc::clone(&state))
     } else {
-        packages_router(Arc::clone(&state), Arc::new(new_packages(source)))
+        packages_router(Arc::clone(&state), Arc::new(new_packages(Box::new(source))))
     };
     let server = start_server_routed(&paths, empty_revocation(&paths)?, state, TcpListener::bind("127.0.0.1:0").await?, router).await?;
     let agent_paths = client_paths(dir.path(), "agent", &platform, &platform.agent_ca, &agent_spec(&[AGENT_URI]))?;
