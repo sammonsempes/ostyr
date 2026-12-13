@@ -1586,6 +1586,8 @@ fn an_open_desktop_goes_to_the_desktop_executor_alone_and_is_recorded_after_it_a
         reboot: Some(other),
         stop: Some(other),
         quarantine: Some(other),
+        update: None,
+        change_policy: None,
         restart: None,
         version: TEST_VERSION,
     };
@@ -1634,6 +1636,8 @@ fn an_open_desktop_without_a_desktop_executor_is_refused_by_name_with_every_othe
         reboot: Some(admit),
         stop: Some(admit),
         quarantine: Some(admit),
+        update: None,
+        change_policy: None,
         restart: None,
         version: TEST_VERSION,
     };
@@ -1740,6 +1744,8 @@ fn each_supported_action_goes_to_its_own_executor_and_is_recorded_after_admissio
         reboot: None,
         stop: None,
         quarantine: None,
+        update: None,
+        change_policy: None,
         restart: None,
         version: TEST_VERSION,
     };
@@ -1864,6 +1870,8 @@ fn only_the_restore_reaches_the_quarantine_executor_and_nothing_else_is_executed
         reboot: Some(reboot_admit),
         stop: Some(stop_admit),
         quarantine: Some(quarantine_admit),
+        update: None,
+        change_policy: None,
         restart: None,
         version: TEST_VERSION,
     };
@@ -2096,6 +2104,8 @@ fn a_kill_goes_to_the_kill_executor_alone_and_is_recorded_only_after_it_admits()
         reboot: None,
         stop: None,
         quarantine: None,
+        update: None,
+        change_policy: None,
         restart: None,
         version: TEST_VERSION,
     };
@@ -2223,6 +2233,114 @@ fn a_stop_goes_to_the_stop_executor_alone_and_without_one_is_unsupported() -> Te
         Err(ExecuteRefusal::Unsupported)
     );
     assert_eq!(stops.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+
+#[test]
+fn an_update_and_a_change_policy_go_to_their_own_executor_and_without_one_are_unsupported() -> TestResult {
+    let (sender, mut receiver) = mpsc::channel(REBOOT_QUEUE);
+    let updates = AtomicU32::new(0);
+    let policies = AtomicU32::new(0);
+    let update: &ExecuteFn<'_> = &|_command| {
+        updates.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let change_policy: &ExecuteFn<'_> = &|_command| {
+        policies.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    };
+    let other: &ExecuteFn<'_> = &|_command| Err(ExecuteRefusal::Invalid);
+    let executors = Executors {
+        reboot: Some(other),
+        update: Some(update),
+        change_policy: Some(change_policy),
+        ..Executors::default()
+    };
+    let update_action = Action::Update {
+        version: "1.0.0".to_owned(),
+        sha256: String::new(),
+        size: 1,
+        release_signature: [0; agent_command::model::RELEASE_SIGNATURE_BYTES],
+    };
+    let policy_action = Action::ChangePolicy {
+        version: 1,
+        policy: "p".to_owned(),
+    };
+    assert_eq!(
+        dispatch_command(&sender, &executors, action_command(FIRST, update_action.clone())),
+        Ok(())
+    );
+    assert_eq!((updates.load(Ordering::SeqCst), policies.load(Ordering::SeqCst)), (1, 0));
+    assert_eq!(receiver.try_recv()?.sequence, FIRST);
+    assert_eq!(
+        dispatch_command(&sender, &executors, action_command(SECOND, policy_action.clone())),
+        Ok(())
+    );
+    assert_eq!((updates.load(Ordering::SeqCst), policies.load(Ordering::SeqCst)), (1, 1));
+    assert_eq!(receiver.try_recv()?.sequence, SECOND);
+    let only_policy = Executors {
+        change_policy: Some(change_policy),
+        ..Executors::default()
+    };
+    let only_update = Executors {
+        update: Some(update),
+        ..Executors::default()
+    };
+    assert_eq!(
+        dispatch_command(&sender, &only_policy, action_command(FIRST, update_action)),
+        Err(ExecuteRefusal::Unsupported)
+    );
+    assert_eq!(
+        dispatch_command(&sender, &only_update, action_command(SECOND, policy_action)),
+        Err(ExecuteRefusal::Unsupported)
+    );
+    assert_eq!((updates.load(Ordering::SeqCst), policies.load(Ordering::SeqCst)), (1, 1));
+    assert!(receiver.try_recv().is_err());
+    Ok(())
+}
+
+
+#[test]
+fn a_busy_update_executor_refuses_and_records_nothing() -> TestResult {
+    let (sender, mut receiver) = mpsc::channel(REBOOT_QUEUE);
+    let busy: &ExecuteFn<'_> = &|_command| Err(ExecuteRefusal::Busy);
+    let executors = Executors {
+        update: Some(busy),
+        ..Executors::default()
+    };
+    let action = Action::Update {
+        version: "1.0.0".to_owned(),
+        sha256: String::new(),
+        size: 1,
+        release_signature: [0; agent_command::model::RELEASE_SIGNATURE_BYTES],
+    };
+    assert_eq!(
+        dispatch_command(&sender, &executors, action_command(FIRST, action)),
+        Err(ExecuteRefusal::Busy)
+    );
+    assert!(receiver.try_recv().is_err());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_recorded_change_policy_keeps_its_version_and_never_its_text() -> TestResult {
+    let (sender, receiver) = mpsc::channel(REBOOT_QUEUE);
+    let command = action_command(
+        FIRST,
+        Action::ChangePolicy {
+            version: SECOND,
+            policy: "POLICY-MARKER-TEXT".to_owned(),
+        },
+    );
+    sender.send(command).await?;
+    drop(sender);
+    let mut recorded = Vec::new();
+    assert_eq!(record_commands(receiver, &mut recorded).await, 1);
+    let line = String::from_utf8(recorded)?;
+    assert!(line.contains("ChangePolicy { version: 2 }"), "{line}");
+    assert!(!line.contains("POLICY-MARKER"), "{line}");
     Ok(())
 }
 

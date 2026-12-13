@@ -140,12 +140,21 @@ pub fn now_seconds() -> u64 {
 }
 
 
+/// The action as recorded: a policy keeps its version only, never its text.
+pub fn recorded_action(action: &Action) -> String {
+    match action {
+        Action::ChangePolicy { version, .. } => format!("ChangePolicy {{ version: {version} }}"),
+        other => format!("{other:?}"),
+    }
+}
+
+
 /// Appends one line per command; a failed write is logged.
 pub async fn record_commands<Output: Write>(receiver: mpsc::Receiver<Command>, mut out: Output) -> u64 {
     ReceiverStream::new(receiver)
         .fold(0, |count, command| {
-            let written =
-                writeln!(out, "{} {} {} {:?}", command.tenant, command.agent_id, command.sequence, command.action).and_then(|()| out.flush());
+            let action = recorded_action(&command.action);
+            let written = writeln!(out, "{} {} {} {}", command.tenant, command.agent_id, command.sequence, action).and_then(|()| out.flush());
             match written {
                 Ok(()) => std::future::ready(count + 1),
                 Err(error) => {
@@ -257,12 +266,9 @@ pub fn dispatch_command(sender: &mpsc::Sender<Command>, executors: &Executors<'_
         Action::Reboot { .. } => route_supported(sender, executors.reboot, command),
         Action::Stop { .. } => route_supported(sender, executors.stop, command),
         Action::Quarantine { .. } | Action::RestoreQuarantine { .. } => route_supported(sender, executors.quarantine, command),
-        Action::RunScript { .. }
-        | Action::Update { .. }
-        | Action::Uninstall
-        | Action::ChangePolicy { .. }
-        | Action::InstallUpdates { .. }
-        | Action::Scan { .. } => refuse_unsupported(&command),
+        Action::Update { .. } => route_supported(sender, executors.update, command),
+        Action::ChangePolicy { .. } => route_supported(sender, executors.change_policy, command),
+        Action::RunScript { .. } | Action::Uninstall | Action::InstallUpdates { .. } | Action::Scan { .. } => refuse_unsupported(&command),
     }
 }
 
