@@ -1,9 +1,13 @@
 use crate::common::types::TestResult;
-use crate::common::{engine_at, key_entry, keys_text, public_hex, replace_file, KEY_COUNT, LIFETIME, NOW, ROUTINE_SEED, SECOND, SEED_LENGTH};
+use crate::common::{
+    engine_at, key_entry, keys_text, public_hex, replace_file, small_order_cases, KEY_COUNT, LIFETIME, NOW, ROUTINE_ID, ROUTINE_SEED, SECOND,
+    SEED_LENGTH,
+};
 use agent_command::error::KeyFileError;
 use agent_command::keys::{keys_state, parse_public_key, trusted_key};
 use agent_command::model::{KeyClass, RawKey};
 use core_config::reload::{current_config, reload, ReloadOutcome};
+use data_encoding::HEXLOWER;
 use tempfile::tempdir;
 
 
@@ -71,6 +75,25 @@ fn a_bad_public_key_names_the_key() -> TestResult {
 
 
 #[test]
+fn every_small_order_encoding_is_refused_by_name() -> TestResult {
+    let wrong: Vec<String> = small_order_cases()
+        .iter()
+        .filter(|case| {
+            let outcome = parse_public_key("k", &case.hex);
+            if case.decompresses {
+                !matches!(outcome, Err(KeyFileError::WeakKey { .. }))
+            } else {
+                !matches!(outcome, Err(KeyFileError::PublicKey { .. }))
+            }
+        })
+        .map(|case| format!("{}: {}", case.name, case.hex))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:?}");
+    Ok(())
+}
+
+
+#[test]
 fn a_duplicate_id_and_an_inverted_period_are_refused() -> TestResult {
     let twice = format!(
         "keys:\n{}{}",
@@ -111,6 +134,25 @@ fn a_reload_with_an_invalid_file_keeps_the_old_keys() -> TestResult {
     replace_file(&path, "keys:\n  - id: x\n")?;
     assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }));
     assert_eq!(current_config(&engine).keys.len(), KEY_COUNT);
+    Ok(())
+}
+
+
+#[test]
+fn a_reload_with_a_weak_key_is_refused_and_the_old_keys_stay() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("keys.yaml");
+    let good = keys_text(false, NOW + LIFETIME);
+    replace_file(&path, &good)?;
+    let engine = engine_at(&path)?;
+    let weak = good.replace(&public_hex(ROUTINE_SEED), &format!("01{}", "00".repeat(SEED_LENGTH - 1)));
+    assert_ne!(weak, good);
+    replace_file(&path, &weak)?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }));
+    let keys = current_config(&engine);
+    assert_eq!(keys.keys.len(), KEY_COUNT);
+    let kept = keys.keys.get(ROUTINE_ID).ok_or("routine key lost")?;
+    assert_eq!(HEXLOWER.encode(&kept.public_key.to_bytes()), public_hex(ROUTINE_SEED));
     Ok(())
 }
 

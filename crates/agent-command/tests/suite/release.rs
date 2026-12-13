@@ -1,11 +1,11 @@
 use crate::common::types::TestResult;
-use crate::common::{key_entry, signing_key, SEED_LENGTH, UPDATE_SHA256};
+use crate::common::{key_entry, signing_key, small_order_cases, SEED_LENGTH, UPDATE_SHA256};
 use agent_command::codec::signing_message;
 use agent_command::model::RELEASE_SIGNATURE_BYTES;
 use agent_command::release::{
-    parse_release_keys, parse_signature, parse_size, precheck_keys_bytes, read_seed, release_message, sign_release, valid_release_key_id,
-    valid_release_tuple, verify_release, write_release_signature, write_release_verdict, ReleaseError, ReleaseKey, ReleaseKeys, FORBIDDEN_KEYS_BYTES,
-    MAX_RELEASE_KEYS_BYTES, RELEASE_CONTEXT,
+    parse_release_keys, parse_signature, parse_size, precheck_keys_bytes, read_seed, release_message, release_public_key, sign_release,
+    valid_release_key_id, valid_release_tuple, verify_release, write_release_signature, write_release_verdict, ReleaseError, ReleaseKey, ReleaseKeys,
+    FORBIDDEN_KEYS_BYTES, MAX_RELEASE_KEYS_BYTES, RELEASE_CONTEXT,
 };
 use data_encoding::{BASE64, HEXLOWER};
 use ed25519_dalek::{Signer, VerifyingKey};
@@ -291,6 +291,22 @@ fn keys_file_refusals() -> TestResult {
     assert!(accepted.is_empty(), "{accepted:?}");
     assert!(parse_release_keys(format!("keys:\n{entry}{second}").as_bytes())?.keys.len() == TWO);
     assert!(precheck_keys_bytes(good.as_bytes()).is_ok());
+    Ok(())
+}
+
+
+#[test]
+fn every_small_order_encoding_is_refused_as_a_release_key() -> TestResult {
+    let accepted = small_order_cases()
+        .iter()
+        .try_fold(Vec::<&str>::new(), |mut names, case| -> Result<Vec<&str>, Box<dyn Error>> {
+            let text = BASE64.encode(&HEXLOWER.decode(case.hex.as_bytes())?);
+            if !matches!(release_public_key(&text), Err(ReleaseError::KeysInvalid)) {
+                names.push(case.name);
+            }
+            Ok(names)
+        })?;
+    assert!(accepted.is_empty(), "{accepted:?}");
     Ok(())
 }
 
