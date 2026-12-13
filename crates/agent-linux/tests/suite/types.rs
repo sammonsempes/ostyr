@@ -33,3 +33,10 @@ pub type WalkSeen = Vec<(Vec<u8>, u64, bool)>;
 
 
 pub type Walked = Result<(agent_linux::scan_walk::WalkReport, WalkSeen), agent_linux::scan_walk::WalkError>;
+
+
+pub type GatedPolicy = (
+    std::sync::Arc<agent_linux::policy_change::PolicyEnv>,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+);

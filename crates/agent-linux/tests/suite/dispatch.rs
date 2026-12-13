@@ -47,7 +47,7 @@ const HANG_GUARD_OUTCOME_SECONDS: u64 = 120;
 const VARIANT_COUNT: usize = 15;
 
 
-const KIND_COUNT: usize = 8;
+const KIND_COUNT: usize = 9;
 
 
 const INVALID_UTF8_BYTE: u8 = 0xff;
@@ -112,6 +112,7 @@ struct Rig {
     stop: StopEnv,
     quarantine: QuarantineEnv,
     outcomes: OutcomeSink,
+    policy: Arc<agent_linux::policy_change::PolicyEnv>,
 }
 
 
@@ -136,7 +137,15 @@ fn rig(settings_text: &str) -> Result<Rig, Box<dyn std::error::Error>> {
             dir.path().display()
         ),
     )?;
+    let policy_audit: Arc<SharedAuditFn> = Arc::from(shared_log_audit(&log));
+    let policy = crate::support::policy_env(
+        &dir.path().join("linux.yaml"),
+        &state,
+        Arc::new(crate::support::same_sink(&outcomes)),
+        &policy_audit,
+    )?;
     Ok(Rig {
+        policy,
         settings: dir.path().join("linux.yaml"),
         dir,
         state,
@@ -196,6 +205,7 @@ fn env<'a>(rig: &'a Rig, run: NftFn, channel: &'a [SocketAddr]) -> AdminEnv<'a> 
         stop: &rig.stop,
         quarantine: &rig.quarantine,
         outcomes: &rig.outcomes,
+        policy: &rig.policy,
     }
 }
 
@@ -1554,6 +1564,10 @@ fn every_order_kind_has_the_outcome_kind_with_its_own_name() -> TestResult {
             entry: 1,
             sha256: String::new(),
         }),
+        AdminKind::ChangePolicy {
+            version: 1,
+            policy: String::new(),
+        },
     ];
     assert_eq!(kinds.len(), KIND_COUNT);
     for kind in &kinds {
@@ -1937,5 +1951,172 @@ async fn a_kill_line_is_a_success_only_when_the_process_was_seen_to_exit() -> Te
         event_lines(&not_exited)?,
         vec![expected_line("kill", SECOND, "failure", "signalled_not_exited")]
     );
+    Ok(())
+}
+
+
+const POLICY_TEXT: &str = "settings:\n  poll_millis: 7\n";
+
+
+const FLOOD: u64 = 6;
+
+
+fn refusing_spawn(_name: &'static str, _job: Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<()> {
+    Err(std::io::Error::other("no thread"))
+}
+
+
+fn change_order(version: u64, sequence: u64) -> AdminOrder {
+    order(
+        AdminKind::ChangePolicy {
+            version,
+            policy: POLICY_TEXT.to_owned(),
+        },
+        sequence,
+    )
+}
+
+
+fn gated_policy(rig: &Rig, spawn: agent_channel::types::SpawnFn) -> Result<crate::types::GatedPolicy, Box<dyn std::error::Error>> {
+    let ticks = Arc::new(AtomicU64::new(0));
+    let (hooks, entered, release) = crate::support::gated_hooks(&ticks);
+    let log = Arc::new(open_file_log(&rig.dir.path().join("policy-audit"))?);
+    let audit: Arc<SharedAuditFn> = Arc::from(shared_log_audit(&log));
+    let sink = OutcomeSink {
+        spawn,
+        ..crate::support::same_sink(&rig.outcomes)
+    };
+    let policy = crate::support::policy_env_with(&rig.settings, &rig.state, Arc::new(sink), &audit, true, Some(hooks))?;
+    Ok((Arc::new(policy), entered, release))
+}
+
+
+fn started_count(rig: &Rig) -> Result<usize, Box<dyn std::error::Error>> {
+    Ok(fs::read_to_string(rig.dir.path().join("policy-audit"))?
+        .lines()
+        .filter(|line| line.contains("policy.change_started"))
+        .count())
+}
+
+
+fn reasons(rig: &Rig) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    Ok(event_lines(rig)?
+        .iter()
+        .filter_map(|line| line.pointer("/agent/command").and_then(Value::as_object))
+        .filter_map(|command| Some((command.get("kind")?.as_str()?.to_owned(), command.get("reason")?.as_str()?.to_owned())))
+        .collect())
+}
+
+
+#[test]
+fn a_change_policy_command_is_queued_as_its_version_and_text_with_its_own_kind() -> TestResult {
+    let (sender, mut receiver) = admin_queue();
+    let execute = admin_execute_fn(sender, Arc::new(AtomicBool::new(false)));
+    let queued = command(
+        Action::ChangePolicy {
+            version: THIRD,
+            policy: POLICY_TEXT.to_owned(),
+        },
+        FIRST,
+    );
+    assert_eq!(execute(queued), Ok(()));
+    let received = receiver.try_recv()?;
+    assert_eq!(kind_name(&received.kind), "change_policy");
+    assert_eq!(
+        received.kind,
+        AdminKind::ChangePolicy {
+            version: THIRD,
+            policy: POLICY_TEXT.to_owned()
+        }
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_change_policy_order_is_never_run_as_an_isolation_order() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let env = env(&rig, never_called, &channel);
+    assert!(matches!(run_order(&env, &change_order(1, FIRST)).await, Err(IsolationError::Usage)));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_policy_change_waiting_for_its_reload_never_delays_the_next_order() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let (policy, entered, release) = gated_policy(&rig, agent_channel::blocking::spawn_named)?;
+    let gated = AdminEnv {
+        policy: &policy,
+        ..env(&rig, fake_nft, &channel)
+    };
+    let (sender, receiver) = admin_queue();
+    sender.try_send(change_order(1, FIRST))?;
+    sender.try_send(order(AdminKind::Ping, SECOND))?;
+    drop(sender);
+    let guard = Duration::from_secs(HANG_GUARD_OUTCOME_SECONDS);
+    tokio::time::timeout(guard, run_admin_worker(receiver, &gated, &AtomicBool::new(false))).await?;
+    entered.recv_timeout(guard)?;
+    assert!(policy.slot.load(Ordering::SeqCst));
+    assert_eq!(reasons(&rig)?, vec![("ping".to_owned(), "ok".to_owned())]);
+    release.send(())?;
+    assert!(crate::support::slot_freed(&policy.slot));
+    assert_eq!(
+        reasons(&rig)?,
+        vec![
+            ("ping".to_owned(), "ok".to_owned()),
+            ("change_policy".to_owned(), "unconfirmed".to_owned())
+        ]
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_flood_of_policy_changes_takes_one_slot_and_one_thread_and_the_rest_are_busy() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let (policy, entered, release) = gated_policy(&rig, agent_channel::blocking::spawn_named)?;
+    let gated = AdminEnv {
+        policy: &policy,
+        ..env(&rig, fake_nft, &channel)
+    };
+    let (sender, receiver) = admin_queue();
+    (1..=FLOOD).try_for_each(|sequence| sender.try_send(change_order(sequence, sequence)))?;
+    drop(sender);
+    let guard = Duration::from_secs(HANG_GUARD_OUTCOME_SECONDS);
+    tokio::time::timeout(guard, run_admin_worker(receiver, &gated, &AtomicBool::new(false))).await?;
+    entered.recv_timeout(guard)?;
+    assert_eq!(started_count(&rig)?, 1);
+    let busy: Vec<_> = reasons(&rig)?.into_iter().filter(|(_, reason)| reason == "busy").collect();
+    assert_eq!(busy.len(), usize::try_from(FLOOD)? - 1);
+    release.send(())?;
+    assert!(crate::support::slot_freed(&policy.slot));
+    assert_eq!(started_count(&rig)?, 1);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refused_thread_start_is_apply_failed_and_frees_the_slot() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let (policy, _entered, _release) = gated_policy(&rig, refusing_spawn)?;
+    let gated = AdminEnv {
+        policy: &policy,
+        ..env(&rig, fake_nft, &channel)
+    };
+    let (sender, receiver) = admin_queue();
+    sender.try_send(change_order(1, FIRST))?;
+    drop(sender);
+    run_admin_worker(receiver, &gated, &AtomicBool::new(false)).await;
+    assert!(!policy.slot.load(Ordering::SeqCst));
+    assert_eq!(reasons(&rig)?, vec![("change_policy".to_owned(), "apply_failed".to_owned())]);
     Ok(())
 }

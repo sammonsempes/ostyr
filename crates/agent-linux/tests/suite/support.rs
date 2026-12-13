@@ -1,15 +1,26 @@
+use agent_channel::app::reload_context;
 use agent_channel::model::CommandKind;
 use agent_command::model::KeyClass;
 use agent_linux::cursor::open_state_dir;
 use agent_linux::follow::poll;
 use agent_linux::model::{Follower, OutcomeSink, OutcomeTicket, Paths, Report, SourceSettings, StateDir};
+use agent_linux::model::{LinuxFile, LINUX_MODULE};
+use agent_linux::policy::load_with_policy;
+use agent_linux::policy_change::{no_staged_step, production_policy_env, rename_in, PolicyEnv, PolicyHooks};
+use agent_linux::settings::{settings_loader, settings_state};
+use agent_linux::trusted::read_trusted_capped;
 use agent_linux::types::SpoolLock;
+use core_config::reload::{open_engine, ReloadEngine};
+use core_config::types::SharedAuditFn;
+use parking_lot::Mutex;
 use std::error::Error;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::{tempdir, TempDir};
 
 
@@ -106,10 +117,16 @@ impl std::io::Write for CaptureWriter {
 
 /// Runs the work and returns what it logged, one anchor registered first so parallel tests cannot cache the callsites as never.
 pub fn captured_logs(work: impl FnOnce()) -> Result<String, Box<dyn Error>> {
+    captured_logs_at(tracing::Level::INFO, work)
+}
+
+
+pub fn captured_logs_at(level: tracing::Level, work: impl FnOnce()) -> Result<String, Box<dyn Error>> {
     std::sync::LazyLock::force(&ANCHOR);
     let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let writer = std::sync::Arc::clone(&buffer);
     let subscriber = tracing_subscriber::fmt()
+        .with_max_level(level)
         .with_ansi(false)
         .with_writer(move || CaptureWriter(std::sync::Arc::clone(&writer)))
         .finish();
@@ -205,3 +222,126 @@ pub fn line_entry(text: &[u8]) -> std::io::Result<agent_linux::model::JournalEnt
     agent_linux::journal_scan::read_entry(&mut std::io::Cursor::new(input), JOURNAL_TEST_LINE_CAP)
         .and_then(|found| found.ok_or_else(|| std::io::Error::other("no line")))
 }
+
+
+pub fn same_sink(sink: &OutcomeSink) -> OutcomeSink {
+    OutcomeSink {
+        settings: Arc::clone(&sink.settings),
+        lock: Arc::clone(&sink.lock),
+        spool: sink.spool.clone(),
+        sending: sink.sending.clone(),
+        now: sink.now,
+        failed: AtomicU64::new(0),
+        spawn: sink.spawn,
+    }
+}
+
+
+pub fn policy_engine(settings: &Path, audit: &Arc<SharedAuditFn>, frozen: bool) -> Result<Arc<ReloadEngine<LinuxFile>>, Box<dyn Error>> {
+    let context = reload_context(settings, LINUX_MODULE, "t1", "agent-linux-reload");
+    let engine_audit = Arc::clone(audit);
+    let boxed: Box<SharedAuditFn> = Box::new(move |entry| engine_audit(entry));
+    let engine = if frozen {
+        let first = load_with_policy(settings, read_trusted_capped, true)?;
+        open_engine(Box::new(move || Ok(first.clone())), settings_state, Vec::new(), boxed, context)?
+    } else {
+        open_engine(settings_loader(settings.to_path_buf()), settings_state, Vec::new(), boxed, context)?
+    };
+    Ok(Arc::new(engine))
+}
+
+
+pub fn policy_env_with(
+    settings: &Path,
+    state: &StateDir,
+    sink: Arc<OutcomeSink>,
+    audit: &Arc<SharedAuditFn>,
+    frozen: bool,
+    hooks: Option<PolicyHooks>,
+) -> Result<PolicyEnv, Box<dyn Error>> {
+    let base = production_policy_env(
+        policy_engine(settings, audit, frozen)?,
+        settings.to_path_buf(),
+        Arc::new(StateDir {
+            handle: state.handle.try_clone()?,
+        }),
+        "t1".to_owned(),
+        Arc::clone(audit),
+        sink,
+    );
+    Ok(match hooks {
+        Some(custom) => PolicyEnv { hooks: custom, ..base },
+        None => base,
+    })
+}
+
+
+pub fn policy_env(settings: &Path, state: &StateDir, sink: Arc<OutcomeSink>, audit: &Arc<SharedAuditFn>) -> Result<Arc<PolicyEnv>, Box<dyn Error>> {
+    Ok(Arc::new(policy_env_with(settings, state, sink, audit, false, None)?))
+}
+
+
+pub fn ticking_hooks(ticks: &Arc<AtomicU64>) -> PolicyHooks {
+    let clock = Arc::clone(ticks);
+    let sleeper = Arc::clone(ticks);
+    PolicyHooks {
+        clock: Box::new(move || clock.load(Ordering::SeqCst)),
+        sleep: Box::new(move |pause| {
+            sleeper.fetch_add(u64::try_from(pause.as_millis()).unwrap_or(0), Ordering::SeqCst);
+        }),
+        rename: Box::new(rename_in),
+        staged: Box::new(no_staged_step),
+    }
+}
+
+
+pub const GATE_GUARD_SECONDS: u64 = 20;
+
+
+/// Hooks whose first pause announces itself and then waits for the release; the later pauses only advance the clock.
+pub fn gated_hooks(ticks: &Arc<AtomicU64>) -> (PolicyHooks, Receiver<()>, Sender<()>) {
+    let (entered_sender, entered) = channel();
+    let (release, released) = channel::<()>();
+    let entered_slot = Mutex::new(entered_sender);
+    let released_slot = Mutex::new(released);
+    let first = AtomicBool::new(true);
+    let advance = Arc::clone(ticks);
+    let base = ticking_hooks(ticks);
+    let hooks = PolicyHooks {
+        sleep: Box::new(move |pause| {
+            if first.swap(false, Ordering::SeqCst) {
+                entered_slot
+                    .lock()
+                    .send(())
+                    .inspect_err(|error| tracing::warn!(%error, "gate signal lost"))
+                    .ok();
+                released_slot
+                    .lock()
+                    .recv_timeout(Duration::from_secs(GATE_GUARD_SECONDS))
+                    .inspect_err(|error| tracing::warn!(%error, "gate not released"))
+                    .ok();
+            }
+            advance.fetch_add(u64::try_from(pause.as_millis()).unwrap_or(0), Ordering::SeqCst);
+        }),
+        ..base
+    };
+    (hooks, entered, release)
+}
+
+
+/// Waits, with a hang guard, until the policy slot is free again.
+pub fn slot_freed(slot: &AtomicBool) -> bool {
+    (0..SLOT_POLLS).any(|_| {
+        let free = !slot.load(Ordering::SeqCst);
+        if !free {
+            std::thread::sleep(Duration::from_millis(SLOT_POLL_MILLIS));
+        }
+        free
+    })
+}
+
+
+pub const SLOT_POLLS: u64 = 2_000;
+
+
+pub const SLOT_POLL_MILLIS: u64 = 10;

@@ -15,6 +15,7 @@ use crate::model::{JournalEnv, LinuxFile, MetricsEnv, PackageEnv, Paths, StateDi
 use crate::nft::run_nft;
 use crate::packages::{run_packages, MAX_PACKAGE_EVENTS_PER_RUN, PACKAGES_COUNTER_SUFFIX};
 use crate::policy::spool_policy_refused;
+use crate::policy_change::production_policy_env;
 use crate::quarantine::{production_quarantine_env, protected_files};
 use crate::reboot::production_reboot_env;
 use crate::run::run_source;
@@ -169,7 +170,7 @@ pub fn production_executors<'a>(shell: &'a ExecuteFn<'a>, admin: &'a ExecuteFn<'
         stop: Some(admin),
         quarantine: Some(admin),
         update: None,
-        change_policy: None,
+        change_policy: Some(admin),
         restart: Some(restart),
         version: AGENT_LINUX_VERSION,
     }
@@ -280,6 +281,9 @@ pub async fn run_linux_with(
     let journal_state = StateDir {
         handle: state.handle.try_clone()?,
     };
+    let policy_state = StateDir {
+        handle: state.handle.try_clone()?,
+    };
     let channel_addresses = endpoint_addresses(&agent)?;
     let kill_env = production_kill_env(read_self_cgroup_file);
     let reboot_env = production_reboot_env();
@@ -290,6 +294,14 @@ pub async fn run_linux_with(
         quarantine_audit,
     );
     let admin_audit = shared_log_audit(&log);
+    let policy_env = Arc::new(production_policy_env(
+        Arc::clone(&reloadable),
+        path.to_path_buf(),
+        Arc::new(policy_state),
+        agent.tenant.clone(),
+        Arc::from(shared_log_audit(&log)),
+        Arc::new(outcome_sink(&paths, &shared)),
+    ));
     let outcomes = outcome_sink(&paths, &shared);
     let admin_env = AdminEnv {
         run: run_nft,
@@ -305,6 +317,7 @@ pub async fn run_linux_with(
         stop: &stop_env,
         quarantine: &quarantine_env,
         outcomes: &outcomes,
+        policy: &policy_env,
     };
     let stopping = AtomicBool::new(false);
     let admin = run_admin_worker(admin_orders, &admin_env, &stopping);

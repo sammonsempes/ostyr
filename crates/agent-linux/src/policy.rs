@@ -106,13 +106,13 @@ pub fn check_sections(value: &Value) -> Result<(), &'static str> {
 /// The overlay of the bytes: charset first, then one parse, the sections, the typed sections.
 pub fn parse_policy(bytes: &[u8]) -> Result<PolicyFile, &'static str> {
     let text = check_charset(bytes)?;
-    let value: Value = parse_document(text, POLICY_FILE).map_err(|error| {
-        tracing::debug!(%error, "policy overlay does not parse");
+    let value: Value = parse_document(text, POLICY_FILE).map_err(|_error| {
+        tracing::debug!("policy overlay does not parse");
         WORD_INVALID
     })?;
     check_sections(&value)?;
-    serde_json::from_value(value).map_err(|error| {
-        tracing::debug!(%error, "policy overlay has a section out of shape");
+    serde_json::from_value(value).map_err(|_error| {
+        tracing::debug!("policy overlay has a section out of shape");
         WORD_INVALID
     })
 }
@@ -138,8 +138,8 @@ pub fn merge_policy(file: LinuxFile, policy: PolicyFile) -> LinuxFile {
 pub fn apply_policy(file: LinuxFile, bytes: &[u8]) -> Result<LinuxFile, &'static str> {
     let policy = parse_policy(bytes)?;
     let merged = merge_policy(file, policy);
-    validate_file(&merged).map_err(|error| {
-        tracing::debug!(%error, "policy overlay makes the settings invalid");
+    validate_file(&merged).map_err(|_error| {
+        tracing::debug!("policy overlay makes the settings invalid");
         WORD_INVALID
     })?;
     Ok(LinuxFile {

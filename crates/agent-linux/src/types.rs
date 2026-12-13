@@ -387,3 +387,19 @@ pub type DedupKey = [u8; DEDUP_KEY_BYTES];
 
 /// Judges a directory of the drain chain from its owner, its mode and the account uid.
 pub type DirectoryJudge = fn(u32, u32, u32) -> Option<Fault>;
+
+
+/// The monotonic clock of the policy confirmation, in milliseconds; a test double injects any clock.
+pub type PolicyClockFn = Box<dyn Fn() -> u64 + Send + Sync>;
+
+
+/// The pause between two confirmation polls; a test double advances its own clock instead of sleeping.
+pub type PolicySleepFn = Box<dyn Fn(Duration) + Send + Sync>;
+
+
+/// Renames one name to another inside the held settings directory; a test double injects a failure.
+pub type PolicyRenameFn = Box<dyn Fn(&OwnedFd, &str, &str) -> std::io::Result<()> + Send + Sync>;
+
+
+/// Runs after the new overlay is staged and before it is renamed into place, given the settings directory; a test double swaps a name there.
+pub type PolicyStagedFn = Box<dyn Fn(&Path) + Send + Sync>;
