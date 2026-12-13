@@ -666,3 +666,19 @@ fn an_out_of_range_time_saturates_the_marker() -> TestResult {
     assert!(revocation_marker(at(0)?) < i64::MAX);
     Ok(())
 }
+
+
+#[test]
+fn custom_roles_holding_only_update_or_change_policy_require_mfa() -> TestResult {
+    let text = r#"[
+        {"name":"pusher","permissions":["command.update"]},
+        {"name":"policer","permissions":["command.change_policy"]},
+        {"name":"pinger","permissions":["command.ping"]}
+    ]"#;
+    let catalog = load_catalog(text.as_bytes())?;
+    ["pusher", "policer"]
+        .iter()
+        .for_each(|name| assert!(requires_mfa(&catalog, &roles(&[name])), "{name}"));
+    assert!(!requires_mfa(&catalog, &roles(&["pinger"])));
+    Ok(())
+}
