@@ -257,3 +257,19 @@ fn stopping_after_a_failed_round_names_the_pending_leases_too() -> TestResult {
     assert!(text.contains("waiting=0") && text.contains("pending=1"), "{text}");
     Ok(())
 }
+
+
+#[test]
+fn stopping_with_unstored_leases_counts_them_in_the_stop_warning() -> TestResult {
+    let lease = convert_row(&parse_header(LEASE_HEADER)?, "10.0.0.1,aa:bb:cc:dd:ee:01,01,3600,1700003600,1,0,0,,0,")?;
+    let failed = Follower {
+        unstored: vec![lease.clone(), lease],
+        ..Follower::default()
+    };
+    let text = captured_stop(&failed)?;
+    assert!(
+        text.contains("waiting=0") && text.contains("pending=0") && text.contains("unstored=2"),
+        "{text}"
+    );
+    Ok(())
+}

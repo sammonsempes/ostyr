@@ -264,11 +264,11 @@ async fn the_verdict_follows_the_recorded_statements_and_a_refused_connection() 
     let bad_exec: alerts::types::Executor<'_, '_> = &failing_store;
     reset_round(&record);
     note_connect(&record, true);
-    conclude_round(&mut heartbeat, &record, healthy_source());
+    conclude_round(&mut heartbeat, &record, healthy_source(), false);
     assert_eq!(heartbeat.verdict.verdict, unreached_only(StoreName::Pg));
     reset_round(&record);
     note_connect(&record, false);
-    conclude_round(&mut heartbeat, &record, healthy_source());
+    conclude_round(&mut heartbeat, &record, healthy_source(), false);
     assert_eq!(
         heartbeat.verdict.verdict,
         unreached_only(StoreName::Pg),
@@ -276,14 +276,14 @@ async fn the_verdict_follows_the_recorded_statements_and_a_refused_connection() 
     );
     reset_round(&record);
     recording(good_exec, &record)(scope.clone(), "SELECT 1", Vec::new()).await?;
-    conclude_round(&mut heartbeat, &record, healthy_source());
+    conclude_round(&mut heartbeat, &record, healthy_source(), false);
     assert_eq!(heartbeat.verdict.verdict, Verdict::Reached);
     reset_round(&record);
     assert!(recording(bad_exec, &record)(scope.clone(), "SELECT 1", Vec::new()).await.is_err());
-    conclude_round(&mut heartbeat, &record, healthy_source());
+    conclude_round(&mut heartbeat, &record, healthy_source(), false);
     assert_eq!(heartbeat.verdict.verdict, unreached_only(StoreName::Pg));
     reset_round(&record);
-    conclude_round(&mut heartbeat, &record, healthy_source());
+    conclude_round(&mut heartbeat, &record, healthy_source(), false);
     assert_eq!(
         heartbeat.verdict.verdict,
         unreached_only(StoreName::Pg),
@@ -292,10 +292,10 @@ async fn the_verdict_follows_the_recorded_statements_and_a_refused_connection() 
     reset_round(&record);
     recording(good_exec, &record)(scope.clone(), "SELECT 1", Vec::new()).await?;
     assert!(recording(bad_exec, &record)(scope.clone(), "SELECT 1", Vec::new()).await.is_err());
-    conclude_round(&mut heartbeat, &record, healthy_source());
+    conclude_round(&mut heartbeat, &record, healthy_source(), false);
     assert_eq!(heartbeat.verdict.verdict, Verdict::Reached, "one answered statement reaches the store");
     reset_round(&record);
-    conclude_round(&mut heartbeat, &record, healthy_source());
+    conclude_round(&mut heartbeat, &record, healthy_source(), false);
     assert_eq!(heartbeat.verdict.verdict, Verdict::Reached, "a quiet round keeps a reached verdict");
     assert_eq!(heartbeat.verdict.changes, FOUR_CHANGES);
     Ok(())
@@ -313,7 +313,7 @@ async fn a_concluded_reached_round_touches_the_file_before_any_pause() -> TestRe
     reset_round(&record);
     recording(good_exec, &record)(scope, "SELECT 1", Vec::new()).await?;
     assert!(!path.exists());
-    conclude_round(&mut heartbeat, &record, healthy_source());
+    conclude_round(&mut heartbeat, &record, healthy_source(), false);
     assert!(path.exists(), "the round itself touches, not only the pause");
     Ok(())
 }
@@ -887,7 +887,10 @@ async fn fake_with(handler: Handler) -> Result<(Fake, String), Box<dyn std::erro
 fn answering() -> Handler {
     Arc::new(|sql| {
         if sql.contains("dhcp_history_store") {
-            Reply::Rows(vec![["0", "2", "0", "0", "0", "0", "0"].iter().map(|cell| (*cell).to_owned()).collect()])
+            Reply::Rows(vec![["0", "2", "0", "0", "0", "0", "0", "0", "0", "0", "0"]
+                .iter()
+                .map(|cell| (*cell).to_owned())
+                .collect()])
         } else if sql.contains("dhcp_lookup_cursor") {
             Reply::Rows(vec![vec!["0".to_owned()]])
         } else if sql.contains("rule_id = 'dhcp.unknown_device'") {
@@ -1103,8 +1106,26 @@ async fn a_refused_connection_flags_postgresql_in_the_round_record_whatever_the_
     )
     .await;
     assert!(outcome.is_err());
-    conclude_round(&mut heartbeat, &record, healthy_source());
+    conclude_round(&mut heartbeat, &record, healthy_source(), false);
     assert_eq!(heartbeat.verdict.verdict, unreached_only(StoreName::Pg));
     drop(held);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_failed_history_flags_postgresql_whatever_the_other_statements_answered() -> TestResult {
+    let record = Mutex::new(round_start());
+    let mut heartbeat = healthy_beat(None);
+    let scope = tenant_scope("acme")?;
+    let good_exec: alerts::types::Executor<'_, '_> = &good_store;
+    reset_round(&record);
+    recording(good_exec, &record)(scope, "SELECT 1", Vec::new()).await?;
+    conclude_round(&mut heartbeat, &record, healthy_source(), true);
+    assert_eq!(heartbeat.verdict.verdict, unreached_only(StoreName::Pg));
+    reset_round(&record);
+    recording(good_exec, &record)(tenant_scope("acme")?, "SELECT 1", Vec::new()).await?;
+    conclude_round(&mut heartbeat, &record, healthy_source(), false);
+    assert_eq!(heartbeat.verdict.verdict, Verdict::Reached);
     Ok(())
 }
