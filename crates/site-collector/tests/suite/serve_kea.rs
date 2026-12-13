@@ -1,10 +1,13 @@
 use crate::kea::{lab, lease_row, outbox_lines, private_directory, settings_for, write_leases, Lab};
 use crate::types::TestResult;
+use core_audit::verify::verify;
+use core_config::reload::{current_config, reload, ReloadEngine, ReloadOutcome};
+use rustix::fs::{mknodat, FileType, Mode, CWD};
 use site_collector::error::KeaServeError;
 use site_collector::kea_model::{KeaLimits, KeaSettings, MAX_INTERVAL_SECONDS};
 use site_collector::serve_kea::{
-    exit_code, now_seconds, open_runtime, open_state_dir, parse_args, reloaded_interval, report_failure, run_kea, serve_loop, validate_settings,
-    PRODUCTION_IO,
+    exit_code, kea_context, now_seconds, open_kea_audit, open_kea_engine, open_runtime, open_state_dir, parse_args, report_failure, run_kea,
+    serve_loop, validate_settings, PRODUCTION_IO,
 };
 use site_collector::serve_model::ServiceEvent;
 use std::cell::Cell;
@@ -46,6 +49,21 @@ const AFTER_RELOAD: u8 = 2;
 
 
 const ROUNDS: u64 = 3;
+
+
+const THREE: usize = 3;
+
+
+const STORM: u64 = 20;
+
+
+const TWO_ROUNDS: u64 = 2;
+
+
+const HOSTILE_BYTES: usize = 65_536;
+
+
+const PRIVATE_FILE: u32 = 0o600;
 
 
 fn clock() -> i64 {
@@ -187,39 +205,190 @@ fn the_entry_point_runs_a_round_before_it_stops_and_writes_the_outbox() -> TestR
 }
 
 
+fn engine_for(settings: &KeaSettings, path: &Path) -> Result<ReloadEngine<KeaSettings>, Box<dyn std::error::Error>> {
+    let audit = open_kea_audit(Path::new(&settings.audit_file))?;
+    Ok(open_kea_engine(settings.clone(), path.to_path_buf(), audit, kea_context(path)))
+}
+
+
+fn audit_lines(lab: &Lab) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let text = fs::read_to_string(lab.root.path().join("audit.log"))?;
+    Ok(text.lines().map(str::to_owned).collect())
+}
+
+
+fn interval_of(engine: &ReloadEngine<KeaSettings>) -> u64 {
+    current_config(engine).interval_seconds
+}
+
+
+fn with_interval(settings: &KeaSettings, seconds: u64) -> KeaSettings {
+    KeaSettings {
+        interval_seconds: seconds,
+        ..settings.clone()
+    }
+}
+
+
 #[test]
-fn a_reload_moves_only_the_interval_and_a_start_only_change_is_refused() -> TestResult {
+fn an_applied_reload_moves_only_the_interval_and_is_audited_applied() -> TestResult {
     let lab = lab()?;
     let (settings, path) = written(&lab)?;
-    let moved = KeaSettings {
-        interval_seconds: SEVEN,
-        ..settings.clone()
-    };
-    fs::write(&path, settings_text(&moved))?;
-    assert_eq!(reloaded_interval(&path, &settings, 1), SEVEN);
-    fs::write(&path, settings_text(&with_tenant(&moved, "other")))?;
-    assert_eq!(reloaded_interval(&path, &settings, 1), 1);
-    let invalid = KeaSettings {
-        interval_seconds: 0,
-        ..settings.clone()
-    };
-    fs::write(&path, settings_text(&invalid))?;
-    assert_eq!(reloaded_interval(&path, &settings, 1), 1);
-    fs::write(&path, "tenant: [")?;
-    assert_eq!(reloaded_interval(&path, &settings, 1), 1);
+    let engine = engine_for(&settings, &path)?;
+    fs::write(&path, settings_text(&with_interval(&settings, SEVEN)))?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(interval_of(&engine), SEVEN);
+    let lines = audit_lines(&lab)?;
+    assert_eq!(lines.len(), 1);
+    let line = lines.first().ok_or("no audit line")?;
+    assert!(line.contains("applied"), "{line}");
+    assert!(line.contains("kea.interval_seconds"), "{line}");
+    assert!(line.contains("diff_sha256"), "{line}");
+    assert!(!line.contains("refused"), "{line}");
     Ok(())
 }
 
 
 #[test]
-fn a_sighup_between_rounds_applies_the_new_interval_to_the_next_wait() -> TestResult {
+fn a_moved_start_only_setting_or_an_invalid_value_is_audited_denied_and_the_interval_kept() -> TestResult {
+    let lab = lab()?;
+    let (settings, path) = written(&lab)?;
+    let engine = engine_for(&settings, &path)?;
+    let moved = with_interval(&settings, SEVEN);
+    let cases = [
+        (with_tenant(&moved, "other"), "tenant"),
+        (with_files(&moved, &["/var/lib/kea/other.csv"]), "lease_files"),
+        (
+            KeaSettings {
+                state_dir: "/tmp/elsewhere".to_owned(),
+                ..moved.clone()
+            },
+            "state_dir",
+        ),
+        (
+            KeaSettings {
+                audit_file: "/tmp/elsewhere.log".to_owned(),
+                ..moved.clone()
+            },
+            "audit_file",
+        ),
+        (
+            KeaSettings {
+                agent_spool_file: "/tmp/elsewhere".to_owned(),
+                ..moved.clone()
+            },
+            "agent_spool_file",
+        ),
+        (with_interval(&settings, 0), "interval_seconds"),
+        (with_interval(&settings, MAX_INTERVAL_SECONDS + 1), "interval_seconds"),
+    ];
+    cases.iter().try_for_each(|(candidate, name)| -> TestResult {
+        fs::write(&path, settings_text(candidate))?;
+        assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }), "{name}");
+        assert_eq!(interval_of(&engine), DEFAULT_INTERVAL, "{name}");
+        let lines = audit_lines(&lab)?;
+        let line = lines.last().ok_or("no audit line")?;
+        assert!(line.contains("refused") && line.contains(name), "{name}: {line}");
+        assert!(!line.contains("applied"), "{name}: {line}");
+        Ok(())
+    })?;
+    assert_eq!(audit_lines(&lab)?.len(), cases.len());
+    Ok(())
+}
+
+
+#[test]
+fn an_unreadable_broken_or_hostile_settings_file_is_denied_without_its_text() -> TestResult {
+    let lab = lab()?;
+    let (settings, path) = written(&lab)?;
+    let engine = engine_for(&settings, &path)?;
+    let marker = "SECRETMARKER";
+    let hostile = [
+        format!("tenant: [{marker}"),
+        format!("{marker}: 1\n"),
+        format!("tenant: *{marker}\n"),
+        format!("{}x: \u{1b}{marker}\n", settings_text(&settings)),
+        format!("{}{marker}: {}\n", settings_text(&settings), "k".repeat(HOSTILE_BYTES)),
+        format!("# {}\n", marker.repeat(HOSTILE_BYTES)),
+    ];
+    hostile.iter().try_for_each(|text| -> TestResult {
+        fs::write(&path, text)?;
+        assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }));
+        assert_eq!(interval_of(&engine), DEFAULT_INTERVAL);
+        Ok(())
+    })?;
+    fs::remove_file(&path)?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }));
+    fs::create_dir(&path)?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }));
+    let lines = audit_lines(&lab)?;
+    assert_eq!(lines.len(), hostile.len() + TWO);
+    lines.iter().for_each(|line| {
+        assert!(line.contains("refused"), "{line}");
+        assert!(!line.contains(marker), "{line}");
+        assert!(!line.contains('\u{1b}'), "{line}");
+    });
+    Ok(())
+}
+
+
+#[test]
+fn a_symlinked_settings_file_is_read_through_load_file_and_a_fifo_is_denied() -> TestResult {
+    let lab = lab()?;
+    let (settings, path) = written(&lab)?;
+    let engine = engine_for(&settings, &path)?;
+    let real = lab.root.path().join("real.yaml");
+    fs::write(&real, settings_text(&with_interval(&settings, SEVEN)))?;
+    fs::remove_file(&path)?;
+    symlink(&real, &path)?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    assert_eq!(interval_of(&engine), SEVEN);
+    fs::remove_file(&path)?;
+    mknodat(CWD, &path, FileType::Fifo, Mode::from_raw_mode(PRIVATE_FILE), 0)?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Refused { .. }));
+    assert_eq!(interval_of(&engine), SEVEN);
+    Ok(())
+}
+
+
+#[test]
+fn several_reloads_write_one_record_each_in_a_chain_that_verifies() -> TestResult {
+    let lab = lab()?;
+    let (settings, path) = written(&lab)?;
+    let engine = engine_for(&settings, &path)?;
+    (0..STORM).try_for_each(|round| -> TestResult {
+        let seconds = if round % TWO_ROUNDS == 0 { SEVEN } else { DEFAULT_INTERVAL };
+        fs::write(&path, settings_text(&with_interval(&settings, seconds)))?;
+        reload(&engine);
+        fs::write(&path, "tenant: [")?;
+        reload(&engine);
+        Ok(())
+    })?;
+    let text = fs::read_to_string(lab.root.path().join("audit.log"))?;
+    let report = verify(text.as_bytes(), None)?;
+    assert_eq!(report.records, usize::try_from(STORM)? * TWO);
+    assert_eq!(audit_lines(&lab)?.len(), usize::try_from(STORM)? * TWO);
+    Ok(())
+}
+
+
+#[test]
+fn an_unchanged_file_writes_no_record() -> TestResult {
+    let lab = lab()?;
+    let (settings, path) = written(&lab)?;
+    let engine = engine_for(&settings, &path)?;
+    assert_eq!(reload(&engine), ReloadOutcome::Unchanged);
+    assert!(fs::read_to_string(lab.root.path().join("audit.log")).is_ok_and(|text| text.is_empty()));
+    Ok(())
+}
+
+
+#[test]
+fn a_sighup_between_rounds_applies_the_new_interval_to_the_next_wait_and_is_audited() -> TestResult {
     let lab = lab()?;
     write_leases(&lab.leases, &[lease_row(1, NEW_CLTT, LIFETIME)])?;
     let (settings, path) = written(&lab)?;
-    let moved = settings_text(&KeaSettings {
-        interval_seconds: SEVEN,
-        ..settings
-    });
+    let moved = settings_text(&with_interval(&settings, SEVEN));
     let waits = Cell::new(Vec::<Duration>::new());
     let calls = Cell::new(0u8);
     let events = |wait: Duration| {
@@ -246,6 +415,54 @@ fn a_sighup_between_rounds_applies_the_new_interval_to_the_next_wait() -> TestRe
         Duration::from_secs(SEVEN),
     ];
     assert_eq!(waits.take(), expected);
+    let lines = audit_lines(&lab)?;
+    assert_eq!(lines.len(), 1);
+    assert!(lines.first().is_some_and(|line| line.contains("applied")));
+    Ok(())
+}
+
+
+#[test]
+fn a_refused_sighup_keeps_the_interval_and_the_loop_running() -> TestResult {
+    let lab = lab()?;
+    write_leases(&lab.leases, &[lease_row(1, NEW_CLTT, LIFETIME)])?;
+    let (settings, path) = written(&lab)?;
+    let waits = Cell::new(Vec::<Duration>::new());
+    let calls = Cell::new(0u8);
+    let events = |wait: Duration| {
+        let mut seen = waits.take();
+        seen.push(wait);
+        waits.set(seen);
+        calls.set(calls.get() + 1);
+        match calls.get() {
+            BEFORE_RELOAD => {
+                if let Err(error) = fs::write(&path, settings_text(&with_tenant(&with_interval(&settings, SEVEN), "other"))) {
+                    tracing::debug!(%error, "settings rewrite");
+                }
+                ServiceEvent::Reload
+            }
+            AFTER_RELOAD => ServiceEvent::Idle,
+            _ => ServiceEvent::Stop,
+        }
+    };
+    let args = [path.display().to_string()];
+    run_kea(&args, &events, (&PRODUCTION_IO, &KeaLimits::default(), clock))?;
+    assert_eq!(waits.take(), vec![Duration::from_secs(DEFAULT_INTERVAL); THREE]);
+    let lines = audit_lines(&lab)?;
+    assert_eq!(lines.len(), 1);
+    assert!(lines.first().is_some_and(|line| line.contains("refused") && line.contains("tenant")));
+    Ok(())
+}
+
+
+#[test]
+fn an_audit_file_that_cannot_be_opened_stops_the_start() -> TestResult {
+    let lab = lab()?;
+    let (_, path) = written(&lab)?;
+    fs::create_dir(lab.root.path().join("audit.log"))?;
+    let args = [path.display().to_string()];
+    let outcome = run_kea(&args, &|_| ServiceEvent::Stop, (&PRODUCTION_IO, &KeaLimits::default(), clock));
+    assert!(matches!(outcome, Err(KeaServeError::Audit(_))));
     Ok(())
 }
 
@@ -300,7 +517,8 @@ fn a_loop_that_reaches_its_round_cap_is_an_error_never_a_silent_success() -> Tes
     let (settings, path) = written(&lab)?;
     let mut runtime = open_runtime(&settings, NOW)?;
     let deps = (&PRODUCTION_IO, &KeaLimits::default(), clock as fn() -> i64);
-    let outcome = serve_loop(&mut runtime, &settings, &path, &|_| ServiceEvent::Idle, deps, ROUNDS);
+    let engine = engine_for(&settings, &path)?;
+    let outcome = serve_loop(&mut runtime, &engine, &|_| ServiceEvent::Idle, deps, ROUNDS);
     assert!(matches!(outcome, Err(KeaServeError::RoundCap)));
     assert_eq!(outbox_lines(&lab)?.len(), 1);
     Ok(())

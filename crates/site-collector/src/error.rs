@@ -220,6 +220,8 @@ pub enum KeaServeError {
     Settings(#[from] core_config::error::ConfigError),
     #[error("the settings are refused: {0}")]
     Invalid(&'static str),
+    #[error("a start-only setting moved: {0}")]
+    StartOnly(&'static str),
     #[error("the outbox directory is refused")]
     AgentSpool(#[from] agent_channel::error::AppError),
     #[error("the audit file cannot be opened")]

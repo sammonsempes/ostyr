@@ -3,22 +3,36 @@ use crate::dirfs::{directory_facts, open_directory, write_text_atomic};
 use crate::error::KeaServeError;
 use crate::kea::{append_lines, kea_round, log_counts, start_follower};
 use crate::kea_model::{KeaIo, KeaLimits, KeaRuntime, KeaSettings, MAX_INTERVAL_SECONDS, MAX_LEASE_FILES, MAX_ROUNDS, MIN_INTERVAL_SECONDS};
-use crate::serve::{error_chain, signal_events};
+use crate::serve::{absolute_target, error_chain, signal_events};
 use crate::serve_model::ServiceEvent;
 use crate::spool::check_directory;
 use crate::types::{ClockFn, DirHandle, EventFn};
-use core_audit::log::open_file_log;
-use core_audit::tenant::{is_reserved_tenant, is_valid_tenant_grammar};
+use arc_swap::ArcSwap;
+use core_audit::log::{append_declared, open_file_log};
+use core_audit::tenant::{is_reserved_tenant, is_valid_tenant_grammar, AUDIT_TENANT};
 use core_config::load::load_file;
+use core_config::reload::{current_config, reload, ReloadContext, ReloadEngine, Subscriber, RELOAD_DECLARED_KEYS};
+use core_config::types::{BoxError, ConfigState, SharedAuditFn};
 use std::io::{self, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 
 const PROGRAM: &str = "ostyr-site-kea";
+
+
+const SETTINGS_SECTION: &str = "kea";
+
+
+const ACTOR_ID: &str = "site-kea";
+
+
+const MODULE_NAME: &str = "site-kea";
 
 
 /// The production side effects: the locked outbox append and the atomic cursor write.
@@ -102,55 +116,105 @@ pub fn open_runtime(settings: &KeaSettings, now: i64) -> Result<KeaRuntime, KeaS
 }
 
 
-fn start_only_unchanged(candidate: &KeaSettings, started: &KeaSettings) -> bool {
-    let normal = |settings: &KeaSettings| KeaSettings {
-        interval_seconds: 0,
-        ..settings.clone()
-    };
-    normal(candidate) == normal(started)
+/// The name of the first start-only setting that differs from the one the process started with.
+pub fn start_only_change(started: &KeaSettings, candidate: &KeaSettings) -> Option<&'static str> {
+    [
+        ("tenant", started.tenant != candidate.tenant),
+        ("lease_files", started.lease_files != candidate.lease_files),
+        ("agent_spool_file", started.agent_spool_file != candidate.agent_spool_file),
+        ("audit_file", started.audit_file != candidate.audit_file),
+        ("state_dir", started.state_dir != candidate.state_dir),
+    ]
+    .into_iter()
+    .find_map(|(name, changed)| changed.then_some(name))
 }
 
 
-/// The interval after a SIGHUP: the new one when the file is valid and moves no start-only setting, else the current one.
-pub fn reloaded_interval(path: &Path, started: &KeaSettings, current: u64) -> u64 {
-    match load_file::<KeaSettings>(path) {
-        Ok(candidate) if start_only_unchanged(&candidate, started) && validate_settings(&candidate).is_ok() => {
-            info!("the settings were reloaded");
-            candidate.interval_seconds
-        }
-        Ok(_) => {
-            warn!("the settings reload is refused: a start-only setting moved or a value is invalid, the old settings stay");
-            current
-        }
-        Err(_) => {
-            warn!("the settings reload failed, the old settings stay");
-            current
-        }
+/// A reload is refused whole when it moves a start-only setting or carries an invalid value: the fixed reason names the setting only.
+pub fn check_reload(started: &KeaSettings, candidate: &KeaSettings) -> Result<(), KeaServeError> {
+    start_only_change(started, candidate).map_or(Ok(()), |name| Err(KeaServeError::StartOnly(name)))?;
+    validate_settings(candidate)
+}
+
+
+/// One line per field, so a reload's diff and audit entry show which setting changed.
+pub fn settings_state(settings: &KeaSettings) -> ConfigState {
+    [
+        ("tenant", format!("{:?}", settings.tenant)),
+        ("lease_files", format!("{:?}", settings.lease_files)),
+        ("agent_spool_file", format!("{:?}", settings.agent_spool_file)),
+        ("audit_file", format!("{:?}", settings.audit_file)),
+        ("state_dir", format!("{:?}", settings.state_dir)),
+        ("interval_seconds", settings.interval_seconds.to_string()),
+    ]
+    .into_iter()
+    .map(|(name, value)| (format!("{SETTINGS_SECTION}.{name}"), value))
+    .collect()
+}
+
+
+/// The reload engine over the one start read, which is the start-only baseline; `audit` writes every applied and refused reload.
+pub fn open_kea_engine(first: KeaSettings, path: PathBuf, audit: Box<SharedAuditFn>, context: ReloadContext) -> ReloadEngine<KeaSettings> {
+    let started = Arc::new(first);
+    ReloadEngine {
+        current: ArcSwap::new(Arc::clone(&started)),
+        loader: Box::new(move || load_file::<KeaSettings>(&path)),
+        to_state: settings_state,
+        subscribers: vec![Subscriber {
+            section: SETTINGS_SECTION.to_owned(),
+            validate: Box::new(move |candidate| check_reload(&started, candidate).map_err(BoxError::from)),
+            apply: Box::new(|_applied| ()),
+        }],
+        audit,
+        context,
+        gate: Mutex::new(()),
+        stopping: AtomicBool::new(false),
     }
 }
 
 
-/// Rounds until a stop; the wait between two rounds is the event source's, so a stop is seen at once.
+pub fn kea_context(settings_file: &Path) -> ReloadContext {
+    ReloadContext {
+        actor_id: ACTOR_ID.to_owned(),
+        tenant: AUDIT_TENANT.to_owned(),
+        module: MODULE_NAME.to_owned(),
+        target: absolute_target(settings_file).display().to_string(),
+        origin: format!("{ACTOR_ID}-reload"),
+    }
+}
+
+
+/// The audit file opened with the usual trust checks, as the writer the engine calls for each reload.
+pub fn open_kea_audit(path: &Path) -> Result<Box<SharedAuditFn>, KeaServeError> {
+    let log = open_file_log(path)?;
+    Ok(Box::new(move |entry| append_declared(&log, entry, &RELOAD_DECLARED_KEYS)))
+}
+
+
+/// Rounds until a stop; the wait between two rounds is the event source's, so a stop is seen at once, and a reload runs through the engine.
 pub fn serve_loop(
     runtime: &mut KeaRuntime,
-    started: &KeaSettings,
-    settings_path: &Path,
+    engine: &ReloadEngine<KeaSettings>,
     events: &EventFn,
     deps: (&KeaIo, &KeaLimits, ClockFn),
     rounds: u64,
 ) -> Result<(), KeaServeError> {
     let (io, limits, clock) = deps;
-    let outcome = (0..rounds).try_fold(started.interval_seconds, |interval, _| {
+    let outcome = (0..rounds).try_fold((), |(), _| {
         kea_round(runtime, io, limits, clock());
-        match events(Duration::from_secs(interval)) {
+        match events(Duration::from_secs(current_config(engine).interval_seconds)) {
             ServiceEvent::Stop => ControlFlow::Break(()),
-            ServiceEvent::Reload => ControlFlow::Continue(reloaded_interval(settings_path, started, interval)),
-            ServiceEvent::Idle => ControlFlow::Continue(interval),
+            ServiceEvent::Reload => {
+                let outcome = reload(engine);
+                debug!(?outcome, "reload on signal");
+                ControlFlow::Continue(())
+            }
+            ServiceEvent::Idle => ControlFlow::Continue(()),
         }
     });
     match outcome {
         ControlFlow::Break(()) => Ok(()),
-        ControlFlow::Continue(_) => Err(KeaServeError::RoundCap),
+        ControlFlow::Continue(()) => Err(KeaServeError::RoundCap),
     }
 }
 
@@ -161,9 +225,10 @@ pub fn run_kea(args: &[String], events: &EventFn, deps: (&KeaIo, &KeaLimits, Clo
     let settings: KeaSettings = load_file(&settings_path)?;
     validate_settings(&settings)?;
     let mut runtime = open_runtime(&settings, (deps.2)())?;
-    let _audit = open_file_log(Path::new(&settings.audit_file))?;
+    let audit = open_kea_audit(Path::new(&settings.audit_file))?;
+    let engine = open_kea_engine(settings.clone(), settings_path.clone(), audit, kea_context(&settings_path));
     info!(files = settings.lease_files.len(), "site kea collector started");
-    let served = serve_loop(&mut runtime, &settings, &settings_path, events, deps, MAX_ROUNDS);
+    let served = serve_loop(&mut runtime, &engine, events, deps, MAX_ROUNDS);
     log_counts(&runtime);
     info!("site kea collector stopped");
     served
