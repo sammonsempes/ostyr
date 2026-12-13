@@ -27,7 +27,12 @@ pub fn parse_public_key(id: &str, text: &str) -> Result<VerifyingKey, KeyFileErr
         .decode(text.as_bytes())
         .map_err(|source| KeyFileError::Hex { id: id.to_owned(), source })?;
     let array = <[u8; PUBLIC_KEY_LENGTH]>::try_from(bytes.as_slice()).map_err(|_| KeyFileError::Length { id: id.to_owned() })?;
-    VerifyingKey::from_bytes(&array).map_err(|source| KeyFileError::PublicKey { id: id.to_owned(), source })
+    let key = VerifyingKey::from_bytes(&array).map_err(|source| KeyFileError::PublicKey { id: id.to_owned(), source })?;
+    if key.is_weak() {
+        Err(KeyFileError::WeakKey { id: id.to_owned() })
+    } else {
+        Ok(key)
+    }
 }
 
 

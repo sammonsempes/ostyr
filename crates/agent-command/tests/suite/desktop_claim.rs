@@ -1,5 +1,5 @@
 use crate::common::types::TestResult;
-use crate::common::{setup, signing_key, NOW, SENSITIVE_SEED};
+use crate::common::{setup, signing_key, NOW, SEED_LENGTH, SENSITIVE_SEED};
 use agent_command::codec::signing_message;
 use agent_command::desktop_claim::{
     check_reply, claim_bytes, encode_claim, field_bytes, grant_of, new_claim_keypair, open_grant, parse_claim, reply_bytes, seal_grant, sign_reply,
@@ -710,6 +710,35 @@ fn a_reply_is_refused_for_every_wrong_binding() -> TestResult {
         claim: &claim,
     };
     assert!(matches!(check_reply(&keys, &frame, &order_session, NOW), Err(ReplyError::Session)));
+    Ok(())
+}
+
+
+#[test]
+fn a_weak_key_reply_is_refused_even_past_the_parse() -> TestResult {
+    let (_, claim) = pair(fill_a)?;
+    let frame = sign_reply(&reply_fields(&claim, sealed_for(&claim)?), &signer())?;
+    let forged: Vec<u8> = frame
+        .iter()
+        .take(frame.len() - REPLY_SIGNATURE_BYTES)
+        .copied()
+        .chain(std::iter::once(1))
+        .chain(std::iter::repeat_n(0, REPLY_SIGNATURE_BYTES - 1))
+        .collect();
+    let identity = <[u8; SEED_LENGTH]>::try_from(
+        std::iter::once(1)
+            .chain(std::iter::repeat_n(0, SEED_LENGTH - 1))
+            .collect::<Vec<u8>>()
+            .as_slice(),
+    )?;
+    let weak = TrustedKey {
+        public_key: ed25519_dalek::VerifyingKey::from_bytes(&identity)?,
+        ..trusted(KeyClass::Sensitive, Some(&["open_desktop"]), SENSITIVE_SEED, u64::MAX)
+    };
+    assert!(matches!(
+        refused(&keys_with(weak), &forged, &claim, NOW),
+        Some(ReplyError::Key(CommandError::BadSignature))
+    ));
     Ok(())
 }
 

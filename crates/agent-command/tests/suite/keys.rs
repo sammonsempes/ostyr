@@ -65,6 +65,7 @@ fn a_bad_public_key_names_the_key() -> TestResult {
     assert!(engine_error(&text("zz"))?.contains("key `bad`: public key is not hexadecimal"));
     assert!(engine_error(&text("abcd"))?.contains("key `bad`: public key must be 32 bytes"));
     assert!(engine_error(&text(&"02".repeat(SEED_LENGTH)))?.contains("key `bad`: invalid public key"));
+    assert!(engine_error(&text(&format!("01{}", "00".repeat(SEED_LENGTH - 1))))?.contains("key `bad`: weak public key"));
     Ok(())
 }
 
@@ -90,6 +91,10 @@ fn parsing_helpers_report_typed_errors() -> TestResult {
     assert!(matches!(
         parse_public_key("k", &"02".repeat(SEED_LENGTH)),
         Err(KeyFileError::PublicKey { .. })
+    ));
+    assert!(matches!(
+        parse_public_key("k", &format!("01{}", "00".repeat(SEED_LENGTH - 1))),
+        Err(KeyFileError::WeakKey { .. })
     ));
     assert!(matches!(trusted_key(&raw(&public_hex(1), SECOND, 1)), Err(KeyFileError::Validity { .. })));
     assert!(trusted_key(&raw(&public_hex(1), 1, 1)).is_ok());
