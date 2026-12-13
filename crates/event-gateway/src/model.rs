@@ -41,6 +41,10 @@ pub const DEFAULT_MAX_EVENTS_PER_BATCH: usize = 1000;
 pub const DEFAULT_MAX_ORDERS_FETCHES: usize = 16;
 
 
+/// Default of the gateway-wide cap of package fetches, the channel's own constant.
+pub const DEFAULT_MAX_PACKAGE_FETCHES: usize = agent_channel::model::MAX_CONCURRENT_FETCHES;
+
+
 pub const DEFAULT_BACKOFF_INITIAL_MS: u64 = 500;
 
 
@@ -73,6 +77,8 @@ pub struct GatewaySettings {
     pub max_in_flight_batches: usize,
     pub max_events_per_batch: usize,
     pub max_orders_fetches: usize,
+    pub packages_dir: Option<PathBuf>,
+    pub max_package_fetches: usize,
     pub backoff_initial_ms: u64,
     pub backoff_max_ms: u64,
 }
@@ -93,6 +99,8 @@ impl Default for GatewaySettings {
             max_in_flight_batches: DEFAULT_MAX_IN_FLIGHT_BATCHES,
             max_events_per_batch: DEFAULT_MAX_EVENTS_PER_BATCH,
             max_orders_fetches: DEFAULT_MAX_ORDERS_FETCHES,
+            packages_dir: None,
+            max_package_fetches: DEFAULT_MAX_PACKAGE_FETCHES,
             backoff_initial_ms: DEFAULT_BACKOFF_INITIAL_MS,
             backoff_max_ms: DEFAULT_BACKOFF_MAX_MS,
         }
@@ -126,6 +134,7 @@ pub struct Gateway {
     pub refusals: Arc<Refusals>,
     pub window_attempted: AtomicU64,
     pub window_confirmed: AtomicU64,
+    pub package_cap: Arc<AtomicUsize>,
 }
 
 
@@ -145,6 +154,16 @@ pub struct Refusals {
     pub orders_busy: AtomicU64,
     pub orders_backing_off: AtomicU64,
     pub orders_failed: AtomicU64,
+    pub packages_served: AtomicU64,
+    pub packages_bytes: AtomicU64,
+    pub packages_refused_name: AtomicU64,
+    pub packages_refused_unset: AtomicU64,
+    pub packages_refused_missing: AtomicU64,
+    pub packages_refused_symlink: AtomicU64,
+    pub packages_refused_not_regular: AtomicU64,
+    pub packages_refused_size: AtomicU64,
+    pub packages_refused_directory: AtomicU64,
+    pub packages_refused_unavailable: AtomicU64,
 }
 
 
@@ -164,6 +183,16 @@ pub struct RefusalCounts {
     pub orders_busy: u64,
     pub orders_backing_off: u64,
     pub orders_failed: u64,
+    pub packages_served: u64,
+    pub packages_bytes: u64,
+    pub packages_refused_name: u64,
+    pub packages_refused_unset: u64,
+    pub packages_refused_missing: u64,
+    pub packages_refused_symlink: u64,
+    pub packages_refused_not_regular: u64,
+    pub packages_refused_size: u64,
+    pub packages_refused_directory: u64,
+    pub packages_refused_unavailable: u64,
 }
 
 
@@ -209,6 +238,29 @@ impl Drop for Slot {
     fn drop(&mut self) {
         self.counter.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+
+/// Why a package fetch was refused; the word is the counter in the summary line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageReason {
+    Name,
+    Unset,
+    Missing,
+    Symlink,
+    NotRegular,
+    Size,
+    Directory,
+    Unavailable,
+}
+
+
+/// What a settings reload is checked against besides the settings themselves: the heartbeat file, the files a package directory may not hold, and the live fetch cap.
+#[derive(Clone, Debug, Default)]
+pub struct SettingsGuard {
+    pub heartbeat: Option<PathBuf>,
+    pub reserved: Vec<PathBuf>,
+    pub package_cap: Arc<AtomicUsize>,
 }
 
 
