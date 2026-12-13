@@ -1,7 +1,7 @@
 use crate::blocking::{on_thread, STATE_SITE, STATE_THREAD};
 use crate::capabilities::{announce, read_bounded, SYSTEM_ROOT};
 use crate::cursor::open_state_dir;
-use crate::dispatch::{admin_execute_fn, admin_queue, outcome_sink, run_admin_worker, run_with_admin, until_end, AdminEnv};
+use crate::dispatch::{admin_execute_fn, admin_queue, outcome_sink, run_admin_worker, run_with_admin, until_end, AdminEnv, AGENT_LINUX_VERSION};
 use crate::error::SourceError;
 use crate::exec_events::{now_text, system_offset, ExecSink};
 use crate::exec_probe::{end_on_spool_error, run_exec_controller, spawn_thread, stop_exec_controller, Controller, ProbeEnv, PRODUCTION_PROBE};
@@ -32,7 +32,7 @@ use agent_channel::model::Executors;
 use agent_channel::relay::{endpoint_addresses, HoldDown};
 use agent_channel::spool::{line_limit, suffixed, SENDING_SUFFIX};
 use agent_channel::spool_dirs::{open_parent, open_spool_dirs, SpoolDirs};
-use agent_channel::types::{PauseFn, SpawnFn};
+use agent_channel::types::{ExecuteFn, PauseFn, SpawnFn};
 use agent_command::model::ResetMemory;
 use agent_shell::compose::production_shared;
 use agent_shell::hooks::production_hooks;
@@ -156,6 +156,24 @@ pub async fn run_linux(path: &Path, max_polls: u64, pause: &PauseFn, run: RunFn)
 }
 
 
+/// The executors the Linux agent routes commands to, carrying the compiled agent version the heartbeats report.
+pub fn production_executors<'a>(shell: &'a ExecuteFn<'a>, admin: &'a ExecuteFn<'a>, restart: &'a Notify) -> Executors<'a> {
+    Executors {
+        shell: Some(shell),
+        desktop: None,
+        ping: Some(admin),
+        collect_status: Some(admin),
+        isolate: Some(admin),
+        kill: Some(admin),
+        reboot: Some(admin),
+        stop: Some(admin),
+        quarantine: Some(admin),
+        restart: Some(restart),
+        version: AGENT_LINUX_VERSION,
+    }
+}
+
+
 /// The Linux agent: the Tetragon source and the agent channel side by side. Only `settings` of the file is live-reloaded (file watch and `SIGHUP`). Every end (streams done, a producer's error, `terminate`) goes through `stop_exec_controller`, so the probe is stopped and joined and its unload audited before this returns; `terminate` is a clean end.
 pub async fn run_linux_with(
     path: &Path,
@@ -169,6 +187,7 @@ pub async fn run_linux_with(
     let file = load_file::<LinuxFile>(path)?;
     let agent = load_agent_file(&file.agent_file)?;
     let dirs = open_spool_dirs(&agent)?;
+    tracing::info!(version = AGENT_LINUX_VERSION, "agent started");
     let _audit_dir = open_parent(&file.audit_file)?;
     let log = Arc::new(open_file_log(&file.audit_file)?);
     let context = reload_context(path, LINUX_MODULE, &agent.tenant, "agent-linux-reload");
@@ -210,18 +229,7 @@ pub async fn run_linux_with(
     let (admin_queue_sender, admin_orders) = admin_queue();
     let admin_executor = admin_execute_fn(admin_queue_sender, Arc::clone(&stop_env.latch));
     let cycles = async move {
-        let executors = Executors {
-            shell: Some(executor.as_ref()),
-            desktop: None,
-            ping: Some(admin_executor.as_ref()),
-            collect_status: Some(admin_executor.as_ref()),
-            isolate: Some(admin_executor.as_ref()),
-            kill: Some(admin_executor.as_ref()),
-            reboot: Some(admin_executor.as_ref()),
-            stop: Some(admin_executor.as_ref()),
-            quarantine: Some(admin_executor.as_ref()),
-            restart: Some(restart_ref),
-        };
+        let executors = production_executors(executor.as_ref(), admin_executor.as_ref(), restart_ref);
         let runs = run_agent_cycles(agent_ref, dirs_ref, max_polls, pause, &executors).await;
         drop(executor);
         drop(admin_executor);

@@ -8,6 +8,9 @@ use tonic::Status;
 pub type TestResult = Result<(), Box<dyn Error>>;
 
 
+pub type Captured = Arc<Mutex<Vec<Vec<u8>>>>;
+
+
 pub type Received = Vec<Result<ShellFrame, Status>>;
 
 

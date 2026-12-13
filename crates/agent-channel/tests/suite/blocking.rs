@@ -1,5 +1,5 @@
 use crate::app::{accept_any_acl, command, fixture, Fixture};
-use crate::harness::{bounded, long_tempdir, scoped_logging};
+use crate::harness::{bounded, long_tempdir, scoped_logging, TEST_VERSION};
 use crate::types::TestResult;
 use agent_channel::agent_app::{execute_fn, run_agent_with, settle_and_join, start_worker};
 use agent_channel::blocking::{await_started, note_delivery, spawn_named, start_on_thread, started, CLAIM_SITE, SETTLE_SITE};
@@ -193,7 +193,10 @@ async fn claim_with(spawn: agent_channel::types::SpawnFn) -> Result<AppError, Bo
         &agent,
         &dirs,
         &|_delay| Box::pin(std::future::ready(())),
-        &Executors::default(),
+        &Executors {
+            version: TEST_VERSION,
+            ..Executors::default()
+        },
         &HoldDown::default(),
         &Arc::default(),
         &readers,

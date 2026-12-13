@@ -1,11 +1,11 @@
 use crate::app::fixture;
-use crate::harness::long_tempdir;
+use crate::harness::{long_tempdir, TEST_VERSION};
 #[cfg(unix)]
 use crate::pki::{write_file, PRIVATE_MODE};
 use crate::types::TestResult;
 #[cfg(unix)]
 use agent_channel::agent_app::{load_agent_file, platform_agent_loader};
-use agent_channel::agent_app::{run_agent, run_agent_with, AgentFile};
+use agent_channel::agent_app::{require_version, run_agent, run_agent_with, AgentFile};
 use agent_channel::error::{AppError, ChannelError};
 use agent_channel::model::{ClientTlsPaths, Executors, FileReaders, PrivateKeyPem};
 use agent_channel::relay::HoldDown;
@@ -119,7 +119,10 @@ async fn refused_run(readers: &FileReaders) -> Result<(AppError, AgentFile), Box
         &agent,
         &dirs,
         &|_delay| Box::pin(std::future::ready(())),
-        &Executors::default(),
+        &Executors {
+            version: TEST_VERSION,
+            ..Executors::default()
+        },
         &HoldDown::default(),
         &std::sync::Arc::default(),
         readers,
@@ -196,7 +199,10 @@ async fn the_production_run_reads_the_keys_file_through_the_platform_readers() -
         &agent,
         &dirs,
         &|_delay| Box::pin(std::future::ready(())),
-        &Executors::default(),
+        &Executors {
+            version: TEST_VERSION,
+            ..Executors::default()
+        },
         &HoldDown::default(),
         &std::sync::Arc::default(),
     )
@@ -204,5 +210,28 @@ async fn the_production_run_reads_the_keys_file_through_the_platform_readers() -
     .err();
     assert!(matches!(refusal, Some(AppError::Config(_))));
     assert!(keys_loader(agent.keys_file.clone())().is_err());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_empty_version_is_refused_before_any_file_is_read() -> TestResult {
+    let dir = long_tempdir()?;
+    let agent = fixture(dir.path())?.agent;
+    let dirs = open_spool_dirs_with(&agent, accept_any_acl)?;
+    let refusal = run_agent(
+        &agent,
+        &dirs,
+        &|_delay| Box::pin(std::future::ready(())),
+        &Executors::default(),
+        &HoldDown::default(),
+        &std::sync::Arc::default(),
+    )
+    .await
+    .err();
+    assert!(matches!(refusal, Some(AppError::EmptyVersion)));
+    assert!(Executors::default().version.is_empty());
+    assert!(require_version(TEST_VERSION).is_ok());
+    assert!(matches!(require_version(""), Err(AppError::EmptyVersion)));
     Ok(())
 }

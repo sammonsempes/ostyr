@@ -2,7 +2,7 @@ use crate::app::{fixture, Fixture};
 use crate::harness::{
     bounded, client_paths, empty_revocation, make_platform, scoped_logging, server_paths, start_server, start_server_state, stop_server,
 };
-use crate::harness::{init_logging, long_tempdir};
+use crate::harness::{init_logging, long_tempdir, TEST_VERSION};
 use crate::harness::{Platform, RunningServer};
 use crate::pki::{agent_spec, issue, make_authority, write_file, write_leaf, LeafSpec, AGENT_URI, PRIVATE_MODE, SERVER_NAME, WORLD_READABLE_MODE};
 use crate::services::{agent_verifier, settings, signed_envelope};
@@ -13,7 +13,7 @@ use agent_channel::agent_app::{dialer, ended_on_rate, execute_fn, load_agent_fil
 use agent_channel::client::{run_commands_until, subscribe};
 use agent_channel::error::{AppError, ChannelError, EndpointFault};
 use agent_channel::model::{
-    CommandRun, Executors, Identity, ServerTlsPaths, CONNECT_TIMEOUT_SECONDS, MAX_RELAYS, PREFERRED_RETRY_SECONDS, UNARY_TIMEOUT_SECONDS,
+    CommandRun, Executors, Identity, ServerTlsPaths, StreamEnd, CONNECT_TIMEOUT_SECONDS, MAX_RELAYS, PREFERRED_RETRY_SECONDS, UNARY_TIMEOUT_SECONDS,
 };
 use agent_channel::relay::{
     check_scope, endpoint_addresses, error_text, hold_internal, is_held, is_rate_refusal, kind_of, pinned_dialer, select_endpoint, selection_order,
@@ -81,6 +81,11 @@ const LAST_RELAY_INDEX: usize = 2;
 
 
 const WORKER_QUEUE_FOR_TEST: usize = 8;
+
+
+fn end(cut: Option<Instant>) -> StreamEnd<'static> {
+    StreamEnd { cut, version: TEST_VERSION }
+}
 
 
 fn closed_port() -> Result<(TcpSocket, SocketAddr), Box<dyn std::error::Error>> {
@@ -364,17 +369,31 @@ async fn the_internal_endpoint_is_tried_first_and_a_relay_never_before_it() -> T
     let internal = good_server(&rig, "internal").await?;
     let relay = good_server(&rig, "relay").await?;
     let hold = HoldDown::default();
-    let selected = bounded(select_endpoint(&[internal.address, relay.address], &rig.config, SERVER_NAME, &hold)).await??;
+    let selected = bounded(select_endpoint(
+        &[internal.address, relay.address],
+        &rig.config,
+        SERVER_NAME,
+        &hold,
+        TEST_VERSION,
+    ))
+    .await??;
     assert_eq!(
         (selected.index, selected.kind, selected.address, selected.cut),
         (0, EndpointKind::Internal, internal.address, None)
     );
     assert!(!is_held(&hold));
     hold_internal(&hold);
-    let held = bounded(select_endpoint(&[internal.address, relay.address], &rig.config, SERVER_NAME, &hold)).await??;
+    let held = bounded(select_endpoint(
+        &[internal.address, relay.address],
+        &rig.config,
+        SERVER_NAME,
+        &hold,
+        TEST_VERSION,
+    ))
+    .await??;
     assert_eq!((held.index, held.kind, held.address), (1, EndpointKind::Relay, relay.address));
     assert!(held.cut.is_some());
-    let only_internal = bounded(select_endpoint(&[internal.address], &rig.config, SERVER_NAME, &hold)).await??;
+    let only_internal = bounded(select_endpoint(&[internal.address], &rig.config, SERVER_NAME, &hold, TEST_VERSION)).await??;
     assert_eq!(only_internal.kind, EndpointKind::Internal);
     stop_server(internal).await?;
     stop_server(relay).await
@@ -388,7 +407,7 @@ async fn a_refused_internal_endpoint_falls_to_the_relay_and_is_held_down() -> Te
     let relay = good_server(&rig, "relay").await?;
     let (_reserved, closed) = closed_port()?;
     let hold = HoldDown::default();
-    let selected = bounded(select_endpoint(&[closed, relay.address], &rig.config, SERVER_NAME, &hold)).await??;
+    let selected = bounded(select_endpoint(&[closed, relay.address], &rig.config, SERVER_NAME, &hold, TEST_VERSION)).await??;
     assert_eq!((selected.index, selected.kind), (1, EndpointKind::Relay));
     assert!(is_held(&hold));
     assert!(selected.cut.is_some_and(|cut| cut > Instant::now()));
@@ -403,7 +422,14 @@ async fn an_internal_server_that_refuses_the_first_call_is_skipped() -> TestResu
     let internal = agent_refusing_server(&rig, "internal").await?;
     let relay = good_server(&rig, "relay").await?;
     let hold = HoldDown::default();
-    let selected = bounded(select_endpoint(&[internal.address, relay.address], &rig.config, SERVER_NAME, &hold)).await??;
+    let selected = bounded(select_endpoint(
+        &[internal.address, relay.address],
+        &rig.config,
+        SERVER_NAME,
+        &hold,
+        TEST_VERSION,
+    ))
+    .await??;
     assert_eq!((selected.index, selected.kind), (1, EndpointKind::Relay));
     assert!(is_held(&hold));
     stop_server(internal).await?;
@@ -421,13 +447,14 @@ async fn a_relay_with_another_ca_or_another_name_is_refused_and_the_next_is_trie
     let good = good_server(&rig, "good").await?;
     let hold = HoldDown::default();
     let addresses = [closed, wrong_ca.address, other_name.address, good.address];
-    let selected = bounded(select_endpoint(&addresses, &rig.config, SERVER_NAME, &hold)).await??;
+    let selected = bounded(select_endpoint(&addresses, &rig.config, SERVER_NAME, &hold, TEST_VERSION)).await??;
     assert_eq!((selected.index, selected.address), (addresses.len() - 1, good.address));
     let only_hostile = bounded(select_endpoint(
         addresses.get(..addresses.len() - 1).ok_or("empty")?,
         &rig.config,
         SERVER_NAME,
         &hold,
+        TEST_VERSION,
     ))
     .await?;
     assert!(only_hostile.is_err());
@@ -451,7 +478,7 @@ async fn a_black_holed_endpoint_costs_the_connect_deadline_and_never_hangs() -> 
     let hold = HoldDown::default();
     tokio::time::pause();
     let started = Instant::now();
-    let outcome = select_endpoint(&stalled, &rig.config, SERVER_NAME, &hold).await;
+    let outcome = select_endpoint(&stalled, &rig.config, SERVER_NAME, &hold, TEST_VERSION).await;
     let elapsed = started.elapsed();
     assert!(outcome.is_err());
     let floor = Duration::from_secs(CONNECT_TIMEOUT_SECONDS * u64::try_from(stalled.len())?);
@@ -507,10 +534,22 @@ async fn a_failed_pinned_dial_trips_the_cancel_and_a_good_one_does_not() -> Test
     let (_reserved, closed) = closed_port()?;
     let (sender, receiver) = watch::channel(false);
     let trip = Arc::new(sender);
-    let good = pinned_dialer(server.address, Arc::clone(&rig.config), SERVER_NAME.to_owned(), Arc::clone(&trip));
+    let good = pinned_dialer(
+        server.address,
+        Arc::clone(&rig.config),
+        SERVER_NAME.to_owned(),
+        Arc::clone(&trip),
+        TEST_VERSION.to_owned(),
+    );
     bounded(good()).await??;
     assert!(!*receiver.borrow());
-    let broken = pinned_dialer(closed, Arc::clone(&rig.config), SERVER_NAME.to_owned(), Arc::clone(&trip));
+    let broken = pinned_dialer(
+        closed,
+        Arc::clone(&rig.config),
+        SERVER_NAME.to_owned(),
+        Arc::clone(&trip),
+        TEST_VERSION.to_owned(),
+    );
     assert!(bounded(broken()).await?.is_err());
     assert!(*receiver.borrow());
     bounded(tripped(receiver)).await?;
@@ -672,7 +711,7 @@ async fn a_relay_run_cut_at_its_bound_ends_well_and_is_not_a_failed_attempt() ->
         Vec::new(),
         &verifier,
         execute.as_ref(),
-        Some(Instant::now()),
+        end(Some(Instant::now())),
     ))
     .await?;
     assert!(delivery.is_ok());
@@ -702,12 +741,12 @@ async fn an_internal_endpoint_dying_mid_run_ends_both_streams_at_once() -> TestR
     let front_address = front.local_addr()?;
     let forwarder = forward(front, server.address);
     let (sender, receiver) = watch::channel(false);
-    let dial = pinned_dialer(front_address, config, SERVER_NAME.to_owned(), Arc::new(sender));
+    let dial = pinned_dialer(front_address, config, SERVER_NAME.to_owned(), Arc::new(sender), TEST_VERSION.to_owned());
     let (queue, _receiver) = mpsc::channel(WORKER_QUEUE_FOR_TEST);
     let execute = execute_fn(queue);
     let race = async {
         tokio::select! {
-            outcome = run_streams(dial.as_ref(), dial.as_ref(), &|_delay| Box::pin(std::future::ready(())), Vec::new(), &verifier, execute.as_ref(), None) => Some(outcome),
+            outcome = run_streams(dial.as_ref(), dial.as_ref(), &|_delay| Box::pin(std::future::ready(())), Vec::new(), &verifier, execute.as_ref(), end(None)) => Some(outcome),
             () = tripped(receiver) => None,
         }
     };
@@ -772,7 +811,10 @@ async fn run_held(agent: &AgentFile, hold: &HoldDown) -> Result<agent_channel::a
         agent,
         &dirs,
         &|_delay| Box::pin(std::future::ready(())),
-        &Executors::default(),
+        &Executors {
+            version: TEST_VERSION,
+            ..Executors::default()
+        },
         hold,
         &std::sync::Arc::default(),
         &plain_readers(),
@@ -881,7 +923,13 @@ async fn a_rate_refused_redial_does_not_trip_the_endpoint_or_hold_the_internal_o
     let server = start_server_state(&paths, empty_revocation(&paths)?, state).await?;
     let (sender, receiver) = watch::channel(false);
     let trip = Arc::new(sender);
-    let dial = pinned_dialer(server.address, Arc::clone(&rig.config), SERVER_NAME.to_owned(), Arc::clone(&trip));
+    let dial = pinned_dialer(
+        server.address,
+        Arc::clone(&rig.config),
+        SERVER_NAME.to_owned(),
+        Arc::clone(&trip),
+        TEST_VERSION.to_owned(),
+    );
     bounded(dial()).await??;
     let refused = bounded(dial()).await?.err().ok_or("the second heartbeat was not refused")?;
     assert!(is_rate_refusal(&refused));
@@ -989,9 +1037,9 @@ async fn a_selection_refused_on_rate_fails_the_run_without_a_hold_down_or_anothe
     let relay = good_server(&rig, "relay").await?;
     let addresses = [internal.address, relay.address];
     let hold = HoldDown::default();
-    let first = bounded(select_endpoint(&addresses, &rig.config, SERVER_NAME, &hold)).await??;
+    let first = bounded(select_endpoint(&addresses, &rig.config, SERVER_NAME, &hold, TEST_VERSION)).await??;
     assert_eq!(first.kind, EndpointKind::Internal);
-    let refused = bounded(select_endpoint(&addresses, &rig.config, SERVER_NAME, &hold)).await?;
+    let refused = bounded(select_endpoint(&addresses, &rig.config, SERVER_NAME, &hold, TEST_VERSION)).await?;
     assert!(refused.is_err_and(|error| is_rate_refusal(&error)));
     assert!(!is_held(&hold));
     stop_server(internal).await?;

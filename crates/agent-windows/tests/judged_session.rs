@@ -9,6 +9,7 @@ use agent_channel::model::Executors;
 use agent_channel::relay::HoldDown;
 use agent_channel::spool_dirs::{accept_any_entries, open_spool_dirs_judged};
 use agent_channel::types::PauseFuture;
+use agent_windows::dispatch::AGENT_WINDOWS_VERSION;
 use agent_windows::session::run_once;
 use std::fs::File;
 use std::path::Path;
@@ -55,7 +56,10 @@ async fn a_run_reads_the_keys_file_through_the_judge_and_refuses_one_in_a_user_d
     let failure = run_once(
         &agent,
         &dirs,
-        &Executors::default(),
+        &Executors {
+            version: AGENT_WINDOWS_VERSION,
+            ..Executors::default()
+        },
         &instant_pause,
         &HoldDown::default(),
         &std::sync::Arc::default(),
