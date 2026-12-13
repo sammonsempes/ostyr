@@ -44,4 +44,7 @@ mod sysmon_layout;
 mod sysmon_native;
 mod sysmon_read;
 mod types;
+#[cfg(windows)]
+mod update_files;
+mod update_plan;
 mod walk;
