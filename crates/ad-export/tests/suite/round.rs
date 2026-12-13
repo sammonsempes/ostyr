@@ -1,10 +1,5 @@
-#![cfg(target_os = "linux")]
-#[path = "common/audit.rs"]
-mod audit;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::audit_log::audited;
+use crate::types::TestResult;
 use ad_export::audit::Audit;
 use ad_export::collect::{Collected, SearchCounts};
 use ad_export::credential::settings_sops;
@@ -20,7 +15,6 @@ use ad_export::settings::{parse_ad_export_settings, AdExportSettings, TenantEntr
 use ad_export::types::Classes;
 use ad_export::write::write_snapshot;
 use ad_posture::limits::Limits;
-use audit::audited;
 use core_config::sops::{placeholder_error, SopsFailure};
 use core_config::sops_run::SopsRun;
 use rustix::process::geteuid;
@@ -35,7 +29,6 @@ use std::time::Duration;
 use tempfile::TempDir;
 use time::OffsetDateTime;
 use tracing::Dispatch;
-use types::TestResult;
 
 
 const THREE: usize = 3;

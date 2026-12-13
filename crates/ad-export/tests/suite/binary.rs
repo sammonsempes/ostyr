@@ -1,12 +1,7 @@
-#![cfg(target_os = "linux")]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use ad_export::isolate::CHILD_ARGUMENT;
 use std::fs::OpenOptions;
 use std::process::{Command, Output, Stdio};
-use types::TestResult;
 
 
 const EXIT_USAGE: i32 = 2;

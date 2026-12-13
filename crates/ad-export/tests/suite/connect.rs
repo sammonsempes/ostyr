@@ -1,10 +1,5 @@
-#![cfg(target_os = "linux")]
-#[path = "common/ldap_server.rs"]
-mod ldap_server;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::ldap_server::{bind_response, loopback_pki, make_pki, nested_sequence, start, Behaviour, Pki, Server};
+use crate::types::TestResult;
 use ad_export::directory::{
     bind_failure, bind_request, bind_text, child_outcome, connect_and_bind, connect_failure, connect_kind, decode_ca, end_session, judge_bind,
     open_session, reply_outcome, target_of, Deadlines, Session,
@@ -18,7 +13,6 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use core_config::secret::SecretRef;
 use ldap3::result::LdapError;
-use ldap_server::{bind_response, loopback_pki, make_pki, nested_sequence, start, Behaviour, Pki, Server};
 use rcgen::SanType;
 use rustls::ServerConfig;
 use secrecy::SecretString;
@@ -33,7 +27,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 use tracing::{Dispatch, Level};
-use types::TestResult;
 
 
 const PASSWORD: &str = "marker-password-7f3a";
@@ -541,7 +534,7 @@ fn target_parsing_follows_the_settings_grammar() -> TestResult {
 #[test]
 fn the_bind_response_builder_writes_a_well_formed_message() -> TestResult {
     let bytes = bind_response(1, 0, "")?;
-    assert_eq!(bytes.len(), usize::from(ldap_server::ENVELOPE_FIXED_BYTES) + ENVELOPE_HEADER_BYTES);
+    assert_eq!(bytes.len(), usize::from(crate::ldap_server::ENVELOPE_FIXED_BYTES) + ENVELOPE_HEADER_BYTES);
     assert!(bind_response(1, 0, &"x".repeat(TOO_LONG_DIAGNOSTIC)).is_err());
     Ok(())
 }

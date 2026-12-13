@@ -1,10 +1,5 @@
-#![cfg(target_os = "linux")]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use ad_export::sid::{sid_text, AUTHORITY_BYTES, MAX_SUB_AUTHORITIES, SID_REVISION};
-use types::TestResult;
 
 
 const AUTHORITY_NT: u8 = 5;

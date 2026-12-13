@@ -1,8 +1,4 @@
-#![cfg(target_os = "linux")]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use ad_export::outcome::ConnectOutcome;
 use ad_export::tls::{client_config, client_config_with, parse_ca, read_ca, MAX_CA_BYTES, MAX_CA_CERTS};
 use rcgen::{CertificateParams, KeyPair};
@@ -11,7 +7,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
-use types::TestResult;
 
 
 const PRIVATE_MODE: u32 = 0o700;

@@ -1,8 +1,4 @@
-#![cfg(target_os = "linux")]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use ad_export::collect::{Collected, SearchCounts};
 use ad_export::error::WriteError;
 use ad_export::settings::{AdExportSettings, TenantEntry};
@@ -27,7 +23,6 @@ use std::sync::{Barrier, LazyLock};
 use std::thread;
 use time::{Date, Month, OffsetDateTime};
 use tracing::Dispatch;
-use types::TestResult;
 
 
 const MAX_AGE: u32 = 172_800;

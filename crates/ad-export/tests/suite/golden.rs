@@ -1,23 +1,16 @@
-#![cfg(target_os = "linux")]
-#[path = "common/ldif.rs"]
-mod ldif;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::ldif::{blocks_of, entry_texts};
+use crate::types::TestResult;
 use ad_export::entry::Counts;
 use ad_posture::checks::assess;
 use ad_posture::limits::Limits;
 use ad_posture::model::{Snapshot, Thresholds};
 use ad_posture::snapshot::read_snapshot;
-use ldif::{blocks_of, entry_texts};
-use types::TestResult;
 
 
-const SAMBA_SNAPSHOT: &str = include_str!("fixtures/samba.snapshot.json");
+const SAMBA_SNAPSHOT: &str = include_str!("../fixtures/samba.snapshot.json");
 
 
-const LDAPSEARCH_LDIF: &str = include_str!("fixtures/ldapsearch.ldif");
+const LDAPSEARCH_LDIF: &str = include_str!("../fixtures/ldapsearch.ldif");
 
 
 const NOW: i64 = 1_800_000_000;

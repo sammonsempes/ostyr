@@ -1,13 +1,8 @@
-#![cfg(target_os = "linux")]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use ad_export::directory::PARENT_GRACE_SECONDS;
 use ad_export::settings::MAX_DEADLINE_SECONDS;
 use core_config::sops_run::SOPS_DEADLINE;
 use std::fs;
-use types::TestResult;
 
 
 fn readme() -> Result<String, std::io::Error> {

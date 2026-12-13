@@ -1,8 +1,4 @@
-#![cfg(target_os = "linux")]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use ad_export::settings::{
     check_entry, is_clean_dn, is_clean_path, is_ldaps_url, load_ad_export_settings, parse_ad_export_settings, refused, validate_settings,
     AdExportSettings, TenantEntry, MAX_SETTINGS_BYTES,
@@ -11,7 +7,6 @@ use core_config::secret::SecretRef;
 use std::error::Error;
 use std::fs;
 use std::process::Command;
-use types::TestResult;
 
 
 const TWO_TENANTS: usize = 2;

@@ -1,8 +1,4 @@
-#![cfg(target_os = "linux")]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use ad_export::entry::{entry_json, write_entry, Counts, MAX_DECIMAL_DIGITS};
 use ad_export::types::Attribute;
 use ad_posture::limits::Limits;
@@ -11,7 +7,6 @@ use ad_posture::snapshot::read_snapshot;
 use proptest::prelude::*;
 use serde_json::Value;
 use std::io::{Error, Write};
-use types::TestResult;
 
 
 const INVALID: &[u8] = &[0xFF, 0xFE];
