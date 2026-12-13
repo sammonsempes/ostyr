@@ -8,6 +8,7 @@ mod openshell;
 mod patch;
 mod property;
 mod quarantine;
+mod release;
 mod scope;
 mod sign;
 mod store;

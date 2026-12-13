@@ -8,6 +8,7 @@ pub mod error;
 pub mod keys;
 pub mod lookalike;
 pub mod model;
+pub mod release;
 pub mod sign;
 pub mod store;
 pub mod types;

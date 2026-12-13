@@ -1,5 +1,6 @@
 use agent_command::cli::{log_dispatch, seconds_since_epoch, verify_session, write_keypair, write_signed};
 use agent_command::keys::open_keys_engine;
+use agent_command::release::{write_release_signature, write_release_verdict};
 use agent_command::sign::os_random;
 use agent_command::verify::open_verifier;
 use core_audit::log::{append, open_file_log};
@@ -17,7 +18,8 @@ const DEBOUNCE: Duration = Duration::from_millis(300);
 
 
 const USAGE: &str = "usage: command_tool keygen | sign <seed-hex> <key-id> <class> <agent> <tenant> <sequence> <action> [parameter] | \
-                     verify <keys-file> <state-file> <audit-file> <agent> <tenant>";
+                     verify <keys-file> <state-file> <audit-file> <agent> <tenant> | \
+                     release-sign <seed-file> <os> <version> <sha256> <size> | release-verify <keys-file> <os> <version> <sha256> <size> <signature>";
 
 
 fn now_seconds() -> u64 {
@@ -53,6 +55,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     match words.as_slice() {
         ["keygen"] => Ok(write_keypair(os_random, &mut stdout())?),
         ["sign", rest @ ..] => Ok(write_signed(rest, now_seconds(), os_random, &mut stdout())?),
+        ["release-sign", rest @ ..] => Ok(write_release_signature(rest, &mut stdout())?),
+        ["release-verify", rest @ ..] => Ok(write_release_verdict(rest, now_seconds(), &mut stdout())?),
         ["verify", keys_file, state_file, audit_file, agent_id, tenant] => verify(keys_file, state_file, audit_file, agent_id, tenant),
         _ => Err(USAGE.into()),
     }

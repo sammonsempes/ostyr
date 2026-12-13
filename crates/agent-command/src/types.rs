@@ -19,3 +19,6 @@ pub type ClaimSecret = <hpke::kem::X25519HkdfSha256 as hpke::Kem>::PrivateKey;
 
 
 pub type SignatureHalves = ([u8; SIGNATURE_HALF_BYTES], [u8; SIGNATURE_HALF_BYTES]);
+
+
+pub type ReleaseKeyId = String;
