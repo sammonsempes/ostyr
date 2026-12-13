@@ -188,6 +188,7 @@ fn site() -> Result<Site, Box<dyn std::error::Error>> {
             outcomes: isolation::sink_at(&spool),
             terminate: recording,
             policy: isolation::policy_env(root.path()),
+            update: isolation::update_env(root.path()),
         },
         log_path,
         spool,

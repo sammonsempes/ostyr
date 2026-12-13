@@ -22,6 +22,7 @@ use crate::session::{boxed_cycles, race, sleep_pause, then_stop, Ended, SessionC
 use crate::settings::{audit_file_of, check_entries, observed_start_load, open_settings_from, settings_path, validate_settings, EntryCheck};
 use crate::settings::{OpenError, Settings, SettingsError, DEFAULT_MAX_SPOOL_BYTES};
 use crate::types::{InterruptWait, IsolateWithFn, ListingFn, OpenAuditFn, OpenLockFn, Pace, RangeReadFn, RunFn, SharedGauge, SharedObserved};
+use crate::update_stage::{production_stage_env, reap_at_start, update_dial, update_execute_fn};
 use crate::winget_find::locate_winget;
 use crate::winget_round::current_run_id;
 use agent_channel::agent_app::AgentFile;
@@ -401,6 +402,7 @@ pub fn start_site_opening(state_dir: &Path, spool: &Path, judge: EntriesJudge, t
     let engine = open_settings_from(file, first, boxed_reload_audit(&log), reload_context(), Arc::clone(&observed), check)?;
     let mut spool_line = |line: String| append_locked(once(Ok(line)), spool, LOCK_ATTEMPTS, &mut pause_between_lock_attempts);
     policy_start(state_dir, policy_word, &reload_context(), &*boxed_reload_audit(&log), &mut spool_line);
+    reap_at_start(state_dir);
     Ok(Started {
         engine,
         observed,
@@ -736,6 +738,7 @@ pub fn admin_env(started: &Arc<Started>, state_dir: &Path, spool: &Path, judge: 
         outcomes: Arc::new(outcome_sink(started, spool)),
         terminate: TERMINATE_FN,
         policy: Arc::new(policy_env(started, state_dir)),
+        update: Arc::new(production_stage_env(state_dir, platform_openers().trusted, update_dial(&started.agent))),
     }
 }
 
@@ -760,19 +763,20 @@ pub async fn start_with(
 }
 
 
-/// The ping, status, isolate, kill and change-policy calls a session routes.
-pub const SESSION_CALLS: usize = 5;
+/// The ping, status, isolate, kill, change-policy and update calls a session routes.
+pub const SESSION_CALLS: usize = 6;
 
 
 /// The executors a Windows session routes commands to, carrying the compiled agent version the heartbeats report.
 pub fn session_executors<'a>(calls: [&'a ExecuteFn<'a>; SESSION_CALLS], restart: &'a Notify) -> Executors<'a> {
-    let [ping, status, isolate, kill, change_policy] = calls;
+    let [ping, status, isolate, kill, change_policy, update] = calls;
     Executors {
         ping: Some(ping),
         collect_status: Some(status),
         isolate: Some(isolate),
         kill: Some(kill),
         change_policy: Some(change_policy),
+        update: Some(update),
         restart: Some(restart),
         version: AGENT_WINDOWS_VERSION,
         ..Executors::default()
@@ -823,9 +827,17 @@ pub async fn start_with_isolation(
         let status = admin_execute_fn(queue.clone(), AdminKind::CollectStatus);
         let isolate = admin_execute_fn(queue.clone(), AdminKind::Isolate);
         let kill = kill_execute_fn(queue.clone());
-        let policy = policy_execute_fn(queue, Arc::clone(&env.policy));
+        let policy = policy_execute_fn(queue.clone(), Arc::clone(&env.policy));
+        let update = update_execute_fn(queue, Arc::clone(&env.update));
         let executors = session_executors(
-            [ping.as_ref(), status.as_ref(), isolate.as_ref(), kill.as_ref(), policy.as_ref()],
+            [
+                ping.as_ref(),
+                status.as_ref(),
+                isolate.as_ref(),
+                kill.as_ref(),
+                policy.as_ref(),
+                update.as_ref(),
+            ],
             restart.as_ref(),
         );
         (session.cycles)(&started.agent, &started.spool_dirs, &executors, &session).await

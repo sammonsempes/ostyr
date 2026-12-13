@@ -37,6 +37,7 @@ pub mod split;
 pub mod stream;
 pub mod system;
 pub mod types;
+pub mod update_stage;
 pub mod utf16;
 pub mod winget;
 pub mod winget_find;

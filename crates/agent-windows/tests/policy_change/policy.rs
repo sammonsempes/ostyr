@@ -802,6 +802,7 @@ fn site_with(env_of: impl FnOnce(&Path, &Live) -> PolicyEnv) -> Result<Site, Box
             outcomes: isolation::sink_at(&spool),
             terminate: agent_windows::dispatch::TERMINATE_FN,
             policy,
+            update: isolation::update_env(root.path()),
         },
         root,
         live: engine,

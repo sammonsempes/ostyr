@@ -160,6 +160,7 @@ fn queue_orders(executors: &Executors<'_>) -> Result<(), Box<dyn std::error::Err
     }
     executors.isolate.ok_or("no isolate executor")?;
     executors.kill.ok_or("no kill executor")?;
+    executors.update.ok_or("no update executor")?;
     executors.restart.ok_or("no restart notify")?;
     sent(executors.ping.ok_or("no ping executor")?, 1)?;
     sent(executors.collect_status.ok_or("no status executor")?, SECOND_ORDER)?;
@@ -478,6 +479,9 @@ fn kill_then_wait_for_line<'a>(agent: &'a AgentFile, _dirs: &'a SpoolDirs, execu
 }
 
 
+const UPDATE_DIGEST_CHARS: usize = 64;
+
+
 const POLICY_TEXT: &str = "poll_interval_seconds: 7\n";
 
 
@@ -511,6 +515,42 @@ fn change_policy_then_wait_for_line<'a>(
         let queued = queue_policy(executors);
         let mut polls = 0;
         while queued.is_ok() && !policy_line_written(&agent.spool_file) && polls < KILL_LINE_POLLS {
+            tokio::time::sleep(KILL_LINE_POLL).await;
+            polls += 1;
+        }
+        SESSION_CYCLES
+    })
+}
+
+
+fn queue_update(executors: &Executors<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    let update = executors.update.ok_or("no update executor")?;
+    let action = agent_command::model::Action::Update {
+        version: "0.2.0".to_owned(),
+        sha256: "0".repeat(UPDATE_DIGEST_CHARS),
+        size: 1,
+        release_signature: [0; agent_command::model::RELEASE_SIGNATURE_BYTES],
+    };
+    let envelope = json!({
+        "key_id": "k", "key_class": "sensitive", "agent_id": "pc01", "tenant": "lab",
+        "issued_at": ISSUED_AT, "expires_at": EXPIRES_AT, "sequence": 1, "nonce": vec![ZERO_BYTE; NONCE_BYTES],
+        "action": serde_json::to_value(action)?,
+    });
+    update(serde_json::from_value(envelope)?).map_err(|refused: ExecuteRefusal| refused.to_string())?;
+    Ok(())
+}
+
+
+fn update_line_written(spool: &Path) -> bool {
+    fs::read_to_string(spool).is_ok_and(|text| text.contains("\"kind\":\"update\""))
+}
+
+
+fn update_then_wait_for_line<'a>(agent: &'a AgentFile, _dirs: &'a SpoolDirs, executors: &'a Executors<'a>, _config: &'a SessionConfig) -> Boxed<'a> {
+    Box::pin(async move {
+        let queued = queue_update(executors);
+        let mut polls = 0;
+        while queued.is_ok() && !update_line_written(&agent.spool_file) && polls < KILL_LINE_POLLS {
             tokio::time::sleep(KILL_LINE_POLL).await;
             polls += 1;
         }
@@ -903,5 +943,37 @@ fn a_multibyte_cause_is_counted_in_characters_and_two_equal_heads_log_once() -> 
     let marker_only = logged_text(&[FAILURE_CUT_MARKER.to_owned()])?;
     assert!(marker_only.contains(FAILURE_CUT_MARKER));
     assert!(!marker_only.contains("characters omitted"));
+    Ok(())
+}
+
+
+#[test]
+fn start_with_gives_the_session_an_update_executor_that_stages_through_the_production_environment() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    run_isolation(
+        &made,
+        config_with(update_then_wait_for_line),
+        (applied_fake, active_fake, range_fake, spawn_named),
+    )?;
+    let spooled = fs::read_to_string(&made.spool)?;
+    let commands: Vec<serde_json::Value> = spooled
+        .lines()
+        .filter(|text| text.contains("\"kind\":\"update\""))
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(commands.len(), 1, "{spooled}");
+    assert_eq!(
+        commands.first().and_then(|line| line.pointer("/event/outcome")),
+        Some(&json!("failure")),
+        "{spooled}"
+    );
+    assert_eq!(
+        commands.first().and_then(|line| line.pointer("/agent/command/reason")),
+        Some(&json!("release_keys_invalid")),
+        "{spooled}"
+    );
+    let audit = fs::read_to_string(made.state.join("audit-log"))?;
+    assert!(audit.contains("update.stage_started") && audit.contains("command.update"), "{audit}");
     Ok(())
 }

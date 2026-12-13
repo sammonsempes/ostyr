@@ -157,3 +157,19 @@ pub type PolicyDone = (crate::dispatch::AdminOrder, u64, Result<crate::policy_ch
 
 /// A policy change in flight (or already refused): resolves once, at its end.
 pub type PolicyRun = std::pin::Pin<Box<dyn std::future::Future<Output = PolicyDone>>>;
+
+
+/// Creates a directory with the protected DACL (or reuses one the judge accepts) and returns it open, or a test double.
+pub type ProtectFn = fn(&std::path::Path) -> Result<sys_windows::types::ProtectedDir, sys_windows::types::ServiceError>;
+
+
+/// Opens a staged file without following a reparse point, or a test double.
+pub type OpenStagedFn = fn(&std::path::Path) -> std::io::Result<std::fs::File>;
+
+
+/// Fetches the package of a digest and size into a directory on the runtime the worker captured; a test double injects a canned answer.
+pub type StageFetchFn = Box<
+    dyn Fn(&tokio::runtime::Handle, &str, u64, &std::path::Path) -> Result<agent_channel::model::Staged, agent_channel::error::FetchError>
+        + Send
+        + Sync,
+>;
