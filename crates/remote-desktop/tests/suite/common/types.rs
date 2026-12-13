@@ -20,3 +20,9 @@ pub type Serving = tokio::task::JoinHandle<Result<(), remote_desktop::error::App
 
 #[cfg(unix)]
 pub type Recorded = std::sync::Arc<std::sync::Mutex<Vec<core_audit::model::NewEntry>>>;
+
+
+pub type Boxed = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<remote_shell::types::Row>, remote_shell::error::StoreError>> + Send>>;
+
+
+pub type Outcome = Result<(), remote_desktop::register_model::RegisterError>;

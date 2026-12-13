@@ -19,6 +19,8 @@ mod live;
 mod pair;
 #[cfg(unix)]
 mod peer_map;
+mod register;
+mod register_fake;
 mod replay;
 mod roles;
 mod token;
