@@ -2,7 +2,8 @@ use crate::error::ChannelError;
 use crate::proto::{EventBatch, ShellCloseReason, ShellFrame};
 use crate::types::{
     AgentOnlyVerifier, AuditSink, ClockFn, CommandSource, DesktopIssuer, DesktopTable, EventSink, ExecuteFn, IncomingConnections, NowFn,
-    PendingRegistry, RevocationWatch, SharedServerConfig, SharedSettings, SharedState, ShellSink, ShellSource,
+    PackageSource, PackageStream, PendingRegistry, RevocationWatch, SharedPackages, SharedServerConfig, SharedSettings, SharedState, ShellSink,
+    ShellSource,
 };
 use agent_command::model::Command;
 use axum::Router;
@@ -622,6 +623,16 @@ pub struct Counters {
     pub desktop_issue_failed: AtomicU64,
     pub desktop_audit_failed: AtomicU64,
     pub desktop_issued: AtomicU64,
+    pub fetch_malformed: AtomicU64,
+    pub fetch_agent_limited: AtomicU64,
+    pub fetch_capped: AtomicU64,
+    pub fetch_not_found: AtomicU64,
+    pub fetch_source_failed: AtomicU64,
+    pub fetch_oversized: AtomicU64,
+    pub fetch_idle_timeouts: AtomicU64,
+    pub fetch_deadlines: AtomicU64,
+    pub fetch_send_timeouts: AtomicU64,
+    pub fetch_served: AtomicU64,
 }
 
 
@@ -1171,4 +1182,79 @@ pub struct ClaimRecord<'a> {
     pub consent: i32,
     pub result: ClaimResult,
     pub expires_at: Option<u64>,
+}
+
+
+pub const FETCH_PATH: &str = "/ostyr.agent.v1.Packages/Fetch";
+
+
+/// Decoding bound of the fetch route: the encoded size of the largest valid request, a tag, a length and 64 hex characters.
+pub const MAX_FETCH_REQUEST_BYTES: usize = 66;
+
+
+pub const FETCH_DIGEST_CHARS: usize = 64;
+
+
+/// Hex characters of a package digest that reach a log.
+pub const FETCH_LOGGED_DIGEST_CHARS: usize = 8;
+
+
+/// Largest data field of one `PackageFrame`.
+pub const FETCH_FRAME_BYTES: usize = 65_536;
+
+
+/// The whole stream of one fetch.
+pub const FETCH_DEADLINE_SECONDS: u64 = 900;
+
+
+/// The longest wait for the next chunk of the source, or for the client to take a frame.
+pub const FETCH_IDLE_SECONDS: u64 = 30;
+
+
+/// Fetches running at once in the whole gateway.
+pub const MAX_CONCURRENT_FETCHES: usize = 8;
+
+
+/// Frames queued between the source and the connection.
+pub const FETCH_QUEUE_FRAMES: usize = 2;
+
+
+/// Why a package source gave no stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PackageRefusal {
+    NotFound,
+    Unavailable,
+}
+
+
+/// Why a fetch got no slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchRefusal {
+    AgentBusy,
+    GatewayFull,
+}
+
+
+/// The injected source and the identities fetching now; one identity holds at most one fetch, and the table length is the gateway-wide count.
+pub struct PackagesState {
+    pub source: PackageSource,
+    pub running: Mutex<HashSet<Identity>>,
+    pub max_concurrent: usize,
+}
+
+
+/// One fetch slot of one identity; dropping it gives the slot back.
+pub struct FetchPermit {
+    pub packages: SharedPackages,
+    pub identity: Identity,
+}
+
+
+/// One running fetch: the source, the bytes sent so far and the end of the whole stream.
+pub struct FetchRun {
+    pub source: PackageStream,
+    pub sent: u64,
+    pub deadline: tokio::time::Instant,
+    pub finished: bool,
+    pub state: SharedState,
 }

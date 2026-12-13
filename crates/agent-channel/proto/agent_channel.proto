@@ -118,3 +118,15 @@ message DesktopGrant {
 service Desktop {
   rpc Claim(DesktopClaim) returns (DesktopGrant);
 }
+
+message FetchRequest {
+  string sha256 = 1;
+}
+
+message PackageFrame {
+  bytes data = 1;
+}
+
+service Packages {
+  rpc Fetch(FetchRequest) returns (stream PackageFrame);
+}

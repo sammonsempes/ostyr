@@ -13,6 +13,7 @@ pub mod identity;
 pub mod limits;
 pub mod model;
 pub mod outcome;
+pub mod packages;
 pub mod presence;
 pub mod proto;
 pub mod proxy;
