@@ -3,6 +3,7 @@ FROM gcr.io/distroless/cc-debian13:nonroot@sha256:cb87acc574abe719b6e5c547384def
 COPY --from=prlimit-source /usr/bin/prlimit /usr/bin/prlimit
 COPY --from=prlimit-source /usr/lib/x86_64-linux-gnu/libsmartcols.so.1 /usr/lib/x86_64-linux-gnu/libsmartcols.so.1
 COPY --chown=65532:65532 ostyr-platform ostyr-web-ui ostyr-playbooks ostyr-event-gateway ostyr-relay ostyr-siem-ingest ostyr-metrics-ingest ostyr-metric-alerts ostyr-detect ostyr-certs ostyr-grc ostyr-attack-paths ostyr-hunt ostyr-oncall ostyr-passkey-enrol /usr/local/bin/
+COPY --chown=0:0 ostyr-healthcheck /usr/local/bin/
 COPY --chown=65532:65532 state/ /var/lib/ostyr/
 COPY --chown=65533:65533 playbooks-state/ /var/lib/ostyr-playbooks/
 COPY --chown=65534:65534 gateway-state/ /var/lib/ostyr-gateway/
