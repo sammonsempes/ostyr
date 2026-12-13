@@ -40,3 +40,13 @@ pub type GatedPolicy = (
     std::sync::mpsc::Receiver<()>,
     std::sync::mpsc::Sender<()>,
 );
+
+
+pub type GatedUpdate = (
+    std::sync::Arc<agent_linux::update_stage::StageEnv>,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+);
+
+
+pub type Behaviour = fn(&str, u64, &std::path::Path) -> Result<agent_channel::model::Staged, agent_channel::error::FetchError>;

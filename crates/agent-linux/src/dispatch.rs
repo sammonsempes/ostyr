@@ -11,11 +11,12 @@ use crate::settings::invalid_isolation_settings;
 use crate::spool::append_within;
 use crate::stop::{settle_stop, StopEnv};
 use crate::types::{NftFn, SharedSource, SpoolLock};
+use crate::update_stage::{settle_update, StageEnv, UpdateOrder};
 use agent_channel::model::{CommandKind, ExecuteRefusal};
 use agent_channel::outcome::outcome_line;
 use agent_channel::types::ExecuteFn;
 use agent_command::action::valid_boot_id;
-use agent_command::model::{Action, Command, KeyClass, BOOT_ID_LENGTH};
+use agent_command::model::{Action, Command, KeyClass, BOOT_ID_LENGTH, RELEASE_SIGNATURE_BYTES};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::parse::{parse_document, read_file};
 use core_config::types::SharedAuditFn;
@@ -86,6 +87,12 @@ pub enum AdminKind {
         version: u64,
         policy: String,
     },
+    Update {
+        version: String,
+        sha256: String,
+        size: u64,
+        signature: [u8; RELEASE_SIGNATURE_BYTES],
+    },
 }
 
 
@@ -115,6 +122,7 @@ pub struct AdminEnv<'a> {
     pub quarantine: &'a QuarantineEnv,
     pub outcomes: &'a OutcomeSink,
     pub policy: &'a Arc<PolicyEnv>,
+    pub update: &'a Arc<StageEnv>,
 }
 
 
@@ -129,6 +137,7 @@ pub fn kind_name(kind: &AdminKind) -> &'static str {
         AdminKind::Quarantine(_) => "quarantine",
         AdminKind::RestoreQuarantine(_) => "restore_quarantine",
         AdminKind::ChangePolicy { .. } => "change_policy",
+        AdminKind::Update { .. } => "update",
     }
 }
 
@@ -176,6 +185,17 @@ pub fn order_of(command: &Command) -> Option<AdminOrder> {
         Action::ChangePolicy { version, policy } => Some(AdminKind::ChangePolicy {
             version: *version,
             policy: policy.clone(),
+        }),
+        Action::Update {
+            version,
+            sha256,
+            size,
+            release_signature,
+        } => Some(AdminKind::Update {
+            version: version.clone(),
+            sha256: sha256.clone(),
+            size: *size,
+            signature: *release_signature,
         }),
         _ => None,
     };
@@ -272,7 +292,8 @@ pub async fn run_order(env: &AdminEnv<'_>, order: &AdminOrder) -> Result<String,
         | AdminKind::Stop { .. }
         | AdminKind::Quarantine(_)
         | AdminKind::RestoreQuarantine(_)
-        | AdminKind::ChangePolicy { .. } => Err(IsolationError::Usage),
+        | AdminKind::ChangePolicy { .. }
+        | AdminKind::Update { .. } => Err(IsolationError::Usage),
         AdminKind::Ping => Ok("pong".to_owned()),
         AdminKind::CollectStatus => {
             let (file, digest) = read_settings(env.settings_file)?;
@@ -326,6 +347,7 @@ pub fn command_kind(kind: &AdminKind) -> CommandKind {
         AdminKind::Quarantine(_) => CommandKind::Quarantine,
         AdminKind::RestoreQuarantine(_) => CommandKind::RestoreQuarantine,
         AdminKind::ChangePolicy { .. } => CommandKind::ChangePolicy,
+        AdminKind::Update { .. } => CommandKind::Update,
     }
 }
 
@@ -514,6 +536,23 @@ pub async fn settle_order(env: &AdminEnv<'_>, order: AdminOrder) {
                 version,
             };
             settle_policy(env.policy, policy_order, policy, &ticket).await
+        }
+        AdminKind::Update {
+            version,
+            sha256,
+            size,
+            signature,
+        } => {
+            let update_order = UpdateOrder {
+                sequence: order.sequence,
+                key_class: order.key_class,
+                issued_at: order.issued_at,
+                version,
+                sha256,
+                size,
+                signature,
+            };
+            settle_update(env.update, update_order, &ticket).await
         }
         AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate => settle_admin(env, &order).await,
     }

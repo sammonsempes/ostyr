@@ -47,7 +47,7 @@ const HANG_GUARD_OUTCOME_SECONDS: u64 = 120;
 const VARIANT_COUNT: usize = 15;
 
 
-const KIND_COUNT: usize = 9;
+const KIND_COUNT: usize = 10;
 
 
 const INVALID_UTF8_BYTE: u8 = 0xff;
@@ -113,6 +113,7 @@ struct Rig {
     quarantine: QuarantineEnv,
     outcomes: OutcomeSink,
     policy: Arc<agent_linux::policy_change::PolicyEnv>,
+    update: Arc<agent_linux::update_stage::StageEnv>,
 }
 
 
@@ -144,8 +145,16 @@ fn rig(settings_text: &str) -> Result<Rig, Box<dyn std::error::Error>> {
         Arc::new(crate::support::same_sink(&outcomes)),
         &policy_audit,
     )?;
+    let update = Arc::new(crate::stage_support::stage_env(
+        dir.path(),
+        &state,
+        Arc::new(crate::support::same_sink(&outcomes)),
+        &policy_audit,
+        crate::stage_support::refusing_fetch(),
+    )?);
     Ok(Rig {
         policy,
+        update,
         settings: dir.path().join("linux.yaml"),
         dir,
         state,
@@ -206,6 +215,7 @@ fn env<'a>(rig: &'a Rig, run: NftFn, channel: &'a [SocketAddr]) -> AdminEnv<'a> 
         quarantine: &rig.quarantine,
         outcomes: &rig.outcomes,
         policy: &rig.policy,
+        update: &rig.update,
     }
 }
 
@@ -1568,6 +1578,12 @@ fn every_order_kind_has_the_outcome_kind_with_its_own_name() -> TestResult {
             version: 1,
             policy: String::new(),
         },
+        AdminKind::Update {
+            version: "0.2.0".to_owned(),
+            sha256: String::new(),
+            size: 1,
+            signature: [0; agent_command::model::RELEASE_SIGNATURE_BYTES],
+        },
     ];
     assert_eq!(kinds.len(), KIND_COUNT);
     for kind in &kinds {
@@ -2087,7 +2103,7 @@ async fn a_flood_of_policy_changes_takes_one_slot_and_one_thread_and_the_rest_ar
         ..env(&rig, fake_nft, &channel)
     };
     let (sender, receiver) = admin_queue();
-    (1..=FLOOD).try_for_each(|sequence| sender.try_send(change_order(sequence, sequence)))?;
+    (1..=FLOOD).try_for_each(|sequence| sender.try_send(change_order(sequence, sequence)).map_err(|error| error.to_string()))?;
     drop(sender);
     let guard = Duration::from_secs(HANG_GUARD_OUTCOME_SECONDS);
     tokio::time::timeout(guard, run_admin_worker(receiver, &gated, &AtomicBool::new(false))).await?;
@@ -2120,3 +2136,128 @@ async fn a_refused_thread_start_is_apply_failed_and_frees_the_slot() -> TestResu
     assert_eq!(reasons(&rig)?, vec![("change_policy".to_owned(), "apply_failed".to_owned())]);
     Ok(())
 }
+
+
+fn update_order(version: &str, sequence: u64) -> Result<AdminOrder, Box<dyn std::error::Error>> {
+    let signed = crate::stage_support::stage_order(version, crate::stage_support::STAGE_SEED, sequence)?;
+    Ok(order(
+        AdminKind::Update {
+            version: signed.version,
+            sha256: signed.sha256,
+            size: signed.size,
+            signature: signed.signature,
+        },
+        sequence,
+    ))
+}
+
+
+fn gated_update(rig: &Rig, spawn: agent_channel::types::SpawnFn) -> Result<crate::types::GatedUpdate, Box<dyn std::error::Error>> {
+    let (fetch, entered, release) = crate::stage_support::gated_fetch();
+    let log = Arc::new(open_file_log(&rig.dir.path().join("update-audit"))?);
+    let audit: Arc<SharedAuditFn> = Arc::from(shared_log_audit(&log));
+    let sink = OutcomeSink {
+        spawn,
+        ..crate::support::same_sink(&rig.outcomes)
+    };
+    let update = crate::stage_support::stage_env(rig.dir.path(), &rig.state, Arc::new(sink), &audit, fetch)?;
+    Ok((Arc::new(update), entered, release))
+}
+
+
+#[test]
+fn an_update_command_is_queued_as_its_signed_tuple_with_its_own_kind() -> TestResult {
+    let (sender, mut receiver) = admin_queue();
+    let execute = admin_execute_fn(sender, Arc::new(AtomicBool::new(false)));
+    let signed = crate::stage_support::stage_order("0.2.0", crate::stage_support::STAGE_SEED, FIRST)?;
+    let queued = command(
+        Action::Update {
+            version: signed.version.clone(),
+            sha256: signed.sha256.clone(),
+            size: signed.size,
+            release_signature: signed.signature,
+        },
+        FIRST,
+    );
+    assert_eq!(execute(queued), Ok(()));
+    let received = receiver.try_recv()?;
+    assert_eq!(kind_name(&received.kind), "update");
+    assert_eq!(
+        received.kind,
+        AdminKind::Update {
+            version: signed.version,
+            sha256: signed.sha256,
+            size: signed.size,
+            signature: signed.signature,
+        }
+    );
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_update_order_is_never_run_as_an_isolation_order() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let env = env(&rig, never_called, &channel);
+    assert!(matches!(
+        run_order(&env, &update_order("0.2.0", FIRST)?).await,
+        Err(IsolationError::Usage)
+    ));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn an_update_fetch_in_flight_never_delays_an_isolate_or_a_ping_and_a_second_update_is_busy() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let (update, entered, release) = gated_update(&rig, agent_channel::blocking::spawn_named)?;
+    let gated = AdminEnv {
+        update: &update,
+        ..env(&rig, fake_nft, &channel)
+    };
+    let (sender, receiver) = admin_queue();
+    sender.try_send(update_order("0.2.0", FIRST)?)?;
+    sender.try_send(order(AdminKind::Ping, SECOND))?;
+    sender.try_send(update_order("0.2.0", THIRD)?)?;
+    drop(sender);
+    let guard = Duration::from_secs(HANG_GUARD_OUTCOME_SECONDS);
+    tokio::time::timeout(guard, run_admin_worker(receiver, &gated, &AtomicBool::new(false))).await?;
+    entered.recv_timeout(guard)?;
+    assert!(update.slot.load(Ordering::SeqCst));
+    assert_eq!(
+        reasons(&rig)?,
+        vec![("ping".to_owned(), "ok".to_owned()), ("update".to_owned(), "busy".to_owned())]
+    );
+    release.send(())?;
+    assert!(crate::support::slot_freed(&update.slot));
+    assert_eq!(reasons(&rig)?.len(), THREE_LINES);
+    assert_eq!(reasons(&rig)?.last(), Some(&("update".to_owned(), "ok".to_owned())));
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_refused_update_thread_start_is_fetch_failed_and_frees_the_slot() -> TestResult {
+    let _logging = scoped_logging();
+    let rig = rig(GOOD)?;
+    let channel = addresses(&[PLATFORM_CHANNEL])?;
+    let (update, _entered, _release) = gated_update(&rig, refusing_spawn)?;
+    let gated = AdminEnv {
+        update: &update,
+        ..env(&rig, fake_nft, &channel)
+    };
+    let (sender, receiver) = admin_queue();
+    sender.try_send(update_order("0.2.0", FIRST)?)?;
+    drop(sender);
+    run_admin_worker(receiver, &gated, &AtomicBool::new(false)).await;
+    assert!(!update.slot.load(Ordering::SeqCst));
+    assert_eq!(reasons(&rig)?, vec![("update".to_owned(), "fetch_failed".to_owned())]);
+    Ok(())
+}
+
+
+const THREE_LINES: usize = 3;

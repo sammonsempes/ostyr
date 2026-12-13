@@ -2390,6 +2390,14 @@ fn the_quarantine_record_keys_survive_the_declared_key_filter() -> TestResult {
 }
 
 
+#[test]
+fn the_update_record_keys_survive_the_declared_key_filter() -> TestResult {
+    let keys: &[&str] = &agent_channel::app::AGENT_CHANNEL_DECLARED_KEYS;
+    ["version", "sha256", "size"].iter().for_each(|key| assert!(keys.contains(key), "{key}"));
+    Ok(())
+}
+
+
 #[tokio::test]
 async fn the_server_serves_the_injected_source_and_never_reads_the_directory() -> TestResult {
     let _logging = scoped_logging();

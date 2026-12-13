@@ -679,3 +679,84 @@ async fn the_entry_point_spools_journal_events_and_keeps_the_cursor_of_what_was_
     );
     Ok(())
 }
+
+
+async fn wait_for_absence(path: PathBuf) -> TestResult {
+    let mut gone = !path.exists();
+    for _attempt in 0..HANG_GUARD_STEPS {
+        if !gone {
+            tokio::time::sleep(STEP).await;
+            gone = !path.exists();
+        }
+    }
+    gone.then_some(())
+        .ok_or_else(|| format!("hang guard: {} never disappeared", path.display()).into())
+}
+
+
+#[tokio::test]
+async fn the_agent_start_empties_a_stale_update_stage_before_serving() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let stage = dir.path().join("update").join("stage");
+    fs::create_dir_all(&stage)?;
+    fs::set_permissions(dir.path().join("update"), fs::Permissions::from_mode(PRIVATE))?;
+    fs::set_permissions(&stage, fs::Permissions::from_mode(PRIVATE))?;
+    let stale = stage.join("stale-package");
+    fs::write(&stale, "left by a crash")?;
+    let refusal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let record = Arc::clone(&refusal);
+    let watched = stale.clone();
+    let terminate = async move {
+        if let Err(error) = wait_for_absence(watched).await {
+            *record.lock().unwrap_or_else(PoisonError::into_inner) = Some(error.to_string());
+        }
+    };
+    run_linux_with(
+        &config,
+        u64::MAX,
+        &joining_pause,
+        no_systemctl,
+        terminate,
+        Injected {
+            probe: probe_until_stopped,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+            journal: agent_linux::journal::run_journalctl,
+        },
+    )
+    .await?;
+    assert_eq!(*refusal.lock().unwrap_or_else(PoisonError::into_inner), None);
+    assert!(!stale.exists());
+    assert!(stage.exists());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_stage_that_cannot_be_emptied_at_start_is_logged_and_never_stops_the_agent() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let stage = dir.path().join("update").join("stage");
+    fs::create_dir_all(stage.join("nested"))?;
+    fs::set_permissions(dir.path().join("update"), fs::Permissions::from_mode(PRIVATE))?;
+    fs::set_permissions(&stage, fs::Permissions::from_mode(PRIVATE))?;
+    run_linux_with(
+        &config,
+        u64::MAX,
+        &joining_pause,
+        no_systemctl,
+        std::future::ready(()),
+        Injected {
+            probe: probe_until_stopped,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+            journal: agent_linux::journal::run_journalctl,
+        },
+    )
+    .await?;
+    assert!(stage.join("nested").exists());
+    Ok(())
+}

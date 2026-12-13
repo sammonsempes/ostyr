@@ -58,6 +58,6 @@ fn the_production_executors_carry_the_compiled_version_and_every_route() -> Resu
     assert_eq!(executors.version, AGENT_LINUX_VERSION);
     assert!(executors.shell.is_some() && executors.kill.is_some() && executors.quarantine.is_some() && executors.restart.is_some());
     assert!(executors.change_policy.is_some());
-    assert!(executors.update.is_none());
+    assert!(executors.update.is_some());
     Ok(())
 }

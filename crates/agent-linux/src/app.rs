@@ -25,6 +25,7 @@ use crate::shell::{shell_dial, store_path, switch_fn, switch_path};
 use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
 use crate::stop::{consume_marker, production_stop_env};
 use crate::types::{JournalRunFn, ProbeFn, RunFn, SpoolLock};
+use crate::update_stage::{production_stage_env, reap_stage};
 use crate::updates::{run_updates, APT_LISTS_DIR, COUNTER_SUFFIX, MAX_UPDATE_EVENTS_PER_RUN};
 use agent_channel::agent_app::{load_agent_file, now_seconds, run_agent, AgentFile};
 use agent_channel::app::{debounce, keep_signals, reload_context, shared_log_audit};
@@ -169,7 +170,7 @@ pub fn production_executors<'a>(shell: &'a ExecuteFn<'a>, admin: &'a ExecuteFn<'
         reboot: Some(admin),
         stop: Some(admin),
         quarantine: Some(admin),
-        update: None,
+        update: Some(admin),
         change_policy: Some(admin),
         restart: Some(restart),
         version: AGENT_LINUX_VERSION,
@@ -284,6 +285,9 @@ pub async fn run_linux_with(
     let policy_state = StateDir {
         handle: state.handle.try_clone()?,
     };
+    let update_state = StateDir {
+        handle: state.handle.try_clone()?,
+    };
     let channel_addresses = endpoint_addresses(&agent)?;
     let kill_env = production_kill_env(read_self_cgroup_file);
     let reboot_env = production_reboot_env();
@@ -302,6 +306,18 @@ pub async fn run_linux_with(
         Arc::from(shared_log_audit(&log)),
         Arc::new(outcome_sink(&paths, &shared)),
     ));
+    let update_state_path = file.cursor_file.parent().unwrap_or(Path::new(".")).to_path_buf();
+    reap_stage(&update_state)
+        .inspect_err(|error| tracing::warn!(%error, "update stage directory not emptied at start"))
+        .ok();
+    let stage_env = Arc::new(production_stage_env(
+        update_state_path,
+        Arc::new(update_state),
+        agent.tenant.clone(),
+        Arc::from(shared_log_audit(&log)),
+        Arc::new(outcome_sink(&paths, &shared)),
+        Arc::from(shell_dial(&agent)),
+    ));
     let outcomes = outcome_sink(&paths, &shared);
     let admin_env = AdminEnv {
         run: run_nft,
@@ -318,6 +334,7 @@ pub async fn run_linux_with(
         quarantine: &quarantine_env,
         outcomes: &outcomes,
         policy: &policy_env,
+        update: &stage_env,
     };
     let stopping = AtomicBool::new(false);
     let admin = run_admin_worker(admin_orders, &admin_env, &stopping);

@@ -403,3 +403,8 @@ pub type PolicyRenameFn = Box<dyn Fn(&OwnedFd, &str, &str) -> std::io::Result<()
 
 /// Runs after the new overlay is staged and before it is renamed into place, given the settings directory; a test double swaps a name there.
 pub type PolicyStagedFn = Box<dyn Fn(&Path) + Send + Sync>;
+
+
+/// Fetches the package of a digest and size into a directory on the runtime the worker captured; a test double injects a canned answer.
+pub type StageFetchFn =
+    Box<dyn Fn(&tokio::runtime::Handle, &str, u64, &Path) -> Result<agent_channel::model::Staged, agent_channel::error::FetchError> + Send + Sync>;
