@@ -204,8 +204,8 @@ fn agent(index: usize) -> Identity {
 
 fn rig(max_concurrent: usize) -> (SharedState, SharedPackages) {
     let state = make_state(patient_settings(), recording_sink(new_stored()), envelope_source(Vec::new()));
-    let mut packages = new_packages(source);
-    packages.max_concurrent = max_concurrent;
+    let mut packages = new_packages(Box::new(source));
+    packages.max_concurrent = Box::new(move || max_concurrent);
     (state, Arc::new(packages))
 }
 

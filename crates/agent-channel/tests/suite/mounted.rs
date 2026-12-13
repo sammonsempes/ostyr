@@ -1,0 +1,315 @@
+use crate::app::{fixture, Fixture};
+use crate::harness::{bounded, custom_client, long_tempdir, scoped_logging};
+use crate::services::patient_settings;
+use crate::state::{envelope_source, make_state, new_stored, recording_sink};
+use crate::types::{Outcome, ServerHandle, TestResult};
+use agent_channel::client::{connect_channel, heartbeat};
+use agent_channel::error::FetchError;
+use agent_channel::fetch::request_stream;
+use agent_channel::model::{ClientTlsPaths, DesktopState, PackageRefusal, Sources, DESKTOP_PATH, FETCH_PATH};
+use agent_channel::packages::new_packages;
+use agent_channel::proto::PackageFrame;
+use agent_channel::server_app::{bind_server, file_sources, mounted_router, run_server, run_server_with_clock, ServerFile};
+use agent_channel::tls::client_config;
+use agent_channel::types::{DialFn, PackageStream, SharedClientConfig, SharedPackages, ShutdownSignal};
+use axum::body::Body;
+use data_encoding::HEXLOWER;
+use futures_util::{stream, StreamExt};
+use http::Request;
+use ring::digest::{digest, SHA256};
+use rustls::version::TLS13;
+use std::collections::HashSet;
+use std::error::Error;
+use std::io::Write;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::sync::{Arc, LazyLock};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::time::Instant;
+use tonic::Code;
+use tower::ServiceExt;
+
+
+const MIB: usize = 1_048_576;
+
+
+const THREE_MIB: usize = 3 * MIB;
+
+
+const ODD_CHUNK: usize = 100_000;
+
+
+const FILL_PERIOD: usize = 251;
+
+
+const SMALL_WINDOW: u32 = 3;
+
+
+const FAR_SECONDS: u64 = 3600;
+
+
+const HANDSHAKE_SECONDS: u64 = 60;
+
+
+const FETCH_SLOTS: usize = 1;
+
+
+static CONTENT: LazyLock<Vec<u8>> = LazyLock::new(|| (0..THREE_MIB).map(|index| u8::try_from(index % FILL_PERIOD).unwrap_or(0)).collect());
+
+
+static GOOD: LazyLock<String> = LazyLock::new(|| HEXLOWER.encode(digest(&SHA256, &CONTENT).as_ref()));
+
+
+fn packages_with(opened: Arc<AtomicUsize>, cap: Arc<AtomicUsize>) -> SharedPackages {
+    let mut state = new_packages(Box::new(move |requested| {
+        opened.fetch_add(1, Ordering::SeqCst);
+        if requested == *GOOD {
+            let chunks: Vec<std::io::Result<Vec<u8>>> = CONTENT.chunks(ODD_CHUNK).map(|chunk| Ok(chunk.to_vec())).collect();
+            Ok(Box::pin(stream::iter(chunks)) as PackageStream)
+        } else {
+            Err(PackageRefusal::NotFound)
+        }
+    }));
+    state.max_concurrent = Box::new(move || cap.load(Ordering::SeqCst));
+    Arc::new(state)
+}
+
+
+struct Gateway {
+    address: SocketAddr,
+    config: SharedClientConfig,
+    paths: ClientTlsPaths,
+    server_name: String,
+    stop: oneshot::Sender<()>,
+    handle: ServerHandle,
+    _dir: tempfile::TempDir,
+}
+
+
+fn dial_of(gateway: &Gateway, config: &SharedClientConfig) -> Box<DialFn> {
+    let address = gateway.address;
+    let shared = Arc::clone(config);
+    let name = gateway.server_name.clone();
+    Box::new(move || {
+        let dial_config = Arc::clone(&shared);
+        let dial_name = name.clone();
+        Box::pin(async move { connect_channel(address, dial_config, &dial_name).await })
+    })
+}
+
+
+async fn start(packages: Option<SharedPackages>, window: Option<u32>) -> Result<Gateway, Box<dyn Error>> {
+    let dir = long_tempdir()?;
+    let Fixture { server, agent } = fixture(dir.path())?;
+    if let Some(limit) = window {
+        std::fs::write(
+            &server.settings_file,
+            format!("max_requests_per_window: {limit}\nrate_window_seconds: {FAR_SECONDS}\nhandshake_timeout_seconds: {HANDSHAKE_SECONDS}\n"),
+        )?;
+    }
+    let listener = bind_server(&server).await?;
+    let address = listener.local_addr()?;
+    let (stop, stopped) = oneshot::channel::<()>();
+    let shutdown = Box::pin(async move {
+        if let Err(error) = stopped.await {
+            tracing::warn!(%error, "stop sender dropped");
+        }
+    });
+    let sources = Sources {
+        packages,
+        ..file_sources(&server)?
+    };
+    let handle = spawn_server(server, listener, shutdown, sources, window.is_some());
+    let paths = ClientTlsPaths {
+        certificate: agent.certificate.clone(),
+        key: agent.key.clone(),
+        platform_ca: agent.platform_ca.clone(),
+    };
+    Ok(Gateway {
+        address,
+        config: client_config(&paths)?,
+        paths,
+        server_name: agent.server_name,
+        stop,
+        handle,
+        _dir: dir,
+    })
+}
+
+
+fn spawn_server(server: ServerFile, listener: TcpListener, shutdown: ShutdownSignal, sources: Sources, frozen: bool) -> ServerHandle {
+    if frozen {
+        let start_time = Instant::now().into_std();
+        tokio::spawn(run_server_with_clock(
+            server,
+            (listener, None),
+            shutdown,
+            sources,
+            Box::new(move || start_time),
+            (None, None),
+        ))
+    } else {
+        tokio::spawn(run_server(server, listener, None, shutdown, sources, None))
+    }
+}
+
+
+async fn finish(gateway: Gateway) -> TestResult {
+    gateway.stop.send(()).map_err(|()| "server already stopped")?;
+    bounded(gateway.handle).await???;
+    Ok(())
+}
+
+
+async fn fetched(gateway: &Gateway, config: &SharedClientConfig, wanted: &str) -> Result<Outcome, Box<dyn Error>> {
+    let dial = dial_of(gateway, config);
+    let opened = bounded(request_stream(&dial, wanted)).await?;
+    match opened {
+        Err(error) => Ok(Err(error)),
+        Ok(frames) => {
+            let items: Vec<Result<PackageFrame, tonic::Status>> = bounded(frames.collect()).await?;
+            let bytes = items.iter().try_fold(Vec::new(), |mut kept, item| match item {
+                Ok(frame) => {
+                    kept.extend_from_slice(&frame.data);
+                    Ok(kept)
+                }
+                Err(status) => Err(FetchError::Refused(status.code())),
+            });
+            Ok(bytes.map(|kept| (kept.len(), HEXLOWER.encode(digest(&SHA256, &kept).as_ref()))))
+        }
+    }
+}
+
+
+fn refused_with(outcome: Outcome) -> Result<Code, Box<dyn Error>> {
+    match outcome {
+        Err(FetchError::Refused(code)) => Ok(code),
+        other => Err(format!("not a refusal: {other:?}").into()),
+    }
+}
+
+
+#[tokio::test]
+async fn run_server_serves_a_three_mib_fetch_over_mtls_beside_a_heartbeat() -> TestResult {
+    let _logging = scoped_logging();
+    let opened = Arc::new(AtomicUsize::new(0));
+    let packages = packages_with(Arc::clone(&opened), Arc::new(AtomicUsize::new(FETCH_SLOTS)));
+    let gateway = start(Some(packages), None).await?;
+    let channel = connect_channel(gateway.address, Arc::clone(&gateway.config), &gateway.server_name).await?;
+    let beat = bounded(heartbeat(channel, "test")).await??;
+    let (size, sha256) = fetched(&gateway, &gateway.config, &GOOD).await??;
+    writeln!(
+        std::io::stdout(),
+        "heartbeat {beat:?}; fetched {size} bytes through run_server, sha256 {sha256}"
+    )?;
+    assert_eq!((size, sha256.as_str()), (THREE_MIB, GOOD.as_str()));
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    finish(gateway).await
+}
+
+
+#[tokio::test]
+async fn without_packages_the_route_is_unimplemented_and_the_heartbeat_still_answers() -> TestResult {
+    let _logging = scoped_logging();
+    let gateway = start(None, None).await?;
+    let code = refused_with(fetched(&gateway, &gateway.config, &GOOD).await?)?;
+    assert_eq!(code, Code::Unimplemented);
+    let channel = connect_channel(gateway.address, Arc::clone(&gateway.config), &gateway.server_name).await?;
+    bounded(heartbeat(channel, "test")).await??;
+    finish(gateway).await
+}
+
+
+#[tokio::test]
+async fn the_cap_is_read_at_each_slot_open() -> TestResult {
+    let _logging = scoped_logging();
+    let opened = Arc::new(AtomicUsize::new(0));
+    let cap = Arc::new(AtomicUsize::new(FETCH_SLOTS));
+    let gateway = start(Some(packages_with(Arc::clone(&opened), Arc::clone(&cap))), None).await?;
+    fetched(&gateway, &gateway.config, &GOOD).await??;
+    cap.store(0, Ordering::SeqCst);
+    let refused = refused_with(fetched(&gateway, &gateway.config, &GOOD).await?)?;
+    assert_eq!(refused, Code::ResourceExhausted);
+    assert_eq!(opened.load(Ordering::SeqCst), 1);
+    cap.store(FETCH_SLOTS, Ordering::SeqCst);
+    fetched(&gateway, &gateway.config, &GOOD).await??;
+    assert_eq!(opened.load(Ordering::SeqCst), FETCH_SLOTS + 1);
+    finish(gateway).await
+}
+
+
+async fn beats_then_fetch(beats: u32) -> Result<(Outcome, usize), Box<dyn Error>> {
+    let opened = Arc::new(AtomicUsize::new(0));
+    let packages = packages_with(Arc::clone(&opened), Arc::new(AtomicUsize::new(FETCH_SLOTS)));
+    let gateway = start(Some(packages), Some(SMALL_WINDOW)).await?;
+    let channel = connect_channel(gateway.address, Arc::clone(&gateway.config), &gateway.server_name).await?;
+    for _beat in 0..beats {
+        bounded(heartbeat(channel.clone(), "test")).await??;
+    }
+    let outcome = fetched(&gateway, &gateway.config, &GOOD).await?;
+    let calls = opened.load(Ordering::SeqCst);
+    finish(gateway).await?;
+    Ok((outcome, calls))
+}
+
+
+#[tokio::test]
+async fn the_per_agent_window_is_shared_with_the_fetch_route() -> TestResult {
+    let _logging = scoped_logging();
+    let (served, served_calls) = beats_then_fetch(SMALL_WINDOW - 1).await?;
+    assert_eq!((served?.0, served_calls), (THREE_MIB, 1));
+    let (refused, refused_calls) = beats_then_fetch(SMALL_WINDOW).await?;
+    assert_eq!(refused_with(refused)?, Code::ResourceExhausted);
+    assert_eq!(refused_calls, 0);
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_peer_without_a_certificate_reaches_no_source() -> TestResult {
+    let _logging = scoped_logging();
+    let opened = Arc::new(AtomicUsize::new(0));
+    let packages = packages_with(Arc::clone(&opened), Arc::new(AtomicUsize::new(FETCH_SLOTS)));
+    let gateway = start(Some(packages), None).await?;
+    let bare = custom_client(&gateway.paths, &[&TLS13], false)?;
+    let outcome = fetched(&gateway, &bare, &GOOD).await?;
+    assert!(matches!(outcome, Err(FetchError::Connect | FetchError::Refused(_))), "{outcome:?}");
+    assert_eq!(opened.load(Ordering::SeqCst), 0);
+    finish(gateway).await
+}
+
+
+async fn mounted_status(router: axum::Router, path: &str) -> Result<http::StatusCode, Box<dyn Error>> {
+    let request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/grpc")
+        .body(Body::empty())?;
+    Ok(router.oneshot(request).await?.status())
+}
+
+
+#[tokio::test]
+async fn each_optional_route_is_mounted_only_when_its_state_is_present() -> TestResult {
+    let _logging = scoped_logging();
+    let cases = [(false, false), (true, false), (false, true), (true, true)];
+    for (with_packages, with_desktop) in cases {
+        let state = make_state(patient_settings(), recording_sink(new_stored()), envelope_source(Vec::new()));
+        let packages = with_packages.then(|| packages_with(Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(FETCH_SLOTS))));
+        let desktop = with_desktop.then(|| {
+            Arc::new(DesktopState {
+                relay: Box::new(|_identity, claim| Box::pin(async move { Ok(claim) })),
+                running: Mutex::new(HashSet::new()),
+                max_concurrent: FETCH_SLOTS,
+            })
+        });
+        let router = mounted_router(state, packages, desktop);
+        let fetch = mounted_status(router.clone(), FETCH_PATH).await?;
+        let claim = mounted_status(router, DESKTOP_PATH).await?;
+        let expected = |present: bool| if present { http::StatusCode::OK } else { http::StatusCode::NOT_FOUND };
+        assert_eq!((fetch, claim), (expected(with_packages), expected(with_desktop)));
+    }
+    Ok(())
+}

@@ -1,9 +1,11 @@
 //! Server example logic: replace the revocation file atomically (write a temporary file, then rename it), never edit it in place.
 use crate::app::{alerting_audit, debounce, keep_signals, reload_context, shared_log_audit};
 use crate::commands::command_source;
+use crate::desktop::add_desktop_route;
 use crate::error::AppError;
 use crate::limits::system_now;
 use crate::model::{Counters, RelayListener, ServerState, ServerTick, ServerTlsPaths, Sources, PROXY_HEADER_SECONDS};
+use crate::packages::add_packages_route;
 use crate::presence::watch_silence;
 use crate::revocation::open_revocation_engine;
 use crate::server::serve_with_relay;
@@ -11,7 +13,8 @@ use crate::services::channel_router;
 use crate::settings::{open_settings_engine, settings_of};
 use crate::sink::{file_sink, open_event_store};
 use crate::tls::server_config;
-use crate::types::{EventSink, IncomingConnections, NowFn, ReadySender, ShutdownSignal};
+use crate::types::{EventSink, IncomingConnections, NowFn, ReadySender, SharedDesktop, SharedPackages, SharedState, ShutdownSignal};
+use axum::Router;
 use core_audit::log::open_file_log;
 use core_audit::tenant::PLATFORM_TENANT;
 use core_config::load::load_file;
@@ -140,6 +143,8 @@ pub fn file_sources(file: &ServerFile) -> Result<Sources, AppError> {
     Ok(Sources {
         events: file_events(file)?,
         commands: command_source(file.commands_dir.clone()),
+        packages: None,
+        desktop: None,
     })
 }
 
@@ -148,6 +153,20 @@ pub fn file_sources(file: &ServerFile) -> Result<Sources, AppError> {
 pub fn announce_ready<Settings, Revocations>(ready: Option<ReadySender>, _settings_signals: &Settings, _revocation_signals: &Revocations) {
     if ready.map(|sender| sender.send(())).is_some_and(|sent| sent.is_err()) {
         tracing::warn!("nobody waits for the ready signal");
+    }
+}
+
+
+/// The one channel router, plus each optional service only when its state is present; no service wraps another router.
+pub fn mounted_router(state: SharedState, packages: Option<SharedPackages>, desktop: Option<SharedDesktop>) -> Router {
+    let base = channel_router(Arc::clone(&state));
+    let with_packages = match packages {
+        Some(fetching) => add_packages_route(base, Arc::clone(&state), fetching),
+        None => base,
+    };
+    match desktop {
+        Some(relaying) => add_desktop_route(with_packages, state, relaying),
+        None => with_packages,
     }
 }
 
@@ -210,7 +229,7 @@ pub async fn run_server_with_clock(
         Box::pin(TcpListenerStream::new(listener)),
         relay_listener,
         config,
-        channel_router(Arc::clone(&state)),
+        mounted_router(Arc::clone(&state), sources.packages, sources.desktop),
         state,
         revocations,
         (Box::pin(stop), tick),

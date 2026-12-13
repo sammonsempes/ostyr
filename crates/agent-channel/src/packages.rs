@@ -51,10 +51,15 @@ pub const FETCH_DEADLINE_TEXT: &str = "package fetch deadline reached";
 
 /// The channel router plus the fetch route; `channel_router` alone does not serve it.
 pub fn packages_router(state: SharedState, packages: SharedPackages) -> Router {
-    let route_state = Arc::clone(&state);
-    channel_router(state).route_service(
+    add_packages_route(channel_router(Arc::clone(&state)), state, packages)
+}
+
+
+/// Adds the fetch route to an existing router, so it shares every route, layer and limit of that router.
+pub fn add_packages_route(router: Router, state: SharedState, packages: SharedPackages) -> Router {
+    router.route_service(
         FETCH_PATH,
-        service_fn(move |request| packages_route(Arc::clone(&route_state), Arc::clone(&packages), request)),
+        service_fn(move |request| packages_route(Arc::clone(&state), Arc::clone(&packages), request)),
     )
 }
 
@@ -64,7 +69,7 @@ pub fn new_packages(source: PackageSource) -> PackagesState {
     PackagesState {
         source,
         running: Mutex::new(HashSet::new()),
-        max_concurrent: MAX_CONCURRENT_FETCHES,
+        max_concurrent: Box::new(|| MAX_CONCURRENT_FETCHES),
     }
 }
 
@@ -144,7 +149,7 @@ pub fn open_fetch_slot(state: &SharedState, packages: &SharedPackages, identity:
         let mut running = lock_running(packages);
         if running.contains(identity) {
             Err(FetchRefusal::AgentBusy)
-        } else if running.len() >= packages.max_concurrent {
+        } else if running.len() >= (packages.max_concurrent)() {
             Err(FetchRefusal::GatewayFull)
         } else {
             running.insert(identity.clone());
