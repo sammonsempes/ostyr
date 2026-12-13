@@ -1,7 +1,7 @@
-use crate::error::ChannelError;
+use crate::error::{ChannelError, FetchError};
 use crate::model::{
     ChannelSettings, DesktopIssueError, DesktopSecrets, DesktopState, ExecuteRefusal, Identity, PackageRefusal, PackagesState, PendingDesktop,
-    PendingHandshake, Revocations, ServerState, ShellInput, ShellSinkEvent, ShellState,
+    PendingHandshake, Revocations, ServerState, ShellInput, ShellSinkEvent, ShellState, StagingDir,
 };
 use crate::proto::{CommandEnvelope, EventAck, EventBatch, PackageFrame, ShellFrame};
 use agent_command::model::Command;
@@ -243,3 +243,19 @@ pub type FrameSender = tokio::sync::mpsc::Sender<Result<PackageFrame, Status>>;
 
 
 pub type FrameReceiver = tokio::sync::mpsc::Receiver<Result<PackageFrame, Status>>;
+
+
+/// Opens the staging directory without following a link and judges it.
+pub type OpenDirFn = fn(&Path) -> Result<StagingDir, FetchError>;
+
+
+/// Creates a new file of the staging directory, failing when the name exists.
+pub type CreateFileFn = fn(&StagingDir, &str) -> Result<File, FetchError>;
+
+
+/// Bytes available to the agent in the staging directory.
+pub type FreeBytesFn = fn(&StagingDir) -> io::Result<u64>;
+
+
+/// Removes one file of the staging directory.
+pub type RemoveFileFn = fn(&StagingDir, &str) -> io::Result<()>;

@@ -1258,3 +1258,87 @@ pub struct FetchRun {
     pub finished: bool,
     pub state: SharedState,
 }
+
+
+/// Largest frame the client accepts: `FETCH_FRAME_BYTES` plus this much for the protobuf tag and length.
+pub const FETCH_FRAME_OVERHEAD_BYTES: usize = 16;
+
+
+const MIB: u64 = 1_048_576;
+
+
+/// Free space that must remain beyond the package size before the first byte is fetched.
+pub const FREE_SPACE_MARGIN_BYTES: u64 = 64 * MIB;
+
+
+/// Mode of the staged file.
+pub const STAGED_FILE_MODE: u32 = 0o600;
+
+
+/// Mode bits a staging directory must not carry: any group or other access.
+pub const STAGING_DIR_FORBIDDEN_BITS: u32 = 0o077;
+
+
+/// Why a staging directory is not trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StagingFault {
+    #[error("it does not exist")]
+    Missing,
+    #[error("it is not a directory or is a symbolic link")]
+    NotDirectory,
+    #[error("it belongs to another user")]
+    WrongOwner,
+    #[error("it is open to the group or to others")]
+    TooOpen,
+}
+
+
+/// The staging directory opened once without following a link; every file operation is relative to this handle.
+pub struct StagingDir {
+    pub handle: std::fs::File,
+    pub path: PathBuf,
+}
+
+
+/// The platform part of a fetch: open and judge the directory, create a new file in it, read its free space, remove a file.
+#[derive(Clone, Copy)]
+pub struct FetchPlatform {
+    pub open_dir: crate::types::OpenDirFn,
+    pub create_file: crate::types::CreateFileFn,
+    pub free_bytes: crate::types::FreeBytesFn,
+    pub remove_file: crate::types::RemoveFileFn,
+}
+
+
+/// The idle bound for each wait and the bound for the whole fetch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FetchLimits {
+    pub idle: Duration,
+    pub total: Duration,
+}
+
+
+/// A package staged in the directory: its digest and size were checked as it arrived and the file and directory were synced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Staged {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub size: u64,
+}
+
+
+/// The file being written, the running digest and the byte count.
+pub struct Receiving {
+    pub file: std::fs::File,
+    pub hasher: ring::digest::Context,
+    pub received: u64,
+}
+
+
+/// Removes the staged file when dropped, unless the fetch was committed.
+pub struct StagedGuard {
+    pub dir: Arc<StagingDir>,
+    pub name: String,
+    pub remove: crate::types::RemoveFileFn,
+    pub keep: bool,
+}

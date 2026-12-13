@@ -9,6 +9,9 @@ pub mod commands;
 pub mod desktop;
 pub mod desktop_client;
 pub mod error;
+pub mod fetch;
+#[cfg(unix)]
+pub mod fetch_unix;
 pub mod identity;
 pub mod limits;
 pub mod model;
