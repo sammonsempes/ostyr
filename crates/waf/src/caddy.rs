@@ -206,6 +206,7 @@ pub struct Server {
     pub protocols: Vec<&'static str>,
     pub read_header_timeout: &'static str,
     pub read_timeout: &'static str,
+    pub write_timeout: &'static str,
     pub idle_timeout: &'static str,
     pub max_header_bytes: u32,
     #[serde(skip_serializing_if = "Option::is_none")]

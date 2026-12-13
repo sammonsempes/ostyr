@@ -136,6 +136,10 @@ pub const READ_HEADER_TIMEOUT: &str = "10s";
 pub const READ_TIMEOUT: &str = "30s";
 
 
+/// Caddy `write_timeout` on every server: a total bound per h1 request from the end of its headers, upstream wait included (the longest handler is about 30 s). A 0 means no bound.
+pub const WRITE_TIMEOUT: &str = "120s";
+
+
 /// Caddy `idle_timeout` on every server: a keep-alive connection between two requests.
 pub const IDLE_TIMEOUT: &str = "30s";
 

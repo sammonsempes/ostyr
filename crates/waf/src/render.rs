@@ -13,6 +13,7 @@ use crate::limits::{
     MAX_RENDERED_UPSTREAMS, MAX_ROUTES, NOT_FOUND, PORT_SERVER_PREFIX, PROTOCOL_MIN, PROXIED_HEADER, PROXIED_VALUE, QUERY_PATTERN,
     READ_HEADER_TIMEOUT, READ_TIMEOUT, REDIRECT_LOCATION, REDIRECT_SERVER_NAME, REDIRECT_STATUS, REQUEST_HEADERS_FIELD, REQUEST_URI_FIELD,
     RESPONSE_HEADERS_FIELD, ROLL_KEEP, ROLL_KEEP_DAYS, ROLL_SIZE_MB, SERVER_NAME, SERVER_PROTOCOLS, STATIC_RESPONSE, TRANSPORT_PROTOCOL,
+    WRITE_TIMEOUT,
 };
 use crate::model::{Budget, Issuer, RawFile, Refusal, Rendered, Route, RouteCount, Tls};
 use crate::order::{cap_listen_ports, cap_rendered, place, route_keys};
@@ -281,6 +282,7 @@ pub fn server_for(port: Option<u16>, routes: &[&Route], tls: Option<&Tls>, crowd
         protocols: SERVER_PROTOCOLS.to_vec(),
         read_header_timeout: READ_HEADER_TIMEOUT,
         read_timeout: READ_TIMEOUT,
+        write_timeout: WRITE_TIMEOUT,
         idle_timeout: IDLE_TIMEOUT,
         max_header_bytes: MAX_HEADER_BYTES,
         logs: crowdsec.then_some(ServerLogs {
