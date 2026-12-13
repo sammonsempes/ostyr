@@ -186,6 +186,8 @@ pub enum KeyFileError {
         #[source]
         source: SignatureError,
     },
+    #[error("key `{id}`: weak public key (small order)")]
+    WeakKey { id: String },
     #[error("key `{id}` appears twice")]
     Duplicate { id: String },
     #[error("public key of `{id}` is already listed under `{first}`")]

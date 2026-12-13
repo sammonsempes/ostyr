@@ -264,3 +264,49 @@ pub fn policy_action() -> Action {
         policy: "settings:\n  interval: 30\n".to_owned(),
     }
 }
+
+
+pub const SIGN_BIT: &str = "80";
+
+
+pub const ORDER_EIGHT_A: &str = "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc";
+
+
+pub const ORDER_EIGHT_B: &str = "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03";
+
+
+pub const FILLER_BYTES: usize = 30;
+
+
+pub struct SmallOrderCase {
+    pub name: &'static str,
+    pub hex: String,
+    pub decompresses: bool,
+}
+
+
+fn small_case(name: &'static str, hex: String, decompresses: bool) -> SmallOrderCase {
+    SmallOrderCase { name, hex, decompresses }
+}
+
+
+pub fn small_order_cases() -> Vec<SmallOrderCase> {
+    let filler = "ff".repeat(FILLER_BYTES);
+    let zeros = "00".repeat(FILLER_BYTES);
+    vec![
+        small_case("identity", format!("01{zeros}00"), true),
+        small_case("identity sign", format!("01{zeros}{SIGN_BIT}"), true),
+        small_case("identity plus p", format!("ee{filler}7f"), true),
+        small_case("identity plus p sign", format!("ee{filler}ff"), true),
+        small_case("order 4", format!("00{zeros}00"), true),
+        small_case("order 4 sign", format!("00{zeros}{SIGN_BIT}"), true),
+        small_case("order 4 plus p", format!("ed{filler}7f"), true),
+        small_case("order 4 plus p sign", format!("ed{filler}ff"), true),
+        small_case("order 2", format!("ec{filler}7f"), true),
+        small_case("order 2 sign", format!("ec{filler}ff"), true),
+        small_case("order 8 a", format!("{ORDER_EIGHT_A}05"), true),
+        small_case("order 8 a sign", format!("{ORDER_EIGHT_A}85"), true),
+        small_case("order 8 b", format!("{ORDER_EIGHT_B}7a"), true),
+        small_case("order 8 b sign", format!("{ORDER_EIGHT_B}fa"), true),
+    ]
+}

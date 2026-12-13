@@ -6,9 +6,10 @@ use crate::common::{
 use crate::common::{policy_action, update_action, SECOND, THIRD};
 use agent_command::codec::signing_message;
 use agent_command::error::CommandError;
-use agent_command::model::{Action, Command, Envelope, CLOCK_SKEW_SECONDS, MAX_LIFETIME_SECONDS};
-use agent_command::verify::{action_is_sensitive, action_name, verify_command};
+use agent_command::model::{Action, Command, Envelope, KeyClass, TrustedKey, CLOCK_SKEW_SECONDS, MAX_LIFETIME_SECONDS};
+use agent_command::verify::{action_is_sensitive, action_name, check_signature, verify_command};
 use ed25519_dalek::Signer;
+use ed25519_dalek::{VerifyingKey, PUBLIC_KEY_LENGTH, SIGNATURE_LENGTH};
 
 
 const BITS_PER_BYTE: usize = 8;
@@ -373,5 +374,32 @@ fn a_command_signed_before_its_key_changed_class_is_refused() -> TestResult {
     replace_file(&setup.keys_path, &moved)?;
     core_config::reload::reload(&setup.engine);
     assert!(matches!(verify(&setup, &before), Err(CommandError::KeyClassMismatch)));
+    Ok(())
+}
+
+
+fn one_then_zeros(length: usize) -> Vec<u8> {
+    std::iter::once(1).chain(std::iter::repeat_n(0, length - 1)).collect()
+}
+
+
+#[test]
+fn weak_key_signature_is_refused_even_past_the_parse() -> TestResult {
+    let identity = <[u8; PUBLIC_KEY_LENGTH]>::try_from(one_then_zeros(PUBLIC_KEY_LENGTH).as_slice())?;
+    let key = TrustedKey {
+        class: KeyClass::Routine,
+        public_key: VerifyingKey::from_bytes(&identity)?,
+        not_before: 0,
+        not_after: u64::MAX,
+        revoked: false,
+        actions: None,
+    };
+    let signature = one_then_zeros(SIGNATURE_LENGTH);
+    let envelope = Envelope {
+        key_id: ROUTINE_ID.to_owned(),
+        command: postcard::to_stdvec(&command(1, Action::Ping))?,
+        signature,
+    };
+    assert!(matches!(check_signature(&key, &envelope), Err(CommandError::BadSignature)));
     Ok(())
 }
