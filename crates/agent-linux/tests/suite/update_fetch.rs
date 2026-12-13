@@ -21,7 +21,7 @@ use rcgen::string::Ia5String;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SanType};
 use std::collections::HashMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
@@ -200,6 +200,8 @@ fn stage_env_for(dir: &Path, gateway: &Gateway) -> Result<StageEnv, Box<dyn std:
         keys_path,
         now: crate::stage_support::stage_now,
         version: STAGE_RUNNING,
+        hooks: crate::stage_support::fake_hooks(),
+        install_root: crate::stage_support::fake_root(dir)?,
         ..production_stage_env(dir.to_path_buf(), Arc::new(state), "acme".to_owned(), audit, sink_in(dir), dial, end)
     })
 }
@@ -294,6 +296,10 @@ fn the_production_environment_carries_the_running_version_the_keys_const_and_the
         dial,
         end.clone(),
     );
+    assert_eq!(env.install_root, PathBuf::from("/"));
+    let running_exe = (env.hooks.open_exe)(&env.install_root)?.metadata()?;
+    let proc_exe = fs::metadata("/proc/self/exe")?;
+    assert_eq!((running_exe.dev(), running_exe.ino()), (proc_exe.dev(), proc_exe.ino()));
     assert!(Arc::ptr_eq(&env.end.reason, &end.reason) && Arc::ptr_eq(&env.end.requested, &end.requested));
     let read = (env.now)();
     let after = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();

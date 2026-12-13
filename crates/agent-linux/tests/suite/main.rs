@@ -52,4 +52,5 @@ mod types;
 mod update_fetch;
 mod update_install;
 mod update_stage;
+mod update_swap;
 mod updates;

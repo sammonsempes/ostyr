@@ -1,7 +1,9 @@
 use crate::blocking::{on_thread, STATE_SITE, STATE_THREAD};
 use crate::capabilities::{announce, read_bounded, SYSTEM_ROOT};
 use crate::cursor::open_state_dir;
-use crate::dispatch::{admin_execute_fn, admin_queue, outcome_sink, run_admin_worker, run_with_admin, until_end, AdminEnv, AGENT_LINUX_VERSION};
+use crate::dispatch::{
+    admin_execute_fn, admin_queue, outcome_sink, run_admin_worker, run_with_admin, until_end, AdminEnv, AdminOrder, AGENT_LINUX_VERSION,
+};
 use crate::error::SourceError;
 use crate::exec_events::{now_text, system_offset, ExecSink};
 use crate::exec_probe::{end_on_spool_error, run_exec_controller, spawn_thread, stop_exec_controller, Controller, ProbeEnv, PRODUCTION_PROBE};
@@ -26,9 +28,9 @@ use crate::settings::{add_journal_subscriber, open_settings_engine};
 use crate::shell::{shell_dial, store_path, switch_fn, switch_path};
 use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
 use crate::stop::{consume_marker, end_reason_of, production_stop_env};
-use crate::types::{JournalRunFn, ProbeFn, RunFn, SpoolLock};
+use crate::types::{JournalRunFn, ProbeFn, RunFn, SpoolLock, StageHookFn};
 use crate::update_install::{reap_install_temps, PRODUCTION_INSTALL_ROOT};
-use crate::update_stage::{production_stage_env, reap_stage};
+use crate::update_stage::{production_stage_env, reap_stage, StageEnv};
 use crate::updates::{run_updates, APT_LISTS_DIR, COUNTER_SUFFIX, MAX_UPDATE_EVENTS_PER_RUN};
 use agent_channel::agent_app::{load_agent_file, now_seconds, run_agent, AgentFile};
 use agent_channel::app::{debounce, keep_signals, reload_context, shared_log_audit};
@@ -137,6 +139,23 @@ pub struct Injected {
     pub site: SiteConfig,
     pub journal: JournalRunFn,
     pub install_root: PathBuf,
+    pub update: UpdateInjection,
+}
+
+
+/// What a test adds to the update path: verified orders queued before the workers start, and a rewrite of the update environment.
+pub struct UpdateInjection {
+    pub orders: Vec<AdminOrder>,
+    pub stage: StageHookFn,
+}
+
+
+/// The production update path: no queued order, the update environment as built.
+pub fn production_update() -> UpdateInjection {
+    UpdateInjection {
+        orders: Vec::new(),
+        stage: Box::new(|env| env),
+    }
 }
 
 
@@ -157,6 +176,7 @@ pub async fn run_linux(path: &Path, max_polls: u64, pause: &PauseFn, run: RunFn)
             site: production_site_config(),
             journal: run_journalctl,
             install_root: PathBuf::from(PRODUCTION_INSTALL_ROOT),
+            update: production_update(),
         },
     )
     .await
@@ -198,6 +218,7 @@ pub async fn run_linux_with(
         site,
         journal,
         install_root,
+        update,
     } = injected;
     let file = load_file::<LinuxFile>(path)?;
     let agent = load_agent_file(&file.agent_file)?;
@@ -242,6 +263,12 @@ pub async fn run_linux_with(
     let restart = Notify::new();
     let restart_ref = &restart;
     let (admin_queue_sender, admin_orders) = admin_queue();
+    update.orders.into_iter().for_each(|order| {
+        admin_queue_sender
+            .try_send(order)
+            .inspect_err(|error| tracing::warn!(%error, "injected order not queued"))
+            .ok();
+    });
     let admin_executor = admin_execute_fn(admin_queue_sender, Arc::clone(&stop_env.latch));
     let cycles = async move {
         let executors = production_executors(executor.as_ref(), admin_executor.as_ref(), restart_ref);
@@ -324,18 +351,21 @@ pub async fn run_linux_with(
     reap_install_temps(&update_state, &install_root)
         .inspect_err(|word| tracing::warn!(word, "install temporary files not reaped at start"))
         .ok();
-    let stage_env = Arc::new(production_stage_env(
-        update_state_path,
-        Arc::new(update_state),
-        agent.tenant.clone(),
-        Arc::from(shared_log_audit(&log)),
-        Arc::new(outcome_sink(&paths, &shared)),
-        Arc::from(shell_dial(&agent)),
-        EndHandles {
-            reason: Arc::clone(&stop_env.end_reason),
-            requested: Arc::clone(&stop_env.end_requested),
-        },
-    ));
+    let stage_env = Arc::new((update.stage)(StageEnv {
+        install_root: install_root.clone(),
+        ..production_stage_env(
+            update_state_path,
+            Arc::new(update_state),
+            agent.tenant.clone(),
+            Arc::from(shared_log_audit(&log)),
+            Arc::new(outcome_sink(&paths, &shared)),
+            Arc::from(shell_dial(&agent)),
+            EndHandles {
+                reason: Arc::clone(&stop_env.end_reason),
+                requested: Arc::clone(&stop_env.end_requested),
+            },
+        )
+    }));
     let outcomes = outcome_sink(&paths, &shared);
     let admin_env = AdminEnv {
         run: run_nft,
