@@ -133,3 +133,27 @@ pub type ReleaseFn = fn() -> Result<sys_windows::isolation_types::ReleaseOutcome
 
 /// The judged terminate of sys-windows, or a test double.
 pub type TerminateFn = fn(u32, &sys_windows::types::ExpectedProcess) -> sys_windows::types::KillOutcome;
+
+
+/// Replaces `to` by `from` inside a directory by bare names (write-through on Windows), or a test double.
+pub type ReplaceFn = fn(&std::path::Path, &str, &str) -> std::io::Result<()>;
+
+
+/// A call the policy executor makes with no argument and no answer: the forced settings reload and the pause between two polls.
+pub type HookFn = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+
+/// The digest of the overlay in force, or none.
+pub type ObserveFn = std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+
+/// A monotonic clock in milliseconds.
+pub type ClockFn = std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
+
+
+/// What a `ChangePolicy` order settled to: the order, its version and the applied policy or the closed word.
+pub type PolicyDone = (crate::dispatch::AdminOrder, u64, Result<crate::policy_change::Applied, &'static str>);
+
+
+/// A policy change in flight (or already refused): resolves once, at its end.
+pub type PolicyRun = std::pin::Pin<Box<dyn std::future::Future<Output = PolicyDone>>>;

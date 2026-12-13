@@ -88,6 +88,7 @@ fn site() -> Result<Site, Box<dyn std::error::Error>> {
             last_isolate: tokio::sync::Mutex::new(None),
             outcomes: isolation::sink_at(&spool),
             terminate: agent_windows::dispatch::TERMINATE_FN,
+            policy: isolation::policy_env(root.path()),
         },
         log_path,
         spool,
@@ -162,7 +163,7 @@ fn panicking(_plan: &IsolationPlan, _ranges: &PortRanges) -> Result<(), Isolatio
 
 #[test]
 fn the_admin_kinds_use_the_words_of_the_outcome_module() -> TestResult {
-    [AdminKind::Ping, AdminKind::CollectStatus, AdminKind::Isolate]
+    [AdminKind::Ping, AdminKind::CollectStatus, AdminKind::Isolate, AdminKind::ChangePolicy]
         .iter()
         .for_each(|kind| assert_eq!(kind_name(*kind), kind_word(command_kind(*kind))));
     Ok(())

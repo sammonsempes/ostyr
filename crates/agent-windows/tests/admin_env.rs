@@ -8,12 +8,20 @@ mod types;
 
 use agent::{install_agent_file, PKI_FILES};
 use agent_channel::spool_dirs::platform_entries_judge;
+use agent_windows::agent_file::platform_openers;
 use agent_windows::dispatch::REASON_SETTINGS_REFUSED;
+use agent_windows::install::hex_text;
 use agent_windows::lock::lock_path;
+use agent_windows::policy::{POLICY_FILE, POLICY_PREV_FILE, WORD_STATE_UNREADABLE};
+use agent_windows::policy_change::{change_policy, version_path, PolicyEnv, PolicyRequest, POLICY_DIR, REPLACE_FN, WORD_APPLY_FAILED};
 use agent_windows::release::{run_isolation_mode, IsolationAction};
 use agent_windows::serve::{admin_env, start_site, ServeError};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use sys_windows::service_plan::executable_digest;
 use tempfile::TempDir;
 use types::TestResult;
 
@@ -137,5 +145,107 @@ fn a_release_on_an_installer_site_without_a_lock_is_refused_and_creates_no_lock(
     assert!(matches!(refused, Some(ServeError::SiteNotStarted)), "{refused:?}");
     assert!(!lock_path(&site.state).exists());
     assert!(!site.state.join("audit-log").exists());
+    Ok(())
+}
+
+
+const MKLINK_HOST: &str = "cmd";
+
+
+const MKLINK_RUN: &str = "/C";
+
+
+const FIRST_POLICY: &str = "poll_interval_seconds: 7\n";
+
+
+const SECOND_POLICY: &str = "poll_interval_seconds: 9\n";
+
+
+const FIRST_VERSION: u64 = 1;
+
+
+const SECOND_VERSION: u64 = 2;
+
+
+fn production_policy_env(site: &Site) -> PolicyEnv {
+    let state = site.state.clone();
+    PolicyEnv {
+        state_dir: site.state.clone(),
+        open: platform_openers().trusted,
+        replace: REPLACE_FN,
+        reload: Arc::new(|| ()),
+        in_force: Arc::new(move || {
+            std::fs::read(state.join(POLICY_FILE))
+                .ok()
+                .map(|bytes| hex_text(&executable_digest(&bytes)))
+        }),
+        clock: Arc::new(|| 0),
+        pause: Arc::new(|| ()),
+        stop: Arc::new(AtomicBool::new(false)),
+        busy: AtomicBool::new(false),
+        pending: Mutex::new(VecDeque::new()),
+    }
+}
+
+
+fn policy_request(version: u64, policy: &str) -> PolicyRequest {
+    PolicyRequest {
+        sequence: version,
+        version,
+        policy: policy.to_owned(),
+    }
+}
+
+
+#[test]
+fn a_change_on_an_installer_site_replaces_through_the_judged_directory() -> TestResult {
+    let site = installer_site()?;
+    let env = production_policy_env(&site);
+    let first = change_policy(&env, &policy_request(FIRST_VERSION, FIRST_POLICY))?;
+    assert_eq!(first.version, FIRST_VERSION);
+    assert_eq!(std::fs::read_to_string(site.state.join(POLICY_FILE))?, FIRST_POLICY);
+    change_policy(&env, &policy_request(SECOND_VERSION, SECOND_POLICY))?;
+    assert_eq!(std::fs::read_to_string(site.state.join(POLICY_FILE))?, SECOND_POLICY);
+    assert_eq!(std::fs::read_to_string(site.state.join(POLICY_PREV_FILE))?, FIRST_POLICY);
+    assert_eq!(std::fs::read_to_string(version_path(&site.state))?, format!("{SECOND_VERSION}\n"));
+    Ok(())
+}
+
+
+#[test]
+fn a_junction_at_the_overlay_is_refused_and_never_replaced_through() -> TestResult {
+    let site = installer_site()?;
+    let env = production_policy_env(&site);
+    let target = site.state.join("elsewhere");
+    std::fs::create_dir(&target)?;
+    let status = Command::new(MKLINK_HOST)
+        .args([MKLINK_RUN, "mklink", "/J"])
+        .arg(site.state.join(POLICY_FILE))
+        .arg(&target)
+        .status()?;
+    assert!(status.success());
+    let refused = change_policy(&env, &policy_request(FIRST_VERSION, FIRST_POLICY));
+    assert_eq!(refused.err(), Some(WORD_STATE_UNREADABLE));
+    assert_eq!(std::fs::read_dir(&target)?.count(), 0);
+    Ok(())
+}
+
+
+#[test]
+fn a_junction_as_the_version_directory_is_refused_by_the_judged_replace() -> TestResult {
+    let site = installer_site()?;
+    let env = production_policy_env(&site);
+    let target = site.state.join("elsewhere");
+    std::fs::create_dir(&target)?;
+    let status = Command::new(MKLINK_HOST)
+        .args([MKLINK_RUN, "mklink", "/J"])
+        .arg(site.state.join(POLICY_DIR))
+        .arg(&target)
+        .status()?;
+    assert!(status.success());
+    let refused = change_policy(&env, &policy_request(FIRST_VERSION, FIRST_POLICY));
+    assert_eq!(refused.err(), Some(WORD_APPLY_FAILED));
+    assert!(!site.state.join(POLICY_FILE).exists());
+    assert_eq!(std::fs::read_dir(&target)?.count(), 0);
     Ok(())
 }

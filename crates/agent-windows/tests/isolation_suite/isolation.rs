@@ -555,6 +555,7 @@ fn logged(isolate: agent_windows::types::IsolateWithFn, listing: agent_windows::
             last_isolate: tokio::sync::Mutex::new(None),
             outcomes: isolation::sink_at(&root.path().join("spool")),
             terminate: agent_windows::dispatch::TERMINATE_FN,
+            policy: isolation::policy_env(root.path()),
         },
         log_path,
         _root: root,
