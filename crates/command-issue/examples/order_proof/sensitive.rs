@@ -40,6 +40,18 @@ const RELEASE_SEED: u8 = 21;
 const POLICY_SEED: u8 = 22;
 
 
+const DESKTOP_SEED: u8 = 23;
+
+
+const DESKTOP_SESSION: &str = "0123456789abcdef0123456789abcdef";
+
+
+const DESKTOP_SECONDS: u32 = 600;
+
+
+const LAST_SQL: &str = "SELECT last FROM agent_command_sequences WHERE tenant = $1 AND agent_id = $2 AND class = 'sensitive'";
+
+
 const SEED_LENGTH: usize = 32;
 
 
@@ -110,21 +122,31 @@ fn recording(shared: &Arc<Mutex<Vec<Order>>>) -> impl Fn(Order) -> PublishFuture
 }
 
 
+async fn last_of(client: &tokio_postgres::Client, agent: &str) -> Result<i64, Box<dyn Error>> {
+    Ok(client.query_one(LAST_SQL, &[&TENANT, &agent]).await?.try_get(0)?)
+}
+
+
 pub async fn issue_sensitive(settings: &Path, agent: &str, out_dir: &Path) -> Result<(), Box<dyn Error>> {
     let client = connect(&load_settings(settings)?).await?;
     let routine = pair_of("routine-lab", ROUTINE_SEED);
     let release = pair_of("release-lab", RELEASE_SEED);
     let policy = pair_of("policy-lab", POLICY_SEED);
+    let desktop = pair_of("desktop-lab", DESKTOP_SEED);
+    let routine_as_desktop = pair_of("desktop-lab", ROUTINE_SEED);
     let keys = TrustedKeys {
         keys: BTreeMap::from([
             (routine.key_id.clone(), key_of(&routine, KeyClass::Routine, &["ping", "collect_status"])),
             (release.key_id.clone(), key_of(&release, KeyClass::Sensitive, &["update"])),
             (policy.key_id.clone(), key_of(&policy, KeyClass::Sensitive, &["change_policy"])),
+            (desktop.key_id.clone(), key_of(&desktop, KeyClass::Sensitive, &["open_desktop"])),
         ]),
     };
     let routine_slot = ArcSwap::from_pointee(routine);
     let release_slot = ArcSwap::from_pointee(release);
     let policy_slot = ArcSwap::from_pointee(policy);
+    let desktop_slot = ArcSwap::from_pointee(desktop);
+    let swapped_slot = ArcSwap::from_pointee(routine_as_desktop);
     let sent: Arc<Mutex<Vec<Order>>> = Arc::new(Mutex::new(Vec::new()));
     let refusals = AtomicU64::new(0);
     let clock = now_seconds;
@@ -136,6 +158,7 @@ pub async fn issue_sensitive(settings: &Path, agent: &str, out_dir: &Path) -> Re
         pairs: &routine_slot,
         release: Some(&release_slot),
         policy: Some(&policy_slot),
+        desktop: Some(&desktop_slot),
         limits: Limits::default(),
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: DEADLINE,
@@ -156,6 +179,11 @@ pub async fn issue_sensitive(settings: &Path, agent: &str, out_dir: &Path) -> Re
             version: 1,
             policy: POLICY.to_owned(),
         },
+        IssueAction::OpenDesktop {
+            session_id: DESKTOP_SESSION.to_owned(),
+            requester: "alice".to_owned(),
+            max_seconds: DESKTOP_SECONDS,
+        },
         IssueAction::Ping,
     ];
     let mut report = stdout();
@@ -168,6 +196,28 @@ pub async fn issue_sensitive(settings: &Path, agent: &str, out_dir: &Path) -> Re
         let issued = issue_order(&issuer, &request).await?;
         writeln!(report, "issued {} sequence={}", action_name(&action_of(&request.action)), issued.sequence)?;
     }
+    let before = last_of(&client, agent).await?;
+    let swapped = OrderIssuer {
+        desktop: Some(&swapped_slot),
+        ..issuer
+    };
+    let refused = issue_order(
+        &swapped,
+        &IssueRequest {
+            tenant: TENANT,
+            agent_id: agent,
+            action: IssueAction::OpenDesktop {
+                session_id: DESKTOP_SESSION.to_owned(),
+                requester: "alice".to_owned(),
+                max_seconds: DESKTOP_SECONDS,
+            },
+        },
+    )
+    .await
+    .err()
+    .ok_or("a routine seed in the desktop slot signed")?;
+    let after = last_of(&client, agent).await?;
+    writeln!(report, "swapped desktop slot: {refused:?} sensitive last before={before} after={after}")?;
     let lines: Vec<String> = sent
         .lock()
         .unwrap_or_else(PoisonError::into_inner)

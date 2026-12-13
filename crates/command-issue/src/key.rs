@@ -1,7 +1,7 @@
 use crate::error::{KeyRefusal, PairError};
 use crate::limits::{
-    ISSUE_LIFETIME_SECONDS, LIFETIME_SECONDS, POLICY_ACTIONS, RELEASE_ACTIONS, ROUTINE_ACTIONS, SEED_BYTES, SEED_HEX_BYTES, SEED_READ_CAPACITY,
-    SEED_READ_LIMIT,
+    DESKTOP_ACTIONS, ISSUE_LIFETIME_SECONDS, LIFETIME_SECONDS, POLICY_ACTIONS, RELEASE_ACTIONS, ROUTINE_ACTIONS, SEED_BYTES, SEED_HEX_BYTES,
+    SEED_READ_CAPACITY, SEED_READ_LIMIT,
 };
 use agent_command::model::{KeyClass, TrustedKeys};
 use arc_swap::ArcSwap;
@@ -25,12 +25,13 @@ pub struct Pair {
 }
 
 
-/// The slot a pair fills: the routine pair signs ping and collect_status, the release pair update, the policy pair change_policy.
+/// The slot a pair fills: the routine pair signs ping and collect_status, the release pair update, the policy pair change_policy, the desktop pair open_desktop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Routine,
     Release,
     Policy,
+    Desktop,
 }
 
 
@@ -41,6 +42,7 @@ impl fmt::Display for Role {
             Role::Routine => "commands.routine_seed_file",
             Role::Release => "commands.release_seed_file",
             Role::Policy => "commands.policy_seed_file",
+            Role::Desktop => "commands.desktop_seed_file",
         })
     }
 }
@@ -49,7 +51,7 @@ impl fmt::Display for Role {
 pub fn class_of(role: Role) -> KeyClass {
     match role {
         Role::Routine => KeyClass::Routine,
-        Role::Release | Role::Policy => KeyClass::Sensitive,
+        Role::Release | Role::Policy | Role::Desktop => KeyClass::Sensitive,
     }
 }
 
@@ -57,7 +59,7 @@ pub fn class_of(role: Role) -> KeyClass {
 pub fn lifetime_of(role: Role) -> u64 {
     match role {
         Role::Routine => LIFETIME_SECONDS,
-        Role::Release | Role::Policy => ISSUE_LIFETIME_SECONDS,
+        Role::Release | Role::Policy | Role::Desktop => ISSUE_LIFETIME_SECONDS,
     }
 }
 
@@ -67,6 +69,7 @@ pub fn scope_of(role: Role) -> BTreeSet<String> {
         Role::Routine => &ROUTINE_ACTIONS,
         Role::Release => &RELEASE_ACTIONS,
         Role::Policy => &POLICY_ACTIONS,
+        Role::Desktop => &DESKTOP_ACTIONS,
     };
     names.iter().map(|name| (*name).to_owned()).collect()
 }
@@ -99,7 +102,7 @@ pub fn decode_seed(source: &mut dyn Read, role: Role) -> Result<Zeroizing<[u8; S
     let mut text = Zeroizing::new(Vec::with_capacity(SEED_READ_CAPACITY));
     Read::take(&mut *source, SEED_READ_LIMIT)
         .read_to_end(&mut text)
-        .map_err(PairError::Read)?;
+        .map_err(|error| PairError::Read(role, error))?;
     let hex = text.strip_suffix(b"\n").unwrap_or(text.as_slice());
     let mut seed = Zeroizing::new([0; SEED_BYTES]);
     if hex.len() == SEED_HEX_BYTES {
@@ -113,7 +116,7 @@ pub fn decode_seed(source: &mut dyn Read, role: Role) -> Result<Zeroizing<[u8; S
 
 /// The seed file is opened through `open_secret` (regular, owned by the service or root, no group or other bit) and read from that handle.
 pub fn read_seed(path: &Path, role: Role) -> Result<Zeroizing<[u8; SEED_BYTES]>, PairError> {
-    let mut file = open_secret(path).map_err(PairError::Open)?;
+    let mut file = open_secret(path).map_err(|error| PairError::Open(role, error))?;
     decode_seed(&mut file, role)
 }
 

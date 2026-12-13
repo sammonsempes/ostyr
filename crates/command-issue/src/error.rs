@@ -32,10 +32,10 @@ pub enum KeyRefusal {
 /// A seed or key refusal names the setting, never the bytes.
 #[derive(Debug, Error)]
 pub enum PairError {
-    #[error("commands.routine_seed_file cannot be opened")]
-    Open(#[source] SecretFileError),
-    #[error("commands.routine_seed_file cannot be read")]
-    Read(#[source] io::Error),
+    #[error("{0} cannot be opened")]
+    Open(Role, #[source] SecretFileError),
+    #[error("{0} cannot be read")]
+    Read(Role, #[source] io::Error),
     #[error("{0} is not 64 lowercase hex characters and an optional newline")]
     Format(Role),
     #[error("commands.key_id does not name a usable key for its role")]

@@ -34,6 +34,9 @@ pub const RELEASE_ACTIONS: [&str; 1] = ["update"];
 pub const POLICY_ACTIONS: [&str; 1] = ["change_policy"];
 
 
+pub const DESKTOP_ACTIONS: [&str; 1] = ["open_desktop"];
+
+
 /// The caps one issue runs under; tests inject small ones.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {

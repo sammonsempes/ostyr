@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+mod desktop;
 mod issue;
 mod key;
 mod order;

@@ -168,7 +168,7 @@ fn a_malformed_seed_is_refused_with_one_fixed_text() -> Result<(), Box<dyn Error
 #[test]
 fn a_failing_read_is_a_named_error() -> Result<(), Box<dyn Error>> {
     let error = decode_seed(&mut Broken, Role::Routine).err().ok_or("accepted")?;
-    assert!(matches!(error, PairError::Read(_)), "{error}");
+    assert!(matches!(error, PairError::Read(Role::Routine, _)), "{error}");
     assert!(chain(&error).contains("commands.routine_seed_file"));
     Ok(())
 }
@@ -185,7 +185,7 @@ fn a_seed_file_the_service_may_not_trust_is_refused_before_reading() -> Result<(
     fs::create_dir(&directory)?;
     [readable, link, directory, dir.path().join("missing.seed")].iter().try_for_each(|path| {
         let error = read_seed(path, Role::Routine).err().ok_or("accepted")?;
-        assert!(matches!(error, PairError::Open(_)), "{error}");
+        assert!(matches!(error, PairError::Open(Role::Routine, _)), "{error}");
         assert!(!chain(&error).contains(&seed_hex(SEED_BYTE)));
         Ok::<(), Box<dyn Error>>(())
     })
@@ -214,7 +214,7 @@ fn the_pair_loads_only_when_the_key_checks_pass_and_never_prints_the_seed() -> R
     let missing = load_pair(&dir.path().join("absent.seed"), KEY_ID, &keys_for(&pair), START, Role::Routine)
         .err()
         .ok_or("loaded")?;
-    assert!(matches!(missing, PairError::Open(_)), "{missing}");
+    assert!(matches!(missing, PairError::Open(Role::Routine, _)), "{missing}");
     let (_, revoked) = keys_with(|key| key.revoked = true);
     let error = load_pair(&path, KEY_ID, &revoked, START, Role::Routine).err().ok_or("accepted")?;
     assert!(matches!(error, PairError::Key(KeyRefusal::Revoked)), "{error}");
@@ -277,6 +277,30 @@ fn a_format_refusal_names_the_slot_of_its_own_role() -> Result<(), Box<dyn Error
         let error = decode_seed(&mut "zz".as_bytes(), *role).err().ok_or("accepted")?;
         assert!(matches!(error, PairError::Format(found) if found == *role), "{error}");
         assert!(error.to_string().starts_with(setting), "{error}");
+        Ok::<(), Box<dyn Error>>(())
+    })
+}
+
+
+#[test]
+fn an_open_or_read_refusal_names_the_slot_of_its_own_role() -> Result<(), Box<dyn Error>> {
+    let dir = tempdir()?;
+    [
+        (Role::Routine, "commands.routine_seed_file"),
+        (Role::Release, "commands.release_seed_file"),
+        (Role::Policy, "commands.policy_seed_file"),
+        (Role::Desktop, "commands.desktop_seed_file"),
+    ]
+    .iter()
+    .try_for_each(|(role, setting)| {
+        let opened = read_seed(&dir.path().join("absent.seed"), *role).err().ok_or("opened")?;
+        assert!(matches!(opened, PairError::Open(found, _) if found == *role), "{opened}");
+        assert!(opened.to_string().starts_with(setting), "{opened}");
+        let read = decode_seed(&mut Broken, *role).err().ok_or("read")?;
+        assert!(matches!(read, PairError::Read(found, _) if found == *role), "{read}");
+        assert!(read.to_string().starts_with(setting), "{read}");
+        let format = decode_seed(&mut "zz".as_bytes(), *role).err().ok_or("accepted")?;
+        assert!(format.to_string().starts_with(setting), "{format}");
         Ok::<(), Box<dyn Error>>(())
     })
 }
