@@ -21,7 +21,7 @@ use core_config::heartbeat::{
 use core_config::load::load_file;
 use core_config::parse::read_file;
 use core_config::reload::{current_config, open_engine, ReloadContext, ReloadEngine, RELOAD_DECLARED_KEYS};
-use core_config::thread::{spawn_job_named, thread_refused};
+use core_config::thread::{spawn_job_named, thread_refused, ThreadRefused};
 use core_config::types::{ConfigState, JobSpawnFn, LoaderFn, SharedAuditFn};
 use core_config::watch::{stop_watcher, watch_files};
 use core_pg::connect::connect;
@@ -49,6 +49,11 @@ const USAGE: &str = "usage: ostyr-certs <settings.yaml>";
 
 
 const SCAN_THREAD: &str = "cert-scan";
+
+
+/// The name of the SIGHUP reload thread.
+#[cfg(unix)]
+const RELOAD_THREAD: &str = "cert-reload";
 
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -355,19 +360,21 @@ pub fn arm_reload_signal() -> io::Result<ReloadSignals> {
 
 
 #[cfg(unix)]
-fn keep_signals(mut stream: ReloadSignals, engine: &Arc<ReloadEngine<CertSettings>>) -> ReloadThread {
+fn keep_signals(mut stream: ReloadSignals, engine: &Arc<ReloadEngine<CertSettings>>, spawn: JobSpawnFn) -> Result<ReloadThread, ThreadRefused> {
     let handle = stream.handle();
     let shared = Arc::clone(engine);
-    let worker = std::thread::spawn(move || {
+    let body = Box::new(move || {
         stream.forever().for_each(|received| {
             let outcome = core_config::reload::reload(&shared);
             tracing::debug!(received, ?outcome, "reload after signal");
         });
     });
-    ReloadThread {
-        handle,
-        worker: Some(worker),
-    }
+    spawn(RELOAD_THREAD, body)
+        .map(|worker| ReloadThread {
+            handle,
+            worker: Some(worker),
+        })
+        .map_err(|refused| thread_refused(RELOAD_THREAD, refused))
 }
 
 
@@ -376,8 +383,8 @@ pub struct NoSignals;
 
 
 #[cfg(not(unix))]
-fn keep_signals(_stream: ReloadSignals, _engine: &Arc<ReloadEngine<CertSettings>>) -> NoSignals {
-    NoSignals
+fn keep_signals(_stream: ReloadSignals, _engine: &Arc<ReloadEngine<CertSettings>>, _spawn: JobSpawnFn) -> Result<NoSignals, ThreadRefused> {
+    Ok(NoSignals)
 }
 
 
@@ -393,6 +400,18 @@ pub async fn run(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 
 /// SIGHUP then the interrupt are armed before any file is read; the interrupt races the connect, the migration and the waits.
 pub async fn start(settings_file: &Path, rounds: u64, interrupt: InterruptFn, wait: WaitFn) -> Result<(), Box<dyn Error>> {
+    start_with_reload_spawn(settings_file, rounds, interrupt, wait, spawn_job_named).await
+}
+
+
+/// `start` with the spawn of the SIGHUP reload thread injected; a refusal is a named start error and nothing stays registered.
+pub async fn start_with_reload_spawn(
+    settings_file: &Path,
+    rounds: u64,
+    interrupt: InterruptFn,
+    wait: WaitFn,
+    reload_spawn: JobSpawnFn,
+) -> Result<(), Box<dyn Error>> {
     let reload_signals = arm_reload_signal()?;
     let mut interrupted = interrupt()?;
     let baseline = load_settings(settings_file)?;
@@ -411,7 +430,7 @@ pub async fn start(settings_file: &Path, rounds: u64, interrupt: InterruptFn, wa
         boxed_reload_audit(audit_log),
     )?);
     let settings_watch = watch_files(Arc::clone(&engine), &[settings_file.to_path_buf(), pg_file], DEBOUNCE)?;
-    let _settings_signals = keep_signals(reload_signals, &engine);
+    let _settings_signals = keep_signals(reload_signals, &engine, reload_spawn)?;
     let stop_watch: StopWatchFn = Box::new(move || stop_watcher(settings_watch));
     serve_then_quiesce(
         stop_watch,
