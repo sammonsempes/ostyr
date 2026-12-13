@@ -263,7 +263,6 @@ async fn refusals_before_the_allocation_burn_nothing() -> Result<(), Box<dyn Err
     rig.limits = Limits {
         max_unconfirmed: SMALL_GAP,
         max_agents: 1,
-        ..Limits::default()
     };
     *locked(&rig.script.row) = Some((i64::try_from(SMALL_GAP)?, 0));
     let gap = issue_order(&order_issuer_with(&rig, &rig.client, &hook, &publish), &request(AGENT, IssueAction::Ping))

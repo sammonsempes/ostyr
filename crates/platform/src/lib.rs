@@ -2,6 +2,8 @@
 
 pub mod command_outcomes;
 pub mod commands;
+#[cfg(unix)]
+pub mod commands_nats;
 #[cfg(windows)]
 pub mod commands_unsupported;
 pub mod cost;

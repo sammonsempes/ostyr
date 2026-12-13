@@ -5,6 +5,8 @@ mod command_outcomes;
 #[cfg(unix)]
 mod commands;
 #[cfg(unix)]
+mod commands_orders;
+#[cfg(unix)]
 mod commands_site;
 #[cfg(unix)]
 mod commands_unit;
@@ -24,6 +26,9 @@ mod merge;
 mod metrics;
 #[cfg(unix)]
 mod metrics_otlp;
+#[cfg(unix)]
+#[path = "../../../siem-ingest/tests/nats_stub/mod.rs"]
+mod nats_stub;
 #[cfg(unix)]
 mod otlp_secrets;
 mod parse;

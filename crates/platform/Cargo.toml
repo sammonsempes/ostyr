@@ -37,12 +37,13 @@ siem-schema = { version = "0.0.0", path = "../siem-schema" }
 software-catalog = { version = "0.0.0", path = "../software-catalog" }
 status-page = { version = "0.0.0", path = "../status-page" }
 sla-report = { version = "0.0.0", path = "../sla-report" }
+log = { version = "0.4", features = ["max_level_debug", "release_max_level_debug"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 strum = { version = "0.27", features = ["derive"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
-tracing = "0.1"
+tracing = { version = "0.1", features = ["max_level_debug", "release_max_level_debug"] }
 tracing-log = "0.2"
 tracing-subscriber = { version = "0.3", features = ["json"] }
 traces-ingest = { version = "0.0.0", path = "../traces-ingest" }
@@ -52,8 +53,10 @@ vuln-match = { version = "0.0.0", path = "../vuln-match" }
 [target.'cfg(unix)'.dependencies]
 agent-command = { version = "0.0.0", path = "../agent-command" }
 arc-swap = "1.9.3"
+async-nats = { version = "0.52", default-features = false, features = ["ring", "jetstream", "nkeys", "crypto", "server_2_10"] }
+bytes = "1.12.1"
 command-issue = { version = "0.0.0", path = "../command-issue" }
-rustix = { version = "1.1", features = ["process"] }
+siem-ingest = { version = "0.0.0", path = "../siem-ingest" }
 signal-hook = "0.4.6"
 
 [dev-dependencies]
@@ -66,7 +69,9 @@ prost = "0.14"
 sha2 = "0.10"
 chrono = { version = "0.4", default-features = false }
 tempfile = "3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 time = "0.3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "test-util"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
 
 [lints]

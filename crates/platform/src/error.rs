@@ -35,6 +35,8 @@ pub enum PlatformError {
     MissingTracesRuntime,
     #[error("settings.{0} is required by the commands module")]
     MissingCommandsSetting(&'static str),
+    #[error("settings.{0} was removed: orders go through NATS, name commands.nats_file instead")]
+    RemovedCommandsSetting(&'static str),
     #[error("the commands module has no runtime")]
     MissingCommandsRuntime,
     #[error("the commands module is not available on this platform")]
