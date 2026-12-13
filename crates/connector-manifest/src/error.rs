@@ -101,6 +101,28 @@ pub enum ConnectorError {
     #[cfg(target_os = "linux")]
     #[error(transparent)]
     Script(#[from] script_library::error::ScriptError),
+    #[error("the uid range of the pool is held by an account (uid {uid})")]
+    PoolRangeTaken { uid: u32 },
+    #[error("no free uid in the pool of {size} (busy {busy}, quarantined {quarantined})")]
+    PoolExhausted { size: u32, busy: u32, quarantined: u32 },
+    #[error("the work root is not a tmpfs")]
+    ScratchNotTmpfs,
+    #[error("a scratch directory of uid {uid} was left behind")]
+    ScratchLeftover { uid: u32 },
+    #[error("the work root has no room for a scratch directory")]
+    ScratchFull,
+    #[error("the scratch directory of uid {uid} could not be cleaned")]
+    CleanupFailed { uid: u32 },
+    #[error("`{name}` is not a secret of the manifest")]
+    UnknownSecret { name: String },
+    #[error("the secret `{name}` is required and missing")]
+    MissingSecret { name: String },
+    #[error("the secrets exceed the bound on {bound}")]
+    SecretBound { bound: &'static str },
+    #[error("a secret is not text")]
+    SecretNotText,
+    #[error("/proc is mounted with hidepid, the busy check cannot see every process")]
+    ProcHidden,
     #[error("usage: {0}")]
     Usage(&'static str),
 }
