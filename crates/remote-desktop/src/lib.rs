@@ -3,10 +3,14 @@
 pub mod admission;
 #[cfg(unix)]
 pub mod app;
+pub mod claim_check;
+pub mod claim_model;
+pub mod claim_responder;
 pub mod claims;
 pub mod cli;
 pub mod codec;
 pub mod copy;
+pub mod credentials;
 pub mod device;
 pub mod error;
 pub mod frame;
