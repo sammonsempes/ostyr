@@ -1,15 +1,17 @@
 use crate::error::IssueError;
-use crate::issue::{check_agent_id, guard_agent_cap, issued_of, rollback_client, sign_envelope, IssueRequest, Issued};
-use crate::key::{check_key, Pair};
+use crate::issue::{action_of, check_agent_id, guard_agent_cap, issued_of, role_of, rollback_client, sign_envelope, IssueRequest, Issued};
+use crate::key::{check_key, class_of, Pair, Role};
 use crate::limits::Limits;
 use crate::sequence::{allocate, check_gap, lock_session, read_row, unlock_session, RowState};
 use crate::types::{ClockFn, HookFn, PublishFn};
+use agent_command::action::validate_action;
 use agent_command::model::TrustedKeys;
 use arc_swap::ArcSwap;
 use core_pg::scope::{tenant_scope, TenantScope, MAX_TENANT_BYTES};
 use core_pg::transaction::{begin, commit};
 use siem_ingest::tenant::{is_tenant_char, tenant_from_subject};
 use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio_postgres::Client;
@@ -53,6 +55,8 @@ pub struct OrderIssuer<'a> {
     pub client: &'a Client,
     pub keys: &'a TrustedKeys,
     pub pairs: &'a ArcSwap<Pair>,
+    pub release: Option<&'a ArcSwap<Pair>>,
+    pub policy: Option<&'a ArcSwap<Pair>>,
     pub limits: Limits,
     pub max_order_bytes: usize,
     pub deadline: Duration,
@@ -67,6 +71,17 @@ pub struct OrderIssuer<'a> {
 pub struct Prepared {
     pub issued: Issued,
     pub order: Order,
+}
+
+
+/// The pair slot of a role; an absent optional slot refuses its actions only.
+pub fn pair_for(issuer: &OrderIssuer<'_>, role: Role) -> Result<Arc<Pair>, IssueError> {
+    let holder = match role {
+        Role::Routine => Some(issuer.pairs),
+        Role::Release => issuer.release,
+        Role::Policy => issuer.policy,
+    };
+    holder.map(ArcSwap::load_full).ok_or(IssueError::NoKey)
 }
 
 
@@ -102,13 +117,16 @@ pub fn check_order_size(envelope: &[u8], max_bytes: usize) -> Result<(), IssueEr
 
 /// Every refusal is decided before the allocation; the hook (the audit) runs after the allocation and before the commit.
 pub async fn prepare_order(issuer: &OrderIssuer<'_>, scope: &TenantScope, request: &IssueRequest<'_>, now: u64) -> Result<Prepared, IssueError> {
-    let pair = issuer.pairs.load_full();
-    check_key(issuer.keys, &pair, now).map_err(IssueError::KeyUnusable)?;
-    let row = read_row(issuer.client, scope, request.agent_id, issuer.deadline).await?;
+    let role = role_of(&request.action);
+    let class = class_of(role);
+    let pair = pair_for(issuer, role)?;
+    check_key(issuer.keys, &pair, now, role).map_err(IssueError::KeyUnusable)?;
+    let row = read_row(issuer.client, scope, request.agent_id, class, issuer.deadline).await?;
     guard_agent_cap(
         issuer.client,
         scope,
         row,
+        class,
         issuer.deadline,
         issuer.limits.max_agents,
         issuer.agent_limit_refusals,
@@ -116,7 +134,7 @@ pub async fn prepare_order(issuer: &OrderIssuer<'_>, scope: &TenantScope, reques
     .await?;
     let state = row.unwrap_or(RowState { last: 0, confirmed: 0 });
     check_gap(state.last, state.confirmed, issuer.limits.max_unconfirmed)?;
-    let sequence = allocate(issuer.client, scope, request.agent_id, 0, issuer.deadline).await?;
+    let sequence = allocate(issuer.client, scope, request.agent_id, class, 0, issuer.deadline).await?;
     let (envelope, expires_at) = sign_envelope(&pair, request, now, sequence)?;
     check_order_size(&envelope, issuer.max_order_bytes)?;
     let issued = issued_of(request, &envelope, sequence, now, expires_at);
@@ -180,9 +198,10 @@ pub async fn locked_order(issuer: &OrderIssuer<'_>, scope: &TenantScope, request
 }
 
 
-/// Signs a routine order, commits the number, then hands the envelope to the publish function; the per-agent session lock spans the publish.
+/// Signs an order with the pair of its role, commits the number, then hands the envelope to the publish function; the per-agent session lock spans the publish.
 pub async fn issue_order(issuer: &OrderIssuer<'_>, request: &IssueRequest<'_>) -> Result<Issued, IssueError> {
     check_order_target(request.tenant, request.agent_id)?;
+    validate_action(&action_of(&request.action)).map_err(IssueError::InvalidAction)?;
     let scope = tenant_scope(request.tenant)?;
     let now = (issuer.clock)();
     lock_session(issuer.client, &scope, request.agent_id, issuer.deadline).await?;

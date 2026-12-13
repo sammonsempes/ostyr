@@ -1,4 +1,5 @@
 use crate::support::{capture, count_of, drain, locked, logged, rig, DEADLINE, SECOND, TENANT, THIRD};
+use agent_command::model::KeyClass;
 use command_issue::error::IssueError;
 use command_issue::limits::{MAX_AGENTS_PER_TENANT, MAX_UNCONFIRMED};
 use command_issue::sequence::{
@@ -75,10 +76,10 @@ fn the_statements_pin_the_lock_text_the_class_and_the_greatest_allocation() -> R
     assert!(SESSION_LOCK_SQL.contains("pg_advisory_lock(") && SESSION_UNLOCK_SQL.contains("pg_advisory_unlock("));
     assert!(SESSION_LOCK_SQL.contains("hashtextextended('command-issue/' || $1::text || '@' || $2::text, 0::bigint)"));
     assert!(TENANT_LOCK_SQL.contains("hashtextextended('command-issue-tenant/' || $1::text, 0::bigint)"));
-    assert!(ROW_SQL.contains("tenant = $1 AND agent_id = $2 AND class = 'routine'"));
-    assert!(COUNT_SQL.contains("WHERE tenant = $1 AND class = 'routine'"));
+    assert!(ROW_SQL.contains("tenant = $1 AND agent_id = $2 AND class = $3"));
+    assert!(COUNT_SQL.contains("WHERE tenant = $1 AND class = $2"));
     assert!(ALLOCATE_SQL.contains("last = GREATEST(agent_command_sequences.last, $3::bigint) + 1"));
-    assert!(ALLOCATE_SQL.contains("VALUES ($1, $2, 'routine', $3::bigint + 1)"));
+    assert!(ALLOCATE_SQL.contains("VALUES ($1, $2, $4::text, $3::bigint + 1)"));
     Ok(())
 }
 
@@ -93,11 +94,11 @@ async fn every_statement_binds_the_tenant_first() -> Result<(), Box<dyn Error>> 
     unlock_session(&rig.client, &scope, AGENT, DEADLINE).await?;
     lock_tenant(&rig.client, &scope, DEADLINE).await?;
     assert_eq!(
-        read_row(&rig.client, &scope, AGENT, DEADLINE).await?,
+        read_row(&rig.client, &scope, AGENT, KeyClass::Routine, DEADLINE).await?,
         Some(RowState { last: 1, confirmed: 0 })
     );
-    assert_eq!(count_agents(&rig.client, &scope, DEADLINE).await?, TENANT_AGENTS);
-    assert_eq!(allocate(&rig.client, &scope, AGENT, 0, DEADLINE).await?, 1);
+    assert_eq!(count_agents(&rig.client, &scope, KeyClass::Routine, DEADLINE).await?, TENANT_AGENTS);
+    assert_eq!(allocate(&rig.client, &scope, AGENT, KeyClass::Routine, 0, DEADLINE).await?, 1);
     let statements = drain(&mut rig.fake.statements);
     let bound = statements
         .iter()
@@ -110,9 +111,9 @@ async fn every_statement_binds_the_tenant_first() -> Result<(), Box<dyn Error>> 
             "PARAMS acme|agent1".to_owned(),
             "PARAMS acme|agent1".to_owned(),
             "PARAMS acme".to_owned(),
-            "PARAMS acme|agent1".to_owned(),
-            "PARAMS acme".to_owned(),
-            "PARAMS acme|agent1|0".to_owned()
+            "PARAMS acme|agent1|routine".to_owned(),
+            "PARAMS acme|routine".to_owned(),
+            "PARAMS acme|agent1|0|routine".to_owned()
         ]
     );
     assert_eq!(count_of(&statements, "GREATEST"), 1);
@@ -124,9 +125,9 @@ async fn every_statement_binds_the_tenant_first() -> Result<(), Box<dyn Error>> 
 async fn an_absent_row_and_an_absent_count_read_as_nothing_and_zero() -> Result<(), Box<dyn Error>> {
     let rig = rig().await?;
     let scope = tenant_scope(TENANT)?;
-    assert_eq!(read_row(&rig.client, &scope, AGENT, DEADLINE).await?, None);
+    assert_eq!(read_row(&rig.client, &scope, AGENT, KeyClass::Routine, DEADLINE).await?, None);
     locked(&rig.script.silent).push("count(*)");
-    assert_eq!(count_agents(&rig.client, &scope, DEADLINE).await?, 0);
+    assert_eq!(count_agents(&rig.client, &scope, KeyClass::Routine, DEADLINE).await?, 0);
     Ok(())
 }
 
@@ -136,15 +137,24 @@ async fn numbers_out_of_range_are_refused() -> Result<(), Box<dyn Error>> {
     let rig = rig().await?;
     let scope = tenant_scope(TENANT)?;
     *locked(&rig.script.row) = Some((-1, 0));
-    assert!(matches!(read_row(&rig.client, &scope, AGENT, DEADLINE).await, Err(IssueError::Range)));
     assert!(matches!(
-        allocate(&rig.client, &scope, AGENT, u64::MAX, DEADLINE).await,
+        read_row(&rig.client, &scope, AGENT, KeyClass::Routine, DEADLINE).await,
+        Err(IssueError::Range)
+    ));
+    assert!(matches!(
+        allocate(&rig.client, &scope, AGENT, KeyClass::Routine, u64::MAX, DEADLINE).await,
         Err(IssueError::Range)
     ));
     rig.script.counter.store(-FIVE_REFUSALS_I64, Ordering::SeqCst);
-    assert!(matches!(allocate(&rig.client, &scope, AGENT, 0, DEADLINE).await, Err(IssueError::Range)));
+    assert!(matches!(
+        allocate(&rig.client, &scope, AGENT, KeyClass::Routine, 0, DEADLINE).await,
+        Err(IssueError::Range)
+    ));
     locked(&rig.script.silent).push("INSERT INTO agent_command_sequences");
-    assert!(matches!(allocate(&rig.client, &scope, AGENT, 0, DEADLINE).await, Err(IssueError::Range)));
+    assert!(matches!(
+        allocate(&rig.client, &scope, AGENT, KeyClass::Routine, 0, DEADLINE).await,
+        Err(IssueError::Range)
+    ));
     Ok(())
 }
 

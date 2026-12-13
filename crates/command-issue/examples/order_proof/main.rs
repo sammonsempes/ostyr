@@ -1,6 +1,8 @@
 #[cfg(unix)]
 mod proof;
 #[cfg(unix)]
+mod sensitive;
+#[cfg(unix)]
 mod types;
 
 

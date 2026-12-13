@@ -1,6 +1,6 @@
 use crate::issue::Issued;
 use crate::order::PublishRefusal;
-use agent_command::error::SignError;
+use agent_command::error::{ActionError, SignError};
 use agent_command::types::BoxError;
 use core_config::secret_file::SecretFileError;
 use core_pg::error::PgError;
@@ -8,16 +8,16 @@ use std::io;
 use thiserror::Error;
 
 
-/// Why the routine key cannot sign now; fixed texts, no key material.
+/// Why the key of a role cannot sign now; fixed texts, no key material.
 #[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
 pub enum KeyRefusal {
     #[error("the key id is not in the keys file")]
     UnknownKey,
     #[error("the keys file lists another public key under the key id")]
     PublicKeyMismatch,
-    #[error("the key is not of class routine")]
+    #[error("the key is not of the class of its role")]
     WrongClass,
-    #[error("the key is not scoped to exactly ping and collect_status")]
+    #[error("the key is not scoped to exactly the actions of its role")]
     WrongScope,
     #[error("the key is revoked")]
     Revoked,
@@ -37,7 +37,7 @@ pub enum PairError {
     Read(#[source] io::Error),
     #[error("commands.routine_seed_file is not 64 lowercase hex characters and an optional newline")]
     Format,
-    #[error("commands.key_id does not name a usable routine key")]
+    #[error("commands.key_id does not name a usable key for its role")]
     Key(#[source] KeyRefusal),
 }
 
@@ -49,6 +49,10 @@ pub enum IssueError {
     InvalidAgent,
     #[error("the tenant is refused as a subject token")]
     InvalidTenant,
+    #[error("the action payload is refused")]
+    InvalidAction(#[source] ActionError),
+    #[error("no signing key is configured for this action")]
+    NoKey,
     #[error("the signed order exceeds the size cap")]
     OrderTooLarge,
     #[error("the order was issued and committed but not confirmed delivered: {refusal}")]
@@ -59,7 +63,7 @@ pub enum IssueError {
     },
     #[error("the signing key is unusable")]
     KeyUnusable(#[source] KeyRefusal),
-    #[error("too many routine commands are unconfirmed for this agent")]
+    #[error("too many commands of this class are unconfirmed for this agent")]
     SequenceGap,
     #[error("the tenant already has the maximum number of agents")]
     AgentLimit,

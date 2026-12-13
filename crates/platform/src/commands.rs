@@ -23,7 +23,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use command_issue::error::IssueError;
 use command_issue::issue::{check_agent_id, IssueAction, IssueRequest, Issued};
-use command_issue::key::{load_pair, pair_state, Pair};
+use command_issue::key::{load_pair, pair_state, Pair, Role};
 use command_issue::limits::Limits;
 use command_issue::order::{issue_order, Order, OrderIssuer, PublishRefusal, MAX_ORDER_BYTES};
 pub use command_issue::sequence::{MIGRATIONS, MIGRATION_NAMESPACE};
@@ -288,7 +288,7 @@ pub fn pair_loader(module_file: PathBuf, keys_file: PathBuf, clock: fn() -> u64)
         let loaded = load_module(&module_file)?;
         let (seed, key_id) = pair_settings(&loaded.settings)?;
         let keys = read_keys()?;
-        load_pair(&seed, &key_id, &keys, clock()).map_err(|error| ConfigError::WatchedFile {
+        load_pair(&seed, &key_id, &keys, clock(), Role::Routine).map_err(|error| ConfigError::WatchedFile {
             file: SETTING_SEED_FILE.to_owned(),
             reason: error.to_string(),
         })
@@ -356,10 +356,12 @@ pub fn counter_for(counters: &TenantCounters, tenant: &str) -> Arc<AtomicU64> {
 }
 
 
-pub fn action_text(action: IssueAction) -> &'static str {
+pub fn action_text(action: &IssueAction) -> &'static str {
     match action {
         IssueAction::Ping => "ping",
         IssueAction::CollectStatus => "collect_status",
+        IssueAction::Update { .. } => "update",
+        IssueAction::ChangePolicy { .. } => "change_policy",
     }
 }
 
@@ -460,7 +462,7 @@ pub fn target_of(agent: &str) -> String {
 pub fn issued_parameters(issued: &Issued) -> Vec<(&'static str, String)> {
     vec![
         ("agent", issued.agent_id.clone()),
-        ("action", action_text(issued.action).to_owned()),
+        ("action", action_text(&issued.action).to_owned()),
         ("sequence", issued.sequence.to_string()),
         ("command_id", issued.command_id.clone()),
         ("expires_at", issued.expires_at.to_string()),
@@ -502,7 +504,7 @@ pub fn audit_record(caller: &Caller, action: &str, outcome: Outcome, target: &st
 
 
 /// A refusal is audited `denied` with its fixed reason; a failed append is logged and the refusal still answers.
-pub fn denied_record(caller: &Caller, action: IssueAction, target: &str, refusal: Refusal) -> Refusal {
+pub fn denied_record(caller: &Caller, action: &IssueAction, target: &str, refusal: Refusal) -> Refusal {
     let parameters = vec![("reason", refusal.code.to_owned()), ("action", action_text(action).to_owned())];
     if let Err(error) = audit_record(caller, ACTION_ISSUE, Outcome::Denied, target, parameters) {
         tracing::error!(%error, "command denial audit failed");
@@ -512,7 +514,7 @@ pub fn denied_record(caller: &Caller, action: IssueAction, target: &str, refusal
 
 
 /// A refusal with a parsed body: the target is the agent id when it is valid.
-pub fn audited_denial(caller: &Caller, action: IssueAction, body: &IssueBody, refusal: Refusal) -> Refusal {
+pub fn audited_denial(caller: &Caller, action: &IssueAction, body: &IssueBody, refusal: Refusal) -> Refusal {
     denied_record(caller, action, &target_of(&body.agent_id), refusal)
 }
 
@@ -537,7 +539,7 @@ pub fn audit_after_hook(caller: &Caller, issued: &Issued, error: &IssueError) ->
 
 
 /// A failure after the commit is audited from the carried record; one after the hook but before the commit from the hook's record; any other is a `denied` refusal.
-pub fn audited_failure(caller: &Caller, action: IssueAction, body: &IssueBody, error: &IssueError, published: Option<Issued>) -> Refusal {
+pub fn audited_failure(caller: &Caller, action: &IssueAction, body: &IssueBody, error: &IssueError, published: Option<Issued>) -> Refusal {
     tracing::warn!(%error, "command issue refused");
     match (error, published) {
         (IssueError::Publish { issued, .. }, _) => audit_after_hook(caller, issued, error),
@@ -548,7 +550,7 @@ pub fn audited_failure(caller: &Caller, action: IssueAction, body: &IssueBody, e
 
 
 /// Leases one connection, issues under it and drops it whatever the result, success included: a failed unlock never reaches another request.
-pub async fn run_issue(caller: &Caller, commands: &CommandsState, action: IssueAction, body: &IssueBody) -> Result<Issued, Refusal> {
+pub async fn run_issue(caller: &Caller, commands: &CommandsState, action: &IssueAction, body: &IssueBody) -> Result<Issued, Refusal> {
     let held = lease(&commands.engine, &commands.permits)
         .await
         .map_err(|error| audited_denial(caller, action, body, pool_refusal(&error)))?;
@@ -576,6 +578,8 @@ pub async fn run_issue(caller: &Caller, commands: &CommandsState, action: IssueA
         client: &held.client,
         keys: &keys,
         pairs: &pairs,
+        release: None,
+        policy: None,
         limits: runtime.limits,
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: held.deadline,
@@ -587,7 +591,7 @@ pub async fn run_issue(caller: &Caller, commands: &CommandsState, action: IssueA
     let request = IssueRequest {
         tenant: &caller.identity.tenant,
         agent_id: &body.agent_id,
-        action,
+        action: action.clone(),
     };
     issue_order(&issuer, &request)
         .await
@@ -607,8 +611,8 @@ pub fn view_of(issued: &Issued) -> IssuedView {
 
 pub async fn issue_task(caller: Caller, commands: CommandsState, action: IssueAction, input: Result<IssueBody, Refusal>) -> Response {
     let outcome = match input {
-        Ok(body) => run_issue(&caller, &commands, action, &body).await,
-        Err(refusal) => Err(denied_record(&caller, action, INVALID_TARGET, refusal)),
+        Ok(body) => run_issue(&caller, &commands, &action, &body).await,
+        Err(refusal) => Err(denied_record(&caller, &action, INVALID_TARGET, refusal)),
     };
     match outcome {
         Ok(issued) => (StatusCode::CREATED, Json(view_of(&issued))).into_response(),

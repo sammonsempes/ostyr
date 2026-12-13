@@ -1,4 +1,6 @@
 use crate::error::IssueError;
+use agent_command::keys::class_name;
+use agent_command::model::KeyClass;
 use core_pg::error::{reduce, PgError};
 use core_pg::migrate::Migration;
 use core_pg::query::scoped_query;
@@ -30,16 +32,16 @@ pub const SESSION_UNLOCK_SQL: &str = "SELECT pg_advisory_unlock(hashtextextended
 pub const TENANT_LOCK_SQL: &str = "SELECT pg_advisory_xact_lock(hashtextextended('command-issue-tenant/' || $1::text, 0::bigint))";
 
 
-/// Params: `$1` tenant, `$2` agent.
-pub const ROW_SQL: &str = "SELECT last, confirmed FROM agent_command_sequences WHERE tenant = $1 AND agent_id = $2 AND class = 'routine'";
+/// Params: `$1` tenant, `$2` agent, `$3` the key class (`routine` or `sensitive`: each class has its own sequence).
+pub const ROW_SQL: &str = "SELECT last, confirmed FROM agent_command_sequences WHERE tenant = $1 AND agent_id = $2 AND class = $3";
 
 
-/// Param: `$1` tenant. The plan is an index range on the primary key prefix (proved by `PREPARE`/`EXECUTE` before any ANALYZE).
-pub const COUNT_SQL: &str = "SELECT count(*) FROM agent_command_sequences WHERE tenant = $1 AND class = 'routine'";
+/// Params: `$1` tenant, `$2` the key class. The plan is an index range on the primary key prefix (proved by `PREPARE`/`EXECUTE` before any ANALYZE).
+pub const COUNT_SQL: &str = "SELECT count(*) FROM agent_command_sequences WHERE tenant = $1 AND class = $2";
 
 
-/// Params: `$1` tenant, `$2` agent, `$3` the highest queued sequence: `GREATEST` heals a crash after the rename.
-pub const ALLOCATE_SQL: &str = "INSERT INTO agent_command_sequences (tenant, agent_id, class, last) VALUES ($1, $2, 'routine', $3::bigint + 1) \
+/// Params: `$1` tenant, `$2` agent, `$3` the highest queued sequence (`GREATEST` heals a crash after the rename), `$4` the key class.
+pub const ALLOCATE_SQL: &str = "INSERT INTO agent_command_sequences (tenant, agent_id, class, last) VALUES ($1, $2, $4::text, $3::bigint + 1) \
     ON CONFLICT (tenant, agent_id, class) DO UPDATE SET last = GREATEST(agent_command_sequences.last, $3::bigint) + 1 RETURNING last";
 
 
@@ -72,8 +74,14 @@ pub async fn lock_tenant(client: &Client, scope: &TenantScope, deadline: Duratio
 }
 
 
-pub async fn read_row(client: &Client, scope: &TenantScope, agent: &str, deadline: Duration) -> Result<Option<RowState>, IssueError> {
-    let rows = scoped_query(client, scope, ROW_SQL, &[&agent], deadline).await?;
+pub async fn read_row(
+    client: &Client,
+    scope: &TenantScope,
+    agent: &str,
+    class: KeyClass,
+    deadline: Duration,
+) -> Result<Option<RowState>, IssueError> {
+    let rows = scoped_query(client, scope, ROW_SQL, &[&agent, &class_name(class)], deadline).await?;
     rows.first()
         .map(|row| {
             Ok(RowState {
@@ -85,8 +93,8 @@ pub async fn read_row(client: &Client, scope: &TenantScope, agent: &str, deadlin
 }
 
 
-pub async fn count_agents(client: &Client, scope: &TenantScope, deadline: Duration) -> Result<u64, IssueError> {
-    let rows = scoped_query(client, scope, COUNT_SQL, &[], deadline).await?;
+pub async fn count_agents(client: &Client, scope: &TenantScope, class: KeyClass, deadline: Duration) -> Result<u64, IssueError> {
+    let rows = scoped_query(client, scope, COUNT_SQL, &[&class_name(class)], deadline).await?;
     rows.first().map_or(Ok(0), |row| column_number(row, 0))
 }
 
@@ -115,8 +123,15 @@ pub fn check_gap(base: u64, confirmed: u64, max_unconfirmed: u64) -> Result<(), 
 }
 
 
-pub async fn allocate(client: &Client, scope: &TenantScope, agent: &str, highest_queued: u64, deadline: Duration) -> Result<u64, IssueError> {
+pub async fn allocate(
+    client: &Client,
+    scope: &TenantScope,
+    agent: &str,
+    class: KeyClass,
+    highest_queued: u64,
+    deadline: Duration,
+) -> Result<u64, IssueError> {
     let queued = i64::try_from(highest_queued).map_err(|_large| IssueError::Range)?;
-    let rows = scoped_query(client, scope, ALLOCATE_SQL, &[&agent, &queued], deadline).await?;
+    let rows = scoped_query(client, scope, ALLOCATE_SQL, &[&agent, &queued, &class_name(class)], deadline).await?;
     rows.first().ok_or(IssueError::Range).and_then(|row| column_number(row, 0))
 }

@@ -1499,6 +1499,7 @@ dependencies = [
  "agent-channel",
  "agent-command",
  "arc-swap",
+ "core-audit",
  "core-config",
  "core-pg",
  "data-encoding",

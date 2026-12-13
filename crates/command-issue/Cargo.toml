@@ -22,6 +22,7 @@ tracing = "0.1"
 zeroize = "1"
 
 [dev-dependencies]
+core-audit = { path = "../core-audit" }
 pg-fake = { path = "../pg-fake" }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 tempfile = "3"

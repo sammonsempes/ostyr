@@ -128,15 +128,15 @@ fn answer(script: &Script, sql: &str) -> Reply {
         rows_of(
             ROW_COLUMNS,
             row.map_or(vec![], |(last, confirmed)| vec![last, confirmed]),
-            vec![TEXT_OID, TEXT_OID],
+            vec![TEXT_OID, TEXT_OID, TEXT_OID],
         )
     } else if sql.contains(COUNT_SQL) {
-        rows_of(1, vec![script.count.load(Ordering::SeqCst)], vec![TEXT_OID])
+        rows_of(1, vec![script.count.load(Ordering::SeqCst)], vec![TEXT_OID, TEXT_OID])
     } else if sql.contains(ALLOCATE_SQL) {
         let last = script.counter.fetch_add(1, Ordering::SeqCst) + 1;
         let confirmed = locked(&script.row).map_or(0, |(_, confirmed)| confirmed);
         *locked(&script.row) = Some((last, confirmed));
-        rows_of(1, vec![last], vec![TEXT_OID, TEXT_OID, INT8_OID])
+        rows_of(1, vec![last], vec![TEXT_OID, TEXT_OID, INT8_OID, TEXT_OID])
     } else {
         Reply::Done
     }

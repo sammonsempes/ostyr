@@ -31,7 +31,7 @@ async fn a_ping_is_signed_with_the_routine_key_and_the_digest_names_the_bytes() 
     pair.public_key.verify_strict(&signing_message(&envelope.command), &signature)?;
     let record = issued_of(&ping(AGENT), &bytes, 1, START, expires_at);
     assert_eq!(record.command_id, HEXLOWER.encode(&Sha256::digest(&bytes)));
-    assert_eq!(action_of(IssueAction::CollectStatus), Action::CollectStatus);
+    assert_eq!(action_of(&IssueAction::CollectStatus), Action::CollectStatus);
     Ok(())
 }
 

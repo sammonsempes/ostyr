@@ -2,6 +2,10 @@
 pub const LIFETIME_SECONDS: u64 = 300;
 
 
+/// Lifetime of one sensitive envelope (`update`, `change_policy`): short, since each is a one-shot order.
+pub const ISSUE_LIFETIME_SECONDS: u64 = 60;
+
+
 /// Routine commands issued beyond `confirmed` before the issue refuses, under `MAX_SEQUENCE_ADVANCE`.
 pub const MAX_UNCONFIRMED: u64 = 900;
 
@@ -22,6 +26,12 @@ pub const SEED_BYTES: usize = 32;
 
 
 pub const ROUTINE_ACTIONS: [&str; 2] = ["ping", "collect_status"];
+
+
+pub const RELEASE_ACTIONS: [&str; 1] = ["update"];
+
+
+pub const POLICY_ACTIONS: [&str; 1] = ["change_policy"];
 
 
 /// The caps one issue runs under; tests inject small ones.
