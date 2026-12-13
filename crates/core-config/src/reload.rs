@@ -352,11 +352,11 @@ pub fn prepare<Config>(engine: &ReloadEngine<Config>) -> Result<Option<Candidate
 
 
 /// Audits first, then swaps: an audit failure leaves the old configuration in force.
-pub fn commit<Config>(engine: &ReloadEngine<Config>, candidate: Candidate<Config>) -> Result<ReloadOutcome, ReloadRefusal> {
+pub fn commit<Config>(engine: &ReloadEngine<Config>, context: &ReloadContext, candidate: Candidate<Config>) -> Result<ReloadOutcome, ReloadRefusal> {
     let keys: Vec<String> = candidate.changes.iter().map(|change| change.key.clone()).collect();
     (engine.audit)(with_changes(
         reload_entry(
-            &engine.context,
+            context,
             Outcome::Success,
             [("result", "applied".to_owned()), ("diff", diff_text(&candidate.changes))],
         ),
@@ -369,11 +369,11 @@ pub fn commit<Config>(engine: &ReloadEngine<Config>, candidate: Candidate<Config
 }
 
 
-pub fn refuse<Config>(engine: &ReloadEngine<Config>, refusal: &ReloadRefusal) -> ReloadOutcome {
+pub fn refuse<Config>(engine: &ReloadEngine<Config>, context: &ReloadContext, refusal: &ReloadRefusal) -> ReloadOutcome {
     let reason = refusal.to_string();
     error!(%reason, "configuration reload refused, old configuration kept");
     if let Err(audit_error) = (engine.audit)(reload_entry(
-        &engine.context,
+        context,
         Outcome::Denied,
         [("result", "refused".to_owned()), ("reason", reason.clone())],
     )) {
@@ -389,17 +389,53 @@ pub fn begin_stop<Config>(engine: &ReloadEngine<Config>) {
 }
 
 
+/// What ran a reload: it adds a fixed suffix to the engine's origin in the audit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadTrigger {
+    Direct,
+    Watch,
+    Signal,
+}
+
+
+pub const ORIGIN_WATCH_SUFFIX: &str = "/watch";
+
+
+pub const ORIGIN_SIGNAL_SUFFIX: &str = "/sighup";
+
+
+/// The context of one reload: the engine's own, with the trigger's fixed suffix on its origin; the engine is never mutated.
+pub fn effective_context(context: &ReloadContext, trigger: ReloadTrigger) -> ReloadContext {
+    let suffix = match trigger {
+        ReloadTrigger::Direct => "",
+        ReloadTrigger::Watch => ORIGIN_WATCH_SUFFIX,
+        ReloadTrigger::Signal => ORIGIN_SIGNAL_SUFFIX,
+    };
+    ReloadContext {
+        origin: format!("{}{suffix}", context.origin),
+        ..context.clone()
+    }
+}
+
+
 /// The single reload path shared by the file watch, the signal and explicit calls; the stop flag is read under the gate.
-pub fn reload<Config>(engine: &ReloadEngine<Config>) -> ReloadOutcome {
+pub fn reload_from<Config>(engine: &ReloadEngine<Config>, trigger: ReloadTrigger) -> ReloadOutcome {
     let _serial = engine.gate.lock().unwrap_or_else(PoisonError::into_inner);
     if engine.stopping.load(Ordering::SeqCst) {
         info!("reload skipped: stopping");
         ReloadOutcome::Stopping
     } else {
+        let context = effective_context(&engine.context, trigger);
         match prepare(engine) {
             Ok(None) => ReloadOutcome::Unchanged,
-            Ok(Some(candidate)) => commit(engine, candidate).unwrap_or_else(|refusal| refuse(engine, &refusal)),
-            Err(refusal) => refuse(engine, &refusal),
+            Ok(Some(candidate)) => commit(engine, &context, candidate).unwrap_or_else(|refusal| refuse(engine, &context, &refusal)),
+            Err(refusal) => refuse(engine, &context, &refusal),
         }
     }
+}
+
+
+/// A reload that keeps the engine's origin.
+pub fn reload<Config>(engine: &ReloadEngine<Config>) -> ReloadOutcome {
+    reload_from(engine, ReloadTrigger::Direct)
 }

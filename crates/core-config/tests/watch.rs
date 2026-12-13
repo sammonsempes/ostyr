@@ -289,3 +289,45 @@ fn dropping_the_guard_returns_at_once_while_the_event_thread_is_still_busy() -> 
     assert!(wait_until(|| audited.load(Ordering::SeqCst)));
     Ok(())
 }
+
+
+fn origin_pairs(recorded: &Arc<std::sync::Mutex<Vec<core_audit::model::NewEntry>>>) -> std::io::Result<Vec<String>> {
+    Ok(entries(recorded)?
+        .iter()
+        .filter_map(|entry| entry.parameters.get("result").zip(entry.parameters.get("origin")))
+        .map(|(result, origin)| format!("{result} {origin}"))
+        .collect())
+}
+
+
+#[test]
+fn watch_handlers_audit_applied_and_refused_reloads_with_the_watch_origin() -> TestResult {
+    capture()?;
+    let dir = tempdir()?;
+    let path = dir.path().join("module.yaml");
+    replace_file(&path, &module_text("30d"))?;
+    let (audit, recorded) = recording_audit();
+    let engine = engine_for(&path, audit, Vec::new())?;
+    let names = [OsString::from("module.yaml")];
+    let ignored = AtomicUsize::new(0);
+    let change = || event_on(EventKind::Modify(ModifyKind::Name(RenameMode::To)), path.clone());
+    replace_file(&path, &module_text("90d"))?;
+    handle_events(&engine, &names, &ignored, Ok(vec![change()]));
+    replace_file(&path, "not: [valid")?;
+    handle_events(&engine, &names, &ignored, Ok(vec![change()]));
+    replace_file(&path, &module_text("120d"))?;
+    handle_directory_events(&engine, &ignored, Ok(vec![change()]));
+    replace_file(&path, "not: [valid")?;
+    handle_directory_events(&engine, &ignored, Ok(vec![change()]));
+    replace_file(&path, &module_text("150d"))?;
+    assert!(matches!(reload(&engine), ReloadOutcome::Applied { .. }));
+    let expected = [
+        "applied config-reload/watch",
+        "refused config-reload/watch",
+        "applied config-reload/watch",
+        "refused config-reload/watch",
+        "applied config-reload",
+    ];
+    assert_eq!(origin_pairs(&recorded)?, expected);
+    Ok(())
+}

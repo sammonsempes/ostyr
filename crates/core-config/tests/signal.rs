@@ -9,6 +9,7 @@ mod types;
 mod wait;
 
 
+use core_audit::model::NewEntry;
 use core_config::signal::{reload_on_signals, reload_on_signals_with, SPAWN_REFUSED_TEXT};
 use core_config::types::ReloadBody;
 use signal_hook::consts::SIGHUP;
@@ -18,7 +19,7 @@ use signal_hook::low_level::raise;
 use std::fs;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -128,6 +129,40 @@ fn the_reload_thread_carries_its_fixed_name() -> TestResult {
     assert!(wait_until(
         || comm_of_every_thread().is_ok_and(|names| names.iter().any(|name| name.trim_end() == THREAD_COMM))
     ));
+    drop(guard);
+    drop(keep_alive);
+    Ok(())
+}
+
+
+fn origin_pairs(recorded: &Arc<Mutex<Vec<NewEntry>>>) -> io::Result<Vec<String>> {
+    Ok(entries(recorded)?
+        .iter()
+        .filter_map(|entry| entry.parameters.get("result").zip(entry.parameters.get("origin")))
+        .map(|(result, origin)| format!("{result} {origin}"))
+        .collect())
+}
+
+
+#[test]
+fn sighup_audits_applied_and_refused_reloads_with_the_sighup_origin() -> TestResult {
+    let dir = tempdir()?;
+    let path = dir.path().join("module.yaml");
+    replace_file(&path, &module_text("30d"))?;
+    let (audit, recorded) = recording_audit();
+    let engine = Arc::new(engine_for(&path, audit, Vec::new())?);
+    let keep_alive = Signals::new([SIGHUP])?;
+    let guard = reload_on_signals(Arc::clone(&engine), &[SIGHUP])?;
+    replace_file(&path, &module_text("90d"))?;
+    raise(SIGHUP)?;
+    assert!(wait_until(|| entries(&recorded).is_ok_and(|seen| seen.len() == 1)));
+    replace_file(&path, "not: [valid")?;
+    raise(SIGHUP)?;
+    assert!(wait_until(|| entries(&recorded).is_ok_and(|seen| seen.len() > 1)));
+    let seen = origin_pairs(&recorded)?;
+    assert!(seen.contains(&"applied config-reload/sighup".to_owned()));
+    assert!(seen.contains(&"refused config-reload/sighup".to_owned()));
+    assert!(seen.iter().all(|line| line.ends_with(" config-reload/sighup")));
     drop(guard);
     drop(keep_alive);
     Ok(())

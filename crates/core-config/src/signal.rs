@@ -1,4 +1,4 @@
-use crate::reload::{reload, ReloadEngine};
+use crate::reload::{reload_from, ReloadEngine, ReloadTrigger};
 use crate::types::{ReloadBody, SpawnFn};
 use signal_hook::consts::SIGHUP;
 use signal_hook::iterator::{Handle, Signals};
@@ -140,7 +140,7 @@ pub fn reload_body<Config: Send + Sync + 'static>(mut stream: Signals, engine: A
         stream.forever().for_each(|signal| {
             in_flight.store(true, Ordering::SeqCst);
             let clear = ClearOnDrop(Arc::clone(&in_flight));
-            let outcome = reload(&engine);
+            let outcome = reload_from(&engine, ReloadTrigger::Signal);
             drop(clear);
             debug!(signal, ?outcome, "reload after signal");
         });
