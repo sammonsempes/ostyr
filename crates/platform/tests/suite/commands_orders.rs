@@ -102,7 +102,7 @@ fn rewrite_nats(site: &Site, text: &str) -> Result<(), TestError> {
 fn sample_order(sequence: u64) -> Order {
     Order {
         subject: "orders.acme.agent1".to_owned(),
-        message_id: format!("acme:agent1:{sequence}"),
+        message_id: format!("acme:agent1:routine:{sequence}"),
         payload: b"payload".to_vec(),
     }
 }
@@ -131,7 +131,7 @@ async fn one_issue_is_one_publish_with_the_subject_and_the_message_id() -> TestR
     assert_eq!(sent.len(), 1);
     let (subject, headers, _payload) = sent.first().ok_or("nothing published")?;
     assert_eq!(subject, "orders.acme.agent1");
-    assert!(headers.contains("Nats-Msg-Id: acme:agent1:1"), "{headers}");
+    assert!(headers.contains("Nats-Msg-Id: acme:agent1:routine:1"), "{headers}");
     Ok(())
 }
 

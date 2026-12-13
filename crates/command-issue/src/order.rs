@@ -5,7 +5,7 @@ use crate::limits::Limits;
 use crate::sequence::{allocate, check_gap, lock_session, read_row, unlock_session, RowState};
 use crate::types::{ClockFn, HookFn, PublishFn};
 use agent_command::action::validate_action;
-use agent_command::model::TrustedKeys;
+use agent_command::model::{KeyClass, TrustedKeys};
 use arc_swap::ArcSwap;
 use core_pg::scope::{tenant_scope, TenantScope, MAX_TENANT_BYTES};
 use core_pg::transaction::{begin, commit};
@@ -90,8 +90,12 @@ pub fn order_subject(tenant: &str, agent: &str) -> String {
 }
 
 
-pub fn order_message_id(tenant: &str, agent: &str, sequence: u64) -> String {
-    format!("{tenant}:{agent}:{sequence}")
+pub fn order_message_id(tenant: &str, agent: &str, class: KeyClass, sequence: u64) -> String {
+    let class_word = match class {
+        KeyClass::Routine => "routine",
+        KeyClass::Sensitive => "sensitive",
+    };
+    format!("{tenant}:{agent}:{class_word}:{sequence}")
 }
 
 
@@ -141,7 +145,7 @@ pub async fn prepare_order(issuer: &OrderIssuer<'_>, scope: &TenantScope, reques
     (issuer.before_publish)(&issued).map_err(IssueError::Hook)?;
     let order = Order {
         subject: order_subject(request.tenant, request.agent_id),
-        message_id: order_message_id(request.tenant, request.agent_id, sequence),
+        message_id: order_message_id(request.tenant, request.agent_id, class, sequence),
         payload: envelope,
     };
     Ok(Prepared { issued, order })
