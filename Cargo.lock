@@ -6094,6 +6094,7 @@ dependencies = [
 name = "remote-desktop"
 version = "0.0.0"
 dependencies = [
+ "agent-channel",
  "agent-command",
  "core-audit",
  "core-config",
@@ -6105,8 +6106,12 @@ dependencies = [
  "postcard",
  "proptest",
  "prost",
+ "rcgen",
  "remote-shell",
+ "ring",
  "rustix 1.1.6",
+ "rustls-pki-types",
+ "rustls-webpki",
  "serde",
  "serde-saphyr",
  "serde-untagged",

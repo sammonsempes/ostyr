@@ -1,4 +1,5 @@
 use core_pg::scope::{tenant_of, TenantScope};
+use remote_desktop::claim_responder::CLAIM_SQL;
 use remote_desktop::register::{
     consent_word, reason_word, rule_of, rule_word, CLOSE_SQL, EXISTS_SQL, GET_SQL, ISSUE_SQL, LIST_AFTER_SQL, LIST_SQL, OPEN_SQL, REFUSE_SQL,
 };
@@ -275,6 +276,59 @@ pub fn issue(fake: &Fake, tenant: &str, params: &[Param]) -> Result<Vec<Row>, St
 }
 
 
+pub const P_CLAIM_SESSION: usize = 0;
+
+
+pub const P_CLAIM_CONSENT: usize = 1;
+
+
+pub const P_CLAIM_NOW: usize = 2;
+
+
+pub const P_CLAIM_SKEW: usize = 3;
+
+
+pub const P_CLAIM_AGENT: usize = 4;
+
+
+/// The claim statement: one compare-and-set under the rows lock, `issued` or `refused`, with the state and the asset back.
+pub fn claim(fake: &Fake, tenant: &str, params: &[Param]) -> Result<Vec<Row>, StoreError> {
+    let session = text(params, P_CLAIM_SESSION)?;
+    let consent = text(params, P_CLAIM_CONSENT)?;
+    let now = int(params, P_CLAIM_NOW)?;
+    let skew = int(params, P_CLAIM_SKEW)?;
+    let agent = text(params, P_CLAIM_AGENT)?;
+    let mut rows = lock(fake)?;
+    let found = rows.iter_mut().find(|stored| {
+        stored.tenant == tenant
+            && stored.record.session_id == session
+            && stored.record.agent_id == agent
+            && stored.record.state == StoredState::Requested
+            && stored.record.live_until > now
+    });
+    Ok(match found {
+        Some(stored) => {
+            let record = &mut stored.record;
+            record.consent = Some(if consent == "accepted" {
+                ConsentWord::Accepted
+            } else {
+                ConsentWord::Missing
+            });
+            if record.consent_rule == ConsentRule::NotRequired || consent == "accepted" {
+                record.state = StoredState::Issued;
+                record.issued_at = Some(now);
+                record.live_until = now + record.max_seconds + skew;
+            } else {
+                record.state = StoredState::Refused;
+                record.refusal = Some(RefusalReason::ConsentMissing);
+            }
+            vec![vec![Cell::Text(state_word(record.state).to_owned()), Cell::Text(record.asset.clone())]]
+        }
+        None => Vec::new(),
+    })
+}
+
+
 pub fn refuse(fake: &Fake, tenant: &str, params: &[Param]) -> Result<Vec<Row>, StoreError> {
     let reason = text(params, P_REASON)?;
     let consent = text(params, P_REFUSE_CONSENT)?;
@@ -362,6 +416,7 @@ pub async fn execute(fake: Arc<Fake>, scope: TenantScope, statement: Statement) 
     match statement.sql {
         OPEN_SQL => open(&fake, &tenant, &params).await,
         ISSUE_SQL => issue(&fake, &tenant, &params),
+        CLAIM_SQL => claim(&fake, &tenant, &params),
         REFUSE_SQL => refuse(&fake, &tenant, &params),
         CLOSE_SQL => close(&fake, &tenant, &params),
         EXISTS_SQL => exists(&fake, &tenant, &params),

@@ -99,3 +99,29 @@ pub type Books<'a> = (
     &'a mut HashMap<SessionId, LiveSession>,
     &'a mut HashMap<TokenlessKey, DeadTokenless>,
 );
+
+
+/// The register statement runner of the claim responder: the platform wraps its pooled PostgreSQL executor.
+pub type StoreFn = dyn Fn(core_pg::scope::TenantScope, remote_shell::store_model::Statement) -> StoreFuture + Send + Sync;
+
+
+pub type StoreFuture = Pin<Box<dyn Future<Output = Result<Vec<remote_shell::types::Row>, remote_shell::error::StoreError>> + Send>>;
+
+
+/// The device peer of an asset: tenant and asset in, the peer entry of the map snapshot in force out.
+pub type PeerFn = dyn Fn(&str, &str) -> Option<crate::claim_model::ClaimPeer> + Send + Sync;
+
+
+/// Publishes the one reply of a request: the platform wraps the NATS reply subject.
+pub type RespondFn = Box<dyn FnOnce(Vec<u8>) -> RespondFuture + Send>;
+
+
+pub type RespondFuture = Pin<Box<dyn Future<Output = Result<(), BoxError>> + Send>>;
+
+
+/// The refusals counted by reason word.
+pub type RefusalCounts = Mutex<BTreeMap<&'static str, u64>>;
+
+
+/// The pairs of the credential store, keyed by tenant and session id.
+pub type PairTable = Mutex<HashMap<(String, String), crate::claim_model::Pair>>;
