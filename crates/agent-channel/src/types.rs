@@ -230,7 +230,11 @@ pub type PackageStream = Pin<Box<dyn Stream<Item = io::Result<Vec<u8>>> + Send>>
 
 
 /// Opens the package of a validated lowercase SHA-256 hex digest; called only after the grammar check and a free fetch slot.
-pub type PackageSource = fn(&str) -> Result<PackageStream, PackageRefusal>;
+pub type PackageSource = Box<dyn Fn(&str) -> Result<PackageStream, PackageRefusal> + Send + Sync>;
+
+
+/// The gateway-wide fetch cap, a plain read called under the slot lock at each slot open; 0 refuses every fetch.
+pub type FetchCapFn = Box<dyn Fn() -> usize + Send + Sync>;
 
 
 pub type SharedPackages = Arc<PackagesState>;

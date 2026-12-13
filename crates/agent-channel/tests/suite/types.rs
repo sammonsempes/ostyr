@@ -1,7 +1,9 @@
+use agent_channel::error::{AppError, FetchError};
 use agent_channel::model::Identity;
 use agent_channel::proto::ShellFrame;
 use std::error::Error;
 use std::sync::{Arc, Mutex};
+use tokio::task::JoinHandle;
 use tonic::Status;
 
 
@@ -21,3 +23,9 @@ pub type RelayCalls = Arc<Mutex<Vec<RelayCall>>>;
 
 
 pub type Stored = Arc<Mutex<Vec<(Identity, u64)>>>;
+
+
+pub type Outcome = Result<(usize, String), FetchError>;
+
+
+pub type ServerHandle = JoinHandle<Result<(), AppError>>;
