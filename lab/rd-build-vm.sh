@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Usage: rd-build-vm.sh <archive> <rust-tarball> <work-dir>      (inside the rd-build VM, as the lab user with sudo, copied by the setup script)
-# Order: pinned Ubuntu packages, the build user rdbuild (no sudo, no group, mode 0700 home), Rust, the superproject at the pinned commit through the proxy, the tree compared with the archive, hbb_common at its
+# Usage: rd-build-vm.sh <archive> <rust-tarball> <work-dir> <debs-dir>      (inside the rd-build VM, as the lab user with sudo, copied by the setup script)
+# Order: pinned Ubuntu packages (the GCC 13 toolchain from the pinned snapshot .debs, F148), the build user rdbuild (no sudo, no group, mode 0700 home), Rust, the superproject at the pinned commit through the proxy, the tree compared with the archive, hbb_common at its
 # gitlink only, `cargo fetch --locked`. Every check names its path or package and exits non-zero. RD_BUILD_PINS and RD_BUILD_SOURCE_TREE exist for the tests of the checks.
 set -euo pipefail
 
@@ -10,11 +10,12 @@ readonly HBB_COMMON_PATH="libs/hbb_common"
 readonly RUST_PREFIX="/opt/rust"
 readonly BUILD_USER="rdbuild"
 readonly BUILD_HOME="/home/rdbuild"
-readonly USAGE="usage: rd-build-vm.sh <archive> <rust-tarball> <work-dir>"
+readonly USAGE="usage: rd-build-vm.sh <archive> <rust-tarball> <work-dir> <debs-dir>"
 
 archive="${1:?$USAGE}"
 rust_tarball="${2:?$USAGE}"
 work="${3:?$USAGE}"
+debs_directory="${4:?$USAGE}"
 # shellcheck source=rd-build-pins.env
 source "$PINS"
 
@@ -35,7 +36,12 @@ proxy_from_environment() {
 }
 
 install_packages() {
-    local entry name version candidate
+    local entry name version candidate pool_path digest deb_files=()
+    for entry in "${RD_DEBS[@]}"; do
+        read -r name version pool_path digest <<<"$entry"
+        check_digest "$debs_directory/$(basename "$pool_path")" "$digest"
+        deb_files+=("$debs_directory/$(basename "$pool_path")")
+    done
     sudo apt-get update -o DPkg::Lock::Timeout=600 >/dev/null
     for entry in "${RD_PACKAGES[@]}"; do
         name="${entry%%=*}"
@@ -44,7 +50,12 @@ install_packages() {
         [[ "$candidate" == "$version" ]] || die "package $name: candidate '$candidate' differs from the pin '$version'"
     done
     sudo DEBIAN_FRONTEND=noninteractive timeout "$COMMAND_TIMEOUT_SECONDS" apt-get install -y -o DPkg::Lock::Timeout=600 \
-        git build-essential pkg-config cmake curl xz-utils ca-certificates "${RD_PACKAGES[@]}" >/dev/null
+        --allow-downgrades "${deb_files[@]}" git build-essential pkg-config cmake curl xz-utils ca-certificates "${RD_PACKAGES[@]}" >/dev/null
+    for entry in "${RD_DEBS[@]}"; do
+        read -r name version pool_path digest <<<"$entry"
+        [[ "$(dpkg-query -W -f='${Version}' "$name")" == "$version" ]] || die "package $name is not installed at the snapshot version $version"
+        echo "ok   snapshot package $name $version"
+    done
     for entry in "${RD_PACKAGES[@]}"; do
         name="${entry%%=*}"
         version="${entry#*=}"

@@ -20,6 +20,8 @@ readonly REQUIRED=(
     'readonly BUILD_DIR_NAME="b"'
     'readonly BUILD_RUNS=(1 2)'
     'check_series'
+    'check_toolchain_packages "before the builds"'
+    'is at $installed, the pin is $version'
     'git -C "$dir/$patch_dir" apply --check "$patch_copy"'
     'git -C "$dir/$patch_dir" apply "$patch_copy"'
     'readonly SERIES_LINE_PATTERN='
@@ -389,6 +391,20 @@ yuv_pc_mutant() {
     ! yuv_pc_ok "$scratch/libyuv.pc"
 }
 report yuv_pc_mutant
+toolchain_case() {
+    local installed="$1" expect="$2" pins="$scratch/toolchain-pins.env" harness="$scratch/toolchain-harness.sh" message
+    printf 'RD_DEBS=("gcc-13 13.3.0-6ubuntu2~24.04.1 pool/x.deb 00")\nRD_PACKAGES=(nasm=2.16.01-1build1)\n' >"$pins"
+    {
+        echo "source $pins; source $ENDPOINT_DIR/build-lib.sh"
+        echo "dpkg-query() { [[ \"\$3\" == gcc-13 ]] && printf '%s' '$installed' || printf '%s' 2.16.01-1build1; }"
+        echo 'check_toolchain_packages harness'
+    } >"$harness"
+    if message="$(bash "$harness" 2>&1)"; then [[ "$expect" == pass ]]; else [[ "$expect" == "fail:"* && "$message" == *"${expect#fail:}"* ]]; fi
+}
+toolchain_pinned_passes() { toolchain_case 13.3.0-6ubuntu2~24.04.1 pass; }
+report toolchain_pinned_passes
+toolchain_moved_refused_by_name() { toolchain_case 13.3.0-6ubuntu2~24.04.2 fail:'package gcc-13 is at 13.3.0-6ubuntu2~24.04.2, the pin is 13.3.0-6ubuntu2~24.04.1'; }
+report toolchain_moved_refused_by_name
 residuals_named() {
     grep -q 'libvpx9, libaom3, libyuv0' "$ENDPOINT_DIR/README.md" && grep -q 'unpinned' "$ENDPOINT_DIR/README.md" &&
         grep -q 'for that build path only' "$ENDPOINT_DIR/README.md" && grep -q '/home/rdbuild/b/' "$ENDPOINT_DIR/README.md"

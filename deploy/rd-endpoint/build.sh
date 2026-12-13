@@ -130,6 +130,7 @@ rm -f "$out_dir/rustdesk"
 stage="$(mktemp -d "$HOME/.rd-stage.XXXXXX")"
 trap on_exit EXIT
 check_build_user
+check_toolchain_packages "before the builds"
 check_clean_tree
 series_args=()
 check_series
