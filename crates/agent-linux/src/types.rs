@@ -383,3 +383,7 @@ pub const DEDUP_KEY_BYTES: usize = 32;
 
 /// The key of a dedup group.
 pub type DedupKey = [u8; DEDUP_KEY_BYTES];
+
+
+/// Judges a directory of the drain chain from its owner, its mode and the account uid.
+pub type DirectoryJudge = fn(u32, u32, u32) -> Option<Fault>;
