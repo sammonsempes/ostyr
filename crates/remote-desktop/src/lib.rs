@@ -16,6 +16,8 @@ pub mod heartbeat;
 pub mod keys;
 pub mod model;
 pub mod pair;
+#[cfg(unix)]
+pub mod peer_map;
 pub mod replay;
 pub mod sign;
 pub mod token;
