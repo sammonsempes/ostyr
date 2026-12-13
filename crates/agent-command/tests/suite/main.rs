@@ -1,6 +1,7 @@
 mod cli;
 mod common;
 mod desktop;
+mod desktop_claim;
 mod keys;
 mod lookalike;
 mod openshell;

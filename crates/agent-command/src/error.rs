@@ -234,3 +234,70 @@ pub enum CliError {
     #[error("cannot write: {0}")]
     Io(#[from] io::Error),
 }
+
+
+/// Fixed texts: no field of a claim or a reply is ever echoed.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ClaimError {
+    #[error("the claim is larger than the maximum")]
+    TooLarge,
+    #[error("the claim does not start with its tag")]
+    Tag,
+    #[error("a claim field has an invalid length")]
+    FieldLength,
+    #[error("the claim holds bytes after its signature")]
+    TrailingBytes,
+    #[error("the claim consent word is invalid")]
+    Consent,
+    #[error("the claim tenant is invalid")]
+    Tenant,
+    #[error("the claim agent is invalid")]
+    Agent,
+    #[error("the claim session id is invalid")]
+    SessionId,
+    #[error("the claim text is not UTF-8")]
+    Text,
+}
+
+
+/// Every failure to open a grant is `Open`: the cause is never told apart.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum SealError {
+    #[error("cannot draw random bytes")]
+    Random,
+    #[error("the claim cannot be used: {0}")]
+    Claim(#[from] ClaimError),
+    #[error("the grant is invalid")]
+    Grant,
+    #[error("cannot seal the grant")]
+    Seal,
+    #[error("cannot open the grant")]
+    Open,
+}
+
+
+#[derive(Debug, Error)]
+pub enum ReplyError {
+    #[error("the reply is larger than the maximum")]
+    TooLarge,
+    #[error("the reply does not start with its tag")]
+    Tag,
+    #[error("the reply is malformed: {0}")]
+    Field(#[from] ClaimError),
+    #[error("the reply signer failed")]
+    Signer,
+    #[error("the reply signature has the wrong length")]
+    SignatureLength,
+    #[error("the reply key is not the one of the order")]
+    KeyId,
+    #[error("the reply key is unknown")]
+    UnknownKey,
+    #[error("the reply key is refused: {0}")]
+    Key(#[from] CommandError),
+    #[error("the reply is not for this claim")]
+    Mismatch,
+    #[error("the reply is not for this session")]
+    Session,
+    #[error("the reply was issued outside the claim window")]
+    IssuedAt,
+}

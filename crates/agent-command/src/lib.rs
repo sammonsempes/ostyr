@@ -3,6 +3,7 @@
 pub mod action;
 pub mod cli;
 pub mod codec;
+pub mod desktop_claim;
 pub mod error;
 pub mod keys;
 pub mod lookalike;
