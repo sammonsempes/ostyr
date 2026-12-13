@@ -1,6 +1,8 @@
 //! Records shared with the kernel programs; the byte layouts are listed in the crate rules file.
 
+use crate::sample::{SAMPLE_RECORD_BYTES, SAMPLE_RECORD_KIND};
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 
 pub const EXEC_HEADER_WORDS: usize = 12;
@@ -54,6 +56,57 @@ pub const STATUS_UNLINKED: u32 = 4;
 pub const RECORD_WORDS: usize = LEGACY_EXEC_WORDS;
 
 
+pub const CONNECT_RECORD_KIND: u32 = 4;
+
+
+pub const CONNECT_HEADER_WORDS: usize = 10;
+
+
+pub const CONNECT_ADDRESS_BYTES: usize = 16;
+
+
+pub const CONNECT_RECORD_BYTES: usize = CONNECT_HEADER_WORDS * WORD_BYTES + COMM_BYTES + CONNECT_ADDRESS_BYTES;
+
+
+pub const AF_INET: u32 = 2;
+
+
+pub const AF_INET6: u32 = 10;
+
+
+pub const STATUS_ADDR_SHORT: u32 = 1;
+
+
+pub const STATUS_ADDR_READ_ERROR: u32 = 4;
+
+
+pub const CONNECT_ERRNO_MAX: u32 = 4095;
+
+
+/// The socket address family of a connect record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConnectFamily {
+    Inet,
+    Inet6,
+}
+
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConnectRecord {
+    pub pid: u32,
+    pub uid: u32,
+    pub family: ConnectFamily,
+    pub destination: Option<SocketAddr>,
+    pub addr_short: bool,
+    pub addr_read_error: bool,
+    pub errno: u32,
+    pub monotonic_ns: u64,
+    pub net_namespace: u32,
+    pub socket_type: u32,
+    pub comm: String,
+}
+
+
 /// What the kernel could say about the executed file name.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FilenameStatus {
@@ -102,6 +155,17 @@ pub enum DecodeError {
     FileWrongKind { got: u32 },
     FileUnknownStatus { got: u32 },
     ExecUnknownStatus { got: u32 },
+    ConnectWrongSize { got: usize },
+    ConnectWrongKind { got: u32 },
+    ConnectUnknownFamily { got: u32 },
+    ConnectBadPort { got: u32 },
+    ConnectUnknownStatus { got: u32 },
+    ConnectBadErrno { got: u32 },
+    ConnectDirtyAddress,
+    SampleWrongSize { got: usize },
+    SampleWrongKind { got: u32 },
+    SampleReservedSet { got: u32 },
+    SampleUnknownStatus { got: u32 },
 }
 
 
@@ -113,6 +177,20 @@ impl std::fmt::Display for DecodeError {
             DecodeError::FileWrongKind { got } => write!(formatter, "file record has kind {got}, expected {FILE_RECORD_KIND}"),
             DecodeError::FileUnknownStatus { got } => write!(formatter, "file record has unknown status bits {got}"),
             DecodeError::ExecUnknownStatus { got } => write!(formatter, "exec record has unknown filename status {got}"),
+            DecodeError::ConnectWrongSize { got } => write!(formatter, "connect record has {got} bytes, expected {CONNECT_RECORD_BYTES}"),
+            DecodeError::ConnectWrongKind { got } => write!(formatter, "connect record has kind {got}, expected {CONNECT_RECORD_KIND}"),
+            DecodeError::ConnectUnknownFamily { got } => write!(formatter, "connect record has unknown family {got}"),
+            DecodeError::ConnectBadPort { got } => write!(formatter, "connect record has port {got}, above 65535"),
+            DecodeError::ConnectUnknownStatus { got } => write!(formatter, "connect record has unknown status bits {got}"),
+            DecodeError::ConnectBadErrno { got } => write!(formatter, "connect record has errno {got}, above {CONNECT_ERRNO_MAX}"),
+            DecodeError::ConnectDirtyAddress => write!(
+                formatter,
+                "connect record has a nonzero port or address byte where the kernel zeroes them"
+            ),
+            DecodeError::SampleWrongSize { got } => write!(formatter, "sample record has {got} bytes, expected {SAMPLE_RECORD_BYTES}"),
+            DecodeError::SampleWrongKind { got } => write!(formatter, "sample record has kind {got}, expected {SAMPLE_RECORD_KIND}"),
+            DecodeError::SampleReservedSet { got } => write!(formatter, "sample record has reserved word {got}, expected zero"),
+            DecodeError::SampleUnknownStatus { got } => write!(formatter, "sample record has unknown status bits {got}"),
         }
     }
 }
@@ -205,6 +283,79 @@ pub fn decode_file(bytes: &[u8]) -> Result<FileRecord, DecodeError> {
         mount_namespace,
         path: escape_comm(rest),
     })
+}
+
+
+/// Decodes one connect record: exactly 72 bytes (read at most that, whatever the slice length); the destination is `None` exactly when the kernel flagged a short or unreadable sockaddr, and the zeroed fields are checked; the stored address is never normalised.
+pub fn decode_connect(bytes: &[u8]) -> Result<ConnectRecord, DecodeError> {
+    let wrong_size = DecodeError::ConnectWrongSize { got: bytes.len() };
+    let mut rest = bytes;
+    let mut words = [[0u8; WORD_BYTES]; CONNECT_HEADER_WORDS];
+    let mut comm = [0u8; COMM_BYTES];
+    let mut address = [0u8; CONNECT_ADDRESS_BYTES];
+    words
+        .iter_mut()
+        .try_for_each(|word| rest.read_exact(word))
+        .and_then(|()| rest.read_exact(&mut comm))
+        .and_then(|()| rest.read_exact(&mut address))
+        .map_err(|_| wrong_size)?;
+    rest.is_empty().then_some(()).ok_or(wrong_size)?;
+    let [kind, pid, uid, family_word, port_word, status_word, ns_low, ns_high, net_namespace, socket_type] = words.map(u32::from_le_bytes);
+    (kind == CONNECT_RECORD_KIND)
+        .then_some(())
+        .ok_or(DecodeError::ConnectWrongKind { got: kind })?;
+    let family = match family_word {
+        AF_INET => Ok(ConnectFamily::Inet),
+        AF_INET6 => Ok(ConnectFamily::Inet6),
+        other => Err(DecodeError::ConnectUnknownFamily { got: other }),
+    }?;
+    let port = u16::try_from(port_word).map_err(|_| DecodeError::ConnectBadPort { got: port_word })?;
+    let status = status_word & u32::from(u16::MAX);
+    let errno = status_word >> u16::BITS;
+    (status & !(STATUS_ADDR_SHORT | STATUS_ADDR_READ_ERROR) == 0)
+        .then_some(())
+        .ok_or(DecodeError::ConnectUnknownStatus { got: status })?;
+    (errno <= CONNECT_ERRNO_MAX)
+        .then_some(())
+        .ok_or(DecodeError::ConnectBadErrno { got: errno })?;
+    let has_address = status == 0;
+    let [first, second, third, fourth, tail @ ..] = address;
+    let dirty = match (has_address, family) {
+        (false, _) => port != 0 || address.iter().any(|byte| *byte != 0),
+        (true, ConnectFamily::Inet) => tail.iter().any(|byte| *byte != 0),
+        (true, ConnectFamily::Inet6) => false,
+    };
+    (!dirty).then_some(()).ok_or(DecodeError::ConnectDirtyAddress)?;
+    let destination = match (has_address, family) {
+        (false, _) => None,
+        (true, ConnectFamily::Inet) => Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(first, second, third, fourth)), port)),
+        (true, ConnectFamily::Inet6) => Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(address)), port)),
+    };
+    Ok(ConnectRecord {
+        pid,
+        uid,
+        family,
+        destination,
+        addr_short: status & STATUS_ADDR_SHORT != 0,
+        addr_read_error: status & STATUS_ADDR_READ_ERROR != 0,
+        errno,
+        monotonic_ns: u64::from(ns_low) | (u64::from(ns_high) << u32::BITS),
+        net_namespace,
+        socket_type,
+        comm: escape_comm(&comm),
+    })
+}
+
+
+/// The destination IP with an IPv4-mapped IPv6 address read as the IPv4 address it reaches; the stored field is never changed.
+pub fn connect_destination_ip(record: &ConnectRecord) -> Option<IpAddr> {
+    record.destination.map(|destination| destination.ip().to_canonical())
+}
+
+
+/// The kernel time of a connect record, for the limiter.
+pub fn connect_time(record: &ConnectRecord) -> u64 {
+    record.monotonic_ns
 }
 
 

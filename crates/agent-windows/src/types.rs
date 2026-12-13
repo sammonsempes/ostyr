@@ -129,3 +129,7 @@ pub type LockFn = fn(&std::fs::File) -> Result<(), std::fs::TryLockError>;
 
 /// The release of sys-windows, or a test double.
 pub type ReleaseFn = fn() -> Result<sys_windows::isolation_types::ReleaseOutcome, sys_windows::isolation_types::IsolationError>;
+
+
+/// The judged terminate of sys-windows, or a test double.
+pub type TerminateFn = fn(u32, &sys_windows::types::ExpectedProcess) -> sys_windows::types::KillOutcome;

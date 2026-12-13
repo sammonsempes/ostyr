@@ -445,6 +445,13 @@ pub async fn run_agent(
 }
 
 
+/// Refuses an empty release version before any file is read or any dial is made.
+pub fn require_version(version: &str) -> Result<(), AppError> {
+    let refusal = version.is_empty().then_some(AppError::EmptyVersion);
+    refusal.map_or(Ok(()), Err)
+}
+
+
 /// Runs the command stream and the event delivery; the key, keys file and TLS files are read through `readers` before any dial.
 pub async fn run_agent_with(
     file: &AgentFile,
@@ -455,6 +462,7 @@ pub async fn run_agent_with(
     memory: &Arc<ResetMemory>,
     readers: &FileReaders,
 ) -> Result<AgentOutcome, AppError> {
+    require_version(executors.version)?;
     let addresses = endpoint_addresses(file)?;
     let log = Arc::new(open_file_log(&file.audit_file)?);
     let keys = Arc::new(open_engine(

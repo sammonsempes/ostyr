@@ -64,8 +64,20 @@ pub const ISOLATE_WFP_SECONDS: u64 = 2 * ADMIN_ORDER_SECONDS;
 pub const RANGE_READ_SECONDS: u64 = 10;
 
 
+/// The wait of `terminate_judged` after `TerminateProcess`, in seconds (pinned to sys-windows `KILL_WAIT_MILLIS` by a test).
+pub const KILL_WAIT_SECONDS: u64 = 3;
+
+
+/// The judge of a `Kill` in flight at a stop (open, identity and image reads on one handle), bounded here.
+pub const KILL_JUDGE_SECONDS: u64 = 7;
+
+
+/// A `Kill` in flight at a stop: the judge plus the wait for the victim to end.
+pub const KILL_ORDER_SECONDS: u64 = KILL_JUDGE_SECONDS + KILL_WAIT_SECONDS;
+
+
 /// How long a stop may stay pending, the figure `run_service` and the runtime shutdown use; `computed_stop_budget` recomputes it.
-pub const MAX_STOP_PENDING_MILLIS: u64 = 440_000;
+pub const MAX_STOP_PENDING_MILLIS: u64 = 450_000;
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,6 +159,7 @@ pub fn computed_stop_budget() -> Duration {
         + Duration::from_secs(ADMIN_ORDER_SECONDS)
         + Duration::from_secs(ISOLATE_WFP_SECONDS)
         + Duration::from_secs(RANGE_READ_SECONDS)
+        + Duration::from_secs(KILL_ORDER_SECONDS)
 }
 
 

@@ -1,6 +1,7 @@
 pg_settings: /etc/ostyr/oncall-pg.yaml
 label: compose
 audit_file: /var/lib/ostyr-oncall/audit.log
+heartbeat_file: /run/ostyr-heartbeat/oncall
 source:
   tenants: [default]
   max_per_poll: 100

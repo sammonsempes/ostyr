@@ -8,3 +8,4 @@ interval_seconds: 3600
 deadline_seconds: 10
 max_depth: 8
 max_paths: 10000
+heartbeat_file: /run/ostyr-heartbeat/attackpaths

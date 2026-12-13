@@ -1,3 +1,4 @@
+use crate::codec::{deserialize_signature, serialize_signature};
 use crate::types::SaveFn;
 use core_config::reload::ReloadEngine;
 use ed25519_dalek::VerifyingKey;
@@ -71,7 +72,43 @@ pub const SENSITIVE_ACTION_NAMES: &[&str] = &[
 
 
 /// Kinds that only a key scoped to exactly that one kind may sign.
-pub const EXCLUSIVE_ACTIONS: &[&str] = &["open_shell", "open_desktop"];
+pub const EXCLUSIVE_ACTIONS: &[&str] = &["open_shell", "open_desktop", "update", "change_policy"];
+
+
+/// Largest agent package an `Update` may name: 128 MiB.
+pub const MAX_PACKAGE_BYTES: u64 = 134_217_728;
+
+
+/// Largest `ChangePolicy` text in bytes.
+pub const MAX_POLICY_BYTES: usize = 16_384;
+
+
+/// Largest `ChangePolicy` version: the platform's bigint.
+pub const MAX_POLICY_VERSION: u64 = i64::MAX as u64;
+
+
+/// An Ed25519 signature, carried raw (no length prefix) in `Update`.
+pub const RELEASE_SIGNATURE_BYTES: usize = 64;
+
+
+/// Half of a release signature: the widest array serde derives.
+pub const SIGNATURE_HALF_BYTES: usize = 32;
+
+
+/// `MAJOR.MINOR.PATCH`.
+pub const VERSION_PARTS: usize = 3;
+
+
+/// 999 999 999 is the largest version part.
+pub const MAX_VERSION_DIGITS: usize = 9;
+
+
+/// Bytes a policy never holds besides tab, CR and non-ASCII: YAML tags, anchors, aliases, block scalars, backslash escapes.
+pub const FORBIDDEN_POLICY_BYTES: &[u8] = b"!&*\\|>";
+
+
+/// Merge key and document markers.
+pub const FORBIDDEN_POLICY_SEQUENCES: [&str; 3] = ["<<", "---", "..."];
 
 
 pub const DESKTOP_SESSION_ID_HEX: usize = 32;
@@ -154,9 +191,14 @@ pub enum Action {
     },
     Update {
         version: String,
+        sha256: String,
+        size: u64,
+        #[serde(serialize_with = "serialize_signature", deserialize_with = "deserialize_signature")]
+        release_signature: [u8; RELEASE_SIGNATURE_BYTES],
     },
     Uninstall,
     ChangePolicy {
+        version: u64,
         policy: String,
     },
     InstallUpdates {

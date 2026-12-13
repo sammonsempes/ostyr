@@ -19,13 +19,7 @@ const DEADLINE: u64 = 1_700_000_300;
 const SHORT_DEADLINE: u64 = 5;
 
 
-const UPDATE_TAG: u8 = 5;
-
-
 const UNINSTALL_TAG: u8 = 6;
-
-
-const CHANGE_POLICY_TAG: u8 = 7;
 
 
 const INSTALL_TAG: u8 = 8;
@@ -96,11 +90,7 @@ fn a_routine_key_cannot_issue_patch_actions() -> TestResult {
 
 #[test]
 fn envelopes_encoded_before_the_change_still_decode() -> TestResult {
-    let old_update: Action = decode_exact(&[UPDATE_TAG, 1, b'1'])?;
-    assert_eq!(old_update, Action::Update { version: "1".to_owned() });
     assert_eq!(decode_exact::<Action>(&[UNINSTALL_TAG])?, Action::Uninstall);
-    let old_policy: Action = decode_exact(&[CHANGE_POLICY_TAG, 1, b'p'])?;
-    assert_eq!(old_policy, Action::ChangePolicy { policy: "p".to_owned() });
     assert_eq!(postcard::to_stdvec(&Action::Uninstall)?, vec![UNINSTALL_TAG]);
     assert_eq!(
         postcard::to_stdvec(&Action::Reboot {

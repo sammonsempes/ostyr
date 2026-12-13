@@ -1,9 +1,9 @@
 use crate::error::CliError;
-use crate::model::{Action, Command, KeyClass, PackageSelection, RebootPolicy, Verifier};
+use crate::model::{Action, Command, KeyClass, PackageSelection, RebootPolicy, Verifier, RELEASE_SIGNATURE_BYTES};
 use crate::sign::{memory_signer, new_nonce, sign_command};
 use crate::types::FillFn;
 use crate::verify::{action_name, verify_command};
-use data_encoding::HEXLOWER;
+use data_encoding::{HEXLOWER, HEXLOWER_PERMISSIVE};
 use ed25519_dalek::{SigningKey, SECRET_KEY_LENGTH};
 use std::io::{BufRead, Write};
 use std::time::{Duration, SystemTimeError};
@@ -54,8 +54,8 @@ pub fn parse_action(name: &str, parameter: Option<&str>) -> Result<Action, CliEr
         "isolate" => Ok(Action::Isolate),
         "uninstall" => Ok(Action::Uninstall),
         "run_script" => Ok(Action::RunScript { script: text }),
-        "update" => Ok(Action::Update { version: text }),
-        "change_policy" => Ok(Action::ChangePolicy { policy: text }),
+        "update" => parse_update(&text),
+        "change_policy" => parse_change_policy(&text),
         "install_updates" => parse_install_updates(&text),
         "reboot" => parse_reboot(&text),
         "open_shell" => parse_open_shell(&text),
@@ -80,6 +80,50 @@ pub fn parse_digits(text: &str) -> Result<u64, CliError> {
         Err(CliError::Number)
     }
 }
+
+
+/// `<version>,<sha256>,<size>,<signature-hex>`: the signature is 128 lowercase hex characters, the other fields are checked at sign.
+pub fn parse_update(text: &str) -> Result<Action, CliError> {
+    match text.split(',').collect::<Vec<&str>>().as_slice() {
+        [version, sha256, size, signature] => Ok(Action::Update {
+            version: (*version).to_owned(),
+            sha256: (*sha256).to_owned(),
+            size: parse_digits(size)?,
+            release_signature: <[u8; RELEASE_SIGNATURE_BYTES]>::try_from(HEXLOWER.decode(signature.as_bytes())?.as_slice())
+                .map_err(|_| CliError::Parameter("update signature must be 64 bytes"))?,
+        }),
+        _ => Err(CliError::Parameter("update takes <version>,<sha256>,<size>,<signature-hex>")),
+    }
+}
+
+
+/// `<version>,<policy>`: the policy is everything after the first comma, so commas stay literal; it is percent-decoded (`%0A` is a newline, `%25` a `%`, `%2C` a comma).
+pub fn parse_change_policy(text: &str) -> Result<Action, CliError> {
+    let (version, policy) = text
+        .split_once(',')
+        .ok_or(CliError::Parameter("change_policy takes <version>,<policy>"))?;
+    Ok(Action::ChangePolicy {
+        version: parse_digits(version)?,
+        policy: percent_decode(policy)?,
+    })
+}
+
+
+/// Every `%` must be followed by two hexadecimal digits; the result must be UTF-8.
+pub fn percent_decode(text: &str) -> Result<String, CliError> {
+    let mut segments = text.split('%');
+    let head = segments.next().map_or_else(Vec::new, |first| first.as_bytes().to_vec());
+    let bytes = segments.try_fold(head, |mut decoded, segment| {
+        let (code, rest) = segment.split_at_checked(PERCENT_DIGITS).ok_or(CliError::Percent)?;
+        decoded.extend(HEXLOWER_PERMISSIVE.decode(code.as_bytes())?);
+        decoded.extend_from_slice(rest.as_bytes());
+        Ok::<Vec<u8>, CliError>(decoded)
+    })?;
+    String::from_utf8(bytes).map_err(|_| CliError::Percent)
+}
+
+
+pub const PERCENT_DIGITS: usize = 2;
 
 
 /// `<sha256>,<size>,<path>`; the path is last and taken whole.

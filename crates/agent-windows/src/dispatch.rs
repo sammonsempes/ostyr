@@ -2,14 +2,18 @@
 
 use crate::agent_file::platform_openers;
 use crate::install::hex_text;
-use crate::isolation::{apply_order, isolate_order, isolation_head, joined, prepare, IsolationEnv, REASON_AUDIT_UNAVAILABLE};
+use crate::isolation::{
+    apply_order, isolate_order, isolation_head, joined, prepare, IsolationEnv, REASON_AUDIT_UNAVAILABLE, REASON_WORKER_LOST,
+    REASON_WORKER_UNAVAILABLE,
+};
 use crate::outcome::{result_of, write_outcome, OutcomeSink};
 use crate::settings::{alphabet_text, parse_settings, settings_path, validate_settings, MAX_SETTINGS_BYTES};
-use crate::types::{LastIsolate, OpenFn, Settled, StatusFn};
+use crate::types::{LastIsolate, OpenFn, Settled, StatusFn, TerminateFn};
 use agent_channel::blocking::start_on_thread;
+use agent_channel::error::BlockingError;
 use agent_channel::model::{CommandKind, ExecuteRefusal};
 use agent_channel::types::ExecuteFn;
-use agent_command::model::KeyClass;
+use agent_command::model::{Action, Command, KeyClass};
 use core_audit::log::{append_declared, AuditLog};
 use core_audit::model::{NewEntry, Outcome};
 use core_config::reload::{reload_entry, ReloadContext};
@@ -18,7 +22,9 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use sys_windows::process_judge::{outcome_code, outcome_word, NIL_BOOT_ID};
 use sys_windows::service_plan::executable_digest;
+use sys_windows::types::{ExpectedProcess, KillOutcome};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use tokio::sync::{Mutex, Notify};
@@ -72,12 +78,25 @@ pub const STARTED_ACTION: &str = "command.isolate.started";
 pub const STARTED_RESULT: &str = "started";
 
 
-/// The two actions this agent runs itself.
+/// The thread name of the `Kill` terminate call.
+pub const KILL_THREAD: &str = "kill-terminate";
+
+
+/// The process a `Kill` order names: its id and creation time in Unix milliseconds; the boot id is checked at admission and never carried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KillTarget {
+    pub process_id: u32,
+    pub start_millis: u64,
+}
+
+
+/// The actions this agent runs itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdminKind {
     Ping,
     CollectStatus,
     Isolate,
+    Kill(KillTarget),
 }
 
 
@@ -101,7 +120,23 @@ pub struct AdminEnv {
     pub restart: Arc<Notify>,
     pub last_isolate: Mutex<LastIsolate>,
     pub outcomes: Arc<OutcomeSink>,
+    pub terminate: TerminateFn,
 }
+
+
+/// Off Windows no process can be judged or ended: a fixed non-`Killed` outcome.
+#[cfg(not(windows))]
+pub fn process_missing_terminate(_process_id: u32, _expected: &ExpectedProcess) -> KillOutcome {
+    KillOutcome::OpenFailed(0)
+}
+
+
+#[cfg(windows)]
+pub const TERMINATE_FN: TerminateFn = sys_windows::process_native::terminate_judged;
+
+
+#[cfg(not(windows))]
+pub const TERMINATE_FN: TerminateFn = process_missing_terminate;
 
 
 pub fn kind_name(kind: AdminKind) -> &'static str {
@@ -109,6 +144,7 @@ pub fn kind_name(kind: AdminKind) -> &'static str {
         AdminKind::Ping => "ping",
         AdminKind::CollectStatus => "collect_status",
         AdminKind::Isolate => "isolate",
+        AdminKind::Kill(_) => "kill",
     }
 }
 
@@ -119,6 +155,7 @@ pub fn command_kind(kind: AdminKind) -> CommandKind {
         AdminKind::Ping => CommandKind::Ping,
         AdminKind::CollectStatus => CommandKind::CollectStatus,
         AdminKind::Isolate => CommandKind::Isolate,
+        AdminKind::Kill(_) => CommandKind::Kill,
     }
 }
 
@@ -153,6 +190,85 @@ pub fn admin_execute_fn(queue: Sender<AdminOrder>, kind: AdminKind) -> Box<Execu
             },
         )
     })
+}
+
+
+/// The target of a verified `Kill` command: only a nil boot id (a Windows device has none) is admitted, any other command is `Invalid`; nothing of the id is logged.
+pub fn kill_target(command: &Command) -> Result<KillTarget, ExecuteRefusal> {
+    match &command.action {
+        Action::Kill {
+            process_id,
+            start_ticks,
+            boot_id,
+        } if boot_id == NIL_BOOT_ID => Ok(KillTarget {
+            process_id: *process_id,
+            start_millis: *start_ticks,
+        }),
+        _ => {
+            let sequence = command.sequence;
+            warn!(kind = "kill", sequence, "kill command refused at admission");
+            Err(ExecuteRefusal::Invalid)
+        }
+    }
+}
+
+
+/// The executor of `Kill`: it checks the target, queues the order and returns at once.
+pub fn kill_execute_fn(queue: Sender<AdminOrder>) -> Box<ExecuteFn<'static>> {
+    Box::new(move |command| {
+        let target = kill_target(&command)?;
+        queue_order(
+            &queue,
+            AdminOrder {
+                kind: AdminKind::Kill(target),
+                key_class: command.key_class,
+                sequence: command.sequence,
+                issued_at: command.issued_at,
+            },
+        )
+    })
+}
+
+
+/// The settled result of one terminate answer: `Ok` only for `Killed`, else the fixed word; a system code is logged as a number only.
+pub fn kill_settled(process_id: u32, outcome: &KillOutcome) -> Settled {
+    let word = outcome_word(outcome);
+    let code = outcome_code(outcome);
+    if let Some(number) = code {
+        warn!(process_id, number, word, "kill refused with a system code");
+    }
+    match outcome {
+        KillOutcome::Killed => (Ok(process_id.to_string()), None),
+        _ => (Err(word), None),
+    }
+}
+
+
+/// The reason of a kill thread that did not give an answer: none ran, or the state is unknown; never `ok`, never retried.
+pub fn kill_blocked(failure: &BlockingError) -> &'static str {
+    match failure {
+        BlockingError::Unavailable { .. } => REASON_WORKER_UNAVAILABLE,
+        BlockingError::Lost => REASON_WORKER_LOST,
+    }
+}
+
+
+/// Judges and ends the process on its own named thread (the wait is up to `KILL_WAIT_MILLIS`), once.
+pub async fn kill_order(env: &AdminEnv, target: KillTarget) -> Settled {
+    let terminate = env.terminate;
+    let process_id = target.process_id;
+    let expected = ExpectedProcess {
+        start_millis: target.start_millis,
+        boot_id: NIL_BOOT_ID.to_owned(),
+    };
+    let started = start_on_thread(env.isolation.spawn, KILL_THREAD, move || terminate(process_id, &expected));
+    match joined(started).await {
+        Ok(outcome) => kill_settled(process_id, &outcome),
+        Err(failure) => {
+            error!(%failure, process_id, "the kill did not finish");
+            (Err(kill_blocked(&failure)), None)
+        }
+    }
 }
 
 
@@ -229,6 +345,7 @@ pub async fn run_settled(env: &AdminEnv, order: AdminOrder) -> Settled {
             }
         }
         AdminKind::Isolate => isolate_order(&env.isolation).await,
+        AdminKind::Kill(target) => kill_order(env, target).await,
     }
 }
 
@@ -246,6 +363,10 @@ pub fn command_entry(context: &ReloadContext, order: AdminOrder, outcome: &Resul
         Ok(text) => ("ok", None, Some(text.clone())),
         Err(fixed) => ("failed", Some(*fixed), None),
     };
+    let justification = match order.kind {
+        AdminKind::Kill(target) => Some(target.process_id.to_string()),
+        AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Isolate => status,
+    };
     let base = reload_entry(
         context,
         if reason.is_none() { Outcome::Success } else { Outcome::Failure },
@@ -255,7 +376,7 @@ pub fn command_entry(context: &ReloadContext, order: AdminOrder, outcome: &Resul
         action: format!("command.{kind}"),
         target: format!("sequence {}", order.sequence),
         request_id: format!("command-{kind}-{}", order.sequence),
-        justification: status,
+        justification,
         parameters: std::iter::once(("result", result))
             .chain(reason.map(|fixed| ("reason", fixed)))
             .chain(filters.map(|state| ("filters", state)))
@@ -326,7 +447,7 @@ pub async fn settle_isolate(env: &AdminEnv, order: AdminOrder) {
 pub async fn settle_order(env: &AdminEnv, order: AdminOrder) {
     match order.kind {
         AdminKind::Isolate => settle_isolate(env, order).await,
-        AdminKind::Ping | AdminKind::CollectStatus => finish_order(env, order, run_settled(env, order).await).await,
+        AdminKind::Ping | AdminKind::CollectStatus | AdminKind::Kill(_) => finish_order(env, order, run_settled(env, order).await).await,
     }
 }
 

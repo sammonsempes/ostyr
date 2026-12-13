@@ -14,6 +14,7 @@ use crate::metrics::run_metrics;
 use crate::model::{JournalEnv, LinuxFile, MetricsEnv, PackageEnv, Paths, StateDir, Totals, UpdateEnv, LINUX_MODULE, NFT_PATH, SYSTEMCTL_PATH};
 use crate::nft::run_nft;
 use crate::packages::{run_packages, MAX_PACKAGE_EVENTS_PER_RUN, PACKAGES_COUNTER_SUFFIX};
+use crate::policy::spool_policy_refused;
 use crate::quarantine::{production_quarantine_env, protected_files};
 use crate::reboot::production_reboot_env;
 use crate::run::run_source;
@@ -40,6 +41,7 @@ use agent_shell::queue::{gated_execute_fn, new_slot, shell_execute_fn};
 use agent_shell::session::{attach_fn, run_shell_worker_with, shell_queue};
 use core_audit::log::open_file_log;
 use core_config::load::load_file;
+use core_config::reload::current_config;
 use core_config::watch::watch_files;
 use patch_inventory::limits::default_limits;
 use std::future::Future;
@@ -180,6 +182,7 @@ pub async fn run_linux_with(
     let paths = source_paths(&file, &agent, spawn);
     let stop_env = production_stop_env(paths.spool.clone(), Arc::clone(&paths.lock), now_text);
     announce(Path::new(SYSTEM_ROOT), &paths.spool, &paths.lock, read_bounded, now_seconds())?;
+    spool_policy_refused(current_config(&reloadable).policy_refused, &paths.spool, &paths.lock)?;
     let source = async {
         run_source(&shared, &paths, line_limit(&agent), max_polls, pause)
             .await

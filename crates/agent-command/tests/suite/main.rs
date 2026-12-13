@@ -10,4 +10,5 @@ mod quarantine;
 mod scope;
 mod sign;
 mod store;
+mod update_policy;
 mod verify;

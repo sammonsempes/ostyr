@@ -386,6 +386,7 @@ fn accept_command(_command: Command) -> Result<(), ExecuteRefusal> {
 fn accepting_pings() -> Executors<'static> {
     Executors {
         ping: Some(&accept_command),
+        version: TEST_VERSION,
         ..Executors::default()
     }
 }
@@ -549,6 +550,7 @@ async fn a_restart_request_ends_the_run_without_failure_and_keeps_the_spool() ->
     restart.notify_one();
     let executors = Executors {
         restart: Some(&restart),
+        version: TEST_VERSION,
         ..Executors::default()
     };
     let dirs = open_spool_dirs_with(&agent, accept_any_acl)?;
@@ -1772,9 +1774,17 @@ fn a_supported_action_without_its_executor_and_every_other_action_is_refused_and
             boot_id: "0a1b2c3d-4e5f-6789-abcd-ef0123456789".to_owned(),
         },
         Action::RunScript { script: "s".to_owned() },
-        Action::Update { version: "1".to_owned() },
+        Action::Update {
+            version: "1.0.0".to_owned(),
+            sha256: String::new(),
+            size: 1,
+            release_signature: [0; agent_command::model::RELEASE_SIGNATURE_BYTES],
+        },
         Action::Uninstall,
-        Action::ChangePolicy { policy: "p".to_owned() },
+        Action::ChangePolicy {
+            version: 1,
+            policy: "p".to_owned(),
+        },
         Action::InstallUpdates {
             packages: agent_command::model::PackageSelection::AllAllowed,
             reboot: agent_command::model::RebootPolicy::Never,

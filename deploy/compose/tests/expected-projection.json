@@ -323,6 +323,19 @@
         }
       },
       "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "3h2m25s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "file-age",
+          "/run/ostyr-heartbeat/attackpaths",
+          "150"
+        ],
+        "timeout": "5s"
+      },
       "image": "ostyr-platform:local",
       "networks": {
         "default": null
@@ -344,6 +357,9 @@
         "no-new-privileges:true"
       ],
       "stop_grace_period": "1m0s",
+      "tmpfs": [
+        "/run/ostyr-heartbeat:uid=65522,gid=65522,mode=0700,size=64k"
+      ],
       "user": "65522:65522",
       "volumes": [
         {
@@ -378,6 +394,19 @@
         }
       },
       "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "12h6m30s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "file-age",
+          "/run/ostyr-heartbeat/certs",
+          "905"
+        ],
+        "timeout": "5s"
+      },
       "image": "ostyr-platform:local",
       "networks": {
         "default": null
@@ -425,6 +454,9 @@
       ],
       "security_opt": [
         "no-new-privileges:true"
+      ],
+      "tmpfs": [
+        "/run/ostyr-heartbeat:uid=65524,gid=65524,mode=0700,size=64k"
       ],
       "user": "65524:65524",
       "volumes": [
@@ -863,6 +895,19 @@
         }
       },
       "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "3h14m55s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "file-age",
+          "/run/ostyr-heartbeat/grc",
+          "845"
+        ],
+        "timeout": "5s"
+      },
       "image": "ostyr-platform:local",
       "networks": {
         "default": null
@@ -884,6 +929,9 @@
         "no-new-privileges:true"
       ],
       "stop_grace_period": "12m35s",
+      "tmpfs": [
+        "/run/ostyr-heartbeat:uid=65523,gid=65523,mode=0700,size=64k"
+      ],
       "user": "65523:65523",
       "volumes": [
         {
@@ -926,6 +974,19 @@
         }
       },
       "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "45h2m45s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "file-age",
+          "/run/ostyr-heartbeat/hunt",
+          "5165"
+        ],
+        "timeout": "5s"
+      },
       "image": "ostyr-platform:local",
       "networks": {
         "default": null
@@ -951,6 +1012,9 @@
         "no-new-privileges:true"
       ],
       "stop_grace_period": "1m35s",
+      "tmpfs": [
+        "/run/ostyr-heartbeat:uid=65521,gid=65521,mode=0700,size=64k"
+      ],
       "user": "65521:65521",
       "volumes": [
         {
@@ -989,6 +1053,19 @@
         }
       },
       "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "73h19m10s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "file-age",
+          "/run/ostyr-heartbeat/metricalerts",
+          "395"
+        ],
+        "timeout": "5s"
+      },
       "image": "ostyr-platform:local",
       "networks": {
         "default": null
@@ -1012,6 +1089,9 @@
       ],
       "security_opt": [
         "no-new-privileges:true"
+      ],
+      "tmpfs": [
+        "/run/ostyr-heartbeat:uid=65527,gid=65527,mode=0700,size=64k"
       ],
       "user": "65527:65527",
       "volumes": [
@@ -1210,6 +1290,19 @@
         }
       },
       "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "12h3m10s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "file-age",
+          "/run/ostyr-heartbeat/oncall",
+          "2875"
+        ],
+        "timeout": "5s"
+      },
       "image": "ostyr-platform:local",
       "networks": {
         "default": null
@@ -1231,6 +1324,9 @@
         "no-new-privileges:true"
       ],
       "stop_grace_period": "40s",
+      "tmpfs": [
+        "/run/ostyr-heartbeat:uid=65520,gid=65520,mode=0700,size=64k"
+      ],
       "user": "65520:65520",
       "volumes": [
         {
@@ -1453,6 +1549,19 @@
         }
       },
       "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "9h6m55s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "file-age",
+          "/run/ostyr-heartbeat/playbooks",
+          "645"
+        ],
+        "timeout": "5s"
+      },
       "image": "ostyr-platform:local",
       "networks": {
         "default": null
@@ -1472,6 +1581,9 @@
       ],
       "security_opt": [
         "no-new-privileges:true"
+      ],
+      "tmpfs": [
+        "/run/ostyr-heartbeat:uid=65533,gid=65533,mode=0700,size=64k"
       ],
       "user": "65533:65533",
       "volumes": [

@@ -122,6 +122,7 @@ pub struct Follower {
     pub state: FollowState,
     pub counts: Counts,
     pub pending: Vec<Converted>,
+    pub unstored: Vec<Converted>,
     pub waiting: Vec<Converted>,
     pub key: RoundKey,
     pub source: SourceHealth,
@@ -338,7 +339,53 @@ pub fn collect(path: &Path, follower: &mut Follower, limits: &Limits) -> Result<
 }
 
 
-/// One round: the new leases (or the ones a failed round left pending) go to the history, then the unknown MACs to the alerts. `now` is Unix seconds.
+/// What the alert step of a round stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlertsDone {
+    pub alerts: usize,
+    pub loss_alerts: usize,
+    pub inserted: usize,
+}
+
+
+/// The lookup, the plan and the inserts for `waiting` then `pending`; on success `waiting` and the round key move, on any failure nothing moves.
+pub async fn alert_step(
+    exec: alerts::types::Executor<'_, '_>,
+    scope: &TenantScope,
+    known: &KnownDevices,
+    follower: &mut Follower,
+    now: i64,
+) -> Result<AlertsDone, RoundError> {
+    let batch: Vec<Converted> = follower.waiting.iter().chain(follower.pending.iter()).cloned().collect();
+    let lookup = lookup_batch(exec, scope, &batch, &known.macs, !follower.waiting.is_empty()).await;
+    if lookup.failed {
+        Err(RoundError::LookupFailed)
+    } else {
+        let skipped: BTreeSet<String> = known.macs.union(&lookup.skip).cloned().collect();
+        let plan = plan_alerts(
+            scope,
+            &batch,
+            &skipped,
+            micros_of(now),
+            (&lookup.scan_order, &lookup.deferred),
+            &follower.key,
+        );
+        let device_inserted = store_unknown_device_alerts(exec, scope, &plan.alerts).await?;
+        let loss_stored = store_unknown_device_alerts(exec, scope, plan.loss.as_slice()).await?;
+        log_unstored_loss(plan.dropped, plan.loss.is_some(), loss_stored);
+        advance_cursor(exec, scope, &lookup).await;
+        follower.waiting = plan.waiting;
+        follower.key.round += 1;
+        Ok(AlertsDone {
+            alerts: plan.alerts.len(),
+            loss_alerts: loss_stored,
+            inserted: device_inserted + loss_stored,
+        })
+    }
+}
+
+
+/// One round: history, then alerts even if the history failed (its leases wait in `unstored`, never alerted twice); `now` is Unix seconds.
 pub async fn run_round(
     exec: alerts::types::Executor<'_, '_>,
     scope: &TenantScope,
@@ -346,45 +393,47 @@ pub async fn run_round(
     follower: &mut Follower,
     (path, limits, now): (&Path, &Limits, i64),
 ) -> Result<RoundReport, RoundError> {
-    if follower.pending.is_empty() {
+    let retrying = !follower.unstored.is_empty();
+    if follower.pending.is_empty() && !retrying {
         collect(path, follower, limits)?;
     }
-    if follower.pending.is_empty() && follower.waiting.is_empty() {
+    if follower.pending.is_empty() && follower.waiting.is_empty() && !retrying {
         Ok(RoundReport::default())
     } else {
-        let history = store_history(exec, scope, LOCAL_SOURCE, &HistorySettings::default(), now, &follower.pending).await?;
-        let batch: Vec<Converted> = follower.waiting.iter().chain(follower.pending.iter()).cloned().collect();
-        let lookup = lookup_batch(exec, scope, &batch, &known.macs, !follower.waiting.is_empty()).await;
-        if lookup.failed {
-            Err(RoundError::LookupFailed)
-        } else {
-            let skipped: BTreeSet<String> = known.macs.union(&lookup.skip).cloned().collect();
-            let plan = plan_alerts(
-                scope,
-                &batch,
-                &skipped,
-                micros_of(now),
-                (&lookup.scan_order, &lookup.deferred),
-                &follower.key,
-            );
-            let device_inserted = store_unknown_device_alerts(exec, scope, &plan.alerts).await?;
-            let loss_stored = store_unknown_device_alerts(exec, scope, plan.loss.as_slice()).await?;
-            log_unstored_loss(plan.dropped, plan.loss.is_some(), loss_stored);
-            let inserted = device_inserted + loss_stored;
-            advance_cursor(exec, scope, &lookup).await;
-            let leases = follower.pending.len();
-            follower.pending.clear();
-            follower.waiting = plan.waiting;
-            follower.key.round += 1;
-            Ok(RoundReport {
-                leases,
-                history,
-                alerts: plan.alerts.len(),
-                loss_alerts: loss_stored,
-                inserted,
-            })
+        let to_store = if retrying { &follower.unstored } else { &follower.pending };
+        let history = store_history(exec, scope, LOCAL_SOURCE, &HistorySettings::default(), now, to_store).await;
+        let alerted = alert_step(exec, scope, known, follower, now).await;
+        let leases = follower.pending.len();
+        match (history, alerted) {
+            (Ok(stored), Ok(done)) => {
+                follower.unstored.clear();
+                follower.pending.clear();
+                Ok(RoundReport {
+                    leases,
+                    history: stored,
+                    alerts: done.alerts,
+                    loss_alerts: done.loss_alerts,
+                    inserted: done.inserted,
+                })
+            }
+            (Ok(_stored), Err(failure)) => {
+                follower.unstored.clear();
+                Err(failure)
+            }
+            (Err(failure), Ok(_done)) => {
+                follower.unstored.append(&mut follower.pending);
+                warn_unstored(follower.unstored.len());
+                Err(RoundError::from(failure))
+            }
+            (Err(failure), Err(_refused)) => Err(RoundError::from(failure)),
         }
     }
+}
+
+
+/// The leases the history refused stay in memory, at most one poll, and are stored first next round.
+pub fn warn_unstored(unstored: usize) {
+    warn!(unstored, "dhcp history failed, the alerts ran, the leases wait for the history");
 }
 
 
@@ -785,7 +834,8 @@ pub async fn serve(
         };
         log_round(&outcome);
         log_counts(&counts_delta(&before, &follower.counts));
-        conclude_round(&mut heartbeat, &record, follower.source);
+        let history_failed = matches!(outcome, Err(RoundError::History(_)));
+        conclude_round(&mut heartbeat, &record, follower.source, history_failed);
         stopped = match interrupted {
             Some(signalled) => Some(signalled),
             None => {
@@ -804,11 +854,11 @@ pub async fn serve(
 }
 
 
-/// At stop the waiting list and the leases a failed round left pending are in memory only: the MACs in them are dropped, and their numbers are logged.
+/// At stop the waiting list and the leases a failed round left pending are in memory only: the MACs in them are dropped, and their numbers are logged, the leases a failed history left in `unstored` too.
 pub fn log_waiting_at_stop(follower: &Follower) {
-    let (waiting, pending) = (follower.waiting.len(), follower.pending.len());
-    if waiting + pending > 0 {
-        warn!(waiting, pending, "dhcp service stopping, the waiting unknown MACs are dropped");
+    let (waiting, pending, unstored) = (follower.waiting.len(), follower.pending.len(), follower.unstored.len());
+    if waiting + pending + unstored > 0 {
+        warn!(waiting, pending, unstored, "dhcp service stopping, the waiting unknown MACs are dropped");
     }
 }
 

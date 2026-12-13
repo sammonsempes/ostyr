@@ -3,7 +3,7 @@ pub mod types;
 
 use agent_command::cli::log_dispatch;
 use agent_command::keys::open_keys_engine;
-use agent_command::model::{Action, Command, KeyClass, Sequences, TrustedKeys, Verifier, NONCE_LENGTH};
+use agent_command::model::{Action, Command, KeyClass, Sequences, TrustedKeys, Verifier, NONCE_LENGTH, RELEASE_SIGNATURE_BYTES};
 use agent_command::sign::{memory_signer, sign_command};
 use agent_command::verify::open_verifier_with;
 use core_audit::log::{append, genesis_log, owner_only};
@@ -236,4 +236,31 @@ pub fn setup() -> Result<Setup, Box<dyn std::error::Error>> {
         engine,
         verifier,
     })
+}
+
+
+pub const UPDATE_SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+
+pub const UPDATE_SIZE: u64 = 4_096;
+
+
+pub const PLACEHOLDER_SIGNATURE: [u8; RELEASE_SIGNATURE_BYTES] = [0xAB; RELEASE_SIGNATURE_BYTES];
+
+
+pub fn update_action() -> Action {
+    Action::Update {
+        version: "1.2.3".to_owned(),
+        sha256: UPDATE_SHA256.to_owned(),
+        size: UPDATE_SIZE,
+        release_signature: PLACEHOLDER_SIGNATURE,
+    }
+}
+
+
+pub fn policy_action() -> Action {
+    Action::ChangePolicy {
+        version: 1,
+        policy: "settings:\n  interval: 30\n".to_owned(),
+    }
 }

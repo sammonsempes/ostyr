@@ -1,5 +1,6 @@
 use crate::defender::{DEFAULT_DEFENDER_INTERVAL_SECONDS, MIN_DEFENDER_INTERVAL_SECONDS};
 use crate::model::{Channel, KNOWN_CHANNELS, MAX_EVENTS_PER_POLL, MAX_OUTPUT_BYTES, POLL_INTERVAL_SECONDS, QUERY_DEADLINE_SECONDS};
+use crate::policy::{apply_policy, combined_fingerprint, policy_path, policy_refusal, read_policy, ABSENT_DIGEST};
 use crate::types::{Fingerprint, SharedObserved};
 use crate::winget::{DEFAULT_UPDATES_INTERVAL_SECONDS, MAX_UPDATES_INTERVAL_SECONDS, MIN_UPDATES_INTERVAL_SECONDS};
 use agent_channel::spool_dirs::accept_any_entries;
@@ -90,6 +91,8 @@ pub struct Settings {
     pub deadline_seconds: u64,
     pub max_spool_bytes: u64,
     pub audit_file: Option<String>,
+    #[serde(skip)]
+    pub policy_sha256: Option<String>,
 }
 
 
@@ -105,6 +108,7 @@ impl Default for Settings {
             deadline_seconds: QUERY_DEADLINE_SECONDS,
             max_spool_bytes: DEFAULT_MAX_SPOOL_BYTES,
             audit_file: None,
+            policy_sha256: None,
         }
     }
 }
@@ -265,21 +269,55 @@ pub fn judged_read(path: &Path, check: &EntryCheck) -> Result<Vec<u8>, ConfigErr
 }
 
 
-/// `observed_load` that judges `check` before every read: a refusal is remembered like a bad file (one log and audit until the entry or the file changes).
+/// The settings file alone and the overlay laid over it; a refused overlay is a word, not an error.
+#[derive(Debug)]
+pub struct Layers {
+    pub base: Settings,
+    pub overlay: Result<Settings, &'static str>,
+}
+
+
+/// `observed_load` that judges `check` before every read: a refusal is remembered like a bad file (one log and audit until the entry or the file changes); a refused overlay refuses the load.
 pub fn observed_load_with(path: &Path, observed: &Mutex<Observed>, check: &EntryCheck) -> Result<Settings, ConfigError> {
+    observed_layers(path, observed, check).and_then(|layers| layers.overlay.map_err(policy_refusal))
+}
+
+
+/// The start load: a refused overlay is named and the settings file alone is used.
+pub fn observed_start_load(path: &Path, observed: &Mutex<Observed>, check: &EntryCheck) -> Result<(Settings, Option<&'static str>), ConfigError> {
+    observed_layers(path, observed, check).map(|layers| match layers.overlay {
+        Ok(merged) => (merged, None),
+        Err(word) => (layers.base, Some(word)),
+    })
+}
+
+
+/// Both files read once each, the fingerprint of those very bytes recorded, then the base parsed and the overlay laid over it.
+pub fn observed_layers(path: &Path, observed: &Mutex<Observed>, check: &EntryCheck) -> Result<Layers, ConfigError> {
     let read = judged_read(path, check);
-    let seen: Fingerprint = read.as_ref().map(Vec::clone).map_err(ToString::to_string);
+    let overlay_read = read_policy(&policy_path(path), check);
+    let seen: Fingerprint = read
+        .as_ref()
+        .map(|bytes| combined_fingerprint(bytes, &overlay_read))
+        .map_err(ToString::to_string);
     let mut state = observation(observed);
     state.bytes = Some(seen.clone());
     state.file_fault = false;
     if state.refused.as_ref() == Some(&seen) {
-        Ok(state.good.clone())
+        Ok(Layers {
+            base: state.good.clone(),
+            overlay: Ok(state.good.clone()),
+        })
     } else {
         state.refused = None;
         let file = path.display().to_string();
         let parsed = read.and_then(|bytes| parse_settings(&alphabet_text(&bytes, &file)?, &file));
-        state.file_fault = parsed.is_err();
-        parsed
+        let layers = parsed.map(|base| Layers {
+            overlay: overlay_read.and_then(|found| found.map_or_else(|| Ok(base.clone()), |text| apply_policy(base.clone(), &text))),
+            base,
+        });
+        state.file_fault = layers.as_ref().map_or(true, |loaded| loaded.overlay.is_err());
+        layers
     }
 }
 
@@ -380,6 +418,7 @@ pub fn settings_state(settings: &Settings) -> ConfigState {
         ("deadline_seconds", settings.deadline_seconds.to_string()),
         ("max_spool_bytes", settings.max_spool_bytes.to_string()),
         ("audit_file", settings.audit_file.as_deref().unwrap_or("").to_owned()),
+        ("policy_sha256", settings.policy_sha256.as_deref().unwrap_or(ABSENT_DIGEST).to_owned()),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value))

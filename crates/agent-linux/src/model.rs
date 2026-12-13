@@ -801,6 +801,23 @@ pub struct LinuxFile {
     pub credentials_path: PathBuf,
     #[serde(default)]
     pub fim: Option<FimFile>,
+    #[serde(skip)]
+    pub policy_sha256: Option<String>,
+    #[serde(skip)]
+    pub policy_refused: Option<&'static str>,
+}
+
+
+/// The `policy.yaml` overlay: exactly the live sections that name no path and no program, each optional; a section present replaces the same section whole.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyFile {
+    pub settings: Option<SourceSettings>,
+    pub sensor: Option<SensorSettings>,
+    pub updates: Option<UpdateSettings>,
+    pub packages: Option<PackagesSettings>,
+    pub metrics: Option<MetricsSettings>,
+    pub exec_probe: Option<ExecProbeSettings>,
 }
 
 

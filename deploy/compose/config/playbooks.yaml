@@ -10,3 +10,4 @@ poll_interval_seconds: 5
 page_size: 50
 max_matches_per_alert: 4
 max_trace_events: 1000
+heartbeat_file: /run/ostyr-heartbeat/playbooks

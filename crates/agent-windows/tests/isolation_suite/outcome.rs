@@ -87,6 +87,7 @@ fn site() -> Result<Site, Box<dyn std::error::Error>> {
             restart: Arc::new(tokio::sync::Notify::new()),
             last_isolate: tokio::sync::Mutex::new(None),
             outcomes: isolation::sink_at(&spool),
+            terminate: agent_windows::dispatch::TERMINATE_FN,
         },
         log_path,
         spool,

@@ -1,7 +1,7 @@
 use crate::common::types::TestResult;
 use crate::common::{
-    command, engine_at, key_entry, public_hex, replace_file, routine_envelope, sensitive_command, sensitive_envelope, setup, signing_key,
-    verifier_with, NOW, SEED_LENGTH, SENSITIVE_ID, SENSITIVE_SEED,
+    command, engine_at, key_entry, policy_action, public_hex, replace_file, routine_envelope, sensitive_command, sensitive_envelope, setup,
+    signing_key, update_action, verifier_with, NOW, SEED_LENGTH, SENSITIVE_ID, SENSITIVE_SEED,
 };
 use agent_command::action::{valid_session_id, valid_shell_reference, valid_shell_subject, validate_action};
 use agent_command::cli::{parse_action, write_signed};
@@ -284,7 +284,7 @@ fn open_shell_is_sensitive_exclusive_and_named() -> TestResult {
     assert!(action_is_sensitive(&action));
     assert_eq!(action_name(&action), "open_shell");
     assert!(ACTION_NAMES.contains(&"open_shell") && SENSITIVE_ACTION_NAMES.contains(&"open_shell"));
-    assert_eq!(EXCLUSIVE_ACTIONS, ["open_shell", "open_desktop"]);
+    assert_eq!(EXCLUSIVE_ACTIONS, ["open_shell", "open_desktop", "update", "change_policy"]);
     Ok(())
 }
 
@@ -334,9 +334,9 @@ fn every_action_name_maps_to_exactly_one_variant() -> TestResult {
             boot_id: "0a1b2c3d-4e5f-6789-abcd-ef0123456789".to_owned(),
         },
         Action::RunScript { script: "s".to_owned() },
-        Action::Update { version: "1".to_owned() },
+        update_action(),
         Action::Uninstall,
-        Action::ChangePolicy { policy: "p".to_owned() },
+        policy_action(),
         Action::InstallUpdates {
             packages: PackageSelection::AllAllowed,
             reboot: RebootPolicy::Never,

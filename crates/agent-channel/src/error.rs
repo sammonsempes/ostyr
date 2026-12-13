@@ -314,6 +314,8 @@ pub enum AppError {
     Address(#[from] std::net::AddrParseError),
     #[error("relay_listen must differ from listen")]
     RelayListenEqualsListen,
+    #[error("the agent version is empty: the caller must pass its release version")]
+    EmptyVersion,
     #[error("agent file endpoint {index} is refused: {reason}")]
     Endpoint { index: usize, reason: EndpointFault },
     #[error("agent file lists {count} relays, at most {max} are allowed")]
