@@ -134,8 +134,8 @@ fn the_seed_is_read_with_or_without_a_final_newline() -> Result<(), Box<dyn Erro
     let dir = tempdir()?;
     let with_newline = seed_file(dir.path(), "a.seed", &format!("{}\n", seed_hex(SEED_BYTE)))?;
     let without = seed_file(dir.path(), "b.seed", &seed_hex(SEED_BYTE))?;
-    assert_eq!(read_seed(&with_newline)?.as_slice(), &[SEED_BYTE; SEED_LENGTH]);
-    assert_eq!(read_seed(&without)?.as_slice(), &[SEED_BYTE; SEED_LENGTH]);
+    assert_eq!(read_seed(&with_newline, Role::Routine)?.as_slice(), &[SEED_BYTE; SEED_LENGTH]);
+    assert_eq!(read_seed(&without, Role::Routine)?.as_slice(), &[SEED_BYTE; SEED_LENGTH]);
     Ok(())
 }
 
@@ -155,8 +155,8 @@ fn a_malformed_seed_is_refused_with_one_fixed_text() -> Result<(), Box<dyn Error
         format!("{}g", marker.chars().take(SEED_TOO_SHORT).collect::<String>()),
     ];
     bad.iter().try_for_each(|text| {
-        let error = decode_seed(&mut text.as_bytes()).err().ok_or("accepted")?;
-        assert!(matches!(error, PairError::Format), "{error}");
+        let error = decode_seed(&mut text.as_bytes(), Role::Routine).err().ok_or("accepted")?;
+        assert!(matches!(error, PairError::Format(Role::Routine)), "{error}");
         let shown = chain(&error);
         assert!(!shown.contains(&marker) && !shown.contains(&marker.to_uppercase()), "{shown}");
         assert!(shown.contains("commands.routine_seed_file"));
@@ -167,7 +167,7 @@ fn a_malformed_seed_is_refused_with_one_fixed_text() -> Result<(), Box<dyn Error
 
 #[test]
 fn a_failing_read_is_a_named_error() -> Result<(), Box<dyn Error>> {
-    let error = decode_seed(&mut Broken).err().ok_or("accepted")?;
+    let error = decode_seed(&mut Broken, Role::Routine).err().ok_or("accepted")?;
     assert!(matches!(error, PairError::Read(_)), "{error}");
     assert!(chain(&error).contains("commands.routine_seed_file"));
     Ok(())
@@ -184,7 +184,7 @@ fn a_seed_file_the_service_may_not_trust_is_refused_before_reading() -> Result<(
     let directory = dir.path().join("dir.seed");
     fs::create_dir(&directory)?;
     [readable, link, directory, dir.path().join("missing.seed")].iter().try_for_each(|path| {
-        let error = read_seed(path).err().ok_or("accepted")?;
+        let error = read_seed(path, Role::Routine).err().ok_or("accepted")?;
         assert!(matches!(error, PairError::Open(_)), "{error}");
         assert!(!chain(&error).contains(&seed_hex(SEED_BYTE)));
         Ok::<(), Box<dyn Error>>(())
@@ -206,7 +206,7 @@ fn the_pair_loads_only_when_the_key_checks_pass_and_never_prints_the_seed() -> R
     let displayed = format!("{loaded:?} {:?} {:#?}", pair_state(&loaded), loaded.signing_key);
     assert!(!displayed.contains(&decimal), "{displayed}");
     assert!(!displayed.contains(&base64), "{displayed}");
-    let seed_errors = [PairError::Format, PairError::Key(KeyRefusal::UnknownKey)];
+    let seed_errors = [PairError::Format(Role::Routine), PairError::Key(KeyRefusal::UnknownKey)];
     seed_errors.iter().for_each(|error| {
         let text = format!("{error} {error:?}");
         assert!(!text.contains(&decimal) && !text.contains(&base64) && !text.contains(&seed_hex(SEED_BYTE)));
@@ -262,4 +262,21 @@ fn a_valid_swap_signs_with_the_new_key_and_a_refused_swap_keeps_the_old_one() ->
     assert_eq!(current.public_key, new.public_key);
     assert_eq!(current.key_id, "routine-2");
     Ok(())
+}
+
+
+#[test]
+fn a_format_refusal_names_the_slot_of_its_own_role() -> Result<(), Box<dyn Error>> {
+    [
+        (Role::Routine, "commands.routine_seed_file"),
+        (Role::Release, "commands.release_seed_file"),
+        (Role::Policy, "commands.policy_seed_file"),
+    ]
+    .iter()
+    .try_for_each(|(role, setting)| {
+        let error = decode_seed(&mut "zz".as_bytes(), *role).err().ok_or("accepted")?;
+        assert!(matches!(error, PairError::Format(found) if found == *role), "{error}");
+        assert!(error.to_string().starts_with(setting), "{error}");
+        Ok::<(), Box<dyn Error>>(())
+    })
 }
