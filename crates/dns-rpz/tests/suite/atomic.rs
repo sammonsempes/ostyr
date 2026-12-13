@@ -33,6 +33,41 @@ fn a_path_without_a_parent_is_an_error() -> TestResult {
 }
 
 
+#[cfg(unix)]
+const COUNTER_MODE: u32 = 0o600;
+
+
+#[cfg(unix)]
+const ZONE_MODE: u32 = 0o640;
+
+
+#[cfg(unix)]
+const MODE_BITS: u32 = 0o777;
+
+
+#[cfg(unix)]
+#[test]
+fn the_counter_style_file_is_private_and_the_zone_style_file_is_group_readable() -> TestResult {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = tempdir()?;
+    let counter = dir.path().join("counter");
+    let zone = dir.path().join("zone.db");
+    write_atomic(&counter, b"1\n")?;
+    dns_rpz::atomic::write_zone_atomic(&zone, b"z\n")?;
+    assert_eq!(fs::metadata(&counter)?.permissions().mode() & MODE_BITS, COUNTER_MODE);
+    assert_eq!(fs::metadata(&zone)?.permissions().mode() & MODE_BITS, ZONE_MODE);
+    let elsewhere = dir.path().join("elsewhere");
+    fs::write(&elsewhere, b"keep\n")?;
+    let link = dir.path().join("link.db");
+    symlink(&elsewhere, &link)?;
+    dns_rpz::atomic::write_zone_atomic(&link, b"new\n")?;
+    assert_eq!(fs::read_to_string(&elsewhere)?, "keep\n");
+    assert!(!fs::symlink_metadata(&link)?.file_type().is_symlink());
+    assert_eq!(fs::metadata(&link)?.permissions().mode() & MODE_BITS, ZONE_MODE);
+    Ok(())
+}
+
+
 #[test]
 fn a_directory_in_the_way_leaves_it_untouched_and_no_temporary_file() -> TestResult {
     let dir = tempdir()?;
