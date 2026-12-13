@@ -100,6 +100,8 @@ readonly SKIPS=(
     "agent-windows|the_production_admin_env_judges_the_settings_read|icacls is missing and C:\\ is user-owned under Wine"
     "agent-windows|a_lock_file_owned_by_the_runner_account_is_refused_at_start|icacls is missing and C:\\ is user-owned under Wine"
     "agent-windows|a_release_on_an_installer_site_without_a_lock_is_refused_and_creates_no_lock|icacls is missing and C:\\ is user-owned under Wine"
+    "core-config|example_binary_reports_errors_with_a_failure_code|Wine cannot spawn cargo run --example (Os code 6, Invalid handle)"
+    "core-config|example_binary_prints_display_and_exits_non_zero|Wine cannot spawn cargo run --example (Os code 6, Invalid handle)"
     "sys-windows|a_critical_system_process_is_never_killed|Wine runs no csrss.exe and aborts on the unimplemented IsProcessCritical"
     "sys-windows|a_matching_process_is_killed_and_the_wait_saw_it_end|Wine aborts on the unimplemented kernel32 IsProcessCritical"
     "sys-windows|the_agent_process_is_refused|Wine aborts on the unimplemented kernel32 IsProcessCritical"

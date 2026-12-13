@@ -19,9 +19,6 @@ const HANG_GUARD: Duration = Duration::from_secs(60);
 const MARKER: &str = "MARKER-OS-TEXT";
 
 
-const EAGAIN: i32 = 11;
-
-
 const WORKERS: usize = 2;
 
 
@@ -29,7 +26,7 @@ const OVER_THE_CAP: usize = MAX_RUNTIME_WORKERS + 1;
 
 
 fn refusing_spawn(_name: &'static str, _job: Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>> {
-    Err(io::Error::from_raw_os_error(EAGAIN))
+    Err(io::Error::from(io::ErrorKind::WouldBlock))
 }
 
 
@@ -108,7 +105,10 @@ fn a_failed_build_keeps_its_kind_with_fixed_text() -> TestResult {
     assert_eq!(failed.kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(failed.to_string(), "the runtime could not be built");
     assert!(!format!("{failed:?}").contains(MARKER));
-    assert_eq!(build_failure(io::Error::from_raw_os_error(EAGAIN)).kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(
+        build_failure(io::Error::from(io::ErrorKind::WouldBlock)).kind(),
+        io::ErrorKind::WouldBlock
+    );
     Ok(())
 }
 
