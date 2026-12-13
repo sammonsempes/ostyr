@@ -69,6 +69,7 @@ mod linux {
             writer: system_writer(),
             terminate: terminate_child,
             runner_uid: rustix::process::geteuid().as_raw(),
+            netns: None,
         };
         let spec = RunSpec {
             verified: &verified,
@@ -85,6 +86,7 @@ mod linux {
             params: &value,
             secrets: &[],
             scratch: None,
+            egress: None,
         };
         Ok(format!("{:?}", run_connector(&spec, &host)?))
     }

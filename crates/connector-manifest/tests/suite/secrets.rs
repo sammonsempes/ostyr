@@ -154,13 +154,13 @@ fn no_refusal_shows_a_secret_value_in_display_debug_or_a_source() -> TestResult 
 
 #[test]
 fn the_request_is_one_line_of_escaped_json_with_the_secrets_object() -> TestResult {
-    let none = encode_request("restart-service", "{\"a\":1}", &[])?;
+    let none = encode_request("restart-service", "{\"a\":1}", &[], None)?;
     assert_eq!(
         String::from_utf8(none.to_vec())?,
         "{\"action\":\"restart-service\",\"params\":{\"a\":1},\"secrets\":{}}\n"
     );
     let two = [secret("one", "va\"lue\\x"), secret("two", &format!("e{ESCAPE}\nz"))];
-    let request = encode_request("a", "null", &two)?;
+    let request = encode_request("a", "null", &two, None)?;
     assert_eq!(
         String::from_utf8(request.to_vec())?,
         "{\"action\":\"a\",\"params\":null,\"secrets\":{\"one\":\"va\\\"lue\\\\x\",\"two\":\"e\\u001b\\nz\"}}\n"
@@ -175,20 +175,20 @@ fn assert_zeroizing(_buffer: &Zeroizing<Vec<u8>>) {}
 
 #[test]
 fn the_request_buffer_is_zeroizing_and_never_grows_past_the_cap() -> TestResult {
-    assert_zeroizing(&encode_request("a", "null", &[])?);
+    assert_zeroizing(&encode_request("a", "null", &[], None)?);
     let room = MAX_REQUEST_BYTES - PREFIX.len() - SUFFIX.len();
     let exact = format!("\"{}\"", "x".repeat(room - QUOTES));
-    assert_eq!(encode_request("a", &exact, &[])?.len(), MAX_REQUEST_BYTES);
+    assert_eq!(encode_request("a", &exact, &[], None)?.len(), MAX_REQUEST_BYTES);
     let over = format!("\"{}\"", "x".repeat(room - QUOTES + 1));
     assert!(matches!(
-        encode_request("a", &over, &[]),
+        encode_request("a", &over, &[], None),
         Err(ConnectorError::RequestTooLarge { max: MAX_REQUEST_BYTES })
     ));
     let heavy: Vec<RunSecret> = (0..MAX_SECRETS)
         .map(|index| secret(&format!("s{index}"), &ESCAPE.to_string().repeat(MAX_SECRET_BYTES)))
         .collect();
     assert!(
-        matches!(encode_request("a", "null", &heavy), Err(ConnectorError::RequestTooLarge { .. })),
+        matches!(encode_request("a", "null", &heavy, None), Err(ConnectorError::RequestTooLarge { .. })),
         "16 maximal secrets of control characters overflow the cap"
     );
     Ok(())

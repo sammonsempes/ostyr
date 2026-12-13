@@ -63,4 +63,20 @@ pub type TerminateFn = fn(&mut std::process::Child) -> io::Result<()>;
 
 
 #[cfg(target_os = "linux")]
+pub type PrepareFn = fn(&OwnedFd, &str, &crate::pool::Lease) -> Result<OwnedFd, crate::error::ConnectorError>;
+
+
+#[cfg(target_os = "linux")]
 pub type HookFn = fn(BorrowedFd<'_>, &str);
+
+
+#[cfg(target_os = "linux")]
+pub type ResolveFn = std::sync::Arc<dyn Fn(&str) -> io::Result<Vec<std::net::IpAddr>> + Send + Sync>;
+
+
+#[cfg(target_os = "linux")]
+pub type ConnectFn = std::sync::Arc<dyn Fn(std::net::SocketAddr, std::time::Duration) -> io::Result<std::net::TcpStream> + Send + Sync>;
+
+
+#[cfg(target_os = "linux")]
+pub type SpawnThreadFn = fn(Box<dyn FnOnce() + Send + 'static>) -> io::Result<std::thread::JoinHandle<()>>;
