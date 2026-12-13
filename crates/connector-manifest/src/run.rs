@@ -5,7 +5,9 @@ use crate::model::{Runtime, Verified};
 use crate::package::io_at;
 use crate::reply::{parse_reply, Reply, MAX_REPLY_BYTES};
 use crate::scan::errno_error;
-use crate::types::{LaunchFn, NamerFn, SpawnFn, Started};
+pub use crate::secrets::MAX_REQUEST_BYTES;
+use crate::secrets::{check_secrets, encode_request, RunSecret};
+use crate::types::{LaunchFn, NamerFn, SpawnFn, Started, TerminateFn};
 use crate::writer::WriterHost;
 use core_config::trusted_dir::open_trusted_dir;
 use rustix::fs::{statat, AtFlags, FileType};
@@ -18,13 +20,11 @@ use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
-
-
-pub const MAX_REQUEST_BYTES: usize = 1_048_576;
+use zeroize::Zeroizing;
 
 
 pub const MAX_STDERR_BYTES: u64 = 65_536;
@@ -57,15 +57,31 @@ pub const PRLIMIT_PATH: &str = "/usr/bin/prlimit";
 pub const PYTHON_PATH: &str = "/usr/bin/python3";
 
 
-pub const PRLIMIT_ARGUMENTS: [&str; 5] = ["--as=8589934592", "--cpu=600", "--fsize=67108864", "--nofile=256", "--core=0"];
+pub const SETPRIV_PATH: &str = crate::kill::SETPRIV_PATH;
+
+
+pub const PRLIMIT_ARGUMENTS: [&str; 11] = [
+    "--as=8589934592",
+    "--cpu=600",
+    "--fsize=67108864",
+    "--nofile=256",
+    "--core=0",
+    "--nproc=256",
+    "--msgqueue=0",
+    "--memlock=0",
+    "--rtprio=0",
+    "--nice=0",
+    "--",
+];
 
 
 pub const PYTHON_ARGUMENTS: [&str; 2] = ["-I", "-B"];
 
 
-/// The program chain of a run: the gate shell, `prlimit` and the connector's runtime.
+/// The program chain of a run: the privilege-dropping `setpriv`, the gate shell, `prlimit` and the connector's runtime.
 #[derive(Debug, Clone)]
 pub struct Programs {
+    pub setpriv: PathBuf,
     pub shell: PathBuf,
     pub prlimit: PathBuf,
     pub python: PathBuf,
@@ -78,6 +94,7 @@ pub struct LaunchPlan {
     pub argv: Vec<OsString>,
     pub run_as: RunAs,
     pub directory: PathBuf,
+    pub setpriv: PathBuf,
 }
 
 
@@ -91,6 +108,7 @@ pub struct RunHost {
     pub namer: NamerFn,
     pub programs: Programs,
     pub writer: WriterHost,
+    pub terminate: TerminateFn,
     pub runner_uid: u32,
 }
 
@@ -106,6 +124,8 @@ pub struct RunSpec<'a> {
     pub deadline: Duration,
     pub action: &'a str,
     pub params: &'a RawValue,
+    pub secrets: &'a [RunSecret],
+    pub scratch: Option<&'a Path>,
 }
 
 
@@ -178,7 +198,7 @@ pub fn check_programs(spec: &RunSpec<'_>, host: &RunHost) -> Result<(), Connecto
         Runtime::Native => Some(&host.writer.program),
         Runtime::Python3 => Some(&host.programs.python),
     };
-    [&host.programs.shell, &host.programs.prlimit]
+    [&host.programs.setpriv, &host.programs.shell, &host.programs.prlimit, &host.kill.killer]
         .into_iter()
         .chain(runtime)
         .try_for_each(|program| check_program(program, ROOT_UID))
@@ -197,8 +217,8 @@ pub fn check_run_user(run_as: RunAs) -> Result<(), ConnectorError> {
 }
 
 
-/// `{"action": <name>, "params": <value>}` and a newline; the action is a manifest name (ASCII grammar), the params are raw JSON text already.
-pub fn build_request(spec: &RunSpec<'_>) -> Result<Vec<u8>, ConnectorError> {
+/// `{"action": <name>, "params": <value>, "secrets": {<name>: <value>}}` and a newline, in a zeroed buffer; the action is a manifest name (ASCII grammar), the params are raw JSON text already.
+pub fn build_request(spec: &RunSpec<'_>) -> Result<Zeroizing<Vec<u8>>, ConnectorError> {
     spec.verified
         .manifest
         .actions
@@ -208,10 +228,8 @@ pub fn build_request(spec: &RunSpec<'_>) -> Result<Vec<u8>, ConnectorError> {
         .ok_or_else(|| ConnectorError::UnknownAction {
             action: spec.action.chars().take(crate::scan::MAX_SHOWN_NAME_CHARS).collect(),
         })?;
-    let text = format!("{{\"action\":\"{}\",\"params\":{}}}\n", spec.action, spec.params.get());
-    (text.len() <= MAX_REQUEST_BYTES)
-        .then(|| text.into_bytes())
-        .ok_or(ConnectorError::RequestTooLarge { max: MAX_REQUEST_BYTES })
+    check_secrets(&spec.verified.manifest, spec.secrets)?;
+    encode_request(spec.action, spec.params.get(), spec.secrets)
 }
 
 
@@ -234,7 +252,8 @@ pub fn launch_plan(spec: &RunSpec<'_>, host: &RunHost, code: &CodeDir) -> Launch
     LaunchPlan {
         argv,
         run_as: spec.run_as,
-        directory: code.path.clone(),
+        directory: spec.scratch.map_or_else(|| code.path.clone(), Path::to_path_buf),
+        setpriv: host.programs.setpriv.clone(),
     }
 }
 
@@ -269,9 +288,15 @@ pub fn log_reaping(killed: io::Result<()>, waited: io::Result<ExitStatus>) {
 }
 
 
-/// A child that never got to run: killed and reaped, the cause is reported.
-pub fn abandon(mut child: Child, cause: io::Error) -> ConnectorError {
-    let killed = child.kill();
+/// `Child::kill`, injectable: a runner without `CAP_KILL` cannot signal a child of another uid.
+pub fn terminate_child(child: &mut Child) -> io::Result<()> {
+    child.kill()
+}
+
+
+/// A child that never got to run: its pipes are closed first (the gate shell then reads EOF and exits even when the kill is refused), then it is killed and reaped.
+pub fn abandon(mut child: Child, cause: io::Error, terminate: TerminateFn) -> ConnectorError {
+    let killed = terminate(&mut child);
     log_reaping(killed, child.wait());
     ConnectorError::Pipe(cause)
 }
@@ -411,13 +436,22 @@ pub fn start_child(host: &RunHost, plan: &LaunchPlan, leaf: BorrowedFd<'_>) -> R
     let mut command = (host.launch)(plan);
     command.env_clear().current_dir(&plan.directory);
     let mut child = (host.spawn)(&mut command).map_err(ConnectorError::Launch)?;
-    match (child.stdin.take(), child.stdout.take(), child.stderr.take()) {
-        (Some(stdin), Some(stdout), Some(stderr)) => match (host.cgroup.place)(leaf, child.id()) {
+    let piped_in = child.stdin.take();
+    let piped_out = child.stdout.take();
+    let piped_err = child.stderr.take();
+    match piped_in.zip(piped_out).zip(piped_err) {
+        Some(((stdin, stdout), stderr)) => match (host.cgroup.place)(leaf, child.id()) {
             Ok(()) => Ok((child, stdin, stdout, stderr)),
-            Err(error) => Err(abandon(child, error)),
+            Err(error) => Err(abandon_closed(child, (stdin, stdout, stderr), error, host.terminate)),
         },
-        _ => Err(abandon(child, io::Error::other("the child has no pipes"))),
+        None => Err(abandon(child, io::Error::other("the child has no pipes"), host.terminate)),
     }
+}
+
+
+pub fn abandon_closed(child: Child, pipes: (ChildStdin, ChildStdout, ChildStderr), cause: io::Error, terminate: TerminateFn) -> ConnectorError {
+    drop(pipes);
+    abandon(child, cause, terminate)
 }
 
 

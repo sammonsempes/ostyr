@@ -2,14 +2,18 @@ use crate::common::types::{Failure, TestResult};
 use crate::common::{key_file_text, signing_key, KEY_ID, NOT_AFTER, PUBLISHER, VALID_MANIFEST};
 use connector_manifest::code_dir::GATE_NAME;
 use connector_manifest::keys::parse_trusted_keys;
-use connector_manifest::kill::{sleep_poll, KillHost, KILL_POLLS, KILL_ROUNDS};
+use connector_manifest::kill::{sleep_poll, system_kill_host, KillHost, KILL_POLLS, KILL_ROUNDS};
 use connector_manifest::model::{Verified, MANIFEST_NAME};
 use connector_manifest::package::read_package;
-use connector_manifest::run::{check_program, spawn_piped, LaunchPlan, Programs, RunHost, RunSpec, PRLIMIT_PATH, PYTHON_PATH, SHELL_PATH};
+use connector_manifest::run::{
+    check_program, spawn_piped, terminate_child, LaunchPlan, Programs, RunHost, RunSpec, PRLIMIT_PATH, PYTHON_PATH, SETPRIV_PATH, SHELL_PATH,
+};
+use connector_manifest::secrets::RunSecret;
 use connector_manifest::verify::{sign_package, verify_package, write_signature};
 use connector_manifest::writer::system_writer;
 use script_library::cgroup::SYSTEM_CGROUP;
 use script_library::model::{Limits, RunAs};
+use secrecy::SecretString;
 use serde_json::value::RawValue;
 use std::fs;
 use std::io;
@@ -19,6 +23,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 use tempfile::TempDir;
+
+
+pub const TOKEN_NAME: &str = "token-file";
+
+
+pub const TOKEN_VALUE: &str = "fixture-token";
 
 
 pub const RUN_UID: u32 = 59_001;
@@ -61,6 +71,7 @@ pub struct Fixture {
     pub package: TempDir,
     pub code_root: TempDir,
     pub verified: Verified,
+    pub secrets: Vec<RunSecret>,
 }
 
 
@@ -105,6 +116,14 @@ pub fn own_cgroup_root() -> Result<ParentCgroup, Failure> {
 }
 
 
+pub fn token_secret(value: &str) -> RunSecret {
+    RunSecret {
+        name: TOKEN_NAME.to_owned(),
+        value: SecretString::from(value),
+    }
+}
+
+
 pub fn open_directory(directory: &TempDir) -> TestResult {
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(OPEN_MODE))?;
     Ok(())
@@ -133,6 +152,7 @@ pub fn fixture(entry: &str, runtime: &str, code: &[u8]) -> Result<Fixture, Failu
         package,
         code_root,
         verified,
+        secrets: vec![token_secret(TOKEN_VALUE)],
     })
 }
 
@@ -167,12 +187,14 @@ pub fn kill_host() -> KillHost {
         proc_root: PathBuf::from("/proc"),
         rounds: KILL_ROUNDS,
         polls: KILL_POLLS * POLL_FACTOR,
+        ..system_kill_host()
     }
 }
 
 
 pub fn system_programs() -> Programs {
     Programs {
+        setpriv: PathBuf::from(SETPRIV_PATH),
         shell: PathBuf::from(SHELL_PATH),
         prlimit: PathBuf::from(PRLIMIT_PATH),
         python: PathBuf::from(PYTHON_PATH),
@@ -199,6 +221,7 @@ pub fn host() -> RunHost {
         namer: generated_name,
         programs: system_programs(),
         writer: system_writer(),
+        terminate: terminate_child,
         runner_uid: runner_uid(),
     }
 }
@@ -229,6 +252,8 @@ pub fn spec<'a>(fixture: &'a Fixture, cgroup_root: &'a Path, deadline: Duration,
         deadline,
         action: "restart-service",
         params,
+        secrets: &fixture.secrets,
+        scratch: None,
     }
 }
 

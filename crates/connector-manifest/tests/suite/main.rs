@@ -10,11 +10,23 @@ mod manifest;
 #[cfg(target_os = "linux")]
 mod package;
 #[cfg(target_os = "linux")]
+mod pool;
+#[cfg(target_os = "linux")]
+mod pool_support;
+#[cfg(target_os = "linux")]
+mod pooled;
+#[cfg(target_os = "linux")]
 mod pumps;
 #[cfg(target_os = "linux")]
 mod reply;
 #[cfg(target_os = "linux")]
 mod run;
+#[cfg(target_os = "linux")]
+mod scratch;
+#[cfg(target_os = "linux")]
+mod secret_log;
+#[cfg(target_os = "linux")]
+mod secrets;
 #[cfg(target_os = "linux")]
 mod skeleton;
 #[cfg(target_os = "linux")]
