@@ -16,3 +16,6 @@ pub type FillFn = fn(&mut [u8]) -> Result<(), getrandom::Error>;
 
 
 pub type SignatureHalves = ([u8; SIGNATURE_HALF_BYTES], [u8; SIGNATURE_HALF_BYTES]);
+
+
+pub type ReleaseKeyId = String;
