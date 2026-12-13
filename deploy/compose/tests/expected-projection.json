@@ -759,6 +759,19 @@
         }
       },
       "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "2m5s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "file-age",
+          "/run/ostyr-heartbeat/detection",
+          "262"
+        ],
+        "timeout": "5s"
+      },
       "image": "ostyr-platform:local",
       "networks": {
         "default": null
@@ -782,6 +795,9 @@
       ],
       "security_opt": [
         "no-new-privileges:true"
+      ],
+      "tmpfs": [
+        "/run/ostyr-heartbeat:uid=65526,gid=65526,mode=0700,size=64k"
       ],
       "user": "65526:65526",
       "volumes": [
@@ -820,6 +836,19 @@
       "entrypoint": null,
       "environment": {
         "RUST_LOG": "info"
+      },
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "2m5s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "file-age",
+          "/run/ostyr-heartbeat/gateway",
+          "125"
+        ],
+        "timeout": "5s"
       },
       "image": "ostyr-platform:local",
       "networks": {
@@ -861,6 +890,9 @@
       "sysctls": {
         "net.ipv4.ip_forward": "0"
       },
+      "tmpfs": [
+        "/run/ostyr-heartbeat:uid=65534,gid=65534,mode=0700,size=64k"
+      ],
       "user": "65534:65534",
       "volumes": [
         {
@@ -1131,6 +1163,19 @@
         }
       },
       "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "2m5s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "file-age",
+          "/run/ostyr-heartbeat/metrics",
+          "179"
+        ],
+        "timeout": "5s"
+      },
       "image": "ostyr-platform:local",
       "networks": {
         "default": null
@@ -1158,6 +1203,9 @@
       ],
       "security_opt": [
         "no-new-privileges:true"
+      ],
+      "tmpfs": [
+        "/run/ostyr-heartbeat:uid=65528,gid=65528,mode=0700,size=64k"
       ],
       "user": "65528:65528",
       "volumes": [
@@ -1723,7 +1771,8 @@
       "command": [
         "/usr/local/bin/ostyr-relay",
         "/etc/ostyr/relay/relay.yaml",
-        "/var/lib/ostyr-relay/relay-audit.log"
+        "/var/lib/ostyr-relay/relay-audit.log",
+        "/run/ostyr-heartbeat/relay"
       ],
       "depends_on": {
         "gateway": {
@@ -1732,6 +1781,19 @@
         }
       },
       "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "30s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "file-age",
+          "/run/ostyr-heartbeat/relay",
+          "121"
+        ],
+        "timeout": "5s"
+      },
       "image": "ostyr-platform:local",
       "networks": {
         "relay_edge": {},
@@ -1757,6 +1819,9 @@
       "sysctls": {
         "net.ipv4.ip_forward": "0"
       },
+      "tmpfs": [
+        "/run/ostyr-heartbeat:uid=65531,gid=65531,mode=0700,size=64k"
+      ],
       "user": "65531:65531",
       "volumes": [
         {
@@ -1805,6 +1870,19 @@
         }
       },
       "entrypoint": null,
+      "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_period": "2m5s",
+        "test": [
+          "CMD",
+          "/usr/local/bin/ostyr-healthcheck",
+          "file-age",
+          "/run/ostyr-heartbeat/siem",
+          "179"
+        ],
+        "timeout": "5s"
+      },
       "image": "ostyr-platform:local",
       "networks": {
         "default": null
@@ -1828,6 +1906,9 @@
       ],
       "security_opt": [
         "no-new-privileges:true"
+      ],
+      "tmpfs": [
+        "/run/ostyr-heartbeat:uid=65529,gid=65529,mode=0700,size=64k"
       ],
       "user": "65529:65529",
       "volumes": [

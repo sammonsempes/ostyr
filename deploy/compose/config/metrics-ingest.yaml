@@ -22,3 +22,4 @@ audit_file: /var/lib/ostyr-metrics/audit.log
 relay_spool:
   dir: /var/lib/ostyr-relay-spool
   relay_name: edge
+heartbeat_file: /run/ostyr-heartbeat/metrics

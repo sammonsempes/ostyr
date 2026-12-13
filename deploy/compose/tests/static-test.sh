@@ -1826,8 +1826,8 @@ heartbeat_services_are_pinned() {
 
 heartbeat_directory_is_named_only_there() {
     local services
-    services="$(wc -w <<<"$HEARTBEAT_SERVICES")"
-    [[ "$(grep -c "$HEARTBEAT_DIR" "$COMPOSE_FILE")" -eq $((2 * services)) && "$(grep -c "^      - $HEARTBEAT_DIR:" "$COMPOSE_FILE")" -eq "$services" ]] \
+    services="$(wc -w <<<"$HEARTBEAT_SERVICES $BUS_HEARTBEAT_SERVICES")"
+    [[ "$(grep -c "$HEARTBEAT_DIR" "$COMPOSE_FILE")" -eq $((2 * services + 1)) && "$(grep -c "^      - $HEARTBEAT_DIR:" "$COMPOSE_FILE")" -eq "$services" ]] \
         && [[ "$(grep -c "^      test: \[\"CMD\", \"/usr/local/bin/ostyr-healthcheck\", \"file-age\", \"$HEARTBEAT_DIR/" "$COMPOSE_FILE")" -eq "$services" ]] \
         && [[ "$(grep -c 'ostyr-healthcheck' "$COMPOSE_FILE")" -eq "$services" ]]
 }
@@ -1842,6 +1842,134 @@ nobody_depends_on_a_heartbeat_service() {
 
 heartbeat_wiring_is_pinned() {
     heartbeat_services_are_pinned && heartbeat_directory_is_named_only_there && nobody_depends_on_a_heartbeat_service
+}
+
+readonly BUS_HEARTBEAT_SERVICES="siem metrics detection gateway relay"
+readonly RELAY_START_SECONDS=30
+readonly NATS_ANSWER_FLOORS_PINGS=3
+
+bus_number() {
+    local value
+    if grep -q -E "^ *$2:" "$1"; then
+        value="$(sed -n "s/^ *$2: \([0-9][0-9]*\)\$/\1/p" "$1" | head -n 1)"
+        [[ -n "$value" ]] && printf '%s' "$value"
+    else
+        printf '%s' "$3"
+    fi
+}
+
+ceil_seconds() {
+    [[ "$1" =~ ^[0-9]+$ ]] && printf '%s' $((($1 + MILLIS_PER_SECOND - 1) / MILLIS_PER_SECOND))
+}
+
+bus_backoff_ms() {
+    local attempts="$1" initial="$2" maximum="$3" total=0 delay i
+    for ((i = 0; i + 1 < attempts; i++)); do
+        delay=$((initial << i))
+        [[ "$delay" -le "$maximum" ]] || delay="$maximum"
+        total=$((total + delay))
+    done
+    printf '%s' "$total"
+}
+
+bus_settings_file() {
+    case "$1" in
+    siem) printf '%s' siem-ingest ;;
+    metrics) printf '%s' metrics-ingest ;;
+    detection | gateway) printf '%s' "$1" ;;
+    *) return 1 ;;
+    esac
+}
+
+bus_ingest_ms() {
+    local file="$1" fetch request
+    fetch="$(bus_number "$file" nats_fetch_deadline_ms "$(crate_number siem-ingest/src/nats_settings.rs DEFAULT_NATS_FETCH_DEADLINE_MS)")" \
+        && request="$(bus_number "$file" nats_request_timeout_ms "$(crate_number siem-ingest/src/nats_settings.rs DEFAULT_NATS_REQUEST_TIMEOUT_MS)")" || return 1
+    printf '%s' $((fetch + request))
+}
+
+bus_insert_ms() {
+    local file="$1" attempts initial maximum insert
+    attempts="$(bus_number "$file" retry_attempts "$(crate_number siem-ingest/src/settings.rs DEFAULT_RETRY_ATTEMPTS)")" \
+        && initial="$(bus_number "$file" backoff_initial_ms "$(crate_number siem-ingest/src/settings.rs DEFAULT_BACKOFF_INITIAL_MS)")" \
+        && maximum="$(bus_number "$file" backoff_max_ms "$(crate_number siem-ingest/src/settings.rs DEFAULT_BACKOFF_MAX_MS)")" \
+        && insert="$(bus_number "$file" insert_timeout_ms "$(crate_number siem-ingest/src/settings.rs DEFAULT_INSERT_TIMEOUT_MS)")" || return 1
+    printf '%s' $((attempts * insert + $(bus_backoff_ms "$attempts" "$initial" "$maximum")))
+}
+
+bus_detection_round() {
+    local file="$CONFIG_DIR/detection.yaml" ingest connect statement per_batch per_insert ping inserts round floor_ping
+    connect="$(bus_number "$file" connect_timeout_secs "$DEFAULT_CONNECT_SECONDS")" && statement="$(bus_number "$file" statement_timeout_secs "$DEFAULT_STATEMENT_SECONDS")" \
+        && per_batch="$(crate_number detection/src/model.rs MAX_ALERTS_PER_BATCH)" && per_insert="$(crate_number alerts/src/store.rs MAX_ALERTS_PER_INSERT)" \
+        && ping="$(bus_number "$file" nats_ping_interval_ms "$(crate_number siem-ingest/src/nats_settings.rs DEFAULT_NATS_PING_INTERVAL_MS)")" || return 1
+    inserts=$(((per_batch + per_insert - 1) / per_insert))
+    ingest="$(bus_ingest_ms "$file")" && ingest="$(ceil_seconds "$ingest")" || return 1
+    round=$((ingest + connect + inserts * (2 * statement + STATEMENT_MARGIN_SECONDS)))
+    floor_ping=$(($(ceil_seconds "$ping") * NATS_ANSWER_FLOORS_PINGS))
+    [[ "$round" -ge "$floor_ping" ]] || round="$floor_ping"
+    printf '%s' "$round"
+}
+
+bus_round_bound() {
+    local file ingest insert
+    case "$1" in
+    siem | metrics)
+        file="$CONFIG_DIR/$(bus_settings_file "$1").yaml"
+        ingest="$(bus_ingest_ms "$file")" && insert="$(bus_insert_ms "$file")" && ceil_seconds $((ingest + insert))
+        ;;
+    detection) bus_detection_round ;;
+    gateway) ceil_seconds "$(bus_number "$CONFIG_DIR/gateway-settings.yaml" connect_timeout_ms "$(crate_number event-gateway/src/model.rs DEFAULT_CONNECT_TIMEOUT_MS)")" ;;
+    relay) ceil_seconds "$(crate_number relay/src/model.rs ACCEPT_ERROR_PAUSE_MILLIS)" ;;
+    *) return 1 ;;
+    esac
+}
+
+bus_start_bound() {
+    case "$1" in
+    relay) printf '%s' "$RELAY_START_SECONDS" ;;
+    gateway) printf '%s' $((2 * HEARTBEAT_PERIOD_SECONDS + $(bus_round_bound gateway))) ;;
+    *) printf '%s' $((2 * HEARTBEAT_PERIOD_SECONDS + DEFAULT_CONNECT_SECONDS)) ;;
+    esac
+}
+
+bus_path_is_pinned() {
+    local service="$1" path="$HEARTBEAT_DIR/$1" name file
+    if [[ "$service" == relay ]]; then
+        grep -qxF "    command: [\"/usr/local/bin/ostyr-relay\", \"/etc/ostyr/relay/relay.yaml\", \"/var/lib/ostyr-relay/relay-audit.log\", \"$path\"]" <<<"$(named_service relay)"
+    else
+        name="$(bus_settings_file "$service")" && file="$CONFIG_DIR/$name.yaml" || return 1
+        [[ "$(grep -c 'heartbeat_file:' "$file")" -eq 1 ]] && grep -qxF "heartbeat_file: $path" "$file" && ! grep -q 'heartbeat_file' "$CONFIG_DIR/gateway-server.yaml"
+    fi
+}
+
+bus_service_is_pinned() {
+    local service="$1" uid block age start tail_lines round floor_start floor_age
+    uid="$(service_user_id "$service")" && [[ "$uid" =~ ^[0-9]+$ ]] || return 1
+    block="$(named_service "$service")"
+    [[ "$(service_items "$service" tmpfs)" == "      - $HEARTBEAT_DIR:uid=$uid,gid=$uid,mode=0700,size=64k" ]] && bus_path_is_pinned "$service" || return 1
+    age="$(sed -n "s|^      test: \[\"CMD\", \"/usr/local/bin/ostyr-healthcheck\", \"file-age\", \"$HEARTBEAT_DIR/$service\", \"\([0-9]*\)\"\]\$|\1|p" <<<"$block")"
+    start="$(sed -n 's/^      start_period: \([0-9]*\)s$/\1/p' <<<"$block")"
+    [[ "$age" =~ ^[0-9]+$ && "$start" =~ ^[0-9]+$ ]] || return 1
+    tail_lines="$(sed -n '/^    healthcheck:$/,$p' <<<"$block")"
+    [[ "$(wc -l <<<"$tail_lines")" -eq 6 && "$(sed -n '/^      interval: /,/^      retries: /p' <<<"$tail_lines")" == "$HEARTBEAT_HEALTHCHECK_TAIL" ]] || return 1
+    round="$(bus_round_bound "$service")" && floor_start="$(bus_start_bound "$service")" || return 1
+    floor_age=$((HEARTBEAT_PERIOD_SECONDS + round + HEARTBEAT_MARGIN_SECONDS))
+    [[ "$age" -ge "$floor_age" && "$age" -le "$HEARTBEAT_AGE_CEILING" && "$start" -ge "$floor_start" ]] && ! grep -q 'CMD-SHELL' <<<"$block"
+}
+
+bus_services_are_pinned() {
+    local service
+    for service in $BUS_HEARTBEAT_SERVICES; do
+        bus_service_is_pinned "$service" || return 1
+    done
+}
+
+nobody_depends_on_a_bus_service_healthy() {
+    local service
+    for service in $BUS_HEARTBEAT_SERVICES; do
+        ! awk -v target="$service" '/^  [^ ]/ || /^[^ ]/ {inside = 0} $0 == "    depends_on:" {inside = 1; next} inside && /^    [^ ]/ {inside = 0}
+            inside && $0 == "      " target ":" {armed = 1; next} armed && $0 == "        condition: service_healthy" {found = 1} {armed = 0} END {exit !found}' "$COMPOSE_FILE" || return 1
+    done
 }
 
 platform_image_ships_the_healthcheck() {
@@ -2134,7 +2262,7 @@ gateway_is_hardened() {
 relay_is_hardened() {
     relay_has '^    read_only: true$' && relay_has '^    cap_drop: \[ALL\]$' && relay_has 'no-new-privileges:true' \
         && relay_has '^    user: 65531:65531$' \
-        && relay_has '^    command: \["/usr/local/bin/ostyr-relay", "/etc/ostyr/relay/relay.yaml", "/var/lib/ostyr-relay/relay-audit.log"\]$' \
+        && relay_has '^    command: \["/usr/local/bin/ostyr-relay", "/etc/ostyr/relay/relay.yaml", "/var/lib/ostyr-relay/relay-audit.log", "/run/ostyr-heartbeat/relay"\]$' \
         && relay_has '^        ipv4_address: 172.29.64.12$' \
         && relay_has '^      - net.ipv4.ip_forward=0$' && ! relay_has '^    secrets:' && ! relay_has 'cap_add' && ! relay_has 'network_mode' && ! relay_has 'extra_hosts'
 }
@@ -2556,7 +2684,7 @@ else
     printf 'info docker compose is NOT installed on this host: the compose config check was SKIPPED\n'
 fi
 if command -v shellcheck >/dev/null; then
-    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
+    expect "shellcheck accepts the scripts" shellcheck --severity=warning "$COMPOSE_DIR/init.sh" "$TESTS_DIR/certs-proof.sh" "$TESTS_DIR/grc-attack-proof.sh" "$TESTS_DIR/hunt-oncall-proof.sh" "$TESTS_DIR/heartbeat-proof.sh" "$TESTS_DIR/bus-heartbeat-proof.sh" "$COMPOSE_DIR/issue-agent.sh" "$COMPOSE_DIR/install.sh" "$COMPOSE_DIR/build.sh" "$COMPOSE_DIR/config/pg-init-service-role.sh" "$COMPOSE_DIR/config/clickhouse-apply.sh" "$COMPOSE_DIR/config/zitadel-init.sh" "$COMPOSE_DIR/config/zitadel-admin.sh" "$TESTS_DIR/zitadel-proof.sh" "$TESTS_DIR/zitadel-attacks.sh" "$TESTS_DIR/zitadel-tarpit.sh" "$TESTS_DIR/zitadel-readback.sh" "$TESTS_DIR/zitadel-enrol-proof.sh" "$TESTS_DIR/zitadel-enrol-inner.sh" "$TESTS_DIR/zitadel-enrol-mutate.sh" "$TESTS_DIR/static-test.sh" "$TESTS_DIR/compose-lab.sh" "$TESTS_DIR/pg-proofs.sh" "$TESTS_DIR/stage-file-test.sh" "$TESTS_DIR/agent-proof.sh" "$TESTS_DIR/clickhouse-proof.sh" "$TESTS_DIR/ingest-proof.sh" "$TESTS_DIR/relay-isolation-proof.sh" "$TESTS_DIR/mutation-test.sh" "$TESTS_DIR/issue-agent-test.sh" "$TESTS_DIR/install-test.sh" "$TESTS_DIR/install-proof.sh" "$TESTS_DIR/install-proof-probe.sh" "$TESTS_DIR/zitadel-users.sh" "$TESTS_DIR/zitadel-decoy.sh" "$TESTS_DIR/lab-enrol.sh" "$TESTS_DIR/passkey-login-proof.sh" "$TESTS_DIR/lab-login.sh" "$TESTS_DIR/login-proof.sh" "$TESTS_DIR/module-proof.sh" "$TESTS_DIR/web-proof.sh" "$TESTS_DIR/crowdsec-lab.sh" "$CONFIG_DIR/crowdsec-init.sh" "$CONFIG_DIR/crowdsec-health.sh" "$CONFIG_DIR/waflog-keep.sh" "$TESTS_DIR/spool-attack-proof.sh" "$TESTS_DIR/spool-restart-proof.sh"
 else
     printf 'info shellcheck is not installed: skipped\n'
 fi
@@ -2645,8 +2773,10 @@ expect "init.sh hands the detection secrets to 65526 and copies the service pass
 expect "every binary a compose command starts is in the image COPY line and both build lists" every_command_binary_is_in_the_image
 expect "the platform image copies ostyr-healthcheck on its own root-owned COPY line, build.sh builds it and the build context admits it, and the image runs nothing" platform_image_ships_the_healthcheck
 expect "the seven round services carry the exact heartbeat tmpfs of their own uid, the exec-form file-age healthcheck with a max age and start period no lower than the shipped-settings bounds, and the heartbeat setting" heartbeat_services_are_pinned
-expect "the heartbeat directory is named by exactly one tmpfs and one healthcheck of each round service, in no secret, bind, volume or other tmpfs" heartbeat_directory_is_named_only_there
+expect "the heartbeat directory is named by exactly one tmpfs and one healthcheck of each round, bus and gateway service, in no secret, bind, volume or other tmpfs" heartbeat_directory_is_named_only_there
 expect "no service depends on a round service with a heartbeat healthcheck" nobody_depends_on_a_heartbeat_service
+expect "the five bus and gateway services carry the exact heartbeat tmpfs of their own uid, the exec-form file-age healthcheck with a max age and start period no lower than the shipped-settings bounds, and the heartbeat setting in the right file or argument" bus_services_are_pinned
+expect "no service depends on a bus or gateway service with a service_healthy condition" nobody_depends_on_a_bus_service_healthy
 expect "build.sh makes every staged binary 0755 whatever the umask and the mode cargo left" build_makes_the_binaries_executable
 expect "build.sh makes the detection state directories 0700 and their files 0600 whatever the umask" build_makes_the_detection_state_private
 expect "build.sh puts an empty account store, mode 0600, in the state image directory (the Zitadel login refuses a start without it)" build_makes_the_empty_account_store

@@ -195,7 +195,7 @@ MUTANTS = {
     "relay_ip_moved": lambda text: replace_once(text, "ipv4_address: 172.29.64.12\n", "ipv4_address: 172.29.64.14\n"),
     "gateway_relay_ip_moved": lambda text: replace_once(text, "ipv4_address: 172.29.64.11\n", "ipv4_address: 172.29.64.13\n"),
     "relay_forwarding_on": lambda text: replace_once(
-        text, '"/var/lib/ostyr-relay/relay-audit.log"]\n    sysctls:\n      - net.ipv4.ip_forward=0\n', '"/var/lib/ostyr-relay/relay-audit.log"]\n'
+        text, '"/var/lib/ostyr-relay/relay-audit.log", "/run/ostyr-heartbeat/relay"]\n    sysctls:\n      - net.ipv4.ip_forward=0\n', '"/var/lib/ostyr-relay/relay-audit.log", "/run/ostyr-heartbeat/relay"]\n'
     ),
     "gateway_forwarding_on": lambda text: replace_once(
         text, '"/etc/ostyr/gateway.yaml"]\n    sysctls:\n      - net.ipv4.ip_forward=0\n', '"/etc/ostyr/gateway.yaml"]\n'
@@ -552,6 +552,47 @@ def heartbeat_mutants(name, uid, age, start):
 
 for heartbeat_name, (heartbeat_uid, heartbeat_age, heartbeat_start) in HEARTBEAT_SERVICES.items():
     MUTANTS.update(heartbeat_mutants(heartbeat_name, heartbeat_uid, heartbeat_age, heartbeat_start))
+BUS_SERVICES = {
+    "siem": (65529, 179, 125),
+    "metrics": (65528, 179, 125),
+    "detection": (65526, 262, 125),
+    "gateway": (65534, 125, 125),
+    "relay": (65531, 121, 30),
+}
+RELAY_COMMAND = '    command: ["/usr/local/bin/ostyr-relay", "/etc/ostyr/relay/relay.yaml", "/var/lib/ostyr-relay/relay-audit.log", "/run/ostyr-heartbeat/relay"]\n'
+
+
+def bus_mutants(name, uid, age, start):
+    marker = "\n  %s:\n" % name
+    shell = '      test: ["CMD-SHELL", "/usr/local/bin/ostyr-healthcheck file-age /run/ostyr-heartbeat/%s %d"]\n' % (name, age)
+    interpolated = '      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/%s", "${AGE}"]\n' % name
+    return {
+        name + "_max_age_too_small": lambda text: replace_in_whole_service(text, marker, heartbeat_test_line(name, age), heartbeat_test_line(name, age - 1)),
+        name + "_max_age_over_ceiling": lambda text: replace_in_whole_service(text, marker, heartbeat_test_line(name, age), heartbeat_test_line(name, 86401)),
+        name + "_start_period_too_small": lambda text: replace_in_whole_service(text, marker, "      start_period: %ds" % start, "      start_period: %ds" % (start - 1)),
+        name + "_heartbeat_tmpfs_dropped": lambda text: replace_in_whole_service(text, marker, heartbeat_tmpfs(uid), ""),
+        name + "_heartbeat_tmpfs_other_uid": lambda text: replace_in_whole_service(text, marker, heartbeat_tmpfs(uid), heartbeat_tmpfs(OTHER_UID)),
+        name + "_healthcheck_shell_form": lambda text: replace_in_whole_service(text, marker, heartbeat_test_line(name, age), shell),
+        name + "_healthcheck_interpolated": lambda text: replace_in_whole_service(text, marker, heartbeat_test_line(name, age), interpolated),
+        name
+        + "_depended_on_healthy": lambda text: replace_in_whole_service(
+            text, "\n  certs:\n", "    depends_on:\n", "    depends_on:\n      %s:\n        condition: service_healthy\n" % name
+        ),
+    }
+
+
+for bus_name, (bus_uid, bus_age, bus_start) in BUS_SERVICES.items():
+    MUTANTS.update(bus_mutants(bus_name, bus_uid, bus_age, bus_start))
+MUTANTS.update(
+    {
+        "relay_heartbeat_argument_dropped": lambda text: replace_in_whole_service(
+            text, "\n  relay:\n", RELAY_COMMAND, RELAY_COMMAND.replace(', "/run/ostyr-heartbeat/relay"]', "]")
+        ),
+        "relay_heartbeat_argument_moved": lambda text: replace_in_whole_service(
+            text, "\n  relay:\n", RELAY_COMMAND, RELAY_COMMAND.replace("/run/ostyr-heartbeat/relay", "/var/lib/ostyr-relay/relay-audit.log")
+        ),
+    }
+)
 MUTANTS.update(
     {
         "healthcheck_shell_form": lambda text: replace_in_whole_service(

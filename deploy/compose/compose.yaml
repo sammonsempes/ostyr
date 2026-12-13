@@ -331,6 +331,14 @@ services:
         ipv4_address: 172.29.63.11
       relay_net:
         ipv4_address: 172.29.64.11
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65534,gid=65534,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/gateway", "125"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 125s
   relay:
     image: ostyr-platform:local
     pull_policy: never
@@ -339,7 +347,7 @@ services:
     user: 65531:65531
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    command: ["/usr/local/bin/ostyr-relay", "/etc/ostyr/relay/relay.yaml", "/var/lib/ostyr-relay/relay-audit.log"]
+    command: ["/usr/local/bin/ostyr-relay", "/etc/ostyr/relay/relay.yaml", "/var/lib/ostyr-relay/relay-audit.log", "/run/ostyr-heartbeat/relay"]
     sysctls:
       - net.ipv4.ip_forward=0
     depends_on:
@@ -354,6 +362,14 @@ services:
         ipv4_address: 172.29.64.12
     ports:
       - "0.0.0.0:7443:7443"
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65531,gid=65531,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/relay", "121"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
   clickhouse:
     image: clickhouse/clickhouse-server:26.8.46@sha256:e49863ded96abdc0545bcd0320c1b99c979c18f27915eb6519a5546760d24cb9
     restart: unless-stopped
@@ -414,6 +430,14 @@ services:
     volumes:
       - ./config:/etc/ostyr:ro
       - siemstate:/var/lib/ostyr-siem
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65529,gid=65529,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/siem", "179"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 125s
   metrics:
     image: ostyr-platform:local
     pull_policy: never
@@ -433,6 +457,14 @@ services:
       - ./config:/etc/ostyr:ro
       - metricsstate:/var/lib/ostyr-metrics
       - relayspool:/var/lib/ostyr-relay-spool:ro
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65528,gid=65528,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/metrics", "179"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 125s
   metricalerts:
     image: ostyr-platform:local
     pull_policy: never
@@ -477,6 +509,14 @@ services:
     volumes:
       - ./config:/etc/ostyr:ro
       - detectionstate:/var/lib/ostyr-detection
+    tmpfs:
+      - /run/ostyr-heartbeat:uid=65526,gid=65526,mode=0700,size=64k
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/ostyr-healthcheck", "file-age", "/run/ostyr-heartbeat/detection", "262"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 125s
   certs:
     image: ostyr-platform:local
     pull_policy: never

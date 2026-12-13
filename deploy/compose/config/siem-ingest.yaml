@@ -12,3 +12,4 @@ nats_user: siem_ingest
 nats_password_file: /run/secrets/nats_siem_password
 nats_stream: events
 nats_consumer: siem-ingest
+heartbeat_file: /run/ostyr-heartbeat/siem
