@@ -50,7 +50,7 @@ const NEW_BATCH: u32 = 7;
 const FOUR_DENIED: usize = 4;
 
 
-const SETTING_COUNT: usize = 9;
+const SETTING_COUNT: usize = 10;
 
 
 const HOSTILE_FILES: usize = 14;
