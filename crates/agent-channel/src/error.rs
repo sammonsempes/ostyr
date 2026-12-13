@@ -188,6 +188,10 @@ pub enum ChannelError {
     AttemptTimedOut { seconds: u64 },
     #[error("unary call not answered after {seconds} seconds")]
     CallTimedOut { seconds: u64 },
+    #[error("the desktop claim cannot be built or signed")]
+    DesktopClaim,
+    #[error("the desktop reply is refused")]
+    DesktopReply,
     #[error("the selected endpoint failed, the run ends and the next one selects again")]
     EndpointLost,
     #[error("the server closed the event stream with {unacknowledged} batches unacknowledged")]

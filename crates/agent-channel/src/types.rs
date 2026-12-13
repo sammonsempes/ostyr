@@ -23,6 +23,10 @@ use tonic::transport::Channel;
 use tonic::Status;
 
 
+/// The signing step of a desktop claim, injected so its failure can be tested.
+pub type SignFn = fn(&dyn rustls::sign::Signer, &[u8]) -> Result<Vec<u8>, rustls::Error>;
+
+
 /// Fired once by the server when every start file is open and the signal handlers are registered.
 pub type ReadySender = tokio::sync::oneshot::Sender<()>;
 

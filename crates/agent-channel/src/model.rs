@@ -1067,6 +1067,40 @@ pub const DESKTOP_RELAY_SECONDS: u64 = 9;
 pub const MAX_DESKTOP_RELAYS_IN_FLIGHT: usize = 64;
 
 
+/// The only scheme the agent signs a claim with: the one RD6G6 verifies (`ECDSA_P256_SHA256`, which agent-enrol issues).
+pub const CLAIM_SIGNATURE_SCHEME: rustls::SignatureScheme = rustls::SignatureScheme::ECDSA_NISTP256_SHA256;
+
+
+/// The fixed text of every refusal of the claim call; the server's own text is never kept.
+pub const DESKTOP_CLIENT_REFUSED_TEXT: &str = "the desktop claim was refused";
+
+
+/// The accepted `OpenDesktop` order: the key id that signed it and its session id, from which the claim and its expectation are both built.
+#[derive(Clone, Copy, Debug)]
+pub struct DesktopOrder<'order> {
+    pub key_id: &'order str,
+    pub session_id: &'order str,
+}
+
+
+/// What the claim call reads once: the TLS config the channel was built from, one snapshot of the command keys, the random and the clock.
+pub struct DesktopClaimInput<'input> {
+    pub config: &'input rustls::ClientConfig,
+    pub keys: &'input agent_command::model::TrustedKeys,
+    pub fill: agent_command::types::FillFn,
+    pub sign: crate::types::SignFn,
+    pub clock: &'input ClockFn,
+}
+
+
+/// The credentials of one granted session; both values are secrets and `Debug` redacts them.
+#[derive(Debug)]
+pub struct DesktopGranted {
+    pub device_token: SecretString,
+    pub password: SecretString,
+}
+
+
 /// The relay function failed or refused; fixed, no source and no text of the platform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RelayError {
