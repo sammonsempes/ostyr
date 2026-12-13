@@ -12,12 +12,12 @@ use agent_linux::dispatch::{
 };
 use agent_linux::error::IsolationError;
 use agent_linux::kill::{production_kill_env, read_self_cgroup_file, KillEnv, INVALID_PID};
-use agent_linux::model::{Endpoint, IsolationSettings, OutcomeSink, SourceSettings, StateDir};
+use agent_linux::model::{EndReason, Endpoint, IsolationSettings, OutcomeSink, SourceSettings, StateDir};
 use agent_linux::nft::run_nft_deadline;
 use agent_linux::quarantine::{production_quarantine_env, QuarantineEnv, QuarantineTarget};
 use agent_linux::reboot::{production_reboot_env, RebootEnv};
 use agent_linux::restore::RestoreTarget;
-use agent_linux::stop::{production_stop_env, StopEnv};
+use agent_linux::stop::{end_reason_of, production_stop_env, StopEnv};
 use agent_linux::types::{NftFn, NftFuture, SpoolLock};
 use arc_swap::ArcSwap;
 use core_audit::log::open_file_log;
@@ -1094,7 +1094,7 @@ async fn the_worker_settles_a_stop_and_audits_the_fixed_word() -> TestResult {
             "clock_invalid".to_owned()
         )]
     );
-    assert!(!rig.stop.authorised_end.load(Ordering::SeqCst));
+    assert_eq!(end_reason_of(&rig.stop.end_reason), EndReason::None);
     Ok(())
 }
 
@@ -1282,7 +1282,7 @@ async fn an_authorised_stop_ends_the_producers_once_it_is_settled_and_audited() 
     .await
     .map_err(|_| "hang guard: the authorised stop never ended the producers")?;
     assert!(ended.is_none());
-    assert!(working.authorised_end.load(Ordering::SeqCst));
+    assert_eq!(end_reason_of(&working.end_reason), EndReason::Stop);
     assert_eq!(
         commands_of(&records(&rig)?),
         vec![(
@@ -1700,7 +1700,7 @@ async fn a_full_or_failing_spool_changes_neither_the_audit_nor_the_next_order() 
     .await?;
     assert_eq!(commands_of(&records(&rig)?).len(), THIRD as usize);
     assert_eq!(rig.outcomes.failed.load(Ordering::SeqCst), THIRD);
-    assert!(!rig.stop.authorised_end.load(Ordering::SeqCst));
+    assert_eq!(end_reason_of(&rig.stop.end_reason), EndReason::None);
     Ok(())
 }
 

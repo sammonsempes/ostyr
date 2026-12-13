@@ -3,7 +3,7 @@
 use crate::cursor::{open_state_file, read_state_text_capped, state_dir_fault};
 use crate::dispatch::{note_lost_outcome, publish_outcome, COMMAND_MODULE};
 use crate::error::SourceError;
-use crate::model::{OutcomeSink, OutcomeTicket, StateDir};
+use crate::model::{EndHandles, OutcomeSink, OutcomeTicket, StateDir};
 use crate::policy::WORD_STATE_UNREADABLE;
 use crate::policy_change::{SlotGuard, WORD_BUSY};
 use crate::spool::append_within;
@@ -55,9 +55,6 @@ pub const ROLLED_BACK_FILE: &str = "rolled_back";
 
 
 pub const PENDING_FILE: &str = "pending";
-
-
-pub const STALE_NEW_FILE: &str = ".ostyr-agent-linux.new";
 
 
 pub const UPDATE_THREAD: &str = "ostyr-update";
@@ -123,6 +120,7 @@ pub struct StageEnv {
     pub fetch: StageFetchFn,
     pub now: fn() -> u64,
     pub version: &'static str,
+    pub end: EndHandles,
 }
 
 
@@ -160,6 +158,7 @@ pub fn production_stage_env(
     audit: Arc<SharedAuditFn>,
     sink: Arc<OutcomeSink>,
     dial: Arc<DialFn>,
+    end: EndHandles,
 ) -> StageEnv {
     StageEnv {
         keys_path: PathBuf::from(RELEASE_KEYS_PATH),
@@ -172,6 +171,7 @@ pub fn production_stage_env(
         fetch: production_fetch(dial),
         now: wall_seconds,
         version: crate::dispatch::AGENT_LINUX_VERSION,
+        end,
     }
 }
 
@@ -318,7 +318,7 @@ pub fn remove_in(directory: &StateDir, name: &str) -> io::Result<()> {
 }
 
 
-fn unreadable(error: &dyn std::fmt::Display) -> &'static str {
+pub fn unreadable(error: &dyn std::fmt::Display) -> &'static str {
     tracing::warn!(%error, "update state unreadable");
     WORD_STATE_UNREADABLE
 }
@@ -474,7 +474,7 @@ pub fn stage_update(env: &StageEnv, order: &UpdateOrder, runtime: &Handle) -> Re
 }
 
 
-/// At start, with no marker, the stage directory and a stale `.ostyr-agent-linux.new` are emptied; the count removed.
+/// At start, with no marker, the stage directory is emptied; the count removed.
 pub fn reap_stage(state: &StateDir) -> io::Result<usize> {
     match sub_if_present(state, UPDATE_DIR)? {
         None => Ok(0),
@@ -482,7 +482,6 @@ pub fn reap_stage(state: &StateDir) -> io::Result<usize> {
             if entry_exists(&update, PENDING_FILE)? {
                 Ok(0)
             } else {
-                remove_in(&update, STALE_NEW_FILE)?;
                 match sub_if_present(&update, STAGE_DIR)? {
                     None => Ok(0),
                     Some(stage) => {

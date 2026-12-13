@@ -7,9 +7,10 @@ use agent_linux::blocking::CURSOR_THREAD;
 use agent_linux::cursor::write_cursor;
 use agent_linux::error::{SensorError, SourceError};
 use agent_linux::exec_probe::{EXEC_PROBE_JOIN_POLL_MILLIS, THREAD_NAME};
-use agent_linux::model::{Cursor, LinuxFile, Report, SourceSettings, Totals, DEFAULT_POLL_MILLIS};
+use agent_linux::model::{Cursor, EndReason, LinuxFile, Report, SourceSettings, Totals, DEFAULT_POLL_MILLIS};
 use agent_linux::run::{run_source, tally};
 use agent_linux::types::RunFuture;
+use agent_linux::update_install::{INSTALL_TEMP_NAME, PREVIOUS_TEMP_NAME};
 use arc_swap::ArcSwap;
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -251,6 +252,9 @@ const WORLD_WRITABLE: u32 = 0o777;
 const PRIVATE: u32 = 0o700;
 
 
+const NO_INSTALL_ROOT: &str = "/nonexistent-install-root";
+
+
 #[tokio::test]
 async fn a_group_writable_audit_directory_ends_the_start_and_creates_nothing() -> TestResult {
     let _log = scoped_logging();
@@ -406,6 +410,7 @@ fn a_producer_failing_after_the_probe_started_still_unloads_it_before_the_agent_
             spawn: hold_cursor_load,
             site: agent_linux::site_drain::production_site_config(),
             journal: agent_linux::journal::run_journalctl,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
         },
     ));
     assert!(matches!(ended, Err(SourceError::Cursor(_))));
@@ -442,6 +447,7 @@ async fn a_terminate_request_joins_the_probe_and_ends_the_agent_cleanly() -> Tes
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
             journal: agent_linux::journal::run_journalctl,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
         },
     )
     .await?;
@@ -459,33 +465,33 @@ async fn a_terminate_request_joins_the_probe_and_ends_the_agent_cleanly() -> Tes
 fn an_authorised_stop_ends_with_its_marker_even_when_the_wind_down_failed() -> TestResult {
     let _logging = scoped_logging();
     let failed = || Err(SourceError::Settings("wind-down failed".to_owned()));
-    let ended = end_totals(true, failed())?;
-    assert!(ended.authorised_end);
+    let ended = end_totals(EndReason::Stop, failed())?;
+    assert_eq!(ended.end, EndReason::Stop);
     assert_eq!(
         Totals {
-            authorised_end: false,
+            end: EndReason::None,
             ..ended
         },
         Totals::default()
     );
     let clean = end_totals(
-        true,
+        EndReason::Update,
         Ok(Totals {
             polls: THREE,
             ..Totals::default()
         }),
     )?;
-    assert!(clean.authorised_end);
+    assert_eq!(clean.end, EndReason::Update);
     assert_eq!(clean.polls, 0);
-    assert!(end_totals(false, failed()).is_err());
+    assert!(end_totals(EndReason::None, failed()).is_err());
     let plain = end_totals(
-        false,
+        EndReason::None,
         Ok(Totals {
             polls: THREE,
             ..Totals::default()
         }),
     )?;
-    assert!(!plain.authorised_end);
+    assert_eq!(plain.end, EndReason::None);
     assert_eq!(plain.polls, THREE);
     Ok(())
 }
@@ -571,6 +577,7 @@ async fn a_state_directory_thread_that_cannot_start_ends_the_agent_with_a_named_
             spawn: crate::spawn::refuse_the_state_open,
             site: agent_linux::site_drain::production_site_config(),
             journal: agent_linux::journal::run_journalctl,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
         },
     )
     .await;
@@ -604,6 +611,7 @@ async fn the_entry_point_drains_a_site_outbox_into_the_agent_spool() -> TestResu
             spawn: spawn_named,
             site: site_config,
             journal: agent_linux::journal::run_journalctl,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
         },
     )
     .await?;
@@ -659,6 +667,7 @@ async fn the_entry_point_spools_journal_events_and_keeps_the_cursor_of_what_was_
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
             journal: canned_journal,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
         },
     )
     .await?;
@@ -695,6 +704,91 @@ async fn wait_for_absence(path: PathBuf) -> TestResult {
 
 
 #[tokio::test]
+async fn the_agent_start_reaps_the_install_temporary_files_whatever_the_marker_says() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let update = dir.path().join("update");
+    fs::create_dir_all(&update)?;
+    fs::set_permissions(&update, fs::Permissions::from_mode(PRIVATE))?;
+    fs::write(update.join("pending"), "left by a crash")?;
+    let root = dir.path().join("root");
+    let bin = root.join("usr/local/bin");
+    let previous = root.join("usr/local/lib/ostyr");
+    fs::create_dir_all(&bin)?;
+    fs::create_dir_all(&previous)?;
+    let stale_new = bin.join(INSTALL_TEMP_NAME);
+    let stale_previous = previous.join(PREVIOUS_TEMP_NAME);
+    fs::write(&stale_new, "half a binary")?;
+    fs::write(&stale_previous, "half a copy")?;
+    fs::write(bin.join(".ostyr-agent-linux.new"), "install.sh's own")?;
+    let refusal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let record = Arc::clone(&refusal);
+    let terminate = async move {
+        if let Err(error) = wait_for_absence(stale_new).await {
+            *record.lock().unwrap_or_else(PoisonError::into_inner) = Some(error.to_string());
+        }
+    };
+    run_linux_with(
+        &config,
+        u64::MAX,
+        &joining_pause,
+        no_systemctl,
+        terminate,
+        Injected {
+            probe: probe_until_stopped,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+            journal: agent_linux::journal::run_journalctl,
+            install_root: root,
+        },
+    )
+    .await?;
+    assert_eq!(*refusal.lock().unwrap_or_else(PoisonError::into_inner), None);
+    assert!(!stale_previous.exists());
+    assert!(bin.join(".ostyr-agent-linux.new").exists());
+    assert!(update.join("pending").exists());
+    Ok(())
+}
+
+
+#[tokio::test]
+async fn a_held_update_lock_at_start_leaves_the_temporary_files_and_never_stops_the_agent() -> TestResult {
+    let _log = scoped_logging();
+    let dir = tempdir()?;
+    let config = write_files(dir.path())?;
+    let update = dir.path().join("update");
+    fs::create_dir_all(&update)?;
+    fs::set_permissions(&update, fs::Permissions::from_mode(PRIVATE))?;
+    let state = agent_linux::cursor::open_state_dir(&dir.path().join("cursor"))?;
+    let update_dir = agent_linux::update_stage::open_sub(&state, "update")?;
+    let held = agent_linux::update_install::take_update_lock(&update_dir)?;
+    let root = dir.path().join("root");
+    let bin = root.join("usr/local/bin");
+    fs::create_dir_all(&bin)?;
+    fs::write(bin.join(INSTALL_TEMP_NAME), "half a binary")?;
+    run_linux_with(
+        &config,
+        u64::MAX,
+        &joining_pause,
+        no_systemctl,
+        std::future::ready(()),
+        Injected {
+            probe: probe_until_stopped,
+            spawn: spawn_named,
+            site: agent_linux::site_drain::production_site_config(),
+            journal: agent_linux::journal::run_journalctl,
+            install_root: root,
+        },
+    )
+    .await?;
+    assert!(bin.join(INSTALL_TEMP_NAME).exists());
+    drop(held);
+    Ok(())
+}
+
+
+#[tokio::test]
 async fn the_agent_start_empties_a_stale_update_stage_before_serving() -> TestResult {
     let _log = scoped_logging();
     let dir = tempdir()?;
@@ -724,6 +818,7 @@ async fn the_agent_start_empties_a_stale_update_stage_before_serving() -> TestRe
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
             journal: agent_linux::journal::run_journalctl,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
         },
     )
     .await?;
@@ -754,6 +849,7 @@ async fn a_stage_that_cannot_be_emptied_at_start_is_logged_and_never_stops_the_a
             spawn: spawn_named,
             site: agent_linux::site_drain::production_site_config(),
             journal: agent_linux::journal::run_journalctl,
+            install_root: PathBuf::from(NO_INSTALL_ROOT),
         },
     )
     .await?;

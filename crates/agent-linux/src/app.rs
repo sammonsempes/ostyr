@@ -11,7 +11,9 @@ use crate::hostmetrics::statvfs_path;
 use crate::journal::{run_journal, run_journalctl, JOURNALCTL_PATH, JOURNAL_CURSOR_SUFFIX};
 use crate::kill::{pid_namespace_inode, production_kill_env, read_self_cgroup_file};
 use crate::metrics::run_metrics;
-use crate::model::{JournalEnv, LinuxFile, MetricsEnv, PackageEnv, Paths, StateDir, Totals, UpdateEnv, LINUX_MODULE, NFT_PATH, SYSTEMCTL_PATH};
+use crate::model::{
+    EndHandles, EndReason, JournalEnv, LinuxFile, MetricsEnv, PackageEnv, Paths, StateDir, Totals, UpdateEnv, LINUX_MODULE, NFT_PATH, SYSTEMCTL_PATH,
+};
 use crate::nft::run_nft;
 use crate::packages::{run_packages, MAX_PACKAGE_EVENTS_PER_RUN, PACKAGES_COUNTER_SUFFIX};
 use crate::policy::spool_policy_refused;
@@ -23,8 +25,9 @@ use crate::sensor::{monotonic_seconds, run_package_command, run_sensor, run_upda
 use crate::settings::{add_journal_subscriber, open_settings_engine};
 use crate::shell::{shell_dial, store_path, switch_fn, switch_path};
 use crate::site_drain::{production_site_config, run_site_drain, SiteConfig, SiteEnv};
-use crate::stop::{consume_marker, production_stop_env};
+use crate::stop::{consume_marker, end_reason_of, production_stop_env};
 use crate::types::{JournalRunFn, ProbeFn, RunFn, SpoolLock};
+use crate::update_install::{reap_install_temps, PRODUCTION_INSTALL_ROOT};
 use crate::update_stage::{production_stage_env, reap_stage};
 use crate::updates::{run_updates, APT_LISTS_DIR, COUNTER_SUFFIX, MAX_UPDATE_EVENTS_PER_RUN};
 use agent_channel::agent_app::{load_agent_file, now_seconds, run_agent, AgentFile};
@@ -48,7 +51,7 @@ use core_config::watch::watch_files;
 use patch_inventory::limits::default_limits;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::signal::unix::{signal, SignalKind};
@@ -112,13 +115,13 @@ pub fn source_paths(file: &LinuxFile, agent: &AgentFile, spawn: SpawnFn) -> Path
 
 
 /// An authorised stop ends the agent with its own marker whatever else failed while it wound down (the errors are logged); any other end is as it was.
-pub fn end_totals(authorised: bool, ended: Result<Totals, SourceError>) -> Result<Totals, SourceError> {
-    if authorised {
+pub fn end_totals(reason: EndReason, ended: Result<Totals, SourceError>) -> Result<Totals, SourceError> {
+    if reason != EndReason::None {
         ended
             .inspect_err(|error| tracing::error!(%error, "error while ending on an authorised stop"))
             .ok();
         Ok(Totals {
-            authorised_end: true,
+            end: reason,
             ..Totals::default()
         })
     } else {
@@ -133,6 +136,7 @@ pub struct Injected {
     pub spawn: SpawnFn,
     pub site: SiteConfig,
     pub journal: JournalRunFn,
+    pub install_root: PathBuf,
 }
 
 
@@ -152,6 +156,7 @@ pub async fn run_linux(path: &Path, max_polls: u64, pause: &PauseFn, run: RunFn)
             spawn: spawn_named,
             site: production_site_config(),
             journal: run_journalctl,
+            install_root: PathBuf::from(PRODUCTION_INSTALL_ROOT),
         },
     )
     .await
@@ -187,7 +192,13 @@ pub async fn run_linux_with(
     terminate: impl Future<Output = ()>,
     injected: Injected,
 ) -> Result<Totals, SourceError> {
-    let Injected { probe, spawn, site, journal } = injected;
+    let Injected {
+        probe,
+        spawn,
+        site,
+        journal,
+        install_root,
+    } = injected;
     let file = load_file::<LinuxFile>(path)?;
     let agent = load_agent_file(&file.agent_file)?;
     let dirs = open_spool_dirs(&agent)?;
@@ -310,6 +321,9 @@ pub async fn run_linux_with(
     reap_stage(&update_state)
         .inspect_err(|error| tracing::warn!(%error, "update stage directory not emptied at start"))
         .ok();
+    reap_install_temps(&update_state, &install_root)
+        .inspect_err(|word| tracing::warn!(word, "install temporary files not reaped at start"))
+        .ok();
     let stage_env = Arc::new(production_stage_env(
         update_state_path,
         Arc::new(update_state),
@@ -317,6 +331,10 @@ pub async fn run_linux_with(
         Arc::from(shared_log_audit(&log)),
         Arc::new(outcome_sink(&paths, &shared)),
         Arc::from(shell_dial(&agent)),
+        EndHandles {
+            reason: Arc::clone(&stop_env.end_reason),
+            requested: Arc::clone(&stop_env.end_requested),
+        },
     ));
     let outcomes = outcome_sink(&paths, &shared);
     let admin_env = AdminEnv {
@@ -493,7 +511,7 @@ pub async fn run_linux_with(
         }
     };
     end_totals(
-        stop_env.authorised_end.load(Ordering::SeqCst),
+        end_reason_of(&stop_env.end_reason),
         finished.and_then(|totals| stop_result.map(|()| totals)),
     )
 }

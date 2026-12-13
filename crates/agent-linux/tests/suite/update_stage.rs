@@ -13,7 +13,7 @@ use agent_linux::model::{OutcomeSink, SourceSettings, StateDir};
 use agent_linux::update_stage::{
     check_version, entry_exists, entry_names, fetch_word, open_sub, read_floor, read_highest, read_rolled_back, reap_stage, release_version_key,
     remove_in, run_update_order, settled_entry, signature_word, stage_update, started_entry, sub_created, sub_if_present, wall_seconds, StageEnv,
-    UpdateOrder, HIGHEST_FILE, MAX_ROLLED_BACK, PENDING_FILE, ROLLED_BACK_FILE, STAGE_DIR, STALE_NEW_FILE, UPDATE_DIR,
+    UpdateOrder, HIGHEST_FILE, MAX_ROLLED_BACK, PENDING_FILE, ROLLED_BACK_FILE, STAGE_DIR, UPDATE_DIR,
 };
 use arc_swap::ArcSwap;
 use core_audit::log::open_file_log;
@@ -576,15 +576,12 @@ async fn the_start_reaper_empties_a_stale_stage_unless_a_marker_exists() -> Test
     assert_eq!(reap_stage(&rig.state)?, 0);
     fs::write(stage_path(&rig).join("a"), b"1")?;
     fs::write(stage_path(&rig).join("b"), b"2")?;
-    fs::write(update_path(&rig).join(STALE_NEW_FILE), b"3")?;
     fs::write(update_path(&rig).join(PENDING_FILE), b"1")?;
     assert_eq!(reap_stage(&rig.state)?, 0);
     assert_eq!(staged_names(&rig)?.len(), TWO_FILES);
-    assert!(fs::exists(update_path(&rig).join(STALE_NEW_FILE))?);
     fs::remove_file(update_path(&rig).join(PENDING_FILE))?;
     assert_eq!(reap_stage(&rig.state)?, TWO_FILES);
     assert!(staged_names(&rig)?.is_empty());
-    assert!(!fs::exists(update_path(&rig).join(STALE_NEW_FILE))?);
     fs::create_dir(stage_path(&rig).join("sub"))?;
     assert!(reap_stage(&rig.state).is_err());
     fs::remove_dir(stage_path(&rig).join("sub"))?;

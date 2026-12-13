@@ -408,3 +408,11 @@ pub type PolicyStagedFn = Box<dyn Fn(&Path) + Send + Sync>;
 /// Fetches the package of a digest and size into a directory on the runtime the worker captured; a test double injects a canned answer.
 pub type StageFetchFn =
     Box<dyn Fn(&tokio::runtime::Handle, &str, u64, &Path) -> Result<agent_channel::model::Staged, agent_channel::error::FetchError> + Send + Sync>;
+
+
+/// Writes one state file through the held directory handle; tests inject a writer that fails after it wrote.
+pub type StateWriteFn = fn(&StateDir, &Path, &str) -> Result<(), SourceError>;
+
+
+/// Takes the non-blocking exclusive lock of an open file; tests inject a refusal.
+pub type LockFn = fn(&OwnedFd) -> Result<(), rustix::io::Errno>;

@@ -3,10 +3,10 @@ use crate::types::{AuditRow, Seen, TamperRow, TestResult};
 use agent_channel::model::CommandKind;
 use agent_linux::cursor::open_state_dir;
 use agent_linux::error::SensorError;
-use agent_linux::model::{CommandSpec, StateDir, AGENT_UNIT_NAME, SYSTEMCTL_PATH};
+use agent_linux::model::{CommandSpec, EndReason, StateDir, AGENT_UNIT_NAME, SYSTEMCTL_PATH};
 use agent_linux::stop::{
-    arm_spec, authorise_stop, consume_marker, marker_text, marker_trusted, parse_marker, production_stop_env, remove_marker, resume_unit,
-    run_stop_command, settle_stop, show_spec, spool_tamper, stop_entry, tamper_line, StopEnv, CHILD_PATH, STOP_MARKER, SYSTEMD_RUN_PATH,
+    arm_spec, authorise_stop, consume_marker, end_reason_of, marker_text, marker_trusted, parse_marker, production_stop_env, remove_marker,
+    resume_unit, run_stop_command, settle_stop, show_spec, spool_tamper, stop_entry, tamper_line, StopEnv, CHILD_PATH, STOP_MARKER, SYSTEMD_RUN_PATH,
     WORD_AUDIT_FAILED, WORD_CLOCK_INVALID, WORD_MARKER_NOT_WRITTEN, WORD_NOT_SYSTEMD, WORD_RESUME_NOT_SCHEDULED, WORD_RESUME_UNVERIFIED,
     WORD_SPOOL_FAILED,
 };
@@ -286,7 +286,7 @@ async fn the_stop_arms_reads_back_writes_the_marker_audits_spools_and_only_then_
     assert_eq!(fs::metadata(marker_path(&rig))?.permissions().mode() & PERMISSION_BITS, PRIVATE);
     assert_eq!(tamper_states(&rig)?, vec![("stop_authorised".to_owned(), Some(SEQUENCE), None)]);
     assert_eq!(audits(&rig)?, vec![("command.stop".to_owned(), "authorised".to_owned(), "-".to_owned())]);
-    assert!(env.authorised_end.load(Ordering::SeqCst));
+    assert_eq!(end_reason_of(&env.end_reason), EndReason::Stop);
     assert!(tokio::time::timeout(Duration::ZERO, env.end_requested.notified()).await.is_ok());
     let seen = rig.seen.lock();
     assert_eq!(seen.len(), TWO);
@@ -328,7 +328,7 @@ async fn a_stop_where_a_step_fails_never_ends_the_agent_and_says_why() -> TestRe
             &dead_ticket(&dead_sink(), CommandKind::Stop),
         )
         .await;
-        assert!(!env.authorised_end.load(Ordering::SeqCst), "{name}");
+        assert_eq!(end_reason_of(&env.end_reason), EndReason::None, "{name}");
         assert!(!env.latch.load(Ordering::SeqCst), "{name}");
         assert!(!marker_path(&rig).exists(), "{name}");
         assert_eq!(
@@ -417,7 +417,7 @@ async fn a_failing_audit_or_spool_after_the_marker_refuses_the_stop_and_removes_
         &dead_ticket(&dead_sink(), CommandKind::Stop),
     )
     .await;
-    assert!(!env.authorised_end.load(Ordering::SeqCst));
+    assert_eq!(end_reason_of(&env.end_reason), EndReason::None);
     assert!(!marker_path(&rig).exists());
     assert_eq!(
         tamper_states(&rig)?,
@@ -440,7 +440,7 @@ async fn a_failing_audit_or_spool_after_the_marker_refuses_the_stop_and_removes_
         &dead_ticket(&dead_sink(), CommandKind::Stop),
     )
     .await;
-    assert!(!broken.authorised_end.load(Ordering::SeqCst));
+    assert_eq!(end_reason_of(&broken.end_reason), EndReason::None);
     assert!(!marker_path(&second).exists());
     Ok(())
 }
@@ -682,7 +682,7 @@ async fn a_refusal_that_can_be_neither_audited_nor_spooled_is_logged_and_still_r
     )
     .await;
     assert!(!env.latch.load(Ordering::SeqCst));
-    assert!(!env.authorised_end.load(Ordering::SeqCst));
+    assert_eq!(end_reason_of(&env.end_reason), EndReason::None);
     Ok(())
 }
 
@@ -743,8 +743,8 @@ async fn an_authorised_stop_spools_one_success_line_and_a_failed_one_its_word() 
         lines.iter().map(outcome_of).collect::<Vec<_>>(),
         vec![(Some("success"), Some("ok")), (Some("failure"), Some("resume_unverified"))]
     );
-    assert!(env.authorised_end.load(Ordering::SeqCst));
-    assert!(!broken.authorised_end.load(Ordering::SeqCst));
+    assert_eq!(end_reason_of(&env.end_reason), EndReason::Stop);
+    assert_eq!(end_reason_of(&broken.end_reason), EndReason::None);
     Ok(())
 }
 
