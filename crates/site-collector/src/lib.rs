@@ -36,6 +36,7 @@ pub mod serve_model;
 pub mod snmp;
 pub mod spool;
 pub mod spool_model;
+pub mod syslog_frame;
 pub mod template;
 pub mod template_model;
 pub mod template_parse;

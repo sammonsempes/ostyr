@@ -311,6 +311,32 @@ fn a_good_line_is_stamped_spooled_and_the_outbox_truncated_once_caught_up() -> T
 }
 
 
+fn good_with_host(host: &str) -> String {
+    format!(
+        "{{\"@timestamp\":\"2026-12-11T10:00:00Z\",\"ecs\":{{\"version\":\"8.11\"}},\"event\":{{\"kind\":\"event\",\"dataset\":\"syslog.daemon\",\"module\":\"syslog\",\"severity\":6}},\"message\":\"hi\",\"host\":{host}}}\n"
+    )
+}
+
+
+#[test]
+fn a_syslog_line_with_host_name_and_one_canonical_host_ip_is_accepted_and_a_mapped_one_refused() -> TestResult {
+    let rig = rig()?;
+    let accepted = [
+        good_with_host("{\"name\":\"fw1\",\"ip\":[\"192.0.2.7\"]}"),
+        good_with_host("{\"ip\":[\"2001:db8:ffff:ffff:ffff:ffff:ffff:ffff\"]}"),
+    ];
+    let refused = good_with_host("{\"name\":\"fw1\",\"ip\":[\"::ffff:192.0.2.7\"]}");
+    put(&rig, "syslog", &format!("{}{refused}{}", accepted.join(""), good("tail")))?;
+    let logs = pass_once(&rig)?;
+    let spool = spooled(&rig)?;
+    assert_eq!(spool.len(), THREE_KINDS);
+    assert!(spool.iter().any(|line| line.contains("\"ip\":[\"192.0.2.7\"]")));
+    assert!(spool.iter().all(|line| !line.contains("::ffff:")));
+    assert!(logs.contains("field_not_allowed"), "{logs}");
+    Ok(())
+}
+
+
 #[test]
 fn forged_lines_are_refused_by_reason_with_the_first_offset_and_never_logged() -> TestResult {
     let rig = rig()?;

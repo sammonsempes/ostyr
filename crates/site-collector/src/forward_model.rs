@@ -52,6 +52,7 @@ pub struct ForwardReport {
     pub skipped_unknown_version: u64,
     pub refused_full: u64,
     pub time_substituted: u64,
+    pub unframed: u64,
 }
 
 
@@ -60,6 +61,7 @@ pub struct ForwardReport {
 pub struct EventLines {
     pub lines: Vec<String>,
     pub time_substituted: u64,
+    pub unframed: u64,
 }
 
 

@@ -20,6 +20,7 @@ use site_collector::listen_settings::{
 use site_collector::model::{DropReason, DEFAULT_UNKNOWN_SHARE_PERCENT, MAX_MESSAGE_BYTES, MAX_SHARE_PERCENT, MAX_UNKNOWN_SHARE_PERCENT};
 use site_collector::spool::{open_spool, read_from, spool_stats};
 use site_collector::spool_model::{Priority, SpoolConfig, MAX_FRAME_BYTES};
+use site_collector::syslog_frame::{decode_syslog_frame, SYSLOG_FRAME_HEADER_BYTES};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
@@ -257,7 +258,9 @@ fn admitted_records_reach_the_spool_by_severity() -> TestResult {
     assert_eq!(records.len() as u64, TWO);
     assert_eq!(records.first().map(|record| record.priority), Some(Priority::High));
     assert_eq!(records.get(1).map(|record| record.priority), Some(Priority::Low));
-    assert_eq!(records.first().map(|record| record.payload.as_slice()), Some(LINE.as_bytes()));
+    let stored = records.first().ok_or("no record")?;
+    assert_eq!(stored.payload.len(), LINE.len() + SYSLOG_FRAME_HEADER_BYTES);
+    assert_eq!(decode_syslog_frame(&stored.payload)?, (Some(source(1).ip()), LINE.as_bytes()));
     assert_eq!(
         (runtime.stats.received, runtime.stats.accepted, runtime.stats.dropped_parse),
         (THREE, TWO, 1)

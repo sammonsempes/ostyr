@@ -11,6 +11,7 @@ use crate::model::{SyslogRecord, FACILITY_WEIGHT, MAX_APP_BYTES};
 use crate::parse::parse_syslog;
 use crate::spool::{acknowledge, read_from};
 use crate::spool_model::{Record, Spool};
+use crate::syslog_frame::decode_syslog_frame;
 use crate::trap_frame::decode_trap_frame;
 use crate::types::{CursorWriter, DirHandle, SyncFn};
 use agent_channel::spool::{append_back, suffixed, SENDING_SUFFIX};
@@ -19,6 +20,7 @@ use core_export::types::LabelMap;
 use ecs_normalise::suricata::is_unsafe;
 use std::fs;
 use std::io::{self, Read};
+use std::net::IpAddr;
 use std::path::Path;
 use time::OffsetDateTime;
 
@@ -121,10 +123,11 @@ pub fn time_out_of_range(timestamp: Option<i64>) -> bool {
 }
 
 
-pub fn build_event(sequence: u64, epoch: &str, parsed: &SyslogRecord, now: OffsetDateTime) -> EcsEvent {
+pub fn build_event(sequence: u64, epoch: &str, parsed: &SyslogRecord, peer: Option<IpAddr>, now: OffsetDateTime) -> EcsEvent {
     let facility = facility_name(parsed.priority);
     let valid_host = parsed.host.as_deref().filter(|host| valid_hostname(host));
     let raw_host = parsed.host.as_deref().filter(|host| !valid_hostname(host));
+    let host_ip = peer.map(|address| address.to_canonical().to_string()).into_iter().collect::<Vec<_>>();
     let labels: LabelMap = [
         Some(("syslog_facility", facility.to_owned())),
         Some(("syslog_severity", (parsed.priority % FACILITY_WEIGHT).to_string())),
@@ -147,8 +150,9 @@ pub fn build_event(sequence: u64, epoch: &str, parsed: &SyslogRecord, now: Offse
             ..EventFields::default()
         },
         message: Some(clean_text(&parsed.message, MAX_FORWARD_MESSAGE_BYTES)),
-        host: valid_host.map(|host| HostFields {
-            name: Some(host.to_owned()),
+        host: (valid_host.is_some() || !host_ip.is_empty()).then(|| HostFields {
+            name: valid_host.map(str::to_owned),
+            ip: host_ip,
             ..HostFields::default()
         }),
         labels,
@@ -171,10 +175,12 @@ pub fn report_time_substitutions(produced: &[EventLines]) -> u64 {
 pub fn event_line(record: &Record, kind: ListenerKind, epoch: &str, now: OffsetDateTime) -> Result<EventLines, ForwardError> {
     match kind {
         ListenerKind::Syslog => {
-            let parsed = parse_syslog(&record.payload, now.year())?;
+            let (peer, datagram) = decode_syslog_frame(&record.payload)?;
+            let parsed = parse_syslog(datagram, now.year())?;
             Ok(EventLines {
-                lines: vec![to_json(&build_event(record.sequence, epoch, &parsed, now))?],
+                lines: vec![to_json(&build_event(record.sequence, epoch, &parsed, peer, now))?],
                 time_substituted: u64::from(time_out_of_range(parsed.timestamp)),
+                unframed: u64::from(peer.is_none()),
             })
         }
         ListenerKind::Netflow => {
@@ -184,13 +190,18 @@ pub fn event_line(record: &Record, kind: ListenerKind, epoch: &str, now: OffsetD
                 .iter()
                 .map(to_json)
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(EventLines { lines, time_substituted: 0 })
+            Ok(EventLines {
+                lines,
+                time_substituted: 0,
+                unframed: 0,
+            })
         }
         ListenerKind::SnmpTrap => {
             let (source, trap) = decode_trap_frame(&record.payload)?;
             Ok(EventLines {
                 lines: vec![to_json(&trap_event(&trap, source, epoch, record.sequence, now))?],
                 time_substituted: 0,
+                unframed: 0,
             })
         }
     }
@@ -253,6 +264,7 @@ pub fn forward_batch(
     }
     let produced = outcomes.into_iter().flatten().collect::<Vec<_>>();
     let time_substituted = report_time_substitutions(&produced);
+    let unframed = produced.iter().map(|event| event.unframed).sum::<u64>();
     let lines = produced.into_iter().flat_map(|event| event.lines).collect::<Vec<_>>();
     let forwarded = lines.len() as u64;
     if let Some(last) = records.last().map(|record| record.sequence) {
@@ -269,6 +281,7 @@ pub fn forward_batch(
         skipped_unknown_version: unknown_version,
         refused_full: 0,
         time_substituted,
+        unframed,
     })
 }
 
@@ -303,6 +316,7 @@ pub fn add_reports(first: ForwardReport, second: ForwardReport) -> ForwardReport
         skipped_unknown_version: first.skipped_unknown_version.saturating_add(second.skipped_unknown_version),
         refused_full: first.refused_full.saturating_add(second.refused_full),
         time_substituted: first.time_substituted.saturating_add(second.time_substituted),
+        unframed: first.unframed.saturating_add(second.unframed),
     }
 }
 

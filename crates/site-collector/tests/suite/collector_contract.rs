@@ -7,7 +7,7 @@ use site_collector::forward::build_event;
 use site_collector::forward_model::FACILITY_NAMES;
 use site_collector::model::{SyslogRecord, TrapKind, TrapRecord, TrapVarbind, TrapVersion, MAX_TRAP_FRAME_BYTES};
 use site_collector::trap_frame::{encode_trap_frame, TrapFrame};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use time::OffsetDateTime;
 
 
@@ -15,6 +15,12 @@ const NOW_SECONDS: i64 = 1_800_000_000;
 
 
 const PEER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+
+
+const PEER_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff));
+
+
+const PEER_MAPPED: IpAddr = IpAddr::V6(Ipv4Addr::new(192, 0, 2, 10).to_ipv6_mapped());
 
 
 const CLAIMED: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 99);
@@ -132,7 +138,8 @@ fn the_worst_syslog_line_passes() -> TestResult {
         message: "\"".repeat(MESSAGE_CHARACTERS),
         structured_data: Vec::new(),
     };
-    accepted(CollectorKind::Syslog, &build_event(SEQUENCE, EPOCH, &record, now()?))
+    accepted(CollectorKind::Syslog, &build_event(SEQUENCE, EPOCH, &record, Some(PEER_V6), now()?))?;
+    accepted(CollectorKind::Syslog, &build_event(SEQUENCE, EPOCH, &record, Some(PEER_MAPPED), now()?))
 }
 
 
@@ -148,7 +155,7 @@ fn every_facility_and_the_unknown_one_pass_or_are_refused_as_the_producer_names_
                 message: "m".to_owned(),
                 structured_data: Vec::new(),
             };
-            let line = to_json(&build_event(1, EPOCH, &record, now()?))?;
+            let line = to_json(&build_event(1, EPOCH, &record, Some(PEER), now()?))?;
             Ok(check_collector_line(CollectorKind::Syslog, line.as_bytes()).is_ok())
         })
         .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
@@ -170,7 +177,7 @@ fn the_worst_trap_lines_pass() -> TestResult {
             record,
         })?;
         assert!(frame.len() <= MAX_TRAP_FRAME_BYTES);
-        accepted(CollectorKind::SnmpTrap, &trap_event(record, PEER, EPOCH, SEQUENCE, now()?))
+        accepted(CollectorKind::SnmpTrap, &trap_event(record, PEER_V6, EPOCH, SEQUENCE, now()?))
     })
 }
 
@@ -188,7 +195,7 @@ fn the_worst_flow_lines_pass_clamped_or_not() -> TestResult {
         sampling_interval: u16::MAX,
         records: vec![flow(now_ms), flow(0)],
     };
-    flow_events(&batch, PEER, EPOCH, SEQUENCE, now()?)
+    flow_events(&batch, PEER_V6, EPOCH, SEQUENCE, now()?)
         .iter()
         .try_for_each(|event| accepted(CollectorKind::Netflow, event))
 }
@@ -204,7 +211,7 @@ fn a_line_of_one_kind_is_refused_by_another() -> TestResult {
         message: "m".to_owned(),
         structured_data: Vec::new(),
     };
-    let line = to_json(&build_event(1, EPOCH, &record, now()?))?;
+    let line = to_json(&build_event(1, EPOCH, &record, Some(PEER), now()?))?;
     assert_eq!(
         check_collector_line(CollectorKind::Netflow, line.as_bytes()).err(),
         Some(CollectorLineError::DatasetNotAllowed)
