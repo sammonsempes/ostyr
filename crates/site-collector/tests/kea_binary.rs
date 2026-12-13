@@ -140,3 +140,61 @@ fn the_binary_follows_a_lease_file_into_the_outbox_and_stops_on_sigterm() -> Tes
     assert!(counts.contains("appended=1"), "{counts}");
     Ok(())
 }
+
+
+const SLOWER: u32 = 2;
+
+
+const TWO_RECORDS: usize = 2;
+
+
+fn send_hup(running: &Running) -> Result<(), Box<dyn std::error::Error>> {
+    let raw = i32::try_from(running.child.id())?;
+    kill_process(Pid::from_raw(raw).ok_or("bad pid")?, Signal::HUP)?;
+    Ok(())
+}
+
+
+#[test]
+fn a_real_sighup_is_audited_applied_or_denied_by_the_binary() -> TestResult {
+    let dir = tempdir()?;
+    let base = dir.path();
+    fs::create_dir(base.join("outbox"))?;
+    fs::create_dir(base.join("state"))?;
+    fs::set_permissions(base.join("outbox"), fs::Permissions::from_mode(PRIVATE_MODE))?;
+    fs::set_permissions(base.join("state"), fs::Permissions::from_mode(PRIVATE_MODE))?;
+    let leases = base.join("kea-leases4.csv");
+    fs::write(&leases, format!("{HEADER}\n{ROW}\n"))?;
+    let shown = base.display();
+    let settings_text = |tenant: &str, interval: u32| {
+        format!(
+            "tenant: {tenant}\nlease_files:\n  - {}\nagent_spool_file: {shown}/outbox/events\naudit_file: {shown}/audit.log\nstate_dir: {shown}/state\ninterval_seconds: {interval}\n",
+            leases.display()
+        )
+    };
+    let settings = base.join("settings.yaml");
+    fs::write(&settings, settings_text("acme", 1))?;
+    let mut running = start(&settings)?;
+    wait_line(&running, "site kea collector started")?;
+    fs::write(&settings, settings_text("acme", SLOWER))?;
+    send_hup(&running)?;
+    wait_line(&running, "configuration reloaded")?;
+    fs::write(&settings, settings_text("other", SLOWER))?;
+    send_hup(&running)?;
+    wait_line(&running, "configuration reload refused")?;
+    let audit_file = base.join("audit.log");
+    assert!(wait_until(
+        || fs::read_to_string(&audit_file).is_ok_and(|text| text.lines().count() == TWO_RECORDS)
+    ));
+    let audit = fs::read_to_string(base.join("audit.log"))?;
+    let lines: Vec<&str> = audit.lines().collect();
+    assert_eq!(lines.len(), TWO_RECORDS, "{audit}");
+    assert!(lines.first().is_some_and(|line| line.contains("applied")), "{audit}");
+    assert!(
+        lines.get(1).is_some_and(|line| line.contains("refused") && line.contains("tenant")),
+        "{audit}"
+    );
+    let status = terminate(&mut running)?;
+    assert!(status.success(), "{status:?}");
+    Ok(())
+}
