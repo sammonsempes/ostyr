@@ -192,11 +192,15 @@ fn stage_env_for(dir: &Path, gateway: &Gateway) -> Result<StageEnv, Box<dyn std:
     let dial = Arc::from(dialer(gateway.address, client_config(&gateway.client)?, SERVER_NAME.to_owned()));
     let keys_path = dir.join("release-keys.yaml");
     write_keys(&keys_path, &crate::stage_support::stage_keys_text(false, STAGE_FAR))?;
+    let end = agent_linux::model::EndHandles {
+        reason: Arc::new(parking_lot::Mutex::new(agent_linux::model::EndReason::None)),
+        requested: Arc::new(tokio::sync::Notify::new()),
+    };
     Ok(StageEnv {
         keys_path,
         now: crate::stage_support::stage_now,
         version: STAGE_RUNNING,
-        ..production_stage_env(dir.to_path_buf(), Arc::new(state), "acme".to_owned(), audit, sink_in(dir), dial)
+        ..production_stage_env(dir.to_path_buf(), Arc::new(state), "acme".to_owned(), audit, sink_in(dir), dial, end)
     })
 }
 
@@ -276,6 +280,10 @@ fn the_production_environment_carries_the_running_version_the_keys_const_and_the
             })
         })
     });
+    let end = agent_linux::model::EndHandles {
+        reason: Arc::new(parking_lot::Mutex::new(agent_linux::model::EndReason::None)),
+        requested: Arc::new(tokio::sync::Notify::new()),
+    };
     let before = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let env = production_stage_env(
         dir.path().to_path_buf(),
@@ -284,7 +292,9 @@ fn the_production_environment_carries_the_running_version_the_keys_const_and_the
         audit,
         sink_in(dir.path()),
         dial,
+        end.clone(),
     );
+    assert!(Arc::ptr_eq(&env.end.reason, &end.reason) && Arc::ptr_eq(&env.end.requested, &end.requested));
     let read = (env.now)();
     let after = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     assert_eq!(env.version, agent_linux::dispatch::AGENT_LINUX_VERSION);

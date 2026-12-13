@@ -81,6 +81,8 @@ pub mod trusted;
 #[cfg(unix)]
 pub mod types;
 #[cfg(unix)]
+pub mod update_install;
+#[cfg(unix)]
 pub mod update_stage;
 #[cfg(unix)]
 pub mod updates;

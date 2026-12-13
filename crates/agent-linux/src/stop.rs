@@ -1,7 +1,7 @@
 use crate::cursor::{open_state_file, read_state_text, remove_stale, set_aside, write_state_text};
 use crate::dispatch::publish_outcome;
 use crate::error::SourceError;
-use crate::model::{CommandSpec, OutcomeTicket, StateDir, AGENT_UNIT_NAME, SYSTEMCTL_PATH};
+use crate::model::{CommandSpec, EndReason, OutcomeTicket, StateDir, AGENT_UNIT_NAME, SYSTEMCTL_PATH};
 use crate::reboot::{is_systemd, wall_seconds, MAX_SHUTDOWN_OUTPUT_BYTES};
 use crate::sensor::run_spec_deadline;
 use crate::spool::append_locked;
@@ -9,6 +9,7 @@ use crate::types::{RebootRunFn, SpoolLock, StampFn, UpdateFuture, WallClockFn};
 use core_audit::ecs::ECS_VERSION;
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::types::SharedAuditFn;
+use parking_lot::Mutex;
 use serde_json::{json, Map, Value};
 use std::ffi::OsString;
 use std::fs::Metadata;
@@ -109,7 +110,7 @@ pub struct StopEnv {
     pub lock: SpoolLock,
     pub latch: Arc<AtomicBool>,
     pub end_requested: Arc<Notify>,
-    pub authorised_end: Arc<AtomicBool>,
+    pub end_reason: Arc<Mutex<EndReason>>,
 }
 
 
@@ -139,8 +140,24 @@ pub fn production_stop_env(spool: PathBuf, lock: SpoolLock, stamp: StampFn) -> S
         lock,
         latch: Arc::new(AtomicBool::new(false)),
         end_requested: Arc::new(Notify::new()),
-        authorised_end: Arc::new(AtomicBool::new(false)),
+        end_reason: Arc::new(Mutex::new(EndReason::None)),
     }
+}
+
+
+/// Records why the agent ends (the stronger reason wins: a Stop outranks an Update) and wakes the main loop.
+pub fn request_end(end_reason: &Mutex<EndReason>, end_requested: &Notify, reason: EndReason) {
+    {
+        let mut current = end_reason.lock();
+        *current = (*current).max(reason);
+    }
+    end_requested.notify_one();
+}
+
+
+/// The reason recorded so far.
+pub fn end_reason_of(end_reason: &Mutex<EndReason>) -> EndReason {
+    *end_reason.lock()
 }
 
 
@@ -377,8 +394,7 @@ pub async fn settle_stop(
     match result {
         Ok(()) => {
             publish_outcome(ticket, Ok(())).await;
-            env.authorised_end.store(true, Ordering::SeqCst);
-            env.end_requested.notify_one();
+            request_end(&env.end_reason, &env.end_requested, EndReason::Stop);
         }
         Err(word) => {
             remove_marker(state);

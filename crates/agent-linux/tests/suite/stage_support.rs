@@ -208,6 +208,10 @@ pub fn stage_env(
         fetch,
         now: stage_now,
         version: STAGE_RUNNING,
+        end: agent_linux::model::EndHandles {
+            reason: Arc::new(parking_lot::Mutex::new(agent_linux::model::EndReason::None)),
+            requested: Arc::new(tokio::sync::Notify::new()),
+        },
     })
 }
 

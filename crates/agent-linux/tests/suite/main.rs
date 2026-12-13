@@ -50,5 +50,6 @@ mod support;
 mod trusted;
 mod types;
 mod update_fetch;
+mod update_install;
 mod update_stage;
 mod updates;

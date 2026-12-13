@@ -1,6 +1,6 @@
 #![cfg(unix)]
 use agent_linux::error::{ServeError, SourceError};
-use agent_linux::model::{Totals, AUTHORISED_STOP_EXIT};
+use agent_linux::model::{EndReason, Totals, AUTHORISED_STOP_EXIT, UPDATE_RESTART_EXIT};
 use agent_linux::serve::{exit_code, main_exit, parse_args, sleep_pause};
 use std::fs;
 use std::io::{self, Write};
@@ -89,15 +89,34 @@ fn the_exit_code_follows_the_result_and_the_writes() -> Result<(), Box<dyn std::
 
 
 #[test]
+fn an_update_restart_exits_with_its_own_status_whatever_the_writes() -> Result<(), Box<dyn std::error::Error>> {
+    assert!(*TRACE_ANCHOR);
+    let restarting = Totals {
+        end: EndReason::Update,
+        ..Totals::default()
+    };
+    assert_eq!(
+        exit_code(Ok(restarting), &mut Vec::new(), &mut Vec::new()),
+        ExitCode::from(UPDATE_RESTART_EXIT)
+    );
+    assert_eq!(exit_code(Ok(restarting), &mut Failing, &mut Failing), ExitCode::from(UPDATE_RESTART_EXIT));
+    [AUTHORISED_STOP_EXIT, 0, 1]
+        .iter()
+        .for_each(|other| assert_ne!(UPDATE_RESTART_EXIT, *other));
+    Ok(())
+}
+
+
+#[test]
 fn an_authorised_end_always_exits_with_the_authorised_status_whatever_the_writes() -> Result<(), Box<dyn std::error::Error>> {
     assert!(*TRACE_ANCHOR);
     let authorised = Totals {
-        authorised_end: true,
+        end: EndReason::Stop,
         ..Totals::default()
     };
     let mut out = Vec::new();
     assert_eq!(exit_code(Ok(authorised), &mut out, &mut Vec::new()), ExitCode::from(AUTHORISED_STOP_EXIT));
-    assert!(String::from_utf8(out)?.contains("authorised_end: true"));
+    assert!(String::from_utf8(out)?.contains("end: Stop"));
     assert_eq!(
         exit_code(Ok(authorised), &mut Failing, &mut Failing),
         ExitCode::from(AUTHORISED_STOP_EXIT)

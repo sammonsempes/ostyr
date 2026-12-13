@@ -114,6 +114,10 @@ pub const AGENT_PACKAGE_NAME: &str = "ostyr-agent";
 pub const AUTHORISED_STOP_EXIT: u8 = 78;
 
 
+/// The exit status of an authorised update restart: never 0, 1 or `AUTHORISED_STOP_EXIT`, so `Restart=always` starts the new binary now on disk.
+pub const UPDATE_RESTART_EXIT: u8 = 75;
+
+
 pub const DEFAULT_CREDENTIALS_PATH: &str = "/etc/tetragon/tetragon.conf.d/enable-process-cred";
 
 
@@ -903,6 +907,24 @@ pub struct Report {
 }
 
 
+/// Why the agent ends on purpose; a Stop outranks an Update that falls in the same window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EndReason {
+    #[default]
+    None,
+    Update,
+    Stop,
+}
+
+
+/// The two handles that end the agent on purpose: the reason and the wake-up of the main loop.
+#[derive(Clone, Debug)]
+pub struct EndHandles {
+    pub reason: Arc<parking_lot::Mutex<EndReason>>,
+    pub requested: Arc<tokio::sync::Notify>,
+}
+
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Totals {
     pub polls: u64,
@@ -918,7 +940,7 @@ pub struct Totals {
     pub agent_runs: u64,
     pub waiting: bool,
     pub refused: bool,
-    pub authorised_end: bool,
+    pub end: EndReason,
 }
 
 
