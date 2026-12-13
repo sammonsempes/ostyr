@@ -362,6 +362,7 @@ pub fn action_text(action: &IssueAction) -> &'static str {
         IssueAction::CollectStatus => "collect_status",
         IssueAction::Update { .. } => "update",
         IssueAction::ChangePolicy { .. } => "change_policy",
+        IssueAction::OpenDesktop { .. } => "open_desktop",
     }
 }
 
@@ -580,6 +581,7 @@ pub async fn run_issue(caller: &Caller, commands: &CommandsState, action: &Issue
         pairs: &pairs,
         release: None,
         policy: None,
+        desktop: None,
         limits: runtime.limits,
         max_order_bytes: MAX_ORDER_BYTES,
         deadline: held.deadline,

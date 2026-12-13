@@ -34,6 +34,9 @@ const DIGEST_HEX_LENGTH: usize = 64;
 const SIGNATURE_LENGTH: usize = 64;
 
 
+const DESKTOP_SESSION_LENGTH: usize = 32;
+
+
 const ROUTES: usize = 2;
 
 
@@ -234,6 +237,14 @@ fn the_body_is_counted_before_it_is_parsed_and_only_two_actions_exist() -> TestR
             policy: "a".to_owned()
         }),
         "change_policy"
+    );
+    assert_eq!(
+        action_text(&IssueAction::OpenDesktop {
+            session_id: "0".repeat(DESKTOP_SESSION_LENGTH),
+            requester: "alice".to_owned(),
+            max_seconds: 1
+        }),
+        "open_desktop"
     );
     assert_eq!(parse_body(&vec![b' '; BODY_LIMIT + 1]).err(), Some(TOO_LARGE));
     let (guard, buffer) = capture();

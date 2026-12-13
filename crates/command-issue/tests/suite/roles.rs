@@ -1,8 +1,8 @@
 use crate::key::{chain, seed_file, seed_hex};
 use crate::order::{logging_hook, new_log, recording};
 use crate::support::{
-    capture, count_of, drain, locked, logged, order_issuer_with, pair_of, request, rig, routine_key, sensitive_key, Rig, AGENT, KEY_ID,
-    POLICY_KEY_ID, POLICY_SEED_BYTE, RELEASE_KEY_ID, RELEASE_SEED_BYTE, SEED_BYTE, START, TENANT,
+    capture, count_of, drain, locked, logged, order_issuer_with, pair_of, request, rig, routine_key, sensitive_key, Rig, AGENT, DESKTOP_KEY_ID,
+    DESKTOP_SEED_BYTE, KEY_ID, POLICY_KEY_ID, POLICY_SEED_BYTE, RELEASE_KEY_ID, RELEASE_SEED_BYTE, SEED_BYTE, START, TENANT,
 };
 use crate::types::{Events, KeyChange, Orders};
 use agent_command::codec::decode_exact;
@@ -72,6 +72,21 @@ pub fn policy_action() -> IssueAction {
     IssueAction::ChangePolicy {
         version: 1,
         policy: POLICY.to_owned(),
+    }
+}
+
+
+pub const DESKTOP_SECONDS: u32 = 600;
+
+
+pub const DESKTOP_SESSION: &str = "0123456789abcdef0123456789abcdef";
+
+
+pub fn desktop_action() -> IssueAction {
+    IssueAction::OpenDesktop {
+        session_id: DESKTOP_SESSION.to_owned(),
+        requester: "alice".to_owned(),
+        max_seconds: DESKTOP_SECONDS,
     }
 }
 
@@ -237,6 +252,11 @@ async fn an_order_signed_by_the_other_sensitive_pair_or_the_routine_pair_is_refu
 }
 
 
+pub fn desktop_pair() -> Pair {
+    pair_of(DESKTOP_SEED_BYTE, DESKTOP_KEY_ID)
+}
+
+
 pub fn base_of(role: Role) -> (Pair, TrustedKey) {
     match role {
         Role::Routine => {
@@ -252,6 +272,11 @@ pub fn base_of(role: Role) -> (Pair, TrustedKey) {
         Role::Policy => {
             let pair = pair_of(POLICY_SEED_BYTE, POLICY_KEY_ID);
             let key = sensitive_key(pair.public_key, "change_policy");
+            (pair, key)
+        }
+        Role::Desktop => {
+            let pair = pair_of(DESKTOP_SEED_BYTE, DESKTOP_KEY_ID);
+            let key = sensitive_key(pair.public_key, "open_desktop");
             (pair, key)
         }
     }
@@ -274,7 +299,7 @@ pub fn scope_with(role: Role, extra: &str) -> Option<BTreeSet<String>> {
 
 #[test]
 fn every_key_refusal_is_named_for_each_role() -> Result<(), Box<dyn Error>> {
-    let roles = [Role::Routine, Role::Release, Role::Policy];
+    let roles = [Role::Routine, Role::Release, Role::Policy, Role::Desktop];
     roles.into_iter().try_for_each(|role| -> Result<(), Box<dyn Error>> {
         let foreign = if role == Role::Release { "change_policy" } else { "update" };
         let other_class = if role == Role::Routine { KeyClass::Sensitive } else { KeyClass::Routine };
@@ -358,6 +383,11 @@ async fn a_pair_in_the_wrong_slot_refuses_its_actions_and_burns_nothing() -> Res
         (Role::Policy, routine.clone(), policy_action(), KeyRefusal::WrongClass),
         (Role::Routine, release.clone(), IssueAction::Ping, KeyRefusal::WrongClass),
         (Role::Routine, policy.clone(), IssueAction::CollectStatus, KeyRefusal::WrongClass),
+        (Role::Desktop, routine.clone(), desktop_action(), KeyRefusal::WrongClass),
+        (Role::Desktop, release.clone(), desktop_action(), KeyRefusal::WrongScope),
+        (Role::Desktop, policy.clone(), desktop_action(), KeyRefusal::WrongScope),
+        (Role::Release, desktop_pair(), update_action(), KeyRefusal::WrongScope),
+        (Role::Policy, desktop_pair(), policy_action(), KeyRefusal::WrongScope),
     ];
     for (slot, pair, action, expected) in cases {
         let mut rig = rig().await?;
@@ -365,6 +395,7 @@ async fn a_pair_in_the_wrong_slot_refuses_its_actions_and_burns_nothing() -> Res
             Role::Release => rig.release = Some(ArcSwap::from_pointee(pair)),
             Role::Policy => rig.policy = Some(ArcSwap::from_pointee(pair)),
             Role::Routine => rig.pairs = ArcSwap::from_pointee(pair),
+            Role::Desktop => rig.desktop = Some(ArcSwap::from_pointee(pair)),
         }
         let (events, orders) = new_log();
         let refused = issue_logged(&rig, action, &events, &orders).await.err().ok_or("issued")?;
