@@ -3,8 +3,8 @@ use crate::common::types::TestResult;
 use crate::support::{kill_host, pause_briefly, RUN_UID};
 use connector_manifest::error::ConnectorError;
 use connector_manifest::kill::{
-    group_of, is_populated, kill_group, kill_leaf, member_groups, parse_ids, read_list, status_field, system_kill_host, tolerate_gone,
-    wait_unpopulated, KillHost, KILL_POLLS, KILL_ROUNDS, MAX_LIST_BYTES, MAX_MEMBERS, THREADS_FILE,
+    group_of, is_populated, kill_group, kill_leaf, member_groups, parse_ids, read_list, signal_as_user, signal_user, status_field, system_kill_host,
+    tolerate_gone, wait_unpopulated, KillHost, KILL_POLLS, KILL_ROUNDS, MAX_LIST_BYTES, MAX_MEMBERS, THREADS_FILE,
 };
 use std::fs::{self, File};
 use std::io;
@@ -99,6 +99,7 @@ pub fn host_with(proc_root: &Path) -> KillHost {
         proc_root: proc_root.to_path_buf(),
         rounds: ROUNDS,
         polls: POLLS,
+        ..system_kill_host()
     }
 }
 
@@ -292,5 +293,96 @@ fn the_production_host_polls_the_real_proc_with_the_capped_rounds() -> TestResul
     fs::create_dir_all(proc_root.path().join(STATUS_ID.to_string()).join("status"))?;
     let directory = leaf("", &format!("{STATUS_ID}\n"), "populated 0\n")?;
     assert!(member_groups(&host_with(proc_root.path()), File::open(directory.path())?.as_fd(), RUN_UID).is_err());
+    Ok(())
+}
+
+
+const SIGNAL_UID: u32 = 60_400;
+
+
+fn sleeper_of(uid: u32, marker: &str) -> Result<std::process::Child, Failure> {
+    let mut command = std::process::Command::new("/bin/sleep");
+    command.arg(marker);
+    std::os::unix::process::CommandExt::uid(&mut command, uid);
+    Ok(command.spawn()?)
+}
+
+
+#[test]
+fn the_run_user_is_signalled_as_that_user_without_touching_other_users() -> TestResult {
+    let marker = format!("3600.{}", std::process::id());
+    let mut target = sleeper_of(SIGNAL_UID, &marker)?;
+    let mut bystander = sleeper_of(SIGNAL_UID + 1, &marker)?;
+    let host = system_kill_host();
+    signal_user(&host, SIGNAL_UID)?;
+    assert!(!target.wait()?.success(), "the run user's process was killed");
+    assert!(bystander.try_wait()?.is_none(), "another user's process was not signalled");
+    signal_user(&host, SIGNAL_UID)?;
+    bystander.kill()?;
+    bystander.wait()?;
+    let directory = tempfile::tempdir()?;
+    signal_as_user(&host, File::open(directory.path())?.as_fd(), SIGNAL_UID)?;
+    Ok(())
+}
+
+
+#[test]
+fn a_signalling_that_fails_is_an_error() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let leaf = File::open(directory.path())?;
+    let missing = KillHost {
+        setpriv: directory.path().join("absent"),
+        ..system_kill_host()
+    };
+    assert!(signal_as_user(&missing, leaf.as_fd(), SIGNAL_UID).is_err());
+    let failing = KillHost {
+        killer: std::path::PathBuf::from("/bin/false"),
+        ..system_kill_host()
+    };
+    assert!(signal_user(&failing, SIGNAL_UID).is_err());
+    Ok(())
+}
+
+
+const ENVIRONMENT_UID: u32 = 60_470;
+
+
+const ENVIRONMENT_KILLER: &str = "#!/bin/sh\nenv | sort > \"$(dirname \"$0\")/report\"\nexit 0\n";
+
+
+static ENVIRONMENT_DIRECTORY: std::sync::LazyLock<Result<tempfile::TempDir, String>> = std::sync::LazyLock::new(|| {
+    let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let source = directory.path().join("source");
+    std::fs::write(&source, ENVIRONMENT_KILLER).map_err(|error| error.to_string())?;
+    std::fs::set_permissions(directory.path(), std::os::unix::fs::PermissionsExt::from_mode(0o777)).map_err(|error| error.to_string())?;
+    let installed = std::process::Command::new("install")
+        .args(["-m", "755"])
+        .arg(&source)
+        .arg(directory.path().join("killer"))
+        .status()
+        .map_err(|error| error.to_string())?;
+    installed.success().then_some(()).ok_or_else(|| "install failed".to_owned())?;
+    Ok(directory)
+});
+
+
+#[test]
+fn the_kill_helper_runs_with_a_cleared_environment() -> TestResult {
+    let directory = ENVIRONMENT_DIRECTORY.as_ref().map_err(|message| std::io::Error::other(message.clone()))?;
+    let host = KillHost {
+        killer: directory.path().join("killer"),
+        ..system_kill_host()
+    };
+    signal_user(&host, ENVIRONMENT_UID)?;
+    let seen: std::collections::BTreeSet<String> = std::fs::read_to_string(directory.path().join("report"))?
+        .lines()
+        .filter_map(|line| line.split('=').next().map(str::to_owned))
+        .collect();
+    let allowed: std::collections::BTreeSet<String> = ["PATH", "LC_ALL", "PWD", "SHLVL", "_", "OLDPWD"]
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    assert!(seen.is_subset(&allowed), "unexpected variables: {seen:?}");
+    assert!(seen.contains("LC_ALL") && seen.contains("PATH"));
     Ok(())
 }

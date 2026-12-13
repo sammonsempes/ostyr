@@ -52,3 +52,15 @@ pub type Started = (
 
 #[cfg(target_os = "linux")]
 pub type WriterFn = fn(&std::path::Path, &std::path::Path, &str) -> std::process::Command;
+
+
+#[cfg(target_os = "linux")]
+pub type SignalFn = fn(&crate::kill::KillHost, BorrowedFd<'_>, u32) -> io::Result<()>;
+
+
+#[cfg(target_os = "linux")]
+pub type TerminateFn = fn(&mut std::process::Child) -> io::Result<()>;
+
+
+#[cfg(target_os = "linux")]
+pub type HookFn = fn(BorrowedFd<'_>, &str);

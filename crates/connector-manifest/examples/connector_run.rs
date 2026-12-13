@@ -3,7 +3,9 @@ mod linux {
     use connector_manifest::cli::epoch_seconds;
     use connector_manifest::keys::load_trusted_keys;
     use connector_manifest::kill::system_kill_host;
-    use connector_manifest::run::{run_connector, spawn_piped, LaunchPlan, Programs, RunHost, RunSpec, PRLIMIT_PATH, PYTHON_PATH, SHELL_PATH};
+    use connector_manifest::run::{
+        run_connector, spawn_piped, terminate_child, LaunchPlan, Programs, RunHost, RunSpec, PRLIMIT_PATH, PYTHON_PATH, SETPRIV_PATH, SHELL_PATH,
+    };
     use connector_manifest::verify::verify_package;
     use connector_manifest::writer::system_writer;
     use script_library::cgroup::SYSTEM_CGROUP;
@@ -59,11 +61,13 @@ mod linux {
             cgroup: SYSTEM_CGROUP,
             namer: random_name,
             programs: Programs {
+                setpriv: PathBuf::from(SETPRIV_PATH),
                 shell: PathBuf::from(SHELL_PATH),
                 prlimit: PathBuf::from(PRLIMIT_PATH),
                 python: PathBuf::from(PYTHON_PATH),
             },
             writer: system_writer(),
+            terminate: terminate_child,
             runner_uid: rustix::process::geteuid().as_raw(),
         };
         let spec = RunSpec {
@@ -79,6 +83,8 @@ mod linux {
             deadline: Duration::from_secs(deadline.parse()?),
             action,
             params: &value,
+            secrets: &[],
+            scratch: None,
         };
         Ok(format!("{:?}", run_connector(&spec, &host)?))
     }
