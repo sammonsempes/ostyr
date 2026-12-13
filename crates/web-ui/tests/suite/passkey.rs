@@ -1,9 +1,5 @@
-#[path = "support/logging.rs"]
-mod logging;
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::logging;
+use crate::types::{TestError, TestResult};
 use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
@@ -20,7 +16,6 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 use tower::ServiceExt;
-use types::{TestError, TestResult};
 use web_ui::client::{build_client, prepare};
 use web_ui::config::{config_state, load_web_config};
 use web_ui::error::ApiFailure;

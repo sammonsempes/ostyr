@@ -1,13 +1,9 @@
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use rcgen::generate_simple_self_signed;
 use std::error::Error;
 use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
-use types::TestResult;
 use web_ui::client::{add_bundle, build_client, client_tls, MAX_CA_CERTIFICATES};
 use web_ui::config::{config_state, load_web_config, tls_files, watched_files};
 use web_ui::error::WebError;

@@ -1,11 +1,7 @@
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use oncall::alert::{Event, LifecycleState, Phase};
 use oncall::lifecycle::transition;
 use oncall::rows::phase_name;
-use types::TestResult;
 use web_ui::api::{ONCALL_ACKNOWLEDGE_STATES, ONCALL_RESOLVE_STATES, ONCALL_STATES};
 
 

@@ -1,46 +1,41 @@
-#[path = "support/dhcp_flows.rs"]
+#[path = "../support/dhcp_flows.rs"]
 mod dhcp_flows;
-#[path = "support/events_flows.rs"]
+#[path = "../support/events_flows.rs"]
 mod events_flows;
-#[path = "support/forwarding_flows.rs"]
+#[path = "../support/forwarding_flows.rs"]
 mod forwarding_flows;
-#[path = "support/group_flows.rs"]
+#[path = "../support/group_flows.rs"]
 mod group_flows;
-#[path = "support/harness.rs"]
-mod harness;
-#[path = "support/link_flows.rs"]
+#[path = "../support/link_flows.rs"]
 mod link_flows;
-#[path = "support/logging.rs"]
-mod logging;
-#[path = "support/observable_flows.rs"]
+#[path = "../support/observable_flows.rs"]
 mod observable_flows;
-#[path = "support/oncall_flows.rs"]
+#[path = "../support/oncall_flows.rs"]
 mod oncall_flows;
-#[path = "support/playbook_flows.rs"]
+#[path = "../support/playbook_flows.rs"]
 mod playbook_flows;
-#[path = "support/posture_flows.rs"]
+#[path = "../support/posture_flows.rs"]
 mod posture_flows;
-#[path = "support/report_flows.rs"]
+#[path = "../support/report_flows.rs"]
 mod report_flows;
 #[cfg(unix)]
-#[path = "support/served.rs"]
+#[path = "../support/served.rs"]
 mod served;
-#[path = "support/shell_flows.rs"]
+#[path = "../support/shell_flows.rs"]
 mod shell_flows;
-#[path = "support/sla_flows.rs"]
+#[path = "../support/sla_flows.rs"]
 mod sla_flows;
-#[path = "support/status_flows.rs"]
+#[path = "../support/status_flows.rs"]
 mod status_flows;
-#[path = "support/stub.rs"]
-mod stub;
-#[path = "support/triage_flows.rs"]
+#[path = "../support/triage_flows.rs"]
 mod triage_flows;
-#[path = "support/types.rs"]
-mod types;
-#[path = "support/vuln_flows.rs"]
+#[path = "../support/vuln_flows.rs"]
 mod vuln_flows;
 
 
+use crate::types::TestError;
+use crate::types::TestResult;
+use crate::{harness, logging, stub};
 use axum::body::Body;
 use axum::http::StatusCode;
 use data_encoding::HEXLOWER;
@@ -62,8 +57,6 @@ use stub::{
 use tokio::sync::Semaphore;
 use tokio::time::{sleep, Instant};
 use tokio_stream::pending;
-use types::TestError;
-use types::TestResult;
 use web_ui::api::{
     encode_asset_id, forwarded_value, header_from_text, list_alerts, login, MAX_ASSET_CURSOR_CHARS, MAX_ASSET_ID_BYTES, MAX_HUNT_CURSOR_CHARS,
     MAX_STATE_ASSET_CHARS, MAX_STATE_ID_CHARS,

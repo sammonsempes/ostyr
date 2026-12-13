@@ -1,9 +1,5 @@
-#[path = "support/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use types::TestResult;
 use web_ui::api::{
     alerts_path, assets_path, cases_path, cert_filter, certs_path, check_asset_detail, check_asset_page, classify, conflict_failure,
     conflict_failure_for, encode_asset_id, get_alert, get_case, unreadable_failure, valid_asset_cursor, valid_asset_id, valid_cert_cursor,
