@@ -24,6 +24,7 @@ use core_config::heartbeat::{
 use core_config::parse::read_file;
 use core_config::reload::{current_config, ReloadEngine};
 use core_config::thread::{spawn_job_named, thread_refused};
+use core_config::types::JobSpawnFn;
 use core_config::watch::{stop_watcher, watch_files};
 use core_pg::connect::connect;
 use core_pg::error::PgError;
@@ -81,6 +82,9 @@ pub const CLASS_COMPUTE_LOST: &str = "compute_lost";
 
 
 pub const COMPUTE_THREAD: &str = "attack-compute";
+
+
+pub const RELOAD_THREAD: &str = "attack-reload";
 
 
 pub const CLASS_INPUT_CHANGED: &str = "input_changed";
@@ -210,19 +214,19 @@ impl Drop for ReloadThread {
 
 /// Starts reading the SIGHUP stream registered at the very start of `start`: a hangup that arrived before the engine existed is reloaded now.
 #[cfg(unix)]
-pub fn keep_hangups(mut stream: Hangups, engine: &Arc<ReloadEngine<AttackSettings>>) -> ReloadThread {
+pub fn keep_hangups(mut stream: Hangups, engine: &Arc<ReloadEngine<AttackSettings>>, spawn: JobSpawnFn) -> io::Result<ReloadThread> {
     let handle = stream.handle();
     let shared = Arc::clone(engine);
-    let worker = std::thread::spawn(move || {
+    let job: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
         stream.forever().for_each(|received| {
             let outcome = core_config::reload::reload(&shared);
             tracing::debug!(received, ?outcome, "reload after signal");
         });
     });
-    ReloadThread {
+    spawn(RELOAD_THREAD, job).map(|worker| ReloadThread {
         handle,
         worker: Some(worker),
-    }
+    })
 }
 
 
@@ -231,8 +235,8 @@ pub struct NoSignals;
 
 
 #[cfg(not(unix))]
-pub fn keep_hangups(_stream: Hangups, _engine: &Arc<ReloadEngine<AttackSettings>>) -> NoSignals {
-    NoSignals
+pub fn keep_hangups(_stream: Hangups, _engine: &Arc<ReloadEngine<AttackSettings>>, _spawn: JobSpawnFn) -> io::Result<NoSignals> {
+    Ok(NoSignals)
 }
 
 
@@ -256,6 +260,19 @@ pub async fn serve_settings(arguments: &[String]) -> Result<(), Box<dyn Error>> 
 
 /// The interrupt and the SIGHUP stream are armed before the first file is read; the migration and every round run to their end once begun.
 pub async fn start(settings_file: &Path, rounds: u64, interrupt: InterruptFn, hangup: HangupFn, wait: WaitFn) -> Result<(), Box<dyn Error>> {
+    start_spawning(settings_file, rounds, interrupt, hangup, wait, spawn_job_named).await
+}
+
+
+/// `start` with the reload thread spawn injected; a refusal stops the file watch and fails the start, never a run without SIGHUP.
+pub async fn start_spawning(
+    settings_file: &Path,
+    rounds: u64,
+    interrupt: InterruptFn,
+    hangup: HangupFn,
+    wait: WaitFn,
+    spawn: JobSpawnFn,
+) -> Result<(), Box<dyn Error>> {
     let mut interrupted = interrupt()?;
     let hangups = hangup()?;
     let baseline = load_settings(settings_file)?;
@@ -274,9 +291,16 @@ pub async fn start(settings_file: &Path, rounds: u64, interrupt: InterruptFn, ha
         boxed_reload_audit(audit_log),
     )?);
     let settings_watch = watch_files(Arc::clone(&engine), &[settings_file.to_path_buf(), pg_file], DEBOUNCE)?;
-    let _reloads = keep_hangups(hangups, &engine);
-    let stop_watch: StopWatchFn = Box::new(move || stop_watcher(settings_watch));
-    serve_then_quiesce(stop_watch, rounds, &engine, &pg, wait, interrupt, &mut interrupted).await
+    match keep_hangups(hangups, &engine, spawn) {
+        Ok(_reloads) => {
+            let stop_watch: StopWatchFn = Box::new(move || stop_watcher(settings_watch));
+            serve_then_quiesce(stop_watch, rounds, &engine, &pg, wait, interrupt, &mut interrupted).await
+        }
+        Err(refused) => {
+            stop_watcher(settings_watch);
+            Err(thread_refused(RELOAD_THREAD, refused).into())
+        }
+    }
 }
 
 
