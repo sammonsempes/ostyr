@@ -1,6 +1,7 @@
-use crate::gate_model::{Gate, Halves, Paired, Table};
+use crate::gate_model::{DeadTokenless, Gate, Halves, Joined, LiveSession, Table, TokenlessPaired};
 use crate::model::{NONCE_LENGTH, SESSION_ID_LENGTH};
 use futures_util::future::Shared;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::future::Future;
 use std::io;
@@ -65,7 +66,15 @@ pub type PendingTable = Mutex<Table>;
 
 
 /// What the second half hands the waiting one: the pair, or the fixed reason the table removed the waiting half.
-pub type Delivery = Result<Paired, &'static str>;
+pub type Delivery = Result<Joined, &'static str>;
+
+
+/// The waiting tokenless viewer's delivery: the signed device half that met it, or the fixed reason it was removed for.
+pub type TokenlessDelivery = Result<TokenlessPaired, &'static str>;
+
+
+/// `(uuid, peer id)`: the viewer's `id` on one side, the signed `device_peer_id` on the other.
+pub type TokenlessKey = (String, String);
 
 
 /// The gate, set once it is built, so a reload hook built before it can reach it without a reference cycle.
@@ -82,3 +91,11 @@ pub type ListenerFn = fn(std::net::TcpListener) -> io::Result<TcpListener>;
 /// Builds the gate runtime with the given number of workers.
 #[cfg(unix)]
 pub type RuntimeFn = fn(usize) -> io::Result<tokio::runtime::Runtime>;
+
+
+/// The dead set, the live map and the dead tokenless index, borrowed together under the table lock.
+pub type Books<'a> = (
+    &'a mut BTreeMap<SessionId, u64>,
+    &'a mut HashMap<SessionId, LiveSession>,
+    &'a mut HashMap<TokenlessKey, DeadTokenless>,
+);

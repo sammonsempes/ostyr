@@ -19,6 +19,7 @@ readonly READY_ATTEMPTS=30
 readonly FLOOD_VIEWERS=20
 readonly FLOOD_SILENT=14
 readonly PENDING_DRAIN_SECONDS=33
+readonly RELOAD_SETTLE_SECONDS=2
 
 task_id="${1:?usage: rd-gate-live.sh <task-id> <gate binary> <relay_token example>}"
 gate_binary="${2:?gate binary}"
@@ -152,6 +153,21 @@ expect_ok "a viewer with no device is closed after the pair deadline" run_client
 stall_session="$(session_id)"
 expect_ok "a device that stops reading ends the session" run_client stall "$PEER" stall-uuid "$(issue viewer "$stall_session")" "$(issue device "$stall_session")"
 
+uuid_tokenless() { tee -a "$work/tokenless-uuids.txt" </proc/sys/kernel/random/uuid; }
+refused_without_hbbr "a tokenless viewer is refused while the setting is off (default)" run_client tokenrefused "$PEER" "$(uuid_tokenless)"
+relay "echo 'allow_tokenless_viewer: true' | sudo tee -a /run/ostyr-rd-gate/rd-gate.yaml >/dev/null && sudo systemctl reload ostyr-rd-gate"
+sleep "$RELOAD_SETTLE_SECONDS"
+tl="$(session_id)"
+expect_ok "tokenless viewer first, device 50 ms later: paired, bytes cross, a second tokenless viewer is closed" run_client tokenpair "$PEER" "$(uuid_tokenless)" "$(issue device "$tl")" 0.05
+tl="$(session_id)"
+expect_ok "signed device first then a tokenless viewer pairs" run_client tokendevicefirst "$PEER" "$(uuid_tokenless)" "$(issue device "$tl")"
+tl="$(session_id)"
+expect_ok "a tokenless viewer with another peer id never blocks the real viewer" run_client tokenwrongpeer "$PEER" "$(uuid_tokenless)" "$(issue device "$tl")" 987654321
+tl="$(session_id)"
+expect_ok "a tokenless viewer 6 s ahead of its device is closed (never recovered)" run_client tokenlate "$PEER" "$(uuid_tokenless)" "$(issue device "$tl")" 6
+refused_without_hbbr "a tokenless viewer with no device half is closed after its wait" run_client tokennodevice "$PEER" "$(uuid_tokenless)"
+sleep "$PENDING_DRAIN_SECONDS"
+
 relay "sudo systemctl stop ostyr-rd-gate"
 relay "sudo journalctl -u ostyr-rd-gate --no-pager" >"$work/gate-journal.txt"
 relay "sudo cat /var/lib/ostyr-rd-gate/audit.log" >"$work/audit.log"
@@ -164,10 +180,19 @@ for secret in pair-uuid-1 replay-uuid lonely-device third-uuid device-first-uuid
         leaks=$((leaks + 1))
     fi
 done
+mapfile -t tokenless_uuids <"$work/tokenless-uuids.txt"
+for secret in "${tokenless_uuids[@]}"; do
+    if grep -q -- "$secret" "$work/gate-journal.txt" "$work/audit.log"; then
+        log "LEAK: a tokenless uuid found in the gate journal or audit log"
+        leaks=$((leaks + 1))
+    fi
+done
 check "no token, uuid or peer id text in the gate journal or audit log" test "$leaks" = 0
 check "the audit log holds paired and ended records" grep -q -E 'remote_desktop.relay.ended' "$work/audit.log"
 check "the paired record names the viewer subject and both sources" grep -q -E 'viewer_subject.*alice' "$work/audit.log"
 check "the audit log names a replay refusal with its count" grep -q 'replayed' "$work/audit.log"
+check "a tokenless paired record carries viewer_mode tokenless" grep -q 'viewer_mode.*tokenless' "$work/audit.log"
+check "a second tokenless viewer of a paired uuid is audited session_used" grep -q 'session_used' "$work/audit.log"
 log "artefacts: $work"
 ((failures == 0)) || die "$failures check(s) failed"
 log "all rd-gate live checks passed"

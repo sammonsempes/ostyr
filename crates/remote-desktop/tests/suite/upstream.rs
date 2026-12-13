@@ -68,6 +68,7 @@ fn scripted(lost_attempts: usize, early_first: bool) -> (ConnectFn, Script) {
 
 fn pair_with(rig: &Rig, relay_claims: &RelayClaims, viewer: Halves, device: Halves) -> Result<Pair, Box<dyn std::error::Error>> {
     Ok(Pair {
+        tokenless: false,
         viewer,
         device,
         viewer_source: VIEWER_IP,

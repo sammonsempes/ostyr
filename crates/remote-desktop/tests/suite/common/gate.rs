@@ -1,7 +1,7 @@
 use super::types::TestResult;
 use super::{claims, context, key_entry, setup_with, token_for, valid_keys_text, LIFETIME, NOW, OTHER_SEED, PEER, RELAY_SEED, SMALL_CAP, TENANT};
 use core_audit::model::NewEntry;
-use core_config::reload::open_engine;
+use core_config::reload::{open_engine, reload};
 use core_config::types::SharedAuditFn;
 use prost::Message;
 use remote_desktop::admission::new_pool;
@@ -93,6 +93,7 @@ pub struct Rig {
     pub keys_path: PathBuf,
     pub connects: Arc<AtomicUsize>,
     pub upstreams: Arc<Mutex<Vec<DuplexStream>>>,
+    pub settings: Arc<Mutex<GateSettings>>,
     pub _dir: TempDir,
 }
 
@@ -105,6 +106,7 @@ pub fn gate_settings() -> GateSettings {
         keys_file: PathBuf::from("keys.yaml"),
         agent_keys_file: None,
         relay_public_key_file: PathBuf::from("relay.pub"),
+        allow_tokenless_viewer: false,
     }
 }
 
@@ -224,6 +226,7 @@ pub fn rig_all(
     let connects = Arc::new(AtomicUsize::new(0));
     let upstreams = Arc::new(Mutex::new(Vec::new()));
     let shared = Arc::new(Mutex::new(gate_settings()));
+    let settings = Arc::clone(&shared);
     let settings_log = core_audit::log::genesis_log(io::sink());
     let live = Arc::new(open_engine(
         Box::new(move || Ok(shared.lock().unwrap_or_else(PoisonError::into_inner).clone())),
@@ -240,6 +243,7 @@ pub fn rig_all(
         handshakes: new_pool(limits.max_handshakes, limits.max_handshakes_per_source),
         pending_pool: new_pool(limits.max_pending, limits.max_pending_per_source),
         sessions: new_pool(limits.max_sessions, limits.max_sessions_per_source),
+        tokenless_pool: new_pool(limits.max_tokenless, limits.max_tokenless_per_source),
         pending: Mutex::new(new_table(TENANT)),
         book: Mutex::new(RefusalBook::default()),
         audit: audit.unwrap_or_else(|| recording_audit(&entries)),
@@ -256,8 +260,22 @@ pub fn rig_all(
         keys_path,
         connects,
         upstreams,
+        settings,
         _dir: prepared._dir,
     })
+}
+
+
+pub fn set_tokenless(rig: &Rig, allowed: bool) {
+    rig.settings.lock().unwrap_or_else(PoisonError::into_inner).allow_tokenless_viewer = allowed;
+    reload(&rig.gate.live);
+}
+
+
+pub fn rig_tokenless(limits: Limits) -> Result<Rig, Box<dyn std::error::Error>> {
+    let built = rig_with(limits, None, os_random, RELAY_KEY, None)?;
+    set_tokenless(&built, true);
+    Ok(built)
 }
 
 

@@ -36,7 +36,9 @@ def field(number, data):
 
 
 def frame(peer, uuid, token):
-    inner = field(PEER_FIELD, peer.encode()) + field(UUID_FIELD, uuid.encode()) + field(LICENCE_FIELD, CLIENT_KEY.encode()) + field(TOKEN_FIELD, token.encode())
+    inner = field(PEER_FIELD, peer.encode()) + field(UUID_FIELD, uuid.encode()) + field(LICENCE_FIELD, CLIENT_KEY.encode())
+    if token is not None:
+        inner += field(TOKEN_FIELD, token.encode())
     body = field(18, inner)
     length = len(body)
     tagged = length << 2 | (0 if length < 0x40 else 1 if length < 0x4000 else 2)
@@ -189,6 +191,81 @@ def stall(host, peer, uuid, viewer_token, device_token):
     device.close()
 
 
+def tokenless_viewer(host, peer, uuid):
+    sock = connect(host)
+    sock.sendall(frame(peer, uuid, None))
+    return sock
+
+
+def tokenpair(host, peer, uuid, device_token, delay):
+    viewer = tokenless_viewer(host, peer, uuid)
+    time.sleep(float(delay))
+    device = connect(host)
+    device.sendall(frame(peer, uuid, device_token))
+    time.sleep(1.5)
+    cross("tokenpair", viewer, device)
+    second = tokenless_viewer(host, peer, uuid)
+    result("tokenpair_second_closed", closed_within(second, 5), "a second tokenless viewer of the paired uuid is closed")
+    viewer.close()
+    device.close()
+
+
+def tokendevicefirst(host, peer, uuid, device_token):
+    device = connect(host)
+    device.sendall(frame(peer, uuid, device_token))
+    time.sleep(0.7)
+    viewer = tokenless_viewer(host, peer, uuid)
+    time.sleep(1.5)
+    cross("tokendevicefirst", viewer, device)
+    viewer.close()
+    device.close()
+
+
+def tokenlate(host, peer, uuid, device_token, delay):
+    viewer = tokenless_viewer(host, peer, uuid)
+    time.sleep(float(delay))
+    closed = closed_within(viewer, 1)
+    device = connect(host)
+    device.sendall(frame(peer, uuid, device_token))
+    result("tokenlate", closed, "the viewer that waited %s s is closed before the device arrives" % delay)
+    device.close()
+
+
+def tokenwrongpeer(host, peer, uuid, device_token, wrong):
+    device = connect(host)
+    device.sendall(frame(peer, uuid, device_token))
+    time.sleep(0.7)
+    other = tokenless_viewer(host, wrong, uuid)
+    time.sleep(1)
+    real = tokenless_viewer(host, peer, uuid)
+    time.sleep(1.5)
+    cross("tokenwrongpeer", real, device)
+    other.close()
+    real.close()
+    device.close()
+
+
+def tokenrefused(host, peer, uuid):
+    viewer = tokenless_viewer(host, peer, uuid)
+    result("tokenrefused", closed_within(viewer, 3), "a tokenless viewer is closed at once")
+
+
+def tokennodevice(host, peer, uuid):
+    viewer = tokenless_viewer(host, peer, uuid)
+    started = time.time()
+    closed = closed_within(viewer, 10)
+    elapsed = time.time() - started
+    result("tokennodevice", closed and 3 < elapsed < 8, "closed after %.1f s" % elapsed)
+
+
+def devicehalf(host, peer, uuid, token, hold):
+    device = connect(host)
+    device.sendall(frame(peer, uuid, token))
+    time.sleep(float(hold))
+    result("devicehalf", True, "the signed device half was sent and held %s s" % hold)
+    device.close()
+
+
 def main():
     host, scenario, *rest = sys.argv[1:]
     table = {
@@ -203,6 +280,13 @@ def main():
         "viewers": lambda host_name, peer, count: viewers(host_name, peer, int(count)),
         "nopair": nopair,
         "stall": stall,
+        "tokenpair": tokenpair,
+        "tokendevicefirst": tokendevicefirst,
+        "tokenlate": tokenlate,
+        "tokenwrongpeer": tokenwrongpeer,
+        "tokennodevice": tokennodevice,
+        "tokenrefused": tokenrefused,
+        "devicehalf": devicehalf,
     }
     table[scenario](host, *rest)
 

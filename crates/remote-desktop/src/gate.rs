@@ -4,17 +4,21 @@ use crate::copy::run_copy;
 use crate::error::{FrameError, TokenError};
 use crate::frame::{encode_gate_request, read_request_relay_async};
 use crate::gate_model::{
-    Admission, Arrival, Beating, End, Ended, Event, Gate, GateSettings, Halves, ListenSwitch, LiveSession, Pair, Paired, PendingHalf, Permit,
-    PoolRefusal, Refusal, Snapshot, Table, DEFAULT_CONN, HALVES_PER_SESSION, MAX_UPSTREAM_ATTEMPTS, MODULE, REASON_ACCEPT, REASON_BAD_PEER,
-    REASON_CANCELLED, REASON_CONN_TYPE, REASON_DEAD_FULL, REASON_ENCODE, REASON_FIRST_FRAME_TIMEOUT, REASON_FRAME_BODY, REASON_FRAME_HEADER,
-    REASON_FRAME_READ, REASON_HANDSHAKE_SOURCE, REASON_HANDSHAKE_TOTAL, REASON_KEEPALIVE, REASON_KEY_CHANGED, REASON_PAIR_MISMATCH,
-    REASON_PAIR_TIMEOUT, REASON_PENDING_SOURCE, REASON_PENDING_TOTAL, REASON_RANDOM, REASON_SECOND_HALF, REASON_SESSIONS_SOURCE,
-    REASON_SESSIONS_TOTAL, REASON_SESSION_USED, REASON_TENANT_CHANGED, REASON_UPSTREAM, REASON_UPSTREAM_LOST, UPSTREAM_UUID_BYTES,
+    Admission, Arrival, Beating, DeadTokenless, End, Ended, Event, Gate, GateSettings, Halves, Joined, ListenSwitch, LiveSession, Pair, Paired,
+    PendingHalf, Permit, PoolRefusal, Refusal, Snapshot, Table, TokenlessAdmission, TokenlessArrival, TokenlessJoin, TokenlessPaired, TokenlessWait,
+    DEFAULT_CONN, HALVES_PER_SESSION, MAX_UPSTREAM_ATTEMPTS, MODULE, REASON_ACCEPT, REASON_BAD_PEER, REASON_BAD_UUID, REASON_CANCELLED,
+    REASON_CONN_TYPE, REASON_DEAD_FULL, REASON_ENCODE, REASON_FIRST_FRAME_TIMEOUT, REASON_FRAME_BODY, REASON_FRAME_HEADER, REASON_FRAME_READ,
+    REASON_HANDSHAKE_SOURCE, REASON_HANDSHAKE_TOTAL, REASON_KEEPALIVE, REASON_KEY_CHANGED, REASON_PAIR_MISMATCH, REASON_PAIR_TIMEOUT,
+    REASON_PENDING_SOURCE, REASON_PENDING_TOTAL, REASON_RANDOM, REASON_SECOND_HALF, REASON_SESSIONS_SOURCE, REASON_SESSIONS_TOTAL,
+    REASON_SESSION_USED, REASON_TENANT_CHANGED, REASON_TOKENLESS_DISABLED, REASON_TOKENLESS_FULL, REASON_TOKENLESS_SOURCE, REASON_TOKENLESS_TIMEOUT,
+    REASON_UPSTREAM, REASON_UPSTREAM_LOST, UPSTREAM_UUID_BYTES, UUID_DASHES, UUID_LENGTH,
 };
 use crate::heartbeat::{heartbeat_tick, note_upstream};
 use crate::model::{RelayClaims, RelayKeys, RequestRelay, Role, CLOCK_SKEW_SECONDS};
 use crate::token::{check_key, check_token, signed_claims};
-use crate::types::{BoxRead, ConnectFn, Delivery, ListenerFn, Nonce, PendingKey, PendingTable, SessionId, SharedStop};
+use crate::types::{
+    Books, BoxRead, ConnectFn, Delivery, ListenerFn, Nonce, PendingKey, PendingTable, SessionId, SharedStop, TokenlessDelivery, TokenlessKey,
+};
 use core_audit::model::{Actor, ActorKind, NewEntry, Outcome};
 use core_config::reload::current_config;
 use core_config::types::ConfigState;
@@ -37,7 +41,7 @@ use tokio::time::{interval, interval_at, sleep, timeout, Instant, MissedTickBeha
 use tracing::{debug, info, warn};
 
 
-pub const DECLARED_KEYS: [&str; 14] = [
+pub const DECLARED_KEYS: [&str; 15] = [
     "result",
     "diff",
     "reason",
@@ -52,6 +56,7 @@ pub const DECLARED_KEYS: [&str; 14] = [
     "bytes",
     "duration_seconds",
     "overflow",
+    "viewer_mode",
 ];
 
 
@@ -74,6 +79,15 @@ pub const SUMMARY_ACTION: &str = "remote_desktop.relay.refusals";
 
 
 pub const SOURCE_NONE: &str = "none";
+
+
+pub const TOKENLESS_PURGED_ACTION: &str = "remote_desktop.relay.tokenless_purged";
+
+
+pub const VIEWER_MODE_KEY: &str = "viewer_mode";
+
+
+pub const VIEWER_MODE_TOKENLESS: &str = "tokenless";
 
 
 pub const KEYS_PURGED_ACTION: &str = "remote_desktop.relay.keys_purged";
@@ -114,6 +128,7 @@ pub fn settings_state(settings: &GateSettings) -> ConfigState {
         ("keys_file", settings.keys_file.display().to_string()),
         ("agent_keys_file", agent),
         ("relay_public_key_file", settings.relay_public_key_file.display().to_string()),
+        ("allow_tokenless_viewer", settings.allow_tokenless_viewer.to_string()),
     ]
     .into_iter()
     .map(|(name, value)| (name.to_owned(), value))
@@ -343,6 +358,9 @@ pub fn new_table(tenant: &str) -> Table {
         pending: HashMap::new(),
         dead: BTreeMap::new(),
         live: HashMap::new(),
+        tokenless: HashMap::new(),
+        dead_tokenless: HashMap::new(),
+        generation: 0,
     }
 }
 
@@ -363,6 +381,30 @@ pub fn remove_pending(table: &PendingTable, key: &PendingKey, role: Role, nonce:
 pub async fn expire_pending(gate: Arc<Gate>, key: PendingKey, role: Role, nonce: Nonce) {
     sleep(gate.limits.pair).await;
     remove_pending(&gate.pending, &key, role, nonce);
+}
+
+
+/// Removes the waiting tokenless viewer only when it is still the entry of this generation: dropping it drops the sender and wakes its task.
+pub fn remove_tokenless(table: &PendingTable, tokenless_key: &TokenlessKey, generation: u64) {
+    let mut guard = table.lock().unwrap_or_else(PoisonError::into_inner);
+    if guard.tokenless.get(tokenless_key).is_some_and(|wait| wait.generation == generation) {
+        guard.tokenless.remove(tokenless_key);
+    }
+}
+
+
+pub async fn expire_tokenless(gate: Arc<Gate>, tokenless_key: TokenlessKey, generation: u64) {
+    sleep(gate.limits.tokenless_wait).await;
+    remove_tokenless(&gate.pending, &tokenless_key, generation);
+}
+
+
+/// A reload that turns the setting off refuses every waiting tokenless viewer under the table lock; returns how many were still waiting. Waiting device halves stay.
+pub fn refuse_tokenless(gate: &Gate) -> usize {
+    let mut guard = gate.pending.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.tokenless.drain().fold(0, |count, (_key, wait)| {
+        count + usize::from(wait.deliver.send(Err(REASON_TOKENLESS_DISABLED)).is_ok())
+    })
 }
 
 
@@ -432,7 +474,7 @@ pub fn deliver_pair(
     arrival: Arrival,
 ) -> Result<Admission, Refusal> {
     let claims = arrival.claims.clone();
-    let key_ids = [entry.get().claims.key_id.clone(), claims.key_id.clone()];
+    let key_ids = vec![entry.get().claims.key_id.clone(), claims.key_id.clone()];
     let until = entry.get().claims.expires_at.max(claims.expires_at).saturating_add(CLOCK_SKEW_SECONDS);
     let (cancel_sender, cancel) = watch::channel(false);
     let paired = Paired {
@@ -440,7 +482,7 @@ pub fn deliver_pair(
         snapshot: snapshot_of(gate),
         cancel,
     };
-    entry.remove().deliver.send(Ok(paired)).map_or_else(
+    entry.remove().deliver.send(Ok(Joined::Signed(paired))).map_or_else(
         |_unsent| Err(refuse_signed(REASON_PAIR_TIMEOUT, &claims)),
         |()| {
             dead.insert(claims.session_id, until);
@@ -457,30 +499,223 @@ pub fn deliver_pair(
 }
 
 
+/// `(uuid, peer id)` of a signed device half whose uuid is canonical: the only halves a tokenless viewer can meet.
+pub fn device_key_of(uuid: &str, claims: &RelayClaims) -> Option<TokenlessKey> {
+    (claims.role == Role::Device && is_canonical_uuid(uuid)).then(|| (uuid.to_owned(), claims.device_peer_id.clone()))
+}
+
+
+/// Exactly 36 characters, `8-4-4-4-12` lowercase hexadecimal: the only uuid form a tokenless half is paired on.
+pub fn is_canonical_uuid(uuid: &str) -> bool {
+    uuid.len() == UUID_LENGTH
+        && uuid.bytes().enumerate().all(|(index, byte)| {
+            if UUID_DASHES.contains(&index) {
+                byte == b'-'
+            } else {
+                matches!(byte, b'0'..=b'9' | b'a'..=b'f')
+            }
+        })
+}
+
+
+/// The waiting signed device half of a tokenless key, if any.
+pub fn is_device_of(key: &PendingKey, half: &PendingHalf, tokenless_key: &TokenlessKey) -> bool {
+    half.role == Role::Device && key.1 == tokenless_key.0 && half.claims.device_peer_id == tokenless_key.1
+}
+
+
+pub fn find_device<'a>(pending: &'a HashMap<PendingKey, PendingHalf>, tokenless_key: &TokenlessKey) -> Option<(&'a PendingKey, &'a PendingHalf)> {
+    pending.iter().find(|(key, half)| is_device_of(key, half, tokenless_key))
+}
+
+
+pub fn prune_dead(table: &mut Table, now: u64) {
+    table.dead.retain(|_session, until| *until > now);
+    table.dead_tokenless.retain(|_key, dead| dead.until > now);
+}
+
+
+/// Records a tokenless pairing: the session is dead for good (as a signed pair), the key too, and the live map holds the device's key alone.
+pub fn record_tokenless(books: Books<'_>, tokenless_key: TokenlessKey, claims: &RelayClaims, cancel: watch::Sender<bool>) {
+    let (dead, live, dead_tokenless) = books;
+    let until = claims.expires_at.saturating_add(CLOCK_SKEW_SECONDS);
+    dead.insert(claims.session_id, until);
+    live.insert(
+        claims.session_id,
+        LiveSession {
+            cancel,
+            key_ids: vec![claims.key_id.clone()],
+        },
+    );
+    dead_tokenless.insert(
+        tokenless_key,
+        DeadTokenless {
+            session: claims.session_id,
+            tenant: claims.tenant.clone(),
+            until,
+        },
+    );
+}
+
+
+/// A signed device half arrives where a tokenless viewer waits under its key: the viewer is handed the device half, and the pairing is recorded.
+pub fn meet_viewer(
+    gate: &Gate,
+    entry: OccupiedEntry<'_, TokenlessKey, TokenlessWait>,
+    books: Books<'_>,
+    arrival: Arrival,
+) -> Result<Admission, Refusal> {
+    if books.0.len() >= gate.verifier.max_live_tokens / HALVES_PER_SESSION {
+        Err(refuse_signed(REASON_DEAD_FULL, &arrival.claims))
+    } else {
+        let claims = arrival.claims.clone();
+        let (cancel_sender, cancel) = watch::channel(false);
+        let paired = TokenlessPaired {
+            device: arrival,
+            snapshot: snapshot_of(gate),
+            cancel,
+        };
+        let (tokenless_key, wait) = entry.remove_entry();
+        wait.deliver.send(Ok(paired)).map_or_else(
+            |_unsent| Err(refuse_signed(REASON_PAIR_TIMEOUT, &claims)),
+            |()| {
+                record_tokenless(books, tokenless_key, &claims, cancel_sender);
+                Ok(Admission::Paired)
+            },
+        )
+    }
+}
+
+
+/// Insert-or-pair of a signed half under the table lock; a second device half of one tokenless key is refused alone.
+pub fn seat_half(gate: &Arc<Gate>, table: &mut Table, uuid: &str, arrival: Arrival, now: u64) -> Result<Admission, Refusal> {
+    let key: PendingKey = (arrival.claims.session_id, uuid.to_owned());
+    let second_device = device_key_of(uuid, &arrival.claims).is_some_and(|tokenless_key| find_device(&table.pending, &tokenless_key).is_some());
+    if second_device {
+        Err(refuse_signed(REASON_SECOND_HALF, &arrival.claims))
+    } else {
+        match table.pending.entry(key.clone()) {
+            Entry::Vacant(slot) => {
+                let (deliver, receiver) = oneshot::channel();
+                let (role, nonce) = (arrival.claims.role, arrival.claims.nonce);
+                slot.insert(PendingHalf {
+                    role,
+                    claims: arrival.claims.clone(),
+                    deliver,
+                });
+                tokio::spawn(expire_pending(Arc::clone(gate), key, role, nonce));
+                Ok(Admission::Waiting(receiver, Box::new(arrival)))
+            }
+            Entry::Occupied(entry) => {
+                check_pairing(gate, entry.get(), &arrival.claims, table.dead.len(), now)?;
+                deliver_pair(gate, entry, &mut table.dead, &mut table.live, arrival)
+            }
+        }
+    }
+}
+
+
 /// Look-up, re-checks, insert-or-pair and the move into the live map happen under one table lock; a half that waits gets its resources back.
 pub fn admit_half(gate: &Arc<Gate>, uuid: &str, arrival: Arrival) -> Result<Admission, Refusal> {
     let now = (gate.now)();
     let mut guard = gate.pending.lock().unwrap_or_else(PoisonError::into_inner);
     let table = &mut *guard;
-    table.dead.retain(|_session, until| *until > now);
+    prune_dead(table, now);
     check_arrival(gate, table, &arrival.claims, now)?;
-    let key: PendingKey = (arrival.claims.session_id, uuid.to_owned());
-    match table.pending.entry(key.clone()) {
-        Entry::Vacant(slot) => {
-            let (deliver, receiver) = oneshot::channel();
-            let (role, nonce) = (arrival.claims.role, arrival.claims.nonce);
-            slot.insert(PendingHalf {
-                role,
-                claims: arrival.claims.clone(),
-                deliver,
-            });
-            tokio::spawn(expire_pending(Arc::clone(gate), key, role, nonce));
-            Ok(Admission::Waiting(receiver, Box::new(arrival)))
-        }
-        Entry::Occupied(entry) => {
-            check_pairing(gate, entry.get(), &arrival.claims, table.dead.len(), now)?;
-            deliver_pair(gate, entry, &mut table.dead, &mut table.live, arrival)
-        }
+    let viewer = device_key_of(uuid, &arrival.claims).and_then(|tokenless_key| match table.tokenless.entry(tokenless_key) {
+        Entry::Occupied(entry) => Some(entry),
+        Entry::Vacant(_) => None,
+    });
+    match viewer {
+        Some(entry) => meet_viewer(gate, entry, (&mut table.dead, &mut table.live, &mut table.dead_tokenless), arrival),
+        None => seat_half(gate, table, uuid, arrival, now),
+    }
+}
+
+
+/// The setting, the key's dead index and the waiting viewer of the key, in that order; a refusal here names no session unless the key was paired.
+pub fn check_tokenless_arrival(gate: &Gate, table: &Table, tokenless_key: &TokenlessKey) -> Result<(), Refusal> {
+    if !current_settings(gate).allow_tokenless_viewer {
+        Err(refuse(REASON_TOKENLESS_DISABLED))
+    } else if let Some(dead) = table.dead_tokenless.get(tokenless_key) {
+        Err(Refusal {
+            reason: REASON_SESSION_USED.to_owned(),
+            session: Some(dead.session),
+            tenant: Some(dead.tenant.clone()),
+        })
+    } else if table.tokenless.contains_key(tokenless_key) {
+        Err(refuse(REASON_SECOND_HALF))
+    } else {
+        Ok(())
+    }
+}
+
+
+/// A tokenless viewer meets the waiting device half: a full dead set or a changed key refuses the viewer alone and the device half stays.
+pub fn check_viewer_meets(gate: &Gate, device: &PendingHalf, dead_count: usize, now: u64) -> Result<(), Refusal> {
+    if dead_count >= gate.verifier.max_live_tokens / HALVES_PER_SESSION {
+        Err(refuse(REASON_DEAD_FULL))
+    } else {
+        check_half_key(gate, &device.claims, now).map_err(|_changed| refuse(REASON_KEY_CHANGED))
+    }
+}
+
+
+/// The device half was removed from the table: it is handed the viewer, and only when it took it the pairing is recorded.
+pub fn meet_device(
+    gate: &Gate,
+    table: &mut Table,
+    tokenless_key: TokenlessKey,
+    device: PendingHalf,
+    viewer: TokenlessArrival,
+) -> Result<TokenlessAdmission, Refusal> {
+    let (cancel_sender, cancel) = watch::channel(false);
+    let join = TokenlessJoin {
+        viewer,
+        snapshot: snapshot_of(gate),
+        cancel,
+    };
+    device.deliver.send(Ok(Joined::Tokenless(join))).map_or_else(
+        |_unsent| Err(refuse(REASON_PAIR_TIMEOUT)),
+        |()| {
+            record_tokenless(
+                (&mut table.dead, &mut table.live, &mut table.dead_tokenless),
+                tokenless_key,
+                &device.claims,
+                cancel_sender,
+            );
+            Ok(TokenlessAdmission::Paired)
+        },
+    )
+}
+
+
+/// No device half waits: the viewer waits under its key for `tokenless_wait`, the generation tells its expiry from a later entry of the key.
+pub fn seat_viewer(gate: &Arc<Gate>, table: &mut Table, tokenless_key: TokenlessKey, viewer: TokenlessArrival) -> TokenlessAdmission {
+    table.generation = table.generation.saturating_add(1);
+    let generation = table.generation;
+    let (deliver, receiver) = oneshot::channel();
+    table.tokenless.insert(tokenless_key.clone(), TokenlessWait { generation, deliver });
+    tokio::spawn(expire_tokenless(Arc::clone(gate), tokenless_key, generation));
+    TokenlessAdmission::Waiting(receiver, Box::new(viewer))
+}
+
+
+/// A tokenless viewer under the table lock: it pairs at once with the waiting device half of its `(uuid, peer id)`, or it waits.
+pub fn admit_tokenless(gate: &Arc<Gate>, uuid: &str, peer_id: &str, viewer: TokenlessArrival) -> Result<TokenlessAdmission, Refusal> {
+    let now = (gate.now)();
+    let mut guard = gate.pending.lock().unwrap_or_else(PoisonError::into_inner);
+    let table = &mut *guard;
+    prune_dead(table, now);
+    let tokenless_key: TokenlessKey = (uuid.to_owned(), peer_id.to_owned());
+    check_tokenless_arrival(gate, table, &tokenless_key)?;
+    find_device(&table.pending, &tokenless_key)
+        .map(|(_key, device)| check_viewer_meets(gate, device, table.dead.len(), now))
+        .transpose()?;
+    let found = table.pending.extract_if(|key, half| is_device_of(key, half, &tokenless_key)).next();
+    match found {
+        Some((_key, device)) => meet_device(gate, table, tokenless_key, device, viewer),
+        None => Ok(seat_viewer(gate, table, tokenless_key, viewer)),
     }
 }
 
@@ -664,16 +899,22 @@ pub async fn relay_pair(gate: &Gate, pair: Pair, cancel: watch::Receiver<bool>) 
         claims,
         snapshot,
         permits,
+        tokenless,
     } = pair;
     let opened = open_legs(gate, &snapshot, &claims, &cancel).await;
     note_upstream(&gate.window, upstream_outcome(&opened));
     let (upstream_viewer, upstream_device) = opened?.ok_or_else(|| refuse_signed(REASON_UPSTREAM_LOST, &claims))?;
     let target = session_hex(claims.session_id);
     let started = Instant::now();
+    let viewer_identity = if tokenless {
+        (VIEWER_MODE_KEY, VIEWER_MODE_TOKENLESS.to_owned())
+    } else {
+        ("viewer_subject", claims.viewer_subject.clone())
+    };
     let identity = [
         ("viewer_source", viewer_source.to_string()),
         ("device_source", device_source.to_string()),
-        ("viewer_subject", claims.viewer_subject.clone()),
+        viewer_identity,
     ];
     record_audit(gate, audit_entry(&claims.tenant, PAIRED_ACTION, &target, &identity));
     let Ended { end, bytes } = run_copy(viewer, device, upstream_viewer, upstream_device, &gate.limits, cancel).await;
@@ -704,14 +945,35 @@ pub fn order_pair(own: Arrival, paired: Paired) -> (Pair, watch::Receiver<bool>)
         claims: viewer.claims,
         snapshot,
         permits: [viewer.permit, device.permit],
+        tokenless: false,
     };
     (pair, cancel)
+}
+
+
+/// The pair of a tokenless viewer and a signed device half: session, tenant, connection type and key come from the device claims alone.
+pub fn tokenless_pair(viewer: TokenlessArrival, device: Arrival, snapshot: Snapshot) -> Pair {
+    Pair {
+        viewer: viewer.client,
+        device: device.client,
+        viewer_source: viewer.source,
+        device_source: device.source,
+        claims: device.claims,
+        snapshot,
+        permits: [viewer.permit, device.permit],
+        tokenless: true,
+    }
 }
 
 
 /// The waiting half's task serves the pair; the live entry goes when the session ends, however it ends.
 pub async fn serve_session(gate: &Gate, own: Arrival, paired: Paired) -> Result<(), Refusal> {
     let (pair, cancel) = order_pair(own, paired);
+    serve_pair(gate, pair, cancel).await
+}
+
+
+pub async fn serve_pair(gate: &Gate, pair: Pair, cancel: watch::Receiver<bool>) -> Result<(), Refusal> {
     let session = pair.claims.session_id;
     let outcome = relay_pair(gate, pair, cancel).await;
     remove_live(&gate.pending, session);
@@ -722,18 +984,32 @@ pub async fn serve_session(gate: &Gate, own: Arrival, paired: Paired) -> Result<
 /// A waiting half: until the other half hands its connection over, or the entry expires and the sender is dropped.
 pub async fn await_pair(gate: &Gate, receiver: oneshot::Receiver<Delivery>, waiting: Arrival, pending_slot: Permit) -> Result<(), Refusal> {
     let delivery: Delivery = receiver.await.map_err(|_closed| refuse_signed(REASON_PAIR_TIMEOUT, &waiting.claims))?;
-    let paired = delivery.map_err(|reason| refuse_signed(reason, &waiting.claims))?;
+    let joined = delivery.map_err(|reason| refuse_signed(reason, &waiting.claims))?;
     drop(pending_slot);
-    serve_session(gate, waiting, paired).await
+    match joined {
+        Joined::Signed(paired) => serve_session(gate, waiting, paired).await,
+        Joined::Tokenless(TokenlessJoin { viewer, snapshot, cancel }) => serve_pair(gate, tokenless_pair(viewer, waiting, snapshot), cancel).await,
+    }
 }
 
 
-/// One half, any role: caps before the token is spent, the full check, then the table decides.
-pub async fn run_half(gate: &Arc<Gate>, mut client: Halves, peer: IpAddr) -> Result<(), Refusal> {
-    let handshake =
-        take_permit(&gate.handshakes, peer).map_err(|refusal| refuse(pool_reason(refusal, REASON_HANDSHAKE_TOTAL, REASON_HANDSHAKE_SOURCE)))?;
+/// A waiting tokenless viewer: until the device half hands its connection over, or the entry expires or a reload refuses it.
+pub async fn await_tokenless(
+    gate: &Gate,
+    receiver: oneshot::Receiver<TokenlessDelivery>,
+    waiting: TokenlessArrival,
+    tokenless_slot: Permit,
+) -> Result<(), Refusal> {
+    let delivery: TokenlessDelivery = receiver.await.map_err(|_closed| refuse(REASON_TOKENLESS_TIMEOUT))?;
+    let TokenlessPaired { device, snapshot, cancel } = delivery.map_err(refuse)?;
+    drop(tokenless_slot);
+    serve_pair(gate, tokenless_pair(waiting, device, snapshot), cancel).await
+}
+
+
+/// A signed half: caps before the token is spent, the full check, then the table decides.
+pub async fn run_signed(gate: &Arc<Gate>, client: Halves, peer: IpAddr, handshake: Permit, request: RequestRelay) -> Result<(), Refusal> {
     let settings = current_settings(gate);
-    let request = read_first(gate, &mut client.read).await?;
     let claims = identify(gate, &settings, &request)?;
     drop(handshake);
     let pending_slot = take_permit(&gate.pending_pool, peer)
@@ -750,6 +1026,56 @@ pub async fn run_half(gate: &Arc<Gate>, mut client: Halves, peer: IpAddr) -> Res
     match admit_half(gate, &request.uuid, arrival)? {
         Admission::Waiting(receiver, waiting) => await_pair(gate, receiver, *waiting, pending_slot).await,
         Admission::Paired => Ok(()),
+    }
+}
+
+
+/// What a tokenless half must satisfy before it takes any slot: connection type, the setting, the peer grammar, a canonical uuid.
+pub fn check_tokenless(settings: &GateSettings, request: &RequestRelay) -> Result<(), Refusal> {
+    if request.conn_type != DEFAULT_CONN {
+        Err(refuse(REASON_CONN_TYPE))
+    } else if !settings.allow_tokenless_viewer {
+        Err(refuse(REASON_TOKENLESS_DISABLED))
+    } else if check_expectation(&request.id, &settings.tenant).is_err() {
+        Err(refuse(REASON_BAD_PEER))
+    } else if !is_canonical_uuid(&request.uuid) {
+        Err(refuse(REASON_BAD_UUID))
+    } else {
+        Ok(())
+    }
+}
+
+
+/// A viewer half with no token: its own pool and a session slot are taken before the table decides; no claims exist for it.
+pub async fn run_tokenless(gate: &Arc<Gate>, client: Halves, peer: IpAddr, handshake: Permit, request: RequestRelay) -> Result<(), Refusal> {
+    let settings = current_settings(gate);
+    check_tokenless(&settings, &request)?;
+    drop(handshake);
+    let tokenless_slot =
+        take_permit(&gate.tokenless_pool, peer).map_err(|refusal| refuse(pool_reason(refusal, REASON_TOKENLESS_FULL, REASON_TOKENLESS_SOURCE)))?;
+    let session_slot =
+        take_permit(&gate.sessions, peer).map_err(|refusal| refuse(pool_reason(refusal, REASON_SESSIONS_TOTAL, REASON_SESSIONS_SOURCE)))?;
+    let viewer = TokenlessArrival {
+        client,
+        permit: session_slot,
+        source: peer,
+    };
+    match admit_tokenless(gate, &request.uuid, &request.id, viewer)? {
+        TokenlessAdmission::Waiting(receiver, waiting) => await_tokenless(gate, receiver, *waiting, tokenless_slot).await,
+        TokenlessAdmission::Paired => Ok(()),
+    }
+}
+
+
+/// One half, any role: a handshake slot, the first frame, then the signed or the tokenless path (no token field at all).
+pub async fn run_half(gate: &Arc<Gate>, mut client: Halves, peer: IpAddr) -> Result<(), Refusal> {
+    let handshake =
+        take_permit(&gate.handshakes, peer).map_err(|refusal| refuse(pool_reason(refusal, REASON_HANDSHAKE_TOTAL, REASON_HANDSHAKE_SOURCE)))?;
+    let request = read_first(gate, &mut client.read).await?;
+    if request.token.is_empty() {
+        run_tokenless(gate, client, peer, handshake, request).await
+    } else {
+        run_signed(gate, client, peer, handshake, request).await
     }
 }
 

@@ -1,5 +1,7 @@
 use crate::model::{RelayClaims, Role, Verifier};
-use crate::types::{BoxRead, BoxWrite, ConnectFn, Delivery, FillFn, KeepaliveFn, NowFn, PendingKey, PendingTable, SessionId};
+use crate::types::{
+    BoxRead, BoxWrite, ConnectFn, Delivery, FillFn, KeepaliveFn, NowFn, PendingKey, PendingTable, SessionId, TokenlessDelivery, TokenlessKey,
+};
 use core_config::heartbeat::{HeartbeatState, HEARTBEAT_PERIOD_SECONDS};
 use core_config::reload::ReloadEngine;
 use core_config::types::SharedAuditFn;
@@ -62,6 +64,22 @@ pub const MAX_SESSIONS_PER_SOURCE: usize = 16;
 
 /// Distinct `(session, reason)` pairs audited per interval; the rest are counted in one overflow figure.
 pub const MAX_AUDIT_KEYS: usize = 1_024;
+
+
+/// How long a tokenless viewer half waits for the signed device half of its uuid and peer id (the stock client retries later with a new uuid).
+pub const TOKENLESS_WAIT_SECONDS: u64 = 5;
+
+
+pub const MAX_TOKENLESS_WAITING: usize = 256;
+
+
+pub const MAX_TOKENLESS_PER_SOURCE: usize = 4;
+
+
+pub const UUID_LENGTH: usize = 36;
+
+
+pub const UUID_DASHES: [usize; 4] = [8, 13, 18, 23];
 
 
 pub const BUFFER_BYTES: usize = 8192;
@@ -195,6 +213,21 @@ pub const REASON_KEEPALIVE: &str = "keepalive_failed";
 pub const REASON_ACCEPT: &str = "accept_failed";
 
 
+pub const REASON_TOKENLESS_DISABLED: &str = "tokenless_disabled";
+
+
+pub const REASON_BAD_UUID: &str = "bad_uuid";
+
+
+pub const REASON_TOKENLESS_FULL: &str = "tokenless_full";
+
+
+pub const REASON_TOKENLESS_SOURCE: &str = "tokenless_source";
+
+
+pub const REASON_TOKENLESS_TIMEOUT: &str = "tokenless_timeout";
+
+
 /// The two halves of one connection, boxed so tests can use in-memory streams.
 pub struct Halves {
     pub read: BoxRead,
@@ -207,6 +240,7 @@ pub struct Halves {
 pub struct Limits {
     pub first_frame: Duration,
     pub pair: Duration,
+    pub tokenless_wait: Duration,
     pub connect: Duration,
     pub write: Duration,
     pub upstream_gap: Duration,
@@ -223,6 +257,8 @@ pub struct Limits {
     pub max_sessions: usize,
     pub max_sessions_per_source: usize,
     pub max_audit_keys: usize,
+    pub max_tokenless: usize,
+    pub max_tokenless_per_source: usize,
 }
 
 
@@ -231,6 +267,7 @@ impl Default for Limits {
         Self {
             first_frame: Duration::from_secs(FIRST_FRAME_SECONDS),
             pair: Duration::from_secs(PAIR_SECONDS),
+            tokenless_wait: Duration::from_secs(TOKENLESS_WAIT_SECONDS),
             connect: Duration::from_secs(CONNECT_SECONDS),
             write: Duration::from_secs(WRITE_SECONDS),
             upstream_gap: Duration::from_millis(UPSTREAM_GAP_MILLIS),
@@ -247,6 +284,8 @@ impl Default for Limits {
             max_sessions: MAX_SESSIONS,
             max_sessions_per_source: MAX_SESSIONS_PER_SOURCE,
             max_audit_keys: MAX_AUDIT_KEYS,
+            max_tokenless: MAX_TOKENLESS_WAITING,
+            max_tokenless_per_source: MAX_TOKENLESS_PER_SOURCE,
         }
     }
 }
@@ -319,6 +358,7 @@ pub struct Pair {
     pub claims: RelayClaims,
     pub snapshot: Snapshot,
     pub permits: [Permit; HALVES_PER_SESSION],
+    pub tokenless: bool,
 }
 
 
@@ -327,6 +367,60 @@ pub struct PendingHalf {
     pub role: Role,
     pub claims: RelayClaims,
     pub deliver: oneshot::Sender<Delivery>,
+}
+
+
+/// A viewer half that carried no token: its connection, its session slot and its source; it has no claims, session id, tenant or key id.
+pub struct TokenlessArrival {
+    pub client: Halves,
+    pub permit: Permit,
+    pub source: IpAddr,
+}
+
+
+/// What the arriving signed device half hands to the waiting tokenless viewer's task.
+pub struct TokenlessPaired {
+    pub device: Arrival,
+    pub snapshot: Snapshot,
+    pub cancel: watch::Receiver<bool>,
+}
+
+
+/// What a tokenless viewer arriving at a waiting device half hands to that half's task.
+pub struct TokenlessJoin {
+    pub viewer: TokenlessArrival,
+    pub snapshot: Snapshot,
+    pub cancel: watch::Receiver<bool>,
+}
+
+
+/// What a waiting signed half receives: the other signed half, or a tokenless viewer.
+pub enum Joined {
+    Signed(Paired),
+    Tokenless(TokenlessJoin),
+}
+
+
+/// A tokenless viewer half waiting under its `(uuid, peer id)` key; the generation tells a stale expiry from the entry it was made for.
+pub struct TokenlessWait {
+    pub generation: u64,
+    pub deliver: oneshot::Sender<TokenlessDelivery>,
+}
+
+
+/// A paired tokenless key: the session it opened, that session's tenant and the unix time the key stays dead to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadTokenless {
+    pub session: SessionId,
+    pub tenant: String,
+    pub until: u64,
+}
+
+
+/// What the table decided for a tokenless viewer: it waits (and gets its resources back) or it met a waiting device half.
+pub enum TokenlessAdmission {
+    Waiting(oneshot::Receiver<TokenlessDelivery>, Box<TokenlessArrival>),
+    Paired,
 }
 
 
@@ -340,7 +434,7 @@ pub enum Admission {
 /// A paired session in flight: the cancel sender and the signing key ids of its two halves.
 pub struct LiveSession {
     pub cancel: watch::Sender<bool>,
-    pub key_ids: [String; HALVES_PER_SESSION],
+    pub key_ids: Vec<String>,
 }
 
 
@@ -350,6 +444,9 @@ pub struct Table {
     pub pending: HashMap<PendingKey, PendingHalf>,
     pub dead: BTreeMap<SessionId, u64>,
     pub live: HashMap<SessionId, LiveSession>,
+    pub tokenless: HashMap<TokenlessKey, TokenlessWait>,
+    pub dead_tokenless: HashMap<TokenlessKey, DeadTokenless>,
+    pub generation: u64,
 }
 
 
@@ -401,6 +498,7 @@ pub struct Gate {
     pub handshakes: Arc<Pool>,
     pub pending_pool: Arc<Pool>,
     pub sessions: Arc<Pool>,
+    pub tokenless_pool: Arc<Pool>,
     pub pending: PendingTable,
     pub book: Mutex<RefusalBook>,
     pub audit: Box<SharedAuditFn>,
@@ -426,6 +524,8 @@ pub struct GateSettings {
     #[serde(default)]
     pub agent_keys_file: Option<PathBuf>,
     pub relay_public_key_file: PathBuf,
+    #[serde(default)]
+    pub allow_tokenless_viewer: bool,
 }
 
 
