@@ -34,6 +34,7 @@ mod serve_tick;
 mod serve_types;
 mod snmp;
 mod spool;
+mod syslog_frame;
 mod template;
 #[cfg(unix)]
 mod trap_listen;

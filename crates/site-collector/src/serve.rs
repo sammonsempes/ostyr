@@ -65,13 +65,14 @@ pub fn log_forward(outcome: &Result<ForwardReport, ForwardError>, templates: &st
                 forwarded,
                 refused_full,
                 time_substituted,
+                unframed,
                 ..
             } = *report;
             let problems = report.skipped_unparsable + report.skipped_unknown_version + refused_full;
             if problems > 0 {
                 warn!(forwarded, problems, refused_full, templates, "forward pass with skipped records");
             } else {
-                info!(forwarded, time_substituted, templates, "forward pass");
+                info!(forwarded, time_substituted, unframed, templates, "forward pass");
             }
         }
         Err(failure) => {

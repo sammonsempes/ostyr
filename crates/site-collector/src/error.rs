@@ -117,6 +117,15 @@ pub enum ForwardError {
     Frame(#[from] FlowFrameError),
     #[error("a spooled trap frame cannot be decoded")]
     TrapFrame(#[from] TrapFrameError),
+    #[error("a spooled syslog frame cannot be decoded")]
+    SyslogFrame(#[from] SyslogFrameError),
+}
+
+
+#[derive(Debug, Error)]
+pub enum SyslogFrameError {
+    #[error("the syslog frame is {0} bytes, shorter than its header")]
+    TooShort(usize),
 }
 
 

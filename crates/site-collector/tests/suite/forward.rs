@@ -430,7 +430,7 @@ fn an_event_without_host_or_app_carries_no_such_labels() -> TestResult {
         message: "m".to_owned(),
         structured_data: Vec::<SdElement>::new(),
     };
-    let event = build_event(NINE, "ab", &parsed, now()?);
+    let event = build_event(NINE, "ab", &parsed, None, now()?);
     assert!(event.host.is_none());
     assert_eq!(event.labels.len(), THREE_LINES + 1);
     assert_eq!(event.timestamp, now()?);
@@ -447,6 +447,7 @@ fn a_batch_of_out_of_range_times_logs_one_line_with_the_count() -> TestResult {
         .map(|_| EventLines {
             lines: vec!["{}".to_owned()],
             time_substituted: 1,
+            unframed: 0,
         })
         .collect::<Vec<_>>();
     let (count, log) = captured(|| report_time_substitutions(&produced));
@@ -530,6 +531,7 @@ fn report_sums_and_the_full_batch_test() -> TestResult {
         skipped_unknown_version: THREE,
         refused_full: FOUR,
         time_substituted: FIVE,
+        unframed: 1,
     };
     let sum = add_reports(one, one);
     assert_eq!(
@@ -537,6 +539,7 @@ fn report_sums_and_the_full_batch_test() -> TestResult {
         (TWO as u64, FOUR, SIX)
     );
     assert_eq!((sum.refused_full, sum.time_substituted), (FOUR * TWO as u64, TEN as u64));
+    assert_eq!(sum.unframed, TWO as u64);
     let two = ForwardLimits {
         max_records: LIMIT,
         ..limits()

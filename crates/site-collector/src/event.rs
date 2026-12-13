@@ -5,7 +5,7 @@ use crate::event_model::{
 use crate::flow_model::{FlowBatch, FlowRecord};
 use crate::forward::clean_text;
 use crate::model::{TrapKind, TrapRecord, TrapVersion};
-use core_export::ecs::{blank_event, EcsEvent, EndpointFields, EventFields, NetworkFields};
+use core_export::ecs::{blank_event, EcsEvent, EndpointFields, EventFields, HostFields, NetworkFields};
 use core_export::types::LabelMap;
 use std::net::IpAddr;
 use time::{Duration, OffsetDateTime};
@@ -16,6 +16,15 @@ pub fn base_labels(epoch: &str, sequence: u64) -> LabelMap {
         .into_iter()
         .map(|(name, value)| (name.to_owned(), value))
         .collect()
+}
+
+
+/// The host block that names the datagram peer: `host.ip` is the one canonical address the socket reported.
+pub fn peer_host(peer: IpAddr) -> HostFields {
+    HostFields {
+        ip: vec![peer.to_canonical().to_string()],
+        ..HostFields::default()
+    }
 }
 
 
@@ -65,6 +74,7 @@ pub fn trap_event(record: &TrapRecord, source: IpAddr, epoch: &str, sequence: u6
             code: Some(clean_text(&record.trap_oid, MAX_TRAP_OID_BYTES)),
             ..EventFields::default()
         },
+        host: Some(peer_host(source)),
         source: Some(EndpointFields {
             ip: Some(source.to_string()),
             ..EndpointFields::default()
@@ -129,6 +139,7 @@ pub fn flow_event(flow: &FlowRecord, batch: &FlowBatch, exporter: IpAddr, epoch:
             end: Some(end),
             ..EventFields::default()
         },
+        host: Some(peer_host(exporter)),
         source: Some(EndpointFields {
             ip: Some(flow.source.to_string()),
             port: Some(flow.source_port),

@@ -11,6 +11,7 @@ use crate::model::{DropReason, Outcome, MAX_MESSAGE_BYTES, MAX_TRAP_BYTES};
 use crate::process::process_datagram;
 use crate::spool::append;
 use crate::spool_model::{Priority, Spool};
+use crate::syslog_frame::encode_syslog_frame;
 use crate::template::set_declared;
 use crate::template::{age_limit_ms, prune_expired};
 use crate::template_model::TemplateCache;
@@ -114,7 +115,11 @@ pub fn handle_datagram(runtime: &mut Runtime, source: SocketAddr, payload: &[u8]
 pub fn handle_syslog_datagram(runtime: &mut Runtime, source: SocketAddr, payload: &[u8], now: Millis, year: i32) {
     bump(&mut runtime.stats.received);
     match process_datagram(&mut runtime.collector, source_key(source.ip()), payload, now, year) {
-        Outcome::Accepted(record) => match append(&mut runtime.spool, priority_of(record.priority), payload) {
+        Outcome::Accepted(record) => match append(
+            &mut runtime.spool,
+            priority_of(record.priority),
+            &encode_syslog_frame(source.ip(), payload),
+        ) {
             Ok(_) => bump(&mut runtime.stats.accepted),
             Err(error) => {
                 bump(&mut runtime.stats.spool_errors);

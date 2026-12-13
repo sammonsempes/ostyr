@@ -122,7 +122,7 @@ const OVER_BOUND: usize = MAX_FLOW_FRAME_BYTES + 1;
 const FLOW_MS_BEFORE: i64 = 1000;
 
 
-const GOLDEN_LINE: &str = r#"{"@timestamp":"2027-01-15T08:00:00Z","ecs":{"version":"8.11"},"event":{"kind":"event","category":["network"],"type":["connection"],"dataset":"collector.netflow","module":"collector","start":"2027-01-15T07:59:59Z","end":"2027-01-15T08:00:00Z"},"source":{"ip":"10.0.0.1","port":1234,"bytes":400,"packets":3},"destination":{"ip":"10.0.0.2","port":53},"network":{"transport":"udp"},"labels":{"collector_epoch":"EPOCH","collector_index":"0","collector_sequence":"0","netflow_engine":"0/0","netflow_exporter_ip":"192.0.2.10"}}"#;
+const GOLDEN_LINE: &str = r#"{"@timestamp":"2027-01-15T08:00:00Z","ecs":{"version":"8.11"},"event":{"kind":"event","category":["network"],"type":["connection"],"dataset":"collector.netflow","module":"collector","start":"2027-01-15T07:59:59Z","end":"2027-01-15T08:00:00Z"},"host":{"ip":["192.0.2.10"]},"source":{"ip":"10.0.0.1","port":1234,"bytes":400,"packets":3},"destination":{"ip":"10.0.0.2","port":53},"network":{"transport":"udp"},"labels":{"collector_epoch":"EPOCH","collector_index":"0","collector_sequence":"0","netflow_engine":"0/0","netflow_exporter_ip":"192.0.2.10"}}"#;
 
 
 struct Fixture {

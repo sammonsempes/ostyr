@@ -529,3 +529,103 @@ fn the_event_kind_and_module_must_be_the_producers() -> TestResult {
     assert_eq!(check(CollectorKind::Syslog, &no_kind).err(), Some(CollectorLineError::FieldNotAllowed));
     Ok(())
 }
+
+
+const NUMBER: u32 = 7;
+
+
+const FULL_IPV6: &str = "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff";
+
+
+fn kea_event() -> Value {
+    json!({
+        "@timestamp": "2026-11-11T20:31:54.274Z",
+        "ecs": {"version": "8.11"},
+        "event": {"kind": "event", "dataset": "kea.lease", "module": "kea", "action": "lease", "category": ["network"], "type": ["info"]},
+        "host": {"hostname": "pc1"},
+        "source": {"ip": "10.0.0.1", "mac": "aa:bb:cc:dd:ee:ff"},
+        "labels": {"collector_epoch": "ab", "collector_sequence": "7"}
+    })
+}
+
+
+#[test]
+fn host_ip_is_accepted_on_syslog_netflow_and_trap_with_one_canonical_address() -> TestResult {
+    let cases = [
+        (CollectorKind::Syslog, with_field(&["host"], "ip", json!(["192.0.2.7"]))?),
+        (CollectorKind::Syslog, with_field(&["host"], "ip", json!([FULL_IPV6]))?),
+        (CollectorKind::Syslog, with_field(&["host"], "ip", json!(["::1"]))?),
+        (
+            CollectorKind::Netflow,
+            with_field_in(netflow_event(), &[], "host", json!({"ip": ["10.9.9.9"]}))?,
+        ),
+        (
+            CollectorKind::Netflow,
+            with_field_in(netflow_event(), &[], "host", json!({"ip": [FULL_IPV6]}))?,
+        ),
+        (
+            CollectorKind::SnmpTrap,
+            with_field_in(trap_event(), &[], "host", json!({"ip": ["10.0.0.1"]}))?,
+        ),
+    ];
+    cases.iter().try_for_each(|(kind, event)| check(*kind, event).map(|_| ()))?;
+    Ok(())
+}
+
+
+#[test]
+fn host_ip_that_is_not_exactly_one_canonical_address_is_refused() -> TestResult {
+    let bad = [
+        json!(["192.0.2.7", "192.0.2.8"]),
+        json!(["::ffff:192.0.2.7"]),
+        json!(["::ffff:c000:207"]),
+        json!(["2001:DB8::1"]),
+        json!(["2001:0db8::1"]),
+        json!(["192.000.002.007"]),
+        json!(["not an address"]),
+        json!([""]),
+    ];
+    bad.iter().try_for_each(|ip| {
+        let event = with_field(&["host"], "ip", ip.clone())?;
+        assert_eq!(
+            check(CollectorKind::Syslog, &event).err(),
+            Some(CollectorLineError::FieldNotAllowed),
+            "{ip}"
+        );
+        Ok::<(), Box<dyn Error>>(())
+    })?;
+    let non_text = with_field(&["host"], "ip", json!([NUMBER]))?;
+    assert!(check(CollectorKind::Syslog, &non_text).is_err());
+    let empty = with_field(&["host"], "ip", json!([]))?;
+    assert!(check(CollectorKind::Syslog, &empty).is_ok());
+    let two = with_field_in(netflow_event(), &[], "host", json!({"ip": ["10.0.0.1", "10.0.0.2"]}))?;
+    assert_eq!(check(CollectorKind::Netflow, &two).err(), Some(CollectorLineError::FieldNotAllowed));
+    Ok(())
+}
+
+
+#[test]
+fn host_ip_stays_refused_on_kea_and_redfish_and_other_host_fields_stay_refused() -> TestResult {
+    assert!(check(CollectorKind::KeaLease, &kea_event()).is_ok());
+    let kea = with_field_in(kea_event(), &["host"], "ip", json!(["10.0.0.1"]))?;
+    assert_eq!(check(CollectorKind::KeaLease, &kea).err(), Some(CollectorLineError::FieldNotAllowed));
+    let redfish = json!({
+        "@timestamp": "2026-11-11T20:31:54.274Z",
+        "ecs": {"version": "8.11"},
+        "event": {"kind": "event", "dataset": "collector.redfish_health", "module": "collector"},
+        "host": {"ip": ["10.0.0.1"]},
+        "labels": {"collector_epoch": "ab", "collector_sequence": "7"}
+    });
+    assert_eq!(
+        check(CollectorKind::RedfishHealth, &redfish).err(),
+        Some(CollectorLineError::FieldNotAllowed)
+    );
+    let named = with_field_in(netflow_event(), &[], "host", json!({"name": "h", "ip": ["10.0.0.1"]}))?;
+    assert_eq!(check(CollectorKind::Netflow, &named).err(), Some(CollectorLineError::FieldNotAllowed));
+    let trap_named = with_field_in(trap_event(), &[], "host", json!({"name": "h"}))?;
+    assert_eq!(
+        check(CollectorKind::SnmpTrap, &trap_named).err(),
+        Some(CollectorLineError::FieldNotAllowed)
+    );
+    Ok(())
+}

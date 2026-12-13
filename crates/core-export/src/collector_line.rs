@@ -5,6 +5,7 @@ use core_config::rfc3339::{parse_rfc3339, Rfc3339Refusals};
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
+use std::net::IpAddr;
 use thiserror::Error;
 use time::OffsetDateTime;
 
@@ -194,6 +195,8 @@ pub struct CollectorHost {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hostname: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ip: Vec<String>,
 }
 
 
@@ -416,6 +419,26 @@ pub fn without_hostname(host: &CollectorHost) -> CollectorHost {
     CollectorHost {
         name: host.name.clone(),
         hostname: None,
+        ip: host.ip.clone(),
+    }
+}
+
+
+pub fn only_host_ip(host: &CollectorHost) -> CollectorHost {
+    CollectorHost {
+        name: None,
+        hostname: None,
+        ip: host.ip.clone(),
+    }
+}
+
+
+/// True when `ip` is empty or exactly one address in the canonical text a collector writes (an IPv4-mapped IPv6 address is the IPv4 text).
+pub fn host_ip_canonical(ip: &[String]) -> bool {
+    match ip {
+        [] => true,
+        [text] => text.parse::<IpAddr>().is_ok_and(|parsed| parsed.to_canonical().to_string() == *text),
+        _ => false,
     }
 }
 
@@ -474,6 +497,7 @@ pub fn kind_skeleton(kind: CollectorKind, event: &CollectorEvent) -> CollectorEv
                 end: fields.end,
                 ..base.event.clone()
             },
+            host: event.host.as_ref().map(only_host_ip),
             source: event.source.as_ref().map(without_mac),
             destination: event.destination.as_ref().map(|endpoint| CollectorEndpoint {
                 bytes: None,
@@ -490,6 +514,7 @@ pub fn kind_skeleton(kind: CollectorKind, event: &CollectorEvent) -> CollectorEv
                 code: fields.code.clone(),
                 ..base.event.clone()
             },
+            host: event.host.as_ref().map(only_host_ip),
             source: event.source.as_ref().map(only_ip),
             ..base
         },
@@ -506,6 +531,7 @@ pub fn kind_skeleton(kind: CollectorKind, event: &CollectorEvent) -> CollectorEv
             host: event.host.as_ref().map(|host| CollectorHost {
                 name: None,
                 hostname: host.hostname.clone(),
+                ip: Vec::new(),
             }),
             source: event.source.as_ref().map(kea_source),
             ..base
@@ -550,7 +576,7 @@ pub fn check_collector_line(kind: CollectorKind, bytes: &[u8]) -> Result<Collect
         .is_some_and(|dataset| dataset_allowed(kind, dataset))
         .then_some(())
         .ok_or(CollectorLineError::DatasetNotAllowed)?;
-    (kind_skeleton(kind, &event) == event)
+    (kind_skeleton(kind, &event) == event && event.host.as_ref().is_none_or(|host| host_ip_canonical(&host.ip)))
         .then_some(())
         .ok_or(CollectorLineError::FieldNotAllowed)?;
     event.labels.keys().find_map(|key| label_fault(key)).map_or(Ok(event), Err)
