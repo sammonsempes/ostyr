@@ -29,6 +29,18 @@ check_user() {
     [[ "$source_tree$SCRIPT_DIR$HOME" != *[[:space:]]* ]] || die "a path holds a blank, systemd bind paths are blank separated"
 }
 
+check_toolchain_packages() {
+    local when="$1"
+    local entry name version installed
+    for entry in "${RD_DEBS[@]}" "${RD_PACKAGES[@]}"; do
+        name="${entry%%[ =]*}"
+        version="${entry#*[ =]}"
+        version="${version%% *}"
+        installed="$(dpkg-query -W -f='${Version}' "$name" 2>/dev/null)" || die "package $name is not installed (pinned $version, checked $when)"
+        [[ "$installed" == "$version" ]] || die "package $name is at $installed, the pin is $version (checked $when)"
+    done
+}
+
 check_build_user() {
     local path groups
     id -u "$BUILD_USER" >/dev/null 2>&1 || die "no build user $BUILD_USER"
