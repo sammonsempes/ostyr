@@ -2,7 +2,7 @@ use crate::app::{debounce, keep_signals, reload_context, shared_log_audit};
 use crate::blocking::{await_started, start_on_thread, CLAIM_SITE, CLAIM_THREAD, SETTLE_SITE, SETTLE_THREAD};
 use crate::client::{backoff_delay, connect_channel, deliver_events, heartbeat, random_jitter, run_commands_until};
 use crate::error::{AppError, ChannelError};
-use crate::model::{ClientTlsPaths, CommandRun, Delivered, ExecuteRefusal, Executors, FileReaders};
+use crate::model::{ClientTlsPaths, CommandRun, Delivered, ExecuteRefusal, Executors, FileReaders, StreamEnd};
 use crate::proto::EventBatch;
 use crate::relay::{
     endpoint_addresses, error_text, hold_internal, is_rate_refusal, pinned_dialer, select_endpoint, stop_at, tripped, EndpointKind, HoldDown,
@@ -33,11 +33,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
-use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
-
-
-pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 
 pub const AGENT_MODULE: &str = "channel_agent";
@@ -309,8 +305,13 @@ where
 }
 
 
-pub async fn session_attempt(dial: &DialFn, verifier: &Verifier, execute: &ExecuteFn<'_>) -> Result<CommandRun, crate::error::ChannelError> {
-    session_attempt_until(dial, verifier, execute, Box::pin(std::future::pending())).await
+pub async fn session_attempt(
+    dial: &DialFn,
+    verifier: &Verifier,
+    execute: &ExecuteFn<'_>,
+    version: &str,
+) -> Result<CommandRun, crate::error::ChannelError> {
+    session_attempt_until(dial, verifier, execute, Box::pin(std::future::pending()), version).await
 }
 
 
@@ -320,9 +321,10 @@ pub async fn session_attempt_until(
     verifier: &Verifier,
     execute: &ExecuteFn<'_>,
     stop: StopFuture,
+    version: &str,
 ) -> Result<CommandRun, crate::error::ChannelError> {
     let channel = dial().await?;
-    heartbeat(channel.clone(), AGENT_VERSION).await?;
+    heartbeat(channel.clone(), version).await?;
     run_commands_until(channel, verifier, &now_seconds, execute, stop).await
 }
 
@@ -335,11 +337,14 @@ pub async fn run_streams(
     batches: Vec<EventBatch>,
     verifier: &Verifier,
     execute: &ExecuteFn<'_>,
-    cut: Option<Instant>,
+    end: StreamEnd<'_>,
 ) -> (Result<Delivered, ChannelError>, Result<CommandRun, AppError>) {
     tokio::join!(
         deliver_events(events_dial, pause, batches),
-        run_attempts(|| session_attempt_until(commands_dial, verifier, execute, Box::pin(stop_at(cut))), pause)
+        run_attempts(
+            || session_attempt_until(commands_dial, verifier, execute, Box::pin(stop_at(end.cut)), end.version),
+            pause
+        )
     )
 }
 
@@ -467,10 +472,16 @@ pub async fn run_agent_with(
         },
         readers,
     )?;
-    let selected = run_attempts(|| select_endpoint(&addresses, &config, &file.server_name, hold), pause).await?;
+    let selected = run_attempts(|| select_endpoint(&addresses, &config, &file.server_name, hold, executors.version), pause).await?;
     let (trip_sender, trip_receiver) = watch::channel(false);
     let trip = Arc::new(trip_sender);
-    let dial = pinned_dialer(selected.address, config, file.server_name.clone(), Arc::clone(&trip));
+    let dial = pinned_dialer(
+        selected.address,
+        config,
+        file.server_name.clone(),
+        Arc::clone(&trip),
+        executors.version.to_string(),
+    );
     let owned = file.clone();
     let claim = start_on_thread(readers.spawn, CLAIM_THREAD, move || claim_spool(&owned));
     let spool = await_started(CLAIM_SITE, claim).await??;
@@ -487,7 +498,10 @@ pub async fn run_agent_with(
         spool.batches.clone(),
         &verifier,
         &execute,
-        selected.cut,
+        StreamEnd {
+            cut: selected.cut,
+            version: executors.version,
+        },
     );
     let (delivery, run) = tokio::select! {
         outcome = streams => outcome,

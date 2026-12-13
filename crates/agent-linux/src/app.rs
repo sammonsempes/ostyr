@@ -1,7 +1,7 @@
 use crate::blocking::{on_thread, STATE_SITE, STATE_THREAD};
 use crate::capabilities::{announce, read_bounded, SYSTEM_ROOT};
 use crate::cursor::open_state_dir;
-use crate::dispatch::{admin_execute_fn, admin_queue, outcome_sink, run_admin_worker, run_with_admin, until_end, AdminEnv};
+use crate::dispatch::{admin_execute_fn, admin_queue, outcome_sink, run_admin_worker, run_with_admin, until_end, AdminEnv, AGENT_LINUX_VERSION};
 use crate::error::SourceError;
 use crate::exec_events::{now_text, system_offset, ExecSink};
 use crate::exec_probe::{end_on_spool_error, run_exec_controller, spawn_thread, stop_exec_controller, Controller, ProbeEnv, PRODUCTION_PROBE};
@@ -167,6 +167,7 @@ pub async fn run_linux_with(
     let file = load_file::<LinuxFile>(path)?;
     let agent = load_agent_file(&file.agent_file)?;
     let dirs = open_spool_dirs(&agent)?;
+    tracing::info!(version = AGENT_LINUX_VERSION, "agent started");
     let _audit_dir = open_parent(&file.audit_file)?;
     let log = Arc::new(open_file_log(&file.audit_file)?);
     let context = reload_context(path, LINUX_MODULE, &agent.tenant, "agent-linux-reload");
@@ -218,6 +219,7 @@ pub async fn run_linux_with(
             stop: Some(admin_executor.as_ref()),
             quarantine: Some(admin_executor.as_ref()),
             restart: Some(restart_ref),
+            version: AGENT_LINUX_VERSION,
         };
         let runs = run_agent_cycles(agent_ref, dirs_ref, max_polls, pause, &executors).await;
         drop(executor);

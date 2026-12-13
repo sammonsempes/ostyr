@@ -231,6 +231,9 @@ pub async fn attempt(address: SocketAddr, paths: &ClientTlsPaths) -> Result<Beat
 pub const HANG_GUARD_SECONDS: u64 = 600;
 
 
+pub const TEST_VERSION: &str = "7.8.9";
+
+
 pub async fn awaited<Output>(handle: JoinHandle<Output>) -> Result<Output, Box<dyn Error>> {
     Ok(timeout(Duration::from_secs(HANG_GUARD_SECONDS), handle).await??)
 }

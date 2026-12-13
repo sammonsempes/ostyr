@@ -50,7 +50,7 @@ utoipa = "5"
 vuln-match = { version = "0.0.0", path = "../vuln-match" }
 
 [target.'cfg(unix)'.dependencies]
-agent-command = { version = "0.0.0", path = "../agent-command" }
+agent-command = { path = "../agent-command" }
 arc-swap = "1.9.3"
 command-issue = { version = "0.0.0", path = "../command-issue" }
 rustix = { version = "1.1", features = ["process"] }

@@ -1,4 +1,4 @@
-use crate::agent_app::{AgentFile, AGENT_VERSION};
+use crate::agent_app::AgentFile;
 use crate::client::{connect_channel, heartbeat};
 use crate::error::{AppError, ChannelError, EndpointFault};
 use crate::limits::bounded_text;
@@ -200,9 +200,9 @@ pub fn selection_order(addresses: &[SocketAddr], internal_held: bool) -> Vec<(us
 
 
 /// Connects and makes the first call; any failure is a failed endpoint, never a half-used channel.
-pub async fn open_checked(address: SocketAddr, config: SharedClientConfig, server_name: &str) -> Result<Channel, ChannelError> {
+pub async fn open_checked(address: SocketAddr, config: SharedClientConfig, server_name: &str, version: &str) -> Result<Channel, ChannelError> {
     let channel = connect_channel(address, config, server_name).await?;
-    heartbeat(channel.clone(), AGENT_VERSION).await?;
+    heartbeat(channel.clone(), version).await?;
     Ok(channel)
 }
 
@@ -213,9 +213,10 @@ async fn try_endpoint(
     config: &SharedClientConfig,
     server_name: &str,
     hold: &HoldDown,
+    version: &str,
 ) -> Result<Selected, ChannelError> {
     let kind = kind_of(index);
-    let opened = open_checked(address, Arc::clone(config), server_name).await;
+    let opened = open_checked(address, Arc::clone(config), server_name, version).await;
     let rate_refused = opened.as_ref().err().is_some_and(is_rate_refusal);
     if let Err(error) = &opened {
         let text = error_text(error);
@@ -239,11 +240,12 @@ pub async fn select_endpoint(
     config: &SharedClientConfig,
     server_name: &str,
     hold: &HoldDown,
+    version: &str,
 ) -> Result<Selected, ChannelError> {
     let mut result = Err(ChannelError::EndpointLost);
     for (index, address) in selection_order(addresses, is_held(hold)) {
         if result.as_ref().is_err_and(|error| !is_rate_refusal(error)) {
-            result = try_endpoint(index, address, config, server_name, hold).await;
+            result = try_endpoint(index, address, config, server_name, hold, version).await;
         }
     }
     if let Ok(selected) = &result {
@@ -283,13 +285,20 @@ pub fn is_rate_refusal(error: &ChannelError) -> bool {
 
 
 /// A dialer pinned to one address: a failed connect, handshake or first call trips `cancel`, which ends both streams at once.
-pub fn pinned_dialer(address: SocketAddr, config: SharedClientConfig, server_name: String, cancel: Arc<watch::Sender<bool>>) -> Box<DialFn> {
+pub fn pinned_dialer(
+    address: SocketAddr,
+    config: SharedClientConfig,
+    server_name: String,
+    cancel: Arc<watch::Sender<bool>>,
+    version: String,
+) -> Box<DialFn> {
     Box::new(move || {
         let shared = Arc::clone(&config);
         let name = server_name.clone();
         let tripwire = Arc::clone(&cancel);
+        let sent_version = version.clone();
         Box::pin(async move {
-            open_checked(address, shared, &name).await.inspect_err(|error| {
+            open_checked(address, shared, &name, &sent_version).await.inspect_err(|error| {
                 let text = error_text(error);
                 if is_rate_refusal(error) {
                     tracing::warn!(error = ?text, "pinned endpoint refused on rate, no hold-down");
