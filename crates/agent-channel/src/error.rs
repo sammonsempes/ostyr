@@ -7,7 +7,7 @@ use std::io;
 use std::path::PathBuf;
 use thiserror::Error;
 use tokio::sync::watch::error::RecvError;
-use tonic::Status;
+use tonic::{Code, Status};
 use x509_parser::error::X509Error;
 
 
@@ -350,4 +350,40 @@ pub enum AppError {
         rate_refused: bool,
         last: Option<String>,
     },
+}
+
+
+/// Why a package fetch failed: fixed words and codes only, never the text of the peer's status.
+#[derive(Debug, Error)]
+pub enum FetchError {
+    #[error("the package digest is malformed")]
+    BadDigest,
+    #[error("the package size is above the allowed size")]
+    TooLarge,
+    #[error("the staging directory is refused: {0}")]
+    StagingDir(crate::model::StagingFault),
+    #[error("the staging directory has {available} bytes free and {needed} are needed")]
+    FreeSpace { available: u64, needed: u64 },
+    #[error("a file with the staging name already exists")]
+    Exists,
+    #[error("the package connection could not be opened")]
+    Connect,
+    #[error("the gateway ended the fetch with code {0}")]
+    Refused(Code),
+    #[error("a frame is larger than the allowed frame size")]
+    FrameTooLarge,
+    #[error("the gateway sent an empty frame")]
+    EmptyFrame,
+    #[error("the gateway sent more bytes than the declared size")]
+    Oversize,
+    #[error("the gateway sent {received} bytes and ended before the declared size")]
+    Short { received: u64 },
+    #[error("the package digest does not match")]
+    DigestMismatch,
+    #[error("the gateway was idle for too long")]
+    Idle,
+    #[error("the fetch ran past its deadline")]
+    Deadline,
+    #[error("a staging file operation failed")]
+    Io(#[from] io::Error),
 }

@@ -5,6 +5,8 @@ mod desktop;
 mod desktop_client;
 mod device_ca;
 mod feature_guard;
+#[cfg(unix)]
+mod fetch;
 mod harness;
 mod hostile;
 mod identity;
