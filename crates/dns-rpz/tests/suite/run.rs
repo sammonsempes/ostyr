@@ -74,6 +74,36 @@ fn counts(pairs: &[(&'static str, u64)]) -> BTreeMap<&'static str, u64> {
 }
 
 
+#[cfg(unix)]
+const GENERATED_ZONE_MODE: u32 = 0o640;
+
+
+#[cfg(unix)]
+const GENERATED_COUNTER_MODE: u32 = 0o600;
+
+
+#[cfg(unix)]
+const GENERATED_MODE_BITS: u32 = 0o777;
+
+
+#[cfg(unix)]
+#[test]
+fn generate_writes_the_zone_group_readable_and_the_counter_private() -> TestResult {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir()?;
+    generated(&sample_policy(), b"", dir.path())?;
+    assert_eq!(
+        fs::metadata(dir.path().join("zone.db"))?.permissions().mode() & GENERATED_MODE_BITS,
+        GENERATED_ZONE_MODE
+    );
+    assert_eq!(
+        fs::metadata(dir.path().join("counter"))?.permissions().mode() & GENERATED_MODE_BITS,
+        GENERATED_COUNTER_MODE
+    );
+    Ok(())
+}
+
+
 #[test]
 fn the_fixture_iocs_give_the_snapshot_zone() -> TestResult {
     init_logging();

@@ -1,4 +1,4 @@
-use crate::atomic::write_atomic;
+use crate::atomic::write_zone_atomic;
 use crate::error::RpzError;
 use crate::limits::{MAX_IOC_LINES, MAX_IOC_SOURCE_BYTES};
 use crate::model::{Entry, RunSummary, SkipReason};
@@ -149,7 +149,7 @@ pub fn generate_sized(
     summary.serial = advance(counter, now)?;
     let mut zone = Vec::new();
     render_zone(policy, summary.serial, &kept, &mut zone)?;
-    write_atomic(output, &zone)?;
+    write_zone_atomic(output, &zone)?;
     debug!(serial = summary.serial, records = summary.records, "zone written");
     Ok(summary)
 }

@@ -233,3 +233,9 @@ pub const SERIAL_WORD: &str = "serial";
 
 
 pub const NEW_ZONE_ON_DISK: &str = "the new zone is on disk and is loaded at the next Unbound start";
+
+
+pub const ZONE_FILE_MODE: u32 = 0o640;
+
+
+pub const PRIVATE_FILE_MODE: u32 = 0o600;
