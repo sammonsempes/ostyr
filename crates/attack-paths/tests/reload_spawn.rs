@@ -57,7 +57,7 @@ fn instant(_duration: Duration) -> Pin<Box<dyn Future<Output = ()>>> {
 }
 
 
-fn write_site(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
+fn write_site(dir: &Path, extra: &str) -> Result<PathBuf, Box<dyn Error>> {
     let pki = make_pki(SanType::IpAddress(loopback()))?;
     fs::write(dir.join("pg.pass"), "p")?;
     fs::set_permissions(dir.join("pg.pass"), fs::Permissions::from_mode(OWNER_ONLY))?;
@@ -75,7 +75,7 @@ fn write_site(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
         &settings_file,
         format!(
             "pg_settings: {}\naudit_file: {}\ntenants:\n  - tenant: acme\n    snapshot_file: {}\n    tags_file: {}\n    require_seal: false\n\
-             interval_seconds: {MIN_INTERVAL}\ndeadline_seconds: 5\nmax_depth: 8\nmax_paths: 1000\n",
+             interval_seconds: {MIN_INTERVAL}\ndeadline_seconds: 5\nmax_depth: 8\nmax_paths: 1000\n{extra}",
             dir.join("pg.yaml").display(),
             dir.join("audit.log").display(),
             dir.join("acme.json").display(),
@@ -83,6 +83,23 @@ fn write_site(dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
         ),
     )?;
     Ok(settings_file)
+}
+
+
+const REPEATS: usize = 4;
+
+
+const SAMPLES: usize = 20;
+
+
+fn lowest_descriptor_count() -> Result<usize, Box<dyn Error>> {
+    let counts = (0..SAMPLES)
+        .map(|_sample| {
+            std::thread::sleep(POLL_PAUSE);
+            open_descriptors()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(counts.into_iter().min().unwrap_or(0))
 }
 
 
@@ -116,18 +133,30 @@ async fn refused_start(settings_file: &Path) -> Result<ThreadRefused, Box<dyn Er
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_reload_thread_fails_the_start_with_a_named_error_and_leaks_nothing() -> TestResult {
     let dir = tempdir()?;
-    let settings_file = write_site(dir.path())?;
+    let settings_file = write_site(dir.path(), "")?;
     let warm = refused_start(&settings_file).await?;
     assert_eq!(warm.thread, RELOAD_THREAD);
     assert_eq!(warm.kind, io::ErrorKind::WouldBlock);
-    let before = open_descriptors()?;
-    let again = refused_start(&settings_file).await?;
-    assert_eq!(again.kind, io::ErrorKind::WouldBlock);
+    let before = lowest_descriptor_count()?;
+    for _repeat in 0..REPEATS {
+        let again = refused_start(&settings_file).await?;
+        assert_eq!(again.kind, io::ErrorKind::WouldBlock);
+    }
     let settled = (0..MAX_POLLS).find_map(|_attempt| {
         std::thread::sleep(POLL_PAUSE);
         open_descriptors().ok().filter(|count| *count <= before)
     });
     assert!(settled.is_some(), "descriptors stayed above {before}");
     assert_eq!(reload_threads()?, 0);
+    let beat = dir.path().join("beat");
+    fs::write(&beat, "")?;
+    fs::set_permissions(&beat, fs::Permissions::from_mode(OWNER_ONLY))?;
+    let beating_site = write_site(dir.path(), &format!("heartbeat_file: {}\n", beat.display()))?;
+    let refused = refused_start(&beating_site).await?;
+    assert_eq!(refused.thread, RELOAD_THREAD);
+    assert!(!beat.exists(), "a heartbeat file claims a service that never started");
+    signal_hook::low_level::raise(signal_hook::consts::SIGHUP)?;
+    assert_eq!(reload_threads()?, 0);
+    assert!(beating_site.exists());
     Ok(())
 }
