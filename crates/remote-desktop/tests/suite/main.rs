@@ -3,10 +3,14 @@ mod agent_command_pin;
 #[cfg(unix)]
 mod app;
 mod attacks;
+mod claim_check;
+mod claim_responder;
+mod claim_support;
 mod claims;
 mod cli;
 mod common;
 mod copy;
+mod credentials;
 mod device;
 mod frame;
 mod gate;
