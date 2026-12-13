@@ -2,7 +2,6 @@ mod app;
 mod blocking;
 mod bounds;
 mod desktop;
-mod desktop_client;
 mod device_ca;
 mod feature_guard;
 #[cfg(unix)]

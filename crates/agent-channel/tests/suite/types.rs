@@ -14,4 +14,10 @@ pub type Captured = Arc<Mutex<Vec<Vec<u8>>>>;
 pub type Received = Vec<Result<ShellFrame, Status>>;
 
 
+pub type RelayCall = (Identity, Vec<u8>);
+
+
+pub type RelayCalls = Arc<Mutex<Vec<RelayCall>>>;
+
+
 pub type Stored = Arc<Mutex<Vec<(Identity, u64)>>>;

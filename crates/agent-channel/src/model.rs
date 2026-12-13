@@ -1,8 +1,8 @@
 use crate::error::ChannelError;
 use crate::proto::{EventBatch, ShellCloseReason, ShellFrame};
 use crate::types::{
-    AgentOnlyVerifier, AuditSink, ClockFn, CommandSource, DesktopIssuer, DesktopTable, EventSink, ExecuteFn, IncomingConnections, NowFn,
-    PackageSource, PackageStream, PendingRegistry, RevocationWatch, SharedPackages, SharedServerConfig, SharedSettings, SharedState, ShellSink,
+    AgentOnlyVerifier, AuditSink, ClockFn, CommandSource, EventSink, ExecuteFn, IncomingConnections, NowFn, PackageSource, PackageStream,
+    PendingRegistry, RelayFn, RevocationWatch, SharedDesktop, SharedPackages, SharedServerConfig, SharedSettings, SharedState, ShellSink,
     ShellSource,
 };
 use agent_command::model::Command;
@@ -616,13 +616,12 @@ pub struct Counters {
     pub shell_sink_failed: AtomicU64,
     pub shell_send_timeouts: AtomicU64,
     pub shell_lifetime: AtomicU64,
-    pub desktop_unexpected: AtomicU64,
     pub desktop_malformed: AtomicU64,
-    pub desktop_gate_refused: AtomicU64,
-    pub desktop_consent_refused: AtomicU64,
-    pub desktop_issue_failed: AtomicU64,
-    pub desktop_audit_failed: AtomicU64,
-    pub desktop_issued: AtomicU64,
+    pub desktop_relay_busy: AtomicU64,
+    pub desktop_relay_capped: AtomicU64,
+    pub desktop_relay_failed: AtomicU64,
+    pub desktop_reply_oversized: AtomicU64,
+    pub desktop_relayed: AtomicU64,
     pub fetch_malformed: AtomicU64,
     pub fetch_agent_limited: AtomicU64,
     pub fetch_capped: AtomicU64,
@@ -1046,142 +1045,56 @@ pub enum ServerFrame {
 pub const DESKTOP_PATH: &str = "/ostyr.agent.v1.Desktop/Claim";
 
 
-/// Decoding bound of the claim route: the encoded size of the largest valid claim, 32 hex characters plus a consent (pinned by a test).
-pub const MAX_DESKTOP_CLAIM_BYTES: usize = 36;
+/// Encoded size of the largest valid claim message: agent-command `MAX_DESKTOP_CLAIM_BYTES` 4 407 plus a tag and a two byte length (pinned by a test).
+pub const MAX_DESKTOP_CLAIM_MESSAGE_BYTES: usize = 4_410;
 
 
-/// Encoded size of the largest valid grant, a 512 byte token and a 32 character password; the client side reads under it (pinned by a test).
-pub const MAX_DESKTOP_GRANT_BYTES: usize = 549;
+/// Encoded size of the largest valid reply message: agent-command `MAX_DESKTOP_REPLY_BYTES` 888 plus a tag and a two byte length (pinned by a test).
+pub const MAX_DESKTOP_REPLY_MESSAGE_BYTES: usize = 891;
 
 
 /// Seconds the agent waits for the whole claim call (ready plus reply) before it fails.
 pub const DESKTOP_REPLY_SECONDS: u64 = 10;
 
 
-/// Longest device token the client accepts, equal to remote-desktop `MAX_TOKEN_BYTES` (pinned by a test).
-pub const MAX_DESKTOP_TOKEN_BYTES: usize = 512;
+/// Seconds the claim route waits for the relay function, under the agent's window and above the gateway's own request (about 8).
+pub const DESKTOP_RELAY_SECONDS: u64 = 9;
 
 
-/// Length of the per-session password: 32 lowercase hexadecimal characters.
-pub const DESKTOP_PASSWORD_LENGTH: usize = 32;
+/// Claims being relayed at once across the gateway.
+pub const MAX_DESKTOP_RELAYS_IN_FLIGHT: usize = 64;
 
 
-/// The only text a refused claim carries on the agent side: the server's message never reaches an error.
-pub const DESKTOP_CLIENT_REFUSED_TEXT: &str = "desktop claim refused";
-
-
-/// The credentials of one claimed session; `Debug` is redacted by `SecretString`.
-#[derive(Debug)]
-pub struct DesktopGranted {
-    pub device_token: SecretString,
-    pub password: SecretString,
-}
-
-
-/// Pending desktop sessions of the whole server.
-pub const MAX_DESKTOP_SESSIONS: usize = 64;
-
-
-/// Pending desktop sessions of one tenant.
-pub const MAX_DESKTOP_SESSIONS_PER_TENANT: usize = 16;
-
-
-/// Time the user has to consent after the envelope expired.
-pub const DESKTOP_CONSENT_SECONDS: u64 = 120;
-
-
-pub const DESKTOP_CLAIM_ACTION: &str = "remote_desktop.claim";
-
-
-pub const DESKTOP_DECLARED_KEYS: [&str; 4] = ["session_id", "consent", "result", "expires_at"];
-
-
-/// Whether the user must consent before the agent may claim.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConsentRule {
-    Required,
-    NotRequired,
-}
-
-
-/// An approved desktop session waiting for its claim.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PendingDesktop {
-    pub claim_deadline: u64,
-    pub consent_rule: ConsentRule,
-}
-
-
-/// The sessions the platform ordered; entries are added before the envelope is offered and taken once by the agent.
-pub struct DesktopGate {
-    pub table: Mutex<DesktopTable>,
-    pub clock: Box<ClockFn>,
-}
-
-
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum DesktopError {
-    #[error("desktop gate is full")]
-    Full,
-    #[error("desktop session id is not valid")]
-    InvalidSessionId,
-    #[error("desktop session is already pending")]
-    Duplicate,
-    #[error("the tenant holds too many desktop sessions")]
-    TenantFull,
-}
-
-
-/// The injected issuer failed; no cause is kept.
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[error("desktop credentials could not be issued")]
-pub struct DesktopIssueError;
-
-
-/// A device token and its password, redacted in `Debug`.
-#[derive(Debug)]
-pub struct DesktopSecrets {
-    pub device_token: SecretString,
-    pub password: SecretString,
-    pub expires_at: u64,
-}
-
-
-/// The gate and the injected issuer of the claim route.
-pub struct DesktopState {
-    pub gate: DesktopGate,
-    pub issuer: DesktopIssuer,
-}
-
-
-/// What the consent of a claim decided against the rule of its entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConsentVerdict {
-    Accepted,
+/// The relay function failed or refused; fixed, no source and no text of the platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RelayError {
+    #[error("the desktop relay failed")]
+    Failed,
+    #[error("the desktop relay refused the claim")]
     Refused,
-    Missing,
 }
 
 
-/// The result word of the claim audit record.
+/// Why a claim got no relay slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ClaimResult {
-    Issued,
-    ConsentRefused,
-    ConsentMissing,
-    IssueFailed,
-    AuditFailed,
+pub enum DesktopRefusal {
+    AgentBusy,
+    GatewayFull,
 }
 
 
-/// What the claim audit record holds; never a secret.
-#[derive(Clone, Copy, Debug)]
-pub struct ClaimRecord<'a> {
-    pub identity: &'a Identity,
-    pub session_id: &'a str,
-    pub consent: i32,
-    pub result: ClaimResult,
-    pub expires_at: Option<u64>,
+/// The injected relay function and the identities relaying now; one identity holds at most one claim, the table length is the gateway-wide count.
+pub struct DesktopState {
+    pub relay: RelayFn,
+    pub running: Mutex<HashSet<Identity>>,
+    pub max_concurrent: usize,
+}
+
+
+/// One relay slot of one identity; dropping it gives the slot back.
+pub struct DesktopPermit {
+    pub desktop: SharedDesktop,
+    pub identity: Identity,
 }
 
 

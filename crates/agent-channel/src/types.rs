@@ -1,13 +1,13 @@
 use crate::error::{ChannelError, FetchError};
 use crate::model::{
-    ChannelSettings, DesktopIssueError, DesktopSecrets, DesktopState, ExecuteRefusal, Identity, PackageRefusal, PackagesState, PendingDesktop,
-    PendingHandshake, Revocations, ServerState, ShellInput, ShellSinkEvent, ShellState, StagingDir,
+    ChannelSettings, DesktopState, ExecuteRefusal, Identity, PackageRefusal, PackagesState, PendingHandshake, RelayError, Revocations, ServerState,
+    ShellInput, ShellSinkEvent, ShellState, StagingDir,
 };
 use crate::proto::{CommandEnvelope, EventAck, EventBatch, PackageFrame, ShellFrame};
 use agent_command::model::Command;
 use arc_swap::ArcSwap;
 use core_config::types::SharedAuditFn;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::error::Error;
 use std::fs::File;
 use std::future::Future;
@@ -121,11 +121,11 @@ pub type ShellStream = Pin<Box<dyn Stream<Item = Result<ShellFrame, Status>> + S
 pub type SharedShell = Arc<ShellState>;
 
 
-pub type DesktopTable = HashMap<(Identity, String), PendingDesktop>;
+/// The relay function of the claim route: the identity from the certificate and the opaque claim bytes in, the opaque reply bytes out.
+pub type RelayFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, RelayError>> + Send>>;
 
 
-/// Issues the device token and the password of one session of one identity; called only for an entry the gate released.
-pub type DesktopIssuer = Box<dyn Fn(&Identity, &str) -> Result<DesktopSecrets, DesktopIssueError> + Send + Sync>;
+pub type RelayFn = Box<dyn Fn(Identity, Vec<u8>) -> RelayFuture + Send + Sync>;
 
 
 pub type SharedDesktop = Arc<DesktopState>;
