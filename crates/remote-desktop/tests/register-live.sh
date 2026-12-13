@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Usage: crates/remote-desktop/tests/register-live.sh <lab-state-dir> [<mutant>]
 # Live proof of the remote-desktop register on a datastore-pair lab (real PostgreSQL). With a mutant name the migration is mutated and the
-# script must report failures: lock32, count_outside_lock, no_account_cap, no_agent_cap, no_expiry, no_skew, edge_allowed, rule_default.
+# script must report failures: lock32, count_outside_lock, no_account_cap, no_agent_cap, no_expiry, no_skew, edge_allowed, rule_default,
+# no_requester_immutable, no_max_seconds_immutable, no_dash_check, no_tenant_check, no_closed_order.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -29,6 +30,11 @@ case "$mutant" in
     no_skew) sed 's/v_floor bigint := p_now - p_skew/v_floor bigint := p_now/' "$migration" >"$mutated" ;;
     edge_allowed) sed 's/IF NOT ((OLD.state = /IF false AND NOT ((OLD.state = /' "$migration" >"$mutated" ;;
     rule_default) sed "s/consent_rule text NOT NULL,/consent_rule text NOT NULL DEFAULT 'required',/" "$migration" >"$mutated" ;;
+    no_requester_immutable) sed '/OR NEW.requester IS DISTINCT FROM OLD.requester/d' "$migration" >"$mutated" ;;
+    no_max_seconds_immutable) sed '/OR NEW.max_seconds IS DISTINCT FROM OLD.max_seconds/d' "$migration" >"$mutated" ;;
+    no_dash_check) sed 's#\[A-Za-z0-9_.@:+/=|\]\[A-Za-z0-9_.@:+/=|-\]{0,254}#[A-Za-z0-9_.@:+/=|-]{1,255}#' "$migration" >"$mutated" ;;
+    no_tenant_check) sed "s/tenant ~ '[^']*' AND octet_length(tenant) = char_length(tenant)/true/" "$migration" >"$mutated" ;;
+    no_closed_order) sed 's/CHECK (closed_at IS NULL OR closed_at >= issued_at)/CHECK (true)/' "$migration" >"$mutated" ;;
     *) echo "unknown mutant $mutant" >&2; exit 2 ;;
 esac
 if [[ -n "$mutant" ]] && cmp -s "$migration" "$mutated"; then echo "the mutant $mutant changed nothing" >&2; exit 2; fi
@@ -44,4 +50,4 @@ if [[ -n "$mutant" ]]; then
     scp "${ssh_options[@]}" "$mutated" "$client_user@$client_address:$work/mutant.sql"
     migration_env="MIGRATION_FILE=$work/mutant.sql"
 fi
-ssh -n "${ssh_options[@]}" "$client_user@$client_address" "WORK=$work DATABASE=$database $migration_env bash $work/register-live-remote.sh" || true
+ssh -n "${ssh_options[@]}" "$client_user@$client_address" "WORK=$work DATABASE=$database $migration_env bash $work/register-live-remote.sh"

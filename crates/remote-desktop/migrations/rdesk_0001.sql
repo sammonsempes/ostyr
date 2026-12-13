@@ -14,9 +14,11 @@ CREATE TABLE remote_desktop_sessions (
     issued_at bigint,
     closed_at bigint,
     PRIMARY KEY (tenant, session_id),
+    CONSTRAINT remote_desktop_sessions_tenant_grammar
+        CHECK (tenant ~ '^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$' AND octet_length(tenant) = char_length(tenant)),
     CONSTRAINT remote_desktop_sessions_session_id_grammar CHECK (session_id ~ '^[0-9a-f]{32}$' AND octet_length(session_id) = char_length(session_id)),
     CONSTRAINT remote_desktop_sessions_requester_grammar
-        CHECK (requester ~ '^[A-Za-z0-9_.@:+/=|-]{1,255}$' AND octet_length(requester) = char_length(requester)),
+        CHECK (requester ~ '^[A-Za-z0-9_.@:+/=|][A-Za-z0-9_.@:+/=|-]{0,254}$' AND octet_length(requester) = char_length(requester)),
     CONSTRAINT remote_desktop_sessions_asset_grammar
         CHECK (asset ~ '^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}$' AND octet_length(asset) = char_length(asset)),
     CONSTRAINT remote_desktop_sessions_agent_grammar
@@ -33,6 +35,7 @@ CREATE TABLE remote_desktop_sessions (
         OR (state = 'issued' AND issued_at IS NOT NULL AND closed_at IS NULL AND consent IS NOT NULL AND refusal_reason IS NULL)
         OR (state = 'closed' AND issued_at IS NOT NULL AND closed_at IS NOT NULL AND consent IS NOT NULL AND refusal_reason IS NULL)
     ),
+    CONSTRAINT remote_desktop_sessions_closed_order CHECK (closed_at IS NULL OR closed_at >= issued_at),
     CONSTRAINT remote_desktop_sessions_consent_gate CHECK (state NOT IN ('issued', 'closed') OR consent_rule = 'not_required' OR consent = 'accepted')
 );
 CREATE INDEX remote_desktop_sessions_live ON remote_desktop_sessions (tenant, live_until) WHERE state IN ('requested', 'issued');

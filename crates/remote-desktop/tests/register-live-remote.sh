@@ -108,11 +108,28 @@ refuses "requested to closed in SQL" "state edge" psql_db -c "UPDATE remote_desk
 refuses "closed back to issued in SQL" "state edge" psql_db -c "UPDATE remote_desktop_sessions SET state = 'issued', closed_at = NULL WHERE tenant = 't-edges' AND session_id = '$(session 1)'"
 refuses "the agent never changes" "never change" psql_db -c "UPDATE remote_desktop_sessions SET agent_id = 'other' WHERE tenant = 't-edges' AND session_id = '$(session 3)'"
 refuses "the consent rule never changes" "never change" psql_db -c "UPDATE remote_desktop_sessions SET consent_rule = 'not_required' WHERE tenant = 't-edges' AND session_id = '$(session 3)'"
+ride="state = 'issued', issued_at = 2, consent = 'accepted', live_until = 100"
+for change in "tenant = 't-edges2'" "session_id = '$(session 98)'" "requester = 'mallory'" "asset = 'other-host'" "opened_at = 2" "max_seconds = 61"; do
+    column="${change%% =*}"
+    refuses "$column never changes" "never change" psql_db -c "UPDATE remote_desktop_sessions SET $change WHERE tenant = 't-edges' AND session_id = '$(session 5)'"
+    refuses "$column never changes on a legal requested to issued edge" "never change" \
+        psql_db -c "UPDATE remote_desktop_sessions SET $ride, $change WHERE tenant = 't-edges' AND session_id = '$(session 5)'"
+done
+refuses "close before the issue time" "closed_order" psql_db -c "UPDATE remote_desktop_sessions SET state = 'closed', closed_at = 1 WHERE tenant = 't-edges' AND session_id = '$(session 3)'"
+refuses "mark_closed before the issue time" "integrity constraint" reg t-edges close 3 "$((now - 1))"
 refuses "delete" "never deleted" psql_db -c "DELETE FROM remote_desktop_sessions WHERE tenant = 't-edges'"
 refuses "truncate" "never deleted" psql_db -c "TRUNCATE remote_desktop_sessions"
 refuses "a row without its consent rule" "null value" psql_db -c "INSERT INTO remote_desktop_sessions (tenant, session_id, requester, asset, agent_id, state, max_seconds, opened_at, live_until) VALUES ('t-x', '$(session 7)', 'a', 'h', 'ag', 'requested', 60, 1, 100)"
 refuses "a requested row with a long window" "window" psql_db -c "INSERT INTO remote_desktop_sessions (tenant, session_id, requester, asset, agent_id, state, consent_rule, max_seconds, opened_at, live_until) VALUES ('t-x', '$(session 7)', 'a', 'h', 'ag', 'requested', 'required', 60, 1, 1000)"
 refuses "an agent id with a dot" "agent_grammar" psql_db -c "INSERT INTO remote_desktop_sessions (tenant, session_id, requester, asset, agent_id, state, consent_rule, max_seconds, opened_at, live_until) VALUES ('t-x', '$(session 7)', 'a', 'h', 'a.b', 'requested', 'required', 60, 1, 100)"
+
+insert_row() { psql_db -c "INSERT INTO remote_desktop_sessions (tenant, session_id, requester, asset, agent_id, state, consent_rule, max_seconds, opened_at, live_until) VALUES ('$1', '$(session 8)', '$2', 'h', 'ag', 'requested', 'required', 60, 1, 100)"; }
+refuses "a requester with a leading dash" "requester_grammar" insert_row t-x '-x'
+refuses "a non-ASCII requester with a leading dash" "requester_grammar" insert_row t-x '-té x'
+refuses "a tenant with a leading dash" "tenant_grammar" insert_row '-t' a
+refuses "a non-ASCII tenant" "tenant_grammar" insert_row 'té' a
+refuses "an empty tenant" "tenant_grammar" insert_row '' a
+refuses "a 65 byte tenant" "tenant_grammar" insert_row "a$(printf 'b%.0s' $(seq 1 64))" a
 
 echo "== a slot frees only after the deadline and the skew"
 tenant=t-expiry
@@ -156,4 +173,4 @@ check "no sequential scan in any plan" 0 "$(grep -c 'Seq Scan' <<<"$plans")"
 check "the count uses the partial index" 1 "$(grep -c 'remote_desktop_sessions_live' <<<"$plans")"
 
 echo "failures=$failures"
-exit "$failures"
+[[ "$failures" -eq 0 ]] || exit 1
