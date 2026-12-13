@@ -31,4 +31,6 @@ pub mod sysmon_layout;
 pub mod sysmon_native;
 pub mod sysmon_read;
 pub mod types;
+pub mod update_files;
+pub mod update_plan;
 pub mod walk;

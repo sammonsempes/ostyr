@@ -662,6 +662,26 @@ pub enum ServiceError {
 }
 
 
+/// Why the update file primitives refuse or fail: fixed texts and codes only, never a path.
+#[derive(Debug, Error)]
+pub enum UpdateFileError {
+    #[error("the {role} name is refused: {reason}")]
+    BadName { role: &'static str, reason: &'static str },
+    #[error("the two names are the same file")]
+    SameName,
+    #[error("the {role} entry is not a regular file")]
+    NotRegularFile { role: &'static str },
+    #[error("the {role} entry is a reparse point")]
+    ReparsePoint { role: &'static str },
+    #[error("the program directory is refused: {reason}")]
+    DirectoryRefused { reason: &'static str },
+    #[error("{operation} failed with code {code:#010x}")]
+    Windows { operation: &'static str, code: u32 },
+    #[error("{operation} failed: {kind:?}")]
+    Io { operation: &'static str, kind: std::io::ErrorKind },
+}
+
+
 /// Judges a descriptor read from an opened file: the path shown in a refusal, the descriptor, the trusted principals.
 pub type DescriptorJudge = fn(&std::path::Path, &ParsedDescriptor, &Principals) -> Result<(), DirAclError>;
 

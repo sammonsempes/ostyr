@@ -1,0 +1,85 @@
+#![cfg(windows)]
+use crate::native::judge_spool_path;
+use crate::service_plan::{win32_code, PROBE_FILE_NAME};
+use crate::types::{ProtectedDir, UpdateFileError};
+use crate::update_plan::{check_entry, directory_refusal, update_names, MOVE_FLAGS, ROLE_FROM, ROLE_TO};
+use std::fs::OpenOptions;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+
+
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+
+const SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+
+
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+
+fn probe_of(directory: &Path) -> PathBuf {
+    directory.join(PROBE_FILE_NAME)
+}
+
+
+/// Opens the program directory once (no delete share, so it cannot be renamed or replaced while held) and judges it and every ancestor: SYSTEM and Administrators only may write, no reparse point in any component.
+pub fn judge_program_directory(directory: &Path) -> Result<ProtectedDir, UpdateFileError> {
+    let handle = OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ_WRITE)
+        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+        .open(directory)
+        .map_err(|error| UpdateFileError::Io {
+            operation: "open the program directory",
+            kind: error.kind(),
+        })?;
+    judge_spool_path(&handle, &probe_of(directory)).map_err(|error| directory_refusal(&error))?;
+    Ok(ProtectedDir {
+        path: directory.to_path_buf(),
+        handle,
+    })
+}
+
+
+fn entry_attributes(path: &Path, operation: &'static str) -> Result<Option<u32>, UpdateFileError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata.file_attributes())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(UpdateFileError::Io {
+            operation,
+            kind: error.kind(),
+        }),
+    }
+}
+
+
+/// Renames `from` to `to` inside the judged directory (`MoveFileExW`, replace-existing and write-through): the names are bare, the directory and its identity are judged again first, neither entry may be a directory or a reparse point. A running image can be renamed.
+pub fn rename_replace_write_through(directory: &ProtectedDir, from: &str, to: &str) -> Result<(), UpdateFileError> {
+    let (from_name, to_name) = update_names(from, to)?;
+    judge_spool_path(&directory.handle, &probe_of(&directory.path)).map_err(|error| directory_refusal(&error))?;
+    let from_path = directory.path.join(from_name);
+    let to_path = directory.path.join(to_name);
+    let source = entry_attributes(&from_path, "read the source entry")?.ok_or(UpdateFileError::Io {
+        operation: "read the source entry",
+        kind: std::io::ErrorKind::NotFound,
+    })?;
+    check_entry(ROLE_FROM, source)?;
+    entry_attributes(&to_path, "read the target entry")?.map_or(Ok(()), |target| check_entry(ROLE_TO, target))?;
+    let from_wide = wide_path(&from_path);
+    let to_wide = wide_path(&to_path);
+    // SAFETY: both buffers are NUL terminated and outlive the call; the flags are the two plan constants.
+    unsafe { MoveFileExW(PCWSTR(from_wide.as_ptr()), PCWSTR(to_wide.as_ptr()), MOVE_FILE_FLAGS(MOVE_FLAGS)) }.map_err(|error| {
+        UpdateFileError::Windows {
+            operation: "MoveFileExW",
+            code: win32_code(error.code().0.cast_unsigned()),
+        }
+    })
+}
