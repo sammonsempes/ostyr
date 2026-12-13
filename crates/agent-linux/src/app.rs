@@ -168,6 +168,8 @@ pub fn production_executors<'a>(shell: &'a ExecuteFn<'a>, admin: &'a ExecuteFn<'
         reboot: Some(admin),
         stop: Some(admin),
         quarantine: Some(admin),
+        update: None,
+        change_policy: None,
         restart: Some(restart),
         version: AGENT_LINUX_VERSION,
     }

@@ -194,6 +194,8 @@ pub struct Executors<'a> {
     pub reboot: Option<&'a ExecuteFn<'a>>,
     pub stop: Option<&'a ExecuteFn<'a>>,
     pub quarantine: Option<&'a ExecuteFn<'a>>,
+    pub update: Option<&'a ExecuteFn<'a>>,
+    pub change_policy: Option<&'a ExecuteFn<'a>>,
     pub restart: Option<&'a tokio::sync::Notify>,
     pub version: &'a str,
 }
