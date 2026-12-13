@@ -1,8 +1,4 @@
-#![cfg(target_os = "linux")]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use ad_export::error::ChildError;
 use ad_export::isolate::{
     check_programs, require_waitable, run_frame, run_frame_with, run_isolated, sigchld_ignored, spawn_child, Isolation, Limits, PRLIMIT_PROGRAM,
@@ -18,7 +14,6 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use tempfile::TempDir;
-use types::TestResult;
 
 
 const PRIVATE_MODE: u32 = 0o700;

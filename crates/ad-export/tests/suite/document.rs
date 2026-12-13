@@ -1,8 +1,4 @@
-#![cfg(target_os = "linux")]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use ad_export::collect::{Collected, SearchCounts};
 use ad_export::document::{build_document, build_with, captured_text, check_entry, document_length};
 use ad_export::error::WriteError;
@@ -10,7 +6,6 @@ use ad_posture::limits::Limits;
 use ad_posture::snapshot::{read_captured, seal_digest, split_seal};
 use attack_paths::snapshot::{check_bytes, SnapshotPolicy};
 use time::{Date, Month, OffsetDateTime, UtcOffset};
-use types::TestResult;
 
 
 const SEVEN: usize = 7;

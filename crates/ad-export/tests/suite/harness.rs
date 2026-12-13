@@ -1,8 +1,4 @@
-#![cfg(target_os = "linux")]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use ad_export::child::{
     act, bind_reply, child_main, current_thread_runtime, read_password, DONE, EXIT_FAILED, EXIT_OK, FLOOD_BYTE, GARBAGE, OVERFLOW_STACK_BYTES,
 };
@@ -22,7 +18,6 @@ use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::thread;
 use std::time::Duration;
-use types::TestResult;
 
 
 const SMALL: u64 = 8;

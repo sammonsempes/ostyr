@@ -1,8 +1,4 @@
-#![cfg(target_os = "linux")]
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::types::TestResult;
 use ad_export::credential::{bind_secret, secret_lengths, settings_sops};
 use ad_export::error::CredentialError;
 use ad_export::settings::{parse_ad_export_settings, AdExportSettings};
@@ -17,7 +13,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 use tempfile::TempDir;
-use types::TestResult;
 
 
 const PASSWORD_LENGTH: usize = 6;

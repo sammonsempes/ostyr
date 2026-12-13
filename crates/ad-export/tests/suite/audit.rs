@@ -1,14 +1,7 @@
-#![cfg(target_os = "linux")]
-#[path = "common/audit.rs"]
-mod audit_log;
-#[path = "common/capture.rs"]
-mod capture;
-#[path = "common/lab.rs"]
-mod lab;
-#[path = "common/types.rs"]
-mod types;
-
-
+use crate::audit_log::audited;
+use crate::capture::captured;
+use crate::lab::{collected_for, context_of, lab, password_of, snapshot_path, Lab};
+use crate::types::TestResult;
 use ad_export::audit::{entry_for, ACTION_FAILED, ACTION_OK, KEY_CLASS, KEY_TENANT};
 use ad_export::collect::Collected;
 use ad_export::directory::Deadlines;
@@ -21,12 +14,9 @@ use ad_export::target::Target;
 use ad_export::types::Classes;
 use ad_export::write::{write_snapshot, Written};
 use ad_posture::limits::Limits;
-use audit_log::audited;
-use capture::captured;
 use core_audit::model::Outcome;
 use core_config::sops::{placeholder_error, SopsFailure};
 use core_config::sops_run::{check_home, SopsRun};
-use lab::{collected_for, context_of, lab, password_of, snapshot_path, Lab};
 use rustix::process::geteuid;
 use secrecy::SecretString;
 use std::collections::BTreeSet;
@@ -39,7 +29,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 use time::OffsetDateTime;
-use types::TestResult;
 
 
 const THREE: usize = 3;
