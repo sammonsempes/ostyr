@@ -1,5 +1,5 @@
 use crate::error::WatchError;
-use crate::reload::{reload, ReloadEngine};
+use crate::reload::{reload_from, ReloadEngine, ReloadTrigger};
 use crate::types::{NameEqFn, PathCheckFn, WatchGuard};
 use notify::RecursiveMode;
 use notify::{ErrorKind, RecommendedWatcher};
@@ -17,7 +17,7 @@ use tracing::{debug, error};
 pub fn handle_events<Config>(engine: &ReloadEngine<Config>, names: &[OsString], ignored: &AtomicUsize, result: DebounceEventResult) {
     match result {
         Ok(events) if events.iter().any(|event| is_watched(event, names)) => {
-            let outcome = reload(engine);
+            let outcome = reload_from(engine, ReloadTrigger::Watch);
             debug!(?outcome, "reload after file change");
         }
         Ok(batch) => {
@@ -32,7 +32,7 @@ pub fn handle_events<Config>(engine: &ReloadEngine<Config>, names: &[OsString], 
 pub fn handle_directory_events<Config>(engine: &ReloadEngine<Config>, ignored: &AtomicUsize, result: DebounceEventResult) {
     match result {
         Ok(events) if events.iter().any(|event| !event.kind.is_access()) => {
-            let outcome = reload(engine);
+            let outcome = reload_from(engine, ReloadTrigger::Watch);
             debug!(?outcome, "reload after a change in the watched directory");
         }
         Ok(batch) => {
