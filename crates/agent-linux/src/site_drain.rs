@@ -6,7 +6,7 @@ use crate::error::SourceError;
 use crate::follow::file_len;
 use crate::model::{Cursor, SourceSettings, StateDir};
 use crate::spool::append_within;
-use crate::types::{CursorWriteFn, Fault, LockPauseFn, Resolved, SharedSource, SiteHookFn, SpoolLock};
+use crate::types::{CursorWriteFn, DirectoryJudge, Fault, LockPauseFn, Resolved, SharedSource, SiteHookFn, SpoolLock};
 use agent_channel::spool::lock_bounded;
 use agent_channel::types::{PauseFn, SpawnFn};
 use agent_shell::account::{lookup_in, read_database, PASSWD_PATH};
@@ -378,6 +378,18 @@ pub fn directory_fault(owner: u32, mode: u32, account_uid: u32) -> Option<Fault>
 }
 
 
+/// `<kind>` must belong to root (the unit's `StateDirectory` leaves are the collector's, never their parent) and be closed to group and other writes.
+pub fn kind_directory_fault(owner: u32, mode: u32, _account_uid: u32) -> Option<Fault> {
+    if owner != ROOT_UID {
+        Some(FAULT_WRONG_OWNER)
+    } else if mode & GROUP_OTHER_WRITE != 0 {
+        Some(FAULT_DIRECTORY_MODE)
+    } else {
+        None
+    }
+}
+
+
 /// `events` must be a regular file of the collector's account with one name and no group or other write.
 pub fn events_fault(is_regular: bool, owner: u32, links: u64, mode: u32, account_uid: u32) -> Option<Fault> {
     if !is_regular {
@@ -434,12 +446,12 @@ pub fn resolve_accounts(passwd: &str, config: &SiteConfig) -> Vec<Resolved> {
 }
 
 
-pub fn open_directory(parent: &OwnedFd, name: &str, account_uid: u32, hook: &dyn Fn()) -> Result<Option<OwnedFd>, Fault> {
+pub fn open_directory(parent: &OwnedFd, name: &str, account_uid: u32, hook: &dyn Fn(), judge: DirectoryJudge) -> Result<Option<OwnedFd>, Fault> {
     match openat(parent, name, DIRECTORY_FLAGS, Mode::empty()) {
         Ok(directory) => {
             hook();
             let stat = fstat(&directory).map_err(open_failure)?;
-            directory_fault(stat.st_uid, stat.st_mode, account_uid).map_or(Ok(Some(directory)), Err)
+            judge(stat.st_uid, stat.st_mode, account_uid).map_or(Ok(Some(directory)), Err)
         }
         Err(errno) if errno == Errno::NOENT => Ok(None),
         Err(errno) => Err(open_failure(errno)),
@@ -465,9 +477,9 @@ pub fn open_events_file(config: &SiteConfig, outbox: &OwnedFd, account_uid: u32)
 pub fn open_events(config: &SiteConfig, site: &SiteKind, account_uid: u32, root: &OwnedFd) -> Result<Option<File>, Fault> {
     let after_kind = || (config.hook)(&config.root, Stage::AfterKind);
     let after_outbox = || (config.hook)(&config.root, Stage::AfterOutbox);
-    match open_directory(root, site.name, account_uid, &after_kind)? {
+    match open_directory(root, site.name, account_uid, &after_kind, kind_directory_fault)? {
         None => Ok(None),
-        Some(kind_directory) => match open_directory(&kind_directory, OUTBOX_NAME, account_uid, &after_outbox)? {
+        Some(kind_directory) => match open_directory(&kind_directory, OUTBOX_NAME, account_uid, &after_outbox, directory_fault)? {
             None => Ok(None),
             Some(outbox) => open_events_file(config, &outbox, account_uid),
         },

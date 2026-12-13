@@ -8,9 +8,9 @@ use agent_linux::exec_events::{deliver, exec_cap, Delivery, ExecSink};
 use agent_linux::file_events::{deliver_file, file_cap, FileDelivery, OwnProcess};
 use agent_linux::model::{Cursor, SourceSettings, StateDir, MAX_SPOOL_BYTES_CEILING};
 use agent_linux::site_drain::{
-    account_fault, collector_budget, cursor_path, directory_fault, events_fault, kind_order, production_site_config, reason_word, resolve_accounts,
-    resume_offset, run_site_drain, settle_outbox, site_pass, tail_state, truncate_locked, SiteConfig, SiteEnv, SiteMemory, Stage, Tail, KINDS,
-    MAX_COLLECTOR_LINES_PER_PASS, MAX_OUTBOX_BYTES,
+    account_fault, collector_budget, cursor_path, directory_fault, events_fault, kind_directory_fault, kind_order, production_site_config,
+    reason_word, resolve_accounts, resume_offset, run_site_drain, settle_outbox, site_pass, tail_state, truncate_locked, SiteConfig, SiteEnv,
+    SiteMemory, Stage, Tail, KINDS, MAX_COLLECTOR_LINES_PER_PASS, MAX_OUTBOX_BYTES,
 };
 use agent_linux::types::SpoolLock;
 use arc_swap::ArcSwap;
@@ -161,6 +161,12 @@ const OPEN_TO_OTHERS_DIRECTORY: u32 = 0o705;
 
 
 const OTHERS_WRITABLE_FILE: u32 = 0o606;
+
+
+const GROUP_WRITABLE_DIRECTORY: u32 = 0o775;
+
+
+const OTHERS_WRITABLE_DIRECTORY: u32 = 0o757;
 
 
 const FILLER_BYTES: usize = 3_145_728;
@@ -352,6 +358,56 @@ fn a_file_of_another_owner_is_refused_and_logged_once_per_transition() -> TestRe
 
 
 #[test]
+fn the_kind_directory_belongs_to_root_and_is_closed_to_group_and_other_writes() -> TestResult {
+    assert_eq!(kind_directory_fault(ACCOUNT, WORLD_READABLE, ACCOUNT), Some("wrong_owner"));
+    assert_eq!(kind_directory_fault(ACCOUNT, OWNER_ONLY, ACCOUNT), Some("wrong_owner"));
+    assert_eq!(kind_directory_fault(OTHER, WORLD_READABLE, ACCOUNT), Some("wrong_owner"));
+    assert_eq!(kind_directory_fault(0, GROUP_WRITABLE_DIRECTORY, ACCOUNT), Some("directory_mode"));
+    assert_eq!(kind_directory_fault(0, OTHERS_WRITABLE_DIRECTORY, ACCOUNT), Some("directory_mode"));
+    assert_eq!(kind_directory_fault(0, WORLD_READABLE, ACCOUNT), None);
+    assert_eq!(kind_directory_fault(0, OWNER_ONLY, ACCOUNT), None);
+    Ok(())
+}
+
+
+#[test]
+fn a_kind_directory_owned_by_the_account_is_refused_wrong_owner() -> TestResult {
+    let rig = rig()?;
+    put(&rig, "syslog", &good("hello"))?;
+    let kind = root_of(rig.dir.path()).join("syslog");
+    fs::set_permissions(&kind, fs::Permissions::from_mode(WORLD_READABLE))?;
+    let original = fs::metadata(&kind)?;
+    fs::write(&rig.env.config.passwd, passwd_text(&[("syslog", rig.owner + 1)]))?;
+    let events = events_of(rig.dir.path(), "syslog");
+    let events_original = fs::metadata(&events)?;
+    chown(&events, Some(rig.owner + 1), Some(events_original.gid()))?;
+    let _restore_events = Restore {
+        path: events,
+        uid: events_original.uid(),
+        gid: events_original.gid(),
+    };
+    let outbox = kind.join("outbox");
+    let outbox_original = fs::metadata(&outbox)?;
+    chown(&outbox, Some(rig.owner + 1), Some(outbox_original.gid()))?;
+    let _restore_outbox = Restore {
+        path: outbox,
+        uid: outbox_original.uid(),
+        gid: outbox_original.gid(),
+    };
+    chown(&kind, Some(rig.owner + 1), Some(original.gid() + 1))?;
+    let _restore = Restore {
+        path: kind,
+        uid: original.uid(),
+        gid: original.gid(),
+    };
+    let logs = pass_once(&rig)?;
+    assert!(logs.contains("wrong_owner"), "{logs}");
+    assert!(spooled(&rig)?.is_empty());
+    Ok(())
+}
+
+
+#[test]
 fn the_ownership_rules_are_pure_functions_of_the_stat() -> TestResult {
     assert_eq!(directory_fault(OTHER, OWNER_ONLY, ACCOUNT), Some("wrong_owner"));
     assert_eq!(directory_fault(ACCOUNT, GROUP_READABLE, ACCOUNT), Some("directory_mode"));
@@ -457,7 +513,7 @@ fn a_directory_open_to_group_or_a_symlinked_kind_is_refused() -> TestResult {
     let rig = rig()?;
     put(&rig, "syslog", &good("hello"))?;
     let kind_dir = root_of(rig.dir.path()).join("syslog");
-    fs::set_permissions(&kind_dir, fs::Permissions::from_mode(WORLD_READABLE))?;
+    fs::set_permissions(&kind_dir, fs::Permissions::from_mode(GROUP_WRITABLE_DIRECTORY))?;
     let logs = pass_once(&rig)?;
     assert!(logs.contains("directory_mode"), "{logs}");
     fs::set_permissions(&kind_dir, fs::Permissions::from_mode(OWNER_ONLY))?;
