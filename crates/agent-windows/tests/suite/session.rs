@@ -13,6 +13,7 @@ use agent_channel::model::{ExecuteRefusal, Executors};
 use agent_channel::spool_dirs::{accept_any_entries, SpoolDirs};
 use agent_channel::types::{ExecuteFn, PauseFuture, SpawnFn};
 use agent_windows::error::RunError;
+use agent_windows::install::hex_text;
 use agent_windows::model::{RunEnd, RunRequest};
 use agent_windows::serve::{exit_number, start, start_site, start_with_isolation, ServeError, Stop, NO_HOOKS};
 use agent_windows::session::{
@@ -34,6 +35,7 @@ use std::thread;
 use std::time::Duration;
 use sys_windows::isolation_types::{IsolationError, IsolationPlan, IsolationStatus, ListedStatus, PortRange, PortRanges, RangeCheck, Verdict};
 use sys_windows::process_judge::NIL_BOOT_ID;
+use sys_windows::service_plan::executable_digest;
 use sys_windows::types::RangeWorkers;
 use tempfile::tempdir;
 use types::TestResult;
@@ -476,6 +478,47 @@ fn kill_then_wait_for_line<'a>(agent: &'a AgentFile, _dirs: &'a SpoolDirs, execu
 }
 
 
+const POLICY_TEXT: &str = "poll_interval_seconds: 7\n";
+
+
+const POLICY_VERSION: u64 = 4;
+
+
+fn queue_policy(executors: &Executors<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    let change = executors.change_policy.ok_or("no change_policy executor")?;
+    let envelope = json!({
+        "key_id": "k", "key_class": "sensitive", "agent_id": "pc01", "tenant": "lab",
+        "issued_at": ISSUED_AT, "expires_at": EXPIRES_AT, "sequence": 1, "nonce": vec![ZERO_BYTE; NONCE_BYTES],
+        "action": { "ChangePolicy": { "version": POLICY_VERSION, "policy": POLICY_TEXT } },
+    });
+    change(serde_json::from_value(envelope)?).map_err(|refused: ExecuteRefusal| refused.to_string())?;
+    Ok(())
+}
+
+
+fn policy_line_written(spool: &Path) -> bool {
+    fs::read_to_string(spool).is_ok_and(|text| text.contains("policy_applied"))
+}
+
+
+fn change_policy_then_wait_for_line<'a>(
+    agent: &'a AgentFile,
+    _dirs: &'a SpoolDirs,
+    executors: &'a Executors<'a>,
+    _config: &'a SessionConfig,
+) -> Boxed<'a> {
+    Box::pin(async move {
+        let queued = queue_policy(executors);
+        let mut polls = 0;
+        while queued.is_ok() && !policy_line_written(&agent.spool_file) && polls < KILL_LINE_POLLS {
+            tokio::time::sleep(KILL_LINE_POLL).await;
+            polls += 1;
+        }
+        SESSION_CYCLES
+    })
+}
+
+
 fn run_isolation(made: &Site, config: SessionConfig, calls: (IsolateWithFn, ListingFn, RangeReadFn, SpawnFn)) -> TestResult {
     let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build()?;
     fs::write(made.state.join("command.state"), "")?;
@@ -537,6 +580,44 @@ fn start_with_gives_the_session_a_kill_executor_that_runs_the_production_termina
     assert_eq!(line.pointer("/agent/command/kind"), Some(&json!("kill")), "{spooled}");
     assert_eq!(line.pointer("/event/outcome"), Some(&json!("failure")), "{spooled}");
     assert_eq!(line.pointer("/agent/command/reason"), Some(&json!("open_failed")), "{spooled}");
+    Ok(())
+}
+
+
+#[test]
+fn start_with_gives_the_session_a_change_policy_executor_that_applies_through_the_live_engine() -> TestResult {
+    let root = tempdir()?;
+    let made = site(root.path())?;
+    run_isolation(
+        &made,
+        config_with(change_policy_then_wait_for_line),
+        (applied_fake, active_fake, range_fake, spawn_named),
+    )?;
+    let spooled = fs::read_to_string(&made.spool)?;
+    let applied: Vec<serde_json::Value> = spooled
+        .lines()
+        .filter(|text| text.contains("policy_applied"))
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(applied.len(), 1, "{spooled}");
+    assert_eq!(
+        applied.first().and_then(|line| line.pointer("/agent/policy/version")),
+        Some(&json!(POLICY_VERSION))
+    );
+    assert_eq!(
+        applied.first().and_then(|line| line.pointer("/agent/policy/sha256")),
+        Some(&json!(hex_text(&executable_digest(POLICY_TEXT.as_bytes()))))
+    );
+    assert_eq!(fs::read_to_string(made.state.join("policy.yaml"))?, POLICY_TEXT);
+    assert_eq!(
+        fs::read_to_string(made.state.join("policy").join("version"))?,
+        format!("{POLICY_VERSION}\n")
+    );
+    let audit = fs::read_to_string(made.state.join("audit-log"))?;
+    assert!(
+        audit.contains("policy.change_started") && audit.contains("command.change_policy"),
+        "{audit}"
+    );
     Ok(())
 }
 

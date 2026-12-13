@@ -15,6 +15,7 @@ use crate::model::{
 };
 use crate::outcome::OutcomeSink;
 use crate::policy::policy_start;
+use crate::policy_change::{policy_execute_fn, PolicyEnv, POLICY_POLL_MILLIS, REPLACE_FN};
 use crate::release::{parse_action, state_at_start, IsolationAction};
 use crate::round::{reload_once_per_refusal, run_round, RoundState, WingetHooks};
 use crate::session::{boxed_cycles, race, sleep_pause, then_stop, Ended, SessionConfig};
@@ -38,6 +39,7 @@ use core_config::reload::{current_config, ReloadContext, ReloadEngine, RELOAD_DE
 use core_config::types::SharedAuditFn;
 use core_export::ecs::to_json;
 use ecs_normalise::types::SeenIds;
+use std::collections::VecDeque;
 use std::error::Error;
 use std::fs::File;
 use std::future::Future;
@@ -46,8 +48,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant};
 use sys_windows::range_workers::range_workers;
 use sys_windows::types::{DirAclError, ServiceError};
 use thiserror::Error;
@@ -668,6 +670,38 @@ pub fn outcome_sink(started: &Arc<Started>, spool: &Path) -> OutcomeSink {
 }
 
 
+/// The milliseconds since the first call: a monotonic clock.
+pub fn monotonic_millis() -> u64 {
+    static ORIGIN: LazyLock<Instant> = LazyLock::new(Instant::now);
+    u64::try_from(ORIGIN.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+
+/// The pause between two polls of the policy confirmation.
+pub fn pause_policy_poll() {
+    std::thread::sleep(Duration::from_millis(POLICY_POLL_MILLIS));
+}
+
+
+/// The policy executor's environment: the live settings engine reloaded and read through the one `Started`.
+pub fn policy_env(started: &Arc<Started>, state_dir: &Path) -> PolicyEnv {
+    let reloading = Arc::clone(started);
+    let observing = Arc::clone(started);
+    PolicyEnv {
+        state_dir: state_dir.to_path_buf(),
+        open: platform_openers().trusted,
+        replace: REPLACE_FN,
+        reload: Arc::new(move || reload_once_per_refusal(&reloading.engine, &reloading.observed)),
+        in_force: Arc::new(move || current_config(&observing.engine).policy_sha256.clone()),
+        clock: Arc::new(monotonic_millis),
+        pause: Arc::new(pause_policy_poll),
+        stop: Arc::new(AtomicBool::new(false)),
+        busy: AtomicBool::new(false),
+        pending: std::sync::Mutex::new(VecDeque::new()),
+    }
+}
+
+
 /// The admin worker's environment: the audit opened at start, the agent file's tenant.
 pub fn admin_env(started: &Arc<Started>, state_dir: &Path, spool: &Path, judge: EntriesJudge, restart: Arc<Notify>) -> AdminEnv {
     let channel = endpoint_addresses(&started.agent).unwrap_or_else(|failure| {
@@ -701,6 +735,7 @@ pub fn admin_env(started: &Arc<Started>, state_dir: &Path, spool: &Path, judge: 
         last_isolate: Mutex::new(None),
         outcomes: Arc::new(outcome_sink(started, spool)),
         terminate: TERMINATE_FN,
+        policy: Arc::new(policy_env(started, state_dir)),
     }
 }
 
@@ -725,18 +760,19 @@ pub async fn start_with(
 }
 
 
-/// The ping, status, isolate and kill calls a session routes.
-pub const SESSION_CALLS: usize = 4;
+/// The ping, status, isolate, kill and change-policy calls a session routes.
+pub const SESSION_CALLS: usize = 5;
 
 
 /// The executors a Windows session routes commands to, carrying the compiled agent version the heartbeats report.
 pub fn session_executors<'a>(calls: [&'a ExecuteFn<'a>; SESSION_CALLS], restart: &'a Notify) -> Executors<'a> {
-    let [ping, status, isolate, kill] = calls;
+    let [ping, status, isolate, kill, change_policy] = calls;
     Executors {
         ping: Some(ping),
         collect_status: Some(status),
         isolate: Some(isolate),
         kill: Some(kill),
+        change_policy: Some(change_policy),
         restart: Some(restart),
         version: AGENT_WINDOWS_VERSION,
         ..Executors::default()
@@ -765,7 +801,7 @@ pub async fn start_with_isolation(
     state_at_start(&env.isolation, &started.audit).await;
     info!(version = AGENT_WINDOWS_VERSION, "agent started");
     (hooks.running)()?;
-    let stopping = Arc::new(AtomicBool::new(false));
+    let stopping = Arc::clone(&env.policy.stop);
     let worker_flag = Arc::clone(&stopping);
     let (stop_sender, stop_receiver) = std::sync::mpsc::channel::<()>();
     let (state_owned, spool_owned) = (state_dir.to_path_buf(), spool.to_path_buf());
@@ -786,8 +822,12 @@ pub async fn start_with_isolation(
         let ping = admin_execute_fn(queue.clone(), AdminKind::Ping);
         let status = admin_execute_fn(queue.clone(), AdminKind::CollectStatus);
         let isolate = admin_execute_fn(queue.clone(), AdminKind::Isolate);
-        let kill = kill_execute_fn(queue);
-        let executors = session_executors([ping.as_ref(), status.as_ref(), isolate.as_ref(), kill.as_ref()], restart.as_ref());
+        let kill = kill_execute_fn(queue.clone());
+        let policy = policy_execute_fn(queue, Arc::clone(&env.policy));
+        let executors = session_executors(
+            [ping.as_ref(), status.as_ref(), isolate.as_ref(), kill.as_ref(), policy.as_ref()],
+            restart.as_ref(),
+        );
         (session.cycles)(&started.agent, &started.spool_dirs, &executors, &session).await
     };
     let guarded = async {
