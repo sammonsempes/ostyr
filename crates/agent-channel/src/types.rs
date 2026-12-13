@@ -1,9 +1,9 @@
 use crate::error::ChannelError;
 use crate::model::{
-    ChannelSettings, DesktopIssueError, DesktopSecrets, DesktopState, ExecuteRefusal, Identity, PendingDesktop, PendingHandshake, Revocations,
-    ServerState, ShellInput, ShellSinkEvent, ShellState,
+    ChannelSettings, DesktopIssueError, DesktopSecrets, DesktopState, ExecuteRefusal, Identity, PackageRefusal, PackagesState, PendingDesktop,
+    PendingHandshake, Revocations, ServerState, ShellInput, ShellSinkEvent, ShellState,
 };
-use crate::proto::{CommandEnvelope, EventAck, EventBatch, ShellFrame};
+use crate::proto::{CommandEnvelope, EventAck, EventBatch, PackageFrame, ShellFrame};
 use agent_command::model::Command;
 use arc_swap::ArcSwap;
 use core_config::types::SharedAuditFn;
@@ -223,3 +223,23 @@ pub type BodyDecoder = fn(&str) -> Result<Vec<u8>, data_encoding::DecodeError>;
 
 /// Removes a file; injected so a failing removal can be tested.
 pub type RemoveFn = fn(&std::path::Path) -> io::Result<()>;
+
+
+/// The bytes of one package in chunks of any size; an item that fails ends the fetch.
+pub type PackageStream = Pin<Box<dyn Stream<Item = io::Result<Vec<u8>>> + Send>>;
+
+
+/// Opens the package of a validated lowercase SHA-256 hex digest; called only after the grammar check and a free fetch slot.
+pub type PackageSource = fn(&str) -> Result<PackageStream, PackageRefusal>;
+
+
+pub type SharedPackages = Arc<PackagesState>;
+
+
+pub type FrameStream = Pin<Box<dyn Stream<Item = Result<PackageFrame, Status>> + Send>>;
+
+
+pub type FrameSender = tokio::sync::mpsc::Sender<Result<PackageFrame, Status>>;
+
+
+pub type FrameReceiver = tokio::sync::mpsc::Receiver<Result<PackageFrame, Status>>;
