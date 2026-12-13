@@ -18,6 +18,8 @@ pub mod model;
 pub mod pair;
 #[cfg(unix)]
 pub mod peer_map;
+pub mod register;
+pub mod register_model;
 pub mod replay;
 pub mod sign;
 pub mod token;
