@@ -3,7 +3,9 @@
 use crate::agent_file::{agent_file_path, judge_files, note_absent_state, platform_openers, read_agent_file, AgentFileError, Openers};
 use crate::agent_log::{log_lost_line, log_paths, unreported};
 use crate::cursor::{cursor_path, cursor_temporary_path};
-use crate::dispatch::{admin_execute_fn, admin_queue, run_admin_worker, AdminEnv, AdminKind, COMMAND_MODULE, MAX_ORDER_POLLS, STATUS_FN};
+use crate::dispatch::{
+    admin_execute_fn, admin_queue, kill_execute_fn, run_admin_worker, AdminEnv, AdminKind, COMMAND_MODULE, MAX_ORDER_POLLS, STATUS_FN, TERMINATE_FN,
+};
 use crate::error::RunError;
 use crate::isolation::{IsolationEnv, ISOLATE_FN, ISOLATION_READ_SECONDS, LISTING_FN, MAX_RANGE_WORKERS, MAX_STATUS_READS, RANGE_FN};
 use crate::lock::{lock_path, open_lock_file, take_lock_with, try_lock_exclusive, LockError};
@@ -693,6 +695,7 @@ pub fn admin_env(started: &Arc<Started>, state_dir: &Path, spool: &Path, judge: 
         restart,
         last_isolate: Mutex::new(None),
         outcomes: Arc::new(outcome_sink(started, spool)),
+        terminate: TERMINATE_FN,
     }
 }
 
@@ -757,11 +760,13 @@ pub async fn start_with_isolation(
     let sessions = async {
         let ping = admin_execute_fn(queue.clone(), AdminKind::Ping);
         let status = admin_execute_fn(queue.clone(), AdminKind::CollectStatus);
-        let isolate = admin_execute_fn(queue, AdminKind::Isolate);
+        let isolate = admin_execute_fn(queue.clone(), AdminKind::Isolate);
+        let kill = kill_execute_fn(queue);
         let executors = Executors {
             ping: Some(ping.as_ref()),
             collect_status: Some(status.as_ref()),
             isolate: Some(isolate.as_ref()),
+            kill: Some(kill.as_ref()),
             restart: Some(restart.as_ref()),
             ..Executors::default()
         };

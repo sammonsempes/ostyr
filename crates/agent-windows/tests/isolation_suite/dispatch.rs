@@ -161,6 +161,7 @@ fn logged(settings: Option<&str>) -> Result<Logged, Box<dyn std::error::Error>> 
             restart: Arc::new(tokio::sync::Notify::new()),
             last_isolate: tokio::sync::Mutex::new(None),
             outcomes: isolation::sink_at(&root.path().join("spool")),
+            terminate: agent_windows::dispatch::TERMINATE_FN,
         },
         log_path,
         _root: root,
@@ -429,6 +430,7 @@ async fn a_settled_order_is_audited_once_and_a_failing_audit_is_logged_not_fatal
         restart: Arc::new(tokio::sync::Notify::new()),
         last_isolate: tokio::sync::Mutex::new(None),
         outcomes: isolation::sink_at(&made.env.state_dir.join("spool")),
+        terminate: agent_windows::dispatch::TERMINATE_FN,
     };
     settle_order(
         &broken,
