@@ -13,10 +13,11 @@ use core_auth::rbac::{
     add_custom_roles, builtin_catalog, check_roles, is_allowed, load_catalog, parse_catalog, permission_set, requires_mfa, CustomRole,
     MAX_CUSTOM_ROLES, MAX_ROLES_FILE_BYTES, MAX_ROLE_NAME_BYTES, MAX_ROLE_PERMISSIONS, PERMISSION_ALERTS_READ, PERMISSION_ALERTS_TRIAGE,
     PERMISSION_ATTACK_PATHS_READ, PERMISSION_AUDIT_READ, PERMISSION_BACKUP_READ, PERMISSION_CASES_READ, PERMISSION_CASES_WRITE, PERMISSION_CMDB_READ,
-    PERMISSION_CMDB_WRITE, PERMISSION_COMMAND_COLLECT_STATUS, PERMISSION_COMMAND_PING, PERMISSION_CONFIG_MANAGE, PERMISSION_EVENTS_READ,
-    PERMISSION_GRC_READ, PERMISSION_METRICS_READ, PERMISSION_ONCALL_ACKNOWLEDGE, PERMISSION_ONCALL_READ, PERMISSION_PLAYBOOKS_READ,
-    PERMISSION_RESPONSE_EXECUTE, PERMISSION_ROLES_MANAGE, PERMISSION_SOFTWARE_READ, PERMISSION_STATUS_WRITE, PERMISSION_USERS_MANAGE,
-    POLICY_WEBAUTHN_REQUIRED, ROLE_ADMINISTRATOR, ROLE_ANALYST, ROLE_AUDITOR, ROLE_READER, ROLE_RESPONDER,
+    PERMISSION_CMDB_WRITE, PERMISSION_COMMAND_CHANGE_POLICY, PERMISSION_COMMAND_COLLECT_STATUS, PERMISSION_COMMAND_PING, PERMISSION_COMMAND_UPDATE,
+    PERMISSION_CONFIG_MANAGE, PERMISSION_EVENTS_READ, PERMISSION_GRC_READ, PERMISSION_METRICS_READ, PERMISSION_ONCALL_ACKNOWLEDGE,
+    PERMISSION_ONCALL_READ, PERMISSION_PLAYBOOKS_READ, PERMISSION_RESPONSE_EXECUTE, PERMISSION_ROLES_MANAGE, PERMISSION_SOFTWARE_READ,
+    PERMISSION_STATUS_WRITE, PERMISSION_USERS_MANAGE, POLICY_WEBAUTHN_REQUIRED, ROLE_ADMINISTRATOR, ROLE_ANALYST, ROLE_AUDITOR, ROLE_READER,
+    ROLE_RESPONDER,
 };
 use core_auth::session::{
     bind_idp, create_session, hash_token, is_revoked, mark_sessions_revoked, revocation_marker, revoke_session, revoke_user_sessions,
@@ -111,6 +112,8 @@ fn expected_catalog() -> RoleCatalog {
         PERMISSION_ROLES_MANAGE,
         PERMISSION_COMMAND_PING,
         PERMISSION_COMMAND_COLLECT_STATUS,
+        PERMISSION_COMMAND_UPDATE,
+        PERMISSION_COMMAND_CHANGE_POLICY,
     ];
     let auditor = [
         PERMISSION_EVENTS_READ,
@@ -162,6 +165,8 @@ fn the_new_permission_strings_are_exact() -> TestResult {
     assert_eq!(PERMISSION_STATUS_WRITE, "status.write");
     assert_eq!(PERMISSION_COMMAND_PING, "command.ping");
     assert_eq!(PERMISSION_COMMAND_COLLECT_STATUS, "command.collect_status");
+    assert_eq!(PERMISSION_COMMAND_UPDATE, "command.update");
+    assert_eq!(PERMISSION_COMMAND_CHANGE_POLICY, "command.change_policy");
     assert_eq!(PERMISSION_GRC_READ, "grc.read");
     assert_eq!(PERMISSION_PLAYBOOKS_READ, "playbooks.read");
     assert_eq!(PERMISSION_BACKUP_READ, "backup.read");
@@ -181,6 +186,22 @@ fn cmdb_write_is_granted_to_the_administrator_only() -> TestResult {
         .filter(|role| is_allowed(&catalog, &roles(&[role]), PERMISSION_CMDB_WRITE))
         .collect();
     assert_eq!(holders, [ROLE_ADMINISTRATOR]);
+    Ok(())
+}
+
+
+#[test]
+fn update_and_change_policy_are_granted_to_the_administrator_only() -> TestResult {
+    let catalog = builtin_catalog();
+    [PERMISSION_COMMAND_UPDATE, PERMISSION_COMMAND_CHANGE_POLICY]
+        .into_iter()
+        .for_each(|permission| {
+            let holders: Vec<&str> = [ROLE_READER, ROLE_ANALYST, ROLE_RESPONDER, ROLE_AUDITOR, ROLE_ADMINISTRATOR]
+                .into_iter()
+                .filter(|role| is_allowed(&catalog, &roles(&[role]), permission))
+                .collect();
+            assert_eq!(holders, [ROLE_ADMINISTRATOR], "{permission}");
+        });
     Ok(())
 }
 

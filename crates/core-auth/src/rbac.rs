@@ -76,6 +76,12 @@ pub const PERMISSION_COMMAND_PING: &str = "command.ping";
 pub const PERMISSION_COMMAND_COLLECT_STATUS: &str = "command.collect_status";
 
 
+pub const PERMISSION_COMMAND_UPDATE: &str = "command.update";
+
+
+pub const PERMISSION_COMMAND_CHANGE_POLICY: &str = "command.change_policy";
+
+
 pub const PERMISSION_RESPONSE_EXECUTE: &str = "response.execute";
 
 
@@ -193,6 +199,8 @@ pub fn builtin_catalog() -> RoleCatalog {
         PERMISSION_ROLES_MANAGE,
         PERMISSION_COMMAND_PING,
         PERMISSION_COMMAND_COLLECT_STATUS,
+        PERMISSION_COMMAND_UPDATE,
+        PERMISSION_COMMAND_CHANGE_POLICY,
     ];
     let auditor = [
         PERMISSION_EVENTS_READ,
